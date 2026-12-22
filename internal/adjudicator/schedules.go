@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // The automatic firing of a Schedule runs on the Global Shard, in the
@@ -101,12 +102,13 @@ type runFiring struct {
 
 // scheduleDecider holds per-run Schedule firing and liquidation state.
 type scheduleDecider struct {
-	kv    *kvstage.Stage
-	now   ids.EpochMicros
-	set   ConsumerSet
-	newID func() uuid.UUID
-	str   scheduleStreamHooks
-	leave func(DeadlineKind, ids.EpochMicros)
+	kv       *kvstage.Stage
+	now      ids.EpochMicros
+	set      ConsumerSet
+	newID    func() uuid.UUID
+	diskFull func() bool
+	str      scheduleStreamHooks
+	leave    func(DeadlineKind, ids.EpochMicros)
 
 	firings  map[ids.ObjectID]*runFiring
 	skipped  map[ids.ObjectID]ScheduleSkips
@@ -229,6 +231,18 @@ func (d *scheduleDecider) fire(op commitrequest.ScheduleFire) kvstage.Step[struc
 	if count == 0 {
 		if next, ok := cronNext(fd.Cron, base); ok {
 			d.leave(DeadlineScheduleFire, next)
+		}
+		return kvstage.Ready(struct{}{})
+	}
+	if d.diskFull != nil && d.diskFull() {
+		if defectOn(defectScheduleSkipsWhenDiskFull) {
+			d.skipWhenFull(op.Schedule, f, fd, latest, count)
+			return kvstage.Ready(struct{}{})
+		}
+		if f.state.BlockedReason != streamkey.BlockedDiskFull {
+			f.state.BlockedReason = streamkey.BlockedDiskFull
+			d.putFiring(f)
+			testport.Scene(testport.ScheduleBlockedDiskFull)
 		}
 		return kvstage.Ready(struct{}{})
 	}

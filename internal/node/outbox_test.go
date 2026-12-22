@@ -684,7 +684,7 @@ func commitOutboxPaused(ctx context.Context, n *Node, paused bool) error {
 	if err := v.Close(); err != nil {
 		return err
 	}
-	req := commitrequest.Request{Snapshot: lsn, Mutations: []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: raw}}, BaseCatalogVersion: ids.CatalogVersion(catalogVersion), CatalogChange: opt.Some(commitrequest.CatalogChange{})}
+	req := commitrequest.Request{Snapshot: lsn, Mutations: []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: raw}}, BaseCatalogVersion: ids.CatalogVersion(catalogVersion), CatalogChange: opt.Some(commitrequest.CatalogChange{}), DiskFullPolicy: commitrequest.DiskFullAllowInternal}
 	ans, err := n.metaAdj.Commit(ctx, req)
 	if err != nil {
 		return err
@@ -714,6 +714,7 @@ func commitUnfence(ctx context.Context, n *Node, id string) error {
 	ans, err := adj.Commit(ctx, commitrequest.Request{
 		Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), Tenant: tenantOf(id),
 		FencePrecondition: &commitrequest.FencePrecondition{Token: token}, FenceTransition: commitrequest.FenceTransition{Unfence: commitrequest.UnfencePlain},
+		DiskFullPolicy: commitrequest.DiskFullAllowInternal,
 	})
 	if err != nil {
 		return err

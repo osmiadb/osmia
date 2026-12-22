@@ -359,7 +359,7 @@ func runFixtureScript(t *testing.T, reqs []workload.TxOp, want []history.Outcome
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vs := check.CheckStop(stop); len(vs) > 0 {
+	if vs := check.CheckStop(stop, nil); len(vs) > 0 {
 		t.Fatalf("the server of the script stopped by itself: %v", vs)
 	}
 	events := rec.history()

@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -412,7 +413,7 @@ func (b ddlBinder) bindCreateStream(s *syntax.CreateStream) (Statement, error) {
 	}
 	n, err := b.newObject(s.Name, s.IfNotExists, objStream)
 	if err != nil || n == nil {
-		return nothingOr(n, err)
+		return nothingOr(n, err, statements.CreateStream)
 	}
 	def := catalog.NewStream(0)
 	if def.Schema, err = alterBinder(b).eventSchema(&s.EventDef, n.full, catalog.KindStream); err != nil {
@@ -464,11 +465,11 @@ func (b ddlBinder) newObject(name *syntax.ObjectName, ifNotExists bool, objectTy
 	return n, nil
 }
 
-// nothingOr returns Nothing when newObject found the name and IF NOT EXISTS,
-// which n nil and no err say, and err otherwise.
-func nothingOr(n *newName, err error) (Statement, error) {
+// nothingOr returns Nothing of kind when newObject found the name and IF NOT
+// EXISTS, which n nil and no err say, and err otherwise.
+func nothingOr(n *newName, err error, kind statements.Kind) (Statement, error) {
 	if err == nil && n == nil {
-		return &Nothing{}, nil
+		return &Nothing{Kind: kind, Class: DiskFullRejectClient}, nil
 	}
 	return nil, err
 }
@@ -525,7 +526,7 @@ func (b ddlBinder) bindDropStream(s *syntax.DropStream) (Statement, error) {
 	def, nsName, err := stream(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
-			return &Nothing{}, nil
+			return &Nothing{Kind: statements.DropStream, Class: DiskFullAdmitCatalogDrop}, nil
 		}
 		return nil, err
 	}

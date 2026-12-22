@@ -770,7 +770,7 @@ func TestCheckTransactionsReportsAConflictOfAGlobalWrite(t *testing.T) {
 		tx := edited[opTTForced]
 		for _, o := range []history.Outcome{history.Fail, history.OK} {
 			pause := history.ConsumeRecord{Kind: history.ConsumeControl, Consumer: workload.QueueName, At: tx.Invoked + 1, Control: &history.ControlRecord{Action: workload.ActionPause, Kind: workload.KindQueue, Invoked: tx.Invoked, Outcome: o}}
-			c, err := check.CheckRunTransactions(edited, cs, nil, []history.ConsumeRecord{pause})
+			c, err := check.CheckRunTransactions(edited, cs, nil, []history.ConsumeRecord{pause}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

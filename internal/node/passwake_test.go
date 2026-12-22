@@ -50,6 +50,9 @@ func standingNode(t *testing.T) *Node {
 // Processor of sh uses, and fails the test when it does not commit.
 func commitAsProcessor(t *testing.T, n *Node, sh *shardUnit, req commitrequest.Request) {
 	t.Helper()
+	if req.DiskFullPolicy == commitrequest.DiskFullPolicyUnset {
+		req.DiskFullPolicy = commitrequest.DiskFullAllowInternal
+	}
 	ans, err := shardAdjudicator{termAdjudicator{n: n, sh: sh}}.Commit(t.Context(), req)
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit on shard %q = %+v, %v", sh.id, ans, err)
@@ -167,7 +170,7 @@ func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 		n.hooks.afterApply.Store(&hook)
 		var eid [16]byte
 		eid[0] = 0x03
-		ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{
+		ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), DiskFullPolicy: commitrequest.DiskFullAllowInternal, StreamOps: []commitrequest.StreamOp{
 			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: consumerupkeep.AdjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{EventID: eid, HasTenant: true, TenantTypeID: testTenantType, Tenant: b, Payload: logentry.NewEventBytes([]byte("held"))}},
 		}})
 		if err != nil || ans.Kind != commitrequest.Committed || ans.LSN != held {

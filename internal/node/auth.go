@@ -467,6 +467,7 @@ func (n *Node) commitAdminToken(ctx context.Context, digest authz.TokenDigest, n
 				Marks:              marks,
 				BaseCatalogVersion: ids.CatalogVersion(rawVer),
 				CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
+				DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 			}, nil
 		},
 		Committed:    shardcommit.CommittedOnly,

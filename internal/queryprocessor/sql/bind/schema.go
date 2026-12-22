@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -54,7 +55,7 @@ func (b ddlBinder) bindCreateSchema(s *syntax.CreateSchema) (Statement, error) {
 	}
 	if found {
 		if s.IfNotExists {
-			return &Nothing{}, nil
+			return &Nothing{Kind: statements.CreateSchema, Class: DiskFullRejectClient}, nil
 		}
 		nameID := dberr.IdentOf(s.Name)
 		return nil, dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the namespace %s already exists", nameID),
@@ -83,7 +84,7 @@ func (b ddlBinder) bindDropSchema(s *syntax.DropSchema) (Statement, error) {
 	ns, _, err := namespace(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
-			return &Nothing{}, nil
+			return &Nothing{Kind: statements.DropSchema, Class: DiskFullAdmitCatalogDrop}, nil
 		}
 		return nil, err
 	}

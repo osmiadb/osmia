@@ -458,11 +458,18 @@ func TestAFullDiskPausesTheSealsAndNotTheRewrites(t *testing.T) {
 		t.Fatalf("with free space the shard has the files %v, want one", ps)
 	}
 	before := c.n.columnarMustStats(t).SizeBytes
+	// Sealing the file above can raise disk_write_stop_bytes; restore free space
+	// while inserting the unsealed rows that must stay unsealed once full again.
+	c.disk.avail.Store(1 << 40)
+	if err := c.n.RefreshDiskSpace(); err != nil {
+		t.Fatal(err)
+	}
 	c.exec(tns[0], "PURGE TENANT")
 	c.insert(tns[1], 140, 240)
 	if err := c.n.RefreshDiskSpace(); err != nil {
 		t.Fatal(err)
 	}
+	stop = uint64(c.n.diskMon.StopBytes())
 	// Set free space well below the post-checkpoint stop threshold (so
 	// flushing the memtable during the rewrite's checkpoint does not exit
 	// DISK_FULL) yet above the rewrite workspace (SizeBytes + FrameOverheadBytes).

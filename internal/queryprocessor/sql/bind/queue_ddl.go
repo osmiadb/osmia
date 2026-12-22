@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -86,7 +87,7 @@ func (b ddlBinder) bindCreateQueue(s *syntax.CreateQueue) (Statement, error) {
 	}
 	n, err := b.newObject(s.Name, s.IfNotExists, objQueue)
 	if err != nil || n == nil {
-		return nothingOr(n, err)
+		return nothingOr(n, err, statements.CreateQueue)
 	}
 	def := &catalog.Queue{}
 	if def.Schema, err = alterBinder(b).eventSchema(&s.EventDef, n.full, catalog.KindQueue); err != nil {
@@ -143,7 +144,7 @@ func (b ddlBinder) bindDropQueue(s *syntax.DropQueue) (Statement, error) {
 	def, nsName, err := queue(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
-			return &Nothing{}, nil
+			return &Nothing{Kind: statements.DropQueue, Class: DiskFullAdmitCatalogDrop}, nil
 		}
 		return nil, err
 	}

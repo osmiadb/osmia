@@ -231,6 +231,7 @@ func TestAWriteThatReadSharedTablesNeedsTheLeaderOfShard0(t *testing.T) {
 			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 			SharedSnapshot:     n1.global.log.CommittedLSN(),
 			SharedReads:        []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff, 0xff, 0xff, 0xff}}},
+			DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 		})
 		wantLeaderUnavailable(t, "a write that read SHARED tables on a node that does not lead Shard 0", err)
 		if got := adj.AppendedLSN(); got != appended {

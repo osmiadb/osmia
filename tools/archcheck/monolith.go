@@ -28,8 +28,7 @@ const (
 var legacyFileLOC = map[string]int{
 	"internal/adjudicator/adjudicator.go":               1814,
 	"internal/adjudicator/streams.go":                   1600,
-	"internal/delivery/delivery.go":                     1204,
-	"internal/outbox/outbox.go":                         1376,
+	"internal/outbox/outbox.go":                         1365,
 	"internal/queryprocessor/access/bitmap_eval.go":     1355,
 	"internal/queryprocessor/access/bitmap_link.go":     1861,
 	"test/harness/check/consumercheck/consumercheck.go": 3144,

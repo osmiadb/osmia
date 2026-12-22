@@ -6,6 +6,8 @@ import (
 	"encoding/json/v2"
 	"fmt"
 
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/diskfullcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -96,7 +98,12 @@ var (
 // A stop after the storage engine of the test-only build found a violation
 // of one of its invariants is a violation of that invariant: the line of
 // bug_detected, or the cause of a stop in the process, names it.
-func CheckStop(s Stop) []history.Violation {
+func CheckStop(s Stop, windows []history.DiskSpaceWindow) []history.Violation {
+	var f checkcore.Findings
+	diskfullcheck.ValidateWindows(windows, &f)
+	if vs := f.Violations(); len(vs) > 0 {
+		return vs
+	}
 	if inv, text := engineStop(s); inv != "" {
 		return []history.Violation{{Check: history.CheckNameEngine, Invariant: inv, Message: fmt.Sprintf("the storage engine found a violation of %s, and the DB stopped: %s", inv, text)}}
 	}

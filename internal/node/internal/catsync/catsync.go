@@ -517,6 +517,7 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 		StreamOps:          liquidations,
 		BaseCatalogVersion: ids.CatalogVersion(curCatalog),
 		CatalogChange:      opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(version))}),
+		DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 	}
 	refresh := func() (err error) {
 		if len(diffIdx) == 0 {

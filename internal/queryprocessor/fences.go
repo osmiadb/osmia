@@ -11,9 +11,11 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -157,20 +159,23 @@ func batchUnfence(parsed []*syntax.Parsed) commitrequest.FenceTransition {
 	return t
 }
 
-// admitBatch checks idempotency replay before statement authorization and
-// tenant fencing for the run of batch b in tx. On a cache hit of a valid 0x05
-// record (including a matching post-UNFENCE fenced record), admitBatch ends
-// the run via replay before authorizing steps or executing a leading FENCE
-// TENANT. When not replayed, admitBatch authorizes every step of a data batch
-// against the live auth snapshot before executing a leading FENCE TENANT and
-// before deciding or rejecting the tenant fence, so PERMISSION_DENIED precedes
-// TENANT_FENCED and unauthorized batches never mutate the fence. It returns the
-// result of the first statement when it ran it, and reports done when the
-// record of the key ended the run.
+// admitBatch checks idempotency replay before statement authorization,
+// tenant fencing, and DISK_FULL admission for the run of batch b in tx. On a
+// cache hit of a valid 0x05 record (including a matching post-UNFENCE fenced
+// record), admitBatch ends the run via replay before authorizing steps,
+// executing a leading FENCE TENANT, or rejecting on DISK_FULL. When not
+// replayed, admitBatch authorizes every step of a data batch against the live
+// auth snapshot before executing a leading FENCE TENANT, before deciding or
+// rejecting the tenant fence, and before checking DISK_FULL idempotency TTL,
+// so PERMISSION_DENIED precedes TENANT_FENCED and both precede DISK_FULL. It
+// returns the result of the first statement when it ran it, and reports done
+// when the record of the key ended the run.
 func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (first *exec.Result, done bool, err error) {
 	if b.auth == nil {
 		return nil, false, dberr.Internal(errors.New("batch authorization is missing"))
 	}
+	b.diskFull = diskfull.TxSummary{}
+	hasKey, keyTTL := batchKeyTTL(b.key)
 	tn := tx.Tenant()
 	if _, ok := tn.Get(); !ok {
 		done, err = p.recorded(tx, *b)
@@ -180,7 +185,7 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 		if err := p.auth.batchSteps(ctx, tx, b); err != nil {
 			return nil, false, err
 		}
-		return nil, false, nil
+		return nil, false, diskfull.CheckIdempotencyTTL(diskfull.IsFull(p.diskFull), hasKey, keyTTL)
 	}
 	tx.RequireFence(b.fence, b.fenceCaller)
 	cur, fenced, err := interactive.FenceAt(tx.Lookup, tn)
@@ -209,7 +214,10 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 		if err != nil {
 			return nil, false, AtStep(0, err)
 		}
-		res, err := execute(tx, p.plans, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil, nil, nil, pre, sa, nil)
+		postLookup := func(class bind.DiskFullClass) error {
+			return diskfull.AdmitStep(diskfull.IsFull(p.diskFull), b.hasDDL, &b.diskFull, class, b.parsed[0].Statement)
+		}
+		res, err := execute(tx, p.plans, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil, nil, nil, pre, sa, nil, postLookup)
 		if err != nil {
 			return nil, false, AtStep(0, err)
 		}
@@ -226,6 +234,9 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 		if done, err = p.recorded(tx, *b); done || err != nil {
 			return nil, done, err
 		}
+	}
+	if err := diskfull.CheckIdempotencyTTL(diskfull.IsFull(p.diskFull), hasKey, keyTTL); err != nil {
+		return nil, false, err
 	}
 	return first, false, nil
 }

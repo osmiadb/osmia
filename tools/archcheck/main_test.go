@@ -706,6 +706,7 @@ func TestCheckKeepsTheHarnessChecksAwayFromTheLiveServer(t *testing.T) {
 				module + "/test/harness/check/checkcore",
 				module + "/test/harness/check/consumercheck",
 				module + "/test/harness/check/ddlcheck",
+				module + "/test/harness/check/diskfullcheck",
 				module + "/test/harness/check/fencecheck",
 				module + "/test/harness/check/idempotency",
 				module + "/test/harness/check/outboxcheck",
@@ -740,6 +741,27 @@ func TestCheckKeepsTheHarnessChecksAwayFromTheLiveServer(t *testing.T) {
 	}
 }
 
+func TestCheckBlocksDiskfullcheckFromImportingQueryprocessor(t *testing.T) {
+	pkgs := []Package{
+		{
+			ImportPath: module + "/test/harness/check/diskfullcheck",
+			Imports: []string{
+				module + "/test/harness/check/checkcore",
+				module + "/test/harness/history",
+				prefix + "queryprocessor",
+				prefix + "queryprocessor/internal/diskfull",
+			},
+		},
+	}
+	want := []string{
+		"test/harness/check/diskfullcheck imports internal/queryprocessor; " + checkPolicy,
+		"test/harness/check/diskfullcheck imports internal/queryprocessor/internal/diskfull; " + checkPolicy,
+	}
+	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
+		t.Errorf("check =\n%q\nwant\n%q", got, want)
+	}
+}
+
 func TestCheckEnforcesTheHarnessCheckStarTopology(t *testing.T) {
 	pkgs := []Package{
 		{
@@ -751,6 +773,7 @@ func TestCheckEnforcesTheHarnessCheckStarTopology(t *testing.T) {
 				module + "/test/harness/check/checkcore",
 				module + "/test/harness/check/consumercheck",
 				module + "/test/harness/check/ddlcheck",
+				module + "/test/harness/check/diskfullcheck",
 				module + "/test/harness/check/fencecheck",
 				module + "/test/harness/check/idempotency",
 				module + "/test/harness/check/outboxcheck",

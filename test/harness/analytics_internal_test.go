@@ -126,7 +126,7 @@ func analyticsScript(t *testing.T) ([]history.Op, []history.Commit, map[string]i
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vs := check.CheckStop(stop); len(vs) > 0 {
+	if vs := check.CheckStop(stop, nil); len(vs) > 0 {
 		t.Fatalf("the server of the script stopped by itself: %v", vs)
 	}
 	ops, err := history.Ops(rec.history())

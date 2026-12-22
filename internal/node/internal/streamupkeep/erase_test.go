@@ -89,6 +89,7 @@ func TestEraseStepCheckpointsWhenNeedsCheckpoint(t *testing.T) {
 			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
+			DiskFull: nil,
 		})
 		r.Start()
 		t.Cleanup(func() { _ = r.Close() })
@@ -150,6 +151,7 @@ func TestRetireStepSyncsDropsAndRetriesOnFailure(t *testing.T) {
 			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
+			DiskFull: nil,
 		})
 		r.Start()
 		t.Cleanup(func() { _ = r.Close() })

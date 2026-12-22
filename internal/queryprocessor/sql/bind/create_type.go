@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
@@ -48,7 +49,7 @@ func (b ddlBinder) bindCreateType(s *syntax.CreateType) (Statement, error) {
 	}
 	if found {
 		if s.IfNotExists {
-			return &Nothing{}, nil
+			return &Nothing{Kind: statements.CreateType, Class: DiskFullRejectClient}, nil
 		}
 		return nil, dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the namespace %s already has an object with the name of the type %s", schemaIdent(s.Name.Schema), fullID),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectNominalType),
@@ -86,7 +87,7 @@ func (b ddlBinder) bindDropType(s *syntax.DropType) (Statement, error) {
 	nt, ns, nsName, err := nominalTypeDesc(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
-			return &Nothing{}, nil
+			return &Nothing{Kind: statements.DropType, Class: DiskFullAdmitCatalogDrop}, nil
 		}
 		return nil, err
 	}

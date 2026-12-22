@@ -129,6 +129,8 @@ type Bound struct {
 	Sysviews []SysviewReq
 	// RequiresAdmin is true for statements that require the admin role.
 	RequiresAdmin bool
+	// DiskFullClass is the DISK_FULL admission classification of Statement.
+	DiskFullClass DiskFullClass
 }
 
 // deferredParam records a bare '?' in a SELECT item whose type may be inferred

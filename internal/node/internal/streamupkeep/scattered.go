@@ -743,6 +743,7 @@ func (r *Runner) retireScattered(ctx context.Context, st *shardState, v *statema
 				Writes:             []commitrequest.Range{commitrequest.Point(diffPendingKey), commitrequest.Point(streamkey.StreamEndKey(d.id))},
 				Mutations:          muts,
 				BaseCatalogVersion: ids.CatalogVersion(v.CatalogVersion()),
+				DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 			}, nil
 		},
 		Committed: func(_ context.Context, _ commitrequest.Answer) error {

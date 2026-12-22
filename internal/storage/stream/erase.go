@@ -116,6 +116,9 @@ type LiveTimeline struct {
 	// FreeSpace returns available disk bytes for room checks before rewriting a
 	// segment, or None when unavailable or in memory.
 	FreeSpace func() (opt.Val[uint64], error)
+	// OnReclaim runs after Reclaim or Maintain releases s.reclaiming when at
+	// least one file was removed or rewritten.
+	OnReclaim func()
 }
 
 func (LiveTimeline) isTimelineMode() {}
@@ -278,13 +281,20 @@ func (s *Store) sealDueTailsLocked(now time.Duration) (bool, error) {
 // previous-generation files, and rewrites segments due for 50% compaction or
 // EraseRewriteAge under the shared RewriteGate and FreeSpace check.
 func (s *Store) Maintain(durableLSN, minOpenViewLSN logentry.LSN) (res MaintenanceResult, err error) {
-	defer func() { s.reportIfBroken(err) }()
+	var reclaimed bool
+	defer func() {
+		s.reportIfBroken(err)
+		if err == nil && reclaimed && s.live != nil && s.live.OnReclaim != nil {
+			s.live.OnReclaim()
+		}
+	}()
 	s.reclaiming.Lock()
 	defer s.reclaiming.Unlock()
-	return s.reclaim(durableLSN, minOpenViewLSN)
+	res, reclaimed, err = s.reclaim(durableLSN, minOpenViewLSN)
+	return res, err
 }
 
-func (s *Store) reclaim(durableLSN, minOpenViewLSN logentry.LSN) (MaintenanceResult, error) {
+func (s *Store) reclaim(durableLSN, minOpenViewLSN logentry.LSN) (MaintenanceResult, bool, error) {
 	ready := func(lsn logentry.LSN) bool { return lsn <= durableLSN && lsn < minOpenViewLSN }
 	var now time.Duration
 	if s.live != nil {
@@ -293,14 +303,14 @@ func (s *Store) reclaim(durableLSN, minOpenViewLSN logentry.LSN) (MaintenanceRes
 	var res MaintenanceResult
 	jobs, sealed, removed, err := s.remove(ready, now)
 	if err != nil {
-		return MaintenanceResult{}, err
+		return MaintenanceResult{}, false, err
 	}
 	res.DidWork = sealed || removed
 	ranJob := false
 	for _, job := range jobs {
 		skipped, err := s.compact(job)
 		if err != nil {
-			return MaintenanceResult{}, err
+			return MaintenanceResult{}, false, err
 		}
 		if skipped {
 			res.RoomBlocked = true
@@ -314,7 +324,7 @@ func (s *Store) reclaim(durableLSN, minOpenViewLSN logentry.LSN) (MaintenanceRes
 			now = s.live.Now()
 		}
 		if _, _, _, err := s.remove(ready, now); err != nil {
-			return MaintenanceResult{}, err
+			return MaintenanceResult{}, false, err
 		}
 	}
 	if s.live != nil {
@@ -327,7 +337,7 @@ func (s *Store) reclaim(durableLSN, minOpenViewLSN logentry.LSN) (MaintenanceRes
 	if res.RoomBlocked {
 		res.NextAfter = opt.Some(storagefixed.RoomRetryInterval)
 	}
-	return res, nil
+	return res, removed || ranJob, nil
 }
 
 // DeletedStamps returns all segments currently carrying an erasure uptime

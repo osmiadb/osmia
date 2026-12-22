@@ -203,6 +203,9 @@ var registry = []Entry{
 	{Name: BitmapOrderStreamPivot, GoIdent: "BitmapOrderStreamPivot", Kind: PortScene, Description: "a walk of the 0x00 entries of the first ORDER BY column over the candidates of WHERE pivots to CandidateTopK over the rest of the candidates after OrderStreamProbeLimit entries"},
 	{Name: DiskFullRejected, GoIdent: "DiskFullRejected", Kind: PortScene, Description: "The Adjudicator rejects a write with DISK_FULL because free disk space is below disk_write_stop_bytes"},
 	{Name: DiskFullResumed, GoIdent: "DiskFullResumed", Kind: PortScene, Description: "The disk space monitor leaves DISK_FULL after free disk space returns to at least disk_write_stop_bytes"},
+	{Name: DiskFullReclaimAdmitted, GoIdent: "DiskFullReclaimAdmitted", Kind: PortScene, Description: "A reclaiming or exempt client write commits while free disk space is below disk_write_stop_bytes"},
+	{Name: ScheduleBlockedDiskFull, GoIdent: "ScheduleBlockedDiskFull", Kind: PortScene, Description: "The Adjudicator records blocked_reason = 'DISK_FULL' on a due Schedule without firing or skipping ticks while DISK_FULL is active"},
+	{Name: ScheduleSkipsWhenDiskFull, GoIdent: "ScheduleSkipsWhenDiskFull", Kind: PortDefect, Description: "The automatic firing of a Schedule while DISK_FULL is active counts scheduled times as 'MISSED' instead of waiting with blocked_reason = 'DISK_FULL'"},
 }
 
 // retired holds the names that entries of the registry had before, and that

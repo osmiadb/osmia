@@ -220,6 +220,7 @@ func (n *Node) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {
 				Writes:             []commitrequest.Range{commitrequest.Point(key)},
 				Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: data}},
 				BaseCatalogVersion: ids.CatalogVersion(catVer),
+				DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 			}, nil
 		},
 		Committed: func(ctx context.Context, ans commitrequest.Answer) error {

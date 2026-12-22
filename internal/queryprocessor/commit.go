@@ -12,12 +12,14 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // errConflict is the failure of the commit of a transaction that conflicts:
@@ -219,7 +221,7 @@ type send func(context.Context, commitrequest.Request) (commitrequest.Answer, er
 //
 // The entry joins the group of the entries that the Journal makes durable
 // together, so the commits that arrive together share one sync.
-func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (ver logentry.LSN, committed bool, err error) {
+func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, diskFullPolicy commitrequest.DiskFullPolicy) (ver logentry.LSN, committed bool, err error) {
 	if err := tx.CheckLive(); err != nil {
 		return 0, false, abort(tx, err)
 	}
@@ -232,6 +234,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (v
 		return 0, false, abort(tx, err)
 	}
 	req.Tenant = sharedrefs.RefTenant(tx.Tenant())
+	req.DiskFullPolicy = diskFullPolicy
 	if p.holdsShared() {
 		if err = sharedData(&req, tx.PostStepSnapshot().Get, tx.SnapshotCatalog()); err != nil {
 			return 0, false, abort(tx, err)
@@ -241,6 +244,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (v
 		return 0, false, err
 	}
 	for {
+		fullAtSend := diskfull.IsFull(p.diskFull)
 		ans, err := send(ctx, req)
 		if err != nil {
 			return 0, false, p.fenceError(tx.Tenant(), err)
@@ -263,6 +267,9 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (v
 		}
 		if failure != nil {
 			return 0, false, failure
+		}
+		if fullAtSend && req.DiskFullPolicy == commitrequest.DiskFullAdmitClient {
+			testport.Scene(testport.DiskFullReclaimAdmitted)
 		}
 		// Each entry keeps more old versions for the live snapshots, so the
 		// snapshots that passed their limit end here.

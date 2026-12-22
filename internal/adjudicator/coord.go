@@ -283,10 +283,11 @@ func (c *streamCache) newRun(loads *streamLoads, now time.Time, nextLSN logentry
 		byID:        map[logentry.StreamID]*runStream{},
 	}
 	sch := &scheduleDecider{
-		kv:    stage,
-		now:   epochNow,
-		set:   set,
-		newID: c.newID,
+		kv:       stage,
+		now:      epochNow,
+		set:      set,
+		newID:    c.newID,
+		diskFull: c.diskFull,
 		str: scheduleStreamHooks{
 			ensureStream: str.ensureStream,
 			shardEvents:  str.shardEvents,

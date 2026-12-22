@@ -12,9 +12,11 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -104,14 +106,15 @@ func (p *Processor) interactiveDeps() interactive.Deps[Step] {
 		NewTxCustomShared: func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx {
 			return txn.NewWithShared(s, shared, p.txLeader(nil), req)
 		},
-		CommitTx: func(ctx context.Context, tx *txn.Tx) error {
-			_, _, err := p.commitCatalog(ctx, tx, p.adj.Commit)
+		CommitTx: func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy) error {
+			_, _, err := p.commitCatalog(ctx, tx, p.adj.Commit, policy)
 			if c, ok := errors.AsType[conflictError](err); ok {
 				return p.conflicted(ctx, tx.Preconditions(), c)
 			}
 			return err
 		},
 		FenceError:  p.fenceError,
+		DiskFull:    p.diskFull,
 		RunStep:     p.runInteractiveStep,
 		TxCommitted: func() { p.metrics.TxCommitted(kindInteractive) },
 	}
@@ -137,11 +140,16 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 	if !changes {
 		before = hooks.Before
 	}
+	postLookup := func(class bind.DiskFullClass) error {
+		return hooks.AdmitDiskFull(func(sum *diskfull.TxSummary) error {
+			return diskfull.AdmitStep(diskfull.IsFull(p.diskFull), false, sum, class, parsed.Statement)
+		})
+	}
 	sa, err := p.auth.interactiveAuth(tx.Account().Request().Context(), tx, hooks.Cap, parsed.Statement.Kind())
 	if err != nil {
 		return exec.Result{}, err
 	}
-	res, err := execute(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, sa, before)
+	res, err := execute(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, sa, before, postLookup)
 	if err == nil {
 		err = hooks.After(changes)
 	}

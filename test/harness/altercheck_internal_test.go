@@ -424,7 +424,7 @@ func TestCheckTransactionsReportsAWriteWithTheOldDefaultAcrossSetDefault(t *test
 	}
 	txAcross.Straddle = opt.Some(workload.StraddleUsedPartWrite)
 	edited[partsOpAcross].Request.Body = txAcross
-	onlineReports(t, check.CheckOnlineChanges(nil, edited), "TX-3", "operation 1, a Transaction of the kind used_part_write across the change of operation 2, committed")
+	onlineReports(t, check.CheckOnlineChanges(nil, edited, nil), "TX-3", "operation 1, a Transaction of the kind used_part_write across the change of operation 2, committed")
 }
 
 // TestCheckTransactionsReportsATypeMismatchThatNoStateGives edits the
@@ -709,12 +709,12 @@ func TestAlterPlanCoversDataShardPartAndBitmapIndexStraddles(t *testing.T) {
 		{ID: 0, Worker: 0, Invoked: 0, Ended: 3, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some(workload.AltOwnTenant), Body: history.TransactionRequest{Straddle: opt.Some(workload.StraddleIndexScannedWrite)}}},
 		dropOp,
 	}
-	onlineReports(t, check.CheckOnlineChanges(nil, badCommit), "TX-3", "index_scanned_write", "committed", "TX_CONFLICT")
+	onlineReports(t, check.CheckOnlineChanges(nil, badCommit, nil), "TX-3", "index_scanned_write", "committed", "TX_CONFLICT")
 	goodConflict := []history.Op{
 		{ID: 0, Worker: 0, Invoked: 0, Ended: 3, Outcome: history.Fail, Reason: reasons.TxConflict.Reason(), Request: &history.Request{Tenant: opt.Some(workload.AltOwnTenant), Body: history.TransactionRequest{Straddle: opt.Some(workload.StraddleIndexScannedWrite)}}},
 		dropOp,
 	}
-	if vs := check.CheckOnlineChanges(nil, goodConflict); len(vs) > 0 {
+	if vs := check.CheckOnlineChanges(nil, goodConflict, nil); len(vs) > 0 {
 		t.Errorf("CheckOnlineChanges on TX_CONFLICT StraddleIndexScannedWrite = %v, want none", vs)
 	}
 }

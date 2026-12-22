@@ -156,4 +156,7 @@ const (
 	BitmapOrderStreamPivot       = "bitmap_order_stream_pivot"
 	DiskFullRejected             = "disk_full_rejected"
 	DiskFullResumed              = "disk_full_resumed"
+	DiskFullReclaimAdmitted      = "disk_full_reclaim_admitted"
+	ScheduleBlockedDiskFull      = "schedule_blocked_disk_full"
+	ScheduleSkipsWhenDiskFull    = "schedule_skips_when_disk_full"
 )

@@ -250,7 +250,7 @@ func clServerRun(t *testing.T, script func(l workload.TxLoad, p *workload.Planne
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vs := check.CheckStop(stop); len(vs) > 0 {
+	if vs := check.CheckStop(stop, nil); len(vs) > 0 {
 		t.Fatalf("the server stopped by itself: %v", vs)
 	}
 	mr, err := readMultiCommits(Context(t), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))

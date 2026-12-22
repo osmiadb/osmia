@@ -40,6 +40,7 @@ func TestAdjudicatorReadChunkWiredToStorageView(t *testing.T) {
 		Snapshot:           n1.global.log.CommittedLSN(),
 		BaseCatalogVersion: ids.CatalogVersion(n1.global.catalogVersion()),
 		BitmapEdits:        []commitrequest.BitmapEdit{{Key: chunkKey, Set: []uint16{10}}},
+		DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 	})
 	if err != nil || ans1.Kind != commitrequest.Committed {
 		_ = n1.Close(t.Context(), false)
@@ -65,6 +66,7 @@ func TestAdjudicatorReadChunkWiredToStorageView(t *testing.T) {
 		Snapshot:           n2.global.log.CommittedLSN(),
 		BaseCatalogVersion: ids.CatalogVersion(n2.global.catalogVersion()),
 		BitmapEdits:        []commitrequest.BitmapEdit{{Key: chunkKey, Set: []uint16{25}}},
+		DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 	})
 	if err != nil || ans2.Kind != commitrequest.Committed {
 		t.Fatalf("Commit 2 = %+v, %v", ans2, err)

@@ -65,7 +65,7 @@ func checkSerial(ctx context.Context, dir string, c *check.TxChecker, state hist
 		return nil, err
 	}
 	vs = check.CheckSerial(c.Ops(), steps)
-	if sv := check.CheckStop(stop); len(sv) > 0 {
+	if sv := check.CheckStop(stop, nil); len(sv) > 0 {
 		// The server stopped by itself, so its state does not hold every
 		// step.
 		for k := range sv {

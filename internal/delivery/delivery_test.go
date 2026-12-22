@@ -109,7 +109,7 @@ type fakeShards struct {
 	metaErrFn   func(key []byte) error
 	streamErrFn func(stream logentry.StreamID, pos uint64) error
 	viewsClosed int
-	commitFn    func(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, tn keyspace.Tenant) (commitrequest.Answer, error)
+	commitFn    func(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, tn keyspace.Tenant, policy commitrequest.DiskFullPolicy) (commitrequest.Answer, error)
 }
 
 func newFakeShards(t *testing.T) *fakeShards {
@@ -235,12 +235,12 @@ func (f *fakeShards) ConsumerStream(_ ids.ShardID, id ids.ObjectID) (opt.Val[log
 	return opt.Some(st), nil
 }
 func (f *fakeShards) WaitApplied(context.Context, ids.ShardID, logentry.LSN) error { return nil }
-func (f *fakeShards) Commit(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, tn keyspace.Tenant) (commitrequest.Answer, error) {
+func (f *fakeShards) Commit(ctx context.Context, shardID ids.ShardID, op commitrequest.StreamOp, tn keyspace.Tenant, policy commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
 	f.mu.Lock()
 	fn := f.commitFn
 	f.mu.Unlock()
 	if fn != nil {
-		return fn(ctx, shardID, op, tn)
+		return fn(ctx, shardID, op, tn, policy)
 	}
 	return commitrequest.Answer{Kind: commitrequest.Committed}, nil
 }
@@ -308,7 +308,7 @@ func TestDeliveryDecodesAndSkipsMissingEvent(t *testing.T) {
 			2: encodeTestEvent(t, fs.columns[fakeStreamID], []byte("ok"), false),
 		}
 		delivered := false
-		fs.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant) (commitrequest.Answer, error) {
+		fs.commitFn = func(_ context.Context, shardID ids.ShardID, op commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
 			if shardID != fakeGlobalShard || delivered {
 				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
 			}
@@ -370,7 +370,7 @@ func TestWorkerDetachBetweenCommitAndGive(t *testing.T) {
 			t.Fatal(err)
 		}
 		detached, last := false, false
-		fs.commitFn = func(_ context.Context, shardID ids.ShardID, _ commitrequest.StreamOp, _ keyspace.Tenant) (commitrequest.Answer, error) {
+		fs.commitFn = func(_ context.Context, shardID ids.ShardID, _ commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
 			if shardID != fakeGlobalShard || detached {
 				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
 			}
@@ -456,7 +456,7 @@ func TestExtendChecksOrderAndReceipts(t *testing.T) {
 			t.Fatalf("valid delivery extend: %v", err)
 		}
 		// Fenced at commit time.
-		fs.commitFn = func(context.Context, ids.ShardID, commitrequest.StreamOp, keyspace.Tenant) (commitrequest.Answer, error) {
+		fs.commitFn = func(context.Context, ids.ShardID, commitrequest.StreamOp, keyspace.Tenant, commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
 			return commitrequest.Answer{}, &commitrequest.FenceRejected{Fenced: true, FenceID: [16]byte{9}}
 		}
 		if err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnA, Receipt: validDelivery}, 0); reasonOf(err) != reasons.TenantFenced {
@@ -526,7 +526,7 @@ func TestDeliveryStreamEventErrorAbortsAndDetaches(t *testing.T) {
 		}
 		var commitMu sync.Mutex
 		delivered := false
-		fs.commitFn = func(_ context.Context, shardID ids.ShardID, _ commitrequest.StreamOp, _ keyspace.Tenant) (commitrequest.Answer, error) {
+		fs.commitFn = func(_ context.Context, shardID ids.ShardID, _ commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
 			commitMu.Lock()
 			defer commitMu.Unlock()
 			if shardID != fakeGlobalShard || delivered {

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/diskfullcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
@@ -79,8 +80,9 @@ func onlineViolation(invariant, format string, args ...any) history.Violation {
 // (keptConflicting).
 //
 // frames are the committed CommitLog frames of every shard in their order,
-// and ops the history of the run.
-func CheckOnlineChanges(frames []commitlog.FrameEntry, ops []history.Op) []history.Violation {
+// ops the history of the run, and windows the life-scoped DiskSpaceWindow
+// marks recorded during the run.
+func CheckOnlineChanges(frames []commitlog.FrameEntry, ops []history.Op, windows []history.DiskSpaceWindow) []history.Violation {
 	alters := map[string]bool{}
 	for _, op := range ops {
 		if op.Request != nil && immediateAlters(op.Request.Steps()) {
@@ -89,7 +91,7 @@ func CheckOnlineChanges(frames []commitlog.FrameEntry, ops []history.Op) []histo
 			}
 		}
 	}
-	vs := append(checkStraddles(ops), checkPlanned(ops)...)
+	vs := append(checkStraddles(ops, windows), checkPlanned(ops, windows)...)
 	prefix, err := keyspace.IdempotencyKeyPrefix(keyspace.NoTenant())
 	if err != nil {
 		return append(vs, onlineViolation("OP-1", "the prefix of the records of the idempotency keys does not encode: %v", err))
@@ -217,7 +219,7 @@ func straddleOf(ops []history.Op, i int) (st straddleRun, ok bool) {
 
 const committed = checkcore.StraddleCommitted
 
-func checkStraddles(ops []history.Op) []history.Violation {
+func checkStraddles(ops []history.Op, windows []history.DiskSpaceWindow) []history.Violation {
 	var vs []history.Violation
 	for i := range ops {
 		st, ok := straddleOf(ops, i)
@@ -232,6 +234,7 @@ func checkStraddles(ops []history.Op) []history.Violation {
 		case got == committed:
 			vs = append(vs, onlineViolation("TX-3", "operation %d, a Transaction of the kind %s across the change of operation %d, committed, and the change gives it %s, as its run after the change in the commit order fails or gives another result", st.Tx.ID, straddle, st.Change.ID, want))
 		case workload.NoAnswer(got):
+		case got == reasons.DiskFull.Reason() && diskfullcheck.PossiblyFull(windows, st.Tx.Invoked, st.Tx.Ended):
 		default:
 			vs = append(vs, onlineViolation("OP-1", "operation %d, a Transaction of the kind %s across the change of operation %d, failed with %s, and the change gives it %s: %s", st.Tx.ID, straddle, st.Change.ID, got, want, strings.TrimSpace(st.Tx.Error)))
 		}
@@ -276,7 +279,7 @@ func keptConflicting(op history.Op) bool {
 // (noAnswer), and a batch that kept conflicting (keptConflicting), are no
 // violation. A request that does not succeed by its plan ends the check of
 // the life, as the requests after it need it.
-func checkPlanned(ops []history.Op) []history.Violation {
+func checkPlanned(ops []history.Op, windows []history.DiskSpaceWindow) []history.Violation {
 	var vs []history.Violation
 	broken := map[int]bool{}
 	for _, op := range ops {
@@ -290,6 +293,8 @@ func checkPlanned(ops []history.Op) []history.Violation {
 		case broken[life], op.Outcome == history.OK:
 		case op.Outcome == history.Fail && hasFail && op.Reason == failsWith:
 		case op.Outcome == history.Fail && (workload.NoAnswer(op.Reason) || keptConflicting(op)):
+			broken[life] = true
+		case op.Outcome == history.Fail && op.Reason == reasons.DiskFull.Reason() && diskfullcheck.PossiblyFull(windows, op.Invoked, op.Ended):
 			broken[life] = true
 		case op.Outcome == history.Fail && oldDefinition[op.Reason]:
 			vs = append(vs, onlineViolation("SH-3", "operation %d of the worker of the changes, with the catalog version %q of the changes before it, which succeeded, failed with %s, an error of a definition before them: %s", op.ID, minCat, op.Reason, strings.TrimSpace(op.Error)))

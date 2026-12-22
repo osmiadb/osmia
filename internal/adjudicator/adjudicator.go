@@ -662,7 +662,7 @@ func Start(c Config) *Adjudicator {
 	a.appendedAtomic.Store(uint64(c.Floor))
 	a.streams.cons = newConsumers(source, ready, c.CatalogVersion)
 	a.streams.cons.fences = a.fences
-	a.streams.newID = lc.NewV7
+	a.streams.newID, a.streams.diskFull = lc.NewV7, c.IsDiskFull
 	a.streams.outbox = outboxstage.NewConfig(c.ShardID, c.ShardMapEpoch, commitrequest.OutboxQuotas())
 	if c.MaxConsumerSchedBytes > 0 {
 		a.streams.cons.maxBytes = c.MaxConsumerSchedBytes

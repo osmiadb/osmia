@@ -99,6 +99,9 @@ const (
 	// defectSkipsWhenBufferFull makes a firing with no room count the times
 	// as missed in place of waiting.
 	defectSkipsWhenBufferFull = "schedule_skips_when_buffer_full"
+	// defectScheduleSkipsWhenDiskFull makes a firing during DISK_FULL count
+	// the times as missed in place of waiting with blocked_reason = 'DISK_FULL'.
+	defectScheduleSkipsWhenDiskFull = "schedule_skips_when_disk_full"
 	// defectFiresWhilePaused makes a firing ignore the pause.
 	defectFiresWhilePaused = "schedule_fires_while_paused"
 	// defectFiresWhileStillRunning makes a firing ignore the last tick that

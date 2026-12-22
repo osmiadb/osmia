@@ -51,7 +51,7 @@ func runDefectScript(t *testing.T, reqs []workload.TxOp, defects []string) ([]hi
 	if err := errors.Join(loadErr, stopErr); err != nil {
 		t.Fatal(err)
 	}
-	if vs := check.CheckStop(stop); len(vs) > 0 {
+	if vs := check.CheckStop(stop, nil); len(vs) > 0 {
 		t.Fatalf("the server stopped by itself: %v", vs)
 	}
 	ops, err := history.Ops(rec.history())

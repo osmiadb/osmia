@@ -89,8 +89,9 @@ func TestCommitOfAbortedReturnsLeaderUnavailableWithoutRetry(t *testing.T) {
 			}},
 			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
 			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:       nil,
 		})
-		_, err := r.CommitOf(t.Context(), ids.ShardID("global"), commitrequest.ConsumerDeliver{Stream: 1, Consumer: 2, Max: 1}, keyspace.NoTenant())
+		_, err := r.CommitOf(t.Context(), ids.ShardID("global"), commitrequest.ConsumerDeliver{Stream: 1, Consumer: 2, Max: 1}, keyspace.NoTenant(), commitrequest.DiskFullRejectClient)
 		de, ok := errors.AsType[*dberr.Error](err)
 		if !ok || de.Reason() != reasons.LeaderUnavailable {
 			t.Fatalf("Commit(Aborted) err = %v, want LEADER_UNAVAILABLE", err)
@@ -129,8 +130,9 @@ func TestCommitOfBuildAgainWaitsForCatalogAndRetries(t *testing.T) {
 			}},
 			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
 			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:       nil,
 		})
-		ans, err := r.CommitOf(t.Context(), ids.ShardID("global"), commitrequest.ConsumerDeliver{Stream: 1, Consumer: 2, Max: 1}, keyspace.NoTenant())
+		ans, err := r.CommitOf(t.Context(), ids.ShardID("global"), commitrequest.ConsumerDeliver{Stream: 1, Consumer: 2, Max: 1}, keyspace.NoTenant(), commitrequest.DiskFullRejectClient)
 		if err != nil || ans.LSN != 3 {
 			t.Fatalf("Commit(BuildAgain) = (%+v, %v), want LSN 3", ans, err)
 		}
@@ -163,6 +165,7 @@ func TestUnknownShardReturnsErrorInsteadOfPanicking(t *testing.T) {
 			DataShards:     nil,
 			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
 			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:       nil,
 		})
 		unknown := ids.ShardID("meta")
 		if _, err := r.Source(unknown)(t.Context(), 0); err == nil {
@@ -171,7 +174,7 @@ func TestUnknownShardReturnsErrorInsteadOfPanicking(t *testing.T) {
 		if _, err := r.Stream(unknown, ids.ObjectID(1)); err == nil {
 			t.Error("Stream(meta) returned nil error, want error for unknown shard")
 		}
-		if _, err := r.CommitOf(t.Context(), unknown, commitrequest.ConsumerDeliver{Stream: 1, Consumer: 2, Max: 1}, keyspace.NoTenant()); err == nil {
+		if _, err := r.CommitOf(t.Context(), unknown, commitrequest.ConsumerDeliver{Stream: 1, Consumer: 2, Max: 1}, keyspace.NoTenant(), commitrequest.DiskFullRejectClient); err == nil {
 			t.Error("CommitOf(meta) returned nil error, want error for unknown shard")
 		}
 		sh := streamupkeep.Shard{

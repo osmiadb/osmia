@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -51,7 +52,7 @@ func (b ddlBinder) bindCreateTable(s *syntax.CreateTable) (Statement, error) {
 	}
 	if found {
 		if s.IfNotExists {
-			return &Nothing{}, nil
+			return &Nothing{Kind: statements.CreateTable, Class: DiskFullRejectClient}, nil
 		}
 		fullID := dberr.Qualified(schemaIdent(s.Name.Schema), dberr.IdentOf(s.Name.Name))
 		return nil, dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the namespace %s already has an object with the name of the table %s", schemaIdent(s.Name.Schema), fullID),
@@ -77,7 +78,7 @@ func (b ddlBinder) bindDropTable(s *syntax.DropTable) (Statement, error) {
 	t, _, err := table(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
-			return &Nothing{}, nil
+			return &Nothing{Kind: statements.DropTable, Class: DiskFullAdmitCatalogDrop}, nil
 		}
 		return nil, err
 	}

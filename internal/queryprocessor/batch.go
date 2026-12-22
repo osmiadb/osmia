@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
@@ -229,7 +230,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 		target = p.router.Global()
 	}
 	br := &batchRun{
-		parsed: parsed, pages: pages, steps: steps, fit: fit,
+		parsed: parsed, pages: pages, steps: steps, fit: fit, hasDDL: hasDDL,
 		readOnly: b.ReadOnly, dryRun: b.DryRun, fence: b.Fence, fenceCaller: fenceCaller,
 		auth: b.Auth,
 	}
@@ -337,6 +338,8 @@ type batchRun struct {
 	// readOnly and dryRun are the ReadOnly and DryRun of the Batch, fence
 	// its Fence, and fenceCaller the lazy resolver for the validated caller
 	// identity of FENCE TENANT.
+	hasDDL           bool
+	diskFull         diskfull.TxSummary
 	readOnly, dryRun bool
 	fence            fencetoken.Digest
 	fenceCaller      func() (keyspace.FenceCaller, error)
@@ -389,7 +392,7 @@ func (p *Processor) runUncommitted(ctx context.Context, b *batchRun) ([]exec.Res
 	if err != nil {
 		return nil, 0, abort(tx, err)
 	}
-	results, err := runSteps(ctx, p.auth, tx, b, p.lead, errDryRunDeferred, first)
+	results, err := runSteps(ctx, p.auth, tx, b, p.lead, errDryRunDeferred, first, diskfull.IsFull(p.diskFull))
 	if err = abort(tx, err); err != nil {
 		return nil, 0, err
 	}
@@ -518,7 +521,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 	}
 	b.runs++
 	start := p.wall.Now()
-	results, err := run(ctx, p.auth, tx, b, p.lead, first)
+	results, err := run(ctx, p.auth, tx, b, p.lead, first, diskfull.IsFull(p.diskFull))
 	b.took = p.wall.Now().Sub(start)
 	if d, ok := errors.AsType[commitrequest.CounterDeleted](err); ok {
 		// The run took a number of a counter that an entry after its
@@ -536,7 +539,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 			return nil, abort(tx, err)
 		}
 	}
-	ver, committed, err := p.commitCatalog(ctx, tx, p.adj.Commit)
+	ver, committed, err := p.commitCatalog(ctx, tx, p.adj.Commit, batchDiskFullPolicy(b))
 	if err != nil {
 		if c, ok := errors.AsType[conflictError](err); ok {
 			b.conflicted = tx.Preconditions()
@@ -665,7 +668,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		if err := p.again(s, *b); err != nil {
 			return nil, abort(tx, err)
 		}
-		results, err := run(ctx, p.auth, tx, b, p.lead, first)
+		results, err := run(ctx, p.auth, tx, b, p.lead, first, diskfull.IsFull(p.diskFull))
 		if err != nil {
 			return nil, abort(tx, err)
 		}
@@ -681,7 +684,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 			sent = true
 			return alone.Commit(ctx, req)
 		}
-		ver, committed, err := p.commitCatalog(ctx, tx, send)
+		ver, committed, err := p.commitCatalog(ctx, tx, send, batchDiskFullPolicy(b))
 		if err != nil {
 			if c, ok := errors.AsType[conflictError](err); ok {
 				b.conflicted = tx.Preconditions()
@@ -700,12 +703,20 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 	}
 }
 
+func newStepBinder(steps []Step) *stepbind.Resolver {
+	refs := make([]map[string]StepRef, len(steps))
+	for i, s := range steps {
+		refs[i] = s.StepParams
+	}
+	return stepbind.New(refs)
+}
+
 // run runs the steps of the batch b in tx, with the leader lead, and
 // returns the result of each step, as runSteps does. When the batch emits
 // events, the commit of tx completes the results, as complete does. first
 // is the result of the first step when it ran before, or nil.
-func run(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead exec.Leader, first *exec.Result) ([]exec.Result, error) {
-	results, err := runSteps(ctx, az, tx, b, lead, nil, first)
+func run(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead exec.Leader, first *exec.Result, full bool) ([]exec.Result, error) {
+	results, err := runSteps(ctx, az, tx, b, lead, nil, first, full)
 	if err != nil {
 		return nil, err
 	}
@@ -728,12 +739,19 @@ func run(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead exec.
 	return results, nil
 }
 
-func newStepBinder(steps []Step) *stepbind.Resolver {
-	refs := make([]map[string]StepRef, len(steps))
-	for i, s := range steps {
-		refs[i] = s.StepParams
+func batchDiskFullPolicy(b *batchRun) commitrequest.DiskFullPolicy {
+	hasKey, ttl := batchKeyTTL(b.key)
+	if b.diskFull.Admit(b.hasDDL) && (!hasKey || ttl <= diskfull.MaxIdempotencyTTL) {
+		return commitrequest.DiskFullAdmitClient
 	}
-	return stepbind.New(refs)
+	return commitrequest.DiskFullRejectClient
+}
+
+func batchKeyTTL(k *keyOfBatch) (bool, time.Duration) {
+	if k == nil {
+		return false, 0
+	}
+	return true, k.TTL
 }
 
 // runSteps runs the steps of the batch b in tx, with the leader lead, and
@@ -744,7 +762,7 @@ func newStepBinder(steps []Step) *stepbind.Resolver {
 // commit gives, or nil when the commit completes the results. first is the
 // result of the first step when it ran before, as admitBatch runs FENCE
 // TENANT, or nil.
-func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *exec.Result) ([]exec.Result, error) {
+func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *exec.Result, full bool) ([]exec.Result, error) {
 	if b.auth == nil {
 		return nil, dberr.Internal(errors.New("batch authorization is missing"))
 	}
@@ -766,7 +784,10 @@ func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead 
 		if err != nil {
 			return nil, AtStep(i, err)
 		}
-		res, err := execute(tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], results[:i], binder, pre, sa, nil)
+		postLookup := func(class bind.DiskFullClass) error {
+			return diskfull.AdmitStep(full, b.hasDDL, &b.diskFull, class, b.parsed[i].Statement)
+		}
+		res, err := execute(tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], results[:i], binder, pre, sa, nil, postLookup)
 		if err != nil {
 			return nil, AtStep(i, err)
 		}
@@ -817,7 +838,7 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 // goes to the client without the values that the commit gives the events of an
 // EMIT, and a RETURNING that reads them fails with deferred. readOnly is true
 // for a read-only transaction.
-func execute(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver, pre *preboundStep, sa stmtAuth, before func() error) (exec.Result, error) {
+func execute(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver, pre *preboundStep, sa stmtAuth, before func() error, postLookup func(bind.DiskFullClass) error) (exec.Result, error) {
 	if sa == nil {
 		return exec.Result{}, dberr.Internal(errors.New("statement authorization mode is missing"))
 	}
@@ -849,6 +870,11 @@ func execute(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Par
 	if before != nil {
 		if berr := before(); berr != nil {
 			return exec.Result{}, berr
+		}
+	}
+	if postLookup != nil {
+		if err := postLookup(cp.Bound.DiskFullClass); err != nil {
+			return exec.Result{}, err
 		}
 	}
 	mergedParams := s.Params

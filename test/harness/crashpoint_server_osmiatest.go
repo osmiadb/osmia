@@ -282,7 +282,7 @@ func recordServerScenarioWith(ctx context.Context, dir string, s Seed, smallThre
 	if err = errors.Join(loadErr, err); err != nil {
 		return nil, nil, err
 	}
-	if vs := check.CheckStop(stop); len(vs) > 0 {
+	if vs := check.CheckStop(stop, nil); len(vs) > 0 {
 		return nil, vs, nil
 	}
 	if _, err := populateServerScenario(ctx, sc, dir, ""); err != nil {
@@ -727,7 +727,7 @@ func (sc *serverScenario) evalUniqueDiskCrash(
 	// the harness sees the cut of a torn tail.
 	disk := vfs.NewRecording(crashed)
 	stopped := func(format string, args ...any) {
-		out.stoppedVs = check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf(format, args...)})
+		out.stoppedVs = check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf(format, args...)}, nil)
 	}
 	// A server makes its data directory and shards directory when they do not exist.
 	if _, err := disk.Stat(crashDataDir); errors.Is(err, fs.ErrNotExist) {
@@ -988,7 +988,7 @@ func (r *serverRestart) Apply(lsn logentry.LSN, data []byte) error {
 
 func (sc *serverScenario) recoverShardCrash(ctx context.Context, disk vfs.FS, sl journal.Log, sid ids.ShardID, prefix []history.Commit, committed logentry.LSN) shardCrashResult {
 	stopped := func(format string, args ...any) shardCrashResult {
-		return shardCrashResult{stoppedVs: check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf(format, args...)})}
+		return shardCrashResult{stoppedVs: check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf(format, args...)}, nil)}
 	}
 	m, merr := check.OpenMachine(disk, node.ShardDir(crashDataDir, sid), nil)
 	if merr != nil {

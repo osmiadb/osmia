@@ -52,6 +52,7 @@ func TestTheRetirementPassSkipsSyncDropsWhileDropSyncHoldIsOn(t *testing.T) {
 			Mutations:          dropMuts,
 			BaseCatalogVersion: ids.CatalogVersion(mcat),
 			CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
+			DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 		})
 		if err != nil || ans.Kind != commitrequest.Committed {
 			t.Fatalf("commit DROP STREAM on Meta = (%+v, %v)", ans, err)

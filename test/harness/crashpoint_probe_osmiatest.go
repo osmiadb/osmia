@@ -131,7 +131,7 @@ func runNodeResumptionProbes(ctx context.Context, sc *serverScenario, baseDisk *
 	exec := background.New(background.Options{Clock: clk, Stepped: true})
 	defer func() {
 		if cerr := exec.Close(); cerr != nil {
-			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("close probe executor: %v", cerr)})...)
+			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("close probe executor: %v", cerr)}, nil)...)
 		}
 	}()
 	n, err := node.Open(node.Options{
@@ -142,7 +142,7 @@ func runNodeResumptionProbes(ctx context.Context, sc *serverScenario, baseDisk *
 		Stop:     stopFn,
 	})
 	if err != nil {
-		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("node.Open failed after crash: %v", err)}), stats
+		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("node.Open failed after crash: %v", err)}, nil), stats
 	}
 	closed := false
 	defer func() {
@@ -168,7 +168,7 @@ func runNodeResumptionProbes(ctx context.Context, sc *serverScenario, baseDisk *
 
 	lead, err := n.Lead(ctx)
 	if err != nil {
-		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("node.Lead failed after crash: %v", err)}), stats
+		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("node.Lead failed after crash: %v", err)}, nil), stats
 	}
 
 	// Probe 1: Meta-ahead checkpoint -> CatalogSyncer.syncFromDiff convergence,
@@ -218,13 +218,13 @@ func probeCatalogConvergence(
 	var vs []history.Violation
 	metaV, err := n.ShardMachine(shardmap.MetaID).Views().View()
 	if err != nil {
-		return 0, nil, nil, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("open meta view after node.Lead: %v", err)})
+		return 0, nil, nil, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("open meta view after node.Lead: %v", err)}, nil)
 	}
 	metaVer := metaV.CatalogVersion()
 	metaDescs, metaNames, err := readCatalogFromView(metaV)
 	err = errors.Join(err, metaV.Close())
 	if err != nil {
-		return metaVer, nil, nil, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("read meta catalog after node.Lead: %v", err)})
+		return metaVer, nil, nil, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("read meta catalog after node.Lead: %v", err)}, nil)
 	}
 
 	for _, sid := range sc.shardIDs {
@@ -233,7 +233,7 @@ func probeCatalogConvergence(
 		}
 		v, verr := n.ShardMachine(sid).Views().View()
 		if verr != nil {
-			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("open shard %q view after node.Lead: %v", sid, verr)})...)
+			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("open shard %q view after node.Lead: %v", sid, verr)}, nil)...)
 			continue
 		}
 		if gotVer := v.CatalogVersion(); gotVer != metaVer {
@@ -270,7 +270,7 @@ func probeCatalogConvergence(
 		}
 
 		if cerr := v.Close(); cerr != nil {
-			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("close shard %q view after Probe 1: %v", sid, cerr)})...)
+			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("close shard %q view after Probe 1: %v", sid, cerr)}, nil)...)
 		}
 	}
 
@@ -711,7 +711,7 @@ func probeScheduledAndConsumer(
 	shard := shardmap.Default().ShardForTenant(ids.TenantTypeID(sqlmodel.TenantType), compactTenant)
 	v, err := n.ShardMachine(shard).Views().View()
 	if err != nil {
-		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("open the view of %s before Probe 4: %v", shard, err)}), false, false
+		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("open the view of %s before Probe 4: %v", shard, err)}, nil), false, false
 	}
 	if hasSchedStream {
 		sp := streamkey.StreamShardSchedSpan(schedID)
@@ -735,7 +735,7 @@ func probeScheduledAndConsumer(
 	}
 	err = errors.Join(err, v.Close())
 	if err != nil {
-		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("inspect %s before Probe 4: %v", shard, err)}), false, false
+		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("inspect %s before Probe 4: %v", shard, err)}, nil), false, false
 	}
 	if !hasDueSched && activeInflightBefore == 0 {
 		return nil, false, false
@@ -748,7 +748,7 @@ func probeScheduledAndConsumer(
 
 	v2, err := n.ShardMachine(shard).Views().View()
 	if err != nil {
-		return append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("open the view of %s after AdvanceTransitions: %v", shard, err)})...), false, false
+		return append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("open the view of %s after AdvanceTransitions: %v", shard, err)}, nil)...), false, false
 	}
 	if hasDueSched {
 		remainingDue := false
@@ -785,7 +785,7 @@ func probeScheduledAndConsumer(
 		}
 	}
 	if cerr := v2.Close(); cerr != nil {
-		vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("close the view of %s after Probe 4: %v", shard, cerr)})...)
+		vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("close the view of %s after Probe 4: %v", shard, cerr)}, nil)...)
 	}
 
 	if activeInflightBefore > 0 {
@@ -891,28 +891,28 @@ func probeAtomicWriteAndRecheckpoint(
 
 	*closed = true
 	if err := n.Close(ctx, true); err != nil {
-		vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("node.Close(checkpoint=true) failed after probes: %v", err)})...)
+		vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("node.Close(checkpoint=true) failed after probes: %v", err)}, nil)...)
 		return vs, didAtomicWrite
 	}
 	stopMu.Lock()
 	se := *stopErr
 	stopMu.Unlock()
 	if se != nil {
-		vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("node triggered stop callback during probes: %v", se)})...)
+		vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("node triggered stop callback during probes: %v", se)}, nil)...)
 		return vs, didAtomicWrite
 	}
 
 	// Reopen CommitLog and every shard's State Machine to verify AppliedLSN <= CommittedLSN.
 	cl, err := commitlog.Open(probeDisk, filepath.Join(crashDataDir, serverWALDir), commitlog.Options{})
 	if err != nil {
-		return append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("reopen CommitLog after re-checkpoint: %v", err)})...), didAtomicWrite
+		return append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("reopen CommitLog after re-checkpoint: %v", err)}, nil)...), didAtomicWrite
 	}
 	defer func() { _ = cl.Close() }()
 
 	for _, sid := range sc.shardIDs {
 		sl, serr := cl.Shard(sid)
 		if serr != nil {
-			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("reopen shard %q log after re-checkpoint: %v", sid, serr)})...)
+			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("reopen shard %q log after re-checkpoint: %v", sid, serr)}, nil)...)
 			continue
 		}
 		committed := sl.CommittedLSN()
@@ -920,23 +920,23 @@ func probeAtomicWriteAndRecheckpoint(
 
 		m, merr := check.OpenMachine(probeDisk, node.ShardDir(crashDataDir, sid), nil)
 		if merr != nil {
-			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("reopen shard %q state machine after re-checkpoint: %v", sid, merr)})...)
+			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("reopen shard %q state machine after re-checkpoint: %v", sid, merr)}, nil)...)
 			continue
 		}
 		stateLSN := m.AppliedLSN()
 		_, stateVs, corrupted, serr := shardState(sid, m.Machine)
 		vs = append(vs, stateVs...)
 		if serr != nil {
-			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("read the state of shard %q after re-checkpoint: %v", sid, serr)})...)
+			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("read the state of shard %q after re-checkpoint: %v", sid, serr)}, nil)...)
 		}
 		if cerr := closeChecked(m, corrupted); cerr != nil {
-			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("close shard %q state machine after re-checkpoint: %v", sid, cerr)})...)
+			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("close shard %q state machine after re-checkpoint: %v", sid, cerr)}, nil)...)
 		}
 		if stateLSN > committed {
 			vs = append(vs, check.CheckStop(check.Stop{
 				Stopped: true,
 				Cause:   fmt.Sprintf("after re-checkpoint shard %q AppliedLSN %d > CommittedLSN %d", sid, stateLSN, committed),
-			})...)
+			}, nil)...)
 		}
 	}
 

@@ -98,6 +98,7 @@ func newTestRunner(t *testing.T, clk clock.Clock, ex *background.Executor, m *st
 		RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 			return false, nil
 		},
+		DiskFull: nil,
 	})
 	return r, sh
 }
@@ -322,6 +323,7 @@ func TestWakeForCommitMoreWorkSurvivesMidPassWake(t *testing.T) {
 			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
+			DiskFull: nil,
 		})
 		r.Start()
 		t.Cleanup(func() {
@@ -387,6 +389,7 @@ func TestWakeForCommitConsumerSettleScopesRoomOnly(t *testing.T) {
 			RunSchedules: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
 				return false, nil
 			},
+			DiskFull: nil,
 		})
 		queueSettle := commitrequest.ConsumerSettle{Stream: 10, Consumer: 10, Action: commitrequest.SettleAck}
 		r.WakeForCommit(sh.ID, commitrequest.Request{StreamOps: []commitrequest.StreamOp{queueSettle}}, commitrequest.Answer{Kind: commitrequest.Committed}, nil)

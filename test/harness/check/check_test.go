@@ -369,7 +369,7 @@ func TestCheckStop(t *testing.T) {
 		}, []string{"EL-3"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			wantViolations(t, check.CheckStop(tc.stop(t)), "", tc.want...)
+			wantViolations(t, check.CheckStop(tc.stop(t), nil), "", tc.want...)
 		})
 	}
 }

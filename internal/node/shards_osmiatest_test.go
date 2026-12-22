@@ -150,6 +150,7 @@ func TestCatalogSyncerDoesNotCommitDuplicateCatalogVersionAfterCanceledWait(t *t
 		Mutations:          muts,
 		BaseCatalogVersion: ids.CatalogVersion(v1),
 		CatalogChange:      opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(v1))}),
+		DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 	})
 	if err != nil {
 		t.Fatalf("Adjudicator.Commit duplicate CatalogVersion: %v", err)

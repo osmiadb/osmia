@@ -45,6 +45,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
@@ -84,14 +85,15 @@ type FenceReader interface {
 	TenantFence(t keyspace.Tenant) (keyspace.TenantFence, bool, error)
 }
 
-// StepHooks runs fence checks around one interactive statement under the
-// session lock.
+// StepHooks runs fence and DISK_FULL checks around one interactive statement
+// under the session lock.
 //
 //exhaustruct:enforce
 type StepHooks struct {
-	Cap    auth.DataTxCap
-	Before func() error
-	After  func(changesFence bool) error
+	Cap           auth.DataTxCap
+	Before        func() error
+	AdmitDiskFull func(func(*diskfull.TxSummary) error) error
+	After         func(changesFence bool) error
 }
 
 // Deps supplies the narrow roles and callbacks used by Run and Session.
@@ -114,8 +116,9 @@ type Deps[S any] struct {
 	CatchUpCatalog    func(ctx context.Context, target logentry.LSN, shardIDs ...ids.ShardID) error
 	NewTx             func(s, shared *snapshots.Handle, req *account.Request) *txn.Tx
 	NewTxCustomShared func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx
-	CommitTx          func(ctx context.Context, tx *txn.Tx) error
+	CommitTx          func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy) error
 	FenceError        func(tn tenant.Key, err error) error
+	DiskFull          func() bool
 	RunStep           func(tx *txn.Tx, absStmtNum int, s S, readOnly bool, hooks StepHooks) (exec.Result, error)
 	TxCommitted       func()
 }
@@ -218,6 +221,9 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 		if done, err := it.recorded(); done || err != nil {
 			return err
 		}
+		if err := diskfull.CheckIdempotencyTTL(diskfull.IsFull(deps.DiskFull), true, key.TTL); err != nil {
+			return it.fail(err)
+		}
 	}
 	deps.Snapshots.Watch(s.Entry(), snapshots.HolderTransaction, it.expire)
 	stop := context.AfterFunc(ctx, func() { it.abort(ctx.Err()) })
@@ -247,6 +253,7 @@ type Session[S any] struct {
 	catalog  logentry.LSN
 	takeOver bool
 	cap      auth.DataTxCap
+	diskFull diskfull.TxSummary
 }
 
 // CatalogVersion returns the catalog version of the snapshot of the session.
@@ -277,6 +284,9 @@ func (it *Session[S]) stepHooks() StepHooks {
 	return StepHooks{
 		Cap:    it.cap,
 		Before: it.checkFence,
+		AdmitDiskFull: func(fn func(*diskfull.TxSummary) error) error {
+			return fn(&it.diskFull)
+		},
 		After: func(changes bool) error {
 			if changes {
 				if err := it.checkFence(); err != nil {
@@ -284,7 +294,14 @@ func (it *Session[S]) stepHooks() StepHooks {
 				}
 			}
 			if it.takeOver {
-				return it.recordedAfterTakeOver()
+				if err := it.recordedAfterTakeOver(); err != nil {
+					return err
+				}
+				if it.key != nil {
+					if err := diskfull.CheckIdempotencyTTL(diskfull.IsFull(it.deps.DiskFull), true, it.key.TTL); err != nil {
+						return err
+					}
+				}
 			}
 			return nil
 		},
@@ -302,13 +319,27 @@ func (it *Session[S]) commit(ctx context.Context) error {
 		it.end(err)
 		return it.err
 	}
+	var hasKey bool
+	var keyTTL time.Duration
+	if it.key != nil {
+		hasKey, keyTTL = true, it.key.TTL
+	}
+	admit, err := diskfull.AdmitInteractiveCommit(diskfull.IsFull(it.deps.DiskFull), it.diskFull, hasKey, keyTTL)
+	if err != nil {
+		it.end(err)
+		return it.err
+	}
+	policy := commitrequest.DiskFullRejectClient
+	if admit {
+		policy = commitrequest.DiskFullAdmitClient
+	}
 	wroteBeforeRecord := !tx.WroteNothing()
-	err := it.writeRecord()
+	err = it.writeRecord()
 	if shardID, ok := it.deps.CatchUpShard.Get(); err == nil && wroteBeforeRecord && ok {
 		err = it.deps.CatchUpRequested(ctx, shardID)
 	}
 	if err == nil {
-		err = it.deps.CommitTx(ctx, tx)
+		err = it.deps.CommitTx(ctx, tx, policy)
 	}
 	if err != nil {
 		it.end(err)

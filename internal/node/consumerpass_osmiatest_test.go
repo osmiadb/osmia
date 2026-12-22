@@ -163,7 +163,7 @@ func commitMetaCatalog(t *testing.T, n *Node, muts []logentry.Mutation) {
 	}
 	ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{
 		Snapshot: n.meta.log.CommittedLSN(), Writes: writes, Mutations: muts,
-		BaseCatalogVersion: ids.CatalogVersion(n.meta.catalogVersion()), CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+		BaseCatalogVersion: ids.CatalogVersion(n.meta.catalogVersion()), CatalogChange: opt.Some(commitrequest.CatalogChange{}), DiskFullPolicy: commitrequest.DiskFullAllowInternal,
 	})
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit the catalog = %+v, %v", ans, err)

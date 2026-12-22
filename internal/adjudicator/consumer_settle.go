@@ -266,6 +266,17 @@ func (s *consumerSettler) expireDeliveries(c *runConsumer, limit int) kvstage.St
 	if _, ab, ok := g.Done().Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
+	if !defectOn(defectDropsExpired) {
+		var moves []dlqMove
+		for i, x := range expired {
+			if items[i].f.DeliverCount >= c.def.MaxDeliver {
+				moves = append(moves, dlqMove{t: items[i].t, band: x.band, ev: items[i].f.Event})
+			}
+		}
+		if _, ab, ok := s.dlq.prefetchMoves(c, moves).Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
+	}
 	for i, x := range expired {
 		t, f := items[i].t, items[i].f
 		c.counts.Expired++

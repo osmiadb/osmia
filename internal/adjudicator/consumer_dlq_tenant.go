@@ -38,6 +38,12 @@ func (d *consumerDLQ) enforceTenantDLQSize(c *runConsumer, t *runCTenant, limit 
 	}
 	n := 0
 	most, has := c.def.DeadLetterMaxSizePerTenant.Get()
+	if has && t.stats.DLQCount > 0 && t.stats.HeldBytes() > most && limit > 0 {
+		target := []dlqEvictTarget{{t: t, excess: t.stats.HeldBytes() - most}}
+		if _, ab, ok := d.prefetchTenantEvictions(c, target, limit).Unwrap(); !ok {
+			return ab.Into[int]()
+		}
+	}
 	for has && t.stats.DLQCount > 0 && t.stats.HeldBytes() > most {
 		if n == limit {
 			d.core.setMore(true)
@@ -121,6 +127,17 @@ func (d *consumerDLQ) convergeTenantDLQ(c *runConsumer, limit int) kvstage.Step[
 	}
 	if _, ab, ok := g.Done().Unwrap(); !ok {
 		return ab.Into[struct{}]()
+	}
+	var over []dlqEvictTarget
+	for _, t := range tenants {
+		if t.stats.DLQCount > 0 && t.stats.HeldBytes() > most {
+			over = append(over, dlqEvictTarget{t: t, excess: t.stats.HeldBytes() - most})
+		}
+	}
+	if len(over) > 0 && limit > 0 {
+		if _, ab, ok := d.prefetchTenantEvictions(c, over, limit).Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
 	}
 	var next []byte
 	n := 0

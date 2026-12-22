@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // consumerDLQ decides dead-letter queue writes, redrives, deletes, and size,
@@ -296,9 +297,19 @@ func (d *consumerDLQ) enforceDLQSize(c *runConsumer, limit int) kvstage.Step[str
 	if defectOn(defectIgnoresDLQMaxSize) {
 		return kvstage.Ready(struct{}{})
 	}
+	most, ok := c.def.DeadLetterMaxSize.Get()
+	if !ok || c.meta.ShardDLQCount == 0 || c.meta.HeldBytes() <= most {
+		return kvstage.Ready(struct{}{})
+	}
+	if limit <= 0 {
+		d.core.setMore(true)
+		return kvstage.Ready(struct{}{})
+	}
+	if _, ab, ok := d.prefetchShardEvictions(c, limit, opt.None[ids.EpochMicros](), opt.Some(c.meta.HeldBytes()-most)).Unwrap(); !ok {
+		return ab.Into[struct{}]()
+	}
 	over := func() bool {
-		most, ok := c.def.DeadLetterMaxSize.Get()
-		return ok && c.meta.ShardDLQCount > 0 && c.meta.HeldBytes() > most
+		return c.meta.ShardDLQCount > 0 && c.meta.HeldBytes() > most
 	}
 	for n := 0; over(); n++ {
 		if n == limit {
@@ -329,6 +340,11 @@ func (d *consumerDLQ) enforceDLQAge(c *runConsumer, limit int) kvstage.Step[stru
 		return kvstage.Ready(struct{}{})
 	}
 	cutoff := d.core.now.Sub(maxAge)
+	if limit > 0 {
+		if _, ab, ok := d.prefetchShardEvictions(c, limit, opt.Some(cutoff), opt.None[uint64]()).Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
+	}
 	for n := 0; ; n++ {
 		fkv, ab, ok := d.core.kv.First(c.dlq.age).Unwrap()
 		if !ok {
@@ -618,67 +634,4 @@ func (d *consumerDLQ) deleteDLQ(op commitrequest.ConsumerDeleteDLQ) kvstage.Step
 	d.core.putMeta(c)
 	d.core.putCStats(c, t)
 	return kvstage.Ready(struct{}{})
-}
-
-// prefetchHolds reads the keys that moveHold or release read for the
-// events of the DLQ of t, a tenant of c, with the keys and the values of
-// kvs: the counts of each position, whether the Stream has the event, and,
-// when free is true, whether another Consumer holds it. It reads every key
-// before it returns, as deadLetters does.
-func (d *consumerDLQ) prefetchHolds(c *runConsumer, t *runCTenant, kvs []commitrequest.KeyValue, free bool) kvstage.Step[struct{}] {
-	var g kvstage.PreloadGather
-	look := func(key []byte, err error) kvstage.Step[struct{}] {
-		if err != nil {
-			return kvstage.Fault[struct{}](err)
-		}
-		if _, ab, ok := kvstage.Gather(&g, d.core.kv.Lookup(key)); !ok && ab.IsFault() {
-			return ab.Into[struct{}]()
-		}
-		return kvstage.Ready(struct{}{})
-	}
-	for _, kv := range kvs {
-		if kv.Key == nil {
-			continue
-		}
-		rec, err := consumerkey.DecodeConsumerDeadLetter(kv.Value)
-		if err != nil {
-			return kvstage.Fault[struct{}](fmt.Errorf("consumer %d: %w", c.id, err))
-		}
-		key, err := consumerkey.ConsumerHeldPosKey(c.id, t.tenant, consumerkey.HeldByDLQ, rec.Event.Pos)
-		if _, ab, ok := look(key, err).Unwrap(); !ok {
-			return ab.Into[struct{}]()
-		}
-		key, err = consumerkey.ConsumerHeldPosKey(c.id, t.tenant, consumerkey.HeldByOutOfStream, rec.Event.Pos)
-		if _, ab, ok := look(key, err).Unwrap(); !ok {
-			return ab.Into[struct{}]()
-		}
-		if c.def.IsQueue {
-			continue
-		}
-		key, err = streamkey.StreamBySeqKey(c.def.Stream, t.tenant, rec.Event.Seq)
-		if _, ab, ok := look(key, err).Unwrap(); !ok {
-			return ab.Into[struct{}]()
-		}
-		if !free {
-			continue
-		}
-		consumers, _ := d.core.set.Stream(c.def.Stream)
-		for _, id := range consumers {
-			if id == c.id {
-				continue
-			}
-			if _, ab, ok := look(consumerkey.ConsumerShardMetaKey(id), nil).Unwrap(); !ok {
-				return ab.Into[struct{}]()
-			}
-			key, err = consumerkey.ConsumerHeldPosKey(id, t.tenant, consumerkey.HeldByDLQ, rec.Event.Pos)
-			if _, ab, ok := look(key, err).Unwrap(); !ok {
-				return ab.Into[struct{}]()
-			}
-			key, err = consumerkey.ConsumerHeldPosKey(id, t.tenant, consumerkey.HeldByOutOfStream, rec.Event.Pos)
-			if _, ab, ok := look(key, err).Unwrap(); !ok {
-				return ab.Into[struct{}]()
-			}
-		}
-	}
-	return g.Done()
 }

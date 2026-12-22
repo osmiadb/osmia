@@ -164,9 +164,8 @@ func TestEmitAsyncTakesTheRowsOfAQuery(t *testing.T) {
 }
 
 // RETURNING of EMIT ASYNC INTO reads _emitted_at and _caused_by in
-// ExecuteTx and in the steps of CommitTx, which commit, and fails with
-// INVALID_REQUEST in a statement of an interactive transaction before its
-// commit and in a dry run, which read the other columns.
+// ExecuteTx, which commits, and fails with INVALID_REQUEST in a statement of
+// an interactive transaction and in a dry run, which read the other columns.
 func TestEmitAsyncReturnsTheValuesOfTheCommitOnlyAtTheCommit(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
@@ -182,13 +181,6 @@ func TestEmitAsyncReturnsTheValuesOfTheCommitOnlyAtTheCommit(t *testing.T) {
 			[]*osmiav1.Row{values(int64Value(2), boolValue(true))}, true)
 		got, _ := tx.execute(t, sqlStep(committed))
 		checkFailure(t, "an EMIT ASYNC INTO ... RETURNING _emitted_at before CommitTx", got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
-
-		tx = cl.begin(t, &osmiav1.BeginTx{})
-		got, res := tx.commitWithSteps(t, sqlStep(committed))
-		if got.code != 0 || res == nil {
-			t.Fatalf("CommitTx with an EMIT ASYNC INTO in its steps = %v, want committed", got)
-		}
-		checkResult(t, "the RETURNING of an EMIT ASYNC INTO of CommitTx", res.GetResults()[0], cols, []*osmiav1.Row{values(int64Value(1), boolValue(true), arrayValue())}, true)
 
 		checkResult(t, "the RETURNING of an EMIT ASYNC INTO of ExecuteTx", cl.emitIn(t, "", sqlStep(committed))[0], cols, []*osmiav1.Row{values(int64Value(1), boolValue(true), arrayValue())}, true)
 		dry := inTenant("", sqlStep(early))

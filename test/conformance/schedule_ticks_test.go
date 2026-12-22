@@ -85,7 +85,7 @@ func TestScheduleTicksTriggerAddsATick(t *testing.T) {
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),
-		send:   BatchOnly("RETURNING reads _seq, which a statement of an interactive transaction reads only in the steps of CommitTx; TestScheduleTicksReturningOfTheCommit sends the interactive transactions"),
+		send:   BatchOnly("RETURNING reads _seq, which an interactive transaction cannot read; TestScheduleTicksReturningOfTheCommit sends the interactive transactions"),
 		run: func(t *testing.T, c combination) {
 			cl := newClient(t, startIn(t, c.configuration), c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE SCHEDULE s WITH (cron = '0 9 * * *')"))
@@ -139,8 +139,8 @@ func TestScheduleTicksTriggerAddsATick(t *testing.T) {
 
 // RETURNING of TRIGGER SCHEDULE reads the values that the commit gives,
 // _seq, _emitted_at, _visible_at, _caused_by, and _scheduled_at without AT,
-// in a batch and in the steps of CommitTx. A dry run and a statement of an
-// interactive transaction before CommitTx cannot read them, and fail with
+// in a batch. A dry run and a statement of an
+// interactive transaction cannot read them, and fail with
 // INVALID_REQUEST, and so does an item that reads them with a subquery, a
 // path, or a volatile function. _scheduled_at with AT is no such value, and
 // reads in each of them. A transaction that rolls back adds no tick.
@@ -174,16 +174,13 @@ func TestScheduleTicksReturningOfTheCommit(t *testing.T) {
 
 		tx := cl.begin(t, &osmiav1.BeginTx{})
 		checkResult(t, "TRIGGER SCHEDULE AT before CommitTx", tx.run(t, sqlStep(at)), atColumns, atRow, true)
-		got, res := tx.commitWithSteps(t, sqlStep("TRIGGER SCHEDULE s RETURNING _seq, _scheduled_at = _emitted_at AND _visible_at = _emitted_at AS at_commit, _caused_by"))
-		if got.code != 0 {
-			t.Fatalf("CommitTx with TRIGGER SCHEDULE RETURNING _seq = %v, want committed", got)
+		if got := tx.commit(t); got.code != 0 {
+			t.Fatalf("CommitTx after TRIGGER SCHEDULE AT = %v, want committed", got)
 		}
-		checkResult(t, "TRIGGER SCHEDULE in the steps of CommitTx", res.GetResults()[0], []*osmiav1.Column{
+		committedRes := cl.batchIn(t, "", sqlStep("TRIGGER SCHEDULE s RETURNING _seq, _scheduled_at = _emitted_at AND _visible_at = _emitted_at AS at_commit, _caused_by"))[0]
+		checkResult(t, "TRIGGER SCHEDULE in ExecuteTx", committedRes, []*osmiav1.Column{
 			{Name: "_seq", Type: "UINT64"}, {Name: "at_commit", Type: "BOOL"}, {Name: "_caused_by", Type: "Array(UUID)"},
 		}, []*osmiav1.Row{values(uint64Value(2), boolValue(true), arrayValue())}, true)
-		if end, _ := tx.answer(t, "CommitTx"); end.response != endOfStream {
-			t.Errorf("after committed, the stream gives %v, want its end", end)
-		}
 		all := cl.batchIn(t, "", sqlStep("TRIGGER SCHEDULE s RETURNING *"))[0]
 		if names := columnNames(all.GetRows().GetColumns()); !slices.Equal(names, tickSystemColumns) {
 			t.Errorf("RETURNING * of TRIGGER SCHEDULE has the columns %v, want %v", names, tickSystemColumns)

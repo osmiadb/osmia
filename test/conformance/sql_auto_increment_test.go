@@ -53,19 +53,77 @@ func TestAutoIncrementNumbersTheRowsOfATableAndOfEachTenant(t *testing.T) {
 			)
 			checkResult(t, "INSERT ... RETURNING id", r[0], idColumn, int64Rows(1, 2), true)
 
-			r = cl.batch(t,
-				sqlStep("INSERT INTO orders (id, item) VALUES (10, 'x')"),
-				sqlStep("INSERT INTO orders (id, item) VALUES (5, 'y')"),
-				sqlStep("INSERT INTO orders (item) VALUES ('z') RETURNING id, item"),
-				&osmiav1.SqlStep{
-					Sql:        "INSERT INTO lines (order_id, item) VALUES ($order_id, $item) RETURNING id",
-					StepParams: map[string]*osmiav1.StepRef{"order_id": refCol(2, "id"), "item": refCol(2, "item")},
-				},
-				&osmiav1.SqlStep{
-					Sql:        "SELECT id AS line, order_id, item FROM lines WHERE id = $line",
-					StepParams: map[string]*osmiav1.StepRef{"line": refCol(3, "id")},
-				},
-			)
+			switch c.sendMode {
+			case sendBatch:
+				r = cl.batch(t,
+					sqlStep("INSERT INTO orders (id, item) VALUES (10, 'x')"),
+					sqlStep("INSERT INTO orders (id, item) VALUES (5, 'y')"),
+					sqlStep("INSERT INTO orders (item) VALUES ('z') RETURNING id, item"),
+					&osmiav1.SqlStep{
+						Sql:        "INSERT INTO lines (order_id, item) VALUES ($order_id, $item) RETURNING id",
+						StepParams: map[string]*osmiav1.StepRef{"order_id": refCol(2, "id"), "item": refCol(2, "item")},
+					},
+					&osmiav1.SqlStep{
+						Sql:        "SELECT id AS line, order_id, item FROM lines WHERE id = $line",
+						StepParams: map[string]*osmiav1.StepRef{"line": refCol(3, "id")},
+					},
+				)
+			case sendInteractive:
+				tx := cl.transaction(t)
+				answer, err := exchange(tx.stream, beginMessage(&osmiav1.BeginTx{}))
+				if err != nil {
+					t.Fatalf("BeginTx = %v", err)
+				}
+				if answer.GetBegun() == nil {
+					t.Fatalf("the answer to BeginTx is %v, want begun", answer)
+				}
+				execStep := func(st *osmiav1.SqlStep) *osmiav1.StepResult {
+					t.Helper()
+					ans, err := exchange(tx.stream, executeMessage(st))
+					if err != nil {
+						t.Fatalf("execute %q = %v", st.GetSql(), err)
+					}
+					if ans.GetStep() == nil {
+						t.Fatalf("the answer to %q is %v, want its result", st.GetSql(), ans)
+					}
+					return ans.GetStep()
+				}
+				r = make([]*osmiav1.StepResult, 5)
+				r[0] = execStep(sqlStep("INSERT INTO orders (id, item) VALUES (10, 'x')"))
+				r[1] = execStep(sqlStep("INSERT INTO orders (id, item) VALUES (5, 'y')"))
+				r[2] = execStep(sqlStep("INSERT INTO orders (item) VALUES ('z') RETURNING id, item"))
+				orderRows := r[2].GetRows().GetRows()
+				if len(orderRows) != 1 || len(orderRows[0].GetValues()) != 2 {
+					t.Fatalf("INSERT INTO orders RETURNING id, item = %v, want 1 row with 2 values", r[2])
+				}
+				orderRow := orderRows[0].GetValues()
+				r[3] = execStep(&osmiav1.SqlStep{
+					Sql:    "INSERT INTO lines (order_id, item) VALUES ($order_id, $item) RETURNING id",
+					Params: map[string]*osmiav1.Value{"order_id": orderRow[0], "item": orderRow[1]},
+				})
+				lineRows := r[3].GetRows().GetRows()
+				if len(lineRows) != 1 || len(lineRows[0].GetValues()) != 1 {
+					t.Fatalf("INSERT INTO lines RETURNING id = %v, want 1 row with 1 value", r[3])
+				}
+				r[4] = execStep(&osmiav1.SqlStep{
+					Sql:    "SELECT id AS line, order_id, item FROM lines WHERE id = $line",
+					Params: map[string]*osmiav1.Value{"line": lineRows[0].GetValues()[0]},
+				})
+				answer, err = exchange(tx.stream, commitMessage)
+				if err != nil {
+					t.Fatalf("CommitTx = %v", err)
+				}
+				committed := answer.GetCommitted()
+				if committed == nil {
+					t.Fatalf("the answer to CommitTx is %v, want committed", answer)
+				}
+				if err := endsWithNoError(tx.stream); err != nil {
+					t.Fatalf("CommitTx end = %v", err)
+				}
+				record(t, "ExecuteTx", &osmiav1.ExecuteTxResponse{Results: r, Replayed: committed.GetReplayed()}, nil)
+			default:
+				t.Fatalf("unexpected send mode %q", c.sendMode)
+			}
 			checkResult(t, "RETURNING + step_params", r[4],
 				[]*osmiav1.Column{{Name: "line", Type: "INT64"}, {Name: "order_id", Type: "INT64"}, {Name: "item", Type: "STRING"}},
 				[]*osmiav1.Row{values(int64Value(1), int64Value(11), stringValue("z"))}, true)

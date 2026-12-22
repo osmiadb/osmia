@@ -71,7 +71,7 @@ func TestExtendMovesTheDeadlineOfADelivery(t *testing.T) {
 
 // DEFER makes the delivery wait for the period of its DELAY, and then
 // delivers the event again with the same deliver_count, in a batch and in
-// the steps of CommitTx. A DEFER when the event has max_defer DEFERs moves
+// an interactive transaction. A DEFER when the event has max_defer DEFERs moves
 // it to the DLQ with the reason MAX_DEFER. A DEFER of a NULL DELAY fails
 // with INVALID_VALUE before the statement reads the receipt.
 func TestDeferDeliversTheEventAgainWithItsDeliverCount(t *testing.T) {
@@ -92,8 +92,9 @@ func TestDeferDeliversTheEventAgainWithItsDeliverCount(t *testing.T) {
 			t.Fatalf("after DEFER, the stream got %v, want the event again with the deliver_count %d", second, first.GetDeliverCount())
 		}
 		tx := cl.begin(t, &osmiav1.BeginTx{})
-		if got, res := tx.commitWithSteps(t, sqlStep("DEFER ON w $p1 DELAY INTERVAL '0 seconds'", stringValue(second.GetReceipt()))); got.code != 0 || res == nil {
-			t.Fatalf("CommitTx with a DEFER in its steps = %v, want committed", got)
+		tx.run(t, sqlStep("DEFER ON w $p1 DELAY INTERVAL '0 seconds'", stringValue(second.GetReceipt())))
+		if got := tx.commit(t); got.code != 0 {
+			t.Fatalf("CommitTx after a DEFER = %v, want committed", got)
 		}
 		cs.credit(t, 1)
 		third := cs.next(t)

@@ -500,9 +500,8 @@ func TestDDLIdempotencyReplayReuseAndShard0Isolation(t *testing.T) {
 }
 
 // The record of a key of a Transaction holds its BeginTx: a BeginTx with
-// the same key and fingerprint replays the first commit, with the results
-// of the steps of its CommitTx, and a BeginTx with
-// another fingerprint or TTL fails with IDEMPOTENCY_KEY_REUSED. A
+// the same key and fingerprint replays the first commit with replayed, and a
+// BeginTx with another fingerprint or TTL fails with IDEMPOTENCY_KEY_REUSED. A
 // fingerprint over 64 bytes fails with INVALID_VALUE, and a fingerprint
 // with no key with INVALID_REQUEST.
 func TestTheFingerprintOfABeginIsPartOfItsRecord(t *testing.T) {
@@ -511,16 +510,12 @@ func TestTheFingerprintOfABeginIsPartOfItsRecord(t *testing.T) {
 		cl := startCounter(t, startIn(t, c.configuration), c.entryPoint)
 		begin := &osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: []byte("order")}
 		tx := cl.begin(t, begin)
-		got, first := tx.commitWithSteps(t, sqlStep(addToCounter), sqlStep(readCounter))
-		if got.code != 0 || len(first.GetResults()) != 2 || first.GetReplayed() {
-			t.Fatalf("the first commit = %v, want committed with 2 results", got)
+		tx.run(t, sqlStep(addToCounter))
+		tx.run(t, sqlStep(readCounter))
+		if got := tx.commit(t); got.code != 0 {
+			t.Fatalf("the first commit = %v, want committed", got)
 		}
-		tx = cl.transaction(t)
-		got, res := tx.call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: []byte("order")}))
-		replay := res.GetCommitted()
-		if !replay.GetReplayed() || rowList(t, replay.GetResults()[1].GetRows().GetRows())[0] != rowList(t, first.GetResults()[1].GetRows().GetRows())[0] {
-			t.Fatalf("the BeginTx with the recorded key = %v (%v), want the first commit with its results and replayed", got, replay)
-		}
+		replayedCommit(t, "the BeginTx with the recorded key", cl, &osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: []byte("order")})
 		if n := counter(t, cl); n != 1 {
 			t.Fatalf("after the replay, the counter is %d, want 1", n)
 		}
@@ -532,7 +527,7 @@ func TestTheFingerprintOfABeginIsPartOfItsRecord(t *testing.T) {
 			got, _ := cl.transaction(t).call(t, "BeginTx", beginMessage(b))
 			checkFailure(t, "a BeginTx with the key and another begin", got, failure{connect.CodeFailedPrecondition, "IDEMPOTENCY_KEY_REUSED", map[string]string{}})
 		}
-		got, _ = cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{IdempotencyKey: "f", IdempotencyFingerprint: make([]byte, 65)}))
+		got, _ := cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{IdempotencyKey: "f", IdempotencyFingerprint: make([]byte, 65)}))
 		checkFailure(t, "a fingerprint of 65 bytes", got, failure{connect.CodeInvalidArgument, "INVALID_VALUE", map[string]string{}})
 		got, _ = cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{IdempotencyFingerprint: []byte("order")}))
 		checkFailure(t, "a fingerprint with no key", got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})

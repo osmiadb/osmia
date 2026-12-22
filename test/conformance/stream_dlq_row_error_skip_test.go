@@ -281,8 +281,8 @@ func TestTheRowsOfAnEmitReturnTheirInputPositions(t *testing.T) {
 
 // In an interactive transaction, an EMIT and an INSERT INTO dead_letters()
 // with ON ROW ERROR SKIP return their RowErrors and the positions of their
-// rows when they run, and in the steps of CommitTx with the values that the
-// commit gives. assert checks the count of the events that the statement
+// rows when they run, while commit-determined RETURNING columns are read in
+// ExecuteTx. assert checks the count of the events that the statement
 // took: a count other than the condition fails the transaction with
 // ASSERTION_FAILED, and the transaction emits nothing.
 func TestOnRowErrorSkipOfAnEventWriteInATransaction(t *testing.T) {
@@ -299,13 +299,13 @@ func TestOnRowErrorSkipOfAnEventWriteInATransaction(t *testing.T) {
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
 		tx.run(t, sqlStep("EMIT INTO ev (k) VALUES (1)"))
-		got, res := tx.commitWithSteps(t,
+		if got := tx.commit(t); got.code != 0 {
+			t.Fatalf("CommitTx after EMIT = %v, want committed", got)
+		}
+		res := cl.batch(t,
 			&osmiav1.SqlStep{Sql: "EMIT INTO ev (k) VALUES (-1), (2), (3) ON ROW ERROR SKIP RETURNING k, _seq", Assert: changedEq(2)},
 			sqlStep("INSERT INTO dead_letters(w) (k, _deliver_count) VALUES (10, 1), (11, 0), (-12, 1), (13, 3) ON ROW ERROR SKIP RETURNING k, _seq"),
 		)
-		if got.code != 0 || len(res.GetResults()) != 2 {
-			t.Fatalf("CommitTx with the steps = %v, want committed with 2 results", got)
-		}
 		seqs := func(r *osmiav1.StepResult) []string {
 			var out []string
 			for _, row := range r.GetRows().GetRows() {
@@ -313,19 +313,20 @@ func TestOnRowErrorSkipOfAnEventWriteInATransaction(t *testing.T) {
 			}
 			return out
 		}
-		emit, dlq := res.GetResults()[0], res.GetResults()[1]
+		emit, dlq := res[0], res[1]
 		if !slices.Equal(seqs(emit), []string{"2 2", "3 3"}) || !slices.Equal(emit.GetReturnedRowIndices(), []uint32{1, 2}) || !slices.Equal(skippedRows(emit), []string{"0 CHECK_VIOLATION"}) {
-			t.Errorf("the EMIT of CommitTx returned %v at %v with %v, want [2 2, 3 3] at [1 2] with the row 0", seqs(emit), emit.GetReturnedRowIndices(), skippedRows(emit))
+			t.Errorf("the EMIT of ExecuteTx returned %v at %v with %v, want [2 2, 3 3] at [1 2] with the row 0", seqs(emit), emit.GetReturnedRowIndices(), skippedRows(emit))
 		}
 		if !slices.Equal(seqs(dlq), []string{"10 4", "13 5"}) || !slices.Equal(dlq.GetReturnedRowIndices(), []uint32{0, 3}) || !slices.Equal(skippedRows(dlq), []string{"1 INVALID_VALUE", "2 CHECK_VIOLATION"}) {
-			t.Errorf("the INSERT INTO dead_letters() of CommitTx returned %v at %v with %v, want [10 4, 13 5] at [0 3] with the rows 1 and 2", seqs(dlq), dlq.GetReturnedRowIndices(), skippedRows(dlq))
+			t.Errorf("the INSERT INTO dead_letters() of ExecuteTx returned %v at %v with %v, want [10 4, 13 5] at [0 3] with the rows 1 and 2", seqs(dlq), dlq.GetReturnedRowIndices(), skippedRows(dlq))
 		}
 		cl.checkQueryIn(t, "", "SELECT k FROM ev ORDER BY _seq", kColumn, int64Rows(1, 2, 3), true)
 		cl.checkQueryIn(t, "", "SELECT k FROM dead_letters(w) ORDER BY _seq", kColumn, int64Rows(10, 13), true)
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
-		got, _ = tx.commitWithSteps(t, &osmiav1.SqlStep{Sql: "EMIT INTO ev (k) VALUES (7), (-8) ON ROW ERROR SKIP", Assert: changedEq(2)})
-		checkFailure(t, "CommitTx with an EMIT that took fewer events than its assert", got, failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "0", "changedCount": "1"}})
+		got, _ = tx.execute(t, &osmiav1.SqlStep{Sql: "EMIT INTO ev (k) VALUES (7), (-8) ON ROW ERROR SKIP", Assert: changedEq(2)})
+		checkFailure(t, "execute with an EMIT that took fewer events than its assert", got, failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"changedCount": "1"}})
+		checkFailure(t, "ExecuteTx with an EMIT that took fewer events than its assert", cl.executeTx(t, inTenant("", &osmiav1.SqlStep{Sql: "EMIT INTO ev (k) VALUES (7), (-8) ON ROW ERROR SKIP", Assert: changedEq(2)})), failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "0", "changedCount": "1"}})
 		cl.checkQueryIn(t, "", "SELECT k FROM ev ORDER BY _seq", kColumn, int64Rows(1, 2, 3), true)
 	}))
 }

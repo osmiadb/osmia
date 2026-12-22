@@ -341,11 +341,11 @@ func TestStepParamsOnRowErrorSkipAndFlatNull(t *testing.T) {
 	})
 }
 
-// TestStepParamsDeferredAndCommitTx verifies deferred column rejection across
-// dry_run = true (stepIndex 0) and dry_run = false (stepIndex 1), pre-commit
-// _event_id/_receipt allowance, TransactionRequest.execute rejection, and
-// CommitTx.steps commit-local StepRef.step / stepIndex separation.
-func TestStepParamsDeferredAndCommitTx(t *testing.T) {
+// TestStepParamsDeferredAndInteractiveRejection verifies deferred column
+// rejection across dry_run = true (stepIndex 0) and dry_run = false
+// (stepIndex 1), pre-commit _event_id allowance, and upfront
+// TransactionRequest.execute rejection of step_params.
+func TestStepParamsDeferredAndInteractiveRejection(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
@@ -400,11 +400,6 @@ func TestStepParamsDeferredAndCommitTx(t *testing.T) {
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t,
-			sqlStep("CREATE TABLE items (id INT64, v INT64, PRIMARY KEY (id))"),
-			sqlStep("CREATE TABLE audit (item_id INT64, v INT64, PRIMARY KEY (item_id))"),
-		)
-		cl.batch(t, sqlStep("INSERT INTO items (id, v) VALUES (1, 10), (2, 20)"))
 
 		// TransactionRequest.execute rejects step_params upfront.
 		tx := cl.begin(t, &osmiav1.BeginTx{})
@@ -413,31 +408,5 @@ func TestStepParamsDeferredAndCommitTx(t *testing.T) {
 			StepParams: map[string]*osmiav1.StepRef{"x": refCol(0, "id")},
 		})
 		wantError(t, "TransactionRequest.execute rejects step_params", got, connect.CodeInvalidArgument, "INVALID_REQUEST", nil)
-
-		// Intermediate statement followed by 2-step CommitTx.steps uses commit-local StepRef.step = 0.
-		tx = cl.begin(t, &osmiav1.BeginTx{})
-		tx.run(t, sqlStep("SELECT id FROM items WHERE id = 2"))
-		got, committed := tx.commitWithSteps(t,
-			sqlStep("UPDATE items SET v = 99 WHERE id = 1 RETURNING id, v"),
-			&osmiav1.SqlStep{
-				Sql:        "INSERT INTO audit (item_id, v) VALUES ($id, $v)",
-				StepParams: map[string]*osmiav1.StepRef{"id": refCol(0, "id"), "v": refCol(0, "v")},
-			},
-		)
-		if got.code != 0 || len(committed.GetResults()) != 2 || committed.GetResults()[1].GetChangedCount() != 1 {
-			t.Fatalf("CommitTx.steps step_params = %v, %v", got, committed)
-		}
-
-		// Failure in CommitTx.steps[1] after an intermediate statement reports commit-local stepIndex = 1.
-		tx = cl.begin(t, &osmiav1.BeginTx{})
-		tx.run(t, sqlStep("SELECT id FROM items WHERE id = 2"))
-		got, _ = tx.commitWithSteps(t,
-			sqlStep("SELECT id FROM items WHERE id = 999"),
-			&osmiav1.SqlStep{
-				Sql:        "SELECT CAST($x AS INT64)",
-				StepParams: map[string]*osmiav1.StepRef{"x": refCol(0, "id")},
-			},
-		)
-		wantError(t, "CommitTx.steps[1] INVALID_STATE", got, connect.CodeFailedPrecondition, "INVALID_STATE", map[string]string{"stepIndex": "1"})
 	}))
 }

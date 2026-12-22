@@ -202,10 +202,6 @@ func TestAReadOnlyInteractiveTransactionReadsItsSnapshot(t *testing.T) {
 			got, _ := tx.execute(t, sqlStep(sql))
 			checkFailure(t, "a read-only transaction with "+sql, got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
 		}
-		tx = cl.begin(t, &osmiav1.BeginTx{ReadOnly: true})
-		tx.run(t, sqlStep("SELECT id FROM t"))
-		got, _ := tx.call(t, "CommitTx", &osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{Steps: sqlSteps("SELECT id FROM t")}}})
-		checkFailure(t, "the commit of a read-only transaction with a step", got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
 		wantIDs(t, "after the read-only transactions", cl, 1, 2)
 
 		for _, b := range []*osmiav1.BeginTx{

@@ -252,13 +252,12 @@ func TestATransactionThatFailsSettlesNothing(t *testing.T) {
 	}))
 }
 
-// The steps of CommitTx name a receipt once with the statements before
-// them: a settlement and a CANCEL of one receipt fail with INVALID_REQUEST
-// in either order, with the index of the second in the steps, and settle
-// nothing.
-func TestTheStepsOfCommitTxNameAReceiptOnce(t *testing.T) {
+// The statements of an interactive transaction name a receipt once: a
+// settlement and a CANCEL of one receipt fail with INVALID_REQUEST in either
+// order, with no stepIndex, and settle nothing.
+func TestAnInteractiveTransactionNamesAReceiptOnce(t *testing.T) {
 	parallel(t)
-	runScenario(t, settleScenario(AllConfigs(), InteractiveOnly("CommitTx is a message of an interactive transaction"), func(t *testing.T, cl, worker *client) {
+	runScenario(t, settleScenario(AllConfigs(), InteractiveOnly("this test opens interactive transactions"), func(t *testing.T, cl, worker *client) {
 		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs"))
 		cl.emitIn(t, "", emitStep("a"))
 		scheduled := stringValue(cl.scheduledReceipt(t, "s", ""))
@@ -269,20 +268,16 @@ func TestTheStepsOfCommitTxNameAReceiptOnce(t *testing.T) {
 		cancel := func(r *osmiav1.Value) *osmiav1.SqlStep { return sqlStep("CANCEL ON jobs RECEIPT $p1", r) }
 		for _, f := range []struct {
 			name   string
-			before []*osmiav1.SqlStep
-			steps  []*osmiav1.SqlStep
+			first  *osmiav1.SqlStep
+			second *osmiav1.SqlStep
 		}{
-			{"an ACK and a CANCEL of one receipt", nil, []*osmiav1.SqlStep{ack(a), cancel(a)}},
-			{"a CANCEL and an ACK of one receipt", nil, []*osmiav1.SqlStep{cancel(scheduled), ack(scheduled)}},
-			{"an ACK before CommitTx and a CANCEL of its receipt", []*osmiav1.SqlStep{ack(a)}, []*osmiav1.SqlStep{cancel(a)}},
+			{"an ACK and a CANCEL of one receipt", ack(a), cancel(a)},
+			{"a CANCEL and an ACK of one receipt", cancel(scheduled), ack(scheduled)},
 		} {
 			tx := cl.begin(t, &osmiav1.BeginTx{})
-			for _, st := range f.before {
-				tx.run(t, st)
-			}
-			got, _ := tx.commitWithSteps(t, f.steps...)
-			step := strconv.Itoa(len(f.steps) - 1)
-			checkFailure(t, "CommitTx with "+f.name, got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{"stepIndex": step}})
+			tx.run(t, f.first)
+			got, _ := tx.execute(t, f.second)
+			checkFailure(t, "execute with "+f.name, got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
 		}
 		if r := worker.settleReasons(t, extendAction(a.GetStringValue())); !slices.Equal(r, []string{""}) {
 			t.Fatalf("EXTEND of the delivery after the transactions that failed = %q, want it in progress", r)

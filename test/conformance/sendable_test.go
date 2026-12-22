@@ -11,7 +11,7 @@ import (
 // DML, and operations on streams and consumers, but no DDL, statement of
 // authentication and privileges, or statement of operational control, which
 // ExecuteCatalogTx and Control send. No RPC of SQL sends EXTEND ON, which a
-// client sends with Extend, also in the steps of CommitTx. A statement that the RPC cannot send fails with
+// client sends with Extend. A statement that the RPC cannot send fails with
 // INVALID_REQUEST, and changes nothing. EXTEND ON that does not parse fails
 // with SQL_SYNTAX.
 func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
@@ -133,12 +133,6 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 				metadata: map[string]string{"stepIndex": "1"},
 			})
 		}
-		committed, _ := cl.begin(t, &osmiav1.BeginTx{}).commitWithSteps(t, sqlStep("INSERT INTO accounts (id, owner, active) VALUES (3, 'c', NULL)"), sqlStep("EXTEND ON w DELIVERY 'r'"))
-		checkFailure(t, "CommitTx with EXTEND ON in its steps", committed, failure{
-			code:     connect.CodeInvalidArgument,
-			reason:   "INVALID_REQUEST",
-			metadata: map[string]string{"stepIndex": "1"},
-		})
 		got, res := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM accounts"})
 		if got.code != 0 || len(res.GetRows()) != 1 {
 			t.Errorf("Query after refused Transaction statements = %v (%d rows), want 1 row", got, len(res.GetRows()))

@@ -583,7 +583,7 @@ func TestCountBoundWithStepParams(t *testing.T) {
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),
-		send:   BatchOnly("step_params runs in ExecuteTx and CommitTx.steps"),
+		send:   BatchOnly("step_params runs in ExecuteTx"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

@@ -301,8 +301,7 @@ func TestUnsettledEventsIsForReadOnlyRequests(t *testing.T) {
 }
 
 // An interactive transaction that may write cannot read unsettled_events():
-// a statement before the commit, and a step of CommitTx, fail with
-// INVALID_REQUEST. A read-only interactive transaction reads them at its
+// a statement fails with INVALID_REQUEST. A read-only interactive transaction reads them at its
 // snapshot, while the deliveries and the settlements of a worker go on and
 // commit, and then it commits.
 func TestAnInteractiveTransactionReadsUnsettledEventsOnlyWhenReadOnly(t *testing.T) {
@@ -316,9 +315,6 @@ func TestAnInteractiveTransactionReadsUnsettledEventsOnlyWhenReadOnly(t *testing
 		tx := cl.begin(t, &osmiav1.BeginTx{})
 		got, _ := tx.execute(t, sqlStep(sql))
 		checkFailure(t, "a statement of a transaction that may write", got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
-		tx = cl.begin(t, &osmiav1.BeginTx{})
-		got, _ = tx.commitWithSteps(t, sqlStep(sql))
-		checkFailure(t, "a step of CommitTx", got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{"stepIndex": "0"}})
 
 		tx = cl.begin(t, &osmiav1.BeginTx{ReadOnly: true})
 		cols := []*osmiav1.Column{streamColumns[8], unsettledColumns[8]}

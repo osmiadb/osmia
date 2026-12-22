@@ -16,10 +16,15 @@ import (
 
 // The kinds of the failures that the file of -failures names.
 const (
-	kindFailed  = "failed"
-	kindStopped = "stopped"
-	kindPackage = "package"
+	kindFailed   = "failed"
+	kindStopped  = "stopped"
+	kindDeadline = "deadline"
+	kindPackage  = "package"
 )
+
+// timeoutPrefix begins the line that Go prints when a test binary hits its
+// -timeout.
+const timeoutPrefix = "panic: test timed out after "
 
 // noTest is the name of the test of a failure of a package with no test to
 // name.
@@ -68,14 +73,19 @@ type pkgRun struct {
 	held    []string
 	summary string
 	// named says that the pass named a test of this run of the package in
-	// a failure.
-	named bool
+	// a failure. timedOut says that the test binary printed Go's timeout
+	// panic before the package ended. subFailed tracks top-level tests whose
+	// current run had a failing subtest.
+	named     bool
+	timedOut  bool
+	subFailed map[string]bool
 }
 
 // testRun is a test that started and did not end.
 type testRun struct {
-	seq    int
-	paused bool
+	seq     int
+	paused  bool
+	started time.Time
 	// start is the line of "=== RUN", and end the line of "--- FAIL".
 	start, end string
 	// lines are the output of the test, and the output of each of its
@@ -150,7 +160,7 @@ func (p *pass) run(e env, args []string) (string, error) {
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(p.pkgs)) {
-		p.endPackage(p.pkgs[name], "fail")
+		p.endPackage(p.pkgs[name], "fail", c.Now())
 	}
 	code, err := proc.wait()
 	if err = errors.Join(readErr, signalErr, err, p.err); err != nil {
@@ -183,7 +193,7 @@ func (p *pass) handle(line []byte, now time.Time) {
 	}
 	pkg := p.pkgs[ev.Package]
 	if pkg == nil || ev.Action == "start" {
-		pkg = &pkgRun{name: ev.Package, tests: map[string]*testRun{}}
+		pkg = &pkgRun{name: ev.Package, tests: map[string]*testRun{}, subFailed: map[string]bool{}}
 		p.pkgs[ev.Package] = pkg
 	}
 	pkg.last = now
@@ -192,7 +202,10 @@ func (p *pass) handle(line []byte, now time.Time) {
 	case "run":
 		p.ran = true
 		pkg.runs++
-		pkg.tests[ev.Test] = &testRun{seq: pkg.runs}
+		pkg.tests[ev.Test] = &testRun{seq: pkg.runs, started: now}
+		if !strings.Contains(ev.Test, "/") {
+			delete(pkg.subFailed, ev.Test)
+		}
 	case "pause", "cont":
 		if t != nil {
 			t.paused = ev.Action == "pause"
@@ -201,7 +214,7 @@ func (p *pass) handle(line []byte, now time.Time) {
 		p.output(pkg, t, ev)
 	case "pass", "skip", "fail":
 		if ev.Test == "" {
-			p.endPackage(pkg, ev.Action)
+			p.endPackage(pkg, ev.Action, now)
 			return
 		}
 		p.endTest(pkg, t, ev)
@@ -213,6 +226,9 @@ func (p *pass) handle(line []byte, now time.Time) {
 // no line of the frame of a test other than the line of a failure.
 func (p *pass) output(pkg *pkgRun, t *testRun, ev event) {
 	frame := ev.OutputType == "frame"
+	if !frame && strings.HasPrefix(ev.Output, timeoutPrefix) {
+		pkg.timedOut = true
+	}
 	switch {
 	case ev.Test == "" && frame && isSummary(ev.Output):
 		pkg.summary = ev.Output
@@ -244,8 +260,15 @@ func isSummary(line string) bool {
 func (p *pass) endTest(pkg *pkgRun, t *testRun, ev event) {
 	delete(pkg.tests, ev.Test)
 	p.res.time(pkg.name, ev.Test, ev.Elapsed)
+	top, _, hasSub := strings.Cut(ev.Test, "/")
+	if !hasSub {
+		delete(pkg.subFailed, ev.Test)
+	}
 	if ev.Action != "fail" {
 		return
+	}
+	if hasSub {
+		pkg.subFailed[top] = true
 	}
 	block := []string{fmt.Sprintf("--- FAIL: %s\n", ev.Test)}
 	if t != nil {
@@ -268,11 +291,13 @@ func (p *pass) endTest(pkg *pkgRun, t *testRun, ev event) {
 	}
 }
 
-// endPackage ends pkg with the action of its last event. A package that
-// failed shows its output, and the output of each of its tests that did not
-// end: the end of its test binary or a stop ended them. Each such test that
-// ran failed.
-func (p *pass) endPackage(pkg *pkgRun, action string) {
+// endPackage ends pkg at now with the action of its last event. A package
+// that failed shows its output, and the output of each of its tests that did
+// not end: the end of its test binary or a stop ended them. When the test
+// binary hit its -timeout, every top-level test with a failing subtest in its
+// current run is recorded as failed, and every other running top-level test is
+// recorded as deadline (or "-" if neither exists).
+func (p *pass) endPackage(pkg *pkgRun, action string, now time.Time) {
 	delete(p.pkgs, pkg.name)
 	if action != "fail" {
 		p.write(pkg.summary)
@@ -293,12 +318,46 @@ func (p *pass) endPackage(pkg *pkgRun, action string) {
 		}
 	}
 	p.write(pkg.summary)
-	for _, test := range topLevels(pkg.running(true)) {
+	leaves := pkg.running(true)
+	if pkg.timedOut {
+		if !p.stopped {
+			p.logDeadline(pkg, leaves, now)
+		}
+		failed := slices.Sorted(maps.Keys(pkg.subFailed))
+		for _, test := range failed {
+			p.name(pkg, test, kindFailed)
+		}
+		for _, test := range topLevels(leaves) {
+			if !pkg.subFailed[test] {
+				p.name(pkg, test, kindDeadline)
+			}
+		}
+		if len(failed) == 0 && len(leaves) == 0 {
+			p.name(pkg, noTest, kindDeadline)
+		}
+		return
+	}
+	for _, test := range topLevels(leaves) {
 		p.name(pkg, test, kindFailed)
 	}
 	if !pkg.named {
 		p.name(pkg, noTest, kindPackage)
 	}
+}
+
+// logDeadline writes a summary of the running leaf tests and their elapsed
+// durations when pkg hits its -timeout.
+func (p *pass) logDeadline(pkg *pkgRun, leaves []string, now time.Time) {
+	if len(leaves) == 0 {
+		p.logf("stress: pass %d: %s hit its deadline with no running test\n", p.n, pkg.name)
+		return
+	}
+	parts := make([]string, len(leaves))
+	for i, name := range leaves {
+		t := pkg.tests[name]
+		parts[i] = fmt.Sprintf("%s (%s)", name, now.Sub(t.started).Round(time.Second))
+	}
+	p.logf("stress: pass %d: %s hit its deadline while %s ran\n", p.n, pkg.name, strings.Join(parts, ", "))
 }
 
 // running returns the names of the tests of pkg that did not end, in the

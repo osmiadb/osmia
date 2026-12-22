@@ -514,3 +514,460 @@ func TestPartActionOOMMarkerRegex(t *testing.T) {
 		})
 	}
 }
+
+func TestExploreDeadlineAndMergeClassification(t *testing.T) {
+	t.Run("deadline_only_skips_again_and_files_dedicated_issue", func(t *testing.T) {
+		if _, err := exec.LookPath("jq"); err != nil {
+			t.Skip("the step needs jq, and jq is not on the PATH")
+		}
+		f := newFake(t, "", "")
+		temp := t.TempDir()
+		rows := "c\tgithub.com/osmiadb/osmia/test/conformance\tTestOutputCheckOfEveryTest\tdeadline\t1\n"
+		write(t, filepath.Join(temp, "round", "rows.tsv"), rows)
+		write(t, filepath.Join(temp, "round", "runners.tsv"), "c\tfailed\t0\t60\n")
+		code, _, stderr := f.bash(t, runBlock(t, explore, "List the runners to run again"),
+			"RUNNER_TEMP="+temp,
+			"GITHUB_OUTPUT="+filepath.Join(temp, "output"),
+			"GITHUB_STEP_SUMMARY="+filepath.Join(temp, "summary"),
+			`MATRIX={"include":[{"name":"c","part":"conformance-release"}]}`,
+		)
+		if code != 0 {
+			t.Fatalf("again step exit code %d, want 0; stderr:\n%s", code, stderr)
+		}
+		out := readFile(t, filepath.Join(temp, "output"))
+		if !strings.Contains(out, "failed=true\n") || !strings.Contains(out, "has_again=false\n") || !strings.Contains(out, `again={"include":[]}`) {
+			t.Fatalf("unexpected again outputs:\n%s", out)
+		}
+
+		dir := reportRoundWith(t, f, rows, nil)
+		got := issueTitles(t, dir)
+		if len(got) != 1 || got["deadline"] != "Runners of the runs on main hit their deadline" {
+			t.Fatalf("issues = %v, want only deadline issue", got)
+		}
+		body := readFile(t, filepath.Join(dir, "deadline.body"))
+		if !strings.Contains(body, "hit the deadline") || !strings.Contains(body, "not run again") {
+			t.Errorf("deadline.body missing expected phrasing:\n%s", body)
+		}
+	})
+
+	t.Run("deadline_does_not_swallow_real_flake_or_regression", func(t *testing.T) {
+		f := newFake(t, "", "")
+		rows := "p\tgithub.com/osmiadb/osmia/test/conformance\tTestOutputCheckOfEveryTest\tdeadline\t1\n" +
+			"p\tgithub.com/osmiadb/osmia/test/conformance\tTestFlake\tfailed\t1\n"
+		dir := reportRoundWith(t, f, rows, func(temp string) {
+			markRerunPassed(t, temp, "p", [][2]string{{"github.com/osmiadb/osmia/test/conformance", "TestFlake"}})
+		})
+		got := issueTitles(t, dir)
+		if len(got) != 2 || got["deadline"] != "Runners of the runs on main hit their deadline" || got["bug-1"] != "TestFlake of test/conformance fails in some runs on main" {
+			t.Fatalf("issues = %v, want deadline and bug-1", got)
+		}
+	})
+
+	t.Run("merge_failure_reports_regression_without_reruns", func(t *testing.T) {
+		f := newFake(t, "", "")
+		rows := "harness-short-fixed-merge\t-\t-\tmerge\t1\n"
+		dir := reportRoundWith(t, f, rows, nil)
+		got := issueTitles(t, dir)
+		if len(got) != 1 || got["regression"] != "Failures of the runs on main fail in every run again" {
+			t.Fatalf("issues = %v, want only regression issue", got)
+		}
+		body := readFile(t, filepath.Join(dir, "regression.body"))
+		if !strings.Contains(body, "the merge of the parts failed") || !strings.Contains(body, "They were not run again.") {
+			t.Errorf("regression.body missing expected merge phrasing:\n%s", body)
+		}
+		if strings.Contains(body, "Each failed again in every one of three runs again.") {
+			t.Errorf("regression.body falsely claimed merge row was rerun:\n%s", body)
+		}
+	})
+
+	t.Run("merge_job_failure_reported_even_when_round_rows_empty_or_nonempty", func(t *testing.T) {
+		f := newFake(t, "", "")
+		dir := reportRoundWith(t, f, "", nil, "MERGE_SHORT_RESULT=failure", "MERGE_CRASH_RESULT=cancelled")
+		body := readFile(t, filepath.Join(dir, "regression.body"))
+		if !strings.Contains(body, "harness-short-fixed-merge") || !strings.Contains(body, "harness-crash-merge") {
+			t.Errorf("regression.body missing merge job failure rows:\n%s", body)
+		}
+		if !strings.Contains(body, "They were not run again.") {
+			t.Errorf("regression.body missing not-run-again intro:\n%s", body)
+		}
+
+		mixedRows := "p\tgithub.com/osmiadb/osmia/internal/r\tTestReg\tfailed\t1\n"
+		mixedDir := reportRoundWith(t, f, mixedRows, func(temp string) {
+			for _, attempt := range []string{"1", "2", "3"} {
+				write(t, filepath.Join(temp, "again", "again-p-"+attempt, "result"), "failed\n")
+				write(t, filepath.Join(temp, "again", "again-p-"+attempt, "r.failures"), "github.com/osmiadb/osmia/internal/r\tTestReg\tfailed\t1\n")
+			}
+		}, "MERGE_SHORT_RESULT=failure")
+		mixedBody := readFile(t, filepath.Join(mixedDir, "regression.body"))
+		if !strings.Contains(mixedBody, "TestReg") || !strings.Contains(mixedBody, "harness-short-fixed-merge") {
+			t.Errorf("mixed regression.body missing rows:\n%s", mixedBody)
+		}
+		if !strings.Contains(mixedBody, "Each rerun failure failed again in every one of three runs again; merge and recording failures were not run again.") {
+			t.Errorf("mixed regression.body missing mixed intro:\n%s", mixedBody)
+		}
+	})
+
+	t.Run("record_crash_failure_emits_single_row_and_skips_harness_a_reruns", func(t *testing.T) {
+		if _, err := exec.LookPath("jq"); err != nil {
+			t.Skip("the step needs jq, and jq is not on the PATH")
+		}
+		f := newFake(t, "", "")
+		f.respond(t, "repos/o/r/actions/runs/1/attempts/1/jobs", "")
+		temp := t.TempDir()
+		write(t, filepath.Join(temp, "units", "unit-harness-b-0", "result"), "passed\n")
+		write(t, filepath.Join(temp, "units", "unit-harness-b-0", "passes"), "1\n")
+		matrix := `{"include":[{"name":"harness-a-0","part":"harness-a","width":2},{"name":"harness-a-1","part":"harness-a","width":2},{"name":"harness-b-0","part":"harness-b","width":1}]}`
+		code, _, stderr := f.bash(t, runBlock(t, explore, "List the failures of the round"),
+			"GH_REPO=o/r", "GH_TOKEN=token", "RUNNER_TEMP="+temp,
+			"GITHUB_RUN_ID=1", "GITHUB_RUN_ATTEMPT=1",
+			"MATRIX="+matrix, "INPUT_RUN=", "RECORD_CRASH_RESULT=failure",
+		)
+		if code != 0 {
+			t.Fatalf("round list exit code %d, want 0; stderr:\n%s", code, stderr)
+		}
+		rows := readFile(t, filepath.Join(temp, "round", "rows.tsv"))
+		if want := "record-crash\t-\t-\trecord\t1\n"; rows != want {
+			t.Fatalf("rows.tsv = %q, want %q", rows, want)
+		}
+		runners := readFile(t, filepath.Join(temp, "round", "runners.tsv"))
+		if !strings.Contains(runners, "harness-a-0\tskipped\t0\t0\n") || !strings.Contains(runners, "harness-a-1\tskipped\t0\t0\n") || !strings.Contains(runners, "harness-b-0\tpassed\t1\t0\n") {
+			t.Fatalf("unexpected runners.tsv:\n%s", runners)
+		}
+
+		code, _, stderr = f.bash(t, runBlock(t, explore, "List the runners to run again"),
+			"RUNNER_TEMP="+temp,
+			"GITHUB_OUTPUT="+filepath.Join(temp, "output"),
+			"GITHUB_STEP_SUMMARY="+filepath.Join(temp, "summary"),
+			"MATRIX="+matrix,
+		)
+		if code != 0 {
+			t.Fatalf("again step exit code %d, want 0; stderr:\n%s", code, stderr)
+		}
+		out := readFile(t, filepath.Join(temp, "output"))
+		if !strings.Contains(out, "has_again=false\n") {
+			t.Fatalf("expected no reruns when record-crash failed, got:\n%s", out)
+		}
+
+		dir := reportRoundWith(t, f, rows, nil)
+		body := readFile(t, filepath.Join(dir, "regression.body"))
+		if !strings.Contains(body, "record-crash") || !strings.Contains(body, "recording the crash scenario failed") || !strings.Contains(body, "They were not run again.") {
+			t.Errorf("regression.body missing record-crash details:\n%s", body)
+		}
+		if strings.Contains(body, "harness-a") {
+			t.Errorf("regression.body falsely blamed harness-a:\n%s", body)
+		}
+	})
+}
+
+func TestExploreMergeSelectionDerivesWidthsFromMatrix(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("the step needs jq, and jq is not on the PATH")
+	}
+	cases := []struct {
+		name              string
+		matrix            string
+		runners           string
+		inputRun          string
+		recordCrashResult string
+		wantShort         string
+		wantShortWidth    string
+		wantCrash         string
+		wantCrashWidth    string
+	}{
+		{
+			name:           "short_width_2_all_passed",
+			matrix:         `{"include":[{"name":"harness-short-fixed-0","part":"harness-short-fixed","width":2},{"name":"harness-short-fixed-1","part":"harness-short-fixed","width":2}]}`,
+			runners:        "harness-short-fixed-0\tpassed\t1\t60\nharness-short-fixed-1\tpassed\t1\t60\n",
+			wantShort:      "true",
+			wantShortWidth: "2",
+			wantCrash:      "false",
+			wantCrashWidth: "0",
+		},
+		{
+			name:           "short_width_3_missing_shard_in_matrix",
+			matrix:         `{"include":[{"name":"harness-short-fixed-0","part":"harness-short-fixed","width":3},{"name":"harness-short-fixed-1","part":"harness-short-fixed","width":3}]}`,
+			runners:        "harness-short-fixed-0\tpassed\t1\t60\nharness-short-fixed-1\tpassed\t1\t60\n",
+			wantShort:      "false",
+			wantShortWidth: "0",
+			wantCrash:      "false",
+			wantCrashWidth: "0",
+		},
+		{
+			name:           "short_width_3_one_failed",
+			matrix:         `{"include":[{"name":"harness-short-fixed-0","part":"harness-short-fixed","width":3},{"name":"harness-short-fixed-1","part":"harness-short-fixed","width":3},{"name":"harness-short-fixed-2","part":"harness-short-fixed","width":3}]}`,
+			runners:        "harness-short-fixed-0\tpassed\t1\t60\nharness-short-fixed-1\tpassed\t1\t60\nharness-short-fixed-2\tfailed\t1\t60\n",
+			wantShort:      "false",
+			wantShortWidth: "0",
+			wantCrash:      "false",
+			wantCrashWidth: "0",
+		},
+		{
+			name:           "short_inconsistent_widths_rejected",
+			matrix:         `{"include":[{"name":"harness-short-fixed-0","part":"harness-short-fixed","width":2},{"name":"harness-short-fixed-1","part":"harness-short-fixed","width":3}]}`,
+			runners:        "harness-short-fixed-0\tpassed\t1\t60\nharness-short-fixed-1\tpassed\t1\t60\n",
+			wantShort:      "false",
+			wantShortWidth: "0",
+			wantCrash:      "false",
+			wantCrashWidth: "0",
+		},
+		{
+			name:              "crash_width_4_all_passed_with_record_success",
+			matrix:            `{"include":[{"name":"harness-a-0","part":"harness-a","width":4},{"name":"harness-a-1","part":"harness-a","width":4},{"name":"harness-a-2","part":"harness-a","width":4},{"name":"harness-a-3","part":"harness-a","width":4}]}`,
+			runners:           "harness-a-0\tpassed\t1\t60\nharness-a-1\tpassed\t1\t60\nharness-a-2\tpassed\t1\t60\nharness-a-3\tpassed\t1\t60\n",
+			recordCrashResult: "success",
+			wantShort:         "false",
+			wantShortWidth:    "0",
+			wantCrash:         "true",
+			wantCrashWidth:    "4",
+		},
+		{
+			name:              "crash_skipped_when_record_failed",
+			matrix:            `{"include":[{"name":"harness-a-0","part":"harness-a","width":2},{"name":"harness-a-1","part":"harness-a","width":2}]}`,
+			runners:           "harness-a-0\tpassed\t1\t60\nharness-a-1\tpassed\t1\t60\n",
+			recordCrashResult: "failure",
+			wantShort:         "false",
+			wantShortWidth:    "0",
+			wantCrash:         "false",
+			wantCrashWidth:    "0",
+		},
+		{
+			name:              "width_1_passed_runners",
+			matrix:            `{"include":[{"name":"harness-short-fixed","part":"harness-short-fixed","width":1},{"name":"harness-a","part":"harness-a","width":1}]}`,
+			runners:           "harness-short-fixed\tpassed\t1\t60\nharness-a\tpassed\t1\t60\n",
+			recordCrashResult: "success",
+			wantShort:         "true",
+			wantShortWidth:    "1",
+			wantCrash:         "true",
+			wantCrashWidth:    "1",
+		},
+		{
+			name:              "input_run_disables_merges",
+			matrix:            `{"include":[{"name":"harness-short-fixed-0","part":"harness-short-fixed","width":1},{"name":"harness-a-0","part":"harness-a","width":1}]}`,
+			runners:           "harness-short-fixed-0\tpassed\t1\t60\nharness-a-0\tpassed\t1\t60\n",
+			inputRun:          "TestOne",
+			recordCrashResult: "success",
+			wantShort:         "false",
+			wantShortWidth:    "0",
+			wantCrash:         "false",
+			wantCrashWidth:    "0",
+		},
+	}
+	script := runBlock(t, explore, "Check whether shard merges are needed")
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFake(t, "", "")
+			temp := t.TempDir()
+			write(t, filepath.Join(temp, "round", "runners.tsv"), c.runners)
+			outPath := filepath.Join(temp, "output")
+			code, _, stderr := f.bash(t, script,
+				"RUNNER_TEMP="+temp,
+				"GITHUB_OUTPUT="+outPath,
+				"MATRIX="+c.matrix,
+				"INPUT_RUN="+c.inputRun,
+				"RECORD_CRASH_RESULT="+c.recordCrashResult,
+			)
+			if code != 0 {
+				t.Fatalf("exit code %d, want 0; stderr:\n%s", code, stderr)
+			}
+			got := readFile(t, outPath)
+			want := "need_short_merge=" + c.wantShort + "\n" +
+				"short_width=" + c.wantShortWidth + "\n" +
+				"need_crash_merge=" + c.wantCrash + "\n" +
+				"crash_width=" + c.wantCrashWidth + "\n"
+			if got != want {
+				t.Fatalf("outputs:\n%s\nwant:\n%s", got, want)
+			}
+		})
+	}
+
+	t.Run("download_patterns_match_width_1_and_sharded_artifacts", func(t *testing.T) {
+		workflow := readFile(t, explore)
+		for _, tc := range []struct {
+			wantPattern string
+			match       []string
+		}{
+			{
+				wantPattern: "pattern: unit-harness-short-fixed*",
+				match:       []string{"unit-harness-short-fixed", "unit-harness-short-fixed-0"},
+			},
+			{
+				wantPattern: "pattern: unit-harness-a*",
+				match:       []string{"unit-harness-a", "unit-harness-a-0"},
+			},
+		} {
+			if !strings.Contains(workflow, tc.wantPattern+"\n") {
+				t.Errorf("%s missing %q", explore, tc.wantPattern)
+			}
+			glob := strings.TrimPrefix(tc.wantPattern, "pattern: ")
+			for _, name := range tc.match {
+				ok, err := filepath.Match(glob, name)
+				if err != nil || !ok {
+					t.Errorf("pattern %q failed to match %q (ok=%v err=%v)", glob, name, ok, err)
+				}
+			}
+		}
+	})
+
+	t.Run("merge_job_rejects_missing_shard_report", func(t *testing.T) {
+		for _, tc := range []struct {
+			step, dirName, reportName, prefix string
+		}{
+			{"Merge the shards of TestShortRun", "unit-harness-short-fixed-", "short-part.json", "harness-short-fixed"},
+			{"Merge the shards of TestCrashPointsOfAServer", "unit-harness-a-", "crash-part.json", "harness-a"},
+		} {
+			t.Run(tc.prefix, func(t *testing.T) {
+				f := newFake(t, "", "")
+				temp := t.TempDir()
+				write(t, filepath.Join(temp, "units", tc.dirName+"0", tc.reportName), "{}\n")
+				code, stdout, stderr := f.bash(t, runBlock(t, explore, tc.step), "RUNNER_TEMP="+temp, "WIDTH=2")
+				if code == 0 {
+					t.Fatalf("expected non-zero exit when shard 1 report is missing; stdout=%q stderr=%q", stdout, stderr)
+				}
+				if !strings.Contains(stdout, "missing") {
+					t.Fatalf("expected missing report diagnostic, got stdout=%q stderr=%q", stdout, stderr)
+				}
+			})
+		}
+	})
+}
+
+func TestExploreHistoryTracksRecordCrashAndMergeJobs(t *testing.T) {
+	f := newFake(t, "", "")
+	fakeGit := "#!/usr/bin/env bash\n" +
+		"case \"${1:-}\" in\n" +
+		"  rev-list) echo 1 ;;\n" +
+		"  diff) exit 0 ;;\n" +
+		"  *) exit 2 ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(filepath.Join(f.bin, "git"), []byte(fakeGit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.respond(t, "repos/o/r/actions/workflows/explore.yml/runs?branch=main&event=workflow_dispatch&status=completed&per_page=50", "10\n9\n8\n")
+	f.respond(t, "repos/o/r/actions/runs/10/jobs?per_page=100", strings.Join([]string{
+		"round (aaaa1111)\tsuccess",
+		"record-crash\tfailure",
+		"part (harness-a)\tsuccess",
+		"part (harness-a-0)\tsuccess",
+		"part (harness-a-1)\tsuccess",
+		"part (units)\tsuccess",
+		"merge-short\tsuccess",
+		"merge-crash\tskipped",
+	}, "\n")+"\n")
+	f.respond(t, "repos/o/r/actions/runs/9/jobs?per_page=100", strings.Join([]string{
+		"round (bbbb2222)\tsuccess",
+		"record-crash\tsuccess",
+		"part (harness-a)\tsuccess",
+		"part (harness-a-0)\tsuccess",
+		"part (units)\tsuccess",
+		"merge-short\tsuccess",
+		"merge-crash\tsuccess",
+	}, "\n")+"\n")
+	f.respond(t, "repos/o/r/actions/runs/8/jobs?per_page=100", strings.Join([]string{
+		"round (cccc3333)\tsuccess",
+		"part (harness-a-1)\tsuccess",
+	}, "\n")+"\n")
+
+	temp := t.TempDir()
+	rows := strings.Join([]string{
+		"harness-a\t-\t-\tfailed\t1",
+		"harness-a-0\t-\t-\tfailed\t1",
+		"harness-a-1\t-\t-\tfailed\t1",
+		"units\t-\t-\tfailed\t1",
+		"harness-short-fixed-merge\t-\t-\tmerge\t1",
+		"harness-crash-merge\t-\t-\tmerge\t1",
+	}, "\n") + "\n"
+	write(t, filepath.Join(temp, "round", "rows.tsv"), rows)
+	summaryPath := filepath.Join(temp, "summary")
+	code, _, stderr := f.bash(t, runBlock(t, explore, "Write the failures, and the issues to file"),
+		"GH_REPO=o/r", "GH_TOKEN=token", "RUNNER_TEMP="+temp, "GITHUB_RUN_ID=1", "GITHUB_STEP_SUMMARY="+summaryPath,
+		"SHA=0123abcd", "REF=main", "ISSUES=false", "RUN_URL=https://github.com/o/r/actions/runs/1",
+	)
+	if code != 0 {
+		t.Fatalf("exit code %d, want 0; stderr:\n%s", code, stderr)
+	}
+	summary := readFile(t, summaryPath)
+	got := map[string]string{}
+	for line := range strings.Lines(summary) {
+		if !strings.HasPrefix(line, "| `-` |") {
+			continue
+		}
+		fields := strings.Split(line, "|")
+		if len(fields) >= 9 {
+			got[strings.TrimSpace(fields[3])] = strings.TrimSpace(fields[8])
+		}
+	}
+	want := map[string]string{
+		"harness-a":                 "bbbb2222",
+		"harness-a-0":               "bbbb2222",
+		"harness-a-1":               "none found",
+		"units":                     "aaaa1111",
+		"harness-short-fixed-merge": "aaaa1111",
+		"harness-crash-merge":       "bbbb2222",
+	}
+	for runner, wantSHA := range want {
+		if got[runner] != wantSHA {
+			t.Errorf("runner %s last pass = %q, want %q\nsummary:\n%s", runner, got[runner], wantSHA, summary)
+		}
+	}
+}
+
+func TestPartActionAgainExcludesDeadlineRows(t *testing.T) {
+	actionPath := filepath.Join("..", "..", ".github", "actions", "part", "action.yml")
+	raw, err := os.ReadFile(actionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snippet strings.Builder
+	inBlock := false
+	for line := range strings.Lines(string(raw)) {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, `while IFS= read -r pkg; do`) {
+			inBlock = true
+		}
+		if inBlock {
+			snippet.WriteString(trimmed + "\n")
+			if strings.HasPrefix(trimmed, `done < <(`) {
+				break
+			}
+		}
+	}
+	if snippet.Len() == 0 {
+		t.Fatalf("%s has no again loop block", actionPath)
+	}
+
+	script := "run_stress() { printf '%s\\n' \"$*\"; }\nflags=(-cpu 1)\nbinary=()\nn=1\nm=0\n" + snippet.String()
+
+	cases := []struct {
+		name, failures, want string
+	}{
+		{
+			name:     "deadline_only_runs_nothing",
+			failures: "pkg/a\tTestOutputCheckOfEveryTest\tdeadline\t1\npkg/b\t-\tdeadline\t1\n",
+			want:     "",
+		},
+		{
+			name:     "mixed_reruns_only_failed_test",
+			failures: "pkg/a\tTestOutputCheckOfEveryTest\tdeadline\t1\npkg/a\tTestBad\tfailed\t1\npkg/b\t-\tdeadline\t1\n",
+			want:     "1-1 1s -cpu 1 -run ^(TestBad)$ pkg/a\n",
+		},
+		{
+			name:     "package_failure_beside_deadline_reruns_package",
+			failures: "pkg/a\t-\tpackage\t1\npkg/a\tTestSlow\tdeadline\t1\n",
+			want:     "1-1 1s -cpu 1 pkg/a\n",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFake(t, "", "")
+			failedPath := filepath.Join(t.TempDir(), "1.failures")
+			write(t, failedPath, c.failures)
+			code, stdout, stderr := f.bash(t, script, "failed="+failedPath)
+			if code != 0 {
+				t.Fatalf("exit code %d, want 0; stderr:\n%s", code, stderr)
+			}
+			if stdout != c.want {
+				t.Fatalf("stdout = %q, want %q", stdout, c.want)
+			}
+		})
+	}
+}

@@ -52,8 +52,12 @@
 // the package, the name of the top-level test, the kind of the failure, and
 // the number of runs of the test with that kind of failure. The kinds are:
 //
-//   - failed: the test failed, or its test binary ended while it ran.
+//   - failed: the test failed, or its test binary ended while it ran without
+//     hitting its -timeout.
 //   - stopped: stress stopped the pass while the test ran with no event.
+//   - deadline: the test binary hit its -timeout while the test ran. A
+//     package that hit its -timeout while no test of it ran has the test
+//     name "-". Any test that failed before the timeout stays failed.
 //   - package: the package failed, and no test of it failed or ran at the
 //     end: it did not build, or its test binary failed outside a test. The
 //     name of the test is "-". A package that stress stopped while no test

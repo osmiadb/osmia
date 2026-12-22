@@ -1,0 +1,288 @@
+package harness_test
+
+import (
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/osmiadb/osmia/test/harness"
+	"github.com/osmiadb/osmia/test/harness/check"
+)
+
+func fullShortScenes() (servers, total check.Scenes, faults *harness.FaultReport) {
+	servers = check.Scenes{}
+	total = check.Scenes{}
+	faults = newFaultTotal(0)
+	addAll := func(dst check.Scenes, groups ...[]string) {
+		for _, g := range groups {
+			for _, sc := range g {
+				dst[sc] = 1
+			}
+		}
+	}
+	addAll(servers,
+		check.StreamSceneNames,
+		check.ColumnarSceneNames,
+		harness.LimitProbeSceneNames,
+		check.UnsettledSceneNames,
+		check.SkipSceneNames,
+	)
+	addAll(total,
+		check.AlterSceneNames,
+		check.LinkSharedSceneNames,
+		check.TenantTypeSceneNames,
+		check.DynamicSceneNames,
+	)
+	size := harness.ShortSize()
+	n := len(harness.FixedSeeds())
+	faults.Runs = n
+	faults.Injected = map[string]int{
+		harness.FaultKill:       size.Kills * n,
+		harness.FaultCrashPoint: size.CrashPoints * n,
+		harness.FaultWrite:      size.WriteFailures * n,
+		harness.FaultCorruption: size.Corruptions * n,
+		harness.FaultClock:      size.ClockJumps * n,
+		harness.FaultDisconnect: size.Disconnects * n,
+	}
+	for _, kind := range harness.CrashKinds("") {
+		faults.CrashScenarios[kind] = 1
+	}
+	addAll(faults.Scenes,
+		size.Scenes(""),
+		check.SkipRowSceneNames,
+		check.ScheduleSceneNames,
+		harness.ScheduleRefusalSceneNames,
+		check.OutboxSceneNames,
+		harness.OutboxRefusalSceneNames,
+	)
+	return servers, total, faults
+}
+
+func TestResolveShortRunConfig(t *testing.T) {
+	fixed := harness.FixedSeeds()
+
+	seeds, part, drawn, err := resolveShortRunConfig("", "", func() harness.Seed { return 99 })
+	if err != nil || drawn || part != (harness.FaultPart{}) || !slices.Equal(seeds, fixed) {
+		t.Fatalf("default config: seeds=%v part=%v drawn=%v err=%v", seeds, part, drawn, err)
+	}
+
+	var union []harness.Seed
+	for k := range 3 {
+		partSeeds, p, d, err := resolveShortRunConfig("", fmt.Sprintf("%d/3", k), func() harness.Seed { return 99 })
+		if err != nil {
+			t.Fatalf("part %d/3: %v", k, err)
+		}
+		if d || p != (harness.FaultPart{Index: k, Total: 3}) {
+			t.Fatalf("part %d/3: got part=%v drawn=%v", k, p, d)
+		}
+		var want []harness.Seed
+		for i, s := range fixed {
+			if i%3 == k {
+				want = append(want, s)
+			}
+		}
+		if !slices.Equal(partSeeds, want) {
+			t.Fatalf("part %d/3: seeds=%v want=%v", k, partSeeds, want)
+		}
+		union = append(union, partSeeds...)
+	}
+	slices.Sort(union)
+	wantAll := slices.Clone(fixed)
+	slices.Sort(wantAll)
+	if !slices.Equal(union, wantAll) {
+		t.Fatalf("union=%v want=%v", union, wantAll)
+	}
+
+	for _, tc := range []struct {
+		name, seed, part string
+	}{
+		{"part with numeric seed", "1", "0/3"},
+		{"part with new seed", "new", "0/3"},
+		{"invalid part", "", "3/3"},
+		{"zero total", "", "0/0"},
+		{"more parts than fixed seeds", "", fmt.Sprintf("0/%d", len(fixed)+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, _, err := resolveShortRunConfig(tc.seed, tc.part, func() harness.Seed { return 99 }); err == nil {
+				t.Fatalf("resolveShortRunConfig(%q, %q) succeeded, want error", tc.seed, tc.part)
+			}
+		})
+	}
+}
+
+func TestShortRunMergeReports(t *testing.T) {
+	fixed := harness.FixedSeeds()
+	servers, total, faults := fullShortScenes()
+
+	t.Run("valid_merge_passes_outcome_checks", func(t *testing.T) {
+		dir := t.TempDir()
+		size := harness.ShortSize()
+		splitScenes := func(src check.Scenes, shard int) check.Scenes {
+			out := check.Scenes{}
+			for i, name := range slices.Sorted(maps.Keys(src)) {
+				if i%3 == shard {
+					out[name] = src[name]
+				}
+			}
+			return out
+		}
+		perSeedInjected := map[string]int{
+			harness.FaultKill:       size.Kills,
+			harness.FaultCrashPoint: size.CrashPoints,
+			harness.FaultWrite:      size.WriteFailures,
+			harness.FaultCorruption: size.Corruptions,
+			harness.FaultClock:      size.ClockJumps,
+			harness.FaultDisconnect: size.Disconnects,
+		}
+		wantCrashCount := 0
+		for k := range 3 {
+			var partSeeds []harness.Seed
+			for i, s := range fixed {
+				if i%3 == k {
+					partSeeds = append(partSeeds, s)
+				}
+			}
+			ps := splitScenes(servers, k)
+			pt := splitScenes(total, k)
+			pf := newFaultTotal(0)
+			pf.Runs = len(partSeeds)
+			for name, perSeed := range perSeedInjected {
+				pf.Injected[name] = perSeed * len(partSeeds)
+			}
+			for _, kind := range harness.CrashKinds("") {
+				pf.CrashScenarios[kind] = k + 1
+			}
+			wantCrashCount += k + 1
+			pf.Scenes = splitScenes(faults.Scenes, k)
+			if len(ps) == 0 || len(pt) == 0 || len(pf.Scenes) == 0 || pf.Runs == 0 {
+				t.Fatalf("shard %d missing distributed test data: servers=%d total=%d scenes=%d runs=%d", k, len(ps), len(pt), len(pf.Scenes), pf.Runs)
+			}
+			if err := writeShortPartReport(filepath.Join(dir, fmt.Sprintf("part-%d.json", k)), harness.FaultPart{Index: k, Total: 3}, partSeeds, ps, pt, pf); err != nil {
+				t.Fatal(err)
+			}
+		}
+		merged, err := mergeShortPartReports(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if merged.parts != 3 || len(merged.seeds) != len(fixed) || merged.faults.Runs != len(fixed) {
+			t.Fatalf("unexpected merged summary: parts=%d seeds=%d runs=%d", merged.parts, len(merged.seeds), merged.faults.Runs)
+		}
+		for name, want := range faults.Injected {
+			if got := merged.faults.Injected[name]; got != want {
+				t.Errorf("merged injected %s = %d, want %d", name, got, want)
+			}
+		}
+		for _, kind := range harness.CrashKinds("") {
+			if got := merged.faults.CrashScenarios[kind]; got != wantCrashCount {
+				t.Errorf("merged crash scenario %s = %d, want %d", kind, got, wantCrashCount)
+			}
+		}
+		if probs := shortRunMergedProblems(size, merged); len(probs) > 0 {
+			t.Fatalf("unexpected outcome problems: %v", probs)
+		}
+	})
+
+	t.Run("merge_errors", func(t *testing.T) {
+		if _, err := mergeShortPartReports(t.TempDir()); err == nil {
+			t.Error("empty directory succeeded, want error")
+		}
+
+		missingDir := t.TempDir()
+		if err := writeShortPartReport(filepath.Join(missingDir, "p0.json"), harness.FaultPart{Index: 0, Total: 2}, fixed[:1], servers, total, faults); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mergeShortPartReports(missingDir); err == nil {
+			t.Error("missing shard succeeded, want error")
+		}
+
+		dupDir := t.TempDir()
+		if err := writeShortPartReport(filepath.Join(dupDir, "a.json"), harness.FaultPart{Index: 0, Total: 2}, fixed[:1], servers, total, faults); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeShortPartReport(filepath.Join(dupDir, "b.json"), harness.FaultPart{Index: 0, Total: 2}, fixed[1:], servers, total, faults); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mergeShortPartReports(dupDir); err == nil {
+			t.Error("duplicate shard succeeded, want error")
+		}
+
+		totalMismatchDir := t.TempDir()
+		if err := writeShortPartReport(filepath.Join(totalMismatchDir, "a.json"), harness.FaultPart{Index: 0, Total: 2}, fixed[:1], servers, total, faults); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeShortPartReport(filepath.Join(totalMismatchDir, "b.json"), harness.FaultPart{Index: 1, Total: 3}, fixed[1:], servers, total, faults); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mergeShortPartReports(totalMismatchDir); err == nil {
+			t.Error("mismatched part_total succeeded, want error")
+		}
+
+		missingSeedDir := t.TempDir()
+		if err := writeShortPartReport(filepath.Join(missingSeedDir, "a.json"), harness.FaultPart{Index: 0, Total: 1}, fixed[:len(fixed)-1], servers, total, faults); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mergeShortPartReports(missingSeedDir); err == nil {
+			t.Error("missing seed succeeded, want error")
+		}
+
+		dupSeedDir := t.TempDir()
+		half := len(fixed) / 2
+		p0Seeds := slices.Clone(fixed[:half+1])
+		p1Seeds := slices.Clone(fixed[half:])
+		if err := writeShortPartReport(filepath.Join(dupSeedDir, "a.json"), harness.FaultPart{Index: 0, Total: 2}, p0Seeds, servers, total, faults); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeShortPartReport(filepath.Join(dupSeedDir, "b.json"), harness.FaultPart{Index: 1, Total: 2}, p1Seeds, servers, total, faults); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mergeShortPartReports(dupSeedDir); err == nil {
+			t.Error("duplicate seed across shards succeeded, want error")
+		}
+
+		unknownFieldDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(unknownFieldDir, "a.json"), []byte(`{"part_index":0,"part_total":1,"seeds":[],"servers":{},"total":{},"faults":{"runs":0,"injected":{},"crash_scenarios":{},"scenes":{}},"extra":1}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mergeShortPartReports(unknownFieldDir); err == nil {
+			t.Error("unknown field succeeded, want error")
+		}
+
+		unknownFaultDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(unknownFaultDir, "a.json"), []byte(`{"part_index":0,"part_total":1,"seeds":[],"servers":{},"total":{},"faults":{"runs":0,"injected":{"bogus":1},"crash_scenarios":{},"scenes":{}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mergeShortPartReports(unknownFaultDir); err == nil {
+			t.Error("unknown fault succeeded, want error")
+		}
+	})
+
+	t.Run("missing_scene_or_fault_fails_outcome_checks", func(t *testing.T) {
+		baseMerged := func() *shortMergedReport {
+			s, tot, f := fullShortScenes()
+			return &shortMergedReport{parts: 3, seeds: slices.Clone(fixed), servers: s, total: tot, faults: f}
+		}
+
+		m1 := baseMerged()
+		delete(m1.servers, check.StreamSceneNames[0])
+		if probs := shortRunMergedProblems(harness.ShortSize(), m1); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), check.StreamSceneNames[0]) {
+			t.Errorf("missing stream scene: probs=%v", probs)
+		}
+
+		m2 := baseMerged()
+		delete(m2.faults.Scenes, check.SkipRowSceneNames[0])
+		if probs := shortRunMergedProblems(harness.ShortSize(), m2); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), check.SkipRowSceneNames[0]) {
+			t.Errorf("missing fault SkipRow scene: probs=%v", probs)
+		}
+
+		m3 := baseMerged()
+		m3.faults.Injected[harness.FaultKill]--
+		if probs := shortRunMergedProblems(harness.ShortSize(), m3); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), harness.FaultKill) {
+			t.Errorf("insufficient fault count: probs=%v", probs)
+		}
+	})
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"math"
 	"os"
 	"slices"
@@ -266,6 +267,148 @@ func TestSweepPhase2ExhaustedBudgetPreservesPartialFrom(t *testing.T) {
 		}
 	}
 	t.Fatal("Sweep did not converge within 8 preload rounds")
+}
+
+// sweepState is a state of the outbox of one shard, with the payload keys that
+// a sweep has to delete and the ones that it has to keep.
+type sweepState struct {
+	data       map[string][]byte
+	dead, live []string
+}
+
+func newSweepState() *sweepState { return &sweepState{data: map[string][]byte{}} }
+
+func (s *sweepState) hourRef(hour outboxkey.HourBucket, events uint64) {
+	s.data[string(outboxkey.OutboxHourRefKey(hour))] = outboxkey.EncodeOutboxCount(events)
+}
+
+func (s *sweepState) payload(t *testing.T, hour outboxkey.HourBucket, g outboxkey.OutboxGroup, lsn logentry.LSN) string {
+	t.Helper()
+	key, err := outboxkey.OutboxPayloadKey(hour, g, outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: lsn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.data[string(key)] = []byte("payload")
+	return string(key)
+}
+
+// halfAcked adds the group of target, which emitted two events in hour and has
+// the first one acknowledged.
+func (s *sweepState) halfAcked(t *testing.T, hour outboxkey.HourBucket, target ids.ObjectID) {
+	t.Helper()
+	g := outboxkey.OutboxGroup{Src: keyspace.ForTenant(1, "src"), Dst: keyspace.ForTenant(1, "dst"), Target: target}
+	s.dead = append(s.dead, s.payload(t, hour, g, 1))
+	s.live = append(s.live, s.payload(t, hour, g, 2))
+	entry, err := outboxkey.OutboxEntryKey(g, outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.data[string(entry)] = []byte("entry")
+	age, err := outboxkey.OutboxGroupAgeKey(ids.EpochMicros(int64(hour)*outboxkey.MicrosPerHour), g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.data[string(age)] = []byte("age")
+}
+
+func (s *sweepState) apply(mutations []logentry.Mutation) (ranges int) {
+	for _, m := range mutations {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			s.data[string(m.Key)] = bytes.Clone(m.Value)
+		case logentry.TableDelete:
+			delete(s.data, string(m.Key))
+		case logentry.TableDeleteRange:
+			ranges++
+			maps.DeleteFunc(s.data, func(k string, _ []byte) bool {
+				return k >= string(m.Lower) && k < string(m.Upper)
+			})
+		}
+	}
+	return ranges
+}
+
+// sweep runs one OutboxSweep in the hour now, applies its mutations, and
+// returns the number of ranges that it deleted and its continuation.
+func (s *sweepState) sweep(t *testing.T, now outboxkey.HourBucket, op commitrequest.OutboxSweep) (ranges int, more bool, next opt.Val[[]byte]) {
+	t.Helper()
+	at := time.UnixMicro(int64(now) * outboxkey.MicrosPerHour).UTC()
+	read := func(_ context.Context, from logentry.LSN) (commitrequest.StateRead, error) {
+		return memRead{data: s.data, at: max(from, 1)}, nil
+	}
+	cache := kvstage.NewCache(1, 1<<20)
+	loads := kvstage.NewLoads()
+	cfg := NewConfig("s1", func() ids.ShardMapEpoch { return 1 }, commitrequest.OutboxQuotas())
+	for range 16 {
+		if err := cache.Preload(t.Context(), loads, read); err != nil {
+			t.Fatal(err)
+		}
+		stage := cache.NewStage(loads)
+		dec := NewDecider(&cfg, stage, &fakeTarget{}, 1, ids.EpochMicrosOf(at), at)
+		if _, ab, ok := dec.Sweep(op).Unwrap(); ok {
+			return s.apply(stage.Mutations()), dec.More(), dec.SweepNext()
+		} else if ab.IsFault() {
+			t.Fatalf("Sweep faulted: %v", ab.Err())
+		}
+	}
+	t.Fatal("Sweep did not converge within 16 preload rounds")
+	return 0, false, opt.None[[]byte]()
+}
+
+// sweepAll sweeps as the sender does, following the continuation until a sweep
+// reports no more, and checks that exactly the dead payloads are gone. The first
+// sweep has to use its whole budget of ranges and report more.
+func (s *sweepState) sweepAll(t *testing.T, now outboxkey.HourBucket) {
+	t.Helper()
+	ranges, more, next := s.sweep(t, now, commitrequest.OutboxSweep{})
+	if ranges != MaxSweepRanges || !more {
+		t.Fatalf("first sweep = (ranges=%d, More=%t), want (%d, true)", ranges, more, MaxSweepRanges)
+	}
+	for i := 0; more; i++ {
+		if i == 4 {
+			t.Fatal("the sweeps did not finish")
+		}
+		_, more, next = s.sweep(t, now, commitrequest.OutboxSweep{PartialFrom: next})
+	}
+	for _, key := range s.dead {
+		if _, found := s.data[key]; found {
+			t.Errorf("dead payload %x survived the sweeps", key)
+		}
+	}
+	for _, key := range s.live {
+		if _, found := s.data[key]; !found {
+			t.Errorf("live payload %x was deleted", key)
+		}
+	}
+}
+
+func TestSweepContinuesAfterAPartialHourThatUsesTheWholeBudget(t *testing.T) {
+	const hour = outboxkey.HourBucket(10)
+	s := newSweepState()
+	// The gap before the live event of each group, and the one after the last
+	// group, make exactly MaxSweepRanges ranges.
+	for target := range ids.ObjectID(MaxSweepRanges - 1) {
+		s.halfAcked(t, hour, target+1)
+	}
+	s.hourRef(hour, MaxSweepRanges-1)
+	for target := range ids.ObjectID(3) {
+		s.halfAcked(t, hour+1, 1000+target)
+	}
+	s.hourRef(hour+1, 3)
+	s.sweepAll(t, hour+1+commitrequest.OutboxPartialSweepHours)
+}
+
+func TestSweepContinuesAfterEmptyHoursThatUseTheWholeBudget(t *testing.T) {
+	s := newSweepState()
+	g := outboxkey.OutboxGroup{Src: keyspace.ForTenant(1, "src"), Dst: keyspace.ForTenant(1, "dst"), Target: 1000}
+	for hour := range outboxkey.HourBucket(MaxSweepRanges) {
+		s.dead = append(s.dead, s.payload(t, hour, g, 1))
+		s.hourRef(hour, 0)
+	}
+	const partial = outboxkey.HourBucket(MaxSweepRanges)
+	s.halfAcked(t, partial, 1)
+	s.hourRef(partial, 1)
+	s.sweepAll(t, partial+commitrequest.OutboxPartialSweepHours)
 }
 
 func TestRetiredElapsedClampsAndSaturates(t *testing.T) {

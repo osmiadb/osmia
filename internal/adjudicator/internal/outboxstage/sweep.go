@@ -384,11 +384,6 @@ func (d *Decider) Sweep(op commitrequest.OutboxSweep) kvstage.Step[struct{}] {
 			return ab.Into[struct{}]()
 		}
 		if len(first) > 0 {
-			if left == 0 {
-				d.more = true
-				d.sweepNext = cloneOptBytes(op.PartialFrom)
-				return kvstage.Ready(struct{}{})
-			}
 			oldestHour, _, _, err := outboxkey.DecodeRetiredDedupKey(first[0].Key)
 			if err != nil {
 				return kvstage.Fault[struct{}](err)
@@ -521,9 +516,6 @@ func (d *Decider) sweepPartial(hour outboxkey.HourBucket, left int, start []byte
 		}
 		if bytes.Compare(from, l.Start) < 0 {
 			if left == 0 {
-				if resume == nil {
-					resume = from
-				}
 				return kvstage.Ready(partialSweepResult{left: 0, next: opt.Some(bytes.Clone(resume))})
 			}
 			d.stage.TruncateRange(keyspace.Span{Start: from, End: l.Start})

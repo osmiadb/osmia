@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 
@@ -276,27 +277,30 @@ func TestTheReplayOfTheFirstResponse(t *testing.T) {
 	}
 }
 
-// A BeginTx with a recorded key gets the first response of the commit,
-// with the results of the steps of CommitTx, replayed, and the catalog
-// version passed to onReplay. A first response of a commit that does not
-// decode fails the begin.
+// A BeginTx with a recorded key gets an empty CommitTxResult with replayed
+// set, and the catalog version passed to onReplay. Unknown fields in the
+// recorded response are tolerated, and bytes that do not decode fail the begin.
 func TestTheReplayOfTheFirstCommit(t *testing.T) {
 	var replayed *osmiav1.CommitTxResult
-	committed := &osmiav1.CommitTxResult{}
 	var gotVer queryprocessor.LSN
-	key, err := Interactive(&osmiav1.BeginTx{IdempotencyKey: "k"}, fencetoken.Digest{}, &replayed, &committed, func(ver queryprocessor.LSN) {
+	key, err := Interactive(&osmiav1.BeginTx{IdempotencyKey: "k"}, fencetoken.Digest{}, &replayed, func(ver queryprocessor.LSN) {
 		gotVer = ver
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	committed = &osmiav1.CommitTxResult{Results: []*osmiav1.StepResult{{MatchedCount: 2, ChangedCount: 1}}}
 	first, err := key.Response()
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || len(first) != 0 {
+		t.Fatalf("key.Response() = %x, %v, want empty bytes and nil error", first, err)
 	}
-	if err := key.Replay(first, 42); err != nil || gotVer != 42 || !replayed.GetReplayed() || len(replayed.GetResults()) != 1 || replayed.GetResults()[0].GetMatchedCount() != 2 || replayed.GetResults()[0].GetChangedCount() != 1 {
+	if err := key.Replay(first, 42); err != nil || gotVer != 42 || !replayed.GetReplayed() {
 		t.Fatalf("the replay of the first commit = %v, ver=%d, err=%v, want ver=42 and CommitTxResult with replayed", replayed, gotVer, err)
+	}
+	replayed = nil
+	gotVer = 0
+	unknown := protowire.AppendVarint(protowire.AppendTag(nil, 99, protowire.VarintType), 1)
+	if err := key.Replay(unknown, 7); err != nil || gotVer != 7 || !replayed.GetReplayed() {
+		t.Fatalf("the replay with an unknown field = %v, ver=%d, err=%v, want ver=7 and CommitTxResult with replayed", replayed, gotVer, err)
 	}
 	if err := key.Replay([]byte{0xff}, 0); err == nil {
 		t.Error("the replay of bytes that are no response succeeded")
@@ -311,8 +315,8 @@ func TestTheHashOfABeginAndItsFingerprint(t *testing.T) {
 	noop := func(queryprocessor.LSN) {}
 	hash := func(b *osmiav1.BeginTx) [32]byte {
 		t.Helper()
-		var replayed, committed *osmiav1.CommitTxResult
-		key, err := Interactive(b, fencetoken.Digest{}, &replayed, &committed, noop)
+		var replayed *osmiav1.CommitTxResult
+		key, err := Interactive(b, fencetoken.Digest{}, &replayed, noop)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -335,12 +339,12 @@ func TestTheHashOfABeginAndItsFingerprint(t *testing.T) {
 	if hash(&osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: make([]byte, 64)}) == base {
 		t.Error("a fingerprint of 64 bytes has the hash of another begin")
 	}
-	var replayed, committed *osmiav1.CommitTxResult
-	_, err := Interactive(&osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: make([]byte, 65)}, fencetoken.Digest{}, &replayed, &committed, noop)
+	var replayed *osmiav1.CommitTxResult
+	_, err := Interactive(&osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: make([]byte, 65)}, fencetoken.Digest{}, &replayed, noop)
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidValue {
 		t.Errorf("a fingerprint of 65 bytes = %v, want INVALID_VALUE", err)
 	}
-	_, err = Interactive(&osmiav1.BeginTx{IdempotencyFingerprint: []byte("a")}, fencetoken.Digest{}, &replayed, &committed, noop)
+	_, err = Interactive(&osmiav1.BeginTx{IdempotencyFingerprint: []byte("a")}, fencetoken.Digest{}, &replayed, noop)
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
 		t.Errorf("a fingerprint with no key = %v, want INVALID_REQUEST", err)
 	}
@@ -374,11 +378,6 @@ func TestTheRecordOfAResponseIsTheSameBytesEachTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var replayed, committed *osmiav1.CommitTxResult
-	commitKey, err := Interactive(&osmiav1.BeginTx{IdempotencyKey: "k"}, fencetoken.Digest{}, &replayed, &committed, func(queryprocessor.LSN) {})
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, c := range []struct {
 		name     string
 		set      func()
@@ -394,11 +393,6 @@ func TestTheRecordOfAResponseIsTheSameBytesEachTime(t *testing.T) {
 			catalogRes = nil
 			err := catalogKey.Replay(b)
 			return catalogRes.GetResults(), catalogRes.GetReplayed(), err
-		}},
-		{"CommitTx", func() { committed = &osmiav1.CommitTxResult{Results: rowErrorResults()} }, commitKey.Response, func(b []byte) ([]*osmiav1.StepResult, bool, error) {
-			replayed = nil
-			err := commitKey.Replay(b, 0)
-			return replayed.GetResults(), replayed.GetReplayed(), err
 		}},
 	} {
 		var first []byte

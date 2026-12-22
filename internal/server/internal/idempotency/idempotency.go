@@ -161,13 +161,13 @@ func Catalog(req *osmiav1.ExecuteCatalogTxRequest, res **osmiav1.ExecuteCatalogT
 
 // Interactive returns the idempotency configuration of the interactive
 // transaction that b begins, with the hash of b without its tag, callbacks
-// that record committed and replay the first response into replayed, and
-// onReplay to publish the snapshot catalog version header. It returns nil when
-// b has no key. A fingerprint over fingerprintMaxBytes fails with
-// INVALID_VALUE, and a fingerprint with no key with INVALID_REQUEST. The
+// that record an empty CommitTxResult and replay the first response into
+// replayed, and onReplay to publish the snapshot catalog version header. It
+// returns nil when b has no key. A fingerprint over fingerprintMaxBytes fails
+// with INVALID_VALUE, and a fingerprint with no key with INVALID_REQUEST. The
 // messages name the size of the fingerprint alone, as its bytes can be a
 // value of the data of the client.
-func Interactive(b *osmiav1.BeginTx, fence fencetoken.Digest, replayed, committed **osmiav1.CommitTxResult, onReplay func(catalogVersion queryprocessor.LSN)) (*queryprocessor.InteractiveKey, error) {
+func Interactive(b *osmiav1.BeginTx, fence fencetoken.Digest, replayed **osmiav1.CommitTxResult, onReplay func(catalogVersion queryprocessor.LSN)) (*queryprocessor.InteractiveKey, error) {
 	parsed, err := ParseKey(b.GetIdempotencyKey(), b.GetIdempotencyTtl(), "BeginTx")
 	if err != nil {
 		return nil, err
@@ -187,7 +187,7 @@ func Interactive(b *osmiav1.BeginTx, fence fencetoken.Digest, replayed, committe
 		TTL:  spec.TTL,
 		Hash: requestHash(b.ProtoReflect(), fence),
 		Response: func() ([]byte, error) {
-			return recordBytes(*committed)
+			return nil, nil
 		},
 		Replay: func(response []byte, catalogVersion queryprocessor.LSN) error {
 			r := &osmiav1.CommitTxResult{}

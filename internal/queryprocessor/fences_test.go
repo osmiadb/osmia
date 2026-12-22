@@ -423,10 +423,11 @@ func TestAFenceEndsTheInteractiveTransactionsOfTheTenant(t *testing.T) {
 	})
 	wantReason(t, "a statement after UNFENCE TENANT FORCE", err, reasons.InvalidRequest)
 	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn}, func(it *Interactive) (End, error) {
-		return Commit, it.CommitSteps([]Step{step("UNFENCE TENANT FORCE")}, func([]exec.Result) error { return nil })
+		_, err := it.Execute(step("UNFENCE TENANT FORCE"))
+		return Commit, err
 	})
 	if err != nil || len(f.fences()) != 0 {
-		t.Fatalf("UNFENCE TENANT FORCE in the steps of the commit = %v, and the fences are %v", err, f.fences())
+		t.Fatalf("UNFENCE TENANT FORCE before the commit = %v, and the fences are %v", err, f.fences())
 	}
 }
 

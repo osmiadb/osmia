@@ -160,7 +160,7 @@ DEFER ON billing_worker $receipt DELAY INTERVAL '30 seconds' REASON 'rate limite
 TERM ON billing_worker $receipt REASON 'unexpected downstream payload';
 ```
 
-* 受け取ったイベントの決着は、テーブル更新や `EMIT` を伴う場合も単独で決着する場合も、常に単一パーティションのトランザクション（`ExecuteTx` または `Transaction`、`CommitTx.steps` を含む）の `SqlStep` として確定する（[API](api.ja.md#設計方針)、[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。すべての入り口で対象 Consumer または Queue 名とパーティションを明示することで、[`osmia lint`](cli.ja.md#osmia-lint)・[`osmia query check`](cli.ja.md#osmia-query-check)・[文の統計](system-views.ja.md#文の統計)およびサーバーの認可層が `receipt` の中身に依存せず対象の存在・パーティション軸・`CONSUME` 権限を静的に検証・集計できる。
+* 受け取ったイベントの決着は、テーブル更新や `EMIT` を伴う場合も単独で決着する場合も、常に単一パーティションのトランザクション（`ExecuteTx` または `Transaction`）の `SqlStep` として確定する（[API](api.ja.md#設計方針)、[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。すべての入り口で対象 Consumer または Queue 名とパーティションを明示することで、[`osmia lint`](cli.ja.md#osmia-lint)・[`osmia query check`](cli.ja.md#osmia-query-check)・[文の統計](system-views.ja.md#文の統計)およびサーバーの認可層が `receipt` の中身に依存せず対象の存在・パーティション軸・`CONSUME` 権限を静的に検証・集計できる。
 * 対象が存在しない（または Consumer、Queue、Schedule のどれでもない）場合は `OBJECT_NOT_FOUND`、対象のパーティション軸（`TENANT KEY` 付きでは同じテナント型の `tenant`、グローバルでは Global Shard）とトランザクションの指定が合わない場合は `INVALID_REQUEST` とする。
 * **失敗・先送り・異常の使い分け：**
   * **一時的な障害・待機：** 外部 API の一時失敗は `NAK`、レート制限やメンテナンス待機は `DEFER`、下流全体の長期停止は [`PAUSE CONSUMER`](#一時停止) または [`PAUSE QUEUE`](queues.ja.md#一時停止) で扱う。
@@ -169,7 +169,7 @@ TERM ON billing_worker $receipt REASON 'unexpected downstream payload';
   * **想定外の毒イベント（Poison Event）の隔離：** バグや想定外データでアプリが処理しきれなかったイベントだけを、`TERM` または `max_deliver`・`max_defer` 到達によって [DLQ](#dlq) へ隔離し、順序キーと `max_inflight_per_tenant` の詰まりを解除して人間や運用ツールによる調査・再投入へ回す。
 * `<receipt>` と `REASON` は `STRING` の式で、`DELAY` は `INTERVAL` の式で書く。`DELAY` の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
 * `NAK` の `DELAY` と、各決着の `REASON` に `NULL` が渡った場合は、指定なしとして扱う。`<receipt>` または `DEFER` の `DELAY` に `NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。
-* `NAK` または `DEFER` の `DELAY`、あるいは `NAK`、`DEFER`、`TERM` の `REASON` が範囲・長さの規則に違反する場合は（`CommitTx.steps` を含め）`receipt` の照合より先に `INVALID_VALUE` でトランザクション全体をアボートする。
+* `NAK` または `DEFER` の `DELAY`、あるいは `NAK`、`DEFER`、`TERM` の `REASON` が範囲・長さの規則に違反する場合は `receipt` の照合より先に `INVALID_VALUE` でトランザクション全体をアボートする。
 * `DEFER` は、失敗ではない待機のために、次の再配信で `deliver_count` を増やさずに指定時間後に同じイベントを再配信させる。すでに `defer_count` が `max_defer` 以上であれば、エラーにはせずコミット時に DLQ へ移す（`_dead_letter_reason = 'MAX_DEFER'`）。
 * `NAK` と `DEFER` の遅延は、コミット時刻（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）から数える。
 * `NAK`、`DEFER`、`TERM` には `REASON` で任意の理由を付けられる。長さの上限は[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。`REASON` を指定した場合は、その回で DLQ に移らないときもそのイベントの最後の理由を上書きし、指定しなかった場合はそれまでの理由を保つ。記録された理由は DLQ 移行時に `_last_error` として残る。
@@ -286,7 +286,7 @@ FROM unnest($dlq_events) AS u(
   * `_deliver_count`（`UINT64`、省略時 `1`。`0` または `NULL` は `INVALID_VALUE`）
   * `_redrive_count`（`UINT64`、省略時 `0`。`NULL` は `INVALID_VALUE`）
   * `_defer_count`（`UINT64`、省略時 `0`。`NULL`、または `_dead_letter_reason = 'MAX_DEFER'` のときの `0` は `INVALID_VALUE`）
-* **コミット時の確定値・容量上限・`RETURNING`：** コミット時にリーダーが各行へ新しい `_event_id`、購読先 Stream または対象 Queue 上の単調増加 `_seq`、およびコミット時刻の `_emitted_at`・`_visible_at`・`_dead_lettered_at` を与え（`_caused_by` は[完了したイベントの記録と因果リンク](#完了したイベントの記録と因果リンク)に従う。直接投入は配信の決着ではないため `completed_events()` には記録しない）、`dead_letter_max_size_per_tenant` と `dead_letter_max_size` の上限（古い DLQ イベントからの削除）を適用する。格納した件数を返し、`RETURNING` には `dead_letters()` の全列（システム列 14 列および定義列、`RETURNING *` はその順）を書ける（`ON ROW ERROR SKIP` でスキップしたイベントは含めず、返した各行と元の入力位置の対応は `StepResult.returned_row_indices` で返す。[文の結果](sql.ja.md#文の結果)）。コミットのときに決まる `_seq`・`_emitted_at`・`_visible_at`・`_dead_lettered_at`・`_caused_by`（およびそれらを含む `RETURNING *`）は一括トランザクション `ExecuteTx` と `CommitTx.steps` で書け、対話型トランザクションの途中ステップ `TransactionRequest.execute` では書けない（`INVALID_REQUEST`）。
+* **コミット時の確定値・容量上限・`RETURNING`：** コミット時にリーダーが各行へ新しい `_event_id`、購読先 Stream または対象 Queue 上の単調増加 `_seq`、およびコミット時刻の `_emitted_at`・`_visible_at`・`_dead_lettered_at` を与え（`_caused_by` は[完了したイベントの記録と因果リンク](#完了したイベントの記録と因果リンク)に従う。直接投入は配信の決着ではないため `completed_events()` には記録しない）、`dead_letter_max_size_per_tenant` と `dead_letter_max_size` の上限（古い DLQ イベントからの削除）を適用する。格納した件数を返し、`RETURNING` には `dead_letters()` の全列（システム列 14 列および定義列、`RETURNING *` はその順）を書ける（`ON ROW ERROR SKIP` でスキップしたイベントは含めず、返した各行と元の入力位置の対応は `StepResult.returned_row_indices` で返す。[文の結果](sql.ja.md#文の結果)）。コミットのときに決まる `_seq`・`_emitted_at`・`_visible_at`・`_dead_lettered_at`・`_caused_by`（およびそれらを含む `RETURNING *`）は一括トランザクション `ExecuteTx` で書け、対話型トランザクション（`TransactionRequest.execute`）では書けない（`INVALID_REQUEST`）。
 
 ### 再投入
 
@@ -391,8 +391,8 @@ ORDER BY _completed_at DESC;
   * 必要な権限は、`unsettled_events(<consumer|queue>)` および `dead_letters(<consumer|queue>)` と同じく、名指しした対象 Consumer の `SELECT` 権限または対象 Queue の `SELECT` 権限に統一される（`TENANT KEY` 対象を `CROSS TENANT` クエリで横断参照するときは、あわせてそのテナント型の `CROSS TENANT SELECT` 権限を要する。[権限](security.ja.md#権限)、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
   * [ページング](api.ja.md#ページング)で補う一意なキーは `(_completed_at, _event_id)`（`_completed_at` がすでに `ORDER BY` にある場合は `_event_id`）であり、キーの順に読める `ORDER BY` は `_completed_at` だけのものである。`_completed_at`、`_event_id`、および `CROSS TENANT` での `TENANT KEY` の列への条件は走査範囲を狭め、`Query` 上の [`EXPLAIN`](sql.ja.md#explain) にも `object_type = 'CONSUMER'`（または `'QUEUE'`）、`key_type = 'COMPLETED_AT'` として現れる。
 * **トランザクション内の自動因果リンク（`_caused_by`）：**
-  * 1 つのトランザクション（`ExecuteTx` または `Transaction`、`CommitTx.steps` を含む）の中で 1 件以上の Consumer、Queue、または Schedule の配信を決着（`ACK`・`NAK`・`DEFER`・`TERM`。未可視予約を取り消す `CANCEL`・`REDRIVE`・`SEEK CONSUMER` は含めない）し、同じトランザクションの中でイベントを発行または直接投入（同期 `EMIT INTO`、非同期 `EMIT ASYNC INTO`、[削除フック](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)による発行、`TRIGGER SCHEDULE`、または `INSERT INTO dead_letters()`）すると、ステップの実行順にかかわらずコミット時に、発行・投入されたすべてのイベントのシステム列 `_caused_by`（`Array(UUID)`）へそのトランザクション内で決着した配信の重複のない `_event_id` が決着の実行順（初出順）で自動的に記録される（決着を含まないトランザクションが出したイベントでは空配列 `[]` となる。記録するのはそのトランザクションで決着した直接の起因イベントだけであり、起因イベント自身が持つ `_caused_by` は畳み込まない）。
-  * これにより、`DML → EMIT → ACK` の順で書くトランザクションや、コールバック終了時に `CommitTx.steps`（または一括末尾の `ExecuteTxRequest.steps`）へ `ACK ON <target> $receipt` を自動添付する公式 SDK の `msg.Transaction`（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）でもそのまま因果リンクが記録され、1 つのトランザクションで複数件の配信をまとめて決着して集約イベントを出すファンイン処理では、集約元のすべての `_event_id` が記録される（独立した 1 対 1 の配信処理は、配信ごとに別トランザクションとして実行する）。
+  * 1 つのトランザクション（`ExecuteTx` または `Transaction`）の中で 1 件以上の Consumer、Queue、または Schedule の配信を決着（`ACK`・`NAK`・`DEFER`・`TERM`。未可視予約を取り消す `CANCEL`・`REDRIVE`・`SEEK CONSUMER` は含めない）し、同じトランザクションの中でイベントを発行または直接投入（同期 `EMIT INTO`、非同期 `EMIT ASYNC INTO`、[削除フック](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)による発行、`TRIGGER SCHEDULE`、または `INSERT INTO dead_letters()`）すると、ステップの実行順にかかわらずコミット時に、発行・投入されたすべてのイベントのシステム列 `_caused_by`（`Array(UUID)`）へそのトランザクション内で決着した配信の重複のない `_event_id` が決着の実行順（初出順）で自動的に記録される（決着を含まないトランザクションが出したイベントでは空配列 `[]` となる。記録するのはそのトランザクションで決着した直接の起因イベントだけであり、起因イベント自身が持つ `_caused_by` は畳み込まない）。
+  * これにより、`DML → EMIT → ACK` の順で書くトランザクションや、コールバック終了時に `CommitTx` の直前に応答を待たずに送る通常の `TransactionRequest.execute`（または一括末尾の `ExecuteTxRequest.steps`）として `ACK ON <target> $receipt` を自動添付する公式 SDK の `msg.Transaction`（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）でもそのまま因果リンクが記録され、1 つのトランザクションで複数件の配信をまとめて決着して集約イベントを出すファンイン処理では、集約元のすべての `_event_id` が記録される（独立した 1 対 1 の配信処理は、配信ごとに別トランザクションとして実行する）。
   * `_caused_by` はコミットのときに決まる項目である（[`EMIT`](streams.ja.md#emit)、[直接投入](#直接投入)、[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。`EMIT ASYNC INTO` の Outbox 転送でもそのまま宛先 Stream または Queue へ引き継がれるため（`EV-11`）、テナント軸やグローバル領域をまたぐ非同期イベント連鎖でも `WHERE has(_caused_by, $upstream_event_id)` で下流イベントを正確にたどれる。
 
 ## `SEEK`

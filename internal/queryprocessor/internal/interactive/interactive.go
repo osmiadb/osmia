@@ -113,10 +113,7 @@ type Deps[S any] struct {
 	NewTxCustomShared func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx
 	CommitTx          func(ctx context.Context, tx *txn.Tx) error
 	FenceError        func(tn tenant.Key, err error) error
-	RunStep           func(tx *txn.Tx, absStmtNum int, s S, readOnly bool, deferred error, hooks StepHooks) (exec.Result, error)
-	PrepareCommitRun  func(steps []S) func(tx *txn.Tx, absStmtNum, stepIndex int, s S, readOnly bool, results []exec.Result, hooks StepHooks) (exec.Result, error)
-	Complete          func(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Result) error) error
-	AtStep            func(step int, err error) error
+	RunStep           func(tx *txn.Tx, absStmtNum int, s S, readOnly bool, hooks StepHooks) (exec.Result, error)
 	TxCommitted       func()
 }
 
@@ -131,10 +128,7 @@ type Begin struct {
 	TargetShard ids.ShardID
 }
 
-var (
-	errEnded               = errors.New("the interactive transaction ended")
-	errInteractiveDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT, of INSERT INTO dead_letters(), or of TRIGGER SCHEDULE in an interactive transaction before its commit cannot read _seq, _emitted_at, _visible_at, _dead_lettered_at, _caused_by, or _scheduled_at without AT, whose values the commit gives; send the statement in the steps of CommitTx to read them")
-)
+var errEnded = errors.New("the interactive transaction ended")
 
 // Run executes one interactive transaction on the owning shard's dependencies.
 func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]) (End, error)) error {
@@ -259,7 +253,7 @@ func (it *Session[S]) Execute(s S) (exec.Result, error) {
 	}
 	absStmtNum := it.steps
 	it.steps++
-	res, err := it.deps.RunStep(it.tx, absStmtNum, s, it.readOnly, errInteractiveDeferred, it.stepHooks())
+	res, err := it.deps.RunStep(it.tx, absStmtNum, s, it.readOnly, it.stepHooks())
 	if saves := it.tx.Unsaved(); err == nil && len(saves) > 0 {
 		err = it.deps.Saver.SaveNumbers(it.ctx, saves)
 	}
@@ -268,46 +262,6 @@ func (it *Session[S]) Execute(s S) (exec.Result, error) {
 		return exec.Result{}, it.err
 	}
 	return res, nil
-}
-
-// CommitSteps runs the statements carried by CommitTx after the earlier
-// interactive statements.
-func (it *Session[S]) CommitSteps(steps []S, fit func([]exec.Result) error) error {
-	it.mu.Lock()
-	defer it.mu.Unlock()
-	if it.tx == nil {
-		return it.err
-	}
-	if it.readOnly {
-		it.end(dberr.New(reasons.InvalidRequest, "the commit of a read-only transaction carries a statement; a read-only transaction runs SELECT before its commit, and its commit carries no statement"))
-		return it.err
-	}
-	results := make([]exec.Result, len(steps))
-	runStep := it.deps.PrepareCommitRun(steps)
-	hooks := it.stepHooks()
-	for j, s := range steps {
-		absStmtNum := it.steps
-		it.steps++
-		res, err := runStep(it.tx, absStmtNum, j, s, it.readOnly, results[:j], hooks)
-		if err != nil {
-			if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.TxConflict {
-				err = it.deps.AtStep(j, err)
-			}
-			it.end(err)
-			return it.err
-		}
-		results[j] = res
-	}
-	err := it.tx.CheckLive()
-	if err == nil && fit != nil {
-		err = fit(results)
-	}
-	if err != nil {
-		it.end(err)
-		return it.err
-	}
-	it.tx.Finish(func(f commitrequest.Finalized) error { return it.deps.Complete(results, f, fit) })
-	return nil
 }
 
 func (it *Session[S]) stepHooks() StepHooks {

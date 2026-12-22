@@ -137,15 +137,15 @@ message QueryResponse {
 message TransactionRequest {
   oneof action {
     BeginTx begin = 1;         // Send it once, at the start of the stream.
-    SqlStep execute = 2;       // An SQL statement of the data plane.
-    CommitTx commit = 3;
-    RollbackTx rollback = 4;
+    SqlStep execute = 2;       // An SQL statement of the data plane. May be sent without waiting for earlier responses.
+    CommitTx commit = 3;       // Ends the transaction and commits it. May be sent without waiting for earlier responses.
+    RollbackTx rollback = 4;   // Ends the transaction and aborts it. May be sent without waiting for earlier responses.
   }
 }
 
 message BeginTx {
   TenantKey tenant = 1;        // If omitted, the transaction does not specify a tenant.
-  string idempotency_key = 2;  // If the key is recorded, the stream ends with committed (with replayed set) instead of begun.
+  string idempotency_key = 2;  // If the key is recorded, the stream ends with committed (with replayed set) instead of begun, ignoring later messages sent on the stream.
   google.protobuf.Duration idempotency_ttl = 3;   // If omitted, 1 hour. The maximum is 7 days.
   string tag = 4;              // Optional. A name that identifies the operation.
   bool read_only = 5;          // The transaction only reads its snapshot.
@@ -153,9 +153,8 @@ message BeginTx {
   string fence_token = 7;      // Optional. The fence token of the fenced tenant. A request without tenant must leave it empty.
 }
 
-message CommitTx {
-  repeated SqlStep steps = 1;  // Steps that run before the commit, in order.
-}
+// Ends the interactive transaction and commits it.
+message CommitTx {}
 
 message RollbackTx {}
 
@@ -169,11 +168,9 @@ message TransactionResponse {
 
 message BeginTxResult {}
 
+// The commit response of an interactive transaction.
 message CommitTxResult {
-  repeated StepResult results = 3; // One for each element of CommitTx.steps, in the same order.
-  bool replayed = 2;               // The server returned the first response because of idempotency_key.
-
-  reserved 1;
+  bool replayed = 1;               // The server returned the first response because of idempotency_key.
 }
 
 message ExecuteTxRequest {

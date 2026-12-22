@@ -75,11 +75,10 @@ func begunResp() *osmiav1.TransactionResponse {
 	}
 }
 
-func committedResp(replayed bool, results ...*osmiav1.StepResult) *osmiav1.TransactionResponse {
+func committedResp(replayed bool) *osmiav1.TransactionResponse {
 	return &osmiav1.TransactionResponse{
 		Result: &osmiav1.TransactionResponse_Committed{Committed: &osmiav1.CommitTxResult{
 			Replayed: replayed,
-			Results:  results,
 		}},
 	}
 }
@@ -252,8 +251,8 @@ func TestRunTxStreamPipelinedSuccessCutsReplayAndStepParams(t *testing.T) {
 		}
 	})
 
-	t.Run("replay_drops_commit_results", func(t *testing.T) {
-		stream := &fakeTxStream{recv: []fakeTxRecv{{res: committedResp(true, &osmiav1.StepResult{ChangedCount: 1})}, {err: io.EOF}}}
+	t.Run("replay_has_no_results", func(t *testing.T) {
+		stream := &fakeTxStream{recv: []fakeTxRecv{{res: committedResp(true)}, {err: io.EOF}}}
 		setup, err := resolveTxSetup(txRunSpec{
 			tenant:            "",
 			fenceToken:        "",

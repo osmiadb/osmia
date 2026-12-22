@@ -15,28 +15,28 @@ import (
 )
 
 // Transaction runs one interactive transaction over the stream. The client
-// sends BeginTx first, then each statement in a SqlStep, and then CommitTx
-// or RollbackTx. The server answers BeginTx with begun, each statement with
-// its result, and CommitTx with committed, which holds the results of the
-// steps of CommitTx. After CommitTx and after RollbackTx, it ends the stream
-// with no error, and reads no more messages. RollbackTx has no answer. The
-// response has the catalog version of the snapshot of the transaction in
-// its header.
+// sends BeginTx first, then zero or more SqlStep statements, and then
+// CommitTx or RollbackTx. The client may send these messages without waiting
+// for earlier responses, and the server runs them in the order they arrive.
+// The server answers BeginTx with begun, each statement with its result, and
+// CommitTx with committed. RollbackTx has no answer. The response has the
+// catalog version of the snapshot of the transaction in its header.
 //
-// An error ends the stream, and the transaction aborts. A message out of
-// that order fails with INVALID_REQUEST: a first message that is not
-// BeginTx, a second BeginTx, a message with no action, and the end of the
-// messages of the client before CommitTx or RollbackTx. The error of a
-// statement before CommitTx has no index of the statement, and the error of
-// a step of CommitTx has the index of the step in CommitTx.steps. Each
-// response message has the limit of the size of a response.
+// When BeginTx replays a recorded idempotency key, when any error occurs
+// (including on BeginTx or any step), or when CommitTx or RollbackTx ends the
+// transaction, the server closes the stream without reading or running later
+// messages already sent on that stream. An error ends the stream and aborts
+// the transaction. A message out of that order fails with INVALID_REQUEST: a
+// first message that is not BeginTx, a second BeginTx, a message with no
+// action, and the end of the messages of the client before CommitTx or
+// RollbackTx. No error of Transaction carries stepIndex. Each response message
+// has the limit of the size of a response.
 //
 // A BeginTx with an idempotency key that has a valid record of the same
 // begin ends the stream with committed and replayed in place of begun.
 func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
 	var replayed *osmiav1.CommitTxResult
-	committed := &osmiav1.CommitTxResult{}
-	b, rawTenant, err := begin(ctx, stream, &replayed, &committed)
+	b, rawTenant, err := begin(ctx, stream, &replayed)
 	if err != nil {
 		return err
 	}
@@ -58,7 +58,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		if err := stream.Send(begun); err != nil {
 			return queryprocessor.Rollback, err
 		}
-		end, err = runSteps(stream, tx, &committed)
+		end, err = runSteps(stream, tx)
 		return end, err
 	})
 	if err != nil {
@@ -70,15 +70,14 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	if end == queryprocessor.Rollback {
 		return nil
 	}
-	return stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: committed}})
+	return stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: &osmiav1.CommitTxResult{}}})
 }
 
 // begin reads the first message of the stream, which must be BeginTx, and
 // returns the begin of the transaction, without its tenant, and the field
-// tenant of BeginTx, which the caller resolves. The replay of the first response of
-// its idempotency key goes to replayed, and the record of the key holds the
-// response in committed.
-func begin(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream, replayed, committed **osmiav1.CommitTxResult) (queryprocessor.Begin, *osmiav1.TenantKey, error) {
+// tenant of BeginTx, which the caller resolves. The replay of the first
+// response of its idempotency key goes to replayed.
+func begin(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream, replayed **osmiav1.CommitTxResult) (queryprocessor.Begin, *osmiav1.TenantKey, error) {
 	msg, err := stream.Receive()
 	if errors.Is(err, io.EOF) {
 		return queryprocessor.Begin{}, nil, dberr.New(reasons.InvalidRequest, "the client ended the stream before BeginTx; a stream of Transaction begins with BeginTx")
@@ -100,7 +99,7 @@ func begin(ctx context.Context, stream osmiav1connect.DatabaseServiceTransaction
 	if b.GetReadOnly() && (b.GetIdempotencyKey() != "" || b.GetIdempotencyTtl() != nil || len(b.GetIdempotencyFingerprint()) > 0) {
 		return queryprocessor.Begin{}, nil, dberr.New(reasons.InvalidRequest, "the field read_only of BeginTx is set with an idempotency key, TTL, or fingerprint; a read-only transaction commits nothing, so it has no record to replay")
 	}
-	key, err := idempotency.Interactive(b, fence, replayed, committed, func(ver queryprocessor.LSN) { setCatalogVersionHeader(ctx, ver) })
+	key, err := idempotency.Interactive(b, fence, replayed, func(ver queryprocessor.LSN) { setCatalogVersionHeader(ctx, ver) })
 	if err != nil {
 		return queryprocessor.Begin{}, nil, err
 	}
@@ -108,10 +107,8 @@ func begin(ctx context.Context, stream osmiav1connect.DatabaseServiceTransaction
 }
 
 // runSteps runs in tx each statement that the client sends on the stream,
-// and sends its result. It returns how the client ends the transaction. The
-// steps of CommitTx run in tx before the commit, and their results go to
-// committed.
-func runSteps(stream osmiav1connect.DatabaseServiceTransactionServerStream, tx *queryprocessor.Interactive, committed **osmiav1.CommitTxResult) (queryprocessor.End, error) {
+// and sends its result. It returns how the client ends the transaction.
+func runSteps(stream osmiav1connect.DatabaseServiceTransactionServerStream, tx *queryprocessor.Interactive) (queryprocessor.End, error) {
 	for {
 		msg, err := stream.Receive()
 		if errors.Is(err, io.EOF) {
@@ -126,9 +123,6 @@ func runSteps(stream osmiav1connect.DatabaseServiceTransactionServerStream, tx *
 				return queryprocessor.Rollback, err
 			}
 		case *osmiav1.TransactionRequest_Commit:
-			if err := commitSteps(tx, a.Commit.GetSteps(), committed); err != nil {
-				return queryprocessor.Rollback, err
-			}
 			return queryprocessor.Commit, nil
 		case *osmiav1.TransactionRequest_Rollback:
 			return queryprocessor.Rollback, nil
@@ -155,28 +149,6 @@ func runStep(stream osmiav1connect.DatabaseServiceTransactionServerStream, tx *q
 		return err
 	}
 	return stream.Send(out)
-}
-
-// commitSteps runs in tx the steps sts of CommitTx, and makes their results
-// the results of committed, which the commit completes. The error of a step
-// has the index of the step in sts.
-func commitSteps(tx *queryprocessor.Interactive, sts []*osmiav1.SqlStep, committed **osmiav1.CommitTxResult) error {
-	if len(sts) == 0 {
-		return nil
-	}
-	steps := make([]queryprocessor.Step, len(sts))
-	for i, st := range sts {
-		step, err := toStepWithRefs(st, i, dberr.Sprintf("the step %d of CommitTx", i+1), true)
-		if err != nil {
-			return queryprocessor.AtStep(i, err)
-		}
-		steps[i] = step
-	}
-	fit := func(rs []queryprocessor.Result) error {
-		*committed = &osmiav1.CommitTxResult{Results: stepResults(rs)}
-		return fitResponse(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: *committed}})
-	}
-	return tx.CommitSteps(steps, fit)
 }
 
 // action returns the name of the message that msg holds, such as CommitTx,

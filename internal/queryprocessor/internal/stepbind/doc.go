@@ -2,10 +2,10 @@
 // projections within one sequential multi-step execution attempt.
 //
 // Invariants:
-//   - A Resolver belongs to a single runSteps or CommitSteps attempt and is not
-//     safe for concurrent use; a new Resolver is created for each OCC retry,
-//     runAloneBatch fallback, and CommitSteps call so no cached value escapes across
-//     attempts or snapshots.
+//   - A Resolver belongs to a single runSteps attempt and is not safe for
+//     concurrent use; a new Resolver is created for each OCC retry and
+//     runAloneBatch fallback so no cached value escapes across attempts or
+//     snapshots.
 //   - Cached entries hold only immutable projected types.Value objects and their
 //     deterministic account.ValueMemorySize byte count, keyed by comparable
 //     (step, ProjectionShape, varint-encoded ordered column indices).

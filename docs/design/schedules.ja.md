@@ -113,7 +113,7 @@ TRIGGER SCHEDULE billing.daily_report AT TIMESTAMP '2026-03-31 18:00:00Z';
 * `TRIGGER SCHEDULE` は、Schedule の自動発火の状態（最後に数えた予定の時刻、次回の予定の時刻、出さなかった回数）を変えない。
 * 一時停止中（[一時停止](#一時停止)）の Schedule に対しても実行できる。
 * 未決着のティックが `max_size` に達している場合は `BUFFER_FULL`、ディスクの空きが足りない場合は `DISK_FULL` で失敗する。
-* `RETURNING` には、基本システム列 8 列、`_scheduled_at`、`_trigger` を書ける。`EMIT` と同じく、コミットのときに決まる `_seq`、`_emitted_at`、`_visible_at`、`_caused_by`（およびそれらを含む `RETURNING *`、また `AT` を省略したときの `_scheduled_at`）は対話型トランザクションの途中ステップ（`TransactionRequest.execute`）の `RETURNING` には書けない（`INVALID_REQUEST`。一括トランザクション `ExecuteTx` と `CommitTx.steps` では書ける。[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。件数は常に `1` を返す。
+* `RETURNING` には、基本システム列 8 列、`_scheduled_at`、`_trigger` を書ける。`EMIT` と同じく、コミットのときに決まる `_seq`、`_emitted_at`、`_visible_at`、`_caused_by`（およびそれらを含む `RETURNING *`、また `AT` を省略したときの `_scheduled_at`）は対話型トランザクション（`TransactionRequest.execute`）の `RETURNING` には書けない（`INVALID_REQUEST`。一括トランザクション `ExecuteTx` では書ける。[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。件数は常に `1` を返す。
 * 要る権限は、その Schedule の `TRIGGER` 権限である（[権限](security.ja.md#権限)）。
 
 ## 一時停止

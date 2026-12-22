@@ -12,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -197,29 +196,7 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 		t.Errorf("EXPLAIN source = %v, want nil", err)
 	}
 
-	// 6. CommitSteps separates absolute statement number from commit-local stepIndex / StepRef.Step.
-	if err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
-		if _, err := it.Execute(step("SELECT id FROM items WHERE id = 2")); err != nil {
-			return Rollback, err
-		}
-		err := it.CommitSteps([]Step{
-			step("SELECT id FROM items WHERE id = 1"),
-			{SQL: "SELECT CAST($x AS INT64)", StepParams: map[string]StepRef{"x": refCol(0, "id")}},
-		}, func(rs []exec.Result) error {
-			if len(rs) != 2 || rs[1].Rows[0][0].AsInt64() != 1 {
-				t.Errorf("CommitSteps result = %+v, want id=1", rs)
-			}
-			return nil
-		})
-		if err != nil {
-			return Rollback, err
-		}
-		return Commit, nil
-	}); err != nil {
-		t.Fatalf("CommitSteps commit-local step_params = %v", err)
-	}
-
-	// 7. SingleColumn NULL into exact CAST($x AS STRING) fails with TYPE_MISMATCH.
+	// 6. SingleColumn NULL into exact CAST($x AS STRING) fails with TYPE_MISMATCH.
 	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{
 		step("SELECT note FROM items WHERE id = 2"),
 		{SQL: "SELECT CAST($x AS STRING)", StepParams: map[string]StepRef{"x": refCol(0, "note")}},

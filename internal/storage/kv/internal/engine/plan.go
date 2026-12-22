@@ -59,7 +59,7 @@ type stepBytes struct {
 func (e *Engine) StepIfRoom() (Result, error) {
 	e.steps.lock()
 	defer e.steps.unlock()
-	return e.step(true, anyStep, true)
+	return e.step(true, anyStep, true, nil)
 }
 
 // StepIfRoomWhile runs the next step, as StepIfRoom does, only while a
@@ -75,7 +75,7 @@ func (e *Engine) StepIfRoomWhile(frozen bool) (Result, error) {
 	if frozen {
 		when = whileFrozen
 	}
-	return e.step(true, when, true)
+	return e.step(true, when, true, nil)
 }
 
 // room reports whether the disk of the engine has at least need bytes of
@@ -408,37 +408,41 @@ type Plan struct {
 	// frozen memtable waits for its flush, or the row 2 or the row 3 of the
 	// order chose the step. Frozen is true when a frozen memtable waits.
 	Urgent, Frozen bool
-	// Rewrite is the earliest time of the engine at which the age of the
-	// time of a range deletion of a file reaches RewriteStartAge, so that
-	// the row 7 holds for it. It is zero when no file has such a time.
+	// Rewrite is the earliest engine timestamp at which a file reaches its
+	// row-7 rewrite start deadline (min of RangeDeleted+RewriteStartAge and
+	// Verified+OldVersionRewriteStartAge). It is zero when no file has one
+	// or in InspectMode.
 	Rewrite time.Time
 }
 
-// Plan returns the plan of the next step. It reads the clock, as the choice
-// of a step does.
+// Plan returns the plan of the next step. In LiveTimeline mode it reads
+// LiveTimeline.Now, as the choice of a step does.
 func (e *Engine) Plan() (Plan, error) {
 	cur, frozen, err := e.versions.planSnapshot()
 	if err != nil {
 		return Plan{}, err
 	}
-	st := nextStep(cur, frozen, e.tick(), e.floor, &e.fixed)
+	inspect := isInspect(e.timeline)
+	var now time.Time
+	if !inspect {
+		now = e.tick()
+	}
+	st := nextStep(cur, frozen, now, inspect, &e.fixed)
 	p := Plan{Kind: st.kind, Urgent: frozen || st.row == 2 || st.row == 3, Frozen: frozen}
-	if at, ok := oldestDeleted(cur, e.floor); ok {
-		p.Rewrite = at.Add(e.fixed.RewriteStartAge)
+	if !inspect {
+		if at, ok := earliestStartDeadline(cur, &e.fixed); ok {
+			p.Rewrite = at
+		}
 	}
 	return p, nil
 }
 
 // oldestDeleted returns the oldest time of a range deletion of a data file
-// or a value file of s, with a time before floor taken as floor, as the
-// order of the steps takes it. ok is false when no file has such a time.
-func oldestDeleted(s *manifest.State, floor time.Time) (at time.Time, ok bool) {
+// or a value file of s. ok is false when no file has such a time.
+func oldestDeleted(s *manifest.State) (at time.Time, ok bool) {
 	take := func(t time.Time) {
 		if t.IsZero() {
 			return
-		}
-		if t.Before(floor) {
-			t = floor
 		}
 		if !ok || t.Before(at) {
 			at, ok = t, true
@@ -483,10 +487,12 @@ type Stats struct {
 	DataFiles, ValueFiles int
 	// DeletedFiles is the number of the data files and the value files of
 	// the state that have a time of a range deletion: they wait for their
-	// rewrite. DeletedOldest is the oldest such time, with a time before the
-	// floor of the open taken as the floor, or zero when there is none.
-	DeletedFiles  int
-	DeletedOldest time.Time
+	// rewrite. DeletedOldest is the oldest such time, or zero when there is
+	// none. UnverifiedOldest is the oldest Verified timestamp across data
+	// and value files, or zero when there is none.
+	DeletedFiles     int
+	DeletedOldest    time.Time
+	UnverifiedOldest time.Time
 	// ValueGarbageBytes is the sum, over the value files, of the bytes of
 	// their values that no reference refers to, by the estimate of the
 	// manifest.
@@ -528,6 +534,7 @@ func (e *Engine) Stats() (Stats, error) {
 		}
 		st.ValueGarbageBytes += f.ValueBytes - min(f.ReferencedBytes, f.ValueBytes)
 	}
-	st.DeletedOldest, _ = oldestDeleted(cur, e.floor)
+	st.DeletedOldest, _ = oldestDeleted(cur)
+	st.UnverifiedOldest, _ = oldestVerified(cur)
 	return st, nil
 }

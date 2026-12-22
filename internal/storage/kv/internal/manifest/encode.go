@@ -28,6 +28,8 @@ const (
 	checksumSize = 4
 	// timeSize is the size of a time: a flag byte and 8 bytes.
 	timeSize = 1 + 8
+	// timelineIDSize is the size of a cumulative-uptime timeline ID in bytes.
+	timelineIDSize = len(base.TimelineID{})
 	// dataFileSize is the size of the record of a data file with no
 	// extension.
 	dataFileSize = sha256.Size + 8 + 4 + 4*8 + timeSize + 4
@@ -48,7 +50,7 @@ func (s *State) Encode() []byte {
 	b := make([]byte, 0, s.size())
 	b = append(b, mark...)
 	b = le.AppendUint32(b, FormatVersion)
-	b = appendBytes(b, s.ext)
+	b = appendTimelineExt(b, s.timeline, s.ext)
 	b = le.AppendUint64(b, s.gen)
 	b = le.AppendUint64(b, uint64(s.nextValueFileID))
 	b = appendTime(b, s.newest)
@@ -70,14 +72,14 @@ func (s *State) Encode() []byte {
 // size returns the size of the manifest of the state.
 func (s *State) size() int {
 	applied, _ := s.applied.Get()
-	n := headerSize + len(s.ext) + 8 + 8 + timeSize + 1 + 4 + len(applied) + 4 + checksumSize
+	n := headerSize + timelineExtSize(s.timeline, s.ext) - 4 + 8 + 8 + timeSize + 1 + 4 + len(applied) + 4 + checksumSize
 	for _, l := range s.levels {
 		posKey, _ := l.pos.key.Get()
 		n += 4 + 1 + 4 + len(posKey)
 		for _, r := range l.runs {
 			n += 4 + 4
 			for i := range r.files {
-				n += dataFileSize + len(r.files[i].ext)
+				n += dataFileSize + timeExtSize(r.files[i].Verified, r.files[i].ext) - 4
 			}
 			for _, sl := range r.slices {
 				upper, _ := sl.Range.Upper.Key()
@@ -87,7 +89,7 @@ func (s *State) size() int {
 	}
 	for i := range s.valueFiles {
 		f := &s.valueFiles[i]
-		n += valueFileSize + len(f.Smallest) + len(f.Largest) + len(f.ext)
+		n += valueFileSize + len(f.Smallest) + len(f.Largest) + timeExtSize(f.Verified, f.ext) - 4
 	}
 	return n
 }
@@ -137,6 +139,40 @@ func appendRun(b []byte, r *Run) []byte {
 	return b
 }
 
+func appendTimeExt(b []byte, v opt.Val[time.Time], ext []byte) []byte {
+	t, ok := v.Get()
+	if !ok {
+		return appendBytes(b, nil)
+	}
+	b = le.AppendUint32(b, uint32(timeSize+len(ext)))
+	b = appendTime(b, t)
+	return append(b, ext...)
+}
+
+func timeExtSize(v opt.Val[time.Time], ext []byte) int {
+	if !v.IsSome() {
+		return 4
+	}
+	return 4 + timeSize + len(ext)
+}
+
+func appendTimelineExt(b []byte, id opt.Val[base.TimelineID], ext []byte) []byte {
+	tid, ok := id.Get()
+	if !ok {
+		return appendBytes(b, nil)
+	}
+	b = le.AppendUint32(b, uint32(timelineIDSize+len(ext)))
+	b = append(b, tid[:]...)
+	return append(b, ext...)
+}
+
+func timelineExtSize(id opt.Val[base.TimelineID], ext []byte) int {
+	if !id.IsSome() {
+		return 4
+	}
+	return 4 + timelineIDSize + len(ext)
+}
+
 func appendDataFile(b []byte, f *DataFile) []byte {
 	sum := f.Name.Sum()
 	b = append(b, sum[:]...)
@@ -147,7 +183,7 @@ func appendDataFile(b []byte, f *DataFile) []byte {
 	b = le.AppendUint64(b, f.ValueRefs)
 	b = le.AppendUint64(b, f.RawBytes)
 	b = appendTime(b, f.RangeDeleted)
-	return appendBytes(b, f.ext)
+	return appendTimeExt(b, f.Verified, f.ext)
 }
 
 func appendValueFile(b []byte, f *ValueFile) []byte {
@@ -162,7 +198,7 @@ func appendValueFile(b []byte, f *ValueFile) []byte {
 	b = appendBytes(b, f.Smallest)
 	b = appendBytes(b, f.Largest)
 	b = appendTime(b, f.RangeDeleted)
-	return appendBytes(b, f.ext)
+	return appendTimeExt(b, f.Verified, f.ext)
 }
 
 // Decode returns the state of the manifest b. It checks the mark and the
@@ -200,7 +236,7 @@ func Decode(b []byte) (*State, error) {
 func decodeBody(body []byte) (*State, error) {
 	r := reader{b: body, off: uint64(prefixSize)}
 	s := &State{}
-	s.ext = r.bytes()
+	s.timeline, s.ext = r.timelineExt()
 	s.gen = r.u64()
 	s.nextValueFileID = base.ValueFileID(r.u64())
 	s.newest = r.time()
@@ -397,7 +433,7 @@ func (r *reader) dataFile(f *DataFile) {
 	f.ValueRefs = r.u64()
 	f.RawBytes = r.u64()
 	f.RangeDeleted = r.time()
-	f.ext = r.bytes()
+	f.Verified, f.ext = r.timeExt()
 }
 
 func (r *reader) valueFile(f *ValueFile) {
@@ -411,7 +447,58 @@ func (r *reader) valueFile(f *ValueFile) {
 	f.Smallest = r.bytes()
 	f.Largest = r.bytes()
 	f.RangeDeleted = r.time()
-	f.ext = r.bytes()
+	f.Verified, f.ext = r.timeExt()
+}
+
+func (r *reader) timelineExt() (opt.Val[base.TimelineID], []byte) {
+	at := r.off
+	p := r.bytes()
+	if r.err != nil || len(p) == 0 {
+		return opt.None[base.TimelineID](), nil
+	}
+	if len(p) < timelineIDSize {
+		r.fail(at, "the manifest extension has %d bytes, fewer than the %d bytes of a timeline ID", len(p), timelineIDSize)
+		return opt.None[base.TimelineID](), nil
+	}
+	var id base.TimelineID
+	copy(id[:], p[:timelineIDSize])
+	var rest []byte
+	if len(p) > timelineIDSize {
+		rest = p[timelineIDSize:]
+	}
+	return opt.Some(id), rest
+}
+
+func (r *reader) timeExt() (opt.Val[time.Time], []byte) {
+	at := r.off
+	p := r.bytes()
+	if r.err != nil || len(p) == 0 {
+		return opt.None[time.Time](), nil
+	}
+	if len(p) < timeSize {
+		r.fail(at, "a file record extension has %d bytes, fewer than the %d bytes of a verified time", len(p), timeSize)
+		return opt.None[time.Time](), nil
+	}
+	flag := p[0]
+	n := le.Uint64(p[1:timeSize])
+	var t time.Time
+	switch flag {
+	case 0:
+		if n != 0 {
+			r.fail(at, "a verified time that is not set is not 0")
+			return opt.None[time.Time](), nil
+		}
+	case 1:
+		t = time.Unix(0, int64(n)).UTC()
+	default:
+		r.fail(at, "a verified time flag byte is not 0 or 1")
+		return opt.None[time.Time](), nil
+	}
+	var rest []byte
+	if len(p) > timeSize {
+		rest = p[timeSize:]
+	}
+	return opt.Some(t), rest
 }
 
 // corrupted returns an error with the mark of corrupted data.

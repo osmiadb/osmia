@@ -360,3 +360,70 @@ func TestCheckpointSavesUptimeBeforeFlushAndAbortsOnError(t *testing.T) {
 		}
 	})
 }
+
+func TestWALRecoveryAfterFlushBeforeCheckpointed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		m := openTestMachine(t, clk, ex, "global")
+		data, err := logentry.EncodeEntry(logentry.Entry{
+			LeaderTime: clk.Now(),
+			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: []byte("v")}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Apply(1, data); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate restart after State Machine flush succeeded but before
+		// ShardLog.Checkpointed ran: saved starts at m.AppliedLSN() == 1 and
+		// m.Unflushed() is false, with zero post-restart writes.
+		var mu sync.Mutex
+		saved := m.AppliedLSN()
+		var cpCalls []logentry.LSN
+		cp := New(Config{
+			Clock:        clk,
+			Executor:     ex,
+			Amount:       100,
+			Interval:     30 * time.Minute,
+			PendingBytes: func() int64 { return 10 },
+			SaveUptime:   func() error { return nil },
+			FlushRef:     func() error { return nil },
+			Shards: []Shard{{
+				ID:           ids.ShardID("global"),
+				IsGlobal:     true,
+				Machine:      m,
+				CommittedLSN: func() logentry.LSN { return 1 },
+				Checkpointed: func(lsn logentry.LSN) error {
+					cpCalls = append(cpCalls, lsn)
+					return nil
+				},
+				LockApply: func() ApplyGuard {
+					mu.Lock()
+					return testApplyGuard{mu: &mu, saved: &saved}
+				},
+			}},
+			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
+		})
+		t.Cleanup(func() {
+			if err := cp.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := cp.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(cpCalls, []logentry.LSN{1}) {
+			t.Fatalf("cpCalls = %v, want [1] after restart with flushed machine and zero writes", cpCalls)
+		}
+	})
+}

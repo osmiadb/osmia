@@ -201,8 +201,8 @@ func TestAReadSkipsTheItemsOfABatchThatInsertHasNotFinished(t *testing.T) {
 	// The first half of the batch 2, as Insert adds it before it publishes
 	// the batch.
 	writes, dels := normalize(wholeBatch(2))
-	for _, r := range dels {
-		m.addDeletion(2, r)
+	for _, d := range dels {
+		m.addDeletion(2, d.r, d.elapsed)
 	}
 	for _, w := range writes[:len(writes)/2] {
 		m.addWrite(2, w)

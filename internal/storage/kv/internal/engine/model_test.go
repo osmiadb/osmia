@@ -61,9 +61,14 @@ func modelOptions(seed uint64, n int) kvtest.Options {
 // of its directory after each call, also right after the open.
 func openStore(f base.Fixed) kvtest.Factory {
 	c := engine.NewTestClock()
+	tl := engine.LiveTimeline{
+		ID:     base.TimelineID{1},
+		Now:    func() time.Duration { return max(0, c.Now().Sub(engine.Start)) },
+		WakeAt: func(d time.Duration) time.Time { return c.Now().Add(max(0, d)) },
+	}
 	return func(fsys vfs.FS, dir string, o kv.Options) (kv.Store, error) {
 		e, err := engine.Open(engine.Options{
-			FS: fsys, Dir: dir, Fixed: f, Group: firstByte, Clock: c, OnBroken: o.OnBroken,
+			FS: fsys, Dir: dir, Fixed: f, Group: firstByte, Clock: c, Timeline: tl, OnBroken: o.OnBroken,
 			BeforeFlush: o.BeforeFlush, AfterFlush: o.AfterFlush,
 		})
 		if err != nil {

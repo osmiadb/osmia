@@ -3,10 +3,12 @@ package nodemetrics
 import (
 	"maps"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/storage/kv"
 )
 
 func TestAggregatorPrunesDroppedAndClonesOutboxMap(t *testing.T) {
@@ -86,5 +88,36 @@ func TestForShardNilWhenMetricsDisabled(t *testing.T) {
 	agg := NewAggregator(nil)
 	if agg.ForShard("global") != nil {
 		t.Fatal("ForShard returned non-nil sink when Registry is nil")
+	}
+}
+
+func TestCollectorStorageAggregatesUnverifiedOldestAgeAcrossShardsAndRefKV(t *testing.T) {
+	pool := kv.NewPool(kv.PoolOptions{MemoryBudget: 64 << 20})
+	t.Cleanup(func() { _ = pool.Close() })
+	empty := Shard{ID: "", Machine: nil, CatalogVersion: nil, OldestSnapshotAge: nil}
+	c := NewCollector(Config{
+		Clock: nil,
+		Pool:  pool,
+		RefStats: func() (kv.EngineStats, error) {
+			return kv.EngineStats{UnverifiedOldestAge: 42 * time.Hour}, nil
+		},
+		Meta:   empty,
+		Global: empty,
+		AllShards: []Shard{
+			{ID: ids.ShardID("meta"), Machine: nil, CatalogVersion: nil, OldestSnapshotAge: nil},
+		},
+		DataShards:      nil,
+		Agg:             nil,
+		RouterEpoch:     nil,
+		LagVersions:     nil,
+		ConsumerWorkers: nil,
+		ScheduleOverdue: nil,
+	})
+	st, err := c.Storage()
+	if err != nil {
+		t.Fatalf("Storage: %v", err)
+	}
+	if st.UnverifiedOldestAge != 42*time.Hour {
+		t.Fatalf("UnverifiedOldestAge = %s, want 42h from RefKV", st.UnverifiedOldestAge)
 	}
 }

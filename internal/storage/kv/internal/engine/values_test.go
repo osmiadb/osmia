@@ -498,7 +498,7 @@ func TestADeleteOfARangeInAGroupRecordsItsTimeOnTheValueFile(t *testing.T) {
 				if vf.RangeDeleted.IsZero() {
 					return "none"
 				}
-				return vf.RangeDeleted.Sub(Start).String()
+				return vf.RangeDeleted.Sub(base.UptimeOrigin()).String()
 			}
 		}
 		t.Fatalf("no value file of the group %c", prefix)
@@ -639,7 +639,7 @@ func TestTheRewriteClearsTheTimeOfAValueFileWithEachValueLive(t *testing.T) {
 		t.Fatal("the range deletion gave the value file no time")
 	}
 	c.Advance(valueFixed().RewriteStartAge)
-	if st := nextStep(e.current(), false, e.tick(), e.floor, &e.fixed); st.kind != StepRewrite || st.row != 7 {
+	if st := nextStep(e.current(), false, e.tick(), false, &e.fixed); st.kind != StepRewrite || st.row != 7 {
 		t.Fatalf("the next step is %v of row %d, want the rewrite of the narrowed data file first", st.kind, st.row)
 	}
 	mustSteps(t, e)
@@ -685,7 +685,7 @@ func TestAValueFileUnderHalfLiveIsRewrittenAndNoDataFileChanges(t *testing.T) {
 		t.Fatalf("after the merge, the value file is %+v, want the estimate 24 of 64 bytes", vf)
 	}
 	data := dataFiles(t, mem)
-	st := nextStep(e.current(), false, e.tick(), e.floor, &e.fixed)
+	st := nextStep(e.current(), false, e.tick(), false, &e.fixed)
 	if st.kind != StepRewriteValue || st.row != 8 || st.value != vf.ID {
 		t.Fatalf("the next step is %v of row %d, want the rewrite of the value file %d by row 8", st.kind, st.row, vf.ID)
 	}

@@ -1,0 +1,200 @@
+package kv
+
+import (
+	"context"
+	"slices"
+	"sync"
+	"sync/atomic"
+)
+
+type stepPrio uint8
+
+const (
+	stepPrioFlush stepPrio = iota
+	stepPrioUrgent
+	stepPrioNormal
+)
+
+type stepWaiter struct {
+	prio    stepPrio
+	wake    func()
+	granted chan struct{}
+	queued  bool
+	given   bool
+	lease   *stepLease
+}
+
+// stepLease represents exclusive ownership of one poolStepGate slot.
+type stepLease struct {
+	gate     *poolStepGate
+	released atomic.Bool
+}
+
+func (l *stepLease) release() {
+	if l == nil || !l.released.CompareAndSwap(false, true) {
+		return
+	}
+	l.gate.release(l)
+}
+
+// poolStepGate bounds concurrent temp-file KV steps (flush, level-0 merge,
+// push-down, data-file rewrite, value-file rewrite) to 1 active slot with
+// strict waiter priority: memtable flushes first, then row-2/row-3 urgent
+// rewrites, then non-urgent Turn waiters. Direct handoff prevents barging.
+//
+// poolStepGate.mu is a leaf lock: wake callbacks always run after unlocking.
+type poolStepGate struct {
+	mu     sync.Mutex
+	busy   bool
+	owner  *stepLease
+	queues [3][]*stepWaiter
+}
+
+func newPoolStepGate() *poolStepGate { return &poolStepGate{} }
+
+func (g *poolStepGate) removeLocked(w *stepWaiter) {
+	if !w.queued {
+		return
+	}
+	q := g.queues[w.prio]
+	if i := slices.Index(q, w); i >= 0 {
+		g.queues[w.prio] = slices.Delete(q, i, i+1)
+	}
+	w.queued = false
+}
+
+func (g *poolStepGate) higherQueuedLocked(prio stepPrio) bool {
+	for p := range prio {
+		if len(g.queues[p]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *poolStepGate) tryAcquire() (*stepLease, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.busy {
+		return nil, false
+	}
+	l := &stepLease{gate: g}
+	g.busy, g.owner = true, l
+	return l, true
+}
+
+func (g *poolStepGate) waitFlush(ctx context.Context, broken <-chan struct{}) (*stepLease, bool) {
+	g.mu.Lock()
+	if !g.busy {
+		l := &stepLease{gate: g}
+		g.busy, g.owner = true, l
+		g.mu.Unlock()
+		return l, true
+	}
+	w := &stepWaiter{prio: stepPrioFlush, granted: make(chan struct{}), queued: true}
+	g.queues[stepPrioFlush] = append(g.queues[stepPrioFlush], w)
+	g.mu.Unlock()
+
+	//detcheck:allow waits for flush slot grant, engine break, or stop; state does not depend on select order
+	select {
+	case <-w.granted:
+		g.mu.Lock()
+		w.given = false
+		l := w.lease
+		w.lease = nil
+		g.mu.Unlock()
+		return l, true
+	case <-broken:
+		g.cancelFlushWaiter(w)
+		return nil, false
+	case <-ctx.Done():
+		g.cancelFlushWaiter(w)
+		return nil, false
+	}
+}
+
+func (g *poolStepGate) cancelFlushWaiter(w *stepWaiter) {
+	g.mu.Lock()
+	if w.given {
+		w.given = false
+		l := w.lease
+		w.lease = nil
+		g.mu.Unlock()
+		l.release()
+		return
+	}
+	g.removeLocked(w)
+	g.mu.Unlock()
+}
+
+func (g *poolStepGate) claimTask(w *stepWaiter, prio stepPrio) (*stepLease, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if w.given {
+		w.given = false
+		l := w.lease
+		w.lease = nil
+		return l, true
+	}
+	if w.queued && w.prio != prio {
+		g.removeLocked(w)
+	}
+	if !g.busy && !g.higherQueuedLocked(prio) {
+		g.removeLocked(w)
+		l := &stepLease{gate: g}
+		g.busy, g.owner = true, l
+		return l, true
+	}
+	if !w.queued {
+		w.prio = prio
+		w.queued = true
+		g.queues[prio] = append(g.queues[prio], w)
+	}
+	return nil, false
+}
+
+func (g *poolStepGate) leaveTask(w *stepWaiter) {
+	g.mu.Lock()
+	if w.given {
+		w.given = false
+		l := w.lease
+		w.lease = nil
+		g.mu.Unlock()
+		l.release()
+		return
+	}
+	g.removeLocked(w)
+	g.mu.Unlock()
+}
+
+func (g *poolStepGate) release(l *stepLease) {
+	var wake func()
+	g.mu.Lock()
+	if !g.busy || g.owner != l {
+		g.mu.Unlock()
+		return
+	}
+	for p := range g.queues {
+		if len(g.queues[p]) == 0 {
+			continue
+		}
+		w := g.queues[p][0]
+		g.queues[p] = slices.Delete(g.queues[p], 0, 1)
+		w.queued = false
+		next := &stepLease{gate: g}
+		g.owner = next
+		w.given = true
+		w.lease = next
+		if w.granted != nil {
+			close(w.granted)
+			g.mu.Unlock()
+			return
+		}
+		wake = w.wake
+		g.mu.Unlock()
+		wake()
+		return
+	}
+	g.busy, g.owner = false, nil
+	g.mu.Unlock()
+}

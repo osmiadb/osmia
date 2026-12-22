@@ -15,6 +15,9 @@
 //     arriving afterward apply concurrently while the flush syncs.
 //   - On the global shard, Checkpoint flushes the SHARED-table projection after
 //     the State Machine flush finishes and before reading CheckpointLSN.
+//   - journalSynced tracks whether each shard's durable CheckpointLSN has been
+//     reported to the Journal at least once since New, closing crashes between
+//     State Machine flush and ShardLog.Checkpointed on zero-write restarts.
 //   - If any shard still has CommittedLSN above its saved LSN after updating
 //     journal checkpoints, SetDue arms the next time-driven checkpoint.
 package checkpointer
@@ -76,13 +79,14 @@ type Config struct {
 // Checkpointer serializes checkpoints with snapshot installs and schedules
 // both amount-driven and time-driven checkpoints.
 type Checkpointer struct {
-	clock        clock.Clock
-	amount       int64
-	interval     time.Duration
-	pendingBytes func() int64
-	saveUptime   func() error
-	flushRef     func() error
-	shards       []Shard
+	clock         clock.Clock
+	amount        int64
+	interval      time.Duration
+	pendingBytes  func() int64
+	saveUptime    func() error
+	flushRef      func() error
+	shards        []Shard
+	journalSynced []bool
 
 	task  *background.Task
 	turn  chan struct{}
@@ -95,14 +99,15 @@ func New(cfg Config) *Checkpointer {
 	shards := make([]Shard, len(cfg.Shards))
 	copy(shards, cfg.Shards)
 	c := &Checkpointer{
-		clock:        cfg.Clock,
-		amount:       cfg.Amount,
-		interval:     cfg.Interval,
-		pendingBytes: cfg.PendingBytes,
-		saveUptime:   cfg.SaveUptime,
-		flushRef:     cfg.FlushRef,
-		shards:       shards,
-		turn:         make(chan struct{}, 1),
+		clock:         cfg.Clock,
+		amount:        cfg.Amount,
+		interval:      cfg.Interval,
+		pendingBytes:  cfg.PendingBytes,
+		saveUptime:    cfg.SaveUptime,
+		flushRef:      cfg.FlushRef,
+		shards:        shards,
+		journalSynced: make([]bool, len(shards)),
+		turn:          make(chan struct{}, 1),
 	}
 	c.task = cfg.Executor.Register(taskName, background.Maintenance, c.step, cfg.StopOnFailure)
 	return c
@@ -121,6 +126,19 @@ func (c *Checkpointer) Close() error {
 func (c *Checkpointer) Acquire() func() {
 	c.turn <- struct{}{}
 	return func() { <-c.turn }
+}
+
+// MarkSnapshotInstalled records that shard id installed a snapshot whose LSN
+// supersedes the pre-install journal history, so the next checkpoint does not
+// pass that snapshot LSN to Checkpointed before the local journal reaches it.
+// The caller must hold the checkpoint turn via Acquire.
+func (c *Checkpointer) MarkSnapshotInstalled(id ids.ShardID) {
+	for i, sh := range c.shards {
+		if sh.ID == id {
+			c.journalSynced[i] = true
+			return
+		}
+	}
 }
 
 // Pending returns the pending CommitLog bytes waiting for a checkpoint.
@@ -154,6 +172,20 @@ func (c *Checkpointer) SetDue() {
 		return
 	}
 	c.dueAt = c.clock.Now().Add(c.interval)
+	c.dueMu.Unlock()
+	c.task.Wake()
+}
+
+// TriggerNow schedules an immediate checkpoint on the background task unless
+// an earlier deadline is already armed.
+func (c *Checkpointer) TriggerNow() {
+	now := c.clock.Now()
+	c.dueMu.Lock()
+	if !c.dueAt.IsZero() && !now.Before(c.dueAt) {
+		c.dueMu.Unlock()
+		return
+	}
+	c.dueAt = now
 	c.dueMu.Unlock()
 	c.task.Wake()
 }
@@ -197,13 +229,25 @@ func (c *Checkpointer) Checkpoint() error {
 	pendingCommit := false
 	for i, sh := range c.shards {
 		g := sh.LockApply()
-		if flushed[i] > g.Saved() {
-			if err := sh.Checkpointed(flushed[i]); err != nil {
+		callCP := flushed[i]
+		if !c.journalSynced[i] && callCP == 0 {
+			cp, err := sh.Machine.CheckpointLSN()
+			if err != nil {
 				g.Unlock()
-				return fmt.Errorf("pass the checkpoint on shard %q at LSN %d to the journal: %w", sh.ID, flushed[i], err)
+				return fmt.Errorf("read the checkpoint on shard %q: %w", sh.ID, err)
 			}
-			g.SetSaved(flushed[i])
+			callCP = cp
 		}
+		if callCP > g.Saved() || (!c.journalSynced[i] && callCP > 0) {
+			if err := sh.Checkpointed(callCP); err != nil {
+				g.Unlock()
+				return fmt.Errorf("pass the checkpoint on shard %q at LSN %d to the journal: %w", sh.ID, callCP, err)
+			}
+			if callCP > g.Saved() {
+				g.SetSaved(callCP)
+			}
+		}
+		c.journalSynced[i] = true
 		if sh.CommittedLSN() > g.Saved() {
 			pendingCommit = true
 		}

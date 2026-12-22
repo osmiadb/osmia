@@ -53,7 +53,9 @@ func (cp *checkpointer) checkpoint(sh *logstate.Shard, isHandleClosed func() boo
 	case logstate.CheckpointAfterCommit:
 		return fmt.Errorf("drop the entries of shard %q at checkpoint LSN %d: the last committed LSN is %d, and a checkpoint cannot be after it", sh.ID(), lsn, step.Committed)
 	case logstate.CheckpointNoop:
-		return nil
+		if err := cp.state.Failed(); err != nil {
+			return err
+		}
 	case logstate.CheckpointFailed:
 		return fmt.Errorf("drop the entries of shard %q at checkpoint LSN %d: %w", sh.ID(), lsn, step.Err)
 	case logstate.CheckpointAdvanced:

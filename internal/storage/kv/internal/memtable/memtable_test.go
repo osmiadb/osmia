@@ -101,7 +101,7 @@ func TestABatchBecomesItsRangeDeletionsAndTheLastWriteOfEachKeyThatNoLaterRangeD
 			if s := strings.Join(got, " "); s != tc.writes {
 				t.Errorf("the writes of %s are %q, want %q", opsString(tc.ops), s, tc.writes)
 			}
-			if !slices.EqualFunc(dels, tc.dels, sameRange) {
+			if !slices.EqualFunc(dels, tc.dels, func(a delOp, b base.Range) bool { return sameRange(a.r, b) }) {
 				t.Errorf("the range deletions of %s are %v, want %v", opsString(tc.ops), dels, tc.dels)
 			}
 		})

@@ -38,8 +38,11 @@ type Storage struct {
 	// DeletedDataFiles is the number of the files that hold the data of a
 	// range deletion and wait for their rewrite, and DeletedDataOldestAge
 	// the age of the oldest such range deletion, or 0 when there is none.
+	// UnverifiedOldestAge is the age since the oldest verification time of a
+	// data or value file across all stores, or 0 when there is none.
 	DeletedDataFiles     int
 	DeletedDataOldestAge time.Duration
+	UnverifiedOldestAge  time.Duration
 	// ValueGarbageBytes is the bytes of the values of the value files that
 	// no reference refers to, by the estimate of the manifest.
 	ValueGarbageBytes uint64
@@ -101,6 +104,7 @@ func (r *Registry) registerStorage() error {
 		{"osmia_storage_cache_bytes", r.reg.RegisterOsmiaStorageCacheBytesFunc, func(s Storage) float64 { return float64(s.CacheBytes) }},
 		{"osmia_storage_open_files", r.reg.RegisterOsmiaStorageOpenFilesFunc, func(s Storage) float64 { return float64(s.OpenFiles) }},
 		{"osmia_storage_deleted_data_oldest_age_seconds", r.reg.RegisterOsmiaStorageDeletedDataOldestAgeSecondsFunc, func(s Storage) float64 { return s.DeletedDataOldestAge.Seconds() }},
+		{"osmia_storage_unverified_oldest_age_seconds", r.reg.RegisterOsmiaStorageUnverifiedOldestAgeSecondsFunc, func(s Storage) float64 { return s.UnverifiedOldestAge.Seconds() }},
 		{"osmia_storage_deleted_data_files", r.reg.RegisterOsmiaStorageDeletedDataFilesFunc, func(s Storage) float64 { return float64(s.DeletedDataFiles) }},
 		{"osmia_storage_value_garbage_bytes", r.reg.RegisterOsmiaStorageValueGarbageBytesFunc, func(s Storage) float64 { return float64(s.ValueGarbageBytes) }},
 	}

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/valuefile"
@@ -140,6 +141,10 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *R
 		}
 	}
 	stats := valueStats{row: st.row, checked: l.checked, live: len(l.live), liveBytes: l.bytes, read: f.Size}
+	var verified opt.Val[time.Time]
+	if !isInspect(e.timeline) {
+		verified = opt.Some(e.versions.nowTime())
+	}
 	b := cur.Edit()
 	var news []manifest.NewFile
 	switch {
@@ -148,7 +153,7 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *R
 		b.SetValueFiles(withoutValueFile(cur.ValueFiles(), f.ID))
 	case dissolve:
 		stats.outcome = valueDissolved
-		out, err := e.dissolve(cur, vr, l.live, gen)
+		out, err := e.dissolve(cur, vr, l.live, gen, verified)
 		if err != nil {
 			return e.fs.Fail(fmt.Errorf("%s: %w", what, err))
 		}
@@ -162,7 +167,7 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *R
 		b.SetValueFiles(withoutValueFile(cur.ValueFiles(), f.ID))
 	case l.all():
 		stats.outcome = valueKept
-		f.ReferencedBytes, f.RangeDeleted = l.bytes, time.Time{}
+		f.ReferencedBytes, f.RangeDeleted, f.Verified = l.bytes, time.Time{}, verified
 		b.SetValueFiles(withValueFile(cur.ValueFiles(), f))
 	default:
 		stats.outcome = valueCopied
@@ -172,7 +177,7 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *R
 		}
 		news = []manifest.NewFile{nf}
 		stats.written = uint64(res.Size)
-		b.SetValueFiles(withValueFile(cur.ValueFiles(), valueFacts(f.ID, res)))
+		b.SetValueFiles(withValueFile(cur.ValueFiles(), valueFacts(f.ID, res, verified)))
 	}
 	next, err := e.versions.build(b)
 	if err != nil {
@@ -191,6 +196,9 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *R
 	}
 	e.steps.setDone(stepBytes{read: stats.read, written: stats.written, files: len(news)})
 	valueDone(stats)
+	if st.byVerified {
+		oldVersionRewritten()
+	}
 	return nil
 }
 
@@ -217,10 +225,10 @@ func (e *Engine) scanValues(cur *manifest.State, f manifest.ValueFile, vr *value
 // It reads each value whole, and checks it against its checksums. The files
 // are a new run of level 0, so they end only at DataFileSizeTarget, as the
 // files of a flush do.
-func (e *Engine) dissolve(cur *manifest.State, vr *valuefile.Reader, live []valuefile.Entry, gen uint64) (*outputs, error) {
+func (e *Engine) dissolve(cur *manifest.State, vr *valuefile.Reader, live []valuefile.Entry, gen uint64, verified opt.Val[time.Time]) (*outputs, error) {
 	live = slices.Clone(live)
 	slices.SortFunc(live, func(a, b valuefile.Entry) int { return bytes.Compare(a.Key, b.Key) })
-	out := &outputs{e: e, gen: gen, nextID: cur.NextValueFileID()}
+	out := &outputs{e: e, gen: gen, nextID: cur.NextValueFileID(), verified: verified}
 	var value []byte
 	err := func() error {
 		for _, en := range live {

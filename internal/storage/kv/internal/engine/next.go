@@ -5,6 +5,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 )
@@ -51,26 +52,26 @@ func (k StepKind) String() string {
 // for the rewrite of a data file the data file, and for the rewrite of a
 // value file its ID.
 type step struct {
-	kind  StepKind
-	row   int
-	level int
-	file  base.FileName
-	value base.ValueFileID
+	kind       StepKind
+	row        int
+	level      int
+	file       base.FileName
+	value      base.ValueFileID
+	byVerified bool
 }
 
 // stepInput is what the next step depends on: the state, whether a frozen
-// memtable waits for its flush, the time of the engine, the fixed values,
-// and what comes from the state: the targets of the levels, and the counts
-// of the slices.
+// memtable waits for its flush, the time of the engine, whether the engine is
+// in InspectMode, the fixed values, and what comes from the state: the
+// targets of the levels, and the counts of the slices.
 type stepInput struct {
-	state  *manifest.State
-	frozen bool
-	// now is the time of the engine, and floor the time that the order
-	// takes for a time of a range deletion before it.
-	now, floor time.Time
-	fixed      *base.Fixed
-	targets    levelTargets
-	slices     *sliceCounts
+	state   *manifest.State
+	frozen  bool
+	now     time.Time
+	inspect bool
+	fixed   *base.Fixed
+	targets levelTargets
+	slices  *sliceCounts
 }
 
 // orderRow is a row of the order of the steps: its number, and the function
@@ -94,11 +95,11 @@ var order = [...]orderRow{
 }
 
 // nextStep returns the next step for the state s, when a frozen memtable
-// waits for its flush or not, at the time now of the engine. The order takes
-// a time of a range deletion before floor as floor. It reads nothing else,
-// so the same state and the same times give the same step.
-func nextStep(s *manifest.State, frozen bool, now, floor time.Time, f *base.Fixed) step {
-	in := stepInput{state: s, frozen: frozen, now: now, floor: floor, fixed: f, targets: targetsOf(s, f)}
+// waits for its flush or not, at the time now of the engine. When inspect is
+// true, no rewrite row matches. It reads nothing else, so the same state and
+// time give the same step.
+func nextStep(s *manifest.State, frozen bool, now time.Time, inspect bool, f *base.Fixed) step {
+	in := stepInput{state: s, frozen: frozen, now: now, inspect: inspect, fixed: f, targets: targetsOf(s, f)}
 	rows := order[:]
 	if level0First {
 		rows = swapRows(rows, 4, 5)
@@ -138,11 +139,14 @@ func swapRows(rows []orderRow, a, b int) []orderRow {
 	return out
 }
 
-// urgentRow is the row 2: a data file or a value file whose time of a range
-// deletion is RewriteUrgentAge old or older. The rewrite is of the oldest
-// such file.
+// urgentRow is the row 2: a data file or a value file whose earliest erasure
+// deadline min(RangeDeleted+RewriteUrgentAge, Verified+OldVersionRewriteUrgentAge)
+// is due.
 func urgentRow(in *stepInput) (step, bool) {
-	return rewriteDue(in, in.fixed.RewriteUrgentAge)
+	if in.inspect {
+		return step{}, false
+	}
+	return rewriteDue(in, in.fixed.RewriteUrgentAge, in.fixed.OldVersionRewriteUrgentAge)
 }
 
 // slicesRow is the row 3: the extra slices of the state, the slices beyond
@@ -151,6 +155,9 @@ func urgentRow(in *stepInput) (step, bool) {
 // slice, and a rewrite leaves new files of one slice each, so the rewrites
 // of the row end.
 func slicesRow(in *stepInput) (step, bool) {
+	if in.inspect {
+		return step{}, false
+	}
 	c := in.counts()
 	if c.extra <= in.fixed.ExtraSlicesMax {
 		return step{}, false
@@ -161,6 +168,9 @@ func slicesRow(in *stepInput) (step, bool) {
 // fileSlicesRow is the row 6: a data file has more than DataFileSlicesMax
 // slices. The rewrite is of the data file with the most slices.
 func fileSlicesRow(in *stepInput) (step, bool) {
+	if in.inspect {
+		return step{}, false
+	}
 	c := in.counts()
 	if c.most <= in.fixed.DataFileSlicesMax {
 		return step{}, false
@@ -168,11 +178,14 @@ func fileSlicesRow(in *stepInput) (step, bool) {
 	return step{kind: StepRewrite, file: c.file}, true
 }
 
-// rewriteRow is the row 7: a data file or a value file whose time of a
-// range deletion is RewriteStartAge old or older. The rewrite is of the
-// oldest such file.
+// rewriteRow is the row 7: a data file or a value file whose earliest erasure
+// deadline min(RangeDeleted+RewriteStartAge, Verified+OldVersionRewriteStartAge)
+// is due.
 func rewriteRow(in *stepInput) (step, bool) {
-	return rewriteDue(in, in.fixed.RewriteStartAge)
+	if in.inspect {
+		return step{}, false
+	}
+	return rewriteDue(in, in.fixed.RewriteStartAge, in.fixed.OldVersionRewriteStartAge)
 }
 
 // valueRow is the row 8: a value file whose estimate of the referenced bytes
@@ -180,7 +193,7 @@ func rewriteRow(in *stepInput) (step, bool) {
 // ValueSplitMin, while level 0 has fewer runs than Level0RunsMax. The
 // rewrite is of the one with the smallest ID.
 func valueRow(in *stepInput) (step, bool) {
-	if noValueRow || int64(len(in.state.Runs(0))) >= in.fixed.Level0RunsMax {
+	if in.inspect || noValueRow || int64(len(in.state.Runs(0))) >= in.fixed.Level0RunsMax {
 		return step{}, false
 	}
 	split := uint64(max(in.fixed.ValueSplitMin, 0))
@@ -196,49 +209,66 @@ func valueRow(in *stepInput) (step, bool) {
 // division that rounds and no product that overflows.
 func underHalf(a, b uint64) bool { return a < b-min(a, b) }
 
-// rewriteDue returns the rewrite of the file with the oldest time of a range
-// deletion, among the data files and the value files whose time is age old
-// or older at the time of the engine. A time before the floor counts as the
-// floor. Of two files with the same time, a data file comes before a value
-// file, a data file with a smaller name before one with a larger name, and
-// a value file with a smaller ID before one with a larger ID.
-func rewriteDue(in *stepInput, age time.Duration) (step, bool) {
-	var best step
-	var oldest time.Time
-	found := false
-	// due returns the time of the file with the time at, and whether it is
-	// age old or older.
-	due := func(at time.Time) (time.Time, bool) {
-		if at.IsZero() {
-			return at, false
-		}
-		if at.Before(in.floor) {
-			at = in.floor
-		}
-		return at, in.now.Sub(at) >= age
+// placeRank orders data-file places from oldest to newest: level 6..1 first,
+// then level 0 runs from 0 to newest.
+func placeRank(level, run int) int {
+	if level > 0 {
+		return manifest.NumLevels - 1 - level
 	}
+	return manifest.NumLevels - 1 + run
+}
+
+// fileDeadline returns the earliest due erasure deadline for a file from its
+// RangeDeleted and Verified timestamps, whether Verified caused it, and
+// whether the file is due at now.
+func fileDeadline(now time.Time, rangeDeleted time.Time, verified opt.Val[time.Time], rangeAge, verifiedAge time.Duration) (dl time.Time, byVerified, ok bool) {
+	if !rangeDeleted.IsZero() && now.Sub(rangeDeleted) >= rangeAge {
+		dl, byVerified, ok = rangeDeleted.Add(rangeAge), false, true
+	}
+	if v, has := verified.Get(); has && !v.IsZero() && now.Sub(v) >= verifiedAge {
+		vdl := v.Add(verifiedAge)
+		if !ok || !dl.Before(vdl) {
+			dl, byVerified, ok = vdl, true, true
+		}
+	}
+	return dl, byVerified, ok
+}
+
+// rewriteDue returns the rewrite of the file with the earliest due deadline
+// min(RangeDeleted+rangeAge, Verified+verifiedAge) at in.now. On ties, a data
+// file beats a value file; among data files, the oldest place (level 6..1,
+// then L0 run 0..newest) wins ahead of DataFile.Name; among value files, the
+// smallest ID wins.
+func rewriteDue(in *stepInput, rangeAge, verifiedAge time.Duration) (step, bool) {
+	var best step
+	var bestDL time.Time
+	bestRank := 0
+	found := false
 	for level := range manifest.NumLevels {
-		for _, r := range in.state.Runs(level) {
+		for runIdx, r := range in.state.Runs(level) {
+			rank := placeRank(level, runIdx)
 			for _, f := range r.Files() {
-				at, ok := due(f.RangeDeleted)
+				dl, byVer, ok := fileDeadline(in.now, f.RangeDeleted, f.Verified, rangeAge, verifiedAge)
 				if !ok {
 					continue
 				}
-				if !found || at.Before(oldest) || (at.Equal(oldest) && nameBefore(f.Name, best.file)) {
-					best, oldest, found = step{kind: StepRewrite, file: f.Name}, at, true
+				if !found || dl.Before(bestDL) || (dl.Equal(bestDL) && (rank < bestRank || (rank == bestRank && nameBefore(f.Name, best.file)))) {
+					best = step{kind: StepRewrite, file: f.Name, byVerified: byVer}
+					bestDL, bestRank, found = dl, rank, true
 				}
 			}
 		}
 	}
 	// The value files are in the order of their IDs, and a value file comes
-	// after a data file with the same time.
+	// after a data file with the same deadline.
 	for _, f := range in.state.ValueFiles() {
-		at, ok := due(f.RangeDeleted)
+		dl, byVer, ok := fileDeadline(in.now, f.RangeDeleted, f.Verified, rangeAge, verifiedAge)
 		if !ok {
 			continue
 		}
-		if !found || at.Before(oldest) {
-			best, oldest, found = step{kind: StepRewriteValue, value: f.ID}, at, true
+		if !found || dl.Before(bestDL) {
+			best = step{kind: StepRewriteValue, value: f.ID, byVerified: byVer}
+			bestDL, found = dl, true
 		}
 	}
 	return best, found

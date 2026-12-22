@@ -248,6 +248,9 @@ func (v *versionState) finishInsert(m *mem, seq uint64, applied []byte, hasRange
 		if applied != nil {
 			m.applied, v.applied = applied, applied
 		}
+		if !at.IsZero() && m.oldestWrite.IsZero() {
+			m.oldestWrite = at
+		}
 		if hasRange {
 			m.times = append(m.times, rangeTime{seq: seq, at: at})
 		}
@@ -368,13 +371,19 @@ func (v *versionState) durableApplied() ([]byte, error) {
 	return slices.Clone(rec), nil
 }
 
+func (v *versionState) needsOldestWrite(m *mem) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return m.oldestWrite.IsZero()
+}
+
 func (v *versionState) stepSnapshot() (f *mem, cur *manifest.State, fd flushed, err error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	err = v.usable()
 	f, cur = v.frozen, v.state
 	if f != nil {
-		fd = flushed{applied: f.applied, times: f.times, onDurable: f.onDurable}
+		fd = flushed{applied: f.applied, times: f.times, oldestWrite: f.oldestWrite, onDurable: f.onDurable}
 	}
 	return f, cur, fd, err
 }
@@ -414,6 +423,14 @@ func (v *versionState) swapState(next *manifest.State) {
 	v.mu.Unlock()
 }
 
+func (v *versionState) resetTimelineState(next *manifest.State, localNow time.Time) {
+	v.mu.Lock()
+	v.state = next
+	v.now = localNow
+	v.updateLevelStepMaxLocked(next)
+	v.mu.Unlock()
+}
+
 func (v *versionState) prepareFlushAll() (waits bool, err error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -445,7 +462,16 @@ func (v *versionState) tick(t time.Time) time.Time {
 	return v.now
 }
 
+func (v *versionState) nowTime() time.Time {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.now
+}
+
 func (v *versionState) build(b *manifest.Builder) (*manifest.State, error) {
+	if live, ok := v.owner.timeline.(LiveTimeline); ok {
+		b.SetTimelineID(live.ID)
+	}
 	v.mu.Lock()
 	b.SetNewestTime(v.now)
 	v.mu.Unlock()

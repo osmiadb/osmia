@@ -160,33 +160,35 @@ func TestPlanGivesTheUrgentStepsAndTheTimeOfTheNextRewrite(t *testing.T) {
 		}
 	}
 	plan("on an empty engine", Plan{})
+	t0 := base.UptimeOrigin()
 	mustWrite(t, e, "r1", set("a", "1"), set("b", "1"), set("c", "1"))
 	if err := e.Freeze(); err != nil {
 		t.Fatal(err)
 	}
 	plan("with a frozen memtable", Plan{Kind: StepFlush, Urgent: true, Frozen: true})
 	mustSteps(t, e)
+	oldDeadline := t0.Add(f.OldVersionRewriteStartAge)
 	mustWrite(t, e, "r2", delRange("b", "bb"))
-	deleted := c.Now()
-	plan("with a range deletion in the active memtable", Plan{})
+	deleted := t0.Add(c.Now().Sub(Start))
+	plan("with a range deletion in the active memtable", Plan{Rewrite: oldDeadline})
 	// The flush stamps the narrowed file with the time of the Write, not of
 	// the flush.
 	c.Advance(time.Minute)
 	if err := e.Freeze(); err != nil {
 		t.Fatal(err)
 	}
-	plan("with a frozen memtable of a range deletion", Plan{Kind: StepFlush, Urgent: true, Frozen: true})
+	plan("with a frozen memtable of a range deletion", Plan{Kind: StepFlush, Urgent: true, Frozen: true, Rewrite: oldDeadline})
 	mustSteps(t, e)
 	start := deleted.Add(f.RewriteStartAge)
 	plan("after the flush that narrowed the data file", Plan{Rewrite: start})
-	c.Set(start)
+	c.Set(Start.Add(start.Sub(t0)))
 	plan("at the time to start the rewrite", Plan{Kind: StepRewrite, Rewrite: start})
 	c.Advance(f.RewriteUrgentAge - f.RewriteStartAge)
 	plan("at the urgent time", Plan{Kind: StepRewrite, Urgent: true, Rewrite: start})
 	if n := mustSteps(t, e); n != 1 {
 		t.Fatalf("the steps after the urgent time were %d, want the rewrite", n)
 	}
-	plan("after the rewrite", Plan{})
+	plan("after the rewrite", Plan{Rewrite: start.Add(f.RewriteUrgentAge - f.RewriteStartAge + f.OldVersionRewriteStartAge)})
 }
 
 // TestAWriteWakesTheOwnerWhenItFreezes counts the calls of Wake: a Write

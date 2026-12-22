@@ -518,7 +518,7 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 					return err
 				}
 			}
-			b.DeleteRange(eff.Lower, eff.Upper)
+			b.DeleteRangeElapsed(eff.Lower, eff.Upper, eff.Elapsed)
 		case logentry.StreamAppend:
 			if len(eff.Events) > 0 {
 				events := eff.Events

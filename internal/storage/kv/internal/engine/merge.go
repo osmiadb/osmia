@@ -7,7 +7,9 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/datafile"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
@@ -374,10 +376,21 @@ func (e *Engine) merge(cur *manifest.State, st step) error {
 // of each group whose sum reaches ValueSplitMin into new value files.
 func (e *Engine) writeMerge(cur *manifest.State, p *mergePlan, gen uint64, stats *mergeStats, drops refDrops) (*outputs, error) {
 	var read []manifest.DataFile
+	var verified opt.Val[time.Time]
+	inspect := isInspect(e.timeline)
 	for i := range p.sources {
 		for _, in := range p.sources[i].inputs {
 			if !in.moved {
 				read = append(read, in.file)
+				if !inspect {
+					vt, ok := in.file.Verified.Get()
+					if !ok || vt.IsZero() {
+						vt = cur.NewestTime()
+					}
+					if prev, has := verified.Get(); !has || vt.Before(prev) {
+						verified = opt.Some(vt)
+					}
+				}
 			}
 		}
 	}
@@ -385,7 +398,7 @@ func (e *Engine) writeMerge(cur *manifest.State, p *mergePlan, gen uint64, stats
 	if err != nil {
 		return nil, err
 	}
-	out := &outputs{e: e, gen: gen, noFilter: p.to == manifest.NumLevels-1, split: e.splitOf(inline), nextID: cur.NextValueFileID()}
+	out := &outputs{e: e, gen: gen, noFilter: p.to == manifest.NumLevels-1, split: e.splitOf(inline), nextID: cur.NextValueFileID(), verified: verified}
 	var srcs []base.Iterator
 	var obstacles []base.Slice
 	for i := range p.sources {

@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/datafile"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // rewriteStats are the counts of one rewrite.
@@ -23,8 +25,11 @@ type rewriteStats struct {
 	// newValueFiles is the number of the new value files.
 	newValueFiles int
 	// The items: read from the slices of the data file, written into the
-	// new files, and dropped: the delete marks that no older place needs.
-	itemsRead, itemsWritten, marksDropped uint64
+	// new files, and dropped: delete marks that no older place needs, and
+	// values shadowed by newer places.
+	itemsRead, itemsWritten, marksDropped, itemsShadowed uint64
+	// keptDelete is true when at least one KindDelete survived due to olderHolds.
+	keptDelete bool
 	// cuts are the numbers of the cuts of the new files, by their reason.
 	cuts [cutGap + 1]int
 }
@@ -56,14 +61,30 @@ func (e *Engine) rewrite(cur *manifest.State, st step) error {
 	}
 	in := filesOf(run, func(n base.FileName) bool { return n == st.file })[0]
 	stats := rewriteStats{row: st.row, at: at, read: in.file.Size}
-	out, err := e.writeRewrite(cur, at, run, in, gen, &stats)
+	drops := refDrops{}
+	out, err := e.writeRewrite(cur, at, run, in, gen, &stats, drops)
 	if err != nil {
 		return e.fs.Fail(fmt.Errorf("%s: %w", what, err))
 	}
-	if stats.itemsRead != stats.itemsWritten+stats.marksDropped {
-		return e.fs.Fail(fmt.Errorf("%s read %d items, and wrote %d and dropped %d", what, stats.itemsRead, stats.itemsWritten, stats.marksDropped))
+	if dropped := stats.marksDropped + stats.itemsShadowed; stats.itemsRead != stats.itemsWritten+dropped {
+		return e.fs.Fail(fmt.Errorf("%s read %d items, and wrote %d and dropped %d", what, stats.itemsRead, stats.itemsWritten, dropped))
 	}
-	next, err := e.rewriteState(cur, at, run, in, out)
+	if !isInspect(e.timeline) {
+		vt := e.versions.nowTime()
+		if stats.keptDelete {
+			if inV, ok := in.file.Verified.Get(); ok && inV.Before(vt) {
+				vt = inV
+			}
+		}
+		stamp := opt.Some(vt)
+		for i := range out.facts {
+			out.facts[i].Verified = stamp
+		}
+		for i := range out.values {
+			out.values[i].Verified = stamp
+		}
+	}
+	next, err := e.rewriteState(cur, at, run, in, out, drops)
 	if err != nil {
 		return e.fs.Fail(fmt.Errorf("the state of %s: %w", what, err))
 	}
@@ -80,6 +101,9 @@ func (e *Engine) rewrite(cur *manifest.State, st step) error {
 	}
 	e.steps.setDone(stepBytes{read: stats.read, written: stats.written, files: len(out.news)})
 	rewriteDone(stats)
+	if st.byVerified {
+		oldVersionRewritten()
+	}
 	return nil
 }
 
@@ -97,7 +121,7 @@ func (e *Engine) rewrite(cur *manifest.State, st step) error {
 // each group that the data file holds as values, from its properties, and
 // writes the large values of each group whose bytes reach ValueSplitMin into
 // new value files.
-func (e *Engine) writeRewrite(cur *manifest.State, at place, r *manifest.Run, in *input, gen uint64, stats *rewriteStats) (*outputs, error) {
+func (e *Engine) writeRewrite(cur *manifest.State, at place, r *manifest.Run, in *input, gen uint64, stats *rewriteStats, drops refDrops) (*outputs, error) {
 	only, err := manifest.NewRun(slices.Clone(in.slices), []manifest.DataFile{in.file})
 	if err != nil {
 		return nil, err
@@ -122,6 +146,11 @@ func (e *Engine) writeRewrite(cur *manifest.State, at place, r *manifest.Run, in
 	}
 	c := &cutter{fixed: &e.fixed, next: next, obstacles: obstacles}
 	out := &outputs{e: e, gen: gen, noFilter: at.level == manifest.NumLevels-1, split: e.splitOf(inline), nextID: cur.NextValueFileID()}
+	sc, err := newShadowCursor(e, cur, at, spanOf(in.slices))
+	if err != nil {
+		return nil, err
+	}
+	keepShadowed := testport.Enabled && testport.Defect(testport.KVRewriteKeepsShadowedItem)
 	src := &runIter{e: e, run: only, bounds: allKeys, cache: datafile.PeekCache{}}
 	lost := false
 	err = func() error {
@@ -132,9 +161,23 @@ func (e *Engine) writeRewrite(cur *manifest.State, at place, r *manifest.Run, in
 				lost = true
 				continue
 			}
-			if it.Kind == base.KindDelete && !olderHolds(cur, older, it.Key) {
-				stats.marksDropped++
-				continue
+			if !keepShadowed && (it.Kind == base.KindValue || it.Kind == base.KindValueRef) {
+				shadowed, serr := sc.covers(it.Key)
+				if serr != nil {
+					return serr
+				}
+				if shadowed {
+					stats.itemsShadowed++
+					drops.add(it)
+					continue
+				}
+			}
+			if it.Kind == base.KindDelete {
+				if !olderHolds(cur, older, it.Key) {
+					stats.marksDropped++
+					continue
+				}
+				stats.keptDelete = true
 			}
 			if out.open() {
 				if why := c.before(it.Key, out.size()); why != cutNone {
@@ -155,6 +198,7 @@ func (e *Engine) writeRewrite(cur *manifest.State, at place, r *manifest.Run, in
 		return src.Err()
 	}()
 	err = base.JoinErr(err, src.Close())
+	err = base.JoinErr(err, sc.Close())
 	if err == nil {
 		err = out.finishAll()
 	}
@@ -170,11 +214,12 @@ func (e *Engine) writeRewrite(cur *manifest.State, at place, r *manifest.Run, in
 
 // rewriteState returns the state after the rewrite of the data file in, at
 // the place at in the run r of cur, whose new files out wrote: the slices of
-// the new files take the place of the slices of in, in the same run, and the
-// new value files join. A run with no slice left leaves its level.
-func (e *Engine) rewriteState(cur *manifest.State, at place, r *manifest.Run, in *input, out *outputs) (*manifest.State, error) {
+// the new files take the place of the slices of in, in the same run, the
+// dropped shadowed value references lower their estimates, and the new value
+// files join. A run with no slice left leaves its level.
+func (e *Engine) rewriteState(cur *manifest.State, at place, r *manifest.Run, in *input, out *outputs, drops refDrops) (*manifest.State, error) {
 	b := cur.Edit()
-	setValueFiles(b, cur, nil, out)
+	setValueFiles(b, cur, drops, out)
 	var ss []base.Slice
 	var facts []manifest.DataFile
 	for _, f := range filesOf(r, func(n base.FileName) bool { return n != in.file.Name }) {

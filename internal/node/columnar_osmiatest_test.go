@@ -147,6 +147,8 @@ func corruptedRewrite(t *testing.T) ([]int, []statemachine.ColumnarPart) {
 	}
 	c = open()
 	defer func() { _ = n.Close(context.Background(), false) }()
+	// Let the startup recovery checkpoint finish before applying new updates.
+	n.o.Executor.RunUntilQuiet()
 	c.exec(tns[0], "UPDATE facts SET v = 0 WHERE id < 30")
 	runColumnar(t, n, vc)
 	return *codes, parts(n.byID[shards[0].id])

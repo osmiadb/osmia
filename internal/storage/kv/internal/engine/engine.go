@@ -32,9 +32,19 @@ type Options struct {
 	// Group gives the group of a key.
 	Group base.GroupFunc
 	// Clock gives the time. The engine reads it at the open, at each Insert
-	// of a batch with a delete of a range, and at each choice of the next
-	// step.
+	// of a batch with a delete of a range (and the first batch of a memtable
+	// in LiveTimeline mode), and at each choice of the next step.
 	Clock clock.Clock
+	// Timeline selects how erasure timestamps are interpreted and persisted.
+	// A nil Timeline behaves as InspectMode.
+	Timeline TimelineMode
+	// AcquireStep, when non-nil, acquires the caller's step slot (blocking
+	// with flush priority when wait is true until granted or broken closes)
+	// and returns its idempotent release function, or nil when not acquired.
+	// ReleaseStep, when non-nil, releases the EngineStore's active step slot
+	// before onDurable and AfterFlush run on a flush owned by EngineStore.
+	AcquireStep func(wait bool, broken <-chan struct{}) func()
+	ReleaseStep func()
 	// OnBroken is called once, with the first error, by the goroutine that
 	// breaks the engine, after Open returned. A failure while Open runs is
 	// the error of Open, and OnBroken does not hear of it. The goroutine can
@@ -108,16 +118,15 @@ type Engine struct {
 	fixed       base.Fixed
 	group       base.GroupFunc
 	clock       clock.Clock
+	timeline    TimelineMode
+	acquireStep func(wait bool, broken <-chan struct{}) func()
+	releaseStep func()
 	wake        func()
 	onStall     func() func()
 	onBroken    func(err error)
 	beforeFlush func() error
 	afterFlush  func(durable uint64)
 	helped      func(r Result)
-	// floor is the time of the engine at the open minus RewriteStartAge.
-	// The order of the steps takes a time of a range deletion before it as
-	// floor. It does not change after the open.
-	floor time.Time
 	// opened is true after Open returned the engine. Before it, a break is
 	// the error of Open.
 	opened atomic.Bool
@@ -156,6 +165,9 @@ type mem struct {
 	// the order of their numbers, each with the time of the engine at which
 	// Write took it. versionState adds to it under its lock.
 	times []rangeTime
+	// oldestWrite is the engine timestamp of the first batch inserted into
+	// this memtable in LiveTimeline mode, used to stamp Verified on flush.
+	oldestWrite time.Time
 	// onDurable are the functions that the batches of the memtable gave
 	// Insert, in the order of the batches. The flush of the memtable calls
 	// them. versionState adds to it under its lock.
@@ -173,11 +185,17 @@ func Open(o Options) (*Engine, error) {
 	if o.Clock == nil {
 		return nil, errors.New("the storage engine got no clock")
 	}
+	if err := validateTimeline(o.Timeline); err != nil {
+		return nil, err
+	}
 	e := &Engine{
 		path:        o.Dir,
 		fixed:       o.Fixed,
 		group:       o.Group,
 		clock:       o.Clock,
+		timeline:    o.Timeline,
+		acquireStep: o.AcquireStep,
+		releaseStep: o.ReleaseStep,
 		wake:        o.Wake,
 		onStall:     o.OnStall,
 		onBroken:    o.OnBroken,
@@ -214,7 +232,30 @@ func Open(o Options) (*Engine, error) {
 	e.tables = newTables(e.fs, e.files, e.blocks, e.storeID)
 	dir.SetOnRemove(e.leaving)
 	e.versions = newVersionState(e, e.fs, o.Fixed, pool.mem, pool.pins, e.broken, &e.closed, dir.Current())
-	e.floor = e.tick().Add(-o.Fixed.RewriteStartAge)
+	if live, ok := e.timeline.(LiveTimeline); ok {
+		localNow := base.UptimeOrigin().Add(max(0, live.Now()))
+		cur := dir.Current()
+		recID, hasID := cur.TimelineID()
+		rebaseAll := !hasID || recID != live.ID
+		if rebaseAll || hasMissingVerified(cur) {
+			next, err := rebaseState(cur, live.ID, localNow, rebaseAll)
+			if err != nil {
+				return nil, errors.Join(err, dir.Close(), e.files.Close())
+			}
+			if err := dir.Switch(next, nil, func() {
+				if rebaseAll {
+					e.versions.resetTimelineState(next, localNow)
+				} else {
+					e.versions.swapState(next)
+					e.versions.tick(localNow)
+				}
+			}); err != nil {
+				return nil, errors.Join(err, dir.Close(), e.files.Close())
+			}
+		} else {
+			e.versions.tick(localNow)
+		}
+	}
 	e.opened.Store(true)
 	return e, nil
 }
@@ -361,11 +402,16 @@ func (r *Reservation) Insert(ops []memtable.Op, applied []byte, onDurable func()
 		}
 		return err
 	}
+	for i, op := range ops {
+		if op.Kind == memtable.OpDeleteRange && op.Elapsed < 0 {
+			return fmt.Errorf("the storage engine refused the operation %d of a batch: its elapsed duration %s is negative", i, op.Elapsed)
+		}
+	}
 	ranges := slices.ContainsFunc(ops, func(op memtable.Op) bool {
 		return op.Kind == memtable.OpDeleteRange && !op.Range.IsEmpty()
 	})
 	var at time.Time
-	if ranges {
+	if ranges || (!isInspect(e.timeline) && e.versions.needsOldestWrite(r.m)) {
 		at = e.tick()
 	}
 	seq, badRoom, err := e.versions.beginInsert(r.m)
@@ -499,7 +545,7 @@ func (e *Engine) DurableApplied() ([]byte, error) { return e.versions.durableApp
 func (e *Engine) Step() (bool, error) {
 	e.steps.lock()
 	defer e.steps.unlock()
-	r, err := e.step(false, anyStep, true)
+	r, err := e.step(false, anyStep, true, nil)
 	return r.Ran(), err
 }
 
@@ -518,7 +564,7 @@ const (
 // chooses the rewrite of a value file while another one checks its values,
 // it waits for that one with mayWait, and runs no step without it. The
 // caller holds e.steps.
-func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool) (Result, error) {
+func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool, releaseStep func()) (Result, error) {
 	f, cur, fd, err := e.versions.stepSnapshot()
 	if err != nil {
 		return Result{}, err
@@ -526,7 +572,12 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool) (Result, erro
 	if (when == whileFrozen && f == nil) || (when == whileUnfrozen && f != nil) {
 		return Result{}, nil
 	}
-	st := nextStep(cur, f != nil, e.tick(), e.floor, &e.fixed)
+	inspect := isInspect(e.timeline)
+	var now time.Time
+	if !inspect {
+		now = e.tick()
+	}
+	st := nextStep(cur, f != nil, now, inspect, &e.fixed)
 	if st.kind == StepNone {
 		return Result{}, nil
 	}
@@ -537,7 +588,7 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool) (Result, erro
 			return Result{}, nil
 		}
 		e.steps.waitValueScan()
-		return e.step(checkRoom, when, mayWait)
+		return e.step(checkRoom, when, mayWait, releaseStep)
 	}
 	in, cuts := e.inputOf(cur, st, f)
 	r := Result{Kind: st.kind, Row: st.row, MayWrite: e.bound(in, cuts), Raw: in.raw, Items: in.items}
@@ -561,7 +612,7 @@ func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool) (Result, erro
 	case StepFlush:
 		r.Full = f.full
 		if err = e.callBeforeFlush(cur); err == nil {
-			err = e.flush(f, fd, cur)
+			err = e.flush(f, fd, cur, releaseStep)
 		}
 	case StepPushDown, StepMergeLevel0:
 		err = e.merge(cur, st)
@@ -641,7 +692,7 @@ func (e *Engine) flushAll() error {
 		if !waits {
 			return nil
 		}
-		r, err := e.step(false, anyStep, true)
+		r, err := e.step(false, anyStep, true, nil)
 		if err != nil {
 			return err
 		}
@@ -651,9 +702,12 @@ func (e *Engine) flushAll() error {
 	}
 }
 
-// tick reads the clock, and returns the time of the engine: the later of
-// the time of the clock and the newest time that the engine saw. The time of
-// the engine never goes back.
+// tick reads the clock (or LiveTimeline.Now on the uptime timeline) and
+// returns the time of the engine: the later of the current reading and the
+// newest time that the engine saw. The time of the engine never goes back.
 func (e *Engine) tick() time.Time {
+	if live, ok := e.timeline.(LiveTimeline); ok {
+		return e.versions.tick(base.UptimeOrigin().Add(max(0, live.Now())))
+	}
 	return e.versions.tick(e.clock.Now().Round(0))
 }

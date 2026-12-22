@@ -23,6 +23,8 @@ const (
 	sceneReadAfterFailure = "read_returned_after_failure"
 )
 
+func oldVersionRewritten() { testport.Scene(testport.KVOldVersionRewritten) }
+
 // stepHook, when it holds a function, gets the kind of each step before the
 // step runs, and StepNone after it, on the goroutine of the step.
 var stepHook atomic.Pointer[func(StepKind)]

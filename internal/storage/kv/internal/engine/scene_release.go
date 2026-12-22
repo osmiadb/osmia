@@ -24,3 +24,5 @@ func (e *Engine) readStarts() bool { return false }
 // readEnds does nothing in the release build. In the test-only build, it
 // counts the scene of a read that returns after a break.
 func (e *Engine) readEnds(bool) {}
+
+func oldVersionRewritten() {}

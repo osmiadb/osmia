@@ -280,6 +280,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	n.metricsCol = nodemetrics.NewCollector(nodemetrics.Config{
 		Clock:           o.Clock,
 		Pool:            pool,
+		RefStats:        n.ref.TableStats,
 		Meta:            metricAllShards[slices.IndexFunc(n.shards, func(sh *shardUnit) bool { return sh == n.meta })],
 		Global:          metricAllShards[slices.IndexFunc(n.shards, func(sh *shardUnit) bool { return sh == n.global })],
 		AllShards:       metricAllShards,
@@ -298,10 +299,25 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	}
 	n.columnar.Start()
 	n.uptime.Start(o.Executor, n.stopOnFailure)
+	if durable && startupNeedsCheckpoint(n.cluster, n.shards) {
+		n.checkpointer.TriggerNow()
+	}
 	for _, sh := range n.shards {
 		sh.run = startJournalRun(n, sh)
 	}
 	return n
+}
+
+func startupNeedsCheckpoint(cl clusterLog, shards []*shardUnit) bool {
+	if cl != nil && cl.PendingBytes() > 0 {
+		return true
+	}
+	for _, sh := range shards {
+		if cp, err := sh.machine.CheckpointLSN(); err == nil && cp > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (n *Node) server() sysview.Server {

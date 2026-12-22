@@ -93,9 +93,14 @@ func openOwnedBroken(t *testing.T, fsys vfs.FS, f base.Fixed, onBroken func(erro
 func openOn(t *testing.T, fsys vfs.FS, f base.Fixed, onBroken func(error)) (*kv.EngineStore, *background.Executor, *clock.Virtual) {
 	t.Helper()
 	v := clock.NewVirtual(clock.Real{})
-	v.Freeze()
+	start := v.Freeze().Now
 	ex := backgroundtest.New(t, v)
-	s, err := kv.OpenWith(fsys, "kv", kv.Options{OnBroken: onBroken, Clock: v, Group: keyspace.Group, Executor: ex}, &f)
+	tl := kv.LiveTimeline{
+		ID:     kv.TimelineID{1},
+		Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
+		WakeAt: func(rem time.Duration) time.Time { return v.Now().Add(max(0, rem)) },
+	}
+	s, err := kv.OpenWith(fsys, "kv", kv.Options{OnBroken: onBroken, Clock: v, Timeline: tl, Group: keyspace.Group, Executor: ex}, &f)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -485,9 +490,14 @@ func TestTheBackgroundWorkKeepsNoBlockInTheCache(t *testing.T) {
 		f.Level0MergeRuns = 2
 		pool := kv.NewPoolWith(f)
 		v := clock.NewVirtual(clock.Real{})
-		v.Freeze()
+		start := v.Freeze().Now
 		ex := backgroundtest.New(t, v)
-		s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{Clock: v, Group: func([]byte) int { return 0 }, Executor: ex, Pool: pool}, &f)
+		tl := kv.LiveTimeline{
+			ID:     kv.TimelineID{1},
+			Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
+			WakeAt: func(rem time.Duration) time.Time { return v.Now().Add(max(0, rem)) },
+		}
+		s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{Clock: v, Timeline: tl, Group: func([]byte) int { return 0 }, Executor: ex, Pool: pool}, &f)
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}

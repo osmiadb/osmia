@@ -42,7 +42,7 @@ import (
 //     rows, ORDERING KEY, HEADERS, RETURNING, and ON ROW ERROR SKIP, and a
 //     Transaction with EMIT ASYNC INTO that rolls back.
 //   - A worker takes the events of ev_qo, and settles each in a Transaction
-//     whose CommitTx.steps ACK it and answer its sender with EMIT ASYNC
+//     whose ACK is pipelined before CommitTx{} and answers its sender with EMIT ASYNC
 //     INTO.
 //   - PAUSE OUTBOX, twice, events of one group and of others while the
 //     outbox is paused, an ALTER STREAM that adds a column to the target of
@@ -186,7 +186,7 @@ type outboxStep = func(*outboxDrive, context.Context) error
 // those of the run with a jump of the clock.
 var (
 	outboxSteps = []outboxStep{
-		(*outboxDrive).refusals, (*outboxDrive).basic, (*outboxDrive).commitSteps, (*outboxDrive).paused, (*outboxDrive).fenced,
+		(*outboxDrive).refusals, (*outboxDrive).basic, (*outboxDrive).pipelinedSettle, (*outboxDrive).paused, (*outboxDrive).fenced,
 		(*outboxDrive).full, (*outboxDrive).drops, (*outboxDrive).targetDropped, (*outboxDrive).purges, (*outboxDrive).sweeps,
 	}
 	outboxKillSteps  = append(slices.Clip(outboxSteps), (*outboxDrive).killInDelivery)
@@ -511,10 +511,10 @@ func (d *outboxDrive) basic(ctx context.Context) error {
 	return d.drained(ctx)
 }
 
-// commitSteps takes the events of obOrg in ev_qo, and settles each in a
-// Transaction whose CommitTx.steps ACK it and answer obA with EMIT ASYNC
-// INTO, and waits until the answers are stored.
-func (d *outboxDrive) commitSteps(ctx context.Context) error {
+// pipelinedSettle takes the events of obOrg in ev_qo, and settles each in a
+// Transaction whose ACK is pipelined before CommitTx{} and answers obA with
+// EMIT ASYNC INTO, and waits until the answers are stored.
+func (d *outboxDrive) pipelinedSettle(ctx context.Context) error {
 	cw := d.cw
 	if err := cw.openWith(ctx, 1); err != nil {
 		return fmt.Errorf("open a stream of Consume of %s: %w", workload.OrgQueueName, err)
@@ -533,15 +533,7 @@ func (d *outboxDrive) commitSteps(ctx context.Context) error {
 		cw.record(msg)
 		took++
 		cw.markers++
-		steps := []history.Step{
-			d.emitTo(workload.QueueName, []string{obA}, ""),
-			{SQL: "ACK ON " + workload.OrgQueueName + " $p1", Params: []history.Value{history.StringValue(msg.GetReceipt())}},
-			workload.MarkerStepIn(obOrg, cw.markers),
-		}
-		op := workload.InteractiveTxOp(deliveryTenant(msg), steps...)
-		tx, _ := op.Transaction()
-		tx.Commit = opt.Some(workload.TxCommitSteps{Count: len(steps), Only: false})
-		op.Body = tx
+		op := d.pipelinedSettleOp(msg)
 		if _, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, "", cw.rec); err != nil {
 			return errors.Join(err, cw.closeConn())
 		}
@@ -556,6 +548,19 @@ func (d *outboxDrive) commitSteps(ctx context.Context) error {
 		return fmt.Errorf("the worker took %d events of %s, want %d", took, workload.OrgQueueName, outboxOrgEvents)
 	}
 	return d.drained(ctx)
+}
+
+func (d *outboxDrive) pipelinedSettleOp(msg *osmiav1.DeliveredMessage) workload.TxOp {
+	steps := []history.Step{
+		d.emitTo(workload.QueueName, []string{obA}, ""),
+		workload.MarkerStepIn(obOrg, d.cw.markers),
+		{SQL: "ACK ON " + workload.OrgQueueName + " $p1", Params: []history.Value{history.StringValue(msg.GetReceipt())}},
+	}
+	op := workload.InteractiveTxOp(deliveryTenant(msg), steps...)
+	tx, _ := op.Transaction()
+	tx.Pipeline = opt.Some(workload.NewTxPipeline(1))
+	op.Body = tx
+	return op
 }
 
 // paused sends events while the outbox is paused: two of one group, and

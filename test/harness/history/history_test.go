@@ -48,7 +48,7 @@ func TestOpsJoinsTheEventsOfEachOperation(t *testing.T) {
 		{Index: 1, Op: 1, Worker: 2, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.TransactionRequest{Steps: []history.Step{{SQL: "dropped"}}}}}},
 		{Index: 2, Op: 1, Worker: 2, Kind: history.StepEvent{Step: history.Step{SQL: "SELECT 1"}}},
 		{Index: 3, Op: 0, Worker: 1, Kind: history.EndEntryEvent{Outcome: history.OK, LSN: opt.Some(logentry.LSN(7))}},
-		{Index: 4, Op: 1, Worker: 2, Kind: history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some("TX_CONFLICT"), CommitSteps: 1, Finish: opt.Some(history.FinishCommit)}},
+		{Index: 4, Op: 1, Worker: 2, Kind: history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some("TX_CONFLICT"), Finish: opt.Some(history.FinishCommit)}},
 		{Index: 5, Op: 2, Worker: 3, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 2"}}}}},
 	}
 	ops, err := history.Ops(h)
@@ -62,8 +62,8 @@ func TestOpsJoinsTheEventsOfEachOperation(t *testing.T) {
 		t.Errorf("operation 0 = %+v, want an OK entry at LSN 7 that ended at event 3", ops[0])
 	}
 	tx, ok := ops[1].Request.Transaction()
-	if !ok || len(tx.Steps) != 1 || tx.Steps[0].SQL != "SELECT 1" || tx.CommitSteps != 1 || ops[1].Finish != history.FinishCommit {
-		t.Errorf("the request of the Transaction = %+v, want only the statement of its step event and CommitSteps 1", ops[1].Request)
+	if !ok || len(tx.Steps) != 1 || tx.Steps[0].SQL != "SELECT 1" || ops[1].Finish != history.FinishCommit {
+		t.Errorf("the request of the Transaction = %+v, want only the statement of its step event", ops[1].Request)
 	}
 	if ops[2].Outcome != history.Unknown || ops[2].Error != history.ErrNoEnd || ops[2].Ended != -1 {
 		t.Errorf("operation 2 = %+v, want the outcome Unknown of an operation without an end", ops[2])
@@ -85,8 +85,6 @@ func TestOpsRefusesAHistoryThatTheHarnessDoesNotRecord(t *testing.T) {
 		"nil request body":     {{Index: 0, Kind: history.InvokeRequestEvent{}}},
 		"invalid outcome":      {{Index: 0, Kind: history.InvokeRequestEvent{Request: req}}, {Index: 1, Kind: history.EndRequestEvent{Outcome: "done"}}},
 		"two effect members":   {{Index: 0, Kind: history.InvokeEntryEvent{Entry: history.EntryRecord{Effects: []history.EffectRecord{{Put: &history.PutRecord{}, Delete: &history.DeleteRecord{}}}}}}},
-		"execute after commit": {{Index: 0, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.TransactionRequest{}}}}, {Index: 1, Kind: history.StepEvent{Step: history.Step{SQL: "SELECT 1"}, CommitStep: true}}, {Index: 2, Kind: history.StepEvent{Step: history.Step{SQL: "SELECT 2"}}}},
-		"commit step mismatch": {{Index: 0, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.TransactionRequest{}}}}, {Index: 1, Kind: history.StepEvent{Step: history.Step{SQL: "SELECT 1"}, CommitStep: true}}, {Index: 2, Kind: history.EndRequestEvent{Outcome: history.OK, CommitSteps: 2}}},
 	}
 	for name, h := range cases {
 		if _, err := history.Ops(h); err == nil {
@@ -178,7 +176,6 @@ func TestRequestJSONRoundTripAllVariants(t *testing.T) {
 				FenceRace:   opt.Some("replace"),
 				Forced:      opt.Some("optional_active"),
 				Straddle:    opt.Some("disjoint_write"),
-				CommitSteps: 1,
 				Steps:       []history.Step{{SQL: "SELECT 1"}, {SQL: "INSERT INTO marker VALUES (1)"}},
 			},
 		},
@@ -333,9 +330,8 @@ func TestEventJSONRoundTripAllVariants(t *testing.T) {
 					CatalogVersion: "5",
 					Emits:          []history.EmitResult{{EventID: "id-1", Seq: 2, Receipt: "rcpt"}},
 				}),
-				Finish:      opt.Some(history.FinishCommit),
-				Cut:         true,
-				CommitSteps: 1,
+				Finish: opt.Some(history.FinishCommit),
+				Cut:    true,
 			},
 		},
 		"end_request_fail": {
@@ -671,113 +667,50 @@ func TestEndRequestErrorMetadataDistinguishesZeroFromAbsent(t *testing.T) {
 	}
 }
 
-func TestStepEventCommitStepJSON(t *testing.T) {
-	plain := history.Event{Index: 0, Op: 0, Worker: 1, Kind: history.StepEvent{Step: history.Step{SQL: "SELECT 1"}}}
-	plainJSON, err := json.Marshal(plain)
-	if err != nil {
-		t.Fatalf("Marshal plain: %v", err)
+func TestStepEventAndEndRequestRejectLegacyCommitStepFields(t *testing.T) {
+	cases := map[string]string{
+		"step commit_step":       `{"index":0,"op":0,"worker":1,"type":"step","step":{"sql":"SELECT 1"},"commit_step":true}`,
+		"end commit_steps":       `{"index":0,"op":0,"worker":1,"type":"ok","end":"request","commit_steps":1}`,
+		"tx invoke commit_steps": `{"index":0,"op":0,"worker":1,"type":"invoke","request":{"method":"Transaction","entry_point":"grpc","life":0,"commit_steps":1}}`,
 	}
-	if strings.Contains(string(plainJSON), "commit_step") {
-		t.Errorf("CommitStep=false marshaled commit_step: %s", plainJSON)
-	}
-	commit := history.Event{Index: 1, Op: 0, Worker: 1, Kind: history.StepEvent{Step: history.Step{SQL: "SELECT 2"}, CommitStep: true}}
-	commitJSON, err := json.Marshal(commit)
-	if err != nil {
-		t.Fatalf("Marshal commit: %v", err)
-	}
-	if !strings.Contains(string(commitJSON), `"commit_step":true`) {
-		t.Errorf("CommitStep=true JSON = %s, want commit_step:true", commitJSON)
-	}
-	var got history.Event
-	if err := json.Unmarshal(commitJSON, &got); err != nil {
-		t.Fatalf("Unmarshal(%s): %v", commitJSON, err)
-	}
-	if !reflect.DeepEqual(got, commit) {
-		t.Errorf("round-trip mismatch\ngot:  %+v\nwant: %+v", got, commit)
+	for name, raw := range cases {
+		var ev history.Event
+		if err := json.Unmarshal([]byte(raw), &ev); err == nil {
+			t.Errorf("%s: Unmarshal accepted legacy field in %s", name, raw)
+		}
 	}
 }
 
-func TestOpsCountsCommitSteps(t *testing.T) {
+func TestOpsCollectsTransactionStepEventsInOrder(t *testing.T) {
 	s1 := history.Step{SQL: "SELECT 1"}
 	s2 := history.Step{SQL: "SELECT 2"}
 	s3 := history.Step{SQL: "SELECT 3"}
 	cases := []struct {
-		name            string
-		events          []history.Event
-		wantSteps       int
-		wantCommitSteps int
-		wantOutcome     history.Outcome
+		name        string
+		events      []history.Event
+		wantSteps   int
+		wantOutcome history.Outcome
 	}{
 		{
-			name: "truncated commit only",
-			events: []history.Event{
-				{Index: 0, Op: 0, Worker: 1, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.TransactionRequest{}}}},
-				{Index: 1, Op: 0, Worker: 1, Kind: history.StepEvent{Step: s1, CommitStep: true}},
-				{Index: 2, Op: 0, Worker: 1, Kind: history.StepEvent{Step: s2, CommitStep: true}},
-			},
-			wantSteps:       2,
-			wantCommitSteps: 2,
-			wantOutcome:     history.Unknown,
-		},
-		{
-			name: "truncated mixed execute and commit",
-			events: []history.Event{
-				{Index: 0, Op: 0, Worker: 1, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.TransactionRequest{}}}},
-				{Index: 1, Op: 0, Worker: 1, Kind: history.StepEvent{Step: s1}},
-				{Index: 2, Op: 0, Worker: 1, Kind: history.StepEvent{Step: s2, CommitStep: true}},
-				{Index: 3, Op: 0, Worker: 1, Kind: history.StepEvent{Step: s3, CommitStep: true}},
-			},
-			wantSteps:       3,
-			wantCommitSteps: 2,
-			wantOutcome:     history.Unknown,
-		},
-		{
-			name: "complete matching end commit steps",
-			events: []history.Event{
-				{Index: 0, Op: 0, Worker: 1, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.TransactionRequest{}}}},
-				{Index: 1, Op: 0, Worker: 1, Kind: history.StepEvent{Step: s1}},
-				{Index: 2, Op: 0, Worker: 1, Kind: history.StepEvent{Step: s2, CommitStep: true}},
-				{Index: 3, Op: 0, Worker: 1, Kind: history.StepEvent{Step: s3, CommitStep: true}},
-				{Index: 4, Op: 0, Worker: 1, Kind: history.EndRequestEvent{Outcome: history.OK, CommitSteps: 2, Finish: opt.Some(history.FinishCommit)}},
-			},
-			wantSteps:       3,
-			wantCommitSteps: 2,
-			wantOutcome:     history.OK,
-		},
-		{
-			name: "complete omitted end commit steps keeps step count",
-			events: []history.Event{
-				{Index: 0, Op: 0, Worker: 1, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.TransactionRequest{}}}},
-				{Index: 1, Op: 0, Worker: 1, Kind: history.StepEvent{Step: s1, CommitStep: true}},
-				{Index: 2, Op: 0, Worker: 1, Kind: history.StepEvent{Step: s2, CommitStep: true}},
-				{Index: 3, Op: 0, Worker: 1, Kind: history.EndRequestEvent{Outcome: history.OK, Finish: opt.Some(history.FinishCommit)}},
-			},
-			wantSteps:       2,
-			wantCommitSteps: 2,
-			wantOutcome:     history.OK,
-		},
-		{
-			name: "legacy step events without commit_step use end commit steps",
+			name: "truncated transaction keeps recorded step events",
 			events: []history.Event{
 				{Index: 0, Op: 0, Worker: 1, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.TransactionRequest{}}}},
 				{Index: 1, Op: 0, Worker: 1, Kind: history.StepEvent{Step: s1}},
 				{Index: 2, Op: 0, Worker: 1, Kind: history.StepEvent{Step: s2}},
-				{Index: 3, Op: 0, Worker: 1, Kind: history.EndRequestEvent{Outcome: history.OK, CommitSteps: 1, Finish: opt.Some(history.FinishCommit)}},
 			},
-			wantSteps:       2,
-			wantCommitSteps: 1,
-			wantOutcome:     history.OK,
+			wantSteps:   2,
+			wantOutcome: history.Unknown,
 		},
 		{
-			name: "stale invoke commit steps ignored",
+			name: "complete transaction collects step events and ignores invoke steps",
 			events: []history.Event{
-				{Index: 0, Op: 0, Worker: 1, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.TransactionRequest{CommitSteps: 5, Steps: []history.Step{s1}}}}},
+				{Index: 0, Op: 0, Worker: 1, Kind: history.InvokeRequestEvent{Request: history.Request{Body: history.TransactionRequest{Steps: []history.Step{s1}}}}},
 				{Index: 1, Op: 0, Worker: 1, Kind: history.StepEvent{Step: s2}},
-				{Index: 2, Op: 0, Worker: 1, Kind: history.StepEvent{Step: s3, CommitStep: true}},
+				{Index: 2, Op: 0, Worker: 1, Kind: history.StepEvent{Step: s3}},
+				{Index: 3, Op: 0, Worker: 1, Kind: history.EndRequestEvent{Outcome: history.OK, Finish: opt.Some(history.FinishCommit)}},
 			},
-			wantSteps:       2,
-			wantCommitSteps: 1,
-			wantOutcome:     history.Unknown,
+			wantSteps:   2,
+			wantOutcome: history.OK,
 		},
 	}
 	for _, tc := range cases {
@@ -793,8 +726,8 @@ func TestOpsCountsCommitSteps(t *testing.T) {
 			if !ok {
 				t.Fatalf("op 0 is not a Transaction: %+v", ops[0].Request)
 			}
-			if len(tx.Steps) != tc.wantSteps || tx.CommitSteps != tc.wantCommitSteps || ops[0].Outcome != tc.wantOutcome {
-				t.Errorf("op 0 = (steps=%d commitSteps=%d outcome=%s), want (%d %d %s)", len(tx.Steps), tx.CommitSteps, ops[0].Outcome, tc.wantSteps, tc.wantCommitSteps, tc.wantOutcome)
+			if len(tx.Steps) != tc.wantSteps || ops[0].Outcome != tc.wantOutcome {
+				t.Errorf("op 0 = (steps=%d outcome=%s), want (%d %s)", len(tx.Steps), ops[0].Outcome, tc.wantSteps, tc.wantOutcome)
 			}
 		})
 	}

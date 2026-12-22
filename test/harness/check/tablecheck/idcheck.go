@@ -238,11 +238,7 @@ func SerialRequest(in SerialInputs, opIdx int, commit logentry.LSN) history.Requ
 			return b
 		},
 		Transaction: func(b history.TransactionRequest) history.RequestBody {
-			tail := len(steps) - min(b.CommitSteps, len(steps))
-			kept, _ := checkcore.ProjectSerialSteps(steps[tail:], in.LeftOut)
-			b.CommitSteps = len(kept)
-			prelude := slices.DeleteFunc(slices.Clone(steps[:tail]), func(st history.Step) bool { return in.LeftOut(st.SQL) })
-			b.Steps = append(prelude, kept...)
+			b.Steps = slices.DeleteFunc(slices.Clone(steps), func(st history.Step) bool { return in.LeftOut(st.SQL) })
 			return b
 		},
 	})

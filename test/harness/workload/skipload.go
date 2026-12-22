@@ -19,9 +19,9 @@ const (
 	// skipMixKeyed is a batch with an idempotency key, which its worker
 	// sends twice, so that the second send gets the answer of the first.
 	SkipMixKeyed = iota
-	// skipMixCommitSteps is a Transaction whose last statements go in
-	// CommitTx.steps.
-	SkipMixCommitSteps
+	// SkipMixPipelined sends a batch when step_params binds child rows, or a
+	// Transaction whose trailing statements pipeline before CommitTx{}.
+	SkipMixPipelined
 	// skipMixDryRun is a batch with dry_run and without a marker.
 	SkipMixDryRun
 	// skipMixAborted is a batch whose assert on the INSERT into apTable
@@ -68,7 +68,7 @@ func (p *Planner) SkipMixOp(rng *rand.Rand, mode int) []TxOp {
 			StepParams: map[string]history.StepRef{"p3": history.RowSetColumnsRef(0, "id")},
 		})
 	}
-	steps = append(steps, SkipMixEmit(rng, m, mode == SkipMixKeyed || mode == SkipMixCommitSteps), SkipMixDLQ(rng, m))
+	steps = append(steps, SkipMixEmit(rng, m, mode == SkipMixKeyed || mode == SkipMixPipelined), SkipMixDLQ(rng, m))
 	if rng.IntN(2) == 0 {
 		steps = append(steps, history.Step{
 			SQL:    "EMIT INTO " + altEvTenant + " (k, w) VALUES ($p1, $p2), (CAST(lower($p3) AS INT64), $p4) ON ROW ERROR SKIP",
@@ -78,13 +78,13 @@ func (p *Planner) SkipMixOp(rng *rand.Rand, mode int) []TxOp {
 	switch mode {
 	case SkipMixDryRun:
 		return []TxOp{DryRunExecuteTxOp(tn, steps...)}
-	case SkipMixCommitSteps:
+	case SkipMixPipelined:
 		hasChild := HasStepParams(steps)
 		steps = p.MarkedIn(tn, steps)
-		commit := TxCommitSteps{Count: len(steps), Only: true}
-		if !hasChild {
-			commit = TxCommitSteps{Count: len(steps) - rng.IntN(2), Only: false}
+		if hasChild {
+			return []TxOp{ExecuteTxOp(tn, steps...)}
 		}
+		pipeline := NewTxPipeline(len(steps) - rng.IntN(2))
 		return []TxOp{{
 			Tenant: tn,
 			Body: TransactionBody{
@@ -92,7 +92,7 @@ func (p *Planner) SkipMixOp(rng *rand.Rand, mode int) []TxOp {
 				Steps:        steps,
 				Continuation: opt.None[TxContinuation](),
 				Idempotency:  opt.None[TxIdempotency](),
-				Commit:       opt.Some(commit),
+				Pipeline:     opt.Some(pipeline),
 				Cut:          opt.None[TxStreamCut](),
 				Sched:        opt.None[SchedFill](),
 			},
@@ -107,7 +107,7 @@ func (p *Planner) SkipMixOp(rng *rand.Rand, mode int) []TxOp {
 					Steps:        p.MarkedIn(tn, steps),
 					Continuation: opt.None[TxContinuation](),
 					Idempotency:  opt.None[TxIdempotency](),
-					Commit:       opt.None[TxCommitSteps](),
+					Pipeline:     opt.None[TxPipeline](),
 					Cut:          opt.None[TxStreamCut](),
 					Sched:        opt.None[SchedFill](),
 				},

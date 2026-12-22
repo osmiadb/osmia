@@ -568,23 +568,6 @@ type Source func(name string) (*catalog.Table, []sqlmodel.Row, error)
 // check that the matches of the observations do not make.
 type AcceptState func(srcOf func(tn string) Source) (bool, error)
 
-// StepScopeBase returns the 0-based index in steps where step_params
-// references begin: 0 for ExecuteTx/Query, and len(steps)-CommitSteps for
-// Transaction (referencing CommitTx.steps).
-func StepScopeBase(req *history.Request, n int) int {
-	if req == nil {
-		return 0
-	}
-	tx, ok := req.Transaction()
-	if !ok {
-		return 0
-	}
-	if tx.CommitSteps <= 0 || tx.CommitSteps > n {
-		return n
-	}
-	return n - tx.CommitSteps
-}
-
 // ProjectSerialSteps removes steps matched by leftOut except those needed
 // transitively by retained steps via step_params, and returns a cloned slice
 // whose StepRef.Step indices are remapped to the compacted positions.
@@ -632,8 +615,8 @@ func ProjectSerialSteps(steps []history.Step, leftOut func(sql string) bool) ([]
 
 // CloseStepDependencies returns the sorted unique original step indices
 // containing selected plus every earlier step referenced transitively via
-// step_params (adjusted by base for CommitTx.steps).
-func CloseStepDependencies(steps []history.Step, base int, selected []int) []int {
+// step_params.
+func CloseStepDependencies(steps []history.Step, selected []int) []int {
 	if len(selected) == 0 {
 		return nil
 	}
@@ -643,13 +626,13 @@ func CloseStepDependencies(steps []history.Step, base int, selected []int) []int
 			keep[j] = true
 		}
 	}
-	for j := len(steps) - 1; j >= base && j >= 0; j-- {
+	for j := len(steps) - 1; j >= 0; j-- {
 		if !keep[j] || len(steps[j].StepParams) == 0 {
 			continue
 		}
 		for _, k := range slices.Sorted(maps.Keys(steps[j].StepParams)) {
-			prod := base + int(steps[j].StepParams[k].Step)
-			if prod >= base && prod < j {
+			prod := int(steps[j].StepParams[k].Step)
+			if prod >= 0 && prod < j {
 				keep[prod] = true
 			}
 		}
@@ -664,21 +647,14 @@ func CloseStepDependencies(steps []history.Step, base int, selected []int) []int
 }
 
 // ExpectedStepIndex returns the expected ErrorInfo stepIndex metadata for a
-// failure at 0-based statement index j of req: j for ExecuteTx, j-base for
-// CommitTx.steps, and None for Query or TransactionRequest.execute.
+// failure at 0-based statement index j of req: j for ExecuteTx, and None for
+// Query or Transaction.
 func ExpectedStepIndex(req *history.Request, j int) opt.Val[uint32] {
 	if req == nil || j < 0 {
 		return opt.None[uint32]()
 	}
 	if _, ok := req.ExecuteTx(); ok {
 		return opt.Some(uint32(j))
-	}
-	if tx, ok := req.Transaction(); ok {
-		n := len(tx.Steps)
-		base := StepScopeBase(req, n)
-		if tx.CommitSteps > 0 && j >= base && j < n {
-			return opt.Some(uint32(j - base))
-		}
 	}
 	return opt.None[uint32]()
 }
@@ -692,7 +668,6 @@ type Observation struct {
 	Rows    []string
 	Step    history.Step
 	StepIdx int
-	Base    int
 	Parsed  *syntax.Parsed
 	Method  string
 	Result  history.StepResult

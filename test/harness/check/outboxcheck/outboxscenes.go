@@ -44,9 +44,9 @@ const (
 	// SceneOutboxRolledBack is a Transaction with EMIT ASYNC INTO that its
 	// client ended with RollbackTx.
 	SceneOutboxRolledBack = "outbox_emit_rolled_back"
-	// SceneOutboxCommitSteps is a committed Transaction whose CommitTx.steps
-	// settle a delivery and emit with EMIT ASYNC INTO.
-	SceneOutboxCommitSteps = "outbox_emit_in_commit_steps_with_settlement"
+	// SceneOutboxInteractiveSettle is a committed non-rollback Transaction
+	// that settles a delivery and emits with EMIT ASYNC INTO.
+	SceneOutboxInteractiveSettle = "outbox_emit_in_transaction_with_settlement"
 	// SceneOutboxFenceHeld is a group whose receiver is fenced that waits in
 	// the outbox of its sender while the groups of the same sender to other
 	// receivers are stored, and SceneOutboxFullHeld one whose target has no
@@ -116,7 +116,7 @@ const (
 // runs of the outboxes reach (test/harness/outboxload.go).
 var OutboxSceneNames = []string{
 	SceneOutboxAcrossTypes, SceneOutboxFromGlobal, SceneOutboxToGlobal, SceneOutboxFanOut, SceneOutboxPausedGroup,
-	SceneOutboxRolledBack, SceneOutboxCommitSteps, SceneOutboxFenceHeld, SceneOutboxFullHeld, SceneOutboxAlteredWhileWaiting,
+	SceneOutboxRolledBack, SceneOutboxInteractiveSettle, SceneOutboxFenceHeld, SceneOutboxFullHeld, SceneOutboxAlteredWhileWaiting,
 	SceneOutboxGroupCapped, SceneOutboxSenderCapped, SceneOutboxGlobalCapped,
 	SceneOutboxPaused, SceneOutboxControlUnchanged, SceneOutboxDropFromTenant, SceneOutboxDropToTenant, SceneOutboxDropGlobal, SceneOutboxDropOn,
 	SceneOutboxTargetDropped, SceneOutboxPurgeForce, SceneOutboxPurgeDrained, SceneOutboxStoredAfterPurge,
@@ -440,10 +440,9 @@ func (o *Checker) countOutboxRequests(h *checkcore.HistoryIndex, consumes []hist
 		if slices.ContainsFunc(stmts, isAsyncEmit) {
 			senders[tn] = true
 		}
-		if txBody, ok := op.Request.Transaction(); ok && txBody.CommitSteps > 0 && txBody.CommitSteps <= len(stmts) {
-			last := stmts[len(stmts)-txBody.CommitSteps:]
-			if slices.ContainsFunc(last, isAsyncEmit) && slices.ContainsFunc(last, func(st syntax.Statement) bool { _, ok := st.(*syntax.Settle); return ok }) {
-				s[SceneOutboxCommitSteps]++
+		if _, ok := op.Request.Transaction(); ok {
+			if slices.ContainsFunc(stmts, isAsyncEmit) && slices.ContainsFunc(stmts, func(st syntax.Statement) bool { _, ok := st.(*syntax.Settle); return ok }) {
+				s[SceneOutboxInteractiveSettle]++
 			}
 		}
 		if o.fannedOut(h, i) {

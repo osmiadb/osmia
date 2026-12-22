@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 // The idempotency keys of the load. About one transaction in keyedOneIn that
@@ -111,6 +112,21 @@ func unplannedWorkerIndices(workers []TxWorker) []int {
 	return indices
 }
 
+// isNamedRenameBatch reports whether b is the named renameOn batch
+// (EMIT ... NAMED, CANCEL ON <target> NAMED, EMIT ... NAMED, marker),
+// which AddKeys excludes from random idempotency-key decoration.
+func isNamedRenameBatch(b ExecuteTxBody) bool {
+	if len(b.Steps) != 4 || len(b.Emits) != 0 || len(b.Settlements) != 0 {
+		return false
+	}
+	p, err := syntax.Parse(b.Steps[1].SQL)
+	if err != nil {
+		return false
+	}
+	c, ok := p.Statement.(*syntax.Cancel)
+	return ok && c.Name != nil
+}
+
 // addKeys gives idempotency keys to transactions of the workers of l, adds
 // duplicates, twins, target-shard post-TTL resends (same-request and fresh-
 // marker Epoch-2 reuse), online-ALTER straddle replays, and KeyReuseProbe
@@ -179,6 +195,10 @@ func (p *Planner) AddKeys(seed uint64, l *TxLoad) {
 				ops = append(ops, op)
 				continue
 			}
+			if op.FailsWith != "" {
+				ops = append(ops, op)
+				continue
+			}
 			m, marked := OpMarker(op)
 			if !marked {
 				ops = append(ops, op)
@@ -197,7 +217,7 @@ func (p *Planner) AddKeys(seed uint64, l *TxLoad) {
 					if isDDL && op.Tenant != "" {
 						isDDL = false
 					}
-					if b.Sched.IsSome() || (hasKey && bid.Key != "" && !isDDL) {
+					if b.Sched.IsSome() || isNamedRenameBatch(b) || (hasKey && bid.Key != "" && !isDDL) {
 						return elig{}
 					}
 					return elig{ok: true, isDDL: isDDL}
@@ -362,7 +382,7 @@ func (p *Planner) addReuseProbes(rng *rand.Rand, l *TxLoad, workers []int) {
 				Steps:        steps,
 				Continuation: opt.None[TxContinuation](),
 				Idempotency:  opt.Some(TxIdempotency{Key: key, TTLSeconds: ttl, Fingerprint: fp}),
-				Commit:       opt.None[TxCommitSteps](),
+				Pipeline:     opt.None[TxPipeline](),
 				Cut:          opt.None[TxStreamCut](),
 				Sched:        opt.None[SchedFill](),
 			},

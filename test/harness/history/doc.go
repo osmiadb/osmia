@@ -23,8 +23,7 @@
 //     belonging to another method.
 //   - Probe descriptors (ExecuteTxProbe, QueryProbe, TransactionProbe) are
 //     sealed value types stored inside InvokeRequestEvent.Request.Body so
-//     crash-truncated histories retain every probe descriptor alongside
-//     StepEvent.CommitStep.
+//     crash-truncated histories retain every probe descriptor.
 //   - JSON decoding rejects unknown probe tags, empty limits on
 //     LimitQueryProbe, and limit fields on non-limit QueryProbe variants.
 package history

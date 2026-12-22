@@ -130,11 +130,8 @@ type InvokeRequestEvent struct {
 func (k InvokeRequestEvent) accept(v eventKindVisitor) { v.invokeRequest(k) }
 
 // StepEvent records a statement that a Transaction sends before sending it.
-// CommitStep reports whether the statement is sent in CommitTx.steps rather
-// than TransactionRequest.execute.
 type StepEvent struct {
-	Step       Step
-	CommitStep bool
+	Step Step
 }
 
 func (k StepEvent) accept(v eventKindVisitor) { v.step(k) }
@@ -161,9 +158,6 @@ type EndRequestEvent struct {
 	// the request ran.
 	Finish opt.Val[string]
 	Cut    bool
-	// CommitSteps is the number of the last statements of a Transaction
-	// that its client sent in CommitTx.steps.
-	CommitSteps int
 	// Code, Reason, and ErrorLimit are the code, the reason, and the
 	// metadata "limit" field of the error that ended a request.
 	// ErrorMatchedCount, ErrorChangedCount, and ErrorStepIndex preserve the
@@ -221,8 +215,7 @@ type invokeRequestEventWire struct {
 
 type stepEventWire struct {
 	eventHeaderWire
-	Step       Step `json:"step"`
-	CommitStep bool `json:"commit_step,omitzero"`
+	Step Step `json:"step"`
 }
 
 type endEntryEventWire struct {
@@ -238,7 +231,6 @@ type endRequestEventWire struct {
 	Response          opt.Val[Response] `json:"response,omitzero"`
 	Finish            opt.Val[string]   `json:"finish,omitzero"`
 	Cut               bool              `json:"cut,omitzero"`
-	CommitSteps       int               `json:"commit_steps,omitzero"`
 	Code              opt.Val[string]   `json:"code,omitzero"`
 	Reason            opt.Val[string]   `json:"reason,omitzero"`
 	ErrorLimit        opt.Val[string]   `json:"error_limit,omitzero"`
@@ -284,7 +276,6 @@ func (ev Event) MarshalJSON() ([]byte, error) {
 				return json.Marshal(stepEventWire{
 					eventHeaderWire: ev.headerWire(TypeStep),
 					Step:            k.Step,
-					CommitStep:      k.CommitStep,
 				}, json.Deterministic(true))
 			}
 		},
@@ -312,7 +303,6 @@ func (ev Event) MarshalJSON() ([]byte, error) {
 					Response:          k.Response,
 					Finish:            k.Finish,
 					Cut:               k.Cut,
-					CommitSteps:       k.CommitSteps,
 					Code:              k.Code,
 					Reason:            k.Reason,
 					ErrorLimit:        k.ErrorLimit,
@@ -378,7 +368,7 @@ func (ev *Event) UnmarshalJSON(data []byte) error {
 		if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
 			return err
 		}
-		*ev = w.toEvent(StepEvent{Step: w.Step, CommitStep: w.CommitStep})
+		*ev = w.toEvent(StepEvent{Step: w.Step})
 		return nil
 	case string(OK), string(Fail), string(Unknown):
 		outcome := Outcome(head.Type)
@@ -400,7 +390,6 @@ func (ev *Event) UnmarshalJSON(data []byte) error {
 				Response:          w.Response,
 				Finish:            w.Finish,
 				Cut:               w.Cut,
-				CommitSteps:       w.CommitSteps,
 				Code:              w.Code,
 				Reason:            w.Reason,
 				ErrorLimit:        w.ErrorLimit,
@@ -556,17 +545,11 @@ const ErrNoEnd = "the history has no end of the operation"
 
 // Ops returns the operations of the history h, in the order of their starts.
 // An operation that has no end has the outcome Unknown. The request of a
-// Transaction gets the statements of its StepEvent events, in their order,
-// and counts those with CommitStep set toward CommitSteps. When
-// EndRequestEvent carries a non-zero CommitSteps, it must match any
-// CommitStep count or supply CommitSteps for histories whose StepEvent events
-// omit commit_step. Ops fails when h is not a history that the harness
-// records: when an event is out of order, when an operation starts twice or
-// ends twice, when an end has no start, when an end kind does not match its
-// start, when a statement is not of a Transaction that has started and has
-// not ended, when an execute statement follows a CommitTx.steps statement, or
-// when the CommitStep count disagrees with a non-zero
-// EndRequestEvent.CommitSteps.
+// Transaction gets the statements of its StepEvent events, in their order.
+// Ops fails when h is not a history that the harness records: when an event
+// is out of order, when an operation starts twice or ends twice, when an end
+// has no start, when an end kind does not match its start, or when a
+// statement is not of a Transaction that has started and has not ended.
 func Ops(h []Event) ([]Op, error) {
 	var ops []Op
 	ended := map[int]bool{}
@@ -599,7 +582,6 @@ func Ops(h []Event) ([]Op, error) {
 				req := k.Request
 				if tx, ok := req.Transaction(); ok {
 					tx.Steps = nil
-					tx.CommitSteps = 0
 					req.Body = tx
 				}
 				ops = append(ops, Op{ID: ev.Op, Worker: ev.Worker, Request: &req, Outcome: Unknown, Error: ErrNoEnd, Invoked: i, Ended: -1})
@@ -619,11 +601,6 @@ func Ops(h []Event) ([]Op, error) {
 				}
 				if ev.Worker != op.Worker {
 					return fmt.Errorf("event %d is a statement of operation %d of worker %d, and operation %d is of worker %d", i, ev.Op, ev.Worker, ev.Op, op.Worker)
-				}
-				if k.CommitStep {
-					tx.CommitSteps++
-				} else if tx.CommitSteps > 0 {
-					return fmt.Errorf("event %d is an execute statement of operation %d after a CommitTx.steps statement", i, ev.Op)
 				}
 				tx.Steps = append(tx.Steps, k.Step)
 				op.Request.Body = tx
@@ -700,15 +677,6 @@ func Ops(h []Event) ([]Op, error) {
 					op.Error = msg
 				} else {
 					op.Error = ""
-				}
-				if tx, ok := op.Request.Transaction(); ok {
-					if k.CommitSteps > 0 {
-						if tx.CommitSteps > 0 && tx.CommitSteps != k.CommitSteps {
-							return fmt.Errorf("event %d ends operation %d with CommitSteps %d, and its StepEvent events recorded %d CommitTx.steps statements", i, ev.Op, k.CommitSteps, tx.CommitSteps)
-						}
-						tx.CommitSteps = k.CommitSteps
-					}
-					op.Request.Body = tx
 				}
 				return nil
 			},

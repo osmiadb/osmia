@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 
@@ -34,13 +35,13 @@ import (
 // transaction, in percent: as a Transaction with the same statements, and as
 // a Transaction that decides its writes from its reads. A Transaction of the
 // first kind ends with RollbackTx in about one in rollbackOneIn.
-// A Transaction of the first kind that commits sends its last statements
-// in CommitTx.steps in about one in commitStepsOneIn.
+// A Transaction of the first kind that commits pipelines its last statements
+// before CommitTx{} in about one in pipelineOneIn.
 const (
 	SameStatementsPercent = 25
 	decidesPercent        = 10
 	rollbackOneIn         = 6
-	commitStepsOneIn      = 2
+	pipelineOneIn         = 2
 )
 
 // IsDDLOp reports whether op contains any DDL step.
@@ -113,9 +114,9 @@ func (p *Planner) SendMode(rng *rand.Rand, op TxOp) TxOp {
 			rollback = rng.IntN(rollbackOneIn) == 0
 			mode = TxReadWrite(rollback)
 		}
-		commit := opt.None[TxCommitSteps]()
-		if !rollback && rng.IntN(commitStepsOneIn) == 0 {
-			commit = opt.Some(TxCommitSteps{Count: 1 + rng.IntN(len(ex.Steps)), Only: false})
+		pipeline := opt.None[TxPipeline]()
+		if !rollback && rng.IntN(pipelineOneIn) == 0 {
+			pipeline = opt.Some(NewTxPipeline(1 + rng.IntN(len(ex.Steps))))
 		}
 		idemp := opt.None[TxIdempotency]()
 		if bid, ok := ex.Idempotency.Get(); ok {
@@ -126,15 +127,15 @@ func (p *Planner) SendMode(rng *rand.Rand, op TxOp) TxOp {
 			Steps:        ex.Steps,
 			Continuation: opt.None[TxContinuation](),
 			Idempotency:  idemp,
-			Commit:       commit,
+			Pipeline:     pipeline,
 			Cut:          opt.None[TxStreamCut](),
 			Sched:        ex.Sched,
 		}
 	case k < SameStatementsPercent+decidesPercent:
 		tx := p.ReadThenWrite(rng, op.Tenant)
-		if rng.IntN(commitStepsOneIn) == 0 {
+		if rng.IntN(pipelineOneIn) == 0 {
 			if tb, ok := tx.Transaction(); ok {
-				tb.Commit = opt.Some(TxCommitSteps{Count: 1, Only: false})
+				tb.Pipeline = opt.Some(NewTxPipeline(1))
 				tx.Body = tb
 			}
 		}
@@ -155,7 +156,7 @@ func sameStatementsMode(rng *rand.Rand, tn string, steps []history.Step) TxOp {
 				Steps:        steps,
 				Continuation: opt.None[TxContinuation](),
 				Idempotency:  opt.None[TxIdempotency](),
-				Commit:       opt.None[TxCommitSteps](),
+				Pipeline:     opt.None[TxPipeline](),
 				Cut:          opt.None[TxStreamCut](),
 				Sched:        opt.None[SchedFill](),
 			},
@@ -240,7 +241,7 @@ func (p *Planner) ReadThenWrite(rng *rand.Rand, tn string) TxOp {
 				Between: opt.None[TxBetween](),
 			}),
 			Idempotency: opt.None[TxIdempotency](),
-			Commit:      opt.None[TxCommitSteps](),
+			Pipeline:    opt.None[TxPipeline](),
 			Cut:         opt.None[TxStreamCut](),
 			Sched:       opt.None[SchedFill](),
 		},
@@ -338,17 +339,9 @@ func (l TxLoad) WithCuts(s uint64, kind int) []TxWorker {
 						return b
 					}
 					// A Transaction that decides can cut at its first decided
-					// statement too, and one whose last statements go only in
-					// CommitTx.steps (or contain step_params) cuts before them.
+					// statement too.
 					n := len(b.Steps)
-					c, hasCommit := b.Commit.Get()
-					tail := max(0, n-c.Count)
-					commitStepParams := hasCommit && c.Count > 0 && HasStepParams(b.Steps[tail:])
-					hasCont := b.Continuation.IsSome()
-					switch {
-					case hasCommit && (c.Only || commitStepParams) && !hasCont:
-						n -= c.Count
-					case hasCont && (!hasCommit || (!c.Only && !commitStepParams)):
+					if b.Continuation.IsSome() {
 						n++
 					}
 					if n <= 0 {
@@ -374,4 +367,39 @@ func (l TxLoad) WithCuts(s uint64, kind int) []TxWorker {
 		workers[w] = TxWorker{Entry: tw.Entry, Ops: ops}
 	}
 	return workers
+}
+
+// addPipelinedFailureProbe appends one deterministic interactive Transaction
+// whose first step fails its assertion on TenantTables[0] and whose second
+// step writes a tenant marker, both pipelined ahead of CommitTx{}. It runs
+// after AddKeys so random key/twin/late-resend decoration never wraps it.
+func addPipelinedFailureProbe(p *Planner, l *TxLoad) {
+	if len(l.Workers) == 0 || len(p.Tenants) == 0 || len(p.TenantTables) == 0 {
+		return
+	}
+	tn := p.Tenants[0]
+	tbl := p.TenantTables[0]
+	steps := p.MarkedIn(tn, []history.Step{{
+		SQL:    "SELECT * FROM " + tbl + " WHERE k = $p1 AND k = $p2",
+		Params: []history.Value{history.Int64Value(0), history.Int64Value(1)},
+		Assert: history.MatchedBound(history.AssertEq, 1),
+	}})
+	probe := TxOp{
+		Tenant:    tn,
+		FailsWith: reasons.AssertionFailed.Reason(),
+		Body: TransactionBody{
+			Mode:         TxCommit(),
+			Steps:        steps,
+			Continuation: opt.None[TxContinuation](),
+			Idempotency:  opt.None[TxIdempotency](),
+			Pipeline:     opt.Some(NewTxPipeline(2)),
+			Cut:          opt.None[TxStreamCut](),
+			Sched:        opt.None[SchedFill](),
+		},
+	}
+	w := 0
+	if targets := unplannedWorkerIndices(l.Workers); len(targets) > 0 {
+		w = targets[0]
+	}
+	l.Workers[w].Ops = append(l.Workers[w].Ops, probe)
 }

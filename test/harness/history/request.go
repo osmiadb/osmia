@@ -159,11 +159,6 @@ type TransactionRequest struct {
 	// definition, which its client sends after its first statements, or
 	// None.
 	Straddle opt.Val[string]
-	// CommitSteps is the number of the last statements of the Transaction
-	// that its client sent in CommitTx.steps, or 0 for none. Ops counts it
-	// from CommitStep StepEvent events, or takes a non-zero value from the
-	// end event when the StepEvent events omit commit_step.
-	CommitSteps int
 	// Steps are the statements that the Transaction sent. A Transaction
 	// decides each statement after the results of the statements before it,
 	// so the start event in the history has no statements, and Ops puts
@@ -358,7 +353,6 @@ type transactionRequestWire struct {
 	FenceRace   opt.Val[string]           `json:"fence_race,omitzero"`
 	Forced      opt.Val[string]           `json:"forced,omitzero"`
 	Straddle    opt.Val[string]           `json:"straddle,omitzero"`
-	CommitSteps int                       `json:"commit_steps,omitzero"`
 	Steps       []Step                    `json:"steps,omitempty"`
 }
 
@@ -431,7 +425,6 @@ func (r Request) MarshalJSON() ([]byte, error) {
 					FenceRace:         b.FenceRace,
 					Forced:            b.Forced,
 					Straddle:          b.Straddle,
-					CommitSteps:       b.CommitSteps,
 					Steps:             b.Steps,
 				}, json.Deterministic(true))
 			}
@@ -490,7 +483,6 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 			FenceRace:   w.FenceRace,
 			Forced:      w.Forced,
 			Straddle:    w.Straddle,
-			CommitSteps: w.CommitSteps,
 			Steps:       w.Steps,
 		})
 		return nil

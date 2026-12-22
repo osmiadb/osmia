@@ -486,9 +486,7 @@ func replayOf(op history.Op) *history.Response {
 		return op.Response
 	}
 	res := *op.Response
-	txBody, _ := op.Request.Transaction()
-	n := min(txBody.CommitSteps, len(res.Results))
-	res.Results = res.Results[len(res.Results)-n:]
+	res.Results = nil
 	return &res
 }
 

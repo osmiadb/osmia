@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
+	"github.com/osmiadb/osmia/test/harness/check/tablecheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -214,17 +215,18 @@ const (
 	// SceneOptionalActiveConflict is a Transaction of ForcedOptionalActive
 	// that failed with TX_CONFLICT after its batch committed.
 	SceneOptionalActiveConflict = "optional_active_concurrent_write_conflict"
-	// SceneCommitSteps is a Transaction that committed with statements in
-	// CommitTx.steps, and got their results.
-	SceneCommitSteps = "commit_steps_committed"
-	// SceneCommitEmitReturning is a Transaction that committed with an EMIT
-	// in CommitTx.steps that returns seq, emitted_at, and visible_at, which
-	// the commit gives, and got the row of its event.
-	SceneCommitEmitReturning = "commit_steps_emit_returning"
-	// SceneCommitCancelRename is a Transaction that committed with a CANCEL
-	// and then an EMIT with a name in CommitTx.steps, and got the row of the
-	// event of the EMIT.
-	SceneCommitCancelRename = "commit_steps_cancel_then_same_name_emit"
+	// ScenePipelinedStepRejected is a Transaction that attempted CommitTx{}
+	// without a cut, failed with ASSERTION_FAILED, and recorded both a failing
+	// assertion step on a non-marker table and a following marker step.
+	ScenePipelinedStepRejected = "pipelined_step_failure_aborts_commit"
+	// SceneCommittedEmitReturning is a committed, non-dry-run, non-replayed
+	// ExecuteTx with an EMIT returning seq, emitted_at, visible_at, and
+	// receipt and an actual returned row holding those columns.
+	SceneCommittedEmitReturning = "committed_emit_returning"
+	// SceneCancelThenSameNameEmit is a committed, non-dry-run, non-replayed
+	// ExecuteTx that cancels a named event and emits another event with the
+	// same target and name and commit-determined RETURNING columns.
+	SceneCancelThenSameNameEmit = "cancel_then_same_name_emit"
 	// SceneAssertionFailed is a request that failed with ASSERTION_FAILED.
 	SceneAssertionFailed = "assertion_failed"
 	// SceneReadOnlyPages is a read_only batch or Transaction that succeeded,
@@ -233,12 +235,13 @@ const (
 )
 
 // DynamicSceneNames are the scenes of the dynamic SQL: OPTIONAL terms and
-// items, ORDER BY SWITCH, read_only transactions, and CommitTx.steps.
+// items, ORDER BY SWITCH, read_only transactions, pipelined Transaction step
+// failures, and commit-determined EMIT RETURNING batches.
 var DynamicSceneNames = []string{
 	SceneOptionalMixed, SceneOptionalNoWrite, SceneOptionalPartialRejected,
 	SceneSwitchBothWays, SceneSwitchLabelRejected, SceneReadOnlyPages,
-	SceneOptionalOmittedCommit, SceneOptionalActiveConflict, SceneCommitSteps, SceneAssertionFailed,
-	SceneCommitEmitReturning, SceneCommitCancelRename,
+	SceneOptionalOmittedCommit, SceneOptionalActiveConflict, ScenePipelinedStepRejected, SceneAssertionFailed,
+	SceneCommittedEmitReturning, SceneCancelThenSameNameEmit,
 }
 
 // The scenes of ON ROW ERROR SKIP on a server. The harness counts them from
@@ -261,9 +264,6 @@ const (
 	// table, EMIT, and INSERT INTO dead_letters() each skipped an input row
 	// with ON ROW ERROR SKIP.
 	SceneSkipCombined = "skip_table_event_dead_letter_in_one_transaction"
-	// SceneSkipCommitSteps is a committed Transaction whose statement in
-	// CommitTx.steps skipped an input row with ON ROW ERROR SKIP.
-	SceneSkipCommitSteps = "skip_in_commit_steps"
 	// SceneSkipReplayed is a send of an idempotency key that got the answer
 	// of an earlier send, with the RowErrors of a statement with ON ROW
 	// ERROR SKIP.
@@ -286,7 +286,7 @@ var SkipRowSceneNames = []string{SceneSkipTableRows, SceneSkipEventRows, SceneSk
 
 // SkipSceneNames are the scenes of ON ROW ERROR SKIP on a server.
 var SkipSceneNames = slices.Concat(SkipRowSceneNames, []string{
-	SceneSkipCommitSteps, SceneSkipReplayed, SceneSkipDryRun, SceneSkipAssertionFailed, SceneSkipSQLCLI,
+	SceneSkipReplayed, SceneSkipDryRun, SceneSkipAssertionFailed, SceneSkipSQLCLI,
 })
 
 // The kinds of the statements with ON ROW ERROR SKIP (skipKindOf).
@@ -402,11 +402,8 @@ func countSkipScenes(ops []history.Op, parsed [][]*syntax.Parsed) Scenes {
 			continue
 		}
 		skipped := map[int]bool{}
-		inCommit := false
 		ex, isExec := req.ExecuteTx()
-		tx, _ := req.Transaction()
 		isDryRun := isExec && ex.DryRun
-		commitSteps := tx.CommitSteps
 		for j, p := range stmts {
 			if p == nil {
 				continue
@@ -416,7 +413,6 @@ func countSkipScenes(ops []history.Op, parsed [][]*syntax.Parsed) Scenes {
 				continue
 			}
 			skipped[kind] = true
-			inCommit = inCommit || j >= len(req.Steps())-commitSteps
 			if !isDryRun && skipHasReturning(p.Statement) && len(res.ReturnedRowIndices) > 0 {
 				s[rowScenes[kind]]++
 			}
@@ -430,9 +426,6 @@ func countSkipScenes(ops []history.Op, parsed [][]*syntax.Parsed) Scenes {
 		}
 		if !isDryRun && skipped[SkipTable] && skipped[SkipEvent] && skipped[SkipDeadLetter] {
 			s[SceneSkipCombined]++
-		}
-		if !isDryRun && inCommit && commitSteps > 0 {
-			s[SceneSkipCommitSteps]++
 		}
 	}
 	return s
@@ -967,27 +960,10 @@ func countDynamicScenes(ops []history.Op, parsed [][]*syntax.Parsed) Scenes {
 		if op.Request.ReadOnly() && op.Outcome == history.OK && pages >= 2 {
 			s[SceneReadOnlyPages]++
 		}
-		if txBody, ok := op.Request.Transaction(); ok && txBody.CommitSteps > 0 && op.Outcome == history.OK && len(res) == len(op.Request.Steps()) {
-			s[SceneCommitSteps]++
-			canceled := false
-			for j := len(res) - txBody.CommitSteps; j < len(res); j++ {
-				p := stmts[j]
-				if p == nil {
-					continue
-				}
-				switch stmt := p.Statement.(type) {
-				case *syntax.Cancel:
-					canceled = true
-				case *syntax.Emit:
-					if isCommittedReturning(stmt.Returning) && len(res[j].Rows) == 1 {
-						s[SceneCommitEmitReturning]++
-						if canceled && stmt.Visibility != nil && stmt.Visibility.Named != nil {
-							s[SceneCommitCancelRename]++
-						}
-					}
-				}
-			}
+		if isPipelinedStepRejected(op, stmts) {
+			s[ScenePipelinedStepRejected]++
 		}
+		countCommittedEmitScenes(op, stmts, s)
 		if op.Reason == reasons.AssertionFailed.Reason() {
 			s[SceneAssertionFailed]++
 		}
@@ -1011,6 +987,93 @@ func countDynamicScenes(ops []history.Op, parsed [][]*syntax.Parsed) Scenes {
 }
 
 var committedReturningCols = strings.Split(workload.CommittedReturning, ", ")
+
+func isPipelinedStepRejected(op history.Op, stmts []*syntax.Parsed) bool {
+	if op.Request.Method() != history.MethodTransaction || op.Outcome != history.Fail || op.Finish != history.FinishCommit || op.Cut || op.Reason != reasons.AssertionFailed.Reason() {
+		return false
+	}
+	steps := op.Request.Steps()
+	for j, st := range steps {
+		if !st.Assert.IsSome() || j >= len(stmts) || stmts[j] == nil {
+			continue
+		}
+		tables, ok := tablecheck.RowStatement(stmts[j].Statement)
+		if !ok || len(tables) == 0 || slices.ContainsFunc(tables, workload.IsMarkerTable) {
+			continue
+		}
+		for k := j + 1; k < len(steps); k++ {
+			if workload.IsMarkerInsert(steps[k].SQL) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func countCommittedEmitScenes(op history.Op, stmts []*syntax.Parsed, s Scenes) {
+	ex, ok := op.Request.ExecuteTx()
+	if !ok || ex.DryRun || op.Outcome != history.OK || op.Response == nil || op.Response.Replayed {
+		return
+	}
+	steps := op.Request.Steps()
+	res := op.Response.Results
+	if len(res) != len(steps) {
+		return
+	}
+	canceled := map[[2]string]bool{}
+	for j, st := range steps {
+		p := stmts[j]
+		if p == nil {
+			continue
+		}
+		switch stmt := p.Statement.(type) {
+		case *syntax.Cancel:
+			if stmt.Target != nil && stmt.Name != nil {
+				if name, ok := sqlStringArg(st.Params, stmt.Name); ok {
+					canceled[[2]string{stmt.Target.IdentName(), name}] = true
+				}
+			}
+		case *syntax.Emit:
+			if !isCommittedReturning(stmt.Returning) || !resultHasCommittedCols(res[j]) {
+				continue
+			}
+			s[SceneCommittedEmitReturning]++
+			if stmt.Stream != nil && stmt.Visibility != nil && stmt.Visibility.Named != nil {
+				if name, ok := sqlStringArg(st.Params, stmt.Visibility.Named); ok && canceled[[2]string{stmt.Stream.IdentName(), name}] {
+					s[SceneCancelThenSameNameEmit]++
+				}
+			}
+		}
+	}
+}
+
+func sqlStringArg(params []history.Value, e syntax.Expr) (string, bool) {
+	switch x := e.(type) {
+	case *syntax.Param:
+		v, ok := sqlmodel.ParamOf(params, x)
+		if !ok || v.String == nil {
+			return "", false
+		}
+		return *v.String, true
+	case *syntax.Literal:
+		if x.Kind == syntax.LiteralString {
+			return x.Text.Raw(), true
+		}
+	}
+	return "", false
+}
+
+func resultHasCommittedCols(r history.StepResult) bool {
+	if len(r.Rows) != 1 || len(r.Columns) < len(committedReturningCols) || len(r.Rows[0]) != len(r.Columns) {
+		return false
+	}
+	for i, want := range committedReturningCols {
+		if r.Columns[i].Name != want {
+			return false
+		}
+	}
+	return true
+}
 
 func isCommittedReturning(items []*syntax.SelectItem) bool {
 	if len(items) != len(committedReturningCols) {

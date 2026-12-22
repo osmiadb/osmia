@@ -54,7 +54,7 @@ import (
 //   - it NAKs an event of cw.nak, until the event moves to the DLQ, DEFERs
 //     an event of cw.defer, until max_defer moves it to the DLQ, and TERMs
 //     an event of cw.term or cw.big, in a batch with other writes, in a
-//     Transaction whose settlement goes in CommitTx.steps, or on its own,
+//     Transaction whose settlement pipelines before CommitTx{}, or on its own,
 //   - it processes an event that a REDRIVE moved back from a DLQ, as an
 //     event of cw.job, whatever its type: the cause of its failure was
 //     fixed before the REDRIVE.
@@ -698,7 +698,7 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 		case 0:
 			return cw.settleBatch(ctx, msg, history.SettleDefer, history.MethodExecuteTx, false)
 		case 1:
-			return cw.settleCommit(ctx, msg, history.SettleDefer)
+			return cw.settlePipelined(ctx, msg, history.SettleDefer)
 		}
 		return cw.settle(ctx, msg, cw.deferOf(receipt))
 	case workload.CwBigType:
@@ -708,7 +708,7 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 		case 0:
 			return cw.settleBatch(ctx, msg, history.SettleTerm, history.MethodExecuteTx, false)
 		case 1:
-			return cw.settleCommit(ctx, msg, history.SettleTerm)
+			return cw.settlePipelined(ctx, msg, history.SettleTerm)
 		}
 		return cw.settle(ctx, msg, history.Settlement{Receipt: receipt, Action: history.SettleTerm})
 	case workload.CwNakType:
@@ -716,7 +716,7 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 		case 0:
 			return cw.settleBatch(ctx, msg, history.SettleNak, history.MethodExecuteTx, false)
 		case 1:
-			return cw.settleCommit(ctx, msg, history.SettleNak)
+			return cw.settlePipelined(ctx, msg, history.SettleNak)
 		}
 		return cw.settle(ctx, msg, cw.nak(receipt))
 	}
@@ -729,7 +729,7 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 	case k < 32:
 		return cw.settleBatch(ctx, msg, history.SettleAck, history.MethodExecuteTx, false)
 	case k < 40:
-		return cw.settleCommit(ctx, msg, history.SettleAck)
+		return cw.settlePipelined(ctx, msg, history.SettleAck)
 	case k < 50:
 		return cw.settleBatch(ctx, msg, history.SettleAck, history.MethodTransaction, false)
 	case k < 55:
@@ -917,15 +917,19 @@ func (cw *consumerWorker) settleBatch(ctx context.Context, msg *osmiav1.Delivere
 	return cw.sendSettleOp(ctx, msg, action, cw.settleOp(msg, action, method, rollback))
 }
 
-// settleCommit settles the delivery msg with the action action in a
-// Transaction whose settlement statement and marker go in CommitTx.steps,
-// after the effect of an ACK.
-func (cw *consumerWorker) settleCommit(ctx context.Context, msg *osmiav1.DeliveredMessage, action string) error {
+// settlePipelined settles the delivery msg with the action action in a
+// Transaction whose trailing settlement statement is pipelined before
+// CommitTx{}, after the effect of an ACK and the marker.
+func (cw *consumerWorker) settlePipelined(ctx context.Context, msg *osmiav1.DeliveredMessage, action string) error {
+	return cw.sendSettleOp(ctx, msg, action, cw.settlePipelinedOp(msg, action))
+}
+
+func (cw *consumerWorker) settlePipelinedOp(msg *osmiav1.DeliveredMessage, action string) workload.TxOp {
 	op := cw.settleOp(msg, action, history.MethodTransaction, false)
 	tx, _ := op.Transaction()
-	tx.Commit = opt.Some(workload.TxCommitSteps{Count: 2, Only: false})
+	tx.Pipeline = opt.Some(workload.NewTxPipeline(1))
 	op.Body = tx
-	return cw.sendSettleOp(ctx, msg, action, op)
+	return op
 }
 
 // sendSettleOp sends op, which settles the delivery msg with the action
@@ -980,11 +984,14 @@ func (cw *consumerWorker) settleOp(msg *osmiav1.DeliveredMessage, action, method
 	tn := deliveryTenant(msg)
 	receipt := history.StringValue(msg.GetReceipt())
 	var steps []history.Step
+	if action == history.SettleAck {
+		steps = append(steps, cw.effectSteps(msg, tn, m)...)
+	}
+	steps = append(steps, workload.MarkerStepIn(tn, m))
 	var settlements []history.Settlement
 	structured := method == history.MethodExecuteTx && cw.rng.IntN(3) == 0
 	switch action {
 	case history.SettleAck:
-		steps = append(steps, cw.effectSteps(msg, tn, m)...)
 		if structured {
 			settlements = append(settlements, history.Settlement{Receipt: msg.GetReceipt(), Action: history.SettleAck, Target: cw.consumer})
 		} else {
@@ -1016,7 +1023,6 @@ func (cw *consumerWorker) settleOp(msg *osmiav1.DeliveredMessage, action, method
 			steps = append(steps, history.Step{SQL: "TERM ON " + cw.consumer + " $p1 REASON $p2", Params: []history.Value{receipt, history.StringValue("poison")}})
 		}
 	}
-	steps = append(steps, workload.MarkerStepIn(tn, m))
 	if method == history.MethodTransaction {
 		op := workload.InteractiveTxOp(tn, steps...)
 		tx, _ := op.Transaction()

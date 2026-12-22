@@ -306,7 +306,7 @@ func TestRequestOfTxOpTransactionModesAndContinuations(t *testing.T) {
 					Steps:        []history.Step{{SQL: "SELECT 1"}},
 					Continuation: tc.cont,
 					Idempotency:  tc.idemp,
-					Commit:       opt.None[workload.TxCommitSteps](),
+					Pipeline:     opt.None[workload.TxPipeline](),
 					Cut:          opt.None[workload.TxStreamCut](),
 					Sched:        opt.None[workload.SchedFill](),
 				},
@@ -340,7 +340,7 @@ func TestRequestOfTxOpTransactionModesAndContinuations(t *testing.T) {
 			Steps:        []history.Step{{SQL: "SELECT 1"}},
 			Continuation: opt.None[workload.TxContinuation](),
 			Idempotency:  opt.None[workload.TxIdempotency](),
-			Commit:       opt.None[workload.TxCommitSteps](),
+			Pipeline:     opt.None[workload.TxPipeline](),
 			Cut:          opt.None[workload.TxStreamCut](),
 			Sched:        opt.None[workload.SchedFill](),
 		},
@@ -358,7 +358,7 @@ func TestRequestOfTxOpTransactionModesAndContinuations(t *testing.T) {
 				Between: opt.Some(workload.NewBetweenStraddle("disjoint_write", betweenOp)),
 			}),
 			Idempotency: opt.None[workload.TxIdempotency](),
-			Commit:      opt.None[workload.TxCommitSteps](),
+			Pipeline:    opt.None[workload.TxPipeline](),
 			Cut:         opt.None[workload.TxStreamCut](),
 			Sched:       opt.None[workload.SchedFill](),
 		},
@@ -448,7 +448,7 @@ func TestClearOpCutAndWaitCoversAllVariants(t *testing.T) {
 			op: workload.TxOp{Wait: time.Second, Body: workload.TransactionBody{
 				Mode: workload.TxCommit(), Steps: []history.Step{step},
 				Continuation: opt.None[workload.TxContinuation](), Idempotency: opt.None[workload.TxIdempotency](),
-				Commit: opt.None[workload.TxCommitSteps](), Cut: tcut, Sched: opt.None[workload.SchedFill](),
+				Pipeline: opt.None[workload.TxPipeline](), Cut: tcut, Sched: opt.None[workload.SchedFill](),
 			}},
 			want: func(t *testing.T, got workload.TxOp) {
 				b, ok := got.Transaction()

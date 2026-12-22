@@ -99,7 +99,6 @@ func (c *Checker) Observations(ops []history.Op, i int) ([]checkcore.Observation
 			Params:  steps[j].Params,
 			Step:    steps[j],
 			StepIdx: j,
-			Base:    checkcore.StepScopeBase(op.Request, len(steps)),
 			Parsed:  p,
 			Method:  op.Request.Method(),
 		}
@@ -221,7 +220,6 @@ func (c *Checker) CheckOrders(ops []history.Op, findings *checkcore.Findings) {
 		}
 		res := checkcore.Results(op)
 		steps := op.Request.Steps()
-		base := checkcore.StepScopeBase(op.Request, len(steps))
 		for j, s := range c.statements[i] {
 			q, ok := s.(*syntax.Query)
 			_, consumers := checkcore.ConsumerRead(s)
@@ -236,7 +234,7 @@ func (c *Checker) CheckOrders(ops []history.Op, findings *checkcore.Findings) {
 					p, _ = syntax.Parse(steps[j].SQL)
 				}
 				if p != nil {
-					if params, err := resolveParamsFromResponse(p, steps[j], res, base); err == nil {
+					if params, err := resolveParamsFromResponse(p, steps[j], res); err == nil {
 						if resolved, rerr := sqlmodel.Resolve(p.Statement, params); rerr == nil {
 							if rq, isQ := resolved.(*syntax.Query); isQ {
 								q = rq

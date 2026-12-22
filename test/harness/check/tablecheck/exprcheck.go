@@ -100,7 +100,6 @@ func CheckErrors(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, mod
 			continue
 		}
 		steps := op.Request.Steps()
-		base := checkcore.StepScopeBase(op.Request, len(steps))
 		var stmts []int
 		names := map[string]bool{}
 		runs := true
@@ -117,7 +116,7 @@ func CheckErrors(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, mod
 			}
 			stmts = append(stmts, j)
 		}
-		stmts = checkcore.CloseStepDependencies(steps, base, stmts)
+		stmts = checkcore.CloseStepDependencies(steps, stmts)
 		for _, j := range stmts {
 			if j >= 0 && j < len(h.Statements[i]) {
 				if tables, ok := RowStatement(h.Statements[i][j]); ok {

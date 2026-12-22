@@ -179,7 +179,7 @@ func checkShortRunScenes(t *testing.T, servers, all check.Scenes) {
 		t.Errorf("the scenes %v of the tenant types did not happen in the runs of the fixed seeds", missing)
 	}
 	if missing := all.Missing(check.DynamicSceneNames); len(missing) > 0 {
-		t.Errorf("the scenes %v of the dynamic SQL and of CommitTx.steps did not happen in the runs of the fixed seeds", missing)
+		t.Errorf("the scenes %v of the dynamic SQL and pipelined Transactions did not happen in the runs of the fixed seeds", missing)
 	}
 	if missing := servers.Missing(check.ColumnarSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the columnar projection did not happen in the runs of the fixed seeds on a server", missing)

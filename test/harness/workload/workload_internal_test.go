@@ -2,6 +2,8 @@ package workload
 
 import (
 	"math/rand/v2"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/opt"
@@ -167,21 +169,33 @@ func TestTenantTypeRequestsDrawsModeAndForcedMarkerOrder(t *testing.T) {
 	}
 }
 
-func TestSkipMixCommitStepsSkipsRNGWhenChildHasStepParams(t *testing.T) {
+func TestSkipMixPipelinedSkipsRNGWhenChildHasStepParams(t *testing.T) {
 	_, p := NewTxLoadWithPlanner(20261201)
-	found := false
+	foundChild, foundNoChild := false, false
 	for seed := uint64(1); seed < 500; seed++ {
 		rGot := rand.New(rand.NewPCG(seed, 5))
-		ops := p.SkipMixOp(rGot, SkipMixCommitSteps)
+		ops := p.SkipMixOp(rGot, SkipMixPipelined)
 		if !HasStepParams(ops[0].Steps()) {
+			tx, ok := ops[0].Transaction()
+			if !ok {
+				t.Fatalf("seed %d: SkipMixPipelined without step_params returned %T, want TransactionBody", seed, ops[0].Body)
+			}
+			pipe, hasPipe := tx.Pipeline.Get()
+			if !hasPipe || pipe.Steps() < 3 {
+				t.Fatalf("seed %d: SkipMixPipelined without step_params has pipeline=%+v, want Steps>=3", seed, tx.Pipeline)
+			}
+			foundNoChild = true
 			continue
+		}
+		if _, ok := ops[0].ExecuteTx(); !ok {
+			t.Fatalf("seed %d: SkipMixPipelined with step_params returned %T, want ExecuteTxBody", seed, ops[0].Body)
 		}
 		rRef := rand.New(rand.NewPCG(seed, 5))
 		pRef := *p
 		_ = pRef.Tenants[rRef.IntN(len(pRef.Tenants))]
 		m := pRef.Markers + 1
 		w := pRef.Writer()
-		_ = pRef.skipMixTable(rRef, w, SkipMixCommitSteps)
+		_ = pRef.skipMixTable(rRef, w, SkipMixPipelined)
 		if rRef.IntN(2) != 0 {
 			t.Fatalf("seed %d: expected wantChild=true", seed)
 		}
@@ -191,13 +205,87 @@ func TestSkipMixCommitStepsSkipsRNGWhenChildHasStepParams(t *testing.T) {
 			_ = rRef.IntN(1000)
 		}
 		if gotNext, wantNext := rGot.Uint64(), rRef.Uint64(); gotNext != wantNext {
-			t.Fatalf("seed %d: SkipMixCommitSteps with step_params consumed extra RNG (got %d, want %d)", seed, gotNext, wantNext)
+			t.Fatalf("seed %d: SkipMixPipelined with step_params consumed extra RNG (got %d, want %d)", seed, gotNext, wantNext)
 		}
-		found = true
-		break
+		foundChild = true
+		if foundNoChild {
+			break
+		}
 	}
-	if !found {
-		t.Fatal("failed to find SkipMixCommitSteps seed with step_params")
+	if !foundChild || !foundNoChild {
+		t.Fatalf("missing SkipMixPipelined branches: child=%t noChild=%t", foundChild, foundNoChild)
+	}
+}
+
+func TestTxPipelineAndAddKeysExclusions(t *testing.T) {
+	for _, bad := range []int{0, -1} {
+		panicked := false
+		func() {
+			defer func() { panicked = recover() != nil }()
+			_ = NewTxPipeline(bad)
+		}()
+		if !panicked {
+			t.Errorf("NewTxPipeline(%d) did not panic", bad)
+		}
+	}
+	if got := NewTxPipeline(3).Steps(); got != 3 {
+		t.Errorf("NewTxPipeline(3).Steps() = %d, want 3", got)
+	}
+	_, p := NewTxLoadWithPlanner(7)
+	rng := rand.New(rand.NewPCG(9, 10))
+	namedRename := p.renameOn(rng, p.Tenants[0], SchedStream, true)
+	if _, ok := namedRename.ExecuteTx(); !ok {
+		t.Fatalf("named renameOn returned %T, want ExecuteTxBody", namedRename.Body)
+	}
+	receiptRename := p.renameOn(rng, p.Tenants[0], QueueName, false)
+	if _, ok := receiptRename.Transaction(); !ok {
+		t.Fatalf("receipt renameOn returned %T, want TransactionBody", receiptRename.Body)
+	}
+	cont, ok := receiptRename.Body.(TransactionBody).Continuation.Get()
+	if !ok {
+		t.Fatal("receipt renameOn missing Continuation")
+	}
+	more, rb := cont.Decide([]history.StepResult{{
+		Columns: []history.Column{{Name: "_receipt"}},
+		Rows:    [][]history.Value{{history.StringValue("rcpt-1")}},
+	}})
+	if rb || len(more) != 3 {
+		t.Fatalf("receipt renameOn Decide = (%d steps, rollback=%t), want (3, false)", len(more), rb)
+	}
+	if !strings.HasPrefix(more[0].SQL, "CANCEL ON "+QueueName+" RECEIPT ") {
+		t.Errorf("receipt renameOn cancel SQL = %q, want CANCEL ON %s RECEIPT ...", more[0].SQL, QueueName)
+	}
+	if strings.Contains(more[1].SQL, "_seq") || !strings.Contains(more[1].SQL, "RETURNING _receipt") {
+		t.Errorf("receipt renameOn second EMIT SQL = %q, want RETURNING _receipt only", more[1].SQL)
+	}
+	l := TxLoad{Workers: []TxWorker{{Entry: history.EntryGRPC, Ops: []TxOp{namedRename}}}}
+	addPipelinedFailureProbe(p, &l)
+	if len(l.Workers[0].Ops) != 2 {
+		t.Fatalf("len(ops) = %d, want 2", len(l.Workers[0].Ops))
+	}
+	probe := l.Workers[0].Ops[1]
+	probeTx, ok := probe.Transaction()
+	if !ok || probe.FailsWith == "" || !probeTx.Pipeline.IsSome() || !strings.Contains(probeTx.Steps[0].SQL, p.TenantTables[0]) || !IsMarkerInsert(probeTx.Steps[1].SQL) {
+		t.Fatalf("unexpected pipelined failure probe: %+v", probe)
+	}
+	for seed := range uint64(64) {
+		cp := TxLoad{Workers: []TxWorker{{Entry: history.EntryGRPC, Ops: slices.Clone(l.Workers[0].Ops)}}}
+		p.AddKeys(seed, &cp)
+		if len(cp.Workers[0].Ops) < 2 {
+			t.Fatalf("seed %d: AddKeys shrank ops to %d", seed, len(cp.Workers[0].Ops))
+		}
+		for i, op := range cp.Workers[0].Ops[:2] {
+			if op.IdempotencyKey() != "" {
+				t.Fatalf("seed %d op %d: AddKeys assigned idempotency key %q", seed, i, op.IdempotencyKey())
+			}
+		}
+		m0, _ := OpMarker(namedRename)
+		m1, _ := OpMarker(probe)
+		for i := 2; i < len(cp.Workers[0].Ops); i++ {
+			if m, ok := OpMarker(cp.Workers[0].Ops[i]); ok && (m == m0 || m == m1) {
+				t.Fatalf("seed %d op %d: AddKeys duplicated excluded marker %d", seed, i, m)
+			}
+		}
 	}
 }
 

@@ -149,15 +149,14 @@ func (m *Model) MatchesWithSource(
 			if err != nil {
 				return false, err
 			}
-			maxStep := max(0, o.StepIdx-o.Base)
+			maxStep := max(0, o.StepIdx)
 			for _, key := range slices.Sorted(maps.Keys(o.Step.StepParams)) {
 				maxStep = max(maxStep, int(o.Step.StepParams[key].Step)+1)
 			}
 			pList := make([]sqlmodel.Result, maxStep)
 			for _, idx := range slices.Sorted(maps.Keys(prior)) {
-				rel := idx - o.Base
-				if rel >= 0 && rel < len(pList) {
-					pList[rel] = prior[idx]
+				if idx >= 0 && idx < len(pList) {
+					pList[idx] = prior[idx]
 				}
 			}
 			p := o.Parsed
@@ -167,7 +166,7 @@ func (m *Model) MatchesWithSource(
 					return false, perr
 				}
 			}
-			params, err = sqlmodel.ResolveStepParams(st.Catalog(), p, o.Params, o.Step.StepParams, o.StepIdx-o.Base, pList)
+			params, err = sqlmodel.ResolveStepParams(st.Catalog(), p, o.Params, o.Step.StepParams, o.StepIdx, pList)
 			if _, refused := errors.AsType[*sqlmodel.Refusal](err); refused {
 				return false, nil
 			}

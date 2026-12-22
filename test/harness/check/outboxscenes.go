@@ -16,7 +16,7 @@ const (
 	SceneOutboxFanOut               = outboxcheck.SceneOutboxFanOut
 	SceneOutboxPausedGroup          = outboxcheck.SceneOutboxPausedGroup
 	SceneOutboxRolledBack           = outboxcheck.SceneOutboxRolledBack
-	SceneOutboxCommitSteps          = outboxcheck.SceneOutboxCommitSteps
+	SceneOutboxInteractiveSettle    = outboxcheck.SceneOutboxInteractiveSettle
 	SceneOutboxFenceHeld            = outboxcheck.SceneOutboxFenceHeld
 	SceneOutboxFullHeld             = outboxcheck.SceneOutboxFullHeld
 	SceneOutboxGroupCapped          = outboxcheck.SceneOutboxGroupCapped

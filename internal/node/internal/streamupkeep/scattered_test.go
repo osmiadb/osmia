@@ -76,9 +76,9 @@ func mustPutStreamVisible(t *testing.T, sid ids.ObjectID, tn keyspace.Tenant, se
 
 func TestUnheldRangesLimitAndDeletedGaps(t *testing.T) {
 	const totalGaps = maxRetiredRanges + 5
-	held := map[uint64]struct{}{}
+	held := make([]uint64, 0, totalGaps)
 	for i := range totalGaps {
-		held[uint64(2*i+1)] = struct{}{}
+		held = append(held, uint64(2*i+1))
 	}
 	windowEnd := uint64(2 * totalGaps)
 
@@ -105,7 +105,7 @@ func TestUnheldRangesLimitAndDeletedGaps(t *testing.T) {
 		}
 
 		// Positions 0 and 1 are pre-deleted, so remaining unheld even positions are 2, 4, ..., 2*(totalGaps-1).
-		ranges, next, hit := unheldRanges(sr, 0, windowEnd, held, maxRetiredRanges)
+		ranges, next, hit := unheldRanges(sr, 0, windowEnd, sliceWindow(held, 0, windowEnd), maxRetiredRanges)
 		if !hit || len(ranges) != maxRetiredRanges {
 			t.Fatalf("first unheldRanges = (len=%d, next=%d, hit=%t), want len=%d hit=true", len(ranges), next, hit, maxRetiredRanges)
 		}
@@ -114,19 +114,19 @@ func TestUnheldRangesLimitAndDeletedGaps(t *testing.T) {
 			t.Fatalf("first nextCursor = %d, want %d", next, wantNext)
 		}
 
-		rest, next2, hit2 := unheldRanges(sr, next, windowEnd, held, maxRetiredRanges)
+		rest, next2, hit2 := unheldRanges(sr, next, windowEnd, sliceWindow(held, next, windowEnd), maxRetiredRanges)
 		if hit2 || next2 != windowEnd || len(rest) != 4 {
 			t.Fatalf("second unheldRanges = (len=%d, next=%d, hit=%t), want len=4 next=%d hit=false", len(rest), next2, hit2, windowEnd)
 		}
 
 		// Exactly maxRetiredRanges disjoint gaps ending at windowEnd must report hitLimit=false.
 		exactEnd := uint64(2 * maxRetiredRanges)
-		exactHeld := map[uint64]struct{}{}
+		exactHeld := make([]uint64, 0, maxRetiredRanges)
 		for i := range maxRetiredRanges {
-			exactHeld[uint64(2*i+1)] = struct{}{}
+			exactHeld = append(exactHeld, uint64(2*i+1))
 		}
 		var emptyRoot stream.StreamRoot
-		exactRanges, exactNext, exactHit := unheldRanges(emptyRoot, 0, exactEnd, exactHeld, maxRetiredRanges)
+		exactRanges, exactNext, exactHit := unheldRanges(emptyRoot, 0, exactEnd, sliceWindow(exactHeld, 0, exactEnd), maxRetiredRanges)
 		if exactHit || exactNext != exactEnd || len(exactRanges) != maxRetiredRanges {
 			t.Fatalf("exact limit unheldRanges = (len=%d, next=%d, hit=%t), want len=%d next=%d hit=false", len(exactRanges), exactNext, exactHit, maxRetiredRanges, exactEnd)
 		}
@@ -155,6 +155,7 @@ func TestRetireScatteredNonStarvationAcrossWindows(t *testing.T) {
 		leader := &applyingLeader{m: m, lsn: &lsn, requests: &requests}
 		r, sh := newTestRunner(t, clk, ex, m, nil)
 		sh.Leading = func() (shardcommit.Leader, error) { return leader, nil }
+		r.shards[0].shard = sh
 		r.retirement.done = map[Work]bool{}
 		w := Work{Kind: RetireWork, ID: sid}
 		obj := eventObject{id: sid}
@@ -170,7 +171,7 @@ func TestRetireScatteredNonStarvationAcrossWindows(t *testing.T) {
 			if err != nil || !found {
 				t.Fatalf("diff_pending before step = (%t, %v), want present", found, err)
 			}
-			if err := r.retireScattered(t.Context(), sh, v, obj, dpKey, raw, w); err != nil {
+			if err := r.retireScattered(t.Context(), r.shards[0], v, obj, dpKey, raw, w); err != nil {
 				t.Fatal(err)
 			}
 			v2, err := m.Views().View()
@@ -444,3 +445,128 @@ func (l *applyingLeader) Commit(_ context.Context, req commitrequest.Request) (c
 func (l *applyingLeader) Release(logentry.Ticket) {}
 
 func (l *applyingLeader) LeaderTime() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }
+
+func TestRetireScatteredReusesHeldCacheAndInvalidates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() { _ = ex.Close() })
+		m := openTestMachine(t, clk, ex)
+
+		const sid = ids.ObjectID(9)
+		initialEnd := int(2*scatteredWindow) + 100
+		var lsn logentry.LSN
+		appendStreamEvents(t, m, &lsn, logentry.StreamID(sid), initialEnd)
+
+		dpKey := streamkey.StreamDiffPendingKey(sid)
+		lsn++
+		muts := mustPutStreamVisible(t, sid, keyspace.ForTenant(1, "a"), 1, 10)
+		muts = append(muts, logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})})
+		applyEntry(t, m, lsn, muts)
+
+		var requests []commitrequest.Request
+		leader := &applyingLeader{m: m, lsn: &lsn, requests: &requests}
+		r, sh := newTestRunner(t, clk, ex, m, nil)
+		sh.Leading = func() (shardcommit.Leader, error) { return leader, nil }
+		r.shards[0].shard = sh
+		r.retirement.done = map[Work]bool{}
+		st := r.shards[0]
+		w := Work{Kind: RetireWork, ID: sid}
+		obj := eventObject{id: sid}
+
+		runStep := func() streamkey.DiffPending {
+			t.Helper()
+			v, err := m.Views().View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = v.Close() }()
+			raw, found, err := v.Get(dpKey)
+			if err != nil || !found {
+				t.Fatalf("diff_pending missing: found=%t err=%v", found, err)
+			}
+			if err := r.retireScattered(t.Context(), st, v, obj, dpKey, raw, w); err != nil {
+				t.Fatal(err)
+			}
+			v2, err := m.Views().View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = v2.Close() }()
+			after, found, err := v2.Get(dpKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !found {
+				return streamkey.DiffPending{}
+			}
+			dp, err := streamkey.DecodeDiffPending(after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return dp
+		}
+
+		// OCC abort at Cursor 0 must leave st.held nil so retry rebuilds fresh.
+		abortLeader := &stubLeader{answers: []commitrequest.Answer{{Kind: commitrequest.Aborted, Reason: commitrequest.Conflict}}}
+		st.shard.Leading = func() (shardcommit.Leader, error) { return abortLeader, nil }
+		_ = runStep()
+		if st.held != nil {
+			t.Fatal("st.held populated after OCC abort at Cursor 0")
+		}
+
+		// Step 1 commits [0, scatteredWindow) and caches held positions for passEnd=initialEnd.
+		st.shard.Leading = func() (shardcommit.Leader, error) { return leader, nil }
+		dp1 := runStep()
+		if dp1.Cursor != ids.StreamPos(scatteredWindow) {
+			t.Fatalf("step 1 cursor = %d, want %d", dp1.Cursor, scatteredWindow)
+		}
+		cached := st.held
+		if cached == nil || cached.passEnd != uint64(initialEnd) || cached.cursor != scatteredWindow {
+			t.Fatalf("unexpected cache after step 1: %+v", cached)
+		}
+
+		// Step 2 reuses the exact same cached held slice for [scatteredWindow, 2*scatteredWindow).
+		dp2 := runStep()
+		if dp2.Cursor != ids.StreamPos(2*scatteredWindow) {
+			t.Fatalf("step 2 cursor = %d, want %d", dp2.Cursor, 2*scatteredWindow)
+		}
+		if st.held != cached {
+			t.Fatal("step 2 rebuilt heldCache instead of reusing it across windows")
+		}
+
+		// Appending past passEnd clamps step 3 to passEnd and clears st.held so the new tail is scanned.
+		ev, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Payload: logentry.NewEventBytes([]byte("x"))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lsn++
+		applyEntry(t, m, lsn, []logentry.Mutation{
+			logentry.StreamAppend{Stream: logentry.StreamID(sid), Position: logentry.StreamPos(initialEnd), Events: [][]byte{ev}},
+		})
+		dp3 := runStep()
+		if dp3.Cursor != ids.StreamPos(initialEnd) {
+			t.Fatalf("step 3 cursor = %d, want clamped passEnd %d", dp3.Cursor, initialEnd)
+		}
+		if st.held != nil {
+			t.Fatal("step 3 did not clear heldCache upon reaching passEnd")
+		}
+
+		// ResetShard invalidates any cached heldCache on the next step.
+		lsn++
+		applyEntry(t, m, lsn, []logentry.Mutation{
+			logentry.StreamAppend{Stream: logentry.StreamID(sid), Position: logentry.StreamPos(initialEnd + 1), Events: [][]byte{ev}},
+		})
+		st.held = &heldCache{
+			streamID: sid,
+			resetGen: st.resetGen.Load(),
+			cursor:   uint64(initialEnd),
+			passEnd:  uint64(initialEnd + 2),
+		}
+		r.ResetShard(sh.ID)
+		_ = runStep()
+		if st.held != nil {
+			t.Fatal("st.held remained non-nil after pass completion following ResetShard")
+		}
+	})
+}

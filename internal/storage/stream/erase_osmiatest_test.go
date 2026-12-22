@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -194,54 +195,134 @@ func TestAllDeletedTailUnlinksAt12hAndDefectBlocks(t *testing.T) {
 }
 
 func TestRewriteGateSerializesConcurrentStores(t *testing.T) {
-	gate := NewRewriteGate()
-	var now atomic.Int64
-	var active, peak atomic.Int32
-	SetStepHook(func(_, kind string) {
-		if kind != "compact" {
-			return
-		}
-		cur := active.Add(1)
-		for {
-			p := peak.Load()
-			if cur <= p || peak.CompareAndSwap(p, cur) {
-				break
+	synctest.Test(t, func(t *testing.T) {
+		gate := NewRewriteGate()
+		var now atomic.Int64
+		var entered atomic.Int32
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		secondEntered := make(chan struct{})
+		SetStepHook(func(_, kind string) {
+			if kind != "compact" {
+				return
 			}
-		}
-		active.Add(-1)
-	})
-	t.Cleanup(func() { SetStepHook(nil) })
-
-	stores := make([]*Store, 2)
-	for i := range stores {
-		fsys := vfs.NewMem()
-		s, err := Open(fsys, "streams", nil, Options{
-			SegmentSize: 1024,
-			Timeline:    LiveTimeline{Now: func() time.Duration { return time.Duration(now.Load()) }, Gate: gate},
+			if entered.Add(1) == 1 {
+				close(firstEntered)
+				<-releaseFirst
+				return
+			}
+			close(secondEntered)
 		})
-		if err != nil {
+		t.Cleanup(func() { SetStepHook(nil) })
+
+		stores := make([]*Store, 2)
+		for i := range stores {
+			fsys := vfs.NewMem()
+			s, err := Open(fsys, "streams", nil, Options{
+				SegmentSize: 1024,
+				Timeline:    LiveTimeline{Now: func() time.Duration { return time.Duration(now.Load()) }, Gate: gate},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			if err := s.Append(1, 0, [][]byte{[]byte("x"), []byte("y"), []byte("z")}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Delete(1, 2, false, true, []logentry.StreamPosRange{{Start: 0, End: 1}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			stores[i] = s
+		}
+		now.Store(int64(EraseRewriteAge))
+		w := testworkers.Start(2, func(i int) error {
+			_, err := stores[i].Maintain(2, 3)
+			return err
+		})
+		<-firstEntered
+		synctest.Wait()
+		select {
+		case <-secondEntered:
+			close(releaseFirst)
+			_ = w.Wait()
+			t.Fatal("second store entered compact step while first held RewriteGate")
+		default:
+		}
+		close(releaseFirst)
+		if err := w.Wait(); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = s.Close() })
-		if err := s.Append(1, 0, [][]byte{[]byte("x"), []byte("y"), []byte("z")}); err != nil {
-			t.Fatal(err)
+		if got := entered.Load(); got != 2 {
+			t.Fatalf("compact step count = %d, want 2", got)
 		}
-		if err := s.Delete(1, 2, false, true, []logentry.StreamPosRange{{Start: 0, End: 1}}); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.Sync(); err != nil {
-			t.Fatal(err)
-		}
-		stores[i] = s
-	}
-	now.Store(int64(EraseRewriteAge))
-	if err := testworkers.EachOn(2, 2, func(i int) error {
-		_, err := stores[i].Maintain(2, 3)
-		return err
-	}); err != nil {
+	})
+}
+
+func TestStampEmissionPreservesOrderWithConcurrentDelete(t *testing.T) {
+	var now atomic.Int64
+	tracked := map[ids.StreamPos]time.Duration{}
+	fsys := vfs.NewMem()
+	s, err := Open(fsys, "streams", nil, Options{
+		SegmentSize: 1024,
+		Timeline: LiveTimeline{
+			Now: func() time.Duration { return time.Duration(now.Load()) },
+			OnSegmentDeleted: func(_ logentry.StreamID, first ids.StreamPos, del opt.Val[time.Duration]) {
+				if d, ok := del.Get(); ok {
+					tracked[first] = d
+				} else {
+					delete(tracked, first)
+				}
+			},
+		},
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got := peak.Load(); got != 1 {
-		t.Fatalf("peak concurrent compact steps under RewriteGate = %d, want 1", got)
+	t.Cleanup(func() { _ = s.Close() })
+
+	if err := s.Append(1, 0, [][]byte{[]byte("a"), []byte("b"), []byte("c"), []byte("d")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(1, 2, false, true, []logentry.StreamPosRange{{Start: 0, End: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pause Maintain's install right after unlocking s.mu and before draining
+	// its clear stamp, then run a newer Delete(Erase) that re-stamps seg 0.
+	const newStamp = EraseRewriteAge + 5*time.Minute
+	var hooked atomic.Bool
+	var delErr error
+	SetStampBeforeDrainHook(func(stamps []SegStamp) {
+		if len(stamps) != 1 || stamps[0].DeletedAt.IsSome() || !hooked.CompareAndSwap(false, true) {
+			return
+		}
+		now.Store(int64(newStamp))
+		delErr = s.Delete(1, 3, false, true, []logentry.StreamPosRange{{Start: 1, End: 2}})
+	})
+	t.Cleanup(func() { SetStampBeforeDrainHook(nil) })
+
+	now.Store(int64(EraseRewriteAge))
+	if res, err := s.Maintain(2, 3); err != nil || !res.DidWork {
+		t.Fatalf("Maintain = (%+v, %v), want work", res, err)
+	}
+	if !hooked.Load() {
+		t.Fatal("stamp-before-drain hook did not fire for install clear")
+	}
+	if delErr != nil {
+		t.Fatalf("concurrent Delete(Erase): %v", delErr)
+	}
+	got, ok := tracked[0]
+	if !ok || got != newStamp {
+		t.Fatalf("tracked[0] = (%s, %t), want (%s, true)", got, ok, newStamp)
+	}
+	stamps := s.DeletedStamps()
+	if len(stamps) != 1 || stamps[0].DeletedAt != opt.Some(newStamp) {
+		t.Fatalf("Store.DeletedStamps() = %+v, want [pos 0 -> %s]", stamps, newStamp)
 	}
 }

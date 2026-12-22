@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/node/internal/catsync"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
@@ -220,12 +221,12 @@ func (a *shardApplier) AppliedLSN() logentry.LSN {
 func (a *shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	sh := a.sh
 	n := a.n
-	var schedules bool
+	var effects catsync.DeltaEffects
 	if sh.id == shardmap.MetaID {
 		e, err := logentry.DecodeEntry(lsn, data)
 		if err == nil && slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
 			var rerr error
-			schedules, rerr = n.syncer.RecordDelta(lsn, e.Mutations)
+			effects, rerr = n.syncer.RecordDelta(lsn, e.Mutations)
 			if rerr != nil {
 				return fmt.Errorf("record the catalog changes of the entry at LSN %d on shard %q: %w", lsn, sh.id, rerr)
 			}
@@ -262,10 +263,15 @@ func (a *shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 			return err
 		}
 	}
-	if schedules {
+	if effects.Schedules {
 		// The pass of the transitions catches the Global Shard up with the
 		// change of a Schedule, which Meta applied now.
 		n.streamUpkeep.WakeTransitions()
+	}
+	if effects.Drops {
+		// The pass of the retirement catches every Data Shard up with the
+		// drop of a Stream, Queue, Consumer, or Schedule, which Meta applied now.
+		n.streamUpkeep.WakeRetirement()
 	}
 	if catalogChanged && sh != n.meta {
 		if err := n.syncer.WakeUnpaused(sh.id, lsn, data); err != nil {

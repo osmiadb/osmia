@@ -89,6 +89,7 @@ func newTestRunner(t *testing.T, clk clock.Clock, ex *background.Executor, m *st
 		WakeUpkeep:    func() {},
 		WakeEmit:      func(ids.ShardID) {},
 		SyncSchedules: func(context.Context) error { return nil },
+		SyncDrops:     func(context.Context, ids.ShardID) error { return nil },
 		Checkpoint:    func() error { return nil },
 		UptimeWake:    func(d time.Duration) time.Time { return clk.Now().Add(max(0, d)) },
 		RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
@@ -308,6 +309,7 @@ func TestWakeForCommitMoreWorkSurvivesMidPassWake(t *testing.T) {
 			WakeUpkeep:    func() {},
 			WakeEmit:      func(ids.ShardID) {},
 			SyncSchedules: func(context.Context) error { return nil },
+			SyncDrops:     func(context.Context, ids.ShardID) error { return nil },
 			Checkpoint:    func() error { return nil },
 			UptimeWake:    func(d time.Duration) time.Time { return clk.Now().Add(max(0, d)) },
 			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {
@@ -376,6 +378,7 @@ func TestWakeForCommitConsumerSettleScopesRoomOnly(t *testing.T) {
 			WakeUpkeep:    func() { upkeeps++ },
 			WakeEmit:      func(ids.ShardID) { emits++ },
 			SyncSchedules: func(context.Context) error { return nil },
+			SyncDrops:     func(context.Context, ids.ShardID) error { return nil },
 			Checkpoint:    func() error { return nil },
 			UptimeWake:    func(d time.Duration) time.Time { return clk.Now().Add(max(0, d)) },
 			RunConsumers: func(context.Context, Shard, *statemachine.View, ids.EpochMicros, *Pass) (bool, error) {

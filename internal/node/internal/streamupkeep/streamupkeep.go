@@ -1,6 +1,7 @@
 // Package streamupkeep runs background Stream transitions (scheduled event
-// promotion and max_age expiry), position retirement, and per-shard transition
-// deadline tracking across a node's Data Shards.
+// promotion and max_age expiry), catalog drop sync, position retirement,
+// segment erasure maintenance, and per-shard transition deadline tracking
+// across a node's Data Shards.
 //
 // Invariants:
 //   - Transition and retirement passes advance one operation per executor step
@@ -13,6 +14,21 @@
 //     a concurrent NoteTransition never loses an earlier wake.
 //   - streamCatalog caches Stream and Queue definitions keyed by catalog version
 //     and clears on ResetShard after snapshot install.
+//   - diff_pending ({Cursor, NeedsPass}) drives bounded scattered retirement:
+//     each step reads diff_pending at View.LSN() with an explicit OCC read/write
+//     guard on diffPendingKey so concurrent TRUNCATE/PURGE/DROP CONSUMER
+//     commits abort instead of dropping NeedsPass. A per-shard heldCache builds
+//     the sorted held positions once per pass on a committed step past 0
+//     (invalidated at Cursor 0, NeedsPass restart, end growth past passEnd,
+//     completion, and ResetShard) so multi-window passes stay linear.
+//   - shardRetire calls SyncDrops before scanning each shard so dropped
+//     Streams, Queues, Consumers, and Schedules propagate with retry even
+//     without subsequent writes.
+//   - The erase task ("stream rewrite") receives notifications through
+//     Task.Wake (via both ScheduleErase and WakeErase) so stamps arriving
+//     mid-step re-arm the task instead of being dropped; eraseDirty covers
+//     stamps recorded on shards already visited in the current pass, and
+//     NeedsCheckpoint triggers a checkpoint before retrying due rewrites.
 //   - FirstKey clones bytes read from a View so callers never retain memory
 //     owned by the View after it closes.
 package streamupkeep
@@ -91,6 +107,7 @@ type Config struct {
 	WakeUpkeep    func()
 	WakeEmit      func(ids.ShardID)
 	SyncSchedules func(ctx context.Context) error
+	SyncDrops     func(ctx context.Context, shardID ids.ShardID) error
 	Checkpoint    func() error
 	UptimeWake    func(time.Duration) time.Time
 	RunConsumers  func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
@@ -101,6 +118,8 @@ type shardState struct {
 	shard          Shard
 	nextTransition atomic.Int64
 	noted          atomic.Int64
+	resetGen       atomic.Uint64
+	held           *heldCache
 }
 
 func (s *shardState) transitionAt() int64 {
@@ -117,6 +136,7 @@ type Runner struct {
 	wakeUpkeep    func()
 	wakeEmit      func(ids.ShardID)
 	syncSchedules func(ctx context.Context) error
+	syncDrops     func(ctx context.Context, shardID ids.ShardID) error
 	checkpoint    func() error
 	uptimeWake    func(time.Duration) time.Time
 	runConsumers  func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
@@ -155,6 +175,7 @@ func New(cfg Config) *Runner {
 		wakeUpkeep:    cfg.WakeUpkeep,
 		wakeEmit:      cfg.WakeEmit,
 		syncSchedules: cfg.SyncSchedules,
+		syncDrops:     cfg.SyncDrops,
 		checkpoint:    cfg.Checkpoint,
 		uptimeWake:    cfg.UptimeWake,
 		runConsumers:  cfg.RunConsumers,
@@ -192,6 +213,7 @@ func (r *Runner) ResetShard(shardID ids.ShardID) {
 	if st := r.byID[shardID]; st != nil {
 		st.nextTransition.Store(noTransition)
 		st.noted.Store(noTransition)
+		st.resetGen.Add(1)
 	}
 	r.streamDefs.reset()
 	r.WakeErase()
@@ -570,7 +592,7 @@ func (r *Runner) transition(ctx context.Context, sh Shard, catalogVersion logent
 func (r *Runner) retireStep(ctx context.Context) (background.Next, error) {
 	p := &r.retirement
 	st := p.at(r.clock, r.shards)
-	ran, err := r.shardRetire(ctx, st.shard)
+	ran, err := r.shardRetire(ctx, st)
 	if err != nil {
 		return p.failed(ctx, retryInterval, fmt.Errorf("retire the positions of the streams of shard %q: %w", st.shard.ID, err))
 	}
@@ -584,9 +606,13 @@ func (r *Runner) retireStep(ctx context.Context) (background.Next, error) {
 	return background.Next{}, nil
 }
 
-func (r *Runner) shardRetire(ctx context.Context, sh Shard) (bool, error) {
+func (r *Runner) shardRetire(ctx context.Context, st *shardState) (bool, error) {
+	sh := st.shard
 	if !sh.HasLeader() {
 		return false, nil
+	}
+	if err := r.syncDrops(ctx, sh.ID); err != nil {
+		return false, err
 	}
 	if err := sh.WaitApplied(ctx); err != nil {
 		return false, err
@@ -595,11 +621,12 @@ func (r *Runner) shardRetire(ctx context.Context, sh Shard) (bool, error) {
 	if err != nil {
 		return false, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server retires no position of the streams")
 	}
-	ran, err := r.retireFirst(ctx, sh, v)
+	ran, err := r.retireFirst(ctx, st, v)
 	return ran, errors.Join(err, v.Close())
 }
 
-func (r *Runner) retireFirst(ctx context.Context, sh Shard, v *statemachine.View) (bool, error) {
+func (r *Runner) retireFirst(ctx context.Context, st *shardState, v *statemachine.View) (bool, error) {
+	sh := st.shard
 	defs, err := r.streamDefs.retireObjects(v)
 	if err != nil {
 		return false, err
@@ -616,9 +643,9 @@ func (r *Runner) retireFirst(ctx context.Context, sh Shard, v *statemachine.View
 			return false, err
 		}
 		if found {
-			return true, r.retireScattered(ctx, sh, v, d, dpKey, raw, w)
+			return true, r.retireScattered(ctx, st, v, d, dpKey, raw, w)
 		}
-		st, err := readStreamTimes(v, id)
+		stTimes, err := readStreamTimes(v, id)
 		if err != nil {
 			return false, err
 		}
@@ -630,13 +657,14 @@ func (r *Runner) retireFirst(ctx context.Context, sh Shard, v *statemachine.View
 			continue
 		}
 		below := root.End
-		if minPos, ok := st.minPos.Get(); ok {
+		if minPos, ok := stTimes.minPos.Get(); ok {
 			below = logentry.StreamPos(minPos)
 		}
 		if ranges := deadRanges(root, uint64(below), maxRetiredRanges); len(ranges) > 0 {
 			return true, r.retire(ctx, sh, v, logentry.StreamDelete{Stream: logentry.StreamID(id), Ranges: ranges, Erase: true}, w)
 		}
 	}
+	st.held = nil
 	return false, nil
 }
 

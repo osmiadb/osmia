@@ -21,9 +21,25 @@ import (
 // bounded diff_pending retirement step.
 const scatteredWindow = uint64(1 << 16)
 
+// heldCache stores the sorted, deduplicated held positions in
+// [builtAt, passEnd) for one active scattered retirement pass on a shard.
+// Positions below passEnd only lose holders after a committed step past 0,
+// because new events append at >= passEnd and subsequent range deletions set
+// NeedsPass=true for a follow-up pass.
+type heldCache struct {
+	streamID  ids.ObjectID
+	resetGen  uint64
+	cursor    uint64
+	passEnd   uint64
+	positions []uint64
+}
+
+type scanFunc func(lower, upper []byte, fn func(key, value []byte) error) error
+
 // retireScattered executes one bounded OCC-guarded step of a stream's
 // diff_pending scattered retirement pass starting at the persisted Cursor.
-func (r *Runner) retireScattered(ctx context.Context, sh Shard, v *statemachine.View, d eventObject, diffPendingKey, raw []byte, w Work) error {
+func (r *Runner) retireScattered(ctx context.Context, st *shardState, v *statemachine.View, d eventObject, diffPendingKey, raw []byte, w Work) error {
+	sh := st.shard
 	dp, err := streamkey.DecodeDiffPending(raw)
 	if err != nil {
 		return err
@@ -37,7 +53,23 @@ func (r *Runner) retireScattered(ctx context.Context, sh Shard, v *statemachine.
 		end = uint64(root.End)
 	}
 	windowStart := min(uint64(dp.Cursor), end)
+	curGen := st.resetGen.Load()
+	cache := st.held
+	reuse := cache != nil && uint64(dp.Cursor) > 0 &&
+		cache.streamID == d.id &&
+		cache.resetGen == curGen &&
+		cache.cursor == uint64(dp.Cursor) &&
+		uint64(dp.Cursor) < cache.passEnd &&
+		end >= cache.passEnd
+	if !reuse {
+		st.held = nil
+		cache = nil
+	}
+
 	windowEnd := end
+	if reuse {
+		windowEnd = min(windowEnd, cache.passEnd)
+	}
 	if windowEnd-windowStart > scatteredWindow {
 		windowEnd = windowStart + scatteredWindow
 	}
@@ -45,11 +77,21 @@ func (r *Runner) retireScattered(ctx context.Context, sh Shard, v *statemachine.
 	nextCursor := windowEnd
 	hitLimit := false
 	if windowStart < windowEnd {
-		held, err := collectHeldPositions(v, d.id, d.isQueue, windowStart, windowEnd)
-		if err != nil {
-			return err
+		if cache == nil {
+			positions, err := buildHeldPositions(v.Scan, d.id, d.isQueue, windowStart, end)
+			if err != nil {
+				return err
+			}
+			cache = &heldCache{
+				streamID:  d.id,
+				resetGen:  curGen,
+				cursor:    windowStart,
+				passEnd:   end,
+				positions: positions,
+			}
 		}
-		ranges, nextCursor, hitLimit = unheldRanges(root, windowStart, windowEnd, held, maxRetiredRanges)
+		heldWindow := sliceWindow(cache.positions, windowStart, windowEnd)
+		ranges, nextCursor, hitLimit = unheldRanges(root, windowStart, windowEnd, heldWindow, maxRetiredRanges)
 	}
 
 	muts := make([]logentry.Mutation, 0, 2)
@@ -57,6 +99,7 @@ func (r *Runner) retireScattered(ctx context.Context, sh Shard, v *statemachine.
 		muts = append(muts, logentry.StreamDelete{Stream: logentry.StreamID(d.id), Ranges: ranges, Erase: true})
 	}
 	more := false
+	restarted := false
 	switch {
 	case hitLimit || nextCursor < end:
 		more = true
@@ -66,6 +109,7 @@ func (r *Runner) retireScattered(ctx context.Context, sh Shard, v *statemachine.
 		})
 	case dp.NeedsPass:
 		more = true
+		restarted = true
 		muts = append(muts, logentry.TablePut{
 			Key:   diffPendingKey,
 			Value: streamkey.EncodeDiffPending(streamkey.DiffPending{Cursor: 0, NeedsPass: false}),
@@ -91,6 +135,12 @@ func (r *Runner) retireScattered(ctx context.Context, sh Shard, v *statemachine.
 			}, nil
 		},
 		Committed: func(_ context.Context, _ commitrequest.Answer) error {
+			if more && !restarted && cache != nil && nextCursor > 0 && nextCursor < cache.passEnd {
+				cache.cursor = nextCursor
+				st.held = cache
+			} else {
+				st.held = nil
+			}
 			if !more {
 				r.retirement.Finish(w)
 			}
@@ -105,19 +155,23 @@ func (r *Runner) retireScattered(ctx context.Context, sh Shard, v *statemachine.
 	return err
 }
 
-// collectHeldPositions returns every stream position in [windowStart, windowEnd)
-// held by a live Stream event, scheduled event, Queue unsettled event, or
-// Consumer DLQ / out-of-stream hold.
-func collectHeldPositions(v *statemachine.View, streamID ids.ObjectID, isQueue bool, windowStart, windowEnd uint64) (map[uint64]struct{}, error) {
+// collectHeldPositions returns sorted, deduplicated stream positions in
+// [windowStart, windowEnd) held by a live Stream event, scheduled event, Queue
+// unsettled event, or Consumer DLQ / out-of-stream hold.
+func collectHeldPositions(v *statemachine.View, streamID ids.ObjectID, isQueue bool, windowStart, windowEnd uint64) ([]uint64, error) {
+	return buildHeldPositions(v.Scan, streamID, isQueue, windowStart, windowEnd)
+}
+
+func buildHeldPositions(scan scanFunc, streamID ids.ObjectID, isQueue bool, passStart, passEnd uint64) ([]uint64, error) {
 	span := streamkey.StreamShardMinPosSpan(streamID)
 	var eventTenants []keyspace.Tenant
 	consumers := map[ids.ObjectID][]keyspace.Tenant{}
-	err := v.Scan(span.Start, span.End, func(k, val []byte) error {
+	err := scan(span.Start, span.End, func(k, val []byte) error {
 		_, pos, owner, err := streamkey.DecodeStreamShardMinPosKey(k)
 		if err != nil {
 			return err
 		}
-		if uint64(pos) >= windowEnd {
+		if uint64(pos) >= passEnd {
 			return errEnough
 		}
 		tn, err := streamkey.DecodeStreamTenantPart(val)
@@ -138,10 +192,10 @@ func collectHeldPositions(v *statemachine.View, streamID ids.ObjectID, isQueue b
 		return nil, nil
 	}
 
-	held := map[uint64]struct{}{}
+	var held []uint64
 	record := func(pos ids.StreamPos) {
-		if uint64(pos) >= windowStart && uint64(pos) < windowEnd {
-			held[uint64(pos)] = struct{}{}
+		if uint64(pos) >= passStart && uint64(pos) < passEnd {
+			held = append(held, uint64(pos))
 		}
 	}
 
@@ -151,7 +205,7 @@ func collectHeldPositions(v *statemachine.View, streamID ids.ObjectID, isQueue b
 			if err != nil {
 				return nil, err
 			}
-			if err := v.Scan(uspan.Start, uspan.End, func(_, val []byte) error {
+			if err := scan(uspan.Start, uspan.End, func(_, val []byte) error {
 				u, err := consumerkey.DecodeConsumerUnsettled(val)
 				if err != nil {
 					return err
@@ -166,7 +220,7 @@ func collectHeldPositions(v *statemachine.View, streamID ids.ObjectID, isQueue b
 			if err != nil {
 				return nil, err
 			}
-			if err := v.Scan(bspan.Start, bspan.End, func(k, val []byte) error {
+			if err := scan(bspan.Start, bspan.End, func(k, val []byte) error {
 				if _, _, _, err := streamkey.DecodeStreamBySeqKey(k); err != nil {
 					return err
 				}
@@ -184,7 +238,7 @@ func collectHeldPositions(v *statemachine.View, streamID ids.ObjectID, isQueue b
 		if err != nil {
 			return nil, err
 		}
-		if err := v.Scan(sspan.Start, sspan.End, func(_, val []byte) error {
+		if err := scan(sspan.Start, sspan.End, func(_, val []byte) error {
 			sv, err := streamkey.DecodeStreamScheduled(val)
 			if err != nil {
 				return err
@@ -203,16 +257,16 @@ func collectHeldPositions(v *statemachine.View, streamID ids.ObjectID, isQueue b
 				if err != nil {
 					return nil, err
 				}
-				start, err := consumerkey.ConsumerHeldPosKey(cid, tn, holder, ids.StreamPos(windowStart))
+				start, err := consumerkey.ConsumerHeldPosKey(cid, tn, holder, ids.StreamPos(passStart))
 				if err != nil {
 					return nil, err
 				}
-				err = v.Scan(start, hspan.End, func(k, _ []byte) error {
+				err = scan(start, hspan.End, func(k, _ []byte) error {
 					_, _, _, pos, err := consumerkey.DecodeConsumerHeldPosKey(k)
 					if err != nil {
 						return err
 					}
-					if uint64(pos) >= windowEnd {
+					if uint64(pos) >= passEnd {
 						return errEnough
 					}
 					record(pos)
@@ -224,20 +278,35 @@ func collectHeldPositions(v *statemachine.View, streamID ids.ObjectID, isQueue b
 			}
 		}
 	}
-	return held, nil
+	slices.Sort(held)
+	return slices.Compact(held), nil
+}
+
+func sliceWindow(sorted []uint64, lo, hi uint64) []uint64 {
+	if len(sorted) == 0 || lo >= hi {
+		return nil
+	}
+	start, _ := slices.BinarySearch(sorted, lo)
+	end, _ := slices.BinarySearch(sorted[start:], hi)
+	return sorted[start : start+end]
 }
 
 // unheldRanges returns up to limit contiguous ranges of positions in
-// [cursor, windowEnd) that are neither in root.Deleted nor in held. When limit
-// would be exceeded by another unheld position before windowEnd, hitLimit is
-// true and nextCursor is that position.
-func unheldRanges(root stream.StreamRoot, cursor, windowEnd uint64, held map[uint64]struct{}, limit int) (ranges []logentry.StreamPosRange, nextCursor uint64, hitLimit bool) {
+// [cursor, windowEnd) that are neither in root.Deleted nor in the sorted slice
+// held. When limit would be exceeded by another unheld position before
+// windowEnd, hitLimit is true and nextCursor is that position.
+func unheldRanges(root stream.StreamRoot, cursor, windowEnd uint64, held []uint64, limit int) (ranges []logentry.StreamPosRange, nextCursor uint64, hitLimit bool) {
 	if cursor >= windowEnd {
 		return nil, windowEnd, false
 	}
-	emitGap := func(lo, hi uint64) bool {
-		for p := lo; p < hi; p++ {
-			if _, ok := held[p]; ok {
+	hi := 0
+	emitGap := func(lo, hiPos uint64) bool {
+		for hi < len(held) && held[hi] < lo {
+			hi++
+		}
+		for p := lo; p < hiPos; p++ {
+			if hi < len(held) && held[hi] == p {
+				hi++
 				continue
 			}
 			if n := len(ranges); n > 0 && uint64(ranges[n-1].End) == p {

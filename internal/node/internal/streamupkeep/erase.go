@@ -10,7 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/storage/stream"
 )
 
 const eraseTaskName = "stream rewrite"
@@ -35,12 +34,10 @@ func (n *EraseNotifier) Notify() {
 }
 
 // ScheduleErase records that a segment received a range-delete erasure stamp
-// and arms the stream rewrite task no later than stream.TailRotateAge from now.
+// and wakes the stream rewrite task so stamps arriving while a step runs are
+// never dropped by Task.Schedule.
 func (r *Runner) ScheduleErase() {
-	r.eraseDirty.Store(true)
-	if t := r.erase.Load(); t != nil {
-		t.Schedule(r.uptimeWake(stream.TailRotateAge))
-	}
+	r.WakeErase()
 }
 
 // WakeErase wakes the stream rewrite task immediately.
@@ -88,6 +85,7 @@ func (r *Runner) eraseStep(ctx context.Context) (background.Next, error) {
 	if r.eraseDirty.Swap(false) {
 		return background.Next{More: true}, nil
 	}
+	eraseAfterDirtySwap()
 	if blocked {
 		return background.Next{After: storagefixed.RoomRetryInterval}, nil
 	}

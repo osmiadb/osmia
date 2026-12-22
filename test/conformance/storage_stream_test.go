@@ -18,7 +18,10 @@ import (
 )
 
 const (
+	sceneStreamSegmentStarted   = "stream_segment_started"
+	sceneStreamSegmentStamped   = "stream_segment_stamped"
 	sceneStreamSegmentErased    = "stream_segment_erased"
+	sceneStreamMaxAgeExpired    = "stream_max_age_expired"
 	defectStreamKeepsPurgedTail = "stream_keeps_purged_tail"
 	streamEraseRewriteAge       = 20*time.Hour + time.Second
 	streamErasePatience         = 30 * time.Second
@@ -232,12 +235,11 @@ func TestStorageStreamErasesPurgedAndDroppedDataWithinLimit(t *testing.T) {
 		sqlStep("CREATE QUEUE q_trunc (ws tk_string, body STRING) TENANT KEY (ws)"),
 		sqlStep("CREATE STREAM s_drop (body STRING)"),
 		sqlStep("CREATE QUEUE q_drop (body STRING)"),
-		sqlStep("CREATE STREAM s_global_touch (body STRING)"),
 		sqlStep("CREATE STREAM s_dlq (ws tk_string, body STRING) TENANT KEY (ws) WITH (max_age = '5 seconds')"),
 		sqlStep("CREATE CONSUMER c_dlq ON s_dlq"),
 	)
-	same := findSameShardTenants(t, r, 3)
-	purgeTenant, truncTenant, keepTenant := same[0], same[1], same[2]
+	same := findSameShardTenants(t, r, 4)
+	purgeTenant, truncTenant, keepTenant, dlqTenant := same[0], same[1], same[2], same[3]
 
 	var gone, kept []string
 	newCanary := func(n int) string { return randomLetters(rnd, n) }
@@ -268,13 +270,16 @@ func TestStorageStreamErasesPurgedAndDroppedDataWithinLimit(t *testing.T) {
 	// and release it only by dropping c_dlq.
 	gDLQ := newCanary(streamCanaryBytes)
 	gone = append(gone, gDLQ)
-	emitCanarySQL(t, r.cl, purgeTenant, "s_dlq", gDLQ)
+	emitCanarySQL(t, r.cl, dlqTenant, "s_dlq", gDLQ)
 	cs := r.cl.consume(t, "c_dlq")
 	cs.credit(t, 1)
 	dlqMsg := cs.next(t)
 	r.cl.settleOK(t, termAction(dlqMsg.GetReceipt(), "bad"))
 	r.advance(6 * time.Second)
-	emitCanarySQL(t, r.cl, purgeTenant, "s_dlq", newCanary(streamKeptBytes))
+	emitCanarySQL(t, r.cl, dlqTenant, "s_dlq", newCanary(streamKeptBytes))
+	if !procrunner.Until(streamErasePatience, func() bool { return r.sceneCount(t, sceneStreamMaxAgeExpired) >= 1 }) {
+		t.Fatalf("timed out waiting for max_age expiry of s_dlq before DROP CONSUMER")
+	}
 
 	// Issue all logical deletions before advancing past the 12h/20h erasure ages.
 	r.cl.batchIn(t, truncTenant,
@@ -287,9 +292,12 @@ func TestStorageStreamErasesPurgedAndDroppedDataWithinLimit(t *testing.T) {
 		sqlStep("DROP QUEUE q_drop"),
 		sqlStep("DROP CONSUMER c_dlq"),
 	)
-	// Sync catalog drops onto the global shard, which syncs lazily on requests
-	// targeting it.
-	emitCanarySQL(t, r.cl, "", "s_global_touch", "sync")
+
+	// Wait until retirement stamps all four mixed segments (s_purge, s_trunc,
+	// q_trunc, and s_dlq after c_dlq drops in the background) before jumping uptime.
+	if !procrunner.Until(streamErasePatience, func() bool { return r.sceneCount(t, sceneStreamSegmentStamped) >= 4 }) {
+		t.Fatalf("timed out waiting for erasure stamps before clock jump: stamped=%v", r.sceneCount(t, sceneStreamSegmentStamped))
+	}
 
 	fullBytes := streamSpaceBytes(t, dir)
 	_, usedBefore := r.clearSpace(t)
@@ -341,18 +349,47 @@ func TestStorageStreamDefectKeepsPurgedTailFailsByteScan(t *testing.T) {
 	r.cl.execDDL(t,
 		sqlStep(createTKString),
 		sqlStep("CREATE STREAM s_def (ws tk_string, body STRING) TENANT KEY (ws)"),
+		sqlStep("CREATE STREAM s_ctrl (ws tk_string, body STRING) TENANT KEY (ws)"),
 	)
 	same := findSameShardTenants(t, r, 2)
 	g := randomLetters(rnd, streamCanaryBytes)
 	k := randomLetters(rnd, streamKeptBytes)
 	emitCanarySQL(t, r.cl, same[0], "s_def", g)
 	emitCanarySQL(t, r.cl, same[1], "s_def", k)
-	r.cl.batchIn(t, same[0], sqlStep("TRUNCATE STREAM s_def"))
+
+	// Pair s_def with a non-tail mixed segment on the same shard so erasure
+	// completion is observable identically whether stream_keeps_purged_tail is ON or OFF.
+	c0 := randomLetters(rnd, streamCanaryBytes)
+	emitCanarySQL(t, r.cl, same[0], "s_ctrl", c0)
+	for range 8 {
+		emitCanarySQL(t, r.cl, same[1], "s_ctrl", randomLetters(rnd, 120))
+	}
+	if got := r.sceneCount(t, sceneStreamSegmentStarted); got < 1 {
+		t.Fatalf("expected s_ctrl to roll into a second segment, %s = %v", sceneStreamSegmentStarted, got)
+	}
+
+	r.cl.batchIn(t, same[0],
+		sqlStep("TRUNCATE STREAM s_def"),
+		sqlStep("TRUNCATE STREAM s_ctrl"),
+	)
+	if !procrunner.Until(streamErasePatience, func() bool { return r.sceneCount(t, sceneStreamSegmentStamped) >= 2 }) {
+		t.Fatalf("timed out waiting for erasure stamps before clock jump: stamped=%v", r.sceneCount(t, sceneStreamSegmentStamped))
+	}
 
 	r.advance(23*time.Hour + 59*time.Minute)
+	ok := procrunner.Until(streamErasePatience, func() bool {
+		return r.sceneCount(t, sceneStreamSegmentErased) >= 1 && len(holding(streamAndWALFiles(t, dir), []string{c0})) == 0
+	})
+	erased := r.sceneCount(t, sceneStreamSegmentErased)
 	r.stopped(t)
 
 	files := streamAndWALFiles(t, dir)
+	if !ok {
+		t.Fatalf("timed out waiting for control non-tail erasure: scene=%v c0_remaining=%v", erased, holding(files, []string{c0}))
+	}
+	if paths := holding(files, []string{c0}); len(paths) > 0 {
+		t.Fatalf("control non-tail canary bytes still present after erasure in %v", paths)
+	}
 	if paths := holding(files, []string{g}); len(paths) == 0 {
 		t.Fatalf("with %s enabled, expected purged tail canary bytes to remain in wal or streams", defectStreamKeepsPurgedTail)
 	}
@@ -379,6 +416,9 @@ func TestStorageStreamLowSpaceRecovers(t *testing.T) {
 		emitCanarySQL(t, r.cl, same[1], "s_room", k)
 	}
 	r.cl.batchIn(t, same[0], sqlStep("TRUNCATE STREAM s_room"))
+	if !procrunner.Until(streamErasePatience, func() bool { return r.sceneCount(t, sceneStreamSegmentStamped) >= 1 }) {
+		t.Fatalf("timed out waiting for erasure stamp before clock jump: stamped=%v", r.sceneCount(t, sceneStreamSegmentStamped))
+	}
 
 	fullBytes := streamSpaceBytes(t, dir)
 	_, usedBefore := r.clearSpace(t)

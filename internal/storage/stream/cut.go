@@ -39,10 +39,10 @@ var ErrMissingData = errors.New("a stream does not hold the events that a sync m
 // end of the stream or after it, which the root does not name. It removes
 // the other files only after it checked the files that it keeps, so a file
 // that does not hold what the root names never takes the place of one that
-// does. It also removes each segment whose positions are all
-// deleted, except the last one: such a segment retired before a crash, and
-// Reclaim did not remove it yet. A crash can leave all these, so Open would
-// refuse the store without the cut. Cut syncs what it changes. A segment
+// does. It also removes each segment whose positions are all deleted,
+// including a tail segment that sealed before a crash: such a segment retired
+// before the crash, and Reclaim did not remove it yet. A crash can leave all
+// these, so Open would refuse the store without the cut. Cut syncs what it
 // that Reclaim removed before the crash can be missing: its positions are
 // all deleted.
 //

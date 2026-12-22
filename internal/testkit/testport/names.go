@@ -82,6 +82,7 @@ const (
 	StreamSegmentStarted               = "stream_segment_started"
 	StreamSegmentCompacted             = "stream_segment_compacted"
 	StreamSegmentErased                = "stream_segment_erased"
+	StreamSegmentStamped               = "stream_segment_stamped"
 	StreamFullRejected                 = "stream_full_rejected"
 	StreamDropOldest                   = "stream_drop_oldest"
 	StreamMaxAgeExpired                = "stream_max_age_expired"

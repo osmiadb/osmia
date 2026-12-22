@@ -42,8 +42,10 @@
 // A segment whose positions are all deleted is retired at the LSN of the
 // deletion that deleted its last position. A segment that is not the last
 // one, with live events in fewer than half of its records, is compactable
-// from the LSN of the deletion that made it so. The last segment of a
-// stream is never retired or compacted, because it gets the next events.
+// from the LSN of the deletion that made it so. An unsealed last segment is
+// never retired or compacted because it gets the next events; in LiveTimeline
+// mode, a range-deleted tail segment seals after TailRotateAge so it can
+// retire or rewrite.
 //
 // Reclaim removes the file of each retired segment, and the directory of
 // each dropped stream, once two things hold: the durable root of the owner
@@ -201,6 +203,7 @@ type Store struct {
 	segmentSize int64
 	onBroken    func(error)
 	live        *LiveTimeline
+	stamps      stampEmitter
 
 	// reclaiming lets one Reclaim run at a time, and makes Close wait for
 	// the compaction that a Reclaim runs without mu. A method that holds it
@@ -373,6 +376,9 @@ func Open(fsys vfs.FS, dir string, roots map[logentry.StreamID]StreamRoot, opts 
 		return nil, fmt.Errorf("open the stream store in %s: %w", dir, err)
 	}
 	s := &Store{fs: fsys, dir: dir, segmentSize: opts.SegmentSize, onBroken: opts.OnBroken, live: live, gate: iogate.New(breakRuns), streams: map[logentry.StreamID]*stream{}, nextReclaim: noReclaim}
+	if live != nil {
+		s.stamps.emit = live.OnSegmentDeleted
+	}
 	if s.segmentSize <= 0 {
 		s.segmentSize = testport.Threshold(DefaultSegmentSize, smallSegmentSize)
 	}
@@ -443,7 +449,8 @@ func (s *Store) open(roots map[logentry.StreamID]StreamRoot) (*Store, error) {
 	}
 	stamps := s.initErasureLocked()
 	s.refreshMaxSegmentBytesLocked()
-	s.emitStamps(stamps)
+	s.stamps.enqueue(stamps)
+	s.drainStamps(stamps)
 	return s, nil
 }
 
@@ -874,8 +881,9 @@ func (s *Store) Delete(id logentry.StreamID, lsn logentry.LSN, drop, erase bool,
 		s.dropped = append(s.dropped, st)
 		s.mayReclaim(lsn)
 	}
+	s.stamps.enqueue(stamps)
 	s.mu.Unlock()
-	s.emitStamps(stamps)
+	s.drainStamps(stamps)
 	return nil
 }
 
@@ -901,6 +909,7 @@ func (s *Store) deleteRange(st *stream, r logentry.StreamPosRange, lsn logentry.
 			seg.deletedAt = opt.Some(now)
 			seg.eraseLSN = lsn
 			*stamps = append(*stamps, SegStamp{Stream: st.id, First: seg.first, DeletedAt: opt.Some(now)})
+			testport.Scene(sceneSegmentStamped)
 			stamped = true
 		}
 		last := i == len(st.segments)-1

@@ -50,3 +50,22 @@ func stepStarts(path, kind string) {
 		(*fn)(path, kind)
 	}
 }
+
+var stampBeforeDrainHook atomic.Pointer[func([]SegStamp)]
+
+// SetStampBeforeDrainHook installs a test-only hook invoked after Store.mu is
+// released and before queued erasure stamps are drained to OnSegmentDeleted.
+// A nil fn removes it. Only the test-only build has it.
+func SetStampBeforeDrainHook(fn func([]SegStamp)) {
+	if fn == nil {
+		stampBeforeDrainHook.Store(nil)
+		return
+	}
+	stampBeforeDrainHook.Store(&fn)
+}
+
+func stampBeforeDrain(stamps []SegStamp) {
+	if fn := stampBeforeDrainHook.Load(); fn != nil {
+		(*fn)(stamps)
+	}
+}

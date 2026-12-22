@@ -16,7 +16,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
@@ -348,15 +347,6 @@ func (m *Machine) StreamDeletedStamps() []stream.SegStamp {
 		return streams.DeletedStamps()
 	}
 	return nil
-}
-
-// NextStreamEraseWait returns the remaining uptime until the next stream tail
-// rotation or erasure rewrite deadline, or None when none is pending.
-func (m *Machine) NextStreamEraseWait() opt.Val[time.Duration] {
-	if streams := m.streams.Load(); streams != nil {
-		return streams.NextEraseWait()
-	}
-	return opt.None[time.Duration]()
 }
 
 // release runs unhold, which ends a hold of the state, and then lets the

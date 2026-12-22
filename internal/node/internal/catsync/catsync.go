@@ -11,8 +11,8 @@
 //     shardcommit.Committer with RetryLoop, skipping definition puts in the
 //     conflict write set so concurrent DML rebuilds instead of aborting.
 //   - Reset drops deltas up to the installed Meta snapshot version and raises
-//     baseVersion and schedules to that version so lagging Data Shards catch
-//     up via catalog.Diff.
+//     baseVersion, schedules, and drops to that version so lagging Data Shards
+//     catch up via catalog.Diff.
 //   - MetaAdjudicator serializes catalog-changing commits and Alone runs on
 //     Meta through ddlGate, waiting for every Data Shard to apply V_k before
 //     Meta commits V_{k+1}.
@@ -105,6 +105,18 @@ type Syncer struct {
 	// Schedules of its own catalog, so the pass of the transitions catches
 	// it up to this version.
 	schedules logentry.LSN
+	// drops is the last catalog version that deleted a Stream, Queue,
+	// Consumer, or Schedule, or a version at or after it: the retirement
+	// pass catches every Data Shard up to this version so dropped data is
+	// removed without waiting for a later request.
+	drops logentry.LSN
+}
+
+// DeltaEffects summarizes which background sync passes a recorded Meta catalog
+// delta must wake after Meta applies the entry.
+type DeltaEffects struct {
+	Schedules bool
+	Drops     bool
 }
 
 // New constructs a Syncer rooted at cfg.BaseVersion.
@@ -133,11 +145,11 @@ func New(cfg Config) *Syncer {
 // idempotency keys or ShardMap) are excluded while catalog keys and
 // dropped-table TableDeleteRange spans are preserved. Deletions of Streams,
 // Consumers, Queues, and Schedules read from Meta before apply receive their
-// corresponding drop mutations. It returns whether the entry puts or deletes
-// the definition of a Schedule.
-func (s *Syncer) RecordDelta(version logentry.LSN, mutations []logentry.Mutation) (schedules bool, err error) {
+// corresponding drop mutations. It reports whether the entry changed a
+// Schedule definition or dropped a Stream, Consumer, Queue, or Schedule.
+func (s *Syncer) RecordDelta(version logentry.LSN, mutations []logentry.Mutation) (effects DeltaEffects, err error) {
 	if !slices.ContainsFunc(mutations, logentry.ChangesCatalog) {
-		return false, nil
+		return DeltaEffects{}, nil
 	}
 	var kept []logentry.Mutation
 	for _, m := range mutations {
@@ -150,18 +162,21 @@ func (s *Syncer) RecordDelta(version logentry.LSN, mutations []logentry.Mutation
 				})
 				put, err := putsSchedule(m)
 				if err != nil {
-					return false, err
+					return DeltaEffects{}, err
 				}
-				schedules = schedules || put
+				effects.Schedules = effects.Schedules || put
 			}
 		case logentry.TableDelete:
 			if logentry.ChangesCatalog(m) {
 				kept = append(kept, logentry.TableDelete{Key: bytes.Clone(m.Key)})
 				drop, err := s.droppedObject(m.Key)
 				if err != nil {
-					return false, err
+					return DeltaEffects{}, err
 				}
-				schedules = schedules || slices.ContainsFunc(drop, deletesScheduleState)
+				if len(drop) > 0 {
+					effects.Drops = true
+				}
+				effects.Schedules = effects.Schedules || slices.ContainsFunc(drop, deletesScheduleState)
 				kept = append(kept, drop...)
 			}
 		case logentry.TableDeleteRange:
@@ -176,10 +191,13 @@ func (s *Syncer) RecordDelta(version logentry.LSN, mutations []logentry.Mutation
 	if len(s.deltas) == 0 || s.deltas[len(s.deltas)-1].version < version {
 		s.deltas = append(s.deltas, catalogDelta{version: version, mutations: kept})
 	}
-	if schedules {
+	if effects.Schedules {
 		s.schedules = max(s.schedules, version)
 	}
-	return schedules, nil
+	if effects.Drops {
+		s.drops = max(s.drops, version)
+	}
+	return effects, nil
 }
 
 // putsSchedule reports whether m puts a Schedule descriptor. It decodes the
@@ -212,6 +230,14 @@ func (s *Syncer) ScheduleVersion() logentry.LSN {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.schedules
+}
+
+// DropVersion returns the catalog version that every Data Shard needs to
+// apply deletions of Streams, Queues, Consumers, and Schedules from Meta.
+func (s *Syncer) DropVersion() logentry.LSN {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.drops
 }
 
 func (s *Syncer) droppedObject(key []byte) ([]logentry.Mutation, error) {
@@ -265,6 +291,7 @@ func (s *Syncer) Reset(version logentry.LSN) {
 	s.deltas = slices.Clone(s.deltas[n:])
 	s.baseVersion = version
 	s.schedules = max(s.schedules, version)
+	s.drops = max(s.drops, version)
 }
 
 // LagVersions returns the number of committed Meta catalog versions after
@@ -491,7 +518,7 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 		BaseCatalogVersion: ids.CatalogVersion(curCatalog),
 		CatalogChange:      opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(version))}),
 	}
-	refresh := func() error {
+	refresh := func() (err error) {
 		if len(diffIdx) == 0 {
 			return nil
 		}
@@ -505,15 +532,15 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 			if !ok {
 				return fmt.Errorf("catalog diff entry %d is %T, want TablePut", idx, req.Mutations[idx])
 			}
-			raw, found, err := v.Get(put.Key)
-			if err != nil {
-				return err
+			raw, found, gerr := v.Get(put.Key)
+			if gerr != nil {
+				return gerr
 			}
 			var existing opt.Val[streamkey.DiffPending]
 			if found {
-				dp, err := streamkey.DecodeDiffPending(raw)
-				if err != nil {
-					return err
+				dp, derr := streamkey.DecodeDiffPending(raw)
+				if derr != nil {
+					return derr
 				}
 				existing = opt.Some(dp)
 			}

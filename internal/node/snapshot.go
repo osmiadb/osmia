@@ -172,6 +172,7 @@ func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*delivery.Subsc
 	case shardmap.MetaID:
 		if !stale {
 			n.syncer.Reset(v.CatalogVersion())
+			n.streamUpkeep.WakeRetirement()
 			var err error
 			gone, err = n.consumers.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
 				return delivery.SubscriptionValid(v.Get, id, kind, schema, object)

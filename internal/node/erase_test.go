@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/node/internal/uptime"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -320,4 +321,160 @@ func TestDLQDropMaxAgeErasesSegmentBy20h(t *testing.T) {
 			}
 		}
 	})
+}
+
+func dropCatalogOnMetaOnly(t *testing.T, n *Node, muts []logentry.Mutation) {
+	t.Helper()
+	v, err := n.meta.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lsn, catalogVersion := v.LSN(), v.CatalogVersion()
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{
+		Snapshot:           lsn,
+		Mutations:          muts,
+		BaseCatalogVersion: ids.CatalogVersion(catalogVersion),
+		CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
+	})
+	if err != nil || ans.Kind != commitrequest.Committed {
+		t.Fatalf("commit drop on Meta = (%+v, %v)", ans, err)
+	}
+	n.metaAdj.Release(ans.Ticket)
+	if err := n.waitShardAppliedLSN(t.Context(), n.meta, ans.LSN); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestZeroWriteDropSyncsAndErasesWithoutPostDropRequest(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func(t *testing.T, n *Node, clk *clock.Virtual) []byte
+	}{
+		{
+			name: "drop_stream",
+			run: func(t *testing.T, n *Node, _ *clock.Virtual) []byte {
+				def := testStream()
+				sid := createStream(t, n, "s_zero", *def)
+				def.ID = sid
+				purged := []byte("CANARY_ZERO_WRITE_DROP_STREAM_0123456789")
+				emitCanaryEvent(t, n.global, sid, *def, "", 1, purged)
+				dropCatalogOnMetaOnly(t, n, []logentry.Mutation{
+					logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "s_zero")},
+					logentry.TableDelete{Key: catalog.DescriptorKey(sid)},
+				})
+				return purged
+			},
+		},
+		{
+			name: "drop_queue",
+			run: func(t *testing.T, n *Node, _ *clock.Virtual) []byte {
+				q := testQueueDef()
+				q.ID = createQueue(t, n, "q_zero", q)
+				purged := []byte("CANARY_ZERO_WRITE_DROP_QUEUE_01234567890")
+				commitOn(t, n.global, commitrequest.Request{
+					Snapshot:           n.global.log.CommittedLSN(),
+					BaseCatalogVersion: ids.CatalogVersion(n.global.catalogVersion()),
+					StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
+						Stream: logentry.StreamID(q.ID),
+						Limits: consumerupkeep.AdjudicatorLimits(q.Limits()),
+						Event: logentry.StreamEvent{
+							EventID: [16]byte{0x55, 15: 2},
+							Payload: logentry.NewEventBytes(eventPayload(t, q.Schema, "", purged)),
+						},
+					}},
+				})
+				dropCatalogOnMetaOnly(t, n, []logentry.Mutation{
+					logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "q_zero")},
+					logentry.TableDelete{Key: catalog.DescriptorKey(q.ID)},
+				})
+				return purged
+			},
+		},
+		{
+			name: "drop_consumer",
+			run: func(t *testing.T, n *Node, clk *clock.Virtual) []byte {
+				def := tenantStream()
+				def.MaxAge = opt.Some(ids.DurationMicrosOf(5 * time.Second))
+				def.ID = createStream(t, n, "s_zero_dlq", *def)
+				c := consumerDef()
+				c.Start = catalog.StartLatest{}
+				cid := createConsumer(t, n, "c_zero_dlq", def, "s_zero_dlq", c)
+				sh := shardOf(n, "dlq_zero_t")
+				purged := []byte("CANARY_ZERO_WRITE_DROP_CONSUMER_012345678")
+				emitCanaryEvent(t, sh, def.ID, *def, "dlq_zero_t", 3, purged)
+				d := deliverOn(t, n, sh, def.ID, uint64(cid), 1)
+				if len(d) != 1 {
+					t.Fatalf("delivered %d events, want 1", len(d))
+				}
+				settleOn(t, n, sh, def.ID, uint64(cid), d[0].Receipt, commitrequest.SettleTerm, 0)
+				if _, err := clk.Advance(6 * time.Second); err != nil {
+					t.Fatal(err)
+				}
+				emitCanaryEvent(t, sh, def.ID, *def, "dlq_zero_t", 4, []byte("keep"))
+				if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+					t.Fatal(err)
+				}
+				updated := def.Clone()
+				updated.Consumers = nil
+				sdesc, err := catalog.EncodeDescriptor(updated)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dropCatalogOnMetaOnly(t, n, []logentry.Mutation{
+					logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "c_zero_dlq")},
+					logentry.TableDelete{Key: catalog.DescriptorKey(cid)},
+					logentry.TablePut{Key: catalog.DescriptorKey(def.ID), Value: sdesc},
+				})
+				return purged
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clk := clock.NewVirtual(clock.Real{})
+				mem := vfs.NewMem()
+				h, _, codes := testHalter()
+				n, err := Open(withExecutor(t, Options{FS: mem, Dir: "data", Clock: clk, Stop: h.Stop}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if err := n.Close(context.Background(), true); err != nil {
+						t.Errorf("close: %v", err)
+					}
+					if len(*codes) != 0 {
+						t.Errorf("unexpected process stops: %v", *codes)
+					}
+				}()
+				if _, err := n.Lead(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				n.o.Executor.RunUntilQuiet()
+
+				purged := tc.run(t, n, clk)
+				metaCat := n.meta.catalogVersion()
+
+				// Advance 24h with zero post-DROP writes or DDL.
+				backgroundtest.RunFor(t, n.o.Executor, clk, 24*time.Hour)
+
+				for _, sh := range n.shards {
+					if sh.id == shardmap.MetaID {
+						continue
+					}
+					if got := sh.catalogVersion(); got < metaCat {
+						t.Errorf("shard %q catalogVersion = %d, want >= Meta %d after background sync", sh.id, got, metaCat)
+					}
+				}
+				for path, data := range readShardStreamFiles(t, mem, "data") {
+					if bytes.Contains(data, purged) {
+						t.Errorf("segment file %s still holds purged canary bytes after 24h with zero post-DROP writes", path)
+					}
+				}
+			})
+		})
+	}
 }

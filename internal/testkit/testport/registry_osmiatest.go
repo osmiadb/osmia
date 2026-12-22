@@ -133,6 +133,7 @@ var registry = []Entry{
 	{Name: StreamSegmentStarted, GoIdent: "StreamSegmentStarted", Kind: PortScene, Description: "The Stream Store starts a new segment of a stream, because the next event does not fit in the last segment"},
 	{Name: StreamSegmentCompacted, GoIdent: "StreamSegmentCompacted", Kind: PortScene, Description: "The Stream Store rewrites a segment of a stream without its deleted events, because fewer than half of its events are live"},
 	{Name: StreamSegmentErased, GoIdent: "StreamSegmentErased", Kind: PortScene, Description: "The Stream Store rewrites a segment of a stream without its range-deleted events after its erasure uptime deadline"},
+	{Name: StreamSegmentStamped, GoIdent: "StreamSegmentStamped", Kind: PortScene, Description: "A segment of the Stream Store receives its first range-delete erasure uptime stamp"},
 	{Name: StreamFullRejected, GoIdent: "StreamFullRejected", Kind: PortScene, Description: "The Adjudicator rejects an event of `EMIT` with `BUFFER_FULL`, because the Stream or the Queue on the shard has no room for it within `max_size`"},
 	{Name: StreamDropOldest, GoIdent: "StreamDropOldest", Kind: PortScene, Description: "The Adjudicator commits an entry that deletes the oldest events of a stream with `on_full = 'DROP_OLDEST'`, to make room for an event within `max_size` or `max_size_per_tenant`"},
 	{Name: StreamMaxAgeExpired, GoIdent: "StreamMaxAgeExpired", Kind: PortScene, Description: "The Adjudicator commits an entry that deletes the events of a stream that have been visible for `max_age` or longer"},

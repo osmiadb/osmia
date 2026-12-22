@@ -9,15 +9,22 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
+	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/storage/stream"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -224,13 +231,13 @@ func TestRecordDeltaResetAndLag(t *testing.T) {
 	}
 	nameMut := logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: []byte{1}}
 	schedMut := logentry.TablePut{Key: catalog.DescriptorKey(7), Value: schedRaw}
-	isSched, err := s.RecordDelta(3, []logentry.Mutation{nameMut})
-	if err != nil || isSched {
-		t.Fatalf("RecordDelta(3) = (%v, %v), want (false, nil)", isSched, err)
+	eff, err := s.RecordDelta(3, []logentry.Mutation{nameMut})
+	if err != nil || eff.Schedules || eff.Drops {
+		t.Fatalf("RecordDelta(3) = (%+v, %v), want zero effects", eff, err)
 	}
-	isSched, err = s.RecordDelta(5, []logentry.Mutation{schedMut})
-	if err != nil || !isSched || s.ScheduleVersion() != 5 {
-		t.Fatalf("RecordDelta(5) = (%v, %v) schedVer=%d, want (true, nil) 5", isSched, err, s.ScheduleVersion())
+	eff, err = s.RecordDelta(5, []logentry.Mutation{schedMut})
+	if err != nil || !eff.Schedules || eff.Drops || s.ScheduleVersion() != 5 || s.DropVersion() != 0 {
+		t.Fatalf("RecordDelta(5) = (%+v, %v) schedVer=%d dropVer=%d, want schedules=true 5 0", eff, err, s.ScheduleVersion(), s.DropVersion())
 	}
 	if _, ok := s.deltasFor(0, 5); !ok {
 		t.Fatal("deltasFor(0, 5) = false, want true")
@@ -238,13 +245,16 @@ func TestRecordDeltaResetAndLag(t *testing.T) {
 	if got := s.LagVersions(0, 5); got != 2 {
 		t.Fatalf("LagVersions(0, 5) = %d, want 2", got)
 	}
-	// Reset raises baseVersion and schedules.
+	// Reset raises baseVersion, schedules, and drops.
 	s.Reset(4)
 	if _, ok := s.deltasFor(0, 5); ok {
 		t.Fatal("deltasFor(0, 5) = true after Reset(4)")
 	}
 	if s.ScheduleVersion() != 5 {
 		t.Fatalf("ScheduleVersion after Reset(4) = %d, want 5", s.ScheduleVersion())
+	}
+	if s.DropVersion() != 4 {
+		t.Fatalf("DropVersion after Reset(4) = %d, want 4", s.DropVersion())
 	}
 }
 
@@ -377,10 +387,12 @@ func TestMetaAdjudicatorDDLGateSerializesCatalogCommits(t *testing.T) {
 
 type fakeLeader struct {
 	answers []commitrequest.Answer
+	reqs    []commitrequest.Request
 	commits int
 }
 
-func (f *fakeLeader) Commit(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+func (f *fakeLeader) Commit(_ context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	f.reqs = append(f.reqs, req)
 	i := f.commits
 	f.commits++
 	if i < len(f.answers) {
@@ -479,4 +491,232 @@ func TestCatalogDiffIncludesAllAuthKeyKinds(t *testing.T) {
 			t.Fatalf("unexpected key %x in diff", put.Key)
 		}
 	}
+}
+
+type failRemoveFS struct {
+	vfs.FS
+	fail atomic.Bool
+	err  error
+}
+
+func (f *failRemoveFS) Remove(name string) error {
+	if f.fail.Load() {
+		return f.err
+	}
+	return f.FS.Remove(name)
+}
+
+func openCatsyncMachine(t *testing.T, fsys vfs.FS, dir string) *statemachine.Machine {
+	t.Helper()
+	clk := clock.NewVirtual(clock.Real{})
+	ex := background.New(background.Options{Clock: clk, Stepped: true})
+	pool := kv.NewPool(kv.PoolOptions{})
+	m, err := statemachine.Open(fsys, dir, statemachine.Options{
+		Tables:      kv.Options{OnBroken: func(error) {}, Clock: clk, Pool: pool, Executor: ex},
+		Streams:     stream.Options{OnBroken: func(error) {}, Files: pool.Files(), SegmentSize: 1024},
+		Columnar:    columnar.Options{Cache: columnar.NewChunkCache(0), OnCorrupt: func(error) {}, OnFatalIO: func(error) {}, Files: pool.Files()},
+		CatalogOnly: false,
+	})
+	if err != nil {
+		_ = pool.Close()
+		_ = ex.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = m.Close()
+		_ = pool.Close()
+		_ = ex.Close()
+	})
+	return m
+}
+
+func TestRecordDeltaTracksDropVersion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		meta := openCatsyncMachine(t, vfs.NewMem(), "meta")
+		streamDesc, err := catalog.EncodeDescriptor(testStream(10))
+		if err != nil {
+			t.Fatal(err)
+		}
+		queueDesc, err := catalog.EncodeDescriptor(testQueue(11, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		consumerDesc, err := catalog.EncodeDescriptor(testConsumer(12, 10, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := logentry.EncodeEntry(logentry.Entry{
+			LSN: 1,
+			Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: catalog.DescriptorKey(10), Value: streamDesc},
+				logentry.TablePut{Key: catalog.DescriptorKey(11), Value: queueDesc},
+				logentry.TablePut{Key: catalog.DescriptorKey(12), Value: consumerDesc},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := meta.Apply(1, raw); err != nil {
+			t.Fatal(err)
+		}
+		s := New(Config{
+			BaseVersion: 0,
+			Meta: MetaShard{
+				View:               meta.Views().View,
+				WaitApplied:        nil,
+				WaitCatalogApplied: nil,
+				CatalogVersion:     meta.CatalogVersion,
+			},
+			DataShards:      nil,
+			WakeTransitions: func() {},
+			WakeRetirement:  func() {},
+			WakeOutboxRetry: func() {},
+			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+		})
+		for i, id := range []catalog.ObjectID{10, 11, 12} {
+			ver := logentry.LSN(2 + i)
+			eff, err := s.RecordDelta(ver, []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(id)}})
+			if err != nil {
+				t.Fatalf("RecordDelta(drop %d): %v", id, err)
+			}
+			if !eff.Drops || eff.Schedules || s.DropVersion() != ver {
+				t.Fatalf("RecordDelta(drop %d) = (%+v, dropVer=%d), want drops=true schedules=false %d", id, eff, s.DropVersion(), ver)
+			}
+		}
+	})
+}
+
+func TestApplyDiffRefreshPreservesDiffPendingAndPropagatesCloseErr(t *testing.T) {
+	t.Run("refresh_on_aborted_preserves_cursor_and_sets_needs_pass", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			m := openCatsyncMachine(t, vfs.NewMem(), "shard")
+			dpKey := streamkey.StreamDiffPendingKey(10)
+			raw, err := logentry.EncodeEntry(logentry.Entry{
+				LSN: 1,
+				Mutations: []logentry.Mutation{
+					logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{Cursor: 42})},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Apply(1, raw); err != nil {
+				t.Fatal(err)
+			}
+			fl := &fakeLeader{answers: []commitrequest.Answer{
+				{Kind: commitrequest.Aborted, LSN: 1},
+				{Kind: commitrequest.Committed, LSN: 2},
+			}}
+			s := New(Config{
+				BaseVersion: 0,
+				Meta: MetaShard{
+					View:               nil,
+					WaitApplied:        nil,
+					WaitCatalogApplied: nil,
+					CatalogVersion:     nil,
+				},
+				DataShards: []Shard{{
+					ID:                 "shard_1",
+					IsGlobal:           false,
+					CatalogVersion:     func() logentry.LSN { return 0 },
+					CommittedLSN:       func() logentry.LSN { return 1 },
+					Leading:            func() (shardcommit.Leader, error) { return fl, nil },
+					View:               m.Views().View,
+					WaitCatalogApplied: nil,
+					WaitAppliedLSN:     func(context.Context, logentry.LSN) error { return nil },
+				}},
+				WakeTransitions: func() {},
+				WakeRetirement:  func() {},
+				WakeOutboxRetry: func() {},
+				ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			})
+			err = s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, []logentry.Mutation{
+				logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
+			})
+			if err != nil {
+				t.Fatalf("applyDiff err = %v, want nil", err)
+			}
+			if len(fl.reqs) != 2 {
+				t.Fatalf("commits = %d, want 2", len(fl.reqs))
+			}
+			if fl.reqs[1].Snapshot != 1 {
+				t.Fatalf("retry Snapshot = %d, want 1", fl.reqs[1].Snapshot)
+			}
+			put, ok := fl.reqs[1].Mutations[0].(logentry.TablePut)
+			if !ok {
+				t.Fatalf("retry mutation type = %T, want TablePut", fl.reqs[1].Mutations[0])
+			}
+			dp, err := streamkey.DecodeDiffPending(put.Value)
+			if err != nil || dp != (streamkey.DiffPending{Cursor: 42, NeedsPass: true}) {
+				t.Fatalf("retry diff_pending = (%+v, %v), want {42, true}", dp, err)
+			}
+		})
+	})
+
+	t.Run("refresh_returns_view_close_error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			removeErr := errors.New("injected remove failure")
+			fsys := &failRemoveFS{FS: vfs.NewMem(), err: removeErr}
+			m := openCatsyncMachine(t, fsys, "shard")
+			// Emit and drop a stream so closing the pinned view triggers Reclaim removal.
+			ev, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Payload: logentry.NewEventBytes([]byte("x"))})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range []logentry.Entry{
+				{LSN: 1, Mutations: []logentry.Mutation{logentry.StreamAppend{Stream: 1, Position: 0, Events: [][]byte{ev}}}},
+				{LSN: 2, Mutations: []logentry.Mutation{logentry.StreamDelete{Stream: 1, Drop: true}}},
+			} {
+				raw, err := logentry.EncodeEntry(e)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := m.Apply(e.LSN, raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pinned, err := m.Views().View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Checkpoint(); err != nil {
+				t.Fatal(err)
+			}
+			fsys.fail.Store(true)
+			fl := &fakeLeader{answers: []commitrequest.Answer{
+				{Kind: commitrequest.Aborted, LSN: 2},
+			}}
+			dpKey := streamkey.StreamDiffPendingKey(10)
+			s := New(Config{
+				BaseVersion: 0,
+				Meta: MetaShard{
+					View:               nil,
+					WaitApplied:        nil,
+					WaitCatalogApplied: nil,
+					CatalogVersion:     nil,
+				},
+				DataShards: []Shard{{
+					ID:                 "shard_1",
+					IsGlobal:           false,
+					CatalogVersion:     func() logentry.LSN { return 0 },
+					CommittedLSN:       func() logentry.LSN { return 2 },
+					Leading:            func() (shardcommit.Leader, error) { return fl, nil },
+					View:               func() (*statemachine.View, error) { return pinned, nil },
+					WaitCatalogApplied: nil,
+					WaitAppliedLSN:     func(context.Context, logentry.LSN) error { return nil },
+				}},
+				WakeTransitions: func() {},
+				WakeRetirement:  func() {},
+				WakeOutboxRetry: func() {},
+				ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			})
+			err = s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, []logentry.Mutation{
+				logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
+			})
+			if !errors.Is(err, removeErr) {
+				t.Fatalf("applyDiff err = %v, want wrapped %v from View.Close", err, removeErr)
+			}
+		})
+	})
+>>>>>>> 6a91384a (Address R1 audit findings for stream .seg erasure and scattered retirement (#1638))
 }

@@ -119,9 +119,7 @@ func FuzzStreamSegment(f *testing.F) {
 			}
 			return
 		}
-		// Open allocates the Store and per-segment erasure-tracking metadata
-		// alongside decoded segment records, so allow a 16-byte linear factor.
-		fuzzcheck.AllocPerByte(t, totalBytes, 16, func() {
+		fuzzcheck.Alloc(t, totalBytes, func() {
 			if opened, err := stream.Open(fsys, "streams", roots, small); err == nil {
 				_ = opened.Close()
 			}

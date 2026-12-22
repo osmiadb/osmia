@@ -3,6 +3,7 @@
 package node
 
 import (
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -10,8 +11,11 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
@@ -112,4 +116,127 @@ func TestDropConsumerTriggersScatteredRetirementBothPaths(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRetireScatteredRealTruncateOCCConflictPreservesNeedsPass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		n := streamNode(t, clk, nil)
+		def := tenantStream()
+		sid := createStream(t, n, "big", *def)
+		def.ID = sid
+		a, b := sameShardTenants(t)
+		sh := shardOf(n, a)
+		limits := consumerupkeep.AdjudicatorLimits(def.Limits())
+		payloadA := logentry.NewEventBytes(eventPayload(t, def.Schema, a, []byte("a")))
+		payloadB := logentry.NewEventBytes(eventPayload(t, def.Schema, b, []byte("b")))
+
+		const scatteredWindow = 1 << 16
+		const batchSize = 2000
+		var seq uint64
+		emitOp := func(tenant string, payload logentry.EventBytes) commitrequest.StreamOp {
+			seq++
+			var eid [16]byte
+			eid[0] = 0x77
+			eid[8] = byte(seq >> 56)
+			eid[9] = byte(seq >> 48)
+			eid[10] = byte(seq >> 40)
+			eid[11] = byte(seq >> 32)
+			eid[12] = byte(seq >> 24)
+			eid[13] = byte(seq >> 16)
+			eid[14] = byte(seq >> 8)
+			eid[15] = byte(seq)
+			return commitrequest.StreamEmit{
+				Stream: logentry.StreamID(sid),
+				Limits: limits,
+				Event:  logentry.StreamEvent{EventID: eid, HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant, Payload: payload},
+			}
+		}
+
+		// Tenant b holds pos 0 (in window 0) and pos scatteredWindow+1 (in the
+		// final window); tenant a fills positions 1..scatteredWindow.
+		commitOn(t, sh, commitrequest.Request{
+			Snapshot:           sh.log.CommittedLSN(),
+			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+			StreamOps:          []commitrequest.StreamOp{emitOp(b, payloadB)},
+		})
+		for remaining := scatteredWindow; remaining > 0; {
+			k := min(remaining, batchSize)
+			ops := make([]commitrequest.StreamOp, k)
+			for i := range k {
+				ops[i] = emitOp(a, payloadA)
+			}
+			commitOn(t, sh, commitrequest.Request{
+				Snapshot:           sh.log.CommittedLSN(),
+				BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+				StreamOps:          ops,
+			})
+			remaining -= k
+		}
+		commitOn(t, sh, commitrequest.Request{
+			Snapshot:           sh.log.CommittedLSN(),
+			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+			StreamOps:          []commitrequest.StreamOp{emitOp(b, payloadB)},
+		})
+
+		dpKey := streamkey.StreamDiffPendingKey(sid)
+		var hooked atomic.Bool
+		streamupkeep.SetScatteredCommitHook(func(shardID ids.ShardID, req *commitrequest.Request) {
+			if shardID != sh.id {
+				return
+			}
+			isFinalDelete := false
+			for _, mut := range req.Mutations {
+				if del, ok := mut.(logentry.TableDelete); ok && string(del.Key) == string(dpKey) {
+					isFinalDelete = true
+					break
+				}
+			}
+			if !isFinalDelete || !hooked.CompareAndSwap(false, true) {
+				return
+			}
+			// Interleave a real TRUNCATE for tenant b between streamupkeep's
+			// View scan of the final window and shardcommit submission.
+			commitOn(t, sh, commitrequest.Request{
+				Snapshot:           sh.log.CommittedLSN(),
+				BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+				StreamOps: []commitrequest.StreamOp{
+					commitrequest.StreamTruncate{Stream: logentry.StreamID(sid), Tenant: keyspace.ForTenant(testTenantType, b)},
+				},
+			})
+		})
+		t.Cleanup(func() { streamupkeep.SetScatteredCommitHook(nil) })
+
+		// Trigger first TRUNCATE for tenant a and wake retirement; the final
+		// window aborts on OCC conflict with tenant b's TRUNCATE and retries.
+		commitOn(t, sh, commitrequest.Request{
+			Snapshot:           sh.log.CommittedLSN(),
+			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+			StreamOps: []commitrequest.StreamOp{
+				commitrequest.StreamTruncate{Stream: logentry.StreamID(sid), Tenant: keyspace.ForTenant(testTenantType, a)},
+			},
+		})
+		n.streamUpkeep.WakeRetirement()
+		n.o.Executor.RunUntilQuiet()
+		if !hooked.Load() {
+			t.Fatal("scattered commit hook did not fire on the final window delete")
+		}
+		if _, err := clk.Advance(2 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+
+		after := readStream(t, sh, sid)
+		if len(after.live) != 0 {
+			t.Fatalf("after real OCC TRUNCATE conflict + retry, live positions = %v, want empty", after.live)
+		}
+		v, err := sh.machine.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = v.Close() }()
+		if _, found, err := v.Get(dpKey); err != nil || found {
+			t.Fatalf("diff_pending after drain = (found=%t, err=%v), want absent", found, err)
+		}
+	})
 }

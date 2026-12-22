@@ -173,8 +173,9 @@ func (s *Store) remove(ready func(logentry.LSN) bool, uptimeNow time.Duration) (
 			return nil, sealed, false, err
 		}
 	}
+	s.stamps.enqueue(stamps)
 	s.mu.Unlock()
-	s.emitStamps(stamps)
+	s.drainStamps(stamps)
 	return jobs, sealed, removed, nil
 }
 
@@ -266,8 +267,8 @@ func (s *Store) evictStream(st *stream) error {
 // the moved directory, which Reclaim removes, or Cut removes or takes back.
 func (s *Store) compact(job compaction) (skipped bool, err error) {
 	if s.live != nil && s.live.Gate != nil {
-		s.live.Gate.mu.Lock()
-		defer s.live.Gate.mu.Unlock()
+		s.live.Gate.lock()
+		defer s.live.Gate.unlock()
 	}
 	if err := s.checkRewriteRoom(job); err != nil {
 		if errors.Is(err, errNoRoom) {
@@ -410,7 +411,8 @@ func (s *Store) install(job compaction, next *segFile, err error) error {
 		// Deletions during the compaction made the new file compactable.
 		seg.compactLSN = seg.lastDelete
 	}
+	s.stamps.enqueue(stamps)
 	s.mu.Unlock()
-	s.emitStamps(stamps)
+	s.drainStamps(stamps)
 	return nil
 }

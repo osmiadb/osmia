@@ -86,6 +86,9 @@ var nodeComponents = map[string]Component{
 		},
 		MayTestUse: []string{
 			"queryprocessor/types",
+			"storage/columnar",
+			"storage/kv",
+			"storage/stream",
 		},
 	},
 	"node/internal/checkpointer": {

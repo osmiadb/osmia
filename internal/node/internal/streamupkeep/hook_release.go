@@ -8,3 +8,5 @@ import (
 )
 
 func scatteredBeforeCommit(ids.ShardID) func(*commitrequest.Request) { return nil }
+
+func eraseAfterDirtySwap() {}

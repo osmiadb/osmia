@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"slices"
 	"sync"
 	"time"
@@ -29,19 +28,64 @@ const (
 	EraseRewriteAge = storagefixed.RewriteUrgentAge
 
 	sceneSegmentErased          = "stream_segment_erased"
+	sceneSegmentStamped         = "stream_segment_stamped"
 	defectStreamKeepsPurgedTail = "stream_keeps_purged_tail"
 )
 
 var errNoRoom = errors.New("insufficient free disk space to rewrite segment")
 
 // RewriteGate serializes segment rewrites across all Stream Stores on a node
-// so at most one .seg.tmp file exists at a time.
+// so at most one .seg.tmp file exists at a time. It uses a single-slot channel
+// so waiting is durably blocked inside testing/synctest bubbles.
 type RewriteGate struct {
-	mu sync.Mutex
+	ch chan struct{}
 }
 
 // NewRewriteGate returns a new RewriteGate.
-func NewRewriteGate() *RewriteGate { return &RewriteGate{} }
+func NewRewriteGate() *RewriteGate { return &RewriteGate{ch: make(chan struct{}, 1)} }
+
+func (g *RewriteGate) lock()   { g.ch <- struct{}{} }
+func (g *RewriteGate) unlock() { <-g.ch }
+
+// stampEmitter delivers SegStamp updates in the exact order they were enqueued
+// under Store.mu without holding Store.mu during callbacks.
+// Lock hierarchy: Store.mu -> qMu (never reverse); drainMu -> qMu (never reverse).
+type stampEmitter struct {
+	drainMu sync.Mutex
+	qMu     sync.Mutex
+	queue   []SegStamp
+	emit    func(logentry.StreamID, ids.StreamPos, opt.Val[time.Duration])
+}
+
+func (e *stampEmitter) enqueue(stamps []SegStamp) {
+	if e.emit == nil || len(stamps) == 0 {
+		return
+	}
+	e.qMu.Lock()
+	e.queue = append(e.queue, stamps...)
+	e.qMu.Unlock()
+}
+
+func (e *stampEmitter) drain() {
+	if e.emit == nil {
+		return
+	}
+	e.drainMu.Lock()
+	defer e.drainMu.Unlock()
+	for {
+		e.qMu.Lock()
+		if len(e.queue) == 0 {
+			e.qMu.Unlock()
+			return
+		}
+		batch := e.queue
+		e.queue = nil
+		e.qMu.Unlock()
+		for _, st := range batch {
+			e.emit(st.Stream, st.First, st.DeletedAt)
+		}
+	}
+}
 
 // TimelineMode configures whether a Store tracks range-delete erasure uptime
 // timestamps, rotates tail segments at TailRotateAge, and rewrites mixed
@@ -61,13 +105,11 @@ func (InspectMode) isTimelineMode() {}
 type LiveTimeline struct {
 	// Now returns the current cumulative process uptime.
 	Now func() time.Duration
-	// WakeAt converts a remaining uptime duration into a wake time on the node clock.
-	WakeAt func(remaining time.Duration) time.Time
 	// InitialDeleted holds durable per-segment deletion uptime timestamps loaded
 	// from the node's uptime tracker before Open.
 	InitialDeleted map[logentry.StreamID]map[ids.StreamPos]time.Duration
 	// OnSegmentDeleted records or clears (None) the deletion uptime timestamp
-	// for (stream, first). Invoked with no Store lock held.
+	// for (stream, first). Invoked in state-change order with no Store lock held.
 	OnSegmentDeleted func(stream logentry.StreamID, first ids.StreamPos, deletedAt opt.Val[time.Duration])
 	// Gate serializes segment rewrites across all shards on a node.
 	Gate *RewriteGate
@@ -146,13 +188,12 @@ func (seg *segment) eraseDue(now time.Duration) bool {
 	return ok && now >= del && now-del >= EraseRewriteAge
 }
 
-func (s *Store) emitStamps(stamps []SegStamp) {
-	if s.live == nil || s.live.OnSegmentDeleted == nil {
+func (s *Store) drainStamps(stamps []SegStamp) {
+	if s.stamps.emit == nil || len(stamps) == 0 {
 		return
 	}
-	for _, st := range stamps {
-		s.live.OnSegmentDeleted(st.Stream, st.First, st.DeletedAt)
-	}
+	stampBeforeDrain(stamps)
+	s.stamps.drain()
 }
 
 func (s *Store) initErasureLocked() []SegStamp {
@@ -303,19 +344,6 @@ func (s *Store) DeletedStamps() []SegStamp {
 		}
 	}
 	return out
-}
-
-// NextEraseWait returns the remaining uptime duration until the earliest
-// segment hits TailRotateAge (for an unsealed tail) or EraseRewriteAge (for a
-// sealed or non-tail mixed segment), or None when no segment carries a stamp.
-func (s *Store) NextEraseWait() opt.Val[time.Duration] {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.live == nil || s.closed || s.gate.Err() != nil {
-		return opt.None[time.Duration]()
-	}
-	wait, _ := s.eraseScheduleLocked(math.MaxUint64, s.live.Now())
-	return wait
 }
 
 func (s *Store) eraseScheduleLocked(durableLSN logentry.LSN, now time.Duration) (opt.Val[time.Duration], bool) {

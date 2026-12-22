@@ -67,7 +67,6 @@ func streamTimelineFor(o Options, up *uptime.Tracker, gate *stream.RewriteGate, 
 	}
 	return stream.LiveTimeline{
 		Now:            up.Now,
-		WakeAt:         up.WakeAt,
 		InitialDeleted: init,
 		Gate:           gate,
 		FreeSpace:      shardFreeSpace(o, shardID),
@@ -299,6 +298,14 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 				return nil
 			}
 			return n.syncer.SyncShardsTo(ctx, target, n.global.id)
+		},
+		SyncDrops: func(ctx context.Context, shardID ids.ShardID) error {
+			target := n.syncer.DropVersion()
+			sh := n.byID[shardID]
+			if sh == nil || sh.catalogVersion() >= target {
+				return nil
+			}
+			return n.syncer.SyncShardsTo(ctx, target, shardID)
 		},
 		Checkpoint:   func() error { return n.checkpointer.Checkpoint() },
 		UptimeWake:   n.uptime.WakeAt,

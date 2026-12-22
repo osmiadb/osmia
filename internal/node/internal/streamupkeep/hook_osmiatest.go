@@ -28,3 +28,21 @@ func scatteredBeforeCommit(shardID ids.ShardID) func(*commitrequest.Request) {
 		}
 	}
 }
+
+var eraseAfterDirtySwapHook atomic.Pointer[func()]
+
+// SetEraseAfterDirtySwapHook installs a test-only hook invoked after eraseStep
+// clears eraseDirty and before it returns a wait/idle Next. Passing nil clears it.
+func SetEraseAfterDirtySwapHook(fn func()) {
+	if fn == nil {
+		eraseAfterDirtySwapHook.Store(nil)
+		return
+	}
+	eraseAfterDirtySwapHook.Store(&fn)
+}
+
+func eraseAfterDirtySwap() {
+	if fn := eraseAfterDirtySwapHook.Load(); fn != nil {
+		(*fn)()
+	}
+}

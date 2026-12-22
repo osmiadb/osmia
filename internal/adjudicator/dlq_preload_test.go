@@ -1,6 +1,7 @@
 package adjudicator
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"testing"
@@ -89,16 +90,17 @@ func insertTenantsMany(e *consumerEnv, t *testing.T, c Consumer, prefix string, 
 func TestConsumerExpireToDLQDecidesInConstantRounds(t *testing.T) {
 	const maxDecisions = 6
 	for _, tc := range []struct {
-		name        string
-		maxDeliver  uint64
-		keyed       bool
-		queue       bool
-		outOfStream bool
-		peer        bool
-		tenantCap   bool
-		shardCap    bool
-		capFromZero bool
-		sizes       []int
+		name         string
+		maxDeliver   uint64
+		keyed        bool
+		queue        bool
+		outOfStream  bool
+		peer         bool
+		tenantCap    bool
+		shardCap     bool
+		capFromZero  bool
+		maxDecisions int
+		sizes        []int
 	}{
 		{name: "dlq", maxDeliver: 1, sizes: []int{100, 250}},
 		{name: "dlq+ordering-key", maxDeliver: 1, keyed: true, sizes: []int{50, 150}},
@@ -107,7 +109,7 @@ func TestConsumerExpireToDLQDecidesInConstantRounds(t *testing.T) {
 		{name: "queue-dlq", maxDeliver: 1, queue: true, sizes: []int{100, 250}},
 		{name: "out-of-stream", maxDeliver: 1, outOfStream: true, sizes: []int{50, 150}},
 		{name: "out-of-stream+ordering-key", maxDeliver: 1, keyed: true, outOfStream: true, sizes: []int{50, 150}},
-		{name: "out-of-stream+peer-evict", maxDeliver: 1, outOfStream: true, peer: true, capFromZero: true, sizes: []int{50, 150}},
+		{name: "out-of-stream+peer-evict", maxDeliver: 1, outOfStream: true, peer: true, capFromZero: true, maxDecisions: 4, sizes: []int{50, 150}},
 		{name: "dlq+tenant-cap", maxDeliver: 1, tenantCap: true, sizes: []int{100, 250}},
 		{name: "dlq+shard-cap", maxDeliver: 1, shardCap: true, sizes: []int{100, 250}},
 		{name: "dlq+tenant-cap-from-empty", maxDeliver: 1, capFromZero: true, sizes: []int{100, 250}},
@@ -173,8 +175,9 @@ func TestConsumerExpireToDLQDecidesInConstantRounds(t *testing.T) {
 				e.dropStreamCache()
 				ans, decisions := countDecisions(e, t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
 				t.Logf("%s n=%d decisions=%d more=%v dlq=%d dropped=%d", tc.name, n, decisions, ans.More, e.readConsumer(t, c).meta.ShardDLQCount, e.readConsumer(t, c).meta.DLQDroppedCount)
-				if decisions > maxDecisions {
-					t.Errorf("%s n=%d took %d decisions, want <= %d", tc.name, n, decisions, maxDecisions)
+				limit := cmp.Or(tc.maxDecisions, maxDecisions)
+				if decisions > limit {
+					t.Errorf("%s n=%d took %d decisions, want <= %d", tc.name, n, decisions, limit)
 				}
 				if tc.peer {
 					if got := e.readConsumer(t, c).meta.DLQDroppedCount; got != uint64(n) {
@@ -712,6 +715,69 @@ func TestDLQRedriveDecidesInConstantRounds(t *testing.T) {
 	}
 }
 
+// TestDLQRedrivenExpireAtShardCapDecidesInConstantRounds checks that expiring
+// redriven deliveries (in-stream or out-of-stream) of a non-Queue Consumer at
+// dead_letter_max_size does not trigger eviction prefetches or drop entries.
+func TestDLQRedrivenExpireAtShardCapDecidesInConstantRounds(t *testing.T) {
+	const (
+		maxDecisions = 4
+		oldEntries   = maxConsumerChanges + 200
+		moves        = 50
+	)
+	payloadSize := int(30 * smallSize)
+	for _, outOfStream := range []bool{false, true} {
+		name := "in-stream-redriven"
+		if outOfStream {
+			name = "out-of-stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			c := testConsumer(10, 1)
+			c.MaxInflight = moves
+			c.MaxInflightPerTenant = moves
+			c.MaxDeliver = 1
+			c.AckWaitMicros = ids.DurationMicros((10 * time.Second).Microseconds())
+			e := newConsumerEnv(newTestSet().add(c))
+			var next uint32
+			insertTenantsMany(e, t, c, "s", 1, oldEntries, 1, &next)
+			var ops []commitrequest.StreamOp
+			for range moves {
+				ops = append(ops, e.emit(c.Stream, "a", payloadSize, commitrequest.StreamLimits{}))
+			}
+			e.mustCommit(t, ops...)
+			ds := deliverAll(e, t, c, moves)
+			e.settleAll(t, c, commitrequest.SettleTerm, ds...)
+			e.mustCommit(t, e.redriveOf(t, c, ds...))
+			if outOfStream {
+				e.clk.add(time.Hour)
+				e.mustCommit(t, commitrequest.StreamExpire{Stream: c.Stream, MaxAgeMicros: ids.DurationMicros(time.Minute.Microseconds())})
+			}
+			deliverAll(e, t, c, moves)
+			meta := e.readConsumer(t, c).meta
+			if outOfStream {
+				if meta.ShardOutOfStreamBytes == 0 {
+					t.Fatalf("ShardOutOfStreamBytes = 0, want > 0")
+				}
+			} else if meta.ShardInStreamRedrivenBytes == 0 {
+				t.Fatalf("ShardInStreamRedrivenBytes = 0, want > 0")
+			}
+			c.DeadLetterMaxSize = opt.Some(meta.HeldBytes())
+			e.alter(t, c)
+			e.clk.add(20 * time.Second)
+			e.dropStreamCache()
+			ans, decisions := countDecisions(e, t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
+			st := e.readConsumer(t, c)
+			t.Logf("%s decisions=%d more=%v dlq=%d dropped=%d", name, decisions, ans.More, st.meta.ShardDLQCount, st.meta.DLQDroppedCount)
+			if decisions > maxDecisions {
+				t.Errorf("%s took %d decisions, want <= %d", name, decisions, maxDecisions)
+			}
+			if st.meta.DLQDroppedCount != 0 || st.meta.ShardDLQCount != oldEntries+moves {
+				t.Errorf("%s dropped=%d dlq=%d, want dropped=0 dlq=%d", name, st.meta.DLQDroppedCount, st.meta.ShardDLQCount, oldEntries+moves)
+			}
+			e.checkConsumer(t, c)
+		})
+	}
+}
+
 // TestPrefetchHoldsCorruptDLQKeyReturnsFault checks that prefetchHolds surfaces
 // a corrupt DLQ key as a fault instead of skipping it silently.
 func TestPrefetchHoldsCorruptDLQKeyReturnsFault(t *testing.T) {
@@ -719,12 +785,17 @@ func TestPrefetchHoldsCorruptDLQKeyReturnsFault(t *testing.T) {
 	rt := &runCTenant{tenant: keyspace.ForTenant(testTenantType, "a")}
 	rt.stats.DLQCount = 1
 	rt.stats.OldestDLQAt = 1
-	val := consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{})
+	badKey := []byte{0x01}
+	_, _, _, _, wantErr := consumerkey.DecodeConsumerDLQKey(badKey)
+	if wantErr == nil {
+		t.Fatal("DecodeConsumerDLQKey accepted corrupt key")
+	}
+	val := consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{Reason: consumerkey.DeadLetterTerm})
 	var core consumerDecider
 	core.set = newTestSet()
 	d := &consumerDLQ{core: &core, holds: nil}
-	_, ab, ok := d.prefetchHolds(c, rt, []commitrequest.KeyValue{{Key: []byte{0x01}, Value: val}}, true).Unwrap()
-	if ok || !ab.IsFault() {
-		t.Fatalf("prefetchHolds on corrupt DLQ key = (ok=%v, fault=%v, err=%v), want fault", ok, ab.IsFault(), ab.Err())
+	_, ab, ok := d.prefetchHolds(c, rt, []commitrequest.KeyValue{{Key: badKey, Value: val}}, true).Unwrap()
+	if ok || !ab.IsFault() || ab.Err() == nil || ab.Err().Error() != wantErr.Error() {
+		t.Fatalf("prefetchHolds on corrupt DLQ key = (ok=%v, fault=%v, err=%v), want fault %q", ok, ab.IsFault(), ab.Err(), wantErr)
 	}
 }

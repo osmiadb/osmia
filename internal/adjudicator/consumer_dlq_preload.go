@@ -20,9 +20,10 @@ import (
 
 // dlqMove describes one active delivery about to move to the DLQ via toDLQ.
 type dlqMove struct {
-	t    *runCTenant
-	band consumerkey.ConsumerBand
-	ev   consumerkey.ConsumerEvent
+	t           *runCTenant
+	band        consumerkey.ConsumerBand
+	ev          consumerkey.ConsumerEvent
+	fromRedrive bool
 }
 
 // dlqEvictTarget describes a tenant whose DLQ must drop at least excess bytes
@@ -181,6 +182,12 @@ func (d *consumerDLQ) prefetchMoves(c *runConsumer, moves []dlqMove) kvstage.Ste
 				return ab.Into[struct{}]()
 			}
 		}
+		// Moves from BandOutOfStream or non-Queue FromRedrive are already
+		// counted in HeldBytes, so moving them to the DLQ adds 0 net bytes.
+		var netAdded uint64
+		if m.band == consumerkey.BandInStream && (c.def.IsQueue || !m.fromRedrive) {
+			netAdded = uint64(m.ev.Size)
+		}
 		if byPart != nil {
 			part := string(m.t.part)
 			info := byPart[part]
@@ -189,7 +196,7 @@ func (d *consumerDLQ) prefetchMoves(c *runConsumer, moves []dlqMove) kvstage.Ste
 				byPart[part] = info
 			}
 			info.moves = append(info.moves, m)
-			info.added = satAdd(info.added, uint64(m.ev.Size))
+			info.added = satAdd(info.added, netAdded)
 			if m.band == consumerkey.BandOutOfStream {
 				info.outNeed++
 			} else {
@@ -197,7 +204,7 @@ func (d *consumerDLQ) prefetchMoves(c *runConsumer, moves []dlqMove) kvstage.Ste
 			}
 		}
 		if checkCaps && hasShardCap {
-			totalAdded = satAdd(totalAdded, uint64(m.ev.Size))
+			totalAdded = satAdd(totalAdded, netAdded)
 		}
 	}
 	var sortedParts []string

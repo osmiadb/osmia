@@ -270,7 +270,7 @@ func (s *consumerSettler) expireDeliveries(c *runConsumer, limit int) kvstage.St
 		var moves []dlqMove
 		for i, x := range expired {
 			if items[i].f.DeliverCount >= c.def.MaxDeliver {
-				moves = append(moves, dlqMove{t: items[i].t, band: x.band, ev: items[i].f.Event})
+				moves = append(moves, dlqMove{t: items[i].t, band: x.band, ev: items[i].f.Event, fromRedrive: items[i].f.FromRedrive})
 			}
 		}
 		if _, ab, ok := s.dlq.prefetchMoves(c, moves).Unwrap(); !ok {

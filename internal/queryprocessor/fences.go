@@ -54,13 +54,19 @@ import (
 //     after its begin ends it. A write transaction that the fence of its
 //     begin refuses runs only when its first statement takes the fence
 //     over (FENCE TENANT REPLACE or FORCE, or UNFENCE TENANT FORCE without
-//     a token): it reads the record of its key after that statement, and a
-//     valid record then fails it with IDEMPOTENCY_KEY_REUSED. A write
-//     transaction with a token of a tenant that is not fenced runs only
-//     when its first statement is FENCE TENANT: it reads the record of its
-//     key at its begin only when a request with the same token wrote the
-//     valid record, which then replays, and after that statement
-//     otherwise.
+//     a token). A write transaction with a token of a tenant that is not
+//     fenced runs only when its first statement is FENCE TENANT: it reads
+//     the record of its key at its begin only when a request with the same
+//     token wrote the valid record, which then replays. For statically
+//     known first-statement fence forms (FENCE TENANT [FORCE] with a token
+//     and a non-JWT principal, and UNFENCE TENANT [FORCE]), the session
+//     verifies fence, then recorded key, then DISK_FULL idempotency TTL
+//     before statement execution. For deferred forms (FENCE TENANT
+//     REPLACE, FENCE TENANT [FORCE] without a token, or FENCE TENANT
+//     [FORCE] with a JWT principal), the session runs that sequence in
+//     StepHooks.After, after statement execution evaluates the transition.
+//     A valid recorded key found after take-over fails the transaction
+//     with IDEMPOTENCY_KEY_REUSED.
 //
 // The commit request of a transaction of a tenant has the token and what
 // the statements do to the fence, and the Adjudicator decides them again

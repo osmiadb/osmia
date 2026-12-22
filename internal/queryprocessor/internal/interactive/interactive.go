@@ -19,6 +19,14 @@
 //   - Deps.CatchUpShard carries the shard ID needing pre-commit catalog
 //     catch-up as opt.Val[ids.ShardID], or None when no pre-commit catch-up
 //     is required.
+//   - On the first statement of a session with an idempotency key, fence
+//     verification runs before recorded-key validation after take-over, which
+//     runs before the DISK_FULL idempotency TTL check (fence -> recorded key ->
+//     TTL). StepHooks.AdmitDiskFull runs this sequence before statement
+//     execution for FenceKnown transitions (and runs recorded key -> TTL after
+//     StepHooks.Before for FenceAlreadyChecked). For FenceDeferred transitions,
+//     StepHooks.After runs fence (when the statement changes the fence) ->
+//     recorded key -> TTL after statement execution evaluates the transition.
 package interactive
 
 import (

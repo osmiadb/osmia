@@ -746,6 +746,34 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 	wantDiskFullReason(t, "interactive UNFENCE TENANT FORCE wrong token recorded key returns TENANT_FENCED",
 		runTakeover(tok2, "fenced-takeover-recorded-key", otherHash, step("UNFENCE TENANT FORCE")),
 		reasons.TenantFenced)
+	// Deferred FENCE TENANT REPLACE with matching fence ID and fresh key must
+	// fail inside Execute itself (checked via After before Rollback, so
+	// AdmitInteractiveCommit cannot mask a missing After TTL check).
+	var replaceExecErr error
+	var replaceExecRan bool
+	txErr := p.Transaction(t.Context(), Begin{
+		Tenant: tnA,
+		Fence:  tok2,
+		Key: &InteractiveKey{
+			Key:      "fenced-replace-fresh-key",
+			Hash:     otherHash,
+			TTL:      2 * time.Hour,
+			Response: func() ([]byte, error) { return []byte("ok"), nil },
+			Replay:   func([]byte, logentry.LSN) error { t.Fatal("interactive takeover must not replay"); return nil },
+		},
+		Cap: internalcap.MintLoopbackDataTx(),
+	}, func(tx *Interactive) (End, error) {
+		replaceExecRan = true
+		_, replaceExecErr = tx.Execute(step("FENCE TENANT REPLACE $p1", matchingFenceID))
+		return Rollback, replaceExecErr
+	})
+	if !replaceExecRan {
+		t.Fatal("interactive FENCE TENANT REPLACE fresh key body did not run")
+	}
+	wantDiskFullReason(t, "interactive FENCE TENANT REPLACE matching id fresh key Execute",
+		replaceExecErr, reasons.DiskFull)
+	wantDiskFullReason(t, "interactive FENCE TENANT REPLACE matching id fresh key tx",
+		txErr, reasons.DiskFull)
 }
 
 func TestSetPausedDirectionIndependentOfDiskFullClass(t *testing.T) {

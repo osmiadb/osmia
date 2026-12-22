@@ -141,7 +141,7 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 	if !changes {
 		before = hooks.Before
 	}
-	fenceCheck := interactiveFenceCheck(tx, absStmtNum, hooks.Cap, parsed.Statement)
+	fenceCheck := interactiveFenceCheck(tx, absStmtNum, hooks.Cap, parsed)
 	postLookup := func(class bind.DiskFullClass) error {
 		return hooks.AdmitDiskFull(fenceCheck, func(sum *diskfull.TxSummary) error {
 			return diskfull.AdmitStep(diskfull.IsFull(p.diskFull), false, sum, class, parsed.Statement)
@@ -161,7 +161,8 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 	return res, nil
 }
 
-func interactiveFenceCheck(tx *txn.Tx, absStmtNum int, dc auth.DataTxCap, stmt syntax.Statement) interactive.FenceCheck {
+func interactiveFenceCheck(tx *txn.Tx, absStmtNum int, dc auth.DataTxCap, parsed *syntax.Parsed) interactive.FenceCheck {
+	stmt := parsed.Statement
 	if !fenceStatement(stmt) {
 		return interactive.FenceAlreadyChecked()
 	}
@@ -186,11 +187,7 @@ func interactiveFenceCheck(tx *txn.Tx, absStmtNum int, dc auth.DataTxCap, stmt s
 		}
 		return interactive.FenceKnown(commitrequest.FenceTransition{Fence: step})
 	case *syntax.UnfenceTenant:
-		step := commitrequest.UnfencePlain
-		if st.Force {
-			step = commitrequest.UnfenceForce
-		}
-		return interactive.FenceKnown(commitrequest.FenceTransition{Unfence: step, UnfenceAlone: true})
+		return interactive.FenceKnown(batchUnfence([]*syntax.Parsed{parsed}))
 	default:
 		return interactive.FenceDeferred()
 	}

@@ -137,8 +137,11 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 	if !changes {
 		before = hooks.Before
 	}
-	authCheck := authorizeInteractiveCheck(p, tx, hooks.Cap, parsed.Statement.Kind())
-	res, err := execute(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, authCheck, before)
+	sa, err := p.auth.interactiveAuth(tx.Account().Request().Context(), tx, hooks.Cap, parsed.Statement.Kind())
+	if err != nil {
+		return exec.Result{}, err
+	}
+	res, err := execute(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, sa, before)
 	if err == nil {
 		err = hooks.After(changes)
 	}

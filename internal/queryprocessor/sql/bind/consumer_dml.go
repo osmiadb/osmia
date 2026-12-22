@@ -60,7 +60,13 @@ func (b eventBinder) bindSettle(s *syntax.Settle) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	b.s.out.recordEventPriv(authz.PrivConsume, target.Kind, target.Schema, target.Object)
+	ek, err := eventKindOf(target.Kind)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.s.out.recordEventPriv(authz.PrivConsume, ek, target.Schema, target.Object); err != nil {
+		return nil, err
+	}
 	out := &Settle{Action: s.Action, Target: target}
 	parts := []struct {
 		name dberr.Msg
@@ -187,7 +193,13 @@ func (b eventBinder) bindRedrive(s *syntax.Redrive) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	b.s.out.recordEventPriv(authz.PrivRedrive, m.Source.Kind, m.Source.Schema, m.Source.Object)
+	ek, err := eventKindOf(m.Source.Kind)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.s.out.recordEventPriv(authz.PrivRedrive, ek, m.Source.Schema, m.Source.Object); err != nil {
+		return nil, err
+	}
 	ret, err := dmlBinder(b).returningIn(s.Returning, sc)
 	if err != nil {
 		return nil, err
@@ -202,7 +214,13 @@ func (b eventBinder) bindDeleteDeadLetters(s *syntax.Delete) (Statement, error) 
 	if err != nil {
 		return nil, err
 	}
-	b.s.out.recordEventPriv(authz.PrivDelete, m.Source.Kind, m.Source.Schema, m.Source.Object)
+	ek, err := eventKindOf(m.Source.Kind)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.s.out.recordEventPriv(authz.PrivDelete, ek, m.Source.Schema, m.Source.Object); err != nil {
+		return nil, err
+	}
 	ret, err := dmlBinder(b).returningIn(s.Returning, sc)
 	if err != nil {
 		return nil, err
@@ -357,7 +375,13 @@ func (b eventBinder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) 
 	if src.Kind == catalog.KindSchedule {
 		return nil, typerule.At(catalog.NotFound(catalog.ObjectConsumer, src.NameIdent), s.DeadLetters.Pos())
 	}
-	b.s.out.recordEventPriv(authz.PrivInsert, src.Kind, src.Schema, src.Object)
+	ek, err := eventKindOf(src.Kind)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.s.out.recordEventPriv(authz.PrivInsert, ek, src.Schema, src.Object); err != nil {
+		return nil, err
+	}
 	t := deadLetterRow(src)
 	checks, err := dmlBinder(b).rowChecks(t)
 	if err != nil {
@@ -478,7 +502,9 @@ func (b eventBinder) bindSeek(s *syntax.SeekConsumer) (Statement, error) {
 		return nil, fmt.Errorf("the consumer %d names the stream %d, which has no definition of a stream", def.ID, def.Stream)
 	}
 	out := &SeekConsumer{Consumer: def, Schema: schema, Object: s.Consumer.Name.Name, NameIdent: dberr.Qualified(nameIdent("schema", schema), dberr.IdentOf(s.Consumer.Name)), To: s.To}
-	b.s.out.recordEventPriv(authz.PrivSeek, catalog.KindConsumer, schema, s.Consumer.Name.Name)
+	if err := b.s.out.recordEventPriv(authz.PrivSeek, eventConsumer, schema, s.Consumer.Name.Name); err != nil {
+		return nil, err
+	}
 	if s.Value == nil {
 		return out, nil
 	}

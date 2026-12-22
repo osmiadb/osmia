@@ -358,7 +358,9 @@ func (b eventBinder) streamSource(name *syntax.TableName, sc *scope) (Source, er
 	if err != nil {
 		return nil, err
 	}
-	b.s.out.recordEventRead(s.Kind, s.Schema, s.Object, s.Events, s.Every)
+	if err := b.s.out.recordEventRead(s.Kind, s.Schema, s.Object, s.Events, s.Every, b.s.ec.crossPriv()); err != nil {
+		return nil, err
+	}
 	r := eventRelation(s, catalog.EventSystemColumns(), true, name.Alias)
 	r.at = name.Pos()
 	if err := sc.add(r, name.Pos()); err != nil {
@@ -402,8 +404,12 @@ func bareEvents(name *syntax.TableName, kind catalog.ObjectKind, c catalog.Reade
 // not used. With IF NOT EXISTS, a name that an object already has binds to
 // Nothing, and the statement does not check its definition.
 func (b ddlBinder) bindCreateStream(s *syntax.CreateStream) (Statement, error) {
-	b.s.out.recordSchemaPriv(authz.PrivCreate, schemaNameOf(s.Name))
-	b.recordLinkSchemas(s.Links)
+	if err := b.s.out.recordSchemaPriv(authz.PrivCreate, schemaNameOf(s.Name)); err != nil {
+		return nil, err
+	}
+	if err := b.recordLinkSchemas(s.Links); err != nil {
+		return nil, err
+	}
 	n, err := b.newObject(s.Name, s.IfNotExists, objStream)
 	if err != nil || n == nil {
 		return nothingOr(n, err)
@@ -513,7 +519,9 @@ func setStream(def *catalog.Stream, values map[string]ddlsettings.Value) error {
 // Stream, through Reads, so the transaction reads the definition that it
 // changes. With IF EXISTS, a Stream that does not exist binds to Nothing.
 func (b ddlBinder) bindDropStream(s *syntax.DropStream) (Statement, error) {
-	b.s.out.recordSchemaPriv(authz.PrivDrop, schemaNameOf(s.Name))
+	if err := b.s.out.recordSchemaPriv(authz.PrivDrop, schemaNameOf(s.Name)); err != nil {
+		return nil, err
+	}
 	def, nsName, err := stream(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
@@ -526,7 +534,9 @@ func (b ddlBinder) bindDropStream(s *syntax.DropStream) (Statement, error) {
 		return nil, err
 	}
 	if s.Cascade {
-		b.recordStreamConsumerDrops(def)
+		if err := b.recordStreamConsumerDrops(def); err != nil {
+			return nil, err
+		}
 	}
 	return &DropStream{Kind: catalog.KindStream, Namespace: ns, Name: s.Name.Name.Name, Full: nsName + "." + s.Name.Name.Name, ID: def.ID, Cascade: s.Cascade}, nil
 }
@@ -540,7 +550,13 @@ func (b ddlBinder) bindTruncateStream(s *syntax.TruncateStream) (Statement, erro
 	if err != nil {
 		return nil, err
 	}
-	b.s.out.recordEventPriv(authz.PrivTruncate, st.Kind, st.Schema, st.Object)
+	ek, err := eventKindOf(st.Kind)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.s.out.recordEventPriv(authz.PrivTruncate, ek, st.Schema, st.Object); err != nil {
+		return nil, err
+	}
 	return &TruncateStream{Stream: st}, nil
 }
 
@@ -591,7 +607,13 @@ func (b eventBinder) bindEmit(s *syntax.Emit) (Statement, error) {
 	if s.Async {
 		priv = authz.PrivEmitAsync
 	}
-	b.s.out.recordEventPriv(priv, st.Kind, st.Schema, st.Object)
+	ek, err := eventKindOf(st.Kind)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.s.out.recordEventPriv(priv, ek, st.Schema, st.Object); err != nil {
+		return nil, err
+	}
 	out := &Emit{Stream: st, HasOrderingKey: s.OrderingKey != nil, HasHeaders: s.Headers != nil, OnRowErrorSkip: s.OnRowErrorSkip, Async: s.Async}
 	t := eventRow(st)
 	if out.Checks, err = dmlBinder(b).rowChecks(t); err != nil {
@@ -850,7 +872,13 @@ func (b eventBinder) bindCancel(s *syntax.Cancel) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	b.s.out.recordEventPriv(authz.PrivEmit, target.Kind, target.Schema, target.Object)
+	ek, err := eventKindOf(target.Kind)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.s.out.recordEventPriv(authz.PrivEmit, ek, target.Schema, target.Object); err != nil {
+		return nil, err
+	}
 	what, expr := dberr.Sprintf("RECEIPT"), s.Receipt
 	if expr == nil {
 		what, expr = dberr.Sprintf("NAMED"), s.Name

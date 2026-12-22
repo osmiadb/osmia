@@ -34,7 +34,7 @@ func (b stmtBinder) checkTableAccess(t *catalog.Table, full string) (across bool
 		return false, nil
 	}
 	if b.s.ec.cross {
-		if !t.HasTenant() && !t.Shared {
+		if !t.HasTenant() && !t.Shared && !b.s.ec.job {
 			return false, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a CROSS TENANT query cannot read the GLOBAL table %s; read it with a query without CROSS TENANT", fullID))
 		}
 		return t.HasTenant(), nil

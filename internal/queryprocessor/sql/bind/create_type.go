@@ -25,7 +25,9 @@ import (
 // a tenant type. The executor checks the limit of the number of the tenant
 // types, after IF NOT EXISTS finds no type.
 func (b ddlBinder) bindCreateType(s *syntax.CreateType) (Statement, error) {
-	b.s.out.recordSchemaPriv(authz.PrivCreate, schemaNameOf(s.Name))
+	if err := b.s.out.recordSchemaPriv(authz.PrivCreate, schemaNameOf(s.Name)); err != nil {
+		return nil, err
+	}
 	ns, nsName, err := namespace(s.Name.Schema, b.s.cfg.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -78,7 +80,9 @@ func (b ddlBinder) bindCreateType(s *syntax.CreateType) (Statement, error) {
 // conflicts with a concurrent table creation or alteration using the type.
 // With IF EXISTS, a missing namespace or type binds to Nothing.
 func (b ddlBinder) bindDropType(s *syntax.DropType) (Statement, error) {
-	b.s.out.recordSchemaPriv(authz.PrivDrop, schemaNameOf(s.Name))
+	if err := b.s.out.recordSchemaPriv(authz.PrivDrop, schemaNameOf(s.Name)); err != nil {
+		return nil, err
+	}
 	nt, ns, nsName, err := nominalTypeDesc(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {

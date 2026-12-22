@@ -52,7 +52,9 @@ func (b eventBinder) bindTriggerSchedule(s *syntax.TriggerSchedule) (Statement, 
 	if err != nil {
 		return nil, err
 	}
-	b.s.out.recordEventPriv(authz.PrivTrigger, catalog.KindSchedule, sc.Schema, sc.Object)
+	if err := b.s.out.recordEventPriv(authz.PrivTrigger, eventSchedule, sc.Schema, sc.Object); err != nil {
+		return nil, err
+	}
 	out := &TriggerSchedule{Schedule: sc}
 	if s.Time != nil {
 		x, err := exprBinder(b).compileAs(s.Time, &scope{}, typerule.Expect{T: types.Of(types.Timestamp)})

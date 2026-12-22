@@ -1,13 +1,14 @@
 package bind
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -20,6 +21,8 @@ type privCatalog struct {
 	namespaces map[string]catalog.ObjectID
 	names      map[catalog.ObjectID]map[string]catalog.NameTarget
 	descs      map[catalog.ObjectID]catalog.Descriptor
+	scanErr    error
+	descErr    map[catalog.ObjectID]error
 }
 
 func newPrivCatalog(t *testing.T) (*privCatalog, tenant.Key) {
@@ -49,7 +52,6 @@ func newPrivCatalog(t *testing.T) (*privCatalog, tenant.Key) {
 		}
 		return vn
 	}
-	pub := mustName("schema", catalog.PublicName)
 	oth := mustName("schema", "other")
 
 	// Tenant type tk_string (ID = typestest.TenantTypeID).
@@ -61,13 +63,22 @@ func newPrivCatalog(t *testing.T) (*privCatalog, tenant.Key) {
 	}
 	tkType := types.NominalOf(types.NominalTarget{ID: tt.ID, Schema: catalog.PublicName, Name: "tk_string", IsTenant: true}, types.Of(types.String))
 
-	// other.parent: id PK, code UNIQUE, label STRING.
+	// other.grand: id PK, label STRING (target of parent.g for 2-hop / nested projection tests).
+	grand := catalog.NewTable(19)
+	gid, _ := grand.AddColumn("id", types.Of(types.Int64))
+	_, _ = grand.AddColumn("label", types.Of(types.String))
+	_ = grand.SetPrimaryKey("_pkey", []catalog.ColumnID{gid})
+	pc.add(2, "grand", grand)
+
+	// other.parent: id PK, code UNIQUE, label STRING, gid -> other.grand.
 	parent := catalog.NewTable(20)
 	pid, _ := parent.AddColumn("id", types.Of(types.Int64))
 	pcode, _ := parent.AddColumn("code", types.Of(types.String))
 	_, _ = parent.AddColumn("label", types.Of(types.String))
+	pgid, _ := parent.AddColumn("gid", types.Of(types.Int64))
 	_ = parent.SetPrimaryKey("_pkey", []catalog.ColumnID{pid})
 	uid, _ := parent.AddUnique("parent_code_key", []catalog.ColumnID{pcode})
+	_, _ = parent.AddLink(catalog.NewLink(mustName("link", "g"), []catalog.ColumnID{pgid}, grand.ID, oth, mustName("table", "grand"), true, 0))
 	pc.add(2, "parent", parent)
 
 	// public.child: id PK, pid -> other.parent (ENFORCED PK), pcode -> other.parent (ENFORCED UNIQUE), val INT64.
@@ -75,7 +86,7 @@ func newPrivCatalog(t *testing.T) (*privCatalog, tenant.Key) {
 	cid, _ := child.AddColumn("id", types.Of(types.Int64))
 	cpid, _ := child.AddColumn("pid", types.Of(types.Int64))
 	cpcode, _ := child.AddColumn("pcode", types.Of(types.String))
-	cval, _ := child.AddColumn("val", types.Of(types.Int64))
+	_, _ = child.AddColumn("val", types.Of(types.Int64))
 	_, _ = child.AddColumn("note", types.Of(types.String))
 	_ = child.SetPrimaryKey("_pkey", []catalog.ColumnID{cid})
 	_, _ = child.AddLink(catalog.NewLink(mustName("link", "p"), []catalog.ColumnID{cpid}, parent.ID, oth, mustName("table", "parent"), true, 0))
@@ -136,9 +147,6 @@ func newPrivCatalog(t *testing.T) (*privCatalog, tenant.Key) {
 	tkEv.Schema.TenantType = typestest.TenantTypeID
 	pc.add(catalog.PublicID, "tk_ev", tkEv)
 
-	_ = pub
-	_ = cval
-	_ = ids.ObjectID(0)
 	return pc, tn
 }
 
@@ -157,11 +165,17 @@ func (c *privCatalog) Name(ns catalog.ObjectID, name string) (catalog.NameTarget
 }
 
 func (c *privCatalog) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
+	if err := c.descErr[id]; err != nil {
+		return nil, false, err
+	}
 	d, ok := c.descs[id]
 	return d, ok, nil
 }
 
 func (c *privCatalog) scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	if c.scanErr != nil {
+		return c.scanErr
+	}
 	for ns, objs := range c.names {
 		if ns == catalog.NoNamespace {
 			continue
@@ -365,18 +379,24 @@ func TestLinkTraversalUnprunedCTEsAndStartJob(t *testing.T) {
 	childTarget := authz.TableTarget(pub, vn(t, "table", "child"))
 	sharedTarget := authz.TableTarget(pub, vn(t, "table", "shared_t"))
 
-	// PKShortcut, TargetUnique, and projectStep all require SELECT on link target.
-	for _, sql := range []string{
-		"SELECT c.p.id FROM public.child AS c",
-		"SELECT c.pu.code FROM public.child AS c",
-		"SELECT c.p.(id, label) FROM public.child AS c",
+	// PKShortcut, TargetUnique, 2-hop chain, and nested projectStep all require SELECT on link targets.
+	grandTarget := authz.TableTarget(oth, vn(t, "table", "grand"))
+	for _, tc := range []struct {
+		sql  string
+		want authz.PrivilegeTarget
+	}{
+		{"SELECT c.p.id FROM public.child AS c", parentTarget},
+		{"SELECT c.pu.code FROM public.child AS c", parentTarget},
+		{"SELECT c.p.(id, label) FROM public.child AS c", parentTarget},
+		{"SELECT c.p.g.id FROM public.child AS c", grandTarget},
+		{"SELECT c.p.(g.id) FROM public.child AS c", grandTarget},
 	} {
-		b, err := bindPriv(t, pc, sql, Request{})
+		b, err := bindPriv(t, pc, tc.sql, Request{})
 		if err != nil {
-			t.Fatalf("bind %q: %v", sql, err)
+			t.Fatalf("bind %q: %v", tc.sql, err)
 		}
-		if !hasPriv(b, authz.PrivSelect, parentTarget) {
-			t.Errorf("%q missing SELECT on other.parent: %+v", sql, b.Privileges)
+		if !hasPriv(b, authz.PrivSelect, tc.want) {
+			t.Errorf("%q missing SELECT on target: %+v", tc.sql, b.Privileges)
 		}
 	}
 
@@ -483,5 +503,172 @@ func TestAll34SystemViewCategories(t *testing.T) {
 	b, err := bindPriv(t, pc, "SELECT * FROM system.token_issuers", Request{Query: true})
 	if reasonOf(err) != reasons.Unimplemented || len(b.Sysviews) != 1 || b.Sysviews[0].Category != authz.Category1B {
 		t.Fatalf("system.token_issuers = (%+v, %v), want Category1B + UNIMPLEMENTED", b.Sysviews, err)
+	}
+}
+
+func TestDropSchemaCascadeFailsClosedOnScanAndDescriptorErrors(t *testing.T) {
+	p, perr := syntax.Parse("DROP SCHEMA app CASCADE")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	// Missing Scan returns INTERNAL.
+	pc, _ := newPrivCatalog(t)
+	if _, err := Bind(p, Catalog{Uses: pc, Reads: pc, Snapshot: pc, Scan: nil}, Request{}); reasonOf(err) != reasons.Internal {
+		t.Fatalf("nil Scan DROP SCHEMA CASCADE = %v, want INTERNAL", err)
+	}
+	// Scan error propagates.
+	wantScan := errors.New("scan boom")
+	pc.scanErr = wantScan
+	if _, err := bindPriv(t, pc, "DROP SCHEMA app CASCADE", Request{}); !errors.Is(err, wantScan) {
+		t.Fatalf("failing Scan DROP SCHEMA CASCADE = %v, want %v", err, wantScan)
+	}
+	// Descriptor error propagates.
+	pc.scanErr = nil
+	wantDesc := errors.New("desc boom")
+	pc.descErr = map[catalog.ObjectID]error{33: wantDesc}
+	if _, err := bindPriv(t, pc, "DROP SCHEMA app CASCADE", Request{}); !errors.Is(err, wantDesc) {
+		t.Fatalf("failing Descriptor DROP SCHEMA CASCADE = %v, want %v", err, wantDesc)
+	}
+	// Missing descriptor returns INTERNAL.
+	pc.descErr = nil
+	delete(pc.descs, 33)
+	if _, err := bindPriv(t, pc, "DROP SCHEMA app CASCADE", Request{}); reasonOf(err) != reasons.Internal {
+		t.Fatalf("missing Descriptor DROP SCHEMA CASCADE = %v, want INTERNAL", err)
+	}
+}
+
+func TestRecordPrivilegeFailsClosedOnInvalidInput(t *testing.T) {
+	out := &stmtOutput{}
+	_, badKindErr := eventKindOf(catalog.KindTable)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"invalid privilege", out.recordPrivilege(authz.PrivUnspecified, authz.InstanceTarget(), opt.None[authz.LinkPath]())},
+		{"invalid target", out.recordPrivilege(authz.PrivSelect, authz.PrivilegeTarget{}, opt.None[authz.LinkPath]())},
+		{"invalid schema name", out.recordSchemaPriv(authz.PrivCreate, "BAD_SCHEMA")},
+		{"zero tenant type", out.recordTenantTypePriv(authz.PrivFence, 0)},
+		{"zero event kind", out.recordEventPriv(authz.PrivSelect, 0, "public", "ev")},
+		{"non-event catalog kind", badKindErr},
+		{"invalid table name", out.recordTablePriv(authz.PrivSelect, "public", "BAD_TABLE")},
+	} {
+		if reasonOf(tc.err) != reasons.Internal {
+			t.Errorf("%s = %v, want INTERNAL", tc.name, tc.err)
+		}
+	}
+}
+
+func TestStartJobFullPrivilegeCollection(t *testing.T) {
+	pc, _ := newPrivCatalog(t)
+	pub := vn(t, "schema", "public")
+	oth := vn(t, "schema", "other")
+	childTarget := authz.TableTarget(pub, vn(t, "table", "child"))
+	sharedTarget := authz.TableTarget(pub, vn(t, "table", "shared_t"))
+	parentTarget := authz.TableTarget(oth, vn(t, "table", "parent"))
+	tkTarget := authz.TableTarget(pub, vn(t, "table", "tk"))
+
+	// START JOB INSERT ... SELECT collects subquery, LINK, and ON CONFLICT privileges.
+	sql := "INSERT INTO public.child (id, pid, pcode, val) " +
+		"WITH cte AS (SELECT id FROM public.shared_t) " +
+		"SELECT c.id, c.pid, c.pcode, (SELECT max(id) FROM cte) " +
+		"FROM public.child AS c WHERE c.p.label = 'x' " +
+		"ON CONFLICT (id) DO UPDATE SET val = child.val + excluded.val"
+	b, err := bindPriv(t, pc, "START JOB "+sql, Request{})
+	if reasonOf(err) != reasons.Unimplemented {
+		t.Fatalf("START JOB INSERT err = %v, want UNIMPLEMENTED", err)
+	}
+	for _, want := range []struct {
+		p authz.Privilege
+		t authz.PrivilegeTarget
+	}{
+		{authz.PrivInsert, childTarget},
+		{authz.PrivJob, childTarget},
+		{authz.PrivUpdate, childTarget},
+		{authz.PrivSelect, childTarget},
+		{authz.PrivSelect, sharedTarget},
+		{authz.PrivSelect, parentTarget},
+	} {
+		if !hasPriv(b, want.p, want.t) {
+			t.Errorf("START JOB INSERT missing (%v, %+v) in %+v", want.p, want.t, b.Privileges)
+		}
+	}
+
+	// START JOB CROSS TENANT UPDATE/DELETE collects target-column SELECT + subquery privileges.
+	b, err = bindPriv(t, pc, "START JOB CROSS TENANT UPDATE public.tk SET v = v + 1 WHERE EXISTS (SELECT 1 FROM public.shared_t WHERE shared_t.id = tk.id)", Request{})
+	if reasonOf(err) != reasons.Unimplemented {
+		t.Fatalf("START JOB CROSS TENANT UPDATE err = %v, want UNIMPLEMENTED", err)
+	}
+	for _, want := range []struct {
+		p authz.Privilege
+		t authz.PrivilegeTarget
+	}{
+		{authz.PrivAnyTenant, authz.TenantTypeTarget(typestest.TenantTypeID)},
+		{authz.PrivJob, tkTarget},
+		{authz.PrivUpdate, tkTarget},
+		{authz.PrivSelect, tkTarget},
+		{authz.PrivSelect, sharedTarget},
+	} {
+		if !hasPriv(b, want.p, want.t) {
+			t.Errorf("START JOB CROSS TENANT UPDATE missing (%v, %+v) in %+v", want.p, want.t, b.Privileges)
+		}
+	}
+
+	b, err = bindPriv(t, pc, "START JOB CROSS TENANT DELETE FROM public.tk WHERE v > 0", Request{})
+	if reasonOf(err) != reasons.Unimplemented {
+		t.Fatalf("START JOB CROSS TENANT DELETE err = %v, want UNIMPLEMENTED", err)
+	}
+	if !hasPriv(b, authz.PrivSelect, tkTarget) || !hasPriv(b, authz.PrivDelete, tkTarget) || !hasPriv(b, authz.PrivJob, tkTarget) {
+		t.Fatalf("START JOB CROSS TENANT DELETE privileges = %+v", b.Privileges)
+	}
+}
+
+func TestTTLLinkSelectRecordedBeforeUnimplemented(t *testing.T) {
+	pc, _ := newPrivCatalog(t)
+	pub := vn(t, "schema", "public")
+	oth := vn(t, "schema", "other")
+	parentTarget := authz.TableTarget(oth, vn(t, "table", "parent"))
+
+	cases := []struct {
+		name string
+		sql  string
+		want authz.Privilege
+	}{
+		{
+			name: "CREATE TABLE row TTL",
+			sql:  "CREATE TABLE public.ttl_row (id INT64, pid INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id), TTL (p.label))",
+			want: authz.PrivCreate,
+		},
+		{
+			name: "CREATE TABLE column TTL",
+			sql:  "CREATE TABLE public.ttl_col (id INT64, pid INT64, memo STRING TTL p.label SET '', LINK p (pid) TO other.parent, PRIMARY KEY (id))",
+			want: authz.PrivCreate,
+		},
+		{
+			name: "ALTER TABLE SET TTL",
+			sql:  "ALTER TABLE public.child SET TTL p.label",
+			want: authz.PrivAlter,
+		},
+		{
+			name: "ALTER TABLE ALTER COLUMN SET TTL",
+			sql:  "ALTER TABLE public.child ALTER COLUMN note SET TTL p.label SET ''",
+			want: authz.PrivAlter,
+		},
+		{
+			name: "ALTER TABLE ADD COLUMN TTL",
+			sql:  "ALTER TABLE public.child ADD COLUMN memo STRING TTL p.label SET ''",
+			want: authz.PrivAlter,
+		},
+	}
+	for _, tc := range cases {
+		b, err := bindPriv(t, pc, tc.sql, Request{})
+		if reasonOf(err) != reasons.Unimplemented {
+			t.Errorf("%s: err = %v, want UNIMPLEMENTED", tc.name, err)
+		}
+		if !hasPriv(b, tc.want, authz.SchemaTarget(pub)) {
+			t.Errorf("%s: missing %v on public: %+v", tc.name, tc.want, b.Privileges)
+		}
+		if !hasPriv(b, authz.PrivSelect, parentTarget) {
+			t.Errorf("%s: missing SELECT on other.parent: %+v", tc.name, b.Privileges)
+		}
 	}
 }

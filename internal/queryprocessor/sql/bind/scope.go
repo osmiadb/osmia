@@ -38,7 +38,7 @@ type relation struct {
 	// relation that the statement reads, or is nil for another relation.
 	reads *ColumnSet
 	// onRead runs when an expression reads any column of the relation.
-	onRead func()
+	onRead func() error
 	// item is the index of the relation in the items of FROM of its level,
 	// and offset the slot of its first column. put sets them.
 	item, offset int
@@ -103,19 +103,21 @@ func (r *relation) colIdent(pos int) dberr.Ident {
 	return dberr.Ident{}
 }
 
-func (c columnRef) expr(level int, item opt.Val[OptionalID]) *Expr {
+func (c columnRef) expr(level int, item opt.Val[OptionalID]) (*Expr, error) {
 	col := c.rel.columns[c.pos]
 	colID := c.rel.colIdent(c.pos)
 	if c.rel.onRead != nil {
-		c.rel.onRead()
+		if err := c.rel.onRead(); err != nil {
+			return nil, err
+		}
 	}
 	if pos := c.pos - c.rel.eventBase; pos >= 0 {
 		c.rel.reads.add(pos, item)
 	}
 	if level > 0 {
-		return outerColumn(level, c.rel.offset+c.pos, col.Name, colID, col.Type)
+		return outerColumn(level, c.rel.offset+c.pos, col.Name, colID, col.Type), nil
 	}
-	return column(c.rel.offset+c.pos, c.rel.item, col.Name, colID, col.Type)
+	return column(c.rel.offset+c.pos, c.rel.item, col.Name, colID, col.Type), nil
 }
 
 // level is what the scopes of one query level share. A query with several
@@ -338,7 +340,7 @@ func (s *scope) read(c columnRef, level, at int, item opt.Val[OptionalID]) (*Exp
 	if s.group != nil {
 		return s.group.column(c, level, at)
 	}
-	return c.expr(level, item), nil
+	return c.expr(level, item)
 }
 
 // matchesQualifier reports whether parts (1 or 2 identifiers) directly names

@@ -324,6 +324,7 @@ type Processor struct {
 	inProgress idempotency.Keys
 	records    *idempotency.Counter
 	slots      *slotgate.Gate
+	auth       authorizer
 }
 
 func shardRoleOf(multiShard bool, shardID ids.ShardID, barrier sharedrefs.Barrier, ref sharedrefs.Ref) (sharedrefs.ShardRole, error) {
@@ -400,6 +401,11 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 	p.catalogs = catalogs
 	if p.router == nil {
 		p.router = singleShardRouter{shard: singleShard{reader: p.reader}}
+	}
+	p.auth = authorizer{
+		clock:    c.Clock,
+		router:   p.router,
+		catalogs: p.catalogs,
 	}
 	p.sharedRefs = sharedrefs.NewCoordinator(sharedrefs.Deps{
 		Role:              role,

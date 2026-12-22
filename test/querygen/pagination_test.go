@@ -4,12 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -27,7 +27,6 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
-	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -36,54 +35,37 @@ import (
 	"github.com/osmiadb/osmia/test/querygen"
 )
 
-type testAuthSnapshot struct {
-	entry authz.TokenEntry
-}
-
-func (s testAuthSnapshot) AuthEnabled() bool { return true }
-func (s testAuthSnapshot) LookupTokenByDigest(d authz.TokenDigest) (authz.TokenEntry, bool) {
-	if d == s.entry.Digest {
-		return s.entry, true
-	}
-	return authz.TokenEntry{}, false
-}
-func (s testAuthSnapshot) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
-	if id == s.entry.ID {
-		return s.entry, true
-	}
-	return authz.TokenEntry{}, false
-}
-func (s testAuthSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName { return direct }
-func (s testAuthSnapshot) HasPrivilege(roles []authz.RoleName, _ authz.RequiredPrivilege) bool {
-	return slices.Contains(roles, authz.RoleAdmin())
-}
-
-func testDataTxCap(t *testing.T, tn tenant.Key) auth.DataTxCap {
+func mintTestAdminPrincipal(t *testing.T, n *node.Node, p *queryprocessor.Processor) auth.LivePrincipal {
 	t.Helper()
 	var rawBytes [32]byte
 	rawBytes[0] = 0x51
 	raw := "osmia_tok_" + base64.RawURLEncoding.EncodeToString(rawBytes[:])
 	sum := sha256.Sum256([]byte(raw))
-	name, err := authz.ParseTokenName("test_tok")
-	if err != nil {
-		t.Fatal(err)
+	sql := "CREATE TOKEN test_admin WITH (role = 'admin', sha256 = '" + hex.EncodeToString(sum[:]) + "')"
+	if _, _, err := p.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{{SQL: sql}}, nil, nil); err != nil {
+		t.Fatalf("create test admin token: %v", err)
 	}
-	snap := testAuthSnapshot{entry: authz.TokenEntry{
-		ID:         1,
-		Name:       name,
-		Role:       authz.RoleAdmin(),
-		Digest:     authz.NewTokenDigest(sum),
-		Generation: 1,
-		CreatedAt:  time.Unix(1, 0),
-	}}
-	p, af := auth.AuthenticateBearer(fencetoken.NewBearerSecret(raw), time.Unix(2, 0), snap)
+	if err := n.BootstrapAdmin(t.Context(), opt.None[fencetoken.StaticDigest]()); err != nil {
+		t.Fatalf("publish meta auth snapshot: %v", err)
+	}
+	snap, ok := n.AuthSnapshot()
+	if !ok {
+		t.Fatal("meta auth snapshot was not published after CREATE TOKEN")
+	}
+	now := clock.Real{}.Now()
+	pr, af := auth.AuthenticateBearer(fencetoken.NewBearerSecret(raw), now, snap)
 	if af != nil {
 		t.Fatal(af)
 	}
-	lp, af := auth.VerifyLiveCredential(p, time.Unix(2, 0), snap)
+	lp, af := auth.VerifyLiveCredential(pr, now, snap)
 	if af != nil {
 		t.Fatal(af)
 	}
+	return lp
+}
+
+func authorizeDataTx(t *testing.T, lp auth.LivePrincipal, tn tenant.Key) auth.DataTxCap {
+	t.Helper()
 	c, err := auth.AuthorizeDataTx(lp, tn)
 	if err != nil {
 		t.Fatal(err)
@@ -427,7 +409,7 @@ func recordExplainFeatures(t *testing.T, p *queryprocessor.Processor, sql string
 	}
 }
 
-func openInMemoryProcessor(t *testing.T) *queryprocessor.Processor {
+func openInMemoryNode(t *testing.T) (*node.Node, *queryprocessor.Processor) {
 	t.Helper()
 	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
 	if err != nil {
@@ -452,6 +434,12 @@ func openInMemoryProcessor(t *testing.T) *queryprocessor.Processor {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return n, p
+}
+
+func openInMemoryProcessor(t *testing.T) *queryprocessor.Processor {
+	t.Helper()
+	_, p := openInMemoryNode(t)
 	return p
 }
 
@@ -595,7 +583,8 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 // across ExecuteTx batches, interactive Transactions (including forward and
 // backward paginated walks, Commit, and Rollback), and TENANT KEY tables.
 func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
-	p := openInMemoryProcessor(t)
+	n, p := openInMemoryNode(t)
+	adminLP := mintTestAdminPrincipal(t, n, p)
 
 	execIn := func(tn tenant.Key, sqls ...string) {
 		t.Helper()
@@ -689,7 +678,7 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 		// forward/backward walks, and alternating Rollback / Commit.
 		for _, end := range []queryprocessor.End{queryprocessor.Rollback, queryprocessor.Commit} {
 			snap := g.Snapshot()
-			err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tn, Cap: testDataTxCap(t, tn)}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
+			err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tn, Cap: authorizeDataTx(t, adminLP, tn)}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
 				runTwin := func(tw querygen.Twin, ordered bool) {
 					rIdx, err := itx.Execute(queryprocessor.Step{SQL: tw.Indexed, Params: paramMap(tw.Params)})
 					if err != nil {
@@ -853,7 +842,7 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 		// Uncommitted tenanted transaction mutating tenanted tables while reading SHARED tables.
 		for _, end := range []queryprocessor.End{queryprocessor.Rollback, queryprocessor.Commit} {
 			snap := pair.g.Snapshot()
-			err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: pair.tn, Cap: testDataTxCap(t, pair.tn)}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
+			err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: pair.tn, Cap: authorizeDataTx(t, adminLP, pair.tn)}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
 				tw := pair.g.InsertOne(0, 1)
 				if _, err := itx.Execute(queryprocessor.Step{SQL: tw.Indexed}); err != nil {
 					return queryprocessor.Rollback, err
@@ -1000,6 +989,7 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	adminLP := mintTestAdminPrincipal(t, n, p)
 	execBatch(p,
 		"CREATE TYPE IF NOT EXISTS mc_pid AS INT64",
 		"CREATE TYPE IF NOT EXISTS mc_tier AS STRING",
@@ -1357,7 +1347,7 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 	// (65536, 131071), and high16 = 2 (131072, plus new insert >= 131089),
 	// verified under both Rollback and Commit.
 	for _, end := range []queryprocessor.End{queryprocessor.Rollback, queryprocessor.Commit} {
-		err := p.Transaction(t.Context(), queryprocessor.Begin{Cap: testDataTxCap(t, tenant.Key{})}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
+		err := p.Transaction(t.Context(), queryprocessor.Begin{Cap: authorizeDataTx(t, adminLP, tenant.Key{})}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
 			dmls := []string{
 				// Mutate boundary rows at 65535 (id=100005), 65536 (id=100006), 131071 (id=200003), 131072 (id=200004).
 				"UPDATE %s SET a = 1, b = NULL, s = 'rare', tags = ARRAY[9, 1], parent_id = CAST(1 AS mc_pid), ms_m = 10 WHERE id IN (100005, 100006, 200003)",
@@ -1431,7 +1421,8 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 // cursor pagination across duplicate parents and dual NULL groups, and
 // uncommitted interactive transaction overlays.
 func TestAdaptiveCrossLinkCardinalityEquivalence(t *testing.T) {
-	p := openInMemoryProcessor(t)
+	n, p := openInMemoryNode(t)
+	adminLP := mintTestAdminPrincipal(t, n, p)
 	mustExec := func(sqls ...string) {
 		t.Helper()
 		steps := make([]queryprocessor.Step, len(sqls))
@@ -1681,7 +1672,7 @@ func TestAdaptiveCrossLinkCardinalityEquivalence(t *testing.T) {
 
 	// Uncommitted interactive overlay mutating parent statuses and partial-NULL composite links.
 	for _, end := range []queryprocessor.End{queryprocessor.Rollback, queryprocessor.Commit} {
-		err := p.Transaction(t.Context(), queryprocessor.Begin{Cap: testDataTxCap(t, tenant.Key{})}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
+		err := p.Transaction(t.Context(), queryprocessor.Begin{Cap: authorizeDataTx(t, adminLP, tenant.Key{})}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
 			dmls := []struct{ iSQL, pSQL string }{
 				{
 					"UPDATE i_ac_projs SET status = CAST('rare' AS ac_status) WHERE id = CAST(12 AS ac_proj_id)",
@@ -1782,7 +1773,8 @@ func TestAdaptiveCrossLinkCardinalityEquivalence(t *testing.T) {
 // overlays, confirming via EXPLAIN that every nominal scalar and Array column
 // uses its secondary INDEX.
 func TestAllNominalBaseTypesIndexEquivalence(t *testing.T) {
-	p := openInMemoryProcessor(t)
+	n, p := openInMemoryNode(t)
+	adminLP := mintTestAdminPrincipal(t, n, p)
 	mustExec := func(sqls ...string) {
 		t.Helper()
 		steps := make([]queryprocessor.Step, len(sqls))
@@ -1995,7 +1987,7 @@ func TestAllNominalBaseTypesIndexEquivalence(t *testing.T) {
 	// Uncommitted interactive overlay flipping nominal scalar, Array, Map, and
 	// nominal-UUID link columns under both Rollback and Commit.
 	for _, end := range []queryprocessor.End{queryprocessor.Rollback, queryprocessor.Commit} {
-		err := p.Transaction(t.Context(), queryprocessor.Begin{Cap: testDataTxCap(t, tenant.Key{})}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
+		err := p.Transaction(t.Context(), queryprocessor.Begin{Cap: authorizeDataTx(t, adminLP, tenant.Key{})}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
 			dmls := []string{
 				fmt.Sprintf("UPDATE %%s SET pid = %s, c_bool = CAST(TRUE AS nt_bool), c_dec = CAST(1.0 AS nt_dec), c_f64 = CAST(-0.0e0 AS nt_f64), c_ts = CAST(TIMESTAMP '2026-01-15T09:00:00+09:00' AS nt_ts), c_iv = CAST(INTERVAL '1 day' AS nt_iv), c_arr_i64 = ARRAY[CAST(1 AS nt_i64)], c_map = MAP[CAST('k1' AS nt_str) => CAST(10 AS nt_i64)] WHERE id = 4", u1),
 				"DELETE FROM %s WHERE id = 1",

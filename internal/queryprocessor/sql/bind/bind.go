@@ -113,6 +113,10 @@
 //     outside bind and plan do not receive *Query, *BoundSubquery, or *Path.
 //   - BoundSubquery pairs Query with SubqueryMeta. plan consumes Query and
 //     SubqueryMeta during Build and stores neither on finished plans.
+//   - Even when Bind returns an error (such as UNIMPLEMENTED or a bind error),
+//     the returned Bound still carries every authorization requirement collected
+//     so far (Privileges, Sysviews, RequiresAdmin); callers must authorize
+//     those requirements before returning the bind error.
 package bind
 
 import (
@@ -145,7 +149,7 @@ type Catalog struct {
 	// the transaction: the snapshot does not change.
 	Snapshot catalog.Reader
 	// Scan enumerates catalog names for privilege collection on DROP SCHEMA
-	// CASCADE. It may be nil when callers do not supply a catalog scanner.
+	// CASCADE. DROP SCHEMA CASCADE fails closed with INTERNAL when Scan is nil.
 	Scan catalog.Scan
 }
 

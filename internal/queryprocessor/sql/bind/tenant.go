@@ -33,7 +33,9 @@ func (*UnfenceTenant) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []Used
 // which the statement checks when it runs.
 func (b ddlBinder) bindFenceTenant(s *syntax.FenceTenant) (Statement, error) {
 	if typeID, ok := b.s.cfg.scope.TenantType.Get(); ok {
-		b.s.out.recordTenantTypePriv(authz.PrivFence, typeID)
+		if err := b.s.out.recordTenantTypePriv(authz.PrivFence, typeID); err != nil {
+			return nil, err
+		}
 	}
 	out := &FenceTenant{Force: s.Force}
 	if s.Replace == nil {
@@ -54,7 +56,9 @@ func (b ddlBinder) bindFenceTenant(s *syntax.FenceTenant) (Statement, error) {
 // of the tenant of the request.
 func (b ddlBinder) bindUnfenceTenant(s *syntax.UnfenceTenant) (Statement, error) {
 	if typeID, ok := b.s.cfg.scope.TenantType.Get(); ok {
-		b.s.out.recordTenantTypePriv(authz.PrivFence, typeID)
+		if err := b.s.out.recordTenantTypePriv(authz.PrivFence, typeID); err != nil {
+			return nil, err
+		}
 	}
 	return &UnfenceTenant{Force: s.Force}, nil
 }

@@ -2,10 +2,11 @@ package queryprocessor
 
 import (
 	"context"
+	"errors"
 	"slices"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -13,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -23,16 +25,117 @@ type preboundStep struct {
 	err error
 }
 
-func verifyLiveFromSnapshot(p authz.Principal, now time.Time, load func() (catalog.AuthSnapshot, error)) (auth.LivePrincipal, error) {
+// authSnapshotSource loads the decoded auth catalog snapshot used for live
+// credential verification and privilege checks.
+type authSnapshotSource func() (catalog.AuthSnapshot, error)
+
+// stmtAuth represents the sealed per-statement authorization decision passed
+// to execute after LookupPlan. A nil stmtAuth fails closed with INTERNAL.
+type stmtAuth interface {
+	authorize(b *plancache.Bound) error
+}
+
+type loopbackAuth struct{}
+
+func (loopbackAuth) authorize(*plancache.Bound) error { return nil }
+
+type preauthorizedBatchAuth struct{}
+
+func (preauthorizedBatchAuth) authorize(*plancache.Bound) error { return nil }
+
+type checkStmtAuth struct {
+	fn func(*plancache.Bound) error
+}
+
+func (a checkStmtAuth) authorize(b *plancache.Bound) error {
+	if a.fn == nil {
+		return dberr.Internal(errors.New("statement authorization check is missing"))
+	}
+	return a.fn(b)
+}
+
+type entryKind uint8
+
+const (
+	entryDataTx entryKind = iota + 1
+	entryCatalogTx
+	entryQuery
+	entryJob
+)
+
+func checkEntry(kind entryKind, lp auth.LivePrincipal, tn tenant.Key) (lifecycleOnly bool, err error) {
+	switch kind {
+	case entryDataTx:
+		reCap, err := auth.AuthorizeDataTx(lp, tn)
+		if err != nil {
+			return false, err
+		}
+		return reCap.LifecycleOnly(), nil
+	case entryCatalogTx:
+		_, err := auth.AuthorizeCatalogTx(lp)
+		return false, err
+	case entryQuery:
+		_, err := auth.AuthorizeQuery(lp, tn)
+		return false, err
+	case entryJob:
+		_, err := auth.AuthorizeJob(lp, tn)
+		return false, err
+	}
+	return false, dberr.Internal(errors.New("unknown authorization entry kind"))
+}
+
+// authorizer centralizes live credential verification, entry capability
+// re-checks, and bound statement authorization for Processor.
+type authorizer struct {
+	clock    clock.Clock
+	router   ShardRouter
+	catalogs *catalog.Versions
+}
+
+func (a authorizer) liveSnapshot(ctx context.Context) (catalog.AuthSnapshot, error) {
+	if _, err := a.router.MetaCatalogVersion(ctx); err != nil {
+		return catalog.AuthSnapshot{}, err
+	}
+	v, err := a.router.Meta().Storage().View()
+	if err != nil {
+		return catalog.AuthSnapshot{}, snapshots.StateStopped()
+	}
+	cv := a.catalogs.Take(v.CatalogVersion())
+	snap, err := cv.Auth(v.Scan)
+	a.catalogs.Release(cv)
+	if cerr := v.Close(); cerr != nil {
+		return catalog.AuthSnapshot{}, errors.Join(err, cerr)
+	}
+	return snap, err
+}
+
+func (a authorizer) verify(p authz.Principal, load authSnapshotSource) (auth.LivePrincipal, catalog.AuthSnapshot, error) {
+	if load == nil {
+		return auth.LivePrincipal{}, catalog.AuthSnapshot{}, dberr.Internal(errors.New("auth snapshot source is missing"))
+	}
 	snap, err := load()
 	if err != nil {
-		return auth.LivePrincipal{}, err
+		return auth.LivePrincipal{}, catalog.AuthSnapshot{}, err
 	}
-	lp, af := auth.VerifyLiveCredential(p, now, snap.WithAuthEnabled(true))
+	now := a.clock.Now()
+	liveSnap := snap.WithAuthEnabled(true)
+	lp, af := auth.VerifyLiveCredential(p, now, liveSnap)
 	if af != nil {
-		return auth.LivePrincipal{}, af
+		return auth.LivePrincipal{}, catalog.AuthSnapshot{}, af
 	}
-	return lp, nil
+	return lp, liveSnap, nil
+}
+
+func (a authorizer) verifyAndCheck(load authSnapshotSource, p authz.Principal, tn tenant.Key, entry entryKind, stmtKind statements.Kind, b *plancache.Bound) error {
+	lp, _, err := a.verify(p, load)
+	if err != nil {
+		return err
+	}
+	lifecycleOnly, err := checkEntry(entry, lp, tn)
+	if err != nil {
+		return err
+	}
+	return authorizeBound(lp, tn, b, lifecycleOnly, stmtKind)
 }
 
 func authorizeBound(lp auth.LivePrincipal, tn tenant.Key, b *plancache.Bound, lifecycleOnly bool, stmtKind statements.Kind) error {
@@ -40,7 +143,7 @@ func authorizeBound(lp auth.LivePrincipal, tn tenant.Key, b *plancache.Bound, li
 		return dberr.NewMsg(reasons.PermissionDenied, dberr.Const("credential is authorized only for tenant lifecycle statements"))
 	}
 	if b == nil {
-		return nil
+		return dberr.Internal(errors.New("bound statement is missing for authorization"))
 	}
 	if b.RequiresAdmin && !slices.Contains(lp.ExpandedRoles(), authz.RoleAdmin()) {
 		return dberr.NewMsg(reasons.PermissionDenied, dberr.Const("statement requires the admin role"))
@@ -75,19 +178,24 @@ func authorizeBound(lp auth.LivePrincipal, tn tenant.Key, b *plancache.Bound, li
 	return nil
 }
 
-func authorizeBatchSteps(p *Processor, tx *txn.Tx, b *batchRun) error {
-	dc, hasData := b.dataCap.Get()
-	if !hasData || dc.Principal().IsLoopback() {
+func (a authorizer) batchSteps(ctx context.Context, tx *txn.Tx, b *batchRun) error {
+	dc, isData := b.auth.dataCap()
+	if !isData {
 		return nil
 	}
 	if err := dc.CheckTenant(tx.Tenant()); err != nil {
 		return err
 	}
-	lp, err := verifyLiveFromSnapshot(dc.Principal(), p.wall.Now(), func() (catalog.AuthSnapshot, error) { return txn.AuthSnapshot(tx) })
+	if dc.Principal().IsLoopback() {
+		return nil
+	}
+	lp, _, err := a.verify(dc.Principal(), func() (catalog.AuthSnapshot, error) {
+		return a.liveSnapshot(ctx)
+	})
 	if err != nil {
 		return err
 	}
-	reCap, err := auth.AuthorizeDataTx(lp, tx.Tenant())
+	lifecycleOnly, err := checkEntry(entryDataTx, lp, tx.Tenant())
 	if err != nil {
 		return err
 	}
@@ -102,109 +210,81 @@ func authorizeBatchSteps(p *Processor, tx *txn.Tx, b *batchRun) error {
 		b.preboundVersion = ver
 	}
 	for i := range b.steps {
-		if err := authorizeBound(lp, tx.Tenant(), b.prebound[i].cp.Bound, reCap.LifecycleOnly(), b.parsed[i].Statement.Kind()); err != nil {
+		if err := authorizeBound(lp, tx.Tenant(), b.prebound[i].cp.Bound, lifecycleOnly, b.parsed[i].Statement.Kind()); err != nil {
 			return AtStep(i, err)
 		}
 	}
 	return nil
 }
 
-func authorizeInteractiveCheck(p *Processor, tx *txn.Tx, dc auth.DataTxCap, stmtKind statements.Kind) func(*plancache.Bound) error {
-	if !dc.Valid() || dc.Principal().IsLoopback() {
-		return nil
+func (a authorizer) interactiveAuth(ctx context.Context, tx *txn.Tx, dc auth.DataTxCap, stmtKind statements.Kind) (stmtAuth, error) {
+	if err := dc.CheckTenant(tx.Tenant()); err != nil {
+		return nil, err
 	}
-	return func(b *plancache.Bound) error {
-		if err := dc.CheckTenant(tx.Tenant()); err != nil {
-			return err
-		}
-		lp, err := verifyLiveFromSnapshot(dc.Principal(), p.wall.Now(), func() (catalog.AuthSnapshot, error) { return txn.AuthSnapshot(tx) })
-		if err != nil {
-			return err
-		}
-		reCap, err := auth.AuthorizeDataTx(lp, tx.Tenant())
-		if err != nil {
-			return err
-		}
-		return authorizeBound(lp, tx.Tenant(), b, reCap.LifecycleOnly(), stmtKind)
+	if dc.Principal().IsLoopback() {
+		return loopbackAuth{}, nil
 	}
+	tn := tx.Tenant()
+	return checkStmtAuth{fn: func(b *plancache.Bound) error {
+		return a.verifyAndCheck(func() (catalog.AuthSnapshot, error) {
+			return a.liveSnapshot(ctx)
+		}, dc.Principal(), tn, entryDataTx, stmtKind, b)
+	}}, nil
 }
 
-func authorizeCatalogCheck(p *Processor, tx *txn.Tx, cc auth.CatalogTxCap, stmtKind statements.Kind) func(*plancache.Bound) error {
-	if !cc.Valid() || cc.Principal().IsLoopback() {
-		return nil
+func (a authorizer) catalogAuth(ctx context.Context, tx *txn.Tx, cc auth.CatalogTxCap, stmtKind statements.Kind) (stmtAuth, error) {
+	if err := cc.Check(); err != nil {
+		return nil, err
 	}
-	return func(b *plancache.Bound) error {
-		lp, err := verifyLiveFromSnapshot(cc.Principal(), p.wall.Now(), func() (catalog.AuthSnapshot, error) { return txn.AuthSnapshot(tx) })
-		if err != nil {
-			return err
-		}
-		if _, err := auth.AuthorizeCatalogTx(lp); err != nil {
-			return err
-		}
-		return authorizeBound(lp, tx.Tenant(), b, false, stmtKind)
+	if cc.Principal().IsLoopback() {
+		return loopbackAuth{}, nil
 	}
+	tn := tx.Tenant()
+	return checkStmtAuth{fn: func(b *plancache.Bound) error {
+		return a.verifyAndCheck(func() (catalog.AuthSnapshot, error) {
+			return a.liveSnapshot(ctx)
+		}, cc.Principal(), tn, entryCatalogTx, stmtKind, b)
+	}}, nil
 }
 
-func authorizeQueryBound(load func() (catalog.AuthSnapshot, error), cap auth.QueryCap, now time.Time, tn tenant.Key, stmtKind statements.Kind, b *plancache.Bound) error {
+func (a authorizer) query(load authSnapshotSource, cap auth.QueryCap, tn tenant.Key, stmtKind statements.Kind, b *plancache.Bound) error {
 	if err := cap.CheckTenant(tn); err != nil {
 		return err
 	}
 	if cap.Principal().IsLoopback() {
 		return nil
 	}
-	lp, err := verifyLiveFromSnapshot(cap.Principal(), now, load)
-	if err != nil {
-		return err
-	}
-	if _, err := auth.AuthorizeQuery(lp, tn); err != nil {
-		return err
-	}
-	return authorizeBound(lp, tn, b, false, stmtKind)
+	return a.verifyAndCheck(load, cap.Principal(), tn, entryQuery, stmtKind, b)
 }
 
-func authorizeJobBound(load func() (catalog.AuthSnapshot, error), cap auth.JobCap, now time.Time, tn tenant.Key, stmtKind statements.Kind, b *plancache.Bound) error {
+func (a authorizer) job(load authSnapshotSource, cap auth.JobCap, tn tenant.Key, stmtKind statements.Kind, b *plancache.Bound) error {
 	if err := cap.CheckTenant(tn); err != nil {
 		return err
 	}
 	if cap.Principal().IsLoopback() {
 		return nil
 	}
-	lp, err := verifyLiveFromSnapshot(cap.Principal(), now, load)
-	if err != nil {
-		return err
-	}
-	if _, err := auth.AuthorizeJob(lp, tn); err != nil {
-		return err
-	}
-	return authorizeBound(lp, tn, b, false, stmtKind)
+	return a.verifyAndCheck(load, cap.Principal(), tn, entryJob, stmtKind, b)
 }
 
-func authorizeControlJob(p *Processor, cap auth.JobCap, tn tenant.Key) error {
+func (a authorizer) controlJob(ctx context.Context, cap auth.JobCap, tn tenant.Key) error {
 	if err := cap.CheckTenant(tn); err != nil {
 		return err
 	}
 	if cap.Principal().IsLoopback() {
 		return nil
 	}
-	s, err := p.confirmedSnapshot(context.Background(), 0)
-	if err != nil {
-		return err
-	}
-	lp, authErr := verifyLiveFromSnapshot(cap.Principal(), p.wall.Now(), func() (catalog.AuthSnapshot, error) {
-		return s.Catalog().Auth(s.Scan)
+	lp, snap, err := a.verify(cap.Principal(), func() (catalog.AuthSnapshot, error) {
+		return a.liveSnapshot(ctx)
 	})
-	closeErr := s.Close()
-	if authErr != nil {
-		return authErr
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	if _, err := auth.AuthorizeJob(lp, tn); err != nil {
+	if err != nil {
 		return err
 	}
-	if !slices.Contains(lp.ExpandedRoles(), authz.RoleAdmin()) {
-		return dberr.NewMsg(reasons.PermissionDenied, dberr.Const("ControlJob requires the admin role"))
+	if _, err := checkEntry(entryJob, lp, tn); err != nil {
+		return err
+	}
+	if !snap.HasAnyJobControlPrivilege(lp.ExpandedRoles()) {
+		return dberr.NewMsg(reasons.PermissionDenied, dberr.Const("ControlJob requires the admin role, JOB on a table, or ALTER or ALL on a schema"))
 	}
 	return nil
 }

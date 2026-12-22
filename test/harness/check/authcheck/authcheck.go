@@ -15,9 +15,52 @@ import (
 // GrantFunc reports whether the caller's roles hold req.
 type GrantFunc func(roles []authz.RoleName, req authz.RequiredPrivilege) bool
 
+type callerInfo struct {
+	roles       []authz.RoleName
+	hasAdmin    bool
+	hasMonitor  bool
+	hasReadAll  bool
+	readAllOnly bool
+	hasTenant   bool
+}
+
+type tableOrigin struct {
+	def   catalog.Table
+	alias string
+}
+
+type checkEnv struct {
+	op       history.Op
+	caller   callerInfo
+	cross    bool
+	m        checkcore.ModelView
+	findings *checkcore.Findings
+	allows   GrantFunc
+}
+
+func (e checkEnv) withCross(cross bool) checkEnv {
+	e.cross = e.cross || cross
+	return e
+}
+
+func newCaller(req *history.Request) callerInfo {
+	roles := parseRoles(req.RoleNames)
+	hasAdmin := slices.Contains(roles, authz.RoleAdmin())
+	hasMonitor := slices.Contains(roles, authz.RoleMonitor())
+	hasReadAll := slices.Contains(roles, authz.RoleReadAll())
+	return callerInfo{
+		roles:       roles,
+		hasAdmin:    hasAdmin,
+		hasMonitor:  hasMonitor,
+		hasReadAll:  hasReadAll,
+		readAllOnly: hasReadAll && !hasAdmin && !hasMonitor && len(roles) == 1,
+		hasTenant:   req.Tenant.IsSome(),
+	}
+}
+
 // Check verifies TN-3 system-view scope invariants on authenticated operations
-// in h. Operations without TokenName are skipped so unauthenticated runs
-// produce no findings.
+// in h. It passes allows=nil because checkcore.ModelView carries no grant
+// state; callers with grant state invoke CheckWithGrants.
 func Check(h *checkcore.HistoryIndex, m checkcore.ModelView, findings *checkcore.Findings) {
 	CheckWithGrants(h, m, findings, nil)
 }
@@ -35,14 +78,15 @@ func CheckWithGrants(h *checkcore.HistoryIndex, m checkcore.ModelView, findings 
 		if i >= len(h.Statements) {
 			continue
 		}
-		roles := parseRoles(op.Request.RoleNames)
-		hasAdmin := slices.Contains(roles, authz.RoleAdmin())
-		hasMonitor := slices.Contains(roles, authz.RoleMonitor())
-		hasReadAll := slices.Contains(roles, authz.RoleReadAll())
-		readAllOnly := hasReadAll && !hasAdmin && !hasMonitor && len(roles) == 1
-		hasTenant := op.Request.Tenant.IsSome()
+		env := checkEnv{
+			op:       op,
+			caller:   newCaller(op.Request),
+			m:        m,
+			findings: findings,
+			allows:   allows,
+		}
 		for _, st := range h.Statements[i] {
-			checkStmt(op, roles, hasAdmin, hasMonitor, hasReadAll, readAllOnly, hasTenant, st, m, findings, allows)
+			checkStmt(env, st)
 		}
 	}
 }
@@ -57,28 +101,75 @@ func parseRoles(names []string) []authz.RoleName {
 	return out
 }
 
-func checkStmt(
-	op history.Op,
-	roles []authz.RoleName,
-	hasAdmin, hasMonitor, hasReadAll, readAllOnly, hasTenant bool,
-	st syntax.Statement,
-	m checkcore.ModelView,
-	findings *checkcore.Findings,
-	allows GrantFunc,
-) {
+func (e checkEnv) resolveOrigin(name *syntax.ObjectName, alias *syntax.Ident) *tableOrigin {
+	if name == nil || e.allows == nil || e.m == nil || e.caller.hasAdmin || e.caller.hasReadAll {
+		return nil
+	}
+	schema := catalog.PublicName
+	if name.Schema != nil {
+		schema = name.Schema.Name
+	}
+	def, found := e.m.LatestTable(schema + "." + name.Name.Name)
+	if !found {
+		return nil
+	}
+	al := name.Name.Name
+	if alias != nil {
+		al = alias.Name
+	}
+	return &tableOrigin{def: def, alias: al}
+}
+
+func checkStmt(env checkEnv, st syntax.Statement) {
 	switch s := st.(type) {
 	case *syntax.Query:
-		checkQuery(op, roles, hasAdmin, hasMonitor, hasReadAll, readAllOnly, hasTenant, s, s.CrossTenant, m, findings, allows)
+		checkQuery(env.withCross(s.CrossTenant), s)
 	case *syntax.Explain:
-		checkStmt(op, roles, hasAdmin, hasMonitor, hasReadAll, readAllOnly, hasTenant, s.Statement, m, findings, allows)
-	case *syntax.Insert:
-		if s.Query != nil {
-			checkQuery(op, roles, hasAdmin, hasMonitor, hasReadAll, readAllOnly, hasTenant, s.Query, s.Query.CrossTenant, m, findings, allows)
+		checkStmt(env, s.Statement)
+	case *syntax.StartJob:
+		checkStmt(env.withCross(s.CrossTenant), s.Statement)
+	case *syntax.Update:
+		origin := env.resolveOrigin(s.Table, s.Alias)
+		for _, a := range s.Set {
+			checkExpr(env, a.Value, origin)
 		}
+		checkExpr(env, s.Where, origin)
+		checkOrder(env, s.OrderBy, s.OrderSwitch, origin)
+		checkExpr(env, s.Limit, origin)
+		checkSelectItems(env, s.Returning, origin)
+	case *syntax.Delete:
+		var origin *tableOrigin
+		if s.DeadLetters == nil {
+			origin = env.resolveOrigin(s.Table, s.Alias)
+		}
+		checkExpr(env, s.Where, origin)
+		checkOrder(env, s.OrderBy, s.OrderSwitch, origin)
+		checkExpr(env, s.Limit, origin)
+		checkSelectItems(env, s.Returning, origin)
+	case *syntax.Insert:
+		for _, row := range s.Values {
+			for _, expr := range row {
+				checkExpr(env, expr, nil)
+			}
+		}
+		if s.Query != nil {
+			checkQuery(env.withCross(s.Query.CrossTenant), s.Query)
+		}
+		var origin *tableOrigin
+		if s.DeadLetters == nil {
+			origin = env.resolveOrigin(s.Table, nil)
+		}
+		if s.OnConflict != nil {
+			for _, a := range s.OnConflict.Set {
+				checkExpr(env, a.Value, origin)
+			}
+			checkExpr(env, s.OnConflict.Where, origin)
+		}
+		checkSelectItems(env, s.Returning, origin)
 	default:
 		syntax.Walk(st, func(n syntax.Node) syntax.WalkAction {
 			if q, ok := n.(*syntax.Query); ok {
-				checkQuery(op, roles, hasAdmin, hasMonitor, hasReadAll, readAllOnly, hasTenant, q, q.CrossTenant, m, findings, allows)
+				checkQuery(env.withCross(q.CrossTenant), q)
 				return syntax.WalkSkip
 			}
 			return syntax.WalkContinue
@@ -86,164 +177,225 @@ func checkStmt(
 	}
 }
 
-func checkQuery(
-	op history.Op,
-	roles []authz.RoleName,
-	hasAdmin, hasMonitor, hasReadAll, readAllOnly, hasTenant bool,
-	q *syntax.Query,
-	cross bool,
-	m checkcore.ModelView,
-	findings *checkcore.Findings,
-	allows GrantFunc,
-) {
+func checkQuery(env checkEnv, q *syntax.Query) {
 	for _, cte := range q.With {
 		if cte != nil && cte.Query != nil {
-			checkQuery(op, roles, hasAdmin, hasMonitor, hasReadAll, readAllOnly, hasTenant, cte.Query, cross || cte.Query.CrossTenant, m, findings, allows)
+			checkQuery(env.withCross(cte.Query.CrossTenant), cte.Query)
 		}
 	}
-	for _, sel := range q.Selects {
+	var orderOrigin *tableOrigin
+	for i, sel := range q.Selects {
 		if sel == nil {
 			continue
 		}
-		checkSelect(op, roles, hasAdmin, hasMonitor, hasReadAll, readAllOnly, hasTenant, sel, cross, m, findings, allows)
+		orig := checkSelect(env, sel)
+		if i == 0 && len(q.Selects) == 1 {
+			orderOrigin = orig
+		}
 	}
+	checkOrder(env, q.OrderBy, q.OrderSwitch, orderOrigin)
+	checkExpr(env, q.Limit, orderOrigin)
 }
 
-func checkSelect(
-	op history.Op,
-	roles []authz.RoleName,
-	hasAdmin, hasMonitor, hasReadAll, readAllOnly, hasTenant bool,
-	sel *syntax.Select,
-	cross bool,
-	m checkcore.ModelView,
-	findings *checkcore.Findings,
-	allows GrantFunc,
-) {
-	var origin *catalog.Table
-	var originAlias string
+func checkSelect(env checkEnv, sel *syntax.Select) *tableOrigin {
+	var origin *tableOrigin
 	if sel.From != nil {
 		if tn, ok := sel.From.First.(*syntax.TableName); ok && tn.Name != nil {
 			if tn.Name.Schema != nil && tn.Name.Schema.Name == catalog.SystemName {
-				checkSystemView(op, hasAdmin, hasMonitor, readAllOnly, hasTenant, cross, tn.Name.Name.Name, findings)
-			} else if allows != nil && m != nil && !hasAdmin && !hasReadAll {
-				schema := catalog.PublicName
-				if tn.Name.Schema != nil {
-					schema = tn.Name.Schema.Name
-				}
-				if def, found := m.LatestTable(schema + "." + tn.Name.Name.Name); found {
-					d := def
-					origin = &d
-					originAlias = tn.Name.Name.Name
-					if tn.Alias != nil {
-						originAlias = tn.Alias.Name
-					}
-				}
+				checkSystemView(env, tn.Name.Name.Name)
+			} else {
+				origin = env.resolveOrigin(tn.Name, tn.Alias)
+			}
+		} else if tf, ok := sel.From.First.(*syntax.TableFunc); ok {
+			for _, arg := range tf.Args {
+				checkExpr(env, arg, nil)
+			}
+		}
+		if sel.From.Unnest != nil {
+			for _, arg := range sel.From.Unnest.Args {
+				checkExpr(env, arg, origin)
 			}
 		}
 	}
-	checkSub := func(n syntax.Node) syntax.WalkAction {
-		if sub, ok := n.(*syntax.Query); ok {
-			checkQuery(op, roles, hasAdmin, hasMonitor, hasReadAll, readAllOnly, hasTenant, sub, cross || sub.CrossTenant, m, findings, allows)
-			return syntax.WalkSkip
-		}
-		if origin != nil {
-			if ref, ok := n.(*syntax.ColumnRef); ok {
-				checkLinkPath(op, roles, origin, originAlias, ref.Parts, m, findings, allows)
-			}
-		}
-		return syntax.WalkContinue
-	}
-	for _, item := range sel.Items {
-		if item != nil && item.Expr != nil {
-			syntax.Walk(item.Expr, checkSub)
-		}
-	}
-	if sel.Where != nil {
-		syntax.Walk(sel.Where, checkSub)
-	}
-	if sel.Having != nil {
-		syntax.Walk(sel.Having, checkSub)
-	}
+	checkSelectItems(env, sel.Items, origin)
+	checkExpr(env, sel.Where, origin)
+	checkExpr(env, sel.Having, origin)
 	for _, g := range sel.GroupBy {
-		syntax.Walk(g, checkSub)
+		checkExpr(env, g, origin)
+	}
+	if sel.Fill != nil {
+		checkExpr(env, sel.Fill.From, origin)
+		checkExpr(env, sel.Fill.To, origin)
+		checkExpr(env, sel.Fill.Step, origin)
+		checkExpr(env, sel.Fill.TimeZone, origin)
+	}
+	return origin
+}
+
+func checkSelectItems(env checkEnv, items []*syntax.SelectItem, origin *tableOrigin) {
+	for _, item := range items {
+		if item != nil {
+			checkExpr(env, item.Expr, origin)
+		}
 	}
 }
 
-func checkSystemView(
-	op history.Op,
-	hasAdmin, hasMonitor, readAllOnly, hasTenant, cross bool,
-	name string,
-	findings *checkcore.Findings,
-) {
+func checkOrder(env checkEnv, items []*syntax.OrderItem, sw *syntax.OrderSwitch, origin *tableOrigin) {
+	for _, item := range items {
+		if item != nil {
+			checkExpr(env, item.Expr, origin)
+		}
+	}
+	if sw == nil {
+		return
+	}
+	checkExpr(env, sw.Param, origin)
+	checkExpr(env, sw.Default, origin)
+	for _, br := range sw.Branches {
+		if br == nil {
+			continue
+		}
+		checkExpr(env, br.Label, origin)
+		for _, item := range br.OrderBy {
+			if item != nil {
+				checkExpr(env, item.Expr, origin)
+			}
+		}
+	}
+}
+
+func checkExpr(env checkEnv, expr syntax.Expr, origin *tableOrigin) {
+	if expr == nil {
+		return
+	}
+	syntax.Walk(expr, func(n syntax.Node) syntax.WalkAction {
+		switch x := n.(type) {
+		case *syntax.Query:
+			checkQuery(env.withCross(x.CrossTenant), x)
+			return syntax.WalkSkip
+		case *syntax.Fold:
+			if origin != nil {
+				if ref, ok := x.First.(*syntax.ColumnRef); ok {
+					cur := checkLinkPath(env, origin, ref.Parts)
+					for _, st := range x.Steps {
+						switch st.Op {
+						case syntax.OpField:
+							if cur != nil && st.Name != nil {
+								cur = stepLinkTarget(env, cur, st.Name.Name)
+							}
+						case syntax.OpProject:
+							if cur != nil {
+								checkProjectItems(env, cur, st.Project)
+							}
+							cur = nil
+						case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
+							syntax.OpEq, syntax.OpNe, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
+							syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex:
+							checkExpr(env, st.Y, origin)
+							cur = nil
+						}
+					}
+					return syntax.WalkSkip
+				}
+			}
+		case *syntax.ColumnRef:
+			if origin != nil {
+				checkLinkPath(env, origin, x.Parts)
+			}
+		}
+		return syntax.WalkContinue
+	})
+}
+
+func checkSystemView(env checkEnv, name string) {
 	v, ok := systemviews.Lookup(name)
 	if !ok {
 		return
 	}
 	spec := catalog.SystemViewSpecOf(v)
 	mode := catalog.ModeNoTenant
-	if hasTenant {
+	if env.caller.hasTenant {
 		mode = catalog.ModeTenant
 	}
-	if cross {
+	if env.cross {
 		mode = catalog.ModeCrossTenant
 	}
 	if !spec.Allows(mode) {
-		findings.AddViolation("TN-3", "operation %d read system.%s in forbidden mode %d", op.ID, name, mode)
+		env.findings.AddViolation("TN-3", "operation %d read system.%s in forbidden mode %d", env.op.ID, name, mode)
 		return
 	}
-	if mode == catalog.ModeCrossTenant && !hasMonitor && !hasAdmin {
-		findings.AddViolation("TN-3", "operation %d read CROSS TENANT system.%s without monitor or admin role", op.ID, name)
+	if mode == catalog.ModeCrossTenant && !env.caller.hasMonitor && !env.caller.hasAdmin {
+		env.findings.AddViolation("TN-3", "operation %d read CROSS TENANT system.%s without monitor or admin role", env.op.ID, name)
 		return
 	}
-	if mode == catalog.ModeNoTenant && (spec.Category == authz.Category1B || spec.Category == authz.Category2) && readAllOnly {
-		findings.AddViolation("TN-3", "operation %d read system.%s with read_all alone", op.ID, name)
+	if mode == catalog.ModeNoTenant && env.caller.readAllOnly &&
+		(spec.Category == authz.Category1B || spec.Category == authz.Category2 || spec.Category == authz.Category4) {
+		env.findings.AddViolation("TN-3", "operation %d read system.%s with read_all alone", env.op.ID, name)
 	}
 }
 
-func checkLinkPath(
-	op history.Op,
-	roles []authz.RoleName,
-	origin *catalog.Table,
-	alias string,
-	parts []*syntax.Ident,
-	m checkcore.ModelView,
-	findings *checkcore.Findings,
-	allows GrantFunc,
-) {
+func stepLinkTarget(env checkEnv, cur *catalog.Table, name string) *catalog.Table {
+	lnk, ok := cur.LinkByName(name)
+	if !ok {
+		return nil
+	}
+	targetSchema := lnk.TargetSchema
+	if targetSchema == "" {
+		targetSchema = catalog.PublicName
+	}
+	sn, err1 := types.ParseName("schema", targetSchema)
+	on, err2 := types.ParseName("table", lnk.TargetName)
+	if err1 == nil && err2 == nil {
+		req := authz.RequiredPrivilege{
+			Privilege: authz.PrivSelect,
+			Target:    authz.TableTarget(sn, on),
+		}
+		if !env.allows(env.caller.roles, req) {
+			env.findings.AddViolation("TN-3", "operation %d traversed LINK %s to %s.%s without SELECT privilege", env.op.ID, lnk.Name, targetSchema, lnk.TargetName)
+			return nil
+		}
+	}
+	next, found := env.m.LatestTable(targetSchema + "." + lnk.TargetName)
+	if !found {
+		return nil
+	}
+	return &next
+}
+
+func checkLinkPath(env checkEnv, origin *tableOrigin, parts []*syntax.Ident) *catalog.Table {
 	if len(parts) < 2 {
-		return
+		return nil
 	}
 	idx := 0
-	if parts[0].Name == alias {
+	if parts[0].Name == origin.alias {
 		idx = 1
 	}
-	cur := origin
+	cur := &origin.def
 	for idx < len(parts) {
-		lnk, ok := cur.LinkByName(parts[idx].Name)
-		if !ok {
-			return
+		next := stepLinkTarget(env, cur, parts[idx].Name)
+		if next == nil {
+			return nil
 		}
-		targetSchema := lnk.TargetSchema
-		if targetSchema == "" {
-			targetSchema = catalog.PublicName
-		}
-		sn, err1 := types.ParseName("schema", targetSchema)
-		on, err2 := types.ParseName("table", lnk.TargetName)
-		if err1 == nil && err2 == nil {
-			req := authz.RequiredPrivilege{
-				Privilege: authz.PrivSelect,
-				Target:    authz.TableTarget(sn, on),
-			}
-			if !allows(roles, req) {
-				findings.AddViolation("TN-3", "operation %d traversed LINK %s to %s.%s without SELECT privilege", op.ID, lnk.Name, targetSchema, lnk.TargetName)
-				return
-			}
-		}
-		next, found := m.LatestTable(targetSchema + "." + lnk.TargetName)
-		if !found {
-			return
-		}
-		cur = &next
+		cur = next
 		idx++
+	}
+	return cur
+}
+
+func checkProjectItems(env checkEnv, cur *catalog.Table, items []*syntax.ProjectItem) {
+	for _, it := range items {
+		if it == nil {
+			continue
+		}
+		next := cur
+		for _, part := range it.Parts {
+			if next == nil {
+				break
+			}
+			next = stepLinkTarget(env, next, part.Name)
+		}
+		if next != nil && len(it.Items) > 0 {
+			checkProjectItems(env, next, it.Items)
+		}
 	}
 }

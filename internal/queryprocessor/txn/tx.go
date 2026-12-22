@@ -1084,16 +1084,6 @@ func (t *Tx) Catalog() catalog.Reader {
 // CatalogVersion returns the catalog version of the snapshot of t.
 func (t *Tx) CatalogVersion() logentry.LSN { return t.snaps.CatalogVersion() }
 
-// AuthSnapshot returns the decoded auth catalog snapshot at the snapshot of t,
-// without uncommitted writes of t.
-func AuthSnapshot(t *Tx) (catalog.AuthSnapshot, error) {
-	s, err := t.snaps.Live()
-	if err != nil {
-		return catalog.AuthSnapshot{}, err
-	}
-	return s.Catalog().Auth(s.Scan)
-}
-
 // WroteCatalog reports whether t wrote a key of the catalog. Its statements
 // then read the catalog of the writes of t, which no catalog version names.
 func (t *Tx) WroteCatalog() bool { return t.schema.wroteCatalog }

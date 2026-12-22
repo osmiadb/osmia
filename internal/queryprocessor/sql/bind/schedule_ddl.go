@@ -88,7 +88,9 @@ func schedule(name *syntax.ObjectName, c catalog.Reader) (*catalog.Schedule, cat
 // already has binds to Nothing, and the statement does not check the
 // settings.
 func (b ddlBinder) bindCreateSchedule(s *syntax.CreateSchedule) (Statement, error) {
-	b.s.out.recordSchemaPriv(authz.PrivCreate, schemaNameOf(s.Name))
+	if err := b.s.out.recordSchemaPriv(authz.PrivCreate, schemaNameOf(s.Name)); err != nil {
+		return nil, err
+	}
 	n, err := b.newObject(s.Name, s.IfNotExists, objSchedule)
 	if err != nil || n == nil {
 		return nothingOr(n, err)
@@ -108,7 +110,9 @@ func (b ddlBinder) bindCreateSchedule(s *syntax.CreateSchedule) (Statement, erro
 // ...). It reads the names and the definition of the Schedule through
 // Reads, so the transaction reads the definition that it changes.
 func (b ddlBinder) bindAlterSchedule(s *syntax.AlterSchedule) (Statement, error) {
-	b.s.out.recordSchemaPriv(authz.PrivAlter, schemaNameOf(s.Name))
+	if err := b.s.out.recordSchemaPriv(authz.PrivAlter, schemaNameOf(s.Name)); err != nil {
+		return nil, err
+	}
 	old, _, nsName, err := schedule(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -152,7 +156,9 @@ func setSchedule(def *catalog.Schedule, values map[string]ddlsettings.Value) err
 // Schedule, so CASCADE binds to the same. With IF EXISTS, a Schedule that
 // does not exist binds to Nothing.
 func (b ddlBinder) bindDropSchedule(s *syntax.DropSchedule) (Statement, error) {
-	b.s.out.recordSchemaPriv(authz.PrivDrop, schemaNameOf(s.Name))
+	if err := b.s.out.recordSchemaPriv(authz.PrivDrop, schemaNameOf(s.Name)); err != nil {
+		return nil, err
+	}
 	def, ns, nsName, err := schedule(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {

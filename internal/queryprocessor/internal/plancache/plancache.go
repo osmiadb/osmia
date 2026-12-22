@@ -14,6 +14,10 @@
 //   - Each shard independently keeps len(entries) <= Entries/shards and
 //     bytes <= bytesBound/shards via LRU eviction under its own mutex, starting
 //     no goroutine.
+//   - Even when LookupPlan or LookupPlanWithScan returns a bind error, the
+//     returned Cached.Bound still carries every authorization requirement
+//     collected so far; callers must authorize those requirements before
+//     returning the bind error.
 package plancache
 
 import (
@@ -135,10 +139,23 @@ type planEntry struct {
 	filler tenant.Key
 }
 
+// requiredPrivilegeBytes and sysviewReqBytes estimate the per-entry heap
+// footprint of Bound.Privileges and Bound.Sysviews entries (including
+// optional LinkPath header overhead; LinkPath string bytes are added below).
+const (
+	requiredPrivilegeBytes = 128
+	sysviewReqBytes        = 88
+)
+
 func planEntryBytes(sql string, b *Bound) int {
 	size := 1<<10 + 32*len(sql)
 	if b != nil {
-		size += 64 * (len(b.Privileges) + len(b.Sysviews))
+		size += requiredPrivilegeBytes*len(b.Privileges) + sysviewReqBytes*len(b.Sysviews)
+		for _, p := range b.Privileges {
+			if lp, ok := p.LinkPath.Get(); ok {
+				size += len(lp.String())
+			}
+		}
 	}
 	return size
 }
@@ -205,6 +222,8 @@ func (c *Cache) lookup(tx BindSource, scan catalog.Scan, parsed *syntax.Parsed, 
 // LookupPlan returns the Cached plan for parsed in tx, reusing reuse when tx
 // has the same catalog version and has not written the catalog. On a bind
 // error, the returned Cached still holds collected authorization requirements.
+// DROP SCHEMA CASCADE requires a catalog scanner via LookupPlanWithScan and
+// fails closed with INTERNAL when called through LookupPlan.
 func (c *Cache) LookupPlan(tx BindSource, parsed *syntax.Parsed, req bind.Request, reuse *Reused) (Cached, error) {
 	return c.LookupPlanWithScan(tx, nil, parsed, req, reuse)
 }

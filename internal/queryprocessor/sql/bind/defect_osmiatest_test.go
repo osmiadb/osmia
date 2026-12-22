@@ -11,24 +11,38 @@ import (
 
 func TestAuthSkipsLinkSelectDefect(t *testing.T) {
 	pc, _ := newPrivCatalog(t)
-	parentTarget := authz.TableTarget(vn(t, "schema", "other"), vn(t, "table", "parent"))
+	oth := vn(t, "schema", "other")
+	parentTarget := authz.TableTarget(oth, vn(t, "table", "parent"))
+	grandTarget := authz.TableTarget(oth, vn(t, "table", "grand"))
 
-	b, err := bindPriv(t, pc, "SELECT c.p.id FROM public.child AS c", Request{})
-	if err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		sql  string
+		want authz.PrivilegeTarget
+	}{
+		{"SELECT c.p.id FROM public.child AS c", parentTarget},
+		{"SELECT c.p.g.id FROM public.child AS c", grandTarget},
+		{"SELECT c.p.(g.id) FROM public.child AS c", grandTarget},
 	}
-	if !hasPriv(b, authz.PrivSelect, parentTarget) {
-		t.Fatalf("without defect expected SELECT on other.parent: %+v", b.Privileges)
+	for _, tc := range cases {
+		b, err := bindPriv(t, pc, tc.sql, Request{})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.sql, err)
+		}
+		if !hasPriv(b, authz.PrivSelect, tc.want) {
+			t.Fatalf("%s without defect expected SELECT on target: %+v", tc.sql, b.Privileges)
+		}
 	}
 
 	testport.SetDefect(testport.AuthSkipsLinkSelect, true)
 	t.Cleanup(func() { testport.SetDefect(testport.AuthSkipsLinkSelect, false) })
 
-	b, err = bindPriv(t, pc, "SELECT c.p.id FROM public.child AS c", Request{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if hasPriv(b, authz.PrivSelect, parentTarget) {
-		t.Fatalf("with auth_skips_link_select defect unexpectedly recorded SELECT on other.parent: %+v", b.Privileges)
+	for _, tc := range cases {
+		b, err := bindPriv(t, pc, tc.sql, Request{})
+		if err != nil {
+			t.Fatalf("%s with defect: %v", tc.sql, err)
+		}
+		if hasPriv(b, authz.PrivSelect, tc.want) {
+			t.Fatalf("%s with auth_skips_link_select defect unexpectedly recorded SELECT on target: %+v", tc.sql, b.Privileges)
+		}
 	}
 }

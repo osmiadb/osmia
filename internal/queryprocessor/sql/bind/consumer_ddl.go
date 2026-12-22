@@ -97,9 +97,13 @@ func consumer(name *syntax.ObjectName, c catalog.Reader) (*catalog.Consumer, cat
 // A Consumer of a Stream with TENANT KEY takes max_inflight_per_tenant, and
 // a Consumer of a Stream without it takes max_inflight.
 func (b ddlBinder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, error) {
-	b.s.out.recordSchemaPriv(authz.PrivCreate, schemaNameOf(s.Name))
+	if err := b.s.out.recordSchemaPriv(authz.PrivCreate, schemaNameOf(s.Name)); err != nil {
+		return nil, err
+	}
 	if s.Stream != nil {
-		b.s.out.recordEventPriv(authz.PrivSubscribe, catalog.KindStream, schemaNameOf(s.Stream), s.Stream.Name.Name)
+		if err := b.s.out.recordEventPriv(authz.PrivSubscribe, eventStream, schemaNameOf(s.Stream), s.Stream.Name.Name); err != nil {
+			return nil, err
+		}
 	}
 	n, err := b.newObject(s.Name, s.IfNotExists, objConsumer)
 	if err != nil || n == nil {
@@ -139,7 +143,9 @@ func (b ddlBinder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, erro
 // Consumer takes the one of max_inflight_per_tenant and max_inflight that
 // it has. START AT does not change after CREATE CONSUMER.
 func (b ddlBinder) bindAlterConsumer(s *syntax.AlterConsumer) (Statement, error) {
-	b.s.out.recordSchemaPriv(authz.PrivAlter, schemaNameOf(s.Name))
+	if err := b.s.out.recordSchemaPriv(authz.PrivAlter, schemaNameOf(s.Name)); err != nil {
+		return nil, err
+	}
 	old, _, nsName, err := consumer(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -226,7 +232,9 @@ func sizeSetting(v ddlsettings.Value) opt.Val[uint64] {
 // Consumer, so CASCADE binds to the same. With IF EXISTS, a Consumer that
 // does not exist binds to Nothing.
 func (b ddlBinder) bindDropConsumer(s *syntax.DropConsumer) (Statement, error) {
-	b.s.out.recordSchemaPriv(authz.PrivDrop, schemaNameOf(s.Name))
+	if err := b.s.out.recordSchemaPriv(authz.PrivDrop, schemaNameOf(s.Name)); err != nil {
+		return nil, err
+	}
 	def, ns, nsName, err := consumer(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {

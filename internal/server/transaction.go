@@ -96,6 +96,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		return end, err
 	})
 	if err != nil {
+		err = s.recordIfAuthFailure(err)
 		if _, isDBErr := errors.AsType[*dberr.Error](err); isDBErr {
 			return err
 		}

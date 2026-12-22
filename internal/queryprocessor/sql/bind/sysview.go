@@ -60,7 +60,9 @@ func (b queryBinder) systemView(name *syntax.TableName, sc *scope) (Source, erro
 	if !spec.Allows(mode) {
 		return nil, viewMode(v, spec, mode)
 	}
-	b.s.out.recordSysview(v, spec.Category, mode)
+	if err := b.s.out.recordSysview(v, spec.Category, mode); err != nil {
+		return nil, err
+	}
 	if !spec.Built {
 		return nil, notBuilt(dberr.Sprintf("this server does not build the view %s", fullViewID))
 	}

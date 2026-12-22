@@ -3,23 +3,23 @@ package rangegen_test
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
 	"strconv"
 	"testing"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
-	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -29,55 +29,38 @@ import (
 	"github.com/osmiadb/osmia/test/rangegen"
 )
 
-type testAuthSnapshot struct {
-	entry authz.TokenEntry
-}
-
-func (s testAuthSnapshot) AuthEnabled() bool { return true }
-func (s testAuthSnapshot) LookupTokenByDigest(d authz.TokenDigest) (authz.TokenEntry, bool) {
-	if d == s.entry.Digest {
-		return s.entry, true
-	}
-	return authz.TokenEntry{}, false
-}
-func (s testAuthSnapshot) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
-	if id == s.entry.ID {
-		return s.entry, true
-	}
-	return authz.TokenEntry{}, false
-}
-func (s testAuthSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName { return direct }
-func (s testAuthSnapshot) HasPrivilege(roles []authz.RoleName, _ authz.RequiredPrivilege) bool {
-	return slices.Contains(roles, authz.RoleAdmin())
-}
-
-func testDataTxCap(t *testing.T, tn tenant.Key) auth.DataTxCap {
+func mintTestAdminPrincipal(t *testing.T, e *testNodeEnv) auth.LivePrincipal {
 	t.Helper()
 	var rawBytes [32]byte
 	rawBytes[0] = 0x52
 	raw := "osmia_tok_" + base64.RawURLEncoding.EncodeToString(rawBytes[:])
 	sum := sha256.Sum256([]byte(raw))
-	name, err := authz.ParseTokenName("test_tok")
-	if err != nil {
-		t.Fatal(err)
+	sql := "CREATE TOKEN test_admin WITH (role = 'admin', sha256 = '" + hex.EncodeToString(sum[:]) + "')"
+	if _, _, err := e.p.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{{SQL: sql}}, nil, nil); err != nil {
+		t.Fatalf("create test admin token: %v", err)
 	}
-	snap := testAuthSnapshot{entry: authz.TokenEntry{
-		ID:         1,
-		Name:       name,
-		Role:       authz.RoleAdmin(),
-		Digest:     authz.NewTokenDigest(sum),
-		Generation: 1,
-		CreatedAt:  time.Unix(1, 0),
-	}}
-	p, af := auth.AuthenticateBearer(fencetoken.NewBearerSecret(raw), time.Unix(2, 0), snap)
+	if err := e.n.BootstrapAdmin(t.Context(), opt.None[fencetoken.StaticDigest]()); err != nil {
+		t.Fatalf("publish meta auth snapshot: %v", err)
+	}
+	snap, ok := e.n.AuthSnapshot()
+	if !ok {
+		t.Fatal("meta auth snapshot was not published after CREATE TOKEN")
+	}
+	now := clock.Real{}.Now()
+	p, af := auth.AuthenticateBearer(fencetoken.NewBearerSecret(raw), now, snap)
 	if af != nil {
 		t.Fatal(af)
 	}
-	lp, af := auth.VerifyLiveCredential(p, time.Unix(2, 0), snap)
+	lp, af := auth.VerifyLiveCredential(p, now, snap)
 	if af != nil {
 		t.Fatal(af)
 	}
-	c, err := auth.AuthorizeDataTx(lp, tn)
+	return lp
+}
+
+func (h *harness) dataTxCap(t *testing.T, tn tenant.Key) auth.DataTxCap {
+	t.Helper()
+	c, err := auth.AuthorizeDataTx(h.adminLP, tn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,6 +274,7 @@ func (m mismatch) String() string {
 type harness struct {
 	t            *testing.T
 	env          *testNodeEnv
+	adminLP      auth.LivePrincipal
 	cluster      *rangegen.Cluster
 	s0           *rangegen.ShadowDB
 	seedByTenant map[string][]string
@@ -300,11 +284,12 @@ type harness struct {
 func newHarness(t *testing.T, mode rangegen.Mode, seed uint64) *harness {
 	t.Helper()
 	env := openTestNode(t)
+	adminLP := mintTestAdminPrincipal(t, env)
 	env.execDDL(t, "CREATE TENANT TYPE IF NOT EXISTS "+rangegen.TenantType+" AS STRING")
 	cluster := rangegen.NewCluster(seed, mode, uint64(env.tenant(t, "x").TypeID()))
 	env.execDDL(t, cluster.CreateDDL()...)
 	s0, seedBatches := cluster.SeedDB()
-	h := &harness{t: t, env: env, cluster: cluster, s0: s0, seedByTenant: map[string][]string{}}
+	h := &harness{t: t, env: env, adminLP: adminLP, cluster: cluster, s0: s0, seedByTenant: map[string][]string{}}
 	for _, sb := range seedBatches {
 		env.execBatch(t, sb.Tenant, sb.SQLs...)
 		h.seedByTenant[sb.Tenant] = sb.SQLs
@@ -572,7 +557,7 @@ func (h *harness) checkProbe(sc *rangegen.Scenario, txARes *rangegen.TxShadowRes
 	h.logSeq++
 	tenID := h.env.tenant(t, sc.Tenant)
 	var gotTargetRows [][]rangegen.Value
-	commitErr := h.env.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tenID, Cap: testDataTxCap(t, tenID)}, func(tx *queryprocessor.Interactive) (queryprocessor.End, error) {
+	commitErr := h.env.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tenID, Cap: h.dataTxCap(t, tenID)}, func(tx *queryprocessor.Interactive) (queryprocessor.End, error) {
 		for _, ov := range sc.OverlaySteps {
 			if _, err := tx.Execute(queryprocessor.Step{SQL: ov.Spec.SQL, Params: toParamMap(t, ov.Spec)}); err != nil {
 				return queryprocessor.Rollback, err
@@ -641,7 +626,7 @@ func (h *harness) checkProbe(sc *rangegen.Scenario, txARes *rangegen.TxShadowRes
 		if err := h.env.p.Query(t.Context(), tenID, stmt.SQL, toParamMap(t, stmt), &qSink); err != nil {
 			fail("read_only", "read-only Query failed: %v", err)
 		}
-		if err := h.env.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tenID, Cap: testDataTxCap(t, tenID)}, func(tx *queryprocessor.Interactive) (queryprocessor.End, error) {
+		if err := h.env.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tenID, Cap: h.dataTxCap(t, tenID)}, func(tx *queryprocessor.Interactive) (queryprocessor.End, error) {
 			if _, err := tx.Execute(queryprocessor.Step{SQL: stmt.SQL, Params: toParamMap(t, stmt)}); err != nil {
 				return queryprocessor.Rollback, err
 			}

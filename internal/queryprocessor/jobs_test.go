@@ -65,7 +65,7 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 		{"a statement of operational control", tenant.Key{}, "PAUSE CONSUMER c", nil, reasons.InvalidRequest},
 		{"START JOB", tenant.Key{}, "START JOB DELETE FROM t", nil, reasons.InvalidRequest},
 	} {
-		wantReason(t, "ControlJob of "+c.name, l.ControlJob(c.tn, fencetoken.Digest{}, c.sql, c.params, internalcap.MintLoopbackJob()), c.want)
+		wantReason(t, "ControlJob of "+c.name, l.ControlJob(t.Context(), c.tn, fencetoken.Digest{}, c.sql, c.params, internalcap.MintLoopbackJob()), c.want)
 	}
 	for _, c := range []struct {
 		name   string

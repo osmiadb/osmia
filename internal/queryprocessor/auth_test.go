@@ -4,13 +4,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
-	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -138,16 +138,16 @@ func TestStage3To6PermissionDeniedPrecedesFenceAndUnimplemented(t *testing.T) {
 	// StartJob and ControlJob: PERMISSION_DENIED beats TENANT_FENCED and UNIMPLEMENTED.
 	err = f.l.StartJob(t.Context(), f.tn, fencetoken.Digest{}, "START JOB DELETE FROM r", nil, appJobCap)
 	wantReason(t, "StartJob PERMISSION_DENIED beats TENANT_FENCED", err, reasons.PermissionDenied)
-	err = f.l.ControlJob(f.tn, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, appJobCap)
+	err = f.l.ControlJob(t.Context(), f.tn, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, appJobCap)
 	wantReason(t, "ControlJob PERMISSION_DENIED beats TENANT_FENCED", err, reasons.PermissionDenied)
-	err = f.l.ControlJob(f.tn, ta, "PAUSE JOB 'j'", nil, appJobCap)
+	err = f.l.ControlJob(t.Context(), f.tn, ta, "PAUSE JOB 'j'", nil, appJobCap)
 	wantReason(t, "ControlJob PERMISSION_DENIED beats UNIMPLEMENTED", err, reasons.PermissionDenied)
 
 	// Mode 3 system view requires monitor or admin (read_all rejected).
 	err = queryWithCap(t, f.l, readerQueryCap, "CROSS TENANT SELECT fence_id FROM system.tenant_fences")
 	wantReason(t, "read_all on Mode 3 system.tenant_fences", err, reasons.PermissionDenied)
 
-	// Post-UNFENCE replay runs before auth check on cached 0x05 record.
+	// Post-UNFENCE replay runs before fence rejection on a cached 0x05 record.
 	batch(t, f.l, step("GRANT INSERT ON TABLE public.r TO app"))
 	_, appLP2 := mintNamedToken(t, f.l, "app", "tok_app_2", 33)
 	appDataCap2, err := auth.AuthorizeDataTx(appLP2, f.tn)
@@ -173,9 +173,8 @@ func TestStage3To6PermissionDeniedPrecedesFenceAndUnimplemented(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.ok("unfence", ta, step("UNFENCE TENANT"))
-	// Revoke INSERT after commit, then retry with the same key and fence token:
-	// replay path runs first and returns the cached response.
-	batch(t, f.l, step("REVOKE INSERT ON TABLE public.r FROM app"))
+	// Retry after UNFENCE with the same idempotency key and old fence token:
+	// replay path runs before fence rejection and returns the cached response.
 	_, _, err = f.l.ExecuteBatch(t.Context(), Batch{
 		Tenant: f.tn,
 		Steps:  []Step{step("INSERT INTO r (k) VALUES (9)")},
@@ -187,6 +186,7 @@ func TestStage3To6PermissionDeniedPrecedesFenceAndUnimplemented(t *testing.T) {
 		t.Fatalf("post-UNFENCE replay = (%q, %v), want (cached, nil)", replayed, err)
 	}
 	// Non-replayed request after REVOKE fails with PERMISSION_DENIED.
+	batch(t, f.l, step("REVOKE INSERT ON TABLE public.r FROM app"))
 	_, _, err = f.l.ExecuteBatch(t.Context(), Batch{
 		Tenant: f.tn,
 		Steps:  []Step{step("INSERT INTO r (k) VALUES (10)")},
@@ -194,9 +194,96 @@ func TestStage3To6PermissionDeniedPrecedesFenceAndUnimplemented(t *testing.T) {
 	})
 	wantReason(t, "non-replayed after REVOKE", err, reasons.PermissionDenied)
 
-	// Verify loopback cleanup succeeds.
 	batch(t, f.l, step("DROP TOKEN tok_app_2"))
-	_ = internalcap.MintLoopbackDataTx()
+}
+
+func TestInteractiveTransactionRevokeTakesEffectOnNextStatement(t *testing.T) {
+	f := newFenceTest(t)
+	batch(t, f.l,
+		step("CREATE ROLE writer"),
+		step("GRANT ANY TENANT ON TENANT TYPE tk_string TO writer"),
+		step("GRANT INSERT ON TABLE public.r TO writer"),
+	)
+	_, writerLP := mintNamedToken(t, f.l, "writer", "tok_writer", 41)
+	dc, err := auth.AuthorizeDataTx(writerLP, f.tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn, Cap: dc}, func(it *Interactive) (End, error) {
+		if _, err := it.Execute(step("INSERT INTO r (k) VALUES (1)")); err != nil {
+			t.Fatalf("first INSERT failed: %v", err)
+		}
+		batch(t, f.l, step("REVOKE INSERT ON TABLE public.r FROM writer"))
+		_, err := it.Execute(step("INSERT INTO r (k) VALUES (2)"))
+		return Rollback, err
+	})
+	wantReason(t, "INSERT #2 after REVOKE in open interactive transaction", err, reasons.PermissionDenied)
+}
+
+func TestControlJobAllowsJobAndSchemaAlterAndRejectsUnauthorized(t *testing.T) {
+	f := newFenceTest(t)
+	ta := testFenceToken(t, 1)
+	batch(t, f.l,
+		step("CREATE ROLE job_user"),
+		step("GRANT ANY TENANT ON TENANT TYPE tk_string TO job_user"),
+		step("GRANT JOB ON TABLE public.r TO job_user"),
+		step("CREATE ROLE alter_user"),
+		step("GRANT ANY TENANT ON TENANT TYPE tk_string TO alter_user"),
+		step("GRANT ALTER ON SCHEMA public TO alter_user"),
+		step("CREATE ROLE viewer"),
+		step("GRANT ANY TENANT ON TENANT TYPE tk_string TO viewer"),
+		step("GRANT SELECT ON TABLE public.r TO viewer"),
+	)
+	_, jobLP := mintNamedToken(t, f.l, "job_user", "tok_job", 51)
+	_, alterLP := mintNamedToken(t, f.l, "alter_user", "tok_alter", 52)
+	_, viewerLP := mintNamedToken(t, f.l, "viewer", "tok_viewer", 53)
+	jobCap, err := auth.AuthorizeJob(jobLP, f.tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alterCap, err := auth.AuthorizeJob(alterLP, f.tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewerCap, err := auth.AuthorizeJob(viewerLP, f.tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f.ok("fence tenant", ta, step("FENCE TENANT"))
+
+	// Unauthorized caller gets PERMISSION_DENIED before TENANT_FENCED / UNIMPLEMENTED.
+	wantReason(t, "viewer RESUME JOB", f.l.ControlJob(t.Context(), f.tn, fencetoken.Digest{}, "RESUME JOB 'j'", nil, viewerCap), reasons.PermissionDenied)
+	wantReason(t, "viewer PAUSE JOB", f.l.ControlJob(t.Context(), f.tn, ta, "PAUSE JOB 'j'", nil, viewerCap), reasons.PermissionDenied)
+
+	// Non-admin JOB holder and schema ALTER holder pass auth and reach fence / UNIMPLEMENTED.
+	wantReason(t, "job holder RESUME JOB without token", f.l.ControlJob(t.Context(), f.tn, fencetoken.Digest{}, "RESUME JOB 'j'", nil, jobCap), reasons.TenantFenced)
+	wantReason(t, "job holder PAUSE JOB", f.l.ControlJob(t.Context(), f.tn, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, jobCap), reasons.Unimplemented)
+	wantReason(t, "alter holder PAUSE JOB", f.l.ControlJob(t.Context(), f.tn, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, alterCap), reasons.Unimplemented)
+}
+
+func TestPermissionDeniedMessageIncludesPrivilegeObjectAndLinkPath(t *testing.T) {
+	l := startLeader(t, newEnv(t, true))
+	batch(t, l,
+		step("CREATE SCHEMA other"),
+		step("CREATE TABLE other.parent (id INT64, label STRING, PRIMARY KEY (id))"),
+		step("CREATE TABLE public.child (id INT64, pid INT64, LINK p (pid) TO other.parent, PRIMARY KEY (id))"),
+		step("CREATE ROLE app"),
+		step("GRANT SELECT ON TABLE public.child TO app"),
+	)
+	_, appLP := mintNamedToken(t, l, "app", "tok_link_app", 61)
+	qc, err := auth.AuthorizeQuery(appLP, tenant.Key{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = queryWithCap(t, l, qc, "SELECT c.p.label FROM public.child AS c")
+	wantReason(t, "LINK target SELECT denied", err, reasons.PermissionDenied)
+	msg := err.Error()
+	for _, want := range []string{"SELECT", "other.parent", "c.p"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("PERMISSION_DENIED message %q missing %q", msg, want)
+		}
+	}
 }
 
 func queryWithCap(t *testing.T, l *Processor, qc auth.QueryCap, sql string) error {

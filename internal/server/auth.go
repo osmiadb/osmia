@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/authfailures"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
@@ -137,29 +138,29 @@ func authInterceptor(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) c
 	}
 }
 
-func (s *databaseService) livePrincipal(ctx context.Context) (auth.LivePrincipal, bool, error) {
+func (s *databaseService) livePrincipal(ctx context.Context) (opt.Val[auth.LivePrincipal], error) {
 	if !s.d.Config.Auth {
-		return auth.LivePrincipal{}, false, nil
+		return opt.None[auth.LivePrincipal](), nil
 	}
 	p, ok := principalFromContext(ctx)
 	if !ok {
 		s.reg.AuthFailed(authfailures.TokenMissing)
-		return auth.LivePrincipal{}, true, dberr.New(reasons.Unauthenticated, "authentication failed")
+		return opt.None[auth.LivePrincipal](), dberr.New(reasons.Unauthenticated, "authentication failed")
 	}
 	ab, attached := s.gate.Auth()
 	if !attached {
-		return auth.LivePrincipal{}, true, dberr.New(reasons.LeaderUnavailable, "the server is starting and has not opened its data")
+		return opt.None[auth.LivePrincipal](), dberr.New(reasons.LeaderUnavailable, "the server is starting and has not opened its data")
 	}
 	snap, hasSnap := ab.AuthSnapshot()
 	if !hasSnap {
-		return auth.LivePrincipal{}, true, dberr.New(reasons.LeaderUnavailable, "the server is starting and has not opened its data")
+		return opt.None[auth.LivePrincipal](), dberr.New(reasons.LeaderUnavailable, "the server is starting and has not opened its data")
 	}
 	lp, af := auth.VerifyLiveCredential(p, s.d.Clock.Now(), snap)
 	if af != nil {
 		s.reg.AuthFailed(af.Cause)
-		return auth.LivePrincipal{}, true, af
+		return opt.None[auth.LivePrincipal](), af
 	}
-	return lp, true, nil
+	return opt.Some(lp), nil
 }
 
 func (s *databaseService) recordIfAuthFailure(err error) error {
@@ -170,11 +171,12 @@ func (s *databaseService) recordIfAuthFailure(err error) error {
 }
 
 func (s *databaseService) catalogTxCap(ctx context.Context) (auth.CatalogTxCap, error) {
-	lp, enabled, err := s.livePrincipal(ctx)
+	lpOpt, err := s.livePrincipal(ctx)
 	if err != nil {
 		return auth.CatalogTxCap{}, err
 	}
-	if !enabled {
+	lp, ok := lpOpt.Get()
+	if !ok {
 		return internalcap.MintLoopbackCatalogTx(), nil
 	}
 	c, err := auth.AuthorizeCatalogTx(lp)
@@ -182,11 +184,12 @@ func (s *databaseService) catalogTxCap(ctx context.Context) (auth.CatalogTxCap, 
 }
 
 func (s *databaseService) dataTxCap(ctx context.Context, tn tenant.Key) (auth.DataTxCap, error) {
-	lp, enabled, err := s.livePrincipal(ctx)
+	lpOpt, err := s.livePrincipal(ctx)
 	if err != nil {
 		return auth.DataTxCap{}, err
 	}
-	if !enabled {
+	lp, ok := lpOpt.Get()
+	if !ok {
 		return internalcap.MintLoopbackDataTx(), nil
 	}
 	c, err := auth.AuthorizeDataTx(lp, tn)
@@ -194,11 +197,12 @@ func (s *databaseService) dataTxCap(ctx context.Context, tn tenant.Key) (auth.Da
 }
 
 func (s *databaseService) queryCap(ctx context.Context, tn tenant.Key) (auth.QueryCap, error) {
-	lp, enabled, err := s.livePrincipal(ctx)
+	lpOpt, err := s.livePrincipal(ctx)
 	if err != nil {
 		return auth.QueryCap{}, err
 	}
-	if !enabled {
+	lp, ok := lpOpt.Get()
+	if !ok {
 		return internalcap.MintLoopbackQuery(), nil
 	}
 	c, err := auth.AuthorizeQuery(lp, tn)
@@ -206,11 +210,12 @@ func (s *databaseService) queryCap(ctx context.Context, tn tenant.Key) (auth.Que
 }
 
 func (s *databaseService) jobCap(ctx context.Context, tn tenant.Key) (auth.JobCap, error) {
-	lp, enabled, err := s.livePrincipal(ctx)
+	lpOpt, err := s.livePrincipal(ctx)
 	if err != nil {
 		return auth.JobCap{}, err
 	}
-	if !enabled {
+	lp, ok := lpOpt.Get()
+	if !ok {
 		return internalcap.MintLoopbackJob(), nil
 	}
 	c, err := auth.AuthorizeJob(lp, tn)

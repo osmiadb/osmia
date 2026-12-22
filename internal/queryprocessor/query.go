@@ -3,7 +3,6 @@ package queryprocessor
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
@@ -88,7 +87,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 			Lead:      p.lead,
 			Prepare: func(bindTx *multiview.MetaBindView) (multiview.PreparedScatter, error) {
 				cp, bindErr := p.plans.LookupPlan(bindTx, parsed, bind.Request{Scope: bind.ScopeOf(bindTx.Tenant()), Query: true, ReadOnly: true, Paginated: page.Size > 0}, nil)
-				if err := authorizeQueryBound(bindTx.AuthSnapshot, cap, p.wall.Now(), bindTx.Tenant(), parsed.Statement.Kind(), cp.Bound); err != nil {
+				if err := p.auth.query(bindTx.AuthSnapshot, cap, bindTx.Tenant(), parsed.Statement.Kind(), cp.Bound); err != nil {
 					return multiview.PreparedScatter{}, err
 				}
 				if bindErr != nil {
@@ -120,7 +119,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 	if err := p.catchUpCatalog(ctx, shardmap.GlobalID); err != nil {
 		return exec.PageTokens{}, err
 	}
-	return p.queryPage(ctx, req, parsed, params, page, cap, p.wall.Now(), out)
+	return p.queryPage(ctx, req, parsed, params, page, cap, p.auth, out)
 }
 
 // queryTarget returns the scope of a Query with the tenant tn of the
@@ -174,7 +173,7 @@ func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fe
 		reportCatalogVersion(ctx, s.Catalog().Version())
 		return nil
 	}
-	return p.queryPageOn(s, shared, req, parsed, params, page, cap, p.wall.Now(), admit, out)
+	return p.queryPageOn(s, shared, req, parsed, params, page, cap, p.auth, admit, out)
 }
 
 // LSN is the position of an entry in the log of a shard.
@@ -203,7 +202,7 @@ func reportCatalogVersion(ctx context.Context, ver logentry.LSN) {
 // queryPage runs the parsed query of the request req with the values params of
 // its parameters and optional pagination on the state at the LSN that the
 // Journal committed, passing its result to out.
-func (r *reader) queryPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, cap auth.QueryCap, now time.Time, out exec.Rows) (exec.PageTokens, error) {
+func (r *reader) queryPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, cap auth.QueryCap, az authorizer, out exec.Rows) (exec.PageTokens, error) {
 	s, err := r.confirmedSnapshot(ctx, 0)
 	if err != nil {
 		return exec.PageTokens{}, err
@@ -212,17 +211,17 @@ func (r *reader) queryPage(ctx context.Context, req *account.Request, parsed *sy
 		reportCatalogVersion(ctx, s.Catalog().Version())
 		return nil
 	}
-	return r.queryPageOn(s, nil, req, parsed, params, page, cap, now, admit, out)
+	return r.queryPageOn(s, nil, req, parsed, params, page, cap, az, admit, out)
 }
 
-func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, cap auth.QueryCap, now time.Time, admit func() error, out exec.Rows) (exec.PageTokens, error) {
+func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, cap auth.QueryCap, az authorizer, admit func() error, out exec.Rows) (exec.PageTokens, error) {
 	q := multiview.NewSingleView(s, shared, req)
 	r.snapshots.Watch(s.Entry(), snapshots.HolderQuery, q.Expire)
 	if shared != nil {
 		shared.Registry().Watch(shared.Entry(), snapshots.HolderQuery, q.Expire)
 	}
 	cp, bindErr := r.plans.LookupPlan(q, parsed, bind.Request{Scope: bind.ScopeOf(q.Tenant()), Query: true, ReadOnly: true, Paginated: page.Size > 0}, nil)
-	err := authorizeQueryBound(q.AuthSnapshot, cap, now, q.Tenant(), parsed.Statement.Kind(), cp.Bound)
+	err := az.query(q.AuthSnapshot, cap, q.Tenant(), parsed.Statement.Kind(), cp.Bound)
 	if err == nil && admit != nil {
 		err = admit()
 	}

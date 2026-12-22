@@ -174,9 +174,9 @@ func TestTheFenceOfATenantGatesItsRequests(t *testing.T) {
 	f.wantFenced("a read-only batch without a token", err, first[0])
 	f.wantFenced("StartJob without a token", f.l.StartJob(t.Context(), f.tn, none, "START JOB DELETE FROM r", nil, internalcap.MintLoopbackJob()), first[0])
 	wantReason(t, "StartJob with the token of the fence", f.l.StartJob(t.Context(), f.tn, ta, "START JOB DELETE FROM r", nil, internalcap.MintLoopbackJob()), reasons.Unimplemented)
-	wantReason(t, "PAUSE JOB without a token", f.l.ControlJob(f.tn, none, "PAUSE JOB 'j'", nil, internalcap.MintLoopbackJob()), reasons.Unimplemented)
-	f.wantFenced("PAUSE JOB with another token", f.l.ControlJob(f.tn, tb, "PAUSE JOB 'j'", nil, internalcap.MintLoopbackJob()), first[0])
-	f.wantFenced("RESUME JOB without a token", f.l.ControlJob(f.tn, none, "RESUME JOB 'j'", nil, internalcap.MintLoopbackJob()), first[0])
+	wantReason(t, "PAUSE JOB without a token", f.l.ControlJob(t.Context(), f.tn, none, "PAUSE JOB 'j'", nil, internalcap.MintLoopbackJob()), reasons.Unimplemented)
+	f.wantFenced("PAUSE JOB with another token", f.l.ControlJob(t.Context(), f.tn, tb, "PAUSE JOB 'j'", nil, internalcap.MintLoopbackJob()), first[0])
+	f.wantFenced("RESUME JOB without a token", f.l.ControlJob(t.Context(), f.tn, none, "RESUME JOB 'j'", nil, internalcap.MintLoopbackJob()), first[0])
 
 	f.wantFenced("FENCE TENANT with another token", f.run(tb, step("FENCE TENANT")), first[0])
 	f.wantFenced("FENCE TENANT REPLACE of another fence ID", f.run(tb, step("FENCE TENANT REPLACE $p1", types.UUIDValue(uuid.Max()))), first[0])
@@ -384,7 +384,7 @@ func TestTheFenceOfTheLastEntryFailsWithoutTheLeadership(t *testing.T) {
 	wantReason(t, "a statement without the leadership", err, reasons.LeaderUnavailable)
 	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn, Cap: internalcap.MintLoopbackDataTx()}, func(*Interactive) (End, error) { return Commit, nil })
 	wantReason(t, "a commit without the leadership", err, reasons.LeaderUnavailable)
-	wantReason(t, "RESUME JOB without the leadership", f.l.ControlJob(f.tn, ta, "RESUME JOB 'j'", nil, internalcap.MintLoopbackJob()), reasons.LeaderUnavailable)
+	wantReason(t, "RESUME JOB without the leadership", f.l.ControlJob(t.Context(), f.tn, ta, "RESUME JOB 'j'", nil, internalcap.MintLoopbackJob()), reasons.LeaderUnavailable)
 }
 
 // An interactive transaction checks the fence of the last entry at each
@@ -541,7 +541,7 @@ func TestAdmitBatchFailsWhenSnapshotExpiredOrContextCanceled(t *testing.T) {
 			req := account.NewRequest(ctx, f.tn, account.User)
 			tx := txn.New(snap, nil, req)
 			defer func() { _ = tx.Close() }()
-			_, _, err := f.l.admitBatch(tx, &batchRun{req: req, parsed: []*syntax.Parsed{parsed}})
+			_, _, err := f.l.admitBatch(ctx, tx, &batchRun{req: req, parsed: []*syntax.Parsed{parsed}, auth: DataBatch(internalcap.MintLoopbackDataTx())})
 			if tc.wantSnapshot {
 				wantReason(t, tc.name, err, reasons.SnapshotExpired)
 			} else if !errors.Is(err, context.Canceled) {

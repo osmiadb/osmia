@@ -112,7 +112,9 @@ func (b dmlBinder) bindSetAutoIncrement(s *syntax.SetAutoIncrement) (Statement, 
 	if err != nil {
 		return nil, err
 	}
-	b.s.out.recordTablePriv(authz.PrivInsert, t.Schema, t.Object)
+	if err := b.s.out.recordTablePriv(authz.PrivInsert, t.Schema, t.Object); err != nil {
+		return nil, err
+	}
 	pos, ok := t.Def.ColumnIndexByName(s.Column.Name)
 	if !ok {
 		return nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(t.NameIdent, dberr.IdentOf(s.Column)))

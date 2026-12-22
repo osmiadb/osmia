@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // bindInsert binds INSERT INTO <table> [(<column>, ...)] VALUES (...), ...
@@ -26,11 +27,17 @@ func (b dmlBinder) bindInsert(s *syntax.Insert) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	b.s.out.recordTablePriv(authz.PrivInsert, t.Schema, t.Object)
+	if err := b.s.out.recordTablePriv(authz.PrivInsert, t.Schema, t.Object); err != nil {
+		return nil, err
+	}
 	if b.s.ec.job {
-		b.s.out.recordTablePriv(authz.PrivJob, t.Schema, t.Object)
+		if err := b.s.out.recordTablePriv(authz.PrivJob, t.Schema, t.Object); err != nil {
+			return nil, err
+		}
 		if s.Query != nil {
-			b.recordInsertSelectJobSource(s.Query, false)
+			if err := b.recordInsertSelectJobSource(s.Query, b.s.ec.cross); err != nil {
+				return nil, err
+			}
 		}
 		if s.Query == nil {
 			return nil, dberr.New(reasons.InvalidRequest, "START JOB takes INSERT ... SELECT, and no INSERT ... VALUES; send the INSERT with ExecuteTx")
@@ -40,6 +47,21 @@ func (b dmlBinder) bindInsert(s *syntax.Insert) (Statement, error) {
 		}
 		if hasStandaloneUnnest(s.Query) {
 			return nil, dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT cannot read a standalone unnest in FROM; read a table in FROM, optionally with a second unnest after a comma")
+		}
+		sc := newScope(nil)
+		if targets, terr := insertColumns(s.Columns, t.row()); terr == nil {
+			sc.level.targets = make([]types.Type, len(targets))
+			for i, pos := range targets {
+				sc.level.targets[i] = t.row().cols[pos].Type
+			}
+		}
+		if _, _, _, err := b.bindRowQuery(s.Query, sc); err != nil {
+			return nil, err
+		}
+		if s.OnConflict != nil {
+			if _, err := b.onConflict(s.OnConflict, t); err != nil {
+				return nil, err
+			}
 		}
 		return nil, notBuilt(dberr.Sprintf("this server does not run the job of START JOB INSERT"))
 	}
@@ -167,9 +189,13 @@ func (b dmlBinder) bindUpdate(s *syntax.Update) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	b.s.out.recordTablePriv(authz.PrivUpdate, t.Schema, t.Object)
+	if err := b.s.out.recordTablePriv(authz.PrivUpdate, t.Schema, t.Object); err != nil {
+		return nil, err
+	}
 	if b.s.ec.job {
-		b.s.out.recordTablePriv(authz.PrivJob, t.Schema, t.Object)
+		if err := b.s.out.recordTablePriv(authz.PrivJob, t.Schema, t.Object); err != nil {
+			return nil, err
+		}
 	}
 	if t.Checks, err = b.rowChecks(t.row()); err != nil {
 		return nil, err
@@ -276,9 +302,13 @@ func (b dmlBinder) bindDelete(s *syntax.Delete) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	b.s.out.recordTablePriv(authz.PrivDelete, t.Schema, t.Object)
+	if err := b.s.out.recordTablePriv(authz.PrivDelete, t.Schema, t.Object); err != nil {
+		return nil, err
+	}
 	if b.s.ec.job {
-		b.s.out.recordTablePriv(authz.PrivJob, t.Schema, t.Object)
+		if err := b.s.out.recordTablePriv(authz.PrivJob, t.Schema, t.Object); err != nil {
+			return nil, err
+		}
 	}
 	if s.Alias != nil {
 		t.As = s.Alias.Name
@@ -308,7 +338,9 @@ func (b dmlBinder) bindTruncateTable(s *syntax.TruncateTable) (Statement, error)
 	if err != nil {
 		return nil, err
 	}
-	b.s.out.recordTablePriv(authz.PrivTruncate, t.Schema, t.Object)
+	if err := b.s.out.recordTablePriv(authz.PrivTruncate, t.Schema, t.Object); err != nil {
+		return nil, err
+	}
 	return &TruncateTable{Table: t}, nil
 }
 
@@ -316,7 +348,9 @@ func (b dmlBinder) bindTruncateTable(s *syntax.TruncateTable) (Statement, error)
 // tenant of the request, which exec.Check requires, and names none itself.
 func (b dmlBinder) bindPurgeTenant(s *syntax.PurgeTenant) (Statement, error) {
 	if typeID, ok := b.s.cfg.scope.TenantType.Get(); ok {
-		b.s.out.recordTenantTypePriv(authz.PrivPurge, typeID)
+		if err := b.s.out.recordTenantTypePriv(authz.PrivPurge, typeID); err != nil {
+			return nil, err
+		}
 	}
 	return &PurgeTenant{Force: s.Force}, nil
 }

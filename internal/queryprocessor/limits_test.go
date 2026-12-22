@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
@@ -150,7 +151,7 @@ func TestABatchAbortedAtTheBudgetOfTheHistoryRunsAgain(t *testing.T) {
 		t.Fatalf("the commit of A at the budget of the history = %v, want errHistoryLimit, which is a conflict", err)
 	}
 	writes := []Step{step("INSERT INTO x (id) VALUES (1)")}
-	if _, err := l.runConcurrent(t.Context(), &batchRun{plans: &plancache.Cache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, writes), steps: writes, limited: true, runs: 1}); err != nil {
+	if _, err := l.runConcurrent(t.Context(), &batchRun{plans: &plancache.Cache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, writes), steps: writes, limited: true, runs: 1, auth: DataBatch(internalcap.MintLoopbackDataTx())}); err != nil {
 		t.Fatalf("the run of A again: %v", err)
 	}
 	if m.conflicts[kindBatch] != 1 || m.limited[kindBatch] != 1 {

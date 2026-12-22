@@ -5,7 +5,10 @@ import (
 
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -45,7 +48,15 @@ func TestZeroValueCapabilitiesFailAtRuntime(t *testing.T) {
 			return l.StartJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "START JOB DELETE FROM r", nil, auth.JobCap{})
 		}},
 		{"ControlJob", func() error {
-			return l.ControlJob(tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, auth.JobCap{})
+			return l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, auth.JobCap{})
+		}},
+		{"execute nil stmtAuth", func() error {
+			tx := &txn.Tx{}
+			_, err := execute(tx, nil, 0, nil, Step{}, exec.PageRequest{}, nil, false, nil, nil, nil, nil, nil, nil, nil)
+			return err
+		}},
+		{"authorizeBound nil Bound", func() error {
+			return authorizeBound(auth.LivePrincipal{}, tenant.Key{}, nil, false, statements.Select)
 		}},
 	}
 	for _, tc := range cases {

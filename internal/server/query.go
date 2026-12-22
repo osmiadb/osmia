@@ -58,7 +58,7 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 	out := &queryParts{stream: stream}
 	tokens, err := l.FencedQueryPage(ctx, tn, fence, req.GetSql(), ps, req.GetPageSize(), req.GetPageToken(), out, qc)
 	if err != nil {
-		return err
+		return s.recordIfAuthFailure(err)
 	}
 	out.setTokens(tokens)
 	return out.flush()

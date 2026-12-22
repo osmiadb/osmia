@@ -32,6 +32,49 @@ func parseStmt(t *testing.T, sql string) syntax.Statement {
 	return p.Statement
 }
 
+func linkModel(t *testing.T) (stubModelView, authz.PrivilegeTarget, authz.PrivilegeTarget) {
+	t.Helper()
+	schemaName, err := types.ParseName("schema", "public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentName, err := types.ParseName("table", "parent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grandName, err := types.ParseName("table", "grand")
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkP, err := types.ParseName("link", "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkG, err := types.ParseName("link", "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grand := catalog.NewTable(3)
+	_, _ = grand.AddColumn("id", types.Of(types.Int64))
+	parent := catalog.NewTable(2)
+	pgid, _ := parent.AddColumn("gid", types.Of(types.Int64))
+	_, _ = parent.AddColumn("tags", types.Of(types.String))
+	if _, err := parent.AddLink(catalog.NewLink(linkG, []catalog.ColumnID{pgid}, 3, schemaName, grandName, true, 0)); err != nil {
+		t.Fatal(err)
+	}
+	child := catalog.NewTable(1)
+	colID, _ := child.AddColumn("pid", types.Of(types.Int64))
+	if _, err := child.AddLink(catalog.NewLink(linkP, []catalog.ColumnID{colID}, 2, schemaName, parentName, true, 0)); err != nil {
+		t.Fatal(err)
+	}
+	mv := stubModelView{tables: map[string]catalog.Table{
+		"public.child":  *child,
+		"public.parent": *parent,
+		"public.grand":  *grand,
+	}}
+	return mv, authz.TableTarget(schemaName, parentName), authz.TableTarget(schemaName, grandName)
+}
+
 func TestCheckCatchesSysviewIgnoresScope(t *testing.T) {
 	sql := "CROSS TENANT SELECT fence_id FROM system.tenant_fences"
 	h := &checkcore.HistoryIndex{
@@ -71,42 +114,80 @@ func TestCheckCatchesSysviewIgnoresScope(t *testing.T) {
 	}
 }
 
+func TestCheckCatchesOrderByAndCategory4ReadAllOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want string
+	}{
+		{"order_by_subquery", "SELECT 1 ORDER BY (SELECT count(*) FROM system.roles)", "system.roles"},
+		{"order_switch_subquery", "SELECT 1 ORDER BY SWITCH $s WHEN 'a' THEN (SELECT count(*) FROM system.roles) END", "system.roles"},
+		{"unnest_subquery", "SELECT u FROM unnest((SELECT id FROM system.roles)) AS u", "system.roles"},
+		{"category4_jobs_mode2", "SELECT * FROM system.jobs", "system.jobs"},
+		{"category4_auto_increments_mode2", "SELECT * FROM system.auto_increments", "system.auto_increments"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &checkcore.HistoryIndex{
+				Ops: []history.Op{{
+					ID:      10,
+					Outcome: history.OK,
+					Request: &history.Request{
+						TokenName: opt.Some("reader"),
+						RoleNames: []string{"read_all"},
+						Body:      history.QueryRequest{Step: history.Step{SQL: tc.sql}},
+					},
+				}},
+				Statements: [][]syntax.Statement{{parseStmt(t, tc.sql)}},
+			}
+			var findings checkcore.Findings
+			Check(h, nil, &findings)
+			vs := findings.Violations()
+			if len(vs) != 1 || vs[0].Invariant != "TN-3" || !strings.Contains(vs[0].Message, tc.want) {
+				t.Fatalf("%s: got violations %+v, want 1 TN-3 violation mentioning %s", tc.name, vs, tc.want)
+			}
+		})
+	}
+}
+
 func TestCheckWithGrantsCatchesAuthSkipsLinkSelect(t *testing.T) {
-	parentName, _ := types.ParseName("table", "parent")
-	schemaName, _ := types.ParseName("schema", "public")
-	linkName, _ := types.ParseName("link", "p")
-	child := catalog.NewTable(1)
-	colID, _ := child.AddColumn("pid", types.Of(types.Int64))
-	if _, err := child.AddLink(catalog.NewLink(linkName, []catalog.ColumnID{colID}, 2, schemaName, parentName, true, 0)); err != nil {
-		t.Fatal(err)
-	}
-	parent := catalog.NewTable(2)
-	_, _ = parent.AddColumn("id", types.Of(types.Int64))
-	mv := stubModelView{tables: map[string]catalog.Table{
-		"public.child":  *child,
-		"public.parent": *parent,
-	}}
-	sql := "SELECT c.p.id FROM child AS c"
-	h := &checkcore.HistoryIndex{
-		Ops: []history.Op{{
-			ID:      2,
-			Outcome: history.OK,
-			Request: &history.Request{
-				TokenName: opt.Some("app"),
-				RoleNames: []string{"app_role"},
-				Body:      history.QueryRequest{Step: history.Step{SQL: sql}},
-			},
-		}},
-		Statements: [][]syntax.Statement{{parseStmt(t, sql)}},
-	}
-	var findings checkcore.Findings
-	parentTarget := authz.TableTarget(schemaName, parentName)
-	allows := func(_ []authz.RoleName, req authz.RequiredPrivilege) bool {
-		return req.Privilege != authz.PrivSelect || req.Target != parentTarget
-	}
-	CheckWithGrants(h, mv, &findings, allows)
-	vs := findings.Violations()
-	if len(vs) != 1 || vs[0].Invariant != "TN-3" || !strings.Contains(vs[0].Message, "public.parent") {
-		t.Fatalf("got violations %+v, want 1 TN-3 violation for public.parent", vs)
+	mv, parentTarget, grandTarget := linkModel(t)
+	// OsmiaDB's syntax.From holds a single TableRef plus optional unnest (no JOIN or SubqueryTable AST nodes).
+	for _, tc := range []struct {
+		name   string
+		sql    string
+		denied authz.PrivilegeTarget
+		want   string
+	}{
+		{"select_link", "SELECT c.p.id FROM child AS c", parentTarget, "public.parent"},
+		{"project_link", "SELECT c.p.(g.id) FROM child AS c", grandTarget, "public.grand"},
+		{"nested_project_link", "SELECT c.p.(g.(id)) FROM child AS c", grandTarget, "public.grand"},
+		{"update_where_link", "UPDATE child SET pid = 1 WHERE child.p.gid = 2", parentTarget, "public.parent"},
+		{"delete_where_link", "DELETE FROM child WHERE child.p.gid = 2", parentTarget, "public.parent"},
+		{"insert_on_conflict_link", "INSERT INTO child (pid) VALUES (1) ON CONFLICT (pid) DO UPDATE SET pid = 2 WHERE child.p.gid = 3", parentTarget, "public.parent"},
+		{"unnest_arg_link", "SELECT u FROM child AS c, unnest(c.p.tags) AS u", parentTarget, "public.parent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &checkcore.HistoryIndex{
+				Ops: []history.Op{{
+					ID:      2,
+					Outcome: history.OK,
+					Request: &history.Request{
+						TokenName: opt.Some("app"),
+						RoleNames: []string{"app_role"},
+						Body:      history.QueryRequest{Step: history.Step{SQL: tc.sql}},
+					},
+				}},
+				Statements: [][]syntax.Statement{{parseStmt(t, tc.sql)}},
+			}
+			allows := func(_ []authz.RoleName, req authz.RequiredPrivilege) bool {
+				return req.Privilege != authz.PrivSelect || req.Target != tc.denied
+			}
+			var findings checkcore.Findings
+			CheckWithGrants(h, mv, &findings, allows)
+			vs := findings.Violations()
+			if len(vs) != 1 || vs[0].Invariant != "TN-3" || !strings.Contains(vs[0].Message, tc.want) {
+				t.Fatalf("%s: got violations %+v, want 1 TN-3 violation for %s", tc.name, vs, tc.want)
+			}
+		})
 	}
 }

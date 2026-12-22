@@ -13,6 +13,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -116,9 +117,9 @@ func TestABatchThatRunsAgainOnTheSameCatalogReusesItsPlans(t *testing.T) {
 	batch(t, l, step("CREATE TABLE t (id INT64, n INT64, PRIMARY KEY (id))"))
 	steps := []Step{step("SELECT * FROM t"), step("INSERT INTO t (id, n) VALUES (1, 1)"), step("UPDATE t SET n = n + 1 WHERE id = 1")}
 	plans := &plancache.Cache{}
-	b := &batchRun{plans: plans, parsed: parseSteps(t, steps), steps: steps}
+	b := &batchRun{plans: plans, parsed: parseSteps(t, steps), steps: steps, auth: DataBatch(internalcap.MintLoopbackDataTx())}
 	for range 2 {
-		if _, err := run(begin(t, l), b, nil, nil); err != nil {
+		if _, err := run(t.Context(), authorizer{}, begin(t, l), b, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -127,7 +128,7 @@ func TestABatchThatRunsAgainOnTheSameCatalogReusesItsPlans(t *testing.T) {
 		t.Fatalf("after 2 runs on same catalog, stats = %+v, want misses=%d reuses=%d hits=0 bypasses=0", afterTwo, want, want)
 	}
 	batch(t, l, step("ALTER TABLE t ADD COLUMN m Nullable(INT64)"))
-	res, err := run(begin(t, l), b, nil, nil)
+	res, err := run(t.Context(), authorizer{}, begin(t, l), b, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +313,7 @@ func runCached(t *testing.T, l *Processor, plans *plancache.Cache, tn tenant.Key
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := execute(tx, plans, 0, parsed, c.step, page, l.lead, c.readOnly, nil, nil, nil, nil, nil, nil, nil)
+	res, err := execute(tx, plans, 0, parsed, c.step, page, l.lead, c.readOnly, nil, nil, nil, nil, nil, loopbackAuth{}, nil)
 	out := cacheRun{err: errorText(err), reads: fmt.Sprintf("%+v", tx.Reads())}
 	if err == nil {
 		res.Complete = nil

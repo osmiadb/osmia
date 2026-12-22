@@ -199,9 +199,13 @@ func eventObject(kind catalog.ObjectKind, name *syntax.ObjectName, c catalog.Rea
 // transaction reads the definition that it changes, and conflicts with
 // another change of it.
 func (b alterBinder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) (Statement, error) {
-	b.s.out.recordSchemaPriv(authz.PrivAlter, schemaNameOf(s.Name))
+	if err := b.s.out.recordSchemaPriv(authz.PrivAlter, schemaNameOf(s.Name)); err != nil {
+		return nil, err
+	}
 	if s.Alter != nil && s.Alter.Action == syntax.AlterAddLink && s.Alter.Link != nil {
-		ddlBinder(b).recordLinkSchemas([]*syntax.LinkDef{s.Alter.Link})
+		if err := ddlBinder(b).recordLinkSchemas([]*syntax.LinkDef{s.Alter.Link}); err != nil {
+			return nil, err
+		}
 	}
 	old, nsName, err := eventObject(kind, s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {

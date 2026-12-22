@@ -124,7 +124,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	}
 	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key, ReadOnly: req.GetReadOnly(), DryRun: req.GetDryRun(), Fence: fence, Auth: queryprocessor.DataBatch(dc)})
 	if err != nil {
-		return nil, err
+		return nil, s.recordIfAuthFailure(err)
 	}
 	setCatalogVersionHeader(ctx, meta.CatalogVersion)
 	return res, nil
@@ -232,7 +232,7 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 	}
 	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Steps: steps, Fit: fit, Key: key, DryRun: req.GetDryRun(), Auth: queryprocessor.CatalogBatch(catCap)})
 	if err != nil {
-		return nil, err
+		return nil, s.recordIfAuthFailure(err)
 	}
 	setCatalogVersionHeader(ctx, meta.CatalogVersion)
 	return res, nil
@@ -276,7 +276,7 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 	if err != nil {
 		return nil, err
 	}
-	return nil, l.StartJob(ctx, tn, fence, req.GetSql(), ps, jc)
+	return nil, s.recordIfAuthFailure(l.StartJob(ctx, tn, fence, req.GetSql(), ps, jc))
 }
 
 // ControlJob checks the statement of the request, of the class of job
@@ -296,6 +296,10 @@ func (s *databaseService) ControlJob(ctx context.Context, req *osmiav1.ControlJo
 	if err != nil {
 		return nil, err
 	}
+	ctx, err = withMinCatalogVersion(ctx)
+	if err != nil {
+		return nil, err
+	}
 	tn, err := requestTenant(ctx, l, req.GetTenant(), "ControlJobRequest")
 	if err != nil {
 		return nil, err
@@ -304,7 +308,7 @@ func (s *databaseService) ControlJob(ctx context.Context, req *osmiav1.ControlJo
 	if err != nil {
 		return nil, err
 	}
-	return nil, l.ControlJob(tn, fence, req.GetSql(), ps, jc)
+	return nil, s.recordIfAuthFailure(l.ControlJob(ctx, tn, fence, req.GetSql(), ps, jc))
 }
 
 // Control runs the statement of the request, of the class of operational

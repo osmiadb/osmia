@@ -163,7 +163,9 @@ func (b ddlBinder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.Creat
 		}
 	}
 	targetFullID := qualifiedIdent(targetFull)
-	b.s.out.recordSchemaPriv(authz.PrivAlter, targetSchema)
+	if err := b.s.out.recordSchemaPriv(authz.PrivAlter, targetSchema); err != nil {
+		return err
+	}
 	if !self && !linkScopeAllowed(d, targetDef, ld.Enforced) {
 		kind := dberr.Sprintf("a LINK")
 		if ld.Enforced {

@@ -60,7 +60,9 @@ func (b stmtBinder) bindStartJob(s *syntax.StartJob) (Statement, error) {
 		return nil, err
 	}
 	if s.CrossTenant {
-		b.recordStartJobCrossTenant(s.Statement)
+		if err := b.recordStartJobCrossTenant(s.Statement); err != nil {
+			return nil, err
+		}
 		return nil, notBuilt(dberr.Sprintf("this server does not build START JOB CROSS TENANT"))
 	}
 	b.s.ec.job = true

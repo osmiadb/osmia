@@ -41,7 +41,9 @@ func (*DropSchema) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLin
 // is taken as a name that a namespace has. With IF NOT EXISTS, a name that a
 // namespace has binds to Nothing.
 func (b ddlBinder) bindCreateSchema(s *syntax.CreateSchema) (Statement, error) {
-	b.s.out.recordInstancePriv(authz.PrivCreateSchema)
+	if err := b.s.out.recordInstancePriv(authz.PrivCreateSchema); err != nil {
+		return nil, err
+	}
 	name := s.Name.Name
 	found := name == catalog.SystemName
 	if !found {
@@ -72,7 +74,9 @@ func (b ddlBinder) bindCreateSchema(s *syntax.CreateSchema) (Statement, error) {
 // namespace that does not exist binds to Nothing.
 func (b ddlBinder) bindDropSchema(s *syntax.DropSchema) (Statement, error) {
 	name := s.Name.Name
-	b.s.out.recordSchemaPriv(authz.PrivDrop, name)
+	if err := b.s.out.recordSchemaPriv(authz.PrivDrop, name); err != nil {
+		return nil, err
+	}
 	if catalog.BuiltIn(name) {
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the namespace %s is built in, and cannot be dropped", dberr.IdentOf(s.Name)))
 	}
@@ -84,7 +88,9 @@ func (b ddlBinder) bindDropSchema(s *syntax.DropSchema) (Statement, error) {
 		return nil, err
 	}
 	if s.Cascade {
-		b.recordSchemaCascadeConsumerDrops(ns)
+		if err := b.recordSchemaCascadeConsumerDrops(ns); err != nil {
+			return nil, err
+		}
 	}
 	return &DropSchema{ID: ns, Name: name, Cascade: s.Cascade}, nil
 }

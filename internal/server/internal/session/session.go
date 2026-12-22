@@ -241,7 +241,13 @@ func (r *Registry) ExpireAt(now time.Time) opt.Val[time.Time] {
 			break
 		}
 		r.removeLocked(top)
-		toEvict = append(toEvict, eviction{fn: top.evict, err: expErr})
+		var evictErr error = expErr
+		if r.latestSnap != nil {
+			if _, af := auth.VerifyLiveCredential(top.principal, now, r.latestSnap); af != nil {
+				evictErr = af
+			}
+		}
+		toEvict = append(toEvict, eviction{fn: top.evict, err: evictErr})
 	}
 	nextAt := opt.None[time.Time]()
 	if top, ok := r.expiries.Peek(); ok {

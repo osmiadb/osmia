@@ -29,6 +29,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/authfailures"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -325,10 +326,15 @@ func AuthorizePrivilege(lp LivePrincipal, req authz.RequiredPrivilege) error {
 	if slices.Contains(lp.expanded, authz.RoleAdmin()) {
 		return nil
 	}
-	if lp.snap.HasPrivilege(lp.expanded, req) {
+	lookupReq := req
+	lookupReq.LinkPath = opt.None[authz.LinkPath]()
+	if lp.snap.HasPrivilege(lp.expanded, lookupReq) {
 		return nil
 	}
-	return denied("credential lacks the required privilege")
+	if path, hasPath := req.LinkPath.Get(); hasPath && path.Valid() {
+		return dberr.NewMsg(reasons.PermissionDenied, dberr.Sprintf("credential lacks %s privilege on %s via LINK path %s", req.Privilege.Msg(), req.Target.TargetMsg(), path.Ident()))
+	}
+	return dberr.NewMsg(reasons.PermissionDenied, dberr.Sprintf("credential lacks %s privilege on %s", req.Privilege.Msg(), req.Target.TargetMsg()))
 }
 
 // AuthorizeSysview enforces scope and role rules for system view categories

@@ -30,8 +30,12 @@ const reservedPrefix = "_"
 // EXISTS, a name that an object already has binds to Nothing, and the
 // statement does not check its definition.
 func (b ddlBinder) bindCreateTable(s *syntax.CreateTable) (Statement, error) {
-	b.s.out.recordSchemaPriv(authz.PrivCreate, schemaNameOf(s.Name))
-	b.recordLinkSchemas(s.Links)
+	if err := b.s.out.recordSchemaPriv(authz.PrivCreate, schemaNameOf(s.Name)); err != nil {
+		return nil, err
+	}
+	if err := b.recordLinkSchemas(s.Links); err != nil {
+		return nil, err
+	}
 	ns, nsName, err := namespace(s.Name.Schema, b.s.cfg.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -64,7 +68,9 @@ func (b ddlBinder) bindCreateTable(s *syntax.CreateTable) (Statement, error) {
 // object depends on a table, so CASCADE binds to the same. With IF EXISTS, a
 // table that does not exist binds to Nothing.
 func (b ddlBinder) bindDropTable(s *syntax.DropTable) (Statement, error) {
-	b.s.out.recordSchemaPriv(authz.PrivDrop, schemaNameOf(s.Name))
+	if err := b.s.out.recordSchemaPriv(authz.PrivDrop, schemaNameOf(s.Name)); err != nil {
+		return nil, err
+	}
 	t, _, err := table(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
@@ -96,6 +102,9 @@ func (b ddlBinder) tableDefinition(s *syntax.CreateTable, full string) (*catalog
 	}
 	t := catalog.NewTable(0)
 	if err := checkTenantKeyColumnDef(s.Columns, s.TenantKey, full); err != nil {
+		return nil, err
+	}
+	if err := recordCreateTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, s); err != nil {
 		return nil, err
 	}
 	if err := checkUnbuilt(s); err != nil {

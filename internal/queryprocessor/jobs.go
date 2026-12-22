@@ -123,7 +123,7 @@ func (p *Processor) checkJob(ctx context.Context, req *account.Request, fence fe
 	}
 	q := multiview.NewSingleView(s, nil, req)
 	cp, bindErr := p.plans.LookupPlan(q, parsed, bind.Request{Scope: bind.ScopeOf(q.Tenant())}, nil)
-	err = authorizeJobBound(q.AuthSnapshot, cap, p.wall.Now(), q.Tenant(), parsed.Statement.Kind(), cp.Bound)
+	err = p.auth.job(q.AuthSnapshot, cap, q.Tenant(), parsed.Statement.Kind(), cp.Bound)
 	if err == nil {
 		err = p.admitRead(s.Get, req.Tenant(), fence)
 	}
@@ -155,7 +155,7 @@ func (p *Processor) checkJob(ctx context.Context, req *account.Request, fence fe
 // the last entry of the shard of the tenant first, except PAUSE JOB and
 // KILL JOB without a token, which stop a job whatever the fence
 // (fences.go).
-func (p *Processor) ControlJob(tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap, cap auth.JobCap) error {
+func (p *Processor) ControlJob(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap, cap auth.JobCap) error {
 	if err := cap.CheckTenant(tn); err != nil {
 		return err
 	}
@@ -166,14 +166,26 @@ func (p *Processor) ControlJob(tn tenant.Key, fence fencetoken.Digest, sql strin
 	if err := checkParamNames(params, parsed.ParamTokens); err != nil {
 		return err
 	}
-	if err := authorizeControlJob(p, cap, tn); err != nil {
-		return err
-	}
+	targetShard := shardmap.MetaID
+	var sh Shard
 	if id, ok := tn.Get(); ok {
-		sh, err := p.router.ShardForTenant(tn.TypeID(), id)
+		sh, err = p.router.ShardForTenant(tn.TypeID(), id)
 		if err != nil {
 			return err
 		}
+		targetShard = sh.ID()
+	}
+	if err := p.slots.Begin(slotgate.KindQuery); err != nil {
+		return err
+	}
+	defer p.slots.End(slotgate.KindQuery)
+	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
+		return err
+	}
+	if err := p.auth.controlJob(ctx, cap, tn); err != nil {
+		return err
+	}
+	if _, ok := tn.Get(); ok {
 		kind := parsed.Statement.Kind()
 		stops := kind == statements.PauseJob || kind == statements.KillJob
 		if fence.Has() || !stops {

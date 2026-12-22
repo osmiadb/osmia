@@ -10,7 +10,8 @@ import (
 
 // The tests in this file declare AUTO_INCREMENT columns, insert rows with
 // and without their values, and read the numbers back with RETURNING, with
-// SELECT, and across steps with SqlStep.step_params.
+// SELECT, and across steps via SqlStep.step_params in batch mode and Params in
+// interactive mode.
 
 // The tables of the tests of this file: orders numbers its rows, lines holds
 // the number of an order, and notes numbers the rows of each tenant.
@@ -27,8 +28,9 @@ var idColumn = []*osmiav1.Column{{Name: "id", Type: "INT64"}}
 // from 1, in the order of the rows, and RETURNING returns the numbers. A
 // value that an INSERT writes itself raises the counter when it is at the
 // counter or above it, and a lower value leaves the counter. A table with
-// TENANT KEY numbers the rows of each tenant from 1. Returning columns pass
-// across steps through SqlStep.step_params, and calling the retired
+// TENANT KEY numbers the rows of each tenant from 1. Returned columns pass
+// across steps through SqlStep.step_params in batch mode and through Params in
+// interactive mode, and calling the retired
 // last_insert_value() fails with SQL_SYNTAX. After the
 // largest value of the type, an INSERT that needs a number fails with
 // VALUE_OUT_OF_RANGE. A column of another type, or one that allows NULL,
@@ -124,7 +126,7 @@ func TestAutoIncrementNumbersTheRowsOfATableAndOfEachTenant(t *testing.T) {
 			default:
 				t.Fatalf("unexpected send mode %q", c.sendMode)
 			}
-			checkResult(t, "RETURNING + step_params", r[4],
+			checkResult(t, "RETURNING across steps", r[4],
 				[]*osmiav1.Column{{Name: "line", Type: "INT64"}, {Name: "order_id", Type: "INT64"}, {Name: "item", Type: "STRING"}},
 				[]*osmiav1.Row{values(int64Value(1), int64Value(11), stringValue("z"))}, true)
 			cl.checkBoth(t, "SELECT id FROM orders", nil, idColumn, int64Rows(1, 2, 5, 10, 11), false)

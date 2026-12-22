@@ -132,9 +132,9 @@ func TestAReadOnlyBatchReadsOneSnapshotWithNoRecordOfReads(t *testing.T) {
 // make its commit fail with TX_CONFLICT. It keeps no record of its reads,
 // so reads past the 4 MiB limit of the record do not fail it. The response
 // has the catalog version of its snapshot in its header. A statement other
-// than SELECT and EXPLAIN of a SELECT, and a step in CommitTx, fail with
-// INVALID_REQUEST and abort it. BeginTx with read_only and an idempotency
-// key, TTL, or fingerprint fails with INVALID_REQUEST. system.auto_increments
+// than SELECT and EXPLAIN of a SELECT fails with INVALID_REQUEST and aborts
+// it. BeginTx with read_only and an idempotency key, TTL, or fingerprint
+// fails with INVALID_REQUEST. system.auto_increments
 // in a read-only transaction shows the counters of its snapshot, with a
 // tenant and without one.
 func TestAReadOnlyInteractiveTransactionReadsItsSnapshot(t *testing.T) {

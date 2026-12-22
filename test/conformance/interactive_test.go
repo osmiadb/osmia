@@ -662,9 +662,8 @@ func TestTheSizeLimitHoldsForEachResponseOfTheStream(t *testing.T) {
 // earlier writes of the transaction. A statement cannot read commit-determined
 // RETURNING columns such as _seq and fails with INVALID_REQUEST and no
 // stepIndex. Dynamic CountBound assertions run on execute, and errors on
-// execute (ASSERTION_FAILED, UNIQUE_VIOLATION) and TX_CONFLICT carry no
-// stepIndex. ExecuteTx still evaluates commit-determined RETURNING and reports
-// stepIndex.
+// execute (ASSERTION_FAILED, UNIQUE_VIOLATION) carry no stepIndex. ExecuteTx
+// still evaluates commit-determined RETURNING and reports stepIndex.
 func TestInteractiveExecuteChecksAndErrors(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {

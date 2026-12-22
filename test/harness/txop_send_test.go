@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -19,6 +20,7 @@ import (
 	"connectrpc.com/connect/v2/connectproto"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
@@ -672,8 +674,25 @@ func (f *awaitPartsFakeHandler) Transaction(_ context.Context, stream osmiav1con
 	}
 }
 
+func TestAwaitOpPreconditionsWaitsRequestedDuration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const delay = 5 * time.Second
+		var c serverClient
+		op := workload.ExecuteTxOp("", history.Step{SQL: "SELECT 1"})
+		op.Wait = delay
+
+		start := clock.Monotonic()
+		if err := c.awaitOpPreconditions(t.Context(), op); err != nil {
+			t.Fatalf("awaitOpPreconditions: %v", err)
+		}
+		if waited := clock.Monotonic().Sub(start); waited != delay {
+			t.Errorf("waited %s, want %s", waited, delay)
+		}
+	})
+}
+
 func TestDispatchPathsHonorAwaitParts(t *testing.T) {
-	startFake := func(t *testing.T, releaseOn int64) (*awaitPartsFakeHandler, *atomic.Int64, *serverClient) {
+	startFake := func(t *testing.T, onMetrics func()) (*awaitPartsFakeHandler, *atomic.Int64, *serverClient) {
 		t.Helper()
 		h := &awaitPartsFakeHandler{}
 		h.parts.Store(1)
@@ -686,13 +705,12 @@ func TestDispatchPathsHonorAwaitParts(t *testing.T) {
 		mux := http.NewServeMux()
 		connecthttp.Mount(mux, rpc)
 		mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
-			n := metricsCalls.Add(1)
-			cur := int64(1)
-			if n >= releaseOn {
-				cur = 2
-				h.parts.Store(2)
+			if onMetrics != nil {
+				onMetrics()
 			}
-			if _, err := fmt.Fprintf(w, "osmia_columnar_parts %d\n", cur); err != nil {
+			metricsCalls.Add(1)
+			h.parts.Store(2)
+			if _, err := fmt.Fprint(w, "osmia_columnar_parts 2\n"); err != nil {
 				t.Errorf("write metrics response: %v", err)
 			}
 		})
@@ -716,6 +734,14 @@ func TestDispatchPathsHonorAwaitParts(t *testing.T) {
 		return h, &metricsCalls, client
 	}
 
+	newPollCheck := func(rec *recorder) (func(), *atomic.Int64) {
+		var eventsAtPoll atomic.Int64
+		eventsAtPoll.Store(-1)
+		return func() {
+			eventsAtPoll.CompareAndSwap(-1, int64(len(rec.history())))
+		}, &eventsAtPoll
+	}
+
 	awaitExecOp := func() workload.TxOp {
 		op := workload.ExecuteTxOp("", history.Step{SQL: "INSERT INTO cl_g VALUES (1)"})
 		op.AwaitParts = 2
@@ -723,7 +749,7 @@ func TestDispatchPathsHonorAwaitParts(t *testing.T) {
 	}
 
 	t.Run("transaction_between", func(t *testing.T) {
-		h, metricsCalls, client := startFake(t, 2)
+		h, metricsCalls, client := startFake(t, nil)
 		op := workload.BetweenTxOp("",
 			[]history.Step{{SQL: "INSERT INTO cl_g VALUES (0)"}},
 			workload.NewBetweenPlain(awaitExecOp()),
@@ -737,13 +763,13 @@ func TestDispatchPathsHonorAwaitParts(t *testing.T) {
 		if got := h.execParts.Load(); got != 2 {
 			t.Errorf("between ExecuteTx arrived at parts=%d, want 2", got)
 		}
-		if got := metricsCalls.Load(); got != 2 {
-			t.Errorf("metrics polls = %d, want 2", got)
+		if got := metricsCalls.Load(); got != 1 {
+			t.Errorf("metrics polls = %d, want 1", got)
 		}
 	})
 
 	t.Run("query_page_walk_between", func(t *testing.T) {
-		h, metricsCalls, client := startFake(t, 2)
+		h, metricsCalls, client := startFake(t, nil)
 		op := workload.TxOp{
 			Body: workload.QueryPageWalkBody{
 				Step:     history.Step{SQL: "SELECT paged", PageSize: 1, PageDir: history.PageForward},
@@ -762,13 +788,15 @@ func TestDispatchPathsHonorAwaitParts(t *testing.T) {
 		if got := h.execParts.Load(); got != 2 {
 			t.Errorf("page-walk between ExecuteTx arrived at parts=%d, want 2", got)
 		}
-		if got := metricsCalls.Load(); got != 2 {
-			t.Errorf("metrics polls = %d, want 2", got)
+		if got := metricsCalls.Load(); got != 1 {
+			t.Errorf("metrics polls = %d, want 1", got)
 		}
 	})
 
 	t.Run("query_page_walk_outer", func(t *testing.T) {
-		h, metricsCalls, client := startFake(t, 2)
+		rec := &recorder{}
+		onMetrics, eventsAtPoll := newPollCheck(rec)
+		h, metricsCalls, client := startFake(t, onMetrics)
 		op := workload.TxOp{
 			AwaitParts: 2,
 			Body: workload.QueryPageWalkBody{
@@ -781,33 +809,73 @@ func TestDispatchPathsHonorAwaitParts(t *testing.T) {
 				FollowUp: opt.None[workload.QueryPageFollowUp](),
 			},
 		}
-		if err := sendAll(t.Context(), client.addr, history.EntryGRPC, 0, 0, []workload.TxOp{op}, &recorder{}); err != nil {
+		if err := sendAll(t.Context(), client.addr, history.EntryGRPC, 0, 0, []workload.TxOp{op}, rec); err != nil {
 			t.Fatalf("sendAll: %v", err)
 		}
 		if got := h.queryParts.Load(); got != 2 {
 			t.Errorf("page-walk Query arrived at parts=%d, want 2", got)
 		}
-		if got := metricsCalls.Load(); got != 2 {
-			t.Errorf("metrics polls = %d, want 2", got)
+		if got := metricsCalls.Load(); got != 1 {
+			t.Errorf("metrics polls = %d, want 1", got)
+		}
+		if got := eventsAtPoll.Load(); got != 0 {
+			t.Errorf("history events at /metrics poll = %d, want 0", got)
+		}
+	})
+
+	t.Run("exec_page_walk_outer", func(t *testing.T) {
+		rec := &recorder{}
+		onMetrics, eventsAtPoll := newPollCheck(rec)
+		h, metricsCalls, client := startFake(t, onMetrics)
+		op := workload.TxOp{
+			AwaitParts: 2,
+			Body: workload.ExecuteTxPageWalkBody{
+				Step:     history.Step{SQL: "SELECT paged", PageSize: 1, PageDir: history.PageForward},
+				Backward: false,
+				Finish:   workload.PageWalkReadOnly(),
+				Cut:      opt.None[workload.BatchCut](),
+			},
+		}
+		if err := sendAll(t.Context(), client.addr, history.EntryGRPC, 0, 0, []workload.TxOp{op}, rec); err != nil {
+			t.Fatalf("sendAll: %v", err)
+		}
+		if got := h.queryParts.Load(); got != 2 {
+			t.Errorf("exec page-walk seed Query arrived at parts=%d, want 2", got)
+		}
+		if got := h.execParts.Load(); got != 2 {
+			t.Errorf("exec page-walk ExecuteTx arrived at parts=%d, want 2", got)
+		}
+		if got := metricsCalls.Load(); got != 1 {
+			t.Errorf("metrics polls = %d, want 1", got)
+		}
+		if got := eventsAtPoll.Load(); got != 0 {
+			t.Errorf("history events at /metrics poll = %d, want 0", got)
 		}
 	})
 
 	t.Run("send_op_direct", func(t *testing.T) {
-		h, metricsCalls, client := startFake(t, 2)
-		if _, _, _, err := client.sendOp(t.Context(), 0, 0, awaitExecOp(), "", &recorder{}); err != nil {
+		rec := &recorder{}
+		onMetrics, eventsAtPoll := newPollCheck(rec)
+		h, metricsCalls, client := startFake(t, onMetrics)
+		if _, _, _, err := client.sendOp(t.Context(), 0, 0, awaitExecOp(), "", rec); err != nil {
 			t.Fatalf("sendOp: %v", err)
 		}
 		if got := h.execParts.Load(); got != 2 {
 			t.Errorf("direct ExecuteTx arrived at parts=%d, want 2", got)
 		}
-		if got := metricsCalls.Load(); got != 2 {
-			t.Errorf("metrics polls = %d, want 2", got)
+		if got := metricsCalls.Load(); got != 1 {
+			t.Errorf("metrics polls = %d, want 1", got)
+		}
+		if got := eventsAtPoll.Load(); got != 0 {
+			t.Errorf("history events at /metrics poll = %d, want 0", got)
 		}
 	})
 
 	t.Run("send_all_polls_once", func(t *testing.T) {
-		h, metricsCalls, client := startFake(t, 1)
-		if err := sendAll(t.Context(), client.addr, history.EntryGRPC, 0, 0, []workload.TxOp{awaitExecOp()}, &recorder{}); err != nil {
+		rec := &recorder{}
+		onMetrics, eventsAtPoll := newPollCheck(rec)
+		h, metricsCalls, client := startFake(t, onMetrics)
+		if err := sendAll(t.Context(), client.addr, history.EntryGRPC, 0, 0, []workload.TxOp{awaitExecOp()}, rec); err != nil {
 			t.Fatalf("sendAll: %v", err)
 		}
 		if got := h.execParts.Load(); got != 2 {
@@ -815,6 +883,9 @@ func TestDispatchPathsHonorAwaitParts(t *testing.T) {
 		}
 		if got := metricsCalls.Load(); got != 1 {
 			t.Errorf("metrics polls = %d, want 1", got)
+		}
+		if got := eventsAtPoll.Load(); got != 0 {
+			t.Errorf("history events at /metrics poll = %d, want 0", got)
 		}
 	})
 }

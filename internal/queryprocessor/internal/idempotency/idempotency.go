@@ -5,8 +5,12 @@
 // # Invariants
 //
 //   - Record wire format begins with a RecordKind tag optionally OR'd with
-//     recordFencedBit (0x80), followed by the fence digest when fenced, the
-//     request hash, commit and expiry leader times, and raw response bytes.
+//     recordFencedBit (0x80) and/or recordPrivilegesBit (0x40), followed by
+//     the fence digest when fenced, the request hash, commit and expiry leader
+//     times, the canonical privilege list when recordPrivilegesBit is set
+//     (always set on newly written records, encoding uvarint(0) for zero
+//     privileges; legacy records without it fail closed to unscoped admin),
+//     and raw response bytes.
 //   - Keys.Try grants exclusive ownership of a key until its returned release
 //     function runs and closes the waiter channel under Keys.mu.
 //   - Counter.onUpdate is non-nil (enforced as a constructor precondition of
@@ -98,13 +102,15 @@ type Committer interface {
 
 // Record is a decoded idempotency record.
 type Record struct {
-	Kind      RecordKind
-	Fenced    bool
-	Fence     [sha256.Size]byte
-	Hash      [sha256.Size]byte
-	Committed time.Time
-	Expires   time.Time
-	Response  []byte
+	Kind          RecordKind
+	Fenced        bool
+	HasPrivileges bool
+	Privileges    []PrivilegeEntry
+	Fence         [sha256.Size]byte
+	Hash          [sha256.Size]byte
+	Committed     time.Time
+	Expires       time.Time
+	Response      []byte
 }
 
 // DecodeRecord parses value into a Record referencing value's response slice.
@@ -112,7 +118,11 @@ func DecodeRecord(value []byte) (Record, error) {
 	if len(value) == 0 {
 		return Record{}, errors.New("decode the record of an idempotency key: the value is empty")
 	}
-	r := Record{Kind: RecordKind(value[0] &^ recordFencedBit), Fenced: value[0]&recordFencedBit != 0}
+	r := Record{
+		Kind:          RecordKind(value[0] &^ (recordFencedBit | recordPrivilegesBit)),
+		Fenced:        value[0]&recordFencedBit != 0,
+		HasPrivileges: value[0]&recordPrivilegesBit != 0,
+	}
 	header := recordHeader
 	if r.Fenced {
 		header += recordFenceBytes
@@ -132,7 +142,16 @@ func DecodeRecord(value []byte) (Record, error) {
 	at += sha256.Size
 	r.Committed = commitrequest.DecodeLeaderTime([commitrequest.LeaderTimeBytes]byte(value[at:]))
 	r.expiresFrom(value[at+commitrequest.LeaderTimeBytes:])
-	r.Response = value[header:]
+	at = header
+	if r.HasPrivileges {
+		privs, consumed, err := decodePrivileges(value[at:])
+		if err != nil {
+			return Record{}, err
+		}
+		r.Privileges = privs
+		at += consumed
+	}
+	r.Response = value[at:]
 	return r, nil
 }
 
@@ -168,22 +187,38 @@ func RecordKey(tn tenant.Key, name string) ([]byte, error) {
 }
 
 // RecordMark constructs the commit mark that writes an idempotency record with
-// commit-time-stamped commit and expiry timestamps.
-func RecordMark(key []byte, kind RecordKind, fence fencetoken.Digest, hash [sha256.Size]byte, ttl time.Duration, response []byte) commitrequest.Mark {
-	prefix := make([]byte, 0, 1+recordFenceBytes+sha256.Size)
-	if fence.Has() {
-		sum := fence.Sum()
-		prefix = append(append(prefix, byte(kind)|recordFencedBit), sum[:]...)
-	} else {
-		prefix = append(prefix, byte(kind))
-	}
-	prefix = append(prefix, hash[:]...)
-	return commitrequest.Mark{Key: key, Prefix: prefix, Value: commitrequest.LeaderTime, Plus: []uint64{uint64(ttl)}, Suffix: response}
+// commit-time-stamped commit and expiry timestamps and an encoded privilege
+// list (always setting recordPrivilegesBit).
+func RecordMark(key []byte, kind RecordKind, fence fencetoken.Digest, hash [sha256.Size]byte, ttl time.Duration, privBytes, response []byte) commitrequest.Mark {
+	return recordMarkWithSum(key, kind, fence.Has(), fence.Sum(), hash, ttl, privBytes, response)
 }
 
-// RecordSize returns the encoded KV byte size of an idempotency record.
-func RecordSize(key, response []byte, fence fencetoken.Digest) int64 {
-	n := len(key) + recordHeader + len(response)
+func recordMarkWithSum(key []byte, kind RecordKind, fenced bool, fenceSum, hash [sha256.Size]byte, ttl time.Duration, privBytes, response []byte) commitrequest.Mark {
+	if len(privBytes) == 0 {
+		privBytes = []byte{0}
+	}
+	tag := byte(kind) | recordPrivilegesBit
+	prefix := make([]byte, 0, 1+recordFenceBytes+sha256.Size)
+	if fenced {
+		prefix = append(append(prefix, tag|recordFencedBit), fenceSum[:]...)
+	} else {
+		prefix = append(prefix, tag)
+	}
+	prefix = append(prefix, hash[:]...)
+	suffix := make([]byte, len(privBytes)+len(response))
+	copy(suffix, privBytes)
+	copy(suffix[len(privBytes):], response)
+	return commitrequest.Mark{Key: key, Prefix: prefix, Value: commitrequest.LeaderTime, Plus: []uint64{uint64(ttl)}, Suffix: suffix}
+}
+
+// RecordSize returns the encoded KV byte size of an idempotency record,
+// including the encoded privilege list bytes.
+func RecordSize(key, response []byte, fence fencetoken.Digest, privBytes []byte) int64 {
+	privLen := len(privBytes)
+	if privLen == 0 {
+		privLen = 1
+	}
+	n := len(key) + recordHeader + privLen + len(response)
 	if fence.Has() {
 		n += recordFenceBytes
 	}
@@ -214,23 +249,30 @@ func recordRPCMsg(kind RecordKind) dberr.Msg {
 }
 
 // FinalizeResponse computes final response bytes after commit-time fields are
-// assigned, adjusts txAcct by the byte delta from *accounted, and records the
-// resulting KV byte size in *size.
-func FinalizeResponse(txAcct *account.Transaction, key []byte, fence fencetoken.Digest, accounted *int, size *int64, next func() ([]byte, error)) ([]byte, error) {
+// assigned, prepends privBytes, adjusts txAcct by the byte delta from
+// *accounted, and records the resulting KV byte size in *size.
+func FinalizeResponse(txAcct *account.Transaction, key []byte, fence fencetoken.Digest, privBytes []byte, accounted *int, size *int64, next func() ([]byte, error)) ([]byte, error) {
+	if len(privBytes) == 0 {
+		privBytes = []byte{0}
+	}
 	final, err := next()
 	if err != nil {
 		return nil, err
 	}
-	if delta := len(final) - *accounted; delta > 0 {
+	suffixLen := len(privBytes) + len(final)
+	if delta := suffixLen - *accounted; delta > 0 {
 		if err := txAcct.WriteOfSize(nil, delta); err != nil {
 			return nil, err
 		}
 	} else if delta < 0 {
 		txAcct.UnwriteOfSize(nil, -delta)
 	}
-	*accounted = len(final)
-	*size = RecordSize(key, final, fence)
-	return final, nil
+	*accounted = suffixLen
+	*size = RecordSize(key, final, fence, privBytes)
+	suffix := make([]byte, suffixLen)
+	copy(suffix, privBytes)
+	copy(suffix[len(privBytes):], final)
+	return suffix, nil
 }
 
 // Keys tracks idempotency record keys currently held by in-progress

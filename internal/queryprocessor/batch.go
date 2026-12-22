@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
@@ -106,6 +107,7 @@ type BatchAuth interface {
 	checkBatchAuth(tn tenant.Key) error
 	isCatalog() bool
 	dataCap() (auth.DataTxCap, bool)
+	principal() authz.Principal
 	stmtAuthFor(ctx context.Context, a authorizer, tx *txn.Tx, kind statements.Kind) (stmtAuth, error)
 }
 
@@ -115,6 +117,7 @@ type catalogBatchAuth struct{ cap auth.CatalogTxCap }
 func (a dataBatchAuth) checkBatchAuth(tn tenant.Key) error { return a.cap.CheckTenant(tn) }
 func (dataBatchAuth) isCatalog() bool                      { return false }
 func (a dataBatchAuth) dataCap() (auth.DataTxCap, bool)    { return a.cap, true }
+func (a dataBatchAuth) principal() authz.Principal         { return a.cap.Principal() }
 func (a dataBatchAuth) stmtAuthFor(_ context.Context, _ authorizer, _ *txn.Tx, _ statements.Kind) (stmtAuth, error) {
 	if a.cap.Principal().IsLoopback() {
 		return loopbackAuth{}, nil
@@ -125,6 +128,7 @@ func (a dataBatchAuth) stmtAuthFor(_ context.Context, _ authorizer, _ *txn.Tx, _
 func (a catalogBatchAuth) checkBatchAuth(tenant.Key) error { return a.cap.Check() }
 func (catalogBatchAuth) isCatalog() bool                   { return true }
 func (catalogBatchAuth) dataCap() (auth.DataTxCap, bool)   { return auth.DataTxCap{}, false }
+func (a catalogBatchAuth) principal() authz.Principal      { return a.cap.Principal() }
 func (a catalogBatchAuth) stmtAuthFor(ctx context.Context, az authorizer, tx *txn.Tx, kind statements.Kind) (stmtAuth, error) {
 	return az.catalogAuth(ctx, tx, a.cap, kind)
 }
@@ -348,6 +352,8 @@ type batchRun struct {
 	auth             BatchAuth
 	prebound         []preboundStep
 	preboundVersion  logentry.LSN
+	privs            []idempotency.PrivilegeEntry
+	nonLifecycle     bool
 }
 
 // page returns the page of the step i of b.
@@ -535,13 +541,33 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 	if err != nil {
 		return nil, abort(tx, err)
 	}
+	audits, err := buildBatchAudit(p, b.parsed, tx.Tenant())
+	if err != nil {
+		return nil, abort(tx, err)
+	}
 	p.batchHold.Wait()
 	if shardID, ok := p.sharedRefs.CommitCatchUpShard().Get(); ok && !tx.WroteNothing() {
 		if err := p.catchUpCatalog(ctx, shardID); err != nil {
 			return nil, abort(tx, err)
 		}
 	}
-	ver, committed, err := p.commitCatalog(ctx, tx, p.adj.Commit, batchDiskFullPolicy(b))
+	var privPtr *[]byte
+	var recKey []byte
+	if b.key != nil {
+		privPtr = &b.key.privBytes
+		recKey = b.key.record
+	}
+	ca := &commitAuth{
+		principal:    b.auth.principal(),
+		tenant:       tx.Tenant(),
+		isCatalog:    b.hasDDL,
+		privileges:   b.privs,
+		nonLifecycle: b.nonLifecycle,
+		recordKey:    recKey,
+		privBytes:    privPtr,
+		audits:       audits,
+	}
+	ver, committed, err := p.commitCatalog(ctx, tx, p.adj.Commit, batchDiskFullPolicy(b), ca)
 	if err != nil {
 		if c, ok := errors.AsType[conflictError](err); ok {
 			b.conflicted = tx.Preconditions()
@@ -674,6 +700,10 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		if err != nil {
 			return nil, abort(tx, err)
 		}
+		audits, err := buildBatchAudit(p, b.parsed, tx.Tenant())
+		if err != nil {
+			return nil, abort(tx, err)
+		}
 		// The commit of the run ends the run. When it answers BuildAgain,
 		// the request built again goes to the Adjudicator as a commit that
 		// does not run alone: it checks the reads again, and a conflict
@@ -686,7 +716,23 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 			sent = true
 			return alone.Commit(ctx, req)
 		}
-		ver, committed, err := p.commitCatalog(ctx, tx, send, batchDiskFullPolicy(b))
+		var privPtr *[]byte
+		var recKey []byte
+		if b.key != nil {
+			privPtr = &b.key.privBytes
+			recKey = b.key.record
+		}
+		ca := &commitAuth{
+			principal:    b.auth.principal(),
+			tenant:       tx.Tenant(),
+			isCatalog:    b.hasDDL,
+			privileges:   b.privs,
+			nonLifecycle: b.nonLifecycle,
+			recordKey:    recKey,
+			privBytes:    privPtr,
+			audits:       audits,
+		}
+		ver, committed, err := p.commitCatalog(ctx, tx, send, batchDiskFullPolicy(b), ca)
 		if err != nil {
 			if c, ok := errors.AsType[conflictError](err); ok {
 				b.conflicted = tx.Preconditions()
@@ -724,19 +770,24 @@ func run(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead exec.
 	}
 	tx.Finish(func(f commitrequest.Finalized) error { return complete(results, f, b.fit) })
 	if b.key != nil {
+		privBytes, err := idempotency.EncodePrivileges(b.privs)
+		if err != nil {
+			return nil, err
+		}
+		b.key.privBytes = privBytes
 		response, err := b.key.Response()
 		if err != nil {
 			return nil, err
 		}
 		txAcct := tx.Account()
-		accounted := len(response)
+		accounted := len(b.key.privBytes) + len(response)
 		completed := func() ([]byte, error) {
-			return idempotency.FinalizeResponse(txAcct, b.key.record, b.key.fence, &accounted, &b.key.size, b.key.Response)
+			return idempotency.FinalizeResponse(txAcct, b.key.record, b.key.fence, b.key.privBytes, &accounted, &b.key.size, b.key.Response)
 		}
-		if err := tx.Record(idempotency.RecordMark(b.key.record, b.key.kind, b.key.fence, b.key.Hash, b.key.TTL, response), completed); err != nil {
+		if err := tx.Record(idempotency.RecordMark(b.key.record, b.key.kind, b.key.fence, b.key.Hash, b.key.TTL, b.key.privBytes, response), completed); err != nil {
 			return nil, err
 		}
-		b.key.size = idempotency.RecordSize(b.key.record, response, b.key.fence)
+		b.key.size = idempotency.RecordSize(b.key.record, response, b.key.fence, b.key.privBytes)
 	}
 	return results, nil
 }
@@ -769,12 +820,24 @@ func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead 
 		return nil, dberr.Internal(errors.New("batch authorization is missing"))
 	}
 	results := make([]exec.Result, len(b.steps))
+	b.privs = nil
+	b.nonLifecycle = false
 	if len(b.reuse) != len(b.steps) {
 		b.reuse = make([]reusedPlan, len(b.steps))
 	}
 	binder := newStepBinder(b.steps)
 	for i, s := range b.steps {
 		if i == 0 && first != nil {
+			if len(b.prebound) > 0 {
+				if pe, nl, rerr := resolvePrivilegeEntries(tx.Catalog(), tx.Tenant(), b.hasDDL, b.prebound[0].cp.Bound, b.parsed[0].Statement.Kind()); rerr != nil {
+					return nil, AtStep(0, rerr)
+				} else {
+					b.privs = append(b.privs, pe...)
+					if nl {
+						b.nonLifecycle = true
+					}
+				}
+			}
 			results[0] = *first
 			continue
 		}
@@ -795,9 +858,17 @@ func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead 
 			}
 			return diskfull.AdmitStep(full, b.hasDDL, &b.diskFull, class, b.parsed[i].Statement)
 		}
-		res, err := execute(tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], results[:i], binder, pre, sa, nil, postLookup)
+		res, bound, err := executeWithBound(tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], results[:i], binder, pre, sa, nil, postLookup)
 		if err != nil {
 			return nil, AtStep(i, err)
+		}
+		if pe, nl, rerr := resolvePrivilegeEntries(tx.Catalog(), tx.Tenant(), b.hasDDL, bound, b.parsed[i].Statement.Kind()); rerr != nil {
+			return nil, AtStep(i, rerr)
+		} else {
+			b.privs = append(b.privs, pe...)
+			if nl {
+				b.nonLifecycle = true
+			}
 		}
 		results[i] = res
 	}
@@ -847,15 +918,20 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 // EMIT, and a RETURNING that reads them fails with deferred. readOnly is true
 // for a read-only transaction.
 func execute(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver, pre *preboundStep, sa stmtAuth, before func() error, postLookup func(bind.DiskFullClass) error) (exec.Result, error) {
+	res, _, err := executeWithBound(tx, plans, stmtNum, parsed, s, page, lead, readOnly, deferred, reuse, results, binder, pre, sa, before, postLookup)
+	return res, err
+}
+
+func executeWithBound(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver, pre *preboundStep, sa stmtAuth, before func() error, postLookup func(bind.DiskFullClass) error) (exec.Result, *plancache.Bound, error) {
 	if sa == nil {
-		return exec.Result{}, dberr.Internal(errors.New("statement authorization mode is missing"))
+		return exec.Result{}, nil, dberr.Internal(errors.New("statement authorization mode is missing"))
 	}
 	if tx.FenceTransition().HasUnfence() {
-		return exec.Result{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction", dberr.IdentOf(parsed.Statement.Kind())))
+		return exec.Result{}, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction", dberr.IdentOf(parsed.Statement.Kind())))
 	}
 	acct, err := tx.BeginStatement(stmtNum)
 	if err != nil {
-		return exec.Result{}, err
+		return exec.Result{}, nil, err
 	}
 	var cp plancache.Cached
 	if pre != nil {
@@ -870,19 +946,19 @@ func execute(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Par
 		cp, err = plans.LookupPlanWithScan(tx, scan, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant()), ReadOnly: readOnly, Paginated: page.Size > 0}, reuse)
 	}
 	if aerr := sa.authorize(cp.Bound); aerr != nil {
-		return exec.Result{}, aerr
+		return exec.Result{}, nil, aerr
 	}
 	if err != nil {
-		return exec.Result{}, err
+		return exec.Result{}, nil, err
 	}
 	if before != nil {
 		if berr := before(); berr != nil {
-			return exec.Result{}, berr
+			return exec.Result{}, nil, berr
 		}
 	}
 	if postLookup != nil {
 		if err := postLookup(cp.Bound.DiskFullClass); err != nil {
-			return exec.Result{}, err
+			return exec.Result{}, nil, err
 		}
 	}
 	mergedParams := s.Params
@@ -892,23 +968,23 @@ func execute(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Par
 		}
 		mergedParams, err = binder.Resolve(stmtNum, s.Params, s.StepParams, results, cp.Bound.Params, cp.Bound.Optionals, acct)
 		if err != nil {
-			return exec.Result{}, err
+			return exec.Result{}, nil, err
 		}
 	}
 	resolved, ready, err := s.Assert.resolve(parsed.Statement, cp.Bound.Params, mergedParams)
 	if err != nil {
-		return exec.Result{}, err
+		return exec.Result{}, nil, err
 	}
 	values, err := boundParamValues(mergedParams)(cp.Bound.Params, cp.Bound.Optionals)
 	if err != nil {
-		return exec.Result{}, err
+		return exec.Result{}, nil, err
 	}
 	if !ready {
-		return exec.Result{}, dberr.Internal(errors.New("the assertion target parameter could not be resolved after parameter validation"))
+		return exec.Result{}, nil, dberr.Internal(errors.New("the assertion target parameter could not be resolved after parameter validation"))
 	}
 	pr := prepared{Plan: cp.Bound.Plan, Params: cp.Bound.Params, Values: values, Crossed: cp.Crossed, Filler: cp.Filler}
 	if deferred != nil && readsCommitted(pr.Plan) {
-		return exec.Result{}, deferred
+		return exec.Result{}, nil, deferred
 	}
 	if page.Size > 0 {
 		page.Fingerprint = exec.QueryFingerprint(parsed, mergedParams, tx.Tenant())
@@ -925,9 +1001,9 @@ func execute(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Par
 		err = resolved.check(res)
 	}
 	if err != nil {
-		return exec.Result{}, err
+		return exec.Result{}, nil, err
 	}
-	return res, nil
+	return res, cp.Bound, nil
 }
 
 // readsCommitted reports whether RETURNING of the plan p of a statement

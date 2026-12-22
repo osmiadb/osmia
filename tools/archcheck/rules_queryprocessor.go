@@ -184,6 +184,7 @@ var queryprocessorComponents = map[string]Component{
 			"format/keyspace",
 			"format/logentry",
 			"queryprocessor/account",
+			"queryprocessor/authz",
 			"queryprocessor/internal/snapshots",
 			"queryprocessor/types/tenant",
 		},

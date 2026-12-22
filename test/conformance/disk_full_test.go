@@ -401,4 +401,14 @@ func TestDiskFullAuthFenceNineStagePrecedence(t *testing.T) {
 	if out, res := txReplay.call(t, "BeginTx", beginMessage(txReplayBegin)); out.code != 0 || !res.GetCommitted().GetReplayed() {
 		t.Errorf("interactive replay with TTL>1h under DISK_FULL = (%s, replayed=%v), want OK with replayed=true", out, res.GetCommitted().GetReplayed())
 	}
+
+	// 6. Unauthorized replay probe under DISK_FULL returns PERMISSION_DENIED (never IDEMPOTENCY_KEY_REUSED or DISK_FULL).
+	if out := reader.executeTx(t, &osmiav1.ExecuteTxRequest{
+		Tenant:         tenantKey("open"),
+		IdempotencyKey: "k-batch-replay",
+		IdempotencyTtl: durationpb.New(2 * time.Hour),
+		Steps:          []*osmiav1.SqlStep{sqlStep("INSERT INTO t (id, v) VALUES (99, 990)")},
+	}); out.code != connect.CodePermissionDenied {
+		t.Errorf("unauthorized replay probe under DISK_FULL = %s, want PermissionDenied", out)
+	}
 }

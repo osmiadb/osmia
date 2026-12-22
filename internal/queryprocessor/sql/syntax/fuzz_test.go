@@ -2,7 +2,9 @@ package syntax
 
 import (
 	"slices"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
@@ -138,6 +140,63 @@ func FuzzParse(f *testing.F) {
 		}
 		if err.Error() == "" {
 			t.Fatalf("Parse(%q) failed with no message", sql)
+		}
+	})
+}
+
+// FuzzStatementShape verifies that StatementShape and NormalizeAuditDDL never
+// panic, stay valid UTF-8 within MaxNormalizedSQLBytes, and never echo invalid
+// sha256 values or string literals containing osmia_tok_.
+func FuzzStatementShape(f *testing.F) {
+	validHex := strings.Repeat("0123456789abcdef", 4)
+	for _, sql := range []string{
+		"SELECT a FROM t WHERE b = 'osmia_tok_SECRETVALUE' AND c = 42",
+		"CREATE TOKEN app WITH (role = 'r', sha256 = '" + validHex + "')",
+		"CREATE TOKEN bad WITH (role = 'r', sha256 = 'osmia_tok_SECRETVALUE')",
+		"ALTER TOKEN bad SET (sha256 = 'INVALIDHEX')",
+		"CREATE TOKEN ISSUER i FOR 'https://example.com' WITH (jwks_url = 'https://example.com/k')",
+		"FENCE TENANT REPLACE 'osmia_tok_SECRETVALUE'",
+		"DROP OUTBOX TO TENANT public.org 'tenant-id' ON public.s",
+		"EXTEND ON w DELIVERY 'osmia_tok_SECRETVALUE'",
+		`SELECT "` + strings.Repeat("あ", 1600) + `" FROM t`,
+		"/* osmia_tok_SECRETVALUE */ GRANT SELECT ON TABLE public.t TO r",
+	} {
+		f.Add(sql)
+	}
+	f.Fuzz(func(t *testing.T, sql string) {
+		p, err := Parse(sql)
+		if err != nil {
+			return
+		}
+		shape := StatementShape(p).IdentName()
+		if len(shape) > MaxNormalizedSQLBytes || !utf8.ValidString(shape) {
+			t.Fatalf("StatementShape(%q) invalid: len=%d utf8=%v", sql, len(shape), utf8.ValidString(shape))
+		}
+		ddl := NormalizeAuditDDL(p).IdentName()
+		if len(ddl) > MaxNormalizedSQLBytes || !utf8.ValidString(ddl) {
+			t.Fatalf("NormalizeAuditDDL(%q) invalid: len=%d utf8=%v", sql, len(ddl), utf8.ValidString(ddl))
+		}
+		if ct, ok := p.Statement.(*CreateToken); ok {
+			for _, s := range ct.Settings {
+				if s != nil && s.Name != nil && strings.EqualFold(s.Name.Name, "sha256") {
+					if lit, isLit := s.Value.(*Literal); isLit && lit.Kind == LiteralString && !isValidSHA256Hex(lit.Text.Raw()) && lit.Text.Raw() != "" && lit.Text.Raw() != "?" {
+						if strings.Contains(ddl, "'"+lit.Text.Raw()+"'") {
+							t.Fatalf("NormalizeAuditDDL(%q) echoed invalid sha256 literal %q in %q", sql, lit.Text.Raw(), ddl)
+						}
+					}
+				}
+			}
+		}
+		if at, ok := p.Statement.(*AlterToken); ok {
+			for _, s := range at.Settings {
+				if s != nil && s.Name != nil && strings.EqualFold(s.Name.Name, "sha256") {
+					if lit, isLit := s.Value.(*Literal); isLit && lit.Kind == LiteralString && !isValidSHA256Hex(lit.Text.Raw()) && lit.Text.Raw() != "" && lit.Text.Raw() != "?" {
+						if strings.Contains(ddl, "'"+lit.Text.Raw()+"'") {
+							t.Fatalf("NormalizeAuditDDL(%q) echoed invalid sha256 literal %q in %q", sql, lit.Text.Raw(), ddl)
+						}
+					}
+				}
+			}
 		}
 	})
 }

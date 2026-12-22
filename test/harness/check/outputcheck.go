@@ -1,10 +1,15 @@
 package check
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
+	"io/fs"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,8 +45,11 @@ func (c *TxChecker) CheckOutputLeaks(consumes []history.ConsumeRecord, lines []L
 	return checkOutputLeaks(c.ops, c.probes.Statements(), consumes, lines)
 }
 
+const staticTokenPrefix = "osmia_tok_"
+
 func checkOutputLeaks(ops []history.Op, parsed [][]syntax.Statement, consumes []history.ConsumeRecord, lines []LogLine) []history.Violation {
 	values := map[string]string{
+		staticTokenPrefix:                                    "a static token prefix (osmia_tok_)",
 		workload.PageTokenMarker:                             "a page_token",
 		workload.MarkerReceipt:                               "a receipt",
 		workload.MarkerEventName:                             "a name of an event",
@@ -173,6 +181,21 @@ func checkOutputLeaks(ops []history.Op, parsed [][]syntax.Statement, consumes []
 					}
 				}
 			}
+			for _, col := range sr.Columns {
+				if what, ok := leak(col.Name); ok {
+					vs = append(vs, history.Violation{Check: history.CheckNameOutput, Invariant: "EL-1", Message: fmt.Sprintf("column %q of statement %d of operation %d holds %s", col.Name, j, op.ID, what)})
+				}
+			}
+			for ri, row := range sr.Rows {
+				for ci, v := range row {
+					if v.String != nil && strings.Contains(*v.String, staticTokenPrefix) {
+						vs = append(vs, history.Violation{Check: history.CheckNameOutput, Invariant: "EL-1", Message: fmt.Sprintf("result row %d col %d of statement %d of operation %d holds a static token prefix (osmia_tok_)", ri, ci, j, op.ID)})
+					}
+					if v.Bytes != nil && strings.Contains(*v.Bytes, staticTokenPrefix) {
+						vs = append(vs, history.Violation{Check: history.CheckNameOutput, Invariant: "EL-1", Message: fmt.Sprintf("result row %d col %d of statement %d of operation %d holds a static token prefix (osmia_tok_)", ri, ci, j, op.ID)})
+					}
+				}
+			}
 		}
 	}
 	for idx, l := range lines {
@@ -181,6 +204,126 @@ func checkOutputLeaks(ops []history.Op, parsed [][]syntax.Statement, consumes []
 		}
 	}
 	return vs
+}
+
+// NamedBytes labels a raw byte slice scanned for EL-1 token leaks.
+type NamedBytes struct {
+	Name string
+	Data []byte
+}
+
+// TokenLeakSurfaces collects every raw wire, metadata, log, view, harness,
+// record, WAL, and on-disk surface scanned for osmia_tok_ substrings under EL-1.
+type TokenLeakSurfaces struct {
+	WireFrames    []NamedBytes
+	ErrorMetadata []NamedBytes
+	Logs          []LogLine
+	SystemViews   []NamedBytes
+	HistoryFiles  []NamedBytes
+	IdemRecords   []NamedBytes
+	WALFiles      []NamedBytes
+	DiskFiles     []NamedBytes
+}
+
+// CheckTokenLeaks scans every surface in surfaces for any occurrence of
+// osmia_tok_ and returns one EL-1 violation per leaking item.
+func CheckTokenLeaks(surfaces TokenLeakSurfaces) []history.Violation {
+	var vs []history.Violation
+	needle := []byte(staticTokenPrefix)
+	scanSlice := func(kind string, items []NamedBytes) {
+		for _, item := range items {
+			if bytes.Contains(item.Data, needle) {
+				vs = append(vs, history.Violation{
+					Check:     history.CheckNameOutput,
+					Invariant: "EL-1",
+					Message:   fmt.Sprintf("%s %q holds %s", kind, item.Name, staticTokenPrefix),
+				})
+			}
+		}
+	}
+	scanSlice("wire frame", surfaces.WireFrames)
+	scanSlice("error metadata", surfaces.ErrorMetadata)
+	for idx, l := range surfaces.Logs {
+		if strings.Contains(l.Text, staticTokenPrefix) {
+			vs = append(vs, history.Violation{
+				Check:     history.CheckNameOutput,
+				Invariant: "EL-1",
+				Message:   fmt.Sprintf("the server log line %d (event %q) holds %s", idx, l.Event, staticTokenPrefix),
+			})
+		}
+	}
+	scanSlice("system view output", surfaces.SystemViews)
+	scanSlice("history file", surfaces.HistoryFiles)
+	scanSlice("idempotency record", surfaces.IdemRecords)
+	scanSlice("WAL file", surfaces.WALFiles)
+	scanSlice("disk file", surfaces.DiskFiles)
+	return vs
+}
+
+// ScanDirForTokenLeaks walks dir and scans every regular file (except files
+// whose base name is in excludeBaseNames) for any osmia_tok_ substring using
+// bounded chunked reads that catch matches spanning chunk boundaries.
+func ScanDirForTokenLeaks(dir string, excludeBaseNames ...string) ([]history.Violation, error) {
+	excluded := make(map[string]bool, len(excludeBaseNames))
+	for _, name := range excludeBaseNames {
+		excluded[name] = true
+	}
+	needle := []byte(staticTokenPrefix)
+	overlapLen := len(needle) - 1
+	buf := make([]byte, 32*1024+overlapLen)
+	var vs []history.Violation
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if d.IsDir() || !d.Type().IsRegular() || excluded[d.Name()] {
+			return nil
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		carry := 0
+		found := false
+		for {
+			n, rerr := f.Read(buf[carry:])
+			chunk := buf[:carry+n]
+			if n > 0 && bytes.Contains(chunk, needle) {
+				found = true
+				break
+			}
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				_ = f.Close()
+				return rerr
+			}
+			if len(chunk) >= overlapLen {
+				copy(buf[:overlapLen], chunk[len(chunk)-overlapLen:])
+				carry = overlapLen
+			} else {
+				copy(buf[:len(chunk)], chunk)
+				carry = len(chunk)
+			}
+		}
+		if cerr := f.Close(); cerr != nil {
+			return cerr
+		}
+		if found {
+			rel, rerr := filepath.Rel(dir, path)
+			if rerr != nil {
+				rel = path
+			}
+			vs = append(vs, history.Violation{
+				Check:     history.CheckNameOutput,
+				Invariant: "EL-1",
+				Message:   fmt.Sprintf("disk file %q holds %s", rel, staticTokenPrefix),
+			})
+		}
+		return nil
+	})
+	return vs, err
 }
 
 func isReceiptStatement(stmt syntax.Statement) bool {

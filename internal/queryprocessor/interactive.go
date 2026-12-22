@@ -7,12 +7,16 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -107,12 +111,27 @@ func (p *Processor) interactiveDeps() interactive.Deps[Step] {
 		NewTxCustomShared: func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx {
 			return txn.NewWithShared(s, shared, p.txLeader(nil), req)
 		},
-		CommitTx: func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy) error {
-			_, _, err := p.commitCatalog(ctx, tx, p.adj.Commit, policy)
+		CommitTx: func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca interactive.CommitAuth) error {
+			_, _, err := p.commitCatalog(ctx, tx, p.adj.Commit, policy, &commitAuth{
+				principal:    ca.Principal,
+				tenant:       ca.Tenant,
+				isCatalog:    false,
+				privileges:   ca.Privileges,
+				nonLifecycle: ca.NonLifecycle,
+				privBytes:    ca.PrivBytes,
+				audits:       ca.Audits,
+			})
 			if c, ok := errors.AsType[conflictError](err); ok {
 				return p.conflicted(ctx, tx.Preconditions(), c)
 			}
 			return err
+		},
+		PeekReplayAuth: func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, rec idempotency.Record) (error, error) {
+			return p.auth.checkReplayAuth(ctx, principal, tn, false, minCatalog, rec)
+		},
+		VerifyCommitAuth: func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, privs []idempotency.PrivilegeEntry, nonLifecycle bool) ([]byte, error) {
+			pb, _, err := p.auth.verifyCommitAuth(ctx, principal, tn, false, minCatalog, privs, nonLifecycle)
+			return pb, err
 		},
 		FenceError:  p.fenceError,
 		DiskFull:    p.diskFull,
@@ -151,12 +170,29 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 	if err != nil {
 		return exec.Result{}, err
 	}
-	res, err := execute(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, sa, before, postLookup)
+	res, bound, err := executeWithBound(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, sa, before, postLookup)
 	if err == nil {
 		err = hooks.After(changes)
 	}
 	if err != nil {
 		return exec.Result{}, err
+	}
+	if hooks.RecordStepAuth != nil {
+		pe, nl, rerr := resolvePrivilegeEntries(tx.Catalog(), tx.Tenant(), false, bound, parsed.Statement.Kind())
+		if rerr != nil {
+			return exec.Result{}, rerr
+		}
+		var audit opt.Val[interactive.AuditEntry]
+		if statementAuditModes.Get(parsed.Statement.Kind()) != auditNone {
+			tt, terr := resolveTenantTypeIdent(p, tx.Tenant())
+			if terr != nil {
+				return exec.Result{}, terr
+			}
+			if a, ok := buildAuditEntry(parsed, tx.Tenant(), tt); ok {
+				audit = opt.Some(a)
+			}
+		}
+		hooks.RecordStepAuth(pe, nl, audit)
 	}
 	return res, nil
 }

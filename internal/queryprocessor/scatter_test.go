@@ -247,7 +247,7 @@ func (r *multiRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LS
 func (r *multiRouter) DropOutbox(_ context.Context, d OutboxDrop) ([]ShardDiscardCount, error) {
 	r.drops = append(r.drops, d)
 	if r.dropErr != nil {
-		return nil, r.dropErr
+		return r.dropped, r.dropErr
 	}
 	return r.dropped, nil
 }

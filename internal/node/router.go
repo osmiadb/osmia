@@ -157,21 +157,19 @@ func (r *nodeRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN
 	return r.node.syncer.SyncShardsTo(ctx, target, shardIDs...)
 }
 
-// DropOutbox discards the undelivered events of EMIT ASYNC INTO that d names.
+// DropOutbox discards the undelivered events of EMIT ASYNC INTO that d names,
+// preserving confirmed-committed per-shard counts on partial failure.
 func (r *nodeRouter) DropOutbox(ctx context.Context, d queryprocessor.OutboxDrop) ([]queryprocessor.ShardDiscardCount, error) {
 	target := outbox.DropTarget{To: d.To, Tenant: d.Tenant, Target: d.Target, DiskFullPolicy: d.DiskFullPolicy}
 	counts, err := r.node.outbox.Drop(ctx, target)
-	if err != nil {
-		return nil, err
+	var out []queryprocessor.ShardDiscardCount
+	if len(counts) > 0 {
+		out = make([]queryprocessor.ShardDiscardCount, len(counts))
+		for i, c := range counts {
+			out[i] = queryprocessor.ShardDiscardCount{ShardID: c.ShardID, Count: c.Count}
+		}
 	}
-	if len(counts) == 0 {
-		return nil, nil
-	}
-	out := make([]queryprocessor.ShardDiscardCount, len(counts))
-	for i, c := range counts {
-		out[i] = queryprocessor.ShardDiscardCount{ShardID: c.ShardID, Count: c.Count}
-	}
-	return out, nil
+	return out, err
 }
 
 func (n *Node) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {

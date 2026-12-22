@@ -226,6 +226,7 @@ type HistoryIndex struct {
 	MultiShard    bool
 	ShardOf       map[logentry.LSN]ids.ShardID
 	BoundSteps    map[logentry.LSN][]history.Step
+	AuthObs       map[int]AuthObservation
 }
 
 // OnShard reports whether lsn belongs to shard (or all commits in single-shard

@@ -78,8 +78,8 @@ type dropRun struct {
 }
 
 // Drop discards the undelivered events of EMIT ASYNC INTO that target names,
-// and returns the number of the events that it discarded on each shard where
-// it discarded any.
+// and returns the confirmed-committed discard count for each shard where it
+// discarded any (preserving non-zero counts on partial failure).
 func (e *Engine) Drop(ctx context.Context, target DropTarget) ([]ShardDiscardCount, error) {
 	run := &dropRun{e: e, d: target}
 	var err error
@@ -88,10 +88,7 @@ func (e *Engine) Drop(ctx context.Context, target DropTarget) ([]ShardDiscardCou
 	} else {
 		err = run.dropFrom(ctx)
 	}
-	if err != nil {
-		return nil, err
-	}
-	return run.counts, nil
+	return run.counts, err
 }
 
 // dropFrom discards the events of the sender of d on its shard.

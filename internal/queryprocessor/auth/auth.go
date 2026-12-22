@@ -116,6 +116,7 @@ func VerifyLiveCredential(p authz.Principal, now time.Time, snap authz.Snapshot)
 	if !ok {
 		return LivePrincipal{}, newAuthFailure(authfailures.TokenMissing)
 	}
+	directRoles := p.Roles()
 	af := cred.Match(authz.CredentialCases[*AuthFailureError]{
 		StaticToken: func(s authz.StaticTokenCredential) *AuthFailureError {
 			entry, found := snap.TokenByID(s.ID)
@@ -125,6 +126,7 @@ func VerifyLiveCredential(p authz.Principal, now time.Time, snap authz.Snapshot)
 			if exp, hasExp := entry.ExpiresAt.Get(); hasExp && !now.Before(exp) {
 				return newAuthFailure(authfailures.TokenExpired)
 			}
+			directRoles = []authz.RoleName{entry.Role}
 			return nil
 		},
 		JWT: func(authz.JWTCredential) *AuthFailureError {
@@ -141,7 +143,7 @@ func VerifyLiveCredential(p authz.Principal, now time.Time, snap authz.Snapshot)
 		verified: liveVerified,
 		p:        p,
 		snap:     snap,
-		expanded: slices.Clone(snap.ExpandRoles(p.Roles())),
+		expanded: slices.Clone(snap.ExpandRoles(directRoles)),
 	}, nil
 }
 

@@ -330,6 +330,7 @@ type Processor struct {
 	records    *idempotency.Counter
 	slots      *slotgate.Gate
 	auth       authorizer
+	logger     *logging.Logger
 	diskFull   func() bool
 }
 
@@ -394,6 +395,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		batchHold: holdcounter.New(c.Holding),
 		records:   idempotency.NewCounter(metrics.IdempotencyRecords),
 		slots:     slotgate.New(func(k slotgate.Kind, n int) { metrics.InProgress(k.String(), n) }),
+		logger:    c.Logger,
 		diskFull: func() bool {
 			if defectOn(defectDiskFullAllowsWrites) {
 				return false

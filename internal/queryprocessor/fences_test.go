@@ -467,12 +467,12 @@ func TestABatchFailsWhenTheFenceMovesBeforeItsCommit(t *testing.T) {
 func TestTheRecordOfAKeyHoldsTheDigestOfTheFenceToken(t *testing.T) {
 	token := testFenceToken(t, 1)
 	for _, fence := range []fencetoken.Digest{{}, token} {
-		m := idempotency.RecordMark([]byte("k"), idempotency.RecordOfTransaction, fence, [sha256.Size]byte{7}, time.Hour, []byte("response"))
+		m := idempotency.RecordMark([]byte("k"), idempotency.RecordOfTransaction, fence, [sha256.Size]byte{7}, time.Hour, nil, []byte("response"))
 		value := append([]byte{}, m.Prefix...)
 		value = append(value, 0, 0, 0, 0, 0, 0, 0, 1)
 		value = append(value, 0, 0, 0, 0, 0, 0, 0, 2)
 		value = append(value, m.Suffix...)
-		if got, want := idempotency.RecordSize([]byte("k"), []byte("response"), fence), int64(1+len(value)); got != want {
+		if got, want := idempotency.RecordSize([]byte("k"), []byte("response"), fence, nil), int64(1+len(value)); got != want {
 			t.Errorf("recordSize = %d, want %d", got, want)
 		}
 		r, err := idempotency.DecodeRecord(value)

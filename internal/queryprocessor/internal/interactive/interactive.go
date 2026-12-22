@@ -64,6 +64,27 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
+// AuditEntry carries one pre-normalized audit event buffered until commit
+// confirmation.
+type AuditEntry struct {
+	Statement  dberr.Msg
+	Tenant     tenant.Key
+	TenantType opt.Val[dberr.Ident]
+	ShardID    opt.Val[ids.ShardID]
+	Count      opt.Val[uint64]
+}
+
+// CommitAuth carries the accumulated authorization and audit state passed to
+// CommitTx for Stage 9 verification and post-commit audit emission.
+type CommitAuth struct {
+	Principal    authz.Principal
+	Tenant       tenant.Key
+	Privileges   []idempotency.PrivilegeEntry
+	NonLifecycle bool
+	PrivBytes    *[]byte
+	Audits       []AuditEntry
+}
+
 // Key is the idempotency key specification of an interactive transaction.
 type Key struct {
 	Key      string
@@ -127,10 +148,11 @@ func FenceDeferred() FenceCheck { return fenceDefer{} }
 //
 //exhaustruct:enforce
 type StepHooks struct {
-	Cap           auth.DataTxCap
-	Before        func() error
-	AdmitDiskFull func(FenceCheck, func(*diskfull.TxSummary) error) error
-	After         func(changesFence bool) error
+	Cap            auth.DataTxCap
+	Before         func() error
+	AdmitDiskFull  func(FenceCheck, func(*diskfull.TxSummary) error) error
+	After          func(changesFence bool) error
+	RecordStepAuth func(privs []idempotency.PrivilegeEntry, nonLifecycle bool, audit opt.Val[AuditEntry])
 }
 
 // Deps supplies the narrow roles and callbacks used by Run and Session.
@@ -153,7 +175,9 @@ type Deps[S any] struct {
 	CatchUpCatalog    func(ctx context.Context, target logentry.LSN, shardIDs ...ids.ShardID) error
 	NewTx             func(s, shared *snapshots.Handle, req *account.Request) *txn.Tx
 	NewTxCustomShared func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx
-	CommitTx          func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy) error
+	CommitTx          func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca CommitAuth) error
+	PeekReplayAuth    func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, rec idempotency.Record) (authErr, denyErr error)
+	VerifyCommitAuth  func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, privs []idempotency.PrivilegeEntry, nonLifecycle bool) ([]byte, error)
 	FenceError        func(tn tenant.Key, err error) error
 	DiskFull          func() bool
 	RunStep           func(tx *txn.Tx, absStmtNum int, s S, readOnly bool, hooks StepHooks) (exec.Result, error)
@@ -278,16 +302,20 @@ type Session[S any] struct {
 	deps Deps[S]
 	ctx  context.Context
 
-	mu       sync.Mutex
-	tx       *txn.Tx
-	err      error
-	steps    int
-	key      *keyOfInteractive
-	readOnly bool
-	catalog  logentry.LSN
-	takeOver bool
-	cap      auth.DataTxCap
-	diskFull diskfull.TxSummary
+	mu                sync.Mutex
+	tx                *txn.Tx
+	err               error
+	steps             int
+	key               *keyOfInteractive
+	readOnly          bool
+	catalog           logentry.LSN
+	takeOver          bool
+	cap               auth.DataTxCap
+	diskFull          diskfull.TxSummary
+	privs             []idempotency.PrivilegeEntry
+	nonLifecycle      bool
+	audits            []AuditEntry
+	pendingReplayDeny error
 }
 
 // CatalogVersion returns the catalog version of the snapshot of the session.
@@ -317,9 +345,19 @@ func (it *Session[S]) Execute(s S) (exec.Result, error) {
 func (it *Session[S]) stepHooks(absStmtNum int) StepHooks {
 	needStmt0TTL := absStmtNum == 0 && it.key != nil
 	return StepHooks{
-		Cap:    it.cap,
-		Before: it.checkFence,
+		Cap: it.cap,
+		Before: func() error {
+			if it.pendingReplayDeny != nil {
+				return nil
+			}
+			return it.checkFence()
+		},
 		AdmitDiskFull: func(fence FenceCheck, fn func(*diskfull.TxSummary) error) error {
+			if it.pendingReplayDeny != nil {
+				err := it.pendingReplayDeny
+				it.pendingReplayDeny = nil
+				return err
+			}
 			switch f := fence.(type) {
 			case fenceChecked:
 				if needStmt0TTL {
@@ -363,6 +401,17 @@ func (it *Session[S]) stepHooks(absStmtNum int) StepHooks {
 			}
 			return nil
 		},
+		RecordStepAuth: func(privs []idempotency.PrivilegeEntry, nonLifecycle bool, audit opt.Val[AuditEntry]) {
+			if len(privs) > 0 {
+				it.privs = append(it.privs, privs...)
+			}
+			if nonLifecycle {
+				it.nonLifecycle = true
+			}
+			if a, ok := audit.Get(); ok {
+				it.audits = append(it.audits, a)
+			}
+		},
 	}
 }
 
@@ -386,6 +435,22 @@ func (it *Session[S]) commit(ctx context.Context) error {
 		it.end(err)
 		return it.err
 	}
+	var privBytes []byte
+	if it.deps.VerifyCommitAuth != nil {
+		var verr error
+		privBytes, verr = it.deps.VerifyCommitAuth(ctx, it.cap.Principal(), it.tx.Tenant(), it.catalog, it.privs, it.nonLifecycle)
+		if verr != nil {
+			it.end(verr)
+			return it.err
+		}
+	} else if len(it.privs) > 0 {
+		var eerr error
+		privBytes, eerr = idempotency.EncodePrivileges(it.privs)
+		if eerr != nil {
+			it.end(eerr)
+			return it.err
+		}
+	}
 	var hasKey bool
 	var keyTTL time.Duration
 	if it.key != nil {
@@ -401,12 +466,24 @@ func (it *Session[S]) commit(ctx context.Context) error {
 		policy = commitrequest.DiskFullAdmitClient
 	}
 	wroteBeforeRecord := !tx.WroteNothing()
-	err = it.writeRecord()
+	err = it.writeRecord(privBytes)
 	if shardID, ok := it.deps.CatchUpShard.Get(); err == nil && wroteBeforeRecord && ok {
 		err = it.deps.CatchUpRequested(ctx, shardID)
 	}
+	var privPtr *[]byte
+	if it.key != nil {
+		privPtr = &it.key.privBytes
+	}
+	ca := CommitAuth{
+		Principal:    it.cap.Principal(),
+		Tenant:       tx.Tenant(),
+		Privileges:   it.privs,
+		NonLifecycle: it.nonLifecycle,
+		PrivBytes:    privPtr,
+		Audits:       it.audits,
+	}
 	if err == nil {
-		err = it.deps.CommitTx(ctx, tx, policy)
+		err = it.deps.CommitTx(ctx, tx, policy, ca)
 	}
 	if err != nil {
 		it.end(err)
@@ -466,11 +543,12 @@ func (it *Session[S]) end(err error) {
 
 type keyOfInteractive struct {
 	Key
-	record   []byte
-	release  func()
-	fence    fencetoken.Digest
-	replaced int64
-	size     int64
+	record    []byte
+	release   func()
+	fence     fencetoken.Digest
+	privBytes []byte
+	replaced  int64
+	size      int64
 }
 
 func holdKey(ctx context.Context, wall clock.Clock, keys *idempotency.Keys, tn tenant.Key, k *Key) (*keyOfInteractive, error) {
@@ -494,23 +572,37 @@ func (it *Session[S]) recorded() (bool, error) {
 	it.mu.Lock()
 	defer it.mu.Unlock()
 	k := it.key
-	value, found, err := it.tx.Get(nil, k.record)
+	value, found, err := it.tx.Lookup(k.record)
 	if err == nil && found {
 		var r idempotency.Record
 		if r, err = idempotency.DecodeRecord(value); err == nil {
-			switch {
-			case !r.Valid(it.deps.Clock.LeaderTime()):
+			if !r.Valid(it.deps.Clock.LeaderTime()) {
 				k.replaced = int64(len(k.record) + len(value))
-			case r.Kind != idempotency.RecordOfTransaction || r.Hash != k.Hash:
-				err = idempotency.KeyReused(r, idempotency.RecordOfTransaction)
-			default:
-				if err = k.Replay(r.Response, it.catalog); err == nil {
-					err = errEnded
+			} else {
+				var authErr, denyErr error
+				if it.deps.PeekReplayAuth != nil {
+					authErr, denyErr = it.deps.PeekReplayAuth(it.ctx, it.cap.Principal(), it.tx.Tenant(), it.catalog, r)
+				}
+				switch {
+				case authErr != nil:
+					err = authErr
+				case denyErr != nil:
+					err = denyErr
+				case r.Kind != idempotency.RecordOfTransaction || r.Hash != k.Hash:
+					err = idempotency.KeyReused(r, idempotency.RecordOfTransaction)
+				default:
+					if err = k.Replay(r.Response, it.catalog); err == nil {
+						err = errEnded
+					}
 				}
 			}
 		}
 	}
 	if err == nil {
+		if _, _, gerr := it.tx.Get(nil, k.record); gerr != nil {
+			it.end(gerr)
+			return true, it.err
+		}
 		return false, nil
 	}
 	it.end(err)
@@ -520,24 +612,28 @@ func (it *Session[S]) recorded() (bool, error) {
 	return true, it.err
 }
 
-func (it *Session[S]) writeRecord() error {
+func (it *Session[S]) writeRecord(privBytes []byte) error {
 	k := it.key
 	if k == nil {
 		return nil
 	}
+	if len(privBytes) == 0 {
+		privBytes = []byte{0}
+	}
+	k.privBytes = privBytes
 	response, err := k.Response()
 	if err != nil {
 		return err
 	}
 	txAcct := it.tx.Account()
-	accounted := len(response)
+	accounted := len(k.privBytes) + len(response)
 	completed := func() ([]byte, error) {
-		return idempotency.FinalizeResponse(txAcct, k.record, k.fence, &accounted, &k.size, k.Response)
+		return idempotency.FinalizeResponse(txAcct, k.record, k.fence, k.privBytes, &accounted, &k.size, k.Response)
 	}
-	if err := it.tx.Record(idempotency.RecordMark(k.record, idempotency.RecordOfTransaction, k.fence, k.Hash, k.TTL, response), completed); err != nil {
+	if err := it.tx.Record(idempotency.RecordMark(k.record, idempotency.RecordOfTransaction, k.fence, k.Hash, k.TTL, k.privBytes, response), completed); err != nil {
 		return err
 	}
-	k.size = idempotency.RecordSize(k.record, response, k.fence)
+	k.size = idempotency.RecordSize(k.record, response, k.fence, k.privBytes)
 	return nil
 }
 
@@ -597,7 +693,7 @@ func (it *Session[S]) admit(s *snapshots.Handle, token fencetoken.Digest, dc aut
 		return nil
 	case refused && !it.readOnly:
 		var mine bool
-		if mine, err = it.recordFencedBy(s, token); err == nil {
+		if mine, err = it.recordFencedBy(s, token, dc); err == nil {
 			it.takeOver = !mine
 			return nil
 		}
@@ -625,7 +721,7 @@ func FenceAt(get func(key []byte) ([]byte, bool, error), tn tenant.Key) (keyspac
 	return f, err == nil, err
 }
 
-func (it *Session[S]) recordFencedBy(s *snapshots.Handle, token fencetoken.Digest) (bool, error) {
+func (it *Session[S]) recordFencedBy(s *snapshots.Handle, token fencetoken.Digest, dc auth.DataTxCap) (bool, error) {
 	k := it.key
 	if k == nil {
 		return false, nil
@@ -638,7 +734,20 @@ func (it *Session[S]) recordFencedBy(s *snapshots.Handle, token fencetoken.Diges
 	if err != nil {
 		return false, err
 	}
-	return r.Valid(it.deps.Clock.LeaderTime()) && r.FencedBy(token), nil
+	if !r.Valid(it.deps.Clock.LeaderTime()) || !r.FencedBy(token) {
+		return false, nil
+	}
+	if it.deps.PeekReplayAuth != nil {
+		authErr, denyErr := it.deps.PeekReplayAuth(it.ctx, dc.Principal(), it.tx.Tenant(), it.catalog, r)
+		if authErr != nil {
+			return false, authErr
+		}
+		if denyErr != nil {
+			it.pendingReplayDeny = denyErr
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (it *Session[S]) checkFence() error {
@@ -665,8 +774,12 @@ func (it *Session[S]) recordedAfterTakeOver() error {
 	if k == nil {
 		return nil
 	}
-	value, found, err := it.tx.Get(nil, k.record)
-	if err != nil || !found {
+	value, found, err := it.tx.Lookup(k.record)
+	if err != nil {
+		return err
+	}
+	if !found {
+		_, _, err = it.tx.Get(nil, k.record)
 		return err
 	}
 	r, err := idempotency.DecodeRecord(value)
@@ -675,7 +788,17 @@ func (it *Session[S]) recordedAfterTakeOver() error {
 	}
 	if !r.Valid(it.deps.Clock.LeaderTime()) {
 		k.replaced = int64(len(k.record) + len(value))
-		return nil
+		_, _, err = it.tx.Get(nil, k.record)
+		return err
+	}
+	if it.deps.PeekReplayAuth != nil {
+		authErr, denyErr := it.deps.PeekReplayAuth(it.ctx, it.cap.Principal(), it.tx.Tenant(), it.catalog, r)
+		if authErr != nil {
+			return authErr
+		}
+		if denyErr != nil {
+			return denyErr
+		}
 	}
 	return idempotency.KeyReused(r, idempotency.RecordOfTransaction)
 }

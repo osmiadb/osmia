@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -167,10 +168,15 @@ func (l *Logger) handle(ctx context.Context, level slog.Level, msg string, attrs
 // has no trace_id. It counts the line when the write fails, and returns the
 // error of the write. The caller holds mu.
 func (l *Logger) emit(ctx context.Context, level slog.Level, msg string, attrs []slog.Attr) error {
-	if id, ok := TraceID(ctx); ok && !hasKey(attrs, keyTraceID) {
-		// The caller owns the array of attrs, whose room past its length
-		// the append must not write.
-		attrs = append(attrs[:len(attrs):len(attrs)], slog.String(keyTraceID, id))
+	if id, ok := TraceID(ctx); ok {
+		if idx := slices.IndexFunc(attrs, func(a slog.Attr) bool { return a.Key == keyTraceID }); idx < 0 {
+			// The caller owns the array of attrs, whose room past its length
+			// the append must not write.
+			attrs = append(attrs[:len(attrs):len(attrs)], slog.String(keyTraceID, id))
+		} else if attrs[idx].Value.Kind() == slog.KindString && attrs[idx].Value.String() == "" {
+			attrs = slices.Clone(attrs)
+			attrs[idx] = slog.String(keyTraceID, id)
+		}
 	}
 	rec := slog.NewRecord(l.now(), level, msg, 0)
 	rec.AddAttrs(attrs...)
@@ -179,16 +185,6 @@ func (l *Logger) emit(ctx context.Context, level slog.Level, msg string, attrs [
 		return err
 	}
 	return nil
-}
-
-// hasKey reports whether attrs has an attribute with the key.
-func hasKey(attrs []slog.Attr, key string) bool {
-	for _, a := range attrs {
-		if a.Key == key {
-			return true
-		}
-	}
-	return false
 }
 
 // WriteFailures returns the number of lines that the logger could not write.

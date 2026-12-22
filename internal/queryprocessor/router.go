@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 type minCatalogVersionKey struct{}
@@ -59,6 +60,7 @@ type ShardRouter interface {
 type OutboxDrop struct {
 	To             bool
 	Tenant         keyspace.Tenant
+	TenantKey      tenant.Key
 	Target         opt.Val[ids.ObjectID]
 	DiskFullPolicy commitrequest.DiskFullPolicy
 }

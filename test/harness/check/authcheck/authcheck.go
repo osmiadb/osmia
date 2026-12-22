@@ -159,20 +159,45 @@ func Check(h *checkcore.HistoryIndex, m checkcore.ModelView, findings *checkcore
 // CheckWithGrants verifies TN-3 system-view scope invariants and, when allows
 // is non-nil, verifies SELECT on every table reached through a LINK traversal.
 func CheckWithGrants(h *checkcore.HistoryIndex, m checkcore.ModelView, findings *checkcore.Findings, allows GrantFunc) {
+	_ = CheckWithDenials(h, m, findings, allows)
+}
+
+// CheckWithDenials verifies TN-3 and AU-1 invariants and returns the verified
+// pre-execution PERMISSION_DENIED/UNAUTHENTICATED denials keyed by op index
+// so idempotency checks keep TX-6 strict without false alarms after revokes.
+func CheckWithDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings *checkcore.Findings, allows GrantFunc) map[int]checkcore.AuthDenial {
 	if h == nil || findings == nil {
-		return
+		return nil
 	}
+	var denials map[int]checkcore.AuthDenial
 	for i, op := range h.Ops {
 		if op.Request == nil {
 			continue
 		}
-		if op.Outcome == history.Fail && (op.Code == "permission_denied" || op.Code == "unauthenticated") {
+		isPerm := op.Code == "permission_denied"
+		isUnauth := op.Code == "unauthenticated"
+		if op.Outcome == history.Fail && (isPerm || isUnauth) {
 			tok, hasTok := op.Request.TokenName.Get()
+			obs, hasObs := h.AuthObs[i]
 			switch {
-			case !hasTok:
-				findings.AddViolation("AU-1", "operation %d failed with %s in a run without auth", op.ID, op.Code)
-			case newCaller(op.Request).hasAdmin:
-				findings.AddViolation("AU-1", "operation %d failed with %s for caller %q holding role admin", op.ID, op.Code, tok)
+			case !hasTok && (!hasObs || !obs.Credential.TokenID.IsSome()):
+				findings.AddViolation("AU-1", "operation %d failed with %s in a run without auth", op.ID, authErrLabel(op))
+			case hasObs && isUnauth:
+				expired := false
+				if exp, ok := obs.Credential.ExpiresAt.Get(); ok && !obs.ObservedAt.Before(exp) {
+					expired = true
+				}
+				if obs.TokenLive && !expired {
+					findings.AddViolation("AU-1", "operation %d failed with %s for live unexpired caller %q", op.ID, authErrLabel(op), tok)
+				} else {
+					denials = recordAuthDenial(denials, i, op)
+				}
+			case hasObs && isPerm && slices.Contains(obs.Credential.RoleNames, authz.RoleAdmin().String()):
+				findings.AddViolation("AU-1", "operation %d failed with %s for caller %q holding role admin", op.ID, authErrLabel(op), tok)
+			case !hasObs && newCaller(op.Request).hasAdmin:
+				findings.AddViolation("AU-1", "operation %d failed with %s for caller %q holding role admin", op.ID, authErrLabel(op), tok)
+			default:
+				denials = recordAuthDenial(denials, i, op)
 			}
 			continue
 		}
@@ -193,6 +218,26 @@ func CheckWithGrants(h *checkcore.HistoryIndex, m checkcore.ModelView, findings 
 			checkStmt(env, st)
 		}
 	}
+	return denials
+}
+
+func authErrLabel(op history.Op) string {
+	if op.Code != "" {
+		return op.Code
+	}
+	return op.Reason
+}
+
+func recordAuthDenial(m map[int]checkcore.AuthDenial, i int, op history.Op) map[int]checkcore.AuthDenial {
+	if m == nil {
+		m = map[int]checkcore.AuthDenial{}
+	}
+	m[i] = checkcore.AuthDenial{
+		Code:     op.Code,
+		Reason:   op.Reason,
+		Verified: true,
+	}
+	return m
 }
 
 func parseRoles(names []string) []authz.RoleName {

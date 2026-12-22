@@ -179,7 +179,7 @@ func authorizeBound(lp auth.LivePrincipal, tn tenant.Key, b *plancache.Bound, li
 	return nil
 }
 
-func (a authorizer) batchSteps(ctx context.Context, tx *txn.Tx, b *batchRun) error {
+func (a authorizer) batchSteps(ctx context.Context, tx *txn.Tx, b *batchRun, allowBindErrOnNotFound bool) error {
 	dc, isData := b.auth.dataCap()
 	if !isData {
 		return nil
@@ -213,6 +213,9 @@ func (a authorizer) batchSteps(ctx context.Context, tx *txn.Tx, b *batchRun) err
 	for i := range b.steps {
 		if err := authorizeBound(lp, tx.Tenant(), b.prebound[i].cp.Bound, lifecycleOnly, b.parsed[i].Statement.Kind()); err != nil {
 			return AtStep(i, err)
+		}
+		if allowBindErrOnNotFound && b.prebound[i].err != nil {
+			return AtStep(i, b.prebound[i].err)
 		}
 	}
 	return nil

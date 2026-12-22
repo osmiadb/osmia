@@ -17,6 +17,8 @@ import (
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -114,6 +116,21 @@ func readRecord(t *testing.T, e *env, name string) (idempotency.Record, bool) {
 		t.Fatal(err)
 	}
 	return r, true
+}
+
+func objectPrivBytes(t *testing.T, e *env, objName string, targetKind idempotency.PrivilegeTargetKind, priv authz.Privilege) []byte {
+	t.Helper()
+	target, found, err := catalog.Get(lastState(t, e).Get).Name(catalog.PublicID, objName)
+	if err != nil || !found {
+		t.Fatalf("object %q = (%+v, %t, %v), want found", objName, target, found, err)
+	}
+	b, err := idempotency.EncodePrivileges([]idempotency.PrivilegeEntry{
+		idempotency.ObjectPrivilege(targetKind, priv, catalog.PublicID, target.ID),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 const (
@@ -307,7 +324,7 @@ func TestTheRecordCountsTowardTheWriteLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fits := account.WritesMax - int(idempotency.RecordSize(key, nil, fencetoken.Digest{}))
+	fits := account.WritesMax - int(idempotency.RecordSize(key, nil, fencetoken.Digest{}, nil))
 	over := &keyedRun{key: "k", hash: 1, response: strings.Repeat("r", fits+1)}
 	_, err = over.send(t, l, step("SELECT 1"))
 	wantLimit(t, "a batch whose record is one byte over the limit", err, reasons.TxTooLarge, "writes")
@@ -341,7 +358,7 @@ func TestARemovalRemovesTheExpiredRecords(t *testing.T) {
 	if _, ok := readRecord(t, e, "long"); !ok {
 		t.Error("the removal removed the valid record")
 	}
-	wantRecords(t, metrics, 1, idempotency.RecordSize(longKey, []byte("long"), fencetoken.Digest{}))
+	wantRecords(t, metrics, 1, idempotency.RecordSize(longKey, []byte("long"), fencetoken.Digest{}, nil))
 }
 
 // wantRecords fails the test unless the leader counted n records of bytes
@@ -629,7 +646,8 @@ func TestAKeyedInteractiveTransactionCountsItsRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantRecords(t, metrics, 1, idempotency.RecordSize(key, []byte("r"), fencetoken.Digest{}))
+	privBytes := objectPrivBytes(t, e, "t", idempotency.PrivTargetTable, authz.PrivInsert)
+	wantRecords(t, metrics, 1, idempotency.RecordSize(key, []byte("r"), fencetoken.Digest{}, privBytes))
 }
 
 // A removal is not a transaction or a query, so the views that it reads
@@ -736,7 +754,8 @@ func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 					if !finalized {
 						return []byte("small"), nil
 					}
-					fits := account.WritesMax - int(batchEmitWrites) - int(idempotency.RecordSize(batchKeyBytes, nil, fencetoken.Digest{}))
+					privBytes := objectPrivBytes(t, e, "s", idempotency.PrivTargetStream, authz.PrivEmit)
+					fits := account.WritesMax - int(batchEmitWrites) - int(idempotency.RecordSize(batchKeyBytes, nil, fencetoken.Digest{}, privBytes))
 					return bytes.Repeat([]byte("b"), fits+over), nil
 				},
 				Replay: func([]byte) error { return nil },

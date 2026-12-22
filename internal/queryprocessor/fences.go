@@ -165,19 +165,20 @@ func batchUnfence(parsed []*syntax.Parsed) commitrequest.FenceTransition {
 	return t
 }
 
-// admitBatch checks idempotency replay before statement authorization,
-// tenant fencing, and DISK_FULL admission for the run of batch b in tx. On a
-// cache hit of a valid 0x05 record (including a matching post-UNFENCE fenced
-// record), admitBatch ends the run via replay before authorizing steps,
-// executing a leading FENCE TENANT, or rejecting on DISK_FULL. When not
-// replayed, admitBatch authorizes every step of a data batch against the live
-// auth snapshot before executing a leading FENCE TENANT, before deciding or
-// rejecting the tenant fence, and before checking DISK_FULL idempotency TTL,
-// so PERMISSION_DENIED precedes TENANT_FENCED and both precede DISK_FULL. For
-// catalog batches (ExecuteCatalogTx), per-step authorization runs inside
-// execute before CheckIdempotencyTTL and AdmitStep. It returns the result of
-// the first statement when it ran it, and reports done when the record of the
-// key ended the run.
+// admitBatch implements the leak-free Stage 3-5 replay decision table across
+// no-tenant and all three tenant fence branches, before DISK_FULL admission:
+//  1. Side-effect-free peek of (valid, sameRequest, privsOK, fenceAllows).
+//  2. Fast replay win: iff valid && sameRequest && privsOK && fenceAllows,
+//     return the cached response immediately (skipping fresh bind and
+//     DISK_FULL admission).
+//  3. Confidentiality gate: otherwise bind and authorize the incoming probe
+//     first and return the probe's exact error on auth failure (or on bind
+//     failure when !sameRequest). If valid && sameRequest && !privsOK fails
+//     fresh bind with OBJECT_NOT_FOUND, return generic PERMISSION_DENIED with
+//     zero recorded object/key metadata.
+//  4. Only after probe authorization passes and valid is true: !privsOK ->
+//     generic PERMISSION_DENIED, then fence decision -> TENANT_FENCED, then
+//     !sameRequest -> IDEMPOTENCY_KEY_REUSED.
 func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (first *exec.Result, done bool, err error) {
 	if b.auth == nil {
 		return nil, false, dberr.Internal(errors.New("batch authorization is missing"))
@@ -185,12 +186,63 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 	b.diskFull = diskfull.TxSummary{}
 	hasKey, keyTTL := batchKeyTTL(b.key)
 	tn := tx.Tenant()
+	authorizeProbe := func(pk replayPeek) error {
+		allowBindNotFound := pk.valid && !pk.sameRequest
+		if b.hasDDL {
+			if pk.valid {
+				return p.auth.catalogSteps(ctx, tx, b, allowBindNotFound)
+			}
+			return nil
+		}
+		aerr := p.auth.batchSteps(ctx, tx, b, allowBindNotFound)
+		if aerr == nil && pk.valid && pk.sameRequest && !pk.privsOK {
+			for i := range b.prebound {
+				if de, ok := errors.AsType[*dberr.Error](b.prebound[i].err); ok && de.Reason() == reasons.ObjectNotFound {
+					return errRecordedReplayDenied()
+				}
+			}
+		}
+		return aerr
+	}
+	recordKeyRead := func(pk replayPeek) error {
+		if b.key == nil {
+			return nil
+		}
+		if pk.found && !pk.valid {
+			b.key.replaced = int64(pk.rawLen)
+		} else {
+			b.key.replaced = 0
+		}
+		_, _, gerr := tx.Get(nil, b.key.record)
+		return gerr
+	}
 	if _, ok := tn.Get(); !ok {
-		done, err = p.recorded(tx, *b)
-		if done || err != nil {
+		pk, err := p.peekIdempotency(ctx, tx, *b, tx.CatalogVersion(), nil)
+		if err != nil {
+			return nil, false, err
+		}
+		if pk.authErr != nil {
+			return nil, false, pk.authErr
+		}
+		if pk.valid && pk.sameRequest && pk.privsOK {
+			done, err = p.replayPeeked(*b, pk)
 			return nil, done, err
 		}
-		if err := p.auth.batchSteps(ctx, tx, b); err != nil {
+		if err := authorizeProbe(pk); err != nil {
+			return nil, false, err
+		}
+		if pk.valid {
+			if !pk.privsOK {
+				return nil, false, pk.denyErr
+			}
+			if !pk.sameRequest {
+				if b.runs > 0 {
+					p.countConflict(kindBatch, b.limited)
+				}
+				return nil, true, idempotency.KeyReused(pk.record, b.key.kind)
+			}
+		}
+		if err := recordKeyRead(pk); err != nil {
 			return nil, false, err
 		}
 		if b.hasDDL {
@@ -204,17 +256,34 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 		return nil, false, err
 	}
 	passes := (!fenced && !b.fence.Has()) || (fenced && b.fence.Has() && cur.TokenDigest == b.fence.Sum())
-	if passes {
-		if done, err := p.recorded(tx, *b); done || err != nil {
-			return nil, done, err
+	fenceAllowsFn := func(r idempotency.Record) bool {
+		if passes {
+			return true
 		}
-	} else if !fenced && b.fence.Has() && b.key != nil {
-		if done, rerr := p.recordedFenced(tx, *b); done || rerr != nil {
-			return nil, done, rerr
-		}
+		return !fenced && b.fence.Has() && r.FencedBy(b.fence)
 	}
-	if err := p.auth.batchSteps(ctx, tx, b); err != nil {
+	pk, err := p.peekIdempotency(ctx, tx, *b, tx.CatalogVersion(), fenceAllowsFn)
+	if err != nil {
 		return nil, false, err
+	}
+	if pk.authErr != nil {
+		return nil, false, pk.authErr
+	}
+	if pk.valid && pk.sameRequest && pk.privsOK && pk.fenceAllows {
+		done, err = p.replayPeeked(*b, pk)
+		return nil, done, err
+	}
+	if err := authorizeProbe(pk); err != nil {
+		return nil, false, err
+	}
+	if pk.valid && !pk.privsOK {
+		return nil, false, pk.denyErr
+	}
+	if pk.valid && pk.fenceAllows && !pk.sameRequest && !passes {
+		if b.runs > 0 {
+			p.countConflict(kindBatch, b.limited)
+		}
+		return nil, true, idempotency.KeyReused(pk.record, b.key.kind)
 	}
 	if _, ok := b.parsed[0].Statement.(*syntax.FenceTenant); ok {
 		var pre *preboundStep
@@ -241,34 +310,23 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 	if err != nil {
 		return nil, false, p.fenceError(tn, err)
 	}
-	if !passes {
-		if done, err = p.recorded(tx, *b); done || err != nil {
-			return nil, done, err
+	if pk.valid {
+		if !pk.sameRequest {
+			if b.runs > 0 {
+				p.countConflict(kindBatch, b.limited)
+			}
+			return nil, true, idempotency.KeyReused(pk.record, b.key.kind)
 		}
+		done, err = p.replayPeeked(*b, pk)
+		return nil, done, err
+	}
+	if err := recordKeyRead(pk); err != nil {
+		return nil, false, err
 	}
 	if err := diskfull.CheckIdempotencyTTL(diskfull.IsFull(p.diskFull), hasKey, keyTTL); err != nil {
 		return nil, false, err
 	}
 	return first, false, nil
-}
-
-// recordedFenced reads the record of the key of the batch b in tx, as
-// recorded does, when the record is valid and a request with the
-// fence_token of b wrote it. It reports false when there is no such
-// record.
-func (p *Processor) recordedFenced(tx keyGetter, b batchRun) (bool, error) {
-	value, found, err := tx.Get(nil, b.key.record)
-	if err != nil || !found {
-		return false, err
-	}
-	r, err := idempotency.DecodeRecord(value)
-	if err != nil {
-		return false, err
-	}
-	if !r.Valid(p.adj.LeaderTime()) || !r.FencedBy(b.fence) {
-		return false, nil
-	}
-	return p.recorded(tx, b)
 }
 
 // checkFencePlace checks the places of FENCE TENANT and UNFENCE TENANT in

@@ -112,7 +112,7 @@ func afterMarked(seq ids.StreamSeq) inChunkSeq {
 
 // lookaheadSeq is the seq of the first key read at or past the step window. It
 // is not marked, so it cannot continue the scan of this chunk. Its field name
-// differs from the field of inChunkSeq so that neither type converts to the
+// differs from the field of inChunkFrom so that neither type converts to the
 // other.
 type lookaheadSeq struct {
 	past ids.StreamSeq

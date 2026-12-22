@@ -524,6 +524,7 @@ func TestExploreDeadlineAndMergeClassification(t *testing.T) {
 		temp := t.TempDir()
 		rows := "c\tgithub.com/osmiadb/osmia/test/conformance\tTestOutputCheckOfEveryTest\tdeadline\t1\n"
 		write(t, filepath.Join(temp, "round", "rows.tsv"), rows)
+		write(t, filepath.Join(temp, "round", "runners.tsv"), "c\tfailed\t0\t60\n")
 		code, _, stderr := f.bash(t, runBlock(t, explore, "List the runners to run again"),
 			"RUNNER_TEMP="+temp,
 			"GITHUB_OUTPUT="+filepath.Join(temp, "output"),

@@ -43,6 +43,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
@@ -208,7 +209,7 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 	if b.ReadOnly {
 		it.tx.ReadOnly()
 	}
-	if err := it.admit(s, b.Fence); err != nil {
+	if err := it.admit(s, b.Fence, b.Cap); err != nil {
 		return err
 	}
 	if key != nil && !it.takeOver {
@@ -448,12 +449,41 @@ func (k *keyOfInteractive) committed(c *idempotency.Counter) {
 	}
 }
 
-func (it *Session[S]) admit(s *snapshots.Handle, token fencetoken.Digest) error {
+// FenceCallerOf converts the principal identity of dc into a validated
+// keyspace.FenceCaller. Static token principals record the token name,
+// loopback principals record the zero FenceCaller, and JWT principals fail
+// with UNIMPLEMENTED because JWT subject recording is not implemented.
+func FenceCallerOf(dc auth.DataTxCap) (keyspace.FenceCaller, error) {
+	cred, ok := dc.Principal().Credential().Get()
+	if !ok {
+		return keyspace.FenceCaller{}, nil
+	}
+	type callerResult struct {
+		caller keyspace.FenceCaller
+		err    error
+	}
+	r := cred.Match(authz.CredentialCases[callerResult]{
+		StaticToken: func(s authz.StaticTokenCredential) callerResult {
+			caller, err := keyspace.NewFenceCaller(opt.Some(s.Name.String()), opt.None[string](), opt.None[string]())
+			return callerResult{caller: caller, err: err}
+		},
+		JWT: func(authz.JWTCredential) callerResult {
+			return callerResult{
+				err: dberr.New(reasons.Unimplemented, "this server does not run FENCE TENANT for a JWT principal because JWT subject recording on tenant fences is not implemented"),
+			}
+		},
+	})
+	return r.caller, r.err
+}
+
+func (it *Session[S]) admit(s *snapshots.Handle, token fencetoken.Digest, dc auth.DataTxCap) error {
 	tn := it.tx.Tenant()
 	if _, ok := tn.Get(); !ok {
 		return nil
 	}
-	it.tx.RequireFence(token)
+	it.tx.RequireFence(token, func() (keyspace.FenceCaller, error) {
+		return FenceCallerOf(dc)
+	})
 	cur, fenced, err := FenceAt(s.Get, tn)
 	if err == nil {
 		_, err = commitrequest.DecideFence(cur, fenced, commitrequest.FencePrecondition{Token: token}, commitrequest.FenceTransition{})

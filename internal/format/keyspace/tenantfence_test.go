@@ -4,26 +4,65 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
+func mustFenceCaller(tb testing.TB, tokenName, issuerName opt.Val[string]) keyspace.FenceCaller {
+	tb.Helper()
+	c, err := keyspace.NewFenceCaller(tokenName, issuerName, opt.None[string]())
+	if err != nil {
+		tb.Fatalf("NewFenceCaller(%+v, %+v): %v", tokenName, issuerName, err)
+	}
+	return c
+}
+
 func tenantFenceSeeds() []keyspace.TenantFence {
+	maxASCII := strings.Repeat("a", 63)
+	maxUTF8 := strings.Repeat("é", 31) + "z" // 63 UTF-8 bytes
 	return []keyspace.TenantFence{
 		{},
 		{FenceID: [16]byte{1, 15: 2}, TokenDigest: [32]byte{3, 31: 4}, FencedAtMicros: 1_700_000_000_000_000},
 		{FenceID: [16]byte{0: 0xff, 15: 0xff}, TokenDigest: [32]byte{0: 0xff, 31: 0xff}, FencedAtMicros: math.MinInt64},
 		{FencedAtMicros: math.MaxInt64},
+		{
+			FenceID:        [16]byte{1, 2, 3},
+			TokenDigest:    [32]byte{4, 5, 6},
+			FencedAtMicros: 42,
+			Caller:         mustFenceCallerOrPanic(opt.Some("ops_token"), opt.None[string]()),
+		},
+		{
+			FenceID:        [16]byte{7, 8, 9},
+			TokenDigest:    [32]byte{10, 11, 12},
+			FencedAtMicros: 99,
+			Caller:         mustFenceCallerOrPanic(opt.None[string](), opt.Some("oidc_issuer")),
+		},
+		{
+			FenceID:        [16]byte{13, 14, 15},
+			TokenDigest:    [32]byte{16, 17, 18},
+			FencedAtMicros: 123,
+			Caller:         mustFenceCallerOrPanic(opt.Some(maxASCII), opt.Some(maxUTF8)),
+		},
 	}
+}
+
+func mustFenceCallerOrPanic(tokenName, issuerName opt.Val[string]) keyspace.FenceCaller {
+	c, err := keyspace.NewFenceCaller(tokenName, issuerName, opt.None[string]())
+	if err != nil {
+		panic(err)
+	}
+	return c
 }
 
 func TestTenantFenceRoundTrips(t *testing.T) {
 	for _, f := range tenantFenceSeeds() {
 		v := keyspace.EncodeTenantFence(f)
-		if len(v) != 57 {
+		if f.Caller == (keyspace.FenceCaller{}) && len(v) != 57 {
 			t.Fatalf("EncodeTenantFence(%+v) has %d bytes, want 57", f, len(v))
 		}
 		got, err := keyspace.DecodeTenantFence(v)
@@ -42,10 +81,60 @@ func TestTenantFenceHasItsLayout(t *testing.T) {
 	if v := keyspace.EncodeTenantFence(f); !bytes.Equal(v, want) {
 		t.Fatalf("EncodeTenantFence = %x, want %x", v, want)
 	}
+	withBoth := keyspace.TenantFence{
+		FenceID:        f.FenceID,
+		TokenDigest:    f.TokenDigest,
+		FencedAtMicros: f.FencedAtMicros,
+		Caller:         mustFenceCaller(t, opt.Some("tok"), opt.Some("iss")),
+	}
+	wantBoth := append([]byte{0x03}, want[1:]...)
+	wantBoth = append(wantBoth, 3, 't', 'o', 'k', 3, 'i', 's', 's')
+	if v := keyspace.EncodeTenantFence(withBoth); !bytes.Equal(v, wantBoth) {
+		t.Fatalf("EncodeTenantFence(with caller) = %x, want %x", v, wantBoth)
+	}
 }
 
-// A value of another size, or with a flag, does not decode: each fence has
-// one encoding.
+func TestNewFenceCallerValidation(t *testing.T) {
+	c := mustFenceCaller(t, opt.Some("ops"), opt.Some("idp"))
+	if got, ok := c.TokenName().Get(); !ok || got != "ops" {
+		t.Fatalf("TokenName = %q, %t, want ops, true", got, ok)
+	}
+	if got, ok := c.IssuerName().Get(); !ok || got != "idp" {
+		t.Fatalf("IssuerName = %q, %t, want idp, true", got, ok)
+	}
+	if c.Subject().IsSome() {
+		t.Fatalf("Subject = %+v, want None", c.Subject())
+	}
+	zero := keyspace.FenceCaller{}
+	if zero.TokenName().IsSome() || zero.IssuerName().IsSome() || zero.Subject().IsSome() {
+		t.Fatalf("zero FenceCaller has present fields: %+v", zero)
+	}
+	cases := []struct {
+		name       string
+		tokenName  opt.Val[string]
+		issuerName opt.Val[string]
+		subject    opt.Val[string]
+	}{
+		{"empty token name", opt.Some(""), opt.None[string](), opt.None[string]()},
+		{"empty issuer name", opt.None[string](), opt.Some(""), opt.None[string]()},
+		{"invalid utf8 token name", opt.Some("\xff"), opt.None[string](), opt.None[string]()},
+		{"invalid utf8 issuer name", opt.None[string](), opt.Some("a\xfe"), opt.None[string]()},
+		{"token name 64 bytes", opt.Some(strings.Repeat("a", 64)), opt.None[string](), opt.None[string]()},
+		{"issuer name 64 bytes", opt.None[string](), opt.Some(strings.Repeat("é", 32)), opt.None[string]()},
+		{"empty subject present", opt.None[string](), opt.None[string](), opt.Some("")},
+		{"non-empty subject present", opt.None[string](), opt.Some("idp"), opt.Some("alice")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := keyspace.NewFenceCaller(tc.tokenName, tc.issuerName, tc.subject); err == nil {
+				t.Fatalf("NewFenceCaller succeeded with %+v, want error", got)
+			}
+		})
+	}
+}
+
+// A value of another size, with unknown flags, or with malformed caller
+// fields does not decode: each fence has one encoding.
 func TestDecodeTenantFenceRefusesOtherValues(t *testing.T) {
 	valid := keyspace.EncodeTenantFence(tenantFenceSeeds()[1])
 	for n := range len(valid) {
@@ -56,11 +145,46 @@ func TestDecodeTenantFenceRefusesOtherValues(t *testing.T) {
 	if f, err := keyspace.DecodeTenantFence(append(bytes.Clone(valid), 0)); err == nil {
 		t.Errorf("the value with a byte after its last field decoded as %+v", f)
 	}
-	for _, flags := range []byte{1, 0x80, 0xff} {
+	for _, flags := range []byte{0x04, 0x05, 0x08, 0x80, 0xff} {
 		bad := bytes.Clone(valid)
 		bad[0] = flags
 		if f, err := keyspace.DecodeTenantFence(bad); err == nil {
 			t.Errorf("the value with the flags %#02x decoded as %+v", flags, f)
+		}
+	}
+	base := valid[1:57]
+	withFlags := func(flags byte, tail ...byte) []byte {
+		b := make([]byte, 0, 57+len(tail))
+		b = append(b, flags)
+		b = append(b, base...)
+		return append(b, tail...)
+	}
+	badValues := []struct {
+		name string
+		data []byte
+	}{
+		{"flag 0x01 missing length", withFlags(0x01)},
+		{"flag 0x01 length 0", withFlags(0x01, 0x00)},
+		{"flag 0x01 non-canonical varint len 1", withFlags(0x01, 0x81, 0x00, 'a')},
+		{"flag 0x01 non-canonical varint len 0", withFlags(0x01, 0x80, 0x00)},
+		{"flag 0x01 truncated varint", withFlags(0x01, 0x81)},
+		{"flag 0x01 overflow varint", withFlags(0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02)},
+		{"flag 0x01 length 64", withFlags(0x01, append([]byte{64}, bytes.Repeat([]byte{'a'}, 64)...)...)},
+		{"flag 0x01 length 127", withFlags(0x01, append([]byte{127}, bytes.Repeat([]byte{'a'}, 127)...)...)},
+		{"flag 0x01 truncated name", withFlags(0x01, 3, 'a', 'b')},
+		{"flag 0x01 invalid utf8", withFlags(0x01, 2, 'a', 0xff)},
+		{"flag 0x01 trailing byte", withFlags(0x01, 1, 'a', 0x00)},
+		{"flag 0x02 length 0", withFlags(0x02, 0x00)},
+		{"flag 0x02 non-canonical varint len 1", withFlags(0x02, 0x81, 0x00, 'i')},
+		{"flag 0x02 length 64", withFlags(0x02, append([]byte{64}, bytes.Repeat([]byte{'i'}, 64)...)...)},
+		{"flag 0x02 invalid utf8", withFlags(0x02, 1, 0xfe)},
+		{"flag 0x03 missing second field", withFlags(0x03, 1, 'a')},
+		{"flag 0x03 trailing byte", withFlags(0x03, 1, 'a', 1, 'b', 0x00)},
+		{"flag 0x03 second length 0", withFlags(0x03, 1, 'a', 0x00)},
+	}
+	for _, tc := range badValues {
+		if f, err := keyspace.DecodeTenantFence(tc.data); err == nil {
+			t.Errorf("%s decoded as %+v, want error", tc.name, f)
 		}
 	}
 }

@@ -10,7 +10,17 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 )
+
+func mustFenceCaller(t *testing.T, tokenName, issuerName opt.Val[string]) keyspace.FenceCaller {
+	t.Helper()
+	c, err := keyspace.NewFenceCaller(tokenName, issuerName, opt.None[string]())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
 
 // fenceToken returns the digest of the fence token made of 32 bytes of b.
 func fenceToken(t *testing.T, b byte) fencetoken.Digest {
@@ -168,7 +178,12 @@ func TestTheAdjudicatorStartsWithTheFencesOfTheState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fence := keyspace.TenantFence{FenceID: [16]byte{1}, TokenDigest: fenceToken(t, 1).Sum(), FencedAtMicros: 5}
+	fence := keyspace.TenantFence{
+		FenceID:        [16]byte{1},
+		TokenDigest:    fenceToken(t, 1).Sum(),
+		FencedAtMicros: 5,
+		Caller:         mustFenceCaller(t, opt.Some("loaded_tok"), opt.None[string]()),
+	}
 	state := map[string][]byte{string(key): keyspace.EncodeTenantFence(fence), "other": []byte("x")}
 	loaded, err := LoadFences(func(lower, upper []byte, fn func(key, value []byte) error) error {
 		for k, v := range state {
@@ -190,5 +205,56 @@ func TestTheAdjudicatorStartsWithTheFencesOfTheState(t *testing.T) {
 	var r *commitrequest.FenceRejected
 	if _, err := a.Commit(t.Context(), fenceRequest(tn, 0, fencetoken.Digest{}, commitrequest.FenceTransition{}, "x")); !errors.As(err, &r) || r.FenceID != fence.FenceID {
 		t.Fatalf("a write without a token got %v, want FenceRejected with the fence ID of the state", err)
+	}
+}
+
+func TestTheAdjudicatorPreservesAndReplacesFenceCaller(t *testing.T) {
+	j := newJournal(0)
+	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	tn := keyspace.ForTenant(7, "t1")
+	ta, tb, tc := fenceToken(t, 1), fenceToken(t, 2), fenceToken(t, 3)
+	c1 := mustFenceCaller(t, opt.Some("ops_one"), opt.None[string]())
+	c2 := mustFenceCaller(t, opt.Some("ops_two"), opt.None[string]())
+	c3 := mustFenceCaller(t, opt.Some("ops_three"), opt.None[string]())
+	c4 := mustFenceCaller(t, opt.None[string](), opt.Some("idp_four"))
+
+	ans := commit(t, a, fenceRequest(tn, 0, ta, commitrequest.FenceTransition{Fence: commitrequest.FencePlain, Caller: c1}))
+	first := wantFenceMutation(t, j, ans.LSN, tn, ta)
+	if first.Caller != c1 {
+		t.Fatalf("initial fence caller = %+v, want %+v", first.Caller, c1)
+	}
+
+	// Same-token FENCE TENANT, REPLACE, and FORCE preserve the original fence and caller.
+	for _, tr := range []commitrequest.FenceTransition{
+		{Fence: commitrequest.FencePlain, Caller: c2},
+		{Fence: commitrequest.FenceReplace, Replace: first.FenceID, Caller: c2},
+		{Fence: commitrequest.FenceForce, Caller: c2},
+	} {
+		if ans := commit(t, a, fenceRequest(tn, j.last, ta, tr)); ans.Kind != Committed || ans.LSN != 0 {
+			t.Fatalf("idempotent fence transition %+v got %+v, want Committed with no entry", tr, ans)
+		}
+		if got, ok := a.TenantFence(tn); !ok || got != first {
+			t.Fatalf("after idempotent transition %+v, TenantFence = %+v, %t, want %+v", tr, got, ok, first)
+		}
+	}
+
+	// REPLACE with a different token overwrites the caller.
+	ans = commit(t, a, fenceRequest(tn, j.last, tb, commitrequest.FenceTransition{Fence: commitrequest.FenceReplace, Replace: first.FenceID, Caller: c3}))
+	second := wantFenceMutation(t, j, ans.LSN, tn, tb)
+	if second.Caller != c3 {
+		t.Fatalf("replaced fence caller = %+v, want %+v", second.Caller, c3)
+	}
+	if got, ok := a.TenantFence(tn); !ok || got.Caller != c3 {
+		t.Fatalf("TenantFence after REPLACE = %+v, %t, want caller %+v", got, ok, c3)
+	}
+
+	// FORCE with a different token overwrites the caller.
+	ans = commit(t, a, fenceRequest(tn, j.last, tc, commitrequest.FenceTransition{Fence: commitrequest.FenceForce, Caller: c4}))
+	third := wantFenceMutation(t, j, ans.LSN, tn, tc)
+	if third.Caller != c4 {
+		t.Fatalf("forced fence caller = %+v, want %+v", third.Caller, c4)
+	}
+	if got, ok := a.TenantFence(tn); !ok || got.Caller != c4 {
+		t.Fatalf("TenantFence after FORCE = %+v, %t, want caller %+v", got, ok, c4)
 	}
 }

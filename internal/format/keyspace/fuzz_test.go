@@ -121,7 +121,12 @@ func FuzzDecodeTenantFence(f *testing.F) {
 	f.Add([]byte{})
 	f.Add(make([]byte, 56))
 	f.Add(make([]byte, 58))
-	f.Add(append([]byte{1}, make([]byte, 56)...))
+	f.Add(append([]byte{0x04}, make([]byte, 56)...))
+	f.Add(append(append([]byte{0x01}, make([]byte, 56)...), 0x00))
+	f.Add(append(append([]byte{0x01}, make([]byte, 56)...), 0x81, 0x00, 'a'))
+	f.Add(append(append([]byte{0x01}, make([]byte, 56)...), 0x01, 0xff))
+	f.Add(append(append([]byte{0x02}, make([]byte, 56)...), 0x40))
+	f.Add(append(append([]byte{0x03}, make([]byte, 56)...), 0x01, 'a', 0x01, 'b', 0x00))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		var v keyspace.TenantFence
 		var err error

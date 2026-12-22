@@ -6,15 +6,18 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-// fenceState holds the fence precondition required at commit and the fence
+// fenceState holds the fence precondition required at commit, the lazy
+// resolver for the validated caller identity of FENCE TENANT, and the fence
 // transition recorded by FENCE TENANT / UNFENCE TENANT statements.
 type fenceState struct {
-	precondition opt.Val[commitrequest.FencePrecondition]
-	transition   commitrequest.FenceTransition
+	precondition  opt.Val[commitrequest.FencePrecondition]
+	resolveCaller func() (keyspace.FenceCaller, error)
+	transition    commitrequest.FenceTransition
 }
 
 // A transaction of a tenant checks the fence of its tenant (FENCE TENANT).
@@ -27,9 +30,12 @@ type fenceState struct {
 
 // RequireFence makes the commit of t check the fence of its tenant, with the
 // digest token of the fence_token of its request, or the zero Digest when
-// the request has none.
-func (t *Tx) RequireFence(token fencetoken.Digest) {
+// the request has none. resolveCaller is called only when FENCE TENANT runs
+// to obtain the validated caller identity recorded on the fence; a nil
+// resolveCaller fails FENCE TENANT with INTERNAL.
+func (t *Tx) RequireFence(token fencetoken.Digest, resolveCaller func() (keyspace.FenceCaller, error)) {
 	t.fence.precondition = opt.Some(commitrequest.FencePrecondition{Token: token})
+	t.fence.resolveCaller = resolveCaller
 }
 
 // FencePrecondition returns what the commit of t needs of the fence of its
@@ -56,7 +62,14 @@ func (t *Tx) FenceTenant(step commitrequest.FenceStep, replace [16]byte) error {
 	if !pre.Token.Has() {
 		return dberr.New(reasons.InvalidRequest, "FENCE TENANT runs in a request without a fence_token; make a fence token with osmia auth keygen --fence, and send it in the field fence_token of the request")
 	}
-	t.fence.transition.Fence, t.fence.transition.Replace = step, replace
+	if t.fence.resolveCaller == nil {
+		return dberr.Internal(errors.New("fence caller resolver is required"))
+	}
+	caller, err := t.fence.resolveCaller()
+	if err != nil {
+		return err
+	}
+	t.fence.transition.Fence, t.fence.transition.Replace, t.fence.transition.Caller = step, replace, caller
 	return nil
 }
 

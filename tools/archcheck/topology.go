@@ -86,6 +86,7 @@ var queryprocessorExternalEnvelope = []string{
 	"queryprocessor/account",
 	"queryprocessor/auth",
 	"queryprocessor/auth/internalcap",
+	"queryprocessor/authz",
 	"queryprocessor/catalog",
 	"queryprocessor/sql/bind",
 	"queryprocessor/sql/exec",

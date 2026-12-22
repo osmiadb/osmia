@@ -63,6 +63,9 @@ type FenceTransition struct {
 	// a fenced tenant.
 	Unfence      UnfenceStep
 	UnfenceAlone bool
+	// Caller is the validated caller identity recorded when the transaction
+	// sets or replaces a fence.
+	Caller keyspace.FenceCaller
 }
 
 // Changes reports whether the statements can change the fence: the

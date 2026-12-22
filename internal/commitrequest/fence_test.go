@@ -8,7 +8,19 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/opt"
 )
+
+func TestFenceTransitionCallerDoesNotMarkChange(t *testing.T) {
+	caller, err := keyspace.NewFenceCaller(opt.Some("ops"), opt.None[string](), opt.None[string]())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := commitrequest.FenceTransition{Caller: caller}
+	if tr.Changes() {
+		t.Fatalf("FenceTransition{Caller: %+v}.Changes() = true, want false", caller)
+	}
+}
 
 // digest returns the digest of the fence token made of 32 bytes of b.
 func digest(t *testing.T, b byte) fencetoken.Digest {

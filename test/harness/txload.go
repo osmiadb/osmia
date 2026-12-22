@@ -31,7 +31,6 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
-	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
@@ -695,14 +694,6 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []workloa
 			}
 			clients[e] = c
 		}
-		if p.Wait > 0 {
-			<-clock.NewTimer(clock.Real{}, p.Wait).C()
-		}
-		if p.AwaitParts > 0 {
-			if err := awaitColumnarParts(ctx, addr, p.AwaitParts); err != nil {
-				return fmt.Errorf("worker %d: %w", w, err)
-			}
-		}
 		minCat := ""
 		if p.MinLatestCatalog {
 			minCat = lastCatalogVersion
@@ -745,6 +736,7 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []workloa
 
 func clearOpCutAndWait(p workload.TxOp) workload.TxOp {
 	p.Wait = 0
+	p.AwaitParts = 0
 	p.Body = p.Match(workload.TxOpBodyCases[workload.TxOpBody]{
 		ExecuteTx: func(b workload.ExecuteTxBody) workload.TxOpBody {
 			b.Cut = opt.None[workload.BatchCut]()
@@ -791,6 +783,9 @@ func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p workload.Tx
 	if err != nil {
 		return history.EndRequestEvent{}, "", fmt.Errorf("worker %d: build request: %w", w, err)
 	}
+	if err := c.awaitOpPreconditions(ctx, p); err != nil {
+		return history.EndRequestEvent{}, "", fmt.Errorf("worker %d: %w", w, err)
+	}
 	op, err := rec.request(w, req)
 	if err != nil {
 		return history.EndRequestEvent{}, "", fmt.Errorf("worker %d: record the start of a request: %w", w, err)
@@ -809,9 +804,6 @@ func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p workload.Tx
 					bm := ""
 					if step.MinLatestCatalog {
 						bm = minCatalogVersion
-					}
-					if step.Wait > 0 {
-						<-clock.NewTimer(clock.Real{}, step.Wait).C()
 					}
 					var berr error
 					_, ver, _, berr = c.sendOp(ctx, life, w, step, bm, rec)

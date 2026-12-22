@@ -104,10 +104,8 @@ func (p *Processor) interactiveDeps() interactive.Deps[Step] {
 			}
 			return err
 		},
-		FenceError: p.fenceError,
-		RunStep: func(tx *txn.Tx, absStmtNum int, s Step, readOnly bool, hooks interactive.StepHooks) (exec.Result, error) {
-			return p.runInteractiveStep(tx, absStmtNum, s, readOnly, hooks)
-		},
+		FenceError:  p.fenceError,
+		RunStep:     p.runInteractiveStep,
 		TxCommitted: func() { p.metrics.TxCommitted(kindInteractive) },
 	}
 }
@@ -133,7 +131,7 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 			return exec.Result{}, err
 		}
 	}
-	res, err := execute(tx, p.plans, absStmtNum, 0, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil)
+	res, err := execute(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil)
 	if err == nil {
 		err = hooks.After(changes)
 	}

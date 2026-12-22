@@ -692,7 +692,7 @@ func runSteps(tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *
 			results[0] = *first
 			continue
 		}
-		res, err := execute(tx, b.plans, i, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], results[:i], binder)
+		res, err := execute(tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], results[:i], binder)
 		if err != nil {
 			return nil, AtStep(i, err)
 		}
@@ -732,18 +732,18 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 }
 
 // execute runs the statement parsed of the step s in tx as transaction
-// statement stmtNum and step-list position stepIndex, with the account of the
-// statement, the leader lead, and its plan from the cache plans (reusing reuse
-// when valid). When s.StepParams is non-empty, binder resolves and merges
-// references against results before assertion resolution, value validation, and
-// pagination fingerprinting. Then it checks that tx has not failed, and checks
-// the assertion of s. It returns the result of the statement. When it fails,
-// tx can hold a part of the writes of the statement, and must not commit.
+// statement stmtNum, with the account of the statement, the leader lead, and
+// its plan from the cache plans (reusing reuse when valid). When s.StepParams
+// is non-empty, binder resolves and merges references against results before
+// assertion resolution, value validation, and pagination fingerprinting. Then it
+// checks that tx has not failed, and checks the assertion of s. It returns the
+// result of the statement. When it fails, tx can hold a part of the writes of
+// the statement, and must not commit.
 // deferred is nil when the commit completes the result. Otherwise the result
 // goes to the client without the values that the commit gives the events of an
 // EMIT, and a RETURNING that reads them fails with deferred. readOnly is true
 // for a read-only transaction.
-func execute(tx *txn.Tx, plans *plancache.Cache, stmtNum, stepIndex int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver) (exec.Result, error) {
+func execute(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver) (exec.Result, error) {
 	if tx.FenceTransition().HasUnfence() {
 		return exec.Result{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction", dberr.IdentOf(parsed.Statement.Kind())))
 	}
@@ -760,7 +760,7 @@ func execute(tx *txn.Tx, plans *plancache.Cache, stmtNum, stepIndex int, parsed 
 		if binder == nil {
 			binder = stepbind.New(nil)
 		}
-		mergedParams, err = binder.Resolve(stepIndex, s.Params, s.StepParams, results, cp.Bound.Params, cp.Bound.Optionals, acct)
+		mergedParams, err = binder.Resolve(stmtNum, s.Params, s.StepParams, results, cp.Bound.Params, cp.Bound.Optionals, acct)
 		if err != nil {
 			return exec.Result{}, err
 		}

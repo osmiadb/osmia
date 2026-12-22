@@ -252,4 +252,12 @@ func TestAuthAndTLSMetrics(t *testing.T) {
 	if got := scrapeLine(t, r, `osmia_tls_certificate_expiry_timestamp_seconds{certificate="server"}`); got != `osmia_tls_certificate_expiry_timestamp_seconds{certificate="server"} 1.893456e+09` {
 		t.Errorf("got %q, want 1.893456e+09", got)
 	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("AuthFailed with empty cause did not panic")
+			}
+		}()
+		r.AuthFailed(authfailures.Item{})
+	}()
 }

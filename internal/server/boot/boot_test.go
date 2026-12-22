@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -36,6 +37,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node"
@@ -79,6 +81,11 @@ type authBootEnv struct {
 
 func startAuthBootEnv(t *testing.T, adminToken opt.Val[fencetoken.StaticDigest], inMemory bool, dir string, wrap func(http.Handler) http.Handler) *authBootEnv {
 	t.Helper()
+	return startAuthBootEnvFS(t, adminToken, inMemory, dir, vfs.OS{}, wrap)
+}
+
+func startAuthBootEnvFS(t *testing.T, adminToken opt.Val[fencetoken.StaticDigest], inMemory bool, dir string, fsys vfs.FS, wrap func(http.Handler) http.Handler) *authBootEnv {
+	t.Helper()
 	var logBuf bytes.Buffer
 	logger := logging.New(&logBuf, slog.LevelInfo)
 	var codes []int
@@ -112,7 +119,7 @@ func startAuthBootEnv(t *testing.T, adminToken opt.Val[fencetoken.StaticDigest],
 	ctx, cancel := context.WithCancel(t.Context())
 	ex := backgroundtest.New(t, clk)
 	sessions.Start(ex, func(err error) { _ = h.Stop(ctx, err) })
-	n, err := openNode(ctx, d, vfs.OS{}, reg, ex)
+	n, err := openNode(ctx, d, fsys, reg, ex)
 	if err != nil {
 		cancel()
 		_ = sessions.Close()
@@ -1006,4 +1013,156 @@ func TestTLSH2ConnectJSONAndHotReload(t *testing.T) {
 	if _, err := jsonClient.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{}); err != nil {
 		t.Fatalf("existing client after reload: %v", err)
 	}
+}
+
+type writeHookResponseWriter struct {
+	http.ResponseWriter
+	onWrite func()
+}
+
+func (w *writeHookResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *writeHookResponseWriter) Flush() {
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *writeHookResponseWriter) Write(p []byte) (int, error) {
+	w.onWrite()
+	return w.ResponseWriter.Write(p)
+}
+
+func TestTransactionCommittedNotOverwrittenByEvictionAndInFlightCommitReturnsUnknown(t *testing.T) {
+	// Subtest A: Evicting the stream while writing the committed response must
+	// still deliver committed (not UNAUTHENTICATED).
+	synctest.Test(t, func(t *testing.T) {
+		adminTok, _ := newCanonicalToken(t)
+		expTok, expHex := newCanonicalToken(t)
+		var (
+			armEvict atomic.Bool
+			evicted  atomic.Bool
+			envRef   atomic.Pointer[authBootEnv]
+		)
+		wrap := func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == osmiav1connect.DatabaseServiceTransactionProcedure {
+					w = &writeHookResponseWriter{
+						ResponseWriter: w,
+						onWrite: func() {
+							if armEvict.CompareAndSwap(true, false) {
+								if env := envRef.Load(); env != nil {
+									_, _ = env.clk.Advance(10 * time.Minute)
+									env.sessions.ExpireAt(env.clk.Now())
+									evicted.Store(true)
+								}
+							}
+						},
+					}
+				}
+				next.ServeHTTP(w, r)
+			})
+		}
+		env := startAuthBootEnv(t, opt.Some(mustParseToken(t, adminTok)), true, filepath.Join(t.TempDir(), "postcommit"), wrap)
+		envRef.Store(env)
+		defer env.stop()
+
+		admin := env.dbClient(adminTok)
+		expAt := env.clk.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
+		mustCatalogTx(t, admin,
+			"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
+			"CREATE TOKEN exp_tok WITH (role = 'admin', sha256 = '"+expHex+"', expires_at = '"+expAt+"')",
+		)
+
+		st, err := env.dbClient(expTok).Transaction(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{}}}); err != nil {
+			t.Fatal(err)
+		}
+		if msg, err := st.Receive(); err != nil || msg.GetBegun() == nil {
+			t.Fatalf("begin = %v, %v", msg, err)
+		}
+		if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Execute{Execute: &osmiav1.SqlStep{Sql: "INSERT INTO t (id) VALUES (1)"}}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Receive(); err != nil {
+			t.Fatalf("step 1 = %v", err)
+		}
+		armEvict.Store(true)
+		if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}}}); err != nil {
+			t.Fatal(err)
+		}
+		msg, err := st.Receive()
+		if err != nil || msg.GetCommitted() == nil {
+			t.Fatalf("committed response after post-commit eviction = (%v, %v), want committed", msg, err)
+		}
+		if _, err := st.Receive(); !errors.Is(err, io.EOF) {
+			t.Fatalf("stream tail after committed response = %v, want EOF", err)
+		}
+		_ = st.Close()
+		if !evicted.Load() {
+			t.Fatal("eviction hook did not fire during committed response write")
+		}
+		res := mustExecTx(t, admin, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: "SELECT COUNT(*) FROM t"}}})
+		if got := res.GetResults()[0].GetRows().GetRows()[0].GetValues()[0].GetInt64Value(); got != 1 {
+			t.Fatalf("row count = %d, want 1", got)
+		}
+	})
+
+	// Subtest B: Evicting the stream while Commit is in flight in the Journal
+	// must return COMMIT_RESULT_UNKNOWN (not UNAUTHENTICATED).
+	synctest.Test(t, func(t *testing.T) {
+		adminTok, _ := newCanonicalToken(t)
+		expTok, expHex := newCanonicalToken(t)
+		syncFS := newSyncGateFS(vfs.NewMem())
+		env := startAuthBootEnvFS(t, opt.Some(mustParseToken(t, adminTok)), false, "memdata", syncFS, nil)
+		defer env.stop()
+
+		admin := env.dbClient(adminTok)
+		expAt := env.clk.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
+		mustCatalogTx(t, admin,
+			"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
+			"CREATE TOKEN exp_tok WITH (role = 'admin', sha256 = '"+expHex+"', expires_at = '"+expAt+"')",
+		)
+
+		st, err := env.dbClient(expTok).Transaction(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{}}}); err != nil {
+			t.Fatal(err)
+		}
+		if msg, err := st.Receive(); err != nil || msg.GetBegun() == nil {
+			t.Fatalf("begin = %v, %v", msg, err)
+		}
+		if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Execute{Execute: &osmiav1.SqlStep{Sql: "INSERT INTO t (id) VALUES (2)"}}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Receive(); err != nil {
+			t.Fatalf("step 1 = %v", err)
+		}
+
+		entered, release := syncFS.arm()
+		commitErrCh := make(chan error, 1)
+		go func() {
+			if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}}}); err != nil {
+				commitErrCh <- err
+				return
+			}
+			_, rerr := st.Receive()
+			commitErrCh <- rerr
+		}()
+		<-entered
+		if _, err := env.clk.Advance(10 * time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		env.sessions.ExpireAt(env.clk.Now())
+		synctest.Wait()
+		commitErr := <-commitErrCh
+		_ = st.Close()
+		close(release)
+		if got := connectErrorReason(t, commitErr); got != reasons.CommitResultUnknown.Reason() {
+			t.Fatalf("evicted in-flight commit reason = %q, want %q (err=%v)", got, reasons.CommitResultUnknown.Reason(), commitErr)
+		}
+	})
 }

@@ -148,7 +148,7 @@ func (r *Registry) RegisterStream(p authz.Principal, now time.Time, evict func(e
 	snap := r.latestSnap
 	if snap == nil {
 		r.mu.Unlock()
-		return nil, dberr.New(reasons.Unauthenticated, "authentication failed")
+		return nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 	}
 	lp, af := auth.VerifyLiveCredential(p, now, snap)
 	if af != nil {

@@ -204,6 +204,9 @@ func otherDataTypes(d decimal.Decimal, ts timeval.Timestamp, dt timeval.Date, iv
 	_ = fmt.Errorf("lit %s", lit.Text.Raw()) // want `is not the data of a value`
 	_ = fmt.Errorf("secret %s", sec.Value()) // want `is not the data of a value`
 	_ = fmt.Errorf("digest %x", fd.Sum())    // want `is not the data of a value`
+	var sd fencetoken.StaticDigest
+	_ = fmt.Errorf("static digest %d", sd)       // want `is not the data of a value`
+	_ = fmt.Errorf("static digest %x", sd.Sum()) // want `is not the data of a value`
 	_ = fmt.Errorf("token digest %v", td)       // want `is not the data of a value`
 	_ = fmt.Errorf("token digest %x", td.Sum()) // want `is not the data of a value`
 	bs := fencetoken.NewBearerSecret("tok")

@@ -97,7 +97,7 @@ func TestMinCatalogVersionReturnsLeaderUnavailableWhileStartingOrStopping(t *tes
 	cg := consumegate.New(d.MaxConsumeStreams)
 	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
 	sessions := session.New(d.Clock)
-	db := newDatabaseService(d, gate, cs, cg, sessions)
+	db := newDatabaseService(d, reg, gate, cs, cg, sessions)
 	hs := newHTTPServer(d, reg, cs, cg, gate, db, newTestService(d, gate, sessions))
 	lc := lifecycle.New(lifecycle.Deps{Phase: gate, HTTP: hs})
 	ts := httptest.NewServer(hs.Handler)

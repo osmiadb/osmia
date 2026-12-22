@@ -111,7 +111,7 @@ func newServer(d Deps, reg *metrics.Registry, wrap func(http.Handler) http.Handl
 		Halt:   d.Halt,
 		Conns:  cs,
 	})
-	db := newDatabaseService(d, gate, cs, cg, sessions)
+	db := newDatabaseService(d, reg, gate, cs, cg, sessions)
 	ts := newTestService(d, gate, sessions)
 	hs := newHTTPServer(d, reg, cs, cg, gate, db, ts)
 	hs.Handler = wrap(hs.Handler)

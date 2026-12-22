@@ -92,11 +92,11 @@ func TestRegisterStreamReverifiesUnderMutexAndSeedDoesNotOverwrite(t *testing.T)
 	p1, te1 := makePrincipal(t, 1, "t1", 1, authz.RoleAdmin(), opt.None[time.Time]())
 	p2, te2 := makePrincipal(t, 2, "t2", 1, authz.RoleReadAll(), opt.Some(now.Add(time.Minute)))
 
-	// Nil snapshot fails closed.
+	// Nil snapshot fails with LEADER_UNAVAILABLE.
 	if _, err := r.RegisterStream(p1, now, nil, nil); err == nil {
 		t.Fatal("RegisterStream with nil snapshot succeeded")
 	} else {
-		assertDBReason(t, err, reasons.Unauthenticated)
+		assertDBReason(t, err, reasons.LeaderUnavailable)
 	}
 
 	r.SeedSnapshot(stubSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{1: te1, 2: te2}})

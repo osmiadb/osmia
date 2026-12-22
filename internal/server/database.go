@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -14,8 +15,10 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -32,14 +35,30 @@ import (
 type databaseService struct {
 	osmiav1connect.UnimplementedDatabaseServiceHandler
 	d        Deps
+	reg      *metrics.Registry
 	gate     *lifecycle.PhaseGate
 	conns    *conns.Conns
 	cg       *consumegate.Gate
 	sessions *session.Registry
 }
 
-func newDatabaseService(d Deps, gate *lifecycle.PhaseGate, cs *conns.Conns, cg *consumegate.Gate, sessions *session.Registry) *databaseService {
-	return &databaseService{d: d, gate: gate, conns: cs, cg: cg, sessions: sessions}
+func newDatabaseService(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate, cs *conns.Conns, cg *consumegate.Gate, sessions *session.Registry) *databaseService {
+	return &databaseService{d: d, reg: reg, gate: gate, conns: cs, cg: cg, sessions: sessions}
+}
+
+func (s *databaseService) registerStream(ctx context.Context, st *conns.Stream) (func(), error) {
+	p, ok := principalFromContext(ctx)
+	if !ok {
+		return func() {}, nil
+	}
+	unreg, err := s.sessions.RegisterStream(p, s.d.Clock.Now(), s.evictStream(st), auth.AuthorizeUnscopedAdmin)
+	if err != nil {
+		if af, isAF := errors.AsType[*auth.AuthFailureError](err); isAF {
+			s.reg.AuthFailed(af.Cause)
+		}
+		return nil, err
+	}
+	return unreg, nil
 }
 
 func (s *databaseService) evictStream(st *conns.Stream) func(error) {

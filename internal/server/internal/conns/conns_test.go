@@ -650,6 +650,35 @@ func TestEvictReturnsDeadlineErrorAndSkipsAfterDone(t *testing.T) {
 	}
 }
 
+func TestAttachConsumeAfterEndConsumesReturnsDeadlineError(t *testing.T) {
+	cs := New()
+	if err := cs.EndConsumes(); err != nil {
+		t.Fatalf("EndConsumes: %v", err)
+	}
+	readErr := errors.New("late consume read deadline failed")
+	stopCause := errors.New("stop consume")
+	fw := &failingDeadlineWriter{header: http.Header{}, readErr: readErr}
+	var (
+		gotErr error
+		gotCtx context.Context
+	)
+	h := cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		var st *Stream
+		gotCtx, st, _, gotErr = cs.AttachConsume(r.Context(), stopCause)
+		defer st.Cancel(nil)
+	}))
+	h.ServeHTTP(fw, httptestRequest(t))
+	if !errors.Is(gotErr, readErr) {
+		t.Fatalf("AttachConsume deadlineErr = %v, want %v", gotErr, readErr)
+	}
+	if !errors.Is(context.Cause(gotCtx), stopCause) {
+		t.Fatalf("AttachConsume ctx cause = %v, want %v", context.Cause(gotCtx), stopCause)
+	}
+	if fw.reads != 1 {
+		t.Fatalf("SetReadDeadline calls = %d, want 1", fw.reads)
+	}
+}
+
 func httptestRequest(t *testing.T) *http.Request {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://pipe/tx", nil)

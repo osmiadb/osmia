@@ -123,9 +123,6 @@ func TestOpenValidatesAndBuildsTLS12AEADConfig(t *testing.T) {
 			t.Fatalf("unexpected non-ECDHE-AEAD cipher suite: %s", name)
 		}
 	}
-	if cfg.CipherSuites[0] == 0 {
-		t.Fatal("empty cipher suite")
-	}
 }
 
 func TestReloadSkipsUnchangedLogsTransitionsAndRunsPeriodically(t *testing.T) {

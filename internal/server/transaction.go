@@ -11,7 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
-	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/idempotency"
@@ -40,13 +39,11 @@ import (
 func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
 	ctx, ts := s.conns.AttachTx(ctx)
 	defer ts.Cancel(nil)
-	if p, ok := principalFromContext(ctx); ok {
-		unreg, err := s.sessions.RegisterStream(p, s.d.Clock.Now(), s.evictStream(ts), auth.AuthorizeUnscopedAdmin)
-		if err != nil {
-			return err
-		}
-		defer unreg()
+	unreg, err := s.registerStream(ctx, ts)
+	if err != nil {
+		return err
 	}
+	defer unreg()
 	var replayed *osmiav1.CommitTxResult
 	b, rawTenant, err := begin(ctx, ts, stream, &replayed)
 	if err != nil {
@@ -86,6 +83,12 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		if _, isDBErr := errors.AsType[*dberr.Error](err); isDBErr {
 			return err
 		}
+		if end == queryprocessor.Commit {
+			if ts.EvictErr() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+				return dberr.New(reasons.CommitResultUnknown, "the stream ended while committing the transaction, so the transaction may have committed or not")
+			}
+			return err
+		}
 		if cause := ts.EvictErr(); cause != nil {
 			return cause
 		}
@@ -100,7 +103,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	if end == queryprocessor.Rollback {
 		return nil
 	}
-	return sendTx(ts, stream, &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: &osmiav1.CommitTxResult{}}})
+	return stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: &osmiav1.CommitTxResult{}}})
 }
 
 type txStream interface {

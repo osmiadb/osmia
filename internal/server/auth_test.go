@@ -38,6 +38,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
+	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
 	"github.com/osmiadb/osmia/internal/server/internal/session"
 	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
@@ -664,6 +665,169 @@ func TestRunStepsChecksEvictErrOnBufferedFrames(t *testing.T) {
 		end, err := runSteps(ts, stream, nil)
 		if end != queryprocessor.Rollback || !errors.Is(err, evictErr) {
 			t.Fatalf("buffered CommitTx = (%v, %v), want (Rollback, %v)", end, err, evictErr)
+		}
+	}
+}
+
+func TestRegisterStreamCountsAuthFailuresAndMissingSnapshotReturnsUnavailable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		txTok, txEnt := makeTestToken(t, 1, "tx_admin", authz.RoleAdmin(), opt.None[time.Time]())
+		consumeTok, consumeEnt := makeTestToken(t, 2, "consume_admin", authz.RoleAdmin(), opt.None[time.Time]())
+		var logBuf bytes.Buffer
+		h, _, _ := testHalter()
+		clk := clock.NewVirtual(clock.Real{})
+		sessions := session.New(clk)
+		backendSnap := stubAuthSnap{
+			enabled: true,
+			tokens:  map[ids.ObjectID]authz.TokenEntry{1: txEnt, 2: consumeEnt},
+		}
+		backend := &stubAuthBackend{snap: backendSnap}
+		d := Deps{
+			Config:   config.Config{Listen: "127.0.0.1:0", InMemory: true, Auth: true},
+			Logger:   logging.New(&logBuf, slog.LevelInfo),
+			Clock:    clk,
+			Halt:     h,
+			Sessions: sessions,
+		}
+		reg, err := metrics.NewRegistry(d.Logger.WriteFailures, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln := pipelistener.New()
+		srv := New(d, reg)
+		srv.Attach(nil, &delivery.Service{}, nil, backend)
+		srv.Start(ln)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- srv.Serve(ctx, nil, func() []context.Context { return nil })
+		}()
+		<-srv.Started()
+
+		var h2 http.Protocols
+		h2.SetUnencryptedHTTP2(true)
+		tr := &http.Transport{
+			Protocols: &h2,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return ln.Dial(ctx)
+			},
+		}
+		defer func() {
+			tr.CloseIdleConnections()
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("Serve: %v", err)
+			}
+		}()
+
+		clientFor := func(tok string) osmiav1connect.DatabaseServiceClient {
+			return osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(
+				&http.Client{Transport: bearerRoundTripper{base: tr, token: tok}},
+				"http://pipe",
+				connecthttp.WithGRPC(),
+			)))
+		}
+		callTx := func(tok string) error {
+			st, err := clientFor(tok).Transaction(t.Context())
+			if err != nil {
+				return err
+			}
+			if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{}}}); err != nil {
+				_ = st.Close()
+				return err
+			}
+			_, rerr := st.Receive()
+			_ = st.Close()
+			return rerr
+		}
+		callConsume := func(tok string) error {
+			st, err := clientFor(tok).Consume(t.Context())
+			if err != nil {
+				return err
+			}
+			if err := st.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "c"}}}); err != nil {
+				_ = st.Close()
+				return err
+			}
+			_, rerr := st.Receive()
+			_ = st.Close()
+			return rerr
+		}
+
+		// Missing snapshot in session.Registry returns LEADER_UNAVAILABLE without counting token_unknown.
+		if err := callTx(txTok); connect.CodeOf(err) != connect.CodeUnavailable {
+			t.Fatalf("Transaction with missing session snapshot = %v, want UNAVAILABLE", err)
+		}
+		if err := callConsume(consumeTok); connect.CodeOf(err) != connect.CodeUnavailable {
+			t.Fatalf("Consume with missing session snapshot = %v, want UNAVAILABLE", err)
+		}
+		if got := scrapeAuthMetric(t, reg, authfailures.TokenUnknown); got != "0" {
+			t.Fatalf("token_unknown with missing session snapshot = %s, want 0", got)
+		}
+
+		// Stale backend snapshot still holds both tokens while session.Registry revoked them.
+		sessions.OnCatalogApplied(stubAuthSnap{enabled: true}, 2, clk.Now())
+		if err := callTx(txTok); connect.CodeOf(err) != connect.CodeUnauthenticated {
+			t.Fatalf("Transaction with token revoked in session.Registry = %v, want UNAUTHENTICATED", err)
+		}
+		if got := scrapeAuthMetric(t, reg, authfailures.TokenUnknown); got != "1" {
+			t.Fatalf("token_unknown after Transaction = %s, want 1", got)
+		}
+		if err := callConsume(consumeTok); connect.CodeOf(err) != connect.CodeUnauthenticated {
+			t.Fatalf("Consume with token revoked in session.Registry = %v, want UNAUTHENTICATED", err)
+		}
+		if got := scrapeAuthMetric(t, reg, authfailures.TokenUnknown); got != "2" {
+			t.Fatalf("token_unknown after Consume = %s, want 2", got)
+		}
+	})
+}
+
+type failingReadDeadlineWriter struct {
+	header  http.Header
+	readErr error
+}
+
+func (w *failingReadDeadlineWriter) Header() http.Header             { return w.header }
+func (w *failingReadDeadlineWriter) Write(p []byte) (int, error)     { return len(p), nil }
+func (w *failingReadDeadlineWriter) WriteHeader(int)                 {}
+func (w *failingReadDeadlineWriter) SetReadDeadline(time.Time) error { return w.readErr }
+
+func TestEvictStreamAndConsumeHaltOnDeadlineError(t *testing.T) {
+	readErr := errors.New("read deadline failed")
+
+	// evictStream halts when Stream.Evict returns a deadline error.
+	{
+		h, logBuf, codes := testHalter()
+		cs := conns.New()
+		svc := newDatabaseService(Deps{Halt: h, Clock: clock.Real{}}, nil, lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: config.Config{}, Logger: nil, Halt: h, Conns: cs}), cs, consumegate.New(0), session.New(clock.Real{}))
+		fw := &failingReadDeadlineWriter{header: http.Header{}, readErr: readErr}
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://pipe/tx", nil)
+		cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, st := cs.AttachTx(r.Context())
+			defer st.Cancel(nil)
+			svc.evictStream(st)(errors.New("revoked"))
+		})).ServeHTTP(fw, req)
+		if !h.Stopping() || len(*codes) != 1 || !strings.Contains(logBuf.String(), `"bug_detected"`) {
+			t.Fatalf("evictStream deadline error: stopping=%t codes=%v log=%s", h.Stopping(), *codes, logBuf.String())
+		}
+	}
+
+	// Consume halts when AttachConsume after EndConsumes returns a deadline error.
+	{
+		h, logBuf, codes := testHalter()
+		cs := conns.New()
+		if err := cs.EndConsumes(); err != nil {
+			t.Fatalf("EndConsumes: %v", err)
+		}
+		svc := newDatabaseService(Deps{Halt: h, Clock: clock.Real{}}, nil, lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: config.Config{}, Logger: nil, Halt: h, Conns: cs}), cs, consumegate.New(0), session.New(clock.Real{}))
+		fw := &failingReadDeadlineWriter{header: http.Header{}, readErr: readErr}
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://pipe/consume", nil)
+		var gotErr error
+		cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			gotErr = svc.Consume(r.Context(), osmiav1connect.DatabaseServiceConsumeServerStream{})
+		})).ServeHTTP(fw, req)
+		if !errors.Is(gotErr, readErr) || !h.Stopping() || len(*codes) != 1 || !strings.Contains(logBuf.String(), `"bug_detected"`) {
+			t.Fatalf("Consume deadline error: err=%v stopping=%t codes=%v log=%s", gotErr, h.Stopping(), *codes, logBuf.String())
 		}
 	}
 }

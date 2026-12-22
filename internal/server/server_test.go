@@ -139,7 +139,7 @@ func TestServeIsReadyOnlyAfterTheLineOfServerStarted(t *testing.T) {
 		cg := consumegate.New(d.MaxConsumeStreams)
 		gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
 		sessions := session.New(d.Clock)
-		hs := newHTTPServer(d, reg, cs, cg, gate, newDatabaseService(d, gate, cs, cg, sessions), newTestService(d, gate, sessions))
+		hs := newHTTPServer(d, reg, cs, cg, gate, newDatabaseService(d, reg, gate, cs, cg, sessions), newTestService(d, gate, sessions))
 		lc := lifecycle.New(lifecycle.Deps{Phase: gate, HTTP: hs})
 		lc.Start(ln)
 		for p, want := range map[string]int{"/healthz": http.StatusOK, "/readyz": http.StatusServiceUnavailable} {
@@ -247,7 +247,7 @@ func TestNoLineFollowsAStopInTheStart(t *testing.T) {
 		cg := consumegate.New(d.MaxConsumeStreams)
 		gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
 		sessions := session.New(d.Clock)
-		hs := newHTTPServer(d, reg, cs, cg, gate, newDatabaseService(d, gate, cs, cg, sessions), newTestService(d, gate, sessions))
+		hs := newHTTPServer(d, reg, cs, cg, gate, newDatabaseService(d, reg, gate, cs, cg, sessions), newTestService(d, gate, sessions))
 		lc := lifecycle.New(lifecycle.Deps{Phase: gate, HTTP: hs})
 		lc.Start(ln)
 

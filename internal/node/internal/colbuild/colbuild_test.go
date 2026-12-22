@@ -400,3 +400,83 @@ func TestEarlyWakeDoesNotBypassRoomRetryInterval(t *testing.T) {
 		t.Fatalf("after completed retry pass next deadline = %v, want %v", next, wantNextPass)
 	}
 }
+
+// TestRoomRetryRunsWhileTheClockStands checks that the room retry is paced by
+// elapsed time: a clock that stands still neither holds it nor ends it early.
+func TestRoomRetryRunsWhileTheClockStands(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vc := clock.NewVirtual(clock.Real{})
+		vc.Freeze()
+		exec := background.New(background.Options{Clock: vc})
+		defer func() {
+			if err := exec.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		pool := kv.NewPool(kv.PoolOptions{})
+		defer func() {
+			if err := pool.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		sm, err := statemachine.Open(vfs.NewMem(), "global", statemachine.Options{
+			Tables: kv.Options{Clock: vc, Pool: pool, Executor: exec},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := sm.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
+		var lockCalls atomic.Int64
+		r := New(Config{
+			Clock:    vc,
+			Executor: exec,
+			Pool:     pool,
+			Cache:    columnar.NewChunkCache(0),
+			Uptime:   openTestUptime(t, vc),
+			DataShards: []Shard{{
+				ID:      "global",
+				Machine: sm,
+				LockApply: func() func() {
+					lockCalls.Add(1)
+					return func() {}
+				},
+			}},
+			AllMachines:   []*statemachine.Machine{sm},
+			DiskFull:      func() bool { return false },
+			FreeBytes:     func() opt.Val[vfs.DiskBytes] { return opt.None[vfs.DiskBytes]() },
+			WakeDisk:      func() {},
+			Checkpoint:    func() error { return nil },
+			SetDue:        func() {},
+			StopOnFailure: func(err error) { t.Error(err) },
+		})
+		r.Start()
+		defer func() {
+			if cerr := r.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
+
+		// End a pass that found no room.
+		r.inPass, r.busy, r.retryRoom, r.shard = true, false, true, 0
+		r.Wake()
+		synctest.Wait()
+		lockCalls.Store(0)
+
+		<-clock.NewElapsedTimer(storagefixed.RoomRetryInterval - time.Millisecond).C()
+		r.Wake()
+		synctest.Wait()
+		if got := lockCalls.Load(); got != 0 {
+			t.Fatalf("wake before RoomRetryInterval called LockApply %d times, want 0", got)
+		}
+
+		<-clock.NewElapsedTimer(time.Millisecond).C()
+		synctest.Wait()
+		if got := lockCalls.Load(); got != 1 {
+			t.Fatalf("after RoomRetryInterval with a stopped clock LockApply was called %d times, want 1", got)
+		}
+	})
+}

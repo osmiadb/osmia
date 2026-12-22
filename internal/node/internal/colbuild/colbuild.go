@@ -9,6 +9,10 @@
 //     snapshot installs (which wait for Views to close under the apply lock).
 //   - A rewrite runs even while the disk is full and triggers an immediate
 //     checkpoint when retiring a file on a full disk so disk space is freed.
+//   - A pass that does no work and finds no room for a rewrite starts a
+//     cooldown: no wake, including the wake of a disk recovery, starts a pass
+//     before storagefixed.RoomRetryInterval of the Executor's elapsed time
+//     ends, also when the clock stops or goes back.
 //   - Stale projection builds (statemachine.ErrProjectionStale) are ignored so
 //     the next pass re-reads the updated catalog.
 //   - Applied coalesces wakes through armed so bursts of applies do not
@@ -108,7 +112,7 @@ type Runner struct {
 	inPass     bool
 	busy       bool
 	retryRoom  bool
-	retryUntil time.Time
+	retryUntil opt.Val[time.Duration] // a reading of executor.Elapsed
 	lastPass   time.Time
 	due        time.Time
 
@@ -225,11 +229,11 @@ func (r *Runner) SyncUptime(shardID ids.ShardID, parts []statemachine.ColumnarPa
 // step runs one maintenance step on the current shard of the pass.
 func (r *Runner) step(ctx context.Context) (background.Next, error) {
 	if !r.inPass {
-		if !r.retryUntil.IsZero() {
-			if r.clock.Now().Before(r.retryUntil) {
-				return background.Next{At: r.retryUntil}, nil
+		if until, ok := r.retryUntil.Get(); ok {
+			if rest := until - r.executor.Elapsed(); rest > 0 {
+				return background.Next{After: rest}, nil
 			}
-			r.retryUntil = time.Time{}
+			r.retryUntil = opt.None[time.Duration]()
 		} else if next := r.lastPass.Add(r.passInterval); !r.lastPass.IsZero() && r.clock.Now().Before(next) {
 			return background.Next{At: next}, nil
 		}
@@ -264,9 +268,9 @@ func (r *Runner) step(ctx context.Context) (background.Next, error) {
 	}
 	if r.retryRoom {
 		r.retryRoom = false
-		r.retryUntil = r.clock.Now().Add(storagefixed.RoomRetryInterval)
+		r.retryUntil = opt.Some(r.executor.Elapsed() + storagefixed.RoomRetryInterval)
 		r.lastPass = time.Time{}
-		return background.Next{At: r.retryUntil}, nil
+		return background.Next{After: storagefixed.RoomRetryInterval}, nil
 	}
 	r.lastPass = r.clock.Now()
 	if r.armed.Swap(false) {

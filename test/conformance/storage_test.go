@@ -2,7 +2,9 @@ package conformance
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math/rand/v2"
 	"os"
@@ -11,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
@@ -98,29 +102,416 @@ func (r *storageServer) stopped(t *testing.T) {
 	}
 }
 
-// engineFiles returns the content of each file of the storage engine of the
-// data directory dir, by its path.
+// storageRoot names one of the five on-disk storage roots in a data directory.
+type storageRoot string
+
+const (
+	rootWAL      storageRoot = "wal"
+	rootRefKV    storageRoot = "ref_kv"
+	rootKV       storageRoot = "shards/*/kv"
+	rootStreams  storageRoot = "shards/*/streams"
+	rootColumnar storageRoot = "shards/*/columnar"
+
+	// scanChunkBytes is the fixed read/decode chunk size used by the streaming
+	// scanner so multi-hundred-MiB scans keep runner RSS flat.
+	scanChunkBytes     = 1 << 20
+	zstdHeaderMaxBytes = 18
+	// maxZstdDecodedBytes bounds a single decoded .cpart column chunk (RowGroup
+	// rows of max-width keys plus framing).
+	maxZstdDecodedBytes = 36 << 20
+)
+
+var allStorageRoots = []storageRoot{
+	rootWAL,
+	rootRefKV,
+	rootKV,
+	rootStreams,
+	rootColumnar,
+}
+
+// storageFile locates one regular file under one of the five storage roots.
+type storageFile struct {
+	root storageRoot
+	path string
+}
+
+// storageLayerFiles enumerates regular files across all five on-disk storage
+// roots (wal/, ref_kv/, shards/*/kv/, shards/*/streams/, shards/*/columnar/)
+// without reading file contents. When allowVanished is true, files and
+// directories removed concurrently (fs.ErrNotExist) are skipped; when false,
+// only an absent top-level root directory is skipped and any error on a
+// discovered entry fails the test.
+func storageLayerFiles(t *testing.T, dir string, allowVanished bool) []storageFile {
+	t.Helper()
+	type rootEntry struct {
+		root storageRoot
+		path string
+	}
+	roots := []rootEntry{
+		{root: rootWAL, path: filepath.Join(dir, walDir)},
+		{root: rootRefKV, path: filepath.Join(dir, "ref_kv")},
+	}
+	shardsPath := filepath.Join(dir, shardsDir)
+	entries, err := os.ReadDir(shardsPath)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("read shards dir %s: %v", shardsPath, err)
+		}
+	} else {
+		for _, ent := range entries {
+			if !ent.IsDir() {
+				continue
+			}
+			base := filepath.Join(shardsPath, ent.Name())
+			roots = append(roots,
+				rootEntry{root: rootKV, path: filepath.Join(base, "kv")},
+				rootEntry{root: rootStreams, path: filepath.Join(base, "streams")},
+				rootEntry{root: rootColumnar, path: filepath.Join(base, "columnar")},
+			)
+		}
+	}
+	var out []storageFile
+	for _, r := range roots {
+		err := filepath.WalkDir(r.path, func(path string, d fs.DirEntry, werr error) error {
+			if werr != nil {
+				if errors.Is(werr, fs.ErrNotExist) && (allowVanished || path == r.path) {
+					return nil
+				}
+				return werr
+			}
+			if d.IsDir() {
+				return nil
+			}
+			out = append(out, storageFile{root: r.root, path: path})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk storage root %s (%s): %v", r.root, r.path, err)
+		}
+	}
+	slices.SortFunc(out, func(a, b storageFile) int {
+		if c := strings.Compare(string(a.root), string(b.root)); c != 0 {
+			return c
+		}
+		return strings.Compare(a.path, b.path)
+	})
+	return out
+}
+
+// canaryScanResult summarizes hits found by scanStorageRoots, grouped by root
+// and by marker index.
+type canaryScanResult struct {
+	filesByRoot   map[storageRoot][]string
+	markersByRoot map[storageRoot]map[int]struct{}
+	totalFiles    int
+	totalBytes    int64
+}
+
+func (r canaryScanResult) hitFiles(root storageRoot) []string {
+	return r.filesByRoot[root]
+}
+
+func (r canaryScanResult) allHitFiles() []string {
+	var out []string
+	for _, root := range allStorageRoots {
+		out = append(out, r.filesByRoot[root]...)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (r canaryScanResult) foundMarkerCount(root storageRoot) int {
+	return len(r.markersByRoot[root])
+}
+
+// byteMatcher matches a set of non-empty byte markers in a single pass using a
+// 2-byte prefix bitset and buckets, keeping multi-hundred-marker streaming
+// scans fast.
+type byteMatcher struct {
+	markers    [][]byte
+	prefixBits [1024]uint64
+	buckets    map[uint16][]int
+	singleByte []int
+	maxLen     int
+}
+
+func newByteMatcher(t *testing.T, markers [][]byte) *byteMatcher {
+	t.Helper()
+	m := &byteMatcher{
+		markers: markers,
+		buckets: make(map[uint16][]int, len(markers)),
+	}
+	for i, mk := range markers {
+		if len(mk) == 0 {
+			t.Fatalf("canary marker %d is empty", i)
+		}
+		if len(mk) > m.maxLen {
+			m.maxLen = len(mk)
+		}
+		if len(mk) == 1 {
+			m.singleByte = append(m.singleByte, i)
+			continue
+		}
+		k := uint16(mk[0])<<8 | uint16(mk[1])
+		m.prefixBits[k>>6] |= uint64(1) << (k & 63)
+		m.buckets[k] = append(m.buckets[k], i)
+	}
+	return m
+}
+
+func (m *byteMatcher) scan(window []byte, onHit func(idx int)) {
+	for _, idx := range m.singleByte {
+		if bytes.Contains(window, m.markers[idx]) {
+			onHit(idx)
+		}
+	}
+	if len(m.buckets) == 0 || len(window) < 2 {
+		return
+	}
+	limit := len(window) - 1
+	for i := range limit {
+		k := uint16(window[i])<<8 | uint16(window[i+1])
+		if m.prefixBits[k>>6]&(uint64(1)<<(k&63)) == 0 {
+			continue
+		}
+		for _, idx := range m.buckets[k] {
+			if bytes.HasPrefix(window[i:], m.markers[idx]) {
+				onHit(idx)
+			}
+		}
+	}
+}
+
+// scanStorageRoots streams every regular file across all five on-disk storage
+// roots using fixed-size 1 MiB chunks with maxCanaryLen-1 trailing-byte
+// overlap. For .cpart files under shards/*/columnar/, embedded zstd frames are
+// also decoded in bounded 1 MiB streaming chunks. When exts is non-empty, only
+// files whose path ends with one of exts are scanned.
+func scanStorageRoots(t *testing.T, dir string, allowVanished bool, markers [][]byte, exts ...string) canaryScanResult {
+	t.Helper()
+	res := canaryScanResult{
+		filesByRoot:   make(map[storageRoot][]string, len(allStorageRoots)),
+		markersByRoot: make(map[storageRoot]map[int]struct{}, len(allStorageRoots)),
+	}
+	if len(markers) == 0 {
+		return res
+	}
+	matcher := newByteMatcher(t, markers)
+	decOverlap := max(matcher.maxLen-1, 0)
+	rawOverlap := max(decOverlap, len(zstdMagic)-1)
+	readBuf := make([]byte, scanChunkBytes+rawOverlap)
+	var (
+		dec    *zstd.Decoder
+		decBuf []byte
+	)
+	defer func() {
+		if dec != nil {
+			dec.Close()
+		}
+	}()
+
+	for _, sf := range storageLayerFiles(t, dir, allowVanished) {
+		if len(exts) > 0 && !slices.ContainsFunc(exts, func(ext string) bool { return strings.HasSuffix(sf.path, ext) }) {
+			continue
+		}
+		isCpart := sf.root == rootColumnar && strings.HasSuffix(sf.path, ".cpart")
+		if isCpart && dec == nil {
+			var err error
+			dec, err = zstd.NewReader(nil,
+				zstd.WithDecoderConcurrency(1),
+				zstd.WithDecoderLowmem(true),
+				zstd.WithDecoderMaxMemory(maxZstdDecodedBytes),
+				zstd.WithDecoderMaxWindow(1<<26),
+			)
+			if err != nil {
+				t.Fatalf("zstd.NewReader: %v", err)
+			}
+			decBuf = make([]byte, scanChunkBytes+decOverlap)
+		}
+		matched, size, ok := scanStorageFile(t, sf.path, isCpart, allowVanished, rawOverlap, decOverlap, readBuf, dec, decBuf, matcher, func(idx int) {
+			set := res.markersByRoot[sf.root]
+			if set == nil {
+				set = make(map[int]struct{})
+				res.markersByRoot[sf.root] = set
+			}
+			set[idx] = struct{}{}
+		})
+		if !ok {
+			continue
+		}
+		res.totalFiles++
+		res.totalBytes += size
+		if matched {
+			res.filesByRoot[sf.root] = append(res.filesByRoot[sf.root], sf.path)
+		}
+	}
+	return res
+}
+
+func scanStorageFile(
+	t *testing.T,
+	path string,
+	isCpart bool,
+	allowVanished bool,
+	rawOverlap int,
+	decOverlap int,
+	readBuf []byte,
+	dec *zstd.Decoder,
+	decBuf []byte,
+	matcher *byteMatcher,
+	record func(idx int),
+) (matched bool, size int64, ok bool) {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		if allowVanished && errors.Is(err, fs.ErrNotExist) {
+			return false, 0, false
+		}
+		t.Fatalf("open %s: %v", path, err)
+	}
+	defer func() {
+		if cerr := f.Close(); cerr != nil {
+			t.Fatalf("close %s: %v", path, cerr)
+		}
+	}()
+	fi, err := f.Stat()
+	if err != nil {
+		if allowVanished && errors.Is(err, fs.ErrNotExist) {
+			return false, 0, false
+		}
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	size = fi.Size()
+
+	onHit := func(idx int) {
+		matched = true
+		record(idx)
+	}
+	var (
+		carry        int
+		offset       int64
+		lastMagicPos int64
+	)
+	for {
+		n, rerr := f.Read(readBuf[carry:])
+		if n > 0 {
+			window := readBuf[:carry+n]
+			windowStart := offset - int64(carry)
+			matcher.scan(window, onHit)
+			if isCpart {
+				for off := 0; ; {
+					rel := bytes.Index(window[off:], zstdMagic)
+					if rel < 0 {
+						break
+					}
+					pos := windowStart + int64(off+rel)
+					if pos >= lastMagicPos {
+						scanZstdFrame(f, size, pos, dec, decBuf, decOverlap, matcher, onHit)
+						lastMagicPos = pos + 1
+					}
+					off += rel + 1
+				}
+			}
+			offset += int64(n)
+			if rawOverlap > 0 {
+				if len(window) >= rawOverlap {
+					copy(readBuf[:rawOverlap], window[len(window)-rawOverlap:])
+					carry = rawOverlap
+				} else {
+					carry = len(window)
+				}
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			if allowVanished && errors.Is(rerr, fs.ErrNotExist) {
+				return false, 0, false
+			}
+			t.Fatalf("read %s: %v", path, rerr)
+		}
+	}
+	return matched, size, true
+}
+
+func scanZstdFrame(
+	f *os.File,
+	fileSize int64,
+	pos int64,
+	dec *zstd.Decoder,
+	decBuf []byte,
+	decOverlap int,
+	matcher *byteMatcher,
+	onHit func(idx int),
+) {
+	rem := fileSize - pos
+	if rem < int64(len(zstdMagic)) {
+		return
+	}
+	var hdrBuf [zstdHeaderMaxBytes]byte
+	want := min(len(hdrBuf), int(rem))
+	hn, herr := f.ReadAt(hdrBuf[:want], pos)
+	if hn < len(zstdMagic) || (herr != nil && herr != io.EOF) {
+		return
+	}
+	var h zstd.Header
+	if err := h.Decode(hdrBuf[:hn]); err != nil || h.Skippable || h.DictionaryID != 0 {
+		return
+	}
+	limit := uint64(maxZstdDecodedBytes)
+	if h.HasFCS {
+		if h.FrameContentSize == 0 || h.FrameContentSize > uint64(maxZstdDecodedBytes) {
+			return
+		}
+		limit = h.FrameContentSize
+	}
+	if err := dec.Reset(io.NewSectionReader(f, pos, rem)); err != nil {
+		return
+	}
+	var (
+		carry    int
+		produced uint64
+	)
+	for produced < limit {
+		room := len(decBuf) - carry
+		if uint64(room) > limit-produced {
+			room = int(limit - produced)
+		}
+		n, rerr := dec.Read(decBuf[carry : carry+room])
+		if n > 0 {
+			window := decBuf[:carry+n]
+			matcher.scan(window, onHit)
+			produced += uint64(n)
+			if decOverlap > 0 {
+				if len(window) >= decOverlap {
+					copy(decBuf[:decOverlap], window[len(window)-decOverlap:])
+					carry = decOverlap
+				} else {
+					carry = len(window)
+				}
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+}
+
+// engineFiles returns the content of each file of the KV storage engine of
+// the data directory dir, by its path.
 func engineFiles(t *testing.T, dir string) map[string][]byte {
 	t.Helper()
 	out := map[string][]byte{}
-	err := filepath.WalkDir(filepath.Join(dir, shardsDir), func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
+	for _, sf := range storageLayerFiles(t, dir, false) {
+		if sf.root != rootKV {
+			continue
 		}
-		rel, rerr := filepath.Rel(filepath.Join(dir, shardsDir), path)
-		if rerr != nil {
-			return rerr
+		b, err := os.ReadFile(sf.path)
+		if err != nil {
+			t.Fatalf("read the files of the storage engine: %v", err)
 		}
-		parts := strings.Split(rel, string(filepath.Separator))
-		if len(parts) < 2 || parts[1] != "kv" {
-			return nil
-		}
-		b, err := os.ReadFile(path)
-		out[path] = b
-		return err
-	})
-	if err != nil {
-		t.Fatalf("read the files of the storage engine: %v", err)
+		out[sf.path] = b
 	}
 	return out
 }

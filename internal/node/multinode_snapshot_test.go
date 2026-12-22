@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/sim"
 )
@@ -117,7 +118,7 @@ func checkLeads(c *simCluster, n *Node, p *queryprocessor.Processor, l lagged) e
 			return fmt.Errorf("a write of the new table: %w", err)
 		}
 	}
-	err := p.Transaction(ctx, queryprocessor.Begin{Tenant: l.ta}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+	err := p.Transaction(ctx, queryprocessor.Begin{Tenant: l.ta, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		res, err := it.Execute(queryprocessor.Step{SQL: "SELECT lim FROM plans WHERE id = 1"})
 		if err != nil {
 			return queryprocessor.Rollback, err

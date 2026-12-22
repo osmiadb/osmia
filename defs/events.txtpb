@@ -276,4 +276,8 @@ events {
   fields { name: "token_issuer_name" type: TYPE_STRING note: "the name of the issuer of the JWT; the line does not have it when the request does not use a JWT" optional: true }
   fields { name: "subject" type: TYPE_STRING note: "the value of `sub` of the JWT; the line does not have it when the request does not use a JWT" optional: true }
   fields { name: "trace_id" type: TYPE_STRING note: "the trace ID of the request" }
+  fields { name: "tenant_type" type: TYPE_STRING note: "the tenant type of the target, as `<schema>.<type>`; the line does not have it when the statement targets no tenant" optional: true }
+  fields { name: "tenant" type: TYPE_STRING note: "the tenant ID of the target; the line does not have it when the statement targets no tenant" optional: true }
+  fields { name: "shard_id" type: TYPE_STRING note: "the shard ID of the target; the line does not have it when the statement targets no shard" optional: true }
+  fields { name: "count" type: TYPE_UNSIGNED_INTEGER note: "the number of events that `DROP OUTBOX` discarded on the shard; the line has it only for `DROP OUTBOX`" optional: true }
 }

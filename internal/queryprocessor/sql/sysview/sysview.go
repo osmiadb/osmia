@@ -26,11 +26,10 @@
 // every tenant in the mode 3; they have no row without a tenant, and give
 // the tenant type of each row.
 //
-// Read applies the rule of the view to the rows of its reader. A view of
-// the rule AccessTenant has the column tenant, and a Query with a tenant
-// sees only the rows of its tenant: Read drops each other row, whatever the
-// reader passes. A row of a view with the column tenant_type is of the
-// tenant only when its tenant type is the tenant type of the Query.
+// Each tenant view reader (system.table_tenants, system.stream_tenants,
+// system.queue_tenants, system.consumer_tenants, and system.auto_increments)
+// restricts its reads in the mode 1 to objects of the tenant type of the
+// Query and to the tenant of the Query.
 //
 // Each key that a reader reads passes its turn through the account of the
 // statement, so a read that grows with the catalog or with the data stops
@@ -62,7 +61,6 @@ package sysview
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -204,47 +202,7 @@ func Read(v systemviews.View, c *Context, yield func(row []types.Value) error) e
 	if r == nil {
 		return errors.New("read the view " + v.String() + ", which this server does not build")
 	}
-	seen, err := visible(v, c, yield)
-	if err != nil {
-		return err
-	}
-	return r(c, seen)
-}
-
-// visible returns the function that passes to yield each row of the view v
-// that a Query in the context c sees, and drops the other rows. A view of
-// the rule AccessTenant shows a Query with a tenant only the rows whose
-// column tenant has its tenant ID, and whose column tenant_type, when the
-// view has one, names its tenant type. Every other Query, and every other
-// view, sees each row.
-func visible(v systemviews.View, c *Context, yield func(row []types.Value) error) (func(row []types.Value) error, error) {
-	s, ok := c.Tenant.Get()
-	if v.Access() != systemviews.AccessTenant || !ok {
-		return yield, nil
-	}
-	column := func(name string) int {
-		return slices.IndexFunc(v.Columns(), func(col systemviews.Column) bool { return col.Name() == name })
-	}
-	at, typeAt := column("tenant"), column("tenant_type")
-	if at < 0 {
-		return nil, errors.New("the view " + v.String() + " is read per tenant, and has no column tenant")
-	}
-	typeName := ""
-	if typeAt >= 0 {
-		var err error
-		if typeName, err = c.tenantTypeName(c.Tenant.TypeID()); err != nil {
-			return nil, err
-		}
-	}
-	return func(row []types.Value) error {
-		if t := row[at]; t.IsNull() || t.AsString() != s {
-			return nil
-		}
-		if typeAt >= 0 && row[typeAt].AsString() != typeName {
-			return nil
-		}
-		return yield(row)
-	}, nil
+	return r(c, yield)
 }
 
 // handlers has the reader of each view. A method that returns nil is a

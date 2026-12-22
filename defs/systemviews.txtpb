@@ -1,29 +1,8 @@
 # proto-file: osmia/defs/v1/systemviews.proto
 # proto-message: osmia.defs.v1.SystemViewList
 
-accesses {
-  name: "authenticated"
-  title: "Totals and definitions"
-  description: "An authenticated credential can read it with no other privilege"
-}
-accesses {
-  name: "tenant"
-  title: "Per tenant"
-  description: "Read by the rules of a table that declares `TENANT KEY (tenant)`. A `Query` with a tenant ID sees only the rows of its tenant. A `CROSS TENANT` query sees every row, and needs the privilege to read across tenants. `monitor` reads every row without that privilege"
-}
-accesses {
-  name: "owner"
-  title: "Jobs and running queries"
-  description: "A credential sees and operates on only the rows that the same credential registered or runs. `admin` sees and operates on every row, and `monitor` only reads every row"
-}
-accesses {
-  name: "operator"
-  title: "Shards, statement statistics, settings, authentication and privileges"
-  description: "Only `admin` and `monitor` can read it"
-}
 views {
   name: "server"
-  access: "authenticated"
   columns { name: "version" type: "STRING" description: "The version of the server (for example `'1.2.0'`)" }
   columns { name: "format_version" type: "UINT64" description: "The version of the disk format that the server writes now" }
   columns { name: "feature_level" type: "UINT64" description: "The finalized feature level" }
@@ -42,7 +21,6 @@ views {
 }
 views {
   name: "cluster"
-  access: "authenticated"
   columns { name: "node_id" type: "STRING" description: "The ID of the node" }
   columns { name: "raft_address" type: "STRING" description: "The address for the communication between the nodes" }
   columns { name: "client_address" type: "STRING" description: "The address for clients" }
@@ -52,7 +30,6 @@ views {
 }
 views {
   name: "shards"
-  access: "operator"
   columns { name: "shard_id" type: "STRING" description: "The ID of the shard (`'meta'`, `'global'`, `'shard_1'`, and so on)" }
   columns { name: "shard_kind" type: "STRING" description: "`'META'` for the Meta Shard, `'GLOBAL'` for the Global Shard, and `'TENANT'` for a Tenant Shard" }
   columns { name: "epoch" type: "UINT64" description: "The `epoch` of the current `ShardMap`" }
@@ -67,20 +44,17 @@ views {
 }
 views {
   name: "settings"
-  access: "operator"
   columns { name: "name" type: "STRING" description: "The name of the flag without `--` (for example `'data-dir'`)" }
   columns { name: "value" type: "STRING" nullable: true description: "The value in effect. `NULL` when there is no value" }
   columns { name: "source" type: "STRING" description: "Where the value came from: `'DEFAULT'`, `'FLAG'`, `'ENV'`, or `'FILE'`" }
 }
 views {
   name: "schemas"
-  access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "built_in" type: "BOOL" description: "Whether the namespace is built in (`public`, `system`)" }
 }
 views {
   name: "types"
-  access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "type_name" type: "STRING" description: "The name of the nominal type" }
   columns { name: "base_type" type: "STRING" description: "The underlying scalar type" }
@@ -88,7 +62,6 @@ views {
 }
 views {
   name: "tables"
-  access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "table_name" type: "STRING" description: "The name of the table" }
   columns { name: "scope" type: "STRING" description: "`'TENANT'` (the table declares `TENANT KEY`), `'GLOBAL'`, or `'SHARED'` (the table declares `SHARED`)" }
@@ -97,7 +70,6 @@ views {
 }
 views {
   name: "table_stats"
-  access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "table_name" type: "STRING" description: "The name of the table" }
   columns { name: "scope" type: "STRING" description: "`'TENANT'` (the table declares `TENANT KEY`), `'GLOBAL'`, or `'SHARED'` (the table declares `SHARED`)" }
@@ -106,7 +78,6 @@ views {
 }
 views {
   name: "table_tenants"
-  access: "tenant"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "table_name" type: "STRING" description: "The name of the table" }
   columns { name: "tenant_type" type: "STRING" description: "The tenant type, as `<schema>.<type>`" }
@@ -116,7 +87,6 @@ views {
 }
 views {
   name: "tenant_fences"
-  access: "operator"
   columns { name: "tenant_type" type: "STRING" description: "The tenant type, as `<schema>.<type>`" }
   columns { name: "tenant" type: "STRING" description: "The tenant ID" }
   columns { name: "fence_id" type: "UUID" description: "The public ID of the current fence. It is the value that `FENCE TENANT REPLACE` compares, and the `fenceId` of `TENANT_FENCED`" }
@@ -127,7 +97,6 @@ views {
 }
 views {
   name: "columns"
-  access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`, `'STREAM'`, or `'QUEUE'`" }
   columns { name: "object_name" type: "STRING" description: "The name of the object" }
@@ -141,7 +110,6 @@ views {
 }
 views {
   name: "auto_increments"
-  access: "tenant"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "table_name" type: "STRING" description: "The name of the table" }
   columns { name: "column_name" type: "STRING" description: "The name of the `AUTO_INCREMENT` column" }
@@ -151,7 +119,6 @@ views {
 }
 views {
   name: "indexes"
-  access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`" }
   columns { name: "object_name" type: "STRING" description: "The name of the object" }
@@ -161,7 +128,6 @@ views {
 }
 views {
   name: "links"
-  access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`, `'STREAM'`, or `'QUEUE'`" }
   columns { name: "object_name" type: "STRING" description: "The name of the table, the Stream, or the Queue that declares the link" }
@@ -174,7 +140,6 @@ views {
 }
 views {
   name: "constraints"
-  access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`, `'STREAM'`, or `'QUEUE'`" }
   columns { name: "object_name" type: "STRING" description: "The name of the object" }
@@ -186,7 +151,6 @@ views {
 }
 views {
   name: "streams"
-  access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "stream_name" type: "STRING" description: "The name of the Stream" }
   columns { name: "scope" type: "STRING" description: "`'TENANT'` with `TENANT KEY`, and `'GLOBAL'` without it" }
@@ -199,7 +163,6 @@ views {
 }
 views {
   name: "stream_stats"
-  access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "stream_name" type: "STRING" description: "The name of the Stream" }
   columns { name: "scope" type: "STRING" description: "`'TENANT'` with `TENANT KEY`, and `'GLOBAL'` without it" }
@@ -211,7 +174,6 @@ views {
 }
 views {
   name: "stream_tenants"
-  access: "tenant"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "stream_name" type: "STRING" description: "The name of the Stream" }
   columns { name: "tenant_type" type: "STRING" description: "The tenant type, as `<schema>.<type>`" }
@@ -224,7 +186,6 @@ views {
 }
 views {
   name: "queues"
-  access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "queue_name" type: "STRING" description: "The name of the Queue" }
   columns { name: "scope" type: "STRING" description: "`'TENANT'` with `TENANT KEY`, and `'GLOBAL'` without it" }
@@ -245,7 +206,6 @@ views {
 }
 views {
   name: "queue_stats"
-  access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "queue_name" type: "STRING" description: "The name of the Queue" }
   columns { name: "scope" type: "STRING" description: "`'TENANT'` with `TENANT KEY`, and `'GLOBAL'` without it" }
@@ -270,7 +230,6 @@ views {
 }
 views {
   name: "queue_tenants"
-  access: "tenant"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "queue_name" type: "STRING" description: "The name of the Queue" }
   columns { name: "tenant_type" type: "STRING" description: "The tenant type, as `<schema>.<type>`" }
@@ -292,7 +251,6 @@ views {
 }
 views {
   name: "consumers"
-  access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "consumer_name" type: "STRING" description: "The name of the Consumer" }
   columns { name: "stream_schema" type: "STRING" description: "The namespace of the Stream that it reads" }
@@ -310,7 +268,6 @@ views {
 }
 views {
   name: "consumer_stats"
-  access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "consumer_name" type: "STRING" description: "The name of the Consumer" }
   columns { name: "stream_schema" type: "STRING" description: "The namespace of the Stream that it reads" }
@@ -333,7 +290,6 @@ views {
 }
 views {
   name: "consumer_tenants"
-  access: "tenant"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "consumer_name" type: "STRING" description: "The name of the Consumer" }
   columns { name: "tenant_type" type: "STRING" description: "The tenant type, as `<schema>.<type>`" }
@@ -351,7 +307,6 @@ views {
 }
 views {
   name: "outbox"
-  access: "operator"
   columns { name: "shard_id" type: "STRING" description: "The ID of the shard that holds the events (`'global'`, `'shard_1'`, and so on)" }
   columns { name: "source_tenant_type" type: "STRING" nullable: true description: "The tenant type of the sender, as `<schema>.<type>`. `NULL` when the Global Shard sent the events" }
   columns { name: "source_tenant" type: "STRING" nullable: true description: "The tenant ID of the sender. `NULL` when the Global Shard sent the events" }
@@ -367,7 +322,6 @@ views {
 }
 views {
   name: "schedules"
-  access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "schedule_name" type: "STRING" description: "The name of the Schedule" }
   columns { name: "cron" type: "STRING" description: "The setting `cron`" }
@@ -384,7 +338,6 @@ views {
 }
 views {
   name: "schedule_stats"
-  access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "schedule_name" type: "STRING" description: "The name of the Schedule" }
   columns { name: "state" type: "STRING" description: "`'ACTIVE'` (firing) or `'PAUSED'` (the automatic firing is paused)" }
@@ -409,7 +362,6 @@ views {
 }
 views {
   name: "jobs"
-  access: "owner"
   columns { name: "id" type: "UUID" description: "The ID of the job" }
   columns { name: "kind" type: "STRING" description: "`'DDL'` or `'DML'`" }
   columns { name: "tenant" type: "STRING" nullable: true description: "The tenant ID of the transaction that registered it. `NULL` when none was given" }
@@ -426,7 +378,6 @@ views {
 }
 views {
   name: "queries"
-  access: "owner"
   columns { name: "id" type: "UUID" description: "The ID of the run" }
   columns { name: "kind" type: "STRING" description: "`'QUERY'`, `'BATCH_TX'`, or `'INTERACTIVE_TX'`" }
   columns { name: "tenant" type: "STRING" nullable: true description: "The tenant ID of the transaction or the query" }
@@ -442,7 +393,6 @@ views {
 }
 views {
   name: "statement_stats"
-  access: "operator"
   columns { name: "period_start" type: "TIMESTAMP" description: "The start of the period" }
   columns { name: "tag" type: "STRING" nullable: true description: "The `tag` of the request. `NULL` when it has none" }
   columns { name: "fingerprint" type: "STRING" nullable: true description: "The ID of the form of the statement" }
@@ -461,16 +411,15 @@ views {
 }
 views {
   name: "tokens"
-  access: "operator"
   columns { name: "name" type: "STRING" description: "The name of the token" }
   columns { name: "role_name" type: "STRING" description: "The role that it is bound to" }
+  columns { name: "sha256" type: "STRING" description: "The SHA-256 digest of the token value, in 64 lowercase hex digits" }
   columns { name: "created_at" type: "TIMESTAMP" description: "The time at which it was created" }
   columns { name: "expires_at" type: "TIMESTAMP" nullable: true description: "The time at which it expires" }
   columns { name: "last_used_at" type: "TIMESTAMP" nullable: true description: "The time at which it was last used" }
 }
 views {
   name: "token_issuers"
-  access: "operator"
   columns { name: "name" type: "STRING" description: "The name of the issuer" }
   columns { name: "issuer" type: "STRING" description: "The value of the claim `iss` that the server checks" }
   columns { name: "jwks_url" type: "STRING" description: "The URL from which the server fetches the public keys (JWKS)" }
@@ -482,7 +431,6 @@ views {
 }
 views {
   name: "roles"
-  access: "operator"
   columns { name: "name" type: "STRING" description: "The name of the role" }
   columns { name: "built_in" type: "BOOL" description: "Whether it is a built-in role" }
   columns { name: "member_of" type: "Array" element: "STRING" description: "The roles that `GRANT <role> TO <this role>` made this role a member of. This role also has the privileges of these roles" }
@@ -490,12 +438,11 @@ views {
 }
 views {
   name: "grants"
-  access: "operator"
   columns { name: "role_name" type: "STRING" description: "The role that has the privilege" }
   columns { name: "privilege" type: "STRING" description: "The privilege, as `GRANT` writes it (for example `'SELECT'`, `'CREATE SCHEMA'`, `'CROSS TENANT SELECT'`)" }
-  columns { name: "object_type" type: "STRING" nullable: true description: "`'SCHEMA'`, `'TABLE'`, `'STREAM'`, or `'CONSUMER'`. `NULL` for a privilege with no `ON`" }
+  columns { name: "object_type" type: "STRING" nullable: true description: "`'SCHEMA'`, `'TYPE'`, `'TABLE'`, `'STREAM'`, `'QUEUE'`, `'CONSUMER'`, or `'SCHEDULE'`. `NULL` for a privilege with no `ON`" }
   columns { name: "schema_name" type: "STRING" nullable: true description: "The namespace of the object. `NULL` for a privilege with no `ON`" }
-  columns { name: "object_name" type: "STRING" nullable: true description: "The name of the table, the Stream, or the Consumer. `NULL` when `object_type` is `'SCHEMA'`, and for a privilege with no `ON`" }
+  columns { name: "object_name" type: "STRING" nullable: true description: "The name of the type, the table, the Stream, the Queue, the Consumer, or the Schedule. `NULL` when `object_type` is `'SCHEMA'`, and for a privilege with no `ON`" }
 }
 statements {
   name: "EXPLAIN"

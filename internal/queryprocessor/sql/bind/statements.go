@@ -64,6 +64,7 @@ func init() {
 		Grant:                  unbuilt,
 		Revoke:                 unbuilt,
 		CreateToken:            unbuilt,
+		AlterToken:             unbuilt,
 		DropToken:              unbuilt,
 		CreateTokenIssuer:      unbuilt,
 		AlterTokenIssuer:       unbuilt,

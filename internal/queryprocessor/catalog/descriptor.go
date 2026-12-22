@@ -299,11 +299,6 @@ func (t *Table) Scope() TableScope {
 	return ScopeGlobal
 }
 
-// TenantTypeID returns the tenant type ID that the keys of the rows of t
-// have: TenantType, the tenant type of the tenant column, or 0 when t has
-// no tenant column.
-func (t *Table) TenantTypeID() ids.TenantTypeID { return t.TenantType }
-
 // validateTenant checks the tenant column and the tenant type of t, and
 // that t does not declare both TENANT KEY and SHARED.
 func (t *Table) validateTenant() error {

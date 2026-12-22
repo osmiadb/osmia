@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -63,7 +64,7 @@ func TestTheProjectionPublishesAnEntryBeforeTheStateMachine(t *testing.T) {
 			t.Fatalf("the projection published LSN %d after the State Machine of the Global Shard published LSN %d", seen.lsn, seen.applied)
 		}
 	}
-	err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: ta, ReadOnly: true}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+	err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: ta, ReadOnly: true, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		_, err := it.Execute(queryprocessor.Step{SQL: "SELECT lim FROM plans WHERE id = 1"})
 		return queryprocessor.Rollback, err
 	})

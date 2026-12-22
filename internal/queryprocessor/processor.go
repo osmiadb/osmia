@@ -133,6 +133,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -303,6 +304,9 @@ type Config struct {
 	// Shards read them. Multi-shard Meta and Tenant Shards require a non-nil
 	// Ref.
 	Ref Ref
+	// Logger carries the node's structured logger, or nil when none is
+	// configured. Start does not read this field.
+	Logger *logging.Logger
 }
 
 // Processor wires requests on the leader to the domain subsystems owning

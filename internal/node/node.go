@@ -702,6 +702,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		Catalogs:    n.catalogs,
 		ShardID:     shardmap.MetaID,
 		Holding:     &n.holding,
+		Logger:      n.o.Logger,
 	})
 	if err != nil {
 		return nil, err
@@ -745,6 +746,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			ShardID:       sh.id,
 			SkipBootstrap: true,
 			Holding:       &n.holding,
+			Logger:        n.o.Logger,
 		})
 		if err != nil {
 			return nil, err

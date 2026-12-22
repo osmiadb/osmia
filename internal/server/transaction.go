@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/server/internal/idempotency"
 )
 
@@ -51,6 +52,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	if b.Tenant, err = requestTenant(ctx, l, rawTenant, "BeginTx"); err != nil {
 		return err
 	}
+	b.Cap = internalcap.MintLoopbackDataTx()
 	var end queryprocessor.End
 	err = l.Transaction(ctx, b, func(tx *queryprocessor.Interactive) (_ queryprocessor.End, err error) {
 		setCatalogVersionHeader(ctx, tx.CatalogVersion())

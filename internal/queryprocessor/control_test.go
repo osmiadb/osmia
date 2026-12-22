@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -23,7 +24,7 @@ import (
 // error.
 func control(t *testing.T, l *Processor, sql string) ControlResult {
 	t.Helper()
-	res, err := l.Control(t.Context(), sql, nil)
+	res, err := l.Control(t.Context(), sql, nil, internalcap.MintLoopbackControl())
 	if err != nil {
 		t.Fatalf("Control %q: %v", sql, err)
 	}
@@ -131,7 +132,7 @@ func TestControlFindsItsObjectByKind(t *testing.T) {
 		{"RESUME SCHEDULE none", "SCHEDULE"},
 		{"PAUSE QUEUE tick", "QUEUE"},
 	} {
-		_, err := l.Control(t.Context(), c.sql, nil)
+		_, err := l.Control(t.Context(), c.sql, nil, internalcap.MintLoopbackControl())
 		e, ok := errors.AsType[*dberr.Error](err)
 		if !ok || e.Reason() != reasons.ObjectNotFound {
 			t.Errorf("%s = %v, want OBJECT_NOT_FOUND", c.sql, err)
@@ -141,7 +142,7 @@ func TestControlFindsItsObjectByKind(t *testing.T) {
 			t.Errorf("%s names the object type %q, want %q", c.sql, got, c.objectType)
 		}
 	}
-	_, err := l.Control(t.Context(), "PAUSE CONSUMER w", paramsOf(types.Int64Value(1)))
+	_, err := l.Control(t.Context(), "PAUSE CONSUMER w", paramsOf(types.Int64Value(1)), internalcap.MintLoopbackControl())
 	wantReason(t, "PAUSE CONSUMER with a parameter", err, reasons.InvalidRequest)
 	if state, _ := pauseStateOf(t, l, "SELECT consumer_name, state, paused_at FROM system.consumer_stats", "w"); state != "ACTIVE" {
 		t.Errorf("after the failures the consumer is %s, want ACTIVE", state)
@@ -212,7 +213,7 @@ func TestControlWaitsForTheShardsOfTheObject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = e.query.Control(WithMinCatalogVersion(t.Context(), uint64(ver)+1), "RESUME CONSUMER gw", nil)
+	_, err = e.query.Control(WithMinCatalogVersion(t.Context(), uint64(ver)+1), "RESUME CONSUMER gw", nil, internalcap.MintLoopbackControl())
 	wantReason(t, "RESUME CONSUMER after a catalog version ahead of Meta", err, reasons.InvalidValue)
 }
 
@@ -308,7 +309,7 @@ func TestPauseOutboxWaitsForEveryDataShard(t *testing.T) {
 
 	broken := errors.New("a Data Shard does not answer")
 	e.router.catchUpErr = broken
-	if _, err := e.query.Control(t.Context(), "PAUSE OUTBOX", nil); !errors.Is(err, broken) {
+	if _, err := e.query.Control(t.Context(), "PAUSE OUTBOX", nil, internalcap.MintLoopbackControl()); !errors.Is(err, broken) {
 		t.Fatalf("PAUSE OUTBOX with a shard that does not answer = %v, want its error", err)
 	}
 	e.router.catchUpErr = nil
@@ -317,7 +318,7 @@ func TestPauseOutboxWaitsForEveryDataShard(t *testing.T) {
 	}
 	run("PAUSE OUTBOX", false, true)
 
-	_, err := e.query.Control(t.Context(), "RESUME OUTBOX", paramsOf(types.Int64Value(1)))
+	_, err := e.query.Control(t.Context(), "RESUME OUTBOX", paramsOf(types.Int64Value(1)), internalcap.MintLoopbackControl())
 	wantReason(t, "RESUME OUTBOX with a parameter", err, reasons.InvalidRequest)
 	if !outboxPausedOf(t, e.query) {
 		t.Error("RESUME OUTBOX that failed resumed the outbox")
@@ -362,7 +363,7 @@ func TestDropOutboxChecksItsStatement(t *testing.T) {
 		{"DROP OUTBOX FROM GLOBAL", nil, OutboxDrop{}},
 	} {
 		e.router.drops = nil
-		res, err := e.query.Control(t.Context(), c.sql, c.params)
+		res, err := e.query.Control(t.Context(), c.sql, c.params, internalcap.MintLoopbackControl())
 		if err != nil || res != (ControlResult{Count: 5, Changed: true}) {
 			t.Errorf("%s = %+v, %v, want the count 5", c.sql, res, err)
 		}
@@ -401,7 +402,7 @@ func TestDropOutboxChecksItsStatement(t *testing.T) {
 		{"DROP OUTBOX TO GLOBAL ON ev", nil, reasons.InvalidRequest},
 		{"DROP OUTBOX TO GLOBAL", paramsOf(types.Int64Value(1)), reasons.InvalidRequest},
 	} {
-		_, err := e.query.Control(t.Context(), c.sql, c.params)
+		_, err := e.query.Control(t.Context(), c.sql, c.params, internalcap.MintLoopbackControl())
 		wantReason(t, c.sql, err, c.want)
 	}
 	if len(e.router.drops) != 0 {
@@ -410,7 +411,7 @@ func TestDropOutboxChecksItsStatement(t *testing.T) {
 
 	broken := dberr.New(reasons.CommitResultUnknown, "a shard lost its answer")
 	e.router.dropErr = broken
-	if _, err := e.query.Control(t.Context(), "DROP OUTBOX FROM GLOBAL", nil); !errors.Is(err, broken) {
+	if _, err := e.query.Control(t.Context(), "DROP OUTBOX FROM GLOBAL", nil, internalcap.MintLoopbackControl()); !errors.Is(err, broken) {
 		t.Errorf("DROP OUTBOX whose router failed = %v, want its error", err)
 	}
 }

@@ -319,6 +319,7 @@ var harnessAllowlists = []harnessAllowlist{
 
 var forbiddenLiveServer = []string{
 	"queryprocessor",
+	"queryprocessor/auth",
 	"queryprocessor/sql/bind",
 	"queryprocessor/sql/plan",
 	"queryprocessor/sql/exec",

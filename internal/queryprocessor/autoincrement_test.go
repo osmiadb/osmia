@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -354,7 +355,7 @@ func openInteractive(t *testing.T, l *Processor) *openTx {
 func openInteractiveIn(t *testing.T, l *Processor, tn tenant.Key) *openTx {
 	o := &openTx{in: make(chan openStep), out: make(chan openResult), done: make(chan error, 1)}
 	go func() {
-		o.done <- l.Transaction(t.Context(), Begin{Tenant: tn}, func(it *Interactive) (End, error) {
+		o.done <- l.Transaction(t.Context(), Begin{Tenant: tn, Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 			for s := range o.in {
 				if s.sql == "" {
 					return s.end, nil

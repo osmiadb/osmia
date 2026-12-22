@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -515,7 +516,7 @@ func TestTheExpressionOfATenantStatementReadsSharedTablesFromTheGlobalShard(t *t
 	}
 	ta, tb := testFenceToken(t, 1), testFenceToken(t, 2)
 	run := func(token fencetoken.Digest, steps ...Step) ([]exec.Result, error) {
-		res, _, err := tProc.ExecuteBatch(t.Context(), Batch{Tenant: tn, Steps: steps, Fence: token})
+		res, _, err := tProc.ExecuteBatch(t.Context(), Batch{Tenant: tn, Steps: steps, Fence: token, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 		return res, err
 	}
 	var none fencetoken.Digest

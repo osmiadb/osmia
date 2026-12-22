@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 )
 
@@ -23,7 +24,7 @@ func TestATransactionAcrossAnAlterOfTheEventsCommitsInTheOrderOfTheCommits(t *te
 	batch(t, p, step("CREATE STREAM ev (k INT64, v STRING DEFAULT 'x', d Nullable(INT64), e Nullable(INT64), f Nullable(INT64))"))
 	across := func(what string, steps []string, change string, want reasons.Error) {
 		t.Helper()
-		err := p.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
+		err := p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 			for _, sql := range steps {
 				if _, err := it.Execute(step(sql)); err != nil {
 					return Rollback, err
@@ -50,7 +51,7 @@ func TestATransactionAcrossAnAlterOfTheEventsCommitsInTheOrderOfTheCommits(t *te
 			}
 			return nil
 		},
-	})
+		Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	if errorReason(err) != reasons.ObjectNotFound || runs != 1 {
 		t.Errorf("a batch that wrote a dropped column = %v after %d runs, want OBJECT_NOT_FOUND after one", err, runs)
 	}
@@ -70,7 +71,7 @@ func TestATransactionAcrossADropOfTheEvents(t *testing.T) {
 		batch(t, p, step(create), step("CREATE TABLE evp (code STRING, PRIMARY KEY (code))"))
 		dropped := func(what string, steps []string, want reasons.Error) {
 			t.Helper()
-			err := p.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
+			err := p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 				for _, sql := range steps {
 					if _, err := it.Execute(step(sql)); err != nil {
 						return Rollback, err

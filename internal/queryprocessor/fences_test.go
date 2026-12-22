@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -59,7 +60,7 @@ func newFenceTest(t *testing.T) *fenceTest {
 
 // run runs the steps as one batch of the tenant of f with the token token.
 func (f *fenceTest) run(token fencetoken.Digest, steps ...Step) error {
-	_, _, err := f.l.ExecuteBatch(f.t.Context(), Batch{Tenant: f.tn, Steps: steps, Fence: token})
+	_, _, err := f.l.ExecuteBatch(f.t.Context(), Batch{Tenant: f.tn, Steps: steps, Fence: token, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	return err
 }
 
@@ -80,7 +81,7 @@ func (f *fenceTest) send(key string, token fencetoken.Digest, hash byte, steps .
 	k := &Idempotency{Key: key, TTL: time.Hour, Hash: [sha256.Size]byte{hash},
 		Response: func() ([]byte, error) { return []byte("first"), nil },
 		Replay:   func(r []byte) error { replay = bytes.Clone(r); return nil }}
-	_, _, err := f.l.ExecuteBatch(f.t.Context(), Batch{Tenant: f.tn, Steps: steps, Key: k, Fence: token})
+	_, _, err := f.l.ExecuteBatch(f.t.Context(), Batch{Tenant: f.tn, Steps: steps, Key: k, Fence: token, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	return replay, err
 }
 
@@ -124,14 +125,14 @@ func TestTheFenceOfATenantGatesItsRequests(t *testing.T) {
 
 	wantReason(t, "FENCE TENANT without a token", f.run(none, step("FENCE TENANT")), reasons.InvalidRequest)
 	wantReason(t, "EXPLAIN FENCE TENANT", f.run(none, step("EXPLAIN FENCE TENANT")), reasons.InvalidRequest)
-	_, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("FENCE TENANT")}, Fence: ta, ReadOnly: true})
+	_, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("FENCE TENANT")}, Fence: ta, ReadOnly: true, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	wantReason(t, "FENCE TENANT in a read-only batch", err, reasons.InvalidRequest)
-	_, _, err = f.l.ExecuteBatch(t.Context(), Batch{Steps: []Step{step("UNFENCE TENANT")}})
+	_, _, err = f.l.ExecuteBatch(t.Context(), Batch{Steps: []Step{step("UNFENCE TENANT")}, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	wantReason(t, "UNFENCE TENANT without a tenant", err, reasons.InvalidRequest)
 	wantReason(t, "FENCE TENANT after another statement", f.run(ta, insert(1), step("FENCE TENANT")), reasons.InvalidRequest)
 	wantReason(t, "UNFENCE TENANT of a tenant that is not fenced", f.run(none, step("UNFENCE TENANT FORCE")), reasons.InvalidState)
 	f.wantFenced("a write with a token of a tenant that is not fenced", f.run(ta, insert(1)), "")
-	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("FENCE TENANT")}, Fence: ta, DryRun: true}); err != nil || len(f.fences()) != 0 {
+	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("FENCE TENANT")}, Fence: ta, DryRun: true, Auth: DataBatch(internalcap.MintLoopbackDataTx())}); err != nil || len(f.fences()) != 0 {
 		t.Fatalf("a dry run of FENCE TENANT got %v, and fenced the tenant: %v", err, f.fences())
 	}
 
@@ -151,24 +152,24 @@ func TestTheFenceOfATenantGatesItsRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = f.l.ExecuteBatch(t.Context(), Batch{Tenant: other, Steps: []Step{insert(3)}}); err != nil {
+	if _, _, err = f.l.ExecuteBatch(t.Context(), Batch{Tenant: other, Steps: []Step{insert(3)}, Auth: DataBatch(internalcap.MintLoopbackDataTx())}); err != nil {
 		t.Fatalf("a write of another tenant: %v", err)
 	}
 	read := func(token fencetoken.Digest) error {
-		_, err := f.l.FencedQueryPage(t.Context(), f.tn, token, "SELECT k FROM r", nil, 0, "", &queryRows{})
+		_, err := f.l.FencedQueryPage(t.Context(), f.tn, token, "SELECT k FROM r", nil, 0, "", &queryRows{}, internalcap.MintLoopbackQuery())
 		return err
 	}
 	f.wantFenced("a Query without a token", read(none), first[0])
 	if err := read(ta); err != nil {
 		t.Fatalf("a Query with the token of the fence: %v", err)
 	}
-	_, _, err = f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("SELECT k FROM r")}, ReadOnly: true})
+	_, _, err = f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("SELECT k FROM r")}, ReadOnly: true, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	f.wantFenced("a read-only batch without a token", err, first[0])
-	f.wantFenced("StartJob without a token", f.l.StartJob(t.Context(), f.tn, none, "START JOB DELETE FROM r", nil), first[0])
-	wantReason(t, "StartJob with the token of the fence", f.l.StartJob(t.Context(), f.tn, ta, "START JOB DELETE FROM r", nil), reasons.Unimplemented)
-	wantReason(t, "PAUSE JOB without a token", f.l.ControlJob(f.tn, none, "PAUSE JOB 'j'", nil), reasons.Unimplemented)
-	f.wantFenced("PAUSE JOB with another token", f.l.ControlJob(f.tn, tb, "PAUSE JOB 'j'", nil), first[0])
-	f.wantFenced("RESUME JOB without a token", f.l.ControlJob(f.tn, none, "RESUME JOB 'j'", nil), first[0])
+	f.wantFenced("StartJob without a token", f.l.StartJob(t.Context(), f.tn, none, "START JOB DELETE FROM r", nil, internalcap.MintLoopbackJob()), first[0])
+	wantReason(t, "StartJob with the token of the fence", f.l.StartJob(t.Context(), f.tn, ta, "START JOB DELETE FROM r", nil, internalcap.MintLoopbackJob()), reasons.Unimplemented)
+	wantReason(t, "PAUSE JOB without a token", f.l.ControlJob(f.tn, none, "PAUSE JOB 'j'", nil, internalcap.MintLoopbackJob()), reasons.Unimplemented)
+	f.wantFenced("PAUSE JOB with another token", f.l.ControlJob(f.tn, tb, "PAUSE JOB 'j'", nil, internalcap.MintLoopbackJob()), first[0])
+	f.wantFenced("RESUME JOB without a token", f.l.ControlJob(f.tn, none, "RESUME JOB 'j'", nil, internalcap.MintLoopbackJob()), first[0])
 
 	f.wantFenced("FENCE TENANT with another token", f.run(tb, step("FENCE TENANT")), first[0])
 	f.wantFenced("FENCE TENANT REPLACE of another fence ID", f.run(tb, step("FENCE TENANT REPLACE $p1", types.UUIDValue(uuid.Max()))), first[0])
@@ -200,7 +201,7 @@ func TestTheFenceOfATenantGatesItsRequests(t *testing.T) {
 		t.Fatalf("PURGE TENANT in the transaction of FENCE TENANT left the fences %v, want the fence", fences)
 	}
 	rows := &queryRows{}
-	if _, err := f.l.FencedQueryPage(t.Context(), f.tn, ta, "SELECT k FROM r", nil, 0, "", rows); err != nil || len(rows.Rows) != 0 {
+	if _, err := f.l.FencedQueryPage(t.Context(), f.tn, ta, "SELECT k FROM r", nil, 0, "", rows, internalcap.MintLoopbackQuery()); err != nil || len(rows.Rows) != 0 {
 		t.Fatalf("the rows of the tenant after PURGE TENANT: %v, %v, want none", rows.Rows, err)
 	}
 	f.ok("UNFENCE TENANT FORCE alone without a token", none, step("UNFENCE TENANT FORCE"))
@@ -289,7 +290,7 @@ func TestAnInteractiveTransactionWithATokenReadsOnlyTheRecordOfItsToken(t *testi
 	begin := func(name string, token fencetoken.Digest, hash byte) (Begin, *replayed) {
 		k, r := interactiveKey(name, "first")
 		k.Hash = [sha256.Size]byte{hash}
-		return Begin{Tenant: f.tn, Key: k, Fence: token}, r
+		return Begin{Tenant: f.tn, Key: k, Fence: token, Cap: internalcap.MintLoopbackDataTx()}, r
 	}
 	b, _ := begin("k1", none, 1)
 	if err := f.l.Transaction(t.Context(), b, func(it *Interactive) (End, error) {
@@ -365,7 +366,7 @@ func TestTheFenceOfTheLastEntryFailsWithoutTheLeadership(t *testing.T) {
 	ta := testFenceToken(t, 1)
 	adj := f.l.adj.(*testAdjudicator)
 	lost := dberr.New(reasons.LeaderUnavailable, "the test node does not lead the shard")
-	err := f.l.Transaction(t.Context(), Begin{Tenant: f.tn}, func(it *Interactive) (End, error) {
+	err := f.l.Transaction(t.Context(), Begin{Tenant: f.tn, Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 		if _, err := it.Execute(step("INSERT INTO r (k) VALUES (1)")); err != nil {
 			return Rollback, err
 		}
@@ -374,9 +375,9 @@ func TestTheFenceOfTheLastEntryFailsWithoutTheLeadership(t *testing.T) {
 		return Rollback, err
 	})
 	wantReason(t, "a statement without the leadership", err, reasons.LeaderUnavailable)
-	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn}, func(*Interactive) (End, error) { return Commit, nil })
+	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn, Cap: internalcap.MintLoopbackDataTx()}, func(*Interactive) (End, error) { return Commit, nil })
 	wantReason(t, "a commit without the leadership", err, reasons.LeaderUnavailable)
-	wantReason(t, "RESUME JOB without the leadership", f.l.ControlJob(f.tn, ta, "RESUME JOB 'j'", nil), reasons.LeaderUnavailable)
+	wantReason(t, "RESUME JOB without the leadership", f.l.ControlJob(f.tn, ta, "RESUME JOB 'j'", nil, internalcap.MintLoopbackJob()), reasons.LeaderUnavailable)
 }
 
 // An interactive transaction checks the fence of the last entry at each
@@ -386,7 +387,7 @@ func TestAFenceEndsTheInteractiveTransactionsOfTheTenant(t *testing.T) {
 	f := newFenceTest(t)
 	ta := testFenceToken(t, 1)
 	var fenceID []string
-	err := f.l.Transaction(t.Context(), Begin{Tenant: f.tn}, func(it *Interactive) (End, error) {
+	err := f.l.Transaction(t.Context(), Begin{Tenant: f.tn, Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 		if _, err := it.Execute(step("INSERT INTO r (k) VALUES (1)")); err != nil {
 			return Rollback, err
 		}
@@ -398,7 +399,7 @@ func TestAFenceEndsTheInteractiveTransactionsOfTheTenant(t *testing.T) {
 	f.wantFenced("a statement after the fence", err, fenceID[0])
 
 	f.ok("UNFENCE TENANT", ta, step("UNFENCE TENANT"))
-	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn}, func(it *Interactive) (End, error) {
+	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn, Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 		if _, err := it.Execute(step("INSERT INTO r (k) VALUES (2)")); err != nil {
 			return Rollback, err
 		}
@@ -408,13 +409,13 @@ func TestAFenceEndsTheInteractiveTransactionsOfTheTenant(t *testing.T) {
 	})
 	f.wantFenced("the commit after the fence", err, fenceID[0])
 
-	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn, Fence: testFenceToken(t, 2)}, func(it *Interactive) (End, error) {
+	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn, Fence: testFenceToken(t, 2), Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 		_, err := it.Execute(step("INSERT INTO r (k) VALUES (3)"))
 		return Rollback, err
 	})
 	f.wantFenced("a first statement that does not take the fence over", err, fenceID[0])
 
-	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn}, func(it *Interactive) (End, error) {
+	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn, Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 		if _, err := it.Execute(step("UNFENCE TENANT FORCE")); err != nil {
 			return Rollback, err
 		}
@@ -422,7 +423,7 @@ func TestAFenceEndsTheInteractiveTransactionsOfTheTenant(t *testing.T) {
 		return Rollback, err
 	})
 	wantReason(t, "a statement after UNFENCE TENANT FORCE", err, reasons.InvalidRequest)
-	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn}, func(it *Interactive) (End, error) {
+	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn, Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 		_, err := it.Execute(step("UNFENCE TENANT FORCE"))
 		return Commit, err
 	})
@@ -445,10 +446,10 @@ func TestABatchFailsWhenTheFenceMovesBeforeItsCommit(t *testing.T) {
 		}
 		return nil
 	}
-	_, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("SELECT k FROM r"), step("INSERT INTO r (k) VALUES (1)")}, Fit: fit})
+	_, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("SELECT k FROM r"), step("INSERT INTO r (k) VALUES (1)")}, Fit: fit, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	f.wantFenced("a batch fenced before its commit", err, f.fences()[0])
 	rows := &queryRows{}
-	if _, err := f.l.FencedQueryPage(t.Context(), f.tn, ta, "SELECT k FROM r", nil, 0, "", rows); err != nil || len(rows.Rows) != 0 {
+	if _, err := f.l.FencedQueryPage(t.Context(), f.tn, ta, "SELECT k FROM r", nil, 0, "", rows, internalcap.MintLoopbackQuery()); err != nil || len(rows.Rows) != 0 {
 		t.Fatalf("the rows after the batch that failed: %v, %v, want none", rows.Rows, err)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -48,7 +49,7 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 		{"a syntax error", tn, "START JOB DELETE FROM t WHERE", nil, reasons.SqlSyntax},
 		{"IN BACKGROUND", tn, "DELETE FROM t IN BACKGROUND", nil, reasons.SqlSyntax},
 	} {
-		wantReason(t, "StartJob of "+c.name, l.StartJob(t.Context(), c.tn, fencetoken.Digest{}, c.sql, c.params), c.want)
+		wantReason(t, "StartJob of "+c.name, l.StartJob(t.Context(), c.tn, fencetoken.Digest{}, c.sql, c.params, internalcap.MintLoopbackJob()), c.want)
 	}
 	for _, c := range []struct {
 		name   string
@@ -64,7 +65,7 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 		{"a statement of operational control", tenant.Key{}, "PAUSE CONSUMER c", nil, reasons.InvalidRequest},
 		{"START JOB", tenant.Key{}, "START JOB DELETE FROM t", nil, reasons.InvalidRequest},
 	} {
-		wantReason(t, "ControlJob of "+c.name, l.ControlJob(c.tn, fencetoken.Digest{}, c.sql, c.params), c.want)
+		wantReason(t, "ControlJob of "+c.name, l.ControlJob(c.tn, fencetoken.Digest{}, c.sql, c.params, internalcap.MintLoopbackJob()), c.want)
 	}
 	for _, c := range []struct {
 		name   string
@@ -82,7 +83,7 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 		{"a statement of job control", "PAUSE JOB 'j'", nil, reasons.InvalidRequest},
 		{"DDL", "DROP TABLE t", nil, reasons.InvalidRequest},
 	} {
-		_, err := l.Control(t.Context(), c.sql, c.params)
+		_, err := l.Control(t.Context(), c.sql, c.params, internalcap.MintLoopbackControl())
 		wantReason(t, "Control of "+c.name, err, c.want)
 	}
 }
@@ -117,7 +118,7 @@ func TestExplainStartJobChecksTheTenantAndTheParametersFirst(t *testing.T) {
 		wantReason(t, "Query of "+c.name, l.Query(t.Context(), c.tn, c.sql, c.params, discardRows{}), c.want)
 		_, err := l.ExecuteTx(t.Context(), c.tn, []Step{{SQL: c.sql, Params: c.params}}, nil, nil)
 		wantReason(t, "ExecuteTx of "+c.name, err, c.want)
-		err = l.Transaction(t.Context(), Begin{Tenant: c.tn}, func(it *Interactive) (End, error) {
+		err = l.Transaction(t.Context(), Begin{Tenant: c.tn, Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 			_, err := it.Execute(Step{SQL: c.sql, Params: c.params})
 			return Rollback, err
 		})
@@ -151,7 +152,7 @@ func TestStartJobGoesToOneShardByItsFirstKeywordsAndTenant(t *testing.T) {
 		{"no tenant", tenant.Key{}, "START JOB DELETE FROM g", []ids.ShardID{shardmap.GlobalID}},
 	} {
 		e.router.catchUpCalls = nil
-		wantReason(t, "StartJob of "+c.name, e.query.StartJob(t.Context(), c.tn, fencetoken.Digest{}, c.sql, nil), reasons.Unimplemented)
+		wantReason(t, "StartJob of "+c.name, e.query.StartJob(t.Context(), c.tn, fencetoken.Digest{}, c.sql, nil, internalcap.MintLoopbackJob()), reasons.Unimplemented)
 		var got []ids.ShardID
 		for _, call := range e.router.catchUpCalls {
 			got = append(got, call.shardIDs...)

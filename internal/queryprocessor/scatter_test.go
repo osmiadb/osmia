@@ -29,6 +29,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
@@ -1019,7 +1020,9 @@ func TestCatalogCatchUpHookAndExecuteCatalogTxMeta(t *testing.T) {
 	// Non-DDL ExecuteTx returns DDL=false.
 	_, dmlMeta, err := e.router.global.proc.ExecuteBatch(t.Context(), Batch{Steps: []Step{
 		step("SELECT 1"),
-	}})
+	},
+		Auth: DataBatch(internalcap.MintLoopbackDataTx()),
+	})
 	if err != nil || dmlMeta.DDL {
 		t.Fatalf("non-DDL ExecuteCatalogTx = (%+v, %v), want DDL=false", dmlMeta, err)
 	}

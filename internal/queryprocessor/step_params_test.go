@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -163,7 +164,7 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 					step(tc.src),
 					{SQL: "SELECT CAST($x AS " + tc.castType + ")", StepParams: map[string]StepRef{"x": refCol(0, tc.col)}},
 				},
-			})
+				Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 			wantReason(t, "dry_run "+tc.name, err, reasons.InvalidRequest)
 			de, ok := errors.AsType[*dberr.Error](err)
 			if md := errMetadata(t, de, ok); md["stepIndex"] != "0" {
@@ -383,7 +384,7 @@ func TestStepParamsEmitAsyncDeferred(t *testing.T) {
 				{SQL: "SELECT CAST($x AS " + tc.castType + ")", StepParams: map[string]StepRef{"x": refCol(1, tc.col)}},
 			}
 			// dry_run = true rejects the emitting step itself at its own stepIndex (1, not 0).
-			_, _, err := l.ExecuteBatch(t.Context(), Batch{Tenant: a, DryRun: true, Steps: steps})
+			_, _, err := l.ExecuteBatch(t.Context(), Batch{Tenant: a, DryRun: true, Steps: steps, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 			wantReason(t, "dry_run EMIT ASYNC "+tc.name, err, reasons.InvalidRequest)
 			de, ok := errors.AsType[*dberr.Error](err)
 			if md := errMetadata(t, de, ok); md["stepIndex"] != "1" {

@@ -142,6 +142,9 @@ func readStreamTenants(c *Context, yield func(row systemviews.StreamTenantsRow[t
 		only = c.Tenant
 	}
 	return eachStream(c, func(schema, name string, s *catalog.Stream) error {
+		if !c.all() && (!s.Schema.HasTenant() || s.Schema.TenantTypeID() != only.TypeID()) {
+			return nil
+		}
 		return access.ReadTenantStreamStats(access.Look(c.Look), c.Acct, s.ID, only, func(st access.TenantStreamStats) error {
 			kt, ok := st.Tenant.Get()
 			if !ok {

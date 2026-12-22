@@ -41,6 +41,7 @@ var nodeComponents = map[string]Component{
 		MayTestUse: []string{
 			"format/keyspace/consumerkey",
 			"format/keyspace/streamkey",
+			"queryprocessor/auth/internalcap",
 			"queryprocessor/sql/bind",
 			"queryprocessor/sql/exec",
 			"queryprocessor/sql/syntax",

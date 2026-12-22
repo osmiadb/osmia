@@ -15,6 +15,8 @@ func ServerStarted(version, address dberr.Msg, settings []slog.Attr) Record { re
 
 func DiskSpaceLow(diskFreeBytes, diskWriteStopBytes uint64) Record { return Record{} }
 
-func Audit(statement dberr.Msg, roleNames []dberr.Msg, tokenName *dberr.Msg) Record { return Record{} }
+func Audit(statement dberr.Msg, roleNames []dberr.Msg, tokenName, tokenIssuerName, subject *dberr.Msg, traceID dberr.Msg, tenantType, tenant, shardID *dberr.Msg, count *uint64) Record {
+	return Record{}
+}
 
 func Name(e string) string { return e }

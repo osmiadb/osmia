@@ -17,6 +17,8 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
@@ -82,7 +84,7 @@ type TxMeta struct {
 // it holds another one, and returns no result either way. Otherwise the
 // commit of the run writes the record, with the response of key.Response.
 func (p *Processor) ExecuteTx(ctx context.Context, tn tenant.Key, steps []Step, fit func([]exec.Result) error, key *Idempotency) ([]exec.Result, error) {
-	results, _, err := p.ExecuteBatch(ctx, Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key})
+	results, _, err := p.ExecuteBatch(ctx, Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	return results, err
 }
 
@@ -91,8 +93,26 @@ func (p *Processor) ExecuteTx(ctx context.Context, tn tenant.Key, steps []Step, 
 // ExecuteTx runs the steps of a batch, and returns TxMeta alongside the
 // results of the steps.
 func (p *Processor) ExecuteCatalogTx(ctx context.Context, steps []Step, fit func([]exec.Result) error, key *Idempotency) ([]exec.Result, TxMeta, error) {
-	return p.ExecuteBatch(ctx, Batch{Steps: steps, Fit: fit, Key: key, Catalog: true})
+	return p.ExecuteBatch(ctx, Batch{Steps: steps, Fit: fit, Key: key, Auth: CatalogBatch(internalcap.MintLoopbackCatalogTx())})
 }
+
+// BatchAuth authorizes a Batch as either a data transaction or a catalog
+// transaction on the Meta Shard. A nil BatchAuth fails closed with INTERNAL.
+type BatchAuth interface {
+	checkBatchAuth() (catalog bool, err error)
+}
+
+type dataBatchAuth struct{ cap auth.DataTxCap }
+type catalogBatchAuth struct{ cap auth.CatalogTxCap }
+
+func (a dataBatchAuth) checkBatchAuth() (bool, error)    { return false, a.cap.Check() }
+func (a catalogBatchAuth) checkBatchAuth() (bool, error) { return true, a.cap.Check() }
+
+// DataBatch authorizes a data batch transaction with c.
+func DataBatch(c auth.DataTxCap) BatchAuth { return dataBatchAuth{cap: c} }
+
+// CatalogBatch authorizes a catalog batch transaction on the Meta Shard with c.
+func CatalogBatch(c auth.CatalogTxCap) BatchAuth { return catalogBatchAuth{cap: c} }
 
 // Batch is a batch transaction: its statements, which run in their order.
 // A batch with ReadOnly or DryRun has no Key: the server refuses a key on it,
@@ -108,11 +128,6 @@ type Batch struct {
 	Fit func([]exec.Result) error
 	// Key is the idempotency key of the batch, or nil.
 	Key *Idempotency
-	// Catalog is true for a transaction of the catalog, which
-	// ExecuteCatalogTx sends: its statements are DDL and statements of
-	// authentication, and it runs on the Meta Shard. Otherwise the batch is
-	// a transaction of the data, which ExecuteTx sends.
-	Catalog bool
 	// ReadOnly is true for a batch that only reads one snapshot: each of
 	// its statements is SELECT or EXPLAIN of a SELECT. It records no read,
 	// so it never conflicts, and it sends nothing to the Journal.
@@ -125,14 +140,24 @@ type Batch struct {
 	// Digest when it has none. A batch of a tenant passes the fence of the
 	// tenant with it.
 	Fence fencetoken.Digest
+	// Auth selects whether the batch runs as a data or catalog transaction
+	// and carries the matching capability.
+	Auth BatchAuth
 }
 
 // ExecuteBatch runs the batch b as one transaction, as ExecuteTx runs its
 // statements, and returns its results.
 func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, TxMeta, error) {
+	if b.Auth == nil {
+		return nil, TxMeta{}, dberr.Internal(errors.New("batch authorization is missing"))
+	}
+	hasDDL, err := b.Auth.checkBatchAuth()
+	if err != nil {
+		return nil, TxMeta{}, err
+	}
 	tn, steps, fit, key := b.Tenant, b.Steps, b.Fit, b.Key
 	rpc := statements.RpcExecuteTx
-	if b.Catalog {
+	if hasDDL {
 		rpc = statements.RpcExecuteCatalogTx
 	}
 	parsed := make([]*syntax.Parsed, len(steps))
@@ -156,7 +181,6 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	if err := checkFencePlace(parsed, b.Fence); err != nil {
 		return nil, TxMeta{}, err
 	}
-	hasDDL := b.Catalog
 	var target Shard
 	targetShard := shardmap.GlobalID
 	if hasDDL {

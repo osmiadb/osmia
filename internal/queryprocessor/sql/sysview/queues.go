@@ -159,6 +159,9 @@ func readQueueTenants(c *Context, yield func(row systemviews.QueueTenantsRow[typ
 		only = c.Tenant
 	}
 	return eachQueue(c, func(schema, name string, q *catalog.Queue) error {
+		if !c.all() && (!q.Schema.HasTenant() || q.Schema.TenantTypeID() != only.TypeID()) {
+			return nil
+		}
 		return access.ReadQueueTenants(access.Look(c.Look), c.Acct, q.ID, only, func(qt access.QueueTenant) error {
 			kt, ok := qt.Events.Tenant.Get()
 			if !ok {

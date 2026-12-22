@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	internalv1 "github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -427,7 +428,7 @@ func TestATruncateOfADroppedStreamOrQueueFailsWithObjectNotFound(t *testing.T) {
 		create, drop := "CREATE "+kind+" x", "DROP "+kind+" x"
 		steps := []Step{step("TRUNCATE " + kind + " x")}
 		batch(t, l, step(create))
-		err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
+		err := l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 			if _, err := it.Execute(steps[0]); err != nil {
 				return Rollback, err
 			}
@@ -578,7 +579,7 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 		"CREATE SCHEMA ns",
 		"GRANT SELECT ON shared TO r",
 	} {
-		err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
+		err := l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 			if _, err := it.Execute(step("INSERT INTO shared (id, name) VALUES (2, 's2')")); err != nil {
 				return Rollback, err
 			}

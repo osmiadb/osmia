@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -86,7 +87,7 @@ func TestTheEndOfTheContextAbortsAWaitingInteractiveTransactionAtOnce(t *testing
 		batch(t, l, step(createT))
 		ctx, cancel := context.WithCancel(t.Context())
 		w := newWaiting(1, Commit)
-		go func() { w.done <- l.Transaction(ctx, Begin{}, w.run) }()
+		go func() { w.done <- l.Transaction(ctx, Begin{Cap: internalcap.MintLoopbackDataTx()}, w.run) }()
 		<-w.waiting
 		cancel()
 		synctest.Wait()
@@ -117,7 +118,7 @@ func TestACommitPastTheLimitAbortsAWaitingInteractiveTransaction(t *testing.T) {
 		}
 		batch(t, l, step(createT))
 		w := newWaiting(1, Commit)
-		go func() { w.done <- l.Transaction(t.Context(), Begin{}, w.run) }()
+		go func() { w.done <- l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, w.run) }()
 		<-w.waiting
 		c.set(t0.Add(snapshots.HoldMax + time.Nanosecond))
 		batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (2, 'b', NULL)"))
@@ -141,7 +142,7 @@ func TestDrainWaitsForAnInteractiveTransactionInProgress(t *testing.T) {
 		l := newEnv(t, true).start(t, &fixedClock{t0})
 		batch(t, l, step(createT))
 		w := newWaiting(1, Commit)
-		go func() { w.done <- l.Transaction(t.Context(), Begin{}, w.run) }()
+		go func() { w.done <- l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, w.run) }()
 		<-w.waiting
 		drained := make(chan error, 1)
 		go func() { drained <- l.Drain(t.Context()) }()
@@ -149,7 +150,7 @@ func TestDrainWaitsForAnInteractiveTransactionInProgress(t *testing.T) {
 		if len(drained) != 0 {
 			t.Fatal("Drain returned while an interactive transaction is in progress")
 		}
-		err := l.Transaction(t.Context(), Begin{Tenant: tenant.Key{}}, func(*Interactive) (End, error) {
+		err := l.Transaction(t.Context(), Begin{Tenant: tenant.Key{}, Cap: internalcap.MintLoopbackDataTx()}, func(*Interactive) (End, error) {
 			t.Error("Transaction called its function after Drain began")
 			return Rollback, nil
 		})
@@ -199,7 +200,7 @@ func TestAnAbortedCommitFailsAnInteractiveTransactionWithTxConflict(t *testing.T
 			batch(t, l, step(createT))
 			adj := &abortingAdjudicator{Adjudicator: l.adj, reason: c.reason, last: func() logentry.LSN { return mustReadLSN(t, l.journal) }}
 			l.adj = adj
-			err := l.Transaction(t.Context(), Begin{}, func(tx *Interactive) (End, error) {
+			err := l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
 				_, err := tx.Execute(step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)"))
 				return Commit, err
 			})

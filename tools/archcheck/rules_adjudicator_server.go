@@ -51,6 +51,7 @@ var adjudicatorServerComponents = map[string]Component{
 		MayUse: []string{
 			"delivery",
 			"queryprocessor",
+			"queryprocessor/auth/internalcap",
 			"queryprocessor/types",
 			"process/config",
 			"process/halt",

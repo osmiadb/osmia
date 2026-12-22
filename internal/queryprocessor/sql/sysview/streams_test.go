@@ -138,6 +138,14 @@ func TestSystemStreamStatsSumsTheShards(t *testing.T) {
 func TestSystemStreamTenantsCountsTheScheduledEvents(t *testing.T) {
 	s := newState()
 	def := catalog.NewStream(10)
+	def.Schema = catalog.EventSchema{
+		ColumnSchema: catalog.ColumnSchema{
+			Columns:      []catalog.Column{{ID: 1, Name: "tn", Type: typestest.Tenant(types.Of(types.String))}},
+			MaxColumnID:  1,
+			TenantColumn: 1,
+			TenantType:   typestest.TenantTypeID,
+		},
+	}
 	s.object(t, catalog.NoNamespace, catalog.PublicName, &catalog.Namespace{ID: catalog.PublicID})
 	s.object(t, catalog.PublicID, "jobs", def)
 	s.tenantType(t)

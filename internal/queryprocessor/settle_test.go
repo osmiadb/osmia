@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -201,6 +202,7 @@ func TestATransactionNamesAReceiptOnce(t *testing.T) {
 		{"an ACK and a TERM", Batch{Steps: []Step{step("ACK ON w $p1", types.StringValue(r)), step("TERM ON w $p1 REASON 'x'", types.StringValue(r))}}, map[string]string{"stepIndex": "1"}},
 		{"two CANCELs", Batch{Steps: []Step{step("CANCEL ON s RECEIPT $p1", types.StringValue(scheduled)), step("ACK ON w $p1", types.StringValue(r)), step("CANCEL ON s RECEIPT $p1", types.StringValue(scheduled))}}, map[string]string{"stepIndex": "2"}},
 	} {
+		c.b.Auth = DataBatch(internalcap.MintLoopbackDataTx())
 		_, _, err := l.ExecuteBatch(t.Context(), c.b)
 		wantFailure(t, c.name, err, reasons.InvalidRequest, c.meta)
 	}

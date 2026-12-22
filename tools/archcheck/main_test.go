@@ -2,6 +2,10 @@ package main
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -1426,5 +1430,97 @@ func TestLiveRepositoryHasNoBannedDirectives(t *testing.T) {
 	}
 	for _, f := range got {
 		t.Error(f)
+	}
+}
+
+func TestAuthPackageBoundariesAndInternalCapCallers(t *testing.T) {
+	// queryprocessor/auth and queryprocessor/auth/internalcap are forbidden to
+	// harness packages, while passive queryprocessor/authz remains allowed.
+	if !slices.Contains(forbiddenLiveServer, "queryprocessor/auth") {
+		t.Fatal("forbiddenLiveServer must contain queryprocessor/auth")
+	}
+	if slices.Contains(forbiddenLiveServer, "queryprocessor/authz") {
+		t.Fatal("forbiddenLiveServer must not contain queryprocessor/authz")
+	}
+	authRules := Rules{
+		Components: map[string]Component{
+			"queryprocessor/auth":             {},
+			"queryprocessor/auth/internalcap": {},
+			"queryprocessor/authz":            {},
+		},
+	}
+	allowCheck := []harnessAllowlist{
+		{name: "check", allowed: func(c string) bool {
+			return c == "queryprocessor/auth" || c == "queryprocessor/auth/internalcap" || c == "queryprocessor/authz"
+		}},
+	}
+	want := []string{
+		`check-allowed component "queryprocessor/auth" reaches forbidden component "queryprocessor/auth"`,
+		`check-allowed component "queryprocessor/auth/internalcap" reaches forbidden component "queryprocessor/auth/internalcap"`,
+	}
+	if got := harnessIsolationViolations(authRules, allowCheck, forbiddenLiveServer); !slices.Equal(got, want) {
+		t.Errorf("auth harness isolation violations =\n%q\nwant\n%q", got, want)
+	}
+
+	// Only node, queryprocessor, and server may list queryprocessor/auth/internalcap
+	// in MayUse, and only node, queryprocessor, server, and delivery may list it
+	// in MayTestUse.
+	allowedProd := []string{"node", "queryprocessor", "server"}
+	allowedTest := []string{"delivery", "node", "queryprocessor", "server"}
+	for name, comp := range defaultRules.Components {
+		if slices.Contains(comp.MayUse, "queryprocessor/auth/internalcap") && !slices.Contains(allowedProd, name) {
+			t.Errorf("component %q may use queryprocessor/auth/internalcap; allowed: %v", name, allowedProd)
+		}
+		if slices.Contains(comp.MayTestUse, "queryprocessor/auth/internalcap") && !slices.Contains(allowedTest, name) {
+			t.Errorf("component %q may test-use queryprocessor/auth/internalcap; allowed: %v", name, allowedTest)
+		}
+	}
+
+	// Only authz, auth, and auth/internalcap may reference NewPrincipal in non-test code.
+	allowedNewPrincipalDirs := map[string]bool{
+		"internal/queryprocessor/authz":            true,
+		"internal/queryprocessor/auth":             true,
+		"internal/queryprocessor/auth/internalcap": true,
+	}
+	const repoRoot = "../.."
+	fset := token.NewFileSet()
+	for _, scanRoot := range []string{"cmd", "internal", "test", "tools"} {
+		err := filepath.WalkDir(filepath.Join(repoRoot, scanRoot), func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				if d.Name() == "testdata" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return nil
+			}
+			rel, err := filepath.Rel(repoRoot, path)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			if allowedNewPrincipalDirs[filepath.ToSlash(filepath.Dir(rel))] {
+				return nil
+			}
+			file, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				return err
+			}
+			ast.Inspect(file, func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok && id.Name == "NewPrincipal" {
+					pos := fset.Position(id.Pos())
+					t.Errorf("%s:%d references NewPrincipal outside authz/auth/internalcap", rel, pos.Line)
+				}
+				return true
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("scan %s: %v", scanRoot, err)
+		}
 	}
 }

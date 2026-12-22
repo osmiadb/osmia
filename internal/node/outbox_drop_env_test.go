@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -52,7 +53,7 @@ func (e *outboxDropEnv) emit(t *testing.T, from string, sql ...string) {
 // control runs sql with Control, and fails the test on an error.
 func (e *outboxDropEnv) control(t *testing.T, sql string) queryprocessor.ControlResult {
 	t.Helper()
-	res, err := e.lead.Control(t.Context(), sql, nil)
+	res, err := e.lead.Control(t.Context(), sql, nil, internalcap.MintLoopbackControl())
 	if err != nil {
 		t.Fatalf("Control %q: %v", sql, err)
 	}

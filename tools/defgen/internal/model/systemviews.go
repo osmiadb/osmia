@@ -11,20 +11,17 @@ import (
 )
 
 const (
-	tenantAccess = "tenant"
-	tenantColumn = "tenant"
-	arrayType    = "Array"
+	arrayType = "Array"
 )
 
 var (
 	notElements      = []string{arrayType, "JSON"}
-	systemViewIdents = []string{"Access", "View", "Column", "Lookup", "All", "Reader", "Handlers", "NewReaders", "Readers"}
+	systemViewIdents = []string{"View", "Column", "Lookup", "All", "Reader", "Handlers", "NewReaders", "Readers"}
 )
 
 // SystemViewList is the validated list of system views and fixed statement rows.
 type SystemViewList struct {
 	path       string
-	accesses   []*ViewAccess
 	views      []*ViewDef
 	statements []*RowsDef
 }
@@ -32,37 +29,16 @@ type SystemViewList struct {
 // Path returns the slash-separated path of defs/systemviews.txtpb.
 func (l SystemViewList) Path() string { return l.path }
 
-// Accesses returns a copy of the view access rules.
-func (l SystemViewList) Accesses() []*ViewAccess { return slices.Clone(l.accesses) }
-
 // Views returns a copy of the system view definitions.
 func (l SystemViewList) Views() []*ViewDef { return slices.Clone(l.views) }
 
 // Statements returns a copy of the statement row definitions.
 func (l SystemViewList) Statements() []*RowsDef { return slices.Clone(l.statements) }
 
-// ViewAccess is one validated access rule for system views.
-type ViewAccess struct {
-	name        string
-	title       string
-	description string
-	ident       string
-}
-
-// Title returns the display title.
-func (a *ViewAccess) Title() string { return a.title }
-
-// Description returns who may read views under this rule.
-func (a *ViewAccess) Description() string { return a.description }
-
-// Ident returns the generated Go constant identifier.
-func (a *ViewAccess) Ident() string { return a.ident }
-
 // ViewDef is one validated system view.
 type ViewDef struct {
 	name    string
 	ident   string
-	access  *ViewAccess
 	columns []*ColumnDef
 }
 
@@ -71,9 +47,6 @@ func (v *ViewDef) Name() string { return v.name }
 
 // Ident returns the generated Go identifier of the view.
 func (v *ViewDef) Ident() string { return v.ident }
-
-// Access returns the view's access rule.
-func (v *ViewDef) Access() *ViewAccess { return v.access }
 
 // Columns returns a copy of the view's columns.
 func (v *ViewDef) Columns() []*ColumnDef { return slices.Clone(v.columns) }
@@ -135,7 +108,7 @@ func (c *ColumnDef) TypeName() string {
 }
 
 type systemViewSchema struct {
-	list, access, view, rows, column []protoreflect.FieldDescriptor
+	list, view, rows, column []protoreflect.FieldDescriptor
 }
 
 func readSystemViews(root fs.FS, p string, files *protoregistry.Files, types *SQLTypeList, stmts *StatementList) (*SystemViewList, SourceDoc, error) {
@@ -155,37 +128,28 @@ func systemViewShape(md protoreflect.MessageDescriptor) (systemViewSchema, error
 	var s systemViewSchema
 	var err error
 	if s.list, err = checkFields(md,
-		fieldSpec{"repeated ViewAccess accesses", "accesses", protoreflect.MessageKind, true},
 		fieldSpec{"repeated SystemView views", "views", protoreflect.MessageKind, true},
 		fieldSpec{"repeated StatementRows statements", "statements", protoreflect.MessageKind, true},
 		retiredSpec,
 	); err != nil {
 		return s, err
 	}
-	if s.access, err = checkFields(s.list[0].Message(),
-		fieldSpec{"string name", "name", protoreflect.StringKind, false},
-		fieldSpec{"string title", "title", protoreflect.StringKind, false},
-		fieldSpec{"string description", "description", protoreflect.StringKind, false},
-	); err != nil {
-		return s, err
-	}
-	if s.view, err = checkFields(s.list[1].Message(),
-		fieldSpec{"string name", "name", protoreflect.StringKind, false},
-		fieldSpec{"string access", "access", protoreflect.StringKind, false},
-		fieldSpec{"repeated Column columns", "columns", protoreflect.MessageKind, true},
-	); err != nil {
-		return s, err
-	}
-	if s.rows, err = checkFields(s.list[2].Message(),
+	if s.view, err = checkFields(s.list[0].Message(),
 		fieldSpec{"string name", "name", protoreflect.StringKind, false},
 		fieldSpec{"repeated Column columns", "columns", protoreflect.MessageKind, true},
 	); err != nil {
 		return s, err
 	}
-	if s.view[2].Message() != s.rows[1].Message() {
-		return s, fmt.Errorf("the columns of %s and of %s must be one message", s.view[2].FullName(), s.rows[1].FullName())
+	if s.rows, err = checkFields(s.list[1].Message(),
+		fieldSpec{"string name", "name", protoreflect.StringKind, false},
+		fieldSpec{"repeated Column columns", "columns", protoreflect.MessageKind, true},
+	); err != nil {
+		return s, err
 	}
-	s.column, err = checkFields(s.view[2].Message(),
+	if s.view[1].Message() != s.rows[1].Message() {
+		return s, fmt.Errorf("the columns of %s and of %s must be one message", s.view[1].FullName(), s.rows[1].FullName())
+	}
+	s.column, err = checkFields(s.view[1].Message(),
 		fieldSpec{"string name", "name", protoreflect.StringKind, false},
 		fieldSpec{"string type", "type", protoreflect.StringKind, false},
 		fieldSpec{"string element", "element", protoreflect.StringKind, false},
@@ -205,18 +169,10 @@ func (l *SystemViewList) read(data []byte, md protoreflect.MessageDescriptor, ty
 		return nil, err
 	}
 	retired := map[string]bool{}
-	for _, name := range stringValues(msg.Get(s.list[3]).List()) {
+	for _, name := range stringValues(msg.Get(s.list[2]).List()) {
 		retired[name] = true
 	}
-	accesses := msg.Get(s.list[0]).List()
-	for i := range accesses.Len() {
-		a, err := l.readAccess(accesses.Get(i).Message(), s.access)
-		if err != nil {
-			return nil, fmt.Errorf("access %d: %w", i+1, err)
-		}
-		l.accesses = append(l.accesses, a)
-	}
-	views := msg.Get(s.list[1]).List()
+	views := msg.Get(s.list[0]).List()
 	for i := range views.Len() {
 		v, err := l.readView(views.Get(i).Message(), s, types, retired)
 		if err != nil {
@@ -224,7 +180,7 @@ func (l *SystemViewList) read(data []byte, md protoreflect.MessageDescriptor, ty
 		}
 		l.views = append(l.views, v)
 	}
-	statements := msg.Get(s.list[2]).List()
+	statements := msg.Get(s.list[1]).List()
 	for i := range statements.Len() {
 		r, err := l.readRows(statements.Get(i).Message(), s, types, stmts)
 		if err != nil {
@@ -232,31 +188,10 @@ func (l *SystemViewList) read(data []byte, md protoreflect.MessageDescriptor, ty
 		}
 		l.statements = append(l.statements, r)
 	}
-	for _, a := range l.accesses {
-		if !slices.ContainsFunc(l.views, func(v *ViewDef) bool { return v.access == a }) {
-			return nil, fmt.Errorf("the access %s has no view; give it a view, or remove it", a.name)
-		}
-	}
 	if err := l.checkIdents(); err != nil {
 		return nil, err
 	}
 	return msg, nil
-}
-
-func (l *SystemViewList) readAccess(m protoreflect.Message, f []protoreflect.FieldDescriptor) (*ViewAccess, error) {
-	a := &ViewAccess{name: m.Get(f[0]).String(), title: m.Get(f[1]).String(), description: m.Get(f[2]).String()}
-	switch {
-	case !functionNameRE.MatchString(a.name):
-		return nil, fmt.Errorf("the name %q must be lower case letters and digits, with one \"_\" between the words", a.name)
-	case slices.ContainsFunc(l.accesses, func(o *ViewAccess) bool { return o.name == a.name }):
-		return nil, fmt.Errorf("the name %q is not unique", a.name)
-	case a.title == "":
-		return nil, fmt.Errorf("%s has no title; give the name of the rule in the table", a.name)
-	case a.description == "":
-		return nil, fmt.Errorf("%s has no description; say who can read a view of the rule, and which rows they see", a.name)
-	}
-	a.ident = "Access" + GoName(a.name)
-	return a, checkTexts(a.name, a.title, a.description)
 }
 
 func (l *SystemViewList) readView(m protoreflect.Message, s systemViewSchema, types *SQLTypeList, retired map[string]bool) (*ViewDef, error) {
@@ -268,13 +203,7 @@ func (l *SystemViewList) readView(m protoreflect.Message, s systemViewSchema, ty
 		return nil, fmt.Errorf("the name %q is not unique", v.name)
 	}
 	v.ident = GoName(v.name)
-	access := m.Get(s.view[1]).String()
-	i := slices.IndexFunc(l.accesses, func(a *ViewAccess) bool { return a.name == access })
-	if i < 0 {
-		return nil, fmt.Errorf("system.%s has the access %q, which is not an access of the list", v.name, access)
-	}
-	v.access = l.accesses[i]
-	cols, err := readColumns(m.Get(s.view[2]).List(), s.column, types)
+	cols, err := readColumns(m.Get(s.view[1]).List(), s.column, types)
 	if err != nil {
 		return nil, fmt.Errorf("system.%s: %w", v.name, err)
 	}
@@ -283,9 +212,6 @@ func (l *SystemViewList) readView(m protoreflect.Message, s systemViewSchema, ty
 		if name := v.name + "." + c.name; retired[name] {
 			return nil, fmt.Errorf("system.%s: the column %s is retired; give the column another name, because an old query would read it with the meaning of the column that had the name before", v.name, c.name)
 		}
-	}
-	if v.access.name == tenantAccess && !slices.ContainsFunc(cols, func(c *ColumnDef) bool { return c.name == tenantColumn }) {
-		return nil, fmt.Errorf("system.%s has the access %s, but no column %s; a view of that access is read by the rules of a table that declares TENANT KEY (%s)", v.name, tenantAccess, tenantColumn, tenantColumn)
 	}
 	return v, nil
 }
@@ -381,11 +307,6 @@ func (l *SystemViewList) checkIdents() error {
 		}
 		idents[id] = item
 		return nil
-	}
-	for _, a := range l.accesses {
-		if err := add(a.ident, "the access "+a.name); err != nil {
-			return err
-		}
 	}
 	for _, v := range l.views {
 		if err := add(v.ident, "the view system."+v.name); err != nil {

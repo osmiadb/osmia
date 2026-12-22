@@ -23,6 +23,8 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/txn",
 			"queryprocessor/catalog",
 			"queryprocessor/account",
+			"queryprocessor/auth",
+			"queryprocessor/auth/internalcap",
 			"queryprocessor/types",
 			"commitrequest",
 			"format/keyspace",
@@ -186,6 +188,7 @@ var queryprocessorComponents = map[string]Component{
 			"format/logentry",
 			"format/shardmap",
 			"queryprocessor/account",
+			"queryprocessor/auth",
 			"queryprocessor/catalog",
 			"queryprocessor/internal/idempotency",
 			"queryprocessor/internal/keyroute",
@@ -214,6 +217,7 @@ var queryprocessorComponents = map[string]Component{
 			"format/logentry",
 			"format/shardmap",
 			"queryprocessor/account",
+			"queryprocessor/auth",
 			"queryprocessor/catalog",
 			"queryprocessor/internal/keyroute",
 			"queryprocessor/internal/sharedrefs",
@@ -325,6 +329,28 @@ var queryprocessorComponents = map[string]Component{
 		MayTestUse: []string{
 			"storage/kv",
 			"storage/statemachine",
+		},
+	},
+	"queryprocessor/authz": {
+		MayUse: []string{
+			"queryprocessor/types",
+			"queryprocessor/types/tenant",
+		},
+	},
+	"queryprocessor/auth": {
+		MayUse: []string{
+			"queryprocessor/authz",
+			"queryprocessor/types/tenant",
+		},
+		MayTestUse: []string{
+			"queryprocessor/types",
+		},
+	},
+	"queryprocessor/auth/internalcap": {
+		MayUse: []string{
+			"queryprocessor/auth",
+			"queryprocessor/authz",
+			"queryprocessor/types/tenant",
 		},
 	},
 	"queryprocessor/account": {

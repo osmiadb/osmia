@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -43,7 +44,7 @@ func TestEmitAsyncAcrossAChangeOfItsTarget(t *testing.T) {
 	batch(t, p, step("CREATE STREAM ev (k INT64, v STRING DEFAULT 'x', d Nullable(INT64))"))
 	across := func(what, sql, change string, want reasons.Error) {
 		t.Helper()
-		err := p.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
+		err := p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 			if _, err := it.Execute(step(sql)); err != nil {
 				return Rollback, err
 			}
@@ -69,7 +70,7 @@ func TestEmitAsyncAcrossAChangeOfItsTarget(t *testing.T) {
 			}
 			return nil
 		},
-	}); err != nil {
+		Auth: DataBatch(internalcap.MintLoopbackDataTx())}); err != nil {
 		t.Fatalf("a batch across an ADD COLUMN = %v after %d runs, want a commit", err, runs)
 	}
 	got := outboxPayloads(t, e)

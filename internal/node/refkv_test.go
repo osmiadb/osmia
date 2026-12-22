@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -360,7 +361,7 @@ func TestTenantSnapshotsWaitForTheRefTicketsOfTheirTenantOnly(t *testing.T) {
 			},
 			func(tn tenant.Key) error { return execOn(t.Context(), p, tn, "SELECT id FROM items") },
 			func(tn tenant.Key) error {
-				return p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tn}, func(*queryprocessor.Interactive) (queryprocessor.End, error) {
+				return p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tn, Cap: internalcap.MintLoopbackDataTx()}, func(*queryprocessor.Interactive) (queryprocessor.End, error) {
 					return queryprocessor.Rollback, nil
 				})
 			},
@@ -468,7 +469,7 @@ func TestALazyTransactionChecksEachSharedTableAtItsFirstRead(t *testing.T) {
 		}
 	}
 
-	err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: ta}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+	err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: ta, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		if got := proc.Snapshots().Len(); got != 1 {
 			t.Fatalf("the begin opened %d snapshots on the Tenant Shard, want 1", got)
 		}
@@ -491,14 +492,14 @@ func TestALazyTransactionChecksEachSharedTableAtItsFirstRead(t *testing.T) {
 		t.Fatalf("the Tenant Shard holds %d snapshots after the transaction, want 0", got)
 	}
 
-	err = p.Transaction(t.Context(), queryprocessor.Begin{Tenant: ta}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+	err = p.Transaction(t.Context(), queryprocessor.Begin{Tenant: ta, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		mustRun(t, p, tenant.Key{}, "UPDATE plans SET lim = 30 WHERE id = 1")
 		_, err := read(it, "SELECT lim FROM plans WHERE id = 1")
 		return queryprocessor.Rollback, err
 	})
 	conflict("the first read of the first SHARED table after a write of it", err)
 
-	err = p.Transaction(t.Context(), queryprocessor.Begin{Tenant: ta}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+	err = p.Transaction(t.Context(), queryprocessor.Begin{Tenant: ta, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		_, meta, err := p.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{{SQL: "ALTER TABLE tiers ADD COLUMN rank INT64 DEFAULT 1"}}, nil, nil)
 		if err != nil {
 			t.Fatalf("ALTER TABLE: %v", err)
@@ -511,7 +512,7 @@ func TestALazyTransactionChecksEachSharedTableAtItsFirstRead(t *testing.T) {
 	})
 	conflict("the first read of a SHARED table after a change of the catalog", err)
 
-	err = p.Transaction(t.Context(), queryprocessor.Begin{Tenant: ta}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+	err = p.Transaction(t.Context(), queryprocessor.Begin{Tenant: ta, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		if got, err := read(it, "SELECT lim FROM plans WHERE id = 1"); err != nil || got != 30 {
 			return queryprocessor.Rollback, fmt.Errorf("the read of the SHARED table = %d, %w, want 30", got, err)
 		}

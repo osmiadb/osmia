@@ -65,6 +65,11 @@ func (s *ColumnSchema) HasTenant() bool {
 	return has
 }
 
+// TenantTypeID returns the tenant type ID that the keys of the rows or
+// events of s have: TenantType, the tenant type of the tenant column, or 0
+// when s has no tenant column.
+func (s *ColumnSchema) TenantTypeID() ids.TenantTypeID { return s.TenantType }
+
 // ColumnIndex returns the position of the column id in s.Columns. found is
 // false when s has no such column.
 func (s *ColumnSchema) ColumnIndex(id ColumnID) (i ColPos, found bool) {

@@ -21,11 +21,11 @@ func TestGeneratesACaseForEachStatement(t *testing.T) {
 	}
 	src := string(want["internal/gen/defs/statements/zz_generated.go"])
 	for _, line := range []string{
-		"const Count = 71\n",
+		"const Count = 72\n",
 		"\tKillSession            V\n\tBegin                  V\n",
-		"\t\t67: c.KillSession,\n\t\t68: c.Begin,\n",
-		"\tcase 67:\n\t\treturn c.KillSession\n\tcase 68:\n\t\treturn c.Begin\n",
-		"= Kind{67} // KILL SESSION\n",
+		"\t\t68: c.KillSession,\n\t\t69: c.Begin,\n",
+		"\tcase 68:\n\t\treturn c.KillSession\n\tcase 69:\n\t\treturn c.Begin\n",
+		"= Kind{68} // KILL SESSION\n",
 		"\t{name: \"KILL SESSION\", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},\n",
 		"\t{name: \"INSERT\", class: Class{2}, hasMatchedCount: true, hasChangedCount: true, hasControlCount: false},\n",
 		"\t{name: \"SELECT\", class: Class{1}, hasMatchedCount: true, hasChangedCount: false, hasControlCount: false},\n",
@@ -82,27 +82,27 @@ func TestRejectsABrokenListOfStatements(t *testing.T) {
 		{
 			name: "a statement whose name is in lower case",
 			edit: edit(statementsPath, `name: "PAUSE JOB"`, `name: "pause job"`),
-			want: `defs/statements.txtpb: statement 53: the name "pause job" must be keywords in upper case`,
+			want: `defs/statements.txtpb: statement 54: the name "pause job" must be keywords in upper case`,
 		},
 		{
 			name: "a statement whose name has two spaces",
 			edit: edit(statementsPath, `name: "PAUSE JOB"`, `name: "PAUSE  JOB"`),
-			want: `defs/statements.txtpb: statement 53: the name "PAUSE  JOB" must be keywords in upper case`,
+			want: `defs/statements.txtpb: statement 54: the name "PAUSE  JOB" must be keywords in upper case`,
 		},
 		{
 			name: "a statement whose name is not unique",
 			edit: edit(statementsPath, `name: "RESUME JOB"`, `name: "PAUSE JOB"`),
-			want: `defs/statements.txtpb: statement 54: the name "PAUSE JOB" is not unique`,
+			want: `defs/statements.txtpb: statement 55: the name "PAUSE JOB" is not unique`,
 		},
 		{
 			name: "a statement of a class that is not in the list",
 			edit: edit(statementsPath, "  name: \"PAUSE JOB\"\n  class: \"job_control\"", "  name: \"PAUSE JOB\"\n  class: \"jobs\""),
-			want: `defs/statements.txtpb: statement 53: PAUSE JOB has the class "jobs", which is not a class of the list`,
+			want: `defs/statements.txtpb: statement 54: PAUSE JOB has the class "jobs", which is not a class of the list`,
 		},
 		{
 			name: "a statement with no result",
 			edit: edit(statementsPath, "  name: \"PAUSE JOB\"\n  class: \"job_control\"\n  result {}\n", "  name: \"PAUSE JOB\"\n  class: \"job_control\"\n"),
-			want: `defs/statements.txtpb: statement 53: PAUSE JOB has no result; give what it returns, or "result {}"`,
+			want: `defs/statements.txtpb: statement 54: PAUSE JOB has no result; give what it returns, or "result {}"`,
 		},
 		{
 			name: "a matched_count with a link",
@@ -112,12 +112,12 @@ func TestRejectsABrokenListOfStatements(t *testing.T) {
 		{
 			name: "control_count on a statement that is not control",
 			edit: edit(statementsPath, "  name: \"PAUSE JOB\"\n  class: \"job_control\"\n  result {}\n", "  name: \"PAUSE JOB\"\n  class: \"job_control\"\n  result {\n    control_count: \"Items\"\n  }\n"),
-			want: "defs/statements.txtpb: statement 53: PAUSE JOB has control_count, which only statements of the class control can have",
+			want: "defs/statements.txtpb: statement 54: PAUSE JOB has control_count, which only statements of the class control can have",
 		},
 		{
 			name: "matched_count on a statement class that does not return StepResult",
 			edit: edit(statementsPath, "  name: \"PAUSE JOB\"\n  class: \"job_control\"\n  result {}\n", "  name: \"PAUSE JOB\"\n  class: \"job_control\"\n  result {\n    matched_count: \"Items\"\n  }\n"),
-			want: "defs/statements.txtpb: statement 53: PAUSE JOB has matched_count or changed_count, which only statements of classes that return StepResult can have",
+			want: "defs/statements.txtpb: statement 54: PAUSE JOB has matched_count or changed_count, which only statements of classes that return StepResult can have",
 		},
 		{
 			name: "a statement that gives an identifier of the Go code",

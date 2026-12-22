@@ -22,22 +22,24 @@ func (i Item) Description() string { return i.f.Description }
 
 // All returns every item, in the order of the list.
 func All() []Item {
-	return []Item{TokenMissing, TokenMalformed, TokenUnknown, TokenExpired, IssuerUnknown, IssuerKeysUnavailable, KeyUnknown, SignatureInvalid, ClaimInvalid, JwtExpired, JwtNotYetValid, AudienceMismatch, RoleUnknown}
+	return []Item{TokenMissing, TokenMalformed, TokenUnknown, TokenExpired, IssuerUnknown, AudienceMismatch, SubjectMismatch, AudienceAmbiguous, IssuerKeysUnavailable, KeyUnknown, SignatureInvalid, ClaimInvalid, JwtExpired, JwtNotYetValid, RoleUnknown}
 }
 
 // The items of the list, in the order of the list.
 var (
-	TokenMissing          = Item{f: fields{Name: "token_missing", Description: "The request has no `Authorization: Bearer` header"}}
-	TokenMalformed        = Item{f: fields{Name: "token_malformed", Description: "The token is neither a token that the DB issued nor a JWT that can be parsed"}}
-	TokenUnknown          = Item{f: fields{Name: "token_unknown", Description: "The token has the form of a token that the DB issued, but no token of the DB has this value. A dropped token is also unknown"}}
-	TokenExpired          = Item{f: fields{Name: "token_expired", Description: "The token that the DB issued is past its `EXPIRES AT`"}}
-	IssuerUnknown         = Item{f: fields{Name: "issuer_unknown", Description: "No token issuer has the `iss` of the JWT"}}
-	IssuerKeysUnavailable = Item{f: fields{Name: "issuer_keys_unavailable", Description: "The server has never fetched the public keys of the issuer"}}
-	KeyUnknown            = Item{f: fields{Name: "key_unknown", Description: "The public keys of the issuer have no key with the `kid` of the JWT, also after a new fetch"}}
-	SignatureInvalid      = Item{f: fields{Name: "signature_invalid", Description: "The algorithm is not accepted, does not match the key, or the signature does not verify"}}
-	ClaimInvalid          = Item{f: fields{Name: "claim_invalid", Description: "A claim that the JWT must have is missing, or a claim has a value of the wrong type or form"}}
+	TokenMissing          = Item{f: fields{Name: "token_missing", Description: "The request has no `Authorization: Bearer` header, or the value is empty"}}
+	TokenMalformed        = Item{f: fields{Name: "token_malformed", Description: "The token is neither a canonical static token nor a 3-part JWT"}}
+	TokenUnknown          = Item{f: fields{Name: "token_unknown", Description: "The token has the form of a static token, but no token of the DB has this SHA-256 digest. A dropped token is also unknown"}}
+	TokenExpired          = Item{f: fields{Name: "token_expired", Description: "The static token is past its `expires_at` time"}}
+	IssuerUnknown         = Item{f: fields{Name: "issuer_unknown", Description: "The JWT payload has no string `iss` claim, or no token issuer matches that `iss`"}}
+	AudienceMismatch      = Item{f: fields{Name: "audience_mismatch", Description: "No token issuer matching `iss` has an `audience` that matches the `aud` claim of the JWT"}}
+	SubjectMismatch       = Item{f: fields{Name: "subject_mismatch", Description: "A token issuer matches `(iss, aud)`, but the JWT has no string `sub` claim or matches no configured `subject`"}}
+	AudienceAmbiguous     = Item{f: fields{Name: "audience_ambiguous", Description: "More than one token issuer matched the JWT"}}
+	IssuerKeysUnavailable = Item{f: fields{Name: "issuer_keys_unavailable", Description: "The server has never fetched the public keys of the matching token issuer"}}
+	KeyUnknown            = Item{f: fields{Name: "key_unknown", Description: "The header `alg` is not allowed, or the JWKS has no matching `kid` or usable key"}}
+	SignatureInvalid      = Item{f: fields{Name: "signature_invalid", Description: "The JWS signature did not verify"}}
+	ClaimInvalid          = Item{f: fields{Name: "claim_invalid", Description: "A required claim is missing, or a claim has a value of the wrong type or form"}}
 	JwtExpired            = Item{f: fields{Name: "jwt_expired", Description: "The time of `exp` of the JWT has come"}}
 	JwtNotYetValid        = Item{f: fields{Name: "jwt_not_yet_valid", Description: "The time of `nbf` of the JWT, less the allowance, has not come"}}
-	AudienceMismatch      = Item{f: fields{Name: "audience_mismatch", Description: "No value of `aud` of the JWT is the `audience` of the issuer"}}
-	RoleUnknown           = Item{f: fields{Name: "role_unknown", Description: "The JWT names no role that the DB has"}}
+	RoleUnknown           = Item{f: fields{Name: "role_unknown", Description: "The resolved role set of the JWT is empty"}}
 )

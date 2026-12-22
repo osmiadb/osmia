@@ -191,7 +191,7 @@ func (e ExitCode) Meaning() string { return e.f.meaning }
 
 // Commands returns every command, in the order of the list.
 func Commands() []Command {
-	return []Command{CommandSql, CommandMigrateUp, CommandMigrateStatus, CommandSchemaInspect, CommandJobs, CommandJobsWait, CommandDlqRedrive, CommandDlqDelete, CommandClusterAdd, CommandClusterRemove, CommandClusterTransferLeader, CommandClusterPinTenant, CommandClusterUnpinTenant, CommandClusterAddLearner, CommandClusterRemoveLearner, CommandFinalize, CommandStatus, CommandUpgradeCheck, CommandRestore, CommandCreateAdminToken, CommandMigrateDiff, CommandMigrateNew, CommandMigrateRebase, CommandMigrateValidate, CommandAuthKeygen, CommandVersion, CommandHelp}
+	return []Command{CommandSql, CommandMigrateUp, CommandMigrateStatus, CommandSchemaInspect, CommandJobs, CommandJobsWait, CommandDlqRedrive, CommandDlqDelete, CommandClusterAdd, CommandClusterRemove, CommandClusterTransferLeader, CommandClusterPinTenant, CommandClusterUnpinTenant, CommandClusterAddLearner, CommandClusterRemoveLearner, CommandFinalize, CommandStatus, CommandUpgradeCheck, CommandRestore, CommandCreateAdminToken, CommandMigrateDiff, CommandMigrateNew, CommandMigrateRebase, CommandMigrateValidate, CommandAuthKeygen, CommandVersion, CommandReady, CommandHelp}
 }
 
 // Options returns every common option, in the order of the list.
@@ -227,6 +227,7 @@ var (
 	CommandMigrateValidate       = Command{f: commandFields{name: "migrate validate", words: []string{"migrate", "validate"}, arguments: nil, kind: CommandKindFiles, serverState: "", description: "Check that the files apply to an empty DB, and that the result is the same as the declaration"}}
 	CommandAuthKeygen            = Command{f: commandFields{name: "auth keygen", words: []string{"auth", "keygen"}, arguments: nil, kind: CommandKindBinary, serverState: "", description: "Generate a static token and its SHA-256 digest, or a fence token with `--fence`"}}
 	CommandVersion               = Command{f: commandFields{name: "version", words: []string{"version"}, arguments: nil, kind: CommandKindBinary, serverState: "", description: "Show the version of the binary"}}
+	CommandReady                 = Command{f: commandFields{name: "ready", words: []string{"ready"}, arguments: nil, kind: CommandKindRemote, serverState: "", description: "Check whether the server is ready to accept requests"}}
 	CommandHelp                  = Command{f: commandFields{name: "help", words: []string{"help"}, arguments: nil, kind: CommandKindBinary, serverState: "", description: "Show the usage of the binary, or of the command that the words after it name"}}
 )
 

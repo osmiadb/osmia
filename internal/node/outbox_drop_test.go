@@ -28,6 +28,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
@@ -228,7 +229,7 @@ func TestOutboxDropWithAShardThatTheNodeDoesNotLeadDiscardsNothing(t *testing.T)
 		dst := e.shardOf(t, "x")
 		for _, down := range []*shardUnit{e.n.dataShards[len(e.n.dataShards)-1], dst} {
 			adj := down.adj.Swap(nil)
-			_, err := e.lead.Control(t.Context(), "DROP OUTBOX TO TENANT tk_string 'x'", nil)
+			_, err := e.lead.Control(t.Context(), "DROP OUTBOX TO TENANT tk_string 'x'", nil, internalcap.MintLoopbackControl())
 			down.adj.Store(adj)
 			wantDropReason(t, string("DROP OUTBOX TO with "+down.id+" down"), err, reasons.LeaderUnavailable)
 			if got := e.pendingAll(t); got != 2 {
@@ -242,7 +243,7 @@ func TestOutboxDropWithAShardThatTheNodeDoesNotLeadDiscardsNothing(t *testing.T)
 		}
 		src := e.shardOf(t, "a")
 		adj := src.adj.Swap(nil)
-		_, err := e.lead.Control(t.Context(), "DROP OUTBOX FROM TENANT tk_string 'a'", nil)
+		_, err := e.lead.Control(t.Context(), "DROP OUTBOX FROM TENANT tk_string 'a'", nil, internalcap.MintLoopbackControl())
 		src.adj.Store(adj)
 		wantDropReason(t, "DROP OUTBOX FROM with the shard of the sender down", err, reasons.LeaderUnavailable)
 		e.drop(t, "DROP OUTBOX TO TENANT tk_string 'x'", 2)
@@ -272,7 +273,7 @@ func TestOutboxDropThatFailsAfterItBeganIsOfUnknownResult(t *testing.T) {
 				}
 			})
 			before := e.pendingAll(t)
-			_, err := e.lead.Control(t.Context(), "DROP OUTBOX TO TENANT tk_string 'x'", nil)
+			_, err := e.lead.Control(t.Context(), "DROP OUTBOX TO TENANT tk_string 'x'", nil, internalcap.MintLoopbackControl())
 			e.n.hooks.beforeOutboxDrop.Store(nil)
 			if adj == nil {
 				t.Fatalf("DROP OUTBOX TO sent nothing to %s", down.id)
@@ -475,7 +476,7 @@ func TestOutboxDropWaitsForTheSendsInFlight(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				res, err = e.lead.Control(context.Background(), c.sql, nil)
+				res, err = e.lead.Control(context.Background(), c.sql, nil, internalcap.MintLoopbackControl())
 			}()
 			synctest.Wait()
 			select {
@@ -744,7 +745,7 @@ func TestOutboxDropFromThatFailsAfterAFirstDiscardIsOfUnknownResult(t *testing.T
 				adj = sh.adj.Swap(nil)
 			}
 		})
-		_, err := e.lead.Control(t.Context(), "DROP OUTBOX FROM GLOBAL", nil)
+		_, err := e.lead.Control(t.Context(), "DROP OUTBOX FROM GLOBAL", nil, internalcap.MintLoopbackControl())
 		e.n.hooks.beforeOutboxDrop.Store(nil)
 		if adj == nil {
 			t.Fatalf("DROP OUTBOX FROM GLOBAL of %d events sent %d requests, want 2", total, requests)
@@ -779,7 +780,7 @@ func TestOutboxDropToThatFailsBetweenTheCutoffsIsOfUnknownResult(t *testing.T) {
 				adj = sh.adj.Swap(nil)
 			}
 		})
-		_, err := e.lead.Control(t.Context(), "DROP OUTBOX TO TENANT tk_string 'x'", nil)
+		_, err := e.lead.Control(t.Context(), "DROP OUTBOX TO TENANT tk_string 'x'", nil, internalcap.MintLoopbackControl())
 		e.n.hooks.beforeOutboxDrop.Store(nil)
 		if adj == nil {
 			t.Fatalf("DROP OUTBOX TO sent %d requests to the shard of the receiver, want 2", requests)
@@ -814,7 +815,7 @@ func TestOutboxDropCommitsAtASnapshotBeforeTheTerm(t *testing.T) {
 		e.onDropRequest(t, func(_ *shardUnit, req *commitrequest.Request) { req.Snapshot, req.Reads = 0, reads })
 		e.drop(t, "DROP OUTBOX TO TENANT tk_string 'x' ON ev", 1)
 		reads = []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff}}}
-		_, err := e.lead.Control(t.Context(), "DROP OUTBOX TO GLOBAL", nil)
+		_, err := e.lead.Control(t.Context(), "DROP OUTBOX TO GLOBAL", nil, internalcap.MintLoopbackControl())
 		wantDropReason(t, "DROP OUTBOX TO GLOBAL whose request aborts", err, reasons.LeaderUnavailable)
 		reads = nil
 		e.drop(t, "DROP OUTBOX TO GLOBAL", 1)

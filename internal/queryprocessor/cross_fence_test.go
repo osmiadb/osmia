@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -78,7 +79,7 @@ func (e *crossFenceEnv) fence(id string, token fencetoken.Digest) {
 		e.t.Fatal(err)
 	}
 	for _, p := range []*Processor{sh.(*instrumentedShard).proc, e.ref} {
-		if _, _, err := p.ExecuteBatch(e.t.Context(), Batch{Tenant: tn, Steps: []Step{step("FENCE TENANT")}, Fence: token}); err != nil {
+		if _, _, err := p.ExecuteBatch(e.t.Context(), Batch{Tenant: tn, Steps: []Step{step("FENCE TENANT")}, Fence: token, Auth: DataBatch(internalcap.MintLoopbackDataTx())}); err != nil {
 			e.t.Fatalf("FENCE TENANT of %s: %v", id, err)
 		}
 	}

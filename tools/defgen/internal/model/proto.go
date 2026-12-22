@@ -30,7 +30,7 @@ var (
 	// separators becomes one word of a Go identifier.
 	itemNameRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*([._-][A-Za-z0-9]+)*$`)
 	// functionNameRE matches lowercase snake_case identifiers shared by
-	// functions, operators, levels, accesses, views, and columns.
+	// functions, operators, levels, views, and columns.
 	functionNameRE = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`)
 	// linkRE matches a Markdown link. The text of a definition file goes to the
 	// output of programs, so it must not link to the specification.

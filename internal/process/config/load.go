@@ -192,6 +192,10 @@ func set(c *Config, a assignment) error {
 	if err != nil {
 		return err
 	}
+	return decodeField(p, a)
+}
+
+func decodeField(p any, a assignment) error {
 	switch p := p.(type) {
 	case *bool:
 		v, ok := parseBool(a.value)
@@ -215,6 +219,11 @@ func set(c *Config, a assignment) error {
 			}
 		}
 		*p = a.value
+	case *Secret:
+		if a.value == "" {
+			return fmt.Errorf("%s is empty, and %s needs a value", a.where, a.item.Name())
+		}
+		*p = NewSecret(a.value)
 	default:
 		return fmt.Errorf("the field of the flag %s has the type %T, which Load cannot set", a.item.Name(), p)
 	}

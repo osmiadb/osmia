@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -317,7 +318,7 @@ func TestAnInteractiveEmitReturnsWhatItKnowsBeforeTheCommit(t *testing.T) {
 	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
+	err := l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 		_, err := it.Execute(step("EMIT INTO s (type, payload) VALUES ('e', X'00') RETURNING _seq + 1"))
 		return Rollback, err
 	})
@@ -325,7 +326,7 @@ func TestAnInteractiveEmitReturnsWhatItKnowsBeforeTheCommit(t *testing.T) {
 		t.Fatalf("RETURNING _seq + 1 = %v, want INVALID_REQUEST", err)
 	}
 	var got exec.Result
-	err = l.Transaction(t.Context(), Begin{}, func(i *Interactive) (End, error) {
+	err = l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(i *Interactive) (End, error) {
 		var err error
 		got, err = i.Execute(step("EMIT INTO s (type, payload) VALUES ('e', X'00') RETURNING _event_id"))
 		return Commit, err

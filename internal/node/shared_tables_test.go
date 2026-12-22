@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -89,7 +90,7 @@ func TestSharedTablesZeroOverheadSnapshotPinningAndExpiry(t *testing.T) {
 	}, nil, nil); err != nil {
 		t.Fatalf("CREATE TABLE items: %v", err)
 	}
-	if err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+	if err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		if _, err := it.Execute(queryprocessor.Step{SQL: "SELECT id FROM items"}); err != nil {
 			return queryprocessor.Rollback, err
 		}
@@ -115,7 +116,7 @@ func TestSharedTablesZeroOverheadSnapshotPinningAndExpiry(t *testing.T) {
 		t.Fatalf("INSERT plans: %v", err)
 	}
 
-	if err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+	if err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		if got := proc.Snapshots().Len(); got != 1 {
 			return queryprocessor.Rollback, fmt.Errorf("live snapshots of the Tenant Shard before a read of a SHARED table = %d, want 1", got)
 		}
@@ -139,7 +140,7 @@ func TestSharedTablesZeroOverheadSnapshotPinningAndExpiry(t *testing.T) {
 
 	// 3. Verify SNAPSHOT_EXPIRED triggers when virtual clock advances past 5m
 	// and a Shard 0 commit runs while a tenanted interactive tx holds Shard 0's snapshot.
-	err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+	err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		if _, err := vc.Advance(6 * time.Minute); err != nil {
 			t.Fatalf("vc.Advance: %v", err)
 		}

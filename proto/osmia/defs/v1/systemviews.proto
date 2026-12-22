@@ -2,36 +2,24 @@ syntax = "proto3";
 
 package osmia.defs.v1;
 
-// SystemViewList is the list of the views of the namespace system, with
-// their columns and who can read them. It also holds the columns of the rows
-// that a statement returns, when the statement returns rows of fixed
-// columns, as a view does.
+// SystemViewList is the list of the views of the namespace system and
+// their columns. It also holds the columns of the rows that a statement
+// returns, when the statement returns rows of fixed columns, as a view
+// does.
 message SystemViewList {
-  // The rules of who can read a view, in the order of the table.
-  repeated ViewAccess accesses = 1;
+  reserved 1;
+  reserved "accesses";
   // The views, in the order of the documents.
   repeated SystemView views = 2;
   // The statements whose rows have fixed columns, in the order of the
   // documents.
   repeated StatementRows statements = 3;
-  // The names that accesses, views, and statements of the list had before,
-  // and the names "<view>.<column>" of the columns that views had before. No
-  // item and no column can take them again. A query that a program or a
+  // The names that views and statements of the list had before, and the
+  // names "<view>.<column>" of the columns that views had before. No item
+  // and no column can take them again. A query that a program or a
   // dashboard keeps would read a new view or column with such a name with
   // the meaning of the old one.
   repeated string retired = 4;
-}
-
-// ViewAccess is one rule of who can read a view, and which rows of the view
-// they see.
-message ViewAccess {
-  // The name of the rule, in lower case, such as "tenant".
-  string name = 1;
-  // The name of the rule in the table of the documents, such as "Per
-  // tenant".
-  string title = 2;
-  // Who can read a view of the rule, and which rows they see.
-  string description = 3;
 }
 
 // SystemView is one view of the namespace system.
@@ -39,8 +27,8 @@ message SystemView {
   // The name of the view without "system.", in lower case, such as
   // "table_tenants".
   string name = 1;
-  // The name of the rule of who can read the view.
-  string access = 2;
+  reserved 2;
+  reserved "access";
   // The columns, in their order.
   repeated Column columns = 3;
 }

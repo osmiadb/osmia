@@ -338,6 +338,10 @@ func AuthorizeSysview(lp LivePrincipal, req authz.SysviewRequirement) error {
 	if !req.Mode.Valid() {
 		return invalidRequest("system view mode is unspecified")
 	}
+	target := authz.SystemViewTarget(req.View)
+	if !target.Valid() {
+		return dberr.Internal(errors.New("system view name is invalid"))
+	}
 	hasMonitorOrAdmin := slices.Contains(lp.expanded, authz.RoleAdmin()) || slices.Contains(lp.expanded, authz.RoleMonitor())
 	hasSelect := func() bool {
 		if hasMonitorOrAdmin {
@@ -345,10 +349,6 @@ func AuthorizeSysview(lp LivePrincipal, req authz.SysviewRequirement) error {
 		}
 		if req.Category == authz.Category1A && slices.Contains(lp.expanded, authz.RoleReadAll()) {
 			return true
-		}
-		target := authz.SystemViewTarget(req.View)
-		if !target.Valid() {
-			return false
 		}
 		return lp.snap.HasPrivilege(lp.expanded, authz.RequiredPrivilege{
 			Privilege: authz.PrivSelect,

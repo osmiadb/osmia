@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
@@ -103,6 +104,24 @@ func mustName[T any](t testing.TB, fn func(string) (T, error), s string) T {
 	return v
 }
 
+func mustObjName(t testing.TB, kind dberr.ConstMsg, s string) types.ValidName {
+	t.Helper()
+	v, err := types.ParseName(kind, s)
+	if err != nil {
+		t.Fatalf("ParseName(%q, %q): %v", kind, s, err)
+	}
+	return v
+}
+
+func mustQuotedName(t testing.TB, s string) types.ValidName {
+	t.Helper()
+	v, err := types.ParseOutputName(s, true)
+	if err != nil {
+		t.Fatalf("ParseOutputName(%q, true): %v", s, err)
+	}
+	return v
+}
+
 func TestAuthenticateBearerStages(t *testing.T) {
 	now := time.Unix(1000, 0)
 	validRaw, validDigest := mustToken(t, 1)
@@ -162,9 +181,9 @@ func TestAuthenticateBearerStages(t *testing.T) {
 		if tc.raw != "" && strings.Contains(err.Error(), tc.raw) {
 			t.Errorf("%s: error leaked raw token: %v", tc.name, err)
 		}
-		de, ok := errors.AsType[*dberr.Error](af.Err)
+		de, ok := errors.AsType[*dberr.Error](err)
 		if !ok || de.Reason() != reasons.Unauthenticated {
-			t.Errorf("%s: inner reason = %v, want UNAUTHENTICATED", tc.name, af.Err)
+			t.Errorf("%s: inner reason = %v, want UNAUTHENTICATED", tc.name, err)
 		}
 	}
 }
@@ -233,31 +252,6 @@ func TestVerifyLiveCredentialAndZeroCapabilities(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var zeroLP LivePrincipal
-	if zeroLP.Valid() || zeroLP.Principal().Valid() || zeroLP.ExpandedRoles() != nil {
-		t.Fatal("zero LivePrincipal must be invalid")
-	}
-	validReq := authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.InstanceTarget()}
-	validSysReq := authz.SysviewRequirement{View: "tables", Category: authz.Category1A, Mode: authz.SysviewNoTenantMode()}
-	for _, tc := range []struct {
-		name string
-		run  func() error
-	}{
-		{"AuthorizeCatalogTx", func() error { _, err := AuthorizeCatalogTx(zeroLP); return err }},
-		{"AuthorizeDataTx", func() error { _, err := AuthorizeDataTx(zeroLP, tnA); return err }},
-		{"AuthorizeQuery", func() error { _, err := AuthorizeQuery(zeroLP, tnA); return err }},
-		{"AuthorizeConsume", func() error { _, err := AuthorizeConsume(zeroLP, tnA); return err }},
-		{"AuthorizeExtend", func() error { _, err := AuthorizeExtend(zeroLP, tnA); return err }},
-		{"AuthorizeControl", func() error { _, err := AuthorizeControl(zeroLP); return err }},
-		{"AuthorizeJob", func() error { _, err := AuthorizeJob(zeroLP, tnA); return err }},
-		{"AuthorizeMetrics", func() error { _, err := AuthorizeMetrics(zeroLP); return err }},
-		{"AuthorizeTestService", func() error { _, err := AuthorizeTestService(zeroLP); return err }},
-		{"AuthorizePrivilege", func() error { return AuthorizePrivilege(zeroLP, validReq) }},
-		{"AuthorizeSysview", func() error { return AuthorizeSysview(zeroLP, validSysReq) }},
-	} {
-		wantAuthCause(t, "zero LivePrincipal "+tc.name, tc.run(), authfailures.TokenMissing)
-	}
-
 	loopback, err := authz.NewPrincipal(authz.PrincipalSpec{
 		Scope: authz.UnboundScope(),
 		Roles: []authz.RoleName{authz.RoleAdmin()},
@@ -265,6 +259,49 @@ func TestVerifyLiveCredentialAndZeroCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, err = VerifyLiveCredential(authz.Principal{}, now, memSnapshot{enabled: false})
+	wantAuthCause(t, "zero Principal", err, authfailures.TokenMissing)
+	_, err = VerifyLiveCredential(loopback, now, nil)
+	wantAuthCause(t, "nil Snapshot", err, authfailures.TokenMissing)
+
+	var zeroLP LivePrincipal
+	unverifiedLP := LivePrincipal{p: loopback, snap: memSnapshot{enabled: false}}
+	validReq := authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.InstanceTarget()}
+	validSysReq := authz.SysviewRequirement{
+		View:     mustObjName(t, "system view", "tables"),
+		Category: authz.Category1A,
+		Mode:     authz.SysviewNoTenantMode(),
+	}
+	for _, subject := range []struct {
+		name string
+		lp   LivePrincipal
+	}{
+		{"zero", zeroLP},
+		{"unverified", unverifiedLP},
+	} {
+		if subject.lp.Valid() || subject.lp.Principal().Valid() || subject.lp.ExpandedRoles() != nil {
+			t.Fatalf("%s LivePrincipal must be invalid", subject.name)
+		}
+		for _, tc := range []struct {
+			name string
+			run  func() error
+		}{
+			{"AuthorizeCatalogTx", func() error { _, err := AuthorizeCatalogTx(subject.lp); return err }},
+			{"AuthorizeDataTx", func() error { _, err := AuthorizeDataTx(subject.lp, tnA); return err }},
+			{"AuthorizeQuery", func() error { _, err := AuthorizeQuery(subject.lp, tnA); return err }},
+			{"AuthorizeConsume", func() error { _, err := AuthorizeConsume(subject.lp, tnA); return err }},
+			{"AuthorizeExtend", func() error { _, err := AuthorizeExtend(subject.lp, tnA); return err }},
+			{"AuthorizeControl", func() error { _, err := AuthorizeControl(subject.lp); return err }},
+			{"AuthorizeJob", func() error { _, err := AuthorizeJob(subject.lp, tnA); return err }},
+			{"AuthorizeMetrics", func() error { _, err := AuthorizeMetrics(subject.lp); return err }},
+			{"AuthorizeTestService", func() error { _, err := AuthorizeTestService(subject.lp); return err }},
+			{"AuthorizePrivilege", func() error { return AuthorizePrivilege(subject.lp, validReq) }},
+			{"AuthorizeSysview", func() error { return AuthorizeSysview(subject.lp, validSysReq) }},
+		} {
+			wantAuthCause(t, subject.name+" LivePrincipal "+tc.name, tc.run(), authfailures.TokenMissing)
+		}
+	}
+
 	lpLoop := mustLive(t, loopback, now, memSnapshot{enabled: false})
 	if !lpLoop.Valid() || !lpLoop.Principal().IsLoopback() {
 		t.Fatal("loopback LivePrincipal invalid when auth disabled")
@@ -391,7 +428,11 @@ func TestRoleRevokeTakesEffectOnLivePrincipal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tblReq := authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.TableTarget("public", "orders")}
+	publicName := mustObjName(t, "schema", "public")
+	ordersName := mustObjName(t, "table", "orders")
+	tablesView := mustObjName(t, "system view", "tables")
+	fencesView := mustObjName(t, "system view", "tenant_fences")
+	tblReq := authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.TableTarget(publicName, ordersName)}
 
 	entry := authz.TokenEntry{
 		ID:         501,
@@ -427,7 +468,7 @@ func TestRoleRevokeTakesEffectOnLivePrincipal(t *testing.T) {
 	if err := AuthorizePrivilege(grantedLP, tblReq); err != nil {
 		t.Fatalf("AuthorizePrivilege denied while admin inherited: %v", err)
 	}
-	if err := AuthorizeSysview(grantedLP, authz.SysviewRequirement{View: "tenant_fences", Category: authz.Category3B, Mode: authz.SysviewCrossTenantMode()}); err != nil {
+	if err := AuthorizeSysview(grantedLP, authz.SysviewRequirement{View: fencesView, Category: authz.Category3B, Mode: authz.SysviewCrossTenantMode()}); err != nil {
 		t.Fatalf("AuthorizeSysview(3B) denied while admin inherited: %v", err)
 	}
 
@@ -445,7 +486,7 @@ func TestRoleRevokeTakesEffectOnLivePrincipal(t *testing.T) {
 		{"Query", func() error { _, err := AuthorizeQuery(revokedLP, tn); return err }},
 		{"Privilege", func() error { return AuthorizePrivilege(revokedLP, tblReq) }},
 		{"Sysview3B", func() error {
-			return AuthorizeSysview(revokedLP, authz.SysviewRequirement{View: "tenant_fences", Category: authz.Category3B, Mode: authz.SysviewCrossTenantMode()})
+			return AuthorizeSysview(revokedLP, authz.SysviewRequirement{View: fencesView, Category: authz.Category3B, Mode: authz.SysviewCrossTenantMode()})
 		}},
 	} {
 		wantDBReason(t, tc.name+" after REVOKE admin FROM ops", tc.run(), reasons.PermissionDenied)
@@ -456,7 +497,7 @@ func TestRoleRevokeTakesEffectOnLivePrincipal(t *testing.T) {
 		tokens:  []authz.TokenEntry{entry},
 		inherit: map[authz.RoleName][]authz.RoleName{opsRole: {authz.RoleReadAll()}},
 	})
-	req1A := authz.SysviewRequirement{View: "tables", Category: authz.Category1A, Mode: authz.SysviewNoTenantMode()}
+	req1A := authz.SysviewRequirement{View: tablesView, Category: authz.Category1A, Mode: authz.SysviewNoTenantMode()}
 	if err := AuthorizeSysview(readAllLP, req1A); err != nil {
 		t.Fatalf("AuthorizeSysview(1A) denied while read_all inherited: %v", err)
 	}
@@ -495,9 +536,12 @@ func TestInheritedCustomRoleGrantsAndRevoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tblReq := authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.TableTarget("public", "orders")}
+	publicName := mustObjName(t, "schema", "public")
+	ordersName := mustObjName(t, "table", "orders")
+	tablesView := mustObjName(t, "system view", "tables")
+	tblReq := authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.TableTarget(publicName, ordersName)}
 	anyTenantReq := authz.RequiredPrivilege{Privilege: authz.PrivAnyTenant, Target: authz.TenantTypeTarget(tnA.TypeID())}
-	sysViewReq := authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget("tables")}
+	sysViewReq := authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget(tablesView)}
 	grants := map[authz.RoleName][]authz.RequiredPrivilege{
 		parentRole: {tblReq, anyTenantReq, sysViewReq},
 	}
@@ -518,7 +562,7 @@ func TestInheritedCustomRoleGrantsAndRevoke(t *testing.T) {
 	if _, err := AuthorizeQuery(grantedLP, tnA); err != nil {
 		t.Fatalf("inherited ANY TENANT denied: %v", err)
 	}
-	if err := AuthorizeSysview(grantedLP, authz.SysviewRequirement{View: "tables", Category: authz.Category1A, Mode: authz.SysviewNoTenantMode()}); err != nil {
+	if err := AuthorizeSysview(grantedLP, authz.SysviewRequirement{View: tablesView, Category: authz.Category1A, Mode: authz.SysviewNoTenantMode()}); err != nil {
 		t.Fatalf("inherited system view SELECT denied: %v", err)
 	}
 
@@ -530,7 +574,7 @@ func TestInheritedCustomRoleGrantsAndRevoke(t *testing.T) {
 	wantDBReason(t, "table SELECT after REVOKE parent", AuthorizePrivilege(revokedLP, tblReq), reasons.PermissionDenied)
 	_, qErr := AuthorizeQuery(revokedLP, tnA)
 	wantDBReason(t, "ANY TENANT after REVOKE parent", qErr, reasons.PermissionDenied)
-	wantDBReason(t, "system view SELECT after REVOKE parent", AuthorizeSysview(revokedLP, authz.SysviewRequirement{View: "tables", Category: authz.Category1A, Mode: authz.SysviewNoTenantMode()}), reasons.PermissionDenied)
+	wantDBReason(t, "system view SELECT after REVOKE parent", AuthorizeSysview(revokedLP, authz.SysviewRequirement{View: tablesView, Category: authz.Category1A, Mode: authz.SysviewNoTenantMode()}), reasons.PermissionDenied)
 }
 
 func TestAuthorizeCatalogTxAllowsUnboundNonAdminAndDeniesBoundAdmin(t *testing.T) {
@@ -595,6 +639,16 @@ func TestAuthorizePrivilegeValidatesBeforeAdminShortcut(t *testing.T) {
 		t.Fatal(err)
 	}
 	adminLP := mustLive(t, loopback, now, memSnapshot{enabled: false})
+	var zeroName types.ValidName
+	publicName := mustObjName(t, "schema", "public")
+	ordersName := mustObjName(t, "table", "orders")
+	eventsName := mustObjName(t, "stream", "events")
+	jobsName := mustObjName(t, "queue", "jobs")
+	c1Name := mustObjName(t, "consumer", "c1")
+	s1Name := mustObjName(t, "schedule", "s1")
+	tablesView := mustObjName(t, "system view", "tables")
+	upperView := mustQuotedName(t, "Tables")
+
 	for _, tc := range []struct {
 		name string
 		req  authz.RequiredPrivilege
@@ -602,10 +656,11 @@ func TestAuthorizePrivilegeValidatesBeforeAdminShortcut(t *testing.T) {
 		{"zero_req", authz.RequiredPrivilege{}},
 		{"zero_target", authz.RequiredPrivilege{Privilege: authz.PrivSelect}},
 		{"explicit_zero_target", authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.PrivilegeTarget{}}},
-		{"invalid_table_empty_name", authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.TableTarget("public", "")}},
-		{"invalid_table_empty_schema", authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.TableTarget("", "orders")}},
+		{"invalid_table_zero_name", authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.TableTarget(publicName, zeroName)}},
+		{"invalid_table_zero_schema", authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.TableTarget(zeroName, ordersName)}},
 		{"invalid_tenant_type_zero", authz.RequiredPrivilege{Privilege: authz.PrivAnyTenant, Target: authz.TenantTypeTarget(0)}},
-		{"invalid_sysview_empty", authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget("")}},
+		{"invalid_sysview_zero", authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget(zeroName)}},
+		{"invalid_sysview_upper", authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget(upperView)}},
 		{"zero_privilege", authz.RequiredPrivilege{Target: authz.InstanceTarget()}},
 		{"out_of_range_privilege", authz.RequiredPrivilege{Privilege: authz.Privilege(255), Target: authz.InstanceTarget()}},
 	} {
@@ -628,14 +683,14 @@ func TestAuthorizePrivilegeValidatesBeforeAdminShortcut(t *testing.T) {
 	}
 	validTargets := []authz.RequiredPrivilege{
 		{Privilege: authz.PrivCreateSchema, Target: authz.InstanceTarget()},
-		{Privilege: authz.PrivCreate, Target: authz.SchemaTarget("public")},
+		{Privilege: authz.PrivCreate, Target: authz.SchemaTarget(publicName)},
 		{Privilege: authz.PrivAnyTenant, Target: authz.TenantTypeTarget(typestest.TenantTypeID)},
-		{Privilege: authz.PrivSelect, Target: authz.TableTarget("public", "orders")},
-		{Privilege: authz.PrivEmit, Target: authz.StreamTarget("public", "events")},
-		{Privilege: authz.PrivConsume, Target: authz.QueueTarget("public", "jobs")},
-		{Privilege: authz.PrivSeek, Target: authz.ConsumerTarget("public", "c1")},
-		{Privilege: authz.PrivPause, Target: authz.ScheduleTarget("public", "s1")},
-		{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget("tables")},
+		{Privilege: authz.PrivSelect, Target: authz.TableTarget(publicName, ordersName)},
+		{Privilege: authz.PrivEmit, Target: authz.StreamTarget(publicName, eventsName)},
+		{Privilege: authz.PrivConsume, Target: authz.QueueTarget(publicName, jobsName)},
+		{Privilege: authz.PrivSeek, Target: authz.ConsumerTarget(publicName, c1Name)},
+		{Privilege: authz.PrivPause, Target: authz.ScheduleTarget(publicName, s1Name)},
+		{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget(tablesView)},
 	}
 	entry := authz.TokenEntry{ID: 651, Name: tokName, Role: writer, Generation: 1, CreatedAt: now.Add(-time.Hour)}
 	emptyLP := mustLive(t, writerP, now, memSnapshot{enabled: true, tokens: []authz.TokenEntry{entry}})
@@ -676,9 +731,11 @@ func TestAllowLifecycleTenantTypePrivileges(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry := authz.TokenEntry{ID: 681, Name: tokName, Role: role, Generation: 1, CreatedAt: now.Add(-time.Hour)}
+	tableTenantsView := mustObjName(t, "system view", "table_tenants")
+	jobsView := mustObjName(t, "system view", "jobs")
 	ttTarget := authz.TenantTypeTarget(tnA.TypeID())
-	sys3A := authz.SysviewRequirement{View: "table_tenants", Category: authz.Category3A, Mode: authz.SysviewTenantMode(tnA)}
-	sys4 := authz.SysviewRequirement{View: "jobs", Category: authz.Category4, Mode: authz.SysviewTenantMode(tnA)}
+	sys3A := authz.SysviewRequirement{View: tableTenantsView, Category: authz.Category3A, Mode: authz.SysviewTenantMode(tnA)}
+	sys4 := authz.SysviewRequirement{View: jobsView, Category: authz.Category4, Mode: authz.SysviewTenantMode(tnA)}
 
 	for _, tc := range []struct {
 		name           string
@@ -695,8 +752,8 @@ func TestAllowLifecycleTenantTypePrivileges(t *testing.T) {
 			grants: map[authz.RoleName][]authz.RequiredPrivilege{
 				role: {
 					{Privilege: tc.priv, Target: ttTarget},
-					{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget("table_tenants")},
-					{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget("jobs")},
+					{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget(tableTenantsView)},
+					{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget(jobsView)},
 				},
 			},
 		})
@@ -782,20 +839,54 @@ func TestAuthorizeScopeAndSysviews(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	publicName := mustObjName(t, "schema", "public")
+	ordersName := mustObjName(t, "table", "orders")
+	tablesView := mustObjName(t, "system view", "tables")
+	tokensView := mustObjName(t, "system view", "tokens")
+	serverView := mustObjName(t, "system view", "server")
+	tableTenantsView := mustObjName(t, "system view", "table_tenants")
+	fencesView := mustObjName(t, "system view", "tenant_fences")
+	jobsView := mustObjName(t, "system view", "jobs")
+	upperView := mustQuotedName(t, "Tables")
+	var zeroView types.ValidName
+
+	noGrant := mustName(t, authz.ParseRoleName, "no_grant")
+	boundNoGrant, err := authz.NewPrincipal(authz.PrincipalSpec{
+		Credential: opt.Some(jwtCred),
+		Scope:      authz.TenantScope(tnA),
+		Roles:      []authz.RoleName{noGrant},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	anyTenantRole := mustName(t, authz.ParseRoleName, "any_tenant_only")
+	unboundAnyTenant, err := authz.NewPrincipal(authz.PrincipalSpec{
+		Credential: opt.Some(jwtCred),
+		Scope:      authz.UnboundScope(),
+		Roles:      []authz.RoleName{anyTenantRole},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	snap := memSnapshot{
 		enabled: true,
 		grants: map[authz.RoleName][]authz.RequiredPrivilege{
 			viewer: {
-				{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget("tables")},
-				{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget("tokens")},
-				{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget("server")},
-				{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget("table_tenants")},
-				{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget("tenant_fences")},
-				{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget("jobs")},
+				{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget(tablesView)},
+				{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget(tokensView)},
+				{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget(serverView)},
+				{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget(tableTenantsView)},
+				{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget(fencesView)},
+				{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget(jobsView)},
+			},
+			anyTenantRole: {
+				{Privilege: authz.PrivAnyTenant, Target: authz.TenantTypeTarget(tnA.TypeID())},
 			},
 		},
 	}
 	boundLP := mustLive(t, boundAdmin, now, snap)
+	boundNoGrantLP := mustLive(t, boundNoGrant, now, snap)
+	anyTenantLP := mustLive(t, unboundAnyTenant, now, snap)
 	adminLP := mustLive(t, unboundAdmin, now, snap)
 	readAllLP := mustLive(t, unboundReadAll, now, snap)
 	monitorLP := mustLive(t, unboundMonitor, now, snap)
@@ -804,11 +895,27 @@ func TestAuthorizeScopeAndSysviews(t *testing.T) {
 	if _, err := AuthorizeCatalogTx(boundLP); err == nil {
 		t.Fatal("tenant-bound JWT authorized for CatalogTx")
 	}
+	if _, err := AuthorizeDataTx(boundLP, tnB); err == nil {
+		t.Fatal("tenant-bound JWT authorized for foreign tenant DataTx")
+	} else {
+		wantDBReason(t, "tenant-bound foreign DataTx", err, reasons.PermissionDenied)
+	}
 	if _, err := AuthorizeControl(boundLP); err == nil {
 		t.Fatal("tenant-bound JWT authorized for Control")
 	}
+	if ccap, err := AuthorizeControl(adminLP); err != nil || !ccap.Valid() || ccap.Check() != nil {
+		t.Fatalf("unbound admin denied Control: valid=%t err=%v", ccap.Valid(), err)
+	}
 	if _, err := AuthorizeMetrics(boundLP); err == nil {
 		t.Fatal("tenant-bound JWT authorized for Metrics")
+	}
+	if _, err := AuthorizeTestService(boundLP); err == nil {
+		t.Fatal("tenant-bound JWT authorized for TestService")
+	} else {
+		wantDBReason(t, "tenant-bound TestService", err, reasons.PermissionDenied)
+	}
+	if qcap, err := AuthorizeQuery(viewerLP, tenant.Key{}); err != nil || !qcap.Valid() || qcap.Check() != nil {
+		t.Fatalf("unbound viewer denied tenant-less Query: valid=%t err=%v", qcap.Valid(), err)
 	}
 	if _, err := AuthorizeJob(boundLP, tnB); err == nil {
 		t.Fatal("tenant-bound JWT authorized for foreign tenant job")
@@ -816,6 +923,26 @@ func TestAuthorizeScopeAndSysviews(t *testing.T) {
 	jcap, err := AuthorizeJob(boundLP, tnA)
 	if err != nil || !jcap.Valid() || jcap.Check() != nil {
 		t.Fatalf("tenant-bound JWT denied for own tenant job: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		req  authz.RequiredPrivilege
+		want opt.Val[reasons.Error]
+	}{
+		{"bound_any_tenant_denied", authz.RequiredPrivilege{Privilege: authz.PrivAnyTenant, Target: authz.TenantTypeTarget(tnA.TypeID()), Tenant: opt.Some(tnA)}, opt.Some(reasons.PermissionDenied)},
+		{"bound_cross_tenant_select_denied", authz.RequiredPrivilege{Privilege: authz.PrivCrossTenantSelect, Target: authz.InstanceTarget(), Tenant: opt.Some(tnA)}, opt.Some(reasons.PermissionDenied)},
+		{"bound_missing_tenant_denied", authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.TableTarget(publicName, ordersName)}, opt.Some(reasons.PermissionDenied)},
+		{"bound_foreign_tenant_denied", authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.TableTarget(publicName, ordersName), Tenant: opt.Some(tnB)}, opt.Some(reasons.PermissionDenied)},
+		{"bound_own_tenant_select_allowed", authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.TableTarget(publicName, ordersName), Tenant: opt.Some(tnA)}, opt.None[reasons.Error]()},
+		{"bound_own_tenant_fence_allowed", authz.RequiredPrivilege{Privilege: authz.PrivFence, Target: authz.TenantTypeTarget(tnA.TypeID()), Tenant: opt.Some(tnA)}, opt.None[reasons.Error]()},
+	} {
+		err := AuthorizePrivilege(boundLP, tc.req)
+		if want, hasWant := tc.want.Get(); hasWant {
+			wantDBReason(t, tc.name, err, want)
+		} else if err != nil {
+			t.Errorf("%s: unexpected error: %v", tc.name, err)
+		}
 	}
 
 	mode1A := authz.SysviewTenantMode(tnA)
@@ -829,48 +956,62 @@ func TestAuthorizeScopeAndSysviews(t *testing.T) {
 		req  authz.SysviewRequirement
 		want opt.Val[reasons.Error]
 	}{
-		{"1A_mode1_invalid", adminLP, authz.SysviewRequirement{View: "tables", Category: authz.Category1A, Mode: mode1A}, opt.Some(reasons.InvalidRequest)},
-		{"1A_mode2_admin", adminLP, authz.SysviewRequirement{View: "tables", Category: authz.Category1A, Mode: mode2}, opt.None[reasons.Error]()},
-		{"1A_mode2_read_all", readAllLP, authz.SysviewRequirement{View: "tables", Category: authz.Category1A, Mode: mode2}, opt.None[reasons.Error]()},
-		{"1A_mode2_viewer_grant", viewerLP, authz.SysviewRequirement{View: "tables", Category: authz.Category1A, Mode: mode2}, opt.None[reasons.Error]()},
-		{"1A_mode2_bound_denied", boundLP, authz.SysviewRequirement{View: "tables", Category: authz.Category1A, Mode: mode2}, opt.Some(reasons.PermissionDenied)},
-		{"1A_mode3_invalid", adminLP, authz.SysviewRequirement{View: "tables", Category: authz.Category1A, Mode: mode3}, opt.Some(reasons.InvalidRequest)},
+		{"1A_mode1_invalid", adminLP, authz.SysviewRequirement{View: tablesView, Category: authz.Category1A, Mode: mode1A}, opt.Some(reasons.InvalidRequest)},
+		{"1A_mode2_admin", adminLP, authz.SysviewRequirement{View: tablesView, Category: authz.Category1A, Mode: mode2}, opt.None[reasons.Error]()},
+		{"1A_mode2_read_all", readAllLP, authz.SysviewRequirement{View: tablesView, Category: authz.Category1A, Mode: mode2}, opt.None[reasons.Error]()},
+		{"1A_mode2_viewer_grant", viewerLP, authz.SysviewRequirement{View: tablesView, Category: authz.Category1A, Mode: mode2}, opt.None[reasons.Error]()},
+		{"1A_mode2_bound_denied", boundLP, authz.SysviewRequirement{View: tablesView, Category: authz.Category1A, Mode: mode2}, opt.Some(reasons.PermissionDenied)},
+		{"1A_mode3_invalid", adminLP, authz.SysviewRequirement{View: tablesView, Category: authz.Category1A, Mode: mode3}, opt.Some(reasons.InvalidRequest)},
 
-		{"1B_mode1_invalid", adminLP, authz.SysviewRequirement{View: "tokens", Category: authz.Category1B, Mode: mode1A}, opt.Some(reasons.InvalidRequest)},
-		{"1B_mode2_admin", adminLP, authz.SysviewRequirement{View: "tokens", Category: authz.Category1B, Mode: mode2}, opt.None[reasons.Error]()},
-		{"1B_mode2_read_all_denied", readAllLP, authz.SysviewRequirement{View: "tokens", Category: authz.Category1B, Mode: mode2}, opt.Some(reasons.PermissionDenied)},
-		{"1B_mode2_viewer_grant", viewerLP, authz.SysviewRequirement{View: "tokens", Category: authz.Category1B, Mode: mode2}, opt.None[reasons.Error]()},
-		{"1B_mode3_invalid", adminLP, authz.SysviewRequirement{View: "tokens", Category: authz.Category1B, Mode: mode3}, opt.Some(reasons.InvalidRequest)},
+		{"1B_mode1_invalid", adminLP, authz.SysviewRequirement{View: tokensView, Category: authz.Category1B, Mode: mode1A}, opt.Some(reasons.InvalidRequest)},
+		{"1B_mode2_admin", adminLP, authz.SysviewRequirement{View: tokensView, Category: authz.Category1B, Mode: mode2}, opt.None[reasons.Error]()},
+		{"1B_mode2_read_all_denied", readAllLP, authz.SysviewRequirement{View: tokensView, Category: authz.Category1B, Mode: mode2}, opt.Some(reasons.PermissionDenied)},
+		{"1B_mode2_viewer_grant", viewerLP, authz.SysviewRequirement{View: tokensView, Category: authz.Category1B, Mode: mode2}, opt.None[reasons.Error]()},
+		{"1B_mode3_invalid", adminLP, authz.SysviewRequirement{View: tokensView, Category: authz.Category1B, Mode: mode3}, opt.Some(reasons.InvalidRequest)},
 
-		{"2_mode1_invalid", adminLP, authz.SysviewRequirement{View: "server", Category: authz.Category2, Mode: mode1A}, opt.Some(reasons.InvalidRequest)},
-		{"2_mode2_admin", adminLP, authz.SysviewRequirement{View: "server", Category: authz.Category2, Mode: mode2}, opt.None[reasons.Error]()},
-		{"2_mode2_read_all_denied", readAllLP, authz.SysviewRequirement{View: "server", Category: authz.Category2, Mode: mode2}, opt.Some(reasons.PermissionDenied)},
-		{"2_mode2_viewer_grant", viewerLP, authz.SysviewRequirement{View: "server", Category: authz.Category2, Mode: mode2}, opt.None[reasons.Error]()},
-		{"2_mode3_invalid", adminLP, authz.SysviewRequirement{View: "server", Category: authz.Category2, Mode: mode3}, opt.Some(reasons.InvalidRequest)},
+		{"2_mode1_invalid", adminLP, authz.SysviewRequirement{View: serverView, Category: authz.Category2, Mode: mode1A}, opt.Some(reasons.InvalidRequest)},
+		{"2_mode2_admin", adminLP, authz.SysviewRequirement{View: serverView, Category: authz.Category2, Mode: mode2}, opt.None[reasons.Error]()},
+		{"2_mode2_read_all_denied", readAllLP, authz.SysviewRequirement{View: serverView, Category: authz.Category2, Mode: mode2}, opt.Some(reasons.PermissionDenied)},
+		{"2_mode2_viewer_grant", viewerLP, authz.SysviewRequirement{View: serverView, Category: authz.Category2, Mode: mode2}, opt.None[reasons.Error]()},
+		{"2_mode3_invalid", adminLP, authz.SysviewRequirement{View: serverView, Category: authz.Category2, Mode: mode3}, opt.Some(reasons.InvalidRequest)},
 
-		{"3A_mode1_own_tenant", boundLP, authz.SysviewRequirement{View: "table_tenants", Category: authz.Category3A, Mode: mode1A}, opt.None[reasons.Error]()},
-		{"3A_mode1_foreign_tenant", boundLP, authz.SysviewRequirement{View: "table_tenants", Category: authz.Category3A, Mode: mode1B}, opt.Some(reasons.PermissionDenied)},
-		{"3A_mode2_invalid", adminLP, authz.SysviewRequirement{View: "table_tenants", Category: authz.Category3A, Mode: mode2}, opt.Some(reasons.InvalidRequest)},
-		{"3A_mode3_monitor", monitorLP, authz.SysviewRequirement{View: "table_tenants", Category: authz.Category3A, Mode: mode3}, opt.None[reasons.Error]()},
-		{"3A_mode3_viewer_denied", viewerLP, authz.SysviewRequirement{View: "table_tenants", Category: authz.Category3A, Mode: mode3}, opt.Some(reasons.PermissionDenied)},
-		{"3A_mode3_bound_denied", boundLP, authz.SysviewRequirement{View: "table_tenants", Category: authz.Category3A, Mode: mode3}, opt.Some(reasons.PermissionDenied)},
+		{"3A_mode1_own_tenant", boundLP, authz.SysviewRequirement{View: tableTenantsView, Category: authz.Category3A, Mode: mode1A}, opt.None[reasons.Error]()},
+		{"3A_mode1_bound_no_select", boundNoGrantLP, authz.SysviewRequirement{View: tableTenantsView, Category: authz.Category3A, Mode: mode1A}, opt.Some(reasons.PermissionDenied)},
+		{"3A_mode1_any_tenant_no_select", anyTenantLP, authz.SysviewRequirement{View: tableTenantsView, Category: authz.Category3A, Mode: mode1A}, opt.Some(reasons.PermissionDenied)},
+		{"3A_mode1_foreign_tenant", boundLP, authz.SysviewRequirement{View: tableTenantsView, Category: authz.Category3A, Mode: mode1B}, opt.Some(reasons.PermissionDenied)},
+		{"3A_mode2_invalid", adminLP, authz.SysviewRequirement{View: tableTenantsView, Category: authz.Category3A, Mode: mode2}, opt.Some(reasons.InvalidRequest)},
+		{"3A_mode3_monitor", monitorLP, authz.SysviewRequirement{View: tableTenantsView, Category: authz.Category3A, Mode: mode3}, opt.None[reasons.Error]()},
+		{"3A_mode3_viewer_denied", viewerLP, authz.SysviewRequirement{View: tableTenantsView, Category: authz.Category3A, Mode: mode3}, opt.Some(reasons.PermissionDenied)},
+		{"3A_mode3_bound_denied", boundLP, authz.SysviewRequirement{View: tableTenantsView, Category: authz.Category3A, Mode: mode3}, opt.Some(reasons.PermissionDenied)},
 
-		{"3B_mode1_invalid", adminLP, authz.SysviewRequirement{View: "tenant_fences", Category: authz.Category3B, Mode: mode1A}, opt.Some(reasons.InvalidRequest)},
-		{"3B_mode2_invalid", adminLP, authz.SysviewRequirement{View: "tenant_fences", Category: authz.Category3B, Mode: mode2}, opt.Some(reasons.InvalidRequest)},
-		{"3B_mode3_monitor", monitorLP, authz.SysviewRequirement{View: "tenant_fences", Category: authz.Category3B, Mode: mode3}, opt.None[reasons.Error]()},
-		{"3B_mode3_viewer_denied", viewerLP, authz.SysviewRequirement{View: "tenant_fences", Category: authz.Category3B, Mode: mode3}, opt.Some(reasons.PermissionDenied)},
-		{"3B_mode3_bound_denied", boundLP, authz.SysviewRequirement{View: "tenant_fences", Category: authz.Category3B, Mode: mode3}, opt.Some(reasons.PermissionDenied)},
+		{"3B_mode1_invalid", adminLP, authz.SysviewRequirement{View: fencesView, Category: authz.Category3B, Mode: mode1A}, opt.Some(reasons.InvalidRequest)},
+		{"3B_mode2_invalid", adminLP, authz.SysviewRequirement{View: fencesView, Category: authz.Category3B, Mode: mode2}, opt.Some(reasons.InvalidRequest)},
+		{"3B_mode3_monitor", monitorLP, authz.SysviewRequirement{View: fencesView, Category: authz.Category3B, Mode: mode3}, opt.None[reasons.Error]()},
+		{"3B_mode3_viewer_denied", viewerLP, authz.SysviewRequirement{View: fencesView, Category: authz.Category3B, Mode: mode3}, opt.Some(reasons.PermissionDenied)},
+		{"3B_mode3_bound_denied", boundLP, authz.SysviewRequirement{View: fencesView, Category: authz.Category3B, Mode: mode3}, opt.Some(reasons.PermissionDenied)},
 
-		{"4_mode1_own_tenant", boundLP, authz.SysviewRequirement{View: "jobs", Category: authz.Category4, Mode: mode1A}, opt.None[reasons.Error]()},
-		{"4_mode1_foreign_tenant", boundLP, authz.SysviewRequirement{View: "jobs", Category: authz.Category4, Mode: mode1B}, opt.Some(reasons.PermissionDenied)},
-		{"4_mode2_bound_denied", boundLP, authz.SysviewRequirement{View: "jobs", Category: authz.Category4, Mode: mode2}, opt.Some(reasons.PermissionDenied)},
-		{"4_mode2_viewer_grant", viewerLP, authz.SysviewRequirement{View: "jobs", Category: authz.Category4, Mode: mode2}, opt.None[reasons.Error]()},
-		{"4_mode3_monitor", monitorLP, authz.SysviewRequirement{View: "jobs", Category: authz.Category4, Mode: mode3}, opt.None[reasons.Error]()},
-		{"4_mode3_viewer_denied", viewerLP, authz.SysviewRequirement{View: "jobs", Category: authz.Category4, Mode: mode3}, opt.Some(reasons.PermissionDenied)},
-		{"4_mode3_bound_denied", boundLP, authz.SysviewRequirement{View: "jobs", Category: authz.Category4, Mode: mode3}, opt.Some(reasons.PermissionDenied)},
+		{"4_mode1_own_tenant", boundLP, authz.SysviewRequirement{View: jobsView, Category: authz.Category4, Mode: mode1A}, opt.None[reasons.Error]()},
+		{"4_mode1_bound_no_select", boundNoGrantLP, authz.SysviewRequirement{View: jobsView, Category: authz.Category4, Mode: mode1A}, opt.Some(reasons.PermissionDenied)},
+		{"4_mode1_any_tenant_no_select", anyTenantLP, authz.SysviewRequirement{View: jobsView, Category: authz.Category4, Mode: mode1A}, opt.Some(reasons.PermissionDenied)},
+		{"4_mode1_foreign_tenant", boundLP, authz.SysviewRequirement{View: jobsView, Category: authz.Category4, Mode: mode1B}, opt.Some(reasons.PermissionDenied)},
+		{"4_mode2_bound_denied", boundLP, authz.SysviewRequirement{View: jobsView, Category: authz.Category4, Mode: mode2}, opt.Some(reasons.PermissionDenied)},
+		{"4_mode2_viewer_grant", viewerLP, authz.SysviewRequirement{View: jobsView, Category: authz.Category4, Mode: mode2}, opt.None[reasons.Error]()},
+		{"4_mode3_monitor", monitorLP, authz.SysviewRequirement{View: jobsView, Category: authz.Category4, Mode: mode3}, opt.None[reasons.Error]()},
+		{"4_mode3_viewer_denied", viewerLP, authz.SysviewRequirement{View: jobsView, Category: authz.Category4, Mode: mode3}, opt.Some(reasons.PermissionDenied)},
+		{"4_mode3_bound_denied", boundLP, authz.SysviewRequirement{View: jobsView, Category: authz.Category4, Mode: mode3}, opt.Some(reasons.PermissionDenied)},
 
-		{"zero_mode_invalid", boundLP, authz.SysviewRequirement{View: "jobs", Category: authz.Category4}, opt.Some(reasons.InvalidRequest)},
-		{"unspecified_category_internal", boundLP, authz.SysviewRequirement{View: "tables", Category: authz.CategoryUnspecified, Mode: mode2}, opt.Some(reasons.Internal)},
+		{"zero_mode_invalid", boundLP, authz.SysviewRequirement{View: jobsView, Category: authz.Category4}, opt.Some(reasons.InvalidRequest)},
+		{"unspecified_category_internal", boundLP, authz.SysviewRequirement{View: tablesView, Category: authz.CategoryUnspecified, Mode: mode2}, opt.Some(reasons.Internal)},
+		{"unknown_category_internal", adminLP, authz.SysviewRequirement{View: tablesView, Category: authz.SystemViewCategory(255), Mode: mode2}, opt.Some(reasons.Internal)},
+		{"invalid_view_zero_admin_mode2", adminLP, authz.SysviewRequirement{View: zeroView, Category: authz.Category1A, Mode: mode2}, opt.Some(reasons.Internal)},
+		{"invalid_view_zero_admin_mode3", adminLP, authz.SysviewRequirement{View: zeroView, Category: authz.Category3B, Mode: mode3}, opt.Some(reasons.Internal)},
+		{"invalid_view_zero_monitor_mode3", monitorLP, authz.SysviewRequirement{View: zeroView, Category: authz.Category3A, Mode: mode3}, opt.Some(reasons.Internal)},
+		{"invalid_view_zero_read_all_mode2", readAllLP, authz.SysviewRequirement{View: zeroView, Category: authz.Category1A, Mode: mode2}, opt.Some(reasons.Internal)},
+		{"invalid_view_zero_viewer_mode2", viewerLP, authz.SysviewRequirement{View: zeroView, Category: authz.Category1A, Mode: mode2}, opt.Some(reasons.Internal)},
+		{"invalid_view_upper_admin_mode2", adminLP, authz.SysviewRequirement{View: upperView, Category: authz.Category1A, Mode: mode2}, opt.Some(reasons.Internal)},
+		{"invalid_view_upper_monitor_mode3", monitorLP, authz.SysviewRequirement{View: upperView, Category: authz.Category3B, Mode: mode3}, opt.Some(reasons.Internal)},
+		{"invalid_view_upper_read_all_mode2", readAllLP, authz.SysviewRequirement{View: upperView, Category: authz.Category1A, Mode: mode2}, opt.Some(reasons.Internal)},
+		{"invalid_view_upper_bound_no_grant_mode1", boundNoGrantLP, authz.SysviewRequirement{View: upperView, Category: authz.Category4, Mode: mode1A}, opt.Some(reasons.Internal)},
 	} {
 		err := AuthorizeSysview(tc.lp, tc.req)
 		if want, hasWant := tc.want.Get(); hasWant {

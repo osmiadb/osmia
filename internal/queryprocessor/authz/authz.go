@@ -23,6 +23,8 @@
 //     credentials as a sealed union so the two cannot coexist.
 //   - RequiredPrivilege carries a sealed PrivilegeTarget so target-specific
 //     fields cannot be omitted or combined across target kinds.
+//   - Named-object and system-view PrivilegeTarget constructors accept only
+//     non-zero types.ValidName values passing types.CheckName.
 package authz
 
 import (
@@ -445,41 +447,30 @@ type PrivilegeTarget struct {
 }
 
 type privilegeTargetKind interface {
-	isPrivilegeTarget()
 	acceptPrivilegeTarget(privilegeTargetVisitor)
 }
 
 type privilegeTargetVisitor interface {
 	instance()
-	schema(string)
+	schema(types.ValidName)
 	tenantType(ids.TenantTypeID)
-	table(schema, name string)
-	stream(schema, name string)
-	queue(schema, name string)
-	consumer(schema, name string)
-	schedule(schema, name string)
-	systemView(view string)
+	table(schema, name types.ValidName)
+	stream(schema, name types.ValidName)
+	queue(schema, name types.ValidName)
+	consumer(schema, name types.ValidName)
+	schedule(schema, name types.ValidName)
+	systemView(view types.ValidName)
 }
 
 type instanceTarget struct{}
-type schemaTarget struct{ schema string }
+type schemaTarget struct{ schema types.ValidName }
 type tenantTypeTarget struct{ id ids.TenantTypeID }
-type tableTarget struct{ schema, name string }
-type streamTarget struct{ schema, name string }
-type queueTarget struct{ schema, name string }
-type consumerTarget struct{ schema, name string }
-type scheduleTarget struct{ schema, name string }
-type systemViewTarget struct{ view string }
-
-func (instanceTarget) isPrivilegeTarget()   {}
-func (schemaTarget) isPrivilegeTarget()     {}
-func (tenantTypeTarget) isPrivilegeTarget() {}
-func (tableTarget) isPrivilegeTarget()      {}
-func (streamTarget) isPrivilegeTarget()     {}
-func (queueTarget) isPrivilegeTarget()      {}
-func (consumerTarget) isPrivilegeTarget()   {}
-func (scheduleTarget) isPrivilegeTarget()   {}
-func (systemViewTarget) isPrivilegeTarget() {}
+type tableTarget struct{ schema, name types.ValidName }
+type streamTarget struct{ schema, name types.ValidName }
+type queueTarget struct{ schema, name types.ValidName }
+type consumerTarget struct{ schema, name types.ValidName }
+type scheduleTarget struct{ schema, name types.ValidName }
+type systemViewTarget struct{ view types.ValidName }
 
 func (instanceTarget) acceptPrivilegeTarget(v privilegeTargetVisitor)     { v.instance() }
 func (t schemaTarget) acceptPrivilegeTarget(v privilegeTargetVisitor)     { v.schema(t.schema) }
@@ -498,14 +489,14 @@ func (t systemViewTarget) acceptPrivilegeTarget(v privilegeTargetVisitor) {
 //exhaustruct:enforce
 type PrivilegeTargetCases[R any] struct {
 	Instance   func() R
-	Schema     func(schema string) R
+	Schema     func(schema types.ValidName) R
 	TenantType func(ids.TenantTypeID) R
-	Table      func(schema, name string) R
-	Stream     func(schema, name string) R
-	Queue      func(schema, name string) R
-	Consumer   func(schema, name string) R
-	Schedule   func(schema, name string) R
-	SystemView func(view string) R
+	Table      func(schema, name types.ValidName) R
+	Stream     func(schema, name types.ValidName) R
+	Queue      func(schema, name types.ValidName) R
+	Consumer   func(schema, name types.ValidName) R
+	Schedule   func(schema, name types.ValidName) R
+	SystemView func(view types.ValidName) R
 }
 
 type privilegeTargetMatcher[R any] struct {
@@ -514,26 +505,30 @@ type privilegeTargetMatcher[R any] struct {
 }
 
 func (m *privilegeTargetMatcher[R]) instance()                      { m.out = m.cases.Instance() }
-func (m *privilegeTargetMatcher[R]) schema(s string)                { m.out = m.cases.Schema(s) }
+func (m *privilegeTargetMatcher[R]) schema(s types.ValidName)       { m.out = m.cases.Schema(s) }
 func (m *privilegeTargetMatcher[R]) tenantType(id ids.TenantTypeID) { m.out = m.cases.TenantType(id) }
-func (m *privilegeTargetMatcher[R]) table(s, n string)              { m.out = m.cases.Table(s, n) }
-func (m *privilegeTargetMatcher[R]) stream(s, n string)             { m.out = m.cases.Stream(s, n) }
-func (m *privilegeTargetMatcher[R]) queue(s, n string)              { m.out = m.cases.Queue(s, n) }
-func (m *privilegeTargetMatcher[R]) consumer(s, n string)           { m.out = m.cases.Consumer(s, n) }
-func (m *privilegeTargetMatcher[R]) schedule(s, n string)           { m.out = m.cases.Schedule(s, n) }
-func (m *privilegeTargetMatcher[R]) systemView(v string)            { m.out = m.cases.SystemView(v) }
+func (m *privilegeTargetMatcher[R]) table(s, n types.ValidName)     { m.out = m.cases.Table(s, n) }
+func (m *privilegeTargetMatcher[R]) stream(s, n types.ValidName)    { m.out = m.cases.Stream(s, n) }
+func (m *privilegeTargetMatcher[R]) queue(s, n types.ValidName)     { m.out = m.cases.Queue(s, n) }
+func (m *privilegeTargetMatcher[R]) consumer(s, n types.ValidName)  { m.out = m.cases.Consumer(s, n) }
+func (m *privilegeTargetMatcher[R]) schedule(s, n types.ValidName)  { m.out = m.cases.Schedule(s, n) }
+func (m *privilegeTargetMatcher[R]) systemView(v types.ValidName)   { m.out = m.cases.SystemView(v) }
 
-func validSchemaObject(schema string, kind dberr.ConstMsg, name string) bool {
-	return types.CheckName("schema", schema) == nil && types.CheckName(kind, name) == nil
+func validObjectName(kind dberr.ConstMsg, name types.ValidName) bool {
+	return name != (types.ValidName{}) && types.CheckName(kind, name.String()) == nil
+}
+
+func validSchemaObject(schema types.ValidName, kind dberr.ConstMsg, name types.ValidName) bool {
+	return validObjectName("schema", schema) && validObjectName(kind, name)
 }
 
 // InstanceTarget returns the instance-wide PrivilegeTarget.
 func InstanceTarget() PrivilegeTarget { return PrivilegeTarget{impl: instanceTarget{}} }
 
 // SchemaTarget returns a PrivilegeTarget for schema, or the zero value if
-// schema is not a valid object name.
-func SchemaTarget(schema string) PrivilegeTarget {
-	if types.CheckName("schema", schema) != nil {
+// schema is zero or not a valid object name.
+func SchemaTarget(schema types.ValidName) PrivilegeTarget {
+	if !validObjectName("schema", schema) {
 		return PrivilegeTarget{}
 	}
 	return PrivilegeTarget{impl: schemaTarget{schema: schema}}
@@ -549,8 +544,8 @@ func TenantTypeTarget(id ids.TenantTypeID) PrivilegeTarget {
 }
 
 // TableTarget returns a PrivilegeTarget for schema.name, or the zero value if
-// either name is invalid.
-func TableTarget(schema, name string) PrivilegeTarget {
+// either name is zero or invalid.
+func TableTarget(schema, name types.ValidName) PrivilegeTarget {
 	if !validSchemaObject(schema, "table", name) {
 		return PrivilegeTarget{}
 	}
@@ -558,8 +553,8 @@ func TableTarget(schema, name string) PrivilegeTarget {
 }
 
 // StreamTarget returns a PrivilegeTarget for schema.name, or the zero value if
-// either name is invalid.
-func StreamTarget(schema, name string) PrivilegeTarget {
+// either name is zero or invalid.
+func StreamTarget(schema, name types.ValidName) PrivilegeTarget {
 	if !validSchemaObject(schema, "stream", name) {
 		return PrivilegeTarget{}
 	}
@@ -567,8 +562,8 @@ func StreamTarget(schema, name string) PrivilegeTarget {
 }
 
 // QueueTarget returns a PrivilegeTarget for schema.name, or the zero value if
-// either name is invalid.
-func QueueTarget(schema, name string) PrivilegeTarget {
+// either name is zero or invalid.
+func QueueTarget(schema, name types.ValidName) PrivilegeTarget {
 	if !validSchemaObject(schema, "queue", name) {
 		return PrivilegeTarget{}
 	}
@@ -576,8 +571,8 @@ func QueueTarget(schema, name string) PrivilegeTarget {
 }
 
 // ConsumerTarget returns a PrivilegeTarget for schema.name, or the zero value
-// if either name is invalid.
-func ConsumerTarget(schema, name string) PrivilegeTarget {
+// if either name is zero or invalid.
+func ConsumerTarget(schema, name types.ValidName) PrivilegeTarget {
 	if !validSchemaObject(schema, "consumer", name) {
 		return PrivilegeTarget{}
 	}
@@ -585,8 +580,8 @@ func ConsumerTarget(schema, name string) PrivilegeTarget {
 }
 
 // ScheduleTarget returns a PrivilegeTarget for schema.name, or the zero value
-// if either name is invalid.
-func ScheduleTarget(schema, name string) PrivilegeTarget {
+// if either name is zero or invalid.
+func ScheduleTarget(schema, name types.ValidName) PrivilegeTarget {
 	if !validSchemaObject(schema, "schedule", name) {
 		return PrivilegeTarget{}
 	}
@@ -594,9 +589,9 @@ func ScheduleTarget(schema, name string) PrivilegeTarget {
 }
 
 // SystemViewTarget returns a PrivilegeTarget for the system view named view,
-// or the zero value if view is empty.
-func SystemViewTarget(view string) PrivilegeTarget {
-	if view == "" {
+// or the zero value if view is zero or not a valid object name.
+func SystemViewTarget(view types.ValidName) PrivilegeTarget {
+	if !validObjectName("system view", view) {
 		return PrivilegeTarget{}
 	}
 	return PrivilegeTarget{impl: systemViewTarget{view: view}}
@@ -734,7 +729,7 @@ func (m SysviewMode) Match[R any](cases SysviewModeCases[R]) R {
 
 // SysviewRequirement describes the access check for reading a system view.
 type SysviewRequirement struct {
-	View     string
+	View     types.ValidName
 	Category SystemViewCategory
 	Mode     SysviewMode
 }

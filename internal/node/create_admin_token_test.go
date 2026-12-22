@@ -2,20 +2,30 @@ package node
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io/fs"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/node/internal/atomicfile"
 	"github.com/osmiadb/osmia/internal/node/internal/tokenuse"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
@@ -701,5 +711,253 @@ func TestCreateAdminTokenCloseErrorWrapsAndSkipsRename(t *testing.T) {
 	}
 	if !bytes.Equal(afterRaw, origRaw) {
 		t.Fatal("admin-token changed despite closeAll(true) error")
+	}
+}
+
+func TestCreateAdminTokenCommitFaultRemovesTemp(t *testing.T) {
+	mem := vfs.NewMem()
+	dir := "data"
+	clk := clock.NewVirtual(clock.Real{})
+	initAdminNode(t, mem, dir, clk)
+	tokenPath := filepath.Join(dir, AdminTokenFileName)
+	tmpPath := tokenPath + ".tmp"
+	origRaw, err := vfs.ReadFile(mem, tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const replacedMsg = "the admin token was replaced, and the old token no longer works; run osmia create-admin-token again"
+	walPrefix := filepath.ToSlash(filepath.Join(dir, WALDir)) + "/"
+	injected := errors.New("injected WAL sync failure")
+	var (
+		tmpSynced atomic.Bool
+		hit       atomic.Bool
+	)
+	hooked := &vfstest.HookFS{
+		Base: mem,
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			f, err := base.Create(name)
+			if err != nil || name != tmpPath {
+				return f, err
+			}
+			return &vfstest.HookFile{
+				Base: f,
+				OnSync: func(bf vfs.File) error {
+					if err := bf.Sync(); err != nil {
+						return err
+					}
+					tmpSynced.Store(true)
+					return nil
+				},
+			}, nil
+		},
+		OnOpenReadWrite: func(base vfs.FS, name string) (vfs.File, error) {
+			f, err := base.OpenReadWrite(name)
+			if err != nil || !strings.HasPrefix(filepath.ToSlash(name), walPrefix) {
+				return f, err
+			}
+			return &vfstest.HookFile{
+				Base: f,
+				OnSync: func(bf vfs.File) error {
+					if tmpSynced.Load() {
+						hit.Store(true)
+						return injected
+					}
+					return bf.Sync()
+				},
+			}, nil
+		},
+	}
+
+	_, err = CreateAdminToken(t.Context(), hooked, dir, clk)
+	if err == nil {
+		t.Fatal("CreateAdminToken succeeded despite WAL sync failure")
+	}
+	if !hit.Load() {
+		t.Fatal("WAL sync fault hook was never triggered")
+	}
+	if !errors.Is(err, injected) {
+		t.Fatalf("CreateAdminToken error = %v, want %v", err, injected)
+	}
+	if strings.Contains(err.Error(), replacedMsg) {
+		t.Fatalf("pre-commit WAL sync error falsely reported replacement: %q", err.Error())
+	}
+	if _, serr := mem.Stat(tmpPath); !errors.Is(serr, fs.ErrNotExist) {
+		t.Fatalf("temp file %s remained after commit error: %v", tmpPath, serr)
+	}
+	afterRaw, err := vfs.ReadFile(mem, tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(afterRaw, origRaw) {
+		t.Fatal("admin-token changed after commit error")
+	}
+}
+
+type pauseMetaApplyLog struct {
+	journal.Log
+	armed       atomic.Bool
+	enteredOnce sync.Once
+	entered     chan struct{}
+	releaseOnce sync.Once
+	release     chan struct{}
+}
+
+func newPauseMetaApplyLog(base journal.Log) *pauseMetaApplyLog {
+	return &pauseMetaApplyLog{
+		Log:     base,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (l *pauseMetaApplyLog) open() {
+	l.releaseOnce.Do(func() { close(l.release) })
+}
+
+func (l *pauseMetaApplyLog) Run(ctx context.Context, sm journal.StateMachine) error {
+	return l.Log.Run(ctx, pauseMetaApplySM{StateMachine: sm, log: l})
+}
+
+type pauseMetaApplySM struct {
+	journal.StateMachine
+	log *pauseMetaApplyLog
+}
+
+func (m pauseMetaApplySM) Apply(lsn logentry.LSN, data []byte) error {
+	if m.log.armed.Load() {
+		m.log.enteredOnce.Do(func() { close(m.log.entered) })
+		<-m.log.release
+	}
+	return m.StateMachine.Apply(lsn, data)
+}
+
+func TestFinishAdminTokenRotationWrapsPostCommitErrors(t *testing.T) {
+	const replacedMsg = "the admin token was replaced, and the old token no longer works; run osmia create-admin-token again"
+	injected := errors.New("injected fatal node failure")
+	for _, tc := range []struct {
+		name    string
+		wantErr error
+		trigger func(cancel context.CancelFunc, n *Node)
+	}{
+		{
+			name:    "canceled_ctx_during_apply_wait",
+			wantErr: context.Canceled,
+			trigger: func(cancel context.CancelFunc, _ *Node) { cancel() },
+		},
+		{
+			name:    "node_failure_during_apply_wait",
+			wantErr: injected,
+			trigger: func(_ context.CancelFunc, n *Node) { n.recordFailure(injected) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := vfs.NewMem()
+			dir := "data"
+			clk := clock.NewVirtual(clock.Real{})
+			initAdminNode(t, mem, dir, clk)
+			tokenPath := filepath.Join(dir, AdminTokenFileName)
+			tmpPath := tokenPath + ".tmp"
+			origRaw, err := vfs.ReadFile(mem, tokenPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			h, _, _ := testHalter()
+			ex := background.New(background.Options{Clock: clk, Stepped: true})
+			cl, err := commitlog.Open(mem, filepath.Join(dir, WALDir), commitlog.Options{
+				Clock:    clk,
+				Executor: ex,
+			})
+			if err != nil {
+				_ = ex.Close()
+				t.Fatalf("commitlog.Open: %v", err)
+			}
+			logs := make(map[ids.ShardID]journal.Log, len(AllShardIDs()))
+			var pause *pauseMetaApplyLog
+			for _, id := range AllShardIDs() {
+				l, err := cl.Shard(id)
+				if err != nil {
+					_ = cl.Close()
+					_ = ex.Close()
+					t.Fatalf("cl.Shard(%q): %v", id, err)
+				}
+				if id == shardmap.MetaID {
+					pause = newPauseMetaApplyLog(l)
+					logs[id] = pause
+					continue
+				}
+				logs[id] = l
+			}
+			n, err := Open(Options{
+				FS:          mem,
+				Dir:         dir,
+				Clock:       clk,
+				Stop:        h.Stop,
+				Executor:    ex,
+				Journals:    logs,
+				AuthEnabled: true,
+			})
+			if err != nil {
+				_ = cl.Close()
+				_ = ex.Close()
+				t.Fatalf("Open: %v", err)
+			}
+			defer pause.open()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			closeAll := func(checkpoint bool) error {
+				pause.open()
+				return errors.Join(n.Close(context.WithoutCancel(ctx), checkpoint), cl.Close(), ex.Close())
+			}
+			removeTemp := func(cause error) error {
+				if rerr := mem.Remove(tmpPath); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+					return errors.Join(cause, fmt.Errorf("remove temp file %s: %w", tmpPath, rerr))
+				}
+				return cause
+			}
+
+			if _, err := n.Lead(t.Context()); err != nil {
+				_ = closeAll(false)
+				t.Fatal(err)
+			}
+			raw, _, err := fencetoken.GenerateStaticToken(rand.Reader)
+			if err != nil {
+				_ = closeAll(false)
+				t.Fatal(err)
+			}
+			if err := atomicfile.WriteTemp(mem, tokenPath, []byte(raw)); err != nil {
+				_ = closeAll(false)
+				t.Fatal(err)
+			}
+			digest := authz.NewTokenDigest(sha256.Sum256([]byte(raw)))
+			pause.armed.Store(true)
+			lsn, err := n.commitAdminToken(t.Context(), digest, clk.Now(), adminForceRotate)
+			if err != nil {
+				_ = closeAll(false)
+				t.Fatalf("commitAdminToken: %v", err)
+			}
+			<-pause.entered
+
+			tc.trigger(cancel, n)
+			err = n.finishAdminTokenRotation(ctx, mem, dir, tokenPath, lsn, closeAll, removeTemp)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("finishAdminTokenRotation error = %v, want %v", err, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), replacedMsg) {
+				t.Fatalf("finishAdminTokenRotation error = %q, want post-commit guidance %q", err.Error(), replacedMsg)
+			}
+			if _, serr := mem.Stat(tmpPath); !errors.Is(serr, fs.ErrNotExist) {
+				t.Fatalf("temp file %s remained after post-commit error: %v", tmpPath, serr)
+			}
+			afterRaw, err := vfs.ReadFile(mem, tokenPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(afterRaw, origRaw) {
+				t.Fatal("admin-token changed after post-commit error")
+			}
+		})
 	}
 }

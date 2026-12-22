@@ -93,7 +93,7 @@ type commandFlag struct {
 	boolean bool
 }
 
-// errHelp is returned by parseRemote when the arguments ask for help. Help
+// errHelp is returned by parseCommandOptions when the arguments ask for help. Help
 // wins over an error in the other arguments.
 var errHelp = errors.New("help")
 

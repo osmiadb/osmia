@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -27,6 +29,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -284,6 +287,8 @@ func TestReadyCLIRefusesInvalidArguments(t *testing.T) {
 		{args: []string{"--addr", "host name:7600"}},
 		{args: []string{"--addr", "host\n:7600"}},
 		{args: []string{"--addr", "host%2f:7600"}},
+		{args: []string{"--addr", "host\\x:7600"}},
+		{args: []string{"--addr", "host\x01x:7600"}},
 	} {
 		var stdout, stderr bytes.Buffer
 		args := append([]string{"ready"}, tc.args...)
@@ -397,56 +402,76 @@ func TestDatabaseClientRefusesRedirects(t *testing.T) {
 	}
 }
 
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type stalledBody struct {
+	ctx context.Context
+}
+
+func (b stalledBody) Read(_ []byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (stalledBody) Close() error { return nil }
+
 func TestReadyCLIStalledBodyAndTimeout(t *testing.T) {
-	if readyTimeout != 5*time.Second {
-		t.Fatalf("readyTimeout = %v, want 5s", readyTimeout)
-	}
+	t.Run("stalled_200_times_out_at_5s", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := clock.Real{}
+			start := clk.Now()
+			var stdout, stderr bytes.Buffer
+			code := runReadyWithTransport(t.Context(), []string{"--addr", "127.0.0.1:7600"}, IO{
+				Stdout:    &stdout,
+				Stderr:    &stderr,
+				LookupEnv: noEnv,
+			}, roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       stalledBody{ctx: req.Context()},
+					Header:     make(http.Header),
+					Request:    req,
+				}, nil
+			}))
+			elapsed := clk.Now().Sub(start)
+			if code != clidefs.ExitCode1 || stdout.Len() != 0 || stderr.Len() == 0 {
+				t.Fatalf("stalled 200 body = (code=%d, out=%q, err=%q), want (1, \"\", non-empty)", code.Code(), stdout.String(), stderr.String())
+			}
+			if elapsed != 5*time.Second {
+				t.Fatalf("stalled 200 body elapsed = %v, want 5s", elapsed)
+			}
+		})
+	})
 
-	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
+	t.Run("truncated_200_body", func(t *testing.T) {
+		truncated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			conn, buf, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\nhi")
+			_ = buf.Flush()
+			_ = conn.Close()
+		}))
+		t.Cleanup(truncated.Close)
+
+		var stdout, stderr bytes.Buffer
+		code := Run(t.Context(), []string{"ready", "--addr", truncated.Listener.Addr().String()}, IO{
+			Stdout:    &stdout,
+			Stderr:    &stderr,
+			LookupEnv: noEnv,
+		})
+		if code != clidefs.ExitCode1 || stdout.Len() != 0 || stderr.Len() == 0 {
+			t.Fatalf("truncated 200 body = (code=%d, out=%q, err=%q), want (1, \"\", non-empty)", code.Code(), stdout.String(), stderr.String())
 		}
-		<-r.Context().Done()
-	}))
-	t.Cleanup(stalled.Close)
-
-	var stdout, stderr bytes.Buffer
-	code := runReadyWithTimeout(t.Context(), []string{"--addr", stalled.Listener.Addr().String()}, IO{
-		Stdout:    &stdout,
-		Stderr:    &stderr,
-		LookupEnv: noEnv,
-	}, 50*time.Millisecond)
-	if code != clidefs.ExitCode1 || stdout.Len() != 0 || stderr.Len() == 0 {
-		t.Fatalf("stalled 200 body = (code=%d, out=%q, err=%q), want (1, \"\", non-empty)", code.Code(), stdout.String(), stderr.String())
-	}
-
-	truncated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		hj, ok := w.(http.Hijacker)
-		if !ok {
-			http.Error(w, "no hijack", http.StatusInternalServerError)
-			return
-		}
-		conn, buf, err := hj.Hijack()
-		if err != nil {
-			return
-		}
-		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\nhi")
-		_ = buf.Flush()
-		_ = conn.Close()
-	}))
-	t.Cleanup(truncated.Close)
-
-	stdout.Reset()
-	stderr.Reset()
-	code = runReadyWithTimeout(t.Context(), []string{"--addr", truncated.Listener.Addr().String()}, IO{
-		Stdout:    &stdout,
-		Stderr:    &stderr,
-		LookupEnv: noEnv,
-	}, time.Second)
-	if code != clidefs.ExitCode1 || stdout.Len() != 0 || stderr.Len() == 0 {
-		t.Fatalf("truncated 200 body = (code=%d, out=%q, err=%q), want (1, \"\", non-empty)", code.Code(), stdout.String(), stderr.String())
-	}
+	})
 }
 
 func TestSQLRejectsEmptyTLSCAPathAndBadAddr(t *testing.T) {
@@ -482,12 +507,50 @@ func TestBaseURLHandlesIPv6Zone(t *testing.T) {
 	if err := checkAddr(addr); err != nil {
 		t.Fatalf("checkAddr(%q) = %v, want nil", addr, err)
 	}
-	u := url.URL{Scheme: "http", Host: addr, Path: "/readyz"}
-	parsed, err := url.Parse(u.String())
-	if err != nil {
-		t.Fatalf("url.Parse(%q) = %v", u.String(), err)
+	for _, tc := range []struct {
+		scheme string
+		path   string
+		want   string
+	}{
+		{"http", "/readyz", "http://[fe80::1%25lo]:7600/readyz"},
+		{"https", "", "https://[fe80::1%25lo]:7600"},
+	} {
+		got := baseURL(tc.scheme, addr, tc.path)
+		if got != tc.want {
+			t.Fatalf("baseURL(%q, %q, %q) = %q, want %q", tc.scheme, addr, tc.path, got, tc.want)
+		}
+		parsed, err := url.Parse(got)
+		if err != nil || parsed.String() != tc.want {
+			t.Fatalf("url.Parse(%q) = (%v, %v), want %q", got, parsed, err, tc.want)
+		}
 	}
-	if got := parsed.String(); got != "http://[fe80::1%25lo]:7600/readyz" {
-		t.Fatalf("parsed URL = %q, want http://[fe80::1%%25lo]:7600/readyz", got)
+
+	stop := errors.New("stop transport")
+	var readyURL string
+	var stdout, stderr bytes.Buffer
+	code := runReadyWithTransport(t.Context(), []string{"--addr", addr, "--insecure"}, IO{
+		Stdout:    &stdout,
+		Stderr:    &stderr,
+		LookupEnv: noEnv,
+	}, roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		readyURL = req.URL.String()
+		return nil, stop
+	}))
+	if code != clidefs.ExitCode1 || readyURL != "http://[fe80::1%25lo]:7600/readyz" {
+		t.Fatalf("ready IPv6 zone = (code=%d, url=%q, err=%q), want (1, http://[fe80::1%%25lo]:7600/readyz)", code.Code(), readyURL, stderr.String())
+	}
+
+	var sqlURL string
+	db, closeIdle, err := newDatabaseClientWithTransport(remoteOptions{addr: addr, insecure: true}, nil, roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		sqlURL = req.URL.String()
+		return nil, stop
+	}))
+	if err != nil {
+		t.Fatalf("newDatabaseClientWithTransport: %v", err)
+	}
+	defer closeIdle()
+	_, _ = db.Query(t.Context(), &osmiav1.QueryRequest{Sql: "SELECT 1"})
+	if !strings.HasPrefix(sqlURL, "http://[fe80::1%25lo]:7600/") {
+		t.Fatalf("sql client URL = %q, want prefix http://[fe80::1%%25lo]:7600/", sqlURL)
 	}
 }

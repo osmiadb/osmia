@@ -95,32 +95,46 @@ func noRedirect(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
+// baseURL builds a URL string from scheme, host:port addr, and path so IPv6
+// zone identifiers such as %lo are percent-encoded as %25lo.
+func baseURL(scheme, addr, path string) string {
+	return (&url.URL{Scheme: scheme, Host: addr, Path: path}).String()
+}
+
 // newDatabaseClient returns a gRPC client configured for opts, its idle
 // connection cleanup function, or a usageError when TLS settings are invalid.
 func newDatabaseClient(opts remoteOptions, readFile func(string) ([]byte, error)) (osmiav1connect.DatabaseServiceClient, func(), error) {
+	return newDatabaseClientWithTransport(opts, readFile, nil)
+}
+
+func newDatabaseClientWithTransport(opts remoteOptions, readFile func(string) ([]byte, error), base http.RoundTripper) (osmiav1connect.DatabaseServiceClient, func(), error) {
 	scheme, tlsCfg, err := resolveTransport(opts, readFile, []string{"h2"})
 	if err != nil {
 		return nil, nil, err
 	}
-	var protocols http.Protocols
-	if tlsCfg != nil {
-		protocols.SetHTTP2(true)
-	} else {
-		protocols.SetUnencryptedHTTP2(true)
+	closeIdle := func() {}
+	rt := base
+	if rt == nil {
+		var protocols http.Protocols
+		if tlsCfg != nil {
+			protocols.SetHTTP2(true)
+		} else {
+			protocols.SetUnencryptedHTTP2(true)
+		}
+		tr := &http.Transport{
+			TLSClientConfig: tlsCfg,
+			Protocols:       &protocols,
+		}
+		rt = tr
+		closeIdle = tr.CloseIdleConnections
 	}
-	tr := &http.Transport{
-		TLSClientConfig: tlsCfg,
-		Protocols:       &protocols,
-	}
-	rt := http.RoundTripper(tr)
 	if opts.token.Raw() != "" {
-		rt = bearerRoundTripper{base: tr, token: opts.token}
+		rt = bearerRoundTripper{base: rt, token: opts.token}
 	}
 	hc := &http.Client{
 		Transport:     rt,
 		CheckRedirect: noRedirect,
 	}
-	u := url.URL{Scheme: scheme, Host: opts.addr}
-	cc := connect.NewClient(connecthttp.NewTransport(hc, u.String(), connecthttp.WithGRPC()))
-	return osmiav1connect.NewDatabaseServiceClient(cc), tr.CloseIdleConnections, nil
+	cc := connect.NewClient(connecthttp.NewTransport(hc, baseURL(scheme, opts.addr, ""), connecthttp.WithGRPC()))
+	return osmiav1connect.NewDatabaseServiceClient(cc), closeIdle, nil
 }

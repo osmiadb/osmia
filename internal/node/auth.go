@@ -123,10 +123,14 @@ func (n *Node) BootstrapAdmin(ctx context.Context, configured opt.Val[fencetoken
 		}
 		pathMsg = new(dberr.Sprintf("%s", dberr.IdentOf(adminTokenPath{path: tokenPath})))
 	}
-	if err := n.commitAdminToken(ctx, digest, now, adminBootstrap); err != nil {
+	lsn, err := n.commitAdminToken(ctx, digest, now, adminBootstrap)
+	if err != nil {
 		if errors.Is(err, errAdminAlreadyActive) {
 			return n.notifyMetaCatalog(n.meta)
 		}
+		return err
+	}
+	if err := n.waitShardAppliedLSN(ctx, n.meta, lsn); err != nil {
 		return err
 	}
 	if err := n.notifyMetaCatalog(n.meta); err != nil {
@@ -162,9 +166,9 @@ const (
 // with a checkpoint, and then atomically renames admin-token.tmp to
 // admin-token and syncs dir. On any error before the final rename, it removes
 // admin-token.tmp. Once the catalog replacement commits, any error during
-// observer notification, closing, renaming, or syncing dir wraps the cause to
-// state that the admin token was replaced, the old token no longer works, and
-// osmia create-admin-token must be run again.
+// waiting for apply, observer notification, closing, renaming, or syncing dir
+// wraps the cause to state that the admin token was replaced, the old token no
+// longer works, and osmia create-admin-token must be run again.
 func CreateAdminToken(ctx context.Context, fsys vfs.FS, dir string, clk clock.Clock) (string, error) {
 	if fsys == nil {
 		return "", errors.New("create admin token: filesystem is nil")
@@ -223,19 +227,43 @@ func CreateAdminToken(ctx context.Context, fsys vfs.FS, dir string, clk clock.Cl
 		}
 		return cause
 	}
-	if err := n.commitAdminToken(ctx, digest, clk.Now(), adminForceRotate); err != nil {
+	lsn, err := n.commitAdminToken(ctx, digest, clk.Now(), adminForceRotate)
+	if err != nil {
 		return "", removeTemp(errors.Join(err, closeAll(false)))
 	}
-	if err := n.notifyMetaCatalog(n.meta); err != nil {
-		return "", removeTemp(wrapAdminTokenReplaced(errors.Join(err, closeAll(false))))
-	}
-	if err := closeAll(true); err != nil {
-		return "", removeTemp(wrapAdminTokenReplaced(err))
-	}
-	if err := atomicfile.CommitTemp(fsys, dir, tokenPath); err != nil {
-		return "", wrapAdminTokenReplaced(err)
+	if err := n.finishAdminTokenRotation(ctx, fsys, dir, tokenPath, lsn, closeAll, removeTemp); err != nil {
+		return "", err
 	}
 	return tokenPath, nil
+}
+
+// finishAdminTokenRotation runs every step after the catalog replacement has
+// durably committed at lsn and wraps any error once with
+// wrapAdminTokenReplaced.
+func (n *Node) finishAdminTokenRotation(
+	ctx context.Context,
+	fsys vfs.FS,
+	dir, tokenPath string,
+	lsn logentry.LSN,
+	closeAll func(checkpoint bool) error,
+	removeTemp func(error) error,
+) error {
+	run := func() error {
+		if err := n.waitShardAppliedLSN(ctx, n.meta, lsn); err != nil {
+			return removeTemp(errors.Join(err, closeAll(false)))
+		}
+		if err := n.notifyMetaCatalog(n.meta); err != nil {
+			return removeTemp(errors.Join(err, closeAll(false)))
+		}
+		if err := closeAll(true); err != nil {
+			return removeTemp(err)
+		}
+		return atomicfile.CommitTemp(fsys, dir, tokenPath)
+	}
+	if err := run(); err != nil {
+		return wrapAdminTokenReplaced(err)
+	}
+	return nil
 }
 
 func wrapAdminTokenReplaced(err error) error {
@@ -253,12 +281,12 @@ func checkExistingDir(fsys vfs.FS, path, label string) error {
 	return nil
 }
 
-func (n *Node) commitAdminToken(ctx context.Context, digest authz.TokenDigest, now time.Time, policy adminCommitPolicy) error {
+func (n *Node) commitAdminToken(ctx context.Context, digest authz.TokenDigest, now time.Time, policy adminCommitPolicy) (logentry.LSN, error) {
 	adminName, err := authz.ParseTokenName("admin")
 	if err != nil {
-		return err
+		return 0, err
 	}
-	_, err = (shardcommit.Committer{
+	ans, err := (shardcommit.Committer{
 		Leading: func() (shardcommit.Leader, error) { return n.meta.leading() },
 		Build: func(context.Context) (commitrequest.Request, error) {
 			adj, err := n.meta.leading()
@@ -441,16 +469,7 @@ func (n *Node) commitAdminToken(ctx context.Context, digest authz.TokenDigest, n
 				CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
 			}, nil
 		},
-		Committed: func(ctx context.Context, ans commitrequest.Answer) error {
-			select {
-			case <-n.meta.machine.Views().Wait(ans.LSN):
-				return nil
-			case <-n.stopCh:
-				return n.failureErr()
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		},
+		Committed:    shardcommit.CommittedOnly,
 		Unknown:      shardcommit.UnknownErr,
 		BeforeCommit: nil,
 	}).CommitRetry(ctx, shardcommit.RetryLoop{
@@ -464,7 +483,10 @@ func (n *Node) commitAdminToken(ctx context.Context, digest authz.TokenDigest, n
 			return shardcommit.Again, nil
 		},
 	})
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return ans.LSN, nil
 }
 
 func writeAdminTokenFile(fsys vfs.FS, dir, path, raw string) error {

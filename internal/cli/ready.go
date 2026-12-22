@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -22,10 +21,10 @@ const (
 // runReady sends GET /readyz without credentials or tags and maps HTTP 200 to
 // exit 0 with empty stdout and stderr regardless of --format.
 func runReady(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
-	return runReadyWithTimeout(ctx, args, sys, readyTimeout)
+	return runReadyWithTransport(ctx, args, sys, nil)
 }
 
-func runReadyWithTimeout(ctx context.Context, args []string, sys IO, timeout time.Duration) clidefs.ExitCode {
+func runReadyWithTransport(ctx context.Context, args []string, sys IO, rt http.RoundTripper) clidefs.ExitCode {
 	values, _, err := parseCommandOptions(clidefs.CommandReady, args, nil, readyOptions, sys.LookupEnv)
 	if errors.Is(err, errHelp) {
 		if werr := writeReadyHelp(sys.Stdout); werr != nil {
@@ -44,24 +43,28 @@ func runReadyWithTimeout(ctx context.Context, args []string, sys IO, timeout tim
 	if err != nil {
 		return fail(sys, readyName, err)
 	}
-	var protocols http.Protocols
-	protocols.SetHTTP1(true)
-	if tlsCfg != nil {
-		protocols.SetHTTP2(true)
+	closeIdle := func() {}
+	if rt == nil {
+		var protocols http.Protocols
+		protocols.SetHTTP1(true)
+		if tlsCfg != nil {
+			protocols.SetHTTP2(true)
+		}
+		tr := &http.Transport{
+			TLSClientConfig: tlsCfg,
+			Protocols:       &protocols,
+		}
+		rt = tr
+		closeIdle = tr.CloseIdleConnections
 	}
-	tr := &http.Transport{
-		TLSClientConfig: tlsCfg,
-		Protocols:       &protocols,
-	}
-	defer tr.CloseIdleConnections()
+	defer closeIdle()
 	hc := &http.Client{
-		Transport:     tr,
+		Transport:     rt,
 		CheckRedirect: noRedirect,
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, readyTimeout)
 	defer cancel()
-	u := url.URL{Scheme: scheme, Host: opts.addr, Path: "/readyz"}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.String(), nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL(scheme, opts.addr, "/readyz"), nil)
 	if err != nil {
 		return fail(sys, readyName, err)
 	}

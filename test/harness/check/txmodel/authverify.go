@@ -91,6 +91,9 @@ func sameTokenSpec(rec catalog.TokenRecord, want tokenSpec) bool {
 	if rec.Name != want.name || rec.Role != want.role || rec.Digest != want.digest || rec.Generation != want.generation {
 		return false
 	}
+	if wantCreated, wantHasCreated := want.createdAt.Get(); wantHasCreated && !rec.CreatedAt.Equal(wantCreated) {
+		return false
+	}
 	wantExp, wantHas := want.expiresAt.Get()
 	gotExp, gotHas := rec.ExpiresAt.Get()
 	return wantHas == gotHas && (!wantHas || gotExp.Equal(wantExp))

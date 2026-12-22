@@ -57,6 +57,7 @@ type tokenSpec struct {
 	name       authz.TokenName
 	role       authz.RoleName
 	digest     authz.TokenDigest
+	createdAt  opt.Val[time.Time]
 	expiresAt  opt.Val[time.Time]
 	generation authz.TokenGeneration
 }
@@ -129,6 +130,7 @@ func (e *authExpect) ensureInit() {
 					name:       rec.Name,
 					role:       rec.Role,
 					digest:     rec.Digest,
+					createdAt:  opt.Some(rec.CreatedAt),
 					expiresAt:  rec.ExpiresAt,
 					generation: rec.Generation,
 				},
@@ -625,6 +627,7 @@ func (e *authExpect) createToken(s *syntax.CreateToken) error {
 		name:       name,
 		role:       role,
 		digest:     digest,
+		createdAt:  opt.None[time.Time](),
 		expiresAt:  ps.expiresAt,
 		generation: authz.TokenGeneration(1),
 	}

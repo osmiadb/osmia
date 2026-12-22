@@ -1003,6 +1003,94 @@ func TestCheckRowWritesAuthNegative(t *testing.T) {
 			},
 		},
 		{
+			name:     "create_drop_fresh_token_deletes_evil_token_with_valid_hash",
+			modelMut: seedAppAndEvil,
+			sqls: []string{
+				"CREATE TOKEN t WITH (role = 'r1', sha256 = '" + d2 + "')",
+				"DROP TOKEN t",
+			},
+			auth: []AuthWrite{
+				{Key: catalog.TokenKey(99), Value: nil, Deleted: true},
+				testHashDelete("secret-2"),
+			},
+		},
+		{
+			name:     "create_token_reuses_committed_id_with_valid_hash",
+			modelMut: seedAppAndEvil,
+			sqls:     []string{"CREATE TOKEN fresh WITH (role = 'r1', sha256 = '" + d2 + "')"},
+			auth: func() []AuthWrite {
+				tok, hash := testTokenPut(t, 99, "fresh", "r1", "secret-2")
+				return []AuthWrite{tok, hash}
+			}(),
+		},
+		{
+			name:     "create_token_hash_points_to_wrong_id",
+			modelMut: seedAppAndEvil,
+			sqls:     []string{"CREATE TOKEN fresh WITH (role = 'r1', sha256 = '" + d2 + "')"},
+			auth: func() []AuthWrite {
+				tok, _ := testTokenPut(t, 120, "fresh", "r1", "secret-2")
+				_, wrongHash := testTokenPut(t, 99, "fresh", "r1", "secret-2")
+				return []AuthWrite{tok, wrongHash}
+			}(),
+		},
+		{
+			name:     "create_token_wrong_role",
+			modelMut: seedR1R2,
+			sqls:     []string{"CREATE TOKEN fresh WITH (role = 'r1', sha256 = '" + d2 + "')"},
+			auth: func() []AuthWrite {
+				badTok, hash := testTokenPut(t, 120, "fresh", "r2", "secret-2")
+				return []AuthWrite{badTok, hash}
+			}(),
+		},
+		{
+			name:     "create_token_wrong_digest",
+			modelMut: seedR1,
+			sqls:     []string{"CREATE TOKEN fresh WITH (role = 'r1', sha256 = '" + d2 + "')"},
+			auth: func() []AuthWrite {
+				badTok, _ := testTokenPut(t, 120, "fresh", "r1", "secret-3")
+				_, hash := testTokenPut(t, 120, "fresh", "r1", "secret-2")
+				return []AuthWrite{badTok, hash}
+			}(),
+		},
+		{
+			name:     "create_token_wrong_expires_at",
+			modelMut: seedR1,
+			sqls:     []string{"CREATE TOKEN fresh WITH (role = 'r1', sha256 = '" + d2 + "', expires_at = '2030-01-02T03:04:05Z')"},
+			auth: func() []AuthWrite {
+				wrongExp := time.Date(2030, 1, 2, 4, 4, 5, 0, time.UTC)
+				badTok, hash := testTokenPutGen(t, 120, "fresh", "r1", "secret-2", 1, opt.Some(wrongExp))
+				return []AuthWrite{badTok, hash}
+			}(),
+		},
+		{
+			name:     "alter_token_mutates_created_at",
+			modelMut: seedAppAndEvil,
+			sqls:     []string{"ALTER TOKEN app SET (role = 'r2')"},
+			auth: func() []AuthWrite {
+				tn, err := authz.ParseTokenName("app")
+				if err != nil {
+					t.Fatal(err)
+				}
+				rn, err := authz.ParseRoleName("r2")
+				if err != nil {
+					t.Fatal(err)
+				}
+				dg := authz.NewTokenDigest(sha256.Sum256([]byte("secret-1")))
+				val, err := catalog.EncodeTokenRecord(catalog.TokenRecord{
+					Name:       tn,
+					Role:       rn,
+					Digest:     dg,
+					CreatedAt:  time.Unix(200, 0).UTC(),
+					ExpiresAt:  opt.None[time.Time](),
+					Generation: 2,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return []AuthWrite{{Key: catalog.TokenKey(42), Value: val, Deleted: false}}
+			}(),
+		},
+		{
 			name:     "create_if_not_exists_drop_app_deletes_evil",
 			modelMut: seedAppAndEvil,
 			sqls: []string{

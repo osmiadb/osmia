@@ -5,6 +5,7 @@ package catsync
 import (
 	"bytes"
 	"errors"
+	"fmt"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -41,11 +42,11 @@ func rowPuts(v *statemachine.View, mutations []logentry.Mutation) ([]logentry.Mu
 		if err != nil {
 			return nil, err
 		}
-		d, err := catalog.DecodeDescriptor(id, put.Value)
+		kind, err := catalog.PeekDescriptorKind(put.Value)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
 		}
-		if _, ok := d.(*catalog.Table); !ok {
+		if kind != catalog.KindTable {
 			continue
 		}
 		if _, found, err := v.Get(put.Key); err != nil || !found {

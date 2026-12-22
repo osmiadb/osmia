@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // scanOf returns a Scan of the keys of kv, each with its value.
@@ -84,5 +86,85 @@ func TestNamesListsTheNamesOfOneNamespace(t *testing.T) {
 	kv[string(NameKey(PublicID, "broken"))] = []byte{0xff}
 	if err := scanOf(kv).Names(PublicID, func(string, NameTarget) error { return nil }); err == nil {
 		t.Error("Names over a name key whose value does not decode succeeded")
+	}
+}
+
+func TestScanSharedTablesAndTenantTypes(t *testing.T) {
+	shared := accounts(t, 10)
+	shared.Shared = true
+	regular := accounts(t, 11)
+	tenantType := &NominalType{ID: 12, Base: types.Of(types.String), IsTenant: true}
+	plainType := &NominalType{ID: 13, Base: types.Of(types.Int64)}
+	encode := func(d Descriptor) []byte {
+		t.Helper()
+		v, err := EncodeDescriptor(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	kv := map[string][]byte{
+		string(DescriptorKey(PublicID)): encode(&Namespace{ID: PublicID}),
+		string(DescriptorKey(10)):       encode(shared),
+		string(DescriptorKey(11)):       encode(regular),
+		string(DescriptorKey(12)):       encode(tenantType),
+		string(DescriptorKey(13)):       encode(plainType),
+		string(DescriptorKey(14)):       encode(NewStream(14)),
+		string(DescriptorKey(15)):       encode(newQueue(15)),
+		string(DescriptorKey(16)):       encode(newConsumer(16)),
+		string(DescriptorKey(17)):       encode(newSchedule(17)),
+	}
+	has, err := scanOf(kv).HasSharedTables()
+	if err != nil || !has {
+		t.Fatalf("HasSharedTables = (%v, %v), want (true, nil)", has, err)
+	}
+	var gotShared []ObjectID
+	if err := scanOf(kv).SharedTables(func(id ObjectID) error {
+		gotShared = append(gotShared, id)
+		return nil
+	}); err != nil || !slices.Equal(gotShared, []ObjectID{10}) {
+		t.Fatalf("SharedTables = (%v, %v), want ([10], nil)", gotShared, err)
+	}
+	gotTenants, err := scanOf(kv).TenantTypeIDs()
+	if err != nil || !slices.Equal(gotTenants, []ObjectID{12}) {
+		t.Fatalf("TenantTypeIDs = (%v, %v), want ([12], nil)", gotTenants, err)
+	}
+	delete(kv, string(DescriptorKey(10)))
+	if has, err := scanOf(kv).HasSharedTables(); err != nil || has {
+		t.Fatalf("HasSharedTables without shared table = (%v, %v), want (false, nil)", has, err)
+	}
+
+	if shared, err := IsSharedTableDescriptor([]byte{}); err != nil || shared {
+		t.Errorf("IsSharedTableDescriptor on empty bytes = (%v, %v), want (false, nil)", shared, err)
+	}
+	if tenant, err := IsTenantTypeDescriptor([]byte{}); err != nil || tenant {
+		t.Errorf("IsTenantTypeDescriptor on empty bytes = (%v, %v), want (false, nil)", tenant, err)
+	}
+
+	// Valid wire bytes with no known kind are ignored by the scan helpers.
+	kv[string(DescriptorKey(98))] = appendMsgField(nil, 1000, []byte("future"))
+	if has, err := scanOf(kv).HasSharedTables(); err != nil || has {
+		t.Errorf("HasSharedTables over unknown-field descriptor = (%v, %v), want (false, nil)", has, err)
+	}
+	gotShared = nil
+	if err := scanOf(kv).SharedTables(func(id ObjectID) error {
+		gotShared = append(gotShared, id)
+		return nil
+	}); err != nil || len(gotShared) != 0 {
+		t.Errorf("SharedTables over unknown-field descriptor = (%v, %v), want (empty, nil)", gotShared, err)
+	}
+	if gotTenants, err := scanOf(kv).TenantTypeIDs(); err != nil || !slices.Equal(gotTenants, []ObjectID{12}) {
+		t.Errorf("TenantTypeIDs over unknown-field descriptor = (%v, %v), want ([12], nil)", gotTenants, err)
+	}
+
+	kv[string(DescriptorKey(99))] = []byte{0xff}
+	if _, err := scanOf(kv).HasSharedTables(); err == nil {
+		t.Error("HasSharedTables over corrupt descriptor succeeded, want error")
+	}
+	if err := scanOf(kv).SharedTables(func(ObjectID) error { return nil }); err == nil {
+		t.Error("SharedTables over corrupt descriptor succeeded, want error")
+	}
+	if _, err := scanOf(kv).TenantTypeIDs(); err == nil {
+		t.Error("TenantTypeIDs over corrupt descriptor succeeded, want error")
 	}
 }

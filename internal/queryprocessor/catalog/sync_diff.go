@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"bytes"
+	"fmt"
 	"maps"
 	"slices"
 
@@ -216,13 +217,20 @@ func ScheduleLiquidations(old Get, mutations []logentry.Mutation) ([]ScheduleLiq
 		if err != nil {
 			return nil, err
 		}
+		kind, err := PeekDescriptorKind(put.Value)
+		if err != nil {
+			return nil, fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
+		}
+		if kind != KindSchedule {
+			continue
+		}
 		d, err := DecodeDescriptor(id, put.Value)
 		if err != nil {
 			return nil, err
 		}
 		next, ok := d.(*Schedule)
 		if !ok {
-			continue
+			return nil, fmt.Errorf("the descriptor of the object %d is not of a schedule", id)
 		}
 		d, found, err := old.Descriptor(id)
 		if err != nil {

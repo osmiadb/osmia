@@ -179,6 +179,9 @@ func (s *Syncer) RecordDelta(version logentry.LSN, mutations []logentry.Mutation
 	return schedules, nil
 }
 
+// putsSchedule reports whether m puts a Schedule descriptor. It decodes the
+// full descriptor so RecordDelta rejects corrupt or invalid payloads before
+// Meta applies the entry.
 func putsSchedule(m logentry.TablePut) (bool, error) {
 	if !bytes.HasPrefix(m.Key, keys.Descriptor.Tag()) {
 		return false, nil
@@ -551,6 +554,17 @@ func unpausedDeliveries(mutations []logentry.Mutation) (consumers []ids.ObjectID
 		if err != nil {
 			return nil, false, err
 		}
+		kind, err := catalog.PeekDescriptorKind(put.Value)
+		if err != nil {
+			return nil, false, fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
+		}
+		switch kind {
+		case catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule:
+		case catalog.KindNamespace, catalog.KindType, catalog.KindTable, catalog.KindStream:
+			continue
+		default:
+			return nil, false, fmt.Errorf("the descriptor of the object %d has a kind that this build does not know", id)
+		}
 		d, err := catalog.DecodeDescriptor(id, put.Value)
 		if err != nil {
 			return nil, false, err
@@ -558,7 +572,7 @@ func unpausedDeliveries(mutations []logentry.Mutation) (consumers []ids.ObjectID
 		if paused, ok := deliveryPaused(d); ok && !paused {
 			consumers = append(consumers, id)
 		}
-		if _, ok := d.(*catalog.Schedule); ok {
+		if kind == catalog.KindSchedule {
 			schedules = true
 		}
 	}
@@ -590,6 +604,9 @@ func deliveryPaused(d catalog.Descriptor) (paused, ok bool) {
 	return false, false
 }
 
+// isDefinition reports whether m puts a definition descriptor. It peeks only the
+// outer kind because RecordDelta has already decoded and validated the full
+// descriptor before Meta applied it, and applyDelta runs on every Data Shard.
 func isDefinition(m logentry.TablePut) (bool, error) {
 	if !bytes.HasPrefix(m.Key, keys.Descriptor.Tag()) {
 		return false, nil
@@ -598,15 +615,17 @@ func isDefinition(m logentry.TablePut) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	d, err := catalog.DecodeDescriptor(id, m.Value)
+	kind, err := catalog.PeekDescriptorKind(m.Value)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
 	}
-	switch d.(type) {
-	case *catalog.Table, *catalog.Stream, *catalog.Queue, *catalog.Consumer, *catalog.Schedule, *catalog.NominalType:
+	switch kind {
+	case catalog.KindTable, catalog.KindStream, catalog.KindQueue, catalog.KindConsumer, catalog.KindSchedule, catalog.KindType:
 		return true, nil
+	case catalog.KindNamespace:
+		return false, nil
 	}
-	return false, nil
+	return false, fmt.Errorf("the descriptor of the object %d has a kind that this build does not know", id)
 }
 
 // SyncFromDiff brings shardID up to Meta's current catalog version via

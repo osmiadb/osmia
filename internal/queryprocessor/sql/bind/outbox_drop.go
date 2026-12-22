@@ -57,25 +57,40 @@ func BindDropOutbox(p *syntax.Parsed, c Catalog) (*DropOutbox, ParamTable, error
 // TO, it is a Stream or a Queue of the receiver: one without TENANT KEY for
 // GLOBAL, and one with TENANT KEY of the tenant type for TENANT. Another
 // target fails with INVALID_REQUEST.
+// ResolveDropOutboxTenantType resolves the tenant type named by DROP OUTBOX
+// TENANT without binding the tenant expression or ON target.
+func ResolveDropOutboxTenantType(name *syntax.ObjectName, c catalog.Reader) (ids.TenantTypeID, error) {
+	_, id, _, err := resolveDropOutboxTenantType(name, c)
+	return id, err
+}
+
+func resolveDropOutboxTenantType(name *syntax.ObjectName, c catalog.Reader) (types.Type, ids.TenantTypeID, dberr.Ident, error) {
+	if _, _, err := namespace(name.Schema, c); err != nil {
+		return types.Type{}, 0, dberr.Ident{}, err
+	}
+	if rawName := name.Name.Name; isBuiltInTypeName(rawName) {
+		upper, _ := builtInTypeUpperMsg(rawName)
+		return types.Type{}, 0, dberr.Ident{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the type of DROP OUTBOX is the built-in type %s; name a tenant type, which CREATE TENANT TYPE defines", upper))
+	}
+	nt, _, nsName, err := nominalTypeDesc(name, c)
+	if err != nil {
+		return types.Type{}, 0, dberr.Ident{}, err
+	}
+	fullID := dberr.Qualified(schemaIdent(name.Schema), dberr.IdentOf(name.Name))
+	if !nt.IsTenant {
+		return types.Type{}, 0, dberr.Ident{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the type %s of DROP OUTBOX is not a tenant type; name a tenant type, which CREATE TENANT TYPE defines", fullID))
+	}
+	typ := types.NominalOf(types.NominalTarget{ID: nt.ID, Schema: nsName, Name: name.Name.Name, IsTenant: true}, nt.Base)
+	return typ, ids.TenantTypeID(nt.ID), fullID, nil
+}
+
 func (b ddlBinder) bindDropOutbox(s *syntax.DropOutbox) (*DropOutbox, error) {
 	out := &DropOutbox{To: s.To}
 	if s.TenantType != nil {
-		if _, _, err := namespace(s.TenantType.Schema, b.s.cfg.catalog.Uses); err != nil {
-			return nil, err
-		}
-		if name := s.TenantType.Name.Name; isBuiltInTypeName(name) {
-			upper, _ := builtInTypeUpperMsg(name)
-			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the type of DROP OUTBOX is the built-in type %s; name a tenant type, which CREATE TENANT TYPE defines", upper))
-		}
-		nt, _, nsName, err := nominalTypeDesc(s.TenantType, b.s.cfg.catalog.Uses)
+		typ, ttID, fullID, err := resolveDropOutboxTenantType(s.TenantType, b.s.cfg.catalog.Uses)
 		if err != nil {
 			return nil, err
 		}
-		fullID := dberr.Qualified(schemaIdent(s.TenantType.Schema), dberr.IdentOf(s.TenantType.Name))
-		if !nt.IsTenant {
-			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the type %s of DROP OUTBOX is not a tenant type; name a tenant type, which CREATE TENANT TYPE defines", fullID))
-		}
-		typ := types.NominalOf(types.NominalTarget{ID: nt.ID, Schema: nsName, Name: s.TenantType.Name.Name, IsTenant: true}, nt.Base)
 		x, err := exprBinder(b).compileAs(s.Tenant, &scope{}, typerule.Expect{T: typ})
 		if err != nil {
 			return nil, err
@@ -86,7 +101,7 @@ func (b ddlBinder) bindDropOutbox(s *syntax.DropOutbox) (*DropOutbox, error) {
 		if !typ.Accepts(x.typ) {
 			return nil, typerule.Mismatch(s.Tenant.Pos(), dberr.Sprintf("the tenant of DROP OUTBOX takes the tenant type %s, and the expression has the type %s", fullID, dberr.IdentOf(x.typ)))
 		}
-		out.TenantType, out.Tenant = ids.TenantTypeID(nt.ID), x
+		out.TenantType, out.Tenant = ttID, x
 	}
 	if s.On == nil {
 		return out, nil

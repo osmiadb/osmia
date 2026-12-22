@@ -58,8 +58,12 @@ type Lease struct {
 // lease, of another object, or of a lease that is no longer held with
 // RECEIPT_INVALID.
 func (s *Service) Extend(ctx context.Context, l Lease, minCatalog LSN, cap auth.ExtendCap) error {
-	if err := cap.Check(); err != nil {
+	if err := cap.CheckTenant(l.Tenant); err != nil {
 		return err
+	}
+	isLoopback := cap.Principal().IsLoopback()
+	if isLoopback && s.shards.AuthEnabled() {
+		return dberr.Internal(errors.New("loopback ExtendCap used while authentication is enabled"))
 	}
 	if !s.shards.Ready() {
 		return dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
@@ -78,7 +82,7 @@ func (s *Service) Extend(ctx context.Context, l Lease, minCatalog LSN, cap auth.
 	if err := t.checkPartition(l.Tenant, dberr.Sprintf("ExtendRequest")); err != nil {
 		return err
 	}
-	if !cap.Principal().IsLoopback() {
+	if !isLoopback {
 		lp, err := s.verifyLive(cap.Principal())
 		if err != nil {
 			return err

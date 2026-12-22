@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -325,7 +326,7 @@ func (s *scaleNode) runFor(d time.Duration) {
 // take attaches a worker to the Consumer name, takes n deliveries, and
 // detaches it.
 func (s *scaleNode) take(name string, n int) ([]delivery.Delivered, error) {
-	w, err := s.n.Delivery().Subscribe(s.ctx, name, tenant.Key{}, 0)
+	w, err := s.n.Delivery().Subscribe(s.ctx, name, tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 	if err != nil {
 		return nil, err
 	}

@@ -16,7 +16,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
-	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
@@ -319,15 +318,24 @@ func (p *Processor) outboxDropOf(ctx context.Context, parsed *syntax.Parsed, par
 	return d, err
 }
 
-// evalOutboxDrop binds the DROP OUTBOX parsed in the catalog of q, and
-// evaluates its tenant ID with the named parameters params.
+// evalOutboxDrop checks DROP OUTBOX authorization before binding the tenant
+// expression or ON target, then binds in the catalog of q and evaluates its
+// tenant ID with the named parameters params.
 func (p *Processor) evalOutboxDrop(q *multiview.SingleView, parsed *syntax.Parsed, params ParamMap, cap auth.ControlCap) (OutboxDrop, error) {
+	raw, ok := parsed.Statement.(*syntax.DropOutbox)
+	if !ok {
+		return OutboxDrop{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("expected %s, found %s", dberr.IdentOf(statements.DropOutbox), dberr.IdentOf(parsed.Statement.Kind())))
+	}
+	if raw.TenantType == nil {
+		if err := p.auth.controlAdmin(q.AuthSnapshot, cap, "DROP OUTBOX GLOBAL requires the admin role"); err != nil {
+			return OutboxDrop{}, err
+		}
+	} else if err := p.auth.controlDropOutboxTenant(q.AuthSnapshot, cap, raw.TenantType, q.Catalog()); err != nil {
+		return OutboxDrop{}, err
+	}
 	reads := catalog.Get(q.SnapshotLookup)
 	st, paramTable, err := bind.BindDropOutbox(parsed, bind.Catalog{Uses: q.Catalog(), Reads: reads, Snapshot: q.SnapshotCatalog()})
 	if err != nil {
-		return OutboxDrop{}, err
-	}
-	if err := p.auth.controlDropOutbox(q.AuthSnapshot, cap, st.TenantType, st.Tenant != nil); err != nil {
 		return OutboxDrop{}, err
 	}
 	values, err := namedParams(params, paramTable)
@@ -416,11 +424,15 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 	}
 	snapCatalog := s.Catalog().Version()
 	tx := p.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
-	d, full, privTarget, err := controlTarget(catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) }), t)
-	if err != nil {
+	nsName := catalog.PublicName
+	if t.name.Schema != nil {
+		nsName = t.name.Schema.Name
+	}
+	if err := p.auth.controlTarget(func() (catalog.AuthSnapshot, error) { return s.Catalog().Auth(s.Scan) }, cap, controlObjectKind(t.object), nsName, t.name.Name.Name); err != nil {
 		return ControlResult{}, nil, 0, abort(tx, err)
 	}
-	if err := p.auth.controlTarget(func() (catalog.AuthSnapshot, error) { return s.Catalog().Auth(s.Scan) }, cap, privTarget); err != nil {
+	d, full, err := controlTarget(catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) }), t)
+	if err != nil {
 		return ControlResult{}, nil, 0, abort(tx, err)
 	}
 	pause := t.pause
@@ -564,60 +576,59 @@ func controlObjectWord(obj syntax.ControlObject) dberr.Msg {
 	}
 }
 
+func controlObjectKind(obj syntax.ControlObject) catalog.ObjectKind {
+	switch obj {
+	case syntax.ControlConsumer:
+		return catalog.KindConsumer
+	case syntax.ControlQueue:
+		return catalog.KindQueue
+	case syntax.ControlSchedule:
+		return catalog.KindSchedule
+	default:
+		panic(fmt.Sprintf("unknown control object %d", obj))
+	}
+}
+
 // controlTarget returns the definition of the object of t, a Consumer, a
 // Queue, or a Schedule, and its name with its namespace, which it reads
-// through get. It
-// returns OBJECT_NOT_FOUND when the namespace or the object does not exist,
-// also when the name names an object of another kind.
-func controlTarget(get catalog.Get, t pauseTarget) (catalog.Descriptor, dberr.Ident, authz.PrivilegeTarget, error) {
+// through get. It returns OBJECT_NOT_FOUND when the namespace or the object
+// does not exist, also when the name names an object of another kind.
+func controlTarget(get catalog.Get, t pauseTarget) (catalog.Descriptor, dberr.Ident, error) {
 	ns := catalog.PublicID
-	nsName := catalog.PublicName
 	var nsIdent dberr.Ident
 	if t.name.Schema != nil {
-		nsName = t.name.Schema.Name
 		nsIdent = dberr.IdentOf(t.name.Schema)
-		target, found, err := get.Name(catalog.NoNamespace, nsName)
+		target, found, err := get.Name(catalog.NoNamespace, t.name.Schema.Name)
 		if err != nil {
-			return nil, dberr.Ident{}, authz.PrivilegeTarget{}, err
+			return nil, dberr.Ident{}, err
 		}
 		if !found || target.Kind != catalog.KindNamespace {
-			return nil, dberr.Ident{}, authz.PrivilegeTarget{}, catalog.NotFound(catalog.ObjectSchema, nsIdent)
+			return nil, dberr.Ident{}, catalog.NotFound(catalog.ObjectSchema, nsIdent)
 		}
 		ns = target.ID
 	} else {
 		nsIdent = catalog.PublicNameIdent()
 	}
 	full := dberr.Qualified(nsIdent, dberr.IdentOf(t.name.Name))
-	kind := catalog.KindConsumer
-	switch t.object {
-	case syntax.ControlConsumer:
-	case syntax.ControlQueue:
-		kind = catalog.KindQueue
-	case syntax.ControlSchedule:
-		kind = catalog.KindSchedule
-	}
+	kind := controlObjectKind(t.object)
 	target, found, err := get.Name(ns, t.name.Name.Name)
 	if err != nil {
-		return nil, dberr.Ident{}, authz.PrivilegeTarget{}, err
+		return nil, dberr.Ident{}, err
 	}
 	if !found || target.Kind != kind {
-		return nil, dberr.Ident{}, authz.PrivilegeTarget{}, catalog.NotFoundKind(kind, full)
+		return nil, dberr.Ident{}, catalog.NotFoundKind(kind, full)
 	}
 	d, found, err := get.Descriptor(target.ID)
 	if err != nil {
-		return nil, dberr.Ident{}, authz.PrivilegeTarget{}, err
+		return nil, dberr.Ident{}, err
 	}
 	switch d.(type) {
 	case *catalog.Consumer, *catalog.Queue, *catalog.Schedule:
 	default:
-		return nil, dberr.Ident{}, authz.PrivilegeTarget{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
+		return nil, dberr.Ident{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
 	}
 	if !found || d.Object().Kind != kind {
-		return nil, dberr.Ident{}, authz.PrivilegeTarget{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
+		return nil, dberr.Ident{}, fmt.Errorf("the name of the %s %d names no definition of a %s", kind, target.ID, kind)
 	}
-	privTarget, err := catalog.EventPrivilegeTarget(kind, nsName, t.name.Name.Name)
-	if err != nil {
-		return nil, dberr.Ident{}, authz.PrivilegeTarget{}, fmt.Errorf("the name of the %s %d is invalid: %w", kind, target.ID, err)
-	}
-	return d, full, privTarget, nil
+	return d, full, nil
 }

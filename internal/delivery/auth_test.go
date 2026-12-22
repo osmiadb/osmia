@@ -165,18 +165,18 @@ func TestSubscribeAuthEvictionBetweenRegisterAndAttach(t *testing.T) {
 		cc := mintConsumeCap(t, p, now, snap, tenant.Key{})
 		var unregCalls int
 		var evictedErr error
-		hooks := StreamHooks{
-			Register: func(fail func(error), _ func(auth.LivePrincipal) error) (func(), error) {
+		hooks := RegisteredBinding(
+			func(fail func(error), _ func(auth.LivePrincipal) error) (func(), error) {
 				// Force concurrent eviction strictly after RegisterStream returns
 				// and before s.attach acquires svc.mu.
 				fail(dberr.New(reasons.Unauthenticated, "authentication failed"))
 				return func() { unregCalls++ }, nil
 			},
-			Evict: func(err error) { evictedErr = err },
-		}
-		w, err := svc.SubscribeAuth(t.Context(), "c", tenant.Key{}, 0, cc, hooks)
+			func(err error) { evictedErr = err },
+		)
+		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, cc, hooks)
 		if w != nil || reasonOf(err) != reasons.Unauthenticated {
-			t.Fatalf("SubscribeAuth = (%v, %v), want (nil, UNAUTHENTICATED)", w, err)
+			t.Fatalf("Subscribe = (%v, %v), want (nil, UNAUTHENTICATED)", w, err)
 		}
 		if reasonOf(evictedErr) != reasons.Unauthenticated {
 			t.Fatalf("Evict callback got %v, want UNAUTHENTICATED", evictedErr)
@@ -204,11 +204,13 @@ func TestWorkerFailDiscardsQueuedDeliveriesAndPreservesFirstCause(t *testing.T) 
 			}
 		}()
 
-		// Subtest 1: queued deliveries are discarded on w.Fail and Next checks closed before queue.
+		// Subtest 1: queued deliveries are discarded on w.Fail, empty subscription
+		// is removed before Close, and Next returns the terminal error.
 		var evict1 []error
-		w1, err := svc.SubscribeAuth(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), StreamHooks{
-			Evict: func(err error) { evict1 = append(evict1, err) },
-		})
+		w1, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), RegisteredBinding(
+			func(func(error), func(auth.LivePrincipal) error) (func(), error) { return func() {}, nil },
+			func(err error) { evict1 = append(evict1, err) },
+		))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -220,6 +222,12 @@ func TestWorkerFailDiscardsQueuedDeliveriesAndPreservesFirstCause(t *testing.T) 
 			t.Fatalf("Queued before Fail = %d, want 1", got)
 		}
 		w1.Fail(dberr.New(reasons.PermissionDenied, "revoked"))
+		if got := svc.SubscriptionCount(); got != 0 {
+			t.Fatalf("SubscriptionCount after Fail (before Close) = %d, want 0", got)
+		}
+		if got := svc.Workers(fakeConsumerID); got != 0 {
+			t.Fatalf("Workers after Fail (before Close) = %d, want 0", got)
+		}
 		if got := w1.Queued(); got != 0 {
 			t.Fatalf("Queued after Fail = %d, want 0", got)
 		}
@@ -232,9 +240,10 @@ func TestWorkerFailDiscardsQueuedDeliveriesAndPreservesFirstCause(t *testing.T) 
 
 		// Subtest 2: DetachInvalid OBJECT_NOT_FOUND followed by ALTER TOKEN UNAUTHENTICATED keeps first cause.
 		var evict2 []error
-		w2, err := svc.SubscribeAuth(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), StreamHooks{
-			Evict: func(err error) { evict2 = append(evict2, err) },
-		})
+		w2, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), RegisteredBinding(
+			func(func(error), func(auth.LivePrincipal) error) (func(), error) { return func() {}, nil },
+			func(err error) { evict2 = append(evict2, err) },
+		))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -291,14 +300,16 @@ func TestSubscribeAuthChecksAuthBeforeDataShardCatchUpAndAttaching(t *testing.T)
 			}
 		}()
 
+		noopReg := func(func(error), func(auth.LivePrincipal) error) (func(), error) { return func() {}, nil }
+		validBind := RegisteredBinding(noopReg, func(error) {})
 		cc := mintConsumeCap(t, p, now, snap, tenant.Key{})
 		// Case 1: global consumer c without CONSUME -> PERMISSION_DENIED before Data Shard catch-up.
-		if _, err := svc.SubscribeAuth(t.Context(), "c", tenant.Key{}, 0, cc, StreamHooks{}); reasonOf(err) != reasons.PermissionDenied {
-			t.Fatalf("unauthorized SubscribeAuth(c) = %v, want PERMISSION_DENIED", err)
+		if _, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, cc, validBind); reasonOf(err) != reasons.PermissionDenied {
+			t.Fatalf("unauthorized Subscribe(c) = %v, want PERMISSION_DENIED", err)
 		}
 		// Case 2: tenanted consumer tc with omitted tenant and no ANY TENANT -> PERMISSION_DENIED before Data Shard catch-up.
-		if _, err := svc.SubscribeAuth(t.Context(), "tc", tenant.Key{}, 0, cc, StreamHooks{}); reasonOf(err) != reasons.PermissionDenied {
-			t.Fatalf("unscoped SubscribeAuth(tc) without ANY TENANT = %v, want PERMISSION_DENIED", err)
+		if _, err := svc.Subscribe(t.Context(), "tc", tenant.Key{}, 0, cc, validBind); reasonOf(err) != reasons.PermissionDenied {
+			t.Fatalf("unscoped Subscribe(tc) without ANY TENANT = %v, want PERMISSION_DENIED", err)
 		}
 		if got := svc.Workers(fakeConsumerID); got != 0 {
 			t.Fatalf("Workers(c) = %d, want 0", got)
@@ -340,14 +351,41 @@ func TestSubscribeFailsClosedAndExtendChecksConsumeAndEmit(t *testing.T) {
 			}
 		}()
 
-		_, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0)
-		wantErrReason(t, "unauthenticated Subscribe with AuthEnabled=true", err, reasons.Internal)
-		_, err = svc.SubscribeAuth(t.Context(), "c", tenant.Key{}, 0, auth.ConsumeCap{}, StreamHooks{})
+		noopReg := func(func(error), func(auth.LivePrincipal) error) (func(), error) { return func() {}, nil }
+		validBind := RegisteredBinding(noopReg, func(error) {})
+		cc := mintConsumeCap(t, p, now, snap, tenant.Key{})
+		tnA := fakeTenantKey(t, "a")
+		tnB := fakeTenantKey(t, "b")
+
+		// Loopback caps fail closed when AuthEnabled == true in both Subscribe and Extend.
+		_, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding())
+		wantErrReason(t, "loopback Subscribe with AuthEnabled=true and LoopbackBinding", err, reasons.Internal)
+		_, err = svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), validBind)
+		wantErrReason(t, "loopback Subscribe with AuthEnabled=true and RegisteredBinding", err, reasons.Internal)
+		err = svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "c", Receipt: "x"}, 0, internalcap.MintLoopbackExtend())
+		wantErrReason(t, "loopback Extend with AuthEnabled=true", err, reasons.Internal)
+
+		// Authenticated cap requires RegisteredBinding with non-nil callbacks.
+		_, err = svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, auth.ConsumeCap{}, validBind)
 		wantErrReason(t, "zero ConsumeCap", err, reasons.Internal)
+		_, err = svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, cc, nil)
+		wantErrReason(t, "nil StreamBinding", err, reasons.Internal)
+		_, err = svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, cc, LoopbackBinding())
+		wantErrReason(t, "authenticated cap with LoopbackBinding", err, reasons.Internal)
+		_, err = svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, cc, RegisteredBinding(nil, func(error) {}))
+		wantErrReason(t, "RegisteredBinding with nil register", err, reasons.Internal)
+		_, err = svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, cc, RegisteredBinding(noopReg, nil))
+		wantErrReason(t, "RegisteredBinding with nil evict", err, reasons.Internal)
+
+		// Tenant-mismatched ConsumeCap and ExtendCap fail closed with INTERNAL.
+		_, err = svc.Subscribe(t.Context(), "tc", tnA, 0, cc, validBind)
+		wantErrReason(t, "mismatched ConsumeCap tenant", err, reasons.Internal)
 		err = svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "c", Receipt: "x"}, 0, auth.ExtendCap{})
 		wantErrReason(t, "zero ExtendCap", err, reasons.Internal)
 
 		ec := mintExtendCap(t, p, now, snap, tenant.Key{})
+		err = svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnB, Receipt: "x"}, 0, ec)
+		wantErrReason(t, "mismatched ExtendCap tenant", err, reasons.Internal)
 		delivRec, err := streamkey.EncodeReceipt(streamkey.Receipt{
 			Kind: streamkey.ReceiptDelivery, ObjectID: fakeConsumerID, EventID: [16]byte{1}, Token: streamkey.NewReceiptToken(1),
 		})
@@ -376,4 +414,219 @@ func TestSubscribeFailsClosedAndExtendChecksConsumeAndEmit(t *testing.T) {
 			t.Fatalf("Extend with dropped token = %v, want UNAUTHENTICATED", err)
 		}
 	})
+}
+
+func TestExtendChecksAuthBeforeDataShardCatchUpAndFenceLookup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+		anyRole, _ := authz.ParseRoleName("any_only")
+		p, entry := makeAuthPrincipal(t, 1, "tok", anyRole, opt.None[time.Time]())
+		// Grant ANY TENANT so AuthorizeExtend entry cap succeeds, without CONSUME on tc or EMIT on ts.
+		snap := fakeAuthSnap{
+			enabled: true,
+			tokens:  map[ids.ObjectID]authz.TokenEntry{1: entry},
+			grants: []authz.RequiredPrivilege{{
+				Privilege: authz.PrivAnyTenant,
+				Target:    authz.TenantTypeTarget(fakeTenantType),
+			}},
+		}
+		fs := newFakeShards(t)
+		fs.authEnabled = true
+		fs.authSnap = snap
+		fs.now = now
+		fs.fenced["a"] = [16]byte{7}
+		ex := backgroundtest.New(t, clock.NewVirtual(clock.Real{}))
+		svc := New(Config{Shards: fs, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+		defer func() {
+			if err := svc.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		}()
+
+		tnA := fakeTenantKey(t, "a")
+		ec := mintExtendCap(t, p, now, snap, tnA)
+		err := svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tc", Tenant: tnA, Receipt: "bad"}, 0, ec)
+		wantErrReason(t, "unauthorized delivery Extend on fenced tenant", err, reasons.PermissionDenied)
+		err = svc.Extend(t.Context(), Lease{Kind: LeaseScheduled, Target: "ts", Tenant: tnA, Receipt: "bad"}, 0, ec)
+		wantErrReason(t, "unauthorized scheduled Extend on fenced tenant", err, reasons.PermissionDenied)
+		for i, call := range fs.catchUps {
+			if len(call) != 0 {
+				t.Fatalf("catchUps[%d] caught up Data Shards %v despite failed Extend auth", i, call)
+			}
+		}
+	})
+}
+
+func TestWorkerNextChecksClosedBeforeQueuedDelivery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs := newFakeShards(t)
+		ex := backgroundtest.New(t, clock.NewVirtual(clock.Real{}))
+		svc := New(Config{Shards: fs, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+		w, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding())
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.mu.Lock()
+		w.queue = append(w.queue, Delivered{Receipt: "buffered-on-stop"})
+		svc.mu.Unlock()
+		if err := svc.Stop(); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if !w.Closed() || w.Queued() != 1 {
+			t.Fatalf("after Stop: closed=%t queued=%d, want (true, 1)", w.Closed(), w.Queued())
+		}
+		if _, err := w.Next(t.Context()); reasonOf(err) != reasons.LeaderUnavailable {
+			t.Fatalf("Next on stopped worker with queued delivery = %v, want LEADER_UNAVAILABLE", err)
+		}
+
+		// Closed worker with an explicit closeErr and retained queue returns closeErr.
+		svc2 := New(Config{Shards: fs, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+		defer func() {
+			if err := svc2.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		}()
+		w2, err := svc2.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w2.Close()
+		svc2.mu.Lock()
+		w2.queue = append(w2.queue, Delivered{Receipt: "buffered-on-err"})
+		w2.closed = true
+		w2.closeErr = dberr.New(reasons.Unauthenticated, "evicted")
+		svc2.mu.Unlock()
+		if _, err := w2.Next(t.Context()); reasonOf(err) != reasons.Unauthenticated {
+			t.Fatalf("Next on closed-with-err worker with queued delivery = %v, want UNAUTHENTICATED", err)
+		}
+	})
+}
+
+type hookPostAttachShards struct {
+	*fakeShards
+	onLeading      func(ids.ShardID) error
+	onOpenMetaView func(call int) error
+	metaCalls      int
+}
+
+func (h *hookPostAttachShards) Leading(id ids.ShardID) error {
+	if h.onLeading != nil {
+		if err := h.onLeading(id); err != nil {
+			return err
+		}
+	}
+	return h.fakeShards.Leading(id)
+}
+
+func (h *hookPostAttachShards) OpenMetaView() (MetaView, error) {
+	h.mu.Lock()
+	h.metaCalls++
+	call := h.metaCalls
+	h.mu.Unlock()
+	if h.onOpenMetaView != nil {
+		if err := h.onOpenMetaView(call); err != nil {
+			return nil, err
+		}
+	}
+	return h.fakeShards.OpenMetaView()
+}
+
+func TestSubscribePostAttachFailurePreservesFirstCause(t *testing.T) {
+	evictErr := dberr.New(reasons.Unauthenticated, "evicted")
+	leaderErr := dberr.New(reasons.LeaderUnavailable, "lost lead")
+	viewErr := dberr.New(reasons.LeaderUnavailable, "meta view failed")
+
+	for _, tc := range []struct {
+		name  string
+		setup func(fs *fakeShards, hs *hookPostAttachShards, failRef *func(error))
+	}{
+		{
+			name: "Leading meta",
+			setup: func(_ *fakeShards, hs *hookPostAttachShards, failRef *func(error)) {
+				hs.onLeading = func(id ids.ShardID) error {
+					if id == fakeMetaShard {
+						(*failRef)(evictErr)
+						return leaderErr
+					}
+					return nil
+				}
+			},
+		},
+		{
+			name: "Leading data shard",
+			setup: func(_ *fakeShards, hs *hookPostAttachShards, failRef *func(error)) {
+				hs.onLeading = func(id ids.ShardID) error {
+					if id == fakeGlobalShard {
+						(*failRef)(evictErr)
+						return leaderErr
+					}
+					return nil
+				}
+			},
+		},
+		{
+			name: "revalidate OpenMetaView error",
+			setup: func(fs *fakeShards, hs *hookPostAttachShards, failRef *func(error)) {
+				hs.onLeading = func(id ids.ShardID) error {
+					if id == fakeMetaShard {
+						fs.mu.Lock()
+						fs.metaVer++
+						fs.mu.Unlock()
+					}
+					return nil
+				}
+				hs.onOpenMetaView = func(call int) error {
+					if call == 2 {
+						(*failRef)(evictErr)
+						return viewErr
+					}
+					return nil
+				}
+			},
+		},
+		{
+			name: "revalidate invalid target",
+			setup: func(fs *fakeShards, hs *hookPostAttachShards, failRef *func(error)) {
+				hs.onLeading = func(id ids.ShardID) error {
+					if id == fakeMetaShard {
+						fs.mu.Lock()
+						delete(fs.metaKV, string(catalog.NameKey(fakeNSID, "c")))
+						fs.metaVer++
+						fs.mu.Unlock()
+						(*failRef)(evictErr)
+					}
+					return nil
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ex := backgroundtest.New(t, clock.NewVirtual(clock.Real{}))
+				fs := newFakeShards(t)
+				hs := &hookPostAttachShards{fakeShards: fs}
+				var failFn func(error)
+				tc.setup(fs, hs, &failFn)
+				svc := New(Config{Shards: hs, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+				defer func() {
+					if err := svc.Stop(); err != nil {
+						t.Errorf("Stop: %v", err)
+					}
+				}()
+				var unregCalls int
+				binding := RegisteredBinding(
+					func(fail func(error), _ func(auth.LivePrincipal) error) (func(), error) {
+						failFn = fail
+						return func() { unregCalls++ }, nil
+					},
+					func(error) {},
+				)
+				_, err := svc.Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), binding)
+				wantErrReason(t, tc.name, err, reasons.Unauthenticated)
+				if unregCalls != 1 {
+					t.Fatalf("unregister called %d times, want 1", unregCalls)
+				}
+			})
+		})
+	}
 }

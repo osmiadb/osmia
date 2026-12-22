@@ -804,7 +804,7 @@ func TestSetPausedDirectionIndependentOfDiskFullClass(t *testing.T) {
 				t.Error(cerr)
 			}
 		}()
-		d, _, _, err := controlTarget(catalog.Get(v.Get), pauseTarget{object: syntax.ControlConsumer, name: resumeStmt.Name, pause: false})
+		d, _, err := controlTarget(catalog.Get(v.Get), pauseTarget{object: syntax.ControlConsumer, name: resumeStmt.Name, pause: false})
 		if err != nil {
 			t.Fatal(err)
 		}

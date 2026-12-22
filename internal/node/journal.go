@@ -34,8 +34,10 @@ type journalRun struct {
 	// of the State Machine when the run started.
 	passed logentry.LSN
 	// waits holds the channels of caughtUp, in the order of their LSNs,
-	// each LSN once. Apply closes each whose LSN it passed.
-	waits []passWait
+	// each LSN once. Apply closes each whose LSN it passed, and run closes
+	// any remaining waiters when it exits.
+	waits  []passWait
+	closed bool
 }
 
 // passWait is a channel of journalRun.caughtUp, which Apply closes when it
@@ -64,11 +66,28 @@ func startJournalRun(n *Node, sh *shardUnit) *journalRun {
 // run is the loop of the stage. A Run that ends for another reason than
 // the end of its context is a failure of the node.
 func (r *journalRun) run(ctx context.Context) error {
+	defer r.closeWaits()
 	err := r.applier.sh.log.Run(ctx, r)
 	if ctx.Err() == nil {
 		r.applier.n.recordFailure(err)
 	}
 	return err
+}
+
+func (r *journalRun) closeWaits() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
+	for _, w := range r.waits {
+		close(w.done)
+	}
+	r.waits = nil
+}
+
+func (r *journalRun) isClosed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closed
 }
 
 func (r *journalRun) AppliedLSN() logentry.LSN { return r.applier.AppliedLSN() }
@@ -112,12 +131,12 @@ func (r *journalRun) passedSnapshot(lsn logentry.LSN) {
 }
 
 // waitPassed returns a channel that closes once Apply returned for lsn (or
-// InstallSnapshot installed at least lsn), or at once when passed already
-// reached lsn.
+// InstallSnapshot installed at least lsn), or when run exits. It returns an
+// already-closed channel when passed already reached lsn or run has exited.
 func (r *journalRun) waitPassed(lsn logentry.LSN) <-chan struct{} {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.passed >= lsn {
+	if r.closed || r.passed >= lsn {
 		return closedChan
 	}
 	i, found := slices.BinarySearchFunc(r.waits, lsn, func(w passWait, target logentry.LSN) int { return cmp.Compare(w.lsn, target) })
@@ -135,13 +154,9 @@ func (r *journalRun) caughtUp() <-chan struct{} {
 }
 
 // metaWaitApplied waits until Meta's journalRun finished Apply (including
-// detachInvalidSubscriptions and notifyMetaCatalog) through lsn, falling back
-// to the State Machine wait when Meta's journalRun is not started.
+// detachInvalidSubscriptions and notifyMetaCatalog) through lsn, or exited.
 func (n *Node) metaWaitApplied(lsn logentry.LSN) <-chan struct{} {
-	if n.meta.run != nil {
-		return n.meta.run.waitPassed(lsn)
-	}
-	return n.meta.machine.Views().Wait(lsn)
+	return n.meta.run.waitPassed(lsn)
 }
 
 // stoppingLog is a Journal that passes each call to another Journal, and

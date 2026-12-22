@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -726,7 +727,7 @@ func TestTheMetricsOfTheDeliveriesOfAQueue(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		w, err := n.Delivery().Subscribe(t.Context(), "jobs", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "jobs", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}

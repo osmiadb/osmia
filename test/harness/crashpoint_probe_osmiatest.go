@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -33,6 +34,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -804,7 +806,7 @@ func probeScheduledAndConsumer(
 			vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("second AdvanceTransitions for consumer redelivery failed: %v", err)})
 			return vs, promoted, false
 		}
-		w, serr := n.Delivery().Subscribe(ctx, workload.CwWorkName, tenant.Key{}, 0)
+		w, serr := n.Delivery().Subscribe(ctx, workload.CwWorkName, tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if serr != nil {
 			vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("Subscribe(%s) after restart failed: %v", workload.CwWorkName, serr)})
 			return vs, promoted, false

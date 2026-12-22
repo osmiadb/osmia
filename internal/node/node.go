@@ -872,13 +872,20 @@ func (s stateViews) View() (queryprocessor.View, error) {
 	return v, nil
 }
 
-// metaStorageViews overrides Wait on Meta's Query Processor so
+// metaStorageViews overrides Applied and Wait on Meta's Query Processor so
 // ExecuteCatalogTx waits until Meta's journalRun completes
 // detachInvalidSubscriptions and notifyMetaCatalog (not merely State Machine
-// publication).
+// publication), and observes stop if the journalRun exits.
 type metaStorageViews struct {
 	stateViews
 	n *Node
+}
+
+func (s metaStorageViews) Applied() (logentry.LSN, error) {
+	if s.n.meta.run.isClosed() {
+		return 0, dberr.New(reasons.LeaderUnavailable, "the meta journal run stopped")
+	}
+	return s.Views.Applied()
 }
 
 func (s metaStorageViews) Wait(lsn logentry.LSN) <-chan struct{} {

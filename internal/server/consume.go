@@ -109,11 +109,9 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 			unregTarget()
 		}
 	}()
-	hooks := delivery.StreamHooks{
-		Register: func(fail func(error), recheck func(auth.LivePrincipal) error) (func(), error) {
-			if !lpOpt.IsSome() {
-				return func() {}, nil
-			}
+	binding := delivery.LoopbackBinding()
+	if lpOpt.IsSome() {
+		binding = delivery.RegisteredBinding(func(fail func(error), recheck func(auth.LivePrincipal) error) (func(), error) {
 			u, rerr := s.registerStream(ctx, cs, fail, recheck)
 			if rerr != nil {
 				regErr = rerr
@@ -123,10 +121,9 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 			unreg()
 			unreg = func() {}
 			return u, nil
-		},
-		Evict: s.evictStream(cs, nil),
+		}, s.evictStream(cs, nil))
 	}
-	w, err := n.SubscribeAuth(ctx, init.GetTarget(), tn, delivery.LSN(minVer), cc, hooks)
+	w, err := n.Subscribe(ctx, init.GetTarget(), tn, delivery.LSN(minVer), cc, binding)
 	if err != nil {
 		if regErr != nil && errors.Is(err, regErr) {
 			return err
@@ -145,9 +142,6 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 		return s.recordIfAuthFailure(err)
 	}
 	defer w.Close()
-	if err := w.Err(); err != nil {
-		return s.recordIfAuthFailure(err)
-	}
 	info := w.Info()
 	if err := sendConsume(cs, stream, stopped, &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Subscribed{Subscribed: &osmiav1.SubscribeResult{Target: info.Target, MaxDeliver: info.MaxDeliver}}}); err != nil {
 		if werr := w.Err(); werr != nil {
@@ -183,9 +177,6 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 			if cause := context.Cause(ctx); cause != nil {
 				return s.recordIfAuthFailure(cause)
 			}
-			return s.recordIfAuthFailure(err)
-		}
-		if err := w.Err(); err != nil {
 			return s.recordIfAuthFailure(err)
 		}
 		if err := sendConsume(cs, stream, stopped, &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Message{Message: deliveredMessage(d)}}); err != nil {

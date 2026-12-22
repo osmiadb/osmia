@@ -1,13 +1,17 @@
 package conformance
 
 import (
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
+	"github.com/prometheus/common/expfmt"
+	"github.com/prometheus/common/model"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
@@ -227,8 +231,38 @@ func TestAuthStreamsRPCMetricsControlConsumeExtend(t *testing.T) {
 		}
 	}
 
-	// Verify unauthorized Consume increments zero worker count by checking Consume on unauthorized target fails cleanly.
+	// Verify unauthorized Consume leaves osmia_delivery_workers unchanged at 1 for public.c.
+	workerCount := func() float64 {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, s.baseURL()+"/metrics", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+string(rawAdmin))
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET /metrics: %v", err)
+		}
+		body, rerr := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		if rerr != nil || res.StatusCode != http.StatusOK {
+			t.Fatalf("GET /metrics = %d, err=%v", res.StatusCode, rerr)
+		}
+		parser := expfmt.NewTextParser(model.LegacyValidation)
+		families, err := parser.TextToMetricFamilies(strings.NewReader(string(body)))
+		if err != nil {
+			t.Fatalf("parse /metrics: %v", err)
+		}
+		series := consumerSeries(families, "osmia_delivery_workers", map[string]string{"object_type": "CONSUMER", "schema_name": "public", "object_name": "c"})
+		return series[""]
+	}
+	if before := workerCount(); before != 1 {
+		t.Fatalf("osmia_delivery_workers(public.c) before unauthorized Consume = %v, want 1", before)
+	}
 	if err := emitter.consume(t, "c").end(t); connect.CodeOf(err) != connect.CodePermissionDenied {
 		t.Fatalf("emitter Consume(c) = %v, want PermissionDenied", err)
+	}
+	if after := workerCount(); after != 1 {
+		t.Fatalf("osmia_delivery_workers(public.c) after unauthorized Consume = %v, want 1", after)
 	}
 }

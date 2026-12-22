@@ -225,9 +225,13 @@ func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
 			}
 
 			admin := clientFor(adminTok)
+			consTok, consHex := newCanonicalToken(t)
 			mustCatalogTx(t, admin,
 				"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
+				"CREATE STREAM s (kind STRING)",
+				"CREATE CONSUMER c ON s",
 				"CREATE TOKEN rev_tok WITH (role = 'admin', sha256 = '"+revHex+"')",
+				"CREATE TOKEN cons_tok WITH (role = 'admin', sha256 = '"+consHex+"')",
 			)
 			staleSnap, ok := lagAuth.pin()
 			if !ok {
@@ -309,6 +313,23 @@ func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
 						return err
 					},
 				},
+				{
+					name: "Control",
+					call: func() error {
+						_, err := rev.Control(t.Context(), &osmiav1.ControlRequest{Sql: "PAUSE CONSUMER c"})
+						return err
+					},
+				},
+				{
+					name: "Extend",
+					call: func() error {
+						_, err := rev.Extend(t.Context(), &osmiav1.ExtendRequest{
+							Receipt: "bad",
+							Target:  &osmiav1.ExtendRequest_Delivery{Delivery: "c"},
+						})
+						return err
+					},
+				},
 			}
 			for _, tc := range calls {
 				before := scrapeAuthFailureCount(t, reg, "token_unknown")
@@ -319,6 +340,45 @@ func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
 				if got := scrapeAuthFailureCount(t, reg, "token_unknown"); got != before+1 {
 					t.Errorf("%s: token_unknown = %d, want %d", tc.name, got, before+1)
 				}
+			}
+
+			// Active Consume stream evicted via session.Registry calls w.Fail
+			// (detaching the subscription before Consume returns) and increments
+			// token_unknown by exactly 1.
+			consClient := clientFor(consTok)
+			st, err := consClient.Consume(t.Context())
+			if err != nil {
+				t.Fatalf("Consume: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+			if err := st.Send(&osmiav1.ConsumeRequest{
+				Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "c"}},
+			}); err != nil {
+				t.Fatalf("Send SubscribeInit: %v", err)
+			}
+			subMsg, err := st.Receive()
+			if err != nil || subMsg.GetSubscribed() == nil {
+				t.Fatalf("SubscribeResult = (%v, %v), want subscribed", subMsg, err)
+			}
+			if got := n.Delivery().SubscriptionCount(); got != 1 {
+				t.Fatalf("SubscriptionCount after SubscribeResult = %d, want 1", got)
+			}
+			mustCatalogTx(t, admin, "DROP TOKEN cons_tok")
+			freshSnap, ok := n.AuthSnapshot()
+			if !ok {
+				t.Fatal("missing AuthSnapshot after DROP TOKEN cons_tok")
+			}
+			beforeConsume := scrapeAuthFailureCount(t, reg, "token_unknown")
+			sessions.OnCatalogApplied(freshSnap, 99999, clk.Now())
+			if got := n.Delivery().SubscriptionCount(); got != 0 {
+				t.Fatalf("SubscriptionCount immediately after session eviction = %d, want 0 (eviction must call w.Fail)", got)
+			}
+			_, rerr := st.Receive()
+			if connect.CodeOf(rerr) != connect.CodeUnauthenticated {
+				t.Fatalf("evicted Consume = %v, want UNAUTHENTICATED", rerr)
+			}
+			if got := scrapeAuthFailureCount(t, reg, "token_unknown"); got != beforeConsume+1 {
+				t.Fatalf("Consume eviction: token_unknown = %d, want %d", got, beforeConsume+1)
 			}
 		})
 	})

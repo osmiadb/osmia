@@ -241,7 +241,7 @@ func AuthorizeConsume(lp LivePrincipal, tn tenant.Key) (ConsumeCap, error) {
 	if _, err := checkTenantEntry(lp, tn, false); err != nil {
 		return ConsumeCap{}, err
 	}
-	return ConsumeCap{minted: capMinted, principal: lp.p}, nil
+	return ConsumeCap{minted: capMinted, principal: lp.p, tenant: tn}, nil
 }
 
 // AuthorizeExtend authorizes an Extend request and mints ExtendCap.
@@ -252,7 +252,7 @@ func AuthorizeExtend(lp LivePrincipal, tn tenant.Key) (ExtendCap, error) {
 	if _, err := checkTenantEntry(lp, tn, false); err != nil {
 		return ExtendCap{}, err
 	}
-	return ExtendCap{minted: capMinted, principal: lp.p}, nil
+	return ExtendCap{minted: capMinted, principal: lp.p, tenant: tn}, nil
 }
 
 // AuthorizeControl authorizes a Control RPC request and mints ControlCap.

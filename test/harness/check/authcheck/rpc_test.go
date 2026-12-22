@@ -167,7 +167,7 @@ func TestCheckConsumeAndExtend(t *testing.T) {
 	var findings checkcore.Findings
 	VerifyRPCObservation(&findings, 1, "mismatch", true, false)
 	VerifyRPCObservation(&findings, 2, "match", true, true)
-	if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "TN-3" {
-		t.Fatalf("VerifyRPCObservation violations = %+v, want 1 TN-3 violation", vs)
+	if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "AU-1" {
+		t.Fatalf("VerifyRPCObservation violations = %+v, want 1 AU-1 violation", vs)
 	}
 }

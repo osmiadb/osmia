@@ -1,8 +1,9 @@
 package delivery
 
 import (
-	"context"
+	"errors"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
@@ -11,17 +12,64 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// StreamHooks binds a detached Worker to the caller's session registry and
-// connection eviction handle between authorization and attachment.
-type StreamHooks struct {
-	// Register registers the stream against the live auth snapshot, passing
-	// fail (which terminates the worker monotonically and discards queued
-	// deliveries) and recheck (which enforces target authorization on catalog
-	// updates).
-	Register func(fail func(error), recheck func(auth.LivePrincipal) error) (unregister func(), err error)
-	// Evict cancels and expires the underlying transport stream once the first
-	// terminal error is recorded on the worker.
-	Evict func(error)
+// StreamBinding is the sealed binding passed to Service.Subscribe. Its zero
+// value fails closed with INTERNAL.
+type StreamBinding interface {
+	streamBinding()
+}
+
+type loopbackBinding struct{}
+
+func (loopbackBinding) streamBinding() {}
+
+type registeredBinding struct {
+	register func(fail func(error), recheck func(auth.LivePrincipal) error) (unregister func(), err error)
+	evict    func(error)
+}
+
+func (registeredBinding) streamBinding() {}
+
+// LoopbackBinding returns a binding for unauthenticated loopback and internal
+// subscriptions. Passing it with an authenticated cap or while AuthEnabled is
+// true fails closed with INTERNAL.
+func LoopbackBinding() StreamBinding { return loopbackBinding{} }
+
+// RegisteredBinding returns a binding for authenticated subscriptions. Both
+// register and evict are required; passing nil for either fails closed with
+// INTERNAL.
+func RegisteredBinding(
+	register func(fail func(error), recheck func(auth.LivePrincipal) error) (unregister func(), err error),
+	evict func(error),
+) StreamBinding {
+	return registeredBinding{register: register, evict: evict}
+}
+
+type resolvedBinding struct {
+	register func(fail func(error), recheck func(auth.LivePrincipal) error) (unregister func(), err error)
+	evict    func(error)
+}
+
+func resolveBinding(isLoopback, authEnabled bool, binding StreamBinding) (resolvedBinding, error) {
+	if isLoopback && authEnabled {
+		return resolvedBinding{}, dberr.Internal(errors.New("loopback ConsumeCap used while authentication is enabled"))
+	}
+	if binding == nil {
+		return resolvedBinding{}, dberr.Internal(errors.New("missing StreamBinding for Subscribe"))
+	}
+	switch b := binding.(type) {
+	case loopbackBinding:
+		if !isLoopback {
+			return resolvedBinding{}, dberr.Internal(errors.New("authenticated ConsumeCap requires RegisteredBinding"))
+		}
+		return resolvedBinding{}, nil
+	case registeredBinding:
+		if b.register == nil || b.evict == nil {
+			return resolvedBinding{}, dberr.Internal(errors.New("RegisteredBinding requires non-nil register and evict callbacks"))
+		}
+		return resolvedBinding(b), nil
+	default:
+		return resolvedBinding{}, dberr.Internal(errors.New("invalid StreamBinding for Subscribe"))
+	}
 }
 
 func authorizeConsume(lp auth.LivePrincipal, target authz.PrivilegeTarget, hasTenant bool, tenantType ids.TenantTypeID, tn tenant.Key) error {
@@ -71,14 +119,4 @@ func (s *Service) verifyLive(p authz.Principal) (auth.LivePrincipal, error) {
 		return auth.LivePrincipal{}, af
 	}
 	return lp, nil
-}
-
-// SubscribeAuth attaches a worker to name for tn using cap and hooks.
-// Authorization is verified against Meta's live auth snapshot strictly before
-// shard resolution, Data Shard catch-up, or worker attachment.
-func (s *Service) SubscribeAuth(ctx context.Context, name string, tn tenant.Key, minCatalog LSN, cap auth.ConsumeCap, hooks StreamHooks) (*Worker, error) {
-	if err := cap.Check(); err != nil {
-		return nil, err
-	}
-	return s.subscribe(ctx, name, tn, minCatalog, cap, hooks)
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -97,7 +98,7 @@ func TestTheEndOfATermDetachesOnlyTheWorkersOfItsShard(t *testing.T) {
 		a, b := otherShardTenants(t)
 		subscribe := func(tn tenant.Key) *delivery.Worker {
 			t.Helper()
-			w, err := n.Delivery().Subscribe(t.Context(), "w", tn, 0)
+			w, err := n.Delivery().Subscribe(t.Context(), "w", tn, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -115,7 +116,7 @@ func TestTheEndOfATermDetachesOnlyTheWorkersOfItsShard(t *testing.T) {
 				t.Errorf("after the end of the term of the shard of %s, the worker of %s is closed: %t, want %t", a, c.name, closed, c.closed)
 			}
 		}
-		if _, err := n.Delivery().Subscribe(t.Context(), "w", testTenant(t, a), 0); !hasReasonOf(err, reasons.LeaderUnavailable) {
+		if _, err := n.Delivery().Subscribe(t.Context(), "w", testTenant(t, a), 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding()); !hasReasonOf(err, reasons.LeaderUnavailable) {
 			t.Errorf("a Subscribe of the tenant of the shard without a term = %v, want LEADER_UNAVAILABLE", err)
 		}
 		subscribe(testTenant(t, b))

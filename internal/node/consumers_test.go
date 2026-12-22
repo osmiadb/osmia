@@ -83,7 +83,7 @@ func TestAWorkerGetsTheEventsOfItsConsumer(t *testing.T) {
 		def.ID = sid
 		createConsumer(t, n, "w", def, "jobs", consumerDef())
 		emitEvents(t, n, sid, *def, "", 3)
-		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -112,7 +112,7 @@ func TestTheCreditsOfAWorkerDoNotOverflow(t *testing.T) {
 		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
 		createConsumer(t, n, "w", def, "jobs", consumerDef())
-		w, err := n.Delivery().Subscribe(t.Context(), "public.w", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "public.w", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -123,7 +123,7 @@ func TestTheCreditsOfAWorkerDoNotOverflow(t *testing.T) {
 		if err := w.AddCredits(1); !hasReasonOf(err, reasons.InvalidRequest) {
 			t.Fatalf("a credit past the largest uint64 = %v, want INVALID_REQUEST", err)
 		}
-		if _, err := n.Delivery().Subscribe(t.Context(), "nope.w", tenant.Key{}, 0); !hasReasonOf(err, reasons.ObjectNotFound) {
+		if _, err := n.Delivery().Subscribe(t.Context(), "nope.w", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding()); !hasReasonOf(err, reasons.ObjectNotFound) {
 			t.Fatalf("a subscription of a Consumer in a namespace that does not exist = %v, want OBJECT_NOT_FOUND", err)
 		}
 	})
@@ -138,11 +138,11 @@ func TestADetachedWorkerTakesNoCredits(t *testing.T) {
 		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
 		createConsumer(t, n, "w", def, "jobs", consumerDef())
-		w1, err := n.Delivery().Subscribe(t.Context(), "public.w", tenant.Key{}, 0)
+		w1, err := n.Delivery().Subscribe(t.Context(), "public.w", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}
-		w2, err := n.Delivery().Subscribe(t.Context(), "public.w", tenant.Key{}, 0)
+		w2, err := n.Delivery().Subscribe(t.Context(), "public.w", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -234,7 +234,7 @@ func TestPauseHoldsTheDeliveriesAndResumeWakesTheWorker(t *testing.T) {
 			"CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))",
 			"CREATE CONSUMER c ON s WITH (ack_wait = '10 seconds', retry_delay_min = '1 hour', retry_delay_max = '1 hour')",
 		)
-		w, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -387,7 +387,7 @@ func TestAScheduleDeliversItsTicksWhilePausedAndItsDropDeletesThem(t *testing.T)
 		}
 		sh.adj.Load().Release(ans.Ticket)
 
-		w, err := n.Delivery().Subscribe(t.Context(), "billing", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "billing", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}

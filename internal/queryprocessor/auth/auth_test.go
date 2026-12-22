@@ -924,6 +924,29 @@ func TestAuthorizeScopeAndSysviews(t *testing.T) {
 		t.Fatalf("tenant-bound JWT denied for own tenant job: %v", err)
 	}
 
+	// ConsumeCap and ExtendCap bind tenant.Key and reject mismatches with INTERNAL.
+	ccA, err := AuthorizeConsume(boundLP, tnA)
+	if err != nil {
+		t.Fatalf("AuthorizeConsume(boundLP, tnA): %v", err)
+	}
+	if ccA.Tenant() != tnA || ccA.CheckTenant(tnA) != nil {
+		t.Fatalf("ConsumeCap matching tenant failed: tenant=%v err=%v", ccA.Tenant(), ccA.CheckTenant(tnA))
+	}
+	wantDBReason(t, "ConsumeCap mismatch tenant", ccA.CheckTenant(tnB), reasons.Internal)
+	wantDBReason(t, "ConsumeCap mismatch empty tenant", ccA.CheckTenant(tenant.Key{}), reasons.Internal)
+	wantDBReason(t, "zero ConsumeCap CheckTenant", (ConsumeCap{}).CheckTenant(tnA), reasons.Internal)
+
+	ecA, err := AuthorizeExtend(boundLP, tnA)
+	if err != nil {
+		t.Fatalf("AuthorizeExtend(boundLP, tnA): %v", err)
+	}
+	if ecA.Tenant() != tnA || ecA.CheckTenant(tnA) != nil {
+		t.Fatalf("ExtendCap matching tenant failed: tenant=%v err=%v", ecA.Tenant(), ecA.CheckTenant(tnA))
+	}
+	wantDBReason(t, "ExtendCap mismatch tenant", ecA.CheckTenant(tnB), reasons.Internal)
+	wantDBReason(t, "ExtendCap mismatch empty tenant", ecA.CheckTenant(tenant.Key{}), reasons.Internal)
+	wantDBReason(t, "zero ExtendCap CheckTenant", (ExtendCap{}).CheckTenant(tnA), reasons.Internal)
+
 	for _, tc := range []struct {
 		name string
 		req  authz.RequiredPrivilege

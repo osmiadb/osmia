@@ -1,13 +1,3 @@
-// Package delivery manages active Consume subscriptions, worker delivery
-// queues, and lease extension outside transactions.
-//
-// # Lock order
-//
-// Locks across session, delivery, and connection tracking are acquired in the
-// strict order session.Registry.mu -> delivery.Service.mu -> conns.Conns.mu.
-// Locks are never inverted and never held across stream.Send or Receive.
-// Eviction callbacks run after releasing Service.mu so deadline syscalls and
-// dispatcher shutdown never nest under Service.mu.
 package delivery
 
 import (
@@ -584,16 +574,21 @@ type SubscribeInfo struct {
 	MaxDeliver uint64
 }
 
-// Subscribe attaches a worker to name for tn when authentication is disabled.
-// Calling Subscribe while authentication is enabled fails closed with INTERNAL.
-func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, minCatalog LSN) (*Worker, error) {
-	if s.shards.AuthEnabled() {
-		return nil, dberr.Internal(errors.New("unauthenticated Subscribe called while authentication is enabled"))
+// Subscribe attaches a worker to name for tn using cap and binding.
+// cap.CheckTenant(tn) and binding validity are checked first; a loopback cap
+// fails closed with INTERNAL when AuthEnabled is true, and an authenticated
+// cap requires RegisteredBinding with non-nil register and evict callbacks.
+// Authorization is verified against Meta's live auth snapshot strictly before
+// shard resolution, Data Shard catch-up, or worker attachment.
+func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, minCatalog LSN, cap auth.ConsumeCap, binding StreamBinding) (*Worker, error) {
+	if err := cap.CheckTenant(tn); err != nil {
+		return nil, err
 	}
-	return s.subscribe(ctx, name, tn, minCatalog, auth.ConsumeCap{}, StreamHooks{})
-}
-
-func (s *Service) subscribe(ctx context.Context, name string, tn tenant.Key, minCatalog LSN, cap auth.ConsumeCap, hooks StreamHooks) (*Worker, error) {
+	isLoopback := cap.Principal().IsLoopback()
+	rb, err := resolveBinding(isLoopback, s.shards.AuthEnabled(), binding)
+	if err != nil {
+		return nil, err
+	}
 	if !s.shards.Ready() {
 		return nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 	}
@@ -617,7 +612,7 @@ func (s *Service) subscribe(ctx context.Context, name string, tn tenant.Key, min
 	recheck := func(lp auth.LivePrincipal) error {
 		return authorizeConsume(lp, privTarget, hasTenant, tenantType, tn)
 	}
-	if cap.Valid() && !cap.Principal().IsLoopback() {
+	if !isLoopback {
 		lp, err := s.verifyLive(cap.Principal())
 		if err != nil {
 			return nil, err
@@ -633,10 +628,10 @@ func (s *Service) subscribe(ctx context.Context, name string, tn tenant.Key, min
 	if err := s.shards.CatchUpCatalog(ctx, minCatalog, shards...); err != nil {
 		return nil, err
 	}
-	w := s.newWorker(hooks.Evict)
+	w := s.newWorker(rb.evict)
 	var unreg func()
-	if hooks.Register != nil {
-		unreg, err = hooks.Register(w.Fail, recheck)
+	if rb.register != nil {
+		unreg, err = rb.register(w.Fail, recheck)
 		if err != nil {
 			return nil, err
 		}

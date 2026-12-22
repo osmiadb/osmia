@@ -11,11 +11,13 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -82,7 +84,7 @@ func TestAFailedStepOfTheTasksOfTheStreamsStopsTheProcess(t *testing.T) {
 		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
 		createConsumer(t, n, "w", def, "jobs", consumerDef())
-		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -142,7 +144,7 @@ func TestCloseWaitsForADispatcherThatTheCloseOfAWorkerCloses(t *testing.T) {
 			<-release
 		})
 		t.Cleanup(func() { n.consumerUpkeep.SetAfterDeliverHook(nil) })
-		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -43,7 +44,7 @@ func TestAnInstallOnMetaResetsTheCatalogSyncAndTheConsumers(t *testing.T) {
 		}
 		defer func() { _ = oldMeta.Close() }()
 		execSQLTenant(t, lead, "", "CREATE CONSUMER ghost ON s")
-		w, err := n.Delivery().Subscribe(t.Context(), "ghost", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "ghost", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}

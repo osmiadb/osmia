@@ -84,28 +84,42 @@ func (c QueryCap) CheckTenant(tn tenant.Key) error {
 		errors.New("QueryCap tenant does not match request tenant"))
 }
 
-// ConsumeCap authorizes a Consume stream request.
+// ConsumeCap authorizes a Consume stream request for Tenant.
 type ConsumeCap struct {
 	minted    uint8
 	principal authz.Principal
+	tenant    tenant.Key
 }
 
 func (c ConsumeCap) Valid() bool                { return c.minted == capMinted && c.principal.Valid() }
 func (c ConsumeCap) Principal() authz.Principal { return c.principal }
+func (c ConsumeCap) Tenant() tenant.Key         { return c.tenant }
 func (c ConsumeCap) Check() error {
 	return checkCap(c.minted, c.principal, errors.New("unminted ConsumeCap capability"))
 }
+func (c ConsumeCap) CheckTenant(tn tenant.Key) error {
+	return checkCapTenant(c.minted, c.principal, c.tenant, tn,
+		errors.New("unminted ConsumeCap capability"),
+		errors.New("ConsumeCap tenant does not match request tenant"))
+}
 
-// ExtendCap authorizes an Extend request.
+// ExtendCap authorizes an Extend request for Tenant.
 type ExtendCap struct {
 	minted    uint8
 	principal authz.Principal
+	tenant    tenant.Key
 }
 
 func (c ExtendCap) Valid() bool                { return c.minted == capMinted && c.principal.Valid() }
 func (c ExtendCap) Principal() authz.Principal { return c.principal }
+func (c ExtendCap) Tenant() tenant.Key         { return c.tenant }
 func (c ExtendCap) Check() error {
 	return checkCap(c.minted, c.principal, errors.New("unminted ExtendCap capability"))
+}
+func (c ExtendCap) CheckTenant(tn tenant.Key) error {
+	return checkCapTenant(c.minted, c.principal, c.tenant, tn,
+		errors.New("unminted ExtendCap capability"),
+		errors.New("ExtendCap tenant does not match request tenant"))
 }
 
 // ControlCap authorizes a Control RPC request.

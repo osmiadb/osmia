@@ -1041,3 +1041,63 @@ func TestTenantScopedEntryCapReturnsPermissionDeniedBeforeObjectLookup(t *testin
 		}
 	})
 }
+
+func TestAuthInterceptorDescriptorCoverageAndDefaultDeny(t *testing.T) {
+	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	adminTok, adminEnt := makeTestToken(t, 1, "admin", authz.RoleAdmin(), opt.None[time.Time]())
+	d := Deps{
+		Config: config.Config{Auth: true},
+		Clock:  clock.NewVirtual(clock.Real{}),
+	}
+	if delta := now.Sub(d.Clock.Now()); delta > 0 {
+		if _, err := d.Clock.(*clock.Virtual).Advance(delta); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg, err := metrics.NewRegistry(logging.New(io.Discard, slog.LevelError).WriteFailures, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _, _ := testHalter()
+	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{
+		Config: config.Config{Auth: true},
+		Logger: logging.New(io.Discard, slog.LevelError),
+		Halt:   h,
+		Conns:  conns.New(),
+	})
+	gate.Attach(nil, nil, nil, &stubAuthBackend{snap: stubAuthSnap{
+		enabled: true,
+		tokens:  map[ids.ObjectID]authz.TokenEntry{1: adminEnt},
+	}})
+
+	next := func(context.Context, connect.Spec, connect.ServerStream) error { return nil }
+	cs := connect.NewServer(authInterceptor(d, reg, gate))
+	cs.SetUnknownHandler(next)
+	call := func(proc string) error {
+		info := &connect.CallInfo{Spec: connect.Spec{Procedure: proc}}
+		info.RequestHeader().Set("Authorization", "Bearer "+adminTok)
+		return cs.Call(t.Context(), proc, info, nil)
+	}
+
+	methods := osmiav1.File_osmia_v1_database_service_proto.Services().ByName("DatabaseService").Methods()
+	if methods.Len() == 0 {
+		t.Fatal("DatabaseService descriptor has no methods")
+	}
+	for i := range methods.Len() {
+		proc := "/osmia.v1.DatabaseService/" + string(methods.Get(i).Name())
+		if err := call(proc); err != nil {
+			t.Errorf("DatabaseService method %s denied by authInterceptor: %v", proc, err)
+		}
+	}
+
+	for _, unlisted := range []string{
+		"/osmia.v1.DatabaseService/UnlistedMethod",
+		"/osmia.v1.OtherService/Foo",
+	} {
+		err := call(unlisted)
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.PermissionDenied {
+			t.Errorf("unlisted procedure %s = %v, want PERMISSION_DENIED", unlisted, err)
+		}
+	}
+}

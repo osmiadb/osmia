@@ -48,7 +48,7 @@ func TestSubscriptionHoldAndResumeOnDiskFull(t *testing.T) {
 				t.Errorf("Stop: %v", err)
 			}
 		})
-		w, err := svc.Subscribe(t.Context(), "public.c", tenant.Key{}, 0)
+		w, err := svc.Subscribe(t.Context(), "public.c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -110,7 +110,7 @@ func TestSubscriptionKeepsReadyWhenDiskFillsBetweenCheckAndCommit(t *testing.T) 
 				t.Errorf("Stop: %v", err)
 			}
 		})
-		w, err := svc.Subscribe(t.Context(), "public.c", tenant.Key{}, 0)
+		w, err := svc.Subscribe(t.Context(), "public.c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}

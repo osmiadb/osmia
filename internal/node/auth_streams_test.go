@@ -186,3 +186,65 @@ func findTokenIDByNameIfExists(t *testing.T, n *Node, name string) ids.ObjectID 
 	}
 	return found
 }
+
+// TestMetaWaitAppliedClosesOnStopAndRunExit verifies that metaStorageViews.Wait
+// closes waiters taken before exit, returns an already-closed channel after
+// exit, and reports stopped from Applied even if the State Machine stays open.
+func TestMetaWaitAppliedClosesOnStopAndRunExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Case 1: full Node.Close closes pre-Close waiters and subsequent waits.
+		n1, _, codes1, _ := openMemNode(t, vfs.NewMem())
+		views1 := metaStorageViews{stateViews: stateViews{n1.meta.machine.Views()}, n: n1}
+		target1 := n1.meta.machine.AppliedLSN() + 100
+		preClose := views1.Wait(target1)
+		if isClosed(preClose) {
+			t.Fatalf("Wait(%d) closed before Node.Close", target1)
+		}
+		if err := n1.Close(context.Background(), false); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if len(*codes1) != 0 {
+			t.Fatalf("unexpected halt codes: %v", *codes1)
+		}
+		if !isClosed(preClose) {
+			t.Fatalf("pre-Close Wait(%d) remained open after Node.Close", target1)
+		}
+		if !isClosed(views1.Wait(target1)) {
+			t.Fatalf("post-Close Wait(%d) did not return a closed channel", target1)
+		}
+		if _, err := views1.Applied(); err == nil {
+			t.Fatal("metaStorageViews.Applied() succeeded after Node.Close")
+		}
+
+		// Case 2: journalRun exit while State Machine remains open closes waiters
+		// and makes metaStorageViews.Applied() report stopped.
+		n2, _, codes2, _ := openMemNode(t, vfs.NewMem())
+		defer func() {
+			if err := n2.Close(context.Background(), false); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+			if len(*codes2) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes2)
+			}
+		}()
+		views2 := metaStorageViews{stateViews: stateViews{n2.meta.machine.Views()}, n: n2}
+		target2 := n2.meta.machine.AppliedLSN() + 100
+		preExit := views2.Wait(target2)
+		if isClosed(preExit) {
+			t.Fatalf("Wait(%d) closed before journalRun exit", target2)
+		}
+		n2.meta.run.closeWaits()
+		if !isClosed(preExit) {
+			t.Fatalf("pre-exit Wait(%d) remained open after closeWaits", target2)
+		}
+		if !isClosed(views2.Wait(target2)) {
+			t.Fatalf("post-exit Wait(%d) did not return a closed channel", target2)
+		}
+		if _, err := n2.meta.machine.Views().Applied(); err != nil {
+			t.Fatalf("State Machine should still be open: %v", err)
+		}
+		if _, err := views2.Applied(); err == nil {
+			t.Fatal("metaStorageViews.Applied() succeeded after journalRun closeWaits")
+		}
+	})
+}

@@ -50,7 +50,7 @@ func TestASignalDuringARequestKeepsTheShardReady(t *testing.T) {
 			}
 		})
 		t.Cleanup(func() { n.consumerUpkeep.SetAfterDeliverHook(nil) })
-		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "w", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -88,7 +88,7 @@ func TestResumeWakesTheWorkerAfterItsCallerStoppedWaiting(t *testing.T) {
 			"CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))",
 			"CREATE CONSUMER c ON s",
 		)
-		w, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		w, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -153,7 +153,7 @@ func TestPostApplyRenameRacingWithSubscribeNewName(t *testing.T) {
 			}
 		}()
 		execSQLTenant(t, lead, "", "CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_deliver = 7)")
-		wOld, err := n.Delivery().Subscribe(t.Context(), "q", tenant.Key{}, 0)
+		wOld, err := n.Delivery().Subscribe(t.Context(), "q", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -178,7 +178,7 @@ func TestPostApplyRenameRacingWithSubscribeNewName(t *testing.T) {
 			renameDone <- err
 		}()
 		<-paused
-		wNew, err := n.Delivery().Subscribe(t.Context(), "public.q2", tenant.Key{}, 0)
+		wNew, err := n.Delivery().Subscribe(t.Context(), "public.q2", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			close(release)
 			t.Fatalf("Subscribe(public.q2) during post-apply rename window: %v", err)

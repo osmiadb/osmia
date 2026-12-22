@@ -50,7 +50,7 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		// Emit 2 events and disconnect before reading Next (e2 also captures a stale receipt).
 		execSQLTenant(t, lead, "", "EMIT INTO s (type, payload) VALUES ('e1', X'01')")
 
-		w1, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		w1, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -76,7 +76,7 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 
 		// Also create an orphan after give / before client read, capturing its stale receipt.
 		execSQLTenant(t, lead, "", "EMIT INTO s (type, payload) VALUES ('e2', X'02')")
-		w2, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		w2, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -96,7 +96,7 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		w2.Close()
 
 		// Attach w3 to wait for both redeliveries.
-		w3, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		w3, err := n.Delivery().Subscribe(t.Context(), "c", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -217,7 +217,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 				t.Fatalf("ExecuteBatch emits: %v", err)
 			}
 
-			w1, err := n1.Delivery().Subscribe(t.Context(), "c1", tenant.Key{}, 0)
+			w1, err := n1.Delivery().Subscribe(t.Context(), "c1", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -238,7 +238,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 				t.Fatalf("TERM a.dlq: %v", err)
 			}
 
-			w2, err := n1.Delivery().Subscribe(t.Context(), "c2", tenant.Key{}, 0)
+			w2, err := n1.Delivery().Subscribe(t.Context(), "c2", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -334,7 +334,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 
 		// Attach worker to c1 and verify that the inflight event expires at
 		// exact ack_wait, and redelivers after the backoff of its delivery.
-		w, err := n2.Delivery().Subscribe(t.Context(), "c1", tenant.Key{}, 0)
+		w, err := n2.Delivery().Subscribe(t.Context(), "c1", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding())
 		if err != nil {
 			t.Fatal(err)
 		}

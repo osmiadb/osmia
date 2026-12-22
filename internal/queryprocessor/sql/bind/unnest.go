@@ -580,6 +580,9 @@ func (tableFunctions) ScheduledEvents(functions.Signature) tableKernel {
 		if err != nil {
 			return nil, typerule.At(err, c.written[0].Pos())
 		}
+		if err := b.s.out.recordEventRead(s.Kind, s.Schema, s.Object, s.Events, s.Every, b.s.ec.crossPriv()); err != nil {
+			return nil, err
+		}
 		r := eventRelation(s, catalog.ScheduledSystemColumns(), false, f.Alias)
 		r.at = f.Pos()
 		if err := sc.add(r, f.Pos()); err != nil {
@@ -618,6 +621,9 @@ func (tableFunctions) DeadLetters(functions.Signature) tableKernel {
 		}
 		src, err := eventBinder(b).deadLetters(name, c.written[0].Pos())
 		if err != nil {
+			return nil, err
+		}
+		if err := b.s.out.recordEventRead(src.Kind, src.Schema, src.Object, src.Events, src.Every, b.s.ec.crossPriv()); err != nil {
 			return nil, err
 		}
 		r := deadLetterRelation(src, f.Pos(), f.Alias)
@@ -741,6 +747,9 @@ func (tableFunctions) UnsettledEvents(functions.Signature) tableKernel {
 		}
 		owner, err := eventBinder(b).eventOwner(name, c.written[0].Pos())
 		if err != nil {
+			return nil, err
+		}
+		if err := b.s.out.recordEventRead(owner.Kind, owner.Schema, owner.Object, owner.Events, owner.Every, b.s.ec.crossPriv()); err != nil {
 			return nil, err
 		}
 		src := &UnsettledEvents{EventOwner: *owner}

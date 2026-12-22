@@ -8,9 +8,11 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // bindInsert binds INSERT INTO <table> [(<column>, ...)] VALUES (...), ...
@@ -25,7 +27,18 @@ func (b dmlBinder) bindInsert(s *syntax.Insert) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := b.s.out.recordTablePriv(authz.PrivInsert, t.Schema, t.Object); err != nil {
+		return nil, err
+	}
 	if b.s.ec.job {
+		if err := b.s.out.recordTablePriv(authz.PrivJob, t.Schema, t.Object); err != nil {
+			return nil, err
+		}
+		if s.Query != nil {
+			if err := b.recordInsertSelectJobSource(s.Query, b.s.ec.cross); err != nil {
+				return nil, err
+			}
+		}
 		if s.Query == nil {
 			return nil, dberr.New(reasons.InvalidRequest, "START JOB takes INSERT ... SELECT, and no INSERT ... VALUES; send the INSERT with ExecuteTx")
 		}
@@ -34,6 +47,21 @@ func (b dmlBinder) bindInsert(s *syntax.Insert) (Statement, error) {
 		}
 		if hasStandaloneUnnest(s.Query) {
 			return nil, dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT cannot read a standalone unnest in FROM; read a table in FROM, optionally with a second unnest after a comma")
+		}
+		sc := newScope(nil)
+		if targets, terr := insertColumns(s.Columns, t.row()); terr == nil {
+			sc.level.targets = make([]types.Type, len(targets))
+			for i, pos := range targets {
+				sc.level.targets[i] = t.row().cols[pos].Type
+			}
+		}
+		if _, _, _, err := b.bindRowQuery(s.Query, sc); err != nil {
+			return nil, err
+		}
+		if s.OnConflict != nil {
+			if _, err := b.onConflict(s.OnConflict, t); err != nil {
+				return nil, err
+			}
 		}
 		return nil, notBuilt(dberr.Sprintf("this server does not run the job of START JOB INSERT"))
 	}
@@ -75,7 +103,11 @@ func (b dmlBinder) bindInsert(s *syntax.Insert) (Statement, error) {
 			return nil, err
 		}
 	}
-	if out.Returning, err = b.bindReturning(s.Returning, t); err != nil {
+	retSc := tableScope(t, nil)
+	if s.OnConflict != nil && !s.OnConflict.DoNothing {
+		retSc = tableReadScope(t, nil, b.s.out)
+	}
+	if out.Returning, err = b.returningIn(s.Returning, retSc); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -157,6 +189,14 @@ func (b dmlBinder) bindUpdate(s *syntax.Update) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := b.s.out.recordTablePriv(authz.PrivUpdate, t.Schema, t.Object); err != nil {
+		return nil, err
+	}
+	if b.s.ec.job {
+		if err := b.s.out.recordTablePriv(authz.PrivJob, t.Schema, t.Object); err != nil {
+			return nil, err
+		}
+	}
 	if t.Checks, err = b.rowChecks(t.row()); err != nil {
 		return nil, err
 	}
@@ -164,7 +204,7 @@ func (b dmlBinder) bindUpdate(s *syntax.Update) (Statement, error) {
 		t.As = s.Alias.Name
 		t.AsIdent = dberr.IdentOf(s.Alias)
 	}
-	sc := tableScope(t, s.Alias)
+	sc := tableReadScope(t, s.Alias, b.s.out)
 	out := &Update{Table: t}
 	if out.Targets, out.Values, out.Optional, err = b.assignments(s.Set, t, sc); err != nil {
 		return nil, err
@@ -181,7 +221,7 @@ func (b dmlBinder) bindUpdate(s *syntax.Update) (Statement, error) {
 	if out.Rows, err = b.writtenRows(s.OrderBy, s.OrderSwitch, s.Limit, sc); err != nil {
 		return nil, err
 	}
-	if out.Returning, err = b.returningIn(s.Returning, tableScope(t, s.Alias)); err != nil {
+	if out.Returning, err = b.returningIn(s.Returning, tableReadScope(t, s.Alias, b.s.out)); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -262,11 +302,19 @@ func (b dmlBinder) bindDelete(s *syntax.Delete) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := b.s.out.recordTablePriv(authz.PrivDelete, t.Schema, t.Object); err != nil {
+		return nil, err
+	}
+	if b.s.ec.job {
+		if err := b.s.out.recordTablePriv(authz.PrivJob, t.Schema, t.Object); err != nil {
+			return nil, err
+		}
+	}
 	if s.Alias != nil {
 		t.As = s.Alias.Name
 		t.AsIdent = dberr.IdentOf(s.Alias)
 	}
-	sc := tableScope(t, s.Alias)
+	sc := tableReadScope(t, s.Alias, b.s.out)
 	out := &Delete{Table: t}
 	if s.Where != nil {
 		if out.Where, err = exprBinder(b).where(s.Where, sc); err != nil {
@@ -276,7 +324,7 @@ func (b dmlBinder) bindDelete(s *syntax.Delete) (Statement, error) {
 	if out.Rows, err = b.writtenRows(s.OrderBy, s.OrderSwitch, s.Limit, sc); err != nil {
 		return nil, err
 	}
-	if out.Returning, err = b.returningIn(s.Returning, tableScope(t, s.Alias)); err != nil {
+	if out.Returning, err = b.returningIn(s.Returning, tableReadScope(t, s.Alias, b.s.out)); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -290,12 +338,20 @@ func (b dmlBinder) bindTruncateTable(s *syntax.TruncateTable) (Statement, error)
 	if err != nil {
 		return nil, err
 	}
+	if err := b.s.out.recordTablePriv(authz.PrivTruncate, t.Schema, t.Object); err != nil {
+		return nil, err
+	}
 	return &TruncateTable{Table: t}, nil
 }
 
 // bindPurgeTenant binds PURGE TENANT [FORCE]. The statement removes the
 // tenant of the request, which exec.Check requires, and names none itself.
 func (b dmlBinder) bindPurgeTenant(s *syntax.PurgeTenant) (Statement, error) {
+	if typeID, ok := b.s.cfg.scope.TenantType.Get(); ok {
+		if err := b.s.out.recordTenantTypePriv(authz.PrivPurge, typeID); err != nil {
+			return nil, err
+		}
+	}
 	return &PurgeTenant{Force: s.Force}, nil
 }
 

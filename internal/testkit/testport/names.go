@@ -135,6 +135,8 @@ const (
 	CpartNonDeterministicBytes                = "cpart_non_deterministic_bytes"
 	CpartReadSkipsChecksums                   = "cpart_read_skips_checksums"
 	CpartUnlinkedWhilePinned                  = "cpart_unlinked_while_pinned"
+	AuthSkipsLinkSelect                       = "auth_skips_link_select"
+	SysviewIgnoresScope                       = "sysview_ignores_scope"
 
 	// The scenes.
 	CpartSealed                  = "cpart_sealed"

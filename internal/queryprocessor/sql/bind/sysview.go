@@ -44,9 +44,6 @@ func (b queryBinder) systemView(name *syntax.TableName, sc *scope) (Source, erro
 	}
 	spec := catalog.SystemViewSpecOf(v)
 	fullViewID := dberr.Qualified(nameIdent("schema", catalog.SystemName), dberr.IdentOf(v))
-	if !spec.Built {
-		return nil, notBuilt(dberr.Sprintf("this server does not build the view %s", fullViewID))
-	}
 	if !b.s.cfg.query && (!b.s.cfg.readOnly || !spec.AllowReadOnlyTx) {
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a transaction cannot read the view %s, which has no history of conflicts; read it with Query", fullViewID))
 	}
@@ -62,6 +59,12 @@ func (b queryBinder) systemView(name *syntax.TableName, sc *scope) (Source, erro
 	}
 	if !spec.Allows(mode) {
 		return nil, viewMode(v, spec, mode)
+	}
+	if err := b.s.out.recordSysview(v, spec.Category, mode); err != nil {
+		return nil, err
+	}
+	if !spec.Built {
+		return nil, notBuilt(dberr.Sprintf("this server does not build the view %s", fullViewID))
 	}
 	b.s.out.readsAcross(mode == catalog.ModeCrossTenant)
 	nameID := dberr.IdentOf(v)

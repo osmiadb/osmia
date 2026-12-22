@@ -421,6 +421,26 @@ func (s AuthSnapshot) HasPrivilege(roles []authz.RoleName, req authz.RequiredPri
 	return false
 }
 
+// HasAnyJobControlPrivilege reports whether the pre-expanded roles hold admin,
+// JOB on any table, or ALTER or ALL on any schema.
+func (s AuthSnapshot) HasAnyJobControlPrivilege(roles []authz.RoleName) bool {
+	if slices.Contains(roles, authz.RoleAdmin()) {
+		return true
+	}
+	for k := range s.grants {
+		if !slices.Contains(roles, k.role) {
+			continue
+		}
+		if k.priv == authz.PrivJob && k.target.Kind() == GrantTargetTable {
+			return true
+		}
+		if (k.priv == authz.PrivAlter || k.priv == authz.PrivAll) && k.target.Kind() == GrantTargetSchema {
+			return true
+		}
+	}
+	return false
+}
+
 // HasActiveUnscopedAdmin reports whether s contains at least one unexpired
 // static token whose effective role closure includes admin at now.
 func (s AuthSnapshot) HasActiveUnscopedAdmin(now time.Time) bool {

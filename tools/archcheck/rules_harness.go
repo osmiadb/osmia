@@ -120,12 +120,14 @@ var checkInternal = []string{
 	"gen/defs/reasons",
 	"gen/defs/serverexitcodes",
 	"gen/defs/statements",
+	"gen/defs/systemviews",
 	"gen/internalv1",
 	"gen/osmia/v1",
 	"journal/commitlog",
 	"opt",
 	"queryprocessor/access/codec",
 	"queryprocessor/account",
+	"queryprocessor/authz",
 	"queryprocessor/catalog",
 	"queryprocessor/sql/syntax",
 	"queryprocessor/types",
@@ -156,6 +158,7 @@ const (
 // import. Each package in this list may import checkcore and no sibling oracle
 // or root check package.
 var checkOracles = []string{
+	"test/harness/check/authcheck",
 	"test/harness/check/consumercheck",
 	"test/harness/check/ddlcheck",
 	"test/harness/check/fencecheck",

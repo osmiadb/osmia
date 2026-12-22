@@ -25,6 +25,8 @@
 //     fields cannot be omitted or combined across target kinds.
 //   - Named-object and system-view PrivilegeTarget constructors accept only
 //     non-zero types.ValidName values passing types.CheckName.
+//   - LinkPath carries only validated dot-separated identifier segments (never
+//     row or parameter data).
 package authz
 
 import (
@@ -640,11 +642,136 @@ const (
 // Valid reports whether p is a defined privilege constant.
 func (p Privilege) Valid() bool { return p >= PrivCreateSchema && p <= PrivTrigger }
 
-// RequiredPrivilege describes a single privilege check.
+// String returns the canonical SQL name of p, or "" if invalid.
+func (p Privilege) String() string {
+	if !p.Valid() {
+		return ""
+	}
+	return p.Msg().String()
+}
+
+// Msg returns the canonical SQL name of p as a safe dberr.Msg.
+func (p Privilege) Msg() dberr.Msg {
+	switch p {
+	case PrivCreateSchema:
+		return dberr.Const("CREATE SCHEMA")
+	case PrivCreate:
+		return dberr.Const("CREATE")
+	case PrivAlter:
+		return dberr.Const("ALTER")
+	case PrivDrop:
+		return dberr.Const("DROP")
+	case PrivAll:
+		return dberr.Const("ALL")
+	case PrivAnyTenant:
+		return dberr.Const("ANY TENANT")
+	case PrivCrossTenantSelect:
+		return dberr.Const("CROSS TENANT SELECT")
+	case PrivFence:
+		return dberr.Const("FENCE")
+	case PrivPurge:
+		return dberr.Const("PURGE")
+	case PrivSelect:
+		return dberr.Const("SELECT")
+	case PrivInsert:
+		return dberr.Const("INSERT")
+	case PrivUpdate:
+		return dberr.Const("UPDATE")
+	case PrivDelete:
+		return dberr.Const("DELETE")
+	case PrivTruncate:
+		return dberr.Const("TRUNCATE")
+	case PrivJob:
+		return dberr.Const("JOB")
+	case PrivEmit:
+		return dberr.Const("EMIT")
+	case PrivEmitAsync:
+		return dberr.Const("EMIT ASYNC")
+	case PrivSubscribe:
+		return dberr.Const("SUBSCRIBE")
+	case PrivConsume:
+		return dberr.Const("CONSUME")
+	case PrivSeek:
+		return dberr.Const("SEEK")
+	case PrivRedrive:
+		return dberr.Const("REDRIVE")
+	case PrivPause:
+		return dberr.Const("PAUSE")
+	case PrivTrigger:
+		return dberr.Const("TRIGGER")
+	case PrivUnspecified:
+	}
+	return dberr.Const("UNKNOWN")
+}
+
+// TargetMsg formats t as a client-safe description for permission errors.
+func (t PrivilegeTarget) TargetMsg() dberr.Msg {
+	if !t.Valid() {
+		return dberr.Const("unknown target")
+	}
+	obj := func(kind dberr.ConstMsg) func(s, n types.ValidName) dberr.Msg {
+		return func(s, n types.ValidName) dberr.Msg {
+			return dberr.Sprintf("%s %s", dberr.Const(kind), dberr.Qualified(dberr.IdentOf(s), dberr.IdentOf(n)))
+		}
+	}
+	return t.Match(PrivilegeTargetCases[dberr.Msg]{
+		Instance: func() dberr.Msg { return dberr.Const("instance") },
+		Schema: func(s types.ValidName) dberr.Msg {
+			return dberr.Sprintf("schema %s", dberr.IdentOf(s))
+		},
+		TenantType: func(id ids.TenantTypeID) dberr.Msg {
+			return dberr.Sprintf("tenant type %d", id)
+		},
+		Table:    obj("table"),
+		Stream:   obj("stream"),
+		Queue:    obj("queue"),
+		Consumer: obj("consumer"),
+		Schedule: obj("schedule"),
+		SystemView: func(v types.ValidName) dberr.Msg {
+			return dberr.Sprintf("system view system.%s", dberr.IdentOf(v))
+		},
+	})
+}
+
+// LinkPath is a validated dot-separated LINK traversal path (such as "c.p.g")
+// built from audited dberr.Ident segments for PERMISSION_DENIED messages.
+type LinkPath struct{ ident dberr.Ident }
+
+// NewLinkPath constructs a LinkPath from validated identifier segments.
+func NewLinkPath(parts ...dberr.Ident) (LinkPath, error) {
+	if len(parts) == 0 {
+		return LinkPath{}, errors.New("link path requires at least one segment")
+	}
+	if parts[0].String() == "" {
+		return LinkPath{}, errors.New("link path segment must not be empty")
+	}
+	out := parts[0]
+	for _, part := range parts[1:] {
+		if part.String() == "" {
+			return LinkPath{}, errors.New("link path segment must not be empty")
+		}
+		out = dberr.Qualified(out, part)
+	}
+	return LinkPath{ident: out}, nil
+}
+
+// Valid reports whether p holds a non-empty validated link path.
+func (p LinkPath) Valid() bool { return p.ident.String() != "" }
+
+// String returns the dot-separated link path.
+func (p LinkPath) String() string { return p.ident.String() }
+
+// Ident returns the validated dberr.Ident for errors and logs.
+func (p LinkPath) Ident() dberr.Ident { return p.ident }
+
+// RequiredPrivilege describes a single privilege check. LinkPath carries
+// optional error-reporting context for LINK traversals and is ignored during
+// Snapshot.HasPrivilege grant matching.
 type RequiredPrivilege struct {
 	Privilege Privilege
 	Target    PrivilegeTarget
 	Tenant    opt.Val[tenant.Key]
+	LinkPath  opt.Val[LinkPath]
 }
 
 // SystemViewCategory classifies a system view for authorization.

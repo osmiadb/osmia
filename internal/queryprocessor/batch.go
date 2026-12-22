@@ -16,11 +16,11 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
@@ -102,21 +102,30 @@ func (p *Processor) ExecuteCatalogTx(ctx context.Context, steps []Step, fit func
 // BatchAuth authorizes a Batch as either a data transaction or a catalog
 // transaction on the Meta Shard. A nil BatchAuth fails closed with INTERNAL.
 type BatchAuth interface {
-	checkBatchAuth() (catalog bool, dataCap opt.Val[auth.DataTxCap], err error)
+	checkBatchAuth(tn tenant.Key) error
+	isCatalog() bool
+	dataCap() (auth.DataTxCap, bool)
+	stmtAuthFor(ctx context.Context, a authorizer, tx *txn.Tx, kind statements.Kind) (stmtAuth, error)
 }
 
 type dataBatchAuth struct{ cap auth.DataTxCap }
 type catalogBatchAuth struct{ cap auth.CatalogTxCap }
 
-func (a dataBatchAuth) checkBatchAuth() (bool, opt.Val[auth.DataTxCap], error) {
-	if err := a.cap.Check(); err != nil {
-		return false, opt.None[auth.DataTxCap](), err
+func (a dataBatchAuth) checkBatchAuth(tn tenant.Key) error { return a.cap.CheckTenant(tn) }
+func (dataBatchAuth) isCatalog() bool                      { return false }
+func (a dataBatchAuth) dataCap() (auth.DataTxCap, bool)    { return a.cap, true }
+func (a dataBatchAuth) stmtAuthFor(_ context.Context, _ authorizer, _ *txn.Tx, _ statements.Kind) (stmtAuth, error) {
+	if a.cap.Principal().IsLoopback() {
+		return loopbackAuth{}, nil
 	}
-	return false, opt.Some(a.cap), nil
+	return preauthorizedBatchAuth{}, nil
 }
 
-func (a catalogBatchAuth) checkBatchAuth() (bool, opt.Val[auth.DataTxCap], error) {
-	return true, opt.None[auth.DataTxCap](), a.cap.Check()
+func (a catalogBatchAuth) checkBatchAuth(tenant.Key) error { return a.cap.Check() }
+func (catalogBatchAuth) isCatalog() bool                   { return true }
+func (catalogBatchAuth) dataCap() (auth.DataTxCap, bool)   { return auth.DataTxCap{}, false }
+func (a catalogBatchAuth) stmtAuthFor(ctx context.Context, az authorizer, tx *txn.Tx, kind statements.Kind) (stmtAuth, error) {
+	return az.catalogAuth(ctx, tx, a.cap, kind)
 }
 
 // DataBatch authorizes a data batch transaction with c.
@@ -162,10 +171,10 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	if b.Auth == nil {
 		return nil, TxMeta{}, dberr.Internal(errors.New("batch authorization is missing"))
 	}
-	hasDDL, dataCap, err := b.Auth.checkBatchAuth()
-	if err != nil {
+	if err := b.Auth.checkBatchAuth(b.Tenant); err != nil {
 		return nil, TxMeta{}, err
 	}
+	hasDDL := b.Auth.isCatalog()
 	tn, steps, fit, key := b.Tenant, b.Steps, b.Fit, b.Key
 	rpc := statements.RpcExecuteTx
 	if hasDDL {
@@ -195,7 +204,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	var fenceCaller func() (keyspace.FenceCaller, error)
 	if _, hasTenant := tn.Get(); hasTenant {
 		fenceCaller = func() (keyspace.FenceCaller, error) {
-			dc, ok := dataCap.Get()
+			dc, ok := b.Auth.dataCap()
 			if !ok {
 				return keyspace.FenceCaller{}, dberr.Internal(errors.New("tenant fence requires a data transaction capability"))
 			}
@@ -219,7 +228,11 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	} else if p.sharedRefs.IsMultiShard() {
 		target = p.router.Global()
 	}
-	br := &batchRun{parsed: parsed, pages: pages, steps: steps, fit: fit, readOnly: b.ReadOnly, dryRun: b.DryRun, fence: b.Fence, fenceCaller: fenceCaller}
+	br := &batchRun{
+		parsed: parsed, pages: pages, steps: steps, fit: fit,
+		readOnly: b.ReadOnly, dryRun: b.DryRun, fence: b.Fence, fenceCaller: fenceCaller,
+		auth: b.Auth,
+	}
 	if target != nil {
 		if sp, ok := target.Processor(); ok && sp != p {
 			return sp.executeTxLocal(ctx, tn, br, hasDDL, targetShard, key)
@@ -327,6 +340,9 @@ type batchRun struct {
 	readOnly, dryRun bool
 	fence            fencetoken.Digest
 	fenceCaller      func() (keyspace.FenceCaller, error)
+	auth             BatchAuth
+	prebound         []preboundStep
+	preboundVersion  logentry.LSN
 }
 
 // page returns the page of the step i of b.
@@ -369,11 +385,11 @@ func (p *Processor) runUncommitted(ctx context.Context, b *batchRun) ([]exec.Res
 	if b.readOnly {
 		tx.ReadOnly()
 	}
-	first, _, err := p.admitBatch(tx, b)
+	first, _, err := p.admitBatch(ctx, tx, b)
 	if err != nil {
 		return nil, 0, abort(tx, err)
 	}
-	results, err := runSteps(tx, b, p.lead, errDryRunDeferred, first)
+	results, err := runSteps(ctx, p.auth, tx, b, p.lead, errDryRunDeferred, first)
 	if err = abort(tx, err); err != nil {
 		return nil, 0, err
 	}
@@ -488,7 +504,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 	}
 	snapCatalog := s.Catalog().Version()
 	tx := p.newTxWithShared(s, shared, b.req)
-	first, done, err := p.admitBatch(tx, b)
+	first, done, err := p.admitBatch(ctx, tx, b)
 	if done || err != nil {
 		if done && err == nil {
 			b.catalogVersion = snapCatalog
@@ -502,7 +518,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 	}
 	b.runs++
 	start := p.wall.Now()
-	results, err := run(tx, b, p.lead, first)
+	results, err := run(ctx, p.auth, tx, b, p.lead, first)
 	b.took = p.wall.Now().Sub(start)
 	if d, ok := errors.AsType[commitrequest.CounterDeleted](err); ok {
 		// The run took a number of a counter that an entry after its
@@ -639,7 +655,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		} else {
 			tx = txn.New(s, p.txLeader(alone), b.req)
 		}
-		first, done, err := p.admitBatch(tx, b)
+		first, done, err := p.admitBatch(ctx, tx, b)
 		if done || err != nil {
 			if done && err == nil {
 				b.catalogVersion = snapCatalog
@@ -649,7 +665,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		if err := p.again(s, *b); err != nil {
 			return nil, abort(tx, err)
 		}
-		results, err := run(tx, b, p.lead, first)
+		results, err := run(ctx, p.auth, tx, b, p.lead, first)
 		if err != nil {
 			return nil, abort(tx, err)
 		}
@@ -688,8 +704,8 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 // returns the result of each step, as runSteps does. When the batch emits
 // events, the commit of tx completes the results, as complete does. first
 // is the result of the first step when it ran before, or nil.
-func run(tx *txn.Tx, b *batchRun, lead exec.Leader, first *exec.Result) ([]exec.Result, error) {
-	results, err := runSteps(tx, b, lead, nil, first)
+func run(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead exec.Leader, first *exec.Result) ([]exec.Result, error) {
+	results, err := runSteps(ctx, az, tx, b, lead, nil, first)
 	if err != nil {
 		return nil, err
 	}
@@ -728,7 +744,10 @@ func newStepBinder(steps []Step) *stepbind.Resolver {
 // commit gives, or nil when the commit completes the results. first is the
 // result of the first step when it ran before, as admitBatch runs FENCE
 // TENANT, or nil.
-func runSteps(tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *exec.Result) ([]exec.Result, error) {
+func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *exec.Result) ([]exec.Result, error) {
+	if b.auth == nil {
+		return nil, dberr.Internal(errors.New("batch authorization is missing"))
+	}
 	results := make([]exec.Result, len(b.steps))
 	if len(b.reuse) != len(b.steps) {
 		b.reuse = make([]reusedPlan, len(b.steps))
@@ -739,7 +758,15 @@ func runSteps(tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *
 			results[0] = *first
 			continue
 		}
-		res, err := execute(tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], results[:i], binder)
+		var pre *preboundStep
+		if i < len(b.prebound) && b.preboundVersion == tx.CatalogVersion() && !tx.WroteCatalog() {
+			pre = &b.prebound[i]
+		}
+		sa, err := b.auth.stmtAuthFor(ctx, az, tx, b.parsed[i].Statement.Kind())
+		if err != nil {
+			return nil, AtStep(i, err)
+		}
+		res, err := execute(tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], results[:i], binder, pre, sa, nil)
 		if err != nil {
 			return nil, AtStep(i, err)
 		}
@@ -790,7 +817,10 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 // goes to the client without the values that the commit gives the events of an
 // EMIT, and a RETURNING that reads them fails with deferred. readOnly is true
 // for a read-only transaction.
-func execute(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver) (exec.Result, error) {
+func execute(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver, pre *preboundStep, sa stmtAuth, before func() error) (exec.Result, error) {
+	if sa == nil {
+		return exec.Result{}, dberr.Internal(errors.New("statement authorization mode is missing"))
+	}
 	if tx.FenceTransition().HasUnfence() {
 		return exec.Result{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction", dberr.IdentOf(parsed.Statement.Kind())))
 	}
@@ -798,9 +828,28 @@ func execute(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Par
 	if err != nil {
 		return exec.Result{}, err
 	}
-	cp, err := plans.LookupPlan(tx, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant()), ReadOnly: readOnly, Paginated: page.Size > 0}, reuse)
+	var cp plancache.Cached
+	if pre != nil {
+		cp, err = pre.cp, pre.err
+	} else {
+		var scan catalog.Scan
+		if !parsed.Statement.Kind().Class().Sends(statements.RpcExecuteTx) {
+			scan = func(lower, upper []byte, fn func(key, value []byte) error) error {
+				return tx.Scan(nil, lower, upper, fn)
+			}
+		}
+		cp, err = plans.LookupPlanWithScan(tx, scan, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant()), ReadOnly: readOnly, Paginated: page.Size > 0}, reuse)
+	}
+	if aerr := sa.authorize(cp.Bound); aerr != nil {
+		return exec.Result{}, aerr
+	}
 	if err != nil {
 		return exec.Result{}, err
+	}
+	if before != nil {
+		if berr := before(); berr != nil {
+			return exec.Result{}, berr
+		}
 	}
 	mergedParams := s.Params
 	if len(s.StepParams) > 0 {

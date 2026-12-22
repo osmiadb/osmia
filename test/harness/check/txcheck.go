@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/test/harness/check/authcheck"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/consumercheck"
 	"github.com/osmiadb/osmia/test/harness/check/ddlcheck"
@@ -267,6 +268,7 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 	c.consumers.CheckReads(c.consumerEnv())
 	c.consumers.CountScenes(c.consumerEnv())
 	c.countTenantTypeScenes()
+	authcheck.Check(c.historyIndex(), c.modelView(), &c.findings)
 	return c, nil
 }
 

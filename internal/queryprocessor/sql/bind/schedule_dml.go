@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -49,6 +50,9 @@ func (*TriggerSchedule) bound() {}
 func (b eventBinder) bindTriggerSchedule(s *syntax.TriggerSchedule) (Statement, error) {
 	sc, err := b.useSchedule(s.Name)
 	if err != nil {
+		return nil, err
+	}
+	if err := b.s.out.recordEventPriv(authz.PrivTrigger, eventSchedule, sc.Schema, sc.Object); err != nil {
 		return nil, err
 	}
 	out := &TriggerSchedule{Schedule: sc}

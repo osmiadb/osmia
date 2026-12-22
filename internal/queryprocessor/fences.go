@@ -1,6 +1,7 @@
 package queryprocessor
 
 import (
+	"context"
 	"errors"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -156,28 +157,30 @@ func batchUnfence(parsed []*syntax.Parsed) commitrequest.FenceTransition {
 	return t
 }
 
-// admitBatch checks the fence of the tenant of the run of the batch b in
-// tx, on the snapshot of tx, and reads the record of its key as recorded
-// does: it makes the commit of tx check the fence, runs the FENCE TENANT
-// of the first statement, when the batch has one, and decides the fence
-// with what the statements do to it. It returns the result of the first
-// statement when it ran it, and reports done when the record of the key
-// ended the run.
-//
-// A batch that the fence of the snapshot lets run without its first
-// statement reads the record before that statement runs: a request that
-// committed, and whose own FENCE TENANT REPLACE or UNFENCE TENANT the
-// fence now refuses, replays. A batch that needs its first statement to
-// pass the fence reads the record after the fence check. When the fence
-// refuses a batch with a token because the tenant is not fenced, and the
-// key of the batch has a valid record of a request with the same token,
-// admitBatch reads the record as recorded does. A batch without a tenant
-// checks no fence.
-func (p *Processor) admitBatch(tx *txn.Tx, b *batchRun) (first *exec.Result, done bool, err error) {
+// admitBatch checks idempotency replay before statement authorization and
+// tenant fencing for the run of batch b in tx. On a cache hit of a valid 0x05
+// record (including a matching post-UNFENCE fenced record), admitBatch ends
+// the run via replay before authorizing steps or executing a leading FENCE
+// TENANT. When not replayed, admitBatch authorizes every step of a data batch
+// against the live auth snapshot before executing a leading FENCE TENANT and
+// before deciding or rejecting the tenant fence, so PERMISSION_DENIED precedes
+// TENANT_FENCED and unauthorized batches never mutate the fence. It returns the
+// result of the first statement when it ran it, and reports done when the
+// record of the key ended the run.
+func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (first *exec.Result, done bool, err error) {
+	if b.auth == nil {
+		return nil, false, dberr.Internal(errors.New("batch authorization is missing"))
+	}
 	tn := tx.Tenant()
 	if _, ok := tn.Get(); !ok {
 		done, err = p.recorded(tx, *b)
-		return nil, done, err
+		if done || err != nil {
+			return nil, done, err
+		}
+		if err := p.auth.batchSteps(ctx, tx, b); err != nil {
+			return nil, false, err
+		}
+		return nil, false, nil
 	}
 	tx.RequireFence(b.fence, b.fenceCaller)
 	cur, fenced, err := interactive.FenceAt(tx.Lookup, tn)
@@ -189,9 +192,24 @@ func (p *Processor) admitBatch(tx *txn.Tx, b *batchRun) (first *exec.Result, don
 		if done, err := p.recorded(tx, *b); done || err != nil {
 			return nil, done, err
 		}
+	} else if !fenced && b.fence.Has() && b.key != nil {
+		if done, rerr := p.recordedFenced(tx, *b); done || rerr != nil {
+			return nil, done, rerr
+		}
+	}
+	if err := p.auth.batchSteps(ctx, tx, b); err != nil {
+		return nil, false, err
 	}
 	if _, ok := b.parsed[0].Statement.(*syntax.FenceTenant); ok {
-		res, err := execute(tx, p.plans, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil, nil, nil)
+		var pre *preboundStep
+		if len(b.prebound) > 0 && b.preboundVersion == tx.CatalogVersion() && !tx.WroteCatalog() {
+			pre = &b.prebound[0]
+		}
+		sa, err := b.auth.stmtAuthFor(ctx, p.auth, tx, b.parsed[0].Statement.Kind())
+		if err != nil {
+			return nil, false, AtStep(0, err)
+		}
+		res, err := execute(tx, p.plans, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil, nil, nil, pre, sa, nil)
 		if err != nil {
 			return nil, false, AtStep(0, err)
 		}
@@ -201,11 +219,6 @@ func (p *Processor) admitBatch(tx *txn.Tx, b *batchRun) (first *exec.Result, don
 	u := batchUnfence(b.parsed)
 	tr.Unfence, tr.UnfenceAlone = u.Unfence, u.UnfenceAlone
 	_, err = commitrequest.DecideFence(cur, fenced, commitrequest.FencePrecondition{Token: b.fence}, tr)
-	if r, ok := errors.AsType[*commitrequest.FenceRejected](err); ok && !r.Fenced && !r.InvalidState && b.key != nil {
-		if done, rerr := p.recordedFenced(tx, *b); done || rerr != nil {
-			return nil, done, rerr
-		}
-	}
 	if err != nil {
 		return nil, false, p.fenceError(tn, err)
 	}

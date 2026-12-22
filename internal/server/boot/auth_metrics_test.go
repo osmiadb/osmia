@@ -1,0 +1,325 @@
+package boot
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
+
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
+
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/node"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/process/config"
+	"github.com/osmiadb/osmia/internal/process/halt"
+	"github.com/osmiadb/osmia/internal/server"
+	"github.com/osmiadb/osmia/internal/server/internal/session"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
+)
+
+type snapshotLagAuth[S any] struct {
+	*node.Node
+	mu     sync.Mutex
+	get    func() (S, bool)
+	pinned bool
+	stale  S
+}
+
+func newSnapshotLagAuth[S any](n *node.Node, get func() (S, bool)) *snapshotLagAuth[S] {
+	return &snapshotLagAuth[S]{Node: n, get: get}
+}
+
+func (a *snapshotLagAuth[S]) AuthSnapshot() (S, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.pinned {
+		return a.stale, true
+	}
+	return a.get()
+}
+
+func (a *snapshotLagAuth[S]) pin() (S, bool) {
+	s, ok := a.get()
+	if !ok {
+		var zero S
+		return zero, false
+	}
+	a.mu.Lock()
+	a.stale = s
+	a.pinned = true
+	a.mu.Unlock()
+	return s, true
+}
+
+func scrapeAuthFailureCount(t *testing.T, reg *metrics.Registry, cause string) int {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	reg.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+	prefix := `osmia_auth_failures_total{cause="` + cause + `"} `
+	for line := range strings.SplitSeq(rec.Body.String(), "\n") {
+		if rest, ok := strings.CutPrefix(line, prefix); ok {
+			n, err := strconv.Atoi(rest)
+			if err != nil {
+				t.Fatalf("parse metric line %q: %v", line, err)
+			}
+			return n
+		}
+	}
+	return 0
+}
+
+func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
+	t.Run("Transaction_token_expired", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			adminTok, _ := newCanonicalToken(t)
+			expTok, expHex := newCanonicalToken(t)
+			env := startAuthBootEnv(t, opt.Some(mustParseToken(t, adminTok)), true, "memdata", nil)
+			defer env.stop()
+
+			admin := env.dbClient(adminTok)
+			expAt := env.clk.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
+			mustCatalogTx(t, admin,
+				"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
+				"CREATE TOKEN exp_tok WITH (role = 'admin', sha256 = '"+expHex+"', expires_at = '"+expAt+"')",
+			)
+
+			st, err := env.dbClient(expTok).Transaction(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{}}}); err != nil {
+				t.Fatal(err)
+			}
+			if msg, err := st.Receive(); err != nil || msg.GetBegun() == nil {
+				t.Fatalf("begin = %v, %v", msg, err)
+			}
+			if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Execute{Execute: &osmiav1.SqlStep{Sql: "INSERT INTO t (id) VALUES (1)"}}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.Receive(); err != nil {
+				t.Fatalf("step 1 = %v", err)
+			}
+			// Advance the clock after interceptor admission so expiry occurs
+			// mid-transaction and Transaction records token_expired whether
+			// session expiry or queryprocessor catches it first.
+			if _, err := env.clk.Advance(10 * time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Execute{Execute: &osmiav1.SqlStep{Sql: "INSERT INTO t (id) VALUES (2)"}}}); err != nil {
+				t.Fatal(err)
+			}
+			_, rerr := st.Receive()
+			_ = st.Close()
+			if connect.CodeOf(rerr) != connect.CodeUnauthenticated {
+				t.Fatalf("step 2 after expiry = %v, want UNAUTHENTICATED", rerr)
+			}
+			if got := scrapeAuthFailureCount(t, env.reg, "token_expired"); got != 1 {
+				t.Fatalf("token_expired = %d, want 1", got)
+			}
+		})
+	})
+
+	t.Run("lifted_RPCs_token_unknown", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			adminTok, _ := newCanonicalToken(t)
+			revTok, revHex := newCanonicalToken(t)
+			var logBuf bytes.Buffer
+			logger := logging.New(&logBuf, slog.LevelInfo)
+			h := halt.New(logger, func(int) {})
+			clk := clock.NewVirtual(clock.Real{})
+			sessions := session.New(clk)
+			d := server.Deps{
+				Config: config.Config{
+					Listen:   "127.0.0.1:0",
+					DataDir:  "memdata",
+					InMemory: true,
+					Auth:     true,
+				},
+				Logger:   logger,
+				Clock:    clk,
+				Halt:     h,
+				Sessions: sessions,
+			}
+			reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
+			if err != nil {
+				t.Fatalf("metrics.NewRegistry: %v", err)
+			}
+			ln := pipelistener.New()
+			srv := server.New(d, reg)
+			srv.Start(ln)
+			ctx, cancel := context.WithCancel(t.Context())
+			ex := backgroundtest.New(t, clk)
+			sessions.Start(ex, func(err error) { _ = h.Stop(ctx, err) })
+			n, err := openNode(ctx, d, vfs.OS{}, reg, ex)
+			if err != nil {
+				cancel()
+				_ = sessions.Close()
+				_ = srv.Close()
+				t.Fatalf("openNode: %v", err)
+			}
+			lead, err := n.Lead(ctx)
+			if err != nil {
+				cancel()
+				_ = sessions.Close()
+				_ = n.Close(context.WithoutCancel(ctx), false)
+				_ = srv.Close()
+				t.Fatalf("Lead: %v", err)
+			}
+			if err := n.BootstrapAdmin(ctx, opt.Some(mustParseToken(t, adminTok))); err != nil {
+				cancel()
+				_ = sessions.Close()
+				_ = n.Close(context.WithoutCancel(ctx), false)
+				_ = srv.Close()
+				t.Fatalf("BootstrapAdmin: %v", err)
+			}
+			lagAuth := newSnapshotLagAuth(n, n.AuthSnapshot)
+			srv.Attach(lead, n.Delivery(), n, lagAuth)
+			done := make(chan error, 1)
+			go func() {
+				err := srv.Serve(ctx, n.Failed(), lead.StopWaiting)
+				done <- srv.Finish(ctx, err, func(ok bool) error {
+					return errors.Join(sessions.Close(), n.Close(context.WithoutCancel(ctx), ok))
+				})
+			}()
+			<-srv.Started()
+
+			var h2 http.Protocols
+			h2.SetUnencryptedHTTP2(true)
+			tr := &http.Transport{
+				Protocols: &h2,
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return ln.Dial(ctx)
+				},
+			}
+			defer func() {
+				tr.CloseIdleConnections()
+				cancel()
+				if err := <-done; err != nil {
+					t.Errorf("Serve: %v", err)
+				}
+			}()
+			clientFor := func(tok string) osmiav1connect.DatabaseServiceClient {
+				return osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(
+					&http.Client{Transport: authHeaderTransport{base: tr, token: tok}},
+					"http://pipe",
+					connecthttp.WithGRPC(),
+				)))
+			}
+
+			admin := clientFor(adminTok)
+			mustCatalogTx(t, admin,
+				"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
+				"CREATE TOKEN rev_tok WITH (role = 'admin', sha256 = '"+revHex+"')",
+			)
+			staleSnap, ok := lagAuth.pin()
+			if !ok {
+				t.Fatal("missing AuthSnapshot after creating rev_tok")
+			}
+			// Keep the server auth cache and session registry on staleSnap while
+			// dropping rev_tok from the Meta catalog so all 6 lifted RPCs pass
+			// the interceptor and fail inside queryprocessor with token_unknown.
+			sessions.SeedSnapshot(staleSnap)
+			mustCatalogTx(t, admin, "DROP TOKEN rev_tok")
+
+			rev := clientFor(revTok)
+			calls := []struct {
+				name string
+				call func() error
+			}{
+				{
+					name: "ExecuteTx",
+					call: func() error {
+						_, err := rev.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
+							Steps: []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (1)"}},
+						})
+						return err
+					},
+				},
+				{
+					name: "ExecuteCatalogTx",
+					call: func() error {
+						_, err := rev.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
+							Statements: []*osmiav1.SqlStep{{Sql: "CREATE TABLE t2 (id INT64, PRIMARY KEY (id))"}},
+						})
+						return err
+					},
+				},
+				{
+					name: "Query",
+					call: func() error {
+						st, err := rev.Query(t.Context(), &osmiav1.QueryRequest{Sql: "SELECT id FROM t"})
+						if err != nil {
+							return err
+						}
+						defer func() { _ = st.Close() }()
+						_, err = st.Receive()
+						return err
+					},
+				},
+				{
+					name: "Transaction",
+					call: func() error {
+						st, err := rev.Transaction(t.Context())
+						if err != nil {
+							return err
+						}
+						defer func() { _ = st.Close() }()
+						if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{}}}); err != nil {
+							return err
+						}
+						if msg, err := st.Receive(); err != nil || msg.GetBegun() == nil {
+							return err
+						}
+						if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Execute{Execute: &osmiav1.SqlStep{Sql: "INSERT INTO t (id) VALUES (2)"}}}); err != nil {
+							return err
+						}
+						_, err = st.Receive()
+						return err
+					},
+				},
+				{
+					name: "StartJob",
+					call: func() error {
+						_, err := rev.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB DELETE FROM t"})
+						return err
+					},
+				},
+				{
+					name: "ControlJob",
+					call: func() error {
+						_, err := rev.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "PAUSE JOB 'j'"})
+						return err
+					},
+				},
+			}
+			for _, tc := range calls {
+				before := scrapeAuthFailureCount(t, reg, "token_unknown")
+				err := tc.call()
+				if connect.CodeOf(err) != connect.CodeUnauthenticated {
+					t.Errorf("%s = %v, want UNAUTHENTICATED", tc.name, err)
+				}
+				if got := scrapeAuthFailureCount(t, reg, "token_unknown"); got != before+1 {
+					t.Errorf("%s: token_unknown = %d, want %d", tc.name, got, before+1)
+				}
+			}
+		})
+	})
+}

@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -122,6 +123,12 @@ type Bound struct {
 	Params    ParamTable
 	// Optionals holds the OPTIONAL items of the statement, by their indexes.
 	Optionals []OptionalItem
+	// Privileges holds the deduplicated required privileges in canonical order.
+	Privileges []authz.RequiredPrivilege
+	// Sysviews holds the deduplicated system view requirements in canonical order.
+	Sysviews []SysviewReq
+	// RequiresAdmin is true for statements that require the admin role.
+	RequiresAdmin bool
 }
 
 // deferredParam records a bare '?' in a SELECT item whose type may be inferred

@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -68,7 +69,10 @@ func (b dmlBinder) onConflict(c *syntax.OnConflict, t Table) (*OnConflict, error
 	if t.Object == excluded {
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the table %s has the name excluded, which DO UPDATE gives to the row that the statement would insert, so its INSERT cannot have DO UPDATE", qualifiedIdent(t.Name)))
 	}
-	sc := tableScope(t, nil)
+	if err := b.s.out.recordTablePriv(authz.PrivUpdate, t.Schema, t.Object); err != nil {
+		return nil, err
+	}
+	sc := tableReadScope(t, nil, b.s.out)
 	sc.put(tableRelation(t, excludedIdent()))
 	u := &ConflictUpdate{}
 	var values []*Expr

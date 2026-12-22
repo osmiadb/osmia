@@ -543,7 +543,6 @@ func (h TokenHashRecord) validate() error {
 
 type privilegeSpec struct {
 	priv    authz.Privilege
-	name    string
 	targets uint16 // bitmask of 1 << GrantTargetKind
 }
 
@@ -556,29 +555,29 @@ func targetMask(ks ...GrantTargetKind) uint16 {
 }
 
 var privilegeSpecs = []privilegeSpec{
-	{authz.PrivCreateSchema, "CREATE SCHEMA", targetMask(GrantTargetInstance)},
-	{authz.PrivCreate, "CREATE", targetMask(GrantTargetSchema)},
-	{authz.PrivAlter, "ALTER", targetMask(GrantTargetSchema)},
-	{authz.PrivDrop, "DROP", targetMask(GrantTargetSchema)},
-	{authz.PrivAll, "ALL", targetMask(GrantTargetSchema)},
-	{authz.PrivAnyTenant, "ANY TENANT", targetMask(GrantTargetTenantType)},
-	{authz.PrivCrossTenantSelect, "CROSS TENANT SELECT", targetMask(GrantTargetTenantType)},
-	{authz.PrivFence, "FENCE", targetMask(GrantTargetTenantType)},
-	{authz.PrivPurge, "PURGE", targetMask(GrantTargetTenantType)},
-	{authz.PrivSelect, "SELECT", targetMask(GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
-	{authz.PrivInsert, "INSERT", targetMask(GrantTargetTable, GrantTargetQueue, GrantTargetConsumer)},
-	{authz.PrivUpdate, "UPDATE", targetMask(GrantTargetTable)},
-	{authz.PrivDelete, "DELETE", targetMask(GrantTargetTable, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
-	{authz.PrivTruncate, "TRUNCATE", targetMask(GrantTargetTable, GrantTargetStream, GrantTargetQueue)},
-	{authz.PrivJob, "JOB", targetMask(GrantTargetTable)},
-	{authz.PrivEmit, "EMIT", targetMask(GrantTargetStream, GrantTargetQueue)},
-	{authz.PrivEmitAsync, "EMIT ASYNC", targetMask(GrantTargetStream, GrantTargetQueue)},
-	{authz.PrivSubscribe, "SUBSCRIBE", targetMask(GrantTargetStream)},
-	{authz.PrivConsume, "CONSUME", targetMask(GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
-	{authz.PrivSeek, "SEEK", targetMask(GrantTargetConsumer)},
-	{authz.PrivRedrive, "REDRIVE", targetMask(GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
-	{authz.PrivPause, "PAUSE", targetMask(GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
-	{authz.PrivTrigger, "TRIGGER", targetMask(GrantTargetSchedule)},
+	{authz.PrivCreateSchema, targetMask(GrantTargetInstance)},
+	{authz.PrivCreate, targetMask(GrantTargetSchema)},
+	{authz.PrivAlter, targetMask(GrantTargetSchema)},
+	{authz.PrivDrop, targetMask(GrantTargetSchema)},
+	{authz.PrivAll, targetMask(GrantTargetSchema)},
+	{authz.PrivAnyTenant, targetMask(GrantTargetTenantType)},
+	{authz.PrivCrossTenantSelect, targetMask(GrantTargetTenantType)},
+	{authz.PrivFence, targetMask(GrantTargetTenantType)},
+	{authz.PrivPurge, targetMask(GrantTargetTenantType)},
+	{authz.PrivSelect, targetMask(GrantTargetTable, GrantTargetStream, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
+	{authz.PrivInsert, targetMask(GrantTargetTable, GrantTargetQueue, GrantTargetConsumer)},
+	{authz.PrivUpdate, targetMask(GrantTargetTable)},
+	{authz.PrivDelete, targetMask(GrantTargetTable, GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
+	{authz.PrivTruncate, targetMask(GrantTargetTable, GrantTargetStream, GrantTargetQueue)},
+	{authz.PrivJob, targetMask(GrantTargetTable)},
+	{authz.PrivEmit, targetMask(GrantTargetStream, GrantTargetQueue)},
+	{authz.PrivEmitAsync, targetMask(GrantTargetStream, GrantTargetQueue)},
+	{authz.PrivSubscribe, targetMask(GrantTargetStream)},
+	{authz.PrivConsume, targetMask(GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
+	{authz.PrivSeek, targetMask(GrantTargetConsumer)},
+	{authz.PrivRedrive, targetMask(GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
+	{authz.PrivPause, targetMask(GrantTargetQueue, GrantTargetConsumer, GrantTargetSchedule)},
+	{authz.PrivTrigger, targetMask(GrantTargetSchedule)},
 }
 
 var (
@@ -592,7 +591,7 @@ var (
 	privByName = func() map[string]privilegeSpec {
 		m := make(map[string]privilegeSpec, len(privilegeSpecs))
 		for _, sp := range privilegeSpecs {
-			m[sp.name] = sp
+			m[sp.priv.String()] = sp
 		}
 		return m
 	}()
@@ -600,8 +599,10 @@ var (
 
 // PrivilegeName returns the canonical SQL text of p.
 func PrivilegeName(p authz.Privilege) (string, bool) {
-	sp, ok := privByEnum[p]
-	return sp.name, ok
+	if _, ok := privByEnum[p]; !ok {
+		return "", false
+	}
+	return p.String(), true
 }
 
 // ParsePrivilege maps canonical SQL privilege text to authz.Privilege.

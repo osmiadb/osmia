@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -75,7 +76,7 @@ func parseSteps(t testing.TB, steps []Step) []*syntax.Parsed {
 // record of the reads.
 func runIn(t testing.TB, tx *txn.Tx, steps ...Step) []exec.Result {
 	t.Helper()
-	res, err := run(tx, &batchRun{plans: &plancache.Cache{}, parsed: parseSteps(t, steps), steps: steps}, nil, nil)
+	res, err := run(t.Context(), authorizer{}, tx, &batchRun{plans: &plancache.Cache{}, parsed: parseSteps(t, steps), steps: steps, auth: DataBatch(internalcap.MintLoopbackDataTx())}, nil, nil)
 	if err != nil {
 		t.Fatalf("run %v: %v", steps, err)
 	}
@@ -230,7 +231,7 @@ func TestAConflictingBatchRunsAgainAlone(t *testing.T) {
 	if err := commitTx(t.Context(), l, a, l.adj.Commit); !errors.Is(err, errConflict) {
 		t.Fatalf("the commit of A = %v, want a conflict", err)
 	}
-	res, err := l.runAloneBatch(t.Context(), &batchRun{plans: &plancache.Cache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps})
+	res, err := l.runAloneBatch(t.Context(), &batchRun{plans: &plancache.Cache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps, auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	if err != nil {
 		t.Fatalf("the run of A alone: %v", err)
 	}
@@ -414,7 +415,7 @@ func TestAQueryRunsWithoutTheAdjudicator(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := &queryRows{Result: exec.Result{Rows: [][]types.Value{}}}
-	if _, err := r.queryPage(t.Context(), newRequest(t.Context(), tenant.Key{}), parsed, nil, exec.PageRequest{}, res); err != nil {
+	if _, err := r.queryPage(t.Context(), newRequest(t.Context(), tenant.Key{}), parsed, nil, exec.PageRequest{}, internalcap.MintLoopbackQuery(), authorizer{}, res); err != nil {
 		t.Fatalf("the query of the reader: %v", err)
 	}
 	res.MatchedCount = opt.Some(uint64(len(res.Rows)))

@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -95,6 +96,14 @@ func (*AlterTable) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLin
 // alter_columns.go; the types and fields in alter_types.go; and the indexes,
 // links, and constraints added or rebuilt in alter_same_tx.go.
 func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
+	if err := b.s.out.recordSchemaPriv(authz.PrivAlter, schemaNameOf(s.Name)); err != nil {
+		return nil, err
+	}
+	if s.Action == syntax.AlterAddLink && s.Link != nil {
+		if err := ddlBinder(b).recordLinkSchemas([]*syntax.LinkDef{s.Link}); err != nil {
+			return nil, err
+		}
+	}
 	t, nsName, err := table(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -125,7 +134,9 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	case syntax.AlterDropConstraint:
 		err = dropConstraint(act, a)
 	case syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL:
-		err = unbuiltAction(act)
+		if err = recordAlterTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, t, nsName, s.Name.Name.Name, act.TTL, act.TTLSet); err == nil {
+			err = unbuiltAction(act)
+		}
 	case syntax.AlterSetDataType:
 		err = b.setDataType(act, a)
 	case syntax.AlterDropExpression:

@@ -350,6 +350,7 @@ func TestStepParamsCoreAndEdgeCases(t *testing.T) {
 		parsed: parseSteps(t, aloneSteps),
 		steps:  aloneSteps,
 		plans:  &plancache.Cache{},
+		auth:   DataBatch(internalcap.MintLoopbackDataTx()),
 	})
 	if err != nil {
 		t.Fatalf("runAloneBatch with step_params = %v", err)

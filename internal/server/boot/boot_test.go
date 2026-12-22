@@ -470,15 +470,15 @@ func TestMetricsUpdatesMonitorLastUsedAtAndFailClosedRPCs(t *testing.T) {
 			"CREATE TOKEN read_tok WITH (role = 'read_all', sha256 = '"+readHex+"')",
 		)
 
-		// Non-admin tokens: GetServerInfo OK, ExecuteTx PERMISSION_DENIED.
+		// Non-admin tokens: GetServerInfo OK, admin-guarded Control PERMISSION_DENIED.
 		for _, tok := range []string{monTok, readTok} {
 			cl := env.dbClient(tok)
 			if _, err := cl.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{}); err != nil {
 				t.Fatalf("non-admin GetServerInfo: %v", err)
 			}
-			_, err := cl.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: "SELECT 1"}}})
+			_, err := cl.Control(t.Context(), &osmiav1.ControlRequest{Sql: "DROP OUTBOX FROM GLOBAL"})
 			if connect.CodeOf(err) != connect.CodePermissionDenied {
-				t.Fatalf("non-admin ExecuteTx = %v, want PERMISSION_DENIED", err)
+				t.Fatalf("non-admin Control = %v, want PERMISSION_DENIED", err)
 			}
 		}
 
@@ -588,11 +588,16 @@ func TestTransactionEvictionPipelinedRotationRevokeAndExpiry(t *testing.T) {
 		admin := env.dbClient(adminTok)
 		expAt := env.clk.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
 		mustCatalogTx(t, admin,
+			"CREATE TENANT TYPE tk_string AS STRING",
 			"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
+			"CREATE TABLE tt (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
 			"CREATE ROLE ops_admin",
 			"GRANT admin TO ops_admin",
+			"CREATE ROLE ops_tenant",
+			"GRANT ANY TENANT ON TENANT TYPE tk_string TO ops_tenant",
+			"GRANT INSERT ON TABLE public.tt TO ops_tenant",
 			"CREATE TOKEN rot_tok WITH (role = 'admin', sha256 = '"+rotHex+"')",
-			"CREATE TOKEN role_tok WITH (role = 'ops_admin', sha256 = '"+roleHex+"')",
+			"CREATE TOKEN role_tok WITH (role = 'ops_tenant', sha256 = '"+roleHex+"')",
 			"CREATE TOKEN exp_tok WITH (role = 'admin', sha256 = '"+expHex+"', expires_at = '"+expAt+"')",
 		)
 
@@ -646,21 +651,22 @@ func TestTransactionEvictionPipelinedRotationRevokeAndExpiry(t *testing.T) {
 			}
 		}
 
-		// Case 2: Execute completes, CommitTx is buffered in http2.pipe, role
+		// Case 2: Execute completes, CommitTx is buffered in http2.pipe, ANY TENANT
 		// revocation fires eviction before Receive returns CommitTx ->
 		// PERMISSION_DENIED, 0 rows.
 		{
+			tn := &osmiav1.TenantKey{Type: "tk_string", Id: "a"}
 			st, err := env.dbClient(roleTok).Transaction(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{}}}); err != nil {
+			if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{Tenant: tn}}}); err != nil {
 				t.Fatal(err)
 			}
 			if msg, err := st.Receive(); err != nil || msg.GetBegun() == nil {
 				t.Fatalf("begin = %v, %v", msg, err)
 			}
-			if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Execute{Execute: &osmiav1.SqlStep{Sql: "INSERT INTO t (id) VALUES (2)"}}}); err != nil {
+			if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Execute{Execute: &osmiav1.SqlStep{Sql: "INSERT INTO tt (id) VALUES (2)"}}}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := st.Receive(); err != nil {
@@ -672,7 +678,7 @@ func TestTransactionEvictionPipelinedRotationRevokeAndExpiry(t *testing.T) {
 			}
 			<-entered
 			synctest.Wait()
-			mustCatalogTx(t, admin, "REVOKE admin FROM ops_admin")
+			mustCatalogTx(t, admin, "REVOKE ANY TENANT ON TENANT TYPE tk_string FROM ops_tenant")
 			synctest.Wait()
 			close(release)
 			_, rerr := st.Receive()
@@ -680,7 +686,8 @@ func TestTransactionEvictionPipelinedRotationRevokeAndExpiry(t *testing.T) {
 			if connect.CodeOf(rerr) != connect.CodePermissionDenied {
 				t.Fatalf("revoked role tx = %v, want PERMISSION_DENIED", rerr)
 			}
-			if n := rowCount(); n != 0 {
+			res := mustExecTx(t, admin, &osmiav1.ExecuteTxRequest{Tenant: tn, Steps: []*osmiav1.SqlStep{{Sql: "SELECT COUNT(*) FROM tt"}}})
+			if n := uint64(res.GetResults()[0].GetRows().GetRows()[0].GetValues()[0].GetInt64Value()); n != 0 {
 				t.Fatalf("row count after revoked role tx = %d, want 0", n)
 			}
 		}

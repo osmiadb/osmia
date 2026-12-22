@@ -7,9 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -135,10 +137,34 @@ func TestCacheableAndBindCatalog(t *testing.T) {
 		t.Fatalf("over-MaxText query must not be cacheable (err=%v)", perr)
 	}
 	tx := fakeBindSource{version: 1}
-	if bindCatalog(tx, sel).Reads != nil {
+	if bindCatalog(tx, nil, sel).Reads != nil {
 		t.Fatal("cacheable statement must bind with nil catalog Reads")
 	}
-	if bindCatalog(tx, ddl).Reads == nil {
+	if bindCatalog(tx, nil, ddl).Reads == nil {
 		t.Fatal("DDL must bind with transaction catalog Reads")
+	}
+}
+
+func TestPlanEntryBytesCountsPrivilegesAndSysviews(t *testing.T) {
+	base := planEntryBytes("SELECT 1", &Bound{})
+	lp, err := authz.NewLinkPath(dberr.IdentOf(authz.RoleAdmin()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	withPriv := planEntryBytes("SELECT 1", &Bound{
+		Privileges: []authz.RequiredPrivilege{{
+			Privilege: authz.PrivSelect,
+			Target:    authz.InstanceTarget(),
+			LinkPath:  opt.Some(lp),
+		}},
+	})
+	if got := withPriv - base; got < 88+len(lp.String()) {
+		t.Fatalf("privilege byte delta = %d, want >= %d", got, 88+len(lp.String()))
+	}
+	withSV := planEntryBytes("SELECT 1", &Bound{
+		Sysviews: []bind.SysviewReq{{Category: authz.Category1A, Mode: catalog.ModeNoTenant}},
+	})
+	if got := withSV - base; got < 88 {
+		t.Fatalf("sysview byte delta = %d, want >= %d", got, 88)
 	}
 }

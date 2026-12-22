@@ -25,6 +25,7 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/account",
 			"queryprocessor/auth",
 			"queryprocessor/auth/internalcap",
+			"queryprocessor/authz",
 			"queryprocessor/types",
 			"commitrequest",
 			"format/keyspace",
@@ -42,7 +43,6 @@ var queryprocessorComponents = map[string]Component{
 			"journal",
 			"journal/commitlog",
 			"journal/mem",
-			"queryprocessor/authz",
 			"queryprocessor/types/decimal",
 			"queryprocessor/types/jsonvalue",
 			"queryprocessor/types/sketch",
@@ -238,6 +238,7 @@ var queryprocessorComponents = map[string]Component{
 	"queryprocessor/internal/plancache": {
 		MayUse: []string{
 			"format/logentry",
+			"queryprocessor/authz",
 			"queryprocessor/catalog",
 			"queryprocessor/sql/bind",
 			"queryprocessor/sql/plan",

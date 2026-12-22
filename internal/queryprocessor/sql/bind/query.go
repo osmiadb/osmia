@@ -374,14 +374,17 @@ func (b queryBinder) switchParam(sw *syntax.OrderSwitch) (*OrderSwitch, error) {
 // switchOrders binds the order of each branch of ORDER BY SWITCH sw into out,
 // which switchParam gave, for the top-level query whose ORDER BY reads sel.
 // complete, when it is not nil, completes the order of each branch.
-func (b queryBinder) switchOrders(out *OrderSwitch, sw *syntax.OrderSwitch, sel selectPart, complete func([]SortKey) []SortKey) error {
+func (b queryBinder) switchOrders(out *OrderSwitch, sw *syntax.OrderSwitch, sel selectPart, complete func([]SortKey) ([]SortKey, error)) error {
 	for i, w := range sw.Branches {
 		order, err := b.orderBy(w.OrderBy, sel)
 		if err != nil {
 			return err
 		}
 		if complete != nil {
-			order = complete(order)
+			order, err = complete(order)
+			if err != nil {
+				return err
+			}
 		}
 		out.Branches[i].Order = order
 	}
@@ -444,7 +447,7 @@ func (b queryBinder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires a standard base table, a stream, scheduled_events(), dead_letters(), or unsettled_events() in FROM")
 	}
 	baseRel := sel.sc.relations[0]
-	complete := func(order []SortKey) []SortKey { return completeOrder(order, unique, baseRel) }
+	complete := func(order []SortKey) ([]SortKey, error) { return completeOrder(order, unique, baseRel) }
 	if q.OrderSwitch != nil {
 		if err := b.switchOrders(out.Switch, q.OrderSwitch, sel, complete); err != nil {
 			return nil, err
@@ -454,7 +457,9 @@ func (b queryBinder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 	if out.Order, err = b.orderBy(q.OrderBy, sel); err != nil {
 		return nil, err
 	}
-	out.Order = complete(out.Order)
+	if out.Order, err = complete(out.Order); err != nil {
+		return nil, err
+	}
 	return &Select{Query: *out, Paginated: true}, nil
 }
 
@@ -462,7 +467,7 @@ func (b queryBinder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 // the relation rel that order does not have at its end, in the order of the
 // key, in the direction of the last item of order: ASC NULLS LAST after an
 // ASC item, and DESC NULLS FIRST after a DESC item.
-func completeOrder(order []SortKey, unique []int, rel *relation) []SortKey {
+func completeOrder(order []SortKey, unique []int, rel *relation) ([]SortKey, error) {
 	lastDesc := order[len(order)-1].Desc
 	for _, pos := range unique {
 		if slices.ContainsFunc(order, func(k SortKey) bool {
@@ -481,13 +486,17 @@ func completeOrder(order []SortKey, unique []int, rel *relation) []SortKey {
 		}) {
 			continue
 		}
+		val, err := columnRef{rel: rel, pos: pos}.expr(0, opt.None[OptionalID]())
+		if err != nil {
+			return nil, err
+		}
 		order = append(order, SortKey{
-			Value:      columnRef{rel: rel, pos: pos}.expr(0, opt.None[OptionalID]()),
+			Value:      val,
 			Desc:       lastDesc,
 			NullsFirst: lastDesc,
 		})
 	}
-	return order
+	return order, nil
 }
 
 // pageShapeTables classifies each table function as eligible for pagination.

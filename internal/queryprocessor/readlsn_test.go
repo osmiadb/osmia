@@ -199,7 +199,7 @@ func TestTheReadsAfterAConflictConfirmTheLeadership(t *testing.T) {
 	l.storage = views
 	e.log.readErr = fmt.Errorf("a partition cut the node off: %w", journal.ErrNotLeader)
 
-	b := &batchRun{req: newRequest(t.Context(), tenant.Key{}), seen: seen}
+	b := &batchRun{req: newRequest(t.Context(), tenant.Key{}), seen: seen, auth: DataBatch(internalcap.MintLoopbackDataTx())}
 	_, err := l.runAloneBatch(t.Context(), b)
 	wantReason(t, "a run alone", err, reasons.LeaderUnavailable)
 	wantReason(t, "the failure of a long batch", l.failLong(t.Context(), b, shortBatch), reasons.LeaderUnavailable)

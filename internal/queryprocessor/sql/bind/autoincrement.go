@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -109,6 +110,9 @@ func (b dmlBinder) bindSetAutoIncrement(s *syntax.SetAutoIncrement) (Statement, 
 	}
 	t, err := stmtBinder(b).useTable(s.Table)
 	if err != nil {
+		return nil, err
+	}
+	if err := b.s.out.recordTablePriv(authz.PrivInsert, t.Schema, t.Object); err != nil {
 		return nil, err
 	}
 	pos, ok := t.Def.ColumnIndexByName(s.Column.Name)

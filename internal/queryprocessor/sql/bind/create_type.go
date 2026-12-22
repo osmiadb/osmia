@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -24,6 +25,9 @@ import (
 // a tenant type. The executor checks the limit of the number of the tenant
 // types, after IF NOT EXISTS finds no type.
 func (b ddlBinder) bindCreateType(s *syntax.CreateType) (Statement, error) {
+	if err := b.s.out.recordSchemaPriv(authz.PrivCreate, schemaNameOf(s.Name)); err != nil {
+		return nil, err
+	}
 	ns, nsName, err := namespace(s.Name.Schema, b.s.cfg.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -76,6 +80,9 @@ func (b ddlBinder) bindCreateType(s *syntax.CreateType) (Statement, error) {
 // conflicts with a concurrent table creation or alteration using the type.
 // With IF EXISTS, a missing namespace or type binds to Nothing.
 func (b ddlBinder) bindDropType(s *syntax.DropType) (Statement, error) {
+	if err := b.s.out.recordSchemaPriv(authz.PrivDrop, schemaNameOf(s.Name)); err != nil {
+		return nil, err
+	}
 	nt, ns, nsName, err := nominalTypeDesc(s.Name, b.s.cfg.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {

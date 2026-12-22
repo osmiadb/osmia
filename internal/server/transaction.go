@@ -11,7 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
-	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/idempotency"
 )
@@ -39,15 +39,15 @@ import (
 func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
 	ctx, ts := s.conns.AttachTx(ctx)
 	defer ts.Cancel(nil)
-	unreg, err := s.registerStream(ctx, ts)
+	unreg, err := s.registerStream(ctx, ts, nil)
 	if err != nil {
 		return err
 	}
-	defer unreg()
+	defer func() { unreg() }()
 	var replayed *osmiav1.CommitTxResult
 	b, rawTenant, err := begin(ctx, ts, stream, &replayed)
 	if err != nil {
-		return err
+		return s.recordIfAuthFailure(err)
 	}
 	l, err := s.gate.Leader()
 	if err != nil {
@@ -59,16 +59,32 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	}
 	if b.Tenant, err = requestTenant(ctx, l, rawTenant, "BeginTx"); err != nil {
 		if _, isDBErr := errors.AsType[*dberr.Error](err); !isDBErr {
-			if cause := ts.EvictErr(); cause != nil {
+			if cause := s.evictErr(ts); cause != nil {
 				return cause
 			}
 		}
-		return err
+		return s.recordIfAuthFailure(err)
 	}
-	if cause := ts.EvictErr(); cause != nil {
+	if cause := s.evictErr(ts); cause != nil {
 		return cause
 	}
-	b.Cap = internalcap.MintLoopbackDataTx()
+	b.Cap, err = s.dataTxCap(ctx, b.Tenant)
+	if err != nil {
+		return err
+	}
+	recheck := func(lp auth.LivePrincipal) error {
+		_, err := auth.AuthorizeDataTx(lp, b.Tenant)
+		return err
+	}
+	unregTenant, err := s.registerStream(ctx, ts, recheck)
+	if err != nil {
+		return err
+	}
+	unreg()
+	unreg = unregTenant
+	if cause := s.evictErr(ts); cause != nil {
+		return cause
+	}
 	var end queryprocessor.End
 	err = l.Transaction(ctx, b, func(tx *queryprocessor.Interactive) (_ queryprocessor.End, err error) {
 		setCatalogVersionHeader(ctx, tx.CatalogVersion())
@@ -81,24 +97,24 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	})
 	if err != nil {
 		if _, isDBErr := errors.AsType[*dberr.Error](err); isDBErr {
-			return err
+			return s.recordIfAuthFailure(err)
 		}
 		if end == queryprocessor.Commit {
 			if ts.EvictErr() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 				return dberr.New(reasons.CommitResultUnknown, "the stream ended while committing the transaction, so the transaction may have committed or not")
 			}
-			return err
+			return s.recordIfAuthFailure(err)
 		}
-		if cause := ts.EvictErr(); cause != nil {
+		if cause := s.evictErr(ts); cause != nil {
 			return cause
 		}
-		return err
+		return s.recordIfAuthFailure(err)
 	}
 	if replayed != nil {
-		if cause := ts.EvictErr(); cause != nil {
+		if cause := s.evictErr(ts); cause != nil {
 			return cause
 		}
-		return sendTx(ts, stream, &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: replayed}})
+		return s.recordIfAuthFailure(sendTx(ts, stream, &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: replayed}}))
 	}
 	if end == queryprocessor.Rollback {
 		return nil

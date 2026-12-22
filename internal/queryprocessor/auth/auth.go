@@ -29,8 +29,10 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/authfailures"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 const liveVerified uint8 = 1
@@ -157,32 +159,32 @@ func checkUnbound(p authz.Principal) error {
 	return nil
 }
 
-func checkTenantEntry(lp LivePrincipal, tn tenant.Key, allowLifecycle bool) error {
+func checkTenantEntry(lp LivePrincipal, tn tenant.Key, allowLifecycle bool) (lifecycleOnly bool, err error) {
 	bound, isBound := lp.p.Scope().Tenant()
 	reqID, hasReq := tn.Get()
 	if isBound {
 		if !hasReq || tn != bound {
-			return denied("credential is not authorized for the requested tenant")
+			return false, denied("credential is not authorized for the requested tenant")
 		}
-		return nil
+		return false, nil
 	}
 	if !lp.p.Scope().IsUnbound() {
-		return denied("credential scope is invalid")
+		return false, denied("credential scope is invalid")
 	}
 	if !hasReq || reqID == "" {
-		return nil
+		return false, nil
 	}
 	if slices.Contains(lp.expanded, authz.RoleAdmin()) {
-		return nil
+		return false, nil
 	}
 	typeID := tn.TypeID()
 	if hasTenantTypePriv(lp, typeID, authz.PrivAnyTenant) {
-		return nil
+		return false, nil
 	}
 	if allowLifecycle && (hasTenantTypePriv(lp, typeID, authz.PrivFence) || hasTenantTypePriv(lp, typeID, authz.PrivPurge)) {
-		return nil
+		return true, nil
 	}
-	return denied("credential lacks permission for the requested tenant type")
+	return false, denied("credential lacks permission for the requested tenant type")
 }
 
 func hasTenantTypePriv(lp LivePrincipal, typeID ids.TenantTypeID, priv authz.Privilege) bool {
@@ -213,10 +215,11 @@ func AuthorizeDataTx(lp LivePrincipal, tn tenant.Key) (DataTxCap, error) {
 	if err := checkLivePrincipal(lp); err != nil {
 		return DataTxCap{}, err
 	}
-	if err := checkTenantEntry(lp, tn, true); err != nil {
+	lifecycleOnly, err := checkTenantEntry(lp, tn, true)
+	if err != nil {
 		return DataTxCap{}, err
 	}
-	return DataTxCap{minted: capMinted, principal: lp.p}, nil
+	return DataTxCap{minted: capMinted, principal: lp.p, tenant: tn, lifecycleOnly: lifecycleOnly}, nil
 }
 
 // AuthorizeQuery authorizes a Query request and mints QueryCap.
@@ -224,10 +227,10 @@ func AuthorizeQuery(lp LivePrincipal, tn tenant.Key) (QueryCap, error) {
 	if err := checkLivePrincipal(lp); err != nil {
 		return QueryCap{}, err
 	}
-	if err := checkTenantEntry(lp, tn, false); err != nil {
+	if _, err := checkTenantEntry(lp, tn, false); err != nil {
 		return QueryCap{}, err
 	}
-	return QueryCap{minted: capMinted, principal: lp.p}, nil
+	return QueryCap{minted: capMinted, principal: lp.p, tenant: tn}, nil
 }
 
 // AuthorizeConsume authorizes a Consume stream subscription and mints ConsumeCap.
@@ -235,7 +238,7 @@ func AuthorizeConsume(lp LivePrincipal, tn tenant.Key) (ConsumeCap, error) {
 	if err := checkLivePrincipal(lp); err != nil {
 		return ConsumeCap{}, err
 	}
-	if err := checkTenantEntry(lp, tn, false); err != nil {
+	if _, err := checkTenantEntry(lp, tn, false); err != nil {
 		return ConsumeCap{}, err
 	}
 	return ConsumeCap{minted: capMinted, principal: lp.p}, nil
@@ -246,7 +249,7 @@ func AuthorizeExtend(lp LivePrincipal, tn tenant.Key) (ExtendCap, error) {
 	if err := checkLivePrincipal(lp); err != nil {
 		return ExtendCap{}, err
 	}
-	if err := checkTenantEntry(lp, tn, false); err != nil {
+	if _, err := checkTenantEntry(lp, tn, false); err != nil {
 		return ExtendCap{}, err
 	}
 	return ExtendCap{minted: capMinted, principal: lp.p}, nil
@@ -268,10 +271,10 @@ func AuthorizeJob(lp LivePrincipal, tn tenant.Key) (JobCap, error) {
 	if err := checkLivePrincipal(lp); err != nil {
 		return JobCap{}, err
 	}
-	if err := checkTenantEntry(lp, tn, false); err != nil {
+	if _, err := checkTenantEntry(lp, tn, false); err != nil {
 		return JobCap{}, err
 	}
-	return JobCap{minted: capMinted, principal: lp.p}, nil
+	return JobCap{minted: capMinted, principal: lp.p, tenant: tn}, nil
 }
 
 // AuthorizeMetrics authorizes access to /metrics and mints MetricsCap.
@@ -323,10 +326,15 @@ func AuthorizePrivilege(lp LivePrincipal, req authz.RequiredPrivilege) error {
 	if slices.Contains(lp.expanded, authz.RoleAdmin()) {
 		return nil
 	}
-	if lp.snap.HasPrivilege(lp.expanded, req) {
+	lookupReq := req
+	lookupReq.LinkPath = opt.None[authz.LinkPath]()
+	if lp.snap.HasPrivilege(lp.expanded, lookupReq) {
 		return nil
 	}
-	return denied("credential lacks the required privilege")
+	if path, hasPath := req.LinkPath.Get(); hasPath && path.Valid() {
+		return dberr.NewMsg(reasons.PermissionDenied, dberr.Sprintf("credential lacks %s privilege on %s via LINK path %s", req.Privilege.Msg(), req.Target.TargetMsg(), path.Ident()))
+	}
+	return dberr.NewMsg(reasons.PermissionDenied, dberr.Sprintf("credential lacks %s privilege on %s", req.Privilege.Msg(), req.Target.TargetMsg()))
 }
 
 // AuthorizeSysview enforces scope and role rules for system view categories
@@ -356,7 +364,7 @@ func AuthorizeSysview(lp LivePrincipal, req authz.SysviewRequirement) error {
 		})
 	}
 	checkTenantMode := func(tn tenant.Key) error {
-		if err := checkTenantEntry(lp, tn, false); err != nil {
+		if _, err := checkTenantEntry(lp, tn, false); err != nil {
 			return err
 		}
 		if !hasSelect() {
@@ -374,6 +382,9 @@ func AuthorizeSysview(lp LivePrincipal, req authz.SysviewRequirement) error {
 		return nil
 	}
 	checkCrossTenantMode := func() error {
+		if testport.Enabled && testport.Defect(testport.SysviewIgnoresScope) {
+			return nil
+		}
 		if err := checkUnbound(lp.p); err != nil {
 			return err
 		}

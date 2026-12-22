@@ -46,12 +46,12 @@ func newDatabaseService(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate
 	return &databaseService{d: d, reg: reg, gate: gate, conns: cs, cg: cg, sessions: sessions}
 }
 
-func (s *databaseService) registerStream(ctx context.Context, st *conns.Stream) (func(), error) {
+func (s *databaseService) registerStream(ctx context.Context, st *conns.Stream, recheck func(auth.LivePrincipal) error) (func(), error) {
 	p, ok := principalFromContext(ctx)
 	if !ok {
 		return func() {}, nil
 	}
-	unreg, err := s.sessions.RegisterStream(p, s.d.Clock.Now(), s.evictStream(st), auth.AuthorizeUnscopedAdmin)
+	unreg, err := s.sessions.RegisterStream(p, s.d.Clock.Now(), s.evictStream(st), recheck)
 	if err != nil {
 		if af, isAF := errors.AsType[*auth.AuthFailureError](err); isAF {
 			s.reg.AuthFailed(af.Cause)
@@ -114,13 +114,17 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, err
 	}
+	dc, err := s.dataTxCap(ctx, tn)
+	if err != nil {
+		return nil, err
+	}
 	fit := func(rs []queryprocessor.Result) error {
 		res = &osmiav1.ExecuteTxResponse{Results: stepResults(rs)}
 		return fitResponse(res)
 	}
-	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key, ReadOnly: req.GetReadOnly(), DryRun: req.GetDryRun(), Fence: fence, Auth: queryprocessor.DataBatch(internalcap.MintLoopbackDataTx())})
+	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key, ReadOnly: req.GetReadOnly(), DryRun: req.GetDryRun(), Fence: fence, Auth: queryprocessor.DataBatch(dc)})
 	if err != nil {
-		return nil, err
+		return nil, s.recordIfAuthFailure(err)
 	}
 	setCatalogVersionHeader(ctx, meta.CatalogVersion)
 	return res, nil
@@ -210,6 +214,10 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 	if err != nil {
 		return nil, err
 	}
+	catCap, err := s.catalogTxCap(ctx)
+	if err != nil {
+		return nil, err
+	}
 	l, err := s.gate.Leader()
 	if err != nil {
 		return nil, err
@@ -222,9 +230,9 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 		res = &osmiav1.ExecuteCatalogTxResponse{Results: stepResults(rs)}
 		return fitResponse(res)
 	}
-	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Steps: steps, Fit: fit, Key: key, DryRun: req.GetDryRun(), Auth: queryprocessor.CatalogBatch(internalcap.MintLoopbackCatalogTx())})
+	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Steps: steps, Fit: fit, Key: key, DryRun: req.GetDryRun(), Auth: queryprocessor.CatalogBatch(catCap)})
 	if err != nil {
-		return nil, err
+		return nil, s.recordIfAuthFailure(err)
 	}
 	setCatalogVersionHeader(ctx, meta.CatalogVersion)
 	return res, nil
@@ -264,7 +272,11 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 	if err != nil {
 		return nil, err
 	}
-	return nil, l.StartJob(ctx, tn, fence, req.GetSql(), ps, internalcap.MintLoopbackJob())
+	jc, err := s.jobCap(ctx, tn)
+	if err != nil {
+		return nil, err
+	}
+	return nil, s.recordIfAuthFailure(l.StartJob(ctx, tn, fence, req.GetSql(), ps, jc))
 }
 
 // ControlJob checks the statement of the request, of the class of job
@@ -284,11 +296,19 @@ func (s *databaseService) ControlJob(ctx context.Context, req *osmiav1.ControlJo
 	if err != nil {
 		return nil, err
 	}
+	ctx, err = withMinCatalogVersion(ctx)
+	if err != nil {
+		return nil, err
+	}
 	tn, err := requestTenant(ctx, l, req.GetTenant(), "ControlJobRequest")
 	if err != nil {
 		return nil, err
 	}
-	return nil, l.ControlJob(tn, fence, req.GetSql(), ps, internalcap.MintLoopbackJob())
+	jc, err := s.jobCap(ctx, tn)
+	if err != nil {
+		return nil, err
+	}
+	return nil, s.recordIfAuthFailure(l.ControlJob(ctx, tn, fence, req.GetSql(), ps, jc))
 }
 
 // Control runs the statement of the request, of the class of operational

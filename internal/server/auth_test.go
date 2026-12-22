@@ -174,6 +174,9 @@ func callRPC(t *testing.T, handler http.Handler, proc, authHdr string) *connect.
 	if rec.Code == http.StatusOK {
 		return nil
 	}
+	if rec.Code == http.StatusBadRequest {
+		return connect.NewError(connect.CodeInvalidArgument, rec.Body.String()).WithRemote()
+	}
 	if rec.Code == http.StatusUnauthorized {
 		return connect.NewError(connect.CodeUnauthenticated, rec.Body.String()).WithRemote()
 	}
@@ -365,14 +368,12 @@ func TestAuthInterceptorFailClosedAndSecretFree(t *testing.T) {
 		t.Fatalf("auth error leaked secret or cause: %v", cerr)
 	}
 
-	// Non-admin tokens: GetServerInfo OK; un-migrated RPCs and TestService PERMISSION_DENIED.
+	// Non-admin tokens: GetServerInfo OK; admin-guarded RPCs and TestService PERMISSION_DENIED.
 	for _, tok := range []string{readTok, monTok} {
 		if cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+tok); cerr != nil {
 			t.Fatalf("non-admin GetServerInfo = %v, want nil", cerr)
 		}
 		for _, proc := range []string{
-			osmiav1connect.DatabaseServiceExecuteTxProcedure,
-			osmiav1connect.DatabaseServiceExecuteCatalogTxProcedure,
 			osmiav1connect.DatabaseServiceControlProcedure,
 			osmiav1connect.DatabaseServiceExtendProcedure,
 			osmiav1connect.TestServiceGetClockProcedure,
@@ -381,6 +382,70 @@ func TestAuthInterceptorFailClosedAndSecretFree(t *testing.T) {
 				t.Fatalf("non-admin %s = %v, want PermissionDenied", proc, cerr)
 			}
 		}
+		// Lifted unary SQL/Job RPCs pass the interceptor and reach the handler gate.
+		for _, tc := range []struct {
+			proc       string
+			wantCode   connect.Code
+			wantReason string
+		}{
+			{osmiav1connect.DatabaseServiceExecuteTxProcedure, connect.CodeInvalidArgument, "INVALID_REQUEST"},
+			{osmiav1connect.DatabaseServiceExecuteCatalogTxProcedure, connect.CodeInvalidArgument, "INVALID_REQUEST"},
+			{osmiav1connect.DatabaseServiceStartJobProcedure, connect.CodeUnavailable, "LEADER_UNAVAILABLE"},
+			{osmiav1connect.DatabaseServiceControlJobProcedure, connect.CodeUnavailable, "LEADER_UNAVAILABLE"},
+		} {
+			cerr := callRPC(t, srv.Handler(), tc.proc, "Bearer "+tok)
+			if cerr == nil || cerr.Code() != tc.wantCode || !strings.Contains(cerr.Error(), tc.wantReason) {
+				t.Fatalf("non-admin %s = %v, want code %v with %s", tc.proc, cerr, tc.wantCode, tc.wantReason)
+			}
+		}
+		// Streaming lifted RPCs (Query and Transaction) also pass the interceptor and fail with LEADER_UNAVAILABLE at the handler gate.
+		synctest.Test(t, func(t *testing.T) {
+			ln := pipelistener.New()
+			httpSrv := &http.Server{Handler: srv.Handler()}
+			var h2 http.Protocols
+			h2.SetUnencryptedHTTP2(true)
+			httpSrv.Protocols = &h2
+			serveDone := make(chan struct{})
+			go func() {
+				defer close(serveDone)
+				_ = httpSrv.Serve(ln)
+			}()
+			tr := &http.Transport{
+				Protocols: &h2,
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return ln.Dial(ctx)
+				},
+			}
+			cl := osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(
+				&http.Client{Transport: bearerRoundTripper{base: tr, token: tok}},
+				"http://pipe",
+				connecthttp.WithGRPC(),
+			)))
+			qst, err := cl.Query(t.Context(), &osmiav1.QueryRequest{})
+			if err == nil {
+				_, err = qst.Receive()
+				_ = qst.Close()
+			}
+			if connect.CodeOf(err) != connect.CodeUnavailable {
+				t.Fatalf("non-admin Query = %v, want Unavailable", err)
+			}
+			st, err := cl.Transaction(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{}}}); err != nil && !errors.Is(err, io.EOF) {
+				_ = st.Close()
+				t.Fatal(err)
+			}
+			_, rerr := st.Receive()
+			_ = st.Close()
+			tr.CloseIdleConnections()
+			_ = httpSrv.Close()
+			<-serveDone
+			if connect.CodeOf(rerr) != connect.CodeUnavailable {
+				t.Fatalf("non-admin Transaction = %v, want Unavailable", rerr)
+			}
+		})
 	}
 
 	// Unscoped admin and inherited admin pass GetServerInfo and pass auth gate into handlers.
@@ -583,6 +648,9 @@ func TestEvictionDuringRequestTenantReturnsAuthErrorNotInternal(t *testing.T) {
 			if connect.CodeOf(rerr) != connect.CodeUnauthenticated {
 				t.Fatalf("Transaction evicted during requestTenant = %v, want UNAUTHENTICATED", rerr)
 			}
+			if got := scrapeAuthMetric(t, reg, authfailures.TokenUnknown); got != "1" {
+				t.Fatalf("token_unknown after Transaction eviction during requestTenant = %s, want 1", got)
+			}
 		}
 
 		// Consume: evict while requestTenant blocks in MetaCatalogVersion.
@@ -605,6 +673,9 @@ func TestEvictionDuringRequestTenantReturnsAuthErrorNotInternal(t *testing.T) {
 			_ = st.Close()
 			if connect.CodeOf(rerr) != connect.CodeUnauthenticated {
 				t.Fatalf("Consume evicted during requestTenant = %v, want UNAUTHENTICATED", rerr)
+			}
+			if got := scrapeAuthMetric(t, reg, authfailures.TokenUnknown); got != "2" {
+				t.Fatalf("token_unknown after Consume eviction during requestTenant = %s, want 2", got)
 			}
 		}
 

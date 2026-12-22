@@ -175,6 +175,17 @@ func (q *SingleView) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error)
 	return q.get(key)
 }
 
+// AuthSnapshot returns the decoded auth catalog snapshot at q's snapshot.
+func (q *SingleView) AuthSnapshot() (catalog.AuthSnapshot, error) {
+	var out catalog.AuthSnapshot
+	err := q.read(func(v snapshots.View) error {
+		var aerr error
+		out, aerr = q.snapshot.Catalog().Auth(v.Scan)
+		return aerr
+	})
+	return out, err
+}
+
 func (q *SingleView) get(key []byte) (value []byte, found bool, err error) {
 	shared, err := q.isSharedKey(key)
 	if err != nil {

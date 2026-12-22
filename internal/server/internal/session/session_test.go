@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/gen/defs/authfailures"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
@@ -213,6 +214,10 @@ func TestExpiryTaskEvictsAtExactTimestamp(t *testing.T) {
 		}
 		backgroundtest.RunFor(t, ex, clk, time.Nanosecond)
 		assertDBReason(t, evicted, reasons.Unauthenticated)
+		af, ok := errors.AsType[*auth.AuthFailureError](evicted)
+		if !ok || af.Cause != authfailures.TokenExpired {
+			t.Fatalf("evicted error = %v, want *auth.AuthFailureError{Cause: %v}", evicted, authfailures.TokenExpired)
+		}
 		if r.activeCount() != 0 {
 			t.Fatalf("activeCount after expiry = %d, want 0", r.activeCount())
 		}

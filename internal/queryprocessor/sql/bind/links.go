@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -162,6 +163,9 @@ func (b ddlBinder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.Creat
 		}
 	}
 	targetFullID := qualifiedIdent(targetFull)
+	if err := b.s.out.recordSchemaPriv(authz.PrivAlter, targetSchema); err != nil {
+		return err
+	}
 	if !self && !linkScopeAllowed(d, targetDef, ld.Enforced) {
 		kind := dberr.Sprintf("a LINK")
 		if ld.Enforced {

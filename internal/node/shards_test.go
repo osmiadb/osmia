@@ -662,32 +662,40 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 	}, nil, nil); err != nil {
 		t.Fatalf("select m: %v", err)
 	}
-	// Warm every shard's flushed data files into the shared KV pool before
-	// scraping /metrics so post-flush invariant scans in test-only builds do
-	// not open a new file or cache a new block between /metrics and Pool.Stats().
-	for _, sh := range n.shards {
-		tables, _ := sh.machine.Layers()
-		if err := tables.Scan(nil, nil, func(_, _ []byte) error { return nil }); err != nil {
-			t.Fatalf("scan shard %q tables: %v", sh.id, err)
+	// Pause Maintenance and Autonomous background task classes across the
+	// warm/scrape/compare window so background tasks (KV compaction, columnar
+	// steps, checkpoints, upkeep, and stream transitions) cannot open a file
+	// or cache a block between scraping /metrics and reading n.pool.Stats().
+	// Pause does not stop background Stages such as kv flush, so warm every
+	// shard's flushed data files into the shared KV pool before scraping
+	// /metrics to prevent post-flush invariant scans in test-only builds from
+	// opening a new file or caching a new block in that window.
+	func() {
+		defer pauseBackgroundTasks(n.o.Executor)()
+		for _, sh := range n.shards {
+			tables, _ := sh.machine.Layers()
+			if err := tables.Scan(nil, nil, func(_, _ []byte) error { return nil }); err != nil {
+				t.Fatalf("scan shard %q tables: %v", sh.id, err)
+			}
 		}
-	}
-	lines = scrapeMetricLines(t, reg)
+		lines = scrapeMetricLines(t, reg)
 
-	// Verify single-pool KV metrics match Pool.Stats() directly rather than
-	// multiplying across the 10 shard stores.
-	poolStats := n.pool.Stats()
-	if poolStats.CacheBytes == 0 || poolStats.OpenFiles == 0 {
-		t.Fatalf("expected non-zero shared pool stats after checkpoint+read, got cache=%d open_files=%d", poolStats.CacheBytes, poolStats.OpenFiles)
-	}
-	if got, want := lines["osmia_storage_cache_bytes"], fmt.Sprintf("osmia_storage_cache_bytes %d", poolStats.CacheBytes); got != want {
-		t.Errorf("cache_bytes = %q, want %q (single shared pool)", got, want)
-	}
-	if got, want := lines["osmia_storage_open_files"], fmt.Sprintf("osmia_storage_open_files %d", poolStats.OpenFiles); got != want {
-		t.Errorf("open_files = %q, want %q (single shared pool)", got, want)
-	}
-	if got, want := lines[`osmia_storage_pinned_bytes{kind="memory"}`], fmt.Sprintf(`osmia_storage_pinned_bytes{kind="memory"} %d`, poolStats.PinnedMemoryBytes); got != want {
-		t.Errorf("pinned_memory_bytes = %q, want %q (single shared pool)", got, want)
-	}
+		// Verify single-pool KV metrics match Pool.Stats() directly rather than
+		// multiplying across the 10 shard stores.
+		poolStats := n.pool.Stats()
+		if poolStats.CacheBytes == 0 || poolStats.OpenFiles == 0 {
+			t.Fatalf("expected non-zero shared pool stats after checkpoint+read, got cache=%d open_files=%d", poolStats.CacheBytes, poolStats.OpenFiles)
+		}
+		if got, want := lines["osmia_storage_cache_bytes"], fmt.Sprintf("osmia_storage_cache_bytes %d", poolStats.CacheBytes); got != want {
+			t.Errorf("cache_bytes = %q, want %q (single shared pool)", got, want)
+		}
+		if got, want := lines["osmia_storage_open_files"], fmt.Sprintf("osmia_storage_open_files %d", poolStats.OpenFiles); got != want {
+			t.Errorf("open_files = %q, want %q (single shared pool)", got, want)
+		}
+		if got, want := lines[`osmia_storage_pinned_bytes{kind="memory"}`], fmt.Sprintf(`osmia_storage_pinned_bytes{kind="memory"} %d`, poolStats.PinnedMemoryBytes); got != want {
+			t.Errorf("pinned_memory_bytes = %q, want %q (single shared pool)", got, want)
+		}
+	}()
 
 	// Verify max aggregation for tx_history_bytes and snapshot_oldest_age_seconds
 	// plus sum aggregation for in-progress counters.

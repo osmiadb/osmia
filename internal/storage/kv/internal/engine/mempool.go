@@ -186,7 +186,8 @@ func (e *Engine) relieve() {
 // The Write of another engine of the pool calls it, on its goroutine. When
 // wait is false, it skips e immediately if its step slot is busy; when wait
 // is true, it waits for the step slot with flush priority until granted or
-// writerBroken is canceled. Lock order: step slot -> e.steps.
+// writerBroken is canceled. It holds the step slot while it takes e.steps, and
+// only tries to take it: Close takes the two in the other order.
 func (e *Engine) help(wait bool, writerBroken context.Context) helpOutcome {
 	var release func()
 	if e.acquireStep != nil {

@@ -699,7 +699,9 @@ func (e *Engine) Close() error {
 // flushAll runs the steps until each batch is durable: the flushes, and the
 // steps that the order puts before a flush when level 0 is full. Each step
 // acquires its own step slot so releases before AfterFlush do not leave later
-// steps un-gated. The caller holds e.steps.
+// steps un-gated. The caller holds e.steps, and flushAll waits for the step
+// slot, which is the reverse of the order of the other callers. The package
+// documentation says why this cannot deadlock.
 func (e *Engine) flushAll() error {
 	for {
 		waits, err := e.versions.prepareFlushAll()

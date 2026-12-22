@@ -44,21 +44,22 @@ type shadowCursor struct {
 	m    *merge
 }
 
-func newShadowCursor(e *Engine, cur *manifest.State, at place, span base.Range) (*shadowCursor, error) {
+func newShadowCursor(e *Engine, cur *manifest.State, at place, span base.Range, meter *datafile.ReadMeter) (*shadowCursor, error) {
 	var srcs []base.Iterator
+	blocks := datafile.MeteredPeekCache{Meter: meter}
 	if at.level == 0 {
 		runs := cur.Runs(0)
 		for i := len(runs) - 1; i > at.run; i-- {
-			srcs = append(srcs, &runIter{e: e, run: runs[i], bounds: span, cache: datafile.PeekCache{}})
+			srcs = append(srcs, &runIter{e: e, run: runs[i], bounds: span, cache: blocks})
 		}
 	} else {
 		runs := cur.Runs(0)
 		for i := len(runs) - 1; i >= 0; i-- {
-			srcs = append(srcs, &runIter{e: e, run: runs[i], bounds: span, cache: datafile.PeekCache{}})
+			srcs = append(srcs, &runIter{e: e, run: runs[i], bounds: span, cache: blocks})
 		}
 		for level := 1; level < at.level; level++ {
 			for _, r := range cur.Runs(level) {
-				srcs = append(srcs, &runIter{e: e, run: r, bounds: span, cache: datafile.PeekCache{}})
+				srcs = append(srcs, &runIter{e: e, run: r, bounds: span, cache: blocks})
 			}
 		}
 	}
@@ -90,7 +91,7 @@ func (sc *shadowCursor) covers(key []byte) (bool, error) {
 		if c == 0 {
 			return true, nil
 		}
-		if sc.m.srcs[top].Next() {
+		if sc.m.srcs[top].SeekGE(key) {
 			sc.m.items[top] = sc.m.srcs[top].Item()
 			sc.m.h.Fix(0)
 			continue
@@ -104,22 +105,20 @@ func (sc *shadowCursor) covers(key []byte) (bool, error) {
 
 func (sc *shadowCursor) Close() error { return closeSources(sc.srcs) }
 
-// olderCursor streams exact keys from all places older than a target rewrite
+// olderCursor looks up exact keys in all places older than a target rewrite
 // place within span, tracking the minimum Verified timestamp across every older
-// data file that actually holds a queried key.
+// data file that actually holds a queried key. It seeks each older run to each
+// key, so it reads the blocks on the paths to the keys, not the items between
+// them.
 type olderCursor struct {
-	srcs  []base.Iterator
 	iters []*runIter
-	m     *merge
 }
 
-func newOlderCursor(e *Engine, cur *manifest.State, older place, span base.Range) (*olderCursor, error) {
-	var srcs []base.Iterator
-	var iters []*runIter
+func newOlderCursor(e *Engine, cur *manifest.State, older place, span base.Range, meter *datafile.ReadMeter) *olderCursor {
+	oc := &olderCursor{}
+	blocks := datafile.MeteredPeekCache{Meter: meter}
 	addRun := func(r *manifest.Run) {
-		ri := &runIter{e: e, run: r, bounds: span, cache: datafile.PeekCache{}}
-		srcs = append(srcs, ri)
-		iters = append(iters, ri)
+		oc.iters = append(oc.iters, &runIter{e: e, run: r, bounds: span, cache: blocks})
 	}
 	from := older.level + 1
 	if older.level == 0 {
@@ -136,14 +135,7 @@ func newOlderCursor(e *Engine, cur *manifest.State, older place, span base.Range
 			addRun(r)
 		}
 	}
-	m, err := initMergeSources(srcs)
-	if err != nil {
-		return nil, err
-	}
-	if m == nil {
-		return &olderCursor{}, nil
-	}
-	return &olderCursor{srcs: srcs, iters: iters, m: m}, nil
+	return oc
 }
 
 func runIterVerified(r *runIter) opt.Val[time.Time] {
@@ -162,36 +154,30 @@ func runIterVerified(r *runIter) opt.Val[time.Time] {
 // minimum non-zero Verified timestamp across all older data files holding key.
 // Callers must pass keys in strictly increasing order.
 func (oc *olderCursor) lookup(key []byte) (held bool, minVerified opt.Val[time.Time], err error) {
-	if oc.m == nil {
-		return false, opt.None[time.Time](), nil
-	}
-	for {
-		top, ok := oc.m.h.Peek()
-		if !ok {
-			return held, minVerified, nil
-		}
-		c := bytes.Compare(oc.m.items[top].Key, key)
-		if c > 0 {
-			return held, minVerified, nil
-		}
-		if c == 0 {
-			held = true
-			if v, ok := runIterVerified(oc.iters[top]).Get(); ok && !v.IsZero() {
-				if prev, has := minVerified.Get(); !has || v.Before(prev) {
-					minVerified = opt.Some(v)
-				}
+	for _, it := range oc.iters {
+		if !it.SeekGE(key) {
+			if err := it.Err(); err != nil {
+				return false, opt.None[time.Time](), err
 			}
-		}
-		if oc.m.srcs[top].Next() {
-			oc.m.items[top] = oc.m.srcs[top].Item()
-			oc.m.h.Fix(0)
 			continue
 		}
-		if err := oc.m.srcs[top].Err(); err != nil {
-			return false, opt.None[time.Time](), err
+		if !bytes.Equal(it.Item().Key, key) {
+			continue
 		}
-		oc.m.h.Pop()
+		held = true
+		if v, ok := runIterVerified(it).Get(); ok && !v.IsZero() {
+			if prev, has := minVerified.Get(); !has || v.Before(prev) {
+				minVerified = opt.Some(v)
+			}
+		}
 	}
+	return held, minVerified, nil
 }
 
-func (oc *olderCursor) Close() error { return closeSources(oc.srcs) }
+func (oc *olderCursor) Close() error {
+	var err error
+	for _, it := range oc.iters {
+		err = base.JoinErr(err, it.Close())
+	}
+	return err
+}

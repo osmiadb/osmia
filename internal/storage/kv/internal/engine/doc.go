@@ -71,7 +71,21 @@
 // the lock of the owner around Insert (the store lock of the Views of the
 // State Machine) -> stepGate.mu -> spillGate.mu -> versionState.mu ->
 // pinPool.mu / memPool.mu. No owner calls ReserveWrite or
-// Write while it holds that lock. While a Reservation is open, the active
+// Write while it holds that lock.
+//
+// The step slot of the Pool, which Options.AcquireStep gives, has two orders
+// with stepGate.mu. An owner takes the slot and then calls a step, which takes
+// stepGate.mu, and so does the flush that a Write of another engine runs
+// (help): step slot -> stepGate.mu. Close holds stepGate.mu, and takes the slot
+// for each step of its flushes: stepGate.mu -> step slot. This cannot deadlock
+// only because of two conditions. First, help holds the slot and only tries to
+// take stepGate.mu: it skips the engine when another holds it. Second, the
+// owner stops and joins each of its goroutines that steps the engine before it
+// calls Close, so no holder of the slot waits for stepGate.mu of a closing
+// engine. A new caller that takes stepGate.mu while it holds the slot must
+// keep one of the two conditions.
+//
+// While a Reservation is open, the active
 // memtable takes no other batch and does not freeze, so Insert finds the room
 // that ReserveWrite waited for: an active memtable that changed or is full
 // at Insert is a defect. Write is ReserveWrite and then Insert.
@@ -534,8 +548,12 @@
 // and no time. When no item is left, the file leaves its run, and a run with
 // no slice left leaves its level.
 //
-// The rewrite drops a delete mark when olderCursor finds no item for its key
-// in any place older than the run of the file: for a run of level 0, the runs
+// The bytes that a rewrite read, which pace the step, are the size of the data
+// file and the blocks that the two cursors read from the disk. The shadowCursor
+// too seeks a newer run to the key instead of reading the items before it.
+//
+// The rewrite drops a delete mark when olderCursor, which seeks each older run
+// to the key, finds no item for it in any place older than the run of the file: for a run of level 0, the runs
 // of level 0 before it and the levels 1 to 6; for a level from 1 to 6, the
 // levels after it. A run of level 0 is not a level: a newer run can hide a
 // value of an older run of level 0 with a mark, and that mark must stay. When

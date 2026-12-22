@@ -19,8 +19,9 @@ type rewriteStats struct {
 	row int
 	// at is the place of the data file.
 	at place
-	// read is the size of the data file, and written the sum of the sizes
-	// of the new files.
+	// read is the size of the data file plus the bytes of the blocks that the
+	// lookups in the newer and the older places read from the disk, and
+	// written the sum of the sizes of the new files.
 	read, written uint64
 	newFiles      int
 	// newValueFiles is the number of the new value files.
@@ -153,14 +154,12 @@ func (e *Engine) writeRewrite(cur *manifest.State, at place, r *manifest.Run, in
 	c := &cutter{fixed: &e.fixed, next: next, obstacles: obstacles}
 	out := &outputs{e: e, gen: gen, noFilter: at.level == manifest.NumLevels-1, split: e.splitOf(inline), nextID: cur.NextValueFileID()}
 	span := spanOf(in.slices)
-	sc, err := newShadowCursor(e, cur, at, span)
+	meter := &datafile.ReadMeter{}
+	sc, err := newShadowCursor(e, cur, at, span, meter)
 	if err != nil {
 		return nil, err
 	}
-	oc, err := newOlderCursor(e, cur, older, span)
-	if err != nil {
-		return nil, base.JoinErr(err, sc.Close())
-	}
+	oc := newOlderCursor(e, cur, older, span, meter)
 	keepShadowed := testport.Enabled && testport.Defect(testport.KVRewriteKeepsShadowedItem)
 	src := &runIter{e: e, run: only, bounds: allKeys, cache: datafile.PeekCache{}}
 	lost := false
@@ -233,6 +232,7 @@ func (e *Engine) writeRewrite(cur *manifest.State, at place, r *manifest.Run, in
 	if err != nil {
 		return nil, out.abort(err)
 	}
+	stats.read += meter.Bytes()
 	stats.itemsWritten = out.items
 	stats.written = out.bytes
 	stats.newFiles = len(out.facts)

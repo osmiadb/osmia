@@ -454,13 +454,14 @@ func serverMemoryEnv(env []string) []string {
 // When ctl is not nil, the process connects to it, and startServer sends
 // the resume request before it waits for the line.
 //
-// startServer returns errNoProcesses without the flag -processes.
+// startServer rejects raw secret arguments before checking -processes, and
+// returns errNoProcesses without the flag -processes.
 func startServer(ctx context.Context, dir, name string, spec serverSpec, ctl *controlSocket, init ...controlRequest) (*serverProcess, error) {
-	if err := canStart(); err != nil {
-		return nil, err
-	}
 	if hasRawAdminTokenArg(spec.Args) {
 		return nil, errors.New("server spec Args must not carry --admin-token or a raw static token secret; use AuthBootstrapSeed")
+	}
+	if err := canStart(); err != nil {
+		return nil, err
 	}
 	specPath := filepath.Join(dir, name)
 	b, err := json.Marshal(spec, jsontext.WithIndent("  "))

@@ -199,6 +199,13 @@ func TestAuthRunSmoke(t *testing.T) {
 		if !reflect.DeepEqual(rt, inv.Request) {
 			t.Fatalf("history request round-trip mismatch at event %d:\ngot:  %+v\nwant: %+v", ev.Index, rt, inv.Request)
 		}
+		b2, err := json.Marshal(rt)
+		if err != nil {
+			t.Fatalf("re-Marshal history request at event %d: %v", ev.Index, err)
+		}
+		if !bytes.Equal(b, b2) {
+			t.Fatalf("history request canonical JSON mismatch at event %d:\ngot:  %s\nwant: %s", ev.Index, b2, b)
+		}
 		if tn, ok := inv.Request.TokenName.Get(); ok && tn == authAdminTokName && slices.Equal(inv.Request.RoleNames, []string{authAdminRoleName}) {
 			sawAdminReq = true
 		}

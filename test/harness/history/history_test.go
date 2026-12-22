@@ -469,6 +469,43 @@ func TestValueHasExactlyOneMember(t *testing.T) {
 	}
 }
 
+func TestEmptyCompositeValuesRoundTripThroughJSON(t *testing.T) {
+	var (
+		nilValues  []history.Value
+		nilEntries []history.MapEntry
+	)
+	cases := []struct {
+		name string
+		val  history.Value
+		want string
+	}{
+		{"empty_array", history.ArrayValue(), `{"array":[]}`},
+		{"nil_slice_array", history.ArrayValue(nilValues...), `{"array":[]}`},
+		{"empty_struct", history.StructValue(), `{"struct":[]}`},
+		{"nil_slice_struct", history.StructValue(nilValues...), `{"struct":[]}`},
+		{"empty_map", history.MapValue(), `{"map":[]}`},
+		{"nil_slice_map", history.MapValue(nilEntries...), `{"map":[]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := json.Marshal(tc.val, json.Deterministic(true))
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+			if string(b) != tc.want {
+				t.Fatalf("Marshal = %s, want %s", b, tc.want)
+			}
+			var got history.Value
+			if err := json.Unmarshal(b, &got); err != nil {
+				t.Fatalf("Unmarshal(%s): %v", b, err)
+			}
+			if !reflect.DeepEqual(got, tc.val) {
+				t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", got, tc.val)
+			}
+		})
+	}
+}
+
 func TestModelOfAppliesTheCommittedEntries(t *testing.T) {
 	commits := commitsOf(t,
 		logentry.Entry{LeaderTime: at(0), Mutations: []logentry.Mutation{put("k1", "a"), put("k2", "a"), put("k5", "a"), logentry.StreamAppend{Stream: 1, Events: [][]byte{[]byte("e0"), []byte("e1")}}}},

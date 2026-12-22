@@ -72,11 +72,28 @@ func BytesValue(v []byte) Value {
 	text := hex.EncodeToString(v)
 	return Value{Bytes: &text}
 }
-func UUIDValue(text string) Value        { return Value{UUID: &text} }
-func JSONValue(text string) Value        { return Value{JSON: &text} }
-func ArrayValue(elems ...Value) Value    { return Value{Array: &elems} }
-func StructValue(fields ...Value) Value  { return Value{Struct: &fields} }
-func MapValue(entries ...MapEntry) Value { return Value{Map: &entries} }
+func UUIDValue(text string) Value { return Value{UUID: &text} }
+func JSONValue(text string) Value { return Value{JSON: &text} }
+func ArrayValue(elems ...Value) Value {
+	if elems == nil {
+		elems = []Value{}
+	}
+	return Value{Array: &elems}
+}
+
+func StructValue(fields ...Value) Value {
+	if fields == nil {
+		fields = []Value{}
+	}
+	return Value{Struct: &fields}
+}
+
+func MapValue(entries ...MapEntry) Value {
+	if entries == nil {
+		entries = []MapEntry{}
+	}
+	return Value{Map: &entries}
+}
 
 // DateText returns the value of the text form of a DATE, and IntervalText
 // the value of the text form of an INTERVAL. The caller gives the text form

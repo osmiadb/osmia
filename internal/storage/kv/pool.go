@@ -67,6 +67,7 @@ type Pool struct {
 	fixed  base.Fixed
 	ep     *engine.Pool
 	pacer  *pacer
+	steps  *poolStepGate
 	closed atomic.Bool
 }
 
@@ -97,6 +98,7 @@ func newPool(f base.Fixed, memtables func() int64, files *filepool.Pool) *Pool {
 		fixed: f,
 		ep:    engine.NewPool(f, memtables, files),
 		pacer: newPacer(f.BackgroundSpeed),
+		steps: newPoolStepGate(),
 	}
 }
 

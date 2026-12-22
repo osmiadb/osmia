@@ -36,7 +36,9 @@
 //	offset  size  field
 //	0       8     the mark, "OSMIAMNF"
 //	8       4     the format version, 1
-//	12      4+e   the extension of the manifest, which this build skips
+//	12      4+e   the extension of the manifest: empty when absent, or a
+//	              16-byte cumulative-uptime timeline ID followed by trailing
+//	              bytes that this build skips
 //	        8     the generation
 //	        8     the next ID of a value file
 //	        1+8   the newest time, flagged
@@ -62,21 +64,24 @@
 //	8     the number of the value references
 //	8     the raw bytes of the items (base.Fixed.RawBytes)
 //	1+8   the time of the oldest range deletion, flagged
-//	4+e   the extension of the record, which this build skips
+//	4+e   the extension of the record: empty when absent, or a 9-byte flagged
+//	      verified time followed by trailing bytes that this build skips
 //
 // A value file is its ID (8 bytes), the SHA-256 of its name (32), its size
 // (8), the checksum of its tail (4), the number of its values (8), the bytes
 // of its values (8), the estimate of the bytes that references refer to (8),
 // its smallest key and its largest key, the time of its oldest range
-// deletion, flagged, and the extension of the record.
+// deletion, flagged, and the extension of the record (empty when absent, or a
+// 9-byte flagged verified time followed by trailing bytes).
 //
 // Decode checks the mark and the format version before anything else, then
 // the checksum, and then each part: a decoder accepts only one encoding of a
 // state, and refuses a count that the bytes left cannot hold. A manifest of a
 // newer format version than FormatVersion does not decode. Each error has
-// the mark diskerr.ErrDataCorrupted. A decoded state keeps the extension of
-// the manifest only to encode the same bytes again: a state from Edit has
-// none. A record keeps its extension while a state keeps the record.
+// the mark diskerr.ErrDataCorrupted. A decoded state keeps the timeline ID
+// and trailing extension of the manifest until Edit clears them; callers in
+// live-timeline mode set the timeline ID on every edit. A record keeps its
+// verified time and trailing extension while a state keeps the record.
 //
 // # Directory
 //

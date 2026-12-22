@@ -33,7 +33,15 @@ import (
 
 // startNode starts the node on the opened parts. It registers the tasks of
 // the node that need no leader, and starts the runs of the Journals.
-func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refkv.Store, up *uptime.Tracker, durable bool, o Options) *Node {
+func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refkv.Store, up *uptime.Tracker, durable bool, o Options) (*Node, error) {
+	needsStartupCP := false
+	if durable {
+		var err error
+		needsStartupCP, err = startupNeedsCheckpoint(cl, shards)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if o.MaxSharedDataBytes <= 0 {
 		o.MaxSharedDataBytes = refkv.DefaultMaxSharedDataBytes
 	}
@@ -280,6 +288,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	n.metricsCol = nodemetrics.NewCollector(nodemetrics.Config{
 		Clock:           o.Clock,
 		Pool:            pool,
+		RefStats:        n.ref.TableStats,
 		Meta:            metricAllShards[slices.IndexFunc(n.shards, func(sh *shardUnit) bool { return sh == n.meta })],
 		Global:          metricAllShards[slices.IndexFunc(n.shards, func(sh *shardUnit) bool { return sh == n.global })],
 		AllShards:       metricAllShards,
@@ -298,10 +307,29 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	}
 	n.columnar.Start()
 	n.uptime.Start(o.Executor, n.stopOnFailure)
+	if needsStartupCP {
+		n.checkpointer.TriggerAfterReplay()
+	}
 	for _, sh := range n.shards {
 		sh.run = startJournalRun(n, sh)
 	}
-	return n
+	return n, nil
+}
+
+func startupNeedsCheckpoint(cl clusterLog, shards []*shardUnit) (bool, error) {
+	if cl != nil && cl.PendingBytes() > 0 {
+		return true, nil
+	}
+	for _, sh := range shards {
+		cp, err := sh.machine.CheckpointLSN()
+		if err != nil {
+			return false, fmt.Errorf("read the checkpoint LSN of shard %q: %w", sh.id, err)
+		}
+		if cp > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (n *Node) server() sysview.Server {

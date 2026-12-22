@@ -55,7 +55,7 @@ func RefKVKey(key []byte, shared map[uint64]bool) bool {
 // after it is a violation. It returns an error when the store of the
 // projection does not open or read.
 func CheckRefKV(dir string, global history.Model, globalLSN logentry.LSN) (vs []history.Violation, matched bool, err error) {
-	store, err := kv.Open(vfs.OS{}, dir, kv.Options{Clock: clock.Real{}, Group: keyspace.Group})
+	store, err := kv.Open(vfs.OS{}, dir, kv.Options{Clock: clock.Real{}, Group: keyspace.Group, Timeline: kv.InspectMode{}})
 	if err != nil {
 		return nil, false, fmt.Errorf("open the projection of the SHARED tables: %w", err)
 	}

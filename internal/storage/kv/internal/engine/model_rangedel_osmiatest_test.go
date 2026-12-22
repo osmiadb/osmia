@@ -18,8 +18,8 @@ import (
 func countRewrites(rows map[int]int, errs *[]error) func(engine.RewriteCounts) {
 	return func(c engine.RewriteCounts) {
 		rows[c.Row]++
-		if c.ItemsRead != c.ItemsWritten+c.MarksDropped {
-			*errs = append(*errs, fmt.Errorf("a rewrite of row %d read %d items, and wrote %d and dropped %d", c.Row, c.ItemsRead, c.ItemsWritten, c.MarksDropped))
+		if dropped := c.MarksDropped + c.ItemsShadowed; c.ItemsRead != c.ItemsWritten+dropped {
+			*errs = append(*errs, fmt.Errorf("a rewrite of row %d read %d items, and wrote %d and dropped %d", c.Row, c.ItemsRead, c.ItemsWritten, dropped))
 		}
 	}
 }

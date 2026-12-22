@@ -108,6 +108,7 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 	sh.applyMu.Lock()
 	err := sh.machine.InstallSnapshotWith(journalSnapshot{snap}, func(v *statemachine.View) error {
 		sh.saved = lsn
+		a.n.checkpointer.MarkSnapshotInstalled(sh.id)
 		var err error
 		gone, err = a.n.installed(sh, v)
 		return err

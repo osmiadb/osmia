@@ -273,6 +273,7 @@ type Shard struct {
 type Config struct {
 	Clock           clock.Clock
 	Pool            *kv.Pool
+	RefStats        func() (kv.EngineStats, error)
 	Meta            Shard
 	Global          Shard
 	AllShards       []Shard
@@ -289,6 +290,7 @@ type Config struct {
 type Collector struct {
 	clock           clock.Clock
 	pool            *kv.Pool
+	refStats        func() (kv.EngineStats, error)
 	meta            Shard
 	global          Shard
 	allShards       []Shard
@@ -309,6 +311,7 @@ func NewCollector(cfg Config) *Collector {
 	return &Collector{
 		clock:           cfg.Clock,
 		pool:            cfg.Pool,
+		refStats:        cfg.RefStats,
 		meta:            cfg.Meta,
 		global:          cfg.Global,
 		allShards:       all,
@@ -331,15 +334,12 @@ func (s viewSource) View() (queryprocessor.View, error) {
 	return v, nil
 }
 
-// Storage aggregates EngineStore and KV Pool statistics across all shards.
+// Storage aggregates EngineStore and KV Pool statistics across all shards
+// and the local RefKV projection store.
 func (c *Collector) Storage() (metrics.Storage, error) {
 	var agg metrics.Storage
 	stepSums := make([]uint64, len(kv.StepKindNames))
-	for _, sh := range c.allShards {
-		st, err := sh.Machine.TableStats()
-		if err != nil {
-			return metrics.Storage{}, err
-		}
+	add := func(st kv.EngineStats) {
 		agg.WriteBufferBytes += st.WriteBufferBytes
 		agg.WriteBufferRangeDeletions = max(agg.WriteBufferRangeDeletions, st.WriteBufferRangeDeletions)
 		agg.WriteStall += st.WriteStall
@@ -353,9 +353,27 @@ func (c *Collector) Storage() (metrics.Storage, error) {
 		agg.PinnedDiskBytes += st.PinnedDiskBytes
 		agg.DeletedDataFiles += st.DeletedDataFiles
 		agg.DeletedDataOldestAge = max(agg.DeletedDataOldestAge, st.DeletedDataOldestAge)
+		agg.UnverifiedOldestAge = max(agg.UnverifiedOldestAge, st.UnverifiedOldestAge)
 		agg.ValueGarbageBytes += st.ValueGarbageBytes
 		agg.DataFiles += st.DataFiles
 		agg.ValueFiles += st.ValueFiles
+	}
+	for _, sh := range c.allShards {
+		if sh.Machine == nil {
+			continue
+		}
+		st, err := sh.Machine.TableStats()
+		if err != nil {
+			return metrics.Storage{}, err
+		}
+		add(st)
+	}
+	if c.refStats != nil {
+		st, err := c.refStats()
+		if err != nil {
+			return metrics.Storage{}, err
+		}
+		add(st)
 	}
 	poolStats := c.pool.Stats()
 	agg.CacheBytes = poolStats.CacheBytes

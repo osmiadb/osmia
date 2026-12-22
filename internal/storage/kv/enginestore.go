@@ -31,6 +31,13 @@ type Options struct {
 	// Clock gives the time of the storage engine, and the time of the
 	// deadlines of the task of the Store on the executor.
 	Clock clock.Clock
+	// Timeline selects how erasure timestamps are interpreted and persisted.
+	// A nil Timeline behaves as InspectMode.
+	Timeline TimelineMode
+	// OwnStepSlot, when true, gives the Store its own private 1-slot temp-file
+	// step gate instead of sharing Pool's gate while still sharing cache, file
+	// pool, pinned budget, memtable limit, and pacer.
+	OwnStepSlot bool
 	// Group gives the group of a key: the length of the prefix of the key
 	// that names its group. The storage engine puts the large values of one
 	// group into value files of that group alone. It returns the same
@@ -89,15 +96,21 @@ type EngineStore struct {
 	fixed    base.Fixed
 	onBroken func(err error)
 
-	// executor is the executor of Options. ownsExecutor is true when Open
-	// made it. task runs the steps while no frozen memtable waits, and
-	// stage the steps while one waits. turn is the place of the task in the
-	// queue of the turns of the Pool.
+	// task runs the steps while no frozen memtable waits, and stage the steps
+	// while one waits. turn is the place of the task in the queue of the turns
+	// of the Pool. stepSlot bounds concurrent temp-file steps across stores.
 	executor     *background.Executor
 	ownsExecutor bool
 	task         *background.Task
 	stage        *background.Stage
 	turn         *Turn
+	stepSlot     *poolStepGate
+	taskWaiter   *stepWaiter
+	activeLease  atomic.Pointer[stepLease]
+	brokenCtx    context.Context
+	cancelBroken context.CancelFunc
+	liveNow      func() time.Duration
+	liveWakeAt   func(remaining time.Duration) time.Time
 
 	// flush owns flush-stage wake scheduling, catch-up signaling, and
 	// no-room / View-release retry coordination.
@@ -190,15 +203,40 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 		pool = newPool(fixed, nil, nil)
 		ownsPool = true
 	}
+	var engineTimeline engine.TimelineMode
+	if o.Timeline != nil {
+		engineTimeline = o.Timeline.engineMode()
+	}
+	stepSlot := pool.steps
+	if o.OwnStepSlot {
+		stepSlot = newPoolStepGate()
+	}
+	brokenCtx, cancelBroken := context.WithCancel(context.Background())
+	openOK := false
+	defer func() {
+		if !openOK {
+			cancelBroken()
+		}
+	}()
 	s := &EngineStore{
 		pool: pool, ownsPool: ownsPool,
 		dir: dir, clock: o.Clock, fixed: fixed, onBroken: o.OnBroken,
-		flush:   newFlushScheduler(fixed.RoomRetryInterval, o.flushPass, o.flushPassEnd),
-		pace:    newUrgentPace(fixed.BackgroundSpeed, pool.pacer),
-		metrics: newStoreMetrics(o.Clock),
+		stepSlot:     stepSlot,
+		brokenCtx:    brokenCtx,
+		cancelBroken: cancelBroken,
+		flush:        newFlushScheduler(fixed.RoomRetryInterval, o.flushPass, o.flushPassEnd),
+		pace:         newUrgentPace(fixed.BackgroundSpeed, pool.pacer),
+		metrics:      newStoreMetrics(o.Clock),
+	}
+	if live, ok := engineTimeline.(engine.LiveTimeline); ok {
+		s.liveNow = live.Now
+		s.liveWakeAt = live.WakeAt
 	}
 	e, err := engine.Open(engine.Options{
 		FS: fsys, Dir: dir, Fixed: fixed, Group: o.Group, Clock: o.Clock,
+		Timeline:    engineTimeline,
+		AcquireStep: s.acquireStep,
+		ReleaseStep: s.releaseActiveStep,
 		OnBroken:    s.brokenBy,
 		Wake:        s.flush.signalWake,
 		OnStall:     s.metrics.startStall,
@@ -219,6 +257,7 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 		s.executor, s.ownsExecutor = background.New(background.Options{Clock: o.Clock}), true
 	}
 	s.task = s.executor.Register("kv store "+dir, background.Maintenance, s.step, s.stepFailed)
+	s.taskWaiter = &stepWaiter{wake: s.task.Wake}
 	s.turn = pool.Turn(s.task.Wake)
 	s.stage = s.executor.Stage("kv flush "+dir, s.flushLoop, s.flush.caughtUp)
 	// The state that the Store opens on can hold steps, or a time at which
@@ -227,6 +266,7 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 	if p, err := e.Plan(); err != nil || p.Kind != engine.StepNone || !p.Rewrite.IsZero() {
 		s.task.Wake()
 	}
+	openOK = true
 	return s, nil
 }
 
@@ -244,6 +284,7 @@ func signal(c chan struct{}) {
 // channel, and ends. It wakes the task, whose failure function calls
 // OnBroken. It does not wait.
 func (s *EngineStore) brokenBy(error) {
+	s.cancelBroken()
 	if s.task != nil {
 		s.task.Wake()
 	}
@@ -273,6 +314,38 @@ func (s *EngineStore) stepFailed(err error) {
 	s.report(err)
 }
 
+// acquireStep acquires a private lease closure without mutating activeLease,
+// so concurrent Engine.help callers can wait and release independently.
+func (s *EngineStore) acquireStep(wait bool, brokenCtx context.Context) func() {
+	var (
+		l  *stepLease
+		ok bool
+	)
+	if wait {
+		l, ok = s.stepSlot.waitFlush(context.Background(), brokenCtx)
+	} else {
+		l, ok = s.stepSlot.tryAcquire()
+	}
+	if !ok {
+		return nil
+	}
+	return l.release
+}
+
+func (s *EngineStore) releaseActiveStep() {
+	if l := s.activeLease.Swap(nil); l != nil {
+		l.release()
+	}
+}
+
+func (s *EngineStore) wakeAtDeadline(at time.Time) time.Time {
+	if at.IsZero() || s.liveNow == nil || s.liveWakeAt == nil {
+		return time.Time{}
+	}
+	rem := at.Sub(base.UptimeOrigin()) - max(0, s.liveNow())
+	return s.liveWakeAt(rem)
+}
+
 // step is the step of the task. It runs one step of the storage engine
 // while no frozen memtable waits, as the package documentation says, and
 // returns when the task has work again. It returns the error that broke
@@ -280,11 +353,13 @@ func (s *EngineStore) stepFailed(err error) {
 func (s *EngineStore) step(context.Context) (background.Next, error) {
 	p, err := s.e.Plan()
 	if err != nil {
+		s.stepSlot.leaveTask(s.taskWaiter)
 		s.turn.Leave()
 		return background.Next{}, err
 	}
 	switch {
 	case p.Frozen:
+		s.stepSlot.leaveTask(s.taskWaiter)
 		s.turn.Leave()
 		next, wakeStage := s.flush.retryAction(s.executor.Elapsed())
 		if wakeStage {
@@ -292,27 +367,44 @@ func (s *EngineStore) step(context.Context) (background.Next, error) {
 		}
 		return next, nil
 	case p.Kind == engine.StepNone:
+		s.stepSlot.leaveTask(s.taskWaiter)
 		s.turn.Leave()
-		return background.Next{At: p.Rewrite}, nil
+		return background.Next{At: s.wakeAtDeadline(p.Rewrite)}, nil
 	}
-	held := false
+	var lease *stepLease
+	heldTurn := false
 	if p.Urgent {
 		s.turn.Leave()
+		var ok bool
+		lease, ok = s.stepSlot.claimTask(s.taskWaiter, stepPrioUrgent)
+		if !ok {
+			return background.Next{}, nil
+		}
 	} else {
 		now := s.executor.Elapsed()
 		if rest := s.pace.remaining(now); rest > 0 {
+			s.stepSlot.leaveTask(s.taskWaiter)
 			s.turn.Leave()
 			return background.Next{After: rest}, nil
 		}
-		ok, rest := s.turn.Claim(now)
+		var ok bool
+		lease, ok = s.stepSlot.claimTask(s.taskWaiter, stepPrioNormal)
 		if !ok {
+			s.turn.Leave()
+			return background.Next{}, nil
+		}
+		if ok, rest := s.turn.Claim(now); !ok {
+			lease.release()
 			return background.Next{After: rest}, nil
 		}
-		held = true
+		heldTurn = true
 	}
+	s.activeLease.Store(lease)
 	seen := s.flush.seenReleases()
 	r, err := s.e.StepIfRoomWhile(false)
-	if held {
+	s.activeLease.Store(nil)
+	lease.release()
+	if heldTurn {
 		var bytes uint64
 		if err == nil && r.Ran() && !stepWasUrgent(r) {
 			bytes = r.Read + r.Written
@@ -328,7 +420,7 @@ func (s *EngineStore) step(context.Context) (background.Next, error) {
 		}
 		return background.Next{After: s.fixed.RoomRetryInterval}, nil
 	case r.Ran():
-		s.ran(r, held)
+		s.ran(r, heldTurn)
 	}
 	return background.Next{More: true}, nil
 }
@@ -374,7 +466,7 @@ func (s *EngineStore) flushLoop(ctx context.Context) error {
 			return nil
 		}
 		s.flush.beginPass()
-		ran, err := s.flushSteps()
+		ran, err := s.flushSteps(ctx)
 		// The task gets the work that the steps left before the stage
 		// reports that it caught up, so that a wait for a quiet executor
 		// sees the work in one of the two.
@@ -392,11 +484,25 @@ func (s *EngineStore) flushLoop(ctx context.Context) error {
 // reports whether one ran. When the disk has no room for a step, it keeps
 // the time at which the task wakes it, and wakes the task. It returns the
 // error that broke the Store.
-func (s *EngineStore) flushSteps() (bool, error) {
+func (s *EngineStore) flushSteps(ctx context.Context) (bool, error) {
 	ran := false
 	for {
+		p, err := s.e.Plan()
+		if err != nil {
+			return ran, err
+		}
+		if !p.Frozen {
+			return ran, nil
+		}
+		lease, ok := s.stepSlot.waitFlush(ctx, s.brokenCtx)
+		if !ok {
+			return ran, nil
+		}
+		s.activeLease.Store(lease)
 		seen := s.flush.seenReleases()
 		r, err := s.e.StepIfRoomWhile(true)
+		s.activeLease.Store(nil)
+		lease.release()
 		if err != nil {
 			return ran, err
 		}
@@ -477,7 +583,7 @@ func (s *EngineStore) engineOps(b *Batch) ([]memtable.Op, error) {
 		case opDelete:
 			ops = append(ops, memtable.Delete(b.keyOf(o)))
 		case opDeleteRange:
-			ops = append(ops, memtable.DeleteRange(rangeOf(b.keyOf(o), b.endOf(o))))
+			ops = append(ops, memtable.DeleteRangeElapsed(rangeOf(b.keyOf(o), b.endOf(o)), o.elapsed))
 		default:
 			return nil, fmt.Errorf("write a batch to the key-value store in %s: the write %d of the batch has the kind %d, which is not a kind", s.dir, i, o.kind)
 		}
@@ -656,8 +762,11 @@ func (s *EngineStore) Close() error {
 		return ErrClosed
 	}
 	err := s.task.Close()
+	s.stepSlot.leaveTask(s.taskWaiter)
 	s.turn.Leave()
-	err = errors.Join(err, s.stage.Stop(), s.e.Close())
+	err = errors.Join(err, s.stage.Stop())
+	err = errors.Join(err, s.e.Close())
+	s.cancelBroken()
 	if s.ownsPool {
 		err = errors.Join(err, s.pool.Close())
 	}
@@ -720,8 +829,11 @@ type EngineStats struct {
 	// DeletedDataFiles is the number of the files that hold the data of a
 	// deleted range and wait for their rewrite, and DeletedDataOldestAge the
 	// age of the oldest such deletion, or 0 when there is none.
+	// UnverifiedOldestAge is the age since the oldest verification time of a
+	// data or value file, or 0 when there is none.
 	DeletedDataFiles     int
 	DeletedDataOldestAge time.Duration
+	UnverifiedOldestAge  time.Duration
 	// ValueGarbageBytes is the bytes of the values of the value files that
 	// no reference refers to, by the estimate of the manifest.
 	ValueGarbageBytes uint64
@@ -746,8 +858,17 @@ func (s *EngineStore) Stats() (EngineStats, error) {
 		DataFiles: st.DataFiles, ValueFiles: st.ValueFiles,
 	}
 	s.metrics.applyTo(&out)
+	var now time.Time
+	if s.liveNow != nil {
+		now = base.UptimeOrigin().Add(max(0, s.liveNow()))
+	} else {
+		now = s.clock.Now()
+	}
 	if !st.DeletedOldest.IsZero() {
-		out.DeletedDataOldestAge = max(s.clock.Now().Sub(st.DeletedOldest), 0)
+		out.DeletedDataOldestAge = max(now.Sub(st.DeletedOldest), 0)
+	}
+	if !st.UnverifiedOldest.IsZero() && s.liveNow != nil {
+		out.UnverifiedOldestAge = max(now.Sub(st.UnverifiedOldest), 0)
 	}
 	return out, nil
 }

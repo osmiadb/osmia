@@ -3,7 +3,9 @@ package engine
 import (
 	"fmt"
 	"slices"
+	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/memtable"
@@ -11,12 +13,14 @@ import (
 
 // flushed is what the batches of a frozen memtable gave the engine, which
 // the step of its flush reads under mu: the applied record of the memtable,
-// the times of its batches with a delete of a range, and the functions that
-// its batches gave Insert for their durability.
+// the times of its batches with a delete of a range, the oldest write time
+// in LiveTimeline mode, and the functions that its batches gave Insert for
+// their durability.
 type flushed struct {
-	applied   []byte
-	times     []rangeTime
-	onDurable []func()
+	applied     []byte
+	times       []rangeTime
+	oldestWrite time.Time
+	onDurable   []func()
 }
 
 // flush runs the flush of the frozen memtable f, with what its batches gave
@@ -28,15 +32,18 @@ type flushed struct {
 // memtables to files while their memory is above the limit. The caller
 // holds e.steps. A failure breaks the engine, and flush returns the first
 // error.
-func (e *Engine) flush(f *mem, fd flushed, cur *manifest.State) error {
+func (e *Engine) flush(f *mem, fd flushed, cur *manifest.State, releaseStep func()) error {
 	applied, times := fd.applied, fd.times
 	gen := cur.Generation() + 1
 	b := cur.Edit()
 	dels := f.m.OldestDeletions()
+	var rawDels []memtable.Deletion
 	if keepDeletedSlices {
 		dels = &memtable.Deletions{}
+	} else {
+		rawDels = f.m.AllDeletions()
 	}
-	if err := applyDeletions(b, cur, dels, times); err != nil {
+	if err := applyDeletions(b, cur, dels, rawDels, times); err != nil {
 		return e.fs.Fail(fmt.Errorf("the range deletions of the flush to the generation %d: %w", gen, err))
 	}
 	narrowed, err := b.Build()
@@ -47,7 +54,15 @@ func (e *Engine) flush(f *mem, fd flushed, cur *manifest.State) error {
 	if marksBeforeDeletions {
 		marks = cur
 	}
-	run, out, err := e.writeRun(f, marks, gen)
+	var verified opt.Val[time.Time]
+	if !isInspect(e.timeline) {
+		vt := fd.oldestWrite
+		if vt.IsZero() {
+			vt = e.versions.nowTime()
+		}
+		verified = opt.Some(vt)
+	}
+	run, out, err := e.writeRun(f, marks, gen, verified)
 	if err != nil {
 		return e.fs.Fail(fmt.Errorf("the flush to the generation %d: %w", gen, err))
 	}
@@ -70,6 +85,11 @@ func (e *Engine) flush(f *mem, fd flushed, cur *manifest.State) error {
 		return err
 	}
 	e.steps.setDone(stepBytes{written: out.bytes, files: len(out.news)})
+	if releaseStep != nil {
+		releaseStep()
+	} else if e.releaseStep != nil {
+		e.releaseStep()
+	}
 	for _, fn := range fd.onDurable {
 		fn()
 	}
@@ -104,12 +124,12 @@ func (e *Engine) swap(next *manifest.State, f *mem) {
 // large values of each group whose sum reaches ValueSplitMin into new value
 // files. writeRun reads no existing file. The run is nil when the memtable
 // has no item to write.
-func (e *Engine) writeRun(f *mem, cur *manifest.State, gen uint64) (*manifest.Run, *outputs, error) {
+func (e *Engine) writeRun(f *mem, cur *manifest.State, gen uint64, verified opt.Val[time.Time]) (*manifest.Run, *outputs, error) {
 	inline, err := e.memtableInline(f.m)
 	if err != nil {
 		return nil, nil, err
 	}
-	out := &outputs{e: e, gen: gen, split: e.splitOf(inline), nextID: cur.NextValueFileID()}
+	out := &outputs{e: e, gen: gen, split: e.splitOf(inline), nextID: cur.NextValueFileID(), verified: verified}
 	at := place{level: 0, run: len(cur.Runs(0))}
 	it := f.m.Newest()
 	dropOne := defectOn(defectFlushDropsAnItem)

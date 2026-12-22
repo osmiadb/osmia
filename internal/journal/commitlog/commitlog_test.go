@@ -1067,3 +1067,33 @@ func TestCloseOfTheCommitLogEndsTheLeadershipOfItsShards(t *testing.T) {
 		t.Errorf("ShardLog.Close after the Close of the CommitLog: %v", err)
 	}
 }
+
+func TestWALReclaimAfterRotationBeforeUnlink(t *testing.T) {
+	f := &faults{}
+	mem := vfs.NewMem()
+	opts := Options{SegmentSize: 1}
+	c := mustOpen(t, hookFS(mem, f.hook), opts)
+	s := mustShard(t, c, "shard_0")
+	appendCommitted(t, s, payload("s0", 1))
+	// Crash after the rotation header persisted checkpointed=1 into the new
+	// segment, before the old segment could be unlinked.
+	f.arm(opRemove, isSegment)
+	if err := s.Checkpointed(1); err == nil {
+		t.Fatal("Checkpointed(1) succeeded despite injected unlink failure")
+	}
+	if got := len(segments(t, mem)); got < 2 {
+		t.Fatalf("expected >= 2 segments after interrupted unlink, got %v", segments(t, mem))
+	}
+	_ = c.Close()
+
+	// Restart with zero new writes and call Checkpointed(1) (CheckpointNoop path).
+	c = mustOpen(t, mem, opts)
+	s = mustShard(t, c, "shard_0")
+	if err := s.Checkpointed(1); err != nil {
+		t.Fatalf("Checkpointed(1) after restart: %v", err)
+	}
+	if got := len(segments(t, mem)); got != 1 {
+		t.Fatalf("expected 1 segment after CheckpointNoop reclaim, got %v", segments(t, mem))
+	}
+	mustClose(t, c)
+}

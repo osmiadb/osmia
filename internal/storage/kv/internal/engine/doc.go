@@ -51,7 +51,8 @@
 // Plan returns what the owner needs to wait between the steps: the kind of
 // the next step, whether a frozen memtable waits, whether the step is urgent
 // (a frozen memtable waits, or the row 2 or the row 3 chose it), and the
-// earliest time at which the row 7 holds for a file. StepBytesMax returns the most bytes that a step may write on the
+// earliest engine timestamp at which the row 7 holds for a file (zero in
+// InspectMode). StepBytesMax returns the most bytes that a step may write on the
 // current state: the largest of the bound of the flush of each memtable, of
 // the merge of level 0 with all the data files of the base level, of the
 // push-down of each data file, and of the rewrite of each file. The
@@ -70,7 +71,21 @@
 // the lock of the owner around Insert (the store lock of the Views of the
 // State Machine) -> stepGate.mu -> spillGate.mu -> versionState.mu ->
 // pinPool.mu / memPool.mu. No owner calls ReserveWrite or
-// Write while it holds that lock. While a Reservation is open, the active
+// Write while it holds that lock.
+//
+// The step slot of the Pool, which Options.AcquireStep gives, has two orders
+// with stepGate.mu. An owner takes the slot and then calls a step, which takes
+// stepGate.mu, and so does the flush that a Write of another engine runs
+// (help): step slot -> stepGate.mu. Close holds stepGate.mu, and takes the slot
+// for each step of its flushes: stepGate.mu -> step slot. This cannot deadlock
+// only because of two conditions. First, help holds the slot and only tries to
+// take stepGate.mu: it skips the engine when another holds it. Second, the
+// owner stops and joins each of its goroutines that steps the engine before it
+// calls Close, so no holder of the slot waits for stepGate.mu of a closing
+// engine. A new caller that takes stepGate.mu while it holds the slot must
+// keep one of the two conditions.
+//
+// While a Reservation is open, the active
 // memtable takes no other batch and does not freeze, so Insert finds the room
 // that ReserveWrite waited for: an active memtable that changed or is full
 // at Insert is a defect. Write is ReserveWrite and then Insert.
@@ -86,12 +101,12 @@
 // Pool while the active and frozen memtables of the Pool hold more than the
 // limit of the Pool (relieve): it takes the engine with the most bytes,
 // freezes its active memtable, and runs the next step of that engine while a
-// frozen memtable waits, on the goroutine of the Write. It takes the lock of
-// the steps of the other engine with TryLock, and skips the engine when a
-// step of it runs, or when its step runs nothing, so a Write never waits for
-// another goroutine there. The pool takes no lock of an engine. An active memtable with no batch counts no
-// byte. The engine that the Write helped calls its function Helped with the
-// result of the step, and Wake.
+// frozen memtable waits, on the goroutine of the Write. When a victim's step
+// slot is busy and no other victim can run without waiting, it waits on that
+// slot with flush priority (canceling if the writer's engine breaks). The pool
+// takes no lock of an engine. An active memtable with no batch counts no byte.
+// The engine that the Write helped calls its function Helped with the result
+// of the step, and Wake.
 //
 // ReserveWrite freezes the active memtable before the batch when the memtable is
 // full: when it uses MemtableSize or more, or holds MemtableRangeDeletionsMax
@@ -187,26 +202,48 @@
 //
 // # Time
 //
-// The owner gives the engine a clock. The time of the engine is the later
-// of the time of the clock and the newest time that the engine saw: at the
-// open, the newest time of the manifest. So the time of the engine never
-// goes back, also when the clock goes back across a restart. The engine
-// reads the clock only at the open, when Insert takes a batch with a delete
-// of a range that is not empty, and when Step chooses the next step. Each
-// step writes the time of the engine into its manifest as the newest time.
-// A time is the clock time with no monotonic reading.
+// The engine operates under a sealed TimelineMode:
+//
+//   - InspectMode (or nil): read-only inspection. It schedules zero rewrites,
+//     writes zero manifest bytes, and accepts any valid Verified timestamp.
+//   - LiveTimeline: binds the engine to a cumulative-uptime timeline anchored
+//     at base.UptimeOrigin() (1970-01-01T00:00:01Z) with a non-zero TimelineID.
+//
+// In LiveTimeline mode, the time of the engine is the later of
+// base.UptimeOrigin().Add(max(0, LiveTimeline.Now())) and the newest time
+// that the engine saw (State.newest). So the time of the engine never goes
+// back within a timeline. Each step writes the time of the engine and the
+// LiveTimeline.ID into its manifest. On Open in LiveTimeline mode, when the
+// recorded TimelineID is absent or differs from LiveTimeline.ID, every
+// non-zero RangeDeleted, every Verified, and State.newest are unconditionally
+// re-based to localNow and persisted immediately in a single manifest edit.
+// When the TimelineID matches but any file lacks Verified, only missing
+// Verified stamps are backfilled to localNow and persisted once.
 //
 // A batch with a delete of a range takes the time of the engine when Insert
-// starts. The memtable keeps the time of each such batch, with its number.
-// The time of a batch is not before the time of an earlier batch.
+// starts. When TableDeleteRange carries a positive Elapsed duration, the
+// origin timestamp is max(base.UptimeOrigin(), batchTime - Elapsed), and
+// coalesced range deletions keep the oldest origin timestamp across all
+// overlapping deletions (including later-seq deletions backdated earlier).
+// The first batch inserted into a memtable in LiveTimeline mode also records
+// oldestWrite. Because the owner checkpoints at least every 30m, each
+// memtable flushes promptly and Verified reflects the memtable's oldest
+// write (with State.newest staying within 30m of the memtable's writes at
+// checkpoint time).
 //
-// At the open, the engine takes its time minus RewriteStartAge as the floor:
-// the order of the steps takes a time of a range deletion before the floor
-// as the floor, so the time that the engine was stopped does not count. The
-// engine keeps the recorded times in the manifest as they are. Writing the
-// floor into the manifest would change no step: the floor of a later open
-// is not before this floor, because the time of the engine never goes back,
-// so a later open takes each such time as its own floor in the same way.
+// Each DataFile and ValueFile records Verified (9-byte extension: present
+// flag + UnixNano):
+//
+//   - StepFlush stamps memtable oldestWrite (falling back to cur.NewestTime()).
+//   - StepMergeLevel0 and StepPushDown stamp min(Verified) across read inputs
+//     while moved files keep their existing Verified.
+//   - StepRewrite stamps cur.NewestTime(), except when at least one KindDelete
+//     is retained because olderCursor finds an item for its key in an older
+//     data file; then it stamps min(cur.NewestTime(), olderMinVerified), where
+//     olderMinVerified is the minimum Verified across all older data files
+//     holding kept-delete keys.
+//   - StepRewriteValue clears RangeDeleted and stamps cur.NewestTime() on all
+//     surviving, kept, or dissolved outputs.
 //
 // # Reads
 //
@@ -368,16 +405,16 @@
 // # The order of the steps
 //
 // The next step depends only on the state, on whether a frozen memtable
-// waits for its flush, on the time of the engine and the floor of the open,
-// and on the fixed values. The order is a table of rows, and the next step
-// is the step of the first row whose condition holds:
+// waits for its flush, on the time of the engine, on whether the engine is
+// in InspectMode, and on the fixed values. The order is a table of rows, and
+// the next step is the step of the first row whose condition holds:
 //
 //	row  condition                                        step
 //	1    a frozen memtable waits, and level 0 has fewer   the flush
 //	     runs than Level0RunsMax
-//	2    a data file or a value file has a time of a      the rewrite of the
-//	     range deletion RewriteUrgentAge old or older     one with the oldest
-//	                                                      time
+//	2    a data file or a value file has an earliest      the rewrite of the
+//	     deadline min(RangeDeleted+RewriteUrgentAge,      file with the
+//	     Verified+OldVersionRewriteUrgentAge) <= now      earliest deadline
 //	3    the state has more than ExtraSlicesMax extra     the rewrite of the
 //	     slices                                           data file with the
 //	                                                      most slices
@@ -388,19 +425,19 @@
 //	6    a data file has more than DataFileSlicesMax      the rewrite of the
 //	     slices                                           one with the most
 //	                                                      slices
-//	7    a data file or a value file has a time of a      the rewrite of the
-//	     range deletion RewriteStartAge old or older      one with the oldest
-//	                                                      time
+//	7    a data file or a value file has an earliest      the rewrite of the
+//	     deadline min(RangeDeleted+RewriteStartAge,       file with the
+//	     Verified+OldVersionRewriteStartAge) <= now       earliest deadline
 //	8    a value file has an estimate of the referenced   the rewrite of the
 //	     bytes under half of its bytes of values, or      one with the
 //	     under half of ValueSplitMin, and level 0 has     smallest ID
 //	     fewer runs than Level0RunsMax
 //
-// The age of a time is the time of the engine minus the time, or minus the
-// floor when the time is before the floor. Of two files with the same time
-// that the row 2 or the row 7 would take, it takes a data file before a
-// value file, the data file with the smaller name, and the value file with
-// the smaller ID. Of two data files with the most slices that the row 3 or
+// In InspectMode, rows 2, 3, 6, 7, and 8 never match. Of two files with the
+// same deadline in row 2 or row 7, it picks the oldest place first (level 6
+// down to level 1, then level 0 run 0 up to the newest), then a data file
+// before a value file, then the smaller data file name, then the smaller
+// value file ID. Of two data files with the most slices that the row 3 or
 // the row 6 would take, it takes the one with the smaller name. The row 8
 // compares the halves as 2a < b, with no division that rounds.
 //
@@ -502,17 +539,29 @@
 // The rewrite of a data file reads the items of each of its slices, in the
 // order of their keys, and writes them into new data files. The items of
 // the file outside its slices are the deleted data: the rewrite does not
-// read them. The new files take the place of the file in its run: the same
-// level, and for level 0 the same run, which keeps its age among the runs.
-// A new file has one slice, the range of its keys, and no time. When no item
-// is left, the file leaves its run, and a run with no slice left leaves its
-// level.
+// read them. It also advances a streaming shadowCursor over every place newer
+// than the run of the file within the span of its slices, and drops any
+// KindValue, KindValueRef, or KindDelete shadowed by a newer entry (lowering
+// referenced bytes for dropped value references). The new files take the place of the
+// file in its run: the same level, and for level 0 the same run, which keeps
+// its age among the runs. A new file has one slice, the range of its keys,
+// and no time. When no item is left, the file leaves its run, and a run with
+// no slice left leaves its level.
 //
-// The rewrite drops a delete mark when no slice of a place older than the
-// run of the file holds its key: for a run of level 0, the runs of level 0
-// before it and the levels 1 to 6; for a level from 1 to 6, the levels after
-// it. A run of level 0 is not a level: a newer run can hide a value of an
-// older run of level 0 with a mark, and that mark must stay.
+// The bytes that a rewrite read, which pace the step, are the size of the data
+// file and the blocks that the two cursors read from the disk. The shadowCursor
+// too seeks a newer run to the key instead of reading the items before it.
+//
+// The rewrite drops a delete mark when olderCursor, which seeks each older run
+// to the key, finds no item for it in any place older than the run of the file: for a run of level 0, the runs
+// of level 0 before it and the levels 1 to 6; for a level from 1 to 6, the
+// levels after it. A run of level 0 is not a level: a newer run can hide a
+// value of an older run of level 0 with a mark, and that mark must stay. When
+// olderCursor keeps one or more delete marks, the rewrite stamps its outputs
+// with the earlier of the current engine time and the minimum Verified across
+// all older data files holding those keys, so Verified strictly advances on
+// every Verified-triggered rewrite while oldest-place-first tie-breaking runs
+// the older file first.
 //
 // The rewrite ends its new files as a merge into the same run does: after
 // the item at which a file reached DataFileSizeTarget; before a key when a

@@ -38,8 +38,11 @@ type DataFile struct {
 	// RangeDeleted is the oldest time at which a range deletion hit the
 	// file, or the zero time when none did.
 	RangeDeleted time.Time
+	// Verified is the time up to which overwrites and single-row deletes have
+	// been removed from the file, or none when absent from the record.
+	Verified opt.Val[time.Time]
 
-	// ext is the extension of the record, which this build skips.
+	// ext holds any trailing extension bytes after Verified.
 	ext []byte
 }
 
@@ -64,8 +67,11 @@ type ValueFile struct {
 	// RangeDeleted is the oldest time at which a range deletion hit the
 	// file, or the zero time when none did.
 	RangeDeleted time.Time
+	// Verified is the time up to which overwrites and single-row deletes have
+	// been removed from the file, or none when absent from the record.
+	Verified opt.Val[time.Time]
 
-	// ext is the extension of the record, which this build skips.
+	// ext holds any trailing extension bytes after Verified.
 	ext []byte
 }
 
@@ -232,8 +238,15 @@ func (f *DataFile) check() error {
 		return fmt.Errorf("the data file %s has %d delete marks and %d value references, more than its %d items", f.Name, f.DeleteMarks, f.ValueRefs, f.Items)
 	case f.RawBytes < f.ValueRefs*base.ValueRefSize:
 		return fmt.Errorf("the data file %s has %d raw bytes, fewer than the %d bytes of its %d value references", f.Name, f.RawBytes, f.ValueRefs*base.ValueRefSize, f.ValueRefs)
-	case len(f.ext) > math.MaxUint32:
-		return fmt.Errorf("the extension of the data file %s has %d bytes, more than the %d that a manifest holds", f.Name, len(f.ext), uint32(math.MaxUint32))
+	case len(f.ext) > 0 && !f.Verified.IsSome():
+		return fmt.Errorf("the data file %s has %d trailing extension bytes without a verified time", f.Name, len(f.ext))
+	case f.Verified.IsSome() && uint64(timeSize)+uint64(len(f.ext)) > math.MaxUint32:
+		return fmt.Errorf("the extension of the data file %s has %d bytes, more than the %d that a manifest holds", f.Name, uint64(timeSize)+uint64(len(f.ext)), uint32(math.MaxUint32))
+	}
+	if v, ok := f.Verified.Get(); ok {
+		if err := checkTime(v, "the verified time of the data file "+f.Name.String()); err != nil {
+			return err
+		}
 	}
 	return checkTime(f.RangeDeleted, "the time of the range deletion of the data file "+f.Name.String())
 }
@@ -249,14 +262,21 @@ func (f *ValueFile) check() error {
 		return fmt.Errorf("the value file %d has an estimate of %d referenced bytes, more than its %d bytes of values", f.ID, f.ReferencedBytes, f.ValueBytes)
 	case base.Compare(f.Smallest, f.Largest) > 0:
 		return fmt.Errorf("the smallest key of the value file %d is after its largest key", f.ID)
-	case len(f.ext) > math.MaxUint32:
-		return fmt.Errorf("the extension of the value file %d has %d bytes, more than the %d that a manifest holds", f.ID, len(f.ext), uint32(math.MaxUint32))
+	case len(f.ext) > 0 && !f.Verified.IsSome():
+		return fmt.Errorf("the value file %d has %d trailing extension bytes without a verified time", f.ID, len(f.ext))
+	case f.Verified.IsSome() && uint64(timeSize)+uint64(len(f.ext)) > math.MaxUint32:
+		return fmt.Errorf("the extension of the value file %d has %d bytes, more than the %d that a manifest holds", f.ID, uint64(timeSize)+uint64(len(f.ext)), uint32(math.MaxUint32))
 	}
 	if err := checkKey(f.Smallest); err != nil {
 		return err
 	}
 	if err := checkKey(f.Largest); err != nil {
 		return err
+	}
+	if v, ok := f.Verified.Get(); ok {
+		if err := checkTime(v, fmt.Sprintf("the verified time of the value file %d", f.ID)); err != nil {
+			return err
+		}
 	}
 	return checkTime(f.RangeDeleted, fmt.Sprintf("the time of the range deletion of the value file %d", f.ID))
 }
@@ -295,8 +315,10 @@ type State struct {
 	nextValueFileID base.ValueFileID
 	newest          time.Time
 
-	// ext is the extension of the manifest, which this build skips. Only a
-	// state that Decode returns has one.
+	// timeline is the cumulative-uptime timeline ID of the state, or none
+	// when absent from the manifest extension.
+	timeline opt.Val[base.TimelineID]
+	// ext holds any trailing extension bytes after timeline.
 	ext []byte
 }
 
@@ -352,6 +374,10 @@ func (s *State) NextValueFileID() base.ValueFileID { return s.nextValueFileID }
 // zero time when it saw none.
 func (s *State) NewestTime() time.Time { return s.newest }
 
+// TimelineID returns the cumulative-uptime timeline ID recorded in the
+// manifest extension, or false when absent.
+func (s *State) TimelineID() (base.TimelineID, bool) { return s.timeline.Get() }
+
 // Files returns the names and the sizes of the data files and the value
 // files of the state, in the order of their names.
 func (s *State) Files() []File {
@@ -394,8 +420,14 @@ func (s *State) check() error {
 		return fmt.Errorf("the next ID of a value file is %d, and the IDs start at %d", s.nextValueFileID, firstValueFileID)
 	}
 	applied, _ := s.applied.Get()
-	if len(applied) > math.MaxUint32 || len(s.ext) > math.MaxUint32 {
-		return fmt.Errorf("the applied record of %d bytes or the extension of %d bytes is longer than the %d bytes that a manifest holds", len(applied), len(s.ext), uint32(math.MaxUint32))
+	if len(applied) > math.MaxUint32 {
+		return fmt.Errorf("the applied record of %d bytes is longer than the %d bytes that a manifest holds", len(applied), uint32(math.MaxUint32))
+	}
+	if len(s.ext) > 0 && !s.timeline.IsSome() {
+		return fmt.Errorf("the state has %d trailing extension bytes without a timeline ID", len(s.ext))
+	}
+	if s.timeline.IsSome() && uint64(timelineIDSize)+uint64(len(s.ext)) > math.MaxUint32 {
+		return fmt.Errorf("the extension of the state has %d bytes, more than the %d that a manifest holds", uint64(timelineIDSize)+uint64(len(s.ext)), uint32(math.MaxUint32))
 	}
 	if err := checkTime(s.newest, "the newest time"); err != nil {
 		return err
@@ -454,12 +486,18 @@ type Builder struct {
 }
 
 // Edit returns a Builder of the state that follows s: the same parts as s,
-// with the next generation. The new state has no extension.
+// with the next generation. The new state has no timeline ID and no extension.
 func (s *State) Edit() *Builder {
 	b := &Builder{s: *s}
 	b.s.gen++
+	b.s.timeline = opt.None[base.TimelineID]()
 	b.s.ext = nil
 	return b
+}
+
+// SetTimelineID sets the cumulative-uptime timeline ID of the new state.
+func (b *Builder) SetTimelineID(id base.TimelineID) {
+	b.s.timeline = opt.Some(id)
 }
 
 // SetApplied sets the applied record. The state keeps record, so the caller

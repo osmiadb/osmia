@@ -47,7 +47,7 @@ func TestTheMetricsOfTheStorageReadTheStorage(t *testing.T) {
 		MergePendingBytes: 5, ExtraSlices: 6, ManifestBytes: 7,
 		StepBytes:         []StepBytes{{"flush", 8}, {"level0_merge", 9}},
 		PinnedMemoryBytes: 10, PinnedDiskBytes: 11, CacheBytes: 12, OpenFiles: 13,
-		DeletedDataFiles: 14, DeletedDataOldestAge: 15 * time.Second, ValueGarbageBytes: 16, DataFiles: 17, ValueFiles: 18,
+		DeletedDataFiles: 14, DeletedDataOldestAge: 15 * time.Second, UnverifiedOldestAge: 19 * time.Second, ValueGarbageBytes: 16, DataFiles: 17, ValueFiles: 18,
 	}
 	var readErr error
 	r.ObserveStorage(func() (Storage, error) { return s, readErr })
@@ -67,6 +67,7 @@ func TestTheMetricsOfTheStorageReadTheStorage(t *testing.T) {
 		"osmia_storage_open_files 13",
 		"osmia_storage_deleted_data_files 14",
 		"osmia_storage_deleted_data_oldest_age_seconds 15",
+		"osmia_storage_unverified_oldest_age_seconds 19",
 		"osmia_storage_value_garbage_bytes 16",
 		`osmia_storage_files{kind="data"} 17`,
 		`osmia_storage_files{kind="value"} 18`,

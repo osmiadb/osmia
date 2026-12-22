@@ -72,11 +72,11 @@ func SetLevel0AsLevel(on bool) { level0AsLevel = on }
 type RewriteCounts struct {
 	// Row is the row of the order of the steps that chose the rewrite, and
 	// Level the level of the data file.
-	Row, Level                            int
-	Read, Written                         uint64
-	NewFiles                              int
-	ItemsRead, ItemsWritten, MarksDropped uint64
-	CutSize, CutOverlap, CutGap           int
+	Row, Level                                           int
+	Read, Written                                        uint64
+	NewFiles                                             int
+	ItemsRead, ItemsWritten, MarksDropped, ItemsShadowed uint64
+	CutSize, CutOverlap, CutGap                          int
 }
 
 // SetOnRewrite sets the function that gets the counts of each rewrite until
@@ -90,7 +90,7 @@ func SetOnRewrite(t testing.TB, fn func(RewriteCounts)) {
 		fn(RewriteCounts{
 			Row: s.row, Level: s.at.level,
 			Read: s.read, Written: s.written, NewFiles: s.newFiles,
-			ItemsRead: s.itemsRead, ItemsWritten: s.itemsWritten, MarksDropped: s.marksDropped,
+			ItemsRead: s.itemsRead, ItemsWritten: s.itemsWritten, MarksDropped: s.marksDropped, ItemsShadowed: s.itemsShadowed,
 			CutSize: s.cuts[cutSize], CutOverlap: s.cuts[cutOverlap], CutGap: s.cuts[cutGap],
 		})
 	})

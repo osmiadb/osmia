@@ -173,6 +173,9 @@ func (s *Store) Batches() (written, durable uint64) { return s.store.Batches() }
 // may write on its current levels.
 func (s *Store) StepBytesMax() int64 { return s.store.StepBytesMax() }
 
+// TableStats returns the storage-engine statistics of the projection store.
+func (s *Store) TableStats() (kv.EngineStats, error) { return s.store.Stats() }
+
 func (s *Store) loadShared() error {
 	shared := map[ids.ObjectID]struct{}{}
 	err := catalog.Scan(s.store.Scan).SharedTables(func(id catalog.ObjectID) error {
@@ -419,7 +422,7 @@ func (s *Store) apply(lsn logentry.LSN, e logentry.Entry, c change) error {
 		case logentry.TableDelete:
 			b.Delete(m.Key)
 		case logentry.TableDeleteRange:
-			b.DeleteRange(m.Lower, m.Upper)
+			b.DeleteRangeElapsed(m.Lower, m.Upper, m.Elapsed)
 		}
 	}
 	b.SetApplied(root.Encode())

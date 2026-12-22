@@ -240,7 +240,8 @@
 // into the Reader's shared cache, PeekCache takes hits from the shared cache
 // without inserting misses, and LocalCache reads through a caller-supplied
 // cache without touching the shared cache. Background walks use PeekCache so
-// they drop no block that foreground reads use.
+// they drop no block that foreground reads use. MeteredPeekCache is PeekCache
+// that counts the bytes of the blocks that it reads from the file.
 //
 // A Reader also checks that each child agrees with its handle: the largest
 // key of a data block is not after the separator of its handle, the last

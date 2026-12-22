@@ -122,7 +122,8 @@ const (
 )
 
 // BlockCache chooses how a Reader reads blocks below the root.
-// It is a sealed set of FillCache, PeekCache, and LocalCache.
+// It is a sealed set of FillCache, PeekCache, MeteredPeekCache, and
+// LocalCache.
 type BlockCache interface {
 	blockCache()
 }
@@ -137,6 +138,22 @@ func (FillCache) blockCache() {}
 type PeekCache struct{}
 
 func (PeekCache) blockCache() {}
+
+// ReadMeter counts the bytes of the blocks that the reads through a
+// MeteredPeekCache read from the files. It is for one goroutine.
+type ReadMeter struct{ bytes uint64 }
+
+// Bytes returns the bytes that the meter counted.
+func (m *ReadMeter) Bytes() uint64 { return m.bytes }
+
+// MeteredPeekCache reads as PeekCache does, and adds to Meter, which must not
+// be nil, the bytes of each block that it reads from the file. A block that
+// the shared cache holds adds nothing.
+type MeteredPeekCache struct {
+	Meter *ReadMeter
+}
+
+func (MeteredPeekCache) blockCache() {}
 
 // LocalCache reads through Cache instead of the Reader's shared block cache.
 type LocalCache struct {
@@ -189,6 +206,16 @@ func (r *Reader) read(h block.Handle, bound uint64, kind uint8, src BlockCache, 
 		get = r.blocks.Get
 	case PeekCache:
 		get = r.blocks.Peek
+	case MeteredPeekCache:
+		if src.Meter == nil {
+			panic("datafile: MeteredPeekCache has nil Meter")
+		}
+		get = func(k cache.Key, load func() ([]byte, error)) (cache.Handle, error) {
+			return r.blocks.Peek(k, func() ([]byte, error) {
+				src.Meter.bytes += uint64(h.Size)
+				return load()
+			})
+		}
 	case LocalCache:
 		if src.Cache == nil {
 			panic("datafile: LocalCache has nil Cache")

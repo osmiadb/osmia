@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
@@ -324,6 +325,69 @@ func TestADeleteOfARangeWaitsForTheNextCheckpoint(t *testing.T) {
 		agg, err := n.metricsCol.Storage()
 		if err != nil || agg.WriteBufferRangeDeletions != 0 || agg.DeletedDataFiles != 1 || agg.DeletedDataOldestAge < wait || agg.DeletedDataOldestAge > wait+time.Minute {
 			t.Fatalf("after the checkpoint, the storage has %+v, %v, want one narrowed file with the age %v of the apply of the delete", agg, err, wait)
+		}
+	})
+}
+
+func TestRefKVUsesOwnStepSlotWhileGlobalHoldsPoolSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := openSlowCheckpoint(t)
+		var catTag []byte
+		for _, k := range keys.Kinds() {
+			if k.Catalog() {
+				catTag = append([]byte(nil), k.Tag()...)
+				break
+			}
+		}
+		if len(catTag) == 0 {
+			t.Fatal("no catalog key kind defined")
+		}
+		// Hold Global KV Store in File.Sync while holding the shared Pool step slot.
+		s.hold()
+		fl, err := s.n.global.machine.Freeze()
+		if err != nil {
+			t.Fatalf("Freeze global machine: %v", err)
+		}
+		<-s.holding
+
+		// Queue a catalog delete mutation on RefKV so RefKV.Flush performs a real flush.
+		lsn := s.n.ref.PublishedLSN() + 1
+		data, err := logentry.EncodeEntry(logentry.Entry{
+			LeaderTime: time.Unix(1_700_000_050, 0),
+			Mutations:  []logentry.Mutation{logentry.TableDelete{Key: append(catTag, "missing"...)}},
+		})
+		if err != nil {
+			t.Fatalf("EncodeEntry: %v", err)
+		}
+		if err := s.n.ref.ApplyEntry(lsn, data, func(logentry.LSN, []byte) error { return nil }); err != nil {
+			t.Fatalf("ApplyEntry on RefKV: %v", err)
+		}
+
+		// RefKV owns a separate step slot, so Flush must finish while Global holds the Pool slot.
+		refDone := make(chan struct{})
+		var refErr error
+		workers := testworkers.Start(1, func(int) error {
+			refErr = s.n.ref.Flush()
+			close(refDone)
+			return nil
+		})
+		synctest.Wait()
+		ok := returned(refDone)
+		s.open()
+		if err := workers.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if err := fl.Wait(); err != nil {
+			t.Fatalf("global Freeze.Wait: %v", err)
+		}
+		if !ok {
+			t.Fatal("RefKV.Flush blocked behind Global KV Store holding the shared Pool step slot")
+		}
+		if refErr != nil {
+			t.Fatalf("RefKV.Flush: %v", refErr)
+		}
+		if err := s.n.Close(t.Context(), false); err != nil {
+			t.Fatalf("Close: %v", err)
 		}
 	})
 }

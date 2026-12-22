@@ -2,6 +2,7 @@ package kv
 
 import (
 	"errors"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
@@ -109,11 +110,12 @@ const (
 // values of the batch. A delete of a range removes the keys from key up to
 // end, and an end whose first offset is noEnd is after every key.
 type op struct {
-	kind  opKind
-	large bool
-	key   [2]int
-	value [2]int
-	end   [2]int
+	kind    opKind
+	large   bool
+	key     [2]int
+	value   [2]int
+	end     [2]int
+	elapsed time.Duration
 }
 
 // noEnd is the first offset of the end of a delete of a range with no upper
@@ -170,7 +172,14 @@ func (b *Batch) Delete(key []byte) {
 // DeleteRange removes every key from lower up to upper. lower is in the
 // range, and upper is not. A nil upper is after every key.
 func (b *Batch) DeleteRange(lower, upper []byte) {
-	o := op{kind: opDeleteRange, key: b.put(lower), end: [2]int{noEnd, noEnd}}
+	b.DeleteRangeElapsed(lower, upper, 0)
+}
+
+// DeleteRangeElapsed removes every key from lower up to upper, carrying the
+// elapsed duration since the deletion originated (0 when originating with this
+// batch).
+func (b *Batch) DeleteRangeElapsed(lower, upper []byte, elapsed time.Duration) {
+	o := op{kind: opDeleteRange, key: b.put(lower), end: [2]int{noEnd, noEnd}, elapsed: elapsed}
 	if upper != nil {
 		o.end = b.put(upper)
 	}

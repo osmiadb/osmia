@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/datafile"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
@@ -81,6 +82,9 @@ func layout(t testing.TB, e *Engine, specs levelSpecs) names {
 					ranges = []base.Range{base.RangeOf(spec.items[0].Key, spec.items[len(spec.items)-1].Key)}
 				} else {
 					f.RangeDeleted = time.Unix(1_000_000, 0)
+				}
+				if !isInspect(e.timeline) {
+					f.Verified = opt.Some(e.versions.current().NewestTime())
 				}
 				for _, r := range ranges {
 					ss = append(ss, base.Slice{File: f.Name, Range: r})

@@ -446,6 +446,11 @@ func open(o Options) (*Node, error) {
 		}
 		return nil, errors.Join(err, pool.Close())
 	}
+	opts.Tables.Timeline = kv.LiveTimeline{
+		ID:     kv.TimelineID(up.TimelineID()),
+		Now:    up.Now,
+		WakeAt: up.WakeAt,
+	}
 	switch {
 	case o.Journals != nil:
 	case o.InMemory:
@@ -560,7 +565,9 @@ func open(o Options) (*Node, error) {
 			return nil, cleanup(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err))
 		}
 	}
-	ref, err := refkv.Open(refFS, refDir, opts.Tables, globalView, memory.Reservation())
+	refOpts := opts.Tables
+	refOpts.OwnStepSlot = true
+	ref, err := refkv.Open(refFS, refDir, refOpts, globalView, memory.Reservation())
 	if cerr := globalView.Close(); cerr != nil {
 		if err == nil {
 			err = errors.Join(cerr, ref.Close())
@@ -578,7 +585,10 @@ func open(o Options) (*Node, error) {
 	if err := up.Save(); err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
-	n := startNode(cl, pool, memory, colCache, shards, ref, up, !o.InMemory, o)
+	n, err := startNode(cl, pool, memory, colCache, shards, ref, up, !o.InMemory, o)
+	if err != nil {
+		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
+	}
 	return n, nil
 }
 

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"math"
 	"slices"
 	"sync"
@@ -110,28 +111,68 @@ func (p *memPool) victim(writer *Engine, skip []*Engine) *Engine {
 	return best.engine
 }
 
+type helpOutcome uint8
+
+const (
+	helpSkipped helpOutcome = iota
+	helpRan
+	helpSlotBusy
+	helpDone
+)
+
 // relieve flushes the memtables of the other engines of the pool, on the
 // goroutine of a Write of e, while the memtables of the pool hold more than
 // their limit: it takes the engine with the largest memtables, freezes its
-// active memtable, and runs a step of its flush. It skips an engine whose
-// step it cannot run at once, because a step of the engine runs, and an
-// engine whose step ran nothing. So it never waits for another goroutine,
-// and it ends when the sum is within the limit, or no other engine can
-// give back a byte. The caller holds writeMu, and no other lock of e. The
-// time that it takes counts as a stall of the Write.
+// active memtable, and runs a step of its flush. When a victim's step slot is
+// busy and no other victim can run without waiting, it waits on that slot
+// with flush priority (canceling if e breaks) so concurrent writers cannot
+// bypass the pool memtable limit. The caller holds writeMu, and no other lock
+// of e. The time that it takes counts as a stall of the Write.
 func (e *Engine) relieve() {
 	p := e.pool.mem
 	var skip []*Engine
+	var busy *Engine
 	var endStall func()
 	for {
 		v := p.victim(e, skip)
 		if v == nil {
-			break
+			if busy == nil {
+				break
+			}
+			v, busy = busy, nil
+			if endStall == nil && e.onStall != nil {
+				endStall = e.onStall()
+			}
+			switch v.help(true, e.brokenCtx) {
+			case helpDone:
+				skip = nil
+			case helpRan:
+				skip = nil
+			case helpSkipped, helpSlotBusy:
+				if e.fs.Err() != nil {
+					if endStall != nil {
+						endStall()
+					}
+					return
+				}
+				skip = append(skip, v)
+			}
+			continue
 		}
 		if endStall == nil && e.onStall != nil {
 			endStall = e.onStall()
 		}
-		if !v.help() {
+		switch v.help(false, e.brokenCtx) {
+		case helpRan:
+			busy = nil
+		case helpDone:
+			busy = nil
+		case helpSlotBusy:
+			if busy == nil {
+				busy = v
+			}
+			skip = append(skip, v)
+		case helpSkipped:
 			skip = append(skip, v)
 		}
 	}
@@ -142,28 +183,52 @@ func (e *Engine) relieve() {
 
 // help freezes the active memtable of e, and runs the next step while a
 // frozen memtable waits: a flush, or a step that the order puts before it.
-// The Write of another engine of the pool calls it, on its goroutine. It
-// reports whether a step ran. It runs nothing when a step of e runs, or e
-// closed: it does not wait for the lock of the steps, nor for the rewrite
-// of a value file that checks its values. A step that breaks e
-// breaks e alone, and e reports it to its owner.
-func (e *Engine) help() bool {
+// The Write of another engine of the pool calls it, on its goroutine. When
+// wait is false, it skips e immediately if its step slot is busy; when wait
+// is true, it waits for the step slot with flush priority until granted or
+// writerBroken is canceled. It holds the step slot while it takes e.steps, and
+// only tries to take it: Close takes the two in the other order.
+func (e *Engine) help(wait bool, writerBroken context.Context) helpOutcome {
+	var release func()
+	if e.acquireStep != nil {
+		release = e.acquireStep(wait, writerBroken)
+		if release == nil {
+			if wait {
+				return helpSkipped
+			}
+			return helpSlotBusy
+		}
+	}
+	releaseOnce := func() {
+		if release != nil {
+			release()
+		}
+	}
+	if wait && e.pool.mem.bytes() <= e.pool.mem.max() {
+		releaseOnce()
+		return helpDone
+	}
 	if !e.steps.tryLock() {
-		return false
+		releaseOnce()
+		return helpSkipped
 	}
 	var r Result
 	var err error
 	if !e.closed.Load() {
 		e.versions.freezeForHelp()
-		r, err = e.step(true, whileFrozen, false)
+		r, err = e.step(true, whileFrozen, false, release)
 	}
+	releaseOnce()
 	e.steps.unlock()
 	ran := err == nil && r.Ran()
 	if ran && e.helped != nil {
 		e.helped(r)
 	}
 	e.tell()
-	return ran
+	if ran {
+		return helpRan
+	}
+	return helpSkipped
 }
 
 // MemtableBytes returns the bytes of the active and the frozen memtables of

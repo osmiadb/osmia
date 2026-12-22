@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/block"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
@@ -137,12 +138,16 @@ func TestARandomStateEncodesAndDecodesToItself(t *testing.T) {
 
 func TestAnExtensionDecodesAndOnlyAnEditOfTheStateDropsIt(t *testing.T) {
 	s := *exampleState(t)
-	s.ext = []byte("a later part of the manifest")
+	tid := base.TimelineID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	s.timeline = opt.Some(tid)
+	s.ext = []byte("trailing manifest")
 	run := *s.levels[3].runs[0]
 	run.files = append([]DataFile{}, run.files...)
+	run.files[0].Verified = opt.Some(at)
 	run.files[0].ext = []byte("a later fact of a data file")
 	s.levels[3].runs = []*Run{&run}
 	s.valueFiles = append([]ValueFile{}, s.valueFiles...)
+	s.valueFiles[1].Verified = opt.Some(at.Add(time.Minute))
 	s.valueFiles[1].ext = []byte("a later fact of a value file")
 	b := s.Encode()
 	got, err := Decode(b)
@@ -150,12 +155,57 @@ func TestAnExtensionDecodesAndOnlyAnEditOfTheStateDropsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	fuzzcheck.SameBytes(t, "manifest with extensions", b, got.Encode())
+	if gotID, ok := got.TimelineID(); !ok || gotID != tid {
+		t.Errorf("TimelineID = %v, %t; want %v, true", gotID, ok, tid)
+	}
+	if v, ok := got.Runs(3)[0].Files()[0].Verified.Get(); !ok || !v.Equal(at) {
+		t.Errorf("data file Verified = %v, %t; want %v, true", v, ok, at)
+	}
+	if v, ok := got.ValueFiles()[1].Verified.Get(); !ok || !v.Equal(at.Add(time.Minute)) {
+		t.Errorf("value file Verified = %v, %t; want %v, true", v, ok, at.Add(time.Minute))
+	}
 	next := mustBuild(t, got.Edit())
-	if len(next.ext) != 0 {
-		t.Errorf("the edit kept the extension of the manifest")
+	if _, ok := next.TimelineID(); ok || len(next.ext) != 0 {
+		t.Errorf("the edit kept the timeline ID or extension of the manifest")
 	}
 	if string(next.Runs(3)[0].Files()[0].ext) != "a later fact of a data file" || string(next.ValueFiles()[1].ext) != "a later fact of a value file" {
 		t.Errorf("the edit dropped the extension of a record that it kept")
+	}
+}
+
+func TestDecodeRejectsTruncatedTimelineAndVerifiedExtensions(t *testing.T) {
+	// Manifest extension of 1..15 bytes must be rejected as corrupted.
+	for n := 1; n < timelineIDSize; n++ {
+		m := (&manifest{}).raw([]byte(mark)...).u32(FormatVersion).u32(uint32(n)).raw(make([]byte, n)...).
+			u64(1).u64(1).u8(0).u64(0).u8(0).u32(0).emptyLevels(0).u32(0).seal()
+		if _, err := Decode(m); !errors.Is(err, diskerr.ErrDataCorrupted) {
+			t.Errorf("manifest ext len %d: Decode = %v, want ErrDataCorrupted", n, err)
+		}
+	}
+	// Data file extension of 1..8 bytes must be rejected as corrupted.
+	f := dataFile("f", 100)
+	sum := f.Name.Sum()
+	for n := 1; n < timeSize; n++ {
+		m := (&manifest{}).header(FormatVersion).
+			u32(1).u32(1).raw(sum[:]...).u64(f.Size).u32(f.TailChecksum).u64(f.Items).u64(f.DeleteMarks).u64(f.ValueRefs).u64(f.RawBytes).u8(0).u64(0).
+			u32(uint32(n)).raw(make([]byte, n)...).
+			u32(1).u32(0).u32(1).u8('a').u8(1).u32(1).u8('b').
+			u8(0).u32(0).emptyLevels(1).u32(0).seal()
+		if _, err := Decode(m); !errors.Is(err, diskerr.ErrDataCorrupted) {
+			t.Errorf("data file ext len %d: Decode = %v, want ErrDataCorrupted", n, err)
+		}
+	}
+	// Value file extension of 1..8 bytes must be rejected as corrupted.
+	vf := valueFile(1, "v", 100)
+	vsum := vf.Name.Sum()
+	for n := 1; n < timeSize; n++ {
+		m := (&manifest{}).header(FormatVersion).emptyLevels(0).
+			u32(1).u64(uint64(vf.ID)).raw(vsum[:]...).u64(vf.Size).u32(vf.TailChecksum).u64(vf.Values).u64(vf.ValueBytes).u64(vf.ReferencedBytes).
+			u32(1).u8('a').u32(1).u8('z').u8(0).u64(0).
+			u32(uint32(n)).raw(make([]byte, n)...).seal()
+		if _, err := Decode(m); !errors.Is(err, diskerr.ErrDataCorrupted) {
+			t.Errorf("value file ext len %d: Decode = %v, want ErrDataCorrupted", n, err)
+		}
 	}
 }
 

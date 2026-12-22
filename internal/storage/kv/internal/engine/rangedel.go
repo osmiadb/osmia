@@ -40,16 +40,18 @@ func timeOf(times []rangeTime, seq uint64) (at time.Time, ok bool) {
 // applyDeletions applies the deleted range dels to each slice of the state
 // cur, in the builder b of the state that follows it. dels are the range
 // deletions of a memtable, as OldestDeletions gives them: their union is the
-// deleted range, and each piece has the smallest number of the range
-// deletions that hold its keys. times are the times of the batches of the
-// memtable that have a delete of a range. The rules are:
+// deleted range. rawDels are all range deletions of the memtable with their
+// origin elapsed durations, used to find the oldest origin timestamp across
+// overlapping deletions (including later-seq deletions backdated earlier via
+// Elapsed). times are the times of the batches of the memtable that have a
+// delete of a range. The rules are:
 //
 //   - a slice whose range the deleted range holds whole leaves its run;
 //   - a slice whose range the deleted range holds in part keeps the parts
 //     that the deleted range does not hold, one slice for each part;
 //   - a data file that lost a slice or a part of one, and keeps a slice,
-//     gets the time of the oldest range deletion that overlaps one of its
-//     slices, unless it has an older time;
+//     gets the oldest origin time of the range deletions that overlap one
+//     of its slices, unless it has an older time;
 //   - a data file with no slice left leaves the state, and a run with no
 //     slice left leaves its level;
 //   - the merge position of a level that the deleted range holds goes back
@@ -57,25 +59,25 @@ func timeOf(times []rangeTime, seq uint64) (at time.Time, ok bool) {
 //   - a value file whose keys, from the smallest to the largest, the
 //     deleted range holds whole leaves the state: each of its values is of
 //     a deleted key;
-//   - a value file whose keys the deleted range holds in part gets the time
-//     of the oldest range deletion that overlaps them, unless it has an
-//     older time.
+//   - a value file whose keys the deleted range holds in part gets the
+//     oldest origin time of the range deletions that overlap them, unless
+//     it has an older time.
 //
 // It reads no file. A run that no piece overlaps stays the same run, so the
 // new state shares it, and so do the value files when no piece overlaps
 // one.
-func applyDeletions(b *manifest.Builder, cur *manifest.State, dels *memtable.Deletions, times []rangeTime) error {
+func applyDeletions(b *manifest.Builder, cur *manifest.State, dels *memtable.Deletions, rawDels []memtable.Deletion, times []rangeTime) error {
 	if dels.Len() == 0 {
 		return nil
 	}
-	if err := narrowValueFiles(b, cur, dels, times); err != nil {
+	if err := narrowValueFiles(b, cur, dels, rawDels, times); err != nil {
 		return err
 	}
 	for level := range manifest.NumLevels {
 		var runs []*manifest.Run
 		changed := false
 		for _, r := range cur.Runs(level) {
-			nr, hit, err := narrowRun(r, dels, times)
+			nr, hit, err := narrowRun(r, dels, rawDels, times)
 			if err != nil {
 				return fmt.Errorf("the level %d: %w", level, err)
 			}
@@ -98,15 +100,41 @@ func applyDeletions(b *manifest.Builder, cur *manifest.State, dels *memtable.Del
 	return nil
 }
 
+// oldestOriginAt returns the oldest backdated origin timestamp among the
+// deletions in rawDels that overlap rg.
+func oldestOriginAt(rg base.Range, rawDels []memtable.Deletion, times []rangeTime) (time.Time, error) {
+	var oldest time.Time
+	found := false
+	for _, d := range rawDels {
+		if !rg.Overlaps(d.Range) {
+			continue
+		}
+		bt, ok := timeOf(times, d.Seq)
+		if !ok {
+			return time.Time{}, fmt.Errorf("a range deletion of the batch %d has no time", d.Seq)
+		}
+		at := backdateAtOrigin(bt, d.Elapsed)
+		if !found || at.Before(oldest) {
+			oldest, found = at, true
+		}
+	}
+	if !found {
+		return time.Time{}, fmt.Errorf("a narrowed range has no overlapping deletion record")
+	}
+	return oldest, nil
+}
+
 // narrowValueFiles applies the deleted range dels to the value files of
 // cur, in the builder b: a value file whose keys dels holds whole leaves,
-// and one whose keys dels holds in part gets the time of the oldest piece
-// that overlaps them, unless it has an older time. It reads no file.
-func narrowValueFiles(b *manifest.Builder, cur *manifest.State, dels *memtable.Deletions, times []rangeTime) error {
+// and one whose keys dels holds in part gets the oldest origin time among
+// the deletions that overlap them, unless it has an older time. It reads no
+// file.
+func narrowValueFiles(b *manifest.Builder, cur *manifest.State, dels *memtable.Deletions, rawDels []memtable.Deletion, times []rangeTime) error {
 	var out []manifest.ValueFile
 	changed := false
 	for _, f := range cur.ValueFiles() {
-		parts, seq, hit := subtract(base.RangeOf(f.Smallest, f.Largest), dels)
+		rg := base.RangeOf(f.Smallest, f.Largest)
+		parts, _, hit := subtract(rg, dels)
 		if !hit {
 			out = append(out, f)
 			continue
@@ -115,9 +143,9 @@ func narrowValueFiles(b *manifest.Builder, cur *manifest.State, dels *memtable.D
 		if len(parts) == 0 {
 			continue
 		}
-		at, ok := timeOf(times, seq)
-		if !ok {
-			return fmt.Errorf("a range deletion of the batch %d has no time", seq)
+		at, err := oldestOriginAt(rg, rawDels, times)
+		if err != nil {
+			return err
 		}
 		if !noValueTimes && (f.RangeDeleted.IsZero() || at.Before(f.RangeDeleted)) {
 			f.RangeDeleted = at
@@ -133,22 +161,26 @@ func narrowValueFiles(b *manifest.Builder, cur *manifest.State, dels *memtable.D
 // narrowRun returns the run r after the deleted range dels, and reports
 // whether a piece of dels overlaps a slice of r. The run is r itself when no
 // piece does, and nil when no slice is left.
-func narrowRun(r *manifest.Run, dels *memtable.Deletions, times []rangeTime) (*manifest.Run, bool, error) {
+func narrowRun(r *manifest.Run, dels *memtable.Deletions, rawDels []memtable.Deletion, times []rangeTime) (*manifest.Run, bool, error) {
 	var ss []base.Slice
-	// oldest is the smallest number of the pieces that overlap a slice of
-	// each data file that a piece overlaps.
-	var oldest map[base.FileName]uint64
+	// oldest is the oldest origin time of the deletions that overlap a slice
+	// of each hit data file.
+	var oldest map[base.FileName]time.Time
 	for _, s := range r.Slices() {
-		parts, seq, hit := subtract(s.Range, dels)
+		parts, _, hit := subtract(s.Range, dels)
 		if !hit {
 			ss = append(ss, s)
 			continue
 		}
-		if oldest == nil {
-			oldest = map[base.FileName]uint64{}
+		at, err := oldestOriginAt(s.Range, rawDels, times)
+		if err != nil {
+			return nil, true, err
 		}
-		if old, ok := oldest[s.File]; !ok || seq < old {
-			oldest[s.File] = seq
+		if oldest == nil {
+			oldest = map[base.FileName]time.Time{}
+		}
+		if old, ok := oldest[s.File]; !ok || at.Before(old) {
+			oldest[s.File] = at
 		}
 		for _, p := range parts {
 			ss = append(ss, base.Slice{File: s.File, Range: p})
@@ -169,11 +201,7 @@ func narrowRun(r *manifest.Run, dels *memtable.Deletions, times []rangeTime) (*m
 		if !left[f.Name] {
 			continue
 		}
-		if seq, ok := oldest[f.Name]; ok {
-			at, ok := timeOf(times, seq)
-			if !ok {
-				return nil, true, fmt.Errorf("a range deletion of the batch %d has no time", seq)
-			}
+		if at, ok := oldest[f.Name]; ok {
 			if (f.RangeDeleted.IsZero() || at.Before(f.RangeDeleted)) && !defectOn(defectFlushRecordsNoDeletionTime) {
 				f.RangeDeleted = at
 			}

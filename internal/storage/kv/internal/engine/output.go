@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"time"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/datafile"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
@@ -32,6 +34,9 @@ type outputs struct {
 	split map[string]bool
 	// nextID is the ID of the next new value file.
 	nextID base.ValueFileID
+	// verified is stamped onto every data file and value file written by
+	// this step.
+	verified opt.Val[time.Time]
 
 	// w writes the current data file under the temporary name temp, or is
 	// nil.
@@ -152,6 +157,7 @@ func (o *outputs) finish() error {
 		DeleteMarks:  res.Properties.Deletes,
 		ValueRefs:    res.Properties.ValueRefs,
 		RawBytes:     res.Properties.RawBytes,
+		Verified:     o.verified,
 	})
 	rg := base.RangeOf(res.Properties.Smallest, res.Properties.Largest)
 	if defectOn(defectSlicePastItsFile) {
@@ -176,7 +182,7 @@ func (o *outputs) finishValue() error {
 		return err
 	}
 	o.news = append(o.news, manifest.NewFile{Temp: o.vtemp, Name: res.Name})
-	o.values = append(o.values, valueFacts(o.vid, res))
+	o.values = append(o.values, valueFacts(o.vid, res, o.verified))
 	o.bytes += uint64(res.Size)
 	return nil
 }
@@ -207,9 +213,9 @@ func (o *outputs) abort(err error) error {
 }
 
 // valueFacts returns the facts of the value file of the ID that res
-// describes, with each of its values referenced, and no time of a range
-// deletion.
-func valueFacts(id base.ValueFileID, res valuefile.Result) manifest.ValueFile {
+// describes, with each of its values referenced, no time of a range
+// deletion, and the given verified timestamp.
+func valueFacts(id base.ValueFileID, res valuefile.Result, verified opt.Val[time.Time]) manifest.ValueFile {
 	return manifest.ValueFile{
 		ID:              id,
 		Name:            res.Name,
@@ -220,6 +226,7 @@ func valueFacts(id base.ValueFileID, res valuefile.Result) manifest.ValueFile {
 		ReferencedBytes: res.ValueBytes,
 		Smallest:        res.MinKey,
 		Largest:         res.MaxKey,
+		Verified:        verified,
 	}
 }
 

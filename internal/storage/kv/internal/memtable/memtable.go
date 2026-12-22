@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sync/atomic"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 )
@@ -33,7 +34,8 @@ const (
 	delLowerLen = 2
 	delUpperLen = 3
 	delPrev     = 4
-	delWords    = 5
+	delElapsed  = 5
+	delWords    = 6
 )
 
 // noUpper is the length of the upper bound of a range deletion with no
@@ -112,6 +114,9 @@ func (m *Memtable) Insert(seq uint64, ops []Op) error {
 		if op.Kind < OpSet || op.Kind > OpDeleteRange {
 			return fmt.Errorf("the operation %d of the batch %d has the kind %d, which is not a kind", i, seq, op.Kind)
 		}
+		if op.Kind == OpDeleteRange && op.Elapsed < 0 {
+			return fmt.Errorf("the operation %d of the batch %d has negative elapsed duration %s", i, seq, op.Elapsed)
+		}
 	}
 	writes, dels := normalize(ops)
 	m.insert(seq, writes, dels)
@@ -131,9 +136,9 @@ func (m *Memtable) check(seq uint64) error {
 
 // insert inserts the writes and the range deletions of the batch seq, and
 // then publishes the batch.
-func (m *Memtable) insert(seq uint64, writes []write, dels []base.Range) {
-	for _, r := range dels {
-		m.addDeletion(seq, r)
+func (m *Memtable) insert(seq uint64, writes []write, dels []delOp) {
+	for _, d := range dels {
+		m.addDeletion(seq, d.r, d.elapsed)
 	}
 	for _, w := range writes {
 		m.addWrite(seq, w)
@@ -141,8 +146,9 @@ func (m *Memtable) insert(seq uint64, writes []write, dels []base.Range) {
 	m.last.Store(seq)
 }
 
-// addDeletion adds the range deletion r with the number seq.
-func (m *Memtable) addDeletion(seq uint64, r base.Range) {
+// addDeletion adds the range deletion r with the number seq and origin
+// elapsed duration elapsed.
+func (m *Memtable) addDeletion(seq uint64, r base.Range, elapsed time.Duration) {
 	upper, hasUpper := r.Upper.Key()
 	b, buf := m.allocBytes(len(r.Lower) + len(upper))
 	copy(buf, r.Lower)
@@ -157,6 +163,7 @@ func (m *Memtable) addDeletion(seq uint64, r base.Range) {
 		c[off+delUpperLen] = uint64(len(upper))
 	}
 	c[off+delPrev] = m.dels.Load()
+	c[off+delElapsed] = uint64(max(elapsed, 0))
 	m.dels.Store(d)
 	m.ndels.Add(1)
 }
@@ -371,6 +378,26 @@ func (m *Memtable) OldestDeletions() *Deletions {
 		f[i].prio = math.MaxUint64 - f[i].prio
 	}
 	return &Deletions{f: f}
+}
+
+// AllDeletions returns every range deletion of the memtable with its batch
+// sequence number and origin elapsed duration.
+func (m *Memtable) AllDeletions() []Deletion {
+	n := m.last.Load()
+	r := m.reader()
+	var out []Deletion
+	for d := m.dels.Load(); d != 0; d = r.word(d, delPrev) {
+		s, rg := r.deletion(d)
+		if s > n {
+			continue
+		}
+		elapsed := r.word(d, delElapsed)
+		if elapsed > math.MaxInt64 {
+			elapsed = math.MaxInt64
+		}
+		out = append(out, Deletion{Seq: s, Range: rg, Elapsed: time.Duration(elapsed)})
+	}
+	return out
 }
 
 // deletionsIn returns the range deletions with numbers not larger than n

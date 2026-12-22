@@ -70,11 +70,20 @@ func openStepped(t *testing.T, f base.Fixed) kvtest.Factory {
 // them. Each Store that it opens reads one Virtual clock, which stands until
 // the runner moves it, so the time goes on across the opens.
 func openSteppedWith(t *testing.T, f base.Fixed, group func(key []byte) int) kvtest.Factory {
-	v := clock.NewVirtual(kv.NewTestClock(time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC)))
+	start := time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC)
+	v := clock.NewVirtual(kv.NewTestClock(start))
 	v.Freeze()
 	ex := backgroundtest.New(t, v)
+	tl := kv.LiveTimeline{
+		ID:     kv.TimelineID{1},
+		Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
+		WakeAt: func(rem time.Duration) time.Time { return v.Now().Add(max(0, rem)) },
+	}
 	return func(fsys vfs.FS, dir string, o kv.Options) (kv.Store, error) {
 		o.Clock, o.Group, o.Executor = v, group, ex
+		if o.Timeline == nil {
+			o.Timeline = tl
+		}
 		s, err := kv.OpenWith(fsys, dir, o, &f)
 		if err != nil {
 			return nil, err

@@ -341,7 +341,12 @@ func TestAPlaceThatLeavesForAnUrgentStepWakesTheNext(t *testing.T) {
 		ex := backgroundtest.New(t, v)
 		open := func(f base.Fixed) *kv.EngineStore {
 			t.Helper()
-			s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{Clock: v, Group: keyspace.Group, Pool: pool, Executor: ex}, &f)
+			tl := kv.LiveTimeline{
+				ID:     kv.TimelineID{1},
+				Now:    func() time.Duration { return max(0, v.Now().Sub(start)) },
+				WakeAt: func(rem time.Duration) time.Time { return v.Now().Add(max(0, rem)) },
+			}
+			s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{Clock: v, Timeline: tl, Group: keyspace.Group, Pool: pool, Executor: ex}, &f)
 			if err != nil {
 				t.Fatal(err)
 			}

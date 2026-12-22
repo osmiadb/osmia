@@ -97,6 +97,7 @@ func TestTheEngineReadsTheClockOnlyAtTheOpenADeleteOfARangeAndAStep(t *testing.T
 	c := &countingClock{TestClock: NewTestClock()}
 	o := options(vfs.NewMem(), testFixed(), nil)
 	o.Clock = c
+	o.Timeline = testTimeline(c)
 	e := mustOpen(t, o)
 	check := func(what string, want int) {
 		t.Helper()
@@ -112,20 +113,22 @@ func TestTheEngineReadsTheClockOnlyAtTheOpenADeleteOfARangeAndAStep(t *testing.T
 	}
 	mustView(t, e)
 	mustContain(t, e, map[string]string{"a": "1"})
-	check("writes with no delete of a range, a freeze, and reads", 1)
+	// LiveTimeline reads the clock once for the first write of the memtable
+	// (oldestWrite), and not for subsequent non-range-deletion writes.
+	check("writes with no delete of a range, a freeze, and reads", 2)
 	mustWrite(t, e, "r3", delRange("c", "d"))
-	check("a write with a delete of a range", 2)
+	check("a write with a delete of a range", 3)
 	if err := e.Freeze(); err != nil {
 		t.Fatal(err)
 	}
 	if n := mustSteps(t, e); n != 2 {
 		t.Fatalf("the engine ran %d steps, want the two flushes", n)
 	}
-	check("two steps and the choice of no step", 5)
+	check("two steps and the choice of no step", 6)
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
-	check("a Close with nothing to flush", 5)
+	check("a Close with nothing to flush", 6)
 }
 
 // TestAFreezeOfAMemtableWithADeleteOfARangeRunsAtTheEndOfTheFlushThatWaits
@@ -189,7 +192,13 @@ func layoutTimes(t *testing.T, e *Engine) (f1, f2, f3, f5, f4 base.FileName) {
 // start of its level.
 func TestTheFlushAppliesTheDeletedRangeToEachSlice(t *testing.T) {
 	mem := vfs.NewMem()
-	e := mustOpen(t, options(mem, mergeFixed(), nil))
+	o := options(mem, mergeFixed(), nil)
+	o.Timeline = LiveTimeline{
+		ID:     base.TimelineID{1},
+		Now:    func() time.Duration { return max(0, o.Clock.Now().Sub(Start)) },
+		WakeAt: func(d time.Duration) time.Time { return o.Clock.Now().Add(max(0, d)) },
+	}
+	e := mustOpen(t, o)
 	f1, f2, f3, f5, f4 := layoutTimes(t, e)
 	oldTime := fileOf(t, e, f3).RangeDeleted
 	setPosition(t, e, 3, "c")
@@ -197,12 +206,13 @@ func TestTheFlushAppliesTheDeletedRangeToEachSlice(t *testing.T) {
 	c := clockOf(e)
 
 	// A frozen memtable waits, so that the two batches go into one
-	// memtable.
+	// memtable. Advance past layout's oldTime (1970-01-12) so F3 keeps it.
+	c.Set(Start.Add(30 * 24 * time.Hour))
 	mustWrite(t, e, "", set("zz", "1"))
 	if err := e.Freeze(); err != nil {
 		t.Fatal(err)
 	}
-	t0 := c.Now()
+	t0 := base.UptimeOrigin().Add(30 * 24 * time.Hour)
 	mustWrite(t, e, "", delRange("c", "d"))
 	c.Advance(time.Hour)
 	mustWrite(t, e, "", delRange("g", "h"), delRange("l", "o"))
@@ -311,7 +321,7 @@ func TestTheTimeOfARangeDeletionNeverGoesBack(t *testing.T) {
 	mustWrite(t, e, "", set("a", "1"), set("b", "1"), set("c", "1"), set("d", "1"))
 	mustFlush(t, e)
 	c.Advance(5 * time.Hour)
-	later := c.Now()
+	later := base.UptimeOrigin().Add(5 * time.Hour)
 	mustWrite(t, e, "", delRange("b", "b\x00"))
 	mustSteps(t, e)
 	if err := e.Close(); err != nil {
@@ -348,16 +358,27 @@ func TestAfterTheOpenAnOldTimeCountsFromTheOpen(t *testing.T) {
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// Opening on the same LiveTimeline preserves recorded uptime timestamps.
+	// Opening on a foreign LiveTimeline unconditionally re-bases RangeDeleted,
+	// Verified, and newest to localNow in a single manifest write.
 	c.Advance(72 * time.Hour)
-	e = mustOpen(t, o)
-	next := func() step { return nextStep(e.current(), false, e.tick(), e.floor, &e.fixed) }
-	if st := next(); st.kind != StepRewrite || st.row != 7 || st.file != name {
-		t.Fatalf("after the open, the next step is %+v, want the rewrite of row 7 of %s", st, name)
+	o.Timeline = LiveTimeline{
+		ID:     base.TimelineID{2},
+		Now:    func() time.Duration { return max(0, c.Now().Sub(Start)) },
+		WakeAt: func(d time.Duration) time.Time { return c.Now().Add(max(0, d)) },
 	}
-	// With no floor, the time of the file is three days old, and the rewrite
-	// is urgent: the floor is what makes it row 7.
-	if st := nextStep(e.current(), false, e.tick(), time.Time{}, &e.fixed); st.row != 2 {
-		t.Fatalf("with no floor, the next step is %+v, want the rewrite of row 2", st)
+	e = mustOpen(t, o)
+	next := func() step { return nextStep(e.current(), false, e.tick(), false, &e.fixed) }
+	if st := next(); st.kind != StepNone {
+		t.Fatalf("after foreign re-base, the next step is %+v, want StepNone", st)
+	}
+	c.Advance(f.RewriteStartAge - time.Nanosecond)
+	if st := next(); st.kind != StepNone {
+		t.Fatalf("just before RewriteStartAge after re-base, the next step is %+v, want StepNone", st)
+	}
+	c.Advance(time.Nanosecond)
+	if st := next(); st.kind != StepRewrite || st.row != 7 || st.file != name {
+		t.Fatalf("at RewriteStartAge after re-base, the next step is %+v, want row 7 of %s", st, name)
 	}
 	c.Advance(f.RewriteUrgentAge - f.RewriteStartAge - time.Nanosecond)
 	if st := next(); st.row != 7 {
@@ -461,7 +482,7 @@ func rewriteLevelZero(t *testing.T) error {
 	rewrites := 0
 	for {
 		cur, frozen, _ := e.versions.planSnapshot()
-		st := nextStep(cur, frozen, e.tick(), e.floor, &e.fixed)
+		st := nextStep(cur, frozen, e.tick(), false, &e.fixed)
 		if st.kind == StepRewrite {
 			if st.row != 6 {
 				t.Fatalf("the rewrite was chosen by row %d, want 6", st.row)

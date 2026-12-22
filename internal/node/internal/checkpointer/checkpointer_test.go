@@ -162,7 +162,7 @@ func TestAfterApplyTriggersCheckpointAtAmount(t *testing.T) {
 
 		// Below threshold: arms due without running checkpoint.
 		pending = 99
-		if err := cp.AfterApply(100); err != nil {
+		if err := cp.AfterApply(ids.ShardID("global"), 1, 100); err != nil {
 			t.Fatal(err)
 		}
 		if cp.due().IsZero() {
@@ -170,14 +170,14 @@ func TestAfterApplyTriggersCheckpointAtAmount(t *testing.T) {
 		}
 		// pendingBefore below threshold: keeps due armed without running checkpoint.
 		pending = 120
-		if err := cp.AfterApply(99); err != nil {
+		if err := cp.AfterApply(ids.ShardID("global"), 2, 99); err != nil {
 			t.Fatal(err)
 		}
 		if cp.due().IsZero() {
 			t.Fatal("AfterApply with pendingBefore below threshold unexpectedly ran checkpoint")
 		}
 		// Both pendingBefore and current pending at threshold: runs checkpoint and clears due.
-		if err := cp.AfterApply(100); err != nil {
+		if err := cp.AfterApply(ids.ShardID("global"), 3, 100); err != nil {
 			t.Fatal(err)
 		}
 		if !cp.due().IsZero() {
@@ -357,6 +357,192 @@ func TestCheckpointSavesUptimeBeforeFlushAndAbortsOnError(t *testing.T) {
 		}
 		if !slices.Equal(cpCalls, []logentry.LSN{1}) {
 			t.Fatalf("cpCalls = %v, want [1]", cpCalls)
+		}
+	})
+}
+
+func TestWALRecoveryAfterFlushBeforeCheckpointed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		m := openTestMachine(t, clk, ex, "global")
+		data, err := logentry.EncodeEntry(logentry.Entry{
+			LeaderTime: clk.Now(),
+			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: []byte("v")}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Apply(1, data); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate restart after State Machine flush succeeded but before
+		// ShardLog.Checkpointed ran: saved starts at m.AppliedLSN() == 1 and
+		// m.Unflushed() is false, with zero post-restart writes.
+		var mu sync.Mutex
+		saved := m.AppliedLSN()
+		var cpCalls []logentry.LSN
+		cp := New(Config{
+			Clock:        clk,
+			Executor:     ex,
+			Amount:       100,
+			Interval:     30 * time.Minute,
+			PendingBytes: func() int64 { return 10 },
+			SaveUptime:   func() error { return nil },
+			FlushRef:     func() error { return nil },
+			Shards: []Shard{{
+				ID:           ids.ShardID("global"),
+				IsGlobal:     true,
+				Machine:      m,
+				CommittedLSN: func() logentry.LSN { return 1 },
+				Checkpointed: func(lsn logentry.LSN) error {
+					cpCalls = append(cpCalls, lsn)
+					return nil
+				},
+				LockApply: func() ApplyGuard {
+					mu.Lock()
+					return testApplyGuard{mu: &mu, saved: &saved}
+				},
+			}},
+			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
+		})
+		t.Cleanup(func() {
+			if err := cp.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := cp.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(cpCalls, []logentry.LSN{1}) {
+			t.Fatalf("cpCalls = %v, want [1] after restart with flushed machine and zero writes", cpCalls)
+		}
+	})
+}
+
+func TestTriggerAfterReplayWaitsUntilAllShardsReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		m1 := openTestMachine(t, clk, ex, "global")
+		m2 := openTestMachine(t, clk, ex, "shard_1")
+		var mu1, mu2 sync.Mutex
+		var saved1, saved2 logentry.LSN
+		var cpCalls1, cpCalls2 []logentry.LSN
+		cp := New(Config{
+			Clock:        clk,
+			Executor:     ex,
+			Amount:       100,
+			Interval:     30 * time.Minute,
+			PendingBytes: func() int64 { return 10 },
+			SaveUptime:   func() error { return nil },
+			FlushRef:     func() error { return nil },
+			Shards: []Shard{
+				{
+					ID:           ids.ShardID("global"),
+					IsGlobal:     true,
+					Machine:      m1,
+					CommittedLSN: func() logentry.LSN { return 2 },
+					Checkpointed: func(lsn logentry.LSN) error {
+						cpCalls1 = append(cpCalls1, lsn)
+						return nil
+					},
+					LockApply: func() ApplyGuard {
+						mu1.Lock()
+						return testApplyGuard{mu: &mu1, saved: &saved1}
+					},
+				},
+				{
+					ID:           ids.ShardID("shard_1"),
+					IsGlobal:     false,
+					Machine:      m2,
+					CommittedLSN: func() logentry.LSN { return 1 },
+					Checkpointed: func(lsn logentry.LSN) error {
+						cpCalls2 = append(cpCalls2, lsn)
+						return nil
+					},
+					LockApply: func() ApplyGuard {
+						mu2.Lock()
+						return testApplyGuard{mu: &mu2, saved: &saved2}
+					},
+				},
+			},
+			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
+		})
+		t.Cleanup(func() {
+			if err := cp.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+
+		cp.TriggerAfterReplay()
+		ex.RunUntilQuiet()
+		if !cp.due().IsZero() || len(cpCalls1) != 0 || len(cpCalls2) != 0 {
+			t.Fatalf("startup checkpoint ran before replay: due=%v cp1=%v cp2=%v", cp.due(), cpCalls1, cpCalls2)
+		}
+
+		// Even if an unrelated checkpoint fires before replay finishes,
+		// TriggerAfterReplay stays armed until every shard reaches its target.
+		if err := cp.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := cp.due(), clk.Now().Add(30*time.Minute); !got.Equal(want) {
+			t.Fatalf("due after premature checkpoint = %v, want %v", got, want)
+		}
+
+		encode := func(k string) []byte {
+			data, err := logentry.EncodeEntry(logentry.Entry{
+				LeaderTime: clk.Now(),
+				Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte(k), Value: []byte("v")}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return data
+		}
+		// Partial replay on global (LSN 1 of 2) keeps 30m timer.
+		if err := m1.Apply(1, encode("a")); err != nil {
+			t.Fatal(err)
+		}
+		if err := cp.AfterApply(ids.ShardID("global"), 1, 10); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := cp.due(), clk.Now().Add(30*time.Minute); !got.Equal(want) {
+			t.Fatalf("due after partial replay = %v, want %v", got, want)
+		}
+		// Global finishes LSN 2, but shard_1 is still at 0 of 1.
+		if err := m1.Apply(2, encode("b")); err != nil {
+			t.Fatal(err)
+		}
+		if err := cp.AfterApply(ids.ShardID("global"), 2, 10); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := cp.due(), clk.Now().Add(30*time.Minute); !got.Equal(want) {
+			t.Fatalf("due while shard_1 still lags = %v, want %v", got, want)
+		}
+		// shard_1 satisfies its target via MarkSnapshotInstalled -> TriggerNow fires immediately.
+		rel := cp.Acquire()
+		cp.MarkSnapshotInstalled(ids.ShardID("shard_1"))
+		rel()
+		if got := cp.due(); !got.Equal(clk.Now()) {
+			t.Fatalf("due after all shards caught up = %v, want %v", got, clk.Now())
+		}
+		ex.RunUntilQuiet()
+		if !slices.Equal(cpCalls1, []logentry.LSN{2}) {
+			t.Fatalf("cpCalls1 = %v, want [2]", cpCalls1)
 		}
 	})
 }

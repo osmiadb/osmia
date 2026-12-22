@@ -39,12 +39,22 @@ const (
 // directory, which is 24 hours.
 const rewriteUrgentAge = 20 * time.Hour
 
+// oldVersionUrgentAge is the age of Verified at which the storage engine
+// urgently rewrites a file to drop shadowed older versions within 168 hours.
+const oldVersionUrgentAge = 160 * time.Hour
+
+const (
+	sceneKVOldVersionRewritten       = "kv_old_version_rewritten"
+	defectKVRewriteKeepsShadowedItem = "kv_rewrite_keeps_shadowed_item"
+)
+
 // storageServer is a server of the checks of the storage engine, with its
 // control connection.
 type storageServer struct {
 	s       *osmiaServer
 	cl      *client
 	control func(req string)
+	ask     func(req string) map[string]any
 }
 
 // startStorageServer starts the test-only build on the data directory dir,
@@ -53,7 +63,8 @@ type storageServer struct {
 func startStorageServer(t *testing.T, dir string, defects ...string) *storageServer {
 	t.Helper()
 	recordServerConfig(t, configSingleNode)
-	p, control := startControlled(t, []string{"--listen", listenAnyPort, "--data-dir", dir})
+	p, ask := startAsked(t, []string{"--listen", listenAnyPort, "--data-dir", dir})
+	control := func(req string) { ask(req) }
 	control(`{"op":"threshold","on":true}`)
 	for _, d := range defects {
 		control(`{"op":"defect","name":"` + d + `","on":true}`)
@@ -61,7 +72,16 @@ func startStorageServer(t *testing.T, dir string, defects ...string) *storageSer
 	control(`{"op":"clock","name":"` + faultOSClock + `","set":"` + clockStart + `"}`)
 	control(`{"op":"resume"}`)
 	s := awaitServer(t, p)
-	return &storageServer{s: s, cl: newClient(t, s, entryGRPC), control: control}
+	return &storageServer{s: s, cl: newClient(t, s, entryGRPC), control: control, ask: ask}
+}
+
+func (r *storageServer) scene(t *testing.T, name string) float64 {
+	t.Helper()
+	n, ok := r.ask(`{"op":"scene","name":"` + name + `"}`)["count"].(float64)
+	if !ok {
+		t.Fatalf("the scene request for %s got no count", name)
+	}
+	return n
 }
 
 // advance moves the clock of the server forward by d.
@@ -245,6 +265,7 @@ var storageMetrics = map[string][]string{
 	"osmia_storage_cache_bytes":                     nil,
 	"osmia_storage_open_files":                      nil,
 	"osmia_storage_deleted_data_oldest_age_seconds": nil,
+	"osmia_storage_unverified_oldest_age_seconds":   nil,
 	"osmia_storage_deleted_data_files":              nil,
 	"osmia_storage_value_garbage_bytes":             nil,
 	"osmia_storage_files":                           {"data", "value"},
@@ -334,5 +355,81 @@ func TestTheMetricsOfTheStorageEngineShowItsState(t *testing.T) {
 	}
 	if got := endpointsGauge(t, families, "osmia_storage_deleted_data_oldest_age_seconds"); got != age.Seconds() {
 		t.Errorf("after the drop and %s on the clock of the server, osmia_storage_deleted_data_oldest_age_seconds is %v, want %v", age, got, age.Seconds())
+	}
+}
+
+func checkOverwrittenVersions(t *testing.T, defects ...string) (oldFound, newFound []string, sceneDelta float64) {
+	t.Helper()
+	dir := t.TempDir()
+	rnd := rand.New(rand.NewPCG(29, 0))
+	one := startStorageServer(t, dir)
+	one.cl.batch(t, sqlStep("CREATE TABLE items (id INT64, body STRING, PRIMARY KEY (id))"))
+	var oldBodies, newBodies []string
+	for b := range dropBatches {
+		var steps []*osmiav1.SqlStep
+		for i := range dropRowsPerBatch {
+			id := int64Value(int64(b*dropRowsPerBatch + i))
+			body := randomLetters(rnd, dropBodyBytes)
+			oldBodies = append(oldBodies, body)
+			steps = append(steps, sqlStep("INSERT INTO items (id, body) VALUES ($p1, $p2)", id, stringValue(body)))
+		}
+		one.cl.batch(t, steps...)
+	}
+	one.stopped(t)
+
+	// Wait for merges to push old versions into the base level, then overwrite
+	// a small batch so the new versions stay in a single L0 run without merging.
+	two := startStorageServer(t, dir)
+	for {
+		families := endpointsScrape(t, two.s)
+		if endpointsGauge(t, families, "osmia_storage_level0_runs") < 2 && endpointsGauge(t, families, "osmia_storage_merge_pending_bytes") == 0 {
+			break
+		}
+	}
+	var updates []*osmiav1.SqlStep
+	for i := range 4 {
+		nb := randomLetters(rnd, dropBodyBytes)
+		newBodies = append(newBodies, nb)
+		updates = append(updates, sqlStep("UPDATE items SET body = $p1 WHERE id = $p2", stringValue(nb), int64Value(int64(i))))
+	}
+	two.cl.batch(t, updates...)
+	two.stopped(t)
+
+	three := startStorageServer(t, dir, defects...)
+	beforeScene := three.scene(t, sceneKVOldVersionRewritten)
+	const probeAge = 3 * time.Hour
+	three.advance(probeAge)
+	if got := gauge(t, three.s, "osmia_storage_unverified_oldest_age_seconds"); got != probeAge.Seconds() {
+		t.Errorf("after %s uptime, osmia_storage_unverified_oldest_age_seconds = %v, want %v", probeAge, got, probeAge.Seconds())
+	}
+	three.advance(oldVersionUrgentAge - probeAge + time.Minute)
+	for gauge(t, three.s, "osmia_storage_unverified_oldest_age_seconds") >= oldVersionUrgentAge.Seconds() {
+	}
+	sceneDelta = three.scene(t, sceneKVOldVersionRewritten) - beforeScene
+	three.stopped(t)
+
+	files := engineFiles(t, dir)
+	return holding(files, oldBodies[:4]), holding(files, newBodies), sceneDelta
+}
+
+func TestStorageKVOldVersionErasedWithin168h(t *testing.T) {
+	parallel(t)
+	oldFound, newFound, sceneDelta := checkOverwrittenVersions(t)
+	if sceneDelta <= 0 {
+		t.Errorf("scene %s delta = %v, want > 0", sceneKVOldVersionRewritten, sceneDelta)
+	}
+	if len(oldFound) > 0 {
+		t.Errorf("after %s, overwritten bodies still appear in %v", oldVersionUrgentAge, oldFound)
+	}
+	if len(newFound) == 0 {
+		t.Errorf("new bodies missing from KV files after rewrite")
+	}
+}
+
+func TestStorageKVRewriteKeepsShadowedItemDefect(t *testing.T) {
+	parallel(t)
+	oldFound, _, _ := checkOverwrittenVersions(t, defectKVRewriteKeepsShadowedItem)
+	if len(oldFound) == 0 {
+		t.Errorf("with defect %s enabled, expected overwritten bodies to survive rewrite", defectKVRewriteKeepsShadowedItem)
 	}
 }

@@ -8,8 +8,10 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/datafile"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
@@ -68,10 +70,20 @@ func (b *breaks) count() int {
 	return b.n
 }
 
+// testTimeline returns a LiveTimeline bound to clk starting at Start.
+func testTimeline(clk interface{ Now() time.Time }) LiveTimeline {
+	return LiveTimeline{
+		ID:     base.TimelineID{1},
+		Now:    func() time.Duration { return max(0, clk.Now().Sub(Start)) },
+		WakeAt: func(rem time.Duration) time.Time { return clk.Now().Add(max(0, rem)) },
+	}
+}
+
 // options returns the options of an engine of the tests on fsys, with a new
-// TestClock.
+// TestClock and a LiveTimeline anchored at Start.
 func options(fsys vfs.FS, f base.Fixed, b *breaks) Options {
-	o := Options{FS: fsys, Dir: dir, Fixed: f, Group: firstByte, Clock: NewTestClock()}
+	clk := NewTestClock()
+	o := Options{FS: fsys, Dir: dir, Fixed: f, Group: firstByte, Clock: clk, Timeline: testTimeline(clk)}
 	if b != nil {
 		o.OnBroken = b.on
 	}
@@ -225,6 +237,10 @@ func testStep(t testing.TB, e *Engine, files []manifest.NewFile, change func(b *
 	defer e.steps.unlock()
 	cur := e.versions.current()
 	b := cur.Edit()
+	if live, ok := e.timeline.(LiveTimeline); ok {
+		b.SetTimelineID(live.ID)
+		b.SetNewestTime(cur.NewestTime())
+	}
 	change(b, cur)
 	next, err := b.Build()
 	if err != nil {
@@ -259,9 +275,13 @@ func addRun(t testing.TB, e *Engine, items []base.Item) base.FileName {
 	if err != nil {
 		t.Fatal(err)
 	}
+	df := manifest.DataFile{Name: res.Name, Size: uint64(res.Size), TailChecksum: res.TailChecksum, Items: res.Properties.Items, DeleteMarks: res.Properties.Deletes, ValueRefs: res.Properties.ValueRefs, RawBytes: res.Properties.RawBytes}
+	if !isInspect(e.timeline) {
+		df.Verified = opt.Some(e.versions.current().NewestTime())
+	}
 	run, err := manifest.NewRun(
 		[]base.Slice{{File: res.Name, Range: base.RangeOf(res.Properties.Smallest, res.Properties.Largest)}},
-		[]manifest.DataFile{{Name: res.Name, Size: uint64(res.Size), TailChecksum: res.TailChecksum, Items: res.Properties.Items, DeleteMarks: res.Properties.Deletes, ValueRefs: res.Properties.ValueRefs, RawBytes: res.Properties.RawBytes}},
+		[]manifest.DataFile{df},
 	)
 	if err != nil {
 		t.Fatal(err)

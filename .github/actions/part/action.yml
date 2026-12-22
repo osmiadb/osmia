@@ -332,7 +332,8 @@ runs:
           # -cpu 4. Within each half, the three catalog/definition-limit tests
           # are pinned to fixed groups independent of alphabetical position
           # (TestADefinitionHasAtMost1MiB to 0, TestTheCatalogHasAtMost64MiB to
-          # 1, and TestAlterTableKeepsTheLimitOfTheCatalog to 2 % (width/2)),
+          # 1 % (width/2), and TestAlterTableKeepsTheLimitOfTheCatalog to
+          # 2 % (width/2)),
           # so the two TestA* tests stay apart from TestTheCatalogHasAtMost64MiB
           # when width/2 == 2 and all three run in separate shards when
           # width/2 >= 3. The remaining sorted top-level tests (excluding
@@ -374,7 +375,7 @@ runs:
             for t in "${all_tests[@]}"; do
               case "$t" in
                 TestADefinitionHasAtMost1MiB) target=0 ;;
-                TestTheCatalogHasAtMost64MiB) target=1 ;;
+                TestTheCatalogHasAtMost64MiB) target=$((1 % half)) ;;
                 TestAlterTableKeepsTheLimitOfTheCatalog) target=$((2 % half)) ;;
                 *)
                   target=$((idx % half))

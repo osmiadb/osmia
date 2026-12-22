@@ -567,7 +567,7 @@ jobs:
       - name: Get the short run shard reports
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: unit-harness-short-fixed-*
+          pattern: unit-harness-short-fixed*
           path: ${{ runner.temp }}/units
           merge-multiple: true
       - name: Merge the shards of TestShortRun
@@ -618,7 +618,7 @@ jobs:
       - name: Get the crash scenario shard reports
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: unit-harness-a-*
+          pattern: unit-harness-a*
           path: ${{ runner.temp }}/units
           merge-multiple: true
       - name: Merge the shards of TestCrashPointsOfAServer
@@ -879,7 +879,18 @@ jobs:
             fi
             while IFS= read -r name; do
               if ! awk -F '\t' -v n="$name" '$1 == n { found = 1 } END { exit !found }' "$dir/last.tsv" &&
-                awk -F '\t' -v n="$name" -v j="part ($name)" '($1 == j || (n == "record-crash" && $1 == n)) && $2 == "success" { found = 1 } END { exit !found }' "$dir/jobs"; then
+                awk -F '\t' -v n="$name" '
+                  BEGIN {
+                    job = "part (" n ")"
+                    if (n == "record-crash") job = "record-crash"
+                    else if (n == "harness-short-fixed-merge") job = "merge-short"
+                    else if (n == "harness-crash-merge") job = "merge-crash"
+                    need_record = (n == "harness-a" || n ~ /^harness-a-[0-9]+$/)
+                  }
+                  $1 == job && $2 == "success" { job_ok = 1 }
+                  $1 == "record-crash" && $2 == "success" { record_ok = 1 }
+                  END { exit !(job_ok && (!need_record || record_ok)) }
+                ' "$dir/jobs"; then
                 printf '%s\t%s\n' "$name" "$sha" >> "$dir/last.tsv"
               fi
             done < "$dir/wanted"

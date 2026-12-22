@@ -294,9 +294,9 @@ func (p *pass) endTest(pkg *pkgRun, t *testRun, ev event) {
 // endPackage ends pkg at now with the action of its last event. A package
 // that failed shows its output, and the output of each of its tests that did
 // not end: the end of its test binary or a stop ended them. When the test
-// binary hit its -timeout, each running top-level test is recorded under the
-// kind deadline (or "-" if none), unless it already had a failing subtest or
-// emitted fail before the timeout, in which case it stays failed.
+// binary hit its -timeout, every top-level test with a failing subtest in its
+// current run is recorded as failed, and every other running top-level test is
+// recorded as deadline (or "-" if neither exists).
 func (p *pass) endPackage(pkg *pkgRun, action string, now time.Time) {
 	delete(p.pkgs, pkg.name)
 	if action != "fail" {
@@ -323,16 +323,17 @@ func (p *pass) endPackage(pkg *pkgRun, action string, now time.Time) {
 		if !p.stopped {
 			p.logDeadline(pkg, leaves, now)
 		}
-		if len(leaves) == 0 {
-			p.name(pkg, noTest, kindDeadline)
-			return
+		failed := slices.Sorted(maps.Keys(pkg.subFailed))
+		for _, test := range failed {
+			p.name(pkg, test, kindFailed)
 		}
 		for _, test := range topLevels(leaves) {
-			if pkg.subFailed[test] {
-				p.name(pkg, test, kindFailed)
-			} else {
+			if !pkg.subFailed[test] {
 				p.name(pkg, test, kindDeadline)
 			}
+		}
+		if len(failed) == 0 && len(leaves) == 0 {
+			p.name(pkg, noTest, kindDeadline)
 		}
 		return
 	}

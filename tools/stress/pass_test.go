@@ -561,3 +561,48 @@ func TestNestedSubtestFailureBeforeTimeoutAndCountReset(t *testing.T) {
 		checkFailures(t, code, stderr, failures, "p\tTestP\tfailed\t1\np\tTestR\tdeadline\t1\np\tTestR\tfailed\t1\n")
 	})
 }
+
+func TestPausedSiblingSubtestDoesNotHideSubtestFailureOnTimeout(t *testing.T) {
+	t.Run("with_unrelated_running_test", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			g := &fakeGo{code: 1, steps: []step{
+				{line: ev("start", "p", "")},
+				{line: ev("run", "p", "TestP")},
+				{line: ev("pause", "p", "TestP")},
+				{line: ev("run", "p", "TestQ")},
+				{line: ev("cont", "p", "TestP")},
+				{line: ev("run", "p", "TestP/a")},
+				{line: ev("run", "p", "TestP/b")},
+				{line: ev("pause", "p", "TestP/b")},
+				{wait: 10 * time.Second, line: out("p", "TestP/a", "    p_test.go:1: boom\n")},
+				{line: frame("p", "TestP/a", "--- FAIL: TestP/a (10.00s)\n")},
+				{line: ended("fail", "p", "TestP/a", 10)},
+				{wait: 50 * time.Second, line: out("p", "", "panic: test timed out after 1m0s\n")},
+				{line: frame("p", "", "FAIL\tp\t60.000s\n")},
+				{line: ended("fail", "p", "", 60)},
+			}}
+			failures := filepath.Join(t.TempDir(), "failures.tsv")
+			code, _, stderr := runStress(&fakeEnv{runs: []*fakeGo{g}}, "-budget=1s", "-deadline=5m", "-failures", failures, "--", "./p")
+			checkFailures(t, code, stderr, failures, "p\tTestP\tfailed\t1\np\tTestQ\tdeadline\t1\n")
+		})
+	})
+
+	t.Run("with_no_running_leaf_test", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			g := &fakeGo{code: 1, steps: []step{
+				{line: ev("start", "p", "")},
+				{line: ev("run", "p", "TestP")},
+				{line: ev("run", "p", "TestP/a")},
+				{line: ev("run", "p", "TestP/b")},
+				{line: ev("pause", "p", "TestP/b")},
+				{wait: 10 * time.Second, line: ended("fail", "p", "TestP/a", 10)},
+				{wait: 50 * time.Second, line: out("p", "", "panic: test timed out after 1m0s\n")},
+				{line: frame("p", "", "FAIL\tp\t60.000s\n")},
+				{line: ended("fail", "p", "", 60)},
+			}}
+			failures := filepath.Join(t.TempDir(), "failures.tsv")
+			code, _, stderr := runStress(&fakeEnv{runs: []*fakeGo{g}}, "-budget=1s", "-deadline=5m", "-failures", failures, "--", "./p")
+			checkFailures(t, code, stderr, failures, "p\tTestP\tfailed\t1\n")
+		})
+	})
+}

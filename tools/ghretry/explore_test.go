@@ -730,6 +730,16 @@ func TestExploreMergeSelectionDerivesWidthsFromMatrix(t *testing.T) {
 			wantCrashWidth:    "0",
 		},
 		{
+			name:              "width_1_passed_runners",
+			matrix:            `{"include":[{"name":"harness-short-fixed","part":"harness-short-fixed","width":1},{"name":"harness-a","part":"harness-a","width":1}]}`,
+			runners:           "harness-short-fixed\tpassed\t1\t60\nharness-a\tpassed\t1\t60\n",
+			recordCrashResult: "success",
+			wantShort:         "true",
+			wantShortWidth:    "1",
+			wantCrash:         "true",
+			wantCrashWidth:    "1",
+		},
+		{
 			name:              "input_run_disables_merges",
 			matrix:            `{"include":[{"name":"harness-short-fixed-0","part":"harness-short-fixed","width":1},{"name":"harness-a-0","part":"harness-a","width":1}]}`,
 			runners:           "harness-short-fixed-0\tpassed\t1\t60\nharness-a-0\tpassed\t1\t60\n",
@@ -769,6 +779,34 @@ func TestExploreMergeSelectionDerivesWidthsFromMatrix(t *testing.T) {
 		})
 	}
 
+	t.Run("download_patterns_match_width_1_and_sharded_artifacts", func(t *testing.T) {
+		workflow := readFile(t, explore)
+		for _, tc := range []struct {
+			wantPattern string
+			match       []string
+		}{
+			{
+				wantPattern: "pattern: unit-harness-short-fixed*",
+				match:       []string{"unit-harness-short-fixed", "unit-harness-short-fixed-0"},
+			},
+			{
+				wantPattern: "pattern: unit-harness-a*",
+				match:       []string{"unit-harness-a", "unit-harness-a-0"},
+			},
+		} {
+			if !strings.Contains(workflow, tc.wantPattern+"\n") {
+				t.Errorf("%s missing %q", explore, tc.wantPattern)
+			}
+			glob := strings.TrimPrefix(tc.wantPattern, "pattern: ")
+			for _, name := range tc.match {
+				ok, err := filepath.Match(glob, name)
+				if err != nil || !ok {
+					t.Errorf("pattern %q failed to match %q (ok=%v err=%v)", glob, name, ok, err)
+				}
+			}
+		}
+	})
+
 	t.Run("merge_job_rejects_missing_shard_report", func(t *testing.T) {
 		for _, tc := range []struct {
 			step, dirName, reportName, prefix string
@@ -790,6 +828,86 @@ func TestExploreMergeSelectionDerivesWidthsFromMatrix(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestExploreHistoryTracksRecordCrashAndMergeJobs(t *testing.T) {
+	f := newFake(t, "", "")
+	fakeGit := "#!/usr/bin/env bash\n" +
+		"case \"${1:-}\" in\n" +
+		"  rev-list) echo 1 ;;\n" +
+		"  diff) exit 0 ;;\n" +
+		"  *) exit 2 ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(filepath.Join(f.bin, "git"), []byte(fakeGit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.respond(t, "repos/o/r/actions/workflows/explore.yml/runs?branch=main&event=workflow_dispatch&status=completed&per_page=50", "10\n9\n8\n")
+	f.respond(t, "repos/o/r/actions/runs/10/jobs?per_page=100", strings.Join([]string{
+		"round (aaaa1111)\tsuccess",
+		"record-crash\tfailure",
+		"part (harness-a)\tsuccess",
+		"part (harness-a-0)\tsuccess",
+		"part (harness-a-1)\tsuccess",
+		"part (units)\tsuccess",
+		"merge-short\tsuccess",
+		"merge-crash\tskipped",
+	}, "\n")+"\n")
+	f.respond(t, "repos/o/r/actions/runs/9/jobs?per_page=100", strings.Join([]string{
+		"round (bbbb2222)\tsuccess",
+		"record-crash\tsuccess",
+		"part (harness-a)\tsuccess",
+		"part (harness-a-0)\tsuccess",
+		"part (units)\tsuccess",
+		"merge-short\tsuccess",
+		"merge-crash\tsuccess",
+	}, "\n")+"\n")
+	f.respond(t, "repos/o/r/actions/runs/8/jobs?per_page=100", strings.Join([]string{
+		"round (cccc3333)\tsuccess",
+		"part (harness-a-1)\tsuccess",
+	}, "\n")+"\n")
+
+	temp := t.TempDir()
+	rows := strings.Join([]string{
+		"harness-a\t-\t-\tfailed\t1",
+		"harness-a-0\t-\t-\tfailed\t1",
+		"harness-a-1\t-\t-\tfailed\t1",
+		"units\t-\t-\tfailed\t1",
+		"harness-short-fixed-merge\t-\t-\tmerge\t1",
+		"harness-crash-merge\t-\t-\tmerge\t1",
+	}, "\n") + "\n"
+	write(t, filepath.Join(temp, "round", "rows.tsv"), rows)
+	summaryPath := filepath.Join(temp, "summary")
+	code, _, stderr := f.bash(t, runBlock(t, explore, "Write the failures, and the issues to file"),
+		"GH_REPO=o/r", "GH_TOKEN=token", "RUNNER_TEMP="+temp, "GITHUB_RUN_ID=1", "GITHUB_STEP_SUMMARY="+summaryPath,
+		"SHA=0123abcd", "REF=main", "ISSUES=false", "RUN_URL=https://github.com/o/r/actions/runs/1",
+	)
+	if code != 0 {
+		t.Fatalf("exit code %d, want 0; stderr:\n%s", code, stderr)
+	}
+	summary := readFile(t, summaryPath)
+	got := map[string]string{}
+	for line := range strings.Lines(summary) {
+		if !strings.HasPrefix(line, "| `-` |") {
+			continue
+		}
+		fields := strings.Split(line, "|")
+		if len(fields) >= 9 {
+			got[strings.TrimSpace(fields[3])] = strings.TrimSpace(fields[8])
+		}
+	}
+	want := map[string]string{
+		"harness-a":                 "bbbb2222",
+		"harness-a-0":               "bbbb2222",
+		"harness-a-1":               "none found",
+		"units":                     "aaaa1111",
+		"harness-short-fixed-merge": "aaaa1111",
+		"harness-crash-merge":       "bbbb2222",
+	}
+	for runner, wantSHA := range want {
+		if got[runner] != wantSHA {
+			t.Errorf("runner %s last pass = %q, want %q\nsummary:\n%s", runner, got[runner], wantSHA, summary)
+		}
+	}
 }
 
 func TestPartActionAgainExcludesDeadlineRows(t *testing.T) {

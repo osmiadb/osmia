@@ -3,6 +3,7 @@ package background_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -440,5 +441,40 @@ func TestScheduleDueCoalescesWithSubsequentWake(t *testing.T) {
 	closeTask(t, task)
 	if err := ex.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestScheduleDueRunsBeforeAWakeThatComesAfterIt(t *testing.T) {
+	cases := []struct {
+		name  string
+		armed bool
+	}{
+		{name: "idle", armed: false},
+		{name: "waiting", armed: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := frozen()
+			ex := background.New(background.Options{Clock: v, Stepped: true})
+			a := ex.Register("a", background.Maintenance, (&probe{}).step, noFailure(t))
+			b := ex.Register("b", background.Maintenance, (&probe{}).step, noFailure(t))
+			if tc.armed {
+				a.Schedule(v.Now().Add(time.Hour))
+			}
+			a.Schedule(v.Now())
+			b.Wake()
+			var order []string
+			for name, ok := ex.Step(); ok; name, ok = ex.Step() {
+				order = append(order, name)
+			}
+			if want := []string{"a", "b"}; !slices.Equal(order, want) {
+				t.Fatalf("steps ran in the order %q, want %q", order, want)
+			}
+			closeTask(t, a)
+			closeTask(t, b)
+			if err := ex.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

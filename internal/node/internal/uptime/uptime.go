@@ -299,6 +299,23 @@ func (t *Tracker) DeleteSeg(shard ids.ShardID, stream logentry.StreamID, pos ids
 	t.mu.Unlock()
 }
 
+// ReplaceShardSegs atomically replaces all tracked .seg stamps belonging to
+// shard with entries.
+func (t *Tracker) ReplaceShardSegs(shard ids.ShardID, entries []SegEntry) {
+	t.mu.Lock()
+	for k := range t.segs {
+		if k.Shard == shard {
+			delete(t.segs, k)
+		}
+	}
+	for _, e := range entries {
+		if e.Key.Shard == shard {
+			t.segs[e.Key] = e.DeletedAt
+		}
+	}
+	t.mu.Unlock()
+}
+
 // Segs returns all tracked .seg entries sorted by (Shard, Stream, Pos).
 func (t *Tracker) Segs() []SegEntry {
 	t.mu.Lock()

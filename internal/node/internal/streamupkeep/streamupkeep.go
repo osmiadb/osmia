@@ -91,6 +91,8 @@ type Config struct {
 	WakeUpkeep    func()
 	WakeEmit      func(ids.ShardID)
 	SyncSchedules func(ctx context.Context) error
+	Checkpoint    func() error
+	UptimeWake    func(time.Duration) time.Time
 	RunConsumers  func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
 	RunSchedules  func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
 }
@@ -115,6 +117,8 @@ type Runner struct {
 	wakeUpkeep    func()
 	wakeEmit      func(ids.ShardID)
 	syncSchedules func(ctx context.Context) error
+	checkpoint    func() error
+	uptimeWake    func(time.Duration) time.Time
 	runConsumers  func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
 	runSchedules  func(ctx context.Context, sh Shard, v *statemachine.View, now ids.EpochMicros, p *Pass) (bool, error)
 
@@ -123,6 +127,13 @@ type Runner struct {
 	transitions Pass
 	retirement  Pass
 	streamDefs  streamCatalog
+
+	erase             atomic.Pointer[background.Task]
+	eraseDirty        atomic.Bool
+	eraseShard        int
+	eraseDue          opt.Val[time.Duration]
+	eraseRoomBlocked  bool
+	eraseCheckpointed bool
 }
 
 // New constructs a Runner without yet registering its background tasks.
@@ -144,6 +155,8 @@ func New(cfg Config) *Runner {
 		wakeUpkeep:    cfg.WakeUpkeep,
 		wakeEmit:      cfg.WakeEmit,
 		syncSchedules: cfg.SyncSchedules,
+		checkpoint:    cfg.Checkpoint,
+		uptimeWake:    cfg.UptimeWake,
 		runConsumers:  cfg.RunConsumers,
 		runSchedules:  cfg.RunSchedules,
 		shards:        shards,
@@ -153,15 +166,18 @@ func New(cfg Config) *Runner {
 	}
 }
 
-// Start registers the transitions and retirement tasks and wakes both.
+// Start registers the transitions, retirement, and stream rewrite tasks and wakes them.
 func (r *Runner) Start() {
 	r.transitions.register(r.executor, background.Autonomous, r.transitionStep, r.stopOnFailure)
 	r.retirement.register(r.executor, background.Maintenance, r.retireStep, r.stopOnFailure)
+	t := r.executor.Register(eraseTaskName, background.Maintenance, r.eraseStep, r.stopOnFailure)
+	r.erase.Store(t)
+	t.Wake()
 }
 
-// Close stops both background tasks.
+// Close stops all background tasks.
 func (r *Runner) Close() error {
-	return errors.Join(r.transitions.close(), r.retirement.close())
+	return errors.Join(r.transitions.close(), r.retirement.close(), r.closeErase())
 }
 
 // WakeTransitions wakes the stream transitions pass without waiting.
@@ -178,6 +194,7 @@ func (r *Runner) ResetShard(shardID ids.ShardID) {
 		st.noted.Store(noTransition)
 	}
 	r.streamDefs.reset()
+	r.WakeErase()
 }
 
 // WakeIfDue wakes the transitions pass if shardID's effective deadline has come.
@@ -213,6 +230,9 @@ func (r *Runner) WakeForCommit(shardID ids.ShardID, req commitrequest.Request, a
 	}
 	if ans.TickLeft || ans.More {
 		r.transitions.wake()
+	}
+	if req.CatalogChange.IsSome() || writesDiffPending(req.Mutations) {
+		r.retirement.wake()
 	}
 	for _, op := range req.StreamOps {
 		if room, ok := outbox.RoomOf(shardID, op); ok {
@@ -258,46 +278,78 @@ func ShardStats(v *statemachine.View, id ids.ObjectID) (streamkey.StreamShardSta
 }
 
 type eventObject struct {
-	id     catalog.ObjectID
-	maxAge opt.Val[ids.DurationMicros]
+	id      catalog.ObjectID
+	isQueue bool
+	maxAge  opt.Val[ids.DurationMicros]
 }
 
 type streamCatalog struct {
-	mu      sync.Mutex
-	version logentry.LSN
-	read    bool
-	defs    []eventObject
+	mu         sync.Mutex
+	version    logentry.LSN
+	read       bool
+	defs       []eventObject
+	retireDefs []eventObject
 }
 
 func (c *streamCatalog) of(v *statemachine.View) ([]eventObject, error) {
+	defs, _, err := c.load(v)
+	return defs, err
+}
+
+func (c *streamCatalog) retireObjects(v *statemachine.View) ([]eventObject, error) {
+	_, rdefs, err := c.load(v)
+	return rdefs, err
+}
+
+func (c *streamCatalog) load(v *statemachine.View) (defs, retireDefs []eventObject, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.read && c.version == v.CatalogVersion() {
-		return c.defs, nil
+		return c.defs, c.retireDefs, nil
 	}
 	streams, err := catalog.ListObjects[*catalog.Stream](v.Scan, v.Get)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	queues, err := catalog.ListObjects[*catalog.Queue](v.Scan, v.Get)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defs := make([]eventObject, 0, len(streams)+len(queues))
+	schedules, err := catalog.ListObjects[*catalog.Schedule](v.Scan, v.Get)
+	if err != nil {
+		return nil, nil, err
+	}
+	defs = make([]eventObject, 0, len(streams)+len(queues))
 	for _, d := range streams {
 		defs = append(defs, eventObject{id: d.Def.ID, maxAge: d.Def.MaxAge})
 	}
 	for _, q := range queues {
-		defs = append(defs, eventObject{id: q.Def.ID})
+		defs = append(defs, eventObject{id: q.Def.ID, isQueue: true})
 	}
-	c.version, c.read, c.defs = v.CatalogVersion(), true, defs
-	return defs, nil
+	retireDefs = make([]eventObject, len(defs), len(defs)+len(schedules))
+	copy(retireDefs, defs)
+	for _, s := range schedules {
+		retireDefs = append(retireDefs, eventObject{id: s.Def.ID, isQueue: true})
+	}
+	c.version, c.read, c.defs, c.retireDefs = v.CatalogVersion(), true, defs, retireDefs
+	return defs, retireDefs, nil
 }
 
 func (c *streamCatalog) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.read, c.defs = false, nil
+	c.read, c.defs, c.retireDefs = false, nil, nil
+}
+
+func writesDiffPending(mutations []logentry.Mutation) bool {
+	for _, m := range mutations {
+		if put, ok := m.(logentry.TablePut); ok {
+			if _, err := streamkey.DecodeStreamDiffPendingKey(put.Key); err == nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type streamTimes struct {
@@ -548,7 +600,7 @@ func (r *Runner) shardRetire(ctx context.Context, sh Shard) (bool, error) {
 }
 
 func (r *Runner) retireFirst(ctx context.Context, sh Shard, v *statemachine.View) (bool, error) {
-	defs, err := r.streamDefs.of(v)
+	defs, err := r.streamDefs.retireObjects(v)
 	if err != nil {
 		return false, err
 	}
@@ -557,6 +609,14 @@ func (r *Runner) retireFirst(ctx context.Context, sh Shard, v *statemachine.View
 		w := Work{Kind: RetireWork, ID: id}
 		if r.retirement.Finished(w) {
 			continue
+		}
+		dpKey := streamkey.StreamDiffPendingKey(id)
+		raw, found, err := v.Get(dpKey)
+		if err != nil {
+			return false, err
+		}
+		if found {
+			return true, r.retireScattered(ctx, sh, v, d, dpKey, raw, w)
 		}
 		st, err := readStreamTimes(v, id)
 		if err != nil {
@@ -574,7 +634,7 @@ func (r *Runner) retireFirst(ctx context.Context, sh Shard, v *statemachine.View
 			below = logentry.StreamPos(minPos)
 		}
 		if ranges := deadRanges(root, uint64(below), maxRetiredRanges); len(ranges) > 0 {
-			return true, r.retire(ctx, sh, v, logentry.StreamDelete{Stream: logentry.StreamID(id), Ranges: ranges}, w)
+			return true, r.retire(ctx, sh, v, logentry.StreamDelete{Stream: logentry.StreamID(id), Ranges: ranges, Erase: true}, w)
 		}
 	}
 	return false, nil

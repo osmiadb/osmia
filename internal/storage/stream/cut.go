@@ -267,7 +267,7 @@ func cutStream(fsys vfs.FS, id logentry.StreamID, path string, root *StreamRoot,
 			return fmt.Errorf("segment %s of stream %d: %w", name, id, err)
 		}
 		next = end
-		if i+1 < len(segs) && root.Deleted.CountRange(uint64(sf.first), uint64(end)) == uint64(end-sf.first) {
+		if root.Deleted.CountRange(uint64(sf.first), uint64(end)) == uint64(end-sf.first) {
 			others = append(others, name)
 		}
 	}

@@ -55,7 +55,10 @@ func NewMachine() (*Machine, error) {
 // keeps its two layers. The Table / State layer calls onBroken when it
 // breaks. onBroken can be nil.
 func OpenMachine(disk vfs.FS, dir string, onBroken func(err error)) (*Machine, error) {
-	m, err := statemachine.Open(disk, dir, statemachine.Options{Tables: kv.Options{OnBroken: onBroken, Clock: clock.Real{}, Timeline: kv.InspectMode{}}})
+	m, err := statemachine.Open(disk, dir, statemachine.Options{
+		Tables:  kv.Options{OnBroken: onBroken, Clock: clock.Real{}, Timeline: kv.InspectMode{}},
+		Streams: stream.Options{Timeline: stream.InspectMode{}},
+	})
 	if err != nil {
 		return nil, err
 	}

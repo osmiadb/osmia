@@ -279,7 +279,7 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 		m.colOpts.Files = m.files
 	}
 	m.col = &colState{}
-	tables, streams, r, err := m.openLayers()
+	tables, streams, r, err := m.openLayers(false)
 	if err != nil {
 		return nil, err
 	}
@@ -310,7 +310,9 @@ func filesOf(o Options) *filepool.Pool {
 // openLayers opens the Table / State layer at its durable state, reads its
 // root, cuts the Stream layer back to the root, and opens it. Then it opens
 // the Columnar Store with the files that the state names, into m.col.
-func (m *Machine) openLayers() (*kv.EngineStore, *stream.Store, root, error) {
+// When installing is true, any LiveTimeline opens with InitialDeleted cleared
+// so segments lacking stamps default to the current uptime.
+func (m *Machine) openLayers(installing bool) (*kv.EngineStore, *stream.Store, root, error) {
 	tables, err := kv.Open(m.fsys, filepath.Join(m.dir, tablesDir), m.tablesOpts)
 	if err != nil {
 		return nil, nil, root{}, err
@@ -325,7 +327,14 @@ func (m *Machine) openLayers() (*kv.EngineStore, *stream.Store, root, error) {
 	if err := stream.Cut(m.fsys, filepath.Join(m.dir, streamsDir), r.streams, r.lsn); err != nil {
 		return nil, nil, root{}, errors.Join(err, tables.Close())
 	}
-	streams, err := stream.Open(m.fsys, filepath.Join(m.dir, streamsDir), r.streams, m.streamsOpts)
+	so := m.streamsOpts
+	if installing {
+		if lt, ok := so.Timeline.(stream.LiveTimeline); ok {
+			lt.InitialDeleted = nil
+			so.Timeline = lt
+		}
+	}
+	streams, err := stream.Open(m.fsys, filepath.Join(m.dir, streamsDir), r.streams, so)
 	if err != nil {
 		return nil, nil, root{}, errors.Join(err, tables.Close())
 	}
@@ -543,7 +552,7 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 				changed[eff.Stream] = true
 			}
 		case logentry.StreamDelete:
-			if err := streams.Delete(eff.Stream, r.lsn, eff.Drop, eff.Ranges); err != nil {
+			if err := streams.Delete(eff.Stream, r.lsn, eff.Drop, eff.Erase, eff.Ranges); err != nil {
 				return err
 			}
 			changed[eff.Stream] = true

@@ -139,6 +139,7 @@ var nodeComponents = map[string]Component{
 		MayUse: []string{
 			"commitrequest",
 			"format/keyspace",
+			"format/keyspace/consumerkey",
 			"format/keyspace/streamkey",
 			"format/logentry",
 			"node/internal/shardcommit",

@@ -59,6 +59,8 @@ import (
 //     tenants with events (StreamOwnerTenant), and the Consumers that hold
 //     positions for a tenant (StreamOwnerConsumer). Two Consumers can hold
 //     the same position, so the key of a Consumer has its ID.
+//   - 0x04, the cursor and follow-up flag of a pending scattered position
+//     retirement pass: prefix || 0x04. The value is a DiffPending.
 //
 // A sequence number, a position, a consumer ID, and an event ID are 8, 8,
 // 8, and 16 bytes in big endian order, and a time in microseconds since the
@@ -87,10 +89,11 @@ const (
 
 // The bytes after the prefix of a key of the kind stream_meta.
 const (
-	streamShardStatsMark  byte = 0x00
-	streamShardAgeMark    byte = 0x01
-	streamShardSchedMark  byte = 0x02
-	streamShardMinPosMark byte = 0x03
+	streamShardStatsMark       byte = 0x00
+	streamShardAgeMark         byte = 0x01
+	streamShardSchedMark       byte = 0x02
+	streamShardMinPosMark      byte = 0x03
+	streamShardDiffPendingMark byte = 0x04
 )
 
 // StreamOwner is an owner of the positions of a Stream on a shard, in a key
@@ -353,6 +356,12 @@ func DecodeStreamSchedByIDKey(key []byte) (streamID ids.ObjectID, tenant keyspac
 		return 0, keyspace.Tenant{}, eventID, fmt.Errorf("decode a stream_event key: the key has %d bytes after the mark of the scheduled events by event ID, want 16", len(rest))
 	}
 	return streamID, tenant, [16]byte(rest), nil
+}
+
+// StreamSchedByIDSpan returns the range of the keys of the scheduled events
+// of the stream and the tenant by event ID.
+func StreamSchedByIDSpan(streamID ids.ObjectID, tenant keyspace.Tenant) (keyspace.Span, error) {
+	return streamEventSpan(streamID, tenant, streamSchedByIDMark)
 }
 
 // StreamSchedByTimeKey returns the key of the scheduled event of the stream

@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
@@ -312,6 +313,50 @@ func (v *Views) reclaim() error {
 		return err
 	}
 	return nil
+}
+
+// MaintainStreams runs tail rotation, ready removals, and erasure/compaction
+// rewrites on the Stream layer. It returns a zero result when m has no Stream
+// layer or has stopped.
+func (m *Machine) MaintainStreams() (stream.MaintenanceResult, error) {
+	m.views.mu.Lock()
+	streams, durable, stopped := m.views.streams, m.views.durable, m.views.stopped
+	minOpen := logentry.LSN(math.MaxUint64)
+	if len(m.views.pins) > 0 {
+		minOpen = slices.Sorted(maps.Keys(m.views.pins))[0]
+	}
+	m.views.mu.Unlock()
+	if streams == nil || stopped != nil {
+		return stream.MaintenanceResult{}, nil
+	}
+	commitStage(StageBeforeStreamReclaim)
+	res, err := streams.Maintain(durable, minOpen)
+	if err != nil {
+		err = fmt.Errorf("maintain the stream layer: %w", err)
+		if !errors.Is(err, stream.ErrClosed) && m.views.onBroken != nil {
+			m.views.onBroken(err)
+		}
+		return stream.MaintenanceResult{}, err
+	}
+	return res, nil
+}
+
+// StreamDeletedStamps returns the current range-delete erasure uptime stamps
+// tracked by m's Stream layer, or nil when m has no Stream layer.
+func (m *Machine) StreamDeletedStamps() []stream.SegStamp {
+	if streams := m.streams.Load(); streams != nil {
+		return streams.DeletedStamps()
+	}
+	return nil
+}
+
+// NextStreamEraseWait returns the remaining uptime until the next stream tail
+// rotation or erasure rewrite deadline, or None when none is pending.
+func (m *Machine) NextStreamEraseWait() opt.Val[time.Duration] {
+	if streams := m.streams.Load(); streams != nil {
+		return streams.NextEraseWait()
+	}
+	return opt.None[time.Duration]()
 }
 
 // release runs unhold, which ends a hold of the state, and then lets the

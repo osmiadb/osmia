@@ -364,6 +364,11 @@ func (rt *consumerRouter) truncateConsumers(sid logentry.StreamID, tn keyspace.T
 func (rt *consumerRouter) deleteCTenant(c *runConsumer, t *runCTenant) kvstage.Step[struct{}] {
 	st := t.stats
 	if t.has {
+		if st.HeldCount > 0 {
+			if _, ab, ok := markDiffPending(rt.core.kv, c.def.Stream).Unwrap(); !ok {
+				return ab.Into[struct{}]()
+			}
+		}
 		delivering := st.Of(consumerkey.StateDelivering)
 		if c.meta.ShardDeliveringCount < delivering || c.meta.ShardInProcessCount < st.InProcess() || c.meta.ShardDLQCount < st.DLQCount ||
 			c.meta.ShardDLQBytes < st.DLQBytes || c.meta.ShardOutOfStreamBytes < st.OutOfStreamBytes || c.meta.ShardInStreamRedrivenBytes < st.InStreamRedrivenBytes {

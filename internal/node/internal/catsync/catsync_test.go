@@ -146,6 +146,7 @@ func TestRecordDeltaRejectsCorruptAndInvalidTableDescriptors(t *testing.T) {
 		},
 		DataShards:      nil,
 		WakeTransitions: func() {},
+		WakeRetirement:  func() {},
 		WakeOutboxRetry: func() {},
 		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 	})
@@ -213,6 +214,7 @@ func TestRecordDeltaResetAndLag(t *testing.T) {
 			WaitAppliedLSN:     nil,
 		}},
 		WakeTransitions: func() {},
+		WakeRetirement:  func() {},
 		WakeOutboxRetry: func() {},
 		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 	})
@@ -266,6 +268,7 @@ func TestApplyDeltaAndSyncFromDiffRejectUnknownShard(t *testing.T) {
 			WaitAppliedLSN:     nil,
 		}},
 		WakeTransitions: func() {},
+		WakeRetirement:  func() {},
 		WakeOutboxRetry: func() {},
 		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 	})
@@ -324,6 +327,7 @@ func TestMetaAdjudicatorDDLGateSerializesCatalogCommits(t *testing.T) {
 				WaitAppliedLSN:     nil,
 			}},
 			WakeTransitions: func() {},
+			WakeRetirement:  func() {},
 			WakeOutboxRetry: func() {},
 			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 		})
@@ -415,6 +419,7 @@ func TestApplyDeltaRetriesOnAbortedAndStopsWhenCatalogReached(t *testing.T) {
 			},
 		}},
 		WakeTransitions: func() {},
+		WakeRetirement:  func() {},
 		WakeOutboxRetry: func() {},
 		ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 	})

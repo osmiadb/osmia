@@ -458,7 +458,7 @@ func (m *Machine) installSnapshot(src SnapshotSource, beforePublish func(*View) 
 		m.fail(err)
 		return err
 	}
-	tables, streams, r, err := m.openLayers()
+	tables, streams, r, err := m.openLayers(true)
 	if err == nil && r.lsn != src.LSN() {
 		err = fmt.Errorf("the installed table / state layer is at LSN %d, and the snapshot names LSN %d", r.lsn, src.LSN())
 		err = errors.Join(err, tables.Close())
@@ -659,6 +659,7 @@ func (m *Machine) checkStaged(lsn logentry.LSN) error {
 	}
 	so := m.streamsOpts
 	so.OnBroken = nil
+	so.Timeline = stream.InspectMode{}
 	streams, err := stream.Open(m.fsys, dir, r.streams, so)
 	if err != nil {
 		return fmt.Errorf("open the copy of the stream layer: %w", err)

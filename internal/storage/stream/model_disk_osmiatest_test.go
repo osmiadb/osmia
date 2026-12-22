@@ -538,7 +538,7 @@ func recordStreamRun(seed uint64, count int, mode streamRunMode) (*streamRecordi
 		// Delete 5 of 8 in segment 0 -> becomes compactable at compactLSN=2.
 		md.lsn++
 		r1 := []logentry.StreamPosRange{{Start: 0, End: 2}, {Start: 3, End: 6}}
-		if err := s.Delete(1, md.lsn, false, r1); err != nil {
+		if err := s.Delete(1, md.lsn, false, false, r1); err != nil {
 			return nil, fmt.Errorf("preamble delete 1: %w", err)
 		}
 		md.deleteRanges(1, md.lsn, false, r1)
@@ -549,7 +549,7 @@ func recordStreamRun(seed uint64, count int, mode streamRunMode) (*streamRecordi
 		// then Reclaim: seg 0 compacts to gen 1 with compacted = md.lsn > durableLSN.
 		md.lsn++
 		r2 := []logentry.StreamPosRange{{Start: 6, End: 7}}
-		if err := s.Delete(1, md.lsn, false, r2); err != nil {
+		if err := s.Delete(1, md.lsn, false, false, r2); err != nil {
 			return nil, fmt.Errorf("preamble delete 2: %w", err)
 		}
 		md.deleteRanges(1, md.lsn, false, r2)
@@ -580,7 +580,7 @@ func recordStreamRun(seed uint64, count int, mode streamRunMode) (*streamRecordi
 		md.appendEvents(2, evs2)
 		md.lsn++
 		d2a := []logentry.StreamPosRange{{Start: 0, End: 5}}
-		if err := s.Delete(2, md.lsn, false, d2a); err != nil {
+		if err := s.Delete(2, md.lsn, false, false, d2a); err != nil {
 			return nil, fmt.Errorf("preamble s2 del1: %w", err)
 		}
 		md.deleteRanges(2, md.lsn, false, d2a)
@@ -595,7 +595,7 @@ func recordStreamRun(seed uint64, count int, mode streamRunMode) (*streamRecordi
 		}
 		md.lsn++
 		d2b := []logentry.StreamPosRange{{Start: 5, End: 7}}
-		if err := s.Delete(2, md.lsn, false, d2b); err != nil {
+		if err := s.Delete(2, md.lsn, false, false, d2b); err != nil {
 			return nil, fmt.Errorf("preamble s2 del2: %w", err)
 		}
 		md.deleteRanges(2, md.lsn, false, d2b)
@@ -618,7 +618,7 @@ func recordStreamRun(seed uint64, count int, mode streamRunMode) (*streamRecordi
 		}
 		views = append(views, md.snapshot())
 		md.lsn++
-		if err := s.Delete(3, md.lsn, true, nil); err != nil {
+		if err := s.Delete(3, md.lsn, true, false, nil); err != nil {
 			return nil, fmt.Errorf("preamble s3 drop: %w", err)
 		}
 		md.deleteRanges(3, md.lsn, true, nil)
@@ -685,13 +685,13 @@ func recordStreamRun(seed uint64, count int, mode streamRunMode) (*streamRecordi
 				ranges = []logentry.StreamPosRange{{Start: logentry.StreamPos(p), End: logentry.StreamPos(p + 1)}}
 			}
 			md.lsn++
-			if err := s.Delete(logentry.StreamID(op.id), md.lsn, false, ranges); err != nil {
+			if err := s.Delete(logentry.StreamID(op.id), md.lsn, false, false, ranges); err != nil {
 				return nil, fmt.Errorf("op %d delete stream %d: %w", i, op.id, err)
 			}
 			md.deleteRanges(op.id, md.lsn, false, ranges)
 		case sOpDrop:
 			md.lsn++
-			if err := s.Delete(logentry.StreamID(op.id), md.lsn, true, nil); err != nil {
+			if err := s.Delete(logentry.StreamID(op.id), md.lsn, true, false, nil); err != nil {
 				return nil, fmt.Errorf("op %d drop stream %d: %w", i, op.id, err)
 			}
 			if md.streams[op.id] != nil {
@@ -991,10 +991,10 @@ func TestStreamReclaimConcurrentWithReads(t *testing.T) {
 	// Pin view at LSN 1 (sees all 24 events of both streams).
 	viewLSN := logentry.LSN(1)
 	// Delete most of segments 0 and 1 at LSN 2, making them compactable/retired.
-	if err := s.Delete(1, 2, false, []logentry.StreamPosRange{{Start: 0, End: 6}, {Start: 8, End: 16}}); err != nil {
+	if err := s.Delete(1, 2, false, false, []logentry.StreamPosRange{{Start: 0, End: 6}, {Start: 8, End: 16}}); err != nil {
 		t.Fatalf("delete stream 1: %v", err)
 	}
-	if err := s.Delete(2, 2, false, []logentry.StreamPosRange{{Start: 0, End: 7}}); err != nil {
+	if err := s.Delete(2, 2, false, false, []logentry.StreamPosRange{{Start: 0, End: 7}}); err != nil {
 		t.Fatalf("delete stream 2: %v", err)
 	}
 	if err := s.Sync(); err != nil {
@@ -1057,7 +1057,7 @@ func TestStreamReclaimConcurrentWithReads(t *testing.T) {
 		t.Fatalf("stream 1 live positions = %v, want %v", got1, want1)
 	}
 	// Also test pinned view read concurrent with compaction of a later deletion.
-	if err := s.Delete(2, 4, false, []logentry.StreamPosRange{{Start: 8, End: 14}}); err != nil {
+	if err := s.Delete(2, 4, false, false, []logentry.StreamPosRange{{Start: 8, End: 14}}); err != nil {
 		t.Fatalf("delete stream 2 at LSN 4: %v", err)
 	}
 	if err := s.Sync(); err != nil {

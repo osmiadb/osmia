@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/node/internal/uptime"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -179,6 +180,19 @@ func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*delivery.Subsc
 				return gone, fmt.Errorf("detach the workers of the subscriptions invalidated by the snapshot of shard %q at LSN %d: %w", sh.id, lsn, err)
 			}
 		}
+	}
+	if sh.id != shardmap.MetaID {
+		stamps := sh.machine.StreamDeletedStamps()
+		entries := make([]uptime.SegEntry, 0, len(stamps))
+		for _, st := range stamps {
+			if del, ok := st.DeletedAt.Get(); ok {
+				entries = append(entries, uptime.SegEntry{
+					Key:       uptime.SegKey{Shard: sh.id, Stream: st.Stream, Pos: st.First},
+					DeletedAt: del,
+				})
+			}
+		}
+		n.uptime.ReplaceShardSegs(sh.id, entries)
 	}
 	n.streamUpkeep.ResetShard(sh.id)
 	n.consumerUpkeep.ResetShard(sh.id)

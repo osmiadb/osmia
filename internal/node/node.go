@@ -533,11 +533,16 @@ func open(o Options) (*Node, error) {
 		logs = append(logs, sl)
 	}
 
+	rewriteGate := stream.NewRewriteGate()
+	var onEraseStamp streamupkeep.EraseNotifier
 	machines := make([]*statemachine.Machine, len(shardIDs))
 	openErrs := make([]error, len(shardIDs))
 	background.ForkJoin(len(shardIDs), func(i int) {
 		so := opts
 		so.CatalogOnly = shardIDs[i] == shardmap.MetaID
+		if !so.CatalogOnly {
+			so.Streams.Timeline = streamTimelineFor(o, up, rewriteGate, shardIDs[i], &onEraseStamp)
+		}
 		if o.InMemory {
 			machines[i], openErrs[i] = statemachine.Open(vfs.NewMem(), string(shardIDs[i]), so)
 		} else {
@@ -602,7 +607,7 @@ func open(o Options) (*Node, error) {
 	if err := up.Save(); err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
-	n, err := startNode(cl, pool, memory, colCache, shards, ref, up, tu, !o.InMemory, o)
+	n, err := startNode(cl, pool, memory, colCache, shards, ref, up, tu, &onEraseStamp, !o.InMemory, o)
 	if err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
@@ -712,6 +717,7 @@ func (n *Node) AdvanceTransitions(_ context.Context, _ time.Time) error {
 	}
 	n.streamUpkeep.WakeTransitions()
 	n.streamUpkeep.WakeRetirement()
+	n.streamUpkeep.WakeErase()
 	n.columnar.Wake()
 	n.outbox.WakeRetry()
 	n.o.Executor.RunUntilQuiet()

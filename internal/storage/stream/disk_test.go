@@ -221,7 +221,7 @@ func TestEveryCrashOpensAtTheDurableRoot(t *testing.T) {
 	sync()
 	reclaimNow()
 	del(t, s, 1, next(), logentry.StreamPosRange{Start: 2, End: 4})
-	if err := s.Delete(2, next(), true, nil); err != nil {
+	if err := s.Delete(2, next(), true, false, nil); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	// An append to the ID of the dropped stream, which the store still

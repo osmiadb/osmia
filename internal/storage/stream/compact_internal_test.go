@@ -69,7 +69,7 @@ func compactable(t *testing.T, fsys vfs.FS) *Store {
 	if err := s.Append(1, 0, evs); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
-	if err := s.Delete(1, 4, false, []logentry.StreamPosRange{{Start: 0, End: 7}}); err != nil {
+	if err := s.Delete(1, 4, false, false, []logentry.StreamPosRange{{Start: 0, End: 7}}); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	if err := s.Sync(); err != nil {
@@ -180,7 +180,7 @@ func TestADropAndAnAppendDuringACompactionKeepTheNewStream(t *testing.T) {
 		}
 		s.mu.Unlock()
 		done = true
-		if err := s.Delete(1, 5, true, nil); err != nil {
+		if err := s.Delete(1, 5, true, false, nil); err != nil {
 			t.Fatalf("Delete: %v", err)
 		}
 		var evs [][]byte

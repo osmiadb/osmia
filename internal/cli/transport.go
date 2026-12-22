@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"net"
 	"net/http"
+	"net/url"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
@@ -27,13 +28,14 @@ func resolveTransport(opts remoteOptions, readFile func(string) ([]byte, error),
 		return "", nil, usagef("the address %q is not a host and a port", opts.addr)
 	}
 	loopback := isLoopbackHost(host)
-	useTLS := opts.tlsCA != "" || (!loopback && !opts.insecure)
+	caPath, hasCA := opts.tlsCA.Get()
+	useTLS := hasCA || (!loopback && !opts.insecure)
 	if !useTLS {
 		return "http", nil, nil
 	}
 	var roots *x509.CertPool
-	if opts.tlsCA != "" {
-		roots, err = loadCAPool(opts.tlsCA, readFile)
+	if hasCA {
+		roots, err = loadCAPool(caPath, readFile)
 		if err != nil {
 			return "", nil, err
 		}
@@ -89,6 +91,10 @@ func (t bearerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	return t.base.RoundTrip(req)
 }
 
+func noRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 // newDatabaseClient returns a gRPC client configured for opts, its idle
 // connection cleanup function, or a usageError when TLS settings are invalid.
 func newDatabaseClient(opts remoteOptions, readFile func(string) ([]byte, error)) (osmiav1connect.DatabaseServiceClient, func(), error) {
@@ -110,7 +116,11 @@ func newDatabaseClient(opts remoteOptions, readFile func(string) ([]byte, error)
 	if opts.token.Raw() != "" {
 		rt = bearerRoundTripper{base: tr, token: opts.token}
 	}
-	hc := &http.Client{Transport: rt}
-	cc := connect.NewClient(connecthttp.NewTransport(hc, scheme+"://"+opts.addr, connecthttp.WithGRPC()))
+	hc := &http.Client{
+		Transport:     rt,
+		CheckRedirect: noRedirect,
+	}
+	u := url.URL{Scheme: scheme, Host: opts.addr}
+	cc := connect.NewClient(connecthttp.NewTransport(hc, u.String(), connecthttp.WithGRPC()))
 	return osmiav1connect.NewDatabaseServiceClient(cc), tr.CloseIdleConnections, nil
 }

@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -27,6 +28,7 @@ import (
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 func testCertPair(t *testing.T) (caPEM []byte, serverCert tls.Certificate) {
@@ -113,9 +115,9 @@ func TestIsLoopbackHostAndTLSMatrix(t *testing.T) {
 		{"loopback default", remoteOptions{addr: "127.0.0.1:7600"}, "http", false, false},
 		{"LOCALHOST default", remoteOptions{addr: "LOCALHOST:7600"}, "http", false, false},
 		{"ipv6 loopback default", remoteOptions{addr: "[::1]:7600"}, "http", false, false},
-		{"loopback with ca", remoteOptions{addr: "127.0.0.1:7600", tlsCA: "ca.pem"}, "https", true, true},
+		{"loopback with ca", remoteOptions{addr: "127.0.0.1:7600", tlsCA: opt.Some("ca.pem")}, "https", true, true},
 		{"non-loopback default", remoteOptions{addr: "10.0.0.11:7600"}, "https", true, false},
-		{"non-loopback with ca", remoteOptions{addr: "db.example.com:7600", tlsCA: "ca.pem"}, "https", true, true},
+		{"non-loopback with ca", remoteOptions{addr: "db.example.com:7600", tlsCA: opt.Some("ca.pem")}, "https", true, true},
 		{"non-loopback insecure", remoteOptions{addr: "10.0.0.11:7600", insecure: true}, "http", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -136,11 +138,14 @@ func TestIsLoopbackHostAndTLSMatrix(t *testing.T) {
 			}
 		})
 	}
-	if _, _, err := resolveTransport(remoteOptions{addr: "127.0.0.1:7600", tlsCA: "bad.pem"}, readCA, []string{"h2"}); err == nil {
+	if _, _, err := resolveTransport(remoteOptions{addr: "127.0.0.1:7600", tlsCA: opt.Some("bad.pem")}, readCA, []string{"h2"}); err == nil {
 		t.Fatal("expected invalid CA error")
 	}
-	if _, _, err := resolveTransport(remoteOptions{addr: "127.0.0.1:7600", tlsCA: "missing.pem"}, readCA, []string{"h2"}); err == nil {
+	if _, _, err := resolveTransport(remoteOptions{addr: "127.0.0.1:7600", tlsCA: opt.Some("missing.pem")}, readCA, []string{"h2"}); err == nil {
 		t.Fatal("expected missing CA error")
+	}
+	if _, _, err := resolveTransport(remoteOptions{addr: "127.0.0.1:7600", tlsCA: opt.Some("")}, readCA, []string{"h2"}); err == nil {
+		t.Fatal("expected empty CA path error instead of plaintext fallback")
 	}
 }
 
@@ -266,10 +271,19 @@ func TestReadyCLIRefusesInvalidArguments(t *testing.T) {
 		{env: map[string]string{"OSMIA_FENCE_TOKEN": ""}},
 		{args: []string{"--tls-ca", "ca.pem", "--insecure"}},
 		{args: []string{"--tls-ca", "ca.pem"}, env: map[string]string{"OSMIA_INSECURE": "true"}},
+		{args: []string{"--tls-ca", ""}},
+		{env: map[string]string{"OSMIA_TLS_CA": ""}},
 		{args: []string{"--token", "bad\ntoken"}},
 		{args: []string{"--unknown"}},
 		{args: []string{"extra"}},
 		{args: []string{"--addr", ":7600"}},
+		{args: []string{"--addr", "db.example.com/x:7600"}},
+		{args: []string{"--addr", "user@host:7600"}},
+		{args: []string{"--addr", "host#frag:7600"}},
+		{args: []string{"--addr", "host?q:7600"}},
+		{args: []string{"--addr", "host name:7600"}},
+		{args: []string{"--addr", "host\n:7600"}},
+		{args: []string{"--addr", "host%2f:7600"}},
 	} {
 		var stdout, stderr bytes.Buffer
 		args := append([]string{"ready"}, tc.args...)
@@ -326,5 +340,154 @@ func TestDatabaseClientSendsBearerTokenOverTLSAndH2C(t *testing.T) {
 	}
 	if got, _ := gotAuth.Load().(string); got != "Bearer "+tok {
 		t.Fatalf("server received Authorization = %q, want Bearer token", got)
+	}
+}
+
+func TestDatabaseClientRefusesRedirects(t *testing.T) {
+	caPEM, serverCert := testCertPair(t)
+	tok, _, err := fencetoken.GenerateStaticToken(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var targetHits atomic.Int32
+	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	var targetProtocols http.Protocols
+	targetProtocols.SetHTTP2(true)
+	target.Config.Protocols = &targetProtocols
+	target.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{serverCert}, NextProtos: []string{"h2"}}
+	target.StartTLS()
+	t.Cleanup(target.Close)
+
+	var status atomic.Int32
+	redirectSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", target.URL+r.URL.Path)
+		w.WriteHeader(int(status.Load()))
+	}))
+	var redirProtocols http.Protocols
+	redirProtocols.SetHTTP2(true)
+	redirectSrv.Config.Protocols = &redirProtocols
+	redirectSrv.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{serverCert}, NextProtos: []string{"h2"}}
+	redirectSrv.StartTLS()
+	t.Cleanup(redirectSrv.Close)
+
+	for _, code := range []int{http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		status.Store(int32(code))
+		for _, sqlText := range []string{"SELECT 1", "INSERT INTO t (id) VALUES (1)"} {
+			var stdout, stderr bytes.Buffer
+			exit := Run(t.Context(), []string{"sql", "--addr", redirectSrv.Listener.Addr().String(), "--tls-ca", "ca.pem", "--token", tok, "-c", sqlText}, IO{
+				Stdin:     strings.NewReader(""),
+				Stdout:    &stdout,
+				Stderr:    &stderr,
+				LookupEnv: noEnv,
+				ReadFile:  func(string) ([]byte, error) { return caPEM, nil },
+			})
+			if exit != clidefs.ExitCode1 || stderr.Len() == 0 {
+				t.Errorf("sql %q on HTTP %d = (code=%d, err=%q), want exit 1 with stderr", sqlText, code, exit.Code(), stderr.String())
+			}
+			if strings.Contains(stderr.String(), tok) {
+				t.Errorf("sql %q on HTTP %d leaked bearer token in stderr", sqlText, code)
+			}
+		}
+	}
+	if hits := targetHits.Load(); hits != 0 {
+		t.Fatalf("redirect target received %d requests, want 0", hits)
+	}
+}
+
+func TestReadyCLIStalledBodyAndTimeout(t *testing.T) {
+	if readyTimeout != 5*time.Second {
+		t.Fatalf("readyTimeout = %v, want 5s", readyTimeout)
+	}
+
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(stalled.Close)
+
+	var stdout, stderr bytes.Buffer
+	code := runReadyWithTimeout(t.Context(), []string{"--addr", stalled.Listener.Addr().String()}, IO{
+		Stdout:    &stdout,
+		Stderr:    &stderr,
+		LookupEnv: noEnv,
+	}, 50*time.Millisecond)
+	if code != clidefs.ExitCode1 || stdout.Len() != 0 || stderr.Len() == 0 {
+		t.Fatalf("stalled 200 body = (code=%d, out=%q, err=%q), want (1, \"\", non-empty)", code.Code(), stdout.String(), stderr.String())
+	}
+
+	truncated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\nhi")
+		_ = buf.Flush()
+		_ = conn.Close()
+	}))
+	t.Cleanup(truncated.Close)
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runReadyWithTimeout(t.Context(), []string{"--addr", truncated.Listener.Addr().String()}, IO{
+		Stdout:    &stdout,
+		Stderr:    &stderr,
+		LookupEnv: noEnv,
+	}, time.Second)
+	if code != clidefs.ExitCode1 || stdout.Len() != 0 || stderr.Len() == 0 {
+		t.Fatalf("truncated 200 body = (code=%d, out=%q, err=%q), want (1, \"\", non-empty)", code.Code(), stdout.String(), stderr.String())
+	}
+}
+
+func TestSQLRejectsEmptyTLSCAPathAndBadAddr(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		env  map[string]string
+	}{
+		{args: []string{"--addr", "127.0.0.1:7600", "--tls-ca", ""}},
+		{args: []string{"--addr", "127.0.0.1:7600"}, env: map[string]string{"OSMIA_TLS_CA": ""}},
+		{args: []string{"--addr", "db.example.com/x:7600"}},
+		{args: []string{"--addr", "user@host:7600"}},
+		{args: []string{"--addr", "host#frag:7600"}},
+	} {
+		var stdout, stderr bytes.Buffer
+		args := append([]string{"sql", "-c", "SELECT 1"}, tc.args...)
+		code := Run(t.Context(), args, IO{
+			Stdin:  strings.NewReader(""),
+			Stdout: &stdout,
+			Stderr: &stderr,
+			LookupEnv: func(k string) (string, bool) {
+				v, ok := tc.env[k]
+				return v, ok
+			},
+		})
+		if code != clidefs.ExitCode3 || stdout.Len() != 0 || stderr.Len() == 0 {
+			t.Errorf("sql %v env %v = (code=%d, out=%q, err=%q), want (3, \"\", non-empty)", tc.args, tc.env, code.Code(), stdout.String(), stderr.String())
+		}
+	}
+}
+
+func TestBaseURLHandlesIPv6Zone(t *testing.T) {
+	const addr = "[fe80::1%lo]:7600"
+	if err := checkAddr(addr); err != nil {
+		t.Fatalf("checkAddr(%q) = %v, want nil", addr, err)
+	}
+	u := url.URL{Scheme: "http", Host: addr, Path: "/readyz"}
+	parsed, err := url.Parse(u.String())
+	if err != nil {
+		t.Fatalf("url.Parse(%q) = %v", u.String(), err)
+	}
+	if got := parsed.String(); got != "http://[fe80::1%25lo]:7600/readyz" {
+		t.Fatalf("parsed URL = %q, want http://[fe80::1%%25lo]:7600/readyz", got)
 	}
 }

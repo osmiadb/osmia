@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -21,18 +22,20 @@ const (
 // runReady sends GET /readyz without credentials or tags and maps HTTP 200 to
 // exit 0 with empty stdout and stderr regardless of --format.
 func runReady(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
-	opts, _, err := parseOptions(clidefs.CommandReady, args, nil, []clidefs.Option{clidefs.OptionTag}, sys.LookupEnv, sys.StdoutTerminal)
+	return runReadyWithTimeout(ctx, args, sys, readyTimeout)
+}
+
+func runReadyWithTimeout(ctx context.Context, args []string, sys IO, timeout time.Duration) clidefs.ExitCode {
+	values, _, err := parseCommandOptions(clidefs.CommandReady, args, nil, readyOptions, sys.LookupEnv)
 	if errors.Is(err, errHelp) {
 		if werr := writeReadyHelp(sys.Stdout); werr != nil {
 			return fail(sys, readyName, werr)
 		}
 		return clidefs.ExitCode0
 	}
-	if err == nil && opts.hasTenant {
-		err = usagef("%s does not take %s or %s", readyName, clidefs.OptionTenant.Name(), clidefs.OptionTenant.Env())
-	}
-	if err == nil && opts.hasFenceToken {
-		err = usagef("%s does not take %s or %s", readyName, clidefs.OptionFenceToken.Name(), clidefs.OptionFenceToken.Env())
+	var opts remoteOptions
+	if err == nil {
+		opts, err = buildRemoteOptions(values, sys.StdoutTerminal)
 	}
 	if err != nil {
 		return fail(sys, readyName, err)
@@ -52,14 +55,13 @@ func runReady(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 	}
 	defer tr.CloseIdleConnections()
 	hc := &http.Client{
-		Transport: tr,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Transport:     tr,
+		CheckRedirect: noRedirect,
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, readyTimeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, scheme+"://"+opts.addr+"/readyz", nil)
+	u := url.URL{Scheme: scheme, Host: opts.addr, Path: "/readyz"}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return fail(sys, readyName, err)
 	}
@@ -67,10 +69,13 @@ func runReady(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 	if err != nil {
 		return fail(sys, readyName, fmt.Errorf("request /readyz at %s: %w", opts.addr, err))
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxReadyBodyDrain))
+	_, rerr := io.Copy(io.Discard, io.LimitReader(res.Body, maxReadyBodyDrain))
 	cerr := res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		return fail(sys, readyName, fmt.Errorf("the server at %s returned HTTP %d from /readyz", opts.addr, res.StatusCode))
+	}
+	if rerr != nil {
+		return fail(sys, readyName, fmt.Errorf("read /readyz response from %s: %w", opts.addr, rerr))
 	}
 	if cerr != nil {
 		return fail(sys, readyName, fmt.Errorf("close /readyz response from %s: %w", opts.addr, cerr))

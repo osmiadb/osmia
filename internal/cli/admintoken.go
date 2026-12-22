@@ -15,7 +15,7 @@ const createAdminTokenName = "osmia create-admin-token"
 // runCreateAdminToken rotates the reserved admin token offline via
 // sys.CreateAdminToken and writes only the token file path to stdout.
 func runCreateAdminToken(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
-	opts, _, err := parseRemote(clidefs.CommandCreateAdminToken, args, nil, sys.LookupEnv, sys.StdoutTerminal)
+	opts, _, err := parseLocal(clidefs.CommandCreateAdminToken, args, sys.LookupEnv)
 	if errors.Is(err, errHelp) {
 		if werr := writeCreateAdminTokenHelp(sys.Stdout); werr != nil {
 			return fail(sys, createAdminTokenName, werr)

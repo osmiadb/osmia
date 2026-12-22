@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -294,19 +295,16 @@ func TestCreateAdminTokenRotatesIDPrunesUsageAndPreservesOtherTokens(t *testing.
 
 	var renamedTmpBeforeClose atomic.Bool
 	var committedTmp bool
-	var createdTmpBeforeRename bool
+	lockPath := filepath.Join(dir, WALDir, "LOCK")
 	hooked := &vfstest.HookFS{
 		Base: mem,
-		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
-			if name == tokenPath+".tmp" {
-				createdTmpBeforeRename = true
-			}
-			return base.Create(name)
-		},
 		OnRename: func(base vfs.FS, oldname, newname string) error {
 			if oldname == tokenPath+".tmp" && newname == tokenPath {
-				if !createdTmpBeforeRename {
+				lock, err := base.Lock(lockPath)
+				if err != nil {
 					renamedTmpBeforeClose.Store(true)
+				} else if cerr := lock.Close(); cerr != nil {
+					return cerr
 				}
 				committedTmp = true
 			}
@@ -452,21 +450,256 @@ func TestCreateAdminTokenRotatesIDPrunesUsageAndPreservesOtherTokens(t *testing.
 		t.Fatalf("recreated admin = (id=%d, gen=%d, ok=%t), want id>%d gen=1 ok=true", recreatedID, recreatedRec.Generation, ok, newID)
 	}
 
-	// Verify Rename failure returns an error and removes admin-token.tmp.
-	renameErr := errors.New("injected rename failure")
-	hookRename := &vfstest.HookFS{
+	const replacedMsg = "the admin token was replaced, and the old token no longer works; run osmia create-admin-token again"
+	for _, tc := range []struct {
+		name      string
+		failStage string
+		wantNoTmp bool
+	}{
+		{name: "rename fails", failStage: "rename", wantNoTmp: true},
+		{name: "open dir fails", failStage: "opendir"},
+		{name: "dir sync fails", failStage: "dirsync"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			subMem := vfs.NewMem()
+			subDir := "data"
+			subTok := filepath.Join(subDir, AdminTokenFileName)
+			initAdminNode(t, subMem, subDir, clk)
+			injected := errors.New("injected " + tc.failStage + " failure")
+			var hit atomic.Bool
+			var renamed atomic.Bool
+			hook := &vfstest.HookFS{
+				Base: subMem,
+				OnRename: func(base vfs.FS, oldname, newname string) error {
+					if oldname == subTok+".tmp" && newname == subTok {
+						if tc.failStage == "rename" {
+							hit.Store(true)
+							return injected
+						}
+						renamed.Store(true)
+					}
+					return base.Rename(oldname, newname)
+				},
+				OnOpenDir: func(base vfs.FS, name string) (vfs.Dir, error) {
+					if name == subDir && renamed.Load() {
+						if tc.failStage == "opendir" {
+							hit.Store(true)
+							return nil, injected
+						}
+						d, err := base.OpenDir(name)
+						if err != nil {
+							return nil, err
+						}
+						if tc.failStage == "dirsync" {
+							return &vfstest.HookDir{
+								Base: d,
+								OnSync: func(vfs.Dir) error {
+									hit.Store(true)
+									return injected
+								},
+							}, nil
+						}
+						return d, nil
+					}
+					return base.OpenDir(name)
+				},
+			}
+			_, err := CreateAdminToken(t.Context(), hook, subDir, clk)
+			if !errors.Is(err, injected) {
+				t.Fatalf("CreateAdminToken %s error = %v, want %v", tc.failStage, err, injected)
+			}
+			if !strings.Contains(err.Error(), replacedMsg) {
+				t.Fatalf("CreateAdminToken %s error = %q, want post-commit guidance %q", tc.failStage, err.Error(), replacedMsg)
+			}
+			if !hit.Load() {
+				t.Fatalf("fault hook %s was never triggered", tc.failStage)
+			}
+			if tc.wantNoTmp {
+				if _, serr := subMem.Stat(subTok + ".tmp"); !errors.Is(serr, fs.ErrNotExist) {
+					t.Fatalf("temp file remained after %s failure: %v", tc.failStage, serr)
+				}
+			}
+		})
+	}
+}
+
+func initAdminNode(t *testing.T, fsys vfs.FS, dir string, clk clock.Clock) {
+	t.Helper()
+	h, _, _ := testHalter()
+	ex := backgroundtest.New(t, clk)
+	n, err := Open(Options{FS: fsys, Dir: dir, Clock: clk, Stop: h.Stop, Executor: ex, AuthEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Lead(t.Context()); err != nil {
+		_ = n.Close(t.Context(), false)
+		t.Fatal(err)
+	}
+	if err := n.BootstrapAdmin(t.Context(), opt.None[fencetoken.StaticDigest]()); err != nil {
+		_ = n.Close(t.Context(), false)
+		t.Fatal(err)
+	}
+	if err := n.Close(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCreateAdminTokenUsesSteppedExecutor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mem := vfs.NewMem()
+		dir := "data"
+		clk := clock.NewVirtual(clock.Real{})
+		h, _, _ := testHalter()
+		ex := backgroundtest.New(t, clk)
+		n, err := Open(Options{FS: mem, Dir: dir, Clock: clk, Stop: h.Stop, Executor: ex, AuthEnabled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lead, err := n.Lead(t.Context())
+		if err != nil {
+			_ = n.Close(t.Context(), false)
+			t.Fatal(err)
+		}
+		if err := n.BootstrapAdmin(t.Context(), opt.None[fencetoken.StaticDigest]()); err != nil {
+			_ = n.Close(t.Context(), false)
+			t.Fatal(err)
+		}
+		if err := runSQL(t, lead, "CREATE STREAM ev (kind STRING) WITH (max_age = '10 seconds')"); err != nil {
+			_ = n.Close(t.Context(), false)
+			t.Fatal(err)
+		}
+		execSQLTenant(t, lead, "", "EMIT INTO ev (kind) VALUES ('expiring')")
+		streamID := findStreamIDByName(t, n, "ev")
+		if err := n.Close(t.Context(), true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := clk.Advance(11 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+
+		tmpPath := filepath.Join(dir, AdminTokenFileName+".tmp")
+		var waited atomic.Bool
+		hooked := &vfstest.HookFS{
+			Base: mem,
+			OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+				f, err := base.Create(name)
+				if err != nil || name != tmpPath {
+					return f, err
+				}
+				return &vfstest.HookFile{
+					Base: f,
+					OnSync: func(bf vfs.File) error {
+						if err := bf.Sync(); err != nil {
+							return err
+						}
+						waited.Store(true)
+						synctest.Wait()
+						return nil
+					},
+				}, nil
+			},
+		}
+		if _, err := CreateAdminToken(t.Context(), hooked, dir, clk); err != nil {
+			t.Fatalf("CreateAdminToken: %v", err)
+		}
+		if !waited.Load() {
+			t.Fatal("temp sync hook never ran")
+		}
+
+		h2, _, _ := testHalter()
+		ex2 := backgroundtest.New(t, clk)
+		n2, err := Open(Options{FS: mem, Dir: dir, Clock: clk, Stop: h2.Stop, Executor: ex2, AuthEnabled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := n2.Close(t.Context(), false); err != nil {
+				t.Errorf("close node: %v", err)
+			}
+		}()
+		got := readStream(t, n2.global, streamID)
+		if got.stats.VisibleCount != 1 {
+			t.Fatalf("due expired event VisibleCount = %d after CreateAdminToken, want 1 (background work ran)", got.stats.VisibleCount)
+		}
+	})
+}
+
+func findStreamIDByName(t *testing.T, n *Node, name string) catalog.ObjectID {
+	t.Helper()
+	mv, err := n.meta.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := mv.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	raw, ok, err := mv.Get(catalog.NameKey(catalog.PublicID, name))
+	if err != nil || !ok {
+		t.Fatalf("lookup stream %q: (%t, %v)", name, ok, err)
+	}
+	target, err := catalog.DecodeNameTarget(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return target.ID
+}
+
+func TestCreateAdminTokenCloseErrorWrapsAndSkipsRename(t *testing.T) {
+	mem := vfs.NewMem()
+	dir := "data"
+	clk := clock.NewVirtual(clock.Real{})
+	initAdminNode(t, mem, dir, clk)
+	tokenPath := filepath.Join(dir, AdminTokenFileName)
+	origRaw, err := vfs.ReadFile(mem, tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const replacedMsg = "the admin token was replaced, and the old token no longer works; run osmia create-admin-token again"
+	injected := errors.New("injected token-usage close write failure")
+	tokenUseTmp := filepath.Join(dir, tokenuse.FileName+".tmp")
+	var hit atomic.Bool
+	var renamed atomic.Bool
+	hooked := &vfstest.HookFS{
 		Base: mem,
+		OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+			if name == tokenUseTmp {
+				hit.Store(true)
+				return nil, injected
+			}
+			return base.Create(name)
+		},
 		OnRename: func(base vfs.FS, oldname, newname string) error {
 			if oldname == tokenPath+".tmp" && newname == tokenPath {
-				return renameErr
+				renamed.Store(true)
 			}
 			return base.Rename(oldname, newname)
 		},
 	}
-	if _, err := CreateAdminToken(t.Context(), hookRename, dir, clk); !errors.Is(err, renameErr) {
-		t.Fatalf("CreateAdminToken rename failure = %v, want %v", err, renameErr)
+
+	_, err = CreateAdminToken(t.Context(), hooked, dir, clk)
+	if !errors.Is(err, injected) {
+		t.Fatalf("CreateAdminToken error = %v, want %v", err, injected)
+	}
+	if !strings.Contains(err.Error(), replacedMsg) {
+		t.Fatalf("CreateAdminToken error = %q, want post-commit guidance %q", err.Error(), replacedMsg)
+	}
+	if !hit.Load() {
+		t.Fatal("close write failure hook was never triggered")
+	}
+	if renamed.Load() {
+		t.Fatal("admin-token.tmp was renamed despite closeAll(true) error")
 	}
 	if _, serr := mem.Stat(tokenPath + ".tmp"); !errors.Is(serr, fs.ErrNotExist) {
-		t.Fatalf("temp file remained after rename failure: %v", serr)
+		t.Fatalf("temp file remained after close error: %v", serr)
+	}
+	afterRaw, err := vfs.ReadFile(mem, tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(afterRaw, origRaw) {
+		t.Fatal("admin-token changed despite closeAll(true) error")
 	}
 }

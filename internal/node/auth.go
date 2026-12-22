@@ -161,7 +161,10 @@ const (
 // prunes the retired token_id from token usage, closes the node and executor
 // with a checkpoint, and then atomically renames admin-token.tmp to
 // admin-token and syncs dir. On any error before the final rename, it removes
-// admin-token.tmp.
+// admin-token.tmp. Once the catalog replacement commits, any error during
+// observer notification, closing, renaming, or syncing dir wraps the cause to
+// state that the admin token was replaced, the old token no longer works, and
+// osmia create-admin-token must be run again.
 func CreateAdminToken(ctx context.Context, fsys vfs.FS, dir string, clk clock.Clock) (string, error) {
 	if fsys == nil {
 		return "", errors.New("create admin token: filesystem is nil")
@@ -224,15 +227,19 @@ func CreateAdminToken(ctx context.Context, fsys vfs.FS, dir string, clk clock.Cl
 		return "", removeTemp(errors.Join(err, closeAll(false)))
 	}
 	if err := n.notifyMetaCatalog(n.meta); err != nil {
-		return "", removeTemp(errors.Join(err, closeAll(false)))
+		return "", removeTemp(wrapAdminTokenReplaced(errors.Join(err, closeAll(false))))
 	}
 	if err := closeAll(true); err != nil {
-		return "", removeTemp(err)
+		return "", removeTemp(wrapAdminTokenReplaced(err))
 	}
 	if err := atomicfile.CommitTemp(fsys, dir, tokenPath); err != nil {
-		return "", err
+		return "", wrapAdminTokenReplaced(err)
 	}
 	return tokenPath, nil
+}
+
+func wrapAdminTokenReplaced(err error) error {
+	return fmt.Errorf("the admin token was replaced, and the old token no longer works; run osmia create-admin-token again: %w", err)
 }
 
 func checkExistingDir(fsys vfs.FS, path, label string) error {

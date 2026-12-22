@@ -8,10 +8,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -25,11 +27,8 @@ func usagef(format string, args ...any) error {
 	return &usageError{msg: fmt.Sprintf(format, args...)}
 }
 
-// builtOptions are the common options that the commands take. A command
-// refuses to start when one of the other common options is given, with a
-// flag or with its environment variable, unless parseOptions explicitly allows
-// it for that command.
-var builtOptions = []clidefs.Option{
+// remoteBuiltOptions are the common options accepted by remote RPC commands.
+var remoteBuiltOptions = []clidefs.Option{
 	clidefs.OptionAddr,
 	clidefs.OptionToken,
 	clidefs.OptionTenant,
@@ -37,6 +36,21 @@ var builtOptions = []clidefs.Option{
 	clidefs.OptionTlsCa,
 	clidefs.OptionInsecure,
 	clidefs.OptionFormat,
+}
+
+// readyOptions are the common options accepted by osmia ready. It accepts
+// --token and --tag without sending them and rejects --tenant and --fence-token.
+var readyOptions = []clidefs.Option{
+	clidefs.OptionAddr,
+	clidefs.OptionToken,
+	clidefs.OptionTag,
+	clidefs.OptionTlsCa,
+	clidefs.OptionInsecure,
+	clidefs.OptionFormat,
+}
+
+// localBuiltOptions are the common options accepted by local commands.
+var localBuiltOptions = []clidefs.Option{
 	clidefs.OptionDataDir,
 }
 
@@ -46,22 +60,24 @@ const (
 	formatJSON  = "json"
 )
 
-// remoteOptions are the values of the common options of a command.
+// remoteOptions are the values of the common options of a remote command.
 type remoteOptions struct {
 	addr  string
 	token fencetoken.BearerSecret
 	// tenant is the tenant of --tenant, with the full name of its type, or
 	// nil without --tenant.
-	tenant    *osmiav1.TenantKey
-	hasTenant bool
+	tenant *osmiav1.TenantKey
 	// fenceToken is the fence token of --fence-token, in its canonical
 	// form, or "" without one.
-	fenceToken    string
-	hasFenceToken bool
-	tlsCA         string
-	insecure      bool
-	format        string
-	dataDir       string
+	fenceToken string
+	tlsCA      opt.Val[string]
+	insecure   bool
+	format     string
+}
+
+// localOptions are the values of the common options of a local command.
+type localOptions struct {
+	dataDir string
 }
 
 // commandFlag is a flag that one command takes, besides the common options.
@@ -81,19 +97,38 @@ type commandFlag struct {
 // wins over an error in the other arguments.
 var errHelp = errors.New("help")
 
-// parseRemote reads the arguments of a command: its own flags, the common
-// options of the command, from the flags and then from the environment, and
-// the arguments that are not flags. A command of the binary has no common
-// option, so it reads no environment variable for one. The command takes
-// exactly the arguments that are not flags that its definition names, in
-// their order. stdoutTerminal decides the default of --format.
+// parseRemote reads the arguments of a remote RPC command: its own flags, the
+// options in remoteBuiltOptions from the flags and then from the environment,
+// and the positional arguments defined for cmd. stdoutTerminal decides the
+// default of --format.
 func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEnv func(string) (string, bool), stdoutTerminal bool) (remoteOptions, []string, error) {
-	return parseOptions(cmd, args, own, nil, lookupEnv, stdoutTerminal)
+	values, positional, err := parseCommandOptions(cmd, args, own, remoteBuiltOptions, lookupEnv)
+	if err != nil {
+		return remoteOptions{}, nil, err
+	}
+	opts, err := buildRemoteOptions(values, stdoutTerminal)
+	if err != nil {
+		return remoteOptions{}, nil, err
+	}
+	return opts, positional, nil
 }
 
-// parseOptions is parseRemote with extraAllowed listing additional common
-// options accepted by cmd beyond builtOptions (for example --tag on ready).
-func parseOptions(cmd clidefs.Command, args []string, own []commandFlag, extraAllowed []clidefs.Option, lookupEnv func(string) (string, bool), stdoutTerminal bool) (remoteOptions, []string, error) {
+// parseLocal reads the arguments of a local command: the options in
+// localBuiltOptions from the flags and then from the environment, and the
+// positional arguments defined for cmd.
+func parseLocal(cmd clidefs.Command, args []string, lookupEnv func(string) (string, bool)) (localOptions, []string, error) {
+	values, positional, err := parseCommandOptions(cmd, args, nil, localBuiltOptions, lookupEnv)
+	if err != nil {
+		return localOptions{}, nil, err
+	}
+	return localOptions{dataDir: valueOr(values, clidefs.OptionDataDir)}, positional, nil
+}
+
+// parseCommandOptions reads cmd's own flags, the common options listed in
+// accepted (from flags and then from lookupEnv), and cmd's positional
+// arguments. Any common option in cmd.Options() that is absent from accepted
+// fails with a usageError.
+func parseCommandOptions(cmd clidefs.Command, args []string, own []commandFlag, accepted []clidefs.Option, lookupEnv func(string) (string, bool)) (map[string]string, []string, error) {
 	options := cmd.Options()
 	if asksHelp(func(name string) bool {
 		if f := findFlag(own, name); f != nil {
@@ -101,7 +136,7 @@ func parseOptions(cmd clidefs.Command, args []string, own []commandFlag, extraAl
 		}
 		return optionTakesValue(options)(name)
 	}, args) {
-		return remoteOptions{}, nil, errHelp
+		return nil, nil, errHelp
 	}
 	given := map[string]string{}
 	var positional []string
@@ -114,18 +149,18 @@ func parseOptions(cmd clidefs.Command, args []string, own []commandFlag, extraAl
 		name, value, hasValue := strings.Cut(arg, "=")
 		if f := findFlag(own, name); f != nil {
 			if f.list == nil && *f.set {
-				return remoteOptions{}, nil, usagef("the flag %s is given more than once", f.name)
+				return nil, nil, usagef("the flag %s is given more than once", f.name)
 			}
 			switch {
 			case f.boolean && !hasValue:
 				value = "true"
 			case f.boolean:
 				if err := checkBool(f.name, value); err != nil {
-					return remoteOptions{}, nil, usagef("the flag %s: %v", f.name, err)
+					return nil, nil, usagef("the flag %s: %v", f.name, err)
 				}
 			case !hasValue:
 				if i+1 >= len(args) {
-					return remoteOptions{}, nil, usagef("the flag %s needs a value", f.name)
+					return nil, nil, usagef("the flag %s needs a value", f.name)
 				}
 				i++
 				value = args[i]
@@ -139,17 +174,17 @@ func parseOptions(cmd clidefs.Command, args []string, own []commandFlag, extraAl
 		}
 		o, ok := findOption(options, name)
 		if !ok {
-			return remoteOptions{}, nil, usagef("osmia %s has no flag %s", cmd.Name(), name)
+			return nil, nil, usagef("osmia %s has no flag %s", cmd.Name(), name)
 		}
 		if _, dup := given[o.Name()]; dup {
-			return remoteOptions{}, nil, usagef("the flag %s is given more than once", o.Name())
+			return nil, nil, usagef("the flag %s is given more than once", o.Name())
 		}
 		switch {
 		case o.Kind() == clidefs.OptionKindBool && !hasValue:
 			value = "true"
 		case !hasValue:
 			if i+1 >= len(args) {
-				return remoteOptions{}, nil, usagef("the flag %s needs a value", o.Name())
+				return nil, nil, usagef("the flag %s needs a value", o.Name())
 			}
 			i++
 			value = args[i]
@@ -167,48 +202,50 @@ func parseOptions(cmd clidefs.Command, args []string, own []commandFlag, extraAl
 		if !ok {
 			continue
 		}
-		if !isBuilt(o) && !slices.Contains(extraAllowed, o) {
+		if !slices.Contains(accepted, o) {
 			if _, flag := given[o.Name()]; flag {
-				return remoteOptions{}, nil, usagef("the flag %s is not implemented", o.Name())
+				return nil, nil, usagef("osmia %s does not accept the flag %s", cmd.Name(), o.Name())
 			}
-			return remoteOptions{}, nil, usagef("%s sets %s, which is not implemented", source, o.Name())
+			return nil, nil, usagef("osmia %s does not accept %s from %s", cmd.Name(), o.Name(), source)
 		}
 		if err := checkValue(o, v); err != nil {
-			return remoteOptions{}, nil, usagef("%s: %v", source, err)
+			return nil, nil, usagef("%s: %v", source, err)
 		}
 		values[o.Name()] = v
 	}
 	if want := cmd.Arguments(); len(positional) != len(want) {
 		if len(want) == 0 {
-			return remoteOptions{}, nil, usagef("osmia %s takes no argument that is not a flag, but got %q", cmd.Name(), positional[0])
+			return nil, nil, usagef("osmia %s takes no argument that is not a flag, but got %q", cmd.Name(), positional[0])
 		}
 		if len(positional) < len(want) {
-			return remoteOptions{}, nil, usagef("osmia %s needs the argument %s", cmd.Name(), want[len(positional)])
+			return nil, nil, usagef("osmia %s needs the argument %s", cmd.Name(), want[len(positional)])
 		}
-		return remoteOptions{}, nil, usagef("osmia %s takes %d arguments that are not flags, but got %d", cmd.Name(), len(want), len(positional))
+		return nil, nil, usagef("osmia %s takes %d arguments that are not flags, but got %d", cmd.Name(), len(want), len(positional))
 	}
-	_, hasTenant := values[clidefs.OptionTenant.Name()]
-	_, hasFenceToken := values[clidefs.OptionFenceToken.Name()]
+	return values, positional, nil
+}
+
+func buildRemoteOptions(values map[string]string, stdoutTerminal bool) (remoteOptions, error) {
 	insecure := values[clidefs.OptionInsecure.Name()] == "true"
-	tlsCA := values[clidefs.OptionTlsCa.Name()]
-	if tlsCA != "" && insecure {
-		return remoteOptions{}, nil, usagef("%s and %s cannot be used together", clidefs.OptionTlsCa.Name(), clidefs.OptionInsecure.Name())
+	tlsCA := opt.None[string]()
+	if v, ok := values[clidefs.OptionTlsCa.Name()]; ok {
+		tlsCA = opt.Some(v)
+	}
+	if tlsCA.IsSome() && insecure {
+		return remoteOptions{}, usagef("%s and %s cannot be used together", clidefs.OptionTlsCa.Name(), clidefs.OptionInsecure.Name())
 	}
 	opts := remoteOptions{
-		addr:          valueOr(values, clidefs.OptionAddr),
-		token:         fencetoken.NewBearerSecret(values[clidefs.OptionToken.Name()]),
-		hasTenant:     hasTenant,
-		fenceToken:    values[clidefs.OptionFenceToken.Name()],
-		hasFenceToken: hasFenceToken,
-		tlsCA:         tlsCA,
-		insecure:      insecure,
-		format:        values[clidefs.OptionFormat.Name()],
-		dataDir:       valueOr(values, clidefs.OptionDataDir),
+		addr:       valueOr(values, clidefs.OptionAddr),
+		token:      fencetoken.NewBearerSecret(values[clidefs.OptionToken.Name()]),
+		fenceToken: values[clidefs.OptionFenceToken.Name()],
+		tlsCA:      tlsCA,
+		insecure:   insecure,
+		format:     values[clidefs.OptionFormat.Name()],
 	}
 	if v, ok := values[clidefs.OptionTenant.Name()]; ok {
 		tn, err := parseTenant(v)
 		if err != nil {
-			return remoteOptions{}, nil, err
+			return remoteOptions{}, err
 		}
 		opts.tenant = tn
 	}
@@ -218,7 +255,7 @@ func parseOptions(cmd clidefs.Command, args []string, own []commandFlag, extraAl
 			opts.format = formatTable
 		}
 	}
-	return opts, positional, nil
+	return opts, nil
 }
 
 // findFlag returns the flag of own with the name, or nil.
@@ -239,15 +276,6 @@ func findOption(options []clidefs.Option, name string) (clidefs.Option, bool) {
 		}
 	}
 	return clidefs.Option{}, false
-}
-
-func isBuilt(o clidefs.Option) bool {
-	for _, b := range builtOptions {
-		if b == o {
-			return true
-		}
-	}
-	return false
 }
 
 // valueOr returns the value of the option o, or its default value.
@@ -273,6 +301,10 @@ func checkValue(o clidefs.Option, v string) error {
 	case o == clidefs.OptionFormat:
 		if v != formatTable && v != formatJSON {
 			return fmt.Errorf("the format %q is not %q or %q", v, formatTable, formatJSON)
+		}
+	case o == clidefs.OptionTlsCa:
+		if v == "" {
+			return errors.New("the CA certificate path must not be empty")
 		}
 	case o == clidefs.OptionDataDir:
 		if v == "" {
@@ -303,8 +335,8 @@ func checkBool(name, v string) error {
 	return nil
 }
 
-// checkAddr checks that v is a host:port pair with a non-empty host and a port
-// in 1..65535.
+// checkAddr checks that v is a host:port pair with a non-empty host free of
+// URL delimiters, whitespace, and control characters, and a port in 1..65535.
 func checkAddr(v string) error {
 	host, port, err := net.SplitHostPort(v)
 	if err != nil {
@@ -313,10 +345,27 @@ func checkAddr(v string) error {
 	if host == "" {
 		return fmt.Errorf("the address %q has no host", v)
 	}
+	if strings.ContainsAny(host, "/@#?\\") || hasSpaceOrControl(host) {
+		return fmt.Errorf("the host of the address %q contains an invalid character", v)
+	}
+	if strings.ContainsRune(host, '%') {
+		if ip, err := netip.ParseAddr(host); err != nil || !ip.Is6() || ip.Zone() == "" {
+			return fmt.Errorf("the host of the address %q contains an invalid percent sequence", v)
+		}
+	}
 	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
 		return fmt.Errorf("the port of the address %q is not from 1 to 65535", v)
 	}
 	return nil
+}
+
+func hasSpaceOrControl(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // isLoopbackHost reports whether host is ASCII localhost (case-insensitive) or

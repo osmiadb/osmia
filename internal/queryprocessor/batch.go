@@ -194,10 +194,12 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	}
 	var fenceCaller func() (keyspace.FenceCaller, error)
 	if _, hasTenant := tn.Get(); hasTenant {
-		if dc, ok := dataCap.Get(); ok {
-			fenceCaller = func() (keyspace.FenceCaller, error) {
-				return interactive.FenceCallerOf(dc)
+		fenceCaller = func() (keyspace.FenceCaller, error) {
+			dc, ok := dataCap.Get()
+			if !ok {
+				return keyspace.FenceCaller{}, dberr.Internal(errors.New("tenant fence requires a data transaction capability"))
 			}
+			return interactive.FenceCallerOf(dc)
 		}
 	}
 	var target Shard

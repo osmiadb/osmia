@@ -32,7 +32,7 @@ type fenceState struct {
 // digest token of the fence_token of its request, or the zero Digest when
 // the request has none. resolveCaller is called only when FENCE TENANT runs
 // to obtain the validated caller identity recorded on the fence; a nil
-// resolveCaller records the zero FenceCaller.
+// resolveCaller fails FENCE TENANT with INTERNAL.
 func (t *Tx) RequireFence(token fencetoken.Digest, resolveCaller func() (keyspace.FenceCaller, error)) {
 	t.fence.precondition = opt.Some(commitrequest.FencePrecondition{Token: token})
 	t.fence.resolveCaller = resolveCaller
@@ -62,12 +62,12 @@ func (t *Tx) FenceTenant(step commitrequest.FenceStep, replace [16]byte) error {
 	if !pre.Token.Has() {
 		return dberr.New(reasons.InvalidRequest, "FENCE TENANT runs in a request without a fence_token; make a fence token with osmia auth keygen --fence, and send it in the field fence_token of the request")
 	}
-	var caller keyspace.FenceCaller
-	if t.fence.resolveCaller != nil {
-		var err error
-		if caller, err = t.fence.resolveCaller(); err != nil {
-			return err
-		}
+	if t.fence.resolveCaller == nil {
+		return dberr.Internal(errors.New("fence caller resolver is required"))
+	}
+	caller, err := t.fence.resolveCaller()
+	if err != nil {
+		return err
 	}
 	t.fence.transition.Fence, t.fence.transition.Replace, t.fence.transition.Caller = step, replace, caller
 	return nil

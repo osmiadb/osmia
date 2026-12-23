@@ -272,8 +272,10 @@ type lineIndex struct {
 	size   int
 }
 
+var newlineByte = []byte{'\n'}
+
 func newLineIndex(data []byte) lineIndex {
-	starts := []int{0}
+	starts := make([]int, 1, bytes.Count(data, newlineByte)+1)
 	rem := data
 	off := 0
 	for {
@@ -535,8 +537,9 @@ func (mp *manifestParser) headerSpan(expr *unstable.Node) Span {
 }
 
 func (mp *manifestParser) startArrayTable(expr *unstable.Node, span Span) {
-	key, single, ok := mp.singleKey(expr, EntryFile, opt.None[types.ValidName](), dberr.Const("array-of-tables header key"))
-	if !ok {
+	key, single, badEsc := mp.singleKey(expr)
+	if off, bad := badEsc.Get(); bad {
+		mp.addFileDiag(mp.lines.at(off), reasons.InvalidValue, dberr.Const("array-of-tables header key uses an escape sequence not permitted in TOML v1.0.0"))
 		mp.section = sectionInvalid
 		return
 	}
@@ -545,7 +548,7 @@ func (mp *manifestParser) startArrayTable(expr *unstable.Node, span Span) {
 		mp.addFileDiag(span, reasons.InvalidValue, dberr.Const("dotted array-of-tables headers are not allowed; use [[token]] or [[token_issuer]]"))
 		return
 	}
-	switch key {
+	switch string(key) {
 	case "token":
 		mp.section = sectionToken
 		mp.curToken = tokenBuilder{
@@ -574,15 +577,15 @@ func (mp *manifestParser) finishSection() {
 	case sectionToken:
 		b := &mp.curToken
 		for _, req := range []struct {
-			bit  uint8
-			name dberr.ConstMsg
+			bit uint8
+			msg dberr.ConstMsg
 		}{
-			{tokKeyName, "name"},
-			{tokKeyRole, "role"},
-			{tokKeySHA256, "sha256"},
+			{tokKeyName, "token entry is missing required key name"},
+			{tokKeyRole, "token entry is missing required key role"},
+			{tokKeySHA256, "token entry is missing required key sha256"},
 		} {
 			if b.seen&req.bit == 0 {
-				mp.addEntryDiag(b.entry.Span, EntryToken, b.validName, reasons.InvalidValue, dberr.Sprintf("token entry is missing required key %s", dberr.Const(req.name)))
+				mp.addEntryDiag(b.entry.Span, EntryToken, b.validName, reasons.InvalidValue, dberr.Const(req.msg))
 			}
 		}
 		if len(mp.diags) == 0 {
@@ -592,17 +595,17 @@ func (mp *manifestParser) finishSection() {
 	case sectionIssuer:
 		b := &mp.curIssuer
 		for _, req := range []struct {
-			bit  uint16
-			name dberr.ConstMsg
+			bit uint16
+			msg dberr.ConstMsg
 		}{
-			{issKeyName, "name"},
-			{issKeyIssuer, "issuer"},
-			{issKeyJWKSURL, "jwks_url"},
-			{issKeyAudience, "audience"},
-			{issKeyRoles, "roles"},
+			{issKeyName, "token_issuer entry is missing required key name"},
+			{issKeyIssuer, "token_issuer entry is missing required key issuer"},
+			{issKeyJWKSURL, "token_issuer entry is missing required key jwks_url"},
+			{issKeyAudience, "token_issuer entry is missing required key audience"},
+			{issKeyRoles, "token_issuer entry is missing required key roles"},
 		} {
 			if b.seen&req.bit == 0 {
-				mp.addEntryDiag(b.entry.Span, EntryTokenIssuer, b.validName, reasons.InvalidValue, dberr.Sprintf("token_issuer entry is missing required key %s", dberr.Const(req.name)))
+				mp.addEntryDiag(b.entry.Span, EntryTokenIssuer, b.validName, reasons.InvalidValue, dberr.Const(req.msg))
 			}
 		}
 		if !b.overflow && len(mp.diags) == 0 {
@@ -615,8 +618,9 @@ func (mp *manifestParser) finishSection() {
 func (mp *manifestParser) handleKeyValue(expr *unstable.Node) {
 	span := mp.spanOf(expr.Raw)
 	kind, name := mp.sectionDiagTarget()
-	key, single, ok := mp.singleKey(expr, kind, name, dberr.Const("key name"))
-	if !ok {
+	key, single, badEsc := mp.singleKey(expr)
+	if off, bad := badEsc.Get(); bad {
+		mp.addEntryDiag(mp.lines.at(off), kind, name, reasons.InvalidValue, dberr.Const("key name uses an escape sequence not permitted in TOML v1.0.0"))
 		return
 	}
 	val := expr.Value()
@@ -635,12 +639,12 @@ func (mp *manifestParser) handleKeyValue(expr *unstable.Node) {
 	}
 }
 
-func (mp *manifestParser) handleTopKey(span Span, key string, single bool, val *unstable.Node) {
+func (mp *manifestParser) handleTopKey(span Span, key []byte, single bool, val *unstable.Node) {
 	if !single {
 		mp.addFileDiag(span, reasons.InvalidValue, dberr.Const("dotted keys are not allowed at top level"))
 		return
 	}
-	switch key {
+	switch string(key) {
 	case "version":
 		if mp.topSeen&topKeyVersion != 0 {
 			mp.addFileDiag(span, reasons.InvalidValue, dberr.Const("duplicate top-level key"))
@@ -677,20 +681,20 @@ func (mp *manifestParser) handleTopKey(span Span, key string, single bool, val *
 	}
 }
 
-func (mp *manifestParser) handleTokenKey(span Span, key string, single bool, val *unstable.Node) {
+func (mp *manifestParser) handleTokenKey(span Span, key []byte, single bool, val *unstable.Node) {
 	b := &mp.curToken
 	if !single {
 		mp.addEntryDiag(span, EntryToken, b.validName, reasons.InvalidValue, dberr.Const("dotted keys are not allowed in [[token]]"))
 		return
 	}
-	switch key {
+	switch string(key) {
 	case "name":
 		if b.seen&tokKeyName != 0 {
 			mp.addEntryDiag(span, EntryToken, b.validName, reasons.InvalidValue, dberr.Const("duplicate key in [[token]]"))
 			return
 		}
 		b.seen |= tokKeyName
-		sf, ok := mp.parseStringField(val, span, EntryToken, b.validName, dberr.Const("name"))
+		sf, ok := mp.parseStringField(val, span, EntryToken, b.validName, keyMsgsName)
 		if !ok {
 			return
 		}
@@ -704,7 +708,7 @@ func (mp *manifestParser) handleTokenKey(span Span, key string, single bool, val
 			return
 		}
 		b.seen |= tokKeyRole
-		if sf, ok := mp.parseStringField(val, span, EntryToken, b.validName, dberr.Const("role")); ok {
+		if sf, ok := mp.parseStringField(val, span, EntryToken, b.validName, keyMsgsRole); ok {
 			b.entry.Role = sf
 		}
 	case "sha256":
@@ -713,7 +717,7 @@ func (mp *manifestParser) handleTokenKey(span Span, key string, single bool, val
 			return
 		}
 		b.seen |= tokKeySHA256
-		if vf, ok := mp.parseValueOrEnvField(val, span, EntryToken, b.validName, dberr.Const("sha256")); ok {
+		if vf, ok := mp.parseValueOrEnvField(val, span, EntryToken, b.validName, "sha256"); ok {
 			b.entry.SHA256 = vf
 		}
 	case "expires_at":
@@ -722,7 +726,7 @@ func (mp *manifestParser) handleTokenKey(span Span, key string, single bool, val
 			return
 		}
 		b.seen |= tokKeyExpiresAt
-		if vf, ok := mp.parseValueOrEnvField(val, span, EntryToken, b.validName, dberr.Const("expires_at")); ok {
+		if vf, ok := mp.parseValueOrEnvField(val, span, EntryToken, b.validName, "expires_at"); ok {
 			b.entry.ExpiresAt = opt.Some(vf)
 		}
 	default:
@@ -730,20 +734,20 @@ func (mp *manifestParser) handleTokenKey(span Span, key string, single bool, val
 	}
 }
 
-func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, val *unstable.Node) {
+func (mp *manifestParser) handleIssuerKey(span Span, key []byte, single bool, val *unstable.Node) {
 	b := &mp.curIssuer
 	if !single {
 		mp.addEntryDiag(span, EntryTokenIssuer, b.validName, reasons.InvalidValue, dberr.Const("dotted keys are not allowed in [[token_issuer]]"))
 		return
 	}
-	switch key {
+	switch string(key) {
 	case "name":
 		if b.seen&issKeyName != 0 {
 			mp.addEntryDiag(span, EntryTokenIssuer, b.validName, reasons.InvalidValue, dberr.Const("duplicate key in [[token_issuer]]"))
 			return
 		}
 		b.seen |= issKeyName
-		sf, ok := mp.parseStringField(val, span, EntryTokenIssuer, b.validName, dberr.Const("name"))
+		sf, ok := mp.parseStringField(val, span, EntryTokenIssuer, b.validName, keyMsgsName)
 		if !ok {
 			return
 		}
@@ -757,7 +761,7 @@ func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, va
 			return
 		}
 		b.seen |= issKeyIssuer
-		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, dberr.Const("issuer")); ok {
+		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, "issuer"); ok {
 			b.entry.Issuer = vf
 		}
 	case "jwks_url":
@@ -766,7 +770,7 @@ func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, va
 			return
 		}
 		b.seen |= issKeyJWKSURL
-		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, dberr.Const("jwks_url")); ok {
+		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, "jwks_url"); ok {
 			b.entry.JWKSURL = vf
 		}
 	case "audience":
@@ -775,7 +779,7 @@ func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, va
 			return
 		}
 		b.seen |= issKeyAudience
-		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, dberr.Const("audience")); ok {
+		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, "audience"); ok {
 			b.entry.Audience = vf
 		}
 	case "subject":
@@ -784,7 +788,7 @@ func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, va
 			return
 		}
 		b.seen |= issKeySubject
-		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, dberr.Const("subject")); ok {
+		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, "subject"); ok {
 			b.entry.Subject = opt.Some(vf)
 		}
 	case "roles":
@@ -793,7 +797,7 @@ func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, va
 			return
 		}
 		b.seen |= issKeyRoles
-		if sf, ok := mp.parseStringSliceField(val, span, EntryTokenIssuer, b.validName, dberr.Const("roles")); ok {
+		if sf, ok := mp.parseRolesField(val, span, EntryTokenIssuer, b.validName); ok {
 			b.entry.Roles = sf
 		}
 	case "role_claim":
@@ -802,7 +806,7 @@ func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, va
 			return
 		}
 		b.seen |= issKeyRoleClaim
-		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, dberr.Const("role_claim")); ok {
+		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, "role_claim"); ok {
 			b.entry.RoleClaim = opt.Some(vf)
 		}
 	case "tenant_type":
@@ -811,7 +815,7 @@ func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, va
 			return
 		}
 		b.seen |= issKeyTenantType
-		if sf, ok := mp.parseStringField(val, span, EntryTokenIssuer, b.validName, dberr.Const("tenant_type")); ok {
+		if sf, ok := mp.parseStringField(val, span, EntryTokenIssuer, b.validName, keyMsgsTenantType); ok {
 			b.entry.TenantType = opt.Some(sf)
 		}
 	case "tenant_claim":
@@ -820,7 +824,7 @@ func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, va
 			return
 		}
 		b.seen |= issKeyTenantClaim
-		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, dberr.Const("tenant_claim")); ok {
+		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, "tenant_claim"); ok {
 			b.entry.TenantClaim = opt.Some(vf)
 		}
 	default:
@@ -840,22 +844,47 @@ func (mp *manifestParser) parseStrictInt(val *unstable.Node) (int64, bool) {
 	return v, true
 }
 
-func (mp *manifestParser) parseStringField(val *unstable.Node, fallback Span, kind EntryKind, name opt.Val[types.ValidName], key dberr.Msg) (StringField, bool) {
+type stringKeyMsgs struct {
+	notString dberr.ConstMsg
+	badEscape dberr.ConstMsg
+}
+
+var (
+	keyMsgsName = stringKeyMsgs{
+		notString: "key name must be a literal TOML string",
+		badEscape: "key name uses an escape sequence not permitted in TOML v1.0.0",
+	}
+	keyMsgsRole = stringKeyMsgs{
+		notString: "key role must be a literal TOML string",
+		badEscape: "key role uses an escape sequence not permitted in TOML v1.0.0",
+	}
+	keyMsgsTenantType = stringKeyMsgs{
+		notString: "key tenant_type must be a literal TOML string",
+		badEscape: "key tenant_type uses an escape sequence not permitted in TOML v1.0.0",
+	}
+	keyMsgsRoles = stringKeyMsgs{
+		notString: "key roles must be a literal TOML string",
+		badEscape: "key roles uses an escape sequence not permitted in TOML v1.0.0",
+	}
+)
+
+func (mp *manifestParser) parseStringField(val *unstable.Node, fallback Span, kind EntryKind, name opt.Val[types.ValidName], msgs stringKeyMsgs) (StringField, bool) {
 	span := mp.nodeSpan(val, fallback)
 	if val.Kind != unstable.String {
-		mp.addEntryDiag(span, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s must be a literal TOML string", key))
+		mp.addEntryDiag(span, kind, name, reasons.InvalidValue, dberr.Const(msgs.notString))
 		return StringField{}, false
 	}
-	if !mp.checkTOMLv1BasicString(val.Raw, kind, name, dberr.Sprintf("key %s", key)) {
+	if off, bad := mp.disallowedEscapeOffset(val.Raw); bad {
+		mp.addEntryDiag(mp.lines.at(off), kind, name, reasons.InvalidValue, dberr.Const(msgs.badEscape))
 		return StringField{}, false
 	}
 	return StringField{Value: NewSecretText(string(val.Data)), Span: span}, true
 }
 
-func (mp *manifestParser) parseStringSliceField(val *unstable.Node, fallback Span, kind EntryKind, name opt.Val[types.ValidName], key dberr.Msg) (StringSliceField, bool) {
+func (mp *manifestParser) parseRolesField(val *unstable.Node, fallback Span, kind EntryKind, name opt.Val[types.ValidName]) (StringSliceField, bool) {
 	span := mp.nodeSpan(val, fallback)
 	if val.Kind != unstable.Array {
-		mp.addEntryDiag(span, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s must be an array of TOML strings", key))
+		mp.addEntryDiag(span, kind, name, reasons.InvalidValue, dberr.Const("key roles must be an array of TOML strings"))
 		return StringSliceField{}, false
 	}
 	elems := []StringField{}
@@ -866,7 +895,7 @@ func (mp *manifestParser) parseStringSliceField(val *unstable.Node, fallback Spa
 		if child.Kind == unstable.Comment {
 			continue
 		}
-		sf, ok := mp.parseStringField(child, span, kind, name, key)
+		sf, ok := mp.parseStringField(child, span, kind, name, keyMsgsRoles)
 		if !ok {
 			okAll = false
 			continue
@@ -876,11 +905,12 @@ func (mp *manifestParser) parseStringSliceField(val *unstable.Node, fallback Spa
 	return StringSliceField{Elems: elems, Span: span}, okAll
 }
 
-func (mp *manifestParser) parseValueOrEnvField(val *unstable.Node, fallback Span, kind EntryKind, name opt.Val[types.ValidName], key dberr.Msg) (ValueOrEnvField, bool) {
+func (mp *manifestParser) parseValueOrEnvField(val *unstable.Node, fallback Span, kind EntryKind, name opt.Val[types.ValidName], key dberr.ConstMsg) (ValueOrEnvField, bool) {
 	span := mp.nodeSpan(val, fallback)
 	switch val.Kind {
 	case unstable.String:
-		if !mp.checkTOMLv1BasicString(val.Raw, kind, name, dberr.Sprintf("key %s", key)) {
+		if off, bad := mp.disallowedEscapeOffset(val.Raw); bad {
+			mp.addEntryDiag(mp.lines.at(off), kind, name, reasons.InvalidValue, dberr.Sprintf("key %s uses an escape sequence not permitted in TOML v1.0.0", dberr.Const(key)))
 			return ValueOrEnvField{}, false
 		}
 		return ValueOrEnvField{Value: Literal(NewSecretText(string(val.Data))), Span: span}, true
@@ -898,53 +928,55 @@ func (mp *manifestParser) parseValueOrEnvField(val *unstable.Node, fallback Span
 			}
 			count++
 			if child.Kind != unstable.KeyValue {
-				mp.addEntryDiag(span, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table must be { env = \"<VAR>\" }", key))
+				mp.addEntryDiag(span, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table must be { env = \"<VAR>\" }", dberr.Const(key)))
 				return ValueOrEnvField{}, false
 			}
-			childKey, single, ok := mp.singleKey(child, kind, name, dberr.Sprintf("key %s inline table key", key))
-			if !ok {
+			childKey, single, badEsc := mp.singleKey(child)
+			if off, bad := badEsc.Get(); bad {
+				mp.addEntryDiag(mp.lines.at(off), kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table key uses an escape sequence not permitted in TOML v1.0.0", dberr.Const(key)))
 				return ValueOrEnvField{}, false
 			}
-			if !single || childKey != "env" {
-				mp.addEntryDiag(mp.spanOf(child.Raw), kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table must contain only the key env", key))
+			if !single || string(childKey) != "env" {
+				mp.addEntryDiag(mp.spanOf(child.Raw), kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table must contain only the key env", dberr.Const(key)))
 				return ValueOrEnvField{}, false
 			}
 			envNode = child.Value()
 		}
 		if count != 1 || envNode == nil {
-			mp.addEntryDiag(span, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table must be { env = \"<VAR>\" }", key))
+			mp.addEntryDiag(span, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table must be { env = \"<VAR>\" }", dberr.Const(key)))
 			return ValueOrEnvField{}, false
 		}
 		envSpan := mp.nodeSpan(envNode, span)
 		if envNode.Kind != unstable.String {
-			mp.addEntryDiag(envSpan, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s env reference must be a TOML string", key))
+			mp.addEntryDiag(envSpan, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s env reference must be a TOML string", dberr.Const(key)))
 			return ValueOrEnvField{}, false
 		}
-		if !mp.checkTOMLv1BasicString(envNode.Raw, kind, name, dberr.Sprintf("key %s", key)) {
+		if off, bad := mp.disallowedEscapeOffset(envNode.Raw); bad {
+			mp.addEntryDiag(mp.lines.at(off), kind, name, reasons.InvalidValue, dberr.Sprintf("key %s uses an escape sequence not permitted in TOML v1.0.0", dberr.Const(key)))
 			return ValueOrEnvField{}, false
 		}
 		ev, err := ParseEnvVarName(string(envNode.Data))
 		if err != nil {
-			mp.addEntryDiag(envSpan, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s env variable name must match ^[A-Z_][A-Z0-9_]*$", key))
+			mp.addEntryDiag(envSpan, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s env variable name must match ^[A-Z_][A-Z0-9_]*$", dberr.Const(key)))
 			return ValueOrEnvField{}, false
 		}
 		return ValueOrEnvField{Value: EnvRef(ev), Span: span}, true
 	case unstable.Invalid, unstable.Comment, unstable.Key, unstable.Table, unstable.ArrayTable,
 		unstable.KeyValue, unstable.Array, unstable.Bool, unstable.Float, unstable.Integer,
 		unstable.LocalDate, unstable.LocalTime, unstable.LocalDateTime, unstable.DateTime:
-		mp.addEntryDiag(span, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s must be a TOML string or { env = \"<VAR>\" }", key))
+		mp.addEntryDiag(span, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s must be a TOML string or { env = \"<VAR>\" }", dberr.Const(key)))
 		return ValueOrEnvField{}, false
 	}
-	mp.addEntryDiag(span, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s must be a TOML string or { env = \"<VAR>\" }", key))
+	mp.addEntryDiag(span, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s must be a TOML string or { env = \"<VAR>\" }", dberr.Const(key)))
 	return ValueOrEnvField{}, false
 }
 
-// checkTOMLv1BasicString rejects TOML v1.1.0-only escape sequences (\e and \x)
-// inside double-quoted basic strings and quoted keys.
-func (mp *manifestParser) checkTOMLv1BasicString(r unstable.Range, kind EntryKind, name opt.Val[types.ValidName], what dberr.Msg) bool {
+// disallowedEscapeOffset returns the byte offset of the first TOML v1.1.0-only
+// escape sequence (\e or \x) inside a double-quoted basic string or quoted key.
+func (mp *manifestParser) disallowedEscapeOffset(r unstable.Range) (int, bool) {
 	raw := mp.p.Raw(r)
 	if len(raw) < 2 || raw[0] != '"' {
-		return true
+		return 0, false
 	}
 	start := 1
 	end := len(raw) - 1
@@ -958,17 +990,16 @@ func (mp *manifestParser) checkTOMLv1BasicString(r unstable.Range, kind EntryKin
 		}
 		next := raw[i+1]
 		if next == 'e' || next == 'x' {
-			mp.addEntryDiag(mp.lines.at(int(r.Offset)+i), kind, name, reasons.InvalidValue, dberr.Sprintf("%s uses an escape sequence not permitted in TOML v1.0.0", what))
-			return false
+			return int(r.Offset) + i, true
 		}
 		i++
 	}
-	return true
+	return 0, false
 }
 
 // checkTOMLv1InlineTable rejects newlines, carriage returns, comments, and
 // trailing commas inside an inline table starting at r.Offset (TOML v1.0.0).
-func (mp *manifestParser) checkTOMLv1InlineTable(r unstable.Range, kind EntryKind, name opt.Val[types.ValidName], key dberr.Msg) bool {
+func (mp *manifestParser) checkTOMLv1InlineTable(r unstable.Range, kind EntryKind, name opt.Val[types.ValidName], key dberr.ConstMsg) bool {
 	i := int(r.Offset)
 	if i >= len(mp.data) || mp.data[i] != '{' {
 		return true
@@ -980,12 +1011,12 @@ func (mp *manifestParser) checkTOMLv1InlineTable(r unstable.Range, kind EntryKin
 		b := mp.data[i]
 		switch b {
 		case '\n', '\r', '#':
-			mp.addEntryDiag(mp.lines.at(i), kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table is not valid TOML v1.0.0", key))
+			mp.addEntryDiag(mp.lines.at(i), kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table is not valid TOML v1.0.0", dberr.Const(key)))
 			return false
 		case '"':
 			end, ok := skipBasicString(mp.data, i)
 			if !ok {
-				mp.addEntryDiag(mp.lines.at(i), kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table is not valid TOML v1.0.0", key))
+				mp.addEntryDiag(mp.lines.at(i), kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table is not valid TOML v1.0.0", dberr.Const(key)))
 				return false
 			}
 			i = end
@@ -994,7 +1025,7 @@ func (mp *manifestParser) checkTOMLv1InlineTable(r unstable.Range, kind EntryKin
 		case '\'':
 			end, ok := skipLiteralString(mp.data, i)
 			if !ok {
-				mp.addEntryDiag(mp.lines.at(i), kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table is not valid TOML v1.0.0", key))
+				mp.addEntryDiag(mp.lines.at(i), kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table is not valid TOML v1.0.0", dberr.Const(key)))
 				return false
 			}
 			i = end
@@ -1005,7 +1036,7 @@ func (mp *manifestParser) checkTOMLv1InlineTable(r unstable.Range, kind EntryKin
 			lastNonSpace = b
 		case '}':
 			if depth == 1 && lastNonSpace == ',' {
-				mp.addEntryDiag(mp.lines.at(i), kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table must not have a trailing comma in TOML v1.0.0", key))
+				mp.addEntryDiag(mp.lines.at(i), kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table must not have a trailing comma in TOML v1.0.0", dberr.Const(key)))
 				return false
 			}
 			depth--
@@ -1089,21 +1120,21 @@ func skipLiteralString(data []byte, start int) (int, bool) {
 	return 0, false
 }
 
-func (mp *manifestParser) singleKey(n *unstable.Node, kind EntryKind, name opt.Val[types.ValidName], what dberr.Msg) (key string, single, ok bool) {
+func (mp *manifestParser) singleKey(n *unstable.Node) (key []byte, single bool, badEscape opt.Val[int]) {
 	it := n.Key()
 	count := 0
 	for it.Next() {
 		kn := it.Node()
-		if !mp.checkTOMLv1BasicString(kn.Raw, kind, name, what) {
-			return "", false, false
+		if off, bad := mp.disallowedEscapeOffset(kn.Raw); bad {
+			return nil, false, opt.Some(off)
 		}
 		if count == 0 {
-			key = string(kn.Data)
+			key = kn.Data
 		}
 		count++
 	}
 	if count != 1 {
-		return "", false, true
+		return nil, false, opt.None[int]()
 	}
-	return key, true, true
+	return key, true, opt.None[int]()
 }

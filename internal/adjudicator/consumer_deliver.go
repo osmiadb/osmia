@@ -575,6 +575,9 @@ func (d *consumerDeliverer) deliver(op commitrequest.ConsumerDeliver) kvstage.St
 	if !found || c.sched.dropFence.Active() || !c.metaHas || !c.meta.BackfillDone {
 		return kvstage.Ready(struct{}{})
 	}
+	if d.core.set.BackgroundPaused() && !defectOn(defectBackgroundPausedIgnored) {
+		return kvstage.Ready(struct{}{})
+	}
 	s := c.sched
 	if !s.loaded {
 		return d.core.walkConsumer(c)

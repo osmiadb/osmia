@@ -47,6 +47,9 @@ const (
 	defectOutboxDeliversWhilePaused = "outbox_delivers_while_paused"
 	// defectDeliversToFenced makes a delivery proceed to a fenced receiver.
 	defectDeliversToFenced = "outbox_delivers_to_fenced_tenant"
+	// defectBackgroundPausedIgnored makes a delivery proceed while
+	// background_paused is true.
+	defectBackgroundPausedIgnored = testport.BackgroundPausedIgnored
 )
 
 // defectOn reports whether the defect switch name is on. It is false in the
@@ -101,6 +104,7 @@ type DeliveredEvent struct {
 // Stream/Queue target owner.
 type DeliverTarget interface {
 	OutboxPaused() bool
+	BackgroundPaused() bool
 	ReceiverFenced(dst keyspace.Tenant) bool
 	WantTarget(loads *kvstage.Loads, id logentry.StreamID, tn keyspace.Tenant)
 	CheckCapacity(id logentry.StreamID, queue bool, tn keyspace.Tenant, check TargetCheck) kvstage.Step[TargetRoom]

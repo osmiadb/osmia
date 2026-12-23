@@ -67,6 +67,14 @@ type ControlResult struct {
 // returns its error, and the statement fails with the state committed: a
 // retry finds the state, and waits for the shards again.
 //
+// PAUSE BACKGROUND and RESUME BACKGROUND change the background pause state
+// in the same operational controls key on the Meta Shard while preserving
+// unrelated fields, and wait until every Data Shard applied that catalog
+// version. PAUSE BACKGROUND stamps background_paused_at_micros with the
+// commit time so both delta sync and full-diff sync liquidate overdue
+// Schedule times up to it; RESUME BACKGROUND clears it and stamps
+// schedule_resume_micros with the commit time.
+//
 // DROP OUTBOX binds in the catalog of the Meta Shard, and then the router
 // discards the events on the Data Shards. It reports the number of the
 // events that it discarded, and Changed true when it discarded any. It
@@ -103,6 +111,12 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 		} else {
 			action = controlPauseOutbox{}
 		}
+	case *syntax.PauseBackground:
+		if s.Resume {
+			action = controlResumeBackground{}
+		} else {
+			action = controlPauseBackground{}
+		}
 	case *syntax.DropOutbox:
 		action = controlDropOutbox{}
 	case *syntax.PauseTarget:
@@ -137,6 +151,14 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 			res, err := meta.setOutboxPaused(ctx, false, class, cap, parsed)
 			return controlOutcome{res: res, err: err}
 		},
+		PauseBackground: func(controlPauseBackground) controlOutcome {
+			res, err := setBackgroundPaused(meta, ctx, true, class, cap, parsed)
+			return controlOutcome{res: res, err: err}
+		},
+		ResumeBackground: func(controlResumeBackground) controlOutcome {
+			res, err := setBackgroundPaused(meta, ctx, false, class, cap, parsed)
+			return controlOutcome{res: res, err: err}
+		},
 		DropOutbox: func(controlDropOutbox) controlOutcome {
 			res, err := meta.dropOutbox(ctx, parsed, params, controlDiskFullPolicy(class), cap)
 			return controlOutcome{res: res, err: err}
@@ -159,6 +181,8 @@ type ControlAction interface{ controlAction() }
 
 type controlPauseOutbox struct{}
 type controlResumeOutbox struct{}
+type controlPauseBackground struct{}
+type controlResumeBackground struct{}
 type controlDropOutbox struct{}
 type controlPauseTarget struct {
 	object syntax.ControlObject
@@ -169,21 +193,25 @@ type controlResumeTarget struct {
 	name   *syntax.ObjectName
 }
 
-func (controlPauseOutbox) controlAction()  {}
-func (controlResumeOutbox) controlAction() {}
-func (controlDropOutbox) controlAction()   {}
-func (controlPauseTarget) controlAction()  {}
-func (controlResumeTarget) controlAction() {}
+func (controlPauseOutbox) controlAction()      {}
+func (controlResumeOutbox) controlAction()     {}
+func (controlPauseBackground) controlAction()  {}
+func (controlResumeBackground) controlAction() {}
+func (controlDropOutbox) controlAction()       {}
+func (controlPauseTarget) controlAction()      {}
+func (controlResumeTarget) controlAction()     {}
 
 // ControlActionCases holds one handler for each ControlAction variant.
 //
 //exhaustruct:enforce
 type ControlActionCases[R any] struct {
-	PauseOutbox  func(controlPauseOutbox) R
-	ResumeOutbox func(controlResumeOutbox) R
-	DropOutbox   func(controlDropOutbox) R
-	PauseTarget  func(controlPauseTarget) R
-	ResumeTarget func(controlResumeTarget) R
+	PauseOutbox      func(controlPauseOutbox) R
+	ResumeOutbox     func(controlResumeOutbox) R
+	PauseBackground  func(controlPauseBackground) R
+	ResumeBackground func(controlResumeBackground) R
+	DropOutbox       func(controlDropOutbox) R
+	PauseTarget      func(controlPauseTarget) R
+	ResumeTarget     func(controlResumeTarget) R
 }
 
 // MatchControl dispatches a to the matching handler in c.
@@ -193,6 +221,10 @@ func MatchControl[R any](a ControlAction, c ControlActionCases[R]) R {
 		return c.PauseOutbox(v)
 	case controlResumeOutbox:
 		return c.ResumeOutbox(v)
+	case controlPauseBackground:
+		return c.PauseBackground(v)
+	case controlResumeBackground:
+		return c.ResumeBackground(v)
 	case controlDropOutbox:
 		return c.DropOutbox(v)
 	case controlPauseTarget:
@@ -206,11 +238,13 @@ func MatchControl[R any](a ControlAction, c ControlActionCases[R]) R {
 
 func controlDiskFullClass(a ControlAction) bind.DiskFullClass {
 	return MatchControl(a, ControlActionCases[bind.DiskFullClass]{
-		PauseOutbox:  func(controlPauseOutbox) bind.DiskFullClass { return bind.DiskFullAdmitClient },
-		ResumeOutbox: func(controlResumeOutbox) bind.DiskFullClass { return bind.DiskFullRejectClient },
-		DropOutbox:   func(controlDropOutbox) bind.DiskFullClass { return bind.DiskFullAdmitClient },
-		PauseTarget:  func(controlPauseTarget) bind.DiskFullClass { return bind.DiskFullAdmitClient },
-		ResumeTarget: func(controlResumeTarget) bind.DiskFullClass { return bind.DiskFullRejectClient },
+		PauseOutbox:      func(controlPauseOutbox) bind.DiskFullClass { return bind.DiskFullAdmitClient },
+		ResumeOutbox:     func(controlResumeOutbox) bind.DiskFullClass { return bind.DiskFullRejectClient },
+		PauseBackground:  func(controlPauseBackground) bind.DiskFullClass { return bind.DiskFullAdmitClient },
+		ResumeBackground: func(controlResumeBackground) bind.DiskFullClass { return bind.DiskFullRejectClient },
+		DropOutbox:       func(controlDropOutbox) bind.DiskFullClass { return bind.DiskFullAdmitClient },
+		PauseTarget:      func(controlPauseTarget) bind.DiskFullClass { return bind.DiskFullAdmitClient },
+		ResumeTarget:     func(controlResumeTarget) bind.DiskFullClass { return bind.DiskFullRejectClient },
 	})
 }
 

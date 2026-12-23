@@ -273,6 +273,8 @@ func TestAuthCheckRPCOracleMatchesServer(t *testing.T) {
 			{"PAUSE CONSUMER c", authcheck.PauseTargetOp{Target: consTarget}},
 			{"PAUSE OUTBOX", authcheck.PauseOutboxOp{}},
 			{"RESUME OUTBOX", authcheck.ResumeOutboxOp{}},
+			{"PAUSE BACKGROUND", authcheck.PauseBackgroundOp{}},
+			{"RESUME BACKGROUND", authcheck.ResumeBackgroundOp{}},
 			{"DROP OUTBOX FROM GLOBAL", authcheck.DropOutboxGlobalOp{}},
 			{"DROP OUTBOX FROM TENANT tk_s 'a'", authcheck.DropOutboxTenantOp{TenantType: actualTT}},
 		} {

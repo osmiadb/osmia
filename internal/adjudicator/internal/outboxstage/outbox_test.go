@@ -71,6 +71,7 @@ func (r memRead) Close() error { return nil }
 
 type fakeTarget struct {
 	paused   bool
+	bgPaused bool
 	fenced   map[keyspace.Tenant]bool
 	fit      int
 	reject0  error
@@ -79,6 +80,7 @@ type fakeTarget struct {
 }
 
 func (f *fakeTarget) OutboxPaused() bool                      { return f.paused }
+func (f *fakeTarget) BackgroundPaused() bool                  { return f.bgPaused }
 func (f *fakeTarget) ReceiverFenced(dst keyspace.Tenant) bool { return f.fenced[dst] }
 func (f *fakeTarget) WantTarget(l *kvstage.Loads, _ logentry.StreamID, _ keyspace.Tenant) {
 	f.wanted++

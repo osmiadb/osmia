@@ -649,6 +649,12 @@ func dumpTo(b *strings.Builder, n any) {
 			return
 		}
 		list("pause-outbox")
+	case *PauseBackground:
+		if n.Resume {
+			list("resume-background")
+			return
+		}
+		list("pause-background")
 	case *DropOutbox:
 		items := []any{"from"}
 		if n.To {

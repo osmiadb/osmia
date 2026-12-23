@@ -293,6 +293,9 @@ type Options struct {
 	// NodeID identifies this node in node-local system views. When empty,
 	// single-node views report "local".
 	NodeID string
+	// Quiesce persists background_paused = true on Meta before catalog sync,
+	// data shard processors, background loops, or RPC serving start.
+	Quiesce bool
 	testOptions
 }
 
@@ -842,6 +845,11 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		return nil, err
 	}
 	n.router.setMap(sm)
+	if n.o.Quiesce {
+		if err := ensureQuiesced(ctx, n); err != nil {
+			return nil, err
+		}
+	}
 
 	metaView, err := n.meta.machine.Views().View()
 	if err != nil {
@@ -904,6 +912,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		n.o.Metrics.ObserveDeliveries(n.metricsCol.Deliveries)
 		n.o.Metrics.ObserveSchedules(n.metricsCol.Schedules)
 		n.o.Metrics.ObserveOutbox(n.metricsCol.Outbox)
+		n.o.Metrics.ObserveBackgroundPaused(n.metricsCol.BackgroundPaused)
 		n.o.Metrics.ObserveFencedTenants(n.FencedTenantCount)
 	}
 	n.leader = metaProc

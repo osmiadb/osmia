@@ -1,10 +1,20 @@
 package consumercheck
 
 import (
+	"slices"
+
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 )
+
+// hasUnknownSettle reports whether settles holds an unused unknown-outcome
+// lone settlement of action for the delivery (ev, token).
+func hasUnknownSettle(settles map[deliveryKey][]*settleAct, ev cevent, token uint64, action string) bool {
+	return slices.ContainsFunc(settles[deliveryKey{ev: ev, token: token}], func(a *settleAct) bool {
+		return a.unknown && !a.used && a.action == action
+	})
+}
 
 var settleActionNames = statements.NewTable(statements.Cases[string]{
 	Select:                 history.SettleTerm,

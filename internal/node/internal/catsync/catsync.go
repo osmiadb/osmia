@@ -162,6 +162,9 @@ func (s *Syncer) RecordDelta(version logentry.LSN, leaderTime time.Time, mutatio
 					Key:   bytes.Clone(m.Key),
 					Value: bytes.Clone(m.Value),
 				})
+				if bytes.Equal(m.Key, keys.ControlState.Tag()) {
+					effects.Schedules = true
+				}
 				put, err := putsSchedule(m)
 				if err != nil {
 					return DeltaEffects{}, err
@@ -656,6 +659,22 @@ func (s *Syncer) WakeUnpaused(shardID ids.ShardID, lsn logentry.LSN, data []byte
 	if err != nil {
 		return err
 	}
+	control, hasControl, err := lastControlState(e.Mutations)
+	if err != nil {
+		return err
+	}
+	if hasControl && !control.BackgroundPaused {
+		schedules = true
+		if sh, ok := s.byID[shardID]; ok && sh.View != nil {
+			resumed, err := unpausedFromShard(sh)
+			if err != nil {
+				return err
+			}
+			consumers = append(consumers, resumed...)
+			slices.Sort(consumers)
+			consumers = slices.Compact(consumers)
+		}
+	}
 	if len(consumers) > 0 {
 		s.consumersReady(shardID, consumers)
 	}
@@ -663,6 +682,69 @@ func (s *Syncer) WakeUnpaused(shardID ids.ShardID, lsn logentry.LSN, data []byte
 		s.wakeTransitions()
 	}
 	return nil
+}
+
+func lastControlState(mutations []logentry.Mutation) (catalog.ControlState, bool, error) {
+	var (
+		state catalog.ControlState
+		found bool
+	)
+	for _, m := range mutations {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			if bytes.Equal(m.Key, keys.ControlState.Tag()) {
+				s, err := catalog.DecodeControlState(m.Value)
+				if err != nil {
+					return catalog.ControlState{}, false, err
+				}
+				state, found = s, true
+			}
+		case logentry.TableDelete:
+			if bytes.Equal(m.Key, keys.ControlState.Tag()) {
+				state, found = catalog.ControlState{}, true
+			}
+		}
+	}
+	return state, found, nil
+}
+
+func unpausedFromShard(sh Shard) ([]ids.ObjectID, error) {
+	v, err := sh.View()
+	if err != nil {
+		return nil, err
+	}
+	var out []ids.ObjectID
+	consumers, err := catalog.ListObjects[*catalog.Consumer](v.Scan, v.Get)
+	if err == nil {
+		for _, c := range consumers {
+			if !c.Def.PausedAt.IsSome() {
+				out = append(out, c.Def.ID)
+			}
+		}
+	}
+	if err == nil {
+		var queues []catalog.Named[*catalog.Queue]
+		queues, err = catalog.ListObjects[*catalog.Queue](v.Scan, v.Get)
+		if err == nil {
+			for _, q := range queues {
+				if !q.Def.PausedAt.IsSome() {
+					out = append(out, q.Def.ID)
+				}
+			}
+		}
+	}
+	if err == nil && sh.IsGlobal {
+		var scheds []catalog.Named[*catalog.Schedule]
+		scheds, err = catalog.ListObjects[*catalog.Schedule](v.Scan, v.Get)
+		if err == nil {
+			for _, sc := range scheds {
+				if !sc.Def.PausedAt.IsSome() {
+					out = append(out, sc.Def.ID)
+				}
+			}
+		}
+	}
+	return out, errors.Join(err, v.Close())
 }
 
 func unpausedDeliveries(mutations []logentry.Mutation) (consumers []ids.ObjectID, schedules bool, err error) {

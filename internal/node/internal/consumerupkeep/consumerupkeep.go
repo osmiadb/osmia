@@ -52,13 +52,15 @@ import (
 // ConsumerSet holds the Consumers, Queues, Schedules (global shard only), and
 // tenant type names decoded from one catalog version of a Data Shard.
 type ConsumerSet struct {
-	catalog      logentry.LSN
-	streams      map[logentry.StreamID]*setStream
-	consumers    map[ids.ObjectID]adjudicator.Consumer
-	tenantTypes  map[ids.TenantTypeID]dberr.Ident
-	ofTenantType map[ids.TenantTypeID][]ids.ObjectID
-	schedules    []ids.ObjectID
-	outboxPaused bool
+	catalog              logentry.LSN
+	streams              map[logentry.StreamID]*setStream
+	consumers            map[ids.ObjectID]adjudicator.Consumer
+	tenantTypes          map[ids.TenantTypeID]dberr.Ident
+	ofTenantType         map[ids.TenantTypeID][]ids.ObjectID
+	schedules            []ids.ObjectID
+	outboxPaused         bool
+	backgroundPaused     bool
+	scheduleResumeMicros opt.Val[ids.EpochMicros]
 }
 
 type setStream struct {
@@ -88,6 +90,12 @@ func (s *ConsumerSet) OfTenantType(typeID ids.TenantTypeID) []ids.ObjectID {
 }
 
 func (s *ConsumerSet) OutboxPaused() bool { return s.outboxPaused }
+
+func (s *ConsumerSet) BackgroundPaused() bool { return s.backgroundPaused }
+
+func (s *ConsumerSet) ScheduleResumeMicros() opt.Val[ids.EpochMicros] {
+	return s.scheduleResumeMicros
+}
 
 // TenantTypeName returns the formatted tenant type name for id.
 func (s *ConsumerSet) TenantTypeName(id ids.TenantTypeID) (string, bool) {
@@ -121,11 +129,13 @@ func buildConsumerSet(v *statemachine.View, global bool) (*ConsumerSet, error) {
 		return nil, err
 	}
 	set := &ConsumerSet{
-		catalog:      v.CatalogVersion(),
-		streams:      map[logentry.StreamID]*setStream{},
-		consumers:    map[ids.ObjectID]adjudicator.Consumer{},
-		tenantTypes:  tenantTypes,
-		outboxPaused: control.OutboxPaused,
+		catalog:              v.CatalogVersion(),
+		streams:              map[logentry.StreamID]*setStream{},
+		consumers:            map[ids.ObjectID]adjudicator.Consumer{},
+		tenantTypes:          tenantTypes,
+		outboxPaused:         control.OutboxPaused,
+		backgroundPaused:     control.BackgroundPaused,
+		scheduleResumeMicros: control.ScheduleResumeMicros,
 	}
 	for _, d := range defs {
 		st := &setStream{columns: d.Def.Schema.Columns}
@@ -464,6 +474,9 @@ func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *sta
 	if err != nil {
 		return false, err
 	}
+	if set.BackgroundPaused() && !defectOn(defectBackgroundPausedIgnored) {
+		return false, nil
+	}
 	for _, id := range slices.Sorted(maps.Keys(set.consumers)) {
 		c := set.consumers[id]
 		metaOpt, err := consumerMeta(v, id)
@@ -554,6 +567,9 @@ func (r *Runner) RunSchedules(ctx context.Context, sh streamupkeep.Shard, v *sta
 	if err != nil {
 		return false, err
 	}
+	if set.BackgroundPaused() && !defectOn(defectBackgroundPausedIgnored) {
+		return false, nil
+	}
 	for _, id := range set.schedules {
 		c := set.consumers[id]
 		if c.Firing.Paused && !defectOn(defectScheduleFiresWhilePaused) {
@@ -563,7 +579,7 @@ func (r *Runner) RunSchedules(ctx context.Context, sh streamupkeep.Shard, v *sta
 		if err != nil {
 			return false, err
 		}
-		next, ok := c.Firing.Next(st)
+		next, ok := c.Firing.Next(st, set.ScheduleResumeMicros())
 		switch {
 		case !ok:
 		case next > now && !defectOn(defectScheduleFiresBeforeScheduledAt):
@@ -666,6 +682,13 @@ func readScheduleState(v *statemachine.View, id ids.ObjectID) (streamkey.Schedul
 // ScheduleOverdue returns how long Schedule d has waited past its next
 // scheduled firing time at now.
 func ScheduleOverdue(d *catalog.Schedule, name dberr.Ident, v *statemachine.View, now time.Time) (time.Duration, error) {
+	control, err := catalog.Get(v.Get).ControlState()
+	if err != nil {
+		return 0, err
+	}
+	if control.BackgroundPaused {
+		return 0, nil
+	}
 	c, err := adjudicatorSchedule(d, name)
 	if err != nil {
 		return 0, err
@@ -677,7 +700,7 @@ func ScheduleOverdue(d *catalog.Schedule, name dberr.Ident, v *statemachine.View
 	if c.Firing.Paused {
 		return 0, nil
 	}
-	next, ok := c.Firing.Next(st)
+	next, ok := c.Firing.Next(st, control.ScheduleResumeMicros)
 	if !ok {
 		return 0, nil
 	}

@@ -553,7 +553,7 @@ func (w opWants) VisitScheduleLiquidate(op commitrequest.ScheduleLiquidate) erro
 func (w opWants) VisitOutboxEmit(commitrequest.OutboxEmit) error { return nil }
 
 func (w opWants) VisitOutboxDeliver(op commitrequest.OutboxDeliver) error {
-	outboxstage.WantDeliver(w.l, op, &streamDecider{})
+	outboxstage.WantDeliver(w.l, op, (*streamOutboxTarget)(nil))
 	if op.Limits.MaxAge.IsSome() || (op.Limits.DropOldest && op.Limits.MaxSize.IsSome()) {
 		w.l.WantWindow(streamkey.StreamShardAgeSpan(logentry.StreamID(op.Group.Target)), streamWindow)
 	}
@@ -645,8 +645,7 @@ type runTenant struct {
 // live reports whether t has events, visible or scheduled.
 func (t *runTenant) live() bool { return t.stats.VisibleCount+t.stats.ScheduledCount > 0 }
 
-// streamDecider holds per-run Stream and Queue state and implements
-// outboxstage.DeliverTarget.
+// streamDecider holds per-run Stream and Queue state.
 type streamDecider struct {
 	kv          *kvstage.Stage
 	now         ids.EpochMicros
@@ -671,21 +670,6 @@ type streamDecider struct {
 type allocatedEvent struct {
 	seq ids.StreamSeq
 	ref streamkey.StreamEventRef
-}
-
-// OutboxPaused reports whether PAUSE OUTBOX pauses outbox delivery.
-func (d *streamDecider) OutboxPaused() bool { return d.set.OutboxPaused() }
-
-// ReceiverFenced reports whether dst is fenced.
-func (d *streamDecider) ReceiverFenced(dst keyspace.Tenant) bool { return d.con.fenced(dst) }
-
-// WantTarget records the Stream/Queue target keys for preload.
-func (*streamDecider) WantTarget(loads *kvstage.Loads, id logentry.StreamID, tn keyspace.Tenant) {
-	loads.WantPoint(streamkey.StreamShardStatsKey(id))
-	loads.WantPoint(streamkey.StreamEndKey(id))
-	if key, err := streamkey.StreamTenantStatsKey(id, tn); err == nil {
-		loads.WantPoint(key)
-	}
 }
 
 // CheckCapacity preloads target state, checks target kind against the

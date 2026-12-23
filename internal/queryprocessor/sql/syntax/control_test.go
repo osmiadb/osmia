@@ -66,6 +66,8 @@ func TestOutboxControl(t *testing.T) {
 	}{
 		{"PAUSE OUTBOX", "(pause-outbox)", statements.PauseOutbox},
 		{"resume outbox;", "(resume-outbox)", statements.ResumeOutbox},
+		{"PAUSE BACKGROUND", "(pause-background)", statements.PauseBackground},
+		{"resume background;", "(resume-background)", statements.ResumeBackground},
 		{"DROP OUTBOX TO TENANT shop.shop_id '019512ef-0000-7000-8000-000000000002'", "(drop-outbox to (tenant shop.shop_id '019512ef-0000-7000-8000-000000000002'))", statements.DropOutbox},
 		{"DROP OUTBOX FROM GLOBAL ON shop.card_refresh", "(drop-outbox from global (on shop.card_refresh))", statements.DropOutbox},
 		{"drop outbox from tenant customer_id $p1 on jobs", "(drop-outbox from (tenant customer_id $p1) (on jobs))", statements.DropOutbox},

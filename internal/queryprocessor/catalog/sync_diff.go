@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -239,14 +240,68 @@ type ScheduleLiquidation struct {
 }
 
 // ScheduleLiquidations returns the liquidations of the change of the
-// catalog mutations, on a state whose catalog old reads before the change.
-// A Schedule that old has not paused gets one, with its rule in old, up to
-// its new anchor when the change gives it a new rule. One that the change
-// pauses gets one with the rule of the change, up to its paused time. So
-// the scheduled times of each rule that passed while it was in force, and
-// that no tick took, are counted in the entry that ends the rule, also when
-// a shard catches up by the difference of two catalogs.
-func ScheduleLiquidations(old Get, _ Scan, mutations []logentry.Mutation) ([]ScheduleLiquidation, error) {
+// catalog mutations, on a state whose catalog old and scan read before the
+// change. When old has not paused background work, a Schedule that old has not
+// paused gets a liquidation up to its new anchor when the change gives it a
+// new rule, up to its paused time when the change pauses it, and up to
+// background_paused_at_micros when the change pauses background work (using
+// scan so untouched Schedules are liquidated identically for incremental deltas
+// and full diffs). While old has background_paused set, no Schedule rule is
+// active and no liquidation is emitted.
+func ScheduleLiquidations(old Get, scan Scan, mutations []logentry.Mutation) ([]ScheduleLiquidation, error) {
+	oldControl, err := old.ControlState()
+	if err != nil {
+		return nil, err
+	}
+	if oldControl.BackgroundPaused {
+		return nil, nil
+	}
+	var (
+		hasControl  bool
+		nextControl ControlState
+	)
+	deleted := map[ObjectID]bool{}
+	for _, m := range mutations {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			if bytes.Equal(m.Key, keyspace.ControlStateKey()) {
+				c, err := DecodeControlState(m.Value)
+				if err != nil {
+					return nil, err
+				}
+				nextControl, hasControl = c, true
+			}
+		case logentry.TableDelete:
+			if bytes.Equal(m.Key, keyspace.ControlStateKey()) {
+				nextControl, hasControl = ControlState{}, true
+				continue
+			}
+			if bytes.HasPrefix(m.Key, keys.Descriptor.Tag()) {
+				id, err := DecodeDescriptorKey(m.Key)
+				if err != nil {
+					return nil, err
+				}
+				deleted[id] = true
+			}
+		}
+	}
+	var bgPausedAt opt.Val[ids.EpochMicros]
+	if hasControl && nextControl.BackgroundPaused {
+		bgPausedAt = nextControl.BackgroundPausedAtMicros
+	}
+	activeAnchor := func(anchor ids.EpochMicros) ids.EpochMicros {
+		if r, ok := oldControl.ScheduleResumeMicros.Get(); ok {
+			return max(anchor, r)
+		}
+		return anchor
+	}
+	capAt := func(upTo ids.EpochMicros) ids.EpochMicros {
+		if at, ok := bgPausedAt.Get(); ok {
+			return min(upTo, at)
+		}
+		return upTo
+	}
+	seen := map[ObjectID]bool{}
 	var out []ScheduleLiquidation
 	for _, m := range mutations {
 		put, ok := m.(logentry.TablePut)
@@ -264,6 +319,7 @@ func ScheduleLiquidations(old Get, _ Scan, mutations []logentry.Mutation) ([]Sch
 		if kind != KindSchedule {
 			continue
 		}
+		seen[id] = true
 		d, err := DecodeDescriptor(id, put.Value)
 		if err != nil {
 			return nil, err
@@ -272,31 +328,81 @@ func ScheduleLiquidations(old Get, _ Scan, mutations []logentry.Mutation) ([]Sch
 		if !ok {
 			return nil, fmt.Errorf("the descriptor of the object %d is not of a schedule", id)
 		}
-		d, found, err := old.Descriptor(id)
+		rawNextAnchor, err := next.CommittedAnchor()
 		if err != nil {
 			return nil, err
 		}
-		prev, ok := d.(*Schedule)
-		if !found || !ok || prev.PausedAt.IsSome() {
+		nextAnchor := activeAnchor(rawNextAnchor)
+		oldDesc, found, err := old.Descriptor(id)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			if at, ok := bgPausedAt.Get(); ok && !next.PausedAt.IsSome() && nextAnchor < at {
+				out = append(out, ScheduleLiquidation{
+					Schedule: id, OldCron: next.Cron, OldTimeZone: next.TimeZone, OldAnchorMicros: nextAnchor, UpToMicros: at,
+				})
+			}
 			continue
 		}
-		prevAnchor, err := prev.CommittedAnchor()
+		prev, ok := oldDesc.(*Schedule)
+		if !ok {
+			continue
+		}
+		if prev.PausedAt.IsSome() {
+			if at, ok := bgPausedAt.Get(); ok && !next.PausedAt.IsSome() && nextAnchor < at {
+				out = append(out, ScheduleLiquidation{
+					Schedule: id, OldCron: next.Cron, OldTimeZone: next.TimeZone, OldAnchorMicros: nextAnchor, UpToMicros: at,
+				})
+			}
+			continue
+		}
+		rawPrevAnchor, err := prev.CommittedAnchor()
 		if err != nil {
 			return nil, err
 		}
-		nextAnchor, err := next.CommittedAnchor()
-		if err != nil {
-			return nil, err
-		}
+		prevAnchor := activeAnchor(rawPrevAnchor)
 		if nextAnchor != prevAnchor {
-			out = append(out, ScheduleLiquidation{
-				Schedule: id, OldCron: prev.Cron, OldTimeZone: prev.TimeZone, OldAnchorMicros: prevAnchor, UpToMicros: nextAnchor,
-			})
+			if upTo := capAt(nextAnchor); upTo > prevAnchor {
+				out = append(out, ScheduleLiquidation{
+					Schedule: id, OldCron: prev.Cron, OldTimeZone: prev.TimeZone, OldAnchorMicros: prevAnchor, UpToMicros: upTo,
+				})
+			}
 		}
-		if pausedAt, ok := next.PausedAt.Get(); ok {
-			out = append(out, ScheduleLiquidation{
-				Schedule: id, OldCron: next.Cron, OldTimeZone: next.TimeZone, OldAnchorMicros: nextAnchor, UpToMicros: pausedAt,
-			})
+		switch {
+		case next.PausedAt.IsSome():
+			pausedAt, _ := next.PausedAt.Get()
+			if upTo := capAt(pausedAt); upTo > nextAnchor {
+				out = append(out, ScheduleLiquidation{
+					Schedule: id, OldCron: next.Cron, OldTimeZone: next.TimeZone, OldAnchorMicros: nextAnchor, UpToMicros: upTo,
+				})
+			}
+		case bgPausedAt.IsSome():
+			at, _ := bgPausedAt.Get()
+			if at > nextAnchor {
+				out = append(out, ScheduleLiquidation{
+					Schedule: id, OldCron: next.Cron, OldTimeZone: next.TimeZone, OldAnchorMicros: nextAnchor, UpToMicros: at,
+				})
+			}
+		}
+	}
+	if at, ok := bgPausedAt.Get(); ok && scan != nil {
+		if err := ScanSchedules(scan, func(id ObjectID, prev *Schedule) error {
+			if seen[id] || deleted[id] || prev.PausedAt.IsSome() {
+				return nil
+			}
+			rawPrevAnchor, err := prev.CommittedAnchor()
+			if err != nil {
+				return err
+			}
+			if oldAnchor := activeAnchor(rawPrevAnchor); oldAnchor < at {
+				out = append(out, ScheduleLiquidation{
+					Schedule: id, OldCron: prev.Cron, OldTimeZone: prev.TimeZone, OldAnchorMicros: oldAnchor, UpToMicros: at,
+				})
+			}
+			return nil
+		}); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil

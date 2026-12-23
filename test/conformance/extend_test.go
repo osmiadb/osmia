@@ -63,8 +63,15 @@ func TestExtendMovesTheDeadlineOfADelivery(t *testing.T) {
 			t.Fatalf("Extend of the delivery of the tenant = %v, want a response", got)
 		}
 		adv(6 * time.Second)
+		var lastDelivering []*osmiav1.Row
+		if !procrunner.Until(consumePatience, func() bool {
+			lastDelivering = cl.queryNotRecorded(t, "", "SELECT delivering_count FROM system.consumer_stats WHERE consumer_name = 'w'")
+			return len(lastDelivering) == 1 && lastDelivering[0].GetValues()[0].GetUint64Value() == 1
+		}) {
+			t.Fatalf("delivering_count did not reach 1 after ack_wait: last rows=%v", lastDelivering)
+		}
 		if r := cl.settleReasons(t, ackAction(a).onLease("w", ""), ackAction(tn).onLease("tw", "acme"), ackAction(b).onLease("w", "")); r[0] != "" || r[1] != "" || r[2] != "RECEIPT_INVALID" {
-			t.Errorf("the ACKs after the first deadline = %q, want the extended deliveries in progress and the other expired", r)
+			t.Errorf("the ACKs after expiry committed = %q, want the extended deliveries in progress and the other expired", r)
 		}
 	}))
 }

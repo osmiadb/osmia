@@ -399,13 +399,27 @@ func TestTheChecksOfTheConsumersReportADeliveryAfterItsACK(t *testing.T) {
 }
 
 func TestTheChecksOfTheConsumersReportASettlementAfterTheDeadline(t *testing.T) {
+	// Settling an INFLIGHT delivery after DueAt elapsed (before expiry
+	// commits) is valid.
+	valid := newConsumerHistory(t)
+	valid.settled(valid.receiptOf("a", 1, 11), history.SettleAck)
+	valid.entry(-1, valid.pending("a", 1, ""))
+	valid.entry(-1, valid.delPending("a", 1), valid.inflight("a", 1, "", 1, 11, valid.now+1e6, false))
+	valid.now += 1e6
+	valid.entry(-1, valid.delInflight("a", 1))
+	if vs := valid.violations(); len(vs) > 0 {
+		t.Fatalf("settling an INFLIGHT delivery past DueAt before expiry committed reported %v", vs)
+	}
+
+	// Settling a delivery already transitioned to retry waiting is EV-4.
 	h := newConsumerHistory(t)
 	h.settled(h.receiptOf("a", 1, 11), history.SettleAck)
 	h.entry(-1, h.pending("a", 1, ""))
 	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
 	h.now += 1e6
+	h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now, true))
 	h.entry(-1, h.delInflight("a", 1))
-	expectOnly(t, h.violations(), "EV-4", "and the ack_wait of the delivery passed")
+	expectOnly(t, h.violations(), "EV-4", "not INFLIGHT")
 }
 
 func TestTheChecksOfTheConsumersReportASettleWithNoEffect(t *testing.T) {
@@ -644,6 +658,35 @@ func TestTheChecksOfTheConsumersTakeAnExpiryOverANAKOfAnUnknownOutcome(t *testin
 	if vs := h.violations(); len(vs) > 0 {
 		t.Fatalf("the checks of the Consumers report %v for a delivery whose deadline passed, and a NAK of an unknown outcome", vs)
 	}
+}
+
+// Under committed-state receipt validity, an unknown-outcome NAK with DELAY 0
+// can commit after DueAt; it must not trigger EV-2 retry backoff bounds, while
+// an expiry with no unknown NAK violating retry_delay_min still reports EV-2.
+func TestTheChecksOfTheConsumersSkipBackoffForUnknownNakPastDueAt(t *testing.T) {
+	delayZero := int64(0)
+	h := newConsumerHistory(t)
+	h.cc.defs[testConsumer].RetryDelayMin = 5_000
+	h.cc.defs[testConsumer].RetryDelayMax = 50_000
+	h.consumes = append(h.consumes, history.ConsumeRecord{Kind: history.ConsumeSettle, Consumer: "c_test", Settle: &history.SettleRecord{
+		Actions: []history.Settlement{{Receipt: h.receiptOf("a", 1, 11), Action: history.SettleNak, DelayMicros: &delayZero}}, Outcome: history.Unknown,
+	}})
+	h.entry(-1, h.pending("a", 1, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	h.now += 2e6
+	h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now, true))
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("unknown NAK DELAY 0 committing past DueAt reported %v, want no violation", vs)
+	}
+
+	exp := newConsumerHistory(t)
+	exp.cc.defs[testConsumer].RetryDelayMin = 5_000
+	exp.cc.defs[testConsumer].RetryDelayMax = 50_000
+	exp.entry(-1, exp.pending("a", 1, ""))
+	exp.entry(-1, exp.delPending("a", 1), exp.inflight("a", 1, "", 1, 11, exp.now+1e6, false))
+	exp.now += 2e6
+	exp.entry(-1, exp.inflight("a", 1, "", 1, 11, exp.now, true))
+	expectOnly(t, exp.violations(), "EV-2", "out of retry_delay_min 5000 and retry_delay_max 50000")
 }
 
 // A range of the state of a tenant, as PURGE TENANT deletes it, ends a

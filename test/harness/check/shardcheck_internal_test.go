@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -440,4 +441,141 @@ func TestCheckShardPlacementReportsMisplacedOutboxAndInboxKeys(t *testing.T) {
 	if vs := CheckShardPlacement(layers(), map[ids.ShardID][]history.Commit{wrong: {{LSN: 1, Data: entry}}}); len(vs) != 2 {
 		t.Errorf("CheckShardPlacement of a commit that wrote and deleted keys of a tenant on another shard reported %v, want two violations", vs)
 	}
+}
+
+func TestExternalCatalogStampingInHarnessChecks(t *testing.T) {
+	enc := func(lsn logentry.LSN, catVer logentry.LSN, muts ...logentry.Mutation) []byte {
+		t.Helper()
+		b, err := logentry.EncodeEntry(logentry.Entry{
+			LSN:            lsn,
+			LeaderTime:     time.Unix(1, 0),
+			CatalogVersion: catVer,
+			Mutations:      muts,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	ctrlBytes, err := catalog.EncodeControlState(catalog.ControlState{
+		BackgroundPaused:         true,
+		BackgroundPausedAtMicros: opt.Some(ids.EpochMicros(100)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrlPut := logentry.TablePut{Key: keyspace.ControlStateKey(), Value: ctrlBytes}
+	catPut := logentry.TablePut{Key: catalog.DescriptorKey(9), Value: []byte("d")}
+	dataShard := shardmap.DefaultDataShardIDs()[0]
+	rowKey, err := tablekey.RowIdCounterKey(9, keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowPut := logentry.TablePut{Key: rowKey, Value: []byte("v")}
+
+	t.Run("non-sync entry with CatalogVersion equal to prev passes SH-3 and is retained with CatalogSync false", func(t *testing.T) {
+		frames := []commitlog.FrameEntry{
+			{ShardID: shardmap.MetaID, LSN: 1, Data: enc(1, 0, ctrlPut)},
+			{ShardID: dataShard, LSN: 1, Data: enc(1, 1, ctrlPut)},
+			{ShardID: dataShard, LSN: 2, Data: enc(2, 1, rowPut)},
+		}
+		if vs := CheckCatalogSync(frames, nil); len(vs) != 0 {
+			t.Fatalf("CheckCatalogSync reported %v, want none", vs)
+		}
+		commits, shardOf, localOf, _, err := BuildEpochCommits(frames)
+		if err != nil {
+			t.Fatalf("BuildEpochCommits: %v", err)
+		}
+		var sawSync, sawNonSync bool
+		for _, cm := range commits {
+			if shardOf[cm.LSN] != dataShard {
+				continue
+			}
+			switch localOf[cm.LSN] {
+			case 1:
+				sawSync = true
+				if !cm.CatalogSync {
+					t.Fatalf("sync commit on %s LSN 1 had CatalogSync=false, want true", dataShard)
+				}
+			case 2:
+				sawNonSync = true
+				if cm.CatalogSync {
+					t.Fatalf("non-sync commit on %s LSN 2 had CatalogSync=true, want false", dataShard)
+				}
+			}
+		}
+		if !sawSync || !sawNonSync {
+			t.Fatalf("commits missing expected entries: sawSync=%v sawNonSync=%v", sawSync, sawNonSync)
+		}
+	})
+
+	t.Run("decreasing CatalogVersion reports SH-3", func(t *testing.T) {
+		frames := []commitlog.FrameEntry{
+			{ShardID: shardmap.MetaID, LSN: 1, Data: enc(1, 0, catPut)},
+			{ShardID: dataShard, LSN: 1, Data: enc(1, 1, catPut)},
+			{ShardID: dataShard, LSN: 2, Data: enc(2, 0, rowPut)},
+		}
+		vs := CheckCatalogSync(frames, nil)
+		if len(vs) != 1 || vs[0].Invariant != "SH-3" || !strings.Contains(vs[0].Message, "decreasing catalog version 0 after 1") {
+			t.Fatalf("CheckCatalogSync reported %v, want one SH-3 decreasing catalog version violation", vs)
+		}
+	})
+
+	t.Run("catalog mutation outside sync reports SH-3", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			frames []commitlog.FrameEntry
+		}{
+			{
+				name: "prev zero",
+				frames: []commitlog.FrameEntry{
+					{ShardID: dataShard, LSN: 1, Data: enc(1, 0, catPut)},
+				},
+			},
+			{
+				name: "prev positive",
+				frames: []commitlog.FrameEntry{
+					{ShardID: shardmap.MetaID, LSN: 1, Data: enc(1, 0, catPut)},
+					{ShardID: dataShard, LSN: 1, Data: enc(1, 1, catPut)},
+					{ShardID: dataShard, LSN: 2, Data: enc(2, 1, catPut)},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				vs := CheckCatalogSync(tc.frames, nil)
+				if len(vs) != 1 || vs[0].Invariant != "SH-3" || !strings.Contains(vs[0].Message, "mutated catalog outside a sync entry") {
+					t.Fatalf("CheckCatalogSync reported %v, want one SH-3 non-sync catalog mutation violation", vs)
+				}
+			})
+		}
+	})
+
+	t.Run("CheckShardPlacement allows ScheduleState delete only on sync entry", func(t *testing.T) {
+		smBytes, err := shardmap.Marshal(shardmap.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		schedKey := append(append([]byte(nil), keys.ScheduleState.Tag()...), 0, 0, 0, 0, 0, 0, 0, 7)
+		schedDel := logentry.TableDelete{Key: schedKey}
+		layers := make(map[ids.ShardID]history.Model)
+		for _, id := range shardIDs() {
+			layers[id] = history.Model{Tables: map[string]string{}, Streams: map[logentry.StreamID][]history.StreamEvent{}}
+		}
+		layers[shardmap.MetaID].Tables[string(keyspace.ShardMapKey())] = string(smBytes)
+		syncOnly := map[ids.ShardID][]history.Commit{
+			dataShard: {{LSN: 1, Data: enc(1, 1, schedDel)}},
+		}
+		if vs := CheckShardPlacement(layers, syncOnly); len(vs) != 0 {
+			t.Fatalf("sync ScheduleState delete reported %v, want none", vs)
+		}
+		nonSync := map[ids.ShardID][]history.Commit{
+			dataShard: {
+				{LSN: 1, Data: enc(1, 1, ctrlPut)},
+				{LSN: 2, Data: enc(2, 1, schedDel)},
+			},
+		}
+		if vs := CheckShardPlacement(layers, nonSync); len(vs) != 1 || vs[0].Invariant != "SH-1" || !strings.Contains(vs[0].Message, "schedule_state") {
+			t.Fatalf("non-sync ScheduleState delete reported %v, want 1 SH-1 schedule_state violation", vs)
+		}
+	})
 }

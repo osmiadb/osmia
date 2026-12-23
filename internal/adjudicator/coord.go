@@ -81,7 +81,41 @@ type scheduleStreamHooks struct {
 	lastEmit     func() commitrequest.AssignedEmit
 }
 
-var _ outboxstage.DeliverTarget = (*streamDecider)(nil)
+var _ outboxstage.DeliverTarget = (*streamOutboxTarget)(nil)
+
+// streamOutboxTarget adapts Stream/Queue capacity and append operations to
+// outboxstage.DeliverTarget with the pause and fence policy of the run.
+//
+//exhaustruct:enforce
+type streamOutboxTarget struct {
+	outboxPaused     func() bool
+	backgroundPaused func() bool
+	receiverFenced   func(dst keyspace.Tenant) bool
+	checkCapacity    func(id logentry.StreamID, queue bool, tn keyspace.Tenant, check outboxstage.TargetCheck) kvstage.Step[outboxstage.TargetRoom]
+	appendDelivered  func(id logentry.StreamID, queue bool, tn keyspace.Tenant, item outboxstage.DeliveredEvent) kvstage.Step[struct{}]
+}
+
+func (t *streamOutboxTarget) OutboxPaused() bool     { return t.outboxPaused() }
+func (t *streamOutboxTarget) BackgroundPaused() bool { return t.backgroundPaused() }
+func (t *streamOutboxTarget) ReceiverFenced(dst keyspace.Tenant) bool {
+	return t.receiverFenced(dst)
+}
+
+func (*streamOutboxTarget) WantTarget(loads *kvstage.Loads, id logentry.StreamID, tn keyspace.Tenant) {
+	loads.WantPoint(streamkey.StreamShardStatsKey(id))
+	loads.WantPoint(streamkey.StreamEndKey(id))
+	if key, err := streamkey.StreamTenantStatsKey(id, tn); err == nil {
+		loads.WantPoint(key)
+	}
+}
+
+func (t *streamOutboxTarget) CheckCapacity(id logentry.StreamID, queue bool, tn keyspace.Tenant, check outboxstage.TargetCheck) kvstage.Step[outboxstage.TargetRoom] {
+	return t.checkCapacity(id, queue, tn, check)
+}
+
+func (t *streamOutboxTarget) AppendDelivered(id logentry.StreamID, queue bool, tn keyspace.Tenant, item outboxstage.DeliveredEvent) kvstage.Step[struct{}] {
+	return t.appendDelivered(id, queue, tn, item)
+}
 
 // consumerUnits bundles the per-run Consumer domain units and fence transition
 // state so runCoord holds all Consumer state under one non-partial pointer.
@@ -102,7 +136,7 @@ type consumerUnits struct {
 // runCoord coordinates the domain deciders of one request run over a shared
 // kvstage.Stage without modifying the cache until commit:
 //
-//   - str decides Stream/Queue state and implements outboxstage.DeliverTarget.
+//   - str decides Stream/Queue state (including outbox delivery capacity and append).
 //   - con bundles the Consumer domain units and run fence transition state.
 //   - sch decides automatic Schedule firing and liquidation state.
 //   - ob decides EMIT ASYNC INTO outbox and inbox/retired dedup state.
@@ -358,7 +392,13 @@ func (c *streamCache) newRun(loads *streamLoads, now time.Time, nextLSN logentry
 		deliver:    deliver,
 	}
 	r.sch = sch
-	r.ob = outboxstage.NewDecider(&c.outbox, stage, str, nextLSN, epochNow, at)
+	r.ob = outboxstage.NewDecider(&c.outbox, stage, &streamOutboxTarget{
+		outboxPaused:     set.OutboxPaused,
+		backgroundPaused: set.BackgroundPaused,
+		receiverFenced:   fenceState.fenced,
+		checkCapacity:    str.CheckCapacity,
+		appendDelivered:  str.AppendDelivered,
+	}, nextLSN, epochNow, at)
 	return r, true
 }
 
@@ -375,7 +415,13 @@ func (c *streamCache) heldDelivery(ops []commitrequest.StreamOp, loads *streamLo
 	if !ok {
 		return nil, false, true, nil
 	}
-	outcomes, held, err = outboxstage.HeldDelivery(ops, r.str)
+	outcomes, held, err = outboxstage.HeldDelivery(ops, &streamOutboxTarget{
+		outboxPaused:     r.str.set.OutboxPaused,
+		backgroundPaused: r.str.set.BackgroundPaused,
+		receiverFenced:   r.con.fenceState.fenced,
+		checkCapacity:    r.str.CheckCapacity,
+		appendDelivered:  r.str.AppendDelivered,
+	})
 	return outcomes, held, false, err
 }
 
@@ -398,20 +444,22 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 		}
 	}
 	var expiryG kvstage.PreloadGather
-	for _, op := range ops {
-		lim, ok := op.PreEmitExpiry()
-		id, named := op.StreamID()
-		if !ok || !named {
-			continue
-		}
-		s := r.str.stream(id)
-		if s.expiryDone {
-			continue
-		}
-		s.expiryDone = true
-		if maxAge, ok := lim.MaxAge.Get(); ok {
-			if _, ab, ok := kvstage.Gather(&expiryG, r.str.expire(s, maxAge, -1)); !ok && ab.IsFault() {
-				return nil, ab.Err()
+	if !r.str.set.BackgroundPaused() || defectOn(defectBackgroundPausedIgnored) {
+		for _, op := range ops {
+			lim, ok := op.PreEmitExpiry()
+			id, named := op.StreamID()
+			if !ok || !named {
+				continue
+			}
+			s := r.str.stream(id)
+			if s.expiryDone {
+				continue
+			}
+			s.expiryDone = true
+			if maxAge, ok := lim.MaxAge.Get(); ok {
+				if _, ab, ok := kvstage.Gather(&expiryG, r.str.expire(s, maxAge, -1)); !ok && ab.IsFault() {
+					return nil, ab.Err()
+				}
 			}
 		}
 	}
@@ -519,6 +567,9 @@ func (o *opRun) VisitStreamPurgeTenant(op commitrequest.StreamPurgeTenant) error
 }
 
 func (o *opRun) VisitStreamExpire(op commitrequest.StreamExpire) error {
+	if o.r.str.set.BackgroundPaused() && !defectOn(defectBackgroundPausedIgnored) {
+		return o.set(kvstage.Ready(struct{}{}))
+	}
 	stay, ab, ok := o.r.str.expire(o.r.str.stream(op.Stream), op.MaxAgeMicros, commitrequest.MaxExpiredEvents).Unwrap()
 	if !ok {
 		return o.set(ab.Into[struct{}]())
@@ -530,6 +581,9 @@ func (o *opRun) VisitStreamExpire(op commitrequest.StreamExpire) error {
 }
 
 func (o *opRun) VisitStreamPromote(op commitrequest.StreamPromote) error {
+	if o.r.str.set.BackgroundPaused() && !defectOn(defectBackgroundPausedIgnored) {
+		return o.set(kvstage.Ready(struct{}{}))
+	}
 	return o.set(o.r.str.promote(o.r.str.stream(op.Stream), commitrequest.MaxPromotedEvents))
 }
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/outboxcheck"
+	"github.com/osmiadb/osmia/test/harness/check/quiescecheck"
 	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 
@@ -656,10 +657,15 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				}
 			}
 		}
+		var prevCat logentry.LSN
 		for _, cm := range commitsByShard[sid] {
 			e, derr := logentry.DecodeEntry(cm.LSN, cm.Data)
 			if derr != nil {
 				continue
+			}
+			isSync := sid != shardmap.MetaID && e.CatalogVersion > prevCat
+			if isSync {
+				prevCat = e.CatalogVersion
 			}
 			where := fmt.Sprintf("commit LSN %d", cm.LSN)
 			for _, mut := range e.Mutations {
@@ -667,7 +673,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				case logentry.TablePut:
 					checkKey(sid, mut.Key, where)
 				case logentry.TableDelete:
-					if e.CatalogVersion > 0 && bytes.HasPrefix(mut.Key, keys.ScheduleState.Tag()) {
+					if isSync && bytes.HasPrefix(mut.Key, keys.ScheduleState.Tag()) {
 						// The sync of the drop of a Schedule deletes the state
 						// of its firing on every Data Shard; a shard that does
 						// not hold the key keeps nothing.
@@ -727,14 +733,14 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []history.Op) []history
 			}
 			continue
 		}
-		if e.CatalogVersion > 0 {
-			prev := dataVer[string(fe.ShardID)]
-			if e.CatalogVersion <= prev {
-				vs = append(vs, ShardViolation("SH-3", "data shard %q committed non-increasing catalog version %d after %d", fe.ShardID, e.CatalogVersion, prev))
-			}
-			if e.CatalogVersion > metaVer {
-				vs = append(vs, ShardViolation("SH-3", "data shard %q committed catalog version %d ahead of meta catalog version %d", fe.ShardID, e.CatalogVersion, metaVer))
-			}
+		prev := dataVer[string(fe.ShardID)]
+		if e.CatalogVersion > metaVer {
+			vs = append(vs, ShardViolation("SH-3", "data shard %q committed catalog version %d ahead of meta catalog version %d", fe.ShardID, e.CatalogVersion, metaVer))
+		}
+		switch {
+		case e.CatalogVersion < prev:
+			vs = append(vs, ShardViolation("SH-3", "data shard %q committed decreasing catalog version %d after %d", fe.ShardID, e.CatalogVersion, prev))
+		case e.CatalogVersion > prev:
 			for _, mut := range e.Mutations {
 				switch m := mut.(type) {
 				case logentry.TablePut:
@@ -764,6 +770,10 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []history.Op) []history
 				}
 			}
 			dataVer[string(fe.ShardID)] = e.CatalogVersion
+		default:
+			if slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
+				vs = append(vs, ShardViolation("SH-3", "data shard %q at LSN %d mutated catalog outside a sync entry (catalog version %d)", fe.ShardID, fe.LSN, e.CatalogVersion))
+			}
 		}
 	}
 
@@ -1004,15 +1014,19 @@ func missingTableFromError(errMsg string) (string, bool) {
 //
 //	Meta epoch V -> non-sync Data Shard entries of epoch V (preserving per-shard LSN order)
 //
-// CatalogSyncer entries on Data Shards (CatalogVersion > 0 on non-meta shards)
-// are omitted from the unified model commit stream because Meta's entry in that
-// epoch already applied the catalog changes and dropped-table spans, and
+// CatalogSyncer entries on Data Shards (CatalogVersion strictly greater than
+// the shard's previous catalog version) are omitted from the unified model
+// commit stream unless they change control_state (OP-4) or, on the Global
+// Shard, change Schedules, in which case Commit.CatalogSync is true. Non-sync
+// Data Shard entries are kept with Commit.CatalogSync false. Meta's entry in
+// that epoch already applied the catalog changes and dropped-table spans, and
 // CheckCatalogSync + per-shard CheckReplay validate the sync entries directly.
 func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, localOf map[logentry.LSN]logentry.LSN, shardLSNToGlobal map[ids.ShardID]map[logentry.LSN]logentry.LSN, err error) {
 	type tagged struct {
 		epoch logentry.LSN
 		order int
 		fe    commitlog.FrameEntry
+		sync  bool
 	}
 	shardCatalog := make(map[ids.ShardID]logentry.LSN)
 	var metaItems, dataItems []tagged
@@ -1030,14 +1044,16 @@ func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit,
 			}
 			continue
 		}
-		if e.CatalogVersion > 0 {
+		if e.CatalogVersion > shardCatalog[fe.ShardID] {
 			shardCatalog[fe.ShardID] = e.CatalogVersion
-			if fe.ShardID == shardmap.GlobalID && schedulecheck.ChangesSchedules(e) {
+			if (fe.ShardID == shardmap.GlobalID && schedulecheck.ChangesSchedules(e)) || quiescecheck.ChangesControlState(e) {
 				// The Global Shard fires the Schedules of its own copy of the
 				// catalog, and the entry that catches it up counts the
 				// scheduled times of a rule that the change ends: the checks
-				// of the Schedules read it (schedulecheck.go).
-				dataItems = append(dataItems, tagged{epoch: e.CatalogVersion, order: idx, fe: fe})
+				// of the Schedules read it (schedulecheck.go). Every Data
+				// Shard sync entry that changes control_state is kept so OP-4
+				// (quiescecheck.go) tracks per-shard pause/resume in LSN order.
+				dataItems = append(dataItems, tagged{epoch: e.CatalogVersion, order: idx, fe: fe, sync: true})
 			}
 			continue
 		}
@@ -1064,7 +1080,7 @@ func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit,
 	emit := func(it tagged) {
 		g := nextLSN
 		nextLSN++
-		commits = append(commits, history.Commit{LSN: g, Data: it.fe.Data})
+		commits = append(commits, history.Commit{LSN: g, Data: it.fe.Data, CatalogSync: it.sync})
 		shardOf[g] = it.fe.ShardID
 		localOf[g] = it.fe.LSN
 		if shardLSNToGlobal[it.fe.ShardID] == nil {

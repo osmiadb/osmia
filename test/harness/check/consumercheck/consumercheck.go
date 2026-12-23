@@ -1579,16 +1579,18 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i int, shard ids.Shar
 		f := b.val.inflight
 		var wanted []string
 		switch {
-		case !f.Delivering(), a.kind == ckOther && cc.leftLegally(env, lsn, ev, ranged), a.kind == ckPending && ranged:
-			// A deletion of the event or of its tenant ends the delivery,
-			// and a SEEK gives the event to wait for a delivery again.
+		case a.kind == ckOther && cc.leftLegally(env, lsn, ev, ranged), a.kind == ckPending && ranged:
 		case a.kind == ckDLQ:
 			wanted = []string{history.SettleTerm, history.SettleNak, history.SettleDefer}
 		case a.kind == ckOther:
 			wanted = []string{history.SettleAck, history.SettleTerm, history.SettleNak, history.SettleDefer}
-		case a.kind == ckInflight && !a.val.inflight.Delivering():
+		case !f.Delivering() && a.kind == ckInflight && a.val.inflight.Token == f.Token:
+			wanted = []string{history.SettleNak, history.SettleDefer, history.SettleExtend}
+		case f.Delivering() && a.kind == ckInflight && !a.val.inflight.Delivering() && f.DueAt > now:
 			wanted = []string{history.SettleNak, history.SettleDefer, history.SettleAck}
-		case a.kind == ckInflight && a.val.inflight.Token == f.Token:
+		case f.Delivering() && a.kind == ckInflight && !a.val.inflight.Delivering():
+			wanted = []string{history.SettleNak, history.SettleDefer}
+		case f.Delivering() && a.kind == ckInflight && a.val.inflight.Token == f.Token:
 			wanted = []string{history.SettleExtend}
 		}
 		// The end of a delivery whose deadline passed, by its move to wait
@@ -1602,7 +1604,7 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i int, shard ids.Shar
 			action, fromSettle, settled = cc.takeAct(acts, ev, f.Token, !expiry, wanted...)
 		}
 		if settled {
-			cc.checkSettleValid(env, lsn, i, g, ev, f, b.val.band, now, fromSettle)
+			cc.checkSettleValid(env, lsn, i, g, ev, f, b.val.band, fromSettle)
 			if ref := checkcore.GroupRef(env.History.TenantLayout, g.tenant); fromSettle && ref != "" {
 				if _, fenced := env.Fences.CurrentFence(ref); fenced {
 					env.Findings.AddViolation("TN-4", "the committed entry at LSN %d settles the delivery of the event %s of the Consumer %s %s with a lone %s, which has no fence_token, and the tenant has a fence", lsn, tag, name, describeGroupTenant(g), action)
@@ -1758,7 +1760,7 @@ func (cc *Checker) checkDLQInsert(env Env, lsn logentry.LSN, i int, ev cevent, a
 // retry_delay_max of its Consumer.
 func (cc *Checker) checkBackoff(env Env, lsn logentry.LSN, ev cevent, f consumerkey.ConsumerInflight, now ids.EpochMicros) {
 	d := cc.def(ev.consumer)
-	if d == nil || f.State != consumerkey.StateRetryWaiting {
+	if d == nil || f.State != consumerkey.StateRetryWaiting || hasUnknownSettle(cc.settles, ev, f.Token, history.SettleNak) {
 		return
 	}
 	if wait := f.DueAt - now; wait < ids.EpochMicros(d.RetryDelayMin) || wait > ids.EpochMicros(d.RetryDelayMax) {
@@ -2271,18 +2273,16 @@ func describeCState(st cstate) string {
 }
 
 // checkSettleValid checks EV-4 on the settlement of the delivery f of ev, of
-// the tenant g, that the entry at lsn of operation i committed: the
-// delivery is not waiting for a redelivery, its deadline is after the
-// leader time now of the entry, and no SEEK of the tenant committed after
-// the delivery started, unless the event is in the band band out of the
-// Stream.
-func (cc *Checker) checkSettleValid(env Env, lsn logentry.LSN, i int, g cgroup, ev cevent, f consumerkey.ConsumerInflight, band consumerkey.ConsumerBand, now ids.EpochMicros, fromSettle bool) {
+// the tenant g, that the entry at lsn of operation i committed: the committed
+// record is INFLIGHT, and no SEEK of the tenant committed after the delivery
+// started, unless the event is in the band out of the Stream.
+func (cc *Checker) checkSettleValid(env Env, lsn logentry.LSN, i int, g cgroup, ev cevent, f consumerkey.ConsumerInflight, band consumerkey.ConsumerBand, fromSettle bool) {
 	by := "a lone settlement"
 	if !fromSettle && i >= 0 {
 		by = fmt.Sprintf("the transaction of operation %d", env.History.Ops[i].ID)
 	}
-	if f.DueAt <= now {
-		env.Findings.AddViolation("EV-4", "%s settles the delivery %d of the event %s to the Consumer %s at LSN %d, at %d microseconds, and the ack_wait of the delivery passed at %d", by, f.DeliverCount, eventTagOf(env.Streams, ev.id), cc.consumerName(ev.consumer), lsn, now, f.DueAt)
+	if !f.Delivering() {
+		env.Findings.AddViolation("EV-4", "%s settles the event %s of the Consumer %s at LSN %d while its committed state is %s, not INFLIGHT", by, eventTagOf(env.Streams, ev.id), cc.consumerName(ev.consumer), lsn, describeCState(cstate{kind: ckInflight, val: cval{inflight: f}}))
 	}
 	d := cc.deliveries[deliveryKey{ev: ev, token: f.Token}]
 	if d == nil || band == consumerkey.BandOutOfStream {

@@ -266,6 +266,10 @@ func (w *walker) stmt(s Statement) {
 		if n != nil {
 			w.visit(n)
 		}
+	case *PauseBackground:
+		if n != nil {
+			w.visit(n)
+		}
 	case *DropSchedule:
 		if n != nil {
 			w.visit(n)

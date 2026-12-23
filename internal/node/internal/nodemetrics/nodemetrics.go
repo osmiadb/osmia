@@ -530,6 +530,21 @@ func (c *Collector) deliveryTargets() ([]deliveryTarget, error) {
 	return defs, nil
 }
 
+// BackgroundPaused reports whether PAUSE BACKGROUND or --quiesce paused the
+// background work of the instance at the current Meta view.
+func (c *Collector) BackgroundPaused() (bool, error) {
+	meta, err := c.meta.Machine.Views().View()
+	if err != nil {
+		return false, err
+	}
+	control, err := catalog.Get(meta.Get).ControlState()
+	err = errors.Join(err, meta.Close())
+	if err != nil {
+		return false, err
+	}
+	return control.BackgroundPaused, nil
+}
+
 // Outbox returns pause state and per-shard pending/delivered/discarded counters.
 func (c *Collector) Outbox() (metrics.Outbox, error) {
 	meta, err := c.meta.Machine.Views().View()

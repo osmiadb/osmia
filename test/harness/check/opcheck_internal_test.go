@@ -390,3 +390,41 @@ func TestCheckOnlineChangesGrantMovesOnRename(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckOnlineChangesSkipsStampedNonSyncDataEntry(t *testing.T) {
+	frames := alterFrames(t, nil, nil)
+	row, err := tablekey.TableRowPrefix(41, keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Global has synced version 5. A data entry with an older version, and
+	// one with the same version, are not syncs.
+	for i, version := range []logentry.LSN{4, 5} {
+		lsn := logentry.LSN(4 + i)
+		nonSync, err := logentry.EncodeEntry(logentry.Entry{
+			LSN:            lsn,
+			LeaderTime:     time.Unix(2, 0),
+			CatalogVersion: version,
+			Mutations:      []logentry.Mutation{logentry.TablePut{Key: append(row, 1), Value: []byte("v")}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames = append(frames, commitlog.FrameEntry{ShardID: shardmap.GlobalID, LSN: lsn, Data: nonSync})
+	}
+	ops := []history.Op{{
+		ID: 1,
+		Request: &history.Request{
+			Body: history.ExecuteTxRequest{
+				Key:   opt.Some(string(alterKey)),
+				Steps: []history.Step{{SQL: "ALTER TABLE t ADD COLUMN c INT64"}},
+			},
+		},
+		Outcome: history.OK,
+		Invoked: 0,
+		Ended:   1,
+	}}
+	if vs := CheckOnlineChanges(frames, ops, nil); len(vs) != 0 {
+		t.Fatalf("got violations %v, want none for stamped non-sync entry", vs)
+	}
+}

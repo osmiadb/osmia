@@ -22,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/idempotency"
 	"github.com/osmiadb/osmia/test/harness/check/outboxcheck"
 	"github.com/osmiadb/osmia/test/harness/check/probecheck"
+	"github.com/osmiadb/osmia/test/harness/check/quiescecheck"
 	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
@@ -148,6 +149,7 @@ type TxChecker struct {
 	fences    fencecheck.Checker
 	schedules schedulecheck.Checker
 	outbox    *outboxcheck.Checker
+	quiesce   *quiescecheck.Checker
 	findings  checkcore.Findings
 }
 
@@ -173,6 +175,7 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 		consumers:  consumercheck.NewChecker(),
 		fences:     fencecheck.NewChecker(layout),
 		schedules:  schedulecheck.NewChecker(),
+		quiesce:    quiescecheck.NewChecker(consumes),
 	}
 	c.idem.Index().TenantLayout = layout
 	c.findings.EnsureScenes(SceneManagerAndReports, SceneEqualNumbers, SceneInteractiveSameSnapshotPagination, ScenePageStoppedWithNoRow)
@@ -369,7 +372,7 @@ func (c *TxChecker) attribute(commits []history.Commit) ([]txmodel.DecodedCommit
 			Entry:   e,
 			Ch:      ch,
 			Markers: nil,
-			Sync:    e.CatalogVersion > 0 && c.shardOf[cm.LSN] != shardmap.MetaID,
+			Sync:    cm.CatalogSync,
 		}
 		if !d.Sync {
 			d.Markers = ch.Markers(m)
@@ -396,13 +399,17 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 	if d.Sync {
 		// The entry that catches a Data Shard up with a version of the
 		// catalog of Meta, which the checks of the catalog check
-		// (CheckCatalogSync). Only the checks of the Schedules read it.
-		return c.schedules.Apply(c.scheduleEnv(), cm.LSN, -1, schedulecheck.ApplyChanges{
+		// (CheckCatalogSync). The checks of the Schedules and OP-4
+		// (quiescecheck) read it.
+		if err := c.schedules.Apply(c.scheduleEnv(), cm.LSN, -1, schedulecheck.ApplyChanges{
 			SchedState:     ch.SchedState,
 			ScheduleNames:  ch.ScheduleNames,
 			Schedules:      ch.Schedules,
 			DroppedObjects: ch.DroppedObjects,
-		})
+		}); err != nil {
+			return err
+		}
+		return c.applyQuiesce(cm.LSN, e, false, true)
 	}
 	gen := tablecheck.GenRows(c.modelView(), func(yield func(*catalog.Table, []history.Value) bool) {
 		for _, k := range slices.Sorted(maps.Keys(ch.Stored)) {
@@ -549,6 +556,9 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		return err
 	}
 	c.fences.Apply(c.historyIndex(), c.idem.Index(), &c.findings, cm.LSN, batch, ch.Fences, ch.Ranges)
+	if err := c.applyQuiesce(cm.LSN, e, batch >= 0, false); err != nil {
+		return err
+	}
 	if c.outbox != nil {
 		if err := c.outbox.Apply(c.historyIndex(), cm.LSN, batch, outboxcheck.ApplyChanges{
 			Outbox:         ch.Outbox,
@@ -575,4 +585,12 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		c.findings.RecordScene(SceneEqualNumbers, 1)
 	}
 	return nil
+}
+
+func (c *TxChecker) applyQuiesce(lsn logentry.LSN, e logentry.Entry, clientOp, isSync bool) error {
+	shard := c.shardOf[lsn]
+	if shard == "" {
+		shard = shardmap.GlobalID
+	}
+	return c.quiesce.Apply(&c.findings, shard, lsn, e, clientOp, isSync)
 }

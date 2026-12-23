@@ -1,6 +1,7 @@
 package queryprocessor
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -441,4 +442,161 @@ func metaObjectID(t *testing.T, e *multiEnv, name string) uint64 {
 		t.Fatalf("the name %s = %+v, %t, %v", name, target, found, err)
 	}
 	return uint64(target.ID)
+}
+
+func backgroundPausedOf(t *testing.T, l *Processor) bool {
+	t.Helper()
+	rows := query(t, l, "SELECT background_paused FROM system.server").Rows
+	if len(rows) != 1 {
+		t.Fatalf("system.server has %d rows, want 1", len(rows))
+	}
+	return rows[0][0].AsBool()
+}
+
+func metaControlState(t *testing.T, e *multiEnv) catalog.ControlState {
+	t.Helper()
+	v, err := e.router.meta.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	st, err := catalog.Get(v.Get).ControlState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestPauseBackgroundPreservesControlsStampsCommitTimesAndWaitsForShards(t *testing.T) {
+	e := newMultiEnv(t)
+	every := append([]ids.ShardID{shardmap.GlobalID}, shardmap.DefaultDataShardIDs()...)
+	run := func(sql string, changed, bg, outbox bool) {
+		t.Helper()
+		e.router.catchUpCalls = nil
+		res := control(t, e.query, sql)
+		if res != (ControlResult{Changed: changed}) {
+			t.Errorf("%s = %+v, want changed %t", sql, res, changed)
+		}
+		ver, err := e.router.MetaCatalogVersion(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls := e.router.catchUpCalls
+		if len(calls) == 0 || !slices.Equal(calls[len(calls)-1].shardIDs, every) || calls[len(calls)-1].minVersion != ver {
+			t.Errorf("%s caught up %+v, want last %v at %d", sql, calls, every, ver)
+		}
+		if got := backgroundPausedOf(t, e.query); got != bg {
+			t.Errorf("after %s background_paused = %t, want %t", sql, got, bg)
+		}
+		if got := outboxPausedOf(t, e.query); got != outbox {
+			t.Errorf("after %s outbox_paused = %t, want %t", sql, got, outbox)
+		}
+	}
+
+	run("PAUSE OUTBOX", true, false, true)
+	run("PAUSE BACKGROUND", true, true, true)
+	st1 := metaControlState(t, e)
+	if !st1.BackgroundPaused || !st1.BackgroundPausedAtMicros.IsSome() || !st1.OutboxPaused {
+		t.Fatalf("after PAUSE BACKGROUND state = %+v", st1)
+	}
+	pausedAt := st1.BackgroundPausedAtMicros
+
+	// Idempotent PAUSE BACKGROUND keeps BackgroundPausedAtMicros untouched.
+	run("PAUSE BACKGROUND", false, true, true)
+	if st := metaControlState(t, e); st.BackgroundPausedAtMicros != pausedAt {
+		t.Fatalf("no-op PAUSE BACKGROUND mutated BackgroundPausedAtMicros: %+v -> %+v", st1, st)
+	}
+
+	// RESUME/PAUSE OUTBOX preserve BackgroundPaused and BackgroundPausedAtMicros.
+	run("RESUME OUTBOX", true, true, false)
+	if st := metaControlState(t, e); !st.BackgroundPaused || st.BackgroundPausedAtMicros != pausedAt || st.OutboxPaused {
+		t.Fatalf("RESUME OUTBOX clobbered background fields: %+v", st)
+	}
+	run("PAUSE OUTBOX", true, true, true)
+	if st := metaControlState(t, e); !st.BackgroundPaused || st.BackgroundPausedAtMicros != pausedAt || !st.OutboxPaused {
+		t.Fatalf("PAUSE OUTBOX clobbered background fields: %+v", st)
+	}
+
+	// RESUME BACKGROUND clears BackgroundPausedAtMicros, stamps
+	// ScheduleResumeMicros, and preserves OutboxPaused.
+	run("RESUME BACKGROUND", true, false, true)
+	st2 := metaControlState(t, e)
+	if st2.BackgroundPaused || st2.BackgroundPausedAtMicros.IsSome() || !st2.ScheduleResumeMicros.IsSome() || !st2.OutboxPaused {
+		t.Fatalf("after RESUME BACKGROUND state = %+v", st2)
+	}
+	resumeAt := st2.ScheduleResumeMicros
+
+	// Idempotent RESUME BACKGROUND preserves ScheduleResumeMicros.
+	run("RESUME BACKGROUND", false, false, true)
+	if st := metaControlState(t, e); st.ScheduleResumeMicros != resumeAt {
+		t.Fatalf("no-op RESUME BACKGROUND mutated ScheduleResumeMicros: %+v -> %+v", st2, st)
+	}
+
+	// RESUME OUTBOX preserves ScheduleResumeMicros.
+	run("RESUME OUTBOX", true, false, false)
+	if st := metaControlState(t, e); st.BackgroundPaused || st.ScheduleResumeMicros != resumeAt || st.OutboxPaused {
+		t.Fatalf("RESUME OUTBOX clobbered ScheduleResumeMicros: %+v", st)
+	}
+}
+
+func TestResumeBackgroundCatchesUpPauseVersionBeforeCommit(t *testing.T) {
+	e := newMultiEnv(t)
+	every := append([]ids.ShardID{shardmap.GlobalID}, shardmap.DefaultDataShardIDs()...)
+	control(t, e.query, "PAUSE BACKGROUND")
+	pauseVer, err := e.router.MetaCatalogVersion(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pausedAt := metaControlState(t, e).BackgroundPausedAtMicros
+
+	// Cancel catch-up during RESUME BACKGROUND: Meta must stay paused with
+	// BackgroundPausedAtMicros intact, and retrying after recovery succeeds.
+	e.router.catchUpCalls = nil
+	e.router.onCatchUp = func(_ context.Context) error {
+		if st := metaControlState(t, e); !st.BackgroundPaused || st.BackgroundPausedAtMicros != pausedAt {
+			t.Errorf("state changed before pre-resume catch-up finished: %+v", st)
+		}
+		return errors.New("catch-up canceled")
+	}
+	if _, err := e.query.Control(t.Context(), "RESUME BACKGROUND", nil, internalcap.MintLoopbackControl()); err == nil {
+		t.Fatal("RESUME BACKGROUND succeeded despite failed pre-resume catch-up")
+	}
+	if st := metaControlState(t, e); !st.BackgroundPaused || st.BackgroundPausedAtMicros != pausedAt {
+		t.Fatalf("failed pre-resume catch-up mutated Meta state: %+v", st)
+	}
+
+	// Verify the pre-resume catch-up targeted pauseVer before resume commits,
+	// and the post-resume catch-up targeted the higher resume version.
+	e.router.catchUpCalls = nil
+	var observedDuringCatchUp []bool
+	e.router.onCatchUp = func(_ context.Context) error {
+		observedDuringCatchUp = append(observedDuringCatchUp, metaControlState(t, e).BackgroundPaused)
+		return nil
+	}
+	res := control(t, e.query, "RESUME BACKGROUND")
+	e.router.onCatchUp = nil
+	if res != (ControlResult{Changed: true}) {
+		t.Fatalf("RESUME BACKGROUND retry = %+v, want Changed=true", res)
+	}
+	resumeVer, err := e.router.MetaCatalogVersion(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumeVer <= pauseVer {
+		t.Fatalf("resumeVer=%d <= pauseVer=%d", resumeVer, pauseVer)
+	}
+	calls := e.router.catchUpCalls
+	if len(calls) < 2 {
+		t.Fatalf("catchUpCalls = %+v, want pre-resume and post-resume calls", calls)
+	}
+	pre, post := calls[len(calls)-2], calls[len(calls)-1]
+	if pre.minVersion != pauseVer || !slices.Equal(pre.shardIDs, every) {
+		t.Fatalf("pre-resume catch-up = %+v, want pauseVer=%d on %v", pre, pauseVer, every)
+	}
+	if post.minVersion != resumeVer || !slices.Equal(post.shardIDs, every) {
+		t.Fatalf("post-resume catch-up = %+v, want resumeVer=%d on %v", post, resumeVer, every)
+	}
+	if len(observedDuringCatchUp) < 2 || !observedDuringCatchUp[len(observedDuringCatchUp)-2] || observedDuringCatchUp[len(observedDuringCatchUp)-1] {
+		t.Fatalf("BackgroundPaused during catch-up calls = %v, want true before commit and false after commit", observedDuringCatchUp)
+	}
 }

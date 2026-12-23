@@ -25,10 +25,12 @@ import (
 
 // testSet is a ConsumerSet of the tests.
 type testSet struct {
-	catalog      logentry.LSN
-	byStream     map[logentry.StreamID][]ids.ObjectID
-	consumers    map[ids.ObjectID]Consumer
-	outboxPaused bool
+	catalog              logentry.LSN
+	byStream             map[logentry.StreamID][]ids.ObjectID
+	consumers            map[ids.ObjectID]Consumer
+	outboxPaused         bool
+	backgroundPaused     bool
+	scheduleResumeMicros opt.Val[ids.EpochMicros]
 }
 
 func newTestSet() *testSet {
@@ -49,6 +51,10 @@ func (s *testSet) Consumer(id ids.ObjectID) (Consumer, bool) {
 
 func (s *testSet) OutboxPaused() bool { return s.outboxPaused }
 
+func (s *testSet) BackgroundPaused() bool { return s.backgroundPaused }
+
+func (s *testSet) ScheduleResumeMicros() opt.Val[ids.EpochMicros] { return s.scheduleResumeMicros }
+
 func (s *testSet) OfTenantType(typeID ids.TenantTypeID) []ids.ObjectID {
 	var out []ids.ObjectID
 	for _, id := range slices.Sorted(maps.Keys(s.consumers)) {
@@ -61,7 +67,11 @@ func (s *testSet) OfTenantType(typeID ids.TenantTypeID) []ids.ObjectID {
 
 // add returns a copy of s with the Consumer c.
 func (s *testSet) add(c Consumer) *testSet {
-	n := &testSet{catalog: s.catalog, byStream: map[logentry.StreamID][]ids.ObjectID{}, consumers: maps.Clone(s.consumers), outboxPaused: s.outboxPaused}
+	n := &testSet{
+		catalog: s.catalog, byStream: map[logentry.StreamID][]ids.ObjectID{},
+		consumers: maps.Clone(s.consumers), outboxPaused: s.outboxPaused,
+		backgroundPaused: s.backgroundPaused, scheduleResumeMicros: s.scheduleResumeMicros,
+	}
 	for k, v := range s.byStream {
 		n.byStream[k] = slices.Clone(v)
 	}
@@ -819,14 +829,8 @@ func TestTheDeliveriesKeepTheRulesOfTheStateOfAConsumer(t *testing.T) {
 					d := m.receipt[id]
 					action := []commitrequest.SettleAction{commitrequest.SettleAck, commitrequest.SettleNak, commitrequest.SettleTerm, commitrequest.SettleExtend}[rnd.IntN(4)]
 					err := e.settle(t, c, d, action, time.Duration(rnd.IntN(3))*time.Second, action == commitrequest.SettleNak)
-					if m.expired(e, id) {
-						if !hasReason(err, reasons.ReceiptInvalid) {
-							t.Fatalf("step %d: a settlement of a delivery past its deadline = %v, want RECEIPT_INVALID", step, err)
-						}
-						continue
-					}
 					if err != nil {
-						t.Fatalf("step %d: a settlement of a delivery in process: %v", step, err)
+						t.Fatalf("step %d: a settlement of an INFLIGHT delivery before expiry: %v", step, err)
 					}
 					switch {
 					case action == commitrequest.SettleAck:
@@ -975,24 +979,27 @@ func TestTheBackoffOfANakDoublesWithItsJitter(t *testing.T) {
 	}
 }
 
-// The ack_wait of a delivery passes: the receipt is no longer valid, and
-// the event waits for a redelivery after the backoff of its deliveries, as a
-// NAK with no delay does: no delivery takes it before the backoff, and the
-// next one after it counts one more delivery. A delivery that reaches
-// max_deliver moves to the DLQ, which holds its position.
+// An INFLIGHT receipt stays valid after ack_wait elapses until ConsumerExpire
+// commits; once ConsumerExpire transitions it to retry waiting, the receipt is
+// invalid and the event waits for backoff before redelivery. A delivery that
+// reaches max_deliver moves to the DLQ, which holds its position.
 func TestAnExpiredDeliveryWaitsForItsBackoffAndMaxDeliverMovesItToTheDLQ(t *testing.T) {
 	c := testConsumer(10, 1)
 	c.MaxDeliver = 2
 	e := newConsumerEnv(newTestSet().add(c))
-	e.mustCommit(t, e.event(1, "a", ""))
-	d := e.deliver(t, c, 1)[0]
+	e.mustCommit(t, e.event(1, "a", ""), e.event(1, "b", ""))
+	ds := e.deliver(t, c, 2)
+	d := ds[0]
 	e.clk.add(10 * time.Second)
-	if err := e.settle(t, c, d, commitrequest.SettleAck, 0, false); !hasReason(err, reasons.ReceiptInvalid) {
-		t.Fatalf("an ACK at the deadline = %v, want RECEIPT_INVALID", err)
+	if err := e.settle(t, c, ds[1], commitrequest.SettleAck, 0, false); err != nil {
+		t.Fatalf("an ACK of an INFLIGHT delivery before expiry = %v, want nil", err)
 	}
 	expiredAt := e.clk.now.UnixMicro()
 	if again := e.deliver(t, c, 1); len(again) != 0 {
 		t.Fatalf("the deliveries at the deadline are %+v, want none before the backoff", again)
+	}
+	if err := e.settle(t, c, d, commitrequest.SettleAck, 0, false); !hasReason(err, reasons.ReceiptInvalid) {
+		t.Fatalf("an ACK after expiry committed = %v, want RECEIPT_INVALID", err)
 	}
 	st := e.checkConsumer(t, c)
 	var f consumerkey.ConsumerInflight
@@ -2149,15 +2156,11 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 				}
 			}
 			err := e.settle(t, c, ev.receipt, action, delay, hasDelay)
-			if ev.dueAt <= now {
-				if !hasReason(err, reasons.ReceiptInvalid) {
-					t.Fatalf("step %d: settle of expired delivery %x = %v, want RECEIPT_INVALID", step, ev.id, err)
-				}
-				m.reached["settlement of an expired delivery"]++
-				continue
-			}
 			if err != nil {
-				t.Fatalf("step %d: settle of live delivery %x = %v", step, ev.id, err)
+				t.Fatalf("step %d: settle of INFLIGHT delivery %x = %v", step, ev.id, err)
+			}
+			if ev.dueAt <= now {
+				m.reached["settlement of an expired delivery"]++
 			}
 			switch {
 			case action == commitrequest.SettleAck:

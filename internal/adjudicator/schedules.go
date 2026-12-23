@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -69,12 +70,13 @@ type ScheduleFiring struct {
 	AnchorMicros ids.EpochMicros
 }
 
-// Next returns the next scheduled time of the firing f whose state is st:
-// the first time of its cron expression after the anchor and after the last
-// counted time. ok is false when no time comes. A time that is not after
-// the leader time is due, or waits for room.
-func (f ScheduleFiring) Next(st streamkey.ScheduleState) (next ids.EpochMicros, ok bool) {
-	return cronNext(f.Cron, baseline(f.AnchorMicros, st))
+// Next returns the next scheduled time of the firing f whose state is st and
+// whose instance resume time is resume: the first time of its cron expression
+// after the anchor, after resume, and after the last counted time. ok is false
+// when no time comes. A time that is not after the leader time is due, or
+// waits for room.
+func (f ScheduleFiring) Next(st streamkey.ScheduleState, resume opt.Val[ids.EpochMicros]) (next ids.EpochMicros, ok bool) {
+	return cronNext(f.Cron, baseline(f.AnchorMicros, resume, st))
 }
 
 // cronNext returns the first scheduled time of s after after, as
@@ -174,12 +176,17 @@ func (d *scheduleDecider) skip(id ids.ObjectID, f *runFiring, last ids.EpochMicr
 }
 
 // baseline returns the time after which the firing counts the scheduled
-// times: the anchor, or the last counted time when that is later.
-func baseline(anchor ids.EpochMicros, st streamkey.ScheduleState) ids.EpochMicros {
-	if st.HasLastScheduled {
-		return max(anchor, st.LastScheduledMicros)
+// times: the latest of the anchor, the last RESUME BACKGROUND commit time, and
+// the last counted time.
+func baseline(anchor ids.EpochMicros, resume opt.Val[ids.EpochMicros], st streamkey.ScheduleState) ids.EpochMicros {
+	base := anchor
+	if r, ok := resume.Get(); ok {
+		base = max(base, r)
 	}
-	return anchor
+	if st.HasLastScheduled {
+		base = max(base, st.LastScheduledMicros)
+	}
+	return base
 }
 
 // stillRunning reports whether the last tick of the firing of the Schedule
@@ -215,6 +222,9 @@ func (d *scheduleDecider) fire(op commitrequest.ScheduleFire) kvstage.Step[struc
 	if !found || !def.Limits.IsSchedule || def.Stream != logentry.StreamID(op.Schedule) {
 		return kvstage.Ready(struct{}{})
 	}
+	if d.set.BackgroundPaused() && !defectOn(defectBackgroundPausedIgnored) {
+		return kvstage.Ready(struct{}{})
+	}
 	fd := def.Firing
 	if fd.Paused && !defectOn(defectFiresWhilePaused) {
 		return kvstage.Ready(struct{}{})
@@ -224,7 +234,7 @@ func (d *scheduleDecider) fire(op commitrequest.ScheduleFire) kvstage.Step[struc
 	if !ok {
 		return ab.Into[struct{}]()
 	}
-	base := baseline(fd.AnchorMicros, f.state)
+	base := baseline(fd.AnchorMicros, d.set.ScheduleResumeMicros(), f.state)
 	count, latest := cronAdvance(fd.Cron, base, d.now)
 	if count == 0 && defectOn(defectFiresBeforeScheduledAt) {
 		if next, ok := cronNext(fd.Cron, base); ok {
@@ -324,7 +334,7 @@ func (d *scheduleDecider) liquidate(op commitrequest.ScheduleLiquidate) kvstage.
 	}
 	changed := f.state.BlockedReason != streamkey.BlockedNone
 	f.state.BlockedReason = streamkey.BlockedNone
-	if count, latest := cronAdvance(old, baseline(op.OldAnchorMicros, f.state), op.UpToMicros); count > 0 {
+	if count, latest := cronAdvance(old, baseline(op.OldAnchorMicros, opt.None[ids.EpochMicros](), f.state), op.UpToMicros); count > 0 {
 		running, ab, ok := d.stillRunning(op.Schedule, f.state).Unwrap()
 		if !ok {
 			return ab.Into[struct{}]()

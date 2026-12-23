@@ -247,36 +247,59 @@ func TestRunFaultsReportsAnAcknowledgedEventDeliveredAgain(t *testing.T) {
 	}))
 }
 
-// TestRunFaultsReportsASettlementAfterItsAckWait runs an ACK of a delivery
-// of c_fan after its ack_wait passed, with a defect of the Adjudicator: a
-// settlement of a delivery whose ack_wait passed still takes effect. The
-// worker keeps the delivery, moves the clock past its deadline, and ACKs it,
-// and the check of the Consumers reports EV-4 for the settlement that
-// commits after the deadline of its delivery. The server holds the end of
-// the deliveries whose ack_wait passed until the ACK returned, so the ACK
-// comes before the end of its delivery in every run.
+// TestRunFaultsReportsASettlementAfterItsAckWait verifies that settling an
+// INFLIGHT delivery whose ack_wait elapsed before ConsumerExpire commits
+// succeeds, and that with ack_after_expiry enabled, settling a delivery already
+// transitioned to retry waiting (max_deliver > 1) commits and consumercheck
+// reports EV-4.
 func TestRunFaultsReportsASettlementAfterItsAckWait(t *testing.T) {
 	checkDefect(t, "ack_after_expiry", ofInvariant("EV-4"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
 		if err := d.holdExpiry(true); err != nil {
 			return err
 		}
-		if err := d.send(ctx, d.events(d.l.Tenants[0], workload.CwJobType, 1, 8, "")); err != nil {
+		if err := d.send(ctx, d.events(d.l.Tenants[0], workload.CwJobType, 2, 8, "")); err != nil {
 			return err
 		}
 		if err := d.open(ctx); err != nil {
 			return err
 		}
-		got, err := d.take(1)
+		got, err := d.take(2)
 		if err != nil {
+			return err
+		}
+		// Close the Consume stream before expiring got[1] so no spare credit
+		// can redeliver it after it moves to retry waiting.
+		if err := d.cw.closeConn(); err != nil {
 			return err
 		}
 		if err := d.advance(consumerJump); err != nil {
 			return err
 		}
-		if err := d.settle(ctx, history.SettleAck, got...); err != nil {
+		// While expiry is held, the INFLIGHT receipt of got[0] stays valid.
+		before := d.s.rec.consumeCount()
+		if err := d.settle(ctx, history.SettleAck, got[0]); err != nil {
 			return err
 		}
-		return d.holdExpiry(false)
+		recs := d.s.rec.consumeHistory()
+		if len(recs) != before+1 || recs[before].Kind != history.ConsumeSettle || recs[before].Settle == nil {
+			return fmt.Errorf("expected one ConsumeSettle record for got[0], got %d records", len(recs)-before)
+		}
+		sr := recs[before].Settle
+		if sr.Outcome != history.OK || sr.Reason != "" || len(sr.Reasons) != 1 || sr.Reasons[0] != "" || sr.Error != "" {
+			return fmt.Errorf("settlement of INFLIGHT got[0] while expiry held = (outcome=%s reason=%q reasons=%q error=%q), want OK with empty reason", sr.Outcome, sr.Reason, sr.Reasons, sr.Error)
+		}
+		if err := d.holdExpiry(false); err != nil {
+			return err
+		}
+		// Advance past the stream upkeep sweep interval so a pass that already
+		// ran while delivery_expiry_hold was enabled wakes and expires got[1].
+		if err := d.advance(time.Minute); err != nil {
+			return err
+		}
+		if err := d.expired(ctx); err != nil {
+			return err
+		}
+		return d.settle(ctx, history.SettleAck, got[1])
 	}))
 }
 

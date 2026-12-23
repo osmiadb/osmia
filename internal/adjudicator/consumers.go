@@ -108,6 +108,13 @@ type ConsumerSet interface {
 	// OutboxPaused reports whether PAUSE OUTBOX paused the delivery of the
 	// events of EMIT ASYNC INTO at the catalog version of the set.
 	OutboxPaused() bool
+	// BackgroundPaused reports whether PAUSE BACKGROUND or --quiesce paused
+	// the autonomous background work of the instance at the catalog version of
+	// the set.
+	BackgroundPaused() bool
+	// ScheduleResumeMicros returns the commit time of the last RESUME
+	// BACKGROUND that cleared BackgroundPaused, if any.
+	ScheduleResumeMicros() opt.Val[ids.EpochMicros]
 }
 
 // noConsumers is the set of a shard with no source of Consumers.
@@ -118,6 +125,10 @@ func (noConsumers) Stream(logentry.StreamID) ([]ids.ObjectID, bool) { return nil
 func (noConsumers) Consumer(ids.ObjectID) (Consumer, bool)          { return Consumer{}, false }
 func (noConsumers) OfTenantType(ids.TenantTypeID) []ids.ObjectID    { return nil }
 func (noConsumers) OutboxPaused() bool                              { return false }
+func (noConsumers) BackgroundPaused() bool                          { return false }
+func (noConsumers) ScheduleResumeMicros() opt.Val[ids.EpochMicros] {
+	return opt.None[ids.EpochMicros]()
+}
 
 // inflightCap returns the most events in process of the tenant tenant of c:
 // MaxInflightPerTenant for a tenant, and MaxInflight for the events with no

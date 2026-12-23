@@ -71,6 +71,13 @@ func (a *Adjudicator) promoteDue(ctx context.Context, pre *preloaded, now time.T
 	if pre.streams == nil {
 		return false, nil
 	}
+	r, ok := a.streams.newRun(pre.streams, now, 0)
+	if !ok {
+		return true, nil
+	}
+	if r.str.set.BackgroundPaused() && !defectOn(defectBackgroundPausedIgnored) {
+		return false, nil
+	}
 	for _, id := range pre.streams.streams {
 		for {
 			run, err := a.streams.prepare([]commitrequest.StreamOp{commitrequest.StreamPromote{Stream: id}}, pre.streams, now, fenceStep{}, outboxStep{})

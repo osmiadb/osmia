@@ -462,7 +462,7 @@ Go の型検査では防げない誤りを抑えるため、静的解析で次�
   * `UUID` は標準 `uuid` を基底型・`uuidv4()`・出力・比較に使い、小文字 36 文字の厳密パースと、単調なリーダー時計に連動する `uuidv7()` 生成だけを薄いヘルパーで持つ。標準の `uuid.Parse` は波括弧、`urn:uuid:`、ハイフンなしの形も受け付けるので、パースの前に形を確かめる。
   * IANA Time Zone Database（`zoneinfo.zip` と版番号）は `internal/tzdata/` に同梱して `//go:embed` で組み込む。`time.Time.ZoneBounds()` を使った共通のローカル時刻解決ヘルパーを置き、`TIMESTAMP`、`DATE` 変換、`cron` の夏時間規則を統一して扱う。`cron` のパーサとスケジュール計算はビットマスク表現で自作する。
 * **認証・観測・バックアップ・CLI：**
-  * JWT / JWKS：Go 標準ライブラリの `auth/jose` と、発行元ごとに独立した `node/internal/jwks` キャッシュ。
+  * JWT / JWKS：Go 標準ライブラリだけで実装した `queryprocessor/auth/jose` と、発行元ごとに独立した `node/internal/jwks` キャッシュ。
   * 監視・ログ：`github.com/prometheus/client_golang`（独自 `Registry` で仕様外の指標を出さない）と、標準 `log/slog` の専用ラッパー。
   * バックアップ：`github.com/aws/aws-sdk-go-v2`（`config` と `service/s3`）およびローカル `file://` を共通の `BackupStore` で抽象化する。バックアップファイル自体が CRC32C を持つため、S3 クライアントは `AWS_REQUEST_CHECKSUM_CALCULATION` と `AWS_RESPONSE_CHECKSUM_VALIDATION` が未設定のとき `WhenRequired` を既定とし（Cloudflare R2 などの S3 互換ストレージで追加のトレーラチェックサムによる非互換を起こさないため）、`If-None-Match: *` 付き `PUT` の競合応答は `412 Precondition Failed` と `409 ConditionalRequestConflict` の両方を受けて印を読み直す。
   * CLI・設定：`github.com/spf13/cobra`、`github.com/pelletier/go-toml/v2`（`DisallowUnknownFields`）＋自前設定ローダー、`github.com/reeflective/readline`、`github.com/mattn/go-runewidth`。

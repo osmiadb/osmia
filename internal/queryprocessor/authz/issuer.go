@@ -2,10 +2,12 @@ package authz
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"net/url"
 	"strings"
 	"unicode/utf8"
+	"unique"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -135,12 +137,14 @@ func (u JWKSURL) IsZero() bool { return u.raw == "" }
 // single source of truth.
 const SubjectMaxBytes = keyspace.FenceCallerSubjectMaxBytes
 
-// Subject holds a validated JWT sub claim or token issuer subject pin. Its
-// String and GoString methods return a fixed redacted marker. msgcheck taints
-// Subject and any string extracted via CatalogText so subjects never reach
-// errors or non-audit logs. Only ForAudit (restricted by msgcheck to
-// internal/queryprocessor) produces an AuditSubject suitable for audit events.
-type Subject struct{ s string }
+// Subject holds a validated JWT sub claim or token issuer subject pin inside a
+// unique.Handle[string] so fmt verbs cannot print its raw bytes even when
+// nested inside another struct. Its String and GoString methods return a fixed
+// redacted marker. msgcheck taints Subject and any string extracted via
+// CatalogText so subjects never reach errors or non-audit logs. Only ForAudit
+// (restricted by msgcheck to internal/queryprocessor) produces an AuditSubject
+// suitable for audit events.
+type Subject struct{ h unique.Handle[string] }
 
 // ParseSubject validates that s is non-empty valid UTF-8 of at most
 // SubjectMaxBytes bytes and returns a Subject.
@@ -149,25 +153,36 @@ func ParseSubject(s string) (Subject, error) {
 		return Subject{}, err
 	}
 	if len(s) > SubjectMaxBytes {
-		return Subject{}, errors.New("subject exceeds maximum length of 1024 bytes")
+		return Subject{}, fmt.Errorf("subject has %d bytes, more than the limit of %d bytes", len(s), SubjectMaxBytes)
 	}
-	return Subject{s: s}, nil
+	return Subject{h: unique.Make(s)}, nil
 }
 
-// EqualString reports whether s equals raw byte for byte.
-func (s Subject) EqualString(raw string) bool { return s.s == raw }
+// EqualString reports whether s equals raw byte for byte. A zero Subject
+// always returns false.
+func (s Subject) EqualString(raw string) bool {
+	if s.IsZero() {
+		return false
+	}
+	return s.h.Value() == raw
+}
 
 // CatalogText returns the underlying subject text for catalog persistence,
 // tenant fence encoding, and system.token_issuers rendering. msgcheck taints
 // callers of CatalogText because its receiver Subject is a data type.
-func (s Subject) CatalogText() string { return s.s }
+func (s Subject) CatalogText() string {
+	if s.IsZero() {
+		return ""
+	}
+	return s.h.Value()
+}
 
 // ForAudit returns an AuditSubject carrying s for audit log events. msgcheck
 // restricts calls to internal/queryprocessor.
-func (s Subject) ForAudit() AuditSubject { return AuditSubject(s) }
+func (s Subject) ForAudit() AuditSubject { return AuditSubject{s: s.CatalogText()} }
 
 // IsZero reports whether s is the zero Subject.
-func (s Subject) IsZero() bool { return s.s == "" }
+func (s Subject) IsZero() bool { return s.h == (unique.Handle[string]{}) }
 
 // String returns a fixed redacted text, never the subject bytes.
 func (Subject) String() string { return redacted }

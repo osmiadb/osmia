@@ -96,7 +96,7 @@ CREATE TOKEN ISSUER billing_bff_workload FOR 'https://accounts.google.com' WITH 
 
 * **複数の `TOKEN ISSUER` と一意解決の排他規則（`(issuer, audience)` 曖昧性の排除）：**
   * 同じ外部 IdP（同じ `issuer` URL）を複数のサービスアカウント（`subject` 固定の M2M OIDC）や用途別 `audience` で安全に共有できるよう、`issuer` 単体の一意制約は課さない。また 1 インスタンスあたりの `TOKEN ISSUER` 数には上限がある（[上限](limits.ja.md#大きさと時間の上限)）。
-  * 代わりに、任意の JWT `(iss, aud, sub)` に対して照合すべき `TOKEN ISSUER` が常に高々 1 個に定まるよう、同じ `(issuer, audience)` の組を持つ複数の `TOKEN ISSUER` は、① `subject IS NULL` の発行元が **1 個だけ**あるか、② **すべて `subject IS NOT NULL`** で互いに異なる `subject` を持つかのどちらかだけを許す。同じ `(issuer, audience)` に `subject IS NULL` と `subject IS NOT NULL` を混在させる操作、または同じ `(issuer, audience, subject)` を重複させる操作は、`CREATE`・`ALTER` の時点でエラー（`INVALID_REQUEST`）とする。配列の `aud` を持つ JWT が複数の `TOKEN ISSUER` に同時に一致した場合は、認証の 8 段階目（`audience_ambiguous`）で拒否する。
+  * 代わりに、単一の `aud` 値を持つ任意の JWT `(iss, aud, sub)` に対して照合すべき `TOKEN ISSUER` が常に高々 1 個に定まるよう、同じ `(issuer, audience)` の組を持つ複数の `TOKEN ISSUER` は、① `subject IS NULL` の発行元が **1 個だけ**あるか、② **すべて `subject IS NOT NULL`** で互いに異なる `subject` を持つかのどちらかだけを許す。同じ `(issuer, audience)` に `subject IS NULL` と `subject IS NOT NULL` を混在させる操作、または同じ `(issuer, audience, subject)` を重複させる操作は、`CREATE`・`ALTER` の時点でエラー（`INVALID_REQUEST`）とする。配列の `aud` を持つ JWT が複数の `TOKEN ISSUER` に同時に一致した場合は、認証の 8 段階目（`audience_ambiguous`）で拒否する。
 * **環境別認証マニフェスト（`auth.toml`）と宣言的同期：**
   * 静的トークン（`TOKEN`、初期管理者用の予約名 `admin` を除く）と外部 JWT 発行元（`TOKEN ISSUER`）は環境ごとに検証子や URL・`audience`・`subject` が異なるため、`schema.sql` と共有の `migrations/*.sql` には書かず（[スキーマの宣言](migrations.ja.md#スキーマの宣言)）、環境変数を型付きで参照できる専用マニフェスト `auth.toml` で宣言して [`osmia auth check` と `osmia auth sync`](cli.ja.md#osmia-auth) によって静的なスキーマ整合検査と追加・変更・削除の単一 `ExecuteCatalogTx` 収束を行う。環境ごとに汎用 SQL スクリプトを流す仕組みは設けない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)、[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
 * **署名・時刻・JWKS 取得：**
@@ -132,7 +132,7 @@ CREATE TOKEN ISSUER billing_bff_workload FOR 'https://accounts.google.com' WITH 
   5. `issuer_unknown`：JWT ペイロードの `iss` が文字列として存在しないか、その `issuer` を持つ `TOKEN ISSUER` が 1 つもない。
   6. `audience_mismatch`：`iss` が一致する `TOKEN ISSUER` の中に、JWT の `aud` と一致する `audience` を持つものが 1 つもない。
   7. `subject_mismatch`：`(iss, aud)` が一致する `TOKEN ISSUER` はあるが、JWT に文字列の `sub` がないか、どの `subject` 条件とも一致しない。
-  8. `audience_ambiguous`：配列の `aud` が複数の `TOKEN ISSUER` に同時に一致した（またはその他の理由で複数候補が一致した）。
+  8. `audience_ambiguous`：配列の `aud` が複数の `TOKEN ISSUER` に同時に一致した。
   9. `issuer_keys_unavailable`：一致した `TOKEN ISSUER` の公開鍵をまだ一度も取得できていない（クライアントには `UNAUTHENTICATED` ではなく `UNAVAILABLE` の `ISSUER_KEYS_UNAVAILABLE` を返し、公式 SDK に再試行させる）。
   10. `key_unknown`：ヘッダの `alg` が許可外、または JWKS に一致する `kid` / 鍵種別（RSA 2048 ビット以上等）がない。
   11. `signature_invalid`：JWS 署名の検証に失敗した。

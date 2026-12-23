@@ -13,9 +13,12 @@
 //     fields are unexported and populated only by ParseRoleName,
 //     ParseTokenName, ParseIssuerName, or the built-in role constructors, all
 //     satisfying types.CheckName.
-//   - TokenDigest holds an unexported [32]byte digest and Subject holds an
-//     unexported validated sub string; both define redacted String and
-//     GoString methods so their bytes do not leak through formatting.
+//   - TokenDigest holds an unexported [32]byte digest and defines redacted
+//     String and GoString methods. Subject holds an unexported
+//     unique.Handle[string] for a validated sub string and defines redacted
+//     String and GoString methods, so its bytes do not leak even when nested
+//     inside formatted values such as opt.Val, IssuerEntry, Credential, or
+//     Principal.
 //     Subject.ForAudit produces AuditSubject (implementing dberr.Named) solely
 //     for audit events and is restricted by msgcheck to internal/queryprocessor.
 //   - Static tokens and external JWT issuers are identified by their catalog

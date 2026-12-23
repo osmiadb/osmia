@@ -339,17 +339,39 @@ func TestIssuerValueTypesAndSubjectRedaction(t *testing.T) {
 	if _, err := ParseSubject("bad\xff"); err == nil {
 		t.Fatal("ParseSubject accepted invalid UTF-8")
 	}
-	if _, err := ParseSubject(strings.Repeat("a", SubjectMaxBytes+1)); err == nil {
+	tooLong := strings.Repeat("a", SubjectMaxBytes+1)
+	if _, err := ParseSubject(tooLong); err == nil {
 		t.Fatal("ParseSubject accepted 1025 bytes")
+	} else {
+		wantActual := fmt.Sprintf("%d", len(tooLong))
+		wantLimit := fmt.Sprintf("%d", SubjectMaxBytes)
+		if !strings.Contains(err.Error(), wantActual) || !strings.Contains(err.Error(), wantLimit) || strings.Contains(err.Error(), tooLong) {
+			t.Fatalf("ParseSubject(1025 bytes) error = %q, want actual %s, limit %s, and no subject bytes", err.Error(), wantActual, wantLimit)
+		}
 	}
 	maxSub := strings.Repeat("é", SubjectMaxBytes/2)
 	sub, err := ParseSubject(maxSub)
 	if err != nil || sub.IsZero() || !sub.EqualString(maxSub) || sub.EqualString("other") || sub.CatalogText() != maxSub {
 		t.Fatalf("ParseSubject(max) mismatch: err=%v zero=%t", err, sub.IsZero())
 	}
-	secretSub, err := ParseSubject("secret-subject-value")
+	secretText := "secret-subject-value"
+	secretSub, err := ParseSubject(secretText)
 	if err != nil {
 		t.Fatal(err)
+	}
+	secretSubCopy, err := ParseSubject(strings.Clone(secretText))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secretSub != secretSubCopy {
+		t.Fatal("equal subjects from distinct ParseSubject calls must compare equal")
+	}
+	if secretSub == sub {
+		t.Fatal("distinct subjects must not compare equal")
+	}
+	var zeroSub Subject
+	if !zeroSub.IsZero() || zeroSub.CatalogText() != "" || zeroSub.EqualString("") || zeroSub.EqualString(secretText) || zeroSub.ForAudit().IdentName() != "" {
+		t.Fatal("zero Subject must fail closed without panicking")
 	}
 	for _, out := range []string{
 		secretSub.String(),
@@ -359,11 +381,61 @@ func TestIssuerValueTypesAndSubjectRedaction(t *testing.T) {
 		fmt.Sprintf("%#v", secretSub),
 		fmt.Sprintf("%s", any(secretSub)),
 	} {
-		if out != redacted || strings.Contains(out, "secret-subject-value") {
+		if out != redacted || strings.Contains(out, secretText) {
 			t.Fatalf("Subject formatted as %q, want %q", out, redacted)
 		}
 	}
-	if audit := secretSub.ForAudit(); audit.IdentName() != "secret-subject-value" || audit.String() != "secret-subject-value" {
+	issName, err := ParseIssuerName("portal_auth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksURL, err := ParseJWKSURL("https://idp.example.com/.well-known/jwks.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aud, err := ParseAudience("osmia-api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := IssuerEntry{
+		ID:         11,
+		Name:       issName,
+		Issuer:     ic,
+		JWKSURL:    jwksURL,
+		Audience:   aud,
+		Subject:    opt.Some(secretSub),
+		Roles:      []RoleName{RoleMonitor()},
+		Generation: 1,
+	}
+	jwtCred, err := NewJWTCredential(11, issName, 1, secretSub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	principal, err := NewPrincipal(PrincipalSpec{
+		Credential: opt.Some(jwtCred),
+		Scope:      UnboundScope(),
+		Roles:      []RoleName{RoleMonitor()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		val  any
+	}{
+		{"zero Subject", zeroSub},
+		{"opt.Some(Subject)", opt.Some(secretSub)},
+		{"IssuerEntry", entry},
+		{"Credential", jwtCred},
+		{"Principal", principal},
+	} {
+		for _, verb := range []string{"%v", "%+v", "%#v"} {
+			if out := fmt.Sprintf(verb, tc.val); strings.Contains(out, secretText) {
+				t.Fatalf("%s formatted with %s leaked raw subject: %q", tc.name, verb, out)
+			}
+		}
+	}
+	if audit := secretSub.ForAudit(); audit.IdentName() != secretText || audit.String() != secretText {
 		t.Fatalf("ForAudit mismatch: %q", audit.IdentName())
 	}
 }

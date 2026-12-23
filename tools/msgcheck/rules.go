@@ -54,6 +54,8 @@ func isDataPkgType(p, n string) bool {
 		return n == "Timestamp" || n == "Date" || n == "Interval"
 	case moduleInternal + "queryprocessor/sql/syntax":
 		return n == "LiteralText"
+	case moduleInternal + "format/keyspace":
+		return n == "FenceCaller"
 	case moduleInternal + "format/keyspace/streamkey":
 		return n == "ReceiptToken"
 	case moduleInternal + "format/logentry":
@@ -111,6 +113,8 @@ func isSafeCall(fn *types.Func) bool {
 			return k.name == "Number" && slices.Contains([]string{"Digits", "integerDigits", "scale"}, fn.Name())
 		case moduleInternal + "queryprocessor/sql/syntax":
 			return k.name == "LiteralText" && (fn.Name() == "Len" || fn.Name() == "IsEmpty")
+		case moduleInternal + "format/keyspace":
+			return k.name == "FenceCaller" && (fn.Name() == "TokenName" || fn.Name() == "IssuerName")
 		case moduleInternal + "format/keyspace/streamkey":
 			return (k.name == "StreamTenantStats" || k.name == "StreamShardStats") && fn.Name() == "Events"
 		case moduleInternal + "format/logentry":

@@ -13,9 +13,9 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-func mustFenceCaller(t *testing.T, tokenName, issuerName opt.Val[string]) keyspace.FenceCaller {
+func mustFenceCaller(t *testing.T, tokenName, issuerName, subject opt.Val[string]) keyspace.FenceCaller {
 	t.Helper()
-	c, err := keyspace.NewFenceCaller(tokenName, issuerName, opt.None[string]())
+	c, err := keyspace.NewFenceCaller(tokenName, issuerName, subject)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +182,7 @@ func TestTheAdjudicatorStartsWithTheFencesOfTheState(t *testing.T) {
 		FenceID:        [16]byte{1},
 		TokenDigest:    fenceToken(t, 1).Sum(),
 		FencedAtMicros: 5,
-		Caller:         mustFenceCaller(t, opt.Some("loaded_tok"), opt.None[string]()),
+		Caller:         mustFenceCaller(t, opt.Some("loaded_tok"), opt.None[string](), opt.None[string]()),
 	}
 	state := map[string][]byte{string(key): keyspace.EncodeTenantFence(fence), "other": []byte("x")}
 	loaded, err := LoadFences(func(lower, upper []byte, fn func(key, value []byte) error) error {
@@ -213,10 +213,10 @@ func TestTheAdjudicatorPreservesAndReplacesFenceCaller(t *testing.T) {
 	a := Start(Config{Journal: j, Clock: fixedClock{}})
 	tn := keyspace.ForTenant(7, "t1")
 	ta, tb, tc := fenceToken(t, 1), fenceToken(t, 2), fenceToken(t, 3)
-	c1 := mustFenceCaller(t, opt.Some("ops_one"), opt.None[string]())
-	c2 := mustFenceCaller(t, opt.Some("ops_two"), opt.None[string]())
-	c3 := mustFenceCaller(t, opt.Some("ops_three"), opt.None[string]())
-	c4 := mustFenceCaller(t, opt.None[string](), opt.Some("idp_four"))
+	c1 := mustFenceCaller(t, opt.Some("ops_one"), opt.None[string](), opt.None[string]())
+	c2 := mustFenceCaller(t, opt.Some("ops_two"), opt.None[string](), opt.None[string]())
+	c3 := mustFenceCaller(t, opt.Some("ops_three"), opt.None[string](), opt.None[string]())
+	c4 := mustFenceCaller(t, opt.None[string](), opt.Some("idp_four"), opt.Some("sub_four"))
 
 	ans := commit(t, a, fenceRequest(tn, 0, ta, commitrequest.FenceTransition{Fence: commitrequest.FencePlain, Caller: c1}))
 	first := wantFenceMutation(t, j, ans.LSN, tn, ta)

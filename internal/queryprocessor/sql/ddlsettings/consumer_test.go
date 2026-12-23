@@ -82,7 +82,7 @@ func TestConsumerDefaults(t *testing.T) {
 			t.Errorf("CREATE CONSUMER c ON s with TENANT KEY %t has %d settings, want %d: %+v", perTenant, len(got), len(want), got)
 		}
 		for name, v := range want {
-			if got[name] != v {
+			if !got[name].Equal(v) {
 				t.Errorf("with TENANT KEY %t: %s = %+v, want %+v", perTenant, name, got[name], v)
 			}
 		}
@@ -168,7 +168,7 @@ func TestDeliverySettings(t *testing.T) {
 				t.Errorf("%s with TENANT KEY %t has %d settings, want %d: %+v", kind, tenant, len(got), len(want), got)
 			}
 			for name, v := range want {
-				if got[name] != v {
+				if !got[name].Equal(v) {
 					t.Errorf("%s with TENANT KEY %t: %s = %+v, want %+v", kind, tenant, name, got[name], v)
 				}
 			}

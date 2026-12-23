@@ -3,8 +3,6 @@ package syntax
 import (
 	"slices"
 	"testing"
-
-	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 )
 
 func TestAuthStatementsParseTypedASTs(t *testing.T) {
@@ -128,6 +126,30 @@ func TestAuthStatementsParseTypedASTs(t *testing.T) {
 				t.Fatalf("got %+v", dt)
 			}
 		}},
+		{"CREATE TOKEN ISSUER IF NOT EXISTS company_auth FOR 'https://auth.example.com' WITH (jwks_url = 'https://auth.example.com/jwks')", func(t *testing.T, s Statement) {
+			ci := s.(*CreateTokenIssuer)
+			if !ci.IfNotExists || ci.Name.Name != "company_auth" || ci.Issuer != "https://auth.example.com" || len(ci.Settings) != 1 {
+				t.Fatalf("got %+v", ci)
+			}
+		}},
+		{"ALTER TOKEN ISSUER set SET (audience = 'a')", func(t *testing.T, s Statement) {
+			ai := s.(*AlterTokenIssuer)
+			if ai.Name.Name != "set" || len(ai.Settings) != 1 {
+				t.Fatalf("got %+v", ai)
+			}
+		}},
+		{"DROP TOKEN ISSUER IF EXISTS company_auth", func(t *testing.T, s Statement) {
+			di := s.(*DropTokenIssuer)
+			if !di.IfExists || di.Name.Name != "company_auth" {
+				t.Fatalf("got %+v", di)
+			}
+		}},
+		{"CREATE TOKEN ISSUER empty_iss FOR '' WITH (audience = 'a')", func(t *testing.T, s Statement) {
+			ci := s.(*CreateTokenIssuer)
+			if ci.Issuer != "" || ci.Name.Name != "empty_iss" {
+				t.Fatalf("got %+v", ci)
+			}
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.sql, func(t *testing.T) {
@@ -141,25 +163,17 @@ func TestAuthStatementsParseTypedASTs(t *testing.T) {
 			tc.check(t, parsed.Statement)
 		})
 	}
-	// TOKEN ISSUER statements remain Unparsed with their own statement kinds.
-	for _, tc := range []struct {
-		sql  string
-		kind statements.Kind
-	}{
-		{"CREATE TOKEN ISSUER foo", statements.CreateTokenIssuer},
-		{"ALTER TOKEN ISSUER foo", statements.AlterTokenIssuer},
-		{"DROP TOKEN ISSUER foo", statements.DropTokenIssuer},
-		{"CREATE TOKEN ISSUER company_auth FOR 'https://auth.example.com' WITH (jwks_url = 'x')", statements.CreateTokenIssuer},
-		{"ALTER TOKEN ISSUER set SET (audience = 'a')", statements.AlterTokenIssuer},
-		{"DROP TOKEN ISSUER IF EXISTS company_auth", statements.DropTokenIssuer},
+	for _, bad := range []string{
+		"CREATE TOKEN ISSUER foo",
+		"CREATE TOKEN ISSUER company_auth (jwks_url = 'x')",
+		"CREATE TOKEN ISSUER company_auth FOR 'https://auth.example.com'",
+		"CREATE TOKEN ISSUER company_auth FOR 'https://auth.example.com' WITH ()",
+		"ALTER TOKEN ISSUER foo",
+		"ALTER TOKEN ISSUER foo SET ()",
+		"CREATE TOKEN ISSUER company_auth FOR 123 WITH (audience = 'a')",
 	} {
-		parsed, err := Parse(tc.sql)
-		if err != nil {
-			t.Fatalf("Parse(%q): %v", tc.sql, err)
-		}
-		u, ok := parsed.Statement.(*Unparsed)
-		if !ok || u.Kind() != tc.kind {
-			t.Fatalf("Parse(%q) = %T (%v), want *Unparsed (%v)", tc.sql, parsed.Statement, parsed.Statement.Kind(), tc.kind)
+		if _, err := Parse(bad); err == nil {
+			t.Errorf("expected Parse(%q) to fail with SQL_SYNTAX", bad)
 		}
 	}
 }

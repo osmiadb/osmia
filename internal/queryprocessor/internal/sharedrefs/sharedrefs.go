@@ -709,7 +709,8 @@ func (r *refs) visit(n syntax.Node) (syntax.WalkAction, error) {
 			*syntax.CreateConsumer, *syntax.AlterConsumer, *syntax.DropConsumer,
 			*syntax.CreateSchedule, *syntax.AlterSchedule, *syntax.DropSchedule,
 			*syntax.CreateRole, *syntax.DropRole, *syntax.Grant, *syntax.Revoke,
-			*syntax.CreateToken, *syntax.AlterToken, *syntax.DropToken:
+			*syntax.CreateToken, *syntax.AlterToken, *syntax.DropToken,
+			*syntax.CreateTokenIssuer, *syntax.AlterTokenIssuer, *syntax.DropTokenIssuer:
 			return syntax.WalkSkip, nil
 		default:
 			r.shared = true

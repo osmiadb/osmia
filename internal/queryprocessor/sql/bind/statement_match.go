@@ -51,6 +51,9 @@ type StatementCases[R any] struct {
 	CreateToken       func(*CreateToken) R
 	AlterToken        func(*AlterToken) R
 	DropToken         func(*DropToken) R
+	CreateTokenIssuer func(*CreateTokenIssuer) R
+	AlterTokenIssuer  func(*AlterTokenIssuer) R
+	DropTokenIssuer   func(*DropTokenIssuer) R
 	Nothing           func(*Nothing) R
 }
 
@@ -108,6 +111,9 @@ type statementVisitor interface {
 	createToken(*CreateToken)
 	alterToken(*AlterToken)
 	dropToken(*DropToken)
+	createTokenIssuer(*CreateTokenIssuer)
+	alterTokenIssuer(*AlterTokenIssuer)
+	dropTokenIssuer(*DropTokenIssuer)
 	nothing(*Nothing)
 }
 
@@ -170,7 +176,16 @@ func (m *statementMatcher[R]) revokePrivileges(s *RevokePrivileges) {
 func (m *statementMatcher[R]) createToken(s *CreateToken) { m.out = m.cases.CreateToken(s) }
 func (m *statementMatcher[R]) alterToken(s *AlterToken)   { m.out = m.cases.AlterToken(s) }
 func (m *statementMatcher[R]) dropToken(s *DropToken)     { m.out = m.cases.DropToken(s) }
-func (m *statementMatcher[R]) nothing(s *Nothing)         { m.out = m.cases.Nothing(s) }
+func (m *statementMatcher[R]) createTokenIssuer(s *CreateTokenIssuer) {
+	m.out = m.cases.CreateTokenIssuer(s)
+}
+func (m *statementMatcher[R]) alterTokenIssuer(s *AlterTokenIssuer) {
+	m.out = m.cases.AlterTokenIssuer(s)
+}
+func (m *statementMatcher[R]) dropTokenIssuer(s *DropTokenIssuer) {
+	m.out = m.cases.DropTokenIssuer(s)
+}
+func (m *statementMatcher[R]) nothing(s *Nothing) { m.out = m.cases.Nothing(s) }
 
 func (s *Select) accept(v statementVisitor)            { v.selectStmt(s) }
 func (s *Explain) accept(v statementVisitor)           { v.explain(s) }
@@ -218,4 +233,7 @@ func (s *RevokePrivileges) accept(v statementVisitor)  { v.revokePrivileges(s) }
 func (s *CreateToken) accept(v statementVisitor)       { v.createToken(s) }
 func (s *AlterToken) accept(v statementVisitor)        { v.alterToken(s) }
 func (s *DropToken) accept(v statementVisitor)         { v.dropToken(s) }
+func (s *CreateTokenIssuer) accept(v statementVisitor) { v.createTokenIssuer(s) }
+func (s *AlterTokenIssuer) accept(v statementVisitor)  { v.alterTokenIssuer(s) }
+func (s *DropTokenIssuer) accept(v statementVisitor)   { v.dropTokenIssuer(s) }
 func (s *Nothing) accept(v statementVisitor)           { v.nothing(s) }

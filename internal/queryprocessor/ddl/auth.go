@@ -140,6 +140,9 @@ func DropRole(tx Txn, role authz.RoleName, ifExists bool) error {
 	}); err != nil {
 		return err
 	}
+	if err := checkNoIssuerReferencesRole(tx, role); err != nil {
+		return err
+	}
 	gspan := catalog.GrantRoleSpan(role)
 	var grantKeys [][]byte
 	if err := tx.Scan(nil, gspan.Start, gspan.End, func(key, _ []byte) error {

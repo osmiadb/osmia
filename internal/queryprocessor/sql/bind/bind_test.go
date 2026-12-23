@@ -416,7 +416,6 @@ func TestUnbuiltFormsReturnUnimplemented(t *testing.T) {
 	for _, sql := range []string{
 		"SELECT * FROM completed_events(w)",
 		"CREATE TABLE ttl_t (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))",
-		"CREATE TOKEN ISSUER company_auth FOR 'https://auth.example.com' WITH (roles = ARRAY['app'])",
 	} {
 		if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.Unimplemented {
 			t.Errorf("bind %q: %v, want UNIMPLEMENTED", sql, err)

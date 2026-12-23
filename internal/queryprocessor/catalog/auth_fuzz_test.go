@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"crypto/sha256"
+	"slices"
 	"testing"
 	"time"
 
@@ -127,6 +128,92 @@ func FuzzDecodeTokenHashRecord(f *testing.F) {
 		}
 		got, err := DecodeTokenHashRecord(again)
 		if err != nil || got != rec {
+			t.Fatalf("round-trip mismatch: (%+v, %v) vs %+v", got, err, rec)
+		}
+	})
+}
+
+func tokenIssuerRecordsEqual(a, b TokenIssuerRecord) bool {
+	return a.Name == b.Name &&
+		a.Issuer == b.Issuer &&
+		a.JWKSURL == b.JWKSURL &&
+		a.Audience == b.Audience &&
+		a.Subject == b.Subject &&
+		slices.Equal(a.Roles, b.Roles) &&
+		a.RoleClaim == b.RoleClaim &&
+		a.Tenant == b.Tenant &&
+		a.Generation == b.Generation
+}
+
+func FuzzDecodeTokenIssuerRecord(f *testing.F) {
+	must := func(err error) {
+		f.Helper()
+		if err != nil {
+			f.Fatal(err)
+		}
+	}
+	name1, err := authz.ParseIssuerName("corp_auth")
+	must(err)
+	name2, err := authz.ParseIssuerName("bff_m2m")
+	must(err)
+	iss1, err := authz.ParseIssuerClaim("https://auth.example.com")
+	must(err)
+	jwks1, err := authz.ParseJWKSURL("https://auth.example.com/.well-known/jwks.json")
+	must(err)
+	jwks2, err := authz.ParseJWKSURL("http://127.0.0.1:8080/jwks")
+	must(err)
+	aud1, err := authz.ParseAudience("osmia-portal")
+	must(err)
+	sub1, err := authz.ParseSubject("114422335566778899000")
+	must(err)
+	rc1, err := authz.ParseClaimKey("osmia_roles")
+	must(err)
+	tc1, err := authz.ParseClaimKey("workspace_id")
+	must(err)
+
+	seeds := []TokenIssuerRecord{
+		{
+			Name:       name1,
+			Issuer:     iss1,
+			JWKSURL:    jwks1,
+			Audience:   aud1,
+			Roles:      []authz.RoleName{mustRole(f, "portal_member"), mustRole(f, "portal_viewer")},
+			RoleClaim:  opt.Some(rc1),
+			Tenant:     opt.Some(IssuerTenantSpec{TypeName: IssuerTenantTypeName{Schema: mustValidName(f, "billing"), Type: mustValidName(f, "workspace_id")}, Claim: tc1}),
+			Generation: 1,
+		},
+		{
+			Name:       name2,
+			Issuer:     iss1,
+			JWKSURL:    jwks2,
+			Audience:   aud1,
+			Subject:    opt.Some(sub1),
+			Roles:      []authz.RoleName{mustRole(f, "billing_service")},
+			Generation: 4,
+		},
+	}
+	for _, rec := range seeds {
+		if b, err := EncodeTokenIssuerRecord(rec); err == nil {
+			f.Add(b)
+		}
+	}
+	f.Add([]byte(nil))
+	f.Add([]byte{0xff})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var rec TokenIssuerRecord
+		var err error
+		fuzzcheck.AllocPerByte(t, len(data), 128, func() {
+			rec, err = DecodeTokenIssuerRecord(data)
+		})
+		if err != nil {
+			return
+		}
+		again, err := EncodeTokenIssuerRecord(rec)
+		if err != nil {
+			t.Fatalf("EncodeTokenIssuerRecord: %v", err)
+		}
+		got, err := DecodeTokenIssuerRecord(again)
+		if err != nil || !tokenIssuerRecordsEqual(got, rec) {
 			t.Fatalf("round-trip mismatch: (%+v, %v) vs %+v", got, err, rec)
 		}
 	})

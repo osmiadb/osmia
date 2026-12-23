@@ -29,22 +29,37 @@ type AlterToken struct{ bind.AlterToken }
 // DropToken is the plan of DROP TOKEN.
 type DropToken struct{ bind.DropToken }
 
-func (*CreateRole) planned()       {}
-func (*DropRole) planned()         {}
-func (*GrantRole) planned()        {}
-func (*RevokeRole) planned()       {}
-func (*GrantPrivileges) planned()  {}
-func (*RevokePrivileges) planned() {}
-func (*CreateToken) planned()      {}
-func (*AlterToken) planned()       {}
-func (*DropToken) planned()        {}
+// CreateTokenIssuer is the plan of CREATE TOKEN ISSUER.
+type CreateTokenIssuer struct{ bind.CreateTokenIssuer }
 
-func (*CreateRole) subplans() Subplans       { return Subplans{} }
-func (*DropRole) subplans() Subplans         { return Subplans{} }
-func (*GrantRole) subplans() Subplans        { return Subplans{} }
-func (*RevokeRole) subplans() Subplans       { return Subplans{} }
-func (*GrantPrivileges) subplans() Subplans  { return Subplans{} }
-func (*RevokePrivileges) subplans() Subplans { return Subplans{} }
-func (*CreateToken) subplans() Subplans      { return Subplans{} }
-func (*AlterToken) subplans() Subplans       { return Subplans{} }
-func (*DropToken) subplans() Subplans        { return Subplans{} }
+// AlterTokenIssuer is the plan of ALTER TOKEN ISSUER.
+type AlterTokenIssuer struct{ bind.AlterTokenIssuer }
+
+// DropTokenIssuer is the plan of DROP TOKEN ISSUER.
+type DropTokenIssuer struct{ bind.DropTokenIssuer }
+
+func (*CreateRole) planned()        {}
+func (*DropRole) planned()          {}
+func (*GrantRole) planned()         {}
+func (*RevokeRole) planned()        {}
+func (*GrantPrivileges) planned()   {}
+func (*RevokePrivileges) planned()  {}
+func (*CreateToken) planned()       {}
+func (*AlterToken) planned()        {}
+func (*DropToken) planned()         {}
+func (*CreateTokenIssuer) planned() {}
+func (*AlterTokenIssuer) planned()  {}
+func (*DropTokenIssuer) planned()   {}
+
+func (*CreateRole) subplans() Subplans        { return Subplans{} }
+func (*DropRole) subplans() Subplans          { return Subplans{} }
+func (*GrantRole) subplans() Subplans         { return Subplans{} }
+func (*RevokeRole) subplans() Subplans        { return Subplans{} }
+func (*GrantPrivileges) subplans() Subplans   { return Subplans{} }
+func (*RevokePrivileges) subplans() Subplans  { return Subplans{} }
+func (*CreateToken) subplans() Subplans       { return Subplans{} }
+func (*AlterToken) subplans() Subplans        { return Subplans{} }
+func (*DropToken) subplans() Subplans         { return Subplans{} }
+func (*CreateTokenIssuer) subplans() Subplans { return Subplans{} }
+func (*AlterTokenIssuer) subplans() Subplans  { return Subplans{} }
+func (*DropTokenIssuer) subplans() Subplans   { return Subplans{} }

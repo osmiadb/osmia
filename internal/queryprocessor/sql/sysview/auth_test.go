@@ -110,9 +110,68 @@ func TestAuthSystemViews(t *testing.T) {
 	if got := read(t, systemviews.Tokens, c); !slices.Equal(got, wantTokens) {
 		t.Errorf("system.tokens =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantTokens, "\n"))
 	}
-	// system.token_issuers stays notBuilt.
-	if catalog.SystemViewSpecOf(systemviews.TokenIssuers).Built {
-		t.Error("system.token_issuers must remain notBuilt")
+	issName1, err := authz.ParseIssuerName("alpha_m2m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	issName2, err := authz.ParseIssuerName("zeta_portal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	issClaim, err := authz.ParseIssuerClaim("https://auth.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksURL, err := authz.ParseJWKSURL("https://auth.example.com/.well-known/jwks.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aud, err := authz.ParseAudience("osmia-portal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := authz.ParseSubject("svc-42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := authz.ParseClaimKey("osmia.roles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc, err := authz.ParseClaimKey("workspace_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.keys[string(catalog.IssuerKey(20))] = mustEnc(catalog.EncodeTokenIssuerRecord(catalog.TokenIssuerRecord{
+		Name:       issName2,
+		Issuer:     issClaim,
+		JWKSURL:    jwksURL,
+		Audience:   aud,
+		Roles:      []authz.RoleName{app, base},
+		RoleClaim:  opt.Some(rc),
+		Tenant:     opt.Some(catalog.IssuerTenantSpec{TypeName: catalog.IssuerTenantTypeName{Schema: parseVN("billing"), Type: parseVN("ws_id")}, Claim: tc}),
+		Generation: 1,
+	}))
+	s.keys[string(catalog.IssuerKey(10))] = mustEnc(catalog.EncodeTokenIssuerRecord(catalog.TokenIssuerRecord{
+		Name:       issName1,
+		Issuer:     issClaim,
+		JWKSURL:    jwksURL,
+		Audience:   aud,
+		Subject:    opt.Some(sub),
+		Roles:      []authz.RoleName{app},
+		Generation: 2,
+	}))
+
+	wantIssuers := []string{
+		"'alpha_m2m' | 'https://auth.example.com' | 'https://auth.example.com/.well-known/jwks.json' | 'osmia-portal' | 'svc-42' | ['app'] | NULL | NULL | NULL",
+		"'zeta_portal' | 'https://auth.example.com' | 'https://auth.example.com/.well-known/jwks.json' | 'osmia-portal' | NULL | ['app', 'base'] | 'osmia.roles' | 'billing.ws_id' | 'workspace_id'",
+	}
+	if got := read(t, systemviews.TokenIssuers, c); !slices.Equal(got, wantIssuers) {
+		t.Errorf("system.token_issuers =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantIssuers, "\n"))
+	}
+	spec := catalog.SystemViewSpecOf(systemviews.TokenIssuers)
+	if !spec.Built || spec.Category != authz.Category1B || spec.Source != catalog.SourceMetaOnly || !spec.AllowMode2 || spec.AllowMode1 || spec.AllowMode3 {
+		t.Errorf("unexpected system.token_issuers spec: %+v", spec)
 	}
 }
 

@@ -62,6 +62,9 @@ const (
 	Enum
 	// Text is a string literal that the check of the setting accepts.
 	Text
+	// StringArray is an ARRAY[...] literal of one or more distinct string
+	// literals. If Text is non-nil, it validates each element.
+	StringArray
 )
 
 // Setting is a setting that a kind of object has.
@@ -98,6 +101,20 @@ type Value struct {
 	// Enum is the choice of an Enum, or of a Timestamp that is not a time.
 	Enum string
 	Text string
+	// Strings holds the validated elements of a StringArray setting.
+	Strings []string
+}
+
+// Equal reports whether v and other hold the same value.
+func (v Value) Equal(other Value) bool {
+	return v.Null == other.Null &&
+		v.Int == other.Int &&
+		v.Interval == other.Interval &&
+		v.Size == other.Size &&
+		v.Timestamp == other.Timestamp &&
+		v.Enum == other.Enum &&
+		v.Text == other.Text &&
+		slices.Equal(v.Strings, other.Strings)
 }
 
 // Schema is the settings of a kind of object.
@@ -166,6 +183,9 @@ func (s *Schema) lookup(name *syntax.Ident) *Setting {
 
 // value checks the expression of the setting, and returns its value.
 func (st *Setting) value(e syntax.Expr) (Value, error) {
+	if st.Kind == StringArray {
+		return st.stringArray(e)
+	}
 	if _, typed := e.(*syntax.TypedLiteral); typed {
 		return Value{}, st.mismatch(e)
 	}
@@ -215,9 +235,53 @@ func (st *Setting) value(e syntax.Expr) (Value, error) {
 			return Value{}, st.within(err)
 		}
 		return Value{Text: raw}, nil
+	case StringArray:
 	}
-	// Precondition: every Setting in a Schema uses one of the six Kind constants above.
+	// Precondition: every Setting in a Schema uses one of the seven Kind constants above.
 	panic(fmt.Sprintf("ddlsettings: the setting %s has no kind", st.Name))
+}
+
+func (st *Setting) stringArray(e syntax.Expr) (Value, error) {
+	arr, isArr := e.(*syntax.ArrayLit)
+	if !isArr {
+		if _, typed := e.(*syntax.TypedLiteral); typed {
+			return Value{}, st.mismatch(e)
+		}
+		lit, _, ok := literal(e)
+		if !ok {
+			return Value{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the value of the setting %s is not a literal; write %s", settingMsg(st.Name), st.form()))
+		}
+		if lit.Kind == syntax.LiteralNull {
+			if !st.Nullable {
+				return Value{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the setting %s does not take NULL", settingMsg(st.Name)))
+			}
+			return Value{Null: true}, nil
+		}
+		return Value{}, st.mismatch(e)
+	}
+	if len(arr.Elems) == 0 {
+		return Value{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the setting %s must not be an empty array", settingMsg(st.Name)))
+	}
+	out := make([]string, 0, len(arr.Elems))
+	seen := make(map[string]struct{}, len(arr.Elems))
+	for i, elem := range arr.Elems {
+		lit, negative, ok := literal(elem)
+		if !ok || negative || lit.Kind != syntax.LiteralString {
+			return Value{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("element %d of the setting %s must be a string literal", i+1, settingMsg(st.Name)))
+		}
+		raw := lit.Text.Raw()
+		if st.Text != nil {
+			if err := st.Text(raw); err != nil {
+				return Value{}, st.within(err)
+			}
+		}
+		if _, dup := seen[raw]; dup {
+			return Value{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the setting %s has a duplicate value at element %d", settingMsg(st.Name), i+1))
+		}
+		seen[raw] = struct{}{}
+		out = append(out, raw)
+	}
+	return Value{Strings: out}, nil
 }
 
 // mismatch returns the TYPE_MISMATCH error of the literal e, which is not of
@@ -255,6 +319,8 @@ func (st *Setting) form() dberr.Msg {
 		return dberr.Sprintf("a string literal of one of %s", st.choices())
 	case Text:
 		return dberr.Sprintf("a string literal")
+	case StringArray:
+		return dberr.Sprintf("an array of string literals such as ARRAY['app_user', 'viewer']")
 	}
 	return dberr.Sprintf("a literal")
 }
@@ -295,6 +361,8 @@ func objectMsg(object string) dberr.Msg {
 		return dberr.Sprintf("schedule")
 	case "token":
 		return dberr.Sprintf("token")
+	case "token issuer":
+		return dberr.Sprintf("token issuer")
 	}
 	return dberr.Sprintf("object")
 }
@@ -343,6 +411,20 @@ func settingMsg(name string) dberr.Msg {
 		return dberr.Sprintf("sha256")
 	case "expires_at":
 		return dberr.Sprintf("expires_at")
+	case "jwks_url":
+		return dberr.Sprintf("jwks_url")
+	case "audience":
+		return dberr.Sprintf("audience")
+	case "roles":
+		return dberr.Sprintf("roles")
+	case "subject":
+		return dberr.Sprintf("subject")
+	case "role_claim":
+		return dberr.Sprintf("role_claim")
+	case "tenant_type":
+		return dberr.Sprintf("tenant_type")
+	case "tenant_claim":
+		return dberr.Sprintf("tenant_claim")
 	}
 	return dberr.Sprintf("setting")
 }

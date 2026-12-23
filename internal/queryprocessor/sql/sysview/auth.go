@@ -167,3 +167,72 @@ func readTokens(c *Context, yield func(row systemviews.TokensRow[types.Value]) e
 	}
 	return nil
 }
+
+func readTokenIssuers(c *Context, yield func(row systemviews.TokenIssuersRow[types.Value]) error) error {
+	type issuerRow struct {
+		id  ids.ObjectID
+		rec catalog.TokenIssuerRecord
+	}
+	var issuers []issuerRow
+	span := catalog.IssuerSpan()
+	if err := c.names()(span.Start, span.End, func(key, value []byte) error {
+		if err := c.Acct.Pass(len(key) + len(value)); err != nil {
+			return err
+		}
+		id, err := catalog.DecodeIssuerKey(key)
+		if err != nil {
+			return err
+		}
+		rec, err := catalog.DecodeTokenIssuerRecord(value)
+		if err != nil {
+			return err
+		}
+		issuers = append(issuers, issuerRow{id: id, rec: rec})
+		return nil
+	}); err != nil {
+		return err
+	}
+	slices.SortFunc(issuers, func(a, b issuerRow) int {
+		if c := cmp.Compare(a.rec.Name.String(), b.rec.Name.String()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+	for _, ir := range issuers {
+		if err := c.Acct.Pass(len(ir.rec.Name.String())); err != nil {
+			return err
+		}
+		subject := types.Null()
+		if sub, ok := ir.rec.Subject.Get(); ok {
+			subject = types.StringValue(sub.CatalogText())
+		}
+		roles := make([]types.Value, len(ir.rec.Roles))
+		for i, r := range ir.rec.Roles {
+			roles[i] = types.StringValue(r.String())
+		}
+		roleClaim := types.Null()
+		if rc, ok := ir.rec.RoleClaim.Get(); ok {
+			roleClaim = types.StringValue(rc.String())
+		}
+		tenantType := types.Null()
+		tenantClaim := types.Null()
+		if ten, ok := ir.rec.Tenant.Get(); ok {
+			tenantType = types.StringValue(ten.TypeName.QualifiedName())
+			tenantClaim = types.StringValue(ten.Claim.String())
+		}
+		if err := yield(systemviews.TokenIssuersRow[types.Value]{
+			Name:        types.StringValue(ir.rec.Name.String()),
+			Issuer:      types.StringValue(ir.rec.Issuer.String()),
+			JwksUrl:     types.StringValue(ir.rec.JWKSURL.String()),
+			Audience:    types.StringValue(ir.rec.Audience.String()),
+			Subject:     subject,
+			Roles:       types.ArrayValue(roles),
+			RoleClaim:   roleClaim,
+			TenantType:  tenantType,
+			TenantClaim: tenantClaim,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}

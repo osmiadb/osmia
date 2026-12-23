@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -182,6 +183,9 @@ type AuthSnapshot struct {
 	grants          map[grantLookupKey]struct{}
 	tokensByID      map[ids.ObjectID]authz.TokenEntry
 	tokenIDByHash   map[authz.TokenDigest]ids.ObjectID
+	issuersByID     map[ids.ObjectID]authz.IssuerEntry
+	issuersByClaim  map[string][]authz.IssuerEntry
+	issuers         []authz.IssuerEntry
 	tenantTypeNames map[ids.TenantTypeID]grantTenantName
 }
 
@@ -191,8 +195,8 @@ func (s AuthSnapshot) WithAuthEnabled(enabled bool) AuthSnapshot {
 	return s
 }
 
-// LoadAuthSnapshot scans keys 0x0d, 0x0e, 0x0f, and 0x11 and builds an
-// immutable AuthSnapshot.
+// LoadAuthSnapshot scans keys 0x0d through 0x11 and builds an immutable
+// AuthSnapshot.
 func LoadAuthSnapshot(scan Scan) (AuthSnapshot, error) {
 	roles, err := LoadRoles(scan)
 	if err != nil {
@@ -272,17 +276,77 @@ func LoadAuthSnapshot(scan Scan) (AuthSnapshot, error) {
 		return AuthSnapshot{}, err
 	}
 
-	var tenantNames map[ids.TenantTypeID]grantTenantName
-	if hasTenantTypeGrant {
-		typeIDs, err := scan.TenantTypeIDs()
+	type rawIssuer struct {
+		id  ids.ObjectID
+		rec TokenIssuerRecord
+	}
+	var rawIssuers []rawIssuer
+	hasTenantTypeIssuer := false
+	ispan := IssuerSpan()
+	if err := scan(ispan.Start, ispan.End, func(key, value []byte) error {
+		id, err := DecodeIssuerKey(key)
 		if err != nil {
-			return AuthSnapshot{}, err
+			return err
 		}
-		wanted := make(map[ObjectID]bool, len(typeIDs))
-		for _, id := range typeIDs {
-			wanted[id] = true
+		rec, err := DecodeTokenIssuerRecord(value)
+		if err != nil {
+			return err
+		}
+		if rec.Tenant.IsSome() {
+			hasTenantTypeIssuer = true
+		}
+		rawIssuers = append(rawIssuers, rawIssuer{id: id, rec: rec})
+		return nil
+	}); err != nil {
+		return AuthSnapshot{}, err
+	}
+
+	var (
+		tenantNames  map[ids.TenantTypeID]grantTenantName
+		tenantByName map[grantTenantName]ids.TenantTypeID
+		baseKinds    map[ids.TenantTypeID]types.Kind
+	)
+	if hasTenantTypeGrant || hasTenantTypeIssuer {
+		wanted := map[ObjectID]bool{}
+		if hasTenantTypeIssuer {
+			baseKinds = map[ids.TenantTypeID]types.Kind{}
+			dspan := keyspace.DescriptorSpan()
+			if err := scan(dspan.Start, dspan.End, func(key, value []byte) error {
+				isTenant, err := IsTenantTypeDescriptor(value)
+				if err != nil || !isTenant {
+					return err
+				}
+				id, err := DecodeDescriptorKey(key)
+				if err != nil {
+					return err
+				}
+				desc, err := DecodeDescriptor(id, value)
+				if err != nil {
+					return err
+				}
+				nt, ok := desc.(*NominalType)
+				if !ok || !nt.IsTenant {
+					return fmt.Errorf("descriptor %d flagged as tenant type is %T", id, desc)
+				}
+				wanted[id] = true
+				baseKinds[ids.TenantTypeID(id)] = nt.Base.Kind()
+				return nil
+			}); err != nil {
+				return AuthSnapshot{}, err
+			}
+		} else {
+			typeIDs, err := scan.TenantTypeIDs()
+			if err != nil {
+				return AuthSnapshot{}, err
+			}
+			for _, id := range typeIDs {
+				wanted[id] = true
+			}
 		}
 		tenantNames = make(map[ids.TenantTypeID]grantTenantName, len(wanted))
+		if hasTenantTypeIssuer {
+			tenantByName = make(map[grantTenantName]ids.TenantTypeID, len(wanted))
+		}
 		if err := scan.Names(NoNamespace, func(ns string, target NameTarget) error {
 			if target.Kind != KindNamespace {
 				return nil
@@ -297,7 +361,12 @@ func LoadAuthSnapshot(scan Scan) (AuthSnapshot, error) {
 					if err != nil {
 						return err
 					}
-					tenantNames[ids.TenantTypeID(t.ID)] = grantTenantName{schema: sn, object: on}
+					gn := grantTenantName{schema: sn, object: on}
+					ttID := ids.TenantTypeID(t.ID)
+					tenantNames[ttID] = gn
+					if hasTenantTypeIssuer {
+						tenantByName[gn] = ttID
+					}
 				}
 				return nil
 			})
@@ -306,11 +375,59 @@ func LoadAuthSnapshot(scan Scan) (AuthSnapshot, error) {
 		}
 	}
 
+	slices.SortFunc(rawIssuers, func(a, b rawIssuer) int {
+		return cmp.Compare(a.id, b.id)
+	})
+	var (
+		issuersByID    map[ids.ObjectID]authz.IssuerEntry
+		issuersByClaim map[string][]authz.IssuerEntry
+		issuers        []authz.IssuerEntry
+	)
+	if len(rawIssuers) > 0 {
+		issuersByID = make(map[ids.ObjectID]authz.IssuerEntry, len(rawIssuers))
+		issuersByClaim = make(map[string][]authz.IssuerEntry)
+		issuers = make([]authz.IssuerEntry, 0, len(rawIssuers))
+		for _, ir := range rawIssuers {
+			var binding opt.Val[authz.IssuerTenantBinding]
+			if ten, ok := ir.rec.Tenant.Get(); ok {
+				gn := grantTenantName{schema: ten.TypeName.Schema, object: ten.TypeName.Type}
+				ttID, found := tenantByName[gn]
+				if !found {
+					return AuthSnapshot{}, fmt.Errorf("token issuer %q references missing tenant type %s", ir.rec.Name, ten.TypeName.QualifiedName())
+				}
+				binding = opt.Some(authz.IssuerTenantBinding{
+					TypeID:   ttID,
+					TypeName: ten.TypeName.QualifiedName(),
+					BaseKind: baseKinds[ttID],
+					Claim:    ten.Claim,
+				})
+			}
+			entry := authz.IssuerEntry{
+				ID:            ir.id,
+				Name:          ir.rec.Name,
+				Issuer:        ir.rec.Issuer,
+				JWKSURL:       ir.rec.JWKSURL,
+				Audience:      ir.rec.Audience,
+				Subject:       ir.rec.Subject,
+				Roles:         slices.Clone(ir.rec.Roles),
+				RoleClaim:     ir.rec.RoleClaim,
+				TenantBinding: binding,
+				Generation:    ir.rec.Generation,
+			}
+			issuersByID[ir.id] = entry
+			issuersByClaim[ir.rec.Issuer.String()] = append(issuersByClaim[ir.rec.Issuer.String()], entry)
+			issuers = append(issuers, entry)
+		}
+	}
+
 	return AuthSnapshot{
 		roles:           roles,
 		grants:          grants,
 		tokensByID:      tokensByID,
 		tokenIDByHash:   tokenIDByHash,
+		issuersByID:     issuersByID,
+		issuersByClaim:  issuersByClaim,
+		issuers:         issuers,
 		tenantTypeNames: tenantNames,
 	}, nil
 }
@@ -334,19 +451,41 @@ func (s AuthSnapshot) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
 	return entry, ok
 }
 
+func cloneIssuerEntry(e authz.IssuerEntry) authz.IssuerEntry {
+	e.Roles = slices.Clone(e.Roles)
+	return e
+}
+
+func cloneIssuerEntries(src []authz.IssuerEntry) []authz.IssuerEntry {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]authz.IssuerEntry, len(src))
+	for i, e := range src {
+		out[i] = cloneIssuerEntry(e)
+	}
+	return out
+}
+
 // IssuerByID looks up an external JWT token issuer by its catalog ids.ObjectID.
-func (s AuthSnapshot) IssuerByID(ids.ObjectID) (authz.IssuerEntry, bool) {
-	return authz.IssuerEntry{}, false
+func (s AuthSnapshot) IssuerByID(id ids.ObjectID) (authz.IssuerEntry, bool) {
+	entry, ok := s.issuersByID[id]
+	if !ok {
+		return authz.IssuerEntry{}, false
+	}
+	return cloneIssuerEntry(entry), true
 }
 
-// IssuersByClaim returns the external JWT token issuers matching iss.
-func (s AuthSnapshot) IssuersByClaim(string) []authz.IssuerEntry {
-	return nil
+// IssuersByClaim returns the external JWT token issuers matching iss, sorted
+// by catalog ID.
+func (s AuthSnapshot) IssuersByClaim(iss string) []authz.IssuerEntry {
+	return cloneIssuerEntries(s.issuersByClaim[iss])
 }
 
-// Issuers returns all registered external JWT token issuers.
+// Issuers returns all registered external JWT token issuers sorted by catalog
+// ID.
 func (s AuthSnapshot) Issuers() []authz.IssuerEntry {
-	return nil
+	return cloneIssuerEntries(s.issuers)
 }
 
 // ExpandRoles returns the sorted deduplicated effective role closure for direct.

@@ -109,31 +109,63 @@ type DropToken struct {
 	Name     *Ident
 }
 
+// CreateTokenIssuer is CREATE TOKEN ISSUER [IF NOT EXISTS] <name> FOR '<issuer>' WITH (<setting>, ...).
+type CreateTokenIssuer struct {
+	At          int
+	IfNotExists bool
+	Name        *Ident
+	Issuer      string
+	Settings    []*Setting
+}
+
+// AlterTokenIssuer is ALTER TOKEN ISSUER <name> SET (<setting>, ...).
+type AlterTokenIssuer struct {
+	At       int
+	Name     *Ident
+	Settings []*Setting
+}
+
+// DropTokenIssuer is DROP TOKEN ISSUER [IF EXISTS] <name>.
+type DropTokenIssuer struct {
+	At       int
+	IfExists bool
+	Name     *Ident
+}
+
 // Pos returns the starting byte offset of each auth statement.
-func (n *CreateRole) Pos() int  { return n.At }
-func (n *DropRole) Pos() int    { return n.At }
-func (n *Grant) Pos() int       { return n.At }
-func (n *Revoke) Pos() int      { return n.At }
-func (n *CreateToken) Pos() int { return n.At }
-func (n *AlterToken) Pos() int  { return n.At }
-func (n *DropToken) Pos() int   { return n.At }
+func (n *CreateRole) Pos() int        { return n.At }
+func (n *DropRole) Pos() int          { return n.At }
+func (n *Grant) Pos() int             { return n.At }
+func (n *Revoke) Pos() int            { return n.At }
+func (n *CreateToken) Pos() int       { return n.At }
+func (n *AlterToken) Pos() int        { return n.At }
+func (n *DropToken) Pos() int         { return n.At }
+func (n *CreateTokenIssuer) Pos() int { return n.At }
+func (n *AlterTokenIssuer) Pos() int  { return n.At }
+func (n *DropTokenIssuer) Pos() int   { return n.At }
 
 // Kind returns the statements.Kind of each auth statement.
-func (*CreateRole) Kind() statements.Kind  { return statements.CreateRole }
-func (*DropRole) Kind() statements.Kind    { return statements.DropRole }
-func (*Grant) Kind() statements.Kind       { return statements.Grant }
-func (*Revoke) Kind() statements.Kind      { return statements.Revoke }
-func (*CreateToken) Kind() statements.Kind { return statements.CreateToken }
-func (*AlterToken) Kind() statements.Kind  { return statements.AlterToken }
-func (*DropToken) Kind() statements.Kind   { return statements.DropToken }
+func (*CreateRole) Kind() statements.Kind        { return statements.CreateRole }
+func (*DropRole) Kind() statements.Kind          { return statements.DropRole }
+func (*Grant) Kind() statements.Kind             { return statements.Grant }
+func (*Revoke) Kind() statements.Kind            { return statements.Revoke }
+func (*CreateToken) Kind() statements.Kind       { return statements.CreateToken }
+func (*AlterToken) Kind() statements.Kind        { return statements.AlterToken }
+func (*DropToken) Kind() statements.Kind         { return statements.DropToken }
+func (*CreateTokenIssuer) Kind() statements.Kind { return statements.CreateTokenIssuer }
+func (*AlterTokenIssuer) Kind() statements.Kind  { return statements.AlterTokenIssuer }
+func (*DropTokenIssuer) Kind() statements.Kind   { return statements.DropTokenIssuer }
 
-func (*CreateRole) syntaxNode()  {}
-func (*DropRole) syntaxNode()    {}
-func (*Grant) syntaxNode()       {}
-func (*Revoke) syntaxNode()      {}
-func (*CreateToken) syntaxNode() {}
-func (*AlterToken) syntaxNode()  {}
-func (*DropToken) syntaxNode()   {}
+func (*CreateRole) syntaxNode()        {}
+func (*DropRole) syntaxNode()          {}
+func (*Grant) syntaxNode()             {}
+func (*Revoke) syntaxNode()            {}
+func (*CreateToken) syntaxNode()       {}
+func (*AlterToken) syntaxNode()        {}
+func (*DropToken) syntaxNode()         {}
+func (*CreateTokenIssuer) syntaxNode() {}
+func (*AlterTokenIssuer) syntaxNode()  {}
+func (*DropTokenIssuer) syntaxNode()   {}
 
 // isStaticTokenStmt distinguishes static TOKEN DDL from TOKEN ISSUER DDL when
 // the third token may be the unquoted word "issuer" used as a token name.
@@ -344,5 +376,46 @@ func parseDropToken(p *parser) *DropToken {
 		d.IfExists = true
 	}
 	d.Name = p.ident("the name of a token")
+	return d
+}
+
+func parseCreateTokenIssuer(p *parser) *CreateTokenIssuer {
+	c := &CreateTokenIssuer{At: p.advance().pos}
+	p.expectKeyword("TOKEN")
+	p.expectKeyword("ISSUER")
+	if isWord(p.peek(), "IF") && p.isKeywordAt(1, "NOT") {
+		p.advance()
+		p.advance()
+		p.expectKeyword("EXISTS")
+		c.IfNotExists = true
+	}
+	c.Name = p.ident("the name of a token issuer")
+	p.expectKeyword("FOR")
+	c.Issuer = p.expect(tString).text
+	p.expectKeyword("WITH")
+	c.Settings = p.settings()
+	return c
+}
+
+func parseAlterTokenIssuer(p *parser) *AlterTokenIssuer {
+	a := &AlterTokenIssuer{At: p.advance().pos}
+	p.expectKeyword("TOKEN")
+	p.expectKeyword("ISSUER")
+	a.Name = p.ident("the name of a token issuer")
+	p.expectKeyword("SET")
+	a.Settings = p.settings()
+	return a
+}
+
+func parseDropTokenIssuer(p *parser) *DropTokenIssuer {
+	d := &DropTokenIssuer{At: p.advance().pos}
+	p.expectKeyword("TOKEN")
+	p.expectKeyword("ISSUER")
+	if isWord(p.peek(), "IF") && isWord(p.peekAt(1), "EXISTS") {
+		p.advance()
+		p.advance()
+		d.IfExists = true
+	}
+	d.Name = p.ident("the name of a token issuer")
 	return d
 }

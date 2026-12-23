@@ -308,11 +308,11 @@ func TestPreExistenceDDLAndCascadePrivileges(t *testing.T) {
 		t.Fatalf("ALTER TABLE SET TTL = (%+v, %v), want ALTER(public) + UNIMPLEMENTED", b.Privileges, err)
 	}
 
-	// Auth DDL (including unbuilt token issuer) sets RequiresAdmin.
+	// Auth DDL (including token issuer) sets RequiresAdmin.
 	for _, sql := range []string{
 		"CREATE ROLE r1",
 		"DROP ROLE r1",
-		"CREATE TOKEN ISSUER iss WITH (issuer_url = 'https://idp.example', jwks_url = 'https://idp.example/jwks', roles = ['read_all'])",
+		"CREATE TOKEN ISSUER iss FOR 'https://idp.example' WITH (jwks_url = 'https://idp.example/jwks', audience = 'aud', roles = ARRAY['read_all'])",
 		"DROP TOKEN ISSUER iss",
 	} {
 		b, _ = bindPriv(t, pc, sql, Request{})
@@ -498,11 +498,11 @@ func TestAll35SystemViewCategories(t *testing.T) {
 	if len(systemviews.All()) != 35 {
 		t.Fatalf("total system views = %d, want 35", len(systemviews.All()))
 	}
-	// Verify unbuilt system views still return Sysviews requirements before UNIMPLEMENTED.
+	// Verify built and unbuilt system views return Sysviews requirements with their categories.
 	pc, _ := newPrivCatalog(t)
 	b, err := bindPriv(t, pc, "SELECT * FROM system.token_issuers", Request{Query: true})
-	if reasonOf(err) != reasons.Unimplemented || len(b.Sysviews) != 1 || b.Sysviews[0].Category != authz.Category1B {
-		t.Fatalf("system.token_issuers = (%+v, %v), want Category1B + UNIMPLEMENTED", b.Sysviews, err)
+	if err != nil || len(b.Sysviews) != 1 || b.Sysviews[0].Category != authz.Category1B {
+		t.Fatalf("system.token_issuers = (%+v, %v), want Category1B + nil error", b.Sysviews, err)
 	}
 	bs, err := bindPriv(t, pc, "SELECT * FROM system.token_issuer_stats", Request{Query: true})
 	if reasonOf(err) != reasons.Unimplemented || len(bs.Sysviews) != 1 || bs.Sysviews[0].Category != authz.Category2 {

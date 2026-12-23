@@ -344,7 +344,7 @@ func (handlers) Tokens(systemviews.View) systemviews.Reader[*Context, systemview
 }
 
 func (handlers) TokenIssuers(systemviews.View) systemviews.Reader[*Context, systemviews.TokenIssuersRow[types.Value]] {
-	return nil
+	return readTokenIssuers
 }
 
 func (handlers) TokenIssuerStats(systemviews.View) systemviews.Reader[*Context, systemviews.TokenIssuerStatsRow[types.Value]] {

@@ -69,7 +69,7 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 	defer fsys.Close()
 	var backupOpts *backup.Options
 	if d.Config.BackupURL != "" {
-		store, err := objstore.Open(ctx, d.Config.BackupURL, objstore.Options{FS: fsys, LookupEnv: d.LookupEnv})
+		store, err := objstore.Open(ctx, d.Config.BackupURL, objstore.Options{FS: fsys, LookupEnv: d.LookupEnv, IsolateEnv: d.IsolateBackupEnv})
 		if err != nil {
 			return server.NewStartupError(err)
 		}

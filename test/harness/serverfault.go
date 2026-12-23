@@ -212,6 +212,8 @@ type serverLife struct {
 	// sqlSkipCLI runs osmia sql with statements with ON ROW ERROR SKIP
 	// after the reads of a life without load (sqlskipcli.go).
 	sqlSkipCLI bool
+	// quiesce passes --quiesce on server startup for this life.
+	quiesce bool
 	// selfStop makes the server of a life with a changed file stop by
 	// itself, through a hook of the server process, at a point that fixes
 	// the order of the stop and SIGTERM. Tests set it. It needs the
@@ -341,6 +343,9 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 	args := serverArgs(l.dataDir)
 	if l.run.authSeed.IsSome() {
 		args = append(args, "--auth")
+	}
+	if life.quiesce {
+		args = append(args, "--quiesce")
 	}
 	spec := serverSpec{
 		Args: args, KeepWAL: filepath.Join(l.dir, removedWALDir), SmallThresholds: life.small, HoldSteps: life.holdSteps, AuthBootstrapSeed: l.run.authSeed,

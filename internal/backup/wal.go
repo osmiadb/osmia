@@ -267,6 +267,28 @@ func (s *Shipper) handleReclaimedWAL(ctx context.Context, p *walPassState, t *wa
 }
 
 func (s *Shipper) readWALBatch(ctx context.Context, shardID ids.ShardID, afterLSN, upToLSN logentry.LSN) (firstLSN, lastLSN logentry.LSN, payload []byte, err error) {
+	type pendingFrame struct {
+		lsn  logentry.LSN
+		meta backupfmt.WalEntryMeta
+		data []byte
+	}
+	skipDefect := defectOn(defectBackupSkipsWALFrame)
+	var (
+		held    opt.Val[pendingFrame]
+		dropped bool
+	)
+	appendFrame := func(lsn logentry.LSN, meta backupfmt.WalEntryMeta, data []byte) error {
+		nextPayload, eerr := EncodeWALFrame(payload, meta, data)
+		if eerr != nil {
+			return eerr
+		}
+		if len(payload) == 0 {
+			firstLSN = lsn
+		}
+		payload = nextPayload
+		lastLSN = lsn
+		return nil
+	}
 	err = s.host.ScanShardRange(ctx, shardID, afterLSN, upToLSN, func(lsn logentry.LSN, data []byte) error {
 		entry, derr := logentry.DecodeEntry(lsn, data)
 		if derr != nil {
@@ -283,17 +305,23 @@ func (s *Shipper) readWALBatch(ctx context.Context, shardID ids.ShardID, afterLS
 		if len(payload) > 0 && len(payload)+estSize > maxWALObjectBytes {
 			return errWALBatchFull
 		}
-		nextPayload, eerr := EncodeWALFrame(payload, meta, data)
-		if eerr != nil {
-			return eerr
+		if skipDefect && !dropped && len(payload) > 0 {
+			if !held.IsSome() {
+				held = opt.Some(pendingFrame{lsn: lsn, meta: meta, data: bytes.Clone(data)})
+				return nil
+			}
+			// Drop the held interior frame only once a subsequent frame fits in
+			// this same segment so the gap is strictly interior.
+			held = opt.None[pendingFrame]()
+			dropped = true
 		}
-		if len(payload) == 0 {
-			firstLSN = lsn
-		}
-		payload = nextPayload
-		lastLSN = lsn
-		return nil
+		return appendFrame(lsn, meta, data)
 	})
+	if h, ok := held.Get(); ok {
+		if aerr := appendFrame(h.lsn, h.meta, h.data); aerr != nil {
+			return 0, 0, nil, aerr
+		}
+	}
 	if errors.Is(err, errWALBatchFull) {
 		err = nil
 	}

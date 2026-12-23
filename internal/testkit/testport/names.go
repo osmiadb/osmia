@@ -144,6 +144,8 @@ const (
 	AuthReplaySkipsPrivilege                  = "auth_replay_skips_privilege"
 	SysviewIgnoresScope                       = "sysview_ignores_scope"
 	BackgroundPausedIgnored                   = "background_paused_ignored"
+	BackupSkipsWALFrame                       = "backup_skips_wal_frame"
+	RestoreSkipsRefLSN                        = "restore_skips_ref_lsn"
 
 	// The scenes.
 	CpartSealed                    = "cpart_sealed"

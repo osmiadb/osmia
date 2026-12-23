@@ -94,21 +94,20 @@ jobs:
     needs: [prepare]
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    # The completion run runs in 32 parts. Each part has the same share of
+    # The completion run runs in 48 parts. Each part has the same share of
     # the runs of each variant of each fault. The runs of a part keep the
     # four CPUs of the runner busy, so the time of a part depends on the
-    # speed of the runner. Measured in 16 parts, in one run of CI, the
-    # parts on fast runners took from 12m46s to 19m00s. On slow runners,
-    # the parts reached -timeout 20m with 97% to 99% of their runs done.
-    # In 32 parts, a part has half of that work, so the part on the
-    # slowest runner ends well under -timeout 20m.
+    # speed of the runner. Measured in 32 parts, the slowest shard hit
+    # 1167.18s against -timeout 20m (1200s) due to heavy crash_point skew.
+    # Splitting across 48 parts cuts the non-crash-point load per part by a
+    # third so slow runners finish comfortably under -timeout 20m.
     strategy:
       fail-fast: false
       max-parallel: 6
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47]
     env:
-      SHARDS: "32"
+      SHARDS: "48"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -172,6 +171,14 @@ jobs:
           pattern: completion-report-*
           path: ${{ runner.temp }}/reports
           merge-multiple: true
+      - name: Verify all shard completion reports are present
+        run: |
+          set -euo pipefail
+          count=$(find "$RUNNER_TEMP/reports" -maxdepth 1 -type f -name 'part-*.json' | wc -l)
+          if [ "$count" -ne 48 ]; then
+            echo "expected 48 shard completion reports, found $count" >&2
+            exit 1
+          fi
       - name: Merge shard reports, verify scenes, and measure purge cost
         env:
           CGO_ENABLED: "0"

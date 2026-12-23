@@ -1,0 +1,477 @@
+package harness
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/backup"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/backupfmt"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/node"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/server/boot"
+	"github.com/osmiadb/osmia/internal/testkit/s3fake"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/check/backupcheck"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
+)
+
+const (
+	backupShipTimeout = 30 * time.Second
+	backupShipPoll    = 20 * time.Millisecond
+	backupRetention   = "24 hours"
+	backupPrefix      = "arch/"
+	backupSidecarName = "life-0.backup.json"
+)
+
+// BackupRunOptions configures one isolated S3 backup and offline restore run.
+type BackupRunOptions struct {
+	TargetOffset opt.Val[time.Duration]
+	Quiesce      bool
+}
+
+func isolatedS3Env(srv *s3fake.Server) map[string]string {
+	return map[string]string{
+		"AWS_REGION":            "us-east-1",
+		"AWS_ACCESS_KEY_ID":     "harness-test-ak",
+		"AWS_SECRET_ACCESS_KEY": "harness-test-sk",
+		"AWS_ENDPOINT_URL_S3":   srv.URL(),
+		"AWS_S3_USE_PATH_STYLE": "true",
+	}
+}
+
+func mapLookupEnv(env map[string]string) func(string) (string, bool) {
+	return func(key string) (string, bool) {
+		v, ok := env[key]
+		return v, ok
+	}
+}
+
+func collectPrefixedS3Objects(srv *s3fake.Server, prefix string) map[string][]byte {
+	out := map[string][]byte{}
+	for _, k := range srv.Keys() {
+		rel, ok := strings.CutPrefix(k, prefix)
+		if !ok {
+			continue
+		}
+		if data, exists := srv.RawObject(k); exists {
+			out[rel] = data
+		}
+	}
+	return out
+}
+
+func readArchiveWatermarks(srv *s3fake.Server, prefix string) (backupfmt.NodeWatermarks, map[ids.ShardID][]logentry.LSN, bool) {
+	wmRaw, ok := srv.RawObject(prefix + "watermarks/single.pb")
+	if !ok {
+		return backupfmt.NodeWatermarks{}, nil, false
+	}
+	_, wmPayload, err := backupfmt.DecodeEnvelope(wmRaw)
+	if err != nil {
+		return backupfmt.NodeWatermarks{}, nil, false
+	}
+	wm, err := backupfmt.DecodeNodeWatermarks(wmPayload)
+	if err != nil {
+		return backupfmt.NodeWatermarks{}, nil, false
+	}
+	bases := map[ids.ShardID][]logentry.LSN{}
+	for _, k := range srv.Keys() {
+		rel, hasPfx := strings.CutPrefix(k, prefix)
+		if !hasPfx || !strings.HasPrefix(rel, "shards/") || !strings.Contains(rel, "/bases/") || !strings.HasSuffix(rel, "/manifest.pb") {
+			continue
+		}
+		raw, exists := srv.RawObject(k)
+		if !exists {
+			continue
+		}
+		_, payload, derr := backupfmt.DecodeEnvelope(raw)
+		if derr != nil {
+			continue
+		}
+		m, derr := backupfmt.DecodeBaseManifest(payload)
+		if derr != nil {
+			continue
+		}
+		bases[m.ShardID] = append(bases[m.ShardID], m.CheckpointLSN)
+	}
+	return wm, bases, true
+}
+
+func waitForArchiveCondition(timeout time.Duration, pred func() bool) bool {
+	deadline := clock.Monotonic().Add(timeout)
+	for {
+		if pred() {
+			return true
+		}
+		if !clock.Monotonic().Before(deadline) {
+			return false
+		}
+		<-clock.NewTimer(clock.Real{}, backupShipPoll).C()
+	}
+}
+
+// BackupFaultRun executes one isolated S3 backup and offline restore run using
+// its own s3fake listener, child-local environment, temp directory, and virtual
+// OS clock on a disk-backed server. backupcheck is the sole observer of OP-2,
+// EV-11, and backupcheck.SceneNames.
+func BackupFaultRun(opts BackupRunOptions) func(context.Context, string, Seed, []string) (*Result, int, error) {
+	return func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
+		if !testport.Enabled {
+			return nil, 0, errors.New("a backup harness run uses the control clock of the test-only build; run the tests with -tags osmiatest")
+		}
+		if err := checkDefects(defects); err != nil {
+			return nil, 0, err
+		}
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			return nil, 0, fmt.Errorf("create backup harness root %s: %w", root, err)
+		}
+		dir, err := os.MkdirTemp(root, fmt.Sprintf("backup-fault-seed-%s-", s))
+		if err != nil {
+			return nil, 0, fmt.Errorf("create backup harness dir: %w", err)
+		}
+		res := &Result{Seed: s, LogLayer: ServerLogLayer, Scenes: check.Scenes{}}
+		injected, rerr := executeBackupFaultRun(ctx, dir, s, defects, opts, res)
+		if rerr != nil {
+			res.Kept = dir
+			if kerr := res.Keep(dir); kerr != nil {
+				rerr = errors.Join(rerr, kerr)
+			}
+			return nil, 0, fmt.Errorf("run backup seed %s kept in %s: %w", s, dir, rerr)
+		}
+		if len(res.Violations) == 0 {
+			if err := os.RemoveAll(dir); err != nil {
+				return nil, 0, fmt.Errorf("remove backup harness dir %s: %w", dir, err)
+			}
+			return res, injected, nil
+		}
+		res.Kept = dir
+		if err := res.Keep(dir); err != nil {
+			return nil, 0, fmt.Errorf("keep backup run %s in %s: %w", s, dir, err)
+		}
+		return res, injected, nil
+	}
+}
+
+func executeBackupFaultRun(
+	ctx context.Context,
+	dir string,
+	s Seed,
+	defects []string,
+	opts BackupRunOptions,
+	res *Result,
+) (int, error) {
+	bucket := fmt.Sprintf("bk-%s", s)
+	srv := s3fake.New(s3fake.Options{Bucket: bucket, ConditionalMode: s3fake.Conditional412})
+	defer srv.Close()
+
+	env := isolatedS3Env(srv)
+	lookupEnv := mapLookupEnv(env)
+	backupURL := "s3://" + bucket + "/" + backupPrefix
+	dataDir := filepath.Join(dir, "data")
+	restoredDir := filepath.Join(dir, "restored")
+	keepWAL := filepath.Join(dir, removedWALDir)
+	sidecarPath := filepath.Join(dir, backupSidecarName)
+	if err := os.MkdirAll(keepWAL, 0o755); err != nil {
+		return 0, fmt.Errorf("create removed WAL dir: %w", err)
+	}
+
+	ctl, err := listenControl()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = ctl.close() }()
+
+	t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	args := append(serverArgs(dataDir), "--backup-url", backupURL, "--backup-retention", backupRetention)
+	spec := serverSpec{
+		Args:            args,
+		KeepWAL:         keepWAL,
+		SmallThresholds: true,
+		Defects:         defects,
+		Env:             env,
+		Scenes:          filepath.Join(dir, "life-0.scenes"),
+	}
+	initReqs := []controlRequest{{Op: "clock", Name: testport.OsClock, Set: t0.UTC().Format(time.RFC3339Nano)}}
+	p, err := startServer(ctx, dir, "life-0.spec.json", spec, ctl, initReqs...)
+	if err != nil {
+		return 0, err
+	}
+	if p.addr == "" {
+		stop, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(fmt.Errorf("backup server exited before serving: stderr=%s", p.stderr()), serr, func() error {
+			res.Stop = stop
+			return nil
+		}())
+	}
+
+	rec := &recorder{}
+	sidecar := history.BackupSidecar{Life: 0}
+	nextPreSend := 0
+	nextOp := 0
+	recordPreSend := func(plan workload.BackupPreSendPlan, sentAt time.Time) error {
+		ps := history.BackupPreSendRecord{
+			Index:      nextPreSend,
+			Life:       0,
+			Op:         nextOp,
+			EventIndex: rec.position(),
+			Action:     plan.Action,
+			Tenant:     plan.Tenant,
+			Table:      plan.Table,
+			Key:        plan.Key,
+			SentAt:     sentAt,
+		}
+		if plan.Value != "" {
+			ps.Value = opt.Some(plan.Value)
+		}
+		if plan.RefTable != "" {
+			ps.RefTable = opt.Some(plan.RefTable)
+			ps.RefKey = opt.Some(plan.RefKey)
+		}
+		if plan.Stream != "" {
+			ps.Stream = opt.Some(plan.Stream)
+		}
+		if plan.Marker != 0 {
+			ps.Marker = opt.Some(plan.Marker)
+		}
+		nextPreSend++
+		sidecar.PreSend = append(sidecar.PreSend, ps)
+		return history.WriteBackupSidecarFile(sidecarPath, sidecar)
+	}
+
+	client, err := newServerClient(p.addr, history.EntryGRPC, authIdentity{})
+	if err != nil {
+		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(err, serr)
+	}
+	defer client.close()
+
+	setupOps := workload.BackupSetupOps()
+	for _, op := range setupOps {
+		if _, _, _, err := client.sendOp(ctx, 0, 0, op, "", rec); err != nil {
+			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+			return 0, errors.Join(err, serr)
+		}
+		nextOp++
+	}
+
+	wantShards := node.AllShardIDs()
+	if !waitForArchiveCondition(backupShipTimeout, func() bool {
+		if _, ok := srv.RawObject(backupPrefix + "marker"); !ok {
+			return false
+		}
+		_, bases, ok := readArchiveWatermarks(srv, backupPrefix)
+		if !ok {
+			return false
+		}
+		for _, sid := range wantShards {
+			if len(bases[sid]) == 0 {
+				return false
+			}
+		}
+		return true
+	}) {
+		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(fmt.Errorf("initial base manifests did not ship for shards %v; keys=%v", wantShards, srv.Keys()), serr)
+	}
+
+	// Advance past t0 so the workload burst commits strictly after the initial
+	// base checkpoints on every shard.
+	if _, err := p.control.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: "1s"}); err != nil {
+		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(err, serr)
+	}
+	burstAt := t0.Add(time.Second)
+
+	plan := workload.BackupBuildWorkload(uint64(s), sqlmodel.DefaultTenantLayout(), workload.BackupMarkerBase)
+	for _, step := range plan.Steps {
+		if err := recordPreSend(step.PreSend, burstAt); err != nil {
+			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+			return 0, errors.Join(err, serr)
+		}
+		outcome, reason, _, err := client.sendOp(ctx, 0, 0, step.Op, "", rec)
+		if err != nil {
+			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+			return 0, errors.Join(err, serr)
+		}
+		nextOp++
+		if outcome != history.OK {
+			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+			return 0, errors.Join(fmt.Errorf("backup workload step %s failed: outcome=%s reason=%s", step.PreSend.Action, outcome, reason), serr)
+		}
+	}
+
+	// Advance to t0 + 5s so TSafe strictly exceeds the exact-cut target (t0 + 2s).
+	safeFloor := t0.Add(5 * time.Second)
+	if _, err := p.control.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: "4s"}); err != nil {
+		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(err, serr)
+	}
+	safeNanos := backupfmt.UnixNanos(safeFloor.UnixNano())
+
+	var (
+		finalWM    backupfmt.NodeWatermarks
+		finalBases map[ids.ShardID][]logentry.LSN
+	)
+	if !waitForArchiveCondition(backupShipTimeout, func() bool {
+		wm, bases, ok := readArchiveWatermarks(srv, backupPrefix)
+		if !ok {
+			return false
+		}
+		wmByShard := make(map[ids.ShardID]backupfmt.ShardWatermark, len(wm.Watermarks))
+		for _, sw := range wm.Watermarks {
+			wmByShard[sw.ShardID] = sw
+		}
+		for _, sid := range wantShards {
+			sw, exists := wmByShard[sid]
+			if !exists || sw.HighTime < safeNanos || len(bases[sid]) == 0 {
+				return false
+			}
+		}
+		finalWM, finalBases = wm, bases
+		return true
+	}) {
+		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(fmt.Errorf("backup watermarks did not advance past %s; keys=%v", safeFloor, srv.Keys()), serr)
+	}
+
+	wmLSNs := make(map[ids.ShardID]logentry.LSN, len(finalWM.Watermarks))
+	highTimes := make(map[ids.ShardID]backupfmt.UnixNanos, len(finalWM.Watermarks))
+	for _, sw := range finalWM.Watermarks {
+		wmLSNs[sw.ShardID] = sw.ShippedLSN
+		highTimes[sw.ShardID] = sw.HighTime
+	}
+	objs := collectPrefixedS3Objects(srv, backupPrefix)
+	sidecar.Observations = append(sidecar.Observations, history.BackupObservation{
+		Kind: history.ArchiveObservation{
+			Life:          0,
+			At:            rec.position(),
+			Bucket:        bucket,
+			Prefix:        backupPrefix,
+			ObjectCount:   len(objs),
+			WatermarkLSNs: wmLSNs,
+			HighTimes:     highTimes,
+			BaseLSNs:      finalBases,
+		},
+	})
+	if err := history.WriteBackupSidecarFile(sidecarPath, sidecar); err != nil {
+		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+		return 0, errors.Join(err, serr)
+	}
+
+	stop, _, err := endServer(p, dir, 0, syscall.SIGTERM)
+	res.Stop = stop
+	res.History = rec.history()
+	res.Consumes = rec.consumeHistory()
+	if err != nil {
+		return 0, err
+	}
+	res.Violations = append(res.Violations, lifeViolations(0, check.CheckStop(stop, nil))...)
+
+	var target opt.Val[time.Time]
+	var targetNanos opt.Val[backupfmt.UnixNanos]
+	if off, ok := opts.TargetOffset.Get(); ok {
+		cut := t0.Add(off).UTC()
+		target = opt.Some(cut)
+		targetNanos = opt.Some(backupfmt.UnixNanos(cut.UnixNano()))
+	}
+
+	restoreRes, rerr := boot.Restore(ctx, boot.RestoreOptions{
+		From:       backupURL,
+		DataDir:    restoredDir,
+		ToTime:     target,
+		Quiesce:    opts.Quiesce,
+		LookupEnv:  lookupEnv,
+		IsolateEnv: true,
+	})
+	if rerr != nil {
+		if gap, ok := errors.AsType[*backup.LSNGapError](rerr); ok {
+			sidecar.Observations = append(sidecar.Observations, history.BackupObservation{
+				Kind: history.RestoreObservation{
+					Life:         0,
+					At:           rec.position(),
+					Target:       targetNanos,
+					Quiesce:      opts.Quiesce,
+					RefusedError: opt.Some(gap.Error()),
+					GapShard:     opt.Some(gap.ShardID),
+					GapFirst:     opt.Some(gap.MissingFirst),
+					GapLast:      opt.Some(gap.MissingLast),
+				},
+			})
+			res.Violations = append(res.Violations, history.Violation{
+				Check:     history.CheckNameBackup,
+				Invariant: "OP-2",
+				Message:   gap.Error(),
+			})
+			return 1, history.WriteBackupSidecarFile(sidecarPath, sidecar)
+		}
+		if archErr, ok := errors.AsType[*backup.ArchiveError](rerr); ok {
+			sidecar.Observations = append(sidecar.Observations, history.BackupObservation{
+				Kind: history.RestoreObservation{
+					Life:         0,
+					At:           rec.position(),
+					Target:       targetNanos,
+					Quiesce:      opts.Quiesce,
+					RefusedError: opt.Some(archErr.Error()),
+				},
+			})
+			res.Violations = append(res.Violations, history.Violation{
+				Check:     history.CheckNameBackup,
+				Invariant: "OP-2",
+				Message:   archErr.Error(),
+			})
+			return 1, history.WriteBackupSidecarFile(sidecarPath, sidecar)
+		}
+		return 0, fmt.Errorf("offline boot.Restore failed: %w", rerr)
+	}
+
+	var mode backupcheck.FixupMode = backupcheck.ModeRestore{}
+	var pausedAt opt.Val[ids.EpochMicros]
+	if opts.Quiesce {
+		pa := ids.EpochMicrosOf(restoreRes.CutTime)
+		pausedAt = opt.Some(pa)
+		mode = backupcheck.ModeRestoreQuiesced{PausedAt: pa}
+	}
+	sidecar.Observations = append(sidecar.Observations, history.BackupObservation{
+		Kind: history.RestoreObservation{
+			Life:        0,
+			At:          rec.position(),
+			Target:      targetNanos,
+			Quiesce:     opts.Quiesce,
+			NewDBID:     opt.Some(restoreRes.DatabaseID),
+			RestoredDir: restoredDir,
+			PausedAt:    pausedAt,
+		},
+	})
+	if err := history.WriteBackupSidecarFile(sidecarPath, sidecar); err != nil {
+		return 0, err
+	}
+
+	findings := checkcore.NewFindings(nil, nil)
+	if err := backupcheck.CheckRestore(backupcheck.Input{
+		ArchiveObjects: objs,
+		RestoredFS:     vfs.OS{},
+		RestoredDir:    restoredDir,
+		Target:         targetNanos,
+		NewDBID:        restoreRes.DatabaseID,
+		Mode:           mode,
+		Findings:       findings,
+	}); err != nil {
+		return 0, fmt.Errorf("backupcheck.CheckRestore: %w", err)
+	}
+	res.Violations = append(res.Violations, findings.Violations()...)
+	res.Scenes.Add(findings.Scenes())
+	return 1, nil
+}

@@ -67,3 +67,21 @@ func (id DatabaseID) String() string { return uuid.UUID(id.b).String() }
 
 // IdentName implements dberr.Named.
 func (id DatabaseID) IdentName() string { return id.String() }
+
+// MarshalText encodes id as a canonical lowercase hyphenated UUID.
+func (id DatabaseID) MarshalText() ([]byte, error) {
+	if id.b == ([DatabaseIDSize]byte{}) {
+		return nil, errors.New("marshal database ID: value is all zeros")
+	}
+	return []byte(id.String()), nil
+}
+
+// UnmarshalText decodes a canonical hyphenated non-zero UUID into id.
+func (id *DatabaseID) UnmarshalText(text []byte) error {
+	parsed, err := ParseDatabaseID(string(text))
+	if err != nil {
+		return err
+	}
+	*id = parsed
+	return nil
+}

@@ -124,6 +124,9 @@ type serverSpec struct {
 	// the initial --admin-token in memory from this non-secret seed before
 	// config.Load and boot.Run, so no raw token secret is written to disk.
 	AuthBootstrapSeed opt.Val[uint64] `json:"auth_bootstrap_seed,omitzero"`
+	// Env supplies the isolated lookup environment read by config.Load and
+	// server.Deps.LookupEnv (with IsolateBackupEnv enabled), never os.Environ().
+	Env map[string]string `json:"env,omitempty"`
 	// Race makes the process race on purpose before the server starts: see
 	// raceOnPurpose.
 	Race bool `json:"race,omitempty"`
@@ -177,7 +180,11 @@ func runServer(path string) serverexitcodes.Item {
 		}
 		args = append(args, "--admin-token", tok.Raw())
 	}
-	cfg, err := config.Load(args, func(string) (string, bool) { return "", false }, os.ReadFile)
+	lookupEnv := func(key string) (string, bool) {
+		v, ok := spec.Env[key]
+		return v, ok
+	}
+	cfg, err := config.Load(args, lookupEnv, os.ReadFile)
 	if err != nil {
 		return startupFailed(ctx, logging.New(os.Stdout, slog.LevelInfo), err)
 	}
@@ -224,7 +231,16 @@ func runServer(path string) serverexitcodes.Item {
 	if err != nil {
 		return startupFailed(ctx, logger, fmt.Errorf("derive the memory limit: %w", err))
 	}
-	err = boot.Run(ctx, server.Deps{Config: cfg, Logger: logger, Clock: clock.Real{}, Halt: halter, Disk: disk, MemoryLimit: limit})
+	err = boot.Run(ctx, server.Deps{
+		Config:           cfg,
+		Logger:           logger,
+		Clock:            clock.Real{},
+		Halt:             halter,
+		Disk:             disk,
+		MemoryLimit:      limit,
+		LookupEnv:        lookupEnv,
+		IsolateBackupEnv: true,
+	})
 	if _, ok := errors.AsType[*server.StartupError](err); ok {
 		return startupFailed(ctx, logger, err)
 	} else if err != nil {

@@ -70,7 +70,8 @@ func (cc *Checker) checkPauses(env Env) {
 		// checks of the Schedules check it (checkSchedulePauses). The
 		// controls of the outbox hold no delivery of a Consumer or a Queue
 		// either: the checks of the outbox check them (outboxcheck.go).
-		if rc.Kind == history.ConsumeControl && rc.Control != nil && rc.Control.Kind != workload.KindSchedule && rc.Control.Kind != workload.KindOutbox {
+		// Instance-wide PAUSE/RESUME BACKGROUND is checked by quiescecheck.
+		if rc.Kind == history.ConsumeControl && rc.Control != nil && rc.Control.Kind != workload.KindSchedule && rc.Control.Kind != workload.KindOutbox && rc.Control.Kind != "BACKGROUND" {
 			controls[rc.Consumer] = append(controls[rc.Consumer], rc)
 		}
 	}

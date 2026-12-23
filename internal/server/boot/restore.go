@@ -17,11 +17,12 @@ import (
 
 // RestoreOptions configures an offline Restore run.
 type RestoreOptions struct {
-	From      string
-	DataDir   string
-	ToTime    opt.Val[time.Time]
-	Quiesce   bool
-	LookupEnv func(string) (string, bool)
+	From       string
+	DataDir    string
+	ToTime     opt.Val[time.Time]
+	Quiesce    bool
+	LookupEnv  func(string) (string, bool)
+	IsolateEnv bool
 }
 
 // RestoreResult summarizes a completed offline Restore run.
@@ -37,8 +38,9 @@ type RestoreResult struct {
 // wrapped in *server.StartupError so callers exit with code 3.
 func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retErr error) {
 	store, err := objstore.Open(ctx, opts.From, objstore.Options{
-		FS:        vfs.OS{},
-		LookupEnv: opts.LookupEnv,
+		FS:         vfs.OS{},
+		LookupEnv:  opts.LookupEnv,
+		IsolateEnv: opts.IsolateEnv,
 	})
 	if err != nil {
 		if _, ok := errors.AsType[*objstore.ConfigError](err); ok {

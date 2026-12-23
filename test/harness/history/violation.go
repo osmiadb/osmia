@@ -14,6 +14,7 @@ const (
 	CheckNameOnline   = "online"
 	CheckNameSerial   = "serial"
 	CheckNameEngine   = "engine"
+	CheckNameBackup   = "backup"
 )
 
 // Violation is one violation that a checker found.

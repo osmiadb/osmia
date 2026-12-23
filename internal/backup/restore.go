@@ -171,15 +171,19 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 		replayedTenants[sid] = true
 	}
 
+	skipRefLSN := defectOn(defectRestoreSkipsRefLSN)
 	globalStats, err := replayShardIntoStaging(ctx, reader, stagingRoot, opts.FS, stagingDir, shardmap.GlobalID, cutTime, clk,
 		func(m *statemachine.Machine, fr DecodedWALFrame) (bool, error) {
+			if skipRefLSN && maxRefLSN > 0 && fr.Meta.LSN >= maxRefLSN {
+				return true, nil
+			}
 			return fr.Meta.Time > cutTime && m.AppliedLSN() >= maxRefLSN, nil
 		},
 	)
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	if globalStats.appliedLSN < maxRefLSN {
+	if !skipRefLSN && globalStats.appliedLSN < maxRefLSN {
 		return RestoreResult{}, fmt.Errorf("restore backup: global shard applied LSN %d is below referenced ref_lsn %d", globalStats.appliedLSN, maxRefLSN)
 	}
 	recordFloors(globalStats)
@@ -232,7 +236,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 		if err != nil {
 			return RestoreResult{}, err
 		}
-		if st.maxRefLSN > globalStats.appliedLSN {
+		if !skipRefLSN && st.maxRefLSN > globalStats.appliedLSN {
 			return RestoreResult{}, fmt.Errorf("restore backup: tenant shard %q references ref_lsn %d above restored global LSN %d", sid, st.maxRefLSN, globalStats.appliedLSN)
 		}
 		if st.maxCatalogVer > metaStats.catalogVersion {

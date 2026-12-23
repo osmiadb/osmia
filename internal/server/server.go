@@ -62,6 +62,9 @@ type Deps struct {
 	// LookupEnv reads an environment variable for process-wired dependencies
 	// such as backup object stores. When nil, no environment variables are read.
 	LookupEnv func(string) (string, bool)
+	// IsolateBackupEnv passes IsolateEnv to objstore.Open so backup S3 clients
+	// read only LookupEnv without shared config files, proxies, or IMDS.
+	IsolateBackupEnv bool
 }
 
 // StartupError reports that the server did not start.

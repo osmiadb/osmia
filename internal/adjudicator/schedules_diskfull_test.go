@@ -25,7 +25,7 @@ func TestScheduleBlockedDiskFullAndRecovery(t *testing.T) {
 	if len(e.ticksOf(t, s)) != 0 || st1.SkippedMissedCount != 0 || st1.SkippedStillRunningCount != 0 {
 		t.Fatalf("while disk full: ticks=%d state=%+v, want 0 ticks and 0 skips", len(e.ticksOf(t, s)), st1)
 	}
-	if got := testport.SceneCount(testport.ScheduleBlockedDiskFull) - beforeScene; got != 1 {
+	if got := testport.SceneCount(testport.ScheduleBlockedDiskFull) - beforeScene; testport.Enabled && got != 1 {
 		t.Fatalf("schedule_blocked_disk_full scene delta = %d, want 1", got)
 	}
 

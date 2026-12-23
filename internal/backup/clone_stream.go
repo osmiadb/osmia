@@ -301,6 +301,9 @@ func (st *cloneStreamState) callWithBoundsWatch(fn func(ctx context.Context) err
 		}
 	})
 	if berr := tripped.Load(); berr != nil && (callErr == nil || errors.Is(callErr, context.Canceled)) {
+		if callErr != nil {
+			return errors.Join(*berr, callErr)
+		}
 		return *berr
 	}
 	return callErr

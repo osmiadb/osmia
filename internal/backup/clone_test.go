@@ -577,15 +577,31 @@ func TestClonerSlowHashSucceedsWhileStalledSendAborts(t *testing.T) {
 }
 
 func TestClonerHoldAndReserveCutBoundsWatch(t *testing.T) {
+	sentinel := errors.New("hold release failed")
 	for _, tc := range []struct {
 		name      string
 		blockCut  bool
 		tripBytes bool
+		finish    func(context.Context) error
+		wantIs    error
 	}{
-		{name: "hold_pinned_bytes_exceeded", blockCut: false, tripBytes: true},
-		{name: "hold_pinned_age_exceeded", blockCut: false, tripBytes: false},
-		{name: "reserve_cut_pinned_bytes_exceeded", blockCut: true, tripBytes: true},
-		{name: "reserve_cut_pinned_age_exceeded", blockCut: true, tripBytes: false},
+		{name: "hold_pinned_bytes_exceeded", blockCut: false, tripBytes: true, finish: context.Context.Err},
+		{name: "hold_pinned_age_exceeded", blockCut: false, tripBytes: false, finish: context.Context.Err},
+		{name: "reserve_cut_pinned_bytes_exceeded", blockCut: true, tripBytes: true, finish: context.Context.Err},
+		{name: "reserve_cut_pinned_age_exceeded", blockCut: true, tripBytes: false, finish: context.Context.Err},
+		{
+			name:      "hold_preserves_joined_error_on_trip",
+			blockCut:  false,
+			tripBytes: true,
+			finish:    func(ctx context.Context) error { return errors.Join(ctx.Err(), sentinel) },
+			wantIs:    sentinel,
+		},
+		{
+			name:      "hold_releases_live_snapshot_on_simultaneous_trip",
+			blockCut:  false,
+			tripBytes: true,
+			finish:    func(context.Context) error { return nil },
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -594,7 +610,7 @@ func TestClonerHoldAndReserveCutBoundsWatch(t *testing.T) {
 				block := func(ctx context.Context) error {
 					close(entered)
 					<-ctx.Done()
-					return ctx.Err()
+					return tc.finish(ctx)
 				}
 				if tc.blockCut {
 					h.onReserveCut = block
@@ -621,6 +637,9 @@ func TestClonerHoldAndReserveCutBoundsWatch(t *testing.T) {
 				de, ok := errors.AsType[*dberr.Error](err)
 				if !ok || de.Reason() != reasons.SnapshotExpired {
 					t.Fatalf("%s err = %v, want SNAPSHOT_EXPIRED", tc.name, err)
+				}
+				if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+					t.Fatalf("%s err = %v, want joined error %v", tc.name, err, tc.wantIs)
 				}
 				if c.ActiveStreams() != 0 || len(h.floors) != 0 || h.openHolds != 0 {
 					t.Fatalf("after %s active=%d floors=%v holds=%d, want all 0", tc.name, c.ActiveStreams(), h.floors, h.openHolds)

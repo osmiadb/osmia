@@ -1,0 +1,179 @@
+package objstore
+
+import (
+	"net/netip"
+	"net/url"
+	"path/filepath"
+	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+)
+
+type destSpec interface {
+	isDestSpec()
+}
+
+type fileDest struct {
+	dir string
+}
+
+type s3Dest struct {
+	bucket string
+	prefix string
+}
+
+func (fileDest) isDestSpec() {}
+func (s3Dest) isDestSpec()   {}
+
+// parseDestination parses rawURL into a fileDest or s3Dest without echoing the
+// raw URL or query parameters in any returned error.
+func parseDestination(rawURL string) (destSpec, error) {
+	if rawURL == "" {
+		return nil, &ConfigError{msg: "backup url: must not be empty"}
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, &ConfigError{msg: "backup url: invalid URL syntax"}
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, &ConfigError{msg: "backup url: query parameters and fragments are not allowed"}
+	}
+	if u.User != nil {
+		return nil, &ConfigError{msg: "backup url: embedded credentials are not allowed"}
+	}
+	switch u.Scheme {
+	case "file":
+		if u.Host != "" && u.Host != "localhost" {
+			return nil, &ConfigError{msg: "backup url: file URL host must be empty or localhost"}
+		}
+		if u.Path == "" || !strings.HasPrefix(u.Path, "/") {
+			return nil, &ConfigError{msg: "backup url: file URL path must be absolute"}
+		}
+		if hasControlOrBackslash(u.Path) || hasDotDotSegment(u.Path) {
+			return nil, &ConfigError{msg: "backup url: file URL path contains forbidden segment or character"}
+		}
+		return fileDest{dir: filepath.Clean(u.Path)}, nil
+	case "s3":
+		if u.Host == "" {
+			return nil, &ConfigError{msg: "backup url: s3 URL must specify a bucket"}
+		}
+		prefix := strings.TrimPrefix(u.Path, "/")
+		if prefix != "" {
+			if hasControlOrBackslash(prefix) || hasDotDotSegment(prefix) {
+				return nil, &ConfigError{msg: "backup url: s3 URL prefix contains forbidden segment or character"}
+			}
+			if !strings.HasSuffix(prefix, "/") {
+				prefix += "/"
+			}
+		}
+		return s3Dest{bucket: u.Host, prefix: prefix}, nil
+	default:
+		return nil, &ConfigError{msg: "backup url: scheme must be file or s3"}
+	}
+}
+
+func resolveS3Endpoint(lookup func(string) (string, bool)) (string, error) {
+	raw := lookupString(lookup, "AWS_ENDPOINT_URL_S3")
+	if raw == "" {
+		raw = lookupString(lookup, "AWS_ENDPOINT_URL")
+	}
+	if raw == "" {
+		return "", nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", &ConfigError{msg: "backup s3 endpoint: invalid URL syntax"}
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", &ConfigError{msg: "backup s3 endpoint: scheme must be http or https"}
+	}
+	if u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", &ConfigError{msg: "backup s3 endpoint: must contain only scheme, host, and optional path"}
+	}
+	return u.String(), nil
+}
+
+func resolveS3PathStyle(lookup func(string) (string, bool), endpoint string) (bool, error) {
+	if raw, ok := lookup("AWS_S3_USE_PATH_STYLE"); ok {
+		switch raw {
+		case "true":
+			return true, nil
+		case "false":
+			return false, nil
+		default:
+			return false, &ConfigError{msg: "AWS_S3_USE_PATH_STYLE must be \"true\" or \"false\""}
+		}
+	}
+	if endpoint == "" {
+		return false, nil
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return false, &ConfigError{msg: "backup s3 endpoint: invalid URL syntax"}
+	}
+	host := u.Hostname()
+	if host == "localhost" {
+		return true, nil
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true, nil
+	}
+	return false, nil
+}
+
+func resolveRequestChecksum(lookup func(string) (string, bool)) (aws.RequestChecksumCalculation, error) {
+	raw, ok := lookup("AWS_REQUEST_CHECKSUM_CALCULATION")
+	if !ok {
+		return aws.RequestChecksumCalculationWhenRequired, nil
+	}
+	switch strings.ToLower(raw) {
+	case "when_required":
+		return aws.RequestChecksumCalculationWhenRequired, nil
+	case "when_supported":
+		return aws.RequestChecksumCalculationWhenSupported, nil
+	default:
+		return aws.RequestChecksumCalculationUnset, &ConfigError{msg: "AWS_REQUEST_CHECKSUM_CALCULATION must be \"when_required\" or \"when_supported\""}
+	}
+}
+
+func resolveResponseChecksum(lookup func(string) (string, bool)) (aws.ResponseChecksumValidation, error) {
+	raw, ok := lookup("AWS_RESPONSE_CHECKSUM_VALIDATION")
+	if !ok {
+		return aws.ResponseChecksumValidationWhenRequired, nil
+	}
+	switch strings.ToLower(raw) {
+	case "when_required":
+		return aws.ResponseChecksumValidationWhenRequired, nil
+	case "when_supported":
+		return aws.ResponseChecksumValidationWhenSupported, nil
+	default:
+		return aws.ResponseChecksumValidationUnset, &ConfigError{msg: "AWS_RESPONSE_CHECKSUM_VALIDATION must be \"when_required\" or \"when_supported\""}
+	}
+}
+
+func lookupString(lookup func(string) (string, bool), key string) string {
+	v, ok := lookup(key)
+	if !ok {
+		return ""
+	}
+	return v
+}
+
+func hasControlOrBackslash(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		if c == '\\' || c < 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDotDotSegment(s string) bool {
+	for seg := range strings.SplitSeq(s, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}

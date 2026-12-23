@@ -48,6 +48,7 @@ type HookFS struct {
 	OnStat          func(base vfs.FS, name string) (fs.FileInfo, error)
 	OnLock          func(base vfs.FS, name string) (io.Closer, error)
 	OnStatfs        func(base vfs.FS, name string) (vfs.DiskSpace, error)
+	OnOpenRoot      func(base vfs.FS, dir string) (vfs.Root, error)
 }
 
 var _ vfs.FS = (*HookFS)(nil)
@@ -134,6 +135,13 @@ func (h *HookFS) Statfs(name string) (vfs.DiskSpace, error) {
 		return h.OnStatfs(h.Base, name)
 	}
 	return h.Base.Statfs(name)
+}
+
+func (h *HookFS) OpenRoot(dir string) (vfs.Root, error) {
+	if h.OnOpenRoot != nil {
+		return h.OnOpenRoot(h.Base, dir)
+	}
+	return h.Base.OpenRoot(dir)
 }
 
 // HookFile is a vfs.File that passes each call to Base, or to the hook of

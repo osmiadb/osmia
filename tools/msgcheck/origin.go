@@ -26,8 +26,9 @@ import (
 //     canonical lowercase UUID string.
 //   - backupfmt.ObjectKey: unexported string field constructed only by
 //     MarkerKey, WatermarksKey, ObjectBlobKey, BaseManifestKey, and
-//     WalSegmentKey from validated shard IDs, writer IDs, digests, LSNs, and
-//     generations.
+//     WalSegmentKey (and ParseObjectKey, which strictly validates and
+//     delegates to those five constructors) from validated shard IDs, writer
+//     IDs, digests, LSNs, and generations.
 //   - backupfmt.WriterID: unexported string field constructed only by
 //     ParseWriterID after enforcing 1..128 bytes of [a-zA-Z0-9_.-] with no
 //     ".", "..", or ".." substring.

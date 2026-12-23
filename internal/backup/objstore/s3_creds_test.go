@@ -1,0 +1,921 @@
+package objstore_test
+
+import (
+	"crypto/sha1"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/format/backupfmt"
+)
+
+func TestS3CredentialChainFromLookupEnv(t *testing.T) {
+	const (
+		containerCredJSON = `{"AccessKeyId":"CONTKEY","SecretAccessKey":"CONTSECRET","Token":"CONTTOK","Expiration":"2099-01-01T00:00:00Z"}`
+		stsWebIDXML       = `<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>WEBIDKEY</AccessKeyId><SecretAccessKey>WEBIDSECRET</SecretAccessKey><SessionToken>WEBIDTOK</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>`
+		stsAssumeRoleXML  = `<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials><AccessKeyId>ROLEKEY</AccessKeyId><SecretAccessKey>ROLESECRET</SecretAccessKey><SessionToken>ROLETOK</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>`
+		ssoRoleCredJSON   = `{"roleCredentials":{"accessKeyId":"SSOKEY","secretAccessKey":"SSOSECRET","sessionToken":"SSOTOK","expiration":4070908800000}}`
+	)
+	marker := backupfmt.MarkerKey()
+
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "false")
+	t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1:1/ambient")
+	t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN", "ambient-token")
+
+	t.Run("container_full_uri_and_token", func(t *testing.T) {
+		rt := &recordingTransport{
+			handler: func(r *http.Request, _ string) (*http.Response, error) {
+				if r.URL.Host == "127.0.0.1:4567" {
+					return jsonResponse(http.StatusOK, containerCredJSON), nil
+				}
+				if r.Method == http.MethodPut {
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+				}
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+			},
+		}
+		st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+			LookupEnv: mapLookup(map[string]string{
+				"AWS_REGION":                         "us-east-1",
+				"AWS_ENDPOINT_URL_S3":                "http://127.0.0.1:9000",
+				"AWS_CONTAINER_CREDENTIALS_FULL_URI": "http://127.0.0.1:4567/v1/credentials",
+				"AWS_CONTAINER_AUTHORIZATION_TOKEN":  "pod-auth-token",
+			}),
+			Transport:  rt,
+			IsolateEnv: false,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		reqs := rt.snapshot()
+		assertNoIMDSRequests(t, reqs)
+		if len(reqs) != 2 {
+			t.Fatalf("got %d requests, want 2: %+v", len(reqs), reqs)
+		}
+		if reqs[0].url != "http://127.0.0.1:4567/v1/credentials" || reqs[0].header.Get("Authorization") != "pod-auth-token" {
+			t.Fatalf("container req = %+v, want full URI with Authorization pod-auth-token", reqs[0])
+		}
+		if !strings.Contains(reqs[1].header.Get("Authorization"), "CONTKEY") {
+			t.Fatalf("S3 Authorization = %q, want CONTKEY", reqs[1].header.Get("Authorization"))
+		}
+	})
+
+	t.Run("container_relative_uri_and_token_file", func(t *testing.T) {
+		tokPath := filepath.Join(t.TempDir(), "pod-token")
+		if err := os.WriteFile(tokPath, []byte("file-auth-token"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rt := &recordingTransport{
+			handler: func(r *http.Request, _ string) (*http.Response, error) {
+				if r.URL.Host == "169.254.170.2" {
+					return jsonResponse(http.StatusOK, containerCredJSON), nil
+				}
+				if r.Method == http.MethodPut {
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+				}
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+			},
+		}
+		st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+			LookupEnv: mapLookup(map[string]string{
+				"AWS_REGION":                             "us-east-1",
+				"AWS_ENDPOINT_URL_S3":                    "http://127.0.0.1:9000",
+				"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/v2/credentials/pod-id",
+				"AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE": tokPath,
+			}),
+			Transport:  rt,
+			IsolateEnv: false,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		reqs := rt.snapshot()
+		assertNoIMDSRequests(t, reqs)
+		if len(reqs) != 2 {
+			t.Fatalf("got %d requests, want 2", len(reqs))
+		}
+		if reqs[0].url != "http://169.254.170.2/v2/credentials/pod-id" || reqs[0].header.Get("Authorization") != "file-auth-token" {
+			t.Fatalf("container req = %+v, want ECS relative URI with file-auth-token", reqs[0])
+		}
+		if !strings.Contains(reqs[1].header.Get("Authorization"), "CONTKEY") {
+			t.Fatalf("S3 Authorization = %q, want CONTKEY", reqs[1].header.Get("Authorization"))
+		}
+	})
+
+	t.Run("web_identity_irsa_contacts_sts_not_imds", func(t *testing.T) {
+		jwtPath := filepath.Join(t.TempDir(), "jwt")
+		if err := os.WriteFile(jwtPath, []byte("fake.jwt.token"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rt := &recordingTransport{
+			handler: func(r *http.Request, _ string) (*http.Response, error) {
+				if strings.HasPrefix(r.URL.Host, "sts.") {
+					return xmlResponse(http.StatusOK, stsWebIDXML), nil
+				}
+				if r.Method == http.MethodPut {
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+				}
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+			},
+		}
+		st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+			LookupEnv: mapLookup(map[string]string{
+				"AWS_REGION":                  "us-west-2",
+				"AWS_ENDPOINT_URL_S3":         "http://127.0.0.1:9000",
+				"AWS_WEB_IDENTITY_TOKEN_FILE": jwtPath,
+				"AWS_ROLE_ARN":                "arn:aws:iam::123456789012:role/irsa-role",
+				"AWS_ROLE_SESSION_NAME":       "osmia-irsa",
+			}),
+			Transport:  rt,
+			IsolateEnv: false,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		reqs := rt.snapshot()
+		assertNoIMDSRequests(t, reqs)
+		if len(reqs) != 2 {
+			t.Fatalf("got %d requests, want 2", len(reqs))
+		}
+		if !strings.HasPrefix(reqs[0].host, "sts.") || !strings.Contains(reqs[0].body, "Action=AssumeRoleWithWebIdentity") || !strings.Contains(reqs[0].body, "WebIdentityToken=fake.jwt.token") || !strings.Contains(reqs[0].body, "RoleSessionName=osmia-irsa") {
+			t.Fatalf("STS req = %+v, want AssumeRoleWithWebIdentity", reqs[0])
+		}
+		if !strings.Contains(reqs[1].header.Get("Authorization"), "WEBIDKEY") {
+			t.Fatalf("S3 Authorization = %q, want WEBIDKEY", reqs[1].header.Get("Authorization"))
+		}
+	})
+
+	t.Run("shared_profile_role_arn_source_profile", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config")
+		credPath := filepath.Join(dir, "credentials")
+		if err := os.WriteFile(cfgPath, []byte("[default]\nregion=eu-west-1\nrole_arn=arn:aws:iam::123456789012:role/assumed\nsource_profile=base\nrole_session_name=osmia-role\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(credPath, []byte("[base]\naws_access_key_id=BASEKEY\naws_secret_access_key=BASESECRET\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rt := &recordingTransport{
+			handler: func(r *http.Request, _ string) (*http.Response, error) {
+				if strings.HasPrefix(r.URL.Host, "sts.") {
+					return xmlResponse(http.StatusOK, stsAssumeRoleXML), nil
+				}
+				if r.Method == http.MethodPut {
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+				}
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+			},
+		}
+		st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+			LookupEnv: mapLookup(map[string]string{
+				"AWS_ENDPOINT_URL_S3":         "http://127.0.0.1:9000",
+				"AWS_CONFIG_FILE":             cfgPath,
+				"AWS_SHARED_CREDENTIALS_FILE": credPath,
+			}),
+			Transport:  rt,
+			IsolateEnv: false,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		reqs := rt.snapshot()
+		assertNoIMDSRequests(t, reqs)
+		if len(reqs) != 2 {
+			t.Fatalf("got %d requests, want 2", len(reqs))
+		}
+		if !strings.HasPrefix(reqs[0].host, "sts.") || !strings.Contains(reqs[0].body, "Action=AssumeRole") || !strings.Contains(reqs[0].header.Get("Authorization"), "BASEKEY") {
+			t.Fatalf("STS req = %+v, want AssumeRole signed with BASEKEY", reqs[0])
+		}
+		if !strings.Contains(reqs[1].header.Get("Authorization"), "ROLEKEY") {
+			t.Fatalf("S3 Authorization = %q, want ROLEKEY", reqs[1].header.Get("Authorization"))
+		}
+	})
+
+	t.Run("container_http_no_proxy_without_custom_transport", func(t *testing.T) {
+		var goodProxyHits atomic.Int64
+		goodProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			goodProxyHits.Add(1)
+			if r.Method == http.MethodPut && strings.Contains(r.Header.Get("Authorization"), "CONTKEY") {
+				w.Header().Set("ETag", `"e1"`)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		t.Cleanup(goodProxy.Close)
+
+		var containerHits atomic.Int64
+		containerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			containerHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, containerCredJSON)
+		}))
+		t.Cleanup(containerSrv.Close)
+
+		st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+			LookupEnv: mapLookup(map[string]string{
+				"AWS_REGION":                         "us-east-1",
+				"AWS_ENDPOINT_URL_S3":                "http://s3.invalid",
+				"AWS_CONTAINER_CREDENTIALS_FULL_URI": containerSrv.URL + "/creds",
+				"HTTP_PROXY":                         goodProxy.URL,
+				"NO_PROXY":                           "",
+			}),
+			IsolateEnv: false,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		if containerHits.Load() != 1 || goodProxyHits.Load() != 1 {
+			t.Fatalf("hits container=%d goodProxy=%d, want 1, 1", containerHits.Load(), goodProxyHits.Load())
+		}
+	})
+
+	t.Run("precedence_and_lone_role_arn", func(t *testing.T) {
+		dir := t.TempDir()
+		jwtPath := filepath.Join(dir, "jwt")
+		if err := os.WriteFile(jwtPath, []byte("fake.jwt.token"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeFile := func(name, content string) string {
+			p := filepath.Join(dir, name)
+			if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		profileKeysCfg := writeFile("profile-keys.ini", "[profile alt]\nregion=eu-west-1\n")
+		profileKeysCreds := writeFile("profile-keys.creds", "[default]\naws_access_key_id=DEFKEY\naws_secret_access_key=DEFSECRET\n[alt]\naws_access_key_id=ALTKEY\naws_secret_access_key=ALTSECRET\n")
+		regionOnlyCfg := writeFile("region-only.ini", "[profile alt]\nregion=ap-northeast-1\n")
+
+		t.Run("lone_role_arn_uses_default_profile_keys", func(t *testing.T) {
+			rt := &recordingTransport{
+				handler: func(r *http.Request, _ string) (*http.Response, error) {
+					if r.Method == http.MethodPut {
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+					}
+					return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+				},
+			}
+			st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_REGION":                  "us-east-1",
+					"AWS_ROLE_ARN":                "arn:aws:iam::123456789012:role/ignored",
+					"AWS_SHARED_CREDENTIALS_FILE": profileKeysCreds,
+					"AWS_ENDPOINT_URL_S3":         "http://127.0.0.1:9000",
+				}),
+				Transport:  rt,
+				IsolateEnv: false,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			reqs := rt.snapshot()
+			assertNoIMDSRequests(t, reqs)
+			if len(reqs) != 1 || !strings.Contains(reqs[0].header.Get("Authorization"), "DEFKEY") {
+				t.Fatalf("requests = %+v, want 1 S3 Put signed with DEFKEY", reqs)
+			}
+		})
+
+		t.Run("env_keys_beat_aws_profile_with_different_keys", func(t *testing.T) {
+			rt := &recordingTransport{
+				handler: func(r *http.Request, _ string) (*http.Response, error) {
+					if r.Method == http.MethodPut {
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+					}
+					return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+				},
+			}
+			st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_REGION":                  "us-east-1",
+					"AWS_ACCESS_KEY_ID":           "ENVKEY",
+					"AWS_SECRET_ACCESS_KEY":       "ENVSECRET",
+					"AWS_PROFILE":                 "alt",
+					"AWS_CONFIG_FILE":             profileKeysCfg,
+					"AWS_SHARED_CREDENTIALS_FILE": profileKeysCreds,
+					"AWS_ENDPOINT_URL_S3":         "http://127.0.0.1:9000",
+				}),
+				Transport:  rt,
+				IsolateEnv: false,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			reqs := rt.snapshot()
+			assertNoIMDSRequests(t, reqs)
+			if len(reqs) != 1 || !strings.Contains(reqs[0].header.Get("Authorization"), "ENVKEY") {
+				t.Fatalf("requests = %+v, want 1 S3 Put signed with ENVKEY", reqs)
+			}
+		})
+
+		t.Run("env_keys_beat_region_only_aws_profile", func(t *testing.T) {
+			rt := &recordingTransport{
+				handler: func(r *http.Request, _ string) (*http.Response, error) {
+					if r.Method == http.MethodPut {
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+					}
+					return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+				},
+			}
+			st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_ACCESS_KEY_ID":     "ENVKEY",
+					"AWS_SECRET_ACCESS_KEY": "ENVSECRET",
+					"AWS_PROFILE":           "alt",
+					"AWS_CONFIG_FILE":       regionOnlyCfg,
+					"AWS_ENDPOINT_URL_S3":   "http://127.0.0.1:9000",
+				}),
+				Transport:  rt,
+				IsolateEnv: false,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			reqs := rt.snapshot()
+			assertNoIMDSRequests(t, reqs)
+			auth := reqs[0].header.Get("Authorization")
+			if len(reqs) != 1 || !strings.Contains(auth, "ENVKEY") || !strings.Contains(auth, "ap-northeast-1") {
+				t.Fatalf("requests = %+v, want 1 S3 Put signed with ENVKEY in ap-northeast-1", reqs)
+			}
+		})
+
+		t.Run("irsa_beats_region_only_aws_profile", func(t *testing.T) {
+			rt := &recordingTransport{
+				handler: func(r *http.Request, _ string) (*http.Response, error) {
+					if strings.HasPrefix(r.URL.Host, "sts.") {
+						return xmlResponse(http.StatusOK, stsWebIDXML), nil
+					}
+					if r.Method == http.MethodPut {
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+					}
+					return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+				},
+			}
+			st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_PROFILE":                 "alt",
+					"AWS_CONFIG_FILE":             regionOnlyCfg,
+					"AWS_WEB_IDENTITY_TOKEN_FILE": jwtPath,
+					"AWS_ROLE_ARN":                "arn:aws:iam::123456789012:role/irsa-role",
+					"AWS_ENDPOINT_URL_S3":         "http://127.0.0.1:9000",
+				}),
+				Transport:  rt,
+				IsolateEnv: false,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			reqs := rt.snapshot()
+			assertNoIMDSRequests(t, reqs)
+			if len(reqs) != 2 || !strings.HasPrefix(reqs[0].host, "sts.") || !strings.Contains(reqs[1].header.Get("Authorization"), "WEBIDKEY") {
+				t.Fatalf("requests = %+v, want STS web identity then S3 Put signed with WEBIDKEY", reqs)
+			}
+		})
+
+		t.Run("env_keys_beat_irsa", func(t *testing.T) {
+			var stsCalls atomic.Int64
+			rt := &recordingTransport{
+				handler: func(r *http.Request, _ string) (*http.Response, error) {
+					if strings.HasPrefix(r.URL.Host, "sts.") {
+						stsCalls.Add(1)
+						return xmlResponse(http.StatusOK, stsWebIDXML), nil
+					}
+					if r.Method == http.MethodPut {
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+					}
+					return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+				},
+			}
+			st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_REGION":                  "us-east-1",
+					"AWS_ACCESS_KEY_ID":           "ENVKEY",
+					"AWS_SECRET_ACCESS_KEY":       "ENVSECRET",
+					"AWS_WEB_IDENTITY_TOKEN_FILE": jwtPath,
+					"AWS_ROLE_ARN":                "arn:aws:iam::123456789012:role/irsa-role",
+					"AWS_ENDPOINT_URL_S3":         "http://127.0.0.1:9000",
+				}),
+				Transport:  rt,
+				IsolateEnv: false,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			reqs := rt.snapshot()
+			assertNoIMDSRequests(t, reqs)
+			if stsCalls.Load() != 0 || len(reqs) != 1 || !strings.Contains(reqs[0].header.Get("Authorization"), "ENVKEY") {
+				t.Fatalf("stsCalls=%d requests=%+v, want 0 STS calls and 1 S3 Put signed with ENVKEY", stsCalls.Load(), reqs)
+			}
+		})
+
+		t.Run("irsa_beats_aws_profile_with_different_keys", func(t *testing.T) {
+			rt := &recordingTransport{
+				handler: func(r *http.Request, _ string) (*http.Response, error) {
+					if strings.HasPrefix(r.URL.Host, "sts.") {
+						return xmlResponse(http.StatusOK, stsWebIDXML), nil
+					}
+					if r.Method == http.MethodPut {
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+					}
+					return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+				},
+			}
+			st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_PROFILE":                 "alt",
+					"AWS_CONFIG_FILE":             profileKeysCfg,
+					"AWS_SHARED_CREDENTIALS_FILE": profileKeysCreds,
+					"AWS_WEB_IDENTITY_TOKEN_FILE": jwtPath,
+					"AWS_ROLE_ARN":                "arn:aws:iam::123456789012:role/irsa-role",
+					"AWS_ENDPOINT_URL_S3":         "http://127.0.0.1:9000",
+				}),
+				Transport:  rt,
+				IsolateEnv: false,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			reqs := rt.snapshot()
+			assertNoIMDSRequests(t, reqs)
+			if len(reqs) != 2 || !strings.HasPrefix(reqs[0].host, "sts.") {
+				t.Fatalf("requests = %+v, want STS web identity then S3 Put", reqs)
+			}
+			auth := reqs[1].header.Get("Authorization")
+			if !strings.Contains(auth, "WEBIDKEY") || strings.Contains(auth, "ALTKEY") || !strings.Contains(auth, "eu-west-1") {
+				t.Fatalf("S3 Authorization = %q, want WEBIDKEY (not ALTKEY) in eu-west-1", auth)
+			}
+		})
+
+		t.Run("legacy_env_key_fallback", func(t *testing.T) {
+			cases := []struct {
+				name    string
+				env     map[string]string
+				wantKey string
+				wantErr bool
+			}{
+				{
+					name: "fallback_names",
+					env: map[string]string{
+						"AWS_REGION":          "us-east-1",
+						"AWS_ACCESS_KEY":      "LEGACYKEY",
+						"AWS_SECRET_KEY":      "LEGACYSECRET",
+						"AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9000",
+					},
+					wantKey: "LEGACYKEY",
+				},
+				{
+					name: "primary_beats_legacy",
+					env: map[string]string{
+						"AWS_REGION":            "us-east-1",
+						"AWS_ACCESS_KEY_ID":     "PRIMARYKEY",
+						"AWS_SECRET_ACCESS_KEY": "PRIMARYSECRET",
+						"AWS_ACCESS_KEY":        "LEGACYKEY",
+						"AWS_SECRET_KEY":        "LEGACYSECRET",
+						"AWS_ENDPOINT_URL_S3":   "http://127.0.0.1:9000",
+					},
+					wantKey: "PRIMARYKEY",
+				},
+				{
+					name: "partial_legacy_rejected",
+					env: map[string]string{
+						"AWS_REGION":          "us-east-1",
+						"AWS_ACCESS_KEY":      "LEGACYKEY",
+						"AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9000",
+					},
+					wantErr: true,
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					rt := &recordingTransport{
+						handler: func(r *http.Request, _ string) (*http.Response, error) {
+							if r.Method == http.MethodPut {
+								return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+							}
+							return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+						},
+					}
+					st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+						LookupEnv:  mapLookup(tc.env),
+						Transport:  rt,
+						IsolateEnv: false,
+					})
+					if tc.wantErr {
+						if _, ok := errors.AsType[*objstore.ConfigError](err); !ok {
+							t.Fatalf("Open err = %v (%T), want *ConfigError", err, err)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatalf("Open: %v", err)
+					}
+					t.Cleanup(func() { _ = st.Close() })
+					if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+						t.Fatalf("Put: %v", err)
+					}
+					reqs := rt.snapshot()
+					assertNoIMDSRequests(t, reqs)
+					if len(reqs) != 1 || !strings.Contains(reqs[0].header.Get("Authorization"), tc.wantKey) {
+						t.Fatalf("requests = %+v, want 1 S3 Put signed with %s", reqs, tc.wantKey)
+					}
+				})
+			}
+		})
+
+		t.Run("loaded_named_aws_profile", func(t *testing.T) {
+			rt := &recordingTransport{
+				handler: func(r *http.Request, _ string) (*http.Response, error) {
+					if r.Method == http.MethodPut {
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+					}
+					return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+				},
+			}
+			st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_PROFILE":                 "alt",
+					"AWS_CONFIG_FILE":             profileKeysCfg,
+					"AWS_SHARED_CREDENTIALS_FILE": profileKeysCreds,
+					"AWS_ENDPOINT_URL_S3":         "http://127.0.0.1:9000",
+				}),
+				Transport:  rt,
+				IsolateEnv: false,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			reqs := rt.snapshot()
+			assertNoIMDSRequests(t, reqs)
+			auth := reqs[0].header.Get("Authorization")
+			if len(reqs) != 1 || !strings.Contains(auth, "ALTKEY") || !strings.Contains(auth, "eu-west-1") {
+				t.Fatalf("requests = %+v, want 1 S3 Put signed with ALTKEY in eu-west-1", reqs)
+			}
+		})
+	})
+
+	t.Run("credential_source_success", func(t *testing.T) {
+		const imdsCredJSON = `{"Code":"Success","AccessKeyId":"IMDSKEY","SecretAccessKey":"IMDSSECRET","Token":"IMDSTOK","Expiration":"2099-01-01T00:00:00Z"}`
+		cases := []struct {
+			name        string
+			source      string
+			extraEnv    map[string]string
+			wantSTSKey  string
+			wantNoIMDS  bool
+			handleExtra func(*http.Request) (*http.Response, bool)
+		}{
+			{
+				name:   "Ec2InstanceMetadata",
+				source: "Ec2InstanceMetadata",
+				extraEnv: map[string]string{
+					"AWS_EC2_METADATA_SERVICE_ENDPOINT": "http://169.254.169.254",
+				},
+				wantSTSKey: "IMDSKEY",
+				handleExtra: func(r *http.Request) (*http.Response, bool) {
+					if r.URL.Host != "169.254.169.254" {
+						return nil, false
+					}
+					switch r.URL.Path {
+					case "/latest/api/token":
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("imds-tok"))}, true
+					case "/latest/meta-data/iam/security-credentials/":
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("my-role"))}, true
+					case "/latest/meta-data/iam/security-credentials/my-role":
+						return jsonResponse(http.StatusOK, imdsCredJSON), true
+					default:
+						return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, true
+					}
+				},
+			},
+			{
+				name:   "EcsContainer",
+				source: "EcsContainer",
+				extraEnv: map[string]string{
+					"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/v2/credentials/pod",
+				},
+				wantSTSKey: "CONTKEY",
+				wantNoIMDS: true,
+				handleExtra: func(r *http.Request) (*http.Response, bool) {
+					if r.URL.Host == "169.254.170.2" {
+						return jsonResponse(http.StatusOK, containerCredJSON), true
+					}
+					return nil, false
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfgPath := filepath.Join(t.TempDir(), "config")
+				cfg := "[default]\nregion=us-east-1\nrole_arn=arn:aws:iam::123456789012:role/assumed\ncredential_source=" + tc.source + "\n"
+				if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var sawSTS, sawS3 bool
+				rt := &recordingTransport{
+					handler: func(r *http.Request, _ string) (*http.Response, error) {
+						if tc.handleExtra != nil {
+							if resp, ok := tc.handleExtra(r); ok {
+								return resp, nil
+							}
+						}
+						if strings.HasPrefix(r.URL.Host, "sts.") {
+							sawSTS = true
+							if !strings.Contains(r.Header.Get("Authorization"), tc.wantSTSKey) {
+								t.Errorf("STS Authorization = %q, want %s", r.Header.Get("Authorization"), tc.wantSTSKey)
+							}
+							return xmlResponse(http.StatusOK, stsAssumeRoleXML), nil
+						}
+						if r.Method == http.MethodPut {
+							sawS3 = true
+							if !strings.Contains(r.Header.Get("Authorization"), "ROLEKEY") {
+								t.Errorf("S3 Authorization = %q, want ROLEKEY", r.Header.Get("Authorization"))
+							}
+							return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+						}
+						return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+					},
+				}
+				env := map[string]string{
+					"AWS_CONFIG_FILE":     cfgPath,
+					"AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9000",
+				}
+				for k, v := range tc.extraEnv {
+					env[k] = v
+				}
+				st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+					LookupEnv:  mapLookup(env),
+					Transport:  rt,
+					IsolateEnv: false,
+				})
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				t.Cleanup(func() { _ = st.Close() })
+				if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+					t.Fatalf("Put: %v", err)
+				}
+				if tc.wantNoIMDS {
+					assertNoIMDSRequests(t, rt.snapshot())
+				}
+				if !sawSTS || !sawS3 {
+					t.Fatalf("sawSTS=%t sawS3=%t, want true, true", sawSTS, sawS3)
+				}
+			})
+		}
+	})
+
+	t.Run("shared_profile_sso_session_uses_lookup_home", func(t *testing.T) {
+		lookupHome := t.TempDir()
+		ambientHome := t.TempDir()
+		t.Setenv("HOME", ambientHome)
+
+		const (
+			sessionName = "corp"
+			startURL    = "https://corp.awsapps.com/start"
+		)
+		sum := sha1.Sum([]byte(sessionName))
+		cacheDir := filepath.Join(lookupHome, ".aws", "sso", "cache")
+		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cacheDir, hex.EncodeToString(sum[:])+".json"), []byte(`{"accessToken":"sso-sess-access","expiresAt":"2099-01-01T00:00:00Z"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(lookupHome, "config")
+		cfg := "[sso-session " + sessionName + "]\nsso_start_url=" + startURL + "\nsso_region=us-east-1\n[default]\nregion=us-east-1\nsso_session=" + sessionName + "\nsso_account_id=123456789012\nsso_role_name=Admin\n"
+		if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rt := &recordingTransport{
+			handler: func(r *http.Request, _ string) (*http.Response, error) {
+				if strings.HasPrefix(r.URL.Host, "portal.sso.") {
+					if r.Header.Get("X-Amz-Sso_bearer_token") != "sso-sess-access" {
+						t.Errorf("SSO bearer token = %q, want sso-sess-access", r.Header.Get("X-Amz-Sso_bearer_token"))
+					}
+					return jsonResponse(http.StatusOK, ssoRoleCredJSON), nil
+				}
+				if r.Method == http.MethodPut {
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+				}
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+			},
+		}
+		st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+			LookupEnv: mapLookup(map[string]string{
+				"HOME":                lookupHome,
+				"AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9000",
+				"AWS_CONFIG_FILE":     cfgPath,
+			}),
+			Transport:  rt,
+			IsolateEnv: false,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		reqs := rt.snapshot()
+		assertNoIMDSRequests(t, reqs)
+		if len(reqs) != 2 || !strings.HasPrefix(reqs[0].host, "portal.sso.") || !strings.Contains(reqs[1].header.Get("Authorization"), "SSOKEY") {
+			t.Fatalf("SSO session requests = %+v, want portal.sso then S3 signed with SSOKEY", reqs)
+		}
+	})
+
+	t.Run("shared_profile_sso_uses_lookup_home", func(t *testing.T) {
+		lookupHome := t.TempDir()
+		ambientHome := t.TempDir()
+		t.Setenv("HOME", ambientHome)
+
+		const startURL = "https://example.awsapps.com/start"
+		sum := sha1.Sum([]byte(startURL))
+		cacheDir := filepath.Join(lookupHome, ".aws", "sso", "cache")
+		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cacheDir, hex.EncodeToString(sum[:])+".json"), []byte(`{"accessToken":"sso-access","expiresAt":"2099-01-01T00:00:00Z"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(lookupHome, "config")
+		if err := os.WriteFile(cfgPath, []byte("[default]\nregion=us-east-1\nsso_start_url="+startURL+"\nsso_region=us-east-1\nsso_account_id=123456789012\nsso_role_name=Admin\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rt := &recordingTransport{
+			handler: func(r *http.Request, _ string) (*http.Response, error) {
+				if strings.HasPrefix(r.URL.Host, "portal.sso.") {
+					return jsonResponse(http.StatusOK, ssoRoleCredJSON), nil
+				}
+				if r.Method == http.MethodPut {
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+				}
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+			},
+		}
+		st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+			LookupEnv: mapLookup(map[string]string{
+				"HOME":                lookupHome,
+				"AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9000",
+				"AWS_CONFIG_FILE":     cfgPath,
+			}),
+			Transport:  rt,
+			IsolateEnv: false,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		reqs := rt.snapshot()
+		assertNoIMDSRequests(t, reqs)
+		if len(reqs) != 2 || !strings.HasPrefix(reqs[0].host, "portal.sso.") || !strings.Contains(reqs[1].header.Get("Authorization"), "SSOKEY") {
+			t.Fatalf("SSO requests = %+v, want portal.sso then S3 signed with SSOKEY", reqs)
+		}
+	})
+
+	t.Run("ec2_metadata_disabled_true_makes_zero_imds_requests", func(t *testing.T) {
+		rt := &recordingTransport{
+			handler: func(*http.Request, string) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+			},
+		}
+		st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+			LookupEnv: mapLookup(map[string]string{
+				"AWS_REGION":                "us-east-1",
+				"AWS_ENDPOINT_URL_S3":       "http://127.0.0.1:9000",
+				"AWS_EC2_METADATA_DISABLED": "true",
+			}),
+			Transport:  rt,
+			IsolateEnv: false,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if err := st.Put(t.Context(), marker, []byte("x")); err == nil {
+			t.Fatal("Put unexpectedly succeeded with AWS_EC2_METADATA_DISABLED=true")
+		}
+		reqs := rt.snapshot()
+		assertNoIMDSRequests(t, reqs)
+		if len(reqs) != 0 {
+			t.Fatalf("got %d requests with IMDS disabled, want 0", len(reqs))
+		}
+	})
+
+	t.Run("invalid_sources_return_config_error_no_imds", func(t *testing.T) {
+		dir := t.TempDir()
+		validToken := filepath.Join(dir, "jwt")
+		if err := os.WriteFile(validToken, []byte("tok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeCfg := func(name, content string) string {
+			p := filepath.Join(dir, name)
+			if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		cases := []struct {
+			name string
+			env  map[string]string
+		}{
+			{"web_id_missing_role", map[string]string{"AWS_REGION": "us-east-1", "AWS_WEB_IDENTITY_TOKEN_FILE": validToken}},
+			{"web_id_missing_file", map[string]string{"AWS_REGION": "us-east-1", "AWS_WEB_IDENTITY_TOKEN_FILE": filepath.Join(dir, "missing"), "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/r"}},
+			{"container_disallowed_http_host", map[string]string{"AWS_REGION": "us-east-1", "AWS_CONTAINER_CREDENTIALS_FULL_URI": "http://192.0.2.1/creds"}},
+			{"container_bad_scheme", map[string]string{"AWS_REGION": "us-east-1", "AWS_CONTAINER_CREDENTIALS_FULL_URI": "ftp://127.0.0.1/creds"}},
+			{"container_relative_no_slash", map[string]string{"AWS_REGION": "us-east-1", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "v2/creds"}},
+			{"container_token_newline", map[string]string{"AWS_REGION": "us-east-1", "AWS_CONTAINER_CREDENTIALS_FULL_URI": "http://127.0.0.1:4567/creds", "AWS_CONTAINER_AUTHORIZATION_TOKEN": "bad\ntok"}},
+			{"container_token_file_missing", map[string]string{"AWS_REGION": "us-east-1", "AWS_CONTAINER_CREDENTIALS_FULL_URI": "http://127.0.0.1:4567/creds", "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE": filepath.Join(dir, "missing-tok")}},
+			{"imds_disabled_invalid", map[string]string{"AWS_REGION": "us-east-1", "AWS_EC2_METADATA_DISABLED": "maybe"}},
+			{"imds_mode_invalid", map[string]string{"AWS_REGION": "us-east-1", "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE": "IPv9"}},
+			{"imds_endpoint_invalid", map[string]string{"AWS_REGION": "us-east-1", "AWS_EC2_METADATA_SERVICE_ENDPOINT": "ftp://169.254.169.254"}},
+			{"profile_role_without_source", map[string]string{"AWS_CONFIG_FILE": writeCfg("role-only.ini", "[default]\nregion=us-east-1\nrole_arn=arn:aws:iam::123456789012:role/r\n")}},
+			{"profile_bad_cred_source", map[string]string{"AWS_CONFIG_FILE": writeCfg("bad-src.ini", "[default]\nregion=us-east-1\nrole_arn=arn:aws:iam::123456789012:role/r\ncredential_source=Unknown\n")}},
+			{"profile_ecs_without_uri", map[string]string{"AWS_CONFIG_FILE": writeCfg("ecs-no-uri.ini", "[default]\nregion=us-east-1\nrole_arn=arn:aws:iam::123456789012:role/r\ncredential_source=EcsContainer\n")}},
+			{"profile_sso_incomplete", map[string]string{"HOME": dir, "AWS_CONFIG_FILE": writeCfg("sso-inc.ini", "[default]\nregion=us-east-1\nsso_start_url=https://example.awsapps.com/start\n")}},
+			{"profile_sso_session_incomplete", map[string]string{"HOME": dir, "AWS_CONFIG_FILE": writeCfg("sso-sess-inc.ini", "[sso-session corp]\nsso_region=us-east-1\n[default]\nregion=us-east-1\nsso_session=corp\nsso_account_id=123456789012\nsso_role_name=Admin\n")}},
+			{"profile_sso_session_missing_account", map[string]string{"HOME": dir, "AWS_CONFIG_FILE": writeCfg("sso-sess-noacct.ini", "[sso-session corp]\nsso_region=us-east-1\nsso_start_url=https://corp.awsapps.com/start\n[default]\nregion=us-east-1\nsso_session=corp\n")}},
+			{"profile_sso_session_region_mismatch", map[string]string{"HOME": dir, "AWS_CONFIG_FILE": writeCfg("sso-sess-reg.ini", "[sso-session corp]\nsso_region=us-east-1\nsso_start_url=https://corp.awsapps.com/start\n[default]\nregion=us-east-1\nsso_session=corp\nsso_region=eu-west-1\nsso_account_id=123456789012\nsso_role_name=Admin\n")}},
+			{"profile_sso_session_url_mismatch", map[string]string{"HOME": dir, "AWS_CONFIG_FILE": writeCfg("sso-sess-url.ini", "[sso-session corp]\nsso_region=us-east-1\nsso_start_url=https://corp.awsapps.com/start\n[default]\nregion=us-east-1\nsso_session=corp\nsso_start_url=https://other.awsapps.com/start\nsso_account_id=123456789012\nsso_role_name=Admin\n")}},
+			{"profile_sso_missing_home", map[string]string{"AWS_CONFIG_FILE": writeCfg("sso-no-home.ini", "[default]\nregion=us-east-1\nsso_start_url=https://example.awsapps.com/start\nsso_region=us-east-1\nsso_account_id=123456789012\nsso_role_name=Admin\n")}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rt := &recordingTransport{
+					handler: func(*http.Request, string) (*http.Response, error) {
+						t.Fatal("unexpected HTTP request on invalid credential source")
+						return nil, errors.New("unexpected")
+					},
+				}
+				tc.env["AWS_ENDPOINT_URL_S3"] = "http://127.0.0.1:9000"
+				_, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+					LookupEnv:  mapLookup(tc.env),
+					Transport:  rt,
+					IsolateEnv: false,
+				})
+				if _, ok := errors.AsType[*objstore.ConfigError](err); !ok {
+					t.Fatalf("%s Open err = %v (%T), want *ConfigError", tc.name, err, err)
+				}
+				assertNoIMDSRequests(t, rt.snapshot())
+			})
+		}
+	})
+}

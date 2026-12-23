@@ -520,3 +520,68 @@ func TestDecodeRejectsInvalidProtos(t *testing.T) {
 		t.Error("DecodeNodeWatermarks accepted duplicate shard ID (> 16)")
 	}
 }
+
+func TestParseObjectKeyRoundTripAndRejection(t *testing.T) {
+	sum := sha256.Sum256([]byte("payload"))
+	writer := testWriterID(t, "node-1.local_2")
+	valid := []backupfmt.ObjectKey{
+		backupfmt.MarkerKey(),
+		mustKey(t, func() (backupfmt.ObjectKey, error) { return backupfmt.WatermarksKey(writer) }),
+		mustKey(t, func() (backupfmt.ObjectKey, error) { return backupfmt.ObjectBlobKey("meta", sum) }),
+		mustKey(t, func() (backupfmt.ObjectKey, error) { return backupfmt.ObjectBlobKey("global", sum) }),
+		mustKey(t, func() (backupfmt.ObjectKey, error) { return backupfmt.ObjectBlobKey("shard_42", sum) }),
+		mustKey(t, func() (backupfmt.ObjectKey, error) { return backupfmt.BaseManifestKey("meta", 0, 0) }),
+		mustKey(t, func() (backupfmt.ObjectKey, error) {
+			return backupfmt.BaseManifestKey("shard_7", 12345, backupfmt.MaxBaseGen)
+		}),
+		mustKey(t, func() (backupfmt.ObjectKey, error) { return backupfmt.WalSegmentKey("meta", 1, 1) }),
+		mustKey(t, func() (backupfmt.ObjectKey, error) { return backupfmt.WalSegmentKey("shard_1", 10, 200) }),
+	}
+	for _, want := range valid {
+		got, err := backupfmt.ParseObjectKey(want.String())
+		if err != nil {
+			t.Errorf("ParseObjectKey(%q) unexpected error: %v", want.String(), err)
+			continue
+		}
+		if got != want {
+			t.Errorf("ParseObjectKey(%q) = %q, want %q", want.String(), got.String(), want.String())
+		}
+	}
+	hexSum := hex.EncodeToString(sum[:])
+	invalid := []string{
+		"",
+		"/marker",
+		"marker/",
+		"unknown",
+		"watermarks/../x.pb",
+		"watermarks/node-1.txt",
+		"shards/meta/objects/" + strings.ToUpper(hexSum),
+		"shards/meta/objects/" + hexSum[:63],
+		"shards/meta/objects/" + hexSum + "0",
+		"shards/shard_0/objects/" + hexSum,
+		"shards/bad/objects/" + hexSum,
+		"shards/meta/bases/1-0/manifest.pb",
+		"shards/meta/bases/00000000000000000001-0000000000/other.pb",
+		"shards/meta/bases/00000000000000000001-9999999999x/manifest.pb",
+		"shards/meta/bases/00000000000000000001-0000000000/manifest.pb/extra",
+		"shards/meta/wal/00000000000000000000-00000000000000000001.wal",
+		"shards/meta/wal/00000000000000000005-00000000000000000004.wal",
+		"shards/meta/wal/5-6.wal",
+		"shards/meta/wal/00000000000000000005-00000000000000000006.bin",
+		"shards/meta/other/foo",
+	}
+	for _, bad := range invalid {
+		if got, err := backupfmt.ParseObjectKey(bad); err == nil {
+			t.Errorf("ParseObjectKey(%q) succeeded with %q, want error", bad, got.String())
+		}
+	}
+}
+
+func mustKey(t *testing.T, fn func() (backupfmt.ObjectKey, error)) backupfmt.ObjectKey {
+	t.Helper()
+	k, err := fn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}

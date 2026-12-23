@@ -59,6 +59,9 @@ type Deps struct {
 	// Sessions tracks authenticated streaming RPCs for revocation and expiry
 	// eviction. When nil, New creates an empty Registry using Clock.
 	Sessions *session.Registry
+	// LookupEnv reads an environment variable for process-wired dependencies
+	// such as backup object stores. When nil, no environment variables are read.
+	LookupEnv func(string) (string, bool)
 }
 
 // StartupError reports that the server did not start.

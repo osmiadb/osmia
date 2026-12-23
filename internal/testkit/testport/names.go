@@ -26,6 +26,10 @@ const (
 	OutboxAckHold      = "outbox_ack_hold"
 	DiskSpace          = "disk_space"
 
+	// The network faults.
+	BackupDestinationUnreachable = "backup_destination_unreachable"
+	BackupDestinationConflict409 = "backup_destination_conflict_409"
+
 	// The defects.
 	DiskFullAllowsWrites           = "disk_full_allows_writes"
 	DiskFullBlocksReclaim          = "disk_full_blocks_reclaim"

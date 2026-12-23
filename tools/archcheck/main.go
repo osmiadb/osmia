@@ -235,6 +235,7 @@ var defaultRules = func() Rules {
 			"journal":        Engine,
 			"storage":        Engine,
 			"node":           Wiring,
+			"backup":         Wiring,
 			"delivery":       Wiring,
 			"outbox":         Wiring,
 			"process":        Wiring,

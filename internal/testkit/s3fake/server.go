@@ -61,6 +61,11 @@ type FaultAction struct {
 // FaultAction lets the request proceed normally.
 type FaultFunc func(r *http.Request) FaultAction
 
+const (
+	minMultipartPartSize int64 = 5 << 20
+	maxSinglePutBytes    int64 = 5 << 30
+)
+
 // RecordedRequest captures observable metadata for one handled request.
 type RecordedRequest struct {
 	Method      string
@@ -72,6 +77,7 @@ type RecordedRequest struct {
 	IfNoneMatch string
 	Range       string
 	AuthHeader  string
+	Header      http.Header
 }
 
 // Options configures a fake S3 server.
@@ -265,6 +271,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		IfNoneMatch: r.Header.Get("If-None-Match"),
 		Range:       r.Header.Get("Range"),
 		AuthHeader:  r.Header.Get("Authorization"),
+		Header:      r.Header.Clone(),
 	})
 	faultFn := s.faultFn
 	s.mu.Unlock()
@@ -342,6 +349,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, key string) {
 	if key == "" {
 		writeXMLError(w, http.StatusBadRequest, "InvalidArgument", "missing object key")
+		return
+	}
+	if r.ContentLength > maxSinglePutBytes {
+		writeXMLError(w, http.StatusBadRequest, "EntityTooLarge", "object exceeds maximum single PUT size")
 		return
 	}
 	data, err := io.ReadAll(r.Body)
@@ -541,6 +552,10 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, key, u
 		writeXMLError(w, http.StatusBadRequest, "InvalidArgument", "invalid partNumber")
 		return
 	}
+	if r.ContentLength > maxSinglePutBytes {
+		writeXMLError(w, http.StatusBadRequest, "EntityTooLarge", "part exceeds maximum size")
+		return
+	}
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
 		writeXMLError(w, http.StatusBadRequest, "InvalidRequest", "failed reading part body")
@@ -662,7 +677,7 @@ func (s *Server) handleCompleteMultipart(w http.ResponseWriter, r *http.Request,
 	}
 	var buf bytes.Buffer
 	var prev int32
-	for _, rp := range req.Parts {
+	for i, rp := range req.Parts {
 		if rp.PartNumber <= prev {
 			s.mu.Unlock()
 			writeXMLError(w, http.StatusBadRequest, "InvalidPartOrder", "parts must be strictly ascending")
@@ -673,6 +688,11 @@ func (s *Server) handleCompleteMultipart(w http.ResponseWriter, r *http.Request,
 		if !exists || strings.Trim(p.etag, "\"") != strings.Trim(rp.ETag, "\"") {
 			s.mu.Unlock()
 			writeXMLError(w, http.StatusBadRequest, "InvalidPart", "part missing or ETag mismatch")
+			return
+		}
+		if i < len(req.Parts)-1 && int64(len(p.data)) < minMultipartPartSize {
+			s.mu.Unlock()
+			writeXMLError(w, http.StatusBadRequest, "EntityTooSmall", "non-final part is smaller than 5 MiB")
 			return
 		}
 		buf.Write(p.data)

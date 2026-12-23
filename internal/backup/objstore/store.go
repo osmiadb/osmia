@@ -35,6 +35,9 @@ const (
 	// MinMultipartPartSize is the minimum part size (8 MiB) chosen for
 	// multipart uploads.
 	MinMultipartPartSize int64 = 8 << 20
+	// minS3PartSize is the S3 minimum size (5 MiB) for every non-final part of
+	// a multipart upload.
+	minS3PartSize int64 = 5 << 20
 	// MaxMultipartParts is the S3 upper bound on parts per multipart upload.
 	MaxMultipartParts int64 = 10_000
 	// MaxSinglePutBytes is the S3 single PUT size limit (5 GiB).
@@ -61,6 +64,7 @@ func MultipartPartSize(size int64) (int64, error) {
 var (
 	ErrAlreadyExists                = errors.New("backup object already exists")
 	ErrNotFound                     = errors.New("backup object not found")
+	ErrBucketNotFound               = errors.New("backup bucket not found")
 	ErrConditionalCreateUnsupported = errors.New("backup destination does not support conditional create")
 	ErrUnreachable                  = errors.New("backup destination is unreachable")
 
@@ -69,12 +73,15 @@ var (
 	errInvalidObjectKey = errors.New("unrecognized backup object key")
 	errIOFailure        = errors.New("backup storage I/O failed")
 	errPartMismatch     = errors.New("multipart part missing or checksum mismatch")
+	errRequestFailed    = errors.New("backup request failed")
 )
 
 // Op names an object store operation.
 type Op string
 
 const (
+	OpOpen            Op = "open"
+	OpClose           Op = "close"
 	OpPutExclusive    Op = "put_exclusive"
 	OpPut             Op = "put"
 	OpGet             Op = "get"
@@ -193,7 +200,8 @@ type Options struct {
 	// Transport overrides the HTTP round tripper for s3:// destinations.
 	Transport http.RoundTripper
 	// IsolateEnv builds S3 configuration solely from LookupEnv, disabling
-	// ambient process environment variables, shared config files, and IMDS.
+	// shared config files and IMDS. Ambient process environment variables are
+	// never read regardless of IsolateEnv.
 	IsolateEnv bool
 }
 
@@ -255,6 +263,20 @@ func validateRange(key backupfmt.ObjectKey, offset, n int64) error {
 func validatePartNumber(op Op, key backupfmt.ObjectKey, partNumber int32) error {
 	if partNumber < 1 || int64(partNumber) > MaxMultipartParts {
 		return storeErr(op, opt.Some(key), opt.None[int](), errInvalidArgument)
+	}
+	return nil
+}
+
+func validateSinglePutSize(op Op, key backupfmt.ObjectKey, size int64) error {
+	if size > MaxSinglePutBytes {
+		return storeErr(op, opt.Some(key), opt.None[int](), errInvalidArgument)
+	}
+	return nil
+}
+
+func validatePartSize(op Op, upload MultipartUpload, dataLen int64) error {
+	if upload.PartSize < MinMultipartPartSize || dataLen > upload.PartSize {
+		return storeErr(op, opt.Some(upload.Key), opt.None[int](), errInvalidArgument)
 	}
 	return nil
 }

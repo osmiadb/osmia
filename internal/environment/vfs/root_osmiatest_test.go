@@ -6,8 +6,11 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -119,4 +122,118 @@ func TestRecordingOpenRootRecordsDurableOperations(t *testing.T) {
 		"/bk/sub":       "dir",
 		"/bk/sub/final": "payload",
 	})
+}
+
+func TestWatchRootReportsStallWithFullPaths(t *testing.T) {
+	cases := []struct {
+		name  string
+		class vfs.Class
+		op    string
+		path  string
+		call  func(t *testing.T, r vfs.Root, arm func()) error
+	}{
+		{
+			name:  "Create.Write",
+			class: vfs.ClassWrite,
+			op:    "write",
+			path:  "/bk/sub/created",
+			call: func(t *testing.T, r vfs.Root, arm func()) error {
+				f, err := r.Create("sub/created")
+				if err != nil {
+					return err
+				}
+				defer closeFile(t, f)
+				arm()
+				_, err = f.Write([]byte("x"))
+				return err
+			},
+		},
+		{
+			name:  "OpenReadWrite.WriteAt",
+			class: vfs.ClassWrite,
+			op:    "write",
+			path:  "/bk/sub/existing",
+			call: func(t *testing.T, r vfs.Root, arm func()) error {
+				f, err := r.OpenReadWrite("sub/existing")
+				if err != nil {
+					return err
+				}
+				defer closeFile(t, f)
+				arm()
+				_, err = f.WriteAt([]byte("x"), 0)
+				return err
+			},
+		},
+		{
+			name:  "OpenReadWrite.Sync",
+			class: vfs.ClassSync,
+			op:    "sync",
+			path:  "/bk/sub/existing",
+			call: func(t *testing.T, r vfs.Root, arm func()) error {
+				f, err := r.OpenReadWrite("sub/existing")
+				if err != nil {
+					return err
+				}
+				defer closeFile(t, f)
+				arm()
+				return f.Sync()
+			},
+		},
+		{
+			name:  "SyncDir",
+			class: vfs.ClassSync,
+			op:    "sync",
+			path:  "/bk/sub",
+			call: func(_ *testing.T, r vfs.Root, arm func()) error {
+				arm()
+				return r.SyncDir("sub")
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mem := vfs.NewMem()
+				must(t, vfs.MkdirAll(mem, "/bk/sub"))
+				writeFile(t, mem, "/bk/sub/existing", "abc", true)
+				var armed atomic.Bool
+				b := &blocker{class: tc.class, release: make(chan struct{})}
+				inject := func(class vfs.Class, path string) error {
+					if !armed.Load() {
+						return nil
+					}
+					return b.inject(class, path)
+				}
+				s := &stalls{}
+				w := vfs.NewWatch(vfs.NewFault(mem, inject), vfs.StallLimit, clock.Monotonic, s.stalled)
+				t.Cleanup(w.Close)
+				r, err := vfs.OpenRoot(w, "/bk")
+				must(t, err)
+				t.Cleanup(func() { _ = r.Close() })
+
+				done := make(chan error, 1)
+				go func() { done <- tc.call(t, r, func() { armed.Store(true) }) }()
+				sleep(t, vfs.StallLimit-time.Nanosecond)
+				synctest.Wait()
+				if got := s.got(); len(got) != 0 {
+					t.Fatalf("Watch reported %v before limit", got)
+				}
+				sleep(t, time.Nanosecond)
+				synctest.Wait()
+				got := s.got()
+				if len(got) != 1 || !errors.Is(got[0], vfs.ErrStalled) {
+					t.Fatalf("Watch reported %v at limit, want one ErrStalled", got)
+				}
+				se, ok := errors.AsType[*vfs.StallError](got[0])
+				if !ok || se.Op != tc.op || se.Path != tc.path {
+					t.Fatalf("StallError = %+v, want op=%q path=%q", se, tc.op, tc.path)
+				}
+				close(b.release)
+				if err := <-done; err != nil {
+					t.Fatalf("call failed after release: %v", err)
+				}
+			})
+		})
+	}
 }

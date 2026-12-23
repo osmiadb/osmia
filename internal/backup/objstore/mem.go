@@ -59,6 +59,9 @@ func (m *Mem) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []
 	if err := validateKey(OpPutExclusive, key); err != nil {
 		return err
 	}
+	if err := validateSinglePutSize(OpPutExclusive, key, int64(len(data))); err != nil {
+		return err
+	}
 	if err := checkNetworkFault(OpPutExclusive, opt.Some(key)); err != nil {
 		return err
 	}
@@ -80,6 +83,9 @@ func (m *Mem) Put(ctx context.Context, key backupfmt.ObjectKey, data []byte) err
 		return storeErr(OpPut, opt.Some(key), opt.None[int](), err)
 	}
 	if err := validateKey(OpPut, key); err != nil {
+		return err
+	}
+	if err := validateSinglePutSize(OpPut, key, int64(len(data))); err != nil {
 		return err
 	}
 	if err := checkNetworkFault(OpPut, opt.Some(key)); err != nil {
@@ -218,6 +224,9 @@ func (m *Mem) UploadPart(ctx context.Context, upload MultipartUpload, partNumber
 	if err := validatePartNumber(OpUploadPart, upload.Key, partNumber); err != nil {
 		return CompletedPart{}, err
 	}
+	if err := validatePartSize(OpUploadPart, upload, int64(len(data))); err != nil {
+		return CompletedPart{}, err
+	}
 	if err := checkNetworkFault(OpUploadPart, opt.Some(upload.Key)); err != nil {
 		return CompletedPart{}, err
 	}
@@ -228,6 +237,10 @@ func (m *Mem) UploadPart(ctx context.Context, upload MultipartUpload, partNumber
 	if !ok || up.key != upload.Key {
 		m.mu.Unlock()
 		return CompletedPart{}, storeErr(OpUploadPart, opt.Some(upload.Key), opt.None[int](), ErrNotFound)
+	}
+	if upload.PartSize != up.partSize {
+		m.mu.Unlock()
+		return CompletedPart{}, storeErr(OpUploadPart, opt.Some(upload.Key), opt.None[int](), errInvalidArgument)
 	}
 	up.parts[partNumber] = memPart{data: bytes.Clone(data), etag: etag}
 	m.mu.Unlock()
@@ -279,12 +292,20 @@ func (m *Mem) CompleteMultipart(ctx context.Context, upload MultipartUpload, par
 		m.mu.Unlock()
 		return storeErr(OpCompleteUpload, opt.Some(upload.Key), opt.None[int](), ErrNotFound)
 	}
+	if upload.PartSize != up.partSize {
+		m.mu.Unlock()
+		return storeErr(OpCompleteUpload, opt.Some(upload.Key), opt.None[int](), errInvalidArgument)
+	}
 	var buf bytes.Buffer
-	for _, p := range sorted {
+	for i, p := range sorted {
 		stored, exists := up.parts[p.PartNumber]
 		if !exists || stored.etag != p.ETag {
 			m.mu.Unlock()
 			return storeErr(OpCompleteUpload, opt.Some(upload.Key), opt.None[int](), errPartMismatch)
+		}
+		if i < len(sorted)-1 && int64(len(stored.data)) < minS3PartSize {
+			m.mu.Unlock()
+			return storeErr(OpCompleteUpload, opt.Some(upload.Key), opt.None[int](), errInvalidArgument)
 		}
 		buf.Write(stored.data)
 	}

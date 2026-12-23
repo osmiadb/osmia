@@ -3,6 +3,7 @@
 package objstore_test
 
 import (
+	"bytes"
 	"errors"
 	"net/http"
 	"os"
@@ -157,4 +158,102 @@ func TestObjstoreFaultWrapperAndTestports(t *testing.T) {
 	if status, ok := se.StatusCode.Get(); !ok || status != http.StatusConflict {
 		t.Fatalf("StatusCode = %v (ok=%t), want 409", status, ok)
 	}
+}
+
+func TestFileStoreDurabilityAcrossLoseUnsynced(t *testing.T) {
+	openRecorded := func(t *testing.T) (*vfs.Recording, objstore.Store) {
+		t.Helper()
+		base := vfs.NewMem()
+		if err := vfs.MkdirAll(base, "/backup"); err != nil {
+			t.Fatal(err)
+		}
+		rec := vfs.NewRecording(base)
+		st, err := objstore.Open(t.Context(), "file:///backup", objstore.Options{FS: rec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		return rec, st
+	}
+	crashOpen := func(t *testing.T, rec *vfs.Recording) objstore.Store {
+		t.Helper()
+		crashed, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := objstore.Open(t.Context(), "file:///backup", objstore.Options{FS: crashed})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		return st
+	}
+
+	t.Run("nested_put", func(t *testing.T) {
+		rec, st := openRecorded(t)
+		key := testBlobKey(t, "meta", "durable-put")
+		if err := st.Put(t.Context(), key, []byte("put-data")); err != nil {
+			t.Fatal(err)
+		}
+		after := crashOpen(t, rec)
+		got, err := after.Get(t.Context(), key)
+		if err != nil || string(got) != "put-data" {
+			t.Fatalf("Get after LoseUnsynced = %q, %v; want put-data", got, err)
+		}
+	})
+
+	t.Run("nested_put_exclusive", func(t *testing.T) {
+		rec, st := openRecorded(t)
+		key := testBlobKey(t, "meta", "durable-put-excl")
+		if err := st.PutExclusive(t.Context(), key, []byte("excl-data")); err != nil {
+			t.Fatal(err)
+		}
+		after := crashOpen(t, rec)
+		got, err := after.Get(t.Context(), key)
+		if err != nil || string(got) != "excl-data" {
+			t.Fatalf("Get after LoseUnsynced = %q, %v; want excl-data", got, err)
+		}
+	})
+
+	t.Run("multipart_survives_before_and_after_complete", func(t *testing.T) {
+		rec, st := openRecorded(t)
+		key := testBlobKey(t, "shard_1", "durable-mp")
+		up, err := st.StartMultipart(t.Context(), key, 20<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterStart := crashOpen(t, rec)
+		inc, err := afterStart.ListIncomplete(t.Context(), "")
+		if err != nil || len(inc) != 1 || inc[0].Key != key || inc[0].UploadID != up.UploadID {
+			t.Fatalf("ListIncomplete after StartMultipart crash = %+v, %v; want [%v]", inc, err, up.UploadID)
+		}
+
+		part1 := bytes.Repeat([]byte("m"), 5<<20)
+		p1, err := st.UploadPart(t.Context(), up, 1, part1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterPart := crashOpen(t, rec)
+		parts, err := afterPart.ListUploadedParts(t.Context(), up)
+		if err != nil || len(parts) != 1 || parts[0] != p1 {
+			t.Fatalf("ListUploadedParts after UploadPart crash = %+v, %v; want [%+v]", parts, err, p1)
+		}
+
+		p2, err := st.UploadPart(t.Context(), up, 2, []byte("end"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.CompleteMultipart(t.Context(), up, []objstore.CompletedPart{p1, p2}); err != nil {
+			t.Fatal(err)
+		}
+		afterComplete := crashOpen(t, rec)
+		got, err := afterComplete.Get(t.Context(), key)
+		if err != nil || len(got) != len(part1)+len("end") || !bytes.HasPrefix(got, part1) || !bytes.HasSuffix(got, []byte("end")) {
+			t.Fatalf("Get after CompleteMultipart crash len=%d err=%v", len(got), err)
+		}
+		incAfter, err := afterComplete.ListIncomplete(t.Context(), "")
+		if err != nil || len(incAfter) != 0 {
+			t.Fatalf("ListIncomplete after CompleteMultipart crash = %+v, %v; want empty", incAfter, err)
+		}
+	})
 }

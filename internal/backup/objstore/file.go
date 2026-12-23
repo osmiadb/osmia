@@ -35,6 +35,11 @@ const (
 type fileStore struct {
 	root vfs.Root
 
+	// dirMu serializes top-down directory creation and parent SyncDir calls so
+	// concurrent writers never observe a newly created ancestor before its
+	// parent directory entry is durable.
+	dirMu sync.Mutex
+
 	mu     sync.Mutex
 	closed bool
 }
@@ -42,7 +47,7 @@ type fileStore struct {
 func openFile(fsys vfs.FS, dir string) (*fileStore, error) {
 	root, err := vfs.OpenRoot(fsys, dir)
 	if err != nil {
-		return nil, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), mapFileErr(err))
+		return nil, storeErr(OpOpen, opt.None[backupfmt.ObjectKey](), opt.None[int](), mapFileErr(err))
 	}
 	return &fileStore{root: root}, nil
 }
@@ -52,6 +57,9 @@ func (f *fileStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, d
 		return storeErr(OpPutExclusive, opt.Some(key), opt.None[int](), err)
 	}
 	if err := validateKey(OpPutExclusive, key); err != nil {
+		return err
+	}
+	if err := validateSinglePutSize(OpPutExclusive, key, int64(len(data))); err != nil {
 		return err
 	}
 	if err := checkNetworkFault(OpPutExclusive, opt.Some(key)); err != nil {
@@ -88,6 +96,9 @@ func (f *fileStore) Put(ctx context.Context, key backupfmt.ObjectKey, data []byt
 		return storeErr(OpPut, opt.Some(key), opt.None[int](), err)
 	}
 	if err := validateKey(OpPut, key); err != nil {
+		return err
+	}
+	if err := validateSinglePutSize(OpPut, key, int64(len(data))); err != nil {
 		return err
 	}
 	if err := checkNetworkFault(OpPut, opt.Some(key)); err != nil {
@@ -291,11 +302,8 @@ func (f *fileStore) StartMultipart(ctx context.Context, key backupfmt.ObjectKey,
 	if err != nil {
 		return MultipartUpload{}, storeErr(OpStartMultipart, opt.Some(key), opt.None[int](), err)
 	}
-	if err := f.root.MkdirAll(path.Join(tmpDirName, string(uploadID))); err != nil {
-		return MultipartUpload{}, storeErr(OpStartMultipart, opt.Some(key), opt.None[int](), mapFileErr(err))
-	}
-	if err := f.root.SyncDir(tmpDirName); err != nil {
-		return MultipartUpload{}, storeErr(OpStartMultipart, opt.Some(key), opt.None[int](), mapFileErr(err))
+	if err := f.ensureDir(OpStartMultipart, opt.Some(key), path.Join(tmpDirName, string(uploadID))); err != nil {
+		return MultipartUpload{}, err
 	}
 	return MultipartUpload{Key: key, UploadID: uploadID, PartSize: partSize}, nil
 }
@@ -313,6 +321,9 @@ func (f *fileStore) UploadPart(ctx context.Context, upload MultipartUpload, part
 	if err := validateUploadIDForKey(OpUploadPart, upload.Key, upload.UploadID, multiTmpPrefix); err != nil {
 		return CompletedPart{}, err
 	}
+	if err := validatePartSize(OpUploadPart, upload, int64(len(data))); err != nil {
+		return CompletedPart{}, err
+	}
 	if err := checkNetworkFault(OpUploadPart, opt.Some(upload.Key)); err != nil {
 		return CompletedPart{}, err
 	}
@@ -322,7 +333,11 @@ func (f *fileStore) UploadPart(ctx context.Context, upload MultipartUpload, part
 	}
 	sum := sha256.Sum256(data)
 	partName := formatPartName(partNumber)
-	partTmp := path.Join(dirRel, partName+".tmp")
+	partTmpName, err := makePartTmpName(partName)
+	if err != nil {
+		return CompletedPart{}, storeErr(OpUploadPart, opt.Some(upload.Key), opt.None[int](), err)
+	}
+	partTmp := path.Join(dirRel, partTmpName)
 	partFinal := path.Join(dirRel, partName)
 	if err := f.writePartFile(upload.Key, partTmp, sum, data); err != nil {
 		return CompletedPart{}, err
@@ -499,14 +514,14 @@ func (f *fileStore) Close() error {
 	f.closed = true
 	f.mu.Unlock()
 	if err := f.root.Close(); err != nil {
-		return storeErr(OpDelete, opt.None[backupfmt.ObjectKey](), opt.None[int](), mapFileErr(err))
+		return storeErr(OpClose, opt.None[backupfmt.ObjectKey](), opt.None[int](), mapFileErr(err))
 	}
 	return nil
 }
 
 func (f *fileStore) writeSyncedFile(op Op, key backupfmt.ObjectKey, rel string, data []byte) (err error) {
-	if err := f.root.MkdirAll(tmpDirName); err != nil {
-		return storeErr(op, opt.Some(key), opt.None[int](), mapFileErr(err))
+	if err := f.ensureDir(op, opt.Some(key), tmpDirName); err != nil {
+		return err
 	}
 	file, err := f.root.Create(rel)
 	if err != nil {
@@ -595,9 +610,13 @@ func (f *fileStore) assembleParts(key backupfmt.ObjectKey, dirRel, stagingRel st
 		}
 	}()
 	buf := make([]byte, copyBufSize)
-	for _, p := range parts {
-		if err := f.copyVerifiedPart(key, path.Join(dirRel, formatPartName(p.PartNumber)), p.ETag, dst, buf); err != nil {
+	for i, p := range parts {
+		n, err := f.copyVerifiedPart(key, path.Join(dirRel, formatPartName(p.PartNumber)), p.ETag, dst, buf)
+		if err != nil {
 			return err
+		}
+		if i < len(parts)-1 && n < minS3PartSize {
+			return storeErr(OpCompleteUpload, opt.Some(key), opt.None[int](), errInvalidArgument)
 		}
 	}
 	if serr := dst.Sync(); serr != nil {
@@ -610,13 +629,13 @@ func (f *fileStore) assembleParts(key backupfmt.ObjectKey, dirRel, stagingRel st
 	return nil
 }
 
-func (f *fileStore) copyVerifiedPart(key backupfmt.ObjectKey, partRel string, wantETag PartETag, dst vfs.File, buf []byte) (err error) {
+func (f *fileStore) copyVerifiedPart(key backupfmt.ObjectKey, partRel string, wantETag PartETag, dst vfs.File, buf []byte) (written int64, err error) {
 	src, err := f.root.Open(partRel)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return storeErr(OpCompleteUpload, opt.Some(key), opt.None[int](), errPartMismatch)
+			return 0, storeErr(OpCompleteUpload, opt.Some(key), opt.None[int](), errPartMismatch)
 		}
-		return storeErr(OpCompleteUpload, opt.Some(key), opt.None[int](), mapFileErr(err))
+		return 0, storeErr(OpCompleteUpload, opt.Some(key), opt.None[int](), mapFileErr(err))
 	}
 	defer func() {
 		if cerr := src.Close(); cerr != nil {
@@ -625,28 +644,59 @@ func (f *fileStore) copyVerifiedPart(key backupfmt.ObjectKey, partRel string, wa
 	}()
 	var storedSum [sha256.Size]byte
 	if _, rerr := io.ReadFull(src, storedSum[:]); rerr != nil {
-		return storeErr(OpCompleteUpload, opt.Some(key), opt.None[int](), errPartMismatch)
+		return 0, storeErr(OpCompleteUpload, opt.Some(key), opt.None[int](), errPartMismatch)
 	}
 	if PartETag(hex.EncodeToString(storedSum[:])) != wantETag {
-		return storeErr(OpCompleteUpload, opt.Some(key), opt.None[int](), errPartMismatch)
+		return 0, storeErr(OpCompleteUpload, opt.Some(key), opt.None[int](), errPartMismatch)
 	}
 	h := sha256.New()
-	if _, cerr := io.CopyBuffer(io.MultiWriter(dst, h), src, buf); cerr != nil {
-		return storeErr(OpCompleteUpload, opt.Some(key), opt.None[int](), mapFileErr(cerr))
+	written, cerr := io.CopyBuffer(io.MultiWriter(dst, h), src, buf)
+	if cerr != nil {
+		return 0, storeErr(OpCompleteUpload, opt.Some(key), opt.None[int](), mapFileErr(cerr))
 	}
 	if !bytes.Equal(h.Sum(nil), storedSum[:]) {
-		return storeErr(OpCompleteUpload, opt.Some(key), opt.None[int](), errPartMismatch)
+		return 0, storeErr(OpCompleteUpload, opt.Some(key), opt.None[int](), errPartMismatch)
 	}
-	return nil
+	return written, nil
 }
 
 func (f *fileStore) ensureParent(op Op, key backupfmt.ObjectKey) error {
-	parent := path.Dir(key.String())
-	if parent == "." {
+	return f.ensureDir(op, opt.Some(key), path.Dir(key.String()))
+}
+
+// ensureDir creates each missing directory segment in dirRel one level at a
+// time and syncs its parent directory before descending.
+func (f *fileStore) ensureDir(op Op, key opt.Val[backupfmt.ObjectKey], dirRel string) error {
+	cleaned := path.Clean(dirRel)
+	if cleaned == "." || cleaned == "" {
 		return nil
 	}
-	if err := f.root.MkdirAll(parent); err != nil {
-		return storeErr(op, opt.Some(key), opt.None[int](), mapFileErr(err))
+	f.dirMu.Lock()
+	defer f.dirMu.Unlock()
+	cur := "."
+	for seg := range strings.SplitSeq(cleaned, "/") {
+		next := seg
+		if cur != "." {
+			next = cur + "/" + seg
+		}
+		info, err := f.root.Stat(next)
+		if err == nil {
+			if !info.IsDir() {
+				return storeErr(op, key, opt.None[int](), errIOFailure)
+			}
+			cur = next
+			continue
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return storeErr(op, key, opt.None[int](), mapFileErr(err))
+		}
+		if merr := f.root.MkdirAll(next); merr != nil {
+			return storeErr(op, key, opt.None[int](), mapFileErr(merr))
+		}
+		if serr := f.root.SyncDir(cur); serr != nil {
+			return storeErr(op, key, opt.None[int](), mapFileErr(serr))
+		}
+		cur = next
 	}
 	return nil
 }
@@ -738,6 +788,14 @@ func validateUploadIDForKey(op Op, key backupfmt.ObjectKey, id UploadID, wantPre
 		return storeErr(op, opt.Some(key), opt.None[int](), errInvalidArgument)
 	}
 	return nil
+}
+
+func makePartTmpName(partName string) (string, error) {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", errIOFailure
+	}
+	return partName + "." + hex.EncodeToString(raw[:]) + ".tmp", nil
 }
 
 func formatPartName(partNumber int32) string {

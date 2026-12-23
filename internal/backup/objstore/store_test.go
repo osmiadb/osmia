@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -205,13 +206,14 @@ func runStoreContract(t *testing.T, st objstore.Store) {
 			t.Fatalf("List exposed unfinished multipart object %q", mpKey)
 		}
 	}
+	part1 := bytes.Repeat([]byte("a"), 5<<20)
 	if _, err := st.UploadPart(ctx, up, 2, []byte("world!")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.UploadPart(ctx, up, 1, []byte("stale-")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UploadPart(ctx, up, 1, []byte("hello-")); err != nil {
+	if _, err := st.UploadPart(ctx, up, 1, part1); err != nil {
 		t.Fatal(err)
 	}
 	resumedParts, err := st.ListUploadedParts(ctx, up)
@@ -232,8 +234,8 @@ func runStoreContract(t *testing.T, st objstore.Store) {
 		t.Fatal(err)
 	}
 	assembled, err := st.Get(ctx, mpKey)
-	if err != nil || string(assembled) != "hello-world!" {
-		t.Fatalf("Get multipart = %q, %v; want hello-world!", assembled, err)
+	if err != nil || len(assembled) != len(part1)+len("world!") || !bytes.HasPrefix(assembled, part1) || !bytes.HasSuffix(assembled, []byte("world!")) {
+		t.Fatalf("Get multipart len=%d err=%v; want %d bytes matching part1+world!", len(assembled), err, len(part1)+len("world!"))
 	}
 	incAfter, err := st.ListIncomplete(ctx, "")
 	if err != nil || len(incAfter) != 0 {
@@ -488,28 +490,148 @@ func TestS3IsolatesAmbientEnvAndSharedConfig(t *testing.T) {
 	t.Setenv("AWS_ENDPOINT_URL_S3", "http://127.0.0.1:1")
 	t.Setenv("AWS_S3_USE_PATH_STYLE", "invalid-ambient")
 
-	st := openS3FakeStore(t, srv, "", map[string]string{
-		"AWS_REGION":            "us-west-2",
-		"AWS_ACCESS_KEY_ID":     "GOODKEY",
-		"AWS_SECRET_ACCESS_KEY": "GOODSECRET",
-	})
-	if err := st.Put(t.Context(), backupfmt.MarkerKey(), []byte("ok")); err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name    string
+		isolate bool
+	}{
+		{"isolate_true", true},
+		{"isolate_false", false},
+	} {
+		t.Run(tc.name+"_explicit_lookup", func(t *testing.T) {
+			srv.ClearRequests()
+			st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_REGION":            "us-west-2",
+					"AWS_ACCESS_KEY_ID":     "GOODKEY",
+					"AWS_SECRET_ACCESS_KEY": "GOODSECRET",
+					"AWS_ENDPOINT_URL_S3":   srv.URL(),
+				}),
+				Transport:  srv.Transport(),
+				IsolateEnv: tc.isolate,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if err := st.Put(t.Context(), backupfmt.MarkerKey(), []byte("ok")); err != nil {
+				t.Fatal(err)
+			}
+			reqs := srv.Requests()
+			if len(reqs) != 1 {
+				t.Fatalf("got %d requests, want 1", len(reqs))
+			}
+			auth := reqs[0].AuthHeader
+			if !strings.Contains(auth, "GOODKEY") || !strings.Contains(auth, "us-west-2") {
+				t.Fatalf("Authorization = %q, want GOODKEY and us-west-2", auth)
+			}
+			for _, leaked := range []string{"POISONKEY", "HOMEKEY", "eu-north-1", "ap-south-2"} {
+				if strings.Contains(auth, leaked) {
+					t.Fatalf("Authorization leaked ambient setting %q: %q", leaked, auth)
+				}
+			}
+		})
+
+		t.Run(tc.name+"_omits_creds", func(t *testing.T) {
+			srv.ClearRequests()
+			st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_REGION":          "us-west-2",
+					"AWS_ENDPOINT_URL_S3": srv.URL(),
+				}),
+				Transport:  srv.Transport(),
+				IsolateEnv: tc.isolate,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			err = st.Put(t.Context(), backupfmt.MarkerKey(), []byte("ok"))
+			if !tc.isolate && err == nil {
+				t.Fatalf("isolate_false without creds unexpectedly succeeded")
+			}
+			for _, req := range srv.Requests() {
+				for _, leaked := range []string{"POISONKEY", "HOMEKEY", "eu-north-1", "ap-south-2"} {
+					if strings.Contains(req.AuthHeader, leaked) {
+						t.Fatalf("request leaked ambient setting %q: %+v", leaked, req)
+					}
+				}
+			}
+		})
+
+		t.Run(tc.name+"_omits_region", func(t *testing.T) {
+			_, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_ACCESS_KEY_ID":     "GOODKEY",
+					"AWS_SECRET_ACCESS_KEY": "GOODSECRET",
+					"AWS_ENDPOINT_URL_S3":   srv.URL(),
+				}),
+				Transport:  srv.Transport(),
+				IsolateEnv: tc.isolate,
+			})
+			if _, ok := errors.AsType[*objstore.ConfigError](err); !ok {
+				t.Fatalf("Open without region err = %v, want *ConfigError", err)
+			}
+		})
 	}
-	reqs := srv.Requests()
-	if len(reqs) != 1 {
-		t.Fatalf("got %d requests, want 1", len(reqs))
-	}
-	auth := reqs[0].AuthHeader
-	if !strings.Contains(auth, "GOODKEY") || !strings.Contains(auth, "us-west-2") {
-		t.Fatalf("Authorization = %q, want GOODKEY and us-west-2", auth)
-	}
-	for _, leaked := range []string{"POISONKEY", "HOMEKEY", "eu-north-1", "ap-south-2"} {
-		if strings.Contains(auth, leaked) {
-			t.Fatalf("Authorization leaked ambient setting %q: %q", leaked, auth)
+
+	t.Run("shared_config_files_respect_isolate_flag", func(t *testing.T) {
+		cfgFile := filepath.Join(awsDir, "config")
+		credFile := filepath.Join(awsDir, "credentials")
+		env := mapLookup(map[string]string{
+			"AWS_CONFIG_FILE":             cfgFile,
+			"AWS_SHARED_CREDENTIALS_FILE": credFile,
+			"AWS_ENDPOINT_URL_S3":         srv.URL(),
+		})
+
+		// IsolateEnv=true ignores shared config files even when named in LookupEnv.
+		if _, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+			LookupEnv:  env,
+			Transport:  srv.Transport(),
+			IsolateEnv: true,
+		}); err == nil {
+			t.Fatal("IsolateEnv=true loaded shared config files")
+		} else if _, ok := errors.AsType[*objstore.ConfigError](err); !ok {
+			t.Fatalf("IsolateEnv=true err = %v, want *ConfigError", err)
 		}
-	}
+
+		// IsolateEnv=false loads explicit shared config files while ignoring ambient env.
+		srv.ClearRequests()
+		st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+			LookupEnv:  env,
+			Transport:  srv.Transport(),
+			IsolateEnv: false,
+		})
+		if err != nil {
+			t.Fatalf("IsolateEnv=false with explicit shared files: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if err := st.Put(t.Context(), backupfmt.MarkerKey(), []byte("ok")); err != nil {
+			t.Fatal(err)
+		}
+		reqs := srv.Requests()
+		if len(reqs) != 1 {
+			t.Fatalf("got %d requests, want 1", len(reqs))
+		}
+		auth := reqs[0].AuthHeader
+		if !strings.Contains(auth, "HOMEKEY") || !strings.Contains(auth, "ap-south-2") {
+			t.Fatalf("Authorization = %q, want HOMEKEY and ap-south-2", auth)
+		}
+		if strings.Contains(auth, "POISONKEY") || strings.Contains(auth, "eu-north-1") {
+			t.Fatalf("Authorization leaked ambient env: %q", auth)
+		}
+	})
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type errReadCloser struct {
+	err error
+}
+
+func (e errReadCloser) Read([]byte) (int, error) { return 0, e.err }
+func (e errReadCloser) Close() error             { return nil }
 
 func TestS3ErrorRedactionAndUnreachable(t *testing.T) {
 	// URL query secrets must not appear in ConfigError.
@@ -529,27 +651,542 @@ func TestS3ErrorRedactionAndUnreachable(t *testing.T) {
 		}
 	})
 	st := openS3FakeStore(t, srv, "", nil)
-	err = st.Put(t.Context(), backupfmt.MarkerKey(), []byte("x"))
-	if err == nil {
-		t.Fatal("expected error on 403")
-	}
-	if strings.Contains(err.Error(), "secret-xml-detail-XYZ987") || strings.Contains(err.Error(), srv.URL()) {
-		t.Fatalf("StoreError leaked backend detail or URL: %v", err)
-	}
-	se, ok := errors.AsType[*objstore.StoreError](err)
-	if !ok {
-		t.Fatalf("err type = %T, want *StoreError", err)
-	}
-	if status, ok := se.StatusCode.Get(); !ok || status != http.StatusForbidden {
-		t.Fatalf("StatusCode = %v (ok=%t), want 403", status, ok)
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"put", func() error { return st.Put(t.Context(), backupfmt.MarkerKey(), []byte("x")) }},
+		{"put_exclusive", func() error { return st.PutExclusive(t.Context(), backupfmt.MarkerKey(), []byte("x")) }},
+	} {
+		err = tc.call()
+		if err == nil {
+			t.Fatalf("%s: expected error on 403", tc.name)
+		}
+		if strings.Contains(err.Error(), "secret-xml-detail-XYZ987") || strings.Contains(err.Error(), srv.URL()) {
+			t.Fatalf("%s: StoreError leaked backend detail or URL: %v", tc.name, err)
+		}
+		se, ok := errors.AsType[*objstore.StoreError](err)
+		if !ok {
+			t.Fatalf("%s: err type = %T, want *StoreError", tc.name, err)
+		}
+		if status, ok := se.StatusCode.Get(); !ok || status != http.StatusForbidden {
+			t.Fatalf("%s: StatusCode = %v (ok=%t), want 403", tc.name, status, ok)
+		}
 	}
 
-	// Connection reset maps to ErrUnreachable.
+	// Connection reset maps to ErrUnreachable on both Get and PutExclusive.
 	srv.SetFault(func(*http.Request) s3fake.FaultAction {
 		return s3fake.FaultAction{CloseConn: true}
 	})
-	if _, err := st.Get(t.Context(), backupfmt.MarkerKey()); !errors.Is(err, objstore.ErrUnreachable) {
-		t.Fatalf("Get on closed conn = %v, want ErrUnreachable", err)
+	if _, err := st.Get(t.Context(), backupfmt.MarkerKey()); !errors.Is(err, objstore.ErrUnreachable) || strings.Contains(err.Error(), srv.URL()) {
+		t.Fatalf("Get on closed conn = %v, want redacted ErrUnreachable", err)
+	}
+	if err := st.PutExclusive(t.Context(), backupfmt.MarkerKey(), []byte("x")); !errors.Is(err, objstore.ErrUnreachable) || strings.Contains(err.Error(), srv.URL()) {
+		t.Fatalf("PutExclusive on closed conn = %v, want redacted ErrUnreachable", err)
+	}
+
+	// Raw connect errors never leak URLs, queries, or secrets on any S3 op.
+	const secretConn = "http://secret.endpoint.invalid/?X-Amz-Signature=CONNSECRET999"
+	tr := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("dial tcp " + secretConn + ": connection refused")
+	})
+	rawSt, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+		LookupEnv: mapLookup(map[string]string{
+			"AWS_REGION":            "us-east-1",
+			"AWS_ACCESS_KEY_ID":     "k",
+			"AWS_SECRET_ACCESS_KEY": "s",
+			"AWS_ENDPOINT_URL_S3":   "http://secret.endpoint.invalid",
+		}),
+		Transport:  tr,
+		IsolateEnv: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rawSt.Close() })
+	marker := backupfmt.MarkerKey()
+	fakeUpload := objstore.MultipartUpload{Key: marker, UploadID: "u1", PartSize: objstore.MinMultipartPartSize}
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"put_exclusive", func() error { return rawSt.PutExclusive(t.Context(), marker, []byte("x")) }},
+		{"put", func() error { return rawSt.Put(t.Context(), marker, []byte("x")) }},
+		{"get", func() error { _, err := rawSt.Get(t.Context(), marker); return err }},
+		{"get_range", func() error { _, err := rawSt.GetRange(t.Context(), marker, 0, 10); return err }},
+		{"get_range_zero", func() error { _, err := rawSt.GetRange(t.Context(), marker, 0, 0); return err }},
+		{"list", func() error { _, err := rawSt.List(t.Context(), ""); return err }},
+		{"delete", func() error { return rawSt.Delete(t.Context(), marker) }},
+		{"start_multipart", func() error { _, err := rawSt.StartMultipart(t.Context(), marker, 10<<20); return err }},
+		{"upload_part", func() error { _, err := rawSt.UploadPart(t.Context(), fakeUpload, 1, []byte("x")); return err }},
+		{"list_parts", func() error { _, err := rawSt.ListUploadedParts(t.Context(), fakeUpload); return err }},
+		{"complete_multipart", func() error {
+			return rawSt.CompleteMultipart(t.Context(), fakeUpload, []objstore.CompletedPart{{PartNumber: 1, ETag: "e1"}})
+		}},
+		{"list_incomplete", func() error { _, err := rawSt.ListIncomplete(t.Context(), ""); return err }},
+		{"abort_incomplete", func() error {
+			return rawSt.AbortIncomplete(t.Context(), objstore.IncompleteUpload{Key: marker, UploadID: "u1"})
+		}},
+	} {
+		err := tc.call()
+		if !errors.Is(err, objstore.ErrUnreachable) {
+			t.Errorf("%s connect err = %v, want ErrUnreachable", tc.name, err)
+		}
+		if strings.Contains(err.Error(), "CONNSECRET999") || strings.Contains(err.Error(), "secret.endpoint.invalid") {
+			t.Errorf("%s connect err leaked secret or URL: %v", tc.name, err)
+		}
+	}
+}
+
+func TestS3NonexistentBucketNotErrNotFound(t *testing.T) {
+	srv := s3fake.New(s3fake.Options{Bucket: "real-bucket"})
+	t.Cleanup(srv.Close)
+
+	st, err := objstore.Open(t.Context(), "s3://missing-bucket", objstore.Options{
+		LookupEnv: mapLookup(map[string]string{
+			"AWS_REGION":            "us-east-1",
+			"AWS_ACCESS_KEY_ID":     "test-access",
+			"AWS_SECRET_ACCESS_KEY": "test-secret",
+			"AWS_ENDPOINT_URL_S3":   srv.URL(),
+		}),
+		Transport:  srv.Transport(),
+		IsolateEnv: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctx := t.Context()
+	marker := backupfmt.MarkerKey()
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"get", func() error { _, err := st.Get(ctx, marker); return err }},
+		{"get_range", func() error { _, err := st.GetRange(ctx, marker, 0, 10); return err }},
+		{"list", func() error { _, err := st.List(ctx, ""); return err }},
+		{"delete", func() error { return st.Delete(ctx, marker) }},
+		{"start_multipart", func() error { _, err := st.StartMultipart(ctx, marker, 10<<20); return err }},
+		{"abort_incomplete", func() error {
+			return st.AbortIncomplete(ctx, objstore.IncompleteUpload{Key: marker, UploadID: "u1"})
+		}},
+		{"put_exclusive", func() error { return st.PutExclusive(ctx, marker, []byte("x")) }},
+		{"put", func() error { return st.Put(ctx, marker, []byte("x")) }},
+		{"list_incomplete", func() error { _, err := st.ListIncomplete(ctx, ""); return err }},
+	} {
+		err := tc.call()
+		if err == nil {
+			t.Errorf("%s on missing bucket returned nil", tc.name)
+			continue
+		}
+		if errors.Is(err, objstore.ErrNotFound) {
+			t.Errorf("%s on missing bucket matched ErrNotFound: %v", tc.name, err)
+		}
+		if !errors.Is(err, objstore.ErrBucketNotFound) {
+			t.Errorf("%s on missing bucket = %v, want ErrBucketNotFound", tc.name, err)
+		}
+	}
+
+	// Bodyless 404 on HEAD (GetRange n=0) maps to ErrNotFound, while bodyless
+	// 404 on Delete is not treated as an absent object.
+	tr := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusNotFound,
+			Header:     http.Header{},
+			Body:       http.NoBody,
+		}, nil
+	})
+	bodylessSt, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+		LookupEnv: mapLookup(map[string]string{
+			"AWS_REGION":            "us-east-1",
+			"AWS_ACCESS_KEY_ID":     "k",
+			"AWS_SECRET_ACCESS_KEY": "s",
+			"AWS_ENDPOINT_URL_S3":   "http://127.0.0.1:9000",
+		}),
+		Transport:  tr,
+		IsolateEnv: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = bodylessSt.Close() })
+	if _, err := bodylessSt.GetRange(ctx, marker, 0, 0); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("bodyless 404 on HEAD GetRange(n=0) = %v, want ErrNotFound", err)
+	}
+	if err := bodylessSt.Delete(ctx, marker); err == nil || errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("bodyless 404 on Delete = %v, want non-ErrNotFound error", err)
+	}
+}
+
+func TestS3PreSendErrorNotUnreachable(t *testing.T) {
+	calls := 0
+	tr := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}, nil
+	})
+	// Invalid region fails endpoint resolution inside the SDK before any HTTP request is sent.
+	st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+		LookupEnv: mapLookup(map[string]string{
+			"AWS_REGION":            "invalid region!",
+			"AWS_ACCESS_KEY_ID":     "k",
+			"AWS_SECRET_ACCESS_KEY": "s",
+			"AWS_ENDPOINT_URL_S3":   "http://127.0.0.1:9000",
+		}),
+		Transport:  tr,
+		IsolateEnv: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	err = st.Put(t.Context(), backupfmt.MarkerKey(), []byte("x"))
+	if err == nil {
+		t.Fatal("Put with invalid region unexpectedly succeeded")
+	}
+	if calls != 0 {
+		t.Fatalf("expected 0 HTTP requests on pre-send error, got %d", calls)
+	}
+	if errors.Is(err, objstore.ErrUnreachable) {
+		t.Fatalf("pre-send error classified as ErrUnreachable: %v", err)
+	}
+}
+
+func TestS3BodyReadCancellationParity(t *testing.T) {
+	marker := backupfmt.MarkerKey()
+	for _, want := range []error{context.Canceled, context.DeadlineExceeded} {
+		tr := roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Length": {"16"}},
+				Body:       errReadCloser{err: want},
+			}, nil
+		})
+		st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+			LookupEnv: mapLookup(map[string]string{
+				"AWS_REGION":            "us-east-1",
+				"AWS_ACCESS_KEY_ID":     "k",
+				"AWS_SECRET_ACCESS_KEY": "s",
+				"AWS_ENDPOINT_URL_S3":   "http://127.0.0.1:9000",
+			}),
+			Transport:  tr,
+			IsolateEnv: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if _, err := st.Get(t.Context(), marker); !errors.Is(err, want) || errors.Is(err, objstore.ErrUnreachable) {
+			t.Fatalf("Get body %v = %v, want %v (not ErrUnreachable)", want, err, want)
+		}
+		if _, err := st.GetRange(t.Context(), marker, 0, 8); !errors.Is(err, want) || errors.Is(err, objstore.ErrUnreachable) {
+			t.Fatalf("GetRange body %v = %v, want %v (not ErrUnreachable)", want, err, want)
+		}
+	}
+}
+
+func TestS3TruncatedListingWithoutTokenFails(t *testing.T) {
+	marker := backupfmt.MarkerKey()
+	upload := objstore.MultipartUpload{Key: marker, UploadID: "u1", PartSize: objstore.MinMultipartPartSize}
+
+	cases := []struct {
+		name string
+		body string
+		call func(objstore.Store) error
+	}{
+		{
+			name: "list_missing_token",
+			body: `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>bk</Name><IsTruncated>true</IsTruncated><Contents><Key>marker</Key><Size>1</Size></Contents></ListBucketResult>`,
+			call: func(st objstore.Store) error { _, err := st.List(t.Context(), ""); return err },
+		},
+		{
+			name: "list_non_advancing_token",
+			body: `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>bk</Name><IsTruncated>true</IsTruncated><NextContinuationToken>same</NextContinuationToken><Contents><Key>marker</Key><Size>1</Size></Contents></ListBucketResult>`,
+			call: func(st objstore.Store) error { _, err := st.List(t.Context(), ""); return err },
+		},
+		{
+			name: "list_incomplete_missing_marker",
+			body: `<?xml version="1.0" encoding="UTF-8"?><ListMultipartUploadsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>bk</Bucket><IsTruncated>true</IsTruncated><Upload><Key>marker</Key><UploadId>u1</UploadId></Upload></ListMultipartUploadsResult>`,
+			call: func(st objstore.Store) error { _, err := st.ListIncomplete(t.Context(), ""); return err },
+		},
+		{
+			name: "list_incomplete_non_advancing_marker",
+			body: `<?xml version="1.0" encoding="UTF-8"?><ListMultipartUploadsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>bk</Bucket><IsTruncated>true</IsTruncated><NextKeyMarker>marker</NextKeyMarker><NextUploadIdMarker>u1</NextUploadIdMarker><Upload><Key>marker</Key><UploadId>u1</UploadId></Upload></ListMultipartUploadsResult>`,
+			call: func(st objstore.Store) error { _, err := st.ListIncomplete(t.Context(), ""); return err },
+		},
+		{
+			name: "list_parts_missing_marker",
+			body: `<?xml version="1.0" encoding="UTF-8"?><ListPartsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>bk</Bucket><Key>marker</Key><UploadId>u1</UploadId><IsTruncated>true</IsTruncated><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag><Size>1</Size></Part></ListPartsResult>`,
+			call: func(st objstore.Store) error { _, err := st.ListUploadedParts(t.Context(), upload); return err },
+		},
+		{
+			name: "list_parts_non_advancing_marker",
+			body: `<?xml version="1.0" encoding="UTF-8"?><ListPartsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>bk</Bucket><Key>marker</Key><UploadId>u1</UploadId><IsTruncated>true</IsTruncated><NextPartNumberMarker>1</NextPartNumberMarker><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag><Size>1</Size></Part></ListPartsResult>`,
+			call: func(st objstore.Store) error { _, err := st.ListUploadedParts(t.Context(), upload); return err },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			tr := roundTripFunc(func(*http.Request) (*http.Response, error) {
+				calls++
+				if calls > 3 {
+					return nil, errors.New("loop did not terminate on non-advancing marker")
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/xml"}},
+					Body:       io.NopCloser(strings.NewReader(tc.body)),
+				}, nil
+			})
+			st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_REGION":            "us-east-1",
+					"AWS_ACCESS_KEY_ID":     "k",
+					"AWS_SECRET_ACCESS_KEY": "s",
+					"AWS_ENDPOINT_URL_S3":   "http://127.0.0.1:9000",
+				}),
+				Transport:  tr,
+				IsolateEnv: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if err := tc.call(st); err == nil {
+				t.Fatalf("%s unexpectedly succeeded on truncated listing", tc.name)
+			}
+		})
+	}
+}
+
+func TestS3ChecksumDefaultsWhenRequired(t *testing.T) {
+	srv := s3fake.New(s3fake.Options{Bucket: "bk"})
+	t.Cleanup(srv.Close)
+
+	hasPutChecksum := func(h http.Header) bool {
+		return h.Get("X-Amz-Checksum-Crc32") != "" ||
+			h.Get("X-Amz-Sdk-Checksum-Algorithm") != "" ||
+			h.Get("X-Amz-Trailer") != ""
+	}
+
+	// Default configuration sends neither request checksum headers nor response checksum mode.
+	defSt := openS3FakeStore(t, srv, "", nil)
+	if err := defSt.Put(t.Context(), backupfmt.MarkerKey(), []byte("payload")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := defSt.Get(t.Context(), backupfmt.MarkerKey()); err != nil {
+		t.Fatal(err)
+	}
+	reqs := srv.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("got %d requests, want 2", len(reqs))
+	}
+	if hasPutChecksum(reqs[0].Header) {
+		t.Fatalf("default Put sent unexpected checksum headers: %v", reqs[0].Header)
+	}
+	if reqs[1].Header.Get("X-Amz-Checksum-Mode") != "" {
+		t.Fatalf("default Get sent unexpected X-Amz-Checksum-Mode: %v", reqs[1].Header)
+	}
+
+	// Explicit when_supported enables both headers (proves the probe detects changes).
+	srv.ClearRequests()
+	supSt := openS3FakeStore(t, srv, "", map[string]string{
+		"AWS_REQUEST_CHECKSUM_CALCULATION": "when_supported",
+		"AWS_RESPONSE_CHECKSUM_VALIDATION": "when_supported",
+	})
+	if err := supSt.Put(t.Context(), backupfmt.MarkerKey(), []byte("payload")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := supSt.Get(t.Context(), backupfmt.MarkerKey()); err != nil {
+		t.Fatal(err)
+	}
+	reqs = srv.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("got %d requests, want 2", len(reqs))
+	}
+	if !hasPutChecksum(reqs[0].Header) {
+		t.Fatalf("when_supported Put omitted checksum headers: %v", reqs[0].Header)
+	}
+	if reqs[1].Header.Get("X-Amz-Checksum-Mode") != "ENABLED" {
+		t.Fatalf("when_supported Get X-Amz-Checksum-Mode = %q, want ENABLED", reqs[1].Header.Get("X-Amz-Checksum-Mode"))
+	}
+}
+
+func TestMultipartPartSizeParityAcrossStores(t *testing.T) {
+	openStores := func(t *testing.T) []struct {
+		name string
+		st   objstore.Store
+	} {
+		m := objstore.NewMem()
+		t.Cleanup(func() { _ = m.Close() })
+		fileDir := t.TempDir()
+		fs, err := objstore.Open(t.Context(), "file://"+fileDir, objstore.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = fs.Close() })
+		srv := s3fake.New(s3fake.Options{Bucket: "bk"})
+		t.Cleanup(srv.Close)
+		s3st := openS3FakeStore(t, srv, "", nil)
+		return []struct {
+			name string
+			st   objstore.Store
+		}{
+			{"mem", m},
+			{"file", fs},
+			{"s3", s3st},
+		}
+	}
+
+	tooBig := make([]byte, objstore.MinMultipartPartSize+1)
+	for _, tc := range openStores(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			key := testBlobKey(t, "meta", "size-parity")
+			up, err := tc.st.StartMultipart(ctx, key, 20<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// PartSize+1 must be rejected by UploadPart on every store.
+			if _, err := tc.st.UploadPart(ctx, up, 1, tooBig); err == nil {
+				t.Fatalf("UploadPart(PartSize+1) unexpectedly succeeded")
+			}
+			// Non-final part smaller than 5 MiB must be rejected on CompleteMultipart.
+			p1, err := tc.st.UploadPart(ctx, up, 1, []byte("small"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p2, err := tc.st.UploadPart(ctx, up, 2, []byte("tail"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.st.CompleteMultipart(ctx, up, []objstore.CompletedPart{p1, p2}); err == nil {
+				t.Fatalf("CompleteMultipart with tiny non-final part unexpectedly succeeded")
+			}
+		})
+	}
+}
+
+func TestFileStoreUploadPartStaleTmpRetryAndPayloadCorruption(t *testing.T) {
+	dir := t.TempDir()
+	st, err := objstore.Open(t.Context(), "file://"+dir, objstore.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctx := t.Context()
+	key := testBlobKey(t, "meta", "stale-tmp")
+	up, err := st.StartMultipart(ctx, key, 20<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upDir := filepath.Join(dir, ".tmp", string(up.UploadID))
+	if err := os.WriteFile(filepath.Join(upDir, "part-00001.tmp"), []byte("crash-remnant"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upDir, "part-00002.deadbeef.tmp"), []byte("old-attempt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	part1 := bytes.Repeat([]byte("p"), 5<<20)
+	p1, err := st.UploadPart(ctx, up, 1, part1)
+	if err != nil {
+		t.Fatalf("UploadPart retry with stale .tmp failed: %v", err)
+	}
+	p2, err := st.UploadPart(ctx, up, 2, []byte("tail"))
+	if err != nil {
+		t.Fatalf("UploadPart part 2 failed: %v", err)
+	}
+	listed, err := st.ListUploadedParts(ctx, up)
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("ListUploadedParts = %+v, %v; want 2 parts", listed, err)
+	}
+	if err := st.CompleteMultipart(ctx, up, []objstore.CompletedPart{p1, p2}); err != nil {
+		t.Fatalf("CompleteMultipart: %v", err)
+	}
+	got, err := st.Get(ctx, key)
+	if err != nil || len(got) != len(part1)+len("tail") || !bytes.HasPrefix(got, part1) || !bytes.HasSuffix(got, []byte("tail")) {
+		t.Fatalf("Get assembled len=%d err=%v, want exact bytes", len(got), err)
+	}
+	if _, err := os.Stat(upDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("upload dir still exists after complete: %v", err)
+	}
+
+	// Flipping a payload byte after the 32-byte SHA-256 header must fail CompleteMultipart.
+	corruptKey := testBlobKey(t, "meta", "corrupt-part")
+	up2, err := st.StartMultipart(ctx, corruptKey, 10<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp1, err := st.UploadPart(ctx, up2, 1, []byte("intact-payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	partPath := filepath.Join(dir, ".tmp", string(up2.UploadID), "part-00001")
+	raw, err := os.ReadFile(partPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[len(raw)-1] ^= 0xff
+	if err := os.WriteFile(partPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteMultipart(ctx, up2, []objstore.CompletedPart{cp1}); err == nil {
+		t.Fatal("CompleteMultipart succeeded despite corrupted part payload")
+	}
+	if _, err := st.Get(ctx, corruptKey); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("corrupted object published: %v", err)
+	}
+}
+
+type failCloseFS struct {
+	vfs.FS
+	closeErr error
+}
+
+func (f failCloseFS) OpenRoot(dir string) (vfs.Root, error) {
+	r, err := f.FS.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	return failCloseRoot{Root: r, closeErr: f.closeErr}, nil
+}
+
+type failCloseRoot struct {
+	vfs.Root
+	closeErr error
+}
+
+func (r failCloseRoot) Close() error {
+	_ = r.Root.Close()
+	return r.closeErr
+}
+
+func TestFileStoreOpenAndCloseOpNames(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	_, err := objstore.Open(t.Context(), "file://"+missing, objstore.Options{})
+	se, ok := errors.AsType[*objstore.StoreError](err)
+	if !ok || se.Op != objstore.OpOpen {
+		t.Fatalf("Open nonexistent err = %v (%T), want *StoreError with OpOpen", err, err)
+	}
+
+	m := vfs.NewMem()
+	if err := vfs.MkdirAll(m, "/backup"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := objstore.Open(t.Context(), "file:///backup", objstore.Options{
+		FS: failCloseFS{FS: m, closeErr: errors.New("close failed")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cerr := st.Close()
+	cse, ok := errors.AsType[*objstore.StoreError](cerr)
+	if !ok || cse.Op != objstore.OpClose {
+		t.Fatalf("Close error = %v (%T), want *StoreError with OpClose", cerr, cerr)
 	}
 }
 

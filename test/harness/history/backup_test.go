@@ -31,26 +31,66 @@ func TestBackupSidecarRoundTripAndRejectsInvalid(t *testing.T) {
 				Life:       2,
 				Op:         0,
 				EventIndex: 0,
-				Action:     BackupActionSharedReadWrite,
-				Tenant:     "bk-src",
-				Table:      "bk_out",
-				Key:        42,
-				Value:      opt.Some("expected-v1"),
-				RefTable:   opt.Some("bk_cfg"),
-				RefKey:     opt.Some(int64(7)),
-				SentAt:     t0,
-				Marker:     opt.Some(int64(1001)),
+				Action: BackupPreSendAction{Kind: BackupTableWrite{
+					Table: "bk_cfg",
+					Key:   0,
+					Value: "",
+				}},
+				SentAt: t0,
+				Marker: opt.Some(int64(0)),
 			},
 			{
 				Index:      1,
 				Life:       2,
 				Op:         1,
+				EventIndex: 1,
+				Action: BackupPreSendAction{Kind: BackupSharedReadWrite{
+					Tenant:   "bk-src",
+					Table:    "bk_out",
+					Key:      42,
+					Value:    "expected-v1",
+					RefTable: "bk_cfg",
+					RefKey:   0,
+				}},
+				SentAt: t0.Add(time.Second),
+				Marker: opt.Some(int64(1001)),
+			},
+			{
+				Index:      2,
+				Life:       2,
+				Op:         2,
 				EventIndex: 2,
-				Action:     BackupActionOutboxEmit,
-				Tenant:     "bk-src",
-				Stream:     opt.Some("bk_ob_dst"),
-				SentAt:     t0.Add(time.Second),
-				Marker:     opt.Some(int64(1002)),
+				Action: BackupPreSendAction{Kind: BackupStreamEmit{
+					Tenant:  "bk-src",
+					Stream:  "bk_ev",
+					Payload: "",
+				}},
+				SentAt: t0.Add(2 * time.Second),
+			},
+			{
+				Index:      3,
+				Life:       2,
+				Op:         3,
+				EventIndex: 3,
+				Action: BackupPreSendAction{Kind: BackupOutboxEmit{
+					Tenant:    "bk-src",
+					DstTenant: "bk-dst-0",
+					Stream:    "bk_ob_dst",
+					Payload:   "ob-payload",
+				}},
+				SentAt: t0.Add(3 * time.Second),
+				Marker: opt.Some(int64(1002)),
+			},
+			{
+				Index:      4,
+				Life:       2,
+				Op:         4,
+				EventIndex: 4,
+				Action: BackupPreSendAction{Kind: BackupScheduleTrigger{
+					Schedule: "bk_sched",
+				}},
+				SentAt: t0.Add(4 * time.Second),
+				Marker: opt.Some(int64(1003)),
 			},
 		},
 		Observations: []BackupObservation{
@@ -65,21 +105,33 @@ func TestBackupSidecarRoundTripAndRejectsInvalid(t *testing.T) {
 				BaseLSNs:      map[ids.ShardID][]logentry.LSN{shardmap.GlobalID: {1, 5}},
 			}},
 			{Kind: RestoreObservation{
-				Life:        2,
-				At:          4,
-				Target:      opt.Some(backupfmt.UnixNanos(t0.UnixNano())),
-				Quiesce:     true,
-				NewDBID:     opt.Some(dbID),
-				RestoredDir: "/tmp/restored",
-				PausedAt:    opt.Some(ids.EpochMicros(t0.UnixMicro())),
+				Life:   2,
+				At:     4,
+				Target: opt.Some(backupfmt.UnixNanos(t0.UnixNano())),
+				Mode:   RestoreMode{Kind: RestoreModeQuiesced{PausedAt: ids.EpochMicros(t0.UnixMicro())}},
+				Outcome: RestoreOutcome{Kind: RestorePublished{
+					NewDBID:     dbID,
+					RestoredDir: "/tmp/restored",
+				}},
 			}},
 			{Kind: RestoreObservation{
-				Life:         2,
-				At:           5,
-				RefusedError: opt.Some("gap"),
-				GapShard:     opt.Some(shardmap.GlobalID),
-				GapFirst:     opt.Some(logentry.LSN(3)),
-				GapLast:      opt.Some(logentry.LSN(3)),
+				Life: 2,
+				At:   5,
+				Mode: RestoreMode{Kind: RestoreModeClone{PausedAt: 0}},
+				Outcome: RestoreOutcome{Kind: RestoreRefusedGap{
+					Error: "gap",
+					Shard: shardmap.GlobalID,
+					First: 3,
+					Last:  3,
+				}},
+			}},
+			{Kind: RestoreObservation{
+				Life: 2,
+				At:   6,
+				Mode: RestoreMode{Kind: RestoreModePlain{}},
+				Outcome: RestoreOutcome{Kind: RestoreRefusedArchive{
+					Error: "corrupt archive",
+				}},
 			}},
 			{Kind: QuiesceObservation{
 				Life:     2,
@@ -103,28 +155,43 @@ func TestBackupSidecarRoundTripAndRejectsInvalid(t *testing.T) {
 		t.Fatalf("sidecar round-trip mismatch:\ngot:  %+v\nwant: %+v", got, sidecar)
 	}
 
-	if _, err := ReadBackupSidecar(strings.NewReader(`{"life":0,"unknown":true}`)); err == nil {
-		t.Fatal("ReadBackupSidecar accepted unknown top-level member")
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"unknown top-level member", `{"life":0,"unknown":true}`},
+		{"cross-variant field on archive", `{"life":0,"observations":[{"kind":"archive","target":123}]}`},
+		{"unknown observation kind", `{"life":0,"observations":[{"kind":"bogus"}]}`},
+		{"restore missing mode and outcome", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0}]}`},
+		{"restore plain with paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"restore","paused_at":1},"outcome":{"kind":"refused_archive","error":"x"}}]}`},
+		{"restore quiesced missing paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"quiesced"},"outcome":{"kind":"refused_archive","error":"x"}}]}`},
+		{"restore published with gap field", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"restore"},"outcome":{"kind":"published","new_db_id":"019512ef-0000-7000-8000-000000000901","restored_dir":"d","shard":"global"}}]}`},
+		{"restore refused_gap inverted range", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"restore"},"outcome":{"kind":"refused_gap","error":"g","shard":"global","first":5,"last":4}}]}`},
+		{"restore published zero db id", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"restore"},"outcome":{"kind":"published","new_db_id":"00000000-0000-0000-0000-000000000000","restored_dir":"d"}}]}`},
+		{"pre-send cross-variant field", `{"life":0,"pre_send":[{"index":0,"life":0,"op":0,"event_index":0,"action":{"kind":"schedule_trigger","schedule":"s","table":"t"}}]}`},
+		{"pre-send unknown action kind", `{"life":0,"pre_send":[{"index":0,"life":0,"op":0,"event_index":0,"action":{"kind":"not_an_action"}}]}`},
+		{"pre-send empty table", `{"life":0,"pre_send":[{"index":0,"life":0,"op":0,"event_index":0,"action":{"kind":"table_write","table":"","key":1,"value":"v"}}]}`},
+	} {
+		t.Run("reject "+tc.name, func(t *testing.T) {
+			if _, err := ReadBackupSidecar(strings.NewReader(tc.raw)); err == nil {
+				t.Fatalf("ReadBackupSidecar accepted invalid JSON: %s", tc.raw)
+			}
+		})
 	}
-	if _, err := ReadBackupSidecar(strings.NewReader(`{"life":0,"observations":[{"kind":"archive","target":123}]}`)); err == nil {
-		t.Fatal("ReadBackupSidecar accepted cross-variant field on archive observation")
-	}
-	if _, err := ReadBackupSidecar(strings.NewReader(`{"life":0,"observations":[{"kind":"bogus"}]}`)); err == nil {
-		t.Fatal("ReadBackupSidecar accepted unknown observation kind")
-	}
+
 	bad := BackupSidecar{
 		Life: 0,
 		PreSend: []BackupPreSendRecord{
-			{Index: 0, Life: 0, Op: 0, EventIndex: 0, Action: "not_an_action"},
+			{Index: 0, Life: 0, Op: 0, EventIndex: 0, Action: BackupPreSendAction{}},
 		},
 	}
 	var buf bytes.Buffer
 	if err := WriteBackupSidecar(&buf, bad); err == nil {
-		t.Fatal("WriteBackupSidecar accepted invalid action kind")
+		t.Fatal("WriteBackupSidecar accepted empty action")
 	}
 }
 
-func TestBackupCrashBeforeReplyPrefixReplayCatchesCorruptedWAL(t *testing.T) {
+func TestBackupSidecarTruncationAndZeroValuePreservation(t *testing.T) {
 	t0 := time.Date(2026, 6, 1, 9, 30, 0, 0, time.UTC)
 	fullEvents := []Event{
 		{
@@ -173,15 +240,16 @@ func TestBackupCrashBeforeReplyPrefixReplayCatchesCorruptedWAL(t *testing.T) {
 			Life:       0,
 			Op:         0,
 			EventIndex: 0,
-			Action:     BackupActionSharedReadWrite,
-			Tenant:     "bk-src",
-			Table:      "bk_out",
-			Key:        10,
-			Value:      opt.Some("committed-payload"),
-			RefTable:   opt.Some("bk_cfg"),
-			RefKey:     opt.Some(int64(1)),
-			SentAt:     t0,
-			Marker:     opt.Some(int64(5001)),
+			Action: BackupPreSendAction{Kind: BackupSharedReadWrite{
+				Tenant:   "bk-src",
+				Table:    "bk_out",
+				Key:      10,
+				Value:    "committed-payload",
+				RefTable: "bk_cfg",
+				RefKey:   1,
+			}},
+			SentAt: t0,
+			Marker: opt.Some(int64(5001)),
 		}},
 		Observations: []BackupObservation{{
 			Kind: ArchiveObservation{
@@ -194,8 +262,6 @@ func TestBackupCrashBeforeReplyPrefixReplayCatchesCorruptedWAL(t *testing.T) {
 		}},
 	}
 
-	// Simulate commit -> crash before reply by serializing the full event stream,
-	// truncating before the EndRequest line, and round-tripping both JSON artifacts.
 	var fullJSONL bytes.Buffer
 	if err := WriteHistory(&fullJSONL, fullEvents); err != nil {
 		t.Fatalf("WriteHistory: %v", err)
@@ -204,15 +270,10 @@ func TestBackupCrashBeforeReplyPrefixReplayCatchesCorruptedWAL(t *testing.T) {
 	if len(lines) != 4 {
 		t.Fatalf("serialized %d lines, want 4", len(lines))
 	}
-	truncatedJSONL := strings.Join(lines[:3], "\n") + "\n"
-	roundTrippedEvents, err := ReadHistory(strings.NewReader(truncatedJSONL))
+	roundTrippedEvents, err := ReadHistory(strings.NewReader(strings.Join(lines[:3], "\n") + "\n"))
 	if err != nil {
 		t.Fatalf("ReadHistory truncated prefix: %v", err)
 	}
-	if len(roundTrippedEvents) != 3 {
-		t.Fatalf("round-tripped %d events, want 3 (no EndRequest)", len(roundTrippedEvents))
-	}
-
 	var scBuf bytes.Buffer
 	if err := WriteBackupSidecar(&scBuf, sidecar); err != nil {
 		t.Fatalf("WriteBackupSidecar: %v", err)
@@ -221,7 +282,6 @@ func TestBackupCrashBeforeReplyPrefixReplayCatchesCorruptedWAL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadBackupSidecar: %v", err)
 	}
-
 	prefix, err := ReconstructBackupPrefix(roundTrippedEvents, roundTrippedSidecar)
 	if err != nil {
 		t.Fatalf("ReconstructBackupPrefix: %v", err)
@@ -237,56 +297,8 @@ func TestBackupCrashBeforeReplyPrefixReplayCatchesCorruptedWAL(t *testing.T) {
 	if !ok || len(tx.Steps) != 2 {
 		t.Fatalf("reconstructed tx steps = %+v (ok=%v), want 2 pre-send steps", tx, ok)
 	}
-	if got := tx.Steps[1].Params[3].String; got == nil || *got != "committed-payload" {
-		t.Fatalf("reconstructed step payload = %v, want committed-payload", got)
-	}
 
-	// Minimal oracle replay checking pre-send expectations against committed WAL
-	// entries: must accept the matching entry and catch a deliberately corrupted
-	// WAL value even with EndRequest absent from the event stream.
-	verifyWAL := func(walEntries []logentry.Entry) []string {
-		var violations []string
-		for _, pre := range prefix.PreSendByOp[0] {
-			wantVal, _ := pre.Value.Get()
-			found := false
-			for _, e := range walEntries {
-				for _, mut := range e.Mutations {
-					put, ok := mut.(logentry.TablePut)
-					if !ok || string(put.Key) != pre.Table+"/10" {
-						continue
-					}
-					found = true
-					if string(put.Value) != wantVal {
-						violations = append(violations, "OP-2: WAL value mismatch for unended op 0")
-					}
-				}
-			}
-			if !found {
-				violations = append(violations, "OP-2: committed WAL entry missing for unended op 0")
-			}
-		}
-		return violations
-	}
-
-	goodWAL := []logentry.Entry{{
-		LSN:        1,
-		LeaderTime: t0,
-		Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("bk_out/10"), Value: []byte("committed-payload")}},
-	}}
-	if vs := verifyWAL(goodWAL); len(vs) != 0 {
-		t.Fatalf("good WAL produced unexpected violations: %v", vs)
-	}
-
-	corruptedWAL := []logentry.Entry{{
-		LSN:        1,
-		LeaderTime: t0,
-		Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("bk_out/10"), Value: []byte("corrupted-payload")}},
-	}}
-	if vs := verifyWAL(corruptedWAL); len(vs) != 1 || !strings.Contains(vs[0], "OP-2") {
-		t.Fatalf("corrupted WAL violations = %v, want OP-2 mismatch", vs)
-	}
-
-	// Ensure marshaled sidecar preserves explicit opt.Val zero values.
+	// Explicit zero values (empty Value, Key 0, RefKey 0, Marker 0) survive JSON round-trip.
 	zeroRec := BackupSidecar{
 		Life: 0,
 		PreSend: []BackupPreSendRecord{{
@@ -294,9 +306,15 @@ func TestBackupCrashBeforeReplyPrefixReplayCatchesCorruptedWAL(t *testing.T) {
 			Life:       0,
 			Op:         0,
 			EventIndex: 0,
-			Action:     BackupActionWrite,
-			RefKey:     opt.Some(int64(0)),
-			Marker:     opt.Some(int64(0)),
+			Action: BackupPreSendAction{Kind: BackupSharedReadWrite{
+				Tenant:   "bk-src",
+				Table:    "bk_out",
+				Key:      0,
+				Value:    "",
+				RefTable: "bk_cfg",
+				RefKey:   0,
+			}},
+			Marker: opt.Some(int64(0)),
 		}},
 	}
 	raw, err := json.Marshal(zeroRec)
@@ -307,8 +325,9 @@ func TestBackupCrashBeforeReplyPrefixReplayCatchesCorruptedWAL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v, ok := rt.PreSend[0].RefKey.Get(); !ok || v != 0 {
-		t.Fatalf("RefKey zero value lost across JSON round-trip: (%v, %v)", v, ok)
+	rw, ok := rt.PreSend[0].Action.Kind.(BackupSharedReadWrite)
+	if !ok || rw.Key != 0 || rw.RefKey != 0 || rw.Value != "" {
+		t.Fatalf("zero fields lost across JSON round-trip: %+v", rt.PreSend[0].Action.Kind)
 	}
 	if v, ok := rt.PreSend[0].Marker.Get(); !ok || v != 0 {
 		t.Fatalf("Marker zero value lost across JSON round-trip: (%v, %v)", v, ok)

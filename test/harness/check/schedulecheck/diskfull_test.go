@@ -6,7 +6,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
@@ -48,11 +48,11 @@ func TestCheckFiringAndStatsAcceptBlockedDiskFullAndRejectRepeat(t *testing.T) {
 
 	// Repeat write of BlockedDiskFull must flag CR-3.
 	put := streamkey.ScheduleState{BlockedReason: streamkey.BlockedDiskFull}
-	sc.checkFiring(env, logentry.LSN(1), -1, ids.EpochMicros(1), t1, nil, &put, nil, opt.None[ids.EpochMicros](), opt.None[ids.EpochMicros]())
+	sc.checkFiring(env, logentry.LSN(1), -1, ids.EpochMicros(1), t1, nil, &put, nil, catalog.ControlState{}, catalog.ControlState{})
 	if sc.scenes[SceneScheduleBlockedDiskFull] != 1 {
 		t.Fatalf("SceneScheduleBlockedDiskFull = %d, want 1", sc.scenes[SceneScheduleBlockedDiskFull])
 	}
-	sc.checkFiring(env, logentry.LSN(2), -1, ids.EpochMicros(2), t1, nil, &put, nil, opt.None[ids.EpochMicros](), opt.None[ids.EpochMicros]())
+	sc.checkFiring(env, logentry.LSN(2), -1, ids.EpochMicros(2), t1, nil, &put, nil, catalog.ControlState{}, catalog.ControlState{})
 	if len(f.Violations()) == 0 {
 		t.Fatal("expected CR-3 violation for repeat BlockedDiskFull write")
 	}

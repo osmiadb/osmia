@@ -41,6 +41,8 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 // Scene names owned exclusively by backupcheck so root test/harness/check adds
@@ -136,6 +138,8 @@ type Input struct {
 	Target         opt.Val[backupfmt.UnixNanos]
 	NewDBID        ids.DatabaseID
 	Mode           FixupMode
+	Prefix         opt.Val[history.BackupPrefix]
+	Layout         sqlmodel.TenantLayout
 	Findings       *checkcore.Findings
 }
 
@@ -390,6 +394,49 @@ func CheckRestore(in Input) (retErr error) {
 	wantSeed := make(map[ids.ShardID]logentry.LSN, len(finalShards))
 	restoredOutbox := newRestoredOutboxState()
 
+	prefix, hasPrefix := in.Prefix.Get()
+	var (
+		preCat  *preSendCatalog
+		archObs *observedBackupState
+		restObs *observedBackupState
+	)
+	if hasPrefix {
+		preCat = newPreSendCatalog()
+		if err := preCat.ingestMachine(refMachines[shardmap.MetaID]); err != nil {
+			in.Findings.AddViolation("OP-2", "scan reference meta catalog for pre-send check: %v", err)
+			return nil
+		}
+		archObs = newObservedBackupState()
+		restObs = newObservedBackupState()
+		for _, sid := range finalShards {
+			if err := archObs.ingestMachine(preCat, in.Layout, refMachines[sid]); err != nil {
+				in.Findings.AddViolation("OP-2", "scan reference shard %q for pre-send check: %v", sid, err)
+				return nil
+			}
+			for _, sp := range arch.wals[sid] {
+				frames, derr := decodeWAL(sp.data)
+				if derr != nil {
+					in.Findings.AddViolation("OP-2", "decode shard %q WAL %s for pre-send check: %v", sid, sp.key, derr)
+					return nil
+				}
+				for _, fr := range frames {
+					if fr.meta.Time > cutTime {
+						continue
+					}
+					ent, eerr := logentry.DecodeEntry(fr.meta.LSN, fr.entry)
+					if eerr != nil {
+						in.Findings.AddViolation("OP-2", "decode shard %q LSN %d for pre-send check: %v", sid, fr.meta.LSN, eerr)
+						return nil
+					}
+					if ierr := archObs.ingestMutations(preCat, in.Layout, ent.Mutations); ierr != nil {
+						in.Findings.AddViolation("OP-2", "inspect shard %q LSN %d for pre-send check: %v", sid, fr.meta.LSN, ierr)
+						return nil
+					}
+				}
+			}
+		}
+	}
+
 	for _, sid := range finalShards {
 		if !gotSet[sid] {
 			continue
@@ -415,9 +462,17 @@ func CheckRestore(in Input) (retErr error) {
 		if err := collectRestoredOutboxState(gotM, restoredOutbox); err != nil {
 			in.Findings.AddViolation("EV-11", "scan restored outbox state on shard %q: %v", sid, err)
 		}
+		if hasPrefix {
+			if err := restObs.ingestMachine(preCat, in.Layout, gotM); err != nil {
+				in.Findings.AddViolation("OP-2", "scan restored shard %q for pre-send check: %v", sid, err)
+			}
+		}
 		if cerr := gotM.Close(); cerr != nil {
 			return fmt.Errorf("backupcheck: close restored shard %q: %w", sid, cerr)
 		}
+	}
+	if hasPrefix {
+		verifyPreSend(prefix, opt.Some(cutTime), preCat, archObs, restObs, in.Findings)
 	}
 
 	if err := checkSeededWAL(in.Findings, in.RestoredFS, in.RestoredDir, restoredMem, finalShards, wantSeed); err != nil {

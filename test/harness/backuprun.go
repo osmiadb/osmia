@@ -125,8 +125,10 @@ func waitForArchiveCondition(timeout time.Duration, pred func() bool) bool {
 
 // BackupFaultRun executes one isolated S3 backup and offline restore run using
 // its own s3fake listener, child-local environment, temp directory, and virtual
-// OS clock on a disk-backed server. backupcheck is the sole observer of OP-2,
-// EV-11, and backupcheck.SceneNames.
+// OS clock on a disk-backed server. backuprun records OP-2 on refused restore
+// (*backup.LSNGapError / *backup.ArchiveError), while backupcheck checks
+// restored-DB OP-2/EV-11, pre-send archive/restored verification, and
+// backupcheck.SceneNames.
 func BackupFaultRun(opts BackupRunOptions) func(context.Context, string, Seed, []string) (*Result, int, error) {
 	return func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
 		if !testport.Enabled {
@@ -228,23 +230,8 @@ func executeBackupFaultRun(
 			Op:         nextOp,
 			EventIndex: rec.position(),
 			Action:     plan.Action,
-			Tenant:     plan.Tenant,
-			Table:      plan.Table,
-			Key:        plan.Key,
 			SentAt:     sentAt,
-		}
-		if plan.Value != "" {
-			ps.Value = opt.Some(plan.Value)
-		}
-		if plan.RefTable != "" {
-			ps.RefTable = opt.Some(plan.RefTable)
-			ps.RefKey = opt.Some(plan.RefKey)
-		}
-		if plan.Stream != "" {
-			ps.Stream = opt.Some(plan.Stream)
-		}
-		if plan.Marker != 0 {
-			ps.Marker = opt.Some(plan.Marker)
+			Marker:     plan.Marker,
 		}
 		nextPreSend++
 		sidecar.PreSend = append(sidecar.PreSend, ps)
@@ -259,12 +246,19 @@ func executeBackupFaultRun(
 	defer client.close()
 
 	setupOps := workload.BackupSetupOps()
-	for _, op := range setupOps {
-		if _, _, _, err := client.sendOp(ctx, 0, 0, op, "", rec); err != nil {
+	for i, op := range setupOps {
+		end, _, err := client.sendOpEnd(ctx, 0, 0, op, "", rec)
+		if err != nil {
 			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 			return 0, errors.Join(err, serr)
 		}
 		nextOp++
+		if end.Outcome != history.OK {
+			reason, _ := end.Reason.Get()
+			errMsg, _ := end.Error.Get()
+			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
+			return 0, errors.Join(fmt.Errorf("backup setup op %d (%s) failed: outcome=%s reason=%s error=%s", i, op.Steps()[0].SQL, end.Outcome, reason, errMsg), serr)
+		}
 	}
 
 	wantShards := node.AllShardIDs()
@@ -295,21 +289,24 @@ func executeBackupFaultRun(
 	}
 	burstAt := t0.Add(time.Second)
 
-	plan := workload.BackupBuildWorkload(uint64(s), sqlmodel.DefaultTenantLayout(), workload.BackupMarkerBase)
+	layout := sqlmodel.DefaultTenantLayout()
+	plan := workload.BackupBuildWorkload(uint64(s), layout, workload.BackupMarkerBase)
 	for _, step := range plan.Steps {
 		if err := recordPreSend(step.PreSend, burstAt); err != nil {
 			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 			return 0, errors.Join(err, serr)
 		}
-		outcome, reason, _, err := client.sendOp(ctx, 0, 0, step.Op, "", rec)
+		end, _, err := client.sendOpEnd(ctx, 0, 0, step.Op, "", rec)
 		if err != nil {
 			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 			return 0, errors.Join(err, serr)
 		}
 		nextOp++
-		if outcome != history.OK {
+		if end.Outcome != history.OK {
+			reason, _ := end.Reason.Get()
+			errMsg, _ := end.Error.Get()
 			_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
-			return 0, errors.Join(fmt.Errorf("backup workload step %s failed: outcome=%s reason=%s", step.PreSend.Action, outcome, reason), serr)
+			return 0, errors.Join(fmt.Errorf("backup workload step %s failed: outcome=%s reason=%s error=%s", step.PreSend.Action.KindName(), end.Outcome, reason, errMsg), serr)
 		}
 	}
 
@@ -397,17 +394,23 @@ func executeBackupFaultRun(
 		IsolateEnv: true,
 	})
 	if rerr != nil {
+		obsMode := history.RestoreMode{Kind: history.RestoreModePlain{}}
+		if opts.Quiesce {
+			obsMode = history.RestoreMode{Kind: history.RestoreModeQuiesced{PausedAt: 0}}
+		}
 		if gap, ok := errors.AsType[*backup.LSNGapError](rerr); ok {
 			sidecar.Observations = append(sidecar.Observations, history.BackupObservation{
 				Kind: history.RestoreObservation{
-					Life:         0,
-					At:           rec.position(),
-					Target:       targetNanos,
-					Quiesce:      opts.Quiesce,
-					RefusedError: opt.Some(gap.Error()),
-					GapShard:     opt.Some(gap.ShardID),
-					GapFirst:     opt.Some(gap.MissingFirst),
-					GapLast:      opt.Some(gap.MissingLast),
+					Life:   0,
+					At:     rec.position(),
+					Target: targetNanos,
+					Mode:   obsMode,
+					Outcome: history.RestoreOutcome{Kind: history.RestoreRefusedGap{
+						Error: gap.Error(),
+						Shard: gap.ShardID,
+						First: gap.MissingFirst,
+						Last:  gap.MissingLast,
+					}},
 				},
 			})
 			res.Violations = append(res.Violations, history.Violation{
@@ -420,11 +423,13 @@ func executeBackupFaultRun(
 		if archErr, ok := errors.AsType[*backup.ArchiveError](rerr); ok {
 			sidecar.Observations = append(sidecar.Observations, history.BackupObservation{
 				Kind: history.RestoreObservation{
-					Life:         0,
-					At:           rec.position(),
-					Target:       targetNanos,
-					Quiesce:      opts.Quiesce,
-					RefusedError: opt.Some(archErr.Error()),
+					Life:   0,
+					At:     rec.position(),
+					Target: targetNanos,
+					Mode:   obsMode,
+					Outcome: history.RestoreOutcome{Kind: history.RestoreRefusedArchive{
+						Error: archErr.Error(),
+					}},
 				},
 			})
 			res.Violations = append(res.Violations, history.Violation{
@@ -438,25 +443,35 @@ func executeBackupFaultRun(
 	}
 
 	var mode backupcheck.FixupMode = backupcheck.ModeRestore{}
-	var pausedAt opt.Val[ids.EpochMicros]
+	obsMode := history.RestoreMode{Kind: history.RestoreModePlain{}}
 	if opts.Quiesce {
 		pa := ids.EpochMicrosOf(restoreRes.CutTime)
-		pausedAt = opt.Some(pa)
 		mode = backupcheck.ModeRestoreQuiesced{PausedAt: pa}
+		obsMode = history.RestoreMode{Kind: history.RestoreModeQuiesced{PausedAt: pa}}
 	}
 	sidecar.Observations = append(sidecar.Observations, history.BackupObservation{
 		Kind: history.RestoreObservation{
-			Life:        0,
-			At:          rec.position(),
-			Target:      targetNanos,
-			Quiesce:     opts.Quiesce,
-			NewDBID:     opt.Some(restoreRes.DatabaseID),
-			RestoredDir: restoredDir,
-			PausedAt:    pausedAt,
+			Life:   0,
+			At:     rec.position(),
+			Target: targetNanos,
+			Mode:   obsMode,
+			Outcome: history.RestoreOutcome{Kind: history.RestorePublished{
+				NewDBID:     restoreRes.DatabaseID,
+				RestoredDir: restoredDir,
+			}},
 		},
 	})
 	if err := history.WriteBackupSidecarFile(sidecarPath, sidecar); err != nil {
 		return 0, err
+	}
+
+	diskSidecar, err := history.ReadBackupSidecarFile(sidecarPath)
+	if err != nil {
+		return 0, fmt.Errorf("read backup sidecar for verification: %w", err)
+	}
+	prefix, err := history.ReconstructBackupPrefix(res.History, diskSidecar)
+	if err != nil {
+		return 0, fmt.Errorf("reconstruct backup prefix: %w", err)
 	}
 
 	findings := checkcore.NewFindings(nil, nil)
@@ -467,6 +482,8 @@ func executeBackupFaultRun(
 		Target:         targetNanos,
 		NewDBID:        restoreRes.DatabaseID,
 		Mode:           mode,
+		Prefix:         opt.Some(prefix),
+		Layout:         layout,
 		Findings:       findings,
 	}); err != nil {
 		return 0, fmt.Errorf("backupcheck.CheckRestore: %w", err)

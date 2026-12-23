@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 // Scene names owned by quiescecheck so root test/harness/check adds no mutable
@@ -92,7 +93,7 @@ func NewChecker(consumes []history.ConsumeRecord) *Checker {
 				settles[rk] = append(settles[rk], &settleEntry{action: a.Action})
 			}
 		case rc.Kind == history.ConsumeControl && rc.Control != nil:
-			if rc.Control.Action == "PAUSE" && rc.Control.Kind == "BACKGROUND" &&
+			if rc.Control.Action == "PAUSE" && rc.Control.Kind == workload.KindBackground &&
 				((rc.Control.Outcome == history.OK && rc.Control.Changed) || rc.Control.Outcome == history.Unknown) {
 				pauseBG++
 			}

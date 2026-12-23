@@ -7,12 +7,15 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
-// Object names and marker base owned by the backup and quiesce workloads.
+// Object names, control target kind, and marker base owned by the backup and
+// quiesce workloads.
 const (
+	KindBackground       = "BACKGROUND"
 	BackupSharedTable    = "bk_cfg"
 	BackupTenantOutTable = "bk_out"
 	BackupColumnarTable  = "bk_col"
@@ -29,18 +32,15 @@ const (
 	BackupConsumerAckWait  = 5 * time.Second
 )
 
+func formatSecondsDuration(d time.Duration) string {
+	return strconv.FormatInt(int64(d/time.Second), 10) + " seconds"
+}
+
 // BackupPreSendPlan describes one pre-send expectation paired with a TxOp in
 // BackupWorkloadPlan.
 type BackupPreSendPlan struct {
-	Action   history.BackupActionKind
-	Tenant   string
-	Table    string
-	Key      int64
-	Value    string
-	RefTable string
-	RefKey   int64
-	Stream   string
-	Marker   int64
+	Action history.BackupPreSendAction
+	Marker opt.Val[int64]
 }
 
 // BackupStep pairs a runnable TxOp with its pre-send verification metadata.
@@ -77,14 +77,16 @@ func BackupTenantPair(layout sqlmodel.TenantLayout) (src, dst string, srcShard, 
 // Consumer, cross-shard Outbox target Stream, and Schedule used by backup and
 // quiesce runs. It assumes h_tenant and the marker tables already exist.
 func BackupObjectSetupOps() []TxOp {
+	maxAge := formatSecondsDuration(BackupStreamMaxAge)
+	ackWait := formatSecondsDuration(BackupConsumerAckWait)
 	return []TxOp{
 		ExecuteTxOp("", history.Step{SQL: "CREATE TABLE IF NOT EXISTS " + BackupSharedTable + " (k INT64, v INT64, label STRING, PRIMARY KEY (k)) SHARED"}),
 		ExecuteTxOp("", history.Step{SQL: "CREATE TABLE IF NOT EXISTS " + BackupTenantOutTable + " (g h_tenant, k INT64, cfg_k INT64, seen_v INT64, label STRING, PRIMARY KEY (k)) TENANT KEY (g)"}),
 		ExecuteTxOp("", history.Step{SQL: "CREATE TABLE IF NOT EXISTS " + BackupColumnarTable + " (g h_tenant, id INT64, val INT64, label STRING, PRIMARY KEY (id)) TENANT KEY (g)"}),
-		ExecuteTxOp("", history.Step{SQL: "CREATE STREAM IF NOT EXISTS " + BackupStream + " (g h_tenant, type STRING, payload BYTES) TENANT KEY (g) WITH (max_age = '10 seconds', max_size = '4 MiB')"}),
-		ExecuteTxOp("", history.Step{SQL: "CREATE CONSUMER IF NOT EXISTS " + BackupConsumer + " ON " + BackupStream + " WITH (max_inflight_per_tenant = 8, ack_wait = '5 seconds', max_deliver = 3, retry_delay_min = '1 second', retry_delay_max = '2 seconds')"}),
+		ExecuteTxOp("", history.Step{SQL: "CREATE STREAM IF NOT EXISTS " + BackupStream + " (g h_tenant, type STRING, payload BYTES) TENANT KEY (g) WITH (max_age = '" + maxAge + "', max_size = '4 MiB')"}),
+		ExecuteTxOp("", history.Step{SQL: "CREATE CONSUMER IF NOT EXISTS " + BackupConsumer + " ON " + BackupStream + " WITH (max_inflight_per_tenant = 8, ack_wait = '" + ackWait + "', max_deliver = 3, retry_delay_min = '1 second', retry_delay_max = '2 seconds')"}),
 		ExecuteTxOp("", history.Step{SQL: "CREATE STREAM IF NOT EXISTS " + BackupOutboxStream + " (g h_tenant, type STRING, payload BYTES) TENANT KEY (g) WITH (max_size = '4 MiB')"}),
-		ExecuteTxOp("", history.Step{SQL: "CREATE SCHEDULE IF NOT EXISTS " + BackupSchedule + " WITH (cron = '* * * * *', ack_wait = '5 seconds', max_deliver = 2, retry_delay_min = '1 second', retry_delay_max = '2 seconds')"}),
+		ExecuteTxOp("", history.Step{SQL: "CREATE SCHEDULE IF NOT EXISTS " + BackupSchedule + " WITH (cron = '* * * * *', ack_wait = '" + ackWait + "', max_deliver = 2, retry_delay_min = '1 second', retry_delay_max = '2 seconds')"}),
 	}
 }
 
@@ -211,11 +213,12 @@ func BackupBuildWorkload(seed uint64, layout sqlmodel.TenantLayout, startMarker 
 			return BackupStep{
 				Op: BackupSharedWriteOp(cfgKey, baseVal, lbl, mk),
 				PreSend: BackupPreSendPlan{
-					Action: history.BackupActionWrite,
-					Table:  BackupSharedTable,
-					Key:    cfgKey,
-					Value:  lbl,
-					Marker: mk,
+					Action: history.BackupPreSendAction{Kind: history.BackupTableWrite{
+						Table: BackupSharedTable,
+						Key:   cfgKey,
+						Value: lbl,
+					}},
+					Marker: opt.Some(mk),
 				},
 			}
 		}(),
@@ -225,11 +228,12 @@ func BackupBuildWorkload(seed uint64, layout sqlmodel.TenantLayout, startMarker 
 			return BackupStep{
 				Op: BackupSharedWriteOp(cfgKey, baseVal+1, lbl, mk),
 				PreSend: BackupPreSendPlan{
-					Action: history.BackupActionWrite,
-					Table:  BackupSharedTable,
-					Key:    cfgKey,
-					Value:  lbl,
-					Marker: mk,
+					Action: history.BackupPreSendAction{Kind: history.BackupTableWrite{
+						Table: BackupSharedTable,
+						Key:   cfgKey,
+						Value: lbl,
+					}},
+					Marker: opt.Some(mk),
 				},
 			}
 		}(),
@@ -239,11 +243,12 @@ func BackupBuildWorkload(seed uint64, layout sqlmodel.TenantLayout, startMarker 
 			return BackupStep{
 				Op: BackupSharedWriteOp(cfgKey, baseVal+2, lbl, mk),
 				PreSend: BackupPreSendPlan{
-					Action: history.BackupActionWrite,
-					Table:  BackupSharedTable,
-					Key:    cfgKey,
-					Value:  lbl,
-					Marker: mk,
+					Action: history.BackupPreSendAction{Kind: history.BackupTableWrite{
+						Table: BackupSharedTable,
+						Key:   cfgKey,
+						Value: lbl,
+					}},
+					Marker: opt.Some(mk),
 				},
 			}
 		}(),
@@ -254,14 +259,15 @@ func BackupBuildWorkload(seed uint64, layout sqlmodel.TenantLayout, startMarker 
 			return BackupStep{
 				Op: BackupDependentTenantWriteOp(src, outKey, cfgKey, lbl, mk),
 				PreSend: BackupPreSendPlan{
-					Action:   history.BackupActionSharedReadWrite,
-					Tenant:   src,
-					Table:    BackupTenantOutTable,
-					Key:      outKey,
-					Value:    lbl,
-					RefTable: BackupSharedTable,
-					RefKey:   cfgKey,
-					Marker:   mk,
+					Action: history.BackupPreSendAction{Kind: history.BackupSharedReadWrite{
+						Tenant:   src,
+						Table:    BackupTenantOutTable,
+						Key:      outKey,
+						Value:    lbl,
+						RefTable: BackupSharedTable,
+						RefKey:   cfgKey,
+					}},
+					Marker: opt.Some(mk),
 				},
 			}
 		}(),
@@ -271,12 +277,13 @@ func BackupBuildWorkload(seed uint64, layout sqlmodel.TenantLayout, startMarker 
 			return BackupStep{
 				Op: BackupColumnarBulkInsertOp(src, 1, BackupColumnarSealRows, lbl, mk),
 				PreSend: BackupPreSendPlan{
-					Action: history.BackupActionWrite,
-					Tenant: src,
-					Table:  BackupColumnarTable,
-					Key:    1,
-					Value:  lbl,
-					Marker: mk,
+					Action: history.BackupPreSendAction{Kind: history.BackupTableWrite{
+						Tenant: opt.Some(src),
+						Table:  BackupColumnarTable,
+						Key:    1,
+						Value:  lbl,
+					}},
+					Marker: opt.Some(mk),
 				},
 			}
 		}(),
@@ -286,11 +293,12 @@ func BackupBuildWorkload(seed uint64, layout sqlmodel.TenantLayout, startMarker 
 			return BackupStep{
 				Op: BackupEmitOp(src, "bk.job", payload, 0, mk),
 				PreSend: BackupPreSendPlan{
-					Action: history.BackupActionWrite,
-					Tenant: src,
-					Stream: BackupStream,
-					Value:  string(payload),
-					Marker: mk,
+					Action: history.BackupPreSendAction{Kind: history.BackupStreamEmit{
+						Tenant:  src,
+						Stream:  BackupStream,
+						Payload: string(payload),
+					}},
+					Marker: opt.Some(mk),
 				},
 			}
 		}(),
@@ -300,11 +308,12 @@ func BackupBuildWorkload(seed uint64, layout sqlmodel.TenantLayout, startMarker 
 			return BackupStep{
 				Op: BackupEmitOp(src, "bk.delay", payload, 5*time.Second, mk),
 				PreSend: BackupPreSendPlan{
-					Action: history.BackupActionWrite,
-					Tenant: src,
-					Stream: BackupStream,
-					Value:  string(payload),
-					Marker: mk,
+					Action: history.BackupPreSendAction{Kind: history.BackupStreamEmit{
+						Tenant:  src,
+						Stream:  BackupStream,
+						Payload: string(payload),
+					}},
+					Marker: opt.Some(mk),
 				},
 			}
 		}(),
@@ -314,11 +323,13 @@ func BackupBuildWorkload(seed uint64, layout sqlmodel.TenantLayout, startMarker 
 			return BackupStep{
 				Op: BackupOutboxEmitOp(src, dst, "bk.ob", payload, mk),
 				PreSend: BackupPreSendPlan{
-					Action: history.BackupActionOutboxEmit,
-					Tenant: src,
-					Stream: BackupOutboxStream,
-					Value:  string(payload),
-					Marker: mk,
+					Action: history.BackupPreSendAction{Kind: history.BackupOutboxEmit{
+						Tenant:    src,
+						DstTenant: dst,
+						Stream:    BackupOutboxStream,
+						Payload:   string(payload),
+					}},
+					Marker: opt.Some(mk),
 				},
 			}
 		}(),
@@ -327,9 +338,10 @@ func BackupBuildWorkload(seed uint64, layout sqlmodel.TenantLayout, startMarker 
 			return BackupStep{
 				Op: BackupTriggerScheduleOp(mk),
 				PreSend: BackupPreSendPlan{
-					Action: history.BackupActionScheduleTrigger,
-					Stream: BackupSchedule,
-					Marker: mk,
+					Action: history.BackupPreSendAction{Kind: history.BackupScheduleTrigger{
+						Schedule: BackupSchedule,
+					}},
+					Marker: opt.Some(mk),
 				},
 			}
 		}(),

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -26,8 +27,8 @@ const (
 type quiesceDrive struct {
 	src      string
 	dst      string
+	defects  []string
 	nextMark int64
-	t0       time.Time
 	now      time.Time
 	tLife1   time.Time
 	tLife2   time.Time
@@ -40,8 +41,39 @@ func (d *quiesceDrive) marker() int64 {
 	return m
 }
 
-func (d *quiesceDrive) controlBG(ctx context.Context, db controlDB, rec *recorder, w, life int, action string) (*history.ControlRecord, error) {
-	return sendControlSQL(ctx, db, rec, w, life, action, "BACKGROUND", "", action+" BACKGROUND")
+func (d *quiesceDrive) controlBG(ctx context.Context, db controlDB, rec *recorder, w, life int, action string, wantChanged bool) error {
+	ctrl, err := sendControlSQL(ctx, db, rec, w, life, action, workload.KindBackground, "", action+" "+workload.KindBackground)
+	if err != nil {
+		return err
+	}
+	if ctrl.Outcome != history.OK {
+		return fmt.Errorf("life %d %s %s failed: outcome=%s reason=%s error=%s", life, action, workload.KindBackground, ctrl.Outcome, ctrl.Reason, ctrl.Error)
+	}
+	if ctrl.Changed != wantChanged {
+		return fmt.Errorf("life %d %s %s changed=%t, want %t", life, action, workload.KindBackground, ctrl.Changed, wantChanged)
+	}
+	return nil
+}
+
+func (d *quiesceDrive) checkBackgroundPaused(ctx context.Context, client *serverClient, rec *recorder, w, life int, want bool) error {
+	op := workload.QueryStepOp("", history.Step{SQL: "SELECT background_paused FROM system.server"})
+	end, _, err := client.sendOpEnd(ctx, life, w, op, "", rec)
+	if err != nil {
+		return err
+	}
+	if end.Outcome != history.OK {
+		reason, _ := end.Reason.Get()
+		errMsg, _ := end.Error.Get()
+		return fmt.Errorf("life %d query system.server failed: outcome=%s reason=%s error=%s", life, end.Outcome, reason, errMsg)
+	}
+	res, ok := end.Response.Get()
+	if !ok || len(res.Results) != 1 || len(res.Results[0].Rows) != 1 || len(res.Results[0].Rows[0]) != 1 || res.Results[0].Rows[0][0].Bool == nil {
+		return fmt.Errorf("life %d query system.server returned unexpected response %+v", life, end.Response)
+	}
+	if got := *res.Results[0].Rows[0][0].Bool; got != want {
+		return fmt.Errorf("life %d system.server.background_paused = %t, want %t", life, got, want)
+	}
+	return nil
 }
 
 func (d *quiesceDrive) advance(ctl *control, by time.Duration) error {
@@ -72,7 +104,7 @@ func (d *quiesceDrive) takeBatch(cw *consumerWorker, want int) ([]*osmiav1.Deliv
 	return got, nil
 }
 
-func (d *quiesceDrive) recordQuiesceObs(life, startAt int, endAt opt.Val[int], viaCLI bool, pausedAt time.Time) {
+func (d *quiesceDrive) openQuiesceObs(dir string, life, startAt int, viaCLI bool, pausedAt time.Time) error {
 	sc := d.sidecars[life]
 	if sc == nil {
 		sc = &history.BackupSidecar{Life: life}
@@ -82,11 +114,26 @@ func (d *quiesceDrive) recordQuiesceObs(life, startAt int, endAt opt.Val[int], v
 		Kind: history.QuiesceObservation{
 			Life:     life,
 			StartAt:  startAt,
-			EndAt:    endAt,
 			ViaCLI:   viaCLI,
 			PausedAt: opt.Some(ids.EpochMicrosOf(pausedAt)),
 		},
 	})
+	return writeQuiesceSidecar(dir, *sc)
+}
+
+func (d *quiesceDrive) closeQuiesceObs(dir string, life, endAt int) error {
+	sc := d.sidecars[life]
+	if sc == nil || len(sc.Observations) == 0 {
+		return fmt.Errorf("life %d has no open quiesce observation to close", life)
+	}
+	last := len(sc.Observations) - 1
+	q, ok := sc.Observations[last].Kind.(history.QuiesceObservation)
+	if !ok {
+		return fmt.Errorf("life %d last observation is %T, want QuiesceObservation", life, sc.Observations[last].Kind)
+	}
+	q.EndAt = opt.Some(endAt)
+	sc.Observations[last].Kind = q
+	return writeQuiesceSidecar(dir, *sc)
 }
 
 // QuiesceFaultRun drives Schedules, delayed/expiring Streams, Consumers
@@ -104,20 +151,23 @@ func QuiesceFaultRun(ctx context.Context, root string, s Seed, defects []string)
 	t0 := time.Date(2026, 6, 1, 11, 0, 0, 0, time.UTC).Add(15 * time.Second)
 	// Life 0: client PAUSE BACKGROUND -> settlements/Extend/TRIGGER SCHEDULE/
 	// delayed & expiring emits/cross-shard outbox -> RESUME BACKGROUND.
-	// Life 1: starts with --quiesce (records background_quiesce_flag) -> SIGKILL.
-	// Life 2: restarts still paused, verifies paused state, then RESUME BACKGROUND.
+	// Life 1: starts with --quiesce (records background_quiesce_flag), verifies
+	// paused state, persists life-1 sidecar before trigger/kill -> SIGKILL.
+	// Life 2: restarts still paused, verifies paused state, persists life-2
+	// sidecar, then RESUME BACKGROUND.
 	tLife1 := t0.Add(3 * time.Minute)
 	tLife2 := t0.Add(5 * time.Minute)
 	d := &quiesceDrive{
 		src:      src,
 		dst:      dst,
+		defects:  defects,
 		nextMark: workload.BackupMarkerBase,
-		t0:       t0,
 		now:      t0,
 		tLife1:   tLife1,
 		tLife2:   tLife2,
 		sidecars: map[int]*history.BackupSidecar{},
 	}
+	ackWait := strconv.FormatInt(int64(workload.BackupConsumerAckWait/time.Second), 10) + " seconds"
 	run := serverRun{
 		seed:    s,
 		defects: defects,
@@ -128,7 +178,7 @@ func QuiesceFaultRun(ctx context.Context, root string, s Seed, defects []string)
 		},
 		script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 			return []workload.TxOp{
-				p.DDLOp([]history.Step{{SQL: "CREATE SCHEDULE IF NOT EXISTS " + workload.BackupSchedule + " WITH (cron = '* * * * *', ack_wait = '5 seconds', max_deliver = 2, retry_delay_min = '1 second', retry_delay_max = '2 seconds')"}}),
+				p.DDLOp([]history.Step{{SQL: "CREATE SCHEDULE IF NOT EXISTS " + workload.BackupSchedule + " WITH (cron = '* * * * *', ack_wait = '" + ackWait + "', max_deliver = 2, retry_delay_min = '1 second', retry_delay_max = '2 seconds')"}}),
 			}
 		},
 		drive: func(ctx context.Context, srv scriptServer) error {
@@ -138,15 +188,7 @@ func QuiesceFaultRun(ctx context.Context, root string, s Seed, defects []string)
 			return d.runRestart(ctx, srv, life)
 		},
 	}
-	res, injected, err := runServerFault(ctx, root, run)
-	if res != nil && res.Kept != "" {
-		for _, sc := range d.sidecars {
-			if werr := writeQuiesceSidecar(res.Kept, *sc); werr != nil {
-				err = errors.Join(err, werr)
-			}
-		}
-	}
-	return res, injected, err
+	return runServerFault(ctx, root, run)
 }
 
 func (d *quiesceDrive) runLife0(ctx context.Context, srv scriptServer) error {
@@ -187,10 +229,12 @@ func (d *quiesceDrive) runLife0(ctx context.Context, srv scriptServer) error {
 	}
 
 	pauseStart := srv.rec.position()
-	if _, err := d.controlBG(ctx, client.db, srv.rec, srv.worker, 0, "PAUSE"); err != nil {
+	if err := d.controlBG(ctx, client.db, srv.rec, srv.worker, 0, "PAUSE", true); err != nil {
 		return err
 	}
-	pauseAt := d.now
+	if err := d.openQuiesceObs(srv.dir, 0, pauseStart, false, d.now); err != nil {
+		return err
+	}
 
 	// Emit delayed, expiring, and cross-shard outbox work while paused, and
 	// advance past cron minute, delayed visible_at, max_age, and ack_wait.
@@ -231,20 +275,28 @@ func (d *quiesceDrive) runLife0(ctx context.Context, srv scriptServer) error {
 		if err := cw.settle(ctx, inFlight[i], history.Settlement{Receipt: inFlight[i].GetReceipt(), Action: action}); err != nil {
 			return err
 		}
+		if len(d.defects) == 0 && !cw.settled {
+			return fmt.Errorf("%s of delivery %d while paused did not take effect", action, i)
+		}
 	}
 
 	// Allow autonomous background ticks to attempt work if a defect bypasses
 	// background_paused before resuming.
 	<-clock.NewTimer(clock.Real{}, 250*time.Millisecond).C()
 
-	if _, err := d.controlBG(ctx, client.db, srv.rec, srv.worker, 0, "RESUME"); err != nil {
+	if err := d.controlBG(ctx, client.db, srv.rec, srv.worker, 0, "RESUME", true); err != nil {
 		return err
 	}
-	d.recordQuiesceObs(0, pauseStart, opt.Some(srv.rec.position()), false, pauseAt)
+	if err := d.closeQuiesceObs(srv.dir, 0, srv.rec.position()); err != nil {
+		return err
+	}
 
 	// Extend the fifth delivery immediately after RESUME BACKGROUND.
 	if err := cw.settle(ctx, inFlight[4], history.Settlement{Receipt: inFlight[4].GetReceipt(), Action: history.SettleExtend}); err != nil {
 		return err
+	}
+	if len(d.defects) == 0 && !cw.settled {
+		return errors.New("EXTEND of delivery 4 immediately after RESUME BACKGROUND did not take effect")
 	}
 	return d.advance(srv.ctl, 5*time.Second)
 }
@@ -259,8 +311,15 @@ func (d *quiesceDrive) runRestart(ctx context.Context, srv scriptServer, life in
 	switch life {
 	case 1:
 		d.now = d.tLife1
-		// Life 1 booted with --quiesce; submit a manual trigger and end with
-		// SIGKILL so life 2 must recover with background_paused persisted.
+		// Life 1 booted with --quiesce; verify paused state and persist its
+		// sidecar before triggering a manual tick, advancing the clock, and
+		// killing the process with SIGKILL.
+		if err := d.checkBackgroundPaused(ctx, client, srv.rec, srv.worker, life, true); err != nil {
+			return err
+		}
+		if err := d.openQuiesceObs(srv.dir, life, srv.rec.position(), true, d.tLife1); err != nil {
+			return err
+		}
 		op := workload.BackupTriggerScheduleOp(d.marker())
 		if err := sendAll(ctx, srv.addr, history.EntryGRPC, srv.auth, life, 0, []workload.TxOp{op}, srv.rec); err != nil {
 			return err
@@ -270,14 +329,26 @@ func (d *quiesceDrive) runRestart(ctx context.Context, srv scriptServer, life in
 		}
 		srv.jumped()
 		<-clock.NewTimer(clock.Real{}, 100*time.Millisecond).C()
-		d.recordQuiesceObs(life, srv.rec.position(), opt.None[int](), true, d.now)
 		return srv.kill()
 	case 2:
 		d.now = d.tLife2
-		// Life 2 verifies RESUME BACKGROUND restores normal processing and
-		// writes a sidecar snapshot inside the run directory when kept.
+		// Life 2 must recover with background_paused persisted from life 1,
+		// record its observation before RESUME, and verify RESUME BACKGROUND
+		// clears the paused state.
+		if err := d.checkBackgroundPaused(ctx, client, srv.rec, srv.worker, life, true); err != nil {
+			return err
+		}
+		if err := d.openQuiesceObs(srv.dir, life, srv.rec.position(), true, d.tLife1); err != nil {
+			return err
+		}
 		<-clock.NewTimer(clock.Real{}, 100*time.Millisecond).C()
-		if _, err := d.controlBG(ctx, client.db, srv.rec, srv.worker, life, "RESUME"); err != nil {
+		if err := d.controlBG(ctx, client.db, srv.rec, srv.worker, life, "RESUME", true); err != nil {
+			return err
+		}
+		if err := d.closeQuiesceObs(srv.dir, life, srv.rec.position()); err != nil {
+			return err
+		}
+		if err := d.checkBackgroundPaused(ctx, client, srv.rec, srv.worker, life, false); err != nil {
 			return err
 		}
 		return d.advance(srv.ctl, 2*time.Second)

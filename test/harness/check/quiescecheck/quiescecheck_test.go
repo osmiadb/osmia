@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 func pauseEntry(t *testing.T, paused bool) logentry.Entry {
@@ -560,7 +561,7 @@ func TestQuiesceCheckRecordsEveryScene(t *testing.T) {
 		Kind: history.ConsumeControl,
 		Control: &history.ControlRecord{
 			Action:  "PAUSE",
-			Kind:    "BACKGROUND",
+			Kind:    workload.KindBackground,
 			Outcome: history.Fail,
 		},
 	}})
@@ -589,7 +590,7 @@ func TestQuiesceCheckRecordsEveryScene(t *testing.T) {
 		Kind: history.ConsumeControl,
 		Control: &history.ControlRecord{
 			Action:  "PAUSE",
-			Kind:    "BACKGROUND",
+			Kind:    workload.KindBackground,
 			Outcome: history.OK,
 			Changed: true,
 		},
@@ -626,7 +627,7 @@ func TestQuiesceCheckBackgroundQuiesceFlagCounting(t *testing.T) {
 			Kind: history.ConsumeControl,
 			Control: &history.ControlRecord{
 				Action:  "PAUSE",
-				Kind:    "BACKGROUND",
+				Kind:    workload.KindBackground,
 				Outcome: history.OK,
 				Changed: true,
 			},
@@ -652,7 +653,7 @@ func TestQuiesceCheckBackgroundQuiesceFlagCounting(t *testing.T) {
 			Kind: history.ConsumeControl,
 			Control: &history.ControlRecord{
 				Action:  "PAUSE",
-				Kind:    "BACKGROUND",
+				Kind:    workload.KindBackground,
 				Outcome: history.OK,
 				Changed: false,
 			},
@@ -675,7 +676,7 @@ func TestQuiesceCheckBackgroundQuiesceFlagCounting(t *testing.T) {
 			Kind: history.ConsumeControl,
 			Control: &history.ControlRecord{
 				Action:  "PAUSE",
-				Kind:    "BACKGROUND",
+				Kind:    workload.KindBackground,
 				Outcome: history.Unknown,
 			},
 		}})

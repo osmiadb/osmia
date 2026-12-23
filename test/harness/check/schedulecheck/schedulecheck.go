@@ -121,10 +121,9 @@ type Checker struct {
 	tracks map[catalog.ObjectID]*scheduleTrack
 	// byName holds the Schedules of each name, in the order of their
 	// creation.
-	byName   map[string][]*scheduleTrack
-	bgPaused bool
-	bgResume opt.Val[ids.EpochMicros]
-	scenes   checkcore.Scenes
+	byName    map[string][]*scheduleTrack
+	bgControl catalog.ControlState
+	scenes    checkcore.Scenes
 }
 
 func NewChecker() Checker {
@@ -275,16 +274,25 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 	for _, id := range slices.Sorted(maps.Keys(ch.Schedules)) {
 		touched[id] = true
 	}
-	prevBGPaused := sc.bgPaused
-	prevBGResume := sc.bgResume
-	var bgPausedAt opt.Val[ids.EpochMicros]
+	oldControl := sc.bgControl
+	nextControl := oldControl
 	if ctrl, ok := ch.ControlState.Get(); ok {
-		sc.bgPaused = ctrl.BackgroundPaused
-		if ctrl.ScheduleResumeMicros.IsSome() {
-			sc.bgResume = ctrl.ScheduleResumeMicros
-		}
-		if !prevBGPaused && ctrl.BackgroundPaused {
-			bgPausedAt = ctrl.BackgroundPausedAtMicros
+		nextControl = ctrl
+		sc.bgControl = ctrl
+	}
+	dropped := make(map[catalog.ObjectID]bool, len(ch.DroppedObjects))
+	for _, id := range ch.DroppedObjects {
+		dropped[id] = true
+	}
+	// On a false -> true background_paused transition, check every active
+	// Schedule held by the Global Shard even if this entry omits its state.
+	isBGPauseTransition := !oldControl.BackgroundPaused && nextControl.BackgroundPaused && nextControl.BackgroundPausedAtMicros.IsSome()
+	if isBGPauseTransition {
+		for _, id := range slices.Sorted(maps.Keys(sc.tracks)) {
+			t := sc.tracks[id]
+			if t.global != nil && !t.global.def.PausedAt.IsSome() && !dropped[id] {
+				touched[id] = true
+			}
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(touched)) {
@@ -293,7 +301,7 @@ func (sc *Checker) Apply(env Env, lsn logentry.LSN, i int, ch ApplyChanges) erro
 			env.Findings.AddViolation("TX-2", "the committed entry at LSN %d of the Global Shard changes the Schedule %d, which no entry of Meta created", lsn, id)
 			continue
 		}
-		sc.checkFiring(env, lsn, i, at, t, ch.Schedules[id], puts[id], ticks[id], prevBGResume, bgPausedAt)
+		sc.checkFiring(env, lsn, i, at, t, ch.Schedules[id], puts[id], ticks[id], oldControl, nextControl)
 	}
 	for _, id := range ch.DroppedObjects {
 		if t := sc.tracks[id]; t != nil {
@@ -372,7 +380,7 @@ var tickSize = logentry.StreamEvent{HasTick: true, Trigger: logentry.TickCron}.S
 // the definition of t that the entry writes into the catalog of the Global
 // Shard, or nil, put the state of the firing that the entry writes, or nil,
 // and ticks the ticks of t that it appends.
-func (sc *Checker) checkFiring(env Env, lsn logentry.LSN, i int, at ids.EpochMicros, t *scheduleTrack, d *catalog.Schedule, put *streamkey.ScheduleState, ticks []checkcore.StreamEventView, prevBGResume, bgPausedAt opt.Val[ids.EpochMicros]) {
+func (sc *Checker) checkFiring(env Env, lsn logentry.LSN, i int, at ids.EpochMicros, t *scheduleTrack, d *catalog.Schedule, put *streamkey.ScheduleState, ticks []checkcore.StreamEventView, oldControl, nextControl catalog.ControlState) {
 	add := func(invariant, format string, args ...any) {
 		env.Findings.AddViolation(invariant, "the committed entry at LSN %d of the Global Shard %s, of the Schedule %s", lsn, fmt.Sprintf(format, args...), t.name)
 	}
@@ -406,22 +414,20 @@ func (sc *Checker) checkFiring(env Env, lsn logentry.LSN, i int, at ids.EpochMic
 	if skipped(st) < skipped(old) || st.SkippedStillRunningCount < old.SkippedStillRunningCount {
 		add("CR-3", "lowers the counts of the skipped times from %d missed and %d still running to %d and %d", old.SkippedMissedCount, old.SkippedStillRunningCount, st.SkippedMissedCount, st.SkippedStillRunningCount)
 	}
+	isBGPauseTransition := !oldControl.BackgroundPaused && nextControl.BackgroundPaused && nextControl.BackgroundPausedAtMicros.IsSome()
 	switch {
-	case next != nil && view != nil && view != next && i < 0:
-		sc.checkLiquidation(env, add, t, view, next, old, st, cron, prevBGResume, bgPausedAt)
+	case i < 0 && ((next != nil && view != next) || (isBGPauseTransition && view != nil)):
+		sc.checkLiquidation(add, view, next, old, st, cron, oldControl, nextControl)
 	case !counts && len(cron) == 0:
 	case i >= 0:
 		add("CR-3", "is of the transaction of operation %d, and counts scheduled times or adds cron ticks, which only the firing does", env.History.Ops[i].ID)
 	case view == nil:
 		add("CR-3", "counts scheduled times or adds cron ticks, and the catalog of the Global Shard has no Schedule")
-	case bgPausedAt.IsSome() && i < 0:
-		pat, _ := bgPausedAt.Get()
-		sc.checkBGPauseLiquidation(env, add, t, view, old, st, cron, prevBGResume, pat)
 	default:
 		if !view.def.PausedAt.IsSome() {
 			t.autoFires = append(t.autoFires, autoFire{lsn: lsn, cron: len(cron)})
 		}
-		sc.checkFire(env, add, at, t, view, old, st, cron, prevBGResume)
+		sc.checkFire(env, add, at, t, view, old, st, cron, oldControl.ScheduleResumeMicros)
 	}
 	if st.BlockedReason == streamkey.BlockedDiskFull {
 		if len(cron) > 0 || skipped(st) != skipped(old) {
@@ -532,86 +538,122 @@ func (sc *Checker) checkFire(env Env, add func(invariant, format string, args ..
 	}
 }
 
-// checkLiquidation checks an entry of the Global Shard that ends the
-// version view of t with the version next, and moves the state of the
-// firing from old to st. When next gives a new rule, the entry counts the
-// scheduled times of the rule of view that passed up to the new anchor and
-// that no tick took. When next pauses the Schedule, it counts those of the
-// rule of next up to the paused time.
-func (sc *Checker) checkLiquidation(env Env, add func(invariant, format string, args ...any), t *scheduleTrack, view, next *scheduleVersion, old, st streamkey.ScheduleState, cron []checkcore.StreamEventView, prevBGResume, bgPausedAt opt.Val[ids.EpochMicros]) {
+type liquidationInterval struct {
+	rule   *scheduleVersion
+	anchor int64
+	upTo   int64
+}
+
+// expectedLiquidations computes the liquidation intervals that a Global Shard
+// catalog-sync entry must count when control state moves from oldControl to
+// nextControl and a Schedule descriptor moves from view to next. It mirrors
+// catalog.ScheduleLiquidations: no interval is emitted when oldControl
+// already pauses background work, and coalesced create/alter/resume +
+// background-pause deltas emit the exact capped intervals.
+func expectedLiquidations(oldControl, nextControl catalog.ControlState, view, next *scheduleVersion) []liquidationInterval {
+	if oldControl.BackgroundPaused {
+		return nil
+	}
+	var bgPausedAt opt.Val[ids.EpochMicros]
+	if nextControl.BackgroundPaused {
+		bgPausedAt = nextControl.BackgroundPausedAtMicros
+	}
+	activeAnchor := func(anchor int64) int64 {
+		if r, ok := oldControl.ScheduleResumeMicros.Get(); ok {
+			return max(anchor, int64(r))
+		}
+		return anchor
+	}
+	capAt := func(upTo int64) int64 {
+		if at, ok := bgPausedAt.Get(); ok {
+			return min(upTo, int64(at))
+		}
+		return upTo
+	}
+	var out []liquidationInterval
+	if next == nil {
+		if at, ok := bgPausedAt.Get(); ok && view != nil && !view.def.PausedAt.IsSome() {
+			if a := activeAnchor(view.anchor); a < int64(at) {
+				out = append(out, liquidationInterval{rule: view, anchor: a, upTo: int64(at)})
+			}
+		}
+		return out
+	}
+	nextAnchor := activeAnchor(next.anchor)
+	if view == nil || view.def.PausedAt.IsSome() {
+		if at, ok := bgPausedAt.Get(); ok && !next.def.PausedAt.IsSome() && nextAnchor < int64(at) {
+			out = append(out, liquidationInterval{rule: next, anchor: nextAnchor, upTo: int64(at)})
+		}
+		return out
+	}
+	prevAnchor := activeAnchor(view.anchor)
+	if nextAnchor != prevAnchor {
+		if upTo := capAt(nextAnchor); upTo > prevAnchor {
+			out = append(out, liquidationInterval{rule: view, anchor: prevAnchor, upTo: upTo})
+		}
+	}
+	switch {
+	case next.def.PausedAt.IsSome():
+		if upTo := capAt(next.paused); upTo > nextAnchor {
+			out = append(out, liquidationInterval{rule: next, anchor: nextAnchor, upTo: upTo})
+		}
+	case bgPausedAt.IsSome():
+		if at, _ := bgPausedAt.Get(); int64(at) > nextAnchor {
+			out = append(out, liquidationInterval{rule: next, anchor: nextAnchor, upTo: int64(at)})
+		}
+	}
+	return out
+}
+
+// checkLiquidation checks a Global Shard catalog-sync entry that changes a
+// Schedule version from view to next or pauses background work, moving the
+// firing state from old to st.
+func (sc *Checker) checkLiquidation(add func(invariant, format string, args ...any), view, next *scheduleVersion, old, st streamkey.ScheduleState, cron []checkcore.StreamEventView, oldControl, nextControl catalog.ControlState) {
 	if len(cron) > 0 {
 		add("CR-3", "changes the catalog of the Schedule, and adds %d cron ticks", len(cron))
 	}
-	if view.def.PausedAt.IsSome() {
-		if skipped(st) != skipped(old) || st.LastScheduledMicros != old.LastScheduledMicros {
-			add("CR-4", "counts scheduled times, and the catalog of the Global Shard holds the Schedule paused since %s", checkcore.MicrosText(view.paused))
+	intervals := expectedLiquidations(oldControl, nextControl, view, next)
+	if len(intervals) == 0 && (oldControl.BackgroundPaused || (view != nil && view.def.PausedAt.IsSome() && (next == nil || next.def.PausedAt.IsSome() || !nextControl.BackgroundPaused))) {
+		if skipped(st) != skipped(old) || st.LastScheduledMicros != old.LastScheduledMicros || st.HasLastScheduled != old.HasLastScheduled {
+			if oldControl.BackgroundPaused {
+				add("CR-4", "counts scheduled times while background work is paused")
+			} else {
+				add("CR-4", "counts scheduled times, and the catalog of the Global Shard holds the Schedule paused since %s", checkcore.MicrosText(view.paused))
+			}
 		}
 		return
 	}
 	var times []int64
 	last := old
-	count := func(v *scheduleVersion, rule *scheduleVersion, end int64) bool {
-		if pat, ok := bgPausedAt.Get(); ok {
-			end = min(end, int64(pat))
+	for _, iv := range intervals {
+		base := iv.anchor
+		if last.HasLastScheduled {
+			base = max(base, int64(last.LastScheduledMicros))
 		}
-		base := baseline(v, prevBGResume, last)
-		ts, err := scheduleOracle(rule.def.Cron, rule.def.TimeZone, base, end)
+		ts, err := scheduleOracle(iv.rule.def.Cron, iv.rule.def.TimeZone, base, iv.upTo)
 		if err != nil {
 			add("CR-1", "has a rule that the checks cannot read: %v", err)
-			return false
+			return
 		}
 		if n := len(ts); n > 0 {
 			times = append(times, ts...)
 			last.HasLastScheduled, last.LastScheduledMicros = true, ids.EpochMicros(ts[n-1])
 		}
-		return true
-	}
-	if next.anchor != view.anchor && !count(view, view, next.anchor) {
-		return
-	}
-	if next.def.PausedAt.IsSome() && !count(next, next, next.paused) {
-		return
 	}
 	missed := st.SkippedMissedCount - old.SkippedMissedCount
 	still := st.SkippedStillRunningCount - old.SkippedStillRunningCount
+	active := view
+	if active == nil {
+		active = next
+	}
 	if n := uint64(len(times)); n != missed+still || n > 0 && st.LastScheduledMicros != last.LastScheduledMicros {
-		add("CR-3", "ends the rule %q in %s, and counts its scheduled times after %s as %d missed and %d still running up to %s, and the rule has %d such times up to %s", view.def.Cron, view.def.TimeZone, checkcore.MicrosText(baseline(view, prevBGResume, old)), missed, still, checkcore.MicrosText(int64(st.LastScheduledMicros)), n, checkcore.MicrosText(int64(last.LastScheduledMicros)))
+		add("CR-3", "ends the rule %q in %s, and counts its scheduled times after %s as %d missed and %d still running up to %s, and the rule has %d such times up to %s", active.def.Cron, active.def.TimeZone, checkcore.MicrosText(baseline(active, oldControl.ScheduleResumeMicros, old)), missed, still, checkcore.MicrosText(int64(st.LastScheduledMicros)), n, checkcore.MicrosText(int64(last.LastScheduledMicros)))
 	}
 	if still > 1 {
 		add("CR-5", "counts %d scheduled times as still running when the rule ends: only the latest is", still)
 	}
-	if next.def.PausedAt.IsSome() && len(times) > 0 {
+	if next != nil && next.def.PausedAt.IsSome() && len(times) > 0 {
 		sc.scenes[SceneSchedulePauseLiquidated]++
-	}
-}
-
-func (sc *Checker) checkBGPauseLiquidation(env Env, add func(invariant, format string, args ...any), t *scheduleTrack, view *scheduleVersion, old, st streamkey.ScheduleState, cron []checkcore.StreamEventView, prevBGResume opt.Val[ids.EpochMicros], pausedAt ids.EpochMicros) {
-	if len(cron) > 0 {
-		add("CR-3", "pauses background work, and adds %d cron ticks", len(cron))
-	}
-	if view.def.PausedAt.IsSome() {
-		if skipped(st) != skipped(old) || st.LastScheduledMicros != old.LastScheduledMicros {
-			add("CR-4", "counts scheduled times, and the catalog of the Global Shard holds the Schedule paused since %s", checkcore.MicrosText(view.paused))
-		}
-		return
-	}
-	base := baseline(view, prevBGResume, old)
-	times, err := scheduleOracle(view.def.Cron, view.def.TimeZone, base, int64(pausedAt))
-	if err != nil {
-		add("CR-1", "has a rule that the checks cannot read: %v", err)
-		return
-	}
-	missed := st.SkippedMissedCount - old.SkippedMissedCount
-	still := st.SkippedStillRunningCount - old.SkippedStillRunningCount
-	var wantLast ids.EpochMicros
-	if n := len(times); n > 0 {
-		wantLast = ids.EpochMicros(times[n-1])
-	}
-	if n := uint64(len(times)); n != missed+still || n > 0 && st.LastScheduledMicros != wantLast {
-		add("CR-3", "pauses background work, and counts the scheduled times of %q in %s after %s up to %s as %d missed and %d still running up to %s, and the rule has %d such times up to %s", view.def.Cron, view.def.TimeZone, checkcore.MicrosText(base), checkcore.MicrosText(int64(pausedAt)), missed, still, checkcore.MicrosText(int64(st.LastScheduledMicros)), n, checkcore.MicrosText(int64(wantLast)))
-	}
-	if still > 1 {
-		add("CR-5", "counts %d scheduled times as still running when background work pauses: only the latest is", still)
 	}
 }
 

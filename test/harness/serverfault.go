@@ -109,6 +109,7 @@ type serverRun struct {
 // or nil, the recorder of the run, and the worker of the history after the
 // driver, for a worker of the Consumers.
 type scriptServer struct {
+	dir    string
 	addr   string
 	auth   authIdentity
 	layout sqlmodel.TenantLayout
@@ -424,7 +425,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 		}
 		if l.run.restart != nil {
 			srv := scriptServer{
-				addr: p.addr, auth: l.auth, layout: l.layout, ctl: p.control, rec: l.rec, worker: l.driver() + 1, scenes: l.scenes,
+				dir: l.dir, addr: p.addr, auth: l.auth, layout: l.layout, ctl: p.control, rec: l.rec, worker: l.driver() + 1, scenes: l.scenes,
 				kill:    func() error { return l.killProcess(i, p) },
 				jumped:  func() { l.driveJumps++ },
 				violate: func(v history.Violation) { l.driveViolations = append(l.driveViolations, v) },
@@ -697,7 +698,7 @@ func (l *serverLives) load(ctx context.Context, lifeIdx int, p *serverProcess, l
 		}
 		if l.run.drive != nil && !l.exited(p) {
 			srv := scriptServer{
-				addr: p.addr, auth: l.auth, layout: l.layout, ctl: p.control, rec: l.rec, worker: l.driver() + 1,
+				dir: l.dir, addr: p.addr, auth: l.auth, layout: l.layout, ctl: p.control, rec: l.rec, worker: l.driver() + 1,
 				kill: func() error { return l.killProcess(lifeIdx, p) }, jumped: func() { l.driveJumps++ }, scenes: l.scenes,
 				violate: func(v history.Violation) { l.driveViolations = append(l.driveViolations, v) },
 			}

@@ -69,6 +69,72 @@ func TestDatabaseIDConstructorsAndFormatting(t *testing.T) {
 	}
 }
 
+func TestDatabaseIDTextMarshaling(t *testing.T) {
+	const canonical = "019512ef-0000-7000-8000-000000000001"
+	want, err := ids.ParseDatabaseID(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("marshal canonical lowercase", func(t *testing.T) {
+		got, err := want.MarshalText()
+		if err != nil {
+			t.Fatalf("MarshalText: %v", err)
+		}
+		if string(got) != canonical {
+			t.Fatalf("MarshalText = %q, want %q", got, canonical)
+		}
+	})
+	t.Run("marshal rejects zero value", func(t *testing.T) {
+		var zero ids.DatabaseID
+		if got, err := zero.MarshalText(); err == nil {
+			t.Fatalf("zero DatabaseID.MarshalText succeeded with %q, want error", got)
+		}
+	})
+	for _, tc := range []struct {
+		name    string
+		input   string
+		wantID  ids.DatabaseID
+		wantErr bool
+	}{
+		{name: "lowercase round-trip", input: canonical, wantID: want},
+		{name: "uppercase hex accepted", input: strings.ToUpper(canonical), wantID: want},
+		{name: "empty rejected", input: "", wantErr: true},
+		{name: "short rejected", input: "019512ef-0000-7000-8000", wantErr: true},
+		{name: "non-hex rejected", input: "019512ef-0000-7000-8000-00000000000z", wantErr: true},
+		{name: "all zeros rejected", input: "00000000-0000-0000-0000-000000000000", wantErr: true},
+		{name: "braced rejected", input: "{" + canonical + "}", wantErr: true},
+		{name: "unhyphenated rejected", input: "019512ef000070008000000000000001", wantErr: true},
+	} {
+		t.Run("unmarshal "+tc.name, func(t *testing.T) {
+			sentinel, err := ids.ParseDatabaseID("019512ef-0000-7000-8000-0000000000ff")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := sentinel
+			err = got.UnmarshalText([]byte(tc.input))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("UnmarshalText(%q) succeeded, want error", tc.input)
+				}
+				if got != sentinel {
+					t.Fatalf("UnmarshalText(%q) mutated receiver to %v on error, want unchanged %v", tc.input, got, sentinel)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("UnmarshalText(%q): %v", tc.input, err)
+			}
+			if got != tc.wantID {
+				t.Fatalf("UnmarshalText(%q) = %v, want %v", tc.input, got, tc.wantID)
+			}
+			rt, err := got.MarshalText()
+			if err != nil || string(rt) != canonical {
+				t.Fatalf("round-trip MarshalText = (%q, %v), want (%q, nil)", rt, err, canonical)
+			}
+		})
+	}
+}
+
 func FuzzDecodeDatabaseID(f *testing.F) {
 	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
 	f.Add(make([]byte, ids.DatabaseIDSize))

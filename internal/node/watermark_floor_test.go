@@ -3,8 +3,10 @@ package node
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +22,21 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
+
+func readWatermarkFloorFile(t *testing.T, dir string) time.Time {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, termclock.FileName))
+	if err != nil {
+		t.Fatalf("read watermark-floor: %v", err)
+	}
+	got, err := termclock.DecodeWatermarkFloor(raw)
+	if err != nil {
+		t.Fatalf("decode watermark-floor: %v", err)
+	}
+	return got
+}
 
 type fixedNodeClock struct{ now time.Time }
 
@@ -49,8 +65,8 @@ func TestWatermarkFloorSurvivesBackwardClockAcrossRestart(t *testing.T) {
 	if err := n1.AdvanceWatermarkFloor(tHi.Add(-time.Minute)); err != nil {
 		t.Fatalf("AdvanceWatermarkFloor backward: %v", err)
 	}
-	if got := n1.termClock.Floor(); !got.Equal(tHi) {
-		t.Fatalf("WatermarkFloor = %v, want %v", got, tHi)
+	if got := readWatermarkFloorFile(t, dir); !got.Equal(tHi) {
+		t.Fatalf("watermark-floor = %v, want %v", got, tHi)
 	}
 	if got := n1.byID[shardmap.MetaID].currentAdj().LeaderTime(); !got.After(tHi) {
 		t.Fatalf("in-process LeaderTime after AdvanceWatermarkFloor = %v, want > %v", got, tHi)
@@ -100,6 +116,91 @@ func TestWatermarkFloorSurvivesBackwardClockAcrossRestart(t *testing.T) {
 	_, err = Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: vclockBack, Stop: h.Stop}))
 	if !errors.Is(err, diskerr.ErrDataCorrupted) {
 		t.Fatalf("Open with corrupt watermark-floor = %v, want ErrDataCorrupted", err)
+	}
+	if len(*codes) != 0 {
+		t.Errorf("unexpected exit codes: %v", *codes)
+	}
+}
+
+func TestWatermarkFloorSurvivesLockHandoff(t *testing.T) {
+	h, _, codes := testHalter()
+	dir := filepath.Join(t.TempDir(), "data")
+	tOld := time.Date(2026, 12, 23, 18, 0, 0, 500, time.UTC)
+	tHi := tOld.Add(time.Hour)
+	vclock := fixedNodeClock{now: tOld}
+
+	n1, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: vclock, Stop: h.Stop}))
+	if err != nil {
+		t.Fatalf("open node 1: %v", err)
+	}
+	if _, err := n1.Lead(t.Context()); err != nil {
+		_ = n1.Close(context.Background(), false)
+		t.Fatalf("lead node 1: %v", err)
+	}
+	if err := n1.AdvanceWatermarkFloor(tOld); err != nil {
+		_ = n1.Close(context.Background(), false)
+		t.Fatalf("AdvanceWatermarkFloor tOld: %v", err)
+	}
+
+	lockPath := filepath.Clean(filepath.Join(dir, WALDir, "LOCK"))
+	var fired atomic.Bool
+	var hookErr error
+	t.Cleanup(func() {
+		if !fired.Load() {
+			_ = n1.Close(context.Background(), false)
+		}
+	})
+	hookFS := &vfstest.HookFS{
+		Base: vfs.OS{},
+		OnLock: func(base vfs.FS, name string) (io.Closer, error) {
+			if filepath.Clean(name) == lockPath && fired.CompareAndSwap(false, true) {
+				if err := n1.AdvanceWatermarkFloor(tHi); err != nil {
+					hookErr = err
+					return nil, err
+				}
+				if err := n1.Close(t.Context(), true); err != nil {
+					hookErr = err
+					return nil, err
+				}
+			}
+			return base.Lock(name)
+		},
+	}
+
+	vclockBack := fixedNodeClock{now: tOld.Add(-time.Hour)}
+	n2, err := Open(withExecutor(t, Options{FS: hookFS, Dir: dir, Clock: vclockBack, Stop: h.Stop}))
+	if !fired.Load() {
+		t.Fatal("OnLock hook did not fire")
+	}
+	if hookErr != nil {
+		t.Fatalf("OnLock hook failed: %v", hookErr)
+	}
+	if err != nil {
+		t.Fatalf("open node 2: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := n2.Close(context.Background(), true); err != nil {
+			t.Errorf("close node 2: %v", err)
+		}
+	})
+	if _, err := n2.Lead(t.Context()); err != nil {
+		t.Fatalf("lead node 2: %v", err)
+	}
+	if got := n2.byID[shardmap.MetaID].currentAdj().LeaderTime(); !got.After(tHi) {
+		t.Fatalf("meta LeaderTime after lock handoff = %v, want > %v", got, tHi)
+	}
+	closedCut, err := n2.ReserveClosedCut(t.Context())
+	if err != nil {
+		t.Fatalf("ReserveClosedCut: %v", err)
+	}
+	if !closedCut.After(tHi) {
+		t.Fatalf("ReserveClosedCut after lock handoff = %v, want > %v", closedCut, tHi)
+	}
+	if err := n2.AdvanceWatermarkFloor(tOld.Add(time.Minute)); err != nil {
+		t.Fatalf("AdvanceWatermarkFloor backward after handoff: %v", err)
+	}
+	if got := readWatermarkFloorFile(t, dir); !got.Equal(tHi) {
+		t.Fatalf("watermark-floor after handoff = %v, want %v", got, tHi)
 	}
 	if len(*codes) != 0 {
 		t.Errorf("unexpected exit codes: %v", *codes)

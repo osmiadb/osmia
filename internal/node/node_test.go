@@ -20,11 +20,14 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -32,8 +35,10 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/storage/stream"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
@@ -663,4 +668,65 @@ func executeTx(l *queryprocessor.Processor, ctx context.Context, tn tenant.Key, 
 		}
 	}
 	return l.ExecuteTx(ctx, tn, steps, fit, key)
+}
+
+func TestOpenShardLogsCleanupNoNilWrap(t *testing.T) {
+	ex := backgroundtest.New(t, clock.Real{})
+	pool := kv.NewPool(kv.PoolOptions{})
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("close pool: %v", err)
+		}
+	})
+	colCache := columnar.NewChunkCache(0)
+	stop := func(error) {}
+	shardIDs := []ids.ShardID{shardmap.MetaID, shardmap.GlobalID}
+	machines := make([]*statemachine.Machine, len(shardIDs))
+	for i, id := range shardIDs {
+		m, err := statemachine.Open(vfs.NewMem(), string(id), statemachine.Options{
+			Tables:      kv.Options{OnBroken: stop, Clock: clock.Real{}, Pool: pool, Executor: ex},
+			Streams:     stream.Options{OnBroken: stop, Files: pool.Files()},
+			Columnar:    columnar.Options{Cache: colCache, OnCorrupt: stop, OnFatalIO: stop, Files: pool.Files()},
+			CatalogOnly: id == shardmap.MetaID,
+		})
+		if err != nil {
+			for _, prev := range machines[:i] {
+				_ = prev.Close()
+			}
+			t.Fatalf("open machine %q: %v", id, err)
+		}
+		machines[i] = m
+	}
+
+	c := mem.NewCluster()
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Errorf("close cluster: %v", err)
+		}
+	})
+	var openedMeta journal.Log
+	sentinel := errors.New("shard log boom")
+	logs, err := openShardLogs(shardIDs, nil, func(id ids.ShardID) (journal.Log, error) {
+		if id == shardmap.MetaID {
+			sl, serr := c.Shard(id)
+			openedMeta = sl
+			return sl, serr
+		}
+		return nil, sentinel
+	}, machines)
+	if logs != nil {
+		t.Fatalf("openShardLogs returned logs %v on error, want nil", logs)
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("openShardLogs err = %v, want %v", err, sentinel)
+	}
+	if strings.Contains(err.Error(), "%!w(<nil>)") {
+		t.Fatalf("openShardLogs err contains nil wrap: %q", err.Error())
+	}
+	if openedMeta == nil {
+		t.Fatal("meta shard log was not opened")
+	}
+	if _, aerr := openedMeta.Append(t.Context(), []byte("x")); !errors.Is(aerr, journal.ErrClosed) {
+		t.Fatalf("Append to cleaned-up meta log = %v, want ErrClosed", aerr)
+	}
 }

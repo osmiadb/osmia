@@ -220,10 +220,3 @@ func (c *Clock) AdvanceWatermarkFloor(t time.Time) error {
 	}
 	return nil
 }
-
-// Floor returns the highest durably recorded watermark floor.
-func (c *Clock) Floor() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.watermarkFloor
-}

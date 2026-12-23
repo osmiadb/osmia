@@ -456,40 +456,6 @@ func open(o Options) (*Node, error) {
 	if err != nil {
 		return nil, errors.Join(err, pool.Close())
 	}
-	var diskIDs []ids.ShardID
-	var hasMeta, hasGlobal bool
-	if !o.InMemory {
-		diskIDs, hasMeta, hasGlobal, err = scanShardDirs(o.FS, o.Dir)
-		if err != nil {
-			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
-		}
-	}
-	termClk, err := termclock.Open(o.FS, o.Dir, o.Clock, o.InMemory)
-	if err != nil {
-		if !o.InMemory {
-			err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
-		}
-		return nil, errors.Join(err, pool.Close())
-	}
-	up, err := uptime.Open(o.FS, o.Dir, o.Clock, o.InMemory)
-	if err != nil {
-		if !o.InMemory {
-			err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
-		}
-		return nil, errors.Join(err, pool.Close())
-	}
-	opts.Tables.Timeline = kv.LiveTimeline{
-		ID:     kv.TimelineID(up.TimelineID()),
-		Now:    up.Now,
-		WakeAt: up.WakeAt,
-	}
-	tu, err := tokenuse.Open(o.FS, o.Dir, o.Clock, o.InMemory)
-	if err != nil {
-		if !o.InMemory {
-			err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
-		}
-		return nil, errors.Join(err, pool.Close())
-	}
 	var cl clusterLog
 	var initialWALShards []ids.ShardID
 	var shardLog func(id ids.ShardID) (journal.Log, error)
@@ -499,6 +465,9 @@ func open(o Options) (*Node, error) {
 		c := mem.NewCluster()
 		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(id) }
 	default:
+		if err := makeDataDir(o.FS, o.Dir); err != nil {
+			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
+		}
 		c, err := commitlog.Open(o.FS, filepath.Join(o.Dir, WALDir), commitlog.Options{
 			SegmentSize: o.SegmentSize,
 			Clock:       o.Clock,
@@ -506,23 +475,59 @@ func open(o Options) (*Node, error) {
 			Executor:    o.Executor,
 		})
 		if err != nil {
-			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), tu.Close(), pool.Close())
+			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
 		}
 		initialWALShards = c.ShardIDs()
 		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(id) }
 	}
+	var tu *tokenuse.Tracker
 	closePreShard := func(cause error) error {
 		if cl != nil {
 			cause = errors.Join(cause, cl.Close())
 		}
-		return errors.Join(cause, tu.Close(), pool.Close())
+		if tu != nil {
+			cause = errors.Join(cause, tu.Close())
+		}
+		return errors.Join(cause, pool.Close())
+	}
+	var diskIDs []ids.ShardID
+	if !o.InMemory {
+		diskIDs, err = scanShardDirs(o.FS, o.Dir)
+		if err != nil {
+			return nil, closePreShard(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err))
+		}
+	}
+	termClk, err := termclock.Open(o.FS, o.Dir, o.Clock, o.InMemory)
+	if err != nil {
+		if !o.InMemory {
+			err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
+		}
+		return nil, closePreShard(err)
+	}
+	up, err := uptime.Open(o.FS, o.Dir, o.Clock, o.InMemory)
+	if err != nil {
+		if !o.InMemory {
+			err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
+		}
+		return nil, closePreShard(err)
+	}
+	opts.Tables.Timeline = kv.LiveTimeline{
+		ID:     kv.TimelineID(up.TimelineID()),
+		Now:    up.Now,
+		WakeAt: up.WakeAt,
+	}
+	tu, err = tokenuse.Open(o.FS, o.Dir, o.Clock, o.InMemory)
+	if err != nil {
+		if !o.InMemory {
+			err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
+		}
+		return nil, closePreShard(err)
 	}
 	var shardIDs []ids.ShardID
-	var incompleteBootstrap bool
 	if o.InMemory {
 		shardIDs = defaultShardIDs(initMap)
 	} else {
-		shardIDs, incompleteBootstrap, err = resolveShardIDs(diskIDs, hasMeta, hasGlobal, initialWALShards, initMap, filepath.Join(o.Dir, ShardsDir))
+		shardIDs, err = resolveShardIDs(diskIDs, initialWALShards, initMap, filepath.Join(o.Dir, ShardsDir))
 		if err != nil {
 			return nil, closePreShard(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err))
 		}
@@ -532,7 +537,7 @@ func open(o Options) (*Node, error) {
 			return nil, closePreShard(fmt.Errorf("open the node: the options give no journal of shard %q", id))
 		}
 	}
-	if !o.InMemory && !incompleteBootstrap {
+	if !o.InMemory {
 		if err := makeShardDirs(o.FS, o.Dir, shardIDs); err != nil {
 			return nil, closePreShard(err)
 		}
@@ -585,73 +590,14 @@ func open(o Options) (*Node, error) {
 			machines[i], openErrs[i] = statemachine.Open(o.FS, ShardDir(o.Dir, shardIDs[i]), so)
 		}
 	}
-	if incompleteBootstrap {
-		diskSet := make(map[ids.ShardID]struct{}, len(diskIDs))
-		for _, id := range diskIDs {
-			diskSet[id] = struct{}{}
-		}
-		var existingIdx, missingIdx []int
-		for i, id := range shardIDs {
-			if _, ok := diskSet[id]; ok {
-				existingIdx = append(existingIdx, i)
-			} else {
-				missingIdx = append(missingIdx, i)
-			}
-		}
-		background.ForkJoin(len(existingIdx), func(j int) { openMachine(existingIdx[j]) })
-		var bootErr error
-		for _, i := range existingIdx {
-			if openErrs[i] != nil && bootErr == nil {
-				bootErr = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), openErrs[i])
-			}
-		}
-		if bootErr == nil {
-			if err := checkUnbootstrappedMachines(shardIDs, machines, hasMeta, hasGlobal, filepath.Join(o.Dir, ShardsDir)); err != nil {
-				bootErr = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
-			}
-		}
-		if bootErr == nil {
-			if err := makeShardDirs(o.FS, o.Dir, shardIDs); err != nil {
-				bootErr = err
-			}
-		}
-		if bootErr != nil {
-			for i, m := range machines {
-				if m != nil {
-					if cerr := m.Close(); cerr != nil {
-						bootErr = errors.Join(bootErr, fmt.Errorf("close shard %q state machine: %w", shardIDs[i], cerr))
-					}
-				}
-			}
-			return nil, closePreShard(bootErr)
-		}
-		background.ForkJoin(len(missingIdx), func(j int) { openMachine(missingIdx[j]) })
-	} else {
-		background.ForkJoin(len(shardIDs), openMachine)
-	}
+	background.ForkJoin(len(shardIDs), openMachine)
 
-	logs := make([]journal.Log, 0, len(shardIDs))
-	for _, id := range shardIDs {
-		if cl == nil {
-			logs = append(logs, o.Journals[id])
-			continue
+	logs, err := openShardLogs(shardIDs, o.Journals, shardLog, machines)
+	if err != nil {
+		if !o.InMemory {
+			err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
 		}
-		sl, err := shardLog(id)
-		if err != nil {
-			for _, opened := range logs {
-				err = errors.Join(err, opened.Close())
-			}
-			for i, m := range machines {
-				if m != nil {
-					err = errors.Join(err, fmt.Errorf("close shard %q state machine: %w", shardIDs[i], m.Close()))
-				}
-			}
-			if !o.InMemory {
-				err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
-			}
-			return nil, closePreShard(err)
-		}
-		logs = append(logs, sl)
+		return nil, closePreShard(err)
 	}
 
 	var firstErr error
@@ -764,6 +710,34 @@ func (n *Node) initDiskMonitor() error {
 		}
 	}
 	return nil
+}
+
+func openShardLogs(shardIDs []ids.ShardID, journals map[ids.ShardID]journal.Log, shardLog func(ids.ShardID) (journal.Log, error), machines []*statemachine.Machine) ([]journal.Log, error) {
+	logs := make([]journal.Log, 0, len(shardIDs))
+	for _, id := range shardIDs {
+		if shardLog == nil {
+			logs = append(logs, journals[id])
+			continue
+		}
+		sl, err := shardLog(id)
+		if err != nil {
+			for _, opened := range logs {
+				if cerr := opened.Close(); cerr != nil {
+					err = errors.Join(err, cerr)
+				}
+			}
+			for i, m := range machines {
+				if m != nil {
+					if cerr := m.Close(); cerr != nil {
+						err = errors.Join(err, fmt.Errorf("close shard %q state machine: %w", shardIDs[i], cerr))
+					}
+				}
+			}
+			return nil, err
+		}
+		logs = append(logs, sl)
+	}
+	return logs, nil
 }
 
 // checkWALEnd reports a state of the shard id that holds an entry after the

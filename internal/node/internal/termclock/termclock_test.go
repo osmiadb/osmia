@@ -96,6 +96,12 @@ func TestOpenValidationAndDecodeBounds(t *testing.T) {
 	}
 }
 
+func floorOf(c *Clock) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.watermarkFloor
+}
+
 func TestClockPersistenceFloorAndRaise(t *testing.T) {
 	fsys := vfs.NewMem()
 	if err := fsys.Mkdir("data"); err != nil {
@@ -106,8 +112,8 @@ func TestClockPersistenceFloorAndRaise(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !c1.Floor().IsZero() {
-		t.Fatalf("initial Floor = %v, want zero", c1.Floor())
+	if !floorOf(c1).IsZero() {
+		t.Fatalf("initial floor = %v, want zero", floorOf(c1))
 	}
 	// Zero and backward updates are no-ops.
 	if err := c1.AdvanceWatermarkFloor(time.Time{}); err != nil {
@@ -120,8 +126,8 @@ func TestClockPersistenceFloorAndRaise(t *testing.T) {
 	if err := c1.AdvanceWatermarkFloor(tHi.Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if got := c1.Floor(); !got.Equal(tHi) {
-		t.Fatalf("Floor = %v, want %v", got, tHi)
+	if got := floorOf(c1); !got.Equal(tHi) {
+		t.Fatalf("floor = %v, want %v", got, tHi)
 	}
 	// Clock initialized before RaiseToFloor stays strictly past watermarkFloor.
 	if got := c1.Clock().Now(); !got.After(tHi) {
@@ -162,8 +168,8 @@ func TestClockPersistenceFloorAndRaise(t *testing.T) {
 	if err := cErr.AdvanceWatermarkFloor(tooHigh); !errors.Is(err, diskerr.ErrWriteFailed) {
 		t.Fatalf("AdvanceWatermarkFloor on ENOSPC = %v, want ErrWriteFailed", err)
 	}
-	if got := cErr.Floor(); !got.Equal(tHi) {
-		t.Fatalf("Floor after failed write = %v, want unchanged %v", got, tHi)
+	if got := floorOf(cErr); !got.Equal(tHi) {
+		t.Fatalf("floor after failed write = %v, want unchanged %v", got, tHi)
 	}
 	if got := lcErr.Now(); !got.Before(tooHigh) {
 		t.Fatalf("LeaderClock after failed write = %v, want < %v", got, tooHigh)

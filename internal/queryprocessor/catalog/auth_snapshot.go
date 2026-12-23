@@ -624,7 +624,8 @@ func (s AuthSnapshot) HasAnyJobControlPrivilege(roles []authz.RoleName) bool {
 }
 
 // HasActiveUnscopedAdmin reports whether s contains at least one unexpired
-// static token whose effective role closure includes admin at now.
+// static token or unscoped TOKEN ISSUER whose effective role closure includes
+// admin at now.
 func (s AuthSnapshot) HasActiveUnscopedAdmin(now time.Time) bool {
 	for _, entry := range s.tokensByID {
 		if exp, ok := entry.ExpiresAt.Get(); ok && !now.Before(exp) {
@@ -634,19 +635,27 @@ func (s AuthSnapshot) HasActiveUnscopedAdmin(now time.Time) bool {
 			return true
 		}
 	}
+	for _, entry := range s.issuers {
+		if entry.TenantBinding.IsSome() {
+			continue
+		}
+		if slices.Contains(s.ExpandRoles(entry.Roles), authz.RoleAdmin()) {
+			return true
+		}
+	}
 	return false
 }
 
-// CountUnboundAdminTokens returns the number of unexpired static tokens whose
-// effective role closure includes admin.
-func CountUnboundAdminTokens(scan Scan, now time.Time) (int, error) {
+// CountUnboundAdminCredentials returns the number of unexpired static tokens
+// plus unscoped TOKEN ISSUERs whose effective role closure includes admin.
+func CountUnboundAdminCredentials(scan Scan, now time.Time) (int, error) {
 	roles, err := LoadRoles(scan)
 	if err != nil {
 		return 0, err
 	}
 	count := 0
 	span := TokenSpan()
-	err = scan(span.Start, span.End, func(key, value []byte) error {
+	if err := scan(span.Start, span.End, func(key, value []byte) error {
 		if _, err := DecodeTokenKey(key); err != nil {
 			return err
 		}
@@ -661,8 +670,29 @@ func CountUnboundAdminTokens(scan Scan, now time.Time) (int, error) {
 			count++
 		}
 		return nil
-	})
-	return count, err
+	}); err != nil {
+		return 0, err
+	}
+	ispan := IssuerSpan()
+	if err := scan(ispan.Start, ispan.End, func(key, value []byte) error {
+		if _, err := DecodeIssuerKey(key); err != nil {
+			return err
+		}
+		rec, err := DecodeTokenIssuerRecord(value)
+		if err != nil {
+			return err
+		}
+		if rec.Tenant.IsSome() {
+			return nil
+		}
+		if slices.Contains(ExpandRoleClosure(roles, rec.Roles), authz.RoleAdmin()) {
+			count++
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 
 var _ authz.Snapshot = AuthSnapshot{}

@@ -199,7 +199,7 @@ func TestTokenIssuerRecordRoundTripAndValidation(t *testing.T) {
 	}
 }
 
-func TestLoadAuthSnapshotLoadsIssuersWithoutTenantGrantsAndGuardsStaticAdminOnly(t *testing.T) {
+func TestLoadAuthSnapshotLoadsIssuersWithoutTenantGrantsAndCountsUnscopedAdminIssuers(t *testing.T) {
 	kv := map[string][]byte{}
 	put := func(k, v []byte) { kv[string(k)] = v }
 	mustEnc := func(b []byte, err error) []byte {
@@ -217,8 +217,9 @@ func TestLoadAuthSnapshotLoadsIssuersWithoutTenantGrantsAndGuardsStaticAdminOnly
 	put(NameKey(nsID, "workspace_id"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindType, ID: ttID})))
 	put(DescriptorKey(ttID), mustEnc(EncodeDescriptor(&NominalType{ID: ttID, Base: types.Of(types.String), IsTenant: true})))
 
-	// Role inheriting admin so we prove unscoped admin issuer does NOT count as
-	// an active unbound admin credential in HasActiveUnscopedAdmin/CountUnboundAdminTokens.
+	// Role inheriting admin proves an unscoped admin-inheriting TOKEN ISSUER
+	// counts as an active unbound admin credential in HasActiveUnscopedAdmin
+	// and CountUnboundAdminCredentials.
 	adminChild := mustRole(t, "admin_child")
 	put(RoleKey(adminChild), mustEnc(EncodeRoleRecord(RoleRecord{Name: adminChild, MemberOf: []authz.RoleName{authz.RoleAdmin()}})))
 
@@ -291,14 +292,28 @@ func TestLoadAuthSnapshotLoadsIssuersWithoutTenantGrantsAndGuardsStaticAdminOnly
 		t.Fatalf("snapshot mutated through Issuers(): %+v", again.Roles)
 	}
 
-	// Only static admin tokens count until JWT authentication is live.
+	// Unscoped admin-inheriting issuer counts as an active unbound admin credential.
 	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
-	if snap.HasActiveUnscopedAdmin(now) {
-		t.Error("HasActiveUnscopedAdmin returned true with only an unscoped admin TOKEN ISSUER")
+	if !snap.HasActiveUnscopedAdmin(now) {
+		t.Error("HasActiveUnscopedAdmin returned false with an unscoped admin-inheriting TOKEN ISSUER")
 	}
-	count, err := CountUnboundAdminTokens(scan, now)
-	if err != nil || count != 0 {
-		t.Errorf("CountUnboundAdminTokens = (%d, %v), want (0, nil)", count, err)
+	count, err := CountUnboundAdminCredentials(scan, now)
+	if err != nil || count != 1 {
+		t.Errorf("CountUnboundAdminCredentials = (%d, %v), want (1, nil)", count, err)
+	}
+
+	// A tenant-scoped admin issuer alone must NOT count.
+	delete(kv, string(IssuerKey(30)))
+	scopedSnap, err := LoadAuthSnapshot(scan)
+	if err != nil {
+		t.Fatalf("LoadAuthSnapshot(scoped only): %v", err)
+	}
+	if scopedSnap.HasActiveUnscopedAdmin(now) {
+		t.Error("HasActiveUnscopedAdmin returned true with only a tenant-scoped admin TOKEN ISSUER")
+	}
+	scopedCount, err := CountUnboundAdminCredentials(scan, now)
+	if err != nil || scopedCount != 0 {
+		t.Errorf("CountUnboundAdminCredentials(scoped only) = (%d, %v), want (0, nil)", scopedCount, err)
 	}
 
 	// Missing tenant type causes LoadAuthSnapshot to fail.

@@ -82,14 +82,16 @@ type eviction struct {
 // Registry tracks active authenticated streams and evicts them when their
 // credentials are revoked, rotated, lose required privileges, or expire.
 type Registry struct {
-	mu         sync.Mutex
-	clk        clock.Clock
-	latestSnap authz.Snapshot
-	latestVer  ids.CatalogVersion
-	nextID     streamID
-	entries    map[streamID]*entry
-	expiries   heapx.Heap[*entry]
-	task       *background.Task
+	mu                 sync.Mutex
+	clk                clock.Clock
+	latestSnap         authz.Snapshot
+	latestVer          ids.CatalogVersion
+	nextID             streamID
+	entries            map[streamID]*entry
+	expiries           heapx.Heap[*entry]
+	task               *background.Task
+	beforeRegisterLock func()
+	beforeApplyLock    func(ver ids.CatalogVersion)
 }
 
 // New returns an empty Registry using clk for its expiry task.
@@ -166,6 +168,9 @@ func (r *Registry) RegisterStream(kind StreamKind, p authz.Principal, now time.T
 	if kind != StreamTransaction && kind != StreamConsume {
 		return nil, dberr.Internal(errors.New("registered stream has an unknown stream kind"))
 	}
+	if r.beforeRegisterLock != nil {
+		r.beforeRegisterLock()
+	}
 	r.mu.Lock()
 	snap := r.latestSnap
 	if snap == nil {
@@ -222,6 +227,9 @@ func (r *Registry) RegisterStream(kind StreamKind, p authz.Principal, now time.T
 // OnCatalogApplied updates latestSnap and evicts any registered stream whose
 // credential is no longer valid or fails its recheck callback at now.
 func (r *Registry) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, now time.Time) {
+	if r.beforeApplyLock != nil {
+		r.beforeApplyLock(ver)
+	}
 	var toEvict []eviction
 	r.mu.Lock()
 	if ver < r.latestVer {

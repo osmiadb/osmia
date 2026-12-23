@@ -22,6 +22,7 @@ var nodeComponents = map[string]Component{
 			"queryprocessor",
 			"queryprocessor/access/codec",
 			"queryprocessor/access/colproj",
+			"queryprocessor/auth",
 			"queryprocessor/authz",
 			"queryprocessor/catalog",
 			"queryprocessor/sql/sysview",

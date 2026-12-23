@@ -933,7 +933,7 @@ func TestFinishAdminTokenRotationWrapsPostCommitErrors(t *testing.T) {
 			}
 			digest := authz.NewTokenDigest(sha256.Sum256([]byte(raw)))
 			pause.armed.Store(true)
-			lsn, err := n.commitAdminToken(t.Context(), digest, clk.Now(), adminForceRotate)
+			lsn, err := n.commitAdminToken(t.Context(), digest, clk.Now(), adminForceRotate, nil)
 			if err != nil {
 				_ = closeAll(false)
 				t.Fatalf("commitAdminToken: %v", err)

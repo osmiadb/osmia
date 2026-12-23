@@ -36,18 +36,26 @@ import (
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/jose"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
 	"github.com/osmiadb/osmia/internal/server/internal/session"
+	"github.com/osmiadb/osmia/internal/testkit/jwkstest"
 	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
+type tokenUse struct {
+	id ids.ObjectID
+	at time.Time
+}
+
 type stubAuthBackend struct {
 	snap authz.Snapshot
-	uses []ids.ObjectID
+	keys auth.IssuerKeySource
+	uses []tokenUse
 }
 
 func (b *stubAuthBackend) AuthSnapshot() (authz.Snapshot, bool) {
@@ -56,13 +64,17 @@ func (b *stubAuthBackend) AuthSnapshot() (authz.Snapshot, bool) {
 	}
 	return b.snap, true
 }
-func (b *stubAuthBackend) RecordTokenUse(id ids.ObjectID, _ time.Time) {
-	b.uses = append(b.uses, id)
+func (b *stubAuthBackend) IssuerKeys() auth.IssuerKeySource {
+	return b.keys
+}
+func (b *stubAuthBackend) RecordTokenUse(id ids.ObjectID, at time.Time) {
+	b.uses = append(b.uses, tokenUse{id: id, at: at})
 }
 
 type stubAuthSnap struct {
 	enabled bool
 	tokens  map[ids.ObjectID]authz.TokenEntry
+	issuers []authz.IssuerEntry
 	parents map[authz.RoleName][]authz.RoleName
 }
 
@@ -79,11 +91,24 @@ func (s stubAuthSnap) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
 	te, ok := s.tokens[id]
 	return te, ok
 }
-func (stubAuthSnap) IssuerByID(ids.ObjectID) (authz.IssuerEntry, bool) {
+func (s stubAuthSnap) IssuerByID(id ids.ObjectID) (authz.IssuerEntry, bool) {
+	for _, e := range s.issuers {
+		if e.ID == id {
+			return e, true
+		}
+	}
 	return authz.IssuerEntry{}, false
 }
-func (stubAuthSnap) IssuersByClaim(string) []authz.IssuerEntry { return nil }
-func (stubAuthSnap) Issuers() []authz.IssuerEntry              { return nil }
+func (s stubAuthSnap) IssuersByClaim(iss string) []authz.IssuerEntry {
+	var out []authz.IssuerEntry
+	for _, e := range s.issuers {
+		if e.Issuer.String() == iss {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+func (s stubAuthSnap) Issuers() []authz.IssuerEntry { return slices.Clone(s.issuers) }
 func (s stubAuthSnap) ExpandRoles(direct []authz.RoleName) []authz.RoleName {
 	seen := map[authz.RoleName]bool{}
 	var out []authz.RoleName
@@ -142,7 +167,7 @@ func scrapeAuthMetric(t *testing.T, reg *metrics.Registry, cause authfailures.It
 	return "0"
 }
 
-func newAuthTestServer(t *testing.T, authEnabled bool, now time.Time) (*Server, *metrics.Registry, *lifecycle.PhaseGate, *bytes.Buffer) {
+func newAuthTestServer(t *testing.T, authEnabled bool, now time.Time) (*Server, *metrics.Registry, *lifecycle.PhaseGate, *bytes.Buffer, *clock.Virtual) {
 	t.Helper()
 	var logBuf bytes.Buffer
 	h, _, _ := testHalter()
@@ -164,7 +189,7 @@ func newAuthTestServer(t *testing.T, authEnabled bool, now time.Time) (*Server, 
 	}
 	srv := New(d, reg)
 	srv.Serving(t.Context(), "127.0.0.1:0")
-	return srv, reg, srv.gate, &logBuf
+	return srv, reg, srv.gate, &logBuf, clk
 }
 
 func callRPC(t *testing.T, handler http.Handler, proc, authHdr string) *connect.Error {
@@ -217,290 +242,362 @@ func TestParseBearerHeader(t *testing.T) {
 }
 
 func TestMetricsGateOwnerDecision4(t *testing.T) {
-	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
-	adminTok, adminEnt := makeTestToken(t, 1, "admin", authz.RoleAdmin(), opt.None[time.Time]())
-	monTok, monEnt := makeTestToken(t, 2, "mon", authz.RoleMonitor(), opt.None[time.Time]())
-	readTok, readEnt := makeTestToken(t, 3, "reader", authz.RoleReadAll(), opt.None[time.Time]())
-	expTok, expEnt := makeTestToken(t, 4, "expired", authz.RoleMonitor(), opt.Some(now))
-	unknownTok, _ := makeTestToken(t, 5, "unknown", authz.RoleMonitor(), opt.None[time.Time]())
-	jwtTok := "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+		adminTok, adminEnt := makeTestToken(t, 1, "admin", authz.RoleAdmin(), opt.None[time.Time]())
+		monTok, monEnt := makeTestToken(t, 2, "mon", authz.RoleMonitor(), opt.None[time.Time]())
+		readTok, readEnt := makeTestToken(t, 3, "reader", authz.RoleReadAll(), opt.None[time.Time]())
+		expTok, expEnt := makeTestToken(t, 4, "expired", authz.RoleMonitor(), opt.Some(now))
+		unknownTok, _ := makeTestToken(t, 5, "unknown", authz.RoleMonitor(), opt.None[time.Time]())
+		jwtTok := "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"
 
-	// Disabled auth always returns 200 even before Attach.
-	{
-		srv, _, _, _ := newAuthTestServer(t, false, now)
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("auth disabled /metrics = %d, want 200", rec.Code)
+		// Disabled auth always returns 200 even before Attach.
+		{
+			srv, _, _, _, _ := newAuthTestServer(t, false, now)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("auth disabled /metrics = %d, want 200", rec.Code)
+			}
 		}
-	}
 
-	srv, reg, gate, _ := newAuthTestServer(t, true, now)
-	getMetrics := func(authHdr string) *httptest.ResponseRecorder {
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
-		if authHdr != "" {
-			req.Header.Set("Authorization", authHdr)
+		srv, reg, gate, _, clk := newAuthTestServer(t, true, now)
+		getMetrics := func(authHdr string) *httptest.ResponseRecorder {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
+			if authHdr != "" {
+				req.Header.Set("Authorization", authHdr)
+			}
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			return rec
 		}
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
-		return rec
-	}
 
-	// /healthz and /readyz stay unauthenticated.
-	for _, p := range []string{"/healthz", "/readyz"} {
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, p, nil))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("GET %s with auth enabled = %d, want 200", p, rec.Code)
+		// /healthz and /readyz stay unauthenticated.
+		for _, p := range []string{"/healthz", "/readyz"} {
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, p, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s with auth enabled = %d, want 200", p, rec.Code)
+			}
 		}
-	}
 
-	// Before Attach: stage 1-2 -> 401 with WWW-Authenticate: Bearer (counted).
-	if rec := getMetrics(""); rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "Bearer" {
-		t.Fatalf("pre-attach missing = (%d, %q), want 401 Bearer", rec.Code, rec.Header().Get("WWW-Authenticate"))
-	}
-	if rec := getMetrics("Basic abc"); rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "Bearer" {
-		t.Fatalf("pre-attach malformed = (%d, %q), want 401 Bearer", rec.Code, rec.Header().Get("WWW-Authenticate"))
-	}
-	if got := scrapeAuthMetric(t, reg, authfailures.TokenMissing); got != "1" {
-		t.Fatalf("token_missing = %s, want 1", got)
-	}
-	if got := scrapeAuthMetric(t, reg, authfailures.TokenMalformed); got != "1" {
-		t.Fatalf("token_malformed = %s, want 1", got)
-	}
+		// Before Attach: stage 1-2 -> 401 with WWW-Authenticate: Bearer (counted).
+		if rec := getMetrics(""); rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "Bearer" {
+			t.Fatalf("pre-attach missing = (%d, %q), want 401 Bearer", rec.Code, rec.Header().Get("WWW-Authenticate"))
+		}
+		if rec := getMetrics("Basic abc"); rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "Bearer" {
+			t.Fatalf("pre-attach malformed = (%d, %q), want 401 Bearer", rec.Code, rec.Header().Get("WWW-Authenticate"))
+		}
+		if got := scrapeAuthMetric(t, reg, authfailures.TokenMissing); got != "1" {
+			t.Fatalf("token_missing = %s, want 1", got)
+		}
+		if got := scrapeAuthMetric(t, reg, authfailures.TokenMalformed); got != "1" {
+			t.Fatalf("token_malformed = %s, want 1", got)
+		}
 
-	// Before Attach: valid static token and 3-part JWT -> 503 with ZERO token_unknown / issuer_unknown count!
-	if rec := getMetrics("Bearer " + adminTok); rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("pre-attach valid static token = %d, want 503", rec.Code)
-	}
-	if rec := getMetrics("Bearer " + jwtTok); rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("pre-attach 3-part JWT = %d, want 503", rec.Code)
-	}
-	if got := scrapeAuthMetric(t, reg, authfailures.TokenUnknown); got != "0" {
-		t.Fatalf("pre-attach token_unknown = %s, want 0", got)
-	}
-	if got := scrapeAuthMetric(t, reg, authfailures.IssuerUnknown); got != "0" {
-		t.Fatalf("pre-attach issuer_unknown = %s, want 0", got)
-	}
+		// Before Attach: valid static token and 3-part JWT -> 503 with ZERO token_unknown / issuer_unknown count!
+		if rec := getMetrics("Bearer " + adminTok); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("pre-attach valid static token = %d, want 503", rec.Code)
+		}
+		if rec := getMetrics("Bearer " + jwtTok); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("pre-attach 3-part JWT = %d, want 503", rec.Code)
+		}
+		if got := scrapeAuthMetric(t, reg, authfailures.TokenUnknown); got != "0" {
+			t.Fatalf("pre-attach token_unknown = %s, want 0", got)
+		}
+		if got := scrapeAuthMetric(t, reg, authfailures.IssuerUnknown); got != "0" {
+			t.Fatalf("pre-attach issuer_unknown = %s, want 0", got)
+		}
 
-	// Attach backend.
-	backend := &stubAuthBackend{snap: stubAuthSnap{
-		enabled: true,
-		tokens: map[ids.ObjectID]authz.TokenEntry{
-			1: adminEnt,
-			2: monEnt,
-			3: readEnt,
-			4: expEnt,
-		},
-	}}
-	gate.Attach(nil, nil, nil, backend)
+		// Attach backend.
+		backend := &stubAuthBackend{snap: stubAuthSnap{
+			enabled: true,
+			tokens: map[ids.ObjectID]authz.TokenEntry{
+				1: adminEnt,
+				2: monEnt,
+				3: readEnt,
+				4: expEnt,
+			},
+		}}
+		gate.Attach(nil, nil, nil, backend)
 
-	if rec := getMetrics("Bearer " + unknownTok); rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "Bearer" {
-		t.Fatalf("attached unknown = (%d, %q), want 401 Bearer", rec.Code, rec.Header().Get("WWW-Authenticate"))
+		if rec := getMetrics("Bearer " + unknownTok); rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "Bearer" {
+			t.Fatalf("attached unknown = (%d, %q), want 401 Bearer", rec.Code, rec.Header().Get("WWW-Authenticate"))
+		}
+		if rec := getMetrics("Bearer " + expTok); rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "Bearer" {
+			t.Fatalf("attached expired = (%d, %q), want 401 Bearer", rec.Code, rec.Header().Get("WWW-Authenticate"))
+		}
+		if rec := getMetrics("Bearer " + jwtTok); rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "Bearer" {
+			t.Fatalf("attached JWT = (%d, %q), want 401 Bearer", rec.Code, rec.Header().Get("WWW-Authenticate"))
+		}
+		if rec := getMetrics("Bearer " + readTok); rec.Code != http.StatusForbidden {
+			t.Fatalf("read_all /metrics = %d, want 403", rec.Code)
+		}
+		if len(backend.uses) != 0 {
+			t.Fatalf("unauthorized /metrics recorded token use: %v", backend.uses)
+		}
+		wantNow := clk.Now()
+		if rec := getMetrics("Bearer " + monTok); rec.Code != http.StatusOK {
+			t.Fatalf("monitor /metrics = %d, want 200", rec.Code)
+		}
+		if _, err := clk.Advance(5 * time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		wantLater := clk.Now()
+		if rec := getMetrics("Bearer " + adminTok); rec.Code != http.StatusOK {
+			t.Fatalf("admin /metrics = %d, want 200", rec.Code)
+		}
+		wantUses := []tokenUse{{id: 2, at: wantNow}, {id: 1, at: wantLater}}
+		if len(backend.uses) != len(wantUses) {
+			t.Fatalf("RecordTokenUse calls = %v, want %v", backend.uses, wantUses)
+		}
+		for i, want := range wantUses {
+			if got := backend.uses[i]; got.id != want.id || !got.at.Equal(want.at) {
+				t.Fatalf("RecordTokenUse[%d] = %+v, want %+v", i, got, want)
+			}
+		}
+		if got := scrapeAuthMetric(t, reg, authfailures.TokenUnknown); got != "1" {
+			t.Fatalf("token_unknown = %s, want 1", got)
+		}
+		if got := scrapeAuthMetric(t, reg, authfailures.TokenExpired); got != "1" {
+			t.Fatalf("token_expired = %s, want 1", got)
+		}
+		if got := scrapeAuthMetric(t, reg, authfailures.IssuerUnknown); got != "1" {
+			t.Fatalf("issuer_unknown = %s, want 1", got)
+		}
+	})
+}
+
+func testIssuerEntry(t *testing.T, id ids.ObjectID, name string) authz.IssuerEntry {
+	t.Helper()
+	n, err := authz.ParseIssuerName(name)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if rec := getMetrics("Bearer " + expTok); rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "Bearer" {
-		t.Fatalf("attached expired = (%d, %q), want 401 Bearer", rec.Code, rec.Header().Get("WWW-Authenticate"))
+	c, err := authz.ParseIssuerClaim("https://idp.example")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if rec := getMetrics("Bearer " + jwtTok); rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "Bearer" {
-		t.Fatalf("attached JWT = (%d, %q), want 401 Bearer", rec.Code, rec.Header().Get("WWW-Authenticate"))
+	u, err := authz.ParseJWKSURL("https://idp.example/jwks")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if rec := getMetrics("Bearer " + readTok); rec.Code != http.StatusForbidden {
-		t.Fatalf("read_all /metrics = %d, want 403", rec.Code)
+	a, err := authz.ParseAudience("osmia")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(backend.uses) != 0 {
-		t.Fatalf("unauthorized /metrics recorded token use: %v", backend.uses)
-	}
-	if rec := getMetrics("Bearer " + monTok); rec.Code != http.StatusOK {
-		t.Fatalf("monitor /metrics = %d, want 200", rec.Code)
-	}
-	if rec := getMetrics("Bearer " + adminTok); rec.Code != http.StatusOK {
-		t.Fatalf("admin /metrics = %d, want 200", rec.Code)
-	}
-	if !slices.Equal(backend.uses, []ids.ObjectID{2, 1}) {
-		t.Fatalf("RecordTokenUse calls = %v, want [2 1]", backend.uses)
-	}
-	if got := scrapeAuthMetric(t, reg, authfailures.TokenUnknown); got != "1" {
-		t.Fatalf("token_unknown = %s, want 1", got)
-	}
-	if got := scrapeAuthMetric(t, reg, authfailures.TokenExpired); got != "1" {
-		t.Fatalf("token_expired = %s, want 1", got)
-	}
-	if got := scrapeAuthMetric(t, reg, authfailures.IssuerUnknown); got != "1" {
-		t.Fatalf("issuer_unknown = %s, want 1", got)
+	return authz.IssuerEntry{
+		ID:         id,
+		Name:       n,
+		Issuer:     c,
+		JWKSURL:    u,
+		Audience:   a,
+		Roles:      []authz.RoleName{authz.RoleAdmin()},
+		Generation: 1,
 	}
 }
 
 func TestAuthInterceptorFailClosedAndSecretFree(t *testing.T) {
-	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
-	customAdmin, err := authz.ParseRoleName("ops_admin")
-	if err != nil {
-		t.Fatal(err)
-	}
-	adminTok, adminEnt := makeTestToken(t, 1, "admin", authz.RoleAdmin(), opt.None[time.Time]())
-	inhTok, inhEnt := makeTestToken(t, 2, "inh", customAdmin, opt.None[time.Time]())
-	readTok, readEnt := makeTestToken(t, 3, "reader", authz.RoleReadAll(), opt.None[time.Time]())
-	monTok, monEnt := makeTestToken(t, 4, "mon", authz.RoleMonitor(), opt.None[time.Time]())
-
-	srv, reg, gate, logBuf := newAuthTestServer(t, true, now)
-
-	// Before Attach: valid token gets LEADER_UNAVAILABLE without counting token_unknown.
-	if cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+adminTok); cerr == nil || cerr.Code() != connect.CodeUnavailable {
-		t.Fatalf("pre-attach GetServerInfo = %v, want Unavailable", cerr)
-	}
-	if got := scrapeAuthMetric(t, reg, authfailures.TokenUnknown); got != "0" {
-		t.Fatalf("pre-attach RPC token_unknown = %s, want 0", got)
-	}
-
-	backend := &stubAuthBackend{snap: stubAuthSnap{
-		enabled: true,
-		tokens: map[ids.ObjectID]authz.TokenEntry{
-			1: adminEnt,
-			2: inhEnt,
-			3: readEnt,
-			4: monEnt,
-		},
-		parents: map[authz.RoleName][]authz.RoleName{
-			customAdmin: {authz.RoleAdmin()},
-		},
-	}}
-	gate.Attach(nil, nil, nil, backend)
-
-	// Unknown token fails UNAUTHENTICATED without leaking credential bytes.
-	badTok, _ := makeTestToken(t, 9, "bad", authz.RoleAdmin(), opt.None[time.Time]())
-	if cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+badTok); cerr == nil || cerr.Code() != connect.CodeUnauthenticated {
-		t.Fatalf("unknown token = %v, want Unauthenticated", cerr)
-	} else if strings.Contains(cerr.Error(), badTok) || strings.Contains(cerr.Error(), "token_unknown") {
-		t.Fatalf("auth error leaked secret or cause: %v", cerr)
-	}
-
-	// Non-admin tokens: GetServerInfo OK; TestService PERMISSION_DENIED.
-	for _, tok := range []string{readTok, monTok} {
-		if cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+tok); cerr != nil {
-			t.Fatalf("non-admin GetServerInfo = %v, want nil", cerr)
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+		customAdmin, err := authz.ParseRoleName("ops_admin")
+		if err != nil {
+			t.Fatal(err)
 		}
-		if cerr := callRPC(t, srv.Handler(), osmiav1connect.TestServiceGetClockProcedure, "Bearer "+tok); cerr == nil || cerr.Code() != connect.CodePermissionDenied {
-			t.Fatalf("non-admin TestService = %v, want PermissionDenied", cerr)
+		adminTok, adminEnt := makeTestToken(t, 1, "admin", authz.RoleAdmin(), opt.None[time.Time]())
+		inhTok, inhEnt := makeTestToken(t, 2, "inh", customAdmin, opt.None[time.Time]())
+		readTok, readEnt := makeTestToken(t, 3, "reader", authz.RoleReadAll(), opt.None[time.Time]())
+		monTok, monEnt := makeTestToken(t, 4, "mon", authz.RoleMonitor(), opt.None[time.Time]())
+
+		srv, reg, gate, logBuf, clk := newAuthTestServer(t, true, now)
+
+		// Before Attach: valid token gets LEADER_UNAVAILABLE without counting token_unknown.
+		if cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+adminTok); cerr == nil || cerr.Code() != connect.CodeUnavailable {
+			t.Fatalf("pre-attach GetServerInfo = %v, want Unavailable", cerr)
 		}
-		// Lifted unary RPCs pass the interceptor and reach their handler gates.
-		for _, tc := range []struct {
-			proc       string
-			wantCode   connect.Code
-			wantReason string
-		}{
-			{osmiav1connect.DatabaseServiceExecuteTxProcedure, connect.CodeInvalidArgument, "INVALID_REQUEST"},
-			{osmiav1connect.DatabaseServiceExecuteCatalogTxProcedure, connect.CodeInvalidArgument, "INVALID_REQUEST"},
-			{osmiav1connect.DatabaseServiceControlProcedure, connect.CodeUnavailable, "LEADER_UNAVAILABLE"},
-			{osmiav1connect.DatabaseServiceExtendProcedure, connect.CodeInvalidArgument, "INVALID_VALUE"},
-			{osmiav1connect.DatabaseServiceStartJobProcedure, connect.CodeUnavailable, "LEADER_UNAVAILABLE"},
-			{osmiav1connect.DatabaseServiceControlJobProcedure, connect.CodeUnavailable, "LEADER_UNAVAILABLE"},
-		} {
-			cerr := callRPC(t, srv.Handler(), tc.proc, "Bearer "+tok)
-			if cerr == nil || cerr.Code() != tc.wantCode || !strings.Contains(cerr.Error(), tc.wantReason) {
-				t.Fatalf("non-admin %s = %v, want code %v with %s", tc.proc, cerr, tc.wantCode, tc.wantReason)
-			}
+		if got := scrapeAuthMetric(t, reg, authfailures.TokenUnknown); got != "0" {
+			t.Fatalf("pre-attach RPC token_unknown = %s, want 0", got)
 		}
-		// Streaming lifted RPCs (Query, Transaction, and Clone) also pass the interceptor and reach their handlers.
-		synctest.Test(t, func(t *testing.T) {
-			ln := pipelistener.New()
-			httpSrv := &http.Server{Handler: srv.Handler()}
-			var h2 http.Protocols
-			h2.SetUnencryptedHTTP2(true)
-			httpSrv.Protocols = &h2
-			serveDone := make(chan struct{})
-			go func() {
-				defer close(serveDone)
-				_ = httpSrv.Serve(ln)
-			}()
-			tr := &http.Transport{
-				Protocols: &h2,
-				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					return ln.Dial(ctx)
-				},
+
+		backend := &stubAuthBackend{snap: stubAuthSnap{
+			enabled: true,
+			tokens: map[ids.ObjectID]authz.TokenEntry{
+				1: adminEnt,
+				2: inhEnt,
+				3: readEnt,
+				4: monEnt,
+			},
+			issuers: []authz.IssuerEntry{testIssuerEntry(t, 1, "idp")},
+			parents: map[authz.RoleName][]authz.RoleName{
+				customAdmin: {authz.RoleAdmin()},
+			},
+		}}
+		gate.Attach(nil, nil, nil, backend)
+
+		// Unknown token fails UNAUTHENTICATED without leaking credential bytes.
+		badTok, _ := makeTestToken(t, 9, "bad", authz.RoleAdmin(), opt.None[time.Time]())
+		if cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+badTok); cerr == nil || cerr.Code() != connect.CodeUnauthenticated {
+			t.Fatalf("unknown token = %v, want Unauthenticated", cerr)
+		} else if strings.Contains(cerr.Error(), badTok) || strings.Contains(cerr.Error(), "token_unknown") {
+			t.Fatalf("auth error leaked secret or cause: %v", cerr)
+		}
+		if len(backend.uses) != 0 {
+			t.Fatalf("unknown token RPC called RecordTokenUse: %v", backend.uses)
+		}
+		wantNow := clk.Now()
+
+		// Non-admin tokens: GetServerInfo OK; TestService PERMISSION_DENIED.
+		for _, tok := range []string{readTok, monTok} {
+			if cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+tok); cerr != nil {
+				t.Fatalf("non-admin GetServerInfo = %v, want nil", cerr)
 			}
-			cl := osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(
-				&http.Client{Transport: bearerRoundTripper{base: tr, token: tok}},
-				"http://pipe",
-				connecthttp.WithGRPC(),
-			)))
-			qst, err := cl.Query(t.Context(), &osmiav1.QueryRequest{})
-			if err == nil {
-				_, err = qst.Receive()
-				_ = qst.Close()
+			if cerr := callRPC(t, srv.Handler(), osmiav1connect.TestServiceGetClockProcedure, "Bearer "+tok); cerr == nil || cerr.Code() != connect.CodePermissionDenied {
+				t.Fatalf("non-admin TestService = %v, want PermissionDenied", cerr)
 			}
-			if connect.CodeOf(err) != connect.CodeUnavailable {
-				t.Fatalf("non-admin Query = %v, want Unavailable", err)
+			// Lifted unary RPCs pass the interceptor and reach their handler gates.
+			for _, tc := range []struct {
+				proc       string
+				wantCode   connect.Code
+				wantReason string
+			}{
+				{osmiav1connect.DatabaseServiceExecuteTxProcedure, connect.CodeInvalidArgument, "INVALID_REQUEST"},
+				{osmiav1connect.DatabaseServiceExecuteCatalogTxProcedure, connect.CodeInvalidArgument, "INVALID_REQUEST"},
+				{osmiav1connect.DatabaseServiceControlProcedure, connect.CodeUnavailable, "LEADER_UNAVAILABLE"},
+				{osmiav1connect.DatabaseServiceExtendProcedure, connect.CodeInvalidArgument, "INVALID_VALUE"},
+				{osmiav1connect.DatabaseServiceStartJobProcedure, connect.CodeUnavailable, "LEADER_UNAVAILABLE"},
+				{osmiav1connect.DatabaseServiceControlJobProcedure, connect.CodeUnavailable, "LEADER_UNAVAILABLE"},
+			} {
+				cerr := callRPC(t, srv.Handler(), tc.proc, "Bearer "+tok)
+				if cerr == nil || cerr.Code() != tc.wantCode || !strings.Contains(cerr.Error(), tc.wantReason) {
+					t.Fatalf("non-admin %s = %v, want code %v with %s", tc.proc, cerr, tc.wantCode, tc.wantReason)
+				}
 			}
-			st, err := cl.Transaction(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{}}}); err != nil && !errors.Is(err, io.EOF) {
+			// Streaming lifted RPCs (Query, Transaction, and Clone) also pass the interceptor and reach their handlers.
+			{
+				ln := pipelistener.New()
+				httpSrv := &http.Server{Handler: srv.Handler()}
+				var h2 http.Protocols
+				h2.SetUnencryptedHTTP2(true)
+				httpSrv.Protocols = &h2
+				serveDone := make(chan struct{})
+				go func() {
+					defer close(serveDone)
+					_ = httpSrv.Serve(ln)
+				}()
+				tr := &http.Transport{
+					Protocols: &h2,
+					DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+						return ln.Dial(ctx)
+					},
+				}
+				cl := osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(
+					&http.Client{Transport: bearerRoundTripper{base: tr, token: tok}},
+					"http://pipe",
+					connecthttp.WithGRPC(),
+				)))
+				qst, err := cl.Query(t.Context(), &osmiav1.QueryRequest{})
+				if err == nil {
+					_, err = qst.Receive()
+					_ = qst.Close()
+				}
+				if connect.CodeOf(err) != connect.CodeUnavailable {
+					t.Fatalf("non-admin Query = %v, want Unavailable", err)
+				}
+				st, err := cl.Transaction(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{}}}); err != nil && !errors.Is(err, io.EOF) {
+					_ = st.Close()
+					t.Fatal(err)
+				}
+				_, rerr := st.Receive()
 				_ = st.Close()
-				t.Fatal(err)
+				if connect.CodeOf(rerr) != connect.CodeUnavailable {
+					t.Fatalf("non-admin Transaction = %v, want Unavailable", rerr)
+				}
+				cst, err := cl.Clone(t.Context(), &osmiav1.CloneRequest{})
+				if err == nil {
+					_, err = cst.Receive()
+					_ = cst.Close()
+				}
+				tr.CloseIdleConnections()
+				_ = httpSrv.Close()
+				<-serveDone
+				if connect.CodeOf(err) != connect.CodeUnimplemented {
+					t.Fatalf("non-admin Clone = %v, want Unimplemented", err)
+				}
 			}
-			_, rerr := st.Receive()
-			_ = st.Close()
-			if connect.CodeOf(rerr) != connect.CodeUnavailable {
-				t.Fatalf("non-admin Transaction = %v, want Unavailable", rerr)
-			}
-			cst, err := cl.Clone(t.Context(), &osmiav1.CloneRequest{})
-			if err == nil {
-				_, err = cst.Receive()
-				_ = cst.Close()
-			}
-			tr.CloseIdleConnections()
-			_ = httpSrv.Close()
-			<-serveDone
-			if connect.CodeOf(err) != connect.CodeUnimplemented {
-				t.Fatalf("non-admin Clone = %v, want Unimplemented", err)
-			}
-		})
-	}
-
-	// Unscoped admin and inherited admin pass GetServerInfo and pass auth gate into handlers.
-	for _, tok := range []string{adminTok, inhTok} {
-		if cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+tok); cerr != nil {
-			t.Fatalf("admin GetServerInfo = %v, want nil", cerr)
 		}
-	}
-	if strings.Contains(logBuf.String(), adminTok) || strings.Contains(logBuf.String(), badTok) {
-		t.Fatalf("logs leaked bearer token bytes")
-	}
 
-	// Verify AuthorizeMetrics rejects tenant-scoped principals even with admin role.
-	issuer, err := authz.ParseIssuerName("idp")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sub, err := authz.ParseSubject("sub1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	jwtCred, err := authz.NewJWTCredential(1, issuer, 1, sub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tn, err := tenant.Parse(ids.TenantTypeID(1), "t1", "tenant")
-	if err != nil {
-		t.Fatal(err)
-	}
-	scoped, err := authz.NewPrincipal(authz.PrincipalSpec{
-		Credential: opt.Some(jwtCred),
-		Scope:      authz.TenantScope(tn),
-		Roles:      []authz.RoleName{authz.RoleAdmin()},
+		// Unscoped admin and inherited admin pass GetServerInfo and pass auth gate into handlers.
+		if len(backend.uses) == 0 || backend.uses[0].id != 3 {
+			t.Fatalf("non-admin RPC RecordTokenUse = %v, want leading id 3", backend.uses)
+		}
+		for i, got := range backend.uses {
+			if !got.at.Equal(wantNow) {
+				t.Fatalf("non-admin RPC RecordTokenUse[%d] = %+v, want at=%v", i, got, wantNow)
+			}
+		}
+		if _, err := clk.Advance(2 * time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		rpcNow := clk.Now()
+		adminStart := len(backend.uses)
+		for _, tok := range []string{adminTok, inhTok} {
+			if cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+tok); cerr != nil {
+				t.Fatalf("admin GetServerInfo = %v, want nil", cerr)
+			}
+		}
+		wantAdminUses := []tokenUse{{id: 1, at: rpcNow}, {id: 2, at: rpcNow}}
+		gotAdminUses := backend.uses[adminStart:]
+		if len(gotAdminUses) != len(wantAdminUses) {
+			t.Fatalf("admin RPC RecordTokenUse = %v, want %v", gotAdminUses, wantAdminUses)
+		}
+		for i, want := range wantAdminUses {
+			if got := gotAdminUses[i]; got.id != want.id || !got.at.Equal(want.at) {
+				t.Fatalf("admin RPC RecordTokenUse[%d] = %+v, want %+v", i, got, want)
+			}
+		}
+		if strings.Contains(logBuf.String(), adminTok) || strings.Contains(logBuf.String(), badTok) {
+			t.Fatalf("logs leaked bearer token bytes")
+		}
+
+		// Verify AuthorizeMetrics rejects tenant-scoped principals even with admin role.
+		issuer, err := authz.ParseIssuerName("idp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub, err := authz.ParseSubject("sub1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		jwtCred, err := authz.NewJWTCredential(1, issuer, 1, sub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tn, err := tenant.Parse(ids.TenantTypeID(1), "t1", "tenant")
+		if err != nil {
+			t.Fatal(err)
+		}
+		scoped, err := authz.NewPrincipal(authz.PrincipalSpec{
+			Credential: opt.Some(jwtCred),
+			Scope:      authz.TenantScope(tn),
+			Roles:      []authz.RoleName{authz.RoleAdmin()},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lp, af := auth.VerifyLiveCredential(scoped, now, backend.snap)
+		if af != nil {
+			t.Fatal(af)
+		}
+		if _, err := auth.AuthorizeMetrics(lp); err == nil {
+			t.Fatal("AuthorizeMetrics accepted tenant-scoped admin")
+		} else if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.PermissionDenied {
+			t.Fatalf("AuthorizeMetrics(scoped) = %v, want PERMISSION_DENIED", err)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	lp, af := auth.VerifyLiveCredential(scoped, now, backend.snap)
-	if af != nil {
-		t.Fatal(af)
-	}
-	if _, err := auth.AuthorizeMetrics(lp); err == nil {
-		t.Fatal("AuthorizeMetrics accepted tenant-scoped admin")
-	} else if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.PermissionDenied {
-		t.Fatalf("AuthorizeMetrics(scoped) = %v, want PERMISSION_DENIED", err)
-	}
 }
 
 type blockingTenantJournal struct {
@@ -947,7 +1044,7 @@ func TestTenantScopedEntryCapReturnsPermissionDeniedBeforeObjectLookup(t *testin
 		}
 		cs := conns.New(clock.Monotonic)
 		sessions := session.New(clk)
-		snap := stubAuthSnap{enabled: true}
+		snap := stubAuthSnap{enabled: true, issuers: []authz.IssuerEntry{testIssuerEntry(t, 1, "idp")}}
 		sessions.SeedSnapshot(snap)
 		backend := &stubAuthBackend{snap: snap}
 		lead, err := queryprocessor.Start(t.Context(), queryprocessor.Config{
@@ -1124,5 +1221,317 @@ func TestAuthInterceptorDescriptorCoverageAndDefaultDeny(t *testing.T) {
 		if !ok || de.Reason() != reasons.PermissionDenied {
 			t.Errorf("unlisted procedure %s = %v, want PERMISSION_DENIED", unlisted, err)
 		}
+	}
+}
+
+type stubKeySource struct {
+	res auth.KeyLookupResult
+}
+
+func (s stubKeySource) LookupKeys(context.Context, authz.IssuerEntry, opt.Val[string]) auth.KeyLookupResult {
+	return s.res
+}
+
+func TestStage9IssuerKeysUnavailableGRPCAndMetrics(t *testing.T) {
+	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	key := jwkstest.P256().WithKID("k1").WithAlg("ES256")
+	jwtTok, err := jwkstest.MintJWT(key, "ES256", opt.Some("k1"), map[string]any{
+		"iss": "https://idp.example",
+		"aud": "osmia",
+		"sub": "u-1",
+		"exp": now.Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issName, err := authz.ParseIssuerName("idp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	issClaim, err := authz.ParseIssuerClaim("https://idp.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksURL, err := authz.ParseJWKSURL("https://idp.example/jwks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aud, err := authz.ParseAudience("osmia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer := authz.IssuerEntry{
+		ID:         77,
+		Name:       issName,
+		Issuer:     issClaim,
+		JWKSURL:    jwksURL,
+		Audience:   aud,
+		Roles:      []authz.RoleName{authz.RoleMonitor()},
+		Generation: 1,
+	}
+
+	srv, reg, gate, _, _ := newAuthTestServer(t, true, now)
+	getMetrics := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
+		req.Header.Set("Authorization", "Bearer "+jwtTok)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Pre-attach: valid 3-part JWT gets 503 without WWW-Authenticate and 0 failure counts.
+	rec := getMetrics()
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("WWW-Authenticate") != "" {
+		t.Fatalf("pre-attach JWT /metrics = (%d, %q), want (503, \"\")", rec.Code, rec.Header().Get("WWW-Authenticate"))
+	}
+	if got := scrapeAuthMetric(t, reg, authfailures.IssuerKeysUnavailable); got != "0" {
+		t.Fatalf("pre-attach issuer_keys_unavailable = %s, want 0", got)
+	}
+
+	// Attached with KeysUnavailable: /metrics -> 503 (no WWW-Authenticate), gRPC -> UNAVAILABLE/ISSUER_KEYS_UNAVAILABLE.
+	backend := &stubAuthBackend{
+		snap: stubAuthSnap{enabled: true, issuers: []authz.IssuerEntry{issuer}},
+		keys: stubKeySource{res: auth.KeysUnavailable()},
+	}
+	gate.Attach(nil, nil, nil, backend)
+
+	rec = getMetrics()
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("WWW-Authenticate") != "" {
+		t.Fatalf("attached stage-9 /metrics = (%d, %q), want (503, \"\")", rec.Code, rec.Header().Get("WWW-Authenticate"))
+	}
+	if got := scrapeAuthMetric(t, reg, authfailures.IssuerKeysUnavailable); got != "1" {
+		t.Fatalf("after /metrics issuer_keys_unavailable = %s, want 1", got)
+	}
+
+	cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+jwtTok)
+	if cerr == nil || cerr.Code() != connect.CodeUnavailable {
+		t.Fatalf("stage-9 gRPC = %v, want Unavailable", cerr)
+	}
+	if got := scrapeAuthMetric(t, reg, authfailures.IssuerKeysUnavailable); got != "2" {
+		t.Fatalf("after gRPC issuer_keys_unavailable = %s, want 2", got)
+	}
+	if len(backend.uses) != 0 {
+		t.Fatalf("JWT /metrics called RecordTokenUse: %v", backend.uses)
+	}
+}
+
+type dynamicKeySource struct {
+	fn func(context.Context, authz.IssuerEntry, opt.Val[string]) auth.KeyLookupResult
+}
+
+func (s dynamicKeySource) LookupKeys(ctx context.Context, issuer authz.IssuerEntry, wantKid opt.Val[string]) auth.KeyLookupResult {
+	return s.fn(ctx, issuer, wantKid)
+}
+
+func TestPostLookupKeysStaleClockAndSnapshotRejected(t *testing.T) {
+	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	key := jwkstest.P256().WithKID("k1").WithAlg("ES256")
+	rawJWKS, err := jwkstest.EncodeJWKS(key.PublicJWK())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks, err := jose.DecodeJWKS(rawJWKS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issBase := testIssuerEntry(t, 77, "idp")
+
+	clk := clock.NewVirtual(clock.Real{})
+	if delta := now.Sub(clk.Now()); delta > 0 {
+		if _, err := clk.Advance(delta); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, _, _ := testHalter()
+	d := Deps{
+		Config: config.Config{Listen: "127.0.0.1:0", InMemory: true, Auth: true},
+		Logger: logging.New(io.Discard, slog.LevelInfo),
+		Clock:  clk,
+		Halt:   h,
+	}
+	reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(d, reg)
+	srv.Serving(t.Context(), "127.0.0.1:0")
+
+	var onLookup func()
+	backend := &stubAuthBackend{
+		snap: stubAuthSnap{enabled: true, issuers: []authz.IssuerEntry{issBase}},
+		keys: dynamicKeySource{fn: func(context.Context, authz.IssuerEntry, opt.Val[string]) auth.KeyLookupResult {
+			if onLookup != nil {
+				onLookup()
+			}
+			return auth.KeysReady(ks)
+		}},
+	}
+	srv.gate.Attach(nil, nil, nil, backend)
+
+	mintJWT := func() string {
+		t.Helper()
+		tok, merr := jwkstest.MintJWT(key, "ES256", opt.Some("k1"), map[string]any{
+			"iss": "https://idp.example",
+			"aud": "osmia",
+			"sub": "u-1",
+			"exp": clk.Now().Add(time.Hour).Unix(),
+		})
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		return tok
+	}
+	getMetrics := func(tok string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Control: live JWT succeeds when LookupKeys leaves clock and snapshot unchanged.
+	{
+		tok := mintJWT()
+		if rec := getMetrics(tok); rec.Code != http.StatusOK {
+			t.Fatalf("control /metrics = %d, want 200", rec.Code)
+		}
+		if cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+tok); cerr != nil {
+			t.Fatalf("control GetServerInfo = %v, want nil", cerr)
+		}
+	}
+
+	// Case (a): virtual clock advances past exp during LookupKeys -> rejected as jwt_expired.
+	for _, tc := range []struct {
+		name string
+		run  func(tok string)
+	}{
+		{"metrics", func(tok string) {
+			rec := getMetrics(tok)
+			if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "Bearer" {
+				t.Errorf("expired-during-wait /metrics = (%d, %q), want (401, Bearer)", rec.Code, rec.Header().Get("WWW-Authenticate"))
+			}
+		}},
+		{"get_server_info", func(tok string) {
+			cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+tok)
+			if cerr == nil || cerr.Code() != connect.CodeUnauthenticated {
+				t.Errorf("expired-during-wait GetServerInfo = %v, want Unauthenticated", cerr)
+			}
+		}},
+		{"test_service", func(tok string) {
+			cerr := callRPC(t, srv.Handler(), osmiav1connect.TestServiceGetClockProcedure, "Bearer "+tok)
+			if cerr == nil || cerr.Code() != connect.CodeUnauthenticated {
+				t.Errorf("expired-during-wait TestService = %v, want Unauthenticated", cerr)
+			}
+		}},
+	} {
+		t.Run("clock_expired/"+tc.name, func(t *testing.T) {
+			tok := mintJWT()
+			backend.snap = stubAuthSnap{enabled: true, issuers: []authz.IssuerEntry{issBase}}
+			before := scrapeAuthMetric(t, reg, authfailures.JwtExpired)
+			onLookup = func() {
+				if _, aerr := clk.Advance(time.Hour); aerr != nil {
+					t.Errorf("Advance: %v", aerr)
+				}
+			}
+			tc.run(tok)
+			onLookup = nil
+			after := scrapeAuthMetric(t, reg, authfailures.JwtExpired)
+			if after == before {
+				t.Errorf("jwt_expired counter did not increment (before=%s after=%s)", before, after)
+			}
+		})
+	}
+
+	// Case (b): issuer generation bumped (ALTER with same jwks_url) during LookupKeys -> rejected as issuer_unknown.
+	bumped := issBase
+	bumped.Generation = 2
+	for _, tc := range []struct {
+		name string
+		run  func(tok string)
+	}{
+		{"metrics", func(tok string) {
+			rec := getMetrics(tok)
+			if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "Bearer" {
+				t.Errorf("bumped-gen-during-wait /metrics = (%d, %q), want (401, Bearer)", rec.Code, rec.Header().Get("WWW-Authenticate"))
+			}
+		}},
+		{"get_server_info", func(tok string) {
+			cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+tok)
+			if cerr == nil || cerr.Code() != connect.CodeUnauthenticated {
+				t.Errorf("bumped-gen-during-wait GetServerInfo = %v, want Unauthenticated", cerr)
+			}
+		}},
+		{"test_service", func(tok string) {
+			cerr := callRPC(t, srv.Handler(), osmiav1connect.TestServiceGetClockProcedure, "Bearer "+tok)
+			if cerr == nil || cerr.Code() != connect.CodeUnauthenticated {
+				t.Errorf("bumped-gen-during-wait TestService = %v, want Unauthenticated", cerr)
+			}
+		}},
+	} {
+		t.Run("generation_bumped/"+tc.name, func(t *testing.T) {
+			tok := mintJWT()
+			backend.snap = stubAuthSnap{enabled: true, issuers: []authz.IssuerEntry{issBase}}
+			before := scrapeAuthMetric(t, reg, authfailures.IssuerUnknown)
+			onLookup = func() {
+				backend.snap = stubAuthSnap{enabled: true, issuers: []authz.IssuerEntry{bumped}}
+			}
+			tc.run(tok)
+			onLookup = nil
+			after := scrapeAuthMetric(t, reg, authfailures.IssuerUnknown)
+			if after == before {
+				t.Errorf("issuer_unknown counter did not increment (before=%s after=%s)", before, after)
+			}
+		})
+	}
+
+	// Case (c): snapshot becomes unavailable during LookupKeys -> 503 / UNAVAILABLE with no failure count.
+	for _, tc := range []struct {
+		name string
+		run  func(tok string)
+	}{
+		{"metrics", func(tok string) {
+			rec := getMetrics(tok)
+			if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("WWW-Authenticate") != "" {
+				t.Errorf("unavailable-snap-during-wait /metrics = (%d, %q), want (503, \"\")", rec.Code, rec.Header().Get("WWW-Authenticate"))
+			}
+		}},
+		{"get_server_info", func(tok string) {
+			cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+tok)
+			if cerr == nil || cerr.Code() != connect.CodeUnavailable {
+				t.Errorf("unavailable-snap-during-wait GetServerInfo = %v, want Unavailable", cerr)
+			}
+		}},
+		{"test_service", func(tok string) {
+			cerr := callRPC(t, srv.Handler(), osmiav1connect.TestServiceGetClockProcedure, "Bearer "+tok)
+			if cerr == nil || cerr.Code() != connect.CodeUnavailable {
+				t.Errorf("unavailable-snap-during-wait TestService = %v, want Unavailable", cerr)
+			}
+		}},
+	} {
+		t.Run("snapshot_unavailable/"+tc.name, func(t *testing.T) {
+			tok := mintJWT()
+			backend.snap = stubAuthSnap{enabled: true, issuers: []authz.IssuerEntry{issBase}}
+			beforeExp := scrapeAuthMetric(t, reg, authfailures.JwtExpired)
+			beforeIss := scrapeAuthMetric(t, reg, authfailures.IssuerUnknown)
+			beforeKeys := scrapeAuthMetric(t, reg, authfailures.IssuerKeysUnavailable)
+			onLookup = func() {
+				backend.snap = nil
+			}
+			tc.run(tok)
+			onLookup = nil
+			if after := scrapeAuthMetric(t, reg, authfailures.JwtExpired); after != beforeExp {
+				t.Errorf("jwt_expired incremented during unavailable snapshot: before=%s after=%s", beforeExp, after)
+			}
+			if after := scrapeAuthMetric(t, reg, authfailures.IssuerUnknown); after != beforeIss {
+				t.Errorf("issuer_unknown incremented during unavailable snapshot: before=%s after=%s", beforeIss, after)
+			}
+			if after := scrapeAuthMetric(t, reg, authfailures.IssuerKeysUnavailable); after != beforeKeys {
+				t.Errorf("issuer_keys_unavailable incremented during unavailable snapshot: before=%s after=%s", beforeKeys, after)
+			}
+		})
+	}
+
+	if len(backend.uses) != 0 {
+		t.Fatalf("JWT requests called RecordTokenUse: %v", backend.uses)
 	}
 }

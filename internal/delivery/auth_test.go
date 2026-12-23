@@ -27,6 +27,7 @@ import (
 type fakeAuthSnap struct {
 	enabled bool
 	tokens  map[ids.ObjectID]authz.TokenEntry
+	issuers map[ids.ObjectID]authz.IssuerEntry
 	grants  []authz.RequiredPrivilege
 }
 
@@ -43,11 +44,26 @@ func (s fakeAuthSnap) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
 	te, ok := s.tokens[id]
 	return te, ok
 }
-func (fakeAuthSnap) IssuerByID(ids.ObjectID) (authz.IssuerEntry, bool) {
-	return authz.IssuerEntry{}, false
+func (s fakeAuthSnap) IssuerByID(id ids.ObjectID) (authz.IssuerEntry, bool) {
+	e, ok := s.issuers[id]
+	return e, ok
 }
-func (fakeAuthSnap) IssuersByClaim(string) []authz.IssuerEntry              { return nil }
-func (fakeAuthSnap) Issuers() []authz.IssuerEntry                           { return nil }
+func (s fakeAuthSnap) IssuersByClaim(iss string) []authz.IssuerEntry {
+	var out []authz.IssuerEntry
+	for _, e := range s.issuers {
+		if e.Issuer.String() == iss {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+func (s fakeAuthSnap) Issuers() []authz.IssuerEntry {
+	var out []authz.IssuerEntry
+	for _, e := range s.issuers {
+		out = append(out, e)
+	}
+	return out
+}
 func (s fakeAuthSnap) ExpandRoles(direct []authz.RoleName) []authz.RoleName { return direct }
 func (s fakeAuthSnap) HasPrivilege(roles []authz.RoleName, req authz.RequiredPrivilege) bool {
 	if slices.Contains(roles, authz.RoleAdmin()) {
@@ -658,4 +674,126 @@ func TestSubscribePostAttachFailurePreservesFirstCause(t *testing.T) {
 			})
 		})
 	}
+}
+
+func makeBoundJWTPrincipal(t *testing.T, issuerID ids.ObjectID, gen authz.IssuerGeneration, role authz.RoleName, tn tenant.Key, exp time.Time) (authz.Principal, authz.IssuerEntry) {
+	t.Helper()
+	name, err := authz.ParseIssuerName("bound_idp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := authz.ParseIssuerClaim("https://bound.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksURL, err := authz.ParseJWKSURL("https://bound.example/jwks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aud, err := authz.ParseAudience("osmia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := authz.ParseSubject("sub-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := authz.IssuerEntry{
+		ID:         issuerID,
+		Name:       name,
+		Issuer:     claim,
+		JWKSURL:    jwksURL,
+		Audience:   aud,
+		Roles:      []authz.RoleName{role},
+		Generation: gen,
+	}
+	cred, err := authz.NewJWTCredential(issuerID, name, gen, sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := authz.NewPrincipal(authz.PrincipalSpec{
+		Credential: opt.Some(cred),
+		Scope:      authz.TenantScope(tn),
+		Roles:      []authz.RoleName{role},
+		ExpiresAt:  opt.Some(exp),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, entry
+}
+
+func TestGlobalTargetUnboundScopePrecedenceAndVerifyLiveJWT(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+		tnA := fakeTenantKey(t, "a")
+		pub := mustValidName(t, "schema", "public")
+		workerRole, _ := authz.ParseRoleName("worker")
+		// Even with CONSUME and EMIT on the global targets, a tenant-bound JWT must get PERMISSION_DENIED before checkPartition.
+		p, iss := makeBoundJWTPrincipal(t, 9, 1, workerRole, tnA, now.Add(time.Hour))
+		snap := fakeAuthSnap{
+			enabled: true,
+			issuers: map[ids.ObjectID]authz.IssuerEntry{9: iss},
+			grants: []authz.RequiredPrivilege{
+				{Privilege: authz.PrivConsume, Target: authz.ConsumerTarget(pub, mustValidName(t, "consumer", "c"))},
+				{Privilege: authz.PrivEmit, Target: authz.StreamTarget(pub, mustValidName(t, "stream", "s"))},
+			},
+		}
+		fs := newFakeShards(t)
+		fs.authEnabled = true
+		fs.authSnap = snap
+		fs.now = now
+		ex := backgroundtest.New(t, clock.NewVirtual(clock.Real{}))
+		svc := New(Config{Shards: fs, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+		defer func() {
+			if err := svc.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		}()
+
+		noopReg := func(func(error), func(auth.LivePrincipal) error) (func(), error) { return func() {}, nil }
+		validBind := RegisteredBinding(noopReg, func(error) {})
+		ccBound := mintConsumeCap(t, p, now, snap, tnA)
+		ecBound := mintExtendCap(t, p, now, snap, tnA)
+
+		// Missing target stays OBJECT_NOT_FOUND before scope/partition checks.
+		_, err := svc.Subscribe(t.Context(), "missing_c", tnA, 0, ccBound, validBind)
+		wantErrReason(t, "Subscribe missing target", err, reasons.ObjectNotFound)
+		err = svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "missing_c", Tenant: tnA, Receipt: "x"}, 0, ecBound)
+		wantErrReason(t, "Extend missing target", err, reasons.ObjectNotFound)
+
+		// Global target with tenant-bound JWT returns PERMISSION_DENIED (NOT INVALID_REQUEST).
+		_, err = svc.Subscribe(t.Context(), "c", tnA, 0, ccBound, validBind)
+		wantErrReason(t, "Subscribe global with bound JWT", err, reasons.PermissionDenied)
+		err = svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "c", Tenant: tnA, Receipt: "x"}, 0, ecBound)
+		wantErrReason(t, "Extend delivery global with bound JWT", err, reasons.PermissionDenied)
+		err = svc.Extend(t.Context(), Lease{Kind: LeaseScheduled, Target: "s", Tenant: tnA, Receipt: "x"}, 0, ecBound)
+		wantErrReason(t, "Extend scheduled global with bound JWT", err, reasons.PermissionDenied)
+
+		// Unbound principal passing a tenant to a global target still gets INVALID_REQUEST from checkPartition.
+		pUnbound, tokUnbound := makeAuthPrincipal(t, 1, "unbound", authz.RoleAdmin(), opt.None[time.Time]())
+		fs.authSnap = fakeAuthSnap{
+			enabled: true,
+			tokens:  map[ids.ObjectID]authz.TokenEntry{1: tokUnbound},
+			issuers: map[ids.ObjectID]authz.IssuerEntry{9: iss},
+		}
+		ccUnbound := mintConsumeCap(t, pUnbound, now, fs.authSnap, tnA)
+		ecUnbound := mintExtendCap(t, pUnbound, now, fs.authSnap, tnA)
+		_, err = svc.Subscribe(t.Context(), "c", tnA, 0, ccUnbound, validBind)
+		wantErrReason(t, "Subscribe global with unbound + tenant", err, reasons.InvalidRequest)
+		err = svc.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "c", Tenant: tnA, Receipt: "x"}, 0, ecUnbound)
+		wantErrReason(t, "Extend global with unbound + tenant", err, reasons.InvalidRequest)
+
+		// verifyLive reflects JWT issuer generation bump and expiry.
+		if _, err := svc.verifyLive(p); err != nil {
+			t.Fatalf("verifyLive(live JWT): %v", err)
+		}
+		issBumped := iss
+		issBumped.Generation = 2
+		fs.authSnap = fakeAuthSnap{enabled: true, issuers: map[ids.ObjectID]authz.IssuerEntry{9: issBumped}}
+		wantErrReason(t, "verifyLive after issuer generation bump", func() error { _, e := svc.verifyLive(p); return e }(), reasons.Unauthenticated)
+		fs.authSnap = snap
+		fs.now = now.Add(time.Hour)
+		wantErrReason(t, "verifyLive after JWT exp", func() error { _, e := svc.verifyLive(p); return e }(), reasons.Unauthenticated)
+	})
 }

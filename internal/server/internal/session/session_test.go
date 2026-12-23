@@ -22,7 +22,9 @@ import (
 type stubSnap struct {
 	enabled bool
 	tokens  map[ids.ObjectID]authz.TokenEntry
+	issuers map[ids.ObjectID]authz.IssuerEntry
 	admins  map[authz.RoleName]bool
+	noRole  bool
 }
 
 func (s stubSnap) AuthEnabled() bool { return s.enabled }
@@ -38,12 +40,30 @@ func (s stubSnap) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
 	te, ok := s.tokens[id]
 	return te, ok
 }
-func (stubSnap) IssuerByID(ids.ObjectID) (authz.IssuerEntry, bool) {
-	return authz.IssuerEntry{}, false
+func (s stubSnap) IssuerByID(id ids.ObjectID) (authz.IssuerEntry, bool) {
+	e, ok := s.issuers[id]
+	return e, ok
 }
-func (stubSnap) IssuersByClaim(string) []authz.IssuerEntry { return nil }
-func (stubSnap) Issuers() []authz.IssuerEntry              { return nil }
+func (s stubSnap) IssuersByClaim(iss string) []authz.IssuerEntry {
+	var out []authz.IssuerEntry
+	for _, e := range s.issuers {
+		if e.Issuer.String() == iss {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+func (s stubSnap) Issuers() []authz.IssuerEntry {
+	var out []authz.IssuerEntry
+	for _, e := range s.issuers {
+		out = append(out, e)
+	}
+	return out
+}
 func (s stubSnap) ExpandRoles(direct []authz.RoleName) []authz.RoleName {
+	if s.noRole {
+		return nil
+	}
 	out := slices.Clone(direct)
 	for _, r := range direct {
 		if s.admins[r] && !slices.Contains(out, authz.RoleAdmin()) {
@@ -339,5 +359,218 @@ func TestRegisterStreamDuringExpireAtSchedulesNewExpiry(t *testing.T) {
 		if r.activeCount() != 0 {
 			t.Fatalf("activeCount = %d, want 0", r.activeCount())
 		}
+	})
+}
+
+func makeJWTPrincipal(t *testing.T, id ids.ObjectID, name string, gen authz.IssuerGeneration, role authz.RoleName, exp time.Time) (authz.Principal, authz.IssuerEntry) {
+	t.Helper()
+	issName, err := authz.ParseIssuerName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := authz.ParseIssuerClaim("https://idp.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksURL, err := authz.ParseJWKSURL("https://idp.example/jwks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aud, err := authz.ParseAudience("osmia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := authz.ParseSubject("svc-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := authz.IssuerEntry{
+		ID:         id,
+		Name:       issName,
+		Issuer:     claim,
+		JWKSURL:    jwksURL,
+		Audience:   aud,
+		Roles:      []authz.RoleName{role},
+		Generation: gen,
+	}
+	cred, err := authz.NewJWTCredential(id, issName, gen, sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := authz.NewPrincipal(authz.PrincipalSpec{
+		Credential: opt.Some(cred),
+		Scope:      authz.UnboundScope(),
+		Roles:      []authz.RoleName{role},
+		ExpiresAt:  opt.Some(exp),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, entry
+}
+
+func TestJWTEvictionOnAlterDropRolesAndExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := backgroundtest.New(t, clk)
+		now := clk.Now()
+		exp := now.Add(5 * time.Minute)
+
+		pAlt, eAlt := makeJWTPrincipal(t, 1, "iss_alt", 1, authz.RoleAdmin(), now.Add(time.Hour))
+		pDrop, eDrop := makeJWTPrincipal(t, 2, "iss_drop", 1, authz.RoleAdmin(), now.Add(time.Hour))
+		pExp, eExp := makeJWTPrincipal(t, 3, "iss_exp", 1, authz.RoleAdmin(), exp)
+		pRoles, eRoles := makeJWTPrincipal(t, 4, "iss_roles", 1, authz.RoleAdmin(), now.Add(time.Hour))
+
+		r := New(clk)
+		r.SeedSnapshot(stubSnap{
+			enabled: true,
+			issuers: map[ids.ObjectID]authz.IssuerEntry{1: eAlt, 2: eDrop, 3: eExp, 4: eRoles},
+		})
+		r.Start(ex, func(err error) { t.Errorf("unexpected task failure: %v", err) })
+		defer func() {
+			if err := r.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}()
+
+		var evAlt, evDrop, evExp, evRoles error
+		u1, err := r.RegisterStream(StreamTransaction, pAlt, now, func(e error) { evAlt = e }, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer u1()
+		u2, err := r.RegisterStream(StreamConsume, pDrop, now, func(e error) { evDrop = e }, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer u2()
+		u3, err := r.RegisterStream(StreamConsume, pExp, now, func(e error) { evExp = e }, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer u3()
+		u4, err := r.RegisterStream(StreamTransaction, pRoles, now, func(e error) { evRoles = e }, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer u4()
+
+		// ALTER TOKEN ISSUER (generation bump) and DROP TOKEN ISSUER evict immediately.
+		eAltBumped := eAlt
+		eAltBumped.Generation = 2
+		r.OnCatalogApplied(stubSnap{
+			enabled: true,
+			issuers: map[ids.ObjectID]authz.IssuerEntry{1: eAltBumped, 3: eExp, 4: eRoles},
+		}, 2, now)
+		if af, ok := errors.AsType[*auth.AuthFailureError](evAlt); !ok || af.Cause != authfailures.IssuerUnknown {
+			t.Fatalf("ALTER TOKEN ISSUER eviction = %v, want IssuerUnknown", evAlt)
+		}
+		if af, ok := errors.AsType[*auth.AuthFailureError](evDrop); !ok || af.Cause != authfailures.IssuerUnknown {
+			t.Fatalf("DROP TOKEN ISSUER eviction = %v, want IssuerUnknown", evDrop)
+		}
+		if evExp != nil || evRoles != nil {
+			t.Fatalf("unrelated JWT streams evicted early: exp=%v roles=%v", evExp, evRoles)
+		}
+
+		// Expiry evicts at exact exp timestamp.
+		backgroundtest.RunFor(t, ex, clk, 5*time.Minute-time.Nanosecond)
+		if evExp != nil {
+			t.Fatalf("JWT stream evicted before exp: %v", evExp)
+		}
+		backgroundtest.RunFor(t, ex, clk, time.Nanosecond)
+		if af, ok := errors.AsType[*auth.AuthFailureError](evExp); !ok || af.Cause != authfailures.JwtExpired {
+			t.Fatalf("JWT exp eviction = %v, want JwtExpired", evExp)
+		}
+
+		// Loss of all roles evicts with RoleUnknown.
+		r.OnCatalogApplied(stubSnap{
+			enabled: true,
+			issuers: map[ids.ObjectID]authz.IssuerEntry{4: eRoles},
+			noRole:  true,
+		}, 3, now)
+		if af, ok := errors.AsType[*auth.AuthFailureError](evRoles); !ok || af.Cause != authfailures.RoleUnknown {
+			t.Fatalf("JWT role loss eviction = %v, want RoleUnknown", evRoles)
+		}
+		if r.activeCount() != 0 {
+			t.Fatalf("activeCount = %d, want 0", r.activeCount())
+		}
+	})
+}
+
+func TestForcedOrderRegisterStreamVsOnCatalogAppliedJWT(t *testing.T) {
+	t.Run("apply_before_register_rejects", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+			p, e := makeJWTPrincipal(t, 10, "iss_race", 1, authz.RoleAdmin(), now.Add(time.Hour))
+			r := New(clock.Real{})
+			r.SeedSnapshot(stubSnap{enabled: true, issuers: map[ids.ObjectID]authz.IssuerEntry{10: e}})
+
+			entered := make(chan struct{})
+			proceed := make(chan struct{})
+			r.beforeRegisterLock = func() {
+				close(entered)
+				<-proceed
+			}
+
+			var regErr error
+			done := make(chan struct{})
+			go func() {
+				_, regErr = r.RegisterStream(StreamConsume, p, now, func(error) {}, nil)
+				close(done)
+			}()
+
+			<-entered
+			r.OnCatalogApplied(stubSnap{enabled: true}, 2, now)
+			close(proceed)
+			<-done
+
+			if af, ok := errors.AsType[*auth.AuthFailureError](regErr); !ok || af.Cause != authfailures.IssuerUnknown {
+				t.Fatalf("RegisterStream after forced drop = %v, want IssuerUnknown", regErr)
+			}
+			if r.activeCount() != 0 {
+				t.Fatalf("activeCount = %d, want 0", r.activeCount())
+			}
+		})
+	})
+
+	t.Run("register_before_apply_evicts", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+			p, e := makeJWTPrincipal(t, 11, "iss_race2", 1, authz.RoleAdmin(), now.Add(time.Hour))
+			r := New(clock.Real{})
+			r.SeedSnapshot(stubSnap{enabled: true, issuers: map[ids.ObjectID]authz.IssuerEntry{11: e}})
+
+			entered := make(chan struct{})
+			proceed := make(chan struct{})
+			r.beforeApplyLock = func(ids.CatalogVersion) {
+				close(entered)
+				<-proceed
+			}
+
+			done := make(chan struct{})
+			go func() {
+				e2 := e
+				e2.Generation = 2
+				r.OnCatalogApplied(stubSnap{enabled: true, issuers: map[ids.ObjectID]authz.IssuerEntry{11: e2}}, 2, now)
+				close(done)
+			}()
+
+			<-entered
+			var evicted error
+			unreg, err := r.RegisterStream(StreamTransaction, p, now, func(ev error) { evicted = ev }, nil)
+			if err != nil {
+				t.Fatalf("RegisterStream before forced apply: %v", err)
+			}
+			defer unreg()
+			close(proceed)
+			<-done
+
+			if af, ok := errors.AsType[*auth.AuthFailureError](evicted); !ok || af.Cause != authfailures.IssuerUnknown {
+				t.Fatalf("eviction after forced apply = %v, want IssuerUnknown", evicted)
+			}
+			if r.activeCount() != 0 {
+				t.Fatalf("activeCount = %d, want 0", r.activeCount())
+			}
+		})
 	})
 }

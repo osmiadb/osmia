@@ -83,15 +83,19 @@ func (d ddlExecutor) execAuth(p plan.Plan, now time.Time) (Result, error) {
 			TenantType:  p.TenantType,
 			TenantClaim: p.TenantClaim,
 		}
-		return Result{}, ddl.AlterTokenIssuer(d.tx, p.Name, patch)
+		return Result{}, d.withLastAdminGuard(now, func() error {
+			return ddl.AlterTokenIssuer(d.tx, p.Name, patch)
+		})
 	case *plan.DropTokenIssuer:
-		return Result{}, ddl.DropTokenIssuer(d.tx, p.Name, p.IfExists)
+		return Result{}, d.withLastAdminGuard(now, func() error {
+			return ddl.DropTokenIssuer(d.tx, p.Name, p.IfExists)
+		})
 	}
 	return Result{}, fmt.Errorf("the executor has no function for the plan %T", p)
 }
 
 func (d ddlExecutor) withLastAdminGuard(now time.Time, run func() error) error {
-	pre, err := ddl.CountUnboundAdminTokens(d.tx, now)
+	pre, err := ddl.CountUnboundAdminCredentials(d.tx, now)
 	if err != nil {
 		return err
 	}
@@ -106,7 +110,7 @@ func (d ddlExecutor) withLastAdminGuard(now time.Time, run func() error) error {
 
 func (d ddlExecutor) registerLastAdminCheck(now time.Time) {
 	d.tx.DeferDDLCheck(func(catalog.Reader) error {
-		post, err := ddl.CountUnboundAdminTokens(d.tx, now)
+		post, err := ddl.CountUnboundAdminCredentials(d.tx, now)
 		if err != nil {
 			return err
 		}

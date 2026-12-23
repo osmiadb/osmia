@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
-	"slices"
 	"testing"
 	"time"
 	"uuid"
@@ -15,7 +14,6 @@ import (
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -554,33 +552,6 @@ func TestAdmitBatchFailsWhenSnapshotExpiredOrContextCanceled(t *testing.T) {
 	}
 }
 
-type fenceTestAuthSnapshot struct {
-	entry authz.TokenEntry
-}
-
-func (s fenceTestAuthSnapshot) AuthEnabled() bool { return true }
-func (s fenceTestAuthSnapshot) LookupTokenByDigest(d authz.TokenDigest) (authz.TokenEntry, bool) {
-	if s.entry.ID != 0 && d == s.entry.Digest {
-		return s.entry, true
-	}
-	return authz.TokenEntry{}, false
-}
-func (s fenceTestAuthSnapshot) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
-	if s.entry.ID != 0 && id == s.entry.ID {
-		return s.entry, true
-	}
-	return authz.TokenEntry{}, false
-}
-func (fenceTestAuthSnapshot) IssuerByID(ids.ObjectID) (authz.IssuerEntry, bool) {
-	return authz.IssuerEntry{}, false
-}
-func (fenceTestAuthSnapshot) IssuersByClaim(string) []authz.IssuerEntry              { return nil }
-func (fenceTestAuthSnapshot) Issuers() []authz.IssuerEntry                           { return nil }
-func (s fenceTestAuthSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName { return direct }
-func (s fenceTestAuthSnapshot) HasPrivilege(roles []authz.RoleName, _ authz.RequiredPrivilege) bool {
-	return slices.Contains(roles, authz.RoleAdmin())
-}
-
 func staticTokenDataTxCap(t *testing.T, l *Processor, tn tenant.Key, name string, seed byte) auth.DataTxCap {
 	t.Helper()
 	var rawBytes [32]byte
@@ -600,7 +571,7 @@ func staticTokenDataTxCap(t *testing.T, l *Processor, tn tenant.Key, name string
 		t.Fatal(err)
 	}
 	snap = snap.WithAuthEnabled(true)
-	p, af := auth.AuthenticateBearer(fencetoken.NewBearerSecret(raw), t0, snap)
+	p, af := auth.AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), t0, snap, nil)
 	if af != nil {
 		t.Fatal(af)
 	}
@@ -615,7 +586,7 @@ func staticTokenDataTxCap(t *testing.T, l *Processor, tn tenant.Key, name string
 	return dc
 }
 
-func jwtDataTxCap(t *testing.T, tn tenant.Key, issuer, subject string) auth.DataTxCap {
+func jwtDataTxCap(t *testing.T, l *Processor, tn tenant.Key, issuer, subject string) auth.DataTxCap {
 	t.Helper()
 	issName, err := authz.ParseIssuerName(issuer)
 	if err != nil {
@@ -625,7 +596,25 @@ func jwtDataTxCap(t *testing.T, tn tenant.Key, issuer, subject string) auth.Data
 	if err != nil {
 		t.Fatal(err)
 	}
-	cred, err := authz.NewJWTCredential(1, issName, 1, sub)
+	claim := "https://" + issuer + ".example"
+	batch(t, l, step("CREATE TOKEN ISSUER "+issuer+" FOR '"+claim+"' WITH (jwks_url = 'https://"+issuer+".example/jwks', audience = 'osmia', roles = ARRAY['admin'])"))
+	s, err := l.confirmedSnapshot(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := s.Catalog().Auth(s.Scan)
+	if cerr := s.Close(); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := snap.IssuersByClaim(claim)
+	if len(list) != 1 {
+		t.Fatalf("expected 1 issuer for %s, got %d", claim, len(list))
+	}
+	ent := list[0]
+	cred, err := authz.NewJWTCredential(ent.ID, issName, ent.Generation, sub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -638,7 +627,7 @@ func jwtDataTxCap(t *testing.T, tn tenant.Key, issuer, subject string) auth.Data
 	if err != nil {
 		t.Fatal(err)
 	}
-	lp, af := auth.VerifyLiveCredential(p, t0, fenceTestAuthSnapshot{})
+	lp, af := auth.VerifyLiveCredential(p, t0, snap.WithAuthEnabled(true))
 	if af != nil {
 		t.Fatal(af)
 	}
@@ -783,8 +772,8 @@ func TestFenceCallerThreadedAcrossBatchAndInteractive(t *testing.T) {
 
 	// JWT principal succeeds on non-fence and fence operations on both batch
 	// and interactive paths, canonically recording (token_issuer_name, subject).
-	jwtCap := jwtDataTxCap(t, f.tn, "idp", "alice")
-	jwtOtherCap := jwtDataTxCap(t, f.tn, "idp_other", "bob")
+	jwtCap := jwtDataTxCap(t, f.l, f.tn, "idp", "alice")
+	jwtOtherCap := jwtDataTxCap(t, f.l, f.tn, "idp_other", "bob")
 	var none fencetoken.Digest
 	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("SELECT 1")}, Auth: DataBatch(jwtCap)}); err != nil {
 		t.Fatalf("batch SELECT 1 with JWT principal: %v", err)

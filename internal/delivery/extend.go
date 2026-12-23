@@ -79,14 +79,20 @@ func (s *Service) Extend(ctx context.Context, l Lease, minCatalog LSN, cap auth.
 	if err != nil {
 		return err
 	}
+	var lp auth.LivePrincipal
+	if !isLoopback {
+		lp, err = s.verifyLive(cap.Principal())
+		if err != nil {
+			return err
+		}
+		if err := requireUnboundForGlobal(lp, t.schema.HasTenant()); err != nil {
+			return err
+		}
+	}
 	if err := t.checkPartition(l.Tenant, dberr.Sprintf("ExtendRequest")); err != nil {
 		return err
 	}
 	if !isLoopback {
-		lp, err := s.verifyLive(cap.Principal())
-		if err != nil {
-			return err
-		}
 		if err := authorizeExtend(lp, l.Kind, t, l.Tenant); err != nil {
 			return err
 		}

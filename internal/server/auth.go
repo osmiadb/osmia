@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/authfailures"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -62,16 +63,24 @@ func parseBearerHeader(vals []string) (fencetoken.BearerSecret, authfailures.Ite
 	return fencetoken.NewBearerSecret(token), authfailures.Item{}, true
 }
 
-func authenticateAndVerify(secret fencetoken.BearerSecret, now time.Time, snap authz.Snapshot) (authz.Principal, auth.LivePrincipal, *auth.AuthFailureError) {
-	p, af := auth.AuthenticateBearer(secret, now, snap)
+// authenticateAndVerify runs AuthenticateBearer and then re-reads snapshot
+// and clock before VerifyLiveCredential because LookupKeys can wait for an
+// in-flight JWKS fetch during which credentials expire or change.
+func authenticateAndVerify(ctx context.Context, secret fencetoken.BearerSecret, clk clock.Clock, ab lifecycle.AuthBackend, now time.Time, snap authz.Snapshot, keys auth.IssuerKeySource) (authz.Principal, auth.LivePrincipal, time.Time, error) {
+	p, af := auth.AuthenticateBearer(ctx, secret, now, snap, keys)
 	if af != nil {
-		return authz.Principal{}, auth.LivePrincipal{}, af
+		return authz.Principal{}, auth.LivePrincipal{}, time.Time{}, af
 	}
-	lp, af := auth.VerifyLiveCredential(p, now, snap)
+	freshSnap, hasSnap := ab.AuthSnapshot()
+	if !hasSnap {
+		return authz.Principal{}, auth.LivePrincipal{}, time.Time{}, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
+	}
+	freshNow := clk.Now()
+	lp, af := auth.VerifyLiveCredential(p, freshNow, freshSnap)
 	if af != nil {
-		return authz.Principal{}, auth.LivePrincipal{}, af
+		return authz.Principal{}, auth.LivePrincipal{}, time.Time{}, af
 	}
-	return p, lp, nil
+	return p, lp, freshNow, nil
 }
 
 // authInterceptor enforces bearer authentication and authorization when
@@ -111,13 +120,15 @@ func authInterceptor(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) c
 				return dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 			}
 			now := d.Clock.Now()
-			p, lp, af := authenticateAndVerify(secret, now, snap)
-			if af != nil {
-				reg.AuthFailed(af.Cause)
-				return af
+			p, lp, usedAt, err := authenticateAndVerify(ctx, secret, d.Clock, ab, now, snap, ab.IssuerKeys())
+			if err != nil {
+				if af, ok := errors.AsType[*auth.AuthFailureError](err); ok {
+					reg.AuthFailed(af.Cause)
+				}
+				return err
 			}
 			if tokID, hasID := p.TokenID().Get(); hasID {
-				ab.RecordTokenUse(tokID, now)
+				ab.RecordTokenUse(tokID, usedAt)
 			}
 			switch {
 			case strings.HasPrefix(spec.Procedure, "/osmia.v1.TestService/"):
@@ -290,8 +301,10 @@ func writeMetricsUnauthorized(w http.ResponseWriter, reg *metrics.Registry, caus
 //   - Disabled: serves metrics with 200.
 //   - Enabled, missing or malformed token: 401 with WWW-Authenticate: Bearer.
 //   - Enabled, syntactically valid static token or 3-part JWT before
-//     AuthBackend attaches: 503 with no token_unknown or issuer_unknown count.
-//   - Enabled, attached credential failure: 401 with WWW-Authenticate: Bearer.
+//     AuthBackend attaches: 503 with no failure count.
+//   - Enabled, attached issuer_keys_unavailable: 503 with no WWW-Authenticate
+//     header and one issuer_keys_unavailable failure count.
+//   - Enabled, other attached credential failure: 401 with WWW-Authenticate: Bearer.
 //   - Enabled, missing MetricsCap: 403.
 //   - Enabled, authorized: records static token usage and serves metrics.
 func metricsHandler(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) http.Handler {
@@ -311,12 +324,14 @@ func metricsHandler(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) ht
 		var (
 			snap    authz.Snapshot
 			hasSnap bool
+			keys    auth.IssuerKeySource
 		)
 		if attached {
 			snap, hasSnap = ab.AuthSnapshot()
+			keys = ab.IssuerKeys()
 		}
 		if !attached || !hasSnap {
-			_, af := auth.AuthenticateBearer(secret, now, nil)
+			_, af := auth.AuthenticateBearer(r.Context(), secret, now, nil, nil)
 			if af != nil && (af.Cause == authfailures.TokenMissing || af.Cause == authfailures.TokenMalformed) {
 				writeMetricsUnauthorized(w, reg, af.Cause)
 				return
@@ -324,9 +339,18 @@ func metricsHandler(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) ht
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		p, lp, af := authenticateAndVerify(secret, now, snap)
-		if af != nil {
-			writeMetricsUnauthorized(w, reg, af.Cause)
+		p, lp, usedAt, err := authenticateAndVerify(r.Context(), secret, d.Clock, ab, now, snap, keys)
+		if err != nil {
+			if af, ok := errors.AsType[*auth.AuthFailureError](err); ok {
+				if af.Cause == authfailures.IssuerKeysUnavailable {
+					reg.AuthFailed(af.Cause)
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				writeMetricsUnauthorized(w, reg, af.Cause)
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		if _, err := auth.AuthorizeMetrics(lp); err != nil {
@@ -334,7 +358,7 @@ func metricsHandler(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) ht
 			return
 		}
 		if tokID, hasID := p.TokenID().Get(); hasID {
-			ab.RecordTokenUse(tokID, now)
+			ab.RecordTokenUse(tokID, usedAt)
 		}
 		inner.ServeHTTP(w, r)
 	})

@@ -13,9 +13,10 @@
 //   - Authentication failure causes are carried only on *AuthFailureError for
 //     metrics accounting; client-visible error text never carries a cause or
 //     any byte of the submitted credential.
-//   - AuthenticateBearer compares the computed static token digest with
-//     subtle.ConstantTimeCompare against a 32-byte zero digest when lookup
-//     misses so miss and hit paths execute the same comparison.
+//   - AuthenticateBearer enforces all 15 failure stages in order and compares
+//     computed static token digests with subtle.ConstantTimeCompare against a
+//     32-byte zero digest on miss so miss and hit paths share the same
+//     comparison.
 //   - Every Snapshot.HasPrivilege call passes the pre-expanded effective roles
 //     computed during VerifyLiveCredential.
 package auth
@@ -141,9 +142,16 @@ func VerifyLiveCredential(p authz.Principal, now time.Time, snap authz.Snapshot)
 			directRoles = []authz.RoleName{entry.Role}
 			return nil
 		},
-		JWT: func(authz.JWTCredential) *AuthFailureError {
+		JWT: func(j authz.JWTCredential) *AuthFailureError {
+			entry, found := snap.IssuerByID(j.IssuerID)
+			if !found || entry.Generation != j.IssuerGeneration {
+				return newAuthFailure(authfailures.IssuerUnknown)
+			}
 			if p.Expired(now) {
 				return newAuthFailure(authfailures.JwtExpired)
+			}
+			if len(snap.ExpandRoles(p.Roles())) == 0 {
+				return newAuthFailure(authfailures.RoleUnknown)
 			}
 			return nil
 		},

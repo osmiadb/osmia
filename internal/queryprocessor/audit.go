@@ -189,6 +189,11 @@ func emitAuditLines(ctx context.Context, logger *logging.Logger, principal authz
 		m := dberr.Sprintf("%s", dberr.IdentOf(iss))
 		issuerNameMsg = &m
 	}
+	var subjectMsg *dberr.Msg
+	if sub, ok := principal.Subject().Get(); ok {
+		m := dberr.Sprintf("%s", dberr.IdentOf(sub.ForAudit()))
+		subjectMsg = &m
+	}
 	for _, e := range entries {
 		var tenantTypeMsg, tenantMsg, shardIDMsg *dberr.Msg
 		var countPtr *uint64
@@ -215,7 +220,7 @@ func emitAuditLines(ctx context.Context, logger *logging.Logger, principal authz
 			roleMsgs,
 			tokenNameMsg,
 			issuerNameMsg,
-			nil,
+			subjectMsg,
 			traceID,
 			tenantTypeMsg,
 			tenantMsg,

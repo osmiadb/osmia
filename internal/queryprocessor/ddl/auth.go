@@ -415,10 +415,10 @@ func DropToken(tx Txn, name authz.TokenName, ifExists bool) error {
 	return tx.Delete(catalog.TokenKey(id))
 }
 
-// CountUnboundAdminTokens counts unexpired static tokens whose effective role
-// closure includes admin in tx at now.
-func CountUnboundAdminTokens(tx Txn, now time.Time) (int, error) {
-	return catalog.CountUnboundAdminTokens(txScan(tx), now)
+// CountUnboundAdminCredentials counts unexpired static tokens plus unscoped
+// TOKEN ISSUERs whose effective role closure includes admin in tx at now.
+func CountUnboundAdminCredentials(tx Txn, now time.Time) (int, error) {
+	return catalog.CountUnboundAdminCredentials(txScan(tx), now)
 }
 
 // deleteGrantsForTarget point-deletes every grant record targeting target.

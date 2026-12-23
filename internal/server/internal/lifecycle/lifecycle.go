@@ -43,6 +43,7 @@ import (
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -55,10 +56,12 @@ type Transitioner interface {
 	AdvanceTransitions(ctx context.Context, now time.Time) error
 }
 
-// AuthBackend provides the last notified auth catalog snapshot and records
-// static token usage against tokens verified from that snapshot.
+// AuthBackend provides the last notified auth catalog snapshot, the node's
+// JWKS key source, and records static token usage against tokens verified from
+// that snapshot.
 type AuthBackend interface {
 	AuthSnapshot() (authz.Snapshot, bool)
+	IssuerKeys() auth.IssuerKeySource
 	RecordTokenUse(id ids.ObjectID, at time.Time)
 }
 

@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -547,7 +548,7 @@ func (s *Server) handleCreateMultipart(w http.ResponseWriter, key string) {
 }
 
 func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, key, uploadID, partNumStr string) {
-	partNum, err := strconv.Atoi(partNumStr)
+	partNum, err := strconv.ParseInt(partNumStr, 10, 32)
 	if err != nil || partNum < 1 || partNum > 10000 {
 		writeXMLError(w, http.StatusBadRequest, "InvalidArgument", "invalid partNumber")
 		return
@@ -581,8 +582,8 @@ func (s *Server) handleListParts(w http.ResponseWriter, r *http.Request, key, up
 	q := r.URL.Query()
 	var marker int32
 	if raw := q.Get("part-number-marker"); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n < 0 {
+		n, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil || n < 0 || n > math.MaxInt32 {
 			writeXMLError(w, http.StatusBadRequest, "InvalidArgument", "invalid part-number-marker")
 			return
 		}

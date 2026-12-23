@@ -856,8 +856,8 @@ func parsePartName(name string) (int32, bool) {
 	if !ok || len(numStr) != 5 {
 		return 0, false
 	}
-	n, err := strconv.Atoi(numStr)
-	if err != nil || n < 1 || int64(n) > MaxMultipartParts {
+	n, err := strconv.ParseInt(numStr, 10, 32)
+	if err != nil || n < 1 || n > MaxMultipartParts {
 		return 0, false
 	}
 	return int32(n), true

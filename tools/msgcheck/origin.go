@@ -51,6 +51,8 @@ import (
 //   - authz.{RoleName,TokenName,IssuerName}: unexported s field validated
 //     only by ParseRoleName, ParseTokenName, ParseIssuerName (via
 //     types.CheckName), or built-in role constructors.
+//   - authmanifest.EnvVarName: unexported s field validated solely by
+//     ParseEnvVarName enforcing ^[A-Z_][A-Z0-9_]*$.
 //   - catalog.ObjectKind: uint8 enum whose IdentName returns only constant
 //     object kind words.
 //   - catalog.{Check,Column,Link,PrimaryKey,Unique}: Name holds only catalog
@@ -99,6 +101,7 @@ var namedTypes = map[pkgType]string{
 	{moduleInternal + "queryprocessor/authz", "IssuerName"}:         "s",
 	{moduleInternal + "queryprocessor/authz", "RoleName"}:           "s",
 	{moduleInternal + "queryprocessor/authz", "TokenName"}:          "s",
+	{moduleInternal + "queryprocessor/authmanifest", "EnvVarName"}:  "s",
 	{moduleInternal + "queryprocessor/catalog", "Check"}:            "Name",
 	{moduleInternal + "queryprocessor/catalog", "Column"}:           "Name",
 	{moduleInternal + "queryprocessor/catalog", "Link"}:             "Name",
@@ -125,9 +128,10 @@ var validNameCallers = map[string]bool{
 	moduleInternal + "queryprocessor/types/tenant": true,
 	catalogPkg:                  true,
 	moduleInternal + "delivery": true,
-	moduleInternal + "queryprocessor/sql/bind": true,
-	moduleInternal + "queryprocessor/ddl":      true,
-	moduleInternal + "server":                  true,
+	moduleInternal + "queryprocessor/sql/bind":     true,
+	moduleInternal + "queryprocessor/ddl":          true,
+	moduleInternal + "queryprocessor/authmanifest": true,
+	moduleInternal + "server":                      true,
 }
 
 // fenceIDCallers are the non-test packages allowed to reference
@@ -154,7 +158,7 @@ var auditSubjectCallers = map[string]bool{
 const (
 	notNamed             = "the type implements dberr.Named, which only the types of the audited list of tools/msgcheck do, because the name that its IdentName returns goes into errors and log lines"
 	notOrigin            = "a value of a type that implements dberr.Named is made only in its own package, because a composite literal, a conversion, or a write of its name field outside that package can put any string into the name"
-	notValidNameScope    = "types.ParseName and types.ParseOutputName may be used only in name-validating packages (types, types/tenant, catalog, delivery, sql/bind, ddl, server) and tests, because forging a ValidName from a data value would bypass msgcheck"
+	notValidNameScope    = "types.ParseName and types.ParseOutputName may be used only in name-validating packages (types, types/tenant, catalog, delivery, sql/bind, ddl, authmanifest, server) and tests, because forging a ValidName from a data value would bypass msgcheck"
 	notFenceIDScope      = "fencetoken.NewFenceID may be used only in audited fence-record packages (node, queryprocessor, sql/exec) and tests, because wrapping arbitrary 16-byte values as a FenceID would bypass msgcheck"
 	notTargetIdentScope  = "outboxkey.ParseTargetIdent may be used only in internal/outbox and tests, because parsing arbitrary strings as a TargetIdent would bypass msgcheck"
 	notAuditSubjectScope = "(authz.Subject).ForAudit may be used only in internal/queryprocessor, because unredacted JWT subjects may reach only audit events"

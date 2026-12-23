@@ -34,3 +34,9 @@ func TestAnalyzerGuardsAuthzSubject(t *testing.T) {
 		"github.com/osmiadb/osmia/internal/queryprocessor",
 	)
 }
+
+func TestAnalyzerGuardsAuthManifestSecretText(t *testing.T) {
+	analysistest.Run(t, analysistest.TestData(), Analyzer,
+		"github.com/osmiadb/osmia/internal/authmanifestbad",
+	)
+}

@@ -49,6 +49,26 @@ func main() {
 			LookupEnv:        os.LookupEnv,
 			ReadFile:         os.ReadFile,
 			CreateAdminToken: boot.CreateAdminToken,
+			Restore: func(ctx context.Context, req cli.RestoreRequest) (cli.RestoreResult, error) {
+				res, err := boot.Restore(ctx, boot.RestoreOptions{
+					From:      req.From,
+					DataDir:   req.DataDir,
+					ToTime:    req.ToTime,
+					Quiesce:   req.Quiesce,
+					LookupEnv: os.LookupEnv,
+				})
+				if err != nil {
+					if _, ok := errors.AsType[*server.StartupError](err); ok {
+						return cli.RestoreResult{}, cli.NewUsageError(err)
+					}
+					return cli.RestoreResult{}, err
+				}
+				return cli.RestoreResult{
+					DatabaseID: res.DatabaseID,
+					CutTime:    res.CutTime,
+					ShardCount: res.ShardCount,
+				}, nil
+			},
 			NotifyInterrupt: func(ctx context.Context) (context.Context, context.CancelFunc) {
 				return signal.NotifyContext(ctx, os.Interrupt)
 			},

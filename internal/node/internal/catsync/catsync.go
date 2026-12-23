@@ -108,9 +108,10 @@ type Syncer struct {
 	// it up to this version.
 	schedules logentry.LSN
 	// drops is the last catalog version that deleted a Stream, Queue,
-	// Consumer, or Schedule, or a version at or after it: the retirement
-	// pass catches every Data Shard up to this version so dropped data is
-	// removed without waiting for a later request.
+	// Consumer, or Schedule, or recorded a TableDeleteRange span (such as
+	// DROP TABLE, DROP SCHEMA, or ALTER TABLE dropping spans), or a version
+	// at or after it: the retirement pass catches every Data Shard up to this
+	// version so dropped data is removed without waiting for a later request.
 	drops logentry.LSN
 }
 
@@ -148,7 +149,8 @@ func New(cfg Config) *Syncer {
 // dropped-table TableDeleteRange spans are preserved. Deletions of Streams,
 // Consumers, Queues, and Schedules read from Meta before apply receive their
 // corresponding drop mutations. It reports whether the entry changed a
-// Schedule definition or dropped a Stream, Consumer, Queue, or Schedule.
+// Schedule definition, or dropped a Stream, Consumer, Queue, Schedule, or
+// table/column span via TableDeleteRange.
 func (s *Syncer) RecordDelta(version logentry.LSN, leaderTime time.Time, mutations []logentry.Mutation) (effects DeltaEffects, err error) {
 	if !slices.ContainsFunc(mutations, logentry.ChangesCatalog) {
 		return DeltaEffects{}, nil
@@ -185,6 +187,7 @@ func (s *Syncer) RecordDelta(version logentry.LSN, leaderTime time.Time, mutatio
 				kept = append(kept, drop...)
 			}
 		case logentry.TableDeleteRange:
+			effects.Drops = true
 			kept = append(kept, logentry.TableDeleteRange{
 				Lower: bytes.Clone(m.Lower),
 				Upper: bytes.Clone(m.Upper),
@@ -238,7 +241,8 @@ func (s *Syncer) ScheduleVersion() logentry.LSN {
 }
 
 // DropVersion returns the catalog version that every Data Shard needs to
-// apply deletions of Streams, Queues, Consumers, and Schedules from Meta.
+// apply deletions of Streams, Queues, Consumers, Schedules, and
+// TableDeleteRange spans from Meta.
 func (s *Syncer) DropVersion() logentry.LSN {
 	s.mu.Lock()
 	defer s.mu.Unlock()

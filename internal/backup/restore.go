@@ -1,0 +1,538 @@
+package backup
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"path/filepath"
+	"slices"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/backupfmt"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
+)
+
+// RestoreOptions configures Restore.
+type RestoreOptions struct {
+	FS      vfs.FS
+	Store   objstore.Store
+	DataDir string
+	// ToTime selects an explicit point in time in [TMin, TSafe). When None,
+	// Restore replays all entries with timestamp <= TSafe.
+	ToTime  opt.Val[time.Time]
+	Quiesce bool
+	// Clock supplies the clock used by restored State Machine KV engines.
+	// When nil, clock.Real{} is used.
+	Clock clock.Clock
+	// NewDBID overrides the randomly generated database ID for deterministic
+	// tests.
+	NewDBID opt.Val[ids.DatabaseID]
+}
+
+// RestoreResult summarizes a completed, atomically published restore.
+type RestoreResult struct {
+	SourceDatabaseID ids.DatabaseID
+	DatabaseID       ids.DatabaseID
+	CutTime          backupfmt.UnixNanos
+	TMin             backupfmt.UnixNanos
+	TSafe            backupfmt.UnixNanos
+	Shards           []ids.ShardID
+	SeedLSNs         []commitlog.SeedShard
+}
+
+type shardReplayStats struct {
+	appliedLSN       logentry.LSN
+	catalogVersion   logentry.LSN
+	maxRefLSN        logentry.LSN
+	maxCatalogVer    logentry.LSN
+	maxShardMapEpoch ids.ShardMapEpoch
+	shardMap         opt.Val[shardmap.Map]
+}
+
+// Restore validates the archive in opts.Store, replays a consistent cross-shard
+// cut into a sibling staging directory confined through vfs.OpenRoot, applies
+// the sealed FixupRestore or FixupRestoreQuiesced fixup, seeds a fresh
+// CommitLog from post-fixup AppliedLSN values, and atomically renames the
+// staging directory into opts.DataDir with a durable parent directory sync.
+// Any failure removes the staging directory so no bootable data remains.
+func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retErr error) {
+	if opts.FS == nil {
+		return RestoreResult{}, errors.New("restore backup: filesystem is nil")
+	}
+	if opts.Store == nil {
+		return RestoreResult{}, errors.New("restore backup: store is nil")
+	}
+	if opts.DataDir == "" {
+		return RestoreResult{}, errors.New("restore backup: data directory is empty")
+	}
+	clk := opts.Clock
+	if clk == nil {
+		clk = clock.Real{}
+	}
+	dataDir := filepath.Clean(opts.DataDir)
+	parent := filepath.Dir(dataDir)
+	if parent == dataDir {
+		return RestoreResult{}, fmt.Errorf("restore backup: data directory %s cannot be a filesystem root", dataDir)
+	}
+
+	// Validate archive versions, single-DatabaseID homogeneity, and shard_map
+	// history before touching opts.DataDir or its parent directory.
+	reader, err := OpenSnapshotReader(ctx, opts.Store)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, reader.Close())
+	}()
+
+	cutTime, err := reader.validateWindow(opts.ToTime)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	if err := checkTargetDataDir(opts.FS, dataDir); err != nil {
+		return RestoreResult{}, err
+	}
+	if err := ensureParentDir(opts.FS, parent); err != nil {
+		return RestoreResult{}, err
+	}
+
+	stagingDir, err := createStagingDir(opts.FS, parent)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			retErr = errors.Join(retErr, removeAllFS(opts.FS, stagingDir))
+		}
+	}()
+
+	stagingRoot, err := vfs.OpenRoot(opts.FS, stagingDir)
+	if err != nil {
+		return RestoreResult{}, fmt.Errorf("restore backup: open staging root %s: %w", stagingDir, err)
+	}
+	stagingClosed := false
+	closeStaging := func() error {
+		if stagingClosed {
+			return nil
+		}
+		stagingClosed = true
+		return stagingRoot.Close()
+	}
+	defer func() {
+		retErr = errors.Join(retErr, closeStaging())
+	}()
+
+	if err := stagingRoot.MkdirAll(shardsDirName); err != nil {
+		return RestoreResult{}, fmt.Errorf("restore backup: create staging shards dir: %w", err)
+	}
+
+	smAtCut, err := reader.shardMapAt(cutTime)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	var (
+		maxRefLSN        logentry.LSN
+		maxCatVer        logentry.LSN
+		maxShardMapEpoch ids.ShardMapEpoch
+	)
+	recordFloors := func(st shardReplayStats) {
+		maxRefLSN = max(maxRefLSN, st.maxRefLSN)
+		maxCatVer = max(maxCatVer, st.maxCatalogVer)
+		maxShardMapEpoch = max(maxShardMapEpoch, st.maxShardMapEpoch)
+	}
+
+	replayedTenants := map[ids.ShardID]bool{}
+	for _, sid := range smAtCut.ActiveTenantShards() {
+		st, err := replayShardIntoStaging(ctx, reader, stagingRoot, opts.FS, stagingDir, sid, cutTime, clk,
+			func(_ *statemachine.Machine, fr DecodedWALFrame) bool {
+				return fr.Meta.Time > cutTime
+			},
+		)
+		if err != nil {
+			return RestoreResult{}, err
+		}
+		recordFloors(st)
+		replayedTenants[sid] = true
+	}
+
+	globalStats, err := replayShardIntoStaging(ctx, reader, stagingRoot, opts.FS, stagingDir, shardmap.GlobalID, cutTime, clk,
+		func(m *statemachine.Machine, fr DecodedWALFrame) bool {
+			return fr.Meta.Time > cutTime && m.AppliedLSN() >= maxRefLSN
+		},
+	)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	if globalStats.appliedLSN < maxRefLSN {
+		return RestoreResult{}, fmt.Errorf("restore backup: global shard applied LSN %d is below referenced ref_lsn %d", globalStats.appliedLSN, maxRefLSN)
+	}
+	recordFloors(globalStats)
+
+	metaStats, err := replayShardIntoStaging(ctx, reader, stagingRoot, opts.FS, stagingDir, shardmap.MetaID, cutTime, clk,
+		func(m *statemachine.Machine, fr DecodedWALFrame) bool {
+			if fr.Meta.Time <= cutTime {
+				return false
+			}
+			var smEpoch ids.ShardMapEpoch
+			if sm, ok := metaEpochOf(m); ok {
+				smEpoch = sm.Epoch
+			}
+			return m.CatalogVersion() >= maxCatVer && smEpoch >= maxShardMapEpoch
+		},
+	)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	if metaStats.appliedLSN < maxCatVer || metaStats.catalogVersion < maxCatVer {
+		return RestoreResult{}, fmt.Errorf("restore backup: meta shard LSN %d (catalog version %d) is below referenced catalog_version %d",
+			metaStats.appliedLSN, metaStats.catalogVersion, maxCatVer)
+	}
+	finalSM, ok := metaStats.shardMap.Get()
+	if !ok {
+		return RestoreResult{}, &ArchiveError{Msg: "restore backup: restored meta shard has no shard_map"}
+	}
+	if finalSM.Epoch < maxShardMapEpoch {
+		return RestoreResult{}, fmt.Errorf("restore backup: meta shard_map epoch %d is below referenced shard_map_epoch %d", finalSM.Epoch, maxShardMapEpoch)
+	}
+
+	// Reconcile staged tenant shard directories with finalSM so boot's
+	// shard-map ownership check sees the exact active tenant shard set.
+	finalTenants := finalSM.ActiveTenantShards()
+	finalTenantSet := make(map[ids.ShardID]bool, len(finalTenants))
+	for _, sid := range finalTenants {
+		finalTenantSet[sid] = true
+		if replayedTenants[sid] {
+			continue
+		}
+		st, err := replayShardIntoStaging(ctx, reader, stagingRoot, opts.FS, stagingDir, sid, cutTime, clk,
+			func(_ *statemachine.Machine, fr DecodedWALFrame) bool {
+				return fr.Meta.Time > cutTime
+			},
+		)
+		if err != nil {
+			return RestoreResult{}, err
+		}
+		if st.maxRefLSN > globalStats.appliedLSN {
+			return RestoreResult{}, fmt.Errorf("restore backup: tenant shard %q references ref_lsn %d above restored global LSN %d", sid, st.maxRefLSN, globalStats.appliedLSN)
+		}
+		if st.maxCatalogVer > metaStats.catalogVersion {
+			return RestoreResult{}, fmt.Errorf("restore backup: tenant shard %q references catalog_version %d above restored meta catalog version %d", sid, st.maxCatalogVer, metaStats.catalogVersion)
+		}
+		if st.maxShardMapEpoch > finalSM.Epoch {
+			return RestoreResult{}, fmt.Errorf("restore backup: tenant shard %q references shard_map_epoch %d above restored meta epoch %d", sid, st.maxShardMapEpoch, finalSM.Epoch)
+		}
+	}
+	for sid := range replayedTenants {
+		if !finalTenantSet[sid] {
+			if err := removeAllFS(opts.FS, filepath.Join(stagingDir, shardsDirName, string(sid))); err != nil {
+				return RestoreResult{}, err
+			}
+		}
+	}
+
+	finalShards := make([]ids.ShardID, 0, 2+len(finalTenants))
+	finalShards = append(finalShards, shardmap.MetaID, shardmap.GlobalID)
+	finalShards = append(finalShards, finalTenants...)
+
+	newDBID, err := pickNewDBID(opts.NewDBID, reader.DatabaseID())
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	var mode FixupMode = FixupRestore{}
+	if opts.Quiesce {
+		mode = FixupRestoreQuiesced{
+			PausedAt: ids.EpochMicrosOf(time.Unix(0, int64(cutTime)).UTC()),
+		}
+	}
+	seedLSNs, err := ApplyPreStartFixup(opts.FS, stagingDir, finalShards, newDBID, mode, clk)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+
+	if err := stagingRoot.SyncDir(shardsDirName); err != nil {
+		return RestoreResult{}, fmt.Errorf("restore backup: sync staging shards dir: %w", err)
+	}
+	if err := stagingRoot.SyncDir("."); err != nil {
+		return RestoreResult{}, fmt.Errorf("restore backup: sync staging dir: %w", err)
+	}
+	if err := closeStaging(); err != nil {
+		return RestoreResult{}, fmt.Errorf("restore backup: close staging root: %w", err)
+	}
+	if err := opts.FS.Rename(stagingDir, dataDir); err != nil {
+		return RestoreResult{}, fmt.Errorf("restore backup: publish restored data directory %s: %w", dataDir, err)
+	}
+	if err := syncDir(opts.FS, parent); err != nil {
+		return RestoreResult{}, fmt.Errorf("restore backup: sync parent directory %s: %w", parent, err)
+	}
+	committed = true
+	return RestoreResult{
+		SourceDatabaseID: reader.DatabaseID(),
+		DatabaseID:       newDBID,
+		CutTime:          cutTime,
+		TMin:             reader.Window().TMin,
+		TSafe:            reader.Window().TSafe,
+		Shards:           finalShards,
+		SeedLSNs:         seedLSNs,
+	}, nil
+}
+
+func replayShardIntoStaging(
+	ctx context.Context,
+	reader *SnapshotReader,
+	stagingRoot vfs.Root,
+	fsys vfs.FS,
+	stagingDir string,
+	shardID ids.ShardID,
+	cutTime backupfmt.UnixNanos,
+	clk clock.Clock,
+	stopAt func(*statemachine.Machine, DecodedWALFrame) bool,
+) (st shardReplayStats, retErr error) {
+	base, err := reader.selectBase(shardID, cutTime)
+	if err != nil {
+		return shardReplayStats{}, err
+	}
+	shardRel := filepath.Join(shardsDirName, string(shardID))
+	if err := stagingRoot.MkdirAll(shardRel); err != nil {
+		return shardReplayStats{}, fmt.Errorf("restore backup: create shard directory %s: %w", shardID, err)
+	}
+	for _, f := range base.manifest.Files {
+		payload, err := reader.ReadBaseObject(ctx, shardID, f)
+		if err != nil {
+			return shardReplayStats{}, err
+		}
+		if err := writeConfinedFile(stagingRoot, filepath.ToSlash(filepath.Join(shardRel, filepath.FromSlash(f.Path))), payload); err != nil {
+			return shardReplayStats{}, err
+		}
+	}
+	if err := stagingRoot.SyncDir(shardRel); err != nil {
+		return shardReplayStats{}, fmt.Errorf("restore backup: sync staged shard directory %s: %w", shardID, err)
+	}
+
+	ex := background.New(background.Options{Clock: clk, Stepped: true})
+	m, err := statemachine.Open(fsys, filepath.Join(stagingDir, shardRel), statemachine.Options{
+		CatalogOnly: shardID == shardmap.MetaID,
+		Tables:      kv.Options{Clock: clk, Executor: ex},
+	})
+	if err != nil {
+		return shardReplayStats{}, errors.Join(fmt.Errorf("restore backup: open staged shard %q: %w", shardID, err), ex.Close())
+	}
+	defer func() {
+		retErr = errors.Join(retErr, m.Close(), ex.Close())
+	}()
+
+	if m.AppliedLSN() != base.manifest.CheckpointLSN {
+		return shardReplayStats{}, archiveErr(base.key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)),
+			fmt.Sprintf("shard %q base checkpoint applied LSN %d does not match manifest LSN %d", shardID, m.AppliedLSN(), base.manifest.CheckpointLSN), nil)
+	}
+
+	st.maxCatalogVer = logentry.LSN(base.manifest.CatalogVersion)
+	st.maxShardMapEpoch = base.manifest.ShardMapEpoch
+	if wm, ok := reader.db.watermarks[shardID]; ok {
+		if err := checkWALContiguous(ctx, reader.store, reader.db.id, shardID, base.manifest.CheckpointLSN, base.manifest.CutTime, wm.ShippedLSN, reader.db.wals[shardID]); err != nil {
+			return shardReplayStats{}, err
+		}
+	}
+	nextLSN := base.manifest.CheckpointLSN + 1
+	prevTime := base.manifest.CutTime
+	stopped := false
+	for _, sp := range reader.db.wals[shardID] {
+		if stopped || sp.last < nextLSN {
+			continue
+		}
+		frames, err := reader.ReadWALSegment(ctx, sp.key)
+		if err != nil {
+			return shardReplayStats{}, err
+		}
+		for _, fr := range frames {
+			if fr.Meta.LSN < nextLSN {
+				prevTime = fr.Meta.Time
+				continue
+			}
+			if fr.Meta.LSN != nextLSN {
+				return shardReplayStats{}, &LSNGapError{
+					ShardID:      shardID,
+					MissingFirst: nextLSN,
+					MissingLast:  fr.Meta.LSN - 1,
+					PrevTime:     opt.Some(prevTime),
+					NextTime:     opt.Some(fr.Meta.Time),
+				}
+			}
+			if stopAt(m, fr) {
+				stopped = true
+				break
+			}
+			if err := m.Apply(fr.Meta.LSN, fr.Entry); err != nil {
+				return shardReplayStats{}, fmt.Errorf("restore backup: apply shard %q LSN %d: %w", shardID, fr.Meta.LSN, err)
+			}
+			if shardID != shardmap.MetaID {
+				st.maxCatalogVer = max(st.maxCatalogVer, logentry.LSN(fr.Meta.CatalogVersion))
+				st.maxShardMapEpoch = max(st.maxShardMapEpoch, fr.Meta.ShardMapEpoch)
+				if ref, ok := fr.Meta.RefLSN.Get(); ok {
+					st.maxRefLSN = max(st.maxRefLSN, ref)
+				}
+			}
+			prevTime = fr.Meta.Time
+			nextLSN++
+		}
+	}
+	if err := m.Checkpoint(); err != nil {
+		return shardReplayStats{}, fmt.Errorf("restore backup: checkpoint staged shard %q: %w", shardID, err)
+	}
+	st.appliedLSN = m.AppliedLSN()
+	st.catalogVersion = m.CatalogVersion()
+	if shardID == shardmap.MetaID {
+		if sm, ok := metaEpochOf(m); ok {
+			st.shardMap = opt.Some(sm)
+		}
+	}
+	return st, nil
+}
+
+func metaEpochOf(m *statemachine.Machine) (shardmap.Map, bool) {
+	v, err := m.Views().View()
+	if err != nil {
+		return shardmap.Map{}, false
+	}
+	raw, found, gerr := v.Get(keyspace.ShardMapKey())
+	cerr := v.Close()
+	if gerr != nil || cerr != nil || !found {
+		return shardmap.Map{}, false
+	}
+	sm, err := shardmap.Unmarshal(raw)
+	if err != nil {
+		return shardmap.Map{}, false
+	}
+	return sm, true
+}
+
+func pickNewDBID(override opt.Val[ids.DatabaseID], source ids.DatabaseID) (ids.DatabaseID, error) {
+	if id, ok := override.Get(); ok {
+		if id == (ids.DatabaseID{}) {
+			return ids.DatabaseID{}, errors.New("restore backup: override database ID is zero")
+		}
+		return id, nil
+	}
+	for range 4 {
+		id, err := ids.NewDatabaseID(rand.Reader)
+		if err != nil {
+			return ids.DatabaseID{}, fmt.Errorf("restore backup: generate database ID: %w", err)
+		}
+		if id != source {
+			return id, nil
+		}
+	}
+	return ids.DatabaseID{}, errors.New("restore backup: generated database ID matched source database ID")
+}
+
+func checkTargetDataDir(fsys vfs.FS, dataDir string) error {
+	info, err := fsys.Stat(dataDir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("restore backup: stat data directory %s: %w", dataDir, err)
+	case !info.IsDir():
+		return fmt.Errorf("restore backup: data directory %s is not a directory", dataDir)
+	}
+	entries, err := fsys.List(dataDir)
+	if err != nil {
+		return fmt.Errorf("restore backup: list data directory %s: %w", dataDir, err)
+	}
+	if len(entries) > 0 {
+		return fmt.Errorf("restore backup: data directory %s is not empty", dataDir)
+	}
+	return nil
+}
+
+func ensureParentDir(fsys vfs.FS, dir string) error {
+	info, err := fsys.Stat(dir)
+	switch {
+	case err == nil && !info.IsDir():
+		return fmt.Errorf("restore backup: parent path %s is not a directory", dir)
+	case err == nil:
+		return nil
+	case !errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("restore backup: stat parent directory %s: %w", dir, err)
+	}
+	parent := filepath.Dir(dir)
+	if parent != dir {
+		if err := ensureParentDir(fsys, parent); err != nil {
+			return err
+		}
+	}
+	if err := fsys.Mkdir(dir); err != nil {
+		return fmt.Errorf("restore backup: create parent directory %s: %w", dir, err)
+	}
+	return syncDir(fsys, parent)
+}
+
+func createStagingDir(fsys vfs.FS, parent string) (string, error) {
+	var raw [8]byte
+	for range 8 {
+		if _, err := rand.Read(raw[:]); err != nil {
+			return "", fmt.Errorf("restore backup: generate staging directory name: %w", err)
+		}
+		dir := filepath.Join(parent, ".osmia-restore-"+hex.EncodeToString(raw[:]))
+		err := fsys.Mkdir(dir)
+		if err == nil {
+			return dir, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return "", fmt.Errorf("restore backup: create staging directory %s: %w", dir, err)
+		}
+	}
+	return "", errors.New("restore backup: failed to allocate unique staging directory")
+}
+
+func syncDir(fsys vfs.FS, dir string) error {
+	d, err := fsys.OpenDir(dir)
+	if err != nil {
+		return err
+	}
+	serr := d.Sync()
+	cerr := d.Close()
+	return errors.Join(serr, cerr)
+}
+
+func removeAllFS(fsys vfs.FS, path string) error {
+	info, err := fsys.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		entries, err := fsys.List(path)
+		if err != nil {
+			return err
+		}
+		slices.Sort(entries)
+		var errs error
+		for _, name := range entries {
+			errs = errors.Join(errs, removeAllFS(fsys, filepath.Join(path, name)))
+		}
+		if errs != nil {
+			return errs
+		}
+	}
+	if err := fsys.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}

@@ -585,6 +585,20 @@ func TestRecordDeltaTracksDropVersion(t *testing.T) {
 				t.Fatalf("RecordDelta(drop %d) = (%+v, dropVer=%d), want drops=true schedules=false %d", id, eff, s.DropVersion(), ver)
 			}
 		}
+		// TableDeleteRange alongside a catalog key update (e.g. DROP TABLE or
+		// ALTER TABLE dropping a span) must also advance DropVersion so Data
+		// Shards receive the range deletion without waiting for a later request.
+		rowSpan := catalog.TableSpans(10)[0]
+		eff, err := s.RecordDelta(5, time.Time{}, []logentry.Mutation{
+			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "t")},
+			logentry.TableDeleteRange{Lower: rowSpan.Start, Upper: rowSpan.End},
+		})
+		if err != nil {
+			t.Fatalf("RecordDelta(TableDeleteRange): %v", err)
+		}
+		if !eff.Drops || eff.Schedules || s.DropVersion() != 5 {
+			t.Fatalf("RecordDelta(TableDeleteRange) = (%+v, dropVer=%d), want drops=true schedules=false 5", eff, s.DropVersion())
+		}
 	})
 }
 

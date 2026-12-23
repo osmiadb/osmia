@@ -262,7 +262,13 @@ var nodeComponents = map[string]Component{
 		MayUse: []string{
 			"backup/objstore",
 			"format/backupfmt",
+			"format/keyspace",
 			"format/logentry",
+			"format/shardmap",
+			"journal/commitlog",
+			"queryprocessor/catalog",
+			"storage/kv",
+			"storage/statemachine",
 		},
 	},
 	"backup/objstore": {

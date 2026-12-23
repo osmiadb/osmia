@@ -97,4 +97,20 @@
 //     only on success or ErrNotFound; shippedLSN starts at the oldest retained
 //     base (or 0) and advances contiguously, jumping to a newer retained base's
 //     contiguous WAL end LSN only on ErrRangeReclaimed.
+//
+// # Offline reading, restore, and pre-start fixup
+//
+// OpenSnapshotReader scans a destination read-only without mutating identity or
+// touching any data directory, enforces supported envelope and manifest
+// versions, rejects mixed DatabaseID values with each database's [TMin, TSafe)
+// window, reconstructs the active shard set from Meta's shard_map history, and
+// checks WAL continuity up to each active shard's watermark shipped_lsn.
+//
+// Restore stages files strictly through a vfs.OpenRoot handle inside a sibling
+// .osmia-restore-<hex> directory, replays tenant shards <= target, Global
+// >= maxRefLSN, and Meta >= (maxCatVer, maxShardMapEpoch), applies the sealed
+// FixupMode (FixupRestore, FixupRestoreQuiesced, or FixupClone) via
+// ApplyPreStartFixup, seeds CommitLog from post-fixup AppliedLSN values, and
+// publishes by atomic Rename plus durable parent SyncDir, removing staging on
+// any error.
 package backup

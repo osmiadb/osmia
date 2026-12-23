@@ -8,21 +8,31 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/test/harness/check/authcheck"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 type eventTargetEntry struct {
 	schema  string
 	name    string
 	isQueue bool
+}
+
+type consumeTargetEntry struct {
+	key        string
+	target     authz.PrivilegeTarget
+	tenantType opt.Val[ids.TenantTypeID]
 }
 
 type tableAuthInfo struct {
@@ -45,12 +55,23 @@ func (t tableAuthInfo) hasColumn(name string) bool {
 }
 
 type authObsSnapshot struct {
-	lsn    logentry.LSN
-	at     time.Time
-	snap   catalog.AuthSnapshot
-	tokens []authz.TokenEntry
-	events []eventTargetEntry
-	tables []tableAuthInfo
+	lsn            logentry.LSN
+	at             time.Time
+	snap           catalog.AuthSnapshot
+	tokens         []authz.TokenEntry
+	events         []eventTargetEntry
+	consumeTargets []consumeTargetEntry
+	tables         []tableAuthInfo
+}
+
+func lookupConsumeTarget(targets []consumeTargetEntry, key string) (consumeTargetEntry, bool) {
+	idx, ok := slices.BinarySearchFunc(targets, key, func(t consumeTargetEntry, target string) int {
+		return strings.Compare(t.key, target)
+	})
+	if !ok {
+		return consumeTargetEntry{}, false
+	}
+	return targets[idx], true
 }
 
 func lookupTableAuth(tables []tableAuthInfo, key string) (tableAuthInfo, bool) {
@@ -77,8 +98,13 @@ func buildAuthObs(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, 
 // snapshots so authcheck can verify LINK target SELECT privileges without false
 // positives across concurrent GRANT/REVOKE or ALTER TOKEN operations.
 func buildAuthObsWithGrants(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, commits []history.Commit) (map[int]checkcore.AuthObservation, authcheck.OpGrantFunc, error) {
-	if hi == nil || len(hi.Ops) == 0 || len(commits) == 0 {
-		return nil, nil, nil
+	obs, opAllows, _, err := buildAuthObsState(hi, idem, commits)
+	return obs, opAllows, err
+}
+
+func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, commits []history.Commit) (map[int]checkcore.AuthObservation, authcheck.OpGrantFunc, []authObsSnapshot, error) {
+	if hi == nil || len(commits) == 0 {
+		return nil, nil, nil, nil
 	}
 	authKV := map[string][]byte{}
 	liveTokens := map[string]authz.TokenEntry{}
@@ -90,7 +116,7 @@ func buildAuthObsWithGrants(hi *checkcore.HistoryIndex, idem *checkcore.Idempote
 		}
 		e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
 		if err != nil {
-			return nil, nil, fmt.Errorf("buildAuthObs decode entry at LSN %d: %w", cm.LSN, err)
+			return nil, nil, nil, fmt.Errorf("buildAuthObs decode entry at LSN %d: %w", cm.LSN, err)
 		}
 		changed := false
 		for _, m := range e.Mutations {
@@ -98,13 +124,13 @@ func buildAuthObsWithGrants(hi *checkcore.HistoryIndex, idem *checkcore.Idempote
 			case logentry.TablePut:
 				c, err := applyAuthPut(cm.LSN, mut.Key, mut.Value, authKV, liveTokens, tokenNameByID)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				changed = changed || c
 			case logentry.TableDelete:
 				c, err := applyAuthDelete(cm.LSN, mut.Key, authKV, liveTokens, tokenNameByID)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				changed = changed || c
 			}
@@ -114,28 +140,29 @@ func buildAuthObsWithGrants(hi *checkcore.HistoryIndex, idem *checkcore.Idempote
 		}
 		snap, err := catalog.LoadAuthSnapshot(scanAuthKV(authKV))
 		if err != nil {
-			return nil, nil, fmt.Errorf("buildAuthObs load auth snapshot at LSN %d: %w", cm.LSN, err)
+			return nil, nil, nil, fmt.Errorf("buildAuthObs load auth snapshot at LSN %d: %w", cm.LSN, err)
 		}
 		snap = snap.WithAuthEnabled(true)
 		tokens := make([]authz.TokenEntry, 0, len(liveTokens))
 		for _, name := range slices.Sorted(maps.Keys(liveTokens)) {
 			tokens = append(tokens, liveTokens[name])
 		}
-		events, tables, err := snapshotObjects(authKV)
+		events, consumeTargets, tables, err := snapshotObjects(authKV)
 		if err != nil {
-			return nil, nil, fmt.Errorf("buildAuthObs load objects at LSN %d: %w", cm.LSN, err)
+			return nil, nil, nil, fmt.Errorf("buildAuthObs load objects at LSN %d: %w", cm.LSN, err)
 		}
 		snaps = append(snaps, authObsSnapshot{
-			lsn:    cm.LSN,
-			at:     e.LeaderTime,
-			snap:   snap,
-			tokens: tokens,
-			events: events,
-			tables: tables,
+			lsn:            cm.LSN,
+			at:             e.LeaderTime,
+			snap:           snap,
+			tokens:         tokens,
+			events:         events,
+			consumeTargets: consumeTargets,
+			tables:         tables,
 		})
 	}
-	if len(snaps) == 0 {
-		return nil, nil, nil
+	if len(snaps) == 0 || len(hi.Ops) == 0 {
+		return nil, nil, snaps, nil
 	}
 	done := hi.Done()
 	out := map[int]checkcore.AuthObservation{}
@@ -197,9 +224,9 @@ func buildAuthObsWithGrants(hi *checkcore.HistoryIndex, idem *checkcore.Idempote
 		return !sawLive
 	}
 	if len(out) == 0 {
-		return nil, opAllows, nil
+		return nil, opAllows, snaps, nil
 	}
-	return out, opAllows, nil
+	return out, opAllows, snaps, nil
 }
 
 func applyAuthPut(lsn logentry.LSN, key, value []byte, authKV map[string][]byte, liveTokens map[string]authz.TokenEntry, tokenNameByID map[string]string) (bool, error) {
@@ -470,24 +497,34 @@ func observeAuthOp(hi *checkcore.HistoryIndex, snaps []authObsSnapshot, startIdx
 				return obs
 			}
 		}
-		if checkcore.Replayed(op) && startIdx >= 0 {
+		if validObs.IsSome() {
 			allDenied := true
-			sawLive := false
-			for k := startIdx; k <= endIdx; k++ {
+			sawValid := false
+			for k := max(startIdx, 0); k <= endIdx; k++ {
 				sn := snaps[k]
-				entry, isLive := lookupToken(sn.tokens, tokName)
-				if !isLive {
-					allDenied = false
-					break
+				intervalStart := snapObservedAt(hi, sn, upper)
+				if k == startIdx && !lowerTime.IsZero() && lowerTime.After(intervalStart) {
+					intervalStart = lowerTime
 				}
-				sawLive = true
+				entry, isLive := lookupToken(sn.tokens, tokName)
+				expired := false
+				if isLive {
+					if exp, ok := entry.ExpiresAt.Get(); ok && !intervalStart.Before(exp) {
+						expired = true
+					}
+				}
+				genMismatch := isLive && hasReqGen && uint64(entry.Generation) != uint64(reqGen)
+				if !isLive || expired || genMismatch {
+					continue
+				}
+				sawValid = true
 				roles := sn.snap.ExpandRoles([]authz.RoleName{entry.Role})
 				if privilegeOutcome(sn, roles, hi.Statements, i, op, hi.TenantLayout) != checkcore.PrivilegeDenied {
 					allDenied = false
 					break
 				}
 			}
-			if sawLive && allDenied {
+			if sawValid && allDenied {
 				sn := snaps[endIdx]
 				obsAt := upperTime
 				if obsAt.IsZero() {
@@ -508,12 +545,13 @@ func observeAuthOp(hi *checkcore.HistoryIndex, snaps []authObsSnapshot, startIdx
 	return obsFromSnapshot(sn, obsAt, op, tokName, checkcore.PrivilegeAllowed)
 }
 
-func snapshotObjects(kv map[string][]byte) ([]eventTargetEntry, []tableAuthInfo, error) {
+func snapshotObjects(kv map[string][]byte) ([]eventTargetEntry, []consumeTargetEntry, []tableAuthInfo, error) {
 	get := catalog.Get(func(k []byte) ([]byte, bool, error) {
 		v, ok := kv[string(k)]
 		return v, ok, nil
 	})
 	var events []eventTargetEntry
+	var consumeTargets []consumeTargetEntry
 	var tables []tableAuthInfo
 	for _, k := range slices.Sorted(maps.Keys(kv)) {
 		kb := []byte(k)
@@ -528,7 +566,7 @@ func snapshotObjects(kv map[string][]byte) ([]eventTargetEntry, []tableAuthInfo,
 		if err != nil {
 			continue
 		}
-		if nt.Kind != catalog.KindStream && nt.Kind != catalog.KindQueue && nt.Kind != catalog.KindTable {
+		if nt.Kind != catalog.KindStream && nt.Kind != catalog.KindQueue && nt.Kind != catalog.KindConsumer && nt.Kind != catalog.KindSchedule && nt.Kind != catalog.KindTable {
 			continue
 		}
 		schema, found, err := schemaNameOf(kv, nsID)
@@ -544,6 +582,44 @@ func snapshotObjects(kv map[string][]byte) ([]eventTargetEntry, []tableAuthInfo,
 			events = append(events, eventTargetEntry{schema: schema, name: name, isQueue: false})
 		case *catalog.Queue:
 			events = append(events, eventTargetEntry{schema: schema, name: name, isQueue: true})
+			sv, err1 := types.ParseName("schema", schema)
+			ov, err2 := types.ParseName("queue", name)
+			if err1 == nil && err2 == nil {
+				tt := opt.None[ids.TenantTypeID]()
+				if d.Schema.TenantType != 0 {
+					tt = opt.Some(d.Schema.TenantType)
+				}
+				consumeTargets = append(consumeTargets, consumeTargetEntry{
+					key:        schema + "." + name,
+					target:     authz.QueueTarget(sv, ov),
+					tenantType: tt,
+				})
+			}
+		case *catalog.Consumer:
+			sv, err1 := types.ParseName("schema", schema)
+			ov, err2 := types.ParseName("consumer", name)
+			if err1 == nil && err2 == nil {
+				tt := opt.None[ids.TenantTypeID]()
+				if sd, ok, derr := get.Descriptor(d.Stream); derr == nil && ok {
+					if st, isSt := sd.(*catalog.Stream); isSt && st.Schema.TenantType != 0 {
+						tt = opt.Some(st.Schema.TenantType)
+					}
+				}
+				consumeTargets = append(consumeTargets, consumeTargetEntry{
+					key:        schema + "." + name,
+					target:     authz.ConsumerTarget(sv, ov),
+					tenantType: tt,
+				})
+			}
+		case *catalog.Schedule:
+			sv, err1 := types.ParseName("schema", schema)
+			ov, err2 := types.ParseName("schedule", name)
+			if err1 == nil && err2 == nil {
+				consumeTargets = append(consumeTargets, consumeTargetEntry{
+					key:    schema + "." + name,
+					target: authz.ScheduleTarget(sv, ov),
+				})
+			}
 		case *catalog.Table:
 			cols := make([]string, len(d.Columns))
 			for i, col := range d.Columns {
@@ -556,8 +632,207 @@ func snapshotObjects(kv map[string][]byte) ([]eventTargetEntry, []tableAuthInfo,
 			})
 		}
 	}
+	slices.SortFunc(consumeTargets, func(a, b consumeTargetEntry) int {
+		return strings.Compare(a.key, b.key)
+	})
 	slices.SortFunc(tables, func(a, b tableAuthInfo) int {
 		return strings.Compare(a.key, b.key)
 	})
-	return events, tables, nil
+	return events, consumeTargets, tables, nil
+}
+
+func eventWindow(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, done []int, invoked, at int) (lower, upper logentry.LSN) {
+	for _, d := range done {
+		if hi.Ops[d].Ended > invoked {
+			break
+		}
+		if lsn := hi.Committed[d][0]; lsn > lower {
+			lower = lsn
+		}
+	}
+	for _, lsn := range hi.LSNs {
+		if j, ok := hi.CommitOp[lsn]; ok && at >= 0 && idem.Started(hi.Ops, j) > at {
+			if !hi.MultiShard || hi.ShardOf[lsn] == shardmap.MetaID {
+				break
+			}
+			continue
+		}
+		upper = max(upper, lsn)
+	}
+	return lower, max(upper, lower)
+}
+
+func canonicalConsumerKey(name string) string {
+	if strings.Contains(name, ".") {
+		return name
+	}
+	return catalog.PublicName + "." + name
+}
+
+func consumeAllowedAt(sn authObsSnapshot, roles []authz.RoleName, rc history.ConsumeRecord, layout sqlmodel.TenantLayout) (allowed, modelled bool) {
+	tgt, ok := lookupConsumeTarget(sn.consumeTargets, canonicalConsumerKey(rc.Consumer))
+	if !ok {
+		return false, false
+	}
+	tnOpt := opt.None[tenant.Key]()
+	if rc.OneTenant != "" {
+		kt := layout.Keyspace(rc.OneTenant)
+		id, hasID := kt.ID()
+		if !hasID {
+			return false, false
+		}
+		key, err := tenant.Parse(kt.TypeID(), id, "Consume")
+		if err != nil {
+			return false, false
+		}
+		tnOpt = opt.Some(key)
+	}
+	op := authcheck.ConsumeOp{
+		Target:           tgt.target,
+		TargetTenantType: tgt.tenantType,
+		Tenant:           tnOpt,
+	}
+	caller := authcheck.RPCCaller{
+		Scope: authz.UnboundScope(),
+		Roles: roles,
+	}
+	return authcheck.CheckConsume(caller, op, func(rs []authz.RoleName, req authz.RequiredPrivilege) bool {
+		return sn.snap.HasPrivilege(rs, req)
+	}), true
+}
+
+func checkConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, consumes []history.ConsumeRecord, snaps []authObsSnapshot, findings *checkcore.Findings) {
+	if hi == nil || findings == nil || len(consumes) == 0 {
+		return
+	}
+	done := hi.Done()
+	for _, rc := range consumes {
+		switch rc.Kind {
+		case history.ConsumeSubscribed:
+			tokName, hasTok := rc.TokenName.Get()
+			if !hasTok || rc.Subscribed == nil {
+				continue
+			}
+			lower, upper := eventWindow(hi, idem, done, rc.Subscribed.Invoked, rc.At)
+			startIdx := lastSnapAtOrBefore(snaps, lower)
+			endIdx := lastSnapAtOrBefore(snaps, upper)
+			if endIdx < 0 {
+				findings.AddViolation("AU-1", "consume %d on %q succeeded with %q before any auth snapshot", rc.Index, rc.Consumer, tokName)
+				continue
+			}
+			lowerTime := hi.LeaderTime[lower]
+			reqGen, hasReqGen := rc.TokenGen.Get()
+			sawValid := false
+			allDenied := true
+			for k := max(startIdx, 0); k <= endIdx; k++ {
+				sn := snaps[k]
+				intervalStart := snapObservedAt(hi, sn, upper)
+				if k == startIdx && !lowerTime.IsZero() && lowerTime.After(intervalStart) {
+					intervalStart = lowerTime
+				}
+				entry, isLive := lookupToken(sn.tokens, tokName)
+				expired := false
+				if isLive {
+					if exp, ok := entry.ExpiresAt.Get(); ok && !intervalStart.Before(exp) {
+						expired = true
+					}
+				}
+				genMismatch := isLive && hasReqGen && uint64(entry.Generation) != uint64(reqGen)
+				if !isLive || expired || genMismatch {
+					continue
+				}
+				sawValid = true
+				roles := sn.snap.ExpandRoles([]authz.RoleName{entry.Role})
+				allowed, modelled := consumeAllowedAt(sn, roles, rc, hi.TenantLayout)
+				if !modelled || allowed {
+					allDenied = false
+				}
+			}
+			if !sawValid {
+				findings.AddViolation("AU-1", "consume %d on %q succeeded with invalid, expired, or rotated token %q", rc.Index, rc.Consumer, tokName)
+			} else if allDenied {
+				findings.AddViolation("TN-3", "consume %d on %q succeeded with %q without required CONSUME/ANY TENANT privilege", rc.Index, rc.Consumer, tokName)
+			}
+		case history.ConsumeSubscribeFailed:
+			f := rc.SubscribeFailure
+			if f == nil {
+				continue
+			}
+			if f.Code == "internal" {
+				findings.AddViolation("AU-1", "consume %d on %q failed with internal error: %s", rc.Index, rc.Consumer, f.Error)
+				continue
+			}
+			tokName, hasTok := rc.TokenName.Get()
+			if !hasTok {
+				continue
+			}
+			lower, upper := eventWindow(hi, idem, done, f.Invoked, rc.At)
+			startIdx := lastSnapAtOrBefore(snaps, lower)
+			endIdx := lastSnapAtOrBefore(snaps, upper)
+			upperTime := hi.LeaderTime[upper]
+			reqGen, hasReqGen := rc.TokenGen.Get()
+			switch f.Code {
+			case "unauthenticated":
+				if startIdx < 0 || endIdx < 0 {
+					continue
+				}
+				sawInvalid := false
+				for k := startIdx; k <= endIdx; k++ {
+					sn := snaps[k]
+					obsAt := snapObservedAt(hi, sn, upper)
+					entry, isLive := lookupToken(sn.tokens, tokName)
+					if !isLive {
+						sawInvalid = true
+						break
+					}
+					if hasReqGen && uint64(entry.Generation) != uint64(reqGen) {
+						sawInvalid = true
+						break
+					}
+					if exp, ok := entry.ExpiresAt.Get(); ok {
+						intervalEnd := upperTime
+						if k < endIdx {
+							intervalEnd = snapObservedAt(hi, snaps[k+1], upper)
+							if !upperTime.IsZero() && upperTime.Before(intervalEnd) {
+								intervalEnd = upperTime
+							}
+						}
+						if !obsAt.Before(exp) || (!intervalEnd.IsZero() && !intervalEnd.Before(exp)) {
+							sawInvalid = true
+							break
+						}
+					}
+				}
+				if !sawInvalid {
+					findings.AddViolation("AU-1", "consume %d on %q failed with unauthenticated for live unexpired caller %q", rc.Index, rc.Consumer, tokName)
+				}
+			case "permission_denied":
+				if endIdx < 0 {
+					continue
+				}
+				sawLive := false
+				allAllowed := true
+				for k := max(startIdx, 0); k <= endIdx; k++ {
+					sn := snaps[k]
+					entry, isLive := lookupToken(sn.tokens, tokName)
+					if !isLive {
+						continue
+					}
+					sawLive = true
+					roles := sn.snap.ExpandRoles([]authz.RoleName{entry.Role})
+					if slices.Contains(roles, authz.RoleAdmin()) {
+						continue
+					}
+					allowed, modelled := consumeAllowedAt(sn, roles, rc, hi.TenantLayout)
+					if !modelled || !allowed {
+						allAllowed = false
+						break
+					}
+				}
+				if sawLive && allAllowed {
+					findings.AddViolation("AU-1", "consume %d on %q failed with permission_denied for authorized caller %q", rc.Index, rc.Consumer, tokName)
+				}
+			}
+		}
+	}
 }

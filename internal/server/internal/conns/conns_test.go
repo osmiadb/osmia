@@ -39,6 +39,8 @@ func connsGet(tr *http.Transport, p string, results chan<- connsResult) {
 	results <- connsResult{body: string(b), err: errors.Join(err, res.Body.Close())}
 }
 
+func testNow() time.Time { return time.Unix(1000, 0) }
+
 // TestCloseAfterClosesAConnectionOfAnAnswerAfterTheAnswer runs three
 // requests at the limit of the wait after SIGTERM. An HTTP/2 connection
 // carries the request that answers, and another request. An HTTP/1.1
@@ -48,7 +50,7 @@ func connsGet(tr *http.Transport, p string, results chan<- connsResult) {
 // HTTP/2 connection closed.
 func TestCloseAfterClosesAConnectionOfAnAnswerAfterTheAnswer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cs := New()
+		cs := New(testNow)
 		answers := make(chan context.Context, 1)
 		release := make(chan struct{})
 		mux := http.NewServeMux()
@@ -127,7 +129,7 @@ func TestCloseAfterClosesAConnectionOfAnAnswerAfterTheAnswer(t *testing.T) {
 // subsequent EndConsumes leaves the write deadline intact.
 func TestBeginSendReturnsErrorAfterEndConsumes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cs := New()
+		cs := New(testNow)
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		stopCause := errors.New("stop consume")
@@ -156,7 +158,10 @@ func TestBeginSendReturnsErrorAfterEndConsumes(t *testing.T) {
 			if !isSending() {
 				t.Errorf("stream.sending after BeginSend = false, want true")
 			}
-			stream.EndSend()
+			if err := stream.EndSend(nil); err != nil {
+				t.Errorf("EndSend: %v", err)
+				return
+			}
 			if isSending() {
 				t.Errorf("stream.sending after EndSend = true, want false")
 			}
@@ -222,7 +227,7 @@ func TestBeginSendReturnsErrorAfterEndConsumes(t *testing.T) {
 // AttachConsume called after EndConsumes immediately cancels its context.
 func TestStopWaitsForNormalRequestsAndSkipsConsume(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cs := New()
+		cs := New(testNow)
 		stopCause := errors.New("stop consume")
 		promote := make(chan struct{})
 		releaseConsume := make(chan struct{})
@@ -327,7 +332,7 @@ func TestStopWaitsForNormalRequestsAndSkipsConsume(t *testing.T) {
 // request returns.
 func TestStopWaitsUntilNormalRequestReturns(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cs := New()
+		cs := New(testNow)
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		mux := http.NewServeMux()
@@ -396,7 +401,7 @@ func TestStopWaitsUntilNormalRequestReturns(t *testing.T) {
 
 func TestTxStreamEvictionAndStopWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cs := New()
+		cs := New(testNow)
 		evictCause := errors.New("token revoked")
 		secondCause := errors.New("later error")
 		entered := make(chan struct{})
@@ -410,7 +415,9 @@ func TestTxStreamEvictionAndStopWait(t *testing.T) {
 			if err := st.BeginSend(); err != nil {
 				t.Errorf("BeginSend before Evict = %v, want nil", err)
 			}
-			st.EndSend()
+			if err := st.EndSend(nil); err != nil {
+				t.Errorf("EndSend: %v", err)
+			}
 			close(entered)
 			<-txCtx.Done()
 			if !errors.Is(context.Cause(txCtx), evictCause) {
@@ -483,7 +490,7 @@ func TestTxStreamEvictionAndStopWait(t *testing.T) {
 
 func TestConsumeEvictBeforeEndConsumesWins(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cs := New()
+		cs := New(testNow)
 		stopCause := errors.New("server stopping")
 		evictCause := errors.New("token expired")
 		var st *Stream
@@ -542,7 +549,7 @@ func TestConsumeEvictBeforeEndConsumesWins(t *testing.T) {
 
 func TestEvictAfterHTTP2ServeHTTPReturnsDoesNotPanic(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cs := New()
+		cs := New(testNow)
 		streamCh := make(chan *Stream, 1)
 		mux := http.NewServeMux()
 		mux.HandleFunc("GET /tx", func(w http.ResponseWriter, r *http.Request) {
@@ -591,11 +598,13 @@ func TestEvictAfterHTTP2ServeHTTPReturnsDoesNotPanic(t *testing.T) {
 }
 
 type failingDeadlineWriter struct {
-	header   http.Header
-	readErr  error
-	writeErr error
-	reads    int
-	writes   int
+	header         http.Header
+	readErr        error
+	writeErr       error
+	writeClearErr  error
+	reads          int
+	writes         int
+	writeDeadlines []time.Time
 }
 
 func (w *failingDeadlineWriter) Header() http.Header         { return w.header }
@@ -605,13 +614,126 @@ func (w *failingDeadlineWriter) SetReadDeadline(time.Time) error {
 	w.reads++
 	return w.readErr
 }
-func (w *failingDeadlineWriter) SetWriteDeadline(time.Time) error {
+func (w *failingDeadlineWriter) SetWriteDeadline(t time.Time) error {
 	w.writes++
+	w.writeDeadlines = append(w.writeDeadlines, t)
+	if t.IsZero() && w.writeClearErr != nil {
+		return w.writeClearErr
+	}
 	return w.writeErr
 }
 
+func TestEndSendClearsWriteDeadlineOnlyOnNilSendErr(t *testing.T) {
+	evictCause := errors.New("token expired")
+	sendErr := errors.New("stream blocked")
+	clearErr := errors.New("clear write deadline failed")
+
+	// Nil sendErr after Evict armed the grace write deadline clears it back to zero.
+	{
+		cs := New(testNow)
+		fw := &failingDeadlineWriter{header: http.Header{}}
+		var derr error
+		before := testNow()
+		cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, st := cs.AttachTx(r.Context())
+			defer st.Cancel(nil)
+			if err := st.BeginSend(); err != nil {
+				t.Errorf("BeginSend: %v", err)
+				return
+			}
+			if err := st.Evict(evictCause); err != nil {
+				t.Errorf("Evict: %v", err)
+				return
+			}
+			derr = st.EndSend(nil)
+		})).ServeHTTP(fw, httptestRequest(t))
+		if derr != nil {
+			t.Fatalf("EndSend(nil) = %v, want nil", derr)
+		}
+		if len(fw.writeDeadlines) != 2 || fw.writeDeadlines[0].Before(before.Add(EvictWriteGrace)) || !fw.writeDeadlines[1].IsZero() {
+			t.Fatalf("write deadlines = %v, want [>= %v, zero]", fw.writeDeadlines, before.Add(EvictWriteGrace))
+		}
+	}
+
+	// Non-nil sendErr leaves the grace write deadline armed so stalled HTTP/2
+	// DATA bytes unblock when the grace window expires.
+	{
+		cs := New(testNow)
+		fw := &failingDeadlineWriter{header: http.Header{}}
+		var derr error
+		before := testNow()
+		cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, st := cs.AttachTx(r.Context())
+			defer st.Cancel(nil)
+			if err := st.BeginSend(); err != nil {
+				t.Errorf("BeginSend: %v", err)
+				return
+			}
+			if err := st.Evict(evictCause); err != nil {
+				t.Errorf("Evict: %v", err)
+				return
+			}
+			derr = st.EndSend(sendErr)
+		})).ServeHTTP(fw, httptestRequest(t))
+		if derr != nil {
+			t.Fatalf("EndSend(sendErr) = %v, want nil", derr)
+		}
+		if len(fw.writeDeadlines) != 1 || fw.writeDeadlines[0].Before(before.Add(EvictWriteGrace)) {
+			t.Fatalf("write deadlines = %v, want [>= %v] only", fw.writeDeadlines, before.Add(EvictWriteGrace))
+		}
+	}
+
+	// Clear error is returned to the caller.
+	{
+		cs := New(testNow)
+		fw := &failingDeadlineWriter{header: http.Header{}, writeClearErr: clearErr}
+		var derr error
+		cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, st := cs.AttachTx(r.Context())
+			defer st.Cancel(nil)
+			if err := st.BeginSend(); err != nil {
+				t.Errorf("BeginSend: %v", err)
+				return
+			}
+			if err := st.Evict(evictCause); err != nil {
+				t.Errorf("Evict: %v", err)
+				return
+			}
+			derr = st.EndSend(nil)
+		})).ServeHTTP(fw, httptestRequest(t))
+		if !errors.Is(derr, clearErr) {
+			t.Fatalf("EndSend(nil) error = %v, want %v", derr, clearErr)
+		}
+	}
+
+	// After ServeHTTP completes (req.done == true), EndSend(nil) skips clearing.
+	{
+		cs := New(testNow)
+		fw := &failingDeadlineWriter{header: http.Header{}}
+		var st *Stream
+		before := testNow()
+		cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, st = cs.AttachTx(r.Context())
+			if err := st.BeginSend(); err != nil {
+				t.Errorf("BeginSend: %v", err)
+				return
+			}
+			if err := st.Evict(evictCause); err != nil {
+				t.Errorf("Evict: %v", err)
+			}
+		})).ServeHTTP(fw, httptestRequest(t))
+		defer st.Cancel(nil)
+		if derr := st.EndSend(nil); derr != nil {
+			t.Fatalf("post-done EndSend(nil) = %v, want nil", derr)
+		}
+		if len(fw.writeDeadlines) != 1 || fw.writeDeadlines[0].Before(before.Add(EvictWriteGrace)) {
+			t.Fatalf("post-done write deadlines = %v, want [>= %v] only", fw.writeDeadlines, before.Add(EvictWriteGrace))
+		}
+	}
+}
+
 func TestEvictReturnsDeadlineErrorAndSkipsAfterDone(t *testing.T) {
-	cs := New()
+	cs := New(testNow)
 	readErr := errors.New("read deadline failed")
 	writeErr := errors.New("write deadline failed")
 	evictCause := errors.New("token revoked")
@@ -651,7 +773,7 @@ func TestEvictReturnsDeadlineErrorAndSkipsAfterDone(t *testing.T) {
 }
 
 func TestAttachConsumeAfterEndConsumesReturnsDeadlineError(t *testing.T) {
-	cs := New()
+	cs := New(testNow)
 	if err := cs.EndConsumes(); err != nil {
 		t.Fatalf("EndConsumes: %v", err)
 	}

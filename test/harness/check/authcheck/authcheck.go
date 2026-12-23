@@ -241,7 +241,7 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 				findings.AddViolation("AU-1", "operation %d failed with %s for caller %q holding role admin", op.ID, authErrLabel(op), tok)
 			case isPerm && obs.Privilege == checkcore.PrivilegeDenied:
 				denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisInsufficientPrivilege)
-			case isPerm && obs.Privilege == checkcore.PrivilegeAllowed && !op.Request.Key().IsSome():
+			case isPerm && obs.Privilege == checkcore.PrivilegeAllowed && !keyMayExist(h.Ops, i):
 				findings.AddViolation("AU-1", "operation %d failed with %s for authorized caller %q", op.ID, authErrLabel(op), tok)
 			case isPerm && obs.Privilege == checkcore.PrivilegeNotModelled:
 				notModelled++
@@ -269,9 +269,11 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 				}
 			}
 		}
-		if checkcore.Replayed(op) {
-			if obs, hasObs := h.AuthObs[i]; hasObs && obs.Privilege == checkcore.PrivilegeDenied {
+		if obs, hasObs := h.AuthObs[i]; hasObs && obs.Privilege == checkcore.PrivilegeDenied {
+			if checkcore.Replayed(op) {
 				findings.AddViolation("TN-3", "operation %d replayed with %q after required privilege was revoked", op.ID, tok)
+			} else {
+				findings.AddViolation("TN-3", "operation %d succeeded with %q without required privilege", op.ID, tok)
 			}
 		}
 		if i >= len(h.Statements) {
@@ -306,6 +308,40 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 		findings.AddScenes(checkcore.Scenes{SceneMode3SysviewReadOK: counters.mode3OK})
 	}
 	return denials
+}
+
+// keyMayExist reports whether operation i's idempotency key may already have
+// been recorded by another non-failing operation in the same tenant that
+// started at or before operation i ended.
+func keyMayExist(ops []history.Op, i int) bool {
+	op := ops[i]
+	if op.Request == nil {
+		return false
+	}
+	key, hasKey := op.Request.Key().Get()
+	if !hasKey {
+		return false
+	}
+	for j, other := range ops {
+		if j == i || other.Request == nil {
+			continue
+		}
+		if other.Request.Tenant != op.Request.Tenant {
+			continue
+		}
+		otherKey, hasOther := other.Request.Key().Get()
+		if !hasOther || otherKey != key {
+			continue
+		}
+		if op.Ended >= 0 && other.Invoked > op.Ended {
+			continue
+		}
+		if other.Outcome == history.Fail {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func authErrLabel(op history.Op) string {

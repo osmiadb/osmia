@@ -29,9 +29,7 @@ const (
 	AuthOrdersTable    = "auth_orders"
 	AuthTenOrdersTable = "auth_t_orders"
 	AuthDynTable       = "auth_dyn_tbl"
-	AuthStream         = CwWorkStream
 	AuthConsumer       = CwWorkName
-	AuthTenStream      = CwWorkStream
 	AuthTenConsumer    = CwWorkName
 	AuthOutboxStream   = OutboxDropStream
 
@@ -68,15 +66,17 @@ const (
 	// AuthUnplannedOpsPerWorker is the number of generated operations per
 	// unplanned worker in each auth load run.
 	AuthUnplannedOpsPerWorker = 6
+	// AuthUnplannedMarkerBase is the starting marker ID for unplanned
+	// concurrent auth operations.
+	AuthUnplannedMarkerBase int64 = 100000
 )
 
 const (
-	authSetupMarkerBase     int64 = 100
-	authWorker0Base         int64 = 10000
-	authWorker1Base         int64 = 20000
-	authWorker2Base         int64 = 30000
-	authPhase2MarkerBase    int64 = 40000
-	authUnplannedMarkerBase int64 = 100000
+	authSetupMarkerBase  int64 = 100
+	authWorker0Base      int64 = 10000
+	authWorker1Base      int64 = 20000
+	authWorker2Base      int64 = 30000
+	authPhase2MarkerBase int64 = 40000
 )
 
 // AuthDynRoles lists the dynamic roles shared and contested across unplanned
@@ -98,22 +98,7 @@ type AuthTokenSpec struct {
 	ExpiresAt opt.Val[time.Time]
 }
 
-// AuthUnplannedKind identifies the kind of one seed-driven operation in the
-// concurrent unplanned auth phase.
-type AuthUnplannedKind uint8
-
-const (
-	AuthOpGrant AuthUnplannedKind = iota + 1
-	AuthOpRevoke
-	AuthOpAlterToken
-	AuthOpDropCreateToken
-	AuthOpRead
-	AuthOpWrite
-	AuthOpReplay
-	AuthOpStreamOpenClose
-)
-
-// AuthReadShape identifies which SELECT shape an AuthOpRead executes.
+// AuthReadShape identifies which SELECT shape an AuthReadAction executes.
 type AuthReadShape uint8
 
 const (
@@ -125,24 +110,237 @@ const (
 	AuthReadMode3Outbox
 )
 
+// AuthCaller is the sealed selector for the credential used by an unplanned
+// read, write, replay, or Consume operation.
+type AuthCaller interface {
+	acceptAuthCaller(authCallerVisitor)
+}
+
+// AuthCallerDynCurrent selects the current credential of dynamic slot TokenSlot.
+//
+//exhaustruct:enforce
+type AuthCallerDynCurrent struct {
+	TokenSlot int
+}
+
+// AuthCallerDynStale selects the prior credential of dynamic slot TokenSlot
+// when available, falling back to its current credential otherwise.
+//
+//exhaustruct:enforce
+type AuthCallerDynStale struct {
+	TokenSlot int
+}
+
+// AuthCallerReadAll selects the read_all token.
+//
+//exhaustruct:enforce
+type AuthCallerReadAll struct{}
+
+// AuthCallerMonitor selects the monitor token.
+//
+//exhaustruct:enforce
+type AuthCallerMonitor struct{}
+
+func (AuthCallerDynCurrent) acceptAuthCaller(v authCallerVisitor) { v.dynCurrent() }
+func (AuthCallerDynStale) acceptAuthCaller(v authCallerVisitor)   { v.dynStale() }
+func (AuthCallerReadAll) acceptAuthCaller(v authCallerVisitor)    { v.readAll() }
+func (AuthCallerMonitor) acceptAuthCaller(v authCallerVisitor)    { v.monitor() }
+
+type authCallerVisitor interface {
+	dynCurrent()
+	dynStale()
+	readAll()
+	monitor()
+}
+
+// AuthCallerCases holds one handler for each AuthCaller variant.
+//
+//exhaustruct:enforce
+type AuthCallerCases[R any] struct {
+	DynCurrent func(AuthCallerDynCurrent) R
+	DynStale   func(AuthCallerDynStale) R
+	ReadAll    func(AuthCallerReadAll) R
+	Monitor    func(AuthCallerMonitor) R
+}
+
+type authCallerMatcher[R any] struct {
+	caller AuthCaller
+	cases  AuthCallerCases[R]
+	out    R
+}
+
+func (m *authCallerMatcher[R]) dynCurrent() {
+	m.out = m.cases.DynCurrent(m.caller.(AuthCallerDynCurrent))
+}
+func (m *authCallerMatcher[R]) dynStale() {
+	m.out = m.cases.DynStale(m.caller.(AuthCallerDynStale))
+}
+func (m *authCallerMatcher[R]) readAll() { m.out = m.cases.ReadAll(m.caller.(AuthCallerReadAll)) }
+func (m *authCallerMatcher[R]) monitor() { m.out = m.cases.Monitor(m.caller.(AuthCallerMonitor)) }
+
+// MatchAuthCaller dispatches exhaustively over c.
+func MatchAuthCaller[R any](c AuthCaller, cases AuthCallerCases[R]) R {
+	m := &authCallerMatcher[R]{caller: c, cases: cases}
+	c.acceptAuthCaller(m)
+	return m.out
+}
+
+func authCallerFingerprint(c AuthCaller) string {
+	return MatchAuthCaller(c, AuthCallerCases[string]{
+		DynCurrent: func(v AuthCallerDynCurrent) string { return fmt.Sprintf("cur:%d", v.TokenSlot) },
+		DynStale:   func(v AuthCallerDynStale) string { return fmt.Sprintf("stale:%d", v.TokenSlot) },
+		ReadAll:    func(AuthCallerReadAll) string { return "read_all" },
+		Monitor:    func(AuthCallerMonitor) string { return "monitor" },
+	})
+}
+
+// AuthUnplannedAction is the sealed set of operation shapes generated for the
+// concurrent unplanned auth phase. Each variant carries only its own fields.
+type AuthUnplannedAction interface {
+	acceptAuthAction(authActionVisitor)
+}
+
+// AuthGrantAction grants Priv on Target to the dynamic role at RoleSlot.
+//
+//exhaustruct:enforce
+type AuthGrantAction struct {
+	RoleSlot int
+	Priv     string
+	Target   string
+}
+
+// AuthRevokeAction revokes Priv on Target from the dynamic role at RoleSlot.
+//
+//exhaustruct:enforce
+type AuthRevokeAction struct {
+	RoleSlot int
+	Priv     string
+	Target   string
+}
+
+// AuthAlterTokenAction rotates the credential in dynamic slot Slot.
+//
+//exhaustruct:enforce
+type AuthAlterTokenAction struct {
+	Slot int
+}
+
+// AuthDropCreateTokenAction drops and recreates the credential in dynamic slot
+// Slot under a fresh token name.
+//
+//exhaustruct:enforce
+type AuthDropCreateTokenAction struct {
+	Slot int
+}
+
+// AuthReadAction runs SELECT shape Shape as Caller.
+//
+//exhaustruct:enforce
+type AuthReadAction struct {
+	Caller AuthCaller
+	Shape  AuthReadShape
+}
+
+// AuthWriteAction inserts RowID into AuthDynTable under idempotency key Key as
+// Caller.
+//
+//exhaustruct:enforce
+type AuthWriteAction struct {
+	Caller AuthCaller
+	RowID  int64
+	Key    string
+}
+
+// AuthReplayAction replays the AuthWriteAction at index ReplayOf in
+// AuthLoadPlan.Unplanned as Caller.
+//
+//exhaustruct:enforce
+type AuthReplayAction struct {
+	Caller   AuthCaller
+	ReplayOf int
+}
+
+// AuthStreamOpenCloseAction opens and closes a Consume stream as Caller.
+//
+//exhaustruct:enforce
+type AuthStreamOpenCloseAction struct {
+	Caller AuthCaller
+}
+
+func (AuthGrantAction) acceptAuthAction(v authActionVisitor)           { v.grant() }
+func (AuthRevokeAction) acceptAuthAction(v authActionVisitor)          { v.revoke() }
+func (AuthAlterTokenAction) acceptAuthAction(v authActionVisitor)      { v.alterToken() }
+func (AuthDropCreateTokenAction) acceptAuthAction(v authActionVisitor) { v.dropCreateToken() }
+func (AuthReadAction) acceptAuthAction(v authActionVisitor)            { v.read() }
+func (AuthWriteAction) acceptAuthAction(v authActionVisitor)           { v.write() }
+func (AuthReplayAction) acceptAuthAction(v authActionVisitor)          { v.replay() }
+func (AuthStreamOpenCloseAction) acceptAuthAction(v authActionVisitor) { v.streamOpenClose() }
+
+type authActionVisitor interface {
+	grant()
+	revoke()
+	alterToken()
+	dropCreateToken()
+	read()
+	write()
+	replay()
+	streamOpenClose()
+}
+
+// AuthUnplannedActionCases holds one handler for each AuthUnplannedAction
+// variant.
+//
+//exhaustruct:enforce
+type AuthUnplannedActionCases[R any] struct {
+	Grant           func(AuthGrantAction) R
+	Revoke          func(AuthRevokeAction) R
+	AlterToken      func(AuthAlterTokenAction) R
+	DropCreateToken func(AuthDropCreateTokenAction) R
+	Read            func(AuthReadAction) R
+	Write           func(AuthWriteAction) R
+	Replay          func(AuthReplayAction) R
+	StreamOpenClose func(AuthStreamOpenCloseAction) R
+}
+
+type authActionMatcher[R any] struct {
+	action AuthUnplannedAction
+	cases  AuthUnplannedActionCases[R]
+	out    R
+}
+
+func (m *authActionMatcher[R]) grant() { m.out = m.cases.Grant(m.action.(AuthGrantAction)) }
+func (m *authActionMatcher[R]) revoke() {
+	m.out = m.cases.Revoke(m.action.(AuthRevokeAction))
+}
+func (m *authActionMatcher[R]) alterToken() {
+	m.out = m.cases.AlterToken(m.action.(AuthAlterTokenAction))
+}
+func (m *authActionMatcher[R]) dropCreateToken() {
+	m.out = m.cases.DropCreateToken(m.action.(AuthDropCreateTokenAction))
+}
+func (m *authActionMatcher[R]) read()   { m.out = m.cases.Read(m.action.(AuthReadAction)) }
+func (m *authActionMatcher[R]) write()  { m.out = m.cases.Write(m.action.(AuthWriteAction)) }
+func (m *authActionMatcher[R]) replay() { m.out = m.cases.Replay(m.action.(AuthReplayAction)) }
+func (m *authActionMatcher[R]) streamOpenClose() {
+	m.out = m.cases.StreamOpenClose(m.action.(AuthStreamOpenCloseAction))
+}
+
 // AuthUnplannedOp describes one seed-driven operation generated for a
 // concurrent worker in the unplanned phase of an auth load run.
+//
+//exhaustruct:enforce
 type AuthUnplannedOp struct {
-	Worker     int
-	Seq        int
-	Marker     int64
-	Kind       AuthUnplannedKind
-	RoleSlot   int
-	TokenSlot  int
-	Target     string
-	Priv       string
-	ReadShape  AuthReadShape
-	RowID      int64
-	Key        string
-	ReplayOf   int
-	StaleToken bool
-	UseReadAll bool
-	UseMonitor bool
+	Worker int
+	Seq    int
+	Marker int64
+	Action AuthUnplannedAction
+}
+
+// Match dispatches exhaustively over op.Action.
+func (op AuthUnplannedOp) Match[R any](cases AuthUnplannedActionCases[R]) R {
+	m := &authActionMatcher[R]{action: op.Action, cases: cases}
+	op.Action.acceptAuthAction(m)
+	return m.out
 }
 
 // AuthInitGrant records one seed-chosen initial grant applied to a dynamic
@@ -160,8 +358,6 @@ type AuthLoadPlan struct {
 	RunIndex        int
 	KillLife0       bool
 	DropTokenChange bool
-	CheckDiskFull   bool
-	CheckFenceHeld  bool
 	TokenSpecs      []AuthTokenSpec
 	ExpiryTime      time.Time
 	InitGrants      []AuthInitGrant
@@ -178,10 +374,33 @@ func (p AuthLoadPlan) Fingerprint() string {
 		fmt.Fprintf(&b, "g:%s:%s:%s;", g.Role, g.Priv, g.Target)
 	}
 	for _, op := range p.Unplanned {
-		fmt.Fprintf(&b, "o:%d:%d:%d:%d:%d:%s:%s:%d:%d:%t:%t:%t;",
-			op.Worker, op.Seq, op.Kind, op.RoleSlot, op.TokenSlot,
-			op.Target, op.Priv, op.ReadShape, op.ReplayOf,
-			op.StaleToken, op.UseReadAll, op.UseMonitor)
+		detail := op.Match(AuthUnplannedActionCases[string]{
+			Grant: func(a AuthGrantAction) string {
+				return fmt.Sprintf("grant:%d:%s:%s", a.RoleSlot, a.Priv, a.Target)
+			},
+			Revoke: func(a AuthRevokeAction) string {
+				return fmt.Sprintf("revoke:%d:%s:%s", a.RoleSlot, a.Priv, a.Target)
+			},
+			AlterToken: func(a AuthAlterTokenAction) string {
+				return fmt.Sprintf("alter:%d", a.Slot)
+			},
+			DropCreateToken: func(a AuthDropCreateTokenAction) string {
+				return fmt.Sprintf("dropcreate:%d", a.Slot)
+			},
+			Read: func(a AuthReadAction) string {
+				return fmt.Sprintf("read:%s:%d", authCallerFingerprint(a.Caller), a.Shape)
+			},
+			Write: func(a AuthWriteAction) string {
+				return fmt.Sprintf("write:%s:%d:%s", authCallerFingerprint(a.Caller), a.RowID, a.Key)
+			},
+			Replay: func(a AuthReplayAction) string {
+				return fmt.Sprintf("replay:%s:%d", authCallerFingerprint(a.Caller), a.ReplayOf)
+			},
+			StreamOpenClose: func(a AuthStreamOpenCloseAction) string {
+				return fmt.Sprintf("stream:%s", authCallerFingerprint(a.Caller))
+			},
+		})
+		fmt.Fprintf(&b, "o:%d:%d:%s;", op.Worker, op.Seq, detail)
 	}
 	return b.String()
 }
@@ -191,26 +410,46 @@ var (
 	authDynPrivs  = []string{"SELECT", "INSERT", "UPDATE", "DELETE"}
 )
 
-func pickAuthOpKind(rng *rand.Rand, hasPriorWrite bool) AuthUnplannedKind {
+type authOpChoice uint8
+
+const (
+	authChoiceGrant authOpChoice = iota + 1
+	authChoiceRevoke
+	authChoiceAlterToken
+	authChoiceDropCreateToken
+	authChoiceRead
+	authChoiceWrite
+	authChoiceReplay
+	authChoiceStreamOpenClose
+)
+
+func pickAuthOpChoice(rng *rand.Rand, hasPriorWrite bool) authOpChoice {
 	n := rng.IntN(100)
 	switch {
 	case n < 15:
-		return AuthOpGrant
+		return authChoiceGrant
 	case n < 30:
-		return AuthOpRevoke
+		return authChoiceRevoke
 	case n < 42:
-		return AuthOpAlterToken
+		return authChoiceAlterToken
 	case n < 50:
-		return AuthOpDropCreateToken
+		return authChoiceDropCreateToken
 	case n < 70:
-		return AuthOpRead
+		return authChoiceRead
 	case n < 85:
-		return AuthOpWrite
+		return authChoiceWrite
 	case n < 93 && hasPriorWrite:
-		return AuthOpReplay
+		return authChoiceReplay
 	default:
-		return AuthOpStreamOpenClose
+		return authChoiceStreamOpenClose
 	}
+}
+
+func pickDynCaller(rng *rand.Rand, slot, staleDenom int) AuthCaller {
+	if rng.IntN(staleDenom) == 0 {
+		return AuthCallerDynStale{TokenSlot: slot}
+	}
+	return AuthCallerDynCurrent{TokenSlot: slot}
 }
 
 func authGrantSQL(role, priv, target string) string {
@@ -281,71 +520,81 @@ func NewAuthLoad(seed uint64, runIndex int) AuthLoadPlan {
 	totalOps := AuthUnplannedWorkers * AuthUnplannedOpsPerWorker
 	unplanned := make([]AuthUnplannedOp, 0, totalOps)
 	priorWrites := make([][]int, AuthUnplannedWorkers)
-	nextMarker := authUnplannedMarkerBase
+	nextMarker := AuthUnplannedMarkerBase
 	for w := range AuthUnplannedWorkers {
 		for seq := range AuthUnplannedOpsPerWorker {
 			opIdx := len(unplanned)
-			kind := pickAuthOpKind(rng, len(priorWrites[w]) > 0)
-			op := AuthUnplannedOp{
-				Worker:    w,
-				Seq:       seq,
-				Marker:    nextMarker,
-				Kind:      kind,
-				RoleSlot:  rng.IntN(len(dynRoles)),
-				TokenSlot: w,
-				ReplayOf:  -1,
-			}
+			choice := pickAuthOpChoice(rng, len(priorWrites[w]) > 0)
+			marker := nextMarker
 			nextMarker++
-			switch kind {
-			case AuthOpGrant, AuthOpRevoke:
+			var action AuthUnplannedAction
+			switch choice {
+			case authChoiceGrant, authChoiceRevoke:
+				roleSlot := rng.IntN(len(dynRoles))
 				pick := rng.IntN(10)
+				var priv, target string
 				switch {
 				case pick < 2:
-					op.Priv = "CONSUME"
-					op.Target = AuthConsumer
+					priv = "CONSUME"
+					target = AuthConsumer
 				case pick < 4:
-					op.Priv = "ANY TENANT"
-					op.Target = AuthTenantType
+					priv = "ANY TENANT"
+					target = AuthTenantType
 				default:
-					op.Priv = authDynPrivs[rng.IntN(len(authDynPrivs))]
-					op.Target = authDynTables[rng.IntN(len(authDynTables))]
+					priv = authDynPrivs[rng.IntN(len(authDynPrivs))]
+					target = authDynTables[rng.IntN(len(authDynTables))]
 				}
-			case AuthOpAlterToken, AuthOpDropCreateToken:
+				if choice == authChoiceGrant {
+					action = AuthGrantAction{RoleSlot: roleSlot, Priv: priv, Target: target}
+				} else {
+					action = AuthRevokeAction{RoleSlot: roleSlot, Priv: priv, Target: target}
+				}
+			case authChoiceAlterToken:
 				// Each worker owns its own token slot to prevent duplicate
 				// generation races against authobs while sharing roles/tables.
-				op.TokenSlot = w
-				op.RoleSlot = w
-			case AuthOpRead:
-				op.TokenSlot = rng.IntN(len(dynRoles))
-				op.RoleSlot = op.TokenSlot
-				op.ReadShape = AuthReadShape(1 + rng.IntN(6))
-				op.StaleToken = rng.IntN(5) == 0
-				if op.ReadShape == AuthReadMode3Fences || op.ReadShape == AuthReadMode3Outbox {
-					mode := rng.IntN(3)
-					op.UseReadAll = mode == 1
-					op.UseMonitor = mode == 2
-					if op.UseReadAll || op.UseMonitor {
-						op.StaleToken = false
+				action = AuthAlterTokenAction{Slot: w}
+			case authChoiceDropCreateToken:
+				action = AuthDropCreateTokenAction{Slot: w}
+			case authChoiceRead:
+				slot := rng.IntN(len(dynRoles))
+				shape := AuthReadShape(1 + rng.IntN(6))
+				caller := pickDynCaller(rng, slot, 5)
+				if shape == AuthReadMode3Fences || shape == AuthReadMode3Outbox {
+					switch rng.IntN(3) {
+					case 1:
+						caller = AuthCallerReadAll{}
+					case 2:
+						caller = AuthCallerMonitor{}
 					}
 				}
-			case AuthOpWrite:
-				op.TokenSlot = rng.IntN(len(dynRoles))
-				op.RoleSlot = op.TokenSlot
-				op.RowID = int64(opIdx + 1)
-				op.Key = fmt.Sprintf("auth-dyn-k-%d-%d", runIndex, opIdx)
-				op.StaleToken = rng.IntN(5) == 0
+				action = AuthReadAction{Caller: caller, Shape: shape}
+			case authChoiceWrite:
+				slot := rng.IntN(len(dynRoles))
+				action = AuthWriteAction{
+					Caller: pickDynCaller(rng, slot, 5),
+					RowID:  int64(opIdx + 1),
+					Key:    fmt.Sprintf("auth-dyn-k-%d-%d", runIndex, opIdx),
+				}
 				priorWrites[w] = append(priorWrites[w], opIdx)
-			case AuthOpReplay:
+			case authChoiceReplay:
+				slot := rng.IntN(len(dynRoles))
 				srcIdx := priorWrites[w][rng.IntN(len(priorWrites[w]))]
-				op.ReplayOf = srcIdx
-				op.TokenSlot = rng.IntN(len(dynRoles))
-				op.RoleSlot = op.TokenSlot
-				op.StaleToken = rng.IntN(4) == 0
-			case AuthOpStreamOpenClose:
-				op.TokenSlot = rng.IntN(len(dynRoles))
-				op.RoleSlot = op.TokenSlot
+				action = AuthReplayAction{
+					Caller:   pickDynCaller(rng, slot, 4),
+					ReplayOf: srcIdx,
+				}
+			case authChoiceStreamOpenClose:
+				slot := rng.IntN(len(dynRoles))
+				action = AuthStreamOpenCloseAction{
+					Caller: pickDynCaller(rng, slot, 4),
+				}
 			}
-			unplanned = append(unplanned, op)
+			unplanned = append(unplanned, AuthUnplannedOp{
+				Worker: w,
+				Seq:    seq,
+				Marker: marker,
+				Action: action,
+			})
 		}
 	}
 
@@ -354,8 +603,6 @@ func NewAuthLoad(seed uint64, runIndex int) AuthLoadPlan {
 		RunIndex:        runIndex,
 		KillLife0:       runIndex%2 == 1,
 		DropTokenChange: rng.IntN(2) == 0,
-		CheckDiskFull:   true,
-		CheckFenceHeld:  true,
 		ExpiryTime:      expAt,
 		TokenSpecs:      tokenSpecs,
 		InitGrants:      initGrants,
@@ -540,6 +787,31 @@ func AuthDiskFullRevokeMarkers() (duringFull, afterRestore int64) {
 	return authWorker2Base + 3, authWorker2Base + 7
 }
 
+// AuthDiskFullAliveEmitOp emits one event to ConsumerStreams[0] in
+// AuthDiskTenant after disk space is restored so the held Consume stream
+// proves deterministically it survived the rejected REVOKE.
+func AuthDiskFullAliveEmitOp() TxOp {
+	return ExecuteTxOp(AuthDiskTenant,
+		history.Step{
+			SQL:    "EMIT INTO " + ConsumerStreams[0].Name + " (type, payload) VALUES ($p1, $p2)",
+			Params: []history.Value{history.StringValue("df-alive"), history.BytesValue([]byte{0x02})},
+		},
+		MarkerStepIn(AuthDiskTenant, authWorker2Base+8),
+	)
+}
+
+// AuthDiskFullAckOp acknowledges receipt on AuthConsumer in AuthDiskTenant so
+// the liveness probe event leaves no unsettled delivery behind.
+func AuthDiskFullAckOp(receipt string) TxOp {
+	return ExecuteTxOp(AuthDiskTenant,
+		history.Step{
+			SQL:    "ACK ON " + AuthConsumer + " $p1",
+			Params: []history.Value{history.StringValue(receipt)},
+		},
+		MarkerStepIn(AuthDiskTenant, authWorker2Base+9),
+	)
+}
+
 // AuthRotateSeedOp returns the keyed ExecuteTx committed by t_tok_rot before
 // token rotation.
 func AuthRotateSeedOp() TxOp {
@@ -590,18 +862,19 @@ func AuthDropOutboxSQL() string {
 	return "DROP OUTBOX TO TENANT " + AuthTenantType + " '" + AuthDstTenant + "'"
 }
 
-// AuthUnplannedDDLOp builds the admin DDL op for an unplanned grant or revoke.
-func AuthUnplannedDDLOp(op AuthUnplannedOp) TxOp {
-	role := AuthDynRoles()[op.RoleSlot]
-	if op.Kind == AuthOpGrant {
-		return AuthDDLOp(op.Marker, authGrantSQL(role, op.Priv, op.Target))
-	}
-	return AuthDDLOp(op.Marker, authRevokeSQL(role, op.Priv, op.Target))
+// AuthGrantDDLOp builds the admin DDL op for an unplanned grant.
+func AuthGrantDDLOp(marker int64, a AuthGrantAction) TxOp {
+	return AuthDDLOp(marker, authGrantSQL(AuthDynRoles()[a.RoleSlot], a.Priv, a.Target))
 }
 
-// AuthUnplannedReadOp builds the Query op for an AuthOpRead.
-func AuthUnplannedReadOp(op AuthUnplannedOp) TxOp {
-	switch op.ReadShape {
+// AuthRevokeDDLOp builds the admin DDL op for an unplanned revoke.
+func AuthRevokeDDLOp(marker int64, a AuthRevokeAction) TxOp {
+	return AuthDDLOp(marker, authRevokeSQL(AuthDynRoles()[a.RoleSlot], a.Priv, a.Target))
+}
+
+// AuthUnplannedReadOp builds the Query op for an AuthReadAction.
+func AuthUnplannedReadOp(shape AuthReadShape) TxOp {
+	switch shape {
 	case AuthReadCustomers:
 		return QueryStepOp("", history.Step{SQL: "SELECT id FROM " + AuthCustomersTable + " ORDER BY id"})
 	case AuthReadOrders:
@@ -615,19 +888,19 @@ func AuthUnplannedReadOp(op AuthUnplannedOp) TxOp {
 	case AuthReadMode3Outbox:
 		return AuthMode3OutboxQuery()
 	default:
-		panic(fmt.Sprintf("unknown AuthReadShape %d", op.ReadShape))
+		panic(fmt.Sprintf("unknown AuthReadShape %d", shape))
 	}
 }
 
-// AuthUnplannedWriteOp builds the keyed ExecuteTx op for an AuthOpWrite (and
-// is reused verbatim for AuthOpReplay).
-func AuthUnplannedWriteOp(op AuthUnplannedOp) TxOp {
+// AuthUnplannedWriteOp builds the keyed ExecuteTx op for an AuthWriteAction
+// (and is reused verbatim for AuthReplayAction).
+func AuthUnplannedWriteOp(marker int64, a AuthWriteAction) TxOp {
 	tx := ExecuteTxOp("",
-		history.Step{SQL: fmt.Sprintf("INSERT INTO %s (id, v) VALUES (%d, %d)", AuthDynTable, op.RowID, op.RowID*10)},
-		MarkerStep(op.Marker),
+		history.Step{SQL: fmt.Sprintf("INSERT INTO %s (id, v) VALUES (%d, %d)", AuthDynTable, a.RowID, a.RowID*10)},
+		MarkerStep(marker),
 	)
 	ex, _ := tx.ExecuteTx()
-	ex.Idempotency = opt.Some(BatchIdempotency{Key: op.Key, TTLSeconds: LongTTLSeconds})
+	ex.Idempotency = opt.Some(BatchIdempotency{Key: a.Key, TTLSeconds: LongTTLSeconds})
 	tx.Body = ex
 	return tx
 }

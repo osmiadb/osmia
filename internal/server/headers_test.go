@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
@@ -93,7 +94,7 @@ func TestMinCatalogVersionReturnsLeaderUnavailableWhileStartingOrStopping(t *tes
 	}
 	h, _, _ := testHalter()
 	d := Deps{Config: config.Config{InMemory: true}, Logger: logging.New(io.Discard, slog.LevelInfo), Halt: h}
-	cs := conns.New()
+	cs := conns.New(clock.Real{}.Now)
 	cg := consumegate.New(d.MaxConsumeStreams)
 	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
 	sessions := session.New(d.Clock)

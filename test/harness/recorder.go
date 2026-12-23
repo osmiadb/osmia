@@ -199,6 +199,13 @@ func (r *recorder) history() []history.Event {
 	return append([]history.Event(nil), r.events...)
 }
 
+// eventCount returns the number of events recorded so far.
+func (r *recorder) eventCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.events)
+}
+
 // err returns the first error of a write to the sink, or nil.
 func (r *recorder) err() error {
 	r.mu.Lock()

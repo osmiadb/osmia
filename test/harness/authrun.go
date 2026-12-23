@@ -83,6 +83,7 @@ func (a authIdentity) applyRequest(req *history.Request) {
 
 func (a authIdentity) applyConsume(rc history.ConsumeRecord) history.ConsumeRecord {
 	rc.TokenName = a.tokenName
+	rc.TokenGen = a.tokenGen
 	if len(a.roleNames) > 0 {
 		rc.RoleNames = slices.Clone(a.roleNames)
 		return rc
@@ -301,15 +302,16 @@ func deriveNamedToken(seed uint64, stream uint64) (fencetoken.BearerSecret, stri
 
 type authSubHandle struct {
 	stream interface {
+		Send(*osmiav1.ConsumeRequest) error
 		Receive() (*osmiav1.ConsumeResponse, error)
 		Close() error
 	}
 }
 
-func openSubscribedConsume(ctx context.Context, c *serverClient, target, tn string) (*authSubHandle, error) {
+func openSubscribedConsume(ctx context.Context, c *serverClient, target, tn string) (*authSubHandle, *osmiav1.SubscribeResult, error) {
 	st, err := c.db.Consume(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	initMsg := &osmiav1.SubscribeInit{Target: target}
 	if tn != "" {
@@ -317,18 +319,19 @@ func openSubscribedConsume(ctx context.Context, c *serverClient, target, tn stri
 	}
 	if err := st.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: initMsg}}); err != nil {
 		_ = st.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	msg, err := st.Receive()
 	if err != nil {
 		_ = st.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	if msg.GetSubscribed() == nil {
+	sub := msg.GetSubscribed()
+	if sub == nil {
 		_ = st.Close()
-		return nil, fmt.Errorf("Consume(%q) first frame was %T, want SubscribeResult", target, msg.GetResult())
+		return nil, nil, fmt.Errorf("Consume(%q) first frame was %T, want SubscribeResult", target, msg.GetResult())
 	}
-	return &authSubHandle{stream: st}, nil
+	return &authSubHandle{stream: st}, sub, nil
 }
 
 func (h *authSubHandle) awaitEnd() error {
@@ -453,22 +456,13 @@ func runAuthDiskFullHeldStreamRevoke(ctx context.Context, p0 *serverProcess, new
 		return err
 	}
 	defer dfClient.close()
-	subDF, err := openSubscribedConsume(ctx, dfClient, workload.AuthConsumer, workload.AuthDiskTenant)
+	subDF, _, err := openSubscribedConsume(ctx, dfClient, workload.AuthConsumer, workload.AuthDiskTenant)
 	if err != nil {
 		return fmt.Errorf("open held consume for DISK_FULL REVOKE: %w", err)
 	}
-	var streamEnded atomic.Bool
-	var streamErr atomic.Pointer[error]
-	reader := testworkers.Start(1, func(int) error {
-		e := subDF.awaitEnd()
-		streamErr.Store(&e)
-		streamEnded.Store(true)
-		return nil
-	})
 	stopBytes, merr := readDiskWriteStopBytes(ctx, p0.addr, adminClient.auth)
 	if merr != nil {
 		_ = subDF.stream.Close()
-		_ = reader.Wait()
 		return merr
 	}
 	duringMarker, afterMarker := workload.AuthDiskFullRevokeMarkers()
@@ -476,74 +470,54 @@ func runAuthDiskFullHeldStreamRevoke(ctx context.Context, p0 *serverProcess, new
 	winIdx, ferr := dc.setFull(p0.control, rec, 0, stopBytes/2, stopBytes)
 	if ferr != nil {
 		_ = subDF.stream.Close()
-		_ = reader.Wait()
 		return ferr
 	}
 	dEnd, _, derr := adminClient.sendOpEnd(ctx, 0, 0, workload.AuthDiskFullRevokeOp(duringMarker), "", rec)
-	stillAliveDuringFull := !streamEnded.Load()
 	cerr := dc.clearToHigh(p0.control, rec, winIdx, stopBytes)
 	if err := errors.Join(derr, cerr); err != nil {
 		_ = subDF.stream.Close()
-		_ = reader.Wait()
 		return err
 	}
 	dReason, _ := dEnd.Reason.Get()
 	if dEnd.Outcome != history.Fail || dReason != "DISK_FULL" {
 		_ = subDF.stream.Close()
-		_ = reader.Wait()
 		return fmt.Errorf("REVOKE under DISK_FULL got outcome=%s reason=%q, want Fail DISK_FULL", dEnd.Outcome, dReason)
 	}
-	if !stillAliveDuringFull {
-		_ = reader.Wait()
-		return errors.New("held Consume stream ended during DISK_FULL before REVOKE succeeded")
+	// Deterministically prove the held stream stayed alive across the rejected
+	// REVOKE by delivering and acknowledging one real event before revoking.
+	if err := subDF.stream.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: 1}}}); err != nil {
+		_ = subDF.stream.Close()
+		return fmt.Errorf("held Consume stream credit after rejected DISK_FULL REVOKE: %w", err)
+	}
+	emitOut, _, _, eerr := adminClient.sendOp(ctx, 0, 0, workload.AuthDiskFullAliveEmitOp(), "", rec)
+	if eerr != nil || emitOut != history.OK {
+		_ = subDF.stream.Close()
+		return fmt.Errorf("emit liveness event after DISK_FULL restore: outcome=%s err=%w", emitOut, eerr)
+	}
+	msg, rerr := subDF.stream.Receive()
+	if rerr != nil || msg.GetMessage() == nil {
+		_ = subDF.stream.Close()
+		return fmt.Errorf("held Consume stream did not receive event after rejected DISK_FULL REVOKE: msg=%T err=%w", msg.GetResult(), rerr)
+	}
+	if ackOut, _, _, aerr := adminClient.sendOp(ctx, 0, 0, workload.AuthDiskFullAckOp(msg.GetMessage().GetReceipt()), "", rec); aerr != nil || ackOut != history.OK {
+		_ = subDF.stream.Close()
+		return fmt.Errorf("ack liveness event after DISK_FULL restore: outcome=%s err=%w", ackOut, aerr)
 	}
 	aOut, _, _, aerr := adminClient.sendOp(ctx, 0, 0, workload.AuthDiskFullRevokeOp(afterMarker), "", rec)
 	if aerr != nil {
 		_ = subDF.stream.Close()
-		_ = reader.Wait()
 		return aerr
 	}
 	if aOut != history.OK {
 		_ = subDF.stream.Close()
-		_ = reader.Wait()
 		return fmt.Errorf("REVOKE after DISK_FULL restore got outcome=%s, want OK", aOut)
 	}
-	if werr := reader.Wait(); werr != nil {
-		return werr
-	}
+	evErr := subDF.awaitEnd()
 	recordAuthConsumeEnd(rec, 0, 0, workload.AuthConsumer, workload.AuthDiskTenant, diskID)
-	var evErr error
-	if p := streamErr.Load(); p != nil {
-		evErr = *p
-	}
 	if connect.CodeOf(evErr) != connect.CodePermissionDenied {
 		return fmt.Errorf("held Consume stream after post-restore REVOKE = %w, want PermissionDenied", evErr)
 	}
 	return nil
-}
-
-type dynTokenState struct {
-	mu    sync.Mutex
-	cur   []authIdentity
-	stale []opt.Val[authIdentity]
-}
-
-func (s *dynTokenState) get(slot int, wantStale bool) authIdentity {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if wantStale {
-		if prev, ok := s.stale[slot].Get(); ok {
-			return prev
-		}
-	}
-	return s.cur[slot]
-}
-
-func (s *dynTokenState) replace(slot int, next authIdentity) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.stale[slot] = opt.Some(s.cur[slot])
-	s.cur[slot] = next
 }
 
 func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, defects []string) (*Result, int, error) {
@@ -687,7 +661,7 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 				return err
 			}
 		}
-		if plan.CheckDiskFull && p0.control != nil {
+		if p0.control != nil {
 			if err := runAuthDiskFullHeldStreamRevoke(ctx, p0, newClient, adminClient, ids[workload.AuthTokDiskFull], rec); err != nil {
 				return err
 			}
@@ -755,7 +729,7 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 						return fmt.Errorf("%s failed: outcome=%s res=%+v, want OK", pair.label, out, res)
 					}
 				}
-				subDirect, err := openSubscribedConsume(ctx, consDirClient, workload.AuthConsumer, workload.AuthConsTenant)
+				subDirect, _, err := openSubscribedConsume(ctx, consDirClient, workload.AuthConsumer, workload.AuthConsTenant)
 				if err != nil {
 					return fmt.Errorf("open consume for revoke: %w", err)
 				}
@@ -768,29 +742,27 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 				if connect.CodeOf(evErr) != connect.CodePermissionDenied {
 					return fmt.Errorf("consume after REVOKE CONSUME = %w, want PermissionDenied", evErr)
 				}
-				if plan.CheckFenceHeld {
-					subTen, err := openSubscribedConsume(ctx, consClient, workload.AuthTenConsumer, workload.AuthFencedTenant)
-					if err != nil {
-						return fmt.Errorf("open tenanted consume for fence revoke: %w", err)
-					}
-					fOp, ferr := authFenceOp(seed)
-					if ferr != nil {
-						_ = subTen.stream.Close()
-						return ferr
-					}
-					if _, _, _, err := admW.sendOp(ctx, 0, 11, fOp, "", rec); err != nil {
-						_ = subTen.stream.Close()
-						return err
-					}
-					if _, _, _, err := admW.sendOp(ctx, 0, 11, workload.AuthRevokeAnyTenantOp(), "", rec); err != nil {
-						_ = subTen.stream.Close()
-						return err
-					}
-					tenErr := subTen.awaitEnd()
-					recordAuthConsumeEnd(rec, 1, 0, workload.AuthTenConsumer, workload.AuthFencedTenant, ids[workload.AuthTokConsume])
-					if connect.CodeOf(tenErr) != connect.CodePermissionDenied {
-						return fmt.Errorf("fenced Consume after REVOKE ANY TENANT = %w, want PermissionDenied", tenErr)
-					}
+				subTen, _, err := openSubscribedConsume(ctx, consClient, workload.AuthTenConsumer, workload.AuthFencedTenant)
+				if err != nil {
+					return fmt.Errorf("open tenanted consume for fence revoke: %w", err)
+				}
+				fOp, ferr := authFenceOp(seed)
+				if ferr != nil {
+					_ = subTen.stream.Close()
+					return ferr
+				}
+				if _, _, _, err := admW.sendOp(ctx, 0, 11, fOp, "", rec); err != nil {
+					_ = subTen.stream.Close()
+					return err
+				}
+				if _, _, _, err := admW.sendOp(ctx, 0, 11, workload.AuthRevokeAnyTenantOp(), "", rec); err != nil {
+					_ = subTen.stream.Close()
+					return err
+				}
+				tenErr := subTen.awaitEnd()
+				recordAuthConsumeEnd(rec, 1, 0, workload.AuthTenConsumer, workload.AuthFencedTenant, ids[workload.AuthTokConsume])
+				if connect.CodeOf(tenErr) != connect.CodePermissionDenied {
+					return fmt.Errorf("fenced Consume after REVOKE ANY TENANT = %w, want PermissionDenied", tenErr)
 				}
 				return nil
 			case 1:
@@ -804,7 +776,7 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 					return err
 				}
 				defer admW.close()
-				sub, err := openSubscribedConsume(ctx, chgClient, workload.AuthConsumer, workload.AuthChgTenant)
+				sub, _, err := openSubscribedConsume(ctx, chgClient, workload.AuthConsumer, workload.AuthChgTenant)
 				if err != nil {
 					return fmt.Errorf("open consume for token change: %w", err)
 				}
@@ -876,7 +848,7 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 				return err
 			}
 			defer expClient.close()
-			subExp, err := openSubscribedConsume(ctx, expClient, workload.AuthConsumer, workload.AuthExpTenant)
+			subExp, _, err := openSubscribedConsume(ctx, expClient, workload.AuthConsumer, workload.AuthExpTenant)
 			if err != nil {
 				return fmt.Errorf("open consume for expiry: %w", err)
 			}
@@ -926,119 +898,24 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 				return err
 			}
 			defer admW.close()
-			sendUnplanned := func(id authIdentity, workerID int, op workload.TxOp) error {
-				cl, cerr := newClient(id)
-				if cerr != nil {
-					if killedMidRun.Load() {
-						return nil
-					}
-					return cerr
-				}
-				defer cl.close()
-				if _, _, _, serr := cl.sendOp(ctx, 0, workerID, op, "", rec); serr != nil {
-					if killedMidRun.Load() {
-						return nil
-					}
-					return serr
-				}
-				return nil
+			uenv := &authUnplannedEnv{
+				ctx:          ctx,
+				seed:         seed,
+				plan:         plan,
+				dynRoles:     dynRoles,
+				dynTokens:    dynTokens,
+				ids:          ids,
+				admW:         admW,
+				newClient:    newClient,
+				rec:          rec,
+				killedMidRun: &killedMidRun,
 			}
 			for _, op := range ops {
 				if killedMidRun.Load() {
 					return nil
 				}
-				switch op.Kind {
-				case workload.AuthOpGrant, workload.AuthOpRevoke:
-					if _, _, _, err := admW.sendOp(ctx, 0, 50+w, workload.AuthUnplannedDDLOp(op), "", rec); err != nil && !killedMidRun.Load() {
-						return err
-					}
-				case workload.AuthOpAlterToken:
-					cur := dynTokens.get(op.TokenSlot, false)
-					tokName, _ := cur.tokenName.Get()
-					curGen, _ := cur.tokenGen.Get()
-					newTok, newSHA, derr := deriveNamedToken(uint64(seed), workload.StreamAuth+uint64(2000+op.Marker-100000))
-					if derr != nil {
-						return derr
-					}
-					ddl := workload.AuthDDLOp(op.Marker, fmt.Sprintf("ALTER TOKEN %s SET (sha256 = '%s')", tokName, newSHA))
-					out, _, _, err := admW.sendOp(ctx, 0, 50+w, ddl, "", rec)
-					if err != nil {
-						if killedMidRun.Load() {
-							return nil
-						}
-						return err
-					}
-					if out == history.OK {
-						dynTokens.replace(op.TokenSlot, authIdentity{
-							token:     opt.Some(newTok),
-							tokenName: opt.Some(tokName),
-							tokenGen:  opt.Some(curGen + 1),
-							roleNames: []string{dynRoles[op.RoleSlot]},
-						})
-					}
-				case workload.AuthOpDropCreateToken:
-					cur := dynTokens.get(op.TokenSlot, false)
-					oldName, _ := cur.tokenName.Get()
-					freshName := fmt.Sprintf("t_dyn_%d_%d", op.TokenSlot, op.Seq+1)
-					newTok, newSHA, derr := deriveNamedToken(uint64(seed), workload.StreamAuth+uint64(3000+op.Marker-100000))
-					if derr != nil {
-						return derr
-					}
-					ddl := workload.AuthDDLOp(op.Marker,
-						"DROP TOKEN "+oldName,
-						fmt.Sprintf("CREATE TOKEN %s WITH (role = '%s', sha256 = '%s')", freshName, dynRoles[op.RoleSlot], newSHA),
-					)
-					out, _, _, err := admW.sendOp(ctx, 0, 50+w, ddl, "", rec)
-					if err != nil {
-						if killedMidRun.Load() {
-							return nil
-						}
-						return err
-					}
-					if out == history.OK {
-						dynTokens.replace(op.TokenSlot, authIdentity{
-							token:     opt.Some(newTok),
-							tokenName: opt.Some(freshName),
-							tokenGen:  opt.Some(history.TokenGeneration(1)),
-							roleNames: []string{dynRoles[op.RoleSlot]},
-						})
-					}
-				case workload.AuthOpRead:
-					id := dynTokens.get(op.TokenSlot, op.StaleToken)
-					if op.UseReadAll {
-						id = ids[workload.AuthTokReadAll]
-					} else if op.UseMonitor {
-						id = ids[workload.AuthTokMonitor]
-					}
-					if err := sendUnplanned(id, 40+w, workload.AuthUnplannedReadOp(op)); err != nil {
-						return err
-					}
-				case workload.AuthOpWrite:
-					id := dynTokens.get(op.TokenSlot, op.StaleToken)
-					if err := sendUnplanned(id, 40+w, workload.AuthUnplannedWriteOp(op)); err != nil {
-						return err
-					}
-				case workload.AuthOpReplay:
-					id := dynTokens.get(op.TokenSlot, op.StaleToken)
-					srcOp := plan.Unplanned[op.ReplayOf]
-					if err := sendUnplanned(id, 40+w, workload.AuthUnplannedWriteOp(srcOp)); err != nil {
-						return err
-					}
-				case workload.AuthOpStreamOpenClose:
-					id := dynTokens.get(op.TokenSlot, false)
-					cl, cerr := newClient(id)
-					if cerr != nil {
-						if killedMidRun.Load() {
-							return nil
-						}
-						return cerr
-					}
-					sub, serr := openSubscribedConsume(ctx, cl, workload.AuthConsumer, fmt.Sprintf("auth-dyn-%d-%d", w, op.Seq))
-					if serr == nil {
-						_ = sub.stream.Close()
-						recordAuthConsumeEnd(rec, 40+w, 0, workload.AuthConsumer, fmt.Sprintf("auth-dyn-%d-%d", w, op.Seq), id)
-					}
-					cl.close()
+				if err := uenv.runOp(w, op); err != nil {
+					return err
 				}
 				if plan.KillLife0 && int(doneOps.Add(1)) >= plan.KillAfterOps {
 					killOnce.Do(func() {

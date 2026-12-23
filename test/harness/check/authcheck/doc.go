@@ -14,13 +14,19 @@
 //   - For succeeded authenticated operations, CheckWithOpDenials reports AU-1
 //     when the observed credential is not live, expired, or carries a
 //     mismatched TokenGen relative to the observed Generation.
-//   - For succeeded replayed operations, CheckWithOpDenials reports TN-3 when
-//     every live snapshot in the operation window denied the required
-//     privilege.
+//   - For succeeded authenticated operations (both replayed and
+//     non-replayed), CheckWithOpDenials reports TN-3 when every valid-token
+//     snapshot in the operation window denied the required privilege.
 //   - For PERMISSION_DENIED failures, CheckWithOpDenials rejects denials for
 //     admin callers with AU-1, records verified denials backed by
-//     PrivilegeDenied, and counts unmodelled denials separately via
-//     SceneAuthPrivNotModelled without treating them as verified denials.
+//     PrivilegeDenied, counts unmodelled denials separately via
+//     SceneAuthPrivNotModelled without treating them as verified denials, and
+//     reports AU-1 when PrivilegeAllowed holds on either a keyless operation or
+//     a first-use keyed operation whose idempotency key was not used by any
+//     other non-failing operation in the same tenant that started at or before
+//     the denial ended. Keyed operations that collide with such an existing
+//     operation are exempted so confidentiality responses do not trigger false
+//     AU-1 alarms.
 //   - Authenticated operations that succeed with a forbidden system view mode,
 //     without monitor/admin on a CROSS TENANT system view, or with read_all
 //     alone on a Category 1B, 2, or 4 view in Mode 2 violate TN-3.

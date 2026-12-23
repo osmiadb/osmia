@@ -152,11 +152,12 @@ func (sp stmtCatalogSpec) run(t *testing.T, e *authMatrixEnv, kind statements.Ki
 }
 
 type stmtTxSpec struct {
-	wantOK connect.Code
-	grants []string
-	tenant string
-	fence  bool
-	runSQL func(t *testing.T, e *authMatrixEnv) string
+	wantOK       connect.Code
+	grants       []string
+	extraDenials [][]string
+	tenant       string
+	fence        bool
+	runSQL       func(t *testing.T, e *authMatrixEnv) string
 }
 
 func (sp stmtTxSpec) run(t *testing.T, e *authMatrixEnv, kind statements.Kind) {
@@ -184,6 +185,12 @@ func (sp stmtTxSpec) run(t *testing.T, e *authMatrixEnv, kind statements.Kind) {
 		dropClient := e.newRoleClient(t, "dr", renderGrants(dropRole, dropGrant(sp.grants, i))...)
 		sqlDrop := sp.runSQL(t, e)
 		assertPermDenied(t, fmt.Sprintf("%s drop[%d](%s)", kind.Name(), i, sp.grants[i]), call(dropClient, sqlDrop))
+	}
+	for i, denied := range sp.extraDenials {
+		role := fmt.Sprintf("r_xd_%d", e.roleSeq+1)
+		client := e.newRoleClient(t, "xd", renderGrants(role, denied)...)
+		sqlDrop := sp.runSQL(t, e)
+		assertPermDenied(t, fmt.Sprintf("%s extraDenial[%d](%s)", kind.Name(), i, strings.Join(denied, "; ")), call(client, sqlDrop))
 	}
 }
 
@@ -240,22 +247,31 @@ func (sp stmtControlSpec) run(t *testing.T, e *authMatrixEnv, kind statements.Ki
 	}
 }
 
-type stmtStartJobSpec struct {
+type startJobCase struct {
+	name   string
 	grants []string
 	sql    string
 }
 
+type stmtStartJobSpec struct {
+	cases []startJobCase
+}
+
 func (sp stmtStartJobSpec) run(t *testing.T, e *authMatrixEnv, kind statements.Kind) {
 	t.Helper()
-	okRole := fmt.Sprintf("r_ok_%d", e.roleSeq+1)
-	okClient := e.newRoleClient(t, "ok", renderGrants(okRole, sp.grants)...)
-	_, oerr := okClient.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: sp.sql})
-	assertCode(t, kind.Name()+" min-grant", oerr, connect.CodeUnimplemented)
-	for i := range sp.grants {
-		dropRole := fmt.Sprintf("r_dr_%d", e.roleSeq+1)
-		dropClient := e.newRoleClient(t, "dr", renderGrants(dropRole, dropGrant(sp.grants, i))...)
-		_, derr := dropClient.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: sp.sql})
-		assertPermDenied(t, fmt.Sprintf("%s drop[%d](%s)", kind.Name(), i, sp.grants[i]), derr)
+	for _, tc := range sp.cases {
+		t.Run(tc.name, func(t *testing.T) {
+			okRole := fmt.Sprintf("r_ok_%d", e.roleSeq+1)
+			okClient := e.newRoleClient(t, "ok", renderGrants(okRole, tc.grants)...)
+			_, oerr := okClient.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: tc.sql})
+			assertCode(t, kind.Name()+" "+tc.name+" min-grant", oerr, connect.CodeUnimplemented)
+			for i := range tc.grants {
+				dropRole := fmt.Sprintf("r_dr_%d", e.roleSeq+1)
+				dropClient := e.newRoleClient(t, "dr", renderGrants(dropRole, dropGrant(tc.grants, i))...)
+				_, derr := dropClient.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: tc.sql})
+				assertPermDenied(t, fmt.Sprintf("%s %s drop[%d](%s)", kind.Name(), tc.name, i, tc.grants[i]), derr)
+			}
+		})
 	}
 }
 
@@ -414,17 +430,32 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 	},
 	PurgeTenant: stmtTxSpec{
 		grants: []string{"GRANT PURGE ON TENANT TYPE tk_string TO %s"},
+		extraDenials: [][]string{
+			{"GRANT ANY TENANT ON TENANT TYPE tk_string TO %s"},
+			{"GRANT FENCE ON TENANT TYPE tk_string TO %s"},
+			{"GRANT ANY TENANT ON TENANT TYPE tk_string TO %s", "GRANT FENCE ON TENANT TYPE tk_string TO %s"},
+		},
 		tenant: "stmt-t1",
 		runSQL: func(*testing.T, *authMatrixEnv) string { return "PURGE TENANT" },
 	},
 	FenceTenant: stmtTxSpec{
 		grants: []string{"GRANT FENCE ON TENANT TYPE tk_string TO %s"},
+		extraDenials: [][]string{
+			{"GRANT ANY TENANT ON TENANT TYPE tk_string TO %s"},
+			{"GRANT PURGE ON TENANT TYPE tk_string TO %s"},
+			{"GRANT ANY TENANT ON TENANT TYPE tk_string TO %s", "GRANT PURGE ON TENANT TYPE tk_string TO %s"},
+		},
 		tenant: "stmt-f1",
 		fence:  true,
 		runSQL: func(*testing.T, *authMatrixEnv) string { return "FENCE TENANT" },
 	},
 	UnfenceTenant: stmtTxSpec{
 		grants: []string{"GRANT FENCE ON TENANT TYPE tk_string TO %s"},
+		extraDenials: [][]string{
+			{"GRANT ANY TENANT ON TENANT TYPE tk_string TO %s"},
+			{"GRANT PURGE ON TENANT TYPE tk_string TO %s"},
+			{"GRANT ANY TENANT ON TENANT TYPE tk_string TO %s", "GRANT PURGE ON TENANT TYPE tk_string TO %s"},
+		},
 		tenant: "stmt-f1",
 		fence:  true,
 		runSQL: func(*testing.T, *authMatrixEnv) string { return "UNFENCE TENANT" },
@@ -633,12 +664,34 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 		},
 	},
 	StartJob: stmtStartJobSpec{
-		grants: []string{
-			"GRANT INSERT ON TABLE s1.pop TO %s",
-			"GRANT SELECT ON TABLE s1.pop TO %s",
-			"GRANT JOB ON TABLE s1.pop TO %s",
+		cases: []startJobCase{
+			{
+				name: "insert_select",
+				grants: []string{
+					"GRANT INSERT ON TABLE s1.job_dst TO %s",
+					"GRANT JOB ON TABLE s1.job_dst TO %s",
+					"GRANT SELECT ON TABLE s1.job_src TO %s",
+					"GRANT JOB ON TABLE s1.job_src TO %s",
+				},
+				sql: "START JOB INSERT INTO s1.job_dst (id, val) SELECT id, val FROM s1.job_src",
+			},
+			{
+				name: "update",
+				grants: []string{
+					"GRANT UPDATE ON TABLE s1.job_dst TO %s",
+					"GRANT JOB ON TABLE s1.job_dst TO %s",
+				},
+				sql: "START JOB UPDATE s1.job_dst SET val = 1",
+			},
+			{
+				name: "delete",
+				grants: []string{
+					"GRANT DELETE ON TABLE s1.job_dst TO %s",
+					"GRANT JOB ON TABLE s1.job_dst TO %s",
+				},
+				sql: "START JOB DELETE FROM s1.job_dst",
+			},
 		},
-		sql: "START JOB INSERT INTO s1.pop (id) SELECT id FROM s1.pop",
 	},
 	PauseJob: stmtControlJobSpec{
 		grants: []string{"GRANT JOB ON TABLE s1.pop TO %s"},
@@ -779,42 +832,42 @@ type authMatrixViewSpec struct {
 	mode3    bool
 }
 
-var authMatrixViews = map[systemviews.View]authMatrixViewSpec{
-	systemviews.Server:          {built: true, category: "2", mode2: true},
-	systemviews.Cluster:         {built: false, category: "2", mode2: true},
-	systemviews.Shards:          {built: false, category: "2", mode2: true},
-	systemviews.Settings:        {built: false, category: "2", mode2: true},
-	systemviews.Schemas:         {built: true, category: "1A", mode2: true},
-	systemviews.Types:           {built: true, category: "1A", mode2: true},
-	systemviews.Tables:          {built: true, category: "1A", mode2: true},
-	systemviews.TableStats:      {built: true, category: "2", mode2: true},
-	systemviews.TableTenants:    {built: true, category: "3A", mode1: true, mode3: true},
-	systemviews.TenantFences:    {built: true, category: "3B", mode3: true},
-	systemviews.Columns:         {built: true, category: "1A", mode2: true},
-	systemviews.AutoIncrements:  {built: true, category: "4", mode1: true, mode2: true, mode3: true},
-	systemviews.Indexes:         {built: true, category: "1A", mode2: true},
-	systemviews.Links:           {built: true, category: "1A", mode2: true},
-	systemviews.Constraints:     {built: true, category: "1A", mode2: true},
-	systemviews.Streams:         {built: true, category: "1A", mode2: true},
-	systemviews.StreamStats:     {built: true, category: "2", mode2: true},
-	systemviews.StreamTenants:   {built: true, category: "3A", mode1: true, mode3: true},
-	systemviews.Queues:          {built: true, category: "1A", mode2: true},
-	systemviews.QueueStats:      {built: true, category: "2", mode2: true},
-	systemviews.QueueTenants:    {built: true, category: "3A", mode1: true, mode3: true},
-	systemviews.Consumers:       {built: true, category: "1A", mode2: true},
-	systemviews.ConsumerStats:   {built: true, category: "2", mode2: true},
-	systemviews.ConsumerTenants: {built: true, category: "3A", mode1: true, mode3: true},
-	systemviews.Outbox:          {built: true, category: "3B", mode3: true},
-	systemviews.Schedules:       {built: true, category: "1A", mode2: true},
-	systemviews.ScheduleStats:   {built: true, category: "2", mode2: true},
-	systemviews.Jobs:            {built: false, category: "4", mode1: true, mode2: true, mode3: true},
-	systemviews.Queries:         {built: false, category: "2", mode2: true},
-	systemviews.StatementStats:  {built: false, category: "2", mode2: true},
-	systemviews.Tokens:          {built: true, category: "1B", mode2: true},
-	systemviews.TokenIssuers:    {built: false, category: "1B", mode2: true},
-	systemviews.Roles:           {built: true, category: "1B", mode2: true},
-	systemviews.Grants:          {built: true, category: "1B", mode2: true},
-}
+var authMatrixViews = systemviews.NewTable(systemviews.Cases[authMatrixViewSpec]{
+	Server:          authMatrixViewSpec{built: true, category: "2", mode2: true},
+	Cluster:         authMatrixViewSpec{built: false, category: "2", mode2: true},
+	Shards:          authMatrixViewSpec{built: false, category: "2", mode2: true},
+	Settings:        authMatrixViewSpec{built: false, category: "2", mode2: true},
+	Schemas:         authMatrixViewSpec{built: true, category: "1A", mode2: true},
+	Types:           authMatrixViewSpec{built: true, category: "1A", mode2: true},
+	Tables:          authMatrixViewSpec{built: true, category: "1A", mode2: true},
+	TableStats:      authMatrixViewSpec{built: true, category: "2", mode2: true},
+	TableTenants:    authMatrixViewSpec{built: true, category: "3A", mode1: true, mode3: true},
+	TenantFences:    authMatrixViewSpec{built: true, category: "3B", mode3: true},
+	Columns:         authMatrixViewSpec{built: true, category: "1A", mode2: true},
+	AutoIncrements:  authMatrixViewSpec{built: true, category: "4", mode1: true, mode2: true, mode3: true},
+	Indexes:         authMatrixViewSpec{built: true, category: "1A", mode2: true},
+	Links:           authMatrixViewSpec{built: true, category: "1A", mode2: true},
+	Constraints:     authMatrixViewSpec{built: true, category: "1A", mode2: true},
+	Streams:         authMatrixViewSpec{built: true, category: "1A", mode2: true},
+	StreamStats:     authMatrixViewSpec{built: true, category: "2", mode2: true},
+	StreamTenants:   authMatrixViewSpec{built: true, category: "3A", mode1: true, mode3: true},
+	Queues:          authMatrixViewSpec{built: true, category: "1A", mode2: true},
+	QueueStats:      authMatrixViewSpec{built: true, category: "2", mode2: true},
+	QueueTenants:    authMatrixViewSpec{built: true, category: "3A", mode1: true, mode3: true},
+	Consumers:       authMatrixViewSpec{built: true, category: "1A", mode2: true},
+	ConsumerStats:   authMatrixViewSpec{built: true, category: "2", mode2: true},
+	ConsumerTenants: authMatrixViewSpec{built: true, category: "3A", mode1: true, mode3: true},
+	Outbox:          authMatrixViewSpec{built: true, category: "3B", mode3: true},
+	Schedules:       authMatrixViewSpec{built: true, category: "1A", mode2: true},
+	ScheduleStats:   authMatrixViewSpec{built: true, category: "2", mode2: true},
+	Jobs:            authMatrixViewSpec{built: false, category: "4", mode1: true, mode2: true, mode3: true},
+	Queries:         authMatrixViewSpec{built: false, category: "2", mode2: true},
+	StatementStats:  authMatrixViewSpec{built: false, category: "2", mode2: true},
+	Tokens:          authMatrixViewSpec{built: true, category: "1B", mode2: true},
+	TokenIssuers:    authMatrixViewSpec{built: false, category: "1B", mode2: true},
+	Roles:           authMatrixViewSpec{built: true, category: "1B", mode2: true},
+	Grants:          authMatrixViewSpec{built: true, category: "1B", mode2: true},
+})
 
 type authEndpointCase struct {
 	name string
@@ -1079,19 +1132,44 @@ func assertOK(t *testing.T, label string, err error) {
 	assertCode(t, label, err, 0)
 }
 
+func assertEndpointCoverage(t *testing.T) {
+	t.Helper()
+	want := map[string]bool{
+		"TestService": false,
+		"/metrics":    false,
+		"/healthz":    false,
+		"/readyz":     false,
+	}
+	dbMethods := osmiav1.File_osmia_v1_database_service_proto.Services().ByName("DatabaseService").Methods()
+	for i := range dbMethods.Len() {
+		want[string(dbMethods.Get(i).Name())] = false
+	}
+	if tsMethods := osmiav1.File_osmia_v1_test_service_proto.Services().ByName("TestService").Methods(); tsMethods.Len() == 0 {
+		t.Fatal("TestService descriptor has no methods")
+	}
+	for _, ep := range authMatrixEndpointCases {
+		if seen, ok := want[ep.name]; !ok {
+			t.Errorf("authMatrixEndpointCases has unexpected entry %q", ep.name)
+		} else if seen {
+			t.Errorf("authMatrixEndpointCases duplicates entry %q", ep.name)
+		} else {
+			want[ep.name] = true
+		}
+	}
+	for name, seen := range want {
+		if !seen {
+			t.Errorf("endpoint %q is missing from authMatrixEndpointCases", name)
+		}
+	}
+}
+
 func TestAuthPrivilegeMatrixStatements(t *testing.T) {
 	parallel(t)
 	allStmts := statements.All()
 	if len(allStmts) != 71 {
 		t.Fatalf("statements.All() returned %d kinds, want 71", len(allStmts))
 	}
-	allViews := systemviews.All()
-	if len(allViews) != 34 {
-		t.Fatalf("systemviews.All() returned %d views, want 34", len(allViews))
-	}
-	if len(authMatrixEndpointCases) != 14 {
-		t.Fatalf("authMatrixEndpointCases has %d entries, want 14 (11 RPCs + 3 HTTP)", len(authMatrixEndpointCases))
-	}
+	assertEndpointCoverage(t)
 	e := newAuthMatrixEnv(t, false)
 	_, tokHex := makeBearerToken(t)
 	if err := execCatalogErr(t, e.admin,
@@ -1100,6 +1178,8 @@ func TestAuthPrivilegeMatrixStatements(t *testing.T) {
 		"CREATE SCHEMA s2",
 		"CREATE SCHEMA s_drop",
 		"CREATE TABLE s1.pop (id INT64, PRIMARY KEY (id))",
+		"CREATE TABLE s1.job_dst (id INT64, val INT64, PRIMARY KEY (id))",
+		"CREATE TABLE s1.job_src (id INT64, val INT64, PRIMARY KEY (id))",
 		"CREATE TABLE s1.tbl (id INT64, val INT64, seq INT64 AUTO_INCREMENT, PRIMARY KEY (id))",
 		"CREATE TABLE s1.empty_t (id INT64, val INT64, PRIMARY KEY (id))",
 		"CREATE STREAM s1.ev (kind STRING, payload BYTES)",
@@ -1369,16 +1449,9 @@ func TestAuthPrivilegeMatrixSystemViewsTN3(t *testing.T) {
 	)
 
 	allViews := systemviews.All()
-	if len(allViews) != 34 {
-		t.Fatalf("systemviews.All() returned %d views, want 34", len(allViews))
-	}
 	builtCount := 0
 	for _, v := range allViews {
-		spec, ok := authMatrixViews[v]
-		if !ok {
-			t.Errorf("system view %s missing from authMatrixViews", v.String())
-			continue
-		}
+		spec := authMatrixViews.Get(v)
 		if spec.built {
 			builtCount++
 		}

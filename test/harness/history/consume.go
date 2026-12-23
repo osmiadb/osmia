@@ -7,11 +7,12 @@ const (
 	// ConsumeSubscribed is the kind of a record of a SubscribeResult
 	// handshake of a stream of Consume, recorded once per successful
 	// subscription.
-	ConsumeSubscribed = "subscribed"
-	ConsumeDelivery   = "delivery"
-	ConsumeSettle     = "settle"
-	ConsumeDisconnect = "disconnect"
-	ConsumeProbe      = "probe"
+	ConsumeSubscribed      = "subscribed"
+	ConsumeSubscribeFailed = "subscribe_failed"
+	ConsumeDelivery        = "delivery"
+	ConsumeSettle          = "settle"
+	ConsumeDisconnect      = "disconnect"
+	ConsumeProbe           = "probe"
 	// ConsumeControl is the kind of a record of a statement that a client
 	// sent with Control.
 	ConsumeControl = "control"
@@ -43,6 +44,8 @@ type ConsumeRecord struct {
 	Conn     int    `json:"conn"`
 	// Subscribed is the SubscribeResult handshake of a stream of Consume.
 	Subscribed *SubscribeRecord `json:"subscribed,omitempty"`
+	// SubscribeFailure records a failed Consume subscription attempt.
+	SubscribeFailure *SubscribeFailureRecord `json:"subscribe_failure,omitempty"`
 	// Delivery is the delivery of a record of a delivery.
 	Delivery *DeliveryRecord `json:"delivery,omitempty"`
 	// Settle is the lone settlement of its record.
@@ -61,6 +64,8 @@ type ConsumeRecord struct {
 	OneTenant string `json:"one_tenant,omitempty"`
 	// TokenName is the authenticated static token name, or None.
 	TokenName opt.Val[string] `json:"token_name,omitzero"`
+	// TokenGen is the credential generation presented by the caller, or None.
+	TokenGen opt.Val[TokenGeneration] `json:"token_gen,omitzero"`
 	// RoleNames are the roles held by the caller when the record ran.
 	RoleNames []string `json:"role_names,omitempty"`
 	// Walk is the read of the unsettled events of its record, and
@@ -78,6 +83,16 @@ type SubscribeRecord struct {
 	SubscribedTarget     string `json:"subscribed_target"`
 	SubscribedMaxDeliver uint64 `json:"subscribed_max_deliver"`
 	Invoked              int    `json:"invoked"`
+}
+
+// SubscribeFailureRecord records a failed Consume subscription attempt: the
+// history event count when Consume started, the error code and reason, and
+// the error text.
+type SubscribeFailureRecord struct {
+	Invoked int    `json:"invoked"`
+	Code    string `json:"code,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 // DeliveryRecord is a delivery of an event, as the server sent it. Tenant is

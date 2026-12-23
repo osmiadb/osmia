@@ -145,7 +145,10 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	}
 	defer w.Close()
 	info := w.Info()
-	if err := sendConsume(cs, stream, stopped, &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Subscribed{Subscribed: &osmiav1.SubscribeResult{Target: info.Target, MaxDeliver: info.MaxDeliver}}}); err != nil {
+	if err := s.sendConsume(ctx, cs, stream, stopped, &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Subscribed{Subscribed: &osmiav1.SubscribeResult{Target: info.Target, MaxDeliver: info.MaxDeliver}}}); err != nil {
+		if s.d.Halt.Stopping() {
+			return err
+		}
 		if werr := w.Err(); werr != nil {
 			return s.recordIfAuthFailure(werr)
 		}
@@ -181,7 +184,10 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 			}
 			return s.recordIfAuthFailure(err)
 		}
-		if err := sendConsume(cs, stream, stopped, &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Message{Message: deliveredMessage(d)}}); err != nil {
+		if err := s.sendConsume(ctx, cs, stream, stopped, &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Message{Message: deliveredMessage(d)}}); err != nil {
+			if s.d.Halt.Stopping() {
+				return err
+			}
 			if werr := w.Err(); werr != nil {
 				return s.recordIfAuthFailure(werr)
 			}
@@ -190,12 +196,17 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	}
 }
 
-func sendConsume(cs *conns.Stream, stream osmiav1connect.DatabaseServiceConsumeServerStream, stopped <-chan struct{}, msg *osmiav1.ConsumeResponse) error {
+func (s *databaseService) sendConsume(ctx context.Context, cs *conns.Stream, stream osmiav1connect.DatabaseServiceConsumeServerStream, stopped <-chan struct{}, msg *osmiav1.ConsumeResponse) error {
 	if err := cs.BeginSend(); err != nil {
 		return err
 	}
 	err := stream.Send(msg)
-	cs.EndSend()
+	if s.beforeEndSend != nil {
+		s.beforeEndSend()
+	}
+	if derr := cs.EndSend(err); derr != nil {
+		return s.d.Halt.Stop(ctx, derr)
+	}
 	if err != nil {
 		if cause := cs.EvictErr(); cause != nil {
 			return cause

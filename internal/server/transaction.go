@@ -95,10 +95,10 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	err = l.Transaction(ctx, b, func(tx *queryprocessor.Interactive) (_ queryprocessor.End, err error) {
 		setCatalogVersionHeader(ctx, tx.CatalogVersion())
 		begun := &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}}}
-		if err := sendTx(ts, stream, begun); err != nil {
+		if err := sendTx(ctx, s.d.Halt.Stop, s.beforeEndSend, ts, stream, begun); err != nil {
 			return queryprocessor.Rollback, err
 		}
-		end, err = runSteps(ts, stream, tx)
+		end, err = runSteps(ctx, s.d.Halt.Stop, s.beforeEndSend, ts, stream, tx)
 		return end, err
 	})
 	if err != nil {
@@ -120,7 +120,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		if cause := s.evictErr(ts); cause != nil {
 			return cause
 		}
-		return s.recordIfAuthFailure(sendTx(ts, stream, &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: replayed}}))
+		return s.recordIfAuthFailure(sendTx(ctx, s.d.Halt.Stop, s.beforeEndSend, ts, stream, &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: replayed}}))
 	}
 	if end == queryprocessor.Rollback {
 		return nil
@@ -133,12 +133,17 @@ type txStream interface {
 	Send(*osmiav1.TransactionResponse) error
 }
 
-func sendTx(ts *conns.Stream, stream txStream, msg *osmiav1.TransactionResponse) error {
+func sendTx(ctx context.Context, stop func(context.Context, error) error, beforeEndSend func(), ts *conns.Stream, stream txStream, msg *osmiav1.TransactionResponse) error {
 	if err := ts.BeginSend(); err != nil {
 		return err
 	}
 	err := stream.Send(msg)
-	ts.EndSend()
+	if beforeEndSend != nil {
+		beforeEndSend()
+	}
+	if derr := ts.EndSend(err); derr != nil {
+		return stop(ctx, derr)
+	}
 	if cause := ts.EvictErr(); cause != nil {
 		return cause
 	}
@@ -183,7 +188,7 @@ func begin(ctx context.Context, ts *conns.Stream, stream osmiav1connect.Database
 
 // runSteps runs in tx each statement that the client sends on the stream,
 // and sends its result. It returns how the client ends the transaction.
-func runSteps(ts *conns.Stream, stream txStream, tx *queryprocessor.Interactive) (queryprocessor.End, error) {
+func runSteps(ctx context.Context, stop func(context.Context, error) error, beforeEndSend func(), ts *conns.Stream, stream txStream, tx *queryprocessor.Interactive) (queryprocessor.End, error) {
 	for {
 		msg, err := stream.Receive()
 		if cause := ts.EvictErr(); cause != nil {
@@ -197,7 +202,7 @@ func runSteps(ts *conns.Stream, stream txStream, tx *queryprocessor.Interactive)
 		}
 		switch a := msg.GetAction().(type) {
 		case *osmiav1.TransactionRequest_Execute:
-			if err := runStep(ts, stream, tx, a.Execute); err != nil {
+			if err := runStep(ctx, stop, beforeEndSend, ts, stream, tx, a.Execute); err != nil {
 				return queryprocessor.Rollback, err
 			}
 		case *osmiav1.TransactionRequest_Commit:
@@ -216,7 +221,7 @@ func runSteps(ts *conns.Stream, stream txStream, tx *queryprocessor.Interactive)
 }
 
 // runStep runs the statement st in tx, and sends its result.
-func runStep(ts *conns.Stream, stream txStream, tx *queryprocessor.Interactive, st *osmiav1.SqlStep) error {
+func runStep(ctx context.Context, stop func(context.Context, error) error, beforeEndSend func(), ts *conns.Stream, stream txStream, tx *queryprocessor.Interactive, st *osmiav1.SqlStep) error {
 	step, err := toStep(st, dberr.Sprintf("the statement"))
 	if err != nil {
 		return err
@@ -235,7 +240,7 @@ func runStep(ts *conns.Stream, stream txStream, tx *queryprocessor.Interactive, 
 	if err := fitResponse(out); err != nil {
 		return err
 	}
-	return sendTx(ts, stream, out)
+	return sendTx(ctx, stop, beforeEndSend, ts, stream, out)
 }
 
 // action returns the name of the message that msg holds, such as CommitTx,

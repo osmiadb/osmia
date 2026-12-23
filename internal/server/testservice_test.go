@@ -34,7 +34,7 @@ func (r *recordedTransitions) AdvanceTransitions(_ context.Context, now time.Tim
 // leads, it advances the clock only.
 func TestAdvanceClockRunsTheTransitionsOfTheNode(t *testing.T) {
 	clk := clock.NewVirtual(clock.Real{})
-	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: config.Config{}, Logger: nil, Halt: nil, Conns: conns.New()})
+	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: config.Config{}, Logger: nil, Halt: nil, Conns: conns.New(clock.Real{}.Now)})
 	s := newTestService(Deps{Clock: clk}, gate, session.New(clk))
 	req := &osmiav1.AdvanceClockRequest{Delta: durationpb.New(time.Hour)}
 	if _, err := s.AdvanceClock(t.Context(), req); err != nil {
@@ -60,7 +60,7 @@ func TestAdvanceClockRunsTheTransitionsOfTheNode(t *testing.T) {
 // UnfreezeClock run none. Each response says whether the clock is frozen.
 func TestFreezeClockRunsTheTransitionsAtTheTimeAtWhichTheClockStands(t *testing.T) {
 	clk := clock.NewVirtual(clock.Real{})
-	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: config.Config{}, Logger: nil, Halt: nil, Conns: conns.New()})
+	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: config.Config{}, Logger: nil, Halt: nil, Conns: conns.New(clock.Real{}.Now)})
 	s := newTestService(Deps{Clock: clk}, gate, session.New(clk))
 	rec := &recordedTransitions{}
 	gate.Attach(nil, nil, rec, nil)

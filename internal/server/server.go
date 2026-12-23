@@ -98,7 +98,7 @@ func NewWrapped(d Deps, reg *metrics.Registry, wrap func(http.Handler) http.Hand
 }
 
 func newServer(d Deps, reg *metrics.Registry, wrap func(http.Handler) http.Handler) *Server {
-	cs := conns.New()
+	cs := conns.New(clock.Real{}.Now)
 	cg := consumegate.New(d.MaxConsumeStreams)
 	sessions := d.Sessions
 	if sessions == nil {
@@ -125,6 +125,10 @@ func newServer(d Deps, reg *metrics.Registry, wrap func(http.Handler) http.Handl
 // StopWait returns how long the server waits for the requests in progress
 // after SIGTERM.
 func StopWait() time.Duration { return lifecycle.StopWait() }
+
+// EvictWriteGrace returns the delay after stream eviction before an active
+// HTTP/2 Send hits its write deadline.
+func EvictWriteGrace() time.Duration { return conns.EvictWriteGrace }
 
 // Handler returns the HTTP handler serving RPCs and operational endpoints.
 func (s *Server) Handler() http.Handler { return s.handler }

@@ -229,12 +229,13 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 		return nil, err
 	}
 	hi := c.historyIndex()
-	authObs, opAllows, err := buildAuthObsWithGrants(hi, c.idem.Index(), commits)
+	authObs, opAllows, authSnaps, err := buildAuthObsState(hi, c.idem.Index(), commits)
 	if err != nil {
 		return nil, err
 	}
 	hi.AuthObs = authObs
 	denials := authcheck.CheckWithOpDenials(hi, c.modelView(), &c.findings, opAllows)
+	checkConsumeAuth(hi, c.idem.Index(), c.consumes, authSnaps, &c.findings)
 	idempotency.CheckKeysWithAuth(hi, c.idem.Index(), c.purgeIndex(), &c.findings, hi.Done(), denials)
 	if err := c.probes.CheckReads(pe); err != nil {
 		return nil, err

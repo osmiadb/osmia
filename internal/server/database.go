@@ -33,12 +33,13 @@ import (
 // returns UNIMPLEMENTED.
 type databaseService struct {
 	osmiav1connect.UnimplementedDatabaseServiceHandler
-	d        Deps
-	reg      *metrics.Registry
-	gate     *lifecycle.PhaseGate
-	conns    *conns.Conns
-	cg       *consumegate.Gate
-	sessions *session.Registry
+	d             Deps
+	reg           *metrics.Registry
+	gate          *lifecycle.PhaseGate
+	conns         *conns.Conns
+	cg            *consumegate.Gate
+	sessions      *session.Registry
+	beforeEndSend func()
 }
 
 func newDatabaseService(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate, cs *conns.Conns, cg *consumegate.Gate, sessions *session.Registry) *databaseService {

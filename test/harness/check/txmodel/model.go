@@ -647,13 +647,16 @@ func (ch *EntryChanges) Markers(m *Model) []int64 {
 			add(*r.Values[1].Int64)
 		}
 	}
-	if prefix, err := keyspace.IdempotencyKeyPrefix(keyspace.NoTenant()); err == nil {
-		p := string(prefix)
-		for _, key := range slices.Sorted(maps.Keys(ch.Records)) {
-			if rest, ok := strings.CutPrefix(key, p); ok {
-				if v, ok := workload.ParseDDLMarker(rest); ok {
-					add(v)
-				}
+	for _, key := range slices.Sorted(maps.Keys(ch.Records)) {
+		tn, rest, err := keyspace.DecodeIdempotencyKeyPrefix([]byte(key))
+		if err != nil {
+			continue
+		}
+		if v, ok := workload.ParseReclaimMarker(string(rest)); ok {
+			add(v)
+		} else if !tn.HasTenant() {
+			if v, ok := workload.ParseDDLMarker(string(rest)); ok {
+				add(v)
 			}
 		}
 	}

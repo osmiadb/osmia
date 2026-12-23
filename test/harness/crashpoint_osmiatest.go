@@ -4,6 +4,8 @@ package harness
 
 import (
 	"context"
+	"crypto/sha256"
+	binenc "encoding/binary"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -19,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/node"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -130,6 +133,63 @@ func (r *recorder) prefix(m int) []history.Event {
 		n++
 	}
 	return append([]history.Event(nil), r.events[:n]...)
+}
+
+// spaceWindowsPrefix reconstructs the disk-space transition windows visible at
+// VFS recording boundary b, keeping only marks whose recorded boundary is <= b,
+// and returns a collision-free SHA-256 identity digest for crash memoization.
+func (r *recorder) spaceWindowsPrefix(b int) ([]history.DiskSpaceWindow, [32]byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []history.DiskSpaceWindow
+	h := sha256.New()
+	var buf [8]byte
+	writeU64 := func(v uint64) {
+		binenc.LittleEndian.PutUint64(buf[:], v)
+		h.Write(buf[:])
+	}
+	writeMark := func(tag byte, m opt.Val[history.DiskSpaceMark]) {
+		v, ok := m.Get()
+		if !ok {
+			h.Write([]byte{tag, 0})
+			return
+		}
+		h.Write([]byte{tag, 1})
+		writeU64(uint64(v.At))
+		writeU64(uint64(v.ServerTime.UnixNano()))
+		writeU64(v.SpaceGen)
+		writeU64(uint64(v.StopBytes))
+		writeU64(uint64(v.AvailBytes))
+	}
+	for i, w := range r.spaceWindows {
+		if i >= len(r.spaceMarks) {
+			break
+		}
+		bm := r.spaceMarks[i]
+		setB, hasSet := bm.Set.Get()
+		if !hasSet || b < setB {
+			continue
+		}
+		pw := history.DiskSpaceWindow{Life: w.Life, SetMark: w.SetMark}
+		if ackB, ok := bm.Ack.Get(); ok && b >= ackB {
+			pw.AckMark = w.AckMark
+		}
+		if clrB, ok := bm.Clear.Get(); ok && b >= clrB {
+			pw.ClearMark = w.ClearMark
+		}
+		if clrAckB, ok := bm.ClearAck.Get(); ok && b >= clrAckB {
+			pw.ClearAckMark = w.ClearAckMark
+		}
+		out = append(out, pw)
+		writeU64(uint64(pw.Life))
+		writeMark('s', pw.SetMark)
+		writeMark('a', pw.AckMark)
+		writeMark('c', pw.ClearMark)
+		writeMark('k', pw.ClearAckMark)
+	}
+	var sig [32]byte
+	h.Sum(sig[:0])
+	return out, sig
 }
 
 // crashFate is what a crash keeps of the operations that were not durable.
@@ -262,8 +322,9 @@ func checkCrash(ctx context.Context, sc *scenario, b int, f crashFate) (_ []hist
 	// The start runs on a recording of the disk after the crash, so that
 	// the harness sees the cut of a torn tail.
 	disk := vfs.NewRecording(crashed)
+	windows, _ := sc.rec.spaceWindowsPrefix(b)
 	stopped := func(format string, args ...any) ([]history.Violation, check.Scenes, error) {
-		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf(format, args...)}, nil), check.Scenes{}, nil
+		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf(format, args...)}, windows), check.Scenes{}, nil
 	}
 	cl, err := commitlog.Open(disk, crashWAL, commitlog.Options{SegmentSize: crashSegmentSize})
 	if err != nil {

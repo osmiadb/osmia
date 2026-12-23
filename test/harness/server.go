@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/check/diskfullcheck"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -148,6 +149,11 @@ func runServer(path string) serverexitcodes.Item {
 	}
 	if spec.Race {
 		raceOnPurpose(nil)
+	}
+	if spec.Record == "" {
+		if _, _, err := testport.SetDiskSpace(testport.DiskSpaceAvail{AvailBytes: harnessDefaultAvailBytes}); err != nil {
+			failChild(fmt.Errorf("pin default simulated free disk space: %w", err))
+		}
 	}
 	defer writeScenes(spec.Scenes)
 	if err := testport.Start(); err != nil {
@@ -277,14 +283,18 @@ func stopByItself(h *halt.Halter, file string) {
 	_ = h.Stop(context.Background(), diskerr.Corrupted(fmt.Errorf("read a block of the data file %s: the block does not match its checksum", file)))
 }
 
-// writeScenes writes the counts of batchScenes to the file at path, as a
+// serverSceneNames lists every testport scene exported from child server
+// processes on clean exit and queried immediately before deliberate SIGKILL.
+var serverSceneNames = slices.Concat(check.BatchScenes, diskfullcheck.SceneNames)
+
+// writeScenes writes the counts of serverSceneNames to the file at path, as a
 // JSON object, or does nothing when path is "".
 func writeScenes(path string) {
 	if path == "" {
 		return
 	}
 	s := check.Scenes{}
-	for _, name := range check.BatchScenes {
+	for _, name := range serverSceneNames {
 		s[name] = testport.SceneCount(name)
 	}
 	b, err := json.Marshal(s)

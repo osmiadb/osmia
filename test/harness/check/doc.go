@@ -98,6 +98,10 @@
 //     its value, and a read of system.auto_increments returns the values of
 //     the counters in the scope of its mode at a state of its window
 //     (package tablecheck).
+//   - CheckRunTransactions also invokes package diskfullcheck to validate
+//     life-scoped DiskSpaceWindow ordering, DISK_FULL rejection and reclaim
+//     admission rules over operations and committed entries, and consumer
+//     control/settlement rules (OP-2).
 //   - CheckSerial and CheckSerialState check TX-3 on a serial run: the
 //     batches of a run on a server, sent again one at a time, in the commit
 //     order, to a new server, with the values of NOW() and uuidv7(), and the

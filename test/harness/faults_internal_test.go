@@ -14,7 +14,7 @@ func TestPlanFaultRunsPartitionsEveryRunOnce(t *testing.T) {
 	whole := planFaultRuns(base)
 	wantCount := CompletionSize.Kills + CompletionSize.Corruptions + CompletionSize.ClockJumps + CompletionSize.Disconnects
 	if diskFaultsBuilt {
-		wantCount += CompletionSize.WriteFailures
+		wantCount += CompletionSize.WriteFailures + CompletionSize.DiskFulls
 	}
 	if len(whole) != wantCount {
 		t.Fatalf("planFaultRuns planned %d runs, want %d", len(whole), wantCount)

@@ -514,6 +514,7 @@ func faultProblems(size harness.Size, variant string, n int, rep *harness.FaultR
 		harness.FaultCorruption: size.Corruptions,
 		harness.FaultClock:      size.ClockJumps,
 		harness.FaultDisconnect: size.Disconnects,
+		harness.FaultDiskFull:   size.DiskFulls,
 	}
 	for _, name := range harness.FaultNames {
 		if got := rep.Injected[name]; got < want[name]*n {

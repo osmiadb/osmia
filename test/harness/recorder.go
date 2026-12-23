@@ -39,8 +39,17 @@ type recorder struct {
 	// consumes are the records of the Consumers (consumerworker.go).
 	consumes []history.ConsumeRecord
 	// spaceWindows are the life-scoped DiskSpaceWindow marks recorded during
-	// the run.
+	// the run. spaceMarks holds the matching VFS recording boundaries when
+	// mark is non-nil.
 	spaceWindows []history.DiskSpaceWindow
+	spaceMarks   []diskSpaceBoundary
+}
+
+type diskSpaceBoundary struct {
+	Set      opt.Val[int]
+	Ack      opt.Val[int]
+	Clear    opt.Val[int]
+	ClearAck opt.Val[int]
 }
 
 // add records ev at the end of the history. It runs with mu held.
@@ -176,7 +185,12 @@ func (r *recorder) recordSpaceSet(life int, mark history.DiskSpaceMark) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	mark.At = len(r.events)
+	var bm diskSpaceBoundary
+	if r.mark != nil {
+		bm.Set = opt.Some(r.mark())
+	}
 	r.spaceWindows = append(r.spaceWindows, history.DiskSpaceWindow{Life: life, SetMark: opt.Some(mark)})
+	r.spaceMarks = append(r.spaceMarks, bm)
 	return len(r.spaceWindows) - 1
 }
 
@@ -186,6 +200,9 @@ func (r *recorder) recordSpaceAck(idx int, mark history.DiskSpaceMark) {
 	if idx >= 0 && idx < len(r.spaceWindows) {
 		mark.At = len(r.events)
 		r.spaceWindows[idx].AckMark = opt.Some(mark)
+		if r.mark != nil {
+			r.spaceMarks[idx].Ack = opt.Some(r.mark())
+		}
 	}
 }
 
@@ -195,6 +212,9 @@ func (r *recorder) recordSpaceClear(idx int, mark history.DiskSpaceMark) {
 	if idx >= 0 && idx < len(r.spaceWindows) {
 		mark.At = len(r.events)
 		r.spaceWindows[idx].ClearMark = opt.Some(mark)
+		if r.mark != nil {
+			r.spaceMarks[idx].Clear = opt.Some(r.mark())
+		}
 	}
 }
 
@@ -204,6 +224,9 @@ func (r *recorder) recordSpaceClearAck(idx int, mark history.DiskSpaceMark) {
 	if idx >= 0 && idx < len(r.spaceWindows) {
 		mark.At = len(r.events)
 		r.spaceWindows[idx].ClearAckMark = opt.Some(mark)
+		if r.mark != nil {
+			r.spaceMarks[idx].ClearAck = opt.Some(r.mark())
+		}
 	}
 }
 

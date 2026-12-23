@@ -50,10 +50,14 @@ const (
 	// FaultDisconnect makes clients of a server cut their connections: in
 	// the middle of a request, or after they sent CommitTx.
 	FaultDisconnect = "client_disconnect"
+	// FaultDiskFull lowers simulated free disk space below
+	// disk_write_stop_bytes through the control connection, verifies
+	// rejection and reclaim rules, and restores free space.
+	FaultDiskFull = "disk_full"
 )
 
 // FaultNames are the names of the faults.
-var FaultNames = []string{FaultKill, FaultCrashPoint, FaultWrite, FaultCorruption, FaultClock, FaultDisconnect}
+var FaultNames = []string{FaultKill, FaultCrashPoint, FaultWrite, FaultCorruption, FaultClock, FaultDisconnect, FaultDiskFull}
 
 // Size is the size of a run of the faults: the number of times that it
 // injects each fault. Each run of a fault injects the fault once, except a
@@ -68,6 +72,7 @@ type Size struct {
 	Corruptions   int
 	ClockJumps    int
 	Disconnects   int
+	DiskFulls     int
 	// AuthRuns is the number of auth-bootstrapped server runs executed outside
 	// FaultNames using a dedicated deterministic seed stream.
 	AuthRuns int
@@ -227,6 +232,14 @@ func faultVariants(fault string) []faultVariant {
 			{"cuts of the connections of clients of a server after they sent CommitTx", []string{check.SceneCutAfterCommit}, serverFaultRun(cut(workload.CutAfterCommit))},
 			{"cuts of the connections of clients of a server in the middle of the requests of fenced tenants", []string{check.SceneCutInRequest}, fenceFaultRun(fenceCut)},
 		}
+	case FaultDiskFull:
+		if !diskFaultsBuilt {
+			return nil
+		}
+		vs = []faultVariant{
+			{"a simulated disk-full window across mixed writes, reclaim, recovery, and SIGKILL on a server", []string{check.SceneDiskFullRejected, check.SceneDiskFullReclaimAdmitted, check.SceneDiskFullResumed}, diskFullFaultRun(diskFullMidLoadVariant)},
+			{"a simulated disk-full window blocking a Schedule until free space recovers on a server", []string{check.SceneDiskFullResumed, check.SceneScheduleBlockedDiskFull}, diskFullFaultRun(diskFullScheduleVariant)},
+		}
 	}
 	return vs
 }
@@ -263,22 +276,22 @@ func CrashKinds(variant string) []string {
 func ShortSize() Size {
 	s := Size{Kills: len(faultVariants(FaultKill)), Corruptions: len(faultVariants(FaultCorruption)), ClockJumps: len(faultVariants(FaultClock)), Disconnects: len(faultVariants(FaultDisconnect)), AuthRuns: 1}
 	if diskFaultsBuilt {
-		s.CrashPoints, s.WriteFailures = 1, len(faultVariants(FaultWrite))
+		s.CrashPoints, s.WriteFailures, s.DiskFulls = 1, len(faultVariants(FaultWrite)), len(faultVariants(FaultDiskFull))
 	}
 	return s
 }
 
 // CompletionSize is the size of the faults of the completion run: 10,000
 // kills, and 1,000 of each other fault. It needs the test-only build.
-var CompletionSize = Size{Kills: 10000, CrashPoints: 1000, WriteFailures: 1000, Corruptions: 1000, ClockJumps: 1000, Disconnects: 1000}
+var CompletionSize = Size{Kills: 10000, CrashPoints: 1000, WriteFailures: 1000, Corruptions: 1000, ClockJumps: 1000, Disconnects: 1000, DiskFulls: 1000}
 
 // check returns an error when this build cannot run a run of the size.
 func (s Size) check() error {
-	if s.Kills < 0 || s.CrashPoints < 0 || s.WriteFailures < 0 || s.Corruptions < 0 || s.ClockJumps < 0 || s.Disconnects < 0 || s.AuthRuns < 0 || s.Parallel < 0 {
+	if s.Kills < 0 || s.CrashPoints < 0 || s.WriteFailures < 0 || s.Corruptions < 0 || s.ClockJumps < 0 || s.Disconnects < 0 || s.DiskFulls < 0 || s.AuthRuns < 0 || s.Parallel < 0 {
 		return fmt.Errorf("the size %+v has a negative number", s)
 	}
-	if !diskFaultsBuilt && (s.CrashPoints > 0 || s.WriteFailures > 0) {
-		return errors.New("the crash points and the write failures need the test-only build; run the tests with -tags osmiatest")
+	if !diskFaultsBuilt && (s.CrashPoints > 0 || s.WriteFailures > 0 || s.DiskFulls > 0) {
+		return errors.New("the crash points, write failures, and disk-full faults need the test-only build; run the tests with -tags osmiatest")
 	}
 	return nil
 }
@@ -295,7 +308,7 @@ func (s Size) Scenes(variant string) []string {
 	for _, f := range []struct {
 		fault string
 		runs  int
-	}{{FaultKill, s.Kills}, {FaultWrite, s.WriteFailures}, {FaultCorruption, s.Corruptions}, {FaultClock, s.ClockJumps}, {FaultDisconnect, s.Disconnects}} {
+	}{{FaultKill, s.Kills}, {FaultWrite, s.WriteFailures}, {FaultCorruption, s.Corruptions}, {FaultClock, s.ClockJumps}, {FaultDisconnect, s.Disconnects}, {FaultDiskFull, s.DiskFulls}} {
 		var vs []faultVariant
 		for _, v := range faultVariants(f.fault) {
 			if strings.Contains(v.name, variant) {
@@ -510,6 +523,7 @@ func planFaultRuns(cfg FaultConfig) []faultRun {
 	add(3, cfg.Size.Corruptions)
 	add(4, cfg.Size.ClockJumps)
 	add(5, cfg.Size.Disconnects)
+	add(6, cfg.Size.DiskFulls)
 	return runs
 }
 

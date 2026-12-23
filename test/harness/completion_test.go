@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness"
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/check/diskfullcheck"
 )
 
 var (
@@ -185,51 +186,41 @@ func mergeCompletionPartReports(dir string) (*harness.FaultReport, int, error) {
 	return merged, wantTotal, nil
 }
 
+func completionOutcomeProblems(size harness.Size, rep *harness.FaultReport) []string {
+	problems := faultProblems(size, "", 1, rep)
+	scenes := rep.Scenes
+	checks := []struct {
+		names []string
+		label string
+	}{
+		{check.TxSceneNames, "the load of batches and interactive transactions on a server"},
+		{check.RuleSceneNames, "the load of the rules of the tables"},
+		{check.EngineSceneNames, "the storage engine"},
+		{check.StreamSceneNames, "the Streams"},
+		{check.ScheduledSceneNames, "the scheduled events"},
+		{check.AlterSceneNames, "the online changes of the definitions of tables"},
+		{check.ConsumerSceneNames, "the Consumers"},
+		{harness.LimitProbeSceneNames, "the probes of the limits"},
+		{check.UnsettledSceneNames, "the probes of the unsettled events"},
+		{check.TenantTypeSceneNames, "the tenant types"},
+		{check.SkipSceneNames, "ON ROW ERROR SKIP"},
+		{slices.Concat(check.ScheduleSceneNames, harness.ScheduleRefusalSceneNames), "the Schedules"},
+		{harness.FenceFaultSceneNames, "the fences of the tenants"},
+		{slices.Concat(check.OutboxSceneNames, harness.OutboxRefusalSceneNames), "the outboxes"},
+		{diskfullcheck.SceneNames, "disk-full enforcement and recovery"},
+	}
+	for _, c := range checks {
+		if missing := scenes.Missing(c.names); len(missing) > 0 {
+			problems = append(problems, fmt.Sprintf("the scenes %v of %s did not happen", missing, c.label))
+		}
+	}
+	return problems
+}
+
 func checkCompletionOutcome(t *testing.T, size harness.Size, rep *harness.FaultReport) {
 	t.Helper()
-	checkFaults(t, size, "", 1, rep)
-	scenes := rep.Scenes
-	if missing := scenes.Missing(check.TxSceneNames); len(missing) > 0 {
-		t.Errorf("the scenes %v of the load of batches and interactive transactions on a server did not happen", missing)
-	}
-	if missing := scenes.Missing(check.RuleSceneNames); len(missing) > 0 {
-		t.Errorf("the scenes %v of the load of the rules of the tables did not happen", missing)
-	}
-	if missing := scenes.Missing(check.EngineSceneNames); len(missing) > 0 {
-		t.Errorf("the scenes %v of the storage engine did not happen", missing)
-	}
-	if missing := scenes.Missing(check.StreamSceneNames); len(missing) > 0 {
-		t.Errorf("the scenes %v of the Streams did not happen", missing)
-	}
-	if missing := scenes.Missing(check.ScheduledSceneNames); len(missing) > 0 {
-		t.Errorf("the scenes %v of the scheduled events did not happen", missing)
-	}
-	if missing := scenes.Missing(check.AlterSceneNames); len(missing) > 0 {
-		t.Errorf("the scenes %v of the online changes of the definitions of tables did not happen", missing)
-	}
-	if missing := scenes.Missing(check.ConsumerSceneNames); len(missing) > 0 {
-		t.Errorf("the scenes %v of the Consumers did not happen", missing)
-	}
-	if missing := scenes.Missing(harness.LimitProbeSceneNames); len(missing) > 0 {
-		t.Errorf("the scenes %v of the probes of the limits did not happen", missing)
-	}
-	if missing := scenes.Missing(check.UnsettledSceneNames); len(missing) > 0 {
-		t.Errorf("the scenes %v of the probes of the unsettled events did not happen", missing)
-	}
-	if missing := scenes.Missing(check.TenantTypeSceneNames); len(missing) > 0 {
-		t.Errorf("the scenes %v of the tenant types did not happen", missing)
-	}
-	if missing := scenes.Missing(check.SkipSceneNames); len(missing) > 0 {
-		t.Errorf("the scenes %v of ON ROW ERROR SKIP did not happen", missing)
-	}
-	if missing := scenes.Missing(slices.Concat(check.ScheduleSceneNames, harness.ScheduleRefusalSceneNames)); len(missing) > 0 {
-		t.Errorf("the scenes %v of the Schedules did not happen", missing)
-	}
-	if missing := scenes.Missing(harness.FenceFaultSceneNames); len(missing) > 0 {
-		t.Errorf("the scenes %v of the fences of the tenants did not happen", missing)
-	}
-	if missing := scenes.Missing(slices.Concat(check.OutboxSceneNames, harness.OutboxRefusalSceneNames)); len(missing) > 0 {
-		t.Errorf("the scenes %v of the outboxes did not happen", missing)
+	for _, msg := range completionOutcomeProblems(size, rep) {
+		t.Error(msg)
 	}
 }
 

@@ -385,6 +385,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 	if err != nil {
 		return nil, fmt.Errorf("start the leader: %w", err)
 	}
+	baseDiskFull := diskfull.Normalize(c.DiskFull)
 	p := &Processor{
 		adj:       adj,
 		wall:      c.Clock,
@@ -393,7 +394,12 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		batchHold: holdcounter.New(c.Holding),
 		records:   idempotency.NewCounter(metrics.IdempotencyRecords),
 		slots:     slotgate.New(func(k slotgate.Kind, n int) { metrics.InProgress(k.String(), n) }),
-		diskFull:  diskfull.Normalize(c.DiskFull),
+		diskFull: func() bool {
+			if defectOn(defectDiskFullAllowsWrites) {
+				return false
+			}
+			return baseDiskFull()
+		},
 	}
 	p.reader = newReader(c.Journal, c.Storage, adj.LeaderTime, services{
 		v7:     adj.NewV7,

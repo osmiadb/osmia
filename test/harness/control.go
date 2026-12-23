@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 // A server process of the test-only build opens a control connection to the
@@ -115,6 +116,7 @@ type controlResponse struct {
 
 // control is the control connection of a server process.
 type control struct {
+	mu   sync.Mutex
 	conn net.Conn
 	in   *bufio.Reader
 }
@@ -128,6 +130,8 @@ func (c *control) do(req controlRequest) (controlResponse, error) {
 	if err != nil {
 		return controlResponse{}, fmt.Errorf("encode the %s request: %w", req.Op, err)
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if _, err := c.conn.Write(append(b, '\n')); err != nil {
 		return controlResponse{}, fmt.Errorf("send the %s request: %w", req.Op, err)
 	}

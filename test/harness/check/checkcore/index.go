@@ -90,10 +90,15 @@ func (idx *IdempotencyIndex) Sends(ops []history.Op, i int) []int {
 // marker or carried its DDL marker key. A Transaction that got the first
 // response replayed sent none.
 func (idx *IdempotencyIndex) SentMarker(ops []history.Op, stmts [][]syntax.Statement, i int) bool {
-	if op := ops[i]; !op.Request.Tenant.IsSome() {
+	if op := ops[i]; op.Request != nil {
 		if key, ok := op.Request.Key().Get(); ok {
-			if m, ok := workload.ParseDDLMarker(key); ok && m == idx.Marker[i] {
+			if m, ok := workload.ParseReclaimMarker(key); ok && m == idx.Marker[i] {
 				return true
+			}
+			if !op.Request.Tenant.IsSome() {
+				if m, ok := workload.ParseDDLMarker(key); ok && m == idx.Marker[i] {
+					return true
+				}
 			}
 		}
 	}

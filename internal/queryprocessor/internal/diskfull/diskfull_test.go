@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }
@@ -104,5 +105,23 @@ func TestCheckIdempotencyTTLAndAdmitStep(t *testing.T) {
 	}
 	if got := IsFull(Normalize(nil)); got {
 		t.Fatal("Normalize(nil) must report false")
+	}
+}
+
+func TestConstructorsRecordRejectedScene(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		make func() error
+	}{
+		{"Err", func() error { return Err(dberr.Sprintf("rejected")) }},
+		{"ErrIdempotencyTTL", func() error { return ErrIdempotencyTTL(2 * MaxIdempotencyTTL) }},
+	} {
+		before := testport.SceneCount(testport.DiskFullRejected)
+		if err := tc.make(); err == nil {
+			t.Fatalf("%s returned no error", tc.name)
+		}
+		if got := testport.SceneCount(testport.DiskFullRejected) - before; testport.Enabled && got != 1 {
+			t.Errorf("%s: disk_full_rejected delta = %d, want 1", tc.name, got)
+		}
 	}
 }

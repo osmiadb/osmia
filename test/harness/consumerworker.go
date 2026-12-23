@@ -629,6 +629,37 @@ func (cw *consumerWorker) reopen(ctx context.Context) error {
 	return cw.open(ctx)
 }
 
+// deliveryWait is what a wait for one delivery of a stream of Consume ends
+// with: deliveryCame, deliveryStreamEnded, or deliveryWaitPassed.
+type deliveryWait interface{ isDeliveryWait() }
+
+type deliveryCame struct{ msg *osmiav1.DeliveredMessage }
+
+type deliveryStreamEnded struct{}
+
+type deliveryWaitPassed struct{}
+
+func (deliveryCame) isDeliveryWait()        {}
+func (deliveryStreamEnded) isDeliveryWait() {}
+func (deliveryWaitPassed) isDeliveryWait()  {}
+
+// awaitDelivery waits up to wait for the next delivery of the stream of cw.
+func (cw *consumerWorker) awaitDelivery(wait time.Duration) deliveryWait {
+	deadline := clock.Real{}.Now().Add(wait)
+	for {
+		msg, ok, ended := cw.conn.take()
+		switch {
+		case ok:
+			return deliveryCame{msg: msg}
+		case ended:
+			return deliveryStreamEnded{}
+		case clock.Real{}.Now().After(deadline):
+			return deliveryWaitPassed{}
+		}
+		<-clock.NewTimer(clock.Real{}, consumerPoll).C()
+	}
+}
+
 // deadlineOf returns when the ack_wait of the delivery msg passes on the
 // clock of the worker.
 func deadlineOf(msg *osmiav1.DeliveredMessage) time.Time {
@@ -988,24 +1019,18 @@ func (cw *consumerWorker) probeTake(ctx context.Context, tn, action string) (boo
 	if err := cw.open(ctx); err != nil {
 		return false, err
 	}
-	wall := clock.Real{}
-	deadline := wall.Now().Add(probeWait)
-	for wall.Now().Before(deadline) {
-		msg, ok, ended := cw.conn.take()
-		if ended {
-			break
-		}
-		if !ok {
-			<-clock.NewTimer(clock.Real{}, consumerPoll).C()
-			continue
-		}
-		cw.record(msg)
-		if err := cw.settle(ctx, msg, history.Settlement{Receipt: msg.GetReceipt(), Action: action}); err != nil {
+	switch w := cw.awaitDelivery(probeWait).(type) {
+	case deliveryCame:
+		cw.record(w.msg)
+		if err := cw.settle(ctx, w.msg, history.Settlement{Receipt: w.msg.GetReceipt(), Action: action}); err != nil {
 			return false, errors.Join(err, cw.closeConn())
 		}
 		return cw.settled, cw.closeConn()
+	case deliveryStreamEnded, deliveryWaitPassed:
+		return false, cw.closeConn()
+	default:
+		return false, errors.Join(fmt.Errorf("unknown delivery wait %T", w), cw.closeConn())
 	}
-	return false, cw.closeConn()
 }
 
 // probeExtend emits two scheduled events of the tenant tn to ev_scap, one

@@ -26,10 +26,10 @@ func TestCrashpointDiskFullFiveStatesCachedVsUncached(t *testing.T) {
 	curBoundary := 0
 	rec := &recorder{mark: func() int { return curBoundary }}
 
-	// Record a non-exempt INSERT that returned OK at boundary 3 (after AckMark
-	// at boundary 2 and before ClearMark at boundary 5). Under the live window
-	// progression, the same event prefix at boundary 3 evaluates differently
-	// depending on which disk marks are <= b.
+	// Record a non-exempt INSERT that is invoked at boundary 3 and fails with
+	// DISK_FULL at boundary 4, after AckMark at boundary 2 and before ClearMark
+	// at boundary 5. Under the live window progression, the same event prefix
+	// evaluates differently depending on which disk marks are <= b.
 	req := history.Request{
 		Life: 0,
 		Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (1, 'w', NULL, 1)"}}},

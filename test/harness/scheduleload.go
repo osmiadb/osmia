@@ -449,9 +449,14 @@ func (d *scheduleDrive) take(ctx context.Context, name string, n int, settle fun
 	}
 	took := 0
 	for took < n {
-		msg, err := d.next(cw)
-		if err != nil || msg == nil {
-			return took, errors.Join(err, cw.closeConn())
+		var msg *osmiav1.DeliveredMessage
+		switch w := cw.awaitDelivery(scheduleTakeWait).(type) {
+		case deliveryCame:
+			msg = w.msg
+		case deliveryStreamEnded, deliveryWaitPassed:
+			return took, cw.closeConn()
+		default:
+			return took, errors.Join(fmt.Errorf("unknown delivery wait %T", w), cw.closeConn())
 		}
 		cw.record(msg)
 		took++
@@ -466,22 +471,6 @@ func (d *scheduleDrive) take(ctx context.Context, name string, n int, settle fun
 		}
 	}
 	return took, cw.closeConn()
-}
-
-// next waits up to scheduleTakeWait for the next delivery of the stream of
-// cw, and returns nil when none comes.
-func (d *scheduleDrive) next(cw *consumerWorker) (*osmiav1.DeliveredMessage, error) {
-	deadline := clock.Real{}.Now().Add(scheduleTakeWait)
-	for {
-		msg, ok, ended := cw.conn.take()
-		switch {
-		case ok:
-			return msg, nil
-		case ended || clock.Real{}.Now().After(deadline):
-			return nil, nil
-		}
-		<-clock.NewTimer(clock.Real{}, consumerPoll).C()
-	}
 }
 
 // settleWith returns a settle function of take that settles a delivery

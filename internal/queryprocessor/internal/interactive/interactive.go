@@ -156,7 +156,6 @@ type Deps[S any] struct {
 	CommitTx          func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy) error
 	FenceError        func(tn tenant.Key, err error) error
 	DiskFull          func() bool
-	DiskFullRejected  func()
 	RunStep           func(tx *txn.Tx, absStmtNum int, s S, readOnly bool, hooks StepHooks) (exec.Result, error)
 	TxCommitted       func()
 }
@@ -359,9 +358,6 @@ func (it *Session[S]) stepHooks(absStmtNum int) StepHooks {
 			if needStmt0TTL {
 				needStmt0TTL = false
 				if err := diskfull.CheckIdempotencyTTL(diskfull.IsFull(it.deps.DiskFull), true, it.key.TTL); err != nil {
-					if it.deps.DiskFullRejected != nil {
-						it.deps.DiskFullRejected()
-					}
 					return err
 				}
 			}
@@ -376,13 +372,7 @@ func (it *Session[S]) admitStmt0Key() error {
 			return err
 		}
 	}
-	if err := diskfull.CheckIdempotencyTTL(diskfull.IsFull(it.deps.DiskFull), true, it.key.TTL); err != nil {
-		if it.deps.DiskFullRejected != nil {
-			it.deps.DiskFullRejected()
-		}
-		return err
-	}
-	return nil
+	return diskfull.CheckIdempotencyTTL(diskfull.IsFull(it.deps.DiskFull), true, it.key.TTL)
 }
 
 func (it *Session[S]) commit(ctx context.Context) error {
@@ -403,9 +393,6 @@ func (it *Session[S]) commit(ctx context.Context) error {
 	}
 	admit, err := diskfull.AdmitInteractiveCommit(diskfull.IsFull(it.deps.DiskFull), it.diskFull, hasKey, keyTTL)
 	if err != nil {
-		if it.deps.DiskFullRejected != nil {
-			it.deps.DiskFullRejected()
-		}
 		it.end(err)
 		return it.err
 	}

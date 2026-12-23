@@ -789,11 +789,11 @@ func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead 
 		postLookup := func(class bind.DiskFullClass) error {
 			if b.hasDDL && i == 0 {
 				hasKey, keyTTL := batchKeyTTL(b.key)
-				if err := recordDiskFullReject(diskfull.CheckIdempotencyTTL(full, hasKey, keyTTL)); err != nil {
+				if err := diskfull.CheckIdempotencyTTL(full, hasKey, keyTTL); err != nil {
 					return err
 				}
 			}
-			return recordDiskFullReject(diskfull.AdmitStep(full, b.hasDDL, &b.diskFull, class, b.parsed[i].Statement))
+			return diskfull.AdmitStep(full, b.hasDDL, &b.diskFull, class, b.parsed[i].Statement)
 		}
 		res, err := execute(tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], results[:i], binder, pre, sa, nil, postLookup)
 		if err != nil {

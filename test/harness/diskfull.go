@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/environment/clock"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -355,33 +354,23 @@ func planDiskFullMidLoad(s Seed, defects []string, serial bool) serverRun {
 	}
 }
 
-func takeOneDelivery(cw *consumerWorker, wait time.Duration) (*osmiav1.DeliveredMessage, error) {
-	deadline := clock.Real{}.Now().Add(wait)
-	for {
-		msg, ok, ended := cw.conn.take()
-		switch {
-		case ok:
-			return msg, nil
-		case ended || clock.Real{}.Now().After(deadline):
-			return nil, nil
-		}
-		<-clock.NewTimer(clock.Real{}, consumerPoll).C()
-	}
-}
-
 func openAndTakeOneDelivery(ctx context.Context, cw *consumerWorker, wait time.Duration) (*osmiav1.DeliveredMessage, error) {
 	if err := cw.openWith(ctx, 1); err != nil {
 		return nil, fmt.Errorf("open Consume on %s: %w", cw.consumer, err)
 	}
-	msg, err := takeOneDelivery(cw, wait)
-	if err != nil {
-		return nil, errors.Join(err, cw.closeConn())
+	var failure error
+	switch w := cw.awaitDelivery(wait).(type) {
+	case deliveryCame:
+		cw.record(w.msg)
+		return w.msg, nil
+	case deliveryStreamEnded:
+		failure = fmt.Errorf("the stream of Consume on %s ended before a delivery", cw.consumer)
+	case deliveryWaitPassed:
+		failure = fmt.Errorf("timed out waiting for delivery on %s", cw.consumer)
+	default:
+		failure = fmt.Errorf("unknown delivery wait %T", w)
 	}
-	if msg == nil {
-		return nil, errors.Join(fmt.Errorf("timed out waiting for delivery on %s", cw.consumer), cw.closeConn())
-	}
-	cw.record(msg)
-	return msg, nil
+	return nil, errors.Join(failure, cw.closeConn())
 }
 
 func driveDiskFullConsumerInWindow(ctx context.Context, cw *consumerWorker, msg *osmiav1.DeliveredMessage) error {

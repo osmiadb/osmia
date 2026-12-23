@@ -47,10 +47,26 @@ func TestNormalizeAuditDDLRedactsInvalidSHA256AndUnparsed(t *testing.T) {
 			forbidden: []string{"$tok"},
 		},
 		{
-			name:      "unparsed_token_issuer_fixed_kind_only",
-			sql:       "CREATE TOKEN ISSUER corp FOR 'https://secret.example.com' WITH (jwks_url = 'https://secret.example.com/jwks')",
-			want:      "CREATE TOKEN ISSUER",
-			forbidden: []string{"secret.example.com", "corp"},
+			name:      "create_token_issuer_preserves_definition_literals_drops_comment",
+			sql:       "create /* secret comment */ token issuer if not exists corp for 'https://auth.example.com' with (jwks_url = 'https://auth.example.com/jwks', roles = array['app', 'viewer'], subject = 'svc-1')",
+			want:      "CREATE TOKEN ISSUER IF NOT EXISTS corp FOR 'https://auth.example.com' WITH (jwks_url = 'https://auth.example.com/jwks', roles = ARRAY['app', 'viewer'], subject = 'svc-1')",
+			forbidden: []string{"secret comment"},
+		},
+		{
+			name:      "create_token_issuer_redacts_unknown_setting",
+			sql:       "create token issuer corp for 'https://a.example' with (audience = 'aud', sha256 = 'osmia_tok_SECRET')",
+			want:      "CREATE TOKEN ISSUER corp FOR 'https://a.example' WITH (audience = 'aud', sha256 = '?')",
+			forbidden: []string{"osmia_tok_", "SECRET"},
+		},
+		{
+			name: "alter_token_issuer_preserves_definition_literals",
+			sql:  "alter token issuer corp set (audience = 'aud2', subject = null)",
+			want: "ALTER TOKEN ISSUER corp SET (audience = 'aud2', subject = NULL)",
+		},
+		{
+			name: "drop_token_issuer_if_exists",
+			sql:  "drop token issuer if exists corp;",
+			want: "DROP TOKEN ISSUER IF EXISTS corp",
 		},
 		{
 			name: "grant_privilege_formatted_from_ast",

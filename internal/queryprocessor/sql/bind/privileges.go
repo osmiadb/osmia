@@ -706,11 +706,6 @@ func recordTTLLinkSelects(out *stmtOutput, uses catalog.Reader, schemaName, tabl
 	return firstErr
 }
 
-func adminUnbuilt(b stmtBinder, s syntax.Statement) (Statement, error) {
-	b.s.out.requiresAdmin = true
-	return unbuilt(b, s)
-}
-
 // IsLifecycleStatement reports whether kind is FENCE TENANT, UNFENCE TENANT,
 // or PURGE TENANT. A lifecycle-only DataTxCap may execute only these kinds.
 func IsLifecycleStatement(kind statements.Kind) bool {

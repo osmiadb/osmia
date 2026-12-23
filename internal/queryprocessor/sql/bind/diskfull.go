@@ -81,6 +81,9 @@ func ClassifyStatement(s Statement) DiskFullClass {
 		CreateToken:       func(*CreateToken) DiskFullClass { return DiskFullRejectClient },
 		AlterToken:        func(*AlterToken) DiskFullClass { return DiskFullRejectClient },
 		DropToken:         func(*DropToken) DiskFullClass { return DiskFullRejectClient },
+		CreateTokenIssuer: func(*CreateTokenIssuer) DiskFullClass { return DiskFullRejectClient },
+		AlterTokenIssuer:  func(*AlterTokenIssuer) DiskFullClass { return DiskFullRejectClient },
+		DropTokenIssuer:   func(*DropTokenIssuer) DiskFullClass { return DiskFullRejectClient },
 		Nothing:           func(s *Nothing) DiskFullClass { return nothingDiskFullClasses.Get(s.Kind) },
 	})
 }

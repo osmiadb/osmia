@@ -209,6 +209,9 @@ func dropType(tx Txn, dt droppedType, what dberr.ConstMsg) error {
 			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(tableIdent, dberr.IdentOf(col))))
 	}
 	if nt.IsTenant {
+		if err := checkNoIssuerReferencesTenantType(tx, dt.full); err != nil {
+			return err
+		}
 		schema, object := catalog.SplitName(dt.full)
 		if err := deleteObjectGrants(tx, catalog.KindType, schema, object); err != nil {
 			return err

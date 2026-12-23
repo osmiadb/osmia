@@ -74,7 +74,7 @@ func TestStreamDefaults(t *testing.T) {
 		"max_size_per_tenant": {Null: true},
 		"on_full":             {Enum: "REJECT"},
 	} {
-		if got[name] != v {
+		if !got[name].Equal(v) {
 			t.Errorf("%s = %+v, want %+v", name, got[name], v)
 		}
 	}
@@ -96,7 +96,7 @@ func TestStreamSettings(t *testing.T) {
 		"on_full":             {Enum: "DROP_OLDEST"},
 	}
 	for name, v := range want {
-		if got[name] != v {
+		if !got[name].Equal(v) {
 			t.Errorf("%s = %+v, want %+v", name, got[name], v)
 		}
 	}
@@ -105,7 +105,7 @@ func TestStreamSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || got["max_age"] != (Value{Null: true}) || got["on_full"] != (Value{Enum: "REJECT"}) {
+	if len(got) != 2 || !got["max_age"].Equal(Value{Null: true}) || !got["on_full"].Equal(Value{Enum: "REJECT"}) {
 		t.Errorf("ALTER STREAM = %+v, want max_age NULL and on_full REJECT", got)
 	}
 }
@@ -270,7 +270,7 @@ func TestSizes(t *testing.T) {
 		"17179869183.999999999068677425384521484375 GiB": 1<<64 - 1,
 	} {
 		got, err := check(t, &sizes, "CREATE STREAM s WITH (size = '"+text+"')")
-		if err != nil || got["size"] != (Value{Size: want}) {
+		if err != nil || !got["size"].Equal(Value{Size: want}) {
 			t.Errorf("'%s' = %+v, %v; want %d bytes", text, got["size"], err, want)
 		}
 	}

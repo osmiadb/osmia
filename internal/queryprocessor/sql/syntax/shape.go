@@ -610,6 +610,12 @@ func collectShapeInfo(stmt Statement) shapeInfo {
 			markIdent(x.Name)
 		case *DropToken:
 			markIdent(x.Name)
+		case *CreateTokenIssuer:
+			markIdent(x.Name)
+		case *AlterTokenIssuer:
+			markIdent(x.Name)
+		case *DropTokenIssuer:
+			markIdent(x.Name)
 		}
 		return WalkContinue
 	})
@@ -709,6 +715,22 @@ func NormalizeAuditDDL(parsed *Parsed) NormalizedSQL {
 		return truncateNormalized(formatTokenDDL("ALTER TOKEN", "", false, s.Name, "SET", s.Settings))
 	case *DropToken:
 		return truncateNormalized(formatNamedRoleDDL("DROP TOKEN", "IF EXISTS", s.IfExists, s.Name))
+	case *CreateTokenIssuer:
+		var b strings.Builder
+		b.WriteString(formatNamedRoleDDL("CREATE TOKEN ISSUER", "IF NOT EXISTS", s.IfNotExists, s.Name))
+		var f formatter
+		f.quote(s.Issuer, '\'')
+		b.WriteString(" FOR ")
+		b.WriteString(f.b.String())
+		writeTokenIssuerSettings(&b, "WITH", s.Settings)
+		return truncateNormalized(b.String())
+	case *AlterTokenIssuer:
+		var b strings.Builder
+		b.WriteString(formatNamedRoleDDL("ALTER TOKEN ISSUER", "", false, s.Name))
+		writeTokenIssuerSettings(&b, "SET", s.Settings)
+		return truncateNormalized(b.String())
+	case *DropTokenIssuer:
+		return truncateNormalized(formatNamedRoleDDL("DROP TOKEN ISSUER", "IF EXISTS", s.IfExists, s.Name))
 	case *StartJob:
 		if _, isAlter := s.Statement.(*AlterTable); isAlter {
 			return formatAuditDDLTokens(parsed)
@@ -860,6 +882,36 @@ func formatTokenDDL(verb, cond string, hasCond bool, name *Ident, clause string,
 	}
 	b.WriteByte(')')
 	return b.String()
+}
+
+func writeTokenIssuerSettings(b *strings.Builder, clause string, settings []*Setting) {
+	if len(settings) == 0 {
+		return
+	}
+	b.WriteByte(' ')
+	b.WriteString(clause)
+	b.WriteString(" (")
+	for i, s := range settings {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		if s == nil || s.Name == nil {
+			continue
+		}
+		b.WriteString(FormatIdent(s.Name))
+		b.WriteString(" = ")
+		switch strings.ToLower(s.Name.Name) {
+		case "jwks_url", "audience", "roles", "subject", "role_claim", "tenant_type", "tenant_claim":
+			if s.Value != nil {
+				b.WriteString(FormatExpr(s.Value))
+			} else {
+				b.WriteString("'?'")
+			}
+		default:
+			b.WriteString("'?'")
+		}
+	}
+	b.WriteByte(')')
 }
 
 func isValidSHA256Hex(s string) bool {

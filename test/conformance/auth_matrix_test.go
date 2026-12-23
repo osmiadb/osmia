@@ -644,23 +644,25 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 	},
 	CreateTokenIssuer: stmtCatalogSpec{
 		adminOnly: true,
-		wantOK:    connect.CodeUnimplemented,
-		runSQL: func(*testing.T, *authMatrixEnv) (string, func()) {
-			return "CREATE TOKEN ISSUER iss1 WITH (jwks_url = 'https://example.invalid/jwks')", nil
+		runSQL: func(_ *testing.T, e *authMatrixEnv) (string, func()) {
+			name := e.nextName("cti_iss")
+			return "CREATE TOKEN ISSUER " + name + " FOR 'https://issuer.example.invalid' WITH (jwks_url = 'https://issuer.example.invalid/jwks', audience = '" + name + "', roles = ARRAY['r_admin_tgt'])", nil
 		},
 	},
 	AlterTokenIssuer: stmtCatalogSpec{
 		adminOnly: true,
-		wantOK:    connect.CodeUnimplemented,
-		runSQL: func(*testing.T, *authMatrixEnv) (string, func()) {
-			return "ALTER TOKEN ISSUER iss1 SET (jwks_url = 'https://example.invalid/jwks2')", nil
+		runSQL: func(t *testing.T, e *authMatrixEnv) (string, func()) {
+			name := e.nextName("ati_iss")
+			assertOK(t, "setup "+name, execCatalogErr(t, e.admin, "CREATE TOKEN ISSUER "+name+" FOR 'https://issuer.example.invalid' WITH (jwks_url = 'https://issuer.example.invalid/jwks', audience = '"+name+"', roles = ARRAY['r_admin_tgt'])"))
+			return "ALTER TOKEN ISSUER " + name + " SET (jwks_url = 'https://issuer.example.invalid/jwks2')", nil
 		},
 	},
 	DropTokenIssuer: stmtCatalogSpec{
 		adminOnly: true,
-		wantOK:    connect.CodeUnimplemented,
-		runSQL: func(*testing.T, *authMatrixEnv) (string, func()) {
-			return "DROP TOKEN ISSUER iss1", nil
+		runSQL: func(t *testing.T, e *authMatrixEnv) (string, func()) {
+			name := e.nextName("dti_iss")
+			assertOK(t, "setup "+name, execCatalogErr(t, e.admin, "CREATE TOKEN ISSUER "+name+" FOR 'https://issuer.example.invalid' WITH (jwks_url = 'https://issuer.example.invalid/jwks', audience = '"+name+"', roles = ARRAY['r_admin_tgt'])"))
+			return "DROP TOKEN ISSUER " + name, nil
 		},
 	},
 	StartJob: stmtStartJobSpec{
@@ -864,7 +866,7 @@ var authMatrixViews = systemviews.NewTable(systemviews.Cases[authMatrixViewSpec]
 	Queries:          authMatrixViewSpec{built: false, category: "2", mode2: true},
 	StatementStats:   authMatrixViewSpec{built: false, category: "2", mode2: true},
 	Tokens:           authMatrixViewSpec{built: true, category: "1B", mode2: true},
-	TokenIssuers:     authMatrixViewSpec{built: false, category: "1B", mode2: true},
+	TokenIssuers:     authMatrixViewSpec{built: true, category: "1B", mode2: true},
 	TokenIssuerStats: authMatrixViewSpec{built: false, category: "2", mode2: true},
 	Roles:            authMatrixViewSpec{built: true, category: "1B", mode2: true},
 	Grants:           authMatrixViewSpec{built: true, category: "1B", mode2: true},
@@ -1494,8 +1496,8 @@ func TestAuthPrivilegeMatrixSystemViewsTN3(t *testing.T) {
 			}
 		})
 	}
-	if builtCount != 27 {
-		t.Errorf("authMatrixViews reports %d built views, want 27", builtCount)
+	if builtCount != 28 {
+		t.Errorf("authMatrixViews reports %d built views, want 28", builtCount)
 	}
 }
 

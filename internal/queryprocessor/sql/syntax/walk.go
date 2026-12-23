@@ -328,6 +328,20 @@ func (w *walker) stmt(s Statement) {
 		if n != nil {
 			w.visit(n)
 		}
+	case *CreateTokenIssuer:
+		if n == nil || !w.visit(n) {
+			return
+		}
+		w.settings(n.Settings)
+	case *AlterTokenIssuer:
+		if n == nil || !w.visit(n) {
+			return
+		}
+		w.settings(n.Settings)
+	case *DropTokenIssuer:
+		if n != nil {
+			w.visit(n)
+		}
 	case *Unparsed:
 		if n != nil {
 			w.visit(n)

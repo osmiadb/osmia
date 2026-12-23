@@ -58,6 +58,34 @@ func (d ddlExecutor) execAuth(p plan.Plan, now time.Time) (Result, error) {
 		return Result{}, d.withLastAdminGuard(now, func() error {
 			return ddl.DropToken(d.tx, p.Name, p.IfExists)
 		})
+	case *plan.CreateTokenIssuer:
+		id, err := d.tx.NewObjectID()
+		if err != nil {
+			return Result{}, err
+		}
+		return Result{}, ddl.CreateTokenIssuer(d.tx, id, catalog.TokenIssuerRecord{
+			Name:      p.Name,
+			Issuer:    p.Issuer,
+			JWKSURL:   p.JWKSURL,
+			Audience:  p.Audience,
+			Subject:   p.Subject,
+			Roles:     p.Roles,
+			RoleClaim: p.RoleClaim,
+			Tenant:    p.Tenant,
+		}, p.IfNotExists)
+	case *plan.AlterTokenIssuer:
+		patch := ddl.TokenIssuerPatch{
+			JWKSURL:     p.JWKSURL,
+			Audience:    p.Audience,
+			Subject:     p.Subject,
+			Roles:       p.Roles,
+			RoleClaim:   p.RoleClaim,
+			TenantType:  p.TenantType,
+			TenantClaim: p.TenantClaim,
+		}
+		return Result{}, ddl.AlterTokenIssuer(d.tx, p.Name, patch)
+	case *plan.DropTokenIssuer:
+		return Result{}, ddl.DropTokenIssuer(d.tx, p.Name, p.IfExists)
 	}
 	return Result{}, fmt.Errorf("the executor has no function for the plan %T", p)
 }

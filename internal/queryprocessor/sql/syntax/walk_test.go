@@ -212,6 +212,9 @@ func allStmtTypes() []reflect.Type {
 		reflect.TypeFor[*CreateToken](),
 		reflect.TypeFor[*AlterToken](),
 		reflect.TypeFor[*DropToken](),
+		reflect.TypeFor[*CreateTokenIssuer](),
+		reflect.TypeFor[*AlterTokenIssuer](),
+		reflect.TypeFor[*DropTokenIssuer](),
 	}
 }
 

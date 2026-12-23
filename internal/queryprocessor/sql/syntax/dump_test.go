@@ -697,6 +697,21 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, "if-exists")
 		}
 		list("drop-token", append(items, n.Name)...)
+	case *CreateTokenIssuer:
+		items := []any{}
+		if n.IfNotExists {
+			items = append(items, "if-not-exists")
+		}
+		items = append(items, n.Name, "(for "+n.Issuer+")", "(with "+settings(n.Settings)+")")
+		list("create-token-issuer", items...)
+	case *AlterTokenIssuer:
+		list("alter-token-issuer", n.Name, settings(n.Settings))
+	case *DropTokenIssuer:
+		items := []any{}
+		if n.IfExists {
+			items = append(items, "if-exists")
+		}
+		list("drop-token-issuer", append(items, n.Name)...)
 	case *Unparsed:
 		w("(unparsed %s)", n.Kind())
 	default:

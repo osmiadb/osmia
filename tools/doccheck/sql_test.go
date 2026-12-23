@@ -171,6 +171,9 @@ func TestParsedInFull(t *testing.T) {
 		statements.CreateToken:            true,
 		statements.AlterToken:             true,
 		statements.DropToken:              true,
+		statements.CreateTokenIssuer:      true,
+		statements.AlterTokenIssuer:       true,
+		statements.DropTokenIssuer:        true,
 	}
 	for _, k := range statements.All() {
 		if got := parsedInFull(k); got != full[k] {

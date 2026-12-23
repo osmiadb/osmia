@@ -41,7 +41,7 @@ func TestAdvanceClockRunsTheTransitionsOfTheNode(t *testing.T) {
 		t.Fatalf("AdvanceClock before the node leads: %v", err)
 	}
 	rec := &recordedTransitions{}
-	gate.Attach(nil, nil, rec, nil)
+	gate.Attach(nil, nil, rec, nil, nil)
 	resp, err := s.AdvanceClock(t.Context(), req)
 	if err != nil {
 		t.Fatalf("AdvanceClock: %v", err)
@@ -63,7 +63,7 @@ func TestFreezeClockRunsTheTransitionsAtTheTimeAtWhichTheClockStands(t *testing.
 	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: config.Config{}, Logger: nil, Halt: nil, Conns: conns.New(clock.Monotonic)})
 	s := newTestService(Deps{Clock: clk}, gate, session.New(clk))
 	rec := &recordedTransitions{}
-	gate.Attach(nil, nil, rec, nil)
+	gate.Attach(nil, nil, rec, nil, nil)
 	frozen, err := s.FreezeClock(t.Context(), &osmiav1.FreezeClockRequest{})
 	if err != nil {
 		t.Fatalf("FreezeClock: %v", err)

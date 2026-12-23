@@ -933,6 +933,126 @@ func TestEndConsumesWriteDeadlinePreservesArmedAndClearsOnNilSendErr(t *testing.
 	}
 }
 
+func TestAttachCloneAndEndClones(t *testing.T) {
+	now := time.Unix(2000, 0)
+	clockNow := func() time.Time { return now }
+	stopClone := errors.New("stop clone")
+	stopConsume := errors.New("stop consume")
+	evictErr := errors.New("evict clone")
+
+	cs := New(clockNow)
+	fw := &failingDeadlineWriter{header: http.Header{}}
+	var (
+		ended       <-chan struct{}
+		cloneCtx    context.Context
+		cloneStream *Stream
+		stopped     <-chan struct{}
+	)
+	cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		var derr error
+		cloneCtx, cloneStream, stopped, derr = cs.AttachClone(r.Context(), stopClone)
+		if derr != nil {
+			t.Errorf("AttachClone: %v", derr)
+			return
+		}
+		defer cloneStream.Cancel(nil)
+		// Stop must not block on active Clone streams.
+		ended = cs.Stop()
+		select {
+		case <-ended:
+		default:
+			t.Errorf("Stop did not close ended while only a Clone stream was active")
+		}
+		// Arm a 60s send deadline, then verify EndClones tightens it to EvictWriteGrace.
+		if err := cloneStream.BeginSendWithTimeout(60 * time.Second); err != nil {
+			t.Errorf("BeginSendWithTimeout: %v", err)
+			return
+		}
+		if err := cs.EndConsumes(); err != nil {
+			t.Errorf("EndConsumes: %v", err)
+			return
+		}
+		select {
+		case <-stopped:
+			t.Errorf("EndConsumes unexpectedly ended Clone stream")
+		default:
+		}
+		if err := cs.EndClones(); err != nil {
+			t.Errorf("EndClones: %v", err)
+			return
+		}
+		select {
+		case <-stopped:
+		default:
+			t.Errorf("Clone stopped channel remained open after EndClones")
+		}
+		if !errors.Is(context.Cause(cloneCtx), stopClone) {
+			t.Errorf("clone context cause = %v, want %v", context.Cause(cloneCtx), stopClone)
+		}
+		if err := cloneStream.EndSend(nil); err != nil {
+			t.Errorf("EndSend(nil): %v", err)
+		}
+	})).ServeHTTP(fw, httptestRequest(t))
+	if len(fw.writeDeadlines) != 3 {
+		t.Fatalf("write deadlines = %v, want [now+60s, now+EvictWriteGrace, zero]", fw.writeDeadlines)
+	}
+	if !fw.writeDeadlines[0].Equal(now.Add(60*time.Second)) || !fw.writeDeadlines[1].Equal(now.Add(EvictWriteGrace)) || !fw.writeDeadlines[2].IsZero() {
+		t.Fatalf("write deadlines = %v, want [%v, %v, zero]", fw.writeDeadlines, now.Add(60*time.Second), now.Add(EvictWriteGrace))
+	}
+
+	// Evict also tightens a long send deadline down to EvictWriteGrace.
+	cs2 := New(clockNow)
+	fw2 := &failingDeadlineWriter{header: http.Header{}}
+	cs2.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		ctx, st, _, derr := cs2.AttachClone(r.Context(), stopClone)
+		if derr != nil {
+			t.Errorf("AttachClone: %v", derr)
+			return
+		}
+		defer st.Cancel(nil)
+		if err := st.BeginSendWithTimeout(60 * time.Second); err != nil {
+			t.Errorf("BeginSendWithTimeout: %v", err)
+			return
+		}
+		if err := st.Evict(evictErr); err != nil {
+			t.Errorf("Evict: %v", err)
+			return
+		}
+		if !errors.Is(context.Cause(ctx), evictErr) {
+			t.Errorf("clone context cause = %v, want %v", context.Cause(ctx), evictErr)
+		}
+		if err := st.EndSend(nil); err != nil {
+			t.Errorf("EndSend(nil): %v", err)
+		}
+	})).ServeHTTP(fw2, httptestRequest(t))
+	if len(fw2.writeDeadlines) != 3 || !fw2.writeDeadlines[1].Equal(now.Add(EvictWriteGrace)) || !fw2.writeDeadlines[2].IsZero() {
+		t.Fatalf("Evict tighten deadlines = %v, want [now+60s, now+EvictWriteGrace, zero]", fw2.writeDeadlines)
+	}
+
+	// Late AttachClone after EndClones fails immediately.
+	cs3 := New(clockNow)
+	_ = cs3.EndClones()
+	fw3 := &failingDeadlineWriter{header: http.Header{}}
+	cs3.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		ctx, st, ch, _ := cs3.AttachClone(r.Context(), stopClone)
+		defer st.Cancel(nil)
+		select {
+		case <-ch:
+		default:
+			t.Errorf("late AttachClone channel was open")
+		}
+		if !errors.Is(context.Cause(ctx), stopClone) {
+			t.Errorf("late AttachClone cause = %v, want %v", context.Cause(ctx), stopClone)
+		}
+		if err := st.BeginSend(); !errors.Is(err, stopClone) {
+			t.Errorf("late AttachClone BeginSend = %v, want %v", err, stopClone)
+		}
+		// Ensure Consume stop is independent.
+		_, cst, _, _ := cs3.AttachConsume(r.Context(), stopConsume)
+		defer cst.Cancel(nil)
+	})).ServeHTTP(fw3, httptestRequest(t))
+}
+
 func httptestRequest(t *testing.T) *http.Request {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://pipe/tx", nil)

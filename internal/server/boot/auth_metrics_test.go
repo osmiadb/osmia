@@ -191,7 +191,7 @@ func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
 				t.Fatalf("BootstrapAdmin: %v", err)
 			}
 			lagAuth := newSnapshotLagAuth(n, n.AuthSnapshot)
-			srv.Attach(lead, n.Delivery(), n, lagAuth)
+			srv.Attach(lead, n.Delivery(), n, lagAuth, nil)
 			done := make(chan error, 1)
 			go func() {
 				err := srv.Serve(ctx, n.Failed(), lead.StopWaiting)

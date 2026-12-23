@@ -2,8 +2,8 @@
 // shard registration, open handle leadership stoppers, pending group-commit
 // batches, persisted segment headers, segment list metadata, rotation request
 // signaling, RetainUntilShipped / per-shard shipped watermarks, per-shard
-// opt.Val[logentry.LSN] clone retention floors, monotonic segment creation
-// timestamps for pinned-clone age tracking, and close/failure state.
+// opt.Val[logentry.LSN] clone retention floors, monotonic first-frame
+// timestamps for segment age tracking, and close/failure state.
 //
 // Invariants:
 //   - State.mu is the innermost lock of a CommitLog. No method in this package
@@ -15,8 +15,11 @@
 //     appends at the tail, and head removal only happens when len(segments) >= 2
 //     and every shard span satisfies checkpointed, shipped (when
 //     retainUntilShipped is true), and cloneFloor retention.
-//   - Each segment records a monotonic createdAt timestamp at open or install
-//     so OldestPinnedCloneSegmentAge never moves backwards on wall-clock steps.
+//   - Each segment records a monotonic firstFrameAt timestamp when its first
+//     frame is written (or at open time for a recovered segment that already
+//     holds frames), so empty segments are excluded from OldestSegmentAge and
+//     OldestPinnedCloneSegmentAge and age never moves backwards on wall-clock
+//     steps.
 //   - At most one rotation request is active at a time (serialized by the
 //     caller's checkpoint lock). Fail replies to any pending rotation request
 //     so waiters never hang after a failure.
@@ -144,9 +147,9 @@ type commitWait struct {
 }
 
 type segmentEntry struct {
-	meta      SegmentMeta
-	shards    map[ShardNum]ShardSpan
-	createdAt time.Time
+	meta         SegmentMeta
+	shards       map[ShardNum]ShardSpan
+	firstFrameAt opt.Val[time.Time]
 }
 
 // Rotation is the sealed outcome of AdvanceCheckpoint when no error occurred.
@@ -382,7 +385,11 @@ func New(cfg Config) *State {
 		s.persistedCheckpointed[r.Num] = r.Checkpointed
 	}
 	for i, seg := range cfg.Segments {
-		s.segments[i] = segmentEntry{meta: seg.Meta, shards: maps.Clone(seg.Shards), createdAt: cfg.Now}
+		var firstFrameAt opt.Val[time.Time]
+		if seg.Meta.HasFrames() {
+			firstFrameAt = opt.Some(cfg.Now)
+		}
+		s.segments[i] = segmentEntry{meta: seg.Meta, shards: maps.Clone(seg.Shards), firstFrameAt: firstFrameAt}
 	}
 	return s
 }
@@ -562,9 +569,39 @@ func (s *State) bytesFromFirstLocked(match func(ShardNum, ShardSpan) bool) int64
 	return total
 }
 
+// PinnedCloneBytes returns the total WAL bytes from the oldest segment
+// containing an entry at or after any shard's active clone floor through the
+// newest segment, or 0 if no segment is pinned by a clone floor.
+func (s *State) PinnedCloneBytes() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bytesFromFirstLocked(func(num ShardNum, span ShardSpan) bool {
+		floor, ok := s.shardsByNum[num].cloneFloor.Get()
+		return ok && span.Last >= floor
+	})
+}
+
+// OldestSegmentAge returns the age on the monotonic clock passed as now of the
+// oldest surviving segment containing at least one frame, or opt.None when no
+// segment contains frames.
+func (s *State) OldestSegmentAge(now time.Time) opt.Val[time.Duration] {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, seg := range s.segments {
+		if !seg.meta.HasFrames() {
+			continue
+		}
+		if t, ok := seg.firstFrameAt.Get(); ok {
+			return opt.Some(max(now.Sub(t), 0))
+		}
+	}
+	return opt.None[time.Duration]()
+}
+
 // OldestPinnedCloneSegmentAge returns the age on the monotonic clock passed as
-// now of the oldest closed segment whose reclamation is blocked by a shard's
-// clone floor, or opt.None if no closed segment is blocked by one.
+// now of the oldest closed segment containing at least one frame whose
+// reclamation is blocked by a shard's clone floor, or opt.None if no closed
+// segment with frames is blocked by one.
 func (s *State) OldestPinnedCloneSegmentAge(now time.Time) opt.Val[time.Duration] {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -572,8 +609,13 @@ func (s *State) OldestPinnedCloneSegmentAge(now time.Time) opt.Val[time.Duration
 		return opt.None[time.Duration]()
 	}
 	for _, seg := range s.segments[:len(s.segments)-1] {
+		if !seg.meta.HasFrames() {
+			continue
+		}
 		if s.blockedByCloneFloorLocked(seg) {
-			return opt.Some(max(now.Sub(seg.createdAt), 0))
+			if t, ok := seg.firstFrameAt.Get(); ok {
+				return opt.Some(max(now.Sub(t), 0))
+			}
 		}
 	}
 	return opt.None[time.Duration]()
@@ -1033,13 +1075,12 @@ func (s *State) PrepareNewSegment() (SegmentSeq, []ShardRecord) {
 
 // InstallSegment appends meta, replaces the persisted shard table with records,
 // and pops the oldest segment if it is empty and another segment exists.
-func (s *State) InstallSegment(meta SegmentMeta, records []ShardRecord, now time.Time) opt.Val[SegmentMeta] {
+func (s *State) InstallSegment(meta SegmentMeta, records []ShardRecord) opt.Val[SegmentMeta] {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.segments = append(s.segments, segmentEntry{
-		meta:      meta,
-		shards:    make(map[ShardNum]ShardSpan),
-		createdAt: now,
+		meta:   meta,
+		shards: make(map[ShardNum]ShardSpan),
 	})
 	s.persistedShards = make(map[ShardNum]bool, len(records))
 	s.persistedCheckpointed = make(map[ShardNum]logentry.LSN, len(records))
@@ -1070,15 +1111,19 @@ func (s *State) TakeReclaimable() opt.Val[SegmentMeta] {
 	return opt.Some(seg)
 }
 
-// RecordCommitted advances the tail segment's end offset and shard spans and
-// commits and notifies every shard with entries in the flushed frame.
-func (s *State) RecordCommitted(frameLen int64, entries []GroupEntry) error {
+// RecordCommitted advances the tail segment's end offset and shard spans,
+// records now as the segment's first-frame timestamp when empty, and commits
+// and notifies every shard with entries in the flushed frame.
+func (s *State) RecordCommitted(frameLen int64, entries []GroupEntry, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.segments) == 0 {
 		return errors.New("record committed CommitLog frame: no segment is installed")
 	}
 	last := &s.segments[len(s.segments)-1]
+	if !last.firstFrameAt.IsSome() && frameLen > 0 {
+		last.firstFrameAt = opt.Some(now)
+	}
 	last.meta.End += frameLen
 	touched := make(map[ShardNum]struct{}, len(entries))
 	for _, e := range entries {

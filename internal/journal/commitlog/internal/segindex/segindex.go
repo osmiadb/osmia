@@ -20,7 +20,6 @@ import (
 	"maps"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -151,10 +150,10 @@ func (idx *Index) WriterPending() bool {
 // InstallSegment acquires readMu for writing, installs meta and records into
 // state, registers meta's reader, and removes and closes any popped empty
 // head segment's reader.
-func (idx *Index) InstallSegment(meta logstate.SegmentMeta, records []logstate.ShardRecord, now time.Time) (opt.Val[logstate.SegmentMeta], error) {
+func (idx *Index) InstallSegment(meta logstate.SegmentMeta, records []logstate.ShardRecord) (opt.Val[logstate.SegmentMeta], error) {
 	idx.readMu.Lock()
 	defer idx.readMu.Unlock()
-	droppedOpt := idx.state.InstallSegment(meta, records, now)
+	droppedOpt := idx.state.InstallSegment(meta, records)
 	idx.readers[meta.Seq] = &segReader{path: meta.Path}
 	dropped, ok := droppedOpt.Get()
 	if !ok {

@@ -157,7 +157,9 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 			if snap, ok := n.AuthSnapshot(); ok {
 				sessions.SeedSnapshot(snap)
 			}
-			srv.Attach(lead, n.Delivery(), n, n)
+			cloner := backup.NewCloner(node.CloneHost(n))
+			reg.ObserveCloneStreams(cloner.ActiveStreams)
+			srv.Attach(lead, n.Delivery(), n, n, cloner)
 			err = srv.Serve(ctx, n.Failed(), lead.StopWaiting)
 		}
 	} else if _, isMarker := errors.AsType[*backup.MarkerError](err); isMarker {

@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
@@ -64,7 +65,7 @@ func TestAttachmentsLifecycle(t *testing.T) {
 	lead := &queryprocessor.Processor{}
 	del := &delivery.Service{}
 	tr := &stubTransitioner{}
-	gate.Attach(lead, del, tr, nil)
+	gate.Attach(lead, del, tr, nil, nil)
 
 	gotLead, err := gate.Leader()
 	if err != nil || gotLead != lead {
@@ -80,10 +81,26 @@ func TestAttachmentsLifecycle(t *testing.T) {
 	}
 
 	// Attach replaces the full snapshot atomically; nil tr clears Transitions.
-	gate.Attach(lead, del, nil, nil)
+	gate.Attach(lead, del, nil, nil, nil)
 	if gotTr, ok = gate.Transitions(); ok || gotTr != nil {
 		t.Fatalf("Transitions after nil Attach = (%v, %v), want (nil, false)", gotTr, ok)
 	}
+	if _, err := gate.CloneSource(); err == nil {
+		t.Fatal("CloneSource before attaching source = nil, want LEADER_UNAVAILABLE")
+	} else if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.LeaderUnavailable {
+		t.Fatalf("CloneSource before attach = %v, want LEADER_UNAVAILABLE", err)
+	}
+	var src CloneSource = stubCloneSource{}
+	gate.Attach(lead, del, nil, nil, src)
+	if got, err := gate.CloneSource(); err != nil || got == nil {
+		t.Fatalf("CloneSource after attach = (%v, %v), want non-nil nil error", got, err)
+	}
+}
+
+type stubCloneSource struct{}
+
+func (stubCloneSource) StreamClone(context.Context, func(*osmiav1.CloneResponse) error) error {
+	return nil
 }
 
 func TestDoubleServingHaltsAndReportsBug(t *testing.T) {

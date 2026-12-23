@@ -254,7 +254,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 	finalShards = append(finalShards, shardmap.MetaID, shardmap.GlobalID)
 	finalShards = append(finalShards, finalTenants...)
 
-	newDBID, err := pickNewDBID(opts.NewDBID, reader.DatabaseID())
+	newDBID, err := pickNewDBID(opts.NewDBID, opt.Some(reader.DatabaseID()))
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -269,29 +269,8 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 		return RestoreResult{}, err
 	}
 
-	if err := stagingRoot.SyncDir(shardsDirName); err != nil {
-		return RestoreResult{}, fmt.Errorf("restore backup: sync staging shards dir: %w", err)
-	}
-	if err := stagingRoot.SyncDir("."); err != nil {
-		return RestoreResult{}, fmt.Errorf("restore backup: sync staging dir: %w", err)
-	}
-	if err := closeStaging(); err != nil {
-		return RestoreResult{}, fmt.Errorf("restore backup: close staging root: %w", err)
-	}
-	if err := opts.FS.Rename(stagingDir, dataDir); err != nil {
-		if targetExisted && errors.Is(err, fs.ErrExist) {
-			if rerr := opts.FS.Remove(dataDir); rerr != nil {
-				return RestoreResult{}, fmt.Errorf("restore backup: remove empty target data directory %s: %w", dataDir, errors.Join(err, rerr))
-			}
-			err = opts.FS.Rename(stagingDir, dataDir)
-		}
-		if err != nil {
-			return RestoreResult{}, fmt.Errorf("restore backup: publish restored data directory %s: %w", dataDir, err)
-		}
-	}
-	if err := syncDir(opts.FS, parent); err != nil {
-		cleanupErr := errors.Join(removeAllFS(opts.FS, dataDir), syncDir(opts.FS, parent))
-		return RestoreResult{}, fmt.Errorf("restore backup: sync parent directory %s: %w", parent, errors.Join(err, cleanupErr))
+	if err := publishStagingDir(opts.FS, stagingRoot, closeStaging, stagingDir, dataDir, parent, targetExisted, "restore backup"); err != nil {
+		return RestoreResult{}, err
 	}
 	committed = true
 	return RestoreResult{
@@ -458,7 +437,7 @@ func metaEpochOf(m *statemachine.Machine) (opt.Val[shardmap.Map], error) {
 	return opt.Some(sm), nil
 }
 
-func pickNewDBID(override opt.Val[ids.DatabaseID], source ids.DatabaseID) (ids.DatabaseID, error) {
+func pickNewDBID(override, source opt.Val[ids.DatabaseID]) (ids.DatabaseID, error) {
 	if id, ok := override.Get(); ok {
 		if id == (ids.DatabaseID{}) {
 			return ids.DatabaseID{}, errors.New("restore backup: override database ID is zero")
@@ -470,7 +449,7 @@ func pickNewDBID(override opt.Val[ids.DatabaseID], source ids.DatabaseID) (ids.D
 		if err != nil {
 			return ids.DatabaseID{}, fmt.Errorf("restore backup: generate database ID: %w", err)
 		}
-		if id != source {
+		if src, hasSrc := source.Get(); !hasSrc || id != src {
 			return id, nil
 		}
 	}
@@ -520,21 +499,60 @@ func ensureParentDir(fsys vfs.FS, dir string) error {
 }
 
 func createStagingDir(fsys vfs.FS, parent string) (string, error) {
+	return createStagingDirWithPrefix(fsys, parent, ".osmia-restore-")
+}
+
+func createStagingDirWithPrefix(fsys vfs.FS, parent, prefix string) (string, error) {
 	var raw [8]byte
 	for range 8 {
 		if _, err := rand.Read(raw[:]); err != nil {
-			return "", fmt.Errorf("restore backup: generate staging directory name: %w", err)
+			return "", fmt.Errorf("generate staging directory name: %w", err)
 		}
-		dir := filepath.Join(parent, ".osmia-restore-"+hex.EncodeToString(raw[:]))
+		dir := filepath.Join(parent, prefix+hex.EncodeToString(raw[:]))
 		err := fsys.Mkdir(dir)
 		if err == nil {
 			return dir, nil
 		}
 		if !errors.Is(err, fs.ErrExist) {
-			return "", fmt.Errorf("restore backup: create staging directory %s: %w", dir, err)
+			return "", fmt.Errorf("create staging directory %s: %w", dir, err)
 		}
 	}
-	return "", errors.New("restore backup: failed to allocate unique staging directory")
+	return "", errors.New("failed to allocate unique staging directory")
+}
+
+func publishStagingDir(
+	fsys vfs.FS,
+	stagingRoot vfs.Root,
+	closeStaging func() error,
+	stagingDir, dataDir, parent string,
+	targetExisted bool,
+	op string,
+) error {
+	if err := stagingRoot.SyncDir(shardsDirName); err != nil {
+		return fmt.Errorf("%s: sync staging shards dir: %w", op, err)
+	}
+	if err := stagingRoot.SyncDir("."); err != nil {
+		return fmt.Errorf("%s: sync staging dir: %w", op, err)
+	}
+	if err := closeStaging(); err != nil {
+		return fmt.Errorf("%s: close staging root: %w", op, err)
+	}
+	if err := fsys.Rename(stagingDir, dataDir); err != nil {
+		if targetExisted && errors.Is(err, fs.ErrExist) {
+			if rerr := fsys.Remove(dataDir); rerr != nil {
+				return fmt.Errorf("%s: remove empty target data directory %s: %w", op, dataDir, errors.Join(err, rerr))
+			}
+			err = fsys.Rename(stagingDir, dataDir)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: publish data directory %s: %w", op, dataDir, err)
+		}
+	}
+	if err := syncDir(fsys, parent); err != nil {
+		cleanupErr := errors.Join(removeAllFS(fsys, dataDir), syncDir(fsys, parent))
+		return fmt.Errorf("%s: sync parent directory %s: %w", op, parent, errors.Join(err, cleanupErr))
+	}
+	return nil
 }
 
 func syncDir(fsys vfs.FS, dir string) error {

@@ -1306,6 +1306,65 @@ func TestSetCloneFloorRollingAndAge(t *testing.T) {
 	})
 }
 
+func TestOldestSegmentAgeExcludesEmptyAndMeasuresFirstFrame(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mem := vfs.NewMem()
+		c := mustOpen(t, mem, Options{SegmentSize: 1})
+		s0 := mustShard(t, c, "shard_0")
+
+		// Empty active segment is excluded even after 2h idle.
+		if age := c.OldestSegmentAge(); age.IsSome() {
+			t.Fatalf("empty segment OldestSegmentAge = %v, want None", age)
+		}
+		<-clock.NewElapsedTimer(2 * time.Hour).C()
+		if age := c.OldestSegmentAge(); age.IsSome() {
+			t.Fatalf("empty segment OldestSegmentAge after 2h = %v, want None", age)
+		}
+
+		// Writing the first frame starts the age clock at the frame's timestamp.
+		appendCommitted(t, s0, payload("s0", 1))
+		ageOpt := c.OldestSegmentAge()
+		if age, ok := ageOpt.Get(); !ok || age >= time.Minute {
+			t.Fatalf("OldestSegmentAge right after first frame = %v, want Some(<1m)", ageOpt)
+		}
+
+		// Aging the framed segment past 1h reports >= 1h.
+		<-clock.NewElapsedTimer(time.Hour + time.Minute).C()
+		ageOpt = c.OldestSegmentAge()
+		if age, ok := ageOpt.Get(); !ok || age < time.Hour {
+			t.Fatalf("OldestSegmentAge after 1h1m with frames = %v, want Some(>=1h)", ageOpt)
+		}
+
+		// Rotate by checkpointing after writing a second frame; pinned age starts
+		// from the first frame of the pinned closed segment, not segment creation.
+		if err := c.SetCloneFloor("shard_0", opt.Some(logentry.LSN(1))); err != nil {
+			t.Fatalf("SetCloneFloor: %v", err)
+		}
+		appendCommitted(t, s0, payload("s0", 2))
+		if err := s0.Checkpointed(2); err != nil {
+			t.Fatalf("Checkpointed: %v", err)
+		}
+		pinnedOpt := c.OldestPinnedCloneSegmentAge()
+		if age, ok := pinnedOpt.Get(); !ok || age < time.Hour {
+			t.Fatalf("OldestPinnedCloneSegmentAge = %v, want Some(>=1h)", pinnedOpt)
+		}
+		mustClose(t, c)
+
+		// Reopening a WAL with framed segments seeds firstFrameAt at open time.
+		c2 := mustOpen(t, mem, Options{SegmentSize: 1})
+		reopenOpt := c2.OldestSegmentAge()
+		if age, ok := reopenOpt.Get(); !ok || age >= time.Minute {
+			t.Fatalf("OldestSegmentAge right after reopen with frames = %v, want Some(<1m)", reopenOpt)
+		}
+		<-clock.NewElapsedTimer(time.Hour + time.Second).C()
+		reopenOpt = c2.OldestSegmentAge()
+		if age, ok := reopenOpt.Get(); !ok || age < time.Hour {
+			t.Fatalf("OldestSegmentAge 1h1s after reopen with frames = %v, want Some(>=1h)", reopenOpt)
+		}
+		mustClose(t, c2)
+	})
+}
+
 func TestScanShardRangeAndGapError(t *testing.T) {
 	mem := vfs.NewMem()
 	c := mustOpen(t, mem, Options{SegmentSize: 1})

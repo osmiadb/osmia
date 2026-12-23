@@ -186,7 +186,7 @@ func TestBootRunClearsOnSpaceWhenBootstrapAdminFails(t *testing.T) {
 		if snap, ok := n.AuthSnapshot(); ok {
 			sessions.SeedSnapshot(snap)
 		}
-		srv.Attach(lead, n.Delivery(), n, n)
+		srv.Attach(lead, n.Delivery(), n, n, nil)
 		srv.Serving(ctx, "127.0.0.1:0")
 		var h2 http.Protocols
 		h2.SetUnencryptedHTTP2(true)

@@ -163,3 +163,61 @@ func backupMetricsOf(n *Node) metrics.Backup {
 	pending, lag := n.shipper.Stats()
 	return metrics.Backup{PendingWALBytes: pending, Lag: lag}
 }
+
+// CloneHost returns a backup.CloneHost adapter backed by n without adding
+// methods to *Node.
+func CloneHost(n *Node) backup.CloneHost {
+	return nodeCloneHost{nodeBackupHost: nodeBackupHost{n: n}}
+}
+
+type nodeCloneHost struct {
+	nodeBackupHost
+}
+
+func (h nodeCloneHost) AppliedLSN(shardID ids.ShardID) (logentry.LSN, error) {
+	sh := h.n.byID[shardID]
+	if sh == nil {
+		return 0, fmt.Errorf("clone applied LSN: unknown shard %q", shardID)
+	}
+	return sh.machine.Views().Applied()
+}
+
+func (h nodeCloneHost) CommittedLSN(shardID ids.ShardID) (logentry.LSN, error) {
+	sh := h.n.byID[shardID]
+	if sh == nil {
+		return 0, fmt.Errorf("clone committed LSN: unknown shard %q", shardID)
+	}
+	return sh.log.CommittedLSN(), nil
+}
+
+func (h nodeCloneHost) SetCloneFloor(shardID ids.ShardID, floor opt.Val[logentry.LSN]) error {
+	if h.n.cluster == nil {
+		return fmt.Errorf("clone set floor for shard %q: node has no shared commit log", shardID)
+	}
+	return h.n.cluster.SetCloneFloor(shardID, floor)
+}
+
+func (h nodeCloneHost) PinnedCloneBytes() int64 {
+	if h.n.cluster == nil {
+		return 0
+	}
+	return h.n.cluster.PinnedCloneBytes()
+}
+
+func (h nodeCloneHost) OldestPinnedCloneSegmentAge() opt.Val[time.Duration] {
+	if h.n.cluster == nil {
+		return opt.None[time.Duration]()
+	}
+	return h.n.cluster.OldestPinnedCloneSegmentAge()
+}
+
+func (h nodeCloneHost) OldestSegmentAge() opt.Val[time.Duration] {
+	if h.n.cluster == nil {
+		return opt.None[time.Duration]()
+	}
+	return h.n.cluster.OldestSegmentAge()
+}
+
+func (h nodeCloneHost) ReserveClosedCut(ctx context.Context) (time.Time, error) {
+	return h.n.ReserveClosedCut(ctx)
+}

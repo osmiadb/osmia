@@ -205,8 +205,8 @@ func TestFindShardSegmentRespectsReadLockAndClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = st.InstallSegment(meta1, nil, time.Time{})
-	if err := st.RecordCommitted(3, []logstate.GroupEntry{{ShardNum: sh.Num(), LSN: 1}}); err != nil {
+	_ = st.InstallSegment(meta1, nil)
+	if err := st.RecordCommitted(3, []logstate.GroupEntry{{ShardNum: sh.Num(), LSN: 1}}, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	idx := New(vfs.NewMem(), st, []logstate.SegmentMeta{meta1})

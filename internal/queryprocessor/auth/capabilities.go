@@ -165,6 +165,18 @@ func (c MetricsCap) Check() error {
 	return checkCap(c.minted, c.principal, errors.New("unminted MetricsCap capability"))
 }
 
+// CloneCap authorizes an online Clone RPC stream.
+type CloneCap struct {
+	minted    uint8
+	principal authz.Principal
+}
+
+func (c CloneCap) Valid() bool                { return c.minted == capMinted && c.principal.Valid() }
+func (c CloneCap) Principal() authz.Principal { return c.principal }
+func (c CloneCap) Check() error {
+	return checkCap(c.minted, c.principal, errors.New("unminted CloneCap capability"))
+}
+
 // TestServiceCap authorizes a TestService RPC request.
 type TestServiceCap struct {
 	minted    uint8

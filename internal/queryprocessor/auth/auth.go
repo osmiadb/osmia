@@ -314,6 +314,20 @@ func AuthorizeMetrics(lp LivePrincipal) (MetricsCap, error) {
 	return MetricsCap{minted: capMinted, principal: lp.p}, nil
 }
 
+// AuthorizeClone authorizes an online Clone RPC stream and mints CloneCap.
+func AuthorizeClone(lp LivePrincipal) (CloneCap, error) {
+	if err := checkLivePrincipal(lp); err != nil {
+		return CloneCap{}, err
+	}
+	if err := checkUnbound(lp.p); err != nil {
+		return CloneCap{}, err
+	}
+	if !slices.Contains(lp.expanded, authz.RoleAdmin()) {
+		return CloneCap{}, denied("clone requires the admin role")
+	}
+	return CloneCap{minted: capMinted, principal: lp.p}, nil
+}
+
 // AuthorizeTestService authorizes a TestService RPC request and mints TestServiceCap.
 func AuthorizeTestService(lp LivePrincipal) (TestServiceCap, error) {
 	if err := checkLivePrincipal(lp); err != nil {

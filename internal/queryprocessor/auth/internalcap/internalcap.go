@@ -123,6 +123,11 @@ func MintLoopbackMetrics() auth.MetricsCap {
 	return mustCap(auth.AuthorizeMetrics(loopbackLivePrincipal()))
 }
 
+// MintLoopbackClone mints a CloneCap for the loopback admin principal.
+func MintLoopbackClone() auth.CloneCap {
+	return mustCap(auth.AuthorizeClone(loopbackLivePrincipal()))
+}
+
 // MintLoopbackTestService mints a TestServiceCap for the loopback admin principal.
 func MintLoopbackTestService() auth.TestServiceCap {
 	return mustCap(auth.AuthorizeTestService(loopbackLivePrincipal()))

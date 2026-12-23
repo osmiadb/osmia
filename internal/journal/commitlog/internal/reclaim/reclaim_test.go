@@ -4,7 +4,6 @@ import (
 	"errors"
 	"io/fs"
 	"testing"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -61,7 +60,7 @@ func TestInstallSegmentDropsEmptyHeadAndSyncsDir(t *testing.T) {
 	rem := New(hfs, "/wal", idx)
 
 	meta2 := logstate.SegmentMeta{Path: "/wal/2", Seq: 2, Start: 32, End: 32}
-	if err := rem.InstallSegment(meta2, nil, time.Time{}); err != nil {
+	if err := rem.InstallSegment(meta2, nil); err != nil {
 		t.Fatalf("InstallSegment: %v", err)
 	}
 	if _, err := mem.Stat("/wal/1"); !errors.Is(err, fs.ErrNotExist) {

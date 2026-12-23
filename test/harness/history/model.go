@@ -18,8 +18,9 @@ import (
 // Commit is one committed entry, as the Journal passed it to a State
 // Machine.
 type Commit struct {
-	LSN  logentry.LSN
-	Data []byte
+	LSN         logentry.LSN
+	Data        []byte
+	CatalogSync bool
 }
 
 // Model is the content of the Table / State layer and of the Stream layer,

@@ -346,6 +346,36 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 			t.Fatalf("violations = %+v, want OP-4 ConsumerDeliver on %s", vs, dataShard)
 		}
 	})
+
+	t.Run("paused non-Global data shard with stamped CatalogVersion equal to prev reports OP-4", func(t *testing.T) {
+		dataShard := shardmap.DefaultDataShardIDs()[0]
+		frames := []commitlog.FrameEntry{
+			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: base, Mutations: metaCatalogMuts(true)}),
+			mustFrame(dataShard, 1, logentry.Entry{
+				LeaderTime:     base,
+				CatalogVersion: 1,
+				Mutations:      []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: mustControlBytes(true)}},
+			}),
+			mustFrame(dataShard, 2, logentry.Entry{
+				LeaderTime:     base,
+				CatalogVersion: 1,
+				Mutations:      []logentry.Mutation{mustDeliverPut(ids.ObjectID(consID), 4, 14)},
+			}),
+		}
+		commits, shardOf, _, _, err := BuildEpochCommits(frames)
+		if err != nil {
+			t.Fatalf("BuildEpochCommits: %v", err)
+		}
+		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, sqlmodel.DefaultTenantLayout())
+		if err != nil {
+			t.Fatalf("CheckRunTransactions: %v", err)
+		}
+		if vs := c.Violations(); !slices.ContainsFunc(vs, func(v history.Violation) bool {
+			return v.Invariant == "OP-4" && strings.Contains(v.Message, string(dataShard)) && strings.Contains(v.Message, "ConsumerDeliver")
+		}) {
+			t.Fatalf("violations = %+v, want OP-4 ConsumerDeliver on %s", vs, dataShard)
+		}
+	})
 }
 
 func TestCheckEntryAllowsEmptyDroppedChildTableDescriptorUpdate(t *testing.T) {

@@ -65,7 +65,7 @@ func ensureQuiesced(ctx context.Context, n *Node) error {
 			Build:   func(context.Context) (commitrequest.Request, error) { return req, nil },
 			Committed: func(ctx context.Context, ans commitrequest.Answer) error {
 				select {
-				case <-n.metaWaitApplied(ans.LSN):
+				case <-n.meta.run.waitPassed(ans.LSN):
 					return nil
 				case <-n.stopCh:
 					return n.failureErr()

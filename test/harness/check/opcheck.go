@@ -116,10 +116,10 @@ func CheckOnlineChanges(frames []commitlog.FrameEntry, ops []history.Op, windows
 			}
 			continue
 		}
-		if e.CatalogVersion == 0 {
+		prev := shardVer[ids.ShardID(fe.ShardID)]
+		if e.CatalogVersion <= prev {
 			continue
 		}
-		prev := shardVer[ids.ShardID(fe.ShardID)]
 		shardVer[ids.ShardID(fe.ShardID)] = e.CatalogVersion
 		for _, v := range versions {
 			if v > prev && v <= e.CatalogVersion {

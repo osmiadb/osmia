@@ -372,7 +372,7 @@ func (c *TxChecker) attribute(commits []history.Commit) ([]txmodel.DecodedCommit
 			Entry:   e,
 			Ch:      ch,
 			Markers: nil,
-			Sync:    e.CatalogVersion > 0 && c.shardOf[cm.LSN] != shardmap.MetaID,
+			Sync:    cm.CatalogSync,
 		}
 		if !d.Sync {
 			d.Markers = ch.Markers(m)
@@ -409,7 +409,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		}); err != nil {
 			return err
 		}
-		return c.applyQuiesce(cm.LSN, e, false)
+		return c.applyQuiesce(cm.LSN, e, false, true)
 	}
 	gen := tablecheck.GenRows(c.modelView(), func(yield func(*catalog.Table, []history.Value) bool) {
 		for _, k := range slices.Sorted(maps.Keys(ch.Stored)) {
@@ -556,7 +556,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		return err
 	}
 	c.fences.Apply(c.historyIndex(), c.idem.Index(), &c.findings, cm.LSN, batch, ch.Fences, ch.Ranges)
-	if err := c.applyQuiesce(cm.LSN, e, batch >= 0); err != nil {
+	if err := c.applyQuiesce(cm.LSN, e, batch >= 0, false); err != nil {
 		return err
 	}
 	if c.outbox != nil {
@@ -587,10 +587,10 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 	return nil
 }
 
-func (c *TxChecker) applyQuiesce(lsn logentry.LSN, e logentry.Entry, clientOp bool) error {
+func (c *TxChecker) applyQuiesce(lsn logentry.LSN, e logentry.Entry, clientOp, isSync bool) error {
 	shard := c.shardOf[lsn]
 	if shard == "" {
 		shard = shardmap.GlobalID
 	}
-	return c.quiesce.Apply(&c.findings, shard, lsn, e, clientOp)
+	return c.quiesce.Apply(&c.findings, shard, lsn, e, clientOp, isSync)
 }

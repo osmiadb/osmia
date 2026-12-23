@@ -390,3 +390,32 @@ func TestCheckOnlineChangesGrantMovesOnRename(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckOnlineChangesSkipsStampedNonSyncDataEntry(t *testing.T) {
+	frames := alterFrames(t, nil, nil)
+	nonSync, err := logentry.EncodeEntry(logentry.Entry{
+		LSN:            4,
+		LeaderTime:     time.Unix(2, 0),
+		CatalogVersion: 5,
+		Mutations:      []logentry.Mutation{logentry.TablePut{Key: []byte("row"), Value: []byte("v")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames = append(frames, commitlog.FrameEntry{ShardID: shardmap.GlobalID, LSN: 4, Data: nonSync})
+	ops := []history.Op{{
+		ID: 1,
+		Request: &history.Request{
+			Body: history.ExecuteTxRequest{
+				Key:   opt.Some(string(alterKey)),
+				Steps: []history.Step{{SQL: "ALTER TABLE t ADD COLUMN c INT64"}},
+			},
+		},
+		Outcome: history.OK,
+		Invoked: 0,
+		Ended:   1,
+	}}
+	if vs := CheckOnlineChanges(frames, ops, nil); len(vs) != 0 {
+		t.Fatalf("got violations %v, want none for stamped non-sync entry", vs)
+	}
+}

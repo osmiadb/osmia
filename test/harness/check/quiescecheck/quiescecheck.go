@@ -153,8 +153,9 @@ func isTickLeftUpdate(prev streamkey.ScheduleState, hasPrev bool, next streamkey
 }
 
 // Apply inspects one committed entry on shard. clientOp is true when the entry
-// belongs to a recorded client batch or interactive transaction.
-func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn logentry.LSN, e logentry.Entry, clientOp bool) error {
+// belongs to a recorded client batch or interactive transaction. isSync is true
+// when the entry is a Data Shard catalog-sync entry.
+func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn logentry.LSN, e logentry.Entry, clientOp, isSync bool) error {
 	nextPaused := c.paused[shard]
 	hasControl := false
 	for _, m := range e.Mutations {
@@ -225,7 +226,7 @@ func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn log
 		pendDel           bool
 	)
 
-	checkAuto := nextPaused && !clientOp && e.CatalogVersion == 0
+	checkAuto := nextPaused && !clientOp && !isSync
 
 	for _, m := range e.Mutations {
 		switch m := m.(type) {

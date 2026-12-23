@@ -198,9 +198,11 @@ func (v *versionState) freezeLocked() {
 
 // freezeIfWantedLocked freezes the active memtable when a freeze was asked
 // and can run now, and reports whether it froze it. A freeze of an active
-// memtable with no batch does nothing. The caller holds mu.
+// memtable with no batch does nothing. It defers while a FlushBusy.Wait
+// caller is active so that waiting hold can claim the next freeze slot.
+// The caller holds mu.
 func (v *versionState) freezeIfWantedLocked() bool {
-	if !v.freezeWanted || v.frozen != nil || v.writing {
+	if !v.freezeWanted || v.frozen != nil || v.writing || v.holds.hasBusyLocked() {
 		return false
 	}
 	if v.active.m.Last() == 0 {

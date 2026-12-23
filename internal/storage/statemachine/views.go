@@ -244,6 +244,7 @@ type (
 	hwArmed    struct{ pending *PendingHold }
 	hwFailed   struct{ err error }
 	hwCanceled struct{ err error }
+	hwDone     struct{}
 )
 
 func (hwQueued) isWaiterState()   {}
@@ -251,6 +252,7 @@ func (hwClaimed) isWaiterState()  {}
 func (hwArmed) isWaiterState()    {}
 func (hwFailed) isWaiterState()   {}
 func (hwCanceled) isWaiterState() {}
+func (hwDone) isWaiterState()     {}
 
 // holdWaiter represents a caller blocked in FlushBusy.Wait. state is guarded
 // by Views.mu; cancel and finished are immutable after creation.
@@ -505,7 +507,7 @@ func (v *Views) finishHoldWaiter(hw *holdWaiter, ctxErr, waitErr error) (FlushBu
 	switch st := hw.state.(type) {
 	case hwArmed:
 		p := st.pending
-		hw.state = hwArmed{}
+		hw.state = hwDone{}
 		v.mu.Unlock()
 		if ctxErr != nil {
 			v.forgetPending(p)
@@ -527,7 +529,7 @@ func (v *Views) finishHoldWaiter(hw *holdWaiter, ctxErr, waitErr error) (FlushBu
 			v.mu.Unlock()
 			return nil, err
 		}
-		hw.state = hwCanceled{err: ErrSnapshotClosed}
+		hw.state = hwDone{}
 		v.mu.Unlock()
 		return HoldRetry{}, nil
 	case hwClaimed:
@@ -543,7 +545,7 @@ func (v *Views) finishHoldWaiter(hw *holdWaiter, ctxErr, waitErr error) (FlushBu
 		switch done := hw.state.(type) {
 		case hwArmed:
 			p := done.pending
-			hw.state = hwArmed{}
+			hw.state = hwDone{}
 			v.mu.Unlock()
 			return HoldArmed{Hold: p}, nil
 		case hwFailed:

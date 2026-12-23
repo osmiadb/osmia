@@ -349,6 +349,191 @@ func TestFlushBusyNoStarvationUnderFastWrites(t *testing.T) {
 	})
 }
 
+func TestFlushBusyNoStarvationUnderRecurringFreeze(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			slowSync       atomic.Bool
+			flushes        atomic.Int64
+			freezeRequests atomic.Int64
+			stop           atomic.Bool
+			started        = make(chan struct{})
+			ready          = make(chan struct{})
+		)
+		startOnce := sync.OnceFunc(func() { close(started) })
+		readyOnce := sync.OnceFunc(func() { close(ready) })
+
+		SetCommitHook(func(stage CommitStage) {
+			if stage == StageBeforeStreamReclaim && slowSync.Load() {
+				<-clock.NewTimer(clock.Real{}, 5*time.Millisecond).C()
+			}
+		})
+		defer SetCommitHook(nil)
+
+		fsys := &vfstest.HookFS{
+			Base: vfs.NewMem(),
+			OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+				f, err := base.Create(name)
+				if err != nil || !strings.HasPrefix(filepath.ToSlash(name), "state/kv/") {
+					return f, err
+				}
+				return &vfstest.HookFile{Base: f, OnSync: func(base vfs.File) error {
+					if slowSync.Load() && strings.HasSuffix(name, ".manifest.tmp") {
+						flushes.Add(1)
+						startOnce()
+						<-clock.NewTimer(clock.Real{}, 100*time.Millisecond).C()
+					}
+					return base.Sync()
+				}}, nil
+			},
+		}
+		ex := background.New(background.Options{Clock: clock.Real{}})
+		t.Cleanup(func() { _ = ex.Close() })
+		m, err := Open(fsys, "state", Options{
+			Tables:            kv.Options{Clock: clock.Real{}, Executor: ex},
+			StreamSegmentSize: 1024,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = m.Close() })
+		slowSync.Store(true)
+
+		// Use a channel lock so virtual time advances while a goroutine waits.
+		applyCh := make(chan struct{}, 1)
+		lock := func() { applyCh <- struct{}{} }
+		unlock := func() { <-applyCh }
+		payload := bytes.Repeat([]byte("v"), 1<<10)
+
+		var (
+			sawBusy        bool
+			busyRetries    int
+			flushesAtStart int64
+			flushesAtArm   int64
+			heldLSN        logentry.LSN
+			holdErr        error
+		)
+		w := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				var (
+					writesAfterFlush int
+					lastFrozenFlush  int64
+				)
+				for lsn := logentry.LSN(1); !stop.Load() && flushes.Load() < 30; lsn++ {
+					data, err := logentry.EncodeEntry(logentry.Entry{
+						LeaderTime: time.Unix(1_700_000_000, int64(lsn)*int64(time.Millisecond)),
+						Mutations:  []logentry.Mutation{logentry.TablePut{Key: fmt.Appendf(nil, "k%06d", lsn), Value: payload}},
+					})
+					if err != nil {
+						return err
+					}
+					lock()
+					err = m.Apply(lsn, data)
+					if err == nil {
+						if cur := flushes.Load(); cur > lastFrozenFlush {
+							if _, ferr := m.Freeze(); ferr != nil {
+								unlock()
+								return ferr
+							}
+							lastFrozenFlush = cur
+							freezeRequests.Add(1)
+						}
+					}
+					unlock()
+					if err != nil {
+						return err
+					}
+					if lastFrozenFlush >= 1 {
+						writesAfterFlush++
+						if writesAfterFlush >= 2 {
+							readyOnce()
+						}
+					}
+					<-clock.NewTimer(clock.Real{}, time.Millisecond).C()
+				}
+				return nil
+			}
+			<-started
+			<-ready
+			flushesAtStart = flushes.Load()
+			for {
+				if flushes.Load()-flushesAtStart >= 20 {
+					holdErr = fmt.Errorf("FlushBusy starved under recurring Freeze after %d retries and %d flushes", busyRetries, flushes.Load()-flushesAtStart)
+					stop.Store(true)
+					return nil
+				}
+				lock()
+				attempt, err := m.BeginHold()
+				unlock()
+				if err != nil {
+					holdErr = err
+					stop.Store(true)
+					return nil
+				}
+				var pending *PendingHold
+				switch a := attempt.(type) {
+				case *PendingHold:
+					pending = a
+				case FlushBusy:
+					sawBusy = true
+					busyRetries++
+					res, err := a.Wait(t.Context())
+					if err != nil {
+						holdErr = err
+						stop.Store(true)
+						return nil
+					}
+					switch r := res.(type) {
+					case HoldArmed:
+						pending = r.Hold
+					case HoldRetry:
+						continue
+					default:
+						holdErr = fmt.Errorf("unexpected flush busy result %T", res)
+						stop.Store(true)
+						return nil
+					}
+				default:
+					holdErr = fmt.Errorf("unexpected hold attempt %T", attempt)
+					stop.Store(true)
+					return nil
+				}
+				flushesAtArm = flushes.Load()
+				held, err := pending.Wait(t.Context())
+				if err != nil {
+					holdErr = err
+					stop.Store(true)
+					return nil
+				}
+				heldLSN = held.LSN()
+				holdErr = held.Close()
+				stop.Store(true)
+				return nil
+			}
+		})
+		if err := w.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if holdErr != nil {
+			t.Fatal(holdErr)
+		}
+		if !sawBusy {
+			t.Fatal("expected at least one FlushBusy before arming hold")
+		}
+		if freezeRequests.Load() == 0 {
+			t.Fatal("expected at least one recurring Freeze during an in-flight flush")
+		}
+		if delta := flushesAtArm - flushesAtStart; delta > 2 {
+			t.Fatalf("hold took %d flushes to arm under recurring Freeze (retries=%d), want <= 2", delta, busyRetries)
+		}
+		if heldLSN == 0 {
+			t.Fatal("expected non-zero held LSN")
+		}
+	})
+}
+
 func TestWriteStallWithAndWithoutFlushBusyWaiter(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })

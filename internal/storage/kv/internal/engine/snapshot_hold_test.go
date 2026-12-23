@@ -592,3 +592,242 @@ func TestWaitForHoldSlotRecordsStall(t *testing.T) {
 		}
 	})
 }
+
+func TestFlushBusyCancelRunsDeferredFreeze(t *testing.T) {
+	t.Run("cancel_runs_deferred_freeze_and_flushes", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fsys, hold, _, entered, syncRel := testSyncBlockFS()
+			defer syncRel()
+			var (
+				afterHold atomic.Bool
+				wakeCalls atomic.Int32
+			)
+			afterEntered := make(chan struct{})
+			afterRelease := make(chan struct{})
+			afterEnterOnce := sync.OnceFunc(func() { close(afterEntered) })
+			afterRelOnce := sync.OnceFunc(func() { close(afterRelease) })
+			defer afterRelOnce()
+
+			e, err := Open(Options{
+				FS:    fsys,
+				Dir:   "kv",
+				Fixed: base.LoadFixed(0),
+				Group: func([]byte) int { return 0 },
+				Clock: clock.Real{},
+				Wake:  func() { wakeCalls.Add(1) },
+				AfterFlush: func(uint64) {
+					if afterHold.Load() {
+						afterEnterOnce()
+						<-afterRelease
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = e.Close() }()
+
+			if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1")); err != nil {
+				t.Fatal(err)
+			}
+			hold.Store(true)
+			if err := e.Freeze(); err != nil {
+				t.Fatal(err)
+			}
+			stepW := testworkers.Start(1, func(int) error { return drainStep(e) })
+			defer func() {
+				hold.Store(false)
+				syncRel()
+				afterRelOnce()
+				_ = stepW.Wait()
+			}()
+			<-entered
+
+			if err := e.Write([]memtable.Op{memtable.Set([]byte("k2"), []byte("v2"))}, []byte("a2")); err != nil {
+				t.Fatal(err)
+			}
+			attempt, err := ArmHoldAtFlush(e)
+			if err != nil {
+				t.Fatalf("ArmHoldAtFlush: %v", err)
+			}
+			busy, ok := attempt.(FlushBusy)
+			if !ok {
+				t.Fatalf("ArmHoldAtFlush returned %T, want FlushBusy", attempt)
+			}
+
+			ctx1, cancel1 := context.WithCancel(t.Context())
+			defer cancel1()
+			ctx2, cancel2 := context.WithCancel(t.Context())
+			defer cancel2()
+			errCh1 := make(chan error, 1)
+			errCh2 := make(chan error, 1)
+			w1 := testworkers.Start(1, func(int) error {
+				errCh1 <- busy.Wait(ctx1)
+				return nil
+			})
+			w2 := testworkers.Start(1, func(int) error {
+				errCh2 <- busy.Wait(ctx2)
+				return nil
+			})
+			synctest.Wait()
+
+			// Queue a Freeze while flush 1 occupies frozen and two waiters block.
+			if err := e.Freeze(); err != nil {
+				t.Fatal(err)
+			}
+			afterHold.Store(true)
+			hold.Store(false)
+			syncRel()
+			<-afterEntered
+
+			e.versions.mu.Lock()
+			frozenBefore := e.versions.frozen
+			wantedBefore := e.versions.freezeWanted
+			busyBefore := e.versions.holds.busy
+			e.versions.mu.Unlock()
+			if frozenBefore != nil || !wantedBefore || busyBefore != 2 {
+				t.Fatalf("after installFlush: frozen=%v freezeWanted=%t busy=%d, want (nil, true, 2)", frozenBefore, wantedBefore, busyBefore)
+			}
+
+			// Canceling only the first waiter keeps the freeze deferred.
+			cancel1()
+			synctest.Wait()
+			if err := w1.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-errCh1; !errors.Is(err, context.Canceled) {
+				t.Fatalf("waiter 1 err = %v, want context.Canceled", err)
+			}
+			e.versions.mu.Lock()
+			frozenMid := e.versions.frozen
+			wantedMid := e.versions.freezeWanted
+			busyMid := e.versions.holds.busy
+			e.versions.mu.Unlock()
+			if frozenMid != nil || !wantedMid || busyMid != 1 {
+				t.Fatalf("after waiter 1 cancel: frozen=%v freezeWanted=%t busy=%d, want (nil, true, 1)", frozenMid, wantedMid, busyMid)
+			}
+
+			// Canceling the last waiter triggers the deferred freeze and notifies Wake.
+			wakesBefore := wakeCalls.Load()
+			cancel2()
+			synctest.Wait()
+			if err := w2.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-errCh2; !errors.Is(err, context.Canceled) {
+				t.Fatalf("waiter 2 err = %v, want context.Canceled", err)
+			}
+			e.versions.mu.Lock()
+			var frozenSeq uint64
+			if e.versions.frozen != nil {
+				frozenSeq = e.versions.frozen.m.Last()
+			}
+			wantedAfter := e.versions.freezeWanted
+			busyAfter := e.versions.holds.busy
+			e.versions.mu.Unlock()
+			if frozenSeq != 2 || wantedAfter || busyAfter != 0 {
+				t.Fatalf("after waiter 2 cancel: frozenSeq=%d freezeWanted=%t busy=%d, want (2, false, 0)", frozenSeq, wantedAfter, busyAfter)
+			}
+			if wakeCalls.Load() <= wakesBefore {
+				t.Fatalf("Wake calls did not increase after deferred freeze (before=%d after=%d)", wakesBefore, wakeCalls.Load())
+			}
+
+			afterRelOnce()
+			if err := stepW.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if _, durable := e.Batches(); durable != 2 {
+				t.Fatalf("durable batch = %d, want 2 after deferred freeze flushed", durable)
+			}
+		})
+	})
+
+	t.Run("close_with_deferred_freeze_does_not_reinsert_mempool", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fsys, hold, _, entered, syncRel := testSyncBlockFS()
+			defer syncRel()
+			var afterHold atomic.Bool
+			afterEntered := make(chan struct{})
+			afterRelease := make(chan struct{})
+			afterEnterOnce := sync.OnceFunc(func() { close(afterEntered) })
+			afterRelOnce := sync.OnceFunc(func() { close(afterRelease) })
+			defer afterRelOnce()
+
+			e := openHoldTestEngine(t, fsys, func(uint64) {
+				if afterHold.Load() {
+					afterEnterOnce()
+					<-afterRelease
+				}
+			})
+			defer func() { _ = e.Close() }()
+
+			if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1")); err != nil {
+				t.Fatal(err)
+			}
+			hold.Store(true)
+			if err := e.Freeze(); err != nil {
+				t.Fatal(err)
+			}
+			stepW := testworkers.Start(1, func(int) error {
+				_ = drainStep(e)
+				return nil
+			})
+			defer func() {
+				hold.Store(false)
+				syncRel()
+				afterRelOnce()
+				_ = stepW.Wait()
+			}()
+			<-entered
+
+			if err := e.Write([]memtable.Op{memtable.Set([]byte("k2"), []byte("v2"))}, []byte("a2")); err != nil {
+				t.Fatal(err)
+			}
+			attempt, err := ArmHoldAtFlush(e)
+			if err != nil {
+				t.Fatalf("ArmHoldAtFlush: %v", err)
+			}
+			busy := attempt.(FlushBusy)
+			errCh := make(chan error, 1)
+			w := testworkers.Start(1, func(int) error {
+				errCh <- busy.Wait(t.Context())
+				return nil
+			})
+			synctest.Wait()
+
+			if err := e.Freeze(); err != nil {
+				t.Fatal(err)
+			}
+			afterHold.Store(true)
+			hold.Store(false)
+			syncRel()
+			<-afterEntered
+
+			_ = e.versions.prepareClose()
+			synctest.Wait()
+			if err := w.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-errCh; !errors.Is(err, ErrClosed) {
+				t.Fatalf("waiter err = %v, want ErrClosed", err)
+			}
+			e.versions.mu.Lock()
+			frozen := e.versions.frozen
+			busyAfter := e.versions.holds.busy
+			e.versions.mu.Unlock()
+			if frozen != nil || busyAfter != 0 {
+				t.Fatalf("after close exit: frozen=%v busy=%d, want (nil, 0)", frozen, busyAfter)
+			}
+			e.pool.mem.mu.Lock()
+			used, entries := e.pool.mem.used, len(e.pool.mem.entries)
+			e.pool.mem.mu.Unlock()
+			if used != 0 || entries != 0 {
+				t.Fatalf("memPool after close exit: used=%d entries=%d, want (0, 0)", used, entries)
+			}
+			afterRelOnce()
+			if err := stepW.Wait(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+}

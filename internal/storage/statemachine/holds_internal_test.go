@@ -1099,3 +1099,80 @@ func TestPendingHoldWaitKVFlushFailure(t *testing.T) {
 		}
 	})
 }
+
+func TestFinishHoldWaiterTransitionsToDone(t *testing.T) {
+	v := newViews(nil)
+
+	t.Run("armed_becomes_done", func(t *testing.T) {
+		p := &PendingHold{}
+		hw := &holdWaiter{finished: make(chan struct{}), state: hwArmed{pending: p}}
+		res, err := v.finishHoldWaiter(hw, nil, nil)
+		if err != nil {
+			t.Fatalf("finishHoldWaiter: %v", err)
+		}
+		armed, ok := res.(HoldArmed)
+		if !ok || armed.Hold != p {
+			t.Fatalf("result = %#v, want HoldArmed{Hold: %p}", res, p)
+		}
+		if _, ok := hw.state.(hwDone); !ok {
+			t.Fatalf("hw.state = %T, want hwDone", hw.state)
+		}
+	})
+
+	t.Run("retry_becomes_done", func(t *testing.T) {
+		hw := &holdWaiter{finished: make(chan struct{}), state: hwQueued{}}
+		if err := v.addHoldWaiter(hw); err != nil {
+			t.Fatal(err)
+		}
+		res, err := v.finishHoldWaiter(hw, nil, nil)
+		if err != nil {
+			t.Fatalf("finishHoldWaiter: %v", err)
+		}
+		if _, ok := res.(HoldRetry); !ok {
+			t.Fatalf("result = %T, want HoldRetry", res)
+		}
+		if _, ok := hw.state.(hwDone); !ok {
+			t.Fatalf("hw.state = %T, want hwDone", hw.state)
+		}
+	})
+
+	t.Run("claimed_armed_becomes_done", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			_, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			p := &PendingHold{}
+			hw := &holdWaiter{cancel: cancel, finished: make(chan struct{})}
+			if err := v.addHoldWaiter(hw); err != nil {
+				t.Fatal(err)
+			}
+			if got := v.claimHoldWaiter(); got != hw {
+				t.Fatalf("claimHoldWaiter = %v, want %v", got, hw)
+			}
+			var (
+				res FlushBusyResult
+				err error
+			)
+			w := testworkers.Start(1, func(int) error {
+				res, err = v.finishHoldWaiter(hw, nil, nil)
+				return nil
+			})
+			synctest.Wait()
+			if derr := v.deliverHoldWaiter(hw, p); derr != nil {
+				t.Fatalf("deliverHoldWaiter: %v", derr)
+			}
+			if werr := w.Wait(); werr != nil {
+				t.Fatal(werr)
+			}
+			if err != nil {
+				t.Fatalf("finishHoldWaiter: %v", err)
+			}
+			armed, ok := res.(HoldArmed)
+			if !ok || armed.Hold != p {
+				t.Fatalf("result = %#v, want HoldArmed{Hold: %p}", res, p)
+			}
+			if _, ok := hw.state.(hwDone); !ok {
+				t.Fatalf("hw.state = %T, want hwDone", hw.state)
+			}
+		})
+	})
+}

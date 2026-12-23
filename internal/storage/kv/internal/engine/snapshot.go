@@ -77,9 +77,11 @@ type FlushBusy struct {
 func (FlushBusy) isHoldAttempt() {}
 
 // Wait blocks until the in-flight frozen memtable finishes flushing, the
-// engine closes or breaks, or ctx is canceled.
+// engine closes or breaks, or ctx is canceled. While Wait is blocked,
+// freezeIfWantedLocked defers queued freeze requests so the waiting hold can
+// claim the next freeze slot first.
 func (b FlushBusy) Wait(ctx context.Context) error {
-	return b.e.versions.waitFlushed(ctx, b.seq)
+	return b.e.versions.holds.waitBusy(b.e.versions, ctx, b.seq, b.e.tell)
 }
 
 // WaitForHoldSlot blocks until either no frozen memtable awaits flush
@@ -145,11 +147,33 @@ type holdWaiter struct {
 	state  engineHoldState
 }
 
-// flushHolds owns flush-completion hold waiters and hold arm/wait/cancel/slot
-// transitions. All waiter state is guarded by versionState.mu; onStall and
-// manifest.Copy.Release run outside versionState.mu.
+// flushHolds owns flush-completion hold waiters, the active FlushBusy.Wait
+// count, and hold arm/wait/cancel/slot transitions. All waiter state is
+// guarded by versionState.mu; onStall, tell, and manifest.Copy.Release run
+// outside versionState.mu.
 type flushHolds struct {
 	waiters []*holdWaiter
+	busy    int
+}
+
+func (fh *flushHolds) hasBusyLocked() bool {
+	return fh.busy > 0
+}
+
+func (fh *flushHolds) waitBusy(v *versionState, ctx context.Context, seq uint64, tell func()) error {
+	v.mu.Lock()
+	fh.busy++
+	v.mu.Unlock()
+	defer func() {
+		v.mu.Lock()
+		fh.busy--
+		wake := fh.busy == 0 && v.usable() == nil && v.freezeIfWantedLocked()
+		v.mu.Unlock()
+		if wake {
+			tell()
+		}
+	}()
+	return v.waitFlushed(ctx, seq)
 }
 
 func (fh *flushHolds) addLocked(seq uint64) *holdWaiter {

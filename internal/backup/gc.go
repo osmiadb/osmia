@@ -301,26 +301,12 @@ func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
 		if !g.incompleteCursor.IsSome() {
 			g.incompletePrefixIdx++
 		}
-		if g.incompletePrefixIdx >= len(g.incompletePrefixes) {
-			s.mu.Lock()
-			s.activeGC = nil
-			clear(s.gcActiveRefs)
-			s.mu.Unlock()
-			return false, nil
-		}
 		return true, nil
 
 	case gcAbortIncomplete:
 		if g.incompleteIdx >= len(g.incompleteQueue) {
 			if !g.incompleteCursor.IsSome() {
 				g.incompletePrefixIdx++
-			}
-			if g.incompletePrefixIdx >= len(g.incompletePrefixes) {
-				s.mu.Lock()
-				s.activeGC = nil
-				clear(s.gcActiveRefs)
-				s.mu.Unlock()
-				return false, nil
 			}
 			g.phase = gcListIncomplete
 			return true, nil

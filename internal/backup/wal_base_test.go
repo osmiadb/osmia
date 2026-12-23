@@ -301,7 +301,7 @@ func TestIdleShardPeriodicBaseCutsOnceNotEverySecond(t *testing.T) {
 	if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	driveUntilIdle(t, s, 32)
+	driveUntilIdle(t, s, 64)
 	s.mu.Lock()
 	genAfterInit := s.nextGen["meta"]
 	s.mu.Unlock()

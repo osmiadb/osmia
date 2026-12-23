@@ -249,14 +249,6 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 		r.cursor = page.NextCursor
 		if !r.cursor.IsSome() {
 			r.incompletePrefixIdx++
-			if r.incompletePrefixIdx >= len(r.incompletePrefixes) {
-				if len(r.incompleteQueue) == 0 {
-					r.phase = recoverFinalize
-				} else {
-					r.incompleteIdx = 0
-					r.phase = recoverAbortIncomplete
-				}
-			}
 		}
 		return true, nil
 

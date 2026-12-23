@@ -33,10 +33,9 @@ type walShardTarget struct {
 }
 
 type walPassState struct {
-	targets    []walShardTarget
-	shardIdx   int
-	finalize   bool
-	hadFailure bool
+	targets  []walShardTarget
+	shardIdx int
+	finalize bool
 }
 
 // EncodeWALFrame appends one CRC-32C-checked WAL backup frame to dst.
@@ -257,7 +256,6 @@ func (s *Shipper) handleReclaimedWAL(ctx context.Context, p *walPassState, t *wa
 		}
 		s.mu.Unlock()
 	}
-	p.hadFailure = true
 	s.noteFailure(ctx, subsysWAL)
 	s.mu.Lock()
 	s.forceBaseAdvance[t.id] = true
@@ -384,7 +382,7 @@ func (s *Shipper) finalizeWALPass(ctx context.Context, myID ids.DatabaseID, p *w
 	s.activeWAL = nil
 	s.mu.Unlock()
 	s.recordShardSendCompleted(allIDs, completedIDs, s.clk.Now())
-	if !p.hadFailure && len(completedIDs) == len(allIDs) {
+	if len(completedIDs) == len(allIDs) {
 		s.noteSuccess(ctx, subsysWAL)
 	}
 	s.fireHook(hookAfterWALPass, "", s.watermarksKey)

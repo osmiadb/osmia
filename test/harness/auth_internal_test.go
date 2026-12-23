@@ -35,6 +35,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/check/authcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -85,6 +86,46 @@ func TestAuthRunsOutsideFaultNamesAndPartitions(t *testing.T) {
 	}
 	if got := planAuthRuns(FaultConfig{Seed: 42, Size: Size{AuthRuns: total}, Variant: "kill"}); len(got) != 0 {
 		t.Fatalf("planAuthRuns with Variant set returned %d plans, want 0", len(got))
+	}
+}
+
+func TestAuthLoadPlanVariesAcrossSeeds(t *testing.T) {
+	seen := make(map[string]struct{}, 100)
+	for s := uint64(1); s <= 100; s++ {
+		p := workload.NewAuthLoad(s, 0)
+		seen[p.Fingerprint()] = struct{}{}
+	}
+	if len(seen) < 50 {
+		t.Fatalf("NewAuthLoad produced only %d distinct plans across 100 seeds, want >= 50", len(seen))
+	}
+}
+
+func TestAuthKillLife0PreservesAllSixScenes(t *testing.T) {
+	if !*processesFlag {
+		t.Skip("pass -processes to run real server killed-run scene survival test")
+	}
+	if !testport.Enabled {
+		t.Skip("requires osmiatest control socket for pre-SIGKILL scene snapshots")
+	}
+	res, n, err := runAuthLoadRun(t.Context(), t.TempDir(), 1, 1, nil)
+	if err != nil {
+		t.Fatalf("runAuthLoadRun(runIndex=1): %v", err)
+	}
+	if n != 1 || res.Killed != 1 {
+		t.Fatalf("runAuthLoadRun(runIndex=1) returned n=%d killed=%d, want 1 and 1", n, res.Killed)
+	}
+	if len(res.Violations) > 0 {
+		t.Fatalf("runAuthLoadRun(runIndex=1) violations: %+v", res.Violations)
+	}
+	for _, sc := range authcheck.SceneNames {
+		if res.Scenes[sc] == 0 {
+			t.Errorf("killed runIndex=1 missing scene %s (scenes=%v)", sc, res.Scenes)
+		}
+	}
+	for _, sc := range []string{authcheck.SceneLinkPKShortcutReadOK, authcheck.SceneMode3SysviewReadOK} {
+		if res.Scenes[sc] == 0 {
+			t.Errorf("killed runIndex=1 missing oracle scene %s (scenes=%v)", sc, res.Scenes)
+		}
 	}
 }
 

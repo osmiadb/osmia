@@ -1072,3 +1072,179 @@ func TestBuildAuthObsAvoidsFalseDenied(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildAuthObsLinkMode3AndInvalidOK(t *testing.T) {
+	t0 := time.Unix(5000, 0).UTC()
+	pubSchema, err := types.ParseName("schema", "public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	custName, err := types.ParseName("table", "cust")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordName, err := types.ParseName("table", "ord")
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkName, err := types.ParseName("link", "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nsKey := catalog.NameKey(catalog.NoNamespace, "public")
+	nsVal, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindNamespace, ID: catalog.PublicID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	custTbl := catalog.NewTable(101)
+	custID, _ := custTbl.AddColumn("id", types.Of(types.Int64))
+	if err := custTbl.SetPrimaryKey("pk_cust", []catalog.ColumnID{custID}); err != nil {
+		t.Fatal(err)
+	}
+	custDescVal, err := catalog.EncodeDescriptor(custTbl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	custNameKey := catalog.NameKey(catalog.PublicID, "cust")
+	custNameVal, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindTable, ID: 101})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordTbl := catalog.NewTable(102)
+	ordID, _ := ordTbl.AddColumn("id", types.Of(types.Int64))
+	if err := ordTbl.SetPrimaryKey("pk_ord", []catalog.ColumnID{ordID}); err != nil {
+		t.Fatal(err)
+	}
+	cidCol, _ := ordTbl.AddColumn("cid", types.Of(types.Int64))
+	if _, err := ordTbl.AddIndex(cidCol); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ordTbl.AddLink(catalog.NewLink(linkName, []catalog.ColumnID{cidCol}, 101, pubSchema, custName, true, 0)); err != nil {
+		t.Fatal(err)
+	}
+	ordDescVal, err := catalog.EncodeDescriptor(ordTbl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordNameKey := catalog.NameKey(catalog.PublicID, "ord")
+	ordNameVal, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindTable, ID: 102})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roleOrdOnly, _ := authz.ParseRoleName("r_ord")
+	roleBoth, _ := authz.ParseRoleName("r_both")
+	tokOrd, _ := authz.ParseTokenName("t_ord")
+	tokBoth, _ := authz.ParseTokenName("t_both")
+	tokReadAll, _ := authz.ParseTokenName("t_ra")
+	tokMon, _ := authz.ParseTokenName("t_mon")
+	tokExp, _ := authz.ParseTokenName("t_exp")
+	tokRot, _ := authz.ParseTokenName("t_rot")
+
+	mustRole := func(r authz.RoleName) logentry.TablePut {
+		v, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: r})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: catalog.RoleKey(r), Value: v}
+	}
+	mustGrant := func(r authz.RoleName, p authz.Privilege, tgt catalog.GrantTarget) logentry.TablePut {
+		gr := catalog.GrantRecord{Role: r, Privilege: p, Target: tgt}
+		k, err := catalog.GrantKey(gr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := catalog.EncodeGrantRecord(gr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: k, Value: v}
+	}
+	mustTok := func(id ids.ObjectID, name authz.TokenName, role authz.RoleName, gen authz.TokenGeneration, exp opt.Val[time.Time]) logentry.TablePut {
+		v, err := catalog.EncodeTokenRecord(catalog.TokenRecord{
+			Name:       name,
+			Role:       role,
+			Digest:     authz.NewTokenDigest(sha256.Sum256([]byte(name.String()))),
+			Generation: gen,
+			CreatedAt:  t0,
+			ExpiresAt:  exp,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: catalog.TokenKey(id), Value: v}
+	}
+	mustParse := func(sql string) syntax.Statement {
+		p, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", sql, perr)
+		}
+		return p.Statement
+	}
+
+	baseMuts := []logentry.Mutation{
+		logentry.TablePut{Key: nsKey, Value: nsVal},
+		logentry.TablePut{Key: catalog.DescriptorKey(101), Value: custDescVal},
+		logentry.TablePut{Key: custNameKey, Value: custNameVal},
+		logentry.TablePut{Key: catalog.DescriptorKey(102), Value: ordDescVal},
+		logentry.TablePut{Key: ordNameKey, Value: ordNameVal},
+		mustRole(roleOrdOnly),
+		mustRole(roleBoth),
+		mustGrant(roleOrdOnly, authz.PrivSelect, catalog.TableGrantTarget(pubSchema, ordName)),
+		mustGrant(roleBoth, authz.PrivSelect, catalog.TableGrantTarget(pubSchema, ordName)),
+		mustGrant(roleBoth, authz.PrivSelect, catalog.TableGrantTarget(pubSchema, custName)),
+		mustTok(1, tokOrd, roleOrdOnly, 1, opt.None[time.Time]()),
+		mustTok(2, tokBoth, roleBoth, 1, opt.None[time.Time]()),
+		mustTok(3, tokReadAll, authz.RoleReadAll(), 1, opt.None[time.Time]()),
+		mustTok(4, tokMon, authz.RoleMonitor(), 1, opt.None[time.Time]()),
+		mustTok(5, tokExp, roleBoth, 1, opt.Some(t0.Add(time.Second))),
+		mustTok(6, tokRot, roleBoth, 2, opt.None[time.Time]()),
+	}
+	commits := []history.Commit{
+		encodeEntryCommit(t, 1, t0, baseMuts...),
+		encodeEntryCommit(t, 2, t0.Add(10*time.Second), mustRole(roleBoth)),
+	}
+	linkSQL := "SELECT o.c.id FROM public.ord AS o"
+	mode3SQL := "CROSS TENANT SELECT fence_id FROM system.tenant_fences"
+	ops := []history.Op{
+		{ID: 0, Invoked: 1, Ended: 2, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "CREATE ROLE r"}}}}, Outcome: history.OK},
+		{ID: 1, Invoked: 3, Ended: 4, Request: &history.Request{TokenName: opt.Some("t_ord"), RoleNames: []string{"r_ord"}, Body: history.QueryRequest{Step: history.Step{SQL: linkSQL}}}, Outcome: history.Fail, Code: "permission_denied"},
+		{ID: 2, Invoked: 3, Ended: 4, Request: &history.Request{TokenName: opt.Some("t_both"), RoleNames: []string{"r_both"}, Body: history.QueryRequest{Step: history.Step{SQL: linkSQL}}}, Outcome: history.Fail, Code: "permission_denied"},
+		{ID: 3, Invoked: 3, Ended: 4, Request: &history.Request{TokenName: opt.Some("t_ra"), RoleNames: []string{"read_all"}, Body: history.QueryRequest{Step: history.Step{SQL: mode3SQL}}}, Outcome: history.Fail, Code: "permission_denied"},
+		{ID: 4, Invoked: 3, Ended: 4, Request: &history.Request{TokenName: opt.Some("t_mon"), RoleNames: []string{"monitor"}, Body: history.QueryRequest{Step: history.Step{SQL: mode3SQL}}}, Outcome: history.Fail, Code: "permission_denied"},
+		{ID: 5, Invoked: 5, Ended: 6, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "SELECT 1"}}}}, Outcome: history.OK},
+		{ID: 6, Invoked: 7, Ended: 8, Request: &history.Request{TokenName: opt.Some("t_exp"), RoleNames: []string{"r_both"}, Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}}}, Outcome: history.OK},
+		{ID: 7, Invoked: 7, Ended: 8, Request: &history.Request{TokenName: opt.Some("t_rot"), TokenGen: opt.Some(history.TokenGeneration(1)), RoleNames: []string{"r_both"}, Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}}}, Outcome: history.OK},
+		{ID: 8, Invoked: 7, Ended: 8, Request: &history.Request{TokenName: opt.Some("t_missing"), RoleNames: []string{"r_both"}, Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}}}, Outcome: history.OK},
+	}
+	hi := &checkcore.HistoryIndex{
+		Ops:        ops,
+		Statements: [][]syntax.Statement{nil, {mustParse(linkSQL)}, {mustParse(linkSQL)}, {mustParse(mode3SQL)}, {mustParse(mode3SQL)}, nil, {mustParse("SELECT 1")}, {mustParse("SELECT 1")}, {mustParse("SELECT 1")}},
+		Committed:  map[int][]logentry.LSN{0: {1}, 5: {2}},
+		CommitOp:   map[logentry.LSN]int{1: 0, 2: 5},
+		LSNs:       []logentry.LSN{1, 2},
+		LeaderTime: map[logentry.LSN]time.Time{1: t0, 2: t0.Add(10 * time.Second)},
+	}
+	idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
+	obs, _, err := buildAuthObsWithGrants(hi, idem, commits)
+	if err != nil {
+		t.Fatalf("buildAuthObsWithGrants: %v", err)
+	}
+	hi.AuthObs = obs
+	if obs[1].Privilege != checkcore.PrivilegeDenied {
+		t.Errorf("t_ord LINK privilege = %v, want PrivilegeDenied", obs[1].Privilege)
+	}
+	if obs[2].Privilege != checkcore.PrivilegeAllowed {
+		t.Errorf("t_both LINK privilege = %v, want PrivilegeAllowed", obs[2].Privilege)
+	}
+	if obs[3].Privilege != checkcore.PrivilegeDenied {
+		t.Errorf("t_ra Mode 3 privilege = %v, want PrivilegeDenied", obs[3].Privilege)
+	}
+	if obs[4].Privilege != checkcore.PrivilegeAllowed {
+		t.Errorf("t_mon Mode 3 privilege = %v, want PrivilegeAllowed", obs[4].Privilege)
+	}
+	findings := checkcore.NewFindings(nil, checkcore.Scenes{})
+	authcheck.CheckWithOpDenials(hi, nil, findings, nil)
+	if got := len(findings.Violations()); got != 5 {
+		t.Fatalf("got %d violations %+v, want 5 AU-1 violations (ops 2, 4, 6, 7, 8)", got, findings.Violations())
+	}
+}

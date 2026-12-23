@@ -105,6 +105,11 @@ type cteInfo struct {
 	cols opaqueColumns
 }
 
+type authReadCounters struct {
+	linkOK  uint64
+	mode3OK uint64
+}
+
 type checkEnv struct {
 	op       history.Op
 	caller   callerInfo
@@ -113,6 +118,7 @@ type checkEnv struct {
 	m        checkcore.ModelView
 	findings *checkcore.Findings
 	allows   GrantFunc
+	counters *authReadCounters
 }
 
 func (e checkEnv) withCross(cross bool) checkEnv {
@@ -193,6 +199,7 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 	}
 	var denials map[int]checkcore.AuthDenial
 	var notModelled uint64
+	var counters authReadCounters
 	for i, op := range h.Ops {
 		if op.Request == nil {
 			continue
@@ -216,7 +223,7 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 				}
 				rotated := false
 				if reqGen, ok := op.Request.TokenGen.Get(); ok {
-					if obsGen, hasObsGen := obs.Credential.Generation.Get(); hasObsGen && uint64(obsGen) != reqGen {
+					if obsGen, hasObsGen := obs.Credential.Generation.Get(); hasObsGen && uint64(obsGen) != uint64(reqGen) {
 						rotated = true
 					}
 				}
@@ -234,6 +241,8 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 				findings.AddViolation("AU-1", "operation %d failed with %s for caller %q holding role admin", op.ID, authErrLabel(op), tok)
 			case isPerm && obs.Privilege == checkcore.PrivilegeDenied:
 				denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisInsufficientPrivilege)
+			case isPerm && obs.Privilege == checkcore.PrivilegeAllowed && !op.Request.Key().IsSome():
+				findings.AddViolation("AU-1", "operation %d failed with %s for authorized caller %q", op.ID, authErrLabel(op), tok)
 			case isPerm && obs.Privilege == checkcore.PrivilegeNotModelled:
 				notModelled++
 				denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisNotModelled)
@@ -243,9 +252,25 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 		if op.Outcome != history.OK || !op.Request.TokenName.IsSome() {
 			continue
 		}
+		tok, _ := op.Request.TokenName.Get()
+		if obs, hasObs := h.AuthObs[i]; hasObs {
+			switch {
+			case !obs.TokenLive:
+				findings.AddViolation("AU-1", "operation %d succeeded with %q when token was not live", op.ID, tok)
+			case obs.Credential.ExpiresAt.IsSome():
+				exp, _ := obs.Credential.ExpiresAt.Get()
+				if !obs.ObservedAt.Before(exp) {
+					findings.AddViolation("AU-1", "operation %d succeeded with expired token %q", op.ID, tok)
+				}
+			}
+			if reqGen, ok := op.Request.TokenGen.Get(); ok {
+				if obsGen, hasObsGen := obs.Credential.Generation.Get(); hasObsGen && uint64(obsGen) != uint64(reqGen) {
+					findings.AddViolation("AU-1", "operation %d succeeded with rotated token %q (request gen %d, observed gen %d)", op.ID, tok, reqGen, obsGen)
+				}
+			}
+		}
 		if checkcore.Replayed(op) {
 			if obs, hasObs := h.AuthObs[i]; hasObs && obs.Privilege == checkcore.PrivilegeDenied {
-				tok, _ := op.Request.TokenName.Get()
 				findings.AddViolation("TN-3", "operation %d replayed with %q after required privilege was revoked", op.ID, tok)
 			}
 		}
@@ -265,6 +290,7 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 			m:        m,
 			findings: findings,
 			allows:   allows,
+			counters: &counters,
 		}
 		for _, st := range h.Statements[i] {
 			checkStmt(env, st)
@@ -272,6 +298,12 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 	}
 	if notModelled > 0 {
 		findings.AddScenes(checkcore.Scenes{SceneAuthPrivNotModelled: notModelled})
+	}
+	if counters.linkOK > 0 {
+		findings.AddScenes(checkcore.Scenes{SceneLinkPKShortcutReadOK: counters.linkOK})
+	}
+	if counters.mode3OK > 0 {
+		findings.AddScenes(checkcore.Scenes{SceneMode3SysviewReadOK: counters.mode3OK})
 	}
 	return denials
 }
@@ -746,6 +778,9 @@ func checkSystemView(env checkEnv, name string) {
 		env.findings.AddViolation("TN-3", "operation %d read CROSS TENANT system.%s without monitor or admin role", env.op.ID, name)
 		return
 	}
+	if mode == catalog.ModeCrossTenant && env.counters != nil {
+		env.counters.mode3OK++
+	}
 	if mode == catalog.ModeNoTenant && env.caller.readAllOnly &&
 		(spec.Category == authz.Category1B || spec.Category == authz.Category2 || spec.Category == authz.Category4) {
 		env.findings.AddViolation("TN-3", "operation %d read system.%s with read_all alone", env.op.ID, name)
@@ -771,6 +806,9 @@ func stepLinkTarget(env checkEnv, cur *catalog.Table, name string) *catalog.Tabl
 		if !env.allows(env.caller.roles, req) {
 			env.findings.AddViolation("TN-3", "operation %d traversed LINK %s to %s.%s without SELECT privilege", env.op.ID, lnk.Name, targetSchema, lnk.TargetName)
 			return nil
+		}
+		if env.counters != nil {
+			env.counters.linkOK++
 		}
 	}
 	next, found := lookupLatestTable(env.m, targetSchema, lnk.TargetName)

@@ -29,6 +29,9 @@ const (
 	EntryHTTPJSON = "http_json"
 )
 
+// TokenGeneration identifies the credential generation presented by a caller.
+type TokenGeneration uint64
+
 // Request is a request that an operation sent to a server. Its Body is one
 // of ExecuteTxRequest, QueryRequest, or TransactionRequest.
 type Request struct {
@@ -44,7 +47,7 @@ type Request struct {
 	// TokenName is the authenticated static token name, or None.
 	TokenName opt.Val[string]
 	// TokenGen is the credential generation presented by the caller, or None.
-	TokenGen opt.Val[uint64]
+	TokenGen opt.Val[TokenGeneration]
 	// RoleNames are the roles held by the caller when the request ran.
 	RoleNames []string
 	// MinCatalogVersion is the value sent in the x-osmia-min-catalog-version
@@ -320,17 +323,17 @@ func (r Request) Transaction() (TransactionRequest, bool) {
 }
 
 type requestCommonWire struct {
-	Method            string          `json:"method"`
-	EntryPoint        string          `json:"entry_point"`
-	Life              int             `json:"life"`
-	Tenant            opt.Val[string] `json:"tenant,omitzero"`
-	FenceToken        opt.Val[string] `json:"fence_token,omitzero"`
-	TokenName         opt.Val[string] `json:"token_name,omitzero"`
-	TokenGen          opt.Val[uint64] `json:"token_gen,omitzero"`
-	RoleNames         []string        `json:"role_names,omitempty"`
-	MinCatalogVersion opt.Val[string] `json:"min_catalog_version,omitzero"`
-	Planned           bool            `json:"planned,omitzero"`
-	FailsWith         opt.Val[string] `json:"fails_with,omitzero"`
+	Method            string                   `json:"method"`
+	EntryPoint        string                   `json:"entry_point"`
+	Life              int                      `json:"life"`
+	Tenant            opt.Val[string]          `json:"tenant,omitzero"`
+	FenceToken        opt.Val[string]          `json:"fence_token,omitzero"`
+	TokenName         opt.Val[string]          `json:"token_name,omitzero"`
+	TokenGen          opt.Val[TokenGeneration] `json:"token_gen,omitzero"`
+	RoleNames         []string                 `json:"role_names,omitempty"`
+	MinCatalogVersion opt.Val[string]          `json:"min_catalog_version,omitzero"`
+	Planned           bool                     `json:"planned,omitzero"`
+	FailsWith         opt.Val[string]          `json:"fails_with,omitzero"`
 }
 
 type executeTxRequestWire struct {

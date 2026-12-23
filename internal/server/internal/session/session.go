@@ -38,6 +38,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/gen/defs/authfailures"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/heapx"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -75,7 +76,7 @@ type entry struct {
 type eviction struct {
 	fn    func(error)
 	err   error
-	scene string
+	scene opt.Val[string]
 }
 
 // Registry tracks active authenticated streams and evicts them when their
@@ -233,15 +234,19 @@ func (r *Registry) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion,
 		lp, af := auth.VerifyLiveCredential(e.principal, now, snap)
 		if af != nil {
 			r.removeLocked(e)
-			toEvict = append(toEvict, eviction{fn: e.evict, err: af, scene: testport.AuthStreamEvictedOnTokenChange})
+			sc := testport.AuthStreamEvictedOnTokenChange
+			if af.Cause == authfailures.TokenExpired || af.Cause == authfailures.JwtExpired {
+				sc = testport.AuthStreamEvictedOnExpiry
+			}
+			toEvict = append(toEvict, eviction{fn: e.evict, err: af, scene: opt.Some(sc)})
 			continue
 		}
 		if e.recheck != nil {
 			if rerr := e.recheck(lp); rerr != nil {
 				r.removeLocked(e)
-				var sc string
+				sc := opt.None[string]()
 				if e.kind == StreamConsume {
-					sc = testport.AuthConsumeEvictedOnRevoke
+					sc = opt.Some(testport.AuthConsumeEvictedOnRevoke)
 				}
 				toEvict = append(toEvict, eviction{fn: e.evict, err: rerr, scene: sc})
 			}
@@ -273,7 +278,7 @@ func (r *Registry) ExpireAt(now time.Time) opt.Val[time.Time] {
 				evictErr = af
 			}
 		}
-		toEvict = append(toEvict, eviction{fn: top.evict, err: evictErr, scene: testport.AuthStreamEvictedOnExpiry})
+		toEvict = append(toEvict, eviction{fn: top.evict, err: evictErr, scene: opt.Some(testport.AuthStreamEvictedOnExpiry)})
 	}
 	nextAt := opt.None[time.Time]()
 	if top, ok := r.expiries.Peek(); ok {
@@ -308,8 +313,8 @@ func (r *Registry) removeLocked(e *entry) {
 
 func runEvictions(list []eviction) {
 	for _, ev := range list {
-		if ev.scene != "" {
-			testport.Scene(ev.scene)
+		if sc, ok := ev.scene.Get(); ok {
+			testport.Scene(sc)
 		}
 		if ev.fn != nil {
 			ev.fn(ev.err)

@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/check/authcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -42,7 +45,7 @@ const (
 type authIdentity struct {
 	token     opt.Val[fencetoken.BearerSecret]
 	tokenName opt.Val[string]
-	tokenGen  opt.Val[uint64]
+	tokenGen  opt.Val[history.TokenGeneration]
 	roleNames []string
 }
 
@@ -444,6 +447,105 @@ func checkDropOutboxAuditLines(lines []check.LogLine) bool {
 	return false
 }
 
+func runAuthDiskFullHeldStreamRevoke(ctx context.Context, p0 *serverProcess, newClient func(authIdentity) (*serverClient, error), adminClient *serverClient, diskID authIdentity, rec *recorder) error {
+	dfClient, err := newClient(diskID)
+	if err != nil {
+		return err
+	}
+	defer dfClient.close()
+	subDF, err := openSubscribedConsume(ctx, dfClient, workload.AuthConsumer, workload.AuthDiskTenant)
+	if err != nil {
+		return fmt.Errorf("open held consume for DISK_FULL REVOKE: %w", err)
+	}
+	var streamEnded atomic.Bool
+	var streamErr atomic.Pointer[error]
+	reader := testworkers.Start(1, func(int) error {
+		e := subDF.awaitEnd()
+		streamErr.Store(&e)
+		streamEnded.Store(true)
+		return nil
+	})
+	stopBytes, merr := readDiskWriteStopBytes(ctx, p0.addr, adminClient.auth)
+	if merr != nil {
+		_ = subDF.stream.Close()
+		_ = reader.Wait()
+		return merr
+	}
+	duringMarker, afterMarker := workload.AuthDiskFullRevokeMarkers()
+	var dc diskSpaceController
+	winIdx, ferr := dc.setFull(p0.control, rec, 0, stopBytes/2, stopBytes)
+	if ferr != nil {
+		_ = subDF.stream.Close()
+		_ = reader.Wait()
+		return ferr
+	}
+	dEnd, _, derr := adminClient.sendOpEnd(ctx, 0, 0, workload.AuthDiskFullRevokeOp(duringMarker), "", rec)
+	stillAliveDuringFull := !streamEnded.Load()
+	cerr := dc.clearToHigh(p0.control, rec, winIdx, stopBytes)
+	if err := errors.Join(derr, cerr); err != nil {
+		_ = subDF.stream.Close()
+		_ = reader.Wait()
+		return err
+	}
+	dReason, _ := dEnd.Reason.Get()
+	if dEnd.Outcome != history.Fail || dReason != "DISK_FULL" {
+		_ = subDF.stream.Close()
+		_ = reader.Wait()
+		return fmt.Errorf("REVOKE under DISK_FULL got outcome=%s reason=%q, want Fail DISK_FULL", dEnd.Outcome, dReason)
+	}
+	if !stillAliveDuringFull {
+		_ = reader.Wait()
+		return errors.New("held Consume stream ended during DISK_FULL before REVOKE succeeded")
+	}
+	aOut, _, _, aerr := adminClient.sendOp(ctx, 0, 0, workload.AuthDiskFullRevokeOp(afterMarker), "", rec)
+	if aerr != nil {
+		_ = subDF.stream.Close()
+		_ = reader.Wait()
+		return aerr
+	}
+	if aOut != history.OK {
+		_ = subDF.stream.Close()
+		_ = reader.Wait()
+		return fmt.Errorf("REVOKE after DISK_FULL restore got outcome=%s, want OK", aOut)
+	}
+	if werr := reader.Wait(); werr != nil {
+		return werr
+	}
+	recordAuthConsumeEnd(rec, 0, 0, workload.AuthConsumer, workload.AuthDiskTenant, diskID)
+	var evErr error
+	if p := streamErr.Load(); p != nil {
+		evErr = *p
+	}
+	if connect.CodeOf(evErr) != connect.CodePermissionDenied {
+		return fmt.Errorf("held Consume stream after post-restore REVOKE = %w, want PermissionDenied", evErr)
+	}
+	return nil
+}
+
+type dynTokenState struct {
+	mu    sync.Mutex
+	cur   []authIdentity
+	stale []opt.Val[authIdentity]
+}
+
+func (s *dynTokenState) get(slot int, wantStale bool) authIdentity {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if wantStale {
+		if prev, ok := s.stale[slot].Get(); ok {
+			return prev
+		}
+	}
+	return s.cur[slot]
+}
+
+func (s *dynTokenState) replace(slot int, next authIdentity) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stale[slot] = opt.Some(s.cur[slot])
+	s.cur[slot] = next
+}
+
 func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, defects []string) (*Result, int, error) {
 	if err := checkDefects(defects); err != nil {
 		return nil, 0, err
@@ -473,7 +575,7 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 		return keepErr(err)
 	}
 	plan := workload.NewAuthLoad(uint64(seed), runIndex)
-	ids := map[string]authIdentity{workload.AuthRoleLinkOK: adminAuth}
+	ids := make(map[string]authIdentity, len(plan.TokenSpecs))
 	shaByName := make(map[string]string, len(plan.TokenSpecs))
 	for i, spec := range plan.TokenSpecs {
 		tok, sha, derr := deriveNamedToken(uint64(seed), workload.StreamAuth+uint64(100+i))
@@ -484,9 +586,17 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 		ids[spec.Name] = authIdentity{
 			token:     opt.Some(tok),
 			tokenName: opt.Some(spec.Name),
-			tokenGen:  opt.Some[uint64](1),
+			tokenGen:  opt.Some(history.TokenGeneration(1)),
 			roleNames: []string{spec.Role},
 		}
+	}
+	dynRoles := workload.AuthDynRoles()
+	dynTokens := &dynTokenState{
+		cur:   make([]authIdentity, len(dynRoles)),
+		stale: make([]opt.Val[authIdentity], len(dynRoles)),
+	}
+	for slot := range dynRoles {
+		dynTokens.cur[slot] = ids[workload.AuthDynTokenName(slot)]
 	}
 	rotTok, rotNewSHA, err := deriveNamedToken(uint64(seed), workload.StreamAuth+900)
 	if err != nil {
@@ -495,7 +605,7 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 	rotNewAuth := authIdentity{
 		token:     opt.Some(rotTok),
 		tokenName: opt.Some(workload.AuthTokRotate),
-		tokenGen:  opt.Some[uint64](2),
+		tokenGen:  opt.Some(history.TokenGeneration(2)),
 		roleNames: []string{workload.AuthRoleRotateBase},
 	}
 	_, chgNewSHA, err := deriveNamedToken(uint64(seed), workload.StreamAuth+901)
@@ -504,10 +614,12 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 	}
 	rec := &recorder{}
 	var (
-		lifeScenes lifeSceneSnapshots
-		logLines   []check.LogLine
-		ends       workload.LifeEnds
-		clean      bool
+		lifeScenes   lifeSceneSnapshots
+		logLines     []check.LogLine
+		ends         workload.LifeEnds
+		clean        bool
+		killedMidRun atomic.Bool
+		stop0Mid     check.Stop
 	)
 	startLife := func(life int, useClock bool) (*serverProcess, *controlSocket, string, error) {
 		scenesPath := filepath.Join(dir, fmt.Sprintf("life-%d.scenes", life))
@@ -566,7 +678,7 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 		defer adminClient.close()
 		// Setup schema, roles, tokens, and seed rows.
 		setupOps := slices.Concat(
-			workload.AuthSchemaSetupOps(),
+			workload.AuthSchemaSetupOps(plan),
 			[]workload.TxOp{workload.AuthCreateTokensOp(plan, shaByName)},
 			workload.AuthSeedDataOps(),
 		)
@@ -576,18 +688,7 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 			}
 		}
 		if plan.CheckDiskFull && p0.control != nil {
-			stopBytes, merr := readDiskWriteStopBytes(ctx, p0.addr, adminAuth)
-			if merr != nil {
-				return merr
-			}
-			var dc diskSpaceController
-			winIdx, ferr := dc.setFull(p0.control, rec, 0, stopBytes/2, stopBytes)
-			if ferr != nil {
-				return ferr
-			}
-			_, _, _, derr := adminClient.sendOp(ctx, 0, 0, workload.AuthDiskFullRevokeOp(), "", rec)
-			cerr := dc.clearToHigh(p0.control, rec, winIdx, stopBytes)
-			if err := errors.Join(derr, cerr); err != nil {
+			if err := runAuthDiskFullHeldStreamRevoke(ctx, p0, newClient, adminClient, ids[workload.AuthTokDiskFull], rec); err != nil {
 				return err
 			}
 		}
@@ -635,17 +736,23 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 				}
 				defer admW.close()
 				for _, pair := range []struct {
-					c  *serverClient
-					op workload.TxOp
+					label  string
+					c      *serverClient
+					op     workload.TxOp
+					mustOK bool
 				}{
-					{okClient, workload.AuthLinkPKShortcutQuery()},
-					{noTgtClient, workload.AuthLinkPKShortcutQuery()},
-					{monClient, workload.AuthMode3FenceQuery()},
-					{readClient, workload.AuthMode3FenceQuery()},
-					{monClient, workload.AuthMode3OutboxQuery()},
+					{"okClient LINK PK-shortcut", okClient, workload.AuthLinkPKShortcutQuery(), true},
+					{"noTgtClient LINK PK-shortcut", noTgtClient, workload.AuthLinkPKShortcutQuery(), false},
+					{"monClient Mode 3 tenant_fences", monClient, workload.AuthMode3FenceQuery(), true},
+					{"readClient Mode 3 tenant_fences", readClient, workload.AuthMode3FenceQuery(), false},
+					{"monClient Mode 3 outbox", monClient, workload.AuthMode3OutboxQuery(), true},
 				} {
-					if _, _, _, err := pair.c.sendOp(ctx, 0, 1, pair.op, "", rec); err != nil {
+					out, _, res, err := pair.c.sendOp(ctx, 0, 1, pair.op, "", rec)
+					if err != nil {
 						return err
+					}
+					if pair.mustOK && out != history.OK {
+						return fmt.Errorf("%s failed: outcome=%s res=%+v, want OK", pair.label, out, res)
 					}
 				}
 				subDirect, err := openSubscribedConsume(ctx, consDirClient, workload.AuthConsumer, workload.AuthConsTenant)
@@ -799,34 +906,195 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 		if _, err := sendControlSQL(ctx, adminClient.db, rec, 0, 0, check.ActionResumeOutbox, workload.KindOutbox, "", "RESUME OUTBOX"); err != nil {
 			return err
 		}
-		return nil
+
+		// Phase 3: seed-driven unplanned multi-role concurrent phase.
+		// Odd runs trigger the pre-kill snapshot + SIGKILL mid-phase so the
+		// server dies while concurrent multi-role operations are in flight.
+		var (
+			doneOps  atomic.Int64
+			killOnce sync.Once
+			killErr  error
+			snapErr  error
+		)
+		w3Err := testworkers.EachOn(workload.AuthUnplannedWorkers, workload.AuthUnplannedWorkers, func(w int) error {
+			ops := workload.AuthUnplannedOpsForWorker(plan, w)
+			admW, err := newClient(adminAuth)
+			if err != nil {
+				if killedMidRun.Load() {
+					return nil
+				}
+				return err
+			}
+			defer admW.close()
+			sendUnplanned := func(id authIdentity, workerID int, op workload.TxOp) error {
+				cl, cerr := newClient(id)
+				if cerr != nil {
+					if killedMidRun.Load() {
+						return nil
+					}
+					return cerr
+				}
+				defer cl.close()
+				if _, _, _, serr := cl.sendOp(ctx, 0, workerID, op, "", rec); serr != nil {
+					if killedMidRun.Load() {
+						return nil
+					}
+					return serr
+				}
+				return nil
+			}
+			for _, op := range ops {
+				if killedMidRun.Load() {
+					return nil
+				}
+				switch op.Kind {
+				case workload.AuthOpGrant, workload.AuthOpRevoke:
+					if _, _, _, err := admW.sendOp(ctx, 0, 50+w, workload.AuthUnplannedDDLOp(op), "", rec); err != nil && !killedMidRun.Load() {
+						return err
+					}
+				case workload.AuthOpAlterToken:
+					cur := dynTokens.get(op.TokenSlot, false)
+					tokName, _ := cur.tokenName.Get()
+					curGen, _ := cur.tokenGen.Get()
+					newTok, newSHA, derr := deriveNamedToken(uint64(seed), workload.StreamAuth+uint64(2000+op.Marker-100000))
+					if derr != nil {
+						return derr
+					}
+					ddl := workload.AuthDDLOp(op.Marker, fmt.Sprintf("ALTER TOKEN %s SET (sha256 = '%s')", tokName, newSHA))
+					out, _, _, err := admW.sendOp(ctx, 0, 50+w, ddl, "", rec)
+					if err != nil {
+						if killedMidRun.Load() {
+							return nil
+						}
+						return err
+					}
+					if out == history.OK {
+						dynTokens.replace(op.TokenSlot, authIdentity{
+							token:     opt.Some(newTok),
+							tokenName: opt.Some(tokName),
+							tokenGen:  opt.Some(curGen + 1),
+							roleNames: []string{dynRoles[op.RoleSlot]},
+						})
+					}
+				case workload.AuthOpDropCreateToken:
+					cur := dynTokens.get(op.TokenSlot, false)
+					oldName, _ := cur.tokenName.Get()
+					freshName := fmt.Sprintf("t_dyn_%d_%d", op.TokenSlot, op.Seq+1)
+					newTok, newSHA, derr := deriveNamedToken(uint64(seed), workload.StreamAuth+uint64(3000+op.Marker-100000))
+					if derr != nil {
+						return derr
+					}
+					ddl := workload.AuthDDLOp(op.Marker,
+						"DROP TOKEN "+oldName,
+						fmt.Sprintf("CREATE TOKEN %s WITH (role = '%s', sha256 = '%s')", freshName, dynRoles[op.RoleSlot], newSHA),
+					)
+					out, _, _, err := admW.sendOp(ctx, 0, 50+w, ddl, "", rec)
+					if err != nil {
+						if killedMidRun.Load() {
+							return nil
+						}
+						return err
+					}
+					if out == history.OK {
+						dynTokens.replace(op.TokenSlot, authIdentity{
+							token:     opt.Some(newTok),
+							tokenName: opt.Some(freshName),
+							tokenGen:  opt.Some(history.TokenGeneration(1)),
+							roleNames: []string{dynRoles[op.RoleSlot]},
+						})
+					}
+				case workload.AuthOpRead:
+					id := dynTokens.get(op.TokenSlot, op.StaleToken)
+					if op.UseReadAll {
+						id = ids[workload.AuthTokReadAll]
+					} else if op.UseMonitor {
+						id = ids[workload.AuthTokMonitor]
+					}
+					if err := sendUnplanned(id, 40+w, workload.AuthUnplannedReadOp(op)); err != nil {
+						return err
+					}
+				case workload.AuthOpWrite:
+					id := dynTokens.get(op.TokenSlot, op.StaleToken)
+					if err := sendUnplanned(id, 40+w, workload.AuthUnplannedWriteOp(op)); err != nil {
+						return err
+					}
+				case workload.AuthOpReplay:
+					id := dynTokens.get(op.TokenSlot, op.StaleToken)
+					srcOp := plan.Unplanned[op.ReplayOf]
+					if err := sendUnplanned(id, 40+w, workload.AuthUnplannedWriteOp(srcOp)); err != nil {
+						return err
+					}
+				case workload.AuthOpStreamOpenClose:
+					id := dynTokens.get(op.TokenSlot, false)
+					cl, cerr := newClient(id)
+					if cerr != nil {
+						if killedMidRun.Load() {
+							return nil
+						}
+						return cerr
+					}
+					sub, serr := openSubscribedConsume(ctx, cl, workload.AuthConsumer, fmt.Sprintf("auth-dyn-%d-%d", w, op.Seq))
+					if serr == nil {
+						_ = sub.stream.Close()
+						recordAuthConsumeEnd(rec, 40+w, 0, workload.AuthConsumer, fmt.Sprintf("auth-dyn-%d-%d", w, op.Seq), id)
+					}
+					cl.close()
+				}
+				if plan.KillLife0 && int(doneOps.Add(1)) >= plan.KillAfterOps {
+					killOnce.Do(func() {
+						if p0.control != nil && !p0.hasExited() {
+							snap, ok, serr := snapshotControlScenes(p0.control)
+							if ok {
+								lifeScenes.record(0, snap)
+							} else if serr != nil {
+								snapErr = serr
+							}
+						}
+						killedMidRun.Store(true)
+						s0, _, kerr := endServer(p0, dir, 0, syscall.SIGKILL)
+						stop0Mid = s0
+						killErr = kerr
+					})
+					return nil
+				}
+			}
+			return nil
+		})
+		return errors.Join(w3Err, snapErr, killErr)
 	}()
 	if driveErr != nil {
-		var snapErr error
-		if p0.control != nil {
-			if snap, ok, serr := snapshotControlScenes(p0.control); ok {
-				lifeScenes.record(0, snap)
-			} else if serr != nil {
-				snapErr = serr
+		if !killedMidRun.Load() {
+			var snapErr error
+			if p0.control != nil {
+				if snap, ok, serr := snapshotControlScenes(p0.control); ok {
+					lifeScenes.record(0, snap)
+				} else if serr != nil {
+					snapErr = serr
+				}
 			}
+			_, _, stopErr := endServer(p0, dir, 0, syscall.SIGKILL)
+			return keepErr(errors.Join(driveErr, snapErr, stopErr))
 		}
-		_, _, stopErr := endServer(p0, dir, 0, syscall.SIGKILL)
-		return keepErr(errors.Join(driveErr, snapErr, stopErr))
+		return keepErr(driveErr)
 	}
 	if plan.KillLife0 {
-		if p0.control != nil && !p0.hasExited() {
-			snap, ok, serr := snapshotControlScenes(p0.control)
-			if ok {
-				lifeScenes.record(0, snap)
+		stop0 := stop0Mid
+		if !killedMidRun.Load() {
+			if p0.control != nil && !p0.hasExited() {
+				snap, ok, serr := snapshotControlScenes(p0.control)
+				if ok {
+					lifeScenes.record(0, snap)
+				}
+				if serr != nil {
+					_, _, _ = endServer(p0, dir, 0, syscall.SIGKILL)
+					return keepErr(serr)
+				}
 			}
-			if serr != nil {
-				_, _, _ = endServer(p0, dir, 0, syscall.SIGKILL)
-				return keepErr(serr)
+			var kerr error
+			stop0, _, kerr = endServer(p0, dir, 0, syscall.SIGKILL)
+			if kerr != nil {
+				return keepErr(kerr)
 			}
-		}
-		stop0, _, err := endServer(p0, dir, 0, syscall.SIGKILL)
-		if err != nil {
-			return keepErr(err)
 		}
 		logLines = append(logLines, stop0.Lines...)
 		res.Killed++
@@ -888,6 +1156,20 @@ func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, d
 	}
 	if err := checkServerRun(ctx, dir, dataDir, res, clean, false, ends, logLines, opt.Some(uint64(seed)), adminAuth, sqlmodel.AuthTenantLayout()); err != nil {
 		return keepErr(err)
+	}
+	if res.Scenes[authcheck.SceneLinkPKShortcutReadOK] == 0 {
+		res.Violations = append(res.Violations, history.Violation{
+			Check:     history.CheckNameHistory,
+			Invariant: "AU-1",
+			Message:   "auth load recorded 0 successful ENFORCED LINK PK-shortcut reads",
+		})
+	}
+	if res.Scenes[authcheck.SceneMode3SysviewReadOK] == 0 {
+		res.Violations = append(res.Violations, history.Violation{
+			Check:     history.CheckNameHistory,
+			Invariant: "AU-1",
+			Message:   "auth load recorded 0 successful Mode 3 system view reads",
+		})
 	}
 	if len(res.Violations) == 0 {
 		if err := os.RemoveAll(dir); err != nil {

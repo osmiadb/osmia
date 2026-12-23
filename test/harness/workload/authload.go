@@ -3,6 +3,8 @@ package workload
 import (
 	"fmt"
 	"math/rand/v2"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/opt"
@@ -21,10 +23,12 @@ const (
 	AuthConsTenant   = "auth-cons-0"
 	AuthChgTenant    = "auth-chg-0"
 	AuthExpTenant    = "auth-exp-0"
+	AuthDiskTenant   = "auth-df-0"
 
 	AuthCustomersTable = "auth_customers"
 	AuthOrdersTable    = "auth_orders"
 	AuthTenOrdersTable = "auth_t_orders"
+	AuthDynTable       = "auth_dyn_tbl"
 	AuthStream         = CwWorkStream
 	AuthConsumer       = CwWorkName
 	AuthTenStream      = CwWorkStream
@@ -35,6 +39,7 @@ const (
 	AuthRoleLinkNoTgt     = "auth_r_link_no_tgt"
 	AuthRoleConsume       = "auth_r_cons"
 	AuthRoleConsumeDirect = "auth_r_cons_dir"
+	AuthRoleDiskFull      = "auth_r_diskfull"
 	AuthRoleTxRevoke      = "auth_r_tx_rev"
 	AuthRoleTokChange     = "auth_r_tok_chg"
 	AuthRoleExpiry        = "auth_r_exp"
@@ -46,6 +51,7 @@ const (
 	AuthTokLinkNoTgt     = "t_link_no_tgt"
 	AuthTokConsume       = "t_cons"
 	AuthTokConsumeDirect = "t_cons_dir"
+	AuthTokDiskFull      = "t_diskfull"
 	AuthTokTxRevoke      = "t_tx_rev"
 	AuthTokChange        = "t_tok_chg"
 	AuthTokExpiry        = "t_exp"
@@ -55,22 +61,96 @@ const (
 
 	AuthReplayKey       = "auth-replay-1"
 	AuthRotateReplayKey = "auth-rot-replay-1"
+
+	// AuthUnplannedWorkers is the number of concurrent workers running
+	// seed-driven unplanned multi-role operations after the scene phase.
+	AuthUnplannedWorkers = 3
+	// AuthUnplannedOpsPerWorker is the number of generated operations per
+	// unplanned worker in each auth load run.
+	AuthUnplannedOpsPerWorker = 6
 )
 
 const (
-	authSetupMarkerBase  int64 = 100
-	authWorker0Base      int64 = 10000
-	authWorker1Base      int64 = 20000
-	authWorker2Base      int64 = 30000
-	authPhase2MarkerBase int64 = 40000
+	authSetupMarkerBase     int64 = 100
+	authWorker0Base         int64 = 10000
+	authWorker1Base         int64 = 20000
+	authWorker2Base         int64 = 30000
+	authPhase2MarkerBase    int64 = 40000
+	authUnplannedMarkerBase int64 = 100000
 )
+
+// AuthDynRoles lists the dynamic roles shared and contested across unplanned
+// concurrent workers.
+func AuthDynRoles() []string {
+	return []string{"auth_dyn_0", "auth_dyn_1", "auth_dyn_2"}
+}
+
+// AuthDynTokenName returns the initial token name for dynamic slot.
+func AuthDynTokenName(slot int) string {
+	return fmt.Sprintf("t_dyn_%d", slot)
+}
 
 // AuthTokenSpec describes one non-secret token metadata entry created during
 // auth load setup.
 type AuthTokenSpec struct {
 	Name      string
 	Role      string
-	ExpiresAt string
+	ExpiresAt opt.Val[time.Time]
+}
+
+// AuthUnplannedKind identifies the kind of one seed-driven operation in the
+// concurrent unplanned auth phase.
+type AuthUnplannedKind uint8
+
+const (
+	AuthOpGrant AuthUnplannedKind = iota + 1
+	AuthOpRevoke
+	AuthOpAlterToken
+	AuthOpDropCreateToken
+	AuthOpRead
+	AuthOpWrite
+	AuthOpReplay
+	AuthOpStreamOpenClose
+)
+
+// AuthReadShape identifies which SELECT shape an AuthOpRead executes.
+type AuthReadShape uint8
+
+const (
+	AuthReadCustomers AuthReadShape = iota + 1
+	AuthReadOrders
+	AuthReadDynTable
+	AuthReadLinkPKShortcut
+	AuthReadMode3Fences
+	AuthReadMode3Outbox
+)
+
+// AuthUnplannedOp describes one seed-driven operation generated for a
+// concurrent worker in the unplanned phase of an auth load run.
+type AuthUnplannedOp struct {
+	Worker     int
+	Seq        int
+	Marker     int64
+	Kind       AuthUnplannedKind
+	RoleSlot   int
+	TokenSlot  int
+	Target     string
+	Priv       string
+	ReadShape  AuthReadShape
+	RowID      int64
+	Key        string
+	ReplayOf   int
+	StaleToken bool
+	UseReadAll bool
+	UseMonitor bool
+}
+
+// AuthInitGrant records one seed-chosen initial grant applied to a dynamic
+// role during auth load setup.
+type AuthInitGrant struct {
+	Role   string
+	Priv   string
+	Target string
 }
 
 // AuthLoadPlan holds the deterministic multi-role auth workload generated for
@@ -84,38 +164,203 @@ type AuthLoadPlan struct {
 	CheckFenceHeld  bool
 	TokenSpecs      []AuthTokenSpec
 	ExpiryTime      time.Time
+	InitGrants      []AuthInitGrant
+	Unplanned       []AuthUnplannedOp
+	KillAfterOps    int
+}
+
+// Fingerprint returns a deterministic textual summary of the seed-driven
+// configuration, initial grants, and unplanned operation sequence.
+func (p AuthLoadPlan) Fingerprint() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "drop=%t;", p.DropTokenChange)
+	for _, g := range p.InitGrants {
+		fmt.Fprintf(&b, "g:%s:%s:%s;", g.Role, g.Priv, g.Target)
+	}
+	for _, op := range p.Unplanned {
+		fmt.Fprintf(&b, "o:%d:%d:%d:%d:%d:%s:%s:%d:%d:%t:%t:%t;",
+			op.Worker, op.Seq, op.Kind, op.RoleSlot, op.TokenSlot,
+			op.Target, op.Priv, op.ReadShape, op.ReplayOf,
+			op.StaleToken, op.UseReadAll, op.UseMonitor)
+	}
+	return b.String()
+}
+
+var (
+	authDynTables = []string{AuthCustomersTable, AuthOrdersTable, AuthDynTable}
+	authDynPrivs  = []string{"SELECT", "INSERT", "UPDATE", "DELETE"}
+)
+
+func pickAuthOpKind(rng *rand.Rand, hasPriorWrite bool) AuthUnplannedKind {
+	n := rng.IntN(100)
+	switch {
+	case n < 15:
+		return AuthOpGrant
+	case n < 30:
+		return AuthOpRevoke
+	case n < 42:
+		return AuthOpAlterToken
+	case n < 50:
+		return AuthOpDropCreateToken
+	case n < 70:
+		return AuthOpRead
+	case n < 85:
+		return AuthOpWrite
+	case n < 93 && hasPriorWrite:
+		return AuthOpReplay
+	default:
+		return AuthOpStreamOpenClose
+	}
+}
+
+func authGrantSQL(role, priv, target string) string {
+	if priv == "CONSUME" {
+		return fmt.Sprintf("GRANT CONSUME ON CONSUMER public.%s TO %s", AuthConsumer, role)
+	}
+	if priv == "ANY TENANT" {
+		return fmt.Sprintf("GRANT ANY TENANT ON TENANT TYPE %s TO %s", AuthTenantType, role)
+	}
+	return fmt.Sprintf("GRANT %s ON TABLE public.%s TO %s", priv, target, role)
+}
+
+func authRevokeSQL(role, priv, target string) string {
+	if priv == "CONSUME" {
+		return fmt.Sprintf("REVOKE CONSUME ON CONSUMER public.%s FROM %s", AuthConsumer, role)
+	}
+	if priv == "ANY TENANT" {
+		return fmt.Sprintf("REVOKE ANY TENANT ON TENANT TYPE %s FROM %s", AuthTenantType, role)
+	}
+	return fmt.Sprintf("REVOKE %s ON TABLE public.%s FROM %s", priv, target, role)
 }
 
 // NewAuthLoad constructs the deterministic AuthLoadPlan for seed and global
-// auth run index. Odd runs kill life 0 with SIGKILL after a pre-kill scene
-// snapshot so both clean-stop and pre-SIGKILL snapshot transport are exercised
-// inside ShortSize.AuthRuns = 2.
+// auth run index. Odd runs kill life 0 with SIGKILL during the unplanned
+// concurrent phase after capturing the pre-kill scene snapshot so both
+// clean-stop and pre-SIGKILL snapshot transport are exercised inside
+// ShortSize.AuthRuns = 2.
 func NewAuthLoad(seed uint64, runIndex int) AuthLoadPlan {
 	rng := rand.New(rand.NewPCG(seed, StreamAuth^uint64(runIndex+17)))
 	expAt, err := time.Parse(time.RFC3339, AuthTokenExpiry)
 	if err != nil {
 		panic(fmt.Sprintf("parse AuthTokenExpiry: %v", err))
 	}
+	dynRoles := AuthDynRoles()
+	var initGrants []AuthInitGrant
+	for _, r := range dynRoles {
+		for _, tbl := range authDynTables {
+			if rng.IntN(2) == 0 {
+				initGrants = append(initGrants, AuthInitGrant{Role: r, Priv: "SELECT", Target: tbl})
+			}
+		}
+		if rng.IntN(2) == 0 {
+			initGrants = append(initGrants, AuthInitGrant{Role: r, Priv: "INSERT", Target: AuthDynTable})
+		}
+		if rng.IntN(2) == 0 {
+			initGrants = append(initGrants, AuthInitGrant{Role: r, Priv: "CONSUME", Target: AuthConsumer})
+			initGrants = append(initGrants, AuthInitGrant{Role: r, Priv: "ANY TENANT", Target: AuthTenantType})
+		}
+	}
+
+	tokenSpecs := []AuthTokenSpec{
+		{Name: AuthTokLinkOK, Role: AuthRoleLinkOK},
+		{Name: AuthTokLinkNoTgt, Role: AuthRoleLinkNoTgt},
+		{Name: AuthTokConsume, Role: AuthRoleConsume},
+		{Name: AuthTokConsumeDirect, Role: AuthRoleConsumeDirect},
+		{Name: AuthTokDiskFull, Role: AuthRoleDiskFull},
+		{Name: AuthTokTxRevoke, Role: AuthRoleTxRevoke},
+		{Name: AuthTokChange, Role: AuthRoleTokChange},
+		{Name: AuthTokExpiry, Role: AuthRoleExpiry, ExpiresAt: opt.Some(expAt)},
+		{Name: AuthTokReadAll, Role: AuthRoleReadAll},
+		{Name: AuthTokMonitor, Role: AuthRoleMonitor},
+		{Name: AuthTokRotate, Role: AuthRoleRotateBase},
+	}
+	for slot, role := range dynRoles {
+		tokenSpecs = append(tokenSpecs, AuthTokenSpec{Name: AuthDynTokenName(slot), Role: role})
+	}
+
+	totalOps := AuthUnplannedWorkers * AuthUnplannedOpsPerWorker
+	unplanned := make([]AuthUnplannedOp, 0, totalOps)
+	priorWrites := make([][]int, AuthUnplannedWorkers)
+	nextMarker := authUnplannedMarkerBase
+	for w := range AuthUnplannedWorkers {
+		for seq := range AuthUnplannedOpsPerWorker {
+			opIdx := len(unplanned)
+			kind := pickAuthOpKind(rng, len(priorWrites[w]) > 0)
+			op := AuthUnplannedOp{
+				Worker:    w,
+				Seq:       seq,
+				Marker:    nextMarker,
+				Kind:      kind,
+				RoleSlot:  rng.IntN(len(dynRoles)),
+				TokenSlot: w,
+				ReplayOf:  -1,
+			}
+			nextMarker++
+			switch kind {
+			case AuthOpGrant, AuthOpRevoke:
+				pick := rng.IntN(10)
+				switch {
+				case pick < 2:
+					op.Priv = "CONSUME"
+					op.Target = AuthConsumer
+				case pick < 4:
+					op.Priv = "ANY TENANT"
+					op.Target = AuthTenantType
+				default:
+					op.Priv = authDynPrivs[rng.IntN(len(authDynPrivs))]
+					op.Target = authDynTables[rng.IntN(len(authDynTables))]
+				}
+			case AuthOpAlterToken, AuthOpDropCreateToken:
+				// Each worker owns its own token slot to prevent duplicate
+				// generation races against authobs while sharing roles/tables.
+				op.TokenSlot = w
+				op.RoleSlot = w
+			case AuthOpRead:
+				op.TokenSlot = rng.IntN(len(dynRoles))
+				op.RoleSlot = op.TokenSlot
+				op.ReadShape = AuthReadShape(1 + rng.IntN(6))
+				op.StaleToken = rng.IntN(5) == 0
+				if op.ReadShape == AuthReadMode3Fences || op.ReadShape == AuthReadMode3Outbox {
+					mode := rng.IntN(3)
+					op.UseReadAll = mode == 1
+					op.UseMonitor = mode == 2
+					if op.UseReadAll || op.UseMonitor {
+						op.StaleToken = false
+					}
+				}
+			case AuthOpWrite:
+				op.TokenSlot = rng.IntN(len(dynRoles))
+				op.RoleSlot = op.TokenSlot
+				op.RowID = int64(opIdx + 1)
+				op.Key = fmt.Sprintf("auth-dyn-k-%d-%d", runIndex, opIdx)
+				op.StaleToken = rng.IntN(5) == 0
+				priorWrites[w] = append(priorWrites[w], opIdx)
+			case AuthOpReplay:
+				srcIdx := priorWrites[w][rng.IntN(len(priorWrites[w]))]
+				op.ReplayOf = srcIdx
+				op.TokenSlot = rng.IntN(len(dynRoles))
+				op.RoleSlot = op.TokenSlot
+				op.StaleToken = rng.IntN(4) == 0
+			case AuthOpStreamOpenClose:
+				op.TokenSlot = rng.IntN(len(dynRoles))
+				op.RoleSlot = op.TokenSlot
+			}
+			unplanned = append(unplanned, op)
+		}
+	}
+
 	return AuthLoadPlan{
 		Seed:            seed,
 		RunIndex:        runIndex,
 		KillLife0:       runIndex%2 == 1,
 		DropTokenChange: rng.IntN(2) == 0,
-		CheckDiskFull:   rng.IntN(4) == 0,
+		CheckDiskFull:   true,
 		CheckFenceHeld:  true,
 		ExpiryTime:      expAt,
-		TokenSpecs: []AuthTokenSpec{
-			{Name: AuthTokLinkOK, Role: AuthRoleLinkOK},
-			{Name: AuthTokLinkNoTgt, Role: AuthRoleLinkNoTgt},
-			{Name: AuthTokConsume, Role: AuthRoleConsume},
-			{Name: AuthTokConsumeDirect, Role: AuthRoleConsumeDirect},
-			{Name: AuthTokTxRevoke, Role: AuthRoleTxRevoke},
-			{Name: AuthTokChange, Role: AuthRoleTokChange},
-			{Name: AuthTokExpiry, Role: AuthRoleExpiry, ExpiresAt: AuthTokenExpiry},
-			{Name: AuthTokReadAll, Role: AuthRoleReadAll},
-			{Name: AuthTokMonitor, Role: AuthRoleMonitor},
-			{Name: AuthTokRotate, Role: AuthRoleRotateBase},
-		},
+		TokenSpecs:      tokenSpecs,
+		InitGrants:      initGrants,
+		Unplanned:       unplanned,
+		KillAfterOps:    max(1, totalOps/2),
 	}
 }
 
@@ -141,10 +386,47 @@ func AuthDDLOp(marker int64, stmts ...string) TxOp {
 }
 
 // AuthSchemaSetupOps returns the admin DDL batches that create marker tables,
-// ENFORCED LINK tables, streams, consumers, outbox stream, and least-privilege
-// roles. Tokens are created separately once the caller derives their SHA-256
-// hashes in memory.
-func AuthSchemaSetupOps() []TxOp {
+// ENFORCED LINK tables, dynamic table, streams, consumers, outbox stream, and
+// least-privilege roles. Tokens are created separately once the caller derives
+// their SHA-256 hashes in memory.
+func AuthSchemaSetupOps(p AuthLoadPlan) []TxOp {
+	roleStmts := []string{
+		"CREATE ROLE " + AuthRoleLinkOK,
+		"CREATE ROLE " + AuthRoleLinkNoTgt,
+		"CREATE ROLE " + AuthRoleConsume,
+		"CREATE ROLE " + AuthRoleConsumeDirect,
+		"CREATE ROLE " + AuthRoleDiskFull,
+		"CREATE ROLE " + AuthRoleTxRevoke,
+		"CREATE ROLE " + AuthRoleTokChange,
+		"CREATE ROLE " + AuthRoleExpiry,
+		"CREATE ROLE " + AuthRoleRotateBase,
+		"GRANT SELECT ON TABLE public." + AuthOrdersTable + " TO " + AuthRoleLinkOK,
+		"GRANT SELECT ON TABLE public." + AuthCustomersTable + " TO " + AuthRoleLinkOK,
+		"GRANT SELECT ON TABLE public." + AuthOrdersTable + " TO " + AuthRoleLinkNoTgt,
+		"GRANT CONSUME ON CONSUMER public." + AuthTenConsumer + " TO " + AuthRoleConsume,
+		"GRANT ANY TENANT ON TENANT TYPE " + AuthTenantType + " TO " + AuthRoleConsume,
+		"GRANT CONSUME ON CONSUMER public." + AuthConsumer + " TO " + AuthRoleConsumeDirect,
+		"GRANT ANY TENANT ON TENANT TYPE " + AuthTenantType + " TO " + AuthRoleConsumeDirect,
+		"GRANT CONSUME ON CONSUMER public." + AuthConsumer + " TO " + AuthRoleDiskFull,
+		"GRANT ANY TENANT ON TENANT TYPE " + AuthTenantType + " TO " + AuthRoleDiskFull,
+		"GRANT SELECT, INSERT ON TABLE public." + AuthOrdersTable + " TO " + AuthRoleTxRevoke,
+		"GRANT INSERT ON TABLE public." + MarkerTable + " TO " + AuthRoleTxRevoke,
+		"GRANT CONSUME ON CONSUMER public." + AuthConsumer + " TO " + AuthRoleTokChange,
+		"GRANT ANY TENANT ON TENANT TYPE " + AuthTenantType + " TO " + AuthRoleTokChange,
+		"GRANT CONSUME ON CONSUMER public." + AuthConsumer + " TO " + AuthRoleExpiry,
+		"GRANT ANY TENANT ON TENANT TYPE " + AuthTenantType + " TO " + AuthRoleExpiry,
+		"GRANT SELECT, INSERT ON TABLE public." + AuthCustomersTable + " TO " + AuthRoleRotateBase,
+		"GRANT INSERT ON TABLE public." + MarkerTable + " TO " + AuthRoleRotateBase,
+	}
+	for _, r := range AuthDynRoles() {
+		roleStmts = append(roleStmts,
+			"CREATE ROLE "+r,
+			"GRANT INSERT ON TABLE public."+MarkerTable+" TO "+r,
+		)
+	}
+	for _, g := range p.InitGrants {
+		roleStmts = append(roleStmts, authGrantSQL(g.Role, g.Priv, g.Target))
+	}
 	return []TxOp{
 		AuthDDLOp(authSetupMarkerBase+1,
 			"CREATE TENANT TYPE "+AuthTenantType+" AS STRING",
@@ -153,35 +435,12 @@ func AuthSchemaSetupOps() []TxOp {
 			"CREATE TABLE "+AuthCustomersTable+" (id INT64, label STRING, PRIMARY KEY (id))",
 			"CREATE TABLE "+AuthOrdersTable+" (id INT64, cid INT64, note STRING, INDEX (cid), LINK customer (cid) TO "+AuthCustomersTable+" ENFORCED, PRIMARY KEY (id))",
 			"CREATE TABLE "+AuthTenOrdersTable+" (tn "+AuthTenantType+", id INT64, note STRING, PRIMARY KEY (tn, id)) TENANT KEY (tn)",
+			"CREATE TABLE "+AuthDynTable+" (id INT64, v INT64, PRIMARY KEY (id))",
 			ConsumerStreams[0].Create(),
 			ConsumerSpecs[0].Create(),
 			OutboxStreams[0].Create(),
 		),
-		AuthDDLOp(authSetupMarkerBase+2,
-			"CREATE ROLE "+AuthRoleLinkOK,
-			"CREATE ROLE "+AuthRoleLinkNoTgt,
-			"CREATE ROLE "+AuthRoleConsume,
-			"CREATE ROLE "+AuthRoleConsumeDirect,
-			"CREATE ROLE "+AuthRoleTxRevoke,
-			"CREATE ROLE "+AuthRoleTokChange,
-			"CREATE ROLE "+AuthRoleExpiry,
-			"CREATE ROLE "+AuthRoleRotateBase,
-			"GRANT SELECT ON TABLE public."+AuthOrdersTable+" TO "+AuthRoleLinkOK,
-			"GRANT SELECT ON TABLE public."+AuthCustomersTable+" TO "+AuthRoleLinkOK,
-			"GRANT SELECT ON TABLE public."+AuthOrdersTable+" TO "+AuthRoleLinkNoTgt,
-			"GRANT CONSUME ON CONSUMER public."+AuthTenConsumer+" TO "+AuthRoleConsume,
-			"GRANT ANY TENANT ON TENANT TYPE "+AuthTenantType+" TO "+AuthRoleConsume,
-			"GRANT CONSUME ON CONSUMER public."+AuthConsumer+" TO "+AuthRoleConsumeDirect,
-			"GRANT ANY TENANT ON TENANT TYPE "+AuthTenantType+" TO "+AuthRoleConsumeDirect,
-			"GRANT SELECT, INSERT ON TABLE public."+AuthOrdersTable+" TO "+AuthRoleTxRevoke,
-			"GRANT INSERT ON TABLE public."+MarkerTable+" TO "+AuthRoleTxRevoke,
-			"GRANT CONSUME ON CONSUMER public."+AuthConsumer+" TO "+AuthRoleTokChange,
-			"GRANT ANY TENANT ON TENANT TYPE "+AuthTenantType+" TO "+AuthRoleTokChange,
-			"GRANT CONSUME ON CONSUMER public."+AuthConsumer+" TO "+AuthRoleExpiry,
-			"GRANT ANY TENANT ON TENANT TYPE "+AuthTenantType+" TO "+AuthRoleExpiry,
-			"GRANT SELECT, INSERT ON TABLE public."+AuthCustomersTable+" TO "+AuthRoleRotateBase,
-			"GRANT INSERT ON TABLE public."+MarkerTable+" TO "+AuthRoleRotateBase,
-		),
+		AuthDDLOp(authSetupMarkerBase+2, roleStmts...),
 	}
 }
 
@@ -191,8 +450,8 @@ func AuthCreateTokensOp(p AuthLoadPlan, shaByName map[string]string) TxOp {
 	stmts := make([]string, 0, len(p.TokenSpecs))
 	for _, spec := range p.TokenSpecs {
 		hexSum := shaByName[spec.Name]
-		if spec.ExpiresAt != "" {
-			stmts = append(stmts, fmt.Sprintf("CREATE TOKEN %s WITH (role = '%s', sha256 = '%s', expires_at = '%s')", spec.Name, spec.Role, hexSum, spec.ExpiresAt))
+		if expAt, ok := spec.ExpiresAt.Get(); ok {
+			stmts = append(stmts, fmt.Sprintf("CREATE TOKEN %s WITH (role = '%s', sha256 = '%s', expires_at = '%s')", spec.Name, spec.Role, hexSum, expAt.UTC().Format(time.RFC3339)))
 			continue
 		}
 		stmts = append(stmts, fmt.Sprintf("CREATE TOKEN %s WITH (role = '%s', sha256 = '%s')", spec.Name, spec.Role, hexSum))
@@ -269,9 +528,16 @@ func AuthRevokeInsertOp() TxOp {
 	return AuthDDLOp(authWorker2Base+2, "REVOKE INSERT ON TABLE public."+AuthOrdersTable+" FROM "+AuthRoleTxRevoke)
 }
 
-// AuthDiskFullRevokeOp attempts a non-exempt GRANT while DISK_FULL is active.
-func AuthDiskFullRevokeOp() TxOp {
-	return AuthDDLOp(authWorker2Base+3, "GRANT SELECT ON TABLE public."+AuthCustomersTable+" TO "+AuthRoleLinkNoTgt)
+// AuthDiskFullRevokeOp attempts a non-exempt REVOKE while DISK_FULL is active
+// (or again after space is restored) using the provided unique marker.
+func AuthDiskFullRevokeOp(marker int64) TxOp {
+	return AuthDDLOp(marker, "REVOKE CONSUME ON CONSUMER public."+AuthConsumer+" FROM "+AuthRoleDiskFull)
+}
+
+// AuthDiskFullRevokeMarkers returns the distinct markers for the DISK_FULL
+// REVOKE attempt and the post-restore REVOKE.
+func AuthDiskFullRevokeMarkers() (duringFull, afterRestore int64) {
+	return authWorker2Base + 3, authWorker2Base + 7
 }
 
 // AuthRotateSeedOp returns the keyed ExecuteTx committed by t_tok_rot before
@@ -324,5 +590,57 @@ func AuthDropOutboxSQL() string {
 	return "DROP OUTBOX TO TENANT " + AuthTenantType + " '" + AuthDstTenant + "'"
 }
 
-// AuthMidTxMarker returns the marker ID used by AuthMidTxInsertSteps.
-func AuthMidTxMarker() int64 { return authWorker2Base + 6 }
+// AuthUnplannedDDLOp builds the admin DDL op for an unplanned grant or revoke.
+func AuthUnplannedDDLOp(op AuthUnplannedOp) TxOp {
+	role := AuthDynRoles()[op.RoleSlot]
+	if op.Kind == AuthOpGrant {
+		return AuthDDLOp(op.Marker, authGrantSQL(role, op.Priv, op.Target))
+	}
+	return AuthDDLOp(op.Marker, authRevokeSQL(role, op.Priv, op.Target))
+}
+
+// AuthUnplannedReadOp builds the Query op for an AuthOpRead.
+func AuthUnplannedReadOp(op AuthUnplannedOp) TxOp {
+	switch op.ReadShape {
+	case AuthReadCustomers:
+		return QueryStepOp("", history.Step{SQL: "SELECT id FROM " + AuthCustomersTable + " ORDER BY id"})
+	case AuthReadOrders:
+		return QueryStepOp("", history.Step{SQL: "SELECT id FROM " + AuthOrdersTable + " ORDER BY id"})
+	case AuthReadDynTable:
+		return QueryStepOp("", history.Step{SQL: "SELECT id FROM " + AuthDynTable + " ORDER BY id"})
+	case AuthReadLinkPKShortcut:
+		return AuthLinkPKShortcutQuery()
+	case AuthReadMode3Fences:
+		return AuthMode3FenceQuery()
+	case AuthReadMode3Outbox:
+		return AuthMode3OutboxQuery()
+	default:
+		panic(fmt.Sprintf("unknown AuthReadShape %d", op.ReadShape))
+	}
+}
+
+// AuthUnplannedWriteOp builds the keyed ExecuteTx op for an AuthOpWrite (and
+// is reused verbatim for AuthOpReplay).
+func AuthUnplannedWriteOp(op AuthUnplannedOp) TxOp {
+	tx := ExecuteTxOp("",
+		history.Step{SQL: fmt.Sprintf("INSERT INTO %s (id, v) VALUES (%d, %d)", AuthDynTable, op.RowID, op.RowID*10)},
+		MarkerStep(op.Marker),
+	)
+	ex, _ := tx.ExecuteTx()
+	ex.Idempotency = opt.Some(BatchIdempotency{Key: op.Key, TTLSeconds: LongTTLSeconds})
+	tx.Body = ex
+	return tx
+}
+
+// AuthUnplannedOpsForWorker returns the slice of ops assigned to worker w in
+// ascending Seq order.
+func AuthUnplannedOpsForWorker(p AuthLoadPlan, w int) []AuthUnplannedOp {
+	var out []AuthUnplannedOp
+	for _, op := range p.Unplanned {
+		if op.Worker == w {
+			out = append(out, op)
+		}
+	}
+	slices.SortFunc(out, func(a, b AuthUnplannedOp) int { return a.Seq - b.Seq })
+	return out
+}

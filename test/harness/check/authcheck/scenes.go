@@ -13,6 +13,12 @@ const (
 	SceneDropOutboxAudited          = testport.AuthDropOutboxAudited
 )
 
+// Oracle scene names recorded by authcheck on verified successful reads.
+const (
+	SceneLinkPKShortcutReadOK = "auth_link_pk_shortcut_read_ok"
+	SceneMode3SysviewReadOK   = "auth_mode3_sysview_read_ok"
+)
+
 // SceneNames lists the six auth testport scenes verified across short and
 // completion harness runs.
 var SceneNames = []string{

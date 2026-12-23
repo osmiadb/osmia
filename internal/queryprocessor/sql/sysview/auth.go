@@ -236,3 +236,38 @@ func readTokenIssuers(c *Context, yield func(row systemviews.TokenIssuersRow[typ
 	}
 	return nil
 }
+
+func readTokenIssuerStats(c *Context, yield func(row systemviews.TokenIssuerStatsRow[types.Value]) error) error {
+	if c.Server.TokenIssuerStats == nil {
+		return nil
+	}
+	stats := slices.Clone(c.Server.TokenIssuerStats())
+	slices.SortFunc(stats, func(a, b TokenIssuerStat) int {
+		if c := cmp.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.NodeID, b.NodeID)
+	})
+	for _, st := range stats {
+		if err := c.Acct.Pass(len(st.Name) + len(st.NodeID)); err != nil {
+			return err
+		}
+		fetchedAt := types.Null()
+		if at, ok := st.JwksFetchedAt.Get(); ok {
+			ts, ok := timeval.TimestampFromMicros(int64(ids.EpochMicrosOf(at)))
+			if !ok {
+				return fmt.Errorf("token issuer jwks_fetched_at %d microseconds is outside TIMESTAMP range", ids.EpochMicrosOf(at))
+			}
+			fetchedAt = types.TimestampValue(ts)
+		}
+		if err := yield(systemviews.TokenIssuerStatsRow[types.Value]{
+			Name:             types.StringValue(st.Name),
+			NodeId:           types.StringValue(st.NodeID),
+			JwksFetchFailing: types.BoolValue(st.JwksFetchFailing),
+			JwksFetchedAt:    fetchedAt,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}

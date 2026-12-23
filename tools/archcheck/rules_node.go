@@ -11,6 +11,7 @@ var nodeComponents = map[string]Component{
 			"node/internal/colbuild",
 			"node/internal/consumerupkeep",
 			"node/internal/diskmon",
+			"node/internal/jwks",
 			"node/internal/nodemetrics",
 			"node/internal/refkv",
 			"node/internal/shardcommit",
@@ -140,6 +141,13 @@ var nodeComponents = map[string]Component{
 			"storage/kv",
 			"storage/statemachine",
 			"storage/stream",
+		},
+	},
+	"node/internal/jwks": {
+		MayUse: []string{
+			"queryprocessor/auth",
+			"queryprocessor/auth/jose",
+			"queryprocessor/authz",
 		},
 	},
 	"node/internal/streamupkeep": {

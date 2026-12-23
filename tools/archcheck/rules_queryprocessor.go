@@ -360,6 +360,7 @@ var queryprocessorComponents = map[string]Component{
 	},
 	"queryprocessor/auth": {
 		MayUse: []string{
+			"queryprocessor/auth/jose",
 			"queryprocessor/authz",
 			"queryprocessor/types/tenant",
 		},

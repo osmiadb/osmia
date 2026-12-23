@@ -867,7 +867,7 @@ var authMatrixViews = systemviews.NewTable(systemviews.Cases[authMatrixViewSpec]
 	StatementStats:   authMatrixViewSpec{built: false, category: "2", mode2: true},
 	Tokens:           authMatrixViewSpec{built: true, category: "1B", mode2: true},
 	TokenIssuers:     authMatrixViewSpec{built: true, category: "1B", mode2: true},
-	TokenIssuerStats: authMatrixViewSpec{built: false, category: "2", mode2: true},
+	TokenIssuerStats: authMatrixViewSpec{built: true, category: "2", mode2: true},
 	Roles:            authMatrixViewSpec{built: true, category: "1B", mode2: true},
 	Grants:           authMatrixViewSpec{built: true, category: "1B", mode2: true},
 })
@@ -1496,8 +1496,8 @@ func TestAuthPrivilegeMatrixSystemViewsTN3(t *testing.T) {
 			}
 		})
 	}
-	if builtCount != 28 {
-		t.Errorf("authMatrixViews reports %d built views, want 28", builtCount)
+	if builtCount != 29 {
+		t.Errorf("authMatrixViews reports %d built views, want 29", builtCount)
 	}
 }
 

@@ -7,18 +7,22 @@
 //   - CheckWithOpDenials is the primary entry point used by the harness root
 //     (Check and CheckWithGrants delegate through CheckWithDenials to
 //     CheckWithOpDenials).
-//   - For unary JWT operations, live credential validity is evaluated against
-//     the live issuer record's identity (IssuerID), Audience, Subject pin,
-//     TenantBinding, and non-empty expanded role_claim intersection.
-//     IssuerGeneration is not checked on unary JWT requests; it is reserved
-//     for Consume stream eviction checks.
+//   - For unary JWT operations and new Consume Subscribe RPCs, live
+//     credential validity is evaluated against the live issuer record's
+//     identity (IssuerID), Audience, Subject pin, TenantBinding combined with
+//     the recorded JWT tenant claim, and non-empty expanded intersection with
+//     the recorded JWT claimed roles. IssuerGeneration is never checked on
+//     unary JWT requests or new Consume Subscribe RPCs; it is reserved strictly
+//     for eviction checks on already-open Consume streams after Subscribe
+//     succeeds.
 //   - For UNAUTHENTICATED failures, CheckWithOpDenials verifies the observed
 //     credential in the operation window was not live, expired, rotated
 //     (static TokenGen mismatch or JWT IssuerID/Audience mismatch), or
-//     rejected for an unverified or potentially rotated-out JWT kid
-//     (IssuerKeysFetchedOtherKid or IssuerKeysKidCached); otherwise it reports
-//     JWKS-CACHE-1 when a still-published kid (IssuerKeysKidPublished) fails,
-//     or AU-1.
+//     rejected for a JWT whose kid is not proven still published
+//     (IssuerKeysFetchedOtherKid, IssuerKeysKidCached, or IssuerKeysNotFetched
+//     when the request carries a kid, recorded as DenialBasisKeyUnknown);
+//     otherwise it reports JWKS-CACHE-1 when a still-published kid
+//     (IssuerKeysKidPublished) fails, or AU-1.
 //   - For ISSUER_KEYS_UNAVAILABLE failures, CheckWithOpDenials reports
 //     JWKS-CACHE-1 when obs.IssuerKeyCache proves the issuer's JWKS was already
 //     fetched in the same (Life, issuer ObjectID, contiguous jwks_url epoch)

@@ -70,7 +70,7 @@ func jwtGrantPut(t *testing.T, role string, priv authz.Privilege, target catalog
 	return logentry.TablePut{Key: k, Value: v}
 }
 
-func buildTestAuthObs(t *testing.T, layout sqlmodel.TenantLayout, ops []history.Op, stmts [][]syntax.Statement, committed map[int][]logentry.LSN, commitOp map[logentry.LSN]int, lsns []logentry.LSN, lt map[logentry.LSN]time.Time, commits []history.Commit) (*checkcore.HistoryIndex, *checkcore.IdempotencyIndex, authcheck.OpGrantFunc, []authObsSnapshot) {
+func buildTestAuthObs(t *testing.T, layout sqlmodel.TenantLayout, ops []history.Op, stmts [][]syntax.Statement, committed map[int][]logentry.LSN, commitOp map[logentry.LSN]int, lsns []logentry.LSN, lt map[logentry.LSN]time.Time, commits []history.Commit) (*checkcore.HistoryIndex, *checkcore.IdempotencyIndex, authcheck.OpGrantFunc, authObsState) {
 	t.Helper()
 	hi := &checkcore.HistoryIndex{
 		TenantLayout: layout,
@@ -85,12 +85,12 @@ func buildTestAuthObs(t *testing.T, layout sqlmodel.TenantLayout, ops []history.
 	for i := range idem.Group {
 		idem.Group[i] = -1
 	}
-	obs, opAllows, snaps, err := buildAuthObsState(hi, idem, commits)
+	obs, opAllows, state, err := buildAuthObsState(hi, idem, commits)
 	if err != nil {
 		t.Fatalf("buildAuthObsState: %v", err)
 	}
 	hi.AuthObs = obs
-	return hi, idem, opAllows, snaps
+	return hi, idem, opAllows, state
 }
 
 func hasInvariant(vs []history.Violation, inv, substr string) bool {
@@ -156,7 +156,7 @@ func TestBuildAuthObsJWTTracksIssuerLifecycleCacheAndCrashPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	sel := mustParseStmt(t, "SELECT 1")
-	hi, idem, opAllows, snaps := buildTestAuthObs(t, layout, ops,
+	hi, idem, opAllows, state := buildTestAuthObs(t, layout, ops,
 		[][]syntax.Statement{nil, {sel}, {sel}, {sel}},
 		map[int][]logentry.LSN{0: {1}, 3: {2}},
 		map[logentry.LSN]int{1: 0, 2: 3},
@@ -164,8 +164,8 @@ func TestBuildAuthObsJWTTracksIssuerLifecycleCacheAndCrashPrefix(t *testing.T) {
 		map[logentry.LSN]time.Time{1: t0, 2: t0.Add(10 * time.Second)},
 		commits,
 	)
-	if len(snaps) != 2 || len(snaps[0].issuers) != 1 || snaps[0].issuers[0].ID != ids.ObjectID(30) {
-		t.Fatalf("unexpected issuer snapshots: %+v", snaps)
+	if len(state.snaps) != 2 || len(state.snaps[0].issuers) != 1 || state.snaps[0].issuers[0].ID != ids.ObjectID(30) {
+		t.Fatalf("unexpected issuer snapshots: %+v", state.snaps)
 	}
 	var f checkcore.Findings
 	authcheck.CheckWithOpDenials(hi, nil, &f, opAllows)
@@ -185,7 +185,7 @@ func TestBuildAuthObsJWTTracksIssuerLifecycleCacheAndCrashPrefix(t *testing.T) {
 		Subscribed:    &history.SubscribeRecord{SubscribedTarget: "public.c", Invoked: 0},
 	}}
 	var cf checkcore.Findings
-	checkConsumeAuth(hi, idem, consumes, snaps, &cf)
+	checkConsumeAuth(hi, idem, consumes, state, &cf)
 	if !hasInvariant(cf.Violations(), "TN-3", "outside bound tenant") {
 		t.Fatalf("checkConsumeAuth = %+v, want TN-3 violation", cf.Violations())
 	}
@@ -256,13 +256,13 @@ func TestJWKSCache1EpochRestartWindowAndKidRotation(t *testing.T) {
 		}
 		ops := []history.Op{
 			{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 1 (A)
-			// op 1 (OK) spans LSN 1 (A) -> LSN 2 (B): must NOT credit B.
-			{ID: 1, Invoked: 2, Ended: 5, Request: makeReq(0, "k1"), Outcome: history.OK},
-			{ID: 2, Invoked: 3, Ended: 4, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 2 (B)
-			// op 3 fails on B after op 1 ended.
-			{ID: 3, Invoked: 6, Ended: 7, Request: makeReq(0, "k1"), Outcome: history.Fail, Code: "unavailable", Reason: "ISSUER_KEYS_UNAVAILABLE"},
-			// op 4 spans A -> B directly.
-			{ID: 4, Invoked: 2, Ended: 8, Request: makeReq(0, "k1"), Outcome: history.Fail, Code: "unavailable", Reason: "ISSUER_KEYS_UNAVAILABLE"},
+			// op 1 (OK) spans LSN 1 (A) -> LSN 2 (B) and ends at 4: must NOT credit A or B.
+			{ID: 1, Invoked: 2, Ended: 4, Request: makeReq(0, "k1"), Outcome: history.OK},
+			{ID: 2, Invoked: 3, Ended: 8, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 2 (B)
+			// op 3 fails while spanning A -> B and starts strictly after op 1 ended (5 > 4).
+			{ID: 3, Invoked: 5, Ended: 7, Request: makeReq(0, "k1"), Outcome: history.Fail, Code: "unavailable", Reason: "ISSUER_KEYS_UNAVAILABLE"},
+			// op 4 fails on B after op 2 ended.
+			{ID: 4, Invoked: 9, Ended: 10, Request: makeReq(0, "k1"), Outcome: history.Fail, Code: "unavailable", Reason: "ISSUER_KEYS_UNAVAILABLE"},
 		}
 		hi, _, opAllows, _ := buildTestAuthObs(t, layout, ops, [][]syntax.Statement{nil, {sel}, nil, {sel}, {sel}},
 			map[int][]logentry.LSN{0: {1}, 2: {2}},
@@ -275,6 +275,48 @@ func TestJWKSCache1EpochRestartWindowAndKidRotation(t *testing.T) {
 		authcheck.CheckWithOpDenials(hi, nil, &f, opAllows)
 		if hasInvariant(f.Violations(), "JWKS-CACHE-1", "") {
 			t.Fatalf("in-window URL A->B falsely reported JWKS-CACHE-1: %+v", f.Violations())
+		}
+	})
+
+	t.Run("invoked_before_first_fetch_ended_not_cached", func(t *testing.T) {
+		commits := []history.Commit{encodeCommit(t, 1, t0, baseMuts...)}
+		ops := []history.Op{
+			{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK},
+			{ID: 1, Invoked: 2, Ended: 5, Request: makeReq(0, "k1"), Outcome: history.OK},
+			{ID: 2, Invoked: 3, Ended: 6, Request: makeReq(0, "k1"), Outcome: history.Fail, Code: "unavailable", Reason: "ISSUER_KEYS_UNAVAILABLE"},
+			{ID: 3, Invoked: 5, Ended: 6, Request: makeReq(0, "k1"), Outcome: history.Fail, Code: "unavailable", Reason: "ISSUER_KEYS_UNAVAILABLE"},
+		}
+		hi, _, opAllows, _ := buildTestAuthObs(t, layout, ops, [][]syntax.Statement{nil, {sel}, {sel}, {sel}},
+			map[int][]logentry.LSN{0: {1}}, map[logentry.LSN]int{1: 0}, []logentry.LSN{1}, map[logentry.LSN]time.Time{1: t0}, commits,
+		)
+		var f checkcore.Findings
+		authcheck.CheckWithOpDenials(hi, nil, &f, opAllows)
+		if hasInvariant(f.Violations(), "JWKS-CACHE-1", "") {
+			t.Fatalf("op invoked at or before first fetch ended falsely reported JWKS-CACHE-1: %+v", f.Violations())
+		}
+	})
+
+	t.Run("url_A_to_url_B_missing_kid_unauthenticated_no_AU1", func(t *testing.T) {
+		commits := []history.Commit{
+			encodeCommit(t, 1, t0, baseMuts...),
+			encodeCommit(t, 2, t0.Add(time.Second), logentry.TablePut{Key: catalog.IssuerKey(30), Value: []byte(authIssuerVal(t, "portal", "https://idp.example", urlB, "osmia", "", []string{"r_jwt"}, "roles", "public.h_tenant", "tid", 2))}),
+		}
+		ops := []history.Op{
+			{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 1 (A)
+			{ID: 1, Invoked: 2, Ended: 3, Request: makeReq(0, "k1"), Outcome: history.OK},                                   // k1 OK on A
+			{ID: 2, Invoked: 4, Ended: 5, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 2 (B)
+			{ID: 3, Invoked: 6, Ended: 7, Request: makeReq(0, "k1"), Outcome: history.Fail, Code: "unauthenticated"},        // k1 missing on B
+		}
+		hi, _, opAllows, _ := buildTestAuthObs(t, layout, ops, [][]syntax.Statement{nil, {sel}, nil, {sel}},
+			map[int][]logentry.LSN{0: {1}, 2: {2}}, map[logentry.LSN]int{1: 0, 2: 2}, []logentry.LSN{1, 2}, map[logentry.LSN]time.Time{1: t0, 2: t0.Add(time.Second)}, commits,
+		)
+		var f checkcore.Findings
+		denials := authcheck.CheckWithOpDenials(hi, nil, &f, opAllows)
+		if len(f.Violations()) != 0 {
+			t.Fatalf("URL A->B missing kid UNAUTHENTICATED produced violations %+v, want none", f.Violations())
+		}
+		if denials[3].Basis != checkcore.DenialBasisKeyUnknown {
+			t.Fatalf("denials[3].Basis = %v, want DenialBasisKeyUnknown", denials[3].Basis)
 		}
 	})
 
@@ -411,30 +453,32 @@ func TestJWTAlterRolesWideningIncompatibleAlterEmptyRolesAndRecreatedIssuer(t *t
 
 	ops := []history.Op{
 		{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 1
-		{ID: 1, Invoked: 2, Ended: 3, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 2 (widened roles, gen 2)
-		// op 2: invalid UNAUTHENTICATED on still-valid JWT across gen 1 -> 2 (before any OK fetch) -> AU-1!
-		{ID: 2, Invoked: 4, Ended: 5, Request: req(30, "aud1", []string{"r1"}), Outcome: history.Fail, Code: "unauthenticated"},
-		// op 3: role_claim intersection drops 'admin' so CREATE ROLE fails TN-3 even without BoundTenant.
-		{ID: 3, Invoked: 6, Ended: 7, Request: unboundReq([]string{"r1", "admin"}), Outcome: history.OK},
-		// op 4: still-valid JWT (gen 1, aud1) succeeds on gen 2 -> 0 violations!
-		{ID: 4, Invoked: 8, Ended: 9, Request: req(30, "aud1", []string{"r1"}), Outcome: history.OK},
-		// op 5: empty role_claim intersection (Stage 15 role_unknown) erroneously admitted -> AU-1!
-		{ID: 5, Invoked: 10, Ended: 11, Request: req(30, "aud1", []string{"other"}), Outcome: history.OK},
-		// op 6: empty role_claim intersection legitimately denied UNAUTHENTICATED -> 0 violations (no JWKS-CACHE-1 or AU-1)!
-		{ID: 6, Invoked: 12, Ended: 13, Request: req(30, "aud1", []string{"other"}), Outcome: history.Fail, Code: "unauthenticated"},
-		{ID: 7, Invoked: 14, Ended: 15, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 3 (aud2)
-		// op 8: incompatible aud1 succeeds on aud2 -> AU-1!
-		{ID: 8, Invoked: 16, Ended: 17, Request: req(30, "aud1", []string{"r1"}), Outcome: history.OK},
-		// op 9: incompatible aud1 denied UNAUTHENTICATED -> 0 violations!
-		{ID: 9, Invoked: 18, Ended: 19, Request: req(30, "aud1", []string{"r1"}), Outcome: history.Fail, Code: "unauthenticated"},
-		{ID: 10, Invoked: 20, Ended: 21, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 4 (recreated ID 31, gen 1)
-		// op 11: recreated same-name issuer confusion (old ID 30, gen 1 on live ID 31, gen 1) -> AU-1!
-		{ID: 11, Invoked: 22, Ended: 23, Request: req(30, "aud2", []string{"r1"}), Outcome: history.OK},
+		// op 1 seeds k1 fetch on URL A epoch 1 before gen 1 -> 2.
+		{ID: 1, Invoked: 2, Ended: 3, Request: req(30, "aud1", []string{"r1"}), Outcome: history.OK},
+		{ID: 2, Invoked: 4, Ended: 5, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 2 (widened roles, gen 2)
+		// op 3: invalid UNAUTHENTICATED on still-valid JWT across gen 1 -> 2 with k1 published before and after -> JWKS-CACHE-1!
+		{ID: 3, Invoked: 6, Ended: 7, Request: req(30, "aud1", []string{"r1"}), Outcome: history.Fail, Code: "unauthenticated"},
+		// op 4: role_claim intersection drops 'admin' so CREATE ROLE fails TN-3 even without BoundTenant.
+		{ID: 4, Invoked: 8, Ended: 9, Request: unboundReq([]string{"r1", "admin"}), Outcome: history.OK},
+		// op 5: still-valid JWT (gen 1, aud1) succeeds on gen 2 -> 0 violations!
+		{ID: 5, Invoked: 10, Ended: 11, Request: req(30, "aud1", []string{"r1"}), Outcome: history.OK},
+		// op 6: empty role_claim intersection (Stage 15 role_unknown) erroneously admitted -> AU-1!
+		{ID: 6, Invoked: 12, Ended: 13, Request: req(30, "aud1", []string{"other"}), Outcome: history.OK},
+		// op 7: empty role_claim intersection legitimately denied UNAUTHENTICATED -> 0 violations (no JWKS-CACHE-1 or AU-1)!
+		{ID: 7, Invoked: 14, Ended: 15, Request: req(30, "aud1", []string{"other"}), Outcome: history.Fail, Code: "unauthenticated"},
+		{ID: 8, Invoked: 16, Ended: 17, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 3 (aud2)
+		// op 9: incompatible aud1 succeeds on aud2 -> AU-1!
+		{ID: 9, Invoked: 18, Ended: 19, Request: req(30, "aud1", []string{"r1"}), Outcome: history.OK},
+		// op 10: incompatible aud1 denied UNAUTHENTICATED -> 0 violations!
+		{ID: 10, Invoked: 20, Ended: 21, Request: req(30, "aud1", []string{"r1"}), Outcome: history.Fail, Code: "unauthenticated"},
+		{ID: 11, Invoked: 22, Ended: 23, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 4 (recreated ID 31, gen 1)
+		// op 12: recreated same-name issuer confusion (old ID 30, gen 1 on live ID 31, gen 1) -> AU-1!
+		{ID: 12, Invoked: 24, Ended: 25, Request: req(30, "aud2", []string{"r1"}), Outcome: history.OK},
 	}
 	hi, _, opAllows, _ := buildTestAuthObs(t, layout, ops,
-		[][]syntax.Statement{nil, nil, {sel}, {createRole}, {sel}, {sel}, {sel}, nil, {sel}, {sel}, nil, {sel}},
-		map[int][]logentry.LSN{0: {1}, 1: {2}, 7: {3}, 10: {4}},
-		map[logentry.LSN]int{1: 0, 2: 1, 3: 7, 4: 10},
+		[][]syntax.Statement{nil, {sel}, nil, {sel}, {createRole}, {sel}, {sel}, {sel}, nil, {sel}, {sel}, nil, {sel}},
+		map[int][]logentry.LSN{0: {1}, 2: {2}, 8: {3}, 11: {4}},
+		map[logentry.LSN]int{1: 0, 2: 2, 3: 8, 4: 11},
 		[]logentry.LSN{1, 2, 3, 4},
 		map[logentry.LSN]time.Time{1: t0, 2: t0.Add(time.Second), 3: t0.Add(2 * time.Second), 4: t0.Add(3 * time.Second)},
 		commits,
@@ -446,11 +490,11 @@ func TestJWTAlterRolesWideningIncompatibleAlterEmptyRolesAndRecreatedIssuer(t *t
 		inv string
 		sub string
 	}{
-		{"AU-1", "operation 2"},
-		{"TN-3", "operation 3"},
-		{"AU-1", "operation 5"},
-		{"AU-1", "operation 8"},
-		{"AU-1", "operation 11"},
+		{"JWKS-CACHE-1", "operation 3"},
+		{"TN-3", "operation 4"},
+		{"AU-1", "operation 6"},
+		{"AU-1", "operation 9"},
+		{"AU-1", "operation 12"},
 	} {
 		if !hasInvariant(vs, want.inv, want.sub) {
 			t.Errorf("missing %s containing %q in %+v", want.inv, want.sub, vs)
@@ -459,13 +503,13 @@ func TestJWTAlterRolesWideningIncompatibleAlterEmptyRolesAndRecreatedIssuer(t *t
 	if !hasInvariant(vs, "TN-3", "without required privilege") {
 		t.Errorf("missing TN-3 without required privilege (role_claim intersection) in %+v", vs)
 	}
-	for _, forbidden := range []string{"operation 4", "operation 6", "operation 9"} {
+	for _, forbidden := range []string{"operation 5", "operation 7", "operation 10"} {
 		if hasInvariant(vs, "AU-1", forbidden) || hasInvariant(vs, "JWKS-CACHE-1", forbidden) || hasInvariant(vs, "TN-3", forbidden) {
 			t.Errorf("unexpected violation for %s in %+v", forbidden, vs)
 		}
 	}
-	if denials[6].Basis != checkcore.DenialBasisTokenNotLive || denials[9].Basis != checkcore.DenialBasisTokenNotLive {
-		t.Errorf("denials[6]=%v denials[9]=%v, want DenialBasisTokenNotLive", denials[6].Basis, denials[9].Basis)
+	if denials[7].Basis != checkcore.DenialBasisTokenNotLive || denials[10].Basis != checkcore.DenialBasisTokenNotLive {
+		t.Errorf("denials[7]=%v denials[10]=%v, want DenialBasisTokenNotLive", denials[7].Basis, denials[10].Basis)
 	}
 }
 
@@ -548,7 +592,7 @@ func TestJWTExpiryPrivilegeLinkOpAllowsAndTokenIssuerDDLPrivs(t *testing.T) {
 	commits[1] = encodeCommit(t, 2, t0.Add(30*time.Second),
 		logentry.TablePut{Key: catalog.IssuerKey(30), Value: []byte(authIssuerVal(t, "portal", "https://idp.example", "http://127.0.0.1:8081/jwks.json", "aud1", "", []string{"r_link", "r_nop"}, "roles", "", "", 2))},
 	)
-	hi, _, opAllows, snaps := buildTestAuthObs(t, layout, ops,
+	hi, _, opAllows, state := buildTestAuthObs(t, layout, ops,
 		[][]syntax.Statement{nil, {mustParseStmt(t, "SELECT 1")}, {mustParseStmt(t, insSQL)}, {mustParseStmt(t, insSQL)}, {mustParseStmt(t, linkSQL)}, {mustParseStmt(t, linkSQL)}, {mustParseStmt(t, linkSQL)}, {mustParseStmt(t, "SELECT 1")}, nil},
 		map[int][]logentry.LSN{0: {1}, 8: {2}},
 		map[logentry.LSN]int{1: 0, 2: 8},
@@ -589,10 +633,10 @@ func TestJWTExpiryPrivilegeLinkOpAllowsAndTokenIssuerDDLPrivs(t *testing.T) {
 		"DROP TOKEN ISSUER x",
 	} {
 		st := mustParseStmt(t, sql)
-		if got := stmtPriv(snaps[0], []authz.RoleName{authz.RoleAdmin()}, true, st); got != checkcore.PrivilegeAllowed {
+		if got := stmtPriv(state.snaps[0], []authz.RoleName{authz.RoleAdmin()}, true, st); got != checkcore.PrivilegeAllowed {
 			t.Errorf("%s for admin = %v, want PrivilegeAllowed", sql, got)
 		}
-		if got := stmtPriv(snaps[0], nil, false, st); got != checkcore.PrivilegeDenied {
+		if got := stmtPriv(state.snaps[0], nil, false, st); got != checkcore.PrivilegeDenied {
 			t.Errorf("%s for non-admin = %v, want PrivilegeDenied", sql, got)
 		}
 	}
@@ -646,11 +690,34 @@ func TestCheckJWTConsumeAuthGlobalBoundExpiryGenAndSubscribeFailed(t *testing.T)
 		encodeCommit(t, 1, t0, muts...),
 		encodeCommit(t, 2, t0.Add(20*time.Second), logentry.TablePut{Key: catalog.IssuerKey(30), Value: []byte(authIssuerVal(t, "portal", "https://idp.example", "http://127.0.0.1:8081/jwks.json", "aud1", "", []string{"r_cons", "r_nocons"}, "roles", "public.h_tenant", "tid", 2))}),
 	}
+	sel := mustParseStmt(t, "SELECT 1")
+	k1Req := func() *history.Request {
+		return &history.Request{
+			EntryPoint: history.EntryGRPC,
+			Life:       0,
+			Tenant:     opt.Some("t0"),
+			RoleNames:  []string{"r_cons"},
+			JWTCredential: history.JWTCredential{
+				TokenIssuerID:    opt.Some[uint64](30),
+				IssuerGeneration: opt.Some[uint64](1),
+				TokenIssuerName:  opt.Some("portal"),
+				Audience:         opt.Some("aud1"),
+				Subject:          opt.Some("alice"),
+				BoundTenant:      opt.Some(history.TenantRef{Type: "public.h_tenant", ID: "t0"}),
+				TenantClaim:      opt.Some("t0"),
+				ExpiresAtMicros:  opt.Some(t0.Add(time.Hour).UnixMicro()),
+				KeyID:            opt.Some("k1"),
+			},
+			Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}},
+		}
+	}
 	ops := []history.Op{
 		{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 1 at t0
 		{ID: 1, Invoked: 4, Ended: 5, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 2 at t0+20s
+		{ID: 2, Invoked: 2, Ended: 3, Request: k1Req(), Outcome: history.OK},                                            // k1 first fetch before Consume (firstEnd=3)
+		{ID: 3, Invoked: 8, Ended: 9, Request: k1Req(), Outcome: history.OK},                                            // k1 later fetch after Consume (lastInv=8)
 	}
-	hi, idem, _, snaps := buildTestAuthObs(t, layout, ops, [][]syntax.Statement{nil, nil},
+	hi, idem, _, state := buildTestAuthObs(t, layout, ops, [][]syntax.Statement{nil, nil, {sel}, {sel}},
 		map[int][]logentry.LSN{0: {1}, 1: {2}},
 		map[logentry.LSN]int{1: 0, 2: 1},
 		[]logentry.LSN{1, 2},
@@ -668,6 +735,11 @@ func TestCheckJWTConsumeAuthGlobalBoundExpiryGenAndSubscribeFailed(t *testing.T)
 			BoundTenant:      opt.Some(history.TenantRef{Type: "public.h_tenant", ID: "t0"}),
 			ExpiresAtMicros:  opt.Some(exp.UnixMicro()),
 		}
+	}
+	credWithKid := func(exp time.Time, gen uint64, kid string) history.JWTCredential {
+		c := cred(exp, gen)
+		c.KeyID = opt.Some(kid)
+		return c
 	}
 
 	cases := []struct {
@@ -728,13 +800,12 @@ func TestCheckJWTConsumeAuthGlobalBoundExpiryGenAndSubscribeFailed(t *testing.T)
 			wantInv: "AU-1",
 		},
 		{
-			name: "bumped_issuer_generation_AU1",
+			name: "bumped_issuer_generation_allowed",
 			rec: history.ConsumeRecord{
 				Index: 5, At: 7, Kind: history.ConsumeSubscribed, Consumer: "public.c_ten", OneTenant: "t0",
 				RoleNames: []string{"r_cons"}, JWTCredential: cred(t0.Add(time.Hour), 1),
 				Subscribed: &history.SubscribeRecord{Invoked: 6},
 			},
-			wantInv: "AU-1",
 		},
 		{
 			name: "subscribe_failed_internal_AU1",
@@ -755,11 +826,45 @@ func TestCheckJWTConsumeAuthGlobalBoundExpiryGenAndSubscribeFailed(t *testing.T)
 			wantInv: "AU-1",
 		},
 		{
-			name: "subscribe_failed_valid_unauthenticated_gen_mismatch",
+			name: "subscribe_failed_invalid_unauthenticated_gen_mismatch_JWKS_CACHE_1",
 			rec: history.ConsumeRecord{
 				Index: 8, At: 7, Kind: history.ConsumeSubscribeFailed, Consumer: "public.c_ten", OneTenant: "t0",
-				RoleNames: []string{"r_cons"}, JWTCredential: cred(t0.Add(time.Hour), 1),
+				RoleNames: []string{"r_cons"}, JWTCredential: credWithKid(t0.Add(time.Hour), 1, "k1"),
 				SubscribeFailure: &history.SubscribeFailureRecord{Invoked: 6, Code: "unauthenticated"},
+			},
+			wantInv: "JWKS-CACHE-1",
+		},
+		{
+			name: "subscribe_failed_keys_unavailable_after_fetch_JWKS_CACHE_1",
+			rec: history.ConsumeRecord{
+				Index: 12, At: 7, Kind: history.ConsumeSubscribeFailed, Consumer: "public.c_ten", OneTenant: "t0",
+				RoleNames: []string{"r_cons"}, JWTCredential: credWithKid(t0.Add(time.Hour), 2, "k1"),
+				SubscribeFailure: &history.SubscribeFailureRecord{Invoked: 6, Code: "unavailable", Reason: "ISSUER_KEYS_UNAVAILABLE"},
+			},
+			wantInv: "JWKS-CACHE-1",
+		},
+		{
+			name: "subscribe_failed_unauthenticated_unknown_kid_allowed",
+			rec: history.ConsumeRecord{
+				Index: 13, At: 7, Kind: history.ConsumeSubscribeFailed, Consumer: "public.c_ten", OneTenant: "t0",
+				RoleNames: []string{"r_cons"}, JWTCredential: credWithKid(t0.Add(time.Hour), 2, "k_old"),
+				SubscribeFailure: &history.SubscribeFailureRecord{Invoked: 6, Code: "unauthenticated"},
+			},
+		},
+		{
+			name: "subscribe_failed_unauthenticated_expired_already_allowed",
+			rec: history.ConsumeRecord{
+				Index: 14, At: 7, Kind: history.ConsumeSubscribeFailed, Consumer: "public.c_ten", OneTenant: "t0",
+				RoleNames: []string{"r_cons"}, JWTCredential: credWithKid(t0.Add(-time.Second), 2, "k1"),
+				SubscribeFailure: &history.SubscribeFailureRecord{Invoked: 6, Code: "unauthenticated"},
+			},
+		},
+		{
+			name: "subscribe_failed_unauthenticated_expired_mid_window_allowed",
+			rec: history.ConsumeRecord{
+				Index: 15, At: 7, Kind: history.ConsumeSubscribeFailed, Consumer: "public.c_ten", OneTenant: "t0",
+				RoleNames: []string{"r_cons"}, JWTCredential: credWithKid(t0.Add(10*time.Second), 1, "k1"),
+				SubscribeFailure: &history.SubscribeFailureRecord{Invoked: 4, Code: "unauthenticated"},
 			},
 		},
 		{
@@ -783,16 +888,21 @@ func TestCheckJWTConsumeAuthGlobalBoundExpiryGenAndSubscribeFailed(t *testing.T)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			runHI := hi
-			runSnaps := snaps
+			runState := state
 			if tc.name == "expired_by_lowerTime_clamp_only_AU1" {
 				// Use only snaps[:1] (LSN 1 at t0 < exp=t0+10s) while lower=LSN 2 has LeaderTime=t0+20s >= exp.
-				runSnaps = snaps[:1]
+				runState.snaps = state.snaps[:1]
 				cp := *hi
 				cp.LeaderTime = map[logentry.LSN]time.Time{1: t0, 2: t0.Add(20 * time.Second)}
 				runHI = &cp
 			}
+			if tc.name == "subscribe_failed_unauthenticated_expired_mid_window_allowed" {
+				// Use only snaps[:1] (LSN 1 at t0 < exp=t0+10s) while upper=LSN 2 has upperTime=t0+20s >= exp.
+				runState.snaps = state.snaps[:1]
+				runState.issuerEpochs = state.issuerEpochs[:1]
+			}
 			var cf checkcore.Findings
-			checkConsumeAuth(runHI, idem, []history.ConsumeRecord{tc.rec}, runSnaps, &cf)
+			checkConsumeAuth(runHI, idem, []history.ConsumeRecord{tc.rec}, runState, &cf)
 			vs := cf.Violations()
 			if tc.wantInv == "" {
 				if len(vs) != 0 {
@@ -805,4 +915,313 @@ func TestCheckJWTConsumeAuthGlobalBoundExpiryGenAndSubscribeFailed(t *testing.T)
 			}
 		})
 	}
+}
+
+func TestJWTRoleWideningAndClearingTenantBinding(t *testing.T) {
+	t0 := time.Unix(2_500_000_000, 0).UTC()
+	layout := sqlmodel.AuthTenantLayout()
+	urlA := "http://127.0.0.1:8081/jwks.json"
+	pubSchema, _ := types.ParseName("schema", "public")
+	tblT, _ := types.ParseName("table", "t")
+	insSQL := "INSERT INTO public.t (id) VALUES (1)"
+	insStmt := mustParseStmt(t, insSQL)
+	selStmt := mustParseStmt(t, "SELECT 1")
+
+	t.Run("alter_widens_roles_uses_claimed_roles", func(t *testing.T) {
+		muts1 := append(baseJWTCatalogMuts(t, layout),
+			logentry.TablePut{Key: []byte(authRoleKey("r1")), Value: []byte(authRoleVal(t, "r1", false))},
+			logentry.TablePut{Key: []byte(authRoleKey("r2")), Value: []byte(authRoleVal(t, "r2", false))},
+			jwtGrantPut(t, "r2", authz.PrivInsert, catalog.TableGrantTarget(pubSchema, tblT)),
+			logentry.TablePut{Key: catalog.IssuerKey(30), Value: []byte(authIssuerVal(t, "portal", "https://idp.example", urlA, "aud1", "", []string{"r1"}, "roles", "", "", 1))},
+		)
+		commits := []history.Commit{
+			encodeCommit(t, 1, t0, muts1...),
+			encodeCommit(t, 2, t0.Add(time.Second),
+				logentry.TablePut{Key: catalog.IssuerKey(30), Value: []byte(authIssuerVal(t, "portal", "https://idp.example", urlA, "aud1", "", []string{"r1", "r2"}, "roles", "", "", 2))},
+			),
+		}
+		// Mint-time RoleNames holds only [r1], while raw ClaimedRoles holds [r1, r2].
+		req := &history.Request{
+			EntryPoint: history.EntryGRPC,
+			RoleNames:  []string{"r1"},
+			JWTCredential: history.JWTCredential{
+				TokenIssuerID:    opt.Some[uint64](30),
+				IssuerGeneration: opt.Some[uint64](1),
+				TokenIssuerName:  opt.Some("portal"),
+				Audience:         opt.Some("aud1"),
+				Subject:          opt.Some("alice"),
+				ClaimedRoles:     []string{"r1", "r2"},
+				ExpiresAtMicros:  opt.Some(t0.Add(time.Hour).UnixMicro()),
+				KeyID:            opt.Some("k1"),
+			},
+			Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: insSQL}}},
+		}
+		ops := []history.Op{
+			{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 1
+			{ID: 1, Invoked: 2, Ended: 3, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 2 (widened)
+			{ID: 2, Invoked: 4, Ended: 5, Request: req, Outcome: history.OK},
+		}
+		hi, _, opAllows, _ := buildTestAuthObs(t, layout, ops, [][]syntax.Statement{nil, nil, {insStmt}},
+			map[int][]logentry.LSN{0: {1}, 1: {2}}, map[logentry.LSN]int{1: 0, 2: 1},
+			[]logentry.LSN{1, 2}, map[logentry.LSN]time.Time{1: t0, 2: t0.Add(time.Second)}, commits,
+		)
+		var f checkcore.Findings
+		authcheck.CheckWithOpDenials(hi, nil, &f, opAllows)
+		if len(f.Violations()) != 0 {
+			t.Fatalf("widened role claimed in JWT produced violations %+v, want none", f.Violations())
+		}
+	})
+
+	t.Run("alter_clears_tenant_binding_allows_omitted_tenant_and_catches_pre_alter_mismatch", func(t *testing.T) {
+		muts1 := append(baseJWTCatalogMuts(t, layout),
+			logentry.TablePut{Key: []byte(authRoleKey("r1")), Value: []byte(authRoleVal(t, "r1", false))},
+			logentry.TablePut{Key: catalog.IssuerKey(30), Value: []byte(authIssuerVal(t, "portal", "https://idp.example", urlA, "aud1", "", []string{"r1"}, "roles", "public.h_tenant", "tid", 1))},
+		)
+		commits := []history.Commit{
+			encodeCommit(t, 1, t0, muts1...),
+			encodeCommit(t, 2, t0.Add(time.Second),
+				logentry.TablePut{Key: catalog.IssuerKey(30), Value: []byte(authIssuerVal(t, "portal", "https://idp.example", urlA, "aud1", "", []string{"r1"}, "roles", "", "", 2))},
+			),
+		}
+		makeReq := func(tn opt.Val[string]) *history.Request {
+			return &history.Request{
+				EntryPoint: history.EntryGRPC,
+				Tenant:     tn,
+				RoleNames:  []string{"r1"},
+				JWTCredential: history.JWTCredential{
+					TokenIssuerID:    opt.Some[uint64](30),
+					IssuerGeneration: opt.Some[uint64](1),
+					TokenIssuerName:  opt.Some("portal"),
+					Audience:         opt.Some("aud1"),
+					Subject:          opt.Some("alice"),
+					BoundTenant:      opt.Some(history.TenantRef{Type: "public.h_tenant", ID: "t0"}),
+					TenantClaim:      opt.Some("t0"),
+					ClaimedRoles:     []string{"r1"},
+					ExpiresAtMicros:  opt.Some(t0.Add(time.Hour).UnixMicro()),
+					KeyID:            opt.Some("k1"),
+				},
+				Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}},
+			}
+		}
+		ops := []history.Op{
+			{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 1 (bound)
+			// op 1: mismatched tenant BEFORE ALTER -> TN-3.
+			{ID: 1, Invoked: 2, Ended: 3, Request: makeReq(opt.Some("t1")), Outcome: history.OK},
+			{ID: 2, Invoked: 4, Ended: 5, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 2 (unbound)
+			// op 3: omitted tenant AFTER ALTER clears tenant binding -> 0 violations!
+			{ID: 3, Invoked: 6, Ended: 7, Request: makeReq(opt.None[string]()), Outcome: history.OK},
+		}
+		hi, _, opAllows, _ := buildTestAuthObs(t, layout, ops, [][]syntax.Statement{nil, {selStmt}, nil, {selStmt}},
+			map[int][]logentry.LSN{0: {1}, 2: {2}}, map[logentry.LSN]int{1: 0, 2: 2},
+			[]logentry.LSN{1, 2}, map[logentry.LSN]time.Time{1: t0, 2: t0.Add(time.Second)}, commits,
+		)
+		var f checkcore.Findings
+		authcheck.CheckWithOpDenials(hi, nil, &f, opAllows)
+		vs := f.Violations()
+		if !hasInvariant(vs, "TN-3", "operation 1") {
+			t.Fatalf("missing TN-3 on pre-ALTER mismatched tenant op 1 in %+v", vs)
+		}
+		if hasInvariant(vs, "TN-3", "operation 3") || hasInvariant(vs, "AU-1", "operation 3") {
+			t.Fatalf("unexpected violation on post-ALTER unbound op 3 in %+v", vs)
+		}
+	})
+}
+
+func TestJWTOracleRemainingMutants(t *testing.T) {
+	t0 := time.Unix(2_600_000_000, 0).UTC()
+	layout := sqlmodel.AuthTenantLayout()
+	urlA := "http://127.0.0.1:8081/jwks.json"
+	sel := mustParseStmt(t, "SELECT 1")
+
+	t.Run("subject_pin_enforced", func(t *testing.T) {
+		muts := append(baseJWTCatalogMuts(t, layout),
+			logentry.TablePut{Key: []byte(authRoleKey("r1")), Value: []byte(authRoleVal(t, "r1", false))},
+			logentry.TablePut{Key: catalog.IssuerKey(40), Value: []byte(authIssuerVal(t, "pinned", "https://idp.example", urlA, "aud1", "svc-a", []string{"r1"}, "roles", "", "", 1))},
+		)
+		reqSub := func(sub string, kid opt.Val[string]) *history.Request {
+			return &history.Request{
+				EntryPoint: history.EntryGRPC,
+				RoleNames:  []string{"r1"},
+				JWTCredential: history.JWTCredential{
+					TokenIssuerID:    opt.Some[uint64](40),
+					IssuerGeneration: opt.Some[uint64](1),
+					TokenIssuerName:  opt.Some("pinned"),
+					Audience:         opt.Some("aud1"),
+					Subject:          opt.Some(sub),
+					ExpiresAtMicros:  opt.Some(t0.Add(time.Hour).UnixMicro()),
+					KeyID:            kid,
+				},
+				Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}},
+			}
+		}
+		ops := []history.Op{
+			{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK},
+			{ID: 1, Invoked: 2, Ended: 3, Request: reqSub("svc-b", opt.Some("k1")), Outcome: history.OK},
+			{ID: 2, Invoked: 4, Ended: 5, Request: reqSub("svc-b", opt.None[string]()), Outcome: history.Fail, Code: "unauthenticated"},
+			{ID: 3, Invoked: 6, Ended: 7, Request: reqSub("svc-a", opt.Some("k1")), Outcome: history.OK},
+		}
+		hi, _, opAllows, _ := buildTestAuthObs(t, layout, ops, [][]syntax.Statement{nil, {sel}, {sel}, {sel}},
+			map[int][]logentry.LSN{0: {1}}, map[logentry.LSN]int{1: 0}, []logentry.LSN{1}, map[logentry.LSN]time.Time{1: t0},
+			[]history.Commit{encodeCommit(t, 1, t0, muts...)},
+		)
+		var f checkcore.Findings
+		denials := authcheck.CheckWithOpDenials(hi, nil, &f, opAllows)
+		vs := f.Violations()
+		if len(vs) != 1 || vs[0].Invariant != "AU-1" || !strings.Contains(vs[0].Message, "operation 1") {
+			t.Fatalf("violations = %+v, want single AU-1 on op 1", vs)
+		}
+		if denials[2].Basis != checkcore.DenialBasisTokenNotLive {
+			t.Fatalf("denials[2].Basis = %v, want DenialBasisTokenNotLive", denials[2].Basis)
+		}
+	})
+
+	t.Run("tenant_binding_enforced", func(t *testing.T) {
+		intTTID := catalog.ObjectID(layout.Base() + 2)
+		intTTDesc, _ := catalog.EncodeDescriptor(&catalog.NominalType{ID: intTTID, Base: types.Of(types.Int64), IsTenant: true})
+		intTTTarget, _ := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindType, ID: intTTID})
+		muts := append(baseJWTCatalogMuts(t, layout),
+			logentry.TablePut{Key: catalog.DescriptorKey(intTTID), Value: intTTDesc},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "h_acct"), Value: intTTTarget},
+			logentry.TablePut{Key: []byte(authRoleKey("r1")), Value: []byte(authRoleVal(t, "r1", false))},
+			logentry.TablePut{Key: catalog.IssuerKey(41), Value: []byte(authIssuerVal(t, "bound_str", "https://idp.example", urlA, "aud1", "", []string{"r1"}, "roles", "public.h_tenant", "tid", 1))},
+			logentry.TablePut{Key: catalog.IssuerKey(42), Value: []byte(authIssuerVal(t, "bound_int", "https://idp2.example", urlA, "aud1", "", []string{"r1"}, "roles", "public.h_acct", "tid", 1))},
+		)
+		makeReq := func(id uint64, name string, bt opt.Val[history.TenantRef], tc opt.Val[string]) *history.Request {
+			return &history.Request{
+				EntryPoint: history.EntryGRPC,
+				Tenant:     opt.Some("t0"),
+				RoleNames:  []string{"r1"},
+				JWTCredential: history.JWTCredential{
+					TokenIssuerID:    opt.Some(id),
+					IssuerGeneration: opt.Some[uint64](1),
+					TokenIssuerName:  opt.Some(name),
+					Audience:         opt.Some("aud1"),
+					Subject:          opt.Some("alice"),
+					BoundTenant:      bt,
+					TenantClaim:      tc,
+					ExpiresAtMicros:  opt.Some(t0.Add(time.Hour).UnixMicro()),
+					KeyID:            opt.Some("k1"),
+				},
+				Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}},
+			}
+		}
+		ops := []history.Op{
+			{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK},
+			// op 1: mismatched tenant type fallback without TenantClaim.
+			{ID: 1, Invoked: 2, Ended: 3, Request: makeReq(41, "bound_str", opt.Some(history.TenantRef{Type: "public.h_org", ID: "o0"}), opt.None[string]()), Outcome: history.OK},
+			// op 2: unparseable TenantClaim for INT64 tenant type.
+			{ID: 2, Invoked: 4, Ended: 5, Request: makeReq(42, "bound_int", opt.None[history.TenantRef](), opt.Some("not-an-int")), Outcome: history.OK},
+			// op 3: missing both TenantClaim and BoundTenant on bound issuer.
+			{ID: 3, Invoked: 6, Ended: 7, Request: makeReq(41, "bound_str", opt.None[history.TenantRef](), opt.None[string]()), Outcome: history.OK},
+		}
+		hi, _, opAllows, _ := buildTestAuthObs(t, layout, ops, [][]syntax.Statement{nil, {sel}, {sel}, {sel}},
+			map[int][]logentry.LSN{0: {1}}, map[logentry.LSN]int{1: 0}, []logentry.LSN{1}, map[logentry.LSN]time.Time{1: t0},
+			[]history.Commit{encodeCommit(t, 1, t0, muts...)},
+		)
+		var f checkcore.Findings
+		authcheck.CheckWithOpDenials(hi, nil, &f, opAllows)
+		vs := f.Violations()
+		for _, sub := range []string{"operation 1", "operation 2", "operation 3"} {
+			if !hasInvariant(vs, "AU-1", sub) {
+				t.Errorf("missing AU-1 for %s in %+v", sub, vs)
+			}
+		}
+	})
+
+	t.Run("unary_lowerTime_clamp_expiry", func(t *testing.T) {
+		muts := append(baseJWTCatalogMuts(t, layout),
+			logentry.TablePut{Key: []byte(authRoleKey("r1")), Value: []byte(authRoleVal(t, "r1", false))},
+			logentry.TablePut{Key: catalog.IssuerKey(30), Value: []byte(authIssuerVal(t, "portal", "https://idp.example", urlA, "aud1", "", []string{"r1"}, "roles", "", "", 1))},
+		)
+		ops := []history.Op{
+			{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 1 auth commit at t0
+			{ID: 1, Invoked: 2, Ended: 3, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 2 non-auth commit at t0+20s
+			{
+				ID: 2, Invoked: 4, Ended: 5, Outcome: history.OK,
+				Request: &history.Request{
+					EntryPoint: history.EntryGRPC,
+					RoleNames:  []string{"r1"},
+					JWTCredential: history.JWTCredential{
+						TokenIssuerID:    opt.Some[uint64](30),
+						IssuerGeneration: opt.Some[uint64](1),
+						TokenIssuerName:  opt.Some("portal"),
+						Audience:         opt.Some("aud1"),
+						Subject:          opt.Some("alice"),
+						ExpiresAtMicros:  opt.Some(t0.Add(10 * time.Second).UnixMicro()),
+						KeyID:            opt.Some("k1"),
+					},
+					Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}},
+				},
+			},
+		}
+		hi, _, opAllows, _ := buildTestAuthObs(t, layout, ops, [][]syntax.Statement{nil, nil, {sel}},
+			map[int][]logentry.LSN{0: {1}, 1: {2}}, map[logentry.LSN]int{1: 0, 2: 1},
+			[]logentry.LSN{1, 2}, map[logentry.LSN]time.Time{1: t0, 2: t0.Add(20 * time.Second)},
+			[]history.Commit{encodeCommit(t, 1, t0, muts...)},
+		)
+		var f checkcore.Findings
+		authcheck.CheckWithOpDenials(hi, nil, &f, opAllows)
+		if vs := f.Violations(); !hasInvariant(vs, "AU-1", "expired") {
+			t.Fatalf("violations = %+v, want AU-1 expired via lowerTime clamp", vs)
+		}
+	})
+
+	t.Run("observeJWTOp_unknown_committed", func(t *testing.T) {
+		muts := append(baseJWTCatalogMuts(t, layout),
+			logentry.TablePut{Key: []byte(authRoleKey("r1")), Value: []byte(authRoleVal(t, "r1", false))},
+			logentry.TablePut{Key: catalog.IssuerKey(30), Value: []byte(authIssuerVal(t, "portal", "https://idp.example", urlA, "aud1", "", []string{"r1"}, "roles", "", "", 1))},
+		)
+		commits := []history.Commit{
+			encodeCommit(t, 1, t0, muts...),
+			encodeCommit(t, 2, t0.Add(5*time.Second), logentry.TableDelete{Key: catalog.IssuerKey(30)}),
+		}
+		ops := []history.Op{
+			{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK},
+			{
+				ID: 1, Invoked: 2, Ended: -1, Outcome: history.Unknown,
+				Request: &history.Request{
+					EntryPoint: history.EntryGRPC,
+					RoleNames:  []string{"r1"},
+					JWTCredential: history.JWTCredential{
+						TokenIssuerID:    opt.Some[uint64](30),
+						IssuerGeneration: opt.Some[uint64](1),
+						TokenIssuerName:  opt.Some("portal"),
+						Audience:         opt.Some("aud1"),
+						Subject:          opt.Some("alice"),
+						ExpiresAtMicros:  opt.Some(t0.Add(time.Hour).UnixMicro()),
+						KeyID:            opt.Some("k1"),
+					},
+					Body: history.ExecuteTxRequest{},
+				},
+			},
+			{ID: 2, Invoked: 3, Ended: 4, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK},
+		}
+		hi, _, opAllows, _ := buildTestAuthObs(t, layout, ops, [][]syntax.Statement{nil, {sel}, nil},
+			map[int][]logentry.LSN{0: {1}, 1: {3}, 2: {2}}, map[logentry.LSN]int{1: 0, 2: 2, 3: 1},
+			[]logentry.LSN{1, 2, 3}, map[logentry.LSN]time.Time{1: t0, 2: t0.Add(5 * time.Second), 3: t0.Add(6 * time.Second)},
+			commits,
+		)
+		if !hi.AuthObs[1].TokenLive {
+			t.Fatalf("op 1 (Unknown + committed concurrent with DROP TOKEN ISSUER) TokenLive = false, want true: %+v", hi.AuthObs[1])
+		}
+		var f checkcore.Findings
+		authcheck.CheckWithOpDenials(hi, nil, &f, opAllows)
+		if len(f.Violations()) != 0 {
+			t.Fatalf("unexpected violations: %+v", f.Violations())
+		}
+	})
+
+	t.Run("bound_tenant_uuid_case_folding", func(t *testing.T) {
+		uuidBound := history.TenantRef{Type: "public.h_dev", ID: "019512ef-0000-7000-8000-00000000000a"}
+		if !checkcore.BoundTenantMatches(layout, uuidBound, opt.Some("h_dev/019512EF-0000-7000-8000-00000000000A")) {
+			t.Fatal("BoundTenantMatches rejected uppercase UUID matching lowercase bound")
+		}
+		if checkcore.BoundTenantMatches(layout, uuidBound, opt.Some("h_dev/019512EF-0000-7000-8000-00000000000B")) {
+			t.Fatal("BoundTenantMatches accepted differing UUID")
+		}
+		strBound := history.TenantRef{Type: "public.h_tenant", ID: "ws-a"}
+		if checkcore.BoundTenantMatches(layout, strBound, opt.Some("WS-A")) {
+			t.Fatal("BoundTenantMatches folded case on STRING tenant type")
+		}
+	})
 }

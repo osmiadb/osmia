@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -110,14 +111,14 @@ func combinePriv(a, b checkcore.PrivilegeOutcome) checkcore.PrivilegeOutcome {
 	return checkcore.PrivilegeAllowed
 }
 
-func privilegeOutcome(sn authObsSnapshot, roles []authz.RoleName, allStmts [][]syntax.Statement, i int, op history.Op, layout sqlmodel.TenantLayout) checkcore.PrivilegeOutcome {
+func privilegeOutcome(sn authObsSnapshot, roles []authz.RoleName, allStmts [][]syntax.Statement, i int, op history.Op, layout sqlmodel.TenantLayout, bound opt.Val[history.TenantRef]) checkcore.PrivilegeOutcome {
 	if i >= len(allStmts) || len(allStmts[i]) == 0 {
 		return checkcore.PrivilegeNotModelled
 	}
 	hasAdmin := slices.Contains(roles, authz.RoleAdmin())
 	out := checkcore.PrivilegeAllowed
 	if op.Request != nil {
-		if bt, isBound := op.Request.BoundTenant.Get(); isBound {
+		if bt, isBound := bound.Get(); isBound {
 			if !checkcore.BoundTenantMatches(layout, bt, op.Request.Tenant) {
 				return checkcore.PrivilegeDenied
 			}

@@ -7,10 +7,10 @@ const (
 	// ConsumeSubscribed is the kind of a record of a SubscribeResult
 	// handshake of a stream of Consume, recorded once per successful
 	// subscription.
+	ConsumeSubscribed = "subscribed"
 	// ConsumeSubscribeIntent records pre-send intent before opening a Consume
 	// stream so crash-truncated histories retain non-secret caller metadata.
 	ConsumeSubscribeIntent = "subscribe_intent"
-	ConsumeSubscribed      = "subscribed"
 	ConsumeSubscribeFailed = "subscribe_failed"
 	ConsumeDelivery        = "delivery"
 	ConsumeSettle          = "settle"

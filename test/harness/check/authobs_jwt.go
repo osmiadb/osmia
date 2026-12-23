@@ -76,36 +76,55 @@ func compareIssuerKidEpochKey(a, b issuerKidEpochKey) int {
 }
 
 // computeIssuerEpochs assigns a contiguous same-jwks_url epoch per issuer
-// ObjectID across snaps. The epoch increments whenever jwks_url changes or
-// the issuer reappears after being absent (invalidating A -> B -> A and
-// drop/recreate reuse).
-func computeIssuerEpochs(snaps []authObsSnapshot) []map[ids.ObjectID]uint64 {
-	out := make([]map[ids.ObjectID]uint64, len(snaps))
+// ObjectID across snaps, returning one id-sorted slice per snapshot. The epoch
+// increments whenever jwks_url changes or the issuer reappears after being
+// absent (invalidating A -> B -> A and drop/recreate reuse).
+func computeIssuerEpochs(snaps []authObsSnapshot) [][]issuerSnapEpoch {
+	out := make([][]issuerSnapEpoch, len(snaps))
 	nextEpoch := map[ids.ObjectID]uint64{}
 	var prev map[ids.ObjectID]authz.JWKSURL
+	var prevEpoch map[ids.ObjectID]uint64
 	for k, sn := range snaps {
 		cur := make(map[ids.ObjectID]authz.JWKSURL, len(sn.issuers))
-		epMap := make(map[ids.ObjectID]uint64, len(sn.issuers))
+		curEpoch := make(map[ids.ObjectID]uint64, len(sn.issuers))
+		epSlice := make([]issuerSnapEpoch, 0, len(sn.issuers))
 		for _, entry := range sn.issuers {
 			cur[entry.ID] = entry.JWKSURL
+			var ep uint64
 			if prevURL, ok := prev[entry.ID]; ok && prevURL == entry.JWKSURL {
-				epMap[entry.ID] = out[k-1][entry.ID]
-				continue
+				ep = prevEpoch[entry.ID]
+			} else {
+				nextEpoch[entry.ID]++
+				ep = nextEpoch[entry.ID]
 			}
-			nextEpoch[entry.ID]++
-			epMap[entry.ID] = nextEpoch[entry.ID]
+			curEpoch[entry.ID] = ep
+			epSlice = append(epSlice, issuerSnapEpoch{id: entry.ID, epoch: ep})
 		}
+		slices.SortFunc(epSlice, func(a, b issuerSnapEpoch) int {
+			return cmp.Compare(a.id, b.id)
+		})
 		prev = cur
-		out[k] = epMap
+		prevEpoch = curEpoch
+		out[k] = epSlice
 	}
 	return out
+}
+
+func lookupIssuerEpoch(ep []issuerSnapEpoch, id ids.ObjectID) (uint64, bool) {
+	idx, ok := slices.BinarySearchFunc(ep, id, func(e issuerSnapEpoch, target ids.ObjectID) int {
+		return cmp.Compare(e.id, target)
+	})
+	if !ok {
+		return 0, false
+	}
+	return ep[idx].epoch, true
 }
 
 // unambiguousIssuerEpoch returns the single (ObjectID, urlEpoch) matching req
 // across every snapshot in [startIdx, endIdx], or false when startIdx < 0, the
 // issuer is absent in any snapshot, or its ObjectID or jwks_url epoch changes
 // inside the window.
-func unambiguousIssuerEpoch(snaps []authObsSnapshot, epochs []map[ids.ObjectID]uint64, startIdx, endIdx int, req *history.Request) (issuerSnapEpoch, bool) {
+func unambiguousIssuerEpoch(snaps []authObsSnapshot, epochs [][]issuerSnapEpoch, startIdx, endIdx int, req *history.Request) (issuerSnapEpoch, bool) {
 	if startIdx < 0 || endIdx < startIdx || endIdx >= len(snaps) {
 		return issuerSnapEpoch{}, false
 	}
@@ -115,7 +134,11 @@ func unambiguousIssuerEpoch(snaps []authObsSnapshot, epochs []map[ids.ObjectID]u
 		if !ok {
 			return issuerSnapEpoch{}, false
 		}
-		cur := issuerSnapEpoch{id: entry.ID, epoch: epochs[k][entry.ID]}
+		ep, hasEp := lookupIssuerEpoch(epochs[k], entry.ID)
+		if !hasEp {
+			return issuerSnapEpoch{}, false
+		}
+		cur := issuerSnapEpoch{id: entry.ID, epoch: ep}
 		if k == startIdx {
 			chosen = cur
 			continue
@@ -131,7 +154,7 @@ func collectIssuerKeyCache(
 	hi *checkcore.HistoryIndex,
 	idem *checkcore.IdempotencyIndex,
 	snaps []authObsSnapshot,
-	epochs []map[ids.ObjectID]uint64,
+	epochs [][]issuerSnapEpoch,
 	done []int,
 ) issuerKeyCacheIndex {
 	firstFetched := map[issuerEpochKey]int{}
@@ -175,33 +198,43 @@ func collectIssuerKeyCache(
 
 func (idx issuerKeyCacheIndex) stateFor(
 	snaps []authObsSnapshot,
-	epochs []map[ids.ObjectID]uint64,
+	epochs [][]issuerSnapEpoch,
 	startIdx, endIdx int,
 	op history.Op,
 ) checkcore.IssuerKeyCacheState {
-	se, ok := unambiguousIssuerEpoch(snaps, epochs, startIdx, endIdx, op.Request)
+	return idx.stateForAt(snaps, epochs, startIdx, endIdx, op.Request.Life, op.Invoked, op.Ended, op.Request)
+}
+
+func (idx issuerKeyCacheIndex) stateForAt(
+	snaps []authObsSnapshot,
+	epochs [][]issuerSnapEpoch,
+	startIdx, endIdx int,
+	life, invoked, ended int,
+	req *history.Request,
+) checkcore.IssuerKeyCacheState {
+	se, ok := unambiguousIssuerEpoch(snaps, epochs, startIdx, endIdx, req)
 	if !ok {
 		return checkcore.IssuerKeysNotFetched()
 	}
-	ek := issuerEpochKey{life: op.Request.Life, id: se.id, epoch: se.epoch}
+	ek := issuerEpochKey{life: life, id: se.id, epoch: se.epoch}
 	fi, fetched := slices.BinarySearchFunc(idx.fetched, ek, func(e issuerEpochEntry, k issuerEpochKey) int {
 		return compareIssuerEpochKey(e.key, k)
 	})
-	if !fetched || idx.fetched[fi].firstEnd >= op.Invoked {
+	if !fetched || idx.fetched[fi].firstEnd >= invoked {
 		return checkcore.IssuerKeysNotFetched()
 	}
-	kid, hasKid := op.Request.KeyID.Get()
+	kid, hasKid := req.KeyID.Get()
 	if !hasKid || kid == "" {
 		return checkcore.IssuerKeysFetchedOtherKid()
 	}
-	kk := issuerKidEpochKey{life: op.Request.Life, id: se.id, epoch: se.epoch, kid: kid}
+	kk := issuerKidEpochKey{life: life, id: se.id, epoch: se.epoch, kid: kid}
 	ki, hasFirst := slices.BinarySearchFunc(idx.kids, kk, func(e issuerKidEpochEntry, k issuerKidEpochKey) int {
 		return compareIssuerKidEpochKey(e.key, k)
 	})
-	if !hasFirst || idx.kids[ki].firstEnd >= op.Invoked {
+	if !hasFirst || idx.kids[ki].firstEnd >= invoked {
 		return checkcore.IssuerKeysFetchedOtherKid()
 	}
-	if op.Ended >= 0 && idx.kids[ki].lastInv > op.Ended {
+	if ended >= 0 && idx.kids[ki].lastInv > ended {
 		return checkcore.IssuerKeysKidPublished()
 	}
 	return checkcore.IssuerKeysKidCached()
@@ -225,6 +258,36 @@ func lookupIssuer(issuers []authz.IssuerEntry, req *history.Request) (authz.Issu
 	return authz.IssuerEntry{}, false
 }
 
+func jwtClaimedRoles(req *history.Request) []string {
+	if len(req.ClaimedRoles) > 0 {
+		return req.ClaimedRoles
+	}
+	return req.RoleNames
+}
+
+// effectiveBoundTenant derives the tenant scope binding from the live issuer's
+// TenantBinding combined with the raw JWT tenant claim (falling back to the
+// recorded mint-time BoundTenant only when TenantClaim is unset on legacy/unit
+// fixtures). It returns ok=false when the issuer requires a tenant claim that
+// is missing, mismatches the bound type fallback, or fails to parse.
+func effectiveBoundTenant(entry authz.IssuerEntry, req *history.Request) (opt.Val[history.TenantRef], bool) {
+	tb, hasTB := entry.TenantBinding.Get()
+	if !hasTB {
+		return opt.None[history.TenantRef](), true
+	}
+	if rawID, hasClaim := req.TenantClaim.Get(); hasClaim && rawID != "" {
+		if _, err := tenant.ParseOfKind(tb.TypeID, tb.BaseKind, rawID, "the tenant claim of the JWT"); err != nil {
+			return opt.None[history.TenantRef](), false
+		}
+		return opt.Some(history.TenantRef{Type: tb.TypeName, ID: rawID}), true
+	}
+	bt, hasBT := req.BoundTenant.Get()
+	if !hasBT || strings.TrimPrefix(bt.Type, "public.") != strings.TrimPrefix(tb.TypeName, "public.") {
+		return opt.None[history.TenantRef](), false
+	}
+	return opt.Some(bt), true
+}
+
 func effectiveJWTRoles(entry authz.IssuerEntry, claimed []string) []authz.RoleName {
 	if !entry.RoleClaim.IsSome() {
 		return slices.Clone(entry.Roles)
@@ -243,9 +306,10 @@ func effectiveJWTRoles(entry authz.IssuerEntry, claimed []string) []authz.RoleNa
 }
 
 // jwtMatchesIssuerClaims checks whether a JWT request's non-secret claims
-// match the live issuer fields evaluated on unary authentication (identity,
-// audience, pinned subject, and tenant binding). IssuerGeneration is excluded
-// here because JWTs do not carry it; Consume eviction checks it separately.
+// match the live issuer fields evaluated on authentication (identity, audience,
+// pinned subject, and tenant binding). IssuerGeneration is excluded here
+// because JWTs do not carry it; Consume eviction checks it separately after
+// Subscribe succeeds.
 func jwtMatchesIssuerClaims(entry authz.IssuerEntry, req *history.Request) bool {
 	if reqID, hasID := req.TokenIssuerID.Get(); hasID && uint64(entry.ID) != reqID {
 		return false
@@ -259,11 +323,8 @@ func jwtMatchesIssuerClaims(entry authz.IssuerEntry, req *history.Request) bool 
 			return false
 		}
 	}
-	if tb, hasTB := entry.TenantBinding.Get(); hasTB {
-		bt, hasBT := req.BoundTenant.Get()
-		if !hasBT || strings.TrimPrefix(bt.Type, "public.") != strings.TrimPrefix(tb.TypeName, "public.") {
-			return false
-		}
+	if _, ok := effectiveBoundTenant(entry, req); !ok {
+		return false
 	}
 	return true
 }
@@ -274,7 +335,7 @@ func jwtMatchesLiveIssuer(entry authz.IssuerEntry, req *history.Request, snap ca
 	if !jwtMatchesIssuerClaims(entry, req) {
 		return nil, false
 	}
-	eff := effectiveJWTRoles(entry, req.RoleNames)
+	eff := effectiveJWTRoles(entry, jwtClaimedRoles(req))
 	if len(eff) == 0 {
 		return nil, false
 	}
@@ -319,7 +380,10 @@ func obsFromJWTSnapshot(
 		cred.IssuerGeneration = opt.Some(entry.Generation)
 		cred.IssuerName = opt.Some(entry.Name.String())
 		cred.Audience = opt.Some(entry.Audience.String())
-		eff := effectiveJWTRoles(entry, op.Request.RoleNames)
+		if effBT, ok := effectiveBoundTenant(entry, op.Request); ok {
+			cred.BoundTenant = effBT
+		}
+		eff := effectiveJWTRoles(entry, jwtClaimedRoles(op.Request))
 		roleNames := make([]string, len(eff))
 		for i, r := range eff {
 			roleNames[i] = r.String()
@@ -340,7 +404,7 @@ func obsFromJWTSnapshot(
 func observeJWTOp(
 	hi *checkcore.HistoryIndex,
 	snaps []authObsSnapshot,
-	epochs []map[ids.ObjectID]uint64,
+	epochs [][]issuerSnapEpoch,
 	keyCache issuerKeyCacheIndex,
 	startIdx, endIdx int,
 	lower, upper logentry.LSN,
@@ -460,7 +524,8 @@ func observeJWTOp(
 			if !valid {
 				continue
 			}
-			switch privilegeOutcome(sn, roles, hi.Statements, i, op, hi.TenantLayout) {
+			effBT, _ := effectiveBoundTenant(entry, op.Request)
+			switch privilegeOutcome(sn, roles, hi.Statements, i, op, hi.TenantLayout, effBT) {
 			case checkcore.PrivilegeDenied:
 				return obsFromJWTSnapshot(sn, obsAt, op, opt.None[checkcore.IssuerKeyCacheState](), checkcore.PrivilegeDenied)
 			case checkcore.PrivilegeNotModelled:
@@ -482,9 +547,9 @@ func observeJWTOp(
 	}
 	admitted := op.Outcome == history.OK || len(hi.Committed[i]) > 0
 	if admitted {
+		var allowedObs opt.Val[checkcore.AuthObservation]
 		var validObs opt.Val[checkcore.AuthObservation]
 		var invalidObs opt.Val[checkcore.AuthObservation]
-		allDenied := true
 		for k := max(startIdx, 0); k <= endIdx; k++ {
 			sn := snaps[k]
 			intervalStart := snapObservedAt(hi, sn, upper)
@@ -499,20 +564,22 @@ func observeJWTOp(
 			}
 			expired := live && hasReqExp && !intervalStart.Before(reqExp)
 			if live && !expired {
-				validObs = opt.Some(obsFromJWTSnapshot(sn, intervalStart, op, opt.None[checkcore.IssuerKeyCacheState](), checkcore.PrivilegeAllowed))
-				if allDenied {
-					if privilegeOutcome(sn, roles, hi.Statements, i, op, hi.TenantLayout) != checkcore.PrivilegeDenied {
-						allDenied = false
-					}
+				effBT, _ := effectiveBoundTenant(entry, op.Request)
+				obs := obsFromJWTSnapshot(sn, intervalStart, op, opt.None[checkcore.IssuerKeyCacheState](), checkcore.PrivilegeAllowed)
+				if privilegeOutcome(sn, roles, hi.Statements, i, op, hi.TenantLayout, effBT) != checkcore.PrivilegeDenied {
+					allowedObs = opt.Some(obs)
+				} else if !validObs.IsSome() {
+					validObs = opt.Some(obs)
 				}
 				continue
 			}
 			invalidObs = opt.Some(obsFromJWTSnapshot(sn, intervalStart, op, opt.None[checkcore.IssuerKeyCacheState](), checkcore.PrivilegeAllowed))
 		}
+		if obs, ok := allowedObs.Get(); ok {
+			return obs
+		}
 		if obs, ok := validObs.Get(); ok {
-			if allDenied {
-				obs.Privilege = checkcore.PrivilegeDenied
-			}
+			obs.Privilege = checkcore.PrivilegeDenied
 			return obs
 		}
 		if obs, ok := invalidObs.Get(); ok {
@@ -553,18 +620,14 @@ func isGlobalConsumeTarget(sn authObsSnapshot, consumer string) (isGlobal, found
 	return !tgt.tenantType.IsSome(), true
 }
 
-func checkJWTConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, done []int, rc history.ConsumeRecord, snaps []authObsSnapshot, findings *checkcore.Findings) {
+func checkJWTConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, done []int, rc history.ConsumeRecord, state authObsState, findings *checkcore.Findings) {
+	snaps := state.snaps
 	issName, _ := rc.TokenIssuerName.Get()
-	req := &history.Request{JWTCredential: rc.JWTCredential, RoleNames: rc.RoleNames}
-	reqGen, hasReqGen := rc.IssuerGeneration.Get()
+	req := &history.Request{Life: rc.Life, JWTCredential: rc.JWTCredential, RoleNames: rc.RoleNames}
 	reqExpMicros, hasReqExp := rc.ExpiresAtMicros.Get()
-	bt, isBound := rc.BoundTenant.Get()
-	scope := authz.UnboundScope()
-	if isBound {
-		s, ok := boundScopeOf(hi.TenantLayout, bt)
-		if ok {
-			scope = s
-		}
+	ended := -1
+	if rc.At > 0 {
+		ended = rc.At - 1
 	}
 	switch rc.Kind {
 	case history.ConsumeSubscribeIntent:
@@ -573,9 +636,6 @@ func checkJWTConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.Idempotency
 	case history.ConsumeSubscribed:
 		if rc.Subscribed == nil {
 			return
-		}
-		if isBound && (rc.OneTenant == "" || !checkcore.BoundTenantMatches(hi.TenantLayout, bt, opt.Some(rc.OneTenant))) {
-			findings.AddViolation("TN-3", "consume %d on %q succeeded for tenant-bound JWT issuer %q with tenant %q outside bound tenant %s/%s", rc.Index, rc.Consumer, issName, rc.OneTenant, bt.Type, bt.ID)
 		}
 		lower, upper := eventWindow(hi, idem, done, rc.Subscribed.Invoked, rc.At)
 		startIdx := lastSnapAtOrBefore(snaps, lower)
@@ -586,7 +646,8 @@ func checkJWTConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.Idempotency
 		}
 		lowerTime := hi.LeaderTime[lower]
 		sawValid := false
-		sawTarget := false
+		sawBoundMismatch := false
+		sawBoundTarget := false
 		allGlobal := true
 		allDenied := true
 		for k := max(startIdx, 0); k <= endIdx; k++ {
@@ -599,9 +660,6 @@ func checkJWTConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.Idempotency
 			if !found {
 				continue
 			}
-			if hasReqGen && uint64(entry.Generation) != reqGen {
-				continue
-			}
 			roles, valid := jwtMatchesLiveIssuer(entry, req, sn.snap)
 			if !valid {
 				continue
@@ -609,13 +667,22 @@ func checkJWTConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.Idempotency
 			if hasReqExp && !intervalStart.Before(ids.EpochMicros(reqExpMicros).Time()) {
 				continue
 			}
-			sawValid = true
-			if isBound {
+			effBT, _ := effectiveBoundTenant(entry, req)
+			scope := authz.UnboundScope()
+			if bt, isBound := effBT.Get(); isBound {
+				if rc.OneTenant == "" || !checkcore.BoundTenantMatches(hi.TenantLayout, bt, opt.Some(rc.OneTenant)) {
+					sawBoundMismatch = true
+					continue
+				}
+				if s, ok := boundScopeOf(hi.TenantLayout, bt); ok {
+					scope = s
+				}
 				if isGlob, hasTgt := isGlobalConsumeTarget(sn, rc.Consumer); hasTgt {
-					sawTarget = true
+					sawBoundTarget = true
 					if !isGlob {
 						allGlobal = false
 					} else {
+						sawValid = true
 						continue
 					}
 				} else {
@@ -624,14 +691,19 @@ func checkJWTConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.Idempotency
 			} else {
 				allGlobal = false
 			}
+			sawValid = true
 			allowed, modelled := consumeAllowedAt(sn, scope, roles, rc, hi.TenantLayout)
 			if !modelled || allowed {
 				allDenied = false
 			}
 		}
 		if !sawValid {
+			if sawBoundMismatch {
+				findings.AddViolation("TN-3", "consume %d on %q succeeded for tenant-bound JWT issuer %q with tenant %q outside bound tenant", rc.Index, rc.Consumer, issName, rc.OneTenant)
+				return
+			}
 			findings.AddViolation("AU-1", "consume %d on %q succeeded with invalid, expired, or altered JWT issuer %q", rc.Index, rc.Consumer, issName)
-		} else if isBound && sawTarget && allGlobal {
+		} else if sawBoundTarget && allGlobal {
 			findings.AddViolation("TN-3", "consume %d on global target %q succeeded for tenant-bound JWT issuer %q", rc.Index, rc.Consumer, issName)
 		} else if allDenied {
 			findings.AddViolation("TN-3", "consume %d on %q succeeded with JWT issuer %q without required CONSUME/ANY TENANT privilege", rc.Index, rc.Consumer, issName)
@@ -650,6 +722,20 @@ func checkJWTConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.Idempotency
 		endIdx := lastSnapAtOrBefore(snaps, upper)
 		upperTime := hi.LeaderTime[upper]
 		switch f.Code {
+		case "unavailable":
+			if f.Reason != "ISSUER_KEYS_UNAVAILABLE" || startIdx < 0 || endIdx < 0 {
+				return
+			}
+			kc := state.keyCache.stateForAt(snaps, state.issuerEpochs, startIdx, endIdx, rc.Life, f.Invoked, ended, req)
+			cached := kc.Match(checkcore.IssuerKeyCacheCases[bool]{
+				NotFetched:      func() bool { return false },
+				FetchedOtherKid: func() bool { return true },
+				KidCached:       func() bool { return true },
+				KidPublished:    func() bool { return true },
+			})
+			if cached {
+				findings.AddViolation("JWKS-CACHE-1", "consume %d on %q failed with ISSUER_KEYS_UNAVAILABLE for previously fetched issuer %q in the same jwks_url epoch", rc.Index, rc.Consumer, issName)
+			}
 		case "unauthenticated":
 			if startIdx < 0 || endIdx < 0 {
 				return
@@ -660,10 +746,6 @@ func checkJWTConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.Idempotency
 				obsAt := snapObservedAt(hi, sn, upper)
 				entry, found := lookupIssuer(sn.issuers, req)
 				if !found {
-					sawInvalid = true
-					break
-				}
-				if hasReqGen && uint64(entry.Generation) != reqGen {
 					sawInvalid = true
 					break
 				}
@@ -687,13 +769,24 @@ func checkJWTConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.Idempotency
 				}
 			}
 			if !sawInvalid {
-				findings.AddViolation("AU-1", "consume %d on %q failed with unauthenticated for live unexpired JWT issuer %q", rc.Index, rc.Consumer, issName)
+				kc := state.keyCache.stateForAt(snaps, state.issuerEpochs, startIdx, endIdx, rc.Life, f.Invoked, ended, req)
+				kc.Match(checkcore.IssuerKeyCacheCases[struct{}]{
+					NotFetched: func() struct{} {
+						if kid, hasKid := req.KeyID.Get(); !hasKid || kid == "" {
+							findings.AddViolation("AU-1", "consume %d on %q failed with unauthenticated for live unexpired JWT issuer %q", rc.Index, rc.Consumer, issName)
+						}
+						return struct{}{}
+					},
+					FetchedOtherKid: func() struct{} { return struct{}{} },
+					KidCached:       func() struct{} { return struct{}{} },
+					KidPublished: func() struct{} {
+						findings.AddViolation("JWKS-CACHE-1", "consume %d on %q failed with unauthenticated for still-published cached kid of issuer %q", rc.Index, rc.Consumer, issName)
+						return struct{}{}
+					},
+				})
 			}
 		case "permission_denied":
 			if endIdx < 0 {
-				return
-			}
-			if isBound && (rc.OneTenant == "" || !checkcore.BoundTenantMatches(hi.TenantLayout, bt, opt.Some(rc.OneTenant))) {
 				return
 			}
 			sawLive := false
@@ -704,18 +797,25 @@ func checkJWTConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.Idempotency
 				if !found {
 					continue
 				}
-				if hasReqGen && uint64(entry.Generation) != reqGen {
-					continue
-				}
 				roles, valid := jwtMatchesLiveIssuer(entry, req, sn.snap)
 				if !valid {
 					continue
 				}
 				sawLive = true
+				effBT, _ := effectiveBoundTenant(entry, req)
+				scope := authz.UnboundScope()
+				bt, isBound := effBT.Get()
 				if isBound {
+					if rc.OneTenant == "" || !checkcore.BoundTenantMatches(hi.TenantLayout, bt, opt.Some(rc.OneTenant)) {
+						allAllowed = false
+						break
+					}
 					if isGlob, hasTgt := isGlobalConsumeTarget(sn, rc.Consumer); hasTgt && isGlob {
 						allAllowed = false
 						break
+					}
+					if s, ok := boundScopeOf(hi.TenantLayout, bt); ok {
+						scope = s
 					}
 				}
 				if slices.Contains(roles, authz.RoleAdmin()) && !isBound {

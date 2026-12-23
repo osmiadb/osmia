@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -148,19 +149,23 @@ func (e checkEnv) tracksLinks() bool {
 }
 
 func newCaller(req *history.Request) callerInfo {
-	roles := parseRoles(req.RoleNames)
+	return callerWithRoles(callerInfo{
+		hasTenant:  req.Tenant.IsSome(),
+		isBoundJWT: req.BoundTenant.IsSome(),
+	}, req.RoleNames)
+}
+
+func callerWithRoles(base callerInfo, roleNames []string) callerInfo {
+	roles := parseRoles(roleNames)
 	hasAdmin := slices.Contains(roles, authz.RoleAdmin())
 	hasMonitor := slices.Contains(roles, authz.RoleMonitor())
 	hasReadAll := slices.Contains(roles, authz.RoleReadAll())
-	return callerInfo{
-		roles:       roles,
-		hasAdmin:    hasAdmin,
-		hasMonitor:  hasMonitor,
-		hasReadAll:  hasReadAll,
-		readAllOnly: hasReadAll && !hasAdmin && !hasMonitor && len(roles) == 1,
-		hasTenant:   req.Tenant.IsSome(),
-		isBoundJWT:  req.BoundTenant.IsSome(),
-	}
+	base.roles = roles
+	base.hasAdmin = hasAdmin
+	base.hasMonitor = hasMonitor
+	base.hasReadAll = hasReadAll
+	base.readAllOnly = hasReadAll && !hasAdmin && !hasMonitor && len(roles) == 1
+	return base
 }
 
 // Check verifies TN-3 system-view scope invariants on authenticated operations
@@ -249,7 +254,13 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 				if hasJWT && obs.TokenLive && !expired && !rotated {
 					if kc, ok := obs.IssuerKeyCache.Get(); ok && kc.Valid() {
 						handled := kc.Match(checkcore.IssuerKeyCacheCases[bool]{
-							NotFetched: func() bool { return false },
+							NotFetched: func() bool {
+								if kid, hasKid := op.Request.KeyID.Get(); hasKid && kid != "" {
+									denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisKeyUnknown)
+									return true
+								}
+								return false
+							},
 							FetchedOtherKid: func() bool {
 								denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisKeyUnknown)
 								return true
@@ -278,7 +289,7 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 				default:
 					findings.AddViolation("AU-1", "operation %d failed with %s for live unexpired caller %q", op.ID, authErrLabel(op), callerLabel)
 				}
-			case isPerm && isBoundTenantDenied(h.TenantLayout, op.Request):
+			case isPerm && isBoundTenantDenied(h.TenantLayout, obs.Credential.BoundTenant, op.Request.Tenant):
 				denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisBoundTenantMismatch)
 			case isPerm && slices.Contains(obs.Credential.RoleNames, authz.RoleAdmin().String()):
 				findings.AddViolation("AU-1", "operation %d failed with %s for caller %q holding role admin", op.ID, authErrLabel(op), callerLabel)
@@ -296,8 +307,13 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 		if !admitted || (!hasTok && !hasJWT) {
 			continue
 		}
-		checkBoundTenantAdmitted(h, i, op, findings)
-		if obs, hasObs := h.AuthObs[i]; hasObs {
+		obs, hasObs := h.AuthObs[i]
+		effBound := op.Request.BoundTenant
+		if hasObs {
+			effBound = obs.Credential.BoundTenant
+		}
+		checkBoundTenantAdmitted(h, i, op, effBound, findings)
+		if hasObs {
 			switch {
 			case !obs.TokenLive:
 				findings.AddViolation("AU-1", "operation %d succeeded with %q when credential was not live", op.ID, callerLabel)
@@ -341,9 +357,16 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 				return opAllows(opIdx, roles, req)
 			}
 		}
+		caller := newCaller(op.Request)
+		if hasObs {
+			caller.isBoundJWT = effBound.IsSome()
+			if hasJWT {
+				caller = callerWithRoles(caller, obs.Credential.RoleNames)
+			}
+		}
 		env := checkEnv{
 			op:       op,
-			caller:   newCaller(op.Request),
+			caller:   caller,
 			m:        m,
 			findings: findings,
 			allows:   allows,
@@ -431,13 +454,13 @@ func credentialRotated(req *history.Request, cred checkcore.CredentialIncarnatio
 	return false
 }
 
-func isBoundTenantDenied(layout sqlmodel.TenantLayout, req *history.Request) bool {
-	bt, isBound := req.BoundTenant.Get()
-	return isBound && !checkcore.BoundTenantMatches(layout, bt, req.Tenant)
+func isBoundTenantDenied(layout sqlmodel.TenantLayout, bound opt.Val[history.TenantRef], reqTenant opt.Val[string]) bool {
+	bt, isBound := bound.Get()
+	return isBound && !checkcore.BoundTenantMatches(layout, bt, reqTenant)
 }
 
-func checkBoundTenantAdmitted(h *checkcore.HistoryIndex, i int, op history.Op, findings *checkcore.Findings) {
-	bt, isBound := op.Request.BoundTenant.Get()
+func checkBoundTenantAdmitted(h *checkcore.HistoryIndex, i int, op history.Op, bound opt.Val[history.TenantRef], findings *checkcore.Findings) {
+	bt, isBound := bound.Get()
 	if !isBound {
 		return
 	}

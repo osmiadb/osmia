@@ -151,20 +151,26 @@ func TestJWTIncarnationAndJWKSCache1AndBoundAdminDenial(t *testing.T) {
 		name      string
 		code      string
 		reason    string
+		noKid     bool
 		cache     checkcore.IssuerKeyCacheState
 		wantViol  string
 		wantBasis checkcore.DenialBasis
 	}{
-		{"cached kid ISSUER_KEYS_UNAVAILABLE violates", "unavailable", "ISSUER_KEYS_UNAVAILABLE", checkcore.IssuerKeysKidCached(), "JWKS-CACHE-1", checkcore.DenialBasisInvalid},
-		{"published kid ISSUER_KEYS_UNAVAILABLE violates", "unavailable", "ISSUER_KEYS_UNAVAILABLE", checkcore.IssuerKeysKidPublished(), "JWKS-CACHE-1", checkcore.DenialBasisInvalid},
-		{"fetched other kid ISSUER_KEYS_UNAVAILABLE violates", "unavailable", "ISSUER_KEYS_UNAVAILABLE", checkcore.IssuerKeysFetchedOtherKid(), "JWKS-CACHE-1", checkcore.DenialBasisInvalid},
-		{"never fetched ISSUER_KEYS_UNAVAILABLE allowed", "unavailable", "ISSUER_KEYS_UNAVAILABLE", checkcore.IssuerKeysNotFetched(), "", checkcore.DenialBasisInvalid},
-		{"still-published kid UNAUTHENTICATED violates", "unauthenticated", "", checkcore.IssuerKeysKidPublished(), "JWKS-CACHE-1", checkcore.DenialBasisInvalid},
-		{"rotated-out cached kid UNAUTHENTICATED allowed", "unauthenticated", "", checkcore.IssuerKeysKidCached(), "", checkcore.DenialBasisKeyUnknown},
-		{"unknown kid during outage UNAUTHENTICATED allowed", "unauthenticated", "", checkcore.IssuerKeysFetchedOtherKid(), "", checkcore.DenialBasisKeyUnknown},
-		{"not-fetched live UNAUTHENTICATED reports AU-1", "unauthenticated", "", checkcore.IssuerKeysNotFetched(), "AU-1", checkcore.DenialBasisInvalid},
+		{"cached kid ISSUER_KEYS_UNAVAILABLE violates", "unavailable", "ISSUER_KEYS_UNAVAILABLE", false, checkcore.IssuerKeysKidCached(), "JWKS-CACHE-1", checkcore.DenialBasisInvalid},
+		{"published kid ISSUER_KEYS_UNAVAILABLE violates", "unavailable", "ISSUER_KEYS_UNAVAILABLE", false, checkcore.IssuerKeysKidPublished(), "JWKS-CACHE-1", checkcore.DenialBasisInvalid},
+		{"fetched other kid ISSUER_KEYS_UNAVAILABLE violates", "unavailable", "ISSUER_KEYS_UNAVAILABLE", false, checkcore.IssuerKeysFetchedOtherKid(), "JWKS-CACHE-1", checkcore.DenialBasisInvalid},
+		{"never fetched ISSUER_KEYS_UNAVAILABLE allowed", "unavailable", "ISSUER_KEYS_UNAVAILABLE", false, checkcore.IssuerKeysNotFetched(), "", checkcore.DenialBasisInvalid},
+		{"still-published kid UNAUTHENTICATED violates", "unauthenticated", "", false, checkcore.IssuerKeysKidPublished(), "JWKS-CACHE-1", checkcore.DenialBasisInvalid},
+		{"rotated-out cached kid UNAUTHENTICATED allowed", "unauthenticated", "", false, checkcore.IssuerKeysKidCached(), "", checkcore.DenialBasisKeyUnknown},
+		{"unknown kid during outage UNAUTHENTICATED allowed", "unauthenticated", "", false, checkcore.IssuerKeysFetchedOtherKid(), "", checkcore.DenialBasisKeyUnknown},
+		{"not-fetched live UNAUTHENTICATED with kid allowed", "unauthenticated", "", false, checkcore.IssuerKeysNotFetched(), "", checkcore.DenialBasisKeyUnknown},
+		{"not-fetched live UNAUTHENTICATED without kid reports AU-1", "unauthenticated", "", true, checkcore.IssuerKeysNotFetched(), "AU-1", checkcore.DenialBasisInvalid},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			jwt := baseJWT
+			if tc.noKid {
+				jwt.KeyID = opt.None[string]()
+			}
 			h := &checkcore.HistoryIndex{
 				TenantLayout: layout,
 				Ops: []history.Op{{
@@ -175,7 +181,7 @@ func TestJWTIncarnationAndJWKSCache1AndBoundAdminDenial(t *testing.T) {
 					Request: &history.Request{
 						Tenant:        opt.Some("t0"),
 						RoleNames:     []string{"r_app"},
-						JWTCredential: baseJWT,
+						JWTCredential: jwt,
 						Body:          history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}},
 					},
 				}},

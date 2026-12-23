@@ -19,6 +19,8 @@ type JWTCredential struct {
 	Audience         opt.Val[string]    `json:"audience,omitzero"`
 	Subject          opt.Val[string]    `json:"subject,omitzero"`
 	BoundTenant      opt.Val[TenantRef] `json:"bound_tenant,omitzero"`
+	TenantClaim      opt.Val[string]    `json:"tenant_claim,omitzero"`
+	ClaimedRoles     []string           `json:"claimed_roles,omitempty"`
 	ExpiresAtMicros  opt.Val[int64]     `json:"expires_at_micros,omitzero"`
 	KeyID            opt.Val[string]    `json:"key_id,omitzero"`
 }
@@ -31,6 +33,8 @@ func (c JWTCredential) HasJWT() bool {
 		c.Audience.IsSome() ||
 		c.Subject.IsSome() ||
 		c.BoundTenant.IsSome() ||
+		c.TenantClaim.IsSome() ||
+		len(c.ClaimedRoles) > 0 ||
 		c.ExpiresAtMicros.IsSome() ||
 		c.KeyID.IsSome()
 }

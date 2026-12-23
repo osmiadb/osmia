@@ -3,6 +3,7 @@ package workload
 import (
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"time"
 
@@ -296,14 +297,18 @@ func (p JWTLoadPlan) MintCaller(minter JWTMinter, issName string, issuerID uint6
 		ExpiresAt: p.ExpiryTime.Unix(),
 		KeyID:     JWTKeyID,
 	}
+	var claimedCopy []string
 	if spec.RoleClaim != "" && len(claimedRoles) > 0 {
 		req.RoleClaim = spec.RoleClaim
 		req.Roles = claimedRoles
+		claimedCopy = slices.Clone(claimedRoles)
 	}
 	var bound opt.Val[history.TenantRef]
+	var tenantClaim opt.Val[string]
 	if spec.TenantType != "" && tenantID != "" {
 		req.TenantClaim = spec.TenantClaim
 		req.TenantID = tenantID
+		tenantClaim = opt.Some(tenantID)
 		bound = opt.Some(history.TenantRef{Type: spec.TenantType, ID: tenantID})
 	}
 	bearer, err := minter.Mint(req)
@@ -320,6 +325,8 @@ func (p JWTLoadPlan) MintCaller(minter JWTMinter, issName string, issuerID uint6
 			Audience:         opt.Some(aud),
 			Subject:          opt.Some(sub),
 			BoundTenant:      bound,
+			TenantClaim:      tenantClaim,
+			ClaimedRoles:     claimedCopy,
 			ExpiresAtMicros:  opt.Some(p.ExpiryTime.UnixMicro()),
 			KeyID:            opt.Some(JWTKeyID),
 		},

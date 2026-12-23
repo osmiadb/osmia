@@ -156,6 +156,64 @@ func TestS3RejectsNonMethodPreservingRedirects(t *testing.T) {
 			t.Fatalf("IMDS followed 307 redirect (%d hits to /trap)", got)
 		}
 	})
+
+	t.Run("cross_host_307_and_308_strip_sensitive_headers", func(t *testing.T) {
+		for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+			rt := &recordingTransport{
+				handler: func(r *http.Request, _ string) (*http.Response, error) {
+					switch r.URL.Host {
+					case "origin.invalid":
+						if r.URL.Path == "/back" {
+							return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+						}
+						return &http.Response{
+							StatusCode: status,
+							Header:     http.Header{"Location": {"http://other.invalid/hop"}},
+							Body:       http.NoBody,
+						}, nil
+					case "other.invalid":
+						return &http.Response{
+							StatusCode: status,
+							Header:     http.Header{"Location": {"http://origin.invalid/back"}},
+							Body:       http.NoBody,
+						}, nil
+					default:
+						return &http.Response{StatusCode: http.StatusInternalServerError, Header: http.Header{}, Body: http.NoBody}, nil
+					}
+				},
+			}
+			st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_REGION":            "us-east-1",
+					"AWS_ACCESS_KEY_ID":     "k",
+					"AWS_SECRET_ACCESS_KEY": "s",
+					"AWS_SESSION_TOKEN":     "sess-tok",
+					"AWS_ENDPOINT_URL_S3":   "http://origin.invalid",
+					"AWS_S3_USE_PATH_STYLE": "true",
+				}),
+				Transport:  rt,
+				IsolateEnv: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if err := st.Delete(t.Context(), marker); err != nil {
+				t.Fatalf("HTTP %d Delete failed: %v", status, err)
+			}
+			reqs := rt.snapshot()
+			if len(reqs) != 3 {
+				t.Fatalf("HTTP %d got %d requests, want 3: %+v", status, len(reqs), reqs)
+			}
+			for _, req := range reqs[1:] {
+				for _, h := range []string{"Authorization", "X-Amz-Security-Token", "Cookie"} {
+					if v := req.header.Get(h); v != "" {
+						t.Fatalf("HTTP %d hop %s retained %s=%q", status, req.url, h, v)
+					}
+				}
+			}
+		}
+	})
 }
 
 type recordedHTTPReq struct {
@@ -422,6 +480,412 @@ func TestS3CredentialChainFromLookupEnv(t *testing.T) {
 		}
 	})
 
+	t.Run("container_http_no_proxy_without_custom_transport", func(t *testing.T) {
+		var goodProxyHits atomic.Int64
+		goodProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			goodProxyHits.Add(1)
+			if r.Method == http.MethodPut && strings.Contains(r.Header.Get("Authorization"), "CONTKEY") {
+				w.Header().Set("ETag", `"e1"`)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		t.Cleanup(goodProxy.Close)
+
+		var containerHits atomic.Int64
+		containerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			containerHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, containerCredJSON)
+		}))
+		t.Cleanup(containerSrv.Close)
+
+		st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+			LookupEnv: mapLookup(map[string]string{
+				"AWS_REGION":                         "us-east-1",
+				"AWS_ENDPOINT_URL_S3":                "http://s3.invalid",
+				"AWS_CONTAINER_CREDENTIALS_FULL_URI": containerSrv.URL + "/creds",
+				"HTTP_PROXY":                         goodProxy.URL,
+				"NO_PROXY":                           "",
+			}),
+			IsolateEnv: false,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		if containerHits.Load() != 1 || goodProxyHits.Load() != 1 {
+			t.Fatalf("hits container=%d goodProxy=%d, want 1, 1", containerHits.Load(), goodProxyHits.Load())
+		}
+	})
+
+	t.Run("precedence_and_lone_role_arn", func(t *testing.T) {
+		dir := t.TempDir()
+		jwtPath := filepath.Join(dir, "jwt")
+		if err := os.WriteFile(jwtPath, []byte("fake.jwt.token"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeFile := func(name, content string) string {
+			p := filepath.Join(dir, name)
+			if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		profileKeysCfg := writeFile("profile-keys.ini", "[profile alt]\nregion=eu-west-1\n")
+		profileKeysCreds := writeFile("profile-keys.creds", "[default]\naws_access_key_id=DEFKEY\naws_secret_access_key=DEFSECRET\n[alt]\naws_access_key_id=ALTKEY\naws_secret_access_key=ALTSECRET\n")
+		regionOnlyCfg := writeFile("region-only.ini", "[profile alt]\nregion=ap-northeast-1\n")
+
+		t.Run("lone_role_arn_uses_default_profile_keys", func(t *testing.T) {
+			rt := &recordingTransport{
+				handler: func(r *http.Request, _ string) (*http.Response, error) {
+					if r.Method == http.MethodPut {
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+					}
+					return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+				},
+			}
+			st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_REGION":                  "us-east-1",
+					"AWS_ROLE_ARN":                "arn:aws:iam::123456789012:role/ignored",
+					"AWS_SHARED_CREDENTIALS_FILE": profileKeysCreds,
+					"AWS_ENDPOINT_URL_S3":         "http://127.0.0.1:9000",
+				}),
+				Transport:  rt,
+				IsolateEnv: false,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			reqs := rt.snapshot()
+			assertNoIMDSRequests(t, reqs)
+			if len(reqs) != 1 || !strings.Contains(reqs[0].header.Get("Authorization"), "DEFKEY") {
+				t.Fatalf("requests = %+v, want 1 S3 Put signed with DEFKEY", reqs)
+			}
+		})
+
+		t.Run("env_keys_beat_aws_profile_with_different_keys", func(t *testing.T) {
+			rt := &recordingTransport{
+				handler: func(r *http.Request, _ string) (*http.Response, error) {
+					if r.Method == http.MethodPut {
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+					}
+					return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+				},
+			}
+			st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_REGION":                  "us-east-1",
+					"AWS_ACCESS_KEY_ID":           "ENVKEY",
+					"AWS_SECRET_ACCESS_KEY":       "ENVSECRET",
+					"AWS_PROFILE":                 "alt",
+					"AWS_CONFIG_FILE":             profileKeysCfg,
+					"AWS_SHARED_CREDENTIALS_FILE": profileKeysCreds,
+					"AWS_ENDPOINT_URL_S3":         "http://127.0.0.1:9000",
+				}),
+				Transport:  rt,
+				IsolateEnv: false,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			reqs := rt.snapshot()
+			assertNoIMDSRequests(t, reqs)
+			if len(reqs) != 1 || !strings.Contains(reqs[0].header.Get("Authorization"), "ENVKEY") {
+				t.Fatalf("requests = %+v, want 1 S3 Put signed with ENVKEY", reqs)
+			}
+		})
+
+		t.Run("env_keys_beat_region_only_aws_profile", func(t *testing.T) {
+			rt := &recordingTransport{
+				handler: func(r *http.Request, _ string) (*http.Response, error) {
+					if r.Method == http.MethodPut {
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+					}
+					return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+				},
+			}
+			st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_ACCESS_KEY_ID":     "ENVKEY",
+					"AWS_SECRET_ACCESS_KEY": "ENVSECRET",
+					"AWS_PROFILE":           "alt",
+					"AWS_CONFIG_FILE":       regionOnlyCfg,
+					"AWS_ENDPOINT_URL_S3":   "http://127.0.0.1:9000",
+				}),
+				Transport:  rt,
+				IsolateEnv: false,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			reqs := rt.snapshot()
+			assertNoIMDSRequests(t, reqs)
+			auth := reqs[0].header.Get("Authorization")
+			if len(reqs) != 1 || !strings.Contains(auth, "ENVKEY") || !strings.Contains(auth, "ap-northeast-1") {
+				t.Fatalf("requests = %+v, want 1 S3 Put signed with ENVKEY in ap-northeast-1", reqs)
+			}
+		})
+
+		t.Run("irsa_beats_region_only_aws_profile", func(t *testing.T) {
+			rt := &recordingTransport{
+				handler: func(r *http.Request, _ string) (*http.Response, error) {
+					if strings.HasPrefix(r.URL.Host, "sts.") {
+						return xmlResponse(http.StatusOK, stsWebIDXML), nil
+					}
+					if r.Method == http.MethodPut {
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+					}
+					return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+				},
+			}
+			st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_PROFILE":                 "alt",
+					"AWS_CONFIG_FILE":             regionOnlyCfg,
+					"AWS_WEB_IDENTITY_TOKEN_FILE": jwtPath,
+					"AWS_ROLE_ARN":                "arn:aws:iam::123456789012:role/irsa-role",
+					"AWS_ENDPOINT_URL_S3":         "http://127.0.0.1:9000",
+				}),
+				Transport:  rt,
+				IsolateEnv: false,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			reqs := rt.snapshot()
+			assertNoIMDSRequests(t, reqs)
+			if len(reqs) != 2 || !strings.HasPrefix(reqs[0].host, "sts.") || !strings.Contains(reqs[1].header.Get("Authorization"), "WEBIDKEY") {
+				t.Fatalf("requests = %+v, want STS web identity then S3 Put signed with WEBIDKEY", reqs)
+			}
+		})
+
+		t.Run("loaded_named_aws_profile", func(t *testing.T) {
+			rt := &recordingTransport{
+				handler: func(r *http.Request, _ string) (*http.Response, error) {
+					if r.Method == http.MethodPut {
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+					}
+					return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+				},
+			}
+			st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_PROFILE":                 "alt",
+					"AWS_CONFIG_FILE":             profileKeysCfg,
+					"AWS_SHARED_CREDENTIALS_FILE": profileKeysCreds,
+					"AWS_ENDPOINT_URL_S3":         "http://127.0.0.1:9000",
+				}),
+				Transport:  rt,
+				IsolateEnv: false,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			reqs := rt.snapshot()
+			assertNoIMDSRequests(t, reqs)
+			auth := reqs[0].header.Get("Authorization")
+			if len(reqs) != 1 || !strings.Contains(auth, "ALTKEY") || !strings.Contains(auth, "eu-west-1") {
+				t.Fatalf("requests = %+v, want 1 S3 Put signed with ALTKEY in eu-west-1", reqs)
+			}
+		})
+	})
+
+	t.Run("credential_source_success", func(t *testing.T) {
+		const imdsCredJSON = `{"Code":"Success","AccessKeyId":"IMDSKEY","SecretAccessKey":"IMDSSECRET","Token":"IMDSTOK","Expiration":"2099-01-01T00:00:00Z"}`
+		cases := []struct {
+			name        string
+			source      string
+			extraEnv    map[string]string
+			wantSTSKey  string
+			wantNoIMDS  bool
+			handleExtra func(*http.Request) (*http.Response, bool)
+		}{
+			{
+				name:   "Ec2InstanceMetadata",
+				source: "Ec2InstanceMetadata",
+				extraEnv: map[string]string{
+					"AWS_EC2_METADATA_SERVICE_ENDPOINT": "http://169.254.169.254",
+				},
+				wantSTSKey: "IMDSKEY",
+				handleExtra: func(r *http.Request) (*http.Response, bool) {
+					if r.URL.Host != "169.254.169.254" {
+						return nil, false
+					}
+					switch r.URL.Path {
+					case "/latest/api/token":
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("imds-tok"))}, true
+					case "/latest/meta-data/iam/security-credentials/":
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("my-role"))}, true
+					case "/latest/meta-data/iam/security-credentials/my-role":
+						return jsonResponse(http.StatusOK, imdsCredJSON), true
+					default:
+						return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, true
+					}
+				},
+			},
+			{
+				name:   "EcsContainer",
+				source: "EcsContainer",
+				extraEnv: map[string]string{
+					"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/v2/credentials/pod",
+				},
+				wantSTSKey: "CONTKEY",
+				wantNoIMDS: true,
+				handleExtra: func(r *http.Request) (*http.Response, bool) {
+					if r.URL.Host == "169.254.170.2" {
+						return jsonResponse(http.StatusOK, containerCredJSON), true
+					}
+					return nil, false
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfgPath := filepath.Join(t.TempDir(), "config")
+				cfg := "[default]\nregion=us-east-1\nrole_arn=arn:aws:iam::123456789012:role/assumed\ncredential_source=" + tc.source + "\n"
+				if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var sawSTS, sawS3 bool
+				rt := &recordingTransport{
+					handler: func(r *http.Request, _ string) (*http.Response, error) {
+						if tc.handleExtra != nil {
+							if resp, ok := tc.handleExtra(r); ok {
+								return resp, nil
+							}
+						}
+						if strings.HasPrefix(r.URL.Host, "sts.") {
+							sawSTS = true
+							if !strings.Contains(r.Header.Get("Authorization"), tc.wantSTSKey) {
+								t.Errorf("STS Authorization = %q, want %s", r.Header.Get("Authorization"), tc.wantSTSKey)
+							}
+							return xmlResponse(http.StatusOK, stsAssumeRoleXML), nil
+						}
+						if r.Method == http.MethodPut {
+							sawS3 = true
+							if !strings.Contains(r.Header.Get("Authorization"), "ROLEKEY") {
+								t.Errorf("S3 Authorization = %q, want ROLEKEY", r.Header.Get("Authorization"))
+							}
+							return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+						}
+						return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+					},
+				}
+				env := map[string]string{
+					"AWS_CONFIG_FILE":     cfgPath,
+					"AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9000",
+				}
+				for k, v := range tc.extraEnv {
+					env[k] = v
+				}
+				st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+					LookupEnv:  mapLookup(env),
+					Transport:  rt,
+					IsolateEnv: false,
+				})
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				t.Cleanup(func() { _ = st.Close() })
+				if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+					t.Fatalf("Put: %v", err)
+				}
+				if tc.wantNoIMDS {
+					assertNoIMDSRequests(t, rt.snapshot())
+				}
+				if !sawSTS || !sawS3 {
+					t.Fatalf("sawSTS=%t sawS3=%t, want true, true", sawSTS, sawS3)
+				}
+			})
+		}
+	})
+
+	t.Run("shared_profile_sso_session_uses_lookup_home", func(t *testing.T) {
+		lookupHome := t.TempDir()
+		ambientHome := t.TempDir()
+		t.Setenv("HOME", ambientHome)
+
+		const (
+			sessionName = "corp"
+			startURL    = "https://corp.awsapps.com/start"
+		)
+		sum := sha1.Sum([]byte(sessionName))
+		cacheDir := filepath.Join(lookupHome, ".aws", "sso", "cache")
+		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cacheDir, hex.EncodeToString(sum[:])+".json"), []byte(`{"accessToken":"sso-sess-access","expiresAt":"2099-01-01T00:00:00Z"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(lookupHome, "config")
+		cfg := "[sso-session " + sessionName + "]\nsso_start_url=" + startURL + "\nsso_region=us-east-1\n[default]\nregion=us-east-1\nsso_session=" + sessionName + "\nsso_account_id=123456789012\nsso_role_name=Admin\n"
+		if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rt := &recordingTransport{
+			handler: func(r *http.Request, _ string) (*http.Response, error) {
+				if strings.HasPrefix(r.URL.Host, "portal.sso.") {
+					if r.Header.Get("X-Amz-Sso_bearer_token") != "sso-sess-access" {
+						t.Errorf("SSO bearer token = %q, want sso-sess-access", r.Header.Get("X-Amz-Sso_bearer_token"))
+					}
+					return jsonResponse(http.StatusOK, ssoRoleCredJSON), nil
+				}
+				if r.Method == http.MethodPut {
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"ETag": {`"e1"`}}, Body: http.NoBody}, nil
+				}
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody}, nil
+			},
+		}
+		st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+			LookupEnv: mapLookup(map[string]string{
+				"HOME":                lookupHome,
+				"AWS_ENDPOINT_URL_S3": "http://127.0.0.1:9000",
+				"AWS_CONFIG_FILE":     cfgPath,
+			}),
+			Transport:  rt,
+			IsolateEnv: false,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if err := st.Put(t.Context(), marker, []byte("ok")); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		reqs := rt.snapshot()
+		assertNoIMDSRequests(t, reqs)
+		if len(reqs) != 2 || !strings.HasPrefix(reqs[0].host, "portal.sso.") || !strings.Contains(reqs[1].header.Get("Authorization"), "SSOKEY") {
+			t.Fatalf("SSO session requests = %+v, want portal.sso then S3 signed with SSOKEY", reqs)
+		}
+	})
+
 	t.Run("shared_profile_sso_uses_lookup_home", func(t *testing.T) {
 		lookupHome := t.TempDir()
 		ambientHome := t.TempDir()
@@ -521,7 +985,6 @@ func TestS3CredentialChainFromLookupEnv(t *testing.T) {
 			env  map[string]string
 		}{
 			{"web_id_missing_role", map[string]string{"AWS_REGION": "us-east-1", "AWS_WEB_IDENTITY_TOKEN_FILE": validToken}},
-			{"role_missing_web_id", map[string]string{"AWS_REGION": "us-east-1", "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/r"}},
 			{"web_id_missing_file", map[string]string{"AWS_REGION": "us-east-1", "AWS_WEB_IDENTITY_TOKEN_FILE": filepath.Join(dir, "missing"), "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/r"}},
 			{"container_disallowed_http_host", map[string]string{"AWS_REGION": "us-east-1", "AWS_CONTAINER_CREDENTIALS_FULL_URI": "http://192.0.2.1/creds"}},
 			{"container_bad_scheme", map[string]string{"AWS_REGION": "us-east-1", "AWS_CONTAINER_CREDENTIALS_FULL_URI": "ftp://127.0.0.1/creds"}},
@@ -535,6 +998,10 @@ func TestS3CredentialChainFromLookupEnv(t *testing.T) {
 			{"profile_bad_cred_source", map[string]string{"AWS_CONFIG_FILE": writeCfg("bad-src.ini", "[default]\nregion=us-east-1\nrole_arn=arn:aws:iam::123456789012:role/r\ncredential_source=Unknown\n")}},
 			{"profile_ecs_without_uri", map[string]string{"AWS_CONFIG_FILE": writeCfg("ecs-no-uri.ini", "[default]\nregion=us-east-1\nrole_arn=arn:aws:iam::123456789012:role/r\ncredential_source=EcsContainer\n")}},
 			{"profile_sso_incomplete", map[string]string{"HOME": dir, "AWS_CONFIG_FILE": writeCfg("sso-inc.ini", "[default]\nregion=us-east-1\nsso_start_url=https://example.awsapps.com/start\n")}},
+			{"profile_sso_session_incomplete", map[string]string{"HOME": dir, "AWS_CONFIG_FILE": writeCfg("sso-sess-inc.ini", "[sso-session corp]\nsso_region=us-east-1\n[default]\nregion=us-east-1\nsso_session=corp\nsso_account_id=123456789012\nsso_role_name=Admin\n")}},
+			{"profile_sso_session_missing_account", map[string]string{"HOME": dir, "AWS_CONFIG_FILE": writeCfg("sso-sess-noacct.ini", "[sso-session corp]\nsso_region=us-east-1\nsso_start_url=https://corp.awsapps.com/start\n[default]\nregion=us-east-1\nsso_session=corp\n")}},
+			{"profile_sso_session_region_mismatch", map[string]string{"HOME": dir, "AWS_CONFIG_FILE": writeCfg("sso-sess-reg.ini", "[sso-session corp]\nsso_region=us-east-1\nsso_start_url=https://corp.awsapps.com/start\n[default]\nregion=us-east-1\nsso_session=corp\nsso_region=eu-west-1\nsso_account_id=123456789012\nsso_role_name=Admin\n")}},
+			{"profile_sso_session_url_mismatch", map[string]string{"HOME": dir, "AWS_CONFIG_FILE": writeCfg("sso-sess-url.ini", "[sso-session corp]\nsso_region=us-east-1\nsso_start_url=https://corp.awsapps.com/start\n[default]\nregion=us-east-1\nsso_session=corp\nsso_start_url=https://other.awsapps.com/start\nsso_account_id=123456789012\nsso_role_name=Admin\n")}},
 			{"profile_sso_missing_home", map[string]string{"AWS_CONFIG_FILE": writeCfg("sso-no-home.ini", "[default]\nregion=us-east-1\nsso_start_url=https://example.awsapps.com/start\nsso_region=us-east-1\nsso_account_id=123456789012\nsso_role_name=Admin\n")}},
 		}
 		for _, tc := range cases {
@@ -683,6 +1150,91 @@ func TestS3IsolatesAmbientProxyAndProfileHome(t *testing.T) {
 		}
 		if got := poisonedHits.Load(); got != 0 {
 			t.Fatalf("IMDS sent %d requests through HTTP_PROXY", got)
+		}
+	})
+
+	t.Run("proxy_bypasses_loopback_and_star_no_proxy", func(t *testing.T) {
+		var proxyHits atomic.Int64
+		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proxyHits.Add(1)
+			if r.Method == http.MethodPut {
+				w.Header().Set("ETag", `"e1"`)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		t.Cleanup(proxySrv.Close)
+
+		var directHits atomic.Int64
+		directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			directHits.Add(1)
+			if r.Method == http.MethodPut {
+				w.Header().Set("ETag", `"e1"`)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		t.Cleanup(directSrv.Close)
+
+		openWithProxy := func(endpoint, noProxy string) objstore.Store {
+			t.Helper()
+			st, err := objstore.Open(t.Context(), "s3://bk", objstore.Options{
+				LookupEnv: mapLookup(map[string]string{
+					"AWS_REGION":            "us-east-1",
+					"AWS_ACCESS_KEY_ID":     "k",
+					"AWS_SECRET_ACCESS_KEY": "s",
+					"AWS_ENDPOINT_URL_S3":   endpoint,
+					"HTTP_PROXY":            proxySrv.URL,
+					"NO_PROXY":              noProxy,
+				}),
+				IsolateEnv: false,
+			})
+			if err != nil {
+				t.Fatalf("Open(%q): %v", endpoint, err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			return st
+		}
+
+		// 127.0.0.1 bypasses HTTP_PROXY.
+		stIP := openWithProxy(directSrv.URL, "")
+		if err := stIP.Put(t.Context(), marker, []byte("ip")); err != nil {
+			t.Fatalf("Put 127.0.0.1: %v", err)
+		}
+		if proxyHits.Load() != 0 || directHits.Load() != 1 {
+			t.Fatalf("127.0.0.1 hits proxy=%d direct=%d, want 0, 1", proxyHits.Load(), directHits.Load())
+		}
+
+		// localhost bypasses HTTP_PROXY.
+		localhostURL := strings.Replace(directSrv.URL, "127.0.0.1", "localhost", 1)
+		stLocal := openWithProxy(localhostURL, "")
+		if err := stLocal.Put(t.Context(), marker, []byte("lh")); err != nil {
+			t.Fatalf("Put localhost: %v", err)
+		}
+		if proxyHits.Load() != 0 || directHits.Load() != 2 {
+			t.Fatalf("localhost hits proxy=%d direct=%d, want 0, 2", proxyHits.Load(), directHits.Load())
+		}
+
+		// NO_PROXY=*.corp.invalid bypasses HTTP_PROXY for subdomains and apex.
+		for _, host := range []string{"http://s3.corp.invalid", "http://corp.invalid"} {
+			stBypass := openWithProxy(host, "*.corp.invalid")
+			if err := stBypass.Put(t.Context(), marker, []byte("np")); err == nil {
+				t.Fatalf("Put %s unexpectedly succeeded without proxy", host)
+			}
+			if proxyHits.Load() != 0 {
+				t.Fatalf("NO_PROXY=*.corp.invalid sent %s through proxy (%d hits)", host, proxyHits.Load())
+			}
+		}
+
+		// Non-matching host uses HTTP_PROXY.
+		stProxied := openWithProxy("http://s3.other.invalid", "*.corp.invalid")
+		if err := stProxied.Put(t.Context(), marker, []byte("px")); err != nil {
+			t.Fatalf("Put non-matching host via proxy: %v", err)
+		}
+		if proxyHits.Load() != 1 {
+			t.Fatalf("non-matching host proxy hits = %d, want 1", proxyHits.Load())
 		}
 	})
 

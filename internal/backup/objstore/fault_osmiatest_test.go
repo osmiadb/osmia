@@ -348,4 +348,31 @@ func TestFileStoreDurabilityAcrossLoseUnsynced(t *testing.T) {
 			t.Fatalf("ListIncomplete after LoseUnsynced = %+v, %v; want [%v]", inc, err, up.UploadID)
 		}
 	})
+
+	t.Run("put_recovers_after_destination_cleared", func(t *testing.T) {
+		rec, st := openRecorded(t)
+		key1 := testBlobKey(t, "meta", "before-clear")
+		key2 := testBlobKey(t, "meta", "after-clear")
+		if err := st.Put(t.Context(), key1, []byte("first")); err != nil {
+			t.Fatalf("first Put: %v", err)
+		}
+		if err := vfs.RemoveAll(rec, "/backup/shards"); err != nil {
+			t.Fatalf("RemoveAll shards: %v", err)
+		}
+		if err := vfs.RemoveAll(rec, "/backup/.tmp"); err != nil {
+			t.Fatalf("RemoveAll .tmp: %v", err)
+		}
+		if err := st.Put(t.Context(), key2, []byte("second")); err != nil {
+			t.Fatalf("second Put after clear: %v", err)
+		}
+		got, err := st.Get(t.Context(), key2)
+		if err != nil || string(got) != "second" {
+			t.Fatalf("Get after clear = %q, %v; want second", got, err)
+		}
+		after := crashOpen(t, rec)
+		gotAfter, err := after.Get(t.Context(), key2)
+		if err != nil || string(gotAfter) != "second" {
+			t.Fatalf("Get after clear + LoseUnsynced = %q, %v; want second", gotAfter, err)
+		}
+	})
 }

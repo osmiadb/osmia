@@ -200,11 +200,11 @@ func (e noProxyEntry) matches(host, port string) bool {
 	}
 	if e.prefix.IsValid() {
 		addr, err := netip.ParseAddr(host)
-		return err == nil && e.prefix.Contains(addr)
+		return err == nil && (e.prefix.Contains(addr) || e.prefix.Contains(addr.Unmap()))
 	}
 	if e.addr.IsValid() {
 		addr, err := netip.ParseAddr(host)
-		return err == nil && addr == e.addr
+		return err == nil && addr.Unmap() == e.addr
 	}
 	if e.domain == "" {
 		return false
@@ -231,18 +231,31 @@ func parseNoProxy(raw string) []noProxyEntry {
 		host := part
 		port := ""
 		if h, p, err := net.SplitHostPort(part); err == nil {
+			if h == "" {
+				continue
+			}
 			host, port = h, p
 		}
 		if addr, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
-			entries = append(entries, noProxyEntry{addr: addr, port: port})
+			entries = append(entries, noProxyEntry{addr: addr.Unmap(), port: port})
 			continue
 		}
-		dom := strings.TrimPrefix(strings.ToLower(host), ".")
+		dom := strings.ToLower(host)
+		dom = strings.TrimPrefix(dom, "*.")
+		dom = strings.TrimPrefix(dom, ".")
 		if dom != "" {
 			entries = append(entries, noProxyEntry{domain: dom, port: port})
 		}
 	}
 	return entries
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Unmap().IsLoopback()
 }
 
 func parseProxyURL(raw string) (*url.URL, error) {
@@ -284,6 +297,9 @@ func proxyFuncFromLookup(lookup func(string) (string, bool)) (func(*http.Request
 			return nil, nil
 		}
 		host := req.URL.Hostname()
+		if isLoopbackHost(host) {
+			return nil, nil
+		}
 		port := req.URL.Port()
 		if port == "" {
 			switch req.URL.Scheme {
@@ -402,11 +418,9 @@ func resolveS3Credentials(
 	var creds aws.CredentialsProvider
 	var err error
 	switch {
-	case profile != "" && sharedCfg != nil:
-		creds, err = env.resolveFromProfile(sharedCfg)
 	case staticCreds != nil:
 		creds = staticCreds
-	case webTokenFile != "" || envRoleARN != "":
+	case webTokenFile != "":
 		creds, err = env.resolveWebIdentity(webTokenFile, envRoleARN, lookupString(lookup, "AWS_ROLE_SESSION_NAME"))
 	case sharedCfg != nil && hasProfileCreds(sharedCfg):
 		creds, err = env.resolveFromProfile(sharedCfg)

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"path"
 	"slices"
 	"strconv"
@@ -37,8 +38,10 @@ type fileStore struct {
 
 	// dirMu serializes top-down directory creation and parent SyncDir calls so
 	// concurrent writers never observe a newly created ancestor before its
-	// parent directory entry is durable. syncedDirs records a directory path
-	// only after its parent directory SyncDir succeeds.
+	// parent directory entry is durable. syncedDirs caches only bounded
+	// structural directories whose parent entry SyncDir has succeeded;
+	// ensureDir always calls Stat before consulting syncedDirs and evicts a
+	// missing entry together with its descendants.
 	dirMu      sync.Mutex
 	syncedDirs map[string]struct{}
 
@@ -667,9 +670,10 @@ func (f *fileStore) ensureParent(op Op, key backupfmt.ObjectKey) error {
 }
 
 // ensureDir creates each missing directory segment in dirRel one level at a
-// time and syncs its parent directory before descending. It never infers
-// parent-entry durability from Stat; a segment is recorded in syncedDirs only
-// after SyncDir of its parent succeeds.
+// time and syncs its parent directory before descending. It always Stats each
+// segment so externally removed directories are recreated and re-synced;
+// syncedDirs only skips redundant parent SyncDir calls for existing bounded
+// structural directories.
 func (f *fileStore) ensureDir(op Op, key opt.Val[backupfmt.ObjectKey], dirRel string) error {
 	cleaned := path.Clean(dirRel)
 	if cleaned == "." || cleaned == "" {
@@ -683,34 +687,64 @@ func (f *fileStore) ensureDir(op Op, key opt.Val[backupfmt.ObjectKey], dirRel st
 		if cur != "." {
 			next = cur + "/" + seg
 		}
-		if _, ok := f.syncedDirs[next]; ok {
-			cur = next
-			continue
-		}
 		info, err := f.root.Stat(next)
 		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
 				return storeErr(op, key, opt.None[int](), mapFileErr(err))
 			}
+			f.forgetSyncedDirLocked(next)
 			if merr := f.root.MkdirAll(next); merr != nil {
 				return storeErr(op, key, opt.None[int](), mapFileErr(merr))
 			}
 		} else if !info.IsDir() {
+			f.forgetSyncedDirLocked(next)
 			return storeErr(op, key, opt.None[int](), errIOFailure)
+		} else if _, ok := f.syncedDirs[next]; ok {
+			cur = next
+			continue
 		}
 		if serr := f.root.SyncDir(cur); serr != nil {
 			return storeErr(op, key, opt.None[int](), mapFileErr(serr))
 		}
-		f.syncedDirs[next] = struct{}{}
+		if isCacheableDir(next) {
+			f.syncedDirs[next] = struct{}{}
+		}
 		cur = next
 	}
 	return nil
 }
 
-func (f *fileStore) forgetSyncedDir(dirRel string) {
-	f.dirMu.Lock()
-	delete(f.syncedDirs, path.Clean(dirRel))
-	f.dirMu.Unlock()
+// isCacheableDir reports whether dirRel is a bounded structural directory
+// whose parent entry durability may be cached in syncedDirs. Per-upload
+// directories under ".tmp/" and per-base directories under
+// "shards/<id>/bases/" are excluded so syncedDirs stays O(shards).
+func isCacheableDir(dirRel string) bool {
+	switch dirRel {
+	case tmpDirName, "watermarks", "shards":
+		return true
+	}
+	rest, ok := strings.CutPrefix(dirRel, "shards/")
+	if !ok {
+		return false
+	}
+	shard, sub, hasSub := strings.Cut(rest, "/")
+	if !hasSub {
+		return shard != ""
+	}
+	switch sub {
+	case "objects", "bases", "wal":
+		return true
+	default:
+		return false
+	}
+}
+
+func (f *fileStore) forgetSyncedDirLocked(dirRel string) {
+	cleaned := path.Clean(dirRel)
+	prefix := cleaned + "/"
+	maps.DeleteFunc(f.syncedDirs, func(k string, _ struct{}) bool {
+		return k == cleaned || strings.HasPrefix(k, prefix)
+	})
 }
 
 func (f *fileStore) syncParent(rel string) error {
@@ -737,7 +771,6 @@ func (f *fileStore) removeUploadDir(dirRel string) error {
 	if err := f.root.Remove(dirRel); err != nil {
 		return err
 	}
-	f.forgetSyncedDir(dirRel)
 	return nil
 }
 

@@ -43,6 +43,11 @@ func (s fakeAuthSnap) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
 	te, ok := s.tokens[id]
 	return te, ok
 }
+func (fakeAuthSnap) IssuerByID(ids.ObjectID) (authz.IssuerEntry, bool) {
+	return authz.IssuerEntry{}, false
+}
+func (fakeAuthSnap) IssuersByClaim(string) []authz.IssuerEntry              { return nil }
+func (fakeAuthSnap) Issuers() []authz.IssuerEntry                           { return nil }
 func (s fakeAuthSnap) ExpandRoles(direct []authz.RoleName) []authz.RoleName { return direct }
 func (s fakeAuthSnap) HasPrivilege(roles []authz.RoleName, req authz.RequiredPrivilege) bool {
 	if slices.Contains(roles, authz.RoleAdmin()) {

@@ -781,30 +781,15 @@ func (k *keyOfInteractive) committed(c *idempotency.Counter) {
 }
 
 // FenceCallerOf converts the principal identity of dc into a validated
-// keyspace.FenceCaller. Static token principals record the token name,
-// loopback principals record the zero FenceCaller, and JWT principals fail
-// with UNIMPLEMENTED because JWT subject recording is not implemented.
+// keyspace.FenceCaller. Static token principals record the token name, JWT
+// principals record the paired issuer name and subject, and loopback
+// principals record the zero FenceCaller.
 func FenceCallerOf(dc auth.DataTxCap) (keyspace.FenceCaller, error) {
 	cred, ok := dc.Principal().Credential().Get()
 	if !ok {
 		return keyspace.FenceCaller{}, nil
 	}
-	type callerResult struct {
-		caller keyspace.FenceCaller
-		err    error
-	}
-	r := cred.Match(authz.CredentialCases[callerResult]{
-		StaticToken: func(s authz.StaticTokenCredential) callerResult {
-			caller, err := keyspace.NewFenceCaller(opt.Some(s.Name.String()), opt.None[string](), opt.None[string]())
-			return callerResult{caller: caller, err: err}
-		},
-		JWT: func(authz.JWTCredential) callerResult {
-			return callerResult{
-				err: dberr.New(reasons.Unimplemented, "this server does not run FENCE TENANT for a JWT principal because JWT subject recording on tenant fences is not implemented"),
-			}
-		},
-	})
-	return r.caller, r.err
+	return cred.FenceCaller()
 }
 
 func (it *Session[S]) admit(s *snapshots.Handle, token fencetoken.Digest, dc auth.DataTxCap) error {

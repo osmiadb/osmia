@@ -38,6 +38,11 @@ func (s stubSnap) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
 	te, ok := s.tokens[id]
 	return te, ok
 }
+func (stubSnap) IssuerByID(ids.ObjectID) (authz.IssuerEntry, bool) {
+	return authz.IssuerEntry{}, false
+}
+func (stubSnap) IssuersByClaim(string) []authz.IssuerEntry { return nil }
+func (stubSnap) Issuers() []authz.IssuerEntry              { return nil }
 func (s stubSnap) ExpandRoles(direct []authz.RoleName) []authz.RoleName {
 	out := slices.Clone(direct)
 	for _, r := range direct {

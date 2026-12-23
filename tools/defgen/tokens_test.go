@@ -113,7 +113,7 @@ func TestRejectsAnItemThatGivesAnIdentifierOfTheTableOfTokens(t *testing.T) {
 		},
 		{
 			name: "a view that gives Cases",
-			edit: edit(systemViewsPath, `name: "roles"`, `name: "cases"`),
+			edit: edit(systemViewsPath, "views {\n  name: \"roles\"\n", "views {\n  name: \"cases\"\n"),
 			want: "defs/systemviews.txtpb: the view system.cases gives the Go identifier Cases, which the Go code of the list also gives",
 		},
 	})

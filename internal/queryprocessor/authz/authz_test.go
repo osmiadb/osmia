@@ -170,7 +170,7 @@ func TestPrincipalFailsClosedAndClonesRoles(t *testing.T) {
 	if gen, ok := p.TokenGeneration().Get(); !ok || gen != 7 {
 		t.Fatalf("TokenGeneration = (%d, %t), want (7, true)", gen, ok)
 	}
-	if p.IssuerName().IsSome() || p.Subject().IsSome() {
+	if p.IssuerID().IsSome() || p.IssuerName().IsSome() || p.IssuerGeneration().IsSome() || p.Subject().IsSome() {
 		t.Fatal("static token principal reported JWT identity")
 	}
 	if p.Expired(exp.Add(-time.Nanosecond)) || !p.Expired(exp) {
@@ -181,7 +181,23 @@ func TestPrincipalFailsClosedAndClonesRoles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jwtCred, err := NewJWTCredential(iss, "sub-1")
+	sub, err := ParseSubject("sub-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewJWTCredential(0, iss, 3, sub); err == nil {
+		t.Fatal("NewJWTCredential accepted zero issuer ID")
+	}
+	if _, err := NewJWTCredential(11, IssuerName{}, 3, sub); err == nil {
+		t.Fatal("NewJWTCredential accepted empty issuer name")
+	}
+	if _, err := NewJWTCredential(11, iss, 0, sub); err == nil {
+		t.Fatal("NewJWTCredential accepted zero issuer generation")
+	}
+	if _, err := NewJWTCredential(11, iss, 3, Subject{}); err == nil {
+		t.Fatal("NewJWTCredential accepted zero subject")
+	}
+	jwtCred, err := NewJWTCredential(11, iss, 3, sub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,6 +212,38 @@ func TestPrincipalFailsClosedAndClonesRoles(t *testing.T) {
 	if jp.TokenID().IsSome() || jp.TokenName().IsSome() || jp.TokenGeneration().IsSome() {
 		t.Fatal("JWT principal must not report static token identity")
 	}
+	if id, ok := jp.IssuerID().Get(); !ok || id != ids.ObjectID(11) {
+		t.Fatalf("IssuerID = (%d, %t), want (11, true)", id, ok)
+	}
+	if name, ok := jp.IssuerName().Get(); !ok || name != iss {
+		t.Fatalf("IssuerName = (%v, %t), want (%v, true)", name, ok, iss)
+	}
+	if gen, ok := jp.IssuerGeneration().Get(); !ok || gen != 3 {
+		t.Fatalf("IssuerGeneration = (%d, %t), want (3, true)", gen, ok)
+	}
+	if gotSub, ok := jp.Subject().Get(); !ok || !gotSub.EqualString("sub-1") {
+		t.Fatalf("Subject mismatch: ok=%t", ok)
+	}
+	fcTok, err := cred.FenceCaller()
+	if err != nil {
+		t.Fatalf("static FenceCaller: %v", err)
+	}
+	if got, ok := fcTok.TokenName().Get(); !ok || got != "app_key" || fcTok.IssuerName().IsSome() || fcTok.Subject().IsSome() {
+		t.Fatalf("static FenceCaller = %+v", fcTok)
+	}
+	fcJWT, err := jwtCred.FenceCaller()
+	if err != nil {
+		t.Fatalf("JWT FenceCaller: %v", err)
+	}
+	if gotIss, ok := fcJWT.IssuerName().Get(); !ok || gotIss != "portal_auth" {
+		t.Fatalf("JWT FenceCaller issuer = (%q, %t)", gotIss, ok)
+	}
+	if gotSub, ok := fcJWT.Subject().Get(); !ok || gotSub != "sub-1" || fcJWT.TokenName().IsSome() {
+		t.Fatalf("JWT FenceCaller subject = (%q, %t), token=%+v", gotSub, ok, fcJWT.TokenName())
+	}
+	if _, err := (Credential{}).FenceCaller(); err == nil {
+		t.Fatal("zero Credential.FenceCaller succeeded")
+	}
 	lp, err := NewPrincipal(PrincipalSpec{
 		Scope: UnboundScope(),
 		Roles: []RoleName{RoleAdmin()},
@@ -203,8 +251,120 @@ func TestPrincipalFailsClosedAndClonesRoles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lp.TokenID().IsSome() || lp.TokenName().IsSome() || lp.TokenGeneration().IsSome() {
-		t.Fatal("loopback principal must not report static token identity")
+	if lp.TokenID().IsSome() || lp.TokenName().IsSome() || lp.TokenGeneration().IsSome() || lp.IssuerID().IsSome() || lp.IssuerGeneration().IsSome() || lp.Subject().IsSome() {
+		t.Fatal("loopback principal must not report static token or JWT identity")
+	}
+}
+
+func TestIssuerValueTypesAndSubjectRedaction(t *testing.T) {
+	if _, err := ParseIssuerClaim(""); err == nil {
+		t.Fatal("ParseIssuerClaim accepted empty")
+	}
+	if _, err := ParseIssuerClaim("\xff"); err == nil {
+		t.Fatal("ParseIssuerClaim accepted invalid UTF-8")
+	}
+	ic, err := ParseIssuerClaim("https://idp.example.com")
+	if err != nil || ic.IsZero() || ic.String() != "https://idp.example.com" {
+		t.Fatalf("ParseIssuerClaim = (%v, %v)", ic, err)
+	}
+	if !(IssuerClaim{}).IsZero() || !(Audience{}).IsZero() || !(ClaimKey{}).IsZero() || !(JWKSURL{}).IsZero() || !(Subject{}).IsZero() {
+		t.Fatal("zero issuer value types must report IsZero")
+	}
+	if _, err := ParseAudience(""); err == nil {
+		t.Fatal("ParseAudience accepted empty")
+	}
+	if _, err := ParseAudience("a\xfe"); err == nil {
+		t.Fatal("ParseAudience accepted invalid UTF-8")
+	}
+	if aud, err := ParseAudience("osmia-api"); err != nil || aud.String() != "osmia-api" {
+		t.Fatalf("ParseAudience = (%v, %v)", aud, err)
+	}
+	if _, err := ParseClaimKey(""); err == nil {
+		t.Fatal("ParseClaimKey accepted empty")
+	}
+	if _, err := ParseClaimKey("k\xff"); err == nil {
+		t.Fatal("ParseClaimKey accepted invalid UTF-8")
+	}
+	if ck, err := ParseClaimKey("osmia.roles"); err != nil || ck.String() != "osmia.roles" {
+		t.Fatalf("ParseClaimKey = (%v, %v)", ck, err)
+	}
+
+	for _, raw := range []string{
+		"https://idp.example.com/.well-known/jwks.json",
+		"HTTPS://idp.example.com/jwks",
+		"http://localhost/jwks",
+		"http://localhost:8080/.well-known/jwks.json",
+		"http://127.0.0.1:8080/jwks",
+		"http://127.255.255.254/jwks",
+		"http://[::1]:8080/jwks",
+	} {
+		u, err := ParseJWKSURL(raw)
+		if err != nil || u.IsZero() || u.String() == "" {
+			t.Errorf("ParseJWKSURL(%q) = (%+v, %v), want valid", raw, u, err)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"https://bad\xff/jwks",
+		"https://bad-secret-host:badport/jwks",
+		"http://127.0.0.1/jwks\x00",
+		"https://user:pass@idp.example.com/jwks",
+		"https://user@idp.example.com/jwks",
+		"https://@idp.example.com/jwks",
+		"https://idp.example.com/jwks#frag",
+		"https://idp.example.com/jwks#",
+		"https:///jwks",
+		"https://",
+		"https:opaque",
+		"ftp://idp.example.com/jwks",
+		"http://idp.example.com/jwks",
+		"http://LOCALHOST/jwks",
+		"http://localhost.example.com/jwks",
+		"http://[::ffff:127.0.0.1]/jwks",
+		"http://[::1%25lo]/jwks",
+	} {
+		u, err := ParseJWKSURL(bad)
+		if err == nil {
+			t.Errorf("ParseJWKSURL(%q) succeeded with %+v, want error", bad, u)
+			continue
+		}
+		if bad != "" && strings.Contains(err.Error(), bad) {
+			t.Errorf("ParseJWKSURL(%q) error %q quoted raw input", bad, err.Error())
+		}
+	}
+
+	if _, err := ParseSubject(""); err == nil {
+		t.Fatal("ParseSubject accepted empty")
+	}
+	if _, err := ParseSubject("bad\xff"); err == nil {
+		t.Fatal("ParseSubject accepted invalid UTF-8")
+	}
+	if _, err := ParseSubject(strings.Repeat("a", SubjectMaxBytes+1)); err == nil {
+		t.Fatal("ParseSubject accepted 1025 bytes")
+	}
+	maxSub := strings.Repeat("é", SubjectMaxBytes/2)
+	sub, err := ParseSubject(maxSub)
+	if err != nil || sub.IsZero() || !sub.EqualString(maxSub) || sub.EqualString("other") || sub.CatalogText() != maxSub {
+		t.Fatalf("ParseSubject(max) mismatch: err=%v zero=%t", err, sub.IsZero())
+	}
+	secretSub, err := ParseSubject("secret-subject-value")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, out := range []string{
+		secretSub.String(),
+		secretSub.GoString(),
+		fmt.Sprintf("%v", secretSub),
+		fmt.Sprintf("%+v", secretSub),
+		fmt.Sprintf("%#v", secretSub),
+		fmt.Sprintf("%s", any(secretSub)),
+	} {
+		if out != redacted || strings.Contains(out, "secret-subject-value") {
+			t.Fatalf("Subject formatted as %q, want %q", out, redacted)
+		}
+	}
+	if audit := secretSub.ForAudit(); audit.IdentName() != "secret-subject-value" || audit.String() != "secret-subject-value" {
+		t.Fatalf("ForAudit mismatch: %q", audit.IdentName())
 	}
 }
 

@@ -473,7 +473,7 @@ func TestLinkTraversalUnprunedCTEsAndStartJob(t *testing.T) {
 	}
 }
 
-func TestAll34SystemViewCategories(t *testing.T) {
+func TestAll35SystemViewCategories(t *testing.T) {
 	counts := map[authz.SystemViewCategory]int{}
 	for _, v := range systemviews.All() {
 		cat := catalog.SystemViewSpecOf(v).Category
@@ -485,7 +485,7 @@ func TestAll34SystemViewCategories(t *testing.T) {
 	want := map[authz.SystemViewCategory]int{
 		authz.Category1A: 11,
 		authz.Category1B: 4,
-		authz.Category2:  11,
+		authz.Category2:  12,
 		authz.Category3A: 4,
 		authz.Category3B: 2,
 		authz.Category4:  2,
@@ -495,14 +495,18 @@ func TestAll34SystemViewCategories(t *testing.T) {
 			t.Errorf("category %d has %d views, want %d", cat, counts[cat], n)
 		}
 	}
-	if len(systemviews.All()) != 34 {
-		t.Fatalf("total system views = %d, want 34", len(systemviews.All()))
+	if len(systemviews.All()) != 35 {
+		t.Fatalf("total system views = %d, want 35", len(systemviews.All()))
 	}
 	// Verify unbuilt system views still return Sysviews requirements before UNIMPLEMENTED.
 	pc, _ := newPrivCatalog(t)
 	b, err := bindPriv(t, pc, "SELECT * FROM system.token_issuers", Request{Query: true})
 	if reasonOf(err) != reasons.Unimplemented || len(b.Sysviews) != 1 || b.Sysviews[0].Category != authz.Category1B {
 		t.Fatalf("system.token_issuers = (%+v, %v), want Category1B + UNIMPLEMENTED", b.Sysviews, err)
+	}
+	bs, err := bindPriv(t, pc, "SELECT * FROM system.token_issuer_stats", Request{Query: true})
+	if reasonOf(err) != reasons.Unimplemented || len(bs.Sysviews) != 1 || bs.Sysviews[0].Category != authz.Category2 {
+		t.Fatalf("system.token_issuer_stats = (%+v, %v), want Category2 + UNIMPLEMENTED", bs.Sysviews, err)
 	}
 }
 

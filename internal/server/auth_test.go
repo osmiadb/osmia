@@ -79,6 +79,11 @@ func (s stubAuthSnap) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
 	te, ok := s.tokens[id]
 	return te, ok
 }
+func (stubAuthSnap) IssuerByID(ids.ObjectID) (authz.IssuerEntry, bool) {
+	return authz.IssuerEntry{}, false
+}
+func (stubAuthSnap) IssuersByClaim(string) []authz.IssuerEntry { return nil }
+func (stubAuthSnap) Issuers() []authz.IssuerEntry              { return nil }
 func (s stubAuthSnap) ExpandRoles(direct []authz.RoleName) []authz.RoleName {
 	seen := map[authz.RoleName]bool{}
 	var out []authz.RoleName
@@ -459,7 +464,11 @@ func TestAuthInterceptorFailClosedAndSecretFree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jwtCred, err := authz.NewJWTCredential(issuer, "sub1")
+	sub, err := authz.ParseSubject("sub1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwtCred, err := authz.NewJWTCredential(1, issuer, 1, sub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -963,7 +972,11 @@ func TestTenantScopedEntryCapReturnsPermissionDeniedBeforeObjectLookup(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		jwtCred, err := authz.NewJWTCredential(issuer, "sub1")
+		sub, err := authz.ParseSubject("sub1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		jwtCred, err := authz.NewJWTCredential(1, issuer, 1, sub)
 		if err != nil {
 			t.Fatal(err)
 		}

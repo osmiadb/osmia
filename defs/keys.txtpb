@@ -166,10 +166,10 @@ kinds {
 kinds {
   name: "issuer"
   tag: "10"
-  parts: "unspecified parts"
+  parts: "issuer ID"
   value: "The settings of the token issuer"
   description: "One token issuer"
-  encodings: "opaque"
+  encodings: "uint"
   class: KEY_CLASS_CATALOG
 }
 kinds {

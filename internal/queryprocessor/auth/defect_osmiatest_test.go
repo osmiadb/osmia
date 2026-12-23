@@ -25,6 +25,11 @@ func (emptyDefectSnapshot) LookupTokenByDigest(authz.TokenDigest) (authz.TokenEn
 func (emptyDefectSnapshot) TokenByID(ids.ObjectID) (authz.TokenEntry, bool) {
 	return authz.TokenEntry{}, false
 }
+func (emptyDefectSnapshot) IssuerByID(ids.ObjectID) (authz.IssuerEntry, bool) {
+	return authz.IssuerEntry{}, false
+}
+func (emptyDefectSnapshot) IssuersByClaim(string) []authz.IssuerEntry            { return nil }
+func (emptyDefectSnapshot) Issuers() []authz.IssuerEntry                         { return nil }
 func (emptyDefectSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName { return direct }
 func (emptyDefectSnapshot) HasPrivilege([]authz.RoleName, authz.RequiredPrivilege) bool {
 	return false
@@ -35,7 +40,11 @@ func TestSysviewIgnoresScopeDefect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cred, err := authz.NewJWTCredential(iss, "u1")
+	sub, err := authz.ParseSubject("u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred, err := authz.NewJWTCredential(1, iss, 1, sub)
 	if err != nil {
 		t.Fatal(err)
 	}

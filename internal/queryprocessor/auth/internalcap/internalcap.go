@@ -45,6 +45,11 @@ func (loopbackSnapshot) LookupTokenByDigest(authz.TokenDigest) (authz.TokenEntry
 func (loopbackSnapshot) TokenByID(ids.ObjectID) (authz.TokenEntry, bool) {
 	return authz.TokenEntry{}, false
 }
+func (loopbackSnapshot) IssuerByID(ids.ObjectID) (authz.IssuerEntry, bool) {
+	return authz.IssuerEntry{}, false
+}
+func (loopbackSnapshot) IssuersByClaim(string) []authz.IssuerEntry            { return nil }
+func (loopbackSnapshot) Issuers() []authz.IssuerEntry                         { return nil }
 func (loopbackSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName { return direct }
 func (loopbackSnapshot) HasPrivilege(roles []authz.RoleName, _ authz.RequiredPrivilege) bool {
 	return slices.Contains(roles, authz.RoleAdmin())

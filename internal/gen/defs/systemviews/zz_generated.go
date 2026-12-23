@@ -56,45 +56,46 @@ func Lookup(name string) (View, bool) {
 
 // All returns every view, in the order of the list.
 func All() []View {
-	return []View{Server, Cluster, Shards, Settings, Schemas, Types, Tables, TableStats, TableTenants, TenantFences, Columns, AutoIncrements, Indexes, Links, Constraints, Streams, StreamStats, StreamTenants, Queues, QueueStats, QueueTenants, Consumers, ConsumerStats, ConsumerTenants, Outbox, Schedules, ScheduleStats, Jobs, Queries, StatementStats, Tokens, TokenIssuers, Roles, Grants}
+	return []View{Server, Cluster, Shards, Settings, Schemas, Types, Tables, TableStats, TableTenants, TenantFences, Columns, AutoIncrements, Indexes, Links, Constraints, Streams, StreamStats, StreamTenants, Queues, QueueStats, QueueTenants, Consumers, ConsumerStats, ConsumerTenants, Outbox, Schedules, ScheduleStats, Jobs, Queries, StatementStats, Tokens, TokenIssuers, TokenIssuerStats, Roles, Grants}
 }
 
 // The views of the list, in the order of the list.
 var (
-	Server          = View{1}  // system.server
-	Cluster         = View{2}  // system.cluster
-	Shards          = View{3}  // system.shards
-	Settings        = View{4}  // system.settings
-	Schemas         = View{5}  // system.schemas
-	Types           = View{6}  // system.types
-	Tables          = View{7}  // system.tables
-	TableStats      = View{8}  // system.table_stats
-	TableTenants    = View{9}  // system.table_tenants
-	TenantFences    = View{10} // system.tenant_fences
-	Columns         = View{11} // system.columns
-	AutoIncrements  = View{12} // system.auto_increments
-	Indexes         = View{13} // system.indexes
-	Links           = View{14} // system.links
-	Constraints     = View{15} // system.constraints
-	Streams         = View{16} // system.streams
-	StreamStats     = View{17} // system.stream_stats
-	StreamTenants   = View{18} // system.stream_tenants
-	Queues          = View{19} // system.queues
-	QueueStats      = View{20} // system.queue_stats
-	QueueTenants    = View{21} // system.queue_tenants
-	Consumers       = View{22} // system.consumers
-	ConsumerStats   = View{23} // system.consumer_stats
-	ConsumerTenants = View{24} // system.consumer_tenants
-	Outbox          = View{25} // system.outbox
-	Schedules       = View{26} // system.schedules
-	ScheduleStats   = View{27} // system.schedule_stats
-	Jobs            = View{28} // system.jobs
-	Queries         = View{29} // system.queries
-	StatementStats  = View{30} // system.statement_stats
-	Tokens          = View{31} // system.tokens
-	TokenIssuers    = View{32} // system.token_issuers
-	Roles           = View{33} // system.roles
-	Grants          = View{34} // system.grants
+	Server           = View{1}  // system.server
+	Cluster          = View{2}  // system.cluster
+	Shards           = View{3}  // system.shards
+	Settings         = View{4}  // system.settings
+	Schemas          = View{5}  // system.schemas
+	Types            = View{6}  // system.types
+	Tables           = View{7}  // system.tables
+	TableStats       = View{8}  // system.table_stats
+	TableTenants     = View{9}  // system.table_tenants
+	TenantFences     = View{10} // system.tenant_fences
+	Columns          = View{11} // system.columns
+	AutoIncrements   = View{12} // system.auto_increments
+	Indexes          = View{13} // system.indexes
+	Links            = View{14} // system.links
+	Constraints      = View{15} // system.constraints
+	Streams          = View{16} // system.streams
+	StreamStats      = View{17} // system.stream_stats
+	StreamTenants    = View{18} // system.stream_tenants
+	Queues           = View{19} // system.queues
+	QueueStats       = View{20} // system.queue_stats
+	QueueTenants     = View{21} // system.queue_tenants
+	Consumers        = View{22} // system.consumers
+	ConsumerStats    = View{23} // system.consumer_stats
+	ConsumerTenants  = View{24} // system.consumer_tenants
+	Outbox           = View{25} // system.outbox
+	Schedules        = View{26} // system.schedules
+	ScheduleStats    = View{27} // system.schedule_stats
+	Jobs             = View{28} // system.jobs
+	Queries          = View{29} // system.queries
+	StatementStats   = View{30} // system.statement_stats
+	Tokens           = View{31} // system.tokens
+	TokenIssuers     = View{32} // system.token_issuers
+	TokenIssuerStats = View{33} // system.token_issuer_stats
+	Roles            = View{34} // system.roles
+	Grants           = View{35} // system.grants
 )
 
 // Column is a column of a view or of the rows of a statement. Code outside
@@ -202,6 +203,8 @@ type Handlers[C, V any] interface {
 	Tokens(v View) Reader[C, TokensRow[V]]
 	// TokenIssuers returns what reads system.token_issuers.
 	TokenIssuers(v View) Reader[C, TokenIssuersRow[V]]
+	// TokenIssuerStats returns what reads system.token_issuer_stats.
+	TokenIssuerStats(v View) Reader[C, TokenIssuerStatsRow[V]]
 	// Roles returns what reads system.roles.
 	Roles(v View) Reader[C, RolesRow[V]]
 	// Grants returns what reads system.grants.
@@ -243,8 +246,9 @@ func NewReaders[C, V any](impl Handlers[C, V]) Readers[C, V] {
 	t.r[30] = values(impl.StatementStats(StatementStats))
 	t.r[31] = values(impl.Tokens(Tokens))
 	t.r[32] = values(impl.TokenIssuers(TokenIssuers))
-	t.r[33] = values(impl.Roles(Roles))
-	t.r[34] = values(impl.Grants(Grants))
+	t.r[33] = values(impl.TokenIssuerStats(TokenIssuerStats))
+	t.r[34] = values(impl.Roles(Roles))
+	t.r[35] = values(impl.Grants(Grants))
 	return t
 }
 
@@ -970,19 +974,36 @@ func (r TokensRow[V]) Values() []V {
 //
 //exhaustruct:enforce
 type TokenIssuersRow[V any] struct {
+	Name        V // name STRING
+	Issuer      V // issuer STRING
+	JwksUrl     V // jwks_url STRING
+	Audience    V // audience STRING
+	Subject     V // subject Nullable(STRING)
+	Roles       V // roles Array(STRING)
+	RoleClaim   V // role_claim Nullable(STRING)
+	TenantType  V // tenant_type Nullable(STRING)
+	TenantClaim V // tenant_claim Nullable(STRING)
+}
+
+// Values returns the values of the row, in the order of the columns.
+func (r TokenIssuersRow[V]) Values() []V {
+	return []V{r.Name, r.Issuer, r.JwksUrl, r.Audience, r.Subject, r.Roles, r.RoleClaim, r.TenantType, r.TenantClaim}
+}
+
+// TokenIssuerStatsRow is a row of system.token_issuer_stats, with one field for each column. The linter
+// exhaustruct fails on a literal of it that does not set every field.
+//
+//exhaustruct:enforce
+type TokenIssuerStatsRow[V any] struct {
 	Name             V // name STRING
-	Issuer           V // issuer STRING
-	JwksUrl          V // jwks_url STRING
-	Audience         V // audience STRING
-	RoleClaim        V // role_claim STRING
-	TenantClaim      V // tenant_claim STRING
+	NodeId           V // node_id STRING
 	JwksFetchFailing V // jwks_fetch_failing BOOL
 	JwksFetchedAt    V // jwks_fetched_at Nullable(TIMESTAMP)
 }
 
 // Values returns the values of the row, in the order of the columns.
-func (r TokenIssuersRow[V]) Values() []V {
-	return []V{r.Name, r.Issuer, r.JwksUrl, r.Audience, r.RoleClaim, r.TenantClaim, r.JwksFetchFailing, r.JwksFetchedAt}
+func (r TokenIssuerStatsRow[V]) Values() []V {
+	return []V{r.Name, r.NodeId, r.JwksFetchFailing, r.JwksFetchedAt}
 }
 
 // RolesRow is a row of system.roles, with one field for each column. The linter
@@ -1439,10 +1460,17 @@ var viewTable = [...]viewEntry{
 		{name: "issuer", typeName: "STRING", typ: sqltypes.String, description: "The value of the claim `iss` that the server checks"},
 		{name: "jwks_url", typeName: "STRING", typ: sqltypes.String, description: "The URL from which the server fetches the public keys (JWKS)"},
 		{name: "audience", typeName: "STRING", typ: sqltypes.String, description: "The value of the claim `aud` that the server checks"},
-		{name: "role_claim", typeName: "STRING", typ: sqltypes.String, description: "The name of the claim from which the server takes the role"},
-		{name: "tenant_claim", typeName: "STRING", typ: sqltypes.String, description: "The name of the claim from which the server takes the tenant ID"},
-		{name: "jwks_fetch_failing", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether the last fetch of the public keys (JWKS) failed. The server goes on checking with the keys that it has"},
-		{name: "jwks_fetched_at", typeName: "Nullable(TIMESTAMP)", typ: sqltypes.Timestamp, nullable: true, description: "The last time at which a fetch of the public keys succeeded. `NULL` when none has succeeded yet"},
+		{name: "subject", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The exact `sub` claim required when set. `NULL` when any non-empty `sub` is accepted"},
+		{name: "roles", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The allowlist of roles that this issuer may grant"},
+		{name: "role_claim", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The top-level claim intersected with `roles`. `NULL` when all `roles` are granted"},
+		{name: "tenant_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant type that tokens from this issuer are bound to, as `<schema>.<type>`. `NULL` when unbound"},
+		{name: "tenant_claim", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The top-level claim holding the tenant ID. `NULL` when unbound"},
+	}},
+	{name: "token_issuer_stats", columns: []Column{
+		{name: "name", typeName: "STRING", typ: sqltypes.String, description: "The name of the issuer"},
+		{name: "node_id", typeName: "STRING", typ: sqltypes.String, description: "The ID of the node (`'local'` when `--node-id` is not set on a single node)"},
+		{name: "jwks_fetch_failing", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether the last fetch of the public keys (JWKS) failed on the node. The node keeps verifying with the keys that it has"},
+		{name: "jwks_fetched_at", typeName: "Nullable(TIMESTAMP)", typ: sqltypes.Timestamp, nullable: true, description: "The last time at which a fetch of the public keys succeeded on the node. `NULL` when none has succeeded yet"},
 	}},
 	{name: "roles", columns: []Column{
 		{name: "name", typeName: "STRING", typ: sqltypes.String, description: "The name of the role"},
@@ -1460,7 +1488,7 @@ var viewTable = [...]viewEntry{
 }
 
 // Count is the number of the views of the list.
-const Count = 34
+const Count = 35
 
 // viewTable has one entry for each view, after the entry of the zero View.
 var _ *[Count + 1]viewEntry = &viewTable
@@ -1475,40 +1503,41 @@ func (v View) IdentName() string { return viewTable[v.i].name }
 //
 //exhaustruct:enforce
 type Cases[V any] struct {
-	Server          V
-	Cluster         V
-	Shards          V
-	Settings        V
-	Schemas         V
-	Types           V
-	Tables          V
-	TableStats      V
-	TableTenants    V
-	TenantFences    V
-	Columns         V
-	AutoIncrements  V
-	Indexes         V
-	Links           V
-	Constraints     V
-	Streams         V
-	StreamStats     V
-	StreamTenants   V
-	Queues          V
-	QueueStats      V
-	QueueTenants    V
-	Consumers       V
-	ConsumerStats   V
-	ConsumerTenants V
-	Outbox          V
-	Schedules       V
-	ScheduleStats   V
-	Jobs            V
-	Queries         V
-	StatementStats  V
-	Tokens          V
-	TokenIssuers    V
-	Roles           V
-	Grants          V
+	Server           V
+	Cluster          V
+	Shards           V
+	Settings         V
+	Schemas          V
+	Types            V
+	Tables           V
+	TableStats       V
+	TableTenants     V
+	TenantFences     V
+	Columns          V
+	AutoIncrements   V
+	Indexes          V
+	Links            V
+	Constraints      V
+	Streams          V
+	StreamStats      V
+	StreamTenants    V
+	Queues           V
+	QueueStats       V
+	QueueTenants     V
+	Consumers        V
+	ConsumerStats    V
+	ConsumerTenants  V
+	Outbox           V
+	Schedules        V
+	ScheduleStats    V
+	Jobs             V
+	Queries          V
+	StatementStats   V
+	Tokens           V
+	TokenIssuers     V
+	TokenIssuerStats V
+	Roles            V
+	Grants           V
 }
 
 // Table holds one value of V for each view of the list.
@@ -1551,8 +1580,9 @@ func NewTable[V any](c Cases[V]) Table[V] {
 		30: c.StatementStats,
 		31: c.Tokens,
 		32: c.TokenIssuers,
-		33: c.Roles,
-		34: c.Grants,
+		33: c.TokenIssuerStats,
+		34: c.Roles,
+		35: c.Grants,
 	}}
 }
 
@@ -1628,8 +1658,10 @@ func (v View) Match[R any](c Cases[R]) R {
 	case 32:
 		return c.TokenIssuers
 	case 33:
-		return c.Roles
+		return c.TokenIssuerStats
 	case 34:
+		return c.Roles
+	case 35:
 		return c.Grants
 	}
 	var zero R

@@ -29,6 +29,7 @@ func FuzzDecodeKeyspaceKeys(f *testing.F) {
 	addErr(func() ([]byte, error) { return keyspace.TenantFenceKey(tenant) })
 	addErr(func() ([]byte, error) { return keyspace.TenantFenceKey(noTenant) })
 	f.Add(keyspace.TokenKey(6))
+	f.Add(keyspace.IssuerKey(6))
 	f.Add([]byte{})
 	f.Add([]byte{0xff, 0xff})
 
@@ -90,6 +91,14 @@ func fuzzKeyspaceKeyDecoders(t *testing.T, data []byte) {
 			fuzzcheck.SameBytes(t, "token key", data, keyspace.TokenKey(id))
 		}
 	}
+	{
+		var id ids.ObjectID
+		var err error
+		fuzzcheck.Alloc(t, n, func() { id, err = keyspace.DecodeIssuerKey(data) })
+		if err == nil {
+			fuzzcheck.SameBytes(t, "issuer key", data, keyspace.IssuerKey(id))
+		}
+	}
 }
 
 func checkCanonicalKey(t *testing.T, what string, data []byte, reencode func() ([]byte, error)) {
@@ -121,12 +130,22 @@ func FuzzDecodeTenantFence(f *testing.F) {
 	f.Add([]byte{})
 	f.Add(make([]byte, 56))
 	f.Add(make([]byte, 58))
+	f.Add(append([]byte{0x02}, make([]byte, 56)...))
+	f.Add(append([]byte{0x03}, make([]byte, 56)...))
 	f.Add(append([]byte{0x04}, make([]byte, 56)...))
+	f.Add(append([]byte{0x05}, make([]byte, 56)...))
+	f.Add(append([]byte{0x07}, make([]byte, 56)...))
 	f.Add(append(append([]byte{0x01}, make([]byte, 56)...), 0x00))
 	f.Add(append(append([]byte{0x01}, make([]byte, 56)...), 0x81, 0x00, 'a'))
 	f.Add(append(append([]byte{0x01}, make([]byte, 56)...), 0x01, 0xff))
-	f.Add(append(append([]byte{0x02}, make([]byte, 56)...), 0x40))
-	f.Add(append(append([]byte{0x03}, make([]byte, 56)...), 0x01, 'a', 0x01, 'b', 0x00))
+	f.Add(append(append([]byte{0x02}, make([]byte, 56)...), 0x01, 'i'))
+	f.Add(append(append([]byte{0x03}, make([]byte, 56)...), 0x01, 'a', 0x01, 'b'))
+	f.Add(append(append([]byte{0x06}, make([]byte, 56)...), 0x01, 'i', 0x01, 's'))
+	f.Add(append(append([]byte{0x06}, make([]byte, 56)...), 0x01, 'i', 0x81, 0x00, 's'))
+	f.Add(append(append([]byte{0x06}, make([]byte, 56)...), 0x01, 'i', 0x01, 0xff))
+	f.Add(append(append([]byte{0x06}, make([]byte, 56)...), 0x01, 'i', 0x01, 's', 0x00))
+	f.Add(append(append([]byte{0x06}, make([]byte, 56)...), 0x01, 'i', 0x80, 0x01, 'a'))
+	f.Add(append(append([]byte{0x06}, make([]byte, 56)...), 0x01, 'i', 0x80, 0x81, 0x00, 'a'))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		var v keyspace.TenantFence
 		var err error

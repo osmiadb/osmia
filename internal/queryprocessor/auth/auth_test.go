@@ -48,6 +48,14 @@ func (s memSnapshot) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
 	return authz.TokenEntry{}, false
 }
 
+func (memSnapshot) IssuerByID(ids.ObjectID) (authz.IssuerEntry, bool) {
+	return authz.IssuerEntry{}, false
+}
+
+func (memSnapshot) IssuersByClaim(string) []authz.IssuerEntry { return nil }
+
+func (memSnapshot) Issuers() []authz.IssuerEntry { return nil }
+
 func (s memSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName {
 	seen := map[authz.RoleName]bool{}
 	var out []authz.RoleName
@@ -337,7 +345,11 @@ func TestVerifyLiveCredentialAndZeroCapabilities(t *testing.T) {
 	wantAuthCause(t, "expired static token after boundary", af, authfailures.TokenExpired)
 
 	iss := mustName(t, authz.ParseIssuerName, "idp")
-	jwtCred, err := authz.NewJWTCredential(iss, "sub-exp")
+	sub, err := authz.ParseSubject("sub-exp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwtCred, err := authz.NewJWTCredential(1, iss, 1, sub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -641,7 +653,11 @@ func TestAuthorizeCatalogTxAllowsUnboundNonAdminAndDeniesBoundAdmin(t *testing.T
 		t.Fatal(err)
 	}
 	iss := mustName(t, authz.ParseIssuerName, "idp")
-	jwtCred, err := authz.NewJWTCredential(iss, "sub-admin")
+	sub, err := authz.ParseSubject("sub-admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwtCred, err := authz.NewJWTCredential(1, iss, 1, sub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -837,7 +853,11 @@ func TestAuthorizeScopeAndSysviews(t *testing.T) {
 		t.Fatal(err)
 	}
 	iss := mustName(t, authz.ParseIssuerName, "idp")
-	jwtCred, err := authz.NewJWTCredential(iss, "sub-1")
+	sub, err := authz.ParseSubject("sub-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwtCred, err := authz.NewJWTCredential(1, iss, 1, sub)
 	if err != nil {
 		t.Fatal(err)
 	}

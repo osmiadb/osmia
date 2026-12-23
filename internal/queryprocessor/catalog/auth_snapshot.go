@@ -334,6 +334,21 @@ func (s AuthSnapshot) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
 	return entry, ok
 }
 
+// IssuerByID looks up an external JWT token issuer by its catalog ids.ObjectID.
+func (s AuthSnapshot) IssuerByID(ids.ObjectID) (authz.IssuerEntry, bool) {
+	return authz.IssuerEntry{}, false
+}
+
+// IssuersByClaim returns the external JWT token issuers matching iss.
+func (s AuthSnapshot) IssuersByClaim(string) []authz.IssuerEntry {
+	return nil
+}
+
+// Issuers returns all registered external JWT token issuers.
+func (s AuthSnapshot) Issuers() []authz.IssuerEntry {
+	return nil
+}
+
 // ExpandRoles returns the sorted deduplicated effective role closure for direct.
 func (s AuthSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName {
 	return ExpandRoleClosure(s.roles, direct)

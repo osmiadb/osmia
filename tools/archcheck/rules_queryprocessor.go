@@ -353,6 +353,7 @@ var queryprocessorComponents = map[string]Component{
 	},
 	"queryprocessor/authz": {
 		MayUse: []string{
+			"format/keyspace",
 			"queryprocessor/types",
 			"queryprocessor/types/tenant",
 		},

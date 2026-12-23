@@ -63,7 +63,7 @@ func isDataPkgType(p, n string) bool {
 	case fencetokenPkg:
 		return n == "Digest" || n == "StaticDigest" || n == "BearerSecret"
 	case authzPkg:
-		return n == "TokenDigest"
+		return n == "TokenDigest" || n == "Subject"
 	case "net/http":
 		return n == "Header"
 	case apiV1Pkg:
@@ -117,6 +117,8 @@ func isSafeCall(fn *types.Func) bool {
 			return (k.name == "EventText" || k.name == "EventBytes") && (fn.Name() == "Len" || fn.Name() == "IsEmpty") ||
 				k.name == "StreamEvent" && fn.Name() == "Size" ||
 				k.name == "Ticket" && fn.Name() == "LSN"
+		case authzPkg:
+			return k.name == "Subject" && fn.Name() == "ForAudit"
 		case apiV1Pkg:
 			return k.name == "StepResult" && (fn.Name() == "GetMatchedCount" || fn.Name() == "GetChangedCount")
 		}

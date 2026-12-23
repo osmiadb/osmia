@@ -571,6 +571,11 @@ func (s fenceTestAuthSnapshot) TokenByID(id ids.ObjectID) (authz.TokenEntry, boo
 	}
 	return authz.TokenEntry{}, false
 }
+func (fenceTestAuthSnapshot) IssuerByID(ids.ObjectID) (authz.IssuerEntry, bool) {
+	return authz.IssuerEntry{}, false
+}
+func (fenceTestAuthSnapshot) IssuersByClaim(string) []authz.IssuerEntry              { return nil }
+func (fenceTestAuthSnapshot) Issuers() []authz.IssuerEntry                           { return nil }
 func (s fenceTestAuthSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName { return direct }
 func (s fenceTestAuthSnapshot) HasPrivilege(roles []authz.RoleName, _ authz.RequiredPrivilege) bool {
 	return slices.Contains(roles, authz.RoleAdmin())
@@ -616,7 +621,11 @@ func jwtDataTxCap(t *testing.T, tn tenant.Key, issuer, subject string) auth.Data
 	if err != nil {
 		t.Fatal(err)
 	}
-	cred, err := authz.NewJWTCredential(issName, subject)
+	sub, err := authz.ParseSubject(subject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred, err := authz.NewJWTCredential(1, issName, 1, sub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -662,7 +671,7 @@ func (f *fenceTest) fenceRows() []fenceViewRow {
 	return out
 }
 
-func (f *fenceTest) wantSingleFenceCaller(what, wantFenceID string, wantToken opt.Val[string]) fenceViewRow {
+func (f *fenceTest) wantSingleFenceCaller(what, wantFenceID string, wantToken, wantIssuer, wantSubject opt.Val[string]) fenceViewRow {
 	f.t.Helper()
 	rows := f.fenceRows()
 	if len(rows) != 1 {
@@ -672,16 +681,21 @@ func (f *fenceTest) wantSingleFenceCaller(what, wantFenceID string, wantToken op
 	if wantFenceID != "" && row.fenceID != wantFenceID {
 		f.t.Fatalf("%s: fence_id = %s, want %s", what, row.fenceID, wantFenceID)
 	}
-	if tok, ok := wantToken.Get(); ok {
-		if row.tokenName.IsNull() || row.tokenName.AsString() != tok {
-			f.t.Fatalf("%s: token_name = %v, want %q", what, row.tokenName, tok)
+	check := func(col string, val types.Value, want opt.Val[string]) {
+		f.t.Helper()
+		if s, ok := want.Get(); ok {
+			if val.IsNull() || val.AsString() != s {
+				f.t.Fatalf("%s: %s = %v, want %q", what, col, val, s)
+			}
+			return
 		}
-	} else if !row.tokenName.IsNull() {
-		f.t.Fatalf("%s: token_name = %v, want NULL", what, row.tokenName)
+		if !val.IsNull() {
+			f.t.Fatalf("%s: %s = %v, want NULL", what, col, val)
+		}
 	}
-	if !row.issuerName.IsNull() || !row.subject.IsNull() {
-		f.t.Fatalf("%s: issuer=%v subject=%v, want NULL, NULL", what, row.issuerName, row.subject)
-	}
+	check("token_name", row.tokenName, wantToken)
+	check("token_issuer_name", row.issuerName, wantIssuer)
+	check("subject", row.subject, wantSubject)
 	return row
 }
 
@@ -707,18 +721,20 @@ func TestFenceCallerThreadedAcrossBatchAndInteractive(t *testing.T) {
 		}
 	}
 
+	noStr := opt.None[string]()
+
 	// Batch path: static token recorded, same-token idempotent preserves, REPLACE/FORCE overwrite.
 	runBatch("batch fence", staticTokenDataTxCap(t, f.l, f.tn, "ops_batch", 1), ta, "FENCE TENANT")
-	first := f.wantSingleFenceCaller("batch fence", "", opt.Some("ops_batch"))
+	first := f.wantSingleFenceCaller("batch fence", "", opt.Some("ops_batch"), noStr, noStr)
 
 	runBatch("batch idempotent fence", staticTokenDataTxCap(t, f.l, f.tn, "ops_other", 2), ta, "FENCE TENANT")
-	f.wantSingleFenceCaller("batch idempotent fence", first.fenceID, opt.Some("ops_batch"))
+	f.wantSingleFenceCaller("batch idempotent fence", first.fenceID, opt.Some("ops_batch"), noStr, noStr)
 
 	runBatch("batch replace", staticTokenDataTxCap(t, f.l, f.tn, "ops_replace", 3), tb, "FENCE TENANT REPLACE '"+first.fenceID+"'")
-	second := f.wantSingleFenceCaller("batch replace", "", opt.Some("ops_replace"))
+	second := f.wantSingleFenceCaller("batch replace", "", opt.Some("ops_replace"), noStr, noStr)
 
 	runBatch("batch force", staticTokenDataTxCap(t, f.l, f.tn, "ops_force", 4), tc, "FENCE TENANT FORCE")
-	f.wantSingleFenceCaller("batch force", "", opt.Some("ops_force"))
+	f.wantSingleFenceCaller("batch force", "", opt.Some("ops_force"), noStr, noStr)
 	if second.fenceID == f.fenceRows()[0].fenceID {
 		t.Fatal("batch force kept old fence_id")
 	}
@@ -730,29 +746,29 @@ func TestFenceCallerThreadedAcrossBatchAndInteractive(t *testing.T) {
 
 	// Loopback batch leaves all caller columns NULL.
 	runBatch("batch loopback fence", internalcap.MintLoopbackDataTx(), ta, "FENCE TENANT")
-	f.wantSingleFenceCaller("batch loopback fence", "", opt.None[string]())
+	f.wantSingleFenceCaller("batch loopback fence", "", noStr, noStr, noStr)
 	runBatch("batch loopback unfence", internalcap.MintLoopbackDataTx(), ta, "UNFENCE TENANT")
 
 	// Interactive path: static token recorded, same-token idempotent preserves, REPLACE/FORCE overwrite.
 	if err := f.execInteractive(staticTokenDataTxCap(t, f.l, f.tn, "ops_tx", 5), ta, step("FENCE TENANT")); err != nil {
 		t.Fatalf("interactive fence: %v", err)
 	}
-	txFirst := f.wantSingleFenceCaller("interactive fence", "", opt.Some("ops_tx"))
+	txFirst := f.wantSingleFenceCaller("interactive fence", "", opt.Some("ops_tx"), noStr, noStr)
 
 	if err := f.execInteractive(staticTokenDataTxCap(t, f.l, f.tn, "ops_tx_other", 6), ta, step("FENCE TENANT")); err != nil {
 		t.Fatalf("interactive idempotent fence: %v", err)
 	}
-	f.wantSingleFenceCaller("interactive idempotent fence", txFirst.fenceID, opt.Some("ops_tx"))
+	f.wantSingleFenceCaller("interactive idempotent fence", txFirst.fenceID, opt.Some("ops_tx"), noStr, noStr)
 
 	if err := f.execInteractive(staticTokenDataTxCap(t, f.l, f.tn, "ops_tx_replace", 7), tb, step("FENCE TENANT REPLACE '"+txFirst.fenceID+"'")); err != nil {
 		t.Fatalf("interactive replace: %v", err)
 	}
-	txSecond := f.wantSingleFenceCaller("interactive replace", "", opt.Some("ops_tx_replace"))
+	txSecond := f.wantSingleFenceCaller("interactive replace", "", opt.Some("ops_tx_replace"), noStr, noStr)
 
 	if err := f.execInteractive(staticTokenDataTxCap(t, f.l, f.tn, "ops_tx_force", 8), td, step("FENCE TENANT FORCE")); err != nil {
 		t.Fatalf("interactive force: %v", err)
 	}
-	txThird := f.wantSingleFenceCaller("interactive force", "", opt.Some("ops_tx_force"))
+	txThird := f.wantSingleFenceCaller("interactive force", "", opt.Some("ops_tx_force"), noStr, noStr)
 	if txThird.fenceID == txSecond.fenceID {
 		t.Fatal("interactive force kept old fence_id")
 	}
@@ -762,12 +778,13 @@ func TestFenceCallerThreadedAcrossBatchAndInteractive(t *testing.T) {
 	if err := f.execInteractive(internalcap.MintLoopbackDataTx(), ta, step("FENCE TENANT")); err != nil {
 		t.Fatalf("interactive loopback fence: %v", err)
 	}
-	f.wantSingleFenceCaller("interactive loopback fence", "", opt.None[string]())
+	f.wantSingleFenceCaller("interactive loopback fence", "", noStr, noStr, noStr)
 	runBatch("cleanup unfence", internalcap.MintLoopbackDataTx(), ta, "UNFENCE TENANT")
 
-	// JWT principal succeeds on non-fence operations on both batch and
-	// interactive paths, while FENCE TENANT fails with UNIMPLEMENTED.
+	// JWT principal succeeds on non-fence and fence operations on both batch
+	// and interactive paths, canonically recording (token_issuer_name, subject).
 	jwtCap := jwtDataTxCap(t, f.tn, "idp", "alice")
+	jwtOtherCap := jwtDataTxCap(t, f.tn, "idp_other", "bob")
 	var none fencetoken.Digest
 	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("SELECT 1")}, Auth: DataBatch(jwtCap)}); err != nil {
 		t.Fatalf("batch SELECT 1 with JWT principal: %v", err)
@@ -795,10 +812,26 @@ func TestFenceCallerThreadedAcrossBatchAndInteractive(t *testing.T) {
 	if got := f.fenceRows(); len(got) != 0 {
 		t.Fatalf("after JWT interactive UNFENCE TENANT FORCE got %v, want empty", got)
 	}
-	_, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("FENCE TENANT")}, Fence: ta, Auth: DataBatch(jwtCap)})
-	wantReason(t, "batch FENCE TENANT with JWT principal", err, reasons.Unimplemented)
-	wantReason(t, "interactive FENCE TENANT with JWT principal", f.execInteractive(jwtCap, ta, step("FENCE TENANT")), reasons.Unimplemented)
-	if got := f.fenceRows(); len(got) != 0 {
-		t.Fatalf("rejected JWT requests fenced tenant: %v", got)
+
+	runBatch("batch JWT fence", jwtCap, ta, "FENCE TENANT")
+	jwtFirst := f.wantSingleFenceCaller("batch JWT fence", "", noStr, opt.Some("idp"), opt.Some("alice"))
+	runBatch("batch JWT idempotent fence", jwtOtherCap, ta, "FENCE TENANT")
+	f.wantSingleFenceCaller("batch JWT idempotent fence", jwtFirst.fenceID, noStr, opt.Some("idp"), opt.Some("alice"))
+	runBatch("batch JWT replace", jwtOtherCap, tb, "FENCE TENANT REPLACE '"+jwtFirst.fenceID+"'")
+	f.wantSingleFenceCaller("batch JWT replace", "", noStr, opt.Some("idp_other"), opt.Some("bob"))
+	runBatch("batch JWT cleanup unfence", internalcap.MintLoopbackDataTx(), tb, "UNFENCE TENANT")
+
+	if err := f.execInteractive(jwtCap, ta, step("FENCE TENANT")); err != nil {
+		t.Fatalf("interactive JWT fence: %v", err)
 	}
+	jwtTxFirst := f.wantSingleFenceCaller("interactive JWT fence", "", noStr, opt.Some("idp"), opt.Some("alice"))
+	if err := f.execInteractive(jwtOtherCap, ta, step("FENCE TENANT")); err != nil {
+		t.Fatalf("interactive JWT idempotent fence: %v", err)
+	}
+	f.wantSingleFenceCaller("interactive JWT idempotent fence", jwtTxFirst.fenceID, noStr, opt.Some("idp"), opt.Some("alice"))
+	if err := f.execInteractive(jwtOtherCap, tb, step("FENCE TENANT REPLACE '"+jwtTxFirst.fenceID+"'")); err != nil {
+		t.Fatalf("interactive JWT replace: %v", err)
+	}
+	f.wantSingleFenceCaller("interactive JWT replace", "", noStr, opt.Some("idp_other"), opt.Some("bob"))
+	runBatch("interactive JWT cleanup unfence", internalcap.MintLoopbackDataTx(), tb, "UNFENCE TENANT")
 }

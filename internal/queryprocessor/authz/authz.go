@@ -6,17 +6,21 @@
 // # Invariants
 //
 //   - Zero values of Scope, Credential, Principal, RoleName, TokenName,
-//     IssuerName, PrivilegeTarget, and SysviewMode represent missing or invalid
-//     values and fail closed in every authorization check.
+//     IssuerName, IssuerClaim, Audience, ClaimKey, JWKSURL, Subject,
+//     AuditSubject, PrivilegeTarget, and SysviewMode represent missing or
+//     invalid values and fail closed in every authorization check.
 //   - RoleName, TokenName, and IssuerName implement dberr.Named. Their s
 //     fields are unexported and populated only by ParseRoleName,
 //     ParseTokenName, ParseIssuerName, or the built-in role constructors, all
 //     satisfying types.CheckName.
-//   - TokenDigest holds an unexported [32]byte digest and defines redacted
-//     String and GoString methods so digest bytes do not leak through
-//     formatting.
-//   - Static tokens are identified by their catalog ids.ObjectID and never by
-//     name.
+//   - TokenDigest holds an unexported [32]byte digest and Subject holds an
+//     unexported validated sub string; both define redacted String and
+//     GoString methods so their bytes do not leak through formatting.
+//     Subject.ForAudit produces AuditSubject (implementing dberr.Named) solely
+//     for audit events and is restricted by msgcheck to internal/queryprocessor.
+//   - Static tokens and external JWT issuers are identified by their catalog
+//     ids.ObjectID plus their distinct TokenGeneration or IssuerGeneration,
+//     never by name alone.
 //   - Principal keeps all fields unexported, holds only direct roles (which
 //     authorization checks expand against the live Snapshot), clones its role
 //     slice on construction and read, and represents static-token vs JWT
@@ -38,13 +42,15 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// TokenGeneration counts alterations of one static token ID or token issuer
-// ID. A dropped and recreated object receives a new ID starting at generation 1.
+// TokenGeneration counts alterations of one static token ID. A dropped and
+// recreated static token receives a new ID starting at generation 1. External
+// JWT issuers use IssuerGeneration.
 type TokenGeneration uint64
 
 // RoleName is a validated role identifier.
@@ -245,8 +251,10 @@ type StaticTokenCredential struct {
 
 // JWTCredential identifies an authenticated external JWT.
 type JWTCredential struct {
-	Issuer  IssuerName
-	Subject string
+	IssuerID         ids.ObjectID
+	Issuer           IssuerName
+	IssuerGeneration IssuerGeneration
+	Subject          Subject
 }
 
 func (c StaticTokenCredential) acceptCredential(v credentialVisitor) { v.staticToken(c) }
@@ -276,12 +284,40 @@ func NewStaticTokenCredential(id ids.ObjectID, name TokenName, gen TokenGenerati
 	return Credential{impl: StaticTokenCredential{ID: id, Name: name, Generation: gen}}, nil
 }
 
-// NewJWTCredential builds a Credential for a JWT issuer and subject.
-func NewJWTCredential(issuer IssuerName, subject string) (Credential, error) {
-	if issuer == (IssuerName{}) || subject == "" {
-		return Credential{}, errors.New("JWT credential requires an issuer name and non-empty subject")
+// NewJWTCredential builds a Credential for an external JWT issuer and subject.
+func NewJWTCredential(issuerID ids.ObjectID, issuer IssuerName, gen IssuerGeneration, subject Subject) (Credential, error) {
+	if issuerID == 0 || issuer == (IssuerName{}) || gen == 0 || subject.IsZero() {
+		return Credential{}, errors.New("JWT credential requires an issuer ID, issuer name, issuer generation, and non-empty subject")
 	}
-	return Credential{impl: JWTCredential{Issuer: issuer, Subject: subject}}, nil
+	return Credential{impl: JWTCredential{
+		IssuerID:         issuerID,
+		Issuer:           issuer,
+		IssuerGeneration: gen,
+		Subject:          subject,
+	}}, nil
+}
+
+// FenceCaller converts c into a validated keyspace.FenceCaller for tenant
+// fence persistence. A zero Credential returns an error.
+func (c Credential) FenceCaller() (keyspace.FenceCaller, error) {
+	if !c.Valid() {
+		return keyspace.FenceCaller{}, errors.New("credential is invalid")
+	}
+	type callerResult struct {
+		caller keyspace.FenceCaller
+		err    error
+	}
+	r := c.Match(CredentialCases[callerResult]{
+		StaticToken: func(s StaticTokenCredential) callerResult {
+			caller, err := keyspace.NewFenceCaller(opt.Some(s.Name.String()), opt.None[string](), opt.None[string]())
+			return callerResult{caller: caller, err: err}
+		},
+		JWT: func(j JWTCredential) callerResult {
+			caller, err := keyspace.NewFenceCaller(opt.None[string](), opt.Some(j.Issuer.String()), opt.Some(j.Subject.CatalogText()))
+			return callerResult{caller: caller, err: err}
+		},
+	})
+	return r.caller, r.err
 }
 
 // Valid reports whether c holds a constructed credential variant.
@@ -394,6 +430,18 @@ func (p Principal) TokenGeneration() opt.Val[TokenGeneration] {
 	})
 }
 
+// IssuerID returns the token issuer catalog ID when p authenticated with a JWT.
+func (p Principal) IssuerID() opt.Val[ids.ObjectID] {
+	c, ok := p.cred.Get()
+	if !ok {
+		return opt.None[ids.ObjectID]()
+	}
+	return c.Match(CredentialCases[opt.Val[ids.ObjectID]]{
+		StaticToken: func(StaticTokenCredential) opt.Val[ids.ObjectID] { return opt.None[ids.ObjectID]() },
+		JWT:         func(j JWTCredential) opt.Val[ids.ObjectID] { return opt.Some(j.IssuerID) },
+	})
+}
+
 // IssuerName returns the token issuer name when p authenticated with a JWT.
 func (p Principal) IssuerName() opt.Val[IssuerName] {
 	c, ok := p.cred.Get()
@@ -406,15 +454,27 @@ func (p Principal) IssuerName() opt.Val[IssuerName] {
 	})
 }
 
-// Subject returns the JWT sub claim when p authenticated with a JWT.
-func (p Principal) Subject() opt.Val[string] {
+// IssuerGeneration returns the token issuer generation when p authenticated with a JWT.
+func (p Principal) IssuerGeneration() opt.Val[IssuerGeneration] {
 	c, ok := p.cred.Get()
 	if !ok {
-		return opt.None[string]()
+		return opt.None[IssuerGeneration]()
 	}
-	return c.Match(CredentialCases[opt.Val[string]]{
-		StaticToken: func(StaticTokenCredential) opt.Val[string] { return opt.None[string]() },
-		JWT:         func(j JWTCredential) opt.Val[string] { return opt.Some(j.Subject) },
+	return c.Match(CredentialCases[opt.Val[IssuerGeneration]]{
+		StaticToken: func(StaticTokenCredential) opt.Val[IssuerGeneration] { return opt.None[IssuerGeneration]() },
+		JWT:         func(j JWTCredential) opt.Val[IssuerGeneration] { return opt.Some(j.IssuerGeneration) },
+	})
+}
+
+// Subject returns the validated JWT sub claim when p authenticated with a JWT.
+func (p Principal) Subject() opt.Val[Subject] {
+	c, ok := p.cred.Get()
+	if !ok {
+		return opt.None[Subject]()
+	}
+	return c.Match(CredentialCases[opt.Val[Subject]]{
+		StaticToken: func(StaticTokenCredential) opt.Val[Subject] { return opt.None[Subject]() },
+		JWT:         func(j JWTCredential) opt.Val[Subject] { return opt.Some(j.Subject) },
 	})
 }
 
@@ -866,6 +926,9 @@ type Snapshot interface {
 	AuthEnabled() bool
 	LookupTokenByDigest(digest TokenDigest) (TokenEntry, bool)
 	TokenByID(id ids.ObjectID) (TokenEntry, bool)
+	IssuerByID(id ids.ObjectID) (IssuerEntry, bool)
+	IssuersByClaim(iss string) []IssuerEntry
+	Issuers() []IssuerEntry
 	ExpandRoles(direct []RoleName) []RoleName
 	// HasPrivilege reports whether the effective roles hold req.
 	// Callers pass the role slice already expanded by ExpandRoles.

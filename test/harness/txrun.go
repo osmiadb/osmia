@@ -3,8 +3,6 @@ package harness
 import (
 	"bytes"
 	"context"
-	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -154,7 +152,7 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 			}
 			ops = parsed
 		}
-		surfaces, serr := buildTokenLeakSurfaces(res, ops, shardCommits, encodedCommits, logLines)
+		surfaces, serr := buildTokenLeakSurfaces(res, shardCommits, encodedCommits, logLines)
 		if serr != nil {
 			err = errors.Join(err, fmt.Errorf("encode token-leak surfaces: %w", serr))
 			return
@@ -583,7 +581,7 @@ func bucketFramesByShard(frames []commitlog.FrameEntry) (map[ids.ShardID][]commi
 	return byShard, nil
 }
 
-func buildTokenLeakSurfaces(res *Result, ops []history.Op, rawCommits, encodedCommits []check.NamedBytes, logLines []check.LogLine) (check.TokenLeakSurfaces, error) {
+func buildTokenLeakSurfaces(res *Result, rawCommits, encodedCommits []check.NamedBytes, logLines []check.LogLine) (check.TokenLeakSurfaces, error) {
 	surfaces := check.TokenLeakSurfaces{
 		Logs: logLines,
 	}
@@ -612,41 +610,6 @@ func buildTokenLeakSurfaces(res *Result, ops []history.Op, rawCommits, encodedCo
 		surfaces.Commits = append(surfaces.Commits, check.NamedBytes{Name: fileCommits, Data: cb.Bytes()})
 		for _, cm := range res.Commits {
 			surfaces.Commits = append(surfaces.Commits, check.NamedBytes{Name: fmt.Sprintf("lsn-%d", cm.LSN), Data: cm.Data})
-		}
-	}
-	for _, op := range ops {
-		if op.Error != "" {
-			surfaces.ErrorMetadata = append(surfaces.ErrorMetadata, check.NamedBytes{
-				Name: fmt.Sprintf("op-%d-error", op.ID),
-				Data: []byte(op.Error),
-			})
-		}
-		if op.Response == nil {
-			continue
-		}
-		for j, sr := range op.Response.Results {
-			for _, re := range sr.RowErrors {
-				b, err := json.Marshal(re, jsontext.AllowInvalidUTF8(true))
-				if err != nil {
-					return check.TokenLeakSurfaces{}, fmt.Errorf("encode row error of op %d step %d row %d: %w", op.ID, j, re.RowIndex, err)
-				}
-				surfaces.ErrorMetadata = append(surfaces.ErrorMetadata, check.NamedBytes{
-					Name: fmt.Sprintf("op-%d-stmt-%d-row-%d", op.ID, j, re.RowIndex),
-					Data: b,
-				})
-			}
-		}
-		if op.Request != nil && slices.ContainsFunc(op.Request.Steps(), func(st history.Step) bool {
-			return strings.Contains(strings.ToLower(st.SQL), "system.")
-		}) {
-			b, err := json.Marshal(op.Response, jsontext.AllowInvalidUTF8(true))
-			if err != nil {
-				return check.TokenLeakSurfaces{}, fmt.Errorf("encode system view response of op %d: %w", op.ID, err)
-			}
-			surfaces.SystemViews = append(surfaces.SystemViews, check.NamedBytes{
-				Name: fmt.Sprintf("op-%d-system-view", op.ID),
-				Data: b,
-			})
 		}
 	}
 	return surfaces, nil

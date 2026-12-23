@@ -178,7 +178,7 @@ func TestALeaderThatStopsLeadingEndsItsRequests(t *testing.T) {
 			}
 			c.sim.Isolate(1)
 			// The end of the term releases the snapshot of the transaction.
-			if err := c.sim.WaitUntil(ctx, func() bool { return sh.adj.Load() == nil && sh.proc.Snapshots().Len() == 0 }); err != nil {
+			if err := c.sim.WaitUntil(ctx, func() bool { return sh.currentAdj() == nil && sh.proc.Snapshots().Len() == 0 }); err != nil {
 				t.Fatalf("wait until node 1 stops leading shard %q and releases the snapshots of its Processor: %v", shardA, err)
 			}
 			_, err := it.Execute(queryprocessor.Step{SQL: "SELECT v FROM kv"})
@@ -216,13 +216,13 @@ func TestAWriteThatReadSharedTablesNeedsTheLeaderOfShard0(t *testing.T) {
 		defer cancel()
 		if err := c.sim.WaitUntil(ctx, func() bool {
 			id, ok := g0.ReadyLeader()
-			return ok && id == 2 && n1.global.adj.Load() == nil
+			return ok && id == 2 && n1.global.currentAdj() == nil
 		}); err != nil {
 			t.Fatalf("move the leadership of Shard 0 to node 2: %v", err)
 		}
 		sh := n1.byID[ids.ShardID(shardA)]
 		key := []byte("node test key")
-		adj := sh.adj.Load()
+		adj := sh.currentAdj()
 		appended := adj.AppendedLSN()
 		_, err := shardAdjudicator{termAdjudicator{n: n1, sh: sh}}.Commit(ctx, commitrequest.Request{
 			Tenant:             refTenantOf(ta),
@@ -281,7 +281,7 @@ func TestTheEndOfATermEndsAQueryAcrossTheTenantsThatReadsTheShard(t *testing.T) 
 		ctx, cancel := c.within(time.Minute)
 		defer cancel()
 		rows := &pausingRows{pause: func() {
-			term := sh.adj.Load()
+			term := sh.currentAdj()
 			if err := g.Transfer(2); err != nil {
 				t.Fatal(err)
 			}
@@ -293,7 +293,7 @@ func TestTheEndOfATermEndsAQueryAcrossTheTenantsThatReadsTheShard(t *testing.T) 
 		}}
 		err := p1.Query(ctx, tenant.Key{}, "CROSS TENANT SELECT id FROM kv", nil, rows)
 		wantLeaderUnavailable(t, "a query across the tenants after one of its shards stopped leading", err)
-		if n1.meta.adj.Load() == nil {
+		if n1.meta.currentAdj() == nil {
 			t.Fatal("node 1 stopped leading Meta")
 		}
 	})

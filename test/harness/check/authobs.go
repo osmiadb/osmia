@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -20,11 +21,18 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
+type eventTargetEntry struct {
+	schema  string
+	name    string
+	isQueue bool
+}
+
 type authObsSnapshot struct {
 	lsn    logentry.LSN
 	at     time.Time
 	snap   catalog.AuthSnapshot
 	tokens []authz.TokenEntry
+	events []eventTargetEntry
 }
 
 // buildAuthObs reconstructs non-secret per-operation AuthObservation entries
@@ -76,11 +84,16 @@ func buildAuthObs(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, 
 		for _, name := range slices.Sorted(maps.Keys(liveTokens)) {
 			tokens = append(tokens, liveTokens[name])
 		}
+		events, err := snapshotEventTargets(authKV)
+		if err != nil {
+			return nil, fmt.Errorf("buildAuthObs load event targets at LSN %d: %w", cm.LSN, err)
+		}
 		snaps = append(snaps, authObsSnapshot{
 			lsn:    cm.LSN,
 			at:     e.LeaderTime,
 			snap:   snap,
 			tokens: tokens,
+			events: events,
 		})
 	}
 	if len(snaps) == 0 {
@@ -264,7 +277,7 @@ func lookupToken(tokens []authz.TokenEntry, name string) (authz.TokenEntry, bool
 	return tokens[idx], true
 }
 
-func obsFromSnapshot(sn authObsSnapshot, obsAt time.Time, op history.Op, tokName string, privDenied bool) checkcore.AuthObservation {
+func obsFromSnapshot(sn authObsSnapshot, obsAt time.Time, op history.Op, tokName string, priv checkcore.PrivilegeOutcome) checkcore.AuthObservation {
 	entry, isLive := lookupToken(sn.tokens, tokName)
 	cred := checkcore.CredentialIncarnation{
 		RoleNames: slices.Clone(op.Request.RoleNames),
@@ -276,11 +289,11 @@ func obsFromSnapshot(sn authObsSnapshot, obsAt time.Time, op history.Op, tokName
 		cred.RoleNames = []string{entry.Role.String()}
 	}
 	return checkcore.AuthObservation{
-		Credential:      cred,
-		CatalogVersion:  sn.lsn,
-		ObservedAt:      obsAt,
-		TokenLive:       isLive,
-		PrivilegeDenied: privDenied,
+		Credential:     cred,
+		CatalogVersion: sn.lsn,
+		ObservedAt:     obsAt,
+		TokenLive:      isLive,
+		Privilege:      priv,
 	}
 }
 
@@ -303,13 +316,20 @@ func observeAuthOp(hi *checkcore.HistoryIndex, snaps []authObsSnapshot, startIdx
 			obsAt := snapObservedAt(hi, sn, upper)
 			entry, isLive := lookupToken(sn.tokens, tokName)
 			if !isLive {
-				return obsFromSnapshot(sn, obsAt, op, tokName, false)
+				return obsFromSnapshot(sn, obsAt, op, tokName, checkcore.PrivilegeAllowed)
 			}
 			if exp, ok := entry.ExpiresAt.Get(); ok {
+				intervalEnd := upperTime
+				if k < endIdx {
+					intervalEnd = snapObservedAt(hi, snaps[k+1], upper)
+					if !upperTime.IsZero() && upperTime.Before(intervalEnd) {
+						intervalEnd = upperTime
+					}
+				}
 				if !obsAt.Before(exp) {
-					expiredObs = opt.Some(obsFromSnapshot(sn, obsAt, op, tokName, false))
-				} else if k == endIdx && !upperTime.IsZero() && !upperTime.Before(exp) {
-					expiredObs = opt.Some(obsFromSnapshot(sn, upperTime, op, tokName, false))
+					expiredObs = opt.Some(obsFromSnapshot(sn, obsAt, op, tokName, checkcore.PrivilegeAllowed))
+				} else if !intervalEnd.IsZero() && !intervalEnd.Before(exp) {
+					expiredObs = opt.Some(obsFromSnapshot(sn, intervalEnd, op, tokName, checkcore.PrivilegeAllowed))
 				}
 			}
 		}
@@ -319,6 +339,7 @@ func observeAuthOp(hi *checkcore.HistoryIndex, snaps []authObsSnapshot, startIdx
 	}
 	if op.Outcome == history.Fail && op.Code == "permission_denied" {
 		first := max(startIdx, 0)
+		var notModelledObs opt.Val[checkcore.AuthObservation]
 		var nonAdminObs opt.Val[checkcore.AuthObservation]
 		for k := first; k <= endIdx; k++ {
 			sn := snaps[k]
@@ -328,12 +349,21 @@ func observeAuthOp(hi *checkcore.HistoryIndex, snaps []authObsSnapshot, startIdx
 				continue
 			}
 			roles := sn.snap.ExpandRoles([]authz.RoleName{entry.Role})
-			if isPrivilegeDenied(sn.snap, roles, hi.Statements, i) {
-				return obsFromSnapshot(sn, obsAt, op, tokName, true)
+			switch privilegeOutcome(sn, roles, hi.Statements, i) {
+			case checkcore.PrivilegeDenied:
+				return obsFromSnapshot(sn, obsAt, op, tokName, checkcore.PrivilegeDenied)
+			case checkcore.PrivilegeNotModelled:
+				if !notModelledObs.IsSome() {
+					notModelledObs = opt.Some(obsFromSnapshot(sn, obsAt, op, tokName, checkcore.PrivilegeNotModelled))
+				}
+			case checkcore.PrivilegeAllowed:
+				if !slices.Contains(roles, authz.RoleAdmin()) && !nonAdminObs.IsSome() {
+					nonAdminObs = opt.Some(obsFromSnapshot(sn, obsAt, op, tokName, checkcore.PrivilegeAllowed))
+				}
 			}
-			if !slices.Contains(roles, authz.RoleAdmin()) && !nonAdminObs.IsSome() {
-				nonAdminObs = opt.Some(obsFromSnapshot(sn, obsAt, op, tokName, false))
-			}
+		}
+		if obs, ok := notModelledObs.Get(); ok {
+			return obs
 		}
 		if obs, ok := nonAdminObs.Get(); ok {
 			return obs
@@ -344,111 +374,291 @@ func observeAuthOp(hi *checkcore.HistoryIndex, snaps []authObsSnapshot, startIdx
 	if obsAt.IsZero() {
 		obsAt = snapObservedAt(hi, sn, upper)
 	}
-	return obsFromSnapshot(sn, obsAt, op, tokName, false)
+	return obsFromSnapshot(sn, obsAt, op, tokName, checkcore.PrivilegeAllowed)
 }
 
-func isPrivilegeDenied(snap catalog.AuthSnapshot, roles []authz.RoleName, allStmts [][]syntax.Statement, i int) bool {
-	if i >= len(allStmts) {
-		return false
+type stmtPrivMode uint8
+
+const (
+	stmtPrivModelled stmtPrivMode = iota
+	stmtPrivUnmodelled
+)
+
+var statementPrivModes = statements.NewTable(statements.Cases[stmtPrivMode]{
+	Select:                 stmtPrivModelled,
+	Explain:                stmtPrivModelled,
+	Insert:                 stmtPrivModelled,
+	Update:                 stmtPrivModelled,
+	Delete:                 stmtPrivModelled,
+	TruncateTable:          stmtPrivModelled,
+	SetAutoIncrement:       stmtPrivUnmodelled,
+	Emit:                   stmtPrivModelled,
+	Cancel:                 stmtPrivUnmodelled,
+	Ack:                    stmtPrivUnmodelled,
+	Nak:                    stmtPrivUnmodelled,
+	Defer:                  stmtPrivUnmodelled,
+	Term:                   stmtPrivUnmodelled,
+	InsertIntoDeadLetters:  stmtPrivUnmodelled,
+	RedriveFromDeadLetters: stmtPrivUnmodelled,
+	DeleteFromDeadLetters:  stmtPrivUnmodelled,
+	SeekConsumer:           stmtPrivUnmodelled,
+	TruncateStream:         stmtPrivUnmodelled,
+	TruncateQueue:          stmtPrivUnmodelled,
+	TriggerSchedule:        stmtPrivUnmodelled,
+	PurgeTenant:            stmtPrivUnmodelled,
+	FenceTenant:            stmtPrivUnmodelled,
+	UnfenceTenant:          stmtPrivUnmodelled,
+	CreateSchema:           stmtPrivModelled,
+	DropSchema:             stmtPrivModelled,
+	CreateType:             stmtPrivModelled,
+	DropType:               stmtPrivModelled,
+	CreateTable:            stmtPrivModelled,
+	AlterTable:             stmtPrivModelled,
+	DropTable:              stmtPrivModelled,
+	CreateStream:           stmtPrivModelled,
+	AlterStream:            stmtPrivModelled,
+	DropStream:             stmtPrivModelled,
+	CreateQueue:            stmtPrivModelled,
+	AlterQueue:             stmtPrivModelled,
+	DropQueue:              stmtPrivModelled,
+	CreateConsumer:         stmtPrivModelled,
+	AlterConsumer:          stmtPrivModelled,
+	DropConsumer:           stmtPrivModelled,
+	CreateSchedule:         stmtPrivModelled,
+	AlterSchedule:          stmtPrivModelled,
+	DropSchedule:           stmtPrivModelled,
+	CreateRole:             stmtPrivModelled,
+	DropRole:               stmtPrivModelled,
+	Grant:                  stmtPrivModelled,
+	Revoke:                 stmtPrivModelled,
+	CreateToken:            stmtPrivModelled,
+	AlterToken:             stmtPrivModelled,
+	DropToken:              stmtPrivModelled,
+	CreateTokenIssuer:      stmtPrivUnmodelled,
+	AlterTokenIssuer:       stmtPrivUnmodelled,
+	DropTokenIssuer:        stmtPrivUnmodelled,
+	StartJob:               stmtPrivUnmodelled,
+	PauseJob:               stmtPrivUnmodelled,
+	ResumeJob:              stmtPrivUnmodelled,
+	KillJob:                stmtPrivUnmodelled,
+	PauseConsumer:          stmtPrivUnmodelled,
+	ResumeConsumer:         stmtPrivUnmodelled,
+	PauseQueue:             stmtPrivUnmodelled,
+	ResumeQueue:            stmtPrivUnmodelled,
+	PauseSchedule:          stmtPrivUnmodelled,
+	ResumeSchedule:         stmtPrivUnmodelled,
+	PauseOutbox:            stmtPrivUnmodelled,
+	ResumeOutbox:           stmtPrivUnmodelled,
+	DropOutbox:             stmtPrivUnmodelled,
+	KillQuery:              stmtPrivUnmodelled,
+	AlterCluster:           stmtPrivUnmodelled,
+	Begin:                  stmtPrivUnmodelled,
+	Commit:                 stmtPrivUnmodelled,
+	Rollback:               stmtPrivUnmodelled,
+	ExtendOn:               stmtPrivUnmodelled,
+})
+
+func combinePriv(a, b checkcore.PrivilegeOutcome) checkcore.PrivilegeOutcome {
+	if a == checkcore.PrivilegeDenied || b == checkcore.PrivilegeDenied {
+		return checkcore.PrivilegeDenied
+	}
+	if a == checkcore.PrivilegeNotModelled || b == checkcore.PrivilegeNotModelled {
+		return checkcore.PrivilegeNotModelled
+	}
+	return checkcore.PrivilegeAllowed
+}
+
+func privilegeOutcome(sn authObsSnapshot, roles []authz.RoleName, allStmts [][]syntax.Statement, i int) checkcore.PrivilegeOutcome {
+	if i >= len(allStmts) || len(allStmts[i]) == 0 {
+		return checkcore.PrivilegeNotModelled
 	}
 	hasAdmin := slices.Contains(roles, authz.RoleAdmin())
+	out := checkcore.PrivilegeAllowed
 	for _, st := range allStmts[i] {
-		if stmtDenied(snap, roles, hasAdmin, st) {
-			return true
+		out = combinePriv(out, stmtPriv(sn, roles, hasAdmin, st))
+		if out == checkcore.PrivilegeDenied {
+			return checkcore.PrivilegeDenied
 		}
 	}
-	return false
+	return out
 }
 
-func stmtDenied(snap catalog.AuthSnapshot, roles []authz.RoleName, hasAdmin bool, st syntax.Statement) bool {
+func stmtPriv(sn authObsSnapshot, roles []authz.RoleName, hasAdmin bool, st syntax.Statement) checkcore.PrivilegeOutcome {
+	if st == nil {
+		return checkcore.PrivilegeNotModelled
+	}
+	if statementPrivModes.Get(st.Kind()) == stmtPrivUnmodelled {
+		return checkcore.PrivilegeNotModelled
+	}
+	snap := sn.snap
 	switch s := st.(type) {
 	case *syntax.Explain:
-		return stmtDenied(snap, roles, hasAdmin, s.Statement)
+		return stmtPriv(sn, roles, hasAdmin, s.Statement)
 	case *syntax.Query:
+		out := checkcore.PrivilegeAllowed
+		if s.CrossTenant || len(s.With) > 0 {
+			out = checkcore.PrivilegeNotModelled
+		}
 		for _, sel := range s.Selects {
-			if sel == nil || sel.From == nil {
+			if sel == nil {
 				continue
 			}
-			tn, ok := sel.From.First.(*syntax.TableName)
-			if !ok || tn.Name == nil || tn.Name.Name == nil {
-				continue
+			if sel.From != nil {
+				if sel.From.Unnest != nil {
+					out = combinePriv(out, checkcore.PrivilegeNotModelled)
+				}
+				tn, ok := sel.From.First.(*syntax.TableName)
+				if !ok || tn.Name == nil || tn.Name.Name == nil {
+					out = combinePriv(out, checkcore.PrivilegeNotModelled)
+				} else if tn.Name.Schema != nil && tn.Name.Schema.Name == catalog.SystemName {
+					out = combinePriv(out, checkcore.PrivilegeNotModelled)
+				} else {
+					out = combinePriv(out, objectReqOutcome(snap, roles, authz.PrivSelect, authz.TableTarget, tn.Name))
+				}
 			}
-			if tn.Name.Schema != nil && tn.Name.Schema.Name == catalog.SystemName {
-				continue
-			}
-			if req, ok := objectReq(authz.PrivSelect, authz.TableTarget, tn.Name); ok && !snap.HasPrivilege(roles, req) {
-				return true
+			if selectHasUnmodelledExpr(sel) {
+				out = combinePriv(out, checkcore.PrivilegeNotModelled)
 			}
 		}
+		if orderHasUnmodelledExpr(s.OrderBy, s.OrderSwitch) || exprHasUnmodelled(s.Limit) {
+			out = combinePriv(out, checkcore.PrivilegeNotModelled)
+		}
+		return out
 	case *syntax.Insert:
-		if s.Table != nil {
-			if req, ok := objectReq(authz.PrivInsert, authz.TableTarget, s.Table); ok && !snap.HasPrivilege(roles, req) {
-				return true
+		if s.DeadLetters != nil {
+			return checkcore.PrivilegeNotModelled
+		}
+		out := objectReqOutcome(snap, roles, authz.PrivInsert, authz.TableTarget, s.Table)
+		if s.OnConflict != nil && !s.OnConflict.DoNothing {
+			out = combinePriv(out, objectReqOutcome(snap, roles, authz.PrivUpdate, authz.TableTarget, s.Table))
+			if exprHasColumnRef(s.OnConflict.Where) || assignmentsHaveColumnRef(s.OnConflict.Set) {
+				out = combinePriv(out, objectReqOutcome(snap, roles, authz.PrivSelect, authz.TableTarget, s.Table))
+			}
+			if exprHasUnmodelled(s.OnConflict.Where) || assignmentsHaveUnmodelled(s.OnConflict.Set) {
+				out = combinePriv(out, checkcore.PrivilegeNotModelled)
 			}
 		}
+		if len(s.Returning) > 0 {
+			out = combinePriv(out, objectReqOutcome(snap, roles, authz.PrivSelect, authz.TableTarget, s.Table))
+		}
+		if s.Query != nil {
+			out = combinePriv(out, stmtPriv(sn, roles, hasAdmin, s.Query))
+		}
+		return out
 	case *syntax.Update:
-		if s.Table != nil {
-			if req, ok := objectReq(authz.PrivUpdate, authz.TableTarget, s.Table); ok && !snap.HasPrivilege(roles, req) {
-				return true
-			}
+		out := objectReqOutcome(snap, roles, authz.PrivUpdate, authz.TableTarget, s.Table)
+		if exprHasColumnRef(s.Where) || assignmentsHaveColumnRef(s.Set) || orderHasColumnRef(s.OrderBy, s.OrderSwitch) || len(s.Returning) > 0 {
+			out = combinePriv(out, objectReqOutcome(snap, roles, authz.PrivSelect, authz.TableTarget, s.Table))
 		}
+		if exprHasUnmodelled(s.Where) || assignmentsHaveUnmodelled(s.Set) || orderHasUnmodelledExpr(s.OrderBy, s.OrderSwitch) || exprHasUnmodelled(s.Limit) {
+			out = combinePriv(out, checkcore.PrivilegeNotModelled)
+		}
+		return out
 	case *syntax.Delete:
-		if s.Table != nil {
-			if req, ok := objectReq(authz.PrivDelete, authz.TableTarget, s.Table); ok && !snap.HasPrivilege(roles, req) {
-				return true
-			}
+		if s.DeadLetters != nil {
+			return checkcore.PrivilegeNotModelled
 		}
+		out := objectReqOutcome(snap, roles, authz.PrivDelete, authz.TableTarget, s.Table)
+		if exprHasColumnRef(s.Where) || orderHasColumnRef(s.OrderBy, s.OrderSwitch) || len(s.Returning) > 0 {
+			out = combinePriv(out, objectReqOutcome(snap, roles, authz.PrivSelect, authz.TableTarget, s.Table))
+		}
+		if exprHasUnmodelled(s.Where) || orderHasUnmodelledExpr(s.OrderBy, s.OrderSwitch) || exprHasUnmodelled(s.Limit) {
+			out = combinePriv(out, checkcore.PrivilegeNotModelled)
+		}
+		return out
 	case *syntax.TruncateTable:
-		if s.Table != nil {
-			if req, ok := objectReq(authz.PrivTruncate, authz.TableTarget, s.Table); ok && !snap.HasPrivilege(roles, req) {
-				return true
-			}
+		return objectReqOutcome(snap, roles, authz.PrivTruncate, authz.TableTarget, s.Table)
+	case *syntax.Emit:
+		priv := authz.PrivEmit
+		if s.Async {
+			priv = authz.PrivEmitAsync
 		}
+		target, ok := eventTargetIn(sn.events, s.Stream)
+		if !ok {
+			return checkcore.PrivilegeNotModelled
+		}
+		out := reqOutcome(snap, roles, authz.RequiredPrivilege{Privilege: priv, Target: target})
+		if s.From != nil {
+			out = combinePriv(out, checkcore.PrivilegeNotModelled)
+		}
+		return out
 	case *syntax.CreateSchema:
-		return !snap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivCreateSchema, Target: authz.InstanceTarget()})
+		return reqOutcome(snap, roles, authz.RequiredPrivilege{Privilege: authz.PrivCreateSchema, Target: authz.InstanceTarget()})
 	case *syntax.DropSchema:
-		if s.Name != nil {
-			if sn, err := types.ParseName("schema", s.Name.Name); err == nil {
-				return !snap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: authz.PrivDrop, Target: authz.SchemaTarget(sn)})
-			}
+		if s.Name == nil {
+			return checkcore.PrivilegeNotModelled
 		}
+		snName, err := types.ParseName("schema", s.Name.Name)
+		if err != nil {
+			return checkcore.PrivilegeNotModelled
+		}
+		out := reqOutcome(snap, roles, authz.RequiredPrivilege{Privilege: authz.PrivDrop, Target: authz.SchemaTarget(snName)})
+		if s.Cascade {
+			out = combinePriv(out, checkcore.PrivilegeNotModelled)
+		}
+		return out
 	case *syntax.CreateTable:
-		return schemaReqDenied(snap, roles, authz.PrivCreate, s.Name)
+		out := schemaReqOutcome(snap, roles, authz.PrivCreate, s.Name)
+		if len(s.Links) > 0 {
+			out = combinePriv(out, checkcore.PrivilegeNotModelled)
+		}
+		return out
 	case *syntax.CreateType:
-		return schemaReqDenied(snap, roles, authz.PrivCreate, s.Name)
+		return schemaReqOutcome(snap, roles, authz.PrivCreate, s.Name)
 	case *syntax.CreateStream:
-		return schemaReqDenied(snap, roles, authz.PrivCreate, s.Name)
+		return schemaReqOutcome(snap, roles, authz.PrivCreate, s.Name)
 	case *syntax.CreateQueue:
-		return schemaReqDenied(snap, roles, authz.PrivCreate, s.Name)
+		return schemaReqOutcome(snap, roles, authz.PrivCreate, s.Name)
 	case *syntax.CreateConsumer:
-		return schemaReqDenied(snap, roles, authz.PrivCreate, s.Name)
+		out := schemaReqOutcome(snap, roles, authz.PrivCreate, s.Name)
+		if s.Stream != nil {
+			out = combinePriv(out, objectReqOutcome(snap, roles, authz.PrivSubscribe, authz.StreamTarget, s.Stream))
+		}
+		return out
 	case *syntax.CreateSchedule:
-		return schemaReqDenied(snap, roles, authz.PrivCreate, s.Name)
+		return schemaReqOutcome(snap, roles, authz.PrivCreate, s.Name)
 	case *syntax.AlterTable:
-		return objectReqDenied(snap, roles, authz.PrivAlter, authz.TableTarget, s.Name)
+		out := schemaReqOutcome(snap, roles, authz.PrivAlter, s.Name)
+		if s.Action == syntax.AlterAddLink {
+			out = combinePriv(out, checkcore.PrivilegeNotModelled)
+		}
+		return out
 	case *syntax.AlterStream:
-		return objectReqDenied(snap, roles, authz.PrivAlter, authz.StreamTarget, s.Name)
+		return schemaReqOutcome(snap, roles, authz.PrivAlter, s.Name)
 	case *syntax.AlterQueue:
-		return objectReqDenied(snap, roles, authz.PrivAlter, authz.QueueTarget, s.Name)
+		return schemaReqOutcome(snap, roles, authz.PrivAlter, s.Name)
 	case *syntax.AlterConsumer:
-		return objectReqDenied(snap, roles, authz.PrivAlter, authz.ConsumerTarget, s.Name)
+		return schemaReqOutcome(snap, roles, authz.PrivAlter, s.Name)
 	case *syntax.AlterSchedule:
-		return objectReqDenied(snap, roles, authz.PrivAlter, authz.ScheduleTarget, s.Name)
+		return schemaReqOutcome(snap, roles, authz.PrivAlter, s.Name)
 	case *syntax.DropTable:
-		return objectReqDenied(snap, roles, authz.PrivDrop, authz.TableTarget, s.Name)
+		return dropSchemaOutcome(snap, roles, s.Name, s.Cascade)
+	case *syntax.DropType:
+		return dropSchemaOutcome(snap, roles, s.Name, s.Cascade)
 	case *syntax.DropStream:
-		return objectReqDenied(snap, roles, authz.PrivDrop, authz.StreamTarget, s.Name)
+		return dropSchemaOutcome(snap, roles, s.Name, s.Cascade)
 	case *syntax.DropQueue:
-		return objectReqDenied(snap, roles, authz.PrivDrop, authz.QueueTarget, s.Name)
+		return dropSchemaOutcome(snap, roles, s.Name, s.Cascade)
 	case *syntax.DropConsumer:
-		return objectReqDenied(snap, roles, authz.PrivDrop, authz.ConsumerTarget, s.Name)
+		return dropSchemaOutcome(snap, roles, s.Name, s.Cascade)
 	case *syntax.DropSchedule:
-		return objectReqDenied(snap, roles, authz.PrivDrop, authz.ScheduleTarget, s.Name)
+		return dropSchemaOutcome(snap, roles, s.Name, s.Cascade)
 	case *syntax.CreateRole, *syntax.DropRole, *syntax.Grant, *syntax.Revoke,
 		*syntax.CreateToken, *syntax.AlterToken, *syntax.DropToken:
-		return !hasAdmin
+		if hasAdmin {
+			return checkcore.PrivilegeAllowed
+		}
+		return checkcore.PrivilegeDenied
+	default:
+		return checkcore.PrivilegeNotModelled
 	}
-	return false
+}
+
+func reqOutcome(snap catalog.AuthSnapshot, roles []authz.RoleName, req authz.RequiredPrivilege) checkcore.PrivilegeOutcome {
+	if snap.HasPrivilege(roles, req) {
+		return checkcore.PrivilegeAllowed
+	}
+	return checkcore.PrivilegeDenied
 }
 
 func objectReq(priv authz.Privilege, target func(schema, name types.ValidName) authz.PrivilegeTarget, obj *syntax.ObjectName) (authz.RequiredPrivilege, bool) {
@@ -467,19 +677,229 @@ func objectReq(priv authz.Privilege, target func(schema, name types.ValidName) a
 	return authz.RequiredPrivilege{Privilege: priv, Target: target(sn, on)}, true
 }
 
-func objectReqDenied(snap catalog.AuthSnapshot, roles []authz.RoleName, priv authz.Privilege, target func(schema, name types.ValidName) authz.PrivilegeTarget, obj *syntax.ObjectName) bool {
+func objectReqOutcome(snap catalog.AuthSnapshot, roles []authz.RoleName, priv authz.Privilege, target func(schema, name types.ValidName) authz.PrivilegeTarget, obj *syntax.ObjectName) checkcore.PrivilegeOutcome {
 	req, ok := objectReq(priv, target, obj)
-	return ok && !snap.HasPrivilege(roles, req)
+	if !ok {
+		return checkcore.PrivilegeNotModelled
+	}
+	return reqOutcome(snap, roles, req)
 }
 
-func schemaReqDenied(snap catalog.AuthSnapshot, roles []authz.RoleName, priv authz.Privilege, obj *syntax.ObjectName) bool {
+func schemaReqOutcome(snap catalog.AuthSnapshot, roles []authz.RoleName, priv authz.Privilege, obj *syntax.ObjectName) checkcore.PrivilegeOutcome {
 	schema := catalog.PublicName
 	if obj != nil && obj.Schema != nil {
 		schema = obj.Schema.Name
 	}
 	sn, err := types.ParseName("schema", schema)
 	if err != nil {
+		return checkcore.PrivilegeNotModelled
+	}
+	return reqOutcome(snap, roles, authz.RequiredPrivilege{Privilege: priv, Target: authz.SchemaTarget(sn)})
+}
+
+func dropSchemaOutcome(snap catalog.AuthSnapshot, roles []authz.RoleName, obj *syntax.ObjectName, cascade bool) checkcore.PrivilegeOutcome {
+	out := schemaReqOutcome(snap, roles, authz.PrivDrop, obj)
+	if cascade {
+		out = combinePriv(out, checkcore.PrivilegeNotModelled)
+	}
+	return out
+}
+
+func snapshotEventTargets(kv map[string][]byte) ([]eventTargetEntry, error) {
+	get := catalog.Get(func(k []byte) ([]byte, bool, error) {
+		v, ok := kv[string(k)]
+		return v, ok, nil
+	})
+	var out []eventTargetEntry
+	for _, k := range slices.Sorted(maps.Keys(kv)) {
+		kb := []byte(k)
+		if !bytes.HasPrefix(kb, keys.Name.Tag()) {
+			continue
+		}
+		nsID, name, err := catalog.DecodeNameKey(kb)
+		if err != nil || nsID == catalog.NoNamespace {
+			continue
+		}
+		nt, err := catalog.DecodeNameTarget(kv[k])
+		if err != nil {
+			continue
+		}
+		if nt.Kind != catalog.KindStream && nt.Kind != catalog.KindQueue {
+			continue
+		}
+		schema, found, err := schemaNameOf(kv, nsID)
+		if err != nil || !found {
+			continue
+		}
+		desc, found, err := get.Descriptor(nt.ID)
+		if err != nil || !found {
+			continue
+		}
+		switch desc.(type) {
+		case *catalog.Stream:
+			out = append(out, eventTargetEntry{schema: schema, name: name, isQueue: false})
+		case *catalog.Queue:
+			out = append(out, eventTargetEntry{schema: schema, name: name, isQueue: true})
+		}
+	}
+	return out, nil
+}
+
+func schemaNameOf(kv map[string][]byte, id catalog.ObjectID) (string, bool, error) {
+	for _, k := range slices.Sorted(maps.Keys(kv)) {
+		kb := []byte(k)
+		if !bytes.HasPrefix(kb, keys.Name.Tag()) {
+			continue
+		}
+		nsID, name, err := catalog.DecodeNameKey(kb)
+		if err != nil || nsID != catalog.NoNamespace {
+			continue
+		}
+		nt, err := catalog.DecodeNameTarget(kv[k])
+		if err != nil {
+			continue
+		}
+		if nt.Kind == catalog.KindNamespace && nt.ID == id {
+			return name, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+func eventTargetIn(events []eventTargetEntry, obj *syntax.ObjectName) (authz.PrivilegeTarget, bool) {
+	if obj == nil || obj.Name == nil {
+		return authz.PrivilegeTarget{}, false
+	}
+	schema := catalog.PublicName
+	if obj.Schema != nil {
+		schema = obj.Schema.Name
+	}
+	sn, err1 := types.ParseName("schema", schema)
+	on, err2 := types.ParseName("object", obj.Name.Name)
+	if err1 != nil || err2 != nil {
+		return authz.PrivilegeTarget{}, false
+	}
+	for _, ev := range events {
+		if ev.schema == schema && ev.name == obj.Name.Name {
+			if ev.isQueue {
+				return authz.QueueTarget(sn, on), true
+			}
+			return authz.StreamTarget(sn, on), true
+		}
+	}
+	return authz.PrivilegeTarget{}, false
+}
+
+func exprHasColumnRef(e syntax.Expr) bool {
+	if e == nil {
 		return false
 	}
-	return !snap.HasPrivilege(roles, authz.RequiredPrivilege{Privilege: priv, Target: authz.SchemaTarget(sn)})
+	found := false
+	syntax.Walk(e, func(n syntax.Node) syntax.WalkAction {
+		if _, ok := n.(*syntax.ColumnRef); ok {
+			found = true
+			return syntax.WalkStop
+		}
+		return syntax.WalkContinue
+	})
+	return found
+}
+
+func exprHasUnmodelled(e syntax.Expr) bool {
+	if e == nil {
+		return false
+	}
+	found := false
+	syntax.Walk(e, func(n syntax.Node) syntax.WalkAction {
+		switch x := n.(type) {
+		case *syntax.Query, *syntax.Fold:
+			found = true
+			return syntax.WalkStop
+		case *syntax.ColumnRef:
+			if len(x.Parts) >= 3 {
+				found = true
+				return syntax.WalkStop
+			}
+		}
+		return syntax.WalkContinue
+	})
+	return found
+}
+
+func assignmentsHaveColumnRef(as []*syntax.Assignment) bool {
+	for _, a := range as {
+		if a != nil && exprHasColumnRef(a.Value) {
+			return true
+		}
+	}
+	return false
+}
+
+func assignmentsHaveUnmodelled(as []*syntax.Assignment) bool {
+	for _, a := range as {
+		if a != nil && exprHasUnmodelled(a.Value) {
+			return true
+		}
+	}
+	return false
+}
+
+func orderHasColumnRef(items []*syntax.OrderItem, sw *syntax.OrderSwitch) bool {
+	for _, it := range items {
+		if it != nil && exprHasColumnRef(it.Expr) {
+			return true
+		}
+	}
+	if sw == nil {
+		return false
+	}
+	if exprHasColumnRef(sw.Param) || exprHasColumnRef(sw.Default) {
+		return true
+	}
+	for _, br := range sw.Branches {
+		if br != nil && (exprHasColumnRef(br.Label) || orderHasColumnRef(br.OrderBy, nil)) {
+			return true
+		}
+	}
+	return false
+}
+
+func orderHasUnmodelledExpr(items []*syntax.OrderItem, sw *syntax.OrderSwitch) bool {
+	for _, it := range items {
+		if it != nil && exprHasUnmodelled(it.Expr) {
+			return true
+		}
+	}
+	if sw == nil {
+		return false
+	}
+	if exprHasUnmodelled(sw.Param) || exprHasUnmodelled(sw.Default) {
+		return true
+	}
+	for _, br := range sw.Branches {
+		if br != nil && (exprHasUnmodelled(br.Label) || orderHasUnmodelledExpr(br.OrderBy, nil)) {
+			return true
+		}
+	}
+	return false
+}
+
+func selectHasUnmodelledExpr(sel *syntax.Select) bool {
+	for _, it := range sel.Items {
+		if it != nil && exprHasUnmodelled(it.Expr) {
+			return true
+		}
+	}
+	if exprHasUnmodelled(sel.Where) || exprHasUnmodelled(sel.Having) {
+		return true
+	}
+	for _, g := range sel.GroupBy {
+		if exprHasUnmodelled(g) {
+			return true
+		}
+	}
+	if sel.Fill != nil {
+		return exprHasUnmodelled(sel.Fill.From) || exprHasUnmodelled(sel.Fill.To) || exprHasUnmodelled(sel.Fill.Step) || exprHasUnmodelled(sel.Fill.TimeZone)
+	}
+	return false
 }

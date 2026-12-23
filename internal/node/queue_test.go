@@ -61,7 +61,7 @@ func testQueueDef() catalog.Queue {
 func emitQueue(t *testing.T, n *Node, q catalog.Queue, b byte, size int) error {
 	t.Helper()
 	sh := n.global
-	ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{
+	ans, err := sh.currentAdj().Commit(t.Context(), commitrequest.Request{
 		Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 		StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 			Stream: logentry.StreamID(q.ID),
@@ -75,7 +75,7 @@ func emitQueue(t *testing.T, n *Node, q catalog.Queue, b byte, size int) error {
 	if ans.Kind != commitrequest.Committed {
 		t.Fatalf("the EMIT to the queue = %+v", ans)
 	}
-	sh.adj.Load().Release(ans.Ticket)
+	sh.currentAdj().Release(ans.Ticket)
 	return n.waitShardAppliedLSN(t.Context(), sh, ans.LSN)
 }
 

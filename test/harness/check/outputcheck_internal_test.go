@@ -59,25 +59,21 @@ func TestCheckTokenLeaksAllSurfaces(t *testing.T) {
 	tok := []byte("prefix osmia_tok_LEAK suffix")
 	clean := []byte("no secrets here")
 	if vs := CheckTokenLeaks(TokenLeakSurfaces{
-		Logs:          []LogLine{{Event: "audit", Text: "clean"}},
-		ErrorMetadata: []NamedBytes{{Name: "m", Data: clean}},
-		SystemViews:   []NamedBytes{{Name: "sv", Data: clean}},
-		History:       []NamedBytes{{Name: "h", Data: clean}},
-		Consumes:      []NamedBytes{{Name: "cn", Data: clean}},
-		Commits:       []NamedBytes{{Name: "cm", Data: clean}},
+		Logs:     []LogLine{{Event: "audit", Text: "clean"}},
+		History:  []NamedBytes{{Name: "h", Data: clean}},
+		Consumes: []NamedBytes{{Name: "cn", Data: clean}},
+		Commits:  []NamedBytes{{Name: "cm", Data: clean}},
 	}); len(vs) != 0 {
 		t.Fatalf("clean surfaces reported %v, want none", vs)
 	}
 	vs := CheckTokenLeaks(TokenLeakSurfaces{
-		Logs:          []LogLine{{Event: "audit", Text: string(tok)}},
-		ErrorMetadata: []NamedBytes{{Name: "m", Data: tok}},
-		SystemViews:   []NamedBytes{{Name: "sv", Data: tok}},
-		History:       []NamedBytes{{Name: "h", Data: tok}},
-		Consumes:      []NamedBytes{{Name: "cn", Data: tok}},
-		Commits:       []NamedBytes{{Name: "cm", Data: tok}},
+		Logs:     []LogLine{{Event: "audit", Text: string(tok)}},
+		History:  []NamedBytes{{Name: "h", Data: tok}},
+		Consumes: []NamedBytes{{Name: "cn", Data: tok}},
+		Commits:  []NamedBytes{{Name: "cm", Data: tok}},
 	})
-	if len(vs) != 6 {
-		t.Fatalf("got %d violations %v, want 6 (one per surface)", len(vs), vs)
+	if len(vs) != 4 {
+		t.Fatalf("got %d violations %v, want 4 (one per surface)", len(vs), vs)
 	}
 }
 

@@ -12,14 +12,16 @@ func TestQueueAddAfterFlushEmitsOnceAndUnlocksBeforeCallback(t *testing.T) {
 	q.Flush(10)
 
 	called := 0
+	var gotApplied []bool
 	reentrant := false
-	q.Add(10, stopped, func() {
+	q.Add(10, stopped, func(applied bool) {
 		called++
+		gotApplied = append(gotApplied, applied)
 		// Must not deadlock if the callback accesses the queue.
-		q.Add(11, stopped, func() { reentrant = true })
+		q.Add(11, stopped, func(applied bool) { reentrant = applied })
 	})
-	if called != 1 {
-		t.Fatalf("Add after Flush called emit %d times, want 1", called)
+	if called != 1 || len(gotApplied) != 1 || !gotApplied[0] {
+		t.Fatalf("Add after Flush called emit %d times (%v), want 1 true", called, gotApplied)
 	}
 	if reentrant {
 		t.Fatal("entry for LSN 11 ran before Flush(11)")
@@ -30,52 +32,69 @@ func TestQueueAddAfterFlushEmitsOnceAndUnlocksBeforeCallback(t *testing.T) {
 	}
 	q.Flush(11)
 	if !reentrant {
-		t.Fatal("Flush(11) did not emit entry for LSN 11")
+		t.Fatal("Flush(11) did not emit entry for LSN 11 with applied=true")
 	}
 }
 
-func TestQueueDropsEntriesWhenStoppedClosed(t *testing.T) {
+func TestQueueReportsFalseWhenStoppedClosed(t *testing.T) {
 	q := New()
 	stopped := make(chan struct{})
 	q.Flush(5)
 	close(stopped)
 
-	// Already applied LSN must still be dropped once stopped is closed.
-	emitted := false
-	q.Add(5, stopped, func() { emitted = true })
-	if emitted {
-		t.Fatal("Add emitted for already-applied LSN after stopped closed")
+	// Already applied LSN must report applied=false once stopped is closed.
+	var addAfterApplied []bool
+	q.Add(5, stopped, func(applied bool) { addAfterApplied = append(addAfterApplied, applied) })
+	if len(addAfterApplied) != 1 || addAfterApplied[0] {
+		t.Fatalf("Add for already-applied LSN after stop = %v, want [false]", addAfterApplied)
 	}
 
-	// Entry registered before stop must be dropped by Flush after stop closes.
+	// Entry registered before stop must report applied=false when Flush sees stop closed.
 	stopped2 := make(chan struct{})
-	q.Add(6, stopped2, func() { emitted = true })
+	var flushAfterStop []bool
+	q.Add(6, stopped2, func(applied bool) { flushAfterStop = append(flushAfterStop, applied) })
 	close(stopped2)
 	q.Flush(6)
-	if emitted {
-		t.Fatal("Flush emitted entry whose stopped channel closed")
+	if len(flushAfterStop) != 1 || flushAfterStop[0] {
+		t.Fatalf("Flush after stop = %v, want [false]", flushAfterStop)
+	}
+
+	// Re-entrancy when Add invokes emit(false) for an already-closed channel.
+	var reentered []bool
+	q.Add(7, stopped, func(applied bool) {
+		reentered = append(reentered, applied)
+		q.Add(8, stopped, func(a bool) { reentered = append(reentered, a) })
+	})
+	if len(reentered) != 2 || reentered[0] || reentered[1] {
+		t.Fatalf("reentrant Add after stop = %v, want [false false]", reentered)
 	}
 
 	// Nil emit is safely ignored.
-	q.Add(7, nil, nil)
-	q.Flush(7)
+	q.Add(9, nil, nil)
+	q.Flush(9)
 }
 
-func TestQueueDiscardClearsPendingEntries(t *testing.T) {
+func TestQueueDiscardReportsFalseAndUnlocksBeforeCallback(t *testing.T) {
 	q := New()
 	stopped := make(chan struct{})
-	emitted := 0
-	q.Add(logentry.LSN(3), stopped, func() { emitted++ })
-	q.Add(logentry.LSN(4), stopped, func() { emitted++ })
+	var outcomes []bool
+	q.Add(logentry.LSN(3), stopped, func(applied bool) {
+		outcomes = append(outcomes, applied)
+		// Must not deadlock if the callback accesses the queue.
+		q.Add(logentry.LSN(11), stopped, func(a bool) { outcomes = append(outcomes, a) })
+	})
+	q.Add(logentry.LSN(4), stopped, func(applied bool) { outcomes = append(outcomes, applied) })
 	q.Discard()
-	q.Flush(10)
-	if emitted != 0 {
-		t.Fatalf("Flush after Discard emitted %d entries, want 0", emitted)
+	if len(outcomes) != 2 || outcomes[0] || outcomes[1] {
+		t.Fatalf("Discard outcomes = %v, want [false false]", outcomes)
 	}
-	// A fresh entry registered in a subsequent term still runs after Discard.
-	q.Add(logentry.LSN(11), stopped, func() { emitted++ })
+	q.Flush(10)
+	if len(outcomes) != 2 {
+		t.Fatalf("Flush(10) changed outcomes to %v, want 2 entries", outcomes)
+	}
+	// The fresh entry registered during Discard still runs with applied=true.
 	q.Flush(11)
-	if emitted != 1 {
-		t.Fatalf("entry added after Discard emitted %d times, want 1", emitted)
+	if len(outcomes) != 3 || !outcomes[2] {
+		t.Fatalf("Flush(11) outcomes = %v, want [false false true]", outcomes)
 	}
 }

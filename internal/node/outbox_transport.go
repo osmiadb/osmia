@@ -124,12 +124,9 @@ func (c outboxCommitter) CommitDrop(ctx context.Context, shardID ids.ShardID, op
 		OnBuildAgain: waitCatalog(c.n, sh),
 	})
 	if err != nil {
-		if ans.Kind == commitrequest.Unknown && !ans.Ticket.IsZero() && ans.OutboxDiscarded > 0 && policy.OnUnknownDiscard != nil && lastAdj != nil {
-			count := ans.OutboxDiscarded
-			fn := policy.OnUnknownDiscard
-			sh.pendingAudits.Add(ans.Ticket.LSN(), lastAdj.Stopped(), func() {
-				fn(count)
-			})
+		if ans.Kind == commitrequest.Unknown && !ans.Ticket.IsZero() && ans.OutboxDiscarded > 0 && policy.DeferUnknownDiscard != nil && lastAdj != nil {
+			settle := policy.DeferUnknownDiscard(ans.OutboxDiscarded)
+			sh.pendingAudits.Add(ans.Ticket.LSN(), lastAdj.Stopped(), settle)
 		}
 		return commitrequest.Answer{}, err
 	}

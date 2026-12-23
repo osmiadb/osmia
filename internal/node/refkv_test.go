@@ -366,7 +366,7 @@ func TestTenantSnapshotsWaitForTheRefTicketsOfTheirTenantOnly(t *testing.T) {
 				})
 			},
 		}
-		adj := n.byID[ids.ShardID(shard)].adj.Load()
+		adj := n.byID[ids.ShardID(shard)].currentAdj()
 		gen := adj.AcquireRefTicket(refTenantOf(ta))
 		done := make(chan struct{}, len(reads))
 		calls := testworkers.Start(len(reads), func(i int) error {
@@ -415,7 +415,7 @@ func TestACrossTenantQueryWaitsForTheRefTicketsOfEveryTenant(t *testing.T) {
 		}
 		ta, _, shard := oneShardTenants(t, p)
 		mustRun(t, p, tenant.Key{}, "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)")
-		adj := n.byID[ids.ShardID(shard)].adj.Load()
+		adj := n.byID[ids.ShardID(shard)].currentAdj()
 		gen := adj.AcquireRefTicket(refTenantOf(ta))
 		done := make(chan struct{}, 1)
 		calls := testworkers.Start(1, func(int) error {
@@ -588,16 +588,16 @@ func testRunAloneCatchesUp(t *testing.T, local bool) {
 	sharedSnapshot := n.ref.PublishedLSN()
 	// Then the Global Shard commits a write of plans, which the projection
 	// does not hold yet, and then a commit of the shard commits.
-	global := n.global.adj.Swap(adjudicator.Start(adjudicator.Config{
+	global := n.global.state.Swap(&termState{adj: adjudicator.Start(adjudicator.Config{
 		Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clock.Real{}, Floor: sharedSnapshot + 1, CatalogVersion: n.global.catalogVersion(),
-	}))
+	})})
 	if ans, err := a.Commit(t.Context(), write("node test before")); err != nil || ans.Kind != commitrequest.Committed {
-		n.global.adj.Store(global)
+		n.global.state.Store(global)
 		t.Fatalf("the commit of the shard before the run = %+v, %v, want Committed", ans, err)
 	}
 	alone, err := a.Alone(t.Context())
 	if err != nil {
-		n.global.adj.Store(global)
+		n.global.state.Store(global)
 		t.Fatalf("Alone: %v", err)
 	}
 	read := "node test read"
@@ -630,12 +630,12 @@ func testRunAloneCatchesUp(t *testing.T, local bool) {
 	})
 	synctest.Wait()
 	gotAlone, gotOutside := len(inAlone), len(outside)
-	n.global.adj.Store(global)
+	n.global.state.Store(global)
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 10)")
 	if err := errors.Join(aloneCommit.Wait(), outsideCommit.Wait()); err != nil {
 		t.Fatal(err)
 	}
-	if lsn := global.AppendedLSN(); lsn != sharedSnapshot+1 {
+	if lsn := global.adj.AppendedLSN(); lsn != sharedSnapshot+1 {
 		t.Fatalf("the write of plans is at the LSN %d of the Global Shard, want %d, the entry that the commit of the run alone waits for", lsn, sharedSnapshot+1)
 	}
 	if gotAlone != 0 {
@@ -688,13 +688,13 @@ func TestACommitWithSharedReadsStaysInTheTermOfItsTicket(t *testing.T) {
 			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clock.Real{}, Floor: sh.log.CommittedLSN(), CatalogVersion: sh.catalogVersion(),
 			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadState: stateReader(views), Consumers: consumersOnly(n.consumerUpkeep.Source(sh.id)),
 		})
-		live := sh.adj.Swap(ended)
+		live := sh.state.Swap(&termState{adj: ended})
 		snapshot, sharedSnapshot := sh.log.CommittedLSN(), n.ref.PublishedLSN()
 		// The Global Shard seems to have appended an entry that the
 		// projection does not hold, so the commit waits for the projection.
-		global := n.global.adj.Swap(adjudicator.Start(adjudicator.Config{
+		global := n.global.state.Swap(&termState{adj: adjudicator.Start(adjudicator.Config{
 			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clock.Real{}, Floor: sharedSnapshot + 1, CatalogVersion: n.global.catalogVersion(),
-		}))
+		})})
 
 		key := []byte("node test key")
 		type result struct {
@@ -717,13 +717,13 @@ func TestACommitWithSharedReadsStaysInTheTermOfItsTicket(t *testing.T) {
 			return nil
 		})
 		synctest.Wait()
-		n.global.adj.Store(global)
+		n.global.state.Store(global)
 		if len(done) != 0 {
 			_ = commit.Wait()
 			t.Fatalf("the commit ended before the projection caught up: %+v", <-done)
 		}
 		ended.StopWaiting()
-		sh.adj.Store(live)
+		sh.state.Store(live)
 		mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 10)")
 		if err := commit.Wait(); err != nil {
 			t.Fatal(err)
@@ -732,7 +732,7 @@ func TestACommitWithSharedReadsStaysInTheTermOfItsTicket(t *testing.T) {
 		if !hasReasonOf(got.err, reasons.LeaderUnavailable) {
 			t.Fatalf("the commit whose term ended = %+v, %v, want LEADER_UNAVAILABLE", got.ans, got.err)
 		}
-		if appended := live.AppendedLSN(); appended != snapshot {
+		if appended := live.adj.AppendedLSN(); appended != snapshot {
 			t.Fatalf("the new term appended up to LSN %d after LSN %d", appended, snapshot)
 		}
 	})

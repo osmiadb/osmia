@@ -194,11 +194,11 @@ func TestExtendOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 		a := deliverAll(t, n, "tw", tenant.Key{}, 1)["tenant-a"]
 		sh := shardOf(n, "tenant-a")
 		views := sh.machine.Views()
-		live := sh.adj.Swap(adjudicator.Start(adjudicator.Config{
+		live := sh.state.Swap(&termState{adj: adjudicator.Start(adjudicator.Config{
 			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clk, Floor: sh.log.CommittedLSN(), CatalogVersion: sh.catalogVersion(),
 			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadState: stateReader(views), Consumers: consumersOnly(n.consumerUpkeep.Source(sh.id)),
-		}))
-		t.Cleanup(func() { sh.adj.Store(live) })
+		})})
+		t.Cleanup(func() { sh.state.Store(live) })
 		if err := n.Delivery().Extend(t.Context(), delivery.Lease{Kind: delivery.LeaseDelivery, Target: "tw", Tenant: deliveredTenant(t, a), Receipt: a.Receipt}, 0, internalcap.MintLoopbackExtend()); !hasReasonOf(err, reasons.LeaderUnavailable) {
 			t.Fatalf("Extend on the shard that takes no entry = %v, want LEADER_UNAVAILABLE", err)
 		}
@@ -377,7 +377,7 @@ func TestAScheduleDeliversItsTicksWhilePausedAndItsDropDeletesThem(t *testing.T)
 		}
 		state := streamkey.ScheduleStateKey(id)
 		sh := n.global
-		ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{
+		ans, err := sh.currentAdj().Commit(t.Context(), commitrequest.Request{
 			Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
 			Mutations:      []logentry.Mutation{logentry.TablePut{Key: state, Value: streamkey.EncodeScheduleState(streamkey.ScheduleState{})}},
 			DiskFullPolicy: commitrequest.DiskFullAllowInternal,
@@ -385,7 +385,7 @@ func TestAScheduleDeliversItsTicksWhilePausedAndItsDropDeletesThem(t *testing.T)
 		if err != nil || ans.Kind != commitrequest.Committed {
 			t.Fatalf("the write of the state of the automatic firing = %+v, %v", ans, err)
 		}
-		sh.adj.Load().Release(ans.Ticket)
+		sh.currentAdj().Release(ans.Ticket)
 
 		w, err := n.Delivery().Subscribe(t.Context(), "billing", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), delivery.LoopbackBinding(func(error) {}))
 		if err != nil {

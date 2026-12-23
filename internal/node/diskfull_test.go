@@ -579,7 +579,7 @@ func TestStrictClientDiskFullPolicyActiveOnAllShards(t *testing.T) {
 			if sh == n.meta {
 				sawMeta = true
 			}
-			adj := sh.adj.Load()
+			adj := sh.currentAdj()
 			if adj == nil {
 				t.Fatalf("shard %q has nil adjudicator", sh.id)
 			}

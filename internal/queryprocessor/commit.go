@@ -289,7 +289,10 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 				audits := ca.audits
 				principal := ca.principal
 				logger := p.logger
-				p.pendingAudits.Add(ans.Ticket.LSN(), p.adj.Stopped(), func() {
+				p.pendingAudits.Add(ans.Ticket.LSN(), p.adj.StoppedFor(ans.Ticket.Term()), func(applied bool) {
+					if !applied {
+						return
+					}
 					emitAuditLines(auditCtx, logger, principal, roles, audits)
 				})
 			}

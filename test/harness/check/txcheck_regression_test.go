@@ -1,6 +1,7 @@
 package check
 
 import (
+	"crypto/sha256"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -180,5 +182,66 @@ func TestCheckEntryAllowsEmptyDroppedChildTableDescriptorUpdate(t *testing.T) {
 	}
 	if !out.Clean() {
 		t.Fatalf("checkEntryAs reported false violations for empty dropped child table: %v", out.Violations())
+	}
+}
+
+func TestCheckRunTransactionsWiresAuthObs(t *testing.T) {
+	t0 := time.Unix(5000, 0).UTC()
+	tokName, err := authz.ParseTokenName("tok_admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokID := ids.ObjectID(2)
+	d := authz.NewTokenDigest(sha256.Sum256([]byte("live")))
+	tokVal, err := catalog.EncodeTokenRecord(catalog.TokenRecord{
+		Name:       tokName,
+		Role:       authz.RoleAdmin(),
+		Digest:     d,
+		Generation: 1,
+		CreatedAt:  t0,
+		ExpiresAt:  opt.Some(t0.Add(time.Hour)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashVal, err := catalog.EncodeTokenHashRecord(catalog.TokenHashRecord{TokenID: tokID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryBytes, err := logentry.EncodeEntry(logentry.Entry{
+		LSN:        1,
+		LeaderTime: t0,
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: catalog.TokenKey(tokID), Value: tokVal},
+			logentry.TablePut{Key: catalog.TokenHashKey(d), Value: hashVal},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commits := []history.Commit{{LSN: 1, Data: entryBytes}}
+	shardOf := map[logentry.LSN]ids.ShardID{1: shardmap.MetaID}
+	ops := []history.Op{
+		{
+			ID:      1,
+			Invoked: 2,
+			Ended:   3,
+			Request: &history.Request{
+				Body:      history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}},
+				TokenName: opt.Some("tok_admin"),
+			},
+			Outcome: history.Fail,
+			Code:    "permission_denied",
+		},
+	}
+	c, err := CheckRunTransactions(ops, commits, shardOf, nil, nil, sqlmodel.AuthTenantLayout())
+	if err != nil {
+		t.Fatalf("CheckRunTransactions: %v", err)
+	}
+	vs := c.Violations()
+	if !slices.ContainsFunc(vs, func(v history.Violation) bool {
+		return v.Invariant == "AU-1" && strings.Contains(v.Message, "holding role admin")
+	}) {
+		t.Fatalf("CheckRunTransactions violations = %v, want AU-1 for caller holding role admin (requires hi.AuthObs wiring)", vs)
 	}
 }

@@ -217,6 +217,10 @@ type CommitWaiter interface {
 	StopWaiting() []context.Context
 	// Stopped returns a channel that closes when StopWaiting is called.
 	Stopped() <-chan struct{}
+	// StoppedFor returns a channel that closes when the given term stops
+	// waiting. If the receiver no longer serves term, StoppedFor returns a
+	// closed channel.
+	StoppedFor(term logentry.Term) <-chan struct{}
 }
 
 // ClockSource supplies monotonic leader time.

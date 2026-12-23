@@ -352,10 +352,41 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 	return it.commit(ctx)
 }
 
-// maxSessionAuthBytes bounds the in-memory size of deduplicated privilege keys
-// and buffered audit statements accumulated by one interactive session without
-// charging the documented read_record transaction limit.
-const maxSessionAuthBytes int64 = 16 << 20
+type auditKey struct {
+	statement     string
+	tenant        tenant.Key
+	tenantType    string
+	hasTenantType bool
+	shardID       ids.ShardID
+	hasShardID    bool
+	count         uint64
+	hasCount      bool
+}
+
+func auditKeyOf(a AuditEntry) auditKey {
+	tt, hasTT := a.TenantType.Get()
+	var ttStr string
+	if hasTT {
+		ttStr = tt.String()
+	}
+	sid, hasSID := a.ShardID.Get()
+	cnt, hasCnt := a.Count.Get()
+	return auditKey{
+		statement:     a.Statement.String(),
+		tenant:        a.Tenant,
+		tenantType:    ttStr,
+		hasTenantType: hasTT,
+		shardID:       sid,
+		hasShardID:    hasSID,
+		count:         cnt,
+		hasCount:      hasCnt,
+	}
+}
+
+type countedAudit struct {
+	entry AuditEntry
+	count int
+}
 
 // Session holds one interactive transaction over one snapshot from begin until
 // end. Its methods are safe for concurrent use.
@@ -376,8 +407,8 @@ type Session[S any] struct {
 	privs        []idempotency.PrivilegeEntry
 	privKeys     []string
 	nonLifecycle bool
-	audits       []AuditEntry
-	authBytes    int64
+	audits       []countedAudit
+	auditIdx     map[auditKey]int
 }
 
 // CatalogVersion returns the catalog version of the snapshot of the session.
@@ -472,9 +503,6 @@ func (it *Session[S]) stepHooks(absStmtNum int) StepHooks {
 				if seen {
 					continue
 				}
-				if err := it.chargeAuthBytes(int64(len(ck))); err != nil {
-					return err
-				}
 				it.privKeys = slices.Insert(it.privKeys, idx, ck)
 				it.privs = append(it.privs, pe)
 			}
@@ -482,22 +510,37 @@ func (it *Session[S]) stepHooks(absStmtNum int) StepHooks {
 				it.nonLifecycle = true
 			}
 			if a, ok := audit.Get(); ok {
-				if err := it.chargeAuthBytes(int64(len(a.Statement.String()))); err != nil {
-					return err
+				k := auditKeyOf(a)
+				if idx, seen := it.auditIdx[k]; seen {
+					it.audits[idx].count++
+				} else {
+					if it.auditIdx == nil {
+						it.auditIdx = make(map[auditKey]int)
+					}
+					it.auditIdx[k] = len(it.audits)
+					it.audits = append(it.audits, countedAudit{entry: a, count: 1})
 				}
-				it.audits = append(it.audits, a)
 			}
 			return nil
 		},
 	}
 }
 
-func (it *Session[S]) chargeAuthBytes(delta int64) error {
-	if total := it.authBytes + delta; total > maxSessionAuthBytes {
-		return dberr.NewMsg(reasons.TxTooLarge, dberr.Sprintf("the authorization metadata of the transaction reaches %d bytes, over the internal limit of %d bytes", total, maxSessionAuthBytes))
+func (it *Session[S]) expandedAudits() []AuditEntry {
+	if len(it.audits) == 0 {
+		return nil
 	}
-	it.authBytes += delta
-	return nil
+	total := 0
+	for _, ca := range it.audits {
+		total += ca.count
+	}
+	out := make([]AuditEntry, 0, total)
+	for _, ca := range it.audits {
+		for range ca.count {
+			out = append(out, ca.entry)
+		}
+	}
+	return out
 }
 
 func (it *Session[S]) admitStmt0Key() error {
@@ -568,7 +611,7 @@ func (it *Session[S]) commit(ctx context.Context) error {
 		Tenant:       tx.Tenant(),
 		Privileges:   it.privs,
 		NonLifecycle: it.nonLifecycle,
-		Audits:       it.audits,
+		Audits:       it.expandedAudits(),
 	}
 	if err == nil {
 		err = it.deps.CommitTx(ctx, tx, policy, ca)

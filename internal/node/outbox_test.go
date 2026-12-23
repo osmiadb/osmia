@@ -710,7 +710,7 @@ func commitUnfence(ctx context.Context, n *Node, id string) error {
 		return err
 	}
 	sh := shardOf(n, id)
-	adj := sh.adj.Load()
+	adj := sh.currentAdj()
 	ans, err := adj.Commit(ctx, commitrequest.Request{
 		Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), Tenant: tenantOf(id),
 		FencePrecondition: &commitrequest.FencePrecondition{Token: token}, FenceTransition: commitrequest.FenceTransition{Unfence: commitrequest.UnfencePlain},

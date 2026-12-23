@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -559,7 +560,11 @@ func TestCommitCatalogEmitsAuditOnUnknownThatApplies(t *testing.T) {
 	// A pending entry whose Adjudicator stopped before apply is discarded.
 	stopped := make(chan struct{})
 	emittedAfterStop := false
-	f.l.pendingAudits.Add(appliedLSN+1, stopped, func() { emittedAfterStop = true })
+	f.l.pendingAudits.Add(appliedLSN+1, stopped, func(applied bool) {
+		if applied {
+			emittedAfterStop = true
+		}
+	})
 	close(stopped)
 	f.l.pendingAudits.Flush(appliedLSN + 1)
 	if emittedAfterStop {
@@ -838,6 +843,89 @@ func TestCommitCatalogUnknownAfterTermStopEmitsZeroAudits(t *testing.T) {
 	}
 	if auditBuf.Len() != 0 {
 		t.Fatalf("commitCatalog falsely emitted audit after StopWaiting with closed Wait(lsn): %s", auditBuf.String())
+	}
+}
+
+type rotatingTermWaiter struct {
+	Adjudicator
+	mu      sync.Mutex
+	stopped map[logentry.Term]chan struct{}
+	current logentry.Term
+}
+
+func (w *rotatingTermWaiter) Stopped() <-chan struct{} {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.stopped[w.current]
+}
+
+func (w *rotatingTermWaiter) StoppedFor(term logentry.Term) <-chan struct{} {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	ch, ok := w.stopped[term]
+	if !ok {
+		closed := make(chan struct{})
+		close(closed)
+		return closed
+	}
+	return ch
+}
+
+func TestCommitCatalogUnknownTermRotationEmitsZeroAudits(t *testing.T) {
+	f := newFenceTest(t)
+	var auditBuf bytes.Buffer
+	f.l.logger = logging.New(&auditBuf, slog.LevelError)
+	ps, perr := syntax.Parse("CREATE ROLE r_lost_term1")
+	if perr != nil {
+		t.Fatal(perr.DBError())
+	}
+	entry, ok := buildAuditEntry(ps, tenant.Key{}, opt.None[dberr.Ident]())
+	if !ok {
+		t.Fatal("buildAuditEntry returned ok=false")
+	}
+	tx := begin(t, f.l)
+	if err := tx.Put([]byte("row-term1-lost"), []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	term1Ch := make(chan struct{})
+	term2Ch := make(chan struct{})
+	rot := &rotatingTermWaiter{
+		Adjudicator: f.l.adj,
+		stopped: map[logentry.Term]chan struct{}{
+			1: term1Ch,
+			2: term2Ch,
+		},
+		current: 1,
+	}
+	f.l.adj = rot
+	send := func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+		// Term 1 ends, Term 2 starts (with an open Stopped() channel), and
+		// Term 2 flushes the same LSN before commitCatalog registers the
+		// deferred audit for Term 1's ticket.
+		close(term1Ch)
+		f.l.pendingAudits.Discard()
+		rot.mu.Lock()
+		rot.current = 2
+		rot.mu.Unlock()
+		f.l.pendingAudits.Flush(42)
+		return commitrequest.Answer{
+			Kind:   commitrequest.Unknown,
+			LSN:    42,
+			Ticket: logentry.NewTicket(1, 42),
+			Err:    context.Canceled,
+		}, nil
+	}
+	ca := &commitAuth{
+		principal: internalcap.MintLoopbackCatalogTx().Principal(),
+		isCatalog: true,
+		audits:    []interactive.AuditEntry{entry},
+	}
+	_, _, err := f.l.commitCatalog(t.Context(), tx, send, commitrequest.DiskFullRejectClient, ca)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("commitCatalog err = %v, want context.Canceled", err)
+	}
+	if auditBuf.Len() != 0 {
+		t.Fatalf("commitCatalog falsely emitted audit for Term 1 after Term 2 rotated and flushed LSN 42: %s", auditBuf.String())
 	}
 }
 

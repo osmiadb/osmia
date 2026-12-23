@@ -60,11 +60,11 @@ func TestCheckWithDenialsSeparatesVerifiedFromUnverified(t *testing.T) {
 			},
 		},
 		AuthObs: map[int]checkcore.AuthObservation{
-			0: {Credential: checkcore.CredentialIncarnation{TokenID: opt.Some(ids.ObjectID(1)), Generation: opt.Some(authz.TokenGeneration(1)), RoleNames: []string{"app"}}, ObservedAt: now, TokenLive: true, PrivilegeDenied: true},
+			0: {Credential: checkcore.CredentialIncarnation{TokenID: opt.Some(ids.ObjectID(1)), Generation: opt.Some(authz.TokenGeneration(1)), RoleNames: []string{"app"}}, ObservedAt: now, TokenLive: true, Privilege: checkcore.PrivilegeDenied},
 			1: {Credential: checkcore.CredentialIncarnation{TokenID: opt.Some(ids.ObjectID(2)), Generation: opt.Some(authz.TokenGeneration(1)), ExpiresAt: opt.Some(now), RoleNames: []string{"app"}}, ObservedAt: now, TokenLive: true},
 			3: {Credential: checkcore.CredentialIncarnation{TokenID: opt.Some(ids.ObjectID(3)), Generation: opt.Some(authz.TokenGeneration(1)), RoleNames: []string{"app"}}, ObservedAt: now, TokenLive: true},
 			4: {Credential: checkcore.CredentialIncarnation{TokenID: opt.Some(ids.ObjectID(4)), Generation: opt.Some(authz.TokenGeneration(1)), RoleNames: []string{"admin"}}, ObservedAt: now, TokenLive: true},
-			6: {Credential: checkcore.CredentialIncarnation{TokenID: opt.Some(ids.ObjectID(6)), Generation: opt.Some(authz.TokenGeneration(1)), RoleNames: []string{"app"}}, ObservedAt: now, TokenLive: true, PrivilegeDenied: false},
+			6: {Credential: checkcore.CredentialIncarnation{TokenID: opt.Some(ids.ObjectID(6)), Generation: opt.Some(authz.TokenGeneration(1)), RoleNames: []string{"app"}}, ObservedAt: now, TokenLive: true, Privilege: checkcore.PrivilegeAllowed},
 		},
 	}
 	f := checkcore.NewFindings(nil, checkcore.Scenes{})

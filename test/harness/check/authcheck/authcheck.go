@@ -162,6 +162,11 @@ func CheckWithGrants(h *checkcore.HistoryIndex, m checkcore.ModelView, findings 
 	_ = CheckWithDenials(h, m, findings, allows)
 }
 
+// SceneAuthPrivNotModelled counts PERMISSION_DENIED operations whose required
+// privileges are not fully modelled by authobs and therefore are neither
+// verified as denials nor reported as TX-6 violations.
+const SceneAuthPrivNotModelled = "auth_privilege_not_modelled"
+
 // CheckWithDenials verifies TN-3 and AU-1 invariants and returns the verified
 // pre-execution PERMISSION_DENIED/UNAUTHENTICATED denials keyed by op index
 // so idempotency checks keep TX-6 strict without false alarms after revokes.
@@ -170,6 +175,7 @@ func CheckWithDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings
 		return nil
 	}
 	var denials map[int]checkcore.AuthDenial
+	var notModelled uint64
 	for i, op := range h.Ops {
 		if op.Request == nil {
 			continue
@@ -201,8 +207,11 @@ func CheckWithDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings
 				}
 			case isPerm && slices.Contains(obs.Credential.RoleNames, authz.RoleAdmin().String()):
 				findings.AddViolation("AU-1", "operation %d failed with %s for caller %q holding role admin", op.ID, authErrLabel(op), tok)
-			case isPerm && obs.PrivilegeDenied:
+			case isPerm && obs.Privilege == checkcore.PrivilegeDenied:
 				denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisInsufficientPrivilege)
+			case isPerm && obs.Privilege == checkcore.PrivilegeNotModelled:
+				notModelled++
+				denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisNotModelled)
 			}
 			continue
 		}
@@ -222,6 +231,9 @@ func CheckWithDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings
 		for _, st := range h.Statements[i] {
 			checkStmt(env, st)
 		}
+	}
+	if notModelled > 0 {
+		findings.AddScenes(checkcore.Scenes{SceneAuthPrivNotModelled: notModelled})
 	}
 	return denials
 }

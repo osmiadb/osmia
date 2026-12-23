@@ -5,16 +5,14 @@
 // # Invariants
 //
 //   - Callers supply a non-nil *Queue; nil receivers are invalid.
-//   - Each entry is emitted at most once, only after Flush observes an applied
-//     LSN >= the entry's LSN while the entry's term-stop channel is still open.
-//   - Entries whose term-stop channel is already closed are dropped without
-//     emitting, preventing a later term's entry at the same LSN from triggering
-//     an audit line.
+//   - Each registered callback is invoked at most once with its outcome:
+//     applied=true after Flush observes an applied LSN >= the entry's LSN while
+//     the entry's term-stop channel is still open, or applied=false when the
+//     entry's term-stop channel closes or Discard runs.
 //   - Memory is bounded by the active in-flight commits of the current term
 //     that returned Unknown before apply confirmation: Flush drains applied
 //     entries (and drops entries of stopped terms), and Discard clears the
-//     queue at term end. Commits that apply only after Discard emits no audit
-//     line.
+//     queue at term end.
 //   - Callbacks are always invoked with mu unlocked.
 package pendingaudit
 
@@ -27,7 +25,12 @@ import (
 type entry struct {
 	lsn     logentry.LSN
 	stopped <-chan struct{}
-	emit    func()
+	emit    func(applied bool)
+}
+
+type readyCallback struct {
+	fn      func(applied bool)
+	applied bool
 }
 
 // Queue tracks audit callbacks waiting for State Machine apply confirmation.
@@ -41,19 +44,23 @@ type Queue struct {
 // New returns an empty pending-audit queue.
 func New() *Queue { return &Queue{} }
 
-// Add registers emit to run when Flush reaches lsn while stopped remains open.
-// If applied is already >= lsn and stopped is open, emit runs immediately
-// before Add returns. If stopped is already closed, Add drops emit.
-func (q *Queue) Add(lsn logentry.LSN, stopped <-chan struct{}, emit func()) {
-	if emit == nil || isClosed(stopped) {
+// Add registers emit to run with applied=true when Flush reaches lsn while
+// stopped remains open, or with applied=false if stopped closes or Discard
+// runs. If applied is already >= lsn and stopped is open, emit(true) runs
+// immediately before Add returns. If stopped is already closed, emit(false)
+// runs immediately before Add returns.
+func (q *Queue) Add(lsn logentry.LSN, stopped <-chan struct{}, emit func(applied bool)) {
+	if emit == nil {
+		return
+	}
+	if isClosed(stopped) {
+		emit(false)
 		return
 	}
 	q.mu.Lock()
 	if q.applied >= lsn {
 		q.mu.Unlock()
-		if !isClosed(stopped) {
-			emit()
-		}
+		emit(!isClosed(stopped))
 		return
 	}
 	q.entries = append(q.entries, entry{
@@ -64,22 +71,23 @@ func (q *Queue) Add(lsn logentry.LSN, stopped <-chan struct{}, emit func()) {
 	q.mu.Unlock()
 }
 
-// Flush records that the State Machine has applied through applied, drops any
-// entry whose term-stop channel closed, and invokes emit for every remaining
-// entry with lsn <= applied.
+// Flush records that the State Machine has applied through applied, invokes
+// emit(false) for any entry whose term-stop channel closed, and invokes
+// emit(true) for every remaining entry with lsn <= applied.
 func (q *Queue) Flush(applied logentry.LSN) {
 	q.mu.Lock()
 	if applied > q.applied {
 		q.applied = applied
 	}
-	var ready []func()
+	var ready []readyCallback
 	kept := q.entries[:0]
 	for _, e := range q.entries {
 		if isClosed(e.stopped) {
+			ready = append(ready, readyCallback{fn: e.emit, applied: false})
 			continue
 		}
 		if e.lsn <= q.applied {
-			ready = append(ready, e.emit)
+			ready = append(ready, readyCallback{fn: e.emit, applied: true})
 			continue
 		}
 		kept = append(kept, e)
@@ -87,17 +95,21 @@ func (q *Queue) Flush(applied logentry.LSN) {
 	clear(q.entries[len(kept):])
 	q.entries = kept
 	q.mu.Unlock()
-	for _, fn := range ready {
-		fn()
+	for _, cb := range ready {
+		cb.fn(cb.applied)
 	}
 }
 
-// Discard drops all pending entries without invoking them.
+// Discard drops all pending entries and invokes each callback with
+// applied=false outside q.mu.
 func (q *Queue) Discard() {
 	q.mu.Lock()
-	clear(q.entries)
+	dropped := q.entries
 	q.entries = nil
 	q.mu.Unlock()
+	for _, e := range dropped {
+		e.emit(false)
+	}
 }
 
 func isClosed(ch <-chan struct{}) bool {

@@ -216,15 +216,14 @@ type NamedBytes struct {
 }
 
 // TokenLeakSurfaces collects the encoded in-memory harness artifacts scanned
-// for osmia_tok_ substrings under EL-1. On-disk WAL, shard, and spec files are
+// for osmia_tok_ substrings under EL-1. Error metadata and system view rows are
+// already serialized inside History. On-disk WAL, shard, and spec files are
 // scanned separately in bounded chunks by ScanDirForTokenLeaks.
 type TokenLeakSurfaces struct {
-	Logs          []LogLine
-	ErrorMetadata []NamedBytes
-	SystemViews   []NamedBytes
-	History       []NamedBytes
-	Consumes      []NamedBytes
-	Commits       []NamedBytes
+	Logs     []LogLine
+	History  []NamedBytes
+	Consumes []NamedBytes
+	Commits  []NamedBytes
 }
 
 // CheckTokenLeaks scans every surface in surfaces for any occurrence of
@@ -252,8 +251,6 @@ func CheckTokenLeaks(surfaces TokenLeakSurfaces) []history.Violation {
 			})
 		}
 	}
-	scanSlice("error metadata", surfaces.ErrorMetadata)
-	scanSlice("system view output", surfaces.SystemViews)
 	scanSlice("history", surfaces.History)
 	scanSlice("consumes", surfaces.Consumes)
 	scanSlice("commits", surfaces.Commits)

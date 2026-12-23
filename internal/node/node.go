@@ -287,6 +287,11 @@ type Options struct {
 	AuthEnabled bool
 }
 
+type termState struct {
+	term logentry.Term
+	adj  *adjudicator.Adjudicator
+}
+
 type shardUnit struct {
 	id      ids.ShardID
 	log     journal.Log
@@ -294,18 +299,21 @@ type shardUnit struct {
 	run     *journalRun
 	applyMu sync.Mutex
 	saved   logentry.LSN
-	// adj holds the Adjudicator of the term that the node leads on the
-	// shard, or nil while the node does not lead the shard or is not
-	// ready.
-	adj atomic.Pointer[adjudicator.Adjudicator]
-	// term is the term of adj. Only Lead and the watch of the leadership
-	// use it.
-	term logentry.Term
+	// state holds the term and Adjudicator that the node leads on the shard,
+	// or nil while the node does not lead the shard or is not ready.
+	state atomic.Pointer[termState]
 	// watch is the stage that watches the leadership of the shard, after
 	// Lead.
 	watch         *background.Stage
 	proc          *queryprocessor.Processor
 	pendingAudits *queryprocessor.PendingAudits
+}
+
+func (sh *shardUnit) currentAdj() *adjudicator.Adjudicator {
+	if cur := sh.state.Load(); cur != nil {
+		return cur.adj
+	}
+	return nil
 }
 
 func (sh *shardUnit) catalogVersion() logentry.LSN {
@@ -928,7 +936,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 			err = errors.Join(err, fmt.Errorf("wait for the transactions and the queries of the leader: %w", derr))
 		}
 		syncStopped := true
-		if adj := n.meta.adj.Load(); adj != nil {
+		if adj := n.meta.currentAdj(); adj != nil {
 			select {
 			case <-adj.Stopped():
 			default:

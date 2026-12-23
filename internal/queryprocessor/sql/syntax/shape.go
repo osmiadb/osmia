@@ -57,7 +57,7 @@ var contextualKeywords = map[string]bool{
 	"EXCLUDING": true, "EXISTS": true, "EXPLAIN": true, "EXPRESSION": true,
 	"EXTEND": true, "FENCE": true, "FENCED": true, "FIELD": true,
 	"FILL": true, "FILTER": true, "FIRST": true, "FORCE": true,
-	"GLOBAL": true, "HEADERS": true, "IGNORE": true, "INDEX": true,
+	"GLOBAL": true, "HEADERS": true, "IF": true, "IGNORE": true, "INDEX": true,
 	"INSERT": true, "JOB": true, "KEY": true, "LAST": true,
 	"LATEST": true, "LINK": true, "NAK": true, "NAMED": true,
 	"NOTHING": true, "NULLS": true, "ONLY": true, "OPTIONAL": true,
@@ -320,6 +320,63 @@ func collectShapeInfo(stmt Statement) shapeInfo {
 			markIdent(id)
 		}
 	}
+	markSettings := func(settings []*Setting) {
+		for _, s := range settings {
+			if s != nil {
+				markIdent(s.Name)
+			}
+		}
+	}
+	markColumnDef := func(col *ColumnDef) {
+		if col != nil {
+			markIdent(col.Name)
+		}
+	}
+	markConstraint := func(c *Constraint) {
+		if c == nil {
+			return
+		}
+		markIdent(c.Name)
+		markIdents(c.Columns)
+	}
+	markLink := func(l *LinkDef) {
+		if l == nil {
+			return
+		}
+		markIdent(l.Name)
+		markIdents(l.Columns)
+		markObj(l.Target)
+		markIdents(l.TargetColumns)
+	}
+	markSchemaElements := func(se SchemaElements) {
+		for _, col := range se.Columns {
+			markColumnDef(col)
+		}
+		for _, c := range se.Constraints {
+			markConstraint(c)
+		}
+		for _, idx := range se.Indexes {
+			if idx != nil {
+				markIdent(idx.Column)
+			}
+		}
+		for _, l := range se.Links {
+			markLink(l)
+		}
+	}
+	markSchemaAlteration := func(a *SchemaAlteration) {
+		if a == nil {
+			return
+		}
+		markIdent(a.Column)
+		markColumnDef(a.ColumnDef)
+		markConstraint(a.Constraint)
+		markIdent(a.ConstraintName)
+		markLink(a.Link)
+		markIdent(a.LinkName)
+		markIdent(a.NewName)
+		markIdents(a.Field)
+	}
 	Walk(stmt, func(n Node) WalkAction {
 		switch x := n.(type) {
 		case *Literal:
@@ -487,8 +544,11 @@ func collectShapeInfo(stmt Statement) shapeInfo {
 			markIdent(x.Name)
 		case *CreateTable:
 			markObj(x.Name)
+			markSchemaElements(x.SchemaElements)
+			markIdent(x.TenantKey)
 		case *AlterTable:
 			markObj(x.Name)
+			markSchemaAlteration(&x.SchemaAlteration)
 		case *DropTable:
 			markObj(x.Name)
 		case *TruncateTable:
@@ -499,16 +559,26 @@ func collectShapeInfo(stmt Statement) shapeInfo {
 			markObj(x.Name)
 		case *CreateStream:
 			markObj(x.Name)
+			markSchemaElements(x.SchemaElements)
+			markIdent(x.TenantKey)
+			markSettings(x.Settings)
 		case *AlterStream:
 			markObj(x.Name)
+			markSettings(x.Settings)
+			markSchemaAlteration(x.Alter)
 		case *DropStream:
 			markObj(x.Name)
 		case *TruncateStream:
 			markObj(x.Stream)
 		case *CreateQueue:
 			markObj(x.Name)
+			markSchemaElements(x.SchemaElements)
+			markIdent(x.TenantKey)
+			markSettings(x.Settings)
 		case *AlterQueue:
 			markObj(x.Name)
+			markSettings(x.Settings)
+			markSchemaAlteration(x.Alter)
 		case *DropQueue:
 			markObj(x.Name)
 		case *TruncateQueue:
@@ -516,14 +586,18 @@ func collectShapeInfo(stmt Statement) shapeInfo {
 		case *CreateConsumer:
 			markObj(x.Name)
 			markObj(x.Stream)
+			markSettings(x.Settings)
 		case *AlterConsumer:
 			markObj(x.Name)
+			markSettings(x.Settings)
 		case *DropConsumer:
 			markObj(x.Name)
 		case *CreateSchedule:
 			markObj(x.Name)
+			markSettings(x.Settings)
 		case *AlterSchedule:
 			markObj(x.Name)
+			markSettings(x.Settings)
 		case *DropSchedule:
 			markObj(x.Name)
 		case *CreateRole:

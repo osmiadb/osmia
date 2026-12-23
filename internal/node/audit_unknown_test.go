@@ -15,8 +15,10 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
@@ -296,6 +298,54 @@ func TestCanceledFenceTenantOnDataShardAuditEmitsWhenApplied(t *testing.T) {
 		})
 		if got != 1 {
 			t.Fatalf("matched %d FENCE TENANT audit lines on Data Shard %s (v0=%d applied=%d committed=%d), want 1; log:\n%s", got, sh.id, v0, sh.machine.AppliedLSN(), sh.log.CommittedLSN(), auditBuf.String())
+		}
+	})
+}
+
+func TestTermAdjudicatorStoppedForRejectsRotatedTerm(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		n := leadNode(t, Options{InMemory: true, Clock: clk})
+		sh := n.meta
+		cur1 := sh.state.Load()
+		if cur1 == nil {
+			t.Fatal("meta shard has no active term")
+		}
+		term1 := cur1.term
+		ta := termAdjudicator{n: n, sh: sh}
+		if isClosed(ta.StoppedFor(term1)) {
+			t.Fatalf("StoppedFor(term %d) closed while term is active", term1)
+		}
+		n.endTerm(sh)
+		term2 := term1 + 1
+		if err := n.startTerm(sh, journal.LeaderState{
+			Term:     term2,
+			Leading:  true,
+			Ready:    true,
+			ReadyLSN: sh.machine.AppliedLSN(),
+		}); err != nil {
+			t.Fatalf("startTerm(term %d): %v", term2, err)
+		}
+		if !isClosed(ta.StoppedFor(term1)) {
+			t.Fatalf("StoppedFor(term %d) stayed open after term rotated to %d", term1, term2)
+		}
+		if isClosed(ta.StoppedFor(term2)) {
+			t.Fatalf("StoppedFor(term %d) closed while term %d is active", term2, term2)
+		}
+		if isClosed(ta.Stopped()) {
+			t.Fatal("Stopped() closed while term 2 is active")
+		}
+		// Registering a pending audit for term 1 with StoppedFor(term1) must
+		// drop it without emitting even after term 2 flushes a higher LSN.
+		emitted := false
+		sh.pendingAudits.Add(logentry.LSN(42), ta.StoppedFor(term1), func(applied bool) {
+			if applied {
+				emitted = true
+			}
+		})
+		sh.pendingAudits.Flush(logentry.LSN(42))
+		if emitted {
+			t.Fatal("term 1 pending audit emitted after term 2 rotated and flushed LSN 42")
 		}
 	})
 }

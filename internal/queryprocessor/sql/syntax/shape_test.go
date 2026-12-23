@@ -75,6 +75,41 @@ func TestNormalizeAuditDDLRedactsInvalidSHA256AndUnparsed(t *testing.T) {
 			sql:  "start job alter table t add column c int64 default 5;",
 			want: "START JOB ALTER TABLE t ADD COLUMN c INT64 DEFAULT 5",
 		},
+		{
+			name: "drop_table_if_exists_uppercases_if",
+			sql:  "drop table if exists t;",
+			want: "DROP TABLE IF EXISTS t",
+		},
+		{
+			name: "create_table_preserves_identifier_names_matching_types_and_keywords",
+			sql:  "create table t (type string, date date, key int64, primary key (key));",
+			want: "CREATE TABLE t (type STRING, date DATE, key INT64, PRIMARY KEY (key))",
+		},
+		{
+			name: "alter_table_rename_column_preserves_identifiers",
+			sql:  "alter table t rename column type to key;",
+			want: "ALTER TABLE t RENAME COLUMN type TO key",
+		},
+		{
+			name: "alter_table_constraints_links_and_targets_preserve_identifiers",
+			sql:  "alter table t drop constraint type;",
+			want: "ALTER TABLE t DROP CONSTRAINT type",
+		},
+		{
+			name: "alter_table_add_link_preserves_identifiers",
+			sql:  "alter table t add link key (type) to other (date);",
+			want: "ALTER TABLE t ADD LINK key (type) TO other (date)",
+		},
+		{
+			name: "alter_table_drop_link_preserves_identifier",
+			sql:  "alter table t drop link key;",
+			want: "ALTER TABLE t DROP LINK key",
+		},
+		{
+			name: "alter_table_rename_table_preserves_identifier",
+			sql:  "alter table t rename to key;",
+			want: "ALTER TABLE t RENAME TO key",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := Parse(tc.sql)

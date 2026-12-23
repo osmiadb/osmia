@@ -181,8 +181,8 @@ func TestBuildAuthObsLifecycleWindowRevokeAndDecodeErrors(t *testing.T) {
 	if gen, ok := obs[3].Credential.Generation.Get(); !ok || gen != 2 {
 		t.Fatalf("op 3 (after ALTER TOKEN) observed generation = (%v, %v), want 2", gen, ok)
 	}
-	if !obs[5].TokenLive || !obs[5].PrivilegeDenied {
-		t.Fatalf("op 5 (after REVOKE) observed %+v, want TokenLive=true PrivilegeDenied=true", obs[5])
+	if !obs[5].TokenLive || obs[5].Privilege != checkcore.PrivilegeDenied {
+		t.Fatalf("op 5 (after REVOKE) observed %+v, want TokenLive=true Privilege=PrivilegeDenied", obs[5])
 	}
 	if obs[7].TokenLive {
 		t.Fatalf("op 7 (after DROP TOKEN) observed TokenLive=true, want false: %+v", obs[7])
@@ -221,4 +221,285 @@ func TestBuildAuthObsLifecycleWindowRevokeAndDecodeErrors(t *testing.T) {
 	if _, err := buildAuthObs(hi, idem, []history.Commit{badTokCommit}); err == nil || !strings.Contains(err.Error(), "decode token record") {
 		t.Fatalf("corrupt token record err = %v, want decode token record error", err)
 	}
+}
+
+func TestBuildAuthObsSchemaTargetsMidWindowExpiryAndThreeWayPrivs(t *testing.T) {
+	t0 := time.Unix(2000, 0).UTC()
+	appRole, err := authz.ParseRoleName("app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokName, err := authz.ParseTokenName("tok_app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubSchema, err := types.ParseName("schema", "public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tblName, err := types.ParseName("table", "t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamName, err := types.ParseName("stream", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	roleKey := catalog.RoleKey(appRole)
+	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: appRole})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustGrant := func(priv authz.Privilege, tgt catalog.GrantTarget) (key, val []byte) {
+		t.Helper()
+		rec := catalog.GrantRecord{Role: appRole, Privilege: priv, Target: tgt}
+		k, err := catalog.GrantKey(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := catalog.EncodeGrantRecord(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k, v
+	}
+	tokID := ids.ObjectID(20)
+	tokKey := catalog.TokenKey(tokID)
+	d1 := authz.NewTokenDigest(sha256.Sum256([]byte("exp1")))
+	d2 := authz.NewTokenDigest(sha256.Sum256([]byte("exp2")))
+	mustTok := func(d authz.TokenDigest, gen authz.TokenGeneration, exp time.Time) []byte {
+		t.Helper()
+		v, err := catalog.EncodeTokenRecord(catalog.TokenRecord{
+			Name:       tokName,
+			Role:       appRole,
+			Digest:     d,
+			Generation: gen,
+			CreatedAt:  t0,
+			ExpiresAt:  opt.Some(exp),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	pubDesc, err := catalog.EncodeDescriptor(&catalog.Namespace{ID: catalog.PublicID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubNameVal, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindNamespace, ID: catalog.PublicID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamID := catalog.ObjectID(30)
+	streamDesc, err := catalog.EncodeDescriptor(&catalog.Stream{ID: streamID, OnFull: catalog.OnFullReject})
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamNameVal, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindStream, ID: streamID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gAlterSchemaK, gAlterSchemaV := mustGrant(authz.PrivAlter, catalog.SchemaGrantTarget(pubSchema))
+	gDropSchemaK, gDropSchemaV := mustGrant(authz.PrivDrop, catalog.SchemaGrantTarget(pubSchema))
+	gCreateSchemaK, gCreateSchemaV := mustGrant(authz.PrivCreate, catalog.SchemaGrantTarget(pubSchema))
+	gInsertTblK, gInsertTblV := mustGrant(authz.PrivInsert, catalog.TableGrantTarget(pubSchema, tblName))
+	gUpdateTblK, gUpdateTblV := mustGrant(authz.PrivUpdate, catalog.TableGrantTarget(pubSchema, tblName))
+	gSelectTblK, gSelectTblV := mustGrant(authz.PrivSelect, catalog.TableGrantTarget(pubSchema, tblName))
+	gEmitStreamK, gEmitStreamV := mustGrant(authz.PrivEmit, catalog.StreamGrantTarget(pubSchema, streamName))
+	gSubStreamK, gSubStreamV := mustGrant(authz.PrivSubscribe, catalog.StreamGrantTarget(pubSchema, streamName))
+
+	// Commit 1 (t0): schema/stream descriptors, role, token expiring at t0+10s,
+	// and ALTER/DROP/CREATE ON SCHEMA public + INSERT/UPDATE/SELECT ON t + EMIT/SUBSCRIBE ON s.
+	// Commit 2 (t0+20s): ALTER TOKEN extends expiry to t0+1h, and revokes EMIT, UPDATE, SELECT, SUBSCRIBE.
+	commits := []history.Commit{
+		encodeEntryCommit(t, 1, t0,
+			logentry.TablePut{Key: catalog.DescriptorKey(catalog.PublicID), Value: pubDesc},
+			logentry.TablePut{Key: catalog.NameKey(catalog.NoNamespace, catalog.PublicName), Value: pubNameVal},
+			logentry.TablePut{Key: catalog.DescriptorKey(streamID), Value: streamDesc},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "s"), Value: streamNameVal},
+			logentry.TablePut{Key: roleKey, Value: roleVal},
+			logentry.TablePut{Key: tokKey, Value: mustTok(d1, 1, t0.Add(10*time.Second))},
+			logentry.TablePut{Key: gAlterSchemaK, Value: gAlterSchemaV},
+			logentry.TablePut{Key: gDropSchemaK, Value: gDropSchemaV},
+			logentry.TablePut{Key: gCreateSchemaK, Value: gCreateSchemaV},
+			logentry.TablePut{Key: gInsertTblK, Value: gInsertTblV},
+			logentry.TablePut{Key: gUpdateTblK, Value: gUpdateTblV},
+			logentry.TablePut{Key: gSelectTblK, Value: gSelectTblV},
+			logentry.TablePut{Key: gEmitStreamK, Value: gEmitStreamV},
+			logentry.TablePut{Key: gSubStreamK, Value: gSubStreamV},
+		),
+		encodeEntryCommit(t, 2, t0.Add(20*time.Second),
+			logentry.TablePut{Key: tokKey, Value: mustTok(d2, 2, t0.Add(time.Hour))},
+			logentry.TableDelete{Key: gEmitStreamK},
+			logentry.TableDelete{Key: gUpdateTblK},
+			logentry.TableDelete{Key: gSelectTblK},
+			logentry.TableDelete{Key: gSubStreamK},
+		),
+	}
+
+	mustParse := func(sql string) syntax.Statement {
+		t.Helper()
+		p, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatalf("Parse(%q): %v", sql, perr)
+		}
+		return p.Statement
+	}
+	permOp := func(id, inv, end int, sql string) history.Op {
+		return history.Op{
+			ID:      id,
+			Invoked: inv,
+			Ended:   end,
+			Request: &history.Request{
+				Body:      history.ExecuteTxRequest{Key: opt.Some("k"), TTLSeconds: opt.Some[int64](3600), Steps: []history.Step{{SQL: sql}}},
+				TokenName: opt.Some("tok_app"),
+				RoleNames: []string{"app"},
+			},
+			Outcome: history.Fail,
+			Code:    "permission_denied",
+			Reason:  "PERMISSION_DENIED",
+		}
+	}
+	ops := []history.Op{
+		// op 0: seed committed at LSN 1 (t0).
+		{ID: 0, Invoked: 1, Ended: 2, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "CREATE ROLE app"}}}}, Outcome: history.OK},
+		// op 1: ALTER TOKEN committed at LSN 2 (t0+20s).
+		{ID: 1, Invoked: 3, Ended: 10, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "ALTER TOKEN tok_app"}}}}, Outcome: history.OK},
+		// op 2: concurrent unauthenticated request spanning [LSN 1 (t0), LSN 2 (t0+20s)]
+		// while token expired at t0+10s -> verified DenialBasisTokenExpired!
+		{ID: 2, Invoked: 4, Ended: 12, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "SELECT 1"}}}, TokenName: opt.Some("tok_app"), RoleNames: []string{"app"}}, Outcome: history.Fail, Code: "unauthenticated"},
+		// op 3..4: role holds ALTER/DROP ON SCHEMA public -> must report PrivilegeAllowed (NOT PrivilegeDenied)!
+		permOp(3, 13, 14, "ALTER TABLE public.t ADD COLUMN c INT64"),
+		permOp(4, 13, 14, "DROP TABLE public.t"),
+		// op 5..8: after commit 2 revoked EMIT, UPDATE, SELECT, SUBSCRIBE -> all must report PrivilegeDenied.
+		permOp(5, 13, 14, "EMIT INTO public.s (x) VALUES (1)"),
+		permOp(6, 13, 14, "INSERT INTO public.t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET v = 1"),
+		permOp(7, 13, 14, "UPDATE public.t SET v = 1 WHERE id = 1"),
+		permOp(8, 13, 14, "CREATE CONSUMER public.c ON public.s"),
+		// op 9: unmodelled statement (PURGE TENANT) -> PrivilegeNotModelled, counted in scene, not verified, no TX-6.
+		permOp(9, 13, 14, "PURGE TENANT"),
+	}
+	stmts := [][]syntax.Statement{
+		nil,
+		nil,
+		{mustParse("SELECT 1")},
+		{mustParse("ALTER TABLE public.t ADD COLUMN c INT64")},
+		{mustParse("DROP TABLE public.t")},
+		{mustParse("EMIT INTO public.s (x) VALUES (1)")},
+		{mustParse("INSERT INTO public.t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET v = 1")},
+		{mustParse("UPDATE public.t SET v = 1 WHERE id = 1")},
+		{mustParse("CREATE CONSUMER public.c ON public.s")},
+		{mustParse("PURGE TENANT")},
+	}
+	hi := &checkcore.HistoryIndex{
+		Ops:        ops,
+		Statements: stmts,
+		Committed:  map[int][]logentry.LSN{0: {1}, 1: {2}},
+		CommitOp:   map[logentry.LSN]int{1: 0, 2: 1},
+		LSNs:       []logentry.LSN{1, 2},
+		LeaderTime: map[logentry.LSN]time.Time{1: t0, 2: t0.Add(20 * time.Second)},
+	}
+	idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
+	obs, err := buildAuthObs(hi, idem, commits)
+	if err != nil {
+		t.Fatalf("buildAuthObs: %v", err)
+	}
+	hi.AuthObs = obs
+
+	// Verify schema-target ALTER/DROP checks see PrivilegeAllowed (not PrivilegeDenied)
+	// when the role holds ALTER/DROP ON SCHEMA public.
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"alter_table", "ALTER TABLE public.t ADD COLUMN c INT64"},
+		{"drop_table", "DROP TABLE public.t"},
+		{"alter_stream", "ALTER STREAM public.s SET (max_age = '1h')"},
+		{"drop_stream", "DROP STREAM public.s"},
+		{"alter_queue", "ALTER QUEUE public.q SET (max_deliver = 3)"},
+		{"drop_queue", "DROP QUEUE public.q"},
+		{"alter_consumer", "ALTER CONSUMER public.c SET (ack_wait = '10s')"},
+		{"drop_consumer", "DROP CONSUMER public.c"},
+		{"alter_schedule", "ALTER SCHEDULE public.sc SET (cron = '* * * * *')"},
+		{"drop_schedule", "DROP SCHEDULE public.sc"},
+	} {
+		if obs[3].TokenLive != true {
+			t.Fatal("expected op 3 token live")
+		}
+		sn := authObsSnapshot{
+			lsn:  1,
+			at:   t0,
+			snap: mustLoadSnap(t, commits[:1]),
+		}
+		roles := []authz.RoleName{appRole}
+		got := stmtPriv(sn, roles, false, mustParse(tc.sql))
+		if got != checkcore.PrivilegeAllowed {
+			t.Errorf("%s with schema grant = %v, want PrivilegeAllowed", tc.name, got)
+		}
+	}
+
+	// Verify op 5..8 all report PrivilegeDenied (REVOKE EMIT, REVOKE UPDATE upsert, REVOKE SELECT WHERE, CREATE CONSUMER SUBSCRIBE).
+	for _, id := range []int{5, 6, 7, 8} {
+		if obs[id].Privilege != checkcore.PrivilegeDenied {
+			t.Errorf("op %d (%s) Privilege = %v, want PrivilegeDenied", id, stmts[id][0].Kind(), obs[id].Privilege)
+		}
+	}
+	// Verify op 9 reports PrivilegeNotModelled.
+	if obs[9].Privilege != checkcore.PrivilegeNotModelled {
+		t.Fatalf("op 9 (PURGE TENANT) Privilege = %v, want PrivilegeNotModelled", obs[9].Privilege)
+	}
+
+	findings := checkcore.NewFindings(nil, checkcore.Scenes{})
+	denials := authcheck.CheckWithDenials(hi, nil, findings, nil)
+	if len(findings.Violations()) != 0 {
+		t.Fatalf("unexpected AU-1 violations: %+v", findings.Violations())
+	}
+	if denials[2].Basis != checkcore.DenialBasisTokenExpired {
+		t.Fatalf("op 2 (mid-window expiry before ALTER TOKEN) basis = %v, want DenialBasisTokenExpired", denials[2].Basis)
+	}
+	for _, id := range []int{3, 4} {
+		if denials[id].IsVerified() {
+			t.Errorf("op %d (schema grant held) must not be verified as denied: %+v", id, denials[id])
+		}
+	}
+	for _, id := range []int{5, 6, 7, 8} {
+		if denials[id].Basis != checkcore.DenialBasisInsufficientPrivilege {
+			t.Errorf("op %d basis = %v, want DenialBasisInsufficientPrivilege", id, denials[id].Basis)
+		}
+	}
+	if denials[9].Basis != checkcore.DenialBasisNotModelled || denials[9].IsVerified() {
+		t.Fatalf("op 9 denial = %+v, want unverified DenialBasisNotModelled", denials[9])
+	}
+	if got := findings.Scenes()[authcheck.SceneAuthPrivNotModelled]; got != 1 {
+		t.Fatalf("scene %s = %d, want 1", authcheck.SceneAuthPrivNotModelled, got)
+	}
+	idempotency.CheckKeysWithAuth(hi, idem, checkcore.NewPurgeIndex(hi), findings, hi.Done(), denials)
+	if len(findings.Violations()) != 0 {
+		t.Fatalf("unexpected TX-6 violations: %+v", findings.Violations())
+	}
+}
+
+func mustLoadSnap(t *testing.T, commits []history.Commit) catalog.AuthSnapshot {
+	t.Helper()
+	kv := map[string][]byte{}
+	live := map[string]authz.TokenEntry{}
+	byID := map[string]string{}
+	for _, cm := range commits {
+		e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range e.Mutations {
+			if put, ok := m.(logentry.TablePut); ok {
+				if _, err := applyAuthPut(cm.LSN, put.Key, put.Value, kv, live, byID); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	snap, err := catalog.LoadAuthSnapshot(scanAuthKV(kv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snap.WithAuthEnabled(true)
 }

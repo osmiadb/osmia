@@ -240,6 +240,11 @@ type testAdjudicator struct {
 	fenceErr error
 }
 
+// StoppedFor returns the single-term test Adjudicator's stop channel.
+func (a *testAdjudicator) StoppedFor(logentry.Term) <-chan struct{} {
+	return a.Stopped()
+}
+
 // TenantFence fails with fenceErr when it is not nil, and returns the fence
 // of the Adjudicator otherwise.
 func (a *testAdjudicator) TenantFence(t keyspace.Tenant) (keyspace.TenantFence, bool, error) {

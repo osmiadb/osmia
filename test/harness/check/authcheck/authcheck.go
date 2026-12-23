@@ -289,6 +289,8 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 				default:
 					findings.AddViolation("AU-1", "operation %d failed with %s for live unexpired caller %q", op.ID, authErrLabel(op), callerLabel)
 				}
+			case isPerm && hasJWT && !obs.TokenLive:
+				findings.AddViolation("AU-1", "operation %d failed with %s for non-live JWT %q", op.ID, authErrLabel(op), callerLabel)
 			case isPerm && isBoundTenantDenied(h.TenantLayout, obs.Credential.BoundTenant, op.Request.Tenant):
 				denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisBoundTenantMismatch)
 			case isPerm && slices.Contains(obs.Credential.RoleNames, authz.RoleAdmin().String()):
@@ -323,15 +325,11 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 					findings.AddViolation("AU-1", "operation %d succeeded with expired credential %q", op.ID, callerLabel)
 				}
 			}
-			if hasJWT {
-				if reqAud, ok := op.Request.Audience.Get(); ok {
-					if obsAud, hasObsAud := obs.Credential.Audience.Get(); hasObsAud && obsAud != reqAud {
-						findings.AddViolation("AU-1", "operation %d succeeded with mismatched issuer audience for %q", op.ID, callerLabel)
+			if !hasJWT {
+				if reqGen, ok := op.Request.TokenGen.Get(); ok {
+					if obsGen, hasObsGen := obs.Credential.Generation.Get(); hasObsGen && uint64(obsGen) != uint64(reqGen) {
+						findings.AddViolation("AU-1", "operation %d succeeded with rotated token %q (request gen %d, observed gen %d)", op.ID, callerLabel, reqGen, obsGen)
 					}
-				}
-			} else if reqGen, ok := op.Request.TokenGen.Get(); ok {
-				if obsGen, hasObsGen := obs.Credential.Generation.Get(); hasObsGen && uint64(obsGen) != uint64(reqGen) {
-					findings.AddViolation("AU-1", "operation %d succeeded with rotated token %q (request gen %d, observed gen %d)", op.ID, callerLabel, reqGen, obsGen)
 				}
 			}
 		}
@@ -429,11 +427,6 @@ func callerNameOf(req *history.Request) (string, bool) {
 
 func credentialRotated(req *history.Request, cred checkcore.CredentialIncarnation) bool {
 	if req.HasJWT() {
-		if reqAud, ok := req.Audience.Get(); ok {
-			if obsAud, has := cred.Audience.Get(); has && obsAud != reqAud {
-				return true
-			}
-		}
 		return false
 	}
 	if reqGen, ok := req.TokenGen.Get(); ok {

@@ -310,37 +310,11 @@ func effectiveJWTRoles(entry authz.IssuerEntry, req *history.Request) ([]authz.R
 	return out, true
 }
 
-// jwtMatchesIssuerClaims checks whether a JWT request's non-secret wire claims
-// match the live issuer fields evaluated on authentication (iss, aud, pinned
-// subject, and keyed tenant claim). Catalog ObjectID and IssuerGeneration are
-// excluded because JWTs do not carry them; open-stream eviction checks them
-// separately after Subscribe succeeds.
-func jwtMatchesIssuerClaims(entry authz.IssuerEntry, req *history.Request) bool {
-	reqIss, hasIss := req.IssuerClaim.Get()
-	if !hasIss || entry.Issuer.String() != reqIss {
-		return false
-	}
-	reqAud, hasAud := req.Audience.Get()
-	if !hasAud || entry.Audience.String() != reqAud {
-		return false
-	}
-	reqSub, hasSub := req.Subject.Get()
-	if !hasSub || reqSub == "" {
-		return false
-	}
-	if pin, hasPin := entry.Subject.Get(); hasPin && !pin.EqualString(reqSub) {
-		return false
-	}
-	if _, ok := effectiveBoundTenant(entry, req); !ok {
-		return false
-	}
-	return true
-}
-
-// jwtMatchesLiveIssuer checks issuer claims, keyed role claim, and non-empty
-// expanded role intersection.
+// jwtMatchesLiveIssuer validates the live issuer's keyed tenant claim, keyed
+// role claim, and non-empty expanded role intersection for an entry already
+// resolved by lookupIssuer.
 func jwtMatchesLiveIssuer(entry authz.IssuerEntry, req *history.Request, snap catalog.AuthSnapshot) ([]authz.RoleName, bool) {
-	if !jwtMatchesIssuerClaims(entry, req) {
+	if _, ok := effectiveBoundTenant(entry, req); !ok {
 		return nil, false
 	}
 	eff, ok := effectiveJWTRoles(entry, req)
@@ -365,7 +339,6 @@ func jwtCredentialFromRequest(req *history.Request) checkcore.CredentialIncarnat
 	cred.IssuerName = req.TokenIssuerName
 	cred.Audience = req.Audience
 	cred.Subject = req.Subject
-	cred.BoundTenant = req.BoundTenant
 	if expMicros, ok := req.ExpiresAtMicros.Get(); ok {
 		cred.ExpiresAt = opt.Some(ids.EpochMicros(expMicros).Time())
 	}

@@ -224,9 +224,10 @@ func TestJWTIncarnationAndJWKSCache1AndBoundAdminDenial(t *testing.T) {
 		})
 	}
 
-	// 2. Unary JWT checks live Audience (not catalog IssuerID or
-	//    IssuerGeneration); bound admin PERMISSION_DENIED on foreign tenant
-	//    records DenialBasisBoundTenantMismatch.
+	// 2. Unary JWT checks do not treat catalog IssuerID or IssuerGeneration
+	//    changes as rotation; bound admin PERMISSION_DENIED on foreign tenant
+	//    records DenialBasisBoundTenantMismatch; non-live JWT PERMISSION_DENIED
+	//    reports AU-1 even if BoundTenant is populated.
 	hAlt := &checkcore.HistoryIndex{
 		TenantLayout: layout,
 		Ops: []history.Op{
@@ -237,7 +238,8 @@ func TestJWTIncarnationAndJWKSCache1AndBoundAdminDenial(t *testing.T) {
 			},
 			{
 				ID:      1,
-				Outcome: history.OK,
+				Outcome: history.Fail,
+				Code:    "unauthenticated",
 				Request: &history.Request{Tenant: opt.Some("t0"), RoleNames: []string{"r_app"}, JWTCredential: baseJWT, Body: history.QueryRequest{}},
 			},
 			{
@@ -249,24 +251,18 @@ func TestJWTIncarnationAndJWKSCache1AndBoundAdminDenial(t *testing.T) {
 			{
 				ID:      3,
 				Outcome: history.Fail,
-				Code:    "unauthenticated",
-				Request: &history.Request{Tenant: opt.Some("t0"), RoleNames: []string{"r_app"}, JWTCredential: baseJWT, Body: history.QueryRequest{}},
+				Code:    "permission_denied",
+				Request: &history.Request{Tenant: opt.Some("t1"), RoleNames: []string{"admin"}, JWTCredential: baseJWT, Body: history.QueryRequest{}},
 			},
 			{
 				ID:      4,
 				Outcome: history.Fail,
 				Code:    "permission_denied",
-				Request: &history.Request{Tenant: opt.Some("t1"), RoleNames: []string{"admin"}, JWTCredential: baseJWT, Body: history.QueryRequest{}},
-			},
-			{
-				ID:      5,
-				Outcome: history.Fail,
-				Code:    "unauthenticated",
-				Request: &history.Request{Tenant: opt.Some("t0"), RoleNames: []string{"r_app"}, JWTCredential: baseJWT, Body: history.QueryRequest{}},
+				Request: &history.Request{Tenant: opt.Some("t1"), RoleNames: []string{"r_app"}, JWTCredential: baseJWT, Body: history.QueryRequest{}},
 			},
 		},
 		AuthObs: map[int]checkcore.AuthObservation{
-			// op 0: generation bumped 2 -> 3, same audience -> allowed (0 violations).
+			// op 0: generation bumped 2 -> 3 -> allowed (0 violations).
 			0: {
 				Credential: checkcore.CredentialIncarnation{
 					IssuerID:         opt.Some(ids.ObjectID(20)),
@@ -279,21 +275,8 @@ func TestJWTIncarnationAndJWKSCache1AndBoundAdminDenial(t *testing.T) {
 				ObservedAt: now,
 				TokenLive:  true,
 			},
-			// op 1: audience changed -> AU-1 on admitted op.
+			// op 1: generation bumped 2 -> 3 -> invalid UNAUTHENTICATED (AU-1).
 			1: {
-				Credential: checkcore.CredentialIncarnation{
-					IssuerID:         opt.Some(ids.ObjectID(20)),
-					IssuerGeneration: opt.Some(authz.IssuerGeneration(3)),
-					IssuerName:       opt.Some("portal_jwt"),
-					Audience:         opt.Some("aud-v2"),
-					ExpiresAt:        opt.Some(now.Add(time.Hour)),
-					RoleNames:        []string{"r_app"},
-				},
-				ObservedAt: now,
-				TokenLive:  true,
-			},
-			// op 2: generation bumped 2 -> 3 with same audience -> invalid UNAUTHENTICATED (AU-1).
-			2: {
 				Credential: checkcore.CredentialIncarnation{
 					IssuerID:         opt.Some(ids.ObjectID(20)),
 					IssuerGeneration: opt.Some(authz.IssuerGeneration(3)),
@@ -305,8 +288,8 @@ func TestJWTIncarnationAndJWKSCache1AndBoundAdminDenial(t *testing.T) {
 				ObservedAt: now,
 				TokenLive:  true,
 			},
-			// op 3: IssuerID changed (drop+recreate, same audience) -> NOT rotated, invalid UNAUTHENTICATED (AU-1).
-			3: {
+			// op 2: IssuerID changed (drop+recreate) -> NOT rotated, invalid UNAUTHENTICATED (AU-1).
+			2: {
 				Credential: checkcore.CredentialIncarnation{
 					IssuerID:         opt.Some(ids.ObjectID(21)),
 					IssuerGeneration: opt.Some(authz.IssuerGeneration(1)),
@@ -318,8 +301,8 @@ func TestJWTIncarnationAndJWKSCache1AndBoundAdminDenial(t *testing.T) {
 				ObservedAt: now,
 				TokenLive:  true,
 			},
-			// op 4: bound admin denied on foreign tenant.
-			4: {
+			// op 3: live bound admin denied on foreign tenant.
+			3: {
 				Credential: checkcore.CredentialIncarnation{
 					IssuerID:         opt.Some(ids.ObjectID(20)),
 					IssuerGeneration: opt.Some(authz.IssuerGeneration(2)),
@@ -333,39 +316,41 @@ func TestJWTIncarnationAndJWKSCache1AndBoundAdminDenial(t *testing.T) {
 				TokenLive:  true,
 				Privilege:  checkcore.PrivilegeDenied,
 			},
-			// op 5: audience changed -> valid DenialBasisTokenRotated.
-			5: {
+			// op 4: non-live JWT returning PERMISSION_DENIED on foreign tenant -> AU-1 even with BoundTenant set.
+			4: {
 				Credential: checkcore.CredentialIncarnation{
-					IssuerID:         opt.Some(ids.ObjectID(21)),
-					IssuerGeneration: opt.Some(authz.IssuerGeneration(1)),
+					IssuerID:         opt.Some(ids.ObjectID(20)),
+					IssuerGeneration: opt.Some(authz.IssuerGeneration(2)),
 					IssuerName:       opt.Some("portal_jwt"),
-					Audience:         opt.Some("aud-v2"),
+					Audience:         opt.Some("aud-v1"),
+					BoundTenant:      baseJWT.BoundTenant,
 					ExpiresAt:        opt.Some(now.Add(time.Hour)),
 					RoleNames:        []string{"r_app"},
 				},
 				ObservedAt: now,
-				TokenLive:  true,
+				TokenLive:  false,
+				Privilege:  checkcore.PrivilegeAllowed,
 			},
 		},
 	}
 	var f checkcore.Findings
 	denials := CheckWithOpDenials(hAlt, nil, &f, nil)
 	if len(f.Violations()) != 3 {
-		t.Fatalf("got %d violations %+v, want 3 (op 1 audience AU-1, op 2 invalid UNAUTHENTICATED AU-1, op 3 same-aud recreate UNAUTHENTICATED AU-1)", len(f.Violations()), f.Violations())
+		t.Fatalf("got %d violations %+v, want 3 (op 1 invalid UNAUTHENTICATED AU-1, op 2 same-aud recreate UNAUTHENTICATED AU-1, op 4 non-live PERMISSION_DENIED AU-1)", len(f.Violations()), f.Violations())
 	}
-	if f.Violations()[0].Invariant != "AU-1" || !strings.Contains(f.Violations()[0].Message, "audience") {
-		t.Errorf("violation 0 = %+v, want AU-1 audience mismatch", f.Violations()[0])
+	if f.Violations()[0].Invariant != "AU-1" || !strings.Contains(f.Violations()[0].Message, "operation 1") {
+		t.Errorf("violation 0 = %+v, want AU-1 on op 1", f.Violations()[0])
 	}
 	if f.Violations()[1].Invariant != "AU-1" || !strings.Contains(f.Violations()[1].Message, "operation 2") {
 		t.Errorf("violation 1 = %+v, want AU-1 on op 2", f.Violations()[1])
 	}
-	if f.Violations()[2].Invariant != "AU-1" || !strings.Contains(f.Violations()[2].Message, "operation 3") {
-		t.Errorf("violation 2 = %+v, want AU-1 on op 3", f.Violations()[2])
+	if f.Violations()[2].Invariant != "AU-1" || !strings.Contains(f.Violations()[2].Message, "operation 4") {
+		t.Errorf("violation 2 = %+v, want AU-1 on op 4", f.Violations()[2])
 	}
-	if denials[4].Basis != checkcore.DenialBasisBoundTenantMismatch {
-		t.Errorf("op 4 denial basis = %v, want DenialBasisBoundTenantMismatch", denials[4].Basis)
+	if denials[3].Basis != checkcore.DenialBasisBoundTenantMismatch {
+		t.Errorf("op 3 denial basis = %v, want DenialBasisBoundTenantMismatch", denials[3].Basis)
 	}
-	if denials[5].Basis != checkcore.DenialBasisTokenRotated {
-		t.Errorf("op 5 denial basis = %v, want DenialBasisTokenRotated", denials[5].Basis)
+	if d, has := denials[4]; has {
+		t.Errorf("op 4 denial = %+v, want no recorded denial for non-live JWT PERMISSION_DENIED", d)
 	}
 }

@@ -231,7 +231,10 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 			for k := max(startIdx, 0); k <= endIdx; k++ {
 				sn := snaps[k]
 				entry, isLive := lookupIssuer(sn.issuers, op.Request)
-				if !isLive || !jwtMatchesIssuerClaims(entry, op.Request) {
+				if !isLive {
+					continue
+				}
+				if _, ok := effectiveBoundTenant(entry, op.Request); !ok {
 					continue
 				}
 				sawLive = true

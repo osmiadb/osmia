@@ -219,3 +219,34 @@ func FuzzDecodeNodeWatermarks(f *testing.F) {
 		}
 	})
 }
+
+func FuzzParseObjectKey(f *testing.F) {
+	writerID, err := backupfmt.ParseWriterID("node-1")
+	if err != nil {
+		f.Fatal(err)
+	}
+	seed := func(key backupfmt.ObjectKey, err error) {
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(key.String())
+	}
+	seed(backupfmt.MarkerKey(), nil)
+	seed(backupfmt.WatermarksKey(writerID))
+	seed(backupfmt.ObjectBlobKey("meta", sha256.Sum256([]byte("obj"))))
+	seed(backupfmt.BaseManifestKey("shard_1", 10, backupfmt.MaxBaseGen))
+	seed(backupfmt.WalSegmentKey("global", 1, 200))
+	f.Add("")
+	f.Add("shards/meta/bases/99999999999999999999-0000000000/manifest.pb")
+	f.Fuzz(func(t *testing.T, s string) {
+		var key backupfmt.ObjectKey
+		var err error
+		fuzzcheck.AllocPerByte(t, len(s), 128, func() {
+			key, err = backupfmt.ParseObjectKey(s)
+		})
+		if err != nil {
+			return
+		}
+		fuzzcheck.SameBytes(t, "object key", []byte(s), []byte(key.String()))
+	})
+}

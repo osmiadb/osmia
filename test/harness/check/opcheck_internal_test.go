@@ -393,16 +393,25 @@ func TestCheckOnlineChangesGrantMovesOnRename(t *testing.T) {
 
 func TestCheckOnlineChangesSkipsStampedNonSyncDataEntry(t *testing.T) {
 	frames := alterFrames(t, nil, nil)
-	nonSync, err := logentry.EncodeEntry(logentry.Entry{
-		LSN:            4,
-		LeaderTime:     time.Unix(2, 0),
-		CatalogVersion: 5,
-		Mutations:      []logentry.Mutation{logentry.TablePut{Key: []byte("row"), Value: []byte("v")}},
-	})
+	row, err := tablekey.TableRowPrefix(41, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
-	frames = append(frames, commitlog.FrameEntry{ShardID: shardmap.GlobalID, LSN: 4, Data: nonSync})
+	// Global has synced version 5. A data entry with an older version, and
+	// one with the same version, are not syncs.
+	for i, version := range []logentry.LSN{4, 5} {
+		lsn := logentry.LSN(4 + i)
+		nonSync, err := logentry.EncodeEntry(logentry.Entry{
+			LSN:            lsn,
+			LeaderTime:     time.Unix(2, 0),
+			CatalogVersion: version,
+			Mutations:      []logentry.Mutation{logentry.TablePut{Key: append(row, 1), Value: []byte("v")}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames = append(frames, commitlog.FrameEntry{ShardID: shardmap.GlobalID, LSN: lsn, Data: nonSync})
+	}
 	ops := []history.Op{{
 		ID: 1,
 		Request: &history.Request{

@@ -18,8 +18,14 @@ import (
 // Commit is one committed entry, as the Journal passed it to a State
 // Machine.
 type Commit struct {
-	LSN         logentry.LSN
-	Data        []byte
+	LSN  logentry.LSN
+	Data []byte
+	// CatalogSync is true for a catalog-sync entry of a Data Shard, one whose
+	// Entry.CatalogVersion advanced past that of the shard, in the unified
+	// commit stream of all shards that check.BuildEpochCommits returns, which
+	// keeps only some of these entries. Only BuildEpochCommits sets it. A
+	// commit slice of one shard, such as one that a server run or a crash
+	// point builds, leaves it false, also for a sync entry.
 	CatalogSync bool
 }
 

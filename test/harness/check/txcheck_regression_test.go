@@ -318,6 +318,37 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 		}
 	})
 
+	t.Run("paused Global sync entry that liquidates a Schedule reports no OP-4", func(t *testing.T) {
+		frames := []commitlog.FrameEntry{
+			mustFrame(shardmap.MetaID, 1, logentry.Entry{LeaderTime: base, Mutations: metaCatalogMuts(true)}),
+			mustFrame(shardmap.GlobalID, 1, logentry.Entry{
+				LeaderTime:     base,
+				CatalogVersion: 1,
+				Mutations:      []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: mustControlBytes(true)}},
+			}),
+			mustFrame(shardmap.MetaID, 2, logentry.Entry{LeaderTime: base, Mutations: metaCatalogMuts(true)}),
+			mustFrame(shardmap.GlobalID, 2, logentry.Entry{
+				LeaderTime:     base,
+				CatalogVersion: 2,
+				Mutations: []logentry.Mutation{
+					logentry.TablePut{Key: keyspace.ControlStateKey(), Value: mustControlBytes(true)},
+					schedFirePut,
+				},
+			}),
+		}
+		commits, shardOf, _, _, err := BuildEpochCommits(frames)
+		if err != nil {
+			t.Fatalf("BuildEpochCommits: %v", err)
+		}
+		c, err := CheckRunTransactions(nil, commits, shardOf, nil, nil, sqlmodel.DefaultTenantLayout())
+		if err != nil {
+			t.Fatalf("CheckRunTransactions: %v", err)
+		}
+		if vs := c.Violations(); slices.ContainsFunc(vs, func(v history.Violation) bool { return v.Invariant == "OP-4" }) {
+			t.Fatalf("Global sync entry reported unexpected OP-4 violations: %+v", vs)
+		}
+	})
+
 	t.Run("paused non-Global data shard reports OP-4", func(t *testing.T) {
 		dataShard := shardmap.DefaultDataShardIDs()[0]
 		frames := []commitlog.FrameEntry{

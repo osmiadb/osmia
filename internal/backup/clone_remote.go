@@ -63,6 +63,14 @@ type cloneFileRecv struct {
 	done        bool
 }
 
+type openWALEntry struct {
+	lsn  logentry.LSN
+	off  uint64
+	size uint64
+	rel  string
+	buf  vfs.File
+}
+
 type cloneShardRecv struct {
 	id            ids.ShardID
 	checkpointLSN logentry.LSN
@@ -71,13 +79,8 @@ type cloneShardRecv struct {
 	files         map[string]*cloneFileRecv
 	lastWALLSN    logentry.LSN
 	walFile       vfs.File
-	hasWALFile    bool
-	curWALLSN     logentry.LSN
-	curWALOff     uint64
-	curWALHasOpen bool
-	curWALBuf     vfs.File
-	curWALRel     string
-	curWALSize    uint64
+	walRel        opt.Val[string]
+	openWAL       *openWALEntry
 }
 
 type cloneRemoteRecv struct {
@@ -213,9 +216,9 @@ func (r *cloneRemoteRecv) closeOpenFiles() error {
 				f.file = nil
 			}
 		}
-		if s.curWALBuf != nil {
-			err = errors.Join(err, s.curWALBuf.Close())
-			s.curWALBuf = nil
+		if s.openWAL != nil {
+			err = errors.Join(err, s.openWAL.buf.Close())
+			s.openWAL = nil
 		}
 		if s.walFile != nil {
 			err = errors.Join(err, s.walFile.Close())
@@ -446,7 +449,7 @@ func (r *cloneRemoteRecv) handleWALChunk(ch *osmiav1.CloneWalChunk) error {
 	}
 	lsn := logentry.LSN(ch.GetLsn())
 	wantLSN := sr.lastWALLSN + 1
-	if !sr.curWALHasOpen {
+	if sr.openWAL == nil {
 		if lsn != wantLSN {
 			return fmt.Errorf("clone remote: WAL chunk shard %q LSN %d, want %d", sid, lsn, wantLSN)
 		}
@@ -466,52 +469,48 @@ func (r *cloneRemoteRecv) handleWALChunk(ch *osmiav1.CloneWalChunk) error {
 		if err != nil {
 			return fmt.Errorf("clone remote: create WAL entry buffer %s: %w", rel, err)
 		}
-		sr.curWALLSN = lsn
-		sr.curWALOff = 0
-		sr.curWALHasOpen = true
-		sr.curWALBuf = f
-		sr.curWALRel = rel
-		sr.curWALSize = 0
-	} else if lsn != sr.curWALLSN || ch.GetOffset() != sr.curWALOff {
-		return fmt.Errorf("clone remote: unexpected WAL chunk shard %q LSN %d offset %d (open LSN %d offset %d)", sid, lsn, ch.GetOffset(), sr.curWALLSN, sr.curWALOff)
+		sr.openWAL = &openWALEntry{
+			lsn: lsn,
+			rel: rel,
+			buf: f,
+		}
+	} else if lsn != sr.openWAL.lsn || ch.GetOffset() != sr.openWAL.off {
+		return fmt.Errorf("clone remote: unexpected WAL chunk shard %q LSN %d offset %d (open LSN %d offset %d)", sid, lsn, ch.GetOffset(), sr.openWAL.lsn, sr.openWAL.off)
 	}
 	if len(data) > 0 {
-		if _, err := sr.curWALBuf.Write(data); err != nil {
+		if _, err := sr.openWAL.buf.Write(data); err != nil {
 			return fmt.Errorf("clone remote: write WAL entry buffer for shard %q LSN %d: %w", sid, lsn, err)
 		}
-		sr.curWALOff += uint64(len(data))
-		sr.curWALSize += uint64(len(data))
+		sr.openWAL.off += uint64(len(data))
+		sr.openWAL.size += uint64(len(data))
 	}
 	if !ch.GetEof() {
 		return nil
 	}
-	entryBuf := sr.curWALBuf
-	entryRel := sr.curWALRel
-	entrySize := sr.curWALSize
-	sr.curWALBuf = nil
-	sr.curWALHasOpen = false
-	if err := entryBuf.Close(); err != nil {
-		return fmt.Errorf("clone remote: close WAL entry buffer %s: %w", entryRel, err)
+	entry := sr.openWAL
+	sr.openWAL = nil
+	if err := entry.buf.Close(); err != nil {
+		return fmt.Errorf("clone remote: close WAL entry buffer %s: %w", entry.rel, err)
 	}
-	if !sr.hasWALFile {
+	if !sr.walRel.IsSome() {
 		rel := path.Join(cloneWALBufDir, string(sid)+".tail")
 		wf, err := r.root.Create(filepath.FromSlash(rel))
 		if err != nil {
 			return fmt.Errorf("clone remote: create shard WAL tail %s: %w", rel, err)
 		}
 		sr.walFile = wf
-		sr.hasWALFile = true
+		sr.walRel = opt.Some(rel)
 	}
 	var hdr [16]byte
 	binary.LittleEndian.PutUint64(hdr[0:8], uint64(lsn))
-	binary.LittleEndian.PutUint64(hdr[8:16], entrySize)
+	binary.LittleEndian.PutUint64(hdr[8:16], entry.size)
 	if _, err := sr.walFile.Write(hdr[:]); err != nil {
 		return fmt.Errorf("clone remote: write WAL tail header for shard %q LSN %d: %w", sid, lsn, err)
 	}
-	if entrySize > 0 {
-		rf, err := r.root.Open(filepath.FromSlash(entryRel))
+	if entry.size > 0 {
+		rf, err := r.root.Open(filepath.FromSlash(entry.rel))
 		if err != nil {
-			return fmt.Errorf("clone remote: reopen WAL entry buffer %s: %w", entryRel, err)
+			return fmt.Errorf("clone remote: reopen WAL entry buffer %s: %w", entry.rel, err)
 		}
 		_, cerr := io.Copy(sr.walFile, rf)
 		cerr = errors.Join(cerr, rf.Close())
@@ -519,8 +518,8 @@ func (r *cloneRemoteRecv) handleWALChunk(ch *osmiav1.CloneWalChunk) error {
 			return fmt.Errorf("clone remote: append WAL entry for shard %q LSN %d: %w", sid, lsn, cerr)
 		}
 	}
-	if err := r.root.Remove(filepath.FromSlash(entryRel)); err != nil {
-		return fmt.Errorf("clone remote: remove WAL entry buffer %s: %w", entryRel, err)
+	if err := r.root.Remove(filepath.FromSlash(entry.rel)); err != nil {
+		return fmt.Errorf("clone remote: remove WAL entry buffer %s: %w", entry.rel, err)
 	}
 	sr.lastWALLSN = lsn
 	return nil
@@ -540,8 +539,8 @@ func (r *cloneRemoteRecv) handleComplete(c *osmiav1.CloneComplete) error {
 	r.cutLSNs = make(map[ids.ShardID]logentry.LSN, len(r.shards))
 	for _, sid := range r.shards {
 		sr := r.byShard[sid]
-		if sr.curWALHasOpen {
-			return fmt.Errorf("clone remote: shard %q has incomplete WAL entry at LSN %d", sid, sr.curWALLSN)
+		if sr.openWAL != nil {
+			return fmt.Errorf("clone remote: shard %q has incomplete WAL entry at LSN %d", sid, sr.openWAL.lsn)
 		}
 		for _, fr := range sr.files {
 			if !fr.done {
@@ -609,8 +608,8 @@ func replayRemoteWAL(fsys vfs.FS, stagingDir string, recv *cloneRemoteRecv, clk 
 			maxCatVer = max(maxCatVer, sr.catVer)
 			maxShardMapEpoch = max(maxShardMapEpoch, sr.shardMapEpoch)
 		}
-		if sr.hasWALFile {
-			tailPath := filepath.Join(stagingDir, cloneWALBufDir, string(sid)+".tail")
+		if rel, ok := sr.walRel.Get(); ok {
+			tailPath := filepath.Join(stagingDir, filepath.FromSlash(rel))
 			st, err := replayTailFile(fsys, tailPath, sid, m, recv.cutLSNs[sid])
 			if err != nil {
 				return nil, errors.Join(err, m.Close())
@@ -643,30 +642,41 @@ func replayRemoteWAL(fsys vfs.FS, stagingDir string, recv *cloneRemoteRecv, clk 
 			return nil, fmt.Errorf("clone remote: close shard %q: %w", sid, err)
 		}
 	}
+	return validateClonedShardSetAndBounds("clone remote", recv.shards, globalApplied, metaApplied, metaCatVer, finalSM, maxRefLSN, maxCatVer, maxShardMapEpoch)
+}
+
+func validateClonedShardSetAndBounds(
+	op string,
+	clonedShards []ids.ShardID,
+	globalApplied, metaApplied, metaCatVer logentry.LSN,
+	finalSM opt.Val[shardmap.Map],
+	maxRefLSN, maxCatVer logentry.LSN,
+	maxShardMapEpoch ids.ShardMapEpoch,
+) ([]ids.ShardID, error) {
 	if globalApplied < maxRefLSN {
-		return nil, fmt.Errorf("clone remote: global applied LSN %d is below referenced ref_lsn %d", globalApplied, maxRefLSN)
+		return nil, fmt.Errorf("%s: global applied LSN %d is below referenced ref_lsn %d", op, globalApplied, maxRefLSN)
 	}
 	if metaApplied < maxCatVer || metaCatVer < maxCatVer {
-		return nil, fmt.Errorf("clone remote: meta LSN %d (catalog version %d) is below referenced catalog_version %d", metaApplied, metaCatVer, maxCatVer)
+		return nil, fmt.Errorf("%s: meta LSN %d (catalog version %d) is below referenced catalog_version %d", op, metaApplied, metaCatVer, maxCatVer)
 	}
 	sm, ok := finalSM.Get()
 	if !ok {
-		return nil, errors.New("clone remote: meta shard has no shard_map")
+		return nil, fmt.Errorf("%s: meta shard has no shard_map", op)
 	}
 	if sm.Epoch < maxShardMapEpoch {
-		return nil, fmt.Errorf("clone remote: meta shard_map epoch %d is below referenced shard_map_epoch %d", sm.Epoch, maxShardMapEpoch)
+		return nil, fmt.Errorf("%s: meta shard_map epoch %d is below referenced shard_map_epoch %d", op, sm.Epoch, maxShardMapEpoch)
 	}
 	activeTenants := sm.ActiveTenantShards()
-	wantTenants := make([]ids.ShardID, 0, len(recv.shards))
-	for _, sid := range recv.shards {
+	wantTenants := make([]ids.ShardID, 0, len(clonedShards))
+	for _, sid := range clonedShards {
 		if sid != shardmap.MetaID && sid != shardmap.GlobalID {
 			wantTenants = append(wantTenants, sid)
 		}
 	}
 	if !slices.Equal(activeTenants, wantTenants) {
-		return nil, fmt.Errorf("clone remote: cloned tenant shards %v do not match meta shard_map %v", wantTenants, activeTenants)
+		return nil, fmt.Errorf("%s: cloned tenant shards %v do not match meta shard_map %v", op, wantTenants, activeTenants)
 	}
-	finalShards = make([]ids.ShardID, 0, 2+len(activeTenants))
+	finalShards := make([]ids.ShardID, 0, 2+len(activeTenants))
 	finalShards = append(finalShards, shardmap.MetaID, shardmap.GlobalID)
 	finalShards = append(finalShards, activeTenants...)
 	return finalShards, nil
@@ -720,30 +730,30 @@ func replayTailFile(fsys vfs.FS, tailPath string, sid ids.ShardID, m *statemachi
 	}
 }
 
-func readMetaDatabaseID(fsys vfs.FS, stagingDir string, clk clock.Clock) (ids.DatabaseID, error) {
+func readMetaDatabaseID(fsys vfs.FS, stagingDir string, clk clock.Clock) (opt.Val[ids.DatabaseID], error) {
 	ex := background.New(background.Options{Clock: clk, Stepped: true})
 	m, err := statemachine.Open(fsys, filepath.Join(stagingDir, shardsDirName, string(shardmap.MetaID)), statemachine.Options{
 		CatalogOnly: true,
 		Tables:      kv.Options{Clock: clk, Executor: ex},
 	})
 	if err != nil {
-		return ids.DatabaseID{}, errors.Join(fmt.Errorf("read meta database_id: %w", err), ex.Close())
+		return opt.None[ids.DatabaseID](), errors.Join(fmt.Errorf("read meta database_id: %w", err), ex.Close())
 	}
 	v, err := m.Views().View()
 	if err != nil {
-		return ids.DatabaseID{}, errors.Join(err, m.Close(), ex.Close())
+		return opt.None[ids.DatabaseID](), errors.Join(err, m.Close(), ex.Close())
 	}
 	raw, found, gerr := v.Get(keyspace.DatabaseIdKey())
 	cerr := errors.Join(gerr, v.Close(), m.Close(), ex.Close())
 	if cerr != nil {
-		return ids.DatabaseID{}, cerr
+		return opt.None[ids.DatabaseID](), cerr
 	}
 	if !found {
-		return ids.DatabaseID{}, nil
+		return opt.None[ids.DatabaseID](), nil
 	}
 	id, err := ids.DatabaseIDFromBytes(raw)
 	if err != nil {
-		return ids.DatabaseID{}, fmt.Errorf("decode meta database_id: %w", err)
+		return opt.None[ids.DatabaseID](), fmt.Errorf("decode meta database_id: %w", err)
 	}
-	return id, nil
+	return opt.Some(id), nil
 }

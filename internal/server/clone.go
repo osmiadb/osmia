@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"errors"
+	"net"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -63,17 +65,26 @@ func (s *databaseService) Clone(ctx context.Context, _ *osmiav1.CloneRequest, st
 			return serr
 		}
 		if serr != nil {
+			if s.d.Halt.Stopping() {
+				return serr
+			}
 			if cause := s.evictErr(cs); cause != nil {
 				return cause
 			}
 			if isClosed(stopped) {
 				return errStopsClone
 			}
+			if isWriteTimeout(serr) {
+				return dberr.New(reasons.DeadlineExceeded, "clone stream aborted because send made no progress before the write timeout")
+			}
 			return serr
 		}
 		return nil
 	})
 	if err != nil {
+		if s.d.Halt.Stopping() {
+			return err
+		}
 		if cause := s.evictErr(cs); cause != nil {
 			return cause
 		}
@@ -86,4 +97,11 @@ func (s *databaseService) Clone(ctx context.Context, _ *osmiav1.CloneRequest, st
 		return s.recordIfAuthFailure(err)
 	}
 	return nil
+}
+
+func isWriteTimeout(err error) bool {
+	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+		return true
+	}
+	return false
 }

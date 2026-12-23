@@ -342,21 +342,33 @@ func replayLocalWAL(ctx context.Context, fsys vfs.FS, walDir, stagingDir string,
 		}
 	}
 
-	if _, err := commitlog.ScanDirReadOnly(ctx, fsys, walDir, func(frame []commitlog.FrameEntry) error {
+	var (
+		maxRefLSN        logentry.LSN
+		maxCatVer        logentry.LSN
+		maxShardMapEpoch ids.ShardMapEpoch
+	)
+	committedByShard, err := commitlog.ScanDirReadOnly(ctx, fsys, walDir, func(frame []commitlog.FrameEntry) error {
 		for _, fe := range frame {
 			m := machines[fe.ShardID]
 			if m == nil {
 				return fmt.Errorf("clone local: WAL references shard %q missing from shards directory", fe.ShardID)
+			}
+			entry, err := logentry.DecodeEntry(fe.LSN, fe.Data)
+			if err != nil {
+				return fmt.Errorf("clone local: decode WAL entry for shard %q LSN %d: %w", fe.ShardID, fe.LSN, err)
+			}
+			if fe.ShardID != shardmap.MetaID {
+				maxCatVer = max(maxCatVer, entry.CatalogVersion)
+				maxShardMapEpoch = max(maxShardMapEpoch, entry.ShardMapEpoch)
+				if ref, ok := entry.RefLSN.Get(); ok {
+					maxRefLSN = max(maxRefLSN, ref)
+				}
 			}
 			if fe.LSN <= m.AppliedLSN() {
 				continue
 			}
 			if fe.LSN != m.AppliedLSN()+1 {
 				return fmt.Errorf("clone local: WAL gap for shard %q: got LSN %d, expected %d", fe.ShardID, fe.LSN, m.AppliedLSN()+1)
-			}
-			entry, err := logentry.DecodeEntry(fe.LSN, fe.Data)
-			if err != nil {
-				return fmt.Errorf("clone local: decode WAL entry for shard %q LSN %d: %w", fe.ShardID, fe.LSN, err)
 			}
 			if err := m.Apply(fe.LSN, fe.Data); err != nil {
 				return fmt.Errorf("clone local: apply shard %q LSN %d: %w", fe.ShardID, fe.LSN, err)
@@ -366,8 +378,39 @@ func replayLocalWAL(ctx context.Context, fsys vfs.FS, walDir, stagingDir string,
 			}
 		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		return time.Time{}, fmt.Errorf("clone local: scan source WAL: %w", err)
+	}
+	for sid := range committedByShard {
+		if machines[sid] == nil {
+			return time.Time{}, fmt.Errorf("clone local: WAL references shard %q missing from shards directory", sid)
+		}
+	}
+	for _, sid := range shardIDs {
+		m := machines[sid]
+		committedLSN := committedByShard[sid]
+		if m.AppliedLSN() != committedLSN {
+			return time.Time{}, fmt.Errorf("clone local: shard %q state LSN %d does not match WAL committed LSN %d", sid, m.AppliedLSN(), committedLSN)
+		}
+	}
+	metaMachine := machines[shardmap.MetaID]
+	finalSM, err := metaEpochOf(metaMachine)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if _, err := validateClonedShardSetAndBounds(
+		"clone local",
+		shardIDs,
+		machines[shardmap.GlobalID].AppliedLSN(),
+		metaMachine.AppliedLSN(),
+		metaMachine.CatalogVersion(),
+		finalSM,
+		maxRefLSN,
+		maxCatVer,
+		maxShardMapEpoch,
+	); err != nil {
+		return time.Time{}, err
 	}
 
 	for _, sid := range shardIDs {

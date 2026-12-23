@@ -128,6 +128,14 @@ func runClone(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 	if fenceTokenSet {
 		return fail(sys, cloneName, usagef("osmia clone does not accept the flag --fence-token"))
 	}
+	if sys.LookupEnv != nil {
+		if _, ok := sys.LookupEnv(clidefs.OptionTenant.Env()); ok {
+			return fail(sys, cloneName, usagef("osmia clone does not accept %s from the environment variable %s", clidefs.OptionTenant.Name(), clidefs.OptionTenant.Env()))
+		}
+		if _, ok := sys.LookupEnv(clidefs.OptionFenceToken.Env()); ok {
+			return fail(sys, cloneName, usagef("osmia clone does not accept %s from the environment variable %s", clidefs.OptionFenceToken.Name(), clidefs.OptionFenceToken.Env()))
+		}
+	}
 	if !fromSet || from == "" {
 		return fail(sys, cloneName, usagef("the flag --from is required and must not be empty"))
 	}
@@ -180,6 +188,9 @@ func buildCloneRemoteOptions(
 	insecureRaw string, insecureSet bool,
 	lookupEnv func(string) (string, bool),
 ) (remoteOptions, error) {
+	if err := checkAddr(addr); err != nil {
+		return remoteOptions{}, usagef("the flag --from: %v", err)
+	}
 	if !tokenSet && lookupEnv != nil {
 		if v, ok := lookupEnv(clidefs.OptionToken.Env()); ok {
 			token, tokenSet = v, true

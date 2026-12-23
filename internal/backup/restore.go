@@ -254,7 +254,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 	finalShards = append(finalShards, shardmap.MetaID, shardmap.GlobalID)
 	finalShards = append(finalShards, finalTenants...)
 
-	newDBID, err := pickNewDBID(opts.NewDBID, reader.DatabaseID())
+	newDBID, err := pickNewDBID(opts.NewDBID, opt.Some(reader.DatabaseID()))
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -437,7 +437,7 @@ func metaEpochOf(m *statemachine.Machine) (opt.Val[shardmap.Map], error) {
 	return opt.Some(sm), nil
 }
 
-func pickNewDBID(override opt.Val[ids.DatabaseID], source ids.DatabaseID) (ids.DatabaseID, error) {
+func pickNewDBID(override, source opt.Val[ids.DatabaseID]) (ids.DatabaseID, error) {
 	if id, ok := override.Get(); ok {
 		if id == (ids.DatabaseID{}) {
 			return ids.DatabaseID{}, errors.New("restore backup: override database ID is zero")
@@ -449,7 +449,7 @@ func pickNewDBID(override opt.Val[ids.DatabaseID], source ids.DatabaseID) (ids.D
 		if err != nil {
 			return ids.DatabaseID{}, fmt.Errorf("restore backup: generate database ID: %w", err)
 		}
-		if id != source {
+		if src, hasSrc := source.Get(); !hasSrc || id != src {
 			return id, nil
 		}
 	}

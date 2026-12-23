@@ -87,7 +87,7 @@ func (w *segmentWriter) commitGroup(seg logstate.SegmentMeta, g *logstate.Group)
 		w.state.Fail(err)
 		return false
 	}
-	if err := w.state.RecordCommitted(int64(len(frame)), g.Entries); err != nil {
+	if err := w.state.RecordCommitted(int64(len(frame)), g.Entries, clock.Monotonic()); err != nil {
 		w.state.Fail(err)
 		return false
 	}
@@ -125,7 +125,7 @@ func (w *segmentWriter) startSegment() (logstate.SegmentMeta, error) {
 	if err := oldFile.Close(); err != nil {
 		return logstate.SegmentMeta{}, writeFailed(fmt.Errorf("close the CommitLog segment before %s: %w", seg.Path, err))
 	}
-	if err := w.remover.InstallSegment(seg, records, clock.Monotonic()); err != nil {
+	if err := w.remover.InstallSegment(seg, records); err != nil {
 		return logstate.SegmentMeta{}, err
 	}
 	return seg, nil

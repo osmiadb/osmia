@@ -116,4 +116,35 @@
 // FixupClone) via ApplyPreStartFixup, seeds CommitLog from post-fixup
 // AppliedLSN values, and publishes by atomic Rename plus durable parent
 // SyncDir, removing staging (and dataDir if parent SyncDir fails) on error.
+//
+// # Online and offline clone
+//
+// Cloner serves at most one concurrent online Clone stream per node via an
+// atomic single-flight flag; a concurrent caller immediately fails with
+// SERVER_BUSY and metadata["limit"] = "clone_streams_in_progress". Before
+// transferring shard s, StreamClone pins the shard's WAL clone floor at
+// max(1, AppliedLSN(s)) before calling HoldShardCheckpoint, advances the floor
+// monotonically to heldLSN+1 after the hold returns, advances it to lsn+1 as
+// tail WAL entries drain, and clears every clone floor before sending
+// CloneComplete and on every abort or cancellation path.
+//
+// After every shard base has transferred, StreamClone calls ReserveClosedCut
+// to obtain T_cut, calls AdvanceWatermarkFloor(T_cut), and scans tenant
+// shards, then Global, then Meta in drainFinalCut, stopping each shard at the
+// first entry with LeaderTime after T_cut and verifying Global >= maxRefLSN,
+// Meta >= maxCatalogVer, and Meta >= maxShardMapEpoch. StreamClone measures
+// the 60s stall timeout only around stream send calls; during
+// HoldShardCheckpoint and file hashing it checks only context cancellation,
+// PinnedCloneBytes > 4 GiB, and OldestPinnedCloneSegmentAge >= 55m, while the
+// pre-check rejects OldestSegmentAge >= 1h (both segment ages exclude empty
+// segments and measure from the first written frame).
+//
+// CloneLocal acquires exclusive non-blocking locks only on existing source
+// wal/LOCK and shard kv/lock files so it never mutates the source directory,
+// copies shards into a confined sibling staging directory, scans the source
+// WAL read-only, replays post-checkpoint entries while verifying shard-set
+// equality against Meta's shard_map, per-shard AppliedLSN == committedLSN, and
+// ref_lsn/catalog_version/shard_map_epoch lower bounds, applies FixupClone
+// with PausedAt set to the maximum observed entry time, and publishes
+// atomically.
 package backup

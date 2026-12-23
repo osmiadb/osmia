@@ -90,9 +90,6 @@ func main() {
 					return cli.CloneResult{}, errors.New("unknown clone target")
 				}
 				if err != nil {
-					if _, ok := errors.AsType[*server.StartupError](err); ok {
-						return cli.CloneResult{}, cli.NewUsageError(err)
-					}
 					return cli.CloneResult{}, err
 				}
 				return cli.CloneResult{

@@ -57,16 +57,18 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
-// Conns tracks HTTP connections, active non-Consume requests, and active
-// Consume streams. Its methods are safe for concurrent use.
+// Conns tracks HTTP connections, active non-Consume/non-Clone requests, active
+// Consume streams, and active Clone streams. Its methods are safe for
+// concurrent use.
 type Conns struct {
 	mu   sync.Mutex
 	now  func() time.Time
 	open map[net.Conn]*connection
 	// accepted counts the requests in progress that came before Stop,
-	// except the streams of Consume.
+	// except Consume and Clone streams.
 	accepted int
 	// ended is nil before Stop, and is closed when accepted reaches 0 after
 	// Stop.
@@ -75,12 +77,12 @@ type Conns struct {
 	// consumeReqs holds the streams of Consume in progress before EndConsumes.
 	consumes     chan struct{}
 	consumesDone bool
-	consumeReqs  map[*request]*stoppedStreamState
+	consumeReqs  map[*request]*consumeState
 	// clones is closed when the server ends online Clone streams, and
 	// cloneReqs holds active Clone streams registered before EndClones.
 	clones     chan struct{}
 	clonesDone bool
-	cloneReqs  map[*request]*stoppedStreamState
+	cloneReqs  map[*request]*cloneState
 }
 
 // connection is a connection of the HTTP server.
@@ -120,22 +122,40 @@ func (*txState) isRequestState()          {}
 func (*txState) isStreamKind()            {}
 func (*txState) stopErr(bool, bool) error { return nil }
 
-type stoppedStreamState struct {
+type stopGroupState struct {
 	stream    *Stream
 	stopCause error
-	isClone   bool
 }
 
-func (*stoppedStreamState) isRequestState() {}
-func (*stoppedStreamState) isStreamKind()   {}
-func (s *stoppedStreamState) stopErr(consumesDone, clonesDone bool) error {
-	if s.isClone {
-		if clonesDone {
-			return s.stopCause
-		}
-		return nil
-	}
+type stoppableState interface {
+	requestState
+	streamKind
+	stopGroup() *stopGroupState
+}
+
+type consumeState struct {
+	stopGroupState
+}
+
+func (*consumeState) isRequestState()              {}
+func (*consumeState) isStreamKind()                {}
+func (s *consumeState) stopGroup() *stopGroupState { return &s.stopGroupState }
+func (s *consumeState) stopErr(consumesDone, _ bool) error {
 	if consumesDone {
+		return s.stopCause
+	}
+	return nil
+}
+
+type cloneState struct {
+	stopGroupState
+}
+
+func (*cloneState) isRequestState()              {}
+func (*cloneState) isStreamKind()                {}
+func (s *cloneState) stopGroup() *stopGroupState { return &s.stopGroupState }
+func (s *cloneState) stopErr(_, clonesDone bool) error {
+	if clonesDone {
 		return s.stopCause
 	}
 	return nil
@@ -145,14 +165,13 @@ func (s *stoppedStreamState) stopErr(consumesDone, clonesDone bool) error {
 // eviction and monotonic error reporting. All fields are unexported and guarded
 // by cs.mu.
 type Stream struct {
-	cs               *Conns
-	req              *request
-	cancel           context.CancelCauseFunc
-	kind             streamKind
-	sending          bool
-	writeDeadlineSet bool
-	writeDeadline    time.Time
-	evictErr         error
+	cs            *Conns
+	req           *request
+	cancel        context.CancelCauseFunc
+	kind          streamKind
+	sending       bool
+	writeDeadline opt.Val[time.Time]
+	evictErr      error
 }
 
 // Cancel cancels the stream context with err without marking an eviction.
@@ -177,14 +196,13 @@ func (s *Stream) armWriteDeadlineLocked(label string, grace time.Duration) error
 		return nil
 	}
 	target := s.cs.now().Add(grace)
-	if s.writeDeadlineSet && !target.Before(s.writeDeadline) {
+	if cur, ok := s.writeDeadline.Get(); ok && !target.Before(cur) {
 		return nil
 	}
 	if werr := s.req.rc.SetWriteDeadline(target); werr != nil {
 		return fmt.Errorf("%s: %w", label, werr)
 	}
-	s.writeDeadlineSet = true
-	s.writeDeadline = target
+	s.writeDeadline = opt.Some(target)
 	return nil
 }
 
@@ -265,9 +283,8 @@ func (s *Stream) EndSend(sendErr error) error {
 	s.cs.mu.Lock()
 	s.sending = false
 	var derr error
-	if sendErr == nil && s.writeDeadlineSet && s.req != nil && !s.req.done {
-		s.writeDeadlineSet = false
-		s.writeDeadline = time.Time{}
+	if sendErr == nil && s.writeDeadline.IsSome() && s.req != nil && !s.req.done {
+		s.writeDeadline = opt.None[time.Time]()
 		if werr := s.req.rc.SetWriteDeadline(time.Time{}); werr != nil {
 			derr = fmt.Errorf("clear the write deadline of a stream: %w", werr)
 		}
@@ -303,9 +320,9 @@ func New(now func() time.Time) *Conns {
 		now:         now,
 		open:        map[net.Conn]*connection{},
 		consumes:    make(chan struct{}),
-		consumeReqs: map[*request]*stoppedStreamState{},
+		consumeReqs: map[*request]*consumeState{},
 		clones:      make(chan struct{}),
-		cloneReqs:   map[*request]*stoppedStreamState{},
+		cloneReqs:   map[*request]*cloneState{},
 	}
 }
 
@@ -370,7 +387,7 @@ func (cs *Conns) remove(c net.Conn, req *request) {
 		if cs.accepted == 0 && cs.ended != nil {
 			close(cs.ended)
 		}
-	case refusedState, *stoppedStreamState:
+	case refusedState, *consumeState, *cloneState:
 	}
 	delete(cs.consumeReqs, req)
 	delete(cs.cloneReqs, req)
@@ -414,30 +431,28 @@ func (cs *Conns) AttachTx(ctx context.Context) (txCtx context.Context, stream *S
 	return txCtx, st
 }
 
-func (cs *Conns) attachStoppable(ctx context.Context, stopCause error, isClone bool) (streamCtx context.Context, stream *Stream, stopped <-chan struct{}, deadlineErr error) {
+func (cs *Conns) attachStoppable(
+	ctx context.Context,
+	sst stoppableState,
+	ch chan struct{},
+	done *bool,
+	lateLabel string,
+	insert func(*request),
+) (streamCtx context.Context, stream *Stream, stopped <-chan struct{}, deadlineErr error) {
 	streamCtx, rawCancel := context.WithCancelCause(ctx)
 	req, _ := ctx.Value(requestKey{}).(*request)
-	sst := &stoppedStreamState{stopCause: stopCause, isClone: isClone}
+	gs := sst.stopGroup()
 	st := &Stream{
 		cs:     cs,
 		req:    req,
 		cancel: rawCancel,
 		kind:   sst,
 	}
-	sst.stream = st
+	gs.stream = st
 	cs.mu.Lock()
-	alreadyDone := cs.consumesDone
-	ch := cs.consumes
-	reqs := cs.consumeReqs
-	label := "end the reads of a late stream of Consume"
-	if isClone {
-		alreadyDone = cs.clonesDone
-		ch = cs.clones
-		reqs = cs.cloneReqs
-		label = "end the reads of a late stream of Clone"
-	}
+	alreadyDone := *done
 	if alreadyDone {
-		st.evictErr = stopCause
+		st.evictErr = gs.stopCause
 	}
 	if req != nil {
 		if _, isNormal := req.state.(normalState); isNormal {
@@ -449,17 +464,17 @@ func (cs *Conns) attachStoppable(ctx context.Context, stopCause error, isClone b
 			if alreadyDone {
 				if !req.done {
 					if rerr := req.rc.SetReadDeadline(past); rerr != nil {
-						deadlineErr = fmt.Errorf("%s: %w", label, rerr)
+						deadlineErr = fmt.Errorf("%s: %w", lateLabel, rerr)
 					}
 				}
 			} else {
-				reqs[req] = sst
+				insert(req)
 			}
 		}
 	}
 	cs.mu.Unlock()
 	if alreadyDone {
-		rawCancel(stopCause)
+		rawCancel(gs.stopCause)
 	}
 	return streamCtx, st, ch, deadlineErr
 }
@@ -471,67 +486,56 @@ func (cs *Conns) attachStoppable(ctx context.Context, stopCause error, isClone b
 // closed when EndConsumes runs, and any deadline error if EndConsumes had
 // already run before AttachConsume.
 func (cs *Conns) AttachConsume(ctx context.Context, stopCause error) (consumeCtx context.Context, stream *Stream, stopped <-chan struct{}, deadlineErr error) {
-	return cs.attachStoppable(ctx, stopCause, false)
+	sst := &consumeState{stopGroupState: stopGroupState{stopCause: stopCause}}
+	return cs.attachStoppable(ctx, sst, cs.consumes, &cs.consumesDone, "end the reads of a late stream of Consume", func(req *request) {
+		cs.consumeReqs[req] = sst
+	})
 }
 
 // AttachClone records that the request of ctx is an online Clone stream: Stop
 // does not wait for it, and EndClones ends it immediately on SIGTERM.
 func (cs *Conns) AttachClone(ctx context.Context, stopCause error) (cloneCtx context.Context, stream *Stream, stopped <-chan struct{}, deadlineErr error) {
-	return cs.attachStoppable(ctx, stopCause, true)
+	sst := &cloneState{stopGroupState: stopGroupState{stopCause: stopCause}}
+	return cs.attachStoppable(ctx, sst, cs.clones, &cs.clonesDone, "end the reads of a late stream of Clone", func(req *request) {
+		cs.cloneReqs[req] = sst
+	})
 }
 
-func (cs *Conns) endStoppable(isClone bool) error {
+type pendingStop struct {
+	req   *request
+	state *stopGroupState
+}
+
+func (cs *Conns) endStoppable(done *bool, ch chan struct{}, readLabel, writeLabel string, drain func() []pendingStop) error {
 	type streamStop struct {
 		cancel context.CancelCauseFunc
 		cause  error
 	}
-	readLabel := "end the reads of a stream of Consume"
-	writeLabel := "end the writes of a stream of Consume"
-	if isClone {
-		readLabel = "end the reads of a stream of Clone"
-		writeLabel = "end the writes of a stream of Clone"
-	}
 	cs.mu.Lock()
-	var (
-		ch   chan struct{}
-		reqs map[*request]*stoppedStreamState
-	)
-	if isClone {
-		if cs.clonesDone {
-			cs.mu.Unlock()
-			return nil
-		}
-		cs.clonesDone = true
-		ch = cs.clones
-		reqs = cs.cloneReqs
-	} else {
-		if cs.consumesDone {
-			cs.mu.Unlock()
-			return nil
-		}
-		cs.consumesDone = true
-		ch = cs.consumes
-		reqs = cs.consumeReqs
+	if *done {
+		cs.mu.Unlock()
+		return nil
 	}
+	*done = true
 	close(ch)
+	pending := drain()
 	var (
 		errs  []error
 		stops []streamStop
 	)
-	for req, st := range reqs {
-		s := st.stream
-		if err := req.rc.SetReadDeadline(past); err != nil {
+	for _, p := range pending {
+		s := p.state.stream
+		if err := p.req.rc.SetReadDeadline(past); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", readLabel, err))
 		}
 		if err := s.armWriteDeadlineLocked(writeLabel, EvictWriteGrace); err != nil {
 			errs = append(errs, err)
 		}
 		if s.evictErr == nil {
-			s.evictErr = st.stopCause
-			stops = append(stops, streamStop{cancel: s.cancel, cause: st.stopCause})
+			s.evictErr = p.state.stopCause
+			stops = append(stops, streamStop{cancel: s.cancel, cause: p.state.stopCause})
 		}
 	}
-	clear(reqs)
 	cs.mu.Unlock()
 	for _, stop := range stops {
 		stop.cancel(stop.cause)
@@ -547,13 +551,27 @@ func (cs *Conns) endStoppable(isClone bool) error {
 // on idle streams, pre-SubscribeInit streams, or streams whose Send just
 // returned nil, and cancels each Consume context that was not already evicted.
 func (cs *Conns) EndConsumes() error {
-	return cs.endStoppable(false)
+	return cs.endStoppable(&cs.consumesDone, cs.consumes, "end the reads of a stream of Consume", "end the writes of a stream of Consume", func() []pendingStop {
+		out := make([]pendingStop, 0, len(cs.consumeReqs))
+		for req, st := range cs.consumeReqs {
+			out = append(out, pendingStop{req: req, state: &st.stopGroupState})
+		}
+		clear(cs.consumeReqs)
+		return out
+	})
 }
 
 // EndClones ends active online Clone streams immediately, expiring reads and
 // tightening any active Send write deadline to EvictWriteGrace.
 func (cs *Conns) EndClones() error {
-	return cs.endStoppable(true)
+	return cs.endStoppable(&cs.clonesDone, cs.clones, "end the reads of a stream of Clone", "end the writes of a stream of Clone", func() []pendingStop {
+		out := make([]pendingStop, 0, len(cs.cloneReqs))
+		for req, st := range cs.cloneReqs {
+			out = append(out, pendingStop{req: req, state: &st.stopGroupState})
+		}
+		clear(cs.cloneReqs)
+		return out
+	})
 }
 
 // Refused reports whether the request of ctx came after Stop.

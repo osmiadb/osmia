@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -318,6 +319,7 @@ func TestCloneOnlineConcurrencyCausalityChunkingAuthAndEviction(t *testing.T) {
 		Statements: []*osmiav1.SqlStep{
 			sqlStep(createTKString),
 			sqlStep("CREATE TABLE fg (id INT64, body STRING, PRIMARY KEY (id))"),
+			sqlStep("CREATE TABLE big_base (id INT64, payload BYTES, PRIMARY KEY (id))"),
 			sqlStep("CREATE TABLE big_rows (id INT64, payload STRING, PRIMARY KEY (id))"),
 			sqlStep("CREATE STREAM dest_s (ws tk_string, seq INT64, note STRING) TENANT KEY (ws)"),
 			sqlStep("CREATE TABLE src_log (ws tk_string, seq INT64, PRIMARY KEY (seq)) TENANT KEY (ws)"),
@@ -418,17 +420,71 @@ func TestCloneOnlineConcurrencyCausalityChunkingAuthAndEviction(t *testing.T) {
 	_ = stAbort.Close()
 	waitCloneStreamsActive(t, s, adminTok, 0)
 
-	// Commit a near-64 MiB multi-row transaction (30 x 1.5 MiB = 45 MiB, well above 1 MiB chunk size).
-	// Also run concurrent foreground writes, a concurrent multi-MiB tail tx, and cross-shard EMIT ASYNC INTO during online clone.
+	// Seed >8 MiB of incompressible base data on global so reading stops inside
+	// global's HTTP/2 flow-control window after CloneShardBegin("global"),
+	// forcing the 45 MiB big_rows tx to commit strictly after global's base
+	// checkpoint and before ReserveClosedCut so it flows through tail WAL chunks.
+	rng := rand.New(rand.NewPCG(42, 0x9e3779b97f4a7c15))
+	baseSteps := make([]*osmiav1.SqlStep, 10)
+	for i := range baseSteps {
+		buf := make([]byte, 1<<20)
+		for j := 0; j < len(buf); j += 8 {
+			v := rng.Uint64()
+			buf[j] = byte(v)
+			buf[j+1] = byte(v >> 8)
+			buf[j+2] = byte(v >> 16)
+			buf[j+3] = byte(v >> 24)
+			buf[j+4] = byte(v >> 32)
+			buf[j+5] = byte(v >> 40)
+			buf[j+6] = byte(v >> 48)
+			buf[j+7] = byte(v >> 56)
+		}
+		baseSteps[i] = sqlStep("INSERT INTO big_base (id, payload) VALUES ($p1, $p2)", int64Value(int64(i)), &osmiav1.Value{Kind: &osmiav1.Value_BytesValue{BytesValue: buf}})
+	}
+	if _, err := admin.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: baseSteps}); err != nil {
+		t.Fatalf("seed big_base: %v", err)
+	}
+
+	// Commit a near-64 MiB multi-row transaction (30 x 1.5 MiB = 45 MiB, well above 1 MiB chunk size)
+	// AFTER global's CloneShardBegin so it flows through multi-chunk tail WAL streaming.
+	stBig, err := admin.db.Clone(t.Context(), &osmiav1.CloneRequest{})
+	if err != nil {
+		t.Fatalf("open tail-WAL Clone: %v", err)
+	}
 	payload15 := strings.Repeat("A", 1_500_000)
 	bigSteps := make([]*osmiav1.SqlStep, 30)
 	for i := range bigSteps {
 		bigSteps[i] = sqlStep("INSERT INTO big_rows (id, payload) VALUES ($p1, $p2)", int64Value(int64(i)), stringValue(payload15))
 	}
-	if _, err := admin.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: bigSteps}); err != nil {
-		t.Fatalf("large multi-row tx: %v", err)
+	var committedBig bool
+	var globalWALChunks int
+	for {
+		resp, rerr := stBig.Receive()
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			_ = stBig.Close()
+			t.Fatalf("receive tail-WAL Clone: %v", rerr)
+		}
+		if sb := resp.GetShardBegin(); sb != nil && sb.GetShardId() == "global" && !committedBig {
+			if _, txErr := admin.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: bigSteps}); txErr != nil {
+				_ = stBig.Close()
+				t.Fatalf("large multi-row tail-WAL tx: %v", txErr)
+			}
+			committedBig = true
+		}
+		if wc := resp.GetWalChunk(); wc != nil && wc.GetShardId() == "global" {
+			globalWALChunks++
+		}
 	}
+	_ = stBig.Close()
+	if !committedBig || globalWALChunks <= 1 {
+		t.Fatalf("tail-WAL big tx: committed=%v globalWALChunks=%d, want committed=true and >1 chunks", committedBig, globalWALChunks)
+	}
+	waitCloneStreamsActive(t, s, adminTok, 0)
 
+	// Also run concurrent foreground writes and cross-shard EMIT ASYNC INTO during online CLI clone.
 	var stopWrites atomic.Bool
 	var fgCount atomic.Int64
 	workers := testworkers.Start(2, func(idx int) error {

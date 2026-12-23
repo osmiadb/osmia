@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
-	"slices"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -103,8 +101,9 @@ func (c *CommitLog) readShardRange(sh *logstate.Shard, cur *cursor, next logentr
 // in dir. Callers must already hold an exclusive lock on <dir>/LOCK so no
 // writer mutates dir concurrently. Unfinished .tmp segments are ignored, and a
 // torn tail on the final segment stops the scan without modifying the file.
-// It returns the shard IDs recorded in segment headers sorted lexically.
-func ScanDirReadOnly(ctx context.Context, fsys vfs.FS, dir string, fn func([]FrameEntry) error) ([]ids.ShardID, error) {
+// It returns each shard's last committed LSN recorded in segment headers and
+// committed frames.
+func ScanDirReadOnly(ctx context.Context, fsys vfs.FS, dir string, fn func([]FrameEntry) error) (map[ids.ShardID]logentry.LSN, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -197,5 +196,9 @@ func ScanDirReadOnly(ctx context.Context, fsys vfs.FS, dir string, fn func([]Fra
 		}
 		expectedSeq++
 	}
-	return slices.Sorted(maps.Keys(rs.shardsByID)), nil
+	committed := make(map[ids.ShardID]logentry.LSN, len(rs.shardsByID))
+	for id, st := range rs.shardsByID {
+		committed[id] = st.Committed
+	}
+	return committed, nil
 }

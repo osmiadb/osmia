@@ -69,12 +69,6 @@ type Cloner struct {
 	maxPinnedBytes int64
 	maxPinnedAge   time.Duration
 	maxPreCheckAge time.Duration
-
-	// Optional unexported hooks for white-box tests.
-	onBeforeShardHold   func(ids.ShardID)
-	onAfterShardRelease func(ids.ShardID)
-	onBeforeCut         func()
-	onAfterWALChunk     func(ids.ShardID, logentry.LSN)
 }
 
 // NewCloner constructs a Cloner backed by host using production bounds.
@@ -103,7 +97,6 @@ type cloneStreamState struct {
 	c                *Cloner
 	ctx              context.Context
 	send             func(*osmiav1.CloneResponse) error
-	lastProgress     time.Time
 	pinned           []ids.ShardID
 	pinnedSet        map[ids.ShardID]bool
 	sentLSN          map[ids.ShardID]logentry.LSN
@@ -147,13 +140,12 @@ func (c *Cloner) StreamClone(ctx context.Context, send func(*osmiav1.CloneRespon
 	}
 
 	st := &cloneStreamState{
-		c:            c,
-		ctx:          ctx,
-		send:         send,
-		lastProgress: c.now(),
-		pinned:       make([]ids.ShardID, 0, len(shards)),
-		pinnedSet:    make(map[ids.ShardID]bool, len(shards)),
-		sentLSN:      make(map[ids.ShardID]logentry.LSN, len(shards)),
+		c:         c,
+		ctx:       ctx,
+		send:      send,
+		pinned:    make([]ids.ShardID, 0, len(shards)),
+		pinnedSet: make(map[ids.ShardID]bool, len(shards)),
+		sentLSN:   make(map[ids.ShardID]logentry.LSN, len(shards)),
 	}
 	defer func() {
 		if st.curHeld != nil {
@@ -196,9 +188,6 @@ func (c *Cloner) StreamClone(ctx context.Context, send func(*osmiav1.CloneRespon
 		}
 	}
 
-	if c.onBeforeCut != nil {
-		c.onBeforeCut()
-	}
 	cutWall, err := c.host.ReserveClosedCut(ctx)
 	if err != nil {
 		return err
@@ -241,9 +230,6 @@ func (st *cloneStreamState) checkBounds() error {
 	if err := st.ctx.Err(); err != nil {
 		return err
 	}
-	if st.c.now().Sub(st.lastProgress) >= st.c.stallTimeout {
-		return dberr.New(reasons.DeadlineExceeded, "clone stream aborted because no bytes made progress before the stall timeout")
-	}
 	if pinned := st.c.host.PinnedCloneBytes(); pinned > st.c.maxPinnedBytes {
 		return dberr.New(reasons.SnapshotExpired, "clone stream aborted because pinned WAL bytes exceeded the clone retention limit")
 	}
@@ -257,7 +243,14 @@ func (st *cloneStreamState) sendResp(resp *osmiav1.CloneResponse) error {
 	if err := st.checkBounds(); err != nil {
 		return err
 	}
-	return st.send(resp)
+	sendStart := st.c.now()
+	if err := st.send(resp); err != nil {
+		return err
+	}
+	if st.c.now().Sub(sendStart) >= st.c.stallTimeout {
+		return dberr.New(reasons.DeadlineExceeded, "clone stream aborted because send made no progress before the stall timeout")
+	}
+	return nil
 }
 
 func (st *cloneStreamState) pinShard(sid ids.ShardID, floor logentry.LSN) error {
@@ -275,9 +268,6 @@ func (st *cloneStreamState) pinShard(sid ids.ShardID, floor logentry.LSN) error 
 }
 
 func (st *cloneStreamState) streamShardBase(sid ids.ShardID, prior []ids.ShardID) error {
-	if st.c.onBeforeShardHold != nil {
-		st.c.onBeforeShardHold(sid)
-	}
 	// Pin at max(1, applied) before HoldShardCheckpoint so no segment needed
 	// for the post-hold tail WAL can be reclaimed before the hold returns.
 	applied, err := st.c.host.AppliedLSN(sid)
@@ -352,9 +342,6 @@ func (st *cloneStreamState) streamShardBase(sid ids.ShardID, prior []ids.ShardID
 	st.curHeld = nil
 	if err := held.Close(); err != nil {
 		return fmt.Errorf("close held checkpoint for shard %q: %w", sid, err)
-	}
-	if st.c.onAfterShardRelease != nil {
-		st.c.onAfterShardRelease(sid)
 	}
 	return nil
 }
@@ -435,7 +422,6 @@ func (st *cloneStreamState) streamHeldFile(sid ids.ShardID, held HeldCheckpoint,
 		}); err != nil {
 			return err
 		}
-		st.lastProgress = st.c.now()
 		offset = nextOff
 	}
 	return nil
@@ -543,7 +529,7 @@ func (st *cloneStreamState) recordEntryFloors(sid ids.ShardID, entry logentry.En
 
 func (st *cloneStreamState) streamWALEntry(sid ids.ShardID, lsn logentry.LSN, data []byte) error {
 	if len(data) == 0 {
-		if err := st.sendResp(&osmiav1.CloneResponse{
+		return st.sendResp(&osmiav1.CloneResponse{
 			Part: &osmiav1.CloneResponse_WalChunk{
 				WalChunk: &osmiav1.CloneWalChunk{
 					ShardId: string(sid),
@@ -554,13 +540,7 @@ func (st *cloneStreamState) streamWALEntry(sid ids.ShardID, lsn logentry.LSN, da
 					Crc32C:  crc32.Checksum(nil, crc32cTable),
 				},
 			},
-		}); err != nil {
-			return err
-		}
-		if st.c.onAfterWALChunk != nil {
-			st.c.onAfterWALChunk(sid, lsn)
-		}
-		return nil
+		})
 	}
 	chunkSize := st.c.chunkBytes
 	for off := 0; off < len(data); off += chunkSize {
@@ -580,10 +560,6 @@ func (st *cloneStreamState) streamWALEntry(sid ids.ShardID, lsn logentry.LSN, da
 			},
 		}); err != nil {
 			return err
-		}
-		st.lastProgress = st.c.now()
-		if st.c.onAfterWALChunk != nil {
-			st.c.onAfterWALChunk(sid, lsn)
 		}
 	}
 	return nil

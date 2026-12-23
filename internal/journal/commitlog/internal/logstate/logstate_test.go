@@ -40,8 +40,8 @@ func TestFailRepliesToPendingRotationAndUnblocksWaiters(t *testing.T) {
 		t.Fatalf("NextWrite = %#v, want RotateAndWriteGroup{Full: false}", step)
 	}
 	seq, recs := s.PrepareNewSegment()
-	_ = s.InstallSegment(SegmentMeta{Path: "/wal/2", Seq: seq, Start: 32, End: 32}, recs, time.Time{})
-	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries); err != nil {
+	_ = s.InstallSegment(SegmentMeta{Path: "/wal/2", Seq: seq, Start: 32, End: 32}, recs)
+	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries, time.Time{}); err != nil {
 		t.Fatalf("RecordCommitted: %v", err)
 	}
 
@@ -113,7 +113,7 @@ func TestAdvanceCheckpointNoopVsRotation(t *testing.T) {
 
 func TestRecordCommittedReturnsErrorWithoutSegments(t *testing.T) {
 	s := New(Config{NextSeq: 1, NextShardNum: 1})
-	if err := s.RecordCommitted(walformat.FrameHeaderSize, nil); err == nil {
+	if err := s.RecordCommitted(walformat.FrameHeaderSize, nil, time.Time{}); err == nil {
 		t.Fatal("RecordCommitted on empty segments returned nil error, want non-nil")
 	}
 }
@@ -149,8 +149,8 @@ func TestNextWriteSealedVariants(t *testing.T) {
 		t.Fatalf("unpersisted shard NextWrite = %#v, want RotateAndWriteGroup{Full: false}", rw)
 	}
 	seq, recs := s.PrepareNewSegment()
-	_ = s.InstallSegment(SegmentMeta{Path: "/wal/2", Seq: seq, Start: 32, End: 32}, recs, time.Time{})
-	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries); err != nil {
+	_ = s.InstallSegment(SegmentMeta{Path: "/wal/2", Seq: seq, Start: 32, End: 32}, recs)
+	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -162,7 +162,7 @@ func TestNextWriteSealedVariants(t *testing.T) {
 	if !ok || ws.Seg.Seq != seq {
 		t.Fatalf("in-segment NextWrite = %#v, want WriteToSegment for seq %d", ws, seq)
 	}
-	if err := s.RecordCommitted(int64(len(ws.Group.Buf)), ws.Group.Entries); err != nil {
+	if err := s.RecordCommitted(int64(len(ws.Group.Buf)), ws.Group.Entries, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 

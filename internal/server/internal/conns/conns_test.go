@@ -149,8 +149,8 @@ func TestBeginSendReturnsErrorAfterEndConsumes(t *testing.T) {
 			isSending := func() bool {
 				cs.mu.Lock()
 				defer cs.mu.Unlock()
-				st, ok := req.state.(*stoppedStreamState)
-				return ok && !st.isClone && st.stream.sending
+				st, ok := req.state.(*consumeState)
+				return ok && st.stream.sending
 			}
 			if err := stream.BeginSend(); err != nil {
 				t.Errorf("BeginSend before EndConsumes = %v, want nil", err)

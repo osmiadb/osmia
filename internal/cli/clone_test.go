@@ -77,6 +77,11 @@ func TestCloneFromClassificationAndFlags(t *testing.T) {
 		{"reject_fence_token_local", []string{"clone", "--from", "./src", "--data-dir", "./out", "--fence-token", "ft"}},
 		{"invalid_bare_from", []string{"clone", "--from", "missing-bare", "--data-dir", "./out"}},
 		{"tls_ca_and_insecure", []string{"clone", "--from", "127.0.0.1:7600", "--data-dir", "./out", "--tls-ca", "/ca.pem", "--insecure"}},
+		{"leading_colon_port", []string{"clone", "--from", ":8080", "--data-dir", "./out"}},
+		{"malformed_userinfo_host", []string{"clone", "--from", "user@127.0.0.1:7600", "--data-dir", "./out"}},
+		{"malformed_space_host", []string{"clone", "--from", "bad host:7600", "--data-dir", "./out"}},
+		{"malformed_query_host", []string{"clone", "--from", "host?x=1:7600", "--data-dir", "./out"}},
+		{"malformed_percent_host", []string{"clone", "--from", "bad%pct:7600", "--data-dir", "./out"}},
 	} {
 		t.Run("flag_"+tc.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
@@ -92,6 +97,60 @@ func TestCloneFromClassificationAndFlags(t *testing.T) {
 			})
 			if code != clidefs.ExitCode3 {
 				t.Fatalf("Run(%v) = %d (stderr=%q), want exit 3", tc.args, code.Code(), stderr.String())
+			}
+		})
+	}
+
+	// Environment variable validation: OSMIA_TENANT and OSMIA_FENCE_TOKEN are
+	// rejected (even if empty), and OSMIA_TOKEN / OSMIA_TLS_CA / OSMIA_INSECURE /
+	// OSMIA_DATA_DIR are honored and validated.
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		env      map[string]string
+		wantCode clidefs.ExitCode
+		wantDir  string
+	}{
+		{"reject_tenant_env_remote", []string{"clone", "--from", "127.0.0.1:7600", "--data-dir", "./out"}, map[string]string{"OSMIA_TENANT": "t1"}, clidefs.ExitCode3, ""},
+		{"reject_tenant_env_empty", []string{"clone", "--from", "./src", "--data-dir", "./out"}, map[string]string{"OSMIA_TENANT": ""}, clidefs.ExitCode3, ""},
+		{"reject_fence_env_remote", []string{"clone", "--from", "127.0.0.1:7600", "--data-dir", "./out"}, map[string]string{"OSMIA_FENCE_TOKEN": "ft"}, clidefs.ExitCode3, ""},
+		{"reject_fence_env_empty", []string{"clone", "--from", "./src", "--data-dir", "./out"}, map[string]string{"OSMIA_FENCE_TOKEN": ""}, clidefs.ExitCode3, ""},
+		{"bad_token_env", []string{"clone", "--from", "127.0.0.1:7600", "--data-dir", "./out"}, map[string]string{"OSMIA_TOKEN": "bad\ntok"}, clidefs.ExitCode3, ""},
+		{"empty_tls_ca_env", []string{"clone", "--from", "127.0.0.1:7600", "--data-dir", "./out"}, map[string]string{"OSMIA_TLS_CA": ""}, clidefs.ExitCode3, ""},
+		{"bad_insecure_env", []string{"clone", "--from", "127.0.0.1:7600", "--data-dir", "./out"}, map[string]string{"OSMIA_INSECURE": "yes"}, clidefs.ExitCode3, ""},
+		{"tls_ca_insecure_env_conflict", []string{"clone", "--from", "127.0.0.1:7600", "--data-dir", "./out"}, map[string]string{"OSMIA_TLS_CA": "/ca.pem", "OSMIA_INSECURE": "true"}, clidefs.ExitCode3, ""},
+		{"token_insecure_data_dir_env_ok", []string{"clone", "--from", "127.0.0.1:7600"}, map[string]string{"OSMIA_TOKEN": "tok-123", "OSMIA_INSECURE": "true", "OSMIA_DATA_DIR": "./env-out"}, clidefs.ExitCode0, "./env-out"},
+		{"data_dir_env_local_ok", []string{"clone", "--from", "./src"}, map[string]string{"OSMIA_DATA_DIR": "./env-local"}, clidefs.ExitCode0, "./env-local"},
+	} {
+		t.Run("env_"+tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			var gotDir string
+			idBytes := [16]byte{2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+			id, idErr := ids.DatabaseIDFromBytes(idBytes[:])
+			if idErr != nil {
+				t.Fatal(idErr)
+			}
+			code := Run(t.Context(), tc.args, IO{
+				Stdout: &stdout,
+				Stderr: &stderr,
+				LookupEnv: func(k string) (string, bool) {
+					v, ok := tc.env[k]
+					return v, ok
+				},
+				Stat: statMissing,
+				Clone: func(_ context.Context, req CloneRequest) (CloneResult, error) {
+					if tc.wantCode != clidefs.ExitCode0 {
+						t.Errorf("Clone should not be called for env=%v", tc.env)
+					}
+					gotDir = req.DataDir
+					return CloneResult{DatabaseID: id, CutTime: time.Unix(100, 0).UTC(), ShardCount: 2}, nil
+				},
+			})
+			if code != tc.wantCode {
+				t.Fatalf("Run(%v, env=%v) = %d (stderr=%q), want exit %d", tc.args, tc.env, code.Code(), stderr.String(), tc.wantCode.Code())
+			}
+			if tc.wantDir != "" && gotDir != tc.wantDir {
+				t.Fatalf("Clone req.DataDir = %q, want %q", gotDir, tc.wantDir)
 			}
 		})
 	}

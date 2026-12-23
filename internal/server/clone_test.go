@@ -4,16 +4,19 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
@@ -31,9 +34,10 @@ import (
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
+	"github.com/osmiadb/osmia/internal/server/internal/conns"
+	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
 	"github.com/osmiadb/osmia/internal/server/internal/session"
 	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
-	"time"
 )
 
 type stubCloneSource struct {
@@ -210,5 +214,190 @@ func TestCloneRPCLifecycleAndAuth(t *testing.T) {
 		if err := srv.Close(); err != nil {
 			t.Fatal(err)
 		}
+	})
+}
+
+type failingSendServerStream struct {
+	connect.ServerStream
+	onSend func() error
+}
+
+func (s failingSendServerStream) Send(msg any) error {
+	if err := s.onSend(); err != nil {
+		return err
+	}
+	return s.ServerStream.Send(msg)
+}
+
+func TestCloneWriteDeadlineTimeoutMapsToDeadlineExceededAndHaltOrdering(t *testing.T) {
+	t.Run("wrapped_deadline_exceeded_returns_deadline_exceeded_without_internal_error_log", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			clk := clock.NewVirtual(clock.Real{})
+			logger := logging.New(&logBuf, slog.LevelInfo)
+			h := halt.New(logger, func(int) {})
+			reg, err := metrics.NewRegistry(logger.WriteFailures, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			deps := Deps{
+				Config: config.Config{Listen: "127.0.0.1:0"},
+				Logger: logger,
+				Clock:  clk,
+				Halt:   h,
+			}
+			cs := conns.New(clk.Now)
+			gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{
+				Config: deps.Config,
+				Logger: deps.Logger,
+				Halt:   deps.Halt,
+				Conns:  cs,
+			})
+			gate.Attach(nil, nil, nil, nil, stubCloneSource{
+				fn: func(_ context.Context, send func(*osmiav1.CloneResponse) error) error {
+					return send(&osmiav1.CloneResponse{
+						Part: &osmiav1.CloneResponse_Header{Header: &osmiav1.CloneHeader{FormatVersion: 1, ShardIds: []string{"meta", "global"}}},
+					})
+				},
+			})
+			svc := newDatabaseService(deps, reg, gate, cs, nil, session.New(clk))
+			injectTimeout := connect.ServerInterceptor(func(next connect.ServerFunc) connect.ServerFunc {
+				return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+					return next(ctx, spec, failingSendServerStream{
+						ServerStream: stream,
+						onSend: func() error {
+							return fmt.Errorf("write tcp 127.0.0.1:7600: %w", os.ErrDeadlineExceeded)
+						},
+					})
+				}
+			})
+			rpc := connect.NewServer(errorsInterceptor(deps), injectTimeout)
+			osmiav1connect.RegisterDatabaseServiceHandler(rpc, svc)
+			mux := http.NewServeMux()
+			connecthttp.Mount(mux, rpc)
+			var h2 http.Protocols
+			h2.SetUnencryptedHTTP2(true)
+			hs := &http.Server{Handler: cs.Handler(mux), Protocols: &h2, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
+			ln := pipelistener.New()
+			served := make(chan error, 1)
+			go func() { served <- hs.Serve(ln) }()
+			tr := &http.Transport{
+				Protocols: &h2,
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return ln.Dial(ctx)
+				},
+			}
+			defer tr.CloseIdleConnections()
+			cl := osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(
+				&http.Client{Transport: tr},
+				"http://pipe",
+				connecthttp.WithGRPC(),
+			)))
+			st, err := cl.Clone(t.Context(), &osmiav1.CloneRequest{})
+			if err == nil {
+				_, err = st.Receive()
+				_ = st.Close()
+			}
+			if connect.CodeOf(err) != connect.CodeDeadlineExceeded {
+				t.Fatalf("Clone write timeout err = %v (code %v), want DeadlineExceeded", err, connect.CodeOf(err))
+			}
+			if strings.Contains(logBuf.String(), `"internal_error"`) {
+				t.Fatalf("unexpected internal_error log on Clone write timeout:\n%s", logBuf.String())
+			}
+			if err := hs.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("Serve = %v, want %v", err, http.ErrServerClosed)
+			}
+		})
+	})
+
+	t.Run("halt_stopping_wins_over_evict_err_on_send_failure", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			clk := clock.NewVirtual(clock.Real{})
+			logger := logging.New(&logBuf, slog.LevelInfo)
+			h := halt.New(logger, func(int) {})
+			reg, err := metrics.NewRegistry(logger.WriteFailures, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			deps := Deps{
+				Config: config.Config{Listen: "127.0.0.1:0"},
+				Logger: logger,
+				Clock:  clk,
+				Halt:   h,
+			}
+			cs := conns.New(clk.Now)
+			gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{
+				Config: deps.Config,
+				Logger: deps.Logger,
+				Halt:   deps.Halt,
+				Conns:  cs,
+			})
+			rawSendErr := errors.New("broken pipe during halt")
+			gate.Attach(nil, nil, nil, nil, stubCloneSource{
+				fn: func(_ context.Context, send func(*osmiav1.CloneResponse) error) error {
+					return send(&osmiav1.CloneResponse{
+						Part: &osmiav1.CloneResponse_Header{Header: &osmiav1.CloneHeader{FormatVersion: 1, ShardIds: []string{"meta", "global"}}},
+					})
+				},
+			})
+			svc := newDatabaseService(deps, reg, gate, cs, nil, session.New(clk))
+
+			// Trigger both Halt.Stop and cs.EndClones inside Send so both
+			// Halt.Stopping() and EvictErr() are true when Clone checks serr.
+			var gotErr error
+			captureErr := connect.ServerInterceptor(func(next connect.ServerFunc) connect.ServerFunc {
+				return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+					gotErr = next(ctx, spec, failingSendServerStream{
+						ServerStream: stream,
+						onSend: func() error {
+							_ = h.Stop(context.Background(), errors.New("halting"))
+							_ = cs.EndClones()
+							return rawSendErr
+						},
+					})
+					return gotErr
+				}
+			})
+			rpc := connect.NewServer(captureErr)
+			osmiav1connect.RegisterDatabaseServiceHandler(rpc, svc)
+			mux := http.NewServeMux()
+			connecthttp.Mount(mux, rpc)
+			var h2 http.Protocols
+			h2.SetUnencryptedHTTP2(true)
+			hs := &http.Server{Handler: cs.Handler(mux), Protocols: &h2, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
+			ln := pipelistener.New()
+			served := make(chan error, 1)
+			go func() { served <- hs.Serve(ln) }()
+			tr := &http.Transport{
+				Protocols: &h2,
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return ln.Dial(ctx)
+				},
+			}
+			defer tr.CloseIdleConnections()
+			cl := osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(
+				&http.Client{Transport: tr},
+				"http://pipe",
+				connecthttp.WithGRPC(),
+			)))
+			st, err := cl.Clone(t.Context(), &osmiav1.CloneRequest{})
+			if err == nil {
+				_, _ = st.Receive()
+				_ = st.Close()
+			}
+			if !errors.Is(gotErr, rawSendErr) {
+				t.Fatalf("Clone send error while halting = %v, want raw send err %v", gotErr, rawSendErr)
+			}
+			if err := hs.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("Serve = %v, want %v", err, http.ErrServerClosed)
+			}
+		})
 	})
 }

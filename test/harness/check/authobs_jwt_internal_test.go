@@ -393,7 +393,7 @@ func TestJWKSCache1EpochRestartWindowAndKidRotation(t *testing.T) {
 			{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK},
 			// op 1: k1 OK.
 			{ID: 1, Invoked: 2, Ended: 3, Request: makeReq(0, "k1"), Outcome: history.OK},
-			// op 2: k2 (never fetched) UNAUTHENTICATED while k1 is published before and after -> 0 violations (kills unfetched-kid mutant).
+			// op 2: k2 (never fetched) UNAUTHENTICATED while k1 is published before and after -> 0 violations.
 			{ID: 2, Invoked: 4, Ended: 5, Request: makeReq(0, "k2"), Outcome: history.Fail, Code: "unauthenticated"},
 			// op 3: k1 UNAUTHENTICATED while k1 succeeds again at op 4 -> JWKS-CACHE-1.
 			{ID: 3, Invoked: 6, Ended: 7, Request: makeReq(0, "k1"), Outcome: history.Fail, Code: "unauthenticated"},
@@ -418,6 +418,39 @@ func TestJWKSCache1EpochRestartWindowAndKidRotation(t *testing.T) {
 		}
 		if denials[2].Basis != checkcore.DenialBasisKeyUnknown || denials[5].Basis != checkcore.DenialBasisKeyUnknown {
 			t.Fatalf("denials[2]=%v denials[5]=%v, want DenialBasisKeyUnknown", denials[2].Basis, denials[5].Basis)
+		}
+	})
+
+	t.Run("unrelated_commit_in_window_preserves_cache_and_reports_JWKS_CACHE_1", func(t *testing.T) {
+		// Unrelated auth mutation (r_other) creates a second snapshot inside
+		// op 3's window (startIdx=0, endIdx=1) while issuer 30 and jwks_url
+		// stay unchanged in the same epoch.
+		commits := []history.Commit{
+			encodeCommit(t, 1, t0, baseMuts...),
+			encodeCommit(t, 2, t0.Add(time.Second), logentry.TablePut{Key: []byte(authRoleKey("r_other")), Value: []byte(authRoleVal(t, "r_other", false))}),
+		}
+		ops := []history.Op{
+			{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 1
+			{ID: 1, Invoked: 2, Ended: 3, Request: makeReq(0, "k1"), Outcome: history.OK},                                   // caches k1 in epoch 1
+			{ID: 2, Invoked: 5, Ended: 6, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 2 (unrelated role)
+			{ID: 3, Invoked: 4, Ended: 7, Request: makeReq(0, "k1"), Outcome: history.Fail, Code: "unavailable", Reason: "ISSUER_KEYS_UNAVAILABLE"},
+		}
+		hi, _, opAllows, state := buildTestAuthObs(t, layout, ops,
+			[][]syntax.Statement{nil, {sel}, nil, {sel}},
+			map[int][]logentry.LSN{0: {1}, 2: {2}},
+			map[logentry.LSN]int{1: 0, 2: 2},
+			[]logentry.LSN{1, 2},
+			map[logentry.LSN]time.Time{1: t0, 2: t0.Add(time.Second)},
+			commits,
+		)
+		if len(state.snaps) != 2 {
+			t.Fatalf("len(state.snaps) = %d, want 2", len(state.snaps))
+		}
+		var f checkcore.Findings
+		authcheck.CheckWithOpDenials(hi, nil, &f, opAllows)
+		vs := f.Violations()
+		if len(vs) != 1 || vs[0].Invariant != "JWKS-CACHE-1" || !strings.Contains(vs[0].Message, "operation 3") {
+			t.Fatalf("violations = %+v, want single JWKS-CACHE-1 on operation 3", vs)
 		}
 	})
 }
@@ -1111,7 +1144,7 @@ func TestJWTRoleWideningAndClearingTenantBinding(t *testing.T) {
 	})
 }
 
-func TestJWTOracleRemainingMutants(t *testing.T) {
+func TestJWTSubjectPinTenantBindingExpiryAndUnknownCommit(t *testing.T) {
 	t0 := time.Unix(2_600_000_000, 0).UTC()
 	layout := sqlmodel.AuthTenantLayout()
 	urlA := "http://127.0.0.1:8081/jwks.json"
@@ -1895,4 +1928,82 @@ func TestConsumeISSUERKeysUnavailableWindowAndTiming(t *testing.T) {
 			t.Fatalf("subscribe invoked before first fetch ended produced violations %+v, want none", vs)
 		}
 	})
+}
+
+func TestJWTOpAllowsFiltersInvalidTenantClaimInWindow(t *testing.T) {
+	t0 := time.Unix(2_980_000_000, 0).UTC()
+	layout := sqlmodel.AuthTenantLayout()
+	urlA := "http://127.0.0.1:8081/jwks.json"
+	pubSchema, _ := types.ParseName("schema", "public")
+	tblParent, _ := types.ParseName("table", "parent")
+
+	parent := catalog.NewTable(50)
+	pid, _ := parent.AddColumn("id", types.Of(types.Int64))
+	_ = parent.SetPrimaryKey("pk_p", []catalog.ColumnID{pid})
+	parentDesc, _ := catalog.EncodeDescriptor(parent)
+	parentNameVal, _ := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindTable, ID: 50})
+
+	// Snapshot 0 (LSN 1): tenant_claim is "tid" and r1 has no SELECT on public.parent.
+	// Snapshot 1 (LSN 2): tenant_claim changes to "tenant_id" and r1 receives SELECT on public.parent.
+	muts1 := append(baseJWTCatalogMuts(t, layout),
+		logentry.TablePut{Key: catalog.DescriptorKey(50), Value: parentDesc},
+		logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "parent"), Value: parentNameVal},
+		logentry.TablePut{Key: []byte(authRoleKey("r1")), Value: []byte(authRoleVal(t, "r1", false))},
+		logentry.TablePut{Key: catalog.IssuerKey(30), Value: []byte(authIssuerVal(t, "portal", "https://idp.example", urlA, "aud1", "", []string{"r1"}, "roles", "public.h_tenant", "tid", 1))},
+	)
+	commits := []history.Commit{
+		encodeCommit(t, 1, t0, muts1...),
+		encodeCommit(t, 2, t0.Add(time.Second),
+			logentry.TablePut{Key: catalog.IssuerKey(30), Value: []byte(authIssuerVal(t, "portal", "https://idp.example", urlA, "aud1", "", []string{"r1"}, "roles", "public.h_tenant", "tenant_id", 2))},
+			jwtGrantPut(t, "r1", authz.PrivSelect, catalog.TableGrantTarget(pubSchema, tblParent)),
+		),
+	}
+	makeReq := func(claimKey string) *history.Request {
+		return &history.Request{
+			EntryPoint: history.EntryGRPC,
+			Tenant:     opt.Some("t0"),
+			RoleNames:  []string{"r1"},
+			JWTCredential: history.JWTCredential{
+				TokenIssuerID:    opt.Some[uint64](30),
+				IssuerGeneration: opt.Some[uint64](1),
+				TokenIssuerName:  opt.Some("portal"),
+				IssuerClaim:      opt.Some("https://idp.example"),
+				Audience:         opt.Some("aud1"),
+				Subject:          opt.Some("alice"),
+				BoundTenant:      opt.Some(history.TenantRef{Type: "public.h_tenant", ID: "t0"}),
+				TenantClaim:      opt.Some(history.TenantClaimValue{Key: claimKey, ID: "t0"}),
+				RoleClaim:        opt.Some(history.RoleClaimValue{Key: "roles", Values: []string{"r1"}}),
+				ExpiresAtMicros:  opt.Some(t0.Add(time.Hour).UnixMicro()),
+				KeyID:            opt.Some("k1"),
+			},
+			Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}},
+		}
+	}
+	sel := mustParseStmt(t, "SELECT 1")
+	ops := []history.Op{
+		{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 1
+		{ID: 1, Invoked: 3, Ended: 4, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK}, // LSN 2
+		// op 2: valid tenant_claim only in snapshot 0 (lacks SELECT); invalid in snapshot 1 (has SELECT).
+		{ID: 2, Invoked: 2, Ended: 5, Request: makeReq("tid"), Outcome: history.OK},
+		// op 3: valid tenant_claim only in snapshot 1 (has SELECT), confirming the grant satisfies parentReq.
+		{ID: 3, Invoked: 2, Ended: 6, Request: makeReq("tenant_id"), Outcome: history.OK},
+	}
+	_, _, opAllows, state := buildTestAuthObs(t, layout, ops,
+		[][]syntax.Statement{nil, nil, {sel}, {sel}},
+		map[int][]logentry.LSN{0: {1}, 1: {2}},
+		map[logentry.LSN]int{1: 0, 2: 1},
+		[]logentry.LSN{1, 2},
+		map[logentry.LSN]time.Time{1: t0, 2: t0.Add(time.Second)},
+		commits,
+	)
+	if len(state.snaps) != 2 {
+		t.Fatalf("len(state.snaps) = %d, want 2", len(state.snaps))
+	}
+	parentReq := authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.TableTarget(pubSchema, tblParent)}
+	if opAllows(2, nil, parentReq) {
+		t.Fatalf("opAllows(op 2, tenant_claim=tid) = true, want false because snapshot 1 fails tenant_claim validation")
+	}
+	if !opAllows(3, nil, parentReq) {
+		t.Fatalf("opAllows(op 3, tenant_claim=tenant_id) = false, want true because snapshot 1 grants SELECT")
+	}
 }

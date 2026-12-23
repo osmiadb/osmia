@@ -1,22 +1,19 @@
 package authmanifest
 
 import (
+	"cmp"
 	"errors"
-	"strings"
-	"sync"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/ddlsettings"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
-
-const publicSchema = "public"
 
 // TenantTypeName is a qualified tenant type name (<schema>.<type>).
 type TenantTypeName struct {
@@ -29,39 +26,23 @@ func (n TenantTypeName) QualifiedName() string {
 	return n.Schema.String() + "." + n.Type.String()
 }
 
-var builtinTypeNames = sync.OnceValue(func() map[string]struct{} {
-	all := sqltypes.All()
-	out := make(map[string]struct{}, len(all)+1)
-	for _, tp := range all {
-		out[strings.ToUpper(tp.Name())] = struct{}{}
-	}
-	out["NULLABLE"] = struct{}{}
-	return out
-})
-
 // ParseTenantTypeName parses <type> (defaulting schema to public) or
-// <schema>.<type> into a TenantTypeName. Its errors never quote raw.
+// <schema>.<type> into a TenantTypeName using ddlsettings.ParseTenantTypeName.
+// Its errors never quote raw.
 func ParseTenantTypeName(raw string) (TenantTypeName, error) {
-	if !strings.ContainsRune(raw, '.') {
-		if _, isBuiltin := builtinTypeNames()[strings.ToUpper(raw)]; isBuiltin {
-			return TenantTypeName{}, dberr.New(reasons.InvalidRequest, "tenant_type must name a tenant type, not a built-in type")
-		}
-	}
-	schemaRaw, typeRaw, qualified := strings.Cut(raw, ".")
-	if !qualified {
-		schemaRaw, typeRaw = publicSchema, raw
-	} else if strings.ContainsRune(typeRaw, '.') {
-		return TenantTypeName{}, dberr.New(reasons.InvalidValue, "tenant_type must be written as <type> or <schema>.<type>")
-	}
-	sn, err := types.ParseName("schema", schemaRaw)
+	tt, err := ddlsettings.ParseTenantTypeName(raw)
 	if err != nil {
-		return TenantTypeName{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("tenant_type schema name is invalid; use 1 to %d bytes of lowercase letters, digits, or _, starting with a lowercase letter or _", types.NameMaxBytes))
+		r, msg := tenantTypeErrDiag(err)
+		return TenantTypeName{}, dberr.NewMsg(r, msg)
 	}
-	tn, err := types.ParseName("type", typeRaw)
-	if err != nil {
-		return TenantTypeName{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("tenant_type name is invalid; use 1 to %d bytes of lowercase letters, digits, or _, starting with a lowercase letter or _", types.NameMaxBytes))
+	return TenantTypeName{Schema: tt.Schema, Type: tt.Type}, nil
+}
+
+func tenantTypeErrDiag(err error) (reasons.Error, dberr.Msg) {
+	if de, ok := errors.AsType[*dberr.Error](err); ok && de.Reason() == reasons.InvalidRequest {
+		return reasons.InvalidRequest, dberr.Const("tenant_type must name a tenant type, not a built-in type")
 	}
-	return TenantTypeName{Schema: sn, Type: tn}, nil
+	return reasons.InvalidValue, dberr.Const("tenant_type must be written as <type> or <schema>.<type>")
 }
 
 // StaticSchema provides optional catalog lookups for ValidateStatic.
@@ -69,21 +50,6 @@ func ParseTenantTypeName(raw string) (TenantTypeName, error) {
 type StaticSchema struct {
 	HasRole       func(authz.RoleName) bool
 	HasTenantType func(TenantTypeName) bool
-}
-
-type staticKey struct {
-	isEnv bool
-	val   string
-}
-
-func valueOrEnvStaticKey(v ValueOrEnv) (staticKey, bool) {
-	if !v.Valid() {
-		return staticKey{}, false
-	}
-	return v.Match(ValueOrEnvCases[staticKey]{
-		Literal: func(s SecretText) staticKey { return staticKey{isEnv: false, val: s.Raw()} },
-		EnvRef:  func(e EnvVarName) staticKey { return staticKey{isEnv: true, val: e.String()} },
-	}), true
 }
 
 // ValidateStatic validates a parsed Manifest without reading process
@@ -95,187 +61,244 @@ func ValidateStatic(m Manifest, schema opt.Val[StaticSchema]) []Diagnostic {
 	add := func(span Span, kind EntryKind, name opt.Val[types.ValidName], reason reasons.Error, msg dberr.Msg) {
 		diags = append(diags, Diagnostic{Span: span, Kind: kind, Name: name, Reason: reason, Message: msg})
 	}
-	if m.Version != 1 {
-		add(Span{Line: 1, Column: 1}, EntryFile, opt.None[types.ValidName](), reasons.InvalidValue, dberr.Const("version must be 1"))
-	}
-	if len(m.TokenIssuers) > MaxTokenIssuers {
-		add(Span{Line: 1, Column: 1}, EntryFile, opt.None[types.ValidName](), reasons.InvalidValue, dberr.Sprintf("manifest exceeds the limit of %d token_issuer entries", MaxTokenIssuers))
-	}
+	validateManifestHeader(m, add)
 
-	ss, hasSchema := schema.Get()
 	seenTokenNames := map[string]struct{}{}
-	seenStaticDigests := map[staticKey]struct{}{}
+	seenStaticDigests := map[ValueOrEnv]struct{}{}
 	for _, tok := range m.Tokens {
-		var nameOpt opt.Val[types.ValidName]
-		nameRaw := tok.Name.Value.Raw()
-		if vn, err := types.ParseName("token", nameRaw); err != nil {
-			add(tok.Name.Span, EntryToken, nameOpt, reasons.InvalidValue, invalidIdentMsg(dberr.Const("token name")))
-		} else {
-			nameOpt = opt.Some(vn)
-			tn, _ := authz.ParseTokenName(vn.String())
-			if tn.IsReservedAdmin() {
-				add(tok.Name.Span, EntryToken, nameOpt, reasons.InvalidRequest, dberr.Const("token name admin is reserved for the initial admin token"))
-			} else if _, dup := seenTokenNames[vn.String()]; dup {
-				add(tok.Name.Span, EntryToken, nameOpt, reasons.InvalidRequest, dberr.Const("duplicate token name in auth manifest"))
-			} else {
-				seenTokenNames[vn.String()] = struct{}{}
-			}
-		}
-
-		roleRaw := tok.Role.Value.Raw()
-		if role, err := authz.ParseRoleName(roleRaw); err != nil {
-			add(tok.Role.Span, EntryToken, nameOpt, reasons.InvalidValue, invalidIdentMsg(dberr.Const("role name")))
-		} else if hasSchema && !role.IsBuiltin() && ss.HasRole != nil && !ss.HasRole(role) {
-			add(tok.Role.Span, EntryToken, nameOpt, reasons.ObjectNotFound, dberr.Sprintf("role %s does not exist in schema", dberr.IdentOf(role)))
-		}
-
+		_, nameOpt := validateTokenName(tok.Name, seenTokenNames, add)
+		validateTokenRole(tok.Role, nameOpt, schema, add)
 		checkStaticDigest(tok.SHA256, nameOpt, seenStaticDigests, add)
-
 		if exp, ok := tok.ExpiresAt.Get(); ok {
-			checkStaticValueOrEnv(exp, EntryToken, nameOpt, dberr.Const("expires_at"), func(raw string) (reasons.Error, dberr.Msg, bool) {
-				if msg, ok := checkTimestampText(raw); !ok {
-					return reasons.InvalidValue, msg, false
-				}
-				return reasons.Error{}, dberr.Msg{}, true
+			checkStaticValueOrEnv(exp, EntryToken, nameOpt, dberr.Const("expires_at"), func(raw string) {
+				validateTimestampText(raw, exp.Span, nameOpt, add)
 			}, add)
 		}
 	}
 
 	seenIssuerNames := map[string]struct{}{}
-	type staticIssuerSlot struct {
-		iss staticKey
-		aud staticKey
-	}
-	type slotState struct {
-		unpinned bool
-		subjects map[staticKey]struct{}
-	}
-	slots := map[staticIssuerSlot]*slotState{}
+	excl := newIssuerExclusivity[ValueOrEnv, ValueOrEnv, ValueOrEnv]()
 	for _, iss := range m.TokenIssuers {
-		var nameOpt opt.Val[types.ValidName]
-		nameRaw := iss.Name.Value.Raw()
-		if vn, err := types.ParseName("token issuer", nameRaw); err != nil {
-			add(iss.Name.Span, EntryTokenIssuer, nameOpt, reasons.InvalidValue, invalidIdentMsg(dberr.Const("token_issuer name")))
-		} else {
-			nameOpt = opt.Some(vn)
-			if _, dup := seenIssuerNames[vn.String()]; dup {
-				add(iss.Name.Span, EntryTokenIssuer, nameOpt, reasons.InvalidRequest, dberr.Const("duplicate token_issuer name in auth manifest"))
-			} else {
-				seenIssuerNames[vn.String()] = struct{}{}
-			}
-		}
-
-		if len(iss.Roles.Elems) == 0 {
-			add(iss.Roles.Span, EntryTokenIssuer, nameOpt, reasons.InvalidValue, dberr.Const("roles must contain at least one role name"))
-		}
-		seenRoles := map[string]struct{}{}
-		for _, re := range iss.Roles.Elems {
-			role, err := authz.ParseRoleName(re.Value.Raw())
-			if err != nil {
-				add(re.Span, EntryTokenIssuer, nameOpt, reasons.InvalidValue, invalidIdentMsg(dberr.Const("role name in roles")))
-				continue
-			}
-			if _, dup := seenRoles[role.String()]; dup {
-				add(re.Span, EntryTokenIssuer, nameOpt, reasons.InvalidValue, dberr.Const("roles must not contain duplicate role names"))
-				continue
-			}
-			seenRoles[role.String()] = struct{}{}
-			if hasSchema && !role.IsBuiltin() && ss.HasRole != nil && !ss.HasRole(role) {
-				add(re.Span, EntryTokenIssuer, nameOpt, reasons.ObjectNotFound, dberr.Sprintf("role %s does not exist in schema", dberr.IdentOf(role)))
-			}
-		}
-
-		if iss.TenantType.IsSome() != iss.TenantClaim.IsSome() {
-			add(iss.Span, EntryTokenIssuer, nameOpt, reasons.InvalidRequest, dberr.Const("tenant_type and tenant_claim must both be set or both be omitted"))
-		}
+		_, nameOpt := validateIssuerName(iss.Name, seenIssuerNames, add)
+		validateIssuerRoles(iss.Roles, nameOpt, schema, add)
+		checkTenantSymmetry(iss.Span, iss.TenantType.IsSome(), iss.TenantClaim.IsSome(), nameOpt, add)
 		if ttf, ok := iss.TenantType.Get(); ok {
-			tt, err := ParseTenantTypeName(ttf.Value.Raw())
-			if err != nil {
-				r := reasons.InvalidValue
-				if de, ok := errors.AsType[*dberr.Error](err); ok {
-					r = de.Reason()
-				}
-				msg := dberr.Const("tenant_type must be written as <type> or <schema>.<type>")
-				if r == reasons.InvalidRequest {
-					msg = dberr.Const("tenant_type must name a tenant type, not a built-in type")
-				}
-				add(ttf.Span, EntryTokenIssuer, nameOpt, r, msg)
-			} else if hasSchema && ss.HasTenantType != nil && !ss.HasTenantType(tt) {
-				full := dberr.Qualified(dberr.IdentOf(tt.Schema), dberr.IdentOf(tt.Type))
-				add(ttf.Span, EntryTokenIssuer, nameOpt, reasons.ObjectNotFound, dberr.Sprintf("tenant_type %s does not exist in schema", full))
-			}
+			validateTenantTypeField(ttf, nameOpt, schema, add)
 		}
 
-		checkStaticValueOrEnv(iss.Issuer, EntryTokenIssuer, nameOpt, dberr.Const("issuer"), checkNonEmptyField(dberr.Const("issuer")), add)
-		checkStaticValueOrEnv(iss.JWKSURL, EntryTokenIssuer, nameOpt, dberr.Const("jwks_url"), checkJWKSURLText, add)
-		checkStaticValueOrEnv(iss.Audience, EntryTokenIssuer, nameOpt, dberr.Const("audience"), checkNonEmptyField(dberr.Const("audience")), add)
+		checkStaticValueOrEnv(iss.Issuer, EntryTokenIssuer, nameOpt, dberr.Const("issuer"), func(raw string) {
+			validateIssuerClaimText(raw, iss.Issuer.Span, nameOpt, add)
+		}, add)
+		checkStaticValueOrEnv(iss.JWKSURL, EntryTokenIssuer, nameOpt, dberr.Const("jwks_url"), func(raw string) {
+			validateJWKSURLText(raw, iss.JWKSURL.Span, nameOpt, add)
+		}, add)
+		checkStaticValueOrEnv(iss.Audience, EntryTokenIssuer, nameOpt, dberr.Const("audience"), func(raw string) {
+			validateAudienceText(raw, iss.Audience.Span, nameOpt, add)
+		}, add)
 		if sub, ok := iss.Subject.Get(); ok {
-			checkStaticValueOrEnv(sub, EntryTokenIssuer, nameOpt, dberr.Const("subject"), checkSubjectText, add)
+			checkStaticValueOrEnv(sub, EntryTokenIssuer, nameOpt, dberr.Const("subject"), func(raw string) {
+				validateSubjectText(raw, sub.Span, nameOpt, add)
+			}, add)
 		}
 		if rc, ok := iss.RoleClaim.Get(); ok {
-			checkStaticValueOrEnv(rc, EntryTokenIssuer, nameOpt, dberr.Const("role_claim"), checkNonEmptyField(dberr.Const("role_claim")), add)
+			checkStaticValueOrEnv(rc, EntryTokenIssuer, nameOpt, dberr.Const("role_claim"), func(raw string) {
+				validateClaimKeyText(raw, rc.Span, nameOpt, dberr.Const("role_claim"), add)
+			}, add)
 		}
 		if tc, ok := iss.TenantClaim.Get(); ok {
-			checkStaticValueOrEnv(tc, EntryTokenIssuer, nameOpt, dberr.Const("tenant_claim"), checkNonEmptyField(dberr.Const("tenant_claim")), add)
+			checkStaticValueOrEnv(tc, EntryTokenIssuer, nameOpt, dberr.Const("tenant_claim"), func(raw string) {
+				validateClaimKeyText(raw, tc.Span, nameOpt, dberr.Const("tenant_claim"), add)
+			}, add)
 		}
 
-		issKey, ok1 := valueOrEnvStaticKey(iss.Issuer.Value)
-		audKey, ok2 := valueOrEnvStaticKey(iss.Audience.Value)
-		if !ok1 || !ok2 {
+		if !iss.Issuer.Value.Valid() || !iss.Audience.Value.Valid() {
 			continue
 		}
-		slot := staticIssuerSlot{iss: issKey, aud: audKey}
-		st := slots[slot]
-		if st == nil {
-			st = &slotState{subjects: map[staticKey]struct{}{}}
-			slots[slot] = st
-		}
-		sub, hasSub := iss.Subject.Get()
-		if !hasSub {
-			if st.unpinned || len(st.subjects) > 0 {
-				add(iss.Span, EntryTokenIssuer, nameOpt, reasons.InvalidRequest, dberr.Const("token_issuer conflicts with another entry for the same issuer and audience: an unpinned subject cannot coexist with another entry"))
+		var (
+			subKey  opt.Val[ValueOrEnv]
+			subSpan Span
+		)
+		if sub, ok := iss.Subject.Get(); ok {
+			if !sub.Value.Valid() {
+				continue
 			}
-			st.unpinned = true
-			continue
+			subKey = opt.Some(sub.Value)
+			subSpan = sub.Span
 		}
-		subKey, ok := valueOrEnvStaticKey(sub.Value)
-		if !ok {
-			continue
-		}
-		if st.unpinned {
-			add(iss.Span, EntryTokenIssuer, nameOpt, reasons.InvalidRequest, dberr.Const("token_issuer conflicts with another entry for the same issuer and audience: an unpinned subject cannot coexist with another entry"))
-			continue
-		}
-		if _, dup := st.subjects[subKey]; dup {
-			add(sub.Span, EntryTokenIssuer, nameOpt, reasons.InvalidRequest, dberr.Const("token_issuer conflicts with another entry for the same issuer, audience, and subject"))
-			continue
-		}
-		st.subjects[subKey] = struct{}{}
+		excl.check(iss.Issuer.Value, iss.Audience.Value, subKey, iss.Span, subSpan, nameOpt, add)
 	}
 	return diags
 }
 
 type addDiagFn func(span Span, kind EntryKind, name opt.Val[types.ValidName], reason reasons.Error, msg dberr.Msg)
 
-func checkStaticDigest(f ValueOrEnvField, name opt.Val[types.ValidName], seen map[staticKey]struct{}, add addDiagFn) {
+type issuerSlot[I, A comparable] struct {
+	iss I
+	aud A
+}
+
+type slotState[S comparable] struct {
+	unpinned bool
+	subjects map[S]struct{}
+}
+
+type issuerExclusivity[I, A, S comparable] struct {
+	slots map[issuerSlot[I, A]]*slotState[S]
+}
+
+func newIssuerExclusivity[I, A, S comparable]() *issuerExclusivity[I, A, S] {
+	return &issuerExclusivity[I, A, S]{slots: map[issuerSlot[I, A]]*slotState[S]{}}
+}
+
+func (e *issuerExclusivity[I, A, S]) check(issKey I, audKey A, subKey opt.Val[S], issSpan, subSpan Span, name opt.Val[types.ValidName], add addDiagFn) {
+	slot := issuerSlot[I, A]{iss: issKey, aud: audKey}
+	st := e.slots[slot]
+	if st == nil {
+		st = &slotState[S]{subjects: map[S]struct{}{}}
+		e.slots[slot] = st
+	}
+	sub, hasSub := subKey.Get()
+	if !hasSub {
+		if st.unpinned || len(st.subjects) > 0 {
+			add(issSpan, EntryTokenIssuer, name, reasons.InvalidRequest, dberr.Const("token_issuer conflicts with another entry for the same issuer and audience: an unpinned subject cannot coexist with another entry"))
+		}
+		st.unpinned = true
+		return
+	}
+	if st.unpinned {
+		add(issSpan, EntryTokenIssuer, name, reasons.InvalidRequest, dberr.Const("token_issuer conflicts with another entry for the same issuer and audience: an unpinned subject cannot coexist with another entry"))
+		return
+	}
+	if _, dup := st.subjects[sub]; dup {
+		add(subSpan, EntryTokenIssuer, name, reasons.InvalidRequest, dberr.Const("token_issuer conflicts with another entry for the same issuer, audience, and subject"))
+		return
+	}
+	st.subjects[sub] = struct{}{}
+}
+
+func validateManifestHeader(m Manifest, add addDiagFn) {
+	if m.Version != 1 {
+		add(Span{Line: 1, Column: 1}, EntryFile, opt.None[types.ValidName](), reasons.InvalidValue, dberr.Const("version must be 1"))
+	}
+	if len(m.TokenIssuers) > MaxTokenIssuers {
+		add(Span{Line: 1, Column: 1}, EntryFile, opt.None[types.ValidName](), reasons.InvalidValue, dberr.Sprintf("manifest exceeds the limit of %d token_issuer entries", MaxTokenIssuers))
+	}
+}
+
+func validateTokenName(f StringField, seen map[string]struct{}, add addDiagFn) (authz.TokenName, opt.Val[types.ValidName]) {
+	var nameOpt opt.Val[types.ValidName]
+	vn, err := types.ParseName("token", f.Value.Raw())
+	if err != nil {
+		add(f.Span, EntryToken, nameOpt, reasons.InvalidValue, invalidIdentMsg(dberr.Const("token name")))
+		return authz.TokenName{}, nameOpt
+	}
+	nameOpt = opt.Some(vn)
+	tn, _ := authz.ParseTokenName(vn.String())
+	if tn.IsReservedAdmin() {
+		add(f.Span, EntryToken, nameOpt, reasons.InvalidRequest, dberr.Const("token name admin is reserved for the initial admin token"))
+	} else if _, dup := seen[vn.String()]; dup {
+		add(f.Span, EntryToken, nameOpt, reasons.InvalidRequest, dberr.Const("duplicate token name in auth manifest"))
+	} else {
+		seen[vn.String()] = struct{}{}
+	}
+	return tn, nameOpt
+}
+
+func validateTokenRole(f StringField, name opt.Val[types.ValidName], schema opt.Val[StaticSchema], add addDiagFn) (authz.RoleName, bool) {
+	role, err := authz.ParseRoleName(f.Value.Raw())
+	if err != nil {
+		add(f.Span, EntryToken, name, reasons.InvalidValue, invalidIdentMsg(dberr.Const("role name")))
+		return authz.RoleName{}, false
+	}
+	if ss, ok := schema.Get(); ok && !role.IsBuiltin() && ss.HasRole != nil && !ss.HasRole(role) {
+		add(f.Span, EntryToken, name, reasons.ObjectNotFound, dberr.Sprintf("role %s does not exist in schema", dberr.IdentOf(role)))
+	}
+	return role, true
+}
+
+func validateIssuerName(f StringField, seen map[string]struct{}, add addDiagFn) (authz.IssuerName, opt.Val[types.ValidName]) {
+	var nameOpt opt.Val[types.ValidName]
+	vn, err := types.ParseName("token issuer", f.Value.Raw())
+	if err != nil {
+		add(f.Span, EntryTokenIssuer, nameOpt, reasons.InvalidValue, invalidIdentMsg(dberr.Const("token_issuer name")))
+		return authz.IssuerName{}, nameOpt
+	}
+	nameOpt = opt.Some(vn)
+	in, _ := authz.ParseIssuerName(vn.String())
+	if _, dup := seen[vn.String()]; dup {
+		add(f.Span, EntryTokenIssuer, nameOpt, reasons.InvalidRequest, dberr.Const("duplicate token_issuer name in auth manifest"))
+	} else {
+		seen[vn.String()] = struct{}{}
+	}
+	return in, nameOpt
+}
+
+func validateIssuerRoles(sf StringSliceField, name opt.Val[types.ValidName], schema opt.Val[StaticSchema], add addDiagFn) []authz.RoleName {
+	if len(sf.Elems) == 0 {
+		add(sf.Span, EntryTokenIssuer, name, reasons.InvalidValue, dberr.Const("roles must contain at least one role name"))
+	}
+	ss, hasSchema := schema.Get()
+	seenRoles := map[string]struct{}{}
+	roles := make([]authz.RoleName, 0, len(sf.Elems))
+	for _, re := range sf.Elems {
+		role, err := authz.ParseRoleName(re.Value.Raw())
+		if err != nil {
+			add(re.Span, EntryTokenIssuer, name, reasons.InvalidValue, invalidIdentMsg(dberr.Const("role name in roles")))
+			continue
+		}
+		if _, dup := seenRoles[role.String()]; dup {
+			add(re.Span, EntryTokenIssuer, name, reasons.InvalidValue, dberr.Const("roles must not contain duplicate role names"))
+			continue
+		}
+		seenRoles[role.String()] = struct{}{}
+		if hasSchema && !role.IsBuiltin() && ss.HasRole != nil && !ss.HasRole(role) {
+			add(re.Span, EntryTokenIssuer, name, reasons.ObjectNotFound, dberr.Sprintf("role %s does not exist in schema", dberr.IdentOf(role)))
+		}
+		roles = append(roles, role)
+	}
+	slices.SortFunc(roles, func(a, b authz.RoleName) int {
+		return cmp.Compare(a.String(), b.String())
+	})
+	return roles
+}
+
+func checkTenantSymmetry(span Span, hasType, hasClaim bool, name opt.Val[types.ValidName], add addDiagFn) bool {
+	if hasType != hasClaim {
+		add(span, EntryTokenIssuer, name, reasons.InvalidRequest, dberr.Const("tenant_type and tenant_claim must both be set or both be omitted"))
+		return false
+	}
+	return true
+}
+
+func validateTenantTypeField(ttf StringField, name opt.Val[types.ValidName], schema opt.Val[StaticSchema], add addDiagFn) (TenantTypeName, bool) {
+	tt, err := ParseTenantTypeName(ttf.Value.Raw())
+	if err != nil {
+		r, msg := tenantTypeErrDiag(err)
+		add(ttf.Span, EntryTokenIssuer, name, r, msg)
+		return TenantTypeName{}, false
+	}
+	if ss, ok := schema.Get(); ok && ss.HasTenantType != nil && !ss.HasTenantType(tt) {
+		full := dberr.Qualified(dberr.IdentOf(tt.Schema), dberr.IdentOf(tt.Type))
+		add(ttf.Span, EntryTokenIssuer, name, reasons.ObjectNotFound, dberr.Sprintf("tenant_type %s does not exist in schema", full))
+	}
+	return tt, true
+}
+
+func checkStaticDigest(f ValueOrEnvField, name opt.Val[types.ValidName], seen map[ValueOrEnv]struct{}, add addDiagFn) {
 	if !f.Value.Valid() {
 		add(f.Span, EntryToken, name, reasons.InvalidValue, dberr.Const("sha256 is missing"))
 		return
 	}
 	f.Value.Match(ValueOrEnvCases[struct{}]{
 		Literal: func(s SecretText) struct{} {
-			digest, err := ddlsettings.ParseTokenDigest(s.Raw())
-			if err != nil {
-				add(f.Span, EntryToken, name, reasons.InvalidValue, digestErrMsg(s.Raw()))
+			if _, ok := validateTokenDigestText(s.Raw(), f.Span, name, add); !ok {
 				return struct{}{}
 			}
-			sum := digest.Sum()
-			k := staticKey{isEnv: false, val: string(sum[:])}
-			if _, dup := seen[k]; dup {
+			if _, dup := seen[f.Value]; dup {
 				add(f.Span, EntryToken, name, reasons.InvalidRequest, dberr.Const("duplicate sha256 digest in auth manifest"))
 				return struct{}{}
 			}
-			seen[k] = struct{}{}
+			seen[f.Value] = struct{}{}
 			return struct{}{}
 		},
 		EnvRef: func(ev EnvVarName) struct{} {
@@ -283,27 +306,24 @@ func checkStaticDigest(f ValueOrEnvField, name opt.Val[types.ValidName], seen ma
 				add(f.Span, EntryToken, name, reasons.InvalidValue, dberr.Const("sha256 env variable name must match ^[A-Z_][A-Z0-9_]*$"))
 				return struct{}{}
 			}
-			k := staticKey{isEnv: true, val: ev.String()}
-			if _, dup := seen[k]; dup {
+			if _, dup := seen[f.Value]; dup {
 				add(f.Span, EntryToken, name, reasons.InvalidRequest, dberr.Const("duplicate sha256 env reference in auth manifest"))
 				return struct{}{}
 			}
-			seen[k] = struct{}{}
+			seen[f.Value] = struct{}{}
 			return struct{}{}
 		},
 	})
 }
 
-func checkStaticValueOrEnv(f ValueOrEnvField, kind EntryKind, name opt.Val[types.ValidName], field dberr.Msg, check func(string) (reasons.Error, dberr.Msg, bool), add addDiagFn) {
+func checkStaticValueOrEnv(f ValueOrEnvField, kind EntryKind, name opt.Val[types.ValidName], field dberr.Msg, check func(string), add addDiagFn) {
 	if !f.Value.Valid() {
 		add(f.Span, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s is missing", field))
 		return
 	}
 	f.Value.Match(ValueOrEnvCases[struct{}]{
 		Literal: func(s SecretText) struct{} {
-			if r, msg, ok := check(s.Raw()); !ok {
-				add(f.Span, kind, name, r, msg)
-			}
+			check(s.Raw())
 			return struct{}{}
 		},
 		EnvRef: func(ev EnvVarName) struct{} {
@@ -317,6 +337,15 @@ func checkStaticValueOrEnv(f ValueOrEnvField, kind EntryKind, name opt.Val[types
 
 func invalidIdentMsg(what dberr.Msg) dberr.Msg {
 	return dberr.Sprintf("%s is invalid; use 1 to %d bytes of lowercase letters, digits, or _, starting with a lowercase letter or _", what, types.NameMaxBytes)
+}
+
+func validateTokenDigestText(raw string, span Span, name opt.Val[types.ValidName], add addDiagFn) (authz.TokenDigest, bool) {
+	d, err := ddlsettings.ParseTokenDigest(raw)
+	if err != nil {
+		add(span, EntryToken, name, reasons.InvalidValue, digestErrMsg(raw))
+		return authz.TokenDigest{}, false
+	}
+	return d, true
 }
 
 func digestErrMsg(raw string) dberr.Msg {
@@ -334,47 +363,93 @@ func digestErrMsg(raw string) dberr.Msg {
 	return dberr.Const("sha256 must be 64 lowercase hexadecimal characters")
 }
 
-func checkTimestampText(raw string) (dberr.Msg, bool) {
+func validateTimestampText(raw string, span Span, name opt.Val[types.ValidName], add addDiagFn) (timeval.Timestamp, bool) {
 	if raw == "" {
-		return dberr.Const("expires_at must not be empty"), false
+		add(span, EntryToken, name, reasons.InvalidValue, dberr.Const("expires_at must not be empty"))
+		return timeval.Timestamp{}, false
 	}
-	if _, err := timeval.ParseTimestamp(raw); err != nil {
-		return dberr.Const("expires_at must be a valid TIMESTAMP literal with an explicit offset"), false
+	ts, err := timeval.ParseTimestamp(raw)
+	if err != nil {
+		add(span, EntryToken, name, reasons.InvalidValue, dberr.Const("expires_at must be a valid TIMESTAMP literal with an explicit offset"))
+		return timeval.Timestamp{}, false
 	}
-	return dberr.Msg{}, true
+	return ts, true
 }
 
-func checkNonEmptyField(field dberr.Msg) func(string) (reasons.Error, dberr.Msg, bool) {
-	return func(raw string) (reasons.Error, dberr.Msg, bool) {
-		if raw == "" {
-			return reasons.InvalidValue, dberr.Sprintf("%s must not be empty", field), false
-		}
-		if !utf8.ValidString(raw) {
-			return reasons.InvalidValue, dberr.Sprintf("%s must be valid UTF-8", field), false
-		}
-		return reasons.Error{}, dberr.Msg{}, true
-	}
-}
-
-func checkJWKSURLText(raw string) (reasons.Error, dberr.Msg, bool) {
-	if _, err := authz.ParseJWKSURL(raw); err != nil {
-		return reasons.InvalidValue, dberr.Const("jwks_url must be a valid https URL (or http only on localhost, 127.0.0.0/8, or ::1) with a hostname and without userinfo or fragment"), false
-	}
-	return reasons.Error{}, dberr.Msg{}, true
-}
-
-func checkSubjectText(raw string) (reasons.Error, dberr.Msg, bool) {
+func validateNonEmptyText(raw string, span Span, name opt.Val[types.ValidName], field dberr.Msg, add addDiagFn) bool {
 	if raw == "" {
-		return reasons.InvalidValue, dberr.Const("subject must not be empty"), false
+		add(span, EntryTokenIssuer, name, reasons.InvalidValue, dberr.Sprintf("%s must not be empty", field))
+		return false
 	}
 	if !utf8.ValidString(raw) {
-		return reasons.InvalidValue, dberr.Const("subject must be valid UTF-8"), false
+		add(span, EntryTokenIssuer, name, reasons.InvalidValue, dberr.Sprintf("%s must be valid UTF-8", field))
+		return false
+	}
+	return true
+}
+
+func validateIssuerClaimText(raw string, span Span, name opt.Val[types.ValidName], add addDiagFn) (authz.IssuerClaim, bool) {
+	if !validateNonEmptyText(raw, span, name, dberr.Const("issuer"), add) {
+		return authz.IssuerClaim{}, false
+	}
+	c, err := authz.ParseIssuerClaim(raw)
+	if err != nil {
+		add(span, EntryTokenIssuer, name, reasons.InvalidValue, dberr.Const("issuer must be valid UTF-8"))
+		return authz.IssuerClaim{}, false
+	}
+	return c, true
+}
+
+func validateAudienceText(raw string, span Span, name opt.Val[types.ValidName], add addDiagFn) (authz.Audience, bool) {
+	if !validateNonEmptyText(raw, span, name, dberr.Const("audience"), add) {
+		return authz.Audience{}, false
+	}
+	a, err := authz.ParseAudience(raw)
+	if err != nil {
+		add(span, EntryTokenIssuer, name, reasons.InvalidValue, dberr.Const("audience must be valid UTF-8"))
+		return authz.Audience{}, false
+	}
+	return a, true
+}
+
+func validateClaimKeyText(raw string, span Span, name opt.Val[types.ValidName], field dberr.Msg, add addDiagFn) (authz.ClaimKey, bool) {
+	if !validateNonEmptyText(raw, span, name, field, add) {
+		return authz.ClaimKey{}, false
+	}
+	k, err := authz.ParseClaimKey(raw)
+	if err != nil {
+		add(span, EntryTokenIssuer, name, reasons.InvalidValue, dberr.Sprintf("%s must be valid UTF-8", field))
+		return authz.ClaimKey{}, false
+	}
+	return k, true
+}
+
+func validateJWKSURLText(raw string, span Span, name opt.Val[types.ValidName], add addDiagFn) (authz.JWKSURL, bool) {
+	u, err := authz.ParseJWKSURL(raw)
+	if err != nil {
+		add(span, EntryTokenIssuer, name, reasons.InvalidValue, dberr.Const("jwks_url must be a valid https URL (or http only on localhost, 127.0.0.0/8, or ::1) with a hostname and without userinfo or fragment"))
+		return authz.JWKSURL{}, false
+	}
+	return u, true
+}
+
+func validateSubjectText(raw string, span Span, name opt.Val[types.ValidName], add addDiagFn) (authz.Subject, bool) {
+	if raw == "" {
+		add(span, EntryTokenIssuer, name, reasons.InvalidValue, dberr.Const("subject must not be empty"))
+		return authz.Subject{}, false
+	}
+	if !utf8.ValidString(raw) {
+		add(span, EntryTokenIssuer, name, reasons.InvalidValue, dberr.Const("subject must be valid UTF-8"))
+		return authz.Subject{}, false
 	}
 	if len(raw) > authz.SubjectMaxBytes {
-		return reasons.InvalidValue, dberr.Sprintf("subject has %d bytes, more than the limit of %d bytes", len(raw), authz.SubjectMaxBytes), false
+		add(span, EntryTokenIssuer, name, reasons.InvalidValue, dberr.Sprintf("subject has %d bytes, more than the limit of %d bytes", len(raw), authz.SubjectMaxBytes))
+		return authz.Subject{}, false
 	}
-	if _, err := authz.ParseSubject(raw); err != nil {
-		return reasons.InvalidValue, dberr.Const("subject is invalid"), false
+	s, err := authz.ParseSubject(raw)
+	if err != nil {
+		add(span, EntryTokenIssuer, name, reasons.InvalidValue, dberr.Const("subject is invalid"))
+		return authz.Subject{}, false
 	}
-	return reasons.Error{}, dberr.Msg{}, true
+	return s, true
 }

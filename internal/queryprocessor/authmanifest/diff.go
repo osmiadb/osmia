@@ -173,7 +173,7 @@ func (s *DiffSummary) sort() {
 type SyncPlan struct {
 	Tokens       DiffSummary
 	TokenIssuers DiffSummary
-	Statements   []string
+	Statements   []SecretText
 }
 
 type tokenUpdate struct {
@@ -304,10 +304,10 @@ func PlanSync(target ResolvedManifest, liveTokens []LiveToken, liveIssuers []Liv
 
 	// Phase 1: all DROPs (including FOR-changed issuers).
 	for _, name := range dropTokens {
-		plan.Statements = append(plan.Statements, "DROP TOKEN "+quoteSQLIdent(name))
+		plan.Statements = append(plan.Statements, NewSecretText("DROP TOKEN "+quoteSQLIdent(name)))
 	}
 	for _, name := range dropIssuers {
-		plan.Statements = append(plan.Statements, "DROP TOKEN ISSUER "+quoteSQLIdent(name))
+		plan.Statements = append(plan.Statements, NewSecretText("DROP TOKEN ISSUER "+quoteSQLIdent(name)))
 	}
 
 	// Phase 2: ALTERs ordered topologically with cycle-anchor parking.
@@ -353,9 +353,9 @@ func issuersEqual(live LiveTokenIssuer, dst ResolvedTokenIssuer) bool {
 		live.Tenant == dst.Tenant
 }
 
-func emitTokenAlters(updates []tokenUpdate, forbidden map[authz.TokenDigest]struct{}) []string {
+func emitTokenAlters(updates []tokenUpdate, forbidden map[authz.TokenDigest]struct{}) []SecretText {
 	var (
-		stmts     []string
+		stmts     []SecretText
 		remaining []tokenUpdate
 	)
 	for _, u := range updates {
@@ -382,18 +382,18 @@ func emitTokenAlters(updates []tokenUpdate, forbidden map[authz.TokenDigest]stru
 		remaining,
 		func(u tokenUpdate) string { return u.name },
 		func(u, v tokenUpdate) bool { return u.dst.Digest == v.live.Digest },
-		func(u tokenUpdate) string { return formatAlterToken(u.name, u.live, u.dst, false) },
-		func(u tokenUpdate) string {
+		func(u tokenUpdate) SecretText { return formatAlterToken(u.name, u.live, u.dst, false) },
+		func(u tokenUpdate) SecretText {
 			p := nextPark()
-			return "ALTER TOKEN " + quoteSQLIdent(u.name) + " SET (sha256 = " + quoteSQLString(digestHex(p)) + ")"
+			return NewSecretText("ALTER TOKEN " + quoteSQLIdent(u.name) + " SET (sha256 = " + quoteSQLString(digestHex(p)) + ")")
 		},
-		func(u tokenUpdate) string { return formatAlterToken(u.name, u.live, u.dst, true) },
+		func(u tokenUpdate) SecretText { return formatAlterToken(u.name, u.live, u.dst, true) },
 	)
 }
 
-func emitIssuerAlters(updates []issuerUpdate, forbidden map[string]struct{}) []string {
+func emitIssuerAlters(updates []issuerUpdate, forbidden map[string]struct{}) []SecretText {
 	var (
-		stmts     []string
+		stmts     []SecretText
 		remaining []issuerUpdate
 	)
 	for _, u := range updates {
@@ -419,12 +419,12 @@ func emitIssuerAlters(updates []issuerUpdate, forbidden map[string]struct{}) []s
 		remaining,
 		func(u issuerUpdate) string { return u.name },
 		func(u, v issuerUpdate) bool { return issuerBlocks(u, v) },
-		func(u issuerUpdate) string { return formatAlterTokenIssuer(u.name, u.live, u.dst, false) },
-		func(u issuerUpdate) string {
+		func(u issuerUpdate) SecretText { return formatAlterTokenIssuer(u.name, u.live, u.dst, false) },
+		func(u issuerUpdate) SecretText {
 			p := nextPark()
-			return "ALTER TOKEN ISSUER " + quoteSQLIdent(u.name) + " SET (audience = " + quoteSQLString(p) + ")"
+			return NewSecretText("ALTER TOKEN ISSUER " + quoteSQLIdent(u.name) + " SET (audience = " + quoteSQLString(p) + ")")
 		},
-		func(u issuerUpdate) string { return formatAlterTokenIssuer(u.name, u.live, u.dst, true) },
+		func(u issuerUpdate) SecretText { return formatAlterTokenIssuer(u.name, u.live, u.dst, true) },
 	)
 }
 
@@ -446,14 +446,14 @@ func issuerBlocks(u, v issuerUpdate) bool {
 // cycle, parks it at a fresh unused value, continues releasing dependents, and
 // finally unparks all parked entries in sorted order.
 func scheduleUpdates[T any](
-	stmts []string,
+	stmts []SecretText,
 	remaining []T,
 	nameOf func(T) string,
 	blocks func(u, v T) bool,
-	emitMove func(T) string,
-	emitPark func(T) string,
-	emitUnpark func(T) string,
-) []string {
+	emitMove func(T) SecretText,
+	emitPark func(T) SecretText,
+	emitUnpark func(T) SecretText,
+) []SecretText {
 	var parked []T
 	for len(remaining) > 0 {
 		moved := -1
@@ -518,7 +518,7 @@ func findCycleAnchor[T any](remaining []T, nameOf func(T) string, blocks func(u,
 	}
 }
 
-func formatCreateToken(t ResolvedToken) string {
+func formatCreateToken(t ResolvedToken) SecretText {
 	settings := []string{
 		"role = " + quoteSQLString(t.Role.String()),
 		"sha256 = " + quoteSQLString(digestHex(t.Digest)),
@@ -526,10 +526,10 @@ func formatCreateToken(t ResolvedToken) string {
 	if exp, ok := t.ExpiresAt.Get(); ok {
 		settings = append(settings, "expires_at = "+quoteSQLString(exp.Format()))
 	}
-	return "CREATE TOKEN " + quoteSQLIdent(t.Name.String()) + " WITH (" + strings.Join(settings, ", ") + ")"
+	return NewSecretText("CREATE TOKEN " + quoteSQLIdent(t.Name.String()) + " WITH (" + strings.Join(settings, ", ") + ")")
 }
 
-func formatAlterToken(name string, live LiveToken, dst ResolvedToken, forceDigest bool) string {
+func formatAlterToken(name string, live LiveToken, dst ResolvedToken, forceDigest bool) SecretText {
 	var settings []string
 	if live.Role != dst.Role {
 		settings = append(settings, "role = "+quoteSQLString(dst.Role.String()))
@@ -544,10 +544,10 @@ func formatAlterToken(name string, live LiveToken, dst ResolvedToken, forceDiges
 			settings = append(settings, "expires_at = NULL")
 		}
 	}
-	return "ALTER TOKEN " + quoteSQLIdent(name) + " SET (" + strings.Join(settings, ", ") + ")"
+	return NewSecretText("ALTER TOKEN " + quoteSQLIdent(name) + " SET (" + strings.Join(settings, ", ") + ")")
 }
 
-func formatCreateTokenIssuer(ti ResolvedTokenIssuer) string {
+func formatCreateTokenIssuer(ti ResolvedTokenIssuer) SecretText {
 	settings := []string{
 		"jwks_url = " + quoteSQLString(ti.JWKSURL.String()),
 		"audience = " + quoteSQLString(ti.Audience.String()),
@@ -563,12 +563,12 @@ func formatCreateTokenIssuer(ti ResolvedTokenIssuer) string {
 		settings = append(settings, "tenant_type = "+quoteSQLString(ten.Type.QualifiedName()))
 		settings = append(settings, "tenant_claim = "+quoteSQLString(ten.Claim.String()))
 	}
-	return "CREATE TOKEN ISSUER " + quoteSQLIdent(ti.Name.String()) +
+	return NewSecretText("CREATE TOKEN ISSUER " + quoteSQLIdent(ti.Name.String()) +
 		" FOR " + quoteSQLString(ti.Issuer.String()) +
-		" WITH (" + strings.Join(settings, ", ") + ")"
+		" WITH (" + strings.Join(settings, ", ") + ")")
 }
 
-func formatAlterTokenIssuer(name string, live LiveTokenIssuer, dst ResolvedTokenIssuer, forceAudience bool) string {
+func formatAlterTokenIssuer(name string, live LiveTokenIssuer, dst ResolvedTokenIssuer, forceAudience bool) SecretText {
 	var settings []string
 	if live.JWKSURL != dst.JWKSURL {
 		settings = append(settings, "jwks_url = "+quoteSQLString(dst.JWKSURL.String()))
@@ -607,7 +607,7 @@ func formatAlterTokenIssuer(name string, live LiveTokenIssuer, dst ResolvedToken
 			}
 		}
 	}
-	return "ALTER TOKEN ISSUER " + quoteSQLIdent(name) + " SET (" + strings.Join(settings, ", ") + ")"
+	return NewSecretText("ALTER TOKEN ISSUER " + quoteSQLIdent(name) + " SET (" + strings.Join(settings, ", ") + ")")
 }
 
 func formatRoleArray(roles []authz.RoleName) string {

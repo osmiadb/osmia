@@ -75,9 +75,6 @@ func (s SecretText) Raw() string {
 	return s.h.Value()
 }
 
-// Len returns the byte length of the underlying text.
-func (s SecretText) Len() int { return len(s.Raw()) }
-
 // IsZero reports whether s is the zero SecretText.
 func (s SecretText) IsZero() bool { return s.h == (unique.Handle[string]{}) }
 
@@ -179,7 +176,6 @@ func (v ValueOrEnv) Match[R any](cases ValueOrEnvCases[R]) R {
 }
 
 // Span is a 1-based source line and column inside an auth.toml file.
-// Zero values indicate an unknown position.
 type Span struct {
 	Line   int
 	Column int
@@ -476,9 +472,32 @@ func (mp *manifestParser) addEntryDiag(span Span, kind EntryKind, name opt.Val[t
 	})
 }
 
+func (mp *manifestParser) nodeSpan(val *unstable.Node, fallback Span) Span {
+	if val.Raw.Length == 0 {
+		return fallback
+	}
+	return mp.spanOf(val.Raw)
+}
+
+func (mp *manifestParser) sectionDiagTarget() (EntryKind, opt.Val[types.ValidName]) {
+	switch mp.section {
+	case sectionToken:
+		return EntryToken, mp.curToken.validName
+	case sectionIssuer:
+		return EntryTokenIssuer, mp.curIssuer.validName
+	case sectionTop, sectionInvalid:
+		return EntryFile, opt.None[types.ValidName]()
+	}
+	return EntryFile, opt.None[types.ValidName]()
+}
+
 func (mp *manifestParser) startArrayTable(expr *unstable.Node) {
 	span := mp.spanOf(expr.Raw)
-	key, single := singleKey(expr)
+	key, single, ok := mp.singleKey(expr, EntryFile, opt.None[types.ValidName](), dberr.Const("array-of-tables header key"))
+	if !ok {
+		mp.section = sectionInvalid
+		return
+	}
 	if !single {
 		mp.section = sectionInvalid
 		mp.addFileDiag(span, reasons.InvalidValue, dberr.Const("dotted array-of-tables headers are not allowed; use [[token]] or [[token_issuer]]"))
@@ -553,7 +572,11 @@ func (mp *manifestParser) finishSection() {
 
 func (mp *manifestParser) handleKeyValue(expr *unstable.Node) {
 	span := mp.spanOf(expr.Raw)
-	key, single := singleKey(expr)
+	kind, name := mp.sectionDiagTarget()
+	key, single, ok := mp.singleKey(expr, kind, name, dberr.Const("key name"))
+	if !ok {
+		return
+	}
 	val := expr.Value()
 	if val == nil {
 		mp.addFileDiag(span, reasons.InvalidValue, dberr.Const("key is missing a value"))
@@ -625,7 +648,7 @@ func (mp *manifestParser) handleTokenKey(span Span, key string, single bool, val
 			return
 		}
 		b.seen |= tokKeyName
-		sf, ok := mp.parseStringField(val, EntryToken, b.validName, dberr.Const("name"))
+		sf, ok := mp.parseStringField(val, span, EntryToken, b.validName, dberr.Const("name"))
 		if !ok {
 			return
 		}
@@ -639,7 +662,7 @@ func (mp *manifestParser) handleTokenKey(span Span, key string, single bool, val
 			return
 		}
 		b.seen |= tokKeyRole
-		if sf, ok := mp.parseStringField(val, EntryToken, b.validName, dberr.Const("role")); ok {
+		if sf, ok := mp.parseStringField(val, span, EntryToken, b.validName, dberr.Const("role")); ok {
 			b.entry.Role = sf
 		}
 	case "sha256":
@@ -648,7 +671,7 @@ func (mp *manifestParser) handleTokenKey(span Span, key string, single bool, val
 			return
 		}
 		b.seen |= tokKeySHA256
-		if vf, ok := mp.parseValueOrEnvField(val, EntryToken, b.validName, dberr.Const("sha256")); ok {
+		if vf, ok := mp.parseValueOrEnvField(val, span, EntryToken, b.validName, dberr.Const("sha256")); ok {
 			b.entry.SHA256 = vf
 		}
 	case "expires_at":
@@ -657,7 +680,7 @@ func (mp *manifestParser) handleTokenKey(span Span, key string, single bool, val
 			return
 		}
 		b.seen |= tokKeyExpiresAt
-		if vf, ok := mp.parseValueOrEnvField(val, EntryToken, b.validName, dberr.Const("expires_at")); ok {
+		if vf, ok := mp.parseValueOrEnvField(val, span, EntryToken, b.validName, dberr.Const("expires_at")); ok {
 			b.entry.ExpiresAt = opt.Some(vf)
 		}
 	default:
@@ -678,7 +701,7 @@ func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, va
 			return
 		}
 		b.seen |= issKeyName
-		sf, ok := mp.parseStringField(val, EntryTokenIssuer, b.validName, dberr.Const("name"))
+		sf, ok := mp.parseStringField(val, span, EntryTokenIssuer, b.validName, dberr.Const("name"))
 		if !ok {
 			return
 		}
@@ -692,7 +715,7 @@ func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, va
 			return
 		}
 		b.seen |= issKeyIssuer
-		if vf, ok := mp.parseValueOrEnvField(val, EntryTokenIssuer, b.validName, dberr.Const("issuer")); ok {
+		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, dberr.Const("issuer")); ok {
 			b.entry.Issuer = vf
 		}
 	case "jwks_url":
@@ -701,7 +724,7 @@ func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, va
 			return
 		}
 		b.seen |= issKeyJWKSURL
-		if vf, ok := mp.parseValueOrEnvField(val, EntryTokenIssuer, b.validName, dberr.Const("jwks_url")); ok {
+		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, dberr.Const("jwks_url")); ok {
 			b.entry.JWKSURL = vf
 		}
 	case "audience":
@@ -710,7 +733,7 @@ func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, va
 			return
 		}
 		b.seen |= issKeyAudience
-		if vf, ok := mp.parseValueOrEnvField(val, EntryTokenIssuer, b.validName, dberr.Const("audience")); ok {
+		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, dberr.Const("audience")); ok {
 			b.entry.Audience = vf
 		}
 	case "subject":
@@ -719,7 +742,7 @@ func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, va
 			return
 		}
 		b.seen |= issKeySubject
-		if vf, ok := mp.parseValueOrEnvField(val, EntryTokenIssuer, b.validName, dberr.Const("subject")); ok {
+		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, dberr.Const("subject")); ok {
 			b.entry.Subject = opt.Some(vf)
 		}
 	case "roles":
@@ -728,7 +751,7 @@ func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, va
 			return
 		}
 		b.seen |= issKeyRoles
-		if sf, ok := mp.parseStringSliceField(val, EntryTokenIssuer, b.validName, dberr.Const("roles")); ok {
+		if sf, ok := mp.parseStringSliceField(val, span, EntryTokenIssuer, b.validName, dberr.Const("roles")); ok {
 			b.entry.Roles = sf
 		}
 	case "role_claim":
@@ -737,7 +760,7 @@ func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, va
 			return
 		}
 		b.seen |= issKeyRoleClaim
-		if vf, ok := mp.parseValueOrEnvField(val, EntryTokenIssuer, b.validName, dberr.Const("role_claim")); ok {
+		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, dberr.Const("role_claim")); ok {
 			b.entry.RoleClaim = opt.Some(vf)
 		}
 	case "tenant_type":
@@ -746,7 +769,7 @@ func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, va
 			return
 		}
 		b.seen |= issKeyTenantType
-		if sf, ok := mp.parseStringField(val, EntryTokenIssuer, b.validName, dberr.Const("tenant_type")); ok {
+		if sf, ok := mp.parseStringField(val, span, EntryTokenIssuer, b.validName, dberr.Const("tenant_type")); ok {
 			b.entry.TenantType = opt.Some(sf)
 		}
 	case "tenant_claim":
@@ -755,7 +778,7 @@ func (mp *manifestParser) handleIssuerKey(span Span, key string, single bool, va
 			return
 		}
 		b.seen |= issKeyTenantClaim
-		if vf, ok := mp.parseValueOrEnvField(val, EntryTokenIssuer, b.validName, dberr.Const("tenant_claim")); ok {
+		if vf, ok := mp.parseValueOrEnvField(val, span, EntryTokenIssuer, b.validName, dberr.Const("tenant_claim")); ok {
 			b.entry.TenantClaim = opt.Some(vf)
 		}
 	default:
@@ -775,20 +798,20 @@ func (mp *manifestParser) parseStrictInt(val *unstable.Node) (int64, bool) {
 	return v, true
 }
 
-func (mp *manifestParser) parseStringField(val *unstable.Node, kind EntryKind, name opt.Val[types.ValidName], key dberr.Msg) (StringField, bool) {
-	span := mp.spanOf(val.Raw)
+func (mp *manifestParser) parseStringField(val *unstable.Node, fallback Span, kind EntryKind, name opt.Val[types.ValidName], key dberr.Msg) (StringField, bool) {
+	span := mp.nodeSpan(val, fallback)
 	if val.Kind != unstable.String {
 		mp.addEntryDiag(span, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s must be a literal TOML string", key))
 		return StringField{}, false
 	}
-	if !mp.checkTOMLv1BasicString(val.Raw, kind, name, key) {
+	if !mp.checkTOMLv1BasicString(val.Raw, kind, name, dberr.Sprintf("key %s", key)) {
 		return StringField{}, false
 	}
 	return StringField{Value: NewSecretText(string(val.Data)), Span: span}, true
 }
 
-func (mp *manifestParser) parseStringSliceField(val *unstable.Node, kind EntryKind, name opt.Val[types.ValidName], key dberr.Msg) (StringSliceField, bool) {
-	span := mp.spanOf(val.Raw)
+func (mp *manifestParser) parseStringSliceField(val *unstable.Node, fallback Span, kind EntryKind, name opt.Val[types.ValidName], key dberr.Msg) (StringSliceField, bool) {
+	span := mp.nodeSpan(val, fallback)
 	if val.Kind != unstable.Array {
 		mp.addEntryDiag(span, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s must be an array of TOML strings", key))
 		return StringSliceField{}, false
@@ -801,7 +824,7 @@ func (mp *manifestParser) parseStringSliceField(val *unstable.Node, kind EntryKi
 		if child.Kind == unstable.Comment {
 			continue
 		}
-		sf, ok := mp.parseStringField(child, kind, name, key)
+		sf, ok := mp.parseStringField(child, span, kind, name, key)
 		if !ok {
 			okAll = false
 			continue
@@ -811,11 +834,11 @@ func (mp *manifestParser) parseStringSliceField(val *unstable.Node, kind EntryKi
 	return StringSliceField{Elems: elems, Span: span}, okAll
 }
 
-func (mp *manifestParser) parseValueOrEnvField(val *unstable.Node, kind EntryKind, name opt.Val[types.ValidName], key dberr.Msg) (ValueOrEnvField, bool) {
-	span := mp.spanOf(val.Raw)
+func (mp *manifestParser) parseValueOrEnvField(val *unstable.Node, fallback Span, kind EntryKind, name opt.Val[types.ValidName], key dberr.Msg) (ValueOrEnvField, bool) {
+	span := mp.nodeSpan(val, fallback)
 	switch val.Kind {
 	case unstable.String:
-		if !mp.checkTOMLv1BasicString(val.Raw, kind, name, key) {
+		if !mp.checkTOMLv1BasicString(val.Raw, kind, name, dberr.Sprintf("key %s", key)) {
 			return ValueOrEnvField{}, false
 		}
 		return ValueOrEnvField{Value: Literal(NewSecretText(string(val.Data))), Span: span}, true
@@ -836,7 +859,10 @@ func (mp *manifestParser) parseValueOrEnvField(val *unstable.Node, kind EntryKin
 				mp.addEntryDiag(span, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table must be { env = \"<VAR>\" }", key))
 				return ValueOrEnvField{}, false
 			}
-			childKey, single := singleKey(child)
+			childKey, single, ok := mp.singleKey(child, kind, name, dberr.Sprintf("key %s inline table key", key))
+			if !ok {
+				return ValueOrEnvField{}, false
+			}
 			if !single || childKey != "env" {
 				mp.addEntryDiag(mp.spanOf(child.Raw), kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table must contain only the key env", key))
 				return ValueOrEnvField{}, false
@@ -847,16 +873,17 @@ func (mp *manifestParser) parseValueOrEnvField(val *unstable.Node, kind EntryKin
 			mp.addEntryDiag(span, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s inline table must be { env = \"<VAR>\" }", key))
 			return ValueOrEnvField{}, false
 		}
+		envSpan := mp.nodeSpan(envNode, span)
 		if envNode.Kind != unstable.String {
-			mp.addEntryDiag(mp.spanOf(envNode.Raw), kind, name, reasons.InvalidValue, dberr.Sprintf("key %s env reference must be a TOML string", key))
+			mp.addEntryDiag(envSpan, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s env reference must be a TOML string", key))
 			return ValueOrEnvField{}, false
 		}
-		if !mp.checkTOMLv1BasicString(envNode.Raw, kind, name, key) {
+		if !mp.checkTOMLv1BasicString(envNode.Raw, kind, name, dberr.Sprintf("key %s", key)) {
 			return ValueOrEnvField{}, false
 		}
 		ev, err := ParseEnvVarName(string(envNode.Data))
 		if err != nil {
-			mp.addEntryDiag(mp.spanOf(envNode.Raw), kind, name, reasons.InvalidValue, dberr.Sprintf("key %s env variable name must match ^[A-Z_][A-Z0-9_]*$", key))
+			mp.addEntryDiag(envSpan, kind, name, reasons.InvalidValue, dberr.Sprintf("key %s env variable name must match ^[A-Z_][A-Z0-9_]*$", key))
 			return ValueOrEnvField{}, false
 		}
 		return ValueOrEnvField{Value: EnvRef(ev), Span: span}, true
@@ -871,8 +898,8 @@ func (mp *manifestParser) parseValueOrEnvField(val *unstable.Node, kind EntryKin
 }
 
 // checkTOMLv1BasicString rejects TOML v1.1.0-only escape sequences (\e and \x)
-// inside double-quoted basic strings.
-func (mp *manifestParser) checkTOMLv1BasicString(r unstable.Range, kind EntryKind, name opt.Val[types.ValidName], key dberr.Msg) bool {
+// inside double-quoted basic strings and quoted keys.
+func (mp *manifestParser) checkTOMLv1BasicString(r unstable.Range, kind EntryKind, name opt.Val[types.ValidName], what dberr.Msg) bool {
 	raw := mp.p.Raw(r)
 	if len(raw) < 2 || raw[0] != '"' {
 		return true
@@ -889,7 +916,7 @@ func (mp *manifestParser) checkTOMLv1BasicString(r unstable.Range, kind EntryKin
 		}
 		next := raw[i+1]
 		if next == 'e' || next == 'x' {
-			mp.addEntryDiag(mp.lines.at(int(r.Offset)+i), kind, name, reasons.InvalidValue, dberr.Sprintf("key %s uses an escape sequence not permitted in TOML v1.0.0", key))
+			mp.addEntryDiag(mp.lines.at(int(r.Offset)+i), kind, name, reasons.InvalidValue, dberr.Sprintf("%s uses an escape sequence not permitted in TOML v1.0.0", what))
 			return false
 		}
 		i++
@@ -955,14 +982,18 @@ func skipBasicString(data []byte, start int) (int, bool) {
 		i := start + 3
 		for i+2 < len(data) {
 			if data[i] == '\\' {
+				if i+1 >= len(data) {
+					return 0, false
+				}
 				i += 2
 				continue
 			}
-			if data[i] == '\n' || data[i] == '\r' {
-				return 0, false
-			}
 			if data[i] == '"' && data[i+1] == '"' && data[i+2] == '"' {
-				return i + 3, true
+				i += 3
+				for extra := 0; extra < 2 && i < len(data) && data[i] == '"'; extra++ {
+					i++
+				}
+				return i, true
 			}
 			i++
 		}
@@ -971,6 +1002,9 @@ func skipBasicString(data []byte, start int) (int, bool) {
 	i := start + 1
 	for i < len(data) {
 		if data[i] == '\\' {
+			if i+1 >= len(data) {
+				return 0, false
+			}
 			i += 2
 			continue
 		}
@@ -989,11 +1023,12 @@ func skipLiteralString(data []byte, start int) (int, bool) {
 	if start+2 < len(data) && data[start+1] == '\'' && data[start+2] == '\'' {
 		i := start + 3
 		for i+2 < len(data) {
-			if data[i] == '\n' || data[i] == '\r' {
-				return 0, false
-			}
 			if data[i] == '\'' && data[i+1] == '\'' && data[i+2] == '\'' {
-				return i + 3, true
+				i += 3
+				for extra := 0; extra < 2 && i < len(data) && data[i] == '\''; extra++ {
+					i++
+				}
+				return i, true
 			}
 			i++
 		}
@@ -1012,14 +1047,21 @@ func skipLiteralString(data []byte, start int) (int, bool) {
 	return 0, false
 }
 
-func singleKey(n *unstable.Node) (string, bool) {
+func (mp *manifestParser) singleKey(n *unstable.Node, kind EntryKind, name opt.Val[types.ValidName], what dberr.Msg) (key string, single, ok bool) {
 	it := n.Key()
-	if !it.Next() {
-		return "", false
+	count := 0
+	for it.Next() {
+		kn := it.Node()
+		if !mp.checkTOMLv1BasicString(kn.Raw, kind, name, what) {
+			return "", false, false
+		}
+		if count == 0 {
+			key = string(kn.Data)
+		}
+		count++
 	}
-	first := it.Node().Data
-	if it.Next() {
-		return "", false
+	if count != 1 {
+		return "", false, true
 	}
-	return string(first), true
+	return key, true, true
 }

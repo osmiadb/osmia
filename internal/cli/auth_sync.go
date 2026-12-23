@@ -98,8 +98,8 @@ func runAuthSyncWithTransport(ctx context.Context, args []string, sys IO, rt htt
 	plan := authmanifest.PlanSync(resolved, liveTokens, liveIssuers)
 	if len(plan.Statements) > 0 {
 		stmts := make([]*osmiav1.SqlStep, len(plan.Statements))
-		for i, sql := range plan.Statements {
-			stmts[i] = &osmiav1.SqlStep{Sql: sql}
+		for i, stmt := range plan.Statements {
+			stmts[i] = &osmiav1.SqlStep{Sql: stmt.Raw()}
 		}
 		if _, err := db.ExecuteCatalogTx(ctx, &osmiav1.ExecuteCatalogTxRequest{
 			Statements: stmts,

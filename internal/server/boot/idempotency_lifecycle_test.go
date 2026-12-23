@@ -172,7 +172,7 @@ func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*server.Deps), w
 
 	ctx, cancel := context.WithCancel(t.Context())
 	ex := backgroundtest.New(t, d.Clock)
-	n, err := openNode(ctx, d, gate, reg, ex)
+	n, err := openNode(ctx, d, gate, reg, ex, nil)
 	if err != nil {
 		cancel()
 		_ = srv.Close()

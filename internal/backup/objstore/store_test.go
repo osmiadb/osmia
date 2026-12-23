@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/s3fake"
 )
 
@@ -584,5 +585,80 @@ func TestContextCancellationAndMemConditionalUnsupported(t *testing.T) {
 	b2, err := m.Get(t.Context(), backupfmt.MarkerKey())
 	if err != nil || !bytes.Equal(b2, []byte("abc")) {
 		t.Fatalf("Get mutated store state: %q", b2)
+	}
+}
+
+func TestListPageBoundsAndPaginationContract(t *testing.T) {
+	ctx := t.Context()
+	m := objstore.NewMem()
+	t.Cleanup(func() { _ = m.Close() })
+
+	const total = objstore.MaxListPageSize + 5
+	for i := range total {
+		k := testWalKey(t, "meta", logentry.LSN(i+1), logentry.LSN(i+1))
+		if err := m.Put(ctx, k, []byte("w")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.ListPage(ctx, "shards/meta/wal/", opt.None[objstore.PageCursor](), -1); err == nil {
+		t.Fatal("ListPage(-1) succeeded, want error")
+	}
+	if _, err := m.ListPage(ctx, "shards/meta/wal/", opt.Some(objstore.PageCursor("")), 10); err == nil {
+		t.Fatal("ListPage(Some(empty cursor)) succeeded, want error")
+	}
+	// maxKeys > MaxListPageSize must be capped to MaxListPageSize (1,000).
+	p1, err := m.ListPage(ctx, "shards/meta/wal/", opt.None[objstore.PageCursor](), 5000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p1.Objects) != objstore.MaxListPageSize || !p1.NextCursor.IsSome() {
+		t.Fatalf("page 1 len=%d next=%v, want len=%d and Some cursor", len(p1.Objects), p1.NextCursor, objstore.MaxListPageSize)
+	}
+	p2, err := m.ListPage(ctx, "shards/meta/wal/", p1.NextCursor, 5000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p2.Objects) != 5 || p2.NextCursor.IsSome() {
+		t.Fatalf("page 2 len=%d next=%v, want len=5 and None cursor", len(p2.Objects), p2.NextCursor)
+	}
+
+	// Verify ListIncompletePage pagination across file:// and mem.
+	fdir := filepath.Join(t.TempDir(), "b")
+	if err := os.MkdirAll(fdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fst, err := objstore.Open(ctx, "file://"+fdir, objstore.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fst.Close() })
+	for _, st := range []objstore.Store{m, fst} {
+		for i := range 3 {
+			k := testBlobKey(t, "meta", "inc-"+string(rune('0'+i)))
+			if _, err := st.StartMultipart(ctx, k, 10<<20); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := st.ListIncompletePage(ctx, "shards/", opt.Some(objstore.PageCursor("")), 2); err == nil {
+			t.Fatal("ListIncompletePage(Some(empty cursor)) succeeded, want error")
+		}
+		var got []objstore.IncompleteUpload
+		var cursor opt.Val[objstore.PageCursor]
+		pages := 0
+		for {
+			pg, err := st.ListIncompletePage(ctx, "shards/", cursor, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, pg.Uploads...)
+			pages++
+			if !pg.NextCursor.IsSome() {
+				break
+			}
+			cursor = pg.NextCursor
+		}
+		if len(got) != 3 || pages != 2 {
+			t.Fatalf("paginated ListIncompletePage got=%d pages=%d, want 3 and 2", len(got), pages)
+		}
 	}
 }

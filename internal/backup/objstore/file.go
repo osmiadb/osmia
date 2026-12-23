@@ -207,6 +207,47 @@ func (f *fileStore) List(ctx context.Context, prefix string) ([]ObjectInfo, erro
 	if err := checkNetworkFault(OpList, opt.None[backupfmt.ObjectKey]()); err != nil {
 		return nil, err
 	}
+	return f.listSorted(ctx, prefix)
+}
+
+func (f *fileStore) ListPage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListPageResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ListPageResult{}, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), err)
+	}
+	if err := validatePrefix(OpList, prefix); err != nil {
+		return ListPageResult{}, err
+	}
+	cur, hasCursor, err := unwrapCursor(OpList, cursor)
+	if err != nil {
+		return ListPageResult{}, err
+	}
+	limit, err := normalizePageSize(OpList, maxKeys)
+	if err != nil {
+		return ListPageResult{}, err
+	}
+	if err := checkNetworkFault(OpList, opt.None[backupfmt.ObjectKey]()); err != nil {
+		return ListPageResult{}, err
+	}
+	all, err := f.listSorted(ctx, prefix)
+	if err != nil {
+		return ListPageResult{}, err
+	}
+	out := make([]ObjectInfo, 0, min(len(all), limit))
+	var nextCursor opt.Val[PageCursor]
+	for _, obj := range all {
+		if hasCursor && obj.Key.String() <= string(cur) {
+			continue
+		}
+		if len(out) == limit {
+			nextCursor = opt.Some(PageCursor(out[limit-1].Key.String()))
+			break
+		}
+		out = append(out, obj)
+	}
+	return ListPageResult{Objects: out, NextCursor: nextCursor}, nil
+}
+
+func (f *fileStore) listSorted(ctx context.Context, prefix string) ([]ObjectInfo, error) {
 	var out []ObjectInfo
 	if err := f.walkDir(ctx, ".", prefix, &out); err != nil {
 		return nil, err
@@ -449,6 +490,54 @@ func (f *fileStore) ListIncomplete(ctx context.Context, prefix string) ([]Incomp
 	if err := checkNetworkFault(OpListIncomplete, opt.None[backupfmt.ObjectKey]()); err != nil {
 		return nil, err
 	}
+	return f.listIncompleteSorted(prefix)
+}
+
+func (f *fileStore) ListIncompletePage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListIncompletePageResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ListIncompletePageResult{}, storeErr(OpListIncomplete, opt.None[backupfmt.ObjectKey](), opt.None[int](), err)
+	}
+	if err := validatePrefix(OpListIncomplete, prefix); err != nil {
+		return ListIncompletePageResult{}, err
+	}
+	cur, hasCursor, err := unwrapCursor(OpListIncomplete, cursor)
+	if err != nil {
+		return ListIncompletePageResult{}, err
+	}
+	limit, err := normalizePageSize(OpListIncomplete, maxKeys)
+	if err != nil {
+		return ListIncompletePageResult{}, err
+	}
+	if err := checkNetworkFault(OpListIncomplete, opt.None[backupfmt.ObjectKey]()); err != nil {
+		return ListIncompletePageResult{}, err
+	}
+	all, err := f.listIncompleteSorted(prefix)
+	if err != nil {
+		return ListIncompletePageResult{}, err
+	}
+	var keyMarker, idMarker string
+	if hasCursor {
+		keyMarker, idMarker = decodeIncompleteCursor(cur)
+	}
+	out := make([]IncompleteUpload, 0, min(len(all), limit))
+	var nextCursor opt.Val[PageCursor]
+	for _, u := range all {
+		uk := u.Key.String()
+		uid := string(u.UploadID)
+		if hasCursor && (uk < keyMarker || (uk == keyMarker && uid <= idMarker)) {
+			continue
+		}
+		if len(out) == limit {
+			last := out[limit-1]
+			nextCursor = opt.Some(encodeIncompleteCursor(last.Key.String(), string(last.UploadID)))
+			break
+		}
+		out = append(out, u)
+	}
+	return ListIncompletePageResult{Uploads: out, NextCursor: nextCursor}, nil
+}
+
+func (f *fileStore) listIncompleteSorted(prefix string) ([]IncompleteUpload, error) {
 	names, err := f.root.List(tmpDirName)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil

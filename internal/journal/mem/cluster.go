@@ -116,6 +116,24 @@ func (c *Cluster) PendingBytes() int64 {
 	return total
 }
 
+// UnshippedBytes returns 0 because in-memory clusters do not retain WAL for
+// backup shipping.
+func (c *Cluster) UnshippedBytes() int64 { return 0 }
+
+// MarkShipped is a no-op on in-memory clusters after checking that id is
+// non-empty and the cluster is open.
+func (c *Cluster) MarkShipped(id ids.ShardID, _ logentry.LSN) error {
+	if id == "" {
+		return errors.New("mark shard shipped: shard ID must not be empty")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return journal.ErrClosed
+	}
+	return nil
+}
+
 // Close closes every Log of the Cluster that is open. Close of a closed
 // Cluster returns journal.ErrClosed.
 func (c *Cluster) Close() error {

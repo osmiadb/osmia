@@ -398,15 +398,22 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		LagVersions:     n.syncer.LagVersions,
 		ConsumerWorkers: n.consumers.Workers,
 		ScheduleOverdue: consumerupkeep.ScheduleOverdue,
+		Backup:          func() metrics.Backup { return backupMetricsOf(n) },
 	})
-	if err := n.diskMon.Refresh(); err != nil {
+	shipper, err := initBackupShipper(n, o)
+	if err != nil {
 		return nil, err
+	}
+	n.shipper = shipper
+	if err := n.diskMon.Refresh(); err != nil {
+		return nil, errors.Join(err, closeShipperIfAny(n.shipper))
 	}
 	if o.Metrics != nil {
 		o.Metrics.ObserveStorage(n.metricsCol.Storage)
 		o.Metrics.ObserveCheckpoint(n.checkpointer.Pending)
 		o.Metrics.ObserveShards(n.metricsCol.Shards)
 		o.Metrics.ObserveColumnar(n.columnar.Metrics)
+		o.Metrics.ObserveBackup(n.metricsCol.Backup)
 		registerFree := !o.InMemory && n.diskMon.FreeBytes().IsSome()
 		if err := o.Metrics.ObserveDisk(registerFree, func() metrics.Disk {
 			sn := n.diskMon.Snapshot()
@@ -420,7 +427,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 				SpaceLow:       sn.SpaceLow,
 			}
 		}); err != nil {
-			return nil, fmt.Errorf("register disk metrics: %w", err)
+			return nil, errors.Join(fmt.Errorf("register disk metrics: %w", err), closeShipperIfAny(n.shipper))
 		}
 	}
 	n.columnar.Start()
@@ -486,6 +493,9 @@ func (n *Node) server() sysview.Server {
 			}
 			return out
 		},
+	}
+	if n.shipper != nil {
+		s.BackupStats = n.shipper.Stats
 	}
 	if !n.o.InMemory {
 		s.DiskFree = func() (opt.Val[uint64], error) {

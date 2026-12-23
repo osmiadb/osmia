@@ -3,6 +3,7 @@ package main
 var nodeComponents = map[string]Component{
 	"node": {
 		MayUse: []string{
+			"backup",
 			"delivery",
 			"node/internal/atomicfile",
 			"node/internal/catobserver",
@@ -48,6 +49,8 @@ var nodeComponents = map[string]Component{
 			"queryprocessor/types/tenant",
 		},
 		MayTestUse: []string{
+			"backup/objstore",
+			"format/backupfmt",
 			"format/keyspace/consumerkey",
 			"format/keyspace/streamkey",
 			"queryprocessor/auth/internalcap",
@@ -246,10 +249,21 @@ var nodeComponents = map[string]Component{
 			"format/shardmap",
 		},
 	},
-	"process/config": {},
+	"process/config": {
+		MayUse: []string{
+			"queryprocessor/types/timeval",
+		},
+	},
 	"process/halt": {
 		MayUse:     []string{"format/logentry"},
 		MayTestUse: []string{"journal"},
+	},
+	"backup": {
+		MayUse: []string{
+			"backup/objstore",
+			"format/backupfmt",
+			"format/logentry",
+		},
 	},
 	"backup/objstore": {
 		MayUse: []string{

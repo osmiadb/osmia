@@ -149,31 +149,63 @@ func (m *Mem) GetRange(ctx context.Context, key backupfmt.ObjectKey, offset, n i
 }
 
 func (m *Mem) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
+	var out []ObjectInfo
+	var cursor opt.Val[PageCursor]
+	for {
+		page, err := m.ListPage(ctx, prefix, cursor, MaxListPageSize)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, page.Objects...)
+		if !page.NextCursor.IsSome() {
+			return out, nil
+		}
+		cursor = page.NextCursor
+	}
+}
+
+func (m *Mem) ListPage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListPageResult, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), err)
+		return ListPageResult{}, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), err)
 	}
 	if err := validatePrefix(OpList, prefix); err != nil {
-		return nil, err
+		return ListPageResult{}, err
+	}
+	cur, hasCursor, err := unwrapCursor(OpList, cursor)
+	if err != nil {
+		return ListPageResult{}, err
+	}
+	limit, err := normalizePageSize(OpList, maxKeys)
+	if err != nil {
+		return ListPageResult{}, err
 	}
 	if err := checkNetworkFault(OpList, opt.None[backupfmt.ObjectKey]()); err != nil {
-		return nil, err
+		return ListPageResult{}, err
 	}
 	m.mu.Lock()
 	keys := slices.Sorted(maps.Keys(m.objects))
-	out := make([]ObjectInfo, 0, len(keys))
+	out := make([]ObjectInfo, 0, min(len(keys), limit))
+	var nextCursor opt.Val[PageCursor]
 	for _, raw := range keys {
 		if !strings.HasPrefix(raw, prefix) {
+			continue
+		}
+		if hasCursor && raw <= string(cur) {
 			continue
 		}
 		k, err := backupfmt.ParseObjectKey(raw)
 		if err != nil {
 			m.mu.Unlock()
-			return nil, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), errInvalidObjectKey)
+			return ListPageResult{}, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), errInvalidObjectKey)
+		}
+		if len(out) == limit {
+			nextCursor = opt.Some(PageCursor(out[limit-1].Key.String()))
+			break
 		}
 		out = append(out, ObjectInfo{Key: k, Size: int64(len(m.objects[raw]))})
 	}
 	m.mu.Unlock()
-	return out, nil
+	return ListPageResult{Objects: out, NextCursor: nextCursor}, nil
 }
 
 func (m *Mem) Delete(ctx context.Context, key backupfmt.ObjectKey) error {
@@ -316,31 +348,74 @@ func (m *Mem) CompleteMultipart(ctx context.Context, upload MultipartUpload, par
 }
 
 func (m *Mem) ListIncomplete(ctx context.Context, prefix string) ([]IncompleteUpload, error) {
+	var out []IncompleteUpload
+	var cursor opt.Val[PageCursor]
+	for {
+		page, err := m.ListIncompletePage(ctx, prefix, cursor, MaxListPageSize)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, page.Uploads...)
+		if !page.NextCursor.IsSome() {
+			return out, nil
+		}
+		cursor = page.NextCursor
+	}
+}
+
+func (m *Mem) ListIncompletePage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListIncompletePageResult, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, storeErr(OpListIncomplete, opt.None[backupfmt.ObjectKey](), opt.None[int](), err)
+		return ListIncompletePageResult{}, storeErr(OpListIncomplete, opt.None[backupfmt.ObjectKey](), opt.None[int](), err)
 	}
 	if err := validatePrefix(OpListIncomplete, prefix); err != nil {
-		return nil, err
+		return ListIncompletePageResult{}, err
+	}
+	cur, hasCursor, err := unwrapCursor(OpListIncomplete, cursor)
+	if err != nil {
+		return ListIncompletePageResult{}, err
+	}
+	limit, err := normalizePageSize(OpListIncomplete, maxKeys)
+	if err != nil {
+		return ListIncompletePageResult{}, err
 	}
 	if err := checkNetworkFault(OpListIncomplete, opt.None[backupfmt.ObjectKey]()); err != nil {
-		return nil, err
+		return ListIncompletePageResult{}, err
 	}
 	m.mu.Lock()
-	var out []IncompleteUpload
+	var all []IncompleteUpload
 	for id, up := range m.uploads {
 		if !strings.HasPrefix(up.key.String(), prefix) {
 			continue
 		}
-		out = append(out, IncompleteUpload{Key: up.key, UploadID: id})
+		all = append(all, IncompleteUpload{Key: up.key, UploadID: id})
 	}
 	m.mu.Unlock()
-	slices.SortFunc(out, func(a, b IncompleteUpload) int {
+	slices.SortFunc(all, func(a, b IncompleteUpload) int {
 		if c := cmp.Compare(a.Key.String(), b.Key.String()); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.UploadID, b.UploadID)
 	})
-	return out, nil
+	var keyMarker, idMarker string
+	if hasCursor {
+		keyMarker, idMarker = decodeIncompleteCursor(cur)
+	}
+	out := make([]IncompleteUpload, 0, min(len(all), limit))
+	var nextCursor opt.Val[PageCursor]
+	for _, u := range all {
+		uk := u.Key.String()
+		uid := string(u.UploadID)
+		if hasCursor && (uk < keyMarker || (uk == keyMarker && uid <= idMarker)) {
+			continue
+		}
+		if len(out) == limit {
+			last := out[limit-1]
+			nextCursor = opt.Some(encodeIncompleteCursor(last.Key.String(), string(last.UploadID)))
+			break
+		}
+		out = append(out, u)
+	}
+	return ListIncompletePageResult{Uploads: out, NextCursor: nextCursor}, nil
 }
 
 func (m *Mem) AbortIncomplete(ctx context.Context, upload IncompleteUpload) error {

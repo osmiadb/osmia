@@ -198,6 +198,20 @@ func (s *Server) RawObject(key string) ([]byte, bool) {
 	return bytes.Clone(b), true
 }
 
+// Keys returns all stored object keys in sorted order.
+func (s *Server) Keys() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Sorted(maps.Keys(s.objects))
+}
+
+// IncompleteCount returns the number of active unfinished multipart uploads.
+func (s *Server) IncompleteCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.uploads)
+}
+
 // Transport returns an *http.Transport that dials s.Addr() for every host
 // (allowing DNS-free virtual-hosted bucket tests) and is drained by Close.
 func (s *Server) Transport() *http.Transport {

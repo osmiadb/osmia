@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/serverflags"
@@ -71,6 +72,64 @@ func TestLoadReadsQuiesceFromAllSources(t *testing.T) {
 	}
 	if _, err := Load([]string{"--quiesce=yes"}, noEnv, nil); err == nil {
 		t.Fatal("Load(--quiesce=yes) succeeded, want error")
+	}
+}
+
+func TestLoadBackupFlagsAndRetentionValidation(t *testing.T) {
+	c, err := Load(nil, noEnv, nil)
+	if err != nil {
+		t.Fatalf("Load(nil): %v", err)
+	}
+	if c.BackupURL != "" || c.BackupRetention != 14*24*time.Hour {
+		t.Fatalf("defaults = (%q, %v), want (\"\", 14d)", c.BackupURL, c.BackupRetention)
+	}
+	c, err = Load([]string{"--backup-url", "file:///tmp/b", "--backup-retention", "1 hour 30 minutes"}, noEnv, nil)
+	if err != nil {
+		t.Fatalf("Load valid backup flags: %v", err)
+	}
+	if c.BackupURL != "file:///tmp/b" || c.BackupRetention != 90*time.Minute {
+		t.Fatalf("parsed = (%q, %v), want (file:///tmp/b, 90m)", c.BackupURL, c.BackupRetention)
+	}
+	c, err = Load(nil, func(k string) (string, bool) {
+		switch k {
+		case "OSMIA_BACKUP_URL":
+			return "s3://bucket/prefix", true
+		case "OSMIA_BACKUP_RETENTION":
+			return "1 second", true
+		}
+		return "", false
+	}, nil)
+	if err != nil {
+		t.Fatalf("Load valid backup env: %v", err)
+	}
+	if c.BackupURL != "s3://bucket/prefix" || c.BackupRetention != time.Second {
+		t.Fatalf("env parsed = (%q, %v), want (s3://bucket/prefix, 1s)", c.BackupURL, c.BackupRetention)
+	}
+	c, err = Load([]string{"--config", "f"}, noEnv, func(string) ([]byte, error) {
+		return []byte("backup-url = \"file:///b\"\nbackup-retention = \"2 days\"\n"), nil
+	})
+	if err != nil {
+		t.Fatalf("Load valid backup config file: %v", err)
+	}
+	if c.BackupURL != "file:///b" || c.BackupRetention != 48*time.Hour {
+		t.Fatalf("toml parsed = (%q, %v), want (file:///b, 48h)", c.BackupURL, c.BackupRetention)
+	}
+	bad := []string{
+		"",
+		"0 seconds",
+		"999 milliseconds",
+		"-1 day",
+		"2 weeks",
+		"not-an-interval",
+		"150000 days",
+	}
+	for _, val := range bad {
+		_, err := Load([]string{"--backup-retention", val}, noEnv, nil)
+		if err == nil {
+			t.Errorf("Load(--backup-retention %q) succeeded, want error", val)
+		} else if val != "" && strings.Contains(err.Error(), val) {
+			t.Errorf("Load(--backup-retention %q) leaked value in error: %v", val, err)
+		}
 	}
 }
 

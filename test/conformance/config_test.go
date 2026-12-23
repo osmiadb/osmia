@@ -268,13 +268,11 @@ func TestConfigRefusesUnimplementedFeatures(t *testing.T) {
 	parallel(t)
 	base := []string{"--in-memory", "--listen", listenAnyPort}
 	flags := map[string]string{
-		"--backup-url":       "s3://bucket/path",
-		"--backup-retention": "14 days",
-		"--node-id":          "n1",
-		"--raft-listen":      "127.0.0.1:7601",
-		"--raft-advertise":   "127.0.0.1:7601",
-		"--raft-peers":       "n1=127.0.0.1:7601",
-		"--raft-ca":          "ca.pem",
+		"--node-id":        "n1",
+		"--raft-listen":    "127.0.0.1:7601",
+		"--raft-advertise": "127.0.0.1:7601",
+		"--raft-peers":     "n1=127.0.0.1:7601",
+		"--raft-ca":        "ca.pem",
 	}
 	for name, value := range flags {
 		t.Run(name, func(t *testing.T) {

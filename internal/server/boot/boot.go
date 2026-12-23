@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/backup"
+	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
@@ -33,7 +35,7 @@ import (
 // start. When the server finds a case where it stops itself, it stops the
 // process through d.Halt. Run returns the error of that stop only when the
 // exit function of d.Halt returns.
-func Run(ctx context.Context, d server.Deps) error {
+func Run(ctx context.Context, d server.Deps) (runErr error) {
 	d, err := withInMemory(d)
 	if err != nil {
 		return server.NewStartupError(err)
@@ -65,6 +67,19 @@ func Run(ctx context.Context, d server.Deps) error {
 	defer stopDisk()
 	// The node writes nothing after Run returns.
 	defer fsys.Close()
+	var backupOpts *backup.Options
+	if d.Config.BackupURL != "" {
+		store, err := objstore.Open(ctx, d.Config.BackupURL, objstore.Options{FS: fsys, LookupEnv: d.LookupEnv})
+		if err != nil {
+			return server.NewStartupError(err)
+		}
+		defer func() {
+			if cerr := store.Close(); cerr != nil {
+				runErr = errors.Join(runErr, cerr)
+			}
+		}()
+		backupOpts = &backup.Options{Store: store, Retention: d.Config.BackupRetention}
+	}
 	var reloader *tlsreload.Reloader
 	if d.Config.TLSCert != "" {
 		reloader, err = tlsreload.Open(fsys, d.Config.TLSCert, d.Config.TLSKey, d.Logger)
@@ -99,7 +114,7 @@ func Run(ctx context.Context, d server.Deps) error {
 		reloader.Start(ex, d.Clock, stopBg)
 	}
 	sessions.Start(ex, stopBg)
-	n, err := openNode(ctx, d, fsys, reg, ex)
+	n, err := openNode(ctx, d, fsys, reg, ex, backupOpts)
 	if err != nil {
 		if cerr := srv.Close(); cerr != nil {
 			err = errors.Join(err, cerr)
@@ -114,26 +129,29 @@ func Run(ctx context.Context, d server.Deps) error {
 	}
 	setOnSpace(n.RefreshDiskSpace)
 	n.RegisterCatalogObserver(sessions)
+	cleanupStartup := func(cause error) error {
+		setOnSpace(nil)
+		if cerr := srv.Close(); cerr != nil {
+			cause = errors.Join(cause, cerr)
+		}
+		if cerr := closeBg(); cerr != nil {
+			cause = errors.Join(cause, cerr)
+		}
+		if cerr := n.Close(context.WithoutCancel(ctx), false); cerr != nil {
+			cause = errors.Join(cause, cerr)
+		}
+		if cerr := ex.Close(); cerr != nil {
+			cause = errors.Join(cause, cerr)
+		}
+		return cause
+	}
 	lead, err := n.Lead(ctx)
 	if err == nil {
 		if berr := n.BootstrapAdmin(ctx, configuredAdmin); berr != nil {
 			if ctx.Err() != nil && errors.Is(berr, ctx.Err()) || halt.Fatal(berr) {
 				err = srv.StopStarting(ctx, berr)
 			} else {
-				setOnSpace(nil)
-				if cerr := srv.Close(); cerr != nil {
-					berr = errors.Join(berr, cerr)
-				}
-				if cerr := closeBg(); cerr != nil {
-					berr = errors.Join(berr, cerr)
-				}
-				if cerr := n.Close(context.WithoutCancel(ctx), false); cerr != nil {
-					berr = errors.Join(berr, cerr)
-				}
-				if cerr := ex.Close(); cerr != nil {
-					berr = errors.Join(berr, cerr)
-				}
-				return server.NewStartupError(berr)
+				return server.NewStartupError(cleanupStartup(berr))
 			}
 		} else {
 			if snap, ok := n.AuthSnapshot(); ok {
@@ -142,6 +160,8 @@ func Run(ctx context.Context, d server.Deps) error {
 			srv.Attach(lead, n.Delivery(), n, n)
 			err = srv.Serve(ctx, n.Failed(), lead.StopWaiting)
 		}
+	} else if _, isMarker := errors.AsType[*backup.MarkerError](err); isMarker {
+		return server.NewStartupError(cleanupStartup(err))
 	} else {
 		err = srv.StopStarting(ctx, err)
 	}
@@ -163,11 +183,12 @@ func Run(ctx context.Context, d server.Deps) error {
 // process through d.Halt after a failure. When opening finds such a failure,
 // openNode also stops the process. Any other failure to open returns a
 // *server.StartupError.
-func openNode(ctx context.Context, d server.Deps, fsys vfs.FS, reg *metrics.Registry, ex *background.Executor) (*node.Node, error) {
+func openNode(ctx context.Context, d server.Deps, fsys vfs.FS, reg *metrics.Registry, ex *background.Executor, backupOpts *backup.Options) (*node.Node, error) {
 	n, err := node.Open(node.Options{
 		FS: fsys, Dir: d.Config.DataDir, InMemory: d.Config.InMemory,
 		Clock: d.Clock, Metrics: reg, Stop: d.Halt.Stop, MemoryBudget: d.MemoryLimit, MemoryLimit: d.MemoryLimit,
 		Executor: ex, Logger: d.Logger, AuthEnabled: d.Config.Auth, NodeID: d.Config.NodeID, Quiesce: d.Config.Quiesce,
+		Backup: backupOpts,
 	})
 	if err != nil {
 		if halt.Fatal(err) {

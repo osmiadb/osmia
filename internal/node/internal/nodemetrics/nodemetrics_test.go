@@ -112,6 +112,7 @@ func TestCollectorStorageAggregatesUnverifiedOldestAgeAcrossShardsAndRefKV(t *te
 		LagVersions:     nil,
 		ConsumerWorkers: nil,
 		ScheduleOverdue: nil,
+		Backup:          nil,
 	})
 	st, err := c.Storage()
 	if err != nil {

@@ -39,7 +39,7 @@ func TestOpenNodeFailureIsAStartupError(t *testing.T) {
 	h, _, codes := testHalter()
 	ex := backgroundtest.New(t, clock.Real{})
 	dir := filepath.Join(t.TempDir(), "data")
-	first, err := openNode(t.Context(), nodeDeps(dir, h), vfs.OS{}, nil, ex)
+	first, err := openNode(t.Context(), nodeDeps(dir, h), vfs.OS{}, nil, ex, nil)
 	if err != nil {
 		t.Fatalf("open the node: %v", err)
 	}
@@ -49,7 +49,7 @@ func TestOpenNodeFailureIsAStartupError(t *testing.T) {
 		}
 	})
 	// The WAL of the first node holds the lock of the directory.
-	_, err = openNode(t.Context(), nodeDeps(dir, h), vfs.OS{}, nil, ex)
+	_, err = openNode(t.Context(), nodeDeps(dir, h), vfs.OS{}, nil, ex, nil)
 	if _, ok := errors.AsType[*server.StartupError](err); !ok {
 		t.Errorf("open a locked data directory = %v, want a *StartupError", err)
 	}
@@ -64,7 +64,7 @@ func TestOpenNodeStopsTheProcessOnACorruptedWAL(t *testing.T) {
 	h, buf, codes := testHalter()
 	ex := backgroundtest.New(t, clock.Real{})
 	dir := filepath.Join(t.TempDir(), "data")
-	n, err := openNode(t.Context(), nodeDeps(dir, h), vfs.OS{}, nil, ex)
+	n, err := openNode(t.Context(), nodeDeps(dir, h), vfs.OS{}, nil, ex, nil)
 	if err != nil {
 		t.Fatalf("open the node: %v", err)
 	}
@@ -78,7 +78,7 @@ func TestOpenNodeStopsTheProcessOnACorruptedWAL(t *testing.T) {
 	if err := os.WriteFile(segments[0], bytes.Repeat([]byte{0xab}, 64), 0o600); err != nil {
 		t.Fatalf("corrupt the WAL segment: %v", err)
 	}
-	_, err = openNode(t.Context(), nodeDeps(dir, h), vfs.OS{}, nil, ex)
+	_, err = openNode(t.Context(), nodeDeps(dir, h), vfs.OS{}, nil, ex, nil)
 	if e, ok := errors.AsType[*halt.Error](err); !ok || e.Event != "data_corrupted" {
 		t.Errorf("open a corrupted WAL = %v, want the *halt.Error of data_corrupted", err)
 	}

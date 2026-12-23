@@ -78,6 +78,13 @@ func (f *Fault) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
 	return f.inner.List(ctx, prefix)
 }
 
+func (f *Fault) ListPage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListPageResult, error) {
+	if err := f.check(OpList, opt.None[backupfmt.ObjectKey]()); err != nil {
+		return ListPageResult{}, err
+	}
+	return f.inner.ListPage(ctx, prefix, cursor, maxKeys)
+}
+
 func (f *Fault) Delete(ctx context.Context, key backupfmt.ObjectKey) error {
 	if err := f.check(OpDelete, opt.Some(key)); err != nil {
 		return err
@@ -118,6 +125,13 @@ func (f *Fault) ListIncomplete(ctx context.Context, prefix string) ([]Incomplete
 		return nil, err
 	}
 	return f.inner.ListIncomplete(ctx, prefix)
+}
+
+func (f *Fault) ListIncompletePage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListIncompletePageResult, error) {
+	if err := f.check(OpListIncomplete, opt.None[backupfmt.ObjectKey]()); err != nil {
+		return ListIncompletePageResult{}, err
+	}
+	return f.inner.ListIncompletePage(ctx, prefix, cursor, maxKeys)
 }
 
 func (f *Fault) AbortIncomplete(ctx context.Context, upload IncompleteUpload) error {

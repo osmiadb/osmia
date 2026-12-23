@@ -175,6 +175,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/backup"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/delivery"
@@ -296,6 +297,9 @@ type Options struct {
 	// Quiesce persists background_paused = true on Meta before catalog sync,
 	// data shard processors, background loops, or RPC serving start.
 	Quiesce bool
+	// Backup configures WAL and base checkpoint shipping to one destination.
+	// When nil, no backup is shipped.
+	Backup *backup.Options
 	testOptions
 }
 
@@ -343,6 +347,10 @@ type clusterLog interface {
 	// ScanShardRange streams committed entries of shardID in (afterLSN, upToLSN]
 	// in LSN order.
 	ScanShardRange(ctx context.Context, shardID ids.ShardID, afterLSN, upToLSN logentry.LSN, fn func(logentry.LSN, []byte) error) error
+	// UnshippedBytes returns WAL bytes retained solely for backup shipping.
+	UnshippedBytes() int64
+	// MarkShipped advances shardID's shipped LSN monotonically to lsn.
+	MarkShipped(shardID ids.ShardID, lsn logentry.LSN) error
 	// SetCloneFloor pins or advances shardID's clone floor when floor is Some,
 	// or releases it when floor is None.
 	SetCloneFloor(shardID ids.ShardID, floor opt.Val[logentry.LSN]) error
@@ -399,6 +407,8 @@ type Node struct {
 	outboxGate *outbox.SendGate
 	// outbox sends the events of EMIT ASYNC INTO to their receivers.
 	outbox *outbox.Engine
+	// shipper ships WAL, watermarks, and base checkpoints when configured.
+	shipper *backup.Shipper
 
 	durable   bool
 	failed    chan error
@@ -478,10 +488,11 @@ func open(o Options) (*Node, error) {
 			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
 		}
 		c, err := commitlog.Open(o.FS, filepath.Join(o.Dir, WALDir), commitlog.Options{
-			SegmentSize: o.SegmentSize,
-			Clock:       o.Clock,
-			Metrics:     o.Metrics,
-			Executor:    o.Executor,
+			SegmentSize:        o.SegmentSize,
+			Clock:              o.Clock,
+			Metrics:            o.Metrics,
+			Executor:           o.Executor,
+			RetainUntilShipped: o.Backup != nil,
 		})
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
@@ -863,6 +874,11 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	}); err != nil {
 		return nil, err
 	}
+	if n.shipper != nil {
+		if err := n.shipper.VerifyMarkerAtBoot(ctx); err != nil {
+			return nil, err
+		}
+	}
 
 	metaVer, err := n.router.MetaCatalogVersion(ctx)
 	if err != nil {
@@ -922,6 +938,9 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	n.streamUpkeep.Start()
 	n.outbox.Register()
 	n.watchLeaderships()
+	if n.shipper != nil {
+		n.shipper.Start()
+	}
 	return metaProc, nil
 }
 
@@ -973,6 +992,9 @@ func (e expiringViews) View() (queryprocessor.View, error) {
 // closes ShardLogs, CommitLog, State Machines, and kv.Pool.
 func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 	var err error
+	if n.shipper != nil {
+		err = errors.Join(err, n.shipper.Close())
+	}
 	for _, sh := range n.shards {
 		if sh.watch == nil {
 			continue

@@ -163,7 +163,7 @@ func TestBootRunClearsOnSpaceWhenBootstrapAdminFails(t *testing.T) {
 		srv := server.New(d, mustMetricsRegistry(t, logger))
 		srv.Start(ln)
 		ctx, cancel := context.WithCancel(t.Context())
-		n, err := openNode(ctx, d, vfs.OS{}, nil, ex)
+		n, err := openNode(ctx, d, vfs.OS{}, nil, ex, nil)
 		if err != nil {
 			cancel()
 			_ = srv.Close()

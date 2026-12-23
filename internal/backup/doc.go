@@ -1,0 +1,100 @@
+// Package backup ships shard WAL segments, watermarks, and content-addressed
+// base checkpoints to one objstore.Store destination and deletes objects that
+// no restore point inside retention can use.
+//
+// # State ownership and locking
+//
+// Shipper owns all mutable shipping state under mu: per-shard shipped LSNs,
+// recovered base checkpoint LSNs, base generation counters, last base wall and
+// monotonic cut timestamps and live byte counts, WAL bytes since the last base,
+// per-shard high timestamps, last completed send timestamps, the ref-counted
+// in-flight object hash set, the active GC reference set, the sealed marker
+// state, and per-subsystem failure state. mu is never held across store I/O,
+// host calls, logging, or test hooks.
+//
+// A single background.Maintenance task named "backup" is the sole caller of
+// upload, recovery, and GC steps. Stats, VerifyMarkerAtBoot, and Close may
+// execute concurrently and synchronize through mu.
+//
+// # Marker state machine
+//
+// The marker state is a sealed set of three types:
+//   - markerUnverified: the destination marker has not yet been confirmed to
+//     belong to this database and enforce conditional create (If-None-Match:
+//     *). Nothing is uploaded or deleted until verification succeeds,
+//     including a self-probe when an own-DB marker already exists.
+//   - markerVerified: the destination marker matches this database ID and
+//     passed the conditional-create self-probe. Recovery runs once before any
+//     upload or deletion.
+//   - markerForeignHalted: the marker holds another database's ID.
+//     backup_destination_in_use is logged once and the task stays idle without
+//     sending or deleting anything.
+//
+// # WAL segment payload format
+//
+// Each shards/<id>/wal/<first>-<last>.wal object is wrapped in the backupfmt
+// envelope (32-byte header + payload + 4-byte trailing CRC-32C). The payload
+// is a sequence of length-prefixed, CRC-32C-checked frames:
+//
+//	metaLen(uint32le) | metaBytes(WalEntryMeta) |
+//	entryLen(uint32le) | entryBytes(raw logentry) |
+//	crc32c(uint32le over preceding frame bytes)
+//
+// # Upload and GC safety invariant
+//
+// Uploads and GC run in the same single task, and both cooperate through
+// inFlightHashes and gcActiveRefs:
+//   - A base upload adds each file's SHA-256 digest to inFlightHashes before
+//     checking object existence on the destination.
+//   - When a base writes manifest.pb, it adds every referenced digest into the
+//     active GC pass's gcActiveRefs before removing the digests from
+//     inFlightHashes.
+//   - If a base is abandoned after attempting Put(manifest.pb), any active GC
+//     pass is reset and gcDue is set so GC re-lists manifests before sweeping.
+//   - If a base is abandoned before attempting Put(manifest.pb), it removes its
+//     digests from inFlightHashes without adding them to gcActiveRefs.
+//   - If AbortIncomplete fails during abandonBase, gcDue is set so GC sweeps
+//     this database's orphaned incomplete uploads under "shards/", its own
+//     watermarks key, and marker.
+//   - Before deleting any object, GC checks both gcActiveRefs and
+//     inFlightHashes and verifies envelope.DatabaseID via GetRange(0, 32).
+//   - An unreadable or corrupt manifest stops GC deletions and recovery with an
+//     error; only a cleanly decoded manifest with a foreign DatabaseID is
+//     skipped.
+//   - After a restart, GC skips sweeping shards/<s>/objects/ until the shard's
+//     first base trigger check or pending base attempt finishes, so already
+//     uploaded objects are reused.
+//
+// # Failure reporting and DISK_FULL
+//
+// Destination failure state is tracked per subsystem (marker, recovery, WAL,
+// base, GC). backup_failing is emitted once when any subsystem enters failure,
+// and backup_recovered is emitted only when all subsystems are healthy.
+// DISK_FULL defers queued base checkpoints and aborts active base holds
+// without marking the base subsystem as failing, allowing WAL shipping and GC
+// to proceed.
+//
+// # Loop invariants
+//
+//   - WAL pass: potential is target[s] - shippedLSN[s] with target[s] fixed at
+//     pass start; each step writes at most one WAL object of at most 8 MiB of
+//     frames (or one larger frame alone), split at any pending recovered base
+//     LSN or active base cutLSN; WAL ships even before a shard's first base
+//     completes; later commits belong to the next pass.
+//   - Base upload: potential is unconfirmed held files then unsent bytes of
+//     the current file; each file progresses through the sealed baseFilePhase
+//     variants; each step transfers at most one part (8 MiB, or ceil(size /
+//     10,000) if larger); periodic 156h and 5m cooldown track wall/monotonic
+//     cut time while manifest.CutTime stores the checkpoint's LeaderTime.
+//   - Retention GC: list calls use ListPage and ListIncompletePage with page
+//     size <= 1,000 and key-based cursors that only advance; each step fetches
+//     one page, reads one manifest, deletes one candidate, or aborts one
+//     orphaned incomplete upload belonging to this database's shards, its own
+//     watermarks key, or marker.
+//   - Restart recovery: list calls use ListPage and ListIncompletePage (under
+//     "shards/", this database's watermarks key, and marker only) with page
+//     size <= 1,000 and advancing cursors; manifest and abort indices advance
+//     only on success or ErrNotFound; shippedLSN starts at the oldest retained
+//     base (or 0) and advances contiguously, jumping to a newer retained base's
+//     contiguous WAL end LSN only on ErrRangeReclaimed.
+package backup

@@ -3,11 +3,14 @@ package sysview
 import (
 	"bytes"
 	"math"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/tzdata"
 	"github.com/osmiadb/osmia/internal/version"
 )
@@ -17,10 +20,11 @@ import (
 //
 // The server writes the disk format of its build, and has no older format
 // to go back to: finalized is TRUE, and min_downgrade_version is the version
-// of the build. It sends no backup: backup_pending_wal_bytes is 0, and
-// backup_lag is NULL. A server in memory has no data directory, and NULL for
-// disk_free_bytes. outbox_paused is the state of the catalog at the snapshot
-// of the statement.
+// of the build. backup_pending_wal_bytes and backup_lag read the backup
+// shipper's Stats accessor, reporting 0 and NULL when no backup destination
+// is configured (and NULL until a shard send completes). A server in memory
+// has no data directory, and NULL for disk_free_bytes. outbox_paused is the
+// state of the catalog at the snapshot of the statement.
 func readServer(c *Context, yield func(row systemviews.ServerRow[types.Value]) error) error {
 	control, err := catalog.Get(c.controlState).ControlState()
 	if err != nil {
@@ -48,6 +52,18 @@ func readServer(c *Context, yield func(row systemviews.ServerRow[types.Value]) e
 	if l := c.Server.MemoryLimit; l > 0 && l < math.MaxInt64 {
 		limit = types.Uint64Value(uint64(l))
 	}
+	var pendingWAL uint64
+	backupLag := types.Null()
+	if c.Server.BackupStats != nil {
+		var lagOpt opt.Val[time.Duration]
+		pendingWAL, lagOpt = c.Server.BackupStats()
+		if lag, ok := lagOpt.Get(); ok {
+			micros := min(max(0, lag.Microseconds()), timeval.MaxIntervalMicros)
+			if iv, ok := timeval.IntervalFromMicros(micros); ok {
+				backupLag = types.IntervalValue(iv)
+			}
+		}
+	}
 	return yield(systemviews.ServerRow[types.Value]{
 		Version:               types.StringValue(version.String()),
 		FormatVersion:         types.Uint64Value(version.FormatVersion()),
@@ -59,8 +75,8 @@ func readServer(c *Context, yield func(row systemviews.ServerRow[types.Value]) e
 		DiskFreeBytes:         free,
 		DiskWriteStopBytes:    types.Uint64Value(stopBytes),
 		DiskSpaceLow:          types.BoolValue(spaceLow),
-		BackupPendingWalBytes: types.Uint64Value(0),
-		BackupLag:             types.Null(),
+		BackupPendingWalBytes: types.Uint64Value(pendingWAL),
+		BackupLag:             backupLag,
 		InMemory:              types.BoolValue(c.Server.InMemory),
 		MemoryLimitBytes:      limit,
 		OutboxPaused:          types.BoolValue(control.OutboxPaused),

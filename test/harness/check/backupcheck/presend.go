@@ -49,38 +49,82 @@ func CheckPreSend(in PreSendInput) error {
 	if in.Findings == nil {
 		return errors.New("backupcheck: Findings is nil")
 	}
-	cat := newPreSendCatalog()
-	archObs := newObservedBackupState()
-	cut, hasCut := in.CutTime.Get()
-	for _, pe := range in.Entries {
-		if hasCut && pe.Time > cut {
-			continue
-		}
-		if err := cat.ingestMutations(pe.Entry.Mutations); err != nil {
-			return fmt.Errorf("backupcheck: decode pre-send catalog from shard %q LSN %d: %w", pe.Shard, pe.Entry.LSN, err)
-		}
+	v := newPreSendVerifier(in.Layout, in.CutTime)
+	catErr, obsErr := v.ingestArchive(nil, nil, in.Entries)
+	if catErr != nil {
+		return fmt.Errorf("backupcheck: %w", catErr)
 	}
-	for _, pe := range in.Entries {
-		if hasCut && pe.Time > cut {
-			continue
-		}
-		if err := archObs.ingestMutations(cat, in.Layout, pe.Entry.Mutations); err != nil {
-			in.Findings.AddViolation("OP-2", "decode committed entry on shard %q LSN %d for pre-send check: %v", pe.Shard, pe.Entry.LSN, err)
+	if obsErr != nil {
+		in.Findings.AddViolation("OP-2", "%v", obsErr)
+		return nil
+	}
+	for _, m := range in.Restored {
+		if err := v.ingestRestored(m); err != nil {
+			in.Findings.AddViolation("OP-2", "decode restored state machine for pre-send check: %v", err)
 			return nil
 		}
 	}
-	var restObs *observedBackupState
-	if len(in.Restored) > 0 {
-		restObs = newObservedBackupState()
-		for _, m := range in.Restored {
-			if err := restObs.ingestMachine(cat, in.Layout, m); err != nil {
-				in.Findings.AddViolation("OP-2", "decode restored state machine for pre-send check: %v", err)
-				return nil
-			}
+	v.verify(in.Prefix, in.Findings)
+	return nil
+}
+
+type preSendVerifier struct {
+	layout  sqlmodel.TenantLayout
+	cutTime opt.Val[backupfmt.UnixNanos]
+	cat     *preSendCatalog
+	archObs *observedBackupState
+	restObs *observedBackupState
+}
+
+func newPreSendVerifier(layout sqlmodel.TenantLayout, cutTime opt.Val[backupfmt.UnixNanos]) *preSendVerifier {
+	return &preSendVerifier{
+		layout:  layout,
+		cutTime: cutTime,
+		cat:     newPreSendCatalog(),
+		archObs: newObservedBackupState(),
+	}
+}
+
+func (v *preSendVerifier) ingestArchive(catMachines, archMachines []*statemachine.Machine, entries []PreSendEntry) (catErr, obsErr error) {
+	cut, hasCut := v.cutTime.Get()
+	for _, m := range catMachines {
+		if err := v.cat.ingestMachine(m); err != nil {
+			return err, nil
 		}
 	}
-	verifyPreSend(in.Prefix, in.CutTime, cat, archObs, restObs, in.Findings)
-	return nil
+	for _, pe := range entries {
+		if hasCut && pe.Time > cut {
+			continue
+		}
+		if err := v.cat.ingestMutations(pe.Entry.Mutations); err != nil {
+			return fmt.Errorf("decode pre-send catalog from shard %q LSN %d: %w", pe.Shard, pe.Entry.LSN, err), nil
+		}
+	}
+	for _, m := range archMachines {
+		if err := v.archObs.ingestMachine(v.cat, v.layout, m); err != nil {
+			return nil, err
+		}
+	}
+	for _, pe := range entries {
+		if hasCut && pe.Time > cut {
+			continue
+		}
+		if err := v.archObs.ingestMutations(v.cat, v.layout, pe.Entry.Mutations); err != nil {
+			return nil, fmt.Errorf("decode committed entry on shard %q LSN %d for pre-send check: %w", pe.Shard, pe.Entry.LSN, err)
+		}
+	}
+	return nil, nil
+}
+
+func (v *preSendVerifier) ingestRestored(m *statemachine.Machine) error {
+	if v.restObs == nil {
+		v.restObs = newObservedBackupState()
+	}
+	return v.restObs.ingestMachine(v.cat, v.layout, m)
+}
+
+func (v *preSendVerifier) verify(prefix history.BackupPrefix, findings *checkcore.Findings) {
+	verifyPreSend(prefix, v.cutTime, v.cat, v.archObs, v.restObs, findings)
 }
 
 type preSendCatalog struct {
@@ -289,8 +333,8 @@ func (o *observedBackupState) ingestKV(cat *preSendCatalog, layout sqlmodel.Tena
 		if def == nil {
 			return nil
 		}
-		name := cat.tableName(tid)
-		if name == "" {
+		name, ok := cat.tableName(tid)
+		if !ok {
 			return nil
 		}
 		_, row, _, err := checkcore.DecodeRowValues(def, key, val)
@@ -343,7 +387,10 @@ func (o *observedBackupState) ingestKV(cat *preSendCatalog, layout sqlmodel.Tena
 		if def == nil {
 			return nil
 		}
-		name := cat.streamName(grp.Target)
+		name, ok := cat.streamName(grp.Target)
+		if !ok {
+			return nil
+		}
 		payload, ok := bytesCol(def.Schema.Columns, p.Columns, "payload")
 		if !ok {
 			return nil
@@ -369,7 +416,7 @@ func (o *observedBackupState) ingestStreamEvent(cat *preSendCatalog, layout sqlm
 		return fmt.Errorf("decode stream event on %d: %w", sid, err)
 	}
 	if ev.HasTick && ev.Trigger == logentry.TickManual {
-		if name := cat.scheduleName(ids.ObjectID(sid)); name != "" {
+		if name, ok := cat.scheduleName(ids.ObjectID(sid)); ok {
 			o.manualTriggers[name] = true
 		}
 		return nil
@@ -378,43 +425,47 @@ func (o *observedBackupState) ingestStreamEvent(cat *preSendCatalog, layout sqlm
 	if def == nil || !ev.HasTenant {
 		return nil
 	}
+	name, ok := cat.streamName(ids.ObjectID(sid))
+	if !ok {
+		return nil
+	}
 	payload, ok := bytesCol(def.Schema.Columns, ev.Payload.Bytes(), "payload")
 	if !ok {
 		return nil
 	}
 	o.streamEmits[streamEmitObs{
 		tenant:  layout.Ref(ev.TenantTypeID, ev.Tenant),
-		stream:  cat.streamName(ids.ObjectID(sid)),
+		stream:  name,
 		payload: payload,
 	}] = true
 	return nil
 }
 
-func (c *preSendCatalog) tableName(id ids.ObjectID) string {
+func (c *preSendCatalog) tableName(id ids.ObjectID) (string, bool) {
 	for _, name := range slices.Sorted(maps.Keys(c.names)) {
 		if target := c.names[name]; target.Kind == catalog.KindTable && target.ID == id {
-			return name
+			return name, true
 		}
 	}
-	return ""
+	return "", false
 }
 
-func (c *preSendCatalog) streamName(id ids.ObjectID) string {
+func (c *preSendCatalog) streamName(id ids.ObjectID) (string, bool) {
 	for _, name := range slices.Sorted(maps.Keys(c.names)) {
 		if target := c.names[name]; target.Kind == catalog.KindStream && target.ID == id {
-			return name
+			return name, true
 		}
 	}
-	return ""
+	return "", false
 }
 
-func (c *preSendCatalog) scheduleName(id ids.ObjectID) string {
+func (c *preSendCatalog) scheduleName(id ids.ObjectID) (string, bool) {
 	for _, name := range slices.Sorted(maps.Keys(c.names)) {
 		if target := c.names[name]; target.Kind == catalog.KindSchedule && target.ID == id {
-			return name
+			return name, true
 		}
 	}
-	return ""
+	return "", false
 }
 
 func colPos(cols []catalog.Column, name string) (int, bool) {
@@ -480,6 +531,26 @@ func verifyPreSend(
 		table string
 		key   int64
 	}
+	type actionCheck struct {
+		catMissing  bool
+		catMsg      string
+		archOK      bool
+		archMsg     string
+		checkRest   bool
+		restOK      bool
+		restMsg     string
+		sharedWrite opt.Val[history.BackupTableWrite]
+	}
+	unended := make(map[int]bool, len(prefix.UnendedOps))
+	for _, id := range prefix.UnendedOps {
+		unended[id] = true
+	}
+	okOps := make(map[int]bool, len(prefix.Ops))
+	for _, op := range prefix.Ops {
+		if !unended[op.ID] && op.Ended >= 0 && op.Outcome == history.OK {
+			okOps[op.ID] = true
+		}
+	}
 	finalSharedWrite := map[sharedKey]history.BackupTableWrite{}
 	var records []history.BackupPreSendRecord
 	for _, opID := range slices.Sorted(maps.Keys(prefix.PreSendByOp)) {
@@ -491,36 +562,44 @@ func verifyPreSend(
 		}
 	}
 	for _, pre := range records {
-		pre.Action.Match(history.BackupPreSendActionCases[struct{}]{
-			TableWrite: func(w history.BackupTableWrite) struct{} {
+		ac := pre.Action.Match(history.BackupPreSendActionCases[actionCheck]{
+			TableWrite: func(w history.BackupTableWrite) actionCheck {
 				if cat.tableByName[w.Table] == nil {
-					findings.AddViolation("OP-2", "pre-send op %d references unknown table %q", pre.Op, w.Table)
-					return struct{}{}
+					return actionCheck{
+						catMissing: true,
+						catMsg:     fmt.Sprintf("pre-send op %d references unknown table %q", pre.Op, w.Table),
+					}
 				}
 				want := tableWriteObs{tenant: w.Tenant, table: w.Table, key: w.Key, value: w.Value}
-				if !archObs.tableWrites[want] {
-					findings.AddViolation("OP-2", "pre-send op %d table_write (%s key=%d value=%q) missing or mismatched in backup archive", pre.Op, w.Table, w.Key, w.Value)
-				}
+				var sw opt.Val[history.BackupTableWrite]
 				if !w.Tenant.IsSome() {
-					finalSharedWrite[sharedKey{table: w.Table, key: w.Key}] = w
+					sw = opt.Some(w)
 				}
-				return struct{}{}
+				return actionCheck{
+					archOK:      archObs.tableWrites[want],
+					archMsg:     fmt.Sprintf("pre-send op %d table_write (%s key=%d value=%q) missing or mismatched in backup archive", pre.Op, w.Table, w.Key, w.Value),
+					sharedWrite: sw,
+				}
 			},
-			StreamEmit: func(e history.BackupStreamEmit) struct{} {
+			StreamEmit: func(e history.BackupStreamEmit) actionCheck {
 				if cat.streamByName[e.Stream] == nil {
-					findings.AddViolation("OP-2", "pre-send op %d references unknown stream %q", pre.Op, e.Stream)
-					return struct{}{}
+					return actionCheck{
+						catMissing: true,
+						catMsg:     fmt.Sprintf("pre-send op %d references unknown stream %q", pre.Op, e.Stream),
+					}
 				}
 				want := streamEmitObs{tenant: e.Tenant, stream: e.Stream, payload: e.Payload}
-				if !archObs.streamEmits[want] {
-					findings.AddViolation("OP-2", "pre-send op %d stream_emit (%s tenant=%s payload=%q) missing or mismatched in backup archive", pre.Op, e.Stream, e.Tenant, e.Payload)
+				return actionCheck{
+					archOK:  archObs.streamEmits[want],
+					archMsg: fmt.Sprintf("pre-send op %d stream_emit (%s tenant=%s payload=%q) missing or mismatched in backup archive", pre.Op, e.Stream, e.Tenant, e.Payload),
 				}
-				return struct{}{}
 			},
-			SharedReadWrite: func(rw history.BackupSharedReadWrite) struct{} {
+			SharedReadWrite: func(rw history.BackupSharedReadWrite) actionCheck {
 				if cat.tableByName[rw.Table] == nil || cat.tableByName[rw.RefTable] == nil {
-					findings.AddViolation("OP-2", "pre-send op %d references unknown table %q or ref_table %q", pre.Op, rw.Table, rw.RefTable)
-					return struct{}{}
+					return actionCheck{
+						catMissing: true,
+						catMsg:     fmt.Sprintf("pre-send op %d references unknown table %q or ref_table %q", pre.Op, rw.Table, rw.RefTable),
+					}
 				}
 				want := sharedReadWriteObs{
 					tenant:   rw.Tenant,
@@ -530,42 +609,69 @@ func verifyPreSend(
 					refTable: rw.RefTable,
 					refKey:   rw.RefKey,
 				}
-				if !archObs.sharedRW[want] {
-					findings.AddViolation("OP-2", "pre-send op %d shared_read_write (%s key=%d value=%q ref=%s/%d) missing or mismatched in backup archive", pre.Op, rw.Table, rw.Key, rw.Value, rw.RefTable, rw.RefKey)
+				return actionCheck{
+					archOK:    archObs.sharedRW[want],
+					archMsg:   fmt.Sprintf("pre-send op %d shared_read_write (%s key=%d value=%q ref=%s/%d) missing or mismatched in backup archive", pre.Op, rw.Table, rw.Key, rw.Value, rw.RefTable, rw.RefKey),
+					checkRest: restObs != nil,
+					restOK:    restObs != nil && restObs.sharedRW[want],
+					restMsg:   fmt.Sprintf("pre-send op %d shared_read_write (%s key=%d value=%q ref=%s/%d) missing or mismatched in restored database", pre.Op, rw.Table, rw.Key, rw.Value, rw.RefTable, rw.RefKey),
 				}
-				if restObs != nil && !restObs.sharedRW[want] {
-					findings.AddViolation("OP-2", "pre-send op %d shared_read_write (%s key=%d value=%q ref=%s/%d) missing or mismatched in restored database", pre.Op, rw.Table, rw.Key, rw.Value, rw.RefTable, rw.RefKey)
-				}
-				return struct{}{}
 			},
-			OutboxEmit: func(ob history.BackupOutboxEmit) struct{} {
+			OutboxEmit: func(ob history.BackupOutboxEmit) actionCheck {
 				if cat.streamByName[ob.Stream] == nil {
-					findings.AddViolation("OP-2", "pre-send op %d references unknown outbox stream %q", pre.Op, ob.Stream)
-					return struct{}{}
+					return actionCheck{
+						catMissing: true,
+						catMsg:     fmt.Sprintf("pre-send op %d references unknown outbox stream %q", pre.Op, ob.Stream),
+					}
 				}
 				want := outboxEmitObs{tenant: ob.Tenant, dstTenant: ob.DstTenant, stream: ob.Stream, payload: ob.Payload}
-				if !archObs.outboxEmits[want] {
-					findings.AddViolation("OP-2", "pre-send op %d outbox_emit (%s %s->%s payload=%q) missing or mismatched in backup archive", pre.Op, ob.Stream, ob.Tenant, ob.DstTenant, ob.Payload)
+				return actionCheck{
+					archOK:  archObs.outboxEmits[want],
+					archMsg: fmt.Sprintf("pre-send op %d outbox_emit (%s %s->%s payload=%q) missing or mismatched in backup archive", pre.Op, ob.Stream, ob.Tenant, ob.DstTenant, ob.Payload),
 				}
-				return struct{}{}
 			},
-			ScheduleTrigger: func(tr history.BackupScheduleTrigger) struct{} {
+			ScheduleTrigger: func(tr history.BackupScheduleTrigger) actionCheck {
 				if cat.scheduleByName[tr.Schedule] == nil {
-					findings.AddViolation("OP-2", "pre-send op %d references unknown schedule %q", pre.Op, tr.Schedule)
-					return struct{}{}
+					return actionCheck{
+						catMissing: true,
+						catMsg:     fmt.Sprintf("pre-send op %d references unknown schedule %q", pre.Op, tr.Schedule),
+					}
 				}
-				if !archObs.manualTriggers[tr.Schedule] {
-					findings.AddViolation("OP-2", "pre-send op %d schedule_trigger (%s) missing manual tick in backup archive", pre.Op, tr.Schedule)
+				return actionCheck{
+					archOK:  archObs.manualTriggers[tr.Schedule],
+					archMsg: fmt.Sprintf("pre-send op %d schedule_trigger (%s) missing manual tick in backup archive", pre.Op, tr.Schedule),
 				}
-				return struct{}{}
 			},
 		})
-		if mk, ok := pre.Marker.Get(); ok {
-			want := markerObs{tenant: actionTenant(pre.Action), marker: mk}
-			if !archObs.markers[want] {
+		if ac.catMissing {
+			findings.AddViolation("OP-2", "%s", ac.catMsg)
+			continue
+		}
+		mk, hasMarker := pre.Marker.Get()
+		markerWant := markerObs{tenant: actionTenant(pre.Action), marker: mk}
+		markerInArch := hasMarker && archObs.markers[markerWant]
+		markerInRest := hasMarker && restObs != nil && restObs.markers[markerWant]
+		restInObs := ac.checkRest && ac.restOK
+		// An op that did not end OK may have crashed before committing, so
+		// leaving both marker and action data absent is valid; partial presence
+		// or mismatched data is still reported as OP-2.
+		if !okOps[pre.Op] && !ac.archOK && !restInObs && !markerInArch && !markerInRest {
+			continue
+		}
+		if !ac.archOK {
+			findings.AddViolation("OP-2", "%s", ac.archMsg)
+		}
+		if ac.checkRest && !ac.restOK {
+			findings.AddViolation("OP-2", "%s", ac.restMsg)
+		}
+		if sw, ok := ac.sharedWrite.Get(); ok {
+			finalSharedWrite[sharedKey{table: sw.Table, key: sw.Key}] = sw
+		}
+		if hasMarker {
+			if !markerInArch {
 				findings.AddViolation("OP-2", "pre-send op %d marker %d missing in backup archive", pre.Op, mk)
 			}
-			if restObs != nil && !restObs.markers[want] {
+			if restObs != nil && !markerInRest {
 				findings.AddViolation("OP-2", "pre-send op %d marker %d missing in restored database", pre.Op, mk)
 			}
 		}

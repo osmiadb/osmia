@@ -2,10 +2,12 @@ package backupcheck_test
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -16,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/test/harness/check/backupcheck"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -76,7 +79,25 @@ func mustRowPut(t *testing.T, tbl *catalog.Table, vals []types.Value) logentry.T
 	return logentry.TablePut{Key: row.Key(), Value: row.Value()}
 }
 
-func TestCheckPreSendCrashBeforeReplyCatchesCorruptedWAL(t *testing.T) {
+type preSendFixture struct {
+	t0          time.Time
+	layout      sqlmodel.TenantLayout
+	src         string
+	dst         string
+	srcShard    ids.ShardID
+	baseTypeID  ids.TenantTypeID
+	cfgTbl      *catalog.Table
+	outTbl      *catalog.Table
+	markerTbl   *catalog.Table
+	tnMarkerTbl *catalog.Table
+	evStream    *catalog.Stream
+	obStream    *catalog.Stream
+	sched       *catalog.Schedule
+	catalogMuts []logentry.Mutation
+}
+
+func newPreSendFixture(t *testing.T) preSendFixture {
+	t.Helper()
 	t0 := time.Date(2026, 6, 1, 9, 30, 0, 0, time.UTC)
 	layout := sqlmodel.DefaultTenantLayout()
 	src, dst, srcShard, _ := workload.BackupTenantPair(layout)
@@ -88,7 +109,6 @@ func TestCheckPreSendCrashBeforeReplyCatchesCorruptedWAL(t *testing.T) {
 		IsTenant: true,
 	}, types.Of(types.String))
 
-	// Build real descriptors matching BackupObjectSetupOps.
 	cfgTbl := catalog.NewTable(10)
 	cfgTbl.KeyVersion = catalog.NewTableKeyVersion
 	cfgK := mustCol(t, cfgTbl, "k", types.Of(types.Int64))
@@ -168,9 +188,39 @@ func TestCheckPreSendCrashBeforeReplyCatchesCorruptedWAL(t *testing.T) {
 		mustDescPut(t, sched), mustNamePut(t, workload.BackupSchedule, sched.Object()),
 	}
 
+	return preSendFixture{
+		t0:          t0,
+		layout:      layout,
+		src:         src,
+		dst:         dst,
+		srcShard:    srcShard,
+		baseTypeID:  baseTypeID,
+		cfgTbl:      cfgTbl,
+		outTbl:      outTbl,
+		markerTbl:   markerTbl,
+		tnMarkerTbl: tnMarkerTbl,
+		evStream:    evStream,
+		obStream:    obStream,
+		sched:       sched,
+		catalogMuts: catalogMuts,
+	}
+}
+
+type preSendFaults struct {
+	omitMarker5001 bool
+	outLabel       string
+	cfgLabel       string
+	evPayload      string
+	obPayload      string
+	omitTick       bool
+}
+
+func TestCheckPreSendCrashBeforeReplyCatchesCorruptedWAL(t *testing.T) {
+	fx := newPreSendFixture(t)
+
 	// Simulate commit -> crash before reply (EndRequest absent) -> JSONL truncation -> sidecar JSON round-trip.
 	fullEvents := []history.Event{
-		{Index: 0, Op: 0, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Life: 0, Tenant: opt.Some(src), Body: history.TransactionRequest{}}}},
+		{Index: 0, Op: 0, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Life: 0, Tenant: opt.Some(fx.src), Body: history.TransactionRequest{}}}},
 		{Index: 1, Op: 0, Worker: 0, Kind: history.StepEvent{Step: history.Step{SQL: "SELECT v FROM bk_cfg WHERE k = $p1", Params: []history.Value{history.Int64Value(0)}}}},
 		{Index: 2, Op: 0, Worker: 0, Kind: history.StepEvent{Step: history.Step{SQL: "INSERT INTO bk_out (k, cfg_k, seen_v, label) VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(0), history.Int64Value(0), history.Int64Value(99), history.StringValue("")}}}},
 		{Index: 3, Op: 0, Worker: 0, Kind: history.EndRequestEvent{Outcome: history.OK, Finish: opt.Some(history.FinishCommit)}},
@@ -189,35 +239,35 @@ func TestCheckPreSendCrashBeforeReplyCatchesCorruptedWAL(t *testing.T) {
 		Life: 0,
 		PreSend: []history.BackupPreSendRecord{
 			{
-				Index: 0, Life: 0, Op: 0, EventIndex: 0, SentAt: t0,
+				Index: 0, Life: 0, Op: 0, EventIndex: 0, SentAt: fx.t0,
 				Action: history.BackupPreSendAction{Kind: history.BackupSharedReadWrite{
-					Tenant: src, Table: workload.BackupTenantOutTable, Key: 0, Value: "", RefTable: workload.BackupSharedTable, RefKey: 0,
+					Tenant: fx.src, Table: workload.BackupTenantOutTable, Key: 0, Value: "", RefTable: workload.BackupSharedTable, RefKey: 0,
 				}},
 				Marker: opt.Some(int64(0)),
 			},
 			{
-				Index: 1, Life: 0, Op: 1, EventIndex: 3, SentAt: t0,
+				Index: 1, Life: 0, Op: 1, EventIndex: 3, SentAt: fx.t0,
 				Action: history.BackupPreSendAction{Kind: history.BackupTableWrite{
 					Table: workload.BackupSharedTable, Key: 1, Value: "cfg-v1",
 				}},
 				Marker: opt.Some(int64(5001)),
 			},
 			{
-				Index: 2, Life: 0, Op: 2, EventIndex: 4, SentAt: t0,
+				Index: 2, Life: 0, Op: 2, EventIndex: 4, SentAt: fx.t0,
 				Action: history.BackupPreSendAction{Kind: history.BackupStreamEmit{
-					Tenant: src, Stream: workload.BackupStream, Payload: "ev-payload",
+					Tenant: fx.src, Stream: workload.BackupStream, Payload: "ev-payload",
 				}},
 				Marker: opt.Some(int64(5002)),
 			},
 			{
-				Index: 3, Life: 0, Op: 3, EventIndex: 5, SentAt: t0,
+				Index: 3, Life: 0, Op: 3, EventIndex: 5, SentAt: fx.t0,
 				Action: history.BackupPreSendAction{Kind: history.BackupOutboxEmit{
-					Tenant: src, DstTenant: dst, Stream: workload.BackupOutboxStream, Payload: "ob-payload",
+					Tenant: fx.src, DstTenant: fx.dst, Stream: workload.BackupOutboxStream, Payload: "ob-payload",
 				}},
 				Marker: opt.Some(int64(5003)),
 			},
 			{
-				Index: 4, Life: 0, Op: 4, EventIndex: 6, SentAt: t0,
+				Index: 4, Life: 0, Op: 4, EventIndex: 6, SentAt: fx.t0,
 				Action: history.BackupPreSendAction{Kind: history.BackupScheduleTrigger{
 					Schedule: workload.BackupSchedule,
 				}},
@@ -238,92 +288,97 @@ func TestCheckPreSendCrashBeforeReplyCatchesCorruptedWAL(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	evCols, err := codec.EncodeEventColumns(evStream.Schema.Columns, []types.Value{
-		types.StringValue(src), types.StringValue("bk.job"), types.BytesValue("ev-payload"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	evBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{
-		EventID:      [16]byte{1},
-		Seq:          1,
-		EmittedAt:    ids.EpochMicrosOf(t0),
-		VisibleAt:    ids.EpochMicrosOf(t0),
-		HasTenant:    true,
-		TenantTypeID: baseTypeID,
-		Tenant:       src,
-		Payload:      logentry.NewEventBytes(evCols),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	obCols, err := codec.EncodeEventColumns(obStream.Schema.Columns, []types.Value{
-		types.StringValue(dst), types.StringValue("bk.ob"), types.BytesValue("ob-payload"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	obHour, ok := outboxkey.OutboxHour(ids.EpochMicrosOf(t0))
-	if !ok {
-		t.Fatal("OutboxHour returned false")
-	}
-	obKey, err := outboxkey.OutboxPayloadKey(
-		obHour,
-		outboxkey.OutboxGroup{Src: layout.Keyspace(src), Dst: layout.Keyspace(dst), Target: obStream.ID},
-		outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 1, EmitOrdinal: 0},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	obVal, err := outboxkey.EncodeOutboxPayload(outboxkey.OutboxPayload{
-		EventID:         [16]byte{2},
-		EmittedAtMicros: ids.EpochMicrosOf(t0),
-		CatalogVersion:  1,
-		OriginShardID:   srcShard,
-		Columns:         obCols,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	tickBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{
-		EventID:     [16]byte{3},
-		Seq:         1,
-		EmittedAt:   ids.EpochMicrosOf(t0),
-		VisibleAt:   ids.EpochMicrosOf(t0),
-		HasTick:     true,
-		ScheduledAt: t0.UnixMicro(),
-		Trigger:     logentry.TickManual,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	buildEntries := func(outLabel string) []backupcheck.PreSendEntry {
+	buildEntries := func(faults preSendFaults) []backupcheck.PreSendEntry {
+		evCols, err := codec.EncodeEventColumns(fx.evStream.Schema.Columns, []types.Value{
+			types.StringValue(fx.src), types.StringValue("bk.job"), types.BytesValue(faults.evPayload),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		evBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{
+			EventID:      [16]byte{1},
+			Seq:          1,
+			EmittedAt:    ids.EpochMicrosOf(fx.t0),
+			VisibleAt:    ids.EpochMicrosOf(fx.t0),
+			HasTenant:    true,
+			TenantTypeID: fx.baseTypeID,
+			Tenant:       fx.src,
+			Payload:      logentry.NewEventBytes(evCols),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		obCols, err := codec.EncodeEventColumns(fx.obStream.Schema.Columns, []types.Value{
+			types.StringValue(fx.dst), types.StringValue("bk.ob"), types.BytesValue(faults.obPayload),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		obHour, ok := outboxkey.OutboxHour(ids.EpochMicrosOf(fx.t0))
+		if !ok {
+			t.Fatal("OutboxHour returned false")
+		}
+		obKey, err := outboxkey.OutboxPayloadKey(
+			obHour,
+			outboxkey.OutboxGroup{Src: fx.layout.Keyspace(fx.src), Dst: fx.layout.Keyspace(fx.dst), Target: fx.obStream.ID},
+			outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 1, EmitOrdinal: 0},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		obVal, err := outboxkey.EncodeOutboxPayload(outboxkey.OutboxPayload{
+			EventID:         [16]byte{2},
+			EmittedAtMicros: ids.EpochMicrosOf(fx.t0),
+			CatalogVersion:  1,
+			OriginShardID:   fx.srcShard,
+			Columns:         obCols,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tickBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{
+			EventID:     [16]byte{3},
+			Seq:         1,
+			EmittedAt:   ids.EpochMicrosOf(fx.t0),
+			VisibleAt:   ids.EpochMicrosOf(fx.t0),
+			HasTick:     true,
+			ScheduledAt: fx.t0.UnixMicro(),
+			Trigger:     logentry.TickManual,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		globalMuts := []logentry.Mutation{
+			mustRowPut(t, fx.cfgTbl, []types.Value{types.Int64Value(1), types.Int64Value(99), types.StringValue(faults.cfgLabel)}),
+		}
+		if !faults.omitMarker5001 {
+			globalMuts = append(globalMuts, mustRowPut(t, fx.markerTbl, []types.Value{types.Int64Value(5001)}))
+		}
+		if !faults.omitTick {
+			globalMuts = append(globalMuts, logentry.StreamAppend{Stream: fx.sched.ID, Events: [][]byte{tickBytes}})
+		}
+		globalMuts = append(globalMuts, mustRowPut(t, fx.markerTbl, []types.Value{types.Int64Value(5004)}))
 		return []backupcheck.PreSendEntry{
-			{Shard: shardmap.MetaID, Time: backupfmt.UnixNanos(t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: t0, Mutations: catalogMuts}},
-			{Shard: shardmap.GlobalID, Time: backupfmt.UnixNanos(t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: t0, Mutations: []logentry.Mutation{
-				mustRowPut(t, cfgTbl, []types.Value{types.Int64Value(1), types.Int64Value(99), types.StringValue("cfg-v1")}),
-				mustRowPut(t, markerTbl, []types.Value{types.Int64Value(5001)}),
-				logentry.StreamAppend{Stream: sched.ID, Events: [][]byte{tickBytes}},
-				mustRowPut(t, markerTbl, []types.Value{types.Int64Value(5004)}),
-			}}},
-			{Shard: srcShard, Time: backupfmt.UnixNanos(t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: t0, Mutations: []logentry.Mutation{
-				mustRowPut(t, outTbl, []types.Value{types.StringValue(src), types.Int64Value(0), types.Int64Value(0), types.Int64Value(99), types.StringValue(outLabel)}),
-				mustRowPut(t, tnMarkerTbl, []types.Value{types.StringValue(src), types.Int64Value(0)}),
-				logentry.StreamAppend{Stream: evStream.ID, Events: [][]byte{evBytes}},
-				mustRowPut(t, tnMarkerTbl, []types.Value{types.StringValue(src), types.Int64Value(5002)}),
+			{Shard: shardmap.MetaID, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: fx.t0, Mutations: fx.catalogMuts}},
+			{Shard: shardmap.GlobalID, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: fx.t0, Mutations: globalMuts}},
+			{Shard: fx.srcShard, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: fx.t0, Mutations: []logentry.Mutation{
+				mustRowPut(t, fx.outTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(0), types.Int64Value(0), types.Int64Value(99), types.StringValue(faults.outLabel)}),
+				mustRowPut(t, fx.tnMarkerTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(0)}),
+				logentry.StreamAppend{Stream: fx.evStream.ID, Events: [][]byte{evBytes}},
+				mustRowPut(t, fx.tnMarkerTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(5002)}),
 				logentry.TablePut{Key: obKey, Value: obVal},
-				mustRowPut(t, tnMarkerTbl, []types.Value{types.StringValue(src), types.Int64Value(5003)}),
+				mustRowPut(t, fx.tnMarkerTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(5003)}),
 			}}},
 		}
 	}
 
+	clean := preSendFaults{cfgLabel: "cfg-v1", evPayload: "ev-payload", obPayload: "ob-payload"}
 	var goodFindings checkcore.Findings
 	if err := backupcheck.CheckPreSend(backupcheck.PreSendInput{
 		Prefix:   prefix,
-		Layout:   layout,
-		Entries:  buildEntries(""),
-		CutTime:  opt.Some(backupfmt.UnixNanos(t0.UnixNano())),
+		Layout:   fx.layout,
+		Entries:  buildEntries(clean),
+		CutTime:  opt.Some(backupfmt.UnixNanos(fx.t0.UnixNano())),
 		Findings: &goodFindings,
 	}); err != nil {
 		t.Fatalf("CheckPreSend(good): %v", err)
@@ -332,18 +387,250 @@ func TestCheckPreSendCrashBeforeReplyCatchesCorruptedWAL(t *testing.T) {
 		t.Fatalf("CheckPreSend(good) reported unexpected violations: %+v", vs)
 	}
 
-	var badFindings checkcore.Findings
-	if err := backupcheck.CheckPreSend(backupcheck.PreSendInput{
-		Prefix:   prefix,
-		Layout:   layout,
-		Entries:  buildEntries("corrupted-value"),
-		CutTime:  opt.Some(backupfmt.UnixNanos(t0.UnixNano())),
-		Findings: &badFindings,
-	}); err != nil {
-		t.Fatalf("CheckPreSend(corrupted): %v", err)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*preSendFaults)
+		want   string
+	}{
+		{"marker", func(f *preSendFaults) { f.omitMarker5001 = true }, "marker 5001"},
+		{"shared_read_write", func(f *preSendFaults) { f.outLabel = "corrupted-value" }, "shared_read_write"},
+		{"table_write", func(f *preSendFaults) { f.cfgLabel = "cfg-corrupted" }, "table_write"},
+		{"stream_emit", func(f *preSendFaults) { f.evPayload = "ev-corrupted" }, "stream_emit"},
+		{"outbox_emit", func(f *preSendFaults) { f.obPayload = "ob-corrupted" }, "outbox_emit"},
+		{"schedule_trigger", func(f *preSendFaults) { f.omitTick = true }, "schedule_trigger"},
+	} {
+		t.Run("corrupted_"+tc.name, func(t *testing.T) {
+			faults := clean
+			tc.mutate(&faults)
+			var badFindings checkcore.Findings
+			if err := backupcheck.CheckPreSend(backupcheck.PreSendInput{
+				Prefix:   prefix,
+				Layout:   fx.layout,
+				Entries:  buildEntries(faults),
+				CutTime:  opt.Some(backupfmt.UnixNanos(fx.t0.UnixNano())),
+				Findings: &badFindings,
+			}); err != nil {
+				t.Fatalf("CheckPreSend(%s): %v", tc.name, err)
+			}
+			vs := badFindings.Violations()
+			if len(vs) != 1 || vs[0].Invariant != "OP-2" || !strings.Contains(vs[0].Message, tc.want) {
+				t.Fatalf("CheckPreSend(%s) violations = %+v, want 1 OP-2 containing %q", tc.name, vs, tc.want)
+			}
+		})
 	}
-	vs := badFindings.Violations()
-	if len(vs) != 1 || vs[0].Invariant != "OP-2" || !strings.Contains(vs[0].Message, "shared_read_write") {
-		t.Fatalf("CheckPreSend(corrupted) violations = %+v, want 1 OP-2 shared_read_write mismatch", vs)
+}
+
+func TestCheckPreSendUnendedOpOutcomes(t *testing.T) {
+	fx := newPreSendFixture(t)
+	buildPrefix := func(okEnded bool) history.BackupPrefix {
+		op := history.Op{ID: 0, Outcome: history.Unknown, Ended: -1}
+		var unended []int
+		if okEnded {
+			op.Outcome = history.OK
+			op.Ended = 1
+		} else {
+			unended = []int{0}
+		}
+		return history.BackupPrefix{
+			Ops:        []history.Op{op},
+			UnendedOps: unended,
+			PreSendByOp: map[int][]history.BackupPreSendRecord{
+				0: {{
+					Index: 0, Life: 0, Op: 0, EventIndex: 0, SentAt: fx.t0,
+					Action: history.BackupPreSendAction{Kind: history.BackupSharedReadWrite{
+						Tenant: fx.src, Table: workload.BackupTenantOutTable, Key: 0, Value: "u-v1", RefTable: workload.BackupSharedTable, RefKey: 1,
+					}},
+					Marker: opt.Some(int64(5010)),
+				}},
+			},
+		}
 	}
+
+	for _, tc := range []struct {
+		name      string
+		okEnded   bool
+		hasMarker bool
+		dataLabel opt.Val[string]
+		wantMsg   string
+	}{
+		{"crash_before_commit_both_absent", false, false, opt.None[string](), ""},
+		{"partial_marker_only", false, true, opt.None[string](), "shared_read_write"},
+		{"partial_data_only", false, false, opt.Some("u-v1"), "marker 5010"},
+		{"partial_marker_with_mismatched_data", false, true, opt.Some("wrong"), "shared_read_write"},
+		{"crash_after_commit_both_present", false, true, opt.Some("u-v1"), ""},
+		{"ok_ended_both_absent_fails", true, false, opt.None[string](), "shared_read_write"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var muts []logentry.Mutation
+			if tc.hasMarker {
+				muts = append(muts, mustRowPut(t, fx.tnMarkerTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(5010)}))
+			}
+			if lbl, ok := tc.dataLabel.Get(); ok {
+				muts = append(muts, mustRowPut(t, fx.outTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(0), types.Int64Value(1), types.Int64Value(99), types.StringValue(lbl)}))
+			}
+			entries := []backupcheck.PreSendEntry{
+				{Shard: shardmap.MetaID, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: fx.t0, Mutations: fx.catalogMuts}},
+				{Shard: fx.srcShard, Time: backupfmt.UnixNanos(fx.t0.UnixNano()), Entry: logentry.Entry{LSN: 1, LeaderTime: fx.t0, Mutations: muts}},
+			}
+			var f checkcore.Findings
+			if err := backupcheck.CheckPreSend(backupcheck.PreSendInput{
+				Prefix:   buildPrefix(tc.okEnded),
+				Layout:   fx.layout,
+				Entries:  entries,
+				CutTime:  opt.Some(backupfmt.UnixNanos(fx.t0.UnixNano())),
+				Findings: &f,
+			}); err != nil {
+				t.Fatalf("CheckPreSend: %v", err)
+			}
+			vs := f.Violations()
+			if tc.wantMsg == "" {
+				if len(vs) != 0 {
+					t.Fatalf("unexpected violations: %+v", vs)
+				}
+				return
+			}
+			if !slices.ContainsFunc(vs, func(v history.Violation) bool {
+				return v.Invariant == "OP-2" && strings.Contains(v.Message, tc.wantMsg)
+			}) {
+				t.Fatalf("violations = %+v, want OP-2 containing %q", vs, tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestCheckRestoreWithPrefix(t *testing.T) {
+	fx := newPreSendFixture(t)
+	sm := shardmap.Default()
+	oldID := testDBID(t, "019512ef-0000-7000-8000-000000000101")
+	newID := testDBID(t, "019512ef-0000-7000-8000-000000000102")
+	tBase := backupfmt.UnixNanos(fx.t0.UnixNano())
+	tSafe := backupfmt.UnixNanos(fx.t0.Add(time.Minute).UnixNano())
+
+	prefix := history.BackupPrefix{
+		Ops: []history.Op{
+			{ID: 0, Outcome: history.OK, Ended: 1},
+			{ID: 1, Outcome: history.OK, Ended: 3},
+		},
+		PreSendByOp: map[int][]history.BackupPreSendRecord{
+			0: {{
+				Index: 0, Life: 0, Op: 0, EventIndex: 0, SentAt: fx.t0,
+				Action: history.BackupPreSendAction{Kind: history.BackupTableWrite{
+					Table: workload.BackupSharedTable, Key: 1, Value: "cfg-v1",
+				}},
+				Marker: opt.Some(int64(5001)),
+			}},
+			1: {{
+				Index: 1, Life: 0, Op: 1, EventIndex: 2, SentAt: fx.t0,
+				Action: history.BackupPreSendAction{Kind: history.BackupSharedReadWrite{
+					Tenant: fx.src, Table: workload.BackupTenantOutTable, Key: 0, Value: "out-v1", RefTable: workload.BackupSharedTable, RefKey: 1,
+				}},
+				Marker: opt.Some(int64(5002)),
+			}},
+		},
+	}
+
+	buildArchive := func(outLabel string) map[string][]byte {
+		baseMut := map[ids.ShardID][]logentry.Mutation{
+			shardmap.MetaID: fx.catalogMuts,
+			shardmap.GlobalID: {
+				mustRowPut(t, fx.cfgTbl, []types.Value{types.Int64Value(1), types.Int64Value(99), types.StringValue("cfg-v1")}),
+				mustRowPut(t, fx.markerTbl, []types.Value{types.Int64Value(5001)}),
+			},
+			fx.srcShard: {
+				mustRowPut(t, fx.outTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(0), types.Int64Value(1), types.Int64Value(99), types.StringValue(outLabel)}),
+				mustRowPut(t, fx.tnMarkerTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(5002)}),
+			},
+		}
+		return buildSynthArchiveWith(t, oldID, sm, baseMut, nil, nil, tBase, tSafe)
+	}
+
+	t.Run("clean", func(t *testing.T) {
+		objs := buildArchive("out-v1")
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		f := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: objs,
+			RestoredFS:     fsys,
+			RestoredDir:    dir,
+			NewDBID:        newID,
+			Mode:           backupcheck.ModeRestore{},
+			Prefix:         opt.Some(prefix),
+			Layout:         fx.layout,
+			Findings:       f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if vs := f.Violations(); len(vs) != 0 {
+			t.Fatalf("unexpected violations: %+v", vs)
+		}
+	})
+
+	t.Run("archive_corruption", func(t *testing.T) {
+		// Both archive and restored DB carry the corrupted label so compareShard
+		// passes and only pre-send archive verification catches OP-2.
+		objs := buildArchive("arch-corrupted")
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		f := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: objs,
+			RestoredFS:     fsys,
+			RestoredDir:    dir,
+			NewDBID:        newID,
+			Mode:           backupcheck.ModeRestore{},
+			Prefix:         opt.Some(prefix),
+			Layout:         fx.layout,
+			Findings:       f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		vs := f.Violations()
+		if !slices.ContainsFunc(vs, func(v history.Violation) bool {
+			return v.Invariant == "OP-2" && strings.Contains(v.Message, "shared_read_write") && strings.Contains(v.Message, "missing or mismatched in backup archive")
+		}) {
+			t.Fatalf("violations = %+v, want OP-2 shared_read_write archive mismatch", vs)
+		}
+	})
+
+	t.Run("restored_corruption", func(t *testing.T) {
+		objs := buildArchive("out-v1")
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+			if sid != fx.srcShard {
+				return
+			}
+			next := m.AppliedLSN() + 1
+			enc, err := logentry.EncodeEntry(logentry.Entry{
+				LSN:            next,
+				LeaderTime:     fx.t0,
+				CatalogVersion: m.CatalogVersion(),
+				Mutations: []logentry.Mutation{
+					mustRowPut(t, fx.outTbl, []types.Value{types.StringValue(fx.src), types.Int64Value(0), types.Int64Value(1), types.Int64Value(99), types.StringValue("restored-corrupted")}),
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Apply(next, enc); err != nil {
+				t.Fatal(err)
+			}
+		}, 0)
+		f := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: objs,
+			RestoredFS:     fsys,
+			RestoredDir:    dir,
+			NewDBID:        newID,
+			Mode:           backupcheck.ModeRestore{},
+			Prefix:         opt.Some(prefix),
+			Layout:         fx.layout,
+			Findings:       f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		vs := f.Violations()
+		if !slices.ContainsFunc(vs, func(v history.Violation) bool {
+			return v.Invariant == "OP-2" && strings.Contains(v.Message, "shared_read_write") && strings.Contains(v.Message, "missing or mismatched in restored database")
+		}) {
+			t.Fatalf("violations = %+v, want OP-2 shared_read_write restored database mismatch", vs)
+		}
+	})
 }

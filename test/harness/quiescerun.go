@@ -41,6 +41,21 @@ func (d *quiesceDrive) marker() int64 {
 	return m
 }
 
+func (d *quiesceDrive) sendOps(ctx context.Context, client *serverClient, rec *recorder, w, life int, label string, ops []workload.TxOp) error {
+	for i, op := range ops {
+		end, _, err := client.sendOpEnd(ctx, life, w, op, "", rec)
+		if err != nil {
+			return err
+		}
+		if len(d.defects) == 0 && end.Outcome != history.OK {
+			reason, _ := end.Reason.Get()
+			errMsg, _ := end.Error.Get()
+			return fmt.Errorf("life %d %s op %d failed: outcome=%s reason=%s error=%s", life, label, i, end.Outcome, reason, errMsg)
+		}
+	}
+	return nil
+}
+
 func (d *quiesceDrive) controlBG(ctx context.Context, db controlDB, rec *recorder, w, life int, action string, wantChanged bool) error {
 	ctrl, err := sendControlSQL(ctx, db, rec, w, life, action, workload.KindBackground, "", action+" "+workload.KindBackground)
 	if err != nil {
@@ -217,7 +232,7 @@ func (d *quiesceDrive) runLife0(ctx context.Context, srv scriptServer) error {
 			workload.MarkerStepIn(d.src, d.marker()),
 		))
 	}
-	if err := sendAll(ctx, srv.addr, history.EntryGRPC, srv.auth, 0, 0, preOps, srv.rec); err != nil {
+	if err := d.sendOps(ctx, client, srv.rec, 0, 0, "pre-pause", preOps); err != nil {
 		return err
 	}
 	if err := cw.open(ctx); err != nil {
@@ -262,7 +277,7 @@ func (d *quiesceDrive) runLife0(ctx context.Context, srv scriptServer) error {
 		),
 		workload.BackupTriggerScheduleOp(d.marker()),
 	}
-	if err := sendAll(ctx, srv.addr, history.EntryGRPC, srv.auth, 0, 0, pausedOps, srv.rec); err != nil {
+	if err := d.sendOps(ctx, client, srv.rec, 0, 0, "paused", pausedOps); err != nil {
 		return err
 	}
 	if err := d.advance(srv.ctl, 2*time.Minute); err != nil {
@@ -321,7 +336,7 @@ func (d *quiesceDrive) runRestart(ctx context.Context, srv scriptServer, life in
 			return err
 		}
 		op := workload.BackupTriggerScheduleOp(d.marker())
-		if err := sendAll(ctx, srv.addr, history.EntryGRPC, srv.auth, life, 0, []workload.TxOp{op}, srv.rec); err != nil {
+		if err := d.sendOps(ctx, client, srv.rec, 0, life, "quiesce-trigger", []workload.TxOp{op}); err != nil {
 			return err
 		}
 		if err := d.advance(srv.ctl, time.Minute); err != nil {

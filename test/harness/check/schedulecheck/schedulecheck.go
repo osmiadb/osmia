@@ -646,7 +646,7 @@ func (sc *Checker) checkLiquidation(add func(invariant, format string, args ...a
 	if active == nil {
 		active = next
 	}
-	if n := uint64(len(times)); n != missed+still || n > 0 && st.LastScheduledMicros != last.LastScheduledMicros {
+	if n := uint64(len(times)); n != missed+still || st.HasLastScheduled != last.HasLastScheduled || st.LastScheduledMicros != last.LastScheduledMicros {
 		add("CR-3", "ends the rule %q in %s, and counts its scheduled times after %s as %d missed and %d still running up to %s, and the rule has %d such times up to %s", active.def.Cron, active.def.TimeZone, checkcore.MicrosText(baseline(active, oldControl.ScheduleResumeMicros, old)), missed, still, checkcore.MicrosText(int64(st.LastScheduledMicros)), n, checkcore.MicrosText(int64(last.LastScheduledMicros)))
 	}
 	if still > 1 {

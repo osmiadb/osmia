@@ -136,6 +136,9 @@ func (a BackupPreSendAction) Validate() error {
 			if w.Table == "" {
 				return errors.New("table_write pre-send action has empty table")
 			}
+			if tenant, ok := w.Tenant.Get(); ok && tenant == "" {
+				return errors.New("table_write pre-send action has empty tenant")
+			}
 			return nil
 		},
 		StreamEmit: func(e BackupStreamEmit) error {
@@ -306,14 +309,16 @@ const (
 type RestoreModePlain struct{}
 
 // RestoreModeQuiesced rewrites Meta's database_id and sets background_paused.
+// PausedAt is present for published restores and absent for refused restores.
 type RestoreModeQuiesced struct {
-	PausedAt ids.EpochMicros `json:"paused_at"`
+	PausedAt opt.Val[ids.EpochMicros] `json:"paused_at,omitzero"`
 }
 
 // RestoreModeClone rewrites Meta's database_id, sets background_paused, and
-// clears auth keys across all shards.
+// clears auth keys across all shards. PausedAt is present for published
+// restores and absent for refused restores.
 type RestoreModeClone struct {
-	PausedAt ids.EpochMicros `json:"paused_at"`
+	PausedAt opt.Val[ids.EpochMicros] `json:"paused_at,omitzero"`
 }
 
 func (RestoreModePlain) restoreModeKind()    {}
@@ -352,8 +357,8 @@ type restoreModePlainWire struct {
 }
 
 type restoreModePausedWire struct {
-	Kind     string           `json:"kind"`
-	PausedAt *ids.EpochMicros `json:"paused_at"`
+	Kind     string                   `json:"kind"`
+	PausedAt opt.Val[ids.EpochMicros] `json:"paused_at,omitzero"`
 }
 
 // MarshalJSON encodes m as a tagged JSON object.
@@ -369,19 +374,19 @@ func (m RestoreMode) MarshalJSON() ([]byte, error) {
 		},
 		Quiesced: func(q RestoreModeQuiesced) func() ([]byte, error) {
 			return func() ([]byte, error) {
-				return json.Marshal(restoreModePausedWire{Kind: restoreModeKindQuiesced, PausedAt: new(q.PausedAt)}, json.Deterministic(true))
+				return json.Marshal(restoreModePausedWire{Kind: restoreModeKindQuiesced, PausedAt: q.PausedAt}, json.Deterministic(true))
 			}
 		},
 		Clone: func(c RestoreModeClone) func() ([]byte, error) {
 			return func() ([]byte, error) {
-				return json.Marshal(restoreModePausedWire{Kind: restoreModeKindClone, PausedAt: new(c.PausedAt)}, json.Deterministic(true))
+				return json.Marshal(restoreModePausedWire{Kind: restoreModeKindClone, PausedAt: c.PausedAt}, json.Deterministic(true))
 			}
 		},
 	})()
 }
 
 // UnmarshalJSON decodes a tagged JSON restore mode, rejecting unknown or
-// cross-variant fields and missing paused_at.
+// cross-variant fields.
 func (m *RestoreMode) UnmarshalJSON(data []byte) error {
 	var head struct {
 		Kind string `json:"kind"`
@@ -402,20 +407,14 @@ func (m *RestoreMode) UnmarshalJSON(data []byte) error {
 		if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
 			return err
 		}
-		if w.PausedAt == nil {
-			return errors.New("quiesced restore mode requires paused_at")
-		}
-		m.Kind = RestoreModeQuiesced{PausedAt: *w.PausedAt}
+		m.Kind = RestoreModeQuiesced{PausedAt: w.PausedAt}
 		return nil
 	case restoreModeKindClone:
 		var w restoreModePausedWire
 		if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
 			return err
 		}
-		if w.PausedAt == nil {
-			return errors.New("clone restore mode requires paused_at")
-		}
-		m.Kind = RestoreModeClone{PausedAt: *w.PausedAt}
+		m.Kind = RestoreModeClone{PausedAt: w.PausedAt}
 		return nil
 	default:
 		return fmt.Errorf("restore observation mode has kind %q", head.Kind)
@@ -502,8 +501,8 @@ func (o RestoreOutcome) Validate() error {
 			return nil
 		},
 		RefusedGap: func(g RestoreRefusedGap) error {
-			if g.Error == "" || g.Shard == "" || g.Last < g.First {
-				return errors.New("refused_gap restore outcome requires error, shard, and first <= last")
+			if g.Error == "" || g.Shard == "" || g.First == 0 || g.Last < g.First {
+				return errors.New("refused_gap restore outcome requires error, shard, first > 0, and first <= last")
 			}
 			return nil
 		},
@@ -636,8 +635,8 @@ type RestoreObservation struct {
 
 func (RestoreObservation) backupObservationKind() {}
 
-// Validate checks that r has non-negative positions and valid sealed Mode and
-// Outcome fields.
+// Validate checks that r has non-negative positions, valid sealed Mode and
+// Outcome fields, and paused_at presence consistent with the restore outcome.
 func (r RestoreObservation) Validate() error {
 	if r.Life < 0 || r.At < 0 {
 		return fmt.Errorf("restore observation has negative position (life=%d, at=%d)", r.Life, r.At)
@@ -645,7 +644,39 @@ func (r RestoreObservation) Validate() error {
 	if err := r.Mode.Validate(); err != nil {
 		return err
 	}
-	return r.Outcome.Validate()
+	if err := r.Outcome.Validate(); err != nil {
+		return err
+	}
+	pausedAt := r.Mode.Match(RestoreModeCases[opt.Val[ids.EpochMicros]]{
+		Plain:    func(RestoreModePlain) opt.Val[ids.EpochMicros] { return opt.None[ids.EpochMicros]() },
+		Quiesced: func(q RestoreModeQuiesced) opt.Val[ids.EpochMicros] { return q.PausedAt },
+		Clone:    func(c RestoreModeClone) opt.Val[ids.EpochMicros] { return c.PausedAt },
+	})
+	isPausedMode := r.Mode.Match(RestoreModeCases[bool]{
+		Plain:    func(RestoreModePlain) bool { return false },
+		Quiesced: func(RestoreModeQuiesced) bool { return true },
+		Clone:    func(RestoreModeClone) bool { return true },
+	})
+	return r.Outcome.Match(RestoreOutcomeCases[error]{
+		Published: func(RestorePublished) error {
+			if isPausedMode && !pausedAt.IsSome() {
+				return errors.New("published quiesced or clone restore requires paused_at")
+			}
+			return nil
+		},
+		RefusedGap: func(RestoreRefusedGap) error {
+			if pausedAt.IsSome() {
+				return errors.New("refused_gap restore must not set paused_at")
+			}
+			return nil
+		},
+		RefusedArchive: func(RestoreRefusedArchive) error {
+			if pausedAt.IsSome() {
+				return errors.New("refused_archive restore must not set paused_at")
+			}
+			return nil
+		},
+	})
 }
 
 // QuiesceObservation records one background-pause interval observed during a

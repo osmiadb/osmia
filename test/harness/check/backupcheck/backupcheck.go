@@ -395,24 +395,13 @@ func CheckRestore(in Input) (retErr error) {
 	restoredOutbox := newRestoredOutboxState()
 
 	prefix, hasPrefix := in.Prefix.Get()
-	var (
-		preCat  *preSendCatalog
-		archObs *observedBackupState
-		restObs *observedBackupState
-	)
+	var preSend *preSendVerifier
 	if hasPrefix {
-		preCat = newPreSendCatalog()
-		if err := preCat.ingestMachine(refMachines[shardmap.MetaID]); err != nil {
-			in.Findings.AddViolation("OP-2", "scan reference meta catalog for pre-send check: %v", err)
-			return nil
-		}
-		archObs = newObservedBackupState()
-		restObs = newObservedBackupState()
+		preSend = newPreSendVerifier(in.Layout, opt.Some(cutTime))
+		archMachines := make([]*statemachine.Machine, 0, len(finalShards))
+		var archEntries []PreSendEntry
 		for _, sid := range finalShards {
-			if err := archObs.ingestMachine(preCat, in.Layout, refMachines[sid]); err != nil {
-				in.Findings.AddViolation("OP-2", "scan reference shard %q for pre-send check: %v", sid, err)
-				return nil
-			}
+			archMachines = append(archMachines, refMachines[sid])
 			for _, sp := range arch.wals[sid] {
 				frames, derr := decodeWAL(sp.data)
 				if derr != nil {
@@ -428,12 +417,18 @@ func CheckRestore(in Input) (retErr error) {
 						in.Findings.AddViolation("OP-2", "decode shard %q LSN %d for pre-send check: %v", sid, fr.meta.LSN, eerr)
 						return nil
 					}
-					if ierr := archObs.ingestMutations(preCat, in.Layout, ent.Mutations); ierr != nil {
-						in.Findings.AddViolation("OP-2", "inspect shard %q LSN %d for pre-send check: %v", sid, fr.meta.LSN, ierr)
-						return nil
-					}
+					archEntries = append(archEntries, PreSendEntry{Shard: sid, Time: fr.meta.Time, Entry: ent})
 				}
 			}
+		}
+		catErr, obsErr := preSend.ingestArchive([]*statemachine.Machine{refMachines[shardmap.MetaID]}, archMachines, archEntries)
+		if catErr != nil {
+			in.Findings.AddViolation("OP-2", "scan reference meta catalog for pre-send check: %v", catErr)
+			return nil
+		}
+		if obsErr != nil {
+			in.Findings.AddViolation("OP-2", "scan reference archive for pre-send check: %v", obsErr)
+			return nil
 		}
 	}
 
@@ -462,8 +457,8 @@ func CheckRestore(in Input) (retErr error) {
 		if err := collectRestoredOutboxState(gotM, restoredOutbox); err != nil {
 			in.Findings.AddViolation("EV-11", "scan restored outbox state on shard %q: %v", sid, err)
 		}
-		if hasPrefix {
-			if err := restObs.ingestMachine(preCat, in.Layout, gotM); err != nil {
+		if preSend != nil {
+			if err := preSend.ingestRestored(gotM); err != nil {
 				in.Findings.AddViolation("OP-2", "scan restored shard %q for pre-send check: %v", sid, err)
 			}
 		}
@@ -471,8 +466,8 @@ func CheckRestore(in Input) (retErr error) {
 			return fmt.Errorf("backupcheck: close restored shard %q: %w", sid, cerr)
 		}
 	}
-	if hasPrefix {
-		verifyPreSend(prefix, opt.Some(cutTime), preCat, archObs, restObs, in.Findings)
+	if preSend != nil {
+		preSend.verify(prefix, in.Findings)
 	}
 
 	if err := checkSeededWAL(in.Findings, in.RestoredFS, in.RestoredDir, restoredMem, finalShards, wantSeed); err != nil {

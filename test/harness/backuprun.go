@@ -396,7 +396,7 @@ func executeBackupFaultRun(
 	if rerr != nil {
 		obsMode := history.RestoreMode{Kind: history.RestoreModePlain{}}
 		if opts.Quiesce {
-			obsMode = history.RestoreMode{Kind: history.RestoreModeQuiesced{PausedAt: 0}}
+			obsMode = history.RestoreMode{Kind: history.RestoreModeQuiesced{PausedAt: opt.None[ids.EpochMicros]()}}
 		}
 		if gap, ok := errors.AsType[*backup.LSNGapError](rerr); ok {
 			sidecar.Observations = append(sidecar.Observations, history.BackupObservation{
@@ -447,7 +447,7 @@ func executeBackupFaultRun(
 	if opts.Quiesce {
 		pa := ids.EpochMicrosOf(restoreRes.CutTime)
 		mode = backupcheck.ModeRestoreQuiesced{PausedAt: pa}
-		obsMode = history.RestoreMode{Kind: history.RestoreModeQuiesced{PausedAt: pa}}
+		obsMode = history.RestoreMode{Kind: history.RestoreModeQuiesced{PausedAt: opt.Some(pa)}}
 	}
 	sidecar.Observations = append(sidecar.Observations, history.BackupObservation{
 		Kind: history.RestoreObservation{

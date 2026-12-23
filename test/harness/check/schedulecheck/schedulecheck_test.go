@@ -1007,4 +1007,69 @@ func TestScheduleCheckBackgroundPauseLiquidationAndResumeBaseline(t *testing.T) 
 			})
 		}
 	})
+
+	t.Run("create sync moving last_scheduled with 0 due times reports CR-3", func(t *testing.T) {
+		h := newSchedHist(t)
+		d := h.def
+		d.Anchor = catalog.StampAt(ids.EpochMicrosOf(h.at(0, 10)))
+		h.def = d
+		h.entry(string(shardmap.MetaID), h.at(0, 10), -1, ApplyChanges{
+			ScheduleNames: map[string]catalog.ObjectID{"s": cronSchedID},
+			Schedules:     map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d},
+		})
+		bad := streamkey.ScheduleState{
+			HasLastScheduled:    true,
+			LastScheduledMicros: ids.EpochMicros(h.at(0, 20).UnixMicro()),
+		}
+		h.entry(string(shardmap.GlobalID), h.at(0, 20), -1, ApplyChanges{
+			Schedules:  map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d},
+			SchedState: putState(bad),
+		})
+		if vs := h.violations("CR-3"); len(vs) != 1 {
+			t.Fatalf("violations = %v, want 1 CR-3", h.violations(""))
+		}
+	})
+
+	t.Run("background pause moving last_scheduled with 0 due times reports CR-3", func(t *testing.T) {
+		h := newSchedHist(t)
+		h.create(h.at(0, 10))
+		bad := streamkey.ScheduleState{
+			HasLastScheduled:    true,
+			LastScheduledMicros: ids.EpochMicros(h.at(0, 20).UnixMicro()),
+		}
+		h.entry(string(shardmap.GlobalID), h.at(0, 30), -1, ApplyChanges{
+			SchedState:   putState(bad),
+			ControlState: pausedCtrl(h.at(0, 30), opt.None[ids.EpochMicros]()),
+		})
+		if vs := h.violations("CR-3"); len(vs) != 1 {
+			t.Fatalf("violations = %v, want 1 CR-3", h.violations(""))
+		}
+	})
+
+	t.Run("pause then resume then pause floors liquidation at resume time", func(t *testing.T) {
+		h := newSchedHist(t)
+		h.create(h.at(0, 10))
+		// First pause at 0:30 has 0 due times.
+		h.entry(string(shardmap.GlobalID), h.at(0, 30), -1, ApplyChanges{
+			ControlState: pausedCtrl(h.at(0, 30), opt.None[ids.EpochMicros]()),
+		})
+		// Resume at 3:30 establishes ScheduleResumeMicros = 3:30.
+		h.entry(string(shardmap.GlobalID), h.at(3, 30), -1, ApplyChanges{
+			ControlState: resumedCtrl(h.at(3, 30)),
+		})
+		// Second pause at 5:30 must liquidate only minutes 4 and 5 (not 1, 2, 3).
+		st := streamkey.ScheduleState{
+			HasLastScheduled:    true,
+			LastScheduledMicros: ids.EpochMicros(h.at(5, 0).UnixMicro()),
+			SkippedMissedCount:  2,
+			LastSkipReason:      streamkey.SkipMissed,
+		}
+		h.entry(string(shardmap.GlobalID), h.at(5, 30), -1, ApplyChanges{
+			SchedState:   putState(st),
+			ControlState: pausedCtrl(h.at(5, 30), opt.Some(ids.EpochMicrosOf(h.at(3, 30)))),
+		})
+		if vs := h.violations(""); len(vs) != 0 {
+			t.Fatalf("unexpected violations on pause->resume->pause: %v", vs)
+		}
+	})
 }

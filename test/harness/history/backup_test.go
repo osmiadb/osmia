@@ -108,7 +108,7 @@ func TestBackupSidecarRoundTripAndRejectsInvalid(t *testing.T) {
 				Life:   2,
 				At:     4,
 				Target: opt.Some(backupfmt.UnixNanos(t0.UnixNano())),
-				Mode:   RestoreMode{Kind: RestoreModeQuiesced{PausedAt: ids.EpochMicros(t0.UnixMicro())}},
+				Mode:   RestoreMode{Kind: RestoreModeQuiesced{PausedAt: opt.Some(ids.EpochMicros(t0.UnixMicro()))}},
 				Outcome: RestoreOutcome{Kind: RestorePublished{
 					NewDBID:     dbID,
 					RestoredDir: "/tmp/restored",
@@ -117,7 +117,7 @@ func TestBackupSidecarRoundTripAndRejectsInvalid(t *testing.T) {
 			{Kind: RestoreObservation{
 				Life: 2,
 				At:   5,
-				Mode: RestoreMode{Kind: RestoreModeClone{PausedAt: 0}},
+				Mode: RestoreMode{Kind: RestoreModeClone{PausedAt: opt.None[ids.EpochMicros]()}},
 				Outcome: RestoreOutcome{Kind: RestoreRefusedGap{
 					Error: "gap",
 					Shard: shardmap.GlobalID,
@@ -164,13 +164,20 @@ func TestBackupSidecarRoundTripAndRejectsInvalid(t *testing.T) {
 		{"unknown observation kind", `{"life":0,"observations":[{"kind":"bogus"}]}`},
 		{"restore missing mode and outcome", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0}]}`},
 		{"restore plain with paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"restore","paused_at":1},"outcome":{"kind":"refused_archive","error":"x"}}]}`},
-		{"restore quiesced missing paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"quiesced"},"outcome":{"kind":"refused_archive","error":"x"}}]}`},
+		{"restore published quiesced missing paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"quiesced"},"outcome":{"kind":"published","new_db_id":"019512ef-0000-7000-8000-000000000901","restored_dir":"d"}}]}`},
+		{"restore published clone missing paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"clone"},"outcome":{"kind":"published","new_db_id":"019512ef-0000-7000-8000-000000000901","restored_dir":"d"}}]}`},
+		{"restore refused_gap quiesced with paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"quiesced","paused_at":0},"outcome":{"kind":"refused_gap","error":"g","shard":"global","first":1,"last":2}}]}`},
+		{"restore refused_gap clone with paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"clone","paused_at":123},"outcome":{"kind":"refused_gap","error":"g","shard":"global","first":1,"last":2}}]}`},
+		{"restore refused_archive quiesced with paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"quiesced","paused_at":123},"outcome":{"kind":"refused_archive","error":"x"}}]}`},
+		{"restore refused_archive clone with paused_at", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"clone","paused_at":0},"outcome":{"kind":"refused_archive","error":"x"}}]}`},
 		{"restore published with gap field", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"restore"},"outcome":{"kind":"published","new_db_id":"019512ef-0000-7000-8000-000000000901","restored_dir":"d","shard":"global"}}]}`},
+		{"restore refused_gap zero first", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"restore"},"outcome":{"kind":"refused_gap","error":"g","shard":"global","first":0,"last":2}}]}`},
 		{"restore refused_gap inverted range", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"restore"},"outcome":{"kind":"refused_gap","error":"g","shard":"global","first":5,"last":4}}]}`},
 		{"restore published zero db id", `{"life":0,"observations":[{"kind":"restore","life":0,"at":0,"mode":{"kind":"restore"},"outcome":{"kind":"published","new_db_id":"00000000-0000-0000-0000-000000000000","restored_dir":"d"}}]}`},
 		{"pre-send cross-variant field", `{"life":0,"pre_send":[{"index":0,"life":0,"op":0,"event_index":0,"action":{"kind":"schedule_trigger","schedule":"s","table":"t"}}]}`},
 		{"pre-send unknown action kind", `{"life":0,"pre_send":[{"index":0,"life":0,"op":0,"event_index":0,"action":{"kind":"not_an_action"}}]}`},
 		{"pre-send empty table", `{"life":0,"pre_send":[{"index":0,"life":0,"op":0,"event_index":0,"action":{"kind":"table_write","table":"","key":1,"value":"v"}}]}`},
+		{"pre-send empty tenant", `{"life":0,"pre_send":[{"index":0,"life":0,"op":0,"event_index":0,"action":{"kind":"table_write","tenant":"","table":"t","key":1,"value":"v"}}]}`},
 	} {
 		t.Run("reject "+tc.name, func(t *testing.T) {
 			if _, err := ReadBackupSidecar(strings.NewReader(tc.raw)); err == nil {

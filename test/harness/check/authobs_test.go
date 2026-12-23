@@ -527,6 +527,10 @@ func TestBuildAuthObsNotModelledSuppressesTX6(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	evStreamName, err := types.ParseName("stream", "ev")
+	if err != nil {
+		t.Fatal(err)
+	}
 	roleKey := catalog.RoleKey(appRole)
 	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: appRole})
 	if err != nil {
@@ -585,13 +589,16 @@ func TestBuildAuthObsNotModelledSuppressesTX6(t *testing.T) {
 	}
 	layout := sqlmodel.AuthTenantLayout()
 	ttID := catalog.ObjectID(layout.Base())
-	// Role holds all local table/schema privileges, NO ANY TENANT, and NO privilege on link targets.
+	evStreamID := catalog.ObjectID(layout.Base() + 1)
+	// Role holds all local table/schema/stream privileges, NO ANY TENANT, and NO privilege on link targets.
 	commits := []history.Commit{
 		encodeEntryCommit(t, 1, t0,
 			logentry.TablePut{Key: catalog.DescriptorKey(catalog.PublicID), Value: mustEncDesc(&catalog.Namespace{ID: catalog.PublicID})},
 			logentry.TablePut{Key: catalog.NameKey(catalog.NoNamespace, catalog.PublicName), Value: mustEncName(catalog.KindNamespace, catalog.PublicID)},
 			logentry.TablePut{Key: catalog.DescriptorKey(ttID), Value: mustEncDesc(&catalog.NominalType{ID: ttID, Base: types.Of(types.String), IsTenant: true})},
 			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, sqlmodel.TenantTypeName), Value: mustEncName(catalog.KindType, ttID)},
+			logentry.TablePut{Key: catalog.DescriptorKey(evStreamID), Value: mustEncDesc(&catalog.Stream{ID: evStreamID, OnFull: catalog.OnFullReject})},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "ev"), Value: mustEncName(catalog.KindStream, evStreamID)},
 			logentry.TablePut{Key: roleKey, Value: roleVal},
 			logentry.TablePut{Key: tokKey, Value: tokVal},
 			mustGrant(authz.PrivInsert, catalog.TableGrantTarget(pubSchema, tblName)),
@@ -599,6 +606,7 @@ func TestBuildAuthObsNotModelledSuppressesTX6(t *testing.T) {
 			mustGrant(authz.PrivDelete, catalog.TableGrantTarget(pubSchema, tblName)),
 			mustGrant(authz.PrivSelect, catalog.TableGrantTarget(pubSchema, tblName)),
 			mustGrant(authz.PrivSelect, catalog.TableGrantTarget(pubSchema, childName)),
+			mustGrant(authz.PrivEmit, catalog.StreamGrantTarget(pubSchema, evStreamName)),
 			mustGrant(authz.PrivCreate, catalog.SchemaGrantTarget(pubSchema)),
 			mustGrant(authz.PrivAlter, catalog.SchemaGrantTarget(pubSchema)),
 		),
@@ -613,13 +621,22 @@ func TestBuildAuthObsNotModelledSuppressesTX6(t *testing.T) {
 		{name: "any_tenant", tenant: opt.Some("t1"), sql: "INSERT INTO public.t (id) VALUES (1)"},
 		{name: "update_link_path", sql: "UPDATE public.t SET v = p.id WHERE id = 1"},
 		{name: "delete_link_path", sql: "DELETE FROM public.t WHERE p.id = 1"},
+		{name: "delete_returning_link_path", sql: "DELETE FROM public.t WHERE id = 1 RETURNING p.id"},
 		{name: "insert_select_link_path", sql: "INSERT INTO public.t (id) SELECT p.id FROM public.c"},
+		{name: "insert_returning_link_path", sql: "INSERT INTO public.t (id) VALUES (1) RETURNING p.id"},
+		{name: "insert_values_link_path", sql: "INSERT INTO public.t (id) VALUES (p.id)"},
+		{name: "insert_values_subquery", sql: "INSERT INTO public.t (id) VALUES ((SELECT max(id) FROM public.c))"},
 		{name: "returning_link_path", sql: "UPDATE public.t SET v = 1 WHERE id = 1 RETURNING p.id"},
+		{name: "emit_values_subquery", sql: "EMIT INTO public.ev (payload) VALUES ((SELECT max(note) FROM public.c))"},
+		{name: "emit_ordering_key_subquery", sql: "EMIT INTO public.ev (payload) VALUES ('x') ORDERING KEY (SELECT max(note) FROM public.c)"},
+		{name: "emit_returning_subquery", sql: "EMIT INTO public.ev (payload) VALUES ('x') RETURNING (SELECT max(note) FROM public.c)"},
+		{name: "create_table_ttl", sql: "CREATE TABLE public.t2 (id INT64, expires_at TIMESTAMP, PRIMARY KEY (id), TTL (expires_at))"},
 		{name: "create_stream_link", sql: "CREATE STREAM public.s2 (id INT64, pid INT64, LINK p (pid) TO public.parent)"},
 		{name: "create_queue_link", sql: "CREATE QUEUE public.q2 (id INT64, pid INT64, LINK p (pid) TO public.parent)"},
 		{name: "alter_stream_add_link", sql: "ALTER STREAM public.s ADD LINK p (pid) TO public.parent"},
 		{name: "alter_queue_add_link", sql: "ALTER QUEUE public.q ADD LINK p (pid) TO public.parent"},
 		{name: "alter_table_set_ttl", sql: "ALTER TABLE public.t SET TTL p.ttl"},
+		{name: "alter_table_add_column_ttl", sql: "ALTER TABLE public.t ADD COLUMN memo STRING TTL at + INTERVAL '1 day' SET ''"},
 		{name: "reuse_probe_not_modelled", sql: "PURGE TENANT", probe: opt.Some(history.KeyReuseExecuteTxProbe())},
 	}
 
@@ -713,6 +730,10 @@ func TestBuildAuthObsAvoidsFalseDenied(t *testing.T) {
 		t.Fatal(err)
 	}
 	tblName, err := types.ParseName("table", "t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	childName, err := types.ParseName("table", "c")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -874,6 +895,78 @@ func TestBuildAuthObsAvoidsFalseDenied(t *testing.T) {
 			sql:    "INSERT INTO public.t (id) VALUES (1)",
 			want:   checkcore.PrivilegeDenied,
 		},
+		{
+			name:   "update_returning_literal",
+			grants: []logentry.TablePut{mustGrant(authz.PrivUpdate, catalog.TableGrantTarget(pubSchema, tblName))},
+			sql:    "UPDATE public.t SET v = 1 RETURNING 1",
+			want:   checkcore.PrivilegeAllowed,
+		},
+		{
+			name:   "delete_returning_literal",
+			grants: []logentry.TablePut{mustGrant(authz.PrivDelete, catalog.TableGrantTarget(pubSchema, tblName))},
+			sql:    "DELETE FROM public.t RETURNING 42",
+			want:   checkcore.PrivilegeAllowed,
+		},
+		{
+			name:   "insert_returning_literal",
+			grants: []logentry.TablePut{mustGrant(authz.PrivInsert, catalog.TableGrantTarget(pubSchema, tblName))},
+			sql:    "INSERT INTO public.t (id) VALUES (1) RETURNING 1",
+			want:   checkcore.PrivilegeAllowed,
+		},
+		{
+			name:   "update_returning_column_denied",
+			grants: []logentry.TablePut{mustGrant(authz.PrivUpdate, catalog.TableGrantTarget(pubSchema, tblName))},
+			sql:    "UPDATE public.t SET v = 1 RETURNING v",
+			want:   checkcore.PrivilegeDenied,
+		},
+		{
+			name:   "delete_returning_star_denied",
+			grants: []logentry.TablePut{mustGrant(authz.PrivDelete, catalog.TableGrantTarget(pubSchema, tblName))},
+			sql:    "DELETE FROM public.t RETURNING *",
+			want:   checkcore.PrivilegeDenied,
+		},
+		{
+			name:   "insert_returning_column_denied",
+			grants: []logentry.TablePut{mustGrant(authz.PrivInsert, catalog.TableGrantTarget(pubSchema, tblName))},
+			sql:    "INSERT INTO public.t (id) VALUES (1) RETURNING id",
+			want:   checkcore.PrivilegeDenied,
+		},
+		{
+			name: "update_set_subquery",
+			grants: []logentry.TablePut{
+				mustGrant(authz.PrivUpdate, catalog.TableGrantTarget(pubSchema, tblName)),
+				mustGrant(authz.PrivSelect, catalog.TableGrantTarget(pubSchema, childName)),
+			},
+			sql:  "UPDATE public.t SET v = (SELECT max(v) FROM public.c)",
+			want: checkcore.PrivilegeNotModelled,
+		},
+		{
+			name: "delete_where_exists_subquery",
+			grants: []logentry.TablePut{
+				mustGrant(authz.PrivDelete, catalog.TableGrantTarget(pubSchema, tblName)),
+				mustGrant(authz.PrivSelect, catalog.TableGrantTarget(pubSchema, childName)),
+			},
+			sql:  "DELETE FROM public.t WHERE EXISTS (SELECT 1 FROM public.c WHERE v = 1)",
+			want: checkcore.PrivilegeNotModelled,
+		},
+		{
+			name: "insert_on_conflict_subquery",
+			grants: []logentry.TablePut{
+				mustGrant(authz.PrivInsert, catalog.TableGrantTarget(pubSchema, tblName)),
+				mustGrant(authz.PrivUpdate, catalog.TableGrantTarget(pubSchema, tblName)),
+				mustGrant(authz.PrivSelect, catalog.TableGrantTarget(pubSchema, childName)),
+			},
+			sql:  "INSERT INTO public.t (id, v) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = (SELECT max(v) FROM public.c)",
+			want: checkcore.PrivilegeNotModelled,
+		},
+	}
+
+	uSub, ok := mustParse("UPDATE public.t SET v = (SELECT max(v) FROM public.c)").(*syntax.Update)
+	if !ok {
+		t.Fatal("expected *syntax.Update")
+	}
+	if exprHasTableColumnRef(uSub.Set[0].Value, false) {
+		t.Fatal("exprHasTableColumnRef must skip columns inside nested Query")
 	}
 
 	for _, tc := range cases {

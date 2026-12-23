@@ -313,6 +313,7 @@ func TestCanceledDropOutboxMultiBatchPartialUnknownAudit(t *testing.T) {
 					}
 					e.n.hooks.beforeOutboxDrop.Store(nil)
 
+					stopped := n.global.state.Load().adj.Stopped()
 					wClose = testworkers.Start(1, func(int) error {
 						return n.Close(context.Background(), tc.checkpoint)
 					})
@@ -349,6 +350,15 @@ func TestCanceledDropOutboxMultiBatchPartialUnknownAudit(t *testing.T) {
 					assertDropOutboxAudit("after Close")
 					if n.global.state.Load() != nil {
 						t.Fatal("n.global.state is still set after Close")
+					}
+					var lateCalls int
+					var lateApplied bool
+					n.global.pendingAudits.Add(n.global.machine.AppliedLSN()+999, stopped, func(applied bool) {
+						lateCalls++
+						lateApplied = applied
+					})
+					if lateCalls != 1 || lateApplied {
+						t.Fatalf("pendingAudits.Add after Close invoked callback %d times with applied=%v, want 1 time with applied=false", lateCalls, lateApplied)
 					}
 				})
 			})

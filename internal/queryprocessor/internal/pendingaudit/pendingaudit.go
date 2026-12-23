@@ -12,7 +12,7 @@
 //   - Memory is bounded by the active in-flight commits of the current term
 //     that returned Unknown before apply confirmation: Flush drains applied
 //     entries (and drops entries of stopped terms), and Discard clears the
-//     queue at term end.
+//     queue at term end and on node close.
 //   - Callbacks are always invoked with mu unlocked.
 package pendingaudit
 

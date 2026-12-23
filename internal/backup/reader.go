@@ -959,25 +959,60 @@ func decodeWALFramesWithOffset(key backupfmt.ObjectKey, payload []byte) ([]Decod
 	return nil, archiveErr(key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)), err.Error(), err)
 }
 
+func ensureConfinedParentDirs(root vfs.Root, dir string) ([]string, error) {
+	var createdDirs []string
+	if dir == "." || dir == "" {
+		return nil, nil
+	}
+	for cur := dir; cur != "." && cur != "/" && cur != ""; cur = path.Dir(cur) {
+		if _, serr := root.Stat(filepath.FromSlash(cur)); errors.Is(serr, fs.ErrNotExist) {
+			createdDirs = append(createdDirs, cur)
+			continue
+		} else if serr != nil {
+			return nil, fmt.Errorf("stat staged directory %s: %w", cur, serr)
+		}
+		break
+	}
+	if len(createdDirs) > 0 {
+		if err := root.MkdirAll(filepath.FromSlash(dir)); err != nil {
+			return nil, fmt.Errorf("create staged directory %s: %w", dir, err)
+		}
+	}
+	return createdDirs, nil
+}
+
+func syncCreatedDirs(root vfs.Root, dir string, createdDirs []string) error {
+	if dir == "." || dir == "" {
+		return nil
+	}
+	if err := root.SyncDir(filepath.FromSlash(dir)); err != nil {
+		return fmt.Errorf("sync staged directory %s: %w", dir, err)
+	}
+	// Sync every newly created ancestor and the existing parent that holds
+	// the topmost newly created directory entry.
+	for i := 1; i < len(createdDirs); i++ {
+		if err := root.SyncDir(filepath.FromSlash(createdDirs[i])); err != nil {
+			return fmt.Errorf("sync staged directory %s: %w", createdDirs[i], err)
+		}
+	}
+	if len(createdDirs) > 0 {
+		topParent := path.Dir(createdDirs[len(createdDirs)-1])
+		if topParent == "" {
+			topParent = "."
+		}
+		if err := root.SyncDir(filepath.FromSlash(topParent)); err != nil {
+			return fmt.Errorf("sync staged directory %s: %w", topParent, err)
+		}
+	}
+	return nil
+}
+
 func writeConfinedFile(root vfs.Root, relSlash string, data []byte) (err error) {
 	rel := filepath.FromSlash(relSlash)
 	dir := path.Dir(relSlash)
-	var createdDirs []string
-	if dir != "." && dir != "" {
-		for cur := dir; cur != "." && cur != "/" && cur != ""; cur = path.Dir(cur) {
-			if _, serr := root.Stat(filepath.FromSlash(cur)); errors.Is(serr, fs.ErrNotExist) {
-				createdDirs = append(createdDirs, cur)
-				continue
-			} else if serr != nil {
-				return fmt.Errorf("stat staged directory %s: %w", cur, serr)
-			}
-			break
-		}
-		if len(createdDirs) > 0 {
-			if err := root.MkdirAll(filepath.FromSlash(dir)); err != nil {
-				return fmt.Errorf("create staged directory %s: %w", dir, err)
-			}
-		}
+	createdDirs, err := ensureConfinedParentDirs(root, dir)
+	if err != nil {
+		return err
 	}
 	f, err := root.Create(rel)
 	if err != nil {
@@ -994,26 +1029,5 @@ func writeConfinedFile(root vfs.Root, relSlash string, data []byte) (err error) 
 	if cerr != nil {
 		return fmt.Errorf("close staged file %s: %w", relSlash, cerr)
 	}
-	if dir != "." && dir != "" {
-		if err := root.SyncDir(filepath.FromSlash(dir)); err != nil {
-			return fmt.Errorf("sync staged directory %s: %w", dir, err)
-		}
-		// Sync every newly created ancestor and the existing parent that holds
-		// the topmost newly created directory entry (e.g., streams/<id>/.seg).
-		for i := 1; i < len(createdDirs); i++ {
-			if err := root.SyncDir(filepath.FromSlash(createdDirs[i])); err != nil {
-				return fmt.Errorf("sync staged directory %s: %w", createdDirs[i], err)
-			}
-		}
-		if len(createdDirs) > 0 {
-			topParent := path.Dir(createdDirs[len(createdDirs)-1])
-			if topParent == "" {
-				topParent = "."
-			}
-			if err := root.SyncDir(filepath.FromSlash(topParent)); err != nil {
-				return fmt.Errorf("sync staged directory %s: %w", topParent, err)
-			}
-		}
-	}
-	return nil
+	return syncCreatedDirs(root, dir, createdDirs)
 }

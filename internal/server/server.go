@@ -89,6 +89,10 @@ type Server struct {
 // static token usage.
 type AuthBackend = lifecycle.AuthBackend
 
+// CloneSource streams a consistent cross-shard physical clone of the running
+// node.
+type CloneSource = lifecycle.CloneSource
+
 // New builds a Server using d and reg without starting its listener.
 func New(d Deps, reg *metrics.Registry) *Server {
 	return newServer(d, reg, func(h http.Handler) http.Handler { return h })
@@ -140,9 +144,9 @@ func (s *Server) Handler() http.Handler { return s.handler }
 func (s *Server) Start(ln net.Listener) { s.lc.Start(ln) }
 
 // Attach wires the leading Query Processor, delivery service, transition
-// runner, and auth backend into the RPC handlers.
-func (s *Server) Attach(lead *queryprocessor.Processor, del *delivery.Service, tr Transitioner, ab AuthBackend) {
-	s.gate.Attach(lead, del, tr, ab)
+// runner, auth backend, and online clone source into the RPC handlers.
+func (s *Server) Attach(lead *queryprocessor.Processor, del *delivery.Service, tr Transitioner, ab AuthBackend, cloneSrc CloneSource) {
+	s.gate.Attach(lead, del, tr, ab, cloneSrc)
 }
 
 // Serving records that the server is serving on addr.

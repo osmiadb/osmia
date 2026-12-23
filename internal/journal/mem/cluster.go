@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -119,6 +120,30 @@ func (c *Cluster) PendingBytes() int64 {
 // UnshippedBytes returns 0 because in-memory clusters do not retain WAL for
 // backup shipping.
 func (c *Cluster) UnshippedBytes() int64 { return 0 }
+
+// PinnedCloneBytes returns the total size of retained entries at or after any
+// shard's clone floor across the Logs of the Cluster.
+func (c *Cluster) PinnedCloneBytes() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var total int64
+	for _, l := range c.shards {
+		total += l.pinnedCloneBytes()
+	}
+	return total
+}
+
+// OldestSegmentAge returns opt.None because in-memory clusters have no disk
+// segments.
+func (c *Cluster) OldestSegmentAge() opt.Val[time.Duration] {
+	return opt.None[time.Duration]()
+}
+
+// OldestPinnedCloneSegmentAge returns opt.None because in-memory clusters have
+// no disk segments.
+func (c *Cluster) OldestPinnedCloneSegmentAge() opt.Val[time.Duration] {
+	return opt.None[time.Duration]()
+}
 
 // MarkShipped is a no-op on in-memory clusters after checking that id is
 // non-empty and the cluster is open.

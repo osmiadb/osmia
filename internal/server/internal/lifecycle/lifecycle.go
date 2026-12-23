@@ -12,11 +12,12 @@
 //     Halt and records the error on bugs.
 //   - started closes only after Logger.Log for server_started returns, so
 //     Readyz answers 200 only once server_started has been written.
-//   - Attach publishes leader, delivery, and transitions together in a single
-//     immutable attachments snapshot. Leader and Delivery return
-//     LEADER_UNAVAILABLE until attached.
+//   - Attach publishes leader, delivery, transitions, auth, and clone source
+//     together in a single immutable attachments snapshot. Leader, Delivery,
+//     and CloneSource return LEADER_UNAVAILABLE until attached.
 //   - Serve drains in order: refuse new requests (conns.Stop), close listener
-//     and drain Serve result, enter phaseStopping, wait for active non-Consume
+//     and drain Serve result, enter phaseStopping, end Clone streams
+//     immediately (conns.EndClones), wait for active non-Consume/non-Clone
 //     requests up to StopWait, end Consume streams (conns.EndConsumes), and
 //     run hs.Shutdown (falling back to conns.CloseAfter and hs.Close on
 //     deadline exceeded). Serve never drains Consume credit readers; callers
@@ -39,6 +40,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
@@ -65,6 +67,12 @@ type AuthBackend interface {
 	RecordTokenUse(id ids.ObjectID, at time.Time)
 }
 
+// CloneSource streams a consistent cross-shard physical clone of the running
+// node.
+type CloneSource interface {
+	StreamClone(ctx context.Context, send func(*osmiav1.CloneResponse) error) error
+}
+
 // PhaseDeps holds the process dependencies needed by PhaseGate.
 //
 //exhaustruct:enforce
@@ -89,6 +97,7 @@ type attachments struct {
 	delivery    *delivery.Service
 	transitions Transitioner
 	auth        AuthBackend
+	cloneSrc    CloneSource
 }
 
 // phase is the phase of the life of the server.
@@ -190,9 +199,20 @@ func (l *Lifecycle) Start(ln net.Listener) {
 	}()
 }
 
-// Attach publishes lead, del, tr, and ab together as a single immutable snapshot.
-func (g *PhaseGate) Attach(lead *queryprocessor.Processor, del *delivery.Service, tr Transitioner, ab AuthBackend) {
-	g.attachments.Store(&attachments{leader: lead, delivery: del, transitions: tr, auth: ab})
+// Attach publishes lead, del, tr, ab, and cloneSrc together as a single
+// immutable snapshot.
+func (g *PhaseGate) Attach(lead *queryprocessor.Processor, del *delivery.Service, tr Transitioner, ab AuthBackend, cloneSrc CloneSource) {
+	g.attachments.Store(&attachments{leader: lead, delivery: del, transitions: tr, auth: ab, cloneSrc: cloneSrc})
+}
+
+// CloneSource returns the attached CloneSource, or LEADER_UNAVAILABLE before
+// storage is open.
+func (g *PhaseGate) CloneSource() (CloneSource, error) {
+	att := g.attachments.Load()
+	if att == nil || att.cloneSrc == nil {
+		return nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no clone request until it opened its data")
+	}
+	return att.cloneSrc, nil
 }
 
 // Auth returns the attached AuthBackend and whether one is attached.
@@ -423,6 +443,11 @@ func (l *Lifecycle) Serve(ctx context.Context, failed <-chan error, stopWaiting 
 		return l.phase.bug(stopCtx, fmt.Errorf("serve on %s: %w", l.phase.d.Config.Listen, err))
 	}
 	l.phase.stopping(stopCtx)
+	// Online Clone streams are read-only and pin WAL floors, so end them as
+	// soon as SIGTERM begins rather than waiting for StopWait.
+	if err := l.phase.d.Conns.EndClones(); err != nil {
+		return l.phase.bug(stopCtx, err)
+	}
 	// The server waits for the requests in progress, up to the limit. Then
 	// Shutdown makes each connection close after its request: it closes each
 	// idle connection at once, and waits for the others, up to the same

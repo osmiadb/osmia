@@ -135,55 +135,12 @@ func (rs *recoveryState) recoverSegment(path string, seq logstate.SegmentSeq, is
 	}
 
 	if isFirst {
-		for _, r := range recs {
-			num := logstate.ShardNum(r.shardNum)
-			rec := &logstate.ShardRecord{
-				Num:          num,
-				ID:           r.shardID,
-				Committed:    r.committed,
-				Checkpointed: r.checkpointed,
-			}
-			rs.shardsByNum[num] = rec
-			rs.shardsByID[r.shardID] = rec
-			maxShardNum = max(maxShardNum, num)
-		}
+		maxShardNum = rs.initShardTable(recs, maxShardNum)
 	} else {
-		seen := make(map[logstate.ShardNum]bool, len(recs))
-		for _, r := range recs {
-			num := logstate.ShardNum(r.shardNum)
-			seen[num] = true
-			if st, ok := rs.shardsByNum[num]; ok {
-				if st.ID != r.shardID {
-					return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s assigns shard number %d to %q, expected %q", path, num, r.shardID, st.ID))
-				}
-				if r.committed != st.Committed {
-					return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s records shard %q committed LSN %d, expected %d", path, r.shardID, r.committed, st.Committed))
-				}
-				if r.checkpointed < st.Checkpointed || r.checkpointed > st.Committed {
-					return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s records shard %q checkpointed LSN %d outside [%d, %d]", path, r.shardID, r.checkpointed, st.Checkpointed, st.Committed))
-				}
-				st.Checkpointed = r.checkpointed
-			} else {
-				if _, dup := rs.shardsByID[r.shardID]; dup {
-					return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s registers shard %q under number %d after another number", path, r.shardID, num))
-				}
-				if r.committed != 0 || r.checkpointed != 0 {
-					return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s introduces new shard %q with committed=%d checkpointed=%d", path, r.shardID, r.committed, r.checkpointed))
-				}
-				rec := &logstate.ShardRecord{
-					Num: num,
-					ID:  r.shardID,
-				}
-				rs.shardsByNum[num] = rec
-				rs.shardsByID[r.shardID] = rec
-				maxShardNum = max(maxShardNum, num)
-			}
-		}
-		for _, num := range slices.Sorted(maps.Keys(rs.shardsByNum)) {
-			if !seen[num] {
-				st := rs.shardsByNum[num]
-				return logstate.SegmentInit{}, nil, 0, corrupted(fmt.Errorf("the CommitLog segment %s omits shard %q (%d) from its header", path, st.ID, num))
-			}
+		var err error
+		maxShardNum, err = rs.validateShardTable(path, recs, maxShardNum)
+		if err != nil {
+			return logstate.SegmentInit{}, nil, 0, err
 		}
 	}
 
@@ -252,4 +209,61 @@ func (rs *recoveryState) recoverSegment(path string, seq logstate.SegmentSeq, is
 		}
 	}
 	return seg, f, maxShardNum, nil
+}
+
+func (rs *recoveryState) initShardTable(recs []shardRecord, maxShardNum logstate.ShardNum) logstate.ShardNum {
+	for _, r := range recs {
+		num := logstate.ShardNum(r.shardNum)
+		rec := &logstate.ShardRecord{
+			Num:          num,
+			ID:           r.shardID,
+			Committed:    r.committed,
+			Checkpointed: r.checkpointed,
+		}
+		rs.shardsByNum[num] = rec
+		rs.shardsByID[r.shardID] = rec
+		maxShardNum = max(maxShardNum, num)
+	}
+	return maxShardNum
+}
+
+func (rs *recoveryState) validateShardTable(path string, recs []shardRecord, maxShardNum logstate.ShardNum) (logstate.ShardNum, error) {
+	seen := make(map[logstate.ShardNum]bool, len(recs))
+	for _, r := range recs {
+		num := logstate.ShardNum(r.shardNum)
+		seen[num] = true
+		if st, ok := rs.shardsByNum[num]; ok {
+			if st.ID != r.shardID {
+				return 0, corrupted(fmt.Errorf("the CommitLog segment %s assigns shard number %d to %q, expected %q", path, num, r.shardID, st.ID))
+			}
+			if r.committed != st.Committed {
+				return 0, corrupted(fmt.Errorf("the CommitLog segment %s records shard %q committed LSN %d, expected %d", path, r.shardID, r.committed, st.Committed))
+			}
+			if r.checkpointed < st.Checkpointed || r.checkpointed > st.Committed {
+				return 0, corrupted(fmt.Errorf("the CommitLog segment %s records shard %q checkpointed LSN %d outside [%d, %d]", path, r.shardID, r.checkpointed, st.Checkpointed, st.Committed))
+			}
+			st.Checkpointed = r.checkpointed
+		} else {
+			if _, dup := rs.shardsByID[r.shardID]; dup {
+				return 0, corrupted(fmt.Errorf("the CommitLog segment %s registers shard %q under number %d after another number", path, r.shardID, num))
+			}
+			if r.committed != 0 || r.checkpointed != 0 {
+				return 0, corrupted(fmt.Errorf("the CommitLog segment %s introduces new shard %q with committed=%d checkpointed=%d", path, r.shardID, r.committed, r.checkpointed))
+			}
+			rec := &logstate.ShardRecord{
+				Num: num,
+				ID:  r.shardID,
+			}
+			rs.shardsByNum[num] = rec
+			rs.shardsByID[r.shardID] = rec
+			maxShardNum = max(maxShardNum, num)
+		}
+	}
+	for _, num := range slices.Sorted(maps.Keys(rs.shardsByNum)) {
+		if !seen[num] {
+			st := rs.shardsByNum[num]
+			return 0, corrupted(fmt.Errorf("the CommitLog segment %s omits shard %q (%d) from its header", path, st.ID, num))
+		}
+	}
+	return maxShardNum, nil
 }

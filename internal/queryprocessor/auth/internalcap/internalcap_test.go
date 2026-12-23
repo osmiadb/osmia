@@ -32,6 +32,7 @@ func TestInternalCapAndLoopbackMinters(t *testing.T) {
 		{"Consume", MintLoopbackConsume().Check()},
 		{"Extend", MintLoopbackExtend().Check()},
 		{"Control", MintLoopbackControl().Check()},
+		{"Clone", MintLoopbackClone().Check()},
 		{"Job", MintLoopbackJob().Check()},
 		{"Metrics", MintLoopbackMetrics().Check()},
 		{"TestService", MintLoopbackTestService().Check()},

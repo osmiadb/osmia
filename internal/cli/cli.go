@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"slices"
 	"strings"
 
@@ -38,6 +39,11 @@ type IO struct {
 	CreateAdminToken func(ctx context.Context, dataDir string) (tokenPath string, err error)
 	// Restore restores a database backup offline into a new data directory.
 	Restore func(ctx context.Context, req RestoreRequest) (RestoreResult, error)
+	// Clone clones a live server or stopped data directory into a new data
+	// directory.
+	Clone func(ctx context.Context, req CloneRequest) (CloneResult, error)
+	// Stat overrides os.Stat for local path classification in tests.
+	Stat func(string) (fs.FileInfo, error)
 }
 
 // IsCommand says whether args, the arguments of the process without its
@@ -83,6 +89,8 @@ func built(cmd clidefs.Command) (builtCommand, bool) {
 		return dlqCommand(dlqDelete), true
 	case clidefs.CommandRestore.Name():
 		return builtCommand{run: runRestore, help: writeRestoreHelp}, true
+	case clidefs.CommandClone.Name():
+		return builtCommand{run: runClone, help: writeCloneHelp}, true
 	case clidefs.CommandCreateAdminToken.Name():
 		return builtCommand{run: runCreateAdminToken, help: writeCreateAdminTokenHelp}, true
 	case clidefs.CommandReady.Name():

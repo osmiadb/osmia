@@ -1841,3 +1841,103 @@ func TestAuthenticateBearerJWTAllStagesAndEdgeCases(t *testing.T) {
 	_, af = VerifyLiveCredential(p, now, memSnapshot{enabled: true, strictRoles: true, issuers: []authz.IssuerEntry{issMain}})
 	wantAuthCause(t, "verify_live_jwt_roles_gone", af, authfailures.RoleUnknown)
 }
+
+func TestAuthorizeClone(t *testing.T) {
+	if (CloneCap{}).Valid() || (CloneCap{}).Check() == nil {
+		t.Fatal("zero CloneCap passed validation")
+	}
+	if _, err := AuthorizeClone(LivePrincipal{}); err == nil {
+		t.Fatal("AuthorizeClone on zero LivePrincipal succeeded")
+	}
+	now := time.Unix(1_700_000_000, 0).UTC()
+	opsAdmin := mustName(t, authz.ParseRoleName, "ops_admin")
+	writer := mustName(t, authz.ParseRoleName, "writer")
+	mkTok := func(id uint64, name string, role authz.RoleName) LivePrincipal {
+		raw, _, err := fencetoken.GenerateStaticToken(strings.NewReader(strings.Repeat(name, 16)[:32]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dig, err := fencetoken.ParseStaticToken(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tn := mustName(t, authz.ParseTokenName, name)
+		ent := authz.TokenEntry{
+			ID:         ids.ObjectID(id),
+			Name:       tn,
+			Role:       role,
+			Digest:     authz.NewTokenDigest(dig.Sum()),
+			Generation: 1,
+		}
+		snap := memSnapshot{
+			enabled: true,
+			tokens:  []authz.TokenEntry{ent},
+			inherit: map[authz.RoleName][]authz.RoleName{
+				opsAdmin: {authz.RoleAdmin()},
+			},
+		}
+		p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), now, snap, nil)
+		if af != nil {
+			t.Fatalf("AuthenticateBearer(%s): %v", name, af)
+		}
+		lp, af := VerifyLiveCredential(p, now, snap)
+		if af != nil {
+			t.Fatalf("VerifyLiveCredential(%s): %v", name, af)
+		}
+		return lp
+	}
+
+	adminLP := mkTok(1, "admin_tok", authz.RoleAdmin())
+	c, err := AuthorizeClone(adminLP)
+	if err != nil || !c.Valid() || c.Check() != nil {
+		t.Fatalf("AuthorizeClone(admin) = (%+v, %v), want valid CloneCap", c, err)
+	}
+
+	inhLP := mkTok(2, "inh_admin", opsAdmin)
+	if c, err := AuthorizeClone(inhLP); err != nil || !c.Valid() {
+		t.Fatalf("AuthorizeClone(inherited admin) = (%+v, %v), want valid CloneCap", c, err)
+	}
+
+	// Tenant-bound admin principal must be denied.
+	iss := mustName(t, authz.ParseIssuerName, "idp")
+	sub, err := authz.ParseSubject("sub-admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundCred, err := authz.NewJWTCredential(3, iss, 1, sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tnA, err := tenant.Parse(typestest.TenantTypeID, "a", "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundP, err := authz.NewPrincipal(authz.PrincipalSpec{
+		Credential: opt.Some(boundCred),
+		Scope:      authz.TenantScope(tnA),
+		Roles:      []authz.RoleName{authz.RoleAdmin()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issEnt := authz.IssuerEntry{ID: 3, Name: iss, Generation: 1}
+	boundSnap := memSnapshot{enabled: true, issuers: []authz.IssuerEntry{issEnt}}
+	boundLP, af := VerifyLiveCredential(boundP, now, boundSnap)
+	if af != nil {
+		t.Fatalf("VerifyLiveCredential(bound admin): %v", af)
+	}
+	if _, err := AuthorizeClone(boundLP); err == nil {
+		t.Fatal("AuthorizeClone(tenant-bound admin) succeeded, want PERMISSION_DENIED")
+	} else if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.PermissionDenied {
+		t.Fatalf("AuthorizeClone(tenant-bound admin) = %v, want PERMISSION_DENIED", err)
+	}
+
+	for i, role := range []authz.RoleName{authz.RoleMonitor(), authz.RoleReadAll(), writer} {
+		lp := mkTok(uint64(10+i), "role_"+role.String(), role)
+		if _, err := AuthorizeClone(lp); err == nil {
+			t.Fatalf("AuthorizeClone(%s) succeeded, want PERMISSION_DENIED", role.String())
+		} else if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.PermissionDenied {
+			t.Fatalf("AuthorizeClone(%s) = %v, want PERMISSION_DENIED", role.String(), err)
+		}
+	}
+}

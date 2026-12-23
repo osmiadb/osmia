@@ -283,6 +283,23 @@ func (l *Log) pending() int64 {
 	return l.pendingBytes
 }
 
+func (l *Log) pinnedCloneBytes() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	floor, ok := l.cloneFloor.Get()
+	if !ok {
+		return 0
+	}
+	var total int64
+	for i, e := range l.entries {
+		lsn := l.checkpointed + 1 + logentry.LSN(i)
+		if lsn >= floor {
+			total += int64(len(e.data))
+		}
+	}
+	return total
+}
+
 // kept returns the LSN of the last checkpoint and the entries after it. The
 // entries do not change after Append, and Checkpointed puts the entries that
 // it keeps in a new slice, so the caller reads them without the lock.

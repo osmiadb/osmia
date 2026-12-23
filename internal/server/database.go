@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -77,7 +78,11 @@ func (s *databaseService) evictStream(st *conns.Stream, fail func(error)) func(e
 // schedule bounded write deadlines instead of resetting completed HTTP/2
 // sends. sent is false when BeginSend rejected the send or EndSend halted.
 func (s *databaseService) sendOnStream(ctx context.Context, st *conns.Stream, send func() error) (sent bool, err error) {
-	if err := st.BeginSend(); err != nil {
+	return s.sendOnStreamWithTimeout(ctx, st, 0, send)
+}
+
+func (s *databaseService) sendOnStreamWithTimeout(ctx context.Context, st *conns.Stream, timeout time.Duration, send func() error) (sent bool, err error) {
+	if err := st.BeginSendWithTimeout(timeout); err != nil {
 		return false, err
 	}
 	err = send()

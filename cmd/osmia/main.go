@@ -48,6 +48,7 @@ func main() {
 			StdoutTerminal:   term.IsTerminal(int(os.Stdout.Fd())),
 			LookupEnv:        os.LookupEnv,
 			ReadFile:         os.ReadFile,
+			Stat:             os.Stat,
 			CreateAdminToken: boot.CreateAdminToken,
 			Restore: func(ctx context.Context, req cli.RestoreRequest) (cli.RestoreResult, error) {
 				res, err := boot.Restore(ctx, boot.RestoreOptions{
@@ -64,6 +65,37 @@ func main() {
 					return cli.RestoreResult{}, err
 				}
 				return cli.RestoreResult{
+					DatabaseID: res.DatabaseID,
+					CutTime:    res.CutTime,
+					ShardCount: res.ShardCount,
+				}, nil
+			},
+			Clone: func(ctx context.Context, req cli.CloneRequest) (cli.CloneResult, error) {
+				var (
+					res boot.CloneResult
+					err error
+				)
+				switch t := req.Target.(type) {
+				case cli.CloneLocalTarget:
+					res, err = boot.CloneLocal(ctx, boot.CloneLocalOptions{
+						FromDir: t.Dir,
+						DataDir: req.DataDir,
+					})
+				case cli.CloneRemoteTarget:
+					res, err = boot.CloneRemote(ctx, boot.CloneRemoteOptions{
+						Client:  t.Client,
+						DataDir: req.DataDir,
+					})
+				default:
+					return cli.CloneResult{}, errors.New("unknown clone target")
+				}
+				if err != nil {
+					if _, ok := errors.AsType[*server.StartupError](err); ok {
+						return cli.CloneResult{}, cli.NewUsageError(err)
+					}
+					return cli.CloneResult{}, err
+				}
+				return cli.CloneResult{
 					DatabaseID: res.DatabaseID,
 					CutTime:    res.CutTime,
 					ShardCount: res.ShardCount,

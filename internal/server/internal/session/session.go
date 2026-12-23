@@ -57,6 +57,7 @@ type StreamKind uint8
 const (
 	StreamTransaction StreamKind = iota + 1
 	StreamConsume
+	StreamClone
 )
 
 // streamID uniquely identifies one registered stream inside a Registry.
@@ -165,7 +166,7 @@ func (r *Registry) Close() error {
 // recheck (if non-nil) against the verified LivePrincipal, and registers the
 // stream before releasing mu. Call unregister when the stream exits.
 func (r *Registry) RegisterStream(kind StreamKind, p authz.Principal, now time.Time, evict func(error), recheck func(auth.LivePrincipal) error) (unregister func(), err error) {
-	if kind != StreamTransaction && kind != StreamConsume {
+	if kind != StreamTransaction && kind != StreamConsume && kind != StreamClone {
 		return nil, dberr.Internal(errors.New("registered stream has an unknown stream kind"))
 	}
 	if r.beforeRegisterLock != nil {

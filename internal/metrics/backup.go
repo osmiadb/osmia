@@ -45,6 +45,12 @@ func (r *Registry) EnableBackupLag() error {
 	return nil
 }
 
+// ObserveCloneStreams makes osmia_clone_streams_active return the value of
+// open on each scrape. Before it is set, the gauge reports 0.
+func (r *Registry) ObserveCloneStreams(open func() int) {
+	r.cloneStreams.Store(&open)
+}
+
 func (r *Registry) registerBackup() error {
 	if err := r.reg.RegisterOsmiaBackupPendingWalBytesFunc(func() (float64, error) {
 		if f := r.backup.Load(); f != nil {
@@ -53,6 +59,14 @@ func (r *Registry) registerBackup() error {
 		return 0, nil
 	}); err != nil {
 		return fmt.Errorf("register osmia_backup_pending_wal_bytes: %w", err)
+	}
+	if err := r.reg.RegisterOsmiaCloneStreamsActiveFunc(func() (float64, error) {
+		if f := r.cloneStreams.Load(); f != nil {
+			return float64((*f)()), nil
+		}
+		return 0, nil
+	}); err != nil {
+		return fmt.Errorf("register osmia_clone_streams_active: %w", err)
 	}
 	return nil
 }

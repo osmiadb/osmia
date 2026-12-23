@@ -84,6 +84,9 @@ type Registry struct {
 	// osmia_backup_lag_seconds.
 	backup              atomic.Pointer[func() Backup]
 	backupLagRegistered atomic.Bool
+	// cloneStreams gives the value of osmia_clone_streams_active. It is nil
+	// until the server attaches a clone source, and the gauge is 0 then.
+	cloneStreams atomic.Pointer[func() int]
 }
 
 // catalogObserver gives the values of the gauges of the catalog: versions

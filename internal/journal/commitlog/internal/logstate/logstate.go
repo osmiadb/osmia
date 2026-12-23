@@ -562,6 +562,29 @@ func (s *State) bytesFromFirstLocked(match func(ShardNum, ShardSpan) bool) int64
 	return total
 }
 
+// PinnedCloneBytes returns the total WAL bytes from the oldest segment
+// containing an entry at or after any shard's active clone floor through the
+// newest segment, or 0 if no segment is pinned by a clone floor.
+func (s *State) PinnedCloneBytes() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bytesFromFirstLocked(func(num ShardNum, span ShardSpan) bool {
+		floor, ok := s.shardsByNum[num].cloneFloor.Get()
+		return ok && span.Last >= floor
+	})
+}
+
+// OldestSegmentAge returns the age on the monotonic clock passed as now of the
+// oldest surviving segment, or opt.None when no segment exists.
+func (s *State) OldestSegmentAge(now time.Time) opt.Val[time.Duration] {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.segments) == 0 {
+		return opt.None[time.Duration]()
+	}
+	return opt.Some(max(now.Sub(s.segments[0].createdAt), 0))
+}
+
 // OldestPinnedCloneSegmentAge returns the age on the monotonic clock passed as
 // now of the oldest closed segment whose reclamation is blocked by a shard's
 // clone floor, or opt.None if no closed segment is blocked by one.

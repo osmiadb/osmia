@@ -319,7 +319,7 @@ func TestMetricsGateOwnerDecision4(t *testing.T) {
 				4: expEnt,
 			},
 		}}
-		gate.Attach(nil, nil, nil, backend)
+		gate.Attach(nil, nil, nil, backend, nil)
 
 		if rec := getMetrics("Bearer " + unknownTok); rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "Bearer" {
 			t.Fatalf("attached unknown = (%d, %q), want 401 Bearer", rec.Code, rec.Header().Get("WWW-Authenticate"))
@@ -432,7 +432,7 @@ func TestAuthInterceptorFailClosedAndSecretFree(t *testing.T) {
 				customAdmin: {authz.RoleAdmin()},
 			},
 		}}
-		gate.Attach(nil, nil, nil, backend)
+		gate.Attach(nil, nil, nil, backend, nil)
 
 		// Unknown token fails UNAUTHENTICATED without leaking credential bytes.
 		badTok, _ := makeTestToken(t, 9, "bad", authz.RoleAdmin(), opt.None[time.Time]())
@@ -524,8 +524,8 @@ func TestAuthInterceptorFailClosedAndSecretFree(t *testing.T) {
 				tr.CloseIdleConnections()
 				_ = httpSrv.Close()
 				<-serveDone
-				if connect.CodeOf(err) != connect.CodeUnimplemented {
-					t.Fatalf("non-admin Clone = %v, want Unimplemented", err)
+				if connect.CodeOf(err) != connect.CodePermissionDenied {
+					t.Fatalf("non-admin Clone = %v, want PermissionDenied", err)
 				}
 			}
 		}
@@ -713,7 +713,7 @@ func TestEvictionDuringRequestTenantReturnsAuthErrorNotInternal(t *testing.T) {
 		}
 		ln := pipelistener.New()
 		srv := New(d, reg)
-		srv.Attach(lead, &delivery.Service{}, nil, backend)
+		srv.Attach(lead, &delivery.Service{}, nil, backend, nil)
 		srv.Start(ln)
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
@@ -889,7 +889,7 @@ func TestRegisterStreamCountsAuthFailuresAndMissingSnapshotReturnsUnavailable(t 
 		}
 		ln := pipelistener.New()
 		srv := New(d, reg)
-		srv.Attach(nil, &delivery.Service{}, nil, backend)
+		srv.Attach(nil, &delivery.Service{}, nil, backend, nil)
 		srv.Start(ln)
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
@@ -1064,7 +1064,7 @@ func TestTenantScopedEntryCapReturnsPermissionDeniedBeforeObjectLookup(t *testin
 			Halt:   h,
 			Conns:  cs,
 		})
-		gate.Attach(lead, &delivery.Service{}, nil, backend)
+		gate.Attach(lead, &delivery.Service{}, nil, backend, nil)
 		svc := newDatabaseService(Deps{
 			Config:   config.Config{Auth: true},
 			Logger:   logging.New(io.Discard, slog.LevelError),
@@ -1190,7 +1190,7 @@ func TestAuthInterceptorDescriptorCoverageAndDefaultDeny(t *testing.T) {
 	gate.Attach(nil, nil, nil, &stubAuthBackend{snap: stubAuthSnap{
 		enabled: true,
 		tokens:  map[ids.ObjectID]authz.TokenEntry{1: adminEnt},
-	}})
+	}}, nil)
 
 	next := func(context.Context, connect.Spec, connect.ServerStream) error { return nil }
 	cs := connect.NewServer(authInterceptor(d, reg, gate))
@@ -1293,7 +1293,7 @@ func TestStage9IssuerKeysUnavailableGRPCAndMetrics(t *testing.T) {
 		snap: stubAuthSnap{enabled: true, issuers: []authz.IssuerEntry{issuer}},
 		keys: stubKeySource{res: auth.KeysUnavailable()},
 	}
-	gate.Attach(nil, nil, nil, backend)
+	gate.Attach(nil, nil, nil, backend, nil)
 
 	rec = getMetrics()
 	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("WWW-Authenticate") != "" {
@@ -1366,7 +1366,7 @@ func TestPostLookupKeysStaleClockAndSnapshotRejected(t *testing.T) {
 			return auth.KeysReady(ks)
 		}},
 	}
-	srv.gate.Attach(nil, nil, nil, backend)
+	srv.gate.Attach(nil, nil, nil, backend, nil)
 
 	mintJWT := func() string {
 		t.Helper()

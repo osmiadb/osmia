@@ -354,6 +354,14 @@ type clusterLog interface {
 	// SetCloneFloor pins or advances shardID's clone floor when floor is Some,
 	// or releases it when floor is None.
 	SetCloneFloor(shardID ids.ShardID, floor opt.Val[logentry.LSN]) error
+	// PinnedCloneBytes returns WAL bytes retained by active clone floors.
+	PinnedCloneBytes() int64
+	// OldestPinnedCloneSegmentAge returns the monotonic age of the oldest
+	// closed segment blocked by a clone floor.
+	OldestPinnedCloneSegmentAge() opt.Val[time.Duration]
+	// OldestSegmentAge returns the monotonic age of the oldest surviving WAL
+	// segment.
+	OldestSegmentAge() opt.Val[time.Duration]
 	// Close stops every Journal of the shards.
 	Close() error
 }

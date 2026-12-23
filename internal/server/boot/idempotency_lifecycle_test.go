@@ -185,7 +185,7 @@ func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*server.Deps), w
 		_ = srv.Close()
 		t.Fatalf("node.Lead: %v", err)
 	}
-	srv.Attach(lead, n.Delivery(), n, n)
+	srv.Attach(lead, n.Delivery(), n, n, nil)
 
 	done := make(chan error, 1)
 	go func() {

@@ -286,6 +286,18 @@ func (c *CommitLog) SetCloneFloor(shardID ids.ShardID, floor opt.Val[logentry.LS
 	return c.cp.setCloneFloor(shardID, floor)
 }
 
+// PinnedCloneBytes returns the total WAL bytes from the oldest segment holding
+// an entry at or after any shard's clone floor through the newest segment.
+func (c *CommitLog) PinnedCloneBytes() int64 {
+	return c.state.PinnedCloneBytes()
+}
+
+// OldestSegmentAge returns the age on clock.Monotonic of the oldest surviving
+// segment, or opt.None when no segment exists.
+func (c *CommitLog) OldestSegmentAge() opt.Val[time.Duration] {
+	return c.state.OldestSegmentAge(clock.Monotonic())
+}
+
 // OldestPinnedCloneSegmentAge returns the age on clock.Monotonic of the oldest
 // closed segment whose reclamation is blocked by a shard's clone floor, or
 // opt.None when no closed segment is blocked by one.

@@ -574,3 +574,29 @@ func TestForcedOrderRegisterStreamVsOnCatalogAppliedJWT(t *testing.T) {
 		})
 	})
 }
+
+func TestStreamCloneEvictionOnRevokeAndRoleLoss(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	now := clk.Now()
+	r := New(clk)
+	p, te := makePrincipal(t, 42, "clone_adm", 1, authz.RoleAdmin(), opt.None[time.Time]())
+	r.SeedSnapshot(stubSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{42: te}})
+	var evicted error
+	unreg, err := r.RegisterStream(StreamClone, p, now, func(ev error) { evicted = ev }, func(lp auth.LivePrincipal) error {
+		_, rerr := auth.AuthorizeClone(lp)
+		return rerr
+	})
+	if err != nil {
+		t.Fatalf("RegisterStream(StreamClone): %v", err)
+	}
+	defer unreg()
+	demoted := te
+	demoted.Role = authz.RoleReadAll()
+	r.OnCatalogApplied(stubSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{42: demoted}}, 2, now)
+	if de, ok := errors.AsType[*dberr.Error](evicted); !ok || de.Reason() != reasons.PermissionDenied {
+		t.Fatalf("eviction on role loss = %v, want PERMISSION_DENIED", evicted)
+	}
+	if r.activeCount() != 0 {
+		t.Fatalf("activeCount = %d, want 0", r.activeCount())
+	}
+}

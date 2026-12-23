@@ -78,7 +78,7 @@ func (f *Fault) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
 	return f.inner.List(ctx, prefix)
 }
 
-func (f *Fault) ListPage(ctx context.Context, prefix, cursor string, maxKeys int) (ListPageResult, error) {
+func (f *Fault) ListPage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListPageResult, error) {
 	if err := f.check(OpList, opt.None[backupfmt.ObjectKey]()); err != nil {
 		return ListPageResult{}, err
 	}
@@ -127,7 +127,7 @@ func (f *Fault) ListIncomplete(ctx context.Context, prefix string) ([]Incomplete
 	return f.inner.ListIncomplete(ctx, prefix)
 }
 
-func (f *Fault) ListIncompletePage(ctx context.Context, prefix, cursor string, maxKeys int) (ListIncompletePageResult, error) {
+func (f *Fault) ListIncompletePage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListIncompletePageResult, error) {
 	if err := f.check(OpListIncomplete, opt.None[backupfmt.ObjectKey]()); err != nil {
 		return ListIncompletePageResult{}, err
 	}

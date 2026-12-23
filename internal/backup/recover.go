@@ -44,26 +44,34 @@ type manifestSummary struct {
 	liveBytes int64
 }
 
+type retainedBase struct {
+	lsn           logentry.LSN
+	contiguousEnd logentry.LSN
+}
+
 type recoveryState struct {
-	phase           recoveryPhase
-	shards          []ids.ShardID
-	shardIdx        int
-	cursor          string
-	manifestQueue   []backupfmt.ObjectKey
-	manifestIdx     int
-	incompleteQueue []objstore.IncompleteUpload
-	incompleteIdx   int
-	maxSeenGen      map[ids.ShardID]backupfmt.BaseGen
-	latestBase      map[ids.ShardID]manifestSummary
-	oldestBaseLSN   map[ids.ShardID]logentry.LSN
-	baseLSNs        map[ids.ShardID][]logentry.LSN
-	walSpans        map[ids.ShardID][]walSpan
-	highTime        map[ids.ShardID]opt.Val[time.Time]
+	phase               recoveryPhase
+	shards              []ids.ShardID
+	shardIdx            int
+	cursor              opt.Val[objstore.PageCursor]
+	manifestQueue       []backupfmt.ObjectKey
+	manifestIdx         int
+	incompletePrefixes  []string
+	incompletePrefixIdx int
+	incompleteQueue     []objstore.IncompleteUpload
+	incompleteIdx       int
+	maxSeenGen          map[ids.ShardID]backupfmt.BaseGen
+	latestBase          map[ids.ShardID]manifestSummary
+	oldestBaseLSN       map[ids.ShardID]logentry.LSN
+	baseLSNs            map[ids.ShardID][]logentry.LSN
+	walSpans            map[ids.ShardID][]walSpan
+	highTime            map[ids.ShardID]opt.Val[time.Time]
 }
 
 func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 	s.mu.Lock()
 	r := s.activeRecovery
+	s.mu.Unlock()
 	if r == nil {
 		r = &recoveryState{
 			phase:         recoverWatermarks,
@@ -75,9 +83,10 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 			walSpans:      map[ids.ShardID][]walSpan{},
 			highTime:      map[ids.ShardID]opt.Val[time.Time]{},
 		}
+		s.mu.Lock()
 		s.activeRecovery = r
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 
 	myID, err := s.resolveDBID()
 	if err != nil {
@@ -86,11 +95,7 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 
 	switch r.phase {
 	case recoverWatermarks:
-		key, err := backupfmt.WatermarksKey(s.writerID)
-		if err != nil {
-			return false, err
-		}
-		data, err := s.store.Get(ctx, key)
+		data, err := s.store.Get(ctx, s.watermarksKey)
 		if err == nil {
 			if hdr, payload, derr := backupfmt.DecodeEnvelope(data); derr == nil && hdr.DatabaseID == myID {
 				if wm, werr := backupfmt.DecodeNodeWatermarks(payload); werr == nil && wm.DatabaseID == myID {
@@ -110,14 +115,14 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 		}
 		r.phase = recoverListBases
 		r.shardIdx = 0
-		r.cursor = ""
+		r.cursor = opt.None[objstore.PageCursor]()
 		return true, nil
 
 	case recoverListBases:
 		if r.shardIdx >= len(r.shards) {
 			r.phase = recoverReadManifest
 			r.manifestIdx = 0
-			r.cursor = ""
+			r.cursor = opt.None[objstore.PageCursor]()
 			s.fireHook(hookAfterRecoveryList, "", backupfmt.ObjectKey{})
 			return true, nil
 		}
@@ -133,7 +138,7 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 			}
 		}
 		r.cursor = page.NextCursor
-		if r.cursor == "" {
+		if !r.cursor.IsSome() {
 			r.shardIdx++
 		}
 		return true, nil
@@ -142,7 +147,7 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 		if r.manifestIdx >= len(r.manifestQueue) {
 			r.phase = recoverListWAL
 			r.shardIdx = 0
-			r.cursor = ""
+			r.cursor = opt.None[objstore.PageCursor]()
 			return true, nil
 		}
 		key := r.manifestQueue[r.manifestIdx]
@@ -196,7 +201,9 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 	case recoverListWAL:
 		if r.shardIdx >= len(r.shards) {
 			r.phase = recoverListIncomplete
-			r.cursor = ""
+			r.incompletePrefixes = s.incompletePrefixes()
+			r.incompletePrefixIdx = 0
+			r.cursor = opt.None[objstore.PageCursor]()
 			return true, nil
 		}
 		shard := r.shards[r.shardIdx]
@@ -210,18 +217,28 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 			}
 		}
 		r.cursor = page.NextCursor
-		if r.cursor == "" {
+		if !r.cursor.IsSome() {
 			r.shardIdx++
 		}
 		return true, nil
 
 	case recoverListIncomplete:
-		page, err := s.store.ListIncompletePage(ctx, "shards/", r.cursor, s.listPageSize)
+		if r.incompletePrefixIdx >= len(r.incompletePrefixes) {
+			if len(r.incompleteQueue) == 0 {
+				r.phase = recoverFinalize
+			} else {
+				r.incompleteIdx = 0
+				r.phase = recoverAbortIncomplete
+			}
+			return true, nil
+		}
+		prefix := r.incompletePrefixes[r.incompletePrefixIdx]
+		page, err := s.store.ListIncompletePage(ctx, prefix, r.cursor, s.listPageSize)
 		if err != nil {
 			return false, err
 		}
 		for _, up := range page.Uploads {
-			if !isShardBackupKey(r.shards, up.Key) {
+			if !s.isOwnedIncompleteKey(r.shards, up.Key) {
 				continue
 			}
 			if shard, gen, ok := parseBaseKeyWithShard(up.Key); ok {
@@ -230,9 +247,16 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 			r.incompleteQueue = append(r.incompleteQueue, up)
 		}
 		r.cursor = page.NextCursor
-		if r.cursor == "" {
-			r.incompleteIdx = 0
-			r.phase = recoverAbortIncomplete
+		if !r.cursor.IsSome() {
+			r.incompletePrefixIdx++
+			if r.incompletePrefixIdx >= len(r.incompletePrefixes) {
+				if len(r.incompleteQueue) == 0 {
+					r.phase = recoverFinalize
+				} else {
+					r.incompleteIdx = 0
+					r.phase = recoverAbortIncomplete
+				}
+			}
 		}
 		return true, nil
 
@@ -277,16 +301,19 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 				sorted := slices.Clone(rawLSNs)
 				slices.Sort(sorted)
 				sorted = slices.Compact(sorted)
-				kept := sorted[:0]
+				var kept []retainedBase
 				for _, lsn := range sorted {
 					if lsn > shipped {
-						kept = append(kept, lsn)
+						kept = append(kept, retainedBase{
+							lsn:           lsn,
+							contiguousEnd: contiguousShippedLSN(lsn, r.walSpans[shard]),
+						})
 					}
 				}
 				if len(kept) > 0 {
-					s.baseLSNs[shard] = slices.Clone(kept)
+					s.retainedBases[shard] = kept
 				} else {
-					delete(s.baseLSNs, shard)
+					delete(s.retainedBases, shard)
 				}
 			}
 
@@ -340,6 +367,18 @@ func contiguousShippedLSN(baseLSN logentry.LSN, spans []walSpan) logentry.LSN {
 		}
 	}
 	return cur
+}
+
+func (s *Shipper) incompletePrefixes() []string {
+	return []string{
+		"shards/",
+		s.watermarksKey.String(),
+		backupfmt.MarkerKey().String(),
+	}
+}
+
+func (s *Shipper) isOwnedIncompleteKey(shards []ids.ShardID, key backupfmt.ObjectKey) bool {
+	return isShardBackupKey(shards, key) || key == s.watermarksKey || key == backupfmt.MarkerKey()
 }
 
 func isShardBackupKey(shards []ids.ShardID, key backupfmt.ObjectKey) bool {

@@ -36,27 +36,29 @@ type gcManifestInfo struct {
 }
 
 type gcPassState struct {
-	phase            gcPhase
-	shards           []ids.ShardID
-	shardIdx         int
-	floor            time.Time
-	baseCursor       string
-	manifestKeys     []backupfmt.ObjectKey
-	manifestIdx      int
-	manifests        []gcManifestInfo
-	deleteKeys       []backupfmt.ObjectKey
-	deleteIdx        int
-	anchorLSN        opt.Val[logentry.LSN]
-	walCursor        string
-	walKeys          []backupfmt.ObjectKey
-	walIdx           int
-	objectCursor     string
-	objectKeys       []backupfmt.ObjectKey
-	objectIdx        int
-	incompleteCursor string
-	incompleteQueue  []objstore.IncompleteUpload
-	incompleteIdx    int
-	retainedRefs     map[[32]byte]struct{}
+	phase               gcPhase
+	shards              []ids.ShardID
+	shardIdx            int
+	floor               time.Time
+	baseCursor          opt.Val[objstore.PageCursor]
+	manifestKeys        []backupfmt.ObjectKey
+	manifestIdx         int
+	manifests           []gcManifestInfo
+	deleteKeys          []backupfmt.ObjectKey
+	deleteIdx           int
+	anchorLSN           opt.Val[logentry.LSN]
+	walCursor           opt.Val[objstore.PageCursor]
+	walKeys             []backupfmt.ObjectKey
+	walIdx              int
+	objectCursor        opt.Val[objstore.PageCursor]
+	objectKeys          []backupfmt.ObjectKey
+	objectIdx           int
+	incompletePrefixes  []string
+	incompletePrefixIdx int
+	incompleteCursor    opt.Val[objstore.PageCursor]
+	incompleteQueue     []objstore.IncompleteUpload
+	incompleteIdx       int
+	retainedRefs        map[[32]byte]struct{}
 }
 
 func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
@@ -66,6 +68,7 @@ func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
 	}
 	s.mu.Lock()
 	g := s.activeGC
+	s.mu.Unlock()
 	if g == nil {
 		g = &gcPassState{
 			phase:        gcListBases,
@@ -73,27 +76,30 @@ func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
 			floor:        s.clk.Now().Add(-s.retention),
 			retainedRefs: map[[32]byte]struct{}{},
 		}
+		s.mu.Lock()
 		s.activeGC = g
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 
 	switch g.phase {
 	case gcListBases:
 		if g.shardIdx >= len(g.shards) {
-			g.incompleteCursor = ""
+			g.incompletePrefixes = s.incompletePrefixes()
+			g.incompletePrefixIdx = 0
+			g.incompleteCursor = opt.None[objstore.PageCursor]()
 			g.incompleteQueue = g.incompleteQueue[:0]
 			g.incompleteIdx = 0
 			g.phase = gcListIncomplete
 			return true, nil
 		}
 		shard := g.shards[g.shardIdx]
-		if g.baseCursor == "" {
+		if !g.baseCursor.IsSome() {
 			g.manifestKeys = g.manifestKeys[:0]
 			g.manifests = g.manifests[:0]
 			g.deleteKeys = g.deleteKeys[:0]
-			g.walCursor = ""
+			g.walCursor = opt.None[objstore.PageCursor]()
 			g.walKeys = g.walKeys[:0]
-			g.objectCursor = ""
+			g.objectCursor = opt.None[objstore.PageCursor]()
 			g.objectKeys = g.objectKeys[:0]
 			g.anchorLSN = opt.None[logentry.LSN]()
 			clear(g.retainedRefs)
@@ -113,7 +119,7 @@ func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
 			}
 		}
 		g.baseCursor = page.NextCursor
-		if g.baseCursor == "" {
+		if !g.baseCursor.IsSome() {
 			g.manifestIdx = 0
 			g.phase = gcReadManifest
 		}
@@ -202,7 +208,7 @@ func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
 	case gcDeleteWAL:
 		shard := g.shards[g.shardIdx]
 		if g.walIdx >= len(g.walKeys) {
-			if g.walCursor != "" {
+			if g.walCursor.IsSome() {
 				g.phase = gcListWAL
 			} else {
 				g.phase = gcListObjects
@@ -218,7 +224,7 @@ func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
 
 	case gcListObjects:
 		shard := g.shards[g.shardIdx]
-		if g.objectCursor == "" {
+		if !g.objectCursor.IsSome() {
 			s.mu.Lock()
 			baseChecked := s.pendingBaseChecked[shard]
 			s.mu.Unlock()
@@ -246,7 +252,7 @@ func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
 	case gcDeleteObject:
 		shard := g.shards[g.shardIdx]
 		if g.objectIdx >= len(g.objectKeys) {
-			if g.objectCursor != "" {
+			if g.objectCursor.IsSome() {
 				g.phase = gcListObjects
 			} else {
 				s.advanceGCShard(g, shard)
@@ -268,32 +274,56 @@ func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
 		return true, nil
 
 	case gcListIncomplete:
-		page, err := s.store.ListIncompletePage(ctx, "shards/", g.incompleteCursor, s.listPageSize)
-		if err != nil {
-			return false, err
-		}
-		g.incompleteQueue = g.incompleteQueue[:0]
-		for _, up := range page.Uploads {
-			if isShardBackupKey(g.shards, up.Key) {
-				g.incompleteQueue = append(g.incompleteQueue, up)
-			}
-		}
-		g.incompleteCursor = page.NextCursor
-		g.incompleteIdx = 0
-		g.phase = gcAbortIncomplete
-		return true, nil
-
-	case gcAbortIncomplete:
-		if g.incompleteIdx >= len(g.incompleteQueue) {
-			if g.incompleteCursor != "" {
-				g.phase = gcListIncomplete
-				return true, nil
-			}
+		if g.incompletePrefixIdx >= len(g.incompletePrefixes) {
 			s.mu.Lock()
 			s.activeGC = nil
 			clear(s.gcActiveRefs)
 			s.mu.Unlock()
 			return false, nil
+		}
+		prefix := g.incompletePrefixes[g.incompletePrefixIdx]
+		page, err := s.store.ListIncompletePage(ctx, prefix, g.incompleteCursor, s.listPageSize)
+		if err != nil {
+			return false, err
+		}
+		g.incompleteQueue = g.incompleteQueue[:0]
+		for _, up := range page.Uploads {
+			if s.isOwnedIncompleteKey(g.shards, up.Key) {
+				g.incompleteQueue = append(g.incompleteQueue, up)
+			}
+		}
+		g.incompleteCursor = page.NextCursor
+		g.incompleteIdx = 0
+		if len(g.incompleteQueue) > 0 {
+			g.phase = gcAbortIncomplete
+			return true, nil
+		}
+		if !g.incompleteCursor.IsSome() {
+			g.incompletePrefixIdx++
+		}
+		if g.incompletePrefixIdx >= len(g.incompletePrefixes) {
+			s.mu.Lock()
+			s.activeGC = nil
+			clear(s.gcActiveRefs)
+			s.mu.Unlock()
+			return false, nil
+		}
+		return true, nil
+
+	case gcAbortIncomplete:
+		if g.incompleteIdx >= len(g.incompleteQueue) {
+			if !g.incompleteCursor.IsSome() {
+				g.incompletePrefixIdx++
+			}
+			if g.incompletePrefixIdx >= len(g.incompletePrefixes) {
+				s.mu.Lock()
+				s.activeGC = nil
+				clear(s.gcActiveRefs)
+				s.mu.Unlock()
+				return false, nil
+			}
+			g.phase = gcListIncomplete
+			return true, nil
 		}
 		up := g.incompleteQueue[g.incompleteIdx]
 		s.mu.Lock()
@@ -319,7 +349,7 @@ func (s *Shipper) advanceGCShard(g *gcPassState, shard ids.ShardID) {
 	delete(s.gcActiveRefs, shard)
 	s.mu.Unlock()
 	g.shardIdx++
-	g.baseCursor = ""
+	g.baseCursor = opt.None[objstore.PageCursor]()
 	g.phase = gcListBases
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -14,6 +15,8 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -730,5 +733,211 @@ func TestOrphanedIncompleteUploadsSweptByGCAfterAbortFailure(t *testing.T) {
 	driveUntilIdle(t, s, 64)
 	if inc, err := mem.ListIncomplete(t.Context(), "shards/"); err != nil || len(inc) != 0 {
 		t.Fatalf("expected 0 incomplete uploads after GC, got %v, %v", inc, err)
+	}
+}
+
+func TestReclaimedWALJumpsToRetainedBaseContiguousEnd(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	putWAL := func(t *testing.T, mem objstore.Store, dbID ids.DatabaseID, first, last logentry.LSN) {
+		t.Helper()
+		k, err := backupfmt.WalSegmentKey("meta", first, last)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := backupfmt.EncodeEnvelope(dbID, []byte("wal"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mem.Put(t.Context(), k, env); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []struct {
+		name           string
+		storedWALSpans [][2]logentry.LSN
+		totalEntries   int
+		reclaimedBelow logentry.LSN
+		wantFirst      logentry.LSN
+		wantLast       logentry.LSN
+		wantMarked     logentry.LSN
+	}{
+		{
+			name:           "newer_wal_still_local",
+			storedWALSpans: [][2]logentry.LSN{{2, 3}},
+			totalEntries:   6,
+			reclaimedBelow: 5,
+			wantFirst:      6,
+			wantLast:       6,
+			wantMarked:     6,
+		},
+		{
+			name:           "newer_wal_reclaimed_after_second_base",
+			storedWALSpans: [][2]logentry.LSN{{2, 3}, {6, 8}},
+			totalEntries:   10,
+			reclaimedBelow: 9,
+			wantFirst:      9,
+			wantLast:       10,
+			wantMarked:     10,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := newFakeClock(t0)
+			dbID := mustDBID(t)
+			mem := objstore.NewMem()
+			writeTestManifest(t, mem, dbID, "meta", 1, 0, t0, map[string][]byte{"kv/b1.sst": []byte("b1")})
+			writeTestManifest(t, mem, dbID, "meta", 5, 1, t0, map[string][]byte{"kv/b5.sst": []byte("b5")})
+			for _, sp := range tc.storedWALSpans {
+				putWAL(t, mem, dbID, sp[0], sp[1])
+			}
+
+			host := newFakeHost(dbID, clk, "meta")
+			for i := range tc.totalEntries {
+				host.appendEntry("meta", t0.Add(time.Duration(i)*time.Second), []byte("p"))
+			}
+			host.reclaimedBelow["meta"] = tc.reclaimedBelow
+
+			s, err := New(Config{
+				Store:        mem,
+				Retention:    time.Hour,
+				Host:         host,
+				Clock:        clk,
+				BaseMinBytes: 4 << 20,
+				BaseCooldown: 5 * time.Minute,
+				BasePeriodic: 156 * time.Hour,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			driveUntilIdle(t, s, 64)
+
+			s.mu.Lock()
+			forced := s.forceBaseAdvance["meta"]
+			shipped := s.shippedLSN["meta"]
+			s.mu.Unlock()
+			if forced {
+				t.Fatalf("forceBaseAdvance[meta] = true, want false")
+			}
+			if shipped != tc.wantMarked {
+				t.Fatalf("shippedLSN[meta] = %d, want %d", shipped, tc.wantMarked)
+			}
+			bases, err := mem.List(t.Context(), "shards/meta/bases/")
+			if err != nil || len(bases) != 2 {
+				t.Fatalf("bases = %v, err=%v; want 2 (no forced base advance)", bases, err)
+			}
+			wantKey, err := backupfmt.WalSegmentKey("meta", tc.wantFirst, tc.wantLast)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := mem.Get(t.Context(), wantKey); err != nil {
+				t.Fatalf("missing expected WAL segment %s: %v", wantKey, err)
+			}
+			host.mu.Lock()
+			marked := host.markedShipped["meta"]
+			host.mu.Unlock()
+			if marked != tc.wantMarked {
+				t.Fatalf("markedShipped[meta] = %d, want %d", marked, tc.wantMarked)
+			}
+		})
+	}
+}
+
+func TestMultiShardReclaimedWALDoesNotEmitRecoveredInSamePass(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	clk := newFakeClock(t0)
+	dbID := mustDBID(t)
+	mem := objstore.NewMem()
+	writeTestManifest(t, mem, dbID, "meta", 1, 0, t0, map[string][]byte{"kv/m.sst": []byte("m")})
+	writeTestManifest(t, mem, dbID, "global", 1, 0, t0, map[string][]byte{"kv/g.sst": []byte("g")})
+
+	host := newFakeHost(dbID, clk, "meta", "global")
+	for _, sh := range []ids.ShardID{"meta", "global"} {
+		for i := range 4 {
+			host.appendEntry(sh, t0.Add(time.Duration(i)*time.Second), []byte("p"))
+		}
+		host.heldFiles[sh] = map[string][]byte{"kv/new.sst": []byte("new")}
+	}
+	host.reclaimedBelow["meta"] = 4
+
+	var logBuf bytes.Buffer
+	s, err := New(Config{
+		Store:        mem,
+		Retention:    time.Hour,
+		Host:         host,
+		Clock:        clk,
+		Logger:       logging.New(&logBuf, slog.LevelInfo),
+		BaseMinBytes: 4 << 20,
+		BaseCooldown: 5 * time.Minute,
+		BasePeriodic: 156 * time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for range 16 {
+		if _, err := s.stepRecovery(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		s.mu.Lock()
+		done := s.recovered
+		s.mu.Unlock()
+		if done {
+			break
+		}
+	}
+	for range 16 {
+		more, err := s.stepWAL(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !more {
+			break
+		}
+	}
+	if got := countEvent(logBuf.String(), "backup_failing"); got != 1 {
+		t.Fatalf("backup_failing count = %d, want 1; log=%s", got, logBuf.String())
+	}
+	if got := countEvent(logBuf.String(), "backup_recovered"); got != 0 {
+		t.Fatalf("backup_recovered emitted %d times in the same WAL pass as ErrRangeReclaimed; log=%s", got, logBuf.String())
+	}
+	globalWAL, err := backupfmt.WalSegmentKey("global", 2, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mem.Get(t.Context(), globalWAL); err != nil {
+		t.Fatalf("healthy shard global did not ship WAL segment %s: %v", globalWAL, err)
+	}
+	// A subsequent WAL pass while meta is still skipped under DISK_FULL must
+	// not emit backup_recovered either.
+	host.mu.Lock()
+	host.diskFull = true
+	host.mu.Unlock()
+	s.mu.Lock()
+	s.nextWALMono = time.Time{}
+	s.mu.Unlock()
+	driveUntilIdle(t, s, 64)
+	if got := countEvent(logBuf.String(), "backup_recovered"); got != 0 {
+		t.Fatalf("backup_recovered emitted %d times while meta remained skipped for forced base advance; log=%s", got, logBuf.String())
+	}
+	// Once meta completes its forced base and a clean WAL pass runs,
+	// backup_recovered emits once.
+	host.mu.Lock()
+	host.diskFull = false
+	host.mu.Unlock()
+	driveUntilIdle(t, s, 64)
+	s.mu.Lock()
+	s.nextWALMono = time.Time{}
+	s.mu.Unlock()
+	driveUntilIdle(t, s, 64)
+	if got := countEvent(logBuf.String(), "backup_recovered"); got != 1 {
+		t.Fatalf("backup_recovered count after recovery = %d, want 1; log=%s", got, logBuf.String())
 	}
 }

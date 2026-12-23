@@ -164,6 +164,7 @@ type Shipper struct {
 	logger          *logging.Logger
 	onFirstLag      func()
 	writerID        backupfmt.WriterID
+	watermarksKey   backupfmt.ObjectKey
 	walInterval     time.Duration
 	gcInterval      time.Duration
 	baseMinBytes    int64
@@ -183,7 +184,7 @@ type Shipper struct {
 	lastCompletedSendAt      opt.Val[time.Time]
 	lastShardSendAt          map[ids.ShardID]time.Time
 	shippedLSN               map[ids.ShardID]logentry.LSN
-	baseLSNs                 map[ids.ShardID][]logentry.LSN
+	retainedBases            map[ids.ShardID][]retainedBase
 	highTime                 map[ids.ShardID]opt.Val[time.Time]
 	nextGen                  map[ids.ShardID]backupfmt.BaseGen
 	lastBase                 map[ids.ShardID]baseRecord
@@ -216,6 +217,10 @@ func New(cfg Config) (*Shipper, error) {
 		return nil, fmt.Errorf("new backup shipper: retention %s must be at least 1s", cfg.Retention)
 	}
 	writerID, err := backupfmt.ParseWriterID(singleWriterName)
+	if err != nil {
+		return nil, err
+	}
+	watermarksKey, err := backupfmt.WatermarksKey(writerID)
 	if err != nil {
 		return nil, err
 	}
@@ -257,6 +262,7 @@ func New(cfg Config) (*Shipper, error) {
 		logger:                   cfg.Logger,
 		onFirstLag:               cfg.OnFirstLag,
 		writerID:                 writerID,
+		watermarksKey:            watermarksKey,
 		walInterval:              walInterval,
 		gcInterval:               gcInterval,
 		baseMinBytes:             baseMinBytes,
@@ -267,7 +273,7 @@ func New(cfg Config) (*Shipper, error) {
 		marker:                   markerUnverified{},
 		lastShardSendAt:          map[ids.ShardID]time.Time{},
 		shippedLSN:               map[ids.ShardID]logentry.LSN{},
-		baseLSNs:                 map[ids.ShardID][]logentry.LSN{},
+		retainedBases:            map[ids.ShardID][]retainedBase{},
 		highTime:                 map[ids.ShardID]opt.Val[time.Time]{},
 		nextGen:                  map[ids.ShardID]backupfmt.BaseGen{},
 		lastBase:                 map[ids.ShardID]baseRecord{},
@@ -440,19 +446,23 @@ func (s *Shipper) releaseInFlightLocked(hashes map[[32]byte]struct{}) {
 	}
 }
 
-func (s *Shipper) pruneBaseLSNsLocked(shard ids.ShardID, upTo logentry.LSN) {
-	list := s.baseLSNs[shard]
+func (s *Shipper) pruneRetainedBasesLocked(shard ids.ShardID, upTo logentry.LSN) {
+	list := s.retainedBases[shard]
 	i := 0
-	for i < len(list) && list[i] <= upTo {
+	for i < len(list) && list[i].lsn <= upTo {
 		i++
 	}
 	if i == len(list) {
-		delete(s.baseLSNs, shard)
+		delete(s.retainedBases, shard)
 		return
 	}
 	if i > 0 {
-		s.baseLSNs[shard] = slices.Clone(list[i:])
+		s.retainedBases[shard] = slices.Clone(list[i:])
 	}
+}
+
+func (s *Shipper) gcReadyLocked(now, mono time.Time) bool {
+	return s.activeGC != nil || s.gcDue || !now.Before(s.nextGCWall) || !mono.Before(s.nextGCMono)
 }
 
 func (s *Shipper) enqueueBaseLocked(shard ids.ShardID) {
@@ -503,11 +513,7 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 	walActive := s.activeWAL != nil
 	baseActive := s.activeBase != nil
 	hasQueuedBase := len(s.baseQueue) > 0
-	gcActive := s.activeGC != nil
-	gcDue := s.gcDue
 	nextWALMono := s.nextWALMono
-	nextGCWall := s.nextGCWall
-	nextGCMono := s.nextGCMono
 	s.mu.Unlock()
 
 	switch ms.(type) {
@@ -547,12 +553,6 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 
 	mono := clock.Monotonic()
 	now := s.clk.Now()
-	if now.Before(nextGCWall.Add(-s.gcInterval)) {
-		s.mu.Lock()
-		s.nextGCWall = now.Add(s.gcInterval)
-		nextGCWall = s.nextGCWall
-		s.mu.Unlock()
-	}
 
 	if walActive || !mono.Before(nextWALMono) {
 		more, err := s.stepWAL(ctx)
@@ -571,9 +571,14 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 			return background.Next{More: true}, nil
 		}
 		diskFull := s.host.IsDiskFull()
+		nowAfter := s.clk.Now()
+		monoAfter := clock.Monotonic()
 		s.mu.Lock()
-		s.nextWALMono = clock.Monotonic().Add(s.walInterval)
-		hasWork := s.activeBase != nil || (len(s.baseQueue) > 0 && !diskFull) || s.activeGC != nil || s.gcDue
+		s.nextWALMono = monoAfter.Add(s.walInterval)
+		if nowAfter.Before(s.nextGCWall.Add(-s.gcInterval)) {
+			s.nextGCWall = nowAfter.Add(s.gcInterval)
+		}
+		hasWork := s.activeBase != nil || (len(s.baseQueue) > 0 && !diskFull) || s.gcReadyLocked(nowAfter, monoAfter)
 		s.mu.Unlock()
 		if hasWork {
 			return background.Next{More: true}, nil
@@ -601,7 +606,13 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 		}
 	}
 
-	if gcActive || gcDue || !now.Before(nextGCWall) || !mono.Before(nextGCMono) {
+	s.mu.Lock()
+	if now.Before(s.nextGCWall.Add(-s.gcInterval)) {
+		s.nextGCWall = now.Add(s.gcInterval)
+	}
+	gcReady := s.gcReadyLocked(now, mono)
+	s.mu.Unlock()
+	if gcReady {
 		more, err := s.stepGC(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -633,12 +644,17 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 
 func (s *Shipper) nextAfterWork() background.Next {
 	diskFull := s.host.IsDiskFull()
+	now := s.clk.Now()
+	mono := clock.Monotonic()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.activeBase != nil || (len(s.baseQueue) > 0 && !diskFull) || s.activeGC != nil || s.gcDue || s.activeWAL != nil {
+	if now.Before(s.nextGCWall.Add(-s.gcInterval)) {
+		s.nextGCWall = now.Add(s.gcInterval)
+	}
+	if s.activeBase != nil || (len(s.baseQueue) > 0 && !diskFull) || s.gcReadyLocked(now, mono) || s.activeWAL != nil {
 		return background.Next{More: true}
 	}
-	rem := s.nextWALMono.Sub(clock.Monotonic())
+	rem := s.nextWALMono.Sub(mono)
 	if rem <= 0 {
 		return background.Next{More: true}
 	}

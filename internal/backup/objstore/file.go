@@ -210,11 +210,15 @@ func (f *fileStore) List(ctx context.Context, prefix string) ([]ObjectInfo, erro
 	return f.listSorted(ctx, prefix)
 }
 
-func (f *fileStore) ListPage(ctx context.Context, prefix, cursor string, maxKeys int) (ListPageResult, error) {
+func (f *fileStore) ListPage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListPageResult, error) {
 	if err := ctx.Err(); err != nil {
 		return ListPageResult{}, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), err)
 	}
 	if err := validatePrefix(OpList, prefix); err != nil {
+		return ListPageResult{}, err
+	}
+	cur, hasCursor, err := unwrapCursor(OpList, cursor)
+	if err != nil {
 		return ListPageResult{}, err
 	}
 	limit, err := normalizePageSize(OpList, maxKeys)
@@ -229,13 +233,13 @@ func (f *fileStore) ListPage(ctx context.Context, prefix, cursor string, maxKeys
 		return ListPageResult{}, err
 	}
 	out := make([]ObjectInfo, 0, min(len(all), limit))
-	var nextCursor string
+	var nextCursor opt.Val[PageCursor]
 	for _, obj := range all {
-		if cursor != "" && obj.Key.String() <= cursor {
+		if hasCursor && obj.Key.String() <= string(cur) {
 			continue
 		}
 		if len(out) == limit {
-			nextCursor = out[limit-1].Key.String()
+			nextCursor = opt.Some(PageCursor(out[limit-1].Key.String()))
 			break
 		}
 		out = append(out, obj)
@@ -489,11 +493,15 @@ func (f *fileStore) ListIncomplete(ctx context.Context, prefix string) ([]Incomp
 	return f.listIncompleteSorted(prefix)
 }
 
-func (f *fileStore) ListIncompletePage(ctx context.Context, prefix, cursor string, maxKeys int) (ListIncompletePageResult, error) {
+func (f *fileStore) ListIncompletePage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListIncompletePageResult, error) {
 	if err := ctx.Err(); err != nil {
 		return ListIncompletePageResult{}, storeErr(OpListIncomplete, opt.None[backupfmt.ObjectKey](), opt.None[int](), err)
 	}
 	if err := validatePrefix(OpListIncomplete, prefix); err != nil {
+		return ListIncompletePageResult{}, err
+	}
+	cur, hasCursor, err := unwrapCursor(OpListIncomplete, cursor)
+	if err != nil {
 		return ListIncompletePageResult{}, err
 	}
 	limit, err := normalizePageSize(OpListIncomplete, maxKeys)
@@ -507,18 +515,21 @@ func (f *fileStore) ListIncompletePage(ctx context.Context, prefix, cursor strin
 	if err != nil {
 		return ListIncompletePageResult{}, err
 	}
-	keyMarker, idMarker := decodeIncompleteCursor(cursor)
+	var keyMarker, idMarker string
+	if hasCursor {
+		keyMarker, idMarker = decodeIncompleteCursor(cur)
+	}
 	out := make([]IncompleteUpload, 0, min(len(all), limit))
-	var nextCursor string
+	var nextCursor opt.Val[PageCursor]
 	for _, u := range all {
 		uk := u.Key.String()
 		uid := string(u.UploadID)
-		if cursor != "" && (uk < keyMarker || (uk == keyMarker && uid <= idMarker)) {
+		if hasCursor && (uk < keyMarker || (uk == keyMarker && uid <= idMarker)) {
 			continue
 		}
 		if len(out) == limit {
 			last := out[limit-1]
-			nextCursor = encodeIncompleteCursor(last.Key.String(), string(last.UploadID))
+			nextCursor = opt.Some(encodeIncompleteCursor(last.Key.String(), string(last.UploadID)))
 			break
 		}
 		out = append(out, u)

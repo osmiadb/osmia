@@ -54,7 +54,8 @@
 //   - If a base is abandoned before attempting Put(manifest.pb), it removes its
 //     digests from inFlightHashes without adding them to gcActiveRefs.
 //   - If AbortIncomplete fails during abandonBase, gcDue is set so GC sweeps
-//     this database's orphaned incomplete uploads under "shards/".
+//     this database's orphaned incomplete uploads under "shards/", its own
+//     watermarks key, and marker.
 //   - Before deleting any object, GC checks both gcActiveRefs and
 //     inFlightHashes and verifies envelope.DatabaseID via GetRange(0, 32).
 //   - An unreadable or corrupt manifest stops GC deletions and recovery with an
@@ -88,10 +89,12 @@
 //   - Retention GC: list calls use ListPage and ListIncompletePage with page
 //     size <= 1,000 and key-based cursors that only advance; each step fetches
 //     one page, reads one manifest, deletes one candidate, or aborts one
-//     orphaned incomplete upload belonging to this database's shards.
+//     orphaned incomplete upload belonging to this database's shards, its own
+//     watermarks key, or marker.
 //   - Restart recovery: list calls use ListPage and ListIncompletePage (under
-//     "shards/" only) with page size <= 1,000 and advancing cursors; manifest
-//     and abort indices advance only on success or ErrNotFound; shippedLSN
-//     starts at the oldest retained base (or 0) and advances contiguously,
-//     jumping to a newer retained base only on ErrRangeReclaimed.
+//     "shards/", this database's watermarks key, and marker only) with page
+//     size <= 1,000 and advancing cursors; manifest and abort indices advance
+//     only on success or ErrNotFound; shippedLSN starts at the oldest retained
+//     base (or 0) and advances contiguously, jumping to a newer retained base's
+//     contiguous WAL end LSN only on ErrRangeReclaimed.
 package backup

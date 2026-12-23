@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/backup/objstore"
@@ -364,7 +365,7 @@ func (r *recordingStore) Delete(ctx context.Context, key backupfmt.ObjectKey) er
 	return r.Store.Delete(ctx, key)
 }
 
-func (r *recordingStore) ListPage(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListPageResult, error) {
+func (r *recordingStore) ListPage(ctx context.Context, prefix string, cursor opt.Val[objstore.PageCursor], maxKeys int) (objstore.ListPageResult, error) {
 	r.mu.Lock()
 	r.listPageMax = append(r.listPageMax, maxKeys)
 	r.mu.Unlock()
@@ -374,7 +375,7 @@ func (r *recordingStore) ListPage(ctx context.Context, prefix, cursor string, ma
 	return r.Store.ListPage(ctx, prefix, cursor, maxKeys)
 }
 
-func (r *recordingStore) ListIncompletePage(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListIncompletePageResult, error) {
+func (r *recordingStore) ListIncompletePage(ctx context.Context, prefix string, cursor opt.Val[objstore.PageCursor], maxKeys int) (objstore.ListIncompletePageResult, error) {
 	r.mu.Lock()
 	r.listPageMax = append(r.listPageMax, maxKeys)
 	r.mu.Unlock()
@@ -789,4 +790,53 @@ func TestDiskFullYieldsToGCWithoutLogFlappingAndPerSubsystemFailureState(t *test
 	if got := countEvent(logBuf.String(), "backup_recovered"); got != 1 {
 		t.Fatalf("backup_recovered count after base recovery = %d, want 1; log=%s", got, logBuf.String())
 	}
+}
+
+func TestPeriodicHourlyGCRunsWithoutGCDue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dbID := mustDBID(t)
+		mem := objstore.NewMem()
+		clk := clock.Real{}
+		host := newFakeHost(dbID, newFakeClock(clk.Now()), "meta")
+		host.heldFiles["meta"] = map[string][]byte{"kv/init.sst": []byte("init")}
+		host.heldLSN["meta"] = 1
+		host.heldTime["meta"] = clk.Now()
+
+		s, err := New(Config{
+			Store:       mem,
+			Retention:   30 * time.Minute,
+			Host:        host,
+			Clock:       clk,
+			WALInterval: time.Second,
+			GCInterval:  time.Hour,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		driveUntilIdle(t, s, 64)
+
+		s.mu.Lock()
+		gcDue := s.gcDue
+		s.mu.Unlock()
+		if gcDue {
+			t.Fatal("gcDue remained true after initial idle")
+		}
+
+		// Seed an expired manifest older than base@1 without setting gcDue.
+		oldManifest := writeTestManifest(t, mem, dbID, "meta", 0, 0, clk.Now().Add(-2*time.Hour), map[string][]byte{"kv/old.sst": []byte("old")})
+		if _, err := mem.Get(t.Context(), oldManifest); err != nil {
+			t.Fatal(err)
+		}
+
+		tm := clock.NewTimer(clk, time.Hour)
+		<-tm.C()
+		driveUntilIdle(t, s, 64)
+
+		if _, err := mem.Get(t.Context(), oldManifest); !errors.Is(err, objstore.ErrNotFound) {
+			t.Fatalf("periodic hourly GC did not run when gcDue==false: expired manifest err=%v", err)
+		}
+	})
 }

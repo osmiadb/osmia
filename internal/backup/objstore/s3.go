@@ -224,14 +224,14 @@ func (s *s3Store) GetRange(ctx context.Context, key backupfmt.ObjectKey, offset,
 
 func (s *s3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
 	var out []ObjectInfo
-	var cursor string
+	var cursor opt.Val[PageCursor]
 	for {
 		page, err := s.ListPage(ctx, prefix, cursor, MaxListPageSize)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, page.Objects...)
-		if page.NextCursor == "" {
+		if !page.NextCursor.IsSome() {
 			break
 		}
 		cursor = page.NextCursor
@@ -242,8 +242,12 @@ func (s *s3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 	return out, nil
 }
 
-func (s *s3Store) ListPage(ctx context.Context, prefix, cursor string, maxKeys int) (ListPageResult, error) {
+func (s *s3Store) ListPage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListPageResult, error) {
 	if err := validatePrefix(OpList, prefix); err != nil {
+		return ListPageResult{}, err
+	}
+	cur, hasCursor, err := unwrapCursor(OpList, cursor)
+	if err != nil {
 		return ListPageResult{}, err
 	}
 	limit, err := normalizePageSize(OpList, maxKeys)
@@ -258,8 +262,8 @@ func (s *s3Store) ListPage(ctx context.Context, prefix, cursor string, maxKeys i
 		Bucket:  new(s.bucket),
 		MaxKeys: new(int32(limit)),
 	}
-	if cursor != "" {
-		in.ContinuationToken = new(cursor)
+	if hasCursor {
+		in.ContinuationToken = new(string(cur))
 	}
 	if fullPrefix != "" {
 		in.Prefix = new(fullPrefix)
@@ -283,15 +287,15 @@ func (s *s3Store) ListPage(ctx context.Context, prefix, cursor string, maxKeys i
 		}
 		out = append(out, ObjectInfo{Key: k, Size: sz})
 	}
-	var nextCursor string
+	var nextCursor opt.Val[PageCursor]
 	if resp.IsTruncated != nil && *resp.IsTruncated {
 		if resp.NextContinuationToken == nil || *resp.NextContinuationToken == "" {
 			return ListPageResult{}, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), errIOFailure)
 		}
-		if cursor != "" && *resp.NextContinuationToken == cursor {
+		if hasCursor && *resp.NextContinuationToken == string(cur) {
 			return ListPageResult{}, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), errIOFailure)
 		}
-		nextCursor = *resp.NextContinuationToken
+		nextCursor = opt.Some(PageCursor(*resp.NextContinuationToken))
 	}
 	slices.SortFunc(out, func(a, b ObjectInfo) int {
 		return cmp.Compare(a.Key.String(), b.Key.String())
@@ -464,14 +468,14 @@ func (s *s3Store) CompleteMultipart(ctx context.Context, upload MultipartUpload,
 
 func (s *s3Store) ListIncomplete(ctx context.Context, prefix string) ([]IncompleteUpload, error) {
 	var out []IncompleteUpload
-	var cursor string
+	var cursor opt.Val[PageCursor]
 	for {
 		page, err := s.ListIncompletePage(ctx, prefix, cursor, MaxListPageSize)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, page.Uploads...)
-		if page.NextCursor == "" {
+		if !page.NextCursor.IsSome() {
 			break
 		}
 		cursor = page.NextCursor
@@ -485,8 +489,12 @@ func (s *s3Store) ListIncomplete(ctx context.Context, prefix string) ([]Incomple
 	return out, nil
 }
 
-func (s *s3Store) ListIncompletePage(ctx context.Context, prefix, cursor string, maxKeys int) (ListIncompletePageResult, error) {
+func (s *s3Store) ListIncompletePage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListIncompletePageResult, error) {
 	if err := validatePrefix(OpListIncomplete, prefix); err != nil {
+		return ListIncompletePageResult{}, err
+	}
+	cur, hasCursor, err := unwrapCursor(OpListIncomplete, cursor)
+	if err != nil {
 		return ListIncompletePageResult{}, err
 	}
 	limit, err := normalizePageSize(OpListIncomplete, maxKeys)
@@ -502,8 +510,8 @@ func (s *s3Store) ListIncompletePage(ctx context.Context, prefix, cursor string,
 		MaxUploads: new(int32(limit)),
 	}
 	var prevKey, prevID string
-	if cursor != "" {
-		prevKey, prevID = decodeIncompleteCursor(cursor)
+	if hasCursor {
+		prevKey, prevID = decodeIncompleteCursor(cur)
 		if prevKey != "" {
 			in.KeyMarker = new(prevKey)
 		}
@@ -531,7 +539,7 @@ func (s *s3Store) ListIncompletePage(ctx context.Context, prefix, cursor string,
 		}
 		out = append(out, IncompleteUpload{Key: k, UploadID: UploadID(*up.UploadId)})
 	}
-	var nextCursor string
+	var nextCursor opt.Val[PageCursor]
 	if resp.IsTruncated != nil && *resp.IsTruncated {
 		if resp.NextKeyMarker == nil || *resp.NextKeyMarker == "" {
 			return ListIncompletePageResult{}, storeErr(OpListIncomplete, opt.None[backupfmt.ObjectKey](), opt.None[int](), errIOFailure)
@@ -541,10 +549,10 @@ func (s *s3Store) ListIncompletePage(ctx context.Context, prefix, cursor string,
 		if resp.NextUploadIdMarker != nil {
 			nextID = *resp.NextUploadIdMarker
 		}
-		if cursor != "" && (nextKey < prevKey || (nextKey == prevKey && nextID <= prevID)) {
+		if hasCursor && (nextKey < prevKey || (nextKey == prevKey && nextID <= prevID)) {
 			return ListIncompletePageResult{}, storeErr(OpListIncomplete, opt.None[backupfmt.ObjectKey](), opt.None[int](), errIOFailure)
 		}
-		nextCursor = encodeIncompleteCursor(nextKey, nextID)
+		nextCursor = opt.Some(encodeIncompleteCursor(nextKey, nextID))
 	}
 	slices.SortFunc(out, func(a, b IncompleteUpload) int {
 		if c := cmp.Compare(a.Key.String(), b.Key.String()); c != 0 {

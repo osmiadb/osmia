@@ -3,8 +3,11 @@ package backup
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -493,70 +496,190 @@ func TestRecoveryAtBucketRootIgnoresForeignIncompleteUpload(t *testing.T) {
 	}
 }
 
+func TestIncompleteSweepRemovesOwnWatermarksAndMarkerIgnoringForeign(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	clk := newFakeClock(t0)
+	dbID := mustDBID(t)
+
+	stageTmp := func(t *testing.T, dir, tok, key string) string {
+		t.Helper()
+		tmpDir := filepath.Join(dir, ".tmp")
+		if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		enc := base64.RawURLEncoding.EncodeToString([]byte(key))
+		p := filepath.Join(tmpDir, "p."+tok+"."+enc)
+		if err := os.WriteFile(p, []byte("staged"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	assertExists := func(t *testing.T, p string, want bool) {
+		t.Helper()
+		_, err := os.Stat(p)
+		if want && err != nil {
+			t.Fatalf("expected %s to remain untouched, stat err=%v", p, err)
+		}
+		if !want && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s to be removed, stat err=%v", p, err)
+		}
+	}
+
+	for _, mode := range []string{"recovery", "gc"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			st, err := objstore.Open(t.Context(), "file://"+dir, objstore.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+
+			s, err := New(Config{
+				Store:     st,
+				Retention: time.Hour,
+				Host:      newFakeHost(dbID, clk, "meta"),
+				Clock:     clk,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			ownWM := stageTmp(t, dir, "0000000000000001", s.watermarksKey.String())
+			ownMarker := stageTmp(t, dir, "0000000000000002", backupfmt.MarkerKey().String())
+			foreignWM := stageTmp(t, dir, "0000000000000003", "watermarks/other.pb")
+			foreignOther := stageTmp(t, dir, "0000000000000004", "other/foo")
+
+			if mode == "recovery" {
+				for range 32 {
+					if _, err := s.stepRecovery(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					s.mu.Lock()
+					done := s.recovered
+					s.mu.Unlock()
+					if done {
+						break
+					}
+				}
+			} else {
+				s.mu.Lock()
+				s.recovered = true
+				s.pendingBaseChecked["meta"] = true
+				s.gcDue = true
+				s.mu.Unlock()
+				for range 32 {
+					more, err := s.stepGC(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !more {
+						break
+					}
+				}
+			}
+
+			assertExists(t, ownWM, false)
+			assertExists(t, ownMarker, false)
+			assertExists(t, foreignWM, true)
+			assertExists(t, foreignOther, true)
+		})
+	}
+}
+
 func TestCorruptManifestStopsGCAndRecovery(t *testing.T) {
 	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	clk := newFakeClock(t0.Add(48 * time.Hour))
 	myID := mustDBID(t)
-	mem := objstore.NewMem()
-	payload := []byte("protected-by-corrupt-manifest")
-	sum := sha256.Sum256(payload)
-	objKey, err := backupfmt.ObjectBlobKey("meta", sum)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mk := writeTestManifest(t, mem, myID, "meta", 1, 0, t0, map[string][]byte{"kv/p.sst": payload})
-	raw, err := mem.Get(t.Context(), mk)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Flip 1 bit in the trailing CRC-32C.
-	corrupt := bytes.Clone(raw)
-	corrupt[len(corrupt)-1] ^= 0x01
-	if err := mem.Put(t.Context(), mk, corrupt); err != nil {
-		t.Fatal(err)
-	}
 
-	s, err := New(Config{
-		Store:     mem,
-		Retention: time.Hour,
-		Host:      newFakeHost(myID, clk, "meta"),
-		Clock:     clk,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	// Recovery must fail cleanly instead of silently skipping the corrupt manifest.
-	var recErr error
-	for range 16 {
-		if _, err := s.stepRecovery(t.Context()); err != nil {
-			recErr = err
-			break
-		}
-	}
-	if recErr == nil {
-		t.Fatalf("recovery silently skipped corrupt manifest")
-	}
-	// GC must also fail and preserve every object referenced by the manifest.
-	s.mu.Lock()
-	s.recovered = true
-	s.pendingBaseChecked["meta"] = true
-	s.gcDue = true
-	s.mu.Unlock()
-	var gcErr error
-	for range 16 {
-		if _, err := s.stepGC(t.Context()); err != nil {
-			gcErr = err
-			break
-		}
-	}
-	if gcErr == nil {
-		t.Fatalf("GC silently skipped corrupt manifest")
-	}
-	if _, err := mem.Get(t.Context(), objKey); err != nil {
-		t.Fatalf("object referenced by corrupt manifest was deleted: %v", err)
+	for _, tc := range []struct {
+		name    string
+		corrupt func(t *testing.T, raw []byte) []byte
+	}{
+		{
+			name: "corrupt_envelope",
+			corrupt: func(_ *testing.T, raw []byte) []byte {
+				// Flip 1 bit in the trailing CRC-32C.
+				out := bytes.Clone(raw)
+				out[len(out)-1] ^= 0x01
+				return out
+			},
+		},
+		{
+			name: "undecodable_payload",
+			corrupt: func(t *testing.T, _ []byte) []byte {
+				t.Helper()
+				env, err := backupfmt.EncodeEnvelope(myID, []byte{0xff, 0xff, 0xff, 0xff})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return env
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := objstore.NewMem()
+			payload := []byte("protected-by-corrupt-manifest")
+			sum := sha256.Sum256(payload)
+			objKey, err := backupfmt.ObjectBlobKey("meta", sum)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mk := writeTestManifest(t, mem, myID, "meta", 1, 0, t0, map[string][]byte{"kv/p.sst": payload})
+			raw, err := mem.Get(t.Context(), mk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mem.Put(t.Context(), mk, tc.corrupt(t, raw)); err != nil {
+				t.Fatal(err)
+			}
+
+			s, err := New(Config{
+				Store:     mem,
+				Retention: time.Hour,
+				Host:      newFakeHost(myID, clk, "meta"),
+				Clock:     clk,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			// Recovery must fail cleanly instead of silently skipping the corrupt manifest.
+			var recErr error
+			for range 16 {
+				if _, err := s.stepRecovery(t.Context()); err != nil {
+					recErr = err
+					break
+				}
+			}
+			if recErr == nil {
+				t.Fatalf("recovery silently skipped corrupt manifest (%s)", tc.name)
+			}
+			// GC must also fail and preserve every object referenced by the manifest.
+			s.mu.Lock()
+			s.recovered = true
+			s.pendingBaseChecked["meta"] = true
+			s.gcDue = true
+			s.mu.Unlock()
+			var gcErr error
+			for range 16 {
+				if _, err := s.stepGC(t.Context()); err != nil {
+					gcErr = err
+					break
+				}
+			}
+			if gcErr == nil {
+				t.Fatalf("GC silently skipped corrupt manifest (%s)", tc.name)
+			}
+			if _, err := mem.Get(t.Context(), objKey); err != nil {
+				t.Fatalf("object referenced by corrupt manifest was deleted: %v", err)
+			}
+		})
 	}
 }
 

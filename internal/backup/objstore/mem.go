@@ -150,25 +150,29 @@ func (m *Mem) GetRange(ctx context.Context, key backupfmt.ObjectKey, offset, n i
 
 func (m *Mem) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
 	var out []ObjectInfo
-	var cursor string
+	var cursor opt.Val[PageCursor]
 	for {
 		page, err := m.ListPage(ctx, prefix, cursor, MaxListPageSize)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, page.Objects...)
-		if page.NextCursor == "" {
+		if !page.NextCursor.IsSome() {
 			return out, nil
 		}
 		cursor = page.NextCursor
 	}
 }
 
-func (m *Mem) ListPage(ctx context.Context, prefix, cursor string, maxKeys int) (ListPageResult, error) {
+func (m *Mem) ListPage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListPageResult, error) {
 	if err := ctx.Err(); err != nil {
 		return ListPageResult{}, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), err)
 	}
 	if err := validatePrefix(OpList, prefix); err != nil {
+		return ListPageResult{}, err
+	}
+	cur, hasCursor, err := unwrapCursor(OpList, cursor)
+	if err != nil {
 		return ListPageResult{}, err
 	}
 	limit, err := normalizePageSize(OpList, maxKeys)
@@ -181,12 +185,12 @@ func (m *Mem) ListPage(ctx context.Context, prefix, cursor string, maxKeys int) 
 	m.mu.Lock()
 	keys := slices.Sorted(maps.Keys(m.objects))
 	out := make([]ObjectInfo, 0, min(len(keys), limit))
-	var nextCursor string
+	var nextCursor opt.Val[PageCursor]
 	for _, raw := range keys {
 		if !strings.HasPrefix(raw, prefix) {
 			continue
 		}
-		if cursor != "" && raw <= cursor {
+		if hasCursor && raw <= string(cur) {
 			continue
 		}
 		k, err := backupfmt.ParseObjectKey(raw)
@@ -195,7 +199,7 @@ func (m *Mem) ListPage(ctx context.Context, prefix, cursor string, maxKeys int) 
 			return ListPageResult{}, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), errInvalidObjectKey)
 		}
 		if len(out) == limit {
-			nextCursor = out[limit-1].Key.String()
+			nextCursor = opt.Some(PageCursor(out[limit-1].Key.String()))
 			break
 		}
 		out = append(out, ObjectInfo{Key: k, Size: int64(len(m.objects[raw]))})
@@ -345,25 +349,29 @@ func (m *Mem) CompleteMultipart(ctx context.Context, upload MultipartUpload, par
 
 func (m *Mem) ListIncomplete(ctx context.Context, prefix string) ([]IncompleteUpload, error) {
 	var out []IncompleteUpload
-	var cursor string
+	var cursor opt.Val[PageCursor]
 	for {
 		page, err := m.ListIncompletePage(ctx, prefix, cursor, MaxListPageSize)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, page.Uploads...)
-		if page.NextCursor == "" {
+		if !page.NextCursor.IsSome() {
 			return out, nil
 		}
 		cursor = page.NextCursor
 	}
 }
 
-func (m *Mem) ListIncompletePage(ctx context.Context, prefix, cursor string, maxKeys int) (ListIncompletePageResult, error) {
+func (m *Mem) ListIncompletePage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListIncompletePageResult, error) {
 	if err := ctx.Err(); err != nil {
 		return ListIncompletePageResult{}, storeErr(OpListIncomplete, opt.None[backupfmt.ObjectKey](), opt.None[int](), err)
 	}
 	if err := validatePrefix(OpListIncomplete, prefix); err != nil {
+		return ListIncompletePageResult{}, err
+	}
+	cur, hasCursor, err := unwrapCursor(OpListIncomplete, cursor)
+	if err != nil {
 		return ListIncompletePageResult{}, err
 	}
 	limit, err := normalizePageSize(OpListIncomplete, maxKeys)
@@ -388,18 +396,21 @@ func (m *Mem) ListIncompletePage(ctx context.Context, prefix, cursor string, max
 		}
 		return cmp.Compare(a.UploadID, b.UploadID)
 	})
-	keyMarker, idMarker := decodeIncompleteCursor(cursor)
+	var keyMarker, idMarker string
+	if hasCursor {
+		keyMarker, idMarker = decodeIncompleteCursor(cur)
+	}
 	out := make([]IncompleteUpload, 0, min(len(all), limit))
-	var nextCursor string
+	var nextCursor opt.Val[PageCursor]
 	for _, u := range all {
 		uk := u.Key.String()
 		uid := string(u.UploadID)
-		if cursor != "" && (uk < keyMarker || (uk == keyMarker && uid <= idMarker)) {
+		if hasCursor && (uk < keyMarker || (uk == keyMarker && uid <= idMarker)) {
 			continue
 		}
 		if len(out) == limit {
 			last := out[limit-1]
-			nextCursor = encodeIncompleteCursor(last.Key.String(), string(last.UploadID))
+			nextCursor = opt.Some(encodeIncompleteCursor(last.Key.String(), string(last.UploadID)))
 			break
 		}
 		out = append(out, u)

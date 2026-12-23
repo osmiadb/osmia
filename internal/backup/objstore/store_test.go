@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/s3fake"
 )
 
@@ -599,23 +600,26 @@ func TestListPageBoundsAndPaginationContract(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := m.ListPage(ctx, "shards/meta/wal/", "", -1); err == nil {
+	if _, err := m.ListPage(ctx, "shards/meta/wal/", opt.None[objstore.PageCursor](), -1); err == nil {
 		t.Fatal("ListPage(-1) succeeded, want error")
 	}
+	if _, err := m.ListPage(ctx, "shards/meta/wal/", opt.Some(objstore.PageCursor("")), 10); err == nil {
+		t.Fatal("ListPage(Some(empty cursor)) succeeded, want error")
+	}
 	// maxKeys > MaxListPageSize must be capped to MaxListPageSize (1,000).
-	p1, err := m.ListPage(ctx, "shards/meta/wal/", "", 5000)
+	p1, err := m.ListPage(ctx, "shards/meta/wal/", opt.None[objstore.PageCursor](), 5000)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p1.Objects) != objstore.MaxListPageSize || p1.NextCursor == "" {
-		t.Fatalf("page 1 len=%d next=%q, want len=%d and non-empty cursor", len(p1.Objects), p1.NextCursor, objstore.MaxListPageSize)
+	if len(p1.Objects) != objstore.MaxListPageSize || !p1.NextCursor.IsSome() {
+		t.Fatalf("page 1 len=%d next=%v, want len=%d and Some cursor", len(p1.Objects), p1.NextCursor, objstore.MaxListPageSize)
 	}
 	p2, err := m.ListPage(ctx, "shards/meta/wal/", p1.NextCursor, 5000)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p2.Objects) != 5 || p2.NextCursor != "" {
-		t.Fatalf("page 2 len=%d next=%q, want len=5 and empty cursor", len(p2.Objects), p2.NextCursor)
+	if len(p2.Objects) != 5 || p2.NextCursor.IsSome() {
+		t.Fatalf("page 2 len=%d next=%v, want len=5 and None cursor", len(p2.Objects), p2.NextCursor)
 	}
 
 	// Verify ListIncompletePage pagination across file:// and mem.
@@ -635,8 +639,11 @@ func TestListPageBoundsAndPaginationContract(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		if _, err := st.ListIncompletePage(ctx, "shards/", opt.Some(objstore.PageCursor("")), 2); err == nil {
+			t.Fatal("ListIncompletePage(Some(empty cursor)) succeeded, want error")
+		}
 		var got []objstore.IncompleteUpload
-		var cursor string
+		var cursor opt.Val[objstore.PageCursor]
 		pages := 0
 		for {
 			pg, err := st.ListIncompletePage(ctx, "shards/", cursor, 2)
@@ -645,7 +652,7 @@ func TestListPageBoundsAndPaginationContract(t *testing.T) {
 			}
 			got = append(got, pg.Uploads...)
 			pages++
-			if pg.NextCursor == "" {
+			if !pg.NextCursor.IsSome() {
 				break
 			}
 			cursor = pg.NextCursor

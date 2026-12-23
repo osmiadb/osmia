@@ -105,6 +105,9 @@ type UploadID string
 // PartETag identifies the stored bytes of one uploaded multipart part.
 type PartETag string
 
+// PageCursor is an opaque pagination token for ListPage and ListIncompletePage.
+type PageCursor string
+
 // CompletedPart records one uploaded 1-based multipart part.
 type CompletedPart struct {
 	PartNumber int32
@@ -125,17 +128,17 @@ type IncompleteUpload struct {
 }
 
 // ListPageResult holds one page of completed objects returned by ListPage.
-// NextCursor is non-empty when more objects may follow.
+// NextCursor holds a cursor when more objects may follow.
 type ListPageResult struct {
 	Objects    []ObjectInfo
-	NextCursor string
+	NextCursor opt.Val[PageCursor]
 }
 
 // ListIncompletePageResult holds one page of unfinished uploads returned by
-// ListIncompletePage. NextCursor is non-empty when more uploads may follow.
+// ListIncompletePage. NextCursor holds a cursor when more uploads may follow.
 type ListIncompletePageResult struct {
 	Uploads    []IncompleteUpload
-	NextCursor string
+	NextCursor opt.Val[PageCursor]
 }
 
 // MultipartUpload holds the handle needed to upload, list, complete, or abort
@@ -197,14 +200,14 @@ type Store interface {
 	Get(ctx context.Context, key backupfmt.ObjectKey) ([]byte, error)
 	GetRange(ctx context.Context, key backupfmt.ObjectKey, offset, n int64) ([]byte, error)
 	List(ctx context.Context, prefix string) ([]ObjectInfo, error)
-	ListPage(ctx context.Context, prefix, cursor string, maxKeys int) (ListPageResult, error)
+	ListPage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListPageResult, error)
 	Delete(ctx context.Context, key backupfmt.ObjectKey) error
 	StartMultipart(ctx context.Context, key backupfmt.ObjectKey, totalSize int64) (MultipartUpload, error)
 	UploadPart(ctx context.Context, upload MultipartUpload, partNumber int32, data []byte) (CompletedPart, error)
 	ListUploadedParts(ctx context.Context, upload MultipartUpload) ([]CompletedPart, error)
 	CompleteMultipart(ctx context.Context, upload MultipartUpload, parts []CompletedPart) error
 	ListIncomplete(ctx context.Context, prefix string) ([]IncompleteUpload, error)
-	ListIncompletePage(ctx context.Context, prefix, cursor string, maxKeys int) (ListIncompletePageResult, error)
+	ListIncompletePage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListIncompletePageResult, error)
 	AbortIncomplete(ctx context.Context, upload IncompleteUpload) error
 	Close() error
 }
@@ -284,15 +287,23 @@ func normalizePageSize(op Op, maxKeys int) (int, error) {
 	return maxKeys, nil
 }
 
-func encodeIncompleteCursor(key, uploadID string) string {
-	if uploadID == "" {
-		return key
+func unwrapCursor(op Op, cursor opt.Val[PageCursor]) (PageCursor, bool, error) {
+	cur, ok := cursor.Get()
+	if ok && cur == "" {
+		return "", false, storeErr(op, opt.None[backupfmt.ObjectKey](), opt.None[int](), errInvalidArgument)
 	}
-	return key + "\x00" + uploadID
+	return cur, ok, nil
 }
 
-func decodeIncompleteCursor(cursor string) (key, uploadID string) {
-	key, uploadID, _ = strings.Cut(cursor, "\x00")
+func encodeIncompleteCursor(key, uploadID string) PageCursor {
+	if uploadID == "" {
+		return PageCursor(key)
+	}
+	return PageCursor(key + "\x00" + uploadID)
+}
+
+func decodeIncompleteCursor(cursor PageCursor) (key, uploadID string) {
+	key, uploadID, _ = strings.Cut(string(cursor), "\x00")
 	return key, uploadID
 }
 

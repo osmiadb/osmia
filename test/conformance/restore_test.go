@@ -373,12 +373,14 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 		if err != nil || len(walFiles) == 0 {
 			t.Fatalf("expected global WAL files, got %v (err=%v)", walFiles, err)
 		}
-		data, err := os.ReadFile(walFiles[0])
+		slices.Sort(walFiles)
+		latest := walFiles[len(walFiles)-1]
+		data, err := os.ReadFile(latest)
 		if err != nil {
 			t.Fatal(err)
 		}
 		data[32] ^= 0x55
-		if err := os.WriteFile(walFiles[0], data, 0o600); err != nil {
+		if err := os.WriteFile(latest, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		r := runCLI(t, []string{"restore", "--from", "file://" + corrupt, "--data-dir", filepath.Join(t.TempDir(), "out")}, nil, "")

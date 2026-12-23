@@ -188,7 +188,10 @@ type SnapshotReader struct {
 	closed    bool
 }
 
-const maxArchiveScanRetries = 2
+// maxArchiveScanRetries bounds the re-scans of one open. A retention sweep of a
+// live archive removes obsolete manifests one at a time across shards, so
+// several consecutive scans can each lose a different one.
+const maxArchiveScanRetries = 16
 
 // OpenSnapshotReader lists and validates every object in store, enforces
 // supported envelope and manifest versions, enforces single-DatabaseID

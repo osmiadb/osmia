@@ -620,6 +620,41 @@ func TestOpenSnapshotReaderAndValidationErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("consecutive_vanished_manifests_keep_rescanning", func(t *testing.T) {
+		store := objstore.NewMem()
+		populateArchive(t, store, db1, sm, nil, nil, tBase, tSafe)
+		gen0Key, err := backupfmt.BaseManifestKey(shardmap.MetaID, 1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := store.Get(ctx, gen0Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var obsolete []backupfmt.ObjectKey
+		for gen := range backupfmt.BaseGen(4) {
+			k, err := backupfmt.BaseManifestKey(shardmap.MetaID, 1, gen+1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Put(ctx, k, env); err != nil {
+				t.Fatal(err)
+			}
+			obsolete = append(obsolete, k)
+		}
+		gc := &gcSweepStore{Mem: store, obsolete: obsolete}
+		r, err := OpenSnapshotReader(ctx, gc)
+		if err != nil {
+			t.Fatalf("OpenSnapshotReader failed during a multi-step GC sweep: %v", err)
+		}
+		if gc.scans != 5 {
+			t.Fatalf("scans = %d, want 5", gc.scans)
+		}
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	t.Run("vanished_wal_triggers_rescan", func(t *testing.T) {
 		roleKey := append(append([]byte(nil), catalog.RoleSpan().Start...), 'r')
 		roleMuts := []logentry.Mutation{logentry.TablePut{Key: roleKey, Value: []byte("role")}}
@@ -1012,6 +1047,28 @@ func (s *liveShipStore) ListPage(ctx context.Context, pfx string, cursor opt.Val
 		s.onAfterShardsList()
 	}
 	return res, err
+}
+
+// gcSweepStore deletes one obsolete key after each listing of the shards, so
+// every scan that listed the key fails to read it.
+type gcSweepStore struct {
+	*objstore.Mem
+	obsolete []backupfmt.ObjectKey
+	scans    int
+}
+
+func (s *gcSweepStore) ListPage(ctx context.Context, pfx string, cursor opt.Val[objstore.PageCursor], maxKeys int) (objstore.ListPageResult, error) {
+	res, err := s.Mem.ListPage(ctx, pfx, cursor, maxKeys)
+	if err != nil || pfx != "shards/" || res.NextCursor.IsSome() {
+		return res, err
+	}
+	s.scans++
+	if s.scans <= len(s.obsolete) {
+		if err := s.Delete(ctx, s.obsolete[s.scans-1]); err != nil {
+			return objstore.ListPageResult{}, err
+		}
+	}
+	return res, nil
 }
 
 type gcDisappearStore struct {

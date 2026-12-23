@@ -5,12 +5,20 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
+
+func requireUnboundForGlobal(lp auth.LivePrincipal, hasTenant bool) error {
+	if !hasTenant && !lp.Principal().Scope().IsUnbound() {
+		return dberr.NewMsg(reasons.PermissionDenied, dberr.Const("tenant-scoped credential cannot perform this operation"))
+	}
+	return nil
+}
 
 // StreamBinding is the sealed binding passed to Service.Subscribe. Its zero
 // value fails closed with INTERNAL.

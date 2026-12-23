@@ -42,11 +42,13 @@ import (
 	"github.com/osmiadb/osmia/internal/server/internal/consumegate"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
 	"github.com/osmiadb/osmia/internal/server/internal/session"
+	"github.com/osmiadb/osmia/internal/testkit/jwkstest"
 	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
 type stubAuthBackend struct {
 	snap authz.Snapshot
+	keys auth.IssuerKeySource
 	uses []ids.ObjectID
 }
 
@@ -56,6 +58,9 @@ func (b *stubAuthBackend) AuthSnapshot() (authz.Snapshot, bool) {
 	}
 	return b.snap, true
 }
+func (b *stubAuthBackend) IssuerKeys() auth.IssuerKeySource {
+	return b.keys
+}
 func (b *stubAuthBackend) RecordTokenUse(id ids.ObjectID, _ time.Time) {
 	b.uses = append(b.uses, id)
 }
@@ -63,6 +68,7 @@ func (b *stubAuthBackend) RecordTokenUse(id ids.ObjectID, _ time.Time) {
 type stubAuthSnap struct {
 	enabled bool
 	tokens  map[ids.ObjectID]authz.TokenEntry
+	issuers []authz.IssuerEntry
 	parents map[authz.RoleName][]authz.RoleName
 }
 
@@ -79,11 +85,24 @@ func (s stubAuthSnap) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
 	te, ok := s.tokens[id]
 	return te, ok
 }
-func (stubAuthSnap) IssuerByID(ids.ObjectID) (authz.IssuerEntry, bool) {
+func (s stubAuthSnap) IssuerByID(id ids.ObjectID) (authz.IssuerEntry, bool) {
+	for _, e := range s.issuers {
+		if e.ID == id {
+			return e, true
+		}
+	}
 	return authz.IssuerEntry{}, false
 }
-func (stubAuthSnap) IssuersByClaim(string) []authz.IssuerEntry { return nil }
-func (stubAuthSnap) Issuers() []authz.IssuerEntry              { return nil }
+func (s stubAuthSnap) IssuersByClaim(iss string) []authz.IssuerEntry {
+	var out []authz.IssuerEntry
+	for _, e := range s.issuers {
+		if e.Issuer.String() == iss {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+func (s stubAuthSnap) Issuers() []authz.IssuerEntry { return slices.Clone(s.issuers) }
 func (s stubAuthSnap) ExpandRoles(direct []authz.RoleName) []authz.RoleName {
 	seen := map[authz.RoleName]bool{}
 	var out []authz.RoleName
@@ -330,6 +349,35 @@ func TestMetricsGateOwnerDecision4(t *testing.T) {
 	}
 }
 
+func testIssuerEntry(t *testing.T, id ids.ObjectID, name string) authz.IssuerEntry {
+	t.Helper()
+	n, err := authz.ParseIssuerName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := authz.ParseIssuerClaim("https://idp.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := authz.ParseJWKSURL("https://idp.example/jwks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := authz.ParseAudience("osmia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return authz.IssuerEntry{
+		ID:         id,
+		Name:       n,
+		Issuer:     c,
+		JWKSURL:    u,
+		Audience:   a,
+		Roles:      []authz.RoleName{authz.RoleAdmin()},
+		Generation: 1,
+	}
+}
+
 func TestAuthInterceptorFailClosedAndSecretFree(t *testing.T) {
 	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	customAdmin, err := authz.ParseRoleName("ops_admin")
@@ -359,6 +407,7 @@ func TestAuthInterceptorFailClosedAndSecretFree(t *testing.T) {
 			3: readEnt,
 			4: monEnt,
 		},
+		issuers: []authz.IssuerEntry{testIssuerEntry(t, 1, "idp")},
 		parents: map[authz.RoleName][]authz.RoleName{
 			customAdmin: {authz.RoleAdmin()},
 		},
@@ -947,7 +996,7 @@ func TestTenantScopedEntryCapReturnsPermissionDeniedBeforeObjectLookup(t *testin
 		}
 		cs := conns.New(clock.Monotonic)
 		sessions := session.New(clk)
-		snap := stubAuthSnap{enabled: true}
+		snap := stubAuthSnap{enabled: true, issuers: []authz.IssuerEntry{testIssuerEntry(t, 1, "idp")}}
 		sessions.SeedSnapshot(snap)
 		backend := &stubAuthBackend{snap: snap}
 		lead, err := queryprocessor.Start(t.Context(), queryprocessor.Config{
@@ -1124,5 +1173,96 @@ func TestAuthInterceptorDescriptorCoverageAndDefaultDeny(t *testing.T) {
 		if !ok || de.Reason() != reasons.PermissionDenied {
 			t.Errorf("unlisted procedure %s = %v, want PERMISSION_DENIED", unlisted, err)
 		}
+	}
+}
+
+type stubKeySource struct {
+	res auth.KeyLookupResult
+}
+
+func (s stubKeySource) LookupKeys(context.Context, authz.IssuerEntry, opt.Val[string]) auth.KeyLookupResult {
+	return s.res
+}
+
+func TestStage9IssuerKeysUnavailableGRPCAndMetrics(t *testing.T) {
+	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	key := jwkstest.P256().WithKID("k1").WithAlg("ES256")
+	jwtTok, err := jwkstest.MintJWT(key, "ES256", opt.Some("k1"), map[string]any{
+		"iss": "https://idp.example",
+		"aud": "osmia",
+		"sub": "u-1",
+		"exp": now.Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issName, err := authz.ParseIssuerName("idp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	issClaim, err := authz.ParseIssuerClaim("https://idp.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksURL, err := authz.ParseJWKSURL("https://idp.example/jwks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aud, err := authz.ParseAudience("osmia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer := authz.IssuerEntry{
+		ID:         77,
+		Name:       issName,
+		Issuer:     issClaim,
+		JWKSURL:    jwksURL,
+		Audience:   aud,
+		Roles:      []authz.RoleName{authz.RoleMonitor()},
+		Generation: 1,
+	}
+
+	srv, reg, gate, _ := newAuthTestServer(t, true, now)
+	getMetrics := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
+		req.Header.Set("Authorization", "Bearer "+jwtTok)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Pre-attach: valid 3-part JWT gets 503 without WWW-Authenticate and 0 failure counts.
+	rec := getMetrics()
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("WWW-Authenticate") != "" {
+		t.Fatalf("pre-attach JWT /metrics = (%d, %q), want (503, \"\")", rec.Code, rec.Header().Get("WWW-Authenticate"))
+	}
+	if got := scrapeAuthMetric(t, reg, authfailures.IssuerKeysUnavailable); got != "0" {
+		t.Fatalf("pre-attach issuer_keys_unavailable = %s, want 0", got)
+	}
+
+	// Attached with KeysUnavailable: /metrics -> 503 (no WWW-Authenticate), gRPC -> UNAVAILABLE/ISSUER_KEYS_UNAVAILABLE.
+	backend := &stubAuthBackend{
+		snap: stubAuthSnap{enabled: true, issuers: []authz.IssuerEntry{issuer}},
+		keys: stubKeySource{res: auth.KeysUnavailable()},
+	}
+	gate.Attach(nil, nil, nil, backend)
+
+	rec = getMetrics()
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("WWW-Authenticate") != "" {
+		t.Fatalf("attached stage-9 /metrics = (%d, %q), want (503, \"\")", rec.Code, rec.Header().Get("WWW-Authenticate"))
+	}
+	if got := scrapeAuthMetric(t, reg, authfailures.IssuerKeysUnavailable); got != "1" {
+		t.Fatalf("after /metrics issuer_keys_unavailable = %s, want 1", got)
+	}
+
+	cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+jwtTok)
+	if cerr == nil || cerr.Code() != connect.CodeUnavailable {
+		t.Fatalf("stage-9 gRPC = %v, want Unavailable", cerr)
+	}
+	if got := scrapeAuthMetric(t, reg, authfailures.IssuerKeysUnavailable); got != "2" {
+		t.Fatalf("after gRPC issuer_keys_unavailable = %s, want 2", got)
+	}
+	if len(backend.uses) != 0 {
+		t.Fatalf("JWT /metrics called RecordTokenUse: %v", backend.uses)
 	}
 }

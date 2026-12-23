@@ -1093,3 +1093,128 @@ func TestInteractiveZeroStepCommitAfterTakeoverPreservesRecord(t *testing.T) {
 		t.Fatalf("stored record overwritten: response=%q hash=%x, want %q / %x", rec.Response, rec.Hash, "first", firstHash)
 	}
 }
+
+func TestTenantScopeReplayOfPrivAnyTenantRegression(t *testing.T) {
+	f := newFenceTest(t)
+	otherTn, err := tkString(f.l, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch(t, f.l,
+		step("CREATE ROLE writer"),
+		step("GRANT ANY TENANT ON TENANT TYPE tk_string TO writer"),
+		step("GRANT INSERT ON TABLE public.r TO writer"),
+		step("CREATE ROLE tenant_writer"),
+		step("GRANT INSERT ON TABLE public.r TO tenant_writer"),
+		step("CREATE ROLE tenant_reader"),
+		step("GRANT SELECT ON TABLE public.r TO tenant_reader"),
+		step("CREATE TOKEN ISSUER idp FOR 'https://idp.example' WITH (jwks_url = 'https://idp.example/jwks', audience = 'osmia', roles = ARRAY['tenant_writer', 'tenant_reader'], tenant_type = 'tk_string', tenant_claim = 'tn')"),
+	)
+	_, unboundLP := mintNamedToken(t, f.l, "writer", "tok_unbound_writer", 99)
+	unboundCap, err := auth.AuthorizeDataTx(unboundLP, f.tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Record an ExecuteTx key under an unbound credential carrying PrivAnyTenant + PrivInsert on public.r.
+	key := &Idempotency{
+		Key:      "k-0x05-cross-cred",
+		TTL:      time.Hour,
+		Hash:     [sha256.Size]byte{88},
+		Response: func() ([]byte, error) { return []byte("inserted"), nil },
+		Replay:   func([]byte) error { return nil },
+	}
+	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{
+		Tenant: f.tn,
+		Steps:  []Step{step("INSERT INTO r (k) VALUES (1)")},
+		Key:    key,
+		Auth:   DataBatch(unboundCap),
+	}); err != nil {
+		t.Fatalf("seed ExecuteBatch: %v", err)
+	}
+	// Look up persisted issuer ID for a live JWT principal.
+	cv, err := f.l.confirmedSnapshot(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authSnap, err := cv.Catalog().Auth(cv.Scan)
+	if cerr := cv.Close(); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	issList := authSnap.IssuersByClaim("https://idp.example")
+	if len(issList) != 1 {
+		t.Fatalf("expected 1 issuer, got %d", len(issList))
+	}
+	iss := issList[0]
+	makeJWT := func(roleName string, boundTn tenant.Key, subject string) authz.Principal {
+		t.Helper()
+		sub, serr := authz.ParseSubject(subject)
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		rn, rerr := authz.ParseRoleName(roleName)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		cred, cerr := authz.NewJWTCredential(iss.ID, iss.Name, iss.Generation, sub)
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		p, perr := authz.NewPrincipal(authz.PrincipalSpec{
+			Credential: opt.Some(cred),
+			Scope:      authz.TenantScope(boundTn),
+			Roles:      []authz.RoleName{rn},
+			ExpiresAt:  opt.Some(t0.Add(time.Hour)),
+		})
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		return p
+	}
+	rk, err := idempotency.RecordKey(f.tn, "k-0x05-cross-cred")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawRec, found, err := lastStateOf(t, f.l).Get(rk)
+	if err != nil || !found {
+		t.Fatalf("record lookup = (found=%v, err=%v)", found, err)
+	}
+	rec, err := idempotency.DecodeRecord(rawRec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(label string, p authz.Principal, wantAllowed bool, wantReason reasons.Error) {
+		t.Helper()
+		out, err := f.l.auth.checkReplayAuth(t.Context(), p, f.tn, false, 0, rec)
+		if err != nil {
+			t.Fatalf("%s error: %v", label, err)
+		}
+		if wantAllowed {
+			ok := interactive.MatchReplayAuth(out, interactive.ReplayAuthCases[bool]{
+				Allowed: func() bool { return true },
+				Unauth:  func(error) bool { return false },
+				Denied:  func(error) bool { return false },
+			})
+			if !ok {
+				t.Fatalf("%s denied, want allowed", label)
+			}
+			return
+		}
+		got := interactive.MatchReplayAuth(out, interactive.ReplayAuthCases[error]{
+			Allowed: func() error { return nil },
+			Unauth:  func(e error) error { return e },
+			Denied:  func(e error) error { return e },
+		})
+		wantReasonFn(t, label, got, wantReason)
+	}
+	check("matching tenant JWT with INSERT replays PrivAnyTenant", makeJWT("tenant_writer", f.tn, "u-1"), true, reasons.Error{})
+	check("matching tenant JWT missing INSERT denied", makeJWT("tenant_reader", f.tn, "u-2"), false, reasons.PermissionDenied)
+	check("different tenant JWT denied", makeJWT("tenant_writer", otherTn, "u-3"), false, reasons.PermissionDenied)
+}
+
+func wantReasonFn(t *testing.T, label string, err error, want reasons.Error) {
+	t.Helper()
+	wantReason(t, label, err, want)
+}

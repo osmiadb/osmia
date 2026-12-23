@@ -27,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/halt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
@@ -61,6 +62,14 @@ func (n *Node) AuthSnapshot() (authz.Snapshot, bool) {
 	return n.catObservers.LastSnapshot()
 }
 
+// IssuerKeys returns the node-local JWKS key source used for JWT verification.
+func (n *Node) IssuerKeys() auth.IssuerKeySource {
+	if n.jwks == nil {
+		return nil
+	}
+	return n.jwks
+}
+
 // RecordTokenUse records a static token usage timestamp in the node-local
 // token usage tracker.
 //
@@ -74,8 +83,9 @@ func (n *Node) RecordTokenUse(id ids.ObjectID, at time.Time) {
 }
 
 // BootstrapAdmin ensures at least one active unscoped admin credential exists
-// when n.o.AuthEnabled is true, then publishes Meta's auth snapshot through
-// pruneTokenUsage and registered catalog observers before returning.
+// when n.o.AuthEnabled is true, then publishes Meta's auth snapshot after
+// pruning token usage and notifying registered catalog observers before
+// returning.
 //
 // When configured is set, BootstrapAdmin replaces any existing reserved admin
 // token without writing a file and returns an error on SHA-256 collision with
@@ -123,7 +133,7 @@ func (n *Node) BootstrapAdmin(ctx context.Context, configured opt.Val[fencetoken
 		}
 		pathMsg = new(dberr.Sprintf("%s", dberr.IdentOf(adminTokenPath{path: tokenPath})))
 	}
-	lsn, err := n.commitAdminToken(ctx, digest, now, adminBootstrap)
+	lsn, err := n.commitAdminToken(ctx, digest, now, adminBootstrap, nil)
 	if err != nil {
 		if errors.Is(err, errAdminAlreadyActive) {
 			return n.notifyMetaCatalog(n.meta)
@@ -227,7 +237,7 @@ func CreateAdminToken(ctx context.Context, fsys vfs.FS, dir string, clk clock.Cl
 		}
 		return cause
 	}
-	lsn, err := n.commitAdminToken(ctx, digest, clk.Now(), adminForceRotate)
+	lsn, err := n.commitAdminToken(ctx, digest, clk.Now(), adminForceRotate, nil)
 	if err != nil {
 		return "", removeTemp(errors.Join(err, closeAll(false)))
 	}
@@ -281,7 +291,7 @@ func checkExistingDir(fsys vfs.FS, path, label string) error {
 	return nil
 }
 
-func (n *Node) commitAdminToken(ctx context.Context, digest authz.TokenDigest, now time.Time, policy adminCommitPolicy) (logentry.LSN, error) {
+func (n *Node) commitAdminToken(ctx context.Context, digest authz.TokenDigest, now time.Time, policy adminCommitPolicy, beforeCommit func(*commitrequest.Request)) (logentry.LSN, error) {
 	adminName, err := authz.ParseTokenName("admin")
 	if err != nil {
 		return 0, err
@@ -455,12 +465,14 @@ func (n *Node) commitAdminToken(ctx context.Context, digest authz.TokenDigest, n
 			}
 			rspan := catalog.RoleSpan()
 			hspan := catalog.TokenHashSpan()
+			ispan := catalog.IssuerSpan()
 			return commitrequest.Request{
 				Snapshot: lsn,
 				Reads: []commitrequest.Range{
 					{Lower: rspan.Start, Upper: rspan.End},
 					{Lower: tspan.Start, Upper: tspan.End},
 					{Lower: hspan.Start, Upper: hspan.End},
+					{Lower: ispan.Start, Upper: ispan.End},
 				},
 				Writes:             writes,
 				Mutations:          mutations,
@@ -472,7 +484,7 @@ func (n *Node) commitAdminToken(ctx context.Context, digest authz.TokenDigest, n
 		},
 		Committed:    shardcommit.CommittedOnly,
 		Unknown:      shardcommit.UnknownErr,
-		BeforeCommit: nil,
+		BeforeCommit: beforeCommit,
 	}).CommitRetry(ctx, shardcommit.RetryLoop{
 		OnAborted: func(ans commitrequest.Answer) (shardcommit.Outcome, error) {
 			if ans.Err != nil {
@@ -525,17 +537,13 @@ func (n *Node) notifyMetaCatalog(sh *shardUnit) error {
 func (n *Node) notifyAuthObservers(snap authz.Snapshot, ver ids.CatalogVersion, now time.Time) {
 	// Advance token usage's monotonic catalog-version watermark before
 	// observers can see ver and record usage for tokens introduced at ver.
-	n.pruneTokenUsage(snap, ver)
+	n.tokenUsage.Prune(ver, func(id ids.ObjectID) bool {
+		_, ok := snap.TokenByID(id)
+		return ok
+	})
 	if ver == 0 {
 		n.catObservers.Seed(snap)
 		return
 	}
 	n.catObservers.Notify(snap, ver, now)
-}
-
-func (n *Node) pruneTokenUsage(snap authz.Snapshot, ver ids.CatalogVersion) {
-	n.tokenUsage.Prune(ver, func(id ids.ObjectID) bool {
-		_, ok := snap.TokenByID(id)
-		return ok
-	})
 }

@@ -600,6 +600,16 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 	if err != nil {
 		return nil, err
 	}
+	var lp auth.LivePrincipal
+	if !isLoopback {
+		lp, err = s.verifyLive(cap.Principal())
+		if err != nil {
+			return nil, err
+		}
+		if err := requireUnboundForGlobal(lp, t.schema.HasTenant()); err != nil {
+			return nil, err
+		}
+	}
 	if _, has := tn.Get(); has {
 		if err := t.checkPartition(tn, dberr.Sprintf("SubscribeInit")); err != nil {
 			return nil, err
@@ -614,10 +624,6 @@ func (s *Service) Subscribe(ctx context.Context, name string, tn tenant.Key, min
 		return authorizeConsume(lp, privTarget, hasTenant, tenantType, tn)
 	}
 	if !isLoopback {
-		lp, err := s.verifyLive(cap.Principal())
-		if err != nil {
-			return nil, err
-		}
 		if err := recheck(lp); err != nil {
 			return nil, err
 		}

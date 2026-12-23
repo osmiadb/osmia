@@ -16,7 +16,9 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-type emptyDefectSnapshot struct{}
+type emptyDefectSnapshot struct {
+	issuers []authz.IssuerEntry
+}
 
 func (emptyDefectSnapshot) AuthEnabled() bool { return true }
 func (emptyDefectSnapshot) LookupTokenByDigest(authz.TokenDigest) (authz.TokenEntry, bool) {
@@ -25,11 +27,24 @@ func (emptyDefectSnapshot) LookupTokenByDigest(authz.TokenDigest) (authz.TokenEn
 func (emptyDefectSnapshot) TokenByID(ids.ObjectID) (authz.TokenEntry, bool) {
 	return authz.TokenEntry{}, false
 }
-func (emptyDefectSnapshot) IssuerByID(ids.ObjectID) (authz.IssuerEntry, bool) {
+func (s emptyDefectSnapshot) IssuerByID(id ids.ObjectID) (authz.IssuerEntry, bool) {
+	for _, e := range s.issuers {
+		if e.ID == id {
+			return e, true
+		}
+	}
 	return authz.IssuerEntry{}, false
 }
-func (emptyDefectSnapshot) IssuersByClaim(string) []authz.IssuerEntry            { return nil }
-func (emptyDefectSnapshot) Issuers() []authz.IssuerEntry                         { return nil }
+func (s emptyDefectSnapshot) IssuersByClaim(iss string) []authz.IssuerEntry {
+	var out []authz.IssuerEntry
+	for _, e := range s.issuers {
+		if e.Issuer.String() == iss {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+func (s emptyDefectSnapshot) Issuers() []authz.IssuerEntry                       { return s.issuers }
 func (emptyDefectSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName { return direct }
 func (emptyDefectSnapshot) HasPrivilege([]authz.RoleName, authz.RequiredPrivilege) bool {
 	return false
@@ -56,7 +71,28 @@ func TestSysviewIgnoresScopeDefect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lp, af := VerifyLiveCredential(p, time.Unix(10, 0), emptyDefectSnapshot{})
+	claim, err := authz.ParseIssuerClaim("https://idp.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksURL, err := authz.ParseJWKSURL("https://idp.example/jwks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aud, err := authz.ParseAudience("osmia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := emptyDefectSnapshot{issuers: []authz.IssuerEntry{{
+		ID:         1,
+		Name:       iss,
+		Issuer:     claim,
+		JWKSURL:    jwksURL,
+		Audience:   aud,
+		Roles:      []authz.RoleName{authz.RoleReadAll()},
+		Generation: 1,
+	}}}
+	lp, af := VerifyLiveCredential(p, time.Unix(10, 0), snap)
 	if af != nil {
 		t.Fatal(af)
 	}

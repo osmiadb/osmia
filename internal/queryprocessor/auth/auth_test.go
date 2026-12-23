@@ -2,7 +2,10 @@ package auth
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json/v2"
 	"errors"
 	"slices"
 	"strings"
@@ -15,17 +18,21 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/authfailures"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/jose"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
+	"github.com/osmiadb/osmia/internal/testkit/jwkstest"
 )
 
 type memSnapshot struct {
-	enabled bool
-	tokens  []authz.TokenEntry
-	grants  map[authz.RoleName][]authz.RequiredPrivilege
-	inherit map[authz.RoleName][]authz.RoleName
+	enabled     bool
+	strictRoles bool
+	tokens      []authz.TokenEntry
+	issuers     []authz.IssuerEntry
+	grants      map[authz.RoleName][]authz.RequiredPrivilege
+	inherit     map[authz.RoleName][]authz.RoleName
 }
 
 func (s memSnapshot) AuthEnabled() bool { return s.enabled }
@@ -48,13 +55,26 @@ func (s memSnapshot) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
 	return authz.TokenEntry{}, false
 }
 
-func (memSnapshot) IssuerByID(ids.ObjectID) (authz.IssuerEntry, bool) {
+func (s memSnapshot) IssuerByID(id ids.ObjectID) (authz.IssuerEntry, bool) {
+	for _, iss := range s.issuers {
+		if iss.ID == id {
+			return iss, true
+		}
+	}
 	return authz.IssuerEntry{}, false
 }
 
-func (memSnapshot) IssuersByClaim(string) []authz.IssuerEntry { return nil }
+func (s memSnapshot) IssuersByClaim(claim string) []authz.IssuerEntry {
+	var out []authz.IssuerEntry
+	for _, iss := range s.issuers {
+		if iss.Issuer.String() == claim {
+			out = append(out, iss)
+		}
+	}
+	return out
+}
 
-func (memSnapshot) Issuers() []authz.IssuerEntry { return nil }
+func (s memSnapshot) Issuers() []authz.IssuerEntry { return slices.Clone(s.issuers) }
 
 func (s memSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName {
 	seen := map[authz.RoleName]bool{}
@@ -63,6 +83,11 @@ func (s memSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName {
 	visit = func(r authz.RoleName) {
 		if seen[r] {
 			return
+		}
+		if s.strictRoles && !r.IsBuiltin() {
+			if _, ok := s.inherit[r]; !ok {
+				return
+			}
 		}
 		seen[r] = true
 		out = append(out, r)
@@ -159,7 +184,7 @@ func TestAuthenticateBearerStages(t *testing.T) {
 		},
 	}
 
-	p, af := AuthenticateBearer(fencetoken.NewBearerSecret(validRaw), now, snap)
+	p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(validRaw), now, snap, nil)
 	if af != nil {
 		t.Fatalf("AuthenticateBearer(valid): %v", af)
 	}
@@ -176,11 +201,12 @@ func TestAuthenticateBearerStages(t *testing.T) {
 	}{
 		{"missing", "", authfailures.TokenMissing},
 		{"malformed", "not_a_token", authfailures.TokenMalformed},
+		{"malformed_non_json_jwt", "aaa.bbb.ccc", authfailures.TokenMalformed},
 		{"unknown", unknownRaw, authfailures.TokenUnknown},
 		{"expired", expiredRaw, authfailures.TokenExpired},
-		{"jwt_unknown_issuer", "aaa.bbb.ccc", authfailures.IssuerUnknown},
+		{"jwt_unknown_issuer", "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJodHRwczovL2V4YW1wbGUuY29tIn0.c2ln", authfailures.IssuerUnknown},
 	} {
-		_, af := AuthenticateBearer(fencetoken.NewBearerSecret(tc.raw), now, snap)
+		_, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(tc.raw), now, snap, nil)
 		if af == nil || af.Cause != tc.want {
 			t.Errorf("%s: got %v, want *AuthFailureError{%s}", tc.name, af, tc.want.Name())
 			continue
@@ -219,7 +245,7 @@ func TestAuthenticateBearerRejectsDigestMismatch(t *testing.T) {
 				CreatedAt:  now.Add(-time.Hour),
 			},
 		}
-		_, af := AuthenticateBearer(fencetoken.NewBearerSecret(submittedRaw), now, snap)
+		_, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(submittedRaw), now, snap, nil)
 		if af == nil || af.Cause != authfailures.TokenUnknown {
 			t.Fatalf("%s: got %v, want *AuthFailureError{TokenUnknown}", tc.name, af)
 		}
@@ -248,6 +274,19 @@ func wantDBReason(t *testing.T, label string, err error, want reasons.Error) {
 	de, ok := errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != want {
 		t.Fatalf("%s: got %v, want %v", label, err, want)
+	}
+}
+
+func testIssuerEntry(t *testing.T, id ids.ObjectID, name string, gen authz.IssuerGeneration) authz.IssuerEntry {
+	t.Helper()
+	return authz.IssuerEntry{
+		ID:         id,
+		Name:       mustName(t, authz.ParseIssuerName, name),
+		Issuer:     mustName(t, authz.ParseIssuerClaim, "https://idp.example"),
+		JWKSURL:    mustName(t, authz.ParseJWKSURL, "https://idp.example/jwks"),
+		Audience:   mustName(t, authz.ParseAudience, "osmia"),
+		Roles:      []authz.RoleName{authz.RoleAdmin()},
+		Generation: gen,
 	}
 }
 
@@ -362,12 +401,24 @@ func TestVerifyLiveCredentialAndZeroCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, af := VerifyLiveCredential(jp, now.Add(-time.Nanosecond), memSnapshot{enabled: true}); af != nil {
+	jwtSnap := memSnapshot{
+		enabled: true,
+		issuers: []authz.IssuerEntry{{
+			ID:         1,
+			Name:       iss,
+			Issuer:     mustName(t, authz.ParseIssuerClaim, "https://idp.example"),
+			JWKSURL:    mustName(t, authz.ParseJWKSURL, "https://idp.example/jwks"),
+			Audience:   mustName(t, authz.ParseAudience, "osmia"),
+			Roles:      []authz.RoleName{authz.RoleMonitor()},
+			Generation: 1,
+		}},
+	}
+	if _, af := VerifyLiveCredential(jp, now.Add(-time.Nanosecond), jwtSnap); af != nil {
 		t.Fatalf("unexpired JWT rejected: %v", af)
 	}
-	_, af = VerifyLiveCredential(jp, now, memSnapshot{enabled: true})
+	_, af = VerifyLiveCredential(jp, now, jwtSnap)
 	wantAuthCause(t, "expired JWT at boundary", af, authfailures.JwtExpired)
-	_, af = VerifyLiveCredential(jp, now.Add(time.Second), memSnapshot{enabled: true})
+	_, af = VerifyLiveCredential(jp, now.Add(time.Second), jwtSnap)
 	wantAuthCause(t, "expired JWT after boundary", af, authfailures.JwtExpired)
 
 	for _, check := range []struct {
@@ -407,7 +458,7 @@ func TestVerifyLiveCredentialRejectsRecreatedTokenSameNameGen1(t *testing.T) {
 			CreatedAt:  now.Add(-time.Hour),
 		}},
 	}
-	p, af := AuthenticateBearer(fencetoken.NewBearerSecret(oldRaw), now, oldSnap)
+	p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(oldRaw), now, oldSnap, nil)
 	if af != nil {
 		t.Fatalf("AuthenticateBearer(old): %v", af)
 	}
@@ -502,7 +553,7 @@ func TestRoleRevokeTakesEffectOnLivePrincipal(t *testing.T) {
 		tokens:  []authz.TokenEntry{entry},
 		inherit: map[authz.RoleName][]authz.RoleName{opsRole: {authz.RoleAdmin()}},
 	}
-	p, af := AuthenticateBearer(fencetoken.NewBearerSecret(raw), now, grantedSnap)
+	p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), now, grantedSnap, nil)
 	if af != nil {
 		t.Fatalf("AuthenticateBearer(ops): %v", af)
 	}
@@ -678,6 +729,7 @@ func TestAuthorizeCatalogTxAllowsUnboundNonAdminAndDeniesBoundAdmin(t *testing.T
 			Generation: 1,
 			CreatedAt:  now.Add(-time.Hour),
 		}},
+		issuers: []authz.IssuerEntry{testIssuerEntry(t, 1, "idp", 1)},
 	}
 
 	ccap, err := AuthorizeCatalogTx(mustLive(t, unboundNonAdmin, now, snap))
@@ -933,6 +985,7 @@ func TestAuthorizeScopeAndSysviews(t *testing.T) {
 	}
 	snap := memSnapshot{
 		enabled: true,
+		issuers: []authz.IssuerEntry{testIssuerEntry(t, 1, "idp", 1)},
 		grants: map[authz.RoleName][]authz.RequiredPrivilege{
 			viewer: {
 				{Privilege: authz.PrivSelect, Target: authz.SystemViewTarget(tablesView)},
@@ -1119,6 +1172,8 @@ func FuzzAuthenticateBearer(f *testing.F) {
 	f.Add("invalid")
 	f.Add(validRaw)
 	f.Add("aaa.bbb.ccc")
+	f.Add("eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlIn0.")
+	f.Add("eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlIn0.c2ln")
 	f.Add("osmia_tok_" + strings.Repeat("A", 43))
 	f.Add("osmia_tok_" + strings.Repeat("A", 42) + "B")
 
@@ -1136,7 +1191,7 @@ func FuzzAuthenticateBearer(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, raw string) {
-		p, af := AuthenticateBearer(fencetoken.NewBearerSecret(raw), now, snap)
+		p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), now, snap, nil)
 		if raw == validRaw {
 			if af != nil {
 				t.Fatalf("AuthenticateBearer(validRaw) failed: %v", af)
@@ -1153,11 +1208,411 @@ func FuzzAuthenticateBearer(f *testing.F) {
 			t.Fatalf("AuthenticateBearer returned zero sentinel cause")
 		}
 		de, ok := errors.AsType[*dberr.Error](af.Err)
-		if !ok || de.Reason() != reasons.Unauthenticated {
-			t.Fatalf("AuthenticateBearer inner error = %v, want UNAUTHENTICATED", af.Err)
+		wantReason := reasons.Unauthenticated
+		if af.Cause == authfailures.IssuerKeysUnavailable {
+			wantReason = reasons.IssuerKeysUnavailable
 		}
-		if af.Error() != "authentication failed" {
+		if !ok || de.Reason() != wantReason {
+			t.Fatalf("AuthenticateBearer inner error = %v, want %v", af.Err, wantReason)
+		}
+		if af.Cause != authfailures.IssuerKeysUnavailable && af.Error() != "authentication failed" {
 			t.Fatalf("AuthenticateBearer returned unexpected error text: %v", af)
 		}
 	})
+}
+
+type stubKeySource struct {
+	fn func(ctx context.Context, issuer authz.IssuerEntry, wantKid opt.Val[string]) KeyLookupResult
+}
+
+func (s stubKeySource) LookupKeys(ctx context.Context, issuer authz.IssuerEntry, wantKid opt.Val[string]) KeyLookupResult {
+	return s.fn(ctx, issuer, wantKid)
+}
+
+func decodeTestKeySet(t *testing.T, docs ...jwkstest.JWK) jose.KeySet {
+	t.Helper()
+	raw, err := jwkstest.EncodeJWKS(docs...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks, err := jose.DecodeJWKS(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ks
+}
+
+func rawCompactJWT(t *testing.T, header, payload map[string]any, sig []byte) string {
+	t.Helper()
+	hb, err := json.Marshal(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pb, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(hb) + "." +
+		base64.RawURLEncoding.EncodeToString(pb) + "." +
+		base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func TestAuthenticateBearerJWTAllStagesAndEdgeCases(t *testing.T) {
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	k1 := jwkstest.P256().WithKID("k1").WithAlg("ES256")
+	k2 := jwkstest.P384().WithKID("k2").WithAlg("ES384")
+	k1NoKID := jwkstest.P256().WithAlg("ES256")
+	otherKey := jwkstest.P256Alt().WithKID("k1").WithAlg("ES256")
+	ks1 := decodeTestKeySet(t, k1.PublicJWK())
+	ks1And2 := decodeTestKeySet(t, k1.PublicJWK(), k2.PublicJWK())
+	ksTwoP256 := decodeTestKeySet(t, k1NoKID.PublicJWK(), jwkstest.P256Alt().WithAlg("ES256").PublicJWK())
+	ksRotated := decodeTestKeySet(t, jwkstest.P256Alt().WithKID("k_new").WithAlg("ES256").PublicJWK())
+
+	roleApp := mustName(t, authz.ParseRoleName, "app")
+	roleViewer := mustName(t, authz.ParseRoleName, "viewer")
+	roleMissing := mustName(t, authz.ParseRoleName, "ghost")
+	issClaim := mustName(t, authz.ParseIssuerClaim, "https://idp.example")
+	jwksURL := mustName(t, authz.ParseJWKSURL, "https://idp.example/jwks")
+
+	baseIssuer := func(id ids.ObjectID, name, aud string) authz.IssuerEntry {
+		return authz.IssuerEntry{
+			ID:         id,
+			Name:       mustName(t, authz.ParseIssuerName, name),
+			Issuer:     issClaim,
+			JWKSURL:    jwksURL,
+			Audience:   mustName(t, authz.ParseAudience, aud),
+			Roles:      []authz.RoleName{roleApp, roleViewer},
+			Generation: 1,
+		}
+	}
+
+	issMain := baseIssuer(1, "main", "osmia-main")
+	issMain.RoleClaim = opt.Some(mustName(t, authz.ParseClaimKey, "osmia.roles"))
+	issMain.TenantBinding = opt.Some(authz.IssuerTenantBinding{
+		TypeID:   ids.TenantTypeID(7),
+		TypeName: "public.ws_uuid",
+		BaseKind: types.UUID,
+		Claim:    mustName(t, authz.ParseClaimKey, "org.tenant"),
+	})
+
+	issPinA := baseIssuer(2, "pin_a", "osmia-pin")
+	issPinA.Subject = opt.Some(mustName(t, authz.ParseSubject, "svc-a"))
+	issPinB := baseIssuer(3, "pin_b", "osmia-pin")
+	issPinB.Subject = opt.Some(mustName(t, authz.ParseSubject, "svc-b"))
+	issOtherAud := baseIssuer(4, "other", "osmia-other")
+	issMissingRole := baseIssuer(5, "missing_role", "osmia-ghost")
+	issMissingRole.Roles = []authz.RoleName{roleMissing}
+	issIntTenant := baseIssuer(6, "int_tenant", "osmia-int")
+	issIntTenant.TenantBinding = opt.Some(authz.IssuerTenantBinding{
+		TypeID:   ids.TenantTypeID(8),
+		TypeName: "public.ws_int",
+		BaseKind: types.Int64,
+		Claim:    mustName(t, authz.ParseClaimKey, "tid"),
+	})
+
+	snap := memSnapshot{
+		enabled:     true,
+		strictRoles: true,
+		issuers:     []authz.IssuerEntry{issMain, issPinA, issPinB, issOtherAud, issMissingRole, issIntTenant},
+		inherit:     map[authz.RoleName][]authz.RoleName{roleApp: {}, roleViewer: {}},
+	}
+
+	const validUUIDUpper = "019512EF-0000-7000-8000-000000000001"
+	const validUUIDLower = "019512ef-0000-7000-8000-000000000001"
+
+	signMain := func(t *testing.T, key jwkstest.SigningKey, alg string, kid opt.Val[string], extraHeader, claims map[string]any) string {
+		t.Helper()
+		hdr := map[string]any{"alg": alg}
+		if id, ok := kid.Get(); ok {
+			hdr["kid"] = id
+		}
+		for k, v := range extraHeader {
+			hdr[k] = v
+		}
+		hb, err := json.Marshal(hdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pb, err := json.Marshal(claims)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok, err := jwkstest.SignJWT(key, alg, hb, pb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+
+	goodClaims := func() map[string]any {
+		return map[string]any{
+			"iss":         "https://idp.example",
+			"aud":         "osmia-main",
+			"sub":         "user-1",
+			"exp":         now.Add(5 * time.Minute).Unix(),
+			"nbf":         now.Add(60 * time.Second).Unix(), // exact nbf - 60s passes
+			"osmia.roles": []string{"app", "admin"},         // admin stripped by allowlist
+			"org.tenant":  validUUIDUpper,                   // canonicalized to lowercase
+		}
+	}
+
+	readyKeys := stubKeySource{fn: func(context.Context, authz.IssuerEntry, opt.Val[string]) KeyLookupResult {
+		return KeysReady(ks1)
+	}}
+
+	// Valid JWT with benign ignored headers, role intersection, uppercase UUID tenant, and exact nbf - 60s.
+	goodTok := signMain(t, k1, "ES256", opt.Some("k1"), map[string]any{
+		"jwk": map[string]any{"kty": "oct"},
+		"jku": "https://evil.example/jwks",
+		"x5u": "https://evil.example/cert",
+		"x5c": []string{"AAAA"},
+		"typ": "JWT",
+		"cty": "JWT",
+	}, goodClaims())
+	p, af := AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(goodTok), now, snap, readyKeys)
+	if af != nil {
+		t.Fatalf("AuthenticateBearer(goodTok): %v", af)
+	}
+	bound, isBound := p.Scope().Tenant()
+	bid, _ := bound.Get()
+	if !isBound || bound.TypeID() != 7 || bid != validUUIDLower {
+		t.Fatalf("scope = (%v, %d, %q), want tenant (7, %q)", isBound, bound.TypeID(), bid, validUUIDLower)
+	}
+	if !slices.Equal(p.Roles(), []authz.RoleName{roleApp}) {
+		t.Fatalf("roles = %v, want [%v]", p.Roles(), roleApp)
+	}
+	if issName, ok := p.IssuerName().Get(); !ok || issName.String() != "main" {
+		t.Fatalf("IssuerName = (%v, %v), want main", issName, ok)
+	}
+	if sub, ok := p.Subject().Get(); !ok || !sub.EqualString("user-1") {
+		t.Fatalf("Subject = (%v, %v), want user-1", sub, ok)
+	}
+	if p.TokenID().IsSome() {
+		t.Fatal("JWT principal must not expose static TokenID")
+	}
+
+	// Stage 2: duplicate JSON key rejected as token_malformed.
+	dupHdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"ES256","alg":"ES256"}`))
+	dupPay := base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"https://idp.example"}`))
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(dupHdr+"."+dupPay+".c2ln"), now, snap, readyKeys)
+	wantAuthCause(t, "duplicate header key", af, authfailures.TokenMalformed)
+
+	// Stage 2 with nil snap (pre-attach /metrics) must classify missing/malformed without touching snap/keys.
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(""), now, nil, nil)
+	wantAuthCause(t, "nil snap missing", af, authfailures.TokenMissing)
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret("bad"), now, nil, nil)
+	wantAuthCause(t, "nil snap malformed", af, authfailures.TokenMalformed)
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(goodTok), now, nil, nil)
+	wantAuthCause(t, "nil snap valid JWT", af, authfailures.IssuerUnknown)
+
+	// Stages 5-8 evaluated before touching keys.
+	var keyCalls int
+	countingKeys := stubKeySource{fn: func(context.Context, authz.IssuerEntry, opt.Val[string]) KeyLookupResult {
+		keyCalls++
+		return KeysUnavailable()
+	}}
+	for _, tc := range []struct {
+		name   string
+		claims map[string]any
+		want   authfailures.Item
+	}{
+		{"stage5_missing_iss", map[string]any{"aud": "osmia-main", "sub": "u"}, authfailures.IssuerUnknown},
+		{"stage5_unknown_iss", map[string]any{"iss": "https://other.example", "aud": "osmia-main", "sub": "u"}, authfailures.IssuerUnknown},
+		{"stage6_missing_aud", map[string]any{"iss": "https://idp.example", "sub": "u"}, authfailures.AudienceMismatch},
+		{"stage6_wrong_aud", map[string]any{"iss": "https://idp.example", "aud": "wrong", "sub": "u"}, authfailures.AudienceMismatch},
+		{"stage7_missing_sub", map[string]any{"iss": "https://idp.example", "aud": "osmia-pin"}, authfailures.SubjectMismatch},
+		{"stage7_wrong_sub", map[string]any{"iss": "https://idp.example", "aud": "osmia-pin", "sub": "svc-c"}, authfailures.SubjectMismatch},
+		{"stage8_ambiguous_aud", map[string]any{"iss": "https://idp.example", "aud": []string{"osmia-main", "osmia-other"}, "sub": "u"}, authfailures.AudienceAmbiguous},
+	} {
+		tok := rawCompactJWT(t, map[string]any{"alg": "none"}, tc.claims, nil)
+		_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(tok), now, snap, countingKeys)
+		wantAuthCause(t, tc.name, af, tc.want)
+	}
+	if keyCalls != 0 {
+		t.Fatalf("stages 5-8 touched keys %d times, want 0", keyCalls)
+	}
+
+	// Stage 9: KeysUnavailable and nil keys return ISSUER_KEYS_UNAVAILABLE.
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(goodTok), now, snap, countingKeys)
+	wantAuthCause(t, "stage9_unavailable", af, authfailures.IssuerKeysUnavailable)
+	wantDBReason(t, "stage9_unavailable reason", af.Err, reasons.IssuerKeysUnavailable)
+	if keyCalls != 1 {
+		t.Fatalf("stage 9 keyCalls = %d, want 1", keyCalls)
+	}
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(goodTok), now, snap, nil)
+	wantAuthCause(t, "stage9_nil_keys", af, authfailures.IssuerKeysUnavailable)
+
+	// Stage 10: CheckHeader runs BEFORE unknown-kid refresh (alg:none, crit, empty/non-string kid).
+	var kidRefreshes []string
+	refreshKeys := stubKeySource{fn: func(_ context.Context, _ authz.IssuerEntry, wantKid opt.Val[string]) KeyLookupResult {
+		if kid, ok := wantKid.Get(); ok {
+			kidRefreshes = append(kidRefreshes, kid)
+		}
+		return KeysReady(ks1)
+	}}
+	for _, tc := range []struct {
+		name string
+		hdr  map[string]any
+		sig  []byte
+	}{
+		{"alg_none_empty_sig", map[string]any{"alg": "none", "kid": "miss"}, nil},
+		{"crit_header", map[string]any{"alg": "ES256", "kid": "miss", "crit": []string{"exp"}}, []byte{1}},
+		{"empty_kid", map[string]any{"alg": "ES256", "kid": ""}, []byte{1}},
+		{"non_string_kid", map[string]any{"alg": "ES256", "kid": 123}, []byte{1}},
+	} {
+		tok := rawCompactJWT(t, tc.hdr, goodClaims(), tc.sig)
+		_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(tok), now, snap, refreshKeys)
+		wantAuthCause(t, tc.name, af, authfailures.KeyUnknown)
+	}
+	if len(kidRefreshes) != 0 {
+		t.Fatalf("CheckHeader failures triggered kid refresh: %v", kidRefreshes)
+	}
+
+	// Stage 10: unknown kid triggers refresh and succeeds when new key is returned.
+	rotatedKey := jwkstest.P256Alt().WithKID("k_new").WithAlg("ES256")
+	ksWithNew := decodeTestKeySet(t, rotatedKey.PublicJWK())
+	rotTok := signMain(t, rotatedKey, "ES256", opt.Some("k_new"), nil, goodClaims())
+	var sawWantKid string
+	rotKeys := stubKeySource{fn: func(_ context.Context, _ authz.IssuerEntry, wantKid opt.Val[string]) KeyLookupResult {
+		if kid, ok := wantKid.Get(); ok {
+			sawWantKid = kid
+			return KeysReady(ksWithNew)
+		}
+		return KeysReady(ks1)
+	}}
+	if _, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(rotTok), now, snap, rotKeys); af != nil {
+		t.Fatalf("rotated kid refresh failed: %v", af)
+	}
+	if sawWantKid != "k_new" {
+		t.Fatalf("unknown kid refresh wantKid = %q, want k_new", sawWantKid)
+	}
+	// Stage 10: rotated kid still missing after refresh -> key_unknown.
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(rotTok), now, snap, stubKeySource{
+		fn: func(context.Context, authz.IssuerEntry, opt.Val[string]) KeyLookupResult { return KeysReady(ks1) },
+	})
+	wantAuthCause(t, "stage10_kid_missing_after_refresh", af, authfailures.KeyUnknown)
+	// Verify distinct key with same kid k_new fails signature_invalid.
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(signMain(t, k1, "ES256", opt.Some("k_new"), nil, goodClaims())), now, snap, stubKeySource{
+		fn: func(context.Context, authz.IssuerEntry, opt.Val[string]) KeyLookupResult { return KeysReady(ksRotated) },
+	})
+	wantAuthCause(t, "stage10_sig_mismatch_after_refresh", af, authfailures.SignatureInvalid)
+
+	// Stage 10: kid-less JWT matches iff KeySet has exactly 1 compatible key.
+	kidlessTok := signMain(t, k1NoKID, "ES256", opt.None[string](), nil, goodClaims())
+	if _, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(kidlessTok), now, snap, stubKeySource{
+		fn: func(context.Context, authz.IssuerEntry, opt.Val[string]) KeyLookupResult {
+			return KeysReady(decodeTestKeySet(t, k1NoKID.PublicJWK()))
+		},
+	}); af != nil {
+		t.Fatalf("kid-less single key failed: %v", af)
+	}
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(kidlessTok), now, snap, stubKeySource{
+		fn: func(context.Context, authz.IssuerEntry, opt.Val[string]) KeyLookupResult { return KeysReady(ksTwoP256) },
+	})
+	wantAuthCause(t, "stage10_kidless_two_keys", af, authfailures.KeyUnknown)
+	// Multi-alg KeySet with exactly 1 ES256 key still matches kid-less ES256 JWT.
+	if _, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(signMain(t, k1NoKID, "ES256", opt.None[string](), nil, goodClaims())), now, snap, stubKeySource{
+		fn: func(context.Context, authz.IssuerEntry, opt.Val[string]) KeyLookupResult {
+			return KeysReady(decodeTestKeySet(t, k1NoKID.PublicJWK(), k2.PublicJWK()))
+		},
+	}); af != nil {
+		t.Fatalf("kid-less single compatible key in multi-alg JWKS failed: %v", af)
+	}
+	// Wrong alg for kid -> key_unknown.
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(rawCompactJWT(t, map[string]any{"alg": "ES384", "kid": "k1"}, goodClaims(), []byte{1})), now, snap, stubKeySource{
+		fn: func(context.Context, authz.IssuerEntry, opt.Val[string]) KeyLookupResult { return KeysReady(ks1And2) },
+	})
+	wantAuthCause(t, "stage10_kid_wrong_alg", af, authfailures.KeyUnknown)
+
+	// Stage 11: signature_invalid (bad key and empty sig with allowed alg).
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(signMain(t, otherKey, "ES256", opt.Some("k1"), nil, goodClaims())), now, snap, readyKeys)
+	wantAuthCause(t, "stage11_wrong_key", af, authfailures.SignatureInvalid)
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(rawCompactJWT(t, map[string]any{"alg": "ES256", "kid": "k1"}, goodClaims(), nil)), now, snap, readyKeys)
+	wantAuthCause(t, "stage11_empty_sig_allowed_alg", af, authfailures.SignatureInvalid)
+
+	// Stage 12: claim_invalid cases (sub > 1024B, missing exp, bad nbf, nested/missing/empty-array role_claim, non-string/non-canonical/missing tenant_claim).
+	mutateClaims := func(fn func(map[string]any)) string {
+		c := goodClaims()
+		fn(c)
+		return signMain(t, k1, "ES256", opt.Some("k1"), nil, c)
+	}
+	for _, tc := range []struct {
+		name string
+		tok  string
+	}{
+		{"sub_over_1024", mutateClaims(func(c map[string]any) { c["sub"] = strings.Repeat("s", authz.SubjectMaxBytes+1) })},
+		{"missing_exp", mutateClaims(func(c map[string]any) { delete(c, "exp") })},
+		{"string_exp", mutateClaims(func(c map[string]any) { c["exp"] = "9999999999" })},
+		{"string_nbf", mutateClaims(func(c map[string]any) { c["nbf"] = "100" })},
+		{"missing_role_claim", mutateClaims(func(c map[string]any) { delete(c, "osmia.roles") })},
+		{"nested_role_claim", mutateClaims(func(c map[string]any) {
+			delete(c, "osmia.roles")
+			c["osmia"] = map[string]any{"roles": []string{"app"}}
+		})},
+		{"empty_array_role_claim", mutateClaims(func(c map[string]any) { c["osmia.roles"] = []string{} })},
+		{"missing_tenant_claim", mutateClaims(func(c map[string]any) { delete(c, "org.tenant") })},
+		{"nested_tenant_claim", mutateClaims(func(c map[string]any) {
+			delete(c, "org.tenant")
+			c["org"] = map[string]any{"tenant": validUUIDLower}
+		})},
+		{"non_canonical_uuid_tenant", mutateClaims(func(c map[string]any) { c["org.tenant"] = "019512ef000070008000000000000001" })},
+		{"numeric_int_tenant", signMain(t, k1, "ES256", opt.Some("k1"), nil, map[string]any{
+			"iss": "https://idp.example", "aud": "osmia-int", "sub": "u", "exp": now.Add(time.Minute).Unix(), "tid": 42,
+		})},
+		{"non_canonical_int_tenant", signMain(t, k1, "ES256", opt.Some("k1"), nil, map[string]any{
+			"iss": "https://idp.example", "aud": "osmia-int", "sub": "u", "exp": now.Add(time.Minute).Unix(), "tid": "007",
+		})},
+	} {
+		_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(tc.tok), now, snap, readyKeys)
+		wantAuthCause(t, "stage12_"+tc.name, af, authfailures.ClaimInvalid)
+	}
+
+	// Stage 13 (jwt_expired, 0s skew) wins over Stage 15 (empty role intersection).
+	expEmptyRoleTok := mutateClaims(func(c map[string]any) {
+		c["exp"] = now.Unix()
+		c["osmia.roles"] = []string{"not_allowed"}
+	})
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(expEmptyRoleTok), now, snap, readyKeys)
+	wantAuthCause(t, "stage13_beats_stage15", af, authfailures.JwtExpired)
+
+	// Stage 14 (jwt_not_yet_valid, 60s skew) boundary and precedence over Stage 15.
+	nbfBoundaryTok := mutateClaims(func(c map[string]any) {
+		c["nbf"] = now.Add(60*time.Second + time.Second).Unix()
+		c["osmia.roles"] = []string{"not_allowed"}
+	})
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(nbfBoundaryTok), now, snap, readyKeys)
+	wantAuthCause(t, "stage14_beats_stage15", af, authfailures.JwtNotYetValid)
+	exactNbfTok := mutateClaims(func(c map[string]any) {
+		c["nbf"] = now.Add(60 * time.Second).Unix()
+	})
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(exactNbfTok), now.Add(-time.Nanosecond), snap, readyKeys)
+	wantAuthCause(t, "stage14_nbf_minus_60s_minus_1ns", af, authfailures.JwtNotYetValid)
+	if _, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(exactNbfTok), now, snap, readyKeys); af != nil {
+		t.Fatalf("stage14 exact nbf - 60s failed: %v", af)
+	}
+
+	// Stage 15: role_unknown on empty intersection and on missing catalog role.
+	emptyInterTok := mutateClaims(func(c map[string]any) { c["osmia.roles"] = []string{"admin"} })
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(emptyInterTok), now, snap, readyKeys)
+	wantAuthCause(t, "stage15_empty_intersection", af, authfailures.RoleUnknown)
+	missingRoleTok := signMain(t, k1, "ES256", opt.Some("k1"), nil, map[string]any{
+		"iss": "https://idp.example", "aud": "osmia-ghost", "sub": "u", "exp": now.Add(time.Minute).Unix(),
+	})
+	_, af = AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(missingRoleTok), now, snap, readyKeys)
+	wantAuthCause(t, "stage15_missing_catalog_role", af, authfailures.RoleUnknown)
+
+	// VerifyLiveCredential JWT arm: generation bump, drop, expiry, empty expanded roles.
+	if _, af = VerifyLiveCredential(p, now, snap); af != nil {
+		t.Fatalf("VerifyLiveCredential(live JWT): %v", af)
+	}
+	bumped := issMain
+	bumped.Generation = 2
+	_, af = VerifyLiveCredential(p, now, memSnapshot{enabled: true, issuers: []authz.IssuerEntry{bumped}, inherit: snap.inherit})
+	wantAuthCause(t, "verify_live_jwt_gen_bump", af, authfailures.IssuerUnknown)
+	_, af = VerifyLiveCredential(p, now, memSnapshot{enabled: true})
+	wantAuthCause(t, "verify_live_jwt_dropped", af, authfailures.IssuerUnknown)
+	_, af = VerifyLiveCredential(p, now.Add(5*time.Minute), snap)
+	wantAuthCause(t, "verify_live_jwt_expired", af, authfailures.JwtExpired)
+	_, af = VerifyLiveCredential(p, now, memSnapshot{enabled: true, strictRoles: true, issuers: []authz.IssuerEntry{issMain}})
+	wantAuthCause(t, "verify_live_jwt_roles_gone", af, authfailures.RoleUnknown)
 }

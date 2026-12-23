@@ -62,8 +62,8 @@ func parseBearerHeader(vals []string) (fencetoken.BearerSecret, authfailures.Ite
 	return fencetoken.NewBearerSecret(token), authfailures.Item{}, true
 }
 
-func authenticateAndVerify(secret fencetoken.BearerSecret, now time.Time, snap authz.Snapshot) (authz.Principal, auth.LivePrincipal, *auth.AuthFailureError) {
-	p, af := auth.AuthenticateBearer(secret, now, snap)
+func authenticateAndVerify(ctx context.Context, secret fencetoken.BearerSecret, now time.Time, snap authz.Snapshot, keys auth.IssuerKeySource) (authz.Principal, auth.LivePrincipal, *auth.AuthFailureError) {
+	p, af := auth.AuthenticateBearer(ctx, secret, now, snap, keys)
 	if af != nil {
 		return authz.Principal{}, auth.LivePrincipal{}, af
 	}
@@ -111,7 +111,7 @@ func authInterceptor(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) c
 				return dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 			}
 			now := d.Clock.Now()
-			p, lp, af := authenticateAndVerify(secret, now, snap)
+			p, lp, af := authenticateAndVerify(ctx, secret, now, snap, ab.IssuerKeys())
 			if af != nil {
 				reg.AuthFailed(af.Cause)
 				return af
@@ -290,8 +290,10 @@ func writeMetricsUnauthorized(w http.ResponseWriter, reg *metrics.Registry, caus
 //   - Disabled: serves metrics with 200.
 //   - Enabled, missing or malformed token: 401 with WWW-Authenticate: Bearer.
 //   - Enabled, syntactically valid static token or 3-part JWT before
-//     AuthBackend attaches: 503 with no token_unknown or issuer_unknown count.
-//   - Enabled, attached credential failure: 401 with WWW-Authenticate: Bearer.
+//     AuthBackend attaches: 503 with no failure count.
+//   - Enabled, attached issuer_keys_unavailable: 503 with no WWW-Authenticate
+//     header and one issuer_keys_unavailable failure count.
+//   - Enabled, other attached credential failure: 401 with WWW-Authenticate: Bearer.
 //   - Enabled, missing MetricsCap: 403.
 //   - Enabled, authorized: records static token usage and serves metrics.
 func metricsHandler(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) http.Handler {
@@ -311,12 +313,14 @@ func metricsHandler(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) ht
 		var (
 			snap    authz.Snapshot
 			hasSnap bool
+			keys    auth.IssuerKeySource
 		)
 		if attached {
 			snap, hasSnap = ab.AuthSnapshot()
+			keys = ab.IssuerKeys()
 		}
 		if !attached || !hasSnap {
-			_, af := auth.AuthenticateBearer(secret, now, nil)
+			_, af := auth.AuthenticateBearer(r.Context(), secret, now, nil, nil)
 			if af != nil && (af.Cause == authfailures.TokenMissing || af.Cause == authfailures.TokenMalformed) {
 				writeMetricsUnauthorized(w, reg, af.Cause)
 				return
@@ -324,8 +328,13 @@ func metricsHandler(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) ht
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		p, lp, af := authenticateAndVerify(secret, now, snap)
+		p, lp, af := authenticateAndVerify(r.Context(), secret, now, snap, keys)
 		if af != nil {
+			if af.Cause == authfailures.IssuerKeysUnavailable {
+				reg.AuthFailed(af.Cause)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			writeMetricsUnauthorized(w, reg, af.Cause)
 			return
 		}

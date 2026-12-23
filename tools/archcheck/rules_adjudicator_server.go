@@ -80,6 +80,7 @@ var adjudicatorServerComponents = map[string]Component{
 			"process/config",
 			"process/halt",
 			"queryprocessor",
+			"queryprocessor/auth",
 			"queryprocessor/authz",
 			"server/internal/conns",
 		},

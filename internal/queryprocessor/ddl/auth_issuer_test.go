@@ -214,14 +214,14 @@ func TestTokenIssuerLifecycleLimitSymmetryAndExclusivity(t *testing.T) {
 	widen.Subject = catalog.IssuerClear[authz.Subject]{}
 	wantReason(t, "widen pinned while sibling exists", AlterTokenIssuer(m, pinA.Name, widen), reasons.InvalidRequest)
 
-	// Static admin count stays 0 even with an unscoped admin issuer.
+	// Unscoped admin issuer counts in CountUnboundAdminCredentials.
 	adminIss := mustIssuer(t, "admin_iss", "https://adm.example.com", "https://adm.example.com/k", "adm", authz.RoleAdmin())
 	if err := CreateTokenIssuer(m, 213, adminIss, false); err != nil {
 		t.Fatal(err)
 	}
-	count, err := CountUnboundAdminTokens(m, time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
-	if err != nil || count != 0 {
-		t.Errorf("CountUnboundAdminTokens = (%d, %v), want (0, nil)", count, err)
+	count, err := CountUnboundAdminCredentials(m, time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil || count != 1 {
+		t.Errorf("CountUnboundAdminCredentials = (%d, %v), want (1, nil)", count, err)
 	}
 
 	// Alter/Drop missing issuer -> OBJECT_NOT_FOUND (objectType = "TOKEN_ISSUER").

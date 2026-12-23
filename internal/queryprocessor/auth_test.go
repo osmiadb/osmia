@@ -1,16 +1,24 @@
 package queryprocessor
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -33,7 +41,7 @@ func mintNamedToken(t *testing.T, l *Processor, role string, name string, seed b
 		t.Fatal(err)
 	}
 	snap = snap.WithAuthEnabled(true)
-	p, af := auth.AuthenticateBearer(fencetoken.NewBearerSecret(raw), t0, snap)
+	p, af := auth.AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), t0, snap, nil)
 	if af != nil {
 		t.Fatal(af)
 	}
@@ -291,4 +299,45 @@ func queryWithCap(t *testing.T, l *Processor, qc auth.QueryCap, sql string) erro
 	rows := &queryRows{}
 	_, err := l.FencedQueryPage(t.Context(), tenant.Key{}, fencetoken.Digest{}, sql, nil, 0, "", rows, qc)
 	return err
+}
+
+func TestEmitAuditLinesIncludesIssuerAndSubject(t *testing.T) {
+	issName, err := authz.ParseIssuerName("idp_audit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := authz.ParseSubject("user-audit-42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred, err := authz.NewJWTCredential(ids.ObjectID(9), issName, authz.IssuerGeneration(1), sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := authz.NewPrincipal(authz.PrincipalSpec{
+		Credential: opt.Some(cred),
+		Scope:      authz.UnboundScope(),
+		Roles:      []authz.RoleName{authz.RoleAdmin()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	logger := logging.New(&buf, slog.LevelError)
+	emitAuditLines(t.Context(), logger, p, p.Roles(), []interactive.AuditEntry{
+		{Statement: dberr.Const("CREATE ROLE r_jwt")},
+	})
+	lines := decodeJSONLines(t, &buf)
+	if len(lines) != 1 {
+		t.Fatalf("got %d audit lines, want 1: %v", len(lines), lines)
+	}
+	if lines[0]["token_issuer_name"] != "idp_audit" {
+		t.Fatalf("token_issuer_name = %v, want idp_audit", lines[0]["token_issuer_name"])
+	}
+	if lines[0]["subject"] != "user-audit-42" {
+		t.Fatalf("subject = %v, want user-audit-42", lines[0]["subject"])
+	}
+	if _, hasTok := lines[0]["token_name"]; hasTok {
+		t.Fatalf("JWT audit line unexpectedly included token_name: %v", lines[0])
+	}
 }

@@ -47,7 +47,7 @@ func mintTestAdminPrincipal(t *testing.T, e *testNodeEnv) auth.LivePrincipal {
 		t.Fatal("meta auth snapshot was not published after CREATE TOKEN")
 	}
 	now := clock.Real{}.Now()
-	p, af := auth.AuthenticateBearer(fencetoken.NewBearerSecret(raw), now, snap)
+	p, af := auth.AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), now, snap, nil)
 	if af != nil {
 		t.Fatal(af)
 	}

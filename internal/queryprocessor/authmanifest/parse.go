@@ -401,22 +401,29 @@ func Parse(data []byte) (Manifest, []Diagnostic) {
 	}
 	for p.NextExpression() {
 		expr := p.Expression()
-		mp.lastSpan = mp.spanOf(expr.Raw)
 		switch expr.Kind {
 		case unstable.ArrayTable:
+			span := mp.headerSpan(expr)
+			mp.lastSpan = span
 			mp.finishSection()
-			mp.startArrayTable(expr)
+			mp.startArrayTable(expr, span)
 		case unstable.Table:
+			span := mp.headerSpan(expr)
+			mp.lastSpan = span
 			mp.finishSection()
 			mp.section = sectionInvalid
-			mp.addFileDiag(mp.spanOf(expr.Raw), reasons.InvalidValue, dberr.Const("tables are not allowed; use [[token]] or [[token_issuer]]"))
+			mp.addFileDiag(span, reasons.InvalidValue, dberr.Const("tables are not allowed; use [[token]] or [[token_issuer]]"))
 		case unstable.KeyValue:
+			mp.lastSpan = mp.spanOf(expr.Raw)
 			mp.handleKeyValue(expr)
 		case unstable.Comment:
+			mp.lastSpan = mp.spanOf(expr.Raw)
 		case unstable.Invalid, unstable.Key, unstable.Array, unstable.InlineTable,
 			unstable.String, unstable.Bool, unstable.Float, unstable.Integer,
 			unstable.LocalDate, unstable.LocalTime, unstable.LocalDateTime, unstable.DateTime:
-			mp.addFileDiag(mp.spanOf(expr.Raw), reasons.InvalidValue, dberr.Const("unexpected TOML expression"))
+			span := mp.spanOf(expr.Raw)
+			mp.lastSpan = span
+			mp.addFileDiag(span, reasons.InvalidValue, dberr.Const("unexpected TOML expression"))
 		}
 	}
 	if err := p.Error(); err != nil {
@@ -491,8 +498,43 @@ func (mp *manifestParser) sectionDiagTarget() (EntryKind, opt.Val[types.ValidNam
 	return EntryFile, opt.None[types.ValidName]()
 }
 
-func (mp *manifestParser) startArrayTable(expr *unstable.Node) {
-	span := mp.spanOf(expr.Raw)
+// headerSpan recovers the opening '[' or '[[' span of a Table or ArrayTable
+// header because go-toml leaves Raw empty on those nodes.
+func (mp *manifestParser) headerSpan(expr *unstable.Node) Span {
+	if expr.Raw.Length > 0 {
+		return mp.spanOf(expr.Raw)
+	}
+	it := expr.Key()
+	if !it.Next() {
+		return mp.lastSpan
+	}
+	r := it.Node().Raw
+	if r.Length == 0 {
+		return mp.lastSpan
+	}
+	i := int(r.Offset)
+	if i < 0 || i > len(mp.data) {
+		return mp.lastSpan
+	}
+	for i > 0 && (mp.data[i-1] == ' ' || mp.data[i-1] == '\t') {
+		i--
+	}
+	want := 1
+	if expr.Kind == unstable.ArrayTable {
+		want = 2
+	}
+	found := 0
+	for i > 0 && mp.data[i-1] == '[' && found < want {
+		i--
+		found++
+	}
+	if found != want {
+		return mp.lines.at(int(r.Offset))
+	}
+	return mp.lines.at(i)
+}
+
+func (mp *manifestParser) startArrayTable(expr *unstable.Node, span Span) {
 	key, single, ok := mp.singleKey(expr, EntryFile, opt.None[types.ValidName](), dberr.Const("array-of-tables header key"))
 	if !ok {
 		mp.section = sectionInvalid

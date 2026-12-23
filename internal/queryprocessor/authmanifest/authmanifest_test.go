@@ -333,6 +333,128 @@ func TestParseLimitsAndStrictTOMLv1(t *testing.T) {
 	}
 }
 
+func TestHeaderSpansBelowLineOne(t *testing.T) {
+	t.Run("missing required key", func(t *testing.T) {
+		src := strings.Join([]string{
+			"version = 1",
+			"",
+			"  [[ token ]]",
+			`name = "a"`,
+			`role = "read_all"`,
+			"",
+		}, "\n")
+		_, diags := Parse([]byte(src))
+		want := Span{Line: 3, Column: 3}
+		if len(diags) != 1 || diags[0].Span != want || !strings.Contains(diags[0].Message.String(), "missing required key sha256") {
+			t.Fatalf("diags = %+v, want missing required key sha256 at %+v", diags, want)
+		}
+	})
+
+	t.Run("unknown header", func(t *testing.T) {
+		src := strings.Join([]string{
+			"version = 1",
+			"",
+			"  [[zzz]]",
+			"",
+		}, "\n")
+		_, diags := Parse([]byte(src))
+		want := Span{Line: 3, Column: 3}
+		if len(diags) != 1 || diags[0].Span != want || !strings.Contains(diags[0].Message.String(), "unknown array-of-tables header") {
+			t.Fatalf("diags = %+v, want unknown header at %+v", diags, want)
+		}
+	})
+
+	t.Run("dotted header", func(t *testing.T) {
+		src := strings.Join([]string{
+			"version = 1",
+			"",
+			"[[token.sub]]",
+			"",
+		}, "\n")
+		_, diags := Parse([]byte(src))
+		want := Span{Line: 3, Column: 1}
+		if len(diags) != 1 || diags[0].Span != want || !strings.Contains(diags[0].Message.String(), "dotted array-of-tables headers") {
+			t.Fatalf("diags = %+v, want dotted header at %+v", diags, want)
+		}
+	})
+
+	t.Run("table header", func(t *testing.T) {
+		src := strings.Join([]string{
+			"version = 1",
+			"",
+			"  [token]",
+			`name = "a"`,
+			"",
+		}, "\n")
+		_, diags := Parse([]byte(src))
+		want := Span{Line: 3, Column: 3}
+		if len(diags) != 1 || diags[0].Span != want || !strings.Contains(diags[0].Message.String(), "tables are not allowed") {
+			t.Fatalf("diags = %+v, want table diagnostic at %+v", diags, want)
+		}
+	})
+
+	t.Run("tenant asymmetry", func(t *testing.T) {
+		src := strings.Join([]string{
+			"version = 1",
+			"",
+			"[[token_issuer]]",
+			`name = "i_asym"`,
+			`issuer = "https://idp.example.com"`,
+			`jwks_url = "https://idp.example.com/jwks.json"`,
+			`audience = "aud"`,
+			`roles = ["read_all"]`,
+			`tenant_type = "ws_id"`,
+			"",
+		}, "\n")
+		m, pdiags := Parse([]byte(src))
+		if len(pdiags) != 0 {
+			t.Fatalf("Parse failed: %+v", pdiags)
+		}
+		want := Span{Line: 3, Column: 1}
+		if m.TokenIssuers[0].Span != want {
+			t.Fatalf("TokenIssuers[0].Span = %+v, want %+v", m.TokenIssuers[0].Span, want)
+		}
+		vdiags := ValidateStatic(m, opt.None[StaticSchema]())
+		if len(vdiags) != 1 || vdiags[0].Span != want || !strings.Contains(vdiags[0].Message.String(), "tenant_type and tenant_claim") {
+			t.Fatalf("ValidateStatic diags = %+v, want tenant asymmetry at %+v", vdiags, want)
+		}
+	})
+
+	t.Run("issuer audience unpinned conflict", func(t *testing.T) {
+		src := strings.Join([]string{
+			"version = 1",
+			"",
+			"[[token_issuer]]",
+			`name = "i1"`,
+			`issuer = "https://idp.example.com"`,
+			`jwks_url = "https://idp.example.com/jwks.json"`,
+			`audience = "aud"`,
+			`roles = ["read_all"]`,
+			"",
+			"[[token_issuer]]",
+			`name = "i2"`,
+			`issuer = "https://idp.example.com"`,
+			`jwks_url = "https://idp.example.com/jwks.json"`,
+			`audience = "aud"`,
+			`subject = "svc-1"`,
+			`roles = ["read_all"]`,
+			"",
+		}, "\n")
+		m, pdiags := Parse([]byte(src))
+		if len(pdiags) != 0 {
+			t.Fatalf("Parse failed: %+v", pdiags)
+		}
+		want := Span{Line: 10, Column: 1}
+		if m.TokenIssuers[1].Span != want {
+			t.Fatalf("TokenIssuers[1].Span = %+v, want %+v", m.TokenIssuers[1].Span, want)
+		}
+		vdiags := ValidateStatic(m, opt.None[StaticSchema]())
+		if len(vdiags) != 1 || vdiags[0].Span != want || !strings.Contains(vdiags[0].Message.String(), "unpinned subject cannot coexist") {
+			t.Fatalf("ValidateStatic diags = %+v, want unpinned conflict at %+v", vdiags, want)
+		}
+	})
+}
+
 func TestValidateStaticAndResolveZeroLeaks(t *testing.T) {
 	const secret = "osmia_tok_SUPER_SECRET_NEVER_PRINT_1234567890"
 	d1 := sha256Of("tok1")
@@ -909,9 +1031,37 @@ func TestPlanSyncStepByStepModelSimulator(t *testing.T) {
 			forbidSubstr: parkAud0,
 		},
 		{
+			name: "token 2-cycle with z moving to park0",
+			liveTokens: []LiveToken{
+				mustTok("a", "read_all", d1),
+				mustTok("b", "read_all", d2),
+				mustTok("z", "read_all", d3),
+			},
+			targetTokens: []ResolvedToken{
+				mustResTok("a", "read_all", d2),
+				mustResTok("b", "read_all", d1),
+				mustResTok("z", "read_all", parkTok0),
+			},
+			wantStmts: 4,
+		},
+		{
+			name: "issuer 2-cycle with z moving to park aud 0",
+			liveIssuers: []LiveTokenIssuer{
+				mustIss("a", "https://idp.example.com", "a1", opt.None[string]()),
+				mustIss("b", "https://idp.example.com", "a2", opt.None[string]()),
+				mustIss("z", "https://idp.example.com", "a3", opt.None[string]()),
+			},
+			targetIss: []ResolvedTokenIssuer{
+				mustResIss("a", "https://idp.example.com", "a2", opt.None[string]()),
+				mustResIss("b", "https://idp.example.com", "a1", opt.None[string]()),
+				mustResIss("z", "https://idp.example.com", parkAud0, opt.None[string]()),
+			},
+			wantStmts: 4,
+		},
+		{
 			name: "issuer chain into 2-cycle",
 			liveIssuers: []LiveTokenIssuer{
-				mustIss("a_tail", "https://idp.example.com", "a0", opt.None[string]()),
+				mustIss("a_tail", "https://idp.example.com", parkAud0, opt.None[string]()),
 				mustIss("i1", "https://idp.example.com", "a1", opt.None[string]()),
 				mustIss("i2", "https://idp.example.com", "a2", opt.Some("s2")),
 			},

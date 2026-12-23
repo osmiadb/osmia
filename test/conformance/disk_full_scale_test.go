@@ -1317,10 +1317,10 @@ func TestDiskFullScaleOutboxPartialHourAndRetiredDedup24h(t *testing.T) {
 
 	// Confirm pre-flush presence in wal/, then flush hour-0 q_gap events into
 	// L0 run 1 on sender "snd"'s shard (s1 stop), add a tiny L0 run 2 on the
-	// same shard (s2 stop), and let s3 merge both into the base level at hour
-	// 0 (L0 = 0 on "snd"). That keeps q_gap's .data and .value files
-	// physically on disk alongside flushed retired_dedup in L0 run 1 after
-	// delivery instead of dropping q_gap via an immediate L0 merge.
+	// same shard (s2 stop), and merge both into the base level at hour 0
+	// (L0 = 0 on "snd"). That keeps q_gap's .data and .value files physically
+	// on disk alongside flushed retired_dedup in L0 run 1 after delivery
+	// instead of dropping q_gap via an immediate L0 merge.
 	if got := scanStorageRoots(t, dir, true, slices.Concat(dataMarkers, valueMarkers), ".wal").foundMarkerCount(rootWAL); got == 0 {
 		t.Fatal("pre-flush outbox canaries missing from wal/")
 	}
@@ -1331,19 +1331,14 @@ func TestDiskFullScaleOutboxPartialHourAndRetiredDedup24h(t *testing.T) {
 	s2.stopped(t)
 
 	s := startScaleServer(t, dir, false, scaleCapNone{})
-	level0MergeBytes := func() float64 {
-		for _, m := range endpointsScrape(t, s.s)["osmia_storage_step_bytes_total"].GetMetric() {
-			if endpointsLabels(m)["kind"] == "level0_merge" {
-				return m.GetCounter().GetValue()
-			}
-		}
-		return 0
-	}
+	// The level0_merge of "snd"'s two L0 runs can finish during s2.stopped(t),
+	// between n.checkpointer.Checkpoint() and sh.machine.Close(), or right
+	// after s3 opens. Either leaves "snd" at L0 = 0 with q_gap in the base
+	// level.
 	if !procrunner.Until(processLimit, func() bool {
-		return level0MergeBytes() > 0 && gauge(t, s.s, "osmia_storage_level0_runs") < 2 && gauge(t, s.s, "osmia_storage_merge_pending_bytes") == 0
+		return gauge(t, s.s, "osmia_storage_level0_runs") < 2 && gauge(t, s.s, "osmia_storage_merge_pending_bytes") == 0
 	}) {
-		t.Fatalf("timed out waiting for q_gap base-level merge at hour 0 (level0Merge=%v l0=%v mergePending=%v)",
-			level0MergeBytes(),
+		t.Fatalf("timed out waiting for q_gap base-level merge at hour 0 (l0=%v mergePending=%v)",
 			gauge(t, s.s, "osmia_storage_level0_runs"),
 			gauge(t, s.s, "osmia_storage_merge_pending_bytes"),
 		)

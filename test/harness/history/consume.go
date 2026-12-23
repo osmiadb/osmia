@@ -7,7 +7,10 @@ const (
 	// ConsumeSubscribed is the kind of a record of a SubscribeResult
 	// handshake of a stream of Consume, recorded once per successful
 	// subscription.
-	ConsumeSubscribed      = "subscribed"
+	ConsumeSubscribed = "subscribed"
+	// ConsumeSubscribeIntent records pre-send intent before opening a Consume
+	// stream so crash-truncated histories retain non-secret caller metadata.
+	ConsumeSubscribeIntent = "subscribe_intent"
 	ConsumeSubscribeFailed = "subscribe_failed"
 	ConsumeDelivery        = "delivery"
 	ConsumeSettle          = "settle"
@@ -42,6 +45,8 @@ type ConsumeRecord struct {
 	Kind     string `json:"kind"`
 	Consumer string `json:"consumer"`
 	Conn     int    `json:"conn"`
+	// SubscribeIntent is the pre-send record of a Consume subscription attempt.
+	SubscribeIntent *SubscribeIntentRecord `json:"subscribe_intent,omitempty"`
 	// Subscribed is the SubscribeResult handshake of a stream of Consume.
 	Subscribed *SubscribeRecord `json:"subscribed,omitempty"`
 	// SubscribeFailure records a failed Consume subscription attempt.
@@ -68,10 +73,18 @@ type ConsumeRecord struct {
 	TokenGen opt.Val[TokenGeneration] `json:"token_gen,omitzero"`
 	// RoleNames are the roles held by the caller when the record ran.
 	RoleNames []string `json:"role_names,omitempty"`
+	// JWTCredential carries non-secret pre-send JWT metadata (never raw JWT strings).
+	JWTCredential
 	// Walk is the read of the unsettled events of its record, and
 	// Reconcile the read of their counts after the load.
 	Walk      *WalkRecord      `json:"walk,omitempty"`
 	Reconcile *ReconcileRecord `json:"reconcile,omitempty"`
+}
+
+// SubscribeIntentRecord records the history event count immediately before
+// starting a Consume subscription attempt.
+type SubscribeIntentRecord struct {
+	Invoked int `json:"invoked"`
 }
 
 // SubscribeRecord is the SubscribeResult handshake of a stream of Consume,

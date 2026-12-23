@@ -59,9 +59,16 @@ type authObsSnapshot struct {
 	at             time.Time
 	snap           catalog.AuthSnapshot
 	tokens         []authz.TokenEntry
+	issuers        []authz.IssuerEntry
 	events         []eventTargetEntry
 	consumeTargets []consumeTargetEntry
 	tables         []tableAuthInfo
+}
+
+type authObsState struct {
+	snaps        []authObsSnapshot
+	issuerEpochs [][]issuerSnapEpoch
+	keyCache     issuerKeyCacheIndex
 }
 
 func lookupConsumeTarget(targets []consumeTargetEntry, key string) (consumeTargetEntry, bool) {
@@ -102,9 +109,9 @@ func buildAuthObsWithGrants(hi *checkcore.HistoryIndex, idem *checkcore.Idempote
 	return obs, opAllows, err
 }
 
-func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, commits []history.Commit) (map[int]checkcore.AuthObservation, authcheck.OpGrantFunc, []authObsSnapshot, error) {
+func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, commits []history.Commit) (map[int]checkcore.AuthObservation, authcheck.OpGrantFunc, authObsState, error) {
 	if hi == nil || len(commits) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil, authObsState{}, nil
 	}
 	authKV := map[string][]byte{}
 	liveTokens := map[string]authz.TokenEntry{}
@@ -116,7 +123,7 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 		}
 		e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("buildAuthObs decode entry at LSN %d: %w", cm.LSN, err)
+			return nil, nil, authObsState{}, fmt.Errorf("buildAuthObs decode entry at LSN %d: %w", cm.LSN, err)
 		}
 		changed := false
 		for _, m := range e.Mutations {
@@ -124,13 +131,13 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 			case logentry.TablePut:
 				c, err := applyAuthPut(cm.LSN, mut.Key, mut.Value, authKV, liveTokens, tokenNameByID)
 				if err != nil {
-					return nil, nil, nil, err
+					return nil, nil, authObsState{}, err
 				}
 				changed = changed || c
 			case logentry.TableDelete:
 				c, err := applyAuthDelete(cm.LSN, mut.Key, authKV, liveTokens, tokenNameByID)
 				if err != nil {
-					return nil, nil, nil, err
+					return nil, nil, authObsState{}, err
 				}
 				changed = changed || c
 			}
@@ -140,7 +147,7 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 		}
 		snap, err := catalog.LoadAuthSnapshot(scanAuthKV(authKV))
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("buildAuthObs load auth snapshot at LSN %d: %w", cm.LSN, err)
+			return nil, nil, authObsState{}, fmt.Errorf("buildAuthObs load auth snapshot at LSN %d: %w", cm.LSN, err)
 		}
 		snap = snap.WithAuthEnabled(true)
 		tokens := make([]authz.TokenEntry, 0, len(liveTokens))
@@ -149,25 +156,40 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 		}
 		events, consumeTargets, tables, err := snapshotObjects(authKV)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("buildAuthObs load objects at LSN %d: %w", cm.LSN, err)
+			return nil, nil, authObsState{}, fmt.Errorf("buildAuthObs load objects at LSN %d: %w", cm.LSN, err)
 		}
 		snaps = append(snaps, authObsSnapshot{
 			lsn:            cm.LSN,
 			at:             e.LeaderTime,
 			snap:           snap,
 			tokens:         tokens,
+			issuers:        snap.Issuers(),
 			events:         events,
 			consumeTargets: consumeTargets,
 			tables:         tables,
 		})
 	}
 	if len(snaps) == 0 || len(hi.Ops) == 0 {
-		return nil, nil, snaps, nil
+		return nil, nil, authObsState{snaps: snaps}, nil
 	}
 	done := hi.Done()
+	issuerEpochs := computeIssuerEpochs(snaps)
+	keyCache := collectIssuerKeyCache(hi, idem, snaps, issuerEpochs, done)
+	state := authObsState{
+		snaps:        snaps,
+		issuerEpochs: issuerEpochs,
+		keyCache:     keyCache,
+	}
 	out := map[int]checkcore.AuthObservation{}
 	for i, op := range hi.Ops {
 		if op.Request == nil {
+			continue
+		}
+		if op.Request.HasJWT() {
+			lower, upper, _ := hi.Window(idem, i, done)
+			startIdx := lastSnapAtOrBefore(snaps, lower)
+			endIdx := lastSnapAtOrBefore(snaps, upper)
+			out[i] = observeJWTOp(hi, snaps, issuerEpochs, keyCache, startIdx, endIdx, lower, upper, i, op)
 			continue
 		}
 		tokName, hasTok := op.Request.TokenName.Get()
@@ -178,7 +200,7 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 		startIdx := lastSnapAtOrBefore(snaps, lower)
 		endIdx := lastSnapAtOrBefore(snaps, upper)
 		if endIdx < 0 {
-			if (op.Outcome == history.Fail && op.Code == "unauthenticated") || op.Outcome == history.OK {
+			if (op.Outcome == history.Fail && op.Code == "unauthenticated") || op.Outcome == history.OK || len(hi.Committed[i]) > 0 {
 				out[i] = checkcore.AuthObservation{
 					Credential:     checkcore.CredentialIncarnation{RoleNames: slices.Clone(op.Request.RoleNames)},
 					CatalogVersion: 0,
@@ -198,14 +220,35 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 		if op.Request == nil {
 			return true
 		}
-		tokName, hasTok := op.Request.TokenName.Get()
-		if !hasTok {
-			return true
-		}
 		lower, upper, _ := hi.Window(idem, opIdx, done)
 		startIdx := lastSnapAtOrBefore(snaps, lower)
 		endIdx := lastSnapAtOrBefore(snaps, upper)
 		if endIdx < 0 {
+			return true
+		}
+		if op.Request.HasJWT() {
+			sawLive := false
+			for k := max(startIdx, 0); k <= endIdx; k++ {
+				sn := snaps[k]
+				entry, isLive := lookupIssuer(sn.issuers, op.Request)
+				if !isLive {
+					continue
+				}
+				if _, ok := effectiveBoundTenant(entry, op.Request); !ok {
+					continue
+				}
+				sawLive = true
+				if eff, ok := effectiveJWTRoles(entry, op.Request); ok {
+					roles := sn.snap.ExpandRoles(eff)
+					if sn.snap.HasPrivilege(roles, req) {
+						return true
+					}
+				}
+			}
+			return !sawLive
+		}
+		tokName, hasTok := op.Request.TokenName.Get()
+		if !hasTok {
 			return true
 		}
 		sawLive := false
@@ -224,9 +267,9 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 		return !sawLive
 	}
 	if len(out) == 0 {
-		return nil, opAllows, snaps, nil
+		return nil, opAllows, state, nil
 	}
-	return out, opAllows, snaps, nil
+	return out, opAllows, state, nil
 }
 
 func applyAuthPut(lsn logentry.LSN, key, value []byte, authKV map[string][]byte, liveTokens map[string]authz.TokenEntry, tokenNameByID map[string]string) (bool, error) {
@@ -273,6 +316,15 @@ func applyAuthPut(lsn logentry.LSN, key, value []byte, authKV map[string][]byte,
 			ExpiresAt:  rec.ExpiresAt,
 		}
 		return true, nil
+	case bytes.HasPrefix(key, keys.Issuer.Tag()):
+		if _, err := catalog.DecodeIssuerKey(key); err != nil {
+			return false, fmt.Errorf("buildAuthObs decode issuer key at LSN %d: %w", lsn, err)
+		}
+		if _, err := catalog.DecodeTokenIssuerRecord(value); err != nil {
+			return false, fmt.Errorf("buildAuthObs decode issuer record at LSN %d: %w", lsn, err)
+		}
+		authKV[string(key)] = bytes.Clone(value)
+		return true, nil
 	case bytes.HasPrefix(key, keys.TokenHash.Tag()):
 		if _, err := catalog.DecodeTokenHashKey(key); err != nil {
 			return false, fmt.Errorf("buildAuthObs decode token_hash key at LSN %d: %w", lsn, err)
@@ -307,6 +359,10 @@ func applyAuthDelete(lsn logentry.LSN, key []byte, authKV map[string][]byte, liv
 		if prevName, existed := tokenNameByID[string(key)]; existed {
 			delete(liveTokens, prevName)
 			delete(tokenNameByID, string(key))
+		}
+	case bytes.HasPrefix(key, keys.Issuer.Tag()):
+		if _, err := catalog.DecodeIssuerKey(key); err != nil {
+			return false, fmt.Errorf("buildAuthObs decode deleted issuer key at LSN %d: %w", lsn, err)
 		}
 	case bytes.HasPrefix(key, keys.TokenHash.Tag()):
 		if _, err := catalog.DecodeTokenHashKey(key); err != nil {
@@ -448,7 +504,7 @@ func observeAuthOp(hi *checkcore.HistoryIndex, snaps []authObsSnapshot, startIdx
 				continue
 			}
 			roles := sn.snap.ExpandRoles([]authz.RoleName{entry.Role})
-			switch privilegeOutcome(sn, roles, hi.Statements, i, op, hi.TenantLayout) {
+			switch privilegeOutcome(sn, roles, hi.Statements, i, op, hi.TenantLayout, opt.None[history.TenantRef]()) {
 			case checkcore.PrivilegeDenied:
 				return obsFromSnapshot(sn, obsAt, op, tokName, checkcore.PrivilegeDenied)
 			case checkcore.PrivilegeNotModelled:
@@ -468,7 +524,8 @@ func observeAuthOp(hi *checkcore.HistoryIndex, snaps []authObsSnapshot, startIdx
 			return obs
 		}
 	}
-	if op.Outcome == history.OK {
+	admitted := op.Outcome == history.OK || len(hi.Committed[i]) > 0
+	if admitted {
 		reqGen, hasReqGen := op.Request.TokenGen.Get()
 		var validObs opt.Val[checkcore.AuthObservation]
 		var invalidObs opt.Val[checkcore.AuthObservation]
@@ -491,7 +548,7 @@ func observeAuthOp(hi *checkcore.HistoryIndex, snaps []authObsSnapshot, startIdx
 				validObs = opt.Some(obsFromSnapshot(sn, intervalStart, op, tokName, checkcore.PrivilegeAllowed))
 				if allDenied {
 					roles := sn.snap.ExpandRoles([]authz.RoleName{entry.Role})
-					if privilegeOutcome(sn, roles, hi.Statements, i, op, hi.TenantLayout) != checkcore.PrivilegeDenied {
+					if privilegeOutcome(sn, roles, hi.Statements, i, op, hi.TenantLayout, opt.None[history.TenantRef]()) != checkcore.PrivilegeDenied {
 						allDenied = false
 					}
 				}
@@ -646,7 +703,7 @@ func canonicalConsumerKey(name string) string {
 	return catalog.PublicName + "." + name
 }
 
-func consumeAllowedAt(sn authObsSnapshot, roles []authz.RoleName, rc history.ConsumeRecord, layout sqlmodel.TenantLayout) (allowed, modelled bool) {
+func consumeAllowedAt(sn authObsSnapshot, scope authz.Scope, roles []authz.RoleName, rc history.ConsumeRecord, layout sqlmodel.TenantLayout) (allowed, modelled bool) {
 	tgt, ok := lookupConsumeTarget(sn.consumeTargets, canonicalConsumerKey(rc.Consumer))
 	if !ok {
 		return false, false
@@ -670,7 +727,7 @@ func consumeAllowedAt(sn authObsSnapshot, roles []authz.RoleName, rc history.Con
 		Tenant:           tnOpt,
 	}
 	caller := authcheck.RPCCaller{
-		Scope: authz.UnboundScope(),
+		Scope: scope,
 		Roles: roles,
 	}
 	return authcheck.CheckConsume(caller, op, func(rs []authz.RoleName, req authz.RequiredPrivilege) bool {
@@ -678,12 +735,17 @@ func consumeAllowedAt(sn authObsSnapshot, roles []authz.RoleName, rc history.Con
 	}), true
 }
 
-func checkConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, consumes []history.ConsumeRecord, snaps []authObsSnapshot, findings *checkcore.Findings) {
+func checkConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, consumes []history.ConsumeRecord, state authObsState, findings *checkcore.Findings) {
 	if hi == nil || findings == nil || len(consumes) == 0 {
 		return
 	}
+	snaps := state.snaps
 	done := hi.Done()
 	for _, rc := range consumes {
+		if rc.HasJWT() {
+			checkJWTConsumeAuth(hi, idem, done, rc, state, findings)
+			continue
+		}
 		switch rc.Kind {
 		case history.ConsumeSubscribed:
 			tokName, hasTok := rc.TokenName.Get()
@@ -720,7 +782,7 @@ func checkConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyInd
 				}
 				sawValid = true
 				roles := sn.snap.ExpandRoles([]authz.RoleName{entry.Role})
-				allowed, modelled := consumeAllowedAt(sn, roles, rc, hi.TenantLayout)
+				allowed, modelled := consumeAllowedAt(sn, authz.UnboundScope(), roles, rc, hi.TenantLayout)
 				if !modelled || allowed {
 					allDenied = false
 				}
@@ -800,7 +862,7 @@ func checkConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyInd
 					if slices.Contains(roles, authz.RoleAdmin()) {
 						continue
 					}
-					allowed, modelled := consumeAllowedAt(sn, roles, rc, hi.TenantLayout)
+					allowed, modelled := consumeAllowedAt(sn, authz.UnboundScope(), roles, rc, hi.TenantLayout)
 					if !modelled || !allowed {
 						allAllowed = false
 						break

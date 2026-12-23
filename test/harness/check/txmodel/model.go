@@ -57,13 +57,15 @@ type Model struct {
 	// schedules holds the object ID of the Schedule of each name of the
 	// namespace public.
 	schedules map[string]catalog.ObjectID
-	// roles, grants, tokens, tokenIDs, and tokenHashes hold the committed auth
-	// catalog state (0x0d, 0x0e, 0x0f, and 0x11) applied from ch.Auth.
+	// roles, grants, tokens, tokenIDs, tokenHashes, issuers, and issuerIDs
+	// hold the committed auth catalog state (0x0d..0x11) applied from ch.Auth.
 	roles       map[string]catalog.RoleRecord
 	grants      map[authGrantEntry]bool
 	tokens      map[ids.ObjectID]catalog.TokenRecord
 	tokenIDs    map[string]ids.ObjectID
 	tokenHashes map[[32]byte]ids.ObjectID
+	issuers     map[ids.ObjectID]catalog.TokenIssuerRecord
+	issuerIDs   map[string]ids.ObjectID
 	// renames are the renames of the tables and of the columns that the
 	// committed entries made, in their order.
 	renames []sqlmodel.Rename
@@ -164,6 +166,8 @@ func NewModel(layout sqlmodel.TenantLayout) *Model {
 		tokens:      map[ids.ObjectID]catalog.TokenRecord{},
 		tokenIDs:    map[string]ids.ObjectID{},
 		tokenHashes: map[[32]byte]ids.ObjectID{},
+		issuers:     map[ids.ObjectID]catalog.TokenIssuerRecord{},
+		issuerIDs:   map[string]ids.ObjectID{},
 		renames:     nil,
 		linkedTo:    map[catalog.ObjectID]map[catalog.ObjectID]bool{},
 		named:       map[catalog.ObjectID]map[string]bool{},

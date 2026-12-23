@@ -1381,7 +1381,7 @@ func TestCheckConsumeAuthDetectsInternalUnauthorizedAndInvalidSubscriptions(t *t
 		TenantLayout: layout,
 	}
 	idem := &checkcore.IdempotencyIndex{Marker: []int64{0}, ByMarker: map[int64]int{}}
-	_, _, snaps, err := buildAuthObsState(hi, idem, commits)
+	_, _, state, err := buildAuthObsState(hi, idem, commits)
 	if err != nil {
 		t.Fatalf("buildAuthObsState: %v", err)
 	}
@@ -1397,7 +1397,7 @@ func TestCheckConsumeAuthDetectsInternalUnauthorizedAndInvalidSubscriptions(t *t
 		{Index: 6, At: 3, Kind: history.ConsumeSubscribeFailed, Consumer: "c_work", OneTenant: "t1", TokenName: opt.Some("t_full"), TokenGen: opt.Some(history.TokenGeneration(1)), SubscribeFailure: &history.SubscribeFailureRecord{Invoked: 2, Code: "permission_denied"}},
 	}
 	findings := checkcore.NewFindings(nil, checkcore.Scenes{})
-	checkConsumeAuth(hi, idem, consumes, snaps, findings)
+	checkConsumeAuth(hi, idem, consumes, state, findings)
 	vs := findings.Violations()
 	if len(vs) != 5 {
 		t.Fatalf("got %d violations %+v, want 5 (consume 2=AU-1, 3=TN-3, 4=AU-1, 5=AU-1, 6=AU-1)", len(vs), vs)
@@ -1540,7 +1540,7 @@ func TestCheckConsumeAuthEventWindowBoundaries(t *testing.T) {
 					TenantLayout: layout,
 				}
 				idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
-				_, _, snaps, err := buildAuthObsState(hi, idem, commits)
+				_, _, state, err := buildAuthObsState(hi, idem, commits)
 				if err != nil {
 					t.Fatalf("buildAuthObsState: %v", err)
 				}
@@ -1555,7 +1555,7 @@ func TestCheckConsumeAuthEventWindowBoundaries(t *testing.T) {
 					Subscribed: &history.SubscribeRecord{Invoked: invoked},
 				}}
 				findings := checkcore.NewFindings(nil, checkcore.Scenes{})
-				checkConsumeAuth(hi, idem, consumes, snaps, findings)
+				checkConsumeAuth(hi, idem, consumes, state, findings)
 				vs := findings.Violations()
 				if tc.wantTN3 && (len(vs) != 1 || vs[0].Invariant != "TN-3") {
 					t.Fatalf("got violations %+v, want 1 TN-3", vs)
@@ -1600,7 +1600,7 @@ func TestCheckConsumeAuthEventWindowBoundaries(t *testing.T) {
 					TenantLayout: layout,
 				}
 				idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
-				_, _, snaps, err := buildAuthObsState(hi, idem, commits)
+				_, _, state, err := buildAuthObsState(hi, idem, commits)
 				if err != nil {
 					t.Fatalf("buildAuthObsState: %v", err)
 				}
@@ -1615,7 +1615,7 @@ func TestCheckConsumeAuthEventWindowBoundaries(t *testing.T) {
 					Subscribed: &history.SubscribeRecord{Invoked: invoked},
 				}}
 				findings := checkcore.NewFindings(nil, checkcore.Scenes{})
-				checkConsumeAuth(hi, idem, consumes, snaps, findings)
+				checkConsumeAuth(hi, idem, consumes, state, findings)
 				vs := findings.Violations()
 				if tc.wantTN3 && (len(vs) != 1 || vs[0].Invariant != "TN-3") {
 					t.Fatalf("got violations %+v, want 1 TN-3", vs)
@@ -1726,4 +1726,112 @@ func TestObserveAuthOpMidWindowRotationReportsOnlyTN3(t *testing.T) {
 	if len(vs) != 1 || vs[0].Invariant != "TN-3" {
 		t.Fatalf("got violations %+v, want strictly 1 TN-3 violation and no AU-1", vs)
 	}
+}
+
+func TestObserveAuthOpUnknownCommittedWithConcurrentDropAndPreSnapshot(t *testing.T) {
+	t0 := time.Unix(9000, 0).UTC()
+	appRole, err := authz.ParseRoleName("app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokName, err := authz.ParseTokenName("tok_app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: appRole})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokID := ids.ObjectID(90)
+	tokKey := catalog.TokenKey(tokID)
+	d1 := authz.NewTokenDigest(sha256.Sum256([]byte("unknown-committed")))
+	tokVal, err := catalog.EncodeTokenRecord(catalog.TokenRecord{
+		Name:       tokName,
+		Role:       appRole,
+		Digest:     d1,
+		Generation: 1,
+		CreatedAt:  t0,
+		ExpiresAt:  opt.Some(t0.Add(time.Hour)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, perr := syntax.Parse("SELECT 1")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+
+	t.Run("concurrent_drop_token_no_false_AU1", func(t *testing.T) {
+		commits := []history.Commit{
+			encodeEntryCommit(t, 1, t0,
+				logentry.TablePut{Key: catalog.RoleKey(appRole), Value: roleVal},
+				logentry.TablePut{Key: tokKey, Value: tokVal},
+			),
+			encodeEntryCommit(t, 2, t0.Add(5*time.Second),
+				logentry.TableDelete{Key: tokKey},
+			),
+		}
+		ops := []history.Op{
+			{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK},
+			{ID: 1, Invoked: 2, Ended: -1, Request: &history.Request{TokenName: opt.Some("tok_app"), TokenGen: opt.Some(history.TokenGeneration(1)), RoleNames: []string{"app"}, Body: history.ExecuteTxRequest{}}, Outcome: history.Unknown},
+			{ID: 2, Invoked: 3, Ended: 4, Request: &history.Request{Body: history.ExecuteTxRequest{}}, Outcome: history.OK},
+		}
+		hi := &checkcore.HistoryIndex{
+			Ops:        ops,
+			Statements: [][]syntax.Statement{nil, {p.Statement}, nil},
+			Committed:  map[int][]logentry.LSN{0: {1}, 1: {3}, 2: {2}},
+			CommitOp:   map[logentry.LSN]int{1: 0, 2: 2, 3: 1},
+			LSNs:       []logentry.LSN{1, 2, 3},
+			LeaderTime: map[logentry.LSN]time.Time{1: t0, 2: t0.Add(5 * time.Second), 3: t0.Add(6 * time.Second)},
+		}
+		idem := &checkcore.IdempotencyIndex{Group: []int{-1, -1, -1}, Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
+		obs, err := buildAuthObs(hi, idem, commits)
+		if err != nil {
+			t.Fatalf("buildAuthObs: %v", err)
+		}
+		hi.AuthObs = obs
+		if !obs[1].TokenLive {
+			t.Fatalf("op 1 (Unknown + committed concurrent with DROP TOKEN) TokenLive = false, want true: %+v", obs[1])
+		}
+		findings := checkcore.NewFindings(nil, checkcore.Scenes{})
+		authcheck.CheckWithOpDenials(hi, nil, findings, nil)
+		if len(findings.Violations()) != 0 {
+			t.Fatalf("unexpected violations: %+v", findings.Violations())
+		}
+	})
+
+	t.Run("endIdx_negative_unknown_committed_flags_AU1", func(t *testing.T) {
+		commits := []history.Commit{
+			encodeEntryCommit(t, 1, t0,
+				logentry.TablePut{Key: catalog.RoleKey(appRole), Value: roleVal},
+				logentry.TablePut{Key: tokKey, Value: tokVal},
+			),
+		}
+		ops := []history.Op{
+			{ID: 0, Invoked: 0, Ended: -1, Request: &history.Request{TokenName: opt.Some("tok_app"), TokenGen: opt.Some(history.TokenGeneration(1)), RoleNames: []string{"app"}, Body: history.ExecuteTxRequest{}}, Outcome: history.Unknown},
+		}
+		hi := &checkcore.HistoryIndex{
+			Ops:        ops,
+			Statements: [][]syntax.Statement{{p.Statement}},
+			Committed:  map[int][]logentry.LSN{0: {1}},
+			CommitOp:   map[logentry.LSN]int{1: 0},
+			LSNs:       []logentry.LSN{1},
+			LeaderTime: map[logentry.LSN]time.Time{1: t0},
+		}
+		idem := &checkcore.IdempotencyIndex{Group: []int{-1}, Marker: []int64{0}, ByMarker: map[int64]int{}}
+		obs, err := buildAuthObs(hi, idem, commits)
+		if err != nil {
+			t.Fatalf("buildAuthObs: %v", err)
+		}
+		hi.AuthObs = obs
+		o, has := obs[0]
+		if !has || o.TokenLive {
+			t.Fatalf("obs[0] = (%+v, %v), want present with TokenLive=false", o, has)
+		}
+		findings := checkcore.NewFindings(nil, checkcore.Scenes{})
+		authcheck.CheckWithOpDenials(hi, nil, findings, nil)
+		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "AU-1" {
+			t.Fatalf("violations = %+v, want single AU-1", vs)
+		}
+	})
 }

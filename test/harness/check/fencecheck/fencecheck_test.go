@@ -1,6 +1,7 @@
 package fencecheck
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"strings"
 	"testing"
@@ -121,6 +122,110 @@ func TestFenceCallerTokenNameValidation(t *testing.T) {
 			c2.claimFenceWrite(h, idem, &f2, 1, "t0", opt.None[keyspace.TenantFence](), makeFence(tc.caller))
 			if (len(f2.Violations()) > 0) != tc.wantFail {
 				t.Errorf("claimFenceWrite(%s) violations=%v, wantFail=%t", tc.name, f2.Violations(), tc.wantFail)
+			}
+		})
+	}
+}
+
+func TestFenceCallerJWTMatchesAcrossCrashTruncatedPrefix(t *testing.T) {
+	digest := sha256.Sum256([]byte("jwt-fence-tok"))
+	jwtCaller, err := keyspace.NewFenceCaller(opt.None[string](), opt.Some("portal_auth"), opt.Some("user-sub-42"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongIssuerCaller, err := keyspace.NewFenceCaller(opt.None[string](), opt.Some("other_auth"), opt.Some("user-sub-42"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongSubCaller, err := keyspace.NewFenceCaller(opt.None[string](), opt.Some("portal_auth"), opt.Some("other-sub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	staticCaller, err := keyspace.NewFenceCaller(opt.Some("ops"), opt.None[string](), opt.None[string]())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate crash-truncated history: InvokeRequest + Step, no EndRequest.
+	req := history.Request{
+		EntryPoint: history.EntryGRPC,
+		Life:       0,
+		Tenant:     opt.Some("t0"),
+		FenceToken: opt.Some("jwt-fence-tok"),
+		RoleNames:  []string{"ops"},
+		JWTCredential: history.JWTCredential{
+			TokenIssuerID:    opt.Some[uint64](15),
+			IssuerGeneration: opt.Some[uint64](1),
+			TokenIssuerName:  opt.Some("portal_auth"),
+			Subject:          opt.Some("user-sub-42"),
+			BoundTenant:      opt.Some(history.TenantRef{Type: "public.h_tenant", ID: "t0"}),
+			ExpiresAtMicros:  opt.Some[int64](4_102_444_800_000_000),
+		},
+		Body: history.TransactionRequest{},
+	}
+	prefix := []history.Event{
+		{Index: 0, Op: 0, Worker: 0, Kind: history.InvokeRequestEvent{Request: req}},
+		{Index: 1, Op: 0, Worker: 0, Kind: history.StepEvent{Step: history.Step{SQL: "FENCE TENANT FORCE"}}},
+	}
+	var buf bytes.Buffer
+	if err := history.WriteHistory(&buf, prefix); err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := history.ReadHistory(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops, err := history.Ops(decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ops[0].Outcome != history.Unknown || ops[0].Ended != -1 {
+		t.Fatalf("expected crash-truncated Unknown op, got %+v", ops[0])
+	}
+	parsed, perr := syntax.Parse("FENCE TENANT FORCE")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	h := &checkcore.HistoryIndex{
+		Ops:        ops,
+		Statements: [][]syntax.Statement{{parsed.Statement}},
+	}
+	fenceKey, err := keyspace.TenantFenceKey(sqlmodel.DefaultTenantLayout().Keyspace("t0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name     string
+		caller   keyspace.FenceCaller
+		wantSub  string
+		wantFail bool
+	}{
+		{"matching JWT caller", jwtCaller, "", false},
+		{"wrong issuer name", wrongIssuerCaller, "token_issuer_name", true},
+		{"wrong subject", wrongSubCaller, "different subject", true},
+		{"static caller instead of JWT", staticCaller, "token_name", true},
+		{"empty caller instead of JWT", keyspace.FenceCaller{}, "token_issuer_name", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tf := keyspace.TenantFence{FenceID: [16]byte{7}, TokenDigest: digest, Caller: tc.caller}
+			writes := []checkcore.FenceWrite{{Key: string(fenceKey), Value: keyspace.EncodeTenantFence(tf)}}
+			// Marked entry check.
+			c := NewChecker(sqlmodel.DefaultTenantLayout())
+			var f checkcore.Findings
+			c.Apply(h, &checkcore.IdempotencyIndex{Marker: []int64{0}}, &f, 1, 0, writes, nil)
+			if (len(f.Violations()) > 0) != tc.wantFail {
+				t.Fatalf("Apply(marked) violations=%v, wantFail=%t", f.Violations(), tc.wantFail)
+			}
+			if tc.wantFail && !strings.Contains(f.Violations()[0].Message, tc.wantSub) {
+				t.Errorf("Apply(marked) message=%q, want substring %q", f.Violations()[0].Message, tc.wantSub)
+			}
+			// Unmarked entry claim check across crash-truncated op (Outcome=Unknown).
+			c2 := NewChecker(sqlmodel.DefaultTenantLayout())
+			var f2 checkcore.Findings
+			c2.Apply(h, &checkcore.IdempotencyIndex{Marker: []int64{0}}, &f2, 1, -1, writes, nil)
+			if (len(f2.Violations()) > 0) != tc.wantFail {
+				t.Fatalf("Apply(unmarked) violations=%v, wantFail=%t", f2.Violations(), tc.wantFail)
 			}
 		})
 	}

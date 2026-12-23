@@ -101,7 +101,7 @@ func sameTokenSpec(rec catalog.TokenRecord, want tokenSpec) bool {
 }
 
 func (e *authExpect) check(writes []AuthWrite, add func(invariant, format string, args ...any)) {
-	hasExpected := len(e.roleWrites) > 0 || len(e.grantWrites) > 0 || len(e.committedTokenWrites) > 0 || len(e.freshTokenWrites) > 0 || len(e.hashWrites) > 0
+	hasExpected := len(e.roleWrites) > 0 || len(e.grantWrites) > 0 || len(e.committedTokenWrites) > 0 || len(e.freshTokenWrites) > 0 || len(e.hashWrites) > 0 || len(e.committedIssuerWrites) > 0 || len(e.freshIssuerWrites) > 0
 	if len(writes) == 0 && !hasExpected {
 		return
 	}
@@ -119,6 +119,9 @@ func (e *authExpect) check(writes []AuthWrite, add func(invariant, format string
 	hashPuts := map[[32]byte]ids.ObjectID{}
 	hashDels := map[[32]byte]bool{}
 	hashRaw := map[[32]byte]AuthWrite{}
+	issPuts := map[ids.ObjectID]catalog.TokenIssuerRecord{}
+	issDels := map[ids.ObjectID]bool{}
+	issRaw := map[ids.ObjectID]AuthWrite{}
 
 	for _, aw := range writes {
 		ks := string(aw.Key)
@@ -194,7 +197,24 @@ func (e *authExpect) check(writes []AuthWrite, add func(invariant, format string
 				continue
 			}
 			hashPuts[sum] = hr.TokenID
-		case authKeyIssuer, authKeyOther:
+		case authKeyIssuer:
+			id, err := catalog.DecodeIssuerKey(aw.Key)
+			if err != nil {
+				reportAuth(add, aw)
+				continue
+			}
+			issRaw[id] = aw
+			if aw.Deleted {
+				issDels[id] = true
+				continue
+			}
+			rec, err := catalog.DecodeTokenIssuerRecord(aw.Value)
+			if err != nil {
+				reportAuth(add, aw)
+				continue
+			}
+			issPuts[id] = rec
+		case authKeyOther:
 			reportAuth(add, aw)
 		}
 	}
@@ -203,6 +223,7 @@ func (e *authExpect) check(writes []AuthWrite, add func(invariant, format string
 	e.checkGrants(grantPuts, grantDels, grantRaw, add)
 	freshIDOf := e.checkTokens(tokPuts, tokDels, tokRaw, add)
 	e.checkHashes(hashPuts, hashDels, hashRaw, freshIDOf, add)
+	e.checkIssuers(issPuts, issDels, issRaw, add)
 }
 
 func (e *authExpect) checkRoles(

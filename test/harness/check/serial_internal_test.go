@@ -247,6 +247,9 @@ func TestCheckSerialStateForAuthAndFences(t *testing.T) {
 	userSum := sha256.Sum256([]byte("user-seed"))
 	serial.Tables[string(keyspace.TokenKey(9))] = authTokenVal(t, "app", "reader", userSum, 888, true, 900, 3)
 	serial.Tables[authTokenHashKey(userSum)] = authTokenHashVal(t, 9)
+	// Different ObjectID and Generation on issuer are ignored in logical serial comparison.
+	delete(serial.Tables, string(catalog.IssuerKey(11)))
+	serial.Tables[string(catalog.IssuerKey(19))] = authIssuerVal(t, "portal", "https://idp.example", "http://127.0.0.1:8080/jwks.json", "aud-portal", "", []string{"reader"}, "roles", "public.ws_id", "ws", 4)
 	serial.Tables[fenceKey] = fenceVal([16]byte{9}, digest, 2000, adminCaller)
 
 	if vs := CheckSerialState(live, serial, layout); len(vs) > 0 {
@@ -269,9 +272,37 @@ func TestCheckSerialStateForAuthAndFences(t *testing.T) {
 			substr: "no matching token_hash record",
 		},
 		{
-			name:   "unexpected 0x10 issuer record",
-			mutate: func(l, _ history.Model) { l.Tables[string(keys.Issuer.Tag())+"x"] = "v" },
-			substr: "unexpected issuer record",
+			name:   "undecodable 0x10 issuer key",
+			mutate: func(l, _ history.Model) { l.Tables[string(keys.Issuer.Tag())+"bad"] = "v" },
+			substr: "issuer key",
+		},
+		{
+			name: "mismatched 0x10 issuer audience",
+			mutate: func(_, s history.Model) {
+				s.Tables[string(catalog.IssuerKey(19))] = authIssuerVal(t, "portal", "https://idp.example", "http://127.0.0.1:8080/jwks.json", "aud-other", "", []string{"reader"}, "roles", "public.ws_id", "ws", 4)
+			},
+			substr: "audience",
+		},
+		{
+			name: "mismatched 0x10 issuer subject",
+			mutate: func(_, s history.Model) {
+				s.Tables[string(catalog.IssuerKey(19))] = authIssuerVal(t, "portal", "https://idp.example", "http://127.0.0.1:8080/jwks.json", "aud-portal", "sub-other", []string{"reader"}, "roles", "public.ws_id", "ws", 4)
+			},
+			substr: "different subject",
+		},
+		{
+			name: "mismatched 0x10 issuer tenant_claim",
+			mutate: func(_, s history.Model) {
+				s.Tables[string(catalog.IssuerKey(19))] = authIssuerVal(t, "portal", "https://idp.example", "http://127.0.0.1:8080/jwks.json", "aud-portal", "", []string{"reader"}, "roles", "public.ws_id", "other_claim", 4)
+			},
+			substr: "tenant_claim",
+		},
+		{
+			name: "missing 0x10 issuer in serial",
+			mutate: func(_, s history.Model) {
+				delete(s.Tables, string(catalog.IssuerKey(19)))
+			},
+			substr: "has token issuer",
 		},
 		{
 			name: "mismatched grant",

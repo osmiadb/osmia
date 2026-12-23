@@ -824,7 +824,8 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		// batch that the entry writes with these statements (fencecheck).
 		return nil, nil
 	case *syntax.CreateRole, *syntax.DropRole, *syntax.Grant, *syntax.Revoke,
-		*syntax.CreateToken, *syntax.AlterToken, *syntax.DropToken:
+		*syntax.CreateToken, *syntax.AlterToken, *syntax.DropToken,
+		*syntax.CreateTokenIssuer, *syntax.AlterTokenIssuer, *syntax.DropTokenIssuer:
 		return nil, b.auth.recordAuthStmt(s)
 	case *syntax.SetAutoIncrement:
 		return nil, b.setAutoIncrement(s, params)

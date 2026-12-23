@@ -3,13 +3,16 @@ package authcheck
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 // GrantFunc reports whether the caller's roles hold req.
@@ -26,6 +29,7 @@ type callerInfo struct {
 	hasReadAll  bool
 	readAllOnly bool
 	hasTenant   bool
+	isBoundJWT  bool
 }
 
 type originTarget interface {
@@ -145,18 +149,23 @@ func (e checkEnv) tracksLinks() bool {
 }
 
 func newCaller(req *history.Request) callerInfo {
-	roles := parseRoles(req.RoleNames)
+	return callerWithRoles(callerInfo{
+		hasTenant:  req.Tenant.IsSome(),
+		isBoundJWT: req.BoundTenant.IsSome(),
+	}, req.RoleNames)
+}
+
+func callerWithRoles(base callerInfo, roleNames []string) callerInfo {
+	roles := parseRoles(roleNames)
 	hasAdmin := slices.Contains(roles, authz.RoleAdmin())
 	hasMonitor := slices.Contains(roles, authz.RoleMonitor())
 	hasReadAll := slices.Contains(roles, authz.RoleReadAll())
-	return callerInfo{
-		roles:       roles,
-		hasAdmin:    hasAdmin,
-		hasMonitor:  hasMonitor,
-		hasReadAll:  hasReadAll,
-		readAllOnly: hasReadAll && !hasAdmin && !hasMonitor && len(roles) == 1,
-		hasTenant:   req.Tenant.IsSome(),
-	}
+	base.roles = roles
+	base.hasAdmin = hasAdmin
+	base.hasMonitor = hasMonitor
+	base.hasReadAll = hasReadAll
+	base.readAllOnly = hasReadAll && !hasAdmin && !hasMonitor && len(roles) == 1
+	return base
 }
 
 // Check verifies TN-3 system-view scope invariants on authenticated operations
@@ -206,25 +215,68 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 		}
 		isPerm := op.Code == "permission_denied"
 		isUnauth := op.Code == "unauthenticated"
-		if op.Outcome == history.Fail && (isPerm || isUnauth) {
-			tok, hasTok := op.Request.TokenName.Get()
+		isKeysUnavail := op.Code == "unavailable" && op.Reason == "ISSUER_KEYS_UNAVAILABLE"
+		hasJWT := op.Request.HasJWT()
+		callerLabel, hasTok := callerNameOf(op.Request)
+		if op.Outcome == history.Fail && (isPerm || isUnauth || isKeysUnavail) {
 			obs, hasObs := h.AuthObs[i]
+			if isKeysUnavail {
+				if hasObs {
+					if kc, ok := obs.IssuerKeyCache.Get(); ok && kc.Valid() {
+						cached := kc.Match(checkcore.IssuerKeyCacheCases[bool]{
+							NotFetched:      func() bool { return false },
+							FetchedOtherKid: func() bool { return true },
+							KidCached:       func() bool { return true },
+							KidPublished:    func() bool { return true },
+						})
+						if cached {
+							findings.AddViolation("JWKS-CACHE-1", "operation %d failed with ISSUER_KEYS_UNAVAILABLE for previously fetched issuer %q in the same jwks_url epoch", op.ID, callerLabel)
+						}
+					}
+				}
+				continue
+			}
 			switch {
-			case !hasTok && (!hasObs || !obs.Credential.TokenID.IsSome()):
+			case !hasTok && !hasJWT && (!hasObs || (!obs.Credential.TokenID.IsSome() && !obs.Credential.IssuerID.IsSome())):
 				findings.AddViolation("AU-1", "operation %d failed with %s in a run without auth", op.ID, authErrLabel(op))
 			case !hasObs:
-				if newCaller(op.Request).hasAdmin {
-					findings.AddViolation("AU-1", "operation %d failed with %s for caller %q holding role admin", op.ID, authErrLabel(op), tok)
+				if bt, isBound := op.Request.BoundTenant.Get(); isBound && isPerm && !checkcore.BoundTenantMatches(h.TenantLayout, bt, op.Request.Tenant) {
+					denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisBoundTenantMismatch)
+				} else if newCaller(op.Request).hasAdmin && !op.Request.BoundTenant.IsSome() {
+					findings.AddViolation("AU-1", "operation %d failed with %s for caller %q holding role admin", op.ID, authErrLabel(op), callerLabel)
 				}
 			case isUnauth:
 				expired := false
 				if exp, ok := obs.Credential.ExpiresAt.Get(); ok && !obs.ObservedAt.Before(exp) {
 					expired = true
 				}
-				rotated := false
-				if reqGen, ok := op.Request.TokenGen.Get(); ok {
-					if obsGen, hasObsGen := obs.Credential.Generation.Get(); hasObsGen && uint64(obsGen) != uint64(reqGen) {
-						rotated = true
+				rotated := credentialRotated(op.Request, obs.Credential)
+				if hasJWT && obs.TokenLive && !expired && !rotated {
+					if kc, ok := obs.IssuerKeyCache.Get(); ok && kc.Valid() {
+						handled := kc.Match(checkcore.IssuerKeyCacheCases[bool]{
+							NotFetched: func() bool {
+								if kid, hasKid := op.Request.KeyID.Get(); hasKid && kid != "" {
+									denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisKeyUnknown)
+									return true
+								}
+								return false
+							},
+							FetchedOtherKid: func() bool {
+								denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisKeyUnknown)
+								return true
+							},
+							KidCached: func() bool {
+								denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisKeyUnknown)
+								return true
+							},
+							KidPublished: func() bool {
+								findings.AddViolation("JWKS-CACHE-1", "operation %d failed with %s for still-published cached kid of issuer %q", op.ID, authErrLabel(op), callerLabel)
+								return true
+							},
+						})
+						if handled {
+							continue
+						}
 					}
 				}
 				switch {
@@ -235,45 +287,57 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 				case rotated:
 					denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisTokenRotated)
 				default:
-					findings.AddViolation("AU-1", "operation %d failed with %s for live unexpired caller %q", op.ID, authErrLabel(op), tok)
+					findings.AddViolation("AU-1", "operation %d failed with %s for live unexpired caller %q", op.ID, authErrLabel(op), callerLabel)
 				}
+			case isPerm && hasJWT && !obs.TokenLive:
+				findings.AddViolation("AU-1", "operation %d failed with %s for non-live JWT %q", op.ID, authErrLabel(op), callerLabel)
+			case isPerm && isBoundTenantDenied(h.TenantLayout, obs.Credential.BoundTenant, op.Request.Tenant):
+				denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisBoundTenantMismatch)
 			case isPerm && slices.Contains(obs.Credential.RoleNames, authz.RoleAdmin().String()):
-				findings.AddViolation("AU-1", "operation %d failed with %s for caller %q holding role admin", op.ID, authErrLabel(op), tok)
+				findings.AddViolation("AU-1", "operation %d failed with %s for caller %q holding role admin", op.ID, authErrLabel(op), callerLabel)
 			case isPerm && obs.Privilege == checkcore.PrivilegeDenied:
 				denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisInsufficientPrivilege)
 			case isPerm && obs.Privilege == checkcore.PrivilegeAllowed && !keyMayExist(h.Ops, i):
-				findings.AddViolation("AU-1", "operation %d failed with %s for authorized caller %q", op.ID, authErrLabel(op), tok)
+				findings.AddViolation("AU-1", "operation %d failed with %s for authorized caller %q", op.ID, authErrLabel(op), callerLabel)
 			case isPerm && obs.Privilege == checkcore.PrivilegeNotModelled:
 				notModelled++
 				denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisNotModelled)
 			}
 			continue
 		}
-		if op.Outcome != history.OK || !op.Request.TokenName.IsSome() {
+		admitted := op.Outcome == history.OK || len(h.Committed[i]) > 0
+		if !admitted || (!hasTok && !hasJWT) {
 			continue
 		}
-		tok, _ := op.Request.TokenName.Get()
-		if obs, hasObs := h.AuthObs[i]; hasObs {
+		obs, hasObs := h.AuthObs[i]
+		effBound := op.Request.BoundTenant
+		if hasObs {
+			effBound = obs.Credential.BoundTenant
+		}
+		checkBoundTenantAdmitted(h, i, op, effBound, findings)
+		if hasObs {
 			switch {
 			case !obs.TokenLive:
-				findings.AddViolation("AU-1", "operation %d succeeded with %q when token was not live", op.ID, tok)
+				findings.AddViolation("AU-1", "operation %d succeeded with %q when credential was not live", op.ID, callerLabel)
 			case obs.Credential.ExpiresAt.IsSome():
 				exp, _ := obs.Credential.ExpiresAt.Get()
 				if !obs.ObservedAt.Before(exp) {
-					findings.AddViolation("AU-1", "operation %d succeeded with expired token %q", op.ID, tok)
+					findings.AddViolation("AU-1", "operation %d succeeded with expired credential %q", op.ID, callerLabel)
 				}
 			}
-			if reqGen, ok := op.Request.TokenGen.Get(); ok {
-				if obsGen, hasObsGen := obs.Credential.Generation.Get(); hasObsGen && uint64(obsGen) != uint64(reqGen) {
-					findings.AddViolation("AU-1", "operation %d succeeded with rotated token %q (request gen %d, observed gen %d)", op.ID, tok, reqGen, obsGen)
+			if !hasJWT {
+				if reqGen, ok := op.Request.TokenGen.Get(); ok {
+					if obsGen, hasObsGen := obs.Credential.Generation.Get(); hasObsGen && uint64(obsGen) != uint64(reqGen) {
+						findings.AddViolation("AU-1", "operation %d succeeded with rotated token %q (request gen %d, observed gen %d)", op.ID, callerLabel, reqGen, obsGen)
+					}
 				}
 			}
 		}
 		if obs, hasObs := h.AuthObs[i]; hasObs && obs.Privilege == checkcore.PrivilegeDenied {
 			if checkcore.Replayed(op) {
-				findings.AddViolation("TN-3", "operation %d replayed with %q after required privilege was revoked", op.ID, tok)
+				findings.AddViolation("TN-3", "operation %d replayed with %q after required privilege was revoked", op.ID, callerLabel)
 			} else {
-				findings.AddViolation("TN-3", "operation %d succeeded with %q without required privilege", op.ID, tok)
+				findings.AddViolation("TN-3", "operation %d succeeded with %q without required privilege", op.ID, callerLabel)
 			}
 		}
 		if i >= len(h.Statements) {
@@ -286,9 +350,16 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 				return opAllows(opIdx, roles, req)
 			}
 		}
+		caller := newCaller(op.Request)
+		if hasObs {
+			caller.isBoundJWT = effBound.IsSome()
+			if hasJWT {
+				caller = callerWithRoles(caller, obs.Credential.RoleNames)
+			}
+		}
 		env := checkEnv{
 			op:       op,
-			caller:   newCaller(op.Request),
+			caller:   caller,
 			m:        m,
 			findings: findings,
 			allows:   allows,
@@ -343,6 +414,153 @@ func keyMayExist(ops []history.Op, i int) bool {
 	}
 	return false
 }
+
+func callerNameOf(req *history.Request) (string, bool) {
+	if tok, ok := req.TokenName.Get(); ok {
+		return tok, true
+	}
+	if iss, ok := req.TokenIssuerName.Get(); ok {
+		return iss, true
+	}
+	return "", false
+}
+
+func credentialRotated(req *history.Request, cred checkcore.CredentialIncarnation) bool {
+	if req.HasJWT() {
+		return false
+	}
+	if reqGen, ok := req.TokenGen.Get(); ok {
+		if obsGen, has := cred.Generation.Get(); has && uint64(obsGen) != uint64(reqGen) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBoundTenantDenied(layout sqlmodel.TenantLayout, bound opt.Val[history.TenantRef], reqTenant opt.Val[string]) bool {
+	bt, isBound := bound.Get()
+	return isBound && !checkcore.BoundTenantMatches(layout, bt, reqTenant)
+}
+
+func checkBoundTenantAdmitted(h *checkcore.HistoryIndex, i int, op history.Op, bound opt.Val[history.TenantRef], findings *checkcore.Findings) {
+	bt, isBound := bound.Get()
+	if !isBound {
+		return
+	}
+	if !op.Request.Tenant.IsSome() {
+		findings.AddViolation("TN-3", "admitted tenant-bound JWT operation %d omitted tenant (bound to %s/%s)", op.ID, bt.Type, bt.ID)
+	} else if !checkcore.BoundTenantMatches(h.TenantLayout, bt, op.Request.Tenant) {
+		reqTn, _ := op.Request.Tenant.Get()
+		findings.AddViolation("TN-3", "admitted tenant-bound JWT operation %d targeted tenant %q outside bound tenant %s/%s", op.ID, reqTn, bt.Type, bt.ID)
+	}
+	if i >= len(h.Statements) {
+		return
+	}
+	for _, st := range h.Statements[i] {
+		checkBoundTenantStmt(op.ID, st, findings)
+	}
+}
+
+func checkBoundTenantStmt(opID int, st syntax.Statement, findings *checkcore.Findings) {
+	if st == nil {
+		return
+	}
+	switch s := st.(type) {
+	case *syntax.Query:
+		if s.CrossTenant {
+			findings.AddViolation("TN-3", "admitted tenant-bound JWT operation %d ran CROSS TENANT query", opID)
+		}
+		return
+	case *syntax.StartJob:
+		if s.CrossTenant {
+			findings.AddViolation("TN-3", "admitted tenant-bound JWT operation %d ran CROSS TENANT START JOB", opID)
+		}
+		checkBoundTenantStmt(opID, s.Statement, findings)
+		return
+	case *syntax.Explain:
+		checkBoundTenantStmt(opID, s.Statement, findings)
+		return
+	}
+	if unscopedBoundJWTStmts.Get(st.Kind()) {
+		findings.AddViolation("TN-3", "admitted tenant-bound JWT operation %d targeted unscoped statement %s", opID, st.Kind())
+	}
+}
+
+var unscopedBoundJWTStmts = statements.NewTable(statements.Cases[bool]{
+	Select:                 false,
+	Explain:                false,
+	Insert:                 false,
+	Update:                 false,
+	Delete:                 false,
+	TruncateTable:          false,
+	SetAutoIncrement:       false,
+	Emit:                   false,
+	Cancel:                 false,
+	Ack:                    false,
+	Nak:                    false,
+	Defer:                  false,
+	Term:                   false,
+	InsertIntoDeadLetters:  false,
+	RedriveFromDeadLetters: false,
+	DeleteFromDeadLetters:  false,
+	SeekConsumer:           false,
+	TruncateStream:         false,
+	TruncateQueue:          false,
+	TriggerSchedule:        false,
+	PurgeTenant:            false,
+	FenceTenant:            false,
+	UnfenceTenant:          false,
+	CreateSchema:           true,
+	DropSchema:             true,
+	CreateType:             true,
+	DropType:               true,
+	CreateTable:            true,
+	AlterTable:             true,
+	DropTable:              true,
+	CreateStream:           true,
+	AlterStream:            true,
+	DropStream:             true,
+	CreateQueue:            true,
+	AlterQueue:             true,
+	DropQueue:              true,
+	CreateConsumer:         true,
+	AlterConsumer:          true,
+	DropConsumer:           true,
+	CreateSchedule:         true,
+	AlterSchedule:          true,
+	DropSchedule:           true,
+	CreateRole:             true,
+	DropRole:               true,
+	Grant:                  true,
+	Revoke:                 true,
+	CreateToken:            true,
+	AlterToken:             true,
+	DropToken:              true,
+	CreateTokenIssuer:      true,
+	AlterTokenIssuer:       true,
+	DropTokenIssuer:        true,
+	StartJob:               false,
+	PauseJob:               false,
+	ResumeJob:              false,
+	KillJob:                false,
+	PauseConsumer:          true,
+	ResumeConsumer:         true,
+	PauseQueue:             true,
+	ResumeQueue:            true,
+	PauseSchedule:          true,
+	ResumeSchedule:         true,
+	PauseOutbox:            true,
+	ResumeOutbox:           true,
+	PauseBackground:        true,
+	ResumeBackground:       true,
+	DropOutbox:             true,
+	KillQuery:              true,
+	AlterCluster:           true,
+	Begin:                  false,
+	Commit:                 false,
+	Rollback:               false,
+	ExtendOn:               false,
+})
 
 func authErrLabel(op history.Op) string {
 	if op.Code != "" {
@@ -805,6 +1023,12 @@ func checkSystemView(env checkEnv, name string) {
 	}
 	if env.cross {
 		mode = catalog.ModeCrossTenant
+	}
+	if env.caller.isBoundJWT && (mode != catalog.ModeTenant ||
+		spec.Category == authz.Category1A || spec.Category == authz.Category1B ||
+		spec.Category == authz.Category2 || spec.Category == authz.Category3B) {
+		env.findings.AddViolation("TN-3", "operation %d read system.%s with tenant-bound JWT in forbidden mode %d", env.op.ID, name, mode)
+		return
 	}
 	if !spec.Allows(mode) {
 		env.findings.AddViolation("TN-3", "operation %d read system.%s in forbidden mode %d", env.op.ID, name, mode)

@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -74,9 +75,9 @@ var statementPrivModes = statements.NewTable(statements.Cases[stmtPrivMode]{
 	CreateToken:            stmtPrivModelled,
 	AlterToken:             stmtPrivModelled,
 	DropToken:              stmtPrivModelled,
-	CreateTokenIssuer:      stmtPrivUnmodelled,
-	AlterTokenIssuer:       stmtPrivUnmodelled,
-	DropTokenIssuer:        stmtPrivUnmodelled,
+	CreateTokenIssuer:      stmtPrivModelled,
+	AlterTokenIssuer:       stmtPrivModelled,
+	DropTokenIssuer:        stmtPrivModelled,
 	StartJob:               stmtPrivUnmodelled,
 	PauseJob:               stmtPrivUnmodelled,
 	ResumeJob:              stmtPrivUnmodelled,
@@ -110,20 +111,26 @@ func combinePriv(a, b checkcore.PrivilegeOutcome) checkcore.PrivilegeOutcome {
 	return checkcore.PrivilegeAllowed
 }
 
-func privilegeOutcome(sn authObsSnapshot, roles []authz.RoleName, allStmts [][]syntax.Statement, i int, op history.Op, layout sqlmodel.TenantLayout) checkcore.PrivilegeOutcome {
+func privilegeOutcome(sn authObsSnapshot, roles []authz.RoleName, allStmts [][]syntax.Statement, i int, op history.Op, layout sqlmodel.TenantLayout, bound opt.Val[history.TenantRef]) checkcore.PrivilegeOutcome {
 	if i >= len(allStmts) || len(allStmts[i]) == 0 {
 		return checkcore.PrivilegeNotModelled
 	}
 	hasAdmin := slices.Contains(roles, authz.RoleAdmin())
 	out := checkcore.PrivilegeAllowed
-	if op.Request != nil && !hasAdmin {
-		if tnRef, hasTn := op.Request.Tenant.Get(); hasTn && tnRef != "" {
-			typeID := layout.TypeOf(tnRef)
-			if typeID == 0 || !sn.snap.HasPrivilege(roles, authz.RequiredPrivilege{
-				Privilege: authz.PrivAnyTenant,
-				Target:    authz.TenantTypeTarget(typeID),
-			}) {
-				out = combinePriv(out, checkcore.PrivilegeNotModelled)
+	if op.Request != nil {
+		if bt, isBound := bound.Get(); isBound {
+			if !checkcore.BoundTenantMatches(layout, bt, op.Request.Tenant) {
+				return checkcore.PrivilegeDenied
+			}
+		} else if !hasAdmin {
+			if tnRef, hasTn := op.Request.Tenant.Get(); hasTn && tnRef != "" {
+				typeID := layout.TypeOf(tnRef)
+				if typeID == 0 || !sn.snap.HasPrivilege(roles, authz.RequiredPrivilege{
+					Privilege: authz.PrivAnyTenant,
+					Target:    authz.TenantTypeTarget(typeID),
+				}) {
+					out = combinePriv(out, checkcore.PrivilegeNotModelled)
+				}
 			}
 		}
 	}
@@ -345,7 +352,8 @@ func stmtPriv(sn authObsSnapshot, roles []authz.RoleName, hasAdmin bool, st synt
 	case *syntax.DropSchedule:
 		return dropSchemaOutcome(snap, roles, s.Name, s.Cascade)
 	case *syntax.CreateRole, *syntax.DropRole, *syntax.Grant, *syntax.Revoke,
-		*syntax.CreateToken, *syntax.AlterToken, *syntax.DropToken:
+		*syntax.CreateToken, *syntax.AlterToken, *syntax.DropToken,
+		*syntax.CreateTokenIssuer, *syntax.AlterTokenIssuer, *syntax.DropTokenIssuer:
 		if hasAdmin {
 			return checkcore.PrivilegeAllowed
 		}

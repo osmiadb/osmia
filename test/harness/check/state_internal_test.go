@@ -20,7 +20,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -673,7 +675,92 @@ func authBaseState(t *testing.T) history.Model {
 	userSum := sha256.Sum256([]byte("user-seed"))
 	m.Tables[string(keyspace.TokenKey(5))] = authTokenVal(t, "app", "reader", userSum, 200, true, 900, 1)
 	m.Tables[authTokenHashKey(userSum)] = authTokenHashVal(t, 5)
+
+	tt := &catalog.NominalType{ID: 10, Base: types.Of(types.String), IsTenant: true}
+	ttDesc, err := catalog.EncodeDescriptor(tt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ttName, err := catalog.EncodeNameTarget(tt.Object())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Tables[string(catalog.DescriptorKey(tt.ID))] = string(ttDesc)
+	m.Tables[string(catalog.NameKey(catalog.PublicID, "ws_id"))] = string(ttName)
+
+	m.Tables[string(catalog.IssuerKey(11))] = authIssuerVal(t, "portal", "https://idp.example", "http://127.0.0.1:8080/jwks.json", "aud-portal", "", []string{"reader"}, "roles", "public.ws_id", "ws", 1)
 	return m
+}
+
+func authIssuerVal(t *testing.T, name, iss, jwks, aud, sub string, roles []string, roleClaim, tenantType, tenantClaim string, gen uint64) string {
+	t.Helper()
+	nm, err := authz.ParseIssuerName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ic, err := authz.ParseIssuerClaim(iss)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := authz.ParseJWKSURL(jwks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	au, err := authz.ParseAudience(aud)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var subOpt opt.Val[authz.Subject]
+	if sub != "" {
+		ps, err := authz.ParseSubject(sub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		subOpt = opt.Some(ps)
+	}
+	rns := make([]authz.RoleName, len(roles))
+	for i, r := range roles {
+		rn, err := authz.ParseRoleName(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rns[i] = rn
+	}
+	var rcOpt opt.Val[authz.ClaimKey]
+	if roleClaim != "" {
+		pk, err := authz.ParseClaimKey(roleClaim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rcOpt = opt.Some(pk)
+	}
+	var tenOpt opt.Val[catalog.IssuerTenantSpec]
+	if tenantType != "" {
+		tn, err := catalog.ParseIssuerTenantTypeName(tenantType)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tc, err := authz.ParseClaimKey(tenantClaim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tenOpt = opt.Some(catalog.IssuerTenantSpec{TypeName: tn, Claim: tc})
+	}
+	b, err := catalog.EncodeTokenIssuerRecord(catalog.TokenIssuerRecord{
+		Name:       nm,
+		Issuer:     ic,
+		JWKSURL:    u,
+		Audience:   au,
+		Subject:    subOpt,
+		Roles:      rns,
+		RoleClaim:  rcOpt,
+		Tenant:     tenOpt,
+		Generation: authz.IssuerGeneration(gen),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 func TestCheckStateAuthValidation(t *testing.T) {
@@ -689,6 +776,19 @@ func TestCheckStateAuthValidation(t *testing.T) {
 		mutate func(history.Model)
 		words  []string
 	}{
+		{
+			name: "more than MaxTokenIssuers 0x10 records",
+			mutate: func(m history.Model) {
+				delete(m.Tables, string(catalog.IssuerKey(11)))
+				for i := range catalog.MaxTokenIssuers + 1 {
+					id := ids.ObjectID(100 + i)
+					nm := "iss_" + string(rune('a'+i%26)) + "_" + string(rune('0'+i/26))
+					iss := "https://idp-" + string(rune('a'+i%26)) + "-" + string(rune('0'+i/26)) + ".example"
+					m.Tables[string(catalog.IssuerKey(id))] = authIssuerVal(t, nm, iss, "http://127.0.0.1:8080/jwks.json", "aud", "", []string{"reader"}, "", "", "", 1)
+				}
+			},
+			words: []string{"more than the limit of"},
+		},
 		{
 			name:   "corrupt 0x0d role value",
 			mutate: func(m history.Model) { m.Tables[authRoleKey("reader")] = "not-proto" },
@@ -751,9 +851,58 @@ func TestCheckStateAuthValidation(t *testing.T) {
 			words: []string{"token name", "appears on both object 2 and object 6"},
 		},
 		{
-			name:   "unexpected 0x10 issuer record",
+			name:   "undecodable 0x10 issuer key",
 			mutate: func(m history.Model) { m.Tables[string(append(slices.Clone(keys.Issuer.Tag()), "iss"...))] = "x" },
-			words:  []string{"unexpected issuer record"},
+			words:  []string{"issuer key", "does not decode"},
+		},
+		{
+			name:   "corrupt 0x10 issuer record",
+			mutate: func(m history.Model) { m.Tables[string(catalog.IssuerKey(11))] = "not-proto" },
+			words:  []string{"issuer record for object 11", "does not decode"},
+		},
+		{
+			name: "duplicate 0x10 issuer name",
+			mutate: func(m history.Model) {
+				m.Tables[string(catalog.IssuerKey(12))] = authIssuerVal(t, "portal", "https://idp2.example", "http://127.0.0.1:8080/jwks.json", "aud2", "", []string{"reader"}, "", "", "", 1)
+			},
+			words: []string{"token issuer name", "appears on both object 11 and object 12"},
+		},
+		{
+			name: "0x10 issuer unpinned and pinned share issuer and audience",
+			mutate: func(m history.Model) {
+				m.Tables[string(catalog.IssuerKey(12))] = authIssuerVal(t, "portal_pin", "https://idp.example", "http://127.0.0.1:8080/jwks.json", "aud-portal", "svc-1", []string{"reader"}, "", "", "", 1)
+			},
+			words: []string{"shares (issuer, audience) with unpinned issuer"},
+		},
+		{
+			name: "0x10 issuer duplicate pinned subject",
+			mutate: func(m history.Model) {
+				delete(m.Tables, string(catalog.IssuerKey(11)))
+				m.Tables[string(catalog.IssuerKey(12))] = authIssuerVal(t, "pin_a", "https://idp.example", "http://127.0.0.1:8080/jwks.json", "aud-pin", "svc-1", []string{"reader"}, "", "", "", 1)
+				m.Tables[string(catalog.IssuerKey(13))] = authIssuerVal(t, "pin_b", "https://idp.example", "http://127.0.0.1:8080/jwks.json", "aud-pin", "svc-1", []string{"reader"}, "", "", "", 1)
+			},
+			words: []string{"shares (issuer, audience, subject)"},
+		},
+		{
+			name: "0x10 issuer references missing role",
+			mutate: func(m history.Model) {
+				m.Tables[string(catalog.IssuerKey(12))] = authIssuerVal(t, "bad_role", "https://idp2.example", "http://127.0.0.1:8080/jwks.json", "aud2", "", []string{"ghost_role"}, "", "", "", 1)
+			},
+			words: []string{"missing role", "ghost_role"},
+		},
+		{
+			name: "0x10 issuer references missing tenant type",
+			mutate: func(m history.Model) {
+				m.Tables[string(catalog.IssuerKey(12))] = authIssuerVal(t, "bad_tt", "https://idp2.example", "http://127.0.0.1:8080/jwks.json", "aud2", "", []string{"reader"}, "", "public.no_such_tt", "tid", 1)
+			},
+			words: []string{"missing tenant type", "public.no_such_tt"},
+		},
+		{
+			name: "0x10 issuer references non-tenant nominal type",
+			mutate: func(m history.Model) {
+				m.Tables[string(catalog.IssuerKey(12))] = authIssuerVal(t, "plain_tt", "https://idp2.example", "http://127.0.0.1:8080/jwks.json", "aud2", "", []string{"reader"}, "", "public.plain_id", "tid", 1)
+			},
+			words: []string{"not a tenant type"},
 		},
 		{
 			name:   "corrupt 0x11 token_hash value",

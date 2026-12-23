@@ -115,18 +115,22 @@ const (
 )
 
 type fenceRequest struct {
-	kind      fenceKind
-	replaceID [16]byte
-	hasID     bool
-	digest    [32]byte
-	token     bool
-	tokenName opt.Val[string]
+	kind       fenceKind
+	replaceID  [16]byte
+	hasID      bool
+	digest     [32]byte
+	token      bool
+	tokenName  opt.Val[string]
+	issuerName opt.Val[string]
+	subject    opt.Val[string]
 }
 
 func fenceRequestOf(h *checkcore.HistoryIndex, i int) fenceRequest {
 	req := h.Ops[i].Request
 	var out fenceRequest
 	out.tokenName = req.TokenName
+	out.issuerName = req.TokenIssuerName
+	out.subject = req.Subject
 	if tok, ok := req.FenceToken.Get(); ok {
 		out.digest, out.token = sha256.Sum256([]byte(tok)), true
 	}
@@ -335,6 +339,10 @@ func (c *Checker) checkFenceWrite(h *checkcore.HistoryIndex, f *checkcore.Findin
 		f.AddViolation("TX-2", "the committed entry at LSN %d of the FENCE TENANT of operation %d sets a fence of the tenant %q with another digest than the one of its fence_token", lsn, op.ID, ref)
 	case fr.sets() && nextTF.Caller.TokenName() != fr.tokenName:
 		f.AddViolation("TX-2", "the committed entry at LSN %d of the FENCE TENANT of operation %d records token_name %s for the tenant %q, want %s", lsn, op.ID, formatTokenName(nextTF.Caller.TokenName()), ref, formatTokenName(fr.tokenName))
+	case fr.sets() && nextTF.Caller.IssuerName() != fr.issuerName:
+		f.AddViolation("TX-2", "the committed entry at LSN %d of the FENCE TENANT of operation %d records token_issuer_name %s for the tenant %q, want %s", lsn, op.ID, formatTokenName(nextTF.Caller.IssuerName()), ref, formatTokenName(fr.issuerName))
+	case fr.sets() && nextTF.Caller.Subject() != fr.subject:
+		f.AddViolation("TX-2", "the committed entry at LSN %d of the FENCE TENANT of operation %d records a different subject for the tenant %q than the request", lsn, op.ID, ref)
 	case fr.sets() && hasOld && oldTF.TokenDigest == fr.digest && nextTF.FenceID != oldTF.FenceID:
 		f.AddViolation("TX-2", "the committed entry at LSN %d of the FENCE TENANT of operation %d gives the fence of the tenant %q, which had the digest of its fence_token, the new fence ID %s", lsn, op.ID, ref, checkcore.EventIDText(nextTF.FenceID))
 	case fr.sets() && hasOld && oldTF.TokenDigest != fr.digest && nextTF.FenceID == oldTF.FenceID:
@@ -371,7 +379,7 @@ func (c *Checker) claimFenceWrite(h *checkcore.HistoryIndex, idem *checkcore.Ide
 		if fenceRefuses(fr, old, false) {
 			continue
 		}
-		if !hasNext && fr.unsets() || hasNext && fr.sets() && nextTF.TokenDigest == fr.digest && nextTF.Caller.TokenName() == fr.tokenName {
+		if !hasNext && fr.unsets() || hasNext && fr.sets() && nextTF.TokenDigest == fr.digest && nextTF.Caller.TokenName() == fr.tokenName && nextTF.Caller.IssuerName() == fr.issuerName && nextTF.Caller.Subject() == fr.subject {
 			c.claimed[j], c.claimedAt[lsn] = true, j
 			if !hasNext && fr.kind == fenceUnsetForce {
 				f.RecordScene(SceneUnfenceForced, 1)

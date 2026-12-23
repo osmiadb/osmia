@@ -135,7 +135,11 @@ func runServerLives(ctx context.Context, seed Seed, dir string, res *Result) err
 // committed entry. Then checkServerRun also checks the state of that
 // checkpoint, and with serial, it runs the serial run. ends is what the
 // lives did.
-func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, ends workload.LifeEnds, logLines []check.LogLine, authSeed opt.Val[uint64], auth authIdentity, layout sqlmodel.TenantLayout) (err error) {
+func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, ends workload.LifeEnds, logLines []check.LogLine, authSeed opt.Val[uint64], auth authIdentity, layout sqlmodel.TenantLayout) error {
+	return checkServerRunWithSecrets(ctx, dir, dataDir, res, clean, serial, ends, logLines, authSeed, auth, layout, check.SecretWatch{})
+}
+
+func checkServerRunWithSecrets(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, ends workload.LifeEnds, logLines []check.LogLine, authSeed opt.Val[uint64], auth authIdentity, layout sqlmodel.TenantLayout, watch check.SecretWatch) (err error) {
 	var ops []history.Op
 	var tc *check.TxChecker
 	var shardCommits []check.NamedBytes
@@ -157,18 +161,18 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 			err = errors.Join(err, fmt.Errorf("encode token-leak surfaces: %w", serr))
 			return
 		}
-		res.Violations = append(res.Violations, check.CheckTokenLeaks(surfaces)...)
-		if dirVs, serr := check.ScanDirForTokenLeaks(dir, "admin-token"); serr != nil {
+		res.Violations = append(res.Violations, check.CheckTokenLeaksWithSecrets(surfaces, watch)...)
+		if dirVs, serr := check.ScanDirForTokenLeaksWithSecrets(dir, watch, "admin-token"); serr != nil {
 			err = errors.Join(err, fmt.Errorf("scan run directory for token leaks: %w", serr))
 			return
 		} else {
 			res.Violations = append(res.Violations, dirVs...)
 		}
 		if tc != nil {
-			res.Violations = append(res.Violations, tc.CheckOutputLeaks(res.Consumes, logLines)...)
+			res.Violations = append(res.Violations, tc.CheckOutputLeaksWithSecrets(res.Consumes, logLines, watch)...)
 			return
 		}
-		res.Violations = append(res.Violations, check.CheckOutputLeaks(ops, res.Consumes, logLines)...)
+		res.Violations = append(res.Violations, check.CheckOutputLeaksWithSecrets(ops, res.Consumes, logLines, watch)...)
 	}()
 	mr, err := readMultiCommits(ctx, filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
 	if v, ok := check.EngineFailure(err); ok {

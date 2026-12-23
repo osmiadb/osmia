@@ -50,6 +50,8 @@ type Request struct {
 	TokenGen opt.Val[TokenGeneration]
 	// RoleNames are the roles held by the caller when the request ran.
 	RoleNames []string
+	// JWTCredential carries non-secret pre-send JWT metadata (never raw JWT strings).
+	JWTCredential
 	// MinCatalogVersion is the value sent in the x-osmia-min-catalog-version
 	// header, or None when the request omits it.
 	MinCatalogVersion opt.Val[string]
@@ -323,17 +325,18 @@ func (r Request) Transaction() (TransactionRequest, bool) {
 }
 
 type requestCommonWire struct {
-	Method            string                   `json:"method"`
-	EntryPoint        string                   `json:"entry_point"`
-	Life              int                      `json:"life"`
-	Tenant            opt.Val[string]          `json:"tenant,omitzero"`
-	FenceToken        opt.Val[string]          `json:"fence_token,omitzero"`
-	TokenName         opt.Val[string]          `json:"token_name,omitzero"`
-	TokenGen          opt.Val[TokenGeneration] `json:"token_gen,omitzero"`
-	RoleNames         []string                 `json:"role_names,omitempty"`
-	MinCatalogVersion opt.Val[string]          `json:"min_catalog_version,omitzero"`
-	Planned           bool                     `json:"planned,omitzero"`
-	FailsWith         opt.Val[string]          `json:"fails_with,omitzero"`
+	Method     string                   `json:"method"`
+	EntryPoint string                   `json:"entry_point"`
+	Life       int                      `json:"life"`
+	Tenant     opt.Val[string]          `json:"tenant,omitzero"`
+	FenceToken opt.Val[string]          `json:"fence_token,omitzero"`
+	TokenName  opt.Val[string]          `json:"token_name,omitzero"`
+	TokenGen   opt.Val[TokenGeneration] `json:"token_gen,omitzero"`
+	RoleNames  []string                 `json:"role_names,omitempty"`
+	JWTCredential
+	MinCatalogVersion opt.Val[string] `json:"min_catalog_version,omitzero"`
+	Planned           bool            `json:"planned,omitzero"`
+	FailsWith         opt.Val[string] `json:"fails_with,omitzero"`
 }
 
 type executeTxRequestWire struct {
@@ -378,6 +381,7 @@ func (r Request) commonWire(method string) requestCommonWire {
 		TokenName:         r.TokenName,
 		TokenGen:          r.TokenGen,
 		RoleNames:         r.RoleNames,
+		JWTCredential:     r.JWTCredential,
 		MinCatalogVersion: r.MinCatalogVersion,
 		Planned:           r.Planned,
 		FailsWith:         r.FailsWith,
@@ -393,6 +397,7 @@ func (w requestCommonWire) toRequest(body RequestBody) Request {
 		TokenName:         w.TokenName,
 		TokenGen:          w.TokenGen,
 		RoleNames:         w.RoleNames,
+		JWTCredential:     w.JWTCredential,
 		MinCatalogVersion: w.MinCatalogVersion,
 		Planned:           w.Planned,
 		FailsWith:         w.FailsWith,

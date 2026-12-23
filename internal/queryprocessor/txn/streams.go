@@ -1119,7 +1119,13 @@ func (t *Tx) finalize() func(commitrequest.Finalized) ([]logentry.Mutation, erro
 			}
 			suffix = opt.Some(r)
 		}
-		return []logentry.Mutation{logentry.TablePut{Key: rec.Key, Value: rec.FillLeaderTime(f.CommitTime, suffix)}}, nil
+		var val []byte
+		if rec.Value == commitrequest.MarkCommitPos {
+			val = rec.FillCommitPos(f.CommitTime, f.CommitPos, suffix)
+		} else {
+			val = rec.FillLeaderTime(f.CommitTime, suffix)
+		}
+		return []logentry.Mutation{logentry.TablePut{Key: rec.Key, Value: val}}, nil
 	}
 }
 

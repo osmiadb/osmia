@@ -10,12 +10,14 @@ var nodeComponents = map[string]Component{
 			"node/internal/checkpointer",
 			"node/internal/colbuild",
 			"node/internal/consumerupkeep",
+			"node/internal/dbid",
 			"node/internal/diskmon",
 			"node/internal/jwks",
 			"node/internal/nodemetrics",
 			"node/internal/refkv",
 			"node/internal/shardcommit",
 			"node/internal/streamupkeep",
+			"node/internal/termclock",
 			"node/internal/tokenuse",
 			"node/internal/uptime",
 			"outbox",
@@ -71,6 +73,20 @@ var nodeComponents = map[string]Component{
 		MayUse: []string{
 			"node/internal/atomicfile",
 			"queryprocessor/authz",
+		},
+	},
+	"node/internal/dbid": {
+		MayUse: []string{
+			"commitrequest",
+			"format/keyspace",
+			"format/logentry",
+			"node/internal/shardcommit",
+		},
+	},
+	"node/internal/termclock": {
+		MayUse: []string{
+			"adjudicator",
+			"node/internal/atomicfile",
 		},
 	},
 	"node/internal/uptime": {

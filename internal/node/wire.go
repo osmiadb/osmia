@@ -18,12 +18,14 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/checkpointer"
 	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/dbid"
 	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
 	"github.com/osmiadb/osmia/internal/node/internal/jwks"
 	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/termclock"
 	"github.com/osmiadb/osmia/internal/node/internal/tokenuse"
 	"github.com/osmiadb/osmia/internal/node/internal/uptime"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -87,7 +89,7 @@ func streamTimelineFor(o Options, up *uptime.Tracker, gate *stream.RewriteGate, 
 
 // startNode starts the node on the opened parts. It registers the tasks of
 // the node that need no leader, and starts the runs of the Journals.
-func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refkv.Store, up *uptime.Tracker, tu *tokenuse.Tracker, onEraseStamp, onReclaim *streamupkeep.EraseNotifier, durable bool, o Options) (*Node, error) {
+func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refkv.Store, up *uptime.Tracker, tu *tokenuse.Tracker, onEraseStamp, onReclaim *streamupkeep.EraseNotifier, durable bool, initialWALShards []ids.ShardID, termClk *termclock.Clock, initMap opt.Val[shardmap.Map], o Options) (*Node, error) {
 	needsStartupCP := false
 	if durable {
 		var err error
@@ -111,24 +113,27 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		}
 	}
 	n := &Node{
-		cluster:      cl,
-		pool:         pool,
-		memory:       memory,
-		colCache:     colCache,
-		catalogs:     catalog.NewVersions(),
-		shards:       shards,
-		byID:         byID,
-		meta:         byID[shardmap.MetaID],
-		global:       byID[shardmap.GlobalID],
-		ref:          ref,
-		uptime:       up,
-		catObservers: catobserver.New(),
-		tokenUsage:   tu,
-		dataShards:   dataShards,
-		durable:      durable,
-		failed:       failed,
-		stopCh:       make(chan struct{}),
-		o:            o,
+		cluster:          cl,
+		pool:             pool,
+		memory:           memory,
+		colCache:         colCache,
+		catalogs:         catalog.NewVersions(),
+		shards:           shards,
+		byID:             byID,
+		meta:             byID[shardmap.MetaID],
+		global:           byID[shardmap.GlobalID],
+		ref:              ref,
+		uptime:           up,
+		catObservers:     catobserver.New(),
+		tokenUsage:       tu,
+		dataShards:       dataShards,
+		durable:          durable,
+		failed:           failed,
+		stopCh:           make(chan struct{}),
+		termClock:        termClk,
+		dbID:             dbid.New(),
+		initialWALShards: initialWALShards,
+		o:                o,
 	}
 	n.jwks = jwks.New(jwks.Config{
 		Executor:      o.Executor,
@@ -139,7 +144,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	// Register before any journal apply, replay, or Lead so every catalog
 	// version > 0 reaches the JWKS manager.
 	n.catObservers.Register(n.jwks)
-	n.router = newNodeRouter(n)
+	n.router = newNodeRouter(n, initMap)
 	allMachines := make([]*statemachine.Machine, len(n.shards))
 	dataMachines := make([]*statemachine.Machine, len(n.dataShards))
 	allKV := make([]*kv.EngineStore, len(n.shards))

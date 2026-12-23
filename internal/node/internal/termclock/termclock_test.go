@@ -1,0 +1,196 @@
+package termclock
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
+	"math"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
+)
+
+type fixedClock struct{ now time.Time }
+
+func (c fixedClock) Now() time.Time { return c.now }
+
+func FuzzDecodeWatermarkFloor(f *testing.F) {
+	valid, err := EncodeWatermarkFloor(time.Date(2026, 12, 23, 12, 0, 0, 123, time.UTC))
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(valid)
+	f.Add([]byte(nil))
+	f.Add([]byte("OSMW"))
+	badMagic := bytes.Clone(valid)
+	badMagic[0] = 'X'
+	f.Add(badMagic)
+	badCRC := bytes.Clone(valid)
+	badCRC[15] ^= 0xff
+	f.Add(badCRC)
+	f.Add(make([]byte, recordBytes))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var got time.Time
+		var err error
+		fuzzcheck.AllocPerByte(t, len(data), 16, func() {
+			got, err = DecodeWatermarkFloor(data)
+		})
+		if err != nil {
+			return
+		}
+		reencoded, err := EncodeWatermarkFloor(got)
+		if err != nil {
+			t.Fatalf("EncodeWatermarkFloor(%v) failed after valid decode: %v", got, err)
+		}
+		if !bytes.Equal(reencoded, data) {
+			t.Fatalf("round-trip mismatch: got %x, want %x", reencoded, data)
+		}
+	})
+}
+
+func TestOpenValidationAndDecodeBounds(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	if _, err := Open(vfs.NewMem(), "data", nil, false); err == nil {
+		t.Fatal("Open with nil clock returned nil error")
+	}
+	if _, err := Open(nil, "data", fixedClock{now: t0}, false); err == nil {
+		t.Fatal("Open with nil filesystem in durable mode returned nil error")
+	}
+
+	if _, err := EncodeWatermarkFloor(time.Time{}); err == nil {
+		t.Fatal("EncodeWatermarkFloor(zero) returned nil error")
+	}
+	if _, err := EncodeWatermarkFloor(time.Unix(0, 0).UTC()); err == nil {
+		t.Fatal("EncodeWatermarkFloor(epoch) returned nil error")
+	}
+	if _, err := EncodeWatermarkFloor(time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC)); err == nil {
+		t.Fatal("EncodeWatermarkFloor(out-of-range) returned nil error")
+	}
+
+	withCRC := func(nanos uint64) []byte {
+		buf := make([]byte, 0, recordBytes)
+		buf = append(buf, magic...)
+		buf = binary.BigEndian.AppendUint64(buf, nanos)
+		return binary.BigEndian.AppendUint32(buf, crc32.Checksum(buf, crcTable))
+	}
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"wrong length", []byte("OSMW")},
+		{"bad magic", func() []byte { b := withCRC(1); b[0] = 'X'; return b }()},
+		{"bad crc", func() []byte { b := withCRC(1); b[15] ^= 1; return b }()},
+		{"zero nanos", withCRC(0)},
+		{"overflow nanos", withCRC(math.MaxInt64 + 1)},
+	} {
+		if _, err := DecodeWatermarkFloor(tc.data); err == nil {
+			t.Errorf("DecodeWatermarkFloor(%s) returned nil error", tc.name)
+		}
+	}
+}
+
+func floorOf(c *Clock) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.watermarkFloor
+}
+
+func TestClockPersistenceFloorAndRaise(t *testing.T) {
+	fsys := vfs.NewMem()
+	if err := fsys.Mkdir("data"); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 23, 18, 0, 0, 500, time.UTC)
+	c1, err := Open(fsys, "data", fixedClock{now: base}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !floorOf(c1).IsZero() {
+		t.Fatalf("initial floor = %v, want zero", floorOf(c1))
+	}
+	// Zero and backward updates are no-ops.
+	if err := c1.AdvanceWatermarkFloor(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	tHi := base.Add(time.Hour)
+	if err := c1.AdvanceWatermarkFloor(tHi); err != nil {
+		t.Fatal(err)
+	}
+	if err := c1.AdvanceWatermarkFloor(tHi.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got := floorOf(c1); !got.Equal(tHi) {
+		t.Fatalf("floor = %v, want %v", got, tHi)
+	}
+	// Clock initialized before RaiseToFloor stays strictly past watermarkFloor.
+	if got := c1.Clock().Now(); !got.After(tHi) {
+		t.Fatalf("Clock().Now() = %v, want > %v", got, tHi)
+	}
+
+	// Reopen with a clock stepped backward and lower maxAppliedEntryTime.
+	c2, err := Open(fsys, "data", fixedClock{now: base.Add(-time.Hour)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lc := c2.RaiseToFloor(base)
+	if got := lc.Now(); !got.After(tHi) {
+		t.Fatalf("RaiseToFloor(base).Now() = %v, want > %v", got, tHi)
+	}
+	// Raising with a higher applied entry time moves the shared clock forward.
+	higher := tHi.Add(2 * time.Hour)
+	if got := c2.RaiseToFloor(higher); got != lc {
+		t.Fatal("RaiseToFloor replaced LeaderClock instance")
+	}
+	if got := lc.Now(); !got.After(higher) {
+		t.Fatalf("RaiseToFloor(higher).Now() = %v, want > %v", got, higher)
+	}
+
+	// Write failure leaves in-memory floor and clock unchanged.
+	hooked := &vfstest.HookFS{
+		Base: fsys,
+		OnCreate: func(vfs.FS, string) (vfs.File, error) {
+			return nil, syscall.ENOSPC
+		},
+	}
+	cErr, err := Open(hooked, "data", fixedClock{now: base}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lcErr := cErr.RaiseToFloor(base)
+	tooHigh := tHi.Add(5 * time.Hour)
+	if err := cErr.AdvanceWatermarkFloor(tooHigh); !errors.Is(err, diskerr.ErrWriteFailed) {
+		t.Fatalf("AdvanceWatermarkFloor on ENOSPC = %v, want ErrWriteFailed", err)
+	}
+	if got := floorOf(cErr); !got.Equal(tHi) {
+		t.Fatalf("floor after failed write = %v, want unchanged %v", got, tHi)
+	}
+	if got := lcErr.Now(); !got.Before(tooHigh) {
+		t.Fatalf("LeaderClock after failed write = %v, want < %v", got, tooHigh)
+	}
+
+	// Corrupt file size fails Open with ErrDataCorrupted.
+	if err := fsys.Remove("data/" + FileName); err != nil {
+		t.Fatal(err)
+	}
+	f, err := fsys.Create("data/" + FileName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("short")); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(fsys, "data", fixedClock{now: base}, false); !errors.Is(err, diskerr.ErrDataCorrupted) {
+		t.Fatalf("Open with truncated file = %v, want ErrDataCorrupted", err)
+	}
+}

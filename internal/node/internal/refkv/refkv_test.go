@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -42,6 +43,7 @@ func (f fakeGlobal) Scan(lower, upper []byte, fn func(key, value []byte) error) 
 
 func (f fakeGlobal) LSN() logentry.LSN            { return f.lsn }
 func (f fakeGlobal) CatalogVersion() logentry.LSN { return f.catalog }
+func (f fakeGlobal) LeaderTime() time.Time        { return time.Time{} }
 
 func TestRootEncodeDecodeRoundTrip(t *testing.T) {
 	want := Root{LastRef: 11, Published: 19, Catalog: 7, Bytes: 4096}
@@ -180,7 +182,7 @@ func TestSourceCommitSharedReleasesTicketAndOrdersConflicts(t *testing.T) {
 			close(ch)
 			return ch
 		}, tl2, commitrequest.Request{
-			SharedSnapshot: 1,
+			SharedSnapshot: opt.Some(logentry.LSN(1)),
 			SharedReads:    []commitrequest.Range{commitrequest.Point([]byte("k"))},
 		}, func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
 			return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.BeforeFloor, LSN: 9, Read: 3}, nil
@@ -199,7 +201,7 @@ func TestSourceCommitSharedReleasesTicketAndOrdersConflicts(t *testing.T) {
 			close(ch)
 			return ch
 		}, tl3, commitrequest.Request{
-			SharedSnapshot: 1,
+			SharedSnapshot: opt.Some(logentry.LSN(1)),
 			SharedReads:    []commitrequest.Range{commitrequest.Point([]byte("k"))},
 		}, func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
 			return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.Conflict, LSN: 10, Read: 2}, nil

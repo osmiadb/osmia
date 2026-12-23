@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -57,6 +58,13 @@ func (c *Cluster) Shard(id ids.ShardID) (*Log, error) {
 	l := newLog(&c.order)
 	c.shards[id] = l
 	return l, nil
+}
+
+// ShardIDs returns all shard IDs opened in the Cluster, sorted lexically.
+func (c *Cluster) ShardIDs() []ids.ShardID {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Sorted(maps.Keys(c.shards))
 }
 
 // PendingBytes returns the size of the data of the entries that the Logs of

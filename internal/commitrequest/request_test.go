@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -152,5 +153,73 @@ func TestSimulateCounterTakes(t *testing.T) {
 	})
 	if full, ok := out.(commitrequest.CounterTakesFull); !ok || full.Index != 1 {
 		t.Fatalf("full outcome = %#v, want CounterTakesFull{Index: 1}", out)
+	}
+}
+
+func TestCommitPosAndMarkCommitPos(t *testing.T) {
+	for _, ref := range []opt.Val[logentry.LSN]{
+		opt.None[logentry.LSN](),
+		opt.Some(logentry.LSN(0)),
+		opt.Some(logentry.LSN(42)),
+	} {
+		pos := commitrequest.CommitPos{
+			LSN:            17,
+			RefLSN:         ref,
+			CatalogVersion: 9,
+			ShardMapEpoch:  3,
+		}
+		enc := commitrequest.EncodeCommitPos(pos)
+		if len(enc) != commitrequest.CommitPosBytes {
+			t.Fatalf("len(EncodeCommitPos) = %d, want %d", len(enc), commitrequest.CommitPosBytes)
+		}
+		got, err := commitrequest.DecodeCommitPos([commitrequest.CommitPosBytes]byte(enc))
+		if err != nil || got != pos {
+			t.Fatalf("DecodeCommitPos(%+v) = (%+v, %v)", pos, got, err)
+		}
+	}
+
+	var badFlag [commitrequest.CommitPosBytes]byte
+	badFlag[8] = 2
+	if _, err := commitrequest.DecodeCommitPos(badFlag); err == nil {
+		t.Fatal("invalid has_ref flag unexpectedly decoded")
+	}
+	var nonzeroAbsent [commitrequest.CommitPosBytes]byte
+	nonzeroAbsent[16] = 1
+	if _, err := commitrequest.DecodeCommitPos(nonzeroAbsent); err == nil {
+		t.Fatal("absent RefLSN with non-zero payload unexpectedly decoded")
+	}
+
+	m := commitrequest.Mark{
+		Key:    []byte("k"),
+		Prefix: []byte{0xbb},
+		Value:  commitrequest.MarkCommitPos,
+		Plus:   []uint64{1000},
+		Suffix: []byte("sfx"),
+	}
+	at := time.Unix(1_800_000_000, 123_456_789).UTC()
+	pos := commitrequest.CommitPos{LSN: 5, RefLSN: opt.Some(logentry.LSN(2)), CatalogVersion: 4, ShardMapEpoch: 1}
+	val := m.FillCommitPos(at, pos, opt.None[[]byte]())
+	if len(val) != m.EncodedLen() {
+		t.Fatalf("len(FillCommitPos) = %d, want EncodedLen %d", len(val), m.EncodedLen())
+	}
+	if val[0] != 0xbb || !bytes.Equal(val[len(val)-3:], []byte("sfx")) {
+		t.Fatalf("FillCommitPos = %x missing prefix/suffix", val)
+	}
+	off := 1
+	if got := commitrequest.DecodeLeaderTime([commitrequest.LeaderTimeBytes]byte(val[off:])); !got.Equal(at) {
+		t.Fatalf("commit time = %v, want %v", got, at)
+	}
+	off += commitrequest.LeaderTimeBytes
+	if got := commitrequest.DecodeLeaderTime([commitrequest.LeaderTimeBytes]byte(val[off:])); !got.Equal(at.Add(1000)) {
+		t.Fatalf("expiry time = %v, want %v", got, at.Add(1000))
+	}
+	off += commitrequest.LeaderTimeBytes
+	gotPos, err := commitrequest.DecodeCommitPos([commitrequest.CommitPosBytes]byte(val[off:]))
+	if err != nil || gotPos != pos {
+		t.Fatalf("decoded CommitPos = (%+v, %v), want %+v", gotPos, err, pos)
+	}
+	replaced := m.FillCommitPos(at, pos, opt.Some([]byte("override")))
+	if !bytes.HasSuffix(replaced, []byte("override")) || len(replaced) != len(val)-3+len("override") {
+		t.Fatalf("FillCommitPos with override suffix = %q", replaced)
 	}
 }

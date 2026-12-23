@@ -84,7 +84,7 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 		FenceTransition:    t.fence.transition,
 	}
 	if len(sharedReads) > 0 && t.snaps.HasShared() {
-		req.SharedSnapshot = t.snaps.SharedLSN()
+		req.SharedSnapshot = opt.Some(t.snaps.SharedLSN())
 	}
 	if failure != nil {
 		return req, failure, nil

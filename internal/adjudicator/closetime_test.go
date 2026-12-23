@@ -1,0 +1,306 @@
+package adjudicator
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
+)
+
+type adjustableClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *adjustableClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *adjustableClock) set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = t
+}
+
+func TestLeaderClockReserveClosedTimeStrictlyAdvances(t *testing.T) {
+	base := &adjustableClock{now: t0}
+	lc := NewLeaderClock(base, time.Time{})
+	closed := lc.ReserveClosedTime()
+	if !closed.Equal(t0) {
+		t.Fatalf("ReserveClosedTime() = %v, want %v", closed, t0)
+	}
+	base.set(t0.Add(-time.Hour))
+	if got := lc.Now(); !got.After(closed) {
+		t.Fatalf("Now() after ReserveClosedTime and backward clock = %v, want > %v", got, closed)
+	}
+	if got := lc.NowAtLeast(closed); !got.After(closed) {
+		t.Fatalf("NowAtLeast(closed) = %v, want > %v", got, closed)
+	}
+	closed2 := lc.ReserveClosedTime()
+	if !closed2.After(closed) {
+		t.Fatalf("second ReserveClosedTime() = %v, want > %v", closed2, closed)
+	}
+	if got := lc.Now(); !got.After(closed2) {
+		t.Fatalf("Now() after second ReserveClosedTime = %v, want > %v", got, closed2)
+	}
+}
+
+type closeTimeJournal struct {
+	mu        sync.Mutex
+	last      logentry.LSN
+	entries   []logentry.Entry
+	committed logentry.LSN
+	unblock   chan struct{}
+	holdWait  bool
+}
+
+func newCloseTimeJournal() *closeTimeJournal {
+	return &closeTimeJournal{unblock: make(chan struct{})}
+}
+
+func (j *closeTimeJournal) Append(_ context.Context, data []byte) (logentry.Ticket, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.last++
+	e, err := logentry.DecodeEntry(j.last, data)
+	if err != nil {
+		return logentry.Ticket{}, err
+	}
+	j.entries = append(j.entries, e)
+	if !j.holdWait {
+		j.committed = j.last
+	}
+	return logentry.NewTicket(1, j.last), nil
+}
+
+func (j *closeTimeJournal) WaitCommitted(ctx context.Context, ticket logentry.Ticket) error {
+	j.mu.Lock()
+	if ticket.LSN() <= j.committed {
+		j.mu.Unlock()
+		return nil
+	}
+	ch := j.unblock
+	j.mu.Unlock()
+	<-ch
+	return ctx.Err()
+}
+
+func (j *closeTimeJournal) releaseAll() {
+	j.mu.Lock()
+	j.holdWait = false
+	j.committed = j.last
+	close(j.unblock)
+	j.mu.Unlock()
+}
+
+func (j *closeTimeJournal) entryAt(lsn logentry.LSN) logentry.Entry {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.entries[lsn-1]
+}
+
+func (j *closeTimeJournal) isCommitted(lsn logentry.LSN) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return lsn <= j.committed
+}
+
+func TestCloseTimeWaitsForInFlightDecideAndWALCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		j := newCloseTimeJournal()
+		j.holdWait = true
+		clk := &adjustableClock{now: t0}
+		a := Start(Config{Journal: j, Clock: clk})
+		enteredFill := make(chan struct{})
+		releaseFill := make(chan struct{})
+		a.beforeFill = func() {
+			close(enteredFill)
+			<-releaseFill
+		}
+
+		commit1Done := make(chan commitrequest.Answer, 1)
+		commit1Err := make(chan error, 1)
+		go func() {
+			ans, err := a.Commit(t.Context(), write(0, "a"))
+			commit1Err <- err
+			commit1Done <- ans
+		}()
+		<-enteredFill
+
+		// Commit 1 already sampled T_0 = t0 inside decide and holds a.serial.
+		// Start CloseTime now: it reserves closed >= T_0 and must block until
+		// Commit 1 appends AND its entry is durably committed in WAL.
+		closeDone := make(chan time.Time, 1)
+		closeErr := make(chan error, 1)
+		go func() {
+			closed, err := a.CloseTime(t.Context())
+			closeErr <- err
+			closeDone <- closed
+		}()
+		synctest.Wait()
+		if len(closeDone) != 0 {
+			t.Fatal("CloseTime returned while in-flight decide still held serial")
+		}
+
+		close(releaseFill)
+		synctest.Wait()
+		if j.isCommitted(1) {
+			t.Fatal("test setup error: entry 1 committed before releaseAll")
+		}
+		if len(closeDone) != 0 {
+			t.Fatal("CloseTime returned before in-flight entry 1 committed in WAL")
+		}
+		e1 := j.entryAt(1)
+
+		j.releaseAll()
+		if err := <-closeErr; err != nil {
+			t.Fatalf("CloseTime: %v", err)
+		}
+		closed := <-closeDone
+		if err := <-commit1Err; err != nil {
+			t.Fatalf("commit 1: %v", err)
+		}
+		ans1 := <-commit1Done
+		a.Release(ans1.Ticket)
+		if !j.isCommitted(1) {
+			t.Fatal("entry 1 is not committed after CloseTime returned")
+		}
+		if e1.LeaderTime.After(closed) {
+			t.Fatalf("in-flight entry 1 time %v > closed %v", e1.LeaderTime, closed)
+		}
+
+		// Subsequent commit must receive Entry.LeaderTime strictly after closed.
+		a.beforeFill = nil
+		ans2 := commit(t, a, write(1, "b"))
+		e2 := j.entryAt(ans2.LSN)
+		if !e2.LeaderTime.After(closed) {
+			t.Fatalf("subsequent entry time %v <= closed %v", e2.LeaderTime, closed)
+		}
+	})
+}
+
+func TestCloseTimeOnEndedTermReturnsLeaderUnavailable(t *testing.T) {
+	t.Run("zero_appends", func(t *testing.T) {
+		j := newCloseTimeJournal()
+		a := Start(Config{Journal: j, Clock: &adjustableClock{now: t0}})
+		a.StopWaiting()
+		_, err := a.CloseTime(t.Context())
+		wantReason(t, "CloseTime after StopWaiting with zero appends", err, reasons.LeaderUnavailable)
+	})
+
+	t.Run("one_append", func(t *testing.T) {
+		j := newCloseTimeJournal()
+		a := Start(Config{Journal: j, Clock: &adjustableClock{now: t0}})
+		ans := commit(t, a, write(0, "a"))
+		a.Release(ans.Ticket)
+		a.StopWaiting()
+		_, err := a.CloseTime(t.Context())
+		wantReason(t, "CloseTime after StopWaiting with one append", err, reasons.LeaderUnavailable)
+	})
+}
+
+func TestMarkCommitPosAndFinalizedAfterPromoteDueAndDataShardStamping(t *testing.T) {
+	e := newStreamEnv(0)
+	e.a = Start(Config{
+		Journal:         e.j,
+		Clock:           e.clk,
+		ReadChunk:       e.cs.read,
+		ReadState:       e.cs.readState,
+		CatalogVersion:  11,
+		ExternalCatalog: true,
+		ShardMapEpoch:   func() ids.ShardMapEpoch { return 7 },
+	})
+	lim := commitrequest.StreamLimits{}
+	const sid logentry.StreamID = 42
+	// Schedule an event visible at t0 + 10s.
+	schedEmit := at(e.emit(sid, "", 16, lim), t0.Add(10*time.Second).UnixMicro(), 1)
+	ansSched := commit(t, e.a, Request{BaseCatalogVersion: 11, StreamOps: []commitrequest.StreamOp{schedEmit}})
+	if ansSched.Kind != Committed || ansSched.LSN != 1 {
+		t.Fatalf("schedule emit = %+v, want Committed LSN 1", ansSched)
+	}
+	e1 := e.j.entry(t, 1)
+	if e1.CatalogVersion != 11 || e1.ShardMapEpoch != 7 || e1.RefLSN.IsSome() {
+		t.Fatalf("entry 1 metadata = (cat=%d epoch=%d ref=%+v), want (11, 7, None)", e1.CatalogVersion, e1.ShardMapEpoch, e1.RefLSN)
+	}
+
+	// Advance clock past visible_at so promoteDue appends entry 2 before entry 3.
+	e.clk.now = t0.Add(20 * time.Second)
+	mark := commitrequest.Mark{
+		Key:    []byte("idem-pos"),
+		Prefix: []byte{0x61, 0xaa},
+		Value:  commitrequest.MarkCommitPos,
+		Plus:   []uint64{uint64(time.Minute)},
+		Suffix: []byte("resp"),
+	}
+	var finPos commitrequest.CommitPos
+	req := Request{
+		Snapshot:           1,
+		BaseCatalogVersion: 11,
+		SharedSnapshot:     opt.Some(logentry.LSN(5)),
+		Marks:              []commitrequest.Mark{mark},
+		StreamOps:          []commitrequest.StreamOp{e.emit(sid, "", 16, lim)},
+		Finalize: func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
+			finPos = f.CommitPos
+			return nil, nil
+		},
+	}
+	ans := commit(t, e.a, req)
+	if ans.Kind != Committed || ans.LSN != 3 {
+		t.Fatalf("commit after promoteDue = %+v, want Committed LSN 3 (promote at 2)", ans)
+	}
+	// Promote entry at LSN 2 also carries Data Shard CatalogVersion and ShardMapEpoch.
+	e2 := e.j.entry(t, 2)
+	if e2.CatalogVersion != 11 || e2.ShardMapEpoch != 7 || e2.RefLSN.IsSome() {
+		t.Fatalf("promoteDue entry 2 metadata = (cat=%d epoch=%d ref=%+v), want (11, 7, None)", e2.CatalogVersion, e2.ShardMapEpoch, e2.RefLSN)
+	}
+	e3 := e.j.entry(t, 3)
+	ref3, hasRef3 := e3.RefLSN.Get()
+	if e3.CatalogVersion != 11 || e3.ShardMapEpoch != 7 || !hasRef3 || ref3 != 5 {
+		t.Fatalf("entry 3 metadata = (cat=%d epoch=%d ref=%+v), want (11, 7, Some(5))", e3.CatalogVersion, e3.ShardMapEpoch, e3.RefLSN)
+	}
+	wantPos := commitrequest.CommitPos{
+		LSN:            3,
+		RefLSN:         opt.Some(logentry.LSN(5)),
+		CatalogVersion: 11,
+		ShardMapEpoch:  7,
+	}
+	if finPos != wantPos {
+		t.Fatalf("Finalized.CommitPos = %+v, want %+v", finPos, wantPos)
+	}
+	var gotMarkVal []byte
+	for _, m := range e3.Mutations {
+		if put, ok := m.(logentry.TablePut); ok && string(put.Key) == "idem-pos" {
+			gotMarkVal = put.Value
+		}
+	}
+	if len(gotMarkVal) != mark.EncodedLen() {
+		t.Fatalf("filled MarkCommitPos len = %d, want %d", len(gotMarkVal), mark.EncodedLen())
+	}
+	posOff := len(mark.Prefix) + 2*commitrequest.LeaderTimeBytes
+	gotPos, err := commitrequest.DecodeCommitPos([commitrequest.CommitPosBytes]byte(gotMarkVal[posOff:]))
+	if err != nil || gotPos != wantPos {
+		t.Fatalf("decoded MarkCommitPos = (%+v, %v), want %+v", gotPos, err, wantPos)
+	}
+
+	// Verify Some(0) RefLSN is preserved distinctly from None.
+	ansZero := commit(t, e.a, Request{
+		Snapshot:           3,
+		BaseCatalogVersion: 11,
+		SharedSnapshot:     opt.Some(logentry.LSN(0)),
+		Mutations:          puts("zero-ref"),
+	})
+	e4 := e.j.entry(t, ansZero.LSN)
+	ref4, hasRef4 := e4.RefLSN.Get()
+	if !hasRef4 || ref4 != 0 {
+		t.Fatalf("entry 4 RefLSN = %+v, want Some(0)", e4.RefLSN)
+	}
+}

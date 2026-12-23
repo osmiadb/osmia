@@ -24,6 +24,7 @@ package commitrequest
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"maps"
 	"time"
 
@@ -47,8 +48,8 @@ type Request struct {
 	Reads []Range
 	// SharedSnapshot is the Global Shard LSN of the state of the SHARED
 	// tables that a transaction of a tenant read, when SharedReads is
-	// non-empty.
-	SharedSnapshot logentry.LSN
+	// non-empty, or missing when no SHARED snapshot was referenced.
+	SharedSnapshot opt.Val[logentry.LSN]
 	// SharedReads are the ranges of SHARED tables that a transaction of a
 	// tenant read. The request aborts with SharedConflict when a Global
 	// Shard entry after SharedSnapshot wrote into one of them.
@@ -648,11 +649,13 @@ type Delivery struct {
 	Receipt       string
 }
 
-// Finalized is what Finalize gets: the commit time of the entry, and what
-// the Adjudicator gave each StreamEmit, ConsumerInsertDLQ, and OutboxEmit
-// of the request, in the order of the StreamOps.
+// Finalized is what Finalize gets: the commit time and causal commit position
+// of the entry, and what the Adjudicator gave each StreamEmit,
+// ConsumerInsertDLQ, and OutboxEmit of the request, in the order of the
+// StreamOps.
 type Finalized struct {
 	CommitTime time.Time
+	CommitPos  CommitPos
 	Emits      []AssignedEmit
 }
 
@@ -796,20 +799,83 @@ const (
 	// entry before the entry of the mark deleted the key after the number
 	// was given, the mark writes nothing.
 	Counter
+	// MarkCommitPos writes the leader time of the entry, the leader time plus
+	// each number of Plus, and the fixed-size CommitPos of the entry, between
+	// Prefix and Suffix.
+	MarkCommitPos
 )
 
 // LeaderTimeBytes is the size of a number of a mark of LeaderTime.
 const LeaderTimeBytes = 8
 
-// EncodedLen returns the most bytes that the value of m can have: the size
-// of the value for a mark of LeaderTime, whose numbers have a fixed size,
-// and the size with the longest unsigned varint of each number otherwise.
-func (m Mark) EncodedLen() int {
-	n := binary.MaxVarintLen64
-	if m.Value == LeaderTime {
-		n = LeaderTimeBytes
+// CommitPosBytes is the fixed encoded byte size of a CommitPos:
+// LSN (8) + has_ref (1) + RefLSN (8) + CatalogVersion (8) + ShardMapEpoch (8).
+const CommitPosBytes = 8 + 1 + 8 + 8 + 8
+
+// CommitPos identifies the causal position of a committed entry on its shard.
+type CommitPos struct {
+	LSN            logentry.LSN
+	RefLSN         opt.Val[logentry.LSN]
+	CatalogVersion ids.CatalogVersion
+	ShardMapEpoch  ids.ShardMapEpoch
+}
+
+// AppendCommitPos appends p in big-endian fixed format (CommitPosBytes bytes)
+// to dst.
+func AppendCommitPos(dst []byte, p CommitPos) []byte {
+	dst = binary.BigEndian.AppendUint64(dst, uint64(p.LSN))
+	if ref, ok := p.RefLSN.Get(); ok {
+		dst = append(dst, 1)
+		dst = binary.BigEndian.AppendUint64(dst, uint64(ref))
+	} else {
+		dst = append(dst, 0)
+		dst = binary.BigEndian.AppendUint64(dst, 0)
 	}
-	return len(m.Prefix) + (1+len(m.Plus))*n + len(m.Suffix)
+	dst = binary.BigEndian.AppendUint64(dst, uint64(p.CatalogVersion))
+	return binary.BigEndian.AppendUint64(dst, uint64(p.ShardMapEpoch))
+}
+
+// EncodeCommitPos encodes p in big-endian fixed format (CommitPosBytes bytes).
+func EncodeCommitPos(p CommitPos) []byte {
+	return AppendCommitPos(make([]byte, 0, CommitPosBytes), p)
+}
+
+// DecodeCommitPos decodes a fixed-size CommitPos from b.
+func DecodeCommitPos(b [CommitPosBytes]byte) (CommitPos, error) {
+	p := CommitPos{
+		LSN:            logentry.LSN(binary.BigEndian.Uint64(b[0:8])),
+		CatalogVersion: ids.CatalogVersion(binary.BigEndian.Uint64(b[17:25])),
+		ShardMapEpoch:  ids.ShardMapEpoch(binary.BigEndian.Uint64(b[25:33])),
+	}
+	refRaw := logentry.LSN(binary.BigEndian.Uint64(b[9:17]))
+	switch b[8] {
+	case 0:
+		if refRaw != 0 {
+			return CommitPos{}, fmt.Errorf("decode commit position: absent ref LSN has non-zero payload %d", refRaw)
+		}
+	case 1:
+		p.RefLSN = opt.Some(refRaw)
+	default:
+		return CommitPos{}, fmt.Errorf("decode commit position: invalid has_ref flag %d", b[8])
+	}
+	return p, nil
+}
+
+// EncodedLen returns the most bytes that the value of m can have: the size
+// of the value for a mark of LeaderTime or MarkCommitPos, whose numbers have a
+// fixed size, and the size with the longest unsigned varint of each number
+// otherwise.
+func (m Mark) EncodedLen() int {
+	switch m.Value {
+	case LeaderTime:
+		return len(m.Prefix) + (1+len(m.Plus))*LeaderTimeBytes + len(m.Suffix)
+	case MarkCommitPos:
+		return len(m.Prefix) + (1+len(m.Plus))*LeaderTimeBytes + CommitPosBytes + len(m.Suffix)
+	case HighestObjectID, Counter:
+		return len(m.Prefix) + (1+len(m.Plus))*binary.MaxVarintLen64 + len(m.Suffix)
+	default:
+		return len(m.Prefix) + (1+len(m.Plus))*binary.MaxVarintLen64 + len(m.Suffix)
+	}
 }
 
 // FillLeaderTime returns the value that m, a mark of LeaderTime, writes for
@@ -828,6 +894,25 @@ func (m Mark) FillLeaderTime(at time.Time, suffix opt.Val[[]byte]) []byte {
 	for _, plus := range m.Plus {
 		value = binary.BigEndian.AppendUint64(value, v+plus)
 	}
+	return append(value, tail...)
+}
+
+// FillCommitPos returns the value that m, a mark of MarkCommitPos, writes for
+// an entry with leader time at and causal position pos: Prefix, then the time,
+// then the time plus each number of Plus, then the fixed-size CommitPos, and
+// then suffix when it has a value, or Suffix otherwise.
+func (m Mark) FillCommitPos(at time.Time, pos CommitPos, suffix opt.Val[[]byte]) []byte {
+	tail, ok := suffix.Get()
+	if !ok {
+		tail = m.Suffix
+	}
+	v := uint64(at.UnixNano())
+	value := make([]byte, 0, len(m.Prefix)+(1+len(m.Plus))*LeaderTimeBytes+CommitPosBytes+len(tail))
+	value = binary.BigEndian.AppendUint64(append(value, m.Prefix...), v)
+	for _, plus := range m.Plus {
+		value = binary.BigEndian.AppendUint64(value, v+plus)
+	}
+	value = AppendCommitPos(value, pos)
 	return append(value, tail...)
 }
 

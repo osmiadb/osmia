@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -604,7 +605,7 @@ func testRunAloneCatchesUp(t *testing.T, local bool) {
 	req := write("node test alone")
 	req.Snapshot = alone.LSN()
 	req.Reads = []commitrequest.Range{commitrequest.Point([]byte(read))}
-	req.SharedSnapshot = sharedSnapshot
+	req.SharedSnapshot = opt.Some(sharedSnapshot)
 	req.SharedReads = []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff}}}
 	during := write("node test during")
 	if local {
@@ -709,7 +710,7 @@ func TestACommitWithSharedReadsStaysInTheTermOfItsTicket(t *testing.T) {
 				Writes:             []commitrequest.Range{commitrequest.Point(key)},
 				Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("x")}},
 				BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
-				SharedSnapshot:     sharedSnapshot,
+				SharedSnapshot:     opt.Some(sharedSnapshot),
 				SharedReads:        []commitrequest.Range{commitrequest.Point([]byte("node test shared key"))},
 				DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 			})

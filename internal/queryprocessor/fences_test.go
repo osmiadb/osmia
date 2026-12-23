@@ -11,6 +11,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
@@ -466,10 +467,8 @@ func TestTheRecordOfAKeyHoldsTheDigestOfTheFenceToken(t *testing.T) {
 	token := testFenceToken(t, 1)
 	for _, fence := range []fencetoken.Digest{{}, token} {
 		m := idempotency.RecordMark([]byte("k"), idempotency.RecordOfTransaction, fence, [sha256.Size]byte{7}, time.Hour, nil, []byte("response"))
-		value := append([]byte{}, m.Prefix...)
-		value = append(value, 0, 0, 0, 0, 0, 0, 0, 1)
-		value = append(value, 0, 0, 0, 0, 0, 0, 0, 2)
-		value = append(value, m.Suffix...)
+		pos := commitrequest.CommitPos{LSN: 5, RefLSN: opt.Some(logentry.LSN(3)), CatalogVersion: 2, ShardMapEpoch: 1}
+		value := m.FillCommitPos(time.Unix(0, 1).UTC(), pos, opt.None[[]byte]())
 		if got, want := idempotency.RecordSize([]byte("k"), []byte("response"), fence, nil), int64(1+len(value)); got != want {
 			t.Errorf("recordSize = %d, want %d", got, want)
 		}
@@ -477,7 +476,8 @@ func TestTheRecordOfAKeyHoldsTheDigestOfTheFenceToken(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if r.Kind != idempotency.RecordOfTransaction || r.Hash != [sha256.Size]byte{7} || r.Committed.UnixNano() != 1 || r.Expires.UnixNano() != 2 || string(r.Response) != "response" {
+		gotPos, hasPos := r.CommitPos.Get()
+		if r.Kind != idempotency.RecordOfTransaction || r.Hash != [sha256.Size]byte{7} || r.Committed.UnixNano() != 1 || r.Expires.UnixNano() != int64(time.Hour)+1 || !hasPos || gotPos != pos || string(r.Response) != "response" {
 			t.Fatalf("the record with the fence %v decodes to %+v", fence.Has(), r)
 		}
 		if r.FencedBy(token) != fence.Has() || r.FencedBy(fencetoken.Digest{}) {

@@ -1080,11 +1080,17 @@ func TestARaiseHoldsACounterThatTheAdjudicatorLetGoAfterTheFill(t *testing.T) {
 			Marks:         []Mark{mark},
 			CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 40}},
 			Finalize: func(commitrequest.Finalized) ([]logentry.Mutation, error) {
-				// Load other (evicting clean key) and flush it so other is clean in cs.held.
-				if _, err := a.TakeNumber(t.Context(), otherMark, 100, 0, fresh, func(logentry.LSN) (uint64, logentry.LSN, error) { return 5, first.LSN, nil }); err != nil {
+				// Load other (evicting clean key) and mark it clean without appending
+				// an extra entry inside Finalize (which must not shift CommitPos.LSN).
+				takenOther, err := a.TakeNumber(t.Context(), otherMark, 100, 0, fresh, func(logentry.LSN) (uint64, logentry.LSN, error) { return 5, first.LSN, nil })
+				if err != nil {
 					return nil, err
 				}
-				return nil, a.flush(t.Context(), []Mark{otherMark})
+				a.counters.mu.Lock()
+				c := a.counters.held[string(other)]
+				a.counters.mu.Unlock()
+				a.counters.appended(logentry.NewTicket(1, first.LSN), []filled{{c: c, value: takenOther}}, nil)
+				return nil, nil
 			},
 		})
 		a.counters.mu.Lock()

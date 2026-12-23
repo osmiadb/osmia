@@ -678,6 +678,13 @@ func (s *State) SnapshotFrames() (FrameSnapshot, error) {
 	return FrameSnapshot{Segments: segs, ShardIDs: shardIDs, Targets: targets}, nil
 }
 
+// ShardIDs returns all shard IDs registered in the CommitLog, sorted lexically.
+func (s *State) ShardIDs() []ids.ShardID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Sorted(maps.Keys(s.shardsByID))
+}
+
 // ShardScanTarget returns the shard handle and committed target for id, or
 // found=false when id is unknown or has no committed entries.
 func (s *State) ShardScanTarget(id ids.ShardID) (sh *Shard, target logentry.LSN, found bool, err error) {

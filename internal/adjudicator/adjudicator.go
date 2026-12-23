@@ -534,10 +534,17 @@ type Adjudicator struct {
 	diskFull       func() bool
 	strictDiskFull bool
 	// appended is the LSN of the last entry that the Adjudicator appended,
-	// or the floor before the first one. Only the holder of the token of
-	// serial uses it. appendedAtomic mirrors appended for concurrent readers.
+	// or the floor before the first one. lastTicket holds the Ticket of the
+	// last entry appended in this term, or zero before the first append. Only
+	// the holder of the token of serial uses them. appendedAtomic mirrors
+	// appended for concurrent readers.
 	appended       logentry.LSN
+	lastTicket     logentry.Ticket
 	appendedAtomic atomic.Uint64
+	// shardMapEpoch returns the current ShardMap epoch for entry stamping,
+	// and externalCatalog mirrors Config.ExternalCatalog.
+	shardMapEpoch   func() ids.ShardMapEpoch
+	externalCatalog bool
 	// floor is the LSN of the last entry before the term. Every entry after
 	// it is an entry that the Adjudicator appended.
 	floor logentry.LSN
@@ -624,26 +631,28 @@ func Start(c Config) *Adjudicator {
 		streamMax = c.MaxStreamCacheBytes
 	}
 	a := &Adjudicator{
-		journal:    c.Journal,
-		closed:     c.Closed,
-		notLeader:  c.NotLeader,
-		entryLost:  c.EntryLost,
-		clock:      lc,
-		metrics:    c.Metrics,
-		serial:     make(chan struct{}, 1),
-		turn:       make(chan struct{}, 1),
-		appended:   c.Floor,
-		floor:      c.Floor,
-		refTickets: refTickets{queues: map[keyspace.Tenant]*tenantRefQueue{}, applied: c.WaitApplied},
-		catalog:    c.CatalogVersion,
-		history:    history{floor: c.Floor, max: histMax},
-		ids:        objectIDs{highest: c.ObjectIDs},
-		counters:   counters{held: map[string]*counter{}, max: heldMax, flush: flushMax, floor: c.Floor, deleteBudget: delBudget, deletesFrom: c.Floor},
-		bitmaps:    newBitmapCache(c.Floor, bmMax),
-		streams:    newStreamCache(c.Floor, streamMax, lc.NewV7, c.IsDiskFull),
-		readChunk:  c.ReadChunk,
-		readState:  c.ReadState,
-		waits:      newWaits(),
+		journal:         c.Journal,
+		closed:          c.Closed,
+		notLeader:       c.NotLeader,
+		entryLost:       c.EntryLost,
+		clock:           lc,
+		metrics:         c.Metrics,
+		serial:          make(chan struct{}, 1),
+		turn:            make(chan struct{}, 1),
+		appended:        c.Floor,
+		shardMapEpoch:   c.ShardMapEpoch,
+		externalCatalog: c.ExternalCatalog,
+		floor:           c.Floor,
+		refTickets:      refTickets{queues: map[keyspace.Tenant]*tenantRefQueue{}, applied: c.WaitApplied},
+		catalog:         c.CatalogVersion,
+		history:         history{floor: c.Floor, max: histMax},
+		ids:             objectIDs{highest: c.ObjectIDs},
+		counters:        counters{held: map[string]*counter{}, max: heldMax, flush: flushMax, floor: c.Floor, deleteBudget: delBudget, deletesFrom: c.Floor},
+		bitmaps:         newBitmapCache(c.Floor, bmMax),
+		streams:         newStreamCache(c.Floor, streamMax, lc.NewV7, c.IsDiskFull),
+		readChunk:       c.ReadChunk,
+		readState:       c.ReadState,
+		waits:           newWaits(),
 
 		fences:         newFences(c.Fences),
 		fenceChanged:   c.FenceChanged,
@@ -693,15 +702,6 @@ func (a *Adjudicator) share(b *memlimit.Budget) {
 	a.bitmaps.pool, a.bitmaps.mem = pool, bm
 	a.streams.cache.Share(pool, st)
 	a.streams.cons.pool, a.streams.cons.mem = pool, cons
-}
-
-// checkMark returns an error when the Adjudicator cannot fill the mark m.
-func checkMark(m commitrequest.Mark) error {
-	switch m.Value {
-	case commitrequest.HighestObjectID, commitrequest.LeaderTime, commitrequest.Counter:
-		return nil
-	}
-	return fmt.Errorf("a mark has the value %d, which has no meaning", m.Value)
 }
 
 // noMetrics records nothing.
@@ -972,16 +972,6 @@ func (r *Alone) End() {
 	}
 }
 
-// checkMarks fails when any mark of marks cannot be filled.
-func checkMarks(marks []commitrequest.Mark) error {
-	for _, m := range marks {
-		if err := checkMark(m); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // preloaded holds what a request needs that the caches did not hold, read
 // before the caller takes the token of serial. Its streams lives across the
 // tries of the request, and gathers what each try asked for.
@@ -1145,7 +1135,8 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if a.beforeFill != nil {
 		a.beforeFill()
 	}
-	mutations, filled := a.fill(req.Mutations, req.Marks, now, deleted, raises)
+	entryCatalog, pos := a.entryMeta(changesCatalog, hasTarget, logentry.LSN(target), req.SharedSnapshot)
+	mutations, filled, usedCommitPos := a.fill(req.Mutations, req.Marks, now, pos, deleted, raises)
 	if fenceWrites {
 		mutations = append(slices.Clip(mutations), fenceMutation)
 	}
@@ -1168,18 +1159,22 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		mutations = append(out, streams...)
 	}
 	if req.Finalize != nil {
-		more, err := req.Finalize(commitrequest.Finalized{CommitTime: now, Emits: run.emits()})
+		usedCommitPos = true
+		more, err := req.Finalize(commitrequest.Finalized{CommitTime: now, CommitPos: pos, Emits: run.emits()})
 		if err != nil {
 			return commitrequest.Answer{}, false, err
 		}
 		mutations = append(mutations, more...)
 	}
-	// The entry holds the catalog version 0 when the request sets none.
-	ticket, err := a.append(ctx, now, logentry.LSN(target), mutations)
+	ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}
 	lsn := ticket.LSN()
+	if usedCommitPos && lsn != pos.LSN {
+		a.waits.done(ticket)
+		return commitrequest.Answer{}, false, fmt.Errorf("the entry got the LSN %d, and its commit position holds the LSN %d that the Adjudicator gave it", lsn, pos.LSN)
+	}
 	if run.outboxUsedLSN() && lsn != run.outboxNext() {
 		// The Journal took the entry, and no caller of the commit waits
 		// for it.
@@ -1250,13 +1245,14 @@ func (a *Adjudicator) conflict(req commitrequest.Request) (commitrequest.Answer,
 // holds the token of serial, so the values of the marks follow the order of
 // the LSNs. A mark of a counter of raises writes the value raised, also when
 // the Adjudicator does not hold the counter.
-func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.Mark, now time.Time, deleted map[string]deletedCounter, raises map[string]raising) ([]logentry.Mutation, []filled) {
+func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.Mark, now time.Time, pos commitrequest.CommitPos, deleted map[string]deletedCounter, raises map[string]raising) ([]logentry.Mutation, []filled, bool) {
 	if len(marks) == 0 {
-		return mutations, nil
+		return mutations, nil, false
 	}
 	out := make([]logentry.Mutation, 0, len(mutations)+len(marks))
 	out = append(out, mutations...)
 	var counters []filled
+	usedCommitPos := false
 	for _, m := range marks {
 		var v uint64
 		switch m.Value {
@@ -1265,6 +1261,10 @@ func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.
 		case commitrequest.LeaderTime:
 			// The leader time does not go back, and starts after the epoch.
 			out = append(out, logentry.TablePut{Key: m.Key, Value: m.FillLeaderTime(now, opt.None[[]byte]())})
+			continue
+		case commitrequest.MarkCommitPos:
+			usedCommitPos = true
+			out = append(out, logentry.TablePut{Key: m.Key, Value: m.FillCommitPos(now, pos, opt.None[[]byte]())})
 			continue
 		case commitrequest.Counter:
 			if r, ok := raises[string(m.Key)]; ok {
@@ -1292,37 +1292,7 @@ func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.
 		}
 		out = append(out, logentry.TablePut{Key: m.Key, Value: m.EncodeCounter(v)})
 	}
-	return out, counters
-}
-
-// append appends the entry of mutations with the leader time now, and
-// returns its Ticket. The caller holds the token of serial, so the leader
-// times of the entries do not go back in the order of their LSNs.
-//
-// When append fails, the Journal did not take the entry, and never commits
-// it. It fails with LEADER_UNAVAILABLE when the Journal is closed, or when
-// the node is not the leader.
-func (a *Adjudicator) append(ctx context.Context, now time.Time, catalogVersion logentry.LSN, mutations []logentry.Mutation) (logentry.Ticket, error) {
-	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: now, CatalogVersion: catalogVersion, Mutations: mutations})
-	if err != nil {
-		return logentry.Ticket{}, fmt.Errorf("encode the entry of %d mutations: %w", len(mutations), err)
-	}
-	a.waits.handOver(ctx)
-	ticket, err := a.journal.Append(ctx, data)
-	a.waits.handedOver(ticket, err == nil)
-	switch {
-	case err == nil:
-		a.appended = ticket.LSN()
-		a.appendedAtomic.Store(uint64(ticket.LSN()))
-		return ticket, nil
-	case ctx.Err() != nil:
-		return logentry.Ticket{}, ctx.Err()
-	case a.closed != nil && errors.Is(err, a.closed):
-		return logentry.Ticket{}, dberr.New(reasons.LeaderUnavailable, "the log layer is closed, so the transaction did not commit")
-	case a.notLeader != nil && errors.Is(err, a.notLeader):
-		return logentry.Ticket{}, dberr.New(reasons.LeaderUnavailable, "the node is not the leader of the log layer, so the transaction did not commit")
-	}
-	return logentry.Ticket{}, fmt.Errorf("append the entry of %d mutations: %w", len(mutations), err)
+	return out, counters, usedCommitPos
 }
 
 // await waits until the Journal committed the entry of the answer ans, when

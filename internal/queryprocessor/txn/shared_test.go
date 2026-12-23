@@ -154,8 +154,8 @@ func TestTxSharedSnapshotRoutingBudgetAndUnifiedOrder(t *testing.T) {
 	if err != nil || failure != nil {
 		t.Fatalf("Request = (%v, %v), want nil", failure, err)
 	}
-	if creq.Snapshot != 10 || creq.SharedSnapshot != 77 {
-		t.Fatalf("snapshots = (%d, %d), want (10, 77)", creq.Snapshot, creq.SharedSnapshot)
+	if ss, ok := creq.SharedSnapshot.Get(); creq.Snapshot != 10 || !ok || ss != 77 {
+		t.Fatalf("snapshots = (%d, %+v), want (10, Some(77))", creq.Snapshot, creq.SharedSnapshot)
 	}
 	if len(creq.Reads) != len(creq.SharedReads) || len(creq.Reads) != 3 {
 		t.Fatalf("len(Reads)=%d len(SharedReads)=%d, want both 3", len(creq.Reads), len(creq.SharedReads))

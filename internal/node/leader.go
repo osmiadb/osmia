@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"time"
 	"uuid"
 
@@ -150,20 +151,54 @@ func (n *Node) appliedReady(ctx context.Context, sh *shardUnit, st journal.Leade
 	return now == st, nil
 }
 
-// termClock returns the LeaderClock of the terms of the shards, raised to
-// floor, the leader time of the state that a term starts on. The terms of
-// the shards share one clock, so that the leader times and the UUIDs of the
-// node do not go back across the shards, and the raise keeps them after
-// each entry and UUID that another leader committed before the term.
-func (n *Node) termClock(floor time.Time) *adjudicator.LeaderClock {
-	n.clockMu.Lock()
-	defer n.clockMu.Unlock()
-	if n.clock == nil {
-		n.clock = adjudicator.NewLeaderClock(n.o.Clock, floor)
-	} else {
-		n.clock.Advance(floor)
+// DatabaseID returns the immutable identity of this database instance once
+// Lead has loaded or initialized it on Meta.
+func (n *Node) DatabaseID() opt.Val[ids.DatabaseID] {
+	return n.dbID.Get()
+}
+
+// AdvanceWatermarkFloor durably persists t to <data-dir>/watermark-floor
+// whenever t is strictly greater than the recorded floor, and advances the
+// active LeaderClock past t so no subsequent timestamp on this node (including
+// after a restart with a backward OS clock step) is at or before t.
+func (n *Node) AdvanceWatermarkFloor(t time.Time) error {
+	return n.termClock.AdvanceWatermarkFloor(t)
+}
+
+// CloseShardTime closes the leader timestamp on shardID and waits until every
+// entry on shardID with LeaderTime <= closed is durably committed.
+func (n *Node) CloseShardTime(ctx context.Context, shardID ids.ShardID) (time.Time, error) {
+	sh := n.byID[shardID]
+	if sh == nil {
+		return time.Time{}, fmt.Errorf("close shard time: unknown shard %q", shardID)
 	}
-	return n.clock
+	adj, err := sh.leading()
+	if err != nil {
+		return time.Time{}, err
+	}
+	return adj.CloseTime(ctx)
+}
+
+// ReserveClosedCut reserves a single closed timestamp across the node's shared
+// LeaderClock and waits until every shard's already-appended entries are
+// durably committed in the WAL. After ReserveClosedCut returns closed, no
+// shard on this node can commit an entry with LeaderTime <= closed.
+func (n *Node) ReserveClosedCut(ctx context.Context) (time.Time, error) {
+	adjs := make([]*adjudicator.Adjudicator, len(n.shards))
+	for i, sh := range n.shards {
+		adj, err := sh.leading()
+		if err != nil {
+			return time.Time{}, err
+		}
+		adjs[i] = adj
+	}
+	closed := n.termClock.Clock().ReserveClosedTime()
+	for _, adj := range adjs {
+		if err := adj.WaitClosed(ctx); err != nil {
+			return time.Time{}, err
+		}
+	}
+	return closed, nil
 }
 
 // startTerm starts the Adjudicator of the term st of sh, on the state of sh,
@@ -192,10 +227,11 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		NotLeader:                  journal.ErrNotLeader,
 		EntryLost:                  journal.ErrEntryLost,
 		Clock:                      n.o.Clock,
-		LeaderClock:                n.termClock(views.LeaderTime()),
+		LeaderClock:                n.termClock.Raise(views.LeaderTime()),
 		LeaderTime:                 views.LeaderTime(),
 		Floor:                      st.ReadyLSN,
 		CatalogVersion:             sh.catalogVersion(),
+		ExternalCatalog:            sh != n.meta,
 		ObjectIDs:                  uint64(highest),
 		ShardMapEpoch:              func() ids.ShardMapEpoch { return n.router.currentMap().Epoch },
 		ShardID:                    sh.id,
@@ -397,7 +433,7 @@ func (a termAdjudicator) LeaderTime() time.Time {
 	if adj := a.sh.currentAdj(); adj != nil {
 		return adj.LeaderTime()
 	}
-	return a.n.termClock(time.Time{}).Now()
+	return a.n.termClock.Clock().Now()
 }
 
 // NewV7 returns a UUID of the term, or of the clock of the terms of the node
@@ -406,7 +442,7 @@ func (a termAdjudicator) NewV7() uuid.UUID {
 	if adj := a.sh.currentAdj(); adj != nil {
 		return adj.NewV7()
 	}
-	return a.n.termClock(time.Time{}).NewV7()
+	return a.n.termClock.Clock().NewV7()
 }
 
 // WaitRefTickets waits until each ticket of the tenant tn that the

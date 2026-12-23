@@ -175,6 +175,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -195,11 +196,14 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/checkpointer"
 	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/dbid"
 	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
 	"github.com/osmiadb/osmia/internal/node/internal/jwks"
 	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
+	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/termclock"
 	"github.com/osmiadb/osmia/internal/node/internal/tokenuse"
 	"github.com/osmiadb/osmia/internal/node/internal/uptime"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -289,6 +293,7 @@ type Options struct {
 	// NodeID identifies this node in node-local system views. When empty,
 	// single-node views report "local".
 	NodeID string
+	testOptions
 }
 
 type termState struct {
@@ -330,6 +335,8 @@ type clusterLog interface {
 	// PendingBytes returns the bytes of the entries that wait for a
 	// checkpoint.
 	PendingBytes() int64
+	// ShardIDs returns the shard IDs registered in the log.
+	ShardIDs() []ids.ShardID
 	// Close stops every Journal of the shards.
 	Close() error
 }
@@ -371,10 +378,11 @@ type Node struct {
 	checkpointer   *checkpointer.Checkpointer
 	streamUpkeep   *streamupkeep.Runner
 	consumerUpkeep *consumerupkeep.Runner
-	// clock is the LeaderClock of the terms of the shards, as termClock
-	// gives it.
-	clockMu sync.Mutex
-	clock   *adjudicator.LeaderClock
+	termClock      *termclock.Clock
+	dbID           *dbid.Store
+	// initialWALShards holds the shard IDs recovered from the CommitLog before
+	// Open registered any shard handles.
+	initialWALShards []ids.ShardID
 	// consumers holds the workers of the Consumers.
 	consumers *delivery.Service
 	// outboxGate orders the sends of the events of EMIT ASYNC INTO with the
@@ -444,50 +452,22 @@ func open(o Options) (*Node, error) {
 		Columnar: columnar.Options{Cache: colCache, OnCorrupt: colbuild.OnCorrupt(stop), OnFatalIO: stop, Files: pool.Files()},
 	}
 
-	shardIDs := AllShardIDs()
-	for _, id := range shardIDs {
-		if o.Journals != nil && o.Journals[id] == nil {
-			return nil, errors.Join(fmt.Errorf("open the node: the options give no journal of shard %q", id), pool.Close())
-		}
+	initMap, err := o.initialShardMap()
+	if err != nil {
+		return nil, errors.Join(err, pool.Close())
 	}
 	var cl clusterLog
+	var initialWALShards []ids.ShardID
 	var shardLog func(id ids.ShardID) (journal.Log, error)
-	if !o.InMemory {
-		if err := makeDataDir(o.FS, o.Dir); err != nil {
-			return nil, errors.Join(err, pool.Close())
-		}
-		if err := makeDataDir(o.FS, filepath.Join(o.Dir, ShardsDir)); err != nil {
-			return nil, errors.Join(err, pool.Close())
-		}
-		if err := makeShardDirs(o.FS, o.Dir, shardIDs); err != nil {
-			return nil, errors.Join(err, pool.Close())
-		}
-	}
-	up, err := uptime.Open(o.FS, o.Dir, o.Clock, o.InMemory)
-	if err != nil {
-		if !o.InMemory {
-			err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
-		}
-		return nil, errors.Join(err, pool.Close())
-	}
-	opts.Tables.Timeline = kv.LiveTimeline{
-		ID:     kv.TimelineID(up.TimelineID()),
-		Now:    up.Now,
-		WakeAt: up.WakeAt,
-	}
-	tu, err := tokenuse.Open(o.FS, o.Dir, o.Clock, o.InMemory)
-	if err != nil {
-		if !o.InMemory {
-			err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
-		}
-		return nil, errors.Join(err, pool.Close())
-	}
 	switch {
 	case o.Journals != nil:
 	case o.InMemory:
 		c := mem.NewCluster()
 		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(id) }
 	default:
+		if err := makeDataDir(o.FS, o.Dir); err != nil {
+			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
+		}
 		c, err := commitlog.Open(o.FS, filepath.Join(o.Dir, WALDir), commitlog.Options{
 			SegmentSize: o.SegmentSize,
 			Clock:       o.Clock,
@@ -495,9 +475,72 @@ func open(o Options) (*Node, error) {
 			Executor:    o.Executor,
 		})
 		if err != nil {
-			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), tu.Close(), pool.Close())
+			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
 		}
+		initialWALShards = c.ShardIDs()
 		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(id) }
+	}
+	var tu *tokenuse.Tracker
+	closePreShard := func(cause error) error {
+		if cl != nil {
+			cause = errors.Join(cause, cl.Close())
+		}
+		if tu != nil {
+			cause = errors.Join(cause, tu.Close())
+		}
+		return errors.Join(cause, pool.Close())
+	}
+	var scanned scannedShardDirs
+	if !o.InMemory {
+		scanned, err = scanShardDirs(o.FS, o.Dir)
+		if err != nil {
+			return nil, closePreShard(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err))
+		}
+	}
+	termClk, err := termclock.Open(o.FS, o.Dir, o.Clock, o.InMemory)
+	if err != nil {
+		if !o.InMemory {
+			err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
+		}
+		return nil, closePreShard(err)
+	}
+	up, err := uptime.Open(o.FS, o.Dir, o.Clock, o.InMemory)
+	if err != nil {
+		if !o.InMemory {
+			err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
+		}
+		return nil, closePreShard(err)
+	}
+	opts.Tables.Timeline = kv.LiveTimeline{
+		ID:     kv.TimelineID(up.TimelineID()),
+		Now:    up.Now,
+		WakeAt: up.WakeAt,
+	}
+	tu, err = tokenuse.Open(o.FS, o.Dir, o.Clock, o.InMemory)
+	if err != nil {
+		if !o.InMemory {
+			err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
+		}
+		return nil, closePreShard(err)
+	}
+	var shardIDs []ids.ShardID
+	if o.InMemory {
+		shardIDs = defaultShardIDs(initMap)
+	} else {
+		shardIDs, err = resolveShardIDs(scanned, initialWALShards, initMap, filepath.Join(o.Dir, ShardsDir))
+		if err != nil {
+			return nil, closePreShard(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err))
+		}
+	}
+	for _, id := range shardIDs {
+		if o.Journals != nil && o.Journals[id] == nil {
+			return nil, closePreShard(fmt.Errorf("open the node: the options give no journal of shard %q", id))
+		}
+	}
+	if !o.InMemory {
+		if err := makeShardDirs(o.FS, o.Dir, shardIDs); err != nil {
+			return nil, closePreShard(err)
+		}
 	}
 
 	shards := make([]*shardUnit, 0, len(shardIDs))
@@ -530,32 +573,12 @@ func open(o Options) (*Node, error) {
 		return cause
 	}
 
-	logs := make([]journal.Log, 0, len(shardIDs))
-	for _, id := range shardIDs {
-		if cl == nil {
-			logs = append(logs, o.Journals[id])
-			continue
-		}
-		sl, err := shardLog(id)
-		if err != nil {
-			for _, opened := range logs {
-				err = errors.Join(err, opened.Close())
-			}
-			err = errors.Join(err, cl.Close(), tu.Close(), pool.Close())
-			if !o.InMemory {
-				err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
-			}
-			return nil, err
-		}
-		logs = append(logs, sl)
-	}
-
 	rewriteGate := stream.NewRewriteGate()
 	var onEraseStamp streamupkeep.EraseNotifier
 	var onReclaim streamupkeep.EraseNotifier
 	machines := make([]*statemachine.Machine, len(shardIDs))
 	openErrs := make([]error, len(shardIDs))
-	background.ForkJoin(len(shardIDs), func(i int) {
+	openMachine := func(i int) {
 		so := opts
 		so.CatalogOnly = shardIDs[i] == shardmap.MetaID
 		if !so.CatalogOnly {
@@ -566,7 +589,16 @@ func open(o Options) (*Node, error) {
 		} else {
 			machines[i], openErrs[i] = statemachine.Open(o.FS, ShardDir(o.Dir, shardIDs[i]), so)
 		}
-	})
+	}
+	background.ForkJoin(len(shardIDs), openMachine)
+
+	logs, err := openShardLogs(shardIDs, o.Journals, shardLog, machines)
+	if err != nil {
+		if !o.InMemory {
+			err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
+		}
+		return nil, closePreShard(err)
+	}
 
 	var firstErr error
 	for i, id := range shardIDs {
@@ -626,7 +658,7 @@ func open(o Options) (*Node, error) {
 	if err := up.Save(); err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
-	n, err := startNode(cl, pool, memory, colCache, shards, ref, up, tu, &onEraseStamp, &onReclaim, !o.InMemory, o)
+	n, err := startNode(cl, pool, memory, colCache, shards, ref, up, tu, &onEraseStamp, &onReclaim, !o.InMemory, initialWALShards, termClk, initMap, o)
 	if err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
@@ -678,6 +710,34 @@ func (n *Node) initDiskMonitor() error {
 		}
 	}
 	return nil
+}
+
+func openShardLogs(shardIDs []ids.ShardID, journals map[ids.ShardID]journal.Log, shardLog func(ids.ShardID) (journal.Log, error), machines []*statemachine.Machine) ([]journal.Log, error) {
+	logs := make([]journal.Log, 0, len(shardIDs))
+	for _, id := range shardIDs {
+		if shardLog == nil {
+			logs = append(logs, journals[id])
+			continue
+		}
+		sl, err := shardLog(id)
+		if err != nil {
+			for _, opened := range logs {
+				if cerr := opened.Close(); cerr != nil {
+					err = errors.Join(err, cerr)
+				}
+			}
+			for i, m := range machines {
+				if m != nil {
+					if cerr := m.Close(); cerr != nil {
+						err = errors.Join(err, fmt.Errorf("close shard %q state machine: %w", shardIDs[i], cerr))
+					}
+				}
+			}
+			return nil, err
+		}
+		logs = append(logs, sl)
+	}
+	return logs, nil
 }
 
 // checkWALEnd reports a state of the shard id that holds an entry after the
@@ -771,7 +831,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			maxLeaderTime = lt
 		}
 	}
-	n.termClock(maxLeaderTime)
+	n.termClock.RaiseToFloor(maxLeaderTime)
 
 	// Start the Data Shard Adjudicators first so CatalogSyncer can replicate
 	// Meta's catalog (including initial bootstrap) to Data Shards.
@@ -813,11 +873,24 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	}
 	n.meta.proc = metaProc
 
-	sm, err := n.initOrLoadShardMap(ctx)
+	sm, err := n.router.initOrLoadShardMap(ctx)
 	if err != nil {
 		return nil, err
 	}
 	n.router.setMap(sm)
+
+	metaView, err := n.meta.machine.Views().View()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := n.dbID.LoadOrInit(ctx, metaView, dbid.Committer{
+		Leading: func() (shardcommit.Leader, error) { return n.meta.leading() },
+		Committed: func(ctx context.Context, ans commitrequest.Answer) error {
+			return n.waitShardAppliedLSN(ctx, n.meta, ans.LSN)
+		},
+	}); err != nil {
+		return nil, err
+	}
 
 	metaVer, err := n.router.MetaCatalogVersion(ctx)
 	if err != nil {
@@ -906,7 +979,7 @@ func (s metaStorageViews) Applied() (logentry.LSN, error) {
 }
 
 func (s metaStorageViews) Wait(lsn logentry.LSN) <-chan struct{} {
-	return s.n.metaWaitApplied(lsn)
+	return s.n.meta.run.waitPassed(lsn)
 }
 
 type expiringViews struct {

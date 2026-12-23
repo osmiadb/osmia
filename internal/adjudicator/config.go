@@ -40,6 +40,11 @@ type Config struct {
 	// CatalogVersion is the catalog version already applied before the term,
 	// or 0 before any catalog update.
 	CatalogVersion logentry.LSN
+	// ExternalCatalog reports that the shard applies catalog versions assigned
+	// by an external Meta shard rather than advancing its catalog version to
+	// its own entry LSN. When true, entries without an explicit target stamp
+	// the shard's current catalog version in Entry.CatalogVersion.
+	ExternalCatalog bool
 	// ObjectIDs is the highest object ID that the instance gave before the
 	// term.
 	ObjectIDs uint64

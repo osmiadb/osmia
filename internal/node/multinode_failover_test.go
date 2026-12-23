@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -230,7 +231,7 @@ func TestAWriteThatReadSharedTablesNeedsTheLeaderOfShard0(t *testing.T) {
 			Writes:             []commitrequest.Range{commitrequest.Point(key)},
 			Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("x")}},
 			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
-			SharedSnapshot:     n1.global.log.CommittedLSN(),
+			SharedSnapshot:     opt.Some(n1.global.log.CommittedLSN()),
 			SharedReads:        []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff, 0xff, 0xff, 0xff}}},
 			DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 		})

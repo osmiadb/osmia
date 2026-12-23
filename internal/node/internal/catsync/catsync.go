@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -40,8 +41,9 @@ import (
 )
 
 type catalogDelta struct {
-	version   logentry.LSN
-	mutations []logentry.Mutation
+	version    logentry.LSN
+	leaderTime time.Time
+	mutations  []logentry.Mutation
 }
 
 // Shard exposes the Data Shard operations that Syncer needs without importing
@@ -147,7 +149,7 @@ func New(cfg Config) *Syncer {
 // Consumers, Queues, and Schedules read from Meta before apply receive their
 // corresponding drop mutations. It reports whether the entry changed a
 // Schedule definition or dropped a Stream, Consumer, Queue, or Schedule.
-func (s *Syncer) RecordDelta(version logentry.LSN, mutations []logentry.Mutation) (effects DeltaEffects, err error) {
+func (s *Syncer) RecordDelta(version logentry.LSN, leaderTime time.Time, mutations []logentry.Mutation) (effects DeltaEffects, err error) {
 	if !slices.ContainsFunc(mutations, logentry.ChangesCatalog) {
 		return DeltaEffects{}, nil
 	}
@@ -189,7 +191,7 @@ func (s *Syncer) RecordDelta(version logentry.LSN, mutations []logentry.Mutation
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.deltas) == 0 || s.deltas[len(s.deltas)-1].version < version {
-		s.deltas = append(s.deltas, catalogDelta{version: version, mutations: kept})
+		s.deltas = append(s.deltas, catalogDelta{version: version, leaderTime: leaderTime, mutations: kept})
 	}
 	if effects.Schedules {
 		s.schedules = max(s.schedules, version)
@@ -427,7 +429,7 @@ func (s *Syncer) syncShard(ctx context.Context, sh Shard, target logentry.LSN) e
 		return nil
 	}
 	for _, d := range deltas {
-		if err := s.applyDelta(ctx, sh, d.version, d.mutations); err != nil {
+		if err := s.applyDelta(ctx, sh, d.version, d.leaderTime, d.mutations); err != nil {
 			return err
 		}
 	}
@@ -446,17 +448,17 @@ func (s *Syncer) ApplyDelta(ctx context.Context, shardID ids.ShardID, version lo
 	if !ok {
 		return fmt.Errorf("apply catalog delta to unknown shard %q", shardID)
 	}
-	return s.applyDelta(ctx, sh, version, mutations)
+	return s.applyDelta(ctx, sh, version, time.Time{}, mutations)
 }
 
 // applyDelta commits the catalog mutations of Meta catalog version version on
 // sh. Definition puts are excluded from the conflict write set so DML that
 // used a definition rebuilds on the new definition instead of aborting.
-func (s *Syncer) applyDelta(ctx context.Context, sh Shard, version logentry.LSN, mutations []logentry.Mutation) error {
-	return s.commitCatalog(ctx, sh, sh.CommittedLSN(), version, mutations, nil, nil)
+func (s *Syncer) applyDelta(ctx context.Context, sh Shard, version logentry.LSN, minCommitTime time.Time, mutations []logentry.Mutation) error {
+	return s.commitCatalog(ctx, sh, sh.CommittedLSN(), version, minCommitTime, mutations, nil, nil)
 }
 
-func (s *Syncer) applyDiff(ctx context.Context, sh Shard, snapshot logentry.LSN, version logentry.LSN, mutations []logentry.Mutation) error {
+func (s *Syncer) applyDiff(ctx context.Context, sh Shard, snapshot, version logentry.LSN, minCommitTime time.Time, mutations []logentry.Mutation) error {
 	var diffIdx []int
 	var reads []commitrequest.Range
 	for i, m := range mutations {
@@ -470,12 +472,12 @@ func (s *Syncer) applyDiff(ctx context.Context, sh Shard, snapshot logentry.LSN,
 		}
 	}
 	if len(diffIdx) == 0 {
-		return s.applyDelta(ctx, sh, version, mutations)
+		return s.applyDelta(ctx, sh, version, minCommitTime, mutations)
 	}
-	return s.commitCatalog(ctx, sh, snapshot, version, mutations, reads, diffIdx)
+	return s.commitCatalog(ctx, sh, snapshot, version, minCommitTime, mutations, reads, diffIdx)
 }
 
-func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version logentry.LSN, mutations []logentry.Mutation, reads []commitrequest.Range, diffIdx []int) error {
+func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version logentry.LSN, minCommitTime time.Time, mutations []logentry.Mutation, reads []commitrequest.Range, diffIdx []int) error {
 	writes := make([]commitrequest.Range, 0, len(mutations))
 	for _, m := range mutations {
 		switch m := m.(type) {
@@ -517,6 +519,7 @@ func (s *Syncer) commitCatalog(ctx context.Context, sh Shard, snapshot, version 
 		StreamOps:          liquidations,
 		BaseCatalogVersion: ids.CatalogVersion(curCatalog),
 		CatalogChange:      opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(version))}),
+		MinCommitTime:      minCommitTime,
 		DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 	}
 	refresh := func() (err error) {
@@ -775,6 +778,7 @@ func (s *Syncer) syncFromDiff(ctx context.Context, sh Shard) (err error) {
 	}
 	shLSN := shView.LSN()
 	metaVer := metaView.CatalogVersion()
+	metaTime := metaView.LeaderTime()
 	shVer := shView.CatalogVersion()
 	if metaVer == 0 || shVer >= metaVer {
 		return shView.Close()
@@ -795,7 +799,7 @@ func (s *Syncer) syncFromDiff(ctx context.Context, sh Shard) (err error) {
 			mutations = append(mutations, c.Dropped...)
 		}
 	}
-	return s.applyDiff(ctx, sh, shLSN, metaVer, mutations)
+	return s.applyDiff(ctx, sh, shLSN, metaVer, metaTime, mutations)
 }
 
 // MetaAdjudicator enforces the schema lease around catalog-changing commits on

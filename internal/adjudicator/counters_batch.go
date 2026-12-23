@@ -37,7 +37,8 @@ func (a *Adjudicator) lockedBatch(ctx context.Context) batchRunner {
 		defer a.unlock()
 		var appended logentry.Ticket
 		err := fn(func(mutations []logentry.Mutation) (logentry.Ticket, error) {
-			ticket, err := a.append(ctx, a.clock.Now(), 0, mutations)
+			entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
+			ticket, err := a.append(ctx, a.clock.Now(), entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
 			if err == nil {
 				appended = ticket
 			}
@@ -57,7 +58,8 @@ func (r *Alone) heldBatch(ctx context.Context) batchRunner {
 		}
 		var appended logentry.Ticket
 		err := fn(func(mutations []logentry.Mutation) (logentry.Ticket, error) {
-			ticket, err := r.a.append(ctx, r.a.clock.Now(), 0, mutations)
+			entryCatalog, pos := r.a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
+			ticket, err := r.a.append(ctx, r.a.clock.Now(), entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
 			if err == nil {
 				appended = ticket
 			}

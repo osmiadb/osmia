@@ -107,8 +107,8 @@ func TestDecodeRecordRejectsBadKindAndShortInput(t *testing.T) {
 	if !r.Valid(t0) || r.Valid(exp) || string(r.Response) != "ok" {
 		t.Fatalf("decoded record mismatch: %+v", r)
 	}
-	if got := RecordSize([]byte("k"), []byte("ok"), fencetoken.Digest{}, nil); got != int64(1+recordHeader+1+2) {
-		t.Fatalf("RecordSize = %d, want %d", got, 1+recordHeader+1+2)
+	if got := RecordSize([]byte("k"), []byte("ok"), fencetoken.Digest{}, nil); got != int64(1+recordHeader+commitrequest.CommitPosBytes+1+2) {
+		t.Fatalf("RecordSize = %d, want %d", got, 1+recordHeader+commitrequest.CommitPosBytes+1+2)
 	}
 }
 
@@ -116,30 +116,32 @@ func TestPrivilegeCodecValidationAndAlwaysSetBit(t *testing.T) {
 	t0 := time.Unix(20, 0).UTC()
 	var hash [sha256.Size]byte
 	hash[0] = 3
+	pos := commitrequest.CommitPos{LSN: 9, RefLSN: opt.Some(logentry.LSN(4)), CatalogVersion: 3, ShardMapEpoch: 2}
 
-	// Empty privilege list still sets 0x40 and encodes uvarint(0).
+	// Empty privilege list still sets 0x40 and 0x20, encodes CommitPos and uvarint(0).
 	m := RecordMark([]byte("k"), RecordOfExecuteTx, fencetoken.Digest{}, hash, time.Minute, nil, []byte("r"))
-	raw := m.FillLeaderTime(t0, opt.None[[]byte]())
-	if raw[0]&recordPrivilegesBit == 0 {
-		t.Fatalf("new record byte 0 = 0x%02x, want 0x40 bit set", raw[0])
+	raw := m.FillCommitPos(t0, pos, opt.None[[]byte]())
+	if raw[0]&recordPrivilegesBit == 0 || raw[0]&recordCommitPosBit == 0 {
+		t.Fatalf("new record byte 0 = 0x%02x, want 0x40 and 0x20 bits set", raw[0])
 	}
-	if raw[recordHeader] != 0 {
-		t.Fatalf("empty privilege list byte = 0x%02x, want 0x00", raw[recordHeader])
+	if raw[recordHeader+commitrequest.CommitPosBytes] != 0 {
+		t.Fatalf("empty privilege list byte = 0x%02x, want 0x00", raw[recordHeader+commitrequest.CommitPosBytes])
 	}
 	if got := RecordSize([]byte("k"), []byte("r"), fencetoken.Digest{}, nil); got != int64(1+len(raw)) {
 		t.Fatalf("RecordSize = %d, want %d", got, 1+len(raw))
 	}
 	dec, err := DecodeRecord(raw)
 	decPrivs, decRecorded := dec.Privileges.Get()
-	if err != nil || !decRecorded || len(decPrivs) != 0 || string(dec.Response) != "r" {
+	decPos, decHasPos := dec.CommitPos.Get()
+	if err != nil || !decRecorded || len(decPrivs) != 0 || !decHasPos || decPos != pos || string(dec.Response) != "r" {
 		t.Fatalf("DecodeRecord(0-priv) = (%+v, %v)", dec, err)
 	}
 
-	// Legacy record without 0x40 decodes with unrecorded PrivilegeList.
+	// Legacy record without 0x40 or 0x20 decodes with unrecorded PrivilegeList and no CommitPos.
 	legacy := encodeTestRecord(RecordOfExecuteTx, t0, t0.Add(time.Minute), "old")
 	ldec, err := DecodeRecord(legacy)
 	_, lRecorded := ldec.Privileges.Get()
-	if err != nil || lRecorded || string(ldec.Response) != "old" {
+	if err != nil || lRecorded || ldec.CommitPos.IsSome() || string(ldec.Response) != "old" {
 		t.Fatalf("DecodeRecord(legacy) = (%+v, %v)", ldec, err)
 	}
 
@@ -242,14 +244,90 @@ func TestPrivilegeCodecValidationAndAlwaysSetBit(t *testing.T) {
 		t.Fatal(err)
 	}
 	m2 := RecordMark([]byte("k"), RecordOfExecuteTx, fencetoken.Digest{}, hash, time.Minute, privBytes, []byte("ok"))
-	raw2 := m2.FillLeaderTime(t0, opt.None[[]byte]())
+	raw2 := m2.FillCommitPos(t0, pos, opt.None[[]byte]())
 	if got := RecordSize([]byte("k"), []byte("ok"), fencetoken.Digest{}, privBytes); got != int64(1+len(raw2)) {
 		t.Fatalf("RecordSize(with privs) = %d, want %d", got, 1+len(raw2))
 	}
 	dec2, err := DecodeRecord(raw2)
 	dec2Privs, _ := dec2.Privileges.Get()
-	if err != nil || len(dec2Privs) != 2 || string(dec2.Response) != "ok" {
+	dec2Pos, dec2HasPos := dec2.CommitPos.Get()
+	if err != nil || len(dec2Privs) != 2 || !dec2HasPos || dec2Pos != pos || string(dec2.Response) != "ok" {
 		t.Fatalf("DecodeRecord(sorted/dedup) = (%+v, %v), want 2 entries", dec2, err)
+	}
+}
+
+func TestDecodeRecordAllFlagBitCombinations(t *testing.T) {
+	t0 := time.Unix(40, 0).UTC()
+	exp := t0.Add(5 * time.Minute)
+	var fence, hash [sha256.Size]byte
+	for i := range fence {
+		fence[i] = byte(i + 1)
+		hash[i] = byte(i + 33)
+	}
+	privs := []PrivilegeEntry{AdminPrivilege(), SchemaPrivilege(authz.PrivCreate, 7)}
+	privBytes, err := EncodePrivileges(privs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos := commitrequest.CommitPos{LSN: 17, RefLSN: opt.Some(logentry.LSN(0)), CatalogVersion: 11, ShardMapEpoch: 3}
+	for mask := range 8 {
+		fenced := mask&1 != 0
+		hasPrivs := mask&2 != 0
+		hasPos := mask&4 != 0
+		tag := byte(RecordOfTransaction)
+		if fenced {
+			tag |= recordFencedBit
+		}
+		if hasPrivs {
+			tag |= recordPrivilegesBit
+		}
+		if hasPos {
+			tag |= recordCommitPosBit
+		}
+		buf := []byte{tag}
+		if fenced {
+			buf = append(buf, fence[:]...)
+		}
+		buf = append(buf, hash[:]...)
+		buf = binary.BigEndian.AppendUint64(buf, uint64(t0.UnixNano()))
+		buf = binary.BigEndian.AppendUint64(buf, uint64(exp.UnixNano()))
+		if hasPos {
+			buf = commitrequest.AppendCommitPos(buf, pos)
+		}
+		if hasPrivs {
+			buf = append(buf, privBytes...)
+		}
+		buf = append(buf, "payload"...)
+
+		r, err := DecodeRecord(buf)
+		if err != nil {
+			t.Fatalf("mask=%03b (tag=0x%02x): DecodeRecord failed: %v", mask, tag, err)
+		}
+		if r.Kind != RecordOfTransaction || r.Fenced != fenced || r.Hash != hash || !r.Committed.Equal(t0) || !r.Expires.Equal(exp) || string(r.Response) != "payload" {
+			t.Fatalf("mask=%03b: unexpected record %+v", mask, r)
+		}
+		if fenced && r.Fence != fence {
+			t.Fatalf("mask=%03b: fence mismatch", mask)
+		}
+		gotPrivs, gotHasPrivs := r.Privileges.Get()
+		if gotHasPrivs != hasPrivs || (hasPrivs && len(gotPrivs) != len(privs)) {
+			t.Fatalf("mask=%03b: privs = (%d, %v), want (%d, %v)", mask, len(gotPrivs), gotHasPrivs, len(privs), hasPrivs)
+		}
+		gotPos, gotHasPos := r.CommitPos.Get()
+		if gotHasPos != hasPos || (hasPos && gotPos != pos) {
+			t.Fatalf("mask=%03b: pos = (%+v, %v), want (%+v, %v)", mask, gotPos, gotHasPos, pos, hasPos)
+		}
+		if hasPos {
+			bad := append([]byte(nil), buf...)
+			posOff := 1 + sha256.Size + 2*commitrequest.LeaderTimeBytes
+			if fenced {
+				posOff += recordFenceBytes
+			}
+			bad[posOff+8] = 2 // invalid has_ref flag
+			if _, err := DecodeRecord(bad); err == nil {
+				t.Fatalf("mask=%03b: invalid CommitPos flag unexpectedly decoded", mask)
+			}
+		}
 	}
 }
 

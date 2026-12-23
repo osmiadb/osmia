@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -88,7 +89,7 @@ func TestARunAloneWhoseSharedReadsConflictEndsTheRun(t *testing.T) {
 		Writes:             []commitrequest.Range{commitrequest.Point(key)},
 		Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("x")}},
 		BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
-		SharedSnapshot:     n.ref.PublishedLSN(),
+		SharedSnapshot:     opt.Some(n.ref.PublishedLSN()),
 		SharedReads:        []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff}}},
 		DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
 	})

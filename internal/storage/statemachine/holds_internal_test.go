@@ -397,9 +397,9 @@ func TestBeginHoldReturnsFlushBusyBehindInFlightFreeze(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancelDone := make(chan error, 1)
 		cw := testworkers.Start(1, func(int) error {
-			pending, err := busy.Wait(ctx)
-			if pending != nil {
-				cancelDone <- errors.New("unexpected PendingHold on canceled FlushBusy.Wait")
+			res, err := busy.Wait(ctx)
+			if _, ok := res.(HoldArmed); ok {
+				cancelDone <- errors.New("unexpected HoldArmed on canceled FlushBusy.Wait")
 				return nil
 			}
 			cancelDone <- err
@@ -417,12 +417,19 @@ func TestBeginHoldReturnsFlushBusyBehindInFlightFreeze(t *testing.T) {
 
 		waitDone := make(chan error, 1)
 		w := testworkers.Start(1, func(int) error {
-			pending, err := busy.Wait(t.Context())
-			if pending != nil {
-				waitDone <- errors.New("unexpected PendingHold without concurrent Apply")
+			res, err := busy.Wait(t.Context())
+			if err != nil {
+				waitDone <- err
 				return nil
 			}
-			waitDone <- err
+			switch r := res.(type) {
+			case HoldRetry:
+				waitDone <- nil
+			case HoldArmed:
+				waitDone <- fmt.Errorf("unexpected HoldArmed at LSN %d without concurrent Apply", r.Hold.lsn)
+			default:
+				waitDone <- fmt.Errorf("unexpected flush busy result %T", res)
+			}
 			return nil
 		})
 		synctest.Wait()

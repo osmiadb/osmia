@@ -3,10 +3,12 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -502,6 +504,91 @@ func TestFlushHoldCancelPreFulfilledDuringAfterFlush(t *testing.T) {
 		}
 		if got := e.dir.HeldBytes(); got != 0 {
 			t.Fatalf("HeldBytes = %d after AfterFlush finished, want 0", got)
+		}
+	})
+}
+
+func TestWaitForHoldSlotRecordsStall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fsys, hold, _, entered, rel := testSyncBlockFS()
+		defer rel()
+		f := base.LoadFixed(0)
+		f.MemtableSize = 16 << 10
+		var (
+			mu    sync.Mutex
+			stall time.Duration
+		)
+		e, err := Open(Options{
+			FS:    fsys,
+			Dir:   "kv",
+			Fixed: f,
+			Group: func([]byte) int { return 0 },
+			Clock: clock.Real{},
+			OnStall: func() func() {
+				clk := clock.Real{}
+				start := clk.Now()
+				return func() {
+					mu.Lock()
+					stall += clk.Now().Sub(start)
+					mu.Unlock()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = e.Close() }()
+
+		if err := e.Write([]memtable.Op{memtable.Set([]byte("k0"), []byte("v0"))}, []byte("a0")); err != nil {
+			t.Fatal(err)
+		}
+		hold.Store(true)
+		if err := e.Freeze(); err != nil {
+			t.Fatal(err)
+		}
+		stepW := testworkers.Start(1, func(int) error { return drainStep(e) })
+		<-entered
+
+		val := make([]byte, 1000)
+		for i := 0; !e.versions.active.m.Full(); i++ {
+			if err := e.Write([]memtable.Op{memtable.Set(fmt.Appendf(nil, "k%05d", i+1), val)}, fmt.Appendf(nil, "a%d", i+1)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		waitDone := make(chan struct{})
+		var (
+			canArm  bool
+			waitErr error
+		)
+		ww := testworkers.Start(1, func(int) error {
+			canArm, waitErr = WaitForHoldSlot(e)
+			close(waitDone)
+			return nil
+		})
+		synctest.Wait()
+		select {
+		case <-waitDone:
+			t.Fatal("WaitForHoldSlot returned while flush was blocked and active was full")
+		default:
+		}
+		<-clock.NewTimer(clock.Real{}, 10*time.Second).C()
+		hold.Store(false)
+		rel()
+		if err := stepW.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if err := ww.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if waitErr != nil || !canArm {
+			t.Fatalf("WaitForHoldSlot = (%t, %v), want (true, nil)", canArm, waitErr)
+		}
+		mu.Lock()
+		got := stall
+		mu.Unlock()
+		if got != 10*time.Second {
+			t.Fatalf("WaitForHoldSlot stall = %s, want 10s", got)
 		}
 	})
 }

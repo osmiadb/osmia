@@ -233,17 +233,31 @@ type Views struct {
 	holdWaiters []*holdWaiter
 }
 
-// holdWaiter represents a caller blocked in FlushBusy.Wait. All fields except
-// cancel and finished are guarded by Views.mu.
+// holdWaiterState is the sealed lifecycle state of a holdWaiter under Views.mu.
+type holdWaiterState interface {
+	isWaiterState()
+}
+
+type (
+	hwQueued   struct{}
+	hwClaimed  struct{}
+	hwArmed    struct{ pending *PendingHold }
+	hwFailed   struct{ err error }
+	hwCanceled struct{ err error }
+)
+
+func (hwQueued) isWaiterState()   {}
+func (hwClaimed) isWaiterState()  {}
+func (hwArmed) isWaiterState()    {}
+func (hwFailed) isWaiterState()   {}
+func (hwCanceled) isWaiterState() {}
+
+// holdWaiter represents a caller blocked in FlushBusy.Wait. state is guarded
+// by Views.mu; cancel and finished are immutable after creation.
 type holdWaiter struct {
-	cancel    context.CancelFunc
-	finished  chan struct{}
-	claimed   bool
-	flushDone bool
-	done      bool
-	canceled  bool
-	pending   *PendingHold
-	err       error
+	cancel   context.CancelFunc
+	finished chan struct{}
+	state    holdWaiterState
 }
 
 // newViews returns the Views of a Machine that has not opened its layers.
@@ -422,6 +436,7 @@ func (v *Views) addHoldWaiter(hw *holdWaiter) error {
 	if v.stopped != nil {
 		return v.stopped
 	}
+	hw.state = hwQueued{}
 	v.holdWaiters = append(v.holdWaiters, hw)
 	return nil
 }
@@ -440,121 +455,113 @@ func (v *Views) claimHoldWaiter() *holdWaiter {
 	}
 	hw := v.holdWaiters[0]
 	v.holdWaiters = slices.Delete(v.holdWaiters, 0, 1)
-	hw.claimed = true
+	hw.state = hwClaimed{}
 	return hw
 }
 
-func (v *Views) unclaimHoldWaiter(hw *holdWaiter) bool {
+func (v *Views) deliverHoldWaiter(hw *holdWaiter, p *PendingHold) error {
+	holdDeliverHook()
 	v.mu.Lock()
-	defer v.mu.Unlock()
-	if hw.canceled {
-		hw.claimed = false
-		close(hw.finished)
-		return false
-	}
-	if hw.flushDone {
-		hw.claimed = false
-		hw.canceled = true
-		close(hw.finished)
-		return false
-	}
-	hw.claimed = false
-	v.holdWaiters = slices.Insert(v.holdWaiters, 0, hw)
-	return true
-}
-
-func (v *Views) deliverHoldWaiter(hw *holdWaiter, p *PendingHold) {
-	v.mu.Lock()
-	if hw.canceled {
-		err := hw.err
-		if err == nil {
-			err = context.Canceled
-		}
+	switch st := hw.state.(type) {
+	case hwCanceled:
+		err := cmp.Or(st.err, context.Canceled)
 		close(hw.finished)
 		v.mu.Unlock()
 		v.forgetPending(p)
-		_ = p.end(err)
-		return
+		return p.end(err)
+	case hwClaimed:
+		hw.state = hwArmed{pending: p}
+		cancel := hw.cancel
+		close(hw.finished)
+		v.mu.Unlock()
+		cancel()
+		return nil
+	default:
+		v.mu.Unlock()
+		panic(fmt.Sprintf("deliver hold waiter in unexpected state %T", hw.state))
 	}
-	hw.pending = p
-	hw.done = true
-	cancel := hw.cancel
-	close(hw.finished)
-	v.mu.Unlock()
-	cancel()
 }
 
 func (v *Views) failHoldWaiter(hw *holdWaiter, err error) {
 	v.mu.Lock()
-	if hw.canceled {
+	switch hw.state.(type) {
+	case hwCanceled:
 		close(hw.finished)
 		v.mu.Unlock()
-		return
+	case hwClaimed:
+		hw.state = hwFailed{err: err}
+		cancel := hw.cancel
+		close(hw.finished)
+		v.mu.Unlock()
+		cancel()
+	default:
+		v.mu.Unlock()
+		panic(fmt.Sprintf("fail hold waiter in unexpected state %T", hw.state))
 	}
-	hw.done = true
-	hw.err = err
-	cancel := hw.cancel
-	close(hw.finished)
-	v.mu.Unlock()
-	cancel()
 }
 
-func (v *Views) finishHoldWaiter(hw *holdWaiter, ctxErr, waitErr error) (*PendingHold, error) {
+func (v *Views) finishHoldWaiter(hw *holdWaiter, ctxErr, waitErr error) (FlushBusyResult, error) {
 	v.mu.Lock()
-	if hw.done {
-		p, err := hw.pending, hw.err
-		hw.pending = nil
+	switch st := hw.state.(type) {
+	case hwArmed:
+		p := st.pending
+		hw.state = hwArmed{}
 		v.mu.Unlock()
-		if p != nil && ctxErr != nil {
+		if ctxErr != nil {
 			v.forgetPending(p)
 			return nil, errors.Join(ctxErr, p.end(ctxErr))
 		}
-		if err != nil {
-			return nil, err
-		}
-		return p, nil
-	}
-	if hw.canceled {
-		err := hw.err
-		v.mu.Unlock()
-		if err != nil {
-			return nil, err
-		}
-		return nil, ErrSnapshotClosed
-	}
-	v.holdWaiters = slices.DeleteFunc(v.holdWaiters, func(o *holdWaiter) bool { return o == hw })
-	if ctxErr != nil || waitErr != nil {
-		err := ctxErr
-		if err == nil {
-			err = waitErr
-		}
-		hw.canceled = true
-		hw.err = err
+		return HoldArmed{Hold: p}, nil
+	case hwFailed:
+		err := st.err
 		v.mu.Unlock()
 		return nil, err
-	}
-	if hw.claimed {
-		hw.flushDone = true
+	case hwCanceled:
+		err := cmp.Or(st.err, ErrSnapshotClosed)
+		v.mu.Unlock()
+		return nil, err
+	case hwQueued:
+		v.holdWaiters = slices.DeleteFunc(v.holdWaiters, func(o *holdWaiter) bool { return o == hw })
+		if err := cmp.Or(ctxErr, waitErr); err != nil {
+			hw.state = hwCanceled{err: err}
+			v.mu.Unlock()
+			return nil, err
+		}
+		hw.state = hwCanceled{err: ErrSnapshotClosed}
+		v.mu.Unlock()
+		return HoldRetry{}, nil
+	case hwClaimed:
+		if err := cmp.Or(ctxErr, waitErr); err != nil {
+			hw.state = hwCanceled{err: err}
+			v.mu.Unlock()
+			return nil, err
+		}
 		finished := hw.finished
 		v.mu.Unlock()
 		<-finished
 		v.mu.Lock()
-		p, err := hw.pending, hw.err
-		hw.pending = nil
-		hw.canceled = true
-		v.mu.Unlock()
-		if p != nil && ctxErr != nil {
-			v.forgetPending(p)
-			return nil, errors.Join(ctxErr, p.end(ctxErr))
-		}
-		if err != nil {
+		switch done := hw.state.(type) {
+		case hwArmed:
+			p := done.pending
+			hw.state = hwArmed{}
+			v.mu.Unlock()
+			return HoldArmed{Hold: p}, nil
+		case hwFailed:
+			err := done.err
+			v.mu.Unlock()
 			return nil, err
+		case hwCanceled:
+			err := cmp.Or(done.err, ErrSnapshotClosed)
+			v.mu.Unlock()
+			return nil, err
+		default:
+			v.mu.Unlock()
+			panic(fmt.Sprintf("hold waiter finished in unexpected state %T", hw.state))
 		}
-		return p, nil
+	default:
+		v.mu.Unlock()
+		panic(fmt.Sprintf("finish hold waiter in unexpected state %T", hw.state))
 	}
-	hw.canceled = true
-	v.mu.Unlock()
-	return nil, nil
 }
 
 // promotePending atomically moves p from pendingHolds to snapshots and
@@ -609,10 +616,7 @@ func (v *Views) endSnapshots(err error) error {
 	waiters := v.holdWaiters
 	v.holdWaiters = nil
 	for _, hw := range waiters {
-		hw.canceled = true
-		if hw.err == nil {
-			hw.err = err
-		}
+		hw.state = hwCanceled{err: err}
 	}
 	var toRelease []pendingResources
 	for _, p := range pending {

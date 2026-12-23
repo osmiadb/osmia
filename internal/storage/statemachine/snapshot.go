@@ -325,18 +325,35 @@ type FlushBusy struct {
 
 func (FlushBusy) isHoldAttempt() {}
 
+// FlushBusyResult is the sealed result of FlushBusy.Wait.
+type FlushBusyResult interface {
+	isFlushBusyResult()
+}
+
+// HoldArmed reports that Apply armed a PendingHold for the waiting caller.
+type HoldArmed struct {
+	Hold *PendingHold
+}
+
+func (HoldArmed) isFlushBusyResult() {}
+
+// HoldRetry reports that the in-flight flush completed without arming a hold
+// for the caller, so the caller should retry BeginHold.
+type HoldRetry struct{}
+
+func (HoldRetry) isFlushBusyResult() {}
+
 // Wait blocks outside caller locks until either the in-flight KV flush
-// completes (returning nil, nil so the caller retries BeginHold), Apply arms
-// a PendingHold for this waiter once the freeze slot opens (returning that
-// PendingHold directly), the Machine closes or installs a snapshot, or ctx is
-// canceled.
-func (b FlushBusy) Wait(ctx context.Context) (*PendingHold, error) {
+// completes (returning HoldRetry so the caller retries BeginHold), Apply arms
+// a PendingHold for this waiter once the freeze slot opens (returning
+// HoldArmed), the Machine closes or installs a snapshot, or ctx is canceled.
+func (b FlushBusy) Wait(ctx context.Context) (FlushBusyResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	hw := &holdWaiter{cancel: cancel, finished: make(chan struct{})}
+	hw := &holdWaiter{cancel: cancel, finished: make(chan struct{}), state: hwQueued{}}
 	if err := b.m.views.addHoldWaiter(hw); err != nil {
 		return nil, err
 	}
@@ -371,12 +388,11 @@ func (m *Machine) serviceHoldWaiter() error {
 		}
 		switch a := attempt.(type) {
 		case *PendingHold:
-			m.views.deliverHoldWaiter(hw, a)
-			return nil
+			return m.views.deliverHoldWaiter(hw, a)
 		case FlushBusy:
-			if !m.views.unclaimHoldWaiter(hw) {
-				return nil
-			}
+			err := fmt.Errorf("begin a hold at LSN %d: flush busy after hold slot opened", m.applied)
+			m.views.failHoldWaiter(hw, err)
+			return err
 		default:
 			err := fmt.Errorf("begin a hold at LSN %d: unexpected hold attempt %T", m.applied, attempt)
 			m.views.failHoldWaiter(hw, err)
@@ -687,12 +703,17 @@ func (m *Machine) TakeSnapshot() (*Snapshot, error) {
 		case *PendingHold:
 			pending = a
 		case FlushBusy:
-			pending, err = a.Wait(context.Background())
+			res, err := a.Wait(context.Background())
 			if err != nil {
 				return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
 			}
-			if pending == nil {
+			switch r := res.(type) {
+			case HoldArmed:
+				pending = r.Hold
+			case HoldRetry:
 				continue
+			default:
+				return nil, fmt.Errorf("take a snapshot at LSN %d: unexpected flush busy result %T", m.applied, res)
 			}
 		default:
 			return nil, fmt.Errorf("take a snapshot at LSN %d: unexpected hold attempt %T", m.applied, attempt)

@@ -41,3 +41,19 @@ func snapshotCRCFileHook() {
 		(*fn)()
 	}
 }
+
+var holdDeliverHookFn atomic.Pointer[func()]
+
+func setHoldDeliverHook(fn func()) {
+	if fn == nil {
+		holdDeliverHookFn.Store(nil)
+		return
+	}
+	holdDeliverHookFn.Store(&fn)
+}
+
+func holdDeliverHook() {
+	if fn := holdDeliverHookFn.Load(); fn != nil {
+		(*fn)()
+	}
+}

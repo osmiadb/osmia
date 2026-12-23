@@ -105,12 +105,17 @@ func (n *Node) HoldShardCheckpoint(ctx context.Context, shardID ids.ShardID) (*s
 		case *statemachine.PendingHold:
 			pending = a
 		case statemachine.FlushBusy:
-			pending, err = a.Wait(ctx)
+			res, err := a.Wait(ctx)
 			if err != nil {
 				return nil, fmt.Errorf("hold checkpoint of shard %q: %w", shardID, err)
 			}
-			if pending == nil {
+			switch r := res.(type) {
+			case statemachine.HoldArmed:
+				pending = r.Hold
+			case statemachine.HoldRetry:
 				continue
+			default:
+				return nil, fmt.Errorf("hold checkpoint of shard %q: unexpected flush busy result %T", shardID, res)
 			}
 		default:
 			return nil, fmt.Errorf("hold checkpoint of shard %q: unexpected hold attempt %T", shardID, attempt)
@@ -142,12 +147,17 @@ func (a shardApplier) TakeSnapshot() (journal.Snapshot, error) {
 		case *statemachine.PendingHold:
 			pending = h
 		case statemachine.FlushBusy:
-			pending, err = h.Wait(context.Background())
+			res, err := h.Wait(context.Background())
 			if err != nil {
 				return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
 			}
-			if pending == nil {
+			switch r := res.(type) {
+			case statemachine.HoldArmed:
+				pending = r.Hold
+			case statemachine.HoldRetry:
 				continue
+			default:
+				return nil, fmt.Errorf("take a snapshot of shard %q: unexpected flush busy result %T", a.sh.id, res)
 			}
 		default:
 			return nil, fmt.Errorf("take a snapshot of shard %q: unexpected hold attempt %T", a.sh.id, attempt)

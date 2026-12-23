@@ -2,8 +2,6 @@ package engine
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -61,10 +59,6 @@ type versionState struct {
 	// freezeWanted asks for a freeze of the active memtable as soon as no
 	// memtable waits for its flush and no Reservation is open.
 	freezeWanted bool
-	// holdWaiters counts active FlushBusy.Wait callers. While non-zero,
-	// installFlush defers freezeIfWantedLocked so a waiting hold can claim
-	// the next freeze slot first.
-	holdWaiters int
 	// changed is closed and made again at each change that a waiting Write
 	// or Flush may wait for.
 	changed chan struct{}
@@ -442,164 +436,13 @@ func (v *versionState) installFlush(next *manifest.State, f *mem) {
 	v.frozen = nil
 	v.durable = f.m.Last()
 	v.pinLocked(f.h, f.m.Size())
-	v.holds.fulfill(v.durable, v.owner.dir.HoldCopy)
-	if v.holdWaiters == 0 {
-		v.freezeIfWantedLocked()
-	}
+	v.holds.fulfillLocked(v.durable, v.owner.dir.HoldCopy)
+	v.freezeIfWantedLocked()
 	v.signalLocked()
 	v.chargeMemLocked()
 	v.updateLevelStepMaxLocked(next)
 	v.updateMemStepMaxLocked()
 	v.mu.Unlock()
-}
-
-type holdWaiter struct {
-	seq    uint64
-	done   bool
-	waited bool
-	taken  bool
-	copy   *manifest.Copy
-	err    error
-}
-
-// flushHolds tracks flush-completion hold waiters under versionState.mu.
-type flushHolds struct {
-	waiters []*holdWaiter
-}
-
-func (fh *flushHolds) add(seq uint64) *holdWaiter {
-	w := &holdWaiter{seq: seq}
-	fh.waiters = append(fh.waiters, w)
-	return w
-}
-
-func (fh *flushHolds) fulfill(durable uint64, capture func() (*manifest.Copy, error)) {
-	if len(fh.waiters) == 0 {
-		return
-	}
-	var kept []*holdWaiter
-	for _, w := range fh.waiters {
-		switch {
-		case w.done:
-		case w.seq > durable:
-			kept = append(kept, w)
-		case w.seq < durable:
-			w.done = true
-			w.err = fmt.Errorf("capture hold at batch %d: durable batch jumped to %d", w.seq, durable)
-		default:
-			cp, err := capture()
-			w.done = true
-			w.copy = cp
-			w.err = err
-		}
-	}
-	fh.waiters = kept
-}
-
-func (fh *flushHolds) cancel(w *holdWaiter, err error) (cp *manifest.Copy, changed bool) {
-	if w.taken {
-		return nil, false
-	}
-	if idx := slices.Index(fh.waiters, w); idx >= 0 {
-		fh.waiters = slices.Delete(fh.waiters, idx, idx+1)
-		changed = true
-	}
-	cp = w.copy
-	w.copy = nil
-	if cp != nil || !w.done || w.err == nil {
-		changed = true
-	}
-	w.done = true
-	if w.err == nil {
-		w.err = err
-	}
-	return cp, changed
-}
-
-func (fh *flushHolds) cancelAll(err error) {
-	for _, w := range fh.waiters {
-		w.done = true
-		if w.err == nil {
-			w.err = err
-		}
-	}
-	fh.waiters = nil
-}
-
-func (v *versionState) armHold(dir *manifest.Dir) (attempt HoldAttempt, wake bool, err error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if err := v.usable(); err != nil {
-		return nil, false, err
-	}
-	if v.writing {
-		return nil, false, errors.New("freeze a hold while a write reservation is open")
-	}
-	seq := v.seq
-	if v.active.m.Last() == 0 {
-		if v.frozen == nil {
-			cp, err := dir.HoldCopy()
-			if err != nil {
-				return nil, false, err
-			}
-			return &FlushHold{e: v.owner, w: &holdWaiter{seq: seq, done: true, copy: cp}}, false, nil
-		}
-		return &FlushHold{e: v.owner, w: v.holds.add(seq)}, false, nil
-	}
-	if v.frozen != nil {
-		return FlushBusy{e: v.owner, seq: v.frozen.m.Last()}, false, nil
-	}
-	v.freezeLocked()
-	return &FlushHold{e: v.owner, w: v.holds.add(seq)}, true, nil
-}
-
-func (v *versionState) waitHold(ctx context.Context, w *holdWaiter) (*manifest.Copy, error) {
-	v.mu.Lock()
-	if w.waited {
-		v.mu.Unlock()
-		return nil, errors.New("wait on a flush hold that was already waited")
-	}
-	w.waited = true
-	for {
-		if err := v.usable(); err != nil {
-			cp, _ := v.holds.cancel(w, err)
-			v.mu.Unlock()
-			if cp != nil {
-				err = base.JoinErr(err, cp.Release())
-			}
-			return nil, err
-		}
-		if err := ctx.Err(); err != nil {
-			cp, _ := v.holds.cancel(w, err)
-			v.mu.Unlock()
-			if cp != nil {
-				err = base.JoinErr(err, cp.Release())
-			}
-			return nil, err
-		}
-		if w.done {
-			if w.err != nil {
-				err := w.err
-				v.mu.Unlock()
-				return nil, err
-			}
-			if v.reported >= w.seq {
-				cp := w.copy
-				w.copy = nil
-				w.taken = true
-				v.mu.Unlock()
-				return cp, nil
-			}
-		}
-		if err := v.waitCtxLocked(ctx); err != nil {
-			cp, _ := v.holds.cancel(w, err)
-			v.mu.Unlock()
-			if cp != nil {
-				err = base.JoinErr(err, cp.Release())
-			}
-			return nil, err
-		}
-	}
 }
 
 func (v *versionState) markReported(seq uint64) {
@@ -645,7 +488,7 @@ func (v *versionState) prepareClose() (moved []string) {
 	if cancelErr == nil {
 		cancelErr = ErrClosed
 	}
-	v.holds.cancelAll(cancelErr)
+	v.holds.cancelAllLocked(cancelErr)
 	moved = v.dropPinsLocked()
 	v.signalLocked()
 	return moved

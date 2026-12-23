@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -39,6 +40,9 @@ const (
 	// DefaultClonePreCheckMaxAge is the maximum monotonic age of any existing
 	// WAL segment accepted when starting an online clone.
 	DefaultClonePreCheckMaxAge = time.Hour
+	// DefaultCloneBoundsPollInterval is the maximum interval between clone
+	// retention checks while waiting on HoldShardCheckpoint or ReserveClosedCut.
+	DefaultCloneBoundsPollInterval = time.Second
 )
 
 // CloneHost supplies the live-node operations that Cloner needs without
@@ -61,26 +65,30 @@ type CloneHost interface {
 // Cloner serves at most one concurrent online Clone stream per node with
 // rolling per-shard WAL floors and a single closed-timestamp cut.
 type Cloner struct {
-	host           CloneHost
-	active         atomic.Bool
-	now            func() time.Time
-	chunkBytes     int
-	stallTimeout   time.Duration
-	maxPinnedBytes int64
-	maxPinnedAge   time.Duration
-	maxPreCheckAge time.Duration
+	host               CloneHost
+	active             atomic.Bool
+	now                func() time.Time
+	newTimer           func(time.Duration) clock.Timer
+	boundsPollInterval time.Duration
+	chunkBytes         int
+	stallTimeout       time.Duration
+	maxPinnedBytes     int64
+	maxPinnedAge       time.Duration
+	maxPreCheckAge     time.Duration
 }
 
 // NewCloner constructs a Cloner backed by host using production bounds.
 func NewCloner(host CloneHost) *Cloner {
 	return &Cloner{
-		host:           host,
-		now:            clock.Monotonic,
-		chunkBytes:     DefaultCloneChunkBytes,
-		stallTimeout:   DefaultCloneStallTimeout,
-		maxPinnedBytes: DefaultCloneMaxPinnedBytes,
-		maxPinnedAge:   DefaultCloneMaxPinnedAge,
-		maxPreCheckAge: DefaultClonePreCheckMaxAge,
+		host:               host,
+		now:                clock.Monotonic,
+		newTimer:           clock.NewElapsedTimer,
+		boundsPollInterval: DefaultCloneBoundsPollInterval,
+		chunkBytes:         DefaultCloneChunkBytes,
+		stallTimeout:       DefaultCloneStallTimeout,
+		maxPinnedBytes:     DefaultCloneMaxPinnedBytes,
+		maxPinnedAge:       DefaultCloneMaxPinnedAge,
+		maxPreCheckAge:     DefaultClonePreCheckMaxAge,
 	}
 }
 
@@ -188,8 +196,12 @@ func (c *Cloner) StreamClone(ctx context.Context, send func(*osmiav1.CloneRespon
 		}
 	}
 
-	cutWall, err := c.host.ReserveClosedCut(ctx)
-	if err != nil {
+	var cutWall time.Time
+	if err := st.callWithBoundsWatch(func(wctx context.Context) error {
+		var rerr error
+		cutWall, rerr = c.host.ReserveClosedCut(wctx)
+		return rerr
+	}); err != nil {
 		return err
 	}
 	cutWall = cutWall.UTC()
@@ -230,6 +242,10 @@ func (st *cloneStreamState) checkBounds() error {
 	if err := st.ctx.Err(); err != nil {
 		return err
 	}
+	return st.checkPinnedBounds()
+}
+
+func (st *cloneStreamState) checkPinnedBounds() error {
 	if pinned := st.c.host.PinnedCloneBytes(); pinned > st.c.maxPinnedBytes {
 		return dberr.New(reasons.SnapshotExpired, "clone stream aborted because pinned WAL bytes exceeded the clone retention limit")
 	}
@@ -237,6 +253,57 @@ func (st *cloneStreamState) checkBounds() error {
 		return dberr.New(reasons.SnapshotExpired, "clone stream aborted because the oldest pinned WAL segment reached the retention age limit")
 	}
 	return nil
+}
+
+func (st *cloneStreamState) nextBoundsWait() time.Duration {
+	wait := st.c.boundsPollInterval
+	if wait <= 0 {
+		wait = DefaultCloneBoundsPollInterval
+	}
+	if age, ok := st.c.host.OldestPinnedCloneSegmentAge().Get(); ok && age < st.c.maxPinnedAge {
+		wait = max(time.Millisecond, min(wait, st.c.maxPinnedAge-age))
+	}
+	return wait
+}
+
+func (st *cloneStreamState) callWithBoundsWatch(fn func(ctx context.Context) error) error {
+	if err := st.checkBounds(); err != nil {
+		return err
+	}
+	childCtx, cancel := context.WithCancelCause(st.ctx)
+	defer cancel(nil)
+
+	done := make(chan struct{})
+	var tripped atomic.Pointer[error]
+	var callErr error
+	background.ForkJoin(2, func(i int) {
+		if i == 0 {
+			defer close(done)
+			callErr = fn(childCtx)
+			return
+		}
+		for {
+			if st.ctx.Err() != nil {
+				return
+			}
+			if berr := st.checkPinnedBounds(); berr != nil {
+				tripped.Store(&berr)
+				cancel(berr)
+				return
+			}
+			tm := st.c.newTimer(st.nextBoundsWait())
+			select {
+			case <-done:
+				tm.Stop()
+				return
+			case <-tm.C():
+			}
+		}
+	})
+	if berr := tripped.Load(); berr != nil && (callErr == nil || errors.Is(callErr, context.Canceled)) {
+		return *berr
+	}
+	return callErr
 }
 
 func (st *cloneStreamState) sendResp(resp *osmiav1.CloneResponse) error {
@@ -278,11 +345,18 @@ func (st *cloneStreamState) streamShardBase(sid ids.ShardID, prior []ids.ShardID
 		return err
 	}
 
-	held, err := st.c.host.HoldShardCheckpoint(st.ctx, sid)
+	var held HeldCheckpoint
+	err = st.callWithBoundsWatch(func(wctx context.Context) error {
+		var herr error
+		held, herr = st.c.host.HoldShardCheckpoint(wctx, sid)
+		return herr
+	})
+	if held != nil {
+		st.curHeld = held
+	}
 	if err != nil {
 		return err
 	}
-	st.curHeld = held
 	heldLSN := held.LSN()
 	if err := st.pinShard(sid, heldLSN+1); err != nil {
 		return err

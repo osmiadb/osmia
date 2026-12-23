@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"io/fs"
@@ -101,6 +102,9 @@ type fakeCloneHost struct {
 	advancedWM   opt.Val[time.Time]
 	epoch        ids.ShardMapEpoch
 	onScan       func(sid ids.ShardID)
+	onHold       func(ctx context.Context, sid ids.ShardID) error
+	onReserveCut func(ctx context.Context) error
+	onSetFloor   func(sid ids.ShardID, floor opt.Val[logentry.LSN])
 	openHolds    int
 }
 
@@ -128,7 +132,15 @@ func (h *fakeCloneHost) CommittedLSN(sid ids.ShardID) (logentry.LSN, error) {
 	defer h.mu.Unlock()
 	return h.committed[sid], nil
 }
-func (h *fakeCloneHost) HoldShardCheckpoint(_ context.Context, sid ids.ShardID) (HeldCheckpoint, error) {
+func (h *fakeCloneHost) HoldShardCheckpoint(ctx context.Context, sid ids.ShardID) (HeldCheckpoint, error) {
+	h.mu.Lock()
+	hook := h.onHold
+	h.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, sid); err != nil {
+			return nil, err
+		}
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	base := h.held[sid]
@@ -147,7 +159,6 @@ func (h *fakeCloneHost) HoldShardCheckpoint(_ context.Context, sid ids.ShardID) 
 }
 func (h *fakeCloneHost) SetCloneFloor(sid ids.ShardID, floor opt.Val[logentry.LSN]) error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.pinHistory = append(h.pinHistory, struct {
 		sid   ids.ShardID
 		floor opt.Val[logentry.LSN]
@@ -157,7 +168,22 @@ func (h *fakeCloneHost) SetCloneFloor(sid ids.ShardID, floor opt.Val[logentry.LS
 	} else {
 		delete(h.floors, sid)
 	}
+	hook := h.onSetFloor
+	h.mu.Unlock()
+	if hook != nil {
+		hook(sid, floor)
+	}
 	return nil
+}
+func (h *fakeCloneHost) setPinnedBytes(v int64) {
+	h.mu.Lock()
+	h.pinnedBytes = v
+	h.mu.Unlock()
+}
+func (h *fakeCloneHost) setPinnedAge(v opt.Val[time.Duration]) {
+	h.mu.Lock()
+	h.pinnedAge = v
+	h.mu.Unlock()
 }
 func (h *fakeCloneHost) PinnedCloneBytes() int64 {
 	h.mu.Lock()
@@ -190,7 +216,15 @@ func (h *fakeCloneHost) ScanShardRange(_ context.Context, sid ids.ShardID, after
 	}
 	return nil
 }
-func (h *fakeCloneHost) ReserveClosedCut(context.Context) (time.Time, error) {
+func (h *fakeCloneHost) ReserveClosedCut(ctx context.Context) (time.Time, error) {
+	h.mu.Lock()
+	hook := h.onReserveCut
+	h.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return time.Time{}, err
+		}
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.cutTime, nil
@@ -368,16 +402,55 @@ func TestClonerBoundsAndSingleFlight(t *testing.T) {
 		}
 		h.onScan = nil
 
-		// Violate ref_lsn bound: tenant WAL references Global LSN 5 while Global cut is 1.
-		badEntry := encodeTestEntry(t, logentry.Entry{
-			LSN:           2,
-			LeaderTime:    h.cutTime.Add(-100 * time.Millisecond),
-			ShardMapEpoch: 1,
-			RefLSN:        opt.Some(logentry.LSN(5)),
-		})
-		h.wal["shard_1"] = []fakeWALEntry{{lsn: 2, data: badEntry}}
-		if err := c.StreamClone(t.Context(), func(*osmiav1.CloneResponse) error { return nil }); err == nil {
-			t.Fatal("expected causality error when cut_lsns[global] < maxRefLSN")
+		// Violate ref_lsn, catalog_version, and shard_map_epoch lower bounds on Meta/Global.
+		for _, tc := range []struct {
+			name       string
+			entry      logentry.Entry
+			wantSubstr string
+		}{
+			{
+				name: "ref_lsn",
+				entry: logentry.Entry{
+					LSN:           2,
+					LeaderTime:    h.cutTime.Add(-100 * time.Millisecond),
+					ShardMapEpoch: 1,
+					RefLSN:        opt.Some(logentry.LSN(5)),
+				},
+				wantSubstr: "below referenced ref_lsn 5",
+			},
+			{
+				name: "catalog_version",
+				entry: logentry.Entry{
+					LSN:            2,
+					LeaderTime:     h.cutTime.Add(-100 * time.Millisecond),
+					CatalogVersion: 5,
+					ShardMapEpoch:  1,
+				},
+				wantSubstr: "below referenced catalog_version 5",
+			},
+			{
+				name: "shard_map_epoch",
+				entry: logentry.Entry{
+					LSN:           2,
+					LeaderTime:    h.cutTime.Add(-100 * time.Millisecond),
+					ShardMapEpoch: 5,
+				},
+				wantSubstr: "below referenced shard_map_epoch 5",
+			},
+		} {
+			h.wal["shard_1"] = []fakeWALEntry{{lsn: 2, data: encodeTestEntry(t, tc.entry)}}
+			err := c.StreamClone(t.Context(), func(*osmiav1.CloneResponse) error { return nil })
+			de, ok := errors.AsType[*dberr.Error](err)
+			if !ok || de.Reason() != reasons.Internal {
+				t.Fatalf("causality %s err = %v, want INTERNAL", tc.name, err)
+			}
+			cause := errors.Unwrap(de)
+			if cause == nil || !strings.Contains(cause.Error(), tc.wantSubstr) {
+				t.Fatalf("causality %s cause = %v, want substring %q", tc.name, cause, tc.wantSubstr)
+			}
+			if c.ActiveStreams() != 0 || len(h.floors) != 0 || h.openHolds != 0 {
+				t.Fatalf("after causality %s failure active=%d floors=%v holds=%d, want all 0", tc.name, c.ActiveStreams(), h.floors, h.openHolds)
+			}
 		}
 	})
 }
@@ -501,6 +574,329 @@ func TestClonerSlowHashSucceedsWhileStalledSendAborts(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestClonerHoldAndReserveCutBoundsWatch(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		blockCut  bool
+		tripBytes bool
+	}{
+		{name: "hold_pinned_bytes_exceeded", blockCut: false, tripBytes: true},
+		{name: "hold_pinned_age_exceeded", blockCut: false, tripBytes: false},
+		{name: "reserve_cut_pinned_bytes_exceeded", blockCut: true, tripBytes: true},
+		{name: "reserve_cut_pinned_age_exceeded", blockCut: true, tripBytes: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newFakeCloneHost()
+				entered := make(chan struct{})
+				block := func(ctx context.Context) error {
+					close(entered)
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				if tc.blockCut {
+					h.onReserveCut = block
+				} else {
+					h.onHold = func(ctx context.Context, sid ids.ShardID) error {
+						if sid == shardmap.MetaID {
+							return block(ctx)
+						}
+						return nil
+					}
+				}
+				c := NewCloner(h)
+				errCh := make(chan error, 1)
+				go func() {
+					errCh <- c.StreamClone(t.Context(), func(*osmiav1.CloneResponse) error { return nil })
+				}()
+				<-entered
+				if tc.tripBytes {
+					h.setPinnedBytes(DefaultCloneMaxPinnedBytes + 1)
+				} else {
+					h.setPinnedAge(opt.Some(DefaultCloneMaxPinnedAge))
+				}
+				err := <-errCh
+				de, ok := errors.AsType[*dberr.Error](err)
+				if !ok || de.Reason() != reasons.SnapshotExpired {
+					t.Fatalf("%s err = %v, want SNAPSHOT_EXPIRED", tc.name, err)
+				}
+				if c.ActiveStreams() != 0 || len(h.floors) != 0 || h.openHolds != 0 {
+					t.Fatalf("after %s active=%d floors=%v holds=%d, want all 0", tc.name, c.ActiveStreams(), h.floors, h.openHolds)
+				}
+			})
+		})
+	}
+}
+
+type hookReaderAt struct {
+	size   int64
+	reads  int
+	onRead func(readIdx int)
+}
+
+func (r *hookReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off >= r.size {
+		return 0, io.EOF
+	}
+	r.reads++
+	if r.onRead != nil {
+		r.onRead(r.reads)
+	}
+	n := int(min(int64(len(p)), r.size-off))
+	clear(p[:n])
+	if off+int64(n) >= r.size {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestClonerBoundsCheckedDuringFileHashing(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		trigger    func(h *fakeCloneHost, cancel context.CancelFunc)
+		wantCancel bool
+	}{
+		{
+			name: "pinned_bytes_mid_hash",
+			trigger: func(h *fakeCloneHost, _ context.CancelFunc) {
+				h.setPinnedBytes(DefaultCloneMaxPinnedBytes + 1)
+			},
+		},
+		{
+			name: "pinned_age_mid_hash",
+			trigger: func(h *fakeCloneHost, _ context.CancelFunc) {
+				h.setPinnedAge(opt.Some(DefaultCloneMaxPinnedAge))
+			},
+		},
+		{
+			name: "ctx_cancel_mid_hash",
+			trigger: func(_ *fakeCloneHost, cancel context.CancelFunc) {
+				cancel()
+			},
+			wantCancel: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			base := newFakeCloneHost()
+			rdr := &hookReaderAt{
+				size: 1 << 20, // 4 reads of 256 KiB
+				onRead: func(readIdx int) {
+					if readIdx == 1 {
+						tc.trigger(base, cancel)
+					}
+				},
+			}
+			held := &slowCloneHeld{
+				lsn:    1,
+				lt:     base.cutTime.Add(-time.Second),
+				catVer: 1,
+				size:   rdr.size,
+				reader: rdr,
+			}
+			host := &slowCloneHost{fakeCloneHost: base, heldMeta: held}
+			c := NewCloner(host)
+			var sawShardBegin bool
+			err := c.StreamClone(ctx, func(resp *osmiav1.CloneResponse) error {
+				if resp.GetShardBegin() != nil {
+					sawShardBegin = true
+				}
+				return nil
+			})
+			if tc.wantCancel {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("%s err = %v, want context.Canceled", tc.name, err)
+				}
+			} else {
+				de, ok := errors.AsType[*dberr.Error](err)
+				if !ok || de.Reason() != reasons.SnapshotExpired {
+					t.Fatalf("%s err = %v, want SNAPSHOT_EXPIRED", tc.name, err)
+				}
+			}
+			if rdr.reads != 1 {
+				t.Fatalf("%s performed %d reads before aborting, want 1", tc.name, rdr.reads)
+			}
+			if sawShardBegin {
+				t.Fatalf("%s sent ShardBegin despite mid-hash abort", tc.name)
+			}
+			if c.ActiveStreams() != 0 || len(base.floors) != 0 || base.openHolds != 0 || !held.closed {
+				t.Fatalf("after %s active=%d floors=%v holds=%d closed=%v, want 0/0/0/true", tc.name, c.ActiveStreams(), base.floors, base.openHolds, held.closed)
+			}
+		})
+	}
+}
+
+func TestClonerPreHoldPinRollingDrainAndFloorAdvancement(t *testing.T) {
+	h := newFakeCloneHost()
+	h.applied = map[ids.ShardID]logentry.LSN{shardmap.MetaID: 3, shardmap.GlobalID: 3, "shard_1": 3}
+	h.committed = map[ids.ShardID]logentry.LSN{shardmap.MetaID: 3, shardmap.GlobalID: 3, "shard_1": 3}
+	h.held = map[ids.ShardID]*fakeCloneHeld{
+		shardmap.MetaID:   {lsn: 3, lt: h.cutTime.Add(-time.Second), catVer: 1, files: map[string][]byte{"kv/m1": bytes.Repeat([]byte("m"), 64)}},
+		shardmap.GlobalID: {lsn: 3, lt: h.cutTime.Add(-time.Second), catVer: 1, files: map[string][]byte{"kv/g1": bytes.Repeat([]byte("g"), 64)}},
+		"shard_1": {lsn: 3, lt: h.cutTime.Add(-time.Second), catVer: 1, files: map[string][]byte{
+			"kv/s1": bytes.Repeat([]byte("1"), 64),
+			"kv/s2": bytes.Repeat([]byte("2"), 64),
+		}},
+	}
+	var (
+		mu          sync.Mutex
+		events      []string
+		pinnedTrace []struct {
+			floor opt.Val[logentry.LSN]
+			bytes int64
+		}
+		appendedLSN4 bool
+		appendedLSN5 bool
+	)
+	record := func(ev string) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+	h.onSetFloor = func(sid ids.ShardID, floor opt.Val[logentry.LSN]) {
+		if fl, ok := floor.Get(); ok {
+			record(fmt.Sprintf("pin:%s:%d", sid, fl))
+		} else {
+			record("unpin:" + string(sid))
+		}
+		if sid == shardmap.GlobalID {
+			var pb int64
+			if fl, ok := floor.Get(); ok {
+				switch {
+				case fl <= 3:
+					pb = 1500
+				case fl == 4:
+					pb = 1000
+				case fl == 5:
+					pb = 500
+				default:
+					pb = 0
+				}
+			}
+			h.setPinnedBytes(pb)
+			mu.Lock()
+			pinnedTrace = append(pinnedTrace, struct {
+				floor opt.Val[logentry.LSN]
+				bytes int64
+			}{floor: floor, bytes: pb})
+			mu.Unlock()
+		}
+	}
+	h.onHold = func(_ context.Context, sid ids.ShardID) error {
+		record("hold:" + string(sid))
+		return nil
+	}
+	h.onReserveCut = func(context.Context) error {
+		record("reserve_cut")
+		e6 := encodeTestEntry(t, logentry.Entry{
+			LSN:            6,
+			LeaderTime:     h.cutTime.Add(-50 * time.Millisecond),
+			CatalogVersion: 1,
+			ShardMapEpoch:  1,
+		})
+		h.mu.Lock()
+		h.wal[shardmap.GlobalID] = append(h.wal[shardmap.GlobalID], fakeWALEntry{lsn: 6, data: e6})
+		h.committed[shardmap.GlobalID] = 6
+		h.mu.Unlock()
+		return nil
+	}
+
+	c := NewCloner(h)
+	err := c.StreamClone(t.Context(), func(resp *osmiav1.CloneResponse) error {
+		switch p := resp.GetPart().(type) {
+		case *osmiav1.CloneResponse_ShardBegin:
+			if p.ShardBegin.GetShardId() == "shard_1" && !appendedLSN4 {
+				appendedLSN4 = true
+				e4 := encodeTestEntry(t, logentry.Entry{
+					LSN:            4,
+					LeaderTime:     h.cutTime.Add(-300 * time.Millisecond),
+					CatalogVersion: 1,
+					ShardMapEpoch:  1,
+				})
+				h.mu.Lock()
+				h.wal[shardmap.GlobalID] = append(h.wal[shardmap.GlobalID], fakeWALEntry{lsn: 4, data: e4})
+				h.committed[shardmap.GlobalID] = 4
+				h.mu.Unlock()
+			}
+		case *osmiav1.CloneResponse_FileChunk:
+			sid := p.FileChunk.GetShardId()
+			fp := p.FileChunk.GetPath()
+			record(fmt.Sprintf("file:%s:%s", sid, fp))
+			if sid == "shard_1" && fp == "kv/s2" && !appendedLSN5 {
+				appendedLSN5 = true
+				e5 := encodeTestEntry(t, logentry.Entry{
+					LSN:            5,
+					LeaderTime:     h.cutTime.Add(-200 * time.Millisecond),
+					CatalogVersion: 1,
+					ShardMapEpoch:  1,
+				})
+				h.mu.Lock()
+				h.wal[shardmap.GlobalID] = append(h.wal[shardmap.GlobalID], fakeWALEntry{lsn: 5, data: e5})
+				h.committed[shardmap.GlobalID] = 5
+				h.mu.Unlock()
+			}
+		case *osmiav1.CloneResponse_WalChunk:
+			record(fmt.Sprintf("wal:%s:%d", p.WalChunk.GetShardId(), p.WalChunk.GetLsn()))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamClone: %v", err)
+	}
+
+	idx := func(ev string) int {
+		i := slices.Index(events, ev)
+		if i < 0 {
+			t.Fatalf("missing event %q in %v", ev, events)
+		}
+		return i
+	}
+	// (a) Initial SetCloneFloor(max(1, applied)) strictly precedes HoldShardCheckpoint.
+	for _, sid := range h.shards {
+		prePin := idx(fmt.Sprintf("pin:%s:3", sid))
+		hold := idx("hold:" + string(sid))
+		postPin := idx(fmt.Sprintf("pin:%s:4", sid))
+		if prePin >= hold || hold >= postPin {
+			t.Fatalf("shard %s pin/hold order wrong: prePin=%d hold=%d postPin=%d (events=%v)", sid, prePin, hold, postPin, events)
+		}
+	}
+	// (b) Rolling drain sends global LSN 4 between shard_1 files and LSN 5 before ReserveClosedCut.
+	wal4 := idx("wal:global:4")
+	fileS2 := idx("file:shard_1:kv/s2")
+	wal5 := idx("wal:global:5")
+	cut := idx("reserve_cut")
+	if wal4 >= fileS2 {
+		t.Fatalf("expected global LSN 4 to drain between shard_1 files: wal4=%d fileS2=%d (events=%v)", wal4, fileS2, events)
+	}
+	if wal5 >= cut {
+		t.Fatalf("expected global LSN 5 to drain before ReserveClosedCut: wal5=%d reserve_cut=%d (events=%v)", wal5, cut, events)
+	}
+	// (c) Floor advances monotonically to lsn+1, reducing PinnedCloneBytes to 0 before unpin.
+	if pin5, pin6, pin7, unpin := idx("pin:global:5"), idx("pin:global:6"), idx("pin:global:7"), idx("unpin:global"); pin5 >= pin6 || pin6 >= cut || cut >= pin7 || pin7 >= unpin {
+		t.Fatalf("global floor advance order wrong: pin5=%d pin6=%d cut=%d pin7=%d unpin=%d (events=%v)", pin5, pin6, cut, pin7, unpin, events)
+	}
+	var saw1000, saw500, saw0At6 bool
+	for _, pt := range pinnedTrace {
+		if fl, ok := pt.floor.Get(); ok {
+			switch fl {
+			case 4:
+				saw1000 = saw1000 || pt.bytes == 1000
+			case 5:
+				saw500 = saw500 || pt.bytes == 500
+			case 6:
+				saw0At6 = saw0At6 || pt.bytes == 0
+			}
+		}
+	}
+	if !saw1000 || !saw500 || !saw0At6 {
+		t.Fatalf("expected pinned bytes trace 1000->500->0 across floor advances, got %+v", pinnedTrace)
+	}
+	if c.ActiveStreams() != 0 || len(h.floors) != 0 || h.openHolds != 0 {
+		t.Fatalf("post-clone active=%d floors=%v holds=%d, want all 0", c.ActiveStreams(), h.floors, h.openHolds)
+	}
 }
 
 func makeOfflineSourceDir(t *testing.T, fsys vfs.FS, dir string, dbID ids.DatabaseID, clk clock.Clock) (ids.DatabaseID, string) {
@@ -806,6 +1202,72 @@ func TestCloneLocalConsistencyChecksWALReplayTornTailAnd65Shards(t *testing.T) {
 		}
 	})
 
+	t.Run("missing_shard_absent_from_wal_fails", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		mem := vfs.NewMem()
+		srcDB, err := ids.DatabaseIDFromBytes([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+		if err != nil {
+			t.Fatal(err)
+		}
+		makeOfflineSourceDir(t, mem, "/src", srcDB, clk)
+		if err := removeAllFS(mem, "/src/shards/shard_1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := removeAllFS(mem, "/src/wal"); err != nil {
+			t.Fatal(err)
+		}
+		if err := commitlog.Seed(mem, "/src/wal", []commitlog.SeedShard{
+			{ShardID: shardmap.MetaID, AppliedLSN: 1},
+			{ShardID: shardmap.GlobalID, AppliedLSN: 1},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, err = CloneLocal(t.Context(), CloneLocalOptions{FS: mem, FromDir: "/src", DataDir: "/dst", Clock: clk})
+		if err == nil || !strings.Contains(err.Error(), "do not match meta shard_map") {
+			t.Fatalf("CloneLocal missing shard absent from WAL err = %v, want shard_map mismatch", err)
+		}
+	})
+
+	t.Run("extra_unexpected_shard_dir_fails", func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		mem := vfs.NewMem()
+		srcDB, err := ids.DatabaseIDFromBytes([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+		if err != nil {
+			t.Fatal(err)
+		}
+		makeOfflineSourceDir(t, mem, "/src", srcDB, clk)
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		s2dir := "/src/shards/shard_2"
+		if err := mem.Mkdir(s2dir); err != nil {
+			t.Fatal(err)
+		}
+		m, err := statemachine.Open(mem, s2dir, statemachine.Options{
+			Tables: kv.Options{Clock: clk, Executor: ex},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		enc := encodeTestEntry(t, logentry.Entry{LSN: 1, LeaderTime: clk.Now(), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: []byte("v")}}})
+		if err := errors.Join(m.Apply(1, enc), m.Checkpoint(), m.Close(), ex.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if err := removeAllFS(mem, "/src/wal"); err != nil {
+			t.Fatal(err)
+		}
+		if err := commitlog.Seed(mem, "/src/wal", []commitlog.SeedShard{
+			{ShardID: shardmap.MetaID, AppliedLSN: 1},
+			{ShardID: shardmap.GlobalID, AppliedLSN: 1},
+			{ShardID: "shard_1", AppliedLSN: 1},
+			{ShardID: "shard_2", AppliedLSN: 1},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, err = CloneLocal(t.Context(), CloneLocalOptions{FS: mem, FromDir: "/src", DataDir: "/dst", Clock: clk})
+		if err == nil || !strings.Contains(err.Error(), "do not match meta shard_map") {
+			t.Fatalf("CloneLocal extra shard err = %v, want shard_map mismatch", err)
+		}
+	})
+
 	t.Run("state_lsn_gt_wal_committed_fails", func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		mem := vfs.NewMem()
@@ -1046,83 +1508,123 @@ func TestCloneLocalConsistencyChecksWALReplayTornTailAnd65Shards(t *testing.T) {
 	})
 }
 
-func TestCloneRemoteValidationAndChecksumErrors(t *testing.T) {
-	clk := clock.NewVirtual(clock.Real{})
-	goodData := []byte("hello clone world")
-	goodSHA := sha256.Sum256(goodData)
-	goodCRC := crc32.Checksum(goodData, crc32cTable)
+func TestValidateClonedShardSetAndBounds(t *testing.T) {
+	sm1 := makeShardMap(1, 2)
+	sm2 := makeShardMap(2, 2)
+	baseShards := []ids.ShardID{shardmap.MetaID, shardmap.GlobalID, "shard_1"}
 
-	runWith := func(name string, stream func(context.Context, func(*osmiav1.CloneResponse) error) error) {
-		t.Helper()
-		t.Run(name, func(t *testing.T) {
-			mem := vfs.NewMem()
-			dst := "/dst-" + name
-			_, err := CloneRemote(t.Context(), CloneRemoteOptions{FS: mem, DataDir: dst, Stream: stream, Clock: clk})
-			if err == nil {
-				t.Fatalf("%s unexpectedly succeeded", name)
-			}
-			if _, serr := mem.Stat(dst); !errors.Is(serr, fs.ErrNotExist) {
-				t.Fatalf("%s left target dir %s behind (err=%v)", name, dst, serr)
+	got, err := validateClonedShardSetAndBounds("op", baseShards, 5, 5, 5, opt.Some(sm1), 5, 5, 2)
+	if err != nil {
+		t.Fatalf("valid validateClonedShardSetAndBounds failed: %v", err)
+	}
+	if !slices.Equal(got, baseShards) {
+		t.Fatalf("valid shards = %v, want %v", got, baseShards)
+	}
+
+	for _, tc := range []struct {
+		name             string
+		clonedShards     []ids.ShardID
+		globalApplied    logentry.LSN
+		metaApplied      logentry.LSN
+		metaCatVer       logentry.LSN
+		finalSM          opt.Val[shardmap.Map]
+		maxRefLSN        logentry.LSN
+		maxCatVer        logentry.LSN
+		maxShardMapEpoch ids.ShardMapEpoch
+		wantSubstr       string
+	}{
+		{
+			name:             "ref_lsn_below_bound",
+			clonedShards:     baseShards,
+			globalApplied:    4,
+			metaApplied:      5,
+			metaCatVer:       5,
+			finalSM:          opt.Some(sm1),
+			maxRefLSN:        5,
+			maxCatVer:        5,
+			maxShardMapEpoch: 2,
+			wantSubstr:       "global applied LSN 4 is below referenced ref_lsn 5",
+		},
+		{
+			name:             "meta_applied_below_catalog_version",
+			clonedShards:     baseShards,
+			globalApplied:    5,
+			metaApplied:      4,
+			metaCatVer:       5,
+			finalSM:          opt.Some(sm1),
+			maxRefLSN:        5,
+			maxCatVer:        5,
+			maxShardMapEpoch: 2,
+			wantSubstr:       "meta LSN 4 (catalog version 5) is below referenced catalog_version 5",
+		},
+		{
+			name:             "meta_catalog_version_below_bound",
+			clonedShards:     baseShards,
+			globalApplied:    5,
+			metaApplied:      5,
+			metaCatVer:       4,
+			finalSM:          opt.Some(sm1),
+			maxRefLSN:        5,
+			maxCatVer:        5,
+			maxShardMapEpoch: 2,
+			wantSubstr:       "meta LSN 5 (catalog version 4) is below referenced catalog_version 5",
+		},
+		{
+			name:             "missing_shard_map",
+			clonedShards:     baseShards,
+			globalApplied:    5,
+			metaApplied:      5,
+			metaCatVer:       5,
+			finalSM:          opt.None[shardmap.Map](),
+			maxRefLSN:        5,
+			maxCatVer:        5,
+			maxShardMapEpoch: 2,
+			wantSubstr:       "meta shard has no shard_map",
+		},
+		{
+			name:             "shard_map_epoch_below_bound",
+			clonedShards:     baseShards,
+			globalApplied:    5,
+			metaApplied:      5,
+			metaCatVer:       5,
+			finalSM:          opt.Some(sm1),
+			maxRefLSN:        5,
+			maxCatVer:        5,
+			maxShardMapEpoch: 3,
+			wantSubstr:       "meta shard_map epoch 2 is below referenced shard_map_epoch 3",
+		},
+		{
+			name:             "missing_tenant_shard",
+			clonedShards:     baseShards,
+			globalApplied:    5,
+			metaApplied:      5,
+			metaCatVer:       5,
+			finalSM:          opt.Some(sm2),
+			maxRefLSN:        5,
+			maxCatVer:        5,
+			maxShardMapEpoch: 2,
+			wantSubstr:       "cloned tenant shards [shard_1] do not match meta shard_map [shard_1 shard_2]",
+		},
+		{
+			name:             "extra_tenant_shard",
+			clonedShards:     []ids.ShardID{shardmap.MetaID, shardmap.GlobalID, "shard_1", "shard_2"},
+			globalApplied:    5,
+			metaApplied:      5,
+			metaCatVer:       5,
+			finalSM:          opt.Some(sm1),
+			maxRefLSN:        5,
+			maxCatVer:        5,
+			maxShardMapEpoch: 2,
+			wantSubstr:       "cloned tenant shards [shard_1 shard_2] do not match meta shard_map [shard_1]",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := validateClonedShardSetAndBounds("op", tc.clonedShards, tc.globalApplied, tc.metaApplied, tc.metaCatVer, tc.finalSM, tc.maxRefLSN, tc.maxCatVer, tc.maxShardMapEpoch)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("%s err = %v, want substring %q", tc.name, err, tc.wantSubstr)
 			}
 		})
 	}
-
-	runWith("bad_file_crc", func(_ context.Context, onResp func(*osmiav1.CloneResponse) error) error {
-		for _, r := range []*osmiav1.CloneResponse{
-			{Part: &osmiav1.CloneResponse_Header{Header: &osmiav1.CloneHeader{FormatVersion: 1, ShardIds: []string{"meta", "global"}}}},
-			{Part: &osmiav1.CloneResponse_ShardBegin{ShardBegin: &osmiav1.CloneShardBegin{
-				ShardId: "meta",
-				Files:   []*osmiav1.CloneFileMeta{{Path: "kv/a", Size: uint64(len(goodData)), Crc32C: goodCRC, Sha256: goodSHA[:]}},
-			}}},
-			{Part: &osmiav1.CloneResponse_FileChunk{FileChunk: &osmiav1.CloneFileChunk{
-				ShardId: "meta", Path: "kv/a", Offset: 0, Data: goodData, Eof: true, Crc32C: goodCRC ^ 1,
-			}}},
-		} {
-			if err := onResp(r); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-
-	runWith("path_traversal", func(_ context.Context, onResp func(*osmiav1.CloneResponse) error) error {
-		if err := onResp(&osmiav1.CloneResponse{Part: &osmiav1.CloneResponse_Header{Header: &osmiav1.CloneHeader{FormatVersion: 1, ShardIds: []string{"meta", "global"}}}}); err != nil {
-			return err
-		}
-		return onResp(&osmiav1.CloneResponse{Part: &osmiav1.CloneResponse_ShardBegin{ShardBegin: &osmiav1.CloneShardBegin{
-			ShardId: "meta",
-			Files:   []*osmiav1.CloneFileMeta{{Path: "../escape", Size: 0, Crc32C: crc32.Checksum(nil, crc32cTable), Sha256: goodSHA[:]}},
-		}}})
-	})
-
-	runWith("bad_wal_crc", func(_ context.Context, onResp func(*osmiav1.CloneResponse) error) error {
-		for _, r := range []*osmiav1.CloneResponse{
-			{Part: &osmiav1.CloneResponse_Header{Header: &osmiav1.CloneHeader{FormatVersion: 1, ShardIds: []string{"meta", "global"}}}},
-			{Part: &osmiav1.CloneResponse_ShardBegin{ShardBegin: &osmiav1.CloneShardBegin{ShardId: "meta"}}},
-			{Part: &osmiav1.CloneResponse_WalChunk{WalChunk: &osmiav1.CloneWalChunk{
-				ShardId: "meta", Lsn: 1, Offset: 0, Data: []byte("wal"), Eof: true, Crc32C: 0xdeadbeef,
-			}}},
-		} {
-			if err := onResp(r); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-
-	runWith("missing_cut_lsn", func(_ context.Context, onResp func(*osmiav1.CloneResponse) error) error {
-		for _, r := range []*osmiav1.CloneResponse{
-			{Part: &osmiav1.CloneResponse_Header{Header: &osmiav1.CloneHeader{FormatVersion: 1, ShardIds: []string{"meta", "global"}}}},
-			{Part: &osmiav1.CloneResponse_ShardBegin{ShardBegin: &osmiav1.CloneShardBegin{ShardId: "meta"}}},
-			{Part: &osmiav1.CloneResponse_ShardBegin{ShardBegin: &osmiav1.CloneShardBegin{ShardId: "global"}}},
-			{Part: &osmiav1.CloneResponse_Complete{Complete: &osmiav1.CloneComplete{CutLsns: map[string]uint64{"meta": 0}}}},
-		} {
-			if err := onResp(r); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
 }
 
 func captureValidCloneStream(t *testing.T, clk clock.Clock) []*osmiav1.CloneResponse {
@@ -1225,6 +1727,7 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 		name       string
 		mutate     func([]*osmiav1.CloneResponse) []*osmiav1.CloneResponse
 		wantSubstr string
+		notSubstr  string
 	}{
 		{
 			name: "offset_mismatch",
@@ -1239,7 +1742,7 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 				}
 				return s
 			},
-			wantSubstr: "offset",
+			wantSubstr: "offset 1, want 0",
 		},
 		{
 			name: "size_mismatch_overflow",
@@ -1259,7 +1762,7 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 			wantSubstr: "exceeds declared size",
 		},
 		{
-			name: "crc32c_mismatch",
+			name: "file_chunk_crc32c_mismatch",
 			mutate: func(s []*osmiav1.CloneResponse) []*osmiav1.CloneResponse {
 				for i, r := range s {
 					if fc := r.GetFileChunk(); fc != nil && len(fc.GetData()) > 0 {
@@ -1271,7 +1774,27 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 				}
 				return s
 			},
+			wantSubstr: "at offset 0 crc32c mismatch",
+		},
+		{
+			name: "whole_file_crc32c_mismatch",
+			mutate: func(s []*osmiav1.CloneResponse) []*osmiav1.CloneResponse {
+				for i, r := range s {
+					if sb := r.GetShardBegin(); sb != nil && len(sb.GetFiles()) > 0 {
+						for j, fm := range sb.GetFiles() {
+							if fm.GetSize() > 0 {
+								sbCopy := proto.Clone(sb).(*osmiav1.CloneShardBegin)
+								sbCopy.Files[j].Crc32C ^= 1
+								s[i] = &osmiav1.CloneResponse{Part: &osmiav1.CloneResponse_ShardBegin{ShardBegin: sbCopy}}
+								return s
+							}
+						}
+					}
+				}
+				return s
+			},
 			wantSubstr: "crc32c mismatch",
+			notSubstr:  "file chunk",
 		},
 		{
 			name: "sha256_mismatch",
@@ -1293,6 +1816,36 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 			wantSubstr: "sha256 mismatch",
 		},
 		{
+			name: "path_traversal",
+			mutate: func(s []*osmiav1.CloneResponse) []*osmiav1.CloneResponse {
+				for i, r := range s {
+					if sb := r.GetShardBegin(); sb != nil && len(sb.GetFiles()) > 0 {
+						sbCopy := proto.Clone(sb).(*osmiav1.CloneShardBegin)
+						sbCopy.Files[0].Path = "../escape"
+						s[i] = &osmiav1.CloneResponse{Part: &osmiav1.CloneResponse_ShardBegin{ShardBegin: sbCopy}}
+						return s
+					}
+				}
+				return s
+			},
+			wantSubstr: `invalid clone file path "../escape"`,
+		},
+		{
+			name: "bad_wal_crc",
+			mutate: func(s []*osmiav1.CloneResponse) []*osmiav1.CloneResponse {
+				for i, r := range s {
+					if wc := r.GetWalChunk(); wc != nil {
+						cp := proto.Clone(wc).(*osmiav1.CloneWalChunk)
+						cp.Crc32C ^= 1
+						s[i] = &osmiav1.CloneResponse{Part: &osmiav1.CloneResponse_WalChunk{WalChunk: cp}}
+						break
+					}
+				}
+				return s
+			},
+			wantSubstr: `WAL chunk shard "shard_1" LSN 2 offset 0 crc32c mismatch`,
+		},
+		{
 			name: "missing_eof",
 			mutate: func(s []*osmiav1.CloneResponse) []*osmiav1.CloneResponse {
 				for i, r := range s {
@@ -1305,7 +1858,7 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 				}
 				return s
 			},
-			wantSubstr: "incomplete",
+			wantSubstr: "is incomplete",
 		},
 		{
 			name: "wal_lsn_order_mismatch",
@@ -1320,7 +1873,30 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 				}
 				return s
 			},
-			wantSubstr: "LSN",
+			wantSubstr: `WAL chunk shard "shard_1" LSN 7, want 2`,
+		},
+		{
+			name: "missing_cut_lsn_count",
+			mutate: func(s []*osmiav1.CloneResponse) []*osmiav1.CloneResponse {
+				last := len(s) - 1
+				cp := proto.Clone(s[last].GetComplete()).(*osmiav1.CloneComplete)
+				delete(cp.CutLsns, "shard_1")
+				s[last] = &osmiav1.CloneResponse{Part: &osmiav1.CloneResponse_Complete{Complete: cp}}
+				return s
+			},
+			wantSubstr: "cut_lsns has 2 entries, want 3",
+		},
+		{
+			name: "missing_cut_lsn_shard",
+			mutate: func(s []*osmiav1.CloneResponse) []*osmiav1.CloneResponse {
+				last := len(s) - 1
+				cp := proto.Clone(s[last].GetComplete()).(*osmiav1.CloneComplete)
+				delete(cp.CutLsns, "shard_1")
+				cp.CutLsns["shard_9"] = 2
+				s[last] = &osmiav1.CloneResponse{Part: &osmiav1.CloneResponse_Complete{Complete: cp}}
+				return s
+			},
+			wantSubstr: `cut_lsns missing shard "shard_1"`,
 		},
 		{
 			name: "cut_lsn_mismatch",
@@ -1331,21 +1907,21 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 				s[last] = &osmiav1.CloneResponse{Part: &osmiav1.CloneResponse_Complete{Complete: cp}}
 				return s
 			},
-			wantSubstr: "cut LSN",
+			wantSubstr: `shard "meta" received WAL through LSN 1, want cut LSN 2`,
 		},
 		{
 			name: "frame_after_complete",
 			mutate: func(s []*osmiav1.CloneResponse) []*osmiav1.CloneResponse {
 				return append(s, &osmiav1.CloneResponse{Part: &osmiav1.CloneResponse_Header{Header: &osmiav1.CloneHeader{FormatVersion: 1, ShardIds: []string{"meta", "global"}}}})
 			},
-			wantSubstr: "after CloneComplete",
+			wantSubstr: "received frame after CloneComplete",
 		},
 		{
 			name: "premature_eof_before_complete",
 			mutate: func(s []*osmiav1.CloneResponse) []*osmiav1.CloneResponse {
 				return s[:len(s)-1]
 			},
-			wantSubstr: "before CloneComplete",
+			wantSubstr: "stream ended before CloneComplete",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1370,6 +1946,9 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.wantSubstr) {
 				t.Fatalf("%s err = %v, want substring %q", tc.name, err, tc.wantSubstr)
 			}
+			if tc.notSubstr != "" && strings.Contains(err.Error(), tc.notSubstr) {
+				t.Fatalf("%s err = %v, unexpectedly matched %q", tc.name, err, tc.notSubstr)
+			}
 			entries, lerr := mem.List("/parent")
 			if lerr != nil {
 				t.Fatal(lerr)
@@ -1380,14 +1959,57 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 		})
 	}
 
-	// Durability faults on staged file Sync, staged dir SyncDir, and parent SyncDir.
+	// Durability faults on staged file Sync, staged dir SyncDir, nested
+	// syncCreatedDirs SyncDir, and parent SyncDir.
+	errInjectedFileSync := errors.New("injected clone file sync fault")
+	errInjectedDirSync := errors.New("injected clone dir sync fault")
+	errInjectedNestedDirSync := errors.New("injected clone nested dir sync fault")
+	errInjectedParentSync := errors.New("injected parent sync fault")
+
+	nestedStream := func() []*osmiav1.CloneResponse {
+		s := cloneStream(valid)
+		data := []byte("p")
+		sha := sha256.Sum256(data)
+		crc := crc32.Checksum(data, crc32cTable)
+		out := make([]*osmiav1.CloneResponse, 0, len(s)+1)
+		for _, r := range s {
+			if sb := r.GetShardBegin(); sb != nil && sb.GetShardId() == string(shardmap.MetaID) {
+				sbCopy := proto.Clone(sb).(*osmiav1.CloneShardBegin)
+				sbCopy.Files = append(sbCopy.Files, &osmiav1.CloneFileMeta{
+					Path:   "nested/deep/probe",
+					Size:   uint64(len(data)),
+					Crc32C: crc,
+					Sha256: sha[:],
+				})
+				out = append(out,
+					&osmiav1.CloneResponse{Part: &osmiav1.CloneResponse_ShardBegin{ShardBegin: sbCopy}},
+					&osmiav1.CloneResponse{Part: &osmiav1.CloneResponse_FileChunk{FileChunk: &osmiav1.CloneFileChunk{
+						ShardId: string(shardmap.MetaID),
+						Path:    "nested/deep/probe",
+						Offset:  0,
+						Data:    data,
+						Eof:     true,
+						Crc32C:  crc,
+					}}},
+				)
+				continue
+			}
+			out = append(out, r)
+		}
+		return out
+	}()
+
 	for _, tc := range []struct {
-		name string
-		wrap func(parent string, hit *bool) vfs.FS
+		name    string
+		stream  []*osmiav1.CloneResponse
+		wantErr error
+		wrap    func(parent string, hit *bool, wantErr error) vfs.FS
 	}{
 		{
-			name: "staged_file_sync_fault",
-			wrap: func(_ string, hit *bool) vfs.FS {
+			name:    "staged_file_sync_fault",
+			stream:  valid,
+			wantErr: errInjectedFileSync,
+			wrap: func(_ string, hit *bool, wantErr error) vfs.FS {
 				return &vfstest.HookFS{
 					Base: vfs.OS{},
 					OnOpenRoot: func(base vfs.FS, dir string) (vfs.Root, error) {
@@ -1409,7 +2031,7 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 									OnSync: func(base vfs.File) error {
 										if !*hit {
 											*hit = true
-											return errors.New("injected clone file sync fault")
+											return wantErr
 										}
 										return base.Sync()
 									},
@@ -1421,8 +2043,10 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 			},
 		},
 		{
-			name: "staged_dir_syncdir_fault",
-			wrap: func(_ string, hit *bool) vfs.FS {
+			name:    "staged_dir_syncdir_fault",
+			stream:  valid,
+			wantErr: errInjectedDirSync,
+			wrap: func(_ string, hit *bool, wantErr error) vfs.FS {
 				return &vfstest.HookFS{
 					Base: vfs.OS{},
 					OnOpenRoot: func(base vfs.FS, dir string) (vfs.Root, error) {
@@ -1438,7 +2062,7 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 							onSyncDir: func(name string) error {
 								if !*hit && filepath.ToSlash(filepath.Clean(name)) == "shards" {
 									*hit = true
-									return errors.New("injected clone dir sync fault")
+									return wantErr
 								}
 								return r.SyncDir(name)
 							},
@@ -1448,8 +2072,39 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 			},
 		},
 		{
-			name: "parent_syncdir_fault",
-			wrap: func(parent string, hit *bool) vfs.FS {
+			name:    "nested_dir_syncdir_fault",
+			stream:  nestedStream,
+			wantErr: errInjectedNestedDirSync,
+			wrap: func(_ string, hit *bool, wantErr error) vfs.FS {
+				return &vfstest.HookFS{
+					Base: vfs.OS{},
+					OnOpenRoot: func(base vfs.FS, dir string) (vfs.Root, error) {
+						r, err := base.OpenRoot(dir)
+						if err != nil {
+							return nil, err
+						}
+						if !strings.Contains(dir, ".osmia-clone-") {
+							return r, nil
+						}
+						return &syncFaultRoot{
+							Root: r,
+							onSyncDir: func(name string) error {
+								if !*hit && filepath.ToSlash(filepath.Clean(name)) == "shards/meta/nested" {
+									*hit = true
+									return wantErr
+								}
+								return r.SyncDir(name)
+							},
+						}, nil
+					},
+				}
+			},
+		},
+		{
+			name:    "parent_syncdir_fault",
+			stream:  valid,
+			wantErr: errInjectedParentSync,
+			wrap: func(parent string, hit *bool, wantErr error) vfs.FS {
 				return &vfstest.HookFS{
 					Base: vfs.OS{},
 					OnOpenDir: func(base vfs.FS, dir string) (vfs.Dir, error) {
@@ -1465,7 +2120,7 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 							OnSync: func(base vfs.Dir) error {
 								if !*hit {
 									*hit = true
-									return errors.New("injected parent sync fault")
+									return wantErr
 								}
 								return base.Sync()
 							},
@@ -1478,14 +2133,14 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			parent := t.TempDir()
 			hit := false
-			faulted := tc.wrap(parent, &hit)
+			faulted := tc.wrap(parent, &hit, tc.wantErr)
 			dst := filepath.Join(parent, "cloned")
 			_, err := CloneRemote(t.Context(), CloneRemoteOptions{
 				FS:      faulted,
 				DataDir: dst,
 				Clock:   clk,
 				Stream: func(_ context.Context, onResp func(*osmiav1.CloneResponse) error) error {
-					for _, r := range valid {
+					for _, r := range tc.stream {
 						if err := onResp(r); err != nil {
 							return err
 						}
@@ -1493,8 +2148,8 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 					return nil
 				},
 			})
-			if err == nil {
-				t.Fatalf("%s unexpectedly succeeded", tc.name)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("%s err = %v, want %v", tc.name, err, tc.wantErr)
 			}
 			if !hit {
 				t.Fatalf("%s fault was never triggered", tc.name)

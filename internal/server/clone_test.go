@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -309,6 +310,139 @@ func TestCloneWriteDeadlineTimeoutMapsToDeadlineExceededAndHaltOrdering(t *testi
 			}
 			if err := <-served; !errors.Is(err, http.ErrServerClosed) {
 				t.Errorf("Serve = %v, want %v", err, http.ErrServerClosed)
+			}
+		})
+	})
+
+	t.Run("real_http2_write_deadline_timeout_preserves_deadline_exceeded", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			clk := clock.Real{}
+			logger := logging.New(&logBuf, slog.LevelInfo)
+			h := halt.New(logger, func(int) {})
+			reg, err := metrics.NewRegistry(logger.WriteFailures, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			deps := Deps{
+				Config: config.Config{Listen: "127.0.0.1:0"},
+				Logger: logger,
+				Clock:  clk,
+				Halt:   h,
+			}
+			cs := conns.New(clk.Now)
+			gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{
+				Config: deps.Config,
+				Logger: deps.Logger,
+				Halt:   deps.Halt,
+				Conns:  cs,
+			})
+			rng := rand.New(rand.NewPCG(19, 0x9e3779b97f4a7c15))
+			chunks := make([][]byte, 16)
+			for i := range chunks {
+				buf := make([]byte, 64<<10)
+				for j := 0; j < len(buf); j += 8 {
+					v := rng.Uint64()
+					buf[j] = byte(v)
+					buf[j+1] = byte(v >> 8)
+					buf[j+2] = byte(v >> 16)
+					buf[j+3] = byte(v >> 24)
+					buf[j+4] = byte(v >> 32)
+					buf[j+5] = byte(v >> 40)
+					buf[j+6] = byte(v >> 48)
+					buf[j+7] = byte(v >> 56)
+				}
+				chunks[i] = buf
+			}
+			headerSent := make(chan struct{})
+			var (
+				ctxCanceledOnReturn atomic.Bool
+				handlerErrCh        = make(chan error, 1)
+			)
+			gate.Attach(nil, nil, nil, nil, stubCloneSource{
+				fn: func(ctx context.Context, send func(*osmiav1.CloneResponse) error) error {
+					if err := send(&osmiav1.CloneResponse{
+						Part: &osmiav1.CloneResponse_Header{Header: &osmiav1.CloneHeader{FormatVersion: 1, ShardIds: []string{"meta", "global"}}},
+					}); err != nil {
+						return err
+					}
+					close(headerSent)
+					for i, buf := range chunks {
+						if err := send(&osmiav1.CloneResponse{
+							Part: &osmiav1.CloneResponse_FileChunk{FileChunk: &osmiav1.CloneFileChunk{
+								ShardId: "meta", Path: "f", Offset: uint64(i * (64 << 10)), Data: buf,
+							}},
+						}); err != nil {
+							ctxCanceledOnReturn.Store(ctx.Err() != nil)
+							return err
+						}
+					}
+					return nil
+				},
+			})
+			svc := newDatabaseService(deps, reg, gate, cs, nil, session.New(clk))
+			recordErr := connect.ServerInterceptor(func(next connect.ServerFunc) connect.ServerFunc {
+				return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+					err := next(ctx, spec, stream)
+					handlerErrCh <- err
+					return err
+				}
+			})
+			rpc := connect.NewServer(recordErr, errorsInterceptor(deps))
+			osmiav1connect.RegisterDatabaseServiceHandler(rpc, svc)
+			mux := http.NewServeMux()
+			connecthttp.Mount(mux, rpc)
+			var h2 http.Protocols
+			h2.SetUnencryptedHTTP2(true)
+			hs := &http.Server{Handler: cs.Handler(mux), Protocols: &h2, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
+			ln := pipelistener.New()
+			served := make(chan error, 1)
+			go func() { served <- hs.Serve(ln) }()
+			defer func() {
+				if err := hs.Close(); err != nil {
+					t.Errorf("hs.Close: %v", err)
+				}
+				if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+					t.Errorf("Serve = %v, want %v", err, http.ErrServerClosed)
+				}
+			}()
+
+			tr := &http.Transport{
+				Protocols: &h2,
+				HTTP2: &http.HTTP2Config{
+					MaxReceiveBufferPerConnection: 64 << 10,
+					MaxReceiveBufferPerStream:     64 << 10,
+				},
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return ln.Dial(ctx)
+				},
+			}
+			defer tr.CloseIdleConnections()
+			cl := osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(
+				&http.Client{Transport: tr},
+				"http://pipe",
+				connecthttp.WithGRPC(),
+			)))
+			st, err := cl.Clone(t.Context(), &osmiav1.CloneRequest{})
+			if err != nil {
+				t.Fatalf("Clone: %v", err)
+			}
+			if _, err := st.Receive(); err != nil {
+				_ = st.Close()
+				t.Fatalf("Clone header Receive: %v", err)
+			}
+			<-headerSent
+
+			handlerErr := <-handlerErrCh
+			_ = st.Close()
+			if !ctxCanceledOnReturn.Load() {
+				t.Fatal("expected HTTP/2 write timeout to cancel stream context")
+			}
+			if connect.CodeOf(handlerErr) != connect.CodeDeadlineExceeded {
+				t.Fatalf("real HTTP/2 write timeout err = %v (code %v), want DeadlineExceeded", handlerErr, connect.CodeOf(handlerErr))
+			}
+			if strings.Contains(logBuf.String(), `"internal_error"`) {
+				t.Fatalf("unexpected internal_error log on real HTTP/2 write timeout:\n%s", logBuf.String())
 			}
 		})
 	})

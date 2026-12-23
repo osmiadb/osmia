@@ -91,8 +91,10 @@ func (s *databaseService) Clone(ctx context.Context, _ *osmiav1.CloneRequest, st
 		if isClosed(stopped) {
 			return errStopsClone
 		}
-		if cause := context.Cause(ctx); cause != nil {
-			return s.recordIfAuthFailure(cause)
+		if _, isDBErr := errors.AsType[*dberr.Error](err); !isDBErr {
+			if cause := context.Cause(ctx); cause != nil {
+				return s.recordIfAuthFailure(cause)
+			}
 		}
 		return s.recordIfAuthFailure(err)
 	}

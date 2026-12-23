@@ -422,7 +422,7 @@ func TestCloneOnlineConcurrencyCausalityChunkingAuthAndEviction(t *testing.T) {
 
 	// Seed >8 MiB of incompressible base data on global so reading stops inside
 	// global's HTTP/2 flow-control window after CloneShardBegin("global"),
-	// forcing the 45 MiB big_rows tx to commit strictly after global's base
+	// forcing the ~58.6 MiB big_rows tx to commit strictly after global's base
 	// checkpoint and before ReserveClosedCut so it flows through tail WAL chunks.
 	rng := rand.New(rand.NewPCG(42, 0x9e3779b97f4a7c15))
 	baseSteps := make([]*osmiav1.SqlStep, 10)
@@ -445,14 +445,15 @@ func TestCloneOnlineConcurrencyCausalityChunkingAuthAndEviction(t *testing.T) {
 		t.Fatalf("seed big_base: %v", err)
 	}
 
-	// Commit a near-64 MiB multi-row transaction (30 x 1.5 MiB = 45 MiB, well above 1 MiB chunk size)
+	// Commit a near-64 MiB multi-row transaction (41 x 1.5 MiB = 61.5 MB, ~58.6 MiB, well above 1 MiB chunk size)
 	// AFTER global's CloneShardBegin so it flows through multi-chunk tail WAL streaming.
 	stBig, err := admin.db.Clone(t.Context(), &osmiav1.CloneRequest{})
 	if err != nil {
 		t.Fatalf("open tail-WAL Clone: %v", err)
 	}
+	const bigRowCount = 41
 	payload15 := strings.Repeat("A", 1_500_000)
-	bigSteps := make([]*osmiav1.SqlStep, 30)
+	bigSteps := make([]*osmiav1.SqlStep, bigRowCount)
 	for i := range bigSteps {
 		bigSteps[i] = sqlStep("INSERT INTO big_rows (id, payload) VALUES ($p1, $p2)", int64Value(int64(i)), stringValue(payload15))
 	}
@@ -577,8 +578,8 @@ func TestCloneOnlineConcurrencyCausalityChunkingAuthAndEviction(t *testing.T) {
 		t.Fatal("online clone did not boot paused")
 	}
 	bigCount := ccl.queryNotRecorded(t, "", "SELECT COUNT(*) FROM big_rows")
-	if len(bigCount) != 1 || bigCount[0].GetValues()[0].GetInt64Value() != 30 {
-		t.Fatalf("clone big_rows count = %v, want 30", bigCount)
+	if len(bigCount) != 1 || bigCount[0].GetValues()[0].GetInt64Value() != bigRowCount {
+		t.Fatalf("clone big_rows count = %v, want %d", bigCount, bigRowCount)
 	}
 	srcRows := ccl.queryNotRecorded(t, tnA, "SELECT COUNT(*), MAX(seq) FROM src_log")
 	var srcCount, maxSrc int64

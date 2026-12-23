@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
@@ -117,17 +118,26 @@ func (h interceptCloneHost) AdvanceWatermarkFloor(t time.Time) error {
 
 type blockingRenameRoot struct {
 	vfs.Root
-	mu      *sync.Mutex
-	blocked *bool
-	entered chan struct{}
-	release chan struct{}
+	mu           *sync.Mutex
+	blocked      *bool
+	blockedShard *string
+	entered      chan struct{}
+	release      chan struct{}
 }
 
 func (r *blockingRenameRoot) Rename(oldname, newname string) error {
-	if strings.Contains(newname, "/objects/") {
+	slashed := filepath.ToSlash(newname)
+	if strings.Contains(slashed, "/objects/") {
 		r.mu.Lock()
 		first := !*r.blocked
-		*r.blocked = true
+		if first {
+			*r.blocked = true
+			if _, rest, ok := strings.Cut(slashed, "shards/"); ok {
+				if sid, _, ok := strings.Cut(rest, "/objects/"); ok {
+					*r.blockedShard = sid
+				}
+			}
+		}
 		r.mu.Unlock()
 		if first {
 			close(r.entered)
@@ -137,10 +147,11 @@ func (r *blockingRenameRoot) Rename(oldname, newname string) error {
 	return r.Root.Rename(oldname, newname)
 }
 
-func newBlockingObjectStoreFS(base vfs.FS) (vfs.FS, <-chan struct{}, chan struct{}) {
+func newBlockingObjectStoreFS(base vfs.FS) (vfs.FS, <-chan struct{}, chan struct{}, func() string) {
 	var (
-		mu      sync.Mutex
-		blocked bool
+		mu           sync.Mutex
+		blocked      bool
+		blockedShard string
 	)
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -152,15 +163,20 @@ func newBlockingObjectStoreFS(base vfs.FS) (vfs.FS, <-chan struct{}, chan struct
 				return nil, err
 			}
 			return &blockingRenameRoot{
-				Root:    r,
-				mu:      &mu,
-				blocked: &blocked,
-				entered: entered,
-				release: release,
+				Root:         r,
+				mu:           &mu,
+				blocked:      &blocked,
+				blockedShard: &blockedShard,
+				entered:      entered,
+				release:      release,
 			}, nil
 		},
 	}
-	return hooked, entered, release
+	return hooked, entered, release, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return blockedShard
+	}
 }
 
 func captureStreamFromCloner(ctx context.Context, host backup.CloneHost, onResp func(*osmiav1.CloneResponse) error) ([]*osmiav1.CloneResponse, error) {
@@ -699,10 +715,11 @@ func TestCloneConcurrentWithShipperHold(t *testing.T) {
 		ctx := t.Context()
 		clk := clock.NewVirtual(clock.Real{})
 		mem := vfs.NewMem()
-		logger := logging.New(&bytes.Buffer{}, slog.LevelError)
+		var logBuf bytes.Buffer
+		logger := logging.New(&logBuf, slog.LevelError)
 		h := halt.New(logger, func(int) {})
 		ex := backgroundtest.New(t, clk)
-		storeFS, entered, release := newBlockingObjectStoreFS(vfs.OS{})
+		storeFS, entered, release, blockedShard := newBlockingObjectStoreFS(vfs.OS{})
 		bs, err := objstore.Open(ctx, "file://"+bdir, objstore.Options{FS: storeFS})
 		if err != nil {
 			t.Fatal(err)
@@ -730,19 +747,43 @@ func TestCloneConcurrentWithShipperHold(t *testing.T) {
 
 		// Drive backup.Shipper until it blocks inside Rename of a base object
 		// (while holding HoldShardCheckpoint).
-		shipDone := make(chan struct{})
+		shipDone := make(chan map[string]int, 1)
 		go func() {
-			_ = ex.RunUntilQuiet()
-			close(shipDone)
+			shipDone <- ex.RunUntilQuiet()
 		}()
 		<-entered
 
 		// Stream Clone concurrently while Shipper holds its checkpoint.
 		frames, cloneErr := captureStreamFromCloner(ctx, node.CloneHost(n), nil)
 		close(release)
-		<-shipDone
+		ran := <-shipDone
+		if ran["backup"] == 0 {
+			t.Fatalf("expected backup task to run during RunUntilQuiet, got %v", ran)
+		}
 		if cloneErr != nil {
 			t.Fatalf("Clone during active Shipper hold failed: %v", cloneErr)
+		}
+		if logBuf.Len() != 0 {
+			t.Fatalf("unexpected error logs during concurrent Shipper + Clone:\n%s", logBuf.String())
+		}
+		targetShard := blockedShard()
+		if targetShard == "" {
+			t.Fatal("failed to record shard ID blocked inside Shipper object rename")
+		}
+		var foundManifest bool
+		if err := filepath.WalkDir(filepath.Join(bdir, "shards", targetShard), func(p string, d fs.DirEntry, werr error) error {
+			if werr != nil {
+				return werr
+			}
+			if !d.IsDir() && d.Name() == "manifest.pb" {
+				foundManifest = true
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("walk backup dir for shard %q: %v", targetShard, err)
+		}
+		if !foundManifest {
+			t.Fatalf("expected manifest.pb for shard %q in backup destination %s after Shipper release", targetShard, bdir)
 		}
 		cloneFS := vfs.NewMem()
 		if _, err := replayFramesToCloneRemote(ctx, cloneFS, "clone", clk, frames); err != nil {

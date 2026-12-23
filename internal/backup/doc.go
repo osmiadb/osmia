@@ -134,8 +134,10 @@
 // first entry with LeaderTime after T_cut and verifying Global >= maxRefLSN,
 // Meta >= maxCatalogVer, and Meta >= maxShardMapEpoch. StreamClone measures
 // the 60s stall timeout only around stream send calls; during
-// HoldShardCheckpoint and file hashing it checks only context cancellation,
-// PinnedCloneBytes > 4 GiB, and OldestPinnedCloneSegmentAge >= 55m, while the
+// HoldShardCheckpoint, ReserveClosedCut, and file hashing it checks only
+// context cancellation, PinnedCloneBytes > 4 GiB, and
+// OldestPinnedCloneSegmentAge >= 55m (watching both blocking host calls on a
+// child context so stalled flushes abort with SNAPSHOT_EXPIRED), while the
 // pre-check rejects OldestSegmentAge >= 1h (both segment ages exclude empty
 // segments and measure from the first written frame).
 //

@@ -71,6 +71,7 @@ func lookupRole(tx Txn, role authz.RoleName) (catalog.RoleRecord, bool, error) {
 
 func roleNotFound(role authz.RoleName) error {
 	return dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the role %s does not exist", dberr.IdentOf(role)),
+		dberr.Field(reasons.MetadataObjectType, "ROLE"),
 		dberr.FieldIdent(reasons.MetadataObjectName, dberr.IdentOf(role)))
 }
 

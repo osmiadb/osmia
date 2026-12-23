@@ -11,17 +11,23 @@
 //     a literal, and NULL for a setting that does not take NULL fail with
 //     INVALID_REQUEST.
 //   - A literal of the wrong kind, such as 5 for an interval, '5' for an
-//     integer, or INTERVAL '5 days', fails with TYPE_MISMATCH, with the offset of the literal in
+//     integer, INTERVAL '5 days', or a non-array scalar literal for a string
+//     array, fails with TYPE_MISMATCH, with the offset of the literal in
 //     sqlOffset.
 //   - A value that breaks the form of its kind, or the bounds of its
-//     setting, fails with INVALID_VALUE.
+//     setting, fails with INVALID_VALUE. For a string array, an empty array,
+//     an element that is not a string literal (including NULL, an integer, a
+//     negative literal, or a non-literal expression), an element rejected by
+//     the check of its setting, or a duplicate element fails with
+//     INVALID_VALUE.
 //
-// An integer is an integer literal, with an optional '-' before it. Every
-// other value is a string literal: an interval in the form of the text of
-// an INTERVAL, a size such as '1.5 GiB', a time in the form of the text of a
-// TIMESTAMP with its offset or one of the choices of the setting, one of the
-// choices of an enum, in the case of the choice, or a text that the check of
-// its setting accepts. A size is a decimal number and a unit, with one space
+// An integer is an integer literal, with an optional '-' before it. A string
+// array is an ARRAY[...] literal of one or more distinct string literals,
+// each checked by the check of its setting when set. Every other value is a
+// string literal: an interval in the form of the text of an INTERVAL, a size
+// such as '1.5 GiB', a time in the form of the text of a TIMESTAMP with its
+// offset or one of the choices of the setting, one of the choices of an enum,
+// in the case of the choice, or a text that the check of its setting accepts. A size is a decimal number and a unit, with one space
 // between them. The unit is B, KiB, MiB, GiB, or TiB, in this case. The
 // parser computes the size exactly, and fails when it is not a whole number
 // of bytes or does not fit in a uint64.

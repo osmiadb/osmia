@@ -716,9 +716,19 @@ func NormalizeAuditDDL(parsed *Parsed) NormalizedSQL {
 	case *DropToken:
 		return truncateNormalized(formatNamedRoleDDL("DROP TOKEN", "IF EXISTS", s.IfExists, s.Name))
 	case *CreateTokenIssuer:
-		return truncateNormalized(formatTokenIssuerDDL("CREATE TOKEN ISSUER", "IF NOT EXISTS", s.IfNotExists, s.Name, true, s.Issuer, "WITH", s.Settings))
+		var b strings.Builder
+		b.WriteString(formatNamedRoleDDL("CREATE TOKEN ISSUER", "IF NOT EXISTS", s.IfNotExists, s.Name))
+		var f formatter
+		f.quote(s.Issuer, '\'')
+		b.WriteString(" FOR ")
+		b.WriteString(f.b.String())
+		writeTokenIssuerSettings(&b, "WITH", s.Settings)
+		return truncateNormalized(b.String())
 	case *AlterTokenIssuer:
-		return truncateNormalized(formatTokenIssuerDDL("ALTER TOKEN ISSUER", "", false, s.Name, false, "", "SET", s.Settings))
+		var b strings.Builder
+		b.WriteString(formatNamedRoleDDL("ALTER TOKEN ISSUER", "", false, s.Name))
+		writeTokenIssuerSettings(&b, "SET", s.Settings)
+		return truncateNormalized(b.String())
 	case *DropTokenIssuer:
 		return truncateNormalized(formatNamedRoleDDL("DROP TOKEN ISSUER", "IF EXISTS", s.IfExists, s.Name))
 	case *StartJob:
@@ -874,17 +884,9 @@ func formatTokenDDL(verb, cond string, hasCond bool, name *Ident, clause string,
 	return b.String()
 }
 
-func formatTokenIssuerDDL(verb, cond string, hasCond bool, name *Ident, hasIssuer bool, issuer string, clause string, settings []*Setting) string {
-	var b strings.Builder
-	b.WriteString(formatNamedRoleDDL(verb, cond, hasCond, name))
-	if hasIssuer {
-		var f formatter
-		f.quote(issuer, '\'')
-		b.WriteString(" FOR ")
-		b.WriteString(f.b.String())
-	}
+func writeTokenIssuerSettings(b *strings.Builder, clause string, settings []*Setting) {
 	if len(settings) == 0 {
-		return b.String()
+		return
 	}
 	b.WriteByte(' ')
 	b.WriteString(clause)
@@ -910,7 +912,6 @@ func formatTokenIssuerDDL(verb, cond string, hasCond bool, name *Ident, hasIssue
 		}
 	}
 	b.WriteByte(')')
-	return b.String()
 }
 
 func isValidSHA256Hex(s string) bool {

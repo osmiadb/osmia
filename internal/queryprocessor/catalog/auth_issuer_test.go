@@ -133,8 +133,21 @@ func TestTokenIssuerRecordRoundTripAndValidation(t *testing.T) {
 		{"unsorted_roles", func(m *internalv1.TokenIssuerRecord) { m.Roles = []string{"b", "a"} }},
 		{"duplicate_roles", func(m *internalv1.TokenIssuerRecord) { m.Roles = []string{"a", "a"} }},
 		{"role_claim_set_without_flag", func(m *internalv1.TokenIssuerRecord) { m.RoleClaim = "rc" }},
+		{"role_claim_empty_with_flag", func(m *internalv1.TokenIssuerRecord) { m.HasRoleClaim = true; m.RoleClaim = "" }},
 		{"tenant_type_set_without_flag", func(m *internalv1.TokenIssuerRecord) { m.TenantType = "public.t" }},
 		{"tenant_claim_set_without_flag", func(m *internalv1.TokenIssuerRecord) { m.TenantClaim = "tid" }},
+		{"tenant_type_empty_with_flag", func(m *internalv1.TokenIssuerRecord) {
+			m.HasTenantType = true
+			m.TenantType = ""
+			m.HasTenantClaim = true
+			m.TenantClaim = "tid"
+		}},
+		{"tenant_claim_empty_with_flag", func(m *internalv1.TokenIssuerRecord) {
+			m.HasTenantType = true
+			m.TenantType = "public.t"
+			m.HasTenantClaim = true
+			m.TenantClaim = ""
+		}},
 		{"asymmetric_tenant_type_only", func(m *internalv1.TokenIssuerRecord) { m.HasTenantType = true; m.TenantType = "public.t" }},
 		{"asymmetric_tenant_claim_only", func(m *internalv1.TokenIssuerRecord) { m.HasTenantClaim = true; m.TenantClaim = "tid" }},
 		{"unqualified_tenant_type", func(m *internalv1.TokenIssuerRecord) {

@@ -95,43 +95,43 @@ func TestCheckTokenIssuerSettingsAndStringArray(t *testing.T) {
 
 	const base = "CREATE TOKEN ISSUER c FOR 'https://i' WITH (jwks_url = 'https://i/jwks', audience = 'a', roles = ARRAY['r']"
 	cases := []struct {
-		name      string
-		sql       string
-		want      reasons.Error
-		hasOffset bool
-		forbid    string
+		name       string
+		sql        string
+		want       reasons.Error
+		wantOffset string
+		forbid     string
 	}{
-		{"missing_jwks_url", "CREATE TOKEN ISSUER c FOR 'https://i' WITH (audience = 'a', roles = ARRAY['r'])", reasons.InvalidRequest, false, ""},
-		{"missing_audience", "CREATE TOKEN ISSUER c FOR 'https://i' WITH (jwks_url = 'https://i/jwks', roles = ARRAY['r'])", reasons.InvalidRequest, false, ""},
-		{"missing_roles", "CREATE TOKEN ISSUER c FOR 'https://i' WITH (jwks_url = 'https://i/jwks', audience = 'a')", reasons.InvalidRequest, false, ""},
-		{"unknown_setting", base + ", bogus = 'x')", reasons.InvalidRequest, false, ""},
-		{"duplicate_setting", base + ", audience = 'b')", reasons.InvalidRequest, false, ""},
-		{"null_required_jwks", "ALTER TOKEN ISSUER c SET (jwks_url = NULL)", reasons.InvalidValue, false, ""},
-		{"null_required_audience", "ALTER TOKEN ISSUER c SET (audience = NULL)", reasons.InvalidValue, false, ""},
-		{"null_required_roles", "ALTER TOKEN ISSUER c SET (roles = NULL)", reasons.InvalidValue, false, ""},
-		{"roles_scalar_string", "ALTER TOKEN ISSUER c SET (roles = 'app')", reasons.TypeMismatch, true, ""},
-		{"roles_scalar_int", "ALTER TOKEN ISSUER c SET (roles = 123)", reasons.TypeMismatch, true, ""},
-		{"roles_typed_literal", "ALTER TOKEN ISSUER c SET (roles = DATE '2026-01-01')", reasons.TypeMismatch, true, ""},
-		{"roles_param", "ALTER TOKEN ISSUER c SET (roles = $p1)", reasons.InvalidRequest, false, ""},
-		{"roles_expr", "ALTER TOKEN ISSUER c SET (roles = lower('a'))", reasons.InvalidRequest, false, ""},
-		{"roles_empty_array", "ALTER TOKEN ISSUER c SET (roles = ARRAY[])", reasons.InvalidValue, false, ""},
-		{"roles_null_elem", "ALTER TOKEN ISSUER c SET (roles = ARRAY[NULL])", reasons.InvalidValue, false, ""},
-		{"roles_int_elem", "ALTER TOKEN ISSUER c SET (roles = ARRAY[123])", reasons.InvalidValue, false, ""},
-		{"roles_param_elem", "ALTER TOKEN ISSUER c SET (roles = ARRAY[$p1])", reasons.InvalidValue, false, ""},
-		{"roles_invalid_role_name", "ALTER TOKEN ISSUER c SET (roles = ARRAY['BadRole'])", reasons.InvalidValue, false, ""},
-		{"roles_duplicate_elem", "ALTER TOKEN ISSUER c SET (roles = ARRAY['app', 'app'])", reasons.InvalidValue, false, ""},
-		{"jwks_http_remote", "ALTER TOKEN ISSUER c SET (jwks_url = 'http://secret.example.com/jwks')", reasons.InvalidValue, false, "secret.example.com"},
-		{"jwks_userinfo", "ALTER TOKEN ISSUER c SET (jwks_url = 'https://u:pw@example.com/jwks')", reasons.InvalidValue, false, "pw"},
-		{"jwks_fragment", "ALTER TOKEN ISSUER c SET (jwks_url = 'https://example.com/jwks#secretfrag')", reasons.InvalidValue, false, "secretfrag"},
-		{"subject_empty", "ALTER TOKEN ISSUER c SET (subject = '')", reasons.InvalidValue, false, ""},
-		{"subject_too_long", "ALTER TOKEN ISSUER c SET (subject = '" + maxSub + "x')", reasons.InvalidValue, false, maxSub},
-		{"audience_empty", "ALTER TOKEN ISSUER c SET (audience = '')", reasons.InvalidValue, false, ""},
-		{"role_claim_empty", "ALTER TOKEN ISSUER c SET (role_claim = '')", reasons.InvalidValue, false, ""},
-		{"tenant_claim_empty", "ALTER TOKEN ISSUER c SET (tenant_claim = '')", reasons.InvalidValue, false, ""},
-		{"tenant_type_builtin_int64", "ALTER TOKEN ISSUER c SET (tenant_type = 'INT64')", reasons.InvalidRequest, false, ""},
-		{"tenant_type_builtin_lower", "ALTER TOKEN ISSUER c SET (tenant_type = 'string')", reasons.InvalidRequest, false, ""},
-		{"tenant_type_triple_dot", "ALTER TOKEN ISSUER c SET (tenant_type = 'a.b.c')", reasons.InvalidValue, false, ""},
-		{"tenant_type_bad_ident", "ALTER TOKEN ISSUER c SET (tenant_type = 'Bad')", reasons.InvalidValue, false, ""},
+		{"missing_jwks_url", "CREATE TOKEN ISSUER c FOR 'https://i' WITH (audience = 'a', roles = ARRAY['r'])", reasons.InvalidRequest, "", ""},
+		{"missing_audience", "CREATE TOKEN ISSUER c FOR 'https://i' WITH (jwks_url = 'https://i/jwks', roles = ARRAY['r'])", reasons.InvalidRequest, "", ""},
+		{"missing_roles", "CREATE TOKEN ISSUER c FOR 'https://i' WITH (jwks_url = 'https://i/jwks', audience = 'a')", reasons.InvalidRequest, "", ""},
+		{"unknown_setting", base + ", bogus = 'x')", reasons.InvalidRequest, "", ""},
+		{"duplicate_setting", base + ", audience = 'b')", reasons.InvalidRequest, "", ""},
+		{"null_required_jwks", "ALTER TOKEN ISSUER c SET (jwks_url = NULL)", reasons.InvalidValue, "", ""},
+		{"null_required_audience", "ALTER TOKEN ISSUER c SET (audience = NULL)", reasons.InvalidValue, "", ""},
+		{"null_required_roles", "ALTER TOKEN ISSUER c SET (roles = NULL)", reasons.InvalidValue, "", ""},
+		{"roles_scalar_string", "ALTER TOKEN ISSUER c SET (roles = 'app')", reasons.TypeMismatch, "34", ""},
+		{"roles_scalar_int", "ALTER TOKEN ISSUER c SET (roles = 123)", reasons.TypeMismatch, "34", ""},
+		{"roles_typed_literal", "ALTER TOKEN ISSUER c SET (roles = DATE '2026-01-01')", reasons.TypeMismatch, "34", ""},
+		{"roles_param", "ALTER TOKEN ISSUER c SET (roles = $p1)", reasons.InvalidRequest, "", ""},
+		{"roles_expr", "ALTER TOKEN ISSUER c SET (roles = lower('a'))", reasons.InvalidRequest, "", ""},
+		{"roles_empty_array", "ALTER TOKEN ISSUER c SET (roles = ARRAY[])", reasons.InvalidValue, "", ""},
+		{"roles_null_elem", "ALTER TOKEN ISSUER c SET (roles = ARRAY[NULL])", reasons.InvalidValue, "", ""},
+		{"roles_int_elem", "ALTER TOKEN ISSUER c SET (roles = ARRAY[123])", reasons.InvalidValue, "", ""},
+		{"roles_param_elem", "ALTER TOKEN ISSUER c SET (roles = ARRAY[$p1])", reasons.InvalidValue, "", ""},
+		{"roles_invalid_role_name", "ALTER TOKEN ISSUER c SET (roles = ARRAY['BadRole'])", reasons.InvalidValue, "", ""},
+		{"roles_duplicate_elem", "ALTER TOKEN ISSUER c SET (roles = ARRAY['app', 'app'])", reasons.InvalidValue, "", ""},
+		{"jwks_http_remote", "ALTER TOKEN ISSUER c SET (jwks_url = 'http://secret.example.com/jwks')", reasons.InvalidValue, "", "secret.example.com"},
+		{"jwks_userinfo", "ALTER TOKEN ISSUER c SET (jwks_url = 'https://u:pw@example.com/jwks')", reasons.InvalidValue, "", "pw"},
+		{"jwks_fragment", "ALTER TOKEN ISSUER c SET (jwks_url = 'https://example.com/jwks#secretfrag')", reasons.InvalidValue, "", "secretfrag"},
+		{"subject_empty", "ALTER TOKEN ISSUER c SET (subject = '')", reasons.InvalidValue, "", ""},
+		{"subject_too_long", "ALTER TOKEN ISSUER c SET (subject = '" + maxSub + "x')", reasons.InvalidValue, "", maxSub},
+		{"audience_empty", "ALTER TOKEN ISSUER c SET (audience = '')", reasons.InvalidValue, "", ""},
+		{"role_claim_empty", "ALTER TOKEN ISSUER c SET (role_claim = '')", reasons.InvalidValue, "", ""},
+		{"tenant_claim_empty", "ALTER TOKEN ISSUER c SET (tenant_claim = '')", reasons.InvalidValue, "", ""},
+		{"tenant_type_builtin_int64", "ALTER TOKEN ISSUER c SET (tenant_type = 'INT64')", reasons.InvalidRequest, "", ""},
+		{"tenant_type_builtin_lower", "ALTER TOKEN ISSUER c SET (tenant_type = 'string')", reasons.InvalidRequest, "", ""},
+		{"tenant_type_triple_dot", "ALTER TOKEN ISSUER c SET (tenant_type = 'a.b.c')", reasons.InvalidValue, "", ""},
+		{"tenant_type_bad_ident", "ALTER TOKEN ISSUER c SET (tenant_type = 'Bad')", reasons.InvalidValue, "", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -139,7 +139,14 @@ func TestCheckTokenIssuerSettingsAndStringArray(t *testing.T) {
 			if got := issuerReasonOf(err); got != tc.want {
 				t.Fatalf("%s: got reason %v (%v), want %v", tc.name, got, err, tc.want)
 			}
-			if tc.hasOffset {
+			if tc.wantOffset != "" {
+				e, ok := errors.AsType[*dberr.Error](err)
+				if !ok {
+					t.Fatalf("%s: expected *dberr.Error, got %T", tc.name, err)
+				}
+				if got, ok := e.Value(reasons.MetadataSqlOffset); !ok || got != tc.wantOffset {
+					t.Errorf("%s: metadata sqlOffset = (%q, %v), want (%q, true)", tc.name, got, ok, tc.wantOffset)
+				}
 				if !strings.Contains(err.Error(), "takes an array") {
 					t.Errorf("%s: unexpected error text: %v", tc.name, err)
 				}

@@ -185,9 +185,6 @@ func EncodeTokenIssuerRecord(r TokenIssuerRecord) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encode token issuer record: %w", err)
 	}
-	if len(b) > AuthValueMaxBytes {
-		return nil, fmt.Errorf("encode token issuer record: %d bytes exceeds limit %d", len(b), AuthValueMaxBytes)
-	}
 	return b, nil
 }
 

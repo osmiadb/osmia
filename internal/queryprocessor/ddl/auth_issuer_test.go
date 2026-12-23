@@ -3,6 +3,7 @@ package ddl
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -238,17 +239,49 @@ func TestTokenIssuerLifecycleLimitSymmetryAndExclusivity(t *testing.T) {
 		t.Fatalf("DropType after dropping issuer: %v", err)
 	}
 
-	// MaxTokenIssuers = 64: 64th succeeds, 65th fails with INVALID_VALUE.
+	// MaxTokenIssuers = 64: 64th succeeds, IF NOT EXISTS on an existing name
+	// still succeeds at the cap, and 65th fails with INVALID_VALUE.
 	capTx := newMemTxn()
 	if err := CreateRole(capTx, roleApp, false); err != nil {
 		t.Fatal(err)
 	}
+	var firstCapRec catalog.TokenIssuerRecord
 	for i := range catalog.MaxTokenIssuers {
 		rec := mustIssuer(t, fmt.Sprintf("i_%02d", i), "https://cap.example.com", "https://cap.example.com/k", fmt.Sprintf("aud_%02d", i), roleApp)
+		if i == 0 {
+			firstCapRec = rec
+		}
 		if err := CreateTokenIssuer(capTx, ids.ObjectID(1000+i), rec, false); err != nil {
 			t.Fatalf("issuer %d failed unexpectedly: %v", i+1, err)
 		}
 	}
+	if err := CreateTokenIssuer(capTx, ids.ObjectID(2000), firstCapRec, true); err != nil {
+		t.Fatalf("IF NOT EXISTS existing issuer at cap failed unexpectedly: %v", err)
+	}
 	overflow := mustIssuer(t, "i_overflow", "https://cap.example.com", "https://cap.example.com/k", "aud_overflow", roleApp)
 	wantReason(t, "65th issuer", CreateTokenIssuer(capTx, ids.ObjectID(2000), overflow, false), reasons.InvalidValue)
+}
+
+func TestTokenIssuerDefinitionSizeLimitOnAlter(t *testing.T) {
+	tx := newMemTxn()
+	roleApp := mustAuthRole(t, "app")
+	if err := CreateRole(tx, roleApp, false); err != nil {
+		t.Fatal(err)
+	}
+	largeAud := strings.Repeat("a", 600*1024)
+	rec := mustIssuer(t, "big_iss", "https://big.example.com", "https://big.example.com/k", largeAud, roleApp)
+	if err := CreateTokenIssuer(tx, 300, rec, false); err != nil {
+		t.Fatalf("CREATE with 600 KiB audience: %v", err)
+	}
+	patch := defaultPatch()
+	patch.RoleClaim = catalog.IssuerSet[authz.ClaimKey]{Value: mustClaim(t, strings.Repeat("r", 600*1024))}
+	err := AlterTokenIssuer(tx, rec.Name, patch)
+	wantReason(t, "ALTER exceeding definition size limit", err, reasons.SizeLimitExceeded)
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok {
+		t.Fatalf("expected *dberr.Error, got %T", err)
+	}
+	if got, ok := e.Value(reasons.MetadataLimit); !ok || got != "definition" {
+		t.Errorf("metadata limit = (%q, %v), want (%q, true)", got, ok, "definition")
+	}
 }

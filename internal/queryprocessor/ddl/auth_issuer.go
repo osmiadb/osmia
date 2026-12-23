@@ -12,10 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
-const (
-	objectTypeTokenIssuer = "TOKEN_ISSUER"
-	objectTypeRole        = "ROLE"
-)
+const objectTypeTokenIssuer = "TOKEN_ISSUER"
 
 // TokenIssuerPatch holds the fields updated by ALTER TOKEN ISSUER.
 type TokenIssuerPatch struct {
@@ -63,12 +60,6 @@ func issuerAlreadyExists(name authz.IssuerName) error {
 		dberr.FieldIdent(reasons.MetadataObjectName, dberr.IdentOf(name)))
 }
 
-func issuerRoleNotFound(role authz.RoleName) error {
-	return dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the role %s does not exist", dberr.IdentOf(role)),
-		dberr.Field(reasons.MetadataObjectType, objectTypeRole),
-		dberr.FieldIdent(reasons.MetadataObjectName, dberr.IdentOf(role)))
-}
-
 func checkIssuerRolesExist(tx Txn, roles []authz.RoleName) error {
 	for _, role := range roles {
 		_, found, err := lookupRole(tx, role)
@@ -76,7 +67,7 @@ func checkIssuerRolesExist(tx Txn, roles []authz.RoleName) error {
 			return err
 		}
 		if !found {
-			return issuerRoleNotFound(role)
+			return roleNotFound(role)
 		}
 	}
 	return nil
@@ -116,9 +107,10 @@ func checkIssuerTenantType(tx Txn, tn catalog.IssuerTenantTypeName) error {
 	return nil
 }
 
-func checkIssuerExclusivity(existing []existingIssuer, selfID ids.ObjectID, rec catalog.TokenIssuerRecord) error {
+func checkIssuerExclusivity(existing []existingIssuer, selfID opt.Val[ids.ObjectID], rec catalog.TokenIssuerRecord) error {
+	id, hasSelf := selfID.Get()
 	for _, other := range existing {
-		if other.id == selfID {
+		if hasSelf && other.id == id {
 			continue
 		}
 		if other.rec.Issuer != rec.Issuer || other.rec.Audience != rec.Audience {
@@ -177,7 +169,7 @@ func CreateTokenIssuer(tx Txn, id ids.ObjectID, rec catalog.TokenIssuerRecord, i
 			return err
 		}
 	}
-	if err := checkIssuerExclusivity(existing, 0, rec); err != nil {
+	if err := checkIssuerExclusivity(existing, opt.None[ids.ObjectID](), rec); err != nil {
 		return err
 	}
 	rec.Generation = authz.IssuerGeneration(1)
@@ -258,7 +250,7 @@ func AlterTokenIssuer(tx Txn, name authz.IssuerName, patch TokenIssuerPatch) err
 	} else {
 		rec.Tenant = opt.None[catalog.IssuerTenantSpec]()
 	}
-	if err := checkIssuerExclusivity(existing, selfID, rec); err != nil {
+	if err := checkIssuerExclusivity(existing, opt.Some(selfID), rec); err != nil {
 		return err
 	}
 	rec.Generation++

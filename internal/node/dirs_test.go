@@ -341,24 +341,58 @@ func TestCrashDuringInitialBootstrapWithWAL(t *testing.T) {
 	}
 }
 
-func TestUnreferencedShardDirWithoutWALReturnsCorrupted(t *testing.T) {
-	h, _, codes := testHalter()
-	dir := filepath.Join(t.TempDir(), "data")
-	extraDir := ShardDir(dir, ids.ShardID("shard_99"))
-	if err := os.MkdirAll(extraDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(extraDir, "marker"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
-	if !errors.Is(err, diskerr.ErrDataCorrupted) {
-		t.Fatalf("Open with unreferenced shard_99 = %v, want ErrDataCorrupted", err)
-	}
-	if !strings.Contains(err.Error(), "contains unreferenced shard") {
-		t.Fatalf("Open error = %q, want substring %q", err.Error(), "contains unreferenced shard")
-	}
-	if len(*codes) != 0 {
-		t.Errorf("unexpected exit codes: %v", *codes)
+func TestUnreferencedShardDirReturnsCorrupted(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		withWAL bool
+		marker  bool
+	}{
+		{name: "non_empty_without_wal", marker: true},
+		{name: "empty_without_wal"},
+		{name: "empty_with_wal", withWAL: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _, codes := testHalter()
+			dir := filepath.Join(t.TempDir(), "data")
+			opts := Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}
+			if tc.withWAL {
+				seed, err := Open(withExecutor(t, opts))
+				if err != nil {
+					t.Fatalf("open seed node: %v", err)
+				}
+				if _, err := seed.Lead(t.Context()); err != nil {
+					_ = seed.Close(context.Background(), false)
+					t.Fatalf("lead seed node: %v", err)
+				}
+				if err := seed.Close(t.Context(), false); err != nil {
+					t.Fatalf("close seed node: %v", err)
+				}
+				if err := os.RemoveAll(filepath.Join(dir, ShardsDir)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			extraDir := ShardDir(dir, ids.ShardID("shard_99"))
+			if err := os.MkdirAll(extraDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if tc.marker {
+				if err := os.WriteFile(filepath.Join(extraDir, "marker"), []byte("x"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			n, err := Open(withExecutor(t, opts))
+			if err == nil {
+				_ = n.Close(context.Background(), false)
+			}
+			if !errors.Is(err, diskerr.ErrDataCorrupted) {
+				t.Fatalf("Open with unreferenced shard_99 = %v, want ErrDataCorrupted", err)
+			}
+			if !strings.Contains(err.Error(), "contains unreferenced shard") {
+				t.Fatalf("Open error = %q, want substring %q", err.Error(), "contains unreferenced shard")
+			}
+			if len(*codes) != 0 {
+				t.Errorf("unexpected exit codes: %v", *codes)
+			}
+		})
 	}
 }

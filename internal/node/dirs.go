@@ -25,22 +25,30 @@ func defaultShardIDs(initMap opt.Val[shardmap.Map]) []ids.ShardID {
 	return AllShardIDs()
 }
 
+// scannedShardDirs is what scanShardDirs found in <dataDir>/shards.
+type scannedShardDirs struct {
+	// ids holds every present shard ID in canonical order.
+	ids []ids.ShardID
+	// allEmpty reports that no present shard directory has an entry, which is
+	// also true when there is no shard directory.
+	allEmpty bool
+}
+
 // scanShardDirs ensures dataDir and <dataDir>/shards exist, validates every
 // entry inside <dataDir>/shards is a directory with a canonical shard name,
-// and returns the present shard IDs sorted in canonical order. When every
-// present shard directory is empty, it returns nil so an interrupted initial
-// directory creation replays cleanly from the CommitLog.
-func scanShardDirs(fsys vfs.FS, dataDir string) ([]ids.ShardID, error) {
+// and returns the present shard IDs sorted in canonical order, together with
+// whether all of those directories are empty.
+func scanShardDirs(fsys vfs.FS, dataDir string) (scannedShardDirs, error) {
 	if err := makeDataDir(fsys, dataDir); err != nil {
-		return nil, err
+		return scannedShardDirs{}, err
 	}
 	shardsRoot := filepath.Join(dataDir, ShardsDir)
 	if err := makeDataDir(fsys, shardsRoot); err != nil {
-		return nil, err
+		return scannedShardDirs{}, err
 	}
 	names, err := fsys.List(shardsRoot)
 	if err != nil {
-		return nil, fmt.Errorf("list shard directory %s (%s): %w", shardsRoot, serverflags.DataDir.Name(), err)
+		return scannedShardDirs{}, fmt.Errorf("list shard directory %s (%s): %w", shardsRoot, serverflags.DataDir.Name(), err)
 	}
 	var hasMeta, hasGlobal, nonEmpty bool
 	var tenants []ids.ShardID
@@ -48,10 +56,10 @@ func scanShardDirs(fsys vfs.FS, dataDir string) ([]ids.ShardID, error) {
 		sdir := filepath.Join(shardsRoot, name)
 		info, err := fsys.Stat(sdir)
 		if err != nil {
-			return nil, diskerr.Corrupted(fmt.Errorf("stat shard directory %s: %w", sdir, err))
+			return scannedShardDirs{}, diskerr.Corrupted(fmt.Errorf("stat shard directory %s: %w", sdir, err))
 		}
 		if !info.IsDir() {
-			return nil, diskerr.Corrupted(fmt.Errorf("shard entry %s is not a directory", sdir))
+			return scannedShardDirs{}, diskerr.Corrupted(fmt.Errorf("shard entry %s is not a directory", sdir))
 		}
 		id := ids.ShardID(name)
 		switch {
@@ -62,20 +70,17 @@ func scanShardDirs(fsys vfs.FS, dataDir string) ([]ids.ShardID, error) {
 		case shardmap.IsValidDataShardID(id):
 			tenants = append(tenants, id)
 		default:
-			return nil, diskerr.Corrupted(fmt.Errorf("shard directory %s has non-canonical name %q", sdir, name))
+			return scannedShardDirs{}, diskerr.Corrupted(fmt.Errorf("shard directory %s has non-canonical name %q", sdir, name))
 		}
 		if !nonEmpty {
 			entries, err := fsys.List(sdir)
 			if err != nil {
-				return nil, diskerr.Corrupted(fmt.Errorf("list shard directory %s: %w", sdir, err))
+				return scannedShardDirs{}, diskerr.Corrupted(fmt.Errorf("list shard directory %s: %w", sdir, err))
 			}
 			if len(entries) > 0 {
 				nonEmpty = true
 			}
 		}
-	}
-	if !nonEmpty {
-		return nil, nil
 	}
 	slices.SortFunc(tenants, shardmap.CompareDataShardIDs)
 	out := make([]ids.ShardID, 0, len(names))
@@ -85,32 +90,30 @@ func scanShardDirs(fsys vfs.FS, dataDir string) ([]ids.ShardID, error) {
 	if hasGlobal {
 		out = append(out, shardmap.GlobalID)
 	}
-	return append(out, tenants...), nil
+	return scannedShardDirs{ids: append(out, tenants...), allEmpty: !nonEmpty}, nil
 }
 
 // resolveShardIDs chooses the shard IDs to open from the scanned shard
 // directories and recovered CommitLog shard table.
 //
-// When diskIDs is empty, it returns the initial shard map (allowing first open
-// and replay from a pre-populated CommitLog into empty shard directories).
-// When diskIDs is non-empty and walShards is non-empty, the database has been
-// bootstrapped: both meta and global must exist on disk, and only diskIDs are
-// opened so Lead's cross-check rejects any missing shard. When diskIDs is
-// non-empty and walShards is empty, every diskID must belong to the initial
-// shard map; Open returns the defaults, creates missing directories, opens all
-// machines, and relies on checkWALEnd to reject any unexpected applied state.
-func resolveShardIDs(diskIDs, walShards []ids.ShardID, initMap opt.Val[shardmap.Map], shardsRoot string) ([]ids.ShardID, error) {
-	defaults := defaultShardIDs(initMap)
-	if len(diskIDs) == 0 {
-		return defaults, nil
-	}
-	if len(walShards) > 0 {
-		if !slices.Contains(diskIDs, shardmap.MetaID) || !slices.Contains(diskIDs, shardmap.GlobalID) {
+// When a shard directory is non-empty and walShards is non-empty, the database
+// has been bootstrapped: both meta and global must exist on disk, and only the
+// scanned IDs are opened so Lead's cross-check rejects any missing shard.
+//
+// Otherwise (there is no shard directory, every one is empty, or walShards is
+// empty), every scanned ID must belong to the initial shard map; Open returns
+// the defaults, creates missing directories, opens all machines, replays the
+// CommitLog into them, and relies on checkWALEnd to reject any unexpected
+// applied state.
+func resolveShardIDs(scanned scannedShardDirs, walShards []ids.ShardID, initMap opt.Val[shardmap.Map], shardsRoot string) ([]ids.ShardID, error) {
+	if len(walShards) > 0 && !scanned.allEmpty {
+		if !slices.Contains(scanned.ids, shardmap.MetaID) || !slices.Contains(scanned.ids, shardmap.GlobalID) {
 			return nil, diskerr.Corrupted(fmt.Errorf("shard directory %s must contain both %q and %q", shardsRoot, shardmap.MetaID, shardmap.GlobalID))
 		}
-		return diskIDs, nil
+		return scanned.ids, nil
 	}
-	for _, id := range diskIDs {
+	defaults := defaultShardIDs(initMap)
+	for _, id := range scanned.ids {
 		if !slices.Contains(defaults, id) {
 			return nil, diskerr.Corrupted(fmt.Errorf("shard directory %s contains unreferenced shard %q", shardsRoot, id))
 		}

@@ -490,9 +490,9 @@ func open(o Options) (*Node, error) {
 		}
 		return errors.Join(cause, pool.Close())
 	}
-	var diskIDs []ids.ShardID
+	var scanned scannedShardDirs
 	if !o.InMemory {
-		diskIDs, err = scanShardDirs(o.FS, o.Dir)
+		scanned, err = scanShardDirs(o.FS, o.Dir)
 		if err != nil {
 			return nil, closePreShard(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err))
 		}
@@ -527,7 +527,7 @@ func open(o Options) (*Node, error) {
 	if o.InMemory {
 		shardIDs = defaultShardIDs(initMap)
 	} else {
-		shardIDs, err = resolveShardIDs(diskIDs, initialWALShards, initMap, filepath.Join(o.Dir, ShardsDir))
+		shardIDs, err = resolveShardIDs(scanned, initialWALShards, initMap, filepath.Join(o.Dir, ShardsDir))
 		if err != nil {
 			return nil, closePreShard(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err))
 		}

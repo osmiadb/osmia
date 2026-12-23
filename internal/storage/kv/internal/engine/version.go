@@ -57,7 +57,8 @@ type versionState struct {
 	// the active memtable, so no freeze runs.
 	writing bool
 	// freezeWanted asks for a freeze of the active memtable as soon as no
-	// memtable waits for its flush and no Reservation is open.
+	// memtable waits for its flush, no Reservation is open, and no
+	// FlushBusy.Wait call is active.
 	freezeWanted bool
 	// changed is closed and made again at each change that a waiting Write
 	// or Flush may wait for.

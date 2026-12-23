@@ -115,7 +115,7 @@
 // its flush, ReserveWrite waits for that flush. Insert puts its batch into the
 // active memtable outside the lock, and publishes its number under the lock
 // after the insert. A freeze does not run while a Reservation is open: a freeze
-// that is asked then runs at the end of the Reservation.
+// that is asked then does not run before the end of the Reservation.
 //
 // A batch with a delete of a range asks for no freeze. The range deletions
 // of the active memtable stay in it with the other writes until the next
@@ -129,9 +129,13 @@
 // rewrite of the file. A delete of an empty range deletes nothing: the
 // memtable does not keep it.
 //
-// Freeze asks for a freeze of the active memtable, and does not wait. When
-// a memtable waits for its flush, the freeze runs in the change that ends
-// that flush. Flush asks for the same freeze, and waits until the batches
+// Freeze asks for a freeze of the active memtable, and does not wait. The
+// freeze that is asked waits while a memtable waits for its flush, while a
+// Reservation is open, and while a FlushBusy.Wait call is active. So the
+// caller of that Wait can arm its hold before the freeze runs. The freeze runs
+// in the change that ends the last of these conditions. When the last active
+// FlushBusy.Wait call returns and runs the freeze, the engine calls Wake.
+// Flush asks for the same freeze, and waits until the batches
 // that a Write finished before it are durable. An active memtable with no
 // batch is not frozen: its flush would make nothing durable. So Flush
 // returns at once when the manifest already holds each finished batch.

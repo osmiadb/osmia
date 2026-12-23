@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -616,6 +617,70 @@ func TestOpenSnapshotReaderAndValidationErrors(t *testing.T) {
 		metaBases := r.BaseManifests(shardmap.MetaID)
 		if len(metaBases) != 1 || metaBases[0].Generation != 1 {
 			t.Fatalf("meta bases = %+v, want single manifest at generation 1", metaBases)
+		}
+	})
+
+	t.Run("vanished_wal_triggers_rescan", func(t *testing.T) {
+		roleKey := append(append([]byte(nil), catalog.RoleSpan().Start...), 'r')
+		roleMuts := []logentry.Mutation{logentry.TablePut{Key: roleKey, Value: []byte("role")}}
+		wal := map[ids.ShardID][]synthWALEntry{
+			shardmap.GlobalID: {{
+				meta:  backupfmt.WalEntryMeta{LSN: 1, Time: t1, ShardMapEpoch: 1},
+				entry: logentry.Entry{LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), ShardMapEpoch: 1, Mutations: roleMuts},
+			}},
+		}
+		// Meta's base holds the same catalog mutation, so the restored Meta
+		// covers the catalog_version of the Global base at LSN 1.
+		store := objstore.NewMem()
+		populateArchive(t, store, db1, sm, map[ids.ShardID][]logentry.Mutation{shardmap.MetaID: roleMuts}, wal, tBase, tSafe)
+		newer := objstore.NewMem()
+		populateArchive(t, newer, db1, sm, map[ids.ShardID][]logentry.Mutation{
+			shardmap.MetaID:   roleMuts,
+			shardmap.GlobalID: roleMuts,
+		}, nil, tBase, tSafe)
+		walKey, err := backupfmt.WalSegmentKey(shardmap.GlobalID, 1, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ls := &liveShipStore{
+			Mem: store,
+			onAfterShardsList: func() {
+				page, lerr := newer.ListPage(ctx, "shards/"+string(shardmap.GlobalID)+"/", opt.None[objstore.PageCursor](), objstore.MaxListPageSize)
+				if lerr != nil {
+					t.Fatal(lerr)
+				}
+				if page.NextCursor.IsSome() {
+					t.Fatal("Global base does not fit in one list page")
+				}
+				for _, obj := range page.Objects {
+					data, gerr := newer.Get(ctx, obj.Key)
+					if gerr != nil {
+						t.Fatal(gerr)
+					}
+					if perr := store.Put(ctx, obj.Key, data); perr != nil {
+						t.Fatal(perr)
+					}
+				}
+				if derr := store.Delete(ctx, walKey); derr != nil {
+					t.Fatal(derr)
+				}
+			},
+		}
+		res, err := Restore(ctx, RestoreOptions{FS: vfs.NewMem(), Store: ls, DataDir: "/out"})
+		if err != nil {
+			t.Fatalf("Restore after vanished WAL segment failed: %v", err)
+		}
+		if !ls.fired {
+			t.Fatal("vanished WAL hook never fired")
+		}
+		var global []logentry.LSN
+		for _, s := range res.SeedLSNs {
+			if s.ShardID == shardmap.GlobalID {
+				global = append(global, s.AppliedLSN)
+			}
+		}
+		if !slices.Equal(global, []logentry.LSN{1}) {
+			t.Fatalf("global AppliedLSNs = %v, want [1]", global)
 		}
 	})
 

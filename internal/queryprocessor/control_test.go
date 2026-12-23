@@ -370,8 +370,16 @@ func TestDropOutboxChecksItsStatement(t *testing.T) {
 		if err != nil || res != (ControlResult{Count: 5, Changed: true}) {
 			t.Errorf("%s = %+v, %v, want the count 5", c.sql, res, err)
 		}
-		if len(e.router.drops) != 1 || e.router.drops[0] != c.want {
-			t.Errorf("%s discarded %+v, want %+v", c.sql, e.router.drops, c.want)
+		if len(e.router.drops) != 1 {
+			t.Errorf("%s discarded %+v, want 1 drop %+v", c.sql, e.router.drops, c.want)
+			continue
+		}
+		got := e.router.drops[0]
+		if got.OnUnknownDiscard == nil {
+			t.Errorf("%s did not wire OnUnknownDiscard", c.sql)
+		}
+		if got.To != c.want.To || got.Tenant != c.want.Tenant || got.TenantKey != c.want.TenantKey || got.Target != c.want.Target || got.DiskFullPolicy != c.want.DiskFullPolicy {
+			t.Errorf("%s discarded %+v, want %+v", c.sql, got, c.want)
 		}
 	}
 	e.router.dropped = nil

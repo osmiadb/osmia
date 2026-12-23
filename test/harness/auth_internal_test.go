@@ -30,6 +30,7 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -165,6 +166,60 @@ func TestOutcomeOfHandlesAuthCodes(t *testing.T) {
 	}
 	if _, _, _, err := outcomeOf(connect.NewError(connect.CodeInvalidArgument, "bad")); err != nil {
 		t.Fatalf("local non-remote error unexpectedly failed outcomeOf: %v", err)
+	}
+}
+
+func TestCheckServerRunDetectsTokenLeaksInHistoryAndDir(t *testing.T) {
+	hasEL1 := func(vs []history.Violation, substr string) bool {
+		for _, v := range vs {
+			if v.Invariant == "EL-1" && strings.Contains(v.Message, substr) {
+				return true
+			}
+		}
+		return false
+	}
+	mkDir := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "data", serverWALDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	// Case 1: token planted in res.History (before Keep writes history.jsonl).
+	dir1 := mkDir(t)
+	res1 := &Result{
+		Seed:     1,
+		LogLayer: ServerLogLayer,
+		Scenes:   check.Scenes{},
+		History: []history.Event{{
+			Index: 0,
+			Kind: history.InvokeRequestEvent{
+				Request: history.Request{
+					Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 'osmia_tok_HISTLEAK'"}},
+				},
+			},
+		}},
+	}
+	if err := checkServerRun(t.Context(), dir1, filepath.Join(dir1, "data"), res1, false, false, workload.LifeEnds{}, nil, opt.None[uint64](), authIdentity{}, sqlmodel.DefaultTenantLayout()); err != nil {
+		t.Fatalf("checkServerRun (history leak): %v", err)
+	}
+	if !hasEL1(res1.Violations, "history") {
+		t.Fatalf("history token leak not detected; violations = %+v", res1.Violations)
+	}
+
+	// Case 2: token planted in a file inside dir.
+	dir2 := mkDir(t)
+	if err := os.WriteFile(filepath.Join(dir2, "life-0.spec.json"), []byte(`{"leak":"osmia_tok_DIRLEAK"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res2 := &Result{Seed: 1, LogLayer: ServerLogLayer, Scenes: check.Scenes{}}
+	if err := checkServerRun(t.Context(), dir2, filepath.Join(dir2, "data"), res2, false, false, workload.LifeEnds{}, nil, opt.None[uint64](), authIdentity{}, sqlmodel.DefaultTenantLayout()); err != nil {
+		t.Fatalf("checkServerRun (dir leak): %v", err)
+	}
+	if !hasEL1(res2.Violations, "life-0.spec.json") {
+		t.Fatalf("dir file token leak not detected; violations = %+v", res2.Violations)
 	}
 }
 

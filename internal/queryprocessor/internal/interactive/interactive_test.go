@@ -7,14 +7,22 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 type stubRef struct {
@@ -145,5 +153,62 @@ func TestSessionExpireSkipsWhenLockedAndEndsOnce(t *testing.T) {
 	it.end(errors.New("second"))
 	if !errors.Is(it.err, boom) || ended != 1 {
 		t.Fatalf("second end overwrote err=%v or double-ended=%d", it.err, ended)
+	}
+}
+
+func TestRecordStepAuthBoundsInternalBytesWithoutChargingReadRecord(t *testing.T) {
+	reg := snapshots.NewRegistry(func() time.Time { return time.Unix(10, 0) })
+	cats := catalog.NewVersions()
+	h := snapshots.OpenHandle(&stubView{lsn: 1, catVer: 1}, reg, time.Unix(10, 0), cats)
+	defer func() {
+		if err := h.Close(); err != nil {
+			t.Errorf("h.Close: %v", err)
+		}
+	}()
+	req := account.NewRequest(t.Context(), tenant.Key{}, account.User)
+	it := &Session[struct{}]{
+		tx:        txn.New(h, nil, req),
+		admission: admitOwn{},
+	}
+	hooks := it.stepHooks(0)
+	pe := idempotency.ObjectPrivilege(idempotency.PrivTargetTable, authz.PrivInsert, ids.ObjectID(1), ids.ObjectID(2))
+	audit := AuditEntry{Statement: dberr.Sprintf("CREATE TABLE public.audit_test_table (id INT64, PRIMARY KEY (id))")}
+	if err := hooks.RecordStepAuth([]idempotency.PrivilegeEntry{pe, pe}, false, opt.Some(audit)); err != nil {
+		t.Fatalf("first RecordStepAuth: %v", err)
+	}
+	if got := it.tx.Account().ReadRecord(); got != 0 {
+		t.Fatalf("RecordStepAuth charged read_record = %d, want 0", got)
+	}
+	ck, err := pe.CanonicalKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBytes := int64(len(ck) + len(audit.Statement.String()))
+	if it.authBytes != wantBytes {
+		t.Fatalf("it.authBytes = %d, want %d (deduplicated privilege key + audit statement)", it.authBytes, wantBytes)
+	}
+	if len(it.privs) != 1 || len(it.audits) != 1 {
+		t.Fatalf("len(privs)=%d len(audits)=%d, want 1 and 1", len(it.privs), len(it.audits))
+	}
+	// Repeating the same privilege with no audit adds zero bytes.
+	if err := hooks.RecordStepAuth([]idempotency.PrivilegeEntry{pe}, false, opt.None[AuditEntry]()); err != nil {
+		t.Fatalf("duplicate RecordStepAuth: %v", err)
+	}
+	if it.authBytes != wantBytes {
+		t.Fatalf("duplicate privilege changed authBytes from %d to %d", wantBytes, it.authBytes)
+	}
+	// Exceeding maxSessionAuthBytes fails with TX_TOO_LARGE without setting limit=read_record.
+	it.authBytes = maxSessionAuthBytes - 10
+	bigAudit := AuditEntry{Statement: dberr.Sprintf("CREATE TABLE public.overflow (id INT64)")}
+	err = hooks.RecordStepAuth(nil, false, opt.Some(bigAudit))
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.TxTooLarge {
+		t.Fatalf("overflow RecordStepAuth err = %v, want TX_TOO_LARGE", err)
+	}
+	if lim, hasLim := de.Value(reasons.MetadataLimit); hasLim && lim == "read_record" {
+		t.Fatalf("overflow RecordStepAuth falsely reported limit=read_record")
+	}
+	if got := it.tx.Account().ReadRecord(); got != 0 {
+		t.Fatalf("overflow RecordStepAuth charged read_record = %d, want 0", got)
 	}
 }

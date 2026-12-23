@@ -65,10 +65,15 @@ func TestNormalizeAuditDDLRedactsInvalidSHA256AndUnparsed(t *testing.T) {
 		{
 			name: "create_table_keeps_ddl_drops_comment",
 			sql:  "create /* osmia_tok_comment */ table public.t (id int64 default 1, primary key (id));",
-			want: "CREATE TABLE public.t (id int64 DEFAULT 1, PRIMARY key (id))",
+			want: "CREATE TABLE public.t (id INT64 DEFAULT 1, PRIMARY KEY (id))",
 			forbidden: []string{
 				"osmia_tok_",
 			},
+		},
+		{
+			name: "start_job_alter_table_uppercases_keywords_and_keeps_literals",
+			sql:  "start job alter table t add column c int64 default 5;",
+			want: "START JOB ALTER TABLE t ADD COLUMN c INT64 DEFAULT 5",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -119,6 +124,11 @@ func TestStatementShapeRedactsLiteralsAndTruncatesUTF8(t *testing.T) {
 			sql:       "SELECT count(a), lower(b), CAST(c AS int64) FROM t WHERE a IN (1) AND b IN ('x', 'y', 'z') AND c IN ($p1, $p2) AND d = ARRAY[1, 2] AND e = ARRAY[$p3]",
 			want:      "SELECT COUNT(a), LOWER(b), CAST(c AS INT64) FROM t WHERE a IN (?, ...) AND b IN (?, ...) AND c IN (?, ...) AND d = ARRAY[?, ...] AND e = ARRAY[?, ...]",
 			forbidden: []string{"$p1", "$p2", "$p3"},
+		},
+		{
+			name: "in_parenthesized_elements_collapse_regardless_of_count",
+			sql:  "SELECT a FROM t WHERE a IN ((1),(2)) AND b IN ((1)) AND c NOT IN ((1), (2))",
+			want: "SELECT a FROM t WHERE a IN (?, ...) AND b IN (?, ...) AND c NOT IN (?, ...)",
 		},
 		{
 			name: "insert_values_collapses_repeated_shapes",

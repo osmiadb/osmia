@@ -78,11 +78,12 @@ func startWithDiskFull(t *testing.T, full *atomic.Bool, strict bool) (*Processor
 	})
 	hookAdj := &commitHookAdjudicator{testAdjudicator: &testAdjudicator{Adjudicator: adj}}
 	p, err := Start(t.Context(), Config{
-		Storage:     state,
-		Journal:     e.log,
-		Adjudicator: hookAdj,
-		Clock:       c,
-		DiskFull:    full.Load,
+		Storage:       state,
+		Journal:       e.log,
+		Adjudicator:   hookAdj,
+		Clock:         c,
+		DiskFull:      full.Load,
+		PendingAudits: NewPendingAudits(),
 	})
 	if err != nil {
 		t.Fatal(err)

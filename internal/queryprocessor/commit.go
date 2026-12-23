@@ -283,20 +283,15 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			}
 			continue
 		case commitrequest.Unknown:
-			if ca != nil && len(ca.audits) > 0 && !ans.Ticket.IsZero() && p.pendingAudits != nil {
-				select {
-				case <-p.storage.Wait(ans.Ticket.LSN()):
-					emitAuditLines(ctx, p.logger, ca.principal, auditRoles, ca.audits)
-				default:
-					auditCtx := context.WithoutCancel(ctx)
-					roles := slices.Clone(auditRoles)
-					audits := ca.audits
-					principal := ca.principal
-					logger := p.logger
-					p.pendingAudits.Add(ans.Ticket.LSN(), p.adj.Stopped(), func() {
-						emitAuditLines(auditCtx, logger, principal, roles, audits)
-					})
-				}
+			if ca != nil && len(ca.audits) > 0 && !ans.Ticket.IsZero() {
+				auditCtx := context.WithoutCancel(ctx)
+				roles := slices.Clone(auditRoles)
+				audits := ca.audits
+				principal := ca.principal
+				logger := p.logger
+				p.pendingAudits.Add(ans.Ticket.LSN(), p.adj.Stopped(), func() {
+					emitAuditLines(auditCtx, logger, principal, roles, audits)
+				})
 			}
 			return 0, false, ans.Err
 		case commitrequest.Committed:

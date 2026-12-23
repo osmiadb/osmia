@@ -280,9 +280,7 @@ func (a *shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if sh.pendingAudits != nil {
-		sh.pendingAudits.Flush(lsn)
-	}
+	sh.pendingAudits.Flush(lsn)
 	if rangeDeleted {
 		n.diskMon.Wake()
 	}

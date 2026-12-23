@@ -133,7 +133,7 @@ func StatementShape(parsed *Parsed) NormalizedSQL {
 		switch x := n.(type) {
 		case *In:
 			if x.Query == nil && len(x.List) > 0 && allSimpleListElems(x.List) {
-				if openIdx := findOpenBefore(tokens, posToIdx, x.List[0].Pos(), tLParen); openIdx >= 0 {
+				if openIdx := findInOpenParen(tokens, posToIdx, x.At); openIdx >= 0 {
 					if closeIdx := findMatchingClose(tokens, openIdx, tLParen, tRParen); closeIdx > openIdx+1 {
 						repl[openIdx+1] = tokenReplacement{endIdx: closeIdx - 1, text: "?, ...", kind: tInt}
 					}
@@ -171,10 +171,10 @@ func StatementShape(parsed *Parsed) NormalizedSQL {
 		if len(spans) < 2 {
 			return WalkContinue
 		}
-		prevShape := formatShapeRange(parsed.Text, tokens, spans[0][0], spans[0][1], info, repl)
+		prevShape := formatShapeRange(parsed.Text, tokens, spans[0][0], spans[0][1], info, repl, true)
 		inRepeat := false
 		for k := 1; k < len(spans); k++ {
-			curShape := formatShapeRange(parsed.Text, tokens, spans[k][0], spans[k][1], info, repl)
+			curShape := formatShapeRange(parsed.Text, tokens, spans[k][0], spans[k][1], info, repl, true)
 			if curShape == prevShape {
 				if !inRepeat {
 					repl[spans[k][0]] = tokenReplacement{endIdx: spans[k][1], text: "...", kind: tIdent}
@@ -193,7 +193,7 @@ func StatementShape(parsed *Parsed) NormalizedSQL {
 		}
 		return WalkContinue
 	})
-	return truncateNormalized(formatShapeRange(parsed.Text, tokens, 0, len(tokens)-1, info, repl))
+	return truncateNormalized(formatShapeRange(parsed.Text, tokens, 0, len(tokens)-1, info, repl, true))
 }
 
 func isSimpleListElem(e Expr) bool {
@@ -218,30 +218,21 @@ func allSimpleListElems(list []Expr) bool {
 	return true
 }
 
-func findOpenBefore(tokens []token, posToIdx map[int]int, pos int, openKind tokenKind) int {
-	idx, ok := posToIdx[pos]
+func findInOpenParen(tokens []token, posToIdx map[int]int, inPos int) int {
+	idx, ok := posToIdx[inPos]
 	if !ok {
 		return -1
 	}
-	closeKind := tRParen
-	if openKind == tLBracket {
-		closeKind = tRBracket
+	if tokens[idx].kind == tKeyword && upperASCII(tokens[idx].text) == "NOT" {
+		idx++
 	}
-	depth := 0
-	for i := idx - 1; i >= 0; i-- {
-		k := tokens[i].kind
-		if k == closeKind {
-			depth++
-			continue
-		}
-		if k == openKind {
-			if depth == 0 {
-				return i
-			}
-			depth--
-		}
+	if idx+1 >= len(tokens) || tokens[idx].kind != tKeyword || upperASCII(tokens[idx].text) != "IN" {
+		return -1
 	}
-	return -1
+	if tokens[idx+1].kind != tLParen {
+		return -1
+	}
+	return idx + 1
 }
 
 func findMatchingClose(tokens []token, openIdx int, openKind, closeKind tokenKind) int {
@@ -551,7 +542,7 @@ func collectShapeInfo(stmt Statement) shapeInfo {
 	return info
 }
 
-func formatShapeRange(src string, tokens []token, start, end int, info shapeInfo, repl map[int]tokenReplacement) string {
+func formatShapeRange(src string, tokens []token, start, end int, info shapeInfo, repl map[int]tokenReplacement, redactLiterals bool) string {
 	typesMap := builtinTypeNames()
 	var b strings.Builder
 	var prev tokenKind
@@ -576,7 +567,7 @@ func formatShapeRange(src string, tokens []token, start, end int, info shapeInfo
 		isRedacted := false
 		callLParen := false
 		switch {
-		case isLiteralToken(t.kind) || info.literalOffsets[t.pos]:
+		case redactLiterals && (isLiteralToken(t.kind) || info.literalOffsets[t.pos]):
 			text = "?"
 			isRedacted = true
 		case t.kind == tIdent:
@@ -646,11 +637,7 @@ func NormalizeAuditDDL(parsed *Parsed) NormalizedSQL {
 		return truncateNormalized(formatNamedRoleDDL("DROP TOKEN", "IF EXISTS", s.IfExists, s.Name))
 	case *StartJob:
 		if _, isAlter := s.Statement.(*AlterTable); isAlter {
-			tokens, ok := lexTokens(parsed.Text)
-			if !ok {
-				return truncateNormalized(s.Kind().Name())
-			}
-			return truncateNormalized(formatTokenStream(parsed.Text, tokens, false, nil))
+			return formatAuditDDLTokens(parsed)
 		}
 		return StatementShape(parsed)
 	case *CreateSchema, *DropSchema, *CreateType, *DropType,
@@ -659,14 +646,25 @@ func NormalizeAuditDDL(parsed *Parsed) NormalizedSQL {
 		*CreateQueue, *AlterQueue, *DropQueue,
 		*CreateConsumer, *AlterConsumer, *DropConsumer,
 		*CreateSchedule, *AlterSchedule, *DropSchedule:
-		tokens, ok := lexTokens(parsed.Text)
-		if !ok {
-			return truncateNormalized(s.Kind().Name())
-		}
-		return truncateNormalized(formatTokenStream(parsed.Text, tokens, false, nil))
+		return formatAuditDDLTokens(parsed)
 	default:
 		return StatementShape(parsed)
 	}
+}
+
+func formatAuditDDLTokens(parsed *Parsed) NormalizedSQL {
+	tokens, ok := lexTokens(parsed.Text)
+	if !ok {
+		return truncateNormalized(parsed.Statement.Kind().Name())
+	}
+	for len(tokens) > 0 && tokens[len(tokens)-1].kind == tSemicolon {
+		tokens = tokens[:len(tokens)-1]
+	}
+	if len(tokens) == 0 {
+		return NormalizedSQL{}
+	}
+	info := collectShapeInfo(parsed.Statement)
+	return truncateNormalized(formatShapeRange(parsed.Text, tokens, 0, len(tokens)-1, info, nil, false))
 }
 
 func formatNamedRoleDDL(verb, cond string, hasCond bool, name *Ident) string {
@@ -818,35 +816,6 @@ func lexTokens(src string) (tokens []token, ok bool) {
 		return nil, false
 	}
 	return tokens, true
-}
-
-func formatTokenStream(src string, tokens []token, redactLiterals bool, literalOffsets map[int]bool) string {
-	for len(tokens) > 0 && tokens[len(tokens)-1].kind == tSemicolon {
-		tokens = tokens[:len(tokens)-1]
-	}
-	var b strings.Builder
-	var prev tokenKind
-	hasPrev := false
-	for _, t := range tokens {
-		var text string
-		isRedacted := false
-		if redactLiterals && (isLiteralToken(t.kind) || literalOffsets[t.pos]) {
-			text = "?"
-			isRedacted = true
-		} else {
-			text = formatSingleToken(src, t)
-		}
-		if hasPrev && needsTokenSpace(prev, t.kind, isRedacted) {
-			b.WriteByte(' ')
-		}
-		b.WriteString(text)
-		prev = t.kind
-		if isRedacted {
-			prev = tInt
-		}
-		hasPrev = true
-	}
-	return b.String()
 }
 
 func isLiteralToken(k tokenKind) bool {

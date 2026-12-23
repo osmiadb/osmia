@@ -98,8 +98,16 @@ func (c outboxCommitter) CommitDrop(ctx context.Context, shardID ids.ShardID, op
 		return commitrequest.Answer{}, err
 	}
 	fullAtSend := c.n.diskMon.IsDiskFull()
+	var lastAdj *adjudicator.Adjudicator
 	ans, err := shardcommit.Committer{
-		Leading: func() (shardcommit.Leader, error) { return sh.leading() },
+		Leading: func() (shardcommit.Leader, error) {
+			adj, lerr := sh.leading()
+			if lerr != nil {
+				return nil, lerr
+			}
+			lastAdj = adj
+			return adj, nil
+		},
 		Build: func(context.Context) (commitrequest.Request, error) {
 			return commitrequest.Request{
 				Snapshot:           sh.log.CommittedLSN(),
@@ -116,12 +124,12 @@ func (c outboxCommitter) CommitDrop(ctx context.Context, shardID ids.ShardID, op
 		OnBuildAgain: waitCatalog(c.n, sh),
 	})
 	if err != nil {
-		if ans.Kind == commitrequest.Unknown && !ans.Ticket.IsZero() && ans.OutboxDiscarded > 0 {
-			select {
-			case <-sh.machine.Views().Wait(ans.Ticket.LSN()):
-				return ans, err
-			default:
-			}
+		if ans.Kind == commitrequest.Unknown && !ans.Ticket.IsZero() && ans.OutboxDiscarded > 0 && policy.OnUnknownDiscard != nil && lastAdj != nil {
+			count := ans.OutboxDiscarded
+			fn := policy.OnUnknownDiscard
+			sh.pendingAudits.Add(ans.Ticket.LSN(), lastAdj.Stopped(), func() {
+				fn(count)
+			})
 		}
 		return commitrequest.Answer{}, err
 	}

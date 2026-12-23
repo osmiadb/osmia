@@ -58,6 +58,10 @@ type DropTarget struct {
 	Tenant         keyspace.Tenant
 	Target         opt.Val[ids.ObjectID]
 	DiskFullPolicy commitrequest.DiskFullPolicy
+	// OnUnknownDiscard, when non-nil, is passed to CommitPolicy for discard
+	// requests so a committer can defer audit emission until the entry applies
+	// in the issuing term.
+	OnUnknownDiscard func(shardID ids.ShardID, count uint64)
 }
 
 // ShardDiscardCount is the number of the events that a DROP OUTBOX discarded
@@ -239,6 +243,9 @@ type CommitPolicy struct {
 	Unknown func(error) error
 	// DiskFullPolicy is stamped on the commit request built for each attempt.
 	DiskFullPolicy commitrequest.DiskFullPolicy
+	// OnUnknownDiscard, when non-nil, is invoked only after the entry of an
+	// Unknown discard commit applies in the issuing term.
+	OnUnknownDiscard func(count uint64)
 }
 
 // commit commits the request of the operation op on sh, and returns its
@@ -246,6 +253,14 @@ type CommitPolicy struct {
 // the groups that the senders keep, because the entry can have removed some
 // of them, and wakes the upkeep, which retires their records.
 func (r *dropRun) commit(ctx context.Context, sh Shard, op commitrequest.StreamOp) (commitrequest.Answer, error) {
+	var onUnknownDiscard func(uint64)
+	if _, isDrop := op.(commitrequest.OutboxDrop); isDrop && r.d.OnUnknownDiscard != nil {
+		sid := sh.ID()
+		fn := r.d.OnUnknownDiscard
+		onUnknownDiscard = func(count uint64) {
+			fn(sid, count)
+		}
+	}
 	ans, err := r.e.committer.CommitDrop(ctx, sh.ID(), op, CommitPolicy{
 		Aborted: func(commitrequest.Answer) error {
 			// The request did not run, so it is safe to send again.
@@ -269,7 +284,8 @@ func (r *dropRun) commit(ctx context.Context, sh Shard, op commitrequest.StreamO
 			}
 			return err
 		},
-		DiskFullPolicy: r.d.DiskFullPolicy,
+		DiskFullPolicy:   r.d.DiskFullPolicy,
+		OnUnknownDiscard: onUnknownDiscard,
 	})
 	if err != nil {
 		if ans.OutboxDiscarded > 0 {

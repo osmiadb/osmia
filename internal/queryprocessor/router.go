@@ -63,6 +63,11 @@ type OutboxDrop struct {
 	TenantKey      tenant.Key
 	Target         opt.Val[ids.ObjectID]
 	DiskFullPolicy commitrequest.DiskFullPolicy
+	// OnUnknownDiscard, when non-nil, is registered with the target shard's
+	// pending-audit queue when a discard request returns Unknown with a
+	// non-zero Ticket and OutboxDiscarded > 0, and runs only if that entry
+	// applies in the issuing term.
+	OnUnknownDiscard func(shardID ids.ShardID, count uint64)
 }
 
 // ShardDiscardCount is the number of events discarded on one shard.

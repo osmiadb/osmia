@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -303,8 +304,15 @@ func (p *Processor) dropOutbox(ctx context.Context, parsed *syntax.Parsed, param
 		return ControlResult{}, err
 	}
 	d.DiskFullPolicy = policy
+	auditCtx := context.WithoutCancel(ctx)
+	principal := cap.Principal()
+	auditRoles := slices.Clone(roles)
+	auditDrop := d
+	d.OnUnknownDiscard = func(shardID ids.ShardID, count uint64) {
+		emitDropOutboxAuditLines(auditCtx, p, parsed, auditDrop, tenantType, []ShardDiscardCount{{ShardID: shardID, Count: count}}, principal, auditRoles)
+	}
 	counts, err := p.router.DropOutbox(ctx, d)
-	emitDropOutboxAuditLines(ctx, p, parsed, d, tenantType, counts, cap.Principal(), roles)
+	emitDropOutboxAuditLines(ctx, p, parsed, auditDrop, tenantType, counts, principal, auditRoles)
 	if err != nil {
 		return ControlResult{}, err
 	}

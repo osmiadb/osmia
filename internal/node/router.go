@@ -160,7 +160,13 @@ func (r *nodeRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN
 // DropOutbox discards the undelivered events of EMIT ASYNC INTO that d names,
 // preserving confirmed-committed per-shard counts on partial failure.
 func (r *nodeRouter) DropOutbox(ctx context.Context, d queryprocessor.OutboxDrop) ([]queryprocessor.ShardDiscardCount, error) {
-	target := outbox.DropTarget{To: d.To, Tenant: d.Tenant, Target: d.Target, DiskFullPolicy: d.DiskFullPolicy}
+	target := outbox.DropTarget{
+		To:               d.To,
+		Tenant:           d.Tenant,
+		Target:           d.Target,
+		DiskFullPolicy:   d.DiskFullPolicy,
+		OnUnknownDiscard: d.OnUnknownDiscard,
+	}
 	counts, err := r.node.outbox.Drop(ctx, target)
 	var out []queryprocessor.ShardDiscardCount
 	if len(counts) > 0 {

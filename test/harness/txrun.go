@@ -1,13 +1,17 @@
 package harness
 
 import (
+	"bytes"
 	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -136,19 +140,10 @@ func runServerLives(ctx context.Context, seed Seed, dir string, res *Result) err
 func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, ends workload.LifeEnds, logLines []check.LogLine, authSeed opt.Val[uint64], auth authIdentity, layout sqlmodel.TenantLayout) (err error) {
 	var ops []history.Op
 	var tc *check.TxChecker
+	var shardCommits []check.NamedBytes
+	var encodedCommits []check.NamedBytes
 	defer func() {
 		if err != nil {
-			return
-		}
-		res.Violations = append(res.Violations, check.CheckTokenLeaks(check.TokenLeakSurfaces{Logs: logLines})...)
-		if dirVs, serr := check.ScanDirForTokenLeaks(dir, "admin-token"); serr != nil {
-			err = errors.Join(err, fmt.Errorf("scan run directory for token leaks: %w", serr))
-			return
-		} else {
-			res.Violations = append(res.Violations, dirVs...)
-		}
-		if tc != nil {
-			res.Violations = append(res.Violations, tc.CheckOutputLeaks(res.Consumes, logLines)...)
 			return
 		}
 		if ops == nil {
@@ -158,6 +153,22 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 				return
 			}
 			ops = parsed
+		}
+		surfaces, serr := buildTokenLeakSurfaces(res, ops, shardCommits, encodedCommits, logLines)
+		if serr != nil {
+			err = errors.Join(err, fmt.Errorf("encode token-leak surfaces: %w", serr))
+			return
+		}
+		res.Violations = append(res.Violations, check.CheckTokenLeaks(surfaces)...)
+		if dirVs, serr := check.ScanDirForTokenLeaks(dir, "admin-token"); serr != nil {
+			err = errors.Join(err, fmt.Errorf("scan run directory for token leaks: %w", serr))
+			return
+		} else {
+			res.Violations = append(res.Violations, dirVs...)
+		}
+		if tc != nil {
+			res.Violations = append(res.Violations, tc.CheckOutputLeaks(res.Consumes, logLines)...)
+			return
 		}
 		res.Violations = append(res.Violations, check.CheckOutputLeaks(ops, res.Consumes, logLines)...)
 	}()
@@ -180,9 +191,26 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	res.Commits = globalCommits
 	commitsByShard := make(map[ids.ShardID][]history.Commit, len(mr.byShard))
 	replayLayers := make(map[ids.ShardID]history.Model, len(mr.byShard))
+	shardIDs := make([]ids.ShardID, 0, len(mr.byShard))
 	for sid, sb := range mr.byShard {
 		commitsByShard[sid] = sb.commits
 		replayLayers[sid] = sb.layers
+		shardIDs = append(shardIDs, sid)
+	}
+	slices.Sort(shardIDs)
+	for _, sid := range shardIDs {
+		sb := mr.byShard[sid]
+		if len(sb.commits) == 0 {
+			continue
+		}
+		var cb bytes.Buffer
+		if err := writeCommits(&cb, sb.commits); err != nil {
+			return err
+		}
+		encodedCommits = append(encodedCommits, check.NamedBytes{Name: fmt.Sprintf("%s/%s", sid, fileCommits), Data: cb.Bytes()})
+		for _, cm := range sb.commits {
+			shardCommits = append(shardCommits, check.NamedBytes{Name: fmt.Sprintf("%s/lsn-%d", sid, cm.LSN), Data: cm.Data})
+		}
 	}
 	ops, err = history.Ops(res.History)
 	if err != nil {
@@ -553,4 +581,73 @@ func bucketFramesByShard(frames []commitlog.FrameEntry) (map[ids.ShardID][]commi
 		byShard[ids.ShardID(fe.ShardID)] = append(list, fe)
 	}
 	return byShard, nil
+}
+
+func buildTokenLeakSurfaces(res *Result, ops []history.Op, rawCommits, encodedCommits []check.NamedBytes, logLines []check.LogLine) (check.TokenLeakSurfaces, error) {
+	surfaces := check.TokenLeakSurfaces{
+		Logs: logLines,
+	}
+	if len(res.History) > 0 {
+		var hb bytes.Buffer
+		if err := history.WriteHistory(&hb, res.History); err != nil {
+			return check.TokenLeakSurfaces{}, fmt.Errorf("encode history: %w", err)
+		}
+		surfaces.History = append(surfaces.History, check.NamedBytes{Name: fileHistory, Data: hb.Bytes()})
+	}
+	if len(res.Consumes) > 0 {
+		var cb bytes.Buffer
+		if err := writeConsumes(&cb, res.Consumes); err != nil {
+			return check.TokenLeakSurfaces{}, fmt.Errorf("encode consumes: %w", err)
+		}
+		surfaces.Consumes = append(surfaces.Consumes, check.NamedBytes{Name: fileConsumes, Data: cb.Bytes()})
+	}
+	if len(encodedCommits) > 0 || len(rawCommits) > 0 {
+		surfaces.Commits = append(surfaces.Commits, encodedCommits...)
+		surfaces.Commits = append(surfaces.Commits, rawCommits...)
+	} else if len(res.Commits) > 0 {
+		var cb bytes.Buffer
+		if err := writeCommits(&cb, res.Commits); err != nil {
+			return check.TokenLeakSurfaces{}, fmt.Errorf("encode commits: %w", err)
+		}
+		surfaces.Commits = append(surfaces.Commits, check.NamedBytes{Name: fileCommits, Data: cb.Bytes()})
+		for _, cm := range res.Commits {
+			surfaces.Commits = append(surfaces.Commits, check.NamedBytes{Name: fmt.Sprintf("lsn-%d", cm.LSN), Data: cm.Data})
+		}
+	}
+	for _, op := range ops {
+		if op.Error != "" {
+			surfaces.ErrorMetadata = append(surfaces.ErrorMetadata, check.NamedBytes{
+				Name: fmt.Sprintf("op-%d-error", op.ID),
+				Data: []byte(op.Error),
+			})
+		}
+		if op.Response == nil {
+			continue
+		}
+		for j, sr := range op.Response.Results {
+			for _, re := range sr.RowErrors {
+				b, err := json.Marshal(re, jsontext.AllowInvalidUTF8(true))
+				if err != nil {
+					return check.TokenLeakSurfaces{}, fmt.Errorf("encode row error of op %d step %d row %d: %w", op.ID, j, re.RowIndex, err)
+				}
+				surfaces.ErrorMetadata = append(surfaces.ErrorMetadata, check.NamedBytes{
+					Name: fmt.Sprintf("op-%d-stmt-%d-row-%d", op.ID, j, re.RowIndex),
+					Data: b,
+				})
+			}
+		}
+		if op.Request != nil && slices.ContainsFunc(op.Request.Steps(), func(st history.Step) bool {
+			return strings.Contains(strings.ToLower(st.SQL), "system.")
+		}) {
+			b, err := json.Marshal(op.Response, jsontext.AllowInvalidUTF8(true))
+			if err != nil {
+				return check.TokenLeakSurfaces{}, fmt.Errorf("encode system view response of op %d: %w", op.ID, err)
+			}
+			surfaces.SystemViews = append(surfaces.SystemViews, check.NamedBytes{
+				Name: fmt.Sprintf("op-%d-system-view", op.ID),
+				Data: b,
+			})
+		}
+	}
+	return surfaces, nil
 }

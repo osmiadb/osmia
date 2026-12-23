@@ -215,17 +215,16 @@ type NamedBytes struct {
 	Data []byte
 }
 
-// TokenLeakSurfaces collects every raw wire, metadata, log, view, harness,
-// record, WAL, and on-disk surface scanned for osmia_tok_ substrings under EL-1.
+// TokenLeakSurfaces collects the encoded in-memory harness artifacts scanned
+// for osmia_tok_ substrings under EL-1. On-disk WAL, shard, and spec files are
+// scanned separately in bounded chunks by ScanDirForTokenLeaks.
 type TokenLeakSurfaces struct {
-	WireFrames    []NamedBytes
-	ErrorMetadata []NamedBytes
 	Logs          []LogLine
+	ErrorMetadata []NamedBytes
 	SystemViews   []NamedBytes
-	HistoryFiles  []NamedBytes
-	IdemRecords   []NamedBytes
-	WALFiles      []NamedBytes
-	DiskFiles     []NamedBytes
+	History       []NamedBytes
+	Consumes      []NamedBytes
+	Commits       []NamedBytes
 }
 
 // CheckTokenLeaks scans every surface in surfaces for any occurrence of
@@ -244,8 +243,6 @@ func CheckTokenLeaks(surfaces TokenLeakSurfaces) []history.Violation {
 			}
 		}
 	}
-	scanSlice("wire frame", surfaces.WireFrames)
-	scanSlice("error metadata", surfaces.ErrorMetadata)
 	for idx, l := range surfaces.Logs {
 		if strings.Contains(l.Text, staticTokenPrefix) {
 			vs = append(vs, history.Violation{
@@ -255,11 +252,11 @@ func CheckTokenLeaks(surfaces TokenLeakSurfaces) []history.Violation {
 			})
 		}
 	}
+	scanSlice("error metadata", surfaces.ErrorMetadata)
 	scanSlice("system view output", surfaces.SystemViews)
-	scanSlice("history file", surfaces.HistoryFiles)
-	scanSlice("idempotency record", surfaces.IdemRecords)
-	scanSlice("WAL file", surfaces.WALFiles)
-	scanSlice("disk file", surfaces.DiskFiles)
+	scanSlice("history", surfaces.History)
+	scanSlice("consumes", surfaces.Consumes)
+	scanSlice("commits", surfaces.Commits)
 	return vs
 }
 

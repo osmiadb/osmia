@@ -4,11 +4,17 @@
 //
 // # Invariants
 //
+//   - Callers supply a non-nil *Queue; nil receivers are invalid.
 //   - Each entry is emitted at most once, only after Flush observes an applied
 //     LSN >= the entry's LSN while the entry's term-stop channel is still open.
 //   - Entries whose term-stop channel is already closed are dropped without
 //     emitting, preventing a later term's entry at the same LSN from triggering
 //     an audit line.
+//   - Memory is bounded by the active in-flight commits of the current term
+//     that returned Unknown before apply confirmation: Flush drains applied
+//     entries (and drops entries of stopped terms), and Discard clears the
+//     queue at term end. Commits that apply only after Discard emits no audit
+//     line.
 //   - Callbacks are always invoked with mu unlocked.
 package pendingaudit
 
@@ -39,7 +45,7 @@ func New() *Queue { return &Queue{} }
 // If applied is already >= lsn and stopped is open, emit runs immediately
 // before Add returns. If stopped is already closed, Add drops emit.
 func (q *Queue) Add(lsn logentry.LSN, stopped <-chan struct{}, emit func()) {
-	if q == nil || emit == nil || isClosed(stopped) {
+	if emit == nil || isClosed(stopped) {
 		return
 	}
 	q.mu.Lock()
@@ -62,9 +68,6 @@ func (q *Queue) Add(lsn logentry.LSN, stopped <-chan struct{}, emit func()) {
 // entry whose term-stop channel closed, and invokes emit for every remaining
 // entry with lsn <= applied.
 func (q *Queue) Flush(applied logentry.LSN) {
-	if q == nil {
-		return
-	}
 	q.mu.Lock()
 	if applied > q.applied {
 		q.applied = applied
@@ -91,9 +94,6 @@ func (q *Queue) Flush(applied logentry.LSN) {
 
 // Discard drops all pending entries without invoking them.
 func (q *Queue) Discard() {
-	if q == nil {
-		return
-	}
 	q.mu.Lock()
 	clear(q.entries)
 	q.entries = nil

@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -81,39 +82,43 @@ func (r *Result) Keep(dir string) error {
 	if err := writeFile(filepath.Join(dir, fileHistory), func(w *bufio.Writer) error { return history.WriteHistory(w, r.History) }); err != nil {
 		return err
 	}
-	if err := writeFile(filepath.Join(dir, fileConsumes), func(w *bufio.Writer) error {
-		for _, rc := range r.Consumes {
-			b, err := json.Marshal(rc)
-			if err != nil {
-				return fmt.Errorf("encode record %d of the Consumers: %w", rc.Index, err)
-			}
-			if _, err := w.Write(append(b, '\n')); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
+	if err := writeFile(filepath.Join(dir, fileConsumes), func(w *bufio.Writer) error { return writeConsumes(w, r.Consumes) }); err != nil {
 		return err
 	}
-	return writeFile(filepath.Join(dir, fileCommits), func(w *bufio.Writer) error {
-		for _, c := range r.Commits {
-			kc := keptCommit{LSN: c.LSN, Data: c.Data}
-			if e, err := logentry.DecodeEntry(c.LSN, c.Data); err != nil {
-				kc.Error = err.Error()
-			} else if kc.Entry, err = history.RecordOf(e); err != nil {
-				kc.Error = err.Error()
-			}
-			// A corrupted entry can hold bytes that are not UTF-8.
-			b, err := json.Marshal(kc, jsontext.AllowInvalidUTF8(true))
-			if err != nil {
-				return fmt.Errorf("encode the commit at LSN %d: %w", c.LSN, err)
-			}
-			if _, err := w.Write(append(b, '\n')); err != nil {
-				return err
-			}
+	return writeFile(filepath.Join(dir, fileCommits), func(w *bufio.Writer) error { return writeCommits(w, r.Commits) })
+}
+
+func writeConsumes(w io.Writer, consumes []history.ConsumeRecord) error {
+	for _, rc := range consumes {
+		b, err := json.Marshal(rc)
+		if err != nil {
+			return fmt.Errorf("encode record %d of the Consumers: %w", rc.Index, err)
 		}
-		return nil
-	})
+		if _, err := w.Write(append(b, '\n')); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeCommits(w io.Writer, commits []history.Commit) error {
+	for _, c := range commits {
+		kc := keptCommit{LSN: c.LSN, Data: c.Data}
+		if e, err := logentry.DecodeEntry(c.LSN, c.Data); err != nil {
+			kc.Error = err.Error()
+		} else if kc.Entry, err = history.RecordOf(e); err != nil {
+			kc.Error = err.Error()
+		}
+		// A corrupted entry can hold bytes that are not UTF-8.
+		b, err := json.Marshal(kc, jsontext.AllowInvalidUTF8(true))
+		if err != nil {
+			return fmt.Errorf("encode the commit at LSN %d: %w", c.LSN, err)
+		}
+		if _, err := w.Write(append(b, '\n')); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // writeFile writes the file at path with write.

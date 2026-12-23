@@ -13,6 +13,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -779,5 +780,228 @@ func TestAuditRoleNamesDirectLiveForCommitAndDropOutbox(t *testing.T) {
 		if !ok || len(roles) != 1 || roles[0] != "app_role" {
 			t.Fatalf("audit line %d role_names = %#v, want [\"app_role\"]", i, l["role_names"])
 		}
+	}
+}
+
+func TestStartRequiresPendingAudits(t *testing.T) {
+	f := newFenceTest(t)
+	_, err := Start(t.Context(), Config{
+		Storage:     f.l.storage,
+		Journal:     f.l.journal,
+		Adjudicator: f.l.adj,
+		Clock:       &fixedClock{now: t0},
+	})
+	if err == nil || !strings.Contains(err.Error(), "PendingAudits") {
+		t.Fatalf("Start with nil PendingAudits err = %v, want error naming PendingAudits", err)
+	}
+}
+
+func TestCommitCatalogUnknownAfterTermStopEmitsZeroAudits(t *testing.T) {
+	f := newFenceTest(t)
+	var auditBuf bytes.Buffer
+	f.l.logger = logging.New(&auditBuf, slog.LevelError)
+	ps, perr := syntax.Parse("CREATE ROLE r_lost_entry")
+	if perr != nil {
+		t.Fatal(perr.DBError())
+	}
+	entry, ok := buildAuditEntry(ps, tenant.Key{}, opt.None[dberr.Ident]())
+	if !ok {
+		t.Fatal("buildAuditEntry returned ok=false")
+	}
+	tx := begin(t, f.l)
+	if err := tx.Put([]byte("row-lost"), []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	// Wait(lsn) is already closed (simulating LSN reuse by a later term), while
+	// StopWaiting closes p.adj.Stopped() before commitCatalog handles Unknown.
+	applyCh := make(chan struct{})
+	close(applyCh)
+	f.l.storage = gatedWaitStorage{Storage: f.l.storage, ch: applyCh}
+	realAdj := f.l.adj.(*testAdjudicator)
+	send := func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+		realAdj.StopWaiting()
+		return commitrequest.Answer{
+			Kind:   commitrequest.Unknown,
+			LSN:    42,
+			Ticket: logentry.NewTicket(1, 42),
+			Err:    context.Canceled,
+		}, nil
+	}
+	ca := &commitAuth{
+		principal: internalcap.MintLoopbackCatalogTx().Principal(),
+		isCatalog: true,
+		audits:    []interactive.AuditEntry{entry},
+	}
+	_, _, err := f.l.commitCatalog(t.Context(), tx, send, commitrequest.DiskFullRejectClient, ca)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("commitCatalog err = %v, want context.Canceled", err)
+	}
+	if auditBuf.Len() != 0 {
+		t.Fatalf("commitCatalog falsely emitted audit after StopWaiting with closed Wait(lsn): %s", auditBuf.String())
+	}
+}
+
+func TestInteractiveUnfencedNonMatchingTokenPrecedence(t *testing.T) {
+	f := newFenceTest(t)
+	batch(t, f.l,
+		step("CREATE ROLE writer"),
+		step("GRANT ANY TENANT ON TENANT TYPE tk_string TO writer"),
+		step("GRANT FENCE ON TENANT TYPE tk_string TO writer"),
+		step("GRANT INSERT ON TABLE public.r TO writer"),
+		step("CREATE ROLE other"),
+		step("GRANT ANY TENANT ON TENANT TYPE tk_string TO other"),
+		step("CREATE TABLE public.other_tbl (tn tk_string, id INT64, PRIMARY KEY (tn, id)) TENANT KEY (tn)"),
+		step("GRANT INSERT ON TABLE public.other_tbl TO other"),
+	)
+	_, writerLP := mintNamedToken(t, f.l, "writer", "tok_writer_u", 95)
+	_, otherLP := mintNamedToken(t, f.l, "other", "tok_other_u", 96)
+	writerCap, err := auth.AuthorizeDataTx(writerLP, f.tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCap, err := auth.AuthorizeDataTx(otherLP, f.tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ta := testFenceToken(t, 11)
+	tb := testFenceToken(t, 12)
+
+	// Seed a key while fenced with ta, then UNFENCE so the tenant is unfenced
+	// while the recorded key remains fenced with ta (so !r.FencedBy(tb)).
+	k := &Idempotency{
+		Key:      "k-itx-unfenced-mismatch",
+		TTL:      time.Hour,
+		Hash:     [sha256.Size]byte{61},
+		Response: func() ([]byte, error) { return []byte("first"), nil },
+		Replay:   func([]byte) error { return nil },
+	}
+	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{
+		Tenant: f.tn,
+		Steps:  []Step{step("FENCE TENANT"), step("INSERT INTO r (k) VALUES (1)")},
+		Fence:  ta,
+		Key:    k,
+		Auth:   DataBatch(writerCap),
+	}); err != nil {
+		t.Fatalf("seed fenced key: %v", err)
+	}
+	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{
+		Tenant: f.tn,
+		Steps:  []Step{step("UNFENCE TENANT")},
+		Fence:  ta,
+		Auth:   DataBatch(writerCap),
+	}); err != nil {
+		t.Fatalf("unfence: %v", err)
+	}
+	mkKey := func() *InteractiveKey {
+		return &InteractiveKey{
+			Key:      "k-itx-unfenced-mismatch",
+			TTL:      time.Hour,
+			Hash:     [sha256.Size]byte{62},
+			Response: func() ([]byte, error) { return []byte("second"), nil },
+			Replay:   func([]byte, logentry.LSN) error { return nil },
+		}
+	}
+
+	// (a) Unauthorized Step 0 probe returns probe's PERMISSION_DENIED (NOT TENANT_FENCED).
+	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn, Fence: tb, Cap: otherCap, Key: mkKey()}, func(it *Interactive) (End, error) {
+		_, serr := it.Execute(step("DELETE FROM other_tbl WHERE id = 1"))
+		return Rollback, serr
+	})
+	wantReason(t, "unfenced non-matching token unauthorized step 0", err, reasons.PermissionDenied)
+	if !strings.Contains(err.Error(), "public.other_tbl") {
+		t.Fatalf("step 0 error = %q, want public.other_tbl", err.Error())
+	}
+
+	// (b) Unauthorized 0-step CommitTx returns PERMISSION_DENIED (NOT TENANT_FENCED).
+	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn, Fence: tb, Cap: otherCap, Key: mkKey()}, func(*Interactive) (End, error) {
+		return Commit, nil
+	})
+	wantReason(t, "unfenced non-matching token 0-step commit", err, reasons.PermissionDenied)
+
+	// (c) Dropped token with non-matching fence_token fails at BeginTx with UNAUTHENTICATED.
+	batch(t, f.l, step("DROP TOKEN tok_other_u"))
+	callbackRan := false
+	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn, Fence: tb, Cap: otherCap, Key: mkKey()}, func(*Interactive) (End, error) {
+		callbackRan = true
+		return Commit, nil
+	})
+	wantReason(t, "unfenced non-matching token dropped token", err, reasons.Unauthenticated)
+	if callbackRan {
+		t.Fatal("session callback ran for dropped token with non-matching fence_token")
+	}
+}
+
+func TestInteractiveZeroStepCommitAfterTakeoverPreservesRecord(t *testing.T) {
+	f := newFenceTest(t)
+	batch(t, f.l,
+		step("CREATE ROLE writer"),
+		step("GRANT ANY TENANT ON TENANT TYPE tk_string TO writer"),
+		step("GRANT FENCE ON TENANT TYPE tk_string TO writer"),
+		step("GRANT INSERT ON TABLE public.r TO writer"),
+	)
+	_, writerLP := mintNamedToken(t, f.l, "writer", "tok_writer_to", 97)
+	writerCap, err := auth.AuthorizeDataTx(writerLP, f.tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ta := testFenceToken(t, 21)
+	firstHash := [sha256.Size]byte{71}
+	secondHash := [sha256.Size]byte{72}
+	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{
+		Tenant: f.tn,
+		Steps:  []Step{step("FENCE TENANT"), step("INSERT INTO r (k) VALUES (1)")},
+		Fence:  ta,
+		Key: &Idempotency{
+			Key:      "k-itx-takeover-zero",
+			TTL:      time.Hour,
+			Hash:     firstHash,
+			Response: func() ([]byte, error) { return []byte("first"), nil },
+			Replay:   func([]byte) error { return nil },
+		},
+		Auth: DataBatch(writerCap),
+	}); err != nil {
+		t.Fatalf("seed fenced key: %v", err)
+	}
+
+	// Begin with empty fence token while tenant is fenced -> admitTakeOver.
+	// Another request unfences before the 0-step commit so checkFence passes.
+	err = f.l.Transaction(t.Context(), Begin{
+		Tenant: f.tn,
+		Fence:  fencetoken.Digest{},
+		Cap:    writerCap,
+		Key: &InteractiveKey{
+			Key:      "k-itx-takeover-zero",
+			TTL:      time.Hour,
+			Hash:     secondHash,
+			Response: func() ([]byte, error) { return []byte("SECOND"), nil },
+			Replay:   func([]byte, logentry.LSN) error { return nil },
+		},
+	}, func(*Interactive) (End, error) {
+		if _, _, uerr := f.l.ExecuteBatch(t.Context(), Batch{
+			Tenant: f.tn,
+			Steps:  []Step{step("UNFENCE TENANT")},
+			Fence:  ta,
+			Auth:   DataBatch(writerCap),
+		}); uerr != nil {
+			return Rollback, uerr
+		}
+		return Commit, nil
+	})
+	wantReason(t, "0-step commit after takeover", err, reasons.IdempotencyKeyReused)
+
+	rk, err := idempotency.RecordKey(f.tn, "k-itx-takeover-zero")
+	if err != nil {
+		t.Fatal(err)
+	}
+	val, found, err := lastStateOf(t, f.l).Get(rk)
+	if err != nil || !found {
+		t.Fatalf("record lookup = (found=%v, err=%v)", found, err)
+	}
+	rec, err := idempotency.DecodeRecord(val)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rec.Response) != "first" || rec.Hash != firstHash {
+		t.Fatalf("stored record overwritten: response=%q hash=%x, want %q / %x", rec.Response, rec.Hash, "first", firstHash)
 	}
 }

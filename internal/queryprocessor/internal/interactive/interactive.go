@@ -352,6 +352,11 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 	return it.commit(ctx)
 }
 
+// maxSessionAuthBytes bounds the in-memory size of deduplicated privilege keys
+// and buffered audit statements accumulated by one interactive session without
+// charging the documented read_record transaction limit.
+const maxSessionAuthBytes int64 = 16 << 20
+
 // Session holds one interactive transaction over one snapshot from begin until
 // end. Its methods are safe for concurrent use.
 type Session[S any] struct {
@@ -372,6 +377,7 @@ type Session[S any] struct {
 	privKeys     []string
 	nonLifecycle bool
 	audits       []AuditEntry
+	authBytes    int64
 }
 
 // CatalogVersion returns the catalog version of the snapshot of the session.
@@ -466,7 +472,7 @@ func (it *Session[S]) stepHooks(absStmtNum int) StepHooks {
 				if seen {
 					continue
 				}
-				if err := it.tx.Account().AddReadRecord(int64(len(ck))); err != nil {
+				if err := it.chargeAuthBytes(int64(len(ck))); err != nil {
 					return err
 				}
 				it.privKeys = slices.Insert(it.privKeys, idx, ck)
@@ -476,7 +482,7 @@ func (it *Session[S]) stepHooks(absStmtNum int) StepHooks {
 				it.nonLifecycle = true
 			}
 			if a, ok := audit.Get(); ok {
-				if err := it.tx.Account().AddReadRecord(int64(len(a.Statement.String()))); err != nil {
+				if err := it.chargeAuthBytes(int64(len(a.Statement.String()))); err != nil {
 					return err
 				}
 				it.audits = append(it.audits, a)
@@ -484,6 +490,14 @@ func (it *Session[S]) stepHooks(absStmtNum int) StepHooks {
 			return nil
 		},
 	}
+}
+
+func (it *Session[S]) chargeAuthBytes(delta int64) error {
+	if total := it.authBytes + delta; total > maxSessionAuthBytes {
+		return dberr.NewMsg(reasons.TxTooLarge, dberr.Sprintf("the authorization metadata of the transaction reaches %d bytes, over the internal limit of %d bytes", total, maxSessionAuthBytes))
+	}
+	it.authBytes += delta
+	return nil
 }
 
 func (it *Session[S]) admitStmt0Key() error {
@@ -510,6 +524,12 @@ func (it *Session[S]) commit(ctx context.Context) error {
 	if err := it.checkFence(); err != nil {
 		it.end(err)
 		return it.err
+	}
+	if _, takeOver := it.admission.(admitTakeOver); takeOver {
+		if err := it.recordedAfterTakeOver(); err != nil {
+			it.end(err)
+			return it.err
+		}
 	}
 	if it.deps.VerifyCommitAuth == nil {
 		it.end(dberr.Internal(errors.New("interactive VerifyCommitAuth callback is missing")))
@@ -847,21 +867,27 @@ func (it *Session[S]) recordFencedBy(s *snapshots.Handle, token fencetoken.Diges
 	if err != nil {
 		return nil, err
 	}
-	if !r.Valid(it.deps.Clock.LeaderTime()) || !r.FencedBy(token) {
+	if !r.Valid(it.deps.Clock.LeaderTime()) {
 		return admitTakeOver{}, nil
 	}
 	out, err := it.peekReplay(r, dc)
 	if err != nil {
 		return nil, err
 	}
+	matched := r.FencedBy(token)
 	type res struct {
 		state admissionState
 		err   error
 	}
 	got := MatchReplayAuth(out, ReplayAuthCases[res]{
-		Allowed: func() res { return res{state: admitOwn{}} },
-		Unauth:  func(aerr error) res { return res{err: aerr} },
-		Denied:  func(derr error) res { return res{state: admitDenied{err: derr}} },
+		Allowed: func() res {
+			if matched {
+				return res{state: admitOwn{}}
+			}
+			return res{state: admitTakeOver{}}
+		},
+		Unauth: func(aerr error) res { return res{err: aerr} },
+		Denied: func(derr error) res { return res{state: admitDenied{err: derr}} },
 	})
 	return got.state, got.err
 }

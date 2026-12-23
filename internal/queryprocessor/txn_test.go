@@ -209,7 +209,7 @@ func startOn(ctx context.Context, log journal.Log, views *statemachine.Views, c 
 		ShardID:       "shard_1",
 		ShardMapEpoch: func() ids.ShardMapEpoch { return 1 },
 	})
-	return Start(ctx, Config{Storage: state, Journal: log, Adjudicator: &testAdjudicator{Adjudicator: adj}, Clock: c, Metrics: metrics})
+	return Start(ctx, Config{Storage: state, Journal: log, Adjudicator: &testAdjudicator{Adjudicator: adj}, Clock: c, Metrics: metrics, PendingAudits: NewPendingAudits()})
 }
 
 // stateViews is the State Machine as the Query Processor asks it for

@@ -309,8 +309,8 @@ type Config struct {
 	// configured. Start does not read this field.
 	Logger *logging.Logger
 	// PendingAudits receives audit lines for commits whose caller received
-	// Unknown before the State Machine applied the entry. When nil, Start
-	// allocates one local to the Processor.
+	// Unknown before the State Machine applied the entry. Required; Start
+	// returns an error when nil.
 	PendingAudits *PendingAudits
 	// DiskFull reports whether free disk space is currently below
 	// disk_write_stop_bytes. Start normalizes nil to a predicate returning
@@ -391,9 +391,8 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 	if err != nil {
 		return nil, fmt.Errorf("start the leader: %w", err)
 	}
-	pending := c.PendingAudits
-	if pending == nil {
-		pending = NewPendingAudits()
+	if c.PendingAudits == nil {
+		return nil, errors.New("start the leader: PendingAudits is required")
 	}
 	baseDiskFull := diskfull.Normalize(c.DiskFull)
 	p := &Processor{
@@ -405,7 +404,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		records:       idempotency.NewCounter(metrics.IdempotencyRecords),
 		slots:         slotgate.New(func(k slotgate.Kind, n int) { metrics.InProgress(k.String(), n) }),
 		logger:        c.Logger,
-		pendingAudits: pending,
+		pendingAudits: c.PendingAudits,
 		diskFull: func() bool {
 			if defectOn(defectDiskFullAllowsWrites) {
 				return false

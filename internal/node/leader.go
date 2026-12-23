@@ -244,9 +244,7 @@ func (n *Node) endTerm(sh *shardUnit) {
 		sh.proc.EndInProgress(err)
 	}
 	adj.StopWaiting()
-	if sh.pendingAudits != nil {
-		sh.pendingAudits.Discard()
-	}
+	sh.pendingAudits.Discard()
 	n.outbox.Reset(sh.id)
 	if derr := n.consumers.DetachShard(sh.id, err); derr != nil {
 		n.stopOnFailure(derr)

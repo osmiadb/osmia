@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
@@ -184,6 +185,26 @@ func TestCloseTimeWaitsForInFlightDecideAndWALCommit(t *testing.T) {
 		if !e2.LeaderTime.After(closed) {
 			t.Fatalf("subsequent entry time %v <= closed %v", e2.LeaderTime, closed)
 		}
+	})
+}
+
+func TestCloseTimeOnEndedTermReturnsLeaderUnavailable(t *testing.T) {
+	t.Run("zero_appends", func(t *testing.T) {
+		j := newCloseTimeJournal()
+		a := Start(Config{Journal: j, Clock: &adjustableClock{now: t0}})
+		a.StopWaiting()
+		_, err := a.CloseTime(t.Context())
+		wantReason(t, "CloseTime after StopWaiting with zero appends", err, reasons.LeaderUnavailable)
+	})
+
+	t.Run("one_append", func(t *testing.T) {
+		j := newCloseTimeJournal()
+		a := Start(Config{Journal: j, Clock: &adjustableClock{now: t0}})
+		ans := commit(t, a, write(0, "a"))
+		a.Release(ans.Ticket)
+		a.StopWaiting()
+		_, err := a.CloseTime(t.Context())
+		wantReason(t, "CloseTime after StopWaiting with one append", err, reasons.LeaderUnavailable)
 	})
 }
 

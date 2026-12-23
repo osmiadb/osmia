@@ -1,7 +1,6 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -17,46 +16,11 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/node/internal/termclock"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
-
-func FuzzDecodeWatermarkFloor(f *testing.F) {
-	valid, err := EncodeWatermarkFloor(time.Date(2026, 12, 23, 12, 0, 0, 123, time.UTC))
-	if err != nil {
-		f.Fatal(err)
-	}
-	f.Add(valid)
-	f.Add([]byte(nil))
-	f.Add([]byte("OSMW"))
-	badMagic := bytes.Clone(valid)
-	badMagic[0] = 'X'
-	f.Add(badMagic)
-	badCRC := bytes.Clone(valid)
-	badCRC[15] ^= 0xff
-	f.Add(badCRC)
-	f.Add(make([]byte, watermarkFloorBytes))
-
-	f.Fuzz(func(t *testing.T, data []byte) {
-		var got time.Time
-		var err error
-		fuzzcheck.AllocPerByte(t, len(data), 16, func() {
-			got, err = DecodeWatermarkFloor(data)
-		})
-		if err != nil {
-			return
-		}
-		reencoded, err := EncodeWatermarkFloor(got)
-		if err != nil {
-			t.Fatalf("EncodeWatermarkFloor(%v) failed after valid decode: %v", got, err)
-		}
-		if !bytes.Equal(reencoded, data) {
-			t.Fatalf("round-trip mismatch: got %x, want %x", reencoded, data)
-		}
-	})
-}
 
 type fixedNodeClock struct{ now time.Time }
 
@@ -65,8 +29,11 @@ func (c fixedNodeClock) Now() time.Time { return c.now }
 func TestWatermarkFloorSurvivesBackwardClockAcrossRestart(t *testing.T) {
 	h, _, codes := testHalter()
 	dir := filepath.Join(t.TempDir(), "data")
-	tHi := time.Date(2026, 12, 23, 18, 0, 0, 500, time.UTC)
-	vclock := fixedNodeClock{now: tHi}
+	tBase := time.Date(2026, 12, 23, 18, 0, 0, 500, time.UTC)
+	// Set the persisted watermark floor strictly 1 hour past every applied
+	// entry timestamp on n1 so applied entries alone cannot keep the clock high.
+	tHi := tBase.Add(time.Hour)
+	vclock := fixedNodeClock{now: tBase}
 
 	n1, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: vclock, Stop: h.Stop}))
 	if err != nil {
@@ -82,7 +49,7 @@ func TestWatermarkFloorSurvivesBackwardClockAcrossRestart(t *testing.T) {
 	if err := n1.AdvanceWatermarkFloor(tHi.Add(-time.Minute)); err != nil {
 		t.Fatalf("AdvanceWatermarkFloor backward: %v", err)
 	}
-	if got := watermarkFloorOf(n1); !got.Equal(tHi) {
+	if got := n1.termClock.Floor(); !got.Equal(tHi) {
 		t.Fatalf("WatermarkFloor = %v, want %v", got, tHi)
 	}
 	if got := n1.byID[shardmap.MetaID].currentAdj().LeaderTime(); !got.After(tHi) {
@@ -93,7 +60,7 @@ func TestWatermarkFloorSurvivesBackwardClockAcrossRestart(t *testing.T) {
 	}
 
 	// Step the OS clock backward by an hour before restart.
-	vclockBack := fixedNodeClock{now: tHi.Add(-time.Hour)}
+	vclockBack := fixedNodeClock{now: tBase.Add(-time.Hour)}
 	n2, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: vclockBack, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("open node 2: %v", err)
@@ -121,7 +88,7 @@ func TestWatermarkFloorSurvivesBackwardClockAcrossRestart(t *testing.T) {
 	}
 
 	// Corrupt watermark-floor file fails Open with ErrDataCorrupted.
-	wfPath := filepath.Join(dir, WatermarkFloorFile)
+	wfPath := filepath.Join(dir, termclock.FileName)
 	corrupt, err := os.ReadFile(wfPath)
 	if err != nil {
 		t.Fatalf("read watermark-floor: %v", err)

@@ -77,8 +77,7 @@ func (l *LeaderClock) NowAtLeast(floor time.Time) time.Time {
 
 // ReserveClosedTime closes all timestamps at or before the returned time.
 // Under mu, it reads closed from now and sets last to closed + 1ns so every
-// subsequent call to Now, NowAtLeast, or NewV7 returns a time strictly after
-// closed.
+// subsequent call to Now or NowAtLeast returns a time strictly after closed.
 func (l *LeaderClock) ReserveClosedTime() time.Time {
 	l.mu.Lock()
 	defer l.mu.Unlock()

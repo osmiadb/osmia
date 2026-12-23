@@ -175,6 +175,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -195,11 +196,14 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/checkpointer"
 	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/dbid"
 	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
 	"github.com/osmiadb/osmia/internal/node/internal/jwks"
 	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
+	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/termclock"
 	"github.com/osmiadb/osmia/internal/node/internal/tokenuse"
 	"github.com/osmiadb/osmia/internal/node/internal/uptime"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -374,12 +378,8 @@ type Node struct {
 	checkpointer   *checkpointer.Checkpointer
 	streamUpkeep   *streamupkeep.Runner
 	consumerUpkeep *consumerupkeep.Runner
-	// clock is the LeaderClock of the terms of the shards, as termClock
-	// gives it. clockMu also guards watermarkFloor and dbID.
-	clockMu        sync.Mutex
-	clock          *adjudicator.LeaderClock
-	watermarkFloor time.Time
-	dbID           opt.Val[ids.DatabaseID]
+	termClock      *termclock.Clock
+	dbID           *dbid.Store
 	// initialWALShards holds the shard IDs recovered from the CommitLog before
 	// Open registered any shard handles.
 	initialWALShards []ids.ShardID
@@ -456,30 +456,20 @@ func open(o Options) (*Node, error) {
 	if err != nil {
 		return nil, errors.Join(err, pool.Close())
 	}
-	shardIDs, err := discoverShardIDs(o.FS, o.Dir, o.InMemory, initMap)
+	var diskIDs []ids.ShardID
+	var hasMeta, hasGlobal bool
+	if !o.InMemory {
+		diskIDs, hasMeta, hasGlobal, err = scanShardDirs(o.FS, o.Dir)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
+		}
+	}
+	termClk, err := termclock.Open(o.FS, o.Dir, o.Clock, o.InMemory)
 	if err != nil {
 		if !o.InMemory {
 			err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
 		}
 		return nil, errors.Join(err, pool.Close())
-	}
-	for _, id := range shardIDs {
-		if o.Journals != nil && o.Journals[id] == nil {
-			return nil, errors.Join(fmt.Errorf("open the node: the options give no journal of shard %q", id), pool.Close())
-		}
-	}
-	var cl clusterLog
-	var initialWALShards []ids.ShardID
-	var shardLog func(id ids.ShardID) (journal.Log, error)
-	var wmFloor time.Time
-	if !o.InMemory {
-		if err := makeShardDirs(o.FS, o.Dir, shardIDs); err != nil {
-			return nil, errors.Join(err, pool.Close())
-		}
-		wmFloor, err = loadWatermarkFloor(o.FS, o.Dir)
-		if err != nil {
-			return nil, errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), pool.Close())
-		}
 	}
 	up, err := uptime.Open(o.FS, o.Dir, o.Clock, o.InMemory)
 	if err != nil {
@@ -500,6 +490,9 @@ func open(o Options) (*Node, error) {
 		}
 		return nil, errors.Join(err, pool.Close())
 	}
+	var cl clusterLog
+	var initialWALShards []ids.ShardID
+	var shardLog func(id ids.ShardID) (journal.Log, error)
 	switch {
 	case o.Journals != nil:
 	case o.InMemory:
@@ -517,6 +510,32 @@ func open(o Options) (*Node, error) {
 		}
 		initialWALShards = c.ShardIDs()
 		cl, shardLog = c, func(id ids.ShardID) (journal.Log, error) { return c.Shard(id) }
+	}
+	closePreShard := func(cause error) error {
+		if cl != nil {
+			cause = errors.Join(cause, cl.Close())
+		}
+		return errors.Join(cause, tu.Close(), pool.Close())
+	}
+	var shardIDs []ids.ShardID
+	var incompleteBootstrap bool
+	if o.InMemory {
+		shardIDs = defaultShardIDs(initMap)
+	} else {
+		shardIDs, incompleteBootstrap, err = resolveShardIDs(diskIDs, hasMeta, hasGlobal, initialWALShards, initMap, filepath.Join(o.Dir, ShardsDir))
+		if err != nil {
+			return nil, closePreShard(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err))
+		}
+	}
+	for _, id := range shardIDs {
+		if o.Journals != nil && o.Journals[id] == nil {
+			return nil, closePreShard(fmt.Errorf("open the node: the options give no journal of shard %q", id))
+		}
+	}
+	if !o.InMemory && !incompleteBootstrap {
+		if err := makeShardDirs(o.FS, o.Dir, shardIDs); err != nil {
+			return nil, closePreShard(err)
+		}
 	}
 
 	shards := make([]*shardUnit, 0, len(shardIDs))
@@ -549,6 +568,68 @@ func open(o Options) (*Node, error) {
 		return cause
 	}
 
+	rewriteGate := stream.NewRewriteGate()
+	var onEraseStamp streamupkeep.EraseNotifier
+	var onReclaim streamupkeep.EraseNotifier
+	machines := make([]*statemachine.Machine, len(shardIDs))
+	openErrs := make([]error, len(shardIDs))
+	openMachine := func(i int) {
+		so := opts
+		so.CatalogOnly = shardIDs[i] == shardmap.MetaID
+		if !so.CatalogOnly {
+			so.Streams.Timeline = streamTimelineFor(o, up, rewriteGate, shardIDs[i], &onEraseStamp, &onReclaim)
+		}
+		if o.InMemory {
+			machines[i], openErrs[i] = statemachine.Open(vfs.NewMem(), string(shardIDs[i]), so)
+		} else {
+			machines[i], openErrs[i] = statemachine.Open(o.FS, ShardDir(o.Dir, shardIDs[i]), so)
+		}
+	}
+	if incompleteBootstrap {
+		diskSet := make(map[ids.ShardID]struct{}, len(diskIDs))
+		for _, id := range diskIDs {
+			diskSet[id] = struct{}{}
+		}
+		var existingIdx, missingIdx []int
+		for i, id := range shardIDs {
+			if _, ok := diskSet[id]; ok {
+				existingIdx = append(existingIdx, i)
+			} else {
+				missingIdx = append(missingIdx, i)
+			}
+		}
+		background.ForkJoin(len(existingIdx), func(j int) { openMachine(existingIdx[j]) })
+		var bootErr error
+		for _, i := range existingIdx {
+			if openErrs[i] != nil && bootErr == nil {
+				bootErr = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), openErrs[i])
+			}
+		}
+		if bootErr == nil {
+			if err := checkUnbootstrappedMachines(shardIDs, machines, hasMeta, hasGlobal, filepath.Join(o.Dir, ShardsDir)); err != nil {
+				bootErr = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
+			}
+		}
+		if bootErr == nil {
+			if err := makeShardDirs(o.FS, o.Dir, shardIDs); err != nil {
+				bootErr = err
+			}
+		}
+		if bootErr != nil {
+			for i, m := range machines {
+				if m != nil {
+					if cerr := m.Close(); cerr != nil {
+						bootErr = errors.Join(bootErr, fmt.Errorf("close shard %q state machine: %w", shardIDs[i], cerr))
+					}
+				}
+			}
+			return nil, closePreShard(bootErr)
+		}
+		background.ForkJoin(len(missingIdx), func(j int) { openMachine(missingIdx[j]) })
+	} else {
+		background.ForkJoin(len(shardIDs), openMachine)
+	}
+
 	logs := make([]journal.Log, 0, len(shardIDs))
 	for _, id := range shardIDs {
 		if cl == nil {
@@ -560,32 +641,18 @@ func open(o Options) (*Node, error) {
 			for _, opened := range logs {
 				err = errors.Join(err, opened.Close())
 			}
-			err = errors.Join(err, cl.Close(), tu.Close(), pool.Close())
+			for i, m := range machines {
+				if m != nil {
+					err = errors.Join(err, fmt.Errorf("close shard %q state machine: %w", shardIDs[i], m.Close()))
+				}
+			}
 			if !o.InMemory {
 				err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
 			}
-			return nil, err
+			return nil, closePreShard(err)
 		}
 		logs = append(logs, sl)
 	}
-
-	rewriteGate := stream.NewRewriteGate()
-	var onEraseStamp streamupkeep.EraseNotifier
-	var onReclaim streamupkeep.EraseNotifier
-	machines := make([]*statemachine.Machine, len(shardIDs))
-	openErrs := make([]error, len(shardIDs))
-	background.ForkJoin(len(shardIDs), func(i int) {
-		so := opts
-		so.CatalogOnly = shardIDs[i] == shardmap.MetaID
-		if !so.CatalogOnly {
-			so.Streams.Timeline = streamTimelineFor(o, up, rewriteGate, shardIDs[i], &onEraseStamp, &onReclaim)
-		}
-		if o.InMemory {
-			machines[i], openErrs[i] = statemachine.Open(vfs.NewMem(), string(shardIDs[i]), so)
-		} else {
-			machines[i], openErrs[i] = statemachine.Open(o.FS, ShardDir(o.Dir, shardIDs[i]), so)
-		}
-	})
 
 	var firstErr error
 	for i, id := range shardIDs {
@@ -645,11 +712,11 @@ func open(o Options) (*Node, error) {
 	if err := up.Save(); err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
-	n, err := startNode(cl, pool, memory, colCache, shards, ref, up, tu, &onEraseStamp, &onReclaim, !o.InMemory, initialWALShards, wmFloor, initMap, o)
+	n, err := startNode(cl, pool, memory, colCache, shards, ref, up, tu, &onEraseStamp, &onReclaim, !o.InMemory, initialWALShards, termClk, initMap, o)
 	if err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
-	if err := initDiskMonitor(n); err != nil {
+	if err := n.initDiskMonitor(); err != nil {
 		return nil, errors.Join(err, n.Close(context.Background(), false))
 	}
 	return n, nil
@@ -660,7 +727,7 @@ func (n *Node) RefreshDiskSpace() error {
 	return n.diskMon.Refresh()
 }
 
-func initDiskMonitor(n *Node) error {
+func (n *Node) initDiskMonitor() error {
 	if err := n.diskMon.Refresh(); err != nil {
 		if !n.o.InMemory {
 			err = fmt.Errorf("open the data directory %s (%s): %w", n.o.Dir, serverflags.DataDir.Name(), err)
@@ -790,14 +857,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			maxLeaderTime = lt
 		}
 	}
-	floor := maxLeaderTime
-	if n.watermarkFloor.After(floor) {
-		floor = n.watermarkFloor
-	}
-	if !floor.IsZero() {
-		floor = floor.Add(time.Nanosecond)
-	}
-	n.termClock(floor)
+	n.termClock.RaiseToFloor(maxLeaderTime)
 
 	// Start the Data Shard Adjudicators first so CatalogSyncer can replicate
 	// Meta's catalog (including initial bootstrap) to Data Shards.
@@ -845,13 +905,18 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	}
 	n.router.setMap(sm)
 
-	dbID, err := initOrLoadDatabaseID(ctx, n)
+	metaView, err := n.meta.machine.Views().View()
 	if err != nil {
 		return nil, err
 	}
-	n.clockMu.Lock()
-	n.dbID = opt.Some(dbID)
-	n.clockMu.Unlock()
+	if _, err := n.dbID.LoadOrInit(ctx, metaView, dbid.Committer{
+		Leading: func() (shardcommit.Leader, error) { return n.meta.leading() },
+		Committed: func(ctx context.Context, ans commitrequest.Answer) error {
+			return n.waitShardAppliedLSN(ctx, n.meta, ans.LSN)
+		},
+	}); err != nil {
+		return nil, err
+	}
 
 	metaVer, err := n.router.MetaCatalogVersion(ctx)
 	if err != nil {

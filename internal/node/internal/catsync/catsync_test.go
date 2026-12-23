@@ -720,3 +720,103 @@ func TestApplyDiffRefreshPreservesDiffPendingAndPropagatesCloseErr(t *testing.T)
 		})
 	})
 }
+
+func TestSyncPropagatesMetaLeaderTimeInMinCommitTime(t *testing.T) {
+	metaTime := time.Date(2026, 12, 23, 22, 0, 0, 123, time.UTC)
+
+	t.Run("delta_sync", func(t *testing.T) {
+		var catVer atomic.Uint64
+		fl := &fakeLeader{answers: []commitrequest.Answer{
+			{Kind: commitrequest.Committed, LSN: 1},
+		}}
+		s := New(Config{
+			BaseVersion: 0,
+			Meta: MetaShard{
+				View:               nil,
+				WaitApplied:        nil,
+				WaitCatalogApplied: nil,
+				CatalogVersion:     nil,
+			},
+			DataShards: []Shard{{
+				ID:                 "shard_1",
+				IsGlobal:           false,
+				CatalogVersion:     func() logentry.LSN { return logentry.LSN(catVer.Load()) },
+				CommittedLSN:       func() logentry.LSN { return 0 },
+				Leading:            func() (shardcommit.Leader, error) { return fl, nil },
+				View:               nil,
+				WaitCatalogApplied: func(context.Context) error { return nil },
+				WaitAppliedLSN: func(context.Context, logentry.LSN) error {
+					catVer.Store(5)
+					return nil
+				},
+			}},
+			WakeTransitions: func() {},
+			WakeRetirement:  func() {},
+			WakeOutboxRetry: func() {},
+			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+		})
+		if _, err := s.RecordDelta(5, metaTime, []logentry.Mutation{
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: []byte{1}},
+		}); err != nil {
+			t.Fatalf("RecordDelta: %v", err)
+		}
+		if err := s.SyncShardsTo(t.Context(), 5, "shard_1"); err != nil {
+			t.Fatalf("SyncShardsTo: %v", err)
+		}
+		if len(fl.reqs) != 1 || !fl.reqs[0].MinCommitTime.Equal(metaTime) {
+			t.Fatalf("delta commit requests = %+v, want single request with MinCommitTime %v", fl.reqs, metaTime)
+		}
+	})
+
+	t.Run("sync_from_diff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			meta := openCatsyncMachine(t, vfs.NewMem(), "meta")
+			sh := openCatsyncMachine(t, vfs.NewMem(), "shard_1")
+			raw, err := logentry.EncodeEntry(logentry.Entry{
+				LSN:        1,
+				LeaderTime: metaTime,
+				Mutations: []logentry.Mutation{
+					logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: []byte{1}},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := meta.Apply(1, raw); err != nil {
+				t.Fatal(err)
+			}
+			fl := &fakeLeader{answers: []commitrequest.Answer{
+				{Kind: commitrequest.Committed, LSN: 1},
+			}}
+			s := New(Config{
+				BaseVersion: 0,
+				Meta: MetaShard{
+					View:               meta.Views().View,
+					WaitApplied:        func(context.Context) error { return nil },
+					WaitCatalogApplied: nil,
+					CatalogVersion:     meta.CatalogVersion,
+				},
+				DataShards: []Shard{{
+					ID:                 "shard_1",
+					IsGlobal:           false,
+					CatalogVersion:     sh.CatalogVersion,
+					CommittedLSN:       func() logentry.LSN { return 0 },
+					Leading:            func() (shardcommit.Leader, error) { return fl, nil },
+					View:               sh.Views().View,
+					WaitCatalogApplied: func(context.Context) error { return nil },
+					WaitAppliedLSN:     func(context.Context, logentry.LSN) error { return nil },
+				}},
+				WakeTransitions: func() {},
+				WakeRetirement:  func() {},
+				WakeOutboxRetry: func() {},
+				ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			})
+			if err := s.SyncFromDiff(t.Context(), "shard_1"); err != nil {
+				t.Fatalf("SyncFromDiff: %v", err)
+			}
+			if len(fl.reqs) != 1 || !fl.reqs[0].MinCommitTime.Equal(metaTime) {
+				t.Fatalf("syncFromDiff commit requests = %+v, want single request with MinCommitTime %v", fl.reqs, metaTime)
+			}
+		})
+	})
+}

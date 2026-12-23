@@ -37,11 +37,11 @@ func (a *Adjudicator) WaitClosed(ctx context.Context) error {
 	}
 	ticket := a.lastTicket
 	a.unlock()
-	if ticket.IsZero() {
-		return nil
-	}
 	if a.waits.passed() {
 		return dberr.New(reasons.LeaderUnavailable, "the term of the leader ended while waiting for the closed timestamp to commit")
+	}
+	if ticket.IsZero() {
+		return nil
 	}
 	wctx, stop := a.waits.until(ctx)
 	defer stop()

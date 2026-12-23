@@ -145,10 +145,10 @@ func TestATermThatEndsBeforeItsApplyDoesNotStart(t *testing.T) {
 // time and UUIDs that do not go back across the shards.
 func TestATermRaisesTheSharedLeaderClock(t *testing.T) {
 	n, _ := openLead(t)
-	shared := n.termClock(time.Time{})
+	shared := n.termClock.Raise(time.Time{})
 	floor := n.o.Clock.Now().Add(time.Hour)
 	before := shared.NewV7()
-	if got := n.termClock(floor); got != shared {
+	if got := n.termClock.Raise(floor); got != shared {
 		t.Fatal("a term with a later floor replaced the LeaderClock of the node")
 	}
 	if got := shared.Now(); got.Before(floor) {

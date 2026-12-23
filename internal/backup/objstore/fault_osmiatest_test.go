@@ -256,4 +256,96 @@ func TestFileStoreDurabilityAcrossLoseUnsynced(t *testing.T) {
 			t.Fatalf("ListIncomplete after CompleteMultipart crash = %+v, %v; want empty", incAfter, err)
 		}
 	})
+
+	t.Run("retry_after_shards_syncdir_eio", func(t *testing.T) {
+		base := vfs.NewMem()
+		if err := vfs.MkdirAll(base, "/backup"); err != nil {
+			t.Fatal(err)
+		}
+		rec := vfs.NewRecording(base)
+		failedOnce := false
+		fault := vfs.NewFault(rec, func(class vfs.Class, p string) error {
+			if !failedOnce && class == vfs.ClassSync && p == "/backup/shards" {
+				failedOnce = true
+				return syscall.EIO
+			}
+			return nil
+		})
+		st, err := objstore.Open(t.Context(), "file:///backup", objstore.Options{FS: fault})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		key := testBlobKey(t, "meta", "eio-shards-retry")
+		if err := st.Put(t.Context(), key, []byte("after-eio")); err == nil {
+			t.Fatal("first Put succeeded despite EIO on SyncDir(/backup/shards)")
+		}
+		if !failedOnce {
+			t.Fatal("expected EIO injection on SyncDir(/backup/shards) to fire")
+		}
+		if err := st.Put(t.Context(), key, []byte("after-eio")); err != nil {
+			t.Fatalf("retry Put failed: %v", err)
+		}
+		after := crashOpen(t, rec)
+		got, err := after.Get(t.Context(), key)
+		if err != nil || string(got) != "after-eio" {
+			t.Fatalf("Get after LoseUnsynced = %q, %v; want after-eio", got, err)
+		}
+	})
+
+	t.Run("reopen_with_unsynced_shards", func(t *testing.T) {
+		base := vfs.NewMem()
+		if err := vfs.MkdirAll(base, "/backup"); err != nil {
+			t.Fatal(err)
+		}
+		rec := vfs.NewRecording(base)
+		// Create "shards" without syncing "/backup" before opening the store.
+		if err := rec.Mkdir("/backup/shards"); err != nil {
+			t.Fatal(err)
+		}
+		st, err := objstore.Open(t.Context(), "file:///backup", objstore.Options{FS: rec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		key := testBlobKey(t, "meta", "unsynced-shards-reopen")
+		if err := st.Put(t.Context(), key, []byte("unsynced-ok")); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		after := crashOpen(t, rec)
+		got, err := after.Get(t.Context(), key)
+		if err != nil || string(got) != "unsynced-ok" {
+			t.Fatalf("Get after LoseUnsynced = %q, %v; want unsynced-ok", got, err)
+		}
+	})
+
+	t.Run("reopen_with_unsynced_tmp", func(t *testing.T) {
+		base := vfs.NewMem()
+		if err := vfs.MkdirAll(base, "/backup"); err != nil {
+			t.Fatal(err)
+		}
+		rec := vfs.NewRecording(base)
+		// Create ".tmp" without syncing "/backup" before opening the store.
+		if err := rec.Mkdir("/backup/.tmp"); err != nil {
+			t.Fatal(err)
+		}
+		st, err := objstore.Open(t.Context(), "file:///backup", objstore.Options{FS: rec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		key := testBlobKey(t, "meta", "unsynced-tmp-reopen")
+		up, err := st.StartMultipart(t.Context(), key, 10<<20)
+		if err != nil {
+			t.Fatalf("StartMultipart: %v", err)
+		}
+		after := crashOpen(t, rec)
+		inc, err := after.ListIncomplete(t.Context(), "")
+		if err != nil || len(inc) != 1 || inc[0].UploadID != up.UploadID {
+			t.Fatalf("ListIncomplete after LoseUnsynced = %+v, %v; want [%v]", inc, err, up.UploadID)
+		}
+	})
 }

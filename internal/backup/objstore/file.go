@@ -37,8 +37,10 @@ type fileStore struct {
 
 	// dirMu serializes top-down directory creation and parent SyncDir calls so
 	// concurrent writers never observe a newly created ancestor before its
-	// parent directory entry is durable.
-	dirMu sync.Mutex
+	// parent directory entry is durable. syncedDirs records a directory path
+	// only after its parent directory SyncDir succeeds.
+	dirMu      sync.Mutex
+	syncedDirs map[string]struct{}
 
 	mu     sync.Mutex
 	closed bool
@@ -49,7 +51,7 @@ func openFile(fsys vfs.FS, dir string) (*fileStore, error) {
 	if err != nil {
 		return nil, storeErr(OpOpen, opt.None[backupfmt.ObjectKey](), opt.None[int](), mapFileErr(err))
 	}
-	return &fileStore{root: root}, nil
+	return &fileStore{root: root, syncedDirs: make(map[string]struct{})}, nil
 }
 
 func (f *fileStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) (err error) {
@@ -665,7 +667,9 @@ func (f *fileStore) ensureParent(op Op, key backupfmt.ObjectKey) error {
 }
 
 // ensureDir creates each missing directory segment in dirRel one level at a
-// time and syncs its parent directory before descending.
+// time and syncs its parent directory before descending. It never infers
+// parent-entry durability from Stat; a segment is recorded in syncedDirs only
+// after SyncDir of its parent succeeds.
 func (f *fileStore) ensureDir(op Op, key opt.Val[backupfmt.ObjectKey], dirRel string) error {
 	cleaned := path.Clean(dirRel)
 	if cleaned == "." || cleaned == "" {
@@ -679,26 +683,34 @@ func (f *fileStore) ensureDir(op Op, key opt.Val[backupfmt.ObjectKey], dirRel st
 		if cur != "." {
 			next = cur + "/" + seg
 		}
-		info, err := f.root.Stat(next)
-		if err == nil {
-			if !info.IsDir() {
-				return storeErr(op, key, opt.None[int](), errIOFailure)
-			}
+		if _, ok := f.syncedDirs[next]; ok {
 			cur = next
 			continue
 		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			return storeErr(op, key, opt.None[int](), mapFileErr(err))
-		}
-		if merr := f.root.MkdirAll(next); merr != nil {
-			return storeErr(op, key, opt.None[int](), mapFileErr(merr))
+		info, err := f.root.Stat(next)
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				return storeErr(op, key, opt.None[int](), mapFileErr(err))
+			}
+			if merr := f.root.MkdirAll(next); merr != nil {
+				return storeErr(op, key, opt.None[int](), mapFileErr(merr))
+			}
+		} else if !info.IsDir() {
+			return storeErr(op, key, opt.None[int](), errIOFailure)
 		}
 		if serr := f.root.SyncDir(cur); serr != nil {
 			return storeErr(op, key, opt.None[int](), mapFileErr(serr))
 		}
+		f.syncedDirs[next] = struct{}{}
 		cur = next
 	}
 	return nil
+}
+
+func (f *fileStore) forgetSyncedDir(dirRel string) {
+	f.dirMu.Lock()
+	delete(f.syncedDirs, path.Clean(dirRel))
+	f.dirMu.Unlock()
 }
 
 func (f *fileStore) syncParent(rel string) error {
@@ -722,7 +734,11 @@ func (f *fileStore) removeUploadDir(dirRel string) error {
 			return rerr
 		}
 	}
-	return f.root.Remove(dirRel)
+	if err := f.root.Remove(dirRel); err != nil {
+		return err
+	}
+	f.forgetSyncedDir(dirRel)
+	return nil
 }
 
 func mapFileErr(err error) error {

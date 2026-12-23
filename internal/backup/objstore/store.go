@@ -192,7 +192,8 @@ type Store interface {
 
 // Options configures Open.
 type Options struct {
-	// FS backs file:// destinations. When nil, vfs.OS{} is used.
+	// FS backs file:// destinations and reads credential token files referenced
+	// by s3:// environment variables. When nil, vfs.OS{} is used.
 	FS vfs.FS
 	// LookupEnv resolves S3 configuration environment variables. When nil, no
 	// environment variables are read.
@@ -200,8 +201,9 @@ type Options struct {
 	// Transport overrides the HTTP round tripper for s3:// destinations.
 	Transport http.RoundTripper
 	// IsolateEnv builds S3 configuration solely from LookupEnv, disabling
-	// shared config files and IMDS. Ambient process environment variables are
-	// never read regardless of IsolateEnv.
+	// shared config files, proxies, container and web-identity providers, and
+	// IMDS. Ambient process environment variables and $HOME/.aws are never read
+	// regardless of IsolateEnv.
 	IsolateEnv bool
 }
 

@@ -14,30 +14,31 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/credentials/ec2rolecreds"
-	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
 type s3Store struct {
-	client     *s3.Client
-	httpClient *http.Client
-	bucket     string
-	prefix     string
+	client          *s3.Client
+	ownedTransports []*http.Transport
+	bucket          string
+	prefix          string
 }
 
 func openS3(ctx context.Context, dest s3Dest, opts Options) (*s3Store, error) {
 	lookup := opts.LookupEnv
 	if lookup == nil {
 		lookup = func(string) (string, bool) { return "", false }
+	}
+	fsys := opts.FS
+	if fsys == nil {
+		fsys = vfs.OS{}
 	}
 	endpoint, err := resolveS3Endpoint(lookup)
 	if err != nil {
@@ -55,76 +56,19 @@ func openS3(ctx context.Context, dest s3Dest, opts Options) (*s3Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	region := cmp.Or(lookupString(lookup, "AWS_REGION"), lookupString(lookup, "AWS_DEFAULT_REGION"))
-	accessKey := lookupString(lookup, "AWS_ACCESS_KEY_ID")
-	secretKey := lookupString(lookup, "AWS_SECRET_ACCESS_KEY")
-	sessionToken := lookupString(lookup, "AWS_SESSION_TOKEN")
-	if (accessKey == "") != (secretKey == "") {
-		return nil, &ConfigError{msg: "backup s3 credentials: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set together"}
+	clients, err := newS3Clients(opts, lookup)
+	if err != nil {
+		return nil, err
 	}
-	var creds aws.CredentialsProvider
-	if accessKey != "" {
-		creds = credentials.NewStaticCredentialsProvider(accessKey, secretKey, sessionToken)
-	}
-	var httpClient *http.Client
-	if opts.Transport != nil {
-		httpClient = &http.Client{Transport: opts.Transport}
-	} else {
-		httpClient = &http.Client{}
-	}
-
-	// Build aws.Config without config.LoadDefaultConfig because the SDK's
-	// envConfig loader unconditionally reads os.Getenv. Every environment
-	// variable is read exclusively through opts.LookupEnv.
-	if !opts.IsolateEnv {
-		configFile := lookupString(lookup, "AWS_CONFIG_FILE")
-		credsFile := lookupString(lookup, "AWS_SHARED_CREDENTIALS_FILE")
-		profile := cmp.Or(lookupString(lookup, "AWS_PROFILE"), lookupString(lookup, "AWS_DEFAULT_PROFILE"))
-		if configFile != "" || credsFile != "" || profile != "" {
-			sharedCfg, err := config.LoadSharedConfigProfile(ctx, cmp.Or(profile, config.DefaultSharedConfigProfile), func(o *config.LoadSharedConfigOptions) {
-				if configFile != "" || credsFile != "" {
-					if configFile != "" {
-						o.ConfigFiles = []string{configFile}
-					} else {
-						o.ConfigFiles = []string{}
-					}
-					if credsFile != "" {
-						o.CredentialsFiles = []string{credsFile}
-					} else {
-						o.CredentialsFiles = []string{}
-					}
-				}
-			})
-			if err != nil {
-				return nil, &ConfigError{msg: "backup s3 configuration: failed to load shared AWS config"}
-			}
-			if region == "" {
-				region = sharedCfg.Region
-			}
-			if creds == nil && sharedCfg.Credentials.HasKeys() {
-				creds = credentials.StaticCredentialsProvider{Value: sharedCfg.Credentials}
-			}
-		}
-		if creds == nil {
-			// Set ClientEnableState and Endpoint explicitly so imds.NewFromConfig
-			// does not fall back to os.Getenv.
-			imdsClient := imds.NewFromConfig(aws.Config{HTTPClient: httpClient}, func(o *imds.Options) {
-				o.ClientEnableState = imds.ClientEnabled
-				o.Endpoint = "http://169.254.169.254"
-			})
-			creds = aws.NewCredentialsCache(ec2rolecreds.New(func(o *ec2rolecreds.Options) {
-				o.Client = imdsClient
-			}))
-		}
-	}
-	if region == "" {
-		return nil, &ConfigError{msg: "backup s3 configuration: AWS_REGION or AWS_DEFAULT_REGION must be set"}
+	region, creds, err := resolveS3Credentials(ctx, fsys, clients, opts.IsolateEnv, lookup)
+	if err != nil {
+		return nil, err
 	}
 
 	cfg := aws.Config{
 		Region:                     region,
 		Credentials:                creds,
-		HTTPClient:                 httpClient,
+		HTTPClient:                 clients.s3Client,
 		RequestChecksumCalculation: reqChecksum,
 		ResponseChecksumValidation: respChecksum,
 	}
@@ -140,10 +84,10 @@ func openS3(ctx context.Context, dest s3Dest, opts Options) (*s3Store, error) {
 		}
 	})
 	return &s3Store{
-		client:     client,
-		httpClient: httpClient,
-		bucket:     dest.bucket,
-		prefix:     dest.prefix,
+		client:          client,
+		ownedTransports: clients.ownedTransports,
+		bucket:          dest.bucket,
+		prefix:          dest.prefix,
 	}, nil
 }
 
@@ -586,7 +530,9 @@ func (s *s3Store) AbortIncomplete(ctx context.Context, upload IncompleteUpload) 
 }
 
 func (s *s3Store) Close() error {
-	s.httpClient.CloseIdleConnections()
+	for _, tr := range s.ownedTransports {
+		tr.CloseIdleConnections()
+	}
 	return nil
 }
 

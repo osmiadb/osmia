@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1125,6 +1126,145 @@ func TestCloseWaitsForOnCatalogAppliedDropClose(t *testing.T) {
 			t.Fatalf("closeWorker: %v", closeErr)
 		}
 	})
+}
+
+func TestDropCloseErrorHandling(t *testing.T) {
+	cases := []struct {
+		name       string
+		closeFirst bool
+	}{
+		{name: "close_first", closeFirst: true},
+		{name: "stays_open", closeFirst: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vclk := clock.NewVirtual(clock.Real{})
+				vclk.Freeze()
+				ex := background.New(background.Options{Clock: vclk, Stepped: false})
+
+				var (
+					stopMu   sync.Mutex
+					stopErrs []error
+				)
+				m := New(Config{
+					Executor: ex,
+					Clock:    vclk,
+					Logger:   nil,
+					StopOnFailure: func(err error) {
+						stopMu.Lock()
+						stopErrs = append(stopErrs, err)
+						stopMu.Unlock()
+					},
+				})
+				jwks1 := mustJWKS(t, "k1", jwkstest.P256(), "ES256")
+				m.client = &http.Client{
+					CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+					Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       &countingReadCloser{data: jwks1},
+						}, nil
+					}),
+				}
+
+				issuer := mustIssuer(t, 1, "droperr", "http://127.0.0.1:1234/jwks.json")
+				m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.Now())
+				ex.RunUntilQuiet()
+
+				sentinelErr := errors.New("drop close failure")
+				stepEntered := make(chan struct{})
+				failingTask := ex.Register("failing-drop", background.Maintenance, func(ctx context.Context) (background.Next, error) {
+					close(stepEntered)
+					<-ctx.Done()
+					return background.Next{}, sentinelErr
+				}, m.stopOnFailure)
+				m.mu.Lock()
+				origTask := m.byID[issuer.ID].task
+				m.byID[issuer.ID].task = failingTask
+				m.mu.Unlock()
+				if err := origTask.Close(); err != nil {
+					t.Fatalf("close original task: %v", err)
+				}
+				failingTask.Wake()
+				<-stepEntered
+
+				dropCloseEntered := make(chan struct{})
+				releaseDropClose := make(chan struct{})
+				released := false
+				defer func() {
+					if !released {
+						close(releaseDropClose)
+					}
+				}()
+				m.hooks.beforeDropClose = func() {
+					close(dropCloseEntered)
+					<-releaseDropClose
+				}
+
+				dropWorker := testworkers.Start(1, func(int) error {
+					m.OnCatalogApplied(stubSnapshot{}, 2, vclk.Now())
+					return nil
+				})
+				<-dropCloseEntered
+
+				var (
+					closeErr     error
+					closeWaitErr error
+					dropErr      error
+				)
+				if tc.closeFirst {
+					closeWorker := testworkers.Start(1, func(int) error {
+						closeErr = m.Close()
+						return nil
+					})
+					synctest.Wait()
+					released = true
+					close(releaseDropClose)
+					dropErr = dropWorker.Wait()
+					closeWaitErr = closeWorker.Wait()
+				} else {
+					synctest.Wait()
+					released = true
+					close(releaseDropClose)
+					dropErr = dropWorker.Wait()
+					closeErr = m.Close()
+				}
+				exErr := ex.Close()
+
+				if dropErr != nil {
+					t.Fatalf("dropWorker: %v", dropErr)
+				}
+				if closeWaitErr != nil {
+					t.Fatalf("closeWorker: %v", closeWaitErr)
+				}
+				if exErr != nil {
+					t.Fatalf("ex.Close: %v", exErr)
+				}
+
+				stopMu.Lock()
+				gotStops := slices.Clone(stopErrs)
+				stopMu.Unlock()
+
+				if tc.closeFirst {
+					if !errors.Is(closeErr, sentinelErr) {
+						t.Fatalf("Manager.Close() = %v, want wrapping %v", closeErr, sentinelErr)
+					}
+					if len(gotStops) != 0 {
+						t.Fatalf("stopOnFailure called %d times (%v), want 0", len(gotStops), gotStops)
+					}
+					return
+				}
+				if len(gotStops) != 1 || !errors.Is(gotStops[0], sentinelErr) {
+					t.Fatalf("stopOnFailure calls = %v, want 1 call wrapping %v", gotStops, sentinelErr)
+				}
+				if closeErr != nil {
+					t.Fatalf("later Manager.Close() = %v, want nil", closeErr)
+				}
+			})
+		})
+	}
 }
 
 func TestBackwardClockStepOnNewIssuerAndURLChangeFetchesImmediately(t *testing.T) {

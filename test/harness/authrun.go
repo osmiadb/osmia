@@ -47,6 +47,7 @@ type authIdentity struct {
 	tokenName opt.Val[string]
 	tokenGen  opt.Val[history.TokenGeneration]
 	roleNames []string
+	jwt       history.JWTCredential
 }
 
 func (a authIdentity) header() string {
@@ -74,6 +75,7 @@ func (a authIdentity) applyHeader(h http.Header) {
 func (a authIdentity) applyRequest(req *history.Request) {
 	req.TokenName = a.tokenName
 	req.TokenGen = a.tokenGen
+	req.JWTCredential = a.jwt
 	if len(a.roleNames) > 0 {
 		req.RoleNames = slices.Clone(a.roleNames)
 		return
@@ -84,6 +86,7 @@ func (a authIdentity) applyRequest(req *history.Request) {
 func (a authIdentity) applyConsume(rc history.ConsumeRecord) history.ConsumeRecord {
 	rc.TokenName = a.tokenName
 	rc.TokenGen = a.tokenGen
+	rc.JWTCredential = a.jwt
 	if len(a.roleNames) > 0 {
 		rc.RoleNames = slices.Clone(a.roleNames)
 		return rc

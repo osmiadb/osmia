@@ -1,0 +1,136 @@
+package history
+
+import (
+	"bytes"
+	"encoding/json/v2"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/opt"
+)
+
+func TestJWTCredentialRequestRoundTripAndCrashPrefix(t *testing.T) {
+	req := Request{
+		EntryPoint: EntryGRPC,
+		Life:       1,
+		Tenant:     opt.Some("ws-1"),
+		RoleNames:  []string{"portal_member"},
+		JWTCredential: JWTCredential{
+			TokenIssuerID:    opt.Some[uint64](42),
+			IssuerGeneration: opt.Some[uint64](3),
+			TokenIssuerName:  opt.Some("portal_auth"),
+			Subject:          opt.Some("user-subject-99"),
+			BoundTenant:      opt.Some(TenantRef{Type: "public.workspace_id", ID: "ws-1"}),
+			ExpiresAtMicros:  opt.Some[int64](4_102_444_800_000_000),
+			KeyID:            opt.Some("kid-1"),
+		},
+		Body: TransactionRequest{
+			Key: opt.Some("idem-jwt-1"),
+		},
+	}
+	if !req.HasJWT() {
+		t.Fatal("HasJWT() = false, want true")
+	}
+
+	// Simulate a crash-truncated history: InvokeRequest + Step exist, EndRequest is absent.
+	prefix := []Event{
+		{Index: 0, Op: 0, Worker: 2, Kind: InvokeRequestEvent{Request: req}},
+		{Index: 1, Op: 0, Worker: 2, Kind: StepEvent{Step: Step{SQL: "FENCE TENANT FORCE"}}},
+	}
+	var buf bytes.Buffer
+	if err := WriteHistory(&buf, prefix); err != nil {
+		t.Fatalf("WriteHistory: %v", err)
+	}
+	wire := buf.String()
+	for _, want := range []string{
+		`"token_issuer_id":42`,
+		`"issuer_generation":3`,
+		`"token_issuer_name":"portal_auth"`,
+		`"subject":"user-subject-99"`,
+		`"bound_tenant":{"type":"public.workspace_id","id":"ws-1"}`,
+		`"expires_at_micros":4102444800000000`,
+		`"key_id":"kid-1"`,
+	} {
+		if !strings.Contains(wire, want) {
+			t.Errorf("wire JSON missing %s:\n%s", want, wire)
+		}
+	}
+	if strings.Contains(wire, "eyJ") {
+		t.Errorf("wire JSON unexpectedly contains JWT marker: %s", wire)
+	}
+
+	decoded, err := ReadHistory(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("ReadHistory: %v", err)
+	}
+	ops, err := Ops(decoded)
+	if err != nil {
+		t.Fatalf("Ops: %v", err)
+	}
+	if len(ops) != 1 || ops[0].Outcome != Unknown || ops[0].Ended != -1 || ops[0].Error != ErrNoEnd {
+		t.Fatalf("unexpected crash-truncated op: %+v", ops)
+	}
+	wantReq := req
+	wantReq.Body = TransactionRequest{Key: opt.Some("idem-jwt-1"), Steps: []Step{{SQL: "FENCE TENANT FORCE"}}}
+	if !reflect.DeepEqual(*ops[0].Request, wantReq) {
+		t.Fatalf("round-tripped request mismatch:\ngot:  %+v\nwant: %+v", *ops[0].Request, wantReq)
+	}
+}
+
+func TestJWTCredentialOmittedWhenAbsentAndRejectsUnknownFields(t *testing.T) {
+	req := Request{
+		EntryPoint: EntryGRPC,
+		TokenName:  opt.Some("app"),
+		Body:       QueryRequest{Step: Step{SQL: "SELECT 1"}},
+	}
+	if req.HasJWT() {
+		t.Fatal("HasJWT() = true for static-token request, want false")
+	}
+	b, err := json.Marshal(req, json.Deterministic(true))
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	for _, absent := range []string{"token_issuer_id", "issuer_generation", "token_issuer_name", "subject", "bound_tenant", "expires_at_micros", "key_id"} {
+		if strings.Contains(string(b), absent) {
+			t.Errorf("static-token JSON unexpectedly contains %q: %s", absent, b)
+		}
+	}
+	var bad Request
+	rawWithBearer := `{"method":"Query","entry_point":"grpc","life":0,"raw_jwt":"secret","step":{"sql":"SELECT 1"}}`
+	if err := json.Unmarshal([]byte(rawWithBearer), &bad); err == nil {
+		t.Fatalf("Unmarshal accepted unknown raw_jwt field: %+v", bad)
+	}
+}
+
+func TestJWTCredentialConsumeRecordRoundTrip(t *testing.T) {
+	rc := ConsumeRecord{
+		Index:     1,
+		At:        2,
+		Worker:    3,
+		Life:      0,
+		Kind:      ConsumeSubscribed,
+		Consumer:  "public.c",
+		OneTenant: "ws-1",
+		RoleNames: []string{"portal_worker"},
+		JWTCredential: JWTCredential{
+			TokenIssuerID:    opt.Some[uint64](9),
+			IssuerGeneration: opt.Some[uint64](2),
+			TokenIssuerName:  opt.Some("portal_auth"),
+			Subject:          opt.Some("worker-7"),
+			BoundTenant:      opt.Some(TenantRef{Type: "public.workspace_id", ID: "ws-1"}),
+			ExpiresAtMicros:  opt.Some[int64](4_102_444_800_000_000),
+		},
+	}
+	b, err := json.Marshal(rc, json.Deterministic(true))
+	if err != nil {
+		t.Fatalf("Marshal ConsumeRecord: %v", err)
+	}
+	var got ConsumeRecord
+	if err := json.Unmarshal(b, &got, json.RejectUnknownMembers(true)); err != nil {
+		t.Fatalf("Unmarshal ConsumeRecord: %v", err)
+	}
+	if !reflect.DeepEqual(got, rc) {
+		t.Fatalf("ConsumeRecord round-trip mismatch:\ngot:  %+v\nwant: %+v", got, rc)
+	}
+}

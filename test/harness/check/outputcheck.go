@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json/v2"
 	"fmt"
 	"io"
 	"io/fs"
@@ -24,32 +25,128 @@ import (
 // CheckOutputLeaks checks EL-1 on the errors of ops, on the RowErrors of
 // their results, and on the server log lines lines: no value that a secret
 // or the data of the load holds appears in an error, a RowError, or a log
-// line. The values are each page_token that the
-// history sent or got, each receipt that it sent or got, and the markers
-// PageTokenMarker, MarkerReceipt, MarkerEventName, with which each name of
-// an event of the load begins, SwitchLabelMarker, the label of ORDER BY
-// SWITCH that no branch has, and FingerprintMarker, with which each
-// idempotency_fingerprint begins, and each fence_token that the history
-// sent, and the 43 characters after its prefix. An idempotency_fingerprint
-// is bytes, so the checks also look for the hex and the standard base64 of
-// each, and of FingerprintMarker. It also checks the errors of the lone settlements of
-// the record of the Consumers consumes, with the receipts of its
-// deliveries.
+// line.
 func CheckOutputLeaks(ops []history.Op, consumes []history.ConsumeRecord, lines []LogLine) []history.Violation {
-	return checkOutputLeaks(ops, nil, consumes, lines)
+	return checkOutputLeaks(ops, nil, consumes, lines, SecretWatch{})
+}
+
+// CheckOutputLeaksWithSecrets checks EL-1 including minted raw JWT bearer
+// strings and non-audit JWT subject log scans from watch.
+func CheckOutputLeaksWithSecrets(ops []history.Op, consumes []history.ConsumeRecord, lines []LogLine, watch SecretWatch) []history.Violation {
+	return checkOutputLeaks(ops, nil, consumes, lines, watch)
 }
 
 // CheckOutputLeaks checks EL-1 on the history that c checked, reusing its
 // parsed statements.
 func (c *TxChecker) CheckOutputLeaks(consumes []history.ConsumeRecord, lines []LogLine) []history.Violation {
-	return checkOutputLeaks(c.ops, c.probes.Statements(), consumes, lines)
+	return checkOutputLeaks(c.ops, c.probes.Statements(), consumes, lines, SecretWatch{})
 }
 
-const staticTokenPrefix = "osmia_tok_"
+// CheckOutputLeaksWithSecrets checks EL-1 on c's history including watch.
+func (c *TxChecker) CheckOutputLeaksWithSecrets(consumes []history.ConsumeRecord, lines []LogLine, watch SecretWatch) []history.Violation {
+	return checkOutputLeaks(c.ops, c.probes.Statements(), consumes, lines, watch)
+}
 
-func checkOutputLeaks(ops []history.Op, parsed [][]syntax.Statement, consumes []history.ConsumeRecord, lines []LogLine) []history.Violation {
+const (
+	staticTokenPrefix = "osmia_tok_"
+	// JWTHeaderCanary matches base64url-encoded JWS headers beginning with
+	// {"alg":" as produced by sorted-key JSON marshaling.
+	JWTHeaderCanary = "eyJhbGciOi"
+)
+
+// SecretWatch carries per-run minted raw JWT bearer strings and JWT subjects
+// scanned under EL-1 without mutable package state.
+type SecretWatch struct {
+	RawJWTs  []string
+	Subjects []string
+}
+
+func tokenNeedles(watch SecretWatch) []struct {
+	needle string
+	label  string
+} {
+	out := []struct {
+		needle string
+		label  string
+	}{
+		{needle: staticTokenPrefix, label: staticTokenPrefix},
+		{needle: JWTHeaderCanary, label: "a JWS header canary (" + JWTHeaderCanary + ")"},
+	}
+	seen := map[string]bool{staticTokenPrefix: true, JWTHeaderCanary: true}
+	for _, raw := range watch.RawJWTs {
+		if raw != "" && !seen[raw] {
+			seen[raw] = true
+			out = append(out, struct {
+				needle string
+				label  string
+			}{needle: raw, label: "a minted raw JWT"})
+		}
+	}
+	return out
+}
+
+func collectSubjects(ops []history.Op, consumes []history.ConsumeRecord, watch SecretWatch) []string {
+	seen := map[string]bool{}
+	add := func(s string) {
+		if s != "" && !seen[s] {
+			seen[s] = true
+		}
+	}
+	for _, s := range watch.Subjects {
+		add(s)
+	}
+	for _, op := range ops {
+		if op.Request != nil {
+			if s, ok := op.Request.Subject.Get(); ok {
+				add(s)
+			}
+		}
+	}
+	for _, rc := range consumes {
+		if s, ok := rc.Subject.Get(); ok {
+			add(s)
+		}
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
+
+func checkNonAuditSubjectLogs(lines []LogLine, subjects []string) []history.Violation {
+	if len(subjects) == 0 || len(lines) == 0 {
+		return nil
+	}
+	var vs []history.Violation
+	for idx, l := range lines {
+		category := ""
+		var doc map[string]any
+		isJSON := json.Unmarshal([]byte(l.Text), &doc) == nil && doc != nil
+		if isJSON {
+			if cat, ok := doc["category"].(string); ok {
+				category = cat
+			}
+		}
+		if category == "audit" {
+			continue
+		}
+		if !isJSON && l.Event == "audit" {
+			continue
+		}
+		for _, sub := range subjects {
+			if strings.Contains(l.Text, sub) {
+				vs = append(vs, history.Violation{
+					Check:     history.CheckNameOutput,
+					Invariant: "EL-1",
+					Message:   fmt.Sprintf("the non-audit server log line %d (event %q, category %q) holds a JWT subject", idx, l.Event, category),
+				})
+				break
+			}
+		}
+	}
+	return vs
+}
+
+func checkOutputLeaks(ops []history.Op, parsed [][]syntax.Statement, consumes []history.ConsumeRecord, lines []LogLine, watch SecretWatch) []history.Violation {
+	needles := tokenNeedles(watch)
 	values := map[string]string{
-		staticTokenPrefix:                                    "a static token prefix (osmia_tok_)",
 		workload.PageTokenMarker:                             "a page_token",
 		workload.MarkerReceipt:                               "a receipt",
 		workload.MarkerEventName:                             "a name of an event",
@@ -57,6 +154,9 @@ func checkOutputLeaks(ops []history.Op, parsed [][]syntax.Statement, consumes []
 		workload.FingerprintMarker:                           "an idempotency_fingerprint",
 		workload.StepParamSentinel:                           "a step_params value",
 		strconv.FormatInt(workload.AssertTargetSentinel, 10): "an assert target parameter value",
+	}
+	for _, n := range needles {
+		values[n.needle] = n.label
 	}
 	keep := func(v, what string) {
 		if v != "" {
@@ -188,13 +288,21 @@ func checkOutputLeaks(ops []history.Op, parsed [][]syntax.Statement, consumes []
 			}
 			for ri, row := range sr.Rows {
 				for ci, v := range row {
-					if v.String != nil && strings.Contains(*v.String, staticTokenPrefix) {
-						vs = append(vs, history.Violation{Check: history.CheckNameOutput, Invariant: "EL-1", Message: fmt.Sprintf("result row %d col %d of statement %d of operation %d holds a static token prefix (osmia_tok_)", ri, ci, j, op.ID)})
+					if v.String != nil {
+						for _, n := range needles {
+							if strings.Contains(*v.String, n.needle) {
+								vs = append(vs, history.Violation{Check: history.CheckNameOutput, Invariant: "EL-1", Message: fmt.Sprintf("result row %d col %d of statement %d of operation %d holds %s", ri, ci, j, op.ID, n.label)})
+								break
+							}
+						}
 					}
 					if v.Bytes != nil {
 						raw, derr := hex.DecodeString(*v.Bytes)
-						if strings.Contains(*v.Bytes, staticTokenPrefix) || (derr == nil && bytes.Contains(raw, []byte(staticTokenPrefix))) {
-							vs = append(vs, history.Violation{Check: history.CheckNameOutput, Invariant: "EL-1", Message: fmt.Sprintf("result row %d col %d of statement %d of operation %d holds a static token prefix (osmia_tok_)", ri, ci, j, op.ID)})
+						for _, n := range needles {
+							if strings.Contains(*v.Bytes, n.needle) || (derr == nil && bytes.Contains(raw, []byte(n.needle))) {
+								vs = append(vs, history.Violation{Check: history.CheckNameOutput, Invariant: "EL-1", Message: fmt.Sprintf("result row %d col %d of statement %d of operation %d holds %s", ri, ci, j, op.ID, n.label)})
+								break
+							}
 						}
 					}
 				}
@@ -206,6 +314,7 @@ func checkOutputLeaks(ops []history.Op, parsed [][]syntax.Statement, consumes []
 			vs = append(vs, history.Violation{Check: history.CheckNameOutput, Invariant: "EL-1", Message: fmt.Sprintf("the server log line %d (event %q) holds %s", idx, l.Event, what)})
 		}
 	}
+	vs = append(vs, checkNonAuditSubjectLogs(lines, collectSubjects(ops, consumes, watch))...)
 	return vs
 }
 
@@ -227,30 +336,44 @@ type TokenLeakSurfaces struct {
 }
 
 // CheckTokenLeaks scans every surface in surfaces for any occurrence of
-// osmia_tok_ and returns one EL-1 violation per leaking item.
+// osmia_tok_ or JWTHeaderCanary and returns one EL-1 violation per leaking item.
 func CheckTokenLeaks(surfaces TokenLeakSurfaces) []history.Violation {
+	return CheckTokenLeaksWithSecrets(surfaces, SecretWatch{})
+}
+
+// CheckTokenLeaksWithSecrets scans every surface in surfaces for osmia_tok_,
+// JWTHeaderCanary, every raw JWT in watch.RawJWTs, and any JWT subject in a
+// non-audit JSON log line.
+func CheckTokenLeaksWithSecrets(surfaces TokenLeakSurfaces, watch SecretWatch) []history.Violation {
+	needles := tokenNeedles(watch)
 	var vs []history.Violation
-	needle := []byte(staticTokenPrefix)
 	scanSlice := func(kind string, items []NamedBytes) {
 		for _, item := range items {
-			if bytes.Contains(item.Data, needle) {
-				vs = append(vs, history.Violation{
-					Check:     history.CheckNameOutput,
-					Invariant: "EL-1",
-					Message:   fmt.Sprintf("%s %q holds %s", kind, item.Name, staticTokenPrefix),
-				})
+			for _, n := range needles {
+				if bytes.Contains(item.Data, []byte(n.needle)) {
+					vs = append(vs, history.Violation{
+						Check:     history.CheckNameOutput,
+						Invariant: "EL-1",
+						Message:   fmt.Sprintf("%s %q holds %s", kind, item.Name, n.label),
+					})
+					break
+				}
 			}
 		}
 	}
 	for idx, l := range surfaces.Logs {
-		if strings.Contains(l.Text, staticTokenPrefix) {
-			vs = append(vs, history.Violation{
-				Check:     history.CheckNameOutput,
-				Invariant: "EL-1",
-				Message:   fmt.Sprintf("the server log line %d (event %q) holds %s", idx, l.Event, staticTokenPrefix),
-			})
+		for _, n := range needles {
+			if strings.Contains(l.Text, n.needle) {
+				vs = append(vs, history.Violation{
+					Check:     history.CheckNameOutput,
+					Invariant: "EL-1",
+					Message:   fmt.Sprintf("the server log line %d (event %q) holds %s", idx, l.Event, n.label),
+				})
+				break
+			}
 		}
 	}
+	vs = append(vs, checkNonAuditSubjectLogs(surfaces.Logs, collectSubjects(nil, nil, watch))...)
 	scanSlice("history", surfaces.History)
 	scanSlice("consumes", surfaces.Consumes)
 	scanSlice("commits", surfaces.Commits)
@@ -258,15 +381,35 @@ func CheckTokenLeaks(surfaces TokenLeakSurfaces) []history.Violation {
 }
 
 // ScanDirForTokenLeaks walks dir and scans every regular file (except files
-// whose base name is in excludeBaseNames) for any osmia_tok_ substring using
-// bounded chunked reads that catch matches spanning chunk boundaries.
+// whose base name is in excludeBaseNames) for any osmia_tok_ or
+// JWTHeaderCanary substring using bounded chunked reads that catch matches
+// spanning chunk boundaries.
 func ScanDirForTokenLeaks(dir string, excludeBaseNames ...string) ([]history.Violation, error) {
+	return ScanDirForTokenLeaksWithSecrets(dir, SecretWatch{}, excludeBaseNames...)
+}
+
+// ScanDirForTokenLeaksWithSecrets scans regular files under dir for
+// osmia_tok_, JWTHeaderCanary, and every raw JWT in watch.RawJWTs using
+// bounded chunked reads across chunk boundaries.
+func ScanDirForTokenLeaksWithSecrets(dir string, watch SecretWatch, excludeBaseNames ...string) ([]history.Violation, error) {
 	excluded := make(map[string]bool, len(excludeBaseNames))
 	for _, name := range excludeBaseNames {
 		excluded[name] = true
 	}
-	needle := []byte(staticTokenPrefix)
-	overlapLen := len(needle) - 1
+	rawNeedles := tokenNeedles(watch)
+	type byteNeedle struct {
+		bytes []byte
+		label string
+	}
+	needles := make([]byteNeedle, len(rawNeedles))
+	overlapLen := 0
+	for i, n := range rawNeedles {
+		b := []byte(n.needle)
+		needles[i] = byteNeedle{bytes: b, label: n.label}
+		if len(b)-1 > overlapLen {
+			overlapLen = len(b) - 1
+		}
+	}
 	buf := make([]byte, 32*1024+overlapLen)
 	var vs []history.Violation
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, werr error) error {
@@ -281,13 +424,20 @@ func ScanDirForTokenLeaks(dir string, excludeBaseNames ...string) ([]history.Vio
 			return err
 		}
 		carry := 0
-		found := false
+		foundLabel := ""
 		for {
 			n, rerr := f.Read(buf[carry:])
 			chunk := buf[:carry+n]
-			if n > 0 && bytes.Contains(chunk, needle) {
-				found = true
-				break
+			if n > 0 {
+				for _, nd := range needles {
+					if bytes.Contains(chunk, nd.bytes) {
+						foundLabel = nd.label
+						break
+					}
+				}
+				if foundLabel != "" {
+					break
+				}
 			}
 			if rerr == io.EOF {
 				break
@@ -307,7 +457,7 @@ func ScanDirForTokenLeaks(dir string, excludeBaseNames ...string) ([]history.Vio
 		if cerr := f.Close(); cerr != nil {
 			return cerr
 		}
-		if found {
+		if foundLabel != "" {
 			rel, rerr := filepath.Rel(dir, path)
 			if rerr != nil {
 				rel = path
@@ -315,7 +465,7 @@ func ScanDirForTokenLeaks(dir string, excludeBaseNames ...string) ([]history.Vio
 			vs = append(vs, history.Violation{
 				Check:     history.CheckNameOutput,
 				Invariant: "EL-1",
-				Message:   fmt.Sprintf("disk file %q holds %s", rel, staticTokenPrefix),
+				Message:   fmt.Sprintf("disk file %q holds %s", rel, foundLabel),
 			})
 		}
 		return nil

@@ -81,16 +81,19 @@ type authExpect struct {
 
 	sawCreateToken bool
 
-	roles  map[string]catalog.RoleRecord
-	grants map[authGrantEntry]bool
-	tokens map[string]authTokenState
-	hashes map[[32]byte]tokenIdentity
+	roles   map[string]catalog.RoleRecord
+	grants  map[authGrantEntry]bool
+	tokens  map[string]authTokenState
+	hashes  map[[32]byte]tokenIdentity
+	issuers map[string]authIssuerState
 
-	roleWrites           map[string]opt.Val[catalog.RoleRecord]
-	grantWrites          map[authGrantEntry]bool
-	committedTokenWrites map[ids.ObjectID]opt.Val[tokenSpec]
-	freshTokenWrites     map[uint64]opt.Val[tokenSpec]
-	hashWrites           map[[32]byte]opt.Val[tokenIdentity]
+	roleWrites            map[string]opt.Val[catalog.RoleRecord]
+	grantWrites           map[authGrantEntry]bool
+	committedTokenWrites  map[ids.ObjectID]opt.Val[tokenSpec]
+	freshTokenWrites      map[uint64]opt.Val[tokenSpec]
+	hashWrites            map[[32]byte]opt.Val[tokenIdentity]
+	committedIssuerWrites map[ids.ObjectID]opt.Val[catalog.TokenIssuerRecord]
+	freshIssuerWrites     map[uint64]opt.Val[catalog.TokenIssuerRecord]
 }
 
 func newAuthExpect(m *Model) authExpect {
@@ -143,6 +146,7 @@ func (e *authExpect) ensureInit() {
 			e.hashes[sum] = committedToken(e.model.tokenHashes[sum])
 		}
 	}
+	e.initIssuers()
 }
 
 // applyAuthWrite applies one committed 0x0d..0x11 write or delete to m.
@@ -210,7 +214,9 @@ func (m *Model) applyAuthWrite(aw AuthWrite) {
 			return
 		}
 		m.tokenHashes[dg.Sum()] = hr.TokenID
-	case authKeyIssuer, authKeyOther:
+	case authKeyIssuer:
+		(&authExpect{model: m}).applyIssuerWrite(aw)
+	case authKeyOther:
 	}
 }
 
@@ -335,6 +341,12 @@ func (e *authExpect) recordAuthStmt(s syntax.Statement) error {
 		return e.alterToken(s)
 	case *syntax.DropToken:
 		return e.dropToken(s)
+	case *syntax.CreateTokenIssuer:
+		return e.createTokenIssuer(s)
+	case *syntax.AlterTokenIssuer:
+		return e.alterTokenIssuer(s)
+	case *syntax.DropTokenIssuer:
+		return e.dropTokenIssuer(s)
 	default:
 		return fmt.Errorf("unexpected auth statement %T", s)
 	}
@@ -378,6 +390,9 @@ func (e *authExpect) dropRole(s *syntax.DropRole) error {
 		if e.tokens[name].spec.role == role {
 			return fmt.Errorf("the role %q is used by token %q", role.String(), name)
 		}
+	}
+	if issName, used := e.hasIssuerUsingRole(role); used {
+		return fmt.Errorf("the role %q is used by token issuer %q", role.String(), issName)
 	}
 	for _, g := range slices.SortedFunc(maps.Keys(e.grants), compareGrantEntry) {
 		if g.role == role.String() {

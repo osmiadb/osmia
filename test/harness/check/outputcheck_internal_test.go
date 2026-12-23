@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
 )
@@ -94,5 +95,101 @@ func TestScanDirForTokenLeaksChunkBoundaryAndExclusion(t *testing.T) {
 	}
 	if len(vs) != 1 || vs[0].Invariant != "EL-1" || !strings.Contains(vs[0].Message, "wal.seg") {
 		t.Fatalf("ScanDirForTokenLeaks = %v, want 1 EL-1 violation for wal.seg only", vs)
+	}
+}
+
+func TestOutputLeaksRawJWTCanaryAndNonAuditSubject(t *testing.T) {
+	// Custom header ordering that does not start with JWTHeaderCanary still triggers on raw JWT match.
+	customJWT := "eyJraWQiOiJrMSIsImFsZyI6IkVTMjU2In0.eyJzdWIiOiJzZWNyZXQifQ.sigbytes"
+	canaryJWT := JWTHeaderCanary + "JFUzI1NiJ9.eyJzdWIiOiJhIn0.sig"
+	subject := "alice-subject-canary-9876"
+	watch := SecretWatch{RawJWTs: []string{customJWT}, Subjects: []string{subject}}
+
+	auditLine := LogLine{Event: "audit", Text: `{"level":"info","category":"audit","event":"audit","subject":"` + subject + `"}`}
+	nonAuditSub := LogLine{Event: "query", Text: `{"level":"error","category":"runtime","event":"query","msg":"` + subject + `"}`}
+	noCategorySub := LogLine{Event: "query", Text: `{"level":"info","event":"query","msg":"` + subject + `"}`}
+	// Even if Event says "audit", a JSON line whose category != "audit" must be flagged!
+	badCategorySub := LogLine{Event: "audit", Text: `{"level":"info","category":"auth","event":"audit","subject":"` + subject + `"}`}
+	rawJWTLog := LogLine{Event: "auth", Text: `{"level":"error","msg":"bad token ` + customJWT + `"}`}
+	canaryLog := LogLine{Event: "auth", Text: `{"level":"error","msg":"hdr ` + canaryJWT + `"}`}
+
+	ops := []history.Op{{
+		ID: 1,
+		Request: &history.Request{
+			JWTCredential: history.JWTCredential{Subject: opt.Some(subject)},
+			Body:          history.QueryRequest{},
+		},
+		Outcome: history.OK,
+		Response: &history.Response{Results: []history.StepResult{{
+			Rows: [][]history.Value{{{String: new("ok")}}},
+		}}},
+	}}
+
+	if vs := CheckOutputLeaksWithSecrets(ops, nil, []LogLine{auditLine}, watch); len(vs) != 0 {
+		t.Fatalf("clean audit line reported %v, want none", vs)
+	}
+	for _, tc := range []struct {
+		name string
+		line LogLine
+		want string
+	}{
+		{"non-audit category subject", nonAuditSub, "JWT subject"},
+		{"missing category subject", noCategorySub, "JWT subject"},
+		{"mismatched json category subject", badCategorySub, "JWT subject"},
+		{"raw JWT in log", rawJWTLog, "raw JWT"},
+		{"canary JWS header in log", canaryLog, "JWS header canary"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs := CheckOutputLeaksWithSecrets(ops, nil, []LogLine{tc.line}, watch)
+			if len(vs) != 1 || vs[0].Invariant != "EL-1" || !strings.Contains(vs[0].Message, tc.want) {
+				t.Fatalf("got %+v, want 1 EL-1 containing %q", vs, tc.want)
+			}
+			if strings.Contains(vs[0].Message, subject) || strings.Contains(vs[0].Message, customJWT) {
+				t.Fatalf("violation message leaked secret/subject: %q", vs[0].Message)
+			}
+		})
+	}
+
+	// Verify subject collected from history.Request alone (even with empty watch) flags non-audit log.
+	if vs := CheckOutputLeaks(ops, nil, []LogLine{nonAuditSub}); len(vs) != 1 || vs[0].Invariant != "EL-1" {
+		t.Fatalf("CheckOutputLeaks missed request subject in non-audit log: %+v", vs)
+	}
+
+	// Verify result cell, TokenLeakSurfaces, and disk chunk boundary scan catch raw JWT and canary.
+	cellOps := []history.Op{{
+		ID:      2,
+		Request: &history.Request{Body: history.QueryRequest{}},
+		Outcome: history.OK,
+		Response: &history.Response{Results: []history.StepResult{{
+			Rows: [][]history.Value{{{String: &customJWT}, {String: &canaryJWT}}},
+		}}},
+	}}
+	if vs := CheckOutputLeaksWithSecrets(cellOps, nil, nil, watch); len(vs) != 2 {
+		t.Fatalf("result cell scan got %+v, want 2 EL-1 violations", vs)
+	}
+	if vs := CheckTokenLeaksWithSecrets(TokenLeakSurfaces{
+		Logs:     []LogLine{auditLine, nonAuditSub},
+		History:  []NamedBytes{{Name: "h", Data: []byte(customJWT)}},
+		Consumes: []NamedBytes{{Name: "c", Data: []byte(canaryJWT)}},
+		Commits:  []NamedBytes{{Name: "cm", Data: []byte(customJWT)}},
+	}, watch); len(vs) != 4 {
+		t.Fatalf("CheckTokenLeaksWithSecrets got %+v, want 4 EL-1 violations", vs)
+	}
+
+	dir := t.TempDir()
+	split := make([]byte, 32*1024-5)
+	split = append(split, []byte(customJWT)...)
+	if err := os.WriteFile(filepath.Join(dir, "wal.bin"), split, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "canary.bin"), []byte("x"+canaryJWT), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dvs, err := ScanDirForTokenLeaksWithSecrets(dir, watch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dvs) != 2 {
+		t.Fatalf("ScanDirForTokenLeaksWithSecrets got %+v, want 2 EL-1 violations", dvs)
 	}
 }

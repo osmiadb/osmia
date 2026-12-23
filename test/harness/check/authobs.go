@@ -59,6 +59,7 @@ type authObsSnapshot struct {
 	at             time.Time
 	snap           catalog.AuthSnapshot
 	tokens         []authz.TokenEntry
+	issuers        []authz.IssuerEntry
 	events         []eventTargetEntry
 	consumeTargets []consumeTargetEntry
 	tables         []tableAuthInfo
@@ -156,6 +157,7 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 			at:             e.LeaderTime,
 			snap:           snap,
 			tokens:         tokens,
+			issuers:        snap.Issuers(),
 			events:         events,
 			consumeTargets: consumeTargets,
 			tables:         tables,
@@ -165,9 +167,17 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 		return nil, nil, snaps, nil
 	}
 	done := hi.Done()
+	fetchedByURL, cachedKids := collectIssuerKeyCache(hi, idem, snaps, done)
 	out := map[int]checkcore.AuthObservation{}
 	for i, op := range hi.Ops {
 		if op.Request == nil {
+			continue
+		}
+		if op.Request.HasJWT() {
+			lower, upper, _ := hi.Window(idem, i, done)
+			startIdx := lastSnapAtOrBefore(snaps, lower)
+			endIdx := lastSnapAtOrBefore(snaps, upper)
+			out[i] = observeJWTOp(hi, snaps, fetchedByURL, cachedKids, startIdx, endIdx, lower, upper, i, op)
 			continue
 		}
 		tokName, hasTok := op.Request.TokenName.Get()
@@ -198,14 +208,30 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 		if op.Request == nil {
 			return true
 		}
-		tokName, hasTok := op.Request.TokenName.Get()
-		if !hasTok {
-			return true
-		}
 		lower, upper, _ := hi.Window(idem, opIdx, done)
 		startIdx := lastSnapAtOrBefore(snaps, lower)
 		endIdx := lastSnapAtOrBefore(snaps, upper)
 		if endIdx < 0 {
+			return true
+		}
+		if op.Request.HasJWT() {
+			sawLive := false
+			for k := max(startIdx, 0); k <= endIdx; k++ {
+				sn := snaps[k]
+				entry, isLive := lookupIssuer(sn.issuers, op.Request)
+				if !isLive {
+					continue
+				}
+				sawLive = true
+				roles := sn.snap.ExpandRoles(effectiveJWTRoles(entry, op.Request.RoleNames))
+				if sn.snap.HasPrivilege(roles, req) {
+					return true
+				}
+			}
+			return !sawLive
+		}
+		tokName, hasTok := op.Request.TokenName.Get()
+		if !hasTok {
 			return true
 		}
 		sawLive := false
@@ -273,6 +299,15 @@ func applyAuthPut(lsn logentry.LSN, key, value []byte, authKV map[string][]byte,
 			ExpiresAt:  rec.ExpiresAt,
 		}
 		return true, nil
+	case bytes.HasPrefix(key, keys.Issuer.Tag()):
+		if _, err := catalog.DecodeIssuerKey(key); err != nil {
+			return false, fmt.Errorf("buildAuthObs decode issuer key at LSN %d: %w", lsn, err)
+		}
+		if _, err := catalog.DecodeTokenIssuerRecord(value); err != nil {
+			return false, fmt.Errorf("buildAuthObs decode issuer record at LSN %d: %w", lsn, err)
+		}
+		authKV[string(key)] = bytes.Clone(value)
+		return true, nil
 	case bytes.HasPrefix(key, keys.TokenHash.Tag()):
 		if _, err := catalog.DecodeTokenHashKey(key); err != nil {
 			return false, fmt.Errorf("buildAuthObs decode token_hash key at LSN %d: %w", lsn, err)
@@ -307,6 +342,10 @@ func applyAuthDelete(lsn logentry.LSN, key []byte, authKV map[string][]byte, liv
 		if prevName, existed := tokenNameByID[string(key)]; existed {
 			delete(liveTokens, prevName)
 			delete(tokenNameByID, string(key))
+		}
+	case bytes.HasPrefix(key, keys.Issuer.Tag()):
+		if _, err := catalog.DecodeIssuerKey(key); err != nil {
+			return false, fmt.Errorf("buildAuthObs decode deleted issuer key at LSN %d: %w", lsn, err)
 		}
 	case bytes.HasPrefix(key, keys.TokenHash.Tag()):
 		if _, err := catalog.DecodeTokenHashKey(key); err != nil {
@@ -684,6 +723,10 @@ func checkConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyInd
 	}
 	done := hi.Done()
 	for _, rc := range consumes {
+		if rc.HasJWT() {
+			checkJWTConsumeAuth(hi, idem, done, rc, snaps, findings)
+			continue
+		}
 		switch rc.Kind {
 		case history.ConsumeSubscribed:
 			tokName, hasTok := rc.TokenName.Get()

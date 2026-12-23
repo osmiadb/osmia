@@ -116,14 +116,20 @@ func privilegeOutcome(sn authObsSnapshot, roles []authz.RoleName, allStmts [][]s
 	}
 	hasAdmin := slices.Contains(roles, authz.RoleAdmin())
 	out := checkcore.PrivilegeAllowed
-	if op.Request != nil && !hasAdmin {
-		if tnRef, hasTn := op.Request.Tenant.Get(); hasTn && tnRef != "" {
-			typeID := layout.TypeOf(tnRef)
-			if typeID == 0 || !sn.snap.HasPrivilege(roles, authz.RequiredPrivilege{
-				Privilege: authz.PrivAnyTenant,
-				Target:    authz.TenantTypeTarget(typeID),
-			}) {
-				out = combinePriv(out, checkcore.PrivilegeNotModelled)
+	if op.Request != nil {
+		if bt, isBound := op.Request.BoundTenant.Get(); isBound {
+			if !checkcore.BoundTenantMatches(layout, bt, op.Request.Tenant) {
+				return checkcore.PrivilegeDenied
+			}
+		} else if !hasAdmin {
+			if tnRef, hasTn := op.Request.Tenant.Get(); hasTn && tnRef != "" {
+				typeID := layout.TypeOf(tnRef)
+				if typeID == 0 || !sn.snap.HasPrivilege(roles, authz.RequiredPrivilege{
+					Privilege: authz.PrivAnyTenant,
+					Target:    authz.TenantTypeTarget(typeID),
+				}) {
+					out = combinePriv(out, checkcore.PrivilegeNotModelled)
+				}
 			}
 		}
 	}

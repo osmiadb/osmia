@@ -68,6 +68,8 @@ type ConsumeRecord struct {
 	TokenGen opt.Val[TokenGeneration] `json:"token_gen,omitzero"`
 	// RoleNames are the roles held by the caller when the record ran.
 	RoleNames []string `json:"role_names,omitempty"`
+	// JWTCredential carries non-secret pre-send JWT metadata (never raw JWT strings).
+	JWTCredential
 	// Walk is the read of the unsettled events of its record, and
 	// Reconcile the read of their counts after the load.
 	Walk      *WalkRecord      `json:"walk,omitempty"`

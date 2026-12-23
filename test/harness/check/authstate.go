@@ -27,6 +27,19 @@ type authSnapshot struct {
 	roles      []string
 	grants     []string
 	userTokens []authUserToken
+	issuers    []authIssuer
+}
+
+type authIssuer struct {
+	name        string
+	issuer      string
+	jwksURL     string
+	audience    string
+	subject     opt.Val[string]
+	roles       []string
+	roleClaim   opt.Val[string]
+	tenantType  opt.Val[string]
+	tenantClaim opt.Val[string]
 }
 
 type authUserToken struct {
@@ -185,14 +198,17 @@ func decodeAuthState(m history.Model, violate func(string, ...any) history.Viola
 	}
 
 	var (
-		snap         authSnapshot
-		tokensByID   = map[ids.ObjectID]catalog.TokenRecord{}
-		tokenIDsByNm = map[string]ids.ObjectID{}
-		tokenIDsByDg = map[[32]byte]ids.ObjectID{}
-		hashToID     = map[[32]byte]ids.ObjectID{}
-		hashIDToDg   = map[ids.ObjectID][32]byte{}
-		adminID      ids.ObjectID
-		hasAdmin     bool
+		snap          authSnapshot
+		tokensByID    = map[ids.ObjectID]catalog.TokenRecord{}
+		tokenIDsByNm  = map[string]ids.ObjectID{}
+		tokenIDsByDg  = map[[32]byte]ids.ObjectID{}
+		hashToID      = map[[32]byte]ids.ObjectID{}
+		hashIDToDg    = map[ids.ObjectID][32]byte{}
+		issuersByID   = map[ids.ObjectID]catalog.TokenIssuerRecord{}
+		issuerIDsByNm = map[string]ids.ObjectID{}
+		roleNames     = map[string]bool{}
+		adminID       ids.ObjectID
+		hasAdmin      bool
 	)
 
 	for _, key := range sortedKeys {
@@ -213,6 +229,7 @@ func decodeAuthState(m history.Model, violate func(string, ...any) history.Viola
 				add("the role key %q holds a record for role %q", keyRole.String(), rec.Name.String())
 				continue
 			}
+			roleNames[rec.Name.String()] = true
 			snap.roles = append(snap.roles, formatRoleRecord(rec))
 
 		case bytes.HasPrefix(kb, keys.Grant.Tag()):
@@ -276,7 +293,23 @@ func decodeAuthState(m history.Model, violate func(string, ...any) history.Viola
 			tokensByID[id] = rec
 
 		case bytes.HasPrefix(kb, keys.Issuer.Tag()):
-			add("unexpected issuer record at key %x", kb)
+			id, err := catalog.DecodeIssuerKey(kb)
+			if err != nil {
+				add("the issuer key %x does not decode: %v", kb, err)
+				continue
+			}
+			rec, err := catalog.DecodeTokenIssuerRecord(raw)
+			if err != nil {
+				add("the issuer record for object %d does not decode: %v", id, err)
+				continue
+			}
+			name := rec.Name.String()
+			if prev, dup := issuerIDsByNm[name]; dup {
+				add("the token issuer name %q appears on both object %d and object %d", name, prev, id)
+				continue
+			}
+			issuerIDsByNm[name] = id
+			issuersByID[id] = rec
 
 		case bytes.HasPrefix(kb, keys.TokenHash.Tag()):
 			digest, err := catalog.DecodeTokenHashKey(kb)
@@ -323,6 +356,97 @@ func decodeAuthState(m history.Model, violate func(string, ...any) history.Viola
 		}
 	}
 
+	// Verify 0x10 issuer invariants: count limit, (issuer, audience) subject
+	// exclusivity, role existence, and tenant_type referential integrity.
+	if len(issuersByID) > catalog.MaxTokenIssuers {
+		add("the state has %d token issuers, more than the limit of %d", len(issuersByID), catalog.MaxTokenIssuers)
+	}
+	issuerIDs := slices.Sorted(maps.Keys(issuersByID))
+	type issAudKey struct {
+		issuer   string
+		audience string
+	}
+	unpinnedByIA := map[issAudKey]ids.ObjectID{}
+	pinnedByIA := map[issAudKey]map[string]ids.ObjectID{}
+	for _, id := range issuerIDs {
+		rec := issuersByID[id]
+		name := rec.Name.String()
+		ia := issAudKey{issuer: rec.Issuer.String(), audience: rec.Audience.String()}
+		if sub, pinned := rec.Subject.Get(); pinned {
+			if prev, conflict := unpinnedByIA[ia]; conflict {
+				add("the pinned token issuer %q (object %d) shares (issuer, audience) with unpinned issuer object %d", name, id, prev)
+			}
+			subText := sub.CatalogText()
+			if pinnedByIA[ia] == nil {
+				pinnedByIA[ia] = map[string]ids.ObjectID{}
+			}
+			if prev, dup := pinnedByIA[ia][subText]; dup {
+				add("the token issuer %q (object %d) shares (issuer, audience, subject) with issuer object %d", name, id, prev)
+			} else {
+				pinnedByIA[ia][subText] = id
+			}
+		} else {
+			if prev, dup := unpinnedByIA[ia]; dup {
+				add("the unpinned token issuer %q (object %d) shares (issuer, audience) with unpinned issuer object %d", name, id, prev)
+			} else {
+				unpinnedByIA[ia] = id
+			}
+			if len(pinnedByIA[ia]) > 0 {
+				add("the unpinned token issuer %q (object %d) shares (issuer, audience) with a pinned issuer", name, id)
+			}
+		}
+		for _, rn := range rec.Roles {
+			if !rn.IsBuiltin() && !roleNames[rn.String()] {
+				add("the token issuer %q (object %d) references missing role %q", name, id, rn.String())
+			}
+		}
+		if ten, ok := rec.Tenant.Get(); ok {
+			qn := ten.TypeName.QualifiedName()
+			objID, found := objects[grantObjectKey{
+				kind:   catalog.GrantTargetTenantType,
+				schema: ten.TypeName.Schema.String(),
+				object: ten.TypeName.Type.String(),
+			}]
+			switch {
+			case !found:
+				add("the token issuer %q (object %d) references missing tenant type %q", name, id, qn)
+			default:
+				info, hasDesc := descriptors[objID]
+				if !hasDesc {
+					add("the token issuer %q (object %d) references tenant type %q (object %d), which has no descriptor", name, id, qn, objID)
+				} else if info.kind != catalog.KindType || !info.isTenant {
+					add("the token issuer %q (object %d) references %q (object %d), which is not a tenant type", name, id, qn, objID)
+				}
+			}
+		}
+		var subOpt, rcOpt, ttOpt, tcOpt opt.Val[string]
+		if sub, ok := rec.Subject.Get(); ok {
+			subOpt = opt.Some(sub.CatalogText())
+		}
+		if rc, ok := rec.RoleClaim.Get(); ok {
+			rcOpt = opt.Some(rc.String())
+		}
+		if ten, ok := rec.Tenant.Get(); ok {
+			ttOpt = opt.Some(ten.TypeName.QualifiedName())
+			tcOpt = opt.Some(ten.Claim.String())
+		}
+		roles := make([]string, len(rec.Roles))
+		for i, rn := range rec.Roles {
+			roles[i] = rn.String()
+		}
+		snap.issuers = append(snap.issuers, authIssuer{
+			name:        name,
+			issuer:      rec.Issuer.String(),
+			jwksURL:     rec.JWKSURL.String(),
+			audience:    rec.Audience.String(),
+			subject:     subOpt,
+			roles:       roles,
+			roleClaim:   rcOpt,
+			tenantType:  ttOpt,
+			tenantClaim: tcOpt,
+		})
+	}
+
 	for _, id := range slices.Sorted(maps.Keys(tokensByID)) {
 		if hasAdmin && id == adminID {
 			continue
@@ -339,6 +463,9 @@ func decodeAuthState(m history.Model, violate func(string, ...any) history.Viola
 	slices.Sort(snap.roles)
 	slices.Sort(snap.grants)
 	slices.SortFunc(snap.userTokens, func(a, b authUserToken) int {
+		return cmp.Compare(a.name, b.name)
+	})
+	slices.SortFunc(snap.issuers, func(a, b authIssuer) int {
 		return cmp.Compare(a.name, b.name)
 	})
 	return snap, vs
@@ -443,6 +570,40 @@ func compareAuthSnapshots(a, b authSnapshot) []history.Violation {
 			vs = append(vs, SerialViolation("the user token %q has a different digest in the state of the run than in the state after the serial run", name))
 		case !optTimeEqual(ta.expiresAt, tb.expiresAt):
 			vs = append(vs, SerialViolation("the user token %q has a different expires_at in the state of the run than in the state after the serial run", name))
+		}
+	}
+	issByNameA := make(map[string]authIssuer, len(a.issuers))
+	for _, iss := range a.issuers {
+		issByNameA[iss.name] = iss
+	}
+	issByNameB := make(map[string]authIssuer, len(b.issuers))
+	for _, iss := range b.issuers {
+		issByNameB[iss.name] = iss
+	}
+	for _, name := range unionKeys(issByNameA, issByNameB) {
+		ia, inA := issByNameA[name]
+		ib, inB := issByNameB[name]
+		switch {
+		case !inB:
+			vs = append(vs, SerialViolation("the state of the run has token issuer %q, and the state after the serial run does not", name))
+		case !inA:
+			vs = append(vs, SerialViolation("the state after the serial run has token issuer %q, and the state of the run does not", name))
+		case ia.issuer != ib.issuer:
+			vs = append(vs, SerialViolation("the token issuer %q has issuer %q in the state of the run, and %q in the state after the serial run", name, ia.issuer, ib.issuer))
+		case ia.jwksURL != ib.jwksURL:
+			vs = append(vs, SerialViolation("the token issuer %q has jwks_url %q in the state of the run, and %q in the state after the serial run", name, ia.jwksURL, ib.jwksURL))
+		case ia.audience != ib.audience:
+			vs = append(vs, SerialViolation("the token issuer %q has audience %q in the state of the run, and %q in the state after the serial run", name, ia.audience, ib.audience))
+		case ia.subject != ib.subject:
+			vs = append(vs, SerialViolation("the token issuer %q has a different subject in the state of the run than in the state after the serial run", name))
+		case !slices.Equal(ia.roles, ib.roles):
+			vs = append(vs, SerialViolation("the token issuer %q has roles %v in the state of the run, and %v in the state after the serial run", name, ia.roles, ib.roles))
+		case ia.roleClaim != ib.roleClaim:
+			vs = append(vs, SerialViolation("the token issuer %q has role_claim %s in the state of the run, and %s in the state after the serial run", name, formatOptName(ia.roleClaim), formatOptName(ib.roleClaim)))
+		case ia.tenantType != ib.tenantType:
+			vs = append(vs, SerialViolation("the token issuer %q has tenant_type %s in the state of the run, and %s in the state after the serial run", name, formatOptName(ia.tenantType), formatOptName(ib.tenantType)))
+		case ia.tenantClaim != ib.tenantClaim:
+			vs = append(vs, SerialViolation("the token issuer %q has tenant_claim %s in the state of the run, and %s in the state after the serial run", name, formatOptName(ia.tenantClaim), formatOptName(ib.tenantClaim)))
 		}
 	}
 	return vs

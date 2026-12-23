@@ -424,10 +424,18 @@ views {
   columns { name: "issuer" type: "STRING" description: "The value of the claim `iss` that the server checks" }
   columns { name: "jwks_url" type: "STRING" description: "The URL from which the server fetches the public keys (JWKS)" }
   columns { name: "audience" type: "STRING" description: "The value of the claim `aud` that the server checks" }
-  columns { name: "role_claim" type: "STRING" description: "The name of the claim from which the server takes the role" }
-  columns { name: "tenant_claim" type: "STRING" description: "The name of the claim from which the server takes the tenant ID" }
-  columns { name: "jwks_fetch_failing" type: "BOOL" description: "Whether the last fetch of the public keys (JWKS) failed. The server goes on checking with the keys that it has" }
-  columns { name: "jwks_fetched_at" type: "TIMESTAMP" nullable: true description: "The last time at which a fetch of the public keys succeeded. `NULL` when none has succeeded yet" }
+  columns { name: "subject" type: "STRING" nullable: true description: "The exact `sub` claim required when set. `NULL` when any non-empty `sub` is accepted" }
+  columns { name: "roles" type: "Array" element: "STRING" description: "The allowlist of roles that this issuer may grant" }
+  columns { name: "role_claim" type: "STRING" nullable: true description: "The top-level claim intersected with `roles`. `NULL` when all `roles` are granted" }
+  columns { name: "tenant_type" type: "STRING" nullable: true description: "The tenant type that tokens from this issuer are bound to, as `<schema>.<type>`. `NULL` when unbound" }
+  columns { name: "tenant_claim" type: "STRING" nullable: true description: "The top-level claim holding the tenant ID. `NULL` when unbound" }
+}
+views {
+  name: "token_issuer_stats"
+  columns { name: "name" type: "STRING" description: "The name of the issuer" }
+  columns { name: "node_id" type: "STRING" description: "The ID of the node (`'local'` when `--node-id` is not set on a single node)" }
+  columns { name: "jwks_fetch_failing" type: "BOOL" description: "Whether the last fetch of the public keys (JWKS) failed on the node. The node keeps verifying with the keys that it has" }
+  columns { name: "jwks_fetched_at" type: "TIMESTAMP" nullable: true description: "The last time at which a fetch of the public keys succeeded on the node. `NULL` when none has succeeded yet" }
 }
 views {
   name: "roles"

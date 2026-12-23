@@ -478,7 +478,7 @@ Meta Shard のカタログに登録された外部 JWT 発行元（`TOKEN ISSUER
 登録済みの外部 JWT 発行元（`TOKEN ISSUER`）とクラスタ内の各ノードの組ごとに、公開鍵セット（JWKS）の取得状態を 1 行ずつ返す（クラスタ・全体稼働ビュー。実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
 * 高可用性構成では、[`system.node_metrics`](#systemnode_metrics) と同じく入口ノードがクラスタ内の全ノードへ並列に問い合わせ、応答したすべてのノードの行を集約して返す（入口ノード以外の鍵取得障害も [`osmia ui`](cli.ja.md#osmia-ui) や監視クエリから漏れなく検知できる）。
-* 列は、`name`（`STRING`：`system.token_issuers` の `name`）、`node_id`（`STRING`：[`system.cluster`](#systemcluster) の `node_id`）、`jwks_fetch_failing`（`BOOL`：そのノードにおける当該発行元の直近 JWKS 取得が失敗中か）、`jwks_fetched_at`（`Nullable(TIMESTAMP)`：そのノードで最後に JWKS 取得が成功した時刻。未成功なら `NULL`）の 4 列とする。
+* 列は、`name`（`STRING`：`system.token_issuers` の `name`）、`node_id`（`STRING`：[`system.cluster`](#systemcluster) の `node_id`。`--node-id` 未指定の単一ノードでは `'local'`）、`jwks_fetch_failing`（`BOOL`：そのノードにおける当該発行元の直近 JWKS 取得が失敗中か）、`jwks_fetched_at`（`Nullable(TIMESTAMP)`：そのノードで最後に JWKS 取得が成功した時刻。未成功なら `NULL`）の 4 列とする。
 
 
 ### `system.roles`

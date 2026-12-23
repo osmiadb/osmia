@@ -27,3 +27,10 @@ func TestAnalyzerKeepsTheNamesOfNamedInTheirPackage(t *testing.T) {
 		"github.com/osmiadb/osmia/internal/gen/defs/gennamed",
 	)
 }
+
+func TestAnalyzerGuardsAuthzSubject(t *testing.T) {
+	analysistest.Run(t, analysistest.TestData(), Analyzer,
+		"github.com/osmiadb/osmia/internal/subjbad",
+		"github.com/osmiadb/osmia/internal/queryprocessor",
+	)
+}

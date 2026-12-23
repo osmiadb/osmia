@@ -36,6 +36,9 @@ import (
 //     ParseTargetIdent after enforcing 1..63 bytes of [a-z_][a-z0-9_]*.
 //   - access.headerName: unexported struct and constructor enforcing
 //     1..headerNameMaxBytes of [a-z0-9_-].
+//   - authz.AuditSubject: unexported s field constructed only by
+//     (authz.Subject).ForAudit, whose calls are restricted below to
+//     internal/queryprocessor so JWT subjects reach no non-audit log or error.
 //   - authz.{RoleName,TokenName,IssuerName}: unexported s field validated
 //     only by ParseRoleName, ParseTokenName, ParseIssuerName (via
 //     types.CheckName), or built-in role constructors.
@@ -80,6 +83,7 @@ var namedTypes = map[pkgType]string{
 	{moduleInternal + "node", "adminTokenPath"}:                     "path",
 	{moduleInternal + "process/config", "NodeAddr"}:                 "s",
 	{moduleInternal + "queryprocessor/access/codec", "headerName"}:  "s",
+	{moduleInternal + "queryprocessor/authz", "AuditSubject"}:       "s",
 	{moduleInternal + "queryprocessor/authz", "IssuerName"}:         "s",
 	{moduleInternal + "queryprocessor/authz", "RoleName"}:           "s",
 	{moduleInternal + "queryprocessor/authz", "TokenName"}:          "s",
@@ -128,13 +132,20 @@ var targetIdentCallers = map[string]bool{
 	moduleInternal + "outbox": true,
 }
 
+// auditSubjectCallers are the non-test packages allowed to reference
+// (authz.Subject).ForAudit.
+var auditSubjectCallers = map[string]bool{
+	moduleInternal + "queryprocessor": true,
+}
+
 // The messages of the findings of the origins of names.
 const (
-	notNamed            = "the type implements dberr.Named, which only the types of the audited list of tools/msgcheck do, because the name that its IdentName returns goes into errors and log lines"
-	notOrigin           = "a value of a type that implements dberr.Named is made only in its own package, because a composite literal, a conversion, or a write of its name field outside that package can put any string into the name"
-	notValidNameScope   = "types.ParseName and types.ParseOutputName may be used only in name-validating packages (types, types/tenant, catalog, delivery, sql/bind, ddl, server) and tests, because forging a ValidName from a data value would bypass msgcheck"
-	notFenceIDScope     = "fencetoken.NewFenceID may be used only in audited fence-record packages (node, queryprocessor, sql/exec) and tests, because wrapping arbitrary 16-byte values as a FenceID would bypass msgcheck"
-	notTargetIdentScope = "outboxkey.ParseTargetIdent may be used only in internal/outbox and tests, because parsing arbitrary strings as a TargetIdent would bypass msgcheck"
+	notNamed             = "the type implements dberr.Named, which only the types of the audited list of tools/msgcheck do, because the name that its IdentName returns goes into errors and log lines"
+	notOrigin            = "a value of a type that implements dberr.Named is made only in its own package, because a composite literal, a conversion, or a write of its name field outside that package can put any string into the name"
+	notValidNameScope    = "types.ParseName and types.ParseOutputName may be used only in name-validating packages (types, types/tenant, catalog, delivery, sql/bind, ddl, server) and tests, because forging a ValidName from a data value would bypass msgcheck"
+	notFenceIDScope      = "fencetoken.NewFenceID may be used only in audited fence-record packages (node, queryprocessor, sql/exec) and tests, because wrapping arbitrary 16-byte values as a FenceID would bypass msgcheck"
+	notTargetIdentScope  = "outboxkey.ParseTargetIdent may be used only in internal/outbox and tests, because parsing arbitrary strings as a TargetIdent would bypass msgcheck"
+	notAuditSubjectScope = "(authz.Subject).ForAudit may be used only in internal/queryprocessor, because unredacted JWT subjects may reach only audit events"
 )
 
 // checkOrigins reports each type of the package outside named whose method
@@ -190,6 +201,7 @@ func checkOrigins(pass *analysis.Pass, named map[pkgType]string) {
 	allowValidName := validNameCallers[pass.Pkg.Path()] || isTestPkg
 	allowFenceID := fenceIDCallers[pass.Pkg.Path()] || pass.Pkg.Path() == fencetokenPkg || isTestPkg
 	allowTargetIdent := targetIdentCallers[pass.Pkg.Path()] || pass.Pkg.Path() == outboxkeyPkg || isTestPkg
+	allowAuditSubject := auditSubjectCallers[pass.Pkg.Path()]
 	for _, f := range pass.Files {
 		if isTestFile(pass, f.Pos()) {
 			continue
@@ -208,6 +220,8 @@ func checkOrigins(pass *analysis.Pass, named map[pkgType]string) {
 						pass.Reportf(id.Pos(), "%s", notFenceIDScope)
 					case !allowTargetIdent && fn.Pkg().Path() == outboxkeyPkg && fn.Name() == "ParseTargetIdent":
 						pass.Reportf(id.Pos(), "%s", notTargetIdentScope)
+					case !allowAuditSubject && isMethod(fn, authzPkg, "Subject", "ForAudit"):
+						pass.Reportf(id.Pos(), "%s", notAuditSubjectScope)
 					}
 				}
 			}

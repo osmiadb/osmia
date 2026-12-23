@@ -30,6 +30,11 @@ func (s stubSnapshot) LookupTokenByDigest(authz.TokenDigest) (authz.TokenEntry, 
 func (s stubSnapshot) TokenByID(ids.ObjectID) (authz.TokenEntry, bool) {
 	return authz.TokenEntry{}, false
 }
+func (stubSnapshot) IssuerByID(ids.ObjectID) (authz.IssuerEntry, bool) {
+	return authz.IssuerEntry{}, false
+}
+func (stubSnapshot) IssuersByClaim(string) []authz.IssuerEntry { return nil }
+func (stubSnapshot) Issuers() []authz.IssuerEntry              { return nil }
 func (s stubSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName {
 	return direct
 }

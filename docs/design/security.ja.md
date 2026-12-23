@@ -89,21 +89,21 @@ CREATE TOKEN ISSUER billing_bff_workload FOR 'https://accounts.google.com' WITH 
 | `jwks_url` | 必須 | 公開鍵セット（JWKS）の URL。`https`（ホストがループバック `127.0.0.0/8`・`::1` または `localhost` のときのみ `http` も可。それ以外は `INVALID_VALUE`） |
 | `audience` | 必須 | JWT の `aud` クレーム（文字列または文字列配列）に含まれるべき空でない文字列 |
 | `roles` | 必須 | この発行元が許可するロールの上限集合（`ARRAY['...', ...]` 形式の 1 要素以上・重複なしのロール名配列。空配列・重複・空文字列は `INVALID_VALUE`、存在しないロールは `OBJECT_NOT_FOUND`） |
-| `subject` | `NULL` | 非 `NULL` のときは JWT の `sub` がこの空でない文字列と完全一致するトークンだけを受け付ける |
+| `subject` | `NULL` | 非 `NULL` のときは JWT の `sub` がこの空でない妥当な UTF-8 文字列と完全一致するトークンだけを受け付ける（上限は[上限](limits.ja.md#大きさと時間の上限)） |
 | `role_claim` | `NULL` | `NULL` のときは検証済み JWT に `roles` の全ロールを付与する。非 `NULL` のときは JWT ペイロード最上位のそのリテラルキーの値（文字列または 1 要素以上の文字列配列）と `roles` の**積集合**を付与する |
 | `tenant_type` | `NULL` | JWT を縛る固定の[テナント型](types.ja.md#テナント型)名（`<名前空間>.<型名>`、`.` なしは `public.<型名>`。存在しない型は `OBJECT_NOT_FOUND`、非テナント型は `INVALID_REQUEST`）。`tenant_claim` と対称必須 |
 | `tenant_claim` | `NULL` | テナント ID を取り出す JWT ペイロード最上位のリテラルキー名（空文字不可）。`tenant_type` と対称必須（両方 `NULL` か両方非 `NULL` のどちらかのみとし、片方だけの指定は `INVALID_REQUEST`） |
 
 * **複数の `TOKEN ISSUER` と一意解決の排他規則（`(issuer, audience)` 曖昧性の排除）：**
-  * 同じ外部 IdP（同じ `issuer` URL）を複数のサービスアカウント（`subject` 固定の M2M OIDC）や用途別 `audience` で安全に共有できるよう、`issuer` 単体の一意制約は課さない。
-  * 代わりに、任意の JWT `(iss, aud, sub)` に対して照合すべき `TOKEN ISSUER` が常に高々 1 個に定まるよう、同じ `(issuer, audience)` の組を持つ複数の `TOKEN ISSUER` は、① `subject IS NULL` の発行元が **1 個だけ**あるか、② **すべて `subject IS NOT NULL`** で互いに異なる `subject` を持つかのどちらかだけを許す。同じ `(issuer, audience)` に `subject IS NULL` と `subject IS NOT NULL` を混在させる操作、または同じ `(issuer, audience, subject)` を重複させる操作は、`CREATE`・`ALTER` の時点でエラー（`INVALID_REQUEST`）とする。
+  * 同じ外部 IdP（同じ `issuer` URL）を複数のサービスアカウント（`subject` 固定の M2M OIDC）や用途別 `audience` で安全に共有できるよう、`issuer` 単体の一意制約は課さない。また 1 インスタンスあたりの `TOKEN ISSUER` 数には上限がある（[上限](limits.ja.md#大きさと時間の上限)）。
+  * 代わりに、単一の `aud` 値を持つ任意の JWT `(iss, aud, sub)` に対して照合すべき `TOKEN ISSUER` が常に高々 1 個に定まるよう、同じ `(issuer, audience)` の組を持つ複数の `TOKEN ISSUER` は、① `subject IS NULL` の発行元が **1 個だけ**あるか、② **すべて `subject IS NOT NULL`** で互いに異なる `subject` を持つかのどちらかだけを許す。同じ `(issuer, audience)` に `subject IS NULL` と `subject IS NOT NULL` を混在させる操作、または同じ `(issuer, audience, subject)` を重複させる操作は、`CREATE`・`ALTER` の時点でエラー（`INVALID_REQUEST`）とする。配列の `aud` を持つ JWT が複数の `TOKEN ISSUER` に同時に一致した場合は、認証の 8 段階目（`audience_ambiguous`）で拒否する。
 * **環境別認証マニフェスト（`auth.toml`）と宣言的同期：**
   * 静的トークン（`TOKEN`、初期管理者用の予約名 `admin` を除く）と外部 JWT 発行元（`TOKEN ISSUER`）は環境ごとに検証子や URL・`audience`・`subject` が異なるため、`schema.sql` と共有の `migrations/*.sql` には書かず（[スキーマの宣言](migrations.ja.md#スキーマの宣言)）、環境変数を型付きで参照できる専用マニフェスト `auth.toml` で宣言して [`osmia auth check` と `osmia auth sync`](cli.ja.md#osmia-auth) によって静的なスキーマ整合検査と追加・変更・削除の単一 `ExecuteCatalogTx` 収束を行う。環境ごとに汎用 SQL スクリプトを流す仕組みは設けない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)、[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
 * **署名・時刻・JWKS 取得：**
   * 受け付ける署名アルゴリズムは、`RS256`、`RS384`、`RS512`、`PS256`、`PS384`、`PS512`、`ES256`、`ES384`、`ES512` とする（設定項目にはしない。共通鍵の `HS256` などと `none` は受け付けない）。JWT ヘッダの `alg` が鍵の種類や JWK の `alg` と合わない場合、または RSA 鍵が 2048 ビット未満の場合は受け付けない。
   * `iss`、`aud`、`sub`、`exp` はすべて必須とする（`nbf` は任意）。時刻はリーダーの時刻と比べ、`exp` には許容幅を設けず（`exp` の時刻以降は拒否）、`nbf` には固定で 60 秒の許容幅を設ける（`nbf` の 60 秒前から受け付ける）。
   * JWKS のキャッシュ、10 分ごとの定期再取得、知らない `kid` 受信時の再取得（同じ `TOKEN ISSUER` につき前回取得から 10 秒のクールダウン付き）、および [`system.token_issuer_stats`](system-views.ja.md#systemtoken_issuer_stats) がノードごとに返す取得状態（`jwks_fetch_failing`・`jwks_fetched_at`）は、`issuer` 文字列ではなく **`TOKEN ISSUER` オブジェクトごと**に独立して持つ。
-  * `https` の取得では OS が信頼する CA でサーバー証明書を検証し、1 回の取得は 10 秒・応答本文 1 MiB で打ち切り、リダイレクト（`3xx`）を含む `2xx` 以外および不正な JWKS は失敗とする（失敗時は手元の鍵キャッシュを変えない）。取得は発行元の作成時と各ノードの起動時に始め、高可用性構成では各ノードが自分で取得する。
+  * `https` の取得では OS が信頼する CA でサーバー証明書を検証し、1 回の取得は 10 秒・応答本文 1 MiB で打ち切り、リダイレクト（`3xx`）を含む `2xx` 以外、鍵数の[上限](limits.ja.md#大きさと時間の上限)を超える JWKS、および不正な JWKS は失敗とする（失敗時は手元の鍵キャッシュを変えない）。取得は発行元の作成時と各ノードの起動時に始め、高可用性構成では各ノードが自分で取得する。
 * **ロール上限（`roles`）とテナント束縛（厳格検査・フォールバック禁止）：**
   * `roles` はその発行元が与えうる DB ロールの明示的な上限（allowlist）である。外部 IdP 側で想定外のロール名（`'admin'` など）がクレームに混入しても、`roles` に含まれない権限へ昇格することは構造的に起きない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。`TOKEN ISSUER` の `roles` が参照しているロールは `DROP ROLE` できない（`DEPENDENTS_EXIST`）。
   * `role_claim IS NULL` のときは `roles` の全ロールの権限を合わせたものを付与する。`role_claim IS NOT NULL` のときは、JWT ペイロード最上位オブジェクトのそのリテラルキー（ドットやスラッシュを含んでいても入れ子パスとしては解釈しない）の値を取り出し、文字列または 1 要素以上の文字列配列でなければ `UNAUTHENTICATED`（`claim_invalid`）とし、その値と `roles` の**積集合**（かつ現時点でカタログに存在するロール）が 1 つ以上あればその和集合を付与し、空であれば `UNAUTHENTICATED`（`role_unknown`）とする。
@@ -132,7 +132,7 @@ CREATE TOKEN ISSUER billing_bff_workload FOR 'https://accounts.google.com' WITH 
   5. `issuer_unknown`：JWT ペイロードの `iss` が文字列として存在しないか、その `issuer` を持つ `TOKEN ISSUER` が 1 つもない。
   6. `audience_mismatch`：`iss` が一致する `TOKEN ISSUER` の中に、JWT の `aud` と一致する `audience` を持つものが 1 つもない。
   7. `subject_mismatch`：`(iss, aud)` が一致する `TOKEN ISSUER` はあるが、JWT に文字列の `sub` がないか、どの `subject` 条件とも一致しない。
-  8. `audience_ambiguous`：複数候補が同時に一致した（DDL 排他規則をすり抜けない限り通常は発生しない安全網）。
+  8. `audience_ambiguous`：配列の `aud` が複数の `TOKEN ISSUER` に同時に一致した。
   9. `issuer_keys_unavailable`：一致した `TOKEN ISSUER` の公開鍵をまだ一度も取得できていない（クライアントには `UNAUTHENTICATED` ではなく `UNAVAILABLE` の `ISSUER_KEYS_UNAVAILABLE` を返し、公式 SDK に再試行させる）。
   10. `key_unknown`：ヘッダの `alg` が許可外、または JWKS に一致する `kid` / 鍵種別（RSA 2048 ビット以上等）がない。
   11. `signature_invalid`：JWS 署名の検証に失敗した。

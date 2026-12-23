@@ -13,9 +13,9 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
-func mustCaller(t *testing.T, tokenName, issuerName opt.Val[string]) keyspace.FenceCaller {
+func mustCaller(t *testing.T, tokenName, issuerName, subject opt.Val[string]) keyspace.FenceCaller {
 	t.Helper()
-	c, err := keyspace.NewFenceCaller(tokenName, issuerName, opt.None[string]())
+	c, err := keyspace.NewFenceCaller(tokenName, issuerName, subject)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,8 +31,8 @@ func TestSystemTenantFencesShowsTheFenceOfEachTenant(t *testing.T) {
 	s.tenantType(t)
 	fences := map[string]keyspace.TenantFence{
 		"a": {FenceID: uuid.MustParse("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"), TokenDigest: [32]byte{1}, FencedAtMicros: 1_000_000},
-		"b": {FenceID: uuid.MustParse("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8092"), TokenDigest: [32]byte{2}, FencedAtMicros: 2_000_000, Caller: mustCaller(t, opt.Some("ops_token"), opt.None[string]())},
-		"c": {FenceID: uuid.MustParse("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8093"), TokenDigest: [32]byte{3}, FencedAtMicros: 3_000_000, Caller: mustCaller(t, opt.None[string](), opt.Some("oidc_issuer"))},
+		"b": {FenceID: uuid.MustParse("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8092"), TokenDigest: [32]byte{2}, FencedAtMicros: 2_000_000, Caller: mustCaller(t, opt.Some("ops_token"), opt.None[string](), opt.None[string]())},
+		"c": {FenceID: uuid.MustParse("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8093"), TokenDigest: [32]byte{3}, FencedAtMicros: 3_000_000, Caller: mustCaller(t, opt.None[string](), opt.Some("oidc_issuer"), opt.Some("user-123"))},
 	}
 	for id, f := range fences {
 		key, err := keyspace.TenantFenceKey(keyspace.ForTenant(typestest.TenantTypeID, id))

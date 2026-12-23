@@ -148,6 +148,11 @@ commands {
   description: "Generate a static token and its SHA-256 digest, or a fence token with `--fence`"
 }
 commands {
+  name: "auth sync"
+  kind: KIND_REMOTE
+  description: "Synchronize static tokens and external JWT issuers from auth.toml in one atomic catalog transaction"
+}
+commands {
   name: "version"
   kind: KIND_BINARY
   description: "Show the version of the binary"

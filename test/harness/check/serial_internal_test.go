@@ -364,14 +364,35 @@ func TestCheckSerialStateForAuthAndFences(t *testing.T) {
 		},
 		{
 			name: "mismatched 0x1e caller issuer_name",
-			mutate: func(_, s history.Model) {
-				issCaller, cerr := keyspace.NewFenceCaller(opt.Some("admin"), opt.Some("issuer-a"), opt.None[string]())
+			mutate: func(l, s history.Model) {
+				issA, cerr := keyspace.NewFenceCaller(opt.None[string](), opt.Some("issuer-a"), opt.Some("subject-a"))
 				if cerr != nil {
 					panic(cerr)
 				}
-				s.Tables[fenceKey] = fenceVal([16]byte{9}, digest, 2000, issCaller)
+				issB, cerr := keyspace.NewFenceCaller(opt.None[string](), opt.Some("issuer-b"), opt.Some("subject-a"))
+				if cerr != nil {
+					panic(cerr)
+				}
+				l.Tables[fenceKey] = fenceVal([16]byte{1}, digest, 1000, issB)
+				s.Tables[fenceKey] = fenceVal([16]byte{9}, digest, 2000, issA)
 			},
 			substr: "issuer_name",
+		},
+		{
+			name: "mismatched 0x1e caller subject",
+			mutate: func(l, s history.Model) {
+				subA, cerr := keyspace.NewFenceCaller(opt.None[string](), opt.Some("issuer-a"), opt.Some("subject-a"))
+				if cerr != nil {
+					panic(cerr)
+				}
+				subB, cerr := keyspace.NewFenceCaller(opt.None[string](), opt.Some("issuer-a"), opt.Some("subject-b"))
+				if cerr != nil {
+					panic(cerr)
+				}
+				l.Tables[fenceKey] = fenceVal([16]byte{1}, digest, 1000, subA)
+				s.Tables[fenceKey] = fenceVal([16]byte{9}, digest, 2000, subB)
+			},
+			substr: "subject",
 		},
 	}
 	for _, tc := range cases {

@@ -203,10 +203,31 @@ func DecodeTokenKey(key []byte) (tokenID ids.ObjectID, err error) {
 	return tokenID, nil
 }
 
-// IssuerPrefix returns the bytes at the start of each key of the kind issuer.
-func IssuerPrefix() []byte {
+// IssuerKey returns the key of the kind issuer
+// with the issuer ID.
+func IssuerKey(issuerID ids.ObjectID) []byte {
 	key := keys.Issuer.Tag()
+	key = keyenc.AppendID(key, issuerID)
 	return key
+}
+
+// DecodeIssuerKey reads the parts of a key of the kind
+// issuer. It fails when the
+// key has bytes after them.
+func DecodeIssuerKey(key []byte) (issuerID ids.ObjectID, err error) {
+	var rest []byte
+	rest, err = keyenc.CutTag(key, keys.Issuer)
+	if err != nil {
+		return 0, err
+	}
+	issuerID, rest, err = keyenc.DecodeObjectID(rest)
+	if err != nil {
+		return 0, fmt.Errorf("decode a issuer key: %w", err)
+	}
+	if len(rest) != 0 {
+		return 0, fmt.Errorf("decode a issuer key: the key has %d bytes after the issuer ID", len(rest))
+	}
+	return issuerID, nil
 }
 
 // TokenHashPrefix returns the bytes at the start of each key of the kind token_hash.
@@ -303,7 +324,7 @@ func Group(key []byte) int {
 	var rest []byte
 	var err error
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup:
 		_, rest, err = keyenc.DecodeUint(key[tag:])
 	case keys.IdempotencyKey, keys.TenantFence, keys.OutboxMeta, keys.InboxDedup:
 		_, rest, err = keyenc.DecodeTenant(key[tag:])
@@ -326,7 +347,7 @@ func GroupID(key []byte) (kind keys.Kind, id uint64, ok bool) {
 		return keys.Kind{}, 0, false
 	}
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup:
 		id, _, err := keyenc.DecodeUint(key[len(kind.Tag()):])
 		return kind, id, err == nil
 	}

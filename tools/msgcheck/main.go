@@ -18,14 +18,16 @@
 //     dberr.Named (including via embedded field promotion). Outside a type's
 //     own package and internal/gen, composite literals, forging conversions,
 //     and writes or addresses of its name field are forbidden. Callers of
-//     types.ParseName, types.ParseOutputName, fencetoken.NewFenceID, and
-//     outboxkey.ParseTargetIdent are restricted to audited packages and tests.
+//     types.ParseName, types.ParseOutputName, fencetoken.NewFenceID,
+//     outboxkey.ParseTargetIdent, and (authz.Subject).ForAudit are restricted
+//     to audited packages (and tests except for ForAudit).
 //  3. Local error-cause and quoting-parser rules: intraprocedurally within
 //     each function and across package-level var initializers, tainted data,
 //     secrets, and opaque wrappers (types.Value, jsonvalue.Doc,
 //     syntax.LiteralText, logentry.{StreamEvent,StreamHeader,EventText,
 //     EventBytes}, streamkey.ReceiptToken, config.Secret,
-//     fencetoken.{Digest,StaticDigest,BearerSecret}, authz.TokenDigest,
+//     fencetoken.{Digest,StaticDigest,BearerSecret},
+//     authz.{TokenDigest,Subject},
 //     net/http.Header, osmiav1 data types, tainted protobuf getters,
 //     commitrequest.Schedule.Token, and logentry.TablePut.Value) may not flow
 //     into fmt.Errorf, errors.New, errors.Join, dberr.Internal,

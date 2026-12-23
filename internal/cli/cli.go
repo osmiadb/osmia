@@ -90,6 +90,8 @@ func built(cmd clidefs.Command) (builtCommand, bool) {
 			},
 			help: writeAuthKeygenHelp,
 		}, true
+	case clidefs.CommandAuthSync.Name():
+		return builtCommand{run: runAuthSync, help: writeAuthSyncHelp}, true
 	case clidefs.CommandHelp.Name():
 		return builtCommand{
 			run:  func(_ context.Context, args []string, sys IO) clidefs.ExitCode { return runHelp(args, sys) },

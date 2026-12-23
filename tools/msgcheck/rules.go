@@ -7,26 +7,27 @@ import (
 )
 
 const (
-	moduleInternal = "github.com/osmiadb/osmia/internal/"
-	dberrPkg       = moduleInternal + "dberr"
-	diskerrPkg     = moduleInternal + "environment/diskerr"
-	haltPkg        = moduleInternal + "process/halt"
-	loggingPkg     = moduleInternal + "logging"
-	eventsPkg      = moduleInternal + "gen/defs/events"
-	configPkg      = moduleInternal + "process/config"
-	fencetokenPkg  = moduleInternal + "fencetoken"
-	outboxkeyPkg   = moduleInternal + "format/keyspace/outboxkey"
-	typesPkg       = moduleInternal + "queryprocessor/types"
-	authzPkg       = moduleInternal + "queryprocessor/authz"
-	catalogPkg     = moduleInternal + "queryprocessor/catalog"
-	apiV1Pkg       = moduleInternal + "gen/osmia/v1"
-	directive      = "//msgcheck:allow"
-	notConstant    = "the message of an error or a log line is a constant, or a call of fmt.Sprintf with a constant format, because a message built from a value can hold data"
-	notAllowed     = "an argument of an error or a log line is a constant, or has an integer, a float, or a boolean type, because another value can hold data"
-	notData        = "an argument of an error or a log line is not the data of a value of a row, a literal, or a parameter, even when it is an integer, a float, or a boolean"
-	notAttr        = "an attribute of a log line is a call of a function of log/slog with a constant key, so that msgcheck can check its value"
-	notQuoteErr    = "a raw error from a quoting stdlib parser cannot be returned or passed into an error cause because it may quote user input"
-	notAllowFile   = "//msgcheck:allow is forbidden outside boundary files (internal/process/halt/halt.go, internal/server/errors.go, cmd/osmia/main.go, test/harness/server.go)"
+	moduleInternal  = "github.com/osmiadb/osmia/internal/"
+	dberrPkg        = moduleInternal + "dberr"
+	diskerrPkg      = moduleInternal + "environment/diskerr"
+	haltPkg         = moduleInternal + "process/halt"
+	loggingPkg      = moduleInternal + "logging"
+	eventsPkg       = moduleInternal + "gen/defs/events"
+	configPkg       = moduleInternal + "process/config"
+	fencetokenPkg   = moduleInternal + "fencetoken"
+	outboxkeyPkg    = moduleInternal + "format/keyspace/outboxkey"
+	typesPkg        = moduleInternal + "queryprocessor/types"
+	authzPkg        = moduleInternal + "queryprocessor/authz"
+	authManifestPkg = moduleInternal + "queryprocessor/authmanifest"
+	catalogPkg      = moduleInternal + "queryprocessor/catalog"
+	apiV1Pkg        = moduleInternal + "gen/osmia/v1"
+	directive       = "//msgcheck:allow"
+	notConstant     = "the message of an error or a log line is a constant, or a call of fmt.Sprintf with a constant format, because a message built from a value can hold data"
+	notAllowed      = "an argument of an error or a log line is a constant, or has an integer, a float, or a boolean type, because another value can hold data"
+	notData         = "an argument of an error or a log line is not the data of a value of a row, a literal, or a parameter, even when it is an integer, a float, or a boolean"
+	notAttr         = "an attribute of a log line is a call of a function of log/slog with a constant key, so that msgcheck can check its value"
+	notQuoteErr     = "a raw error from a quoting stdlib parser cannot be returned or passed into an error cause because it may quote user input"
+	notAllowFile    = "//msgcheck:allow is forbidden outside boundary files (internal/process/halt/halt.go, internal/server/errors.go, cmd/osmia/main.go, test/harness/server.go)"
 )
 
 type pkgType struct{ pkg, name string }
@@ -66,6 +67,8 @@ func isDataPkgType(p, n string) bool {
 		return n == "Digest" || n == "StaticDigest" || n == "BearerSecret"
 	case authzPkg:
 		return n == "TokenDigest" || n == "Subject"
+	case authManifestPkg:
+		return n == "SecretText"
 	case moduleInternal + "queryprocessor/auth/jose":
 		return n == "UnverifiedJWT"
 	case "net/http":

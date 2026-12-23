@@ -358,6 +358,14 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/types/tenant",
 		},
 	},
+	"queryprocessor/authmanifest": {
+		MayUse: []string{
+			"queryprocessor/authz",
+			"queryprocessor/sql/ddlsettings",
+			"queryprocessor/types",
+			"queryprocessor/types/timeval",
+		},
+	},
 	"queryprocessor/auth": {
 		MayUse: []string{
 			"queryprocessor/auth/jose",

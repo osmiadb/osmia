@@ -103,15 +103,19 @@ var builtinTypeNames = sync.OnceValue(func() map[string]struct{} {
 	return out
 })
 
-// checkTenantTypeSyntax validates a tenant_type setting string. Built-in type
-// names fail with INVALID_REQUEST; malformed identifiers fail with
-// INVALID_VALUE.
-func checkTenantTypeSyntax(raw string) error {
+// ParseTenantTypeName validates a tenant_type setting string (<type> defaulting
+// schema to public, or <schema>.<type>). Built-in type names fail with
+// INVALID_REQUEST; malformed identifiers fail with INVALID_VALUE.
+func ParseTenantTypeName(raw string) (catalog.IssuerTenantTypeName, error) {
 	if !strings.ContainsRune(raw, '.') {
 		if _, isBuiltin := builtinTypeNames()[strings.ToUpper(raw)]; isBuiltin {
-			return dberr.New(reasons.InvalidRequest, "tenant_type must name a tenant type, not a built-in type")
+			return catalog.IssuerTenantTypeName{}, dberr.New(reasons.InvalidRequest, "tenant_type must name a tenant type, not a built-in type")
 		}
 	}
-	_, err := catalog.ParseIssuerTenantTypeName(raw)
+	return catalog.ParseIssuerTenantTypeName(raw)
+}
+
+func checkTenantTypeSyntax(raw string) error {
+	_, err := ParseTenantTypeName(raw)
 	return err
 }

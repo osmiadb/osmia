@@ -109,6 +109,7 @@ var adjudicatorServerComponents = map[string]Component{
 	},
 	"cli": {
 		MayUse: []string{
+			"queryprocessor/authmanifest",
 			"queryprocessor/sql/bind",
 			"queryprocessor/sql/syntax",
 			"queryprocessor/types",

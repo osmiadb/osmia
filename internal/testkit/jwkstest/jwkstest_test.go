@@ -6,12 +6,16 @@ import (
 	"crypto/elliptic"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 func TestServerHTTPAndTLSAndFaults(t *testing.T) {
@@ -143,21 +147,7 @@ func TestServerHTTPAndTLSAndFaults(t *testing.T) {
 		t.Fatalf("raw body = %q err=%v", body, err)
 	}
 
-	// HangUntilCancel increments witnessed faults and unblocks on context cancellation.
-	srv.SetFault(HangUntilCancel())
-	hangCtx, hangCancel := context.WithCancel(t.Context())
-	hangCancel()
-	hangReq, err := http.NewRequestWithContext(hangCtx, http.MethodGet, srv.URL(), nil)
-	if err != nil {
-		t.Fatalf("NewRequest hang: %v", err)
-	}
-	beforeHang := srv.WitnessedFaults()
-	srv.serveHTTP(nil, hangReq)
-	if srv.WitnessedFaults() != beforeHang+1 {
-		t.Fatalf("HangUntilCancel did not increment witnessed faults: got %d, want %d", srv.WitnessedFaults(), beforeHang+1)
-	}
-
-	if srv.Requests() < 7 || srv.WitnessedFaults() < 6 {
+	if srv.Requests() < 6 || srv.WitnessedFaults() < 5 {
 		t.Fatalf("counters too low: requests=%d witnessed=%d", srv.Requests(), srv.WitnessedFaults())
 	}
 
@@ -239,6 +229,172 @@ func TestServerHTTPAndTLSAndFaults(t *testing.T) {
 	}
 }
 
+func TestOversizeBodyEarlyClientClose(t *testing.T) {
+	t.Parallel()
+	jwks, err := EncodeJWKS(RSA2048().WithKID("k1").PublicJWK())
+	if err != nil {
+		t.Fatalf("EncodeJWKS: %v", err)
+	}
+	srv, err := NewServer(jwks)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.SetFault(OversizeBody(32 << 20))
+
+	client := &http.Client{}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL(), nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET oversize: %v", err)
+	}
+	const readLimit = (1 << 20) + 1
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, readLimit))
+	closeBodyErr := resp.Body.Close()
+	client.CloseIdleConnections()
+	if readErr != nil || len(body) != readLimit {
+		t.Fatalf("ReadAll(LimitReader): len=%d err=%v, want %d", len(body), readErr, readLimit)
+	}
+	if closeBodyErr != nil {
+		t.Fatalf("resp.Body.Close: %v", closeBodyErr)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close after early client close returned error: %v", err)
+	}
+}
+
+func TestHangUntilCancelRealHTTP(t *testing.T) {
+	t.Parallel()
+	jwks, err := EncodeJWKS(RSA2048().WithKID("k1").PublicJWK())
+	if err != nil {
+		t.Fatalf("EncodeJWKS: %v", err)
+	}
+
+	t.Run("ClientCancel", func(t *testing.T) {
+		t.Parallel()
+		srv, err := NewServer(jwks)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := srv.Close(); err != nil {
+				t.Errorf("srv.Close: %v", err)
+			}
+		})
+		srv.SetFault(HangUntilCancel())
+
+		client := &http.Client{}
+		t.Cleanup(client.CloseIdleConnections)
+		hangCtx, hangCancel := context.WithCancel(t.Context())
+		defer hangCancel()
+		req, err := http.NewRequestWithContext(hangCtx, http.MethodGet, srv.URL(), nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+
+		calls := testworkers.Start(1, func(int) error {
+			resp, doErr := client.Do(req)
+			if doErr == nil {
+				_ = resp.Body.Close()
+				return fmt.Errorf("HangUntilCancel returned HTTP %d instead of blocking until cancel", resp.StatusCode)
+			}
+			if !errors.Is(doErr, context.Canceled) {
+				return fmt.Errorf("client.Do err = %w, want context.Canceled", doErr)
+			}
+			return nil
+		})
+		for srv.WitnessedFaults() < 1 {
+			runtime.Gosched()
+		}
+		hangCancel()
+		if err := calls.Wait(); err != nil {
+			t.Fatalf("client cancel check failed: %v", err)
+		}
+		if srv.WitnessedFaults() != 1 {
+			t.Fatalf("WitnessedFaults = %d, want 1", srv.WitnessedFaults())
+		}
+	})
+
+	t.Run("ServerClose", func(t *testing.T) {
+		t.Parallel()
+		srv, err := NewServer(jwks)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		srv.SetFault(HangUntilCancel())
+
+		client := &http.Client{}
+		t.Cleanup(client.CloseIdleConnections)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL(), nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+
+		calls := testworkers.Start(1, func(int) error {
+			resp, doErr := client.Do(req)
+			if doErr == nil {
+				_ = resp.Body.Close()
+				return fmt.Errorf("HangUntilCancel returned HTTP %d instead of blocking until Server.Close", resp.StatusCode)
+			}
+			return nil
+		})
+		for srv.WitnessedFaults() < 1 {
+			runtime.Gosched()
+		}
+		if err := srv.Close(); err != nil {
+			t.Fatalf("srv.Close: %v", err)
+		}
+		if err := calls.Wait(); err != nil {
+			t.Fatalf("server close check failed: %v", err)
+		}
+		if srv.WitnessedFaults() != 1 {
+			t.Fatalf("WitnessedFaults = %d, want 1", srv.WitnessedFaults())
+		}
+	})
+
+	t.Run("ServerCloseUnreadBody", func(t *testing.T) {
+		t.Parallel()
+		srv, err := NewServer(jwks)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		srv.SetFault(HangUntilCancel())
+
+		client := &http.Client{}
+		t.Cleanup(client.CloseIdleConnections)
+		// With an unread request body, net/http does not start its background
+		// read, so unblocking HangUntilCancel requires Server.Close to cancel
+		// the server base context.
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL(), strings.NewReader("x"))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+
+		calls := testworkers.Start(1, func(int) error {
+			resp, doErr := client.Do(req)
+			if doErr == nil {
+				_ = resp.Body.Close()
+				return fmt.Errorf("HangUntilCancel returned HTTP %d instead of blocking until Server.Close", resp.StatusCode)
+			}
+			return nil
+		})
+		for srv.WitnessedFaults() < 1 {
+			runtime.Gosched()
+		}
+		if err := srv.Close(); err != nil {
+			t.Fatalf("srv.Close: %v", err)
+		}
+		if err := calls.Wait(); err != nil {
+			t.Fatalf("server close unread body check failed: %v", err)
+		}
+		if srv.WitnessedFaults() != 1 {
+			t.Fatalf("WitnessedFaults = %d, want 1", srv.WitnessedFaults())
+		}
+	})
+}
+
 func TestFixturesAndMintHelpers(t *testing.T) {
 	t.Parallel()
 	if RSA1024().rsa.N.BitLen() != 1024 {
@@ -256,6 +412,9 @@ func TestFixturesAndMintHelpers(t *testing.T) {
 	if P256().ec.Curve != elliptic.P256() || P384().ec.Curve != elliptic.P384() || P521().ec.Curve != elliptic.P521() {
 		t.Fatal("EC curve mismatch")
 	}
+	if P384Alt().ec.Curve != elliptic.P384() || P521Alt().ec.Curve != elliptic.P521() {
+		t.Fatal("EC alt curve mismatch")
+	}
 	p1, err := P256().ec.PublicKey.Bytes()
 	if err != nil {
 		t.Fatalf("P256 Bytes: %v", err)
@@ -266,6 +425,28 @@ func TestFixturesAndMintHelpers(t *testing.T) {
 	}
 	if bytes.Equal(p1, p2) {
 		t.Fatal("P256 and P256Alt must differ")
+	}
+	p384a, err := P384().ec.PublicKey.Bytes()
+	if err != nil {
+		t.Fatalf("P384 Bytes: %v", err)
+	}
+	p384b, err := P384Alt().ec.PublicKey.Bytes()
+	if err != nil {
+		t.Fatalf("P384Alt Bytes: %v", err)
+	}
+	if bytes.Equal(p384a, p384b) {
+		t.Fatal("P384 and P384Alt must differ")
+	}
+	p521a, err := P521().ec.PublicKey.Bytes()
+	if err != nil {
+		t.Fatalf("P521 Bytes: %v", err)
+	}
+	p521b, err := P521Alt().ec.PublicKey.Bytes()
+	if err != nil {
+		t.Fatalf("P521Alt Bytes: %v", err)
+	}
+	if bytes.Equal(p521a, p521b) {
+		t.Fatal("P521 and P521Alt must differ")
 	}
 
 	tok, err := MintJWT(P256(), "ES256", opt.Some("k"), map[string]any{"iss": "i"})

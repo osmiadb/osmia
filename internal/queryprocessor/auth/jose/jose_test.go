@@ -3,6 +3,7 @@ package jose
 import (
 	"bytes"
 	"crypto"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -61,10 +62,10 @@ func TestAllNineAlgorithmsVerifyAndRejectTampering(t *testing.T) {
 		{"PS384", jwkstest.RSA3072().WithKID("k5"), jwkstest.RSA2048().WithKID("k5")},
 		{"PS512", jwkstest.RSA4096().WithKID("k6"), jwkstest.RSA3072().WithKID("k6")},
 		{"ES256", jwkstest.P256().WithKID("k7"), jwkstest.P256Alt().WithKID("k7")},
-		{"ES384", jwkstest.P384().WithKID("k8"), jwkstest.P384().WithKID("k8")},
-		{"ES512", jwkstest.P521().WithKID("k9"), jwkstest.P521().WithKID("k9")},
+		{"ES384", jwkstest.P384().WithKID("k8"), jwkstest.P384Alt().WithKID("k8")},
+		{"ES512", jwkstest.P521().WithKID("k9"), jwkstest.P521Alt().WithKID("k9")},
 	}
-	for i, tc := range cases {
+	for _, tc := range cases {
 		t.Run(tc.alg, func(t *testing.T) {
 			t.Parallel()
 			alg, ok := ParseAlg(tc.alg)
@@ -109,16 +110,14 @@ func TestAllNineAlgorithmsVerifyAndRejectTampering(t *testing.T) {
 				t.Fatalf("VerifySignature accepted mismatched alg %v", otherAlg)
 			}
 
-			// Wrong key fails (skip ES384/ES512 which have only one fixture key; use flipped payload).
-			if i != 7 && i != 8 {
-				wrongKS := mustDecodeJWKS(t, mustEncodeJWKS(t, tc.wrong.WithAlg(tc.alg).PublicJWK()))
-				wrongMatches := wrongKS.Match(hdr.Alg, hdr.KeyID)
-				if len(wrongMatches) != 1 {
-					t.Fatalf("wrong Match returned %d keys", len(wrongMatches))
-				}
-				if tok.VerifySignature(wrongMatches[0], hdr.Alg) {
-					t.Fatalf("VerifySignature accepted wrong key for %s", tc.alg)
-				}
+			// Wrong key fails for all nine algorithms including ES384 and ES512.
+			wrongKS := mustDecodeJWKS(t, mustEncodeJWKS(t, tc.wrong.WithAlg(tc.alg).PublicJWK()))
+			wrongMatches := wrongKS.Match(hdr.Alg, hdr.KeyID)
+			if len(wrongMatches) != 1 {
+				t.Fatalf("wrong Match returned %d keys", len(wrongMatches))
+			}
+			if tok.VerifySignature(wrongMatches[0], hdr.Alg) {
+				t.Fatalf("VerifySignature accepted wrong key for %s", tc.alg)
 			}
 
 			// Single-byte flip in signature fails.
@@ -495,7 +494,23 @@ func TestClaimsAndExactNumericDate(t *testing.T) {
 			t.Fatalf("Audiences(%s) = (%v, true), want false", audJSON, got)
 		}
 	}
-	for _, rcJSON := range []string{`""`, `[]`, `["ok",""]`, `["ok",1]`, `123`, `null`, `{}`} {
+	for _, rcCase := range []struct {
+		raw  string
+		want []string
+	}{
+		{`""`, []string{""}},
+		{`["ok",""]`, []string{"ok", ""}},
+	} {
+		u, err := ParseUnverifiedJWT(jwkstest.MintRawJWT(hdr, []byte(`{"r":`+rcCase.raw+`}`), nil))
+		if err != nil {
+			t.Fatalf("ParseUnverifiedJWT(r=%s): %v", rcCase.raw, err)
+		}
+		got, err := u.RoleClaim("r")
+		if err != nil || !slices.Equal(got, rcCase.want) {
+			t.Fatalf("RoleClaim(%s) = (%v, %v), want (%v, nil)", rcCase.raw, got, err, rcCase.want)
+		}
+	}
+	for _, rcJSON := range []string{`[]`, `["ok",1]`, `123`, `null`, `{}`} {
 		u, err := ParseUnverifiedJWT(jwkstest.MintRawJWT(hdr, []byte(`{"r":`+rcJSON+`}`), nil))
 		if err != nil {
 			t.Fatalf("ParseUnverifiedJWT(r=%s): %v", rcJSON, err)
@@ -669,18 +684,76 @@ func TestDecodeJWKSValidationSkippingAndMatch(t *testing.T) {
 	// 2047-bit RSA modulus is skipped cleanly (not an error).
 	mod2047 := make([]byte, 256)
 	mod2047[0] = 0x7f
+	mod2047[len(mod2047)-1] = 0x01
 	jwk2047 := jwkstest.JWK{Kty: "RSA", N: base64.RawURLEncoding.EncodeToString(mod2047), E: "AQAB"}
 	if ks2047 := mustDecodeJWKS(t, mustEncodeJWKS(t, jwk2047)); ks2047.Len() != 0 {
 		t.Fatalf("2047-bit RSA key was kept: Len() = %d", ks2047.Len())
 	}
 
-	// Malformed RSA/EC coordinates and malformed JWKS documents fail with error.
+	// Exact MaxRSABits (8192-bit) odd RSA modulus is accepted.
+	mod8192 := make([]byte, 1024)
+	mod8192[0] = 0x80
+	mod8192[len(mod8192)-1] = 0x01
+	jwk8192 := jwkstest.JWK{Kty: "RSA", KID: "rsa-8192", N: base64.RawURLEncoding.EncodeToString(mod8192), E: "AQAB"}
+	if ks8192 := mustDecodeJWKS(t, mustEncodeJWKS(t, jwk8192)); ks8192.Len() != 1 {
+		t.Fatalf("8192-bit RSA key was not kept: Len() = %d", ks8192.Len())
+	}
+
+	// Oversized RSA moduli (8193, 16384, 262144 bits) and well-formed odd
+	// exponents > math.MaxInt32 are skipped cleanly beside a valid key.
+	mod8193 := make([]byte, 1025)
+	mod8193[0] = 0x01
+	mod8193[len(mod8193)-1] = 0x01
+	mod16384 := make([]byte, 2048)
+	mod16384[0] = 0x80
+	mod16384[len(mod16384)-1] = 0x01
+	mod262144 := make([]byte, 32768)
+	mod262144[0] = 0x80
+	mod262144[len(mod262144)-1] = 0x01
 	nBytes := jwkstest.RSA2048().PublicJWK().N
+	hugeOddE := base64.RawURLEncoding.EncodeToString([]byte{0x01, 0x00, 0x00, 0x00, 0x01})
+	int32OverflowOddE := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(math.MaxInt32) + 2).Bytes())
+	skipCases := []jwkstest.JWK{
+		{Kty: "RSA", KID: "rsa-8193", N: base64.RawURLEncoding.EncodeToString(mod8193), E: "AQAB"},
+		{Kty: "RSA", KID: "rsa-16384", N: base64.RawURLEncoding.EncodeToString(mod16384), E: "AQAB"},
+		{Kty: "RSA", KID: "rsa-262144", N: base64.RawURLEncoding.EncodeToString(mod262144), E: "AQAB"},
+		{Kty: "RSA", KID: "rsa-huge-odd-e", N: nBytes, E: hugeOddE},
+		{Kty: "RSA", KID: "rsa-overflow-odd-e", N: nBytes, E: int32OverflowOddE},
+	}
+	for i, skip := range skipCases {
+		gotKS := mustDecodeJWKS(t, mustEncodeJWKS(t, skip, rsa2048))
+		if gotKS.Len() != 1 || len(gotKS.Match(AlgRS256, opt.Some("rsa-sig"))) != 1 {
+			t.Fatalf("skip case %d (%s): Len() = %d, want valid sibling key to survive", i, skip.KID, gotKS.Len())
+		}
+	}
+	// Direct PublicKey.Valid and VerifySignature also reject oversized RSA moduli.
+	oversizedPub := PublicKey{material: rsaKeyMaterial{n: mod262144, e: 65537}}
+	if oversizedPub.Valid() || oversizedPub.CompatibleWith(AlgRS256) {
+		t.Fatal("oversized 262144-bit PublicKey must fail Valid and CompatibleWith")
+	}
+	rawRS256, err := jwkstest.MintJWT(jwkstest.RSA2048().WithKID("k1"), "RS256", opt.Some("k1"), baseClaims())
+	if err != nil {
+		t.Fatalf("MintJWT: %v", err)
+	}
+	rsTok, err := ParseUnverifiedJWT(rawRS256)
+	if err != nil {
+		t.Fatalf("ParseUnverifiedJWT: %v", err)
+	}
+	if rsTok.VerifySignature(oversizedPub, AlgRS256) {
+		t.Fatal("VerifySignature accepted oversized 262144-bit RSA key")
+	}
+
+	// Malformed RSA/EC coordinates and malformed JWKS documents fail with error.
 	rawN, _ := base64.RawURLEncoding.Strict().DecodeString(nBytes)
+	evenN := slices.Clone(rawN)
+	evenN[len(evenN)-1] &^= 0x01
 	leadingZeroN := base64.RawURLEncoding.EncodeToString(append([]byte{0}, rawN...))
 	leadingZeroE := base64.RawURLEncoding.EncodeToString([]byte{0x00, 0x01, 0x00, 0x01})
-	hugeE := base64.RawURLEncoding.EncodeToString([]byte{0x01, 0x00, 0x00, 0x00, 0x01})
-	int32OverflowE := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(math.MaxInt32) + 2).Bytes())
+	evenLargeE := base64.RawURLEncoding.EncodeToString([]byte{0x80, 0x00, 0x00, 0x00})
+	evenHugeE := base64.RawURLEncoding.EncodeToString([]byte{0x01, 0x00, 0x00, 0x00, 0x00})
+	if (PublicKey{material: rsaKeyMaterial{n: evenN, e: 65537}}).Valid() {
+		t.Fatal("even RSA modulus PublicKey must fail Valid")
+	}
 	p256X := jwkstest.P256().PublicJWK().X
 	p256Y := jwkstest.P256().PublicJWK().Y
 	rawX, _ := base64.RawURLEncoding.Strict().DecodeString(p256X)
@@ -693,12 +766,13 @@ func TestDecodeJWKSValidationSkippingAndMatch(t *testing.T) {
 		{Kty: "RSA", N: "bad!", E: "AQAB"},
 		{Kty: "RSA", N: nBytes, E: "bad!"},
 		{Kty: "RSA", N: leadingZeroN, E: "AQAB"},
+		{Kty: "RSA", N: base64.RawURLEncoding.EncodeToString(evenN), E: "AQAB"},
 		{Kty: "RSA", N: nBytes, E: leadingZeroE},
 		{Kty: "RSA", N: nBytes, E: base64.RawURLEncoding.EncodeToString([]byte{1})},
 		{Kty: "RSA", N: nBytes, E: base64.RawURLEncoding.EncodeToString([]byte{2})},
 		{Kty: "RSA", N: nBytes, E: base64.RawURLEncoding.EncodeToString([]byte{4})},
-		{Kty: "RSA", N: nBytes, E: hugeE},
-		{Kty: "RSA", N: nBytes, E: int32OverflowE},
+		{Kty: "RSA", N: nBytes, E: evenLargeE},
+		{Kty: "RSA", N: nBytes, E: evenHugeE},
 		{Kty: "RSA", N: nBytes},
 		{Kty: "RSA", E: "AQAB"},
 		{Kty: "EC", Crv: "P-256", X: p256X},
@@ -783,5 +857,184 @@ func TestZeroValuesFailClosed(t *testing.T) {
 	// Ensure json.Marshal still produces clean JWKS from JWK structs used above.
 	if _, err := json.Marshal(jwkstest.P256().PublicJWK()); err != nil {
 		t.Fatalf("json.Marshal JWK: %v", err)
+	}
+}
+
+func TestRFCVectors(t *testing.T) {
+	t.Parallel()
+
+	// RFC 7515 Appendix A.2 (RS256).
+	t.Run("RFC7515_A2_RS256", func(t *testing.T) {
+		t.Parallel()
+		const token = "eyJhbGciOiJSUzI1NiJ9." +
+			"eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ." +
+			"cC4hiUPoj9Eetdgtv3hF80EGrhuB__dzERat0XF9g2VtQgr9PJbu3XOiZj5RZmh7" +
+			"AAuHIm4Bh-0Qc_lF5YKt_O8W2Fp5jujGbds9uJdbF9CUAr7t1dnZcAcQjbKBYNX4" +
+			"BAynRFdiuB--f_nZLgrnbyTyWzO75vRK5h6xBArLIARNPvkSjtQBMHlb1L07Qe7K" +
+			"0GarZRmB_eSN9383LcOLn6_dO--xi12jzDwusC-eOkHWEsqtFZESc6BfI7noOPqv" +
+			"hJ1phCnvWh6IeYI2w9QOYEUipUTI8np6LbgGY9Fs98rqVt5AXLIhWkWywlVmtVrB" +
+			"p0igcN_IoypGlUPQGe77Rw"
+		const mod = "ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddx" +
+			"HmfHQp-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMs" +
+			"D1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSH" +
+			"SXndS5z5rexMdbBYUsLA9e-KXBdQOS-UTo7WTBEMa2R2CapHg665xsmtdV" +
+			"MTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-DWNmoudF8" +
+			"NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ"
+		ks := mustDecodeJWKS(t, mustEncodeJWKS(t, jwkstest.JWK{Kty: "RSA", N: mod, E: "AQAB"}))
+		tok, err := ParseUnverifiedJWT(token)
+		if err != nil {
+			t.Fatalf("ParseUnverifiedJWT: %v", err)
+		}
+		hdr, err := tok.CheckHeader()
+		if err != nil || hdr.Alg != AlgRS256 {
+			t.Fatalf("CheckHeader = (%+v, %v), want RS256", hdr, err)
+		}
+		matches := ks.Match(hdr.Alg, hdr.KeyID)
+		if len(matches) != 1 || !tok.VerifySignature(matches[0], AlgRS256) {
+			t.Fatal("RFC 7515 A.2 RS256 signature did not verify")
+		}
+		if iss, ok := tok.Issuer(); !ok || iss != "joe" {
+			t.Fatalf("Issuer = (%q, %v), want (\"joe\", true)", iss, ok)
+		}
+		exp, err := tok.Exp()
+		if err != nil || !exp.Equal(time.Unix(1300819380, 0).UTC()) {
+			t.Fatalf("Exp = (%v, %v), want 1300819380", exp, err)
+		}
+	})
+
+	// RFC 7515 Appendix A.3 (ES256).
+	t.Run("RFC7515_A3_ES256", func(t *testing.T) {
+		t.Parallel()
+		const token = "eyJhbGciOiJFUzI1NiJ9." +
+			"eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ." +
+			"DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q"
+		ks := mustDecodeJWKS(t, mustEncodeJWKS(t, jwkstest.JWK{
+			Kty: "EC",
+			Crv: "P-256",
+			X:   "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+			Y:   "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0",
+		}))
+		tok, err := ParseUnverifiedJWT(token)
+		if err != nil {
+			t.Fatalf("ParseUnverifiedJWT: %v", err)
+		}
+		hdr, err := tok.CheckHeader()
+		if err != nil || hdr.Alg != AlgES256 {
+			t.Fatalf("CheckHeader = (%+v, %v), want ES256", hdr, err)
+		}
+		matches := ks.Match(hdr.Alg, hdr.KeyID)
+		if len(matches) != 1 || !tok.VerifySignature(matches[0], AlgES256) {
+			t.Fatal("RFC 7515 A.3 ES256 signature did not verify")
+		}
+	})
+
+	// RFC 7515 Appendix A.4 (ES512). Its payload is raw text ("Payload"), so
+	// ParseUnverifiedJWT must reject it while the underlying P-521 signature
+	// verifies against the appendix key.
+	t.Run("RFC7515_A4_ES512", func(t *testing.T) {
+		t.Parallel()
+		const (
+			hdrB64     = "eyJhbGciOiJFUzUxMiJ9"
+			payloadB64 = "UGF5bG9hZA"
+			sigB64     = "AdwMgeerwtHoh-l192l60hp9wAHZFVJbLfD_UxMi70cwnZOYaRI1bKPWROc-mZZqwqT2SI-KGDKB34XO0aw_7XdtAG8GaSwFKdCAPZgoXD2YBJZCPEX3xKpRwcdOO8KpEHwJjyqOgzDO7iKvU8vcnwNrmxYbSW9ERBXukOXolLzeO_Jn"
+		)
+		const token = hdrB64 + "." + payloadB64 + "." + sigB64
+		if _, err := ParseUnverifiedJWT(token); err == nil {
+			t.Fatal("ParseUnverifiedJWT accepted RFC 7515 A.4 non-JSON payload")
+		}
+		ks := mustDecodeJWKS(t, mustEncodeJWKS(t, jwkstest.JWK{
+			Kty: "EC",
+			Crv: "P-521",
+			X:   "AekpBQ8ST8a8VcfVOTNl353vSrDCLLJXmPk06wTjxrrjcBpXp5EOnYG_NjFZ6OvLFV1jSfS9tsz4qUxcWceqwQGk",
+			Y:   "ADSmRA43Z1DSNx_RvcLI87cdL07l6jQyyBXMoxVg_l2Th-x3S1WDhjDly79ajL4Kkd0AZMaZmh9ubmf63e3kyMj2",
+		}))
+		matches := ks.Match(AlgES512, opt.None[string]())
+		if len(matches) != 1 {
+			t.Fatalf("Match(ES512) returned %d keys, want 1", len(matches))
+		}
+		sig, err := strictDecodeBase64URL(sigB64, false)
+		if err != nil {
+			t.Fatalf("decode A.4 sig: %v", err)
+		}
+		if !verifyAlgSignature(matches[0], AlgES512, hdrB64+"."+payloadB64, sig) {
+			t.Fatal("RFC 7515 A.4 ES512 signature did not verify")
+		}
+		sig[len(sig)-1] ^= 0x01
+		if verifyAlgSignature(matches[0], AlgES512, hdrB64+"."+payloadB64, sig) {
+			t.Fatal("tampered RFC 7515 A.4 ES512 signature verified")
+		}
+	})
+
+	// RFC 7519 Section 6.1 (unsecured JWT with alg:"none").
+	t.Run("RFC7519_6_1_None", func(t *testing.T) {
+		t.Parallel()
+		const token = "eyJhbGciOiJub25lIn0." +
+			"eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ."
+		tok, err := ParseUnverifiedJWT(token)
+		if err != nil {
+			t.Fatalf("ParseUnverifiedJWT(RFC 7519 6.1): %v", err)
+		}
+		if iss, ok := tok.Issuer(); !ok || iss != "joe" {
+			t.Fatalf("Issuer = (%q, %v), want (\"joe\", true)", iss, ok)
+		}
+		if _, err := tok.CheckHeader(); err == nil {
+			t.Fatal("CheckHeader accepted RFC 7519 6.1 alg:none token")
+		}
+	})
+}
+
+func TestECDSASignatureRSBoundaries(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		alg   string
+		key   jwkstest.SigningKey
+		curve elliptic.Curve
+	}{
+		{"ES256", jwkstest.P256().WithKID("e"), elliptic.P256()},
+		{"ES384", jwkstest.P384().WithKID("e"), elliptic.P384()},
+		{"ES512", jwkstest.P521().WithKID("e"), elliptic.P521()},
+	} {
+		t.Run(tc.alg, func(t *testing.T) {
+			t.Parallel()
+			alg, _ := ParseAlg(tc.alg)
+			ks := mustDecodeJWKS(t, mustEncodeJWKS(t, tc.key.PublicJWK()))
+			pub := ks.Match(alg, opt.Some("e"))[0]
+			hdr := []byte(`{"alg":"` + tc.alg + `","kid":"e"}`)
+			payload := []byte(`{"iss":"i","aud":"a","sub":"s","exp":1900000000}`)
+
+			validRaw, err := jwkstest.SignJWT(tc.key, tc.alg, hdr, payload)
+			if err != nil {
+				t.Fatalf("SignJWT: %v", err)
+			}
+			parts := strings.Split(validRaw, ".")
+			validSig, err := strictDecodeBase64URL(parts[2], false)
+			if err != nil {
+				t.Fatalf("decode valid sig: %v", err)
+			}
+			half := alg.rawSigLen() / 2
+			zero := make([]byte, half)
+			orderBytes := make([]byte, half)
+			tc.curve.Params().N.FillBytes(orderBytes)
+
+			cases := []struct {
+				name string
+				r, s []byte
+			}{
+				{"r=0", zero, validSig[half:]},
+				{"s=0", validSig[:half], zero},
+				{"r=N", orderBytes, validSig[half:]},
+				{"s=N", validSig[:half], orderBytes},
+			}
+			for _, bc := range cases {
+				sig := append(slices.Clone(bc.r), bc.s...)
+				tok, err := ParseUnverifiedJWT(jwkstest.MintRawJWT(hdr, payload, sig))
+				if err != nil {
+					t.Fatalf("%s: ParseUnverifiedJWT: %v", bc.name, err)
+				}
+				if tok.VerifySignature(pub, alg) {
+					t.Fatalf("%s: VerifySignature accepted boundary %s signature", bc.name, tc.alg)
+				}
+			}
+		})
 	}
 }

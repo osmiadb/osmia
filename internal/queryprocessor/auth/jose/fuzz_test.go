@@ -1,6 +1,7 @@
 package jose
 
 import (
+	"encoding/base64"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/opt"
@@ -71,6 +72,17 @@ func FuzzDecodeJWKS(f *testing.F) {
 		jwkstest.RSA1024().WithKID("small").PublicJWK(),
 		jwkstest.RSA2048Alt().WithKID("enc").WithUse("enc").PublicJWK(),
 	); err == nil {
+		seeds = append(seeds, doc)
+	}
+	oversizedN := make([]byte, 2048) // 16384-bit odd RSA modulus
+	oversizedN[0] = 0x80
+	oversizedN[len(oversizedN)-1] = 0x01
+	if doc, err := jwkstest.EncodeJWKS(jwkstest.JWK{
+		Kty: "RSA",
+		KID: "huge-n",
+		N:   base64.RawURLEncoding.EncodeToString(oversizedN),
+		E:   "AQAB",
+	}); err == nil {
 		seeds = append(seeds, doc)
 	}
 	for _, s := range seeds {

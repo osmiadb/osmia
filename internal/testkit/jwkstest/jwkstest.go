@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -46,7 +47,7 @@ type Fault interface {
 type faultOK struct{}
 
 func (faultOK) sealedFault() {}
-func (faultOK) serve(w http.ResponseWriter, _ *http.Request, s *Server) {
+func (faultOK) serve(w http.ResponseWriter, r *http.Request, s *Server) {
 	doc := s.jwks.Load()
 	var body []byte
 	if doc != nil {
@@ -55,7 +56,7 @@ func (faultOK) serve(w http.ResponseWriter, _ *http.Request, s *Server) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write(body); err != nil {
-		s.recordErr(err)
+		s.recordWriteErr(r, err)
 	}
 }
 
@@ -87,18 +88,18 @@ func (faultHangUntilCancel) serve(_ http.ResponseWriter, r *http.Request, s *Ser
 type faultDisconnectMidBody struct{}
 
 func (faultDisconnectMidBody) sealedFault() {}
-func (faultDisconnectMidBody) serve(w http.ResponseWriter, _ *http.Request, s *Server) {
+func (faultDisconnectMidBody) serve(w http.ResponseWriter, r *http.Request, s *Server) {
 	s.witnessedFaults.Add(1)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Length", "256")
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write([]byte(`{"keys":[{"kty":`)); err != nil {
-		s.recordErr(err)
+		s.recordWriteErr(r, err)
 		return
 	}
 	rc := http.NewResponseController(w)
 	if err := rc.Flush(); err != nil {
-		s.recordErr(err)
+		s.recordWriteErr(r, err)
 		return
 	}
 	conn, _, err := rc.Hijack()
@@ -114,7 +115,7 @@ func (faultDisconnectMidBody) serve(w http.ResponseWriter, _ *http.Request, s *S
 type faultOversizeBody struct{ size int }
 
 func (faultOversizeBody) sealedFault() {}
-func (f faultOversizeBody) serve(w http.ResponseWriter, _ *http.Request, s *Server) {
+func (f faultOversizeBody) serve(w http.ResponseWriter, r *http.Request, s *Server) {
 	s.witnessedFaults.Add(1)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -123,12 +124,12 @@ func (f faultOversizeBody) serve(w http.ResponseWriter, _ *http.Request, s *Serv
 	const suffix = `]}`
 	if n < len(prefix)+len(suffix) {
 		if _, err := w.Write(bytes.Repeat([]byte{' '}, n)); err != nil {
-			s.recordErr(err)
+			s.recordWriteErr(r, err)
 		}
 		return
 	}
 	if _, err := w.Write([]byte(prefix)); err != nil {
-		s.recordErr(err)
+		s.recordWriteErr(r, err)
 		return
 	}
 	rem := n - len(prefix) - len(suffix)
@@ -136,25 +137,25 @@ func (f faultOversizeBody) serve(w http.ResponseWriter, _ *http.Request, s *Serv
 	for rem > 0 {
 		step := min(rem, len(chunk))
 		if _, err := w.Write(chunk[:step]); err != nil {
-			s.recordErr(err)
+			s.recordWriteErr(r, err)
 			return
 		}
 		rem -= step
 	}
 	if _, err := w.Write([]byte(suffix)); err != nil {
-		s.recordErr(err)
+		s.recordWriteErr(r, err)
 	}
 }
 
 type faultRawBody struct{ body []byte }
 
 func (faultRawBody) sealedFault() {}
-func (f faultRawBody) serve(w http.ResponseWriter, _ *http.Request, s *Server) {
+func (f faultRawBody) serve(w http.ResponseWriter, r *http.Request, s *Server) {
 	s.witnessedFaults.Add(1)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write(f.body); err != nil {
-		s.recordErr(err)
+		s.recordWriteErr(r, err)
 	}
 }
 
@@ -191,6 +192,7 @@ type Server struct {
 	caCertPEM []byte
 
 	srv        *http.Server
+	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
 	jwks            atomic.Pointer[jwksDoc]
@@ -244,6 +246,7 @@ func startServer(ln net.Listener, url string, caPool *x509.CertPool, caPEM []byt
 		url:        url,
 		caPool:     caPool,
 		caCertPEM:  bytes.Clone(caPEM),
+		baseCtx:    baseCtx,
 		baseCancel: baseCancel,
 	}
 	s.SetJWKS(initialJWKS)
@@ -293,6 +296,20 @@ func (s *Server) recordErr(err error) {
 	s.mu.Unlock()
 }
 
+func (s *Server) recordWriteErr(r *http.Request, err error) {
+	if err == nil {
+		return
+	}
+	if errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		r.Context().Err() != nil ||
+		s.baseCtx.Err() != nil {
+		return
+	}
+	s.recordErr(err)
+}
+
 // URL returns the full JWKS endpoint URL of s.
 func (s *Server) URL() string { return s.url }
 
@@ -328,11 +345,11 @@ func (s *Server) WitnessedFaults() int64 { return s.witnessedFaults.Load() }
 // errors. Calling Close more than once returns the same result.
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
-		s.baseCancel()
 		closeErr := s.srv.Close()
 		s.mu.Lock()
 		s.closed = true
 		s.mu.Unlock()
+		s.baseCancel()
 		s.serveWG.Wait()
 		s.handlerWG.Wait()
 		s.mu.Lock()

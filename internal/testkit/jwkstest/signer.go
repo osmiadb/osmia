@@ -32,7 +32,9 @@ const (
 	fixtureP256       = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgf7+x0An9Xl5+7T2fEYXzDYkHQYiYYa8ozSE1kseST1qhRANCAARdKPwuAanX3tj5HdWbEWnjuEduVfn/9jmlxFwxuOWpse/5iIzJDJ9g4U1EDS86xXJmTSWMaRAmNDOTMgXgCXdO"
 	fixtureP256Alt    = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgwQAy+/PMkSgDeXGhpUX40vmpxZ6ccizOV8fEUmmyuwqhRANCAATJXx/fFjgs9Qfe1fE8sZPk73mxBpEqexNFkiSaPC+CsiKUb2AR7jgg1FjS5OsMnbTPIzDcJOskmJ0iujxABhf0"
 	fixtureP384       = "MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDCG07RMlWD95QC1BPFHSyZZU5rJqpJZ13Lb+UnnN9uD/bb1sHCyrCs8CmKR7BEdFbehZANiAAQknq+3bAwmQspbd+UnWf9TK/DhDyESfTyLafHlgJfeXnvXpvUX8u5v2kz1ZhyfOdeLduXV9HOgzpKJFeIgyimoAQ1mreVdCyDq1bLmTSlwyNLkFbkICPAGOVf1yEqsQp4="
+	fixtureP384Alt    = "MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDBgjuv7tbseKUp700h8SqTOuLgKy00sYR31DkB8Bna8X0g2Yjawt+o0bm5geD8Qv6WhZANiAASnRw2rUWRdzYsKunHUK6VbACh8+aCEuDKa+vxHeHhwlm1iKLX4dV89+vI94JWVUYkhBxWcHP2VX8g9/41lD4wshQPyi8VBTP1U2NZfZegU8d6X16VTgfq+wT1o81lzZ9E="
 	fixtureP521       = "MIHuAgEAMBAGByqGSM49AgEGBSuBBAAjBIHWMIHTAgEBBEIBP+Jbo1/jOJbBKZcChXIqbeokiixKuPzY7rjIkyn+jwITWgh8/1k6n0Czt7Ld/2kMlcJ5W5JTsgySKjSowXUU+D+hgYkDgYYABAGqwglN5esVP+sHBNY7tFoHbrJY2ZkJzfvCY3O4ifSyxhhz9jzciM3W4uBA4nGqNeyA33UujlAXm3OmHOctae/kcwGPhEzcsZHN6qL0Xolvb9YLDmrrvclDPmE9rrIluiOAU1Jh102FAZljIzC/Sc477pPCeG/MYX7m7+uykbwvkRCKjg=="
+	fixtureP521Alt    = "MIHuAgEAMBAGByqGSM49AgEGBSuBBAAjBIHWMIHTAgEBBEIA2wGyVnAJfsFzogaFQZtaXAa4HcIBbafZdik1fWANB55/7ew8Ji5TaEfLnkbALSrMVE2AMyjB7ZgMc549eLbnarOhgYkDgYYABAGm1Mp1laVymAM0wXuxqLK8GKSoD6cKNA9z69rNRwu16ew3tgMkBgQlvuqDFAXrs6DS2d1ufLUN7751ijOzKxiOWwBMSqniWaVyGey477XISZP6ldid0Yf2Iya9v8m9ByhpbJJUaPXkJt+XMcY9Sa4d0GDc2nE5i+wvDlQNZe4O70zplg=="
 )
 
 // SigningKey holds a deterministic test private key together with optional JWK
@@ -70,8 +72,14 @@ func P256Alt() SigningKey { return mustLoadEC(fixtureP256Alt) }
 // P384 returns the deterministic P-384 ECDSA test fixture.
 func P384() SigningKey { return mustLoadEC(fixtureP384) }
 
+// P384Alt returns a second deterministic P-384 ECDSA test fixture.
+func P384Alt() SigningKey { return mustLoadEC(fixtureP384Alt) }
+
 // P521 returns the deterministic P-521 ECDSA test fixture.
 func P521() SigningKey { return mustLoadEC(fixtureP521) }
+
+// P521Alt returns a second deterministic P-521 ECDSA test fixture.
+func P521Alt() SigningKey { return mustLoadEC(fixtureP521Alt) }
 
 func mustLoadRSA(b64 string) SigningKey {
 	key, err := parseFixture(b64)

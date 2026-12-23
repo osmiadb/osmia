@@ -32,22 +32,6 @@ var pow10 = [12]uint64{
 	100_000_000_000,
 }
 
-type algState uint8
-
-const (
-	algMissing algState = iota
-	algUnsupported
-	algValid
-)
-
-type kidState uint8
-
-const (
-	kidAbsent kidState = iota
-	kidInvalid
-	kidValid
-)
-
 // Header holds the validated JWS protected header parameters needed for key
 // selection and signature verification.
 type Header struct {
@@ -61,11 +45,7 @@ type UnverifiedJWT struct {
 	parsed       bool
 	signingInput string
 	sig          []byte
-	algState     algState
-	alg          opt.Val[Alg]
-	hasCrit      bool
-	kidState     kidState
-	kid          opt.Val[string]
+	header       []byte
 	payload      []byte
 }
 
@@ -101,106 +81,13 @@ func ParseUnverifiedJWT(raw string) (UnverifiedJWT, error) {
 	if err := validateJSONObject(payloadBytes); err != nil {
 		return UnverifiedJWT{}, err
 	}
-	hdr := parseHeaderFields(headerBytes)
 	return UnverifiedJWT{
 		parsed:       true,
 		signingInput: strings.Clone(raw[:len(p1)+1+len(p2)]),
 		sig:          sigBytes,
-		algState:     hdr.algState,
-		alg:          hdr.alg,
-		hasCrit:      hdr.hasCrit,
-		kidState:     hdr.kidState,
-		kid:          hdr.kid,
+		header:       headerBytes,
 		payload:      payloadBytes,
 	}, nil
-}
-
-type parsedHeader struct {
-	algState algState
-	alg      opt.Val[Alg]
-	hasCrit  bool
-	kidState kidState
-	kid      opt.Val[string]
-}
-
-func parseHeaderFields(raw []byte) parsedHeader {
-	var h parsedHeader
-	dec := jsontext.NewDecoder(bytes.NewBuffer(raw))
-	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != jsontext.KindBeginObject {
-		return h
-	}
-	for dec.PeekKind() != jsontext.KindEndObject {
-		nameTok, err := dec.ReadToken()
-		if err != nil || nameTok.Kind() != jsontext.KindString {
-			return h
-		}
-		switch nameTok.String() {
-		case "alg":
-			tok, err := dec.ReadToken()
-			if err != nil {
-				return h
-			}
-			if tok.Kind() != jsontext.KindString {
-				h.algState = algUnsupported
-				if tok.Kind() == jsontext.KindBeginObject || tok.Kind() == jsontext.KindBeginArray {
-					skipContainerRemainder(dec)
-				}
-				continue
-			}
-			if a, ok := ParseAlg(tok.String()); ok {
-				h.algState = algValid
-				h.alg = opt.Some(a)
-			} else {
-				h.algState = algUnsupported
-			}
-		case "crit":
-			h.hasCrit = true
-			if err := dec.SkipValue(); err != nil {
-				return h
-			}
-		case "kid":
-			tok, err := dec.ReadToken()
-			if err != nil {
-				return h
-			}
-			if tok.Kind() != jsontext.KindString {
-				h.kidState = kidInvalid
-				if tok.Kind() == jsontext.KindBeginObject || tok.Kind() == jsontext.KindBeginArray {
-					skipContainerRemainder(dec)
-				}
-				continue
-			}
-			id := strings.Clone(tok.String())
-			if id == "" {
-				h.kidState = kidInvalid
-			} else {
-				h.kidState = kidValid
-				h.kid = opt.Some(id)
-			}
-		default:
-			if err := dec.SkipValue(); err != nil {
-				return h
-			}
-		}
-	}
-	return h
-}
-
-func skipContainerRemainder(dec *jsontext.Decoder) {
-	depth := 1
-	for depth > 0 {
-		tok, err := dec.ReadToken()
-		if err != nil {
-			return
-		}
-		switch tok.Kind() {
-		case jsontext.KindBeginObject, jsontext.KindBeginArray:
-			depth++
-		case jsontext.KindEndObject, jsontext.KindEndArray:
-			depth--
-		case jsontext.KindInvalid, jsontext.KindNull, jsontext.KindFalse, jsontext.KindTrue, jsontext.KindString, jsontext.KindNumber:
-		}
-	}
 }
 
 // Issuer returns the non-empty top-level string "iss" claim if present and
@@ -232,7 +119,7 @@ func (j UnverifiedJWT) Audiences() ([]string, bool) {
 	if !ok {
 		return nil, false
 	}
-	return readStringOrStringArray(dec)
+	return readStringOrStringArray(dec, false)
 }
 
 // CheckHeader validates the protected JWS header: "alg" must be one of the
@@ -243,26 +130,59 @@ func (j UnverifiedJWT) CheckHeader() (Header, error) {
 	if !j.parsed {
 		return Header{}, errors.New("jwt is not parsed")
 	}
-	switch j.algState {
-	case algMissing:
+	dec := jsontext.NewDecoder(bytes.NewBuffer(j.header))
+	if tok, err := dec.ReadToken(); err != nil || tok.Kind() != jsontext.KindBeginObject {
+		return Header{}, errors.New("jwt header must be an object")
+	}
+	var alg opt.Val[Alg]
+	var kid opt.Val[string]
+	for dec.PeekKind() != jsontext.KindEndObject {
+		nameTok, err := dec.ReadToken()
+		if err != nil || nameTok.Kind() != jsontext.KindString {
+			return Header{}, errors.New("jwt header member name must be a string")
+		}
+		switch nameTok.String() {
+		case "alg":
+			if dec.PeekKind() != jsontext.KindString {
+				return Header{}, errors.New("jwt header alg is not allowed")
+			}
+			tok, err := dec.ReadToken()
+			if err != nil {
+				return Header{}, errors.New("jwt header alg is not allowed")
+			}
+			a, ok := ParseAlg(tok.String())
+			if !ok {
+				return Header{}, errors.New("jwt header alg is not allowed")
+			}
+			alg = opt.Some(a)
+		case "crit":
+			return Header{}, errors.New("jwt header contains unsupported crit parameter")
+		case "kid":
+			if dec.PeekKind() != jsontext.KindString {
+				return Header{}, errors.New("jwt header kid must be a non-empty string")
+			}
+			tok, err := dec.ReadToken()
+			if err != nil {
+				return Header{}, errors.New("jwt header kid must be a non-empty string")
+			}
+			id := strings.Clone(tok.String())
+			if id == "" {
+				return Header{}, errors.New("jwt header kid must be a non-empty string")
+			}
+			kid = opt.Some(id)
+		default:
+			if err := dec.SkipValue(); err != nil {
+				return Header{}, errors.New("jwt header contains invalid member value")
+			}
+		}
+	}
+	a, ok := alg.Get()
+	if !ok || !a.Valid() {
 		return Header{}, errors.New("jwt header missing alg")
-	case algUnsupported:
-		return Header{}, errors.New("jwt header alg is not allowed")
-	case algValid:
-	}
-	if j.hasCrit {
-		return Header{}, errors.New("jwt header contains unsupported crit parameter")
-	}
-	if j.kidState == kidInvalid {
-		return Header{}, errors.New("jwt header kid must be a non-empty string")
-	}
-	alg, ok := j.alg.Get()
-	if !ok || !alg.Valid() {
-		return Header{}, errors.New("jwt header alg is not allowed")
 	}
 	return Header{
-		Alg:   alg,
-		KeyID: j.kid,
+		Alg:   a,
+		KeyID: kid,
 	}, nil
 }
 
@@ -284,10 +204,11 @@ func (j UnverifiedJWT) Exp() (time.Time, error) {
 	if !j.parsed {
 		return time.Time{}, errors.New("jwt is not parsed")
 	}
-	t, ok, err := j.numericDateClaim("exp")
+	v, err := j.numericDateClaim("exp")
 	if err != nil {
 		return time.Time{}, err
 	}
+	t, ok := v.Get()
 	if !ok {
 		return time.Time{}, errors.New("jwt payload missing exp claim")
 	}
@@ -300,19 +221,12 @@ func (j UnverifiedJWT) Nbf() (opt.Val[time.Time], error) {
 	if !j.parsed {
 		return opt.None[time.Time](), errors.New("jwt is not parsed")
 	}
-	t, ok, err := j.numericDateClaim("nbf")
-	if err != nil {
-		return opt.None[time.Time](), err
-	}
-	if !ok {
-		return opt.None[time.Time](), nil
-	}
-	return opt.Some(t), nil
+	return j.numericDateClaim("nbf")
 }
 
 // RoleClaim reads the exact top-level literal key literalKey from the JWT
-// payload without path splitting. The value must be a non-empty string or a
-// non-empty array of non-empty strings.
+// payload without path splitting. The value must be a string or a non-empty
+// array of strings; empty string values and elements are allowed.
 func (j UnverifiedJWT) RoleClaim(literalKey string) ([]string, error) {
 	if !j.parsed {
 		return nil, errors.New("jwt is not parsed")
@@ -324,9 +238,9 @@ func (j UnverifiedJWT) RoleClaim(literalKey string) ([]string, error) {
 	if !ok {
 		return nil, errors.New("jwt payload missing role claim")
 	}
-	vals, ok := readStringOrStringArray(dec)
+	vals, ok := readStringOrStringArray(dec, true)
 	if !ok {
-		return nil, errors.New("jwt role claim must be a non-empty string or string array")
+		return nil, errors.New("jwt role claim must be a string or non-empty string array")
 	}
 	return vals, nil
 }
@@ -363,20 +277,20 @@ func (j UnverifiedJWT) nonEmptyStringClaim(key string) (string, bool) {
 	return s, true
 }
 
-func (j UnverifiedJWT) numericDateClaim(key string) (time.Time, bool, error) {
+func (j UnverifiedJWT) numericDateClaim(key string) (opt.Val[time.Time], error) {
 	dec, ok := seekTopLevelMember(j.payload, key)
 	if !ok {
-		return time.Time{}, false, nil
+		return opt.None[time.Time](), nil
 	}
 	tok, err := dec.ReadToken()
 	if err != nil || tok.Kind() != jsontext.KindNumber {
-		return time.Time{}, false, errors.New("jwt numeric date claim must be a json number")
+		return opt.None[time.Time](), errors.New("jwt numeric date claim must be a json number")
 	}
 	t, err := parseNumericDate(tok.String())
 	if err != nil {
-		return time.Time{}, false, err
+		return opt.None[time.Time](), err
 	}
-	return t, true, nil
+	return opt.Some(t), nil
 }
 
 // parseNumericDate converts a validated JSON number token into a UTC time.Time

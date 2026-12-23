@@ -8,10 +8,10 @@
 //     value is invalid and rejected by every function and method.
 //   - PublicKey and KeySet are immutable value types holding no
 //     crypto.PublicKey interface and no pointer inside opt.Val. Only
-//     DecodeJWKS constructs a valid PublicKey, after validating RSA key size
-//     (>= MinRSABits) and canonical unsigned big-endian coordinates or fixed
-//     curve coordinate lengths and on-curve membership for P-256, P-384, and
-//     P-521.
+//     DecodeJWKS constructs a valid PublicKey, after validating odd RSA
+//     modulus, RSA key size (>= MinRSABits and <= MaxRSABits), and canonical
+//     unsigned big-endian coordinates or fixed curve coordinate lengths and
+//     on-curve membership for P-256, P-384, and P-521.
 //   - Every untrusted JSON document (JWS header, JWT payload, and JWKS body)
 //     is validated before use with encoding/json/jsontext.Decoder for valid
 //     UTF-8, a top-level JSON object, zero duplicate member names at any
@@ -28,9 +28,6 @@ package jose
 import (
 	"bytes"
 	"crypto"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
@@ -38,7 +35,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"strings"
 	"unicode/utf8"
 )
@@ -46,6 +42,8 @@ import (
 const (
 	// MinRSABits is the minimum accepted RSA modulus bit length.
 	MinRSABits = 2048
+	// MaxRSABits is the maximum accepted RSA modulus bit length.
+	MaxRSABits = 8192
 	// MaxJSONDepth is the maximum allowed nesting depth of JSON objects and
 	// arrays in a JWS header, JWT payload, or JWKS document.
 	MaxJSONDepth = 100
@@ -203,63 +201,11 @@ func verifyAlgSignature(key PublicKey, alg Alg, signingInput string, sig []byte)
 	if !alg.Valid() || !key.CompatibleWith(alg) || len(sig) == 0 {
 		return false
 	}
-	h := alg.hash()
 	digest, ok := hashSigningInput(alg, signingInput)
 	if !ok {
 		return false
 	}
-	switch alg {
-	case AlgRS256, AlgRS384, AlgRS512:
-		pub := rsa.PublicKey{
-			N: new(big.Int).SetBytes(key.rsaN),
-			E: key.rsaE,
-		}
-		return rsa.VerifyPKCS1v15(&pub, h, digest, sig) == nil
-	case AlgPS256, AlgPS384, AlgPS512:
-		pub := rsa.PublicKey{
-			N: new(big.Int).SetBytes(key.rsaN),
-			E: key.rsaE,
-		}
-		return rsa.VerifyPSS(&pub, h, digest, sig, &rsa.PSSOptions{
-			SaltLength: rsa.PSSSaltLengthEqualsHash,
-		}) == nil
-	case AlgES256, AlgES384, AlgES512:
-		wantLen := alg.rawSigLen()
-		if len(sig) != wantLen {
-			return false
-		}
-		curve, ok := ellipticCurve(key.curve)
-		if !ok {
-			return false
-		}
-		pub, err := ecdsa.ParseUncompressedPublicKey(curve, key.uncompressedEC())
-		if err != nil {
-			return false
-		}
-		half := wantLen / 2
-		r := new(big.Int).SetBytes(sig[:half])
-		s := new(big.Int).SetBytes(sig[half:])
-		return ecdsa.Verify(pub, digest, r, s)
-	case algInvalid:
-		return false
-	default:
-		return false
-	}
-}
-
-func ellipticCurve(c Curve) (elliptic.Curve, bool) {
-	switch c {
-	case CurveP256:
-		return elliptic.P256(), true
-	case CurveP384:
-		return elliptic.P384(), true
-	case CurveP521:
-		return elliptic.P521(), true
-	case curveInvalid:
-		return nil, false
-	default:
-		return nil, false
-	}
+	return key.material.verify(alg, digest, sig)
 }
 
 func strictDecodeBase64URL(s string, allowEmpty bool) ([]byte, error) {
@@ -365,7 +311,7 @@ func seekTopLevelMember(raw []byte, key string) (*jsontext.Decoder, bool) {
 	return nil, false
 }
 
-func readStringOrStringArray(dec *jsontext.Decoder) ([]string, bool) {
+func readStringOrStringArray(dec *jsontext.Decoder, allowEmptyString bool) ([]string, bool) {
 	switch dec.PeekKind() {
 	case jsontext.KindString:
 		tok, err := dec.ReadToken()
@@ -373,7 +319,7 @@ func readStringOrStringArray(dec *jsontext.Decoder) ([]string, bool) {
 			return nil, false
 		}
 		s := strings.Clone(tok.String())
-		if s == "" {
+		if !allowEmptyString && s == "" {
 			return nil, false
 		}
 		return []string{s}, true
@@ -388,7 +334,7 @@ func readStringOrStringArray(dec *jsontext.Decoder) ([]string, bool) {
 				return nil, false
 			}
 			s := strings.Clone(tok.String())
-			if s == "" {
+			if !allowEmptyString && s == "" {
 				return nil, false
 			}
 			out = append(out, s)

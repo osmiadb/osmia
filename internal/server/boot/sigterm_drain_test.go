@@ -228,6 +228,11 @@ func TestSIGTERMUnblocksBackpressuredConsumeAtOnce(t *testing.T) {
 // HTTP/2 flow control so the handler exits and releases its MaxConsumeStreams
 // slot without waiting for the client to read or disconnect.
 func TestDropConsumerUnblocksBackpressuredLoopbackConsume(t *testing.T) {
+	runDropConsumerUnblocksBackpressuredLoopbackConsume(t)
+}
+
+func runDropConsumerUnblocksBackpressuredLoopbackConsume(t *testing.T) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		env := startTestServerWith(t, nil, func(d *server.Deps) { d.MaxConsumeStreams = 1 }, nil)
 		defer func() {

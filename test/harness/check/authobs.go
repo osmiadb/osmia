@@ -472,6 +472,7 @@ func observeAuthOp(hi *checkcore.HistoryIndex, snaps []authObsSnapshot, startIdx
 		reqGen, hasReqGen := op.Request.TokenGen.Get()
 		var validObs opt.Val[checkcore.AuthObservation]
 		var invalidObs opt.Val[checkcore.AuthObservation]
+		allDenied := true
 		for k := max(startIdx, 0); k <= endIdx; k++ {
 			sn := snaps[k]
 			intervalStart := snapObservedAt(hi, sn, upper)
@@ -488,52 +489,23 @@ func observeAuthOp(hi *checkcore.HistoryIndex, snaps []authObsSnapshot, startIdx
 			genMismatch := isLive && hasReqGen && uint64(entry.Generation) != uint64(reqGen)
 			if isLive && !expired && !genMismatch {
 				validObs = opt.Some(obsFromSnapshot(sn, intervalStart, op, tokName, checkcore.PrivilegeAllowed))
+				if allDenied {
+					roles := sn.snap.ExpandRoles([]authz.RoleName{entry.Role})
+					if privilegeOutcome(sn, roles, hi.Statements, i, op, hi.TenantLayout) != checkcore.PrivilegeDenied {
+						allDenied = false
+					}
+				}
 				continue
 			}
 			invalidObs = opt.Some(obsFromSnapshot(sn, intervalStart, op, tokName, checkcore.PrivilegeAllowed))
 		}
-		if !validObs.IsSome() {
-			if obs, ok := invalidObs.Get(); ok {
-				return obs
-			}
-		}
-		if validObs.IsSome() {
-			allDenied := true
-			sawValid := false
-			for k := max(startIdx, 0); k <= endIdx; k++ {
-				sn := snaps[k]
-				intervalStart := snapObservedAt(hi, sn, upper)
-				if k == startIdx && !lowerTime.IsZero() && lowerTime.After(intervalStart) {
-					intervalStart = lowerTime
-				}
-				entry, isLive := lookupToken(sn.tokens, tokName)
-				expired := false
-				if isLive {
-					if exp, ok := entry.ExpiresAt.Get(); ok && !intervalStart.Before(exp) {
-						expired = true
-					}
-				}
-				genMismatch := isLive && hasReqGen && uint64(entry.Generation) != uint64(reqGen)
-				if !isLive || expired || genMismatch {
-					continue
-				}
-				sawValid = true
-				roles := sn.snap.ExpandRoles([]authz.RoleName{entry.Role})
-				if privilegeOutcome(sn, roles, hi.Statements, i, op, hi.TenantLayout) != checkcore.PrivilegeDenied {
-					allDenied = false
-					break
-				}
-			}
-			if sawValid && allDenied {
-				sn := snaps[endIdx]
-				obsAt := upperTime
-				if obsAt.IsZero() {
-					obsAt = snapObservedAt(hi, sn, upper)
-				}
-				return obsFromSnapshot(sn, obsAt, op, tokName, checkcore.PrivilegeDenied)
-			}
-		}
 		if obs, ok := validObs.Get(); ok {
+			if allDenied {
+				obs.Privilege = checkcore.PrivilegeDenied
+			}
+			return obs
+		}
+		if obs, ok := invalidObs.Get(); ok {
 			return obs
 		}
 	}
@@ -641,9 +613,14 @@ func snapshotObjects(kv map[string][]byte) ([]eventTargetEntry, []consumeTargetE
 	return events, consumeTargets, tables, nil
 }
 
+// eventWindow returns the committed LSN bounds visible to a Consume event
+// spanning history event counts [invoked, at). Because invoked and at are
+// counts of prior events (a record lies after event count-1 and before event
+// count), an operation ending at invoked ended after invocation and a commit
+// whose operation started at at started after completion.
 func eventWindow(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, done []int, invoked, at int) (lower, upper logentry.LSN) {
 	for _, d := range done {
-		if hi.Ops[d].Ended > invoked {
+		if hi.Ops[d].Ended >= invoked {
 			break
 		}
 		if lsn := hi.Committed[d][0]; lsn > lower {
@@ -651,7 +628,7 @@ func eventWindow(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, d
 		}
 	}
 	for _, lsn := range hi.LSNs {
-		if j, ok := hi.CommitOp[lsn]; ok && at >= 0 && idem.Started(hi.Ops, j) > at {
+		if j, ok := hi.CommitOp[lsn]; ok && at >= 0 && idem.Started(hi.Ops, j) >= at {
 			if !hi.MultiShard || hi.ShardOf[lsn] == shardmap.MetaID {
 				break
 			}

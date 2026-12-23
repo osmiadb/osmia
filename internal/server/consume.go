@@ -197,15 +197,9 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 }
 
 func (s *databaseService) sendConsume(ctx context.Context, cs *conns.Stream, stream osmiav1connect.DatabaseServiceConsumeServerStream, stopped <-chan struct{}, msg *osmiav1.ConsumeResponse) error {
-	if err := cs.BeginSend(); err != nil {
+	sent, err := s.sendOnStream(ctx, cs, func() error { return stream.Send(msg) })
+	if !sent {
 		return err
-	}
-	err := stream.Send(msg)
-	if s.beforeEndSend != nil {
-		s.beforeEndSend()
-	}
-	if derr := cs.EndSend(err); derr != nil {
-		return s.d.Halt.Stop(ctx, derr)
 	}
 	if err != nil {
 		if cause := cs.EvictErr(); cause != nil {

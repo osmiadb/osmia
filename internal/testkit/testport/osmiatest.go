@@ -332,6 +332,21 @@ func OSClock(now time.Time) time.Time {
 	return clockAt
 }
 
+// HoldOSClock pins OSClock to at for an in-process test and returns a restore
+// function that reverts the previous stopped state and time. It does not call
+// OnOSClockMove callbacks.
+func HoldOSClock(at time.Time) (restore func()) {
+	clockMu.Lock()
+	prevStopped, prevAt := clockStopped, clockAt
+	clockStopped, clockAt = true, at
+	clockMu.Unlock()
+	return func() {
+		clockMu.Lock()
+		clockStopped, clockAt = prevStopped, prevAt
+		clockMu.Unlock()
+	}
+}
+
 // OnOSClockMove makes each move of the clock of the operating system by a
 // clock request call f, after the move, until remove is called. A move fires
 // no timer of the operating system, so a goroutine that waits on such a

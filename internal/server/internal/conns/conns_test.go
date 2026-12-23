@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
@@ -798,6 +799,137 @@ func TestAttachConsumeAfterEndConsumesReturnsDeadlineError(t *testing.T) {
 	}
 	if fw.reads != 1 {
 		t.Fatalf("SetReadDeadline calls = %d, want 1", fw.reads)
+	}
+}
+
+func TestNewNilUsesMonotonicClock(t *testing.T) {
+	cs := New(nil)
+	fw := &failingDeadlineWriter{header: http.Header{}}
+	evictCause := errors.New("token expired")
+	var (
+		before time.Time
+		after  time.Time
+		evErr  error
+	)
+	cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, st := cs.AttachTx(r.Context())
+		defer st.Cancel(nil)
+		if err := st.BeginSend(); err != nil {
+			t.Errorf("BeginSend: %v", err)
+			return
+		}
+		before = clock.Monotonic()
+		evErr = st.Evict(evictCause)
+		after = clock.Monotonic()
+	})).ServeHTTP(fw, httptestRequest(t))
+	if evErr != nil {
+		t.Fatalf("Evict with New(nil) = %v, want nil", evErr)
+	}
+	if len(fw.writeDeadlines) != 1 {
+		t.Fatalf("write deadlines = %v, want 1 entry", fw.writeDeadlines)
+	}
+	got := fw.writeDeadlines[0]
+	if got.Before(before.Add(EvictWriteGrace)) || got.After(after.Add(EvictWriteGrace)) {
+		t.Fatalf("write deadline = %v, want within [%v, %v]", got, before.Add(EvictWriteGrace), after.Add(EvictWriteGrace))
+	}
+}
+
+func TestEndConsumesWriteDeadlinePreservesArmedAndClearsOnNilSendErr(t *testing.T) {
+	stopCause := errors.New("server stopping")
+	evictCause := errors.New("token expired")
+	sendErr := errors.New("stream blocked")
+
+	// Evict followed by EndConsumes keeps the already-armed write deadline.
+	{
+		cs := New(testNow)
+		fw := &failingDeadlineWriter{header: http.Header{}}
+		before := testNow()
+		var endErr error
+		cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, st, _, derr := cs.AttachConsume(r.Context(), stopCause)
+			if derr != nil {
+				t.Errorf("AttachConsume: %v", derr)
+				return
+			}
+			defer st.Cancel(nil)
+			if err := st.BeginSend(); err != nil {
+				t.Errorf("BeginSend: %v", err)
+				return
+			}
+			if err := st.Evict(evictCause); err != nil {
+				t.Errorf("Evict: %v", err)
+				return
+			}
+			endErr = cs.EndConsumes()
+		})).ServeHTTP(fw, httptestRequest(t))
+		if endErr != nil {
+			t.Fatalf("EndConsumes = %v, want nil", endErr)
+		}
+		if len(fw.writeDeadlines) != 1 || fw.writeDeadlines[0].Before(before.Add(EvictWriteGrace)) {
+			t.Fatalf("write deadlines after Evict then EndConsumes = %v, want 1 entry >= %v", fw.writeDeadlines, before.Add(EvictWriteGrace))
+		}
+	}
+
+	// EndConsumes while sending arms a future deadline that EndSend(nil) clears.
+	{
+		cs := New(testNow)
+		fw := &failingDeadlineWriter{header: http.Header{}}
+		before := testNow()
+		var clearErr error
+		cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, st, _, derr := cs.AttachConsume(r.Context(), stopCause)
+			if derr != nil {
+				t.Errorf("AttachConsume: %v", derr)
+				return
+			}
+			defer st.Cancel(nil)
+			if err := st.BeginSend(); err != nil {
+				t.Errorf("BeginSend: %v", err)
+				return
+			}
+			if err := cs.EndConsumes(); err != nil {
+				t.Errorf("EndConsumes: %v", err)
+				return
+			}
+			clearErr = st.EndSend(nil)
+		})).ServeHTTP(fw, httptestRequest(t))
+		if clearErr != nil {
+			t.Fatalf("EndSend(nil) = %v, want nil", clearErr)
+		}
+		if len(fw.writeDeadlines) != 2 || fw.writeDeadlines[0].Before(before.Add(EvictWriteGrace)) || !fw.writeDeadlines[1].IsZero() {
+			t.Fatalf("write deadlines after EndConsumes then EndSend(nil) = %v, want [>= %v, zero]", fw.writeDeadlines, before.Add(EvictWriteGrace))
+		}
+	}
+
+	// EndConsumes while sending leaves the deadline armed when EndSend gets an error.
+	{
+		cs := New(testNow)
+		fw := &failingDeadlineWriter{header: http.Header{}}
+		before := testNow()
+		var clearErr error
+		cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			_, st, _, derr := cs.AttachConsume(r.Context(), stopCause)
+			if derr != nil {
+				t.Errorf("AttachConsume: %v", derr)
+				return
+			}
+			defer st.Cancel(nil)
+			if err := st.BeginSend(); err != nil {
+				t.Errorf("BeginSend: %v", err)
+				return
+			}
+			if err := cs.EndConsumes(); err != nil {
+				t.Errorf("EndConsumes: %v", err)
+				return
+			}
+			clearErr = st.EndSend(sendErr)
+		})).ServeHTTP(fw, httptestRequest(t))
+		if clearErr != nil {
+			t.Fatalf("EndSend(sendErr) = %v, want nil", clearErr)
+		}
+		if len(fw.writeDeadlines) != 1 || fw.writeDeadlines[0].Before(before.Add(EvictWriteGrace)) {
+			t.Fatalf("write deadlines after EndConsumes then EndSend(sendErr) = %v, want [>= %v] only", fw.writeDeadlines, before.Add(EvictWriteGrace))
+		}
 	}
 }
 

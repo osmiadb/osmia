@@ -98,7 +98,7 @@ func NewWrapped(d Deps, reg *metrics.Registry, wrap func(http.Handler) http.Hand
 }
 
 func newServer(d Deps, reg *metrics.Registry, wrap func(http.Handler) http.Handler) *Server {
-	cs := conns.New(clock.Real{}.Now)
+	cs := conns.New(clock.Monotonic)
 	cg := consumegate.New(d.MaxConsumeStreams)
 	sessions := d.Sessions
 	if sessions == nil {

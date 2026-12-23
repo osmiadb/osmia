@@ -59,7 +59,7 @@ func newTestHTTPServerReading(t *testing.T, logOut io.Writer, readMax int) (*htt
 	if err != nil {
 		t.Fatalf("make the registry of the metrics: %v", err)
 	}
-	cs := conns.New(clock.Real{}.Now)
+	cs := conns.New(clock.Monotonic)
 	cg := consumegate.New(d.MaxConsumeStreams)
 	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
 	sessions := session.New(d.Clock)

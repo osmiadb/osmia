@@ -94,7 +94,7 @@ func TestMinCatalogVersionReturnsLeaderUnavailableWhileStartingOrStopping(t *tes
 	}
 	h, _, _ := testHalter()
 	d := Deps{Config: config.Config{InMemory: true}, Logger: logging.New(io.Discard, slog.LevelInfo), Halt: h}
-	cs := conns.New(clock.Real{}.Now)
+	cs := conns.New(clock.Monotonic)
 	cg := consumegate.New(d.MaxConsumeStreams)
 	gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
 	sessions := session.New(d.Clock)

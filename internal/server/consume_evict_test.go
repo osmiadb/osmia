@@ -13,6 +13,8 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
+	"connectrpc.com/connect/v2/connectproto"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -62,7 +64,7 @@ func (h *evictBetweenSendAndEndHandler) Transaction(ctx context.Context, stream 
 		return err
 	}
 	msg := &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}}}
-	if err := sendTx(ctx, h.db.d.Halt.Stop, h.db.beforeEndSend, st, stream, msg); err != nil {
+	if err := h.db.sendTx(ctx, st, stream, msg); err != nil {
 		return err
 	}
 	return st.EvictErr()
@@ -73,6 +75,11 @@ func (h *evictBetweenSendAndEndHandler) Transaction(ctx context.Context, stream 
 // over HTTP/2 and Connect for both Consume and Transaction, verifying the
 // client receives UNAUTHENTICATED instead of HTTP/2 INTERNAL_ERROR.
 func TestSendEvictBeforeEndSendPreservesUnauthenticated(t *testing.T) {
+	runSendEvictBeforeEndSendPreservesUnauthenticated(t)
+}
+
+func runSendEvictBeforeEndSendPreservesUnauthenticated(t *testing.T) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		h, _, codes := testHalter()
 		d := Deps{
@@ -85,7 +92,7 @@ func TestSendEvictBeforeEndSendPreservesUnauthenticated(t *testing.T) {
 		if err != nil {
 			t.Fatalf("metrics.NewRegistry: %v", err)
 		}
-		cs := conns.New(clock.Real{}.Now)
+		cs := conns.New(clock.Monotonic)
 		cg := consumegate.New(d.MaxConsumeStreams)
 		gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
 		sessions := session.New(d.Clock)
@@ -184,6 +191,107 @@ func TestSendEvictBeforeEndSendPreservesUnauthenticated(t *testing.T) {
 			}
 		}
 
+		if len(*codes) != 0 {
+			t.Fatalf("unexpected Halter exit codes: %v", *codes)
+		}
+	})
+}
+
+// TestSendEndConsumesBeforeEndSendPreservesLeaderUnavailable forces the exact
+// ordering stream.Send (returns nil) -> Conns.EndConsumes -> Stream.EndSend
+// over HTTP/2 and Connect for Consume, verifying the client receives
+// LEADER_UNAVAILABLE instead of HTTP/2 INTERNAL_ERROR.
+func TestSendEndConsumesBeforeEndSendPreservesLeaderUnavailable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, _, codes := testHalter()
+		d := Deps{
+			Config: config.Config{Listen: "127.0.0.1:0", InMemory: true},
+			Logger: logging.New(io.Discard, slog.LevelInfo),
+			Clock:  clock.Real{},
+			Halt:   h,
+		}
+		reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
+		if err != nil {
+			t.Fatalf("metrics.NewRegistry: %v", err)
+		}
+		cs := conns.New(clock.Monotonic)
+		cg := consumegate.New(d.MaxConsumeStreams)
+		gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
+		sessions := session.New(d.Clock)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		db := newDatabaseService(d, reg, gate, cs, cg, sessions)
+		db.beforeEndSend = func() {
+			close(entered)
+			<-release
+		}
+		handler := &evictBetweenSendAndEndHandler{db: db, cs: cs}
+		rpc := connect.NewServer(errorsInterceptor(d))
+		osmiav1connect.RegisterDatabaseServiceHandler(rpc, handler)
+		mux := http.NewServeMux()
+		connecthttp.Mount(mux, rpc, connecthttp.WithReadMaxBytes(readMaxBytes))
+		hs := defaultTransportConfig().server(cs, mux, nil)
+		ln := pipelistener.New()
+		served := make(chan error, 1)
+		go func() { served <- hs.Serve(ln) }()
+		defer func() {
+			if err := hs.Close(); err != nil {
+				t.Errorf("close server: %v", err)
+			}
+			if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("Serve = %v, want http.ErrServerClosed", err)
+			}
+		}()
+
+		var h2 http.Protocols
+		h2.SetUnencryptedHTTP2(true)
+		tr := &http.Transport{
+			Protocols:   &h2,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.Dial(ctx) },
+		}
+		defer tr.CloseIdleConnections()
+		hc := &http.Client{Transport: tr}
+		client := osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(hc, "http://pipe", connecthttp.WithGRPC())))
+
+		stream, err := client.Consume(t.Context())
+		if err != nil {
+			t.Fatalf("Consume: %v", err)
+		}
+		if err := stream.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "public.c_work"}}}); err != nil {
+			t.Fatalf("send SubscribeInit: %v", err)
+		}
+		msg, err := stream.Receive()
+		if err != nil || msg.GetSubscribed() == nil {
+			t.Fatalf("SubscribeResult = (%v, %v), want subscribed", msg, err)
+		}
+		<-entered
+		if err := cs.EndConsumes(); err != nil {
+			t.Fatalf("EndConsumes: %v", err)
+		}
+		close(release)
+		_, rerr := stream.Receive()
+		_ = stream.Close()
+		if connect.CodeOf(rerr) != connect.CodeUnavailable {
+			t.Fatalf("Consume tail after EndConsumes between Send and EndSend = %v (code %s), want Unavailable", rerr, connect.CodeOf(rerr))
+		}
+		ce, ok := errors.AsType[*connect.Error](rerr)
+		if !ok {
+			t.Fatalf("Consume tail error %v is not a *connect.Error", rerr)
+		}
+		var reason string
+		for _, det := range ce.Details() {
+			dm, uerr := connectproto.UnmarshalErrorDetail(det)
+			if uerr != nil {
+				continue
+			}
+			if info, ok := dm.(*errdetails.ErrorInfo); ok {
+				reason = info.GetReason()
+				break
+			}
+		}
+		if reason != reasons.LeaderUnavailable.Reason() {
+			t.Fatalf("Consume tail reason = %q, want %q", reason, reasons.LeaderUnavailable.Reason())
+		}
 		if len(*codes) != 0 {
 			t.Fatalf("unexpected Halter exit codes: %v", *codes)
 		}

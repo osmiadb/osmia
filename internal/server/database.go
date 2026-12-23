@@ -73,6 +73,23 @@ func (s *databaseService) evictStream(st *conns.Stream, fail func(error)) func(e
 	}
 }
 
+// sendOnStream runs send under st's send tracking so Evict and EndConsumes
+// schedule bounded write deadlines instead of resetting completed HTTP/2
+// sends. sent is false when BeginSend rejected the send or EndSend halted.
+func (s *databaseService) sendOnStream(ctx context.Context, st *conns.Stream, send func() error) (sent bool, err error) {
+	if err := st.BeginSend(); err != nil {
+		return false, err
+	}
+	err = send()
+	if s.beforeEndSend != nil {
+		s.beforeEndSend()
+	}
+	if derr := st.EndSend(err); derr != nil {
+		return false, s.d.Halt.Stop(ctx, derr)
+	}
+	return true, err
+}
+
 // GetServerInfo returns the version of this build and the level of the
 // finalized features.
 func (*databaseService) GetServerInfo(context.Context, *osmiav1.GetServerInfoRequest) (*osmiav1.GetServerInfoResponse, error) {

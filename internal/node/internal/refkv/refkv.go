@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -71,12 +72,13 @@ type Store struct {
 	// hooks holds test-only hooks (zero bytes in release builds).
 	hooks faultHooks
 
-	// mu guards root, waits, closed, and writes to store so views observe
-	// keys matching the published LSN.
-	mu     sync.Mutex
-	root   Root
-	waits  []waiter
-	closed bool
+	// mu guards root, leaderTime, waits, closed, and writes to store so views
+	// observe keys matching the published LSN.
+	mu         sync.Mutex
+	root       Root
+	leaderTime time.Time
+	waits      []waiter
+	closed     bool
 }
 
 // Root is the published state summary of a Store.
@@ -119,6 +121,7 @@ type GlobalState interface {
 	Scan(lower, upper []byte, fn func(key, value []byte) error) error
 	LSN() logentry.LSN
 	CatalogVersion() logentry.LSN
+	LeaderTime() time.Time
 }
 
 // Open opens the projection in dir on fsys and aligns it with global,
@@ -139,6 +142,7 @@ func Open(fsys vfs.FS, dir string, opts kv.Options, global GlobalState, mem *mem
 	root, ok := DecodeRoot(rec)
 	if ok && root.Published == global.LSN() && root.Catalog == global.CatalogVersion() {
 		r.root = root
+		r.leaderTime = global.LeaderTime()
 		r.history = adjudicator.NewCommitHistory(root.Published)
 		r.history.Reserve(mem)
 		if err := r.loadShared(); err != nil {
@@ -252,6 +256,9 @@ func (s *Store) Rebuild(v GlobalState, resetHistory bool) error {
 		return err
 	}
 	s.shared = shared
+	if lt := v.LeaderTime(); lt.After(s.leaderTime) {
+		s.leaderTime = lt
+	}
 	if resetHistory {
 		s.history.ResetFloor(v.LSN())
 	}
@@ -404,6 +411,9 @@ func (s *Store) apply(lsn logentry.LSN, e logentry.Entry, c change) error {
 	root := s.root
 	root.Published = lsn
 	root.Catalog = catalogAfter(lsn, e, s.root.Catalog)
+	if e.LeaderTime.After(s.leaderTime) {
+		s.leaderTime = e.LeaderTime
+	}
 	if len(c.mutations) == 0 {
 		s.publish(root)
 		return nil
@@ -535,6 +545,14 @@ func (s *Store) PublishedLSN() logentry.LSN {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.root.Published
+}
+
+// LeaderTime returns the latest Global Shard leader time observed by the
+// projection.
+func (s *Store) LeaderTime() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.leaderTime
 }
 
 // SharedData returns the published LSN and current SHARED table data bytes.
@@ -720,9 +738,13 @@ func (s Source) CommitShared(
 		adj.ReleaseRefTicket(req.Tenant, gen, false)
 		return commitrequest.Answer{}, err
 	}
-	if reason, read, conflict := s.store.history.Check(req.SharedSnapshot, req.SharedReads); conflict {
+	sharedSnap, _ := req.SharedSnapshot.Get()
+	if reason, read, conflict := s.store.history.Check(sharedSnap, req.SharedReads); conflict {
 		defer adj.ReleaseRefTicket(req.Tenant, gen, false)
 		return sharedConflict(ctx, adj, req, reason, read, commit)
+	}
+	if gt := s.store.LeaderTime(); gt.After(req.MinCommitTime) {
+		req.MinCommitTime = gt
 	}
 	req.RefTicket = gen
 	ans, err := commit(ctx, req)

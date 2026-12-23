@@ -153,12 +153,6 @@ func (r *journalRun) caughtUp() <-chan struct{} {
 	return r.waitPassed(r.applier.sh.log.CommittedLSN())
 }
 
-// metaWaitApplied waits until Meta's journalRun finished Apply (including
-// detachInvalidSubscriptions and notifyMetaCatalog) through lsn, or exited.
-func (n *Node) metaWaitApplied(lsn logentry.LSN) <-chan struct{} {
-	return n.meta.run.waitPassed(lsn)
-}
-
 // stoppingLog is a Journal that passes each call to another Journal, and
 // calls a stop function when that Journal could not make a write durable, or
 // could not read committed data correctly: the failures of halt.Fatal. The
@@ -257,7 +251,7 @@ func (a *shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 		e, err := logentry.DecodeEntry(lsn, data)
 		if err == nil && slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
 			var rerr error
-			effects, rerr = n.syncer.RecordDelta(lsn, e.Mutations)
+			effects, rerr = n.syncer.RecordDelta(lsn, e.LeaderTime, e.Mutations)
 			if rerr != nil {
 				return fmt.Errorf("record the catalog changes of the entry at LSN %d on shard %q: %w", lsn, sh.id, rerr)
 			}

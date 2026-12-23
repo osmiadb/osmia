@@ -196,6 +196,7 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		LeaderTime:                 views.LeaderTime(),
 		Floor:                      st.ReadyLSN,
 		CatalogVersion:             sh.catalogVersion(),
+		ExternalCatalog:            sh != n.meta,
 		ObjectIDs:                  uint64(highest),
 		ShardMapEpoch:              func() ids.ShardMapEpoch { return n.router.currentMap().Epoch },
 		ShardID:                    sh.id,

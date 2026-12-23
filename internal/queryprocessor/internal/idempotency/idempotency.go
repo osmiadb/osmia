@@ -5,12 +5,14 @@
 // # Invariants
 //
 //   - Record wire format begins with a RecordKind tag optionally OR'd with
-//     recordFencedBit (0x80) and/or recordPrivilegesBit (0x40), followed by
-//     the fence digest when fenced, the request hash, commit and expiry leader
-//     times, the canonical privilege list when recordPrivilegesBit is set
-//     (always set on newly written records, encoding uvarint(0) for zero
-//     privileges; legacy records without it fail closed to unscoped admin),
-//     and raw response bytes.
+//     recordFencedBit (0x80), recordPrivilegesBit (0x40), and/or
+//     recordCommitPosBit (0x20), followed by the fence digest when fenced, the
+//     request hash, commit and expiry leader times, the fixed-size
+//     commitrequest.CommitPos when recordCommitPosBit is set (always set on
+//     newly written records), the canonical privilege list when
+//     recordPrivilegesBit is set (always set on newly written records, encoding
+//     uvarint(0) for zero privileges; legacy records without it fail closed to
+//     unscoped admin), and raw response bytes.
 //   - Keys.Try grants exclusive ownership of a key until its returned release
 //     function runs and closes the waiter channel under Keys.mu.
 //   - Counter.onUpdate is non-nil (enforced as a constructor precondition of
@@ -39,6 +41,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -54,7 +57,8 @@ const (
 	RecordOfTransaction      RecordKind = 2
 	RecordOfExecuteCatalogTx RecordKind = 3
 
-	recordFencedBit byte = 0x80
+	recordFencedBit    byte = 0x80
+	recordCommitPosBit byte = 0x20
 )
 
 // recordHeader is the fixed byte length before the response when
@@ -131,6 +135,7 @@ type Record struct {
 	Kind       RecordKind
 	Fenced     bool
 	Privileges PrivilegeList
+	CommitPos  opt.Val[commitrequest.CommitPos]
 	Fence      [sha256.Size]byte
 	Hash       [sha256.Size]byte
 	Committed  time.Time
@@ -143,14 +148,18 @@ func DecodeRecord(value []byte) (Record, error) {
 	if len(value) == 0 {
 		return Record{}, errors.New("decode the record of an idempotency key: the value is empty")
 	}
+	hasCommitPos := value[0]&recordCommitPosBit != 0
 	hasPrivs := value[0]&recordPrivilegesBit != 0
 	r := Record{
-		Kind:   RecordKind(value[0] &^ (recordFencedBit | recordPrivilegesBit)),
+		Kind:   RecordKind(value[0] &^ (recordFencedBit | recordPrivilegesBit | recordCommitPosBit)),
 		Fenced: value[0]&recordFencedBit != 0,
 	}
 	header := recordHeader
 	if r.Fenced {
 		header += recordFenceBytes
+	}
+	if hasCommitPos {
+		header += commitrequest.CommitPosBytes
 	}
 	if len(value) < header {
 		return Record{}, fmt.Errorf("decode the record of an idempotency key: the value has %d bytes, fewer than the %d bytes before the response", len(value), header)
@@ -166,8 +175,17 @@ func DecodeRecord(value []byte) (Record, error) {
 	copy(r.Hash[:], value[at:])
 	at += sha256.Size
 	r.Committed = commitrequest.DecodeLeaderTime([commitrequest.LeaderTimeBytes]byte(value[at:]))
-	r.expiresFrom(value[at+commitrequest.LeaderTimeBytes:])
-	at = header
+	at += commitrequest.LeaderTimeBytes
+	r.expiresFrom(value[at:])
+	at += commitrequest.LeaderTimeBytes
+	if hasCommitPos {
+		pos, err := commitrequest.DecodeCommitPos([commitrequest.CommitPosBytes]byte(value[at:]))
+		if err != nil {
+			return Record{}, fmt.Errorf("decode the record of an idempotency key: %w", err)
+		}
+		r.CommitPos = opt.Some(pos)
+		at += commitrequest.CommitPosBytes
+	}
 	if hasPrivs {
 		privs, consumed, err := decodePrivileges(value[at:])
 		if err != nil {
@@ -212,8 +230,9 @@ func RecordKey(tn tenant.Key, name string) ([]byte, error) {
 }
 
 // RecordMark constructs the commit mark that writes an idempotency record with
-// commit-time-stamped commit and expiry timestamps and an encoded privilege
-// list (always setting recordPrivilegesBit).
+// commit-time-stamped commit and expiry timestamps, the causal CommitPos, and
+// an encoded privilege list (always setting recordCommitPosBit and
+// recordPrivilegesBit).
 func RecordMark(key []byte, kind RecordKind, fence fencetoken.Digest, hash [sha256.Size]byte, ttl time.Duration, privBytes, response []byte) commitrequest.Mark {
 	return recordMarkWithSum(key, kind, fence.Has(), fence.Sum(), hash, ttl, privBytes, response)
 }
@@ -222,7 +241,7 @@ func recordMarkWithSum(key []byte, kind RecordKind, fenced bool, fenceSum, hash 
 	if len(privBytes) == 0 {
 		privBytes = []byte{0}
 	}
-	tag := byte(kind) | recordPrivilegesBit
+	tag := byte(kind) | recordPrivilegesBit | recordCommitPosBit
 	prefix := make([]byte, 0, 1+recordFenceBytes+sha256.Size)
 	if fenced {
 		prefix = append(append(prefix, tag|recordFencedBit), fenceSum[:]...)
@@ -233,17 +252,17 @@ func recordMarkWithSum(key []byte, kind RecordKind, fenced bool, fenceSum, hash 
 	suffix := make([]byte, len(privBytes)+len(response))
 	copy(suffix, privBytes)
 	copy(suffix[len(privBytes):], response)
-	return commitrequest.Mark{Key: key, Prefix: prefix, Value: commitrequest.LeaderTime, Plus: []uint64{uint64(ttl)}, Suffix: suffix}
+	return commitrequest.Mark{Key: key, Prefix: prefix, Value: commitrequest.MarkCommitPos, Plus: []uint64{uint64(ttl)}, Suffix: suffix}
 }
 
 // RecordSize returns the encoded KV byte size of an idempotency record,
-// including the encoded privilege list bytes.
+// including the fixed CommitPos bytes and encoded privilege list bytes.
 func RecordSize(key, response []byte, fence fencetoken.Digest, privBytes []byte) int64 {
 	privLen := len(privBytes)
 	if privLen == 0 {
 		privLen = 1
 	}
-	n := len(key) + recordHeader + privLen + len(response)
+	n := len(key) + recordHeader + commitrequest.CommitPosBytes + privLen + len(response)
 	if fence.Has() {
 		n += recordFenceBytes
 	}

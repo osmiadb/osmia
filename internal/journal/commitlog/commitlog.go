@@ -241,6 +241,11 @@ func (c *CommitLog) Shard(id ids.ShardID) (*ShardLog, error) {
 	return s, nil
 }
 
+// ShardIDs returns all shard IDs registered in the CommitLog, sorted lexically.
+func (c *CommitLog) ShardIDs() []ids.ShardID {
+	return c.state.ShardIDs()
+}
+
 // PendingBytes returns the total WAL bytes from the oldest uncheckpointed
 // segment offset through the end of the newest segment, or 0 if all shards
 // have checkpointed up to their committed LSNs.

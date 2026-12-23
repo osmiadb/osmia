@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -177,7 +178,7 @@ func staleSharedCommit(c *simCluster, n *Node, l lagged) error {
 		Writes:             []commitrequest.Range{commitrequest.Point(key)},
 		Mutations:          []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("x")}},
 		BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
-		SharedSnapshot:     l.shared,
+		SharedSnapshot:     opt.Some(l.shared),
 		SharedReads:        []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff, 0xff, 0xff, 0xff}}},
 	})
 	if err != nil {

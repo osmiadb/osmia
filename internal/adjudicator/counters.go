@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // The counters of the AUTO_INCREMENT columns give their numbers outside the
@@ -260,11 +261,12 @@ func (r *Alone) held(ctx context.Context) flusher {
 // writes no key that a request reads, so it does not join the history.
 func (a *Adjudicator) flush(ctx context.Context, marks []commitrequest.Mark) error {
 	now := a.clock.Now()
-	mutations, filled := a.fill(nil, marks, now, nil, nil)
+	entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
+	mutations, filled, _ := a.fill(nil, marks, now, pos, nil, nil)
 	if len(mutations) == 0 {
 		return nil
 	}
-	ticket, err := a.append(ctx, now, 0, mutations)
+	ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
 	if err != nil {
 		return err
 	}
@@ -499,13 +501,14 @@ func (a *Adjudicator) SaveNumbers(ctx context.Context, saves []commitrequest.Sav
 			return err
 		}
 		now := a.clock.Now()
-		mutations, filled := a.fill(nil, marks, now, nil, nil)
+		entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
+		mutations, filled, _ := a.fill(nil, marks, now, pos, nil, nil)
 		if len(mutations) == 0 {
 			own = false
 			wait = laterTicket(wait, a.counters.floorTicketOf())
 			a.unlock()
 		} else {
-			ticket, err := a.append(ctx, now, 0, mutations)
+			ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
 			if err == nil {
 				a.counters.appended(ticket, filled, nil)
 			}

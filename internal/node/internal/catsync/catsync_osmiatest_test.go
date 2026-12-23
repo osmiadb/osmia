@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -43,7 +44,7 @@ func TestDropDeltasLeavesScheduleVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.RecordDelta(5, []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(7), Value: schedRaw}}); err != nil {
+	if _, err := s.RecordDelta(5, time.Time{}, []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(7), Value: schedRaw}}); err != nil {
 		t.Fatal(err)
 	}
 	if !s.HasDeltasFor(0, 5) {

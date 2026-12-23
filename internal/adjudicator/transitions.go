@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // detachDropped takes each Consumer that the catalog change req drops off
@@ -28,7 +30,8 @@ func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Reque
 				return run == nil && err == nil, err
 			}
 			if mutations := run.mutations(); len(mutations) > 0 {
-				ticket, err := a.append(ctx, now, 0, mutations)
+				entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
+				ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
 				if err != nil {
 					return false, err
 				}
@@ -78,7 +81,8 @@ func (a *Adjudicator) promoteDue(ctx context.Context, pre *preloaded, now time.T
 			if len(mutations) == 0 {
 				break
 			}
-			ticket, err := a.append(ctx, now, 0, mutations)
+			entryCatalog, pos := a.entryMeta(false, false, 0, opt.None[logentry.LSN]())
+			ticket, err := a.append(ctx, now, entryCatalog, pos.ShardMapEpoch, pos.RefLSN, mutations)
 			if err != nil {
 				return false, err
 			}

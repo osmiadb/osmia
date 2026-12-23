@@ -356,8 +356,8 @@ func (t *Tx) WroteNothing() bool {
 func (t *Tx) Record(m commitrequest.Mark, response func() ([]byte, error)) error {
 	_, hasRecord := t.idem.mark.Get()
 	switch {
-	case m.Value != commitrequest.LeaderTime:
-		return fmt.Errorf("the record of an idempotency key has a mark of the value %d, and its commit time needs the mark of the leader time", m.Value)
+	case m.Value != commitrequest.LeaderTime && m.Value != commitrequest.MarkCommitPos:
+		return fmt.Errorf("the record of an idempotency key has a mark of the value %d, and its commit time needs the mark of the leader time or commit position", m.Value)
 	case hasRecord:
 		return errors.New("the transaction has the record of an idempotency key already, and a transaction has one")
 	}

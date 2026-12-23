@@ -497,3 +497,27 @@ func TestPinsTellTheTenantTypesApart(t *testing.T) {
 		t.Fatalf("Unmarshal = %v, %v, want the pins of the map", back.Pins, err)
 	}
 }
+
+func TestActiveTenantShardsNumericSortAndDedup(t *testing.T) {
+	m := shardmap.Map{
+		Epoch: 4,
+		Ranges: []shardmap.BucketRange{
+			{Start: 0, End: 100, ShardID: "shard_10"},
+			{Start: 100, End: 200, ShardID: "shard_2"},
+			{Start: 200, End: 300, ShardID: "shard_10"},
+			{Start: 300, End: 1024, ShardID: "shard_65"},
+		},
+		Pins: map[shardmap.Tenant]ids.ShardID{
+			{TypeID: testTenantType, ID: "a"}: "shard_9",
+			{TypeID: testTenantType, ID: "b"}: "shard_2",
+			{TypeID: testTenantType, ID: "c"}: "shard_11",
+		},
+	}
+	if err := m.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	want := []ids.ShardID{"shard_2", "shard_9", "shard_10", "shard_11", "shard_65"}
+	if got := m.ActiveTenantShards(); !slices.Equal(got, want) {
+		t.Fatalf("ActiveTenantShards() = %v, want %v", got, want)
+	}
+}

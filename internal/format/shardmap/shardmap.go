@@ -69,15 +69,43 @@ func IsValidShardID(id ids.ShardID) bool {
 // IsValidDataShardID reports whether id is a canonical tenant Data Shard ID:
 // "shard_<n>" where <n> is a canonical base-10 positive integer (>= 1).
 func IsValidDataShardID(id ids.ShardID) bool {
+	_, ok := ParseDataShardNum(id)
+	return ok
+}
+
+// ParseDataShardNum parses a canonical tenant Data Shard ID ("shard_<n>" with
+// canonical base-10 n >= 1) and returns n.
+func ParseDataShardNum(id ids.ShardID) (uint64, bool) {
 	suffix, ok := strings.CutPrefix(string(id), shardPrefix)
 	if !ok || suffix == "" {
-		return false
+		return 0, false
 	}
 	n, err := strconv.ParseUint(suffix, 10, 64)
 	if err != nil || n == 0 {
-		return false
+		return 0, false
 	}
-	return strconv.FormatUint(n, 10) == suffix
+	if strconv.FormatUint(n, 10) != suffix {
+		return 0, false
+	}
+	return n, true
+}
+
+// CompareDataShardIDs orders canonical tenant Data Shard IDs numerically
+// ("shard_9" before "shard_10"). Non-canonical values fall back to lexical
+// order after canonical ones.
+func CompareDataShardIDs(a, b ids.ShardID) int {
+	an, aok := ParseDataShardNum(a)
+	bn, bok := ParseDataShardNum(b)
+	switch {
+	case aok && bok:
+		return cmp.Compare(an, bn)
+	case aok:
+		return -1
+	case bok:
+		return 1
+	default:
+		return strings.Compare(string(a), string(b))
+	}
 }
 
 // ShardName is a validated canonical shard ID that an error or a log line may
@@ -200,6 +228,19 @@ func (m Map) Validate() error {
 		}
 	}
 	return nil
+}
+
+// ActiveTenantShards returns the deduplicated tenant Data Shard IDs
+// referenced by m.Ranges or m.Pins, sorted numerically.
+func (m Map) ActiveTenantShards() []ids.ShardID {
+	seen := make(map[ids.ShardID]struct{}, len(m.Ranges)+len(m.Pins))
+	for _, r := range m.Ranges {
+		seen[r.ShardID] = struct{}{}
+	}
+	for _, tn := range slices.SortedFunc(maps.Keys(m.Pins), compareTenants) {
+		seen[m.Pins[tn]] = struct{}{}
+	}
+	return slices.SortedFunc(maps.Keys(seen), CompareDataShardIDs)
 }
 
 // ShardForBucket returns the Data Shard ID owning virtual bucket b by

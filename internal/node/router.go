@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
@@ -56,14 +58,20 @@ type nodeRouter struct {
 
 var _ queryprocessor.ShardRouter = (*nodeRouter)(nil)
 
-func newNodeRouter(n *Node) *nodeRouter {
+func newNodeRouter(n *Node, initMap opt.Val[shardmap.Map]) *nodeRouter {
 	byID := make(map[ids.ShardID]nodeShard, len(n.shards))
 	for _, sh := range n.shards {
 		byID[sh.id] = nodeShard{n: n, unit: sh}
 	}
-	data := make([]nodeShard, 0, len(shardmap.DefaultDataShardIDs()))
-	for _, id := range shardmap.DefaultDataShardIDs() {
-		data = append(data, byID[id])
+	data := make([]nodeShard, 0, max(0, len(n.dataShards)-1))
+	for _, sh := range n.dataShards {
+		if sh.id != shardmap.GlobalID {
+			data = append(data, byID[sh.id])
+		}
+	}
+	placement := shardmap.Default()
+	if sm, ok := initMap.Get(); ok {
+		placement = sm
 	}
 	return &nodeRouter{
 		node:      n,
@@ -71,7 +79,7 @@ func newNodeRouter(n *Node) *nodeRouter {
 		global:    byID[shardmap.GlobalID],
 		data:      data,
 		byID:      byID,
-		placement: shardmap.Default(),
+		placement: placement,
 	}
 }
 
@@ -178,7 +186,8 @@ func (r *nodeRouter) DropOutbox(ctx context.Context, d queryprocessor.OutboxDrop
 	return out, err
 }
 
-func (n *Node) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {
+func (r *nodeRouter) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {
+	n := r.node
 	view, err := n.meta.machine.Views().View()
 	if err != nil {
 		return shardmap.Map{}, err
@@ -196,18 +205,18 @@ func (n *Node) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {
 		if err != nil {
 			return shardmap.Map{}, diskerr.Corrupted(fmt.Errorf("decode shard map from meta: %w", err))
 		}
-		if err := n.validateShardMapOwnership(sm); err != nil {
+		if err := r.validateShardMapOwnership(sm); err != nil {
 			return shardmap.Map{}, diskerr.Corrupted(err)
 		}
 		return sm, nil
 	}
-	sm := shardmap.Default()
+	sm := r.currentMap()
 	data, err := shardmap.Marshal(sm)
 	if err != nil {
 		return shardmap.Map{}, err
 	}
-	if err := n.validateShardMapOwnership(sm); err != nil {
-		return shardmap.Map{}, err
+	if err := r.validateShardMapOwnership(sm); err != nil {
+		return shardmap.Map{}, diskerr.Corrupted(err)
 	}
 	unexpected := func(ans commitrequest.Answer) error {
 		if ans.Err != nil {
@@ -248,18 +257,40 @@ func (n *Node) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {
 	return sm, nil
 }
 
-func (n *Node) validateShardMapOwnership(sm shardmap.Map) error {
+func (r *nodeRouter) validateShardMapOwnership(sm shardmap.Map) error {
+	n := r.node
 	if err := sm.Validate(); err != nil {
 		return err
 	}
-	for _, r := range sm.Ranges {
-		if n.byID[r.ShardID] == nil {
-			return fmt.Errorf("shard map range [%d, %d) references missing shard %q", r.Start, r.End, r.ShardID)
+	active := sm.ActiveTenantShards()
+	activeSet := make(map[ids.ShardID]struct{}, len(active))
+	for _, sid := range active {
+		activeSet[sid] = struct{}{}
+		if r.byID[sid].unit == nil {
+			return fmt.Errorf("shard map references missing shard %q", sid)
 		}
 	}
-	for _, sid := range sm.Pins {
-		if n.byID[sid] == nil {
-			return fmt.Errorf("shard map pin for a tenant references missing shard %q", sid)
+	var extras []ids.ShardID
+	for _, sh := range n.dataShards {
+		if sh.id == shardmap.GlobalID {
+			continue
+		}
+		if _, ok := activeSet[sh.id]; !ok {
+			extras = append(extras, sh.id)
+		}
+	}
+	if len(extras) > 0 {
+		slices.SortFunc(extras, shardmap.CompareDataShardIDs)
+		return fmt.Errorf("unreferenced tenant shard directory %q is not in shard map", extras[0])
+	}
+	for _, wid := range n.initialWALShards {
+		if r.byID[wid].unit == nil {
+			return fmt.Errorf("commit log header references missing shard %q", wid)
+		}
+		if wid != shardmap.MetaID && wid != shardmap.GlobalID {
+			if _, ok := activeSet[wid]; !ok {
+				return fmt.Errorf("commit log header references tenant shard %q absent from shard map", wid)
+			}
 		}
 	}
 	return nil

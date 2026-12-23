@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -165,7 +166,7 @@ func TestRecordDeltaRejectsCorruptAndInvalidTableDescriptors(t *testing.T) {
 		{"corrupt inner table payload", []byte{0x12, 0x01, 0xff}},
 		{"key version zero", []byte{0x12, 0x00}},
 	} {
-		if _, err := s.RecordDelta(1, []logentry.Mutation{
+		if _, err := s.RecordDelta(1, time.Time{}, []logentry.Mutation{
 			logentry.TablePut{Key: catalog.DescriptorKey(77), Value: tc.value},
 		}); err == nil || !strings.Contains(err.Error(), "object 77") {
 			t.Errorf("RecordDelta(%s) = %v, want error naming object 77", tc.name, err)
@@ -231,11 +232,11 @@ func TestRecordDeltaResetAndLag(t *testing.T) {
 	}
 	nameMut := logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: []byte{1}}
 	schedMut := logentry.TablePut{Key: catalog.DescriptorKey(7), Value: schedRaw}
-	eff, err := s.RecordDelta(3, []logentry.Mutation{nameMut})
+	eff, err := s.RecordDelta(3, time.Time{}, []logentry.Mutation{nameMut})
 	if err != nil || eff.Schedules || eff.Drops {
 		t.Fatalf("RecordDelta(3) = (%+v, %v), want zero effects", eff, err)
 	}
-	eff, err = s.RecordDelta(5, []logentry.Mutation{schedMut})
+	eff, err = s.RecordDelta(5, time.Time{}, []logentry.Mutation{schedMut})
 	if err != nil || !eff.Schedules || eff.Drops || s.ScheduleVersion() != 5 || s.DropVersion() != 0 {
 		t.Fatalf("RecordDelta(5) = (%+v, %v) schedVer=%d dropVer=%d, want schedules=true 5 0", eff, err, s.ScheduleVersion(), s.DropVersion())
 	}
@@ -575,7 +576,7 @@ func TestRecordDeltaTracksDropVersion(t *testing.T) {
 		})
 		for i, id := range []catalog.ObjectID{10, 11, 12} {
 			ver := logentry.LSN(2 + i)
-			eff, err := s.RecordDelta(ver, []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(id)}})
+			eff, err := s.RecordDelta(ver, time.Time{}, []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(id)}})
 			if err != nil {
 				t.Fatalf("RecordDelta(drop %d): %v", id, err)
 			}
@@ -630,7 +631,7 @@ func TestApplyDiffRefreshPreservesDiffPendingAndPropagatesCloseErr(t *testing.T)
 				WakeOutboxRetry: func() {},
 				ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 			})
-			err = s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, []logentry.Mutation{
+			err = s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, time.Time{}, []logentry.Mutation{
 				logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
 			})
 			if err != nil {
@@ -710,7 +711,7 @@ func TestApplyDiffRefreshPreservesDiffPendingAndPropagatesCloseErr(t *testing.T)
 				WakeOutboxRetry: func() {},
 				ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
 			})
-			err = s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, []logentry.Mutation{
+			err = s.applyDiff(t.Context(), s.byID["shard_1"], 0, 5, time.Time{}, []logentry.Mutation{
 				logentry.TablePut{Key: dpKey, Value: streamkey.EncodeDiffPending(streamkey.DiffPending{})},
 			})
 			if !errors.Is(err, removeErr) {

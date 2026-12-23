@@ -558,6 +558,67 @@ func TestOpenSnapshotReaderAndValidationErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("vanished_manifest_triggers_rescan", func(t *testing.T) {
+		store := objstore.NewMem()
+		populateArchive(t, store, db1, sm, nil, nil, tBase, tSafe)
+		gen0Key, err := backupfmt.BaseManifestKey(shardmap.MetaID, 1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen1Key, err := backupfmt.BaseManifestKey(shardmap.MetaID, 1, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ls := &liveShipStore{
+			Mem: store,
+			onAfterShardsList: func() {
+				env, gerr := store.Get(ctx, gen0Key)
+				if gerr != nil {
+					t.Fatal(gerr)
+				}
+				hdr, payload, derr := backupfmt.DecodeEnvelope(env)
+				if derr != nil {
+					t.Fatal(derr)
+				}
+				bm, derr := backupfmt.DecodeBaseManifest(payload)
+				if derr != nil {
+					t.Fatal(derr)
+				}
+				bm.Generation = 1
+				mp, merr := backupfmt.EncodeBaseManifest(bm)
+				if merr != nil {
+					t.Fatal(merr)
+				}
+				env1, eerr := backupfmt.EncodeEnvelope(hdr.DatabaseID, mp)
+				if eerr != nil {
+					t.Fatal(eerr)
+				}
+				if perr := store.Put(ctx, gen1Key, env1); perr != nil {
+					t.Fatal(perr)
+				}
+				if derr := store.Delete(ctx, gen0Key); derr != nil {
+					t.Fatal(derr)
+				}
+			},
+		}
+		r, err := OpenSnapshotReader(ctx, ls)
+		if err != nil {
+			t.Fatalf("OpenSnapshotReader failed after vanished meta manifest: %v", err)
+		}
+		defer func() {
+			if cerr := r.Close(); cerr != nil {
+				t.Fatal(cerr)
+			}
+		}()
+		if !ls.fired {
+			t.Fatal("vanished manifest hook never fired")
+		}
+		metaBases := r.BaseManifests(shardmap.MetaID)
+		if len(metaBases) != 1 || metaBases[0].Generation != 1 {
+			t.Fatalf("meta bases = %+v, want single manifest at generation 1", metaBases)
+		}
+	})
+
 	t.Run("meta_reclaimed_gap_before_newer_base", func(t *testing.T) {
 		store := objstore.NewMem()
 		populateArchive(t, store, db1, sm, nil, nil, tBase, tSafe)
@@ -690,7 +751,8 @@ func TestOpenSnapshotReaderAndValidationErrors(t *testing.T) {
 		store := objstore.NewMem()
 		tW1 := tBase + backupfmt.UnixNanos(time.Second)
 		tCut := tBase + backupfmt.UnixNanos(2*time.Second)
-		tW3 := tBase + backupfmt.UnixNanos(8*time.Second)
+		tW2 := tBase + backupfmt.UnixNanos(3*time.Second)
+		tW4 := tBase + backupfmt.UnixNanos(8*time.Second)
 		wal := map[ids.ShardID][]synthWALEntry{
 			shardmap.GlobalID: {
 				{
@@ -698,8 +760,12 @@ func TestOpenSnapshotReaderAndValidationErrors(t *testing.T) {
 					entry: logentry.Entry{LSN: 1, LeaderTime: time.Unix(0, int64(tW1)).UTC(), ShardMapEpoch: 1},
 				},
 				{
-					meta:  backupfmt.WalEntryMeta{LSN: 3, Time: tW3, ShardMapEpoch: 1},
-					entry: logentry.Entry{LSN: 3, LeaderTime: time.Unix(0, int64(tW3)).UTC(), ShardMapEpoch: 1},
+					meta:  backupfmt.WalEntryMeta{LSN: 2, Time: tW2, ShardMapEpoch: 1},
+					entry: logentry.Entry{LSN: 2, LeaderTime: time.Unix(0, int64(tW2)).UTC(), ShardMapEpoch: 1},
+				},
+				{
+					meta:  backupfmt.WalEntryMeta{LSN: 4, Time: tW4, ShardMapEpoch: 1},
+					entry: logentry.Entry{LSN: 4, LeaderTime: time.Unix(0, int64(tW4)).UTC(), ShardMapEpoch: 1},
 				},
 			},
 		}
@@ -717,6 +783,39 @@ func TestOpenSnapshotReaderAndValidationErrors(t *testing.T) {
 			}
 		}
 	})
+
+	for _, sid := range []ids.ShardID{shardmap.DataShardID(1), shardmap.GlobalID} {
+		t.Run("straddling_gap_fails_"+string(sid), func(t *testing.T) {
+			store := objstore.NewMem()
+			tW1 := tBase + backupfmt.UnixNanos(time.Second)
+			tCut := tBase + backupfmt.UnixNanos(2*time.Second)
+			tW3 := tBase + backupfmt.UnixNanos(8*time.Second)
+			wal := map[ids.ShardID][]synthWALEntry{
+				sid: {
+					{
+						meta:  backupfmt.WalEntryMeta{LSN: 1, Time: tW1, ShardMapEpoch: 1},
+						entry: logentry.Entry{LSN: 1, LeaderTime: time.Unix(0, int64(tW1)).UTC(), ShardMapEpoch: 1},
+					},
+					{
+						meta:  backupfmt.WalEntryMeta{LSN: 3, Time: tW3, ShardMapEpoch: 1},
+						entry: logentry.Entry{LSN: 3, LeaderTime: time.Unix(0, int64(tW3)).UTC(), ShardMapEpoch: 1},
+					},
+				},
+			}
+			populateArchive(t, store, db1, sm, nil, wal, tBase, tSafe)
+			_, err := Restore(ctx, RestoreOptions{
+				FS: vfs.NewMem(), Store: store, DataDir: "/out",
+				ToTime: opt.Some(time.Unix(0, int64(tCut)).UTC()),
+			})
+			gap, ok := errors.AsType[*LSNGapError](err)
+			if !ok {
+				t.Fatalf("err = %v, want *LSNGapError for straddling gap on %q", err, sid)
+			}
+			if gap.ShardID != sid || gap.MissingFirst != 2 || gap.MissingLast != 2 || gap.PrevTime != opt.Some(tW1) || gap.NextTime != opt.Some(tW3) {
+				t.Fatalf("unexpected gap error: %+v (%v)", gap, err)
+			}
+		})
+	}
 
 	t.Run("truncated_wal_frame_lsn_vs_key_range", func(t *testing.T) {
 		store := objstore.NewMem()
@@ -761,6 +860,76 @@ func TestOpenSnapshotReaderAndValidationErrors(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "last frame LSN 1") {
 			t.Fatalf("err = %q, want last frame LSN 1 mismatch", err.Error())
+		}
+	})
+
+	putGlobalWALSegment := func(t *testing.T, store objstore.Store, first, last logentry.LSN, frameLSNs []logentry.LSN) backupfmt.ObjectKey {
+		t.Helper()
+		var buf []byte
+		for _, lsn := range frameLSNs {
+			ts := tBase + backupfmt.UnixNanos(time.Duration(lsn)*time.Second)
+			enc, err := logentry.EncodeEntry(logentry.Entry{
+				LSN: lsn, LeaderTime: time.Unix(0, int64(ts)).UTC(), ShardMapEpoch: 1,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fr, err := EncodeWALFrame(nil, backupfmt.WalEntryMeta{LSN: lsn, Time: ts, ShardMapEpoch: 1}, enc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			buf = append(buf, fr...)
+		}
+		wKey, err := backupfmt.WalSegmentKey(shardmap.GlobalID, first, last)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wEnv, err := backupfmt.EncodeEnvelope(db1, buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put(ctx, wKey, wEnv); err != nil {
+			t.Fatal(err)
+		}
+		writer, _ := backupfmt.ParseWriterID("single")
+		wmKey, _ := backupfmt.WatermarksKey(writer)
+		wms := []backupfmt.ShardWatermark{
+			{ShardID: shardmap.MetaID, ShippedLSN: 1, HighTime: tSafe},
+			{ShardID: shardmap.GlobalID, ShippedLSN: last, HighTime: tSafe},
+			{ShardID: shardmap.DataShardID(1), ShippedLSN: 0, HighTime: tSafe},
+			{ShardID: shardmap.DataShardID(2), ShippedLSN: 0, HighTime: tSafe},
+		}
+		wmPayload, _ := backupfmt.EncodeNodeWatermarks(backupfmt.NodeWatermarks{DatabaseID: db1, WriterID: writer, Watermarks: wms})
+		wmEnv, _ := backupfmt.EncodeEnvelope(db1, wmPayload)
+		if err := store.Put(ctx, wmKey, wmEnv); err != nil {
+			t.Fatal(err)
+		}
+		return wKey
+	}
+
+	t.Run("wal_first_frame_lsn_mismatch", func(t *testing.T) {
+		store := objstore.NewMem()
+		populateArchive(t, store, db1, sm, nil, nil, tBase, tSafe)
+		wKey := putGlobalWALSegment(t, store, 1, 3, []logentry.LSN{2, 3})
+		_, err := Restore(ctx, RestoreOptions{FS: vfs.NewMem(), Store: store, DataDir: "/out"})
+		if _, ok := errors.AsType[*ArchiveError](err); !ok {
+			t.Fatalf("err = %v, want *ArchiveError for first frame LSN mismatch in %s", err, wKey)
+		}
+		if !strings.Contains(err.Error(), "first frame LSN 2") {
+			t.Fatalf("err = %q, want first frame LSN 2 mismatch", err.Error())
+		}
+	})
+
+	t.Run("wal_non_consecutive_frame_lsn", func(t *testing.T) {
+		store := objstore.NewMem()
+		populateArchive(t, store, db1, sm, nil, nil, tBase, tSafe)
+		wKey := putGlobalWALSegment(t, store, 1, 3, []logentry.LSN{1, 3})
+		_, err := Restore(ctx, RestoreOptions{FS: vfs.NewMem(), Store: store, DataDir: "/out"})
+		if _, ok := errors.AsType[*ArchiveError](err); !ok {
+			t.Fatalf("err = %v, want *ArchiveError for non-consecutive frame LSN in %s", err, wKey)
+		}
+		if !strings.Contains(err.Error(), "frame LSN 3 is not consecutive after 1") {
+			t.Fatalf("err = %q, want non-consecutive frame LSN mismatch", err.Error())
 		}
 	})
 }
@@ -819,7 +988,13 @@ func TestRestoreCrossShardFloorsAndFixupModes(t *testing.T) {
 		logentry.TablePut{Key: issKey, Value: []byte("iss")},
 		logentry.TablePut{Key: hashKey, Value: []byte("hash")},
 	}
-	baseMut := map[ids.ShardID][]logentry.Mutation{
+	// Leave Global base at LSN 0 so WAL LSN 1 is required to satisfy
+	// shard_65's RefLSN=1 across cutTime.
+	restoreBaseMut := map[ids.ShardID][]logentry.Mutation{
+		shardmap.MetaID:          authMuts,
+		shardmap.DataShardID(65): authMuts,
+	}
+	cloneBaseMut := map[ids.ShardID][]logentry.Mutation{
 		shardmap.MetaID:          authMuts,
 		shardmap.GlobalID:        authMuts,
 		shardmap.DataShardID(65): authMuts,
@@ -836,7 +1011,7 @@ func TestRestoreCrossShardFloorsAndFixupModes(t *testing.T) {
 		}},
 	}
 	store := objstore.NewMem()
-	populateArchive(t, store, oldID, sm, baseMut, wal, tBase, tSafe)
+	populateArchive(t, store, oldID, sm, restoreBaseMut, wal, tBase, tSafe)
 
 	mem := vfs.NewMem()
 	res, err := Restore(ctx, RestoreOptions{
@@ -920,7 +1095,7 @@ func TestRestoreCrossShardFloorsAndFixupModes(t *testing.T) {
 		t.Fatal(err)
 	}
 	cloneStore := objstore.NewMem()
-	populateArchive(t, cloneStore, oldID, sm, baseMut, nil, tBase, tSafe)
+	populateArchive(t, cloneStore, oldID, sm, cloneBaseMut, nil, tBase, tSafe)
 	if _, err := Restore(ctx, RestoreOptions{FS: mem, Store: cloneStore, DataDir: "/clone/db", NewDBID: opt.Some(newID)}); err != nil {
 		t.Fatal(err)
 	}

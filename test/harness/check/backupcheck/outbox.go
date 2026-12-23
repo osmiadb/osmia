@@ -28,21 +28,26 @@ type outboxPayloadID struct {
 	pos   outboxkey.OutboxPos
 }
 
+type causalTime struct {
+	ts    backupfmt.UnixNanos
+	exact bool
+}
+
 type causalLog struct {
-	emits          map[outboxEventID]backupfmt.UnixNanos
+	emits          map[outboxEventID]causalTime
 	senderOf       map[[16]byte]keyspace.Tenant
-	deliveries     map[[16]byte]backupfmt.UnixNanos
-	acks           map[[16]byte]backupfmt.UnixNanos
+	deliveries     map[[16]byte]causalTime
+	acks           map[[16]byte]causalTime
 	keyToEvent     map[string]outboxEventID
 	payloadToEvent map[outboxPayloadID]outboxEventID
 }
 
 func newCausalLog() *causalLog {
 	return &causalLog{
-		emits:          map[outboxEventID]backupfmt.UnixNanos{},
+		emits:          map[outboxEventID]causalTime{},
 		senderOf:       map[[16]byte]keyspace.Tenant{},
-		deliveries:     map[[16]byte]backupfmt.UnixNanos{},
-		acks:           map[[16]byte]backupfmt.UnixNanos{},
+		deliveries:     map[[16]byte]causalTime{},
+		acks:           map[[16]byte]causalTime{},
 		keyToEvent:     map[string]outboxEventID{},
 		payloadToEvent: map[outboxPayloadID]outboxEventID{},
 	}
@@ -66,9 +71,12 @@ func newRestoredOutboxState() *restoredOutboxState {
 	}
 }
 
-func recordMinTS(dst map[[16]byte]backupfmt.UnixNanos, id [16]byte, ts backupfmt.UnixNanos) {
-	if prev, ok := dst[id]; !ok || ts < prev {
-		dst[id] = ts
+// recordCausalTime keeps the earliest timestamp per precision class and lets
+// exact nanosecond WAL timestamps override microsecond-truncated base seeds.
+func recordCausalTime[K comparable](dst map[K]causalTime, key K, ts backupfmt.UnixNanos, exact bool) {
+	prev, ok := dst[key]
+	if !ok || (exact && !prev.exact) || (exact == prev.exact && ts < prev.ts) {
+		dst[key] = causalTime{ts: ts, exact: exact}
 	}
 }
 
@@ -101,23 +109,25 @@ func recordCausalBase(c *causalLog, m *statemachine.Machine, baseCutTime backupf
 				c.keyToEvent[string(k)] = id
 				c.senderOf[ent.EventID] = mk.Group.Src
 				c.payloadToEvent[pid] = id
-				if prev, ok := c.emits[id]; !ok || ts < prev {
-					c.emits[id] = ts
-				}
+				recordCausalTime(c.emits, id, ts, false)
 			} else if mk, err := outboxkey.DecodeOutboxShardMetaKey(k); err == nil && mk.Kind == outboxkey.OutboxPendingRetire {
 				if ret, derr := outboxkey.DecodeOutboxRetire(v); derr == nil {
+					ackTS := baseCutTime
+					if ret.AckTimeMicros > 0 {
+						ackTS = backupfmt.UnixNanos(ret.AckTimeMicros) * 1000
+					}
 					for _, evID := range ret.EventIDs {
-						recordMinTS(c.acks, evID, baseCutTime)
+						recordCausalTime(c.acks, evID, ackTS, false)
 					}
 				}
 			}
 		case bytes.HasPrefix(k, keys.InboxDedup.Tag()):
 			if dk, err := outboxkey.DecodeInboxDedupKey(k); err == nil && !dk.Cutoff {
-				recordMinTS(c.deliveries, dk.EventID, decodeStoreTimeOrFallback(v, baseCutTime))
+				recordCausalTime(c.deliveries, dk.EventID, decodeStoreTimeOrFallback(v, baseCutTime), false)
 			}
 		case bytes.HasPrefix(k, keys.RetiredDedup.Tag()):
 			if _, _, evID, err := outboxkey.DecodeRetiredDedupKey(k); err == nil {
-				recordMinTS(c.deliveries, evID, decodeStoreTimeOrFallback(v, baseCutTime))
+				recordCausalTime(c.deliveries, evID, decodeStoreTimeOrFallback(v, baseCutTime), false)
 			}
 		}
 		return nil
@@ -141,25 +151,23 @@ func recordCausalEntry(c *causalLog, lsn logentry.LSN, ts backupfmt.UnixNanos, r
 						c.keyToEvent[string(m.Key)] = id
 						c.senderOf[ent.EventID] = mk.Group.Src
 						c.payloadToEvent[pid] = id
-						if prev, ok := c.emits[id]; !ok || ts < prev {
-							c.emits[id] = ts
-						}
+						recordCausalTime(c.emits, id, ts, true)
 					}
 				} else if mk, err := outboxkey.DecodeOutboxShardMetaKey(m.Key); err == nil && mk.Kind == outboxkey.OutboxPendingRetire {
 					if ret, derr := outboxkey.DecodeOutboxRetire(m.Value); derr == nil {
 						for _, evID := range ret.EventIDs {
-							recordMinTS(c.acks, evID, ts)
+							recordCausalTime(c.acks, evID, ts, true)
 						}
 					}
 				}
 			case bytes.HasPrefix(m.Key, keys.InboxDedup.Tag()):
 				if dk, err := outboxkey.DecodeInboxDedupKey(m.Key); err == nil && !dk.Cutoff {
-					recordMinTS(c.deliveries, dk.EventID, ts)
+					recordCausalTime(c.deliveries, dk.EventID, ts, true)
 				}
 			}
 		case logentry.TableDelete:
 			if id, ok := c.keyToEvent[string(m.Key)]; ok {
-				recordMinTS(c.acks, id.eventID, ts)
+				recordCausalTime(c.acks, id.eventID, ts, true)
 			}
 		}
 	}
@@ -249,15 +257,15 @@ func compareOutboxPayloadID(a, b outboxPayloadID) int {
 func checkOutboxCausality(f *checkcore.Findings, cutTime backupfmt.UnixNanos, causal *causalLog, st *restoredOutboxState) bool {
 	saw := len(causal.emits) > 0 || len(causal.deliveries) > 0 || len(st.outbox) > 0 || len(st.payloads) > 0 || len(st.inbox) > 0 || len(st.retired) > 0
 	for _, evID := range slices.SortedFunc(maps.Keys(causal.deliveries), compareEventIDBytes) {
-		t3 := causal.deliveries[evID]
+		t3 := causal.deliveries[evID].ts
 		if sender, hasSender := causal.senderOf[evID]; hasSender {
 			id := outboxEventID{sender: sender, eventID: evID}
-			if t1, hasEmit := causal.emits[id]; hasEmit && t1 >= t3 {
-				f.AddViolation("EV-11", "outbox event %x violated strict HLC order T1 < T3 (%d >= %d)", evID, t1, t3)
+			if t1, hasEmit := causal.emits[id]; hasEmit && t1.ts >= t3 {
+				f.AddViolation("EV-11", "outbox event %x violated strict HLC order T1 < T3 (%d >= %d)", evID, t1.ts, t3)
 			}
 		}
-		if t4, hasAck := causal.acks[evID]; hasAck && t3 >= t4 {
-			f.AddViolation("EV-11", "outbox event %x violated strict HLC order T3 < T4 (%d >= %d)", evID, t3, t4)
+		if t4, hasAck := causal.acks[evID]; hasAck && t3 >= t4.ts {
+			f.AddViolation("EV-11", "outbox event %x violated strict HLC order T3 < T4 (%d >= %d)", evID, t3, t4.ts)
 		}
 	}
 	for _, pid := range slices.SortedFunc(maps.Keys(st.entryPayload), compareOutboxPayloadID) {
@@ -277,31 +285,31 @@ func checkOutboxCausality(f *checkcore.Findings, cutTime backupfmt.UnixNanos, ca
 			continue
 		}
 		if id, known := causal.payloadToEvent[pid]; known {
-			if t1, hasEmit := causal.emits[id]; hasEmit && t1 > cutTime {
-				f.AddViolation("EV-11", "restored outbox_payload contains orphan event %x emitted after cut (%d > %d)", id.eventID, t1, cutTime)
+			if t1, hasEmit := causal.emits[id]; hasEmit && t1.ts > cutTime {
+				f.AddViolation("EV-11", "restored outbox_payload contains orphan event %x emitted after cut (%d > %d)", id.eventID, t1.ts, cutTime)
 			}
 		}
 	}
 	for _, evID := range slices.SortedFunc(maps.Keys(st.inbox), compareEventIDBytes) {
 		if sender, hasSender := causal.senderOf[evID]; hasSender {
-			if t1, hasEmit := causal.emits[outboxEventID{sender: sender, eventID: evID}]; hasEmit && t1 > cutTime {
-				f.AddViolation("EV-11", "restored inbox_dedup contains orphan event %x emitted after cut (%d > %d)", evID, t1, cutTime)
+			if t1, hasEmit := causal.emits[outboxEventID{sender: sender, eventID: evID}]; hasEmit && t1.ts > cutTime {
+				f.AddViolation("EV-11", "restored inbox_dedup contains orphan event %x emitted after cut (%d > %d)", evID, t1.ts, cutTime)
 			}
 		}
 	}
 	for _, evID := range slices.SortedFunc(maps.Keys(st.retired), compareEventIDBytes) {
 		if sender, hasSender := causal.senderOf[evID]; hasSender {
-			if t1, hasEmit := causal.emits[outboxEventID{sender: sender, eventID: evID}]; hasEmit && t1 > cutTime {
-				f.AddViolation("EV-11", "restored retired_dedup contains orphan event %x emitted after cut (%d > %d)", evID, t1, cutTime)
+			if t1, hasEmit := causal.emits[outboxEventID{sender: sender, eventID: evID}]; hasEmit && t1.ts > cutTime {
+				f.AddViolation("EV-11", "restored retired_dedup contains orphan event %x emitted after cut (%d > %d)", evID, t1.ts, cutTime)
 			}
 		}
 	}
 	for _, id := range slices.SortedFunc(maps.Keys(causal.emits), compareOutboxEventID) {
-		t1 := causal.emits[id]
+		t1 := causal.emits[id].ts
 		if t1 > cutTime {
 			continue
 		}
-		if t4, hasAck := causal.acks[id.eventID]; hasAck && t4 <= cutTime {
+		if t4, hasAck := causal.acks[id.eventID]; hasAck && t4.ts <= cutTime {
 			continue
 		}
 		if _, ok := st.outbox[id]; !ok && !st.inbox[id.eventID] && !st.retired[id.eventID] {

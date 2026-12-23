@@ -1174,4 +1174,259 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 			t.Fatalf("violations = %q, want orphan retired_dedup violation", got)
 		}
 	})
+
+	t.Run("base_compacted_t3_ge_t4_fails_EV11", func(t *testing.T) {
+		tBase10 := tBase + backupfmt.UnixNanos(10*time.Second)
+		tDeliver7 := tBase + backupfmt.UnixNanos(7*time.Second)
+		tAck6 := tBase + backupfmt.UnixNanos(6*time.Second)
+		retKey, err := outboxkey.OutboxPendingRetireKey(dstTenant, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		retVal, err := outboxkey.EncodeOutboxRetire(outboxkey.OutboxRetire{
+			AckTimeMicros: ids.EpochMicros(tAck6 / 1000),
+			EventIDs:      [][16]byte{evID},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		inboxVal := binary.BigEndian.AppendUint64(nil, uint64(ids.EpochMicros(tDeliver7/1000)))
+		baseMut := map[ids.ShardID][]logentry.Mutation{
+			shardmap.DataShardID(1): {logentry.TablePut{Key: retKey, Value: retVal}},
+			shardmap.DataShardID(2): {logentry.TablePut{Key: inboxKey, Value: inboxVal}},
+		}
+		objs := buildSynthArchiveWith(t, oldID, sm, baseMut, nil, nil, tBase10, tSafe)
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		f := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tBase10 + backupfmt.UnixNanos(2*time.Second)), NewDBID: newID, Mode: backupcheck.ModeRestore{}, Findings: f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := joinedViolations(f); !strings.Contains(got, "T3 < T4") {
+			t.Fatalf("violations = %q, want T3 < T4 violation for base-compacted OutboxPendingRetire", got)
+		}
+	})
+
+	t.Run("multi_base_submicrosecond_wal_emit_beats_base_truncation", func(t *testing.T) {
+		tEmit := tBase + backupfmt.UnixNanos(10*time.Second+500*time.Nanosecond)
+		tCutSub := tBase + backupfmt.UnixNanos(10*time.Second+200*time.Nanosecond)
+		tBase1 := tBase + backupfmt.UnixNanos(20*time.Second)
+		_, mv, pk, pv := makeEntry(tEmit)
+		emitEntry := logentry.Entry{
+			LSN: 1, LeaderTime: time.Unix(0, int64(tEmit)).UTC(), ShardMapEpoch: 1,
+			Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: metaKey, Value: mv},
+				logentry.TablePut{Key: pk, Value: pv},
+			},
+		}
+		extra := map[ids.ShardID][]struct {
+			meta  backupfmt.WalEntryMeta
+			entry logentry.Entry
+		}{
+			shardmap.DataShardID(1): {{
+				meta:  backupfmt.WalEntryMeta{LSN: 1, Time: tEmit, ShardMapEpoch: 1},
+				entry: emitEntry,
+			}},
+		}
+		objs := buildSynthArchive(t, oldID, sm, extra, tBase, tSafe)
+		// Materialize the valid restored state from base0 before adding base1.
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+
+		// Publish base1 at 20s on shard_1 containing the microsecond-truncated
+		// EmittedAtMicros (10s) of the event emitted at 10s+500ns.
+		crcTbl := crc32.MakeTable(crc32.Castagnoli)
+		b1Mem := vfs.NewMem()
+		sid := shardmap.DataShardID(1)
+		m, err := statemachine.Open(b1Mem, string(sid), statemachine.Options{
+			Tables:  kv.Options{Clock: clock.Real{}, Timeline: kv.InspectMode{}},
+			Streams: stream.Options{Timeline: stream.InspectMode{}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		enc, err := logentry.EncodeEntry(emitEntry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Apply(1, enc); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := m.TakeSnapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var bfiles []backupfmt.BaseFile
+		for _, f := range snap.Files() {
+			sr, err := snap.Open(f.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(sr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sum := sha256.Sum256(data)
+			objKey, err := backupfmt.ObjectBlobKey(sid, sum)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, err := backupfmt.EncodeEnvelope(oldID, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			objs[objKey.String()] = env
+			bfiles = append(bfiles, backupfmt.BaseFile{
+				Path: f.Path, SHA256: sum, Size: uint64(len(data)), CRC32C: crc32.Checksum(data, crcTbl),
+			})
+		}
+		if err := errors.Join(snap.Close(), m.Close()); err != nil {
+			t.Fatal(err)
+		}
+		mPayload, err := backupfmt.EncodeBaseManifest(backupfmt.BaseManifest{
+			Version: backupfmt.ManifestVersion, DatabaseID: oldID, ShardID: sid,
+			CheckpointLSN: 1, CutTime: tBase1, ShardMapEpoch: sm.Epoch, Files: bfiles,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mKey, err := backupfmt.BaseManifestKey(sid, 1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mEnv, err := backupfmt.EncodeEnvelope(oldID, mPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		objs[mKey.String()] = mEnv
+
+		f := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCutSub), NewDBID: newID, Mode: backupcheck.ModeRestore{}, Findings: f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if vs := f.Violations(); len(vs) != 0 {
+			t.Fatalf("unexpected violations: %+v", vs)
+		}
+	})
+
+	t.Run("outbox_payload_field_mismatch_fails_EV11", func(t *testing.T) {
+		_, mv, pk, pv := makeEntry(tCut)
+		otherEvID := evID
+		otherEvID[0] ^= 0xff
+		mismatchCases := []struct {
+			name    string
+			payload outboxkey.OutboxPayload
+		}{
+			{
+				name: "event_id",
+				payload: outboxkey.OutboxPayload{
+					EventID: otherEvID, EmittedAtMicros: ids.EpochMicros(tCut / 1000), OriginShardID: shardmap.DataShardID(1), Columns: []byte("p"),
+				},
+			},
+			{
+				name: "emitted_at_micros",
+				payload: outboxkey.OutboxPayload{
+					EventID: evID, EmittedAtMicros: ids.EpochMicros(tAfter1 / 1000), OriginShardID: shardmap.DataShardID(1), Columns: []byte("p"),
+				},
+			},
+		}
+		extra := map[ids.ShardID][]struct {
+			meta  backupfmt.WalEntryMeta
+			entry logentry.Entry
+		}{
+			shardmap.DataShardID(1): {{
+				meta: backupfmt.WalEntryMeta{LSN: 1, Time: tCut, ShardMapEpoch: 1},
+				entry: logentry.Entry{
+					LSN: 1, LeaderTime: time.Unix(0, int64(tCut)).UTC(), ShardMapEpoch: 1,
+					Mutations: []logentry.Mutation{
+						logentry.TablePut{Key: metaKey, Value: mv},
+						logentry.TablePut{Key: pk, Value: pv},
+					},
+				},
+			}},
+		}
+		objs := buildSynthArchive(t, oldID, sm, extra, tBase, tSafe)
+		for _, tc := range mismatchCases {
+			t.Run(tc.name, func(t *testing.T) {
+				badPV, err := outboxkey.EncodeOutboxPayload(tc.payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+					if sid != shardmap.DataShardID(1) {
+						return
+					}
+					enc, err := logentry.EncodeEntry(logentry.Entry{
+						LSN: 1, LeaderTime: time.Unix(0, int64(tCut)).UTC(), ShardMapEpoch: 1,
+						Mutations: []logentry.Mutation{
+							logentry.TablePut{Key: metaKey, Value: mv},
+							logentry.TablePut{Key: pk, Value: badPV},
+						},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := m.Apply(1, enc); err != nil {
+						t.Fatal(err)
+					}
+				}, 0)
+				f := checkcore.NewFindings(nil, nil)
+				if err := backupcheck.CheckRestore(backupcheck.Input{
+					ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewDBID: newID, Mode: backupcheck.ModeRestore{}, Findings: f,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if got := joinedViolations(f); !strings.Contains(got, "does not match outbox_meta entry") {
+					t.Fatalf("violations = %q, want outbox_payload mismatch", got)
+				}
+			})
+		}
+	})
+
+	t.Run("orphan_outbox_payload_0x20_fails_EV11", func(t *testing.T) {
+		_, mv, pk, pv := makeEntry(tAfter1)
+		extra := map[ids.ShardID][]struct {
+			meta  backupfmt.WalEntryMeta
+			entry logentry.Entry
+		}{
+			shardmap.DataShardID(1): {{
+				meta: backupfmt.WalEntryMeta{LSN: 1, Time: tAfter1, ShardMapEpoch: 1},
+				entry: logentry.Entry{
+					LSN: 1, LeaderTime: time.Unix(0, int64(tAfter1)).UTC(), ShardMapEpoch: 1,
+					Mutations: []logentry.Mutation{
+						logentry.TablePut{Key: metaKey, Value: mv},
+						logentry.TablePut{Key: pk, Value: pv},
+					},
+				},
+			}},
+		}
+		objs := buildSynthArchive(t, oldID, sm, extra, tBase, tSafe)
+		// Restore only 0x20 without its live 0x1f entry.
+		fsys, dir := materializeRestored(t, objs, sm, newID, backupcheck.ModeRestore{}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+			if sid != shardmap.DataShardID(1) {
+				return
+			}
+			enc, err := logentry.EncodeEntry(logentry.Entry{
+				LSN: 1, LeaderTime: time.Unix(0, int64(tAfter1)).UTC(), ShardMapEpoch: 1,
+				Mutations: []logentry.Mutation{logentry.TablePut{Key: pk, Value: pv}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Apply(1, enc); err != nil {
+				t.Fatal(err)
+			}
+		}, 0)
+		f := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, Target: opt.Some(tCut), NewDBID: newID, Mode: backupcheck.ModeRestore{}, Findings: f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := joinedViolations(f); !strings.Contains(got, "outbox_payload contains orphan event") {
+			t.Fatalf("violations = %q, want orphan outbox_payload violation", got)
+		}
+	})
 }

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"hash/crc32"
 	"reflect"
 	"strings"
@@ -60,21 +61,29 @@ func TestEnvelopeRoundTripAndCorruption(t *testing.T) {
 	}
 	// Corrupt magic, version, header CRC, payload, and trailer.
 	for _, tc := range []struct {
-		name string
-		flip int
+		name    string
+		flip    int
+		wantOff opt.Val[int64]
 	}{
-		{"magic", 0},
-		{"version", 8},
-		{"database_id", 12},
-		{"header_crc", 31},
-		{"payload", backupfmt.EnvelopeHeaderSize},
-		{"payload_crc", len(env) - 1},
+		{"magic", 0, opt.Some(int64(0))},
+		{"version", 8, opt.Some(int64(28))},
+		{"database_id", 12, opt.Some(int64(28))},
+		{"header_crc", 31, opt.Some(int64(28))},
+		{"payload", backupfmt.EnvelopeHeaderSize, opt.None[int64]()},
+		{"payload_crc", len(env) - 1, opt.None[int64]()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bad := append([]byte(nil), env...)
 			bad[tc.flip] ^= 0x01
-			if _, _, err := backupfmt.DecodeEnvelope(bad); err == nil {
+			_, _, err := backupfmt.DecodeEnvelope(bad)
+			if err == nil {
 				t.Fatalf("DecodeEnvelope accepted corrupted %s", tc.name)
+			}
+			if wantOff, ok := tc.wantOff.Get(); ok {
+				herr, matched := errors.AsType[*backupfmt.HeaderError](err)
+				if !matched || herr.Offset != wantOff {
+					t.Fatalf("HeaderError = (%+v, %v), want offset %d", herr, matched, wantOff)
+				}
 			}
 		})
 	}
@@ -86,8 +95,10 @@ func TestEnvelopeRoundTripAndCorruption(t *testing.T) {
 		}
 		binary.LittleEndian.PutUint32(badHdr[8:12], 2)
 		recomputeHeaderCRC(&badHdr)
-		if _, err := backupfmt.DecodeEnvelopeHeader(badHdr[:]); err == nil {
-			t.Fatal("DecodeEnvelopeHeader accepted version 2 with valid header CRC")
+		_, err = backupfmt.DecodeEnvelopeHeader(badHdr[:])
+		herr, ok := errors.AsType[*backupfmt.HeaderError](err)
+		if !ok || herr.Offset != 8 {
+			t.Fatalf("DecodeEnvelopeHeader err = %v, want *HeaderError at offset 8", err)
 		}
 	})
 	t.Run("bad_magic_valid_crc", func(t *testing.T) {
@@ -97,8 +108,10 @@ func TestEnvelopeRoundTripAndCorruption(t *testing.T) {
 		}
 		badHdr[0] ^= 0x01
 		recomputeHeaderCRC(&badHdr)
-		if _, err := backupfmt.DecodeEnvelopeHeader(badHdr[:]); err == nil {
-			t.Fatal("DecodeEnvelopeHeader accepted bad magic with valid header CRC")
+		_, err = backupfmt.DecodeEnvelopeHeader(badHdr[:])
+		herr, ok := errors.AsType[*backupfmt.HeaderError](err)
+		if !ok || herr.Offset != 0 {
+			t.Fatalf("DecodeEnvelopeHeader err = %v, want *HeaderError at offset 0", err)
 		}
 	})
 	t.Run("zero_database_id_valid_crc", func(t *testing.T) {
@@ -108,8 +121,10 @@ func TestEnvelopeRoundTripAndCorruption(t *testing.T) {
 		}
 		clear(badHdr[12:28])
 		recomputeHeaderCRC(&badHdr)
-		if _, err := backupfmt.DecodeEnvelopeHeader(badHdr[:]); err == nil {
-			t.Fatal("DecodeEnvelopeHeader accepted zero DatabaseID with valid header CRC")
+		_, err = backupfmt.DecodeEnvelopeHeader(badHdr[:])
+		herr, ok := errors.AsType[*backupfmt.HeaderError](err)
+		if !ok || herr.Offset != 12 {
+			t.Fatalf("DecodeEnvelopeHeader err = %v, want *HeaderError at offset 12", err)
 		}
 	})
 	if _, err := backupfmt.EncodeEnvelopeHeader(ids.DatabaseID{}); err == nil {

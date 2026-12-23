@@ -408,10 +408,12 @@ func listAndIngestPrefix(ctx context.Context, store objstore.Store, byDB map[ids
 		}
 		for _, obj := range page.Objects {
 			if err := ingestArchiveObject(ctx, store, byDB, obj); err != nil {
-				if pfx == "shards/" && errors.Is(err, objstore.ErrNotFound) {
-					// Concurrent GC removed this shard object between ListPage
-					// and Get/GetRange; any object still required by a retained
-					// manifest or replay cut fails loudly when read or replayed.
+				if pfx == "shards/" && isShardObjectBlobKey(obj.Key) && errors.Is(err, objstore.ErrNotFound) {
+					// Concurrent GC removed this unreferenced object blob
+					// between ListPage and GetRange; any blob still required
+					// by a retained manifest fails when read. Vanished bases/
+					// and wal/ entries propagate ErrNotFound to trigger a
+					// bounded re-scan.
 					continue
 				}
 				return err
@@ -422,6 +424,15 @@ func listAndIngestPrefix(ctx context.Context, store objstore.Store, byDB map[ids
 		}
 		cursor = page.NextCursor
 	}
+}
+
+func isShardObjectBlobKey(key backupfmt.ObjectKey) bool {
+	rest, ok := strings.CutPrefix(key.String(), "shards/")
+	if !ok {
+		return false
+	}
+	_, tail, ok := strings.Cut(rest, "/")
+	return ok && strings.HasPrefix(tail, "objects/")
 }
 
 func ingestMarkerData(byDB map[ids.DatabaseID]*archiveDB, key backupfmt.ObjectKey, data []byte) error {
@@ -468,13 +479,6 @@ func ingestArchiveObject(ctx context.Context, store objstore.Store, byDB map[ids
 	}
 	keyStr := key.String()
 	switch {
-	case keyStr == "marker":
-		data, err := store.Get(ctx, key)
-		if err != nil {
-			return fmt.Errorf("read backup marker %s: %w", key, err)
-		}
-		return ingestMarkerData(byDB, key, data)
-
 	case strings.HasPrefix(keyStr, "watermarks/"):
 		data, err := store.Get(ctx, key)
 		if err != nil {

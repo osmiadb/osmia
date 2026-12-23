@@ -380,14 +380,6 @@ func replayShardIntoStaging(
 				reachedCut = nextLSN > wm.ShippedLSN
 				break
 			}
-			stop, serr := stopAt(m, fr)
-			if serr != nil {
-				return shardReplayStats{}, serr
-			}
-			if stop {
-				reachedCut = true
-				break
-			}
 			if fr.Meta.LSN != nextLSN {
 				return shardReplayStats{}, &LSNGapError{
 					ShardID:      shardID,
@@ -396,6 +388,14 @@ func replayShardIntoStaging(
 					PrevTime:     opt.Some(prevTime),
 					NextTime:     opt.Some(fr.Meta.Time),
 				}
+			}
+			stop, serr := stopAt(m, fr)
+			if serr != nil {
+				return shardReplayStats{}, serr
+			}
+			if stop {
+				reachedCut = true
+				break
 			}
 			if err := m.Apply(fr.Meta.LSN, fr.Entry); err != nil {
 				return shardReplayStats{}, fmt.Errorf("restore backup: apply shard %q LSN %d: %w", shardID, fr.Meta.LSN, err)

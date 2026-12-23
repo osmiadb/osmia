@@ -2,6 +2,7 @@ package adjudicator
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"time"
@@ -81,7 +82,118 @@ type scheduleStreamHooks struct {
 	lastEmit     func() commitrequest.AssignedEmit
 }
 
-var _ outboxstage.DeliverTarget = (*streamDecider)(nil)
+var _ outboxstage.DeliverTarget = streamOutboxTarget{}
+
+// streamOutboxTarget implements outboxstage.DeliverTarget over a streamDecider
+// without adding adapter methods to streamDecider itself.
+type streamOutboxTarget struct {
+	d *streamDecider
+}
+
+func (t streamOutboxTarget) OutboxPaused() bool     { return t.d.set.OutboxPaused() }
+func (t streamOutboxTarget) BackgroundPaused() bool { return t.d.set.BackgroundPaused() }
+func (t streamOutboxTarget) ReceiverFenced(dst keyspace.Tenant) bool {
+	return t.d.con.fenced(dst)
+}
+
+func (streamOutboxTarget) WantTarget(loads *kvstage.Loads, id logentry.StreamID, tn keyspace.Tenant) {
+	loads.WantPoint(streamkey.StreamShardStatsKey(id))
+	loads.WantPoint(streamkey.StreamEndKey(id))
+	if key, err := streamkey.StreamTenantStatsKey(id, tn); err == nil {
+		loads.WantPoint(key)
+	}
+}
+
+func (ot streamOutboxTarget) CheckCapacity(id logentry.StreamID, queue bool, tn keyspace.Tenant, check outboxstage.TargetCheck) kvstage.Step[outboxstage.TargetRoom] {
+	d := ot.d
+	s := d.stream(id)
+	var initG kvstage.PreloadGather
+	if _, ab, ok := kvstage.Gather(&initG, d.shardStats(s)); !ok && ab.IsFault() {
+		return ab.Into[outboxstage.TargetRoom]()
+	}
+	if _, ab, ok := kvstage.Gather(&initG, d.streamEnd(s)); !ok && ab.IsFault() {
+		return ab.Into[outboxstage.TargetRoom]()
+	}
+	t, ab, ok := kvstage.Gather(&initG, d.tenant(s, tn))
+	if !ok && ab.IsFault() {
+		return ab.Into[outboxstage.TargetRoom]()
+	}
+	if _, ab, ok := initG.Done().Unwrap(); !ok {
+		return ab.Into[outboxstage.TargetRoom]()
+	}
+	if c, isQueue := queueOf(d.set, s.id); isQueue != queue || c.Limits.IsSchedule {
+		return kvstage.Fault[outboxstage.TargetRoom](fmt.Errorf("an OutboxDeliver to the stream %d says that it is a queue: %v, and the catalog of the request says %v", s.id, queue, isQueue))
+	}
+	if len(check.Sizes) == 0 {
+		return kvstage.Ready(outboxstage.TargetRoom{})
+	}
+	fit := d.deliveryFits(s, t, check.Limits, check.Sizes)
+	if check.RejectWhenZero && fit == 0 {
+		return kvstage.Fault[outboxstage.TargetRoom](d.deliveryFull(s, t, check.Limits, check.Name, check.Sizes[0]))
+	}
+	return kvstage.Ready(outboxstage.TargetRoom{Fit: fit})
+}
+
+func (ot streamOutboxTarget) AppendDelivered(id logentry.StreamID, _ bool, tn keyspace.Tenant, item outboxstage.DeliveredEvent) kvstage.Step[struct{}] {
+	d := ot.d
+	s := d.stream(id)
+	var initG kvstage.PreloadGather
+	if _, ab, ok := kvstage.Gather(&initG, d.shardStats(s)); !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
+	}
+	if _, ab, ok := kvstage.Gather(&initG, d.streamEnd(s)); !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
+	}
+	t, ab, ok := kvstage.Gather(&initG, d.tenant(s, tn))
+	if !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
+	}
+	if _, ab, ok := initG.Done().Unwrap(); !ok {
+		return ab.Into[struct{}]()
+	}
+	ev, lim := item.Event, item.Limits
+	size := ev.Size()
+	if !defectOn(defectIgnoresMaxSize) {
+		tenantBytes := func() uint64 { _, b := t.stats.Events(); return b }
+		for lim.DropOldest && lim.MaxSizePerTenant.IsSome() && t.tenant.HasTenant() && t.stats.VisibleCount > 0 && !fitsLimit(tenantBytes(), size, lim.MaxSizePerTenant) {
+			if _, ab, ok := d.removeOldest(s, t).Unwrap(); !ok {
+				return ab.Into[struct{}]()
+			}
+			d.dropped = true
+		}
+		shardBytes := func() uint64 { _, b := s.shard.Events(); return b }
+		for lim.DropOldest && lim.MaxSize.IsSome() && s.shard.VisibleCount > 0 && !fitsLimit(shardBytes(), size, lim.MaxSize) {
+			u, _, step := d.oldestTenant(s)
+			found, ab, ok := step.Unwrap()
+			if !ok {
+				return ab.Into[struct{}]()
+			}
+			if !found {
+				return kvstage.Fault[struct{}](fmt.Errorf("stream %d has %d visible events on the shard, and no oldest visible event of a tenant", s.id, s.shard.VisibleCount))
+			}
+			if _, ab, ok := d.removeOldest(s, u).Unwrap(); !ok {
+				return ab.Into[struct{}]()
+			}
+			d.dropped = true
+		}
+	}
+	emittedAt := ev.EmittedAt
+	wasLive := t.live()
+	ref, err := d.place(s, &ev, emittedAt, d.now)
+	if err != nil {
+		return kvstage.Fault[struct{}](err)
+	}
+	visible := streamkey.StreamByVisibleAtValue{
+		StreamEventRef: ref, EmittedAt: emittedAt, EventID: ev.EventID,
+		OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
+	}
+	if _, ab, ok := d.becomeVisible(s, t, ev.Seq, d.now, visible).Unwrap(); !ok {
+		return ab.Into[struct{}]()
+	}
+	d.leaveExpiry(lim, d.now)
+	d.added(s, t, wasLive, uint64(ref.Pos))
+	return kvstage.Ready(struct{}{})
+}
 
 // consumerUnits bundles the per-run Consumer domain units and fence transition
 // state so runCoord holds all Consumer state under one non-partial pointer.
@@ -358,7 +470,7 @@ func (c *streamCache) newRun(loads *streamLoads, now time.Time, nextLSN logentry
 		deliver:    deliver,
 	}
 	r.sch = sch
-	r.ob = outboxstage.NewDecider(&c.outbox, stage, str, nextLSN, epochNow, at)
+	r.ob = outboxstage.NewDecider(&c.outbox, stage, streamOutboxTarget{d: str}, nextLSN, epochNow, at)
 	return r, true
 }
 
@@ -375,7 +487,7 @@ func (c *streamCache) heldDelivery(ops []commitrequest.StreamOp, loads *streamLo
 	if !ok {
 		return nil, false, true, nil
 	}
-	outcomes, held, err = outboxstage.HeldDelivery(ops, r.str)
+	outcomes, held, err = outboxstage.HeldDelivery(ops, streamOutboxTarget{d: r.str})
 	return outcomes, held, false, err
 }
 
@@ -398,20 +510,22 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 		}
 	}
 	var expiryG kvstage.PreloadGather
-	for _, op := range ops {
-		lim, ok := op.PreEmitExpiry()
-		id, named := op.StreamID()
-		if !ok || !named {
-			continue
-		}
-		s := r.str.stream(id)
-		if s.expiryDone {
-			continue
-		}
-		s.expiryDone = true
-		if maxAge, ok := lim.MaxAge.Get(); ok {
-			if _, ab, ok := kvstage.Gather(&expiryG, r.str.expire(s, maxAge, -1)); !ok && ab.IsFault() {
-				return nil, ab.Err()
+	if !r.str.set.BackgroundPaused() || defectOn(defectBackgroundPausedIgnored) {
+		for _, op := range ops {
+			lim, ok := op.PreEmitExpiry()
+			id, named := op.StreamID()
+			if !ok || !named {
+				continue
+			}
+			s := r.str.stream(id)
+			if s.expiryDone {
+				continue
+			}
+			s.expiryDone = true
+			if maxAge, ok := lim.MaxAge.Get(); ok {
+				if _, ab, ok := kvstage.Gather(&expiryG, r.str.expire(s, maxAge, -1)); !ok && ab.IsFault() {
+					return nil, ab.Err()
+				}
 			}
 		}
 	}
@@ -519,6 +633,9 @@ func (o *opRun) VisitStreamPurgeTenant(op commitrequest.StreamPurgeTenant) error
 }
 
 func (o *opRun) VisitStreamExpire(op commitrequest.StreamExpire) error {
+	if o.r.str.set.BackgroundPaused() && !defectOn(defectBackgroundPausedIgnored) {
+		return o.set(kvstage.Ready(struct{}{}))
+	}
 	stay, ab, ok := o.r.str.expire(o.r.str.stream(op.Stream), op.MaxAgeMicros, commitrequest.MaxExpiredEvents).Unwrap()
 	if !ok {
 		return o.set(ab.Into[struct{}]())
@@ -530,6 +647,9 @@ func (o *opRun) VisitStreamExpire(op commitrequest.StreamExpire) error {
 }
 
 func (o *opRun) VisitStreamPromote(op commitrequest.StreamPromote) error {
+	if o.r.str.set.BackgroundPaused() && !defectOn(defectBackgroundPausedIgnored) {
+		return o.set(kvstage.Ready(struct{}{}))
+	}
 	return o.set(o.r.str.promote(o.r.str.stream(op.Stream), commitrequest.MaxPromotedEvents))
 }
 

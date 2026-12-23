@@ -52,13 +52,15 @@ import (
 // ConsumerSet holds the Consumers, Queues, Schedules (global shard only), and
 // tenant type names decoded from one catalog version of a Data Shard.
 type ConsumerSet struct {
-	catalog      logentry.LSN
-	streams      map[logentry.StreamID]*setStream
-	consumers    map[ids.ObjectID]adjudicator.Consumer
-	tenantTypes  map[ids.TenantTypeID]dberr.Ident
-	ofTenantType map[ids.TenantTypeID][]ids.ObjectID
-	schedules    []ids.ObjectID
-	outboxPaused bool
+	catalog              logentry.LSN
+	streams              map[logentry.StreamID]*setStream
+	consumers            map[ids.ObjectID]adjudicator.Consumer
+	tenantTypes          map[ids.TenantTypeID]dberr.Ident
+	ofTenantType         map[ids.TenantTypeID][]ids.ObjectID
+	schedules            []ids.ObjectID
+	outboxPaused         bool
+	backgroundPaused     bool
+	scheduleResumeMicros opt.Val[ids.EpochMicros]
 }
 
 type setStream struct {
@@ -88,6 +90,12 @@ func (s *ConsumerSet) OfTenantType(typeID ids.TenantTypeID) []ids.ObjectID {
 }
 
 func (s *ConsumerSet) OutboxPaused() bool { return s.outboxPaused }
+
+func (s *ConsumerSet) BackgroundPaused() bool { return s.backgroundPaused }
+
+func (s *ConsumerSet) ScheduleResumeMicros() opt.Val[ids.EpochMicros] {
+	return s.scheduleResumeMicros
+}
 
 // TenantTypeName returns the formatted tenant type name for id.
 func (s *ConsumerSet) TenantTypeName(id ids.TenantTypeID) (string, bool) {
@@ -121,11 +129,13 @@ func buildConsumerSet(v *statemachine.View, global bool) (*ConsumerSet, error) {
 		return nil, err
 	}
 	set := &ConsumerSet{
-		catalog:      v.CatalogVersion(),
-		streams:      map[logentry.StreamID]*setStream{},
-		consumers:    map[ids.ObjectID]adjudicator.Consumer{},
-		tenantTypes:  tenantTypes,
-		outboxPaused: control.OutboxPaused,
+		catalog:              v.CatalogVersion(),
+		streams:              map[logentry.StreamID]*setStream{},
+		consumers:            map[ids.ObjectID]adjudicator.Consumer{},
+		tenantTypes:          tenantTypes,
+		outboxPaused:         control.OutboxPaused,
+		backgroundPaused:     control.BackgroundPaused,
+		scheduleResumeMicros: control.ScheduleResumeMicros,
 	}
 	for _, d := range defs {
 		st := &setStream{columns: d.Def.Schema.Columns}
@@ -169,7 +179,7 @@ func buildConsumerSet(v *statemachine.View, global bool) (*ConsumerSet, error) {
 	}
 	for _, d := range schedules {
 		id := d.Def.ID
-		c, err := adjudicatorSchedule(d.Def, d.NameIdent)
+		c, err := adjudicatorSchedule(d.Def, d.NameIdent, control.ScheduleResumeMicros)
 		if err != nil {
 			return nil, err
 		}
@@ -193,7 +203,7 @@ func AdjudicatorLimits(l catalog.Limits) commitrequest.StreamLimits {
 	}
 }
 
-func adjudicatorSchedule(d *catalog.Schedule, name dberr.Ident) (adjudicator.Consumer, error) {
+func adjudicatorSchedule(d *catalog.Schedule, name dberr.Ident, resume opt.Val[ids.EpochMicros]) (adjudicator.Consumer, error) {
 	rule, err := cron.Parse(d.Cron, d.TimeZone)
 	if err != nil {
 		return adjudicator.Consumer{}, fmt.Errorf("the schedule %d has the cron expression %q in the time zone %q: %w", d.ID, d.Cron, d.TimeZone, err)
@@ -209,7 +219,7 @@ func adjudicatorSchedule(d *catalog.Schedule, name dberr.Ident) (adjudicator.Con
 		IsQueue: true,
 		Name:    name,
 		Limits:  AdjudicatorLimits(d.Limits()),
-		Firing:  adjudicator.ScheduleFiring{Cron: rule, Paused: d.PausedAt.IsSome(), AnchorMicros: anchor},
+		Firing:  adjudicator.ScheduleFiring{Cron: rule, Paused: d.PausedAt.IsSome(), AnchorMicros: anchor, ResumeMicros: resume},
 	}, d.DeliveryPolicy, catalog.TenantDeliveryLimits{}), nil
 }
 
@@ -464,6 +474,9 @@ func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *sta
 	if err != nil {
 		return false, err
 	}
+	if set.BackgroundPaused() && !defectOn(defectBackgroundPausedIgnored) {
+		return false, nil
+	}
 	for _, id := range slices.Sorted(maps.Keys(set.consumers)) {
 		c := set.consumers[id]
 		metaOpt, err := consumerMeta(v, id)
@@ -553,6 +566,9 @@ func (r *Runner) RunSchedules(ctx context.Context, sh streamupkeep.Shard, v *sta
 	set, err := cat.at(v)
 	if err != nil {
 		return false, err
+	}
+	if set.BackgroundPaused() && !defectOn(defectBackgroundPausedIgnored) {
+		return false, nil
 	}
 	for _, id := range set.schedules {
 		c := set.consumers[id]
@@ -666,7 +682,14 @@ func readScheduleState(v *statemachine.View, id ids.ObjectID) (streamkey.Schedul
 // ScheduleOverdue returns how long Schedule d has waited past its next
 // scheduled firing time at now.
 func ScheduleOverdue(d *catalog.Schedule, name dberr.Ident, v *statemachine.View, now time.Time) (time.Duration, error) {
-	c, err := adjudicatorSchedule(d, name)
+	control, err := catalog.Get(v.Get).ControlState()
+	if err != nil {
+		return 0, err
+	}
+	if control.BackgroundPaused {
+		return 0, nil
+	}
+	c, err := adjudicatorSchedule(d, name, control.ScheduleResumeMicros)
 	if err != nil {
 		return 0, err
 	}

@@ -131,10 +131,35 @@ func (n *DropOutbox) Pos() int { return n.At }
 // Kind returns statements.DropOutbox.
 func (*DropOutbox) Kind() statements.Kind { return statements.DropOutbox }
 
-func (*PauseTarget) syntaxNode()  {}
-func (*ResumeTarget) syntaxNode() {}
-func (*PauseOutbox) syntaxNode()  {}
-func (*DropOutbox) syntaxNode()   {}
+func (*PauseTarget) syntaxNode()     {}
+func (*ResumeTarget) syntaxNode()    {}
+func (*PauseOutbox) syntaxNode()     {}
+func (*PauseBackground) syntaxNode() {}
+func (*DropOutbox) syntaxNode()      {}
+
+// PauseBackground is PAUSE BACKGROUND, or RESUME BACKGROUND when Resume is true.
+type PauseBackground struct {
+	At     int
+	Resume bool
+}
+
+// Pos returns the offset of PAUSE or RESUME.
+func (n *PauseBackground) Pos() int { return n.At }
+
+// Kind returns statements.PauseBackground, or statements.ResumeBackground.
+func (n *PauseBackground) Kind() statements.Kind {
+	if n.Resume {
+		return statements.ResumeBackground
+	}
+	return statements.PauseBackground
+}
+
+// pauseBackground parses PAUSE BACKGROUND or RESUME BACKGROUND.
+func pauseBackground(p *parser) *PauseBackground {
+	n := &PauseBackground{At: p.peek().pos, Resume: isWord(p.advance(), "RESUME")}
+	p.expectKeyword("BACKGROUND")
+	return n
+}
 
 // pauseOutbox parses PAUSE OUTBOX or RESUME OUTBOX.
 func (p *parser) pauseOutbox() *PauseOutbox {

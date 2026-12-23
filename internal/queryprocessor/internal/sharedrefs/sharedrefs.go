@@ -701,7 +701,7 @@ func (r *refs) visit(n syntax.Node) (syntax.WalkAction, error) {
 		case *syntax.Explain, *syntax.StartJob, *syntax.Unparsed,
 			*syntax.TruncateTable, *syntax.TruncateStream, *syntax.TruncateQueue,
 			*syntax.PurgeTenant, *syntax.UnfenceTenant, *syntax.ExtendOn,
-			*syntax.PauseTarget, *syntax.ResumeTarget, *syntax.PauseOutbox,
+			*syntax.PauseTarget, *syntax.ResumeTarget, *syntax.PauseOutbox, *syntax.PauseBackground,
 			*syntax.CreateSchema, *syntax.DropSchema, *syntax.CreateType, *syntax.DropType,
 			*syntax.CreateTable, *syntax.AlterTable, *syntax.DropTable,
 			*syntax.CreateStream, *syntax.AlterStream, *syntax.DropStream,

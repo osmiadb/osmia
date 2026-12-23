@@ -129,6 +129,10 @@ func dropSyncHeld() bool {
 	return testport.Enabled && testport.Fault(testport.Clock, faultDropSyncHold)
 }
 
+func backgroundPausedIgnored() bool {
+	return testport.Enabled && testport.Defect(testport.BackgroundPausedIgnored)
+}
+
 var errEnough = errors.New("the scan read enough keys")
 
 // Shard exposes the per-shard operations that Runner needs.
@@ -563,6 +567,14 @@ func (r *Runner) shardTransition(ctx context.Context, st *shardState) (bool, err
 	v, err := sh.Machine.Views().View()
 	if err != nil {
 		return false, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server runs no transition of the streams")
+	}
+	control, err := catalog.Get(v.Get).ControlState()
+	if err != nil {
+		return false, errors.Join(err, v.Close())
+	}
+	if control.BackgroundPaused && !backgroundPausedIgnored() {
+		st.nextTransition.Store(noTransition)
+		return false, v.Close()
 	}
 	lt, err := sh.LeaderTime()
 	if err != nil {

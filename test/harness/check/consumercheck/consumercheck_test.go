@@ -399,13 +399,27 @@ func TestTheChecksOfTheConsumersReportADeliveryAfterItsACK(t *testing.T) {
 }
 
 func TestTheChecksOfTheConsumersReportASettlementAfterTheDeadline(t *testing.T) {
+	// Settling an INFLIGHT delivery after DueAt elapsed (before expiry
+	// commits) is valid.
+	valid := newConsumerHistory(t)
+	valid.settled(valid.receiptOf("a", 1, 11), history.SettleAck)
+	valid.entry(-1, valid.pending("a", 1, ""))
+	valid.entry(-1, valid.delPending("a", 1), valid.inflight("a", 1, "", 1, 11, valid.now+1e6, false))
+	valid.now += 1e6
+	valid.entry(-1, valid.delInflight("a", 1))
+	if vs := valid.violations(); len(vs) > 0 {
+		t.Fatalf("settling an INFLIGHT delivery past DueAt before expiry committed reported %v", vs)
+	}
+
+	// Settling a delivery already transitioned to retry waiting is EV-4.
 	h := newConsumerHistory(t)
 	h.settled(h.receiptOf("a", 1, 11), history.SettleAck)
 	h.entry(-1, h.pending("a", 1, ""))
 	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
 	h.now += 1e6
+	h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now, true))
 	h.entry(-1, h.delInflight("a", 1))
-	expectOnly(t, h.violations(), "EV-4", "and the ack_wait of the delivery passed")
+	expectOnly(t, h.violations(), "EV-4", "not INFLIGHT")
 }
 
 func TestTheChecksOfTheConsumersReportASettleWithNoEffect(t *testing.T) {

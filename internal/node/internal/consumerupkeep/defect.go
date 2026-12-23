@@ -15,6 +15,9 @@ const (
 	// defectScheduleSkipsWhenDiskFull makes the transition pass keep calling
 	// ScheduleFire during DISK_FULL instead of holding on BlockedDiskFull.
 	defectScheduleSkipsWhenDiskFull = "schedule_skips_when_disk_full"
+	// defectBackgroundPausedIgnored makes the transition pass keep running
+	// autonomous consumer and schedule work while background_paused is true.
+	defectBackgroundPausedIgnored = testport.BackgroundPausedIgnored
 )
 
 func defectOn(name string) bool { return testport.Enabled && testport.Defect(name) }

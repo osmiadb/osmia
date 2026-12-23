@@ -741,12 +741,10 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 	},
 	PauseBackground: stmtControlSpec{
 		adminOnly: true,
-		wantOK:    connect.CodeUnimplemented,
 		runSQL:    func(*testing.T, *authMatrixEnv) string { return "PAUSE BACKGROUND" },
 	},
 	ResumeBackground: stmtControlSpec{
 		adminOnly: true,
-		wantOK:    connect.CodeUnimplemented,
 		runSQL:    func(*testing.T, *authMatrixEnv) string { return "RESUME BACKGROUND" },
 	},
 	DropOutbox: stmtControlSpec{

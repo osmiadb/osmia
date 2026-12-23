@@ -23,6 +23,7 @@ var implementedFlags = []serverflags.Item{
 	serverflags.AdminToken,
 	serverflags.LogLevel,
 	serverflags.InMemory,
+	serverflags.Quiesce,
 }
 
 // implemented reports whether the server implements the feature of the flag.

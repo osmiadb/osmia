@@ -162,6 +162,7 @@ func TestExtendMovesTheDeadlineOfTheDelivery(t *testing.T) {
 			t.Fatal(err)
 		}
 		sleepBubble(15 * time.Second)
+		n.o.Executor.RunUntilQuiet()
 		if err := settleSQL(t, n, "ACK ON w $p1", global.Receipt, tenant.Key{}); err != nil {
 			t.Errorf("the ACK of the extended delivery after its first deadline = %v, want nil", err)
 		}

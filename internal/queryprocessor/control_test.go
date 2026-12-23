@@ -442,3 +442,98 @@ func metaObjectID(t *testing.T, e *multiEnv, name string) uint64 {
 	}
 	return uint64(target.ID)
 }
+
+func backgroundPausedOf(t *testing.T, l *Processor) bool {
+	t.Helper()
+	rows := query(t, l, "SELECT background_paused FROM system.server").Rows
+	if len(rows) != 1 {
+		t.Fatalf("system.server has %d rows, want 1", len(rows))
+	}
+	return rows[0][0].AsBool()
+}
+
+func metaControlState(t *testing.T, e *multiEnv) catalog.ControlState {
+	t.Helper()
+	v, err := e.router.meta.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	st, err := catalog.Get(v.Get).ControlState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestPauseBackgroundPreservesControlsStampsCommitTimesAndWaitsForShards(t *testing.T) {
+	e := newMultiEnv(t)
+	every := append([]ids.ShardID{shardmap.GlobalID}, shardmap.DefaultDataShardIDs()...)
+	run := func(sql string, changed, bg, outbox bool) {
+		t.Helper()
+		e.router.catchUpCalls = nil
+		res := control(t, e.query, sql)
+		if res != (ControlResult{Changed: changed}) {
+			t.Errorf("%s = %+v, want changed %t", sql, res, changed)
+		}
+		ver, err := e.router.MetaCatalogVersion(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls := e.router.catchUpCalls
+		if len(calls) == 0 || !slices.Equal(calls[len(calls)-1].shardIDs, every) || calls[len(calls)-1].minVersion != ver {
+			t.Errorf("%s caught up %+v, want last %v at %d", sql, calls, every, ver)
+		}
+		if got := backgroundPausedOf(t, e.query); got != bg {
+			t.Errorf("after %s background_paused = %t, want %t", sql, got, bg)
+		}
+		if got := outboxPausedOf(t, e.query); got != outbox {
+			t.Errorf("after %s outbox_paused = %t, want %t", sql, got, outbox)
+		}
+	}
+
+	run("PAUSE OUTBOX", true, false, true)
+	run("PAUSE BACKGROUND", true, true, true)
+	st1 := metaControlState(t, e)
+	if !st1.BackgroundPaused || !st1.BackgroundPausedAtMicros.IsSome() || !st1.OutboxPaused {
+		t.Fatalf("after PAUSE BACKGROUND state = %+v", st1)
+	}
+	pausedAt := st1.BackgroundPausedAtMicros
+
+	// Idempotent PAUSE BACKGROUND keeps BackgroundPausedAtMicros untouched.
+	run("PAUSE BACKGROUND", false, true, true)
+	if st := metaControlState(t, e); st.BackgroundPausedAtMicros != pausedAt {
+		t.Fatalf("no-op PAUSE BACKGROUND mutated BackgroundPausedAtMicros: %+v -> %+v", st1, st)
+	}
+
+	// RESUME/PAUSE OUTBOX preserve BackgroundPaused and BackgroundPausedAtMicros.
+	run("RESUME OUTBOX", true, true, false)
+	if st := metaControlState(t, e); !st.BackgroundPaused || st.BackgroundPausedAtMicros != pausedAt || st.OutboxPaused {
+		t.Fatalf("RESUME OUTBOX clobbered background fields: %+v", st)
+	}
+	run("PAUSE OUTBOX", true, true, true)
+	if st := metaControlState(t, e); !st.BackgroundPaused || st.BackgroundPausedAtMicros != pausedAt || !st.OutboxPaused {
+		t.Fatalf("PAUSE OUTBOX clobbered background fields: %+v", st)
+	}
+
+	// RESUME BACKGROUND clears BackgroundPausedAtMicros, stamps
+	// ScheduleResumeMicros, and preserves OutboxPaused.
+	run("RESUME BACKGROUND", true, false, true)
+	st2 := metaControlState(t, e)
+	if st2.BackgroundPaused || st2.BackgroundPausedAtMicros.IsSome() || !st2.ScheduleResumeMicros.IsSome() || !st2.OutboxPaused {
+		t.Fatalf("after RESUME BACKGROUND state = %+v", st2)
+	}
+	resumeAt := st2.ScheduleResumeMicros
+
+	// Idempotent RESUME BACKGROUND preserves ScheduleResumeMicros.
+	run("RESUME BACKGROUND", false, false, true)
+	if st := metaControlState(t, e); st.ScheduleResumeMicros != resumeAt {
+		t.Fatalf("no-op RESUME BACKGROUND mutated ScheduleResumeMicros: %+v -> %+v", st2, st)
+	}
+
+	// RESUME OUTBOX preserves ScheduleResumeMicros.
+	run("RESUME OUTBOX", true, false, false)
+	if st := metaControlState(t, e); st.BackgroundPaused || st.ScheduleResumeMicros != resumeAt || st.OutboxPaused {
+		t.Fatalf("RESUME OUTBOX clobbered ScheduleResumeMicros: %+v", st)
+	}
+}

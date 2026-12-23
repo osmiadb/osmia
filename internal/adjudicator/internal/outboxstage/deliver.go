@@ -51,6 +51,13 @@ func HeldDelivery(ops []commitrequest.StreamOp, target DeliverTarget) (outcomes 
 	if !ok {
 		return nil, false, nil
 	}
+	if target.BackgroundPaused() && !defectOn(defectBackgroundPausedIgnored) {
+		outcomes = make([]commitrequest.OutboxDeliverOutcome, len(op.Events))
+		for i := range outcomes {
+			outcomes[i].Kind = commitrequest.OutboxDeferredAfterPrefix
+		}
+		return outcomes, true, nil
+	}
 	if target.OutboxPaused() && !defectOn(defectOutboxDeliversWhilePaused) {
 		outcomes = make([]commitrequest.OutboxDeliverOutcome, len(op.Events))
 		for i := range outcomes {

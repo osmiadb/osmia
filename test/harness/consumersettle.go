@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 
 	"connectrpc.com/connect/v2"
@@ -21,12 +22,18 @@ import (
 )
 
 // settleDue settles each kept delivery whose ack_wait passed on the clock
-// of the worker, with an ACK: a probe of a stale receipt.
+// of the worker and whose expiry or redelivery already committed, with an ACK:
+// a probe of a stale receipt.
 func (cw *consumerWorker) settleDue(ctx context.Context) error {
 	now := clock.Real{}.Now()
 	for i := 0; i < len(cw.kept); {
 		kd := cw.kept[i]
 		if now.Before(kd.deadline) {
+			i++
+			continue
+		}
+		expired, err := cw.deliveryExpired(ctx, kd.msg)
+		if err != nil || !expired {
 			i++
 			continue
 		}
@@ -36,6 +43,39 @@ func (cw *consumerWorker) settleDue(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// deliveryExpired reports whether msg is no longer INFLIGHT at its original
+// deliver_count in unsettled_events(cw.consumer).
+func (cw *consumerWorker) deliveryExpired(ctx context.Context, msg *osmiav1.DeliveredMessage) (expired bool, err error) {
+	req := &osmiav1.QueryRequest{
+		Tenant: msg.GetTenant(),
+		Sql:    fmt.Sprintf("SELECT _state, _deliver_count FROM unsettled_events(%s) WHERE _seq = %d", cw.consumer, msg.GetSeq()),
+	}
+	in, err := cw.client.db.Query(ctx, req)
+	if err != nil {
+		return false, err
+	}
+	defer func() { err = errors.Join(err, in.Close()) }()
+	var rows []*osmiav1.Row
+	for {
+		part, rerr := in.Receive()
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return false, rerr
+		}
+		rows = append(rows, part.GetRows()...)
+	}
+	if len(rows) == 0 {
+		return true, nil
+	}
+	vals := rows[0].GetValues()
+	if len(vals) < 2 {
+		return false, nil
+	}
+	return vals[0].GetStringValue() != "INFLIGHT" || vals[1].GetUint64Value() != msg.GetDeliverCount(), nil
 }
 
 // settleKept settles each kept delivery with an ACK, at the end of the

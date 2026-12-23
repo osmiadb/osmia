@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
@@ -392,5 +393,114 @@ func TestDiffMarksDiffPendingForDroppedConsumersOnlyWhenStreamLives(t *testing.T
 	wantVal = streamkey.EncodeDiffPending(streamkey.DiffPending{Cursor: 90000, NeedsPass: true})
 	if len(puts) != 1 || string(puts[0].Key) != string(wantKey) || string(puts[0].Value) != string(wantVal) {
 		t.Fatalf("diff_pending puts with active cursor = %+v, want {90000, true}", puts)
+	}
+}
+
+func TestScheduleLiquidationsForBackgroundPauseDeltaAndDiff(t *testing.T) {
+	s1 := newSchedule(4)
+	a1, err := s1.CommittedAnchor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sPaused := newSchedule(5)
+	sPaused.PausedAt = opt.Some(a1 + 10)
+	sNew := newSchedule(6)
+	sNew.Anchor = StampAt(a1 + 200)
+	sDropped := newSchedule(7)
+
+	encodeControl := func(st ControlState) []byte {
+		t.Helper()
+		b, err := EncodeControlState(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	encodeDesc := func(d Descriptor) []byte {
+		t.Helper()
+		b, err := EncodeDescriptor(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	old := memState{}
+	old.put(t, s1, "s1")
+	old.put(t, sPaused, "s_paused")
+	old.put(t, sDropped, "s_dropped")
+
+	pauseAt := a1 + 1000
+	provisional := logentry.TablePut{Key: keyspace.ControlStateKey(), Value: encodeControl(ControlState{BackgroundPaused: true, BackgroundPausedAtMicros: opt.Some(ids.EpochMicros(0))})}
+	stamped := logentry.TablePut{Key: keyspace.ControlStateKey(), Value: encodeControl(ControlState{BackgroundPaused: true, BackgroundPausedAtMicros: opt.Some(pauseAt)})}
+
+	// Incremental delta with provisional + stamped ControlState picks the final
+	// commit-time stamp and liquidates only unpaused surviving schedules.
+	got, err := ScheduleLiquidations(old.get, old.scan, []logentry.Mutation{
+		provisional,
+		stamped,
+		logentry.TableDelete{Key: DescriptorKey(7)},
+		logentry.TablePut{Key: DescriptorKey(6), Value: encodeDesc(sNew)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []ScheduleLiquidation{
+		{Schedule: 6, OldCron: sNew.Cron, OldTimeZone: sNew.TimeZone, OldAnchorMicros: a1 + 200, UpToMicros: pauseAt},
+		{Schedule: 4, OldCron: s1.Cron, OldTimeZone: s1.TimeZone, OldAnchorMicros: a1, UpToMicros: pauseAt},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("delta liquidations = %+v, want %+v", got, want)
+	}
+
+	// Full-diff sync reproduces the exact same liquidation for untouched s1.
+	meta := memState(maps.Clone(old))
+	delete(meta, string(DescriptorKey(7)))
+	delete(meta, string(NameKey(PublicID, "s_dropped")))
+	meta.put(t, sNew, "s_new")
+	meta[string(keyspace.ControlStateKey())] = stamped.Value
+	changes, err := Diff(meta.scan, old.scan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diffMuts []logentry.Mutation
+	for _, c := range changes {
+		diffMuts = append(diffMuts, c.Change)
+		diffMuts = append(diffMuts, c.Dropped...)
+	}
+	gotDiff, err := ScheduleLiquidations(old.get, old.scan, diffMuts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(gotDiff, want) {
+		t.Fatalf("diff liquidations = %+v, want %+v", gotDiff, want)
+	}
+
+	// ScheduleResumeMicros raises the effective old anchor on the next pause.
+	resumeAt := a1 + 500
+	oldResumed := memState(maps.Clone(old))
+	oldResumed[string(keyspace.ControlStateKey())] = encodeControl(ControlState{ScheduleResumeMicros: opt.Some(resumeAt)})
+	gotResumed, err := ScheduleLiquidations(oldResumed.get, oldResumed.scan, []logentry.Mutation{stamped})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantResumed := []ScheduleLiquidation{
+		{Schedule: 4, OldCron: s1.Cron, OldTimeZone: s1.TimeZone, OldAnchorMicros: resumeAt, UpToMicros: pauseAt},
+		{Schedule: 7, OldCron: sDropped.Cron, OldTimeZone: sDropped.TimeZone, OldAnchorMicros: resumeAt, UpToMicros: pauseAt},
+	}
+	if !reflect.DeepEqual(gotResumed, wantResumed) {
+		t.Fatalf("resumed liquidations = %+v, want %+v", gotResumed, wantResumed)
+	}
+
+	// While old already has BackgroundPaused=true, no liquidation is emitted.
+	oldPaused := memState(maps.Clone(old))
+	oldPaused[string(keyspace.ControlStateKey())] = stamped.Value
+	moved := s1.Clone()
+	moved.Anchor = StampAt(a1 + 2000)
+	if gotPaused, err := ScheduleLiquidations(oldPaused.get, oldPaused.scan, []logentry.Mutation{
+		logentry.TablePut{Key: DescriptorKey(4), Value: encodeDesc(moved)},
+		logentry.TablePut{Key: keyspace.ControlStateKey(), Value: encodeControl(ControlState{ScheduleResumeMicros: opt.Some(a1 + 2000)})},
+	}); err != nil || len(gotPaused) != 0 {
+		t.Fatalf("liquidations while already paused = (%+v, %v), want empty", gotPaused, err)
 	}
 }

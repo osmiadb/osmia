@@ -22,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/idempotency"
 	"github.com/osmiadb/osmia/test/harness/check/outboxcheck"
 	"github.com/osmiadb/osmia/test/harness/check/probecheck"
+	"github.com/osmiadb/osmia/test/harness/check/quiescecheck"
 	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/check/sharedcheck"
 	"github.com/osmiadb/osmia/test/harness/check/streamcheck"
@@ -148,6 +149,7 @@ type TxChecker struct {
 	fences    fencecheck.Checker
 	schedules schedulecheck.Checker
 	outbox    *outboxcheck.Checker
+	quiesce   *quiescecheck.Checker
 	findings  checkcore.Findings
 }
 
@@ -173,6 +175,7 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 		consumers:  consumercheck.NewChecker(),
 		fences:     fencecheck.NewChecker(layout),
 		schedules:  schedulecheck.NewChecker(),
+		quiesce:    quiescecheck.NewChecker(consumes),
 	}
 	c.idem.Index().TenantLayout = layout
 	c.findings.EnsureScenes(SceneManagerAndReports, SceneEqualNumbers, SceneInteractiveSameSnapshotPagination, ScenePageStoppedWithNoRow)
@@ -549,6 +552,13 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		return err
 	}
 	c.fences.Apply(c.historyIndex(), c.idem.Index(), &c.findings, cm.LSN, batch, ch.Fences, ch.Ranges)
+	shard := c.shardOf[cm.LSN]
+	if shard == "" {
+		shard = shardmap.GlobalID
+	}
+	if err := c.quiesce.Apply(&c.findings, shard, cm.LSN, e, batch >= 0); err != nil {
+		return err
+	}
 	if c.outbox != nil {
 		if err := c.outbox.Apply(c.historyIndex(), cm.LSN, batch, outboxcheck.ApplyChanges{
 			Outbox:         ch.Outbox,

@@ -51,6 +51,29 @@ func TestLoadReadsFlags(t *testing.T) {
 	}
 }
 
+func TestLoadReadsQuiesceFromAllSources(t *testing.T) {
+	c, err := Load([]string{"--quiesce"}, noEnv, nil)
+	if err != nil || !c.Quiesce {
+		t.Fatalf("Load(--quiesce) = (%+v, %v), want Quiesce=true", c, err)
+	}
+	c, err = Load(nil, func(k string) (string, bool) {
+		if k == "OSMIA_QUIESCE" {
+			return "true", true
+		}
+		return "", false
+	}, nil)
+	if err != nil || !c.Quiesce {
+		t.Fatalf("Load(OSMIA_QUIESCE=true) = (%+v, %v), want Quiesce=true", c, err)
+	}
+	c, err = Load([]string{"--config", "f"}, noEnv, func(string) ([]byte, error) { return []byte("quiesce = true\n"), nil })
+	if err != nil || !c.Quiesce {
+		t.Fatalf("Load(toml quiesce=true) = (%+v, %v), want Quiesce=true", c, err)
+	}
+	if _, err := Load([]string{"--quiesce=yes"}, noEnv, nil); err == nil {
+		t.Fatal("Load(--quiesce=yes) succeeded, want error")
+	}
+}
+
 func TestLoadFailsOnBadArguments(t *testing.T) {
 	for _, args := range [][]string{{"--no-such-flag"}, {"--log-level", "loud"}, {"serve"}, {"--listen"}, {"--in-memory=yes"}, {"--listen", "a", "--listen", "b"}} {
 		if _, err := Load(args, noEnv, nil); err == nil {

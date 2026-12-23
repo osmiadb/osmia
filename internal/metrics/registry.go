@@ -69,6 +69,9 @@ type Registry struct {
 	// outbox gives the values of the metrics osmia_outbox_*. It is nil
 	// until the server sets it.
 	outbox atomic.Pointer[func() (Outbox, error)]
+	// backgroundPaused gives the value of osmia_background_paused. It is nil
+	// until the server sets it, and the gauge is 0 then.
+	backgroundPaused atomic.Pointer[func() (bool, error)]
 	// consumeStreams gives the value of osmia_consume_streams_active. It is
 	// nil until the server sets it, and the gauge is 0 then.
 	consumeStreams atomic.Pointer[func() int]
@@ -195,6 +198,20 @@ func NewRegistry(logWriteFailures func() uint64, memoryLimit int64) (*Registry, 
 	if err := r.registerOutbox(); err != nil {
 		return nil, err
 	}
+	err = r.reg.RegisterOsmiaBackgroundPausedFunc(func() (float64, error) {
+		read := r.backgroundPaused.Load()
+		if read == nil {
+			return 0, nil
+		}
+		paused, err := (*read)()
+		if err != nil || !paused {
+			return 0, err
+		}
+		return 1, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("register osmia_background_paused: %w", err)
+	}
 	if err := r.registerColumnar(); err != nil {
 		return nil, err
 	}
@@ -271,4 +288,10 @@ func (r *Registry) ObserveSnapshots(age func() time.Duration) { r.snapshotAge.St
 // catalog version.
 func (r *Registry) ObserveCatalog(versions func() int, bytes func() (int64, error)) {
 	r.catalog.Store(&catalogObserver{versions: versions, bytes: bytes})
+}
+
+// ObserveBackgroundPaused makes osmia_background_paused return 1 when read
+// reports true and 0 otherwise.
+func (r *Registry) ObserveBackgroundPaused(read func() (bool, error)) {
+	r.backgroundPaused.Store(&read)
 }

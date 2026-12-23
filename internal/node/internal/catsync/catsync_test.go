@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -818,5 +819,124 @@ func TestSyncPropagatesMetaLeaderTimeInMinCommitTime(t *testing.T) {
 				t.Fatalf("syncFromDiff commit requests = %+v, want single request with MinCommitTime %v", fl.reqs, metaTime)
 			}
 		})
+	})
+}
+
+func TestRecordDeltaAndWakeUnpausedForBackgroundControl(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, err := statemachine.Open(vfs.NewMem(), "global", statemachine.Options{
+			Tables:   kv.Options{Clock: clock.Real{}},
+			Streams:  stream.Options{},
+			Columnar: columnar.Options{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = m.Close() })
+
+		putDesc := func(d catalog.Descriptor) logentry.TablePut {
+			raw, err := catalog.EncodeDescriptor(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return logentry.TablePut{Key: catalog.DescriptorKey(d.Object().ID), Value: raw}
+		}
+		putName := func(ns catalog.ObjectID, name string, target catalog.NameTarget) logentry.TablePut {
+			raw, err := catalog.EncodeNameTarget(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return logentry.TablePut{Key: catalog.NameKey(ns, name), Value: raw}
+		}
+		encodeEntry := func(lsn logentry.LSN, muts ...logentry.Mutation) []byte {
+			data, err := logentry.EncodeEntry(logentry.Entry{CatalogVersion: lsn, Mutations: muts})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return data
+		}
+		controlPut := func(st catalog.ControlState) logentry.TablePut {
+			raw, err := catalog.EncodeControlState(st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return logentry.TablePut{Key: keys.ControlState.Tag(), Value: raw}
+		}
+
+		// Populate stream 1, active consumer 2, paused consumer 3, active queue 4, paused queue 5, active schedule 7, paused schedule 8.
+		s1 := testStream(1)
+		c2, c3 := testConsumer(2, 1, false), testConsumer(3, 1, true)
+		q4, q5 := testQueue(4, false), testQueue(5, true)
+		sc7 := testSchedule(7)
+		sc7.PausedAt = opt.None[ids.EpochMicros]()
+		sc8 := testSchedule(8)
+		initData := encodeEntry(1,
+			putName(catalog.NoNamespace, catalog.PublicName, catalog.NameTarget{Kind: catalog.KindNamespace, ID: catalog.PublicID}),
+			putDesc(s1), putName(catalog.PublicID, "s1", s1.Object()),
+			putDesc(c2), putName(catalog.PublicID, "c2", c2.Object()),
+			putDesc(c3), putName(catalog.PublicID, "c3", c3.Object()),
+			putDesc(q4), putName(catalog.PublicID, "q4", q4.Object()),
+			putDesc(q5), putName(catalog.PublicID, "q5", q5.Object()),
+			putDesc(sc7), putName(catalog.PublicID, "sc7", sc7.Object()),
+			putDesc(sc8), putName(catalog.PublicID, "sc8", sc8.Object()),
+		)
+		if err := m.Apply(1, initData); err != nil {
+			t.Fatal(err)
+		}
+
+		var wokeTrans, wokeOutbox int
+		var ready []ids.ObjectID
+		s := New(Config{
+			BaseVersion: 0,
+			Meta: MetaShard{
+				View:               nil,
+				WaitApplied:        nil,
+				WaitCatalogApplied: nil,
+				CatalogVersion:     nil,
+			},
+			DataShards: []Shard{{
+				ID:                 "global",
+				IsGlobal:           true,
+				CatalogVersion:     m.CatalogVersion,
+				CommittedLSN:       nil,
+				Leading:            nil,
+				View:               m.Views().View,
+				WaitCatalogApplied: nil,
+				WaitAppliedLSN:     nil,
+			}},
+			WakeTransitions: func() { wokeTrans++ },
+			WakeRetirement:  func() {},
+			WakeOutboxRetry: func() { wokeOutbox++ },
+			ConsumersReady: func(_ ids.ShardID, ids []ids.ObjectID) {
+				ready = append(ready, ids...)
+			},
+		})
+
+		pauseMut := controlPut(catalog.ControlState{
+			BackgroundPaused:         true,
+			BackgroundPausedAtMicros: opt.Some(ids.EpochMicros(100)),
+		})
+		eff, err := s.RecordDelta(2, time.Time{}, []logentry.Mutation{pauseMut})
+		if err != nil || !eff.Schedules || s.ScheduleVersion() != 2 {
+			t.Fatalf("RecordDelta(pause) = (%+v, %v), schedVer=%d, want Schedules=true ver=2", eff, err, s.ScheduleVersion())
+		}
+		if err := s.WakeUnpaused("global", 2, encodeEntry(2, pauseMut)); err != nil {
+			t.Fatal(err)
+		}
+		if wokeTrans != 0 || len(ready) != 0 || wokeOutbox != 1 {
+			t.Fatalf("after PAUSE BACKGROUND: wokeTrans=%d ready=%v wokeOutbox=%d, want 0 [] 1", wokeTrans, ready, wokeOutbox)
+		}
+
+		wokeTrans, wokeOutbox, ready = 0, 0, nil
+		resumeMut := controlPut(catalog.ControlState{
+			BackgroundPaused:     false,
+			ScheduleResumeMicros: opt.Some(ids.EpochMicros(200)),
+		})
+		if err := s.WakeUnpaused("global", 3, encodeEntry(3, resumeMut)); err != nil {
+			t.Fatal(err)
+		}
+		if wokeTrans != 1 || wokeOutbox != 1 || !slices.Equal(ready, []ids.ObjectID{2, 4, 7}) {
+			t.Fatalf("after RESUME BACKGROUND: wokeTrans=%d wokeOutbox=%d ready=%v, want 1 1 [2 4 7]", wokeTrans, wokeOutbox, ready)
+		}
 	})
 }

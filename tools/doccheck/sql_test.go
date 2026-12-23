@@ -163,6 +163,8 @@ func TestParsedInFull(t *testing.T) {
 		statements.ResumeSchedule:         true,
 		statements.PauseOutbox:            true,
 		statements.ResumeOutbox:           true,
+		statements.PauseBackground:        true,
+		statements.ResumeBackground:       true,
 		statements.DropOutbox:             true,
 		statements.CreateRole:             true,
 		statements.DropRole:               true,

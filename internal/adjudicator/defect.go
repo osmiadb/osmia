@@ -143,6 +143,13 @@ const (
 	defectDiskFullBlocksReclaim = testport.DiskFullBlocksReclaim
 )
 
+// The defects of the instance-wide background pause:
+const (
+	// defectBackgroundPausedIgnored lets autonomous entries proceed while
+	// background_paused is true.
+	defectBackgroundPausedIgnored = testport.BackgroundPausedIgnored
+)
+
 // defectOn reports whether the defect switch name is on. It is false in the
 // release build.
 func defectOn(name string) bool { return testport.Enabled && testport.Defect(name) }

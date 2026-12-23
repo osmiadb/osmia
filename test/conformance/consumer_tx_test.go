@@ -9,6 +9,7 @@ import (
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -409,9 +410,13 @@ func TestTheCommitChecksTheReceiptsOfItsSettlements(t *testing.T) {
 		cs.credit(t, 1)
 		first := cs.next(t)
 		adv(10 * time.Second)
+		procrunner.Until(consumePatience, func() bool {
+			rows := cl.queryNotRecorded(t, "", "SELECT delivering_count FROM system.consumer_stats WHERE consumer_name = 'w'")
+			return len(rows) == 1 && rows[0].GetValues()[0].GetUint64Value() == 0
+		})
 		stale := failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{}}
 		got := cl.executeTx(t, inTenant("", sqlStep("INSERT INTO done (id) VALUES (1)"), sqlStep("ACK ON w $p1", stringValue(first.GetReceipt()))))
-		checkFailure(t, "a transaction that acks a delivery at its deadline", got, stale)
+		checkFailure(t, "a transaction that acks a delivery after expiry committed", got, stale)
 		// The expired delivery waits for the backoff of retry_delay_min, 1
 		// second, with a jitter of a quarter of it.
 		adv(1250 * time.Millisecond)

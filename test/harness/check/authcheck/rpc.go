@@ -60,6 +60,8 @@ type controlOpVisitor interface {
 	pauseTarget(PauseTargetOp)
 	pauseOutbox(PauseOutboxOp)
 	resumeOutbox(ResumeOutboxOp)
+	pauseBackground(PauseBackgroundOp)
+	resumeBackground(ResumeBackgroundOp)
 	dropOutboxGlobal(DropOutboxGlobalOp)
 	dropOutboxTenant(DropOutboxTenantOp)
 }
@@ -75,6 +77,12 @@ type PauseOutboxOp struct{}
 // ResumeOutboxOp models RESUME OUTBOX.
 type ResumeOutboxOp struct{}
 
+// PauseBackgroundOp models PAUSE BACKGROUND.
+type PauseBackgroundOp struct{}
+
+// ResumeBackgroundOp models RESUME BACKGROUND.
+type ResumeBackgroundOp struct{}
+
 // DropOutboxGlobalOp models DROP OUTBOX { FROM | TO } GLOBAL.
 type DropOutboxGlobalOp struct{}
 
@@ -86,6 +94,8 @@ type DropOutboxTenantOp struct {
 func (o PauseTargetOp) acceptControlOp(v controlOpVisitor)      { v.pauseTarget(o) }
 func (o PauseOutboxOp) acceptControlOp(v controlOpVisitor)      { v.pauseOutbox(o) }
 func (o ResumeOutboxOp) acceptControlOp(v controlOpVisitor)     { v.resumeOutbox(o) }
+func (o PauseBackgroundOp) acceptControlOp(v controlOpVisitor)  { v.pauseBackground(o) }
+func (o ResumeBackgroundOp) acceptControlOp(v controlOpVisitor) { v.resumeBackground(o) }
 func (o DropOutboxGlobalOp) acceptControlOp(v controlOpVisitor) { v.dropOutboxGlobal(o) }
 func (o DropOutboxTenantOp) acceptControlOp(v controlOpVisitor) { v.dropOutboxTenant(o) }
 
@@ -96,6 +106,8 @@ type ControlOpCases[R any] struct {
 	PauseTarget      func(PauseTargetOp) R
 	PauseOutbox      func(PauseOutboxOp) R
 	ResumeOutbox     func(ResumeOutboxOp) R
+	PauseBackground  func(PauseBackgroundOp) R
+	ResumeBackground func(ResumeBackgroundOp) R
 	DropOutboxGlobal func(DropOutboxGlobalOp) R
 	DropOutboxTenant func(DropOutboxTenantOp) R
 }
@@ -108,6 +120,12 @@ type controlOpMatcher[R any] struct {
 func (m *controlOpMatcher[R]) pauseTarget(o PauseTargetOp)   { m.out = m.cases.PauseTarget(o) }
 func (m *controlOpMatcher[R]) pauseOutbox(o PauseOutboxOp)   { m.out = m.cases.PauseOutbox(o) }
 func (m *controlOpMatcher[R]) resumeOutbox(o ResumeOutboxOp) { m.out = m.cases.ResumeOutbox(o) }
+func (m *controlOpMatcher[R]) pauseBackground(o PauseBackgroundOp) {
+	m.out = m.cases.PauseBackground(o)
+}
+func (m *controlOpMatcher[R]) resumeBackground(o ResumeBackgroundOp) {
+	m.out = m.cases.ResumeBackground(o)
+}
 func (m *controlOpMatcher[R]) dropOutboxGlobal(o DropOutboxGlobalOp) {
 	m.out = m.cases.DropOutboxGlobal(o)
 }
@@ -137,6 +155,8 @@ func CheckControl(caller RPCCaller, op ControlOp, allows GrantFunc) bool {
 		},
 		PauseOutbox:      func(PauseOutboxOp) bool { return caller.hasAdmin() },
 		ResumeOutbox:     func(ResumeOutboxOp) bool { return caller.hasAdmin() },
+		PauseBackground:  func(PauseBackgroundOp) bool { return caller.hasAdmin() },
+		ResumeBackground: func(ResumeBackgroundOp) bool { return caller.hasAdmin() },
 		DropOutboxGlobal: func(DropOutboxGlobalOp) bool { return caller.hasAdmin() },
 		DropOutboxTenant: func(o DropOutboxTenantOp) bool {
 			if caller.hasAdmin() {

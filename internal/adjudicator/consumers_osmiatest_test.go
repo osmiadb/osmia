@@ -95,18 +95,28 @@ func TestTheDefectCapBlocksRedeliveryHoldsBackARedelivery(t *testing.T) {
 	}
 }
 
-// The defect ack_after_expiry makes a settlement of a delivery whose
-// ack_wait passed take effect: the test of the stale receipts finds it.
+// The defect ack_after_expiry makes a settlement of a delivery already
+// transitioned to StateRetryWaiting take effect: the test of the stale
+// receipts finds it. Settling an INFLIGHT delivery whose ack_wait elapsed
+// before ConsumerExpire commits remains valid.
 func TestTheDefectAckAfterExpiryTakesAStaleReceipt(t *testing.T) {
 	testport.SetDefect("ack_after_expiry", true)
 	t.Cleanup(func() { testport.SetDefect("ack_after_expiry", false) })
 	c := testConsumer(10, 1)
+	c.MaxDeliver = 2
 	e := newConsumerEnv(newTestSet().add(c))
-	e.mustCommit(t, e.event(1, "a", ""))
-	d := e.deliver(t, c, 1)[0]
+	e.mustCommit(t, e.event(1, "a", ""), e.event(1, "b", ""))
+	ds := e.deliver(t, c, 2)
+	if len(ds) != 2 {
+		t.Fatalf("deliver returned %d events, want 2", len(ds))
+	}
 	e.clk.add(time.Minute)
-	if err := e.settle(t, c, d, commitrequest.SettleAck, 0, false); hasReason(err, reasons.ReceiptInvalid) || err != nil {
-		t.Fatalf("with the defect, an ACK after the deadline = %v, want it to take effect", err)
+	if err := e.settle(t, c, ds[0], commitrequest.SettleAck, 0, false); err != nil {
+		t.Fatalf("ACK of INFLIGHT delivery before ConsumerExpire = %v, want nil", err)
+	}
+	e.run(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+	if err := e.settle(t, c, ds[1], commitrequest.SettleAck, 0, false); hasReason(err, reasons.ReceiptInvalid) || err != nil {
+		t.Fatalf("with the defect, an ACK after ConsumerExpire = %v, want it to take effect", err)
 	}
 }
 

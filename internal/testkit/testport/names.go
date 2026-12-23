@@ -142,6 +142,7 @@ const (
 	AuthSkipsLinkSelect                       = "auth_skips_link_select"
 	AuthReplaySkipsPrivilege                  = "auth_replay_skips_privilege"
 	SysviewIgnoresScope                       = "sysview_ignores_scope"
+	BackgroundPausedIgnored                   = "background_paused_ignored"
 
 	// The scenes.
 	CpartSealed                    = "cpart_sealed"

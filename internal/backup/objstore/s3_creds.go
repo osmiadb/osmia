@@ -184,11 +184,12 @@ func redirectLeftOriginalHost(req *http.Request, via []*http.Request) bool {
 }
 
 type noProxyEntry struct {
-	wildcard bool
-	prefix   netip.Prefix
-	addr     netip.Addr
-	domain   string
-	port     string
+	wildcard      bool
+	prefix        netip.Prefix
+	addr          netip.Addr
+	domain        string
+	subdomainOnly bool
+	port          string
 }
 
 func (e noProxyEntry) matches(host, port string) bool {
@@ -210,6 +211,9 @@ func (e noProxyEntry) matches(host, port string) bool {
 		return false
 	}
 	lower := strings.ToLower(host)
+	if e.subdomainOnly {
+		return strings.HasSuffix(lower, "."+e.domain)
+	}
 	return lower == e.domain || strings.HasSuffix(lower, "."+e.domain)
 }
 
@@ -241,10 +245,16 @@ func parseNoProxy(raw string) []noProxyEntry {
 			continue
 		}
 		dom := strings.ToLower(host)
-		dom = strings.TrimPrefix(dom, "*.")
-		dom = strings.TrimPrefix(dom, ".")
+		subdomainOnly := false
+		if trimmed, ok := strings.CutPrefix(dom, "*."); ok {
+			dom = trimmed
+			subdomainOnly = true
+		} else if trimmed, ok := strings.CutPrefix(dom, "."); ok {
+			dom = trimmed
+			subdomainOnly = true
+		}
 		if dom != "" {
-			entries = append(entries, noProxyEntry{domain: dom, port: port})
+			entries = append(entries, noProxyEntry{domain: dom, subdomainOnly: subdomainOnly, port: port})
 		}
 	}
 	return entries
@@ -349,8 +359,8 @@ func resolveS3Credentials(
 	lookup func(string) (string, bool),
 ) (string, aws.CredentialsProvider, error) {
 	region := cmp.Or(lookupString(lookup, "AWS_REGION"), lookupString(lookup, "AWS_DEFAULT_REGION"))
-	accessKey := lookupString(lookup, "AWS_ACCESS_KEY_ID")
-	secretKey := lookupString(lookup, "AWS_SECRET_ACCESS_KEY")
+	accessKey := cmp.Or(lookupString(lookup, "AWS_ACCESS_KEY_ID"), lookupString(lookup, "AWS_ACCESS_KEY"))
+	secretKey := cmp.Or(lookupString(lookup, "AWS_SECRET_ACCESS_KEY"), lookupString(lookup, "AWS_SECRET_KEY"))
 	sessionToken := lookupString(lookup, "AWS_SESSION_TOKEN")
 	if (accessKey == "") != (secretKey == "") {
 		return "", nil, &ConfigError{msg: "backup s3 credentials: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set together"}

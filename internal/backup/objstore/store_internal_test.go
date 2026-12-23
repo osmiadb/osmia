@@ -206,10 +206,10 @@ func TestProxyFuncFromLookupNoProxyAndLoopback(t *testing.T) {
 			want:   "",
 		},
 		{
-			name:   "star_dot_domain_matches_apex",
+			name:   "star_dot_domain_does_not_match_apex",
 			env:    map[string]string{"HTTP_PROXY": "http://proxy.invalid:3128", "NO_PROXY": "*.corp.invalid"},
 			rawURL: "http://corp.invalid/",
-			want:   "",
+			want:   "http://proxy.invalid:3128",
 		},
 		{
 			name:   "star_dot_domain_matches_leading_dot",
@@ -228,6 +228,30 @@ func TestProxyFuncFromLookupNoProxyAndLoopback(t *testing.T) {
 			env:    map[string]string{"HTTP_PROXY": "http://proxy.invalid:3128", "NO_PROXY": ".corp.invalid:80"},
 			rawURL: "http://s3.corp.invalid/",
 			want:   "",
+		},
+		{
+			name:   "dot_domain_does_not_match_apex",
+			env:    map[string]string{"HTTP_PROXY": "http://proxy.invalid:3128", "NO_PROXY": ".corp.invalid"},
+			rawURL: "http://corp.invalid/",
+			want:   "http://proxy.invalid:3128",
+		},
+		{
+			name:   "bare_domain_matches_apex",
+			env:    map[string]string{"HTTP_PROXY": "http://proxy.invalid:3128", "NO_PROXY": "corp.invalid"},
+			rawURL: "http://corp.invalid/",
+			want:   "",
+		},
+		{
+			name:   "bare_domain_matches_subdomain",
+			env:    map[string]string{"HTTP_PROXY": "http://proxy.invalid:3128", "NO_PROXY": "corp.invalid"},
+			rawURL: "http://a.corp.invalid/",
+			want:   "",
+		},
+		{
+			name:   "bare_dot_ignored",
+			env:    map[string]string{"HTTP_PROXY": "http://proxy.invalid:3128", "NO_PROXY": "."},
+			rawURL: "http://s3.corp.invalid/",
+			want:   "http://proxy.invalid:3128",
 		},
 		{
 			name:   "bare_star_dot_ignored",

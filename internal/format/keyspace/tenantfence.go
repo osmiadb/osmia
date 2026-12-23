@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"unicode/utf8"
+	"unique"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -47,11 +48,12 @@ const (
 // FenceCaller holds the optional authenticated caller identity recorded on a
 // tenant fence. Its fields are unexported so values come only from
 // NewFenceCaller or the zero value (all absent, encoding to the 57-byte
-// record with flags 0).
+// record with flags 0). The subject is stored in a unique.Handle[string] so fmt
+// verbs cannot print its raw bytes even when nested inside another struct.
 type FenceCaller struct {
 	tokenName  opt.Val[string]
 	issuerName opt.Val[string]
-	subject    opt.Val[string]
+	subject    opt.Val[unique.Handle[string]]
 }
 
 // NewFenceCaller validates and returns a FenceCaller. Valid shapes are all
@@ -77,7 +79,7 @@ func NewFenceCaller(tokenName, issuerName, subject opt.Val[string]) (FenceCaller
 		if err := validateFenceCallerField("subject", sub, FenceCallerSubjectMaxBytes); err != nil {
 			return FenceCaller{}, err
 		}
-		return FenceCaller{issuerName: opt.Some(iss), subject: opt.Some(sub)}, nil
+		return FenceCaller{issuerName: opt.Some(iss), subject: opt.Some(unique.Make(sub))}, nil
 	default:
 		return FenceCaller{}, fmt.Errorf("fence caller shape (token=%t, issuer=%t, subject=%t) is invalid: want none, token only, or issuer and subject together", hasToken, hasIssuer, hasSubject)
 	}
@@ -90,7 +92,21 @@ func (c FenceCaller) TokenName() opt.Val[string] { return c.tokenName }
 func (c FenceCaller) IssuerName() opt.Val[string] { return c.issuerName }
 
 // Subject returns the JWT subject recorded on the fence, if any.
-func (c FenceCaller) Subject() opt.Val[string] { return c.subject }
+func (c FenceCaller) Subject() opt.Val[string] {
+	sub, ok := c.subjectValue()
+	if !ok {
+		return opt.None[string]()
+	}
+	return opt.Some(sub)
+}
+
+func (c FenceCaller) subjectValue() (string, bool) {
+	h, ok := c.subject.Get()
+	if !ok || h == (unique.Handle[string]{}) {
+		return "", false
+	}
+	return h.Value(), true
+}
 
 func validateFenceCallerField(field, s string, maxBytes int) error {
 	if s == "" {
@@ -141,7 +157,7 @@ func EncodeTenantFence(f TenantFence) []byte {
 		flags |= fenceFlagIssuerName
 		extra += uvarintLen(len(issuerName)) + len(issuerName)
 	}
-	subject, hasSubject := f.Caller.subject.Get()
+	subject, hasSubject := f.Caller.subjectValue()
 	if hasSubject {
 		flags |= fenceFlagSubject
 		extra += uvarintLen(len(subject)) + len(subject)

@@ -3,6 +3,7 @@ package keyspace_test
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -178,6 +179,39 @@ func TestNewFenceCallerValidation(t *testing.T) {
 				t.Fatalf("NewFenceCaller succeeded with %+v, want error", got)
 			}
 		})
+	}
+}
+
+func TestFenceCallerSubjectRedaction(t *testing.T) {
+	secretSub := "SECRETSUB-fence-caller"
+	c1 := mustFenceCaller(t, opt.None[string](), opt.Some("idp"), opt.Some(secretSub))
+	c2 := mustFenceCaller(t, opt.None[string](), opt.Some("idp"), opt.Some(strings.Clone(secretSub)))
+	cOther := mustFenceCaller(t, opt.None[string](), opt.Some("idp"), opt.Some("other-subject"))
+	if got, ok := c1.Subject().Get(); !ok || got != secretSub {
+		t.Fatalf("Subject() = %q, %t, want %q, true", got, ok, secretSub)
+	}
+	if c1 != c2 {
+		t.Fatal("distinct NewFenceCaller calls with the same subject must compare equal")
+	}
+	if c1 == cOther {
+		t.Fatal("FenceCaller values with distinct subjects must not compare equal")
+	}
+	if (keyspace.FenceCaller{}).Subject().IsSome() {
+		t.Fatal("zero FenceCaller must have no subject")
+	}
+	fence := keyspace.TenantFence{Caller: c1}
+	for _, tc := range []struct {
+		name string
+		val  any
+	}{
+		{"FenceCaller", c1},
+		{"TenantFence", fence},
+	} {
+		for _, verb := range []string{"%v", "%+v", "%#v"} {
+			if out := fmt.Sprintf(verb, tc.val); strings.Contains(out, secretSub) {
+				t.Errorf("%s formatted with %s leaked raw subject: %q", tc.name, verb, out)
+			}
+		}
 	}
 }
 

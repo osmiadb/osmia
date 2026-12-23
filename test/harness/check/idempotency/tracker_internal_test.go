@@ -120,3 +120,81 @@ func TestMadeCommitGivesASendOnlyTheCommitThatItMade(t *testing.T) {
 		})
 	}
 }
+
+// TestCheckOutcomesAttributesResendsOfAReuseProbe checks TX-2 for the resends
+// of a reuse probe, which have no key group and share one marker: a commit of
+// the marker is judged against all of the sends.
+func TestCheckOutcomesAttributesResendsOfAReuseProbe(t *testing.T) {
+	type send struct {
+		outcome  history.Outcome
+		replayed bool
+	}
+	purge, err := syntax.Parse("PURGE TENANT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name    string
+		sends   []send
+		probe   bool
+		commits []logentry.LSN
+		purged  bool // PURGE TENANT commits at LSN 5
+		want    int
+	}{
+		{name: "unknown send committed, retry refused", probe: true, sends: []send{{outcome: history.Unknown}, {outcome: history.Fail}}, commits: []logentry.LSN{3}},
+		{name: "succeeded send committed, retry refused", probe: true, sends: []send{{outcome: history.OK}, {outcome: history.Fail}}, commits: []logentry.LSN{3}},
+		{name: "both sends failed", probe: true, sends: []send{{outcome: history.Fail}, {outcome: history.Fail}}, commits: []logentry.LSN{3}, want: 2},
+		{name: "not a probe", sends: []send{{outcome: history.Fail}}, commits: []logentry.LSN{3}, want: 1},
+		{name: "succeeded send was replayed", probe: true, sends: []send{{outcome: history.OK, replayed: true}, {outcome: history.Fail}}, commits: []logentry.LSN{3}, want: 1},
+		{name: "committed again after PURGE TENANT", probe: true, sends: []send{{outcome: history.Unknown}, {outcome: history.OK}}, commits: []logentry.LSN{3, 7}, purged: true},
+		{name: "committed twice without a reset", probe: true, sends: []send{{outcome: history.Unknown}, {outcome: history.OK}}, commits: []logentry.LSN{3, 7}, want: 2},
+		{name: "one send committed twice", probe: true, sends: []send{{outcome: history.OK}}, commits: []logentry.LSN{3, 7}, purged: true, want: 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var ops []history.Op
+			for i, s := range c.sends {
+				req := history.ExecuteTxRequest{Key: opt.Some("k"), TTLSeconds: opt.Some[int64](3600)}
+				if c.probe {
+					req.Probe = opt.Some(history.KeyReuseExecuteTxProbe())
+				}
+				op := history.Op{ID: i, Invoked: 2 * i, Ended: 2*i + 1, Outcome: s.outcome, Request: &history.Request{Tenant: opt.Some("t1"), Body: req}}
+				if s.replayed {
+					op.Response = &history.Response{Replayed: true}
+				}
+				ops = append(ops, op)
+			}
+			purgeOp := len(ops)
+			ops = append(ops, history.Op{ID: purgeOp, Outcome: history.OK, Request: &history.Request{Tenant: opt.Some("t1"), Body: history.ExecuteTxRequest{}}})
+			stmts := make([][]syntax.Statement, len(ops))
+			stmts[purgeOp] = []syntax.Statement{purge.Statement}
+
+			tr := NewTracker(len(ops))
+			// Only the first send has the marker: GroupKeys gives it to the resends.
+			tr.idem.Marker[0] = 7
+			if err := GroupKeys(ops, stmts, tr.Index()); err != nil {
+				t.Fatal(err)
+			}
+			for _, lsn := range c.commits {
+				if c.purged && lsn > 5 {
+					tr.RecordCommit(5, opt.None[time.Time]())
+					tr.RecordMarkerCommit(ops, 5, purgeOp)
+				}
+				tr.RecordCommit(lsn, opt.Some(time.Date(2026, 1, 1, 0, 0, int(lsn), 0, time.UTC)))
+				tr.RecordMarkerCommit(ops, lsn, 0)
+			}
+			tr.BuildPurgeIndex(ops, stmts, nil, false, nil)
+
+			var findings checkcore.Findings
+			tr.CheckOutcomes(ops, &findings)
+			vs := findings.Violations()
+			if len(vs) != c.want {
+				t.Fatalf("CheckOutcomes violations = %v, want %d", vs, c.want)
+			}
+			for _, v := range vs {
+				if v.Invariant != "TX-2" {
+					t.Errorf("violation = %v, want TX-2", v)
+				}
+			}
+		})
+	}
+}

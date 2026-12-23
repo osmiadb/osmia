@@ -153,11 +153,12 @@ func (idx *IdempotencyIndex) Representative(ops []history.Op, stmts [][]syntax.S
 	return idx.Groups[g].Ops[0]
 }
 
-// CanCommit reports whether a send of the group g can have committed: a send
-// that succeeded without a replay, or whose outcome is unknown.
-func (idx *IdempotencyIndex) CanCommit(ops []history.Op, g int) bool {
-	return slices.ContainsFunc(idx.Groups[g].Ops, func(i int) bool {
-		op := ops[i]
+// CanCommitOp reports whether a send of the marker of operation i (Sends) can
+// have committed: a send that succeeded without a replay, or whose outcome is
+// unknown.
+func (idx *IdempotencyIndex) CanCommitOp(ops []history.Op, i int) bool {
+	return slices.ContainsFunc(idx.Sends(ops, i), func(j int) bool {
+		op := ops[j]
 		return !Replayed(op) && (op.Outcome == history.OK || op.Outcome == history.Unknown)
 	})
 }

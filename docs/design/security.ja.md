@@ -100,7 +100,7 @@ CREATE TOKEN ISSUER billing_bff_workload FOR 'https://accounts.google.com' WITH 
 * **環境別認証マニフェスト（`auth.toml`）と宣言的同期：**
   * 静的トークン（`TOKEN`、初期管理者用の予約名 `admin` を除く）と外部 JWT 発行元（`TOKEN ISSUER`）は環境ごとに検証子や URL・`audience`・`subject` が異なるため、`schema.sql` と共有の `migrations/*.sql` には書かず（[スキーマの宣言](migrations.ja.md#スキーマの宣言)）、環境変数を型付きで参照できる専用マニフェスト `auth.toml` で宣言して [`osmia auth check` と `osmia auth sync`](cli.ja.md#osmia-auth) によって静的なスキーマ整合検査と追加・変更・削除の単一 `ExecuteCatalogTx` 収束を行う。環境ごとに汎用 SQL スクリプトを流す仕組みは設けない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)、[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
 * **署名・時刻・JWKS 取得：**
-  * 受け付ける署名アルゴリズムは、`RS256`、`RS384`、`RS512`、`PS256`、`PS384`、`PS512`、`ES256`、`ES384`、`ES512` とする（設定項目にはしない。共通鍵の `HS256` などと `none` は受け付けない）。JWT ヘッダの `alg` が鍵の種類や JWK の `alg` と合わない場合、または RSA 鍵が 2048 ビット未満の場合は受け付けない。
+  * 受け付ける署名アルゴリズムは、`RS256`、`RS384`、`RS512`、`PS256`、`PS384`、`PS512`、`ES256`、`ES384`、`ES512` とする（設定項目にはしない。共通鍵の `HS256` などと `none` は受け付けない）。JWT ヘッダの `alg` が鍵の種類や JWK の `alg` と合わない場合、または RSA 鍵が 2048 ビット未満または 8192 ビットを超える場合は受け付けない（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
   * `iss`、`aud`、`sub`、`exp` はすべて必須とする（`nbf` は任意）。時刻はリーダーの時刻と比べ、`exp` には許容幅を設けず（`exp` の時刻以降は拒否）、`nbf` には固定で 60 秒の許容幅を設ける（`nbf` の 60 秒前から受け付ける）。
   * JWKS のキャッシュ、10 分ごとの定期再取得、知らない `kid` 受信時の再取得（同じ `TOKEN ISSUER` につき前回取得から 10 秒のクールダウン付き）、および [`system.token_issuer_stats`](system-views.ja.md#systemtoken_issuer_stats) がノードごとに返す取得状態（`jwks_fetch_failing`・`jwks_fetched_at`）は、`issuer` 文字列ではなく **`TOKEN ISSUER` オブジェクトごと**に独立して持つ。
   * `https` の取得では OS が信頼する CA でサーバー証明書を検証し、1 回の取得は 10 秒・応答本文 1 MiB で打ち切り、リダイレクト（`3xx`）を含む `2xx` 以外、鍵数の[上限](limits.ja.md#大きさと時間の上限)を超える JWKS、および不正な JWKS は失敗とする（失敗時は手元の鍵キャッシュを変えない）。取得は発行元の作成時と各ノードの起動時に始め、高可用性構成では各ノードが自分で取得する。
@@ -134,7 +134,7 @@ CREATE TOKEN ISSUER billing_bff_workload FOR 'https://accounts.google.com' WITH 
   7. `subject_mismatch`：`(iss, aud)` が一致する `TOKEN ISSUER` はあるが、JWT に文字列の `sub` がないか、どの `subject` 条件とも一致しない。
   8. `audience_ambiguous`：配列の `aud` が複数の `TOKEN ISSUER` に同時に一致した。
   9. `issuer_keys_unavailable`：一致した `TOKEN ISSUER` の公開鍵をまだ一度も取得できていない（クライアントには `UNAUTHENTICATED` ではなく `UNAVAILABLE` の `ISSUER_KEYS_UNAVAILABLE` を返し、公式 SDK に再試行させる）。
-  10. `key_unknown`：ヘッダの `alg` が許可外、または JWKS に一致する `kid` / 鍵種別（RSA 2048 ビット以上等）がない。
+  10. `key_unknown`：ヘッダの `alg` が許可外、または JWKS に一致する `kid` / 鍵種別・許容鍵長（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）がない。
   11. `signature_invalid`：JWS 署名の検証に失敗した。
   12. `claim_invalid`：必須クレーム `exp`・`sub`（および任意の `nbf`）の型不正、`role_claim` 指定時のクレーム欠落・型不正・空配列、または `tenant_claim` 指定時のクレーム欠落・非文字列・`tenant_type` 正規形式違反。
   13. `jwt_expired`：`exp` の時刻に達している。

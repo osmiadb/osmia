@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/jose"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -492,4 +493,12 @@ func bidirectionalPointerAlias(v types.Value, raw string) error {
 	ep := &perr
 	_, *ep = strconv.Atoi(raw)
 	return perr // want `raw error from a quoting stdlib parser`
+}
+
+func unverifiedJWTData(tok jose.UnverifiedJWT) {
+	iss, _ := tok.Issuer()
+	exp, _ := tok.Exp()
+	_ = fmt.Errorf("jwt %v", tok) // want `is not the data of a value`
+	_ = fmt.Errorf("iss %s", iss) // want `is not the data of a value`
+	_ = fmt.Errorf("exp %v", exp) // want `is not the data of a value`
 }

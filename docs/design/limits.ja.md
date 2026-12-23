@@ -68,6 +68,7 @@
 | `TOKEN ISSUER` の `subject`・JWT の `sub` | 1 KiB（1,024 バイト） | `tenant_fence` 記録・`system.token_issuers`・監査イベントの大きさ | 空でない妥当な UTF-8。`NAK`・`DEFER`・`TERM` の理由と同じ 1 KiB に揃える。DDL と `auth.toml` での違反は `INVALID_VALUE`、JWT 認証では 12 段階目（`claim_invalid`）で拒否する |
 | 1 つの JWKS ドキュメントの鍵数 | 64 | 各ノードの発行元別 JWKS キャッシュのメモリと署名検証時の走査コスト | 公開鍵のローテーションに必要な鍵数は数個であり、ノードあたりシャード数や `TOKEN ISSUER` 数と同じ 64 に揃える。超過したドキュメントは取得失敗とし、状態は [`system.token_issuer_stats`](system-views.ja.md#systemtoken_issuer_stats) の `jwks_fetch_failing` で分かる |
 | ロールの入れ子 | 32 段 | 権限を確かめるときに、ロールの連なりをたどる時間 | 実際の組織に要る入れ子は、数段である |
+| 外部 JWT の RSA 公開鍵の鍵長 | 2048 ビット以上、8192 ビット以下 | 認証成立前のサーバー CPU と暗号学的強度 | 実運用 IdP の 2048〜4096 ビットと Go crypto/tls 既定上限 8192 ビットに揃え、巨大 modulus による CPU DoS を防ぐ（範囲外の鍵は署名検証不可として読み飛ばし、使用時は 10 段階目 key_unknown になる） |
 
 * SQL の文の入れ子は、かっこ、サブクエリ、関数の引数、単項演算子、`SELECT` の `FROM` の項目、リンクをたどる段（[リンクをたどる](expressions.ja.md#リンクをたどる)）を、1 つの数で数える。入れ子の種類ごとに別の上限を設けないのは、利用者に説明する数を 1 つにするためである。
 * `SELECT` の `FROM` の項目は、1 つを 1 段と数える。クエリの中に書いた式とサブクエリは、どの句にあっても、その `FROM` のすべての項目の内側にあるものとして数える。たとえば、`FROM` にテーブルと `unnest` の 2 つの項目を書いたクエリでは、`SELECT` の項目や `WHERE` に書いたサブクエリは、3 段目になる。`UNION` でつないだクエリでは、`FROM` の項目が最も多い `SELECT` の数で数える。

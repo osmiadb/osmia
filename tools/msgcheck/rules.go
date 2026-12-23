@@ -66,6 +66,8 @@ func isDataPkgType(p, n string) bool {
 		return n == "Digest" || n == "StaticDigest" || n == "BearerSecret"
 	case authzPkg:
 		return n == "TokenDigest" || n == "Subject"
+	case moduleInternal + "queryprocessor/auth/jose":
+		return n == "UnverifiedJWT"
 	case "net/http":
 		return n == "Header"
 	case apiV1Pkg:

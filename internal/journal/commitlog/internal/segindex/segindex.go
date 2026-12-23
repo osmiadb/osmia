@@ -115,14 +115,14 @@ func (idx *Index) FindShardSegment(sh *logstate.Shard, next logentry.LSN) (opt.V
 
 // FindShardRangeSegment locates the segment holding exact LSN next for sh,
 // or returns opt.None and the first available LSN if next was reclaimed.
-func (idx *Index) FindShardRangeSegment(sh *logstate.Shard, next logentry.LSN) (opt.Val[logstate.SegmentMeta], logentry.LSN, logentry.LSN, error) {
+func (idx *Index) FindShardRangeSegment(sh *logstate.Shard, next logentry.LSN) (opt.Val[logstate.SegmentMeta], logentry.LSN, error) {
 	idx.readMu.RLock()
 	defer idx.readMu.RUnlock()
 	if idx.closed {
-		return opt.None[logstate.SegmentMeta](), 0, 0, journal.ErrClosed
+		return opt.None[logstate.SegmentMeta](), 0, journal.ErrClosed
 	}
-	segOpt, firstAvailable, cp := idx.state.FindShardRangeSegment(sh, next)
-	return segOpt, firstAvailable, cp, nil
+	segOpt, firstAvailable := idx.state.FindShardRangeSegment(sh, next)
+	return segOpt, firstAvailable, nil
 }
 
 // ReadAt reads from seg's cached read-only file at offset off while holding

@@ -239,8 +239,8 @@ type Store struct {
 	// something, or noReclaim when there is nothing. So Reclaim returns at
 	// once while it is not ready.
 	nextReclaim logentry.LSN
-	// holds holds the LSN of each Hold that is not released.
-	holds           map[*Hold]logentry.LSN
+	// holds tracks active Hold LSNs and per-file pin counts under mu.
+	holds           holdTable
 	maxSegmentBytes atomic.Int64
 	closed          bool
 	reported        bool

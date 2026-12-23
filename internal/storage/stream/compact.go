@@ -78,7 +78,7 @@ func (s *Store) remove(ready func(logentry.LSN) bool, uptimeNow time.Duration) (
 		s.mu.Unlock()
 		return nil, false, false, err
 	}
-	if held := s.minHold(); held != noReclaim {
+	if held := s.holds.minLSN(); held != noReclaim {
 		readyNow := ready
 		ready = func(lsn logentry.LSN) bool { return lsn < held && readyNow(lsn) }
 	}
@@ -89,7 +89,7 @@ func (s *Store) remove(ready func(logentry.LSN) bool, uptimeNow time.Duration) (
 	s.nextReclaim = noReclaim
 	dropped := s.dropped[:0]
 	for _, st := range s.dropped {
-		if !ready(st.dropLSN) {
+		if !ready(st.dropLSN) || s.holds.hasStream(st) {
 			s.mayReclaim(st.dropLSN)
 			dropped = append(dropped, st)
 			continue
@@ -110,7 +110,7 @@ func (s *Store) remove(ready func(logentry.LSN) bool, uptimeNow time.Duration) (
 			last := i == len(st.segments)-1
 			canReclaim := !last || seg.sealed
 			if canReclaim && seg.live == 0 {
-				if !ready(seg.retired) {
+				if !ready(seg.retired) || s.holds.hasSeg(seg) {
 					s.mayReclaim(seg.retired)
 				} else {
 					if err := s.removeSegment(st, seg); err != nil {
@@ -124,7 +124,7 @@ func (s *Store) remove(ready func(logentry.LSN) bool, uptimeNow time.Duration) (
 			}
 			kept = append(kept, seg)
 			if seg.prev != nil {
-				if !ready(seg.file.compacted) {
+				if !ready(seg.file.compacted) || s.holds.hasFile(seg.prev) {
 					s.mayReclaim(seg.file.compacted)
 					continue
 				}

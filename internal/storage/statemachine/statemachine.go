@@ -814,7 +814,7 @@ func (m *Machine) Close() error {
 	}
 	m.closed = true
 	m.views.stop(ErrClosed)
-	err = errors.Join(err, m.views.endPendingHolds(ErrClosed))
+	err = errors.Join(err, m.views.endSnapshots(ErrClosed))
 	// The Table / State layer syncs the Stream layer before a flush, so it
 	// closes first. After an install that failed, the layers can be closed
 	// already, and the Stream layer and the Columnar Store can be nil.

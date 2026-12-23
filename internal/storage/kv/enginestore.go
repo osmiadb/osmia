@@ -730,6 +730,11 @@ type CopyFile struct {
 	Size int64
 }
 
+// HoldAttempt is the sealed result of EngineStore.FreezeHold.
+type HoldAttempt interface {
+	isHoldAttempt()
+}
+
 // FrozenHold is an armed durable-copy hold returned by FreezeHold. Wait blocks
 // outside caller locks until the frozen batch sequence is durable and returns
 // its DurableCopy.
@@ -737,21 +742,45 @@ type FrozenHold struct {
 	h *engine.FlushHold
 }
 
-// FreezeHold freezes the active memtable (or queues it behind an in-flight
-// frozen memtable without waiting for disk I/O) and arms a manifest hold at
-// the current batch sequence.
-func (s *EngineStore) FreezeHold() (*FrozenHold, error) {
-	h, err := engine.ArmHoldAtFlush(s.e)
+func (*FrozenHold) isHoldAttempt() {}
+
+// FlushBusy reports that a frozen memtable already awaits flush while the
+// active memtable holds unflushed batches. Wait blocks outside caller locks
+// until that flush finishes so the caller can retry FreezeHold.
+type FlushBusy struct {
+	b engine.FlushBusy
+}
+
+func (FlushBusy) isHoldAttempt() {}
+
+// Wait blocks until the in-flight frozen memtable finishes flushing, the Store
+// closes or breaks, or ctx is canceled.
+func (b FlushBusy) Wait(ctx context.Context) error {
+	return storeErr(b.b.Wait(ctx))
+}
+
+// FreezeHold freezes the active memtable and arms a manifest hold at the
+// current batch sequence, or returns FlushBusy when a frozen memtable already
+// awaits flush and the active memtable is non-empty.
+func (s *EngineStore) FreezeHold() (HoldAttempt, error) {
+	attempt, err := engine.ArmHoldAtFlush(s.e)
 	if err != nil {
 		return nil, storeErr(err)
 	}
-	return &FrozenHold{h: h}, nil
+	switch a := attempt.(type) {
+	case *engine.FlushHold:
+		return &FrozenHold{h: a}, nil
+	case engine.FlushBusy:
+		return FlushBusy{b: a}, nil
+	default:
+		return nil, fmt.Errorf("unexpected flush hold attempt %T", attempt)
+	}
 }
 
 // Wait waits until the frozen batch sequence is durable and reported, and
 // returns its pinned DurableCopy.
-func (h *FrozenHold) Wait() (*DurableCopy, error) {
-	c, err := h.h.Wait()
+func (h *FrozenHold) Wait(ctx context.Context) (*DurableCopy, error) {
+	c, err := h.h.Wait(ctx)
 	if err != nil {
 		return nil, storeErr(err)
 	}

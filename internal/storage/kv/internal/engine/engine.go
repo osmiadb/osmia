@@ -508,7 +508,7 @@ func (e *Engine) Flush() error {
 		return err
 	}
 	e.tell()
-	return e.versions.waitFlushed(target)
+	return e.versions.waitFlushed(context.Background(), target)
 }
 
 // WaitFlushed waits until the flushes made durable each batch up to the
@@ -519,7 +519,9 @@ func (e *Engine) Flush() error {
 // the first error when the engine breaks before it returns, and its wait
 // ends with ErrClosed when the engine closes. It does not wait for a step,
 // and may run at the same time as a Write.
-func (e *Engine) WaitFlushed(seq uint64) error { return e.versions.waitFlushed(seq) }
+func (e *Engine) WaitFlushed(seq uint64) error {
+	return e.versions.waitFlushed(context.Background(), seq)
+}
 
 // Err returns ErrClosed after Close, the first error after a break, and nil
 // otherwise.

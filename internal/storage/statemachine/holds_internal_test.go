@@ -1,14 +1,17 @@
 package statemachine
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"io/fs"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +21,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -156,6 +160,19 @@ func readAllHeld(t *testing.T, h *HeldSnapshot) map[string]uint32 {
 	return crcs
 }
 
+func mustBeginPending(t *testing.T, m *Machine) *PendingHold {
+	t.Helper()
+	attempt, err := m.BeginHold()
+	if err != nil {
+		t.Fatalf("BeginHold: %v", err)
+	}
+	p, ok := attempt.(*PendingHold)
+	if !ok {
+		t.Fatalf("BeginHold returned %T, want *PendingHold", attempt)
+	}
+	return p
+}
+
 // TestTwoConcurrentHoldsReleaseIndependently proves that a Shipper-style hold
 // and a Clone-style hold taken at different LSNs keep their SSTable, .cpart,
 // and stream .seg files readable independently across overwrites, columnar
@@ -180,11 +197,8 @@ func TestTwoConcurrentHoldsReleaseIndependently(t *testing.T) {
 	oldCPart := oldParts[0].Hash
 
 	// Hold 1 (Shipper-style).
-	p1, err := it.m.BeginHold()
-	if err != nil {
-		t.Fatalf("BeginHold 1: %v", err)
-	}
-	h1, err := p1.Wait()
+	p1 := mustBeginPending(t, it.m)
+	h1, err := p1.Wait(t.Context())
 	if err != nil {
 		t.Fatalf("Wait 1: %v", err)
 	}
@@ -225,11 +239,8 @@ func TestTwoConcurrentHoldsReleaseIndependently(t *testing.T) {
 	}
 
 	// Hold 2 (Clone-style) at newer LSN with rewritten cpart and extended stream.
-	p2, err := it.m.BeginHold()
-	if err != nil {
-		t.Fatalf("BeginHold 2: %v", err)
-	}
-	h2, err := p2.Wait()
+	p2 := mustBeginPending(t, it.m)
+	h2, err := p2.Wait(t.Context())
 	if err != nil {
 		t.Fatalf("Wait 2: %v", err)
 	}
@@ -284,10 +295,12 @@ func TestTwoConcurrentHoldsReleaseIndependently(t *testing.T) {
 	}
 }
 
-// TestBeginHoldQueuesBehindInFlightFreeze proves that BeginHold while an
-// earlier Freeze is blocked on a slow sync pins the exact current LSN without
-// blocking subsequent Apply commits into the new active memtable.
-func TestBeginHoldQueuesBehindInFlightFreeze(t *testing.T) {
+// TestBeginHoldReturnsFlushBusyBehindInFlightFreeze proves that BeginHold
+// while an earlier Freeze is blocked on a slow sync returns FlushBusy (never
+// queuing extra frozen memtables), lets Apply commits proceed immediately,
+// keeps WriteBufferBytes bounded, honors ctx cancellation, and cuts cleanly
+// at the latest LSN on retry after the first flush finishes.
+func TestBeginHoldReturnsFlushBusyBehindInFlightFreeze(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		mem := vfs.NewMem()
 		var holdSync atomic.Bool
@@ -350,23 +363,56 @@ func TestBeginHoldQueuesBehindInFlightFreeze(t *testing.T) {
 		// Apply LSN 3..4 into active while flush of LSN 1..2 is blocked on disk sync.
 		applyPut(3, 3, "k3", "v3")
 		applyPut(4, 4, "k4", "v4")
-
-		// BeginHold cuts at LSN 4 without blocking.
-		p, err := m.BeginHold()
+		stBefore, err := m.tables.Stats()
 		if err != nil {
-			t.Fatalf("BeginHold: %v", err)
+			t.Fatal(err)
+		}
+
+		// Repeated BeginHold calls return FlushBusy without adding frozen memtables.
+		var busy FlushBusy
+		for range 10 {
+			attempt, err := m.BeginHold()
+			if err != nil {
+				t.Fatalf("BeginHold: %v", err)
+			}
+			var ok bool
+			busy, ok = attempt.(FlushBusy)
+			if !ok {
+				t.Fatalf("BeginHold returned %T, want FlushBusy", attempt)
+			}
+		}
+		stAfter, err := m.tables.Stats()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stAfter.WriteBufferBytes != stBefore.WriteBufferBytes {
+			t.Fatalf("WriteBufferBytes grew from %d to %d across FlushBusy calls", stBefore.WriteBufferBytes, stAfter.WriteBufferBytes)
 		}
 
 		// Apply LSN 5..6 immediately while sync of LSN 1..2 is still blocked.
 		applyPut(5, 5, "k5", "v5")
 		applyPut(6, 6, "k6", "v6")
 
-		waitDone := make(chan struct{})
-		var held *HeldSnapshot
-		var waitErr error
+		// Canceling ctx while waiting in FlushBusy returns promptly.
+		ctx, cancel := context.WithCancel(t.Context())
+		cancelDone := make(chan error, 1)
+		cw := testworkers.Start(1, func(int) error {
+			cancelDone <- busy.Wait(ctx)
+			return nil
+		})
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if err := cw.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-cancelDone; !errors.Is(err, context.Canceled) {
+			t.Fatalf("FlushBusy.Wait canceled err = %v, want context.Canceled", err)
+		}
+
+		waitDone := make(chan error, 1)
 		w := testworkers.Start(1, func(int) error {
-			held, waitErr = p.Wait()
-			close(waitDone)
+			waitDone <- busy.Wait(t.Context())
 			return nil
 		})
 		synctest.Wait()
@@ -375,14 +421,20 @@ func TestBeginHoldQueuesBehindInFlightFreeze(t *testing.T) {
 		if err := w.Wait(); err != nil {
 			t.Fatal(err)
 		}
+		if err := <-waitDone; err != nil {
+			t.Fatalf("FlushBusy.Wait: %v", err)
+		}
 		if err := fl.Wait(); err != nil {
 			t.Fatalf("fl.Wait: %v", err)
 		}
-		if waitErr != nil {
-			t.Fatalf("PendingHold.Wait: %v", waitErr)
+
+		p := mustBeginPending(t, m)
+		held, err := p.Wait(t.Context())
+		if err != nil {
+			t.Fatalf("PendingHold.Wait: %v", err)
 		}
-		if held.LSN() != 4 || !held.LeaderTime().Equal(time.Unix(1_700_000_004, 0)) {
-			t.Fatalf("held = (LSN:%d, time:%s), want (4, +4s)", held.LSN(), held.LeaderTime())
+		if held.LSN() != 6 || !held.LeaderTime().Equal(time.Unix(1_700_000_006, 0)) {
+			t.Fatalf("held = (LSN:%d, time:%s), want (6, +6s)", held.LSN(), held.LeaderTime())
 		}
 		snap, err := held.Materialize()
 		if err != nil {
@@ -393,8 +445,114 @@ func TestBeginHoldQueuesBehindInFlightFreeze(t *testing.T) {
 			t.Fatalf("held.Close after Materialize: %v", err)
 		}
 		defer func() { _ = snap.Close() }()
-		if snap.LSN() != 4 {
-			t.Fatalf("materialized snapshot LSN = %d, want 4", snap.LSN())
+		if snap.LSN() != 6 {
+			t.Fatalf("materialized snapshot LSN = %d, want 6", snap.LSN())
+		}
+	})
+}
+
+// TestBeginHoldAndApplyDoNotBlockOnStreamCompaction proves BeginHold and
+// subsequent Apply complete immediately while stream compaction sync is
+// blocked, and the held .seg file remains readable until HeldSnapshot.Close.
+func TestBeginHoldAndApplyDoNotBlockOnStreamCompaction(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var holdSync atomic.Bool
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		enterOnce := sync.OnceFunc(func() { close(entered) })
+		relOnce := sync.OnceFunc(func() { close(release) })
+		defer relOnce()
+
+		mem := vfs.NewMem()
+		fsys := &vfstest.HookFS{
+			Base: mem,
+			OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+				f, err := base.Create(name)
+				if err != nil || !strings.HasSuffix(name, ".seg.tmp") {
+					return f, err
+				}
+				return &vfstest.HookFile{Base: f, OnSync: func(base vfs.File) error {
+					if holdSync.Load() {
+						enterOnce()
+						<-release
+					}
+					return base.Sync()
+				}}, nil
+			},
+		}
+		ex := background.New(background.Options{Clock: clock.Real{}})
+		t.Cleanup(func() { _ = ex.Close() })
+		m, err := Open(fsys, "state", Options{
+			Tables:            kv.Options{Clock: clock.Real{}, Executor: ex},
+			StreamSegmentSize: 32 + 10*18,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = m.Close() })
+		var evs [][]byte
+		for i := range 12 {
+			evs = append(evs, fmt.Appendf(nil, "%02d", i))
+		}
+		applyEntry := func(lsn logentry.LSN, sec int, mut logentry.Mutation) {
+			t.Helper()
+			data, err := logentry.EncodeEntry(logentry.Entry{
+				LeaderTime: time.Unix(1_700_000_000+int64(sec), 0),
+				Mutations:  []logentry.Mutation{mut},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Apply(lsn, data); err != nil {
+				t.Fatalf("Apply(%d): %v", lsn, err)
+			}
+		}
+		applyEntry(1, 1, logentry.StreamAppend{Stream: 1, Position: 0, Events: evs})
+		applyEntry(2, 2, logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 0, End: 7}}})
+
+		holdSync.Store(true)
+		var (
+			p        *PendingHold
+			held     *HeldSnapshot
+			holdDone = make(chan struct{})
+			cpErr    error
+		)
+		w := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				cpErr = m.Checkpoint()
+				return nil
+			}
+			<-entered
+			p = mustBeginPending(t, m)
+			applyEntry(3, 3, logentry.TablePut{Key: []byte("k"), Value: []byte("v")})
+			close(holdDone)
+			return nil
+		})
+		<-entered
+		synctest.Wait()
+		select {
+		case <-holdDone:
+		default:
+			relOnce()
+			_ = w.Wait()
+			t.Fatal("BeginHold or Apply blocked on stream compaction .seg.tmp sync")
+		}
+		relOnce()
+		holdSync.Store(false)
+		if err := w.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if cpErr != nil {
+			t.Fatalf("Checkpoint: %v", cpErr)
+		}
+		var waitErr error
+		held, waitErr = p.Wait(t.Context())
+		if waitErr != nil {
+			t.Fatalf("PendingHold.Wait: %v", waitErr)
+		}
+		_ = readAllHeld(t, held)
+		if err := held.Close(); err != nil {
+			t.Fatalf("held.Close: %v", err)
 		}
 	})
 }
@@ -473,11 +631,8 @@ func TestPendingHoldAndMaterializeEndCleanlyOnInstall(t *testing.T) {
 		t.Cleanup(func() { _ = dst.Close() })
 
 		// BeginHold on empty LSN 0 succeeds cleanly.
-		p0, err := dst.BeginHold()
-		if err != nil {
-			t.Fatalf("BeginHold at LSN 0: %v", err)
-		}
-		h0, err := p0.Wait()
+		p0 := mustBeginPending(t, dst)
+		h0, err := p0.Wait(t.Context())
 		if err != nil || h0.LSN() != 0 {
 			t.Fatalf("Wait at LSN 0 = (%v, %v), want LSN 0", h0, err)
 		}
@@ -496,17 +651,14 @@ func TestPendingHoldAndMaterializeEndCleanlyOnInstall(t *testing.T) {
 			t.Fatal(err)
 		}
 		holdSync.Store(true)
-		p, err := dst.BeginHold()
-		if err != nil {
-			t.Fatal(err)
-		}
+		p := mustBeginPending(t, dst)
 		<-entered
 
 		waitDone := make(chan struct{})
 		var waitErr error
 		w := testworkers.Start(2, func(i int) error {
 			if i == 0 {
-				_, waitErr = p.Wait()
+				_, waitErr = p.Wait(t.Context())
 				close(waitDone)
 				return nil
 			}
@@ -531,7 +683,7 @@ func TestPendingHoldAndMaterializeEndCleanlyOnInstall(t *testing.T) {
 		}
 	})
 
-	t.Run("during_materialize", func(t *testing.T) {
+	t.Run("after_install", func(t *testing.T) {
 		snap := openSrc(t)
 		var broken atomic.Bool
 		ex := background.New(background.Options{Clock: clock.Real{}})
@@ -554,11 +706,8 @@ func TestPendingHoldAndMaterializeEndCleanlyOnInstall(t *testing.T) {
 		if err := dst.Apply(1, data); err != nil {
 			t.Fatal(err)
 		}
-		p, err := dst.BeginHold()
-		if err != nil {
-			t.Fatal(err)
-		}
-		held, err := p.Wait()
+		p := mustBeginPending(t, dst)
+		held, err := p.Wait(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -570,6 +719,334 @@ func TestPendingHoldAndMaterializeEndCleanlyOnInstall(t *testing.T) {
 		}
 		if broken.Load() || dst.failure() != nil {
 			t.Fatalf("Materialize after InstallSnapshot broke Machine: broken=%t fail=%v", broken.Load(), dst.failure())
+		}
+	})
+}
+
+func TestHeldSnapshotCloseAndMaterializeAfterMachineClose(t *testing.T) {
+	var broken atomic.Bool
+	ex := background.New(background.Options{Clock: clock.Real{}})
+	t.Cleanup(func() { _ = ex.Close() })
+	m, err := Open(vfs.NewMem(), "state", Options{
+		Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: func(error) { broken.Store(true) }},
+		StreamSegmentSize: 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := logentry.EncodeEntry(logentry.Entry{
+		LeaderTime: time.Unix(1_700_000_001, 0),
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: []byte("a"), Value: []byte("1")},
+			logentry.StreamAppend{Stream: 1, Position: 0, Events: [][]byte{[]byte("ev0")}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Apply(1, data); err != nil {
+		t.Fatal(err)
+	}
+	p := mustBeginPending(t, m)
+	held, err := p.Wait(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hasKV, hasStream bool
+	for _, f := range held.Files() {
+		if strings.HasPrefix(f.Path, tablesDir+"/") {
+			hasKV = true
+		}
+		if strings.HasPrefix(f.Path, streamsDir+"/") {
+			hasStream = true
+		}
+	}
+	if !hasKV || !hasStream {
+		t.Fatalf("held files %v missing kv or stream file", held.Files())
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := held.Materialize(); !errors.Is(err, ErrClosed) || errors.Is(err, diskerr.ErrDataCorrupted) {
+		t.Fatalf("Materialize after Close err = %v, want ErrClosed without ErrDataCorrupted", err)
+	}
+	if broken.Load() || m.failure() != nil {
+		t.Fatalf("Materialize after Close broke Machine: broken=%t fail=%v", broken.Load(), m.failure())
+	}
+	if err := held.Close(); err != nil {
+		t.Fatalf("held.Close: %v", err)
+	}
+}
+
+func TestMachineCloseDuringPendingHoldWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var broken atomic.Bool
+		var holdSync atomic.Bool
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		enterOnce := sync.OnceFunc(func() { close(entered) })
+		relOnce := sync.OnceFunc(func() { close(release) })
+		defer relOnce()
+
+		fsys := &vfstest.HookFS{
+			Base: vfs.NewMem(),
+			OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+				f, err := base.Create(name)
+				if err != nil || !strings.HasPrefix(filepath.ToSlash(name), "state/kv/") {
+					return f, err
+				}
+				return &vfstest.HookFile{Base: f, OnSync: func(base vfs.File) error {
+					if holdSync.Load() {
+						enterOnce()
+						<-release
+					}
+					return base.Sync()
+				}}, nil
+			},
+		}
+		ex := background.New(background.Options{Clock: clock.Real{}})
+		t.Cleanup(func() { _ = ex.Close() })
+		m, err := Open(fsys, "state", Options{
+			Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: func(error) { broken.Store(true) }},
+			StreamSegmentSize: 1024,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := logentry.EncodeEntry(logentry.Entry{
+			LeaderTime: time.Unix(1_700_000_001, 0),
+			Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: []byte("a"), Value: []byte("1")},
+				logentry.StreamAppend{Stream: 1, Position: 0, Events: [][]byte{[]byte("ev0")}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Apply(1, data); err != nil {
+			t.Fatal(err)
+		}
+		holdSync.Store(true)
+		p := mustBeginPending(t, m)
+		<-entered
+
+		var (
+			held     *HeldSnapshot
+			waitErr  error
+			closeErr error
+		)
+		w := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				held, waitErr = p.Wait(t.Context())
+				return nil
+			}
+			closeErr = m.Close()
+			return nil
+		})
+		synctest.Wait()
+		holdSync.Store(false)
+		relOnce()
+		if err := w.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if closeErr != nil {
+			t.Fatalf("Close: %v", closeErr)
+		}
+		if errors.Is(waitErr, diskerr.ErrDataCorrupted) {
+			t.Fatalf("PendingHold.Wait returned Corrupted: %v", waitErr)
+		}
+		if waitErr == nil {
+			if _, merr := held.Materialize(); !errors.Is(merr, ErrClosed) || errors.Is(merr, diskerr.ErrDataCorrupted) {
+				t.Fatalf("Materialize after Close err = %v, want ErrClosed", merr)
+			}
+			_ = held.Close()
+		} else if !errors.Is(waitErr, ErrClosed) {
+			t.Fatalf("PendingHold.Wait err = %v, want ErrClosed", waitErr)
+		}
+		if broken.Load() || m.failure() != nil {
+			t.Fatalf("Close during PendingHold.Wait broke Machine: broken=%t fail=%v", broken.Load(), m.failure())
+		}
+	})
+}
+
+func TestHeldSnapshotOpenBoundsAndPathValidation(t *testing.T) {
+	disk := vfs.NewMem()
+	ex := background.New(background.Options{Clock: clock.Real{}})
+	t.Cleanup(func() { _ = ex.Close() })
+	m, err := Open(disk, "state", Options{
+		Tables:            kv.Options{Clock: clock.Real{}, Executor: ex},
+		StreamSegmentSize: 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	apply := func(lsn logentry.LSN, evs ...string) {
+		t.Helper()
+		raw := make([][]byte, len(evs))
+		for i, ev := range evs {
+			raw[i] = []byte(ev)
+		}
+		pos := logentry.StreamPos(0)
+		if lsn > 1 {
+			pos = 2
+		}
+		data, err := logentry.EncodeEntry(logentry.Entry{
+			LeaderTime: time.Unix(1_700_000_000+int64(lsn), 0),
+			Mutations:  []logentry.Mutation{logentry.StreamAppend{Stream: 1, Position: pos, Events: raw}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Apply(lsn, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(1, "ev0", "ev1")
+	p := mustBeginPending(t, m)
+	held, err := p.Wait(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = held.Close() }()
+
+	var segFile SnapshotFile
+	found := false
+	for _, f := range held.Files() {
+		if strings.HasPrefix(f.Path, streamsDir+"/") {
+			segFile = f
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("held files %v missing stream segment", held.Files())
+	}
+	r0, err := held.Open(segFile.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origBytes, err := io.ReadAll(r0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Grow the held .seg file in place with a subsequent StreamAppend.
+	apply(2, "ev2-much-longer-payload", "ev3-even-longer-payload")
+	info, err := disk.Stat(filepath.Join("state", filepath.FromSlash(segFile.Path)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() <= segFile.Size {
+		t.Fatalf("segment file size %d did not grow past held size %d", info.Size(), segFile.Size)
+	}
+
+	r1, err := held.Open(segFile.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1.Size() != segFile.Size {
+		t.Fatalf("SectionReader.Size() = %d, want %d", r1.Size(), segFile.Size)
+	}
+	got, err := io.ReadAll(r1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, origBytes) {
+		t.Fatalf("held segment bytes changed after StreamAppend: got %d bytes, want %d", len(got), len(origBytes))
+	}
+	if n, err := r1.ReadAt(make([]byte, 1), segFile.Size); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("ReadAt at held size = (%d, %v), want (0, io.EOF)", n, err)
+	}
+
+	// Invalid, escaped, and unknown paths must be rejected with fs.ErrNotExist.
+	for _, bad := range []string{"../secret", "kv/../streams/x", "kv/missing.sst", ""} {
+		if _, err := held.Open(bad); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("held.Open(%q) err = %v, want fs.ErrNotExist", bad, err)
+		}
+	}
+}
+
+func TestPendingHoldWaitKVFlushFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var broken atomic.Bool
+		var holdSync atomic.Bool
+		var syncErr atomic.Pointer[error]
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		enterOnce := sync.OnceFunc(func() { close(entered) })
+		relOnce := sync.OnceFunc(func() { close(release) })
+		defer relOnce()
+
+		fsys := &vfstest.HookFS{
+			Base: vfs.NewMem(),
+			OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+				f, err := base.Create(name)
+				if err != nil || !strings.HasPrefix(filepath.ToSlash(name), "state/kv/") {
+					return f, err
+				}
+				return &vfstest.HookFile{Base: f, OnSync: func(base vfs.File) error {
+					if holdSync.Load() {
+						enterOnce()
+						<-release
+					}
+					if p := syncErr.Load(); p != nil {
+						return *p
+					}
+					return base.Sync()
+				}}, nil
+			},
+		}
+		ex := background.New(background.Options{Clock: clock.Real{}})
+		t.Cleanup(func() { _ = ex.Close() })
+		m, err := Open(fsys, "state", Options{
+			Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: func(error) { broken.Store(true) }},
+			StreamSegmentSize: 1024,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = m.Close() })
+		data, err := logentry.EncodeEntry(logentry.Entry{
+			LeaderTime: time.Unix(1_700_000_001, 0),
+			Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: []byte("a"), Value: []byte("1")},
+				logentry.StreamAppend{Stream: 1, Position: 0, Events: [][]byte{[]byte("ev0")}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Apply(1, data); err != nil {
+			t.Fatal(err)
+		}
+		wantErr := errors.New("kv sync failure")
+		holdSync.Store(true)
+		p := mustBeginPending(t, m)
+		<-entered
+		var waitErr error
+		w := testworkers.Start(1, func(int) error {
+			_, waitErr = p.Wait(t.Context())
+			return nil
+		})
+		synctest.Wait()
+		syncErr.Store(&wantErr)
+		holdSync.Store(false)
+		relOnce()
+		if err := w.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if !errors.Is(waitErr, wantErr) {
+			t.Fatalf("PendingHold.Wait err = %v, want %v", waitErr, wantErr)
+		}
+		if m.failure() == nil {
+			t.Fatal("Machine.failure() is nil after KV flush failure")
+		}
+		m.views.mu.Lock()
+		pending := len(m.views.pendingHolds)
+		m.views.mu.Unlock()
+		if pending != 0 {
+			t.Fatalf("pendingHolds = %d after failure, want 0", pending)
 		}
 	})
 }

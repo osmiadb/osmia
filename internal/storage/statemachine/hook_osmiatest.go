@@ -25,3 +25,19 @@ func commitStage(stage CommitStage) {
 		(*fn)(stage)
 	}
 }
+
+var snapshotCRCHook atomic.Pointer[func()]
+
+func setSnapshotCRCFileHook(fn func()) {
+	if fn == nil {
+		snapshotCRCHook.Store(nil)
+		return
+	}
+	snapshotCRCHook.Store(&fn)
+}
+
+func snapshotCRCFileHook() {
+	if fn := snapshotCRCHook.Load(); fn != nil {
+		(*fn)()
+	}
+}

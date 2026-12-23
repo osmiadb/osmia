@@ -605,3 +605,169 @@ func TestHoldShardCheckpoint(t *testing.T) {
 		}
 	})
 }
+
+func TestHoldShardCheckpointCancelAndFlushBusy(t *testing.T) {
+	t.Run("cancel_mid_wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := openSlowCheckpoint(t)
+			entries, _ := sizedEntries(t, 4)
+			if err := s.apply(t.Context(), entries[2]); err != nil {
+				t.Fatal(err)
+			}
+			s.hold()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			holdDone := make(chan struct{})
+			var holdErr error
+			w := testworkers.Start(1, func(int) error {
+				_, holdErr = s.n.HoldShardCheckpoint(ctx, shardmap.GlobalID)
+				close(holdDone)
+				return nil
+			})
+			<-s.holding
+			synctest.Wait()
+			cancel()
+			synctest.Wait()
+			if !returned(holdDone) {
+				t.Fatal("HoldShardCheckpoint did not return promptly on ctx cancel")
+			}
+			if err := w.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if !errors.Is(holdErr, context.Canceled) {
+				t.Fatalf("HoldShardCheckpoint err = %v, want context.Canceled", holdErr)
+			}
+			s.open()
+			if err := s.n.Close(t.Context(), true); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		})
+	})
+
+	t.Run("flush_busy_retry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := openSlowCheckpoint(t)
+			entries, _ := sizedEntries(t, 6)
+			if err := s.apply(t.Context(), entries[2]); err != nil {
+				t.Fatal(err)
+			}
+			s.hold()
+			fl, err := s.n.global.machine.Freeze()
+			if err != nil {
+				t.Fatalf("Freeze: %v", err)
+			}
+			<-s.holding
+			if err := s.apply(t.Context(), entries[3]); err != nil {
+				t.Fatal(err)
+			}
+			tables, _ := s.n.global.machine.Layers()
+			stBefore, err := tables.Stats()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			holdDone := make(chan struct{})
+			applied := make(chan struct{})
+			var (
+				heldLSN logentry.LSN
+				holdErr error
+			)
+			w := testworkers.Start(2, func(i int) error {
+				if i == 0 {
+					h, err := s.n.HoldShardCheckpoint(t.Context(), shardmap.GlobalID)
+					if err != nil {
+						holdErr = err
+					} else {
+						heldLSN = h.LSN()
+						_ = h.Close()
+					}
+					close(holdDone)
+					return nil
+				}
+				if err := s.apply(t.Context(), entries[4]); err != nil {
+					return err
+				}
+				close(applied)
+				return nil
+			})
+			synctest.Wait()
+			if !returned(applied) {
+				t.Fatal("foreground Apply stalled behind HoldShardCheckpoint FlushBusy wait")
+			}
+			if returned(holdDone) {
+				t.Fatal("HoldShardCheckpoint returned before in-flight frozen flush finished")
+			}
+			stDuring, err := tables.Stats()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Entry 4 went into active; no second frozen memtable should exist.
+			if stDuring.WriteBufferBytes < stBefore.WriteBufferBytes {
+				t.Fatalf("unexpected WriteBufferBytes drop: %d -> %d", stBefore.WriteBufferBytes, stDuring.WriteBufferBytes)
+			}
+			s.open()
+			if err := w.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if err := fl.Wait(); err != nil {
+				t.Fatalf("fl.Wait: %v", err)
+			}
+			if holdErr != nil {
+				t.Fatalf("HoldShardCheckpoint: %v", holdErr)
+			}
+			if heldLSN != 5 {
+				t.Fatalf("held LSN = %d, want 5", heldLSN)
+			}
+			if err := s.n.Close(t.Context(), true); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		})
+	})
+
+	t.Run("flush_busy_cancel", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := openSlowCheckpoint(t)
+			entries, _ := sizedEntries(t, 5)
+			if err := s.apply(t.Context(), entries[2]); err != nil {
+				t.Fatal(err)
+			}
+			s.hold()
+			fl, err := s.n.global.machine.Freeze()
+			if err != nil {
+				t.Fatalf("Freeze: %v", err)
+			}
+			<-s.holding
+			if err := s.apply(t.Context(), entries[3]); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			holdDone := make(chan struct{})
+			var holdErr error
+			w := testworkers.Start(1, func(int) error {
+				_, holdErr = s.n.HoldShardCheckpoint(ctx, shardmap.GlobalID)
+				close(holdDone)
+				return nil
+			})
+			synctest.Wait()
+			cancel()
+			synctest.Wait()
+			if !returned(holdDone) {
+				t.Fatal("HoldShardCheckpoint did not return promptly on FlushBusy cancel")
+			}
+			if err := w.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if !errors.Is(holdErr, context.Canceled) {
+				t.Fatalf("HoldShardCheckpoint err = %v, want context.Canceled", holdErr)
+			}
+			s.open()
+			if err := fl.Wait(); err != nil {
+				t.Fatalf("fl.Wait: %v", err)
+			}
+			if err := s.n.Close(t.Context(), true); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		})
+	})
+}

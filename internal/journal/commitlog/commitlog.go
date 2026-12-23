@@ -16,9 +16,12 @@
 //
 // An old segment is unlinked (with a directory fsync per unlink) only after
 // every shard with entries in that segment has advanced Checkpointed to at
-// least its highest LSN in that segment. Any disk write or fsync failure marks
-// the CommitLog broken and returns journal.ErrWriteFailed to all current and
-// subsequent callers without advancing CommittedLSN for unsynced entries.
+// least its highest LSN in that segment, and—when RetainUntilShipped is true
+// or a shard has an active clone floor—after MarkShipped passes that LSN and
+// the segment holds no LSN at or after the clone floor. Any disk write or
+// fsync failure marks the CommitLog broken and returns journal.ErrWriteFailed
+// to all current and subsequent callers without advancing CommittedLSN for
+// unsynced entries.
 //
 // Synchronization is partitioned into four single-lock owners ordered strictly
 // from outer to inner by package boundaries:
@@ -105,11 +108,6 @@ type Options struct {
 // CommitLog is a node-shared multi-shard journal. The zero value is not
 // usable. Call Open.
 type CommitLog struct {
-	// RetainUntilShipped, when true, prevents reclaiming any closed segment
-	// until every shard span in it has also been marked shipped via
-	// MarkShipped.
-	RetainUntilShipped bool
-
 	maxEntry int
 	maxGroup int
 	state    *logstate.State

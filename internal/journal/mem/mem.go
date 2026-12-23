@@ -9,9 +9,10 @@
 // order the entries of all the Logs by the time of their Append. ScanFrames
 // passes the entries in that order.
 //
-// A Log keeps only the entries after its last checkpoint. Checkpointed drops
-// the others, so the memory of a Log is bounded by the entries that no
-// checkpoint holds yet, which Cluster.PendingBytes reports.
+// A Log keeps entries after its last checkpoint, plus any checkpointed entries
+// pinned by an active clone floor. Checkpointed advances the logical
+// checkpoint LSN and drops entries below any active clone floor;
+// Cluster.PendingBytes counts only entries after the logical checkpoint LSN.
 package mem
 
 import (
@@ -40,18 +41,20 @@ type Log struct {
 	leading chan struct{}
 	closed  bool
 	running bool
-	// checkpointed is the LSN of the oldest dropped entry (entries[0] is at
+	// checkpointed is the LSN of the newest dropped entry (entries[0] is at
 	// checkpointed + 1). logicalCheckpointed is the highest LSN passed to
 	// Checkpointed, which cloneFloor may temporarily hold above checkpointed.
 	checkpointed        logentry.LSN
 	logicalCheckpointed logentry.LSN
 	cloneFloor          opt.Val[logentry.LSN]
-	// entries holds the entries after the last checkpoint. entries[i] has
-	// the LSN checkpointed + 1 + i. The Log never changes an entry after
-	// Append.
+	// entries holds the retained entries starting at checkpointed + 1.
+	// entries[i] has the LSN checkpointed + 1 + i. The Log never changes an
+	// entry after Append.
 	entries []entry
-	// bytes is the sum of the sizes of the data of entries.
-	bytes int64
+	// pendingBytes is the sum of the sizes of the data of entries after
+	// logicalCheckpointed (entries waiting for a checkpoint, excluding entries
+	// retained solely by cloneFloor).
+	pendingBytes int64
 	// order gives each entry its place among the entries of the Logs that
 	// share it.
 	order *atomic.Uint64
@@ -102,7 +105,7 @@ func (l *Log) Append(ctx context.Context, data []byte) (logentry.Ticket, error) 
 		return logentry.Ticket{}, journal.ErrClosed
 	}
 	l.entries = append(l.entries, entry{order: l.order.Add(1), data: bytes.Clone(data)})
-	l.bytes += int64(len(data))
+	l.pendingBytes += int64(len(data))
 	l.notify()
 	return logentry.NewTicket(term, l.last()), nil
 }
@@ -234,6 +237,9 @@ func (l *Log) Checkpointed(lsn logentry.LSN) error {
 	case lsn <= l.logicalCheckpointed:
 		return nil
 	}
+	for _, e := range l.entries[l.logicalCheckpointed-l.checkpointed : lsn-l.checkpointed] {
+		l.pendingBytes -= int64(len(e.data))
+	}
 	l.logicalCheckpointed = lsn
 	l.dropEligibleLocked()
 	return nil
@@ -265,19 +271,16 @@ func (l *Log) dropEligibleLocked() {
 		return
 	}
 	drop := target - l.checkpointed
-	for _, e := range l.entries[:drop] {
-		l.bytes -= int64(len(e.data))
-	}
 	l.entries = slices.Clone(l.entries[drop:])
 	l.checkpointed = target
 }
 
-// pending returns the size of the data of the entries after the last
-// checkpoint.
+// pending returns the size of the data of the entries after
+// logicalCheckpointed (excluding entries retained only by cloneFloor).
 func (l *Log) pending() int64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.bytes
+	return l.pendingBytes
 }
 
 // kept returns the LSN of the last checkpoint and the entries after it. The
@@ -307,7 +310,7 @@ func (l *Log) end() bool {
 	}
 	l.closed = true
 	l.entries = nil
-	l.bytes = 0
+	l.pendingBytes = 0
 	l.notify()
 	close(l.leading)
 	return true

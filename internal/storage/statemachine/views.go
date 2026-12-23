@@ -435,23 +435,11 @@ func (v *Views) forget(s *Snapshot) {
 	v.snapshots = slices.DeleteFunc(v.snapshots, func(o *Snapshot) bool { return o == s })
 }
 
-// endPendingHolds ends every pending hold with err.
-func (v *Views) endPendingHolds(err error) error {
-	v.mu.Lock()
-	pending := v.pendingHolds
-	v.pendingHolds = nil
-	v.mu.Unlock()
-	var errs []error
-	for _, p := range pending {
-		errs = append(errs, p.end(err))
-	}
-	return errors.Join(errs...)
-}
-
-// endSnapshots ends each pending hold and snapshot that is not closed, after
-// the reads of its files that run, so that no read sees the files of an
-// install. It returns the errors of the closes of their files.
-func (v *Views) endSnapshots() error {
+// endSnapshots ends each pending hold and snapshot that is not closed with
+// err, after the reads of its files that run, so that no read sees the files
+// of an install or a closed layer. It returns the errors of the closes of
+// their files.
+func (v *Views) endSnapshots(err error) error {
 	v.mu.Lock()
 	pending := v.pendingHolds
 	v.pendingHolds = nil
@@ -460,10 +448,10 @@ func (v *Views) endSnapshots() error {
 	v.mu.Unlock()
 	var errs []error
 	for _, p := range pending {
-		errs = append(errs, p.end(ErrSnapshotClosed))
+		errs = append(errs, p.end(err))
 	}
 	for _, s := range snapshots {
-		errs = append(errs, s.end())
+		errs = append(errs, s.end(err))
 	}
 	return errors.Join(errs...)
 }

@@ -1,7 +1,9 @@
 // Package logstate owns the single-mutex in-memory state of a CommitLog:
 // shard registration, open handle leadership stoppers, pending group-commit
 // batches, persisted segment headers, segment list metadata, rotation request
-// signaling, and close/failure state.
+// signaling, RetainUntilShipped / per-shard shipped watermarks, per-shard
+// opt.Val[logentry.LSN] clone retention floors, monotonic segment creation
+// timestamps for pinned-clone age tracking, and close/failure state.
 //
 // Invariants:
 //   - State.mu is the innermost lock of a CommitLog. No method in this package
@@ -10,7 +12,11 @@
 //   - Waiters that must block (CloseHandleAndWait) always release State.mu
 //     before receiving on a notification channel.
 //   - Segments in State.segments are ordered by ascending Seq. Only the writer
-//     appends at the tail, and head removal only happens when len(segments) >= 2.
+//     appends at the tail, and head removal only happens when len(segments) >= 2
+//     and every shard span satisfies checkpointed, shipped (when
+//     retainUntilShipped is true), and cloneFloor retention.
+//   - Each segment records a monotonic createdAt timestamp at open or install
+//     so OldestPinnedCloneSegmentAge never moves backwards on wall-clock steps.
 //   - At most one rotation request is active at a time (serialized by the
 //     caller's checkpoint lock). Fail replies to any pending rotation request
 //     so waiters never hang after a failure.
@@ -728,19 +734,19 @@ func (s *State) FindSegmentForShard(sh *Shard, next logentry.LSN) (opt.Val[Segme
 // FindShardRangeSegment locates the segment holding exact LSN next for sh. If
 // next was already reclaimed, it returns opt.None and the first LSN still
 // available (or sh.committed+1 when no entry at or after next remains).
-func (s *State) FindShardRangeSegment(sh *Shard, next logentry.LSN) (seg opt.Val[SegmentMeta], firstAvailable, checkpointed logentry.LSN) {
+func (s *State) FindShardRangeSegment(sh *Shard, next logentry.LSN) (seg opt.Val[SegmentMeta], firstAvailable logentry.LSN) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, cand := range s.segments {
 		span, ok := cand.shards[sh.num]
 		if ok && span.Last >= next {
 			if span.First > next {
-				return opt.None[SegmentMeta](), span.First, sh.checkpointed
+				return opt.None[SegmentMeta](), span.First
 			}
-			return opt.Some(cand.meta), span.First, sh.checkpointed
+			return opt.Some(cand.meta), span.First
 		}
 	}
-	return opt.None[SegmentMeta](), sh.committed + 1, sh.checkpointed
+	return opt.None[SegmentMeta](), sh.committed + 1
 }
 
 // SnapshotFrames returns a value snapshot of surviving segments and per-shard
@@ -1050,7 +1056,9 @@ func (s *State) InstallSegment(meta SegmentMeta, records []ShardRecord, now time
 }
 
 // TakeReclaimable pops and returns the oldest segment if at least two segments
-// exist and every shard with entries in it has checkpointed past them.
+// exist and every shard with entries in it has checkpointed past them,
+// satisfies RetainUntilShipped (shipped >= span.Last) when enabled, and has no
+// active clone floor retaining the segment (span.Last < floor).
 func (s *State) TakeReclaimable() opt.Val[SegmentMeta] {
 	s.mu.Lock()
 	defer s.mu.Unlock()

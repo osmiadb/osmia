@@ -78,51 +78,75 @@ func (s journalSnapshot) Files() []statemachine.SnapshotFile {
 
 // HoldShardCheckpoint captures an aligned three-layer hold of shardID under
 // its apply lock without disk reads or sync waits, then waits outside the
-// apply lock until the KV flush for that LSN completes. The caller closes the
-// returned HeldSnapshot.
+// apply lock until the KV flush for that LSN completes. If a frozen memtable
+// already awaits flush while the active memtable is non-empty, it releases
+// sh.applyMu, waits for that flush (honoring ctx), and retries at the current
+// LSN. The caller closes the returned HeldSnapshot.
 func (n *Node) HoldShardCheckpoint(ctx context.Context, shardID ids.ShardID) (*statemachine.HeldSnapshot, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	sh := n.byID[shardID]
 	if sh == nil {
 		return nil, fmt.Errorf("hold checkpoint of shard %q: unknown shard", shardID)
 	}
-	sh.applyMu.Lock()
-	pending, err := sh.machine.BeginHold()
-	sh.applyMu.Unlock()
-	if err != nil {
-		return nil, fmt.Errorf("hold checkpoint of shard %q: %w", shardID, err)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		sh.applyMu.Lock()
+		attempt, err := sh.machine.BeginHold()
+		sh.applyMu.Unlock()
+		if err != nil {
+			return nil, fmt.Errorf("hold checkpoint of shard %q: %w", shardID, err)
+		}
+		switch a := attempt.(type) {
+		case *statemachine.PendingHold:
+			held, err := a.Wait(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("hold checkpoint of shard %q: %w", shardID, err)
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, errors.Join(err, held.Close())
+			}
+			return held, nil
+		case statemachine.FlushBusy:
+			if err := a.Wait(ctx); err != nil {
+				return nil, fmt.Errorf("hold checkpoint of shard %q: %w", shardID, err)
+			}
+		default:
+			return nil, fmt.Errorf("hold checkpoint of shard %q: unexpected hold attempt %T", shardID, attempt)
+		}
 	}
-	held, err := pending.Wait()
-	if err != nil {
-		return nil, fmt.Errorf("hold checkpoint of shard %q: %w", shardID, err)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, errors.Join(err, held.Close())
-	}
-	return held, nil
 }
 
 // TakeSnapshot returns a snapshot of the state of the shard at the LSN of
 // the last entry that it applied. It holds sh.applyMu only for BeginHold and
 // waits for the flush and computes checksums outside sh.applyMu.
 func (a shardApplier) TakeSnapshot() (journal.Snapshot, error) {
-	a.sh.applyMu.Lock()
-	pending, err := a.sh.machine.BeginHold()
-	a.sh.applyMu.Unlock()
-	if err != nil {
-		return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
+	for {
+		a.sh.applyMu.Lock()
+		attempt, err := a.sh.machine.BeginHold()
+		a.sh.applyMu.Unlock()
+		if err != nil {
+			return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
+		}
+		switch h := attempt.(type) {
+		case *statemachine.PendingHold:
+			held, err := h.Wait(context.Background())
+			if err != nil {
+				return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
+			}
+			snap, err := held.Materialize()
+			if err != nil {
+				return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
+			}
+			return machineSnapshot{snap}, nil
+		case statemachine.FlushBusy:
+			if err := h.Wait(context.Background()); err != nil {
+				return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
+			}
+		default:
+			return nil, fmt.Errorf("take a snapshot of shard %q: unexpected hold attempt %T", a.sh.id, attempt)
+		}
 	}
-	held, err := pending.Wait()
-	if err != nil {
-		return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
-	}
-	snap, err := held.Materialize()
-	if err != nil {
-		return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
-	}
-	return machineSnapshot{snap}, nil
 }
 
 // InstallSnapshot replaces the state of the shard with snap, and sets again

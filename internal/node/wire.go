@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/catobserver"
 	"github.com/osmiadb/osmia/internal/node/internal/catsync"
 	"github.com/osmiadb/osmia/internal/node/internal/checkpointer"
@@ -398,13 +399,43 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		ConsumerWorkers: n.consumers.Workers,
 		ScheduleOverdue: consumerupkeep.ScheduleOverdue,
 	})
+	if err := n.diskMon.Refresh(); err != nil {
+		return nil, err
+	}
 	if o.Metrics != nil {
 		o.Metrics.ObserveStorage(n.metricsCol.Storage)
 		o.Metrics.ObserveCheckpoint(n.checkpointer.Pending)
 		o.Metrics.ObserveShards(n.metricsCol.Shards)
 		o.Metrics.ObserveColumnar(n.columnar.Metrics)
+		registerFree := !o.InMemory && n.diskMon.FreeBytes().IsSome()
+		if err := o.Metrics.ObserveDisk(registerFree, func() metrics.Disk {
+			sn := n.diskMon.Snapshot()
+			var free opt.Val[uint64]
+			if b, ok := sn.FreeBytes.Get(); ok {
+				free = opt.Some(uint64(b))
+			}
+			return metrics.Disk{
+				FreeBytes:      free,
+				WriteStopBytes: uint64(sn.StopBytes),
+				SpaceLow:       sn.SpaceLow,
+			}
+		}); err != nil {
+			return nil, fmt.Errorf("register disk metrics: %w", err)
+		}
 	}
 	n.columnar.Start()
+	n.diskMon.Start(o.Executor)
+	for _, sh := range n.dataShards {
+		sh.applyMu.Lock()
+		pending := slices.ContainsFunc(sh.machine.ColumnarParts(), func(p statemachine.ColumnarPart) bool {
+			return p.Meta.GetOldestDeletedAtMicros() > 0 || p.Meta.GetMarkedRows() > 0
+		})
+		sh.applyMu.Unlock()
+		if pending {
+			n.columnar.Wake()
+			break
+		}
+	}
 	n.uptime.Start(o.Executor, n.stopOnFailure)
 	n.tokenUsage.Start(o.Executor, n.stopOnFailure)
 	if needsStartupCP {

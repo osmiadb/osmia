@@ -4,10 +4,15 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
@@ -228,5 +233,166 @@ func TestADropAndAnAppendDuringACompactionKeepTheNewStream(t *testing.T) {
 	}
 	if err := again.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+// TestHoldDoesNotBlockOnCompactionAndKeepsPinnedSegments proves that
+// Store.Hold completes immediately without waiting for an in-flight compaction
+// .seg.tmp sync, and that held generation-0 segment files stay readable until
+// Release for both 50%-compactable and erase-due segments.
+func TestHoldDoesNotBlockOnCompactionAndKeepsPinnedSegments(t *testing.T) {
+	for _, mode := range []string{"compactable", "erase_due"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var holdSync atomic.Bool
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				enterOnce := sync.OnceFunc(func() { close(entered) })
+				relOnce := sync.OnceFunc(func() { close(release) })
+				defer relOnce()
+
+				mem := vfs.NewMem()
+				fsys := &vfstest.HookFS{
+					Base: mem,
+					OnCreate: func(base vfs.FS, name string) (vfs.File, error) {
+						f, err := base.Create(name)
+						if err != nil || !strings.HasSuffix(name, tmpSuffix) {
+							return f, err
+						}
+						return &vfstest.HookFile{Base: f, OnSync: func(base vfs.File) error {
+							if holdSync.Load() {
+								enterOnce()
+								<-release
+							}
+							return base.Sync()
+						}}, nil
+					},
+				}
+
+				opts := Options{SegmentSize: 32 + 10*18}
+				var now time.Duration
+				delEnd := logentry.StreamPos(7)
+				if mode == "erase_due" {
+					opts.Timeline = LiveTimeline{Now: func() time.Duration { return now }}
+					delEnd = 2
+				}
+				s, err := Open(fsys, "streams", nil, opts)
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				var evs [][]byte
+				for i := range 12 {
+					evs = append(evs, fmt.Appendf(nil, "%02d", i))
+				}
+				if err := s.Append(1, 0, evs); err != nil {
+					t.Fatalf("Append: %v", err)
+				}
+				if err := s.Delete(1, 4, false, mode == "erase_due", []logentry.StreamPosRange{{Start: 0, End: delEnd}}); err != nil {
+					t.Fatalf("Delete: %v", err)
+				}
+				if err := s.Sync(); err != nil {
+					t.Fatalf("Sync: %v", err)
+				}
+				if mode == "erase_due" {
+					now = EraseRewriteAge
+				}
+				origSegPath := s.streams[1].segments[0].file.path
+				origSize := s.streams[1].segments[0].file.size
+				origBytes := make([]byte, origSize)
+				origF, err := mem.Open(origSegPath)
+				if err != nil {
+					t.Fatalf("open orig seg: %v", err)
+				}
+				if _, err := origF.ReadAt(origBytes, 0); err != nil {
+					_ = origF.Close()
+					t.Fatalf("read orig seg: %v", err)
+				}
+				_ = origF.Close()
+
+				holdSync.Store(true)
+				var (
+					h          *Hold
+					held       []HeldFile
+					holdErr    error
+					holdDone   = make(chan struct{})
+					reclaimErr error
+				)
+				w := testworkers.Start(2, func(i int) error {
+					if i == 0 {
+						if mode == "erase_due" {
+							_, reclaimErr = s.Maintain(10, 1<<62)
+						} else {
+							reclaimErr = s.Reclaim(4, 1<<62)
+						}
+						return nil
+					}
+					<-entered
+					h, held, holdErr = s.Hold(10)
+					close(holdDone)
+					return nil
+				})
+				<-entered
+				synctest.Wait()
+				select {
+				case <-holdDone:
+				default:
+					relOnce()
+					_ = w.Wait()
+					t.Fatal("Store.Hold blocked on compaction .seg.tmp sync")
+				}
+				if holdErr != nil {
+					relOnce()
+					_ = w.Wait()
+					t.Fatalf("Store.Hold: %v", holdErr)
+				}
+				relOnce()
+				holdSync.Store(false)
+				if err := w.Wait(); err != nil {
+					t.Fatal(err)
+				}
+				if reclaimErr != nil {
+					t.Fatalf("reclaim/maintain: %v", reclaimErr)
+				}
+				// Compaction finished and moved gen 0 to seg.prev; gen 0 must stay
+				// on disk and readable through h until Release.
+				if s.streams[1].segments[0].file.gen != 1 {
+					t.Fatalf("segment gen = %d, want 1", s.streams[1].segments[0].file.gen)
+				}
+				if _, err := mem.Stat(origSegPath); err != nil {
+					t.Fatalf("held segment %s disappeared while held: %v", origSegPath, err)
+				}
+				var heldSeg HeldFile
+				found := false
+				for _, f := range held {
+					if strings.HasSuffix(f.Path, segmentName(0, 0)) {
+						heldSeg = f
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("held files %v missing %s", held, segmentName(0, 0))
+				}
+				got := make([]byte, heldSeg.Size)
+				if _, err := h.ReadAt(heldSeg, got, 0); err != nil {
+					t.Fatalf("ReadAt held segment: %v", err)
+				}
+				if !slices.Equal(got, origBytes) {
+					t.Fatal("held segment bytes changed")
+				}
+				// Second Release must be idempotent.
+				h.Release()
+				h.Release()
+				if err := s.Reclaim(10, 1<<62); err != nil {
+					t.Fatalf("Reclaim after Release: %v", err)
+				}
+				if _, err := mem.Stat(origSegPath); err == nil {
+					t.Fatalf("held segment %s still exists after Release and Reclaim", origSegPath)
+				}
+				if err := s.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+			})
+		})
 	}
 }

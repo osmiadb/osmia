@@ -86,7 +86,7 @@ func TestTheEndOfASnapshotClosesItsFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	fsys.failClose = true
-	if err := s.end(); !errors.Is(err, syscall.EIO) {
+	if err := s.end(ErrSnapshotClosed); !errors.Is(err, syscall.EIO) {
 		t.Fatalf("end = %v, want the error of the close", err)
 	}
 	if n := s.disk.Count(); n != 0 {

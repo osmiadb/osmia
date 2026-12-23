@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"math"
 	"slices"
@@ -49,6 +50,11 @@ func (e *Engine) HoldCopy() (*manifest.Copy, error) { return e.versions.holdCopy
 // before its flush completes.
 var ErrHoldCanceled = errors.New("the flush hold was canceled")
 
+// HoldAttempt is the sealed result of ArmHoldAtFlush.
+type HoldAttempt interface {
+	isHoldAttempt()
+}
+
 // FlushHold is an armed durable-copy hold created by ArmHoldAtFlush. Wait
 // blocks outside engine locks until the frozen batch sequence is durable and
 // reported, and returns the pinned manifest.Copy captured at that exact batch.
@@ -63,25 +69,44 @@ type FlushHold struct {
 	taken    bool
 }
 
-// ArmHoldAtFlush freezes the active memtable (or queues it behind an in-flight
-// frozen memtable so subsequent writes proceed without waiting) and arms a
-// manifest hold captured when that batch sequence becomes durable. It performs
-// no disk reads or sync waits.
-func ArmHoldAtFlush(e *Engine) (*FlushHold, error) {
-	seq, cp, w, wake, err := armHold(e.versions, e.dir)
+func (*FlushHold) isHoldAttempt() {}
+
+// FlushBusy reports that a frozen memtable already awaits flush while the
+// active memtable holds unflushed batches. Wait blocks outside caller locks
+// until that flush finishes (honoring ctx) so the caller can retry
+// ArmHoldAtFlush while preserving at most one frozen memtable.
+type FlushBusy struct {
+	e   *Engine
+	seq uint64
+}
+
+func (FlushBusy) isHoldAttempt() {}
+
+// Wait blocks until the in-flight frozen memtable finishes flushing, the
+// engine closes or breaks, or ctx is canceled.
+func (b FlushBusy) Wait(ctx context.Context) error {
+	return b.e.versions.waitFlushed(ctx, b.seq)
+}
+
+// ArmHoldAtFlush freezes the active memtable and arms a manifest hold captured
+// when that batch sequence becomes durable, or returns FlushBusy when a frozen
+// memtable already awaits flush and the active memtable is non-empty. It
+// performs no disk reads or sync waits.
+func ArmHoldAtFlush(e *Engine) (HoldAttempt, error) {
+	attempt, wake, err := e.versions.armHold(e.dir)
 	if err != nil {
 		return nil, err
 	}
 	if wake {
 		e.tell()
 	}
-	return &FlushHold{e: e, seq: seq, copy: cp, w: w}, nil
+	return attempt, nil
 }
 
 // Wait waits until the frozen batch sequence is durable and reported, and
-// returns the pinned manifest.Copy. On break, close, or Cancel it returns an
-// error and releases any unreturned copy.
-func (h *FlushHold) Wait() (*manifest.Copy, error) {
+// returns the pinned manifest.Copy. On break, close, Cancel, or ctx
+// cancellation it returns an error and releases any unreturned copy.
+func (h *FlushHold) Wait(ctx context.Context) (*manifest.Copy, error) {
 	h.mu.Lock()
 	if h.canceled {
 		h.mu.Unlock()
@@ -97,35 +122,12 @@ func (h *FlushHold) Wait() (*manifest.Copy, error) {
 	h.mu.Unlock()
 
 	if cp != nil {
-		if err := h.e.versions.waitFlushed(h.seq); err != nil {
+		if err := h.e.versions.waitFlushed(ctx, h.seq); err != nil {
 			return nil, base.JoinErr(err, cp.Release())
 		}
 		return cp, nil
 	}
-	//detcheck:allow waits for flush-completion hold or engine break
-	select {
-	case res := <-h.w.ch:
-		if res.err != nil {
-			return nil, res.err
-		}
-		if err := h.e.versions.waitFlushed(h.seq); err != nil {
-			return nil, base.JoinErr(err, res.copy.Release())
-		}
-		return res.copy, nil
-	case <-h.e.broken:
-		var relErr error
-		select {
-		case res := <-h.w.ch:
-			if res.copy != nil {
-				relErr = res.copy.Release()
-			}
-		default:
-		}
-		if err := h.e.fs.Err(); err != nil {
-			return nil, base.JoinErr(err, relErr)
-		}
-		return nil, base.JoinErr(ErrClosed, relErr)
-	}
+	return h.e.versions.waitHold(ctx, h.w)
 }
 
 // Cancel ends the hold if Wait has not yet returned its copy, waking a
@@ -138,7 +140,6 @@ func (h *FlushHold) Cancel() error {
 		return nil
 	}
 	h.canceled = true
-	taken := h.taken
 	cp := h.copy
 	h.copy = nil
 	h.mu.Unlock()
@@ -146,7 +147,14 @@ func (h *FlushHold) Cancel() error {
 		return cp.Release()
 	}
 	if h.w != nil {
-		return cancelHold(h.e.versions, h.w, ErrHoldCanceled, !taken)
+		v := h.e.versions
+		v.mu.Lock()
+		cp = v.holds.cancel(h.w, ErrHoldCanceled)
+		v.signalLocked()
+		v.mu.Unlock()
+		if cp != nil {
+			return cp.Release()
+		}
 	}
 	return nil
 }

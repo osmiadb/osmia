@@ -103,8 +103,9 @@ func (c *Cluster) SetCloneFloor(id ids.ShardID, floor opt.Val[logentry.LSN]) err
 	return nil
 }
 
-// PendingBytes returns the size of the data of the entries that the Logs of
-// the Cluster keep: the entries after the last checkpoint of each shard.
+// PendingBytes returns the size of the data of the entries that wait for a
+// checkpoint across the Logs of the Cluster, excluding entries retained only
+// by a clone floor.
 func (c *Cluster) PendingBytes() int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -2,6 +2,7 @@ package statemachine
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -119,8 +120,10 @@ type Snapshot struct {
 	// run, and the reads after it fail.
 	mu sync.RWMutex
 	// closed is true after Close, and ended after an install into the
-	// Machine.
+	// Machine or Close of the Machine. endErr holds the error returned while
+	// ended is true.
 	closed, ended bool
+	endErr        error
 	// disk opens the files on the disk that the reads of the snapshot
 	// read, by their paths, in the pool of the open files of the Machine.
 	// A file stays open for the next reads until the pool closes it for
@@ -169,13 +172,16 @@ func (s *Snapshot) Open(path string) (*io.SectionReader, error) {
 	return io.NewSectionReader(snapshotReader{s: s, path: path, src: src}, 0, src.size), nil
 }
 
-// usable returns ErrSnapshotClosed after Close and after the end of s, and
-// nil otherwise.
+// usable returns ErrSnapshotClosed after Close, endErr after the end of s,
+// and nil otherwise.
 func (s *Snapshot) usable() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed || s.ended {
+	if s.closed {
 		return ErrSnapshotClosed
+	}
+	if s.ended {
+		return s.endErr
 	}
 	return nil
 }
@@ -194,8 +200,11 @@ func (r snapshotReader) ReadAt(p []byte, off int64) (int, error) {
 	s := r.s
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed || s.ended {
+	if s.closed {
 		return 0, fmt.Errorf("read the file %s of the snapshot at LSN %d: %w", r.path, s.lsn, ErrSnapshotClosed)
+	}
+	if s.ended {
+		return 0, fmt.Errorf("read the file %s of the snapshot at LSN %d: %w", r.path, s.lsn, s.endErr)
 	}
 	switch {
 	case r.src.held != nil:
@@ -249,13 +258,16 @@ func (s *Snapshot) closeFiles() error {
 	return err
 }
 
-// end makes the reads of s fail, after the reads that run end, and closes
-// its open files. An install into the Machine ends each snapshot of it
-// before it changes the directories of the layers.
-func (s *Snapshot) end() error {
+// end makes the reads of s fail with err, after the reads that run end, and
+// closes its open files. An install or Close of the Machine ends each
+// snapshot of it before it changes or closes the directories of the layers.
+func (s *Snapshot) end(err error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.ended = true
+	if !s.ended {
+		s.ended = true
+		s.endErr = err
+	}
 	return s.closeFiles()
 }
 
@@ -280,17 +292,40 @@ func (s *Snapshot) Close() error {
 	}))
 }
 
+// HoldAttempt is the sealed result of Machine.BeginHold.
+type HoldAttempt interface {
+	isHoldAttempt()
+}
+
+// FlushBusy reports that the Table / State layer already has a frozen
+// memtable flushing while the active memtable holds unflushed batches. The
+// caller releases its apply lock, waits outside the apply lock, and retries
+// BeginHold at the current LSN.
+type FlushBusy struct {
+	b kv.FlushBusy
+}
+
+func (FlushBusy) isHoldAttempt() {}
+
+// Wait blocks outside caller locks until the in-flight KV flush completes,
+// the Machine closes, or ctx is canceled.
+func (b FlushBusy) Wait(ctx context.Context) error {
+	err := b.b.Wait(ctx)
+	if errors.Is(err, kv.ErrClosed) {
+		return ErrClosed
+	}
+	return err
+}
+
 // PendingHold is an aligned three-layer checkpoint hold started by BeginHold
 // before its KV flush completes. Wait blocks outside the apply lock until the
 // captured LSN is durable and returns a HeldSnapshot.
 type PendingHold struct {
-	m          *Machine
-	lsn        logentry.LSN
-	leaderTime time.Time
-	catalog    logentry.LSN
-	colFiles   []SnapshotFile
-	held       []stream.HeldFile
-	views      *Views
+	m        *Machine
+	lsn      logentry.LSN
+	colFiles []SnapshotFile
+	held     []stream.HeldFile
+	views    *Views
 
 	mu       sync.Mutex
 	kvHold   *kv.FrozenHold
@@ -301,6 +336,8 @@ type PendingHold struct {
 	waited   bool
 	endErr   error
 }
+
+func (*PendingHold) isHoldAttempt() {}
 
 // HeldSnapshot holds the aligned durable state of all three layers at one LSN
 // without pre-reading files for CRC-32C checksums. Files stay pinned on disk
@@ -364,12 +401,14 @@ func (h *HeldSnapshot) Close() error {
 	return s.Close()
 }
 
-// BeginHold captures the current LSN, leader time, catalog version, KV freeze
-// hold, columnar snapshot and file list, and stream hold in one call without
-// disk reads or sync waits. The caller invokes PendingHold.Wait outside the
-// apply lock. An install of a snapshot or Close of m ends the pending hold
-// cleanly.
-func (m *Machine) BeginHold() (*PendingHold, error) {
+// BeginHold captures the current LSN, KV freeze hold, columnar snapshot and
+// file list, and stream hold in one call without disk reads or sync waits.
+// When the Table / State layer already has a frozen memtable flushing and the
+// active memtable is non-empty, BeginHold returns FlushBusy without taking
+// columnar or stream holds. The caller invokes PendingHold.Wait or
+// FlushBusy.Wait outside the apply lock. An install of a snapshot or Close of
+// m ends the pending hold cleanly.
+func (m *Machine) BeginHold() (HoldAttempt, error) {
 	if m.closed {
 		return nil, fmt.Errorf("begin a hold at LSN %d: %w", m.applied, ErrClosed)
 	}
@@ -377,11 +416,18 @@ func (m *Machine) BeginHold() (*PendingHold, error) {
 		return nil, fmt.Errorf("begin a hold at LSN %d: %w", m.applied, m.stopped())
 	}
 	lsn := m.applied
-	cutTime := m.leaderTime
-	catalog := m.catalog
-	kvHold, err := m.tables.FreezeHold()
+	attempt, err := m.tables.FreezeHold()
 	if err != nil {
 		return nil, fmt.Errorf("begin a hold at LSN %d: %w", lsn, err)
+	}
+	var kvHold *kv.FrozenHold
+	switch a := attempt.(type) {
+	case *kv.FrozenHold:
+		kvHold = a
+	case kv.FlushBusy:
+		return FlushBusy{b: a}, nil
+	default:
+		return nil, fmt.Errorf("begin a hold at LSN %d: unexpected hold attempt %T", lsn, attempt)
 	}
 	// Take the columnar hold and file list in the same apply-locked section as
 	// FreezeHold so no columnar build can be installed between them.
@@ -396,16 +442,14 @@ func (m *Machine) BeginHold() (*PendingHold, error) {
 		}
 	}
 	p := &PendingHold{
-		m:          m,
-		lsn:        lsn,
-		leaderTime: cutTime,
-		catalog:    catalog,
-		colFiles:   colFiles,
-		held:       held,
-		views:      m.views,
-		kvHold:     kvHold,
-		cols:       cols,
-		hold:       hold,
+		m:        m,
+		lsn:      lsn,
+		colFiles: colFiles,
+		held:     held,
+		views:    m.views,
+		kvHold:   kvHold,
+		cols:     cols,
+		hold:     hold,
 	}
 	m.views.rememberPending(p)
 	return p, nil
@@ -440,10 +484,11 @@ func (p *PendingHold) end(err error) error {
 }
 
 // Wait blocks outside the apply lock until the KV flush for the captured LSN
-// is durable and returns the pinned HeldSnapshot. If an install or Close ends
-// the pending hold while it waits, Wait releases its holds and returns
-// ErrSnapshotClosed or ErrClosed without failing the Machine.
-func (p *PendingHold) Wait() (*HeldSnapshot, error) {
+// is durable and returns the pinned HeldSnapshot. If an install, Close, or ctx
+// cancellation ends the pending hold while it waits, Wait releases its holds
+// and returns ErrSnapshotClosed, ErrClosed, or ctx.Err() without failing the
+// Machine.
+func (p *PendingHold) Wait(ctx context.Context) (*HeldSnapshot, error) {
 	p.mu.Lock()
 	if p.ended {
 		err := p.endErr
@@ -458,7 +503,7 @@ func (p *PendingHold) Wait() (*HeldSnapshot, error) {
 	kvHold := p.kvHold
 	p.mu.Unlock()
 
-	tables, err := kvHold.Wait()
+	tables, err := kvHold.Wait(ctx)
 	if err != nil {
 		p.views.forgetPending(p)
 		cerr := p.end(err)
@@ -467,6 +512,9 @@ func (p *PendingHold) Wait() (*HeldSnapshot, error) {
 		p.mu.Unlock()
 		if errors.Is(endedErr, ErrSnapshotClosed) || errors.Is(endedErr, ErrClosed) {
 			return nil, fmt.Errorf("wait for the hold at LSN %d: %w", p.lsn, errors.Join(endedErr, cerr))
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+			return nil, fmt.Errorf("wait for the hold at LSN %d: %w", p.lsn, errors.Join(err, cerr))
 		}
 		if errors.Is(err, kv.ErrClosed) {
 			return nil, fmt.Errorf("wait for the hold at LSN %d: %w", p.lsn, errors.Join(ErrClosed, cerr))
@@ -542,19 +590,30 @@ func (p *PendingHold) Wait() (*HeldSnapshot, error) {
 // TakeSnapshot fails as Checkpoint does, and when it cannot read a file of
 // the state.
 func (m *Machine) TakeSnapshot() (*Snapshot, error) {
-	p, err := m.BeginHold()
-	if err != nil {
-		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
+	for {
+		attempt, err := m.BeginHold()
+		if err != nil {
+			return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
+		}
+		switch a := attempt.(type) {
+		case *PendingHold:
+			h, err := a.Wait(context.Background())
+			if err != nil {
+				return nil, fmt.Errorf("take a snapshot at LSN %d: %w", a.lsn, err)
+			}
+			s, err := h.Materialize()
+			if err != nil {
+				return nil, fmt.Errorf("take a snapshot at LSN %d: %w", a.lsn, err)
+			}
+			return s, nil
+		case FlushBusy:
+			if err := a.Wait(context.Background()); err != nil {
+				return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
+			}
+		default:
+			return nil, fmt.Errorf("take a snapshot at LSN %d: unexpected hold attempt %T", m.applied, attempt)
+		}
 	}
-	h, err := p.Wait()
-	if err != nil {
-		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", p.lsn, err)
-	}
-	s, err := h.Materialize()
-	if err != nil {
-		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", p.lsn, err)
-	}
-	return s, nil
 }
 
 // files returns the name and the size of each live .cpart file.
@@ -574,13 +633,11 @@ func (c *colState) files() []SnapshotFile {
 func (m *Machine) computeSnapshotCRCs(s *Snapshot) error {
 	buf := make([]byte, snapshotChunk)
 	for i := range s.files {
+		snapshotCRCFileHook()
 		f := &s.files[i]
 		h := crc32.New(crcTable)
 		r, err := s.Open(f.Path)
 		if err != nil {
-			if errors.Is(err, ErrSnapshotClosed) {
-				return errors.Join(err, s.Close())
-			}
 			return errors.Join(err, s.Close())
 		}
 		n, err := io.CopyBuffer(h, r, buf)
@@ -588,7 +645,7 @@ func (m *Machine) computeSnapshotCRCs(s *Snapshot) error {
 			err = fmt.Errorf("the file has %d bytes, and the state names %d", n, f.Size)
 		}
 		if err != nil {
-			if errors.Is(err, ErrSnapshotClosed) {
+			if errors.Is(err, ErrSnapshotClosed) || errors.Is(err, ErrClosed) {
 				return errors.Join(err, s.Close())
 			}
 			// The file is a part of the durable state, which the layers
@@ -653,7 +710,7 @@ func (m *Machine) installSnapshot(src SnapshotSource, beforePublish func(*View) 
 	if err := m.stage(src); err != nil {
 		return errors.Join(err, removeStaged(m.fsys, m.dir))
 	}
-	endErr := m.views.endSnapshots()
+	endErr := m.views.endSnapshots(ErrSnapshotClosed)
 	m.views.drain()
 	err := errors.Join(endErr, m.tables.Close())
 	if streams := m.streams.Load(); streams != nil {

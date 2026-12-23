@@ -194,7 +194,8 @@ func (s *ShardLog) Run(ctx context.Context, sm journal.StateMachine) error {
 // It triggers segment rotation when needed so the new checkpoint floor is
 // persisted in a segment header, and unlinks any older segment once every
 // shard with entries in that segment has checkpointed past its highest LSN in
-// that segment.
+// that segment, satisfies RetainUntilShipped when enabled, and holds no LSN
+// at or after an active clone floor.
 func (s *ShardLog) Checkpointed(lsn logentry.LSN) error {
 	return s.log.cp.checkpoint(s.shard, s.isClosed, lsn)
 }

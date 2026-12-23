@@ -26,7 +26,8 @@ import (
 // So a file of the Hold is not removed: its segment retires, and its stream
 // drops, only at a later LSN, and its segment does not compact.
 type Hold struct {
-	s *Store
+	s     *Store
+	files []*segFile
 }
 
 // HeldFile is a segment file of a Hold.
@@ -43,16 +44,72 @@ type HeldFile struct {
 	file *segFile
 }
 
+// holdTable tracks active Holds and per-file pin counts under Store.mu.
+type holdTable struct {
+	byHold map[*Hold]logentry.LSN
+	pinned map[*segFile]int
+}
+
+func (t *holdTable) add(h *Hold, keep logentry.LSN, files []*segFile) {
+	if t.byHold == nil {
+		t.byHold = map[*Hold]logentry.LSN{}
+	}
+	if t.pinned == nil {
+		t.pinned = map[*segFile]int{}
+	}
+	t.byHold[h] = keep
+	for _, f := range files {
+		t.pinned[f]++
+	}
+}
+
+func (t *holdTable) release(h *Hold) {
+	if _, ok := t.byHold[h]; !ok {
+		return
+	}
+	delete(t.byHold, h)
+	for _, f := range h.files {
+		if t.pinned[f] <= 1 {
+			delete(t.pinned, f)
+		} else {
+			t.pinned[f]--
+		}
+	}
+	h.files = nil
+}
+
+func (t *holdTable) minLSN() logentry.LSN {
+	if len(t.byHold) == 0 {
+		return noReclaim
+	}
+	return slices.Sorted(maps.Values(t.byHold))[0]
+}
+
+func (t *holdTable) hasFile(f *segFile) bool {
+	return f != nil && t.pinned[f] > 0
+}
+
+func (t *holdTable) hasSeg(seg *segment) bool {
+	return t.hasFile(seg.file) || t.hasFile(seg.prev)
+}
+
+func (t *holdTable) hasStream(st *stream) bool {
+	for _, seg := range st.segments {
+		if t.hasSeg(seg) {
+			return true
+		}
+	}
+	return false
+}
+
 // Hold returns a hold of the files that hold the events of the Store that
 // are not deleted now, and those files, in the order of their paths. lsn is
 // the LSN of the owner now. The caller releases the hold.
 func (s *Store) Hold(lsn logentry.LSN) (_ *Hold, _ []HeldFile, err error) {
 	defer func() { s.reportIfBroken(err) }()
-	// The lock of the reclaims makes the Hold wait for a compaction that
-	// runs, so that a file of the Hold is not one that the compaction
-	// replaces.
-	s.reclaiming.Lock()
-	defer s.reclaiming.Unlock()
+	// Hold takes only s.mu so it never blocks on compaction I/O or fsync.
+	// Each held *segFile is pinned in s.holds, so a concurrent compaction
+	// that finishes keeps the previous file in seg.prev until Release.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.check(); err != nil {
@@ -60,6 +117,7 @@ func (s *Store) Hold(lsn logentry.LSN) (_ *Hold, _ []HeldFile, err error) {
 	}
 	keep := lsn
 	var files []HeldFile
+	var pinned []*segFile
 	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
 		for _, seg := range s.streams[id].segments {
 			if seg.compactable() {
@@ -73,13 +131,11 @@ func (s *Store) Hold(lsn logentry.LSN) (_ *Hold, _ []HeldFile, err error) {
 				return nil, nil, fmt.Errorf("hold the files of the stream store in %s: %w", s.dir, err)
 			}
 			files = append(files, HeldFile{Path: filepath.ToSlash(rel), Size: seg.file.size, file: seg.file})
+			pinned = append(pinned, seg.file)
 		}
 	}
-	h := &Hold{s: s}
-	if s.holds == nil {
-		s.holds = map[*Hold]logentry.LSN{}
-	}
-	s.holds[h] = keep
+	h := &Hold{s: s, files: pinned}
+	s.holds.add(h, keep, pinned)
 	return h, files, nil
 }
 
@@ -89,7 +145,7 @@ func (s *Store) Hold(lsn logentry.LSN) (_ *Hold, _ []HeldFile, err error) {
 func (h *Hold) Release() {
 	h.s.mu.Lock()
 	defer h.s.mu.Unlock()
-	delete(h.s.holds, h)
+	h.s.holds.release(h)
 }
 
 // ReadAt reads the bytes of the held file f at off, as io.ReaderAt does. It
@@ -129,13 +185,4 @@ func (h *Hold) open(f HeldFile) (filepool.Handle[vfs.File], error) {
 		return filepool.Handle[vfs.File]{}, s.failLocked(fmt.Errorf("open the held segment file %s: %w", f.file.path, diskerr.Corrupted(err)))
 	}
 	return file, nil
-}
-
-// minHold returns the lowest LSN of the holds, or noReclaim when there is
-// none. The caller holds mu.
-func (s *Store) minHold() logentry.LSN {
-	if len(s.holds) == 0 {
-		return noReclaim
-	}
-	return slices.Sorted(maps.Values(s.holds))[0]
 }

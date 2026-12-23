@@ -299,8 +299,8 @@ func TestClusterScanShardRangeAndCloneFloor(t *testing.T) {
 	} else if gap, ok := errors.AsType[*journal.ErrRangeReclaimed](err); !ok || gap.Requested != 1 || gap.Available != 4 {
 		t.Fatalf("ScanShardRange(s1, 0, 3) err = %v, want ErrRangeReclaimed{Requested:1 Available:4}", err)
 	}
-	if c.PendingBytes() != 6 {
-		t.Fatalf("PendingBytes while s0 retains [3..5] = %d, want 6", c.PendingBytes())
+	if c.PendingBytes() != 0 {
+		t.Fatalf("PendingBytes while s0 retains [3..5] = %d, want 0", c.PendingBytes())
 	}
 
 	// Roll clone floor forward to 5: LSNs 3..4 drop immediately.
@@ -339,5 +339,41 @@ func TestClusterScanShardRangeAndCloneFloor(t *testing.T) {
 	}
 	if c.PendingBytes() != 0 {
 		t.Fatalf("PendingBytes after releasing clone floor = %d, want 0", c.PendingBytes())
+	}
+}
+
+func TestPendingBytesExcludesCloneRetainedEntries(t *testing.T) {
+	c := mem.NewCluster()
+	defer closeCluster(t, c)
+	if err := c.SetCloneFloor("s0", opt.Some(logentry.LSN(1))); err != nil {
+		t.Fatalf("SetCloneFloor: %v", err)
+	}
+	s0 := shard(t, c, "s0")
+	for _, d := range []string{"e1", "e2", "e3", "e4", "e5"} {
+		appendData(t, s0, d)
+	}
+	if got := c.PendingBytes(); got != 10 {
+		t.Fatalf("PendingBytes before checkpoint = %d, want 10", got)
+	}
+	checkpoint(t, s0, 5)
+	if got := c.PendingBytes(); got != 0 {
+		t.Fatalf("PendingBytes after checkpoint with cloneFloor=1 = %d, want 0", got)
+	}
+	want := []scanned{{"s0", 1, "e1"}, {"s0", 2, "e2"}, {"s0", 3, "e3"}, {"s0", 4, "e4"}, {"s0", 5, "e5"}}
+	if got, err := scanShardRange(t, c, "s0", 0, 5); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("ScanShardRange(s0, 0, 5) = (%v, %v), want %v", got, err, want)
+	}
+	appendData(t, s0, "new")
+	if got := c.PendingBytes(); got != 3 {
+		t.Fatalf("PendingBytes after appending 3-byte entry = %d, want 3", got)
+	}
+	if err := c.SetCloneFloor("s0", opt.None[logentry.LSN]()); err != nil {
+		t.Fatalf("SetCloneFloor(None): %v", err)
+	}
+	if got := c.PendingBytes(); got != 3 {
+		t.Fatalf("PendingBytes after releasing clone floor = %d, want 3", got)
+	}
+	if _, err := scanShardRange(t, c, "s0", 0, 5); err == nil {
+		t.Fatal("ScanShardRange(s0, 0, 5) succeeded after releasing clone floor")
 	}
 }

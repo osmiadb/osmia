@@ -60,7 +60,7 @@ func (c *CommitLog) ScanShardRange(ctx context.Context, shardID ids.ShardID, aft
 }
 
 func (c *CommitLog) readShardRange(sh *logstate.Shard, cur *cursor, next logentry.LSN) ([]readEntry, error) {
-	segOpt, firstAvail, _, err := c.index.FindShardRangeSegment(sh, next)
+	segOpt, firstAvail, err := c.index.FindShardRangeSegment(sh, next)
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +77,7 @@ func (c *CommitLog) readShardRange(sh *logstate.Shard, cur *cursor, next logentr
 			return nil, err
 		}
 		if errors.Is(err, fs.ErrNotExist) {
-			segOpt2, firstAvail2, _, err2 := c.index.FindShardRangeSegment(sh, next)
+			segOpt2, firstAvail2, err2 := c.index.FindShardRangeSegment(sh, next)
 			if errors.Is(err2, journal.ErrClosed) {
 				return nil, err2
 			}

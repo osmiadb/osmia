@@ -267,6 +267,11 @@ func TestRunFaultsReportsASettlementAfterItsAckWait(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		// Close the Consume stream before expiring got[1] so no spare credit
+		// can redeliver it after it moves to retry waiting.
+		if err := d.cw.closeConn(); err != nil {
+			return err
+		}
 		if err := d.advance(consumerJump); err != nil {
 			return err
 		}
@@ -277,7 +282,9 @@ func TestRunFaultsReportsASettlementAfterItsAckWait(t *testing.T) {
 		if err := d.holdExpiry(false); err != nil {
 			return err
 		}
-		if err := d.advance(time.Millisecond); err != nil {
+		// Advance past the stream upkeep sweep interval so a pass that already
+		// ran while delivery_expiry_hold was enabled wakes and expires got[1].
+		if err := d.advance(time.Minute); err != nil {
 			return err
 		}
 		if err := d.expired(ctx); err != nil {

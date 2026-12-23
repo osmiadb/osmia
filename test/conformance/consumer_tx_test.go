@@ -410,10 +410,13 @@ func TestTheCommitChecksTheReceiptsOfItsSettlements(t *testing.T) {
 		cs.credit(t, 1)
 		first := cs.next(t)
 		adv(10 * time.Second)
-		procrunner.Until(consumePatience, func() bool {
-			rows := cl.queryNotRecorded(t, "", "SELECT delivering_count FROM system.consumer_stats WHERE consumer_name = 'w'")
-			return len(rows) == 1 && rows[0].GetValues()[0].GetUint64Value() == 0
-		})
+		var lastDelivering []*osmiav1.Row
+		if !procrunner.Until(consumePatience, func() bool {
+			lastDelivering = cl.queryNotRecorded(t, "", "SELECT delivering_count FROM system.consumer_stats WHERE consumer_name = 'w'")
+			return len(lastDelivering) == 1 && lastDelivering[0].GetValues()[0].GetUint64Value() == 0
+		}) {
+			t.Fatalf("delivering_count did not reach 0 after ack_wait: last rows=%v", lastDelivering)
+		}
 		stale := failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{}}
 		got := cl.executeTx(t, inTenant("", sqlStep("INSERT INTO done (id) VALUES (1)"), sqlStep("ACK ON w $p1", stringValue(first.GetReceipt()))))
 		checkFailure(t, "a transaction that acks a delivery after expiry committed", got, stale)

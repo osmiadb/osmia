@@ -1604,7 +1604,7 @@ func (cc *Checker) consumerMove(env Env, lsn logentry.LSN, i int, shard ids.Shar
 			action, fromSettle, settled = cc.takeAct(acts, ev, f.Token, !expiry, wanted...)
 		}
 		if settled {
-			cc.checkSettleValid(env, lsn, i, g, ev, f, b.val.band, now, fromSettle)
+			cc.checkSettleValid(env, lsn, i, g, ev, f, b.val.band, fromSettle)
 			if ref := checkcore.GroupRef(env.History.TenantLayout, g.tenant); fromSettle && ref != "" {
 				if _, fenced := env.Fences.CurrentFence(ref); fenced {
 					env.Findings.AddViolation("TN-4", "the committed entry at LSN %d settles the delivery of the event %s of the Consumer %s %s with a lone %s, which has no fence_token, and the tenant has a fence", lsn, tag, name, describeGroupTenant(g), action)
@@ -1760,7 +1760,7 @@ func (cc *Checker) checkDLQInsert(env Env, lsn logentry.LSN, i int, ev cevent, a
 // retry_delay_max of its Consumer.
 func (cc *Checker) checkBackoff(env Env, lsn logentry.LSN, ev cevent, f consumerkey.ConsumerInflight, now ids.EpochMicros) {
 	d := cc.def(ev.consumer)
-	if d == nil || f.State != consumerkey.StateRetryWaiting {
+	if d == nil || f.State != consumerkey.StateRetryWaiting || hasUnknownSettle(cc.settles, ev, f.Token, history.SettleNak) {
 		return
 	}
 	if wait := f.DueAt - now; wait < ids.EpochMicros(d.RetryDelayMin) || wait > ids.EpochMicros(d.RetryDelayMax) {
@@ -2276,7 +2276,7 @@ func describeCState(st cstate) string {
 // the tenant g, that the entry at lsn of operation i committed: the committed
 // record is INFLIGHT, and no SEEK of the tenant committed after the delivery
 // started, unless the event is in the band out of the Stream.
-func (cc *Checker) checkSettleValid(env Env, lsn logentry.LSN, i int, g cgroup, ev cevent, f consumerkey.ConsumerInflight, band consumerkey.ConsumerBand, _ ids.EpochMicros, fromSettle bool) {
+func (cc *Checker) checkSettleValid(env Env, lsn logentry.LSN, i int, g cgroup, ev cevent, f consumerkey.ConsumerInflight, band consumerkey.ConsumerBand, fromSettle bool) {
 	by := "a lone settlement"
 	if !fromSettle && i >= 0 {
 		by = fmt.Sprintf("the transaction of operation %d", env.History.Ops[i].ID)

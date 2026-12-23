@@ -179,7 +179,7 @@ func buildConsumerSet(v *statemachine.View, global bool) (*ConsumerSet, error) {
 	}
 	for _, d := range schedules {
 		id := d.Def.ID
-		c, err := adjudicatorSchedule(d.Def, d.NameIdent, control.ScheduleResumeMicros)
+		c, err := adjudicatorSchedule(d.Def, d.NameIdent)
 		if err != nil {
 			return nil, err
 		}
@@ -203,7 +203,7 @@ func AdjudicatorLimits(l catalog.Limits) commitrequest.StreamLimits {
 	}
 }
 
-func adjudicatorSchedule(d *catalog.Schedule, name dberr.Ident, resume opt.Val[ids.EpochMicros]) (adjudicator.Consumer, error) {
+func adjudicatorSchedule(d *catalog.Schedule, name dberr.Ident) (adjudicator.Consumer, error) {
 	rule, err := cron.Parse(d.Cron, d.TimeZone)
 	if err != nil {
 		return adjudicator.Consumer{}, fmt.Errorf("the schedule %d has the cron expression %q in the time zone %q: %w", d.ID, d.Cron, d.TimeZone, err)
@@ -219,7 +219,7 @@ func adjudicatorSchedule(d *catalog.Schedule, name dberr.Ident, resume opt.Val[i
 		IsQueue: true,
 		Name:    name,
 		Limits:  AdjudicatorLimits(d.Limits()),
-		Firing:  adjudicator.ScheduleFiring{Cron: rule, Paused: d.PausedAt.IsSome(), AnchorMicros: anchor, ResumeMicros: resume},
+		Firing:  adjudicator.ScheduleFiring{Cron: rule, Paused: d.PausedAt.IsSome(), AnchorMicros: anchor},
 	}, d.DeliveryPolicy, catalog.TenantDeliveryLimits{}), nil
 }
 
@@ -579,7 +579,7 @@ func (r *Runner) RunSchedules(ctx context.Context, sh streamupkeep.Shard, v *sta
 		if err != nil {
 			return false, err
 		}
-		next, ok := c.Firing.Next(st)
+		next, ok := c.Firing.Next(st, set.ScheduleResumeMicros())
 		switch {
 		case !ok:
 		case next > now && !defectOn(defectScheduleFiresBeforeScheduledAt):
@@ -689,7 +689,7 @@ func ScheduleOverdue(d *catalog.Schedule, name dberr.Ident, v *statemachine.View
 	if control.BackgroundPaused {
 		return 0, nil
 	}
-	c, err := adjudicatorSchedule(d, name, control.ScheduleResumeMicros)
+	c, err := adjudicatorSchedule(d, name)
 	if err != nil {
 		return 0, err
 	}
@@ -700,7 +700,7 @@ func ScheduleOverdue(d *catalog.Schedule, name dberr.Ident, v *statemachine.View
 	if c.Firing.Paused {
 		return 0, nil
 	}
-	next, ok := c.Firing.Next(st)
+	next, ok := c.Firing.Next(st, control.ScheduleResumeMicros)
 	if !ok {
 		return 0, nil
 	}

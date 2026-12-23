@@ -33,7 +33,28 @@ func (cw *consumerWorker) settleDue(ctx context.Context) error {
 			continue
 		}
 		expired, err := cw.deliveryExpired(ctx, kd.msg)
-		if err != nil || !expired {
+		if err != nil {
+			if ce, ok := errors.AsType[*connect.Error](err); ok && ce.IsRemote() {
+				reason, rerr := reasonOf(ce)
+				if rerr != nil {
+					return fmt.Errorf("worker %d: check delivery expiry: %w", cw.w, rerr)
+				}
+				if reason == reasons.LeaderUnavailable.Reason() || reason == reasons.ServerBusy.Reason() {
+					i++
+					continue
+				}
+				return fmt.Errorf("worker %d: check delivery expiry: %w", cw.w, err)
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			i++
+			continue
+		}
+		if !expired {
 			i++
 			continue
 		}

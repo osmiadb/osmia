@@ -143,12 +143,24 @@ func TestQuiesceCheckAllowsValidSettlementsExtendAndNonAutonomousWork(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	consumes := []history.ConsumeRecord{{
-		Kind: history.ConsumeSettle,
-		Settle: &history.SettleRecord{
-			Actions: []history.Settlement{{Receipt: rcpt, Action: history.SettleNak}},
+	consumes := []history.ConsumeRecord{
+		{
+			Kind: history.ConsumeSettle,
+			Settle: &history.SettleRecord{
+				Actions: []history.Settlement{{Receipt: rcpt, Action: history.SettleExtend}},
+				Outcome: history.OK,
+				Reasons: []string{""},
+			},
 		},
-	}}
+		{
+			Kind: history.ConsumeSettle,
+			Settle: &history.SettleRecord{
+				Actions: []history.Settlement{{Receipt: rcpt, Action: history.SettleNak}},
+				Outcome: history.OK,
+				Reasons: []string{""},
+			},
+		},
+	}
 	c := NewChecker(consumes)
 	var findings checkcore.Findings
 	// Deliver before pause.
@@ -159,7 +171,7 @@ func TestQuiesceCheckAllowsValidSettlementsExtendAndNonAutonomousWork(t *testing
 	if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), false); err != nil {
 		t.Fatal(err)
 	}
-	// Extend keeps the same (evID, token).
+	// Recorded Extend keeps the same (evID, token).
 	if err := c.Apply(&findings, shardmap.GlobalID, 3, deliver, false); err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +185,7 @@ func TestQuiesceCheckAllowsValidSettlementsExtendAndNonAutonomousWork(t *testing
 	if err := c.Apply(&findings, shardmap.GlobalID, 5, retire, false); err != nil {
 		t.Fatal(err)
 	}
-	liq := logentry.Entry{CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: streamkey.ScheduleStateKey(5), Value: []byte{}}}}
+	liq := logentry.Entry{CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: streamkey.ScheduleStateKey(5), Value: streamkey.EncodeScheduleState(streamkey.ScheduleState{})}}}
 	if err := c.Apply(&findings, shardmap.GlobalID, 6, liq, false); err != nil {
 		t.Fatal(err)
 	}
@@ -215,5 +227,393 @@ func TestQuiesceCheckAllowsValidSettlementsExtendAndNonAutonomousWork(t *testing
 	s := findings.Scenes()
 	if s[SceneBackgroundPaused] != 1 || s[SceneBackgroundResumed] != 1 {
 		t.Fatalf("scenes = %+v, want paused=1 resumed=1", s)
+	}
+}
+
+func mustReceipt(t *testing.T, cid ids.ObjectID, evID [16]byte, tok uint64) string {
+	t.Helper()
+	rcpt, err := streamkey.EncodeReceipt(streamkey.Receipt{
+		Kind:     streamkey.ReceiptDelivery,
+		ObjectID: cid,
+		EventID:  evID,
+		Token:    streamkey.NewReceiptToken(tok),
+		Tenant:   keyspace.NoTenant(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rcpt
+}
+
+func inflightDel(t *testing.T, cid ids.ObjectID, evID [16]byte) logentry.TableDelete {
+	t.Helper()
+	k, err := consumerkey.ConsumerActiveKey(cid, keyspace.NoTenant(), consumerkey.BandInStream, evID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return logentry.TableDelete{Key: k}
+}
+
+func TestQuiesceCheckAllowsValidAckTickLeftAndTermIntoFullDLQ(t *testing.T) {
+	t.Run("ack of last auto tick updating schedule state", func(t *testing.T) {
+		sid := ids.ObjectID(5)
+		evID := [16]byte{3, 1}
+		tok := uint64(51)
+		rcpt := mustReceipt(t, sid, evID, tok)
+		c := NewChecker([]history.ConsumeRecord{{
+			Kind: history.ConsumeSettle,
+			Settle: &history.SettleRecord{
+				Actions: []history.Settlement{{Receipt: rcpt, Action: history.SettleAck}},
+				Outcome: history.OK,
+				Reasons: []string{""},
+			},
+		}})
+		var findings checkcore.Findings
+		prior := streamkey.ScheduleState{
+			HasLastScheduled:    true,
+			LastScheduledMicros: 50,
+			HasLastAutoTick:     true,
+			LastAutoTickID:      evID,
+			LastAutoTickSeq:     1,
+		}
+		cleared := streamkey.ScheduleState{
+			HasLastScheduled:    true,
+			LastScheduledMicros: 50,
+		}
+		if err := c.Apply(&findings, shardmap.GlobalID, 1, logentry.Entry{Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: streamkey.ScheduleStateKey(sid), Value: streamkey.EncodeScheduleState(prior)},
+			inflightPut(t, sid, evID, tok, consumerkey.StateDelivering),
+		}}, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), false); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Apply(&findings, shardmap.GlobalID, 3, logentry.Entry{Mutations: []logentry.Mutation{
+			inflightDel(t, sid, evID),
+			logentry.TablePut{Key: streamkey.ScheduleStateKey(sid), Value: streamkey.EncodeScheduleState(cleared)},
+		}}, false); err != nil {
+			t.Fatal(err)
+		}
+		if vs := findings.Violations(); len(vs) > 0 {
+			t.Fatalf("valid ACK clearing last auto tick reported %+v, want none", vs)
+		}
+		// A ScheduleState advance with no settlement must still report OP-4.
+		advanced := cleared
+		advanced.LastScheduledMicros = 110
+		if err := c.Apply(&findings, shardmap.GlobalID, 4, logentry.Entry{Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: streamkey.ScheduleStateKey(sid), Value: streamkey.EncodeScheduleState(advanced)},
+		}}, false); err != nil {
+			t.Fatal(err)
+		}
+		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
+			t.Fatalf("autonomous ScheduleState advance violations = %+v, want 1 OP-4", vs)
+		}
+	})
+
+	t.Run("term into full dlq evicting oldest dlq key", func(t *testing.T) {
+		cid := ids.ObjectID(10)
+		evID := [16]byte{4, 1}
+		evOld := [16]byte{4, 0}
+		tok := uint64(61)
+		rcpt := mustReceipt(t, cid, evID, tok)
+		dlqNew, err := consumerkey.ConsumerDLQKey(cid, keyspace.NoTenant(), 200, evID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dlqOld, err := consumerkey.ConsumerDLQKey(cid, keyspace.NoTenant(), 100, evOld)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := NewChecker([]history.ConsumeRecord{{
+			Kind: history.ConsumeSettle,
+			Settle: &history.SettleRecord{
+				Actions: []history.Settlement{{Receipt: rcpt, Action: history.SettleTerm}},
+				Outcome: history.OK,
+				Reasons: []string{""},
+			},
+		}})
+		var findings checkcore.Findings
+		if err := c.Apply(&findings, shardmap.GlobalID, 1, logentry.Entry{Mutations: []logentry.Mutation{
+			inflightPut(t, cid, evID, tok, consumerkey.StateDelivering),
+		}}, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), false); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Apply(&findings, shardmap.GlobalID, 3, logentry.Entry{Mutations: []logentry.Mutation{
+			inflightDel(t, cid, evID),
+			logentry.TablePut{Key: dlqNew, Value: []byte{}},
+			logentry.TableDelete{Key: dlqOld},
+		}}, false); err != nil {
+			t.Fatal(err)
+		}
+		if vs := findings.Violations(); len(vs) > 0 {
+			t.Fatalf("valid TERM evicting oldest DLQ key reported %+v, want none", vs)
+		}
+		// Unrelated DLQ eviction with no settlement must still report OP-4.
+		if err := c.Apply(&findings, shardmap.GlobalID, 4, logentry.Entry{Mutations: []logentry.Mutation{
+			logentry.TableDelete{Key: dlqNew},
+		}}, false); err != nil {
+			t.Fatal(err)
+		}
+		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
+			t.Fatalf("autonomous DLQ delete violations = %+v, want 1 OP-4", vs)
+		}
+	})
+
+	t.Run("term self-evicting from full dlq", func(t *testing.T) {
+		cid := ids.ObjectID(10)
+		evID := [16]byte{4, 2}
+		tok := uint64(62)
+		dlqKey, err := consumerkey.ConsumerDLQKey(cid, keyspace.NoTenant(), 200, evID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := NewChecker([]history.ConsumeRecord{{
+			Kind: history.ConsumeSettle,
+			Settle: &history.SettleRecord{
+				Actions: []history.Settlement{{Receipt: mustReceipt(t, cid, evID, tok), Action: history.SettleTerm}},
+				Outcome: history.OK,
+				Reasons: []string{""},
+			},
+		}})
+		var findings checkcore.Findings
+		if err := c.Apply(&findings, shardmap.GlobalID, 1, logentry.Entry{Mutations: []logentry.Mutation{
+			inflightPut(t, cid, evID, tok, consumerkey.StateDelivering),
+		}}, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), false); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Apply(&findings, shardmap.GlobalID, 3, logentry.Entry{Mutations: []logentry.Mutation{
+			inflightDel(t, cid, evID),
+			logentry.TableDelete{Key: dlqKey},
+		}}, false); err != nil {
+			t.Fatal(err)
+		}
+		if vs := findings.Violations(); len(vs) > 0 {
+			t.Fatalf("self-evicting TERM reported %+v, want none", vs)
+		}
+	})
+}
+
+func TestQuiesceCheckFiltersFailedSettlementsMatchesActionAndConsumesOnce(t *testing.T) {
+	cid := ids.ObjectID(10)
+	evID := [16]byte{7, 1}
+	tok := uint64(81)
+	rcpt := mustReceipt(t, cid, evID, tok)
+
+	t.Run("refused NAK does not mask autonomous ConsumerExpire", func(t *testing.T) {
+		c := NewChecker([]history.ConsumeRecord{{
+			Kind: history.ConsumeSettle,
+			Settle: &history.SettleRecord{
+				Actions: []history.Settlement{{Receipt: rcpt, Action: history.SettleNak}},
+				Outcome: history.OK,
+				Reasons: []string{"RECEIPT_INVALID"},
+			},
+		}})
+		var findings checkcore.Findings
+		if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), false); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, logentry.Entry{Mutations: []logentry.Mutation{
+			inflightPut(t, cid, evID, tok, consumerkey.StateRetryWaiting),
+		}}, false); err != nil {
+			t.Fatal(err)
+		}
+		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
+			t.Fatalf("violations = %+v, want 1 OP-4 violation", vs)
+		}
+	})
+
+	t.Run("refused ACK does not mask autonomous ConsumerExpire", func(t *testing.T) {
+		c := NewChecker([]history.ConsumeRecord{{
+			Kind: history.ConsumeSettle,
+			Settle: &history.SettleRecord{
+				Actions: []history.Settlement{{Receipt: rcpt, Action: history.SettleAck}},
+				Outcome: history.OK,
+				Reasons: []string{"RECEIPT_INVALID"},
+			},
+		}})
+		var findings checkcore.Findings
+		if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), false); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, logentry.Entry{Mutations: []logentry.Mutation{
+			inflightPut(t, cid, evID, tok, consumerkey.StateRetryWaiting),
+		}}, false); err != nil {
+			t.Fatal(err)
+		}
+		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
+			t.Fatalf("violations = %+v, want 1 OP-4 violation", vs)
+		}
+	})
+
+	t.Run("valid ACK does not mask retry waiting transition", func(t *testing.T) {
+		c := NewChecker([]history.ConsumeRecord{{
+			Kind: history.ConsumeSettle,
+			Settle: &history.SettleRecord{
+				Actions: []history.Settlement{{Receipt: rcpt, Action: history.SettleAck}},
+				Outcome: history.OK,
+				Reasons: []string{""},
+			},
+		}})
+		var findings checkcore.Findings
+		if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), false); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, logentry.Entry{Mutations: []logentry.Mutation{
+			inflightPut(t, cid, evID, tok, consumerkey.StateRetryWaiting),
+		}}, false); err != nil {
+			t.Fatal(err)
+		}
+		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
+			t.Fatalf("violations = %+v, want 1 OP-4 violation", vs)
+		}
+	})
+
+	t.Run("single valid NAK cannot excuse two transitions", func(t *testing.T) {
+		c := NewChecker([]history.ConsumeRecord{{
+			Kind: history.ConsumeSettle,
+			Settle: &history.SettleRecord{
+				Actions: []history.Settlement{{Receipt: rcpt, Action: history.SettleNak}},
+				Outcome: history.OK,
+				Reasons: []string{""},
+			},
+		}})
+		var findings checkcore.Findings
+		if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), false); err != nil {
+			t.Fatal(err)
+		}
+		entry := logentry.Entry{Mutations: []logentry.Mutation{inflightPut(t, cid, evID, tok, consumerkey.StateRetryWaiting)}}
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, entry, false); err != nil {
+			t.Fatal(err)
+		}
+		if vs := findings.Violations(); len(vs) != 0 {
+			t.Fatalf("first matching NAK violations = %+v, want none", vs)
+		}
+		if err := c.Apply(&findings, shardmap.GlobalID, 3, entry, false); err != nil {
+			t.Fatal(err)
+		}
+		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
+			t.Fatalf("second transition violations = %+v, want 1 OP-4 violation", vs)
+		}
+	})
+
+	t.Run("unknown-outcome NAK excuses only one transition", func(t *testing.T) {
+		c := NewChecker([]history.ConsumeRecord{{
+			Kind: history.ConsumeSettle,
+			Settle: &history.SettleRecord{
+				Actions: []history.Settlement{{Receipt: rcpt, Action: history.SettleNak}},
+				Outcome: history.Unknown,
+			},
+		}})
+		var findings checkcore.Findings
+		if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), false); err != nil {
+			t.Fatal(err)
+		}
+		entry := logentry.Entry{Mutations: []logentry.Mutation{inflightPut(t, cid, evID, tok, consumerkey.StateRetryWaiting)}}
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, entry, false); err != nil {
+			t.Fatal(err)
+		}
+		if vs := findings.Violations(); len(vs) != 0 {
+			t.Fatalf("unknown NAK first transition violations = %+v, want none", vs)
+		}
+		if err := c.Apply(&findings, shardmap.GlobalID, 3, entry, false); err != nil {
+			t.Fatal(err)
+		}
+		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
+			t.Fatalf("unknown NAK second transition violations = %+v, want 1 OP-4 violation", vs)
+		}
+	})
+
+	t.Run("unrecorded same-token delivering put reports ConsumerDeliver", func(t *testing.T) {
+		c := NewChecker(nil)
+		var findings checkcore.Findings
+		deliver := logentry.Entry{Mutations: []logentry.Mutation{inflightPut(t, cid, evID, tok, consumerkey.StateDelivering)}}
+		if err := c.Apply(&findings, shardmap.GlobalID, 1, deliver, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), false); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Apply(&findings, shardmap.GlobalID, 3, deliver, false); err != nil {
+			t.Fatal(err)
+		}
+		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
+			t.Fatalf("unrecorded extend violations = %+v, want 1 OP-4 violation", vs)
+		}
+	})
+}
+
+func TestQuiesceCheckRecordsEveryScene(t *testing.T) {
+	seen := map[string]bool{}
+
+	// Boot --quiesce persistence (no matching client PAUSE BACKGROUND RPC)
+	// records background_paused and background_quiesce_flag; resuming records
+	// background_resumed.
+	var quiesceFindings checkcore.Findings
+	cCLI := NewChecker([]history.ConsumeRecord{{
+		Kind: history.ConsumeControl,
+		Control: &history.ControlRecord{
+			Action:  "PAUSE",
+			Kind:    "BACKGROUND",
+			Outcome: history.Fail,
+		},
+	}})
+	if err := cCLI.Apply(&quiesceFindings, shardmap.MetaID, 1, pauseEntry(t, true), false); err != nil {
+		t.Fatal(err)
+	}
+	s := quiesceFindings.Scenes()
+	if s[SceneBackgroundPaused] != 1 || s[SceneBackgroundQuiesceCLI] != 1 || s[SceneBackgroundResumed] != 0 {
+		t.Fatalf("boot quiesce scenes = %+v, want paused=1 quiesce_flag=1 resumed=0", s)
+	}
+	seen[SceneBackgroundPaused] = true
+	seen[SceneBackgroundQuiesceCLI] = true
+
+	if err := cCLI.Apply(&quiesceFindings, shardmap.MetaID, 2, pauseEntry(t, false), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := quiesceFindings.Scenes()[SceneBackgroundResumed]; got != 1 {
+		t.Fatalf("after resume, %s = %d, want 1", SceneBackgroundResumed, got)
+	}
+	seen[SceneBackgroundResumed] = true
+
+	// Client PAUSE BACKGROUND RPC records background_paused but NOT
+	// background_quiesce_flag.
+	var rpcFindings checkcore.Findings
+	cRPC := NewChecker([]history.ConsumeRecord{{
+		Kind: history.ConsumeControl,
+		Control: &history.ControlRecord{
+			Action:  "PAUSE",
+			Kind:    "BACKGROUND",
+			Outcome: history.OK,
+		},
+	}})
+	if err := cRPC.Apply(&rpcFindings, shardmap.MetaID, 1, pauseEntry(t, true), false); err != nil {
+		t.Fatal(err)
+	}
+	sRPC := rpcFindings.Scenes()
+	if sRPC[SceneBackgroundPaused] != 1 || sRPC[SceneBackgroundQuiesceCLI] != 0 || sRPC[SceneBackgroundResumed] != 0 {
+		t.Fatalf("client RPC pause scenes = %+v, want paused=1 quiesce_flag=0 resumed=0", sRPC)
+	}
+
+	// Absent pause records no scenes.
+	var emptyFindings checkcore.Findings
+	cNone := NewChecker(nil)
+	if err := cNone.Apply(&emptyFindings, shardmap.MetaID, 1, pauseEntry(t, false), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := emptyFindings.Scenes(); len(got) != 0 {
+		t.Fatalf("unpaused scenes = %+v, want empty", got)
+	}
+
+	for _, name := range SceneNames {
+		if !seen[name] {
+			t.Errorf("SceneNames entry %q was not exercised", name)
+		}
 	}
 }

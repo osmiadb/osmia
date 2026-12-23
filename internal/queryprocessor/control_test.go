@@ -1,6 +1,7 @@
 package queryprocessor
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -535,5 +536,67 @@ func TestPauseBackgroundPreservesControlsStampsCommitTimesAndWaitsForShards(t *t
 	run("RESUME OUTBOX", true, false, false)
 	if st := metaControlState(t, e); st.BackgroundPaused || st.ScheduleResumeMicros != resumeAt || st.OutboxPaused {
 		t.Fatalf("RESUME OUTBOX clobbered ScheduleResumeMicros: %+v", st)
+	}
+}
+
+func TestResumeBackgroundCatchesUpPauseVersionBeforeCommit(t *testing.T) {
+	e := newMultiEnv(t)
+	every := append([]ids.ShardID{shardmap.GlobalID}, shardmap.DefaultDataShardIDs()...)
+	control(t, e.query, "PAUSE BACKGROUND")
+	pauseVer, err := e.router.MetaCatalogVersion(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pausedAt := metaControlState(t, e).BackgroundPausedAtMicros
+
+	// Cancel catch-up during RESUME BACKGROUND: Meta must stay paused with
+	// BackgroundPausedAtMicros intact, and retrying after recovery succeeds.
+	e.router.catchUpCalls = nil
+	e.router.onCatchUp = func(_ context.Context) error {
+		if st := metaControlState(t, e); !st.BackgroundPaused || st.BackgroundPausedAtMicros != pausedAt {
+			t.Errorf("state changed before pre-resume catch-up finished: %+v", st)
+		}
+		return errors.New("catch-up canceled")
+	}
+	if _, err := e.query.Control(t.Context(), "RESUME BACKGROUND", nil, internalcap.MintLoopbackControl()); err == nil {
+		t.Fatal("RESUME BACKGROUND succeeded despite failed pre-resume catch-up")
+	}
+	if st := metaControlState(t, e); !st.BackgroundPaused || st.BackgroundPausedAtMicros != pausedAt {
+		t.Fatalf("failed pre-resume catch-up mutated Meta state: %+v", st)
+	}
+
+	// Verify the pre-resume catch-up targeted pauseVer before resume commits,
+	// and the post-resume catch-up targeted the higher resume version.
+	e.router.catchUpCalls = nil
+	var observedDuringCatchUp []bool
+	e.router.onCatchUp = func(_ context.Context) error {
+		observedDuringCatchUp = append(observedDuringCatchUp, metaControlState(t, e).BackgroundPaused)
+		return nil
+	}
+	res := control(t, e.query, "RESUME BACKGROUND")
+	e.router.onCatchUp = nil
+	if res != (ControlResult{Changed: true}) {
+		t.Fatalf("RESUME BACKGROUND retry = %+v, want Changed=true", res)
+	}
+	resumeVer, err := e.router.MetaCatalogVersion(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumeVer <= pauseVer {
+		t.Fatalf("resumeVer=%d <= pauseVer=%d", resumeVer, pauseVer)
+	}
+	calls := e.router.catchUpCalls
+	if len(calls) < 2 {
+		t.Fatalf("catchUpCalls = %+v, want pre-resume and post-resume calls", calls)
+	}
+	pre, post := calls[len(calls)-2], calls[len(calls)-1]
+	if pre.minVersion != pauseVer || !slices.Equal(pre.shardIDs, every) {
+		t.Fatalf("pre-resume catch-up = %+v, want pauseVer=%d on %v", pre, pauseVer, every)
+	}
+	if post.minVersion != resumeVer || !slices.Equal(post.shardIDs, every) {
+		t.Fatalf("post-resume catch-up = %+v, want resumeVer=%d on %v", post, resumeVer, every)
+	}
+	if len(observedDuringCatchUp) < 2 || !observedDuringCatchUp[len(observedDuringCatchUp)-2] || observedDuringCatchUp[len(observedDuringCatchUp)-1] {
+		t.Fatalf("BackgroundPaused during catch-up calls = %v, want true before commit and false after commit", observedDuringCatchUp)
 	}
 }

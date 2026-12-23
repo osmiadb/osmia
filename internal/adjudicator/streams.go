@@ -553,7 +553,7 @@ func (w opWants) VisitScheduleLiquidate(op commitrequest.ScheduleLiquidate) erro
 func (w opWants) VisitOutboxEmit(commitrequest.OutboxEmit) error { return nil }
 
 func (w opWants) VisitOutboxDeliver(op commitrequest.OutboxDeliver) error {
-	outboxstage.WantDeliver(w.l, op, streamOutboxTarget{})
+	outboxstage.WantDeliver(w.l, op, (*streamOutboxTarget)(nil))
 	if op.Limits.MaxAge.IsSome() || (op.Limits.DropOldest && op.Limits.MaxSize.IsSome()) {
 		w.l.WantWindow(streamkey.StreamShardAgeSpan(logentry.StreamID(op.Group.Target)), streamWindow)
 	}
@@ -645,8 +645,7 @@ type runTenant struct {
 // live reports whether t has events, visible or scheduled.
 func (t *runTenant) live() bool { return t.stats.VisibleCount+t.stats.ScheduledCount > 0 }
 
-// streamDecider holds per-run Stream and Queue state and implements
-// outboxstage.DeliverTarget.
+// streamDecider holds per-run Stream and Queue state.
 type streamDecider struct {
 	kv          *kvstage.Stage
 	now         ids.EpochMicros
@@ -671,6 +670,99 @@ type streamDecider struct {
 type allocatedEvent struct {
 	seq ids.StreamSeq
 	ref streamkey.StreamEventRef
+}
+
+// CheckCapacity preloads target state, checks target kind against the
+// catalog, and reports how many leading events of check.Sizes fit.
+func (d *streamDecider) CheckCapacity(id logentry.StreamID, queue bool, tn keyspace.Tenant, check outboxstage.TargetCheck) kvstage.Step[outboxstage.TargetRoom] {
+	s := d.stream(id)
+	var initG kvstage.PreloadGather
+	if _, ab, ok := kvstage.Gather(&initG, d.shardStats(s)); !ok && ab.IsFault() {
+		return ab.Into[outboxstage.TargetRoom]()
+	}
+	if _, ab, ok := kvstage.Gather(&initG, d.streamEnd(s)); !ok && ab.IsFault() {
+		return ab.Into[outboxstage.TargetRoom]()
+	}
+	t, ab, ok := kvstage.Gather(&initG, d.tenant(s, tn))
+	if !ok && ab.IsFault() {
+		return ab.Into[outboxstage.TargetRoom]()
+	}
+	if _, ab, ok := initG.Done().Unwrap(); !ok {
+		return ab.Into[outboxstage.TargetRoom]()
+	}
+	if c, isQueue := queueOf(d.set, s.id); isQueue != queue || c.Limits.IsSchedule {
+		return kvstage.Fault[outboxstage.TargetRoom](fmt.Errorf("an OutboxDeliver to the stream %d says that it is a queue: %v, and the catalog of the request says %v", s.id, queue, isQueue))
+	}
+	if len(check.Sizes) == 0 {
+		return kvstage.Ready(outboxstage.TargetRoom{})
+	}
+	fit := d.deliveryFits(s, t, check.Limits, check.Sizes)
+	if check.RejectWhenZero && fit == 0 {
+		return kvstage.Fault[outboxstage.TargetRoom](d.deliveryFull(s, t, check.Limits, check.Name, check.Sizes[0]))
+	}
+	return kvstage.Ready(outboxstage.TargetRoom{Fit: fit})
+}
+
+// AppendDelivered stores item into target id for receiver tn, making room
+// when DropOldest is enabled.
+func (d *streamDecider) AppendDelivered(id logentry.StreamID, _ bool, tn keyspace.Tenant, item outboxstage.DeliveredEvent) kvstage.Step[struct{}] {
+	s := d.stream(id)
+	var initG kvstage.PreloadGather
+	if _, ab, ok := kvstage.Gather(&initG, d.shardStats(s)); !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
+	}
+	if _, ab, ok := kvstage.Gather(&initG, d.streamEnd(s)); !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
+	}
+	t, ab, ok := kvstage.Gather(&initG, d.tenant(s, tn))
+	if !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
+	}
+	if _, ab, ok := initG.Done().Unwrap(); !ok {
+		return ab.Into[struct{}]()
+	}
+	ev, lim := item.Event, item.Limits
+	size := ev.Size()
+	if !defectOn(defectIgnoresMaxSize) {
+		tenantBytes := func() uint64 { _, b := t.stats.Events(); return b }
+		for lim.DropOldest && lim.MaxSizePerTenant.IsSome() && t.tenant.HasTenant() && t.stats.VisibleCount > 0 && !fitsLimit(tenantBytes(), size, lim.MaxSizePerTenant) {
+			if _, ab, ok := d.removeOldest(s, t).Unwrap(); !ok {
+				return ab.Into[struct{}]()
+			}
+			d.dropped = true
+		}
+		shardBytes := func() uint64 { _, b := s.shard.Events(); return b }
+		for lim.DropOldest && lim.MaxSize.IsSome() && s.shard.VisibleCount > 0 && !fitsLimit(shardBytes(), size, lim.MaxSize) {
+			u, _, step := d.oldestTenant(s)
+			found, ab, ok := step.Unwrap()
+			if !ok {
+				return ab.Into[struct{}]()
+			}
+			if !found {
+				return kvstage.Fault[struct{}](fmt.Errorf("stream %d has %d visible events on the shard, and no oldest visible event of a tenant", s.id, s.shard.VisibleCount))
+			}
+			if _, ab, ok := d.removeOldest(s, u).Unwrap(); !ok {
+				return ab.Into[struct{}]()
+			}
+			d.dropped = true
+		}
+	}
+	emittedAt := ev.EmittedAt
+	wasLive := t.live()
+	ref, err := d.place(s, &ev, emittedAt, d.now)
+	if err != nil {
+		return kvstage.Fault[struct{}](err)
+	}
+	visible := streamkey.StreamByVisibleAtValue{
+		StreamEventRef: ref, EmittedAt: emittedAt, EventID: ev.EventID,
+		OrderingKey: optionalOf(ev.HasOrderingKey, ev.OrderingKey.Raw()),
+	}
+	if _, ab, ok := d.becomeVisible(s, t, ev.Seq, d.now, visible).Unwrap(); !ok {
+		return ab.Into[struct{}]()
+	}
+	d.leaveExpiry(lim, d.now)
+	d.added(s, t, wasLive, uint64(ref.Pos))
+	return kvstage.Ready(struct{}{})
 }
 
 // deliveryFits returns how many leading events of sizes fit under lim.

@@ -504,3 +504,125 @@ func TestScheduleLiquidationsForBackgroundPauseDeltaAndDiff(t *testing.T) {
 		t.Fatalf("liquidations while already paused = (%+v, %v), want empty", gotPaused, err)
 	}
 }
+
+func TestScheduleLiquidationsCapDiffAtBackgroundPausedAt(t *testing.T) {
+	const hour = ids.EpochMicros(3600 * 1_000_000)
+	s := newSchedule(4)
+	a0, err := s.CommittedAnchor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bgAt := a0 + 24*hour
+	laterAt := a0 + 240*hour
+
+	encodeControl := func(st ControlState) []byte {
+		t.Helper()
+		b, err := EncodeControlState(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	encodeDesc := func(d Descriptor) []byte {
+		t.Helper()
+		b, err := EncodeDescriptor(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	pausedCtrl := logentry.TablePut{
+		Key:   keyspace.ControlStateKey(),
+		Value: encodeControl(ControlState{BackgroundPaused: true, BackgroundPausedAtMicros: opt.Some(bgAt)}),
+	}
+
+	altered := s.Clone()
+	altered.Cron = "*/5 * * * *"
+	altered.Anchor = StampAt(laterAt)
+
+	pausedSched := s.Clone()
+	pausedSched.PausedAt = opt.Some(laterAt)
+
+	alteredBeforePause := s.Clone()
+	alteredBeforePause.Cron = "*/5 * * * *"
+	alteredBeforePause.Anchor = StampAt(a0 + 12*hour)
+
+	cases := []struct {
+		name      string
+		step1     []logentry.Mutation
+		step2     []logentry.Mutation
+		finalDesc *Schedule
+		want      []ScheduleLiquidation
+	}{
+		{
+			name:      "pause background then alter schedule",
+			step1:     []logentry.Mutation{pausedCtrl},
+			step2:     []logentry.Mutation{logentry.TablePut{Key: DescriptorKey(4), Value: encodeDesc(altered)}},
+			finalDesc: altered,
+			want: []ScheduleLiquidation{
+				{Schedule: 4, OldCron: s.Cron, OldTimeZone: s.TimeZone, OldAnchorMicros: a0, UpToMicros: bgAt},
+			},
+		},
+		{
+			name:      "pause background then pause schedule",
+			step1:     []logentry.Mutation{pausedCtrl},
+			step2:     []logentry.Mutation{logentry.TablePut{Key: DescriptorKey(4), Value: encodeDesc(pausedSched)}},
+			finalDesc: pausedSched,
+			want: []ScheduleLiquidation{
+				{Schedule: 4, OldCron: s.Cron, OldTimeZone: s.TimeZone, OldAnchorMicros: a0, UpToMicros: bgAt},
+			},
+		},
+		{
+			name:      "alter schedule before pause background",
+			step1:     []logentry.Mutation{logentry.TablePut{Key: DescriptorKey(4), Value: encodeDesc(alteredBeforePause)}},
+			step2:     []logentry.Mutation{pausedCtrl},
+			finalDesc: alteredBeforePause,
+			want: []ScheduleLiquidation{
+				{Schedule: 4, OldCron: s.Cron, OldTimeZone: s.TimeZone, OldAnchorMicros: a0, UpToMicros: a0 + 12*hour},
+				{Schedule: 4, OldCron: alteredBeforePause.Cron, OldTimeZone: alteredBeforePause.TimeZone, OldAnchorMicros: a0 + 12*hour, UpToMicros: bgAt},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			old := memState{}
+			old.put(t, s, "s")
+
+			delta1, err := ScheduleLiquidations(old.get, old.scan, tc.step1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mid := memState(maps.Clone(old))
+			mid.apply(t, tc.step1)
+			delta2, err := ScheduleLiquidations(mid.get, mid.scan, tc.step2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotDelta := slices.Concat(delta1, delta2)
+			if !reflect.DeepEqual(gotDelta, tc.want) {
+				t.Fatalf("delta liquidations = %+v, want %+v", gotDelta, tc.want)
+			}
+
+			meta := memState{}
+			meta.put(t, tc.finalDesc, "s")
+			meta[string(keyspace.ControlStateKey())] = pausedCtrl.Value
+			changes, err := Diff(meta.scan, old.scan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var diffMuts []logentry.Mutation
+			for _, c := range changes {
+				diffMuts = append(diffMuts, c.Change)
+				diffMuts = append(diffMuts, c.Dropped...)
+			}
+			gotDiff, err := ScheduleLiquidations(old.get, old.scan, diffMuts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(gotDiff, gotDelta) {
+				t.Fatalf("diff liquidations = %+v, want delta %+v", gotDiff, gotDelta)
+			}
+		})
+	}
+}

@@ -92,17 +92,22 @@ func TestBackgroundPausedBlocksAllAutonomousGatesAndResumesFromResumeMicros(t *t
 
 	// Resume at scheduleStart+3m: Schedule baseline advances to ScheduleResumeMicros so
 	// paused minutes do not fire or skip; a minute later fires exactly 1 tick.
+	// Both ScheduleFiring.Next and ScheduleFire read the same single source.
 	resumeAt := ids.EpochMicros(e.clk.Now().UnixMicro())
 	e.set.backgroundPaused = false
 	e.set.scheduleResumeMicros = opt.Some(resumeAt)
+	wantNext := ids.EpochMicros(e.clk.Now().Add(time.Minute).UnixMicro())
+	if next, ok := sched.Firing.Next(e.firingOf(t, sched), e.set.ScheduleResumeMicros()); !ok || next != wantNext {
+		t.Fatalf("ScheduleFiring.Next after resume = (%v, %t), want (%v, true)", next, ok, wantNext)
+	}
 	e.run(t, commitrequest.ScheduleFire{Schedule: sched.ID})
 	if st := e.firingOf(t, sched); st.HasLastScheduled || st.SkippedMissedCount != 0 {
 		t.Fatalf("ScheduleFire immediately at resume = %+v, want no firing or skips", st)
 	}
 	e.clk.add(time.Minute)
 	e.run(t, commitrequest.ScheduleFire{Schedule: sched.ID})
-	if st := e.firingOf(t, sched); !st.HasLastScheduled || st.SkippedMissedCount != 0 {
-		t.Fatalf("ScheduleFire one minute after resume = %+v, want 1 tick and 0 skips", st)
+	if st := e.firingOf(t, sched); !st.HasLastScheduled || st.LastScheduledMicros != wantNext || st.SkippedMissedCount != 0 {
+		t.Fatalf("ScheduleFire one minute after resume = %+v, want LastScheduledMicros=%v and 0 skips", st, wantNext)
 	}
 	// StreamPromote and StreamExpire resume too.
 	e.run(t, commitrequest.StreamPromote{Stream: 1})

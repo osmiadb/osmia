@@ -129,3 +129,33 @@ func TestSystemScheduleStatsShowsTheFiringAndTheTicks(t *testing.T) {
 		t.Errorf("system.schedule_stats has the rows\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+func TestSystemScheduleStatsUsesScheduleResumeMicrosBaseline(t *testing.T) {
+	s := newState()
+	eventCatalog(t, s)
+	base := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
+	s.object(t, catalog.PublicID, "every_min", &catalog.Schedule{
+		ID:             61,
+		Cron:           "* * * * *",
+		TimeZone:       "UTC",
+		MaxSizeBytes:   1 << 20,
+		Anchor:         catalog.StampAt(ids.EpochMicros(base.UnixMicro())),
+		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1, RetryDelayMin: 1_000, RetryDelayMax: 1_000},
+	})
+	ctrl, err := catalog.EncodeControlState(catalog.ControlState{
+		ScheduleResumeMicros: opt.Some(ids.EpochMicros(base.Add(10 * time.Minute).UnixMicro())),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(keyspace.ControlStateKey(), ctrl); err != nil {
+		t.Fatal(err)
+	}
+	c := s.context(t, "")
+	c.Now = base.Add(10 * time.Minute)
+	want := fmt.Sprintf("TIMESTAMP %d µs", base.Add(11*time.Minute).UnixMicro())
+	rows := read(t, systemviews.ScheduleStats, c)
+	if len(rows) != 1 || !strings.Contains(rows[0], " | "+want+" | ") {
+		t.Fatalf("system.schedule_stats = %v, want next_at %s", rows, want)
+	}
+}

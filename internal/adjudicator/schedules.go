@@ -68,16 +68,15 @@ type ScheduleFiring struct {
 	Cron         cron.Schedule
 	Paused       bool
 	AnchorMicros ids.EpochMicros
-	ResumeMicros opt.Val[ids.EpochMicros]
 }
 
-// Next returns the next scheduled time of the firing f whose state is st:
-// the first time of its cron expression after the anchor, after the last
-// RESUME BACKGROUND commit time, and after the last counted time. ok is false
+// Next returns the next scheduled time of the firing f whose state is st and
+// whose instance resume time is resume: the first time of its cron expression
+// after the anchor, after resume, and after the last counted time. ok is false
 // when no time comes. A time that is not after the leader time is due, or
 // waits for room.
-func (f ScheduleFiring) Next(st streamkey.ScheduleState) (next ids.EpochMicros, ok bool) {
-	return cronNext(f.Cron, baseline(f.AnchorMicros, f.ResumeMicros, st))
+func (f ScheduleFiring) Next(st streamkey.ScheduleState, resume opt.Val[ids.EpochMicros]) (next ids.EpochMicros, ok bool) {
+	return cronNext(f.Cron, baseline(f.AnchorMicros, resume, st))
 }
 
 // cronNext returns the first scheduled time of s after after, as

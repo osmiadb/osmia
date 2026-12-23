@@ -69,6 +69,13 @@ func setBackgroundPausedOnce(p *Processor, ctx context.Context, pause bool, clas
 	if state.BackgroundPaused == pause {
 		return ControlResult{}, snapCatalog, tx.Close()
 	}
+	if !pause && state.BackgroundPaused {
+		// Ensure every Data Shard has applied the pause catalog version (and
+		// its pause liquidation) before clearing BackgroundPausedAtMicros.
+		if err := p.router.CatchUpCatalog(ctx, snapCatalog, p.allDataShards()...); err != nil {
+			return ControlResult{}, 0, abort(tx, err)
+		}
+	}
 	provisional := state
 	if pause {
 		// EncodeControlState requires BackgroundPausedAtMicros whenever

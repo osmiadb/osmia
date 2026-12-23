@@ -74,10 +74,15 @@ func readSchedules(c *Context, yield func(row systemviews.SchedulesRow[types.Val
 // readScheduleStats reads system.schedule_stats: each Schedule, with the
 // state of its automatic firing on the Global Shard and the counts of its
 // ticks. The next scheduled time comes from the rule of the Schedule and
-// the state of its firing: the first time after its anchor and after the
-// last time that the firing counted. While the firing waits, that time is
+// the state of its firing: the first time after its anchor, after the last
+// RESUME BACKGROUND commit time, and after the last time that the firing
+// counted. While the firing waits, that time is
 // in the past. A paused Schedule has no next time and no wait.
 func readScheduleStats(c *Context, yield func(row systemviews.ScheduleStatsRow[types.Value]) error) error {
+	control, err := catalog.Get(c.controlState).ControlState()
+	if err != nil {
+		return err
+	}
 	look := everyShard(c)
 	return eachSchedule(c, func(schema, name string, s *catalog.Schedule) error {
 		events, err := access.ReadStreamTotals(look, c.Acct, s.ID)
@@ -162,6 +167,9 @@ func readScheduleStats(c *Context, yield func(row systemviews.ScheduleStatsRow[t
 			return err
 		}
 		base := int64(anchor)
+		if r, ok := control.ScheduleResumeMicros.Get(); ok {
+			base = max(base, int64(r))
+		}
 		if st.HasLastScheduled {
 			base = max(base, int64(st.LastScheduledMicros))
 		}

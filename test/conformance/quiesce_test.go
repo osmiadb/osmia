@@ -108,8 +108,8 @@ func TestBackgroundPauseKeepsInflightReceiptsValidAndLiquidatesSchedules(t *test
 		got := byType(t, cs.take(t, 2))
 		rFirst, rSecond := got["first"].GetReceipt(), got["second"].GetReceipt()
 
-		// Advance past 2 schedule minutes while keeping Consumer deliveries un-expired? Wait:
-		// pause first so deliveries stay INFLIGHT while advancing past ack_wait and schedule times.
+		// Pause background work before advancing the clock so deliveries stay
+		// INFLIGHT past ack_wait while schedule boundaries pass.
 		controlled(t, cl, "PAUSE BACKGROUND", true)
 		// Advance 3 minutes: far past ack_wait (10s) and 3 schedule boundaries.
 		adv(3 * time.Minute)
@@ -129,10 +129,13 @@ func TestBackgroundPauseKeepsInflightReceiptsValidAndLiquidatesSchedules(t *test
 		// Resume background: schedule does not fire paused minutes immediately;
 		// rSecond expires once ConsumerExpire commits, then stale ACK fails with RECEIPT_INVALID.
 		controlled(t, cl, "RESUME BACKGROUND", true)
-		procrunner.Until(consumePatience, func() bool {
-			rows := cl.queryNotRecorded(t, "", "SELECT delivering_count FROM system.consumer_stats WHERE consumer_name = 'w'")
-			return len(rows) == 1 && rows[0].GetValues()[0].GetUint64Value() == 0
-		})
+		var lastDelivering []*osmiav1.Row
+		if !procrunner.Until(consumePatience, func() bool {
+			lastDelivering = cl.queryNotRecorded(t, "", "SELECT delivering_count FROM system.consumer_stats WHERE consumer_name = 'w'")
+			return len(lastDelivering) == 1 && lastDelivering[0].GetValues()[0].GetUint64Value() == 0
+		}) {
+			t.Fatalf("delivering_count did not reach 0 after RESUME BACKGROUND: last rows=%v", lastDelivering)
+		}
 		if r := cl.settleReasons(t, ackAction(rSecond).onLease("w", "")); r[0] != "RECEIPT_INVALID" {
 			t.Fatalf("ACK after resume and committed expiry = %q, want RECEIPT_INVALID", r)
 		}
@@ -141,10 +144,13 @@ func TestBackgroundPauseKeepsInflightReceiptsValidAndLiquidatesSchedules(t *test
 			t.Fatalf("schedule skipped %d times after resume, want 0", skipped)
 		}
 		adv(time.Minute)
-		procrunner.Until(consumePatience, func() bool {
-			rows := cl.queryNotRecorded(t, "", "SELECT count(*) FROM unsettled_events(s)")
-			return len(rows) == 1 && rows[0].GetValues()[0].GetInt64Value() == 1
-		})
+		var lastTicks []*osmiav1.Row
+		if !procrunner.Until(consumePatience, func() bool {
+			lastTicks = cl.queryNotRecorded(t, "", "SELECT count(*) FROM unsettled_events(s)")
+			return len(lastTicks) == 1 && lastTicks[0].GetValues()[0].GetInt64Value() == 1
+		}) {
+			t.Fatalf("unsettled_events(s) did not reach 1 one minute after resume: last rows=%v", lastTicks)
+		}
 		if n := cl.queryNotRecorded(t, "", "SELECT count(*) FROM unsettled_events(s)")[0].GetValues()[0].GetInt64Value(); n != 1 {
 			t.Fatalf("schedule ticks one minute after resume = %d, want 1", n)
 		}

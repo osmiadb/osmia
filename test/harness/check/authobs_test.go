@@ -974,6 +974,18 @@ func TestBuildAuthObsAvoidsFalseDenied(t *testing.T) {
 			want:   checkcore.PrivilegeDenied,
 		},
 		{
+			name:   "union_order_by_subquery_not_modelled",
+			grants: []logentry.TablePut{mustGrant(authz.PrivSelect, catalog.TableGrantTarget(pubSchema, tblName))},
+			sql:    "SELECT id FROM public.t UNION ALL SELECT id FROM public.t ORDER BY (SELECT max(id) FROM public.c)",
+			want:   checkcore.PrivilegeNotModelled,
+		},
+		{
+			name:   "union_limit_subquery_not_modelled",
+			grants: []logentry.TablePut{mustGrant(authz.PrivSelect, catalog.TableGrantTarget(pubSchema, tblName))},
+			sql:    "SELECT id FROM public.t UNION ALL SELECT id FROM public.t ORDER BY id LIMIT (SELECT max(id) FROM public.c)",
+			want:   checkcore.PrivilegeNotModelled,
+		},
+		{
 			name: "select_without_select_denied",
 			sql:  "SELECT id FROM public.t",
 			want: checkcore.PrivilegeDenied,

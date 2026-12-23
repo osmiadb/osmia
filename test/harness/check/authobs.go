@@ -235,9 +235,11 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 					continue
 				}
 				sawLive = true
-				roles := sn.snap.ExpandRoles(effectiveJWTRoles(entry, jwtClaimedRoles(op.Request)))
-				if sn.snap.HasPrivilege(roles, req) {
-					return true
+				if eff, ok := effectiveJWTRoles(entry, op.Request); ok {
+					roles := sn.snap.ExpandRoles(eff)
+					if sn.snap.HasPrivilege(roles, req) {
+						return true
+					}
 				}
 			}
 			return !sawLive

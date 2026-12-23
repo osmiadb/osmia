@@ -8,16 +8,18 @@
 //     (Check and CheckWithGrants delegate through CheckWithDenials to
 //     CheckWithOpDenials).
 //   - For unary JWT operations and new Consume Subscribe RPCs, live
-//     credential validity is evaluated against the live issuer record's
-//     identity (IssuerID), Audience, Subject pin, TenantBinding combined with
-//     the recorded JWT tenant claim, and non-empty expanded intersection with
-//     the recorded JWT claimed roles. IssuerGeneration is never checked on
-//     unary JWT requests or new Consume Subscribe RPCs; it is reserved strictly
-//     for eviction checks on already-open Consume streams after Subscribe
-//     succeeds.
+//     credential validity is resolved strictly by wire claims (iss, aud, sub)
+//     against the live issuer record (requiring a unique match across pinned
+//     and unpinned issuers), then evaluated against the live issuer's
+//     TenantBinding combined with the recorded keyed JWT tenant claim and
+//     non-empty expanded intersection with the recorded keyed JWT role claim,
+//     with no fallback to mint-time metadata. Catalog IssuerID and
+//     IssuerGeneration are never checked on unary JWT requests or new Consume
+//     Subscribe RPCs; they are reserved for eviction checks on already-open
+//     Consume streams after Subscribe succeeds.
 //   - For UNAUTHENTICATED failures, CheckWithOpDenials verifies the observed
 //     credential in the operation window was not live, expired, rotated
-//     (static TokenGen mismatch or JWT IssuerID/Audience mismatch), or
+//     (static TokenGen mismatch or JWT Audience mismatch), or
 //     rejected for a JWT whose kid is not proven still published
 //     (IssuerKeysFetchedOtherKid, IssuerKeysKidCached, or IssuerKeysNotFetched
 //     when the request carries a kid, recorded as DenialBasisKeyUnknown);
@@ -30,7 +32,7 @@
 //   - For succeeded or committed authenticated operations (including
 //     crash-truncated prefixes with committed entries), CheckWithOpDenials
 //     reports AU-1 when the observed credential is not live, expired, or
-//     carries a mismatched static TokenGen or JWT IssuerID/Audience, and
+//     carries a mismatched static TokenGen or JWT Audience, and
 //     reports TN-3 when a tenant-bound JWT omits or escapes its BoundTenant,
 //     runs CROSS TENANT or unscoped statements (recursing into StartJob and
 //     Explain), or executes when every valid snapshot denied the privilege.

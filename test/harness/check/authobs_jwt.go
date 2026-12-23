@@ -240,88 +240,96 @@ func (idx issuerKeyCacheIndex) stateForAt(
 	return checkcore.IssuerKeysKidCached()
 }
 
+// lookupIssuer resolves the single live issuer matching req's wire claims
+// (iss, aud, sub). Unpinned issuers match any subject; zero or multiple
+// matches fail resolution.
 func lookupIssuer(issuers []authz.IssuerEntry, req *history.Request) (authz.IssuerEntry, bool) {
-	reqID, hasID := req.TokenIssuerID.Get()
-	reqName, hasName := req.TokenIssuerName.Get()
+	reqIss, hasIss := req.IssuerClaim.Get()
+	reqAud, hasAud := req.Audience.Get()
+	reqSub, hasSub := req.Subject.Get()
+	if !hasIss || reqIss == "" || !hasAud || reqAud == "" || !hasSub || reqSub == "" {
+		return authz.IssuerEntry{}, false
+	}
+	var matched []authz.IssuerEntry
 	for _, entry := range issuers {
-		if hasID && uint64(entry.ID) != reqID {
+		if entry.Issuer.String() != reqIss {
 			continue
 		}
-		if hasName && entry.Name.String() != reqName {
+		if entry.Audience.String() != reqAud {
 			continue
 		}
-		if !hasID && !hasName {
+		if pin, hasPin := entry.Subject.Get(); hasPin && !pin.EqualString(reqSub) {
 			continue
 		}
-		return entry, true
+		matched = append(matched, entry)
 	}
-	return authz.IssuerEntry{}, false
-}
-
-func jwtClaimedRoles(req *history.Request) []string {
-	if len(req.ClaimedRoles) > 0 {
-		return req.ClaimedRoles
+	if len(matched) != 1 {
+		return authz.IssuerEntry{}, false
 	}
-	return req.RoleNames
+	return matched[0], true
 }
 
 // effectiveBoundTenant derives the tenant scope binding from the live issuer's
-// TenantBinding combined with the raw JWT tenant claim (falling back to the
-// recorded mint-time BoundTenant only when TenantClaim is unset on legacy/unit
-// fixtures). It returns ok=false when the issuer requires a tenant claim that
-// is missing, mismatches the bound type fallback, or fails to parse.
+// TenantBinding and the recorded raw keyed JWT tenant claim. It returns
+// ok=false when the issuer requires a tenant claim that is absent, uses a
+// different claim key, is empty, or fails to parse.
 func effectiveBoundTenant(entry authz.IssuerEntry, req *history.Request) (opt.Val[history.TenantRef], bool) {
 	tb, hasTB := entry.TenantBinding.Get()
 	if !hasTB {
 		return opt.None[history.TenantRef](), true
 	}
-	if rawID, hasClaim := req.TenantClaim.Get(); hasClaim && rawID != "" {
-		if _, err := tenant.ParseOfKind(tb.TypeID, tb.BaseKind, rawID, "the tenant claim of the JWT"); err != nil {
-			return opt.None[history.TenantRef](), false
-		}
-		return opt.Some(history.TenantRef{Type: tb.TypeName, ID: rawID}), true
-	}
-	bt, hasBT := req.BoundTenant.Get()
-	if !hasBT || strings.TrimPrefix(bt.Type, "public.") != strings.TrimPrefix(tb.TypeName, "public.") {
+	tc, hasTC := req.TenantClaim.Get()
+	if !hasTC || tc.Key != tb.Claim.String() || tc.ID == "" {
 		return opt.None[history.TenantRef](), false
 	}
-	return opt.Some(bt), true
+	if _, err := tenant.ParseOfKind(tb.TypeID, tb.BaseKind, tc.ID, "the tenant claim of the JWT"); err != nil {
+		return opt.None[history.TenantRef](), false
+	}
+	return opt.Some(history.TenantRef{Type: tb.TypeName, ID: tc.ID}), true
 }
 
-func effectiveJWTRoles(entry authz.IssuerEntry, claimed []string) []authz.RoleName {
-	if !entry.RoleClaim.IsSome() {
-		return slices.Clone(entry.Roles)
+// effectiveJWTRoles computes the direct roles granted by entry to req using
+// the recorded raw keyed JWT role claim. It returns ok=false when the live
+// issuer requires a role claim that is absent, uses a different claim key, or
+// holds no role values.
+func effectiveJWTRoles(entry authz.IssuerEntry, req *history.Request) ([]authz.RoleName, bool) {
+	wantKey, hasRoleClaim := entry.RoleClaim.Get()
+	if !hasRoleClaim {
+		return slices.Clone(entry.Roles), true
+	}
+	rc, hasRC := req.RoleClaim.Get()
+	if !hasRC || rc.Key != wantKey.String() || len(rc.Values) == 0 {
+		return nil, false
 	}
 	var out []authz.RoleName
-	for _, raw := range claimed {
-		rn, err := authz.ParseRoleName(raw)
-		if err != nil {
-			continue
-		}
-		if slices.Contains(entry.Roles, rn) && !slices.Contains(out, rn) {
-			out = append(out, rn)
+	for _, r := range entry.Roles {
+		if slices.Contains(rc.Values, r.String()) {
+			out = append(out, r)
 		}
 	}
-	return out
+	return out, true
 }
 
-// jwtMatchesIssuerClaims checks whether a JWT request's non-secret claims
-// match the live issuer fields evaluated on authentication (identity, audience,
-// pinned subject, and tenant binding). IssuerGeneration is excluded here
-// because JWTs do not carry it; Consume eviction checks it separately after
-// Subscribe succeeds.
+// jwtMatchesIssuerClaims checks whether a JWT request's non-secret wire claims
+// match the live issuer fields evaluated on authentication (iss, aud, pinned
+// subject, and keyed tenant claim). Catalog ObjectID and IssuerGeneration are
+// excluded because JWTs do not carry them; open-stream eviction checks them
+// separately after Subscribe succeeds.
 func jwtMatchesIssuerClaims(entry authz.IssuerEntry, req *history.Request) bool {
-	if reqID, hasID := req.TokenIssuerID.Get(); hasID && uint64(entry.ID) != reqID {
+	reqIss, hasIss := req.IssuerClaim.Get()
+	if !hasIss || entry.Issuer.String() != reqIss {
 		return false
 	}
-	if reqAud, hasAud := req.Audience.Get(); hasAud && entry.Audience.String() != reqAud {
+	reqAud, hasAud := req.Audience.Get()
+	if !hasAud || entry.Audience.String() != reqAud {
 		return false
 	}
-	if pin, hasPin := entry.Subject.Get(); hasPin {
-		reqSub, hasSub := req.Subject.Get()
-		if !hasSub || !pin.EqualString(reqSub) {
-			return false
-		}
+	reqSub, hasSub := req.Subject.Get()
+	if !hasSub || reqSub == "" {
+		return false
+	}
+	if pin, hasPin := entry.Subject.Get(); hasPin && !pin.EqualString(reqSub) {
+		return false
 	}
 	if _, ok := effectiveBoundTenant(entry, req); !ok {
 		return false
@@ -329,14 +337,14 @@ func jwtMatchesIssuerClaims(entry authz.IssuerEntry, req *history.Request) bool 
 	return true
 }
 
-// jwtMatchesLiveIssuer checks issuer claims and Stage 15 (non-empty expanded
-// role_claim intersection).
+// jwtMatchesLiveIssuer checks issuer claims, keyed role claim, and non-empty
+// expanded role intersection.
 func jwtMatchesLiveIssuer(entry authz.IssuerEntry, req *history.Request, snap catalog.AuthSnapshot) ([]authz.RoleName, bool) {
 	if !jwtMatchesIssuerClaims(entry, req) {
 		return nil, false
 	}
-	eff := effectiveJWTRoles(entry, jwtClaimedRoles(req))
-	if len(eff) == 0 {
+	eff, ok := effectiveJWTRoles(entry, req)
+	if !ok || len(eff) == 0 {
 		return nil, false
 	}
 	expanded := snap.ExpandRoles(eff)
@@ -380,10 +388,9 @@ func obsFromJWTSnapshot(
 		cred.IssuerGeneration = opt.Some(entry.Generation)
 		cred.IssuerName = opt.Some(entry.Name.String())
 		cred.Audience = opt.Some(entry.Audience.String())
-		if effBT, ok := effectiveBoundTenant(entry, op.Request); ok {
-			cred.BoundTenant = effBT
-		}
-		eff := effectiveJWTRoles(entry, jwtClaimedRoles(op.Request))
+		effBT, _ := effectiveBoundTenant(entry, op.Request)
+		cred.BoundTenant = effBT
+		eff, _ := effectiveJWTRoles(entry, op.Request)
 		roleNames := make([]string, len(eff))
 		for i, r := range eff {
 			roleNames[i] = r.String()

@@ -324,11 +324,6 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 				}
 			}
 			if hasJWT {
-				if reqID, ok := op.Request.TokenIssuerID.Get(); ok {
-					if obsID, hasObsID := obs.Credential.IssuerID.Get(); hasObsID && uint64(obsID) != reqID {
-						findings.AddViolation("AU-1", "operation %d succeeded with mismatched issuer ID for %q (request id %d, observed id %d)", op.ID, callerLabel, reqID, obsID)
-					}
-				}
 				if reqAud, ok := op.Request.Audience.Get(); ok {
 					if obsAud, hasObsAud := obs.Credential.Audience.Get(); hasObsAud && obsAud != reqAud {
 						findings.AddViolation("AU-1", "operation %d succeeded with mismatched issuer audience for %q", op.ID, callerLabel)
@@ -434,11 +429,6 @@ func callerNameOf(req *history.Request) (string, bool) {
 
 func credentialRotated(req *history.Request, cred checkcore.CredentialIncarnation) bool {
 	if req.HasJWT() {
-		if reqID, ok := req.TokenIssuerID.Get(); ok {
-			if obsID, has := cred.IssuerID.Get(); has && uint64(obsID) != reqID {
-				return true
-			}
-		}
 		if reqAud, ok := req.Audience.Get(); ok {
 			if obsAud, has := cred.Audience.Get(); has && obsAud != reqAud {
 				return true

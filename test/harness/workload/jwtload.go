@@ -297,18 +297,24 @@ func (p JWTLoadPlan) MintCaller(minter JWTMinter, issName string, issuerID uint6
 		ExpiresAt: p.ExpiryTime.Unix(),
 		KeyID:     JWTKeyID,
 	}
-	var claimedCopy []string
+	var roleClaim opt.Val[history.RoleClaimValue]
 	if spec.RoleClaim != "" && len(claimedRoles) > 0 {
 		req.RoleClaim = spec.RoleClaim
 		req.Roles = claimedRoles
-		claimedCopy = slices.Clone(claimedRoles)
+		roleClaim = opt.Some(history.RoleClaimValue{
+			Key:    spec.RoleClaim,
+			Values: slices.Clone(claimedRoles),
+		})
 	}
 	var bound opt.Val[history.TenantRef]
-	var tenantClaim opt.Val[string]
+	var tenantClaim opt.Val[history.TenantClaimValue]
 	if spec.TenantType != "" && tenantID != "" {
 		req.TenantClaim = spec.TenantClaim
 		req.TenantID = tenantID
-		tenantClaim = opt.Some(tenantID)
+		tenantClaim = opt.Some(history.TenantClaimValue{
+			Key: spec.TenantClaim,
+			ID:  tenantID,
+		})
 		bound = opt.Some(history.TenantRef{Type: spec.TenantType, ID: tenantID})
 	}
 	bearer, err := minter.Mint(req)
@@ -322,11 +328,12 @@ func (p JWTLoadPlan) MintCaller(minter JWTMinter, issName string, issuerID uint6
 			TokenIssuerID:    opt.Some(issuerID),
 			IssuerGeneration: opt.Some(gen),
 			TokenIssuerName:  opt.Some(spec.Name),
+			IssuerClaim:      opt.Some(spec.Issuer),
 			Audience:         opt.Some(aud),
 			Subject:          opt.Some(sub),
 			BoundTenant:      bound,
 			TenantClaim:      tenantClaim,
-			ClaimedRoles:     claimedCopy,
+			RoleClaim:        roleClaim,
 			ExpiresAtMicros:  opt.Some(p.ExpiryTime.UnixMicro()),
 			KeyID:            opt.Some(JWTKeyID),
 		},

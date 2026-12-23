@@ -20,11 +20,12 @@ func TestJWTCredentialRequestRoundTripAndCrashPrefix(t *testing.T) {
 			TokenIssuerID:    opt.Some[uint64](42),
 			IssuerGeneration: opt.Some[uint64](3),
 			TokenIssuerName:  opt.Some("portal_auth"),
+			IssuerClaim:      opt.Some("https://idp.example"),
 			Audience:         opt.Some("osmia-portal"),
 			Subject:          opt.Some("user-subject-99"),
 			BoundTenant:      opt.Some(TenantRef{Type: "public.workspace_id", ID: "ws-1"}),
-			TenantClaim:      opt.Some("ws-1"),
-			ClaimedRoles:     []string{"portal_member", "portal_extra"},
+			TenantClaim:      opt.Some(TenantClaimValue{Key: "tid", ID: "ws-1"}),
+			RoleClaim:        opt.Some(RoleClaimValue{Key: "osmia_roles", Values: []string{"portal_member", "portal_extra"}}),
 			ExpiresAtMicros:  opt.Some[int64](4_102_444_800_000_000),
 			KeyID:            opt.Some("kid-1"),
 		},
@@ -50,11 +51,12 @@ func TestJWTCredentialRequestRoundTripAndCrashPrefix(t *testing.T) {
 		`"token_issuer_id":42`,
 		`"issuer_generation":3`,
 		`"token_issuer_name":"portal_auth"`,
+		`"issuer_claim":"https://idp.example"`,
 		`"audience":"osmia-portal"`,
 		`"subject":"user-subject-99"`,
 		`"bound_tenant":{"type":"public.workspace_id","id":"ws-1"}`,
-		`"tenant_claim":"ws-1"`,
-		`"claimed_roles":["portal_member","portal_extra"]`,
+		`"tenant_claim":{"key":"tid","id":"ws-1"}`,
+		`"role_claim":{"key":"osmia_roles","values":["portal_member","portal_extra"]}`,
 		`"expires_at_micros":4102444800000000`,
 		`"key_id":"kid-1"`,
 	} {
@@ -97,7 +99,7 @@ func TestJWTCredentialOmittedWhenAbsentAndRejectsUnknownFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
 	}
-	for _, absent := range []string{"token_issuer_id", "issuer_generation", "token_issuer_name", "audience", "subject", "bound_tenant", "tenant_claim", "claimed_roles", "expires_at_micros", "key_id"} {
+	for _, absent := range []string{"token_issuer_id", "issuer_generation", "token_issuer_name", "issuer_claim", "audience", "subject", "bound_tenant", "tenant_claim", "role_claim", "expires_at_micros", "key_id"} {
 		if strings.Contains(string(b), absent) {
 			t.Errorf("static-token JSON unexpectedly contains %q: %s", absent, b)
 		}
@@ -123,10 +125,11 @@ func TestJWTCredentialConsumeRecordRoundTrip(t *testing.T) {
 			TokenIssuerID:    opt.Some[uint64](9),
 			IssuerGeneration: opt.Some[uint64](2),
 			TokenIssuerName:  opt.Some("portal_auth"),
+			IssuerClaim:      opt.Some("https://idp.example"),
 			Subject:          opt.Some("worker-7"),
 			BoundTenant:      opt.Some(TenantRef{Type: "public.workspace_id", ID: "ws-1"}),
-			TenantClaim:      opt.Some("ws-1"),
-			ClaimedRoles:     []string{"portal_worker"},
+			TenantClaim:      opt.Some(TenantClaimValue{Key: "tid", ID: "ws-1"}),
+			RoleClaim:        opt.Some(RoleClaimValue{Key: "osmia_roles", Values: []string{"portal_worker"}}),
 			ExpiresAtMicros:  opt.Some[int64](4_102_444_800_000_000),
 		},
 	}

@@ -11,7 +11,8 @@
 //     ephemeral CA certificate (for TLS servers).
 //   - SetJWKS and SetFault swap immutable snapshots atomically so key rotation
 //     and fault switching are race-free across concurrent requests.
-//   - Close cancels active request contexts, closes the HTTP server, joins the
+//   - Close closes the HTTP server before canceling active request contexts (so
+//     a released HangUntilCancel handler cannot write HTTP 200), joins the
 //     Serve goroutine and all active handler calls, and returns any unexpected
 //     close or serve errors so callers pass leakcheck cleanly.
 package jwkstest
@@ -108,7 +109,7 @@ func (faultDisconnectMidBody) serve(w http.ResponseWriter, r *http.Request, s *S
 		return
 	}
 	if err := conn.Close(); err != nil {
-		s.recordErr(err)
+		s.recordWriteErr(r, err)
 	}
 }
 
@@ -340,8 +341,9 @@ func (s *Server) Requests() int64 { return s.requests.Load() }
 // WitnessedFaults returns the number of requests handled by a non-OK fault.
 func (s *Server) WitnessedFaults() int64 { return s.witnessedFaults.Load() }
 
-// Close cancels active request contexts, closes the listener and server, joins
-// the Serve goroutine and active handlers, and returns any close or handler
+// Close closes the listener and server before canceling active request contexts
+// (so a released HangUntilCancel handler cannot write HTTP 200), joins the
+// Serve goroutine and active handlers, and returns any close or handler
 // errors. Calling Close more than once returns the same result.
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {

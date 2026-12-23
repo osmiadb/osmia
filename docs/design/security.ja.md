@@ -134,7 +134,7 @@ CREATE TOKEN ISSUER billing_bff_workload FOR 'https://accounts.google.com' WITH 
   7. `subject_mismatch`：`(iss, aud)` が一致する `TOKEN ISSUER` はあるが、JWT に文字列の `sub` がないか、どの `subject` 条件とも一致しない。
   8. `audience_ambiguous`：配列の `aud` が複数の `TOKEN ISSUER` に同時に一致した。
   9. `issuer_keys_unavailable`：一致した `TOKEN ISSUER` の公開鍵をまだ一度も取得できていない（クライアントには `UNAUTHENTICATED` ではなく `UNAVAILABLE` の `ISSUER_KEYS_UNAVAILABLE` を返し、公式 SDK に再試行させる）。
-  10. `key_unknown`：ヘッダの `alg` が許可外、または JWKS に一致する `kid` / 鍵種別（RSA 2048 ビット以上等）がない。
+  10. `key_unknown`：ヘッダの `alg` が許可外、または JWKS に一致する `kid` / 鍵種別・許容鍵長（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）がない。
   11. `signature_invalid`：JWS 署名の検証に失敗した。
   12. `claim_invalid`：必須クレーム `exp`・`sub`（および任意の `nbf`）の型不正、`role_claim` 指定時のクレーム欠落・型不正・空配列、または `tenant_claim` 指定時のクレーム欠落・非文字列・`tenant_type` 正規形式違反。
   13. `jwt_expired`：`exp` の時刻に達している。

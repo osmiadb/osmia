@@ -187,6 +187,7 @@ func (m ecKeyMaterial) verify(alg Alg, digest, sig []byte) bool {
 // public key usable for JWS verification. It stores no crypto.PublicKey
 // interface and no pointer inside opt.Val.
 type PublicKey struct {
+	_        [0]func() // keep PublicKey non-comparable at compile time
 	alg      opt.Val[Alg]
 	kid      opt.Val[string]
 	material keyMaterial

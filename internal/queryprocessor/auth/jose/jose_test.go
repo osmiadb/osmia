@@ -11,6 +11,7 @@ import (
 	"encoding/json/v2"
 	"math"
 	"math/big"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -823,6 +824,9 @@ func TestZeroValuesFailClosed(t *testing.T) {
 	}
 	if zeroKey.Valid() || zeroKey.CompatibleWith(AlgRS256) {
 		t.Fatal("zero PublicKey must be invalid")
+	}
+	if reflect.TypeFor[PublicKey]().Comparable() {
+		t.Fatal("PublicKey must be non-comparable at compile time")
 	}
 	if zeroKS.Len() != 0 || zeroKS.Match(AlgRS256, opt.None[string]()) != nil {
 		t.Fatal("zero KeySet must match nothing")

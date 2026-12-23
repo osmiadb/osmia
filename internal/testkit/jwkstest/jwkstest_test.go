@@ -1,6 +1,7 @@
 package jwkstest
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/elliptic"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"runtime"
 	"strings"
@@ -262,6 +264,78 @@ func TestOversizeBodyEarlyClientClose(t *testing.T) {
 	}
 	if err := srv.Close(); err != nil {
 		t.Fatalf("srv.Close after early client close returned error: %v", err)
+	}
+}
+
+type errCloseConn struct {
+	net.Conn
+	closeErr error
+}
+
+func (c errCloseConn) Close() error { return c.closeErr }
+
+type hijackResponseWriter struct {
+	header   http.Header
+	conn     net.Conn
+	hijacked bool
+}
+
+func (w *hijackResponseWriter) Header() http.Header         { return w.header }
+func (w *hijackResponseWriter) WriteHeader(int)             {}
+func (w *hijackResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *hijackResponseWriter) Flush()                      {}
+func (w *hijackResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.hijacked = true
+	return w.conn, bufio.NewReadWriter(bufio.NewReader(strings.NewReader("")), bufio.NewWriter(io.Discard)), nil
+}
+
+func TestDisconnectMidBodyIgnoresClosedConnOnClose(t *testing.T) {
+	t.Parallel()
+	jwks, err := EncodeJWKS(RSA2048().WithKID("k1").PublicJWK())
+	if err != nil {
+		t.Fatalf("EncodeJWKS: %v", err)
+	}
+	srv, err := NewServer(jwks)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL(), nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+
+	wClosed := &hijackResponseWriter{
+		header: make(http.Header),
+		conn:   errCloseConn{closeErr: net.ErrClosed},
+	}
+	(faultDisconnectMidBody{}).serve(wClosed, req, srv)
+	if !wClosed.hijacked {
+		t.Fatal("expected faultDisconnectMidBody to hijack response writer")
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close after conn.Close() returned net.ErrClosed: %v", err)
+	}
+	if len(srv.errs) != 0 {
+		t.Fatalf("srv.errs = %v, want empty", srv.errs)
+	}
+
+	// Non-disconnect close errors are still recorded.
+	srv2, err := NewServer(jwks)
+	if err != nil {
+		t.Fatalf("NewServer 2: %v", err)
+	}
+	req2, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv2.URL(), nil)
+	if err != nil {
+		t.Fatalf("NewRequest 2: %v", err)
+	}
+	wantErr := errors.New("unexpected close failure")
+	wErr := &hijackResponseWriter{
+		header: make(http.Header),
+		conn:   errCloseConn{closeErr: wantErr},
+	}
+	(faultDisconnectMidBody{}).serve(wErr, req2, srv2)
+	if err := srv2.Close(); !errors.Is(err, wantErr) {
+		t.Fatalf("srv2.Close err = %v, want %v", err, wantErr)
 	}
 }
 

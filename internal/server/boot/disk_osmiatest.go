@@ -3,12 +3,33 @@
 package boot
 
 import (
+	"encoding/base64"
+	"fmt"
 	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
+
+const testInitialShardMapEnv = "OSMIA_TEST_INITIAL_SHARD_MAP"
+
+func applyTestInitialShardMap(opts *node.Options, lookupEnv func(string) (string, bool)) error {
+	if lookupEnv == nil {
+		return nil
+	}
+	raw, ok := lookupEnv(testInitialShardMapEnv)
+	if !ok || raw == "" {
+		return nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		return fmt.Errorf("decode %s: %w", testInitialShardMapEnv, err)
+	}
+	opts.InitialShardMap = decoded
+	return nil
+}
 
 // faultStall is the disk fault that makes each sync on the disk block while
 // the fault is on, as on a disk that stalls.

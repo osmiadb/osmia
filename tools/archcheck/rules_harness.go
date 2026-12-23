@@ -105,6 +105,7 @@ var checkInternal = []string{
 	"dberr",
 	"environment/clock",
 	"environment/vfs",
+	"format/backupfmt",
 	"format/colpart",
 	"format/ids",
 	"format/keyspace",
@@ -159,6 +160,7 @@ const (
 // or root check package.
 var checkOracles = []string{
 	"test/harness/check/authcheck",
+	"test/harness/check/backupcheck",
 	"test/harness/check/consumercheck",
 	"test/harness/check/ddlcheck",
 	"test/harness/check/diskfullcheck",

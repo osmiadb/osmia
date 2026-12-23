@@ -3,6 +3,7 @@ package check
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/test/harness/check/backupcheck"
 	"github.com/osmiadb/osmia/test/harness/check/quiescecheck"
 )
 
@@ -10,4 +11,10 @@ import (
 // quiescecheck without adding mutable package variables to package check.
 func QuiesceSceneNames() []string {
 	return slices.Clone(quiescecheck.SceneNames)
+}
+
+// BackupSceneNames returns the OP-2 backup and restore scene names tracked by
+// backupcheck without adding mutable package variables to package check.
+func BackupSceneNames() []string {
+	return slices.Clone(backupcheck.SceneNames)
 }

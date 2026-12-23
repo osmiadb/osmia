@@ -296,7 +296,8 @@ func (a *shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	}
 	if effects.Drops {
 		// The pass of the retirement catches every Data Shard up with the
-		// drop of a Stream, Queue, Consumer, or Schedule, which Meta applied now.
+		// drop of a Stream, Queue, Consumer, Schedule, or TableDeleteRange
+		// span, which Meta applied now.
 		n.streamUpkeep.WakeRetirement()
 	}
 	if catalogChanged && sh != n.meta {

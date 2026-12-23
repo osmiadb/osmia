@@ -1,0 +1,458 @@
+package harness_test
+
+import (
+	"crypto/sha256"
+	"hash/crc32"
+	"io"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/backup"
+	"github.com/osmiadb/osmia/internal/backup/objstore"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/backupfmt"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/test/harness/check/backupcheck"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+)
+
+type integWALEntry struct {
+	meta  backupfmt.WalEntryMeta
+	entry logentry.Entry
+}
+
+func integShardMap(tenants int, epoch ids.ShardMapEpoch) shardmap.Map {
+	ranges := make([]shardmap.BucketRange, tenants)
+	var start uint16
+	base := keyspace.BucketCount / tenants
+	rem := keyspace.BucketCount % tenants
+	for i := range tenants {
+		w := base
+		if i < rem {
+			w++
+		}
+		ranges[i] = shardmap.BucketRange{
+			Start:   start,
+			End:     start + uint16(w),
+			ShardID: shardmap.DataShardID(i + 1),
+		}
+		start += uint16(w)
+	}
+	return shardmap.Map{Epoch: epoch, Ranges: ranges}
+}
+
+func buildIntegArchive(
+	t *testing.T,
+	dbID ids.DatabaseID,
+	sm shardmap.Map,
+	baseMut map[ids.ShardID][]logentry.Mutation,
+	walByShard map[ids.ShardID][]integWALEntry,
+	tBase, tSafe backupfmt.UnixNanos,
+) (*objstore.Mem, map[string][]byte) {
+	t.Helper()
+	ctx := t.Context()
+	store := objstore.NewMem()
+	objs := map[string][]byte{}
+	put := func(key backupfmt.ObjectKey, data []byte) {
+		if err := store.Put(ctx, key, data); err != nil {
+			t.Fatal(err)
+		}
+		objs[key.String()] = data
+	}
+
+	clk := clock.Real{}
+	ex := background.New(background.Options{Clock: clk, Stepped: true})
+	defer func() {
+		if err := ex.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	rawSM, err := shardmap.Marshal(sm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawID := dbID.Bytes()
+	crcTbl := crc32.MakeTable(crc32.Castagnoli)
+	shards := append([]ids.ShardID{shardmap.MetaID, shardmap.GlobalID}, sm.ActiveTenantShards()...)
+	var wms []backupfmt.ShardWatermark
+
+	for _, sid := range shards {
+		mem := vfs.NewMem()
+		m, err := statemachine.Open(mem, string(sid), statemachine.Options{
+			CatalogOnly: sid == shardmap.MetaID,
+			Tables:      kv.Options{Clock: clk, Executor: ex, Timeline: kv.InspectMode{}},
+			Streams:     stream.Options{Timeline: stream.InspectMode{}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var muts []logentry.Mutation
+		if sid == shardmap.MetaID {
+			muts = append(muts,
+				logentry.TablePut{Key: keyspace.ShardMapKey(), Value: rawSM},
+				logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: rawID[:]},
+			)
+		}
+		muts = append(muts, baseMut[sid]...)
+		if len(muts) > 0 {
+			enc, err := logentry.EncodeEntry(logentry.Entry{
+				LSN: 1, LeaderTime: time.Unix(0, int64(tBase)).UTC(), Mutations: muts,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Apply(1, enc); err != nil {
+				t.Fatal(err)
+			}
+		}
+		snap, err := m.TakeSnapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var bfiles []backupfmt.BaseFile
+		for _, f := range snap.Files() {
+			sr, err := snap.Open(f.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(sr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sum := sha256.Sum256(data)
+			objKey, err := backupfmt.ObjectBlobKey(sid, sum)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, err := backupfmt.EncodeEnvelope(dbID, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			put(objKey, env)
+			bfiles = append(bfiles, backupfmt.BaseFile{
+				Path: f.Path, SHA256: sum, Size: uint64(len(data)), CRC32C: crc32.Checksum(data, crcTbl),
+			})
+		}
+		if err := snap.Close(); err != nil {
+			t.Fatal(err)
+		}
+		baseLSN := m.AppliedLSN()
+		baseCat := m.CatalogVersion()
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		mPayload, err := backupfmt.EncodeBaseManifest(backupfmt.BaseManifest{
+			Version:        backupfmt.ManifestVersion,
+			DatabaseID:     dbID,
+			ShardID:        sid,
+			CheckpointLSN:  baseLSN,
+			CutTime:        tBase,
+			CatalogVersion: ids.CatalogVersion(baseCat),
+			ShardMapEpoch:  sm.Epoch,
+			Files:          bfiles,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mKey, err := backupfmt.BaseManifestKey(sid, baseLSN, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mEnv, err := backupfmt.EncodeEnvelope(dbID, mPayload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(mKey, mEnv)
+
+		shipped := baseLSN
+		for _, we := range walByShard[sid] {
+			enc, err := logentry.EncodeEntry(we.entry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			frame, err := backup.EncodeWALFrame(nil, we.meta, enc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wKey, err := backupfmt.WalSegmentKey(sid, we.meta.LSN, we.meta.LSN)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wEnv, err := backupfmt.EncodeEnvelope(dbID, frame)
+			if err != nil {
+				t.Fatal(err)
+			}
+			put(wKey, wEnv)
+			shipped = max(shipped, we.meta.LSN)
+		}
+		wms = append(wms, backupfmt.ShardWatermark{ShardID: sid, ShippedLSN: shipped, HighTime: tSafe})
+	}
+	writer, err := backupfmt.ParseWriterID("single")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wmPayload, err := backupfmt.EncodeNodeWatermarks(backupfmt.NodeWatermarks{
+		DatabaseID: dbID, WriterID: writer, Watermarks: wms,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wmKey, err := backupfmt.WatermarksKey(writer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wmEnv, err := backupfmt.EncodeEnvelope(dbID, wmPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(wmKey, wmEnv)
+	mPayload, err := backupfmt.EncodeMarker(backupfmt.Marker{DatabaseID: dbID, CreatedAt: tBase})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mEnv, err := backupfmt.EncodeEnvelope(dbID, mPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(backupfmt.MarkerKey(), mEnv)
+	return store, objs
+}
+
+// stageArchiveForClone stages the raw archive contents without applying
+// FixupRestore so ApplyPreStartFixup(FixupClone) runs once from the archive
+// baseline, matching backupcheck's single-fixup model.
+func stageArchiveForClone(t *testing.T, store objstore.Store, fsys vfs.FS, dir string) ([]ids.ShardID, ids.DatabaseID) {
+	t.Helper()
+	ctx := t.Context()
+	reader, err := backup.OpenSnapshotReader(ctx, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cerr := reader.Close(); cerr != nil {
+			t.Fatal(cerr)
+		}
+	}()
+	shards := reader.Shards()
+	for _, sid := range shards {
+		bases := reader.BaseManifests(sid)
+		if len(bases) == 0 {
+			t.Fatalf("shard %q has no base manifest", sid)
+		}
+		base := bases[len(bases)-1]
+		sdir := filepath.Join(dir, "shards", string(sid))
+		if err := vfs.MkdirAll(fsys, sdir); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range base.Files {
+			data, err := reader.ReadBaseObject(ctx, sid, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			full := filepath.Join(sdir, filepath.FromSlash(f.Path))
+			if err := vfs.MkdirAll(fsys, filepath.Dir(full)); err != nil {
+				t.Fatal(err)
+			}
+			fh, err := fsys.Create(full)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fh.Write(data); err != nil {
+				t.Fatal(err)
+			}
+			if err := fh.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return shards, reader.DatabaseID()
+}
+
+func TestBackupCheckAgainstRealBackupRestore(t *testing.T) {
+	ctx := t.Context()
+	oldID, err := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000501")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newID, err := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000502")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tBase := backupfmt.UnixNanos(time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC).UnixNano())
+	tCut := tBase + backupfmt.UnixNanos(10*time.Second)
+	tDeliver := tBase + backupfmt.UnixNanos(12*time.Second)
+	tSafe := tBase + backupfmt.UnixNanos(30*time.Second)
+
+	roleKey := append(append([]byte(nil), catalog.RoleSpan().Start...), 'r')
+	grantKey := append(append([]byte(nil), catalog.GrantSpan().Start...), 'g')
+	tokKey := append(append([]byte(nil), catalog.TokenSpan().Start...), 't')
+	issKey := append(append([]byte(nil), catalog.IssuerSpan().Start...), 'i')
+	hashKey := append(append([]byte(nil), catalog.TokenHashSpan().Start...), 'h')
+	authMuts := []logentry.Mutation{
+		logentry.TablePut{Key: roleKey, Value: []byte("role")},
+		logentry.TablePut{Key: grantKey, Value: []byte("grant")},
+		logentry.TablePut{Key: tokKey, Value: []byte("tok")},
+		logentry.TablePut{Key: issKey, Value: []byte("iss")},
+		logentry.TablePut{Key: hashKey, Value: []byte("hash")},
+	}
+
+	sm65 := integShardMap(65, 1)
+	srcTenant := keyspace.ForTenant(1, "snd")
+	dstTenant := keyspace.ForTenant(1, "dst")
+	evID := [16]byte{1, 3, 5, 7, 9, 11, 13, 15, 2, 4, 6, 8, 10, 12, 14, 16}
+	grp := outboxkey.OutboxGroup{Src: srcTenant, Dst: dstTenant, Target: 1}
+	pos := outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 1, EmitOrdinal: 0}
+	emitHour, ok := outboxkey.OutboxHour(ids.EpochMicros(tCut / 1000))
+	if !ok {
+		t.Fatal("OutboxHour failed")
+	}
+	metaKey, err := outboxkey.OutboxEntryKey(grp, pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaVal := outboxkey.EncodeOutboxEntry(outboxkey.OutboxEntry{
+		EventID: evID, EmittedAtMicros: ids.EpochMicros(tCut / 1000), EmitHour: emitHour,
+	})
+	payloadKey, err := outboxkey.OutboxPayloadKey(emitHour, grp, pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadVal, err := outboxkey.EncodeOutboxPayload(outboxkey.OutboxPayload{
+		EventID: evID, EmittedAtMicros: ids.EpochMicros(tCut / 1000), OriginShardID: shardmap.DataShardID(1), Columns: []byte("msg"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inboxKey, err := outboxkey.InboxDedupEventKey(dstTenant, evID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseMut := map[ids.ShardID][]logentry.Mutation{
+		shardmap.MetaID:          authMuts,
+		shardmap.GlobalID:        authMuts,
+		shardmap.DataShardID(65): authMuts,
+	}
+	wal := map[ids.ShardID][]integWALEntry{
+		shardmap.DataShardID(1): {{
+			meta: backupfmt.WalEntryMeta{LSN: 1, Time: tCut, ShardMapEpoch: 1},
+			entry: logentry.Entry{
+				LSN: 1, LeaderTime: time.Unix(0, int64(tCut)).UTC(), ShardMapEpoch: 1,
+				Mutations: []logentry.Mutation{
+					logentry.TablePut{Key: metaKey, Value: metaVal},
+					logentry.TablePut{Key: payloadKey, Value: payloadVal},
+					logentry.StreamAppend{Stream: 3, Position: 0, Events: [][]byte{[]byte("stream-ev")}},
+				},
+			},
+		}},
+		shardmap.DataShardID(2): {{
+			meta: backupfmt.WalEntryMeta{LSN: 1, Time: tDeliver, ShardMapEpoch: 1},
+			entry: logentry.Entry{
+				LSN: 1, LeaderTime: time.Unix(0, int64(tDeliver)).UTC(), ShardMapEpoch: 1,
+				Mutations: []logentry.Mutation{logentry.TablePut{Key: inboxKey, Value: []byte{1}}},
+			},
+		}},
+	}
+	store, objs := buildIntegArchive(t, oldID, sm65, baseMut, wal, tBase, tSafe)
+
+	t.Run("exact_cut_65_shards_and_outbox", func(t *testing.T) {
+		mem := vfs.NewMem()
+		rdir := "/restored/exact"
+		res, err := backup.Restore(ctx, backup.RestoreOptions{
+			FS: mem, Store: store, DataDir: rdir,
+			ToTime:  opt.Some(time.Unix(0, int64(tCut)).UTC()),
+			NewDBID: opt.Some(newID),
+		})
+		if err != nil {
+			t.Fatalf("backup.Restore: %v", err)
+		}
+		f := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: objs, RestoredFS: mem, RestoredDir: rdir,
+			Target: opt.Some(tCut), NewDBID: res.DatabaseID, Mode: backupcheck.ModeRestore{}, Findings: f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if vs := f.Violations(); len(vs) != 0 {
+			t.Fatalf("unexpected violations: %+v", vs)
+		}
+		scenes := f.Scenes()
+		for _, want := range []string{
+			backupcheck.SceneRestoreExactCut,
+			backupcheck.SceneRestoreOver64Shards,
+			backupcheck.SceneRestoreOutboxCausal,
+		} {
+			if scenes[want] == 0 {
+				t.Errorf("scene %q not recorded: %+v", want, scenes)
+			}
+		}
+	})
+
+	t.Run("quiesced", func(t *testing.T) {
+		mem := vfs.NewMem()
+		rdir := "/restored/quiesced"
+		res, err := backup.Restore(ctx, backup.RestoreOptions{
+			FS: mem, Store: store, DataDir: rdir,
+			ToTime:  opt.Some(time.Unix(0, int64(tCut)).UTC()),
+			Quiesce: true,
+			NewDBID: opt.Some(newID),
+		})
+		if err != nil {
+			t.Fatalf("backup.Restore --quiesce: %v", err)
+		}
+		pausedAt := ids.EpochMicrosOf(time.Unix(0, int64(tCut)).UTC())
+		f := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: objs, RestoredFS: mem, RestoredDir: rdir,
+			Target: opt.Some(tCut), NewDBID: res.DatabaseID, Mode: backupcheck.ModeRestoreQuiesced{PausedAt: pausedAt}, Findings: f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if vs := f.Violations(); len(vs) != 0 {
+			t.Fatalf("unexpected violations: %+v", vs)
+		}
+		if f.Scenes()[backupcheck.SceneRestoreQuiesced] == 0 {
+			t.Fatalf("expected %s recorded", backupcheck.SceneRestoreQuiesced)
+		}
+	})
+
+	t.Run("clone", func(t *testing.T) {
+		cloneStore, cloneObjs := buildIntegArchive(t, oldID, integShardMap(2, 1), map[ids.ShardID][]logentry.Mutation{
+			shardmap.MetaID:         authMuts,
+			shardmap.GlobalID:       authMuts,
+			shardmap.DataShardID(1): authMuts,
+		}, nil, tBase, tSafe)
+		mem := vfs.NewMem()
+		cdir := "/restored/clone"
+		shards, _ := stageArchiveForClone(t, cloneStore, mem, cdir)
+		pausedAt := ids.EpochMicrosOf(time.Unix(0, int64(tSafe)).UTC())
+		if _, err := backup.ApplyPreStartFixup(mem, cdir, shards, newID, backup.FixupClone{PausedAt: pausedAt}, clock.Real{}); err != nil {
+			t.Fatalf("ApplyPreStartFixup(FixupClone): %v", err)
+		}
+		f := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: cloneObjs, RestoredFS: mem, RestoredDir: cdir,
+			NewDBID: newID, Mode: backupcheck.ModeClone{PausedAt: pausedAt}, Findings: f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if vs := f.Violations(); len(vs) != 0 {
+			t.Fatalf("unexpected violations: %+v", vs)
+		}
+		if f.Scenes()[backupcheck.SceneRestoreClone] == 0 {
+			t.Fatalf("expected %s recorded", backupcheck.SceneRestoreClone)
+		}
+	})
+}

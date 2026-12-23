@@ -184,12 +184,16 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 // openNode also stops the process. Any other failure to open returns a
 // *server.StartupError.
 func openNode(ctx context.Context, d server.Deps, fsys vfs.FS, reg *metrics.Registry, ex *background.Executor, backupOpts *backup.Options) (*node.Node, error) {
-	n, err := node.Open(node.Options{
+	opts := node.Options{
 		FS: fsys, Dir: d.Config.DataDir, InMemory: d.Config.InMemory,
 		Clock: d.Clock, Metrics: reg, Stop: d.Halt.Stop, MemoryBudget: d.MemoryLimit, MemoryLimit: d.MemoryLimit,
 		Executor: ex, Logger: d.Logger, AuthEnabled: d.Config.Auth, NodeID: d.Config.NodeID, Quiesce: d.Config.Quiesce,
 		Backup: backupOpts,
-	})
+	}
+	if err := applyTestInitialShardMap(&opts, d.LookupEnv); err != nil {
+		return nil, server.NewStartupError(err)
+	}
+	n, err := node.Open(opts)
 	if err != nil {
 		if halt.Fatal(err) {
 			return nil, d.Halt.Stop(ctx, err)

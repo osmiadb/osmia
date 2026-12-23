@@ -36,6 +36,8 @@ type IO struct {
 	// and returns the path of the written token file without exposing the
 	// token value.
 	CreateAdminToken func(ctx context.Context, dataDir string) (tokenPath string, err error)
+	// Restore restores a database backup offline into a new data directory.
+	Restore func(ctx context.Context, req RestoreRequest) (RestoreResult, error)
 }
 
 // IsCommand says whether args, the arguments of the process without its
@@ -79,6 +81,8 @@ func built(cmd clidefs.Command) (builtCommand, bool) {
 		return dlqCommand(dlqRedrive), true
 	case clidefs.CommandDlqDelete.Name():
 		return dlqCommand(dlqDelete), true
+	case clidefs.CommandRestore.Name():
+		return builtCommand{run: runRestore, help: writeRestoreHelp}, true
 	case clidefs.CommandCreateAdminToken.Name():
 		return builtCommand{run: runCreateAdminToken, help: writeCreateAdminTokenHelp}, true
 	case clidefs.CommandReady.Name():

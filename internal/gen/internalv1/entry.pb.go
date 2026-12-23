@@ -54,6 +54,13 @@ type Entry struct {
 	// the KV and Stream layers, because the State Machine never alters state
 	// from shard_map_epoch.
 	ShardMapEpoch uint64 `protobuf:"varint,4,opt,name=shard_map_epoch,json=shardMapEpoch,proto3" json:"shard_map_epoch,omitempty"`
+	// The highest RefKV LSN referenced by this entry on a Data Shard, or unset
+	// when the entry referenced no SHARED snapshot.
+	//
+	// Skip: an old binary that skips this field applies the same mutations to
+	// the KV and Stream layers, because the State Machine never alters state
+	// from ref_lsn.
+	RefLsn        *uint64 `protobuf:"varint,5,opt,name=ref_lsn,json=refLsn,proto3,oneof" json:"ref_lsn,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -112,6 +119,13 @@ func (x *Entry) GetCatalogVersion() uint64 {
 func (x *Entry) GetShardMapEpoch() uint64 {
 	if x != nil {
 		return x.ShardMapEpoch
+	}
+	return 0
+}
+
+func (x *Entry) GetRefLsn() uint64 {
+	if x != nil && x.RefLsn != nil {
+		return *x.RefLsn
 	}
 	return 0
 }
@@ -625,13 +639,16 @@ var File_internal_v1_entry_proto protoreflect.FileDescriptor
 
 const file_internal_v1_entry_proto_rawDesc = "" +
 	"\n" +
-	"\x17internal/v1/entry.proto\x12\vinternal.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xc4\x01\n" +
+	"\x17internal/v1/entry.proto\x12\vinternal.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xee\x01\n" +
 	"\x05Entry\x12;\n" +
 	"\vleader_time\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"leaderTime\x12-\n" +
 	"\aeffects\x18\x02 \x03(\v2\x13.internal.v1.EffectR\aeffects\x12'\n" +
 	"\x0fcatalog_version\x18\x03 \x01(\x04R\x0ecatalogVersion\x12&\n" +
-	"\x0fshard_map_epoch\x18\x04 \x01(\x04R\rshardMapEpoch\"\xbf\x03\n" +
+	"\x0fshard_map_epoch\x18\x04 \x01(\x04R\rshardMapEpoch\x12\x1c\n" +
+	"\aref_lsn\x18\x05 \x01(\x04H\x00R\x06refLsn\x88\x01\x01B\n" +
+	"\n" +
+	"\b_ref_lsn\"\xbf\x03\n" +
 	"\x06Effect\x124\n" +
 	"\ttable_put\x18\x01 \x01(\v2\x15.internal.v1.TablePutH\x00R\btablePut\x12=\n" +
 	"\ftable_delete\x18\x02 \x01(\v2\x18.internal.v1.TableDeleteH\x00R\vtableDelete\x12@\n" +
@@ -709,6 +726,7 @@ func file_internal_v1_entry_proto_init() {
 	if File_internal_v1_entry_proto != nil {
 		return
 	}
+	file_internal_v1_entry_proto_msgTypes[0].OneofWrappers = []any{}
 	file_internal_v1_entry_proto_msgTypes[1].OneofWrappers = []any{
 		(*Effect_TablePut)(nil),
 		(*Effect_TableDelete)(nil),

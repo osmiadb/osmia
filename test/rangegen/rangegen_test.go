@@ -542,6 +542,7 @@ var readKeySpaceKinds = keys.NewTable(keys.Cases[readKeySpaceKind]{
 	InboxDedup:        readKSNone,
 	RetiredDedup:      readKSNone,
 	ControlState:      readKSNone,
+	DatabaseId:        readKSNone,
 })
 
 // directKeyspaceMismatches returns a finding for each physical keyspace

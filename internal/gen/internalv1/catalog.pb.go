@@ -2798,9 +2798,32 @@ type ControlState struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Whether PAUSE OUTBOX paused the delivery of the events of EMIT ASYNC
 	// INTO, and RESUME OUTBOX has not resumed it.
-	OutboxPaused  bool `protobuf:"varint,1,opt,name=outbox_paused,json=outboxPaused,proto3" json:"outbox_paused,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	OutboxPaused bool `protobuf:"varint,1,opt,name=outbox_paused,json=outboxPaused,proto3" json:"outbox_paused,omitempty"`
+	// Whether PAUSE BACKGROUND or --quiesce paused the autonomous background
+	// work of the instance, and RESUME BACKGROUND has not resumed it.
+	//
+	// Skip: an old binary does not read this field and drops it if it writes
+	// ControlState again, which is acceptable because the old binary does not
+	// implement instance-wide background quiesce.
+	BackgroundPaused bool `protobuf:"varint,2,opt,name=background_paused,json=backgroundPaused,proto3" json:"background_paused,omitempty"`
+	// The commit time of the last RESUME BACKGROUND that switched
+	// background_paused from true to false, in microseconds since the Unix
+	// epoch. Unset when background_paused has never been resumed.
+	//
+	// Skip: an old binary does not read this field and drops it if it writes
+	// ControlState again, which is acceptable because the old binary does not
+	// implement instance-wide background quiesce.
+	ScheduleResumeMicros *int64 `protobuf:"varint,3,opt,name=schedule_resume_micros,json=scheduleResumeMicros,proto3,oneof" json:"schedule_resume_micros,omitempty"`
+	// The commit time of the transition that set background_paused to true,
+	// in microseconds since the Unix epoch. Unset while background_paused is
+	// false.
+	//
+	// Skip: an old binary does not read this field and drops it if it writes
+	// ControlState again, which is acceptable because the old binary does not
+	// implement instance-wide background quiesce.
+	BackgroundPausedAtMicros *int64 `protobuf:"varint,4,opt,name=background_paused_at_micros,json=backgroundPausedAtMicros,proto3,oneof" json:"background_paused_at_micros,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *ControlState) Reset() {
@@ -2838,6 +2861,27 @@ func (x *ControlState) GetOutboxPaused() bool {
 		return x.OutboxPaused
 	}
 	return false
+}
+
+func (x *ControlState) GetBackgroundPaused() bool {
+	if x != nil {
+		return x.BackgroundPaused
+	}
+	return false
+}
+
+func (x *ControlState) GetScheduleResumeMicros() int64 {
+	if x != nil && x.ScheduleResumeMicros != nil {
+		return *x.ScheduleResumeMicros
+	}
+	return 0
+}
+
+func (x *ControlState) GetBackgroundPausedAtMicros() int64 {
+	if x != nil && x.BackgroundPausedAtMicros != nil {
+		return *x.BackgroundPausedAtMicros
+	}
+	return 0
 }
 
 var File_internal_v1_catalog_proto protoreflect.FileDescriptor
@@ -3064,9 +3108,14 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x02id\x18\x02 \x01(\x04R\x02id\"*\n" +
 	"\tIdCounter\x12\x1d\n" +
 	"\n" +
-	"highest_id\x18\x01 \x01(\x04R\thighestId\"3\n" +
+	"highest_id\x18\x01 \x01(\x04R\thighestId\"\x9a\x02\n" +
 	"\fControlState\x12#\n" +
-	"\routbox_paused\x18\x01 \x01(\bR\foutboxPaused*\x8e\x01\n" +
+	"\routbox_paused\x18\x01 \x01(\bR\foutboxPaused\x12+\n" +
+	"\x11background_paused\x18\x02 \x01(\bR\x10backgroundPaused\x129\n" +
+	"\x16schedule_resume_micros\x18\x03 \x01(\x03H\x00R\x14scheduleResumeMicros\x88\x01\x01\x12B\n" +
+	"\x1bbackground_paused_at_micros\x18\x04 \x01(\x03H\x01R\x18backgroundPausedAtMicros\x88\x01\x01B\x19\n" +
+	"\x17_schedule_resume_microsB\x1e\n" +
+	"\x1c_background_paused_at_micros*\x8e\x01\n" +
 	"\x0fConsumerStartAt\x12!\n" +
 	"\x1dCONSUMER_START_AT_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aCONSUMER_START_AT_EARLIEST\x10\x01\x12\x1c\n" +
@@ -3209,6 +3258,7 @@ func file_internal_v1_catalog_proto_init() {
 		(*Descriptor_Queue)(nil),
 		(*Descriptor_Schedule)(nil),
 	}
+	file_internal_v1_catalog_proto_msgTypes[23].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

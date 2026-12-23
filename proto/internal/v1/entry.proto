@@ -35,6 +35,13 @@ message Entry {
   // the KV and Stream layers, because the State Machine never alters state
   // from shard_map_epoch.
   uint64 shard_map_epoch = 4;
+  // The highest RefKV LSN referenced by this entry on a Data Shard, or unset
+  // when the entry referenced no SHARED snapshot.
+  //
+  // Skip: an old binary that skips this field applies the same mutations to
+  // the KV and Stream layers, because the State Machine never alters state
+  // from ref_lsn.
+  optional uint64 ref_lsn = 5;
 }
 
 // Effect is one absolute write. A build that finds a kind that it does not

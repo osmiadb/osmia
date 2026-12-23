@@ -145,7 +145,7 @@ func (c Class) Explain() bool { return classTable[c.i].explain }
 
 // All returns every kind, in the order of the list.
 func All() []Kind {
-	return []Kind{Select, Explain, Insert, Update, Delete, TruncateTable, SetAutoIncrement, Emit, Cancel, Ack, Nak, Defer, Term, InsertIntoDeadLetters, RedriveFromDeadLetters, DeleteFromDeadLetters, SeekConsumer, TruncateStream, TruncateQueue, TriggerSchedule, PurgeTenant, FenceTenant, UnfenceTenant, CreateSchema, DropSchema, CreateType, DropType, CreateTable, AlterTable, DropTable, CreateStream, AlterStream, DropStream, CreateQueue, AlterQueue, DropQueue, CreateConsumer, AlterConsumer, DropConsumer, CreateSchedule, AlterSchedule, DropSchedule, CreateRole, DropRole, Grant, Revoke, CreateToken, AlterToken, DropToken, CreateTokenIssuer, AlterTokenIssuer, DropTokenIssuer, StartJob, PauseJob, ResumeJob, KillJob, PauseConsumer, ResumeConsumer, PauseQueue, ResumeQueue, PauseSchedule, ResumeSchedule, PauseOutbox, ResumeOutbox, DropOutbox, KillQuery, AlterCluster, Begin, Commit, Rollback, ExtendOn}
+	return []Kind{Select, Explain, Insert, Update, Delete, TruncateTable, SetAutoIncrement, Emit, Cancel, Ack, Nak, Defer, Term, InsertIntoDeadLetters, RedriveFromDeadLetters, DeleteFromDeadLetters, SeekConsumer, TruncateStream, TruncateQueue, TriggerSchedule, PurgeTenant, FenceTenant, UnfenceTenant, CreateSchema, DropSchema, CreateType, DropType, CreateTable, AlterTable, DropTable, CreateStream, AlterStream, DropStream, CreateQueue, AlterQueue, DropQueue, CreateConsumer, AlterConsumer, DropConsumer, CreateSchedule, AlterSchedule, DropSchedule, CreateRole, DropRole, Grant, Revoke, CreateToken, AlterToken, DropToken, CreateTokenIssuer, AlterTokenIssuer, DropTokenIssuer, StartJob, PauseJob, ResumeJob, KillJob, PauseConsumer, ResumeConsumer, PauseQueue, ResumeQueue, PauseSchedule, ResumeSchedule, PauseOutbox, ResumeOutbox, PauseBackground, ResumeBackground, DropOutbox, KillQuery, AlterCluster, Begin, Commit, Rollback, ExtendOn}
 }
 
 // The kinds of the list, in the order of the list.
@@ -214,13 +214,15 @@ var (
 	ResumeSchedule         = Kind{62} // RESUME SCHEDULE
 	PauseOutbox            = Kind{63} // PAUSE OUTBOX
 	ResumeOutbox           = Kind{64} // RESUME OUTBOX
-	DropOutbox             = Kind{65} // DROP OUTBOX
-	KillQuery              = Kind{66} // KILL QUERY
-	AlterCluster           = Kind{67} // ALTER CLUSTER
-	Begin                  = Kind{68} // BEGIN
-	Commit                 = Kind{69} // COMMIT
-	Rollback               = Kind{70} // ROLLBACK
-	ExtendOn               = Kind{71} // EXTEND ON
+	PauseBackground        = Kind{65} // PAUSE BACKGROUND
+	ResumeBackground       = Kind{66} // RESUME BACKGROUND
+	DropOutbox             = Kind{67} // DROP OUTBOX
+	KillQuery              = Kind{68} // KILL QUERY
+	AlterCluster           = Kind{69} // ALTER CLUSTER
+	Begin                  = Kind{70} // BEGIN
+	Commit                 = Kind{71} // COMMIT
+	Rollback               = Kind{72} // ROLLBACK
+	ExtendOn               = Kind{73} // EXTEND ON
 )
 
 type kindEntry struct {
@@ -304,6 +306,8 @@ var kindTable = [...]kindEntry{
 	{name: "RESUME SCHEDULE", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "PAUSE OUTBOX", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "RESUME OUTBOX", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "PAUSE BACKGROUND", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "RESUME BACKGROUND", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "DROP OUTBOX", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: true},
 	{name: "KILL QUERY", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "ALTER CLUSTER", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
@@ -330,7 +334,7 @@ var classTable = [...]classEntry{
 }
 
 // Count is the number of the kinds of the list.
-const Count = 71
+const Count = 73
 
 // kindTable has one entry for each kind, after the entry of the zero Kind.
 var _ *[Count + 1]kindEntry = &kindTable
@@ -409,6 +413,8 @@ type Cases[V any] struct {
 	ResumeSchedule         V
 	PauseOutbox            V
 	ResumeOutbox           V
+	PauseBackground        V
+	ResumeBackground       V
 	DropOutbox             V
 	KillQuery              V
 	AlterCluster           V
@@ -490,13 +496,15 @@ func NewTable[V any](c Cases[V]) Table[V] {
 		62: c.ResumeSchedule,
 		63: c.PauseOutbox,
 		64: c.ResumeOutbox,
-		65: c.DropOutbox,
-		66: c.KillQuery,
-		67: c.AlterCluster,
-		68: c.Begin,
-		69: c.Commit,
-		70: c.Rollback,
-		71: c.ExtendOn,
+		65: c.PauseBackground,
+		66: c.ResumeBackground,
+		67: c.DropOutbox,
+		68: c.KillQuery,
+		69: c.AlterCluster,
+		70: c.Begin,
+		71: c.Commit,
+		72: c.Rollback,
+		73: c.ExtendOn,
 	}}
 }
 
@@ -636,18 +644,22 @@ func (k Kind) Match[R any](c Cases[R]) R {
 	case 64:
 		return c.ResumeOutbox
 	case 65:
-		return c.DropOutbox
+		return c.PauseBackground
 	case 66:
-		return c.KillQuery
+		return c.ResumeBackground
 	case 67:
-		return c.AlterCluster
+		return c.DropOutbox
 	case 68:
-		return c.Begin
+		return c.KillQuery
 	case 69:
-		return c.Commit
+		return c.AlterCluster
 	case 70:
-		return c.Rollback
+		return c.Begin
 	case 71:
+		return c.Commit
+	case 72:
+		return c.Rollback
+	case 73:
 		return c.ExtendOn
 	}
 	var zero R

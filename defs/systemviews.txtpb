@@ -18,6 +18,7 @@ views {
   columns { name: "in_memory" type: "BOOL" description: "Whether the server started with `--in-memory`" }
   columns { name: "memory_limit_bytes" type: "UINT64" nullable: true description: "The memory limit of the Go runtime, in bytes. `NULL` when there is no limit" }
   columns { name: "outbox_paused" type: "BOOL" description: "Whether `PAUSE OUTBOX` paused the delivery of the events of `EMIT ASYNC INTO`" }
+  columns { name: "background_paused" type: "BOOL" description: "Whether `PAUSE BACKGROUND` or `--quiesce` paused the background work of the instance" }
 }
 views {
   name: "cluster"

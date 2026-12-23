@@ -23,6 +23,7 @@
 //   - CatalogVersion: a version of the catalog. ShardMapEpoch: a version of
 //     the shard map.
 //   - ShardID: a shard. TraceID: the trace of a request. JobID: a job.
+//   - DatabaseID: a database instance (non-zero 16-byte UUID).
 //   - EpochMicros: a time, in microseconds since the Unix epoch.
 //     DurationMicros: a length of time, in microseconds.
 //

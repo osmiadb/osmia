@@ -71,6 +71,8 @@ var settleActionNames = statements.NewTable(statements.Cases[string]{
 	ResumeSchedule:         history.SettleTerm,
 	PauseOutbox:            history.SettleTerm,
 	ResumeOutbox:           history.SettleTerm,
+	PauseBackground:        history.SettleTerm,
+	ResumeBackground:       history.SettleTerm,
 	DropOutbox:             history.SettleTerm,
 	KillQuery:              history.SettleTerm,
 	AlterCluster:           history.SettleTerm,

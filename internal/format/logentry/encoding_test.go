@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // t0 is the leader time of the first entry of the tests.
@@ -51,10 +52,19 @@ func TestEncodeEntryAndDecodeEntryKeepTheEntry(t *testing.T) {
 			ShardMapEpoch:  7,
 			Mutations:      []logentry.Mutation{logentry.TablePut{Key: []byte("k1"), Value: []byte("v1")}},
 		}},
+		{"with ref LSN zero", logentry.Entry{
+			LeaderTime: t0,
+			RefLSN:     opt.Some(logentry.LSN(0)),
+		}},
+		{"with ref LSN set", logentry.Entry{
+			LeaderTime: t0,
+			RefLSN:     opt.Some(logentry.LSN(12345)),
+		}},
 		{"with max catalog version and shard map epoch", logentry.Entry{
 			LeaderTime:     t0,
 			CatalogVersion: ^logentry.LSN(0),
 			ShardMapEpoch:  ^ids.ShardMapEpoch(0),
+			RefLSN:         opt.Some(^logentry.LSN(0)),
 		}},
 		{"a range deletion from the empty key", logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{
 			logentry.TableDeleteRange{Upper: []byte{0}},
@@ -70,7 +80,7 @@ func TestEncodeEntryAndDecodeEntryKeepTheEntry(t *testing.T) {
 				t.Fatalf("DecodeEntry: %v", err)
 			}
 			e.LSN = 42
-			if !got.LeaderTime.Equal(e.LeaderTime) || got.LSN != e.LSN || got.CatalogVersion != e.CatalogVersion || got.ShardMapEpoch != e.ShardMapEpoch || !reflect.DeepEqual(got.Mutations, e.Mutations) {
+			if !got.LeaderTime.Equal(e.LeaderTime) || got.LSN != e.LSN || got.CatalogVersion != e.CatalogVersion || got.ShardMapEpoch != e.ShardMapEpoch || got.RefLSN != e.RefLSN || !reflect.DeepEqual(got.Mutations, e.Mutations) {
 				t.Errorf("DecodeEntry(EncodeEntry(e)) = %+v, want %+v", got, e)
 			}
 		})

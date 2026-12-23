@@ -739,6 +739,16 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 		adminOnly: true,
 		runSQL:    func(*testing.T, *authMatrixEnv) string { return "RESUME OUTBOX" },
 	},
+	PauseBackground: stmtControlSpec{
+		adminOnly: true,
+		wantOK:    connect.CodeUnimplemented,
+		runSQL:    func(*testing.T, *authMatrixEnv) string { return "PAUSE BACKGROUND" },
+	},
+	ResumeBackground: stmtControlSpec{
+		adminOnly: true,
+		wantOK:    connect.CodeUnimplemented,
+		runSQL:    func(*testing.T, *authMatrixEnv) string { return "RESUME BACKGROUND" },
+	},
 	DropOutbox: stmtControlSpec{
 		grants: []string{
 			"GRANT ANY TENANT ON TENANT TYPE tk_string TO %s",

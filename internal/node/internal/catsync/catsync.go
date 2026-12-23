@@ -621,7 +621,7 @@ func scheduleLiquidations(sh Shard, mutations []logentry.Mutation) ([]commitrequ
 	if err != nil {
 		return nil, err
 	}
-	ls, err := catalog.ScheduleLiquidations(v.Get, mutations)
+	ls, err := catalog.ScheduleLiquidations(v.Get, v.Scan, mutations)
 	err = errors.Join(err, v.Close())
 	if err != nil {
 		return nil, err

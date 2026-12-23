@@ -19,7 +19,7 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
    * `Query` RPC と `Watch` RPC は、読み取り専用である。どの文をどの RPC で送れるかは、[文の送り方](sql.ja.md#文の送り方)および[`Watch` とウォーターマーク](#watch-とウォーターマーク)にある。
    * 使える RPC は、プロトコルによって次の 3 段に分かれる。
      * gRPC（HTTP/2）は、すべての RPC に対応する。
-     * HTTP/JSON 補助口（Connect プロトコル。HTTP/1.1 と HTTP/2 の両方）は、単一 RPC（`ExecuteTx`［`read_only = true` の読み取り専用一括を含む］、`ExecuteCatalogTx`、`ApplyMigration`、`StartJob`、`ControlJob`、`Extend`、`Control`、`GetServerInfo`）と、単方向サーバーストリーミングの `Query` および `Watch` に対応する。サーバーストリーミングの応答は、Connect のストリーミングの形式で送る。
+     * HTTP/JSON 補助口（Connect プロトコル。HTTP/1.1 と HTTP/2 の両方）は、単一 RPC（`ExecuteTx`［`read_only = true` の読み取り専用一括を含む］、`ExecuteCatalogTx`、`ApplyMigration`、`StartJob`、`ControlJob`、`Extend`、`Control`、`GetServerInfo`）と、単方向サーバーストリーミングの `Query`、`Watch`、および `Clone` に対応する。サーバーストリーミングの応答は、Connect のストリーミングの形式で送る。
      * 双方向ストリーム（`Transaction`、`Consume`）は、gRPC 専用とする。HTTP/2 で gRPC 以外のプロトコルを使って呼ぶと、`UNIMPLEMENTED` で断る。`reason` は付けない。HTTP/1.1 で呼ぶと、HTTP の状態 505 で断る。どちらの場合も、リクエストは実行しない。
    * 認証トークンは gRPC メタデータまたは HTTP ヘッダの `Authorization: Bearer <token>` で渡す（[認証の方式](security.ja.md#認証の方式)）。
    * リクエストには、`traceparent` ヘッダ（W3C Trace Context）を付けられる（[エラーとログの突き合わせ](errors-and-logs.ja.md#エラーとログの突き合わせ)）。
@@ -109,6 +109,14 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
 * 書式は、[名前の規則](limits.ja.md#名前の規則)にある。合わない場合は、エラー（`INVALID_VALUE`）とする。切り詰めたり、文字を置き換えたりはしない。
 * `tag` には、処理の種類を表す名前を入れる。利用者の ID やリクエストの ID のように、リクエストごとに変わる値は入れない。種類が増えすぎた分は、文の統計で「その他」にまとまる（[区切りと上限](system-views.ja.md#区切りと上限)）。
 * `tag` は、実行の結果を変えない。冪等キーで比べるリクエストの中身にも含めない（[冪等キー](transactions.ja.md#冪等キーidempotency_key)）。
+
+## `Clone` RPC
+
+`Clone`（`rpc Clone(CloneRequest) returns (stream CloneResponse)`）は、稼働中のサーバーから全シャードの整合チェックポイントと追従 WAL を単方向サーバーストリーミングで取得する RPC である（[`osmia clone`](cli.ja.md#osmia-clone)、[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)）。
+
+* 必要な権限はテナントに縛られていない認証情報の `admin` ロールであり、テナントに縛られた JWT や非 `admin` の認証情報は `PERMISSION_DENIED` で断る（[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）。
+* `CloneResponse` は、`CloneHeader`、`CloneShardBegin`、`CloneFileChunk`（`offset`、`data`、`eof`、`crc32c`）、`CloneWalChunk`（`offset`、`data`、`eof`、`crc32c`）、および `CloneComplete`（`cut_lsns`、`cut_time_unix_nano`）の `oneof part` で構成する。ファイル本体と WAL エントリはどちらもチャンク分割して転送するため、トランザクション上限（`64 MiB`）のエントリも単一メッセージ上限を圧迫せずに送れる。
+* 同時実行上限（1 ノードあたり `1` 本）と中断条件（無進捗 `60` 秒、保持 WAL `4 GiB`、最古保持セグメント `55` 分）は[大きさと時間の上限](limits.ja.md#大きさと時間の上限)と[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)にある。実行中に別の `Clone` を受けた場合は `SERVER_BUSY` で断る。
 
 ## テスト用サービス
 

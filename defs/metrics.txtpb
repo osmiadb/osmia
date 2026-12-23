@@ -206,6 +206,12 @@ metrics {
   nodes: METRIC_NODES_META_LEADER
 }
 metrics {
+  name: "osmia_background_paused"
+  type: METRIC_TYPE_GAUGE
+  description: "1 while `PAUSE BACKGROUND` or `--quiesce` pauses the background work of the instance, otherwise 0"
+  nodes: METRIC_NODES_META_LEADER
+}
+metrics {
   name: "osmia_outbox_pending_events"
   type: METRIC_TYPE_GAUGE
   labels: "shard_id"

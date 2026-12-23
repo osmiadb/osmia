@@ -293,11 +293,12 @@ type ServerRow[V any] struct {
 	InMemory              V // in_memory BOOL
 	MemoryLimitBytes      V // memory_limit_bytes Nullable(UINT64)
 	OutboxPaused          V // outbox_paused BOOL
+	BackgroundPaused      V // background_paused BOOL
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r ServerRow[V]) Values() []V {
-	return []V{r.Version, r.FormatVersion, r.FeatureLevel, r.Finalized, r.MinDowngradeVersion, r.TzdataVersion, r.UnicodeVersion, r.DiskFreeBytes, r.DiskWriteStopBytes, r.DiskSpaceLow, r.BackupPendingWalBytes, r.BackupLag, r.InMemory, r.MemoryLimitBytes, r.OutboxPaused}
+	return []V{r.Version, r.FormatVersion, r.FeatureLevel, r.Finalized, r.MinDowngradeVersion, r.TzdataVersion, r.UnicodeVersion, r.DiskFreeBytes, r.DiskWriteStopBytes, r.DiskSpaceLow, r.BackupPendingWalBytes, r.BackupLag, r.InMemory, r.MemoryLimitBytes, r.OutboxPaused, r.BackgroundPaused}
 }
 
 // ClusterRow is a row of system.cluster, with one field for each column. The linter
@@ -1085,6 +1086,7 @@ var viewTable = [...]viewEntry{
 		{name: "in_memory", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether the server started with `--in-memory`"},
 		{name: "memory_limit_bytes", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The memory limit of the Go runtime, in bytes. `NULL` when there is no limit"},
 		{name: "outbox_paused", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether `PAUSE OUTBOX` paused the delivery of the events of `EMIT ASYNC INTO`"},
+		{name: "background_paused", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether `PAUSE BACKGROUND` or `--quiesce` paused the background work of the instance"},
 	}},
 	{name: "cluster", columns: []Column{
 		{name: "node_id", typeName: "STRING", typ: sqltypes.String, description: "The ID of the node"},

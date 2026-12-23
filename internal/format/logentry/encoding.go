@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // EncodeEntry encodes the leader time and the mutations of e. It does not
@@ -31,6 +32,9 @@ func EncodeEntry(e Entry) ([]byte, error) {
 		Effects:        make([]*internalv1.Effect, len(e.Mutations)),
 		CatalogVersion: uint64(e.CatalogVersion),
 		ShardMapEpoch:  uint64(e.ShardMapEpoch),
+	}
+	if refLSN, ok := e.RefLSN.Get(); ok {
+		msg.RefLsn = new(uint64(refLSN))
 	}
 	for i, eff := range e.Mutations {
 		var kind *internalv1.Effect
@@ -119,6 +123,9 @@ func DecodeEntry(lsn LSN, data []byte) (Entry, error) {
 		LeaderTime:     msg.LeaderTime.AsTime(),
 		CatalogVersion: LSN(msg.GetCatalogVersion()),
 		ShardMapEpoch:  ids.ShardMapEpoch(msg.GetShardMapEpoch()),
+	}
+	if msg.RefLsn != nil {
+		e.RefLSN = opt.Some(LSN(*msg.RefLsn))
 	}
 	if len(msg.Effects) > 0 {
 		e.Mutations = make([]Mutation, len(msg.Effects))

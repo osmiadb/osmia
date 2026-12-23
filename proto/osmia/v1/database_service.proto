@@ -46,6 +46,10 @@ service DatabaseService {
   // The version of the server, and the level of the features that clients can use.
   rpc GetServerInfo(GetServerInfoRequest) returns (GetServerInfoResponse);
 
+  // Streams a consistent checkpoint and trailing WAL of every shard for
+  // cloning into a new instance. Requires a non-tenant-scoped admin credential.
+  rpc Clone(CloneRequest) returns (stream CloneResponse);
+
 }
 
 message GetServerInfoRequest {}
@@ -394,4 +398,60 @@ message DeliveredMessage {
   repeated string caused_by = 15;  // The event IDs of the deliveries that the transaction of the event settled, in the order of their settlements.
   optional google.protobuf.Timestamp scheduled_at = 16;  // Set only for a tick of a Schedule.
   optional string trigger = 17;  // Set only for a tick of a Schedule.
+}
+
+message CloneRequest {}
+
+message CloneResponse {
+  oneof part {
+    CloneHeader header = 1;
+    CloneShardBegin shard_begin = 2;
+    CloneFileChunk file_chunk = 3;
+    CloneWalChunk wal_chunk = 4;
+    CloneComplete complete = 5;
+  }
+}
+
+message CloneHeader {
+  uint32 format_version = 1;
+  repeated string shard_ids = 2;
+}
+
+message CloneShardBegin {
+  string shard_id = 1;
+  uint64 checkpoint_lsn = 2;
+  int64 cut_time_unix_nano = 3;
+  uint64 catalog_version = 4;
+  uint64 shard_map_epoch = 5;
+  repeated CloneFileMeta files = 6;
+}
+
+message CloneFileMeta {
+  string path = 1;
+  uint64 size = 2;
+  uint32 crc32c = 3;
+  bytes sha256 = 4;
+}
+
+message CloneFileChunk {
+  string shard_id = 1;
+  string path = 2;
+  uint64 offset = 3;
+  bytes data = 4;
+  bool eof = 5;
+  uint32 crc32c = 6;
+}
+
+message CloneWalChunk {
+  string shard_id = 1;
+  uint64 lsn = 2;
+  uint64 offset = 3;
+  bytes data = 4;
+  bool eof = 5;
+  uint32 crc32c = 6;
+}
+
+message CloneComplete {
+  map<string, uint64> cut_lsns = 1;
+  int64 cut_time_unix_nano = 2;
 }

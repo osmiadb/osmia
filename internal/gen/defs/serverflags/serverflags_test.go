@@ -41,7 +41,7 @@ func TestSameAs(t *testing.T) {
 
 func TestAll(t *testing.T) {
 	all := All()
-	if len(all) != 17 || all[0].Name() != "--config" || all[16].Name() != "--in-memory" {
+	if len(all) != 18 || all[0].Name() != "--config" || all[17].Name() != "--quiesce" {
 		t.Errorf("All gives %d flags", len(all))
 	}
 	if KindLogLevel.String() != "log level" || Kind(0).String() != "" {

@@ -191,6 +191,7 @@ var outboxCheckKinds = keys.NewTable(keys.Cases[outboxCheckKind]{
 	InboxDedup:        outboxCheckIgnore,
 	RetiredDedup:      outboxCheckIgnore,
 	ControlState:      outboxCheckIgnore,
+	DatabaseId:        outboxCheckIgnore,
 })
 
 // checkOutbox checks that the keys of the outbox of the shard agree: every

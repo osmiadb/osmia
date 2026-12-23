@@ -81,6 +81,8 @@ func init() {
 		ResumeSchedule:         unbuilt,
 		PauseOutbox:            unbuilt,
 		ResumeOutbox:           unbuilt,
+		PauseBackground:        unbuilt,
+		ResumeBackground:       unbuilt,
 		DropOutbox:             controlOnly,
 		KillQuery:              unbuilt,
 		AlterCluster:           unbuilt,

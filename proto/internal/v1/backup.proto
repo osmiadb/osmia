@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+package internal.v1;
+
+// The messages of this file are the payloads stored at a backup destination.
+// Each payload is wrapped in the 32-byte object envelope and trailing CRC-32C
+// checksum before it is written.
+
+// Marker identifies the single database instance that owns a backup
+// destination.
+message Marker {
+  // The 16-byte database ID of the owning instance.
+  bytes database_id = 1;
+  // When the marker was created, in nanoseconds since the Unix epoch.
+  int64 created_at_unix_nano = 2;
+}
+
+// BaseFile describes one content-addressed file referenced by a BaseManifest.
+message BaseFile {
+  // The logical path of the file inside the shard directory.
+  string path = 1;
+  // The 32-byte SHA-256 digest of the payload bytes without the 32-byte
+  // object envelope.
+  bytes sha256 = 2;
+  // The payload size in bytes without the envelope header and trailer.
+  uint64 size = 3;
+  // The Castagnoli CRC-32C checksum of the payload bytes.
+  uint32 crc32c = 4;
+}
+
+// BaseManifest describes one base checkpoint of one shard.
+message BaseManifest {
+  // The version of the manifest format. The current version is 1.
+  uint32 manifest_version = 1;
+  // The 16-byte database ID of the instance that wrote the checkpoint.
+  bytes database_id = 2;
+  // The shard ID of the checkpoint (for example "meta", "global", "shard_1").
+  string shard_id = 3;
+  // The LSN of the checkpointed state.
+  uint64 checkpoint_lsn = 4;
+  // The monotonically increasing generation number of this base at
+  // checkpoint_lsn.
+  uint64 generation = 5;
+  // The leader time of the entry at checkpoint_lsn, in nanoseconds since the
+  // Unix epoch.
+  int64 cut_time_unix_nano = 6;
+  // The Meta catalog version reflected at checkpoint_lsn.
+  uint64 catalog_version = 7;
+  // The ShardMap epoch reflected at checkpoint_lsn.
+  uint64 shard_map_epoch = 8;
+  // The files that make up the checkpoint.
+  repeated BaseFile files = 9;
+}
+
+// WalEntryMeta holds the ordering and cross-shard consistency metadata for one
+// archived WAL entry.
+message WalEntryMeta {
+  // The LSN of the entry in its shard log.
+  uint64 lsn = 1;
+  // The leader time of the entry, in nanoseconds since the Unix epoch.
+  int64 time_unix_nano = 2;
+  // The Meta catalog version carried by the entry.
+  uint64 catalog_version = 3;
+  // The ShardMap epoch under which the entry was built.
+  uint64 shard_map_epoch = 4;
+  // The highest RefKV LSN referenced by the entry, or unset when the entry
+  // referenced no SHARED snapshot.
+  optional uint64 ref_lsn = 5;
+}
+
+// ShardWatermark records the contiguous shipped prefix of one shard written by
+// one node.
+message ShardWatermark {
+  // The shard ID.
+  string shard_id = 1;
+  // The highest contiguous LSN shipped by this writer for the shard.
+  uint64 shipped_lsn = 2;
+  // The closed upper-bound timestamp covered through shipped_lsn, in
+  // nanoseconds since the Unix epoch.
+  int64 high_time_unix_nano = 3;
+}
+
+// NodeWatermarks records the shard watermarks published by one backup writer.
+message NodeWatermarks {
+  // The 16-byte database ID of the instance.
+  bytes database_id = 1;
+  // The identifier of the backup writer that owns this watermark file.
+  string writer_id = 2;
+  // The watermarks of the shards led by this writer.
+  repeated ShardWatermark watermarks = 3;
+}

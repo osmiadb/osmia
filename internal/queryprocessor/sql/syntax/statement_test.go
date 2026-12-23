@@ -441,6 +441,8 @@ func TestStatementKinds(t *testing.T) {
 		{"RESUME SCHEDULE s", statements.ResumeSchedule},
 		{"PAUSE OUTBOX", statements.PauseOutbox},
 		{"RESUME OUTBOX", statements.ResumeOutbox},
+		{"PAUSE BACKGROUND", statements.PauseBackground},
+		{"RESUME BACKGROUND", statements.ResumeBackground},
 		{"DROP OUTBOX TO GLOBAL", statements.DropOutbox},
 		{"KILL QUERY $p1", statements.KillQuery},
 		{"ALTER CLUSTER FINALIZE UPGRADE", statements.AlterCluster},

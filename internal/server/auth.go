@@ -133,7 +133,8 @@ func authInterceptor(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) c
 				spec.Procedure == osmiav1connect.DatabaseServiceControlJobProcedure,
 				spec.Procedure == osmiav1connect.DatabaseServiceControlProcedure,
 				spec.Procedure == osmiav1connect.DatabaseServiceConsumeProcedure,
-				spec.Procedure == osmiav1connect.DatabaseServiceExtendProcedure:
+				spec.Procedure == osmiav1connect.DatabaseServiceExtendProcedure,
+				spec.Procedure == osmiav1connect.DatabaseServiceCloneProcedure:
 			default:
 				return dberr.NewMsg(reasons.PermissionDenied, dberr.Const("this RPC is not authorized"))
 			}

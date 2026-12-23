@@ -97,7 +97,7 @@ func (i Item) SameAs() (Item, bool) {
 
 // All returns every flag, in the order of the list.
 func All() []Item {
-	return []Item{Config, DataDir, Listen, TlsCert, TlsKey, Insecure, Auth, AdminToken, LogLevel, BackupUrl, BackupRetention, NodeId, RaftListen, RaftAdvertise, RaftPeers, RaftCa, InMemory}
+	return []Item{Config, DataDir, Listen, TlsCert, TlsKey, Insecure, Auth, AdminToken, LogLevel, BackupUrl, BackupRetention, NodeId, RaftListen, RaftAdvertise, RaftPeers, RaftCa, InMemory, Quiesce}
 }
 
 // The flags, in the order of the list.
@@ -119,4 +119,5 @@ var (
 	RaftPeers       = Item{f: fields{name: "--raft-peers", kind: KindPeers, description: "The members for the first formation of the cluster (`<node-id>=<address>`, separated by commas)"}}
 	RaftCa          = Item{f: fields{name: "--raft-ca", kind: KindPath, description: "The CA certificate that verifies the node-to-node mTLS in a high availability configuration"}}
 	InMemory        = Item{f: fields{name: "--in-memory", kind: KindBool, description: "Run only in memory (do not persist the data)", def: "false", hasDef: true}}
+	Quiesce         = Item{f: fields{name: "--quiesce", kind: KindBool, description: "Start with background work paused", def: "false", hasDef: true}}
 )

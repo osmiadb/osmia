@@ -235,6 +235,8 @@ var settleActions = statements.NewTable(statements.Cases[opt.Val[commitrequest.S
 	ResumeSchedule:         opt.None[commitrequest.SettleAction](),
 	PauseOutbox:            opt.None[commitrequest.SettleAction](),
 	ResumeOutbox:           opt.None[commitrequest.SettleAction](),
+	PauseBackground:        opt.None[commitrequest.SettleAction](),
+	ResumeBackground:       opt.None[commitrequest.SettleAction](),
 	DropOutbox:             opt.None[commitrequest.SettleAction](),
 	KillQuery:              opt.None[commitrequest.SettleAction](),
 	AlterCluster:           opt.None[commitrequest.SettleAction](),

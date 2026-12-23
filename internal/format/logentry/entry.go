@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // LSN is the log sequence number of a committed entry. The Journal gives
@@ -28,6 +29,9 @@ type Entry struct {
 	// ShardMapEpoch is the ShardMap epoch under which the leader built the
 	// entry, or 0 when unset.
 	ShardMapEpoch ids.ShardMapEpoch
+	// RefLSN is the highest RefKV LSN referenced by a Data Shard entry, or
+	// missing when the entry referenced no SHARED snapshot.
+	RefLSN opt.Val[LSN]
 	// Mutations are the absolute writes of the entry, in the order in which the
 	// State Machine applies them.
 	Mutations []Mutation

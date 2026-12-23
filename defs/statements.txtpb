@@ -428,6 +428,16 @@ statements {
   result {}
 }
 statements {
+  name: "PAUSE BACKGROUND"
+  class: "control"
+  result {}
+}
+statements {
+  name: "RESUME BACKGROUND"
+  class: "control"
+  result {}
+}
+statements {
   name: "DROP OUTBOX"
   class: "control"
   result {

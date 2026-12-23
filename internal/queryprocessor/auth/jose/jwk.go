@@ -212,6 +212,20 @@ type KeySet struct {
 // Len returns the number of usable signing keys in ks.
 func (ks KeySet) Len() int { return len(ks.keys) }
 
+// HasKeyID reports whether ks holds at least one usable signing key with kid.
+// An empty kid always returns false.
+func (ks KeySet) HasKeyID(kid string) bool {
+	if kid == "" {
+		return false
+	}
+	for _, k := range ks.keys {
+		if id, ok := k.kid.Get(); ok && id == kid {
+			return true
+		}
+	}
+	return false
+}
+
 // Match returns usable keys compatible with alg. When kid is Some(id), it
 // returns every usable key whose KeyID equals Some(id) and that is compatible
 // with alg. When kid is None, it returns a single-element slice if and only if

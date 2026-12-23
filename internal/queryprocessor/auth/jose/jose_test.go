@@ -1042,3 +1042,23 @@ func TestECDSASignatureRSBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestKeySetHasKeyID(t *testing.T) {
+	t.Parallel()
+	k1 := jwkstest.P256().WithKID("k1").WithAlg("ES256").PublicJWK()
+	k2 := jwkstest.RSA2048().WithAlg("RS256").PublicJWK()
+	ks := mustDecodeJWKS(t, mustEncodeJWKS(t, k1, k2))
+	if !ks.HasKeyID("k1") {
+		t.Fatal("HasKeyID(k1) = false, want true")
+	}
+	if ks.HasKeyID("k2") {
+		t.Fatal("HasKeyID(k2) = true, want false")
+	}
+	if ks.HasKeyID("") {
+		t.Fatal("HasKeyID(\"\") = true, want false")
+	}
+	var empty KeySet
+	if empty.HasKeyID("k1") {
+		t.Fatal("empty.HasKeyID(k1) = true, want false")
+	}
+}

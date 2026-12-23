@@ -138,7 +138,7 @@ var systemViewSpecs = systemviews.NewTable(systemviews.Cases[SystemViewSpec]{
 	StatementStats:   withCategory(notBuilt(nodeState), authz.Category2),
 	Tokens:           withCategory(metaOnly, authz.Category1B),
 	TokenIssuers:     withCategory(metaOnly, authz.Category1B),
-	TokenIssuerStats: withCategory(notBuilt(nodeState), authz.Category2),
+	TokenIssuerStats: withCategory(nodeState, authz.Category2),
 	Roles:            withCategory(metaOnly, authz.Category1B),
 	Grants:           withCategory(metaOnly, authz.Category1B),
 })

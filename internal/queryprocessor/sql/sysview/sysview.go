@@ -194,6 +194,18 @@ type Server struct {
 	// TokenLastUsed returns the node-local last_used_at timestamp recorded for
 	// static token id, if any. It is nil when token usage tracking is absent.
 	TokenLastUsed func(id ids.ObjectID) (time.Time, bool)
+	// TokenIssuerStats returns the node-local JWKS fetch status rows for
+	// registered token issuers. It is nil when no JWKS manager is attached.
+	TokenIssuerStats func() []TokenIssuerStat
+}
+
+// TokenIssuerStat is one node-local JWKS fetch status row for
+// system.token_issuer_stats.
+type TokenIssuerStat struct {
+	Name             string
+	NodeID           string
+	JwksFetchFailing bool
+	JwksFetchedAt    opt.Val[time.Time]
 }
 
 // Reader reads the rows of a view in a Context, each as its values in the
@@ -348,7 +360,7 @@ func (handlers) TokenIssuers(systemviews.View) systemviews.Reader[*Context, syst
 }
 
 func (handlers) TokenIssuerStats(systemviews.View) systemviews.Reader[*Context, systemviews.TokenIssuerStatsRow[types.Value]] {
-	return nil
+	return readTokenIssuerStats
 }
 
 func (handlers) Roles(systemviews.View) systemviews.Reader[*Context, systemviews.RolesRow[types.Value]] {

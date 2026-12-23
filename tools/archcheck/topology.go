@@ -33,6 +33,8 @@ var nodeExternalEnvelope = []string{
 	"queryprocessor/access",
 	"queryprocessor/access/codec",
 	"queryprocessor/access/colproj",
+	"queryprocessor/auth",
+	"queryprocessor/auth/jose",
 	"queryprocessor/authz",
 	"queryprocessor/catalog",
 	"queryprocessor/sql/sysview",

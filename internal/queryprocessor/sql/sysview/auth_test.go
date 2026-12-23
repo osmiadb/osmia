@@ -173,6 +173,29 @@ func TestAuthSystemViews(t *testing.T) {
 	if !spec.Built || spec.Category != authz.Category1B || spec.Source != catalog.SourceMetaOnly || !spec.AllowMode2 || spec.AllowMode1 || spec.AllowMode3 {
 		t.Errorf("unexpected system.token_issuers spec: %+v", spec)
 	}
+	// system.token_issuer_stats is built and sorted by (name, node_id).
+	if !catalog.SystemViewSpecOf(systemviews.TokenIssuerStats).Built {
+		t.Error("system.token_issuer_stats must be built")
+	}
+	if got := read(t, systemviews.TokenIssuerStats, c); len(got) != 0 {
+		t.Errorf("system.token_issuer_stats with nil callback = %v, want empty", got)
+	}
+	fetched := now.Add(45 * time.Minute)
+	c.Server.TokenIssuerStats = func() []TokenIssuerStat {
+		return []TokenIssuerStat{
+			{Name: "zeta", NodeID: "local", JwksFetchFailing: true, JwksFetchedAt: opt.None[time.Time]()},
+			{Name: "alpha", NodeID: "n2", JwksFetchFailing: false, JwksFetchedAt: opt.Some(fetched)},
+			{Name: "alpha", NodeID: "n1", JwksFetchFailing: true, JwksFetchedAt: opt.Some(now)},
+		}
+	}
+	wantStats := []string{
+		"'alpha' | 'n1' | TRUE | TIMESTAMP " + formatMicros(now) + " µs",
+		"'alpha' | 'n2' | FALSE | TIMESTAMP " + formatMicros(fetched) + " µs",
+		"'zeta' | 'local' | TRUE | NULL",
+	}
+	if got := read(t, systemviews.TokenIssuerStats, c); !slices.Equal(got, wantStats) {
+		t.Errorf("system.token_issuer_stats =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(wantStats, "\n"))
+	}
 }
 
 func formatMicros(t time.Time) string {

@@ -505,8 +505,8 @@ func TestAll35SystemViewCategories(t *testing.T) {
 		t.Fatalf("system.token_issuers = (%+v, %v), want Category1B + nil error", b.Sysviews, err)
 	}
 	bs, err := bindPriv(t, pc, "SELECT * FROM system.token_issuer_stats", Request{Query: true})
-	if reasonOf(err) != reasons.Unimplemented || len(bs.Sysviews) != 1 || bs.Sysviews[0].Category != authz.Category2 {
-		t.Fatalf("system.token_issuer_stats = (%+v, %v), want Category2 + UNIMPLEMENTED", bs.Sysviews, err)
+	if err != nil || len(bs.Sysviews) != 1 || bs.Sysviews[0].Category != authz.Category2 {
+		t.Fatalf("system.token_issuer_stats = (%+v, %v), want Category2 + nil error", bs.Sysviews, err)
 	}
 }
 

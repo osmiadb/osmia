@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
+	"github.com/osmiadb/osmia/internal/node/internal/jwks"
 	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
@@ -128,6 +130,15 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		stopCh:       make(chan struct{}),
 		o:            o,
 	}
+	n.jwks = jwks.New(jwks.Config{
+		Executor:      o.Executor,
+		Clock:         o.Clock,
+		Logger:        o.Logger,
+		StopOnFailure: n.stopOnFailure,
+	})
+	// Register before any journal apply, replay, or Lead so every catalog
+	// version > 0 reaches the JWKS manager.
+	n.catObservers.Register(n.jwks)
 	n.router = newNodeRouter(n)
 	allMachines := make([]*statemachine.Machine, len(n.shards))
 	dataMachines := make([]*statemachine.Machine, len(n.dataShards))
@@ -417,6 +428,7 @@ func startupNeedsCheckpoint(cl clusterLog, shards []*shardUnit) (bool, error) {
 }
 
 func (n *Node) server() sysview.Server {
+	nodeID := cmp.Or(n.o.NodeID, "local")
 	s := sysview.Server{
 		InMemory:           n.o.InMemory,
 		MemoryLimit:        n.o.MemoryLimit,
@@ -425,6 +437,19 @@ func (n *Node) server() sysview.Server {
 		ConsumerWorkers:    n.consumers.Workers,
 		OutboxLastError:    n.outbox.LastError,
 		TokenLastUsed:      n.tokenUsage.LastUsed,
+		TokenIssuerStats: func() []sysview.TokenIssuerStat {
+			stats := n.jwks.Stats(nodeID)
+			out := make([]sysview.TokenIssuerStat, len(stats))
+			for i, st := range stats {
+				out[i] = sysview.TokenIssuerStat{
+					Name:             st.Name.String(),
+					NodeID:           st.NodeID,
+					JwksFetchFailing: st.JwksFetchFailing,
+					JwksFetchedAt:    st.JwksFetchedAt,
+				}
+			}
+			return out
+		},
 	}
 	if !n.o.InMemory {
 		s.DiskFree = func() (opt.Val[uint64], error) {

@@ -196,6 +196,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/colbuild"
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
+	"github.com/osmiadb/osmia/internal/node/internal/jwks"
 	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
@@ -285,6 +286,9 @@ type Options struct {
 	// AuthEnabled controls whether Meta auth catalog snapshots report
 	// authentication as enabled.
 	AuthEnabled bool
+	// NodeID identifies this node in node-local system views. When empty,
+	// single-node views report "local".
+	NodeID string
 }
 
 type termState struct {
@@ -359,6 +363,7 @@ type Node struct {
 	refSrc         refkv.Source
 	uptime         *uptime.Tracker
 	catObservers   *catobserver.Registry
+	jwks           *jwks.Manager
 	tokenUsage     *tokenuse.Tracker
 	diskMon        *diskmon.Monitor
 	metricsAgg     *nodemetrics.Aggregator
@@ -959,7 +964,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 			err = errors.Join(err, fmt.Errorf("pass the committed entries to the state machine: %w", rerr))
 		}
 	}
-	err = errors.Join(err, n.checkpointer.Close(), n.columnar.Close(), n.diskMon.Close(), n.uptime.Close(), n.tokenUsage.Close())
+	err = errors.Join(err, n.checkpointer.Close(), n.columnar.Close(), n.diskMon.Close(), n.uptime.Close(), n.tokenUsage.Close(), n.jwks.Close())
 	if err == nil && checkpoint && n.durable {
 		if aerr := n.applyCommitted(); aerr != nil {
 			err = aerr

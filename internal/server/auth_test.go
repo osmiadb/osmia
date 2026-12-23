@@ -710,7 +710,9 @@ func (*stubTxServerStream) Send(*osmiav1.TransactionResponse) error {
 }
 
 func TestRunStepsChecksEvictErrOnBufferedFrames(t *testing.T) {
-	cs := conns.New()
+	cs := conns.New(clock.Monotonic)
+	h, _, _ := testHalter()
+	svc := &databaseService{d: Deps{Halt: h}}
 	evictErr := dberr.New(reasons.PermissionDenied, "revoked")
 
 	// Buffered Execute while evicted must return evictErr without calling tx.Execute.
@@ -724,7 +726,7 @@ func TestRunStepsChecksEvictErrOnBufferedFrames(t *testing.T) {
 			{Action: &osmiav1.TransactionRequest_Execute{Execute: &osmiav1.SqlStep{Sql: "INSERT INTO t (id) VALUES (1)"}}},
 			{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}}},
 		}}
-		end, err := runSteps(ts, stream, nil)
+		end, err := svc.runSteps(t.Context(), ts, stream, nil)
 		if end != queryprocessor.Rollback || !errors.Is(err, evictErr) {
 			t.Fatalf("buffered Execute = (%v, %v), want (Rollback, %v)", end, err, evictErr)
 		}
@@ -740,7 +742,7 @@ func TestRunStepsChecksEvictErrOnBufferedFrames(t *testing.T) {
 		stream := &stubTxServerStream{msgs: []*osmiav1.TransactionRequest{
 			{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}}},
 		}}
-		end, err := runSteps(ts, stream, nil)
+		end, err := svc.runSteps(t.Context(), ts, stream, nil)
 		if end != queryprocessor.Rollback || !errors.Is(err, evictErr) {
 			t.Fatalf("buffered CommitTx = (%v, %v), want (Rollback, %v)", end, err, evictErr)
 		}
@@ -878,7 +880,7 @@ func TestEvictStreamAndConsumeHaltOnDeadlineError(t *testing.T) {
 	// evictStream halts when Stream.Evict returns a deadline error.
 	{
 		h, logBuf, codes := testHalter()
-		cs := conns.New()
+		cs := conns.New(clock.Monotonic)
 		svc := newDatabaseService(Deps{Halt: h, Clock: clock.Real{}}, nil, lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: config.Config{}, Logger: nil, Halt: h, Conns: cs}), cs, consumegate.New(0), session.New(clock.Real{}))
 		fw := &failingReadDeadlineWriter{header: http.Header{}, readErr: readErr}
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://pipe/tx", nil)
@@ -895,7 +897,7 @@ func TestEvictStreamAndConsumeHaltOnDeadlineError(t *testing.T) {
 	// Consume halts when AttachConsume after EndConsumes returns a deadline error.
 	{
 		h, logBuf, codes := testHalter()
-		cs := conns.New()
+		cs := conns.New(clock.Monotonic)
 		if err := cs.EndConsumes(); err != nil {
 			t.Fatalf("EndConsumes: %v", err)
 		}
@@ -926,7 +928,7 @@ func TestTenantScopedEntryCapReturnsPermissionDeniedBeforeObjectLookup(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		cs := conns.New()
+		cs := conns.New(clock.Monotonic)
 		sessions := session.New(clk)
 		snap := stubAuthSnap{enabled: true}
 		sessions.SeedSnapshot(snap)
@@ -1065,7 +1067,7 @@ func TestAuthInterceptorDescriptorCoverageAndDefaultDeny(t *testing.T) {
 		Config: config.Config{Auth: true},
 		Logger: logging.New(io.Discard, slog.LevelError),
 		Halt:   h,
-		Conns:  conns.New(),
+		Conns:  conns.New(clock.Monotonic),
 	})
 	gate.Attach(nil, nil, nil, &stubAuthBackend{snap: stubAuthSnap{
 		enabled: true,

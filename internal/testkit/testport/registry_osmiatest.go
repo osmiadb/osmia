@@ -207,6 +207,12 @@ var registry = []Entry{
 	{Name: DiskFullReclaimAdmitted, GoIdent: "DiskFullReclaimAdmitted", Kind: PortScene, Description: "A reclaiming or exempt client write commits while free disk space is below disk_write_stop_bytes"},
 	{Name: ScheduleBlockedDiskFull, GoIdent: "ScheduleBlockedDiskFull", Kind: PortScene, Description: "The Adjudicator records blocked_reason = 'DISK_FULL' on a due Schedule without firing or skipping ticks while DISK_FULL is active"},
 	{Name: ScheduleSkipsWhenDiskFull, GoIdent: "ScheduleSkipsWhenDiskFull", Kind: PortDefect, Description: "The automatic firing of a Schedule while DISK_FULL is active counts scheduled times as 'MISSED' instead of waiting with blocked_reason = 'DISK_FULL'"},
+	{Name: AuthStreamEvictedOnTokenChange, GoIdent: "AuthStreamEvictedOnTokenChange", Kind: PortScene, Description: "The session registry evicts an active authenticated stream because its credential failed live verification after a catalog change"},
+	{Name: AuthStreamEvictedOnExpiry, GoIdent: "AuthStreamEvictedOnExpiry", Kind: PortScene, Description: "The session registry evicts an active authenticated stream because its credential expired"},
+	{Name: AuthConsumeEvictedOnRevoke, GoIdent: "AuthConsumeEvictedOnRevoke", Kind: PortScene, Description: "The session registry evicts an active Consume stream because its live authorization recheck failed after a catalog change"},
+	{Name: AuthCommitDeniedAfterRevoke, GoIdent: "AuthCommitDeniedAfterRevoke", Kind: PortScene, Description: "Live commit authorization denies a commit with PERMISSION_DENIED after privileges were revoked"},
+	{Name: AuthReplayDenied, GoIdent: "AuthReplayDenied", Kind: PortScene, Description: "Idempotency replay authorization denies a recorded key with PERMISSION_DENIED"},
+	{Name: AuthDropOutboxAudited, GoIdent: "AuthDropOutboxAudited", Kind: PortScene, Description: "DROP OUTBOX emits at least one audit log event for discarded events"},
 }
 
 // retired holds the names that entries of the registry had before, and that

@@ -18,25 +18,34 @@
 //     Consume streams.
 //   - consumes closes at most once in EndConsumes (guarded by consumesDone).
 //     consumeReqs holds every active *consumeState registered before
-//     EndConsumes; EndConsumes closes consumes, expires deadlines, records
-//     stopCause on streams not already evicted, clears consumeReqs, and
-//     invokes cancellation callbacks after releasing mu, so every unblocked
-//     Receive, Send, or Worker.Next observes consumes closed without lock
-//     inversion.
+//     EndConsumes; EndConsumes closes consumes, expires read deadlines, arms
+//     bounded future write deadlines via Stream.armWriteDeadlineLocked while
+//     sending, records stopCause on streams not already evicted, clears
+//     consumeReqs, and invokes cancellation callbacks after releasing mu, so
+//     every unblocked Receive, Send, or Worker.Next observes consumes closed
+//     without lock inversion.
 //   - request.done becomes true under mu in remove before ServeHTTP returns.
 //     Stream.Evict and AttachConsume skip ResponseController deadline calls
 //     once request.done is true so HTTP/2 never dereferences a cleared writer
 //     state and HTTP/1.1 never touches a reused connection.
 //   - Stream.Evict records the first non-nil eviction error monotonically
-//     under mu, expires the stream read deadline (and its write deadline only
-//     while sending) when !request.done, cancels the stream context after
-//     releasing mu, and returns any joined deadline error.
+//     under mu, expires the stream read deadline immediately, arms a bounded
+//     future write deadline of EvictWriteGrace via armWriteDeadlineLocked
+//     when !request.done, cancels the stream context after releasing mu, and
+//     returns any joined deadline error. Both Stream.Evict and
+//     Conns.EndConsumes share armWriteDeadlineLocked so neither overwrites
+//     an already-armed deadline and neither passes a past write deadline,
+//     avoiding Go HTTP/2's synchronous RST_STREAM(INTERNAL_ERROR) when firing
+//     between stream.Send returning nil and EndSend.
 //   - Stream.kind holds the sealed *txState or *consumeState variant, keeping
 //     Consume stopCause solely on *consumeState. Stream.BeginSend refuses to
 //     start a send after eviction (or after EndConsumes for a *consumeState)
-//     without setting sending or expiring the write deadline. Stream.EndSend
-//     clears sending without resetting the write deadline, so an expired write
-//     deadline continues to unblock buffered HTTP/2 DATA bytes.
+//     without setting sending or setting a write deadline. Stream.EndSend
+//     clears sending; when sendErr is nil and Evict or EndConsumes armed the
+//     write deadline while sending was true, EndSend clears the write deadline
+//     so trailing gRPC status frames are delivered cleanly, whereas a non-nil
+//     sendErr leaves the write deadline armed so stalled HTTP/2 DATA bytes
+//     still unblock.
 package conns
 
 import (
@@ -47,12 +56,15 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/environment/clock"
 )
 
 // Conns tracks HTTP connections, active non-Consume requests, and active
 // Consume streams. Its methods are safe for concurrent use.
 type Conns struct {
 	mu   sync.Mutex
+	now  func() time.Time
 	open map[net.Conn]*connection
 	// accepted counts the requests in progress that came before Stop,
 	// except the streams of Consume.
@@ -122,12 +134,13 @@ func (c *consumeState) stopErr(consumesDone bool) error {
 // and monotonic error reporting. All fields are unexported and guarded by
 // cs.mu.
 type Stream struct {
-	cs       *Conns
-	req      *request
-	cancel   context.CancelCauseFunc
-	kind     streamKind
-	sending  bool
-	evictErr error
+	cs               *Conns
+	req              *request
+	cancel           context.CancelCauseFunc
+	kind             streamKind
+	sending          bool
+	writeDeadlineSet bool
+	evictErr         error
 }
 
 // Cancel cancels the stream context with err without marking an eviction.
@@ -135,10 +148,34 @@ func (s *Stream) Cancel(err error) {
 	s.cancel(err)
 }
 
+// EvictWriteGrace is the delay after Stream.Evict or Conns.EndConsumes before
+// an active stream.Send hits its write deadline and resets the HTTP/2 stream.
+// Using a bounded future deadline outlives the in-process gap between
+// stream.Send returning nil and EndSend clearing the deadline, avoiding Go
+// HTTP/2's synchronous RST_STREAM(INTERNAL_ERROR) on past write deadlines,
+// while still unblocking flow-stalled evictions and SIGTERM drains promptly.
+const EvictWriteGrace = 50 * time.Millisecond
+
+// armWriteDeadlineLocked schedules a bounded future write deadline once while
+// s is actively sending on an unfinished HTTP request. Callers must hold
+// s.cs.mu. It never overwrites an already-armed deadline and never sets a past
+// deadline.
+func (s *Stream) armWriteDeadlineLocked(label string) error {
+	if !s.sending || s.req == nil || s.req.done || s.writeDeadlineSet {
+		return nil
+	}
+	if werr := s.req.rc.SetWriteDeadline(s.cs.now().Add(EvictWriteGrace)); werr != nil {
+		return fmt.Errorf("%s: %w", label, werr)
+	}
+	s.writeDeadlineSet = true
+	return nil
+}
+
 // Evict records err monotonically if no eviction or stop error is already set,
-// expires the stream read deadline (and write deadline while inside Send) if
-// the HTTP handler has not returned, cancels the stream context outside
-// Conns.mu, and returns any deadline error.
+// expires the stream read deadline immediately (and schedules a future write
+// deadline of EvictWriteGrace while inside Send) if the HTTP handler has not
+// returned, cancels the stream context outside Conns.mu, and returns any
+// deadline error.
 func (s *Stream) Evict(err error) error {
 	if err == nil {
 		return nil
@@ -154,10 +191,8 @@ func (s *Stream) Evict(err error) error {
 		if rerr := s.req.rc.SetReadDeadline(past); rerr != nil {
 			derr = errors.Join(derr, fmt.Errorf("evict the reads of a stream: %w", rerr))
 		}
-		if s.sending {
-			if werr := s.req.rc.SetWriteDeadline(past); werr != nil {
-				derr = errors.Join(derr, fmt.Errorf("evict the writes of a stream: %w", werr))
-			}
+		if werr := s.armWriteDeadlineLocked("evict the writes of a stream"); werr != nil {
+			derr = errors.Join(derr, werr)
 		}
 	}
 	s.cs.mu.Unlock()
@@ -189,13 +224,24 @@ func (s *Stream) BeginSend() error {
 	return nil
 }
 
-// EndSend clears the sending state set by BeginSend without resetting
-// SetWriteDeadline so an expired write deadline continues to unblock buffered
-// HTTP/2 DATA bytes.
-func (s *Stream) EndSend() {
+// EndSend clears the sending state set by BeginSend. When sendErr is nil and
+// Evict or EndConsumes armed the write deadline while sending was true,
+// EndSend clears the write deadline so trailing status frames can be written
+// instead of aborting the HTTP/2 stream with INTERNAL_ERROR. When sendErr is
+// non-nil, the armed write deadline stays set so flow-stalled HTTP/2 DATA
+// bytes unblock when EvictWriteGrace elapses.
+func (s *Stream) EndSend(sendErr error) error {
 	s.cs.mu.Lock()
 	s.sending = false
+	var derr error
+	if sendErr == nil && s.writeDeadlineSet && s.req != nil && !s.req.done {
+		s.writeDeadlineSet = false
+		if werr := s.req.rc.SetWriteDeadline(time.Time{}); werr != nil {
+			derr = fmt.Errorf("clear the write deadline of a stream: %w", werr)
+		}
+	}
 	s.cs.mu.Unlock()
+	return derr
 }
 
 // request is a request in progress.
@@ -214,9 +260,15 @@ type (
 	requestKey struct{}
 )
 
-// New returns an empty Conns tracker.
-func New() *Conns {
+// New returns an empty Conns tracker that reads monotonic time via now when
+// scheduling EvictWriteGrace write deadlines. If now is nil, New uses
+// clock.Monotonic.
+func New(now func() time.Time) *Conns {
+	if now == nil {
+		now = clock.Monotonic
+	}
 	return &Conns{
+		now:         now,
 		open:        map[net.Conn]*connection{},
 		consumes:    make(chan struct{}),
 		consumeReqs: map[*request]*consumeState{},
@@ -375,11 +427,12 @@ func (cs *Conns) AttachConsume(ctx context.Context, stopCause error) (consumeCtx
 }
 
 // EndConsumes ends the streams of Consume: it closes the channel returned by
-// AttachConsume, expires the reads of each stream, expires the writes only of
-// streams currently inside stream.Send so streams blocked in HTTP/2 flow
-// control unblock without breaking LEADER_UNAVAILABLE trailers on idle or
-// pre-SubscribeInit streams, and cancels each Consume context that was not
-// already evicted.
+// AttachConsume, expires the reads of each stream, schedules a bounded future
+// write deadline of EvictWriteGrace (without overwriting an already-armed
+// deadline) only for streams currently inside stream.Send so streams blocked
+// in HTTP/2 flow control unblock without breaking LEADER_UNAVAILABLE trailers
+// on idle streams, pre-SubscribeInit streams, or streams whose Send just
+// returned nil, and cancels each Consume context that was not already evicted.
 func (cs *Conns) EndConsumes() error {
 	type consumeStop struct {
 		cancel context.CancelCauseFunc
@@ -401,10 +454,8 @@ func (cs *Conns) EndConsumes() error {
 		if err := req.rc.SetReadDeadline(past); err != nil {
 			errs = append(errs, fmt.Errorf("end the reads of a stream of Consume: %w", err))
 		}
-		if s.sending {
-			if err := req.rc.SetWriteDeadline(past); err != nil {
-				errs = append(errs, fmt.Errorf("end the writes of a stream of Consume: %w", err))
-			}
+		if err := s.armWriteDeadlineLocked("end the writes of a stream of Consume"); err != nil {
+			errs = append(errs, err)
 		}
 		if s.evictErr == nil {
 			s.evictErr = st.stopCause

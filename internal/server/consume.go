@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/wirevalue"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
+	"github.com/osmiadb/osmia/internal/server/internal/session"
 )
 
 // Consume attaches the stream to a Consumer, a Queue, or a Schedule as a
@@ -51,7 +52,7 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	if derr != nil {
 		return s.d.Halt.Stop(ctx, derr)
 	}
-	unreg, err := s.registerStream(ctx, cs, nil, nil)
+	unreg, err := s.registerStream(ctx, session.StreamConsume, cs, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -113,7 +114,7 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	binding := delivery.LoopbackBinding(evict)
 	if lpOpt.IsSome() {
 		binding = delivery.RegisteredBinding(func(fail func(error), recheck func(auth.LivePrincipal) error) (func(), error) {
-			u, rerr := s.registerStream(ctx, cs, fail, recheck)
+			u, rerr := s.registerStream(ctx, session.StreamConsume, cs, fail, recheck)
 			if rerr != nil {
 				regErr = rerr
 				return nil, rerr
@@ -144,7 +145,10 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	}
 	defer w.Close()
 	info := w.Info()
-	if err := sendConsume(cs, stream, stopped, &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Subscribed{Subscribed: &osmiav1.SubscribeResult{Target: info.Target, MaxDeliver: info.MaxDeliver}}}); err != nil {
+	if err := s.sendConsume(ctx, cs, stream, stopped, &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Subscribed{Subscribed: &osmiav1.SubscribeResult{Target: info.Target, MaxDeliver: info.MaxDeliver}}}); err != nil {
+		if s.d.Halt.Stopping() {
+			return err
+		}
 		if werr := w.Err(); werr != nil {
 			return s.recordIfAuthFailure(werr)
 		}
@@ -180,7 +184,10 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 			}
 			return s.recordIfAuthFailure(err)
 		}
-		if err := sendConsume(cs, stream, stopped, &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Message{Message: deliveredMessage(d)}}); err != nil {
+		if err := s.sendConsume(ctx, cs, stream, stopped, &osmiav1.ConsumeResponse{Result: &osmiav1.ConsumeResponse_Message{Message: deliveredMessage(d)}}); err != nil {
+			if s.d.Halt.Stopping() {
+				return err
+			}
 			if werr := w.Err(); werr != nil {
 				return s.recordIfAuthFailure(werr)
 			}
@@ -189,12 +196,11 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	}
 }
 
-func sendConsume(cs *conns.Stream, stream osmiav1connect.DatabaseServiceConsumeServerStream, stopped <-chan struct{}, msg *osmiav1.ConsumeResponse) error {
-	if err := cs.BeginSend(); err != nil {
+func (s *databaseService) sendConsume(ctx context.Context, cs *conns.Stream, stream osmiav1connect.DatabaseServiceConsumeServerStream, stopped <-chan struct{}, msg *osmiav1.ConsumeResponse) error {
+	sent, err := s.sendOnStream(ctx, cs, func() error { return stream.Send(msg) })
+	if !sent {
 		return err
 	}
-	err := stream.Send(msg)
-	cs.EndSend()
 	if err != nil {
 		if cause := cs.EvictErr(); cause != nil {
 			return cause

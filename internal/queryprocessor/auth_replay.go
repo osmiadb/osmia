@@ -343,6 +343,7 @@ func (a authorizer) checkReplayAuth(ctx context.Context, principal authz.Princip
 	lifecycleOnly, cerr := checkEntry(entry, lp, tn)
 	if cerr != nil {
 		if de, isDB := errors.AsType[*dberr.Error](cerr); isDB && de.Reason() == reasons.PermissionDenied {
+			testport.Scene(testport.AuthReplayDenied)
 			return interactive.ReplayAuthDenied(errRecordedReplayDenied()), nil
 		}
 		return nil, cerr
@@ -355,6 +356,7 @@ func (a authorizer) checkReplayAuth(ctx context.Context, principal authz.Princip
 		if lp.Principal().Scope().IsUnbound() && slices.Contains(lp.ExpandedRoles(), authz.RoleAdmin()) {
 			return interactive.ReplayAuthAllowed(), nil
 		}
+		testport.Scene(testport.AuthReplayDenied)
 		return interactive.ReplayAuthDenied(errRecordedReplayDenied()), nil
 	}
 	if perr := checkPrivilegeEntries(lp, scan, tn, isCatalog, lifecycleOnly, true, privs); perr != nil {
@@ -362,6 +364,7 @@ func (a authorizer) checkReplayAuth(ctx context.Context, principal authz.Princip
 			return interactive.ReplayAuthUnauth(perr), nil
 		}
 		if de, isDB := errors.AsType[*dberr.Error](perr); isDB && de.Reason() == reasons.PermissionDenied {
+			testport.Scene(testport.AuthReplayDenied)
 			return interactive.ReplayAuthDenied(errRecordedReplayDenied()), nil
 		}
 		return nil, perr
@@ -393,12 +396,19 @@ func (a authorizer) verifyCommitAuth(ctx context.Context, principal authz.Princi
 	}
 	lifecycleOnly, cerr := checkEntry(entry, lp, tn)
 	if cerr != nil {
+		if de, isDB := errors.AsType[*dberr.Error](cerr); isDB && de.Reason() == reasons.PermissionDenied {
+			testport.Scene(testport.AuthCommitDeniedAfterRevoke)
+		}
 		return nil, cerr
 	}
 	if lifecycleOnly && nonLifecycle {
+		testport.Scene(testport.AuthCommitDeniedAfterRevoke)
 		return nil, dberr.NewMsg(reasons.PermissionDenied, dberr.Const("credential is authorized only for tenant lifecycle statements"))
 	}
 	if perr := checkPrivilegeEntries(lp, scan, tn, isCatalog, lifecycleOnly, false, privs); perr != nil {
+		if de, isDB := errors.AsType[*dberr.Error](perr); isDB && de.Reason() == reasons.PermissionDenied {
+			testport.Scene(testport.AuthCommitDeniedAfterRevoke)
+		}
 		return nil, perr
 	}
 	return lp.DirectRoles(), nil

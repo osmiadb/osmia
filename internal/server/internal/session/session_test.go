@@ -94,7 +94,7 @@ func TestRegisterStreamReverifiesUnderMutexAndSeedDoesNotOverwrite(t *testing.T)
 	p2, te2 := makePrincipal(t, 2, "t2", 1, authz.RoleReadAll(), opt.Some(now.Add(time.Minute)))
 
 	// Nil snapshot fails with LEADER_UNAVAILABLE.
-	if _, err := r.RegisterStream(p1, now, nil, nil); err == nil {
+	if _, err := r.RegisterStream(StreamTransaction, p1, now, nil, nil); err == nil {
 		t.Fatal("RegisterStream with nil snapshot succeeded")
 	} else {
 		assertDBReason(t, err, reasons.LeaderUnavailable)
@@ -108,12 +108,12 @@ func TestRegisterStreamReverifiesUnderMutexAndSeedDoesNotOverwrite(t *testing.T)
 	// Late SeedSnapshot must not overwrite version 2.
 	r.SeedSnapshot(stubSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{1: te1}})
 
-	if _, err := r.RegisterStream(p1, now, nil, nil); err == nil {
+	if _, err := r.RegisterStream(StreamTransaction, p1, now, nil, nil); err == nil {
 		t.Fatal("RegisterStream accepted rotated token")
 	} else {
 		assertDBReason(t, err, reasons.Unauthenticated)
 	}
-	if _, err := r.RegisterStream(p2, now.Add(time.Minute), nil, nil); err == nil {
+	if _, err := r.RegisterStream(StreamTransaction, p2, now.Add(time.Minute), nil, nil); err == nil {
 		t.Fatal("RegisterStream accepted expired token")
 	} else {
 		assertDBReason(t, err, reasons.Unauthenticated)
@@ -124,7 +124,7 @@ func TestRegisterStreamReverifiesUnderMutexAndSeedDoesNotOverwrite(t *testing.T)
 		}
 		return nil
 	}
-	if _, err := r.RegisterStream(p2, now, nil, requireAdmin); err == nil {
+	if _, err := r.RegisterStream(StreamTransaction, p2, now, nil, requireAdmin); err == nil {
 		t.Fatal("RegisterStream accepted failed recheck")
 	} else {
 		assertDBReason(t, err, reasons.PermissionDenied)
@@ -158,17 +158,17 @@ func TestOnCatalogAppliedEvictsInvalidatedAndRevokedStreams(t *testing.T) {
 		return nil
 	}
 	var keepErr, dropErr, revokeErr error
-	unregKeep, err := r.RegisterStream(pKeep, now, func(e error) { keepErr = e }, requireAdmin)
+	unregKeep, err := r.RegisterStream(StreamConsume, pKeep, now, func(e error) { keepErr = e }, requireAdmin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer unregKeep()
-	unregDrop, err := r.RegisterStream(pDrop, now, func(e error) { dropErr = e }, requireAdmin)
+	unregDrop, err := r.RegisterStream(StreamConsume, pDrop, now, func(e error) { dropErr = e }, requireAdmin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer unregDrop()
-	unregRevoke, err := r.RegisterStream(pRevoke, now, func(e error) { revokeErr = e }, requireAdmin)
+	unregRevoke, err := r.RegisterStream(StreamConsume, pRevoke, now, func(e error) { revokeErr = e }, requireAdmin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +214,7 @@ func TestExpiryTaskEvictsAtExactTimestamp(t *testing.T) {
 		}()
 
 		var evicted error
-		unreg, err := r.RegisterStream(p, now, func(e error) { evicted = e }, nil)
+		unreg, err := r.RegisterStream(StreamTransaction, p, now, func(e error) { evicted = e }, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -259,10 +259,10 @@ func TestRegisterStreamDuringExpireAtSchedulesNewExpiry(t *testing.T) {
 			evicted1, evicted2 error
 			unreg2             func()
 		)
-		unreg1, err := r.RegisterStream(p1, now, func(e error) {
+		unreg1, err := r.RegisterStream(StreamTransaction, p1, now, func(e error) {
 			evicted1 = e
 			var rerr error
-			unreg2, rerr = r.RegisterStream(p2, clk.Now(), func(e2 error) { evicted2 = e2 }, nil)
+			unreg2, rerr = r.RegisterStream(StreamTransaction, p2, clk.Now(), func(e2 error) { evicted2 = e2 }, nil)
 			if rerr != nil {
 				t.Errorf("RegisterStream(p2 during ExpireAt): %v", rerr)
 			}
@@ -300,15 +300,15 @@ func TestRegisterStreamDuringExpireAtSchedulesNewExpiry(t *testing.T) {
 			ev1b, ev2b, ev3b error
 			unreg2b          func()
 		)
-		unreg3b, err := r.RegisterStream(p3b, base, func(e error) { ev3b = e }, nil)
+		unreg3b, err := r.RegisterStream(StreamTransaction, p3b, base, func(e error) { ev3b = e }, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer unreg3b()
-		unreg1b, err := r.RegisterStream(p1b, base, func(e error) {
+		unreg1b, err := r.RegisterStream(StreamTransaction, p1b, base, func(e error) {
 			ev1b = e
 			var rerr error
-			unreg2b, rerr = r.RegisterStream(p2b, clk.Now(), func(e2 error) { ev2b = e2 }, nil)
+			unreg2b, rerr = r.RegisterStream(StreamTransaction, p2b, clk.Now(), func(e2 error) { ev2b = e2 }, nil)
 			if rerr != nil {
 				t.Errorf("RegisterStream(p2b during ExpireAt): %v", rerr)
 			}

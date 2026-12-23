@@ -967,6 +967,25 @@ func TestRequestAndConsumeAuthMetadataRoundTrip(t *testing.T) {
 			Kind:     history.ConsumeDisconnect,
 			Consumer: "c_fan",
 		},
+		"subscribe_failed_with_gen": {
+			Index:     4,
+			At:        9,
+			Worker:    40,
+			Life:      0,
+			Kind:      history.ConsumeSubscribeFailed,
+			Consumer:  "c_work",
+			Conn:      2,
+			OneTenant: "auth-dyn-0-1",
+			TokenName: opt.Some("t_dyn_0"),
+			TokenGen:  opt.Some(history.TokenGeneration(2)),
+			RoleNames: []string{"auth_dyn_0"},
+			SubscribeFailure: &history.SubscribeFailureRecord{
+				Invoked: 7,
+				Code:    "permission_denied",
+				Reason:  "PERMISSION_DENIED",
+				Error:   "permission_denied: missing CONSUME",
+			},
+		},
 	}
 	for name, want := range consumeCases {
 		t.Run("consume_"+name, func(t *testing.T) {

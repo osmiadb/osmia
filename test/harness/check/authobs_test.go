@@ -2,6 +2,7 @@ package check
 
 import (
 	"crypto/sha256"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -362,8 +363,10 @@ func TestBuildAuthObsSchemaTargetsMidWindowExpiryAndThreeWayPrivs(t *testing.T) 
 		}
 	}
 	ops := []history.Op{
-		// op 0: seed committed at LSN 1 (t0).
-		{ID: 0, Invoked: 1, Ended: 2, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "CREATE ROLE app"}}}}, Outcome: history.OK},
+		// op 0: seed committed at LSN 1 (t0) carrying key "k" so ops 3 and 4
+		// model confidentiality denials on an existing key rather than
+		// first-use unique keyed denials.
+		{ID: 0, Invoked: 1, Ended: 2, Request: &history.Request{Body: history.ExecuteTxRequest{Key: opt.Some("k"), TTLSeconds: opt.Some[int64](3600), Steps: []history.Step{{SQL: "CREATE ROLE app"}}}}, Outcome: history.OK},
 		// op 1: ALTER TOKEN committed at LSN 2 (t0+20s).
 		{ID: 1, Invoked: 3, Ended: 10, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "ALTER TOKEN tok_app"}}}}, Outcome: history.OK},
 		// op 2: concurrent unauthenticated request spanning [LSN 1 (t0), LSN 2 (t0+20s)]
@@ -1070,5 +1073,657 @@ func TestBuildAuthObsAvoidsFalseDenied(t *testing.T) {
 				t.Fatalf("%s: Privilege = %v, want %v", tc.sql, obs[1].Privilege, tc.want)
 			}
 		})
+	}
+}
+
+func TestBuildAuthObsLinkMode3AndInvalidOK(t *testing.T) {
+	t0 := time.Unix(5000, 0).UTC()
+	pubSchema, err := types.ParseName("schema", "public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	custName, err := types.ParseName("table", "cust")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordName, err := types.ParseName("table", "ord")
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkName, err := types.ParseName("link", "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nsKey := catalog.NameKey(catalog.NoNamespace, "public")
+	nsVal, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindNamespace, ID: catalog.PublicID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	custTbl := catalog.NewTable(101)
+	custID, _ := custTbl.AddColumn("id", types.Of(types.Int64))
+	if err := custTbl.SetPrimaryKey("pk_cust", []catalog.ColumnID{custID}); err != nil {
+		t.Fatal(err)
+	}
+	custDescVal, err := catalog.EncodeDescriptor(custTbl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	custNameKey := catalog.NameKey(catalog.PublicID, "cust")
+	custNameVal, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindTable, ID: 101})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordTbl := catalog.NewTable(102)
+	ordID, _ := ordTbl.AddColumn("id", types.Of(types.Int64))
+	if err := ordTbl.SetPrimaryKey("pk_ord", []catalog.ColumnID{ordID}); err != nil {
+		t.Fatal(err)
+	}
+	cidCol, _ := ordTbl.AddColumn("cid", types.Of(types.Int64))
+	if _, err := ordTbl.AddIndex(cidCol); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ordTbl.AddLink(catalog.NewLink(linkName, []catalog.ColumnID{cidCol}, 101, pubSchema, custName, true, 0)); err != nil {
+		t.Fatal(err)
+	}
+	ordDescVal, err := catalog.EncodeDescriptor(ordTbl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordNameKey := catalog.NameKey(catalog.PublicID, "ord")
+	ordNameVal, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindTable, ID: 102})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roleOrdOnly, _ := authz.ParseRoleName("r_ord")
+	roleBoth, _ := authz.ParseRoleName("r_both")
+	tokOrd, _ := authz.ParseTokenName("t_ord")
+	tokBoth, _ := authz.ParseTokenName("t_both")
+	tokReadAll, _ := authz.ParseTokenName("t_ra")
+	tokMon, _ := authz.ParseTokenName("t_mon")
+	tokExp, _ := authz.ParseTokenName("t_exp")
+	tokRot, _ := authz.ParseTokenName("t_rot")
+
+	mustRole := func(r authz.RoleName) logentry.TablePut {
+		v, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: r})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: catalog.RoleKey(r), Value: v}
+	}
+	mustGrant := func(r authz.RoleName, p authz.Privilege, tgt catalog.GrantTarget) logentry.TablePut {
+		gr := catalog.GrantRecord{Role: r, Privilege: p, Target: tgt}
+		k, err := catalog.GrantKey(gr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := catalog.EncodeGrantRecord(gr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: k, Value: v}
+	}
+	mustTok := func(id ids.ObjectID, name authz.TokenName, role authz.RoleName, gen authz.TokenGeneration, exp opt.Val[time.Time]) logentry.TablePut {
+		v, err := catalog.EncodeTokenRecord(catalog.TokenRecord{
+			Name:       name,
+			Role:       role,
+			Digest:     authz.NewTokenDigest(sha256.Sum256([]byte(name.String()))),
+			Generation: gen,
+			CreatedAt:  t0,
+			ExpiresAt:  exp,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: catalog.TokenKey(id), Value: v}
+	}
+	mustParse := func(sql string) syntax.Statement {
+		p, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", sql, perr)
+		}
+		return p.Statement
+	}
+
+	baseMuts := []logentry.Mutation{
+		logentry.TablePut{Key: nsKey, Value: nsVal},
+		logentry.TablePut{Key: catalog.DescriptorKey(101), Value: custDescVal},
+		logentry.TablePut{Key: custNameKey, Value: custNameVal},
+		logentry.TablePut{Key: catalog.DescriptorKey(102), Value: ordDescVal},
+		logentry.TablePut{Key: ordNameKey, Value: ordNameVal},
+		mustRole(roleOrdOnly),
+		mustRole(roleBoth),
+		mustGrant(roleOrdOnly, authz.PrivSelect, catalog.TableGrantTarget(pubSchema, ordName)),
+		mustGrant(roleBoth, authz.PrivSelect, catalog.TableGrantTarget(pubSchema, ordName)),
+		mustGrant(roleBoth, authz.PrivSelect, catalog.TableGrantTarget(pubSchema, custName)),
+		mustTok(1, tokOrd, roleOrdOnly, 1, opt.None[time.Time]()),
+		mustTok(2, tokBoth, roleBoth, 1, opt.None[time.Time]()),
+		mustTok(3, tokReadAll, authz.RoleReadAll(), 1, opt.None[time.Time]()),
+		mustTok(4, tokMon, authz.RoleMonitor(), 1, opt.None[time.Time]()),
+		mustTok(5, tokExp, roleBoth, 1, opt.Some(t0.Add(time.Second))),
+		mustTok(6, tokRot, roleBoth, 2, opt.None[time.Time]()),
+	}
+	commits := []history.Commit{
+		encodeEntryCommit(t, 1, t0, baseMuts...),
+		encodeEntryCommit(t, 2, t0.Add(10*time.Second), mustRole(roleBoth)),
+	}
+	linkSQL := "SELECT o.c.id FROM public.ord AS o"
+	mode3SQL := "CROSS TENANT SELECT fence_id FROM system.tenant_fences"
+	ops := []history.Op{
+		{ID: 0, Invoked: 1, Ended: 2, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "CREATE ROLE r"}}}}, Outcome: history.OK},
+		{ID: 1, Invoked: 3, Ended: 4, Request: &history.Request{TokenName: opt.Some("t_ord"), RoleNames: []string{"r_ord"}, Body: history.QueryRequest{Step: history.Step{SQL: linkSQL}}}, Outcome: history.Fail, Code: "permission_denied"},
+		{ID: 2, Invoked: 3, Ended: 4, Request: &history.Request{TokenName: opt.Some("t_both"), RoleNames: []string{"r_both"}, Body: history.QueryRequest{Step: history.Step{SQL: linkSQL}}}, Outcome: history.Fail, Code: "permission_denied"},
+		{ID: 3, Invoked: 3, Ended: 4, Request: &history.Request{TokenName: opt.Some("t_ra"), RoleNames: []string{"read_all"}, Body: history.QueryRequest{Step: history.Step{SQL: mode3SQL}}}, Outcome: history.Fail, Code: "permission_denied"},
+		{ID: 4, Invoked: 3, Ended: 4, Request: &history.Request{TokenName: opt.Some("t_mon"), RoleNames: []string{"monitor"}, Body: history.QueryRequest{Step: history.Step{SQL: mode3SQL}}}, Outcome: history.Fail, Code: "permission_denied"},
+		{ID: 5, Invoked: 5, Ended: 6, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "SELECT 1"}}}}, Outcome: history.OK},
+		{ID: 6, Invoked: 7, Ended: 8, Request: &history.Request{TokenName: opt.Some("t_exp"), RoleNames: []string{"r_both"}, Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}}}, Outcome: history.OK},
+		{ID: 7, Invoked: 7, Ended: 8, Request: &history.Request{TokenName: opt.Some("t_rot"), TokenGen: opt.Some(history.TokenGeneration(1)), RoleNames: []string{"r_both"}, Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}}}, Outcome: history.OK},
+		{ID: 8, Invoked: 7, Ended: 8, Request: &history.Request{TokenName: opt.Some("t_missing"), RoleNames: []string{"r_both"}, Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}}}, Outcome: history.OK},
+	}
+	hi := &checkcore.HistoryIndex{
+		Ops:        ops,
+		Statements: [][]syntax.Statement{nil, {mustParse(linkSQL)}, {mustParse(linkSQL)}, {mustParse(mode3SQL)}, {mustParse(mode3SQL)}, nil, {mustParse("SELECT 1")}, {mustParse("SELECT 1")}, {mustParse("SELECT 1")}},
+		Committed:  map[int][]logentry.LSN{0: {1}, 5: {2}},
+		CommitOp:   map[logentry.LSN]int{1: 0, 2: 5},
+		LSNs:       []logentry.LSN{1, 2},
+		LeaderTime: map[logentry.LSN]time.Time{1: t0, 2: t0.Add(10 * time.Second)},
+	}
+	idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
+	obs, _, err := buildAuthObsWithGrants(hi, idem, commits)
+	if err != nil {
+		t.Fatalf("buildAuthObsWithGrants: %v", err)
+	}
+	hi.AuthObs = obs
+	if obs[1].Privilege != checkcore.PrivilegeDenied {
+		t.Errorf("t_ord LINK privilege = %v, want PrivilegeDenied", obs[1].Privilege)
+	}
+	if obs[2].Privilege != checkcore.PrivilegeAllowed {
+		t.Errorf("t_both LINK privilege = %v, want PrivilegeAllowed", obs[2].Privilege)
+	}
+	if obs[3].Privilege != checkcore.PrivilegeDenied {
+		t.Errorf("t_ra Mode 3 privilege = %v, want PrivilegeDenied", obs[3].Privilege)
+	}
+	if obs[4].Privilege != checkcore.PrivilegeAllowed {
+		t.Errorf("t_mon Mode 3 privilege = %v, want PrivilegeAllowed", obs[4].Privilege)
+	}
+	findings := checkcore.NewFindings(nil, checkcore.Scenes{})
+	authcheck.CheckWithOpDenials(hi, nil, findings, nil)
+	if got := len(findings.Violations()); got != 5 {
+		t.Fatalf("got %d violations %+v, want 5 AU-1 violations (ops 2, 4, 6, 7, 8)", got, findings.Violations())
+	}
+
+	// Non-replayed OK table SELECT without SELECT privilege must yield PrivilegeDenied -> TN-3.
+	selectSQL := "SELECT id FROM public.cust"
+	okOps := append(slices.Clone(ops), history.Op{
+		ID:      9,
+		Invoked: 7,
+		Ended:   8,
+		Request: &history.Request{TokenName: opt.Some("t_ord"), TokenGen: opt.Some(history.TokenGeneration(1)), RoleNames: []string{"r_ord"}, Body: history.QueryRequest{Step: history.Step{SQL: selectSQL}}},
+		Outcome: history.OK,
+	})
+	okHi := &checkcore.HistoryIndex{
+		Ops:        okOps,
+		Statements: append(slices.Clone(hi.Statements), []syntax.Statement{mustParse(selectSQL)}),
+		Committed:  hi.Committed,
+		CommitOp:   hi.CommitOp,
+		LSNs:       hi.LSNs,
+		LeaderTime: hi.LeaderTime,
+	}
+	okIdem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(okOps)), ByMarker: map[int64]int{}}
+	okObs, _, err := buildAuthObsWithGrants(okHi, okIdem, commits)
+	if err != nil {
+		t.Fatalf("buildAuthObsWithGrants (OK unauthorized SELECT): %v", err)
+	}
+	okHi.AuthObs = okObs
+	if okObs[9].Privilege != checkcore.PrivilegeDenied {
+		t.Fatalf("unauthorized OK SELECT Privilege = %v, want PrivilegeDenied", okObs[9].Privilege)
+	}
+	okFindings := checkcore.NewFindings(nil, checkcore.Scenes{})
+	authcheck.CheckWithOpDenials(okHi, nil, okFindings, nil)
+	sawTN3 := false
+	for _, v := range okFindings.Violations() {
+		if v.Invariant == "TN-3" && strings.Contains(v.Message, "operation 9") {
+			sawTN3 = true
+		}
+	}
+	if !sawTN3 {
+		t.Fatalf("expected TN-3 violation for unauthorized OK SELECT op 9, got %+v", okFindings.Violations())
+	}
+}
+
+func TestCheckConsumeAuthDetectsInternalUnauthorizedAndInvalidSubscriptions(t *testing.T) {
+	t0 := time.Unix(6000, 0).UTC()
+	layout := sqlmodel.AuthTenantLayout()
+	ttID := ids.TenantTypeID(layout.Base())
+	pubSchema, _ := types.ParseName("schema", "public")
+	consName, _ := types.ParseName("consumer", "c_work")
+	ttName, _ := types.ParseName("type", sqlmodel.TenantTypeName)
+	streamID := catalog.ObjectID(201)
+	consID := catalog.ObjectID(202)
+	mustEncDesc := func(d catalog.Descriptor) []byte {
+		b, err := catalog.EncodeDescriptor(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	mustEncName := func(k catalog.ObjectKind, id catalog.ObjectID) []byte {
+		b, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: k, ID: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	roleFull, _ := authz.ParseRoleName("r_full")
+	roleConsOnly, _ := authz.ParseRoleName("r_cons_only")
+	roleEmpty, _ := authz.ParseRoleName("r_empty")
+	mustRole := func(r authz.RoleName) logentry.TablePut {
+		v, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: r})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: catalog.RoleKey(r), Value: v}
+	}
+	mustGrant := func(r authz.RoleName, p authz.Privilege, tgt catalog.GrantTarget) logentry.TablePut {
+		gr := catalog.GrantRecord{Role: r, Privilege: p, Target: tgt}
+		k, err := catalog.GrantKey(gr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := catalog.EncodeGrantRecord(gr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: k, Value: v}
+	}
+	mustTok := func(id ids.ObjectID, name string, role authz.RoleName, gen authz.TokenGeneration, exp opt.Val[time.Time]) logentry.TablePut {
+		tn, _ := authz.ParseTokenName(name)
+		v, err := catalog.EncodeTokenRecord(catalog.TokenRecord{
+			Name:       tn,
+			Role:       role,
+			Digest:     authz.NewTokenDigest(sha256.Sum256([]byte(name))),
+			Generation: gen,
+			CreatedAt:  t0,
+			ExpiresAt:  exp,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: catalog.TokenKey(id), Value: v}
+	}
+	commits := []history.Commit{
+		encodeEntryCommit(t, 1, t0,
+			logentry.TablePut{Key: catalog.DescriptorKey(catalog.PublicID), Value: mustEncDesc(&catalog.Namespace{ID: catalog.PublicID})},
+			logentry.TablePut{Key: catalog.NameKey(catalog.NoNamespace, catalog.PublicName), Value: mustEncName(catalog.KindNamespace, catalog.PublicID)},
+			logentry.TablePut{Key: catalog.DescriptorKey(catalog.ObjectID(ttID)), Value: mustEncDesc(&catalog.NominalType{ID: catalog.ObjectID(ttID), Base: types.Of(types.String), IsTenant: true})},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, sqlmodel.TenantTypeName), Value: mustEncName(catalog.KindType, catalog.ObjectID(ttID))},
+			logentry.TablePut{Key: catalog.DescriptorKey(streamID), Value: mustEncDesc(&catalog.Stream{ID: streamID, OnFull: catalog.OnFullReject, Schema: catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "tn", Type: types.NominalOf(types.NominalTarget{ID: catalog.ObjectID(ttID), Schema: "public", Name: sqlmodel.TenantTypeName, IsTenant: true}, types.Of(types.String))}}, MaxColumnID: 1, TenantColumn: 1, TenantType: ttID}}})},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "ev_cw"), Value: mustEncName(catalog.KindStream, streamID)},
+			logentry.TablePut{Key: catalog.DescriptorKey(consID), Value: mustEncDesc(&catalog.Consumer{ID: consID, Stream: streamID, StreamSchema: "public", StreamName: "ev_cw", Start: catalog.StartEarliest{}, DeliveryPolicy: catalog.DeliveryPolicy{AckWait: catalog.ConsumerAckWaitMinMicros, MaxDeliver: 1, MaxDefer: 1, RetryDelayMin: catalog.ConsumerRetryDelayMinMicros, RetryDelayMax: catalog.ConsumerRetryDelayMinMicros}, TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](1)}})},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "c_work"), Value: mustEncName(catalog.KindConsumer, consID)},
+			mustRole(roleFull),
+			mustRole(roleConsOnly),
+			mustRole(roleEmpty),
+			mustGrant(roleFull, authz.PrivConsume, catalog.ConsumerGrantTarget(pubSchema, consName)),
+			mustGrant(roleFull, authz.PrivAnyTenant, catalog.TenantTypeGrantTarget(pubSchema, ttName)),
+			mustGrant(roleConsOnly, authz.PrivConsume, catalog.ConsumerGrantTarget(pubSchema, consName)),
+			mustTok(1, "t_full", roleFull, 1, opt.None[time.Time]()),
+			mustTok(2, "t_cons_only", roleConsOnly, 1, opt.None[time.Time]()),
+			mustTok(3, "t_empty", roleEmpty, 1, opt.None[time.Time]()),
+			mustTok(4, "t_exp", roleFull, 1, opt.Some(t0)),
+		),
+	}
+	hi := &checkcore.HistoryIndex{
+		Ops:          []history.Op{{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "CREATE ROLE r"}}}}, Outcome: history.OK}},
+		Committed:    map[int][]logentry.LSN{0: {1}},
+		CommitOp:     map[logentry.LSN]int{1: 0},
+		LSNs:         []logentry.LSN{1},
+		LeaderTime:   map[logentry.LSN]time.Time{1: t0},
+		TenantLayout: layout,
+	}
+	idem := &checkcore.IdempotencyIndex{Marker: []int64{0}, ByMarker: map[int64]int{}}
+	_, _, snaps, err := buildAuthObsState(hi, idem, commits)
+	if err != nil {
+		t.Fatalf("buildAuthObsState: %v", err)
+	}
+	consumes := []history.ConsumeRecord{
+		// Allowed subscription and expected permission_denied failure -> 0 violations.
+		{Index: 0, At: 3, Kind: history.ConsumeSubscribed, Consumer: "c_work", OneTenant: "t1", TokenName: opt.Some("t_full"), TokenGen: opt.Some(history.TokenGeneration(1)), Subscribed: &history.SubscribeRecord{Invoked: 2}},
+		{Index: 1, At: 3, Kind: history.ConsumeSubscribeFailed, Consumer: "c_work", OneTenant: "t1", TokenName: opt.Some("t_empty"), TokenGen: opt.Some(history.TokenGeneration(1)), SubscribeFailure: &history.SubscribeFailureRecord{Invoked: 2, Code: "permission_denied"}},
+		// Violations:
+		{Index: 2, At: 3, Kind: history.ConsumeSubscribeFailed, Consumer: "c_work", OneTenant: "t1", TokenName: opt.Some("t_full"), TokenGen: opt.Some(history.TokenGeneration(1)), SubscribeFailure: &history.SubscribeFailureRecord{Invoked: 2, Code: "internal", Error: "boom"}},
+		{Index: 3, At: 3, Kind: history.ConsumeSubscribed, Consumer: "c_work", OneTenant: "t1", TokenName: opt.Some("t_cons_only"), TokenGen: opt.Some(history.TokenGeneration(1)), Subscribed: &history.SubscribeRecord{Invoked: 2}},
+		{Index: 4, At: 3, Kind: history.ConsumeSubscribed, Consumer: "c_work", OneTenant: "t1", TokenName: opt.Some("t_exp"), TokenGen: opt.Some(history.TokenGeneration(1)), Subscribed: &history.SubscribeRecord{Invoked: 2}},
+		{Index: 5, At: 3, Kind: history.ConsumeSubscribeFailed, Consumer: "c_work", OneTenant: "t1", TokenName: opt.Some("t_full"), TokenGen: opt.Some(history.TokenGeneration(1)), SubscribeFailure: &history.SubscribeFailureRecord{Invoked: 2, Code: "unauthenticated"}},
+		{Index: 6, At: 3, Kind: history.ConsumeSubscribeFailed, Consumer: "c_work", OneTenant: "t1", TokenName: opt.Some("t_full"), TokenGen: opt.Some(history.TokenGeneration(1)), SubscribeFailure: &history.SubscribeFailureRecord{Invoked: 2, Code: "permission_denied"}},
+	}
+	findings := checkcore.NewFindings(nil, checkcore.Scenes{})
+	checkConsumeAuth(hi, idem, consumes, snaps, findings)
+	vs := findings.Violations()
+	if len(vs) != 5 {
+		t.Fatalf("got %d violations %+v, want 5 (consume 2=AU-1, 3=TN-3, 4=AU-1, 5=AU-1, 6=AU-1)", len(vs), vs)
+	}
+	wantInv := map[string]string{"consume 2": "AU-1", "consume 3": "TN-3", "consume 4": "AU-1", "consume 5": "AU-1", "consume 6": "AU-1"}
+	for prefix, inv := range wantInv {
+		found := false
+		for _, v := range vs {
+			if strings.HasPrefix(v.Message, prefix) && v.Invariant == inv {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("missing %s violation for %s in %+v", inv, prefix, vs)
+		}
+	}
+}
+
+func TestCheckConsumeAuthEventWindowBoundaries(t *testing.T) {
+	t0 := time.Unix(7000, 0).UTC()
+	layout := sqlmodel.AuthTenantLayout()
+	ttID := ids.TenantTypeID(layout.Base())
+	pubSchema, _ := types.ParseName("schema", "public")
+	consName, _ := types.ParseName("consumer", "c_work")
+	ttName, _ := types.ParseName("type", sqlmodel.TenantTypeName)
+	streamID := catalog.ObjectID(301)
+	consID := catalog.ObjectID(302)
+	mustEncDesc := func(d catalog.Descriptor) []byte {
+		b, err := catalog.EncodeDescriptor(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	mustEncName := func(k catalog.ObjectKind, id catalog.ObjectID) []byte {
+		b, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: k, ID: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	role, _ := authz.ParseRoleName("r_dyn")
+	mustRole := func(r authz.RoleName) logentry.TablePut {
+		v, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: r})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: catalog.RoleKey(r), Value: v}
+	}
+	grantConsume := func() (key, val []byte) {
+		gr := catalog.GrantRecord{Role: role, Privilege: authz.PrivConsume, Target: catalog.ConsumerGrantTarget(pubSchema, consName)}
+		k, err := catalog.GrantKey(gr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := catalog.EncodeGrantRecord(gr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k, v
+	}
+	mustGrantAnyTenant := func() logentry.TablePut {
+		gr := catalog.GrantRecord{Role: role, Privilege: authz.PrivAnyTenant, Target: catalog.TenantTypeGrantTarget(pubSchema, ttName)}
+		k, err := catalog.GrantKey(gr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := catalog.EncodeGrantRecord(gr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: k, Value: v}
+	}
+	mustTok := func() logentry.TablePut {
+		tn, _ := authz.ParseTokenName("t_dyn")
+		v, err := catalog.EncodeTokenRecord(catalog.TokenRecord{
+			Name:       tn,
+			Role:       role,
+			Digest:     authz.NewTokenDigest(sha256.Sum256([]byte("t_dyn"))),
+			Generation: 1,
+			CreatedAt:  t0,
+			ExpiresAt:  opt.None[time.Time](),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: catalog.TokenKey(1), Value: v}
+	}
+	baseMuts := func(withConsume bool) []logentry.Mutation {
+		muts := []logentry.Mutation{
+			logentry.TablePut{Key: catalog.DescriptorKey(catalog.PublicID), Value: mustEncDesc(&catalog.Namespace{ID: catalog.PublicID})},
+			logentry.TablePut{Key: catalog.NameKey(catalog.NoNamespace, catalog.PublicName), Value: mustEncName(catalog.KindNamespace, catalog.PublicID)},
+			logentry.TablePut{Key: catalog.DescriptorKey(catalog.ObjectID(ttID)), Value: mustEncDesc(&catalog.NominalType{ID: catalog.ObjectID(ttID), Base: types.Of(types.String), IsTenant: true})},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, sqlmodel.TenantTypeName), Value: mustEncName(catalog.KindType, catalog.ObjectID(ttID))},
+			logentry.TablePut{Key: catalog.DescriptorKey(streamID), Value: mustEncDesc(&catalog.Stream{ID: streamID, OnFull: catalog.OnFullReject, Schema: catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "tn", Type: types.NominalOf(types.NominalTarget{ID: catalog.ObjectID(ttID), Schema: "public", Name: sqlmodel.TenantTypeName, IsTenant: true}, types.Of(types.String))}}, MaxColumnID: 1, TenantColumn: 1, TenantType: ttID}}})},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "ev_cw"), Value: mustEncName(catalog.KindStream, streamID)},
+			logentry.TablePut{Key: catalog.DescriptorKey(consID), Value: mustEncDesc(&catalog.Consumer{ID: consID, Stream: streamID, StreamSchema: "public", StreamName: "ev_cw", Start: catalog.StartEarliest{}, DeliveryPolicy: catalog.DeliveryPolicy{AckWait: catalog.ConsumerAckWaitMinMicros, MaxDeliver: 1, MaxDefer: 1, RetryDelayMin: catalog.ConsumerRetryDelayMinMicros, RetryDelayMax: catalog.ConsumerRetryDelayMinMicros}, TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](1)}})},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "c_work"), Value: mustEncName(catalog.KindConsumer, consID)},
+			mustRole(role),
+			mustGrantAnyTenant(),
+			mustTok(),
+		}
+		if withConsume {
+			k, v := grantConsume()
+			muts = append(muts, logentry.TablePut{Key: k, Value: v})
+		}
+		return muts
+	}
+
+	// Lower bound: Consume starts at event count invoked=5 and ends at at=10.
+	// A REVOKE ending at invoked-1 precedes Consume (TN-3); ending at invoked
+	// or invoked+1 overlaps Consume so the pre-REVOKE grant was visible (OK).
+	t.Run("lower_bound", func(t *testing.T) {
+		const invoked, at = 5, 10
+		gk, _ := grantConsume()
+		commits := []history.Commit{
+			encodeEntryCommit(t, 1, t0, baseMuts(true)...),
+			encodeEntryCommit(t, 2, t0.Add(time.Second), logentry.TableDelete{Key: gk}),
+		}
+		for _, tc := range []struct {
+			name        string
+			revokeEnded int
+			wantTN3     bool
+		}{
+			{name: "ended_before_invoked", revokeEnded: invoked - 1, wantTN3: true},
+			{name: "ended_at_invoked", revokeEnded: invoked, wantTN3: false},
+			{name: "ended_after_invoked", revokeEnded: invoked + 1, wantTN3: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ops := []history.Op{
+					{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "GRANT CONSUME"}}}}, Outcome: history.OK},
+					{ID: 1, Invoked: 2, Ended: tc.revokeEnded, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "REVOKE CONSUME"}}}}, Outcome: history.OK},
+				}
+				hi := &checkcore.HistoryIndex{
+					Ops:          ops,
+					Committed:    map[int][]logentry.LSN{0: {1}, 1: {2}},
+					CommitOp:     map[logentry.LSN]int{1: 0, 2: 1},
+					LSNs:         []logentry.LSN{1, 2},
+					LeaderTime:   map[logentry.LSN]time.Time{1: t0, 2: t0.Add(time.Second)},
+					TenantLayout: layout,
+				}
+				idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
+				_, _, snaps, err := buildAuthObsState(hi, idem, commits)
+				if err != nil {
+					t.Fatalf("buildAuthObsState: %v", err)
+				}
+				consumes := []history.ConsumeRecord{{
+					Index:      0,
+					At:         at,
+					Kind:       history.ConsumeSubscribed,
+					Consumer:   "c_work",
+					OneTenant:  "t1",
+					TokenName:  opt.Some("t_dyn"),
+					TokenGen:   opt.Some(history.TokenGeneration(1)),
+					Subscribed: &history.SubscribeRecord{Invoked: invoked},
+				}}
+				findings := checkcore.NewFindings(nil, checkcore.Scenes{})
+				checkConsumeAuth(hi, idem, consumes, snaps, findings)
+				vs := findings.Violations()
+				if tc.wantTN3 && (len(vs) != 1 || vs[0].Invariant != "TN-3") {
+					t.Fatalf("got violations %+v, want 1 TN-3", vs)
+				}
+				if !tc.wantTN3 && len(vs) != 0 {
+					t.Fatalf("got unexpected violations %+v, want none", vs)
+				}
+			})
+		}
+	})
+
+	// Upper bound: Consume starts at event count invoked=2 and ends at at=5.
+	// A GRANT starting at at-1 overlaps Consume (OK); starting at at or at+1
+	// begins after Consume ended so only the unprivileged snapshot holds (TN-3).
+	t.Run("upper_bound", func(t *testing.T) {
+		const invoked, at = 2, 5
+		gk, gv := grantConsume()
+		commits := []history.Commit{
+			encodeEntryCommit(t, 1, t0, baseMuts(false)...),
+			encodeEntryCommit(t, 2, t0.Add(time.Second), logentry.TablePut{Key: gk, Value: gv}),
+		}
+		for _, tc := range []struct {
+			name         string
+			grantInvoked int
+			wantTN3      bool
+		}{
+			{name: "started_before_at", grantInvoked: at - 1, wantTN3: false},
+			{name: "started_at_at", grantInvoked: at, wantTN3: true},
+			{name: "started_after_at", grantInvoked: at + 1, wantTN3: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ops := []history.Op{
+					{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "CREATE ROLE r_dyn"}}}}, Outcome: history.OK},
+					{ID: 1, Invoked: tc.grantInvoked, Ended: 8, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "GRANT CONSUME"}}}}, Outcome: history.OK},
+				}
+				hi := &checkcore.HistoryIndex{
+					Ops:          ops,
+					Committed:    map[int][]logentry.LSN{0: {1}, 1: {2}},
+					CommitOp:     map[logentry.LSN]int{1: 0, 2: 1},
+					LSNs:         []logentry.LSN{1, 2},
+					LeaderTime:   map[logentry.LSN]time.Time{1: t0, 2: t0.Add(time.Second)},
+					TenantLayout: layout,
+				}
+				idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
+				_, _, snaps, err := buildAuthObsState(hi, idem, commits)
+				if err != nil {
+					t.Fatalf("buildAuthObsState: %v", err)
+				}
+				consumes := []history.ConsumeRecord{{
+					Index:      0,
+					At:         at,
+					Kind:       history.ConsumeSubscribed,
+					Consumer:   "c_work",
+					OneTenant:  "t1",
+					TokenName:  opt.Some("t_dyn"),
+					TokenGen:   opt.Some(history.TokenGeneration(1)),
+					Subscribed: &history.SubscribeRecord{Invoked: invoked},
+				}}
+				findings := checkcore.NewFindings(nil, checkcore.Scenes{})
+				checkConsumeAuth(hi, idem, consumes, snaps, findings)
+				vs := findings.Violations()
+				if tc.wantTN3 && (len(vs) != 1 || vs[0].Invariant != "TN-3") {
+					t.Fatalf("got violations %+v, want 1 TN-3", vs)
+				}
+				if !tc.wantTN3 && len(vs) != 0 {
+					t.Fatalf("got unexpected violations %+v, want none", vs)
+				}
+			})
+		}
+	})
+}
+
+func TestObserveAuthOpMidWindowRotationReportsOnlyTN3(t *testing.T) {
+	t0 := time.Unix(8000, 0).UTC()
+	nsKey := catalog.NameKey(catalog.NoNamespace, "public")
+	nsVal, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindNamespace, ID: catalog.PublicID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := catalog.NewTable(401)
+	idCol, _ := tbl.AddColumn("id", types.Of(types.Int64))
+	if err := tbl.SetPrimaryKey("pk_t", []catalog.ColumnID{idCol}); err != nil {
+		t.Fatal(err)
+	}
+	tblDescVal, err := catalog.EncodeDescriptor(tbl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tblNameKey := catalog.NameKey(catalog.PublicID, "t")
+	tblNameVal, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindTable, ID: 401})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roleEmpty, _ := authz.ParseRoleName("r_empty")
+	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: roleEmpty})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokName, _ := authz.ParseTokenName("t_rot")
+	tokPut := func(gen authz.TokenGeneration) logentry.TablePut {
+		v, err := catalog.EncodeTokenRecord(catalog.TokenRecord{
+			Name:       tokName,
+			Role:       roleEmpty,
+			Digest:     authz.NewTokenDigest(sha256.Sum256([]byte("t_rot"))),
+			Generation: gen,
+			CreatedAt:  t0,
+			ExpiresAt:  opt.None[time.Time](),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: catalog.TokenKey(1), Value: v}
+	}
+	commits := []history.Commit{
+		encodeEntryCommit(t, 1, t0,
+			logentry.TablePut{Key: nsKey, Value: nsVal},
+			logentry.TablePut{Key: catalog.DescriptorKey(401), Value: tblDescVal},
+			logentry.TablePut{Key: tblNameKey, Value: tblNameVal},
+			logentry.TablePut{Key: catalog.RoleKey(roleEmpty), Value: roleVal},
+			tokPut(1),
+		),
+		encodeEntryCommit(t, 2, t0.Add(time.Second), tokPut(2)),
+	}
+	p, perr := syntax.Parse("SELECT id FROM public.t")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	ops := []history.Op{
+		{ID: 0, Invoked: 0, Ended: 1, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "CREATE TOKEN t_rot"}}}}, Outcome: history.OK},
+		{ID: 1, Invoked: 2, Ended: 5, Request: &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: "ALTER TOKEN t_rot ROTATE"}}}}, Outcome: history.OK},
+		{
+			ID:      2,
+			Invoked: 3,
+			Ended:   6,
+			Request: &history.Request{
+				TokenName: opt.Some("t_rot"),
+				TokenGen:  opt.Some(history.TokenGeneration(1)),
+				RoleNames: []string{"r_empty"},
+				Body:      history.QueryRequest{Step: history.Step{SQL: "SELECT id FROM public.t"}},
+			},
+			Outcome: history.OK,
+		},
+	}
+	hi := &checkcore.HistoryIndex{
+		Ops:        ops,
+		Statements: [][]syntax.Statement{nil, nil, {p.Statement}},
+		Committed:  map[int][]logentry.LSN{0: {1}, 1: {2}},
+		CommitOp:   map[logentry.LSN]int{1: 0, 2: 1},
+		LSNs:       []logentry.LSN{1, 2},
+		LeaderTime: map[logentry.LSN]time.Time{1: t0, 2: t0.Add(time.Second)},
+	}
+	idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
+	obs, _, err := buildAuthObsWithGrants(hi, idem, commits)
+	if err != nil {
+		t.Fatalf("buildAuthObsWithGrants: %v", err)
+	}
+	hi.AuthObs = obs
+	if obs[2].Privilege != checkcore.PrivilegeDenied {
+		t.Fatalf("op 2 Privilege = %v, want PrivilegeDenied", obs[2].Privilege)
+	}
+	gen, hasGen := obs[2].Credential.Generation.Get()
+	if !obs[2].TokenLive || !hasGen || gen != 1 {
+		t.Fatalf("op 2 observation = %+v, want live credential from generation 1", obs[2])
+	}
+	findings := checkcore.NewFindings(nil, checkcore.Scenes{})
+	authcheck.CheckWithOpDenials(hi, nil, findings, nil)
+	vs := findings.Violations()
+	if len(vs) != 1 || vs[0].Invariant != "TN-3" {
+		t.Fatalf("got violations %+v, want strictly 1 TN-3 violation and no AU-1", vs)
 	}
 }

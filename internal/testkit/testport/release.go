@@ -53,6 +53,9 @@ func SceneCount(string) uint64 { return 0 }
 // OSClock returns now in the release build.
 func OSClock(now time.Time) time.Time { return now }
 
+// HoldOSClock does nothing in the release build.
+func HoldOSClock(time.Time) (restore func()) { return func() {} }
+
 // OnOSClockMove does nothing in the release build, where no test moves the
 // clock of the operating system.
 func OnOSClockMove(func()) (remove func()) { return func() {} }

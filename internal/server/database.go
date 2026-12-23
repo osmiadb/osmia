@@ -33,24 +33,25 @@ import (
 // returns UNIMPLEMENTED.
 type databaseService struct {
 	osmiav1connect.UnimplementedDatabaseServiceHandler
-	d        Deps
-	reg      *metrics.Registry
-	gate     *lifecycle.PhaseGate
-	conns    *conns.Conns
-	cg       *consumegate.Gate
-	sessions *session.Registry
+	d             Deps
+	reg           *metrics.Registry
+	gate          *lifecycle.PhaseGate
+	conns         *conns.Conns
+	cg            *consumegate.Gate
+	sessions      *session.Registry
+	beforeEndSend func()
 }
 
 func newDatabaseService(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate, cs *conns.Conns, cg *consumegate.Gate, sessions *session.Registry) *databaseService {
 	return &databaseService{d: d, reg: reg, gate: gate, conns: cs, cg: cg, sessions: sessions}
 }
 
-func (s *databaseService) registerStream(ctx context.Context, st *conns.Stream, fail func(error), recheck func(auth.LivePrincipal) error) (func(), error) {
+func (s *databaseService) registerStream(ctx context.Context, kind session.StreamKind, st *conns.Stream, fail func(error), recheck func(auth.LivePrincipal) error) (func(), error) {
 	p, ok := principalFromContext(ctx)
 	if !ok {
 		return func() {}, nil
 	}
-	unreg, err := s.sessions.RegisterStream(p, s.d.Clock.Now(), s.evictStream(st, fail), recheck)
+	unreg, err := s.sessions.RegisterStream(kind, p, s.d.Clock.Now(), s.evictStream(st, fail), recheck)
 	if err != nil {
 		if af, isAF := errors.AsType[*auth.AuthFailureError](err); isAF {
 			s.reg.AuthFailed(af.Cause)
@@ -70,6 +71,23 @@ func (s *databaseService) evictStream(st *conns.Stream, fail func(error)) func(e
 			_ = s.d.Halt.Stop(context.Background(), derr)
 		}
 	}
+}
+
+// sendOnStream runs send under st's send tracking so Evict and EndConsumes
+// schedule bounded write deadlines instead of resetting completed HTTP/2
+// sends. sent is false when BeginSend rejected the send or EndSend halted.
+func (s *databaseService) sendOnStream(ctx context.Context, st *conns.Stream, send func() error) (sent bool, err error) {
+	if err := st.BeginSend(); err != nil {
+		return false, err
+	}
+	err = send()
+	if s.beforeEndSend != nil {
+		s.beforeEndSend()
+	}
+	if derr := st.EndSend(err); derr != nil {
+		return false, s.d.Halt.Stop(ctx, derr)
+	}
+	return true, err
 }
 
 // GetServerInfo returns the version of this build and the level of the

@@ -38,7 +38,7 @@ func newTestHalter() (*halt.Halter, *[]int) {
 }
 
 func TestAttachmentsLifecycle(t *testing.T) {
-	cs := conns.New()
+	cs := conns.New(func() time.Time { return time.Unix(1000, 0) })
 	h, _ := newTestHalter()
 	gate := NewPhaseGate(PhaseDeps{
 		Config: config.Config{Listen: "127.0.0.1:0", InMemory: false},
@@ -88,7 +88,7 @@ func TestAttachmentsLifecycle(t *testing.T) {
 
 func TestDoubleServingHaltsAndReportsBug(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cs := conns.New()
+		cs := conns.New(func() time.Time { return time.Unix(1000, 0) })
 		h, codes := newTestHalter()
 		gate := NewPhaseGate(PhaseDeps{
 			Config: config.Config{Listen: "127.0.0.1:0", InMemory: false},
@@ -114,7 +114,7 @@ func TestDoubleServingHaltsAndReportsBug(t *testing.T) {
 
 func TestServeDrainsNormalRequestsBeforeEndingConsumes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cs := conns.New()
+		cs := conns.New(func() time.Time { return time.Unix(1000, 0) })
 		h, codes := newTestHalter()
 		gate := NewPhaseGate(PhaseDeps{
 			Config: config.Config{Listen: "127.0.0.1:0", InMemory: false},

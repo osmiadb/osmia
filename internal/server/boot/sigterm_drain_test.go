@@ -228,6 +228,11 @@ func TestSIGTERMUnblocksBackpressuredConsumeAtOnce(t *testing.T) {
 // HTTP/2 flow control so the handler exits and releases its MaxConsumeStreams
 // slot without waiting for the client to read or disconnect.
 func TestDropConsumerUnblocksBackpressuredLoopbackConsume(t *testing.T) {
+	runDropConsumerUnblocksBackpressuredLoopbackConsume(t)
+}
+
+func runDropConsumerUnblocksBackpressuredLoopbackConsume(t *testing.T) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		env := startTestServerWith(t, nil, func(d *server.Deps) { d.MaxConsumeStreams = 1 }, nil)
 		defer func() {
@@ -274,9 +279,11 @@ func TestDropConsumerUnblocksBackpressuredLoopbackConsume(t *testing.T) {
 		}
 
 		// Never call stream.Receive(): DROP CONSUMER must evict the flow-stalled
-		// loopback stream so the handler terminates and frees its slot.
+		// loopback stream once EvictWriteGrace elapses so the handler terminates
+		// and frees its slot.
 		mustCatalogTx(t, env.client, "DROP CONSUMER c")
 		env.runBackground()
+		sleepBubble(server.EvictWriteGrace())
 		synctest.Wait()
 
 		if got := scrapeMetric(t, env, "osmia_consume_streams_active"); got != "osmia_consume_streams_active 0" {

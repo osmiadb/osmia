@@ -135,7 +135,7 @@ func TestServeIsReadyOnlyAfterTheLineOfServerStarted(t *testing.T) {
 		}
 
 		ln := pipelistener.New()
-		cs := conns.New()
+		cs := conns.New(clock.Monotonic)
 		cg := consumegate.New(d.MaxConsumeStreams)
 		gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
 		sessions := session.New(d.Clock)
@@ -243,7 +243,7 @@ func TestNoLineFollowsAStopInTheStart(t *testing.T) {
 			t.Fatalf("make the registry of the metrics: %v", err)
 		}
 		ln := pipelistener.New()
-		cs := conns.New()
+		cs := conns.New(clock.Monotonic)
 		cg := consumegate.New(d.MaxConsumeStreams)
 		gate := lifecycle.NewPhaseGate(lifecycle.PhaseDeps{Config: d.Config, Logger: d.Logger, Halt: d.Halt, Conns: cs})
 		sessions := session.New(d.Clock)

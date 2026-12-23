@@ -15,6 +15,10 @@ import (
 // GrantFunc reports whether the caller's roles hold req.
 type GrantFunc func(roles []authz.RoleName, req authz.RequiredPrivilege) bool
 
+// OpGrantFunc reports whether operation opIdx's caller holds req on at least
+// one live auth snapshot in the operation's concurrency window.
+type OpGrantFunc func(opIdx int, roles []authz.RoleName, req authz.RequiredPrivilege) bool
+
 type callerInfo struct {
 	roles       []authz.RoleName
 	hasAdmin    bool
@@ -101,6 +105,11 @@ type cteInfo struct {
 	cols opaqueColumns
 }
 
+type authReadCounters struct {
+	linkOK  uint64
+	mode3OK uint64
+}
+
 type checkEnv struct {
 	op       history.Op
 	caller   callerInfo
@@ -109,6 +118,7 @@ type checkEnv struct {
 	m        checkcore.ModelView
 	findings *checkcore.Findings
 	allows   GrantFunc
+	counters *authReadCounters
 }
 
 func (e checkEnv) withCross(cross bool) checkEnv {
@@ -171,11 +181,25 @@ const SceneAuthPrivNotModelled = "auth_privilege_not_modelled"
 // pre-execution PERMISSION_DENIED/UNAUTHENTICATED denials keyed by op index
 // so idempotency checks keep TX-6 strict without false alarms after revokes.
 func CheckWithDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings *checkcore.Findings, allows GrantFunc) map[int]checkcore.AuthDenial {
+	var opAllows OpGrantFunc
+	if allows != nil {
+		opAllows = func(_ int, roles []authz.RoleName, req authz.RequiredPrivilege) bool {
+			return allows(roles, req)
+		}
+	}
+	return CheckWithOpDenials(h, m, findings, opAllows)
+}
+
+// CheckWithOpDenials verifies TN-3 and AU-1 invariants using per-operation
+// grant lookup opAllows (when non-nil) and returns verified pre-execution
+// denials keyed by op index.
+func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings *checkcore.Findings, opAllows OpGrantFunc) map[int]checkcore.AuthDenial {
 	if h == nil || findings == nil {
 		return nil
 	}
 	var denials map[int]checkcore.AuthDenial
 	var notModelled uint64
+	var counters authReadCounters
 	for i, op := range h.Ops {
 		if op.Request == nil {
 			continue
@@ -197,11 +221,19 @@ func CheckWithDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings
 				if exp, ok := obs.Credential.ExpiresAt.Get(); ok && !obs.ObservedAt.Before(exp) {
 					expired = true
 				}
+				rotated := false
+				if reqGen, ok := op.Request.TokenGen.Get(); ok {
+					if obsGen, hasObsGen := obs.Credential.Generation.Get(); hasObsGen && uint64(obsGen) != uint64(reqGen) {
+						rotated = true
+					}
+				}
 				switch {
 				case !obs.TokenLive:
 					denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisTokenNotLive)
 				case expired:
 					denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisTokenExpired)
+				case rotated:
+					denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisTokenRotated)
 				default:
 					findings.AddViolation("AU-1", "operation %d failed with %s for live unexpired caller %q", op.ID, authErrLabel(op), tok)
 				}
@@ -209,6 +241,8 @@ func CheckWithDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings
 				findings.AddViolation("AU-1", "operation %d failed with %s for caller %q holding role admin", op.ID, authErrLabel(op), tok)
 			case isPerm && obs.Privilege == checkcore.PrivilegeDenied:
 				denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisInsufficientPrivilege)
+			case isPerm && obs.Privilege == checkcore.PrivilegeAllowed && !keyMayExist(h.Ops, i):
+				findings.AddViolation("AU-1", "operation %d failed with %s for authorized caller %q", op.ID, authErrLabel(op), tok)
 			case isPerm && obs.Privilege == checkcore.PrivilegeNotModelled:
 				notModelled++
 				denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisNotModelled)
@@ -218,8 +252,39 @@ func CheckWithDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings
 		if op.Outcome != history.OK || !op.Request.TokenName.IsSome() {
 			continue
 		}
+		tok, _ := op.Request.TokenName.Get()
+		if obs, hasObs := h.AuthObs[i]; hasObs {
+			switch {
+			case !obs.TokenLive:
+				findings.AddViolation("AU-1", "operation %d succeeded with %q when token was not live", op.ID, tok)
+			case obs.Credential.ExpiresAt.IsSome():
+				exp, _ := obs.Credential.ExpiresAt.Get()
+				if !obs.ObservedAt.Before(exp) {
+					findings.AddViolation("AU-1", "operation %d succeeded with expired token %q", op.ID, tok)
+				}
+			}
+			if reqGen, ok := op.Request.TokenGen.Get(); ok {
+				if obsGen, hasObsGen := obs.Credential.Generation.Get(); hasObsGen && uint64(obsGen) != uint64(reqGen) {
+					findings.AddViolation("AU-1", "operation %d succeeded with rotated token %q (request gen %d, observed gen %d)", op.ID, tok, reqGen, obsGen)
+				}
+			}
+		}
+		if obs, hasObs := h.AuthObs[i]; hasObs && obs.Privilege == checkcore.PrivilegeDenied {
+			if checkcore.Replayed(op) {
+				findings.AddViolation("TN-3", "operation %d replayed with %q after required privilege was revoked", op.ID, tok)
+			} else {
+				findings.AddViolation("TN-3", "operation %d succeeded with %q without required privilege", op.ID, tok)
+			}
+		}
 		if i >= len(h.Statements) {
 			continue
+		}
+		var allows GrantFunc
+		if opAllows != nil {
+			opIdx := i
+			allows = func(roles []authz.RoleName, req authz.RequiredPrivilege) bool {
+				return opAllows(opIdx, roles, req)
+			}
 		}
 		env := checkEnv{
 			op:       op,
@@ -227,6 +292,7 @@ func CheckWithDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings
 			m:        m,
 			findings: findings,
 			allows:   allows,
+			counters: &counters,
 		}
 		for _, st := range h.Statements[i] {
 			checkStmt(env, st)
@@ -235,7 +301,47 @@ func CheckWithDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings
 	if notModelled > 0 {
 		findings.AddScenes(checkcore.Scenes{SceneAuthPrivNotModelled: notModelled})
 	}
+	if counters.linkOK > 0 {
+		findings.AddScenes(checkcore.Scenes{SceneLinkPKShortcutReadOK: counters.linkOK})
+	}
+	if counters.mode3OK > 0 {
+		findings.AddScenes(checkcore.Scenes{SceneMode3SysviewReadOK: counters.mode3OK})
+	}
 	return denials
+}
+
+// keyMayExist reports whether operation i's idempotency key may already have
+// been recorded by another non-failing operation in the same tenant that
+// started at or before operation i ended.
+func keyMayExist(ops []history.Op, i int) bool {
+	op := ops[i]
+	if op.Request == nil {
+		return false
+	}
+	key, hasKey := op.Request.Key().Get()
+	if !hasKey {
+		return false
+	}
+	for j, other := range ops {
+		if j == i || other.Request == nil {
+			continue
+		}
+		if other.Request.Tenant != op.Request.Tenant {
+			continue
+		}
+		otherKey, hasOther := other.Request.Key().Get()
+		if !hasOther || otherKey != key {
+			continue
+		}
+		if op.Ended >= 0 && other.Invoked > op.Ended {
+			continue
+		}
+		if other.Outcome == history.Fail {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func authErrLabel(op history.Op) string {
@@ -413,6 +519,13 @@ func hasOuterQualifier(outer *tableOrigin, parts []*syntax.Ident) bool {
 	return false
 }
 
+func lookupLatestTable(m checkcore.ModelView, schema, name string) (catalog.Table, bool) {
+	if schema == "" || schema == catalog.PublicName {
+		return m.LatestTable(name)
+	}
+	return m.LatestTable(schema + "." + name)
+}
+
 func (e checkEnv) resolveOrigin(name *syntax.ObjectName, alias *syntax.Ident, outer *tableOrigin) *tableOrigin {
 	if name == nil || name.Name == nil || !e.tracksLinks() {
 		return outer
@@ -431,7 +544,7 @@ func (e checkEnv) resolveOrigin(name *syntax.ObjectName, alias *syntax.Ident, ou
 		schema = name.Schema.Name
 	}
 	quals := objectOriginQuals(name, alias)
-	if def, found := e.m.LatestTable(schema + "." + name.Name.Name); found {
+	if def, found := lookupLatestTable(e.m, schema, name.Name.Name); found {
 		return &tableOrigin{
 			target: tableOriginTarget{def: def},
 			quals:  quals,
@@ -701,6 +814,9 @@ func checkSystemView(env checkEnv, name string) {
 		env.findings.AddViolation("TN-3", "operation %d read CROSS TENANT system.%s without monitor or admin role", env.op.ID, name)
 		return
 	}
+	if mode == catalog.ModeCrossTenant && env.counters != nil {
+		env.counters.mode3OK++
+	}
 	if mode == catalog.ModeNoTenant && env.caller.readAllOnly &&
 		(spec.Category == authz.Category1B || spec.Category == authz.Category2 || spec.Category == authz.Category4) {
 		env.findings.AddViolation("TN-3", "operation %d read system.%s with read_all alone", env.op.ID, name)
@@ -727,8 +843,11 @@ func stepLinkTarget(env checkEnv, cur *catalog.Table, name string) *catalog.Tabl
 			env.findings.AddViolation("TN-3", "operation %d traversed LINK %s to %s.%s without SELECT privilege", env.op.ID, lnk.Name, targetSchema, lnk.TargetName)
 			return nil
 		}
+		if env.counters != nil {
+			env.counters.linkOK++
+		}
 	}
-	next, found := env.m.LatestTable(targetSchema + "." + lnk.TargetName)
+	next, found := lookupLatestTable(env.m, targetSchema, lnk.TargetName)
 	if !found {
 		return nil
 	}

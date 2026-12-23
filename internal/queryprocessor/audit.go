@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/pendingaudit"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // PendingAudits tracks audit lines awaiting State Machine apply confirmation
@@ -252,4 +253,5 @@ func emitDropOutboxAuditLines(ctx context.Context, p *Processor, parsed *syntax.
 		})
 	}
 	emitAuditLines(ctx, p.logger, principal, roles, entries)
+	testport.Scene(testport.AuthDropOutboxAudited)
 }

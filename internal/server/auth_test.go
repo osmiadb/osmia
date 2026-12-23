@@ -399,7 +399,7 @@ func TestAuthInterceptorFailClosedAndSecretFree(t *testing.T) {
 				t.Fatalf("non-admin %s = %v, want code %v with %s", tc.proc, cerr, tc.wantCode, tc.wantReason)
 			}
 		}
-		// Streaming lifted RPCs (Query and Transaction) also pass the interceptor and fail with LEADER_UNAVAILABLE at the handler gate.
+		// Streaming lifted RPCs (Query, Transaction, and Clone) also pass the interceptor and reach their handlers.
 		synctest.Test(t, func(t *testing.T) {
 			ln := pipelistener.New()
 			httpSrv := &http.Server{Handler: srv.Handler()}
@@ -440,11 +440,19 @@ func TestAuthInterceptorFailClosedAndSecretFree(t *testing.T) {
 			}
 			_, rerr := st.Receive()
 			_ = st.Close()
+			if connect.CodeOf(rerr) != connect.CodeUnavailable {
+				t.Fatalf("non-admin Transaction = %v, want Unavailable", rerr)
+			}
+			cst, err := cl.Clone(t.Context(), &osmiav1.CloneRequest{})
+			if err == nil {
+				_, err = cst.Receive()
+				_ = cst.Close()
+			}
 			tr.CloseIdleConnections()
 			_ = httpSrv.Close()
 			<-serveDone
-			if connect.CodeOf(rerr) != connect.CodeUnavailable {
-				t.Fatalf("non-admin Transaction = %v, want Unavailable", rerr)
+			if connect.CodeOf(err) != connect.CodeUnimplemented {
+				t.Fatalf("non-admin Clone = %v, want Unimplemented", err)
 			}
 		})
 	}

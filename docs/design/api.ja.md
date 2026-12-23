@@ -116,7 +116,7 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
 
 * 必要な権限はテナントに縛られていない認証情報の `admin` ロールであり、テナントに縛られた JWT や非 `admin` の認証情報は `PERMISSION_DENIED` で断る（[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）。
 * `CloneResponse` は、`CloneHeader`、`CloneShardBegin`、`CloneFileChunk`（`offset`、`data`、`eof`、`crc32c`）、`CloneWalChunk`（`offset`、`data`、`eof`、`crc32c`）、および `CloneComplete`（`cut_lsns`、`cut_time_unix_nano`）の `oneof part` で構成する。ファイル本体と WAL エントリはどちらもチャンク分割して転送するため、トランザクション上限（`64 MiB`）のエントリも単一メッセージ上限を圧迫せずに送れる。
-* 同時実行上限（1 ノードあたり `1` 本）と中断条件（無進捗 `60` 秒、保持 WAL `4 GiB`、最古保持セグメント `55` 分）は[大きさと時間の上限](limits.ja.md#大きさと時間の上限)と[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)にある。実行中に別の `Clone` を受けた場合は `SERVER_BUSY` で断る。
+* 同時実行上限と中断条件は[大きさと時間の上限](limits.ja.md#大きさと時間の上限)と[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)にある。実行中に別の `Clone` を受けた場合は `SERVER_BUSY` で断る。
 
 ## テスト用サービス
 

@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -29,8 +30,21 @@ type ControlState struct {
 	BackgroundPausedAtMicros opt.Val[ids.EpochMicros]
 }
 
+func validateControlState(s ControlState) error {
+	if s.BackgroundPaused != s.BackgroundPausedAtMicros.IsSome() {
+		if s.BackgroundPaused {
+			return errors.New("background_paused is true without background_paused_at_micros")
+		}
+		return errors.New("background_paused_at_micros is set while background_paused is false")
+	}
+	return nil
+}
+
 // EncodeControlState returns the value of the control_state key.
 func EncodeControlState(s ControlState) ([]byte, error) {
+	if err := validateControlState(s); err != nil {
+		return nil, fmt.Errorf("encode the value of the control_state key: %w", err)
+	}
 	msg := &internalv1.ControlState{
 		OutboxPaused:     s.OutboxPaused,
 		BackgroundPaused: s.BackgroundPaused,
@@ -63,6 +77,9 @@ func DecodeControlState(value []byte) (ControlState, error) {
 	}
 	if msg.BackgroundPausedAtMicros != nil {
 		s.BackgroundPausedAtMicros = opt.Some(ids.EpochMicros(*msg.BackgroundPausedAtMicros))
+	}
+	if err := validateControlState(s); err != nil {
+		return ControlState{}, fmt.Errorf("decode the value of the control_state key: %w", err)
 	}
 	return s, nil
 }

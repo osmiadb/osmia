@@ -78,7 +78,7 @@ func FuzzDecodeEnvelope(f *testing.F) {
 }
 
 func FuzzDecodeMarker(f *testing.F) {
-	data, err := backupfmt.EncodeMarker(backupfmt.Marker{DatabaseID: seedDBID(f), CreatedAtUnixNano: 10})
+	data, err := backupfmt.EncodeMarker(backupfmt.Marker{DatabaseID: seedDBID(f), CreatedAt: 10})
 	if err != nil {
 		f.Fatal(err)
 	}
@@ -108,15 +108,15 @@ func FuzzDecodeMarker(f *testing.F) {
 func FuzzDecodeBaseManifest(f *testing.F) {
 	sum := sha256.Sum256([]byte("obj"))
 	data, err := backupfmt.EncodeBaseManifest(backupfmt.BaseManifest{
-		Version:         backupfmt.ManifestVersion,
-		DatabaseID:      seedDBID(f),
-		ShardID:         "shard_1",
-		CheckpointLSN:   10,
-		Generation:      2,
-		CutTimeUnixNano: 500,
-		CatalogVersion:  3,
-		ShardMapEpoch:   1,
-		Files:           []backupfmt.BaseFile{{Path: "kv/MANIFEST", SHA256: sum, Size: 3, CRC32C: crc32.Checksum([]byte("obj"), crc32.MakeTable(crc32.Castagnoli))}},
+		Version:        backupfmt.ManifestVersion,
+		DatabaseID:     seedDBID(f),
+		ShardID:        "shard_1",
+		CheckpointLSN:  10,
+		Generation:     2,
+		CutTime:        500,
+		CatalogVersion: 3,
+		ShardMapEpoch:  1,
+		Files:          []backupfmt.BaseFile{{Path: "kv/MANIFEST", SHA256: sum, Size: 3, CRC32C: crc32.Checksum([]byte("obj"), crc32.MakeTable(crc32.Castagnoli))}},
 	})
 	if err != nil {
 		f.Fatal(err)
@@ -152,7 +152,7 @@ func FuzzDecodeBaseManifest(f *testing.F) {
 func FuzzDecodeWalEntryMeta(f *testing.F) {
 	for _, ref := range []opt.Val[logentry.LSN]{opt.None[logentry.LSN](), opt.Some(logentry.LSN(0)), opt.Some(logentry.LSN(42))} {
 		data, err := backupfmt.EncodeWalEntryMeta(backupfmt.WalEntryMeta{
-			LSN: 7, TimeUnixNano: 100, CatalogVersion: 2, ShardMapEpoch: 1, RefLSN: ref,
+			LSN: 7, Time: 100, CatalogVersion: 2, ShardMapEpoch: 1, RefLSN: ref,
 		})
 		if err != nil {
 			f.Fatal(err)
@@ -182,10 +182,14 @@ func FuzzDecodeWalEntryMeta(f *testing.F) {
 }
 
 func FuzzDecodeNodeWatermarks(f *testing.F) {
+	writerID, err := backupfmt.ParseWriterID("node-1")
+	if err != nil {
+		f.Fatal(err)
+	}
 	data, err := backupfmt.EncodeNodeWatermarks(backupfmt.NodeWatermarks{
 		DatabaseID: seedDBID(f),
-		WriterID:   "node-1",
-		Watermarks: []backupfmt.ShardWatermark{{ShardID: "meta", ShippedLSN: 4, HighTimeUnixNano: 50}},
+		WriterID:   writerID,
+		Watermarks: []backupfmt.ShardWatermark{{ShardID: "meta", ShippedLSN: 4, HighTime: 50}},
 	})
 	if err != nil {
 		f.Fatal(err)

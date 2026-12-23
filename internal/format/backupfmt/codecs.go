@@ -10,14 +10,19 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
+// UnixNanos is a timestamp in nanoseconds since the Unix epoch, in UTC.
+// Every int64 value is valid across the wire format.
+type UnixNanos int64
+
 // Marker is the payload of the backup destination ownership marker.
 type Marker struct {
-	DatabaseID        ids.DatabaseID
-	CreatedAtUnixNano int64
+	DatabaseID ids.DatabaseID
+	CreatedAt  UnixNanos
 }
 
 // BaseFile describes one content-addressed file referenced by a BaseManifest.
@@ -30,22 +35,22 @@ type BaseFile struct {
 
 // BaseManifest describes one base checkpoint of one shard.
 type BaseManifest struct {
-	Version         uint32
-	DatabaseID      ids.DatabaseID
-	ShardID         ids.ShardID
-	CheckpointLSN   logentry.LSN
-	Generation      BaseGen
-	CutTimeUnixNano int64
-	CatalogVersion  ids.CatalogVersion
-	ShardMapEpoch   ids.ShardMapEpoch
-	Files           []BaseFile
+	Version        uint32
+	DatabaseID     ids.DatabaseID
+	ShardID        ids.ShardID
+	CheckpointLSN  logentry.LSN
+	Generation     BaseGen
+	CutTime        UnixNanos
+	CatalogVersion ids.CatalogVersion
+	ShardMapEpoch  ids.ShardMapEpoch
+	Files          []BaseFile
 }
 
 // WalEntryMeta holds ordering and cross-shard consistency metadata for one
 // archived WAL entry.
 type WalEntryMeta struct {
 	LSN            logentry.LSN
-	TimeUnixNano   int64
+	Time           UnixNanos
 	CatalogVersion ids.CatalogVersion
 	ShardMapEpoch  ids.ShardMapEpoch
 	RefLSN         opt.Val[logentry.LSN]
@@ -54,15 +59,15 @@ type WalEntryMeta struct {
 // ShardWatermark records the contiguous shipped prefix of one shard written by
 // one writer.
 type ShardWatermark struct {
-	ShardID          ids.ShardID
-	ShippedLSN       logentry.LSN
-	HighTimeUnixNano int64
+	ShardID    ids.ShardID
+	ShippedLSN logentry.LSN
+	HighTime   UnixNanos
 }
 
 // NodeWatermarks records the shard watermarks published by one writer.
 type NodeWatermarks struct {
 	DatabaseID ids.DatabaseID
-	WriterID   string
+	WriterID   WriterID
 	Watermarks []ShardWatermark
 }
 
@@ -74,7 +79,7 @@ func EncodeMarker(m Marker) ([]byte, error) {
 	idBytes := m.DatabaseID.Bytes()
 	out, err := proto.MarshalOptions{Deterministic: true}.Marshal(&internalv1.Marker{
 		DatabaseId:        idBytes[:],
-		CreatedAtUnixNano: m.CreatedAtUnixNano,
+		CreatedAtUnixNano: int64(m.CreatedAt),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("encode backup marker: %w", err)
@@ -93,8 +98,8 @@ func DecodeMarker(data []byte) (Marker, error) {
 		return Marker{}, fmt.Errorf("decode backup marker: %w", err)
 	}
 	return Marker{
-		DatabaseID:        dbID,
-		CreatedAtUnixNano: msg.CreatedAtUnixNano,
+		DatabaseID: dbID,
+		CreatedAt:  UnixNanos(msg.CreatedAtUnixNano),
 	}, nil
 }
 
@@ -121,7 +126,7 @@ func EncodeBaseManifest(m BaseManifest) ([]byte, error) {
 		ShardId:         string(m.ShardID),
 		CheckpointLsn:   uint64(m.CheckpointLSN),
 		Generation:      uint64(m.Generation),
-		CutTimeUnixNano: m.CutTimeUnixNano,
+		CutTimeUnixNano: int64(m.CutTime),
 		CatalogVersion:  uint64(m.CatalogVersion),
 		ShardMapEpoch:   uint64(m.ShardMapEpoch),
 		Files:           files,
@@ -147,8 +152,7 @@ func DecodeBaseManifest(data []byte) (BaseManifest, error) {
 	}
 	var files []BaseFile
 	if len(msg.Files) > 0 {
-		// Cap decoded slice capacity to the encoded wire size.
-		files = make([]BaseFile, 0, min(len(msg.Files), len(data)))
+		files = make([]BaseFile, 0, len(msg.Files))
 		for i, f := range msg.Files {
 			if len(f.Sha256) != 32 {
 				return BaseManifest{}, fmt.Errorf("decode backup base manifest: file %d has sha256 length %d, want 32", i, len(f.Sha256))
@@ -164,15 +168,15 @@ func DecodeBaseManifest(data []byte) (BaseManifest, error) {
 		}
 	}
 	m := BaseManifest{
-		Version:         msg.ManifestVersion,
-		DatabaseID:      dbID,
-		ShardID:         ids.ShardID(msg.ShardId),
-		CheckpointLSN:   logentry.LSN(msg.CheckpointLsn),
-		Generation:      BaseGen(msg.Generation),
-		CutTimeUnixNano: msg.CutTimeUnixNano,
-		CatalogVersion:  ids.CatalogVersion(msg.CatalogVersion),
-		ShardMapEpoch:   ids.ShardMapEpoch(msg.ShardMapEpoch),
-		Files:           files,
+		Version:        msg.ManifestVersion,
+		DatabaseID:     dbID,
+		ShardID:        ids.ShardID(msg.ShardId),
+		CheckpointLSN:  logentry.LSN(msg.CheckpointLsn),
+		Generation:     BaseGen(msg.Generation),
+		CutTime:        UnixNanos(msg.CutTimeUnixNano),
+		CatalogVersion: ids.CatalogVersion(msg.CatalogVersion),
+		ShardMapEpoch:  ids.ShardMapEpoch(msg.ShardMapEpoch),
+		Files:          files,
 	}
 	if err := validateBaseManifest(m); err != nil {
 		return BaseManifest{}, fmt.Errorf("decode backup base manifest: %w", err)
@@ -187,8 +191,8 @@ func validateBaseManifest(m BaseManifest) error {
 	if m.DatabaseID == (ids.DatabaseID{}) {
 		return errors.New("database ID is zero")
 	}
-	if err := validateShardID(m.ShardID); err != nil {
-		return err
+	if !shardmap.IsValidShardID(m.ShardID) {
+		return fmt.Errorf("shard ID %q is not a canonical shard ID", m.ShardID)
 	}
 	if m.Generation > MaxBaseGen {
 		return fmt.Errorf("generation %d exceeds max %d", m.Generation, MaxBaseGen)
@@ -209,7 +213,7 @@ func validateBaseManifest(m BaseManifest) error {
 func EncodeWalEntryMeta(m WalEntryMeta) ([]byte, error) {
 	msg := &internalv1.WalEntryMeta{
 		Lsn:            uint64(m.LSN),
-		TimeUnixNano:   m.TimeUnixNano,
+		TimeUnixNano:   int64(m.Time),
 		CatalogVersion: uint64(m.CatalogVersion),
 		ShardMapEpoch:  uint64(m.ShardMapEpoch),
 	}
@@ -231,7 +235,7 @@ func DecodeWalEntryMeta(data []byte) (WalEntryMeta, error) {
 	}
 	m := WalEntryMeta{
 		LSN:            logentry.LSN(msg.Lsn),
-		TimeUnixNano:   msg.TimeUnixNano,
+		Time:           UnixNanos(msg.TimeUnixNano),
 		CatalogVersion: ids.CatalogVersion(msg.CatalogVersion),
 		ShardMapEpoch:  ids.ShardMapEpoch(msg.ShardMapEpoch),
 	}
@@ -253,12 +257,12 @@ func EncodeNodeWatermarks(w NodeWatermarks) ([]byte, error) {
 		wms[i] = &internalv1.ShardWatermark{
 			ShardId:          string(sw.ShardID),
 			ShippedLsn:       uint64(sw.ShippedLSN),
-			HighTimeUnixNano: sw.HighTimeUnixNano,
+			HighTimeUnixNano: int64(sw.HighTime),
 		}
 	}
 	out, err := proto.MarshalOptions{Deterministic: true}.Marshal(&internalv1.NodeWatermarks{
 		DatabaseId: idBytes[:],
-		WriterId:   w.WriterID,
+		WriterId:   w.WriterID.String(),
 		Watermarks: wms,
 	})
 	if err != nil {
@@ -277,21 +281,24 @@ func DecodeNodeWatermarks(data []byte) (NodeWatermarks, error) {
 	if err != nil {
 		return NodeWatermarks{}, fmt.Errorf("decode backup node watermarks: %w", err)
 	}
+	writerID, err := ParseWriterID(msg.WriterId)
+	if err != nil {
+		return NodeWatermarks{}, fmt.Errorf("decode backup node watermarks: %w", err)
+	}
 	var wms []ShardWatermark
 	if len(msg.Watermarks) > 0 {
-		// Cap decoded slice capacity to the encoded wire size.
-		wms = make([]ShardWatermark, 0, min(len(msg.Watermarks), len(data)))
+		wms = make([]ShardWatermark, 0, len(msg.Watermarks))
 		for _, sw := range msg.Watermarks {
 			wms = append(wms, ShardWatermark{
-				ShardID:          ids.ShardID(sw.ShardId),
-				ShippedLSN:       logentry.LSN(sw.ShippedLsn),
-				HighTimeUnixNano: sw.HighTimeUnixNano,
+				ShardID:    ids.ShardID(sw.ShardId),
+				ShippedLSN: logentry.LSN(sw.ShippedLsn),
+				HighTime:   UnixNanos(sw.HighTimeUnixNano),
 			})
 		}
 	}
 	w := NodeWatermarks{
 		DatabaseID: dbID,
-		WriterID:   msg.WriterId,
+		WriterID:   writerID,
 		Watermarks: wms,
 	}
 	if err := validateNodeWatermarks(w); err != nil {
@@ -304,12 +311,12 @@ func validateNodeWatermarks(w NodeWatermarks) error {
 	if w.DatabaseID == (ids.DatabaseID{}) {
 		return errors.New("database ID is zero")
 	}
-	if err := validateWriterID(w.WriterID); err != nil {
-		return err
+	if w.WriterID == (WriterID{}) {
+		return errors.New("writer ID is zero")
 	}
 	for i, sw := range w.Watermarks {
-		if err := validateShardID(sw.ShardID); err != nil {
-			return fmt.Errorf("watermark %d: %w", i, err)
+		if !shardmap.IsValidShardID(sw.ShardID) {
+			return fmt.Errorf("watermark %d: shard ID %q is not a canonical shard ID", i, sw.ShardID)
 		}
 	}
 	return checkNoDuplicate(len(w.Watermarks), func(i, j int) int {

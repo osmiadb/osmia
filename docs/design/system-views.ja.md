@@ -18,7 +18,7 @@
 * `disk_space_low` の見込みは、[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)にある。
 * `--in-memory` での起動は、[開発とテスト](operations.ja.md#開発とテスト)にある。
 * `memory_limit_bytes` の上限は、[メモリの上限](operations.ja.md#メモリの上限)にある。
-* インスタンス全体のバックグラウンド静止状態は `background_paused`（`BOOL`。[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)）で、Outbox 配送の一時停止状態は `outbox_paused`（`BOOL`。[Outbox の一時停止と手動破棄](streams.ja.md#outbox-の一時停止と手動破棄)）で返す（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+* インスタンス全体のバックグラウンド静止状態は `background_paused`（`BOOL`。[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)）で、Outbox 配送の一時停止状態は `outbox_paused`（`BOOL`。[Outbox の一時停止と手動破棄](streams.ja.md#outbox-の一時停止と手動破棄)）で返す。
 
 ### `system.cluster`
 

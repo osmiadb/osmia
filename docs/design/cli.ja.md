@@ -15,7 +15,7 @@
   * `osmia migrate status`：[`osmia migrate status`](migrations.ja.md#osmia-migrate-status)
   * `osmia schema inspect`：[`osmia schema inspect`](migrations.ja.md#osmia-schema-inspect)
   * `osmia export`、`osmia import`：[`osmia export` と `osmia import`](#osmia-export-と-osmia-import)（マイグレーションを作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
-  * `osmia clone --from <アドレス>`：[`osmia clone`](#osmia-clone)（バックアップと復元を作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
+  * `osmia clone --from <アドレス>`：[`osmia clone`](#osmia-clone)
   * `osmia jobs`、`osmia jobs wait`：[ジョブ](jobs.ja.md)
   * `osmia dlq redrive`：[再投入](consumers.ja.md#再投入)
   * `osmia dlq delete`：[削除](consumers.ja.md#削除)
@@ -31,7 +31,7 @@
 * 各コマンドの仕様は、次の節にある。
   * `osmia status`、`osmia upgrade-check`：[アップグレード](operations.ja.md#アップグレード)
   * `osmia restore`：[バックアップと復元](operations.ja.md#バックアップと復元)
-  * `osmia clone`：[`osmia clone`](#osmia-clone)（`--from` にサーバーアドレスまたは停止中データディレクトリを取り、`--data-dir` に静止状態の新しいデータディレクトリを作る。バックアップと復元を作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
+  * `osmia clone`：[`osmia clone`](#osmia-clone)（`--from` にサーバーアドレスまたは停止中データディレクトリを取り、`--data-dir` に静止状態の新しいデータディレクトリを作る）
   * `osmia create-admin-token`：[最初の管理者](security.ja.md#最初の管理者)
 
 * バックアップからの任意時点への完全な復元は `osmia restore` で行い、`--backup-url` を経由せずに稼働中サーバーまたは停止中データディレクトリから静止状態（`background_paused = TRUE`）の独立インスタンスを丸ごと複製する用途には [`osmia clone`](#osmia-clone) を使う。稼働中のサーバーから定義・マイグレーションの記録・テーブルの行を空の DB へ論理的に写す用途、および一時復元・複製したインスタンスから特定のテナントだけを書き出して稼働中の DB へ上書き復元する用途には [`osmia export` と `osmia import`](#osmia-export-と-osmia-import) を使い、アドホックなクエリ結果の抽出には [`osmia sql --format json`](#osmia-sql) を使う。`osmia schema inspect` が出力するのは定義だけであり、行とイベントは出力しない。

@@ -28,6 +28,9 @@ import (
 //     MarkerKey, WatermarksKey, ObjectBlobKey, BaseManifestKey, and
 //     WalSegmentKey from validated shard IDs, writer IDs, digests, LSNs, and
 //     generations.
+//   - backupfmt.WriterID: unexported string field constructed only by
+//     ParseWriterID after enforcing 1..128 bytes of [a-zA-Z0-9_.-] with no
+//     ".", "..", or ".." substring.
 //   - shardmap.ShardName: unexported string field constructed only by
 //     ShardNameOf after IsValidShardID.
 //   - logging.TraceIDName: unexported s field constructed only in
@@ -85,6 +88,7 @@ var namedTypes = map[pkgType]string{
 	{moduleInternal + "fencetoken", "FenceID"}:                      "b",
 	{moduleInternal + "format/ids", "DatabaseID"}:                   "b",
 	{moduleInternal + "format/backupfmt", "ObjectKey"}:              "s",
+	{moduleInternal + "format/backupfmt", "WriterID"}:               "s",
 	{moduleInternal + "format/shardmap", "ShardName"}:               "s",
 	{moduleInternal + "format/keyspace/outboxkey", "TargetIdent"}:   "s",
 	{moduleInternal + "logging", "TraceIDName"}:                     "s",

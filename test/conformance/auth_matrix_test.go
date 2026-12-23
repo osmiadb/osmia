@@ -938,6 +938,18 @@ var authMatrixEndpointCases = []authEndpointCase{
 		_, aerr := e.admin.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "PAUSE JOB 'j1'"})
 		assertCode(t, "admin ControlJob", aerr, connect.CodeUnimplemented)
 	}},
+	{"Clone", func(t *testing.T, e *authMatrixEnv, _, _, _, unauth, _ authMatrixClient) {
+		drain := func(c *client) error {
+			st, err := c.db.Clone(t.Context(), &osmiav1.CloneRequest{})
+			if err != nil {
+				return err
+			}
+			_, rerr := st.Receive()
+			return errors.Join(rerr, st.Close())
+		}
+		assertCode(t, "unauth Clone", drain(unauth.client), connect.CodeUnauthenticated)
+		assertCode(t, "admin Clone", drain(e.admin), connect.CodeUnimplemented)
+	}},
 	{"Consume", func(t *testing.T, _ *authMatrixEnv, _, other, _, unauth, adminMatrix authMatrixClient) {
 		assertConsumeDeniedZeroFrames(t, "unauth", unauth.client, "s1.ep_c", connect.CodeUnauthenticated)
 		assertConsumeDeniedZeroFrames(t, "other", other.client, "s1.ep_c", connect.CodePermissionDenied)
@@ -1179,8 +1191,8 @@ func assertEndpointCoverage(t *testing.T) {
 func TestAuthPrivilegeMatrixStatements(t *testing.T) {
 	parallel(t)
 	allStmts := statements.All()
-	if len(allStmts) != 71 {
-		t.Fatalf("statements.All() returned %d kinds, want 71", len(allStmts))
+	if len(allStmts) != 73 {
+		t.Fatalf("statements.All() returned %d kinds, want 73", len(allStmts))
 	}
 	assertEndpointCoverage(t)
 	e := newAuthMatrixEnv(t, false)

@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
@@ -47,6 +48,38 @@ func TestControlStateIsZeroWithoutItsKey(t *testing.T) {
 	get = func([]byte) ([]byte, bool, error) { return nil, false, broken }
 	if _, err := get.ControlState(); !errors.Is(err, broken) {
 		t.Fatalf("ControlState = %v, want the error of the read", err)
+	}
+}
+
+func TestControlStateRejectsBackgroundPausedTimestampMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state ControlState
+		msg   *internalv1.ControlState
+	}{
+		{
+			name:  "paused_without_timestamp",
+			state: ControlState{BackgroundPaused: true},
+			msg:   &internalv1.ControlState{BackgroundPaused: true},
+		},
+		{
+			name:  "unpaused_with_timestamp",
+			state: ControlState{BackgroundPaused: false, BackgroundPausedAtMicros: opt.Some(ids.EpochMicros(100))},
+			msg:   &internalv1.ControlState{BackgroundPaused: false, BackgroundPausedAtMicros: new(int64(100))},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := EncodeControlState(tc.state); err == nil {
+				t.Errorf("EncodeControlState(%+v) succeeded, want error", tc.state)
+			}
+			raw, err := marshal(tc.msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := DecodeControlState(raw); err == nil {
+				t.Errorf("DecodeControlState(%+v) succeeded, want error", tc.msg)
+			}
+		})
 	}
 }
 

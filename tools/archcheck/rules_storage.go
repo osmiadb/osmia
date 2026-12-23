@@ -102,7 +102,7 @@ var storageComponents = map[string]Component{
 	"storage/internal/binaryfuse": {},
 	"storage/internal/iogate":     {},
 	"format/backupfmt": {
-		MayUse: []string{"format/logentry"},
+		MayUse: []string{"format/logentry", "format/shardmap"},
 	},
 	"format/colpart": {
 		MayUse: []string{"format/keyspace", "format/keyspace/bitmap"},

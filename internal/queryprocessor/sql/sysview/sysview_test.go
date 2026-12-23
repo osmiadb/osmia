@@ -653,7 +653,11 @@ func TestSystemServerShowsTheBuildAndTheServer(t *testing.T) {
 	// snapshot of the statement.
 	paused := newState()
 	for _, ps := range []bool{true, false} {
-		v, err := catalog.EncodeControlState(catalog.ControlState{OutboxPaused: ps, BackgroundPaused: !ps})
+		st := catalog.ControlState{OutboxPaused: ps, BackgroundPaused: !ps}
+		if st.BackgroundPaused {
+			st.BackgroundPausedAtMicros = opt.Some(ids.EpochMicros(1000))
+		}
+		v, err := catalog.EncodeControlState(st)
 		if err != nil {
 			t.Fatal(err)
 		}

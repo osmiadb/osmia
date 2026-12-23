@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 type eventTargetEntry struct {
@@ -349,7 +350,7 @@ func observeAuthOp(hi *checkcore.HistoryIndex, snaps []authObsSnapshot, startIdx
 				continue
 			}
 			roles := sn.snap.ExpandRoles([]authz.RoleName{entry.Role})
-			switch privilegeOutcome(sn, roles, hi.Statements, i) {
+			switch privilegeOutcome(sn, roles, hi.Statements, i, op, hi.TenantLayout) {
 			case checkcore.PrivilegeDenied:
 				return obsFromSnapshot(sn, obsAt, op, tokName, checkcore.PrivilegeDenied)
 			case checkcore.PrivilegeNotModelled:
@@ -468,12 +469,23 @@ func combinePriv(a, b checkcore.PrivilegeOutcome) checkcore.PrivilegeOutcome {
 	return checkcore.PrivilegeAllowed
 }
 
-func privilegeOutcome(sn authObsSnapshot, roles []authz.RoleName, allStmts [][]syntax.Statement, i int) checkcore.PrivilegeOutcome {
+func privilegeOutcome(sn authObsSnapshot, roles []authz.RoleName, allStmts [][]syntax.Statement, i int, op history.Op, layout sqlmodel.TenantLayout) checkcore.PrivilegeOutcome {
 	if i >= len(allStmts) || len(allStmts[i]) == 0 {
 		return checkcore.PrivilegeNotModelled
 	}
 	hasAdmin := slices.Contains(roles, authz.RoleAdmin())
 	out := checkcore.PrivilegeAllowed
+	if op.Request != nil && !hasAdmin {
+		if tnRef, hasTn := op.Request.Tenant.Get(); hasTn && tnRef != "" {
+			typeID := layout.TypeOf(tnRef)
+			if typeID == 0 || !sn.snap.HasPrivilege(roles, authz.RequiredPrivilege{
+				Privilege: authz.PrivAnyTenant,
+				Target:    authz.TenantTypeTarget(typeID),
+			}) {
+				out = combinePriv(out, checkcore.PrivilegeNotModelled)
+			}
+		}
+	}
 	for _, st := range allStmts[i] {
 		out = combinePriv(out, stmtPriv(sn, roles, hasAdmin, st))
 		if out == checkcore.PrivilegeDenied {
@@ -495,14 +507,18 @@ func stmtPriv(sn authObsSnapshot, roles []authz.RoleName, hasAdmin bool, st synt
 	case *syntax.Explain:
 		return stmtPriv(sn, roles, hasAdmin, s.Statement)
 	case *syntax.Query:
-		out := checkcore.PrivilegeAllowed
 		if s.CrossTenant || len(s.With) > 0 {
-			out = checkcore.PrivilegeNotModelled
+			return checkcore.PrivilegeNotModelled
 		}
+		out := checkcore.PrivilegeAllowed
+		var singleTbl *syntax.ObjectName
+		var singleAlias *syntax.Ident
 		for _, sel := range s.Selects {
 			if sel == nil {
 				continue
 			}
+			var tblName *syntax.ObjectName
+			var tblAlias *syntax.Ident
 			if sel.From != nil {
 				if sel.From.Unnest != nil {
 					out = combinePriv(out, checkcore.PrivilegeNotModelled)
@@ -513,14 +529,24 @@ func stmtPriv(sn authObsSnapshot, roles []authz.RoleName, hasAdmin bool, st synt
 				} else if tn.Name.Schema != nil && tn.Name.Schema.Name == catalog.SystemName {
 					out = combinePriv(out, checkcore.PrivilegeNotModelled)
 				} else {
-					out = combinePriv(out, objectReqOutcome(snap, roles, authz.PrivSelect, authz.TableTarget, tn.Name))
+					tblName = tn.Name
+					tblAlias = tn.Alias
+					if evTarget, isEv := eventTargetIn(sn.events, tn.Name); isEv {
+						out = combinePriv(out, reqOutcome(snap, roles, authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: evTarget}))
+					} else {
+						out = combinePriv(out, objectReqOutcome(snap, roles, authz.PrivSelect, authz.TableTarget, tn.Name))
+					}
 				}
 			}
-			if selectHasUnmodelledExpr(sel) {
+			if len(s.Selects) == 1 {
+				singleTbl = tblName
+				singleAlias = tblAlias
+			}
+			if selectHasUnmodelledExpr(sel, tblName, tblAlias) {
 				out = combinePriv(out, checkcore.PrivilegeNotModelled)
 			}
 		}
-		if orderHasUnmodelledExpr(s.OrderBy, s.OrderSwitch) || exprHasUnmodelled(s.Limit) {
+		if orderHasUnmodelledExpr(s.OrderBy, s.OrderSwitch, singleTbl, singleAlias) || exprHasUnmodelledFor(s.Limit, nil, nil, false) {
 			out = combinePriv(out, checkcore.PrivilegeNotModelled)
 		}
 		return out
@@ -529,12 +555,15 @@ func stmtPriv(sn authObsSnapshot, roles []authz.RoleName, hasAdmin bool, st synt
 			return checkcore.PrivilegeNotModelled
 		}
 		out := objectReqOutcome(snap, roles, authz.PrivInsert, authz.TableTarget, s.Table)
+		if valuesHaveUnmodelled(s.Values) || selectItemsHaveUnmodelled(s.Returning, s.Table, nil, false) {
+			out = combinePriv(out, checkcore.PrivilegeNotModelled)
+		}
 		if s.OnConflict != nil && !s.OnConflict.DoNothing {
 			out = combinePriv(out, objectReqOutcome(snap, roles, authz.PrivUpdate, authz.TableTarget, s.Table))
-			if exprHasColumnRef(s.OnConflict.Where) || assignmentsHaveColumnRef(s.OnConflict.Set) {
+			if exprHasTableColumnRef(s.OnConflict.Where, true) || assignmentsHaveTableColumnRef(s.OnConflict.Set, true) {
 				out = combinePriv(out, objectReqOutcome(snap, roles, authz.PrivSelect, authz.TableTarget, s.Table))
 			}
-			if exprHasUnmodelled(s.OnConflict.Where) || assignmentsHaveUnmodelled(s.OnConflict.Set) {
+			if exprHasUnmodelledFor(s.OnConflict.Where, s.Table, nil, true) || assignmentsHaveUnmodelled(s.OnConflict.Set, s.Table, nil, true) {
 				out = combinePriv(out, checkcore.PrivilegeNotModelled)
 			}
 		}
@@ -547,10 +576,10 @@ func stmtPriv(sn authObsSnapshot, roles []authz.RoleName, hasAdmin bool, st synt
 		return out
 	case *syntax.Update:
 		out := objectReqOutcome(snap, roles, authz.PrivUpdate, authz.TableTarget, s.Table)
-		if exprHasColumnRef(s.Where) || assignmentsHaveColumnRef(s.Set) || orderHasColumnRef(s.OrderBy, s.OrderSwitch) || len(s.Returning) > 0 {
+		if exprHasTableColumnRef(s.Where, false) || assignmentsHaveTableColumnRef(s.Set, false) || orderHasColumnRef(s.OrderBy, s.OrderSwitch) || len(s.Returning) > 0 {
 			out = combinePriv(out, objectReqOutcome(snap, roles, authz.PrivSelect, authz.TableTarget, s.Table))
 		}
-		if exprHasUnmodelled(s.Where) || assignmentsHaveUnmodelled(s.Set) || orderHasUnmodelledExpr(s.OrderBy, s.OrderSwitch) || exprHasUnmodelled(s.Limit) {
+		if exprHasUnmodelledFor(s.Where, s.Table, s.Alias, false) || assignmentsHaveUnmodelled(s.Set, s.Table, s.Alias, false) || orderHasUnmodelledExpr(s.OrderBy, s.OrderSwitch, s.Table, s.Alias) || exprHasUnmodelledFor(s.Limit, s.Table, s.Alias, false) || selectItemsHaveUnmodelled(s.Returning, s.Table, s.Alias, false) {
 			out = combinePriv(out, checkcore.PrivilegeNotModelled)
 		}
 		return out
@@ -559,10 +588,10 @@ func stmtPriv(sn authObsSnapshot, roles []authz.RoleName, hasAdmin bool, st synt
 			return checkcore.PrivilegeNotModelled
 		}
 		out := objectReqOutcome(snap, roles, authz.PrivDelete, authz.TableTarget, s.Table)
-		if exprHasColumnRef(s.Where) || orderHasColumnRef(s.OrderBy, s.OrderSwitch) || len(s.Returning) > 0 {
+		if exprHasTableColumnRef(s.Where, false) || orderHasColumnRef(s.OrderBy, s.OrderSwitch) || len(s.Returning) > 0 {
 			out = combinePriv(out, objectReqOutcome(snap, roles, authz.PrivSelect, authz.TableTarget, s.Table))
 		}
-		if exprHasUnmodelled(s.Where) || orderHasUnmodelledExpr(s.OrderBy, s.OrderSwitch) || exprHasUnmodelled(s.Limit) {
+		if exprHasUnmodelledFor(s.Where, s.Table, s.Alias, false) || orderHasUnmodelledExpr(s.OrderBy, s.OrderSwitch, s.Table, s.Alias) || exprHasUnmodelledFor(s.Limit, s.Table, s.Alias, false) || selectItemsHaveUnmodelled(s.Returning, s.Table, s.Alias, false) {
 			out = combinePriv(out, checkcore.PrivilegeNotModelled)
 		}
 		return out
@@ -599,16 +628,24 @@ func stmtPriv(sn authObsSnapshot, roles []authz.RoleName, hasAdmin bool, st synt
 		return out
 	case *syntax.CreateTable:
 		out := schemaReqOutcome(snap, roles, authz.PrivCreate, s.Name)
-		if len(s.Links) > 0 {
+		if len(s.Links) > 0 || createTableHasTTL(s) {
 			out = combinePriv(out, checkcore.PrivilegeNotModelled)
 		}
 		return out
 	case *syntax.CreateType:
 		return schemaReqOutcome(snap, roles, authz.PrivCreate, s.Name)
 	case *syntax.CreateStream:
-		return schemaReqOutcome(snap, roles, authz.PrivCreate, s.Name)
+		out := schemaReqOutcome(snap, roles, authz.PrivCreate, s.Name)
+		if len(s.Links) > 0 {
+			out = combinePriv(out, checkcore.PrivilegeNotModelled)
+		}
+		return out
 	case *syntax.CreateQueue:
-		return schemaReqOutcome(snap, roles, authz.PrivCreate, s.Name)
+		out := schemaReqOutcome(snap, roles, authz.PrivCreate, s.Name)
+		if len(s.Links) > 0 {
+			out = combinePriv(out, checkcore.PrivilegeNotModelled)
+		}
+		return out
 	case *syntax.CreateConsumer:
 		out := schemaReqOutcome(snap, roles, authz.PrivCreate, s.Name)
 		if s.Stream != nil {
@@ -619,14 +656,22 @@ func stmtPriv(sn authObsSnapshot, roles []authz.RoleName, hasAdmin bool, st synt
 		return schemaReqOutcome(snap, roles, authz.PrivCreate, s.Name)
 	case *syntax.AlterTable:
 		out := schemaReqOutcome(snap, roles, authz.PrivAlter, s.Name)
-		if s.Action == syntax.AlterAddLink {
+		if s.Action == syntax.AlterAddLink || alterHasTTL(&s.SchemaAlteration) {
 			out = combinePriv(out, checkcore.PrivilegeNotModelled)
 		}
 		return out
 	case *syntax.AlterStream:
-		return schemaReqOutcome(snap, roles, authz.PrivAlter, s.Name)
+		out := schemaReqOutcome(snap, roles, authz.PrivAlter, s.Name)
+		if s.Alter != nil && (s.Alter.Action == syntax.AlterAddLink || alterHasTTL(s.Alter)) {
+			out = combinePriv(out, checkcore.PrivilegeNotModelled)
+		}
+		return out
 	case *syntax.AlterQueue:
-		return schemaReqOutcome(snap, roles, authz.PrivAlter, s.Name)
+		out := schemaReqOutcome(snap, roles, authz.PrivAlter, s.Name)
+		if s.Alter != nil && (s.Alter.Action == syntax.AlterAddLink || alterHasTTL(s.Alter)) {
+			out = combinePriv(out, checkcore.PrivilegeNotModelled)
+		}
+		return out
 	case *syntax.AlterConsumer:
 		return schemaReqOutcome(snap, roles, authz.PrivAlter, s.Name)
 	case *syntax.AlterSchedule:
@@ -790,13 +835,49 @@ func eventTargetIn(events []eventTargetEntry, obj *syntax.ObjectName) (authz.Pri
 	return authz.PrivilegeTarget{}, false
 }
 
-func exprHasColumnRef(e syntax.Expr) bool {
+func createTableHasTTL(s *syntax.CreateTable) bool {
+	if len(s.InTupleTTLs) > 0 {
+		return true
+	}
+	for _, c := range s.Columns {
+		if c != nil && (c.TTL != nil || c.TTLSet != nil) {
+			return true
+		}
+	}
+	return false
+}
+
+func alterHasTTL(a *syntax.SchemaAlteration) bool {
+	if a == nil {
+		return false
+	}
+	switch a.Action {
+	case syntax.AlterSetTTL, syntax.AlterSetColumnTTL:
+		return true
+	case syntax.AlterAddColumn:
+		return a.ColumnDef != nil && (a.ColumnDef.TTL != nil || a.ColumnDef.TTLSet != nil)
+	case syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
+		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterSetDataType,
+		syntax.AlterDropExpression, syntax.AlterAddField, syntax.AlterRenameField,
+		syntax.AlterDropField, syntax.AlterDropColumnTTL, syntax.AlterAddIndex,
+		syntax.AlterDropIndex, syntax.AlterRebuildIndex, syntax.AlterAddConstraint,
+		syntax.AlterDropConstraint, syntax.AlterRebuildConstraint, syntax.AlterDropTTL,
+		syntax.AlterAddLink, syntax.AlterDropLink:
+		return false
+	}
+	return false
+}
+
+func exprHasTableColumnRef(e syntax.Expr, allowExcluded bool) bool {
 	if e == nil {
 		return false
 	}
 	found := false
 	syntax.Walk(e, func(n syntax.Node) syntax.WalkAction {
-		if _, ok := n.(*syntax.ColumnRef); ok {
+		if x, ok := n.(*syntax.ColumnRef); ok {
+			if allowExcluded && len(x.Parts) == 2 && x.Parts[0].Name == "excluded" {
+				return syntax.WalkContinue
+			}
 			found = true
 			return syntax.WalkStop
 		}
@@ -805,7 +886,45 @@ func exprHasColumnRef(e syntax.Expr) bool {
 	return found
 }
 
-func exprHasUnmodelled(e syntax.Expr) bool {
+func refQualifierAllowed(parts []*syntax.Ident, table *syntax.ObjectName, alias *syntax.Ident, allowExcluded bool) bool {
+	switch len(parts) {
+	case 1:
+		return true
+	case 2:
+		first := parts[0].Name
+		if allowExcluded && first == "excluded" {
+			return true
+		}
+		if alias != nil {
+			return first == alias.Name
+		}
+		return table != nil && table.Name != nil && first == table.Name.Name
+	default:
+		return false
+	}
+}
+
+func starTableAllowed(starTbl, table *syntax.ObjectName, alias *syntax.Ident) bool {
+	if starTbl == nil || starTbl.Name == nil {
+		return false
+	}
+	if alias != nil {
+		return starTbl.Schema == nil && starTbl.Name.Name == alias.Name
+	}
+	if table == nil || table.Name == nil || starTbl.Name.Name != table.Name.Name {
+		return false
+	}
+	if starTbl.Schema == nil {
+		return true
+	}
+	tblSchema := catalog.PublicName
+	if table.Schema != nil {
+		tblSchema = table.Schema.Name
+	}
+	return starTbl.Schema.Name == tblSchema
+}
+
+func exprHasUnmodelledFor(e syntax.Expr, table *syntax.ObjectName, alias *syntax.Ident, allowExcluded bool) bool {
 	if e == nil {
 		return false
 	}
@@ -816,7 +935,7 @@ func exprHasUnmodelled(e syntax.Expr) bool {
 			found = true
 			return syntax.WalkStop
 		case *syntax.ColumnRef:
-			if len(x.Parts) >= 3 {
+			if !refQualifierAllowed(x.Parts, table, alias, allowExcluded) {
 				found = true
 				return syntax.WalkStop
 			}
@@ -826,18 +945,47 @@ func exprHasUnmodelled(e syntax.Expr) bool {
 	return found
 }
 
-func assignmentsHaveColumnRef(as []*syntax.Assignment) bool {
-	for _, a := range as {
-		if a != nil && exprHasColumnRef(a.Value) {
+func valuesHaveUnmodelled(rows [][]syntax.Expr) bool {
+	for _, row := range rows {
+		for _, e := range row {
+			if exprHasUnmodelledFor(e, nil, nil, false) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func selectItemsHaveUnmodelled(items []*syntax.SelectItem, table *syntax.ObjectName, alias *syntax.Ident, allowExcluded bool) bool {
+	for _, it := range items {
+		if it == nil {
+			continue
+		}
+		if it.Star {
+			if it.Table != nil && !starTableAllowed(it.Table, table, alias) {
+				return true
+			}
+			continue
+		}
+		if exprHasUnmodelledFor(it.Expr, table, alias, allowExcluded) {
 			return true
 		}
 	}
 	return false
 }
 
-func assignmentsHaveUnmodelled(as []*syntax.Assignment) bool {
+func assignmentsHaveTableColumnRef(as []*syntax.Assignment, allowExcluded bool) bool {
 	for _, a := range as {
-		if a != nil && exprHasUnmodelled(a.Value) {
+		if a != nil && exprHasTableColumnRef(a.Value, allowExcluded) {
+			return true
+		}
+	}
+	return false
+}
+
+func assignmentsHaveUnmodelled(as []*syntax.Assignment, table *syntax.ObjectName, alias *syntax.Ident, allowExcluded bool) bool {
+	for _, a := range as {
+		if a != nil && exprHasUnmodelledFor(a.Value, table, alias, allowExcluded) {
 			return true
 		}
 	}
@@ -846,60 +994,61 @@ func assignmentsHaveUnmodelled(as []*syntax.Assignment) bool {
 
 func orderHasColumnRef(items []*syntax.OrderItem, sw *syntax.OrderSwitch) bool {
 	for _, it := range items {
-		if it != nil && exprHasColumnRef(it.Expr) {
+		if it != nil && exprHasTableColumnRef(it.Expr, false) {
 			return true
 		}
 	}
 	if sw == nil {
 		return false
 	}
-	if exprHasColumnRef(sw.Param) || exprHasColumnRef(sw.Default) {
+	if exprHasTableColumnRef(sw.Param, false) || exprHasTableColumnRef(sw.Default, false) {
 		return true
 	}
 	for _, br := range sw.Branches {
-		if br != nil && (exprHasColumnRef(br.Label) || orderHasColumnRef(br.OrderBy, nil)) {
+		if br != nil && (exprHasTableColumnRef(br.Label, false) || orderHasColumnRef(br.OrderBy, nil)) {
 			return true
 		}
 	}
 	return false
 }
 
-func orderHasUnmodelledExpr(items []*syntax.OrderItem, sw *syntax.OrderSwitch) bool {
+func orderHasUnmodelledExpr(items []*syntax.OrderItem, sw *syntax.OrderSwitch, table *syntax.ObjectName, alias *syntax.Ident) bool {
 	for _, it := range items {
-		if it != nil && exprHasUnmodelled(it.Expr) {
+		if it != nil && exprHasUnmodelledFor(it.Expr, table, alias, false) {
 			return true
 		}
 	}
 	if sw == nil {
 		return false
 	}
-	if exprHasUnmodelled(sw.Param) || exprHasUnmodelled(sw.Default) {
+	if exprHasUnmodelledFor(sw.Param, table, alias, false) || exprHasUnmodelledFor(sw.Default, table, alias, false) {
 		return true
 	}
 	for _, br := range sw.Branches {
-		if br != nil && (exprHasUnmodelled(br.Label) || orderHasUnmodelledExpr(br.OrderBy, nil)) {
+		if br != nil && (exprHasUnmodelledFor(br.Label, table, alias, false) || orderHasUnmodelledExpr(br.OrderBy, nil, table, alias)) {
 			return true
 		}
 	}
 	return false
 }
 
-func selectHasUnmodelledExpr(sel *syntax.Select) bool {
-	for _, it := range sel.Items {
-		if it != nil && exprHasUnmodelled(it.Expr) {
-			return true
-		}
+func selectHasUnmodelledExpr(sel *syntax.Select, table *syntax.ObjectName, alias *syntax.Ident) bool {
+	if selectItemsHaveUnmodelled(sel.Items, table, alias, false) {
+		return true
 	}
-	if exprHasUnmodelled(sel.Where) || exprHasUnmodelled(sel.Having) {
+	if exprHasUnmodelledFor(sel.Where, table, alias, false) || exprHasUnmodelledFor(sel.Having, table, alias, false) {
 		return true
 	}
 	for _, g := range sel.GroupBy {
-		if exprHasUnmodelled(g) {
+		if exprHasUnmodelledFor(g, table, alias, false) {
 			return true
 		}
 	}
 	if sel.Fill != nil {
-		return exprHasUnmodelled(sel.Fill.From) || exprHasUnmodelled(sel.Fill.To) || exprHasUnmodelled(sel.Fill.Step) || exprHasUnmodelled(sel.Fill.TimeZone)
+		return exprHasUnmodelledFor(sel.Fill.From, table, alias, false) ||
+			exprHasUnmodelledFor(sel.Fill.To, table, alias, false) ||
+			exprHasUnmodelledFor(sel.Fill.Step, table, alias, false) ||
+			exprHasUnmodelledFor(sel.Fill.TimeZone, table, alias, false)
 	}
 	return false
 }

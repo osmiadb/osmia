@@ -2,6 +2,7 @@ package pendingaudit
 
 import (
 	"testing"
+	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
@@ -97,4 +98,44 @@ func TestQueueDiscardReportsFalseAndUnlocksBeforeCallback(t *testing.T) {
 	if len(outcomes) != 3 || !outcomes[2] {
 		t.Fatalf("Flush(11) outcomes = %v, want [false false true]", outcomes)
 	}
+}
+
+func TestQueueAddSeesStopClosedUnderLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entered := make(chan struct{})
+		proceed := make(chan struct{})
+		q := &Queue{
+			beforeLock: func() {
+				close(entered)
+				<-proceed
+			},
+		}
+		stopped := make(chan struct{})
+		var calls int
+		var gotApplied bool
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			q.Add(logentry.LSN(10), stopped, func(applied bool) {
+				calls++
+				gotApplied = applied
+			})
+		}()
+		<-entered
+		// Force endTerm's close(stopped) + Discard() before Add acquires q.mu.
+		close(stopped)
+		q.Discard()
+		close(proceed)
+		<-done
+
+		if calls != 1 || gotApplied {
+			t.Fatalf("Add raced with stop+Discard: calls=%d applied=%t, want 1 and false", calls, gotApplied)
+		}
+		q.mu.Lock()
+		remaining := len(q.entries)
+		q.mu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("Add stranded %d entries after stop+Discard, want 0", remaining)
+		}
+	})
 }

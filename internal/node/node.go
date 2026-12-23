@@ -976,6 +976,12 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 		}
 	}
 	for _, sh := range n.shards {
+		if cur := sh.state.Swap(nil); cur != nil {
+			cur.adj.StopWaiting()
+		}
+		sh.pendingAudits.Discard()
+	}
+	for _, sh := range n.shards {
 		if cerr := sh.log.Close(); cerr != nil {
 			err = errors.Join(err, fmt.Errorf("write out and close shard %q journal: %w", sh.id, cerr))
 		}

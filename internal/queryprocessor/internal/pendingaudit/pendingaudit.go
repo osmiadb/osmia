@@ -36,9 +36,10 @@ type readyCallback struct {
 // Queue tracks audit callbacks waiting for State Machine apply confirmation.
 // Its methods are safe for concurrent use.
 type Queue struct {
-	mu      sync.Mutex
-	applied logentry.LSN
-	entries []entry
+	mu         sync.Mutex
+	applied    logentry.LSN
+	entries    []entry
+	beforeLock func()
 }
 
 // New returns an empty pending-audit queue.
@@ -53,14 +54,18 @@ func (q *Queue) Add(lsn logentry.LSN, stopped <-chan struct{}, emit func(applied
 	if emit == nil {
 		return
 	}
+	if q.beforeLock != nil {
+		q.beforeLock()
+	}
+	q.mu.Lock()
 	if isClosed(stopped) {
+		q.mu.Unlock()
 		emit(false)
 		return
 	}
-	q.mu.Lock()
 	if q.applied >= lsn {
 		q.mu.Unlock()
-		emit(!isClosed(stopped))
+		emit(true)
 		return
 	}
 	q.entries = append(q.entries, entry{

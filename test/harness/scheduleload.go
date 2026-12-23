@@ -131,6 +131,10 @@ const (
 	// and runs the firing again at the same minute (brief). A defect that makes the firing add ticks with no end fills
 	// the run with them, so its runs keep short.
 	scheduleBrief
+	// scheduleDiskFull verifies blocked_reason = 'DISK_FULL' across cron steps
+	// without filling BUFFER_FULL, then restores free space and verifies one
+	// latest tick fires with the earlier due times skipped as 'MISSED'.
+	scheduleDiskFull
 )
 
 // scheduleFaultRun returns the run of the Schedules with the fault kind.
@@ -168,7 +172,7 @@ func scheduleRun(s Seed, kind scheduleFault, fill bool, steps int, defects []str
 	d := &scheduleDrive{kind: kind, fill: fill, steps: steps, now: start, start: start, rng: rng, paused: map[string]bool{}}
 	return serverRun{
 		seed: s, defects: defects,
-		lives: []serverLife{{load: true, small: !fill, clockAt: start}, {small: true, clockAt: stopped}},
+		lives: []serverLife{{load: true, small: !fill, clockAt: start, control: kind == scheduleDiskFull}, {small: true, clockAt: stopped}},
 		script: func(_ workload.TxLoad, p *workload.Planner) []workload.TxOp {
 			d.p = p
 			var steps []history.Step
@@ -205,14 +209,23 @@ func deadTicksOp(name string) workload.TxOp {
 	return workload.QueryStepOp("", history.Step{SQL: "SELECT _event_id, _scheduled_at, _trigger FROM dead_letters(" + name + ")"})
 }
 
+type scheduleBlockedKind int
+
+const (
+	scheduleNotBlocked scheduleBlockedKind = iota
+	scheduleBlockedBufferFull
+	scheduleBlockedDiskFull
+)
+
 // scheduleStat is the state of the firing of a Schedule, as
 // system.schedule_stats shows it.
 type scheduleStat struct {
-	paused, waits bool
-	hasNext       bool
-	next          time.Time
-	last          time.Time
-	skipped       uint64
+	paused  bool
+	blocked scheduleBlockedKind
+	hasNext bool
+	next    time.Time
+	last    time.Time
+	skipped uint64
 }
 
 // scheduleDrive is the drive of a run of the Schedules.
@@ -247,6 +260,9 @@ func (d *scheduleDrive) run(ctx context.Context, srv scriptServer) (err error) {
 	}
 	if d.kind == scheduleBrief {
 		return d.brief(ctx)
+	}
+	if d.kind == scheduleDiskFull {
+		return d.diskFullWait(ctx)
 	}
 	steps := []func(context.Context) error{d.prologue}
 	if d.fill {
@@ -322,9 +338,18 @@ func (d *scheduleDrive) stats(ctx context.Context) (map[string]scheduleStat, err
 		if len(row) != workload.ScheduleStatsColumns || row[0].String == nil {
 			continue
 		}
+		blocked := scheduleNotBlocked
+		if row[4].String != nil {
+			switch *row[4].String {
+			case "BUFFER_FULL":
+				blocked = scheduleBlockedBufferFull
+			case "DISK_FULL":
+				blocked = scheduleBlockedDiskFull
+			}
+		}
 		st := scheduleStat{
-			paused: row[1].String != nil && *row[1].String == check.StatePaused,
-			waits:  row[4].String != nil && *row[4].String == "BUFFER_FULL",
+			paused:  row[1].String != nil && *row[1].String == check.StatePaused,
+			blocked: blocked,
 		}
 		if t, ok := workload.ValueTime(row[3]); ok {
 			st.hasNext, st.next = true, t
@@ -340,8 +365,8 @@ func (d *scheduleDrive) stats(ctx context.Context) (map[string]scheduleStat, err
 
 // settle reads system.schedule_stats until the firing of each Schedule
 // that runs took the times that passed up to the clock: it is paused,
-// waits with 'BUFFER_FULL', or has its next time after the clock. It
-// returns the last state that it read.
+// waits with 'BUFFER_FULL' or 'DISK_FULL', or has its next time after the
+// clock. It returns the last state that it read.
 func (d *scheduleDrive) settle(ctx context.Context) (map[string]scheduleStat, error) {
 	var last map[string]scheduleStat
 	for range scheduleSettleTries {
@@ -352,7 +377,7 @@ func (d *scheduleDrive) settle(ctx context.Context) (map[string]scheduleStat, er
 		if st != nil {
 			last = st
 			if !slices.ContainsFunc(slices.Collect(maps.Values(st)), func(s scheduleStat) bool {
-				return !s.paused && !s.waits && s.hasNext && !s.next.After(d.now)
+				return !s.paused && s.blocked == scheduleNotBlocked && s.hasNext && !s.next.After(d.now)
 			}) {
 				return st, nil
 			}
@@ -424,9 +449,14 @@ func (d *scheduleDrive) take(ctx context.Context, name string, n int, settle fun
 	}
 	took := 0
 	for took < n {
-		msg, err := d.next(cw)
-		if err != nil || msg == nil {
-			return took, errors.Join(err, cw.closeConn())
+		var msg *osmiav1.DeliveredMessage
+		switch w := cw.awaitDelivery(scheduleTakeWait).(type) {
+		case deliveryCame:
+			msg = w.msg
+		case deliveryStreamEnded, deliveryWaitPassed:
+			return took, cw.closeConn()
+		default:
+			return took, errors.Join(fmt.Errorf("unknown delivery wait %T", w), cw.closeConn())
 		}
 		cw.record(msg)
 		took++
@@ -441,22 +471,6 @@ func (d *scheduleDrive) take(ctx context.Context, name string, n int, settle fun
 		}
 	}
 	return took, cw.closeConn()
-}
-
-// next waits up to scheduleTakeWait for the next delivery of the stream of
-// cw, and returns nil when none comes.
-func (d *scheduleDrive) next(cw *consumerWorker) (*osmiav1.DeliveredMessage, error) {
-	deadline := clock.Real{}.Now().Add(scheduleTakeWait)
-	for {
-		msg, ok, ended := cw.conn.take()
-		switch {
-		case ok:
-			return msg, nil
-		case ended || clock.Real{}.Now().After(deadline):
-			return nil, nil
-		}
-		<-clock.NewTimer(clock.Real{}, consumerPoll).C()
-	}
 }
 
 // settleWith returns a settle function of take that settles a delivery
@@ -634,12 +648,67 @@ func (d *scheduleDrive) fired(ctx context.Context, name string) error {
 		if err != nil {
 			return err
 		}
-		if s, ok := st[name]; ok && !s.waits && s.hasNext && s.next.After(d.now) {
+		if s, ok := st[name]; ok && s.blocked == scheduleNotBlocked && s.hasNext && s.next.After(d.now) {
 			return nil
 		}
 		<-clock.NewTimer(clock.Real{}, scheduleSettlePoll).C()
 	}
 	return nil
+}
+
+// diskFullWait drops free disk space below disk_write_stop_bytes, advances
+// os_clock across three cron minutes to verify blocked_reason = 'DISK_FULL'
+// without firing or skipping, restores free space to harnessDefaultAvailBytes,
+// and waits for one latest tick to fire with the earlier two minutes skipped
+// as 'MISSED'.
+func (d *scheduleDrive) diskFullWait(ctx context.Context) error {
+	stopBytes, err := readDiskWriteStopBytes(ctx, d.s.addr, d.s.auth)
+	if err != nil {
+		return err
+	}
+	var sc diskSpaceController
+	winIdx, err := sc.setFull(d.s.ctl, d.s.rec, 0, stopBytes/2, stopBytes)
+	if err != nil {
+		return err
+	}
+	if err := d.move(3 * time.Minute); err != nil {
+		return err
+	}
+	blocked, err := d.settle(ctx)
+	if err != nil {
+		return err
+	}
+	stBlocked, hasBlocked := blocked[schedRun]
+	enteredDiskFull := hasBlocked && stBlocked.blocked == scheduleBlockedDiskFull && stBlocked.skipped == 0
+	if !enteredDiskFull {
+		d.s.violate(history.Violation{
+			Check:     history.CheckNameHistory,
+			Invariant: "OP-2",
+			Message:   fmt.Sprintf("during disk-full window, %s stats = %+v (present=%t), want blocked_reason = 'DISK_FULL' and skipped = 0", schedRun, stBlocked, hasBlocked),
+		})
+	}
+	if err := sc.clearToHigh(d.s.ctl, d.s.rec, winIdx, stopBytes); err != nil {
+		return err
+	}
+	if err := d.fired(ctx, schedRun); err != nil {
+		return err
+	}
+	after, err := d.stats(ctx)
+	if err != nil {
+		return err
+	}
+	stAfter, hasAfter := after[schedRun]
+	recovered := hasAfter && stAfter.blocked == scheduleNotBlocked && stAfter.hasNext && stAfter.next.After(d.now) && stAfter.skipped == 2 && !stAfter.last.IsZero()
+	if enteredDiskFull && recovered {
+		return d.drain(ctx, schedRun)
+	}
+	if !enteredDiskFull {
+		// OP-2 violation was already recorded above; return nil so post-run
+		// schedulecheck still runs and flags CR-3 under
+		// schedule_skips_when_disk_full.
+		return nil
+	}
+	return fmt.Errorf("after disk space recovery, %s stats = %+v (present=%t), want not blocked, last set, next > %s, and skipped = 2", schedRun, stAfter, hasAfter, d.now)
 }
 
 // clockBack moves the clock of the server back before its leader time,

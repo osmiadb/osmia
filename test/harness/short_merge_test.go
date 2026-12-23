@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness"
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/check/diskfullcheck"
 )
 
 func fullShortScenes() (servers, total check.Scenes, faults *harness.FaultReport) {
@@ -48,6 +49,7 @@ func fullShortScenes() (servers, total check.Scenes, faults *harness.FaultReport
 		harness.FaultCorruption: size.Corruptions * n,
 		harness.FaultClock:      size.ClockJumps * n,
 		harness.FaultDisconnect: size.Disconnects * n,
+		harness.FaultDiskFull:   size.DiskFulls * n,
 	}
 	for _, kind := range harness.CrashKinds("") {
 		faults.CrashScenarios[kind] = 1
@@ -138,6 +140,7 @@ func TestShortRunMergeReports(t *testing.T) {
 			harness.FaultCorruption: size.Corruptions,
 			harness.FaultClock:      size.ClockJumps,
 			harness.FaultDisconnect: size.Disconnects,
+			harness.FaultDiskFull:   size.DiskFulls,
 		}
 		wantCrashCount := 0
 		for k := range 3 {
@@ -292,5 +295,86 @@ func TestShortRunMergeReports(t *testing.T) {
 		if probs := shortRunMergedProblems(harness.ShortSize(), m4); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), "auth runs") {
 			t.Errorf("insufficient auth runs: probs=%v", probs)
 		}
+
+		if harness.ShortSize().DiskFulls > 0 {
+			m5 := baseMerged()
+			m5.faults.Injected[harness.FaultDiskFull] = 0
+			if probs := shortRunMergedProblems(harness.ShortSize(), m5); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), harness.FaultDiskFull) {
+				t.Errorf("zero FaultDiskFull: probs=%v", probs)
+			}
+			for _, sc := range diskfullcheck.SceneNames {
+				mZero := baseMerged()
+				mZero.faults.Scenes[sc] = 0
+				if probs := shortRunMergedProblems(harness.ShortSize(), mZero); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
+					t.Errorf("short merge zero scene %s: probs=%v", sc, probs)
+				}
+			}
+		}
 	})
+}
+
+func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
+	if harness.CompletionSize.DiskFulls == 0 {
+		t.Fatal("CompletionSize.DiskFulls = 0, want > 0")
+	}
+	baseReport := func() *harness.FaultReport {
+		rep := newFaultTotal(1)
+		size := harness.CompletionSize
+		rep.Injected = map[string]int{
+			harness.FaultKill:       size.Kills,
+			harness.FaultCrashPoint: size.CrashPoints,
+			harness.FaultWrite:      size.WriteFailures,
+			harness.FaultCorruption: size.Corruptions,
+			harness.FaultClock:      size.ClockJumps,
+			harness.FaultDisconnect: size.Disconnects,
+			harness.FaultDiskFull:   size.DiskFulls,
+		}
+		for _, kind := range harness.CrashKinds("") {
+			rep.CrashScenarios[kind] = 1
+		}
+		addAll := func(groups ...[]string) {
+			for _, g := range groups {
+				for _, sc := range g {
+					rep.Scenes[sc] = 1
+				}
+			}
+		}
+		addAll(
+			size.Scenes(""),
+			check.TxSceneNames,
+			check.RuleSceneNames,
+			check.EngineSceneNames,
+			check.StreamSceneNames,
+			check.ScheduledSceneNames,
+			check.AlterSceneNames,
+			check.ConsumerSceneNames,
+			harness.LimitProbeSceneNames,
+			check.UnsettledSceneNames,
+			check.TenantTypeSceneNames,
+			check.SkipSceneNames,
+			check.ScheduleSceneNames,
+			harness.ScheduleRefusalSceneNames,
+			harness.FenceFaultSceneNames,
+			check.OutboxSceneNames,
+			harness.OutboxRefusalSceneNames,
+			diskfullcheck.SceneNames,
+		)
+		return rep
+	}
+
+	if probs := completionOutcomeProblems(harness.CompletionSize, baseReport()); len(probs) != 0 {
+		t.Fatalf("valid completion report produced problems: %v", probs)
+	}
+	zeroDisk := baseReport()
+	zeroDisk.Injected[harness.FaultDiskFull] = 0
+	if probs := completionOutcomeProblems(harness.CompletionSize, zeroDisk); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), harness.FaultDiskFull) {
+		t.Errorf("zero FaultDiskFull: probs=%v", probs)
+	}
+	for _, sc := range diskfullcheck.SceneNames {
+		r := baseReport()
+		r.Scenes[sc] = 0
+		if probs := completionOutcomeProblems(harness.CompletionSize, r); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
+			t.Errorf("completion outcome zero scene %s: probs=%v", sc, probs)
+		}
+	}
 }

@@ -90,6 +90,7 @@ type shardWALSummary struct {
 type histMemoKey struct {
 	histLen    int
 	consumeSig uint64
+	spaceSig   [32]byte
 	lsns       crashLSNs
 }
 
@@ -142,7 +143,8 @@ func (sc *serverScenario) consumesPrefix(b int) ([]history.ConsumeRecord, uint64
 func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]history.Violation, check.Scenes, error) {
 	h := sc.rec.prefix(b)
 	consumes, consumeSig := sc.consumesPrefix(b)
-	key := histMemoKey{histLen: len(h), consumeSig: consumeSig, lsns: lsns}
+	windows, spaceSig := sc.rec.spaceWindowsPrefix(b)
+	key := histMemoKey{histLen: len(h), consumeSig: consumeSig, spaceSig: spaceSig, lsns: lsns}
 	sc.histMu.Lock()
 	entry, ok := sc.histCache[key]
 	if !ok {
@@ -171,7 +173,7 @@ func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]history.Violation, 
 			entry.err = fmt.Errorf("read the history: %w", err)
 			return
 		}
-		tc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, consumes, nil, sqlmodel.DefaultTenantLayout())
+		tc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, consumes, windows, sqlmodel.DefaultTenantLayout())
 		if err != nil {
 			entry.err = fmt.Errorf("check the history: %w", err)
 			return
@@ -179,7 +181,7 @@ func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]history.Violation, 
 		var vs []history.Violation
 		vs = append(vs, tc.Violations()...)
 		vs = append(vs, check.CheckCatalogSync(survivingFrames, ops)...)
-		vs = append(vs, check.CheckOnlineChanges(survivingFrames, ops, nil)...)
+		vs = append(vs, check.CheckOnlineChanges(survivingFrames, ops, windows)...)
 		entry.vs = vs
 		entry.scenes = check.CountScenes(h, globalCommits)
 	})

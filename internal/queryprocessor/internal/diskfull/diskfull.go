@@ -10,6 +10,9 @@
 //     UNFENCE TENANT are rejected.
 //   - ExecuteCatalogTx admits only DROP DDL statements (all steps must be
 //     DiskFullAdmitCatalogDrop).
+//   - Err and ErrIdempotencyTTL are the only constructors of a client-facing
+//     admission rejection, and each records the disk_full_rejected scene, so
+//     callers record nothing.
 //   - Idempotency TTLs strictly greater than MaxIdempotencyTTL (1 hour) are
 //     rejected while disk space is full.
 package diskfull
@@ -21,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // MaxIdempotencyTTL is the maximum idempotency_ttl accepted for new writes
@@ -44,12 +48,14 @@ func IsFull(fn func() bool) bool {
 
 // Err returns a DISK_FULL error carrying msg.
 func Err(msg dberr.Msg) error {
+	testport.Scene(testport.DiskFullRejected)
 	return dberr.NewMsg(reasons.DiskFull, msg)
 }
 
 // ErrIdempotencyTTL returns a DISK_FULL error reporting that ttl exceeds
 // MaxIdempotencyTTL while disk space is full.
 func ErrIdempotencyTTL(ttl time.Duration) error {
+	testport.Scene(testport.DiskFullRejected)
 	return dberr.NewMsg(
 		reasons.DiskFull,
 		dberr.Sprintf("idempotency_ttl %s exceeds the limit of %s while disk space is below disk_write_stop_bytes; retry with a shorter TTL or after freeing disk space", ttl, MaxIdempotencyTTL),

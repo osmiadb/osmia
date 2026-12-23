@@ -55,6 +55,9 @@ const (
 // opMarker returns the marker of op, from a DDL marker idempotency key or from
 // the insert of a marker at the end of op.
 func OpMarker(op TxOp) (m int64, ok bool) {
+	if m, ok := ParseReclaimMarker(op.IdempotencyKey()); ok {
+		return m, true
+	}
 	if op.Tenant == "" {
 		if m, ok := ParseDDLMarker(op.IdempotencyKey()); ok {
 			return m, true

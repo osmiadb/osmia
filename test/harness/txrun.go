@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/check/diskfullcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -244,7 +246,14 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	res.Scenes.Add(check.CountScenes(res.History, res.Commits))
 	res.Scenes.Add(check.CountTxScenes(ops, len(res.History)))
 	res.Scenes.Add(tc.CountRuleScenes(len(res.History)))
-	res.Scenes.Add(tc.Scenes())
+	// l.lifeScenes is the sole authoritative owner of diskfullcheck.SceneNames
+	// in server-process runs; strip them here while leaving diskfullcheck and
+	// schedulecheck outputs untouched for unit tests and non-process paths.
+	txScenes := maps.Clone(tc.Scenes())
+	for _, name := range diskfullcheck.SceneNames {
+		delete(txScenes, name)
+	}
+	res.Scenes.Add(txScenes)
 	res.Scenes[check.SceneKillAfterPurge] += check.CountKillsAfterPurge(tc, ends.Killed)
 	res.Scenes.Add(check.CountAlterScenes(ops, tc, ends.Killed))
 	res.Scenes.Add(check.CountLifeScheduledScenes(tc, ends))

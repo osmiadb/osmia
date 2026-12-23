@@ -194,6 +194,9 @@ type serverLife struct {
 	// until SIGTERM. It needs the test-only build, and a life without the
 	// small thresholds (serverSpec.HoldSteps).
 	holdSteps bool
+	// control opens the testport control socket for this life even when no
+	// clock jump, long batch, or hold flag is set (for example FaultDiskFull).
+	control bool
 	// cut is the kind of the cuts of the connections of the clients of a
 	// life with load: cutNone, cutInRequest, or cutAfterCommit.
 	cut int
@@ -309,9 +312,11 @@ type serverLives struct {
 	// so that a batch that keeps conflicting fails with TX_CONFLICT, and
 	// does not run alone.
 	long bool
-	// scenes holds the scenes of the test-only build that the server
-	// processes of the lives counted, plus CLI pagination scenes.
-	scenes check.Scenes
+	// scenes holds the scenes counted directly by harness drives and CLI
+	// helpers; lifeScenes holds monotonic per-life child scene snapshots so
+	// counts survive SIGKILL without double-counting on clean exit.
+	scenes     check.Scenes
+	lifeScenes lifeSceneSnapshots
 	// cliViolations holds violations reported by osmia sql pagination runs.
 	cliViolations []history.Violation
 	// logLines holds every log line written by every server life for EL-1 checks.
@@ -361,7 +366,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 	holdPromotions := l.killed && !life.load && testport.Enabled
 	var ctl *controlSocket
 	var initReqs []controlRequest
-	if len(life.clock) > 0 || long || cliAdvance || !life.clockAt.IsZero() || stopInTerm || holdPromotions {
+	if len(life.clock) > 0 || long || cliAdvance || !life.clockAt.IsZero() || stopInTerm || holdPromotions || life.control {
 		if ctl, err = listenControl(); err != nil {
 			return check.Stop{}, nil, 0, err
 		}
@@ -401,7 +406,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 			}
 		}
 		if loadErr == nil {
-			jumps, loadErr = l.load(ctx, p, life, injected)
+			jumps, loadErr = l.load(ctx, i, p, life, injected)
 		}
 	case life.want == "":
 		if life.streamReadFlip != nil {
@@ -415,7 +420,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 		if l.run.restart != nil {
 			srv := scriptServer{
 				addr: p.addr, auth: l.auth, layout: l.layout, ctl: p.control, rec: l.rec, worker: l.driver() + 1, scenes: l.scenes,
-				kill:    func() error { return p.signal(syscall.SIGKILL) },
+				kill:    func() error { return l.killProcess(i, p) },
 				jumped:  func() { l.driveJumps++ },
 				violate: func(v history.Violation) { l.driveViolations = append(l.driveViolations, v) },
 			}
@@ -524,7 +529,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 	if err != nil {
 		return check.Stop{}, nil, 0, err
 	}
-	l.scenes.Add(counted)
+	l.lifeScenes.record(i, counted)
 	return stop, trace, jumps, nil
 }
 
@@ -601,13 +606,18 @@ const longBatchesOneIn = 4
 // load runs the load on the server process p of the life, and then the
 // batches after the workers until the fault of the life lands. It returns
 // the number of the jumps of the clock that it made.
-func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLife, injected string) (jumps int, err error) {
+func (l *serverLives) load(ctx context.Context, lifeIdx int, p *serverProcess, life serverLife, injected string) (jumps int, err error) {
 	fault := life.kill != nil || len(life.disk) > 0
 	if k := life.kill; k != nil {
 		switch {
 		case k.Events > 0:
 			l.rec.mu.Lock()
-			l.rec.killAt, l.rec.kill = k.Events, func() { l.killErr = p.signal(syscall.SIGKILL) }
+			l.rec.killAt, l.rec.kill = k.Events, func() {
+				kerr := l.killProcess(lifeIdx, p)
+				l.rec.mu.Lock()
+				l.killErr = kerr
+				l.rec.mu.Unlock()
+			}
 			l.rec.mu.Unlock()
 			defer func() {
 				l.rec.mu.Lock()
@@ -616,7 +626,7 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 				l.rec.mu.Unlock()
 			}()
 		case k.After > 0:
-			stop := killAfter(p, k.After)
+			stop := killAfter(k.After, func() error { return l.killProcess(lifeIdx, p) })
 			defer func() { err = errors.Join(err, stop()) }()
 		}
 	}
@@ -683,7 +693,7 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 		if l.run.drive != nil && !l.exited(p) {
 			srv := scriptServer{
 				addr: p.addr, auth: l.auth, layout: l.layout, ctl: p.control, rec: l.rec, worker: l.driver() + 1,
-				kill: func() error { return p.signal(syscall.SIGKILL) }, jumped: func() { l.driveJumps++ }, scenes: l.scenes,
+				kill: func() error { return l.killProcess(lifeIdx, p) }, jumped: func() { l.driveJumps++ }, scenes: l.scenes,
 				violate: func(v history.Violation) { l.driveViolations = append(l.driveViolations, v) },
 			}
 			if err := l.run.drive(ctx, srv); err != nil {
@@ -763,6 +773,9 @@ func (l *serverLives) fill(ctx context.Context, p *serverProcess, life serverLif
 			if p.waitExit(stopWait) {
 				return nil
 			}
+			// The child already failed to stop within stopWait after a disk
+			// fault; deliver SIGKILL directly without waiting on a control
+			// scene snapshot.
 			return p.signal(syscall.SIGKILL)
 		case !errors.Is(err, fs.ErrNotExist):
 			return fmt.Errorf("look for the file that tells that a fault of the disk was injected: %w", err)
@@ -805,14 +818,13 @@ func (l *serverLives) exited(p *serverProcess) bool {
 	return !l.run.lateExit && p.hasExited()
 }
 
-// killAfter ends p with SIGKILL after the time d. The function that it
-// returns ends the wait of a kill that did not land, and returns the error
-// of the kill.
-func killAfter(p *serverProcess, d time.Duration) func() error {
+// killAfter calls kill after the time d. The function that it returns ends
+// the wait of a kill that did not land, and returns the error of the kill.
+func killAfter(d time.Duration, kill func() error) func() error {
 	//testcheck:allow a kill at a time waits on real time, as a server is killed at any time
 	limit, cancel := context.WithTimeout(context.Background(), d)
 	sent := make(chan error, 1)
-	stop := context.AfterFunc(limit, func() { sent <- p.signal(syscall.SIGKILL) })
+	stop := context.AfterFunc(limit, func() { sent <- kill() })
 	return func() error {
 		if stop() {
 			cancel()

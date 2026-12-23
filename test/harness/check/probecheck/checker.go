@@ -211,10 +211,14 @@ func (c *Checker) ReadRequests(
 			}
 			idem.ByMarker[m] = i
 		}
-		if idem.Marker[i] == 0 && !op.Request.Tenant.IsSome() {
+		if idem.Marker[i] == 0 {
 			if key, hasKey := op.Request.Key().Get(); hasKey {
-				if m, ok := workload.ParseDDLMarker(key); ok {
+				if m, ok := workload.ParseReclaimMarker(key); ok {
 					idem.Marker[i] = m
+				} else if !op.Request.Tenant.IsSome() {
+					if m, ok := workload.ParseDDLMarker(key); ok {
+						idem.Marker[i] = m
+					}
 				}
 			}
 		}

@@ -19,6 +19,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
@@ -37,8 +38,21 @@ type savedServerScenario struct {
 	Marks           []int                   `json:"marks"`
 	Consumes        []history.ConsumeRecord `json:"consumes"`
 	ConsumeMarks    []savedConsumeMark      `json:"consume_marks"`
+	SpaceWindows    []savedDiskSpaceWindow  `json:"space_windows,omitempty"`
 	Tenants         []string                `json:"tenants"`
 	RecordingSHA256 string                  `json:"recording_sha256"`
+}
+
+type savedDiskSpaceWindow struct {
+	Life             int                            `json:"life"`
+	SetMark          opt.Val[history.DiskSpaceMark] `json:"set_mark,omitzero"`
+	AckMark          opt.Val[history.DiskSpaceMark] `json:"ack_mark,omitzero"`
+	ClearMark        opt.Val[history.DiskSpaceMark] `json:"clear_mark,omitzero"`
+	ClearAckMark     opt.Val[history.DiskSpaceMark] `json:"clear_ack_mark,omitzero"`
+	SetBoundary      opt.Val[int]                   `json:"set_boundary,omitzero"`
+	AckBoundary      opt.Val[int]                   `json:"ack_boundary,omitzero"`
+	ClearBoundary    opt.Val[int]                   `json:"clear_boundary,omitzero"`
+	ClearAckBoundary opt.Val[int]                   `json:"clear_ack_boundary,omitzero"`
 }
 
 type savedConsumeMark struct {
@@ -172,12 +186,47 @@ func digestScenarioFiles(recording []byte, removedFiles []namedFile) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+func (r *recorder) recordedSpaceWindowsSnapshot() []recordedSpaceWindow {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.spaceWindows)
+}
+
 func validateScenarioMarks(sc *serverScenario) error {
 	hist := sc.rec.history()
 	marks := sc.rec.marksSnapshot()
 	ops := sc.disk.Ops()
 	if len(marks) != len(hist) || !slices.IsSorted(marks) || (len(marks) > 0 && marks[len(marks)-1] > len(ops)) {
 		return fmt.Errorf("the history has %d marks %v for %d events, want one mark of each event, in order, at most %d", len(marks), marks, len(hist), len(ops))
+	}
+	for i, rw := range sc.rec.recordedSpaceWindowsSnapshot() {
+		checks := []struct {
+			name string
+			mark bool
+			b    opt.Val[int]
+		}{
+			{"Set", rw.window.SetMark.IsSome(), rw.marks.Set},
+			{"Ack", rw.window.AckMark.IsSome(), rw.marks.Ack},
+			{"Clear", rw.window.ClearMark.IsSome(), rw.marks.Clear},
+			{"ClearAck", rw.window.ClearAckMark.IsSome(), rw.marks.ClearAck},
+		}
+		prev := -1
+		for _, c := range checks {
+			v, hasB := c.b.Get()
+			if c.mark != hasB {
+				return fmt.Errorf("disk space window %d %s mark presence (%t) disagrees with boundary presence (%t)", i, c.name, c.mark, hasB)
+			}
+			if !hasB {
+				continue
+			}
+			if v < 0 || v > len(ops) {
+				return fmt.Errorf("disk space window %d %s boundary = %d out of range [0, %d]", i, c.name, v, len(ops))
+			}
+			if v < prev {
+				return fmt.Errorf("disk space window %d %s boundary = %d precedes previous boundary %d", i, c.name, v, prev)
+			}
+			prev = v
+		}
 	}
 	if len(sc.commits) == 0 {
 		return errors.New("the scenario committed no entry")
@@ -190,12 +239,29 @@ func saveServerScenario(dir string, seed Seed, sc *serverScenario, recordingSHA2
 	for i, m := range sc.consumeMarks {
 		cMarks[i] = savedConsumeMark{Invoke: m.invoke, Done: m.done}
 	}
+	recorded := sc.rec.recordedSpaceWindowsSnapshot()
+	savedSpace := make([]savedDiskSpaceWindow, len(recorded))
+	for i, rw := range recorded {
+		w, bm := rw.window, rw.marks
+		savedSpace[i] = savedDiskSpaceWindow{
+			Life:             w.Life,
+			SetMark:          w.SetMark,
+			AckMark:          w.AckMark,
+			ClearMark:        w.ClearMark,
+			ClearAckMark:     w.ClearAckMark,
+			SetBoundary:      bm.Set,
+			AckBoundary:      bm.Ack,
+			ClearBoundary:    bm.Clear,
+			ClearAckBoundary: bm.ClearAck,
+		}
+	}
 	doc := savedServerScenario{
 		Seed:            seed.String(),
 		Events:          sc.rec.history(),
 		Marks:           sc.rec.marksSnapshot(),
 		Consumes:        sc.rec.consumeHistory(),
 		ConsumeMarks:    cMarks,
+		SpaceWindows:    savedSpace,
 		Tenants:         slices.Clone(sc.tenants),
 		RecordingSHA256: recordingSHA256,
 	}
@@ -260,12 +326,31 @@ func loadServerScenario(ctx context.Context, dir string) (*serverScenario, Seed,
 	for i, m := range doc.ConsumeMarks {
 		cMarks[i] = consumeMark{invoke: m.Invoke, done: m.Done}
 	}
+	spaceWindows := make([]recordedSpaceWindow, len(doc.SpaceWindows))
+	for i, sw := range doc.SpaceWindows {
+		spaceWindows[i] = recordedSpaceWindow{
+			window: history.DiskSpaceWindow{
+				Life:         sw.Life,
+				SetMark:      sw.SetMark,
+				AckMark:      sw.AckMark,
+				ClearMark:    sw.ClearMark,
+				ClearAckMark: sw.ClearAckMark,
+			},
+			marks: diskSpaceBoundary{
+				Set:      sw.SetBoundary,
+				Ack:      sw.AckBoundary,
+				Clear:    sw.ClearBoundary,
+				ClearAck: sw.ClearAckBoundary,
+			},
+		}
+	}
 	sc := &serverScenario{
 		rec: &recorder{
-			events:   doc.Events,
-			marks:    doc.Marks,
-			ops:      nextHistoryOp(doc.Events),
-			consumes: doc.Consumes,
+			events:       doc.Events,
+			marks:        doc.Marks,
+			ops:          nextHistoryOp(doc.Events),
+			consumes:     doc.Consumes,
+			spaceWindows: spaceWindows,
 		},
 		consumeMarks: cMarks,
 		tenants:      doc.Tenants,

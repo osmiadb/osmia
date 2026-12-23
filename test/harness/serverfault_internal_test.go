@@ -339,8 +339,8 @@ func TestAKillWhileTheScenesAreWrittenLeavesNoPartOfTheFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := len(check.BatchScenes); len(got) != want {
-		t.Errorf("readScenes after the write = %v, want the %d counts of batchScenes", got, want)
+	if want := len(serverSceneNames); len(got) != want {
+		t.Errorf("readScenes after the write = %v, want the %d counts of serverSceneNames", got, want)
 	}
 	if _, err := os.Stat(path + ".tmp"); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("after the write, the file %s.tmp exists: %v", path, err)

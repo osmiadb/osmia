@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 type commitHookAdjudicator struct {
@@ -774,6 +775,80 @@ func TestDiskFullAdmissionMatrix(t *testing.T) {
 		replaceExecErr, reasons.DiskFull)
 	wantDiskFullReason(t, "interactive FENCE TENANT REPLACE matching id fresh key tx",
 		txErr, reasons.DiskFull)
+}
+
+// TestDiskFullRejectionRecordsSceneOnce is not parallel, so the delta of the
+// process-wide scene count is the one of the request under test.
+func TestDiskFullRejectionRecordsSceneOnce(t *testing.T) {
+	var full atomic.Bool
+	p, _ := startWithDiskFull(t, &full, true)
+	if _, err := execCatalog(p, t, nil,
+		step("CREATE TABLE t (id INT64, PRIMARY KEY (id))"),
+		step("CREATE STREAM s (id INT64)"),
+		step("CREATE CONSUMER c ON s"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	full.Store(true)
+
+	control := func(sql string) func() error {
+		return func() error {
+			_, err := p.Control(t.Context(), sql, nil, internalcap.MintLoopbackControl())
+			return err
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		run  func() error
+	}{
+		{"ExecuteTx", func() error {
+			_, err := execData(p, t, tenant.Key{}, fencetoken.Digest{}, nil, step("INSERT INTO t (id) VALUES (1)"))
+			return err
+		}},
+		{"ExecuteCatalogTx", func() error {
+			_, err := execCatalog(p, t, nil, step("CREATE TABLE u (id INT64, PRIMARY KEY (id))"))
+			return err
+		}},
+		{"RESUME CONSUMER", control("RESUME CONSUMER c")},
+		{"RESUME OUTBOX", control("RESUME OUTBOX")},
+		{"Transaction step", func() error {
+			return p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
+				_, err := tx.Execute(step("INSERT INTO t (id) VALUES (2)"))
+				return Rollback, err
+			})
+		}},
+		{"Transaction idempotency_ttl", func() error {
+			return p.Transaction(t.Context(), Begin{
+				Key: &InteractiveKey{
+					Key:      "scene-long-ttl",
+					Hash:     sha256.Sum256([]byte("scene-long-ttl")),
+					TTL:      2 * time.Hour,
+					Response: func() ([]byte, error) { return []byte("ok"), nil },
+					Replay:   func([]byte, logentry.LSN) error { return nil },
+				},
+				Cap: internalcap.MintLoopbackDataTx(),
+			}, func(tx *Interactive) (End, error) {
+				_, err := tx.Execute(step("TRUNCATE TABLE t"))
+				return Rollback, err
+			})
+		}},
+		{"Transaction commit", func() error {
+			full.Store(false)
+			return p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(tx *Interactive) (End, error) {
+				if _, err := tx.Execute(step("INSERT INTO t (id) VALUES (3)")); err != nil {
+					return Rollback, err
+				}
+				full.Store(true)
+				return Commit, nil
+			})
+		}},
+	} {
+		before := testport.SceneCount(testport.DiskFullRejected)
+		wantDiskFullReason(t, tc.name, tc.run(), reasons.DiskFull)
+		if got := testport.SceneCount(testport.DiskFullRejected) - before; testport.Enabled && got != 1 {
+			t.Errorf("%s: disk_full_rejected delta = %d, want 1", tc.name, got)
+		}
+	}
 }
 
 func TestSetPausedDirectionIndependentOfDiskFullClass(t *testing.T) {

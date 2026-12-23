@@ -110,6 +110,26 @@ func collectSubjects(ops []history.Op, consumes []history.ConsumeRecord, watch S
 	return slices.Sorted(maps.Keys(seen))
 }
 
+func jsonValueContains(v any, sub string) bool {
+	switch x := v.(type) {
+	case string:
+		return strings.Contains(x, sub)
+	case []any:
+		for _, elem := range x {
+			if jsonValueContains(elem, sub) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, k := range slices.Sorted(maps.Keys(x)) {
+			if strings.Contains(k, sub) || jsonValueContains(x[k], sub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func checkNonAuditSubjectLogs(lines []LogLine, subjects []string) []history.Violation {
 	if len(subjects) == 0 || len(lines) == 0 {
 		return nil
@@ -127,11 +147,12 @@ func checkNonAuditSubjectLogs(lines []LogLine, subjects []string) []history.Viol
 		if category == "audit" {
 			continue
 		}
-		if !isJSON && l.Event == "audit" {
-			continue
-		}
 		for _, sub := range subjects {
-			if strings.Contains(l.Text, sub) {
+			found := strings.Contains(l.Text, sub)
+			if !found && isJSON {
+				found = jsonValueContains(doc, sub)
+			}
+			if found {
 				vs = append(vs, history.Violation{
 					Check:     history.CheckNameOutput,
 					Invariant: "EL-1",

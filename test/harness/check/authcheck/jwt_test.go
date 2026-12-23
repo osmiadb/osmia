@@ -65,6 +65,13 @@ func TestBoundTenantTN3AcrossCrashTruncatedPrefix(t *testing.T) {
 		{"admitted CROSS TENANT query", opt.Some("t0"), "CROSS TENANT SELECT id FROM items", "TN-3", "CROSS TENANT"},
 		{"admitted forbidden category 1B view", opt.Some("t0"), "SELECT * FROM system.token_issuers", "TN-3", "forbidden mode"},
 		{"admitted unscoped DDL", opt.Some("t0"), "CREATE ROLE sneaky", "TN-3", "unscoped statement"},
+		{"allowed own tenant START JOB INSERT", opt.Some("t0"), "START JOB INSERT INTO items (id) SELECT id FROM items", "", ""},
+		{"allowed own tenant EXPLAIN SELECT", opt.Some("t0"), "EXPLAIN SELECT id FROM items", "", ""},
+		{"admitted START JOB CROSS TENANT", opt.Some("t0"), "START JOB CROSS TENANT INSERT INTO items (id) SELECT id FROM items", "TN-3", "CROSS TENANT START JOB"},
+		{"admitted START JOB ALTER TABLE", opt.Some("t0"), "START JOB ALTER TABLE items ADD COLUMN x INT64", "TN-3", "unscoped statement"},
+		{"admitted EXPLAIN CREATE ROLE", opt.Some("t0"), "EXPLAIN CREATE ROLE sneaky", "TN-3", "unscoped statement"},
+		{"admitted EXPLAIN START JOB CROSS TENANT", opt.Some("t0"), "EXPLAIN START JOB CROSS TENANT INSERT INTO items (id) SELECT id FROM items", "TN-3", "CROSS TENANT START JOB"},
+		{"admitted EXPLAIN START JOB ALTER TABLE", opt.Some("t0"), "EXPLAIN START JOB ALTER TABLE items ADD COLUMN x INT64", "TN-3", "unscoped statement"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -132,25 +139,30 @@ func TestJWTIncarnationAndJWKSCache1AndBoundAdminDenial(t *testing.T) {
 		TokenIssuerID:    opt.Some[uint64](20),
 		IssuerGeneration: opt.Some[uint64](2),
 		TokenIssuerName:  opt.Some("portal_jwt"),
+		Audience:         opt.Some("aud-v1"),
 		Subject:          opt.Some("user-1"),
 		BoundTenant:      opt.Some(history.TenantRef{Type: "public.h_tenant", ID: "t0"}),
 		ExpiresAtMicros:  opt.Some(now.Add(time.Hour).UnixMicro()),
 		KeyID:            opt.Some("k1"),
 	}
 
-	// 1. JWKS-CACHE-1: previously fetched issuer with unchanged jwks_url and cached kid
-	//    must NOT fail with ISSUER_KEYS_UNAVAILABLE or UNAUTHENTICATED.
+	// 1. JWKS-CACHE-1: sealed IssuerKeyCacheState semantics.
 	for _, tc := range []struct {
-		name     string
-		code     string
-		reason   string
-		cache    checkcore.IssuerKeyCacheObs
-		wantViol bool
+		name      string
+		code      string
+		reason    string
+		cache     checkcore.IssuerKeyCacheState
+		wantViol  string
+		wantBasis checkcore.DenialBasis
 	}{
-		{"cached kid ISSUER_KEYS_UNAVAILABLE violates", "unavailable", "ISSUER_KEYS_UNAVAILABLE", checkcore.IssuerKeyCacheObs{PreviouslyFetched: true, JWKSURLUnchanged: true, CachedKeyValid: true}, true},
-		{"cached kid UNAUTHENTICATED violates", "unauthenticated", "", checkcore.IssuerKeyCacheObs{PreviouslyFetched: true, JWKSURLUnchanged: true, CachedKeyValid: true}, true},
-		{"unknown kid during outage allowed", "unauthenticated", "", checkcore.IssuerKeyCacheObs{PreviouslyFetched: true, JWKSURLUnchanged: true, CachedKeyValid: false}, false},
-		{"never fetched ISSUER_KEYS_UNAVAILABLE allowed", "unavailable", "ISSUER_KEYS_UNAVAILABLE", checkcore.IssuerKeyCacheObs{PreviouslyFetched: false, JWKSURLUnchanged: false, CachedKeyValid: false}, false},
+		{"cached kid ISSUER_KEYS_UNAVAILABLE violates", "unavailable", "ISSUER_KEYS_UNAVAILABLE", checkcore.IssuerKeysKidCached(), "JWKS-CACHE-1", checkcore.DenialBasisInvalid},
+		{"published kid ISSUER_KEYS_UNAVAILABLE violates", "unavailable", "ISSUER_KEYS_UNAVAILABLE", checkcore.IssuerKeysKidPublished(), "JWKS-CACHE-1", checkcore.DenialBasisInvalid},
+		{"fetched other kid ISSUER_KEYS_UNAVAILABLE violates", "unavailable", "ISSUER_KEYS_UNAVAILABLE", checkcore.IssuerKeysFetchedOtherKid(), "JWKS-CACHE-1", checkcore.DenialBasisInvalid},
+		{"never fetched ISSUER_KEYS_UNAVAILABLE allowed", "unavailable", "ISSUER_KEYS_UNAVAILABLE", checkcore.IssuerKeysNotFetched(), "", checkcore.DenialBasisInvalid},
+		{"still-published kid UNAUTHENTICATED violates", "unauthenticated", "", checkcore.IssuerKeysKidPublished(), "JWKS-CACHE-1", checkcore.DenialBasisInvalid},
+		{"rotated-out cached kid UNAUTHENTICATED allowed", "unauthenticated", "", checkcore.IssuerKeysKidCached(), "", checkcore.DenialBasisKeyUnknown},
+		{"unknown kid during outage UNAUTHENTICATED allowed", "unauthenticated", "", checkcore.IssuerKeysFetchedOtherKid(), "", checkcore.DenialBasisKeyUnknown},
+		{"not-fetched live UNAUTHENTICATED reports AU-1", "unauthenticated", "", checkcore.IssuerKeysNotFetched(), "AU-1", checkcore.DenialBasisInvalid},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &checkcore.HistoryIndex{
@@ -173,6 +185,7 @@ func TestJWTIncarnationAndJWKSCache1AndBoundAdminDenial(t *testing.T) {
 							IssuerID:         opt.Some(ids.ObjectID(20)),
 							IssuerGeneration: opt.Some(authz.IssuerGeneration(2)),
 							IssuerName:       opt.Some("portal_jwt"),
+							Audience:         opt.Some("aud-v1"),
 							Subject:          opt.Some("user-1"),
 							BoundTenant:      baseJWT.BoundTenant,
 							ExpiresAt:        opt.Some(now.Add(time.Hour)),
@@ -185,20 +198,22 @@ func TestJWTIncarnationAndJWKSCache1AndBoundAdminDenial(t *testing.T) {
 				},
 			}
 			var f checkcore.Findings
-			CheckWithOpDenials(h, nil, &f, nil)
-			found := false
-			for _, v := range f.Violations() {
-				if v.Invariant == "JWKS-CACHE-1" {
-					found = true
+			denials := CheckWithOpDenials(h, nil, &f, nil)
+			if tc.wantViol == "" {
+				if len(f.Violations()) != 0 {
+					t.Fatalf("got unexpected violations: %+v", f.Violations())
 				}
+			} else if len(f.Violations()) != 1 || f.Violations()[0].Invariant != tc.wantViol {
+				t.Fatalf("got violations %+v, want single %s", f.Violations(), tc.wantViol)
 			}
-			if found != tc.wantViol {
-				t.Fatalf("JWKS-CACHE-1 found=%t, want %t (violations=%+v)", found, tc.wantViol, f.Violations())
+			if tc.wantBasis != checkcore.DenialBasisInvalid && denials[0].Basis != tc.wantBasis {
+				t.Fatalf("denial basis = %v, want %v", denials[0].Basis, tc.wantBasis)
 			}
 		})
 	}
 
-	// 2. Altered issuer generation on admitted op reports AU-1, and on UNAUTHENTICATED records DenialBasisTokenRotated.
+	// 2. Unary JWT checks live IssuerID and Audience (not IssuerGeneration);
+	//    bound admin PERMISSION_DENIED on foreign tenant records DenialBasisBoundTenantMismatch.
 	hAlt := &checkcore.HistoryIndex{
 		TenantLayout: layout,
 		Ops: []history.Op{
@@ -209,45 +224,88 @@ func TestJWTIncarnationAndJWKSCache1AndBoundAdminDenial(t *testing.T) {
 			},
 			{
 				ID:      1,
+				Outcome: history.OK,
+				Request: &history.Request{Tenant: opt.Some("t0"), RoleNames: []string{"r_app"}, JWTCredential: baseJWT, Body: history.QueryRequest{}},
+			},
+			{
+				ID:      2,
 				Outcome: history.Fail,
 				Code:    "unauthenticated",
 				Request: &history.Request{Tenant: opt.Some("t0"), RoleNames: []string{"r_app"}, JWTCredential: baseJWT, Body: history.QueryRequest{}},
 			},
 			{
-				ID:      2,
+				ID:      3,
+				Outcome: history.Fail,
+				Code:    "unauthenticated",
+				Request: &history.Request{Tenant: opt.Some("t0"), RoleNames: []string{"r_app"}, JWTCredential: baseJWT, Body: history.QueryRequest{}},
+			},
+			{
+				ID:      4,
 				Outcome: history.Fail,
 				Code:    "permission_denied",
 				Request: &history.Request{Tenant: opt.Some("t1"), RoleNames: []string{"admin"}, JWTCredential: baseJWT, Body: history.QueryRequest{}},
 			},
 		},
 		AuthObs: map[int]checkcore.AuthObservation{
+			// op 0: generation bumped 2 -> 3, same ID and audience -> allowed (0 violations).
 			0: {
 				Credential: checkcore.CredentialIncarnation{
 					IssuerID:         opt.Some(ids.ObjectID(20)),
 					IssuerGeneration: opt.Some(authz.IssuerGeneration(3)),
 					IssuerName:       opt.Some("portal_jwt"),
+					Audience:         opt.Some("aud-v1"),
 					ExpiresAt:        opt.Some(now.Add(time.Hour)),
 					RoleNames:        []string{"r_app"},
 				},
 				ObservedAt: now,
 				TokenLive:  true,
 			},
+			// op 1: audience changed -> AU-1 on admitted op.
 			1: {
 				Credential: checkcore.CredentialIncarnation{
 					IssuerID:         opt.Some(ids.ObjectID(20)),
 					IssuerGeneration: opt.Some(authz.IssuerGeneration(3)),
 					IssuerName:       opt.Some("portal_jwt"),
+					Audience:         opt.Some("aud-v2"),
 					ExpiresAt:        opt.Some(now.Add(time.Hour)),
 					RoleNames:        []string{"r_app"},
 				},
 				ObservedAt: now,
 				TokenLive:  true,
 			},
+			// op 2: generation bumped 2 -> 3 with same ID & audience -> invalid UNAUTHENTICATED (AU-1).
 			2: {
+				Credential: checkcore.CredentialIncarnation{
+					IssuerID:         opt.Some(ids.ObjectID(20)),
+					IssuerGeneration: opt.Some(authz.IssuerGeneration(3)),
+					IssuerName:       opt.Some("portal_jwt"),
+					Audience:         opt.Some("aud-v1"),
+					ExpiresAt:        opt.Some(now.Add(time.Hour)),
+					RoleNames:        []string{"r_app"},
+				},
+				ObservedAt: now,
+				TokenLive:  true,
+			},
+			// op 3: IssuerID changed (drop+recreate) -> valid DenialBasisTokenRotated.
+			3: {
+				Credential: checkcore.CredentialIncarnation{
+					IssuerID:         opt.Some(ids.ObjectID(21)),
+					IssuerGeneration: opt.Some(authz.IssuerGeneration(1)),
+					IssuerName:       opt.Some("portal_jwt"),
+					Audience:         opt.Some("aud-v1"),
+					ExpiresAt:        opt.Some(now.Add(time.Hour)),
+					RoleNames:        []string{"r_app"},
+				},
+				ObservedAt: now,
+				TokenLive:  true,
+			},
+			// op 4: bound admin denied on foreign tenant.
+			4: {
 				Credential: checkcore.CredentialIncarnation{
 					IssuerID:         opt.Some(ids.ObjectID(20)),
 					IssuerGeneration: opt.Some(authz.IssuerGeneration(2)),
 					IssuerName:       opt.Some("portal_jwt"),
+					Audience:         opt.Some("aud-v1"),
 					BoundTenant:      baseJWT.BoundTenant,
 					ExpiresAt:        opt.Some(now.Add(time.Hour)),
 					RoleNames:        []string{"admin"},
@@ -260,13 +318,19 @@ func TestJWTIncarnationAndJWKSCache1AndBoundAdminDenial(t *testing.T) {
 	}
 	var f checkcore.Findings
 	denials := CheckWithOpDenials(hAlt, nil, &f, nil)
-	if len(f.Violations()) != 1 || f.Violations()[0].Invariant != "AU-1" || !strings.Contains(f.Violations()[0].Message, "altered issuer") {
-		t.Fatalf("got violations %+v, want single AU-1 altered issuer on op 0", f.Violations())
+	if len(f.Violations()) != 2 {
+		t.Fatalf("got %d violations %+v, want 2 (op 1 audience AU-1, op 2 invalid UNAUTHENTICATED AU-1)", len(f.Violations()), f.Violations())
 	}
-	if denials[1].Basis != checkcore.DenialBasisTokenRotated {
-		t.Errorf("op 1 denial basis = %v, want DenialBasisTokenRotated", denials[1].Basis)
+	if f.Violations()[0].Invariant != "AU-1" || !strings.Contains(f.Violations()[0].Message, "audience") {
+		t.Errorf("violation 0 = %+v, want AU-1 audience mismatch", f.Violations()[0])
 	}
-	if denials[2].Basis != checkcore.DenialBasisBoundTenantMismatch {
-		t.Errorf("op 2 denial basis = %v, want DenialBasisBoundTenantMismatch", denials[2].Basis)
+	if f.Violations()[1].Invariant != "AU-1" || !strings.Contains(f.Violations()[1].Message, "operation 2") {
+		t.Errorf("violation 1 = %+v, want AU-1 on op 2", f.Violations()[1])
+	}
+	if denials[3].Basis != checkcore.DenialBasisTokenRotated {
+		t.Errorf("op 3 denial basis = %v, want DenialBasisTokenRotated", denials[3].Basis)
+	}
+	if denials[4].Basis != checkcore.DenialBasisBoundTenantMismatch {
+		t.Errorf("op 4 denial basis = %v, want DenialBasisBoundTenantMismatch", denials[4].Basis)
 	}
 }

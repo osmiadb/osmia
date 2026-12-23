@@ -167,7 +167,8 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 		return nil, nil, snaps, nil
 	}
 	done := hi.Done()
-	fetchedByURL, cachedKids := collectIssuerKeyCache(hi, idem, snaps, done)
+	issuerEpochs := computeIssuerEpochs(snaps)
+	keyCache := collectIssuerKeyCache(hi, idem, snaps, issuerEpochs, done)
 	out := map[int]checkcore.AuthObservation{}
 	for i, op := range hi.Ops {
 		if op.Request == nil {
@@ -177,7 +178,7 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 			lower, upper, _ := hi.Window(idem, i, done)
 			startIdx := lastSnapAtOrBefore(snaps, lower)
 			endIdx := lastSnapAtOrBefore(snaps, upper)
-			out[i] = observeJWTOp(hi, snaps, fetchedByURL, cachedKids, startIdx, endIdx, lower, upper, i, op)
+			out[i] = observeJWTOp(hi, snaps, issuerEpochs, keyCache, startIdx, endIdx, lower, upper, i, op)
 			continue
 		}
 		tokName, hasTok := op.Request.TokenName.Get()
@@ -219,7 +220,7 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 			for k := max(startIdx, 0); k <= endIdx; k++ {
 				sn := snaps[k]
 				entry, isLive := lookupIssuer(sn.issuers, op.Request)
-				if !isLive {
+				if !isLive || !jwtMatchesIssuerClaims(entry, op.Request) {
 					continue
 				}
 				sawLive = true
@@ -685,7 +686,7 @@ func canonicalConsumerKey(name string) string {
 	return catalog.PublicName + "." + name
 }
 
-func consumeAllowedAt(sn authObsSnapshot, roles []authz.RoleName, rc history.ConsumeRecord, layout sqlmodel.TenantLayout) (allowed, modelled bool) {
+func consumeAllowedAt(sn authObsSnapshot, scope authz.Scope, roles []authz.RoleName, rc history.ConsumeRecord, layout sqlmodel.TenantLayout) (allowed, modelled bool) {
 	tgt, ok := lookupConsumeTarget(sn.consumeTargets, canonicalConsumerKey(rc.Consumer))
 	if !ok {
 		return false, false
@@ -709,7 +710,7 @@ func consumeAllowedAt(sn authObsSnapshot, roles []authz.RoleName, rc history.Con
 		Tenant:           tnOpt,
 	}
 	caller := authcheck.RPCCaller{
-		Scope: authz.UnboundScope(),
+		Scope: scope,
 		Roles: roles,
 	}
 	return authcheck.CheckConsume(caller, op, func(rs []authz.RoleName, req authz.RequiredPrivilege) bool {
@@ -763,7 +764,7 @@ func checkConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyInd
 				}
 				sawValid = true
 				roles := sn.snap.ExpandRoles([]authz.RoleName{entry.Role})
-				allowed, modelled := consumeAllowedAt(sn, roles, rc, hi.TenantLayout)
+				allowed, modelled := consumeAllowedAt(sn, authz.UnboundScope(), roles, rc, hi.TenantLayout)
 				if !modelled || allowed {
 					allDenied = false
 				}
@@ -843,7 +844,7 @@ func checkConsumeAuth(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyInd
 					if slices.Contains(roles, authz.RoleAdmin()) {
 						continue
 					}
-					allowed, modelled := consumeAllowedAt(sn, roles, rc, hi.TenantLayout)
+					allowed, modelled := consumeAllowedAt(sn, authz.UnboundScope(), roles, rc, hi.TenantLayout)
 					if !modelled || !allowed {
 						allAllowed = false
 						break

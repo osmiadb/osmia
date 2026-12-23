@@ -777,6 +777,19 @@ func TestCheckStateAuthValidation(t *testing.T) {
 		words  []string
 	}{
 		{
+			name: "more than MaxTokenIssuers 0x10 records",
+			mutate: func(m history.Model) {
+				delete(m.Tables, string(catalog.IssuerKey(11)))
+				for i := range catalog.MaxTokenIssuers + 1 {
+					id := ids.ObjectID(100 + i)
+					nm := "iss_" + string(rune('a'+i%26)) + "_" + string(rune('0'+i/26))
+					iss := "https://idp-" + string(rune('a'+i%26)) + "-" + string(rune('0'+i/26)) + ".example"
+					m.Tables[string(catalog.IssuerKey(id))] = authIssuerVal(t, nm, iss, "http://127.0.0.1:8080/jwks.json", "aud", "", []string{"reader"}, "", "", "", 1)
+				}
+			},
+			words: []string{"more than the limit of"},
+		},
+		{
 			name:   "corrupt 0x0d role value",
 			mutate: func(m history.Model) { m.Tables[authRoleKey("reader")] = "not-proto" },
 			words:  []string{"role record", "does not decode"},

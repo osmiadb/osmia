@@ -20,8 +20,12 @@ import (
 	"connectrpc.com/connect/v2"
 
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/testkit/jwkstest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness/check"
@@ -80,6 +84,125 @@ func jwtAuthIdentity(spec workload.JWTCallerSpec) authIdentity {
 		roleNames: spec.RoleNames,
 		jwt:       spec.Credential,
 	}
+}
+
+func readIssuerIDs(ctx context.Context, dir, dataDir, removedDir string, seq int) (map[string]uint64, error) {
+	into := filepath.Join(dir, fmt.Sprintf("issuer-readback-%d", seq))
+	defer func() { _ = os.RemoveAll(into) }()
+	mr, err := readMultiCommits(ctx, filepath.Join(dataDir, serverWALDir), removedDir, into)
+	if err != nil {
+		return nil, err
+	}
+	meta := mr.byShard[shardmap.MetaID]
+	if meta == nil {
+		return nil, errors.New("Meta shard missing from WAL readback")
+	}
+	byID := map[uint64]string{}
+	out := map[string]uint64{}
+	for _, cm := range meta.commits {
+		e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
+		if err != nil {
+			return nil, fmt.Errorf("decode Meta entry at LSN %d: %w", cm.LSN, err)
+		}
+		for _, m := range e.Mutations {
+			switch mut := m.(type) {
+			case logentry.TablePut:
+				if !bytes.HasPrefix(mut.Key, keys.Issuer.Tag()) {
+					continue
+				}
+				id, err := catalog.DecodeIssuerKey(mut.Key)
+				if err != nil {
+					return nil, err
+				}
+				rec, err := catalog.DecodeTokenIssuerRecord(mut.Value)
+				if err != nil {
+					return nil, err
+				}
+				if prev, ok := byID[uint64(id)]; ok && prev != rec.Name.String() && out[prev] == uint64(id) {
+					delete(out, prev)
+				}
+				byID[uint64(id)] = rec.Name.String()
+				out[rec.Name.String()] = uint64(id)
+			case logentry.TableDelete:
+				if !bytes.HasPrefix(mut.Key, keys.Issuer.Tag()) {
+					continue
+				}
+				id, err := catalog.DecodeIssuerKey(mut.Key)
+				if err != nil {
+					return nil, err
+				}
+				if prev, ok := byID[uint64(id)]; ok {
+					if out[prev] == uint64(id) {
+						delete(out, prev)
+					}
+					delete(byID, uint64(id))
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func openRecordedConsume(ctx context.Context, rec *recorder, worker, life, conn int, c *serverClient, target, tn string, auth authIdentity) (*authSubHandle, error) {
+	invoked := rec.position()
+	rec.consume(auth.applyConsume(history.ConsumeRecord{
+		Worker:    worker,
+		Life:      life,
+		Kind:      history.ConsumeSubscribeIntent,
+		Consumer:  target,
+		Conn:      conn,
+		OneTenant: tn,
+		SubscribeIntent: &history.SubscribeIntentRecord{
+			Invoked: invoked,
+		},
+	}))
+	sub, subRes, serr := openSubscribedConsume(ctx, c, target, tn)
+	if serr == nil {
+		rec.consume(auth.applyConsume(history.ConsumeRecord{
+			Worker:    worker,
+			Life:      life,
+			Kind:      history.ConsumeSubscribed,
+			Consumer:  target,
+			Conn:      conn,
+			OneTenant: tn,
+			Subscribed: &history.SubscribeRecord{
+				SubscribedTarget:     subRes.GetTarget(),
+				SubscribedMaxDeliver: subRes.GetMaxDeliver(),
+				Invoked:              invoked,
+			},
+		}))
+		return sub, nil
+	}
+	_, code, reason, oerr := outcomeOf(serr)
+	if oerr != nil {
+		return nil, oerr
+	}
+	rec.consume(auth.applyConsume(history.ConsumeRecord{
+		Worker:    worker,
+		Life:      life,
+		Kind:      history.ConsumeSubscribeFailed,
+		Consumer:  target,
+		Conn:      conn,
+		OneTenant: tn,
+		SubscribeFailure: &history.SubscribeFailureRecord{
+			Invoked: invoked,
+			Code:    code,
+			Reason:  reason,
+			Error:   serr.Error(),
+		},
+	}))
+	return nil, serr
+}
+
+func recordAuthConsumeEndConn(rec *recorder, worker, life, conn int, target, oneTenant string, auth authIdentity) {
+	rec.consume(auth.applyConsume(history.ConsumeRecord{
+		Worker:    worker,
+		Life:      life,
+		Kind:      history.ConsumeDisconnect,
+		Consumer:  target,
+		Conn:      conn,
+		OneTenant: oneTenant,
+	}))
 }
 
 func awaitJWTIssuerStat(ctx context.Context, admin *serverClient, issName string, wantFailing, wantFetched bool) error {
@@ -202,6 +325,7 @@ func TestJWTRun(t *testing.T) {
 	newClient := func(a authIdentity) (*serverClient, error) {
 		return newServerClient(p0.addr, history.EntryGRPC, a)
 	}
+	var jwksOutageErr error
 	drive := func() error {
 		adminClient, err := newClient(adminAuth)
 		if err != nil {
@@ -218,37 +342,47 @@ func TestJWTRun(t *testing.T) {
 				return err
 			}
 		}
+		issuerIDs, err := readIssuerIDs(ctx, dir, dataDir, removedDir, 1)
+		if err != nil {
+			return fmt.Errorf("read initial issuer ObjectIDs: %w", err)
+		}
+		for _, iss := range plan.Issuers {
+			if issuerIDs[iss.Name] == 0 {
+				return fmt.Errorf("missing ObjectID for issuer %q in Meta WAL", iss.Name)
+			}
+		}
 
 		// Mint multi-issuer callers across UnboundScope + all 4 tenant types.
-		unboundSpec, err := plan.MintCaller(minter, workload.JWTIssUnbound, "", 1, "jwt-unbound-sub", "", []string{workload.JWTRoleUnbound, "admin"}, []string{workload.JWTRoleUnbound})
+		unboundSpec, err := plan.MintCaller(minter, workload.JWTIssUnbound, issuerIDs[workload.JWTIssUnbound], "", 1, "jwt-unbound-sub", "", []string{workload.JWTRoleUnbound, "admin"}, []string{workload.JWTRoleUnbound})
 		if err != nil {
 			return err
 		}
-		strAppSpec, err := plan.MintCaller(minter, workload.JWTIssStr, "", 1, "jwt-str-app-sub", workload.JWTStrTenant0, []string{workload.JWTRoleApp}, []string{workload.JWTRoleApp})
+		strAppSpec, err := plan.MintCaller(minter, workload.JWTIssStr, issuerIDs[workload.JWTIssStr], "", 1, "jwt-str-app-sub", workload.JWTStrTenant0, []string{workload.JWTRoleApp}, []string{workload.JWTRoleApp})
 		if err != nil {
 			return err
 		}
-		strFenceSpec, err := plan.MintCaller(minter, workload.JWTIssStr, "", 1, "jwt-str-fence-sub", workload.JWTStrTenant0, []string{workload.JWTRoleFence}, []string{workload.JWTRoleFence})
+		strFenceSpec, err := plan.MintCaller(minter, workload.JWTIssStr, issuerIDs[workload.JWTIssStr], "", 1, "jwt-str-fence-sub", workload.JWTStrTenant0, []string{workload.JWTRoleFence}, []string{workload.JWTRoleFence})
 		if err != nil {
 			return err
 		}
-		strConsSpec, err := plan.MintCaller(minter, workload.JWTIssStr, "", 1, "jwt-str-cons-sub", workload.JWTStrTenant0, []string{workload.JWTRoleConsume}, []string{workload.JWTRoleConsume})
+		strConsSpec, err := plan.MintCaller(minter, workload.JWTIssStr, issuerIDs[workload.JWTIssStr], "", 1, "jwt-str-cons-sub", workload.JWTStrTenant0, []string{workload.JWTRoleConsume}, []string{workload.JWTRoleConsume})
 		if err != nil {
 			return err
 		}
-		uuidSpec, err := plan.MintCaller(minter, workload.JWTIssUUID, "", 1, "jwt-uuid-sub", workload.JWTUUIDTenant0, nil, []string{workload.JWTRoleApp})
+		uuidSpec, err := plan.MintCaller(minter, workload.JWTIssUUID, issuerIDs[workload.JWTIssUUID], "", 1, "jwt-uuid-sub", workload.JWTUUIDTenant0, nil, []string{workload.JWTRoleApp})
 		if err != nil {
 			return err
 		}
-		intSpec, err := plan.MintCaller(minter, workload.JWTIssInt, "", 1, "jwt-int-sub", workload.JWTIntTenant0, nil, []string{workload.JWTRoleApp})
+		intSpec, err := plan.MintCaller(minter, workload.JWTIssInt, issuerIDs[workload.JWTIssInt], "", 1, "jwt-int-sub", workload.JWTIntTenant0, nil, []string{workload.JWTRoleApp})
 		if err != nil {
 			return err
 		}
-		uintSpec, err := plan.MintCaller(minter, workload.JWTIssUint, "", 1, "jwt-uint-sub", workload.JWTUintTenant0, nil, []string{workload.JWTRoleApp})
+		uintSpec, err := plan.MintCaller(minter, workload.JWTIssUint, issuerIDs[workload.JWTIssUint], "", 1, "jwt-uint-sub", workload.JWTUintTenant0, nil, []string{workload.JWTRoleApp})
 		if err != nil {
 			return err
 		}
-		dropSpec, err := plan.MintCaller(minter, workload.JWTIssDrop, "", 1, "jwt-drop-sub", workload.JWTStrTenant0, nil, []string{workload.JWTRoleConsume})
+		dropOldID := issuerIDs[workload.JWTIssDrop]
+		dropSpec, err := plan.MintCaller(minter, workload.JWTIssDrop, dropOldID, "", 1, "jwt-drop-sub", workload.JWTStrTenant0, nil, []string{workload.JWTRoleConsume})
 		if err != nil {
 			return err
 		}
@@ -409,8 +543,11 @@ func TestJWTRun(t *testing.T) {
 			return fmt.Errorf("bound JWT UNFENCE TENANT = %s, want OK", out)
 		}
 
-		// 6. Consume with SubscribeInit.tenant = JWTStrTenant0 + DROP TOKEN ISSUER eviction.
-		sub, _, err := openSubscribedConsume(ctx, cStrCons, workload.JWTConsumerStr, workload.JWTStrTenant0)
+		// 6. Consume with SubscribeInit.tenant = JWTStrTenant0, recorded
+		// subscribe intent/subscribed/failed/disconnect, DROP TOKEN ISSUER
+		// eviction, and same-name recreate (new ObjectID, generation reset to 1).
+		strConsID := jwtAuthIdentity(strConsSpec)
+		sub, err := openRecordedConsume(ctx, rec, 5, 0, 1, cStrCons, workload.JWTConsumerStr, workload.JWTStrTenant0, strConsID)
 		if err != nil {
 			return fmt.Errorf("bound JWT Consume subscribe: %w", err)
 		}
@@ -422,9 +559,18 @@ func TestJWTRun(t *testing.T) {
 			return fmt.Errorf("bound JWT EMIT = %s, want OK", out)
 		}
 		_ = sub.stream.Close()
-		recordAuthConsumeEnd(rec, 5, 0, workload.JWTConsumerStr, workload.JWTStrTenant0, jwtAuthIdentity(strConsSpec))
+		recordAuthConsumeEndConn(rec, 5, 0, 1, workload.JWTConsumerStr, workload.JWTStrTenant0, strConsID)
 
-		dropSub, _, err := openSubscribedConsume(ctx, cDrop, workload.JWTConsumerStr, workload.JWTStrTenant0)
+		// Record an unauthorized ConsumeSubscribeFailed for cStrApp (lacks CONSUME).
+		if deniedSub, err := openRecordedConsume(ctx, rec, 5, 0, 2, cStrApp, workload.JWTConsumerStr, workload.JWTStrTenant0, jwtAuthIdentity(strAppSpec)); err == nil {
+			_ = deniedSub.stream.Close()
+			return errors.New("cStrApp without CONSUME unexpectedly subscribed")
+		} else if connect.CodeOf(err) != connect.CodePermissionDenied {
+			return fmt.Errorf("cStrApp Consume = %w, want PermissionDenied", err)
+		}
+
+		dropID := jwtAuthIdentity(dropSpec)
+		dropSub, err := openRecordedConsume(ctx, rec, 5, 0, 3, cDrop, workload.JWTConsumerStr, workload.JWTStrTenant0, dropID)
 		if err != nil {
 			return fmt.Errorf("drop issuer Consume subscribe: %w", err)
 		}
@@ -435,9 +581,49 @@ func TestJWTRun(t *testing.T) {
 			_ = dropSub.stream.Close()
 			return fmt.Errorf("DROP TOKEN ISSUER = %s, want OK", out)
 		}
-		if evErr := dropSub.awaitEnd(); connect.CodeOf(evErr) != connect.CodeUnauthenticated {
+		evErr := dropSub.awaitEnd()
+		recordAuthConsumeEndConn(rec, 5, 0, 3, workload.JWTConsumerStr, workload.JWTStrTenant0, dropID)
+		if connect.CodeOf(evErr) != connect.CodeUnauthenticated {
 			return fmt.Errorf("DROP TOKEN ISSUER Consume ended with %w, want Unauthenticated", evErr)
 		}
+		if out, _, _, err := adminClient.sendOp(ctx, 0, 0, plan.RecreateDropIssuerOp(jwksSrv.URL(), workload.JWTAudienceV2), "", rec); err != nil {
+			return fmt.Errorf("recreate DROP TOKEN ISSUER: %w", err)
+		} else if out != history.OK {
+			return fmt.Errorf("recreate DROP TOKEN ISSUER = %s, want OK", out)
+		}
+		if err := awaitJWTIssuerStat(ctx, adminClient, workload.JWTIssDrop, false, true); err != nil {
+			return err
+		}
+		recreatedIDs, err := readIssuerIDs(ctx, dir, dataDir, removedDir, 2)
+		if err != nil {
+			return fmt.Errorf("read recreated issuer ObjectIDs: %w", err)
+		}
+		dropNewID := recreatedIDs[workload.JWTIssDrop]
+		if dropNewID == 0 || dropNewID == dropOldID {
+			return fmt.Errorf("recreated issuer %q ObjectID = %d, want non-zero != old %d", workload.JWTIssDrop, dropNewID, dropOldID)
+		}
+		if oldSub, err := openRecordedConsume(ctx, rec, 5, 0, 4, cDrop, workload.JWTConsumerStr, workload.JWTStrTenant0, dropID); err == nil {
+			_ = oldSub.stream.Close()
+			return errors.New("dropped issuer Consume unexpectedly succeeded after same-name recreate")
+		} else if connect.CodeOf(err) != connect.CodeUnauthenticated {
+			return fmt.Errorf("dropped issuer Consume after recreate = %w, want Unauthenticated", err)
+		}
+		dropV2Spec, err := plan.MintCaller(minter, workload.JWTIssDrop, dropNewID, workload.JWTAudienceV2, 1, "jwt-drop-sub-v2", workload.JWTStrTenant0, nil, []string{workload.JWTRoleConsume})
+		if err != nil {
+			return err
+		}
+		cDropV2, err := makeC(dropV2Spec)
+		if err != nil {
+			return err
+		}
+		defer cDropV2.close()
+		dropV2ID := jwtAuthIdentity(dropV2Spec)
+		dropV2Sub, err := openRecordedConsume(ctx, rec, 5, 0, 5, cDropV2, workload.JWTConsumerStr, workload.JWTStrTenant0, dropV2ID)
+		if err != nil {
+			return fmt.Errorf("recreated issuer Consume subscribe: %w", err)
+		}
+		_ = dropV2Sub.stream.Close()
+		recordAuthConsumeEndConn(rec, 5, 0, 5, workload.JWTConsumerStr, workload.JWTStrTenant0, dropV2ID)
 
 		// 7. ALTER TOKEN ISSUER keeping jwks_url unchanged (bumps generation 1 -> 2).
 		if out, _, _, err := adminClient.sendOp(ctx, 0, 0, workload.AlterStrIssuerOp(), "", rec); err != nil {
@@ -450,7 +636,7 @@ func TestJWTRun(t *testing.T) {
 		} else if out != history.Fail {
 			return fmt.Errorf("stale v1 JWT after ALTER = %s, want Fail", out)
 		}
-		strAppV2Spec, err := plan.MintCaller(minter, workload.JWTIssStr, workload.JWTAudienceV2, 2, "jwt-str-app-sub", workload.JWTStrTenant0, []string{workload.JWTRoleApp}, []string{workload.JWTRoleApp})
+		strAppV2Spec, err := plan.MintCaller(minter, workload.JWTIssStr, issuerIDs[workload.JWTIssStr], workload.JWTAudienceV2, 2, "jwt-str-app-sub", workload.JWTStrTenant0, []string{workload.JWTRoleApp}, []string{workload.JWTRoleApp})
 		if err != nil {
 			return err
 		}
@@ -465,7 +651,9 @@ func TestJWTRun(t *testing.T) {
 			return fmt.Errorf("v2 JWT after ALTER = %s, want OK", out)
 		}
 
-		// 8. JWKS outage with cached keys (JWKS-CACHE-1).
+		// 8. JWKS outage with cached keys (JWKS-CACHE-1). Record any non-OK
+		// outcome without aborting drive so checkServerRunWithSecrets runs and
+		// reports the JWKS-CACHE-1 oracle violation.
 		if p0.control != nil {
 			jwksSrv.SetFault(jwkstest.Status(http.StatusInternalServerError))
 			nextTime := plan.StartTime.Add(11 * time.Minute).UTC().Format(time.RFC3339)
@@ -478,7 +666,7 @@ func TestJWTRun(t *testing.T) {
 			if out, _, _, err := cStrAppV2.sendOp(ctx, 0, 2, workload.QueryStepOp(workload.JWTStrTenant0, history.Step{SQL: "SELECT id FROM " + workload.JWTTableStr}), "", rec); err != nil {
 				return fmt.Errorf("cached-key JWT during JWKS 500: %w", err)
 			} else if out != history.OK {
-				return fmt.Errorf("cached-key JWT during JWKS 500 = %s, want OK", out)
+				jwksOutageErr = fmt.Errorf("cached-key JWT during JWKS 500 = %s, want OK", out)
 			}
 		}
 		return nil
@@ -499,11 +687,14 @@ func TestJWTRun(t *testing.T) {
 		Stop:     stop,
 	}
 	watch := minter.watch()
-	if err := checkServerRunWithSecrets(ctx, dir, dataDir, res, !stop.Stopped && !stop.Killed, false, workload.LifeEnds{}, stop.Lines, opt.Some(uint64(seed)), adminAuth, sqlmodel.AuthTenantLayout(), watch); err != nil {
+	if err := checkServerRunWithSecrets(ctx, dir, dataDir, res, !stop.Stopped && !stop.Killed, true, workload.LifeEnds{}, stop.Lines, opt.Some(uint64(seed)), adminAuth, sqlmodel.AuthTenantLayout(), watch); err != nil {
 		t.Fatalf("checkServerRunWithSecrets: %v", err)
 	}
 	if len(res.Violations) > 0 {
 		t.Fatalf("TestJWTRun produced %d violations: %+v", len(res.Violations), res.Violations)
+	}
+	if jwksOutageErr != nil {
+		t.Fatal(jwksOutageErr)
 	}
 
 	// Verify every InvokeRequestEvent round-trips cleanly and contains zero raw JWT strings.

@@ -276,12 +276,15 @@ func (p JWTLoadPlan) SetupOps(jwksURL, anySHA, noAnySHA string) []TxOp {
 	}
 }
 
-// MintCaller mints a JWTCallerSpec using minter without placing signing keys
-// inside workload.
-func (p JWTLoadPlan) MintCaller(minter JWTMinter, issName, aud string, gen uint64, sub, tenantID string, claimedRoles, effectiveRoles []string) (JWTCallerSpec, error) {
+// MintCaller mints a JWTCallerSpec using minter and real issuerID (from the
+// committed 0x10 catalog state) without placing signing keys inside workload.
+func (p JWTLoadPlan) MintCaller(minter JWTMinter, issName string, issuerID uint64, aud string, gen uint64, sub, tenantID string, claimedRoles, effectiveRoles []string) (JWTCallerSpec, error) {
 	spec := p.Issuer(issName)
 	if spec.Name == "" {
 		return JWTCallerSpec{}, fmt.Errorf("unknown issuer %q", issName)
+	}
+	if issuerID == 0 {
+		return JWTCallerSpec{}, fmt.Errorf("issuer %q requires a non-zero ObjectID", issName)
 	}
 	if aud == "" {
 		aud = spec.Audience
@@ -311,8 +314,10 @@ func (p JWTLoadPlan) MintCaller(minter JWTMinter, issName, aud string, gen uint6
 		Bearer:    bearer,
 		RoleNames: effectiveRoles,
 		Credential: history.JWTCredential{
+			TokenIssuerID:    opt.Some(issuerID),
 			IssuerGeneration: opt.Some(gen),
 			TokenIssuerName:  opt.Some(spec.Name),
+			Audience:         opt.Some(aud),
 			Subject:          opt.Some(sub),
 			BoundTenant:      bound,
 			ExpiresAtMicros:  opt.Some(p.ExpiryTime.UnixMicro()),
@@ -348,6 +353,34 @@ func DropIssuerOp() TxOp {
 			Emits:       nil,
 			Settlements: nil,
 			Idempotency: opt.Some(BatchIdempotency{Key: DDLMarkerKey(JWTMarkerBase + 11), TTLSeconds: 0}),
+			Limit:       0,
+			Cut:         opt.None[BatchCut](),
+			Sched:       opt.None[SchedFill](),
+		},
+	}
+}
+
+// RecreateDropIssuerOp recreates jwt_iss_drop under the same name, issuer
+// claim, roles, and tenant binding with audience aud so its generation resets
+// to 1 while its catalog ObjectID changes.
+func (p JWTLoadPlan) RecreateDropIssuerOp(jwksURL, aud string) TxOp {
+	spec := p.Issuer(JWTIssDrop)
+	if aud == "" {
+		aud = spec.Audience
+	}
+	quoted := make([]string, len(spec.Roles))
+	for i, r := range spec.Roles {
+		quoted[i] = "'" + r + "'"
+	}
+	sql := fmt.Sprintf("CREATE TOKEN ISSUER %s FOR '%s' WITH (jwks_url = '%s', audience = '%s', roles = ARRAY[%s], tenant_type = '%s', tenant_claim = '%s')",
+		spec.Name, spec.Issuer, jwksURL, aud, strings.Join(quoted, ", "), spec.TenantType, spec.TenantClaim)
+	return TxOp{
+		Body: ExecuteTxBody{
+			Mode:        BatchReadWrite(),
+			Steps:       []history.Step{{SQL: sql}},
+			Emits:       nil,
+			Settlements: nil,
+			Idempotency: opt.Some(BatchIdempotency{Key: DDLMarkerKey(JWTMarkerBase + 12), TTLSeconds: 0}),
 			Limit:       0,
 			Cut:         opt.None[BatchCut](),
 			Sched:       opt.None[SchedFill](),

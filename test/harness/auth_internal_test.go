@@ -20,6 +20,10 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
+	"connectrpc.com/connect/v2/connectproto"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
@@ -215,6 +219,52 @@ func TestOutcomeOfHandlesAuthCodes(t *testing.T) {
 	}
 	if _, _, _, err := outcomeOf(connect.NewError(connect.CodeInvalidArgument, "bad")); err != nil {
 		t.Fatalf("local non-remote error unexpectedly failed outcomeOf: %v", err)
+	}
+}
+
+type reasonCodeHandler struct {
+	osmiav1connect.UnimplementedDatabaseServiceHandler
+	code   connect.Code
+	reason string
+}
+
+func (h reasonCodeHandler) ExecuteTx(context.Context, *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
+	ce := connect.NewError(h.code, "reason test error")
+	detail, err := connectproto.NewErrorDetail(&errdetails.ErrorInfo{Reason: h.reason})
+	if err != nil {
+		return nil, err
+	}
+	return nil, ce.WithDetail(detail)
+}
+
+func TestOutcomeOfIssuerKeysUnavailable(t *testing.T) {
+	rpc := connect.NewServer()
+	osmiav1connect.RegisterDatabaseServiceHandler(rpc, reasonCodeHandler{
+		code:   connect.CodeUnavailable,
+		reason: reasons.IssuerKeysUnavailable.Reason(),
+	})
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, rpc)
+	srv := httptest.NewUnstartedServer(mux)
+	var protocols http.Protocols
+	protocols.SetUnencryptedHTTP2(true)
+	srv.Config.Protocols = &protocols
+	srv.Start()
+	defer srv.Close()
+
+	client, err := newServerClient(srv.Listener.Addr().String(), history.EntryGRPC, authIdentity{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.close()
+	_, callErr := client.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{})
+	got, gotCode, gotReason, oerr := outcomeOf(callErr)
+	if oerr != nil {
+		t.Fatalf("outcomeOf(ISSUER_KEYS_UNAVAILABLE) error = %v", oerr)
+	}
+	if got != history.Fail || gotCode != connect.CodeUnavailable.String() || gotReason != reasons.IssuerKeysUnavailable.Reason() {
+		t.Fatalf("outcomeOf(ISSUER_KEYS_UNAVAILABLE) = (%s, %q, %q), want (%s, %q, %q)",
+			got, gotCode, gotReason, history.Fail, connect.CodeUnavailable.String(), reasons.IssuerKeysUnavailable.Reason())
 	}
 }
 

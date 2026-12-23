@@ -217,8 +217,16 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 			obs, hasObs := h.AuthObs[i]
 			if isKeysUnavail {
 				if hasObs {
-					if kc, ok := obs.IssuerKeyCache.Get(); ok && obs.TokenLive && kc.PreviouslyFetched && kc.JWKSURLUnchanged && kc.CachedKeyValid {
-						findings.AddViolation("JWKS-CACHE-1", "operation %d failed with ISSUER_KEYS_UNAVAILABLE for previously fetched issuer %q with unchanged jwks_url and cached kid", op.ID, callerLabel)
+					if kc, ok := obs.IssuerKeyCache.Get(); ok && kc.Valid() {
+						cached := kc.Match(checkcore.IssuerKeyCacheCases[bool]{
+							NotFetched:      func() bool { return false },
+							FetchedOtherKid: func() bool { return true },
+							KidCached:       func() bool { return true },
+							KidPublished:    func() bool { return true },
+						})
+						if cached {
+							findings.AddViolation("JWKS-CACHE-1", "operation %d failed with ISSUER_KEYS_UNAVAILABLE for previously fetched issuer %q in the same jwks_url epoch", op.ID, callerLabel)
+						}
 					}
 				}
 				continue
@@ -239,9 +247,25 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 				}
 				rotated := credentialRotated(op.Request, obs.Credential)
 				if hasJWT && obs.TokenLive && !expired && !rotated {
-					if kc, ok := obs.IssuerKeyCache.Get(); ok && kc.PreviouslyFetched && kc.JWKSURLUnchanged && kc.CachedKeyValid {
-						findings.AddViolation("JWKS-CACHE-1", "operation %d failed with %s for previously fetched issuer %q with unchanged jwks_url and cached kid", op.ID, authErrLabel(op), callerLabel)
-						continue
+					if kc, ok := obs.IssuerKeyCache.Get(); ok && kc.Valid() {
+						handled := kc.Match(checkcore.IssuerKeyCacheCases[bool]{
+							NotFetched: func() bool { return false },
+							FetchedOtherKid: func() bool {
+								denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisKeyUnknown)
+								return true
+							},
+							KidCached: func() bool {
+								denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisKeyUnknown)
+								return true
+							},
+							KidPublished: func() bool {
+								findings.AddViolation("JWKS-CACHE-1", "operation %d failed with %s for still-published cached kid of issuer %q", op.ID, authErrLabel(op), callerLabel)
+								return true
+							},
+						})
+						if handled {
+							continue
+						}
 					}
 				}
 				switch {
@@ -289,9 +313,9 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 						findings.AddViolation("AU-1", "operation %d succeeded with mismatched issuer ID for %q (request id %d, observed id %d)", op.ID, callerLabel, reqID, obsID)
 					}
 				}
-				if reqGen, ok := op.Request.IssuerGeneration.Get(); ok {
-					if obsGen, hasObsGen := obs.Credential.IssuerGeneration.Get(); hasObsGen && uint64(obsGen) != reqGen {
-						findings.AddViolation("AU-1", "operation %d succeeded with altered issuer %q (request gen %d, observed gen %d)", op.ID, callerLabel, reqGen, obsGen)
+				if reqAud, ok := op.Request.Audience.Get(); ok {
+					if obsAud, hasObsAud := obs.Credential.Audience.Get(); hasObsAud && obsAud != reqAud {
+						findings.AddViolation("AU-1", "operation %d succeeded with mismatched issuer audience for %q", op.ID, callerLabel)
 					}
 				}
 			} else if reqGen, ok := op.Request.TokenGen.Get(); ok {
@@ -392,8 +416,8 @@ func credentialRotated(req *history.Request, cred checkcore.CredentialIncarnatio
 				return true
 			}
 		}
-		if reqGen, ok := req.IssuerGeneration.Get(); ok {
-			if obsGen, has := cred.IssuerGeneration.Get(); has && uint64(obsGen) != reqGen {
+		if reqAud, ok := req.Audience.Get(); ok {
+			if obsAud, has := cred.Audience.Get(); has && obsAud != reqAud {
 				return true
 			}
 		}
@@ -427,21 +451,32 @@ func checkBoundTenantAdmitted(h *checkcore.HistoryIndex, i int, op history.Op, f
 		return
 	}
 	for _, st := range h.Statements[i] {
-		switch s := st.(type) {
-		case *syntax.Query:
-			if s.CrossTenant {
-				findings.AddViolation("TN-3", "admitted tenant-bound JWT operation %d ran CROSS TENANT query", op.ID)
-			}
-			continue
-		case *syntax.Explain:
-			if q, ok := s.Statement.(*syntax.Query); ok && q.CrossTenant {
-				findings.AddViolation("TN-3", "admitted tenant-bound JWT operation %d ran EXPLAIN CROSS TENANT query", op.ID)
-			}
-			continue
+		checkBoundTenantStmt(op.ID, st, findings)
+	}
+}
+
+func checkBoundTenantStmt(opID int, st syntax.Statement, findings *checkcore.Findings) {
+	if st == nil {
+		return
+	}
+	switch s := st.(type) {
+	case *syntax.Query:
+		if s.CrossTenant {
+			findings.AddViolation("TN-3", "admitted tenant-bound JWT operation %d ran CROSS TENANT query", opID)
 		}
-		if unscopedBoundJWTStmts.Get(st.Kind()) {
-			findings.AddViolation("TN-3", "admitted tenant-bound JWT operation %d targeted unscoped statement %s", op.ID, st.Kind())
+		return
+	case *syntax.StartJob:
+		if s.CrossTenant {
+			findings.AddViolation("TN-3", "admitted tenant-bound JWT operation %d ran CROSS TENANT START JOB", opID)
 		}
+		checkBoundTenantStmt(opID, s.Statement, findings)
+		return
+	case *syntax.Explain:
+		checkBoundTenantStmt(opID, s.Statement, findings)
+		return
+	}
+	if unscopedBoundJWTStmts.Get(st.Kind()) {
+		findings.AddViolation("TN-3", "admitted tenant-bound JWT operation %d targeted unscoped statement %s", opID, st.Kind())
 	}
 }
 

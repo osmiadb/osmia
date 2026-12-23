@@ -148,4 +148,55 @@ func TestTxModelTokenIssuerLifecycleAndFalsifiability(t *testing.T) {
 	if vs, _ := runAuthCheckWithModel(t, seedWithIss, []string{dropSQL}, nil, nil); len(vs) == 0 {
 		t.Fatal("DROP TOKEN ISSUER accepted missing delete")
 	}
+
+	// (issuer, audience) exclusivity rules across CREATE and ALTER.
+	runBatchSQL := func(seed func(*Model), sql string) error {
+		t.Helper()
+		bm, beh := authTestModel(t)
+		seed(bm)
+		br := NewBatchRun(BatchRunConfig{
+			Model:        bm,
+			Changes:      NewEntryChanges(),
+			EventHist:    beh,
+			Tenant:       "",
+			SharedTables: nil,
+			IDs:          nil,
+			Numbers:      nil,
+			Recorded:     nil,
+			MissingName:  nil,
+			EmitFails:    nil,
+			EmitResult:   nil,
+			DLQFails:     nil,
+		})
+		st, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatalf("Parse(%q): %v", sql, perr)
+		}
+		_, err := br.Run(st.Statement, nil)
+		return err
+	}
+	pinA := mustIssuerRec(t, "pin_a", "https://pin.example", "http://127.0.0.1:8080/jwks.json", "audp", opt.Some("svc-a"), []string{"r1"}, opt.None[string](), opt.None[string](), opt.None[string](), 1)
+	pinOther := mustIssuerRec(t, "pin_other", "https://idp.example", "http://127.0.0.1:8080/jwks.json", "aud2", opt.None[string](), []string{"r1"}, opt.None[string](), opt.None[string](), opt.None[string](), 1)
+	seedPinned := func(m *Model) {
+		seedAuth(t, m, 2, testRolePut(t, "r1"), testRolePut(t, "r2"), mustIssuerPut(t, 30, rec1), mustIssuerPut(t, 31, pinA), mustIssuerPut(t, 32, pinOther))
+	}
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		wantErr bool
+	}{
+		{"duplicate unpinned (issuer, audience)", "CREATE TOKEN ISSUER dup_u FOR 'https://idp.example' WITH (jwks_url = 'http://127.0.0.1:8080/jwks.json', audience = 'aud1', roles = ARRAY['r1'])", true},
+		{"pinned colliding with unpinned", "CREATE TOKEN ISSUER pin_u FOR 'https://idp.example' WITH (jwks_url = 'http://127.0.0.1:8080/jwks.json', audience = 'aud1', subject = 's1', roles = ARRAY['r1'])", true},
+		{"unpinned colliding with pinned", "CREATE TOKEN ISSUER unpin_p FOR 'https://pin.example' WITH (jwks_url = 'http://127.0.0.1:8080/jwks.json', audience = 'audp', roles = ARRAY['r1'])", true},
+		{"duplicate pinned subject", "CREATE TOKEN ISSUER pin_dup FOR 'https://pin.example' WITH (jwks_url = 'http://127.0.0.1:8080/jwks.json', audience = 'audp', subject = 'svc-a', roles = ARRAY['r1'])", true},
+		{"distinct pinned subject allowed", "CREATE TOKEN ISSUER pin_b FOR 'https://pin.example' WITH (jwks_url = 'http://127.0.0.1:8080/jwks.json', audience = 'audp', subject = 'svc-b', roles = ARRAY['r1'])", false},
+		{"alter audience into collision", "ALTER TOKEN ISSUER pin_other SET (audience = 'aud1')", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := runBatchSQL(seedPinned, tc.sql)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("%s err = %v, wantErr = %t", tc.name, err, tc.wantErr)
+			}
+		})
+	}
 }

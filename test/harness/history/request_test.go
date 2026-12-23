@@ -20,6 +20,7 @@ func TestJWTCredentialRequestRoundTripAndCrashPrefix(t *testing.T) {
 			TokenIssuerID:    opt.Some[uint64](42),
 			IssuerGeneration: opt.Some[uint64](3),
 			TokenIssuerName:  opt.Some("portal_auth"),
+			Audience:         opt.Some("osmia-portal"),
 			Subject:          opt.Some("user-subject-99"),
 			BoundTenant:      opt.Some(TenantRef{Type: "public.workspace_id", ID: "ws-1"}),
 			ExpiresAtMicros:  opt.Some[int64](4_102_444_800_000_000),
@@ -47,6 +48,7 @@ func TestJWTCredentialRequestRoundTripAndCrashPrefix(t *testing.T) {
 		`"token_issuer_id":42`,
 		`"issuer_generation":3`,
 		`"token_issuer_name":"portal_auth"`,
+		`"audience":"osmia-portal"`,
 		`"subject":"user-subject-99"`,
 		`"bound_tenant":{"type":"public.workspace_id","id":"ws-1"}`,
 		`"expires_at_micros":4102444800000000`,
@@ -91,7 +93,7 @@ func TestJWTCredentialOmittedWhenAbsentAndRejectsUnknownFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
 	}
-	for _, absent := range []string{"token_issuer_id", "issuer_generation", "token_issuer_name", "subject", "bound_tenant", "expires_at_micros", "key_id"} {
+	for _, absent := range []string{"token_issuer_id", "issuer_generation", "token_issuer_name", "audience", "subject", "bound_tenant", "expires_at_micros", "key_id"} {
 		if strings.Contains(string(b), absent) {
 			t.Errorf("static-token JSON unexpectedly contains %q: %s", absent, b)
 		}
@@ -132,5 +134,29 @@ func TestJWTCredentialConsumeRecordRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, rc) {
 		t.Fatalf("ConsumeRecord round-trip mismatch:\ngot:  %+v\nwant: %+v", got, rc)
+	}
+	intent := ConsumeRecord{
+		Index:           2,
+		At:              3,
+		Worker:          3,
+		Life:            0,
+		Kind:            ConsumeSubscribeIntent,
+		Consumer:        "public.c",
+		Conn:            1,
+		OneTenant:       "ws-1",
+		RoleNames:       []string{"portal_worker"},
+		SubscribeIntent: &SubscribeIntentRecord{Invoked: 2},
+		JWTCredential:   rc.JWTCredential,
+	}
+	ib, err := json.Marshal(intent, json.Deterministic(true))
+	if err != nil {
+		t.Fatalf("Marshal ConsumeSubscribeIntent: %v", err)
+	}
+	var gotIntent ConsumeRecord
+	if err := json.Unmarshal(ib, &gotIntent, json.RejectUnknownMembers(true)); err != nil {
+		t.Fatalf("Unmarshal ConsumeSubscribeIntent: %v", err)
+	}
+	if !reflect.DeepEqual(gotIntent, intent) {
+		t.Fatalf("ConsumeSubscribeIntent round-trip mismatch:\ngot:  %+v\nwant: %+v", gotIntent, intent)
 	}
 }

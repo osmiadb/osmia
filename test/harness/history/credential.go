@@ -16,6 +16,7 @@ type JWTCredential struct {
 	TokenIssuerID    opt.Val[uint64]    `json:"token_issuer_id,omitzero"`
 	IssuerGeneration opt.Val[uint64]    `json:"issuer_generation,omitzero"`
 	TokenIssuerName  opt.Val[string]    `json:"token_issuer_name,omitzero"`
+	Audience         opt.Val[string]    `json:"audience,omitzero"`
 	Subject          opt.Val[string]    `json:"subject,omitzero"`
 	BoundTenant      opt.Val[TenantRef] `json:"bound_tenant,omitzero"`
 	ExpiresAtMicros  opt.Val[int64]     `json:"expires_at_micros,omitzero"`
@@ -27,6 +28,7 @@ func (c JWTCredential) HasJWT() bool {
 	return c.TokenIssuerID.IsSome() ||
 		c.IssuerGeneration.IsSome() ||
 		c.TokenIssuerName.IsSome() ||
+		c.Audience.IsSome() ||
 		c.Subject.IsSome() ||
 		c.BoundTenant.IsSome() ||
 		c.ExpiresAtMicros.IsSome() ||

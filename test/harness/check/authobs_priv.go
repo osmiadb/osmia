@@ -74,9 +74,9 @@ var statementPrivModes = statements.NewTable(statements.Cases[stmtPrivMode]{
 	CreateToken:            stmtPrivModelled,
 	AlterToken:             stmtPrivModelled,
 	DropToken:              stmtPrivModelled,
-	CreateTokenIssuer:      stmtPrivUnmodelled,
-	AlterTokenIssuer:       stmtPrivUnmodelled,
-	DropTokenIssuer:        stmtPrivUnmodelled,
+	CreateTokenIssuer:      stmtPrivModelled,
+	AlterTokenIssuer:       stmtPrivModelled,
+	DropTokenIssuer:        stmtPrivModelled,
 	StartJob:               stmtPrivUnmodelled,
 	PauseJob:               stmtPrivUnmodelled,
 	ResumeJob:              stmtPrivUnmodelled,
@@ -351,7 +351,8 @@ func stmtPriv(sn authObsSnapshot, roles []authz.RoleName, hasAdmin bool, st synt
 	case *syntax.DropSchedule:
 		return dropSchemaOutcome(snap, roles, s.Name, s.Cascade)
 	case *syntax.CreateRole, *syntax.DropRole, *syntax.Grant, *syntax.Revoke,
-		*syntax.CreateToken, *syntax.AlterToken, *syntax.DropToken:
+		*syntax.CreateToken, *syntax.AlterToken, *syntax.DropToken,
+		*syntax.CreateTokenIssuer, *syntax.AlterTokenIssuer, *syntax.DropTokenIssuer:
 		if hasAdmin {
 			return checkcore.PrivilegeAllowed
 		}

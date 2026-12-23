@@ -321,6 +321,9 @@ func openSubscribedConsume(ctx context.Context, c *serverClient, target, tn stri
 		initMsg.Tenant = check.RequestTenant(tn)
 	}
 	if err := st.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: initMsg}}); err != nil {
+		if _, rerr := st.Receive(); rerr != nil {
+			err = rerr
+		}
 		_ = st.Close()
 		return nil, nil, err
 	}

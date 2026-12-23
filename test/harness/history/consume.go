@@ -7,6 +7,9 @@ const (
 	// ConsumeSubscribed is the kind of a record of a SubscribeResult
 	// handshake of a stream of Consume, recorded once per successful
 	// subscription.
+	// ConsumeSubscribeIntent records pre-send intent before opening a Consume
+	// stream so crash-truncated histories retain non-secret caller metadata.
+	ConsumeSubscribeIntent = "subscribe_intent"
 	ConsumeSubscribed      = "subscribed"
 	ConsumeSubscribeFailed = "subscribe_failed"
 	ConsumeDelivery        = "delivery"
@@ -42,6 +45,8 @@ type ConsumeRecord struct {
 	Kind     string `json:"kind"`
 	Consumer string `json:"consumer"`
 	Conn     int    `json:"conn"`
+	// SubscribeIntent is the pre-send record of a Consume subscription attempt.
+	SubscribeIntent *SubscribeIntentRecord `json:"subscribe_intent,omitempty"`
 	// Subscribed is the SubscribeResult handshake of a stream of Consume.
 	Subscribed *SubscribeRecord `json:"subscribed,omitempty"`
 	// SubscribeFailure records a failed Consume subscription attempt.
@@ -74,6 +79,12 @@ type ConsumeRecord struct {
 	// Reconcile the read of their counts after the load.
 	Walk      *WalkRecord      `json:"walk,omitempty"`
 	Reconcile *ReconcileRecord `json:"reconcile,omitempty"`
+}
+
+// SubscribeIntentRecord records the history event count immediately before
+// starting a Consume subscription attempt.
+type SubscribeIntentRecord struct {
+	Invoked int `json:"invoked"`
 }
 
 // SubscribeRecord is the SubscribeResult handshake of a stream of Consume,

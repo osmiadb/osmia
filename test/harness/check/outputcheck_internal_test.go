@@ -193,3 +193,36 @@ func TestOutputLeaksRawJWTCanaryAndNonAuditSubject(t *testing.T) {
 		t.Fatalf("ScanDirForTokenLeaksWithSecrets got %+v, want 2 EL-1 violations", dvs)
 	}
 }
+
+func TestOutputLeaksJSONEscapedSubjectsAndRejectsNonJSONAuditExemption(t *testing.T) {
+	quoteSub := `alice"quote-sub`
+	slashSub := `corp\bob-sub`
+	watch := SecretWatch{Subjects: []string{quoteSub, slashSub}}
+
+	cleanAuditQuote := LogLine{Event: "audit", Text: `{"level":"info","category":"audit","event":"audit","subject":"alice\"quote-sub"}`}
+	cleanAuditSlash := LogLine{Event: "audit", Text: `{"level":"info","category":"audit","event":"audit","subject":"corp\\bob-sub"}`}
+	if vs := CheckOutputLeaksWithSecrets(nil, nil, []LogLine{cleanAuditQuote, cleanAuditSlash}, watch); len(vs) != 0 {
+		t.Fatalf("clean audit lines with escaped subjects reported %+v, want none", vs)
+	}
+
+	cases := []struct {
+		name string
+		line LogLine
+	}{
+		{"escaped quote in non-audit string value", LogLine{Event: "query", Text: `{"level":"error","category":"runtime","msg":"failed for alice\"quote-sub"}`}},
+		{"escaped backslash in nested slice", LogLine{Event: "query", Text: `{"level":"error","category":"runtime","items":["ok","corp\\bob-sub"]}`}},
+		{"escaped backslash in json key", LogLine{Event: "query", Text: `{"level":"error","category":"runtime","corp\\bob-sub":1}`}},
+		{"non-JSON line claiming event audit", LogLine{Event: "audit", Text: `plain non-json log containing ` + quoteSub}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vs := CheckOutputLeaksWithSecrets(nil, nil, []LogLine{tc.line}, watch)
+			if len(vs) != 1 || vs[0].Invariant != "EL-1" || !strings.Contains(vs[0].Message, "JWT subject") {
+				t.Fatalf("got %+v, want 1 EL-1 violation for JWT subject", vs)
+			}
+			if strings.Contains(vs[0].Message, quoteSub) || strings.Contains(vs[0].Message, slashSub) {
+				t.Fatalf("violation message leaked subject: %q", vs[0].Message)
+			}
+		})
+	}
+}

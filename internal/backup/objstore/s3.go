@@ -223,56 +223,80 @@ func (s *s3Store) GetRange(ctx context.Context, key backupfmt.ObjectKey, offset,
 }
 
 func (s *s3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
-	if err := validatePrefix(OpList, prefix); err != nil {
-		return nil, err
-	}
-	if err := checkNetworkFault(OpList, opt.None[backupfmt.ObjectKey]()); err != nil {
-		return nil, err
-	}
-	fullPrefix := s.prefix + prefix
-	var token *string
 	var out []ObjectInfo
+	var cursor string
 	for {
-		in := &s3.ListObjectsV2Input{
-			Bucket:            new(s.bucket),
-			ContinuationToken: token,
-		}
-		if fullPrefix != "" {
-			in.Prefix = new(fullPrefix)
-		}
-		resp, err := s.client.ListObjectsV2(ctx, in)
+		page, err := s.ListPage(ctx, prefix, cursor, MaxListPageSize)
 		if err != nil {
-			return nil, classifyS3Error(OpList, opt.None[backupfmt.ObjectKey](), err, false)
+			return nil, err
 		}
-		for _, obj := range resp.Contents {
-			if obj.Key == nil {
-				return nil, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), errInvalidObjectKey)
-			}
-			k, ok := s.stripPrefix(*obj.Key)
-			if !ok {
-				return nil, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), errInvalidObjectKey)
-			}
-			var sz int64
-			if obj.Size != nil {
-				sz = *obj.Size
-			}
-			out = append(out, ObjectInfo{Key: k, Size: sz})
-		}
-		if resp.IsTruncated == nil || !*resp.IsTruncated {
+		out = append(out, page.Objects...)
+		if page.NextCursor == "" {
 			break
 		}
-		if resp.NextContinuationToken == nil || *resp.NextContinuationToken == "" {
-			return nil, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), errIOFailure)
-		}
-		if token != nil && *resp.NextContinuationToken == *token {
-			return nil, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), errIOFailure)
-		}
-		token = resp.NextContinuationToken
+		cursor = page.NextCursor
 	}
 	slices.SortFunc(out, func(a, b ObjectInfo) int {
 		return cmp.Compare(a.Key.String(), b.Key.String())
 	})
 	return out, nil
+}
+
+func (s *s3Store) ListPage(ctx context.Context, prefix, cursor string, maxKeys int) (ListPageResult, error) {
+	if err := validatePrefix(OpList, prefix); err != nil {
+		return ListPageResult{}, err
+	}
+	limit, err := normalizePageSize(OpList, maxKeys)
+	if err != nil {
+		return ListPageResult{}, err
+	}
+	if err := checkNetworkFault(OpList, opt.None[backupfmt.ObjectKey]()); err != nil {
+		return ListPageResult{}, err
+	}
+	fullPrefix := s.prefix + prefix
+	in := &s3.ListObjectsV2Input{
+		Bucket:  new(s.bucket),
+		MaxKeys: new(int32(limit)),
+	}
+	if cursor != "" {
+		in.ContinuationToken = new(cursor)
+	}
+	if fullPrefix != "" {
+		in.Prefix = new(fullPrefix)
+	}
+	resp, err := s.client.ListObjectsV2(ctx, in)
+	if err != nil {
+		return ListPageResult{}, classifyS3Error(OpList, opt.None[backupfmt.ObjectKey](), err, false)
+	}
+	out := make([]ObjectInfo, 0, len(resp.Contents))
+	for _, obj := range resp.Contents {
+		if obj.Key == nil {
+			return ListPageResult{}, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), errInvalidObjectKey)
+		}
+		k, ok := s.stripPrefix(*obj.Key)
+		if !ok {
+			return ListPageResult{}, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), errInvalidObjectKey)
+		}
+		var sz int64
+		if obj.Size != nil {
+			sz = *obj.Size
+		}
+		out = append(out, ObjectInfo{Key: k, Size: sz})
+	}
+	var nextCursor string
+	if resp.IsTruncated != nil && *resp.IsTruncated {
+		if resp.NextContinuationToken == nil || *resp.NextContinuationToken == "" {
+			return ListPageResult{}, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), errIOFailure)
+		}
+		if cursor != "" && *resp.NextContinuationToken == cursor {
+			return ListPageResult{}, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), errIOFailure)
+		}
+		nextCursor = *resp.NextContinuationToken
+	}
+	slices.SortFunc(out, func(a, b ObjectInfo) int {
+		return cmp.Compare(a.Key.String(), b.Key.String())
+	})
+	return ListPageResult{Objects: out, NextCursor: nextCursor}, nil
 }
 
 func (s *s3Store) Delete(ctx context.Context, key backupfmt.ObjectKey) error {
@@ -368,7 +392,7 @@ func (s *s3Store) ListUploadedParts(ctx context.Context, upload MultipartUpload)
 		return nil, err
 	}
 	var marker *string
-	var prevMarker int
+	var prevMarker int32
 	var out []CompletedPart
 	for {
 		resp, err := s.client.ListParts(ctx, &s3.ListPartsInput{
@@ -392,11 +416,11 @@ func (s *s3Store) ListUploadedParts(ctx context.Context, upload MultipartUpload)
 		if resp.NextPartNumberMarker == nil || *resp.NextPartNumberMarker == "" {
 			return nil, storeErr(OpListParts, opt.Some(upload.Key), opt.None[int](), errIOFailure)
 		}
-		nextNum, nerr := strconv.Atoi(*resp.NextPartNumberMarker)
-		if nerr != nil || nextNum <= prevMarker {
+		nextNum, nerr := strconv.ParseInt(*resp.NextPartNumberMarker, 10, 32)
+		if nerr != nil || nextNum < 1 || nextNum > MaxMultipartParts || int32(nextNum) <= prevMarker {
 			return nil, storeErr(OpListParts, opt.Some(upload.Key), opt.None[int](), errIOFailure)
 		}
-		prevMarker = nextNum
+		prevMarker = int32(nextNum)
 		marker = resp.NextPartNumberMarker
 	}
 	slices.SortFunc(out, func(a, b CompletedPart) int {
@@ -439,61 +463,18 @@ func (s *s3Store) CompleteMultipart(ctx context.Context, upload MultipartUpload,
 }
 
 func (s *s3Store) ListIncomplete(ctx context.Context, prefix string) ([]IncompleteUpload, error) {
-	if err := validatePrefix(OpListIncomplete, prefix); err != nil {
-		return nil, err
-	}
-	if err := checkNetworkFault(OpListIncomplete, opt.None[backupfmt.ObjectKey]()); err != nil {
-		return nil, err
-	}
-	fullPrefix := s.prefix + prefix
-	var keyMarker, idMarker *string
 	var out []IncompleteUpload
+	var cursor string
 	for {
-		in := &s3.ListMultipartUploadsInput{
-			Bucket:         new(s.bucket),
-			KeyMarker:      keyMarker,
-			UploadIdMarker: idMarker,
-		}
-		if fullPrefix != "" {
-			in.Prefix = new(fullPrefix)
-		}
-		resp, err := s.client.ListMultipartUploads(ctx, in)
+		page, err := s.ListIncompletePage(ctx, prefix, cursor, MaxListPageSize)
 		if err != nil {
-			return nil, classifyS3Error(OpListIncomplete, opt.None[backupfmt.ObjectKey](), err, false)
+			return nil, err
 		}
-		for _, up := range resp.Uploads {
-			if up.Key == nil || up.UploadId == nil {
-				return nil, storeErr(OpListIncomplete, opt.None[backupfmt.ObjectKey](), opt.None[int](), errInvalidObjectKey)
-			}
-			k, ok := s.stripPrefix(*up.Key)
-			if !ok {
-				return nil, storeErr(OpListIncomplete, opt.None[backupfmt.ObjectKey](), opt.None[int](), errInvalidObjectKey)
-			}
-			out = append(out, IncompleteUpload{Key: k, UploadID: UploadID(*up.UploadId)})
-		}
-		if resp.IsTruncated == nil || !*resp.IsTruncated {
+		out = append(out, page.Uploads...)
+		if page.NextCursor == "" {
 			break
 		}
-		if resp.NextKeyMarker == nil || *resp.NextKeyMarker == "" {
-			return nil, storeErr(OpListIncomplete, opt.None[backupfmt.ObjectKey](), opt.None[int](), errIOFailure)
-		}
-		nextKey := *resp.NextKeyMarker
-		nextID := ""
-		if resp.NextUploadIdMarker != nil {
-			nextID = *resp.NextUploadIdMarker
-		}
-		if keyMarker != nil {
-			prevKey := *keyMarker
-			prevID := ""
-			if idMarker != nil {
-				prevID = *idMarker
-			}
-			if nextKey < prevKey || (nextKey == prevKey && nextID <= prevID) {
-				return nil, storeErr(OpListIncomplete, opt.None[backupfmt.ObjectKey](), opt.None[int](), errIOFailure)
-			}
-		}
-		keyMarker = resp.NextKeyMarker
-		idMarker = resp.NextUploadIdMarker
+		cursor = page.NextCursor
 	}
 	slices.SortFunc(out, func(a, b IncompleteUpload) int {
 		if c := cmp.Compare(a.Key.String(), b.Key.String()); c != 0 {
@@ -502,6 +483,76 @@ func (s *s3Store) ListIncomplete(ctx context.Context, prefix string) ([]Incomple
 		return cmp.Compare(a.UploadID, b.UploadID)
 	})
 	return out, nil
+}
+
+func (s *s3Store) ListIncompletePage(ctx context.Context, prefix, cursor string, maxKeys int) (ListIncompletePageResult, error) {
+	if err := validatePrefix(OpListIncomplete, prefix); err != nil {
+		return ListIncompletePageResult{}, err
+	}
+	limit, err := normalizePageSize(OpListIncomplete, maxKeys)
+	if err != nil {
+		return ListIncompletePageResult{}, err
+	}
+	if err := checkNetworkFault(OpListIncomplete, opt.None[backupfmt.ObjectKey]()); err != nil {
+		return ListIncompletePageResult{}, err
+	}
+	fullPrefix := s.prefix + prefix
+	in := &s3.ListMultipartUploadsInput{
+		Bucket:     new(s.bucket),
+		MaxUploads: new(int32(limit)),
+	}
+	var prevKey, prevID string
+	if cursor != "" {
+		prevKey, prevID = decodeIncompleteCursor(cursor)
+		if prevKey != "" {
+			in.KeyMarker = new(prevKey)
+		}
+		if prevID != "" {
+			in.UploadIdMarker = new(prevID)
+		}
+	}
+	if fullPrefix != "" {
+		in.Prefix = new(fullPrefix)
+	}
+	resp, err := s.client.ListMultipartUploads(ctx, in)
+	if err != nil {
+		return ListIncompletePageResult{}, classifyS3Error(OpListIncomplete, opt.None[backupfmt.ObjectKey](), err, false)
+	}
+	out := make([]IncompleteUpload, 0, len(resp.Uploads))
+	for _, up := range resp.Uploads {
+		if up.Key == nil || up.UploadId == nil {
+			return ListIncompletePageResult{}, storeErr(OpListIncomplete, opt.None[backupfmt.ObjectKey](), opt.None[int](), errInvalidObjectKey)
+		}
+		k, ok := s.stripPrefix(*up.Key)
+		if !ok {
+			// Skip incomplete uploads outside the backup key namespace while
+			// still advancing S3's own pagination markers below.
+			continue
+		}
+		out = append(out, IncompleteUpload{Key: k, UploadID: UploadID(*up.UploadId)})
+	}
+	var nextCursor string
+	if resp.IsTruncated != nil && *resp.IsTruncated {
+		if resp.NextKeyMarker == nil || *resp.NextKeyMarker == "" {
+			return ListIncompletePageResult{}, storeErr(OpListIncomplete, opt.None[backupfmt.ObjectKey](), opt.None[int](), errIOFailure)
+		}
+		nextKey := *resp.NextKeyMarker
+		nextID := ""
+		if resp.NextUploadIdMarker != nil {
+			nextID = *resp.NextUploadIdMarker
+		}
+		if cursor != "" && (nextKey < prevKey || (nextKey == prevKey && nextID <= prevID)) {
+			return ListIncompletePageResult{}, storeErr(OpListIncomplete, opt.None[backupfmt.ObjectKey](), opt.None[int](), errIOFailure)
+		}
+		nextCursor = encodeIncompleteCursor(nextKey, nextID)
+	}
+	slices.SortFunc(out, func(a, b IncompleteUpload) int {
+		if c := cmp.Compare(a.Key.String(), b.Key.String()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.UploadID, b.UploadID)
+	})
+	return ListIncompletePageResult{Uploads: out, NextCursor: nextCursor}, nil
 }
 
 func (s *s3Store) AbortIncomplete(ctx context.Context, upload IncompleteUpload) error {

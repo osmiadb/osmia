@@ -82,7 +82,7 @@ func FuzzConnectHTTPJSON(f *testing.F) {
 	if err != nil {
 		f.Fatalf("disk: %v", err)
 	}
-	n, err := openNode(context.Background(), d, fsys, reg, backgroundtest.New(f, d.Clock))
+	n, err := openNode(context.Background(), d, fsys, reg, backgroundtest.New(f, d.Clock), nil)
 	if err != nil {
 		f.Fatalf("openNode: %v", err)
 	}

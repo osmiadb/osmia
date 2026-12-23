@@ -49,6 +49,8 @@ var nodeComponents = map[string]Component{
 			"queryprocessor/types/tenant",
 		},
 		MayTestUse: []string{
+			"backup/objstore",
+			"format/backupfmt",
 			"format/keyspace/consumerkey",
 			"format/keyspace/streamkey",
 			"queryprocessor/auth/internalcap",

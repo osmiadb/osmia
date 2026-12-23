@@ -153,6 +153,16 @@ func scrapeMetricsText(t *testing.T, s *osmiaServer) string {
 
 func collectBackupDirFiles(t *testing.T, root string) map[string][]byte {
 	t.Helper()
+	return collectBackupDirFilesFiltered(t, root, false)
+}
+
+func collectBackupDirFilesIncludingTmp(t *testing.T, root string) map[string][]byte {
+	t.Helper()
+	return collectBackupDirFilesFiltered(t, root, true)
+}
+
+func collectBackupDirFilesFiltered(t *testing.T, root string, includeTmp bool) map[string][]byte {
+	t.Helper()
 	out := map[string][]byte{}
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -166,7 +176,7 @@ func collectBackupDirFiles(t *testing.T, root string) map[string][]byte {
 			return rerr
 		}
 		rel = filepath.ToSlash(rel)
-		if strings.HasPrefix(rel, ".tmp/") {
+		if !includeTmp && strings.HasPrefix(rel, ".tmp/") {
 			return nil
 		}
 		b, rerr := os.ReadFile(p)
@@ -495,14 +505,44 @@ func TestBackupShipping(t *testing.T) {
 		}
 		srv.ClearRequests()
 
-		// Advance 156h + 1m with zero client writes; periodic bases cut on all
-		// 10 shards. KV's OldVersionRewriteStartAge (144h) may rewrite an SST
-		// during this span, producing a new content-addressed digest, but no
-		// existing object in initialObjects may be re-uploaded.
+		// Advance 156h + 1m with zero client writes; periodic bases cut once
+		// per shard across all 10 shards. KV's OldVersionRewriteStartAge (144h)
+		// may rewrite an SST during this span, producing a new
+		// content-addressed digest, but no existing object in initialObjects
+		// may be re-uploaded.
 		advanceClock(control, 156*time.Hour+time.Minute)
 		eventually(t, "periodic 156h base manifests uploaded", func() bool {
 			return allShardsAdvanced(beforeManifests, latestShardManifests(collectS3BackupFiles(srv, "p/")))
 		})
+		// Count PUT manifest.pb requests per shard across several 1s ticks to
+		// catch periodic base storms even when GC deletes superseded gens.
+		countManifestPuts := func() map[string]int {
+			counts := make(map[string]int, len(beforeManifests))
+			for _, req := range srv.Requests() {
+				if req.Method != http.MethodPut || !strings.HasSuffix(req.Key, "/manifest.pb") {
+					continue
+				}
+				rest := strings.TrimPrefix(req.Key, "p/shards/")
+				shard, _, ok := strings.Cut(rest, "/")
+				if ok {
+					counts[shard]++
+				}
+			}
+			return counts
+		}
+		for range 3 {
+			advanceClock(control, time.Second)
+			procrunner.AssertQuietFor(t, time.Second, "periodic 156h base cut more than once per shard", func() bool {
+				counts := countManifestPuts()
+				for shard := range beforeManifests {
+					if got := counts[shard]; got != 1 {
+						t.Logf("shard %s manifest PUT count = %d, want 1", shard, got)
+						return false
+					}
+				}
+				return true
+			})
+		}
 		for _, req := range srv.Requests() {
 			if req.Method == http.MethodPut && strings.Contains(req.Key, "/objects/") {
 				if initialObjects[req.Key] {
@@ -572,22 +612,25 @@ func TestBackupErasurePostBound(t *testing.T) {
 	for _, kind := range []string{"file", "s3"} {
 		t.Run(kind, func(t *testing.T) {
 			var (
-				srv       *s3fake.Server
-				bdir      string
-				backupURL string
-				env       []string
-				listAll   func() map[string][]byte
+				srv            *s3fake.Server
+				bdir           string
+				backupURL      string
+				env            []string
+				listAll        func() map[string][]byte
+				listAllWithTmp func() map[string][]byte
 			)
 			if kind == "file" {
 				bdir = t.TempDir()
 				backupURL = "file://" + bdir
 				listAll = func() map[string][]byte { return collectBackupDirFiles(t, bdir) }
+				listAllWithTmp = func() map[string][]byte { return collectBackupDirFilesIncludingTmp(t, bdir) }
 			} else {
 				srv = s3fake.New(s3fake.Options{Bucket: "m30-erase", ConditionalMode: s3fake.Conditional412})
 				defer srv.Close()
 				backupURL = "s3://m30-erase/p"
 				env = s3Env(srv, false)
 				listAll = func() map[string][]byte { return collectS3BackupFiles(srv, "p/") }
+				listAllWithTmp = listAll
 			}
 
 			t0, err := time.Parse(time.RFC3339, clockStart)
@@ -680,7 +723,7 @@ func TestBackupErasurePostBound(t *testing.T) {
 			})
 			clk.step(clk.t0.Add(216 * time.Hour).Sub(clk.now)) // total elapsed: 216h = retention(24h) + 8d(192h)
 			eventually(t, "range, outbox, and dedup canaries erased within retention + 8d", func() bool {
-				return len(findByteMarkers(listAll(), rangeCanaries)) == 0
+				return len(findByteMarkers(listAllWithTmp(), rangeCanaries)) == 0
 			})
 
 			// 3. Single-row DELETE was already erased locally (> 168h at 216h);
@@ -698,7 +741,7 @@ func TestBackupErasurePostBound(t *testing.T) {
 			})
 			clk.step(clk.t0.Add(360 * time.Hour).Sub(clk.now)) // total: 360h = retention(24h) + 14d(336h)
 			eventually(t, "single-row canary erased within retention + 14d", func() bool {
-				return len(findByteMarkers(listAll(), [][]byte{[]byte(rowCanary)})) == 0
+				return len(findByteMarkers(listAllWithTmp(), [][]byte{[]byte(rowCanary)})) == 0
 			})
 			if code := s.stop(t); code != 0 {
 				t.Fatalf("exit = %d, want 0", code)

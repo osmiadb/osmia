@@ -168,7 +168,7 @@ func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			ex := backgroundtest.New(t, clk)
 			sessions.Start(ex, func(err error) { _ = h.Stop(ctx, err) })
-			n, err := openNode(ctx, d, vfs.OS{}, reg, ex)
+			n, err := openNode(ctx, d, vfs.OS{}, reg, ex, nil)
 			if err != nil {
 				cancel()
 				_ = sessions.Close()

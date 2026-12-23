@@ -59,38 +59,37 @@ func (s *Shipper) verifyMarkerOnce(ctx context.Context, atBoot bool) error {
 	existing, err := s.store.Get(ctx, key)
 	switch {
 	case err == nil:
-		return s.checkExistingMarker(ctx, myID, existing, atBoot)
+		return s.checkExistingMarker(ctx, key, myID, existing, atBoot)
 	case errors.Is(err, objstore.ErrNotFound):
 		return s.claimEmptyMarker(ctx, key, myID, atBoot)
 	case errors.Is(err, objstore.ErrUnreachable), errors.Is(err, objstore.ErrBucketNotFound):
-		s.noteFailure(ctx)
+		s.noteFailure(ctx, subsysMarker)
 		return nil
 	default:
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return err
 		}
-		s.noteFailure(ctx)
+		s.noteFailure(ctx, subsysMarker)
 		return nil
 	}
 }
 
-func (s *Shipper) checkExistingMarker(ctx context.Context, myID ids.DatabaseID, data []byte, atBoot bool) error {
+func (s *Shipper) checkExistingMarker(ctx context.Context, key backupfmt.ObjectKey, myID ids.DatabaseID, data []byte, atBoot bool) error {
 	m, err := decodeMarkerEnvelope(data)
 	if err != nil {
 		msg := fmt.Sprintf("backup destination marker is invalid: %v", err)
 		if atBoot {
 			return &MarkerError{Msg: msg, Err: err}
 		}
-		s.noteFailure(ctx)
+		s.noteFailure(ctx, subsysMarker)
 		return nil
 	}
 	if m.DatabaseID != myID {
 		return s.rejectForeignMarker(ctx, myID, m.DatabaseID, atBoot)
 	}
-	s.mu.Lock()
-	s.marker = markerVerified{}
-	s.mu.Unlock()
-	return nil
+	// Self-probe even when our own marker already exists so a destination that
+	// ignores If-None-Match: * is never accepted on a later boot or retry.
+	return s.selfProbeMarker(ctx, key, myID, data, m.CreatedAt, false, atBoot)
 }
 
 func (s *Shipper) rejectForeignMarker(ctx context.Context, myID, foreignID ids.DatabaseID, atBoot bool) error {
@@ -121,13 +120,14 @@ func (s *Shipper) claimEmptyMarker(ctx context.Context, key backupfmt.ObjectKey,
 	err = s.store.PutExclusive(ctx, key, myBytes)
 	switch {
 	case err == nil:
+		return s.selfProbeMarker(ctx, key, myID, myBytes, createdAt, true, atBoot)
 	case errors.Is(err, objstore.ErrAlreadyExists):
 		got, gerr := s.store.Get(ctx, key)
 		if gerr != nil {
-			s.noteFailure(ctx)
+			s.noteFailure(ctx, subsysMarker)
 			return nil
 		}
-		return s.checkExistingMarker(ctx, myID, got, atBoot)
+		return s.checkExistingMarker(ctx, key, myID, got, atBoot)
 	case errors.Is(err, objstore.ErrConditionalCreateUnsupported):
 		if atBoot {
 			return &MarkerError{
@@ -135,78 +135,81 @@ func (s *Shipper) claimEmptyMarker(ctx context.Context, key backupfmt.ObjectKey,
 				Err: err,
 			}
 		}
-		s.noteFailure(ctx)
+		s.noteFailure(ctx, subsysMarker)
 		return nil
 	default:
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return err
 		}
-		s.noteFailure(ctx)
+		s.noteFailure(ctx, subsysMarker)
 		return nil
 	}
+}
 
-	// Self-probe: a second PutExclusive with distinct bytes must fail with
-	// ErrAlreadyExists. If it succeeds, the store ignored If-None-Match: *.
-	probeBytes, err := encodeMarkerEnvelope(myID, createdAt+1)
+// selfProbeMarker verifies that a second PutExclusive with distinct bytes
+// fails with ErrAlreadyExists. freshlyClaimed controls whether cleanup after
+// an ignored conditional create deletes the marker (newly claimed) or restores
+// expectedBytes (pre-existing own-DB marker).
+func (s *Shipper) selfProbeMarker(ctx context.Context, key backupfmt.ObjectKey, myID ids.DatabaseID, expectedBytes []byte, expectedCreatedAt backupfmt.UnixNanos, freshlyClaimed, atBoot bool) error {
+	probeBytes, err := encodeMarkerEnvelope(myID, expectedCreatedAt^1)
 	if err != nil {
 		return err
 	}
 	probeErr := s.store.PutExclusive(ctx, key, probeBytes)
 	switch {
 	case probeErr == nil:
-		return s.handleIgnoredConditionalCreate(ctx, key, myID, probeBytes, myBytes, atBoot)
+		return s.handleIgnoredConditionalCreate(ctx, key, myID, probeBytes, expectedBytes, freshlyClaimed, atBoot)
 	case errors.Is(probeErr, objstore.ErrAlreadyExists):
 		got, gerr := s.store.Get(ctx, key)
 		if gerr != nil {
 			if ctx.Err() != nil && errors.Is(gerr, ctx.Err()) {
 				return gerr
 			}
-			s.noteFailure(ctx)
+			s.noteFailure(ctx, subsysMarker)
 			return nil
 		}
-		if !bytes.Equal(got, myBytes) {
+		if !bytes.Equal(got, expectedBytes) {
 			if m, derr := decodeMarkerEnvelope(got); derr == nil && m.DatabaseID != myID {
 				return s.rejectForeignMarker(ctx, myID, m.DatabaseID, atBoot)
 			}
+			var cleanupErr error
 			if bytes.Equal(got, probeBytes) {
-				if derr := s.deleteIfOwned(ctx, key, myID); derr != nil {
-					if atBoot {
-						return &MarkerError{Msg: "backup destination marker read-back did not match written marker", Err: derr}
-					}
-					s.noteFailure(ctx)
-					return nil
-				}
+				cleanupErr = s.cleanupProbeMarker(ctx, key, myID, expectedBytes, freshlyClaimed)
 			}
 			if atBoot {
-				return &MarkerError{Msg: "backup destination marker read-back did not match written marker"}
+				return &MarkerError{Msg: "backup destination marker read-back did not match written marker", Err: cleanupErr}
 			}
-			s.noteFailure(ctx)
+			s.noteFailure(ctx, subsysMarker)
 			return nil
 		}
 		s.mu.Lock()
 		s.marker = markerVerified{}
 		s.mu.Unlock()
+		s.noteSuccess(ctx, subsysMarker)
 		return nil
 	case errors.Is(probeErr, objstore.ErrConditionalCreateUnsupported):
-		derr := s.deleteIfOwned(ctx, key, myID)
+		var derr error
+		if freshlyClaimed {
+			derr = s.deleteIfOwned(ctx, key, myID)
+		}
 		if atBoot {
 			return &MarkerError{
 				Msg: "backup destination does not support conditional create (If-None-Match: *)",
 				Err: errors.Join(probeErr, derr),
 			}
 		}
-		s.noteFailure(ctx)
+		s.noteFailure(ctx, subsysMarker)
 		return nil
 	default:
 		if ctx.Err() != nil && errors.Is(probeErr, ctx.Err()) {
 			return probeErr
 		}
-		s.noteFailure(ctx)
+		s.noteFailure(ctx, subsysMarker)
 		return nil
 	}
 }
 
-func (s *Shipper) handleIgnoredConditionalCreate(ctx context.Context, key backupfmt.ObjectKey, myID ids.DatabaseID, probeBytes, myBytes []byte, atBoot bool) error {
+func (s *Shipper) handleIgnoredConditionalCreate(ctx context.Context, key backupfmt.ObjectKey, myID ids.DatabaseID, probeBytes, expectedBytes []byte, freshlyClaimed, atBoot bool) error {
 	var cleanupErr error
 	got, gerr := s.store.Get(ctx, key)
 	if gerr != nil {
@@ -215,8 +218,8 @@ func (s *Shipper) handleIgnoredConditionalCreate(ctx context.Context, key backup
 		if m, derr := decodeMarkerEnvelope(got); derr == nil && m.DatabaseID != myID {
 			return s.rejectForeignMarker(ctx, myID, m.DatabaseID, atBoot)
 		}
-		if bytes.Equal(got, probeBytes) || bytes.Equal(got, myBytes) {
-			cleanupErr = s.deleteIfOwned(ctx, key, myID)
+		if bytes.Equal(got, probeBytes) || bytes.Equal(got, expectedBytes) {
+			cleanupErr = s.cleanupProbeMarker(ctx, key, myID, expectedBytes, freshlyClaimed)
 		}
 	}
 	if atBoot {
@@ -225,8 +228,15 @@ func (s *Shipper) handleIgnoredConditionalCreate(ctx context.Context, key backup
 			Err: errors.Join(objstore.ErrConditionalCreateUnsupported, cleanupErr),
 		}
 	}
-	s.noteFailure(ctx)
+	s.noteFailure(ctx, subsysMarker)
 	return nil
+}
+
+func (s *Shipper) cleanupProbeMarker(ctx context.Context, key backupfmt.ObjectKey, myID ids.DatabaseID, expectedBytes []byte, freshlyClaimed bool) error {
+	if freshlyClaimed {
+		return s.deleteIfOwned(ctx, key, myID)
+	}
+	return s.store.Put(ctx, key, expectedBytes)
 }
 
 func (s *Shipper) deleteIfOwned(ctx context.Context, key backupfmt.ObjectKey, myID ids.DatabaseID) error {

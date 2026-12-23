@@ -114,7 +114,7 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 		reloader.Start(ex, d.Clock, stopBg)
 	}
 	sessions.Start(ex, stopBg)
-	n, err := openNodeWithBackup(ctx, d, fsys, reg, ex, backupOpts)
+	n, err := openNode(ctx, d, fsys, reg, ex, backupOpts)
 	if err != nil {
 		if cerr := srv.Close(); cerr != nil {
 			err = errors.Join(err, cerr)
@@ -183,11 +183,7 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 // process through d.Halt after a failure. When opening finds such a failure,
 // openNode also stops the process. Any other failure to open returns a
 // *server.StartupError.
-func openNode(ctx context.Context, d server.Deps, fsys vfs.FS, reg *metrics.Registry, ex *background.Executor) (*node.Node, error) {
-	return openNodeWithBackup(ctx, d, fsys, reg, ex, nil)
-}
-
-func openNodeWithBackup(ctx context.Context, d server.Deps, fsys vfs.FS, reg *metrics.Registry, ex *background.Executor, backupOpts *backup.Options) (*node.Node, error) {
+func openNode(ctx context.Context, d server.Deps, fsys vfs.FS, reg *metrics.Registry, ex *background.Executor, backupOpts *backup.Options) (*node.Node, error) {
 	n, err := node.Open(node.Options{
 		FS: fsys, Dir: d.Config.DataDir, InMemory: d.Config.InMemory,
 		Clock: d.Clock, Metrics: reg, Stop: d.Halt.Stop, MemoryBudget: d.MemoryLimit, MemoryLimit: d.MemoryLimit,

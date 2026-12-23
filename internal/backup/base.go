@@ -14,31 +14,54 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
+var errBaseDeferredDiskFull = errors.New("backup base checkpoint deferred during DISK_FULL")
+
+type baseFilePhase interface {
+	isBaseFilePhase()
+}
+
+type (
+	baseFileUnhashed        struct{}
+	baseFileCheckRemote     struct{}
+	baseFileSinglePut       struct{}
+	baseFileMultipartStart  struct{}
+	baseFileMultipartUpload struct {
+		upload   objstore.MultipartUpload
+		nextPart int32
+		parts    []objstore.CompletedPart
+	}
+)
+
+func (baseFileUnhashed) isBaseFilePhase()        {}
+func (baseFileCheckRemote) isBaseFilePhase()     {}
+func (baseFileSinglePut) isBaseFilePhase()       {}
+func (baseFileMultipartStart) isBaseFilePhase()  {}
+func (baseFileMultipartUpload) isBaseFilePhase() {}
+
 type activeBaseFile struct {
-	file          CheckpointFile
-	objKey        backupfmt.ObjectKey
-	digest        [32]byte
-	crc32c        uint32
-	hashed        bool
-	checkedExists bool
-	existsRemote  bool
-	isMultipart   bool
-	upload        opt.Val[objstore.MultipartUpload]
-	header        [backupfmt.EnvelopeHeaderSize]byte
-	trailer       [backupfmt.EnvelopeTrailerSize]byte
-	totalSize     int64
-	nextPart      int32
-	parts         []objstore.CompletedPart
-	bytesSent     int64
+	file      CheckpointFile
+	objKey    backupfmt.ObjectKey
+	digest    [32]byte
+	crc32c    uint32
+	header    [backupfmt.EnvelopeHeaderSize]byte
+	trailer   [backupfmt.EnvelopeTrailerSize]byte
+	totalSize int64
+	phase     baseFilePhase
+}
+
+type preparedManifest struct {
+	key backupfmt.ObjectKey
+	env []byte
 }
 
 type baseUploadState struct {
 	shard                ids.ShardID
 	gen                  backupfmt.BaseGen
+	cutLSN               logentry.LSN
 	held                 HeldCheckpoint
 	files                []CheckpointFile
 	fileIdx              int
@@ -48,6 +71,23 @@ type baseUploadState struct {
 	lastProgressMono     time.Time
 	heldFaultFired       bool
 	advanceShippedOnDone bool
+	postCutWALBytes      int64
+	manifestPutAttempted bool
+	prepared             *preparedManifest
+}
+
+func (s *Shipper) isActiveUploadLocked(up objstore.IncompleteUpload) bool {
+	if s.activeBase == nil || s.activeBase.curFile == nil {
+		return false
+	}
+	switch p := s.activeBase.curFile.phase.(type) {
+	case baseFileUnhashed, baseFileCheckRemote, baseFileSinglePut, baseFileMultipartStart:
+		return false
+	case baseFileMultipartUpload:
+		return p.upload.Key == up.Key && p.upload.UploadID == up.UploadID
+	default:
+		return false
+	}
 }
 
 func (s *Shipper) stepBase(ctx context.Context) (bool, error) {
@@ -74,7 +114,7 @@ func (s *Shipper) stepBase(ctx context.Context) (bool, error) {
 			s.mu.Lock()
 			s.enqueueBaseLocked(shard)
 			s.mu.Unlock()
-			return false, errors.New("backup base checkpoint deferred during DISK_FULL")
+			return false, errBaseDeferredDiskFull
 		}
 		held, err := s.host.HoldShardCheckpoint(ctx, shard)
 		if err != nil {
@@ -89,6 +129,7 @@ func (s *Shipper) stepBase(ctx context.Context) (bool, error) {
 		b = &baseUploadState{
 			shard:                shard,
 			gen:                  gen,
+			cutLSN:               held.LSN(),
 			held:                 held,
 			files:                held.Files(),
 			hashes:               map[[32]byte]struct{}{},
@@ -102,7 +143,13 @@ func (s *Shipper) stepBase(ctx context.Context) (bool, error) {
 
 	if s.host.IsDiskFull() {
 		aerr := s.abandonBase(ctx, b)
-		return false, errors.Join(errors.New("backup base checkpoint aborted due to DISK_FULL"), aerr)
+		s.mu.Lock()
+		s.enqueueBaseLocked(b.shard)
+		s.mu.Unlock()
+		if aerr != nil {
+			return false, aerr
+		}
+		return false, errBaseDeferredDiskFull
 	}
 	if clock.Monotonic().Sub(b.lastProgressMono) >= s.watchdogTimeout {
 		aerr := s.abandonBase(ctx, b)
@@ -119,12 +166,14 @@ func (s *Shipper) stepBase(ctx context.Context) (bool, error) {
 func (s *Shipper) stepBaseFile(ctx context.Context, myID ids.DatabaseID, b *baseUploadState) (bool, error) {
 	if b.curFile == nil {
 		b.curFile = &activeBaseFile{
-			file: b.files[b.fileIdx],
+			file:  b.files[b.fileIdx],
+			phase: baseFileUnhashed{},
 		}
 	}
 	cf := b.curFile
 
-	if !cf.hashed {
+	switch p := cf.phase.(type) {
+	case baseFileUnhashed:
 		digest, crc, err := hashHeldFile(b.held, cf.file)
 		if err != nil {
 			aerr := s.abandonBase(ctx, b)
@@ -146,7 +195,7 @@ func (s *Shipper) stepBaseFile(ctx context.Context, myID ids.DatabaseID, b *base
 		cf.header = hdr
 		binary.LittleEndian.PutUint32(cf.trailer[:], crc)
 		cf.totalSize = backupfmt.EnvelopeHeaderSize + cf.file.Size + backupfmt.EnvelopeTrailerSize
-		cf.hashed = true
+		cf.phase = baseFileCheckRemote{}
 
 		// Register digest in inFlightHashes BEFORE checking existence remotely,
 		// so GC never deletes an existing object that this base will reference.
@@ -156,38 +205,12 @@ func (s *Shipper) stepBaseFile(ctx context.Context, myID ids.DatabaseID, b *base
 			s.addInFlightLocked(digest)
 		}
 		s.mu.Unlock()
-	}
+		return s.checkBaseFileRemote(ctx, b, cf)
 
-	if !cf.checkedExists {
-		_, err := s.store.GetRange(ctx, cf.objKey, 0, 0)
-		switch {
-		case err == nil:
-			cf.checkedExists = true
-			cf.existsRemote = true
-		case errors.Is(err, objstore.ErrNotFound):
-			cf.checkedExists = true
-			cf.existsRemote = false
-		default:
-			return true, err
-		}
-		s.fireHook(hookAfterBaseExistenceCheck, b.shard, cf.objKey)
-		if cf.existsRemote {
-			b.manifestFiles = append(b.manifestFiles, backupfmt.BaseFile{
-				Path:   cf.file.Path,
-				SHA256: cf.digest,
-				Size:   uint64(cf.file.Size),
-				CRC32C: cf.crc32c,
-			})
-			b.curFile = nil
-			b.fileIdx++
-			b.lastProgressMono = clock.Monotonic()
-			return true, nil
-		}
-		cf.isMultipart = cf.totalSize > objstore.MinMultipartPartSize
-		return true, nil
-	}
+	case baseFileCheckRemote:
+		return s.checkBaseFileRemote(ctx, b, cf)
 
-	if !cf.isMultipart {
+	case baseFileSinglePut:
 		sr, err := b.held.Open(cf.file.Path)
 		if err != nil {
 			aerr := s.abandonBase(ctx, b)
@@ -206,48 +229,64 @@ func (s *Shipper) stepBaseFile(ctx context.Context, myID ids.DatabaseID, b *base
 		if err := s.store.Put(ctx, cf.objKey, env); err != nil {
 			return true, err
 		}
-		b.manifestFiles = append(b.manifestFiles, backupfmt.BaseFile{
-			Path:   cf.file.Path,
-			SHA256: cf.digest,
-			Size:   uint64(cf.file.Size),
-			CRC32C: cf.crc32c,
-		})
-		b.curFile = nil
-		b.fileIdx++
-		b.lastProgressMono = clock.Monotonic()
+		s.finishBaseFile(b, cf)
 		return true, nil
-	}
 
-	up, hasUpload := cf.upload.Get()
-	if !hasUpload {
+	case baseFileMultipartStart:
 		started, err := s.store.StartMultipart(ctx, cf.objKey, cf.totalSize)
 		if err != nil {
 			return true, err
 		}
-		cf.upload = opt.Some(started)
-		cf.nextPart = 1
-		cf.bytesSent = 0
-		up = started
-	}
+		mp := baseFileMultipartUpload{
+			upload:   started,
+			nextPart: 1,
+		}
+		cf.phase = mp
+		return s.stepBaseMultipartUpload(ctx, b, cf, mp)
 
-	partOffset := int64(cf.nextPart-1) * up.PartSize
+	case baseFileMultipartUpload:
+		return s.stepBaseMultipartUpload(ctx, b, cf, p)
+
+	default:
+		return false, fmt.Errorf("unexpected backup base file phase %T", p)
+	}
+}
+
+func (s *Shipper) checkBaseFileRemote(ctx context.Context, b *baseUploadState, cf *activeBaseFile) (bool, error) {
+	_, err := s.store.GetRange(ctx, cf.objKey, 0, 0)
+	var existsRemote bool
+	switch {
+	case err == nil:
+		existsRemote = true
+	case errors.Is(err, objstore.ErrNotFound):
+		existsRemote = false
+	default:
+		return true, err
+	}
+	s.fireHook(hookAfterBaseExistenceCheck, b.shard, cf.objKey)
+	if existsRemote {
+		s.finishBaseFile(b, cf)
+		return true, nil
+	}
+	if cf.totalSize > objstore.MinMultipartPartSize {
+		cf.phase = baseFileMultipartStart{}
+	} else {
+		cf.phase = baseFileSinglePut{}
+	}
+	return true, nil
+}
+
+func (s *Shipper) stepBaseMultipartUpload(ctx context.Context, b *baseUploadState, cf *activeBaseFile, mp baseFileMultipartUpload) (bool, error) {
+	partOffset := int64(mp.nextPart-1) * mp.upload.PartSize
 	if partOffset >= cf.totalSize {
-		if err := s.store.CompleteMultipart(ctx, up, cf.parts); err != nil {
+		if err := s.store.CompleteMultipart(ctx, mp.upload, mp.parts); err != nil {
 			return true, err
 		}
-		b.manifestFiles = append(b.manifestFiles, backupfmt.BaseFile{
-			Path:   cf.file.Path,
-			SHA256: cf.digest,
-			Size:   uint64(cf.file.Size),
-			CRC32C: cf.crc32c,
-		})
-		b.curFile = nil
-		b.fileIdx++
-		b.lastProgressMono = clock.Monotonic()
+		s.finishBaseFile(b, cf)
 		return true, nil
 	}
 
-	partLen := min(up.PartSize, cf.totalSize-partOffset)
+	partLen := min(mp.upload.PartSize, cf.totalSize-partOffset)
 	sr, err := b.held.Open(cf.file.Path)
 	if err != nil {
 		aerr := s.abandonBase(ctx, b)
@@ -256,15 +295,15 @@ func (s *Shipper) stepBaseFile(ctx context.Context, myID ids.DatabaseID, b *base
 	partBuf, err := readVirtualEnvelopeSlice(cf.header, sr, cf.file.Size, cf.trailer, partOffset, partLen)
 	if err != nil {
 		aerr := s.abandonBase(ctx, b)
-		return false, errors.Join(fmt.Errorf("read held checkpoint file %s part %d: %w", cf.file.Path, cf.nextPart, err), aerr)
+		return false, errors.Join(fmt.Errorf("read held checkpoint file %s part %d: %w", cf.file.Path, mp.nextPart, err), aerr)
 	}
-	completed, err := s.store.UploadPart(ctx, up, cf.nextPart, partBuf)
+	completed, err := s.store.UploadPart(ctx, mp.upload, mp.nextPart, partBuf)
 	if err != nil {
 		return true, err
 	}
-	cf.parts = append(cf.parts, completed)
-	cf.nextPart++
-	cf.bytesSent += partLen
+	mp.parts = append(mp.parts, completed)
+	mp.nextPart++
+	cf.phase = mp
 	b.lastProgressMono = clock.Monotonic()
 	if testport.Enabled && !b.heldFaultFired {
 		b.heldFaultFired = true
@@ -273,23 +312,35 @@ func (s *Shipper) stepBaseFile(ctx context.Context, myID ids.DatabaseID, b *base
 	return true, nil
 }
 
-func (s *Shipper) completeBase(ctx context.Context, myID ids.DatabaseID, b *baseUploadState) error {
-	manifestKey, err := backupfmt.BaseManifestKey(b.shard, b.held.LSN(), b.gen)
-	if err != nil {
-		aerr := s.abandonBase(ctx, b)
-		return errors.Join(err, aerr)
-	}
-	s.fireHook(hookBeforeBaseManifestWrite, b.shard, manifestKey)
+func (s *Shipper) finishBaseFile(b *baseUploadState, cf *activeBaseFile) {
+	b.manifestFiles = append(b.manifestFiles, backupfmt.BaseFile{
+		Path:   cf.file.Path,
+		SHA256: cf.digest,
+		Size:   uint64(cf.file.Size),
+		CRC32C: cf.crc32c,
+	})
+	b.curFile = nil
+	b.fileIdx++
+	b.lastProgressMono = clock.Monotonic()
+}
 
+func (s *Shipper) prepareBaseManifest(myID ids.DatabaseID, b *baseUploadState) (*preparedManifest, error) {
+	if b.prepared != nil {
+		return b.prepared, nil
+	}
+	manifestKey, err := backupfmt.BaseManifestKey(b.shard, b.cutLSN, b.gen)
+	if err != nil {
+		return nil, err
+	}
 	cutTime := b.held.LeaderTime().UTC()
-	if b.held.LSN() == 0 || cutTime.IsZero() {
+	if b.cutLSN == 0 || cutTime.IsZero() {
 		cutTime = s.clk.Now().UTC()
 	}
 	manifest := backupfmt.BaseManifest{
 		Version:        backupfmt.ManifestVersion,
 		DatabaseID:     myID,
 		ShardID:        b.shard,
-		CheckpointLSN:  b.held.LSN(),
+		CheckpointLSN:  b.cutLSN,
 		Generation:     b.gen,
 		CutTime:        backupfmt.UnixNanos(cutTime.UnixNano()),
 		CatalogVersion: ids.CatalogVersion(b.held.CatalogVersion()),
@@ -298,15 +349,28 @@ func (s *Shipper) completeBase(ctx context.Context, myID ids.DatabaseID, b *base
 	}
 	payload, err := backupfmt.EncodeBaseManifest(manifest)
 	if err != nil {
-		aerr := s.abandonBase(ctx, b)
-		return errors.Join(err, aerr)
+		return nil, err
 	}
 	env, err := backupfmt.EncodeEnvelope(myID, payload)
+	if err != nil {
+		return nil, err
+	}
+	b.prepared = &preparedManifest{key: manifestKey, env: env}
+	return b.prepared, nil
+}
+
+func (s *Shipper) completeBase(ctx context.Context, myID ids.DatabaseID, b *baseUploadState) error {
+	pm, err := s.prepareBaseManifest(myID, b)
 	if err != nil {
 		aerr := s.abandonBase(ctx, b)
 		return errors.Join(err, aerr)
 	}
-	if err := s.store.Put(ctx, manifestKey, env); err != nil {
+	s.fireHook(hookBeforeBaseManifestWrite, b.shard, pm.key)
+
+	// Mark before Put so an abandon after a lost PUT response resets any
+	// running GC pass before it can sweep objects referenced by manifest.pb.
+	b.manifestPutAttempted = true
+	if err := s.store.Put(ctx, pm.key, pm.env); err != nil {
 		return err
 	}
 
@@ -314,6 +378,7 @@ func (s *Shipper) completeBase(ctx context.Context, myID ids.DatabaseID, b *base
 	for _, f := range b.manifestFiles {
 		totalBytes += int64(f.Size)
 	}
+	wallNow := s.clk.Now().UTC()
 	mono := clock.Monotonic()
 	s.mu.Lock()
 	// Add every new manifest hash to the active GC reference set BEFORE
@@ -324,41 +389,58 @@ func (s *Shipper) completeBase(ctx context.Context, myID ids.DatabaseID, b *base
 		}
 	}
 	s.releaseInFlightLocked(b.hashes)
-	s.lastBaseCutWall[b.shard] = cutTime
-	s.lastBaseCutMono[b.shard] = mono
-	s.lastBaseLSN[b.shard] = b.held.LSN()
-	s.lastLiveBaseBytes[b.shard] = totalBytes
-	s.shippedWALBytesSinceBase[b.shard] = 0
+	// Cadence tracks wall/monotonic cut time; manifest.CutTime remains the
+	// checkpoint entry's LeaderTime for retention B_anchor selection.
+	s.lastBase[b.shard] = baseRecord{
+		cutWall:   wallNow,
+		cutMono:   mono,
+		liveBytes: totalBytes,
+	}
+	s.shippedWALBytesSinceBase[b.shard] = b.postCutWALBytes
 	s.pendingBaseChecked[b.shard] = true
 	if b.advanceShippedOnDone {
-		if b.held.LSN() > s.shippedLSN[b.shard] {
-			s.shippedLSN[b.shard] = b.held.LSN()
+		if b.cutLSN > s.shippedLSN[b.shard] {
+			s.shippedLSN[b.shard] = b.cutLSN
+			s.pruneBaseLSNsLocked(b.shard, b.cutLSN)
 		}
 		s.forceBaseAdvance[b.shard] = false
 	}
-	s.hasAnyBase[b.shard] = true
 	s.gcDue = true
 	s.activeBase = nil
 	s.mu.Unlock()
 
 	cerr := b.held.Close()
-	s.noteSuccess(ctx)
+	s.noteSuccess(ctx, subsysBase)
 	return cerr
 }
 
 func (s *Shipper) abandonBase(ctx context.Context, b *baseUploadState) error {
 	var err error
+	abortFailed := false
 	if b.curFile != nil {
-		if up, ok := b.curFile.upload.Get(); ok {
+		switch p := b.curFile.phase.(type) {
+		case baseFileUnhashed, baseFileCheckRemote, baseFileSinglePut, baseFileMultipartStart:
+		case baseFileMultipartUpload:
 			if aerr := s.store.AbortIncomplete(ctx, objstore.IncompleteUpload{
-				Key:      up.Key,
-				UploadID: up.UploadID,
-			}); aerr != nil {
+				Key:      p.upload.Key,
+				UploadID: p.upload.UploadID,
+			}); aerr != nil && !errors.Is(aerr, objstore.ErrNotFound) {
+				abortFailed = true
 				err = errors.Join(err, aerr)
 			}
 		}
 	}
 	s.mu.Lock()
+	if b.manifestPutAttempted {
+		// The manifest may have persisted despite an error response; reset any
+		// in-progress GC pass so it re-lists manifests before sweeping objects.
+		s.activeGC = nil
+		clear(s.gcActiveRefs)
+		s.gcDue = true
+	}
+	if abortFailed {
+		s.gcDue = true
+	}
 	s.releaseInFlightLocked(b.hashes)
 	s.activeBase = nil
 	s.mu.Unlock()

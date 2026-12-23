@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 type recoveryPhase uint8
@@ -32,6 +33,7 @@ const (
 type walSpan struct {
 	first logentry.LSN
 	last  logentry.LSN
+	size  int64
 }
 
 type manifestSummary struct {
@@ -46,16 +48,17 @@ type recoveryState struct {
 	phase           recoveryPhase
 	shards          []ids.ShardID
 	shardIdx        int
+	cursor          string
 	manifestQueue   []backupfmt.ObjectKey
 	manifestIdx     int
 	incompleteQueue []objstore.IncompleteUpload
 	incompleteIdx   int
 	maxSeenGen      map[ids.ShardID]backupfmt.BaseGen
-	hasSeenGen      map[ids.ShardID]bool
 	latestBase      map[ids.ShardID]manifestSummary
-	hasBase         map[ids.ShardID]bool
+	oldestBaseLSN   map[ids.ShardID]logentry.LSN
+	baseLSNs        map[ids.ShardID][]logentry.LSN
 	walSpans        map[ids.ShardID][]walSpan
-	highTime        map[ids.ShardID]time.Time
+	highTime        map[ids.ShardID]opt.Val[time.Time]
 }
 
 func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
@@ -63,14 +66,14 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 	r := s.activeRecovery
 	if r == nil {
 		r = &recoveryState{
-			phase:      recoverWatermarks,
-			shards:     s.host.ShardIDs(),
-			maxSeenGen: map[ids.ShardID]backupfmt.BaseGen{},
-			hasSeenGen: map[ids.ShardID]bool{},
-			latestBase: map[ids.ShardID]manifestSummary{},
-			hasBase:    map[ids.ShardID]bool{},
-			walSpans:   map[ids.ShardID][]walSpan{},
-			highTime:   map[ids.ShardID]time.Time{},
+			phase:         recoverWatermarks,
+			shards:        s.host.ShardIDs(),
+			maxSeenGen:    map[ids.ShardID]backupfmt.BaseGen{},
+			latestBase:    map[ids.ShardID]manifestSummary{},
+			oldestBaseLSN: map[ids.ShardID]logentry.LSN{},
+			baseLSNs:      map[ids.ShardID][]logentry.LSN{},
+			walSpans:      map[ids.ShardID][]walSpan{},
+			highTime:      map[ids.ShardID]opt.Val[time.Time]{},
 		}
 		s.activeRecovery = r
 	}
@@ -92,9 +95,12 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 			if hdr, payload, derr := backupfmt.DecodeEnvelope(data); derr == nil && hdr.DatabaseID == myID {
 				if wm, werr := backupfmt.DecodeNodeWatermarks(payload); werr == nil && wm.DatabaseID == myID {
 					for _, sw := range wm.Watermarks {
+						if sw.HighTime <= 0 {
+							continue
+						}
 						t := time.Unix(0, int64(sw.HighTime)).UTC()
-						if t.After(r.highTime[sw.ShardID]) {
-							r.highTime[sw.ShardID] = t
+						if prev, ok := r.highTime[sw.ShardID].Get(); !ok || t.After(prev) {
+							r.highTime[sw.ShardID] = opt.Some(t)
 						}
 					}
 				}
@@ -104,53 +110,67 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 		}
 		r.phase = recoverListBases
 		r.shardIdx = 0
+		r.cursor = ""
 		return true, nil
 
 	case recoverListBases:
 		if r.shardIdx >= len(r.shards) {
 			r.phase = recoverReadManifest
 			r.manifestIdx = 0
+			r.cursor = ""
 			s.fireHook(hookAfterRecoveryList, "", backupfmt.ObjectKey{})
 			return true, nil
 		}
 		shard := r.shards[r.shardIdx]
-		objs, err := s.store.List(ctx, fmt.Sprintf("shards/%s/bases/", shard))
+		page, err := s.store.ListPage(ctx, fmt.Sprintf("shards/%s/bases/", shard), r.cursor, s.listPageSize)
 		if err != nil {
 			return false, err
 		}
-		for _, obj := range objs {
+		for _, obj := range page.Objects {
 			if _, gen, ok := parseBaseKey(obj.Key); ok {
-				recordSeenGen(r.hasSeenGen, r.maxSeenGen, shard, gen)
+				recordSeenGen(r.maxSeenGen, shard, gen)
 				r.manifestQueue = append(r.manifestQueue, obj.Key)
 			}
 		}
-		r.shardIdx++
+		r.cursor = page.NextCursor
+		if r.cursor == "" {
+			r.shardIdx++
+		}
 		return true, nil
 
 	case recoverReadManifest:
 		if r.manifestIdx >= len(r.manifestQueue) {
 			r.phase = recoverListWAL
 			r.shardIdx = 0
+			r.cursor = ""
 			return true, nil
 		}
 		key := r.manifestQueue[r.manifestIdx]
-		r.manifestIdx++
 		data, err := s.store.Get(ctx, key)
 		if errors.Is(err, objstore.ErrNotFound) {
+			r.manifestIdx++
 			return true, nil
 		}
 		if err != nil {
 			return false, err
 		}
 		hdr, payload, err := backupfmt.DecodeEnvelope(data)
-		if err != nil || hdr.DatabaseID != myID {
+		if err != nil {
+			return false, fmt.Errorf("backup recovery decode manifest %s: %w", key, err)
+		}
+		if hdr.DatabaseID != myID {
+			r.manifestIdx++
 			return true, nil
 		}
 		m, err := backupfmt.DecodeBaseManifest(payload)
-		if err != nil || m.DatabaseID != myID {
+		if err != nil {
+			return false, fmt.Errorf("backup recovery decode manifest %s payload: %w", key, err)
+		}
+		if m.DatabaseID != myID {
+			r.manifestIdx++
 			return true, nil
 		}
-		recordSeenGen(r.hasSeenGen, r.maxSeenGen, m.ShardID, m.Generation)
+		recordSeenGen(r.maxSeenGen, m.ShardID, m.Generation)
 		var liveBytes int64
 		for _, f := range m.Files {
 			liveBytes += int64(f.Size)
@@ -165,41 +185,55 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 		prev, has := r.latestBase[m.ShardID]
 		if !has || sum.lsn > prev.lsn || (sum.lsn == prev.lsn && sum.gen > prev.gen) {
 			r.latestBase[m.ShardID] = sum
-			r.hasBase[m.ShardID] = true
 		}
+		if oldest, hasOld := r.oldestBaseLSN[m.ShardID]; !hasOld || m.CheckpointLSN < oldest {
+			r.oldestBaseLSN[m.ShardID] = m.CheckpointLSN
+		}
+		r.baseLSNs[m.ShardID] = append(r.baseLSNs[m.ShardID], m.CheckpointLSN)
+		r.manifestIdx++
 		return true, nil
 
 	case recoverListWAL:
 		if r.shardIdx >= len(r.shards) {
 			r.phase = recoverListIncomplete
+			r.cursor = ""
 			return true, nil
 		}
 		shard := r.shards[r.shardIdx]
-		objs, err := s.store.List(ctx, fmt.Sprintf("shards/%s/wal/", shard))
+		page, err := s.store.ListPage(ctx, fmt.Sprintf("shards/%s/wal/", shard), r.cursor, s.listPageSize)
 		if err != nil {
 			return false, err
 		}
-		for _, obj := range objs {
+		for _, obj := range page.Objects {
 			if first, last, ok := parseWALKey(obj.Key); ok {
-				r.walSpans[shard] = append(r.walSpans[shard], walSpan{first: first, last: last})
+				r.walSpans[shard] = append(r.walSpans[shard], walSpan{first: first, last: last, size: obj.Size})
 			}
 		}
-		r.shardIdx++
+		r.cursor = page.NextCursor
+		if r.cursor == "" {
+			r.shardIdx++
+		}
 		return true, nil
 
 	case recoverListIncomplete:
-		incomplete, err := s.store.ListIncomplete(ctx, "")
+		page, err := s.store.ListIncompletePage(ctx, "shards/", r.cursor, s.listPageSize)
 		if err != nil {
 			return false, err
 		}
-		for _, up := range incomplete {
-			if shard, gen, ok := parseBaseKeyWithShard(up.Key); ok {
-				recordSeenGen(r.hasSeenGen, r.maxSeenGen, shard, gen)
+		for _, up := range page.Uploads {
+			if !isShardBackupKey(r.shards, up.Key) {
+				continue
 			}
+			if shard, gen, ok := parseBaseKeyWithShard(up.Key); ok {
+				recordSeenGen(r.maxSeenGen, shard, gen)
+			}
+			r.incompleteQueue = append(r.incompleteQueue, up)
 		}
-		r.incompleteQueue = incomplete
-		r.incompleteIdx = 0
-		r.phase = recoverAbortIncomplete
+		r.cursor = page.NextCursor
+		if r.cursor == "" {
+			r.incompleteIdx = 0
+			r.phase = recoverAbortIncomplete
+		}
 		return true, nil
 
 	case recoverAbortIncomplete:
@@ -208,34 +242,66 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 			return true, nil
 		}
 		up := r.incompleteQueue[r.incompleteIdx]
-		r.incompleteIdx++
-		if err := s.store.AbortIncomplete(ctx, up); err != nil {
+		if err := s.store.AbortIncomplete(ctx, up); err != nil && !errors.Is(err, objstore.ErrNotFound) {
 			return false, err
 		}
+		r.incompleteIdx++
 		return true, nil
 
 	case recoverFinalize:
 		mono := clock.Monotonic()
 		s.mu.Lock()
 		for _, shard := range r.shards {
-			if r.hasSeenGen[shard] {
-				s.nextGen[shard] = r.maxSeenGen[shard] + 1
+			if maxGen, ok := r.maxSeenGen[shard]; ok {
+				s.nextGen[shard] = maxGen + 1
 			} else {
 				s.nextGen[shard] = 0
 			}
-			var startLSN logentry.LSN
-			if r.hasBase[shard] {
-				b := r.latestBase[shard]
-				s.hasAnyBase[shard] = true
-				s.lastBaseLSN[shard] = b.lsn
-				s.lastBaseCutWall[shard] = b.cutTime
-				s.lastBaseCutMono[shard] = mono
-				s.lastLiveBaseBytes[shard] = b.liveBytes
-				startLSN = b.lsn
+			var latestBaseLSN logentry.LSN
+			if b, ok := r.latestBase[shard]; ok {
+				s.lastBase[shard] = baseRecord{
+					cutWall:   b.cutTime,
+					cutMono:   mono,
+					liveBytes: b.liveBytes,
+				}
+				latestBaseLSN = b.lsn
 			}
-			s.shippedLSN[shard] = contiguousShippedLSN(startLSN, r.walSpans[shard])
-			if t := r.highTime[shard]; t.After(s.highTime[shard]) {
-				s.highTime[shard] = t
+			// Compute contiguous shipped prefix starting from the oldest
+			// retained base (or LSN 0 when no base exists) so any missing WAL
+			// between an older base and a newer base is shipped from local WAL.
+			startLSN := r.oldestBaseLSN[shard]
+			shipped := contiguousShippedLSN(startLSN, r.walSpans[shard])
+			s.shippedLSN[shard] = shipped
+
+			if rawLSNs := r.baseLSNs[shard]; len(rawLSNs) > 0 {
+				sorted := slices.Clone(rawLSNs)
+				slices.Sort(sorted)
+				sorted = slices.Compact(sorted)
+				kept := sorted[:0]
+				for _, lsn := range sorted {
+					if lsn > shipped {
+						kept = append(kept, lsn)
+					}
+				}
+				if len(kept) > 0 {
+					s.baseLSNs[shard] = slices.Clone(kept)
+				} else {
+					delete(s.baseLSNs, shard)
+				}
+			}
+
+			var walBytes int64
+			for _, sp := range r.walSpans[shard] {
+				if sp.last > latestBaseLSN {
+					walBytes += sp.size
+				}
+			}
+			s.shippedWALBytesSinceBase[shard] = walBytes
+
+			if t, ok := r.highTime[shard].Get(); ok {
+				if cur, hasCur := s.highTime[shard].Get(); !hasCur || t.After(cur) {
+					s.highTime[shard] = opt.Some(t)
+				}
 			}
 			s.pendingBaseChecked[shard] = false
 		}
@@ -243,16 +309,16 @@ func (s *Shipper) stepRecovery(ctx context.Context) (bool, error) {
 		s.activeRecovery = nil
 		s.nextWALMono = mono
 		s.mu.Unlock()
+		s.noteSuccess(ctx, subsysRecovery)
 		return true, nil
 	default:
 		return false, fmt.Errorf("unexpected backup recovery phase %d", r.phase)
 	}
 }
 
-func recordSeenGen(has map[ids.ShardID]bool, maxGen map[ids.ShardID]backupfmt.BaseGen, shard ids.ShardID, gen backupfmt.BaseGen) {
-	if !has[shard] || gen > maxGen[shard] {
+func recordSeenGen(maxGen map[ids.ShardID]backupfmt.BaseGen, shard ids.ShardID, gen backupfmt.BaseGen) {
+	if prev, ok := maxGen[shard]; !ok || gen > prev {
 		maxGen[shard] = gen
-		has[shard] = true
 	}
 }
 
@@ -274,6 +340,20 @@ func contiguousShippedLSN(baseLSN logentry.LSN, spans []walSpan) logentry.LSN {
 		}
 	}
 	return cur
+}
+
+func isShardBackupKey(shards []ids.ShardID, key backupfmt.ObjectKey) bool {
+	rest, ok := strings.CutPrefix(key.String(), "shards/")
+	if !ok {
+		return false
+	}
+	shardStr, tail, ok := strings.Cut(rest, "/")
+	if !ok || !slices.Contains(shards, ids.ShardID(shardStr)) {
+		return false
+	}
+	return strings.HasPrefix(tail, "bases/") ||
+		strings.HasPrefix(tail, "wal/") ||
+		strings.HasPrefix(tail, "objects/")
 }
 
 func parseBaseKeyWithShard(key backupfmt.ObjectKey) (ids.ShardID, backupfmt.BaseGen, bool) {

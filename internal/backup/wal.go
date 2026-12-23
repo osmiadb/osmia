@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 const walFrameOverhead = 4 + 4 + 4 // metaLen + entryLen + crc32c
@@ -21,6 +22,8 @@ const walFrameOverhead = 4 + 4 + 4 // metaLen + entryLen + crc32c
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 
 var errWALBatchFull = errors.New("wal batch reached size bound")
+
+var unixEpoch = time.Unix(0, 0).UTC()
 
 type walShardTarget struct {
 	id         ids.ShardID
@@ -162,16 +165,24 @@ func (s *Shipper) stepWAL(ctx context.Context) (bool, error) {
 	t := &p.targets[p.shardIdx]
 	s.mu.Lock()
 	afterLSN := s.shippedLSN[t.id]
-	hasBase := s.hasAnyBase[t.id]
 	forceBase := s.forceBaseAdvance[t.id]
+	batchUpTo := t.targetLSN
+	// Split WAL segments at retained base checkpoints and any active base
+	// cutLSN so gap recovery and post-cut byte accounting stay exact.
+	for _, b := range s.baseLSNs[t.id] {
+		if b > afterLSN && b < batchUpTo {
+			batchUpTo = b
+			break
+		}
+	}
+	if s.activeBase != nil && s.activeBase.shard == t.id {
+		cut := s.activeBase.cutLSN
+		if cut > afterLSN && cut < batchUpTo {
+			batchUpTo = cut
+		}
+	}
 	s.mu.Unlock()
 
-	if !hasBase && afterLSN == 0 {
-		// Wait for the initial base checkpoint before claiming a WAL prefix.
-		t.skipped = true
-		p.shardIdx++
-		return true, nil
-	}
 	if forceBase {
 		t.skipped = true
 		p.shardIdx++
@@ -182,17 +193,13 @@ func (s *Shipper) stepWAL(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 
-	firstLSN, lastLSN, payload, err := s.readWALBatch(ctx, t.id, afterLSN, t.targetLSN)
+	firstLSN, lastLSN, payload, err := s.readWALBatch(ctx, t.id, afterLSN, batchUpTo)
 	if err != nil {
+		if reclaimed, ok := errors.AsType[*RangeReclaimedError](err); ok {
+			return s.handleReclaimedWAL(ctx, p, t, afterLSN, reclaimed), nil
+		}
 		if errors.Is(err, ErrRangeReclaimed) {
-			s.noteFailure(ctx)
-			s.mu.Lock()
-			s.forceBaseAdvance[t.id] = true
-			s.enqueueBaseLocked(t.id)
-			s.mu.Unlock()
-			t.skipped = true
-			p.shardIdx++
-			return true, nil
+			return s.handleReclaimedWAL(ctx, p, t, afterLSN, nil), nil
 		}
 		return false, err
 	}
@@ -214,14 +221,49 @@ func (s *Shipper) stepWAL(ctx context.Context) (bool, error) {
 	s.mu.Lock()
 	if lastLSN > s.shippedLSN[t.id] {
 		s.shippedLSN[t.id] = lastLSN
+		s.pruneBaseLSNsLocked(t.id, lastLSN)
 	}
 	s.shippedWALBytesSinceBase[t.id] += int64(len(payload))
+	if s.activeBase != nil && s.activeBase.shard == t.id && firstLSN > s.activeBase.cutLSN {
+		s.activeBase.postCutWALBytes += int64(len(payload))
+	}
 	moreForShard := s.shippedLSN[t.id] < t.targetLSN
 	s.mu.Unlock()
 	if !moreForShard {
 		p.shardIdx++
 	}
 	return true, nil
+}
+
+func (s *Shipper) handleReclaimedWAL(ctx context.Context, p *walPassState, t *walShardTarget, afterLSN logentry.LSN, reclaimed *RangeReclaimedError) bool {
+	if reclaimed != nil {
+		need := reclaimed.Available
+		if need > 0 {
+			need--
+		}
+		s.mu.Lock()
+		for _, b := range s.baseLSNs[t.id] {
+			if b > afterLSN && b >= need {
+				s.shippedLSN[t.id] = b
+				s.pruneBaseLSNsLocked(t.id, b)
+				more := b < t.targetLSN
+				s.mu.Unlock()
+				if !more {
+					p.shardIdx++
+				}
+				return true
+			}
+		}
+		s.mu.Unlock()
+	}
+	s.noteFailure(ctx, subsysWAL)
+	s.mu.Lock()
+	s.forceBaseAdvance[t.id] = true
+	s.enqueueBaseLocked(t.id)
+	s.mu.Unlock()
+	t.skipped = true
+	p.shardIdx++
+	return true
 }
 
 func (s *Shipper) readWALBatch(ctx context.Context, shardID ids.ShardID, afterLSN, upToLSN logentry.LSN) (firstLSN, lastLSN logentry.LSN, payload []byte, err error) {
@@ -259,7 +301,7 @@ func (s *Shipper) readWALBatch(ctx context.Context, shardID ids.ShardID, afterLS
 }
 
 func (s *Shipper) finalizeWALPass(ctx context.Context, myID ids.DatabaseID, p *walPassState) error {
-	var maxClosed time.Time
+	var maxClosed opt.Val[time.Time]
 	allIDs := make([]ids.ShardID, 0, len(p.targets))
 	completedIDs := make([]ids.ShardID, 0, len(p.targets))
 	s.mu.Lock()
@@ -268,48 +310,64 @@ func (s *Shipper) finalizeWALPass(ctx context.Context, myID ids.DatabaseID, p *w
 		if t.skipped {
 			continue
 		}
-		if t.closedTime.After(maxClosed) {
-			maxClosed = t.closedTime
-		}
-		if t.closedTime.After(s.highTime[t.id]) {
-			s.highTime[t.id] = t.closedTime
+		if t.closedTime.After(unixEpoch) {
+			if cur, ok := maxClosed.Get(); !ok || t.closedTime.After(cur) {
+				maxClosed = opt.Some(t.closedTime)
+			}
+			if cur, ok := s.highTime[t.id].Get(); !ok || t.closedTime.After(cur) {
+				s.highTime[t.id] = opt.Some(t.closedTime)
+			}
 		}
 		completedIDs = append(completedIDs, t.id)
 	}
+	if len(completedIDs) == 0 {
+		s.activeWAL = nil
+		s.mu.Unlock()
+		return nil
+	}
 	wms := make([]backupfmt.ShardWatermark, 0, len(p.targets))
 	for _, t := range p.targets {
-		ht := s.highTime[t.id]
+		ht, ok := s.highTime[t.id].Get()
+		if !ok || !ht.After(unixEpoch) {
+			continue
+		}
+		ns := ht.UTC().UnixNano()
+		if ns <= 0 {
+			continue
+		}
 		wms = append(wms, backupfmt.ShardWatermark{
 			ShardID:    t.id,
 			ShippedLSN: s.shippedLSN[t.id],
-			HighTime:   backupfmt.UnixNanos(ht.UTC().UnixNano()),
+			HighTime:   backupfmt.UnixNanos(ns),
 		})
 	}
 	s.mu.Unlock()
 
-	if !maxClosed.IsZero() {
-		if err := s.host.AdvanceWatermarkFloor(maxClosed); err != nil {
+	if mc, ok := maxClosed.Get(); ok {
+		if err := s.host.AdvanceWatermarkFloor(mc); err != nil {
 			return err
 		}
-	}
-	wmPayload, err := backupfmt.EncodeNodeWatermarks(backupfmt.NodeWatermarks{
-		DatabaseID: myID,
-		WriterID:   s.writerID,
-		Watermarks: wms,
-	})
-	if err != nil {
-		return err
-	}
-	wmEnv, err := backupfmt.EncodeEnvelope(myID, wmPayload)
-	if err != nil {
-		return err
 	}
 	wmKey, err := backupfmt.WatermarksKey(s.writerID)
 	if err != nil {
 		return err
 	}
-	if err := s.store.Put(ctx, wmKey, wmEnv); err != nil {
-		return err
+	if len(wms) > 0 {
+		wmPayload, err := backupfmt.EncodeNodeWatermarks(backupfmt.NodeWatermarks{
+			DatabaseID: myID,
+			WriterID:   s.writerID,
+			Watermarks: wms,
+		})
+		if err != nil {
+			return err
+		}
+		wmEnv, err := backupfmt.EncodeEnvelope(myID, wmPayload)
+		if err != nil {
+			return err
+		}
+		if err := s.store.Put(ctx, wmKey, wmEnv); err != nil {
+			return err
+		}
 	}
 	for _, t := range p.targets {
 		if t.skipped {
@@ -327,10 +385,8 @@ func (s *Shipper) finalizeWALPass(ctx context.Context, myID ids.DatabaseID, p *w
 	s.mu.Lock()
 	s.activeWAL = nil
 	s.mu.Unlock()
-	if len(completedIDs) > 0 {
-		s.recordShardSendCompleted(allIDs, completedIDs, s.clk.Now())
-		s.noteSuccess(ctx)
-	}
+	s.recordShardSendCompleted(allIDs, completedIDs, s.clk.Now())
+	s.noteSuccess(ctx, subsysWAL)
 	s.fireHook(hookAfterWALPass, "", wmKey)
 	return nil
 }

@@ -44,7 +44,7 @@ func TestCreateAdminTokenOfflineRotationAndGuards(t *testing.T) {
 		Logger: logger,
 		Clock:  clk,
 		Halt:   h,
-	}, vfs.OS{}, nil, ex)
+	}, vfs.OS{}, nil, ex, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

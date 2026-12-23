@@ -23,7 +23,6 @@ import (
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/s3fake"
-	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 type fakeClock struct {
@@ -113,9 +112,12 @@ type fakeHost struct {
 	heldLSN        map[ids.ShardID]logentry.LSN
 	heldTime       map[ids.ShardID]time.Time
 	lastHeld       map[ids.ShardID]*fakeHeldCheckpoint
+	holdErr        error
 	watermarkFloor time.Time
 	markedShipped  map[ids.ShardID]logentry.LSN
 	callLog        []string
+	timelineMu     *sync.Mutex
+	timeline       *[]string
 }
 
 func newFakeHost(dbID ids.DatabaseID, clk *fakeClock, shards ...ids.ShardID) *fakeHost {
@@ -131,6 +133,21 @@ func newFakeHost(dbID ids.DatabaseID, clk *fakeClock, shards ...ids.ShardID) *fa
 		heldTime:       map[ids.ShardID]time.Time{},
 		lastHeld:       map[ids.ShardID]*fakeHeldCheckpoint{},
 		markedShipped:  map[ids.ShardID]logentry.LSN{},
+	}
+}
+
+func (h *fakeHost) setTimeline(mu *sync.Mutex, tl *[]string) {
+	h.mu.Lock()
+	h.timelineMu = mu
+	h.timeline = tl
+	h.mu.Unlock()
+}
+
+func (h *fakeHost) recordTimeline(ev string) {
+	if h.timeline != nil && h.timelineMu != nil {
+		h.timelineMu.Lock()
+		*h.timeline = append(*h.timeline, ev)
+		h.timelineMu.Unlock()
 	}
 }
 
@@ -211,27 +228,32 @@ func (h *fakeHost) ScanShardRange(ctx context.Context, shardID ids.ShardID, afte
 
 func (h *fakeHost) AdvanceWatermarkFloor(t time.Time) error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.callLog = append(h.callLog, "advance_watermark_floor")
 	if t.After(h.watermarkFloor) {
 		h.watermarkFloor = t
 	}
+	h.mu.Unlock()
+	h.recordTimeline("host:advance_watermark_floor")
 	return nil
 }
 
 func (h *fakeHost) MarkShipped(shardID ids.ShardID, lsn logentry.LSN) error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.callLog = append(h.callLog, "mark_shipped:"+string(shardID))
 	if lsn > h.markedShipped[shardID] {
 		h.markedShipped[shardID] = lsn
 	}
+	h.mu.Unlock()
+	h.recordTimeline("host:mark_shipped:" + string(shardID))
 	return nil
 }
 
 func (h *fakeHost) HoldShardCheckpoint(_ context.Context, shardID ids.ShardID) (HeldCheckpoint, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.holdErr != nil {
+		return nil, h.holdErr
+	}
 	files := make(map[string][]byte, len(h.heldFiles[shardID]))
 	for p, b := range h.heldFiles[shardID] {
 		files[p] = bytes.Clone(b)
@@ -248,15 +270,26 @@ func (h *fakeHost) HoldShardCheckpoint(_ context.Context, shardID ids.ShardID) (
 
 type recordingStore struct {
 	objstore.Store
-	mu       sync.Mutex
-	ops      []string
-	putKeys  []string
-	delKeys  []string
-	onAction func(op objstore.Op, key opt.Val[backupfmt.ObjectKey]) error
+	mu          sync.Mutex
+	ops         []string
+	putKeys     []string
+	delKeys     []string
+	onAction    func(op objstore.Op, key opt.Val[backupfmt.ObjectKey]) error
+	onPutData   func(key backupfmt.ObjectKey, data []byte) (bool, error)
+	timelineMu  *sync.Mutex
+	timeline    *[]string
+	listPageMax []int
 }
 
 func newRecordingStore(inner objstore.Store) *recordingStore {
 	return &recordingStore{Store: inner}
+}
+
+func (r *recordingStore) setTimeline(mu *sync.Mutex, tl *[]string) {
+	r.mu.Lock()
+	r.timelineMu = mu
+	r.timeline = tl
+	r.mu.Unlock()
 }
 
 func (r *recordingStore) record(op objstore.Op, key opt.Val[backupfmt.ObjectKey]) error {
@@ -273,7 +306,14 @@ func (r *recordingStore) record(op objstore.Op, key opt.Val[backupfmt.ObjectKey]
 	}
 	r.ops = append(r.ops, name)
 	fn := r.onAction
+	tmu := r.timelineMu
+	tl := r.timeline
 	r.mu.Unlock()
+	if tl != nil && tmu != nil {
+		tmu.Lock()
+		*tl = append(*tl, "store:"+name)
+		tmu.Unlock()
+	}
 	if fn != nil {
 		return fn(op, key)
 	}
@@ -290,6 +330,15 @@ func (r *recordingStore) PutExclusive(ctx context.Context, key backupfmt.ObjectK
 func (r *recordingStore) Put(ctx context.Context, key backupfmt.ObjectKey, data []byte) error {
 	if err := r.record(objstore.OpPut, opt.Some(key)); err != nil {
 		return err
+	}
+	r.mu.Lock()
+	hook := r.onPutData
+	r.mu.Unlock()
+	if hook != nil {
+		handled, err := hook(key, data)
+		if handled {
+			return err
+		}
 	}
 	return r.Store.Put(ctx, key, data)
 }
@@ -315,6 +364,26 @@ func (r *recordingStore) Delete(ctx context.Context, key backupfmt.ObjectKey) er
 	return r.Store.Delete(ctx, key)
 }
 
+func (r *recordingStore) ListPage(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListPageResult, error) {
+	r.mu.Lock()
+	r.listPageMax = append(r.listPageMax, maxKeys)
+	r.mu.Unlock()
+	if err := r.record(objstore.OpList, opt.None[backupfmt.ObjectKey]()); err != nil {
+		return objstore.ListPageResult{}, err
+	}
+	return r.Store.ListPage(ctx, prefix, cursor, maxKeys)
+}
+
+func (r *recordingStore) ListIncompletePage(ctx context.Context, prefix, cursor string, maxKeys int) (objstore.ListIncompletePageResult, error) {
+	r.mu.Lock()
+	r.listPageMax = append(r.listPageMax, maxKeys)
+	r.mu.Unlock()
+	if err := r.record(objstore.OpListIncomplete, opt.None[backupfmt.ObjectKey]()); err != nil {
+		return objstore.ListIncompletePageResult{}, err
+	}
+	return r.Store.ListIncompletePage(ctx, prefix, cursor, maxKeys)
+}
+
 func (r *recordingStore) StartMultipart(ctx context.Context, key backupfmt.ObjectKey, totalSize int64) (objstore.MultipartUpload, error) {
 	if err := r.record(objstore.OpStartMultipart, opt.Some(key)); err != nil {
 		return objstore.MultipartUpload{}, err
@@ -327,6 +396,13 @@ func (r *recordingStore) UploadPart(ctx context.Context, upload objstore.Multipa
 		return objstore.CompletedPart{}, err
 	}
 	return r.Store.UploadPart(ctx, upload, partNumber, data)
+}
+
+func (r *recordingStore) AbortIncomplete(ctx context.Context, upload objstore.IncompleteUpload) error {
+	if err := r.record(objstore.OpAbortIncomplete, opt.Some(upload.Key)); err != nil {
+		return err
+	}
+	return r.Store.AbortIncomplete(ctx, upload)
 }
 
 func mustDBID(t *testing.T) ids.DatabaseID {
@@ -409,6 +485,40 @@ func writeTestManifest(t *testing.T, store objstore.Store, dbID ids.DatabaseID, 
 	return mk
 }
 
+func openS3FakeBackupStore(t *testing.T, srv *s3fake.Server, prefix string) objstore.Store {
+	t.Helper()
+	rawURL := "s3://" + srv.Bucket()
+	if prefix != "" {
+		rawURL += "/" + prefix
+	}
+	store, err := objstore.Open(t.Context(), rawURL, objstore.Options{
+		LookupEnv: func(k string) (string, bool) {
+			switch k {
+			case "AWS_ENDPOINT_URL_S3":
+				return srv.URL(), true
+			case "AWS_REGION":
+				return "us-east-1", true
+			case "AWS_ACCESS_KEY_ID":
+				return "ak", true
+			case "AWS_SECRET_ACCESS_KEY":
+				return "sk", true
+			}
+			return "", false
+		},
+		Transport:  srv.Transport(),
+		IsolateEnv: true,
+	})
+	if err != nil {
+		t.Fatalf("objstore.Open(%q): %v", rawURL, err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("store.Close: %v", cerr)
+		}
+	})
+	return store
+}
+
 func TestMarkerVerificationSelfProbeAndModes(t *testing.T) {
 	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 
@@ -427,31 +537,7 @@ func TestMarkerVerificationSelfProbeAndModes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := s3fake.New(s3fake.Options{Bucket: "bkt", ConditionalMode: tc.mode})
 			defer srv.Close()
-			store, err := objstore.Open(t.Context(), "s3://bkt/pref", objstore.Options{
-				LookupEnv: func(k string) (string, bool) {
-					switch k {
-					case "AWS_ENDPOINT_URL_S3":
-						return srv.URL(), true
-					case "AWS_REGION":
-						return "us-east-1", true
-					case "AWS_ACCESS_KEY_ID":
-						return "ak", true
-					case "AWS_SECRET_ACCESS_KEY":
-						return "sk", true
-					}
-					return "", false
-				},
-				Transport:  srv.Transport(),
-				IsolateEnv: true,
-			})
-			if err != nil {
-				t.Fatalf("objstore.Open: %v", err)
-			}
-			defer func() {
-				if cerr := store.Close(); cerr != nil {
-					t.Errorf("store.Close: %v", cerr)
-				}
-			}()
+			store := openS3FakeBackupStore(t, srv, "pref")
 			dbID := mustDBID(t)
 			s, err := New(Config{
 				Store:     store,
@@ -468,7 +554,6 @@ func TestMarkerVerificationSelfProbeAndModes(t *testing.T) {
 				if !errors.As(err, &me) {
 					t.Fatalf("VerifyMarkerAtBoot = %v, want *MarkerError", err)
 				}
-				// Ignored conditional create must clean up our probe marker.
 				if tc.mode == s3fake.ConditionalIgnore {
 					if _, exists := srv.RawObject("pref/marker"); exists {
 						t.Fatalf("probe marker was left behind on ConditionalIgnore destination")
@@ -483,6 +568,56 @@ func TestMarkerVerificationSelfProbeAndModes(t *testing.T) {
 				t.Fatalf("marker was not created")
 			}
 		})
+	}
+}
+
+func TestMarkerSelfProbeRejectsOwnExistingMarkerOnIgnoreIfNoneMatch(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	srv := s3fake.New(s3fake.Options{Bucket: "bkt", ConditionalMode: s3fake.ConditionalIgnore})
+	defer srv.Close()
+	store := openS3FakeBackupStore(t, srv, "pref")
+	dbID := mustDBID(t)
+	origBytes, err := encodeMarkerEnvelope(dbID, backupfmt.UnixNanos(t0.UnixNano()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(t.Context(), backupfmt.MarkerKey(), origBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	s, err := New(Config{
+		Store:     store,
+		Retention: time.Hour,
+		Host:      newFakeHost(dbID, newFakeClock(t0), "meta"),
+		Clock:     newFakeClock(t0),
+		Logger:    logging.New(&logBuf, slog.LevelInfo),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for boot := 1; boot <= 2; boot++ {
+		err := s.VerifyMarkerAtBoot(t.Context())
+		if _, ok := errors.AsType[*MarkerError](err); !ok || !errors.Is(err, objstore.ErrConditionalCreateUnsupported) {
+			t.Fatalf("boot %d VerifyMarkerAtBoot = %v, want *MarkerError wrapping ErrConditionalCreateUnsupported", boot, err)
+		}
+		got, ok := srv.RawObject("pref/marker")
+		if !ok || !bytes.Equal(got, origBytes) {
+			t.Fatalf("boot %d marker after rejection was not restored cleanly (ok=%t)", boot, ok)
+		}
+	}
+	// Non-boot retry must also leave markerUnverified.
+	if _, err := s.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	_, verified := s.marker.(markerVerified)
+	s.mu.Unlock()
+	if verified {
+		t.Fatalf("marker transitioned to markerVerified on ConditionalIgnore destination")
+	}
+	if got := countEvent(logBuf.String(), "backup_failing"); got != 1 {
+		t.Fatalf("backup_failing count = %d, want 1", got)
 	}
 }
 
@@ -519,7 +654,6 @@ func TestMarkerUnreachableAtBootThenForeignHalts(t *testing.T) {
 	if got := countEvent(logBuf.String(), "backup_failing"); got != 1 {
 		t.Fatalf("backup_failing count = %d, want 1; log=%s", got, logBuf.String())
 	}
-	// Repeat unreachable ticks must not upload or spam backup_failing.
 	if _, err := s.Step(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -533,7 +667,6 @@ func TestMarkerUnreachableAtBootThenForeignHalts(t *testing.T) {
 		t.Fatalf("uploaded %d objects while markerUnverified", putsBefore)
 	}
 
-	// Destination returns holding another DB's marker.
 	foreignEnv, err := encodeMarkerEnvelope(otherID, backupfmt.UnixNanos(t0.UnixNano()))
 	if err != nil {
 		t.Fatal(err)
@@ -561,566 +694,25 @@ func TestMarkerUnreachableAtBootThenForeignHalts(t *testing.T) {
 	}
 }
 
-func TestForcedOrderObjectSurvivesWhenLastOldManifestDeletedDuringBase(t *testing.T) {
+func TestDiskFullYieldsToGCWithoutLogFlappingAndPerSubsystemFailureState(t *testing.T) {
 	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	clk := newFakeClock(t0)
 	dbID := mustDBID(t)
 	mem := objstore.NewMem()
-	sharedBytes := []byte("shared-sst-payload-bytes")
-	oldManifest := writeTestManifest(t, mem, dbID, "meta", 1, 0, t0, map[string][]byte{
-		"kv/000001.sst": sharedBytes,
-	})
-	sum := sha256.Sum256(sharedBytes)
-	objKey, err := backupfmt.ObjectBlobKey("meta", sum)
-	if err != nil {
-		t.Fatal(err)
-	}
-	host := newFakeHost(dbID, clk, "meta")
-	host.heldFiles["meta"] = map[string][]byte{"kv/000001.sst": sharedBytes}
-	host.heldLSN["meta"] = 2
-	host.heldTime["meta"] = t0.Add(time.Hour)
-
-	s, err := New(Config{
-		Store:        mem,
-		Retention:    30 * time.Minute,
-		Host:         host,
-		Clock:        clk,
-		BaseMinBytes: 1,
-		BaseCooldown: time.Second,
-		BasePeriodic: 2 * time.Hour,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	// Run recovery and initial WAL pass; then trigger a new base due to periodic 2h.
-	driveUntilIdle(t, s, 64)
-	clk.Advance(3 * time.Hour)
-	s.mu.Lock()
-	s.nextWALMono = time.Time{}
-	s.mu.Unlock()
-
-	atExistence := make(chan struct{})
-	releaseBase := make(chan struct{})
-	var hitExistence bool
-	var hitMu sync.Mutex
-	s.setHook(func(stage hookStage, shard ids.ShardID, key backupfmt.ObjectKey) {
-		if stage == hookAfterBaseExistenceCheck && shard == "meta" && key == objKey {
-			hitMu.Lock()
-			hitExistence = true
-			hitMu.Unlock()
-			close(atExistence)
-			<-releaseBase
-		}
-	})
-
-	// Drive shipper on a helper worker while main goroutine deletes the last
-	// old manifest and runs a full GC sweep outside Shipper.mu.
-	calls := testworkers.Start(1, func(int) error {
-		for range 64 {
-			next, err := s.Step(t.Context())
-			if err != nil {
-				return err
-			}
-			if !next.More {
-				break
-			}
-		}
-		hitMu.Lock()
-		ok := hitExistence
-		hitMu.Unlock()
-		if !ok {
-			close(atExistence)
-			return errors.New("never hit hookAfterBaseExistenceCheck")
-		}
-		return nil
-	})
-
-	<-atExistence
-	hitMu.Lock()
-	ok := hitExistence
-	hitMu.Unlock()
-	if !ok {
-		if err := calls.Wait(); err != nil {
-			t.Fatal(err)
-		}
-		t.Fatal("hookAfterBaseExistenceCheck was not triggered")
-	}
-	// Delete the last old manifest referencing objKey right between the
-	// existence check and the new manifest write.
-	if err := mem.Delete(t.Context(), oldManifest); err != nil {
-		t.Fatal(err)
-	}
-	// Verify directly that inFlightHashes protects objKey even when no manifest
-	// currently references it.
-	if !s.objectReferenced("meta", map[[32]byte]struct{}{}, sum) {
-		t.Fatalf("object digest was not protected by inFlightHashes between existence check and manifest write")
-	}
-	if err := s.deleteOwnedKey(t.Context(), dbID, "meta", objKey, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := mem.Get(t.Context(), objKey); err != nil {
-		t.Fatalf("shared object vanished during window before manifest write: %v", err)
-	}
-	close(releaseBase)
-	if err := calls.Wait(); err != nil {
-		t.Fatalf("Shipper.Step error: %v", err)
-	}
-	// After manifest write completes, both the new manifest and objKey must exist.
-	if _, err := mem.Get(t.Context(), objKey); err != nil {
-		t.Fatalf("shared object missing after new manifest write: %v", err)
-	}
-	manifests, err := mem.List(t.Context(), "shards/meta/bases/")
-	if err != nil || len(manifests) != 1 {
-		t.Fatalf("manifests = %v, err = %v, want 1 new manifest", manifests, err)
-	}
-}
-
-func TestManifestCompletionTransfersHashesIntoGCActiveRefs(t *testing.T) {
-	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	clk := newFakeClock(t0)
-	dbID := mustDBID(t)
-	mem := objstore.NewMem()
-	payload := []byte("new-base-object")
-	sum := sha256.Sum256(payload)
-	objKey, err := backupfmt.ObjectBlobKey("meta", sum)
-	if err != nil {
-		t.Fatal(err)
-	}
-	host := newFakeHost(dbID, clk, "meta")
-	host.heldFiles["meta"] = map[string][]byte{"kv/new.sst": payload}
-	host.heldLSN["meta"] = 1
-	host.heldTime["meta"] = t0
-	s, err := New(Config{
-		Store:     mem,
-		Retention: time.Hour,
-		Host:      host,
-		Clock:     clk,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	driveUntilIdle(t, s, 64)
-	// Simulate an active GC pass on shard "meta" that started before the base
-	// completed (so g.retainedRefs does not contain sum).
-	s.mu.Lock()
-	s.gcActiveRefs["meta"] = map[[32]byte]struct{}{}
-	s.activeGC = &gcPassState{phase: gcDeleteObject, shards: []ids.ShardID{"meta"}, retainedRefs: map[[32]byte]struct{}{}}
-	s.enqueueBaseLocked("meta")
-	s.mu.Unlock()
-	if _, err := s.stepBase(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	for range 8 {
-		more, err := s.stepBase(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !more {
-			break
-		}
-	}
-	s.mu.Lock()
-	inFlight := s.inFlightHashes[sum]
-	_, inGCRefs := s.gcActiveRefs["meta"][sum]
-	s.mu.Unlock()
-	if inFlight != 0 {
-		t.Fatalf("inFlightHashes count = %d after manifest write, want 0", inFlight)
-	}
-	if !inGCRefs {
-		t.Fatalf("digest was not inserted into gcActiveRefs before leaving inFlightHashes")
-	}
-	if err := s.deleteOwnedKey(t.Context(), dbID, "meta", objKey, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := mem.Get(t.Context(), objKey); err != nil {
-		t.Fatalf("object deleted despite gcActiveRefs protection: %v", err)
-	}
-}
-
-func TestRecoveryGenContiguousChainAbortsAndPendingBaseBeforeSweep(t *testing.T) {
-	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	clk := newFakeClock(t0)
-	dbID := mustDBID(t)
-	mem := objstore.NewMem()
-	// Existing base at LSN 0 gen 0 and WAL [1..2] and [4..5] (gap at 3).
-	pendingPayload := []byte("pre-uploaded-object-bytes")
-	pendingSum := sha256.Sum256(pendingPayload)
-	pendingObjKey, err := backupfmt.ObjectBlobKey("meta", pendingSum)
-	if err != nil {
-		t.Fatal(err)
-	}
-	envObj, err := backupfmt.EncodeEnvelope(dbID, pendingPayload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := mem.Put(t.Context(), pendingObjKey, envObj); err != nil {
-		t.Fatal(err)
-	}
-	// Incomplete multipart upload at gen 3 must bump nextGen to 4 and be aborted.
-	incompKey, err := backupfmt.BaseManifestKey("meta", 2, 3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := mem.StartMultipart(t.Context(), incompKey, 10<<20); err != nil {
-		t.Fatal(err)
-	}
-	// Contiguous WAL [1..2] and non-contiguous [4..5].
-	for _, span := range []walSpan{{1, 2}, {4, 5}} {
-		k, err := backupfmt.WalSegmentKey("meta", span.first, span.last)
-		if err != nil {
-			t.Fatal(err)
-		}
-		env, err := backupfmt.EncodeEnvelope(dbID, []byte("wal"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := mem.Put(t.Context(), k, env); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	host := newFakeHost(dbID, clk, "meta")
-	host.heldFiles["meta"] = map[string][]byte{"kv/000001.sst": pendingPayload}
-	host.heldLSN["meta"] = 2
-	host.heldTime["meta"] = t0
 	rec := newRecordingStore(mem)
-	s, err := New(Config{
-		Store:     rec,
-		Retention: time.Hour,
-		Host:      host,
-		Clock:     clk,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	// Run recovery only.
-	for range 16 {
-		if _, err := s.stepRecovery(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		s.mu.Lock()
-		done := s.recovered
-		s.mu.Unlock()
-		if done {
-			break
-		}
-	}
-	s.mu.Lock()
-	gotGen := s.nextGen["meta"]
-	gotShipped := s.shippedLSN["meta"]
-	checked := s.pendingBaseChecked["meta"]
-	s.mu.Unlock()
-	if gotGen != 4 {
-		t.Fatalf("nextGen[meta] = %d, want 4", gotGen)
-	}
-	if gotShipped != 2 {
-		t.Fatalf("shippedLSN[meta] = %d, want 2 (stop at gap before 4..5)", gotShipped)
-	}
-	if checked {
-		t.Fatalf("pendingBaseChecked[meta] = true immediately after recovery, want false")
-	}
-	incomp, err := mem.ListIncomplete(t.Context(), "")
-	if err != nil || len(incomp) != 0 {
-		t.Fatalf("incomplete uploads after recovery = %v, %v, want empty", incomp, err)
-	}
-
-	// Trigger GC before base runs: shard "meta" objects must NOT be swept yet.
-	s.mu.Lock()
-	s.gcDue = true
-	s.mu.Unlock()
-	driveUntilIdle(t, s, 64)
-	if _, err := mem.Get(t.Context(), pendingObjKey); err != nil {
-		t.Fatalf("pre-uploaded object was swept before pending base ran: %v", err)
-	}
-	// The pending base must have reused pendingObjKey without re-uploading it.
-	rec.mu.Lock()
-	for _, k := range rec.putKeys {
-		if k == pendingObjKey.String() {
-			rec.mu.Unlock()
-			t.Fatalf("pending base re-uploaded already-existing object %s", k)
-		}
-	}
-	rec.mu.Unlock()
-}
-
-func TestWALPassBatchingWatermarkOrderLagAndErrRangeReclaimed(t *testing.T) {
-	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	clk := newFakeClock(t0)
-	dbID := mustDBID(t)
-	mem := objstore.NewMem()
 	host := newFakeHost(dbID, clk, "meta")
-	big := bytes.Repeat([]byte("a"), 5<<20)
-	host.appendEntry("meta", t0, big)
-	host.appendEntry("meta", t0.Add(time.Second), big)
-	host.heldFiles["meta"] = map[string][]byte{"kv/m": []byte("m")}
-
-	firstLagCount := 0
-	s, err := New(Config{
-		Store:     mem,
-		Retention: time.Hour,
-		Host:      host,
-		Clock:     clk,
-		OnFirstLag: func() {
-			firstLagCount++
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	// Before first completed send, lag is None.
-	if _, lag := s.Stats(); lag.IsSome() {
-		t.Fatalf("lag before first send = %v, want None", lag)
-	}
-	// Seed an initial base at LSN 0 so the WAL pass ships both 5 MiB entries as
-	// separate <= 8 MiB batches.
-	writeTestManifest(t, mem, dbID, "meta", 0, 0, t0, map[string][]byte{"kv/m": []byte("m")})
-	driveUntilIdle(t, s, 32)
-
-	wals, err := mem.List(t.Context(), "shards/meta/wal/")
-	if err != nil || len(wals) != 2 {
-		t.Fatalf("WAL segments = %v, err = %v, want 2 separate batches", wals, err)
-	}
-	// Decode frames and verify CRC mismatch detection.
-	raw, err := mem.Get(t.Context(), wals[0].Key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, payload, err := backupfmt.DecodeEnvelope(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	frames, err := DecodeWALFrames(payload)
-	if err != nil || len(frames) != 1 || frames[0].Meta.LSN != 1 {
-		t.Fatalf("DecodeWALFrames = %v, err = %v, want 1 frame at LSN 1", frames, err)
-	}
-	corrupt := bytes.Clone(payload)
-	corrupt[len(corrupt)-1] ^= 0xff
-	if _, err := DecodeWALFrames(corrupt); err == nil {
-		t.Fatalf("DecodeWALFrames accepted corrupted frame CRC")
-	}
-
-	host.mu.Lock()
-	order := slices.Clone(host.callLog)
-	host.mu.Unlock()
-	if len(order) < 2 || order[0] != "advance_watermark_floor" || order[1] != "mark_shipped:meta" {
-		t.Fatalf("host call order = %v, want advance_watermark_floor before mark_shipped:meta", order)
-	}
-	if firstLagCount != 1 {
-		t.Fatalf("OnFirstLag count = %d, want 1", firstLagCount)
-	}
-	clk.Advance(5 * time.Second)
-	if _, lag := s.Stats(); !lag.IsSome() {
-		t.Fatalf("lag after send = None, want Some")
-	} else if got, _ := lag.Get(); got != 5*time.Second {
-		t.Fatalf("lag = %s, want 5s", got)
-	}
-
-	// Simulate ErrRangeReclaimed for LSN 3: shipper queues a base checkpoint and
-	// advances shippedLSN past the reclaimed range once the base completes.
-	host.appendEntry("meta", t0.Add(6*time.Second), []byte("reclaimed"))
-	host.mu.Lock()
-	host.reclaimedBelow["meta"] = 4
-	host.mu.Unlock()
-	clk.Advance(time.Second)
-	s.mu.Lock()
-	s.nextWALMono = time.Time{}
-	s.mu.Unlock()
-	driveUntilIdle(t, s, 32)
-	s.mu.Lock()
-	shippedAfter := s.shippedLSN["meta"]
-	s.mu.Unlock()
-	if shippedAfter < 3 {
-		t.Fatalf("shippedLSN after ErrRangeReclaimed recovery = %d, want >= 3", shippedAfter)
-	}
-}
-
-func TestBaseMultipartUploadDiskFullAndWatchdogAbort(t *testing.T) {
-	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	clk := newFakeClock(t0)
-	dbID := mustDBID(t)
-	mem := objstore.NewMem()
-	bigFile := bytes.Repeat([]byte("z"), (9<<20)+17)
-	sum := sha256.Sum256(bigFile)
-	objKey, err := backupfmt.ObjectBlobKey("meta", sum)
-	if err != nil {
-		t.Fatal(err)
-	}
-	host := newFakeHost(dbID, clk, "meta")
-	host.heldFiles["meta"] = map[string][]byte{"kv/big.sst": bigFile}
+	host.heldFiles["meta"] = map[string][]byte{"kv/a.sst": []byte("a")}
 	host.heldLSN["meta"] = 1
 	host.heldTime["meta"] = t0
-	s, err := New(Config{
-		Store:           mem,
-		Retention:       time.Hour,
-		Host:            host,
-		Clock:           clk,
-		WatchdogTimeout: 2 * time.Minute,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	driveUntilIdle(t, s, 64)
-	gotEnv, err := mem.Get(t.Context(), objKey)
-	if err != nil {
-		t.Fatalf("multipart object missing: %v", err)
-	}
-	_, gotPayload, err := backupfmt.DecodeEnvelope(gotEnv)
-	if err != nil {
-		t.Fatalf("DecodeEnvelope multipart object: %v", err)
-	}
-	if !bytes.Equal(gotPayload, bigFile) {
-		t.Fatalf("multipart object payload mismatch: got %d bytes, want %d", len(gotPayload), len(bigFile))
-	}
-
-	// DISK_FULL aborts an active base and releases its held snapshot and hashes.
-	host.mu.Lock()
-	host.heldFiles["meta"] = map[string][]byte{"kv/next.sst": []byte("next")}
-	host.heldLSN["meta"] = 2
-	host.mu.Unlock()
-	s.mu.Lock()
-	s.enqueueBaseLocked("meta")
-	s.mu.Unlock()
-	if _, err := s.stepBase(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	held := host.lastHeld["meta"]
-	host.mu.Lock()
 	host.diskFull = true
-	host.mu.Unlock()
-	if _, err := s.stepBase(t.Context()); err == nil {
-		t.Fatalf("expected DISK_FULL abort error")
-	}
-	if !held.isClosed() {
-		t.Fatalf("held snapshot was not closed on DISK_FULL abort")
-	}
-	s.mu.Lock()
-	inFlightLen := len(s.inFlightHashes)
-	s.mu.Unlock()
-	if inFlightLen != 0 {
-		t.Fatalf("inFlightHashes not cleared on DISK_FULL abort: %d", inFlightLen)
-	}
-}
 
-func TestBaseWatchdogAbortsStalledUpload(t *testing.T) {
-	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	clk := newFakeClock(t0)
-	dbID := mustDBID(t)
-	mem := objstore.NewMem()
-	rec := newRecordingStore(mem)
-	host := newFakeHost(dbID, clk, "meta")
-	host.heldFiles["meta"] = map[string][]byte{"kv/stall.sst": []byte("payload")}
-	host.heldLSN["meta"] = 1
-	host.heldTime["meta"] = t0
-	s, err := New(Config{
-		Store:           rec,
-		Retention:       time.Hour,
-		Host:            host,
-		Clock:           clk,
-		WatchdogTimeout: 2 * time.Minute,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	s.mu.Lock()
-	s.enqueueBaseLocked("meta")
-	s.mu.Unlock()
-	if _, err := s.stepBase(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	held := host.lastHeld["meta"]
-	// Backdate lastProgressMono past the 2m watchdog without advancing byte progress.
-	s.mu.Lock()
-	s.activeBase.lastProgressMono = s.activeBase.lastProgressMono.Add(-3 * time.Minute)
-	s.mu.Unlock()
-	if _, err := s.stepBase(t.Context()); err == nil {
-		t.Fatalf("expected watchdog abort error")
-	}
-	if !held.isClosed() {
-		t.Fatalf("held checkpoint not closed on watchdog abort")
-	}
-	s.mu.Lock()
-	active := s.activeBase
-	inFlight := len(s.inFlightHashes)
-	s.mu.Unlock()
-	if active != nil || inFlight != 0 {
-		t.Fatalf("after watchdog abort active=%v inFlight=%d, want nil and 0", active, inFlight)
-	}
-}
-
-func TestGCKeepsForeignAndTruncatedAndSweepsSupersededAndExpired(t *testing.T) {
-	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	clk := newFakeClock(t0.Add(48 * time.Hour))
-	myID := mustDBID(t)
-	otherID := mustDBID(t)
-	mem := objstore.NewMem()
-
-	oldBytes := []byte("old-canary-bytes")
-	newBytes := []byte("live-bytes")
-	foreignBytes := []byte("foreign-db-bytes")
-
-	oldManifest := writeTestManifest(t, mem, myID, "meta", 1, 0, t0, map[string][]byte{"kv/old.sst": oldBytes})
-	supersededManifest := writeTestManifest(t, mem, myID, "meta", 5, 0, t0.Add(24*time.Hour), map[string][]byte{"kv/new.sst": newBytes})
-	anchorManifest := writeTestManifest(t, mem, myID, "meta", 5, 1, t0.Add(24*time.Hour), map[string][]byte{"kv/new.sst": newBytes})
-	foreignSum := sha256.Sum256(foreignBytes)
-	foreignKey, err := backupfmt.ObjectBlobKey("meta", foreignSum)
-	if err != nil {
-		t.Fatal(err)
-	}
-	foreignEnv, err := backupfmt.EncodeEnvelope(otherID, foreignBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := mem.Put(t.Context(), foreignKey, foreignEnv); err != nil {
-		t.Fatal(err)
-	}
-	oldWAL, err := backupfmt.WalSegmentKey("meta", 1, 5)
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldWALEnv, err := backupfmt.EncodeEnvelope(myID, []byte("covered-wal"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := mem.Put(t.Context(), oldWAL, oldWALEnv); err != nil {
-		t.Fatal(err)
-	}
-	spanWAL, err := backupfmt.WalSegmentKey("meta", 4, 6)
-	if err != nil {
-		t.Fatal(err)
-	}
-	spanWALEnv, err := backupfmt.EncodeEnvelope(myID, []byte("spanning-wal"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := mem.Put(t.Context(), spanWAL, spanWALEnv); err != nil {
-		t.Fatal(err)
-	}
-
-	host := newFakeHost(myID, clk, "meta")
-	rec := newRecordingStore(mem)
+	var logBuf bytes.Buffer
 	s, err := New(Config{
 		Store:     rec,
 		Retention: time.Hour,
 		Host:      host,
 		Clock:     clk,
+		Logger:    logging.New(&logBuf, slog.LevelInfo),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1128,40 +720,73 @@ func TestGCKeepsForeignAndTruncatedAndSweepsSupersededAndExpired(t *testing.T) {
 	if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	// Seed an expired manifest so GC has visible work to finish during DISK_FULL.
+	expiredManifest := writeTestManifest(t, mem, dbID, "meta", 1, 0, t0.Add(-48*time.Hour), map[string][]byte{"kv/old.sst": []byte("old")})
+	supersededManifest := writeTestManifest(t, mem, dbID, "meta", 1, 1, t0.Add(-48*time.Hour), map[string][]byte{"kv/old.sst": []byte("old")})
 	s.mu.Lock()
 	s.recovered = true
-	s.pendingBaseChecked["meta"] = true
+	s.enqueueBaseLocked("meta")
 	s.gcDue = true
 	s.nextWALMono = clock.Monotonic().Add(time.Hour)
 	s.mu.Unlock()
 	driveUntilIdle(t, s, 64)
 
-	for _, deleted := range []backupfmt.ObjectKey{oldManifest, supersededManifest, oldWAL} {
-		if _, err := mem.Get(t.Context(), deleted); !errors.Is(err, objstore.ErrNotFound) {
-			t.Fatalf("expected %s deleted, got err=%v", deleted, err)
-		}
+	if got := countEvent(logBuf.String(), "backup_failing"); got != 0 {
+		t.Fatalf("backup_failing emitted %d times during DISK_FULL defer; log=%s", got, logBuf.String())
 	}
-	oldObjSum := sha256.Sum256(oldBytes)
-	oldObjKey, _ := backupfmt.ObjectBlobKey("meta", oldObjSum)
-	if _, err := mem.Get(t.Context(), oldObjKey); !errors.Is(err, objstore.ErrNotFound) {
-		t.Fatalf("expected old canary object deleted, got err=%v", err)
+	if got := countEvent(logBuf.String(), "backup_recovered"); got != 0 {
+		t.Fatalf("backup_recovered emitted %d times during DISK_FULL defer; log=%s", got, logBuf.String())
 	}
-	newObjSum := sha256.Sum256(newBytes)
-	newObjKey, _ := backupfmt.ObjectBlobKey("meta", newObjSum)
-	for _, kept := range []backupfmt.ObjectKey{anchorManifest, newObjKey, foreignKey, spanWAL} {
-		if _, err := mem.Get(t.Context(), kept); err != nil {
-			t.Fatalf("expected %s kept, got err=%v", kept, err)
-		}
+	if _, err := mem.Get(t.Context(), expiredManifest); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("GC was starved during DISK_FULL: superseded manifest still present (err=%v)", err)
 	}
-	// Verify every Delete was preceded by a GetRange(0, 32) check.
-	rec.mu.Lock()
-	ops := slices.Clone(rec.ops)
-	rec.mu.Unlock()
-	for i, op := range ops {
-		if k, ok := strings.CutPrefix(op, "delete:"); ok {
-			if i == 0 || ops[i-1] != "get_range:"+k {
-				t.Fatalf("delete of %s was not immediately preceded by get_range (prev=%v)", k, ops[:i])
+	if _, err := mem.Get(t.Context(), supersededManifest); err != nil {
+		t.Fatalf("latest manifest missing: %v", err)
+	}
+
+	// Persistent base destination failure with succeeding WAL must emit
+	// backup_failing once and backup_recovered 0 times until base succeeds.
+	host.mu.Lock()
+	host.diskFull = false
+	host.mu.Unlock()
+	baseFail := true
+	rec.onAction = func(op objstore.Op, key opt.Val[backupfmt.ObjectKey]) error {
+		if baseFail && op == objstore.OpGetRange {
+			if k, ok := key.Get(); ok && strings.Contains(k.String(), "/objects/") {
+				return objstore.ErrUnreachable
 			}
 		}
+		return nil
+	}
+	for range 3 {
+		s.mu.Lock()
+		s.nextWALMono = time.Time{}
+		s.enqueueBaseLocked("meta")
+		s.mu.Unlock()
+		for range 8 {
+			next, err := s.Step(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !next.More {
+				break
+			}
+		}
+	}
+	if got := countEvent(logBuf.String(), "backup_failing"); got != 1 {
+		t.Fatalf("backup_failing count = %d, want 1; log=%s", got, logBuf.String())
+	}
+	if got := countEvent(logBuf.String(), "backup_recovered"); got != 0 {
+		t.Fatalf("backup_recovered emitted %d times while base still failing; log=%s", got, logBuf.String())
+	}
+
+	// Once base succeeds, backup_recovered emits exactly once.
+	baseFail = false
+	s.mu.Lock()
+	s.nextWALMono = time.Time{}
+	s.mu.Unlock()
+	driveUntilIdle(t, s, 64)
+	if got := countEvent(logBuf.String(), "backup_recovered"); got != 1 {
+		t.Fatalf("backup_recovered count after base recovery = %d, want 1; log=%s", got, logBuf.String())
 	}
 }

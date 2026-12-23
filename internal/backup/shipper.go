@@ -125,6 +125,23 @@ func (markerUnverified) isMarkerState()    {}
 func (markerVerified) isMarkerState()      {}
 func (markerForeignHalted) isMarkerState() {}
 
+type failureSubsystem uint8
+
+const (
+	subsysMarker failureSubsystem = iota
+	subsysRecovery
+	subsysWAL
+	subsysBase
+	subsysGC
+	subsysCount
+)
+
+type baseRecord struct {
+	cutWall   time.Time
+	cutMono   time.Time
+	liveBytes int64
+}
+
 type hookStage uint8
 
 const (
@@ -153,6 +170,7 @@ type Shipper struct {
 	baseCooldown    time.Duration
 	basePeriodic    time.Duration
 	watchdogTimeout time.Duration
+	listPageSize    int
 
 	mu                       sync.Mutex
 	task                     *background.Task
@@ -160,18 +178,15 @@ type Shipper struct {
 	dbID                     opt.Val[ids.DatabaseID]
 	marker                   markerState
 	recovered                bool
-	failingLogged            bool
+	failingSubsys            [subsysCount]bool
 	lagReported              bool
 	lastCompletedSendAt      opt.Val[time.Time]
 	lastShardSendAt          map[ids.ShardID]time.Time
 	shippedLSN               map[ids.ShardID]logentry.LSN
-	highTime                 map[ids.ShardID]time.Time
+	baseLSNs                 map[ids.ShardID][]logentry.LSN
+	highTime                 map[ids.ShardID]opt.Val[time.Time]
 	nextGen                  map[ids.ShardID]backupfmt.BaseGen
-	hasAnyBase               map[ids.ShardID]bool
-	lastBaseLSN              map[ids.ShardID]logentry.LSN
-	lastBaseCutWall          map[ids.ShardID]time.Time
-	lastBaseCutMono          map[ids.ShardID]time.Time
-	lastLiveBaseBytes        map[ids.ShardID]int64
+	lastBase                 map[ids.ShardID]baseRecord
 	shippedWALBytesSinceBase map[ids.ShardID]int64
 	pendingBaseChecked       map[ids.ShardID]bool
 	forceBaseAdvance         map[ids.ShardID]bool
@@ -248,16 +263,14 @@ func New(cfg Config) (*Shipper, error) {
 		baseCooldown:             baseCooldown,
 		basePeriodic:             basePeriodic,
 		watchdogTimeout:          watchdog,
+		listPageSize:             objstore.MaxListPageSize,
 		marker:                   markerUnverified{},
 		lastShardSendAt:          map[ids.ShardID]time.Time{},
 		shippedLSN:               map[ids.ShardID]logentry.LSN{},
-		highTime:                 map[ids.ShardID]time.Time{},
+		baseLSNs:                 map[ids.ShardID][]logentry.LSN{},
+		highTime:                 map[ids.ShardID]opt.Val[time.Time]{},
 		nextGen:                  map[ids.ShardID]backupfmt.BaseGen{},
-		hasAnyBase:               map[ids.ShardID]bool{},
-		lastBaseLSN:              map[ids.ShardID]logentry.LSN{},
-		lastBaseCutWall:          map[ids.ShardID]time.Time{},
-		lastBaseCutMono:          map[ids.ShardID]time.Time{},
-		lastLiveBaseBytes:        map[ids.ShardID]int64{},
+		lastBase:                 map[ids.ShardID]baseRecord{},
 		shippedWALBytesSinceBase: map[ids.ShardID]int64{},
 		pendingBaseChecked:       map[ids.ShardID]bool{},
 		forceBaseAdvance:         map[ids.ShardID]bool{},
@@ -349,22 +362,33 @@ func (s *Shipper) fireHook(stage hookStage, shard ids.ShardID, key backupfmt.Obj
 	}
 }
 
-func (s *Shipper) noteFailure(ctx context.Context) {
+func (s *Shipper) anyFailingLocked() bool {
+	for _, f := range s.failingSubsys {
+		if f {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Shipper) noteFailure(ctx context.Context, subsys failureSubsystem) {
 	pending := uint64(max(0, s.host.UnshippedBytes()))
 	s.mu.Lock()
-	emit := !s.failingLogged
-	s.failingLogged = true
+	wasFailing := s.anyFailingLocked()
+	s.failingSubsys[subsys] = true
+	emit := !wasFailing
 	s.mu.Unlock()
 	if emit && s.logger != nil {
 		s.logger.Log(ctx, events.BackupFailing(pending))
 	}
 }
 
-func (s *Shipper) noteSuccess(ctx context.Context) {
+func (s *Shipper) noteSuccess(ctx context.Context, subsys failureSubsystem) {
 	pending := uint64(max(0, s.host.UnshippedBytes()))
 	s.mu.Lock()
-	emit := s.failingLogged
-	s.failingLogged = false
+	wasFailing := s.anyFailingLocked()
+	s.failingSubsys[subsys] = false
+	emit := wasFailing && !s.anyFailingLocked()
 	s.mu.Unlock()
 	if emit && s.logger != nil {
 		s.logger.Log(ctx, events.BackupRecovered(pending))
@@ -416,6 +440,21 @@ func (s *Shipper) releaseInFlightLocked(hashes map[[32]byte]struct{}) {
 	}
 }
 
+func (s *Shipper) pruneBaseLSNsLocked(shard ids.ShardID, upTo logentry.LSN) {
+	list := s.baseLSNs[shard]
+	i := 0
+	for i < len(list) && list[i] <= upTo {
+		i++
+	}
+	if i == len(list) {
+		delete(s.baseLSNs, shard)
+		return
+	}
+	if i > 0 {
+		s.baseLSNs[shard] = slices.Clone(list[i:])
+	}
+}
+
 func (s *Shipper) enqueueBaseLocked(shard ids.ShardID) {
 	if s.activeBase != nil && s.activeBase.shard == shard {
 		return
@@ -427,23 +466,19 @@ func (s *Shipper) enqueueBaseLocked(shard ids.ShardID) {
 }
 
 func (s *Shipper) baseDueLocked(shard ids.ShardID, now, mono time.Time) (due, advanceOnDone bool) {
-	if !s.hasAnyBase[shard] {
+	last, hasBase := s.lastBase[shard]
+	if !hasBase {
 		return true, s.shippedLSN[shard] == 0
 	}
 	if s.forceBaseAdvance[shard] {
 		return true, true
 	}
-	cutWall := s.lastBaseCutWall[shard]
-	cutMono := s.lastBaseCutMono[shard]
-	wallElapsed := now.Sub(cutWall)
-	monoElapsed := time.Duration(0)
-	if !cutMono.IsZero() {
-		monoElapsed = mono.Sub(cutMono)
-	}
+	wallElapsed := now.Sub(last.cutWall)
+	monoElapsed := mono.Sub(last.cutMono)
 	if wallElapsed >= s.basePeriodic || monoElapsed >= s.basePeriodic {
 		return true, false
 	}
-	threshold := max(s.lastLiveBaseBytes[shard], s.baseMinBytes)
+	threshold := max(last.liveBytes, s.baseMinBytes)
 	if s.shippedWALBytesSinceBase[shard] > threshold && (wallElapsed >= s.baseCooldown || monoElapsed >= s.baseCooldown) {
 		return true, false
 	}
@@ -481,7 +516,7 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 			if ctx.Err() != nil {
 				return background.Next{}, ctx.Err()
 			}
-			s.noteFailure(ctx)
+			s.noteFailure(ctx, subsysMarker)
 		}
 		s.mu.Lock()
 		_, halted := s.marker.(markerForeignHalted)
@@ -504,7 +539,7 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 			if ctx.Err() != nil {
 				return background.Next{}, ctx.Err()
 			}
-			s.noteFailure(ctx)
+			s.noteFailure(ctx, subsysRecovery)
 			return background.Next{After: s.walInterval}, nil
 		}
 		return background.Next{More: true}, nil
@@ -525,7 +560,7 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 			if ctx.Err() != nil {
 				return background.Next{}, ctx.Err()
 			}
-			s.noteFailure(ctx)
+			s.noteFailure(ctx, subsysWAL)
 			s.mu.Lock()
 			s.activeWAL = nil
 			s.nextWALMono = clock.Monotonic().Add(s.walInterval)
@@ -535,9 +570,10 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 		if more {
 			return background.Next{More: true}, nil
 		}
+		diskFull := s.host.IsDiskFull()
 		s.mu.Lock()
 		s.nextWALMono = clock.Monotonic().Add(s.walInterval)
-		hasWork := s.activeBase != nil || len(s.baseQueue) > 0 || s.activeGC != nil || s.gcDue
+		hasWork := s.activeBase != nil || (len(s.baseQueue) > 0 && !diskFull) || s.activeGC != nil || s.gcDue
 		s.mu.Unlock()
 		if hasWork {
 			return background.Next{More: true}, nil
@@ -545,19 +581,24 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 		return background.Next{After: s.walInterval}, nil
 	}
 
-	if baseActive || hasQueuedBase {
+	diskFull := s.host.IsDiskFull()
+	if baseActive || (hasQueuedBase && !diskFull) {
 		more, err := s.stepBase(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return background.Next{}, ctx.Err()
 			}
-			s.noteFailure(ctx)
-			return background.Next{After: s.walInterval}, nil
+			if !errors.Is(err, errBaseDeferredDiskFull) {
+				s.noteFailure(ctx, subsysBase)
+				return background.Next{After: s.walInterval}, nil
+			}
+			// DISK_FULL deferral is not a destination failure; yield to GC.
+		} else {
+			if more {
+				return background.Next{More: true}, nil
+			}
+			return s.nextAfterWork(), nil
 		}
-		if more {
-			return background.Next{More: true}, nil
-		}
-		return s.nextAfterWork(), nil
 	}
 
 	if gcActive || gcDue || !now.Before(nextGCWall) || !mono.Before(nextGCMono) {
@@ -566,7 +607,7 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 			if ctx.Err() != nil {
 				return background.Next{}, ctx.Err()
 			}
-			s.noteFailure(ctx)
+			s.noteFailure(ctx, subsysGC)
 			s.mu.Lock()
 			s.activeGC = nil
 			clear(s.gcActiveRefs)
@@ -583,6 +624,7 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 		s.nextGCWall = s.clk.Now().Add(s.gcInterval)
 		s.nextGCMono = clock.Monotonic().Add(s.gcInterval)
 		s.mu.Unlock()
+		s.noteSuccess(ctx, subsysGC)
 		return s.nextAfterWork(), nil
 	}
 
@@ -590,9 +632,10 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 }
 
 func (s *Shipper) nextAfterWork() background.Next {
+	diskFull := s.host.IsDiskFull()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.activeBase != nil || len(s.baseQueue) > 0 || s.activeGC != nil || s.gcDue || s.activeWAL != nil {
+	if s.activeBase != nil || (len(s.baseQueue) > 0 && !diskFull) || s.activeGC != nil || s.gcDue || s.activeWAL != nil {
 		return background.Next{More: true}
 	}
 	rem := s.nextWALMono.Sub(clock.Monotonic())

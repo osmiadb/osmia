@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 type gcPhase uint8
@@ -22,6 +23,8 @@ const (
 	gcDeleteWAL
 	gcListObjects
 	gcDeleteObject
+	gcListIncomplete
+	gcAbortIncomplete
 )
 
 type gcManifestInfo struct {
@@ -33,22 +36,27 @@ type gcManifestInfo struct {
 }
 
 type gcPassState struct {
-	phase        gcPhase
-	shards       []ids.ShardID
-	shardIdx     int
-	floor        time.Time
-	manifestKeys []backupfmt.ObjectKey
-	manifestIdx  int
-	manifests    []gcManifestInfo
-	deleteKeys   []backupfmt.ObjectKey
-	deleteIdx    int
-	anchorLSN    logentry.LSN
-	hasAnchor    bool
-	walKeys      []backupfmt.ObjectKey
-	walIdx       int
-	objectKeys   []backupfmt.ObjectKey
-	objectIdx    int
-	retainedRefs map[[32]byte]struct{}
+	phase            gcPhase
+	shards           []ids.ShardID
+	shardIdx         int
+	floor            time.Time
+	baseCursor       string
+	manifestKeys     []backupfmt.ObjectKey
+	manifestIdx      int
+	manifests        []gcManifestInfo
+	deleteKeys       []backupfmt.ObjectKey
+	deleteIdx        int
+	anchorLSN        opt.Val[logentry.LSN]
+	walCursor        string
+	walKeys          []backupfmt.ObjectKey
+	walIdx           int
+	objectCursor     string
+	objectKeys       []backupfmt.ObjectKey
+	objectIdx        int
+	incompleteCursor string
+	incompleteQueue  []objstore.IncompleteUpload
+	incompleteIdx    int
+	retainedRefs     map[[32]byte]struct{}
 }
 
 func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
@@ -69,41 +77,46 @@ func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
 	}
 	s.mu.Unlock()
 
-	if g.shardIdx >= len(g.shards) {
-		s.mu.Lock()
-		s.activeGC = nil
-		clear(s.gcActiveRefs)
-		s.mu.Unlock()
-		return false, nil
-	}
-	shard := g.shards[g.shardIdx]
-
 	switch g.phase {
 	case gcListBases:
-		objs, err := s.store.List(ctx, fmt.Sprintf("shards/%s/bases/", shard))
+		if g.shardIdx >= len(g.shards) {
+			g.incompleteCursor = ""
+			g.incompleteQueue = g.incompleteQueue[:0]
+			g.incompleteIdx = 0
+			g.phase = gcListIncomplete
+			return true, nil
+		}
+		shard := g.shards[g.shardIdx]
+		if g.baseCursor == "" {
+			g.manifestKeys = g.manifestKeys[:0]
+			g.manifests = g.manifests[:0]
+			g.deleteKeys = g.deleteKeys[:0]
+			g.walCursor = ""
+			g.walKeys = g.walKeys[:0]
+			g.objectCursor = ""
+			g.objectKeys = g.objectKeys[:0]
+			g.anchorLSN = opt.None[logentry.LSN]()
+			clear(g.retainedRefs)
+			s.mu.Lock()
+			if s.gcActiveRefs[shard] == nil {
+				s.gcActiveRefs[shard] = map[[32]byte]struct{}{}
+			}
+			s.mu.Unlock()
+		}
+		page, err := s.store.ListPage(ctx, fmt.Sprintf("shards/%s/bases/", shard), g.baseCursor, s.listPageSize)
 		if err != nil {
 			return false, err
 		}
-		g.manifestKeys = g.manifestKeys[:0]
-		g.manifests = g.manifests[:0]
-		g.deleteKeys = g.deleteKeys[:0]
-		g.walKeys = g.walKeys[:0]
-		g.objectKeys = g.objectKeys[:0]
-		g.hasAnchor = false
-		g.anchorLSN = 0
-		clear(g.retainedRefs)
-		s.mu.Lock()
-		if s.gcActiveRefs[shard] == nil {
-			s.gcActiveRefs[shard] = map[[32]byte]struct{}{}
-		}
-		s.mu.Unlock()
-		for _, obj := range objs {
+		for _, obj := range page.Objects {
 			if _, _, ok := parseBaseKey(obj.Key); ok {
 				g.manifestKeys = append(g.manifestKeys, obj.Key)
 			}
 		}
-		g.manifestIdx = 0
-		g.phase = gcReadManifest
+		g.baseCursor = page.NextCursor
+		if g.baseCursor == "" {
+			g.manifestIdx = 0
+			g.phase = gcReadManifest
+		}
 		return true, nil
 
 	case gcReadManifest:
@@ -123,11 +136,19 @@ func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
 			return false, err
 		}
 		hdr, payload, err := backupfmt.DecodeEnvelope(data)
-		if err != nil || hdr.DatabaseID != myID {
+		if err != nil {
+			// Never silently skip an unreadable manifest: stop GC for this
+			// shard so no referenced object can be swept.
+			return false, fmt.Errorf("backup GC decode manifest %s: %w", key, err)
+		}
+		if hdr.DatabaseID != myID {
 			return true, nil
 		}
 		m, err := backupfmt.DecodeBaseManifest(payload)
-		if err != nil || m.DatabaseID != myID {
+		if err != nil {
+			return false, fmt.Errorf("backup GC decode manifest %s payload: %w", key, err)
+		}
+		if m.DatabaseID != myID {
 			return true, nil
 		}
 		hashes := make([][32]byte, len(m.Files))
@@ -144,6 +165,7 @@ func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
 		return true, nil
 
 	case gcDeleteManifest:
+		shard := g.shards[g.shardIdx]
 		if g.deleteIdx >= len(g.deleteKeys) {
 			g.phase = gcListWAL
 			return true, nil
@@ -156,27 +178,35 @@ func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
 		return true, nil
 
 	case gcListWAL:
-		if !g.hasAnchor {
+		shard := g.shards[g.shardIdx]
+		anchor, hasAnchor := g.anchorLSN.Get()
+		if !hasAnchor {
 			g.phase = gcListObjects
 			return true, nil
 		}
-		objs, err := s.store.List(ctx, fmt.Sprintf("shards/%s/wal/", shard))
+		page, err := s.store.ListPage(ctx, fmt.Sprintf("shards/%s/wal/", shard), g.walCursor, s.listPageSize)
 		if err != nil {
 			return false, err
 		}
 		g.walKeys = g.walKeys[:0]
-		for _, obj := range objs {
-			if _, last, ok := parseWALKey(obj.Key); ok && last <= g.anchorLSN {
+		for _, obj := range page.Objects {
+			if _, last, ok := parseWALKey(obj.Key); ok && last <= anchor {
 				g.walKeys = append(g.walKeys, obj.Key)
 			}
 		}
+		g.walCursor = page.NextCursor
 		g.walIdx = 0
 		g.phase = gcDeleteWAL
 		return true, nil
 
 	case gcDeleteWAL:
+		shard := g.shards[g.shardIdx]
 		if g.walIdx >= len(g.walKeys) {
-			g.phase = gcListObjects
+			if g.walCursor != "" {
+				g.phase = gcListWAL
+			} else {
+				g.phase = gcListObjects
+			}
 			return true, nil
 		}
 		key := g.walKeys[g.walIdx]
@@ -187,30 +217,40 @@ func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
 		return true, nil
 
 	case gcListObjects:
-		s.mu.Lock()
-		baseChecked := s.pendingBaseChecked[shard]
-		s.mu.Unlock()
-		if !baseChecked {
-			// Skip sweeping objects of this shard until its first base check or
-			// pending base attempt completes, so uploaded objects are reused.
-			s.advanceGCShard(g, shard)
-			return true, nil
+		shard := g.shards[g.shardIdx]
+		if g.objectCursor == "" {
+			s.mu.Lock()
+			baseChecked := s.pendingBaseChecked[shard]
+			s.mu.Unlock()
+			if !baseChecked {
+				// Skip sweeping objects of this shard until its first base
+				// check or pending base attempt completes, so uploaded objects
+				// are reused.
+				s.advanceGCShard(g, shard)
+				return true, nil
+			}
 		}
-		objs, err := s.store.List(ctx, fmt.Sprintf("shards/%s/objects/", shard))
+		page, err := s.store.ListPage(ctx, fmt.Sprintf("shards/%s/objects/", shard), g.objectCursor, s.listPageSize)
 		if err != nil {
 			return false, err
 		}
 		g.objectKeys = g.objectKeys[:0]
-		for _, obj := range objs {
+		for _, obj := range page.Objects {
 			g.objectKeys = append(g.objectKeys, obj.Key)
 		}
+		g.objectCursor = page.NextCursor
 		g.objectIdx = 0
 		g.phase = gcDeleteObject
 		return true, nil
 
 	case gcDeleteObject:
+		shard := g.shards[g.shardIdx]
 		if g.objectIdx >= len(g.objectKeys) {
-			s.advanceGCShard(g, shard)
+			if g.objectCursor != "" {
+				g.phase = gcListObjects
+			} else {
+				s.advanceGCShard(g, shard)
+			}
 			return true, nil
 		}
 		key := g.objectKeys[g.objectIdx]
@@ -227,6 +267,48 @@ func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
 		}
 		return true, nil
 
+	case gcListIncomplete:
+		page, err := s.store.ListIncompletePage(ctx, "shards/", g.incompleteCursor, s.listPageSize)
+		if err != nil {
+			return false, err
+		}
+		g.incompleteQueue = g.incompleteQueue[:0]
+		for _, up := range page.Uploads {
+			if isShardBackupKey(g.shards, up.Key) {
+				g.incompleteQueue = append(g.incompleteQueue, up)
+			}
+		}
+		g.incompleteCursor = page.NextCursor
+		g.incompleteIdx = 0
+		g.phase = gcAbortIncomplete
+		return true, nil
+
+	case gcAbortIncomplete:
+		if g.incompleteIdx >= len(g.incompleteQueue) {
+			if g.incompleteCursor != "" {
+				g.phase = gcListIncomplete
+				return true, nil
+			}
+			s.mu.Lock()
+			s.activeGC = nil
+			clear(s.gcActiveRefs)
+			s.mu.Unlock()
+			return false, nil
+		}
+		up := g.incompleteQueue[g.incompleteIdx]
+		s.mu.Lock()
+		isActive := s.isActiveUploadLocked(up)
+		s.mu.Unlock()
+		if isActive {
+			g.incompleteIdx++
+			return true, nil
+		}
+		if err := s.store.AbortIncomplete(ctx, up); err != nil && !errors.Is(err, objstore.ErrNotFound) {
+			return false, err
+		}
+		g.incompleteIdx++
+		return true, nil
+
 	default:
 		return false, fmt.Errorf("unexpected backup GC phase %d", g.phase)
 	}
@@ -237,6 +319,7 @@ func (s *Shipper) advanceGCShard(g *gcPassState, shard ids.ShardID) {
 	delete(s.gcActiveRefs, shard)
 	s.mu.Unlock()
 	g.shardIdx++
+	g.baseCursor = ""
 	g.phase = gcListBases
 }
 
@@ -259,28 +342,29 @@ func (g *gcPassState) planBaseRetention() {
 	}
 
 	// Pick B_anchor: latest base with cut_time <= floor, else oldest base.
-	var anchor gcManifestInfo
-	hasEligible := false
+	var eligible opt.Val[gcManifestInfo]
 	for _, m := range bestByLSN {
-		if !m.cutTime.After(g.floor) {
-			if !hasEligible || m.cutTime.After(anchor.cutTime) ||
-				(m.cutTime.Equal(anchor.cutTime) && (m.lsn > anchor.lsn || (m.lsn == anchor.lsn && m.gen > anchor.gen))) {
-				anchor = m
-				hasEligible = true
-			}
+		if m.cutTime.After(g.floor) {
+			continue
+		}
+		cur, ok := eligible.Get()
+		if !ok || m.cutTime.After(cur.cutTime) ||
+			(m.cutTime.Equal(cur.cutTime) && (m.lsn > cur.lsn || (m.lsn == cur.lsn && m.gen > cur.gen))) {
+			eligible = opt.Some(m)
 		}
 	}
-	if !hasEligible {
-		first := true
+	anchor, ok := eligible.Get()
+	if !ok {
+		var oldest opt.Val[gcManifestInfo]
 		for _, m := range bestByLSN {
-			if first || m.lsn < anchor.lsn || (m.lsn == anchor.lsn && m.cutTime.Before(anchor.cutTime)) {
-				anchor = m
-				first = false
+			cur, has := oldest.Get()
+			if !has || m.lsn < cur.lsn || (m.lsn == cur.lsn && m.cutTime.Before(cur.cutTime)) {
+				oldest = opt.Some(m)
 			}
 		}
+		anchor, _ = oldest.Get()
 	}
-	g.anchorLSN = anchor.lsn
-	g.hasAnchor = true
+	g.anchorLSN = opt.Some(anchor.lsn)
 
 	for _, m := range bestByLSN {
 		// Retain B_anchor, every newer base by LSN, and every base whose

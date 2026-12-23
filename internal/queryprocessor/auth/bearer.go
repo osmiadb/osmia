@@ -165,9 +165,11 @@ func authenticateJWT(ctx context.Context, jwt jose.UnverifiedJWT, now time.Time,
 	if len(candidates) == 0 {
 		if kid, hasKID := header.KeyID.Get(); hasKID {
 			refreshed := keys.LookupKeys(ctx, issuer, opt.Some(kid))
-			if ks2, ok2 := lookupReadyKeySet(refreshed); ok2 {
-				candidates = ks2.Match(header.Alg, header.KeyID)
+			ks2, ok2 := lookupReadyKeySet(refreshed)
+			if !ok2 {
+				return authz.Principal{}, newIssuerKeysUnavailable()
 			}
+			candidates = ks2.Match(header.Alg, header.KeyID)
 		}
 	}
 	if len(candidates) == 0 {

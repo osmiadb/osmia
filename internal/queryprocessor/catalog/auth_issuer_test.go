@@ -199,7 +199,7 @@ func TestTokenIssuerRecordRoundTripAndValidation(t *testing.T) {
 	}
 }
 
-func TestLoadAuthSnapshotLoadsIssuersWithoutTenantGrantsAndGuardsStaticAdminOnly(t *testing.T) {
+func TestLoadAuthSnapshotLoadsIssuersWithoutTenantGrantsAndCountsUnscopedAdminIssuers(t *testing.T) {
 	kv := map[string][]byte{}
 	put := func(k, v []byte) { kv[string(k)] = v }
 	mustEnc := func(b []byte, err error) []byte {

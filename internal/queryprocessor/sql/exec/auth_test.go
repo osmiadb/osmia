@@ -103,7 +103,7 @@ func execReasonOf(err error) reasons.Error {
 	return reasons.Error{}
 }
 
-func TestExecAuthTokenIssuerParkingHandoffAndStaticAdminGuard(t *testing.T) {
+func TestExecAuthTokenIssuerParkingHandoffAndUnscopedAdminIssuerGuard(t *testing.T) {
 	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	tx := newAuthTestTxn()
 	tx.now = now

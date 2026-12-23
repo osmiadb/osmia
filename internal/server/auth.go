@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/authfailures"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -62,16 +63,28 @@ func parseBearerHeader(vals []string) (fencetoken.BearerSecret, authfailures.Ite
 	return fencetoken.NewBearerSecret(token), authfailures.Item{}, true
 }
 
-func authenticateAndVerify(ctx context.Context, secret fencetoken.BearerSecret, now time.Time, snap authz.Snapshot, keys auth.IssuerKeySource) (authz.Principal, auth.LivePrincipal, *auth.AuthFailureError) {
+// authenticateAndVerify runs AuthenticateBearer and then re-reads gate,
+// snapshot, and clock before VerifyLiveCredential because LookupKeys can wait
+// for an in-flight JWKS fetch during which credentials expire or change.
+func authenticateAndVerify(ctx context.Context, secret fencetoken.BearerSecret, clk clock.Clock, gate *lifecycle.PhaseGate, now time.Time, snap authz.Snapshot, keys auth.IssuerKeySource) (authz.Principal, auth.LivePrincipal, time.Time, lifecycle.AuthBackend, error) {
 	p, af := auth.AuthenticateBearer(ctx, secret, now, snap, keys)
 	if af != nil {
-		return authz.Principal{}, auth.LivePrincipal{}, af
+		return authz.Principal{}, auth.LivePrincipal{}, time.Time{}, nil, af
 	}
-	lp, af := auth.VerifyLiveCredential(p, now, snap)
+	ab, attached := gate.Auth()
+	if !attached {
+		return authz.Principal{}, auth.LivePrincipal{}, time.Time{}, nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
+	}
+	freshSnap, hasSnap := ab.AuthSnapshot()
+	if !hasSnap {
+		return authz.Principal{}, auth.LivePrincipal{}, time.Time{}, nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
+	}
+	freshNow := clk.Now()
+	lp, af := auth.VerifyLiveCredential(p, freshNow, freshSnap)
 	if af != nil {
-		return authz.Principal{}, auth.LivePrincipal{}, af
+		return authz.Principal{}, auth.LivePrincipal{}, time.Time{}, nil, af
 	}
-	return p, lp, nil
+	return p, lp, freshNow, ab, nil
 }
 
 // authInterceptor enforces bearer authentication and authorization when
@@ -111,13 +124,15 @@ func authInterceptor(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) c
 				return dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 			}
 			now := d.Clock.Now()
-			p, lp, af := authenticateAndVerify(ctx, secret, now, snap, ab.IssuerKeys())
-			if af != nil {
-				reg.AuthFailed(af.Cause)
-				return af
+			p, lp, usedAt, freshAB, err := authenticateAndVerify(ctx, secret, d.Clock, gate, now, snap, ab.IssuerKeys())
+			if err != nil {
+				if af, ok := errors.AsType[*auth.AuthFailureError](err); ok {
+					reg.AuthFailed(af.Cause)
+				}
+				return err
 			}
 			if tokID, hasID := p.TokenID().Get(); hasID {
-				ab.RecordTokenUse(tokID, now)
+				freshAB.RecordTokenUse(tokID, usedAt)
 			}
 			switch {
 			case strings.HasPrefix(spec.Procedure, "/osmia.v1.TestService/"):
@@ -328,14 +343,18 @@ func metricsHandler(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) ht
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		p, lp, af := authenticateAndVerify(r.Context(), secret, now, snap, keys)
-		if af != nil {
-			if af.Cause == authfailures.IssuerKeysUnavailable {
-				reg.AuthFailed(af.Cause)
-				w.WriteHeader(http.StatusServiceUnavailable)
+		p, lp, usedAt, freshAB, err := authenticateAndVerify(r.Context(), secret, d.Clock, gate, now, snap, keys)
+		if err != nil {
+			if af, ok := errors.AsType[*auth.AuthFailureError](err); ok {
+				if af.Cause == authfailures.IssuerKeysUnavailable {
+					reg.AuthFailed(af.Cause)
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				writeMetricsUnauthorized(w, reg, af.Cause)
 				return
 			}
-			writeMetricsUnauthorized(w, reg, af.Cause)
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		if _, err := auth.AuthorizeMetrics(lp); err != nil {
@@ -343,7 +362,7 @@ func metricsHandler(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) ht
 			return
 		}
 		if tokID, hasID := p.TokenID().Get(); hasID {
-			ab.RecordTokenUse(tokID, now)
+			freshAB.RecordTokenUse(tokID, usedAt)
 		}
 		inner.ServeHTTP(w, r)
 	})

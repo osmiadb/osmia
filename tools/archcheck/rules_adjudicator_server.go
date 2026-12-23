@@ -66,6 +66,9 @@ var adjudicatorServerComponents = map[string]Component{
 			"server/internal/session",
 			"server/internal/tlsreload",
 		},
+		MayTestUse: []string{
+			"queryprocessor/auth/jose",
+		},
 	},
 	"server/internal/conns":       {},
 	"server/internal/consumegate": {},

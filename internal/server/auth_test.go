@@ -36,6 +36,7 @@ import (
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/jose"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
@@ -1264,5 +1265,226 @@ func TestStage9IssuerKeysUnavailableGRPCAndMetrics(t *testing.T) {
 	}
 	if len(backend.uses) != 0 {
 		t.Fatalf("JWT /metrics called RecordTokenUse: %v", backend.uses)
+	}
+}
+
+type dynamicKeySource struct {
+	fn func(context.Context, authz.IssuerEntry, opt.Val[string]) auth.KeyLookupResult
+}
+
+func (s dynamicKeySource) LookupKeys(ctx context.Context, issuer authz.IssuerEntry, wantKid opt.Val[string]) auth.KeyLookupResult {
+	return s.fn(ctx, issuer, wantKid)
+}
+
+func TestPostLookupKeysStaleClockAndSnapshotRejected(t *testing.T) {
+	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	key := jwkstest.P256().WithKID("k1").WithAlg("ES256")
+	rawJWKS, err := jwkstest.EncodeJWKS(key.PublicJWK())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks, err := jose.DecodeJWKS(rawJWKS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issBase := testIssuerEntry(t, 77, "idp")
+
+	clk := clock.NewVirtual(clock.Real{})
+	if delta := now.Sub(clk.Now()); delta > 0 {
+		if _, err := clk.Advance(delta); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, _, _ := testHalter()
+	d := Deps{
+		Config: config.Config{Listen: "127.0.0.1:0", InMemory: true, Auth: true},
+		Logger: logging.New(io.Discard, slog.LevelInfo),
+		Clock:  clk,
+		Halt:   h,
+	}
+	reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(d, reg)
+	srv.Serving(t.Context(), "127.0.0.1:0")
+
+	var onLookup func()
+	backend := &stubAuthBackend{
+		snap: stubAuthSnap{enabled: true, issuers: []authz.IssuerEntry{issBase}},
+		keys: dynamicKeySource{fn: func(context.Context, authz.IssuerEntry, opt.Val[string]) auth.KeyLookupResult {
+			if onLookup != nil {
+				onLookup()
+			}
+			return auth.KeysReady(ks)
+		}},
+	}
+	srv.gate.Attach(nil, nil, nil, backend)
+
+	mintJWT := func() string {
+		t.Helper()
+		tok, merr := jwkstest.MintJWT(key, "ES256", opt.Some("k1"), map[string]any{
+			"iss": "https://idp.example",
+			"aud": "osmia",
+			"sub": "u-1",
+			"exp": clk.Now().Add(time.Hour).Unix(),
+		})
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		return tok
+	}
+	getMetrics := func(tok string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Control: live JWT succeeds when LookupKeys leaves clock and snapshot unchanged.
+	{
+		tok := mintJWT()
+		if rec := getMetrics(tok); rec.Code != http.StatusOK {
+			t.Fatalf("control /metrics = %d, want 200", rec.Code)
+		}
+		if cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+tok); cerr != nil {
+			t.Fatalf("control GetServerInfo = %v, want nil", cerr)
+		}
+	}
+
+	// Case (a): virtual clock advances past exp during LookupKeys -> rejected as jwt_expired.
+	for _, tc := range []struct {
+		name string
+		run  func(tok string)
+	}{
+		{"metrics", func(tok string) {
+			rec := getMetrics(tok)
+			if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "Bearer" {
+				t.Errorf("expired-during-wait /metrics = (%d, %q), want (401, Bearer)", rec.Code, rec.Header().Get("WWW-Authenticate"))
+			}
+		}},
+		{"get_server_info", func(tok string) {
+			cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+tok)
+			if cerr == nil || cerr.Code() != connect.CodeUnauthenticated {
+				t.Errorf("expired-during-wait GetServerInfo = %v, want Unauthenticated", cerr)
+			}
+		}},
+		{"test_service", func(tok string) {
+			cerr := callRPC(t, srv.Handler(), osmiav1connect.TestServiceGetClockProcedure, "Bearer "+tok)
+			if cerr == nil || cerr.Code() != connect.CodeUnauthenticated {
+				t.Errorf("expired-during-wait TestService = %v, want Unauthenticated", cerr)
+			}
+		}},
+	} {
+		t.Run("clock_expired/"+tc.name, func(t *testing.T) {
+			tok := mintJWT()
+			backend.snap = stubAuthSnap{enabled: true, issuers: []authz.IssuerEntry{issBase}}
+			before := scrapeAuthMetric(t, reg, authfailures.JwtExpired)
+			onLookup = func() {
+				if _, aerr := clk.Advance(time.Hour); aerr != nil {
+					t.Errorf("Advance: %v", aerr)
+				}
+			}
+			tc.run(tok)
+			onLookup = nil
+			after := scrapeAuthMetric(t, reg, authfailures.JwtExpired)
+			if after == before {
+				t.Errorf("jwt_expired counter did not increment (before=%s after=%s)", before, after)
+			}
+		})
+	}
+
+	// Case (b): issuer generation bumped (ALTER with same jwks_url) during LookupKeys -> rejected as issuer_unknown.
+	bumped := issBase
+	bumped.Generation = 2
+	for _, tc := range []struct {
+		name string
+		run  func(tok string)
+	}{
+		{"metrics", func(tok string) {
+			rec := getMetrics(tok)
+			if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "Bearer" {
+				t.Errorf("bumped-gen-during-wait /metrics = (%d, %q), want (401, Bearer)", rec.Code, rec.Header().Get("WWW-Authenticate"))
+			}
+		}},
+		{"get_server_info", func(tok string) {
+			cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+tok)
+			if cerr == nil || cerr.Code() != connect.CodeUnauthenticated {
+				t.Errorf("bumped-gen-during-wait GetServerInfo = %v, want Unauthenticated", cerr)
+			}
+		}},
+		{"test_service", func(tok string) {
+			cerr := callRPC(t, srv.Handler(), osmiav1connect.TestServiceGetClockProcedure, "Bearer "+tok)
+			if cerr == nil || cerr.Code() != connect.CodeUnauthenticated {
+				t.Errorf("bumped-gen-during-wait TestService = %v, want Unauthenticated", cerr)
+			}
+		}},
+	} {
+		t.Run("generation_bumped/"+tc.name, func(t *testing.T) {
+			tok := mintJWT()
+			backend.snap = stubAuthSnap{enabled: true, issuers: []authz.IssuerEntry{issBase}}
+			before := scrapeAuthMetric(t, reg, authfailures.IssuerUnknown)
+			onLookup = func() {
+				backend.snap = stubAuthSnap{enabled: true, issuers: []authz.IssuerEntry{bumped}}
+			}
+			tc.run(tok)
+			onLookup = nil
+			after := scrapeAuthMetric(t, reg, authfailures.IssuerUnknown)
+			if after == before {
+				t.Errorf("issuer_unknown counter did not increment (before=%s after=%s)", before, after)
+			}
+		})
+	}
+
+	// Case (c): snapshot becomes unavailable during LookupKeys -> 503 / UNAVAILABLE with no failure count.
+	for _, tc := range []struct {
+		name string
+		run  func(tok string)
+	}{
+		{"metrics", func(tok string) {
+			rec := getMetrics(tok)
+			if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("WWW-Authenticate") != "" {
+				t.Errorf("unavailable-snap-during-wait /metrics = (%d, %q), want (503, \"\")", rec.Code, rec.Header().Get("WWW-Authenticate"))
+			}
+		}},
+		{"get_server_info", func(tok string) {
+			cerr := callRPC(t, srv.Handler(), osmiav1connect.DatabaseServiceGetServerInfoProcedure, "Bearer "+tok)
+			if cerr == nil || cerr.Code() != connect.CodeUnavailable {
+				t.Errorf("unavailable-snap-during-wait GetServerInfo = %v, want Unavailable", cerr)
+			}
+		}},
+		{"test_service", func(tok string) {
+			cerr := callRPC(t, srv.Handler(), osmiav1connect.TestServiceGetClockProcedure, "Bearer "+tok)
+			if cerr == nil || cerr.Code() != connect.CodeUnavailable {
+				t.Errorf("unavailable-snap-during-wait TestService = %v, want Unavailable", cerr)
+			}
+		}},
+	} {
+		t.Run("snapshot_unavailable/"+tc.name, func(t *testing.T) {
+			tok := mintJWT()
+			backend.snap = stubAuthSnap{enabled: true, issuers: []authz.IssuerEntry{issBase}}
+			beforeExp := scrapeAuthMetric(t, reg, authfailures.JwtExpired)
+			beforeIss := scrapeAuthMetric(t, reg, authfailures.IssuerUnknown)
+			beforeKeys := scrapeAuthMetric(t, reg, authfailures.IssuerKeysUnavailable)
+			onLookup = func() {
+				backend.snap = nil
+			}
+			tc.run(tok)
+			onLookup = nil
+			if after := scrapeAuthMetric(t, reg, authfailures.JwtExpired); after != beforeExp {
+				t.Errorf("jwt_expired incremented during unavailable snapshot: before=%s after=%s", beforeExp, after)
+			}
+			if after := scrapeAuthMetric(t, reg, authfailures.IssuerUnknown); after != beforeIss {
+				t.Errorf("issuer_unknown incremented during unavailable snapshot: before=%s after=%s", beforeIss, after)
+			}
+			if after := scrapeAuthMetric(t, reg, authfailures.IssuerKeysUnavailable); after != beforeKeys {
+				t.Errorf("issuer_keys_unavailable incremented during unavailable snapshot: before=%s after=%s", beforeKeys, after)
+			}
+		})
+	}
+
+	if len(backend.uses) != 0 {
+		t.Fatalf("JWT requests called RecordTokenUse: %v", backend.uses)
 	}
 }

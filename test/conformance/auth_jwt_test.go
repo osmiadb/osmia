@@ -365,8 +365,9 @@ func TestAuthJWTAll15FailureCausesAndStage9AndCooldown(t *testing.T) {
 			sqlStep("CREATE ROLE r_app"),
 			sqlStep("CREATE TOKEN exp_tok WITH (role = 'r_app', sha256 = '" + expTokHex + "', expires_at = '" + expiredAt + "')"),
 			sqlStep("CREATE TOKEN ISSUER idp_main FOR 'https://idp.example' WITH (jwks_url = '" + mainSrv.URL() + "', audience = 'osmia-main', roles = ARRAY['r_app'], role_claim = 'osmia_roles')"),
-			sqlStep("CREATE TOKEN ISSUER idp_pin_a FOR 'https://idp.example' WITH (jwks_url = '" + mainSrv.URL() + "', audience = 'osmia-pin', subject = 'svc-a', roles = ARRAY['r_app'])"),
+			sqlStep("CREATE TOKEN ISSUER idp_pin_a FOR 'https://idp.example' WITH (jwks_url = '" + mainSrv.URL() + "', audience = 'osmia-pin', subject = 'svc-a', roles = ARRAY['monitor'])"),
 			sqlStep("CREATE TOKEN ISSUER idp_pin_b FOR 'https://idp.example' WITH (jwks_url = '" + mainSrv.URL() + "', audience = 'osmia-pin', subject = 'svc-b', roles = ARRAY['r_app'])"),
+			sqlStep("CREATE TOKEN ISSUER idp_pin_c FOR 'https://idp.example' WITH (jwks_url = '" + mainSrv.URL() + "', audience = 'osmia-pin-c', subject = 'svc-c', roles = ARRAY['r_app'])"),
 			sqlStep("CREATE TOKEN ISSUER idp_other FOR 'https://idp.example' WITH (jwks_url = '" + mainSrv.URL() + "', audience = 'osmia-other', roles = ARRAY['r_app'])"),
 			sqlStep("CREATE TOKEN ISSUER idp_unavail FOR 'https://unavail.example' WITH (jwks_url = '" + unavailSrv.URL() + "', audience = 'osmia', roles = ARRAY['r_app'])"),
 		},
@@ -429,6 +430,46 @@ func TestAuthJWTAll15FailureCausesAndStage9AndCooldown(t *testing.T) {
 		_, err := newBearerClient(t, s, tok).db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
 		assertCode(t, "audience_ambiguous", err, connect.CodeUnauthenticated)
 	})
+	checkCause("stage8_audience_ambiguous_with_pin", authfailures.AudienceAmbiguous, func() {
+		tok := mustRawJWT(t, map[string]any{"alg": "ES256", "kid": "k1"}, map[string]any{"iss": "https://idp.example", "aud": []string{"osmia-pin", "osmia-other"}, "sub": "svc-a"}, []byte{1})
+		_, err := newBearerClient(t, s, tok).db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
+		assertCode(t, "audience_ambiguous_with_pin", err, connect.CodeUnauthenticated)
+	})
+	// Positive pinned issuer selection and array aud narrowed by sub.
+	// idp_pin_a carries monitor (/metrics 200), while idp_pin_b carries r_app (/metrics 403).
+	for _, tc := range []struct {
+		name        string
+		aud         any
+		sub         string
+		wantMetrics int
+	}{
+		{"pin_a", "osmia-pin", "svc-a", http.StatusOK},
+		{"pin_b", "osmia-pin", "svc-b", http.StatusForbidden},
+		{"array_aud_narrowed_by_sub", []string{"osmia-pin", "osmia-pin-c"}, "svc-a", http.StatusOK},
+	} {
+		tok := mustSignJWT(t, k1, "ES256", "k1", map[string]any{
+			"iss": "https://idp.example",
+			"aud": tc.aud,
+			"sub": tc.sub,
+			"exp": startTime.Add(time.Hour).Unix(),
+		})
+		if _, err := newBearerClient(t, s, tok).db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{}); err != nil {
+			t.Errorf("%s GetServerInfo failed: %v", tc.name, err)
+		}
+		req, rerr := http.NewRequestWithContext(t.Context(), http.MethodGet, s.baseURL()+"/metrics", nil)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		res, derr := http.DefaultClient.Do(req)
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		_ = res.Body.Close()
+		if res.StatusCode != tc.wantMetrics {
+			t.Errorf("%s /metrics = %d, want %d", tc.name, res.StatusCode, tc.wantMetrics)
+		}
+	}
 	checkCause("stage9_grpc", authfailures.IssuerKeysUnavailable, func() {
 		t0 := (clock.Real{}).Now()
 		_, err := newBearerClient(t, s, unavailTok).db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})

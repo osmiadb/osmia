@@ -84,7 +84,7 @@ func (c labeledFuncCollector) Collect(ch chan<- prometheus.Metric) {
 
 // Items returns the items of the list, in the order of the list.
 func Items() []Item {
-	return []Item{OsmiaBuildInfo, OsmiaLogWriteFailuresTotal, OsmiaDiskFreeBytes, OsmiaDiskWriteStopBytes, OsmiaDiskSpaceLow, OsmiaBackupPendingWalBytes, OsmiaBackupLagSeconds, OsmiaClusterNodeHealthy, OsmiaShards, OsmiaShardEpoch, OsmiaShardSplitInProgress, OsmiaCatalogVersion, OsmiaCatalogSyncLagVersions, OsmiaCommitlogFsyncDurationSeconds, OsmiaCommitlogGroupSize, OsmiaRpcRequestsTotal, OsmiaRpcRequestDurationSeconds, OsmiaTxCommitsTotal, OsmiaTxConflictsTotal, OsmiaTxCommitDurationSeconds, OsmiaTxHistoryBytes, OsmiaTxHistoryLimitConflictsTotal, OsmiaQueriesActive, OsmiaSnapshotOldestAgeSeconds, OsmiaCatalogVersions, OsmiaCatalogBytes, OsmiaIdempotencyRecords, OsmiaIdempotencyRecordBytes, OsmiaJobsActive, OsmiaFencedTenants, OsmiaOutboxPaused, OsmiaBackgroundPaused, OsmiaOutboxPendingEvents, OsmiaOutboxPendingBytes, OsmiaOutboxOldestAgeSeconds, OsmiaOutboxDeliveredEventsTotal, OsmiaOutboxDiscardedEventsTotal, OsmiaTableRows, OsmiaTableSizeBytes, OsmiaBufferEvents, OsmiaBufferSizeBytes, OsmiaBufferMaxSizeBytes, OsmiaEmittedEventsTotal, OsmiaScheduleOverdueSeconds, OsmiaScheduleSkippedTotal, OsmiaDeliveryWorkers, OsmiaDeliveryPendingEvents, OsmiaDeliveryInflightEvents, OsmiaDeliveryOldestPendingAgeSeconds, OsmiaDeliveryBlockedOrderingKeys, OsmiaDeliveryPaused, OsmiaDeliveredEventsTotal, OsmiaSettledEventsTotal, OsmiaConsumeStreamsActive, OsmiaExpiredDeliveriesTotal, OsmiaConsumerDroppedUnconsumedEventsTotal, OsmiaDeadLetteredEventsTotal, OsmiaDeadLetterEvents, OsmiaDeadLetterSizeBytes, OsmiaDeadLetterDroppedEventsTotal, OsmiaRedrivenEventsTotal, OsmiaMemoryLimitBytes, OsmiaCheckpointPendingWalBytes, OsmiaAuthFailuresTotal, OsmiaTlsCertificateExpiryTimestampSeconds, ProcessStartTimeSeconds, ProcessCpuSecondsTotal, ProcessResidentMemoryBytes, ProcessOpenFds, ProcessMaxFds, OsmiaStorageWriteBufferBytes, OsmiaStorageWriteStallSecondsTotal, OsmiaStorageWriteBufferRangeDeletions, OsmiaStorageLevel0Runs, OsmiaStorageMergePendingBytes, OsmiaStorageExtraSlices, OsmiaStorageManifestBytes, OsmiaStorageStepBytesTotal, OsmiaStoragePinnedBytes, OsmiaStorageCacheBytes, OsmiaStorageOpenFiles, OsmiaStorageDeletedDataOldestAgeSeconds, OsmiaStorageDeletedDataFiles, OsmiaStorageValueGarbageBytes, OsmiaStorageFiles, OsmiaColumnarSizeBytes, OsmiaColumnarParts, OsmiaColumnarPinnedBytes, OsmiaColumnarCacheBytes, OsmiaColumnarStepBytesTotal, OsmiaColumnarDeletedDataParts, OsmiaColumnarDeletedDataOldestAgeSeconds, OsmiaStorageUnverifiedOldestAgeSeconds}
+	return []Item{OsmiaBuildInfo, OsmiaLogWriteFailuresTotal, OsmiaDiskFreeBytes, OsmiaDiskWriteStopBytes, OsmiaDiskSpaceLow, OsmiaBackupPendingWalBytes, OsmiaBackupLagSeconds, OsmiaClusterNodeHealthy, OsmiaShards, OsmiaShardEpoch, OsmiaShardSplitInProgress, OsmiaCatalogVersion, OsmiaCatalogSyncLagVersions, OsmiaCommitlogFsyncDurationSeconds, OsmiaCommitlogGroupSize, OsmiaRpcRequestsTotal, OsmiaRpcRequestDurationSeconds, OsmiaTxCommitsTotal, OsmiaTxConflictsTotal, OsmiaTxCommitDurationSeconds, OsmiaTxHistoryBytes, OsmiaTxHistoryLimitConflictsTotal, OsmiaQueriesActive, OsmiaSnapshotOldestAgeSeconds, OsmiaCatalogVersions, OsmiaCatalogBytes, OsmiaIdempotencyRecords, OsmiaIdempotencyRecordBytes, OsmiaJobsActive, OsmiaFencedTenants, OsmiaOutboxPaused, OsmiaBackgroundPaused, OsmiaOutboxPendingEvents, OsmiaOutboxPendingBytes, OsmiaOutboxOldestAgeSeconds, OsmiaOutboxDeliveredEventsTotal, OsmiaOutboxDiscardedEventsTotal, OsmiaTableRows, OsmiaTableSizeBytes, OsmiaBufferEvents, OsmiaBufferSizeBytes, OsmiaBufferMaxSizeBytes, OsmiaEmittedEventsTotal, OsmiaScheduleOverdueSeconds, OsmiaScheduleSkippedTotal, OsmiaDeliveryWorkers, OsmiaDeliveryPendingEvents, OsmiaDeliveryInflightEvents, OsmiaDeliveryOldestPendingAgeSeconds, OsmiaDeliveryBlockedOrderingKeys, OsmiaDeliveryPaused, OsmiaDeliveredEventsTotal, OsmiaSettledEventsTotal, OsmiaConsumeStreamsActive, OsmiaCloneStreamsActive, OsmiaExpiredDeliveriesTotal, OsmiaConsumerDroppedUnconsumedEventsTotal, OsmiaDeadLetteredEventsTotal, OsmiaDeadLetterEvents, OsmiaDeadLetterSizeBytes, OsmiaDeadLetterDroppedEventsTotal, OsmiaRedrivenEventsTotal, OsmiaMemoryLimitBytes, OsmiaCheckpointPendingWalBytes, OsmiaAuthFailuresTotal, OsmiaTlsCertificateExpiryTimestampSeconds, ProcessStartTimeSeconds, ProcessCpuSecondsTotal, ProcessResidentMemoryBytes, ProcessOpenFds, ProcessMaxFds, OsmiaStorageWriteBufferBytes, OsmiaStorageWriteStallSecondsTotal, OsmiaStorageWriteBufferRangeDeletions, OsmiaStorageLevel0Runs, OsmiaStorageMergePendingBytes, OsmiaStorageExtraSlices, OsmiaStorageManifestBytes, OsmiaStorageStepBytesTotal, OsmiaStoragePinnedBytes, OsmiaStorageCacheBytes, OsmiaStorageOpenFiles, OsmiaStorageDeletedDataOldestAgeSeconds, OsmiaStorageDeletedDataFiles, OsmiaStorageValueGarbageBytes, OsmiaStorageFiles, OsmiaColumnarSizeBytes, OsmiaColumnarParts, OsmiaColumnarPinnedBytes, OsmiaColumnarCacheBytes, OsmiaColumnarStepBytesTotal, OsmiaColumnarDeletedDataParts, OsmiaColumnarDeletedDataOldestAgeSeconds, OsmiaStorageUnverifiedOldestAgeSeconds}
 }
 
 // OsmiaBuildInfoMetric is the gauge osmia_build_info in a Registry.
@@ -1668,6 +1668,32 @@ func (m *OsmiaConsumeStreamsActiveMetric) Set(n float64) { m.v.WithLabelValues()
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaConsumeStreamsActiveFunc(f func() (float64, error)) error {
 	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_consume_streams_active", "The number of the `Consume` streams that the node has open", nil, nil), typ: prometheus.GaugeValue, f: f})
+}
+
+// OsmiaCloneStreamsActiveMetric is the gauge osmia_clone_streams_active in a Registry.
+type OsmiaCloneStreamsActiveMetric struct {
+	v *prometheus.GaugeVec
+}
+
+// RegisterOsmiaCloneStreamsActive registers the gauge osmia_clone_streams_active in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaCloneStreamsActive() (*OsmiaCloneStreamsActiveMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_clone_streams_active", Help: "The number of the online `Clone` streams that the node has open"}, nil)
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaCloneStreamsActiveMetric{v: v}, nil
+}
+
+// Set sets the series with the labels to n.
+func (m *OsmiaCloneStreamsActiveMetric) Set(n float64) { m.v.WithLabelValues().Set(n) }
+
+// RegisterOsmiaCloneStreamsActiveFunc registers the gauge osmia_clone_streams_active in r.
+// Each time r collects the metric, f returns the value.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaCloneStreamsActiveFunc(f func() (float64, error)) error {
+	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_clone_streams_active", "The number of the online `Clone` streams that the node has open", nil, nil), typ: prometheus.GaugeValue, f: f})
 }
 
 // OsmiaExpiredDeliveriesTotalMetric is the counter osmia_expired_deliveries_total in a Registry.

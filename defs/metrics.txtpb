@@ -398,6 +398,12 @@ metrics {
   nodes: METRIC_NODES_ALL
 }
 metrics {
+  name: "osmia_clone_streams_active"
+  type: METRIC_TYPE_GAUGE
+  description: "The number of the online `Clone` streams that the node has open"
+  nodes: METRIC_NODES_ALL
+}
+metrics {
   name: "osmia_expired_deliveries_total"
   type: METRIC_TYPE_COUNTER
   labels: "object_type"

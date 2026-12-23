@@ -157,8 +157,10 @@ func (t *Tracker) LSNs() []logentry.LSN { return t.lsns }
 func (t *Tracker) LeaderTime(lsn logentry.LSN) time.Time { return t.leaderTime[lsn] }
 
 // CheckOutcomes checks the commits of the marker of each batch against its
-// outcome. The commit of the marker of a key belongs to one of its sends, so a
-// send of a key that failed can have its marker committed by another.
+// outcome. The commit of a marker belongs to one of its sends
+// (IdempotencyIndex.Sends), so a send that failed can have its marker
+// committed by another, and the sends can commit it again after PURGE TENANT or
+// the TTL removes the record.
 func (t *Tracker) CheckOutcomes(ops []history.Op, findings *checkcore.Findings) {
 	reported := map[int]bool{}
 	for i, op := range ops {
@@ -174,9 +176,9 @@ func (t *Tracker) CheckOutcomes(ops []history.Op, findings *checkcore.Findings) 
 				findings.AddViolation("TX-6", "the marker %d of the key %q of the tenant %q is committed %d times, at the LSNs %v", t.idem.Marker[i], opKey, opTn, len(at), at)
 			}
 			reported[g] = true
-		case len(at) > 1:
+		case len(at) > 1 && t.committedTwice(ops, i, at):
 			findings.AddViolation("TX-2", "the marker %d of operation %d is committed %d times, at the LSNs %v", t.idem.Marker[i], op.ID, len(at), at)
-		case op.Outcome == history.Fail && len(at) > 0 && (g < 0 || !t.idem.CanCommit(ops, g)):
+		case op.Outcome == history.Fail && len(at) > 0 && !t.idem.CanCommitOp(ops, i):
 			findings.AddViolation("TX-2", "operation %d failed with %s, and its marker %d is committed at LSN %d", op.ID, checkcore.DescribeError(op), t.idem.Marker[i], at[0])
 		case op.Outcome == history.OK && len(at) == 0 && checkcore.Replayed(op):
 			opKey, _ := op.Request.Key().Get()
@@ -185,6 +187,19 @@ func (t *Tracker) CheckOutcomes(ops []history.Op, findings *checkcore.Findings) 
 			findings.AddViolation("TX-1", "operation %d succeeded, and its marker %d is not committed", op.ID, t.idem.Marker[i])
 		}
 	}
+}
+
+// committedTwice reports whether the commits at of the marker of operation i,
+// which has no key group, are more than its sends can make: each send that can
+// have committed (CanCommitCount) commits at most once, and the resends of a
+// reuse probe commit again only after a reset of the record
+// (committedWithoutReset).
+func (t *Tracker) committedTwice(ops []history.Op, i int, at []logentry.LSN) bool {
+	if len(at) > t.idem.CanCommitCount(ops, i) {
+		return true
+	}
+	tenant, _ := ops[i].Request.Tenant.Get()
+	return t.committedWithoutReset(checkcore.KeyGroup{Tenant: tenant, TTL: ops[i].Request.TTL()}, at)
 }
 
 // committedWithoutReset reports whether kg committed more than once without an

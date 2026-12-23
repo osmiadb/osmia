@@ -1056,11 +1056,12 @@ func openCowShardNode(tb testing.TB, ex *background.Executor, id, dir string, me
 		ReadState:  stateReader(state),
 	})
 	proc, err := Start(ctx, Config{
-		Storage:     state,
-		Journal:     log,
-		Adjudicator: &testAdjudicator{Adjudicator: adj},
-		Clock:       clk,
-		Catalogs:    catalogs,
+		Storage:       state,
+		Journal:       log,
+		Adjudicator:   &testAdjudicator{Adjudicator: adj},
+		Clock:         clk,
+		Catalogs:      catalogs,
+		PendingAudits: NewPendingAudits(),
 	})
 	if err != nil {
 		cancel()
@@ -1134,14 +1135,15 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 		placement:  placement,
 	}
 	qProc, err := Start(context.Background(), Config{
-		Storage:     instrumentedStorage{byID[ids.ShardID(string(shardmap.MetaID))]},
-		Journal:     byID[ids.ShardID(string(shardmap.MetaID))].log,
-		Adjudicator: &testAdjudicator{Adjudicator: byID[ids.ShardID(string(shardmap.MetaID))].adj},
-		Clock:       clk,
-		Router:      router,
-		Catalogs:    catalogs,
-		ShardID:     shardmap.MetaID,
-		Ref:         testRef{global: func() *Processor { return byID[ids.ShardID(string(shardmap.GlobalID))].proc }, history: adjudicator.NewCommitHistory(0)},
+		Storage:       instrumentedStorage{byID[ids.ShardID(string(shardmap.MetaID))]},
+		Journal:       byID[ids.ShardID(string(shardmap.MetaID))].log,
+		Adjudicator:   &testAdjudicator{Adjudicator: byID[ids.ShardID(string(shardmap.MetaID))].adj},
+		Clock:         clk,
+		Router:        router,
+		Catalogs:      catalogs,
+		ShardID:       shardmap.MetaID,
+		Ref:           testRef{global: func() *Processor { return byID[ids.ShardID(string(shardmap.GlobalID))].proc }, history: adjudicator.NewCommitHistory(0)},
+		PendingAudits: NewPendingAudits(),
 	})
 	if err != nil {
 		tb.Fatalf("start cow multi query processor: %v", err)
@@ -1247,14 +1249,15 @@ func (b *cowMultiFuzzBase) clone(tb testing.TB) *cowMultiFuzzCluster {
 		placement:  b.placement,
 	}
 	qProc, err := Start(context.Background(), Config{
-		Storage:     instrumentedStorage{byID[ids.ShardID(string(shardmap.MetaID))]},
-		Journal:     byID[ids.ShardID(string(shardmap.MetaID))].log,
-		Adjudicator: &testAdjudicator{Adjudicator: byID[ids.ShardID(string(shardmap.MetaID))].adj},
-		Clock:       clk,
-		Router:      router,
-		Catalogs:    catalogs,
-		ShardID:     shardmap.MetaID,
-		Ref:         testRef{global: func() *Processor { return byID[ids.ShardID(string(shardmap.GlobalID))].proc }, history: adjudicator.NewCommitHistory(0)},
+		Storage:       instrumentedStorage{byID[ids.ShardID(string(shardmap.MetaID))]},
+		Journal:       byID[ids.ShardID(string(shardmap.MetaID))].log,
+		Adjudicator:   &testAdjudicator{Adjudicator: byID[ids.ShardID(string(shardmap.MetaID))].adj},
+		Clock:         clk,
+		Router:        router,
+		Catalogs:      catalogs,
+		ShardID:       shardmap.MetaID,
+		Ref:           testRef{global: func() *Processor { return byID[ids.ShardID(string(shardmap.GlobalID))].proc }, history: adjudicator.NewCommitHistory(0)},
+		PendingAudits: NewPendingAudits(),
 	})
 	if err != nil {
 		tb.Fatalf("start cloned cow multi query processor: %v", err)

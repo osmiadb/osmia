@@ -98,8 +98,16 @@ func (c outboxCommitter) CommitDrop(ctx context.Context, shardID ids.ShardID, op
 		return commitrequest.Answer{}, err
 	}
 	fullAtSend := c.n.diskMon.IsDiskFull()
+	var lastAdj *adjudicator.Adjudicator
 	ans, err := shardcommit.Committer{
-		Leading: func() (shardcommit.Leader, error) { return sh.leading() },
+		Leading: func() (shardcommit.Leader, error) {
+			adj, lerr := sh.leading()
+			if lerr != nil {
+				return nil, lerr
+			}
+			lastAdj = adj
+			return adj, nil
+		},
 		Build: func(context.Context) (commitrequest.Request, error) {
 			return commitrequest.Request{
 				Snapshot:           sh.log.CommittedLSN(),
@@ -115,10 +123,17 @@ func (c outboxCommitter) CommitDrop(ctx context.Context, shardID ids.ShardID, op
 		OnAborted:    shardcommit.RetryOnNil(policy.Aborted),
 		OnBuildAgain: waitCatalog(c.n, sh),
 	})
-	if err == nil && fullAtSend && ans.Kind == commitrequest.Committed && ans.LSN != 0 && policy.DiskFullPolicy == commitrequest.DiskFullAdmitClient {
+	if err != nil {
+		if ans.Kind == commitrequest.Unknown && !ans.Ticket.IsZero() && ans.OutboxDiscarded > 0 && policy.DeferUnknownDiscard != nil && lastAdj != nil {
+			settle := policy.DeferUnknownDiscard(ans.OutboxDiscarded)
+			sh.pendingAudits.Add(ans.Ticket.LSN(), lastAdj.Stopped(), settle)
+		}
+		return commitrequest.Answer{}, err
+	}
+	if fullAtSend && ans.Kind == commitrequest.Committed && ans.LSN != 0 && policy.DiskFullPolicy == commitrequest.DiskFullAdmitClient {
 		testport.Scene(testport.DiskFullReclaimAdmitted)
 	}
-	return ans, err
+	return ans, nil
 }
 
 // localOutboxTransport is the outbox.Transport of a node that holds the

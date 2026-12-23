@@ -55,7 +55,7 @@ func TestTheProjectionPublishesAnEntryBeforeTheStateMachine(t *testing.T) {
 	publishes := recordRefPublishes(t, n)
 	_, before := n.ref.SharedData()
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 10)")
-	lsn := n.global.adj.Load().AppendedLSN()
+	lsn := n.global.currentAdj().AppendedLSN()
 	if published, bytes := n.ref.SharedData(); published < lsn || bytes <= before {
 		t.Fatalf("after the INSERT at LSN %d, the projection is at LSN %d with %d bytes, want the LSN and more than %d bytes", lsn, published, bytes, before)
 	}

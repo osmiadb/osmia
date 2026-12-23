@@ -418,6 +418,50 @@ func TestVerifyLiveCredentialRejectsRecreatedTokenSameNameGen1(t *testing.T) {
 	wantAuthCause(t, "drop/recreate same name gen 1", af, authfailures.TokenUnknown)
 }
 
+func TestVerifyLiveCredentialReloadsStaticTokenRole(t *testing.T) {
+	now := time.Unix(1000, 0)
+	tokName := mustName(t, authz.ParseTokenName, "svc")
+	oldRole := mustName(t, authz.ParseRoleName, "reader")
+	newRole := mustName(t, authz.ParseRoleName, "writer")
+	parentRole := mustName(t, authz.ParseRoleName, "writer_parent")
+	cred, err := authz.NewStaticTokenCredential(501, tokName, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := authz.NewPrincipal(authz.PrincipalSpec{
+		Credential: opt.Some(cred),
+		Scope:      authz.UnboundScope(),
+		Roles:      []authz.RoleName{oldRole},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Matching TokenID and Generation, but live snapshot carries a mutated Role.
+	snap := memSnapshot{
+		enabled: true,
+		tokens: []authz.TokenEntry{{
+			ID:         501,
+			Name:       tokName,
+			Role:       newRole,
+			Generation: 7,
+			CreatedAt:  now.Add(-time.Hour),
+		}},
+		inherit: map[authz.RoleName][]authz.RoleName{
+			newRole: {parentRole},
+		},
+	}
+	lp := mustLive(t, p, now, snap)
+	if got := lp.Principal().Roles(); !slices.Equal(got, []authz.RoleName{oldRole}) {
+		t.Fatalf("Principal.Roles() = %v, want immutable [%s]", got, oldRole)
+	}
+	if got := lp.DirectRoles(); !slices.Equal(got, []authz.RoleName{newRole}) {
+		t.Fatalf("LivePrincipal.DirectRoles() = %v, want live [%s]", got, newRole)
+	}
+	if got := lp.ExpandedRoles(); !slices.Equal(got, []authz.RoleName{newRole, parentRole}) {
+		t.Fatalf("LivePrincipal.ExpandedRoles() = %v, want [%s %s]", got, newRole, parentRole)
+	}
+}
+
 func TestRoleRevokeTakesEffectOnLivePrincipal(t *testing.T) {
 	now := time.Unix(1000, 0)
 	raw, digest := mustToken(t, 30)

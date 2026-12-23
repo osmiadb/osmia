@@ -50,7 +50,7 @@ func (n *Node) LookupTenantFence(typeID ids.TenantTypeID, tenantID string) (keys
 func (n *Node) FencedTenantCount() []metrics.FencedTenants {
 	var out []metrics.FencedTenants
 	for _, sh := range n.tenantShardUnits() {
-		adj := sh.adj.Load()
+		adj := sh.currentAdj()
 		if adj == nil {
 			continue
 		}

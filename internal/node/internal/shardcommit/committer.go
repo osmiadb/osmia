@@ -144,11 +144,11 @@ func (c Committer) commit(ctx context.Context, policy RetryPolicy) (commitreques
 				return step{done: isDone(outcome), err: err}
 			},
 			Unknown: func(err error) step {
-				return step{done: true, err: c.Unknown(err)}
+				return step{out: ans, done: true, err: c.Unknown(err)}
 			},
 		})
 		if s.err != nil {
-			return commitrequest.Answer{}, s.err
+			return s.out, s.err
 		}
 		if s.done {
 			return s.out, nil

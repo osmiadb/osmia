@@ -217,6 +217,10 @@ type CommitWaiter interface {
 	StopWaiting() []context.Context
 	// Stopped returns a channel that closes when StopWaiting is called.
 	Stopped() <-chan struct{}
+	// StoppedFor returns a channel that closes when the given term stops
+	// waiting. If the receiver no longer serves term, StoppedFor returns a
+	// closed channel.
+	StoppedFor(term logentry.Term) <-chan struct{}
 }
 
 // ClockSource supplies monotonic leader time.
@@ -308,6 +312,10 @@ type Config struct {
 	// Logger carries the node's structured logger, or nil when none is
 	// configured. Start does not read this field.
 	Logger *logging.Logger
+	// PendingAudits receives audit lines for commits whose caller received
+	// Unknown before the State Machine applied the entry. Required; Start
+	// returns an error when nil.
+	PendingAudits *PendingAudits
 	// DiskFull reports whether free disk space is currently below
 	// disk_write_stop_bytes. Start normalizes nil to a predicate returning
 	// false.
@@ -320,17 +328,19 @@ type Config struct {
 // concurrent use.
 type Processor struct {
 	*reader
-	adj        Adjudicator
-	wall       clock.Clock
-	metrics    Metrics
-	router     ShardRouter
-	sharedRefs *sharedrefs.Coordinator
-	batchHold  *holdcounter.Counter
-	inProgress idempotency.Keys
-	records    *idempotency.Counter
-	slots      *slotgate.Gate
-	auth       authorizer
-	diskFull   func() bool
+	adj           Adjudicator
+	wall          clock.Clock
+	metrics       Metrics
+	router        ShardRouter
+	sharedRefs    *sharedrefs.Coordinator
+	batchHold     *holdcounter.Counter
+	inProgress    idempotency.Keys
+	records       *idempotency.Counter
+	slots         *slotgate.Gate
+	auth          authorizer
+	logger        *logging.Logger
+	pendingAudits *PendingAudits
+	diskFull      func() bool
 }
 
 func shardRoleOf(multiShard bool, shardID ids.ShardID, barrier sharedrefs.Barrier, ref sharedrefs.Ref) (sharedrefs.ShardRole, error) {
@@ -385,15 +395,20 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 	if err != nil {
 		return nil, fmt.Errorf("start the leader: %w", err)
 	}
+	if c.PendingAudits == nil {
+		return nil, errors.New("start the leader: PendingAudits is required")
+	}
 	baseDiskFull := diskfull.Normalize(c.DiskFull)
 	p := &Processor{
-		adj:       adj,
-		wall:      c.Clock,
-		metrics:   metrics,
-		router:    c.Router,
-		batchHold: holdcounter.New(c.Holding),
-		records:   idempotency.NewCounter(metrics.IdempotencyRecords),
-		slots:     slotgate.New(func(k slotgate.Kind, n int) { metrics.InProgress(k.String(), n) }),
+		adj:           adj,
+		wall:          c.Clock,
+		metrics:       metrics,
+		router:        c.Router,
+		batchHold:     holdcounter.New(c.Holding),
+		records:       idempotency.NewCounter(metrics.IdempotencyRecords),
+		slots:         slotgate.New(func(k slotgate.Kind, n int) { metrics.InProgress(k.String(), n) }),
+		logger:        c.Logger,
+		pendingAudits: c.PendingAudits,
 		diskFull: func() bool {
 			if defectOn(defectDiskFullAllowsWrites) {
 				return false

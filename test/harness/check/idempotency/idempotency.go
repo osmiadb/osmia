@@ -492,6 +492,14 @@ func replayOf(op history.Op) *history.Response {
 // CheckKeys checks TX-6 on all idempotency keys (across all epochs and reuse
 // probes) using shard-local causal windows, and counts the scenes of the keys.
 func CheckKeys(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, purges *checkcore.PurgeIndex, f *checkcore.Findings, done []int) {
+	CheckKeysWithAuth(h, idx, purges, f, done, nil)
+}
+
+// CheckKeysWithAuth checks TX-6 on all idempotency keys while respecting
+// verified pre-execution PERMISSION_DENIED/UNAUTHENTICATED denials from
+// authcheck so post-commit revokes or token expiries do not raise false TX-6
+// alarms.
+func CheckKeysWithAuth(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, purges *checkcore.PurgeIndex, f *checkcore.Findings, done []int, verifiedDenials map[int]checkcore.AuthDenial) {
 	f.EnsureScenes(
 		checkcore.SceneResendUnknown, checkcore.SceneSameKeyAtOnce, checkcore.SceneResendAfterTTL,
 		checkcore.SceneBeginWaitsForKey, checkcore.SceneSameKeyOtherTenant, checkcore.SceneIdempotencyKeyReused,
@@ -639,6 +647,9 @@ func CheckKeys(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, purge
 					}
 				}
 			case ranAgain(op):
+				if d, ok := verifiedDenials[i]; ok && (d.IsVerified() || d.Basis == checkcore.DenialBasisNotModelled) {
+					break
+				}
 				for _, e := range epochs {
 					if !mustReadRecord(h, idx, i, e, shard, lower, upper) {
 						continue
@@ -654,7 +665,7 @@ func CheckKeys(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, purge
 		}
 
 		for _, p := range b.probes {
-			checkReuseProbe(h, idx, f, p, b.tenant, b.key, shard, epochs, done)
+			checkReuseProbe(h, idx, f, p, b.tenant, b.key, shard, epochs, done, verifiedDenials)
 		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(tenants)) {
@@ -694,7 +705,7 @@ func probeOwnCommitted(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyInde
 	return false
 }
 
-func checkReuseProbe(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, f *checkcore.Findings, p int, tenant, key string, shard ids.ShardID, epochs []keyEpoch, done []int) {
+func checkReuseProbe(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex, f *checkcore.Findings, p int, tenant, key string, shard ids.ShardID, epochs []keyEpoch, done []int, verifiedDenials map[int]checkcore.AuthDenial) {
 	op := h.Ops[p]
 	lower, upper := keyShardWindow(h, idx, p, shard, done)
 	ownCommitted := probeOwnCommitted(h, idx, p)
@@ -736,6 +747,9 @@ func checkReuseProbe(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex,
 		case op.Outcome == history.OK:
 			f.AddViolation("TX-6", "reuse probe operation %d succeeded for the key %q of the tenant %q while the record from LSN %d was valid, want IDEMPOTENCY_KEY_REUSED", op.ID, key, tenant, mustOther.commitLSN)
 		case op.Outcome == history.Fail && op.Reason != "" && op.Reason != reasons.LeaderUnavailable.Reason():
+			if d, ok := verifiedDenials[p]; ok && (d.IsVerified() || d.Basis == checkcore.DenialBasisNotModelled) {
+				break
+			}
 			f.AddViolation("TX-6", "reuse probe operation %d failed with %s for the key %q of the tenant %q while the record from LSN %d was valid, want IDEMPOTENCY_KEY_REUSED", op.ID, op.Reason, key, tenant, mustOther.commitLSN)
 		}
 	}

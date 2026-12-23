@@ -6,6 +6,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -154,4 +155,127 @@ func (s Scan) TenantTypeNames() (map[ids.TenantTypeID]dberr.Ident, error) {
 		})
 	})
 	return names, err
+}
+
+// SchemaNameByID returns the current name of namespace id, or false when it
+// does not exist.
+func (s Scan) SchemaNameByID(id ObjectID) (types.ValidName, bool, error) {
+	if id == 0 {
+		return types.ValidName{}, false, nil
+	}
+	var out types.ValidName
+	var found bool
+	err := s.Names(NoNamespace, func(ns string, target NameTarget) error {
+		if target.Kind == KindNamespace && target.ID == id {
+			vn, err := types.ParseName("schema", ns)
+			if err != nil {
+				return err
+			}
+			out, found = vn, true
+			return errStopScan
+		}
+		return nil
+	})
+	if errors.Is(err, errStopScan) {
+		return out, true, nil
+	}
+	return out, found, err
+}
+
+// objectNameInSchema resolves the current name of objID (requiring wantKind)
+// within schemaID without re-scanning schema names.
+func (s Scan) objectNameInSchema(schemaID, objID ObjectID, wantKind ObjectKind) (objName types.ValidName, objFound bool, err error) {
+	if objID == 0 {
+		return types.ValidName{}, false, nil
+	}
+	err = s.Names(schemaID, func(name string, target NameTarget) error {
+		if target.Kind == wantKind && target.ID == objID {
+			on, perr := types.ParseName("object", name)
+			if perr != nil {
+				return perr
+			}
+			objName, objFound = on, true
+			return errStopScan
+		}
+		return nil
+	})
+	if errors.Is(err, errStopScan) {
+		return objName, true, nil
+	}
+	return objName, objFound, err
+}
+
+// ObjectNamesByID resolves the current names of schemaID and objID (requiring
+// wantKind) by scanning NoNamespace and schemaID.
+func (s Scan) ObjectNamesByID(schemaID, objID ObjectID, wantKind ObjectKind) (schemaName, objName types.ValidName, schemaFound, objFound bool, err error) {
+	schemaName, schemaFound, err = s.SchemaNameByID(schemaID)
+	if err != nil || !schemaFound || objID == 0 {
+		return schemaName, types.ValidName{}, schemaFound, false, err
+	}
+	objName, objFound, err = s.objectNameInSchema(schemaID, objID, wantKind)
+	return schemaName, objName, true, objFound, err
+}
+
+type nameCacheKey struct {
+	schemaID ObjectID
+	objID    ObjectID
+	kind     ObjectKind
+}
+
+// NameCache memoizes ID-to-name lookups against a single catalog Scan.
+type NameCache struct {
+	scan    Scan
+	schemas map[ObjectID]opt.Val[types.ValidName]
+	objs    map[nameCacheKey]opt.Val[types.ValidName]
+}
+
+// NewNameCache constructs a NameCache backed by scan.
+func NewNameCache(scan Scan) *NameCache {
+	return &NameCache{
+		scan:    scan,
+		schemas: map[ObjectID]opt.Val[types.ValidName]{},
+		objs:    map[nameCacheKey]opt.Val[types.ValidName]{},
+	}
+}
+
+// Schema returns the cached or freshly scanned name of schema id.
+func (c *NameCache) Schema(id ObjectID) (types.ValidName, bool, error) {
+	if cached, ok := c.schemas[id]; ok {
+		v, has := cached.Get()
+		return v, has, nil
+	}
+	vn, found, err := c.scan.SchemaNameByID(id)
+	if err != nil {
+		return types.ValidName{}, false, err
+	}
+	if found {
+		c.schemas[id] = opt.Some(vn)
+	} else {
+		c.schemas[id] = opt.None[types.ValidName]()
+	}
+	return vn, found, nil
+}
+
+// Object returns the cached or freshly scanned schema and object names for
+// (schemaID, objID) matching wantKind.
+func (c *NameCache) Object(schemaID, objID ObjectID, wantKind ObjectKind) (schemaName, objName types.ValidName, schemaFound, objFound bool, err error) {
+	schemaName, schemaFound, err = c.Schema(schemaID)
+	if err != nil || !schemaFound {
+		return schemaName, types.ValidName{}, schemaFound, false, err
+	}
+	key := nameCacheKey{schemaID: schemaID, objID: objID, kind: wantKind}
+	if cached, ok := c.objs[key]; ok {
+		v, has := cached.Get()
+		return schemaName, v, true, has, nil
+	}
+	on, found, err := c.scan.objectNameInSchema(schemaID, objID, wantKind)
+	if err != nil {
+		return schemaName, types.ValidName{}, true, false, err
+	}
+	if found {
+		c.objs[key] = opt.Some(on)
+	} else {
+		c.objs[key] = opt.None[types.ValidName]()
+	}
+	return schemaName, on, true, found, nil
 }

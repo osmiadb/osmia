@@ -287,6 +287,11 @@ type Options struct {
 	AuthEnabled bool
 }
 
+type termState struct {
+	term logentry.Term
+	adj  *adjudicator.Adjudicator
+}
+
 type shardUnit struct {
 	id      ids.ShardID
 	log     journal.Log
@@ -294,17 +299,21 @@ type shardUnit struct {
 	run     *journalRun
 	applyMu sync.Mutex
 	saved   logentry.LSN
-	// adj holds the Adjudicator of the term that the node leads on the
-	// shard, or nil while the node does not lead the shard or is not
-	// ready.
-	adj atomic.Pointer[adjudicator.Adjudicator]
-	// term is the term of adj. Only Lead and the watch of the leadership
-	// use it.
-	term logentry.Term
+	// state holds the term and Adjudicator that the node leads on the shard,
+	// or nil while the node does not lead the shard or is not ready.
+	state atomic.Pointer[termState]
 	// watch is the stage that watches the leadership of the shard, after
 	// Lead.
-	watch *background.Stage
-	proc  *queryprocessor.Processor
+	watch         *background.Stage
+	proc          *queryprocessor.Processor
+	pendingAudits *queryprocessor.PendingAudits
+}
+
+func (sh *shardUnit) currentAdj() *adjudicator.Adjudicator {
+	if cur := sh.state.Load(); cur != nil {
+		return cur.adj
+	}
+	return nil
 }
 
 func (sh *shardUnit) catalogVersion() logentry.LSN {
@@ -570,10 +579,11 @@ func open(o Options) (*Node, error) {
 			saved = machines[i].AppliedLSN()
 		}
 		shards = append(shards, &shardUnit{
-			id:      id,
-			log:     StopOnFailure(logs[i], o.Stop),
-			machine: machines[i],
-			saved:   saved,
+			id:            id,
+			log:           StopOnFailure(logs[i], o.Stop),
+			machine:       machines[i],
+			saved:         saved,
+			pendingAudits: queryprocessor.NewPendingAudits(),
 		})
 	}
 	if firstErr != nil {
@@ -778,19 +788,20 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	metaViews := n.meta.machine.Views()
 
 	metaProc, err := queryprocessor.Start(ctx, queryprocessor.Config{
-		Ref:         n.refSrc,
-		Storage:     metaStorageViews{stateViews: stateViews{metaViews}, n: n},
-		Journal:     n.meta.log,
-		Adjudicator: n.metaAdj,
-		Clock:       n.o.Clock,
-		Metrics:     metaQPM,
-		Server:      n.server(),
-		Router:      n.router,
-		Catalogs:    n.catalogs,
-		ShardID:     shardmap.MetaID,
-		Holding:     &n.holding,
-		Logger:      n.o.Logger,
-		DiskFull:    n.diskMon.IsDiskFull,
+		Ref:           n.refSrc,
+		Storage:       metaStorageViews{stateViews: stateViews{metaViews}, n: n},
+		Journal:       n.meta.log,
+		Adjudicator:   n.metaAdj,
+		Clock:         n.o.Clock,
+		Metrics:       metaQPM,
+		Server:        n.server(),
+		Router:        n.router,
+		Catalogs:      n.catalogs,
+		ShardID:       shardmap.MetaID,
+		Holding:       &n.holding,
+		Logger:        n.o.Logger,
+		PendingAudits: n.meta.pendingAudits,
+		DiskFull:      n.diskMon.IsDiskFull,
 	})
 	if err != nil {
 		return nil, err
@@ -835,6 +846,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			SkipBootstrap: true,
 			Holding:       &n.holding,
 			Logger:        n.o.Logger,
+			PendingAudits: sh.pendingAudits,
 			DiskFull:      n.diskMon.IsDiskFull,
 		})
 		if err != nil {
@@ -924,7 +936,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 			err = errors.Join(err, fmt.Errorf("wait for the transactions and the queries of the leader: %w", derr))
 		}
 		syncStopped := true
-		if adj := n.meta.adj.Load(); adj != nil {
+		if adj := n.meta.currentAdj(); adj != nil {
 			select {
 			case <-adj.Stopped():
 			default:
@@ -962,6 +974,12 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 				err = errors.Join(err, fmt.Errorf("flush token usage on close: %w", terr))
 			}
 		}
+	}
+	for _, sh := range n.shards {
+		if cur := sh.state.Swap(nil); cur != nil {
+			cur.adj.StopWaiting()
+		}
+		sh.pendingAudits.Discard()
 	}
 	for _, sh := range n.shards {
 		if cerr := sh.log.Close(); cerr != nil {

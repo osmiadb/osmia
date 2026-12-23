@@ -241,11 +241,11 @@ func commitOn(t *testing.T, sh *shardUnit, req commitrequest.Request) commitrequ
 	if req.DiskFullPolicy == commitrequest.DiskFullPolicyUnset {
 		req.DiskFullPolicy = commitrequest.DiskFullAllowInternal
 	}
-	ans, err := sh.adj.Load().Commit(t.Context(), req)
+	ans, err := sh.currentAdj().Commit(t.Context(), req)
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit on shard %q = %+v, %v", sh.id, ans, err)
 	}
-	sh.adj.Load().Release(ans.Ticket)
+	sh.currentAdj().Release(ans.Ticket)
 	waitTestShardApplied(t, sh, ans.LSN)
 	return ans
 }

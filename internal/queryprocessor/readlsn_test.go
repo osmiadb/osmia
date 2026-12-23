@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -230,7 +231,8 @@ func TestARemovalThatFailsKeepsTheCountOfTheRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	size1 := idempotency.RecordSize(key1, []byte("r"), fencetoken.Digest{})
+	privBytes := objectPrivBytes(t, e, "t", idempotency.PrivTargetTable, authz.PrivInsert)
+	size1 := idempotency.RecordSize(key1, []byte("r"), fencetoken.Digest{}, privBytes)
 	wantRecords(t, metrics, 1, size1)
 
 	e.log.readErr = fmt.Errorf("a partition cut the node off: %w", journal.ErrNotLeader)
@@ -248,5 +250,5 @@ func TestARemovalThatFailsKeepsTheCountOfTheRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantRecords(t, metrics, 2, size1+idempotency.RecordSize(key2, []byte("r"), fencetoken.Digest{}))
+	wantRecords(t, metrics, 2, size1+idempotency.RecordSize(key2, []byte("r"), fencetoken.Digest{}, privBytes))
 }

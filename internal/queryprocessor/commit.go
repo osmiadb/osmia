@@ -11,16 +11,29 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
+
+type commitAuth struct {
+	principal    authz.Principal
+	tenant       tenant.Key
+	isCatalog    bool
+	privileges   []idempotency.PrivilegeEntry
+	nonLifecycle bool
+	audits       []interactive.AuditEntry
+}
 
 // errConflict is the failure of the commit of a transaction that conflicts:
 // a transaction that committed after its snapshot wrote a key in a range
@@ -221,7 +234,7 @@ type send func(context.Context, commitrequest.Request) (commitrequest.Answer, er
 //
 // The entry joins the group of the entries that the Journal makes durable
 // together, so the commits that arrive together share one sync.
-func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, diskFullPolicy commitrequest.DiskFullPolicy) (ver logentry.LSN, committed bool, err error) {
+func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, diskFullPolicy commitrequest.DiskFullPolicy, ca *commitAuth) (ver logentry.LSN, committed bool, err error) {
 	if err := tx.CheckLive(); err != nil {
 		return 0, false, abort(tx, err)
 	}
@@ -243,7 +256,15 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 	if err := tx.Close(); err != nil {
 		return 0, false, err
 	}
+	var auditRoles []authz.RoleName
 	for {
+		if ca != nil {
+			roles, verr := p.auth.verifyCommitAuth(ctx, ca.principal, ca.tenant, ca.isCatalog, logentry.LSN(req.BaseCatalogVersion), ca.privileges, ca.nonLifecycle)
+			if verr != nil {
+				return 0, false, verr
+			}
+			auditRoles = roles
+		}
 		fullAtSend := diskfull.IsFull(p.diskFull)
 		ans, err := send(ctx, req)
 		if err != nil {
@@ -262,6 +283,19 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			}
 			continue
 		case commitrequest.Unknown:
+			if ca != nil && len(ca.audits) > 0 && !ans.Ticket.IsZero() {
+				auditCtx := context.WithoutCancel(ctx)
+				roles := slices.Clone(auditRoles)
+				audits := ca.audits
+				principal := ca.principal
+				logger := p.logger
+				p.pendingAudits.Add(ans.Ticket.LSN(), p.adj.StoppedFor(ans.Ticket.Term()), func(applied bool) {
+					if !applied {
+						return
+					}
+					emitAuditLines(auditCtx, logger, principal, roles, audits)
+				})
+			}
 			return 0, false, ans.Err
 		case commitrequest.Committed:
 		}
@@ -274,8 +308,12 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 		// Each entry keeps more old versions for the live snapshots, so the
 		// snapshots that passed their limit end here.
 		p.snapshots.Expire()
-		if err := p.applied(ctx, ans.Ticket); err != nil {
-			return 0, false, err
+		appliedErr := p.applied(ctx, ans.Ticket)
+		if ca != nil && len(ca.audits) > 0 {
+			emitAuditLines(ctx, p.logger, ca.principal, auditRoles, ca.audits)
+		}
+		if appliedErr != nil {
+			return 0, false, appliedErr
 		}
 		p.metrics.TxCommitTook(p.wall.Now().Sub(start))
 		ver = logentry.LSN(req.BaseCatalogVersion)

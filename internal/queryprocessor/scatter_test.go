@@ -247,7 +247,7 @@ func (r *multiRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LS
 func (r *multiRouter) DropOutbox(_ context.Context, d OutboxDrop) ([]ShardDiscardCount, error) {
 	r.drops = append(r.drops, d)
 	if r.dropErr != nil {
-		return nil, r.dropErr
+		return r.dropped, r.dropErr
 	}
 	return r.dropped, nil
 }
@@ -304,12 +304,13 @@ func openShardNode(t testing.TB, id string, clk clock.Clock, m testMetrics, cata
 		ReadState:  stateReader(state),
 	})
 	proc, err := Start(t.Context(), Config{
-		Storage:     state,
-		Journal:     log,
-		Adjudicator: &testAdjudicator{Adjudicator: adj},
-		Clock:       clk,
-		Metrics:     m,
-		Catalogs:    catalogs,
+		Storage:       state,
+		Journal:       log,
+		Adjudicator:   &testAdjudicator{Adjudicator: adj},
+		Clock:         clk,
+		Metrics:       m,
+		Catalogs:      catalogs,
+		PendingAudits: NewPendingAudits(),
 	})
 	if err != nil {
 		t.Fatalf("Start %s: %v", id, err)
@@ -379,15 +380,16 @@ func newMultiEnvClocks(t testing.TB, clocks map[string]clock.Clock) *multiEnv {
 
 	// Build a query Processor wired to Meta + multiRouter + shared Catalogs.
 	qProc, err := Start(t.Context(), Config{
-		Storage:     instrumentedStorage{meta},
-		Journal:     meta.log,
-		Adjudicator: &testAdjudicator{Adjudicator: meta.adj},
-		Clock:       clk,
-		Metrics:     m,
-		Router:      router,
-		Catalogs:    catalogs,
-		ShardID:     shardmap.MetaID,
-		Ref:         testRef{global: func() *Processor { return global.proc }, history: adjudicator.NewCommitHistory(0)},
+		Storage:       instrumentedStorage{meta},
+		Journal:       meta.log,
+		Adjudicator:   &testAdjudicator{Adjudicator: meta.adj},
+		Clock:         clk,
+		Metrics:       m,
+		Router:        router,
+		Catalogs:      catalogs,
+		ShardID:       shardmap.MetaID,
+		Ref:           testRef{global: func() *Processor { return global.proc }, history: adjudicator.NewCommitHistory(0)},
+		PendingAudits: NewPendingAudits(),
 	})
 	if err != nil {
 		t.Fatalf("start multi query processor: %v", err)

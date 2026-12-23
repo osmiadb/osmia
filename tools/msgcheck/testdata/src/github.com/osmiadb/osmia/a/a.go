@@ -249,6 +249,16 @@ func typedTexts(name string, n int64, u uint64, id dberr.Ident, m dberr.Msg, ms 
 	_ = dberr.Sprintf(f)
 	_ = events.ServerStarted(m, dberr.Sprintf("%s", m), nil)
 	_ = events.Audit(m, ms, &m, nil, nil, m, nil, nil, nil, nil)
+	_ = events.Audit(m, ms, &m, nil, nil, m, nil, nil, nil, &u)
+	badU := uint64(v.AsInt64())
+	_ = events.Audit(m, ms, &m, nil, nil, m, nil, nil, nil, &badU) // want `is not the data of a value`
+	badPtr := &badU
+	_ = events.Audit(m, ms, &m, nil, nil, m, nil, nil, nil, badPtr) // want `is not the data of a value`
+	badFn := func() *uint64 { x := uint64(v.AsInt64()); return &x }
+	_ = events.Audit(m, ms, &m, nil, nil, m, nil, nil, nil, badFn()) // want `is not the data of a value`
+	type optCount struct{ c *uint64 }
+	oc := optCount{c: &badU}
+	_ = events.Audit(m, ms, &m, nil, nil, m, nil, nil, nil, oc.c) // want `is not the data of a value`
 	_ = dberr.New(1, "x", dberr.FieldIdent(2, id), dberr.FieldInt(3, n), dberr.FieldUint(4, u))
 	_ = dberr.Sprintf(dberr.ConstMsg(name))               // want `the message of an error or a log line is a constant`
 	_ = dberr.Sprintf("table %s", name)                   // want `an argument of an error or a log line is a constant`

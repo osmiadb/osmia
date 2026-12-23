@@ -81,7 +81,7 @@ func readLSNError(ctx context.Context, sh *shardUnit, err error) error {
 // leading returns the Adjudicator of the term that the node leads on sh, or
 // LEADER_UNAVAILABLE when the node does not lead sh.
 func (sh *shardUnit) leading() (*adjudicator.Adjudicator, error) {
-	if adj := sh.adj.Load(); adj != nil {
+	if adj := sh.currentAdj(); adj != nil {
 		return adj, nil
 	}
 	return nil, notLeading(sh.id)
@@ -221,13 +221,12 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 	c.WaitApplied = views.Wait
 	c.Memory = n.memory
 	adj := adjudicator.Start(c)
-	sh.term = st.Term
 	if sh.proc != nil {
 		sh.proc.RecountIdempotencyRecords()
 		sh.proc.ResumeNew()
 	}
 	n.hooks.onBeforeTerm(sh)
-	sh.adj.Store(adj)
+	sh.state.Store(&termState{term: st.Term, adj: adj})
 	return nil
 }
 
@@ -235,15 +234,17 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 // shard has no Adjudicator before its Query Processor ends the requests in
 // progress, so that a request that takes its snapshot later fails too.
 func (n *Node) endTerm(sh *shardUnit) {
-	adj := sh.adj.Swap(nil)
-	if adj == nil {
+	cur := sh.state.Swap(nil)
+	if cur == nil {
 		return
 	}
+	adj := cur.adj
 	err := dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("this node stopped leading shard %s; send the request to the new leader", shardMsg(sh.id)))
 	if sh.proc != nil {
 		sh.proc.EndInProgress(err)
 	}
 	adj.StopWaiting()
+	sh.pendingAudits.Discard()
 	n.outbox.Reset(sh.id)
 	if derr := n.consumers.DetachShard(sh.id, err); derr != nil {
 		n.stopOnFailure(derr)
@@ -257,10 +258,10 @@ func (n *Node) endTerm(sh *shardUnit) {
 func (n *Node) watchLeadership(ctx context.Context, sh *shardUnit) error {
 	for {
 		st, changed := sh.log.LeaderState()
-		if sh.adj.Load() != nil && (!st.Leading || !st.Ready || st.Term != sh.term) {
+		if cur := sh.state.Load(); cur != nil && (!st.Leading || !st.Ready || st.Term != cur.term) {
 			n.endTerm(sh)
 		}
-		if sh.adj.Load() == nil && st.Leading && st.Ready {
+		if sh.state.Load() == nil && st.Leading && st.Ready {
 			current, err := n.appliedReady(ctx, sh, st, changed)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -357,7 +358,7 @@ func (a termAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, error
 // Release releases the commit of ticket in the Adjudicator of the term. The
 // Adjudicator of an ended term stopped its waits, and keeps no commit.
 func (a termAdjudicator) Release(ticket logentry.Ticket) {
-	if adj := a.sh.adj.Load(); adj != nil {
+	if adj := a.sh.currentAdj(); adj != nil {
 		adj.Release(ticket)
 	}
 }
@@ -365,7 +366,7 @@ func (a termAdjudicator) Release(ticket logentry.Ticket) {
 // StopWaiting stops the waits of the term. The node stopped the waits of
 // each ended term.
 func (a termAdjudicator) StopWaiting() []context.Context {
-	if adj := a.sh.adj.Load(); adj != nil {
+	if adj := a.sh.currentAdj(); adj != nil {
 		return adj.StopWaiting()
 	}
 	return nil
@@ -375,8 +376,17 @@ func (a termAdjudicator) StopWaiting() []context.Context {
 // node does not lead the shard: the term that answered a commit stopped its
 // waits.
 func (a termAdjudicator) Stopped() <-chan struct{} {
-	if adj := a.sh.adj.Load(); adj != nil {
+	if adj := a.sh.currentAdj(); adj != nil {
 		return adj.Stopped()
+	}
+	return closedChan
+}
+
+// StoppedFor returns the stop channel of term if term is still the active term
+// installed on the shard, or a closed channel otherwise.
+func (a termAdjudicator) StoppedFor(term logentry.Term) <-chan struct{} {
+	if cur := a.sh.state.Load(); cur != nil && cur.term == term {
+		return cur.adj.Stopped()
 	}
 	return closedChan
 }
@@ -384,7 +394,7 @@ func (a termAdjudicator) Stopped() <-chan struct{} {
 // LeaderTime returns the leader time of the term, or of the clock of the
 // terms of the node while it does not lead the shard.
 func (a termAdjudicator) LeaderTime() time.Time {
-	if adj := a.sh.adj.Load(); adj != nil {
+	if adj := a.sh.currentAdj(); adj != nil {
 		return adj.LeaderTime()
 	}
 	return a.n.termClock(time.Time{}).Now()
@@ -393,7 +403,7 @@ func (a termAdjudicator) LeaderTime() time.Time {
 // NewV7 returns a UUID of the term, or of the clock of the terms of the node
 // while it does not lead the shard.
 func (a termAdjudicator) NewV7() uuid.UUID {
-	if adj := a.sh.adj.Load(); adj != nil {
+	if adj := a.sh.currentAdj(); adj != nil {
 		return adj.NewV7()
 	}
 	return a.n.termClock(time.Time{}).NewV7()
@@ -405,7 +415,7 @@ func (a termAdjudicator) NewV7() uuid.UUID {
 // and it returns at once: the read of the leadership of the request
 // decides whether the request runs.
 func (a termAdjudicator) WaitRefTickets(ctx context.Context, tn keyspace.Tenant) error {
-	adj := a.sh.adj.Load()
+	adj := a.sh.currentAdj()
 	if adj == nil {
 		return nil
 	}
@@ -415,7 +425,7 @@ func (a termAdjudicator) WaitRefTickets(ctx context.Context, tn keyspace.Tenant)
 // WaitAllRefTickets waits for the tickets of every tenant of the term, as
 // WaitRefTickets does for one.
 func (a termAdjudicator) WaitAllRefTickets(ctx context.Context) error {
-	adj := a.sh.adj.Load()
+	adj := a.sh.currentAdj()
 	if adj == nil {
 		return nil
 	}
@@ -449,7 +459,7 @@ func (n *Node) waitShardApplied(ctx context.Context, sh *shardUnit) error {
 
 func (n *Node) waitShardCatalogApplied(ctx context.Context, sh *shardUnit) error {
 	target := sh.log.CommittedLSN()
-	if adj := sh.adj.Load(); adj != nil {
+	if adj := sh.currentAdj(); adj != nil {
 		target = max(target, adj.CatalogLSN())
 	}
 	return n.waitShardAppliedLSN(ctx, sh, target)
@@ -457,7 +467,7 @@ func (n *Node) waitShardCatalogApplied(ctx context.Context, sh *shardUnit) error
 
 func (n *Node) waitShardAppliedLSN(ctx context.Context, sh *shardUnit, target logentry.LSN) error {
 	var stopped <-chan struct{}
-	if adj := sh.adj.Load(); adj != nil {
+	if adj := sh.currentAdj(); adj != nil {
 		stopped = adj.Stopped()
 	}
 	select {

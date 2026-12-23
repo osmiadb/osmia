@@ -21,15 +21,19 @@ import (
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
 
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
+	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -165,6 +169,136 @@ func TestOutcomeOfHandlesAuthCodes(t *testing.T) {
 	}
 	if _, _, _, err := outcomeOf(connect.NewError(connect.CodeInvalidArgument, "bad")); err != nil {
 		t.Fatalf("local non-remote error unexpectedly failed outcomeOf: %v", err)
+	}
+}
+
+func TestCheckServerRunDetectsTokenLeaksInAllSurfaces(t *testing.T) {
+	hasEL1 := func(vs []history.Violation, substr string) bool {
+		for _, v := range vs {
+			if v.Invariant == "EL-1" && strings.Contains(v.Message, substr) {
+				return true
+			}
+		}
+		return false
+	}
+	mkDir := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "data", serverWALDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	// Case 1: token planted in res.History (before Keep writes history.jsonl).
+	dir1 := mkDir(t)
+	res1 := &Result{
+		Seed:     1,
+		LogLayer: ServerLogLayer,
+		Scenes:   check.Scenes{},
+		History: []history.Event{{
+			Index: 0,
+			Kind: history.InvokeRequestEvent{
+				Request: history.Request{
+					Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 'osmia_tok_HISTLEAK'"}},
+				},
+			},
+		}},
+	}
+	if err := checkServerRun(t.Context(), dir1, filepath.Join(dir1, "data"), res1, false, false, workload.LifeEnds{}, nil, opt.None[uint64](), authIdentity{}, sqlmodel.DefaultTenantLayout()); err != nil {
+		t.Fatalf("checkServerRun (history leak): %v", err)
+	}
+	if !hasEL1(res1.Violations, `history "`) {
+		t.Fatalf("history token leak not detected; violations = %+v", res1.Violations)
+	}
+
+	// Case 2: token planted in a file inside dir.
+	dir2 := mkDir(t)
+	if err := os.WriteFile(filepath.Join(dir2, "life-0.spec.json"), []byte(`{"leak":"osmia_tok_DIRLEAK"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res2 := &Result{Seed: 1, LogLayer: ServerLogLayer, Scenes: check.Scenes{}}
+	if err := checkServerRun(t.Context(), dir2, filepath.Join(dir2, "data"), res2, false, false, workload.LifeEnds{}, nil, opt.None[uint64](), authIdentity{}, sqlmodel.DefaultTenantLayout()); err != nil {
+		t.Fatalf("checkServerRun (dir leak): %v", err)
+	}
+	if !hasEL1(res2.Violations, "life-0.spec.json") {
+		t.Fatalf("dir file token leak not detected; violations = %+v", res2.Violations)
+	}
+
+	// Case 3: token planted in logLines.
+	dir3 := mkDir(t)
+	res3 := &Result{Seed: 1, LogLayer: ServerLogLayer, Scenes: check.Scenes{}}
+	logs := []check.LogLine{{Event: "audit", Text: `{"event":"audit","statement":"osmia_tok_LOGLEAK"}`}}
+	if err := checkServerRun(t.Context(), dir3, filepath.Join(dir3, "data"), res3, false, false, workload.LifeEnds{}, logs, opt.None[uint64](), authIdentity{}, sqlmodel.DefaultTenantLayout()); err != nil {
+		t.Fatalf("checkServerRun (log leak): %v", err)
+	}
+	if !hasEL1(res3.Violations, `the server log line 0 (event "audit") holds osmia_tok_`) {
+		t.Fatalf("log token leak not detected via surfaces.Logs; violations = %+v", res3.Violations)
+	}
+	if !slices.ContainsFunc(res3.Violations, func(v history.Violation) bool {
+		return v.Invariant == "EL-1" && strings.HasSuffix(v.Message, `the server log line 0 (event "audit") holds osmia_tok_`)
+	}) {
+		t.Fatalf("CheckTokenLeaks(surfaces.Logs) did not report exact log leak; violations = %+v", res3.Violations)
+	}
+
+	// Case 4: token planted in res.Consumes.
+	dir4 := mkDir(t)
+	res4 := &Result{
+		Seed:     1,
+		LogLayer: ServerLogLayer,
+		Scenes:   check.Scenes{},
+		Consumes: []history.ConsumeRecord{{
+			Index:    0,
+			Kind:     history.ConsumeDisconnect,
+			Consumer: "c_osmia_tok_CONSUMELEAK",
+		}},
+	}
+	if err := checkServerRun(t.Context(), dir4, filepath.Join(dir4, "data"), res4, false, false, workload.LifeEnds{}, nil, opt.None[uint64](), authIdentity{}, sqlmodel.DefaultTenantLayout()); err != nil {
+		t.Fatalf("checkServerRun (consumes leak): %v", err)
+	}
+	if !hasEL1(res4.Violations, `consumes "`) {
+		t.Fatalf("consumes token leak not detected; violations = %+v", res4.Violations)
+	}
+
+	// Case 5: token planted in a committed WAL entry (scanned via surfaces.Commits).
+	dir5 := mkDir(t)
+	walDir := filepath.Join(dir5, "data", serverWALDir)
+	cl, err := commitlog.Open(vfs.OS{}, walDir, commitlog.Options{})
+	if err != nil {
+		t.Fatalf("open commitlog: %v", err)
+	}
+	sh, err := cl.Shard(shardmap.GlobalID)
+	if err != nil {
+		_ = cl.Close()
+		t.Fatalf("commitlog shard: %v", err)
+	}
+	data, err := logentry.EncodeEntry(logentry.Entry{
+		LSN:        1,
+		LeaderTime: time.Unix(1000, 0).UTC(),
+		Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("k"), Value: []byte("osmia_tok_COMMITLEAK")}},
+	})
+	if err != nil {
+		_ = cl.Close()
+		t.Fatalf("EncodeEntry: %v", err)
+	}
+	tk, err := sh.Append(t.Context(), data)
+	if err != nil {
+		_ = cl.Close()
+		t.Fatalf("Append: %v", err)
+	}
+	if err := sh.WaitCommitted(t.Context(), tk); err != nil {
+		_ = cl.Close()
+		t.Fatalf("WaitCommitted: %v", err)
+	}
+	if err := cl.Close(); err != nil {
+		t.Fatalf("close commitlog: %v", err)
+	}
+	res5 := &Result{Seed: 1, LogLayer: ServerLogLayer, Scenes: check.Scenes{}}
+	if err := checkServerRun(t.Context(), dir5, filepath.Join(dir5, "data"), res5, false, false, workload.LifeEnds{}, nil, opt.None[uint64](), authIdentity{}, sqlmodel.DefaultTenantLayout()); err != nil {
+		t.Fatalf("checkServerRun (commits leak): %v", err)
+	}
+	if !hasEL1(res5.Violations, `commits "`) {
+		t.Fatalf("commits token leak not detected via surfaces.Commits; violations = %+v", res5.Violations)
 	}
 }
 

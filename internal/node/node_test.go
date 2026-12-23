@@ -227,7 +227,7 @@ func waitTestShardApplied(t *testing.T, sh *shardUnit, target logentry.LSN) {
 func waitTestShardCatalogApplied(t *testing.T, sh *shardUnit) {
 	t.Helper()
 	target := sh.log.CommittedLSN()
-	if adj := sh.adj.Load(); adj != nil {
+	if adj := sh.currentAdj(); adj != nil {
 		target = max(target, adj.CatalogLSN())
 	}
 	waitTestShardApplied(t, sh, target)

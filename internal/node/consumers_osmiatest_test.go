@@ -85,7 +85,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 		if again.DeliverCount != 2 || again.Receipt == first.Receipt {
 			t.Fatalf("after ack_wait the worker got %+v, want a second delivery", again)
 		}
-		st, err := sh.adj.Load().ConsumerState(t.Context(), id)
+		st, err := sh.currentAdj().ConsumerState(t.Context(), id)
 		if err != nil || !st.Loaded || !st.NextDue.IsSome() {
 			t.Fatalf("the state of the deliveries is %+v, %v, want loaded with a next deadline", st, err)
 		}

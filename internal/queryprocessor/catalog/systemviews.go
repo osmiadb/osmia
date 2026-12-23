@@ -3,6 +3,7 @@ package catalog
 import (
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // SystemViewSource is where a system view reads its rows.
@@ -156,3 +157,8 @@ func withSource(s SystemViewSpec, source SystemViewSource) SystemViewSpec {
 
 // SystemViewSpecOf returns the spec of the system view v.
 func SystemViewSpecOf(v systemviews.View) SystemViewSpec { return systemViewSpecs.Get(v) }
+
+// SystemViewValidName returns the validated identifier name of system view v.
+func SystemViewValidName(v systemviews.View) (types.ValidName, error) {
+	return types.ParseName("system view", v.Name())
+}

@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/mem"
 )
@@ -94,6 +95,14 @@ func TestATermThatEndsBeforeItsApplyDoesNotStart(t *testing.T) {
 		l.set(journal.LeaderState{Term: 3})
 		synctest.Wait()
 		entries, _ := sizedEntries(t, 1)
+		var startedTerms []logentry.Term
+		termHook := func(s *shardUnit) {
+			if s == sh {
+				st, _ := sh.log.LeaderState()
+				startedTerms = append(startedTerms, st.Term)
+			}
+		}
+		n.hooks.beforeTerm.Store(&termHook)
 		ticket, err := l.Append(t.Context(), entries[0])
 		if err != nil {
 			t.Fatal(err)
@@ -102,8 +111,8 @@ func TestATermThatEndsBeforeItsApplyDoesNotStart(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if sh.adj.Load() != nil || sh.term != 1 {
-			t.Fatalf("after the term 2 ended before its apply, the shard leads term %d (Adjudicator %t), want no term after term 1", sh.term, sh.adj.Load() != nil)
+		if sh.state.Load() != nil || len(startedTerms) != 0 {
+			t.Fatalf("after the term 2 ended before its apply, the shard state is %v (started terms %v), want nil and no started terms", sh.state.Load(), startedTerms)
 		}
 
 		var queried error
@@ -117,8 +126,9 @@ func TestATermThatEndsBeforeItsApplyDoesNotStart(t *testing.T) {
 		l.set(journal.LeaderState{Term: 4, Leading: true, Ready: true, ReadyLSN: ticket.LSN()})
 		synctest.Wait()
 		n.hooks.beforeTerm.Store(nil)
-		if sh.adj.Load() == nil || sh.term != 4 {
-			t.Fatalf("the shard leads term %d (Adjudicator %t), want term 4", sh.term, sh.adj.Load() != nil)
+		cur := sh.state.Load()
+		if cur == nil || cur.term != 4 {
+			t.Fatalf("the shard leads %+v, want term 4", cur)
 		}
 		if queried != nil {
 			t.Errorf("a query when the term starts, before the Adjudicator serves it = %v, want nil", queried)

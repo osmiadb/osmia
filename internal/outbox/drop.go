@@ -58,6 +58,10 @@ type DropTarget struct {
 	Tenant         keyspace.Tenant
 	Target         opt.Val[ids.ObjectID]
 	DiskFullPolicy commitrequest.DiskFullPolicy
+	// OnUnknownDiscard, when non-nil, is passed to CommitPolicy for discard
+	// requests so a committer can defer audit emission until the entry applies
+	// in the issuing term.
+	OnUnknownDiscard func(shardID ids.ShardID, count uint64)
 }
 
 // ShardDiscardCount is the number of the events that a DROP OUTBOX discarded
@@ -78,8 +82,8 @@ type dropRun struct {
 }
 
 // Drop discards the undelivered events of EMIT ASYNC INTO that target names,
-// and returns the number of the events that it discarded on each shard where
-// it discarded any.
+// and returns the confirmed-committed discard count for each shard where it
+// discarded any (preserving non-zero counts on partial failure).
 func (e *Engine) Drop(ctx context.Context, target DropTarget) ([]ShardDiscardCount, error) {
 	run := &dropRun{e: e, d: target}
 	var err error
@@ -88,10 +92,7 @@ func (e *Engine) Drop(ctx context.Context, target DropTarget) ([]ShardDiscardCou
 	} else {
 		err = run.dropFrom(ctx)
 	}
-	if err != nil {
-		return nil, err
-	}
-	return run.counts, nil
+	return run.counts, err
 }
 
 // dropFrom discards the events of the sender of d on its shard.
@@ -231,6 +232,19 @@ func (r *dropRun) add(id ids.ShardID, n uint64) {
 	r.counts = append(r.counts, ShardDiscardCount{ShardID: id, Count: n})
 }
 
+func (r *dropRun) countOf(id ids.ShardID) uint64 {
+	if i := slices.IndexFunc(r.counts, func(c ShardDiscardCount) bool { return c.ShardID == id }); i >= 0 {
+		return r.counts[i].Count
+	}
+	return 0
+}
+
+func (r *dropRun) remove(id ids.ShardID) {
+	if i := slices.IndexFunc(r.counts, func(c ShardDiscardCount) bool { return c.ShardID == id }); i >= 0 {
+		r.counts = slices.Delete(r.counts, i, i+1)
+	}
+}
+
 // CommitPolicy controls how ShardCommitter handles the outcomes of one
 // DROP OUTBOX commit attempt.
 type CommitPolicy struct {
@@ -242,6 +256,12 @@ type CommitPolicy struct {
 	Unknown func(error) error
 	// DiskFullPolicy is stamped on the commit request built for each attempt.
 	DiskFullPolicy commitrequest.DiskFullPolicy
+	// DeferUnknownDiscard, when non-nil, is called with the discarded count of
+	// an Unknown discard commit right before registering it in the shard's
+	// pending-audit queue. It returns the settlement callback invoked with
+	// applied=true if the entry applies in the issuing term, or applied=false
+	// if the issuing term stops or discards the pending entry.
+	DeferUnknownDiscard func(unknown uint64) func(applied bool)
 }
 
 // commit commits the request of the operation op on sh, and returns its
@@ -249,6 +269,22 @@ type CommitPolicy struct {
 // the groups that the senders keep, because the entry can have removed some
 // of them, and wakes the upkeep, which retires their records.
 func (r *dropRun) commit(ctx context.Context, sh Shard, op commitrequest.StreamOp) (commitrequest.Answer, error) {
+	var deferUnknown func(uint64) func(bool)
+	if _, isDrop := op.(commitrequest.OutboxDrop); isDrop && r.d.OnUnknownDiscard != nil {
+		sid := sh.ID()
+		confirmed := r.countOf(sid)
+		fn := r.d.OnUnknownDiscard
+		deferUnknown = func(unknown uint64) func(bool) {
+			r.remove(sid)
+			return func(applied bool) {
+				if applied {
+					fn(sid, confirmed+unknown)
+				} else if confirmed > 0 {
+					fn(sid, confirmed)
+				}
+			}
+		}
+	}
 	ans, err := r.e.committer.CommitDrop(ctx, sh.ID(), op, CommitPolicy{
 		Aborted: func(commitrequest.Answer) error {
 			// The request did not run, so it is safe to send again.
@@ -272,9 +308,15 @@ func (r *dropRun) commit(ctx context.Context, sh Shard, op commitrequest.StreamO
 			}
 			return err
 		},
-		DiskFullPolicy: r.d.DiskFullPolicy,
+		DiskFullPolicy:      r.d.DiskFullPolicy,
+		DeferUnknownDiscard: deferUnknown,
 	})
 	if err != nil {
+		if ans.OutboxDiscarded > 0 {
+			r.e.gate.Invalidate()
+			r.e.WakeUpkeep()
+			r.add(sh.ID(), ans.OutboxDiscarded)
+		}
 		return commitrequest.Answer{}, r.failed(err)
 	}
 	return ans, nil

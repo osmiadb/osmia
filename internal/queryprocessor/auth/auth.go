@@ -44,6 +44,7 @@ type LivePrincipal struct {
 	verified uint8
 	p        authz.Principal
 	snap     authz.Snapshot
+	direct   []authz.RoleName
 	expanded []authz.RoleName
 }
 
@@ -58,6 +59,15 @@ func (lp LivePrincipal) Principal() authz.Principal {
 		return authz.Principal{}
 	}
 	return lp.p
+}
+
+// DirectRoles returns a clone of the direct live roles of lp against the
+// snapshot used to verify lp.
+func (lp LivePrincipal) DirectRoles() []authz.RoleName {
+	if !lp.Valid() {
+		return nil
+	}
+	return slices.Clone(lp.direct)
 }
 
 // ExpandedRoles returns a clone of the effective roles expanded against the
@@ -105,17 +115,20 @@ func VerifyLiveCredential(p authz.Principal, now time.Time, snap authz.Snapshot)
 		if snap.AuthEnabled() {
 			return LivePrincipal{}, newAuthFailure(authfailures.TokenMissing)
 		}
+		direct := slices.Clone(p.Roles())
 		return LivePrincipal{
 			verified: liveVerified,
 			p:        p,
 			snap:     snap,
-			expanded: slices.Clone(snap.ExpandRoles(p.Roles())),
+			direct:   direct,
+			expanded: slices.Clone(snap.ExpandRoles(direct)),
 		}, nil
 	}
 	cred, ok := p.Credential().Get()
 	if !ok {
 		return LivePrincipal{}, newAuthFailure(authfailures.TokenMissing)
 	}
+	directRoles := p.Roles()
 	af := cred.Match(authz.CredentialCases[*AuthFailureError]{
 		StaticToken: func(s authz.StaticTokenCredential) *AuthFailureError {
 			entry, found := snap.TokenByID(s.ID)
@@ -125,6 +138,7 @@ func VerifyLiveCredential(p authz.Principal, now time.Time, snap authz.Snapshot)
 			if exp, hasExp := entry.ExpiresAt.Get(); hasExp && !now.Before(exp) {
 				return newAuthFailure(authfailures.TokenExpired)
 			}
+			directRoles = []authz.RoleName{entry.Role}
 			return nil
 		},
 		JWT: func(authz.JWTCredential) *AuthFailureError {
@@ -141,7 +155,8 @@ func VerifyLiveCredential(p authz.Principal, now time.Time, snap authz.Snapshot)
 		verified: liveVerified,
 		p:        p,
 		snap:     snap,
-		expanded: slices.Clone(snap.ExpandRoles(p.Roles())),
+		direct:   slices.Clone(directRoles),
+		expanded: slices.Clone(snap.ExpandRoles(directRoles)),
 	}, nil
 }
 

@@ -57,7 +57,7 @@ func commitAsProcessor(t *testing.T, n *Node, sh *shardUnit, req commitrequest.R
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit on shard %q = %+v, %v", sh.id, ans, err)
 	}
-	sh.adj.Load().Release(ans.Ticket)
+	sh.currentAdj().Release(ans.Ticket)
 }
 
 // A change of the catalog that adds a Consumer that starts at the earliest
@@ -170,13 +170,13 @@ func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 		n.hooks.afterApply.Store(&hook)
 		var eid [16]byte
 		eid[0] = 0x03
-		ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), DiskFullPolicy: commitrequest.DiskFullAllowInternal, StreamOps: []commitrequest.StreamOp{
+		ans, err := sh.currentAdj().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), DiskFullPolicy: commitrequest.DiskFullAllowInternal, StreamOps: []commitrequest.StreamOp{
 			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: consumerupkeep.AdjudicatorLimits(def.Limits()), Event: logentry.StreamEvent{EventID: eid, HasTenant: true, TenantTypeID: testTenantType, Tenant: b, Payload: logentry.NewEventBytes([]byte("held"))}},
 		}})
 		if err != nil || ans.Kind != commitrequest.Committed || ans.LSN != held {
 			t.Fatalf("the commit of the held entry = %+v, %v, want committed at LSN %d", ans, err, held)
 		}
-		sh.adj.Load().Release(ans.Ticket)
+		sh.currentAdj().Release(ans.Ticket)
 		<-paused
 		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: held, BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()), StreamOps: []commitrequest.StreamOp{
 			commitrequest.StreamTruncate{Stream: id, Tenant: keyspace.ForTenant(ids.TenantTypeID(testTenantType), a)},

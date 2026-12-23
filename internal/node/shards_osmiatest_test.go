@@ -144,7 +144,7 @@ func TestCatalogSyncerDoesNotCommitDuplicateCatalogVersionAfterCanceledWait(t *t
 			writes = append(writes, commitrequest.Point(p.Key))
 		}
 	}
-	ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{
+	ans, err := sh.currentAdj().Commit(t.Context(), commitrequest.Request{
 		Snapshot:           sh.log.CommittedLSN(),
 		Writes:             writes,
 		Mutations:          muts,

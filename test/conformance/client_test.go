@@ -135,6 +135,8 @@ type outcome struct {
 	response string
 	// code is the code of the error, or 0 when the call succeeded.
 	code connect.Code
+	// message is the Connect error message, or "" when the call succeeded.
+	message string
 	// reason and metadata are from the google.rpc.ErrorInfo of the error.
 	// They are empty when the error has none.
 	reason   string
@@ -175,6 +177,7 @@ func outcomeOf(t *testing.T, method string, res proto.Message, err error) outcom
 	}
 	outputCheck.checkError(t, method, ce)
 	o.code = ce.Code()
+	o.message = ce.Message()
 	for _, d := range ce.Details() {
 		m, err := connectproto.UnmarshalErrorDetail(d)
 		if err != nil {

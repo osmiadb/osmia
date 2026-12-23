@@ -209,7 +209,7 @@ func startOn(ctx context.Context, log journal.Log, views *statemachine.Views, c 
 		ShardID:       "shard_1",
 		ShardMapEpoch: func() ids.ShardMapEpoch { return 1 },
 	})
-	return Start(ctx, Config{Storage: state, Journal: log, Adjudicator: &testAdjudicator{Adjudicator: adj}, Clock: c, Metrics: metrics})
+	return Start(ctx, Config{Storage: state, Journal: log, Adjudicator: &testAdjudicator{Adjudicator: adj}, Clock: c, Metrics: metrics, PendingAudits: NewPendingAudits()})
 }
 
 // stateViews is the State Machine as the Query Processor asks it for
@@ -238,6 +238,11 @@ type testAdjudicator struct {
 	// fenceErr, when it is not nil, is the failure of each TenantFence, as
 	// on a node that does not lead the shard.
 	fenceErr error
+}
+
+// StoppedFor returns the single-term test Adjudicator's stop channel.
+func (a *testAdjudicator) StoppedFor(logentry.Term) <-chan struct{} {
+	return a.Stopped()
 }
 
 // TenantFence fails with fenceErr when it is not nil, and returns the fence

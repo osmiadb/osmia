@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/serverexitcodes"
@@ -207,4 +208,41 @@ func WithTraceID(ctx context.Context, id string) context.Context {
 func TraceID(ctx context.Context) (string, bool) {
 	id, ok := ctx.Value(traceIDKey{}).(string)
 	return id, ok
+}
+
+// TraceIDName wraps a validated 32-lowercase-hex-digit non-zero W3C trace ID
+// for safe embedding in errors and audit logs.
+type TraceIDName struct {
+	s string
+}
+
+// IdentName returns the trace ID text.
+func (t TraceIDName) IdentName() string { return t.s }
+
+// TraceIDMsg returns the trace ID of ctx as a dberr.Msg when ctx holds a valid
+// 32-lowercase-hex-digit non-zero W3C trace ID.
+func TraceIDMsg(ctx context.Context) (dberr.Msg, bool) {
+	id, ok := TraceID(ctx)
+	if !ok || !isValidTraceID(id) {
+		return dberr.Msg{}, false
+	}
+	return dberr.Sprintf("%s", dberr.IdentOf(TraceIDName{s: id})), true
+}
+
+func isValidTraceID(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	allZero := true
+	for i := range len(s) {
+		c := s[i]
+		if ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') {
+			if c != '0' {
+				allZero = false
+			}
+			continue
+		}
+		return false
+	}
+	return !allZero
 }

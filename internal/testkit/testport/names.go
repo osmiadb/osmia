@@ -136,6 +136,7 @@ const (
 	CpartReadSkipsChecksums                   = "cpart_read_skips_checksums"
 	CpartUnlinkedWhilePinned                  = "cpart_unlinked_while_pinned"
 	AuthSkipsLinkSelect                       = "auth_skips_link_select"
+	AuthReplaySkipsPrivilege                  = "auth_replay_skips_privilege"
 	SysviewIgnoresScope                       = "sysview_ignores_scope"
 
 	// The scenes.

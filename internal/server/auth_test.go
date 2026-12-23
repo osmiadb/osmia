@@ -592,6 +592,7 @@ func TestEvictionDuringRequestTenantReturnsAuthErrorNotInternal(t *testing.T) {
 			Adjudicator:   stubLeaderAdj{clk: clk},
 			Clock:         clk,
 			SkipBootstrap: true,
+			PendingAudits: queryprocessor.NewPendingAudits(),
 		})
 		if err != nil {
 			t.Fatalf("queryprocessor.Start: %v", err)
@@ -936,6 +937,7 @@ func TestTenantScopedEntryCapReturnsPermissionDeniedBeforeObjectLookup(t *testin
 			Adjudicator:   stubLeaderAdj{clk: clk},
 			Clock:         clk,
 			SkipBootstrap: true,
+			PendingAudits: queryprocessor.NewPendingAudits(),
 		})
 		if err != nil {
 			t.Fatal(err)

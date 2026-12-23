@@ -292,14 +292,15 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 			adj = ticketAdjudicator{Adjudicator: adj, raw: rawAdj, storage: state, before: c.ticketWait}
 		}
 		proc, err := Start(t.Context(), Config{
-			Storage:     storage,
-			Journal:     log,
-			Adjudicator: adj,
-			Clock:       clk,
-			Router:      router,
-			Catalogs:    catalog.NewVersions(),
-			ShardID:     ids.ShardID(id),
-			Ref:         ref,
+			Storage:       storage,
+			Journal:       log,
+			Adjudicator:   adj,
+			Clock:         clk,
+			Router:        router,
+			Catalogs:      catalog.NewVersions(),
+			ShardID:       ids.ShardID(id),
+			Ref:           ref,
+			PendingAudits: NewPendingAudits(),
 		})
 		if err != nil {
 			t.Fatalf("Start(%s): %v", id, err)

@@ -343,23 +343,25 @@ func TestDropOutboxChecksItsStatement(t *testing.T) {
 		step("CREATE SCHEDULE tick WITH (cron = '0 * * * *')"),
 	)
 	ev, q, g := ids.ObjectID(metaObjectID(t, e, "ev")), ids.ObjectID(metaObjectID(t, e, "q")), ids.ObjectID(metaObjectID(t, e, "g"))
-	tenantOf := func(typ, id string) keyspace.Tenant {
+	tenantKeyOf := func(typ, id string) (keyspace.Tenant, tenant.Key) {
 		k, err := e.query.ResolveTenant(t.Context(), typ, id, dberr.Sprintf("the tenant of the test"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		return keyspace.ForTenant(k.TypeID(), id)
+		return keyspace.ForTenant(k.TypeID(), id), k
 	}
+	acme, acmeKey := tenantKeyOf("tk_string", "acme")
+	seven, sevenKey := tenantKeyOf("tk_int64", "7")
 	e.router.dropped = []ShardDiscardCount{{ShardID: "shard_1", Count: 2}, {ShardID: "global", Count: 3}}
 	for _, c := range []struct {
 		sql    string
 		params ParamMap
 		want   OutboxDrop
 	}{
-		{"DROP OUTBOX TO TENANT tk_string 'acme'", nil, OutboxDrop{To: true, Tenant: tenantOf("tk_string", "acme"), DiskFullPolicy: commitrequest.DiskFullAdmitClient}},
-		{"DROP OUTBOX TO TENANT public.tk_string 'acme' ON ev", nil, OutboxDrop{To: true, Tenant: tenantOf("tk_string", "acme"), Target: opt.Some(ev), DiskFullPolicy: commitrequest.DiskFullAdmitClient}},
-		{"DROP OUTBOX FROM TENANT tk_int64 $p1 ON q", paramsOf(types.Int64Value(7)), OutboxDrop{Tenant: tenantOf("tk_int64", "7"), Target: opt.Some(q), DiskFullPolicy: commitrequest.DiskFullAdmitClient}},
-		{"DROP OUTBOX FROM TENANT tk_string CAST('ac' || 'me' AS tk_string)", nil, OutboxDrop{Tenant: tenantOf("tk_string", "acme"), DiskFullPolicy: commitrequest.DiskFullAdmitClient}},
+		{"DROP OUTBOX TO TENANT tk_string 'acme'", nil, OutboxDrop{To: true, Tenant: acme, TenantKey: acmeKey, DiskFullPolicy: commitrequest.DiskFullAdmitClient}},
+		{"DROP OUTBOX TO TENANT public.tk_string 'acme' ON ev", nil, OutboxDrop{To: true, Tenant: acme, TenantKey: acmeKey, Target: opt.Some(ev), DiskFullPolicy: commitrequest.DiskFullAdmitClient}},
+		{"DROP OUTBOX FROM TENANT tk_int64 $p1 ON q", paramsOf(types.Int64Value(7)), OutboxDrop{Tenant: seven, TenantKey: sevenKey, Target: opt.Some(q), DiskFullPolicy: commitrequest.DiskFullAdmitClient}},
+		{"DROP OUTBOX FROM TENANT tk_string CAST('ac' || 'me' AS tk_string)", nil, OutboxDrop{Tenant: acme, TenantKey: acmeKey, DiskFullPolicy: commitrequest.DiskFullAdmitClient}},
 		{"DROP OUTBOX TO GLOBAL ON g", nil, OutboxDrop{To: true, Target: opt.Some(g), DiskFullPolicy: commitrequest.DiskFullAdmitClient}},
 		{"DROP OUTBOX FROM GLOBAL", nil, OutboxDrop{DiskFullPolicy: commitrequest.DiskFullAdmitClient}},
 	} {
@@ -368,8 +370,16 @@ func TestDropOutboxChecksItsStatement(t *testing.T) {
 		if err != nil || res != (ControlResult{Count: 5, Changed: true}) {
 			t.Errorf("%s = %+v, %v, want the count 5", c.sql, res, err)
 		}
-		if len(e.router.drops) != 1 || e.router.drops[0] != c.want {
-			t.Errorf("%s discarded %+v, want %+v", c.sql, e.router.drops, c.want)
+		if len(e.router.drops) != 1 {
+			t.Errorf("%s discarded %+v, want 1 drop %+v", c.sql, e.router.drops, c.want)
+			continue
+		}
+		got := e.router.drops[0]
+		if got.OnUnknownDiscard == nil {
+			t.Errorf("%s did not wire OnUnknownDiscard", c.sql)
+		}
+		if got.To != c.want.To || got.Tenant != c.want.Tenant || got.TenantKey != c.want.TenantKey || got.Target != c.want.Target || got.DiskFullPolicy != c.want.DiskFullPolicy {
+			t.Errorf("%s discarded %+v, want %+v", c.sql, got, c.want)
 		}
 	}
 	e.router.dropped = nil

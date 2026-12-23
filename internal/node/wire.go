@@ -181,7 +181,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 			return target, nil
 		},
 		AppendedLSN: func() logentry.LSN {
-			if adj := n.global.adj.Load(); adj != nil {
+			if adj := n.global.currentAdj(); adj != nil {
 				return adj.AppendedLSN()
 			}
 			return 0
@@ -244,7 +244,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 				}
 				return adj.LeaderTime(), nil
 			},
-			HasLeader:   func() bool { return sh.adj.Load() != nil },
+			HasLeader:   func() bool { return sh.currentAdj() != nil },
 			WaitApplied: func(ctx context.Context) error { return n.waitShardApplied(ctx, sh) },
 		}
 		consumerShards[i] = consumerupkeep.Shard{

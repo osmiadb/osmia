@@ -1,12 +1,16 @@
 package queryprocessor
 
 import (
+	"context"
 	"crypto/sha256"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // Idempotency is the idempotency key of a batch, and what the record of the
@@ -27,47 +31,80 @@ type Idempotency struct {
 // keyOfBatch is the idempotency key state of a batch run.
 type keyOfBatch struct {
 	Idempotency
-	record   []byte
-	kind     idempotency.RecordKind
-	fence    fencetoken.Digest
-	replaced int64
-	size     int64
-	replayed bool
+	record    []byte
+	kind      idempotency.RecordKind
+	fence     fencetoken.Digest
+	privBytes []byte
+	replaced  int64
+	size      int64
+	replayed  bool
 }
 
 type keyGetter interface {
 	Get(src catalog.ReadSource, key []byte) (value []byte, found bool, err error)
+	Lookup(key []byte) (value []byte, found bool, err error)
+	Tenant() tenant.Key
 }
 
-func (p *Processor) recorded(tx keyGetter, b batchRun) (bool, error) {
+// replayPeek is the sealed result of inspecting a batch idempotency key
+// without recording an OCC read.
+type replayPeek interface{ replayPeek() }
+
+type peekNone struct{}
+
+type peekExpired struct{ rawLen int }
+
+type peekValid struct {
+	record      idempotency.Record
+	rawLen      int
+	sameRequest bool
+	fenceAllows bool
+	auth        interactive.ReplayAuthOutcome
+}
+
+func (peekNone) replayPeek()    {}
+func (peekExpired) replayPeek() {}
+func (peekValid) replayPeek()   {}
+
+func (p *Processor) peekIdempotency(ctx context.Context, tx keyGetter, b batchRun, snapCatalog logentry.LSN, fenceAllowsFn func(idempotency.Record) bool) (replayPeek, error) {
 	k := b.key
 	if k == nil {
-		return false, nil
+		return peekNone{}, nil
 	}
-	done, err := lookupIdempotency(tx, p.adj, k)
-	if (done || err != nil) && b.runs > 0 {
-		p.countConflict(kindBatch, b.limited)
-	}
-	return done, err
-}
-
-func lookupIdempotency(tx keyGetter, clock ClockSource, k *keyOfBatch) (bool, error) {
-	value, found, err := tx.Get(nil, k.record)
+	value, found, err := tx.Lookup(k.record)
 	if err != nil || !found {
-		k.replaced = 0
-		return false, err
+		return peekNone{}, err
 	}
 	r, err := idempotency.DecodeRecord(value)
 	if err != nil {
-		return false, err
+		return peekNone{}, err
 	}
-	if !r.Valid(clock.LeaderTime()) {
-		k.replaced = int64(len(k.record) + len(value))
-		return false, nil
+	rawLen := len(k.record) + len(value)
+	if !r.Valid(p.adj.LeaderTime()) {
+		return peekExpired{rawLen: rawLen}, nil
 	}
-	if r.Kind != k.kind || r.Hash != k.Hash {
-		return true, idempotency.KeyReused(r, k.kind)
+	sameReq := r.Kind == k.kind && r.Hash == k.Hash
+	fenceAllows := true
+	if fenceAllowsFn != nil {
+		fenceAllows = fenceAllowsFn(r)
 	}
-	k.replayed = true
-	return true, k.Replay(r.Response)
+	authOut, err := p.auth.checkReplayAuth(ctx, b.auth.principal(), tx.Tenant(), b.hasDDL, snapCatalog, r)
+	if err != nil {
+		return nil, err
+	}
+	return peekValid{
+		record:      r,
+		rawLen:      rawLen,
+		sameRequest: sameReq,
+		fenceAllows: fenceAllows,
+		auth:        authOut,
+	}, nil
+}
+
+func (p *Processor) replayPeeked(b batchRun, pk peekValid) (bool, error) {
+	if b.runs > 0 {
+		p.countConflict(kindBatch, b.limited)
+	}
+	b.key.replayed = true
+	return true, b.key.Replay(pk.record.Response)
 }

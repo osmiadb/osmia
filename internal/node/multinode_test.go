@@ -178,7 +178,7 @@ func (c *simCluster) lead(node sim.NodeID) *queryprocessor.Processor {
 // leadsAll reports whether n started the term of each shard.
 func (n *Node) leadsAll() bool {
 	for _, sh := range n.shards {
-		if sh.adj.Load() == nil {
+		if sh.currentAdj() == nil {
 			return false
 		}
 	}

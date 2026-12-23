@@ -185,6 +185,7 @@ var registry = []Entry{
 	{Name: CpartReadSkipsChecksums, GoIdent: "CpartReadSkipsChecksums", Kind: PortDefect, Description: "A rewrite of the Columnar Store that reads a `.cpart` file whose checksum does not match retires the file, and does not stop the process"},
 	{Name: CpartUnlinkedWhilePinned, GoIdent: "CpartUnlinkedWhilePinned", Kind: PortDefect, Description: "A view of the state does not hold the `.cpart` files of its state, so a step or a drop removes a file that the view reads"},
 	{Name: AuthSkipsLinkSelect, GoIdent: "AuthSkipsLinkSelect", Kind: PortDefect, Description: "Binding a `LINK` traversal skips recording `SELECT` on the target table"},
+	{Name: AuthReplaySkipsPrivilege, GoIdent: "AuthReplaySkipsPrivilege", Kind: PortDefect, Description: "Idempotency replay skips checking persisted required privileges against the caller"},
 	{Name: SysviewIgnoresScope, GoIdent: "SysviewIgnoresScope", Kind: PortDefect, Description: "Authorizing a `CROSS TENANT` system view skips the unbound-scope and `monitor`/`admin` checks"},
 	{Name: CpartSealed, GoIdent: "CpartSealed", Kind: PortScene, Description: "A seal of the Columnar Store installs its `.cpart` files and raises the sealed watermark"},
 	{Name: CpartRewritten, GoIdent: "CpartRewritten", Kind: PortScene, Description: "A rewrite of the Columnar Store replaces a `.cpart` file with the files of its rows that are still live"},

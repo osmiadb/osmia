@@ -24,6 +24,8 @@ import (
 //     canonical lowercase UUID string.
 //   - shardmap.ShardName: unexported string field constructed only by
 //     ShardNameOf after IsValidShardID.
+//   - logging.TraceIDName: unexported s field constructed only in
+//     TraceIDMsg after verifying 32 non-zero lowercase hexadecimal digits.
 //   - node.adminTokenPath: unexported struct constructed only inside
 //     BootstrapAdmin from filepath.Join(n.o.Dir, AdminTokenFileName), holding
 //     only the token file location and never the token value.
@@ -45,6 +47,9 @@ import (
 //   - syntax.{Ident,ObjectName,Param}: Name holds only text parsed from a
 //     name position of SQL (never a literal data value), and no code parses
 //     SQL built from a data value.
+//   - syntax.NormalizedSQL: unexported s field constructed only by
+//     NormalizeAuditDDL and StatementShape in shape.go after secret redaction
+//     and UTF-8-safe truncation to at most MaxNormalizedSQLBytes bytes.
 //   - types.Kind: uint8 enum whose IdentName returns only constant type names.
 //   - types.Type: immutable after construction; Fields returns a clone,
 //     StructOf validates field names, and NominalOf validates target names
@@ -59,39 +64,41 @@ import (
 //   - version.Version: unexported string field populated only by Current
 //     from link-time or module build metadata.
 var namedTypes = map[pkgType]string{
-	{moduleInternal + "gen/defs/functions", "Function"}:            "i",
-	{moduleInternal + "gen/defs/keys", "Kind"}:                     "i",
-	{moduleInternal + "gen/defs/operators", "Operator"}:            "i",
-	{moduleInternal + "gen/defs/reasons", "Error"}:                 "i",
-	{moduleInternal + "gen/defs/sqltypes", "Type"}:                 "i",
-	{moduleInternal + "gen/defs/statements", "Class"}:              "i",
-	{moduleInternal + "gen/defs/statements", "Kind"}:               "i",
-	{moduleInternal + "gen/defs/systemviews", "View"}:              "i",
-	{moduleInternal + "commitrequest", "PendingCategory"}:          "",
-	{moduleInternal + "fencetoken", "FenceID"}:                     "b",
-	{moduleInternal + "format/shardmap", "ShardName"}:              "s",
-	{moduleInternal + "format/keyspace/outboxkey", "TargetIdent"}:  "s",
-	{moduleInternal + "node", "adminTokenPath"}:                    "path",
-	{moduleInternal + "process/config", "NodeAddr"}:                "s",
-	{moduleInternal + "queryprocessor/access/codec", "headerName"}: "s",
-	{moduleInternal + "queryprocessor/authz", "IssuerName"}:        "s",
-	{moduleInternal + "queryprocessor/authz", "RoleName"}:          "s",
-	{moduleInternal + "queryprocessor/authz", "TokenName"}:         "s",
-	{moduleInternal + "queryprocessor/catalog", "Check"}:           "Name",
-	{moduleInternal + "queryprocessor/catalog", "Column"}:          "Name",
-	{moduleInternal + "queryprocessor/catalog", "Link"}:            "Name",
-	{moduleInternal + "queryprocessor/catalog", "ObjectKind"}:      "",
-	{moduleInternal + "queryprocessor/catalog", "PrimaryKey"}:      "Name",
-	{moduleInternal + "queryprocessor/catalog", "Unique"}:          "Name",
-	{moduleInternal + "queryprocessor/sql/syntax", "Ident"}:        "Name",
-	{moduleInternal + "queryprocessor/sql/syntax", "ObjectName"}:   "Name",
-	{moduleInternal + "queryprocessor/sql/syntax", "Param"}:        "Name",
-	{moduleInternal + "queryprocessor/types", "Kind"}:              "",
-	{moduleInternal + "queryprocessor/types", "Type"}:              "kind",
-	{moduleInternal + "queryprocessor/types", "ValidName"}:         "s",
-	{moduleInternal + "queryprocessor/types", "namePrefix"}:        "s",
-	{moduleInternal + "queryprocessor/types/tenant", "Key"}:        "id",
-	{moduleInternal + "version", "Version"}:                        "s",
+	{moduleInternal + "gen/defs/functions", "Function"}:             "i",
+	{moduleInternal + "gen/defs/keys", "Kind"}:                      "i",
+	{moduleInternal + "gen/defs/operators", "Operator"}:             "i",
+	{moduleInternal + "gen/defs/reasons", "Error"}:                  "i",
+	{moduleInternal + "gen/defs/sqltypes", "Type"}:                  "i",
+	{moduleInternal + "gen/defs/statements", "Class"}:               "i",
+	{moduleInternal + "gen/defs/statements", "Kind"}:                "i",
+	{moduleInternal + "gen/defs/systemviews", "View"}:               "i",
+	{moduleInternal + "commitrequest", "PendingCategory"}:           "",
+	{moduleInternal + "fencetoken", "FenceID"}:                      "b",
+	{moduleInternal + "format/shardmap", "ShardName"}:               "s",
+	{moduleInternal + "format/keyspace/outboxkey", "TargetIdent"}:   "s",
+	{moduleInternal + "logging", "TraceIDName"}:                     "s",
+	{moduleInternal + "node", "adminTokenPath"}:                     "path",
+	{moduleInternal + "process/config", "NodeAddr"}:                 "s",
+	{moduleInternal + "queryprocessor/access/codec", "headerName"}:  "s",
+	{moduleInternal + "queryprocessor/authz", "IssuerName"}:         "s",
+	{moduleInternal + "queryprocessor/authz", "RoleName"}:           "s",
+	{moduleInternal + "queryprocessor/authz", "TokenName"}:          "s",
+	{moduleInternal + "queryprocessor/catalog", "Check"}:            "Name",
+	{moduleInternal + "queryprocessor/catalog", "Column"}:           "Name",
+	{moduleInternal + "queryprocessor/catalog", "Link"}:             "Name",
+	{moduleInternal + "queryprocessor/catalog", "ObjectKind"}:       "",
+	{moduleInternal + "queryprocessor/catalog", "PrimaryKey"}:       "Name",
+	{moduleInternal + "queryprocessor/catalog", "Unique"}:           "Name",
+	{moduleInternal + "queryprocessor/sql/syntax", "Ident"}:         "Name",
+	{moduleInternal + "queryprocessor/sql/syntax", "NormalizedSQL"}: "s",
+	{moduleInternal + "queryprocessor/sql/syntax", "ObjectName"}:    "Name",
+	{moduleInternal + "queryprocessor/sql/syntax", "Param"}:         "Name",
+	{moduleInternal + "queryprocessor/types", "Kind"}:               "",
+	{moduleInternal + "queryprocessor/types", "Type"}:               "kind",
+	{moduleInternal + "queryprocessor/types", "ValidName"}:          "s",
+	{moduleInternal + "queryprocessor/types", "namePrefix"}:         "s",
+	{moduleInternal + "queryprocessor/types/tenant", "Key"}:         "id",
+	{moduleInternal + "version", "Version"}:                         "s",
 }
 
 // validNameCallers are the non-test packages allowed to reference

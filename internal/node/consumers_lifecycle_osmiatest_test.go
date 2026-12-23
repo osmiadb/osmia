@@ -286,7 +286,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 
 		// Confirm cold-start Adjudicator starts with Loaded == false before transitions run,
 		// and ShardDeliveringCount == 1 in KV.
-		stBefore, err := n2.global.adj.Load().ConsumerState(t.Context(), cid1)
+		stBefore, err := n2.global.currentAdj().ConsumerState(t.Context(), cid1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -299,7 +299,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
 			t.Fatal(err)
 		}
-		stAfter, err := n2.global.adj.Load().ConsumerState(t.Context(), cid1)
+		stAfter, err := n2.global.currentAdj().ConsumerState(t.Context(), cid1)
 		if err != nil {
 			t.Fatal(err)
 		}

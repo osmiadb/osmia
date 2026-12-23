@@ -350,6 +350,9 @@ func checkCall(pass *analysis.Pass, lt *localTaint, call *ast.CallExpr, strict b
 	case fn.Pkg().Path() == eventsPkg && fn.Signature().Recv() == nil && returnsRecord(fn):
 		for i, a := range call.Args {
 			if fn.Name() != "ServerStarted" || i != 2 || !isConfigSettings(pass, lt, a) {
+				if isOptionalScalarEventArg(pass, lt, a) {
+					continue
+				}
 				checkArg(pass, lt, a, report)
 			}
 		}
@@ -391,6 +394,15 @@ func checkMsg(pass *analysis.Pass, lt *localTaint, e ast.Expr, report func(ast.N
 		return
 	}
 	report(e, notConstant)
+}
+
+func isOptionalScalarEventArg(pass *analysis.Pass, lt *localTaint, e ast.Expr) bool {
+	p, ok := pass.TypesInfo.TypeOf(e).(*types.Pointer)
+	if !ok || isTaintedWithFields(pass, lt, e) {
+		return false
+	}
+	b, ok := p.Elem().Underlying().(*types.Basic)
+	return ok && b.Info()&(types.IsInteger|types.IsFloat|types.IsBoolean) != 0
 }
 
 func checkArg(pass *analysis.Pass, lt *localTaint, e ast.Expr, report func(ast.Node, string)) {

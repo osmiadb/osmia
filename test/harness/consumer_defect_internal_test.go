@@ -276,8 +276,17 @@ func TestRunFaultsReportsASettlementAfterItsAckWait(t *testing.T) {
 			return err
 		}
 		// While expiry is held, the INFLIGHT receipt of got[0] stays valid.
+		before := d.s.rec.consumeCount()
 		if err := d.settle(ctx, history.SettleAck, got[0]); err != nil {
 			return err
+		}
+		recs := d.s.rec.consumeHistory()
+		if len(recs) != before+1 || recs[before].Kind != history.ConsumeSettle || recs[before].Settle == nil {
+			return fmt.Errorf("expected one ConsumeSettle record for got[0], got %d records", len(recs)-before)
+		}
+		sr := recs[before].Settle
+		if sr.Outcome != history.OK || sr.Reason != "" || len(sr.Reasons) != 1 || sr.Reasons[0] != "" || sr.Error != "" {
+			return fmt.Errorf("settlement of INFLIGHT got[0] while expiry held = (outcome=%s reason=%q reasons=%q error=%q), want OK with empty reason", sr.Outcome, sr.Reason, sr.Reasons, sr.Error)
 		}
 		if err := d.holdExpiry(false); err != nil {
 			return err

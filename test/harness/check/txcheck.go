@@ -399,13 +399,17 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 	if d.Sync {
 		// The entry that catches a Data Shard up with a version of the
 		// catalog of Meta, which the checks of the catalog check
-		// (CheckCatalogSync). Only the checks of the Schedules read it.
-		return c.schedules.Apply(c.scheduleEnv(), cm.LSN, -1, schedulecheck.ApplyChanges{
+		// (CheckCatalogSync). The checks of the Schedules and OP-4
+		// (quiescecheck) read it.
+		if err := c.schedules.Apply(c.scheduleEnv(), cm.LSN, -1, schedulecheck.ApplyChanges{
 			SchedState:     ch.SchedState,
 			ScheduleNames:  ch.ScheduleNames,
 			Schedules:      ch.Schedules,
 			DroppedObjects: ch.DroppedObjects,
-		})
+		}); err != nil {
+			return err
+		}
+		return c.applyQuiesce(cm.LSN, e, false)
 	}
 	gen := tablecheck.GenRows(c.modelView(), func(yield func(*catalog.Table, []history.Value) bool) {
 		for _, k := range slices.Sorted(maps.Keys(ch.Stored)) {
@@ -552,11 +556,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		return err
 	}
 	c.fences.Apply(c.historyIndex(), c.idem.Index(), &c.findings, cm.LSN, batch, ch.Fences, ch.Ranges)
-	shard := c.shardOf[cm.LSN]
-	if shard == "" {
-		shard = shardmap.GlobalID
-	}
-	if err := c.quiesce.Apply(&c.findings, shard, cm.LSN, e, batch >= 0); err != nil {
+	if err := c.applyQuiesce(cm.LSN, e, batch >= 0); err != nil {
 		return err
 	}
 	if c.outbox != nil {
@@ -585,4 +585,12 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		c.findings.RecordScene(SceneEqualNumbers, 1)
 	}
 	return nil
+}
+
+func (c *TxChecker) applyQuiesce(lsn logentry.LSN, e logentry.Entry, clientOp bool) error {
+	shard := c.shardOf[lsn]
+	if shard == "" {
+		shard = shardmap.GlobalID
+	}
+	return c.quiesce.Apply(&c.findings, shard, lsn, e, clientOp)
 }

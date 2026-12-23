@@ -591,6 +591,7 @@ func TestQuiesceCheckRecordsEveryScene(t *testing.T) {
 			Action:  "PAUSE",
 			Kind:    "BACKGROUND",
 			Outcome: history.OK,
+			Changed: true,
 		},
 	}})
 	if err := cRPC.Apply(&rpcFindings, shardmap.MetaID, 1, pauseEntry(t, true), false); err != nil {
@@ -616,4 +617,77 @@ func TestQuiesceCheckRecordsEveryScene(t *testing.T) {
 			t.Errorf("SceneNames entry %q was not exercised", name)
 		}
 	}
+}
+
+func TestQuiesceCheckBackgroundQuiesceFlagCounting(t *testing.T) {
+	t.Run("one state-changing client PAUSE across Meta and data shards records zero quiesce_flag", func(t *testing.T) {
+		var findings checkcore.Findings
+		c := NewChecker([]history.ConsumeRecord{{
+			Kind: history.ConsumeControl,
+			Control: &history.ControlRecord{
+				Action:  "PAUSE",
+				Kind:    "BACKGROUND",
+				Outcome: history.OK,
+				Changed: true,
+			},
+		}})
+		shards := append([]ids.ShardID{shardmap.MetaID, shardmap.GlobalID}, shardmap.DefaultDataShardIDs()...)
+		for i, sid := range shards {
+			if err := c.Apply(&findings, sid, logentry.LSN(i+1), pauseEntry(t, true), false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s := findings.Scenes()
+		if s[SceneBackgroundQuiesceCLI] != 0 {
+			t.Fatalf("%s = %d, want 0 (scenes=%+v)", SceneBackgroundQuiesceCLI, s[SceneBackgroundQuiesceCLI], s)
+		}
+		if s[SceneBackgroundPaused] != uint64(len(shards)) {
+			t.Fatalf("%s = %d, want %d (scenes=%+v)", SceneBackgroundPaused, s[SceneBackgroundPaused], len(shards), s)
+		}
+	})
+
+	t.Run("boot quiesce on Meta plus no-op client PAUSE records one quiesce_flag", func(t *testing.T) {
+		var findings checkcore.Findings
+		c := NewChecker([]history.ConsumeRecord{{
+			Kind: history.ConsumeControl,
+			Control: &history.ControlRecord{
+				Action:  "PAUSE",
+				Kind:    "BACKGROUND",
+				Outcome: history.OK,
+				Changed: false,
+			},
+		}})
+		if err := c.Apply(&findings, shardmap.MetaID, 1, pauseEntry(t, true), false); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), false); err != nil {
+			t.Fatal(err)
+		}
+		s := findings.Scenes()
+		if s[SceneBackgroundQuiesceCLI] != 1 {
+			t.Fatalf("%s = %d, want 1 (scenes=%+v)", SceneBackgroundQuiesceCLI, s[SceneBackgroundQuiesceCLI], s)
+		}
+	})
+
+	t.Run("unknown-outcome client PAUSE on Meta counts as client pause", func(t *testing.T) {
+		var findings checkcore.Findings
+		c := NewChecker([]history.ConsumeRecord{{
+			Kind: history.ConsumeControl,
+			Control: &history.ControlRecord{
+				Action:  "PAUSE",
+				Kind:    "BACKGROUND",
+				Outcome: history.Unknown,
+			},
+		}})
+		if err := c.Apply(&findings, shardmap.MetaID, 1, pauseEntry(t, true), false); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), false); err != nil {
+			t.Fatal(err)
+		}
+		s := findings.Scenes()
+		if s[SceneBackgroundQuiesceCLI] != 0 {
+			t.Fatalf("%s = %d, want 0 (scenes=%+v)", SceneBackgroundQuiesceCLI, s[SceneBackgroundQuiesceCLI], s)
+		}
+	})
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -91,8 +92,8 @@ func NewChecker(consumes []history.ConsumeRecord) *Checker {
 				settles[rk] = append(settles[rk], &settleEntry{action: a.Action})
 			}
 		case rc.Kind == history.ConsumeControl && rc.Control != nil:
-			if rc.Control.Outcome != history.Fail &&
-				rc.Control.Action == "PAUSE" && rc.Control.Kind == "BACKGROUND" {
+			if rc.Control.Action == "PAUSE" && rc.Control.Kind == "BACKGROUND" &&
+				((rc.Control.Outcome == history.OK && rc.Control.Changed) || rc.Control.Outcome == history.Unknown) {
 				pauseBG++
 			}
 		}
@@ -112,6 +113,23 @@ func (c *Checker) consumeSettle(rk receiptKey, allowed ...string) bool {
 		if !s.used && slices.Contains(allowed, s.action) {
 			s.used = true
 			return true
+		}
+	}
+	return false
+}
+
+// ChangesControlState reports whether e writes or deletes the control_state key.
+func ChangesControlState(e logentry.Entry) bool {
+	for _, m := range e.Mutations {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			if bytes.Equal(m.Key, keyspace.ControlStateKey()) {
+				return true
+			}
+		case logentry.TableDelete:
+			if bytes.Equal(m.Key, keyspace.ControlStateKey()) {
+				return true
+			}
 		}
 	}
 	return false
@@ -161,7 +179,7 @@ func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn log
 			if findings != nil {
 				findings.RecordScene(SceneBackgroundPaused, 1)
 			}
-			if !clientOp {
+			if !clientOp && shard == shardmap.MetaID {
 				if c.clientPauseBG > 0 {
 					c.clientPauseBG--
 				} else if findings != nil {

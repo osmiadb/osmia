@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/outboxcheck"
+	"github.com/osmiadb/osmia/test/harness/check/quiescecheck"
 	"github.com/osmiadb/osmia/test/harness/check/schedulecheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 
@@ -1005,9 +1006,10 @@ func missingTableFromError(errMsg string) (string, bool) {
 //	Meta epoch V -> non-sync Data Shard entries of epoch V (preserving per-shard LSN order)
 //
 // CatalogSyncer entries on Data Shards (CatalogVersion > 0 on non-meta shards)
-// are omitted from the unified model commit stream because Meta's entry in that
-// epoch already applied the catalog changes and dropped-table spans, and
-// CheckCatalogSync + per-shard CheckReplay validate the sync entries directly.
+// are omitted from the unified model commit stream unless they change
+// control_state (OP-4) or, on the Global Shard, change Schedules. Meta's entry
+// in that epoch already applied the catalog changes and dropped-table spans,
+// and CheckCatalogSync + per-shard CheckReplay validate the sync entries directly.
 func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit, shardOf map[logentry.LSN]ids.ShardID, localOf map[logentry.LSN]logentry.LSN, shardLSNToGlobal map[ids.ShardID]map[logentry.LSN]logentry.LSN, err error) {
 	type tagged struct {
 		epoch logentry.LSN
@@ -1032,11 +1034,13 @@ func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit,
 		}
 		if e.CatalogVersion > 0 {
 			shardCatalog[fe.ShardID] = e.CatalogVersion
-			if fe.ShardID == shardmap.GlobalID && schedulecheck.ChangesSchedules(e) {
+			if (fe.ShardID == shardmap.GlobalID && schedulecheck.ChangesSchedules(e)) || quiescecheck.ChangesControlState(e) {
 				// The Global Shard fires the Schedules of its own copy of the
 				// catalog, and the entry that catches it up counts the
 				// scheduled times of a rule that the change ends: the checks
-				// of the Schedules read it (schedulecheck.go).
+				// of the Schedules read it (schedulecheck.go). Every Data
+				// Shard sync entry that changes control_state is kept so OP-4
+				// (quiescecheck.go) tracks per-shard pause/resume in LSN order.
 				dataItems = append(dataItems, tagged{epoch: e.CatalogVersion, order: idx, fe: fe})
 			}
 			continue

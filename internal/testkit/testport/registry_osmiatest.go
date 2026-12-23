@@ -82,6 +82,7 @@ var registry = []Entry{
 	{Name: DiskSpace, GoIdent: "DiskSpace", Kind: PortDiskFault, Description: "Controls simulated free space and capacity limits on the data directory through the space control request"},
 	{Name: BackupDestinationUnreachable, GoIdent: "BackupDestinationUnreachable", Kind: PortNetworkFault, Description: "Makes backup object store operations fail as if the backup destination cannot be reached"},
 	{Name: BackupDestinationConflict409, GoIdent: "BackupDestinationConflict409", Kind: PortNetworkFault, Description: "Makes backup object store conditional creates fail with HTTP 409 conflict semantics"},
+	{Name: BackupBaseUploadHold, GoIdent: "BackupBaseUploadHold", Kind: PortNetworkFault, Description: "Pauses a backup base checkpoint upload before writing manifest.pb while the fault is on"},
 	{Name: DiskFullAllowsWrites, GoIdent: "DiskFullAllowsWrites", Kind: PortDefect, Description: "Allows writes marked DiskFullRejectClient to commit while the disk is below disk_write_stop_bytes"},
 	{Name: DiskFullBlocksReclaim, GoIdent: "DiskFullBlocksReclaim", Kind: PortDefect, Description: "Rejects writes marked DiskFullAdmitClient with DISK_FULL while the disk is below disk_write_stop_bytes"},
 	{Name: ServeTwice, GoIdent: "ServeTwice", Kind: PortDefect, Description: "The server begins to serve a second time after it began to serve"},

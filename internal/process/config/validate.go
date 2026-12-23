@@ -22,6 +22,8 @@ var implementedFlags = []serverflags.Item{
 	serverflags.Auth,
 	serverflags.AdminToken,
 	serverflags.LogLevel,
+	serverflags.BackupUrl,
+	serverflags.BackupRetention,
 	serverflags.InMemory,
 	serverflags.Quiesce,
 }

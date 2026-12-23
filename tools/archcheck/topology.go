@@ -13,6 +13,7 @@ import (
 // new external edge or leaving a stale entry in this list fails.
 var nodeExternalEnvelope = []string{
 	"adjudicator",
+	"backup",
 	"commitrequest",
 	"delivery",
 	"format/colpart",

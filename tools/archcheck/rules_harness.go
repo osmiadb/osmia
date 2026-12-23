@@ -9,7 +9,7 @@ import (
 const (
 	cmdPolicy               = "the commands under cmd/ may import only internal/cli, internal/dberr, internal/server, internal/process/{config,halt,memlimit}, internal/logging, internal/environment/clock, internal/testkit/testport, and internal/gen/..."
 	cmdTestPolicy           = cmdPolicy + ", and in their tests the test-only helpers of internal/testkit/ and of those packages"
-	conformancePolicy       = "test/conformance may import only internal/testkit/jwkstest, internal/testkit/leakcheck, internal/testkit/testworkers, internal/testkit/procrunner, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/..."
+	conformancePolicy       = "test/conformance may import only internal/testkit/jwkstest, internal/testkit/leakcheck, internal/testkit/s3fake, internal/testkit/testworkers, internal/testkit/procrunner, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/..."
 	conformanceModulePolicy = "test/conformance may import of the module only test/querygen"
 	generatorPolicy         = "the code of test/querygen, which test/conformance runs, may import only internal/gen/defs/sqltypes"
 	generatorModulePolicy   = "the code of test/querygen, which test/conformance runs, may import no package of the module outside internal/"
@@ -231,7 +231,7 @@ func cmdTestAllowedInternal(to string) bool {
 }
 
 var conformanceInternal = internalAllowlist{
-	exact:    []string{"environment/clock", "testkit/jwkstest", "testkit/leakcheck", "testkit/procrunner", "testkit/testworkers"},
+	exact:    []string{"environment/clock", "testkit/jwkstest", "testkit/leakcheck", "testkit/procrunner", "testkit/s3fake", "testkit/testworkers"},
 	subtrees: []string{"gen/defs", "gen/osmia/v1"},
 }
 
@@ -331,6 +331,7 @@ var forbiddenLiveServer = []string{
 	"queryprocessor/sql/sysview",
 	"queryprocessor/ddl",
 	"adjudicator",
+	"backup",
 	"node",
 	"outbox",
 	"delivery",

@@ -4,12 +4,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/serverflags"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // Load reads the settings from the command-line arguments args, the
@@ -237,6 +240,20 @@ func decodeField(p any, a assignment) error {
 			}
 		}
 		*p = a.value
+	case *time.Duration:
+		iv, err := timeval.ParseInterval(a.value)
+		if err != nil {
+			return fmt.Errorf("%s is not a valid INTERVAL: %w", a.where, err)
+		}
+		const minMicros = int64(time.Second / time.Microsecond)
+		const maxMicros = math.MaxInt64 / int64(time.Microsecond)
+		if iv.Micros() < minMicros {
+			return fmt.Errorf("%s must be at least 1 second", a.where)
+		}
+		if iv.Micros() > maxMicros {
+			return fmt.Errorf("%s exceeds the maximum supported duration", a.where)
+		}
+		*p = time.Duration(iv.Micros()) * time.Microsecond
 	case *Secret:
 		if a.value == "" {
 			return fmt.Errorf("%s is empty, and %s needs a value", a.where, a.item.Name())

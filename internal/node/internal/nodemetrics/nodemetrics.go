@@ -283,6 +283,7 @@ type Config struct {
 	LagVersions     func(localVer, metaVer logentry.LSN) uint64
 	ConsumerWorkers func(id catalog.ObjectID) uint64
 	ScheduleOverdue func(d *catalog.Schedule, name dberr.Ident, v *statemachine.View, now time.Time) (time.Duration, error)
+	Backup          func() metrics.Backup
 }
 
 // Collector reads node-wide metric snapshots from shard State Machines, the
@@ -300,6 +301,7 @@ type Collector struct {
 	lagVersions     func(localVer, metaVer logentry.LSN) uint64
 	consumerWorkers func(id catalog.ObjectID) uint64
 	scheduleOverdue func(d *catalog.Schedule, name dberr.Ident, v *statemachine.View, now time.Time) (time.Duration, error)
+	backup          func() metrics.Backup
 }
 
 // NewCollector constructs a Collector.
@@ -321,7 +323,16 @@ func NewCollector(cfg Config) *Collector {
 		lagVersions:     cfg.LagVersions,
 		consumerWorkers: cfg.ConsumerWorkers,
 		scheduleOverdue: cfg.ScheduleOverdue,
+		backup:          cfg.Backup,
 	}
+}
+
+// Backup returns backup pending WAL bytes and lag from the configured shipper.
+func (c *Collector) Backup() metrics.Backup {
+	if c.backup == nil {
+		return metrics.Backup{}
+	}
+	return c.backup()
 }
 
 type viewSource struct{ *statemachine.Views }

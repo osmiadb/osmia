@@ -80,6 +80,10 @@ type Registry struct {
 	// disk gives the values of the metrics osmia_disk_*.
 	disk               atomic.Pointer[func() Disk]
 	diskFreeRegistered atomic.Bool
+	// backup gives the values of osmia_backup_pending_wal_bytes and
+	// osmia_backup_lag_seconds.
+	backup              atomic.Pointer[func() Backup]
+	backupLagRegistered atomic.Bool
 }
 
 // catalogObserver gives the values of the gauges of the catalog: versions
@@ -216,6 +220,9 @@ func NewRegistry(logWriteFailures func() uint64, memoryLimit int64) (*Registry, 
 		return nil, err
 	}
 	if err := r.registerDisk(); err != nil {
+		return nil, err
+	}
+	if err := r.registerBackup(); err != nil {
 		return nil, err
 	}
 	if err := r.registerAuth(); err != nil {

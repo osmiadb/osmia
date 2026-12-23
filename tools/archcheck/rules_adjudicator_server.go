@@ -97,6 +97,8 @@ var adjudicatorServerComponents = map[string]Component{
 	"server/internal/tlsreload": {},
 	"server/boot": {
 		MayUse: []string{
+			"backup",
+			"backup/objstore",
 			"node",
 			"process/halt",
 			"server",

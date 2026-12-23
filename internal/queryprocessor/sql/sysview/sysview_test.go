@@ -628,12 +628,20 @@ func TestSystemServerShowsTheBuildAndTheServer(t *testing.T) {
 		DiskFree:           func() (opt.Val[uint64], error) { return opt.Some[uint64](12345), nil },
 		DiskWriteStopBytes: func() uint64 { return 4096 },
 		DiskSpaceLow:       func() bool { return true },
+		BackupStats:        func() (uint64, opt.Val[time.Duration]) { return 8192, opt.Some(3 * time.Second) },
 	}
 	got := read(t, systemviews.Server, c)
-	want := fmt.Sprintf("'%s' | %d | %d | TRUE | '%s' | '%s' | '%s' | 12345 | 4096 | TRUE | 0 | NULL | FALSE | %d | FALSE | FALSE",
+	want := fmt.Sprintf("'%s' | %d | %d | TRUE | '%s' | '%s' | '%s' | 12345 | 4096 | TRUE | 8192 | INTERVAL 3000000 µs | FALSE | %d | FALSE | FALSE",
 		version.String(), version.FormatVersion(), version.FeatureLevel(), version.String(), tzdata.Version(), version.UnicodeVersion(), 1<<30)
 	if !slices.Equal(got, []string{want}) {
 		t.Errorf("system.server has the rows %q, want %q", got, want)
+	}
+	c.Server = Server{
+		BackupStats: func() (uint64, opt.Val[time.Duration]) { return 512, opt.None[time.Duration]() },
+	}
+	got = read(t, systemviews.Server, c)
+	if len(got) != 1 || !strings.Contains(got[0], " | NULL | 0 | FALSE | 512 | NULL | FALSE | NULL | FALSE | FALSE") {
+		t.Errorf("system.server with no completed backup send has the rows %q, want 512 and NULL lag", got)
 	}
 	c.Server = Server{
 		DiskFree: func() (opt.Val[uint64], error) { return opt.None[uint64](), nil },

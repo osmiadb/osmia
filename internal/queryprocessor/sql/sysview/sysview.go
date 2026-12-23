@@ -182,6 +182,10 @@ type Server struct {
 	// DiskSpaceLow reports whether the 72h/76h disk-space forecast is active.
 	// It is nil when no monitor is attached (false).
 	DiskSpaceLow func() bool
+	// BackupStats returns the unshipped WAL byte count and backup lag since
+	// the oldest shard's last completed send (None when no send has completed
+	// yet). It is nil when no backup destination is configured (0 and NULL).
+	BackupStats func() (pendingWALBytes uint64, lag opt.Val[time.Duration])
 	// ConsumerWorkers returns the number of the Consume streams that are
 	// connected to the Consumer or the Queue id. It is nil for a server
 	// that connects none.

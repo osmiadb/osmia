@@ -9,11 +9,13 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
@@ -832,6 +834,412 @@ func TestForcedOrderCatalogVersionsAndStaleFetchDrops(t *testing.T) {
 	if ks, ok := lookupReady(m.LookupKeys(t.Context(), issV6, opt.Some("new"))); !ok || !ks.HasKeyID("new") {
 		t.Fatal("recreated issuer did not fetch fresh keys")
 	}
+}
+
+func TestSharedHostHungPathsDoNotStarveHealthyIssuers(t *testing.T) {
+	const (
+		hungCount    = 4
+		healthyCount = 12
+	)
+	vclk, _, m, _ := newTestEnv(t, false)
+	jwks1 := mustJWKS(t, "k1", jwkstest.P256(), "ES256")
+
+	var hungEntered, hungExited, nonHTTP1 atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/hung/{id}", func(_ http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 1 {
+			nonHTTP1.Add(1)
+		}
+		hungEntered.Add(1)
+		<-r.Context().Done()
+		hungExited.Add(1)
+	})
+	mux.HandleFunc("/healthy/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 1 {
+			nonHTTP1.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := w.Write(jwks1); err != nil {
+			t.Errorf("write healthy response: %v", err)
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer func() {
+		// Close manager first so hung requests cancel promptly.
+		mustClose(t, "manager", m.Close)
+		srv.Close()
+	}()
+
+	hungIssuers := make([]authz.IssuerEntry, hungCount)
+	for i := range hungCount {
+		hungIssuers[i] = mustIssuer(t, ids.ObjectID(i+1), fmt.Sprintf("hung_%02d", i), fmt.Sprintf("%s/hung/%d", srv.URL, i))
+	}
+	healthyIssuers := make([]authz.IssuerEntry, healthyCount)
+	for i := range healthyCount {
+		healthyIssuers[i] = mustIssuer(t, ids.ObjectID(hungCount+i+1), fmt.Sprintf("ok_%02d", i), fmt.Sprintf("%s/healthy/%d", srv.URL, i))
+	}
+
+	// Start all hung paths first and confirm all connect concurrently on the
+	// same HTTP/1.1 host:port.
+	m.OnCatalogApplied(stubSnapshot{issuers: hungIssuers}, 1, vclk.Now())
+	for hungEntered.Load() < hungCount {
+		runtime.Gosched()
+	}
+
+	all := make([]authz.IssuerEntry, 0, hungCount+healthyCount)
+	all = append(all, hungIssuers...)
+	all = append(all, healthyIssuers...)
+	m.OnCatalogApplied(stubSnapshot{issuers: all}, 2, vclk.Now())
+
+	for {
+		readyCount := 0
+		for _, iss := range healthyIssuers {
+			if ks, ok := lookupReady(m.LookupKeys(t.Context(), iss, opt.Some("k1"))); ok && ks.HasKeyID("k1") {
+				readyCount++
+			}
+		}
+		if readyCount == healthyCount {
+			break
+		}
+		runtime.Gosched()
+	}
+
+	if got := nonHTTP1.Load(); got != 0 {
+		t.Fatalf("expected HTTP/1.1 requests, saw %d non-HTTP/1.1", got)
+	}
+	if got := hungExited.Load(); got != 0 {
+		t.Fatalf("expected all %d hung paths to remain blocked, %d exited", hungCount, got)
+	}
+	if got := hungEntered.Load(); got != hungCount {
+		t.Fatalf("hungEntered = %d, want %d", got, hungCount)
+	}
+	stats := m.Stats("local")
+	if len(stats) != hungCount+healthyCount {
+		t.Fatalf("stats len = %d, want %d", len(stats), hungCount+healthyCount)
+	}
+	for _, st := range stats {
+		if strings.HasPrefix(st.Name.String(), "ok_") && (st.JwksFetchFailing || !st.JwksFetchedAt.IsSome()) {
+			t.Fatalf("healthy issuer %q stat = %+v", st.Name.String(), st)
+		}
+	}
+}
+
+func TestLookupKeysClockReadUnderMutex(t *testing.T) {
+	vclk := clock.NewVirtual(clock.Real{})
+	vclk.Freeze()
+	ex := background.New(background.Options{Clock: vclk, Stepped: false})
+	defer func() { mustClose(t, "executor", ex.Close) }()
+
+	var (
+		armed                atomic.Bool
+		hookFiredOutsideLock atomic.Bool
+		hookSawLocked        atomic.Bool
+		reqs                 atomic.Int64
+		initialAttemptAt     time.Time
+		m                    *Manager
+	)
+	issuer := mustIssuer(t, 1, "race_cooldown", "http://127.0.0.1:1234/jwks.json")
+	commitEntered := make(chan struct{})
+	releaseCommit := make(chan struct{})
+	var pauseOnce atomic.Bool
+
+	clk := funcClock(func() time.Time {
+		if armed.Load() {
+			if m.mu.TryLock() {
+				// Caller read clock before acquiring m.mu.
+				m.mu.Unlock()
+				if armed.CompareAndSwap(true, false) {
+					hookFiredOutsideLock.Store(true)
+					staleNow := vclk.Now()
+					if _, err := vclk.Advance(time.Microsecond); err != nil {
+						t.Errorf("Advance in clock hook: %v", err)
+					}
+					close(releaseCommit)
+					for {
+						m.mu.Lock()
+						last, ok := m.byID[issuer.ID].lastAttemptAt.Get()
+						m.mu.Unlock()
+						if ok && !last.Equal(initialAttemptAt) {
+							break
+						}
+						runtime.Gosched()
+					}
+					return staleNow
+				}
+			} else if armed.CompareAndSwap(true, false) {
+				hookSawLocked.Store(true)
+			}
+		}
+		return vclk.Now()
+	})
+	m = New(Config{
+		Executor:      ex,
+		Clock:         clk,
+		Logger:        nil,
+		StopOnFailure: func(err error) { t.Errorf("unexpected StopOnFailure: %v", err) },
+	})
+	defer func() { mustClose(t, "manager", m.Close) }()
+	m.client = &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			reqs.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Header:     make(http.Header),
+				Body:       &countingReadCloser{},
+			}, nil
+		}),
+	}
+
+	// Initial failure establishes lastAttemptAt so LookupKeys evaluates cooldown.
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.Now())
+	ex.RunUntilQuiet()
+	if reqs.Load() != 1 {
+		t.Fatalf("initial reqs = %d, want 1", reqs.Load())
+	}
+	m.mu.Lock()
+	var ok bool
+	initialAttemptAt, ok = m.byID[issuer.ID].lastAttemptAt.Get()
+	m.mu.Unlock()
+	if !ok {
+		t.Fatal("missing initial lastAttemptAt")
+	}
+
+	// Pause the periodic refresh right before committing its failure.
+	pauseOnce.Store(true)
+	m.hooks.beforeFetchCommit = func(id ids.ObjectID, epoch uint64) {
+		if id == issuer.ID && epoch == 1 && pauseOnce.CompareAndSwap(true, false) {
+			close(commitEntered)
+			<-releaseCommit
+		}
+	}
+	if _, err := vclk.Advance(RefreshInterval); err != nil {
+		t.Fatalf("Advance: %v", err)
+	}
+	<-commitEntered
+
+	armed.Store(true)
+	lookupCall := testworkers.Start(1, func(int) error {
+		if _, ready := lookupReady(m.LookupKeys(t.Context(), issuer, opt.None[string]())); ready {
+			return errors.New("unexpected KeysReady on failing issuer")
+		}
+		return nil
+	})
+	for !hookFiredOutsideLock.Load() && !hookSawLocked.Load() {
+		runtime.Gosched()
+	}
+	if hookSawLocked.Load() {
+		waitForInFlight(m, issuer.ID)
+		if _, err := vclk.Advance(time.Microsecond); err != nil {
+			t.Fatalf("Advance: %v", err)
+		}
+		close(releaseCommit)
+	}
+	if err := lookupCall.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	ex.RunUntilQuiet()
+	if hookFiredOutsideLock.Load() {
+		t.Fatalf("LookupKeys read clock before acquiring m.mu (reqs = %d, want 2)", reqs.Load())
+	}
+	if !hookSawLocked.Load() {
+		t.Fatal("expected LookupKeys to read clock while holding m.mu")
+	}
+	if got := reqs.Load(); got != 2 {
+		t.Fatalf("reqs = %d, want 2 (no extra fetch inside cooldown)", got)
+	}
+}
+
+func TestCloseWaitsForOnCatalogAppliedDropClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vclk := clock.NewVirtual(clock.Real{})
+		vclk.Freeze()
+		ex := background.New(background.Options{Clock: vclk, Stepped: true})
+		m := New(Config{
+			Executor:      ex,
+			Clock:         vclk,
+			Logger:        nil,
+			StopOnFailure: func(err error) { t.Errorf("unexpected StopOnFailure: %v", err) },
+		})
+		jwks1 := mustJWKS(t, "k1", jwkstest.P256(), "ES256")
+		m.client = &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       &countingReadCloser{data: jwks1},
+				}, nil
+			}),
+		}
+
+		issuer := mustIssuer(t, 1, "dropwait", "http://127.0.0.1:1234/jwks.json")
+		m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{issuer}}, 1, vclk.Now())
+		ex.RunUntilQuiet()
+
+		dropCloseEntered := make(chan struct{})
+		releaseDropClose := make(chan struct{})
+		released := false
+		defer func() {
+			if !released {
+				close(releaseDropClose)
+			}
+		}()
+		m.hooks.beforeDropClose = func() {
+			close(dropCloseEntered)
+			<-releaseDropClose
+		}
+
+		dropWorker := testworkers.Start(1, func(int) error {
+			m.OnCatalogApplied(stubSnapshot{}, 2, vclk.Now())
+			return nil
+		})
+		<-dropCloseEntered
+
+		var closeReturned atomic.Bool
+		closeWorker := testworkers.Start(1, func(int) error {
+			if err := m.Close(); err != nil {
+				return fmt.Errorf("m.Close: %w", err)
+			}
+			closeReturned.Store(true)
+			if err := ex.Close(); err != nil {
+				return fmt.Errorf("ex.Close: %w", err)
+			}
+			return nil
+		})
+		synctest.Wait()
+
+		returnedEarly := closeReturned.Load()
+		released = true
+		close(releaseDropClose)
+
+		dropErr := dropWorker.Wait()
+		closeErr := closeWorker.Wait()
+		if returnedEarly {
+			t.Fatalf("Manager.Close returned before OnCatalogApplied finished closing dropped task (closeErr=%v)", closeErr)
+		}
+		if dropErr != nil {
+			t.Fatalf("dropWorker: %v", dropErr)
+		}
+		if closeErr != nil {
+			t.Fatalf("closeWorker: %v", closeErr)
+		}
+	})
+}
+
+func TestBackwardClockStepOnNewIssuerAndURLChangeFetchesImmediately(t *testing.T) {
+	vclk := clock.NewVirtual(clock.Real{})
+	vclk.Freeze()
+	var offset atomic.Int64
+	steppedClk := funcClock(func() time.Time {
+		return vclk.Now().Add(time.Duration(offset.Load()))
+	})
+	ex := background.New(background.Options{Clock: steppedClk, Stepped: true})
+	defer func() { mustClose(t, "executor", ex.Close) }()
+	m := New(Config{
+		Executor:      ex,
+		Clock:         steppedClk,
+		Logger:        nil,
+		StopOnFailure: func(err error) { t.Errorf("unexpected StopOnFailure: %v", err) },
+	})
+	defer func() { mustClose(t, "manager", m.Close) }()
+
+	jwks1 := mustJWKS(t, "k1", jwkstest.P256(), "ES256")
+	jwks2 := mustJWKS(t, "k2", jwkstest.P256Alt(), "ES256")
+	var reqs atomic.Int64
+	m.client = &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			reqs.Add(1)
+			body := jwks1
+			if r.URL.Path == "/v2/jwks.json" {
+				body = jwks2
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       &countingReadCloser{data: body},
+			}, nil
+		}),
+	}
+
+	iss1 := mustIssuer(t, 1, "backnew", "http://127.0.0.1:1234/v1/jwks.json")
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss1}}, 1, steppedClk.Now())
+	// Step clock backward before the first step runs.
+	offset.Store(-int64(time.Hour))
+	ex.RunUntilQuiet()
+	if got := reqs.Load(); got != 1 {
+		t.Fatalf("new issuer reqs after backward step = %d, want 1", got)
+	}
+	if ks, ok := lookupReady(m.LookupKeys(t.Context(), iss1, opt.Some("k1"))); !ok || !ks.HasKeyID("k1") {
+		t.Fatal("new issuer did not fetch k1 immediately after backward clock step")
+	}
+
+	iss2 := mustIssuer(t, 1, "backnew", "http://127.0.0.1:1234/v2/jwks.json")
+	m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss2}}, 2, steppedClk.Now())
+	// Step clock backward again before the URL-change step runs.
+	offset.Store(-int64(2 * time.Hour))
+	ex.RunUntilQuiet()
+	if got := reqs.Load(); got != 2 {
+		t.Fatalf("url change reqs after backward step = %d, want 2", got)
+	}
+	if ks, ok := lookupReady(m.LookupKeys(t.Context(), iss2, opt.Some("k2"))); !ok || !ks.HasKeyID("k2") {
+		t.Fatal("url change did not fetch k2 immediately after backward clock step")
+	}
+}
+
+func TestCloseInFlightUnblocksLookupWaiters(t *testing.T) {
+	t.Run("drop", func(t *testing.T) {
+		vclk, _, m, _ := newTestEnv(t, true)
+		iss := mustIssuer(t, 1, "waiter_drop", "http://127.0.0.1:1234/v1/jwks.json")
+		m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss}}, 1, vclk.Now())
+		waiter := testworkers.Start(1, func(int) error {
+			if _, ok := lookupReady(m.LookupKeys(t.Context(), iss, opt.None[string]())); ok {
+				return errors.New("expected KeysUnavailable on drop")
+			}
+			return nil
+		})
+		waitForInFlight(m, iss.ID)
+		m.OnCatalogApplied(stubSnapshot{}, 2, vclk.Now())
+		if err := waiter.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("url_change", func(t *testing.T) {
+		vclk, _, m, _ := newTestEnv(t, true)
+		iss1 := mustIssuer(t, 1, "waiter_url", "http://127.0.0.1:1234/v1/jwks.json")
+		iss2 := mustIssuer(t, 1, "waiter_url", "http://127.0.0.1:1234/v2/jwks.json")
+		m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss1}}, 1, vclk.Now())
+		waiter := testworkers.Start(1, func(int) error {
+			if _, ok := lookupReady(m.LookupKeys(t.Context(), iss1, opt.None[string]())); ok {
+				return errors.New("expected KeysUnavailable on jwks_url change")
+			}
+			return nil
+		})
+		waitForInFlight(m, iss1.ID)
+		m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss2}}, 2, vclk.Now())
+		if err := waiter.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("close", func(t *testing.T) {
+		vclk, _, m, _ := newTestEnv(t, true)
+		iss := mustIssuer(t, 1, "waiter_close", "http://127.0.0.1:1234/v1/jwks.json")
+		m.OnCatalogApplied(stubSnapshot{issuers: []authz.IssuerEntry{iss}}, 1, vclk.Now())
+		waiter := testworkers.Start(1, func(int) error {
+			if _, ok := lookupReady(m.LookupKeys(t.Context(), iss, opt.None[string]())); ok {
+				return errors.New("expected KeysUnavailable on Manager.Close")
+			}
+			return nil
+		})
+		waitForInFlight(m, iss.ID)
+		mustClose(t, "manager", m.Close)
+		if err := waiter.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func waitForInFlight(m *Manager, id ids.ObjectID) {

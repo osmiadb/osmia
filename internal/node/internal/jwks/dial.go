@@ -91,13 +91,11 @@ func newTransport(rootCAs *x509.CertPool, resolver *net.Resolver) *http.Transpor
 			}
 			return d.DialContext(ctx, network, addr)
 		},
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          64,
-		MaxIdleConnsPerHost:   2,
-		MaxConnsPerHost:       2,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   FetchTimeout,
-		ResponseHeaderTimeout: FetchTimeout,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: FetchTimeout,
 	}
 }
 

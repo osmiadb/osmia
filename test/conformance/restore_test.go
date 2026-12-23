@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -282,13 +283,18 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 		}
 	})
 
-	// 4. T == T_safe rejected with exit 1 and zero bootable data.
+	// 4. T == T_safe rejected with exit 1, requested time + [T_min, T_safe), and zero bootable data.
 	t.Run("reject_t_safe", func(t *testing.T) {
 		parent := t.TempDir()
 		rdir := filepath.Join(parent, "restored")
-		r := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--to-time", tSafe.Format(time.RFC3339Nano), "--data-dir", rdir}, nil, "")
+		reqStr := tSafe.UTC().Format(time.RFC3339Nano)
+		r := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--to-time", reqStr, "--data-dir", rdir}, nil, "")
 		if r.code != 1 {
 			t.Fatalf("exit = %d, want 1 (stderr=%q)", r.code, r.stderr)
+		}
+		rangeRe := regexp.MustCompile(`\[[0-9T:.+-]+Z, ` + regexp.QuoteMeta(reqStr) + `\)`)
+		if !strings.Contains(r.stderr, reqStr) || !rangeRe.MatchString(r.stderr) {
+			t.Fatalf("stderr = %q, want requested time %s and [T_min, %s) range", r.stderr, reqStr, reqStr)
 		}
 		if entries, err := os.ReadDir(parent); err != nil || len(entries) != 0 {
 			t.Fatalf("parent leftover = %v, err = %v", entries, err)
@@ -311,10 +317,18 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 		}
 	})
 
-	// 6. Mixed DatabaseIDs rejected with exit 1 listing both IDs.
+	// 6. Mixed DatabaseIDs rejected with exit 1 listing both IDs and window range.
 	t.Run("reject_mixed_database_ids", func(t *testing.T) {
 		mixed := t.TempDir()
 		copyBackupDir(t, bdir, mixed)
+		origMarker, err := os.ReadFile(filepath.Join(bdir, "marker"))
+		if err != nil || len(origMarker) < 28 {
+			t.Fatalf("read source marker: len=%d err=%v", len(origMarker), err)
+		}
+		mb := origMarker[12:28]
+		srcDBID := fmt.Sprintf("%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+			mb[0], mb[1], mb[2], mb[3], mb[4], mb[5], mb[6], mb[7],
+			mb[8], mb[9], mb[10], mb[11], mb[12], mb[13], mb[14], mb[15])
 		fid := foreignID()
 		foreignWM := encodeTestMarkerEnvelope(fid, t0.UnixNano())
 		if err := os.WriteFile(filepath.Join(mixed, "marker"), foreignWM, 0o600); err != nil {
@@ -323,6 +337,10 @@ func TestRestorePointInTimeValidationAndQuiesce(t *testing.T) {
 		r := runCLI(t, []string{"restore", "--from", "file://" + mixed, "--data-dir", filepath.Join(t.TempDir(), "out")}, nil, "")
 		if r.code != 1 {
 			t.Fatalf("exit = %d, want 1 (stderr=%q)", r.code, r.stderr)
+		}
+		srcRangeRe := regexp.MustCompile(regexp.QuoteMeta(srcDBID) + ` \[[0-9T:.+-]+Z, ` + regexp.QuoteMeta(tSafe.UTC().Format(time.RFC3339Nano)) + `\)`)
+		if !srcRangeRe.MatchString(r.stderr) {
+			t.Fatalf("stderr = %q, want source DB ID %s with [T_min, %s)", r.stderr, srcDBID, tSafe.UTC().Format(time.RFC3339Nano))
 		}
 		if !strings.Contains(r.stderr, "11000000-0000-4000-8000-000000000099") {
 			t.Fatalf("stderr missing foreign DB ID: %q", r.stderr)
@@ -680,12 +698,31 @@ func TestBackupErasurePreDeleteRestore(t *testing.T) {
 
 			// Post-bound: pre-delete timestamp is outside [T_min, T_safe) and fails exit 1.
 			postDir := filepath.Join(t.TempDir(), "post")
-			pr := runCLI(t, []string{"restore", "--from", backupURL, "--to-time", tPreDelete.Format(time.RFC3339Nano), "--data-dir", postDir}, env, "")
+			preStr := tPreDelete.UTC().Format(time.RFC3339Nano)
+			pr := runCLI(t, []string{"restore", "--from", backupURL, "--to-time", preStr, "--data-dir", postDir}, env, "")
 			if pr.code != 1 {
 				t.Fatalf("post-bound restore exit = %d, want 1 (stderr=%q)", pr.code, pr.stderr)
 			}
+			postRangeRe := regexp.MustCompile(`\[[0-9T:.+-]+Z, [0-9T:.+-]+Z\)`)
+			if !strings.Contains(pr.stderr, preStr) || !postRangeRe.MatchString(pr.stderr) {
+				t.Fatalf("post-bound stderr = %q, want requested time %s and [T_min, T_safe) range", pr.stderr, preStr)
+			}
 			if _, serr := os.Stat(postDir); serr == nil {
 				t.Fatalf("post-bound failed restore created %s", postDir)
+			}
+			// Post-GC restore without --to-time succeeds and reflects deleted rows.
+			postOKDir := filepath.Join(t.TempDir(), "post-ok")
+			okr := runCLI(t, []string{"restore", "--from", backupURL, "--data-dir", postOKDir}, env, "")
+			if okr.code != 0 {
+				t.Fatalf("post-GC restore without --to-time exit = %d, stderr = %q", okr.code, okr.stderr)
+			}
+			oks, _ := startBackupServer(t, postOKDir, "file://"+t.TempDir(), nil, nil, false)
+			okcl := newClient(t, oks, entryGRPC)
+			if got := queryCount(t, okcl, "SELECT count(*) FROM t_row"); got != 0 {
+				t.Fatalf("post-GC restored t_row count = %d, want 0", got)
+			}
+			if code := oks.stop(t); code != 0 {
+				t.Fatalf("post-GC restored server exit = %d, want 0", code)
 			}
 			if code := s.stop(t); code != 0 {
 				t.Fatalf("source server exit = %d, want 0", code)

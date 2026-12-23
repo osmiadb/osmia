@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/server"
 )
@@ -25,7 +26,7 @@ type RestoreOptions struct {
 
 // RestoreResult summarizes a completed offline Restore run.
 type RestoreResult struct {
-	DatabaseID string
+	DatabaseID ids.DatabaseID
 	CutTime    time.Time
 	ShardCount int
 }
@@ -64,7 +65,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 		return RestoreResult{}, err
 	}
 	return RestoreResult{
-		DatabaseID: r.DatabaseID.String(),
+		DatabaseID: r.DatabaseID,
 		CutTime:    time.Unix(0, int64(r.CutTime)).UTC(),
 		ShardCount: len(r.Shards),
 	}, nil

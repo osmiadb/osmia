@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
 	"github.com/osmiadb/osmia/internal/opt"
 )
@@ -25,7 +26,7 @@ type RestoreRequest struct {
 
 // RestoreResult summarizes a completed offline restore for CLI output.
 type RestoreResult struct {
-	DatabaseID string
+	DatabaseID ids.DatabaseID
 	CutTime    time.Time
 	ShardCount int
 }
@@ -87,7 +88,7 @@ func runRestore(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 		return fail(sys, restoreName, err)
 	}
 	if _, err := fmt.Fprintf(sys.Stdout, "restored database %s at %s (%d shards)\n",
-		res.DatabaseID, res.CutTime.UTC().Format(time.RFC3339Nano), res.ShardCount); err != nil {
+		res.DatabaseID.String(), res.CutTime.UTC().Format(time.RFC3339Nano), res.ShardCount); err != nil {
 		return fail(sys, restoreName, err)
 	}
 	return clidefs.ExitCode0

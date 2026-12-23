@@ -199,9 +199,29 @@ func CheckRestore(in Input) (retErr error) {
 		}
 	}()
 
+	// Seed causalLog from base checkpoints before scanning WALs so emits,
+	// deliveries, and acknowledgments compacted prior to the retained WAL tail
+	// remain visible to EV-11 checks.
+	for _, sid := range slices.Sorted(maps.Keys(arch.bases)) {
+		for i, base := range arch.bases[sid] {
+			bdir := filepath.Join("causal", string(sid), fmt.Sprintf("b%d", i))
+			bm, err := openBaseMachine(refMem, arch, sid, base, bdir)
+			if err != nil {
+				in.Findings.AddViolation("OP-2", "open base checkpoint for shard %q: %v", sid, err)
+				return nil
+			}
+			rerr := recordCausalBase(causal, bm, base.manifest.CutTime)
+			cerr := bm.Close()
+			if err := errors.Join(rerr, cerr); err != nil {
+				in.Findings.AddViolation("OP-2", "seed causal log from shard %q base: %v", sid, err)
+				return nil
+			}
+		}
+	}
+
 	// Scan the full archived WAL timeline before prefix replay so EV-11 can
-	// detect orphan inbox_dedup entries whose emission committed after cutTime
-	// and validate strict T1 < T3 < T4 ordering across the entire archive.
+	// detect orphan inbox_dedup/retired_dedup/outbox_payload entries whose
+	// emission committed after cutTime and validate strict T1 < T3 < T4 order.
 	for _, sid := range slices.Sorted(maps.Keys(arch.wals)) {
 		for _, sp := range arch.wals[sid] {
 			frames, err := decodeWAL(sp.data)
@@ -221,29 +241,13 @@ func CheckRestore(in Input) (retErr error) {
 	var maxRefLSN, maxCatVer logentry.LSN
 	var maxEpoch ids.ShardMapEpoch
 
-	replayShard := func(sid ids.ShardID, stop func(*statemachine.Machine, decodedFrame) bool) (*statemachine.Machine, error) {
+	replayShard := func(sid ids.ShardID, stop func(*statemachine.Machine, decodedFrame) (bool, error)) (*statemachine.Machine, error) {
 		base, err := selectBase(arch, sid, cutTime)
 		if err != nil {
 			return nil, err
 		}
 		sdir := filepath.Join("ref", "shards", string(sid))
-		if err := vfs.MkdirAll(refMem, sdir); err != nil {
-			return nil, err
-		}
-		for _, f := range base.manifest.Files {
-			payload, ok := arch.objects[sid][f.SHA256]
-			if !ok {
-				return nil, fmt.Errorf("missing object %x for shard %q file %s", f.SHA256, sid, f.Path)
-			}
-			full := filepath.Join(sdir, filepath.FromSlash(f.Path))
-			if err := vfs.MkdirAll(refMem, filepath.Dir(full)); err != nil {
-				return nil, err
-			}
-			if err := writeMemFile(refMem, full, payload); err != nil {
-				return nil, err
-			}
-		}
-		m, err := openInspectMachine(refMem, sdir, sid == shardmap.MetaID)
+		m, err := openBaseMachine(refMem, arch, sid, base, sdir)
 		if err != nil {
 			return nil, err
 		}
@@ -265,7 +269,11 @@ func CheckRestore(in Input) (retErr error) {
 				if fr.meta.LSN != nextLSN {
 					return nil, errors.Join(fmt.Errorf("shard %q WAL gap: got LSN %d, want %d", sid, fr.meta.LSN, nextLSN), m.Close())
 				}
-				if stop(m, fr) {
+				shouldStop, serr := stop(m, fr)
+				if serr != nil {
+					return nil, errors.Join(serr, m.Close())
+				}
+				if shouldStop {
 					return m, nil
 				}
 				if err := m.Apply(fr.meta.LSN, fr.entry); err != nil {
@@ -286,8 +294,8 @@ func CheckRestore(in Input) (retErr error) {
 
 	replayed := map[ids.ShardID]bool{}
 	for _, sid := range smAtCut.ActiveTenantShards() {
-		m, err := replayShard(sid, func(_ *statemachine.Machine, fr decodedFrame) bool {
-			return fr.meta.Time > cutTime
+		m, err := replayShard(sid, func(_ *statemachine.Machine, fr decodedFrame) (bool, error) {
+			return fr.meta.Time > cutTime, nil
 		})
 		if err != nil {
 			in.Findings.AddViolation("OP-2", "replay tenant shard %q: %v", sid, err)
@@ -296,8 +304,8 @@ func CheckRestore(in Input) (retErr error) {
 		refMachines[sid] = m
 		replayed[sid] = true
 	}
-	gm, err := replayShard(shardmap.GlobalID, func(m *statemachine.Machine, fr decodedFrame) bool {
-		return fr.meta.Time > cutTime && m.AppliedLSN() >= maxRefLSN
+	gm, err := replayShard(shardmap.GlobalID, func(m *statemachine.Machine, fr decodedFrame) (bool, error) {
+		return fr.meta.Time > cutTime && m.AppliedLSN() >= maxRefLSN, nil
 	})
 	if err != nil {
 		in.Findings.AddViolation("OP-2", "replay global shard: %v", err)
@@ -305,11 +313,15 @@ func CheckRestore(in Input) (retErr error) {
 	}
 	refMachines[shardmap.GlobalID] = gm
 
-	mm, err := replayShard(shardmap.MetaID, func(m *statemachine.Machine, fr decodedFrame) bool {
+	mm, err := replayShard(shardmap.MetaID, func(m *statemachine.Machine, fr decodedFrame) (bool, error) {
 		if fr.meta.Time <= cutTime {
-			return false
+			return false, nil
 		}
-		return m.CatalogVersion() >= maxCatVer && readMetaShardMapEpoch(m) >= maxEpoch
+		epoch, err := readMetaShardMapEpoch(m)
+		if err != nil {
+			return false, err
+		}
+		return m.CatalogVersion() >= maxCatVer && epoch >= maxEpoch, nil
 	})
 	if err != nil {
 		in.Findings.AddViolation("OP-2", "replay meta shard: %v", err)
@@ -335,8 +347,8 @@ func CheckRestore(in Input) (retErr error) {
 		if replayed[sid] {
 			continue
 		}
-		m, err := replayShard(sid, func(_ *statemachine.Machine, fr decodedFrame) bool {
-			return fr.meta.Time > cutTime
+		m, err := replayShard(sid, func(_ *statemachine.Machine, fr decodedFrame) (bool, error) {
+			return fr.meta.Time > cutTime, nil
 		})
 		if err != nil {
 			in.Findings.AddViolation("OP-2", "replay added tenant shard %q: %v", sid, err)
@@ -376,9 +388,7 @@ func CheckRestore(in Input) (retErr error) {
 
 	restoredMem := vfs.NewMem()
 	wantSeed := make(map[ids.ShardID]logentry.LSN, len(finalShards))
-	restoredOutbox := map[outboxEventID]bool{}
-	restoredInbox := map[[16]byte]bool{}
-	restoredRetired := map[[16]byte]bool{}
+	restoredOutbox := newRestoredOutboxState()
 
 	for _, sid := range finalShards {
 		if !gotSet[sid] {
@@ -402,7 +412,7 @@ func CheckRestore(in Input) (retErr error) {
 			}
 		}
 		wantSeed[sid] = gotM.AppliedLSN()
-		if err := collectRestoredOutboxState(gotM, restoredOutbox, restoredInbox, restoredRetired); err != nil {
+		if err := collectRestoredOutboxState(gotM, restoredOutbox); err != nil {
 			in.Findings.AddViolation("EV-11", "scan restored outbox state on shard %q: %v", sid, err)
 		}
 		if cerr := gotM.Close(); cerr != nil {
@@ -414,7 +424,7 @@ func CheckRestore(in Input) (retErr error) {
 		return err
 	}
 
-	sawOutbox := checkOutboxCausality(in.Findings, cutTime, causal, restoredOutbox, restoredInbox, restoredRetired)
+	sawOutbox := checkOutboxCausality(in.Findings, cutTime, causal, restoredOutbox)
 	if in.Target.IsSome() {
 		in.Findings.RecordScene(SceneRestoreExactCut, 1)
 	}

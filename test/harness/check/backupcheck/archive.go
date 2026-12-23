@@ -362,16 +362,36 @@ func readKey(m *statemachine.Machine, key []byte) ([]byte, bool, error) {
 	return bytes.Clone(val), found, nil
 }
 
-func readMetaShardMapEpoch(m *statemachine.Machine) ids.ShardMapEpoch {
+func openBaseMachine(mem *vfs.Mem, arch *parsedArchive, sid ids.ShardID, base baseObj, sdir string) (*statemachine.Machine, error) {
+	if err := vfs.MkdirAll(mem, sdir); err != nil {
+		return nil, err
+	}
+	for _, f := range base.manifest.Files {
+		payload, ok := arch.objects[sid][f.SHA256]
+		if !ok {
+			return nil, fmt.Errorf("missing object %x for shard %q file %s", f.SHA256, sid, f.Path)
+		}
+		full := filepath.Join(sdir, filepath.FromSlash(f.Path))
+		if err := vfs.MkdirAll(mem, filepath.Dir(full)); err != nil {
+			return nil, err
+		}
+		if err := writeMemFile(mem, full, payload); err != nil {
+			return nil, err
+		}
+	}
+	return openInspectMachine(mem, sdir, sid == shardmap.MetaID)
+}
+
+func readMetaShardMapEpoch(m *statemachine.Machine) (ids.ShardMapEpoch, error) {
 	raw, found, err := readKey(m, keyspace.ShardMapKey())
 	if err != nil || !found {
-		return 0
+		return 0, err
 	}
 	sm, err := shardmap.Unmarshal(raw)
 	if err != nil {
-		return 0
+		return 0, err
 	}
-	return sm.Epoch
+	return sm.Epoch, nil
 }
 
 func copyDirToMem(srcFS vfs.FS, srcDir string, dstMem *vfs.Mem, dstDir string) error {

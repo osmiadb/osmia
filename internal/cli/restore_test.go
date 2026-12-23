@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
 )
 
@@ -51,6 +52,10 @@ func TestRestoreFlagValidation(t *testing.T) {
 }
 
 func TestRestoreCallbackDispatchAndExitCodes(t *testing.T) {
+	wantDBID, err := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000009")
+	if err != nil {
+		t.Fatal(err)
+	}
 	wantTime := time.Date(2026, 3, 4, 5, 6, 7, 123000000, time.UTC)
 	var got RestoreRequest
 	var stdout, stderr bytes.Buffer
@@ -66,7 +71,7 @@ func TestRestoreCallbackDispatchAndExitCodes(t *testing.T) {
 		LookupEnv: noEnv,
 		Restore: func(_ context.Context, req RestoreRequest) (RestoreResult, error) {
 			got = req
-			return RestoreResult{DatabaseID: "019512ef-0000-7000-8000-000000000009", CutTime: wantTime, ShardCount: 10}, nil
+			return RestoreResult{DatabaseID: wantDBID, CutTime: wantTime, ShardCount: 10}, nil
 		},
 	})
 	if code != clidefs.ExitCode0 {

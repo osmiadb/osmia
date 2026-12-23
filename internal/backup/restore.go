@@ -103,7 +103,8 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	if err := checkTargetDataDir(opts.FS, dataDir); err != nil {
+	targetExisted, err := checkTargetDataDir(opts.FS, dataDir)
+	if err != nil {
 		return RestoreResult{}, err
 	}
 	if err := ensureParentDir(opts.FS, parent); err != nil {
@@ -159,8 +160,8 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 	replayedTenants := map[ids.ShardID]bool{}
 	for _, sid := range smAtCut.ActiveTenantShards() {
 		st, err := replayShardIntoStaging(ctx, reader, stagingRoot, opts.FS, stagingDir, sid, cutTime, clk,
-			func(_ *statemachine.Machine, fr DecodedWALFrame) bool {
-				return fr.Meta.Time > cutTime
+			func(_ *statemachine.Machine, fr DecodedWALFrame) (bool, error) {
+				return fr.Meta.Time > cutTime, nil
 			},
 		)
 		if err != nil {
@@ -171,8 +172,8 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 	}
 
 	globalStats, err := replayShardIntoStaging(ctx, reader, stagingRoot, opts.FS, stagingDir, shardmap.GlobalID, cutTime, clk,
-		func(m *statemachine.Machine, fr DecodedWALFrame) bool {
-			return fr.Meta.Time > cutTime && m.AppliedLSN() >= maxRefLSN
+		func(m *statemachine.Machine, fr DecodedWALFrame) (bool, error) {
+			return fr.Meta.Time > cutTime && m.AppliedLSN() >= maxRefLSN, nil
 		},
 	)
 	if err != nil {
@@ -184,15 +185,19 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 	recordFloors(globalStats)
 
 	metaStats, err := replayShardIntoStaging(ctx, reader, stagingRoot, opts.FS, stagingDir, shardmap.MetaID, cutTime, clk,
-		func(m *statemachine.Machine, fr DecodedWALFrame) bool {
+		func(m *statemachine.Machine, fr DecodedWALFrame) (bool, error) {
 			if fr.Meta.Time <= cutTime {
-				return false
+				return false, nil
 			}
 			var smEpoch ids.ShardMapEpoch
-			if sm, ok := metaEpochOf(m); ok {
+			smVal, err := metaEpochOf(m)
+			if err != nil {
+				return false, err
+			}
+			if sm, ok := smVal.Get(); ok {
 				smEpoch = sm.Epoch
 			}
-			return m.CatalogVersion() >= maxCatVer && smEpoch >= maxShardMapEpoch
+			return m.CatalogVersion() >= maxCatVer && smEpoch >= maxShardMapEpoch, nil
 		},
 	)
 	if err != nil {
@@ -220,8 +225,8 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 			continue
 		}
 		st, err := replayShardIntoStaging(ctx, reader, stagingRoot, opts.FS, stagingDir, sid, cutTime, clk,
-			func(_ *statemachine.Machine, fr DecodedWALFrame) bool {
-				return fr.Meta.Time > cutTime
+			func(_ *statemachine.Machine, fr DecodedWALFrame) (bool, error) {
+				return fr.Meta.Time > cutTime, nil
 			},
 		)
 		if err != nil {
@@ -274,10 +279,19 @@ func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retEr
 		return RestoreResult{}, fmt.Errorf("restore backup: close staging root: %w", err)
 	}
 	if err := opts.FS.Rename(stagingDir, dataDir); err != nil {
-		return RestoreResult{}, fmt.Errorf("restore backup: publish restored data directory %s: %w", dataDir, err)
+		if targetExisted && errors.Is(err, fs.ErrExist) {
+			if rerr := opts.FS.Remove(dataDir); rerr != nil {
+				return RestoreResult{}, fmt.Errorf("restore backup: remove empty target data directory %s: %w", dataDir, errors.Join(err, rerr))
+			}
+			err = opts.FS.Rename(stagingDir, dataDir)
+		}
+		if err != nil {
+			return RestoreResult{}, fmt.Errorf("restore backup: publish restored data directory %s: %w", dataDir, err)
+		}
 	}
 	if err := syncDir(opts.FS, parent); err != nil {
-		return RestoreResult{}, fmt.Errorf("restore backup: sync parent directory %s: %w", parent, err)
+		cleanupErr := errors.Join(removeAllFS(opts.FS, dataDir), syncDir(opts.FS, parent))
+		return RestoreResult{}, fmt.Errorf("restore backup: sync parent directory %s: %w", parent, errors.Join(err, cleanupErr))
 	}
 	committed = true
 	return RestoreResult{
@@ -300,7 +314,7 @@ func replayShardIntoStaging(
 	shardID ids.ShardID,
 	cutTime backupfmt.UnixNanos,
 	clk clock.Clock,
-	stopAt func(*statemachine.Machine, DecodedWALFrame) bool,
+	stopAt func(*statemachine.Machine, DecodedWALFrame) (bool, error),
 ) (st shardReplayStats, retErr error) {
 	base, err := reader.selectBase(shardID, cutTime)
 	if err != nil {
@@ -342,17 +356,16 @@ func replayShardIntoStaging(
 
 	st.maxCatalogVer = logentry.LSN(base.manifest.CatalogVersion)
 	st.maxShardMapEpoch = base.manifest.ShardMapEpoch
-	if wm, ok := reader.db.watermarks[shardID]; ok {
-		if err := checkWALContiguous(ctx, reader.store, reader.db.id, shardID, base.manifest.CheckpointLSN, base.manifest.CutTime, wm.ShippedLSN, reader.db.wals[shardID]); err != nil {
-			return shardReplayStats{}, err
-		}
-	}
+	wm, hasWM := reader.db.watermarks[shardID]
 	nextLSN := base.manifest.CheckpointLSN + 1
 	prevTime := base.manifest.CutTime
-	stopped := false
+	reachedCut := hasWM && nextLSN > wm.ShippedLSN
 	for _, sp := range reader.db.wals[shardID] {
-		if stopped || sp.last < nextLSN {
+		if reachedCut || sp.last < nextLSN {
 			continue
+		}
+		if hasWM && sp.first > wm.ShippedLSN {
+			break
 		}
 		frames, err := reader.ReadWALSegment(ctx, sp.key)
 		if err != nil {
@@ -363,6 +376,18 @@ func replayShardIntoStaging(
 				prevTime = fr.Meta.Time
 				continue
 			}
+			if hasWM && fr.Meta.LSN > wm.ShippedLSN {
+				reachedCut = nextLSN > wm.ShippedLSN
+				break
+			}
+			stop, serr := stopAt(m, fr)
+			if serr != nil {
+				return shardReplayStats{}, serr
+			}
+			if stop {
+				reachedCut = true
+				break
+			}
 			if fr.Meta.LSN != nextLSN {
 				return shardReplayStats{}, &LSNGapError{
 					ShardID:      shardID,
@@ -371,10 +396,6 @@ func replayShardIntoStaging(
 					PrevTime:     opt.Some(prevTime),
 					NextTime:     opt.Some(fr.Meta.Time),
 				}
-			}
-			if stopAt(m, fr) {
-				stopped = true
-				break
 			}
 			if err := m.Apply(fr.Meta.LSN, fr.Entry); err != nil {
 				return shardReplayStats{}, fmt.Errorf("restore backup: apply shard %q LSN %d: %w", shardID, fr.Meta.LSN, err)
@@ -388,6 +409,18 @@ func replayShardIntoStaging(
 			}
 			prevTime = fr.Meta.Time
 			nextLSN++
+			if hasWM && nextLSN > wm.ShippedLSN {
+				reachedCut = true
+				break
+			}
+		}
+	}
+	if !reachedCut && hasWM && nextLSN <= wm.ShippedLSN {
+		return shardReplayStats{}, &LSNGapError{
+			ShardID:      shardID,
+			MissingFirst: nextLSN,
+			MissingLast:  wm.ShippedLSN,
+			PrevTime:     opt.Some(prevTime),
 		}
 	}
 	if err := m.Checkpoint(); err != nil {
@@ -396,28 +429,33 @@ func replayShardIntoStaging(
 	st.appliedLSN = m.AppliedLSN()
 	st.catalogVersion = m.CatalogVersion()
 	if shardID == shardmap.MetaID {
-		if sm, ok := metaEpochOf(m); ok {
-			st.shardMap = opt.Some(sm)
+		smVal, err := metaEpochOf(m)
+		if err != nil {
+			return shardReplayStats{}, err
 		}
+		st.shardMap = smVal
 	}
 	return st, nil
 }
 
-func metaEpochOf(m *statemachine.Machine) (shardmap.Map, bool) {
+func metaEpochOf(m *statemachine.Machine) (opt.Val[shardmap.Map], error) {
 	v, err := m.Views().View()
 	if err != nil {
-		return shardmap.Map{}, false
+		return opt.None[shardmap.Map](), fmt.Errorf("restore backup: open meta view for shard_map: %w", err)
 	}
 	raw, found, gerr := v.Get(keyspace.ShardMapKey())
 	cerr := v.Close()
-	if gerr != nil || cerr != nil || !found {
-		return shardmap.Map{}, false
+	if err := errors.Join(gerr, cerr); err != nil {
+		return opt.None[shardmap.Map](), fmt.Errorf("restore backup: read meta shard_map: %w", err)
+	}
+	if !found {
+		return opt.None[shardmap.Map](), nil
 	}
 	sm, err := shardmap.Unmarshal(raw)
 	if err != nil {
-		return shardmap.Map{}, false
+		return opt.None[shardmap.Map](), fmt.Errorf("restore backup: decode meta shard_map: %w", err)
 	}
-	return sm, true
+	return opt.Some(sm), nil
 }
 
 func pickNewDBID(override opt.Val[ids.DatabaseID], source ids.DatabaseID) (ids.DatabaseID, error) {
@@ -439,24 +477,24 @@ func pickNewDBID(override opt.Val[ids.DatabaseID], source ids.DatabaseID) (ids.D
 	return ids.DatabaseID{}, errors.New("restore backup: generated database ID matched source database ID")
 }
 
-func checkTargetDataDir(fsys vfs.FS, dataDir string) error {
+func checkTargetDataDir(fsys vfs.FS, dataDir string) (bool, error) {
 	info, err := fsys.Stat(dataDir)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return nil
+		return false, nil
 	case err != nil:
-		return fmt.Errorf("restore backup: stat data directory %s: %w", dataDir, err)
+		return false, fmt.Errorf("restore backup: stat data directory %s: %w", dataDir, err)
 	case !info.IsDir():
-		return fmt.Errorf("restore backup: data directory %s is not a directory", dataDir)
+		return false, fmt.Errorf("restore backup: data directory %s is not a directory", dataDir)
 	}
 	entries, err := fsys.List(dataDir)
 	if err != nil {
-		return fmt.Errorf("restore backup: list data directory %s: %w", dataDir, err)
+		return false, fmt.Errorf("restore backup: list data directory %s: %w", dataDir, err)
 	}
 	if len(entries) > 0 {
-		return fmt.Errorf("restore backup: data directory %s is not empty", dataDir)
+		return false, fmt.Errorf("restore backup: data directory %s is not empty", dataDir)
 	}
-	return nil
+	return true, nil
 }
 
 func ensureParentDir(fsys vfs.FS, dir string) error {

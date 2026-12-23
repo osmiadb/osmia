@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io/fs"
 	"path"
 	"path/filepath"
 	"slices"
@@ -158,7 +159,6 @@ type archiveDB struct {
 	watermarks map[ids.ShardID]backupfmt.ShardWatermark
 	bases      map[ids.ShardID][]archiveBase
 	wals       map[ids.ShardID][]archiveWALSpan
-	objects    map[ids.ShardID]map[[32]byte]backupfmt.ObjectKey
 }
 
 func newArchiveDB(id ids.DatabaseID) *archiveDB {
@@ -167,7 +167,6 @@ func newArchiveDB(id ids.DatabaseID) *archiveDB {
 		watermarks: map[ids.ShardID]backupfmt.ShardWatermark{},
 		bases:      map[ids.ShardID][]archiveBase{},
 		wals:       map[ids.ShardID][]archiveWALSpan{},
-		objects:    map[ids.ShardID]map[[32]byte]backupfmt.ObjectKey{},
 	}
 }
 
@@ -189,52 +188,75 @@ type SnapshotReader struct {
 	closed    bool
 }
 
+const maxArchiveScanRetries = 2
+
 // OpenSnapshotReader lists and validates every object in store, enforces
 // supported envelope and manifest versions, enforces single-DatabaseID
 // homogeneity across all objects, reconstructs the active shard set from
 // Meta's shard_map history, and computes [TMin, TSafe).
+//
+// Watermarks are read before shards are listed so concurrent WAL shipping
+// never advances shipped_lsn past the listed shard set. Concurrent GC
+// deletions returning objstore.ErrNotFound trigger up to maxArchiveScanRetries
+// fresh re-scans.
 func OpenSnapshotReader(ctx context.Context, store objstore.Store) (*SnapshotReader, error) {
 	if store == nil {
 		return nil, errors.New("open backup snapshot reader: store is nil")
 	}
-	byDB, err := scanArchiveObjects(ctx, store)
-	if err != nil {
-		return nil, err
-	}
-	if len(byDB) == 0 {
-		return nil, &ArchiveError{Msg: "backup destination contains no backup objects"}
-	}
-	dbIDs := make([]ids.DatabaseID, 0, len(byDB))
-	for id := range byDB {
-		dbIDs = append(dbIDs, id)
-	}
-	slices.SortFunc(dbIDs, func(a, b ids.DatabaseID) int {
-		return cmp.Compare(a.String(), b.String())
-	})
-	if len(dbIDs) > 1 {
-		windows := make([]DatabaseWindow, 0, len(dbIDs))
-		for _, id := range dbIDs {
-			w, _, _, ierr := inspectArchiveDB(ctx, store, byDB[id])
-			dw := DatabaseWindow{DatabaseID: id, Err: ierr}
-			if ierr == nil {
-				dw.Window = opt.Some(w)
+	for attempt := 0; ; attempt++ {
+		byDB, err := scanArchiveObjects(ctx, store)
+		if err != nil {
+			if errors.Is(err, objstore.ErrNotFound) && attempt < maxArchiveScanRetries {
+				continue
 			}
-			windows = append(windows, dw)
+			return nil, err
 		}
-		return nil, &MixedDatabaseIDsError{Databases: windows}
+		if len(byDB) == 0 {
+			return nil, &ArchiveError{Msg: "backup destination contains no backup objects"}
+		}
+		dbIDs := make([]ids.DatabaseID, 0, len(byDB))
+		for id := range byDB {
+			dbIDs = append(dbIDs, id)
+		}
+		slices.SortFunc(dbIDs, func(a, b ids.DatabaseID) int {
+			return cmp.Compare(a.String(), b.String())
+		})
+		if len(dbIDs) > 1 {
+			windows := make([]DatabaseWindow, 0, len(dbIDs))
+			retry := false
+			for _, id := range dbIDs {
+				w, _, _, ierr := inspectArchiveDB(ctx, store, byDB[id])
+				if errors.Is(ierr, objstore.ErrNotFound) && attempt < maxArchiveScanRetries {
+					retry = true
+					break
+				}
+				dw := DatabaseWindow{DatabaseID: id, Err: ierr}
+				if ierr == nil {
+					dw.Window = opt.Some(w)
+				}
+				windows = append(windows, dw)
+			}
+			if retry {
+				continue
+			}
+			return nil, &MixedDatabaseIDsError{Databases: windows}
+		}
+		db := byDB[dbIDs[0]]
+		window, shards, history, err := inspectArchiveDB(ctx, store, db)
+		if err != nil {
+			if errors.Is(err, objstore.ErrNotFound) && attempt < maxArchiveScanRetries {
+				continue
+			}
+			return nil, err
+		}
+		return &SnapshotReader{
+			store:     store,
+			db:        db,
+			window:    window,
+			shards:    shards,
+			smHistory: history,
+		}, nil
 	}
-	db := byDB[dbIDs[0]]
-	window, shards, history, err := inspectArchiveDB(ctx, store, db)
-	if err != nil {
-		return nil, err
-	}
-	return &SnapshotReader{
-		store:     store,
-		db:        db,
-		window:    window,
-		shards:    shards,
-		smHistory: history,
-	}, nil
 }
 
 // DatabaseID returns the single DatabaseID of the archive.
@@ -347,21 +369,23 @@ func unixNanosBounded(t time.Time) (backupfmt.UnixNanos, bool) {
 
 func scanArchiveObjects(ctx context.Context, store objstore.Store) (map[ids.DatabaseID]*archiveDB, error) {
 	byDB := map[ids.DatabaseID]*archiveDB{}
-	var cursor opt.Val[objstore.PageCursor]
-	for {
-		page, err := store.ListPage(ctx, "", cursor, objstore.MaxListPageSize)
-		if err != nil {
-			return nil, fmt.Errorf("list backup destination: %w", err)
+	// Read watermarks before listing shards so a live shipper that writes WAL
+	// segments and then advances watermarks never produces a watermark ahead of
+	// the listed shard objects.
+	if err := listAndIngestPrefix(ctx, store, byDB, "watermarks/"); err != nil {
+		return nil, err
+	}
+	if err := listAndIngestPrefix(ctx, store, byDB, "shards/"); err != nil {
+		return nil, err
+	}
+	markerKey := backupfmt.MarkerKey()
+	markerData, err := store.Get(ctx, markerKey)
+	if err != nil {
+		if !errors.Is(err, objstore.ErrNotFound) {
+			return nil, fmt.Errorf("read backup marker %s: %w", markerKey, err)
 		}
-		for _, obj := range page.Objects {
-			if err := ingestArchiveObject(ctx, store, byDB, obj); err != nil {
-				return nil, err
-			}
-		}
-		if !page.NextCursor.IsSome() {
-			break
-		}
-		cursor = page.NextCursor
+	} else if err := ingestMarkerData(byDB, markerKey, markerData); err != nil {
+		return nil, err
 	}
 	for _, db := range byDB {
 		for shard, raw := range db.bases {
@@ -373,6 +397,52 @@ func scanArchiveObjects(ctx context.Context, store objstore.Store) (map[ids.Data
 		}
 	}
 	return byDB, nil
+}
+
+func listAndIngestPrefix(ctx context.Context, store objstore.Store, byDB map[ids.DatabaseID]*archiveDB, pfx string) error {
+	var cursor opt.Val[objstore.PageCursor]
+	for {
+		page, err := store.ListPage(ctx, pfx, cursor, objstore.MaxListPageSize)
+		if err != nil {
+			return fmt.Errorf("list backup destination %q: %w", pfx, err)
+		}
+		for _, obj := range page.Objects {
+			if err := ingestArchiveObject(ctx, store, byDB, obj); err != nil {
+				if pfx == "shards/" && errors.Is(err, objstore.ErrNotFound) {
+					// Concurrent GC removed this shard object between ListPage
+					// and Get/GetRange; any object still required by a retained
+					// manifest or replay cut fails loudly when read or replayed.
+					continue
+				}
+				return err
+			}
+		}
+		if !page.NextCursor.IsSome() {
+			return nil
+		}
+		cursor = page.NextCursor
+	}
+}
+
+func ingestMarkerData(byDB map[ids.DatabaseID]*archiveDB, key backupfmt.ObjectKey, data []byte) error {
+	if int64(len(data)) < backupfmt.EnvelopeHeaderSize+backupfmt.EnvelopeTrailerSize {
+		return archiveErr(key, opt.Some(int64(0)), fmt.Sprintf("object size %d is smaller than envelope minimum %d", len(data), backupfmt.EnvelopeHeaderSize+backupfmt.EnvelopeTrailerSize), nil)
+	}
+	ehdr, payload, err := decodeEnvelopeAt(key, data)
+	if err != nil {
+		return err
+	}
+	if byDB[ehdr.DatabaseID] == nil {
+		byDB[ehdr.DatabaseID] = newArchiveDB(ehdr.DatabaseID)
+	}
+	m, err := backupfmt.DecodeMarker(payload)
+	if err != nil {
+		return archiveErr(key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)), err.Error(), err)
+	}
+	if m.DatabaseID != ehdr.DatabaseID {
+		return archiveErr(key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)), fmt.Sprintf("marker database ID %s does not match envelope database ID %s", m.DatabaseID, ehdr.DatabaseID), nil)
+	}
+	return nil
 }
 
 func ingestArchiveObject(ctx context.Context, store objstore.Store, byDB map[ids.DatabaseID]*archiveDB, obj objstore.ObjectInfo) error {
@@ -403,18 +473,7 @@ func ingestArchiveObject(ctx context.Context, store objstore.Store, byDB map[ids
 		if err != nil {
 			return fmt.Errorf("read backup marker %s: %w", key, err)
 		}
-		ehdr, payload, err := decodeEnvelopeAt(key, data)
-		if err != nil {
-			return err
-		}
-		m, err := backupfmt.DecodeMarker(payload)
-		if err != nil {
-			return archiveErr(key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)), err.Error(), err)
-		}
-		if m.DatabaseID != ehdr.DatabaseID {
-			return archiveErr(key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)), fmt.Sprintf("marker database ID %s does not match envelope database ID %s", m.DatabaseID, ehdr.DatabaseID), nil)
-		}
-		return nil
+		return ingestMarkerData(byDB, key, data)
 
 	case strings.HasPrefix(keyStr, "watermarks/"):
 		data, err := store.Get(ctx, key)
@@ -491,14 +550,9 @@ func ingestArchiveObject(ctx context.Context, store objstore.Store, byDB map[ids
 			return nil
 
 		case strings.HasPrefix(tail, "objects/"):
-			digest, ok := parseObjectDigest(key)
-			if !ok {
+			if _, ok := parseObjectDigest(key); !ok {
 				return archiveErr(key, opt.Some(int64(0)), "invalid object blob key", nil)
 			}
-			if db.objects[shardID] == nil {
-				db.objects[shardID] = map[[32]byte]backupfmt.ObjectKey{}
-			}
-			db.objects[shardID][digest] = key
 			return nil
 
 		default:
@@ -547,11 +601,7 @@ func inspectArchiveDB(ctx context.Context, store objstore.Store, db *archiveDB) 
 	if !ok {
 		return RestoreWindow{}, nil, nil, &ArchiveError{Msg: fmt.Sprintf("database %s has no watermark for shard %q", db.id, shardmap.MetaID)}
 	}
-	oldestMetaBase := metaBases[0]
-	if err := checkWALContiguous(ctx, store, db.id, shardmap.MetaID, oldestMetaBase.manifest.CheckpointLSN, oldestMetaBase.manifest.CutTime, metaWM.ShippedLSN, db.wals[shardmap.MetaID]); err != nil {
-		return RestoreWindow{}, nil, nil, err
-	}
-	history, err := readMetaShardMapHistory(ctx, store, db, oldestMetaBase, metaWM.ShippedLSN)
+	history, err := readMetaShardMapHistory(ctx, store, db, metaBases, metaWM.ShippedLSN)
 	if err != nil {
 		return RestoreWindow{}, nil, nil, err
 	}
@@ -578,16 +628,9 @@ func inspectArchiveDB(ctx context.Context, store objstore.Store, db *archiveDB) 
 		if !ok {
 			return RestoreWindow{}, nil, nil, &ArchiveError{Msg: fmt.Sprintf("database %s has no watermark for shard %q", db.id, sid)}
 		}
-		oldestBase := bases[0]
-		latestBase := bases[len(bases)-1]
-		minCut := oldestBase.manifest.CutTime
+		minCut := bases[0].manifest.CutTime
 		for _, b := range bases[1:] {
 			minCut = min(minCut, b.manifest.CutTime)
-		}
-		// Require contiguous archived WAL from the latest base up to the
-		// published watermark shipped_lsn so T_safe cannot mask a missing tail.
-		if err := checkWALContiguous(ctx, store, db.id, sid, latestBase.manifest.CheckpointLSN, latestBase.manifest.CutTime, wm.ShippedLSN, db.wals[sid]); err != nil {
-			return RestoreWindow{}, nil, nil, err
 		}
 		if !hasWindow {
 			tMin, tSafe = minCut, wm.HighTime
@@ -600,90 +643,80 @@ func inspectArchiveDB(ctx context.Context, store objstore.Store, db *archiveDB) 
 	return RestoreWindow{TMin: tMin, TSafe: tSafe}, shards, history, nil
 }
 
-func checkWALContiguous(
-	ctx context.Context,
-	store objstore.Store,
-	dbID ids.DatabaseID,
-	shardID ids.ShardID,
-	baseLSN logentry.LSN,
-	baseTime backupfmt.UnixNanos,
-	shippedLSN logentry.LSN,
-	spans []archiveWALSpan,
-) error {
-	if shippedLSN <= baseLSN {
-		return nil
-	}
-	cur := baseLSN
-	var prevSpan opt.Val[archiveWALSpan]
-	for _, sp := range spans {
-		if sp.last <= cur {
-			prevSpan = opt.Some(sp)
-			continue
-		}
-		if sp.first > cur+1 {
-			missingLast := min(sp.first-1, shippedLSN)
-			prevTime := opt.Some(baseTime)
-			if ps, ok := prevSpan.Get(); ok {
-				if frames, err := readVerifiedWALSegment(ctx, store, dbID, ps.key); err == nil && len(frames) > 0 {
-					prevTime = opt.Some(frames[len(frames)-1].Meta.Time)
-				}
-			}
-			var nextTime opt.Val[backupfmt.UnixNanos]
-			if frames, err := readVerifiedWALSegment(ctx, store, dbID, sp.key); err == nil && len(frames) > 0 {
-				nextTime = opt.Some(frames[0].Meta.Time)
-			}
-			return &LSNGapError{
-				ShardID:      shardID,
-				MissingFirst: cur + 1,
-				MissingLast:  missingLast,
-				PrevTime:     prevTime,
-				NextTime:     nextTime,
-			}
-		}
-		cur = sp.last
-		prevSpan = opt.Some(sp)
-		if cur >= shippedLSN {
-			return nil
-		}
-	}
-	if cur < shippedLSN {
-		prevTime := opt.Some(baseTime)
-		if ps, ok := prevSpan.Get(); ok {
-			if frames, err := readVerifiedWALSegment(ctx, store, dbID, ps.key); err == nil && len(frames) > 0 {
-				prevTime = opt.Some(frames[len(frames)-1].Meta.Time)
-			}
-		}
-		return &LSNGapError{
-			ShardID:      shardID,
-			MissingFirst: cur + 1,
-			MissingLast:  shippedLSN,
-			PrevTime:     prevTime,
-		}
-	}
-	return nil
+type metaRunGap struct {
+	key backupfmt.ObjectKey
+	lsn logentry.LSN
 }
 
-func readMetaShardMapHistory(ctx context.Context, store objstore.Store, db *archiveDB, base archiveBase, shippedLSN logentry.LSN) (history []shardMapSnapshot, retErr error) {
+// readMetaShardMapHistory rebuilds Meta's 0x17 shard_map timeline one
+// contiguous run at a time, restarting cleanly at each newer base checkpoint
+// when earlier WAL segments have been reclaimed.
+func readMetaShardMapHistory(ctx context.Context, store objstore.Store, db *archiveDB, metaBases []archiveBase, shippedLSN logentry.LSN) ([]shardMapSnapshot, error) {
+	var history []shardMapSnapshot
+	for i := range metaBases {
+		runSnaps, nextLSN, prevTime, gap, reached, err := readMetaShardMapRun(ctx, store, db, metaBases[i], shippedLSN)
+		if err != nil {
+			return nil, err
+		}
+		for _, snap := range runSnaps {
+			if len(history) == 0 || snap.lsn > history[len(history)-1].lsn {
+				history = append(history, snap)
+			}
+		}
+		if reached || nextLSN > shippedLSN {
+			return history, nil
+		}
+		if i+1 < len(metaBases) {
+			continue
+		}
+		missingLast := shippedLSN
+		var nextTime opt.Val[backupfmt.UnixNanos]
+		if g, ok := gap.Get(); ok {
+			if g.lsn > 0 && g.lsn-1 < missingLast {
+				missingLast = g.lsn - 1
+			}
+			if frames, ferr := readVerifiedWALSegment(ctx, store, db.id, g.key); ferr == nil && len(frames) > 0 {
+				nextTime = opt.Some(frames[0].Meta.Time)
+			}
+		}
+		return nil, &LSNGapError{
+			ShardID:      shardmap.MetaID,
+			MissingFirst: nextLSN,
+			MissingLast:  missingLast,
+			PrevTime:     opt.Some(prevTime),
+			NextTime:     nextTime,
+		}
+	}
+	return history, nil
+}
+
+func readMetaShardMapRun(
+	ctx context.Context,
+	store objstore.Store,
+	db *archiveDB,
+	base archiveBase,
+	shippedLSN logentry.LSN,
+) (history []shardMapSnapshot, nextLSN logentry.LSN, prevTime backupfmt.UnixNanos, gap opt.Val[metaRunGap], reached bool, retErr error) {
 	mem := vfs.NewMem()
 	rootDir := "meta"
 	if err := mem.Mkdir(rootDir); err != nil {
-		return nil, err
+		return nil, 0, 0, opt.None[metaRunGap](), false, err
 	}
 	root, err := vfs.OpenRoot(mem, rootDir)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, opt.None[metaRunGap](), false, err
 	}
 	for _, f := range base.manifest.Files {
 		payload, err := readVerifiedBaseObject(ctx, store, db.id, shardmap.MetaID, f)
 		if err != nil {
-			return nil, errors.Join(err, root.Close())
+			return nil, 0, 0, opt.None[metaRunGap](), false, errors.Join(err, root.Close())
 		}
 		if err := writeConfinedFile(root, f.Path, payload); err != nil {
-			return nil, errors.Join(err, root.Close())
+			return nil, 0, 0, opt.None[metaRunGap](), false, errors.Join(err, root.Close())
 		}
 	}
 	if err := root.Close(); err != nil {
-		return nil, err
+		return nil, 0, 0, opt.None[metaRunGap](), false, err
 	}
 	clk := clock.Real{}
 	ex := background.New(background.Options{Clock: clk, Stepped: true})
@@ -692,25 +725,30 @@ func readMetaShardMapHistory(ctx context.Context, store objstore.Store, db *arch
 		Tables:      kv.Options{Clock: clk, Executor: ex},
 	})
 	if err != nil {
-		return nil, errors.Join(err, ex.Close())
+		return nil, 0, 0, opt.None[metaRunGap](), false, errors.Join(err, ex.Close())
 	}
 	defer func() {
 		retErr = errors.Join(retErr, m.Close(), ex.Close())
 	}()
 
+	if m.AppliedLSN() != base.manifest.CheckpointLSN {
+		return nil, 0, 0, opt.None[metaRunGap](), false, archiveErr(base.key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)),
+			fmt.Sprintf("shard %q base checkpoint applied LSN %d does not match manifest LSN %d", shardmap.MetaID, m.AppliedLSN(), base.manifest.CheckpointLSN), nil)
+	}
+
 	v, err := m.Views().View()
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, opt.None[metaRunGap](), false, err
 	}
 	rawSM, found, gerr := v.Get(keyspace.ShardMapKey())
 	gerr = errors.Join(gerr, v.Close())
 	if gerr != nil {
-		return nil, gerr
+		return nil, 0, 0, opt.None[metaRunGap](), false, gerr
 	}
 	if found {
 		sm, err := shardmap.Unmarshal(rawSM)
 		if err != nil {
-			return nil, archiveErr(base.key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)), fmt.Sprintf("decode shard_map in meta base: %v", err), err)
+			return nil, 0, 0, opt.None[metaRunGap](), false, archiveErr(base.key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)), fmt.Sprintf("decode shard_map in meta base: %v", err), err)
 		}
 		history = append(history, shardMapSnapshot{
 			lsn:  base.manifest.CheckpointLSN,
@@ -718,18 +756,24 @@ func readMetaShardMapHistory(ctx context.Context, store objstore.Store, db *arch
 			sm:   sm,
 		})
 	}
+	nextLSN = base.manifest.CheckpointLSN + 1
+	prevTime = base.manifest.CutTime
 	if shippedLSN <= base.manifest.CheckpointLSN {
-		return history, nil
+		return history, nextLSN, prevTime, opt.None[metaRunGap](), true, nil
 	}
-	nextLSN := base.manifest.CheckpointLSN + 1
-	prevTime := base.manifest.CutTime
 	for _, sp := range db.wals[shardmap.MetaID] {
 		if sp.last < nextLSN {
 			continue
 		}
+		if sp.first > nextLSN {
+			if sp.first <= shippedLSN {
+				return history, nextLSN, prevTime, opt.Some(metaRunGap{key: sp.key, lsn: sp.first}), false, nil
+			}
+			return history, nextLSN, prevTime, opt.None[metaRunGap](), false, nil
+		}
 		frames, err := readVerifiedWALSegment(ctx, store, db.id, sp.key)
 		if err != nil {
-			return nil, err
+			return nil, 0, 0, opt.None[metaRunGap](), false, err
 		}
 		for _, fr := range frames {
 			if fr.Meta.LSN < nextLSN {
@@ -737,17 +781,11 @@ func readMetaShardMapHistory(ctx context.Context, store objstore.Store, db *arch
 				continue
 			}
 			if fr.Meta.LSN != nextLSN {
-				return nil, &LSNGapError{
-					ShardID:      shardmap.MetaID,
-					MissingFirst: nextLSN,
-					MissingLast:  fr.Meta.LSN - 1,
-					PrevTime:     opt.Some(prevTime),
-					NextTime:     opt.Some(fr.Meta.Time),
-				}
+				return history, nextLSN, prevTime, opt.Some(metaRunGap{key: sp.key, lsn: fr.Meta.LSN}), false, nil
 			}
 			entry, err := logentry.DecodeEntry(fr.Meta.LSN, fr.Entry)
 			if err != nil {
-				return nil, archiveErr(sp.key, opt.Some(int64(backupfmt.EnvelopeHeaderSize+fr.Offset)), fmt.Sprintf("decode WAL entry at LSN %d: %v", fr.Meta.LSN, err), err)
+				return nil, 0, 0, opt.None[metaRunGap](), false, archiveErr(sp.key, opt.Some(int64(backupfmt.EnvelopeHeaderSize+fr.Offset)), fmt.Sprintf("decode WAL entry at LSN %d: %v", fr.Meta.LSN, err), err)
 			}
 			for _, mut := range entry.Mutations {
 				put, ok := mut.(logentry.TablePut)
@@ -756,7 +794,7 @@ func readMetaShardMapHistory(ctx context.Context, store objstore.Store, db *arch
 				}
 				sm, err := shardmap.Unmarshal(put.Value)
 				if err != nil {
-					return nil, archiveErr(sp.key, opt.Some(int64(backupfmt.EnvelopeHeaderSize+fr.Offset)), fmt.Sprintf("decode shard_map at LSN %d: %v", fr.Meta.LSN, err), err)
+					return nil, 0, 0, opt.None[metaRunGap](), false, archiveErr(sp.key, opt.Some(int64(backupfmt.EnvelopeHeaderSize+fr.Offset)), fmt.Sprintf("decode shard_map at LSN %d: %v", fr.Meta.LSN, err), err)
 				}
 				history = append(history, shardMapSnapshot{
 					lsn:  fr.Meta.LSN,
@@ -767,11 +805,11 @@ func readMetaShardMapHistory(ctx context.Context, store objstore.Store, db *arch
 			prevTime = fr.Meta.Time
 			nextLSN++
 			if nextLSN > shippedLSN {
-				return history, nil
+				return history, nextLSN, prevTime, opt.None[metaRunGap](), true, nil
 			}
 		}
 	}
-	return history, nil
+	return history, nextLSN, prevTime, opt.None[metaRunGap](), false, nil
 }
 
 func decodeEnvelopeHeaderAt(key backupfmt.ObjectKey, data []byte) (backupfmt.EnvelopeHeader, error) {
@@ -781,12 +819,8 @@ func decodeEnvelopeHeaderAt(key backupfmt.ObjectKey, data []byte) (backupfmt.Env
 	hdr, err := backupfmt.DecodeEnvelopeHeader(data[:backupfmt.EnvelopeHeaderSize])
 	if err != nil {
 		off := int64(0)
-		if strings.Contains(err.Error(), "crc32c mismatch") {
-			off = 28
-		} else if strings.Contains(err.Error(), "unsupported version") {
-			off = 8
-		} else if strings.Contains(err.Error(), "database ID") {
-			off = 12
+		if herr, ok := errors.AsType[*backupfmt.HeaderError](err); ok {
+			off = herr.Offset
 		}
 		return backupfmt.EnvelopeHeader{}, archiveErr(key, opt.Some(off), err.Error(), err)
 	}
@@ -840,6 +874,10 @@ func readVerifiedBaseObject(ctx context.Context, store objstore.Store, wantDB id
 }
 
 func readVerifiedWALSegment(ctx context.Context, store objstore.Store, wantDB ids.DatabaseID, key backupfmt.ObjectKey) ([]DecodedWALFrame, error) {
+	first, last, ok := parseWALKey(key)
+	if !ok {
+		return nil, archiveErr(key, opt.Some(int64(0)), "invalid WAL segment key", nil)
+	}
 	data, err := store.Get(ctx, key)
 	if err != nil {
 		return nil, fmt.Errorf("read backup WAL segment %s: %w", key, err)
@@ -854,6 +892,23 @@ func readVerifiedWALSegment(ctx context.Context, store objstore.Store, wantDB id
 	frames, err := decodeWALFramesWithOffset(key, payload)
 	if err != nil {
 		return nil, err
+	}
+	if len(frames) == 0 {
+		return nil, archiveErr(key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)), "WAL segment contains no frames", nil)
+	}
+	if frames[0].Meta.LSN != first {
+		return nil, archiveErr(key, opt.Some(int64(backupfmt.EnvelopeHeaderSize+frames[0].Offset)),
+			fmt.Sprintf("WAL segment first frame LSN %d does not match key start LSN %d", frames[0].Meta.LSN, first), nil)
+	}
+	if frames[len(frames)-1].Meta.LSN != last {
+		return nil, archiveErr(key, opt.Some(int64(backupfmt.EnvelopeHeaderSize+frames[len(frames)-1].Offset)),
+			fmt.Sprintf("WAL segment last frame LSN %d does not match key end LSN %d", frames[len(frames)-1].Meta.LSN, last), nil)
+	}
+	for i := 1; i < len(frames); i++ {
+		if frames[i].Meta.LSN != frames[i-1].Meta.LSN+1 {
+			return nil, archiveErr(key, opt.Some(int64(backupfmt.EnvelopeHeaderSize+frames[i].Offset)),
+				fmt.Sprintf("WAL segment frame LSN %d is not consecutive after %d", frames[i].Meta.LSN, frames[i-1].Meta.LSN), nil)
+		}
 	}
 	return frames, nil
 }
@@ -899,9 +954,22 @@ func decodeWALFramesWithOffset(key backupfmt.ObjectKey, payload []byte) ([]Decod
 
 func writeConfinedFile(root vfs.Root, relSlash string, data []byte) (err error) {
 	rel := filepath.FromSlash(relSlash)
-	if dir := path.Dir(relSlash); dir != "." && dir != "" {
-		if err := root.MkdirAll(filepath.FromSlash(dir)); err != nil {
-			return fmt.Errorf("create staged directory %s: %w", dir, err)
+	dir := path.Dir(relSlash)
+	var createdDirs []string
+	if dir != "." && dir != "" {
+		for cur := dir; cur != "." && cur != "/" && cur != ""; cur = path.Dir(cur) {
+			if _, serr := root.Stat(filepath.FromSlash(cur)); errors.Is(serr, fs.ErrNotExist) {
+				createdDirs = append(createdDirs, cur)
+				continue
+			} else if serr != nil {
+				return fmt.Errorf("stat staged directory %s: %w", cur, serr)
+			}
+			break
+		}
+		if len(createdDirs) > 0 {
+			if err := root.MkdirAll(filepath.FromSlash(dir)); err != nil {
+				return fmt.Errorf("create staged directory %s: %w", dir, err)
+			}
 		}
 	}
 	f, err := root.Create(rel)
@@ -919,9 +987,25 @@ func writeConfinedFile(root vfs.Root, relSlash string, data []byte) (err error) 
 	if cerr != nil {
 		return fmt.Errorf("close staged file %s: %w", relSlash, cerr)
 	}
-	if dir := path.Dir(relSlash); dir != "." && dir != "" {
+	if dir != "." && dir != "" {
 		if err := root.SyncDir(filepath.FromSlash(dir)); err != nil {
 			return fmt.Errorf("sync staged directory %s: %w", dir, err)
+		}
+		// Sync every newly created ancestor and the existing parent that holds
+		// the topmost newly created directory entry (e.g., streams/<id>/.seg).
+		for i := 1; i < len(createdDirs); i++ {
+			if err := root.SyncDir(filepath.FromSlash(createdDirs[i])); err != nil {
+				return fmt.Errorf("sync staged directory %s: %w", createdDirs[i], err)
+			}
+		}
+		if len(createdDirs) > 0 {
+			topParent := path.Dir(createdDirs[len(createdDirs)-1])
+			if topParent == "" {
+				topParent = "."
+			}
+			if err := root.SyncDir(filepath.FromSlash(topParent)); err != nil {
+				return fmt.Errorf("sync staged directory %s: %w", topParent, err)
+			}
 		}
 	}
 	return nil

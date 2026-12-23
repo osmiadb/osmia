@@ -63,26 +63,40 @@ func EncodeEnvelopeHeader(dbID ids.DatabaseID) ([EnvelopeHeaderSize]byte, error)
 	return hdr, nil
 }
 
+// HeaderError reports a malformed or unsupported backup envelope header and
+// the byte offset of the offending field within the 32-byte header.
+type HeaderError struct {
+	Offset int64
+	Msg    string
+	Err    error
+}
+
+func (e *HeaderError) Error() string {
+	return "decode backup envelope header: " + e.Msg
+}
+
+func (e *HeaderError) Unwrap() error { return e.Err }
+
 // DecodeEnvelopeHeader validates and decodes a 32-byte envelope header.
 func DecodeEnvelopeHeader(b []byte) (EnvelopeHeader, error) {
 	if len(b) != EnvelopeHeaderSize {
-		return EnvelopeHeader{}, fmt.Errorf("decode backup envelope header: got %d bytes, want %d", len(b), EnvelopeHeaderSize)
+		return EnvelopeHeader{}, &HeaderError{Offset: 0, Msg: fmt.Sprintf("got %d bytes, want %d", len(b), EnvelopeHeaderSize)}
 	}
 	if !bytes.Equal(b[0:8], envelopeMagic[:]) {
-		return EnvelopeHeader{}, errors.New("decode backup envelope header: invalid magic")
+		return EnvelopeHeader{}, &HeaderError{Offset: 0, Msg: "invalid magic"}
 	}
 	wantCRC := binary.LittleEndian.Uint32(b[28:32])
 	gotCRC := crc32.Checksum(b[0:28], crc32cTable)
 	if gotCRC != wantCRC {
-		return EnvelopeHeader{}, fmt.Errorf("decode backup envelope header: crc32c mismatch: got %08x, want %08x", gotCRC, wantCRC)
+		return EnvelopeHeader{}, &HeaderError{Offset: 28, Msg: fmt.Sprintf("crc32c mismatch: got %08x, want %08x", gotCRC, wantCRC)}
 	}
 	ver := binary.LittleEndian.Uint32(b[8:12])
 	if ver != EnvelopeVersion {
-		return EnvelopeHeader{}, fmt.Errorf("decode backup envelope header: unsupported version %d, want %d", ver, EnvelopeVersion)
+		return EnvelopeHeader{}, &HeaderError{Offset: 8, Msg: fmt.Sprintf("unsupported version %d, want %d", ver, EnvelopeVersion)}
 	}
 	dbID, err := ids.DatabaseIDFromBytes(b[12:28])
 	if err != nil {
-		return EnvelopeHeader{}, fmt.Errorf("decode backup envelope header: %w", err)
+		return EnvelopeHeader{}, &HeaderError{Offset: 12, Msg: err.Error(), Err: err}
 	}
 	return EnvelopeHeader{Version: ver, DatabaseID: dbID}, nil
 }

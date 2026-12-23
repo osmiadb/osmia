@@ -272,6 +272,11 @@ func (r *dropRun) commit(ctx context.Context, sh Shard, op commitrequest.StreamO
 		DiskFullPolicy: r.d.DiskFullPolicy,
 	})
 	if err != nil {
+		if ans.OutboxDiscarded > 0 {
+			r.e.gate.Invalidate()
+			r.e.WakeUpkeep()
+			r.add(sh.ID(), ans.OutboxDiscarded)
+		}
 		return commitrequest.Answer{}, r.failed(err)
 	}
 	return ans, nil

@@ -647,7 +647,7 @@ func CheckKeysWithAuth(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyInde
 					}
 				}
 			case ranAgain(op):
-				if d, ok := verifiedDenials[i]; ok && d.Verified {
+				if d, ok := verifiedDenials[i]; ok && d.IsVerified() {
 					break
 				}
 				for _, e := range epochs {
@@ -747,7 +747,7 @@ func checkReuseProbe(h *checkcore.HistoryIndex, idx *checkcore.IdempotencyIndex,
 		case op.Outcome == history.OK:
 			f.AddViolation("TX-6", "reuse probe operation %d succeeded for the key %q of the tenant %q while the record from LSN %d was valid, want IDEMPOTENCY_KEY_REUSED", op.ID, key, tenant, mustOther.commitLSN)
 		case op.Outcome == history.Fail && op.Reason != "" && op.Reason != reasons.LeaderUnavailable.Reason():
-			if d, ok := verifiedDenials[p]; ok && d.Verified {
+			if d, ok := verifiedDenials[p]; ok && d.IsVerified() {
 				break
 			}
 			f.AddViolation("TX-6", "reuse probe operation %d failed with %s for the key %q of the tenant %q while the record from LSN %d was valid, want IDEMPOTENCY_KEY_REUSED", op.ID, op.Reason, key, tenant, mustOther.commitLSN)

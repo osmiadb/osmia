@@ -710,3 +710,54 @@ func TestUpkeepThreadsSweepCursorAndClearsOnCompletion(t *testing.T) {
 		}
 	})
 }
+
+func TestDropPreservesCommittedCountsOnPartialFailureAndConfirmedUnknown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		sh := &fakeShard{id: "shard_1", kv: newFakeKV(), leader: &fakeLeader{time: v.Now()}}
+		calls := 0
+		cm := &fakeCommitter{
+			outboxFn: func(context.Context, ids.ShardID, commitrequest.StreamOp, time.Time) (commitrequest.Answer, error) {
+				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
+			},
+			dropFn: func(_ context.Context, _ ids.ShardID, _ commitrequest.StreamOp, policy CommitPolicy) (commitrequest.Answer, error) {
+				calls++
+				if calls == 1 {
+					ans := commitrequest.Answer{Kind: commitrequest.Committed, LSN: 1, OutboxDiscarded: 3, More: true}
+					return ans, policy.Committed(t.Context(), ans)
+				}
+				return commitrequest.Answer{
+					Kind:            commitrequest.Unknown,
+					LSN:             2,
+					OutboxDiscarded: 2,
+				}, policy.Unknown(errors.New("canceled after apply"))
+			},
+		}
+		e := newFakeEngine(t, v, nil, nil, cm, nil, sh)
+		counts, err := e.Drop(t.Context(), DropTarget{Tenant: keyspace.NoTenant()})
+		if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.CommitResultUnknown {
+			t.Fatalf("Drop err = %v, want COMMIT_RESULT_UNKNOWN", err)
+		}
+		if len(counts) != 1 || counts[0].ShardID != "shard_1" || counts[0].Count != 5 {
+			t.Fatalf("Drop counts = %+v, want [{shard_1 5}] (batch 1 + confirmed Unknown batch 2)", counts)
+		}
+
+		// Batch 2 fails with unconfirmed Unknown (OutboxDiscarded = 0): batch 1 count preserved.
+		calls = 0
+		cm.dropFn = func(_ context.Context, _ ids.ShardID, _ commitrequest.StreamOp, policy CommitPolicy) (commitrequest.Answer, error) {
+			calls++
+			if calls == 1 {
+				ans := commitrequest.Answer{Kind: commitrequest.Committed, LSN: 1, OutboxDiscarded: 4, More: true}
+				return ans, policy.Committed(t.Context(), ans)
+			}
+			return commitrequest.Answer{}, policy.Unknown(errors.New("shard lost"))
+		}
+		counts, err = e.Drop(t.Context(), DropTarget{Tenant: keyspace.NoTenant()})
+		if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.CommitResultUnknown {
+			t.Fatalf("Drop partial err = %v, want COMMIT_RESULT_UNKNOWN", err)
+		}
+		if len(counts) != 1 || counts[0].ShardID != "shard_1" || counts[0].Count != 4 {
+			t.Fatalf("Drop partial counts = %+v, want [{shard_1 4}]", counts)
+		}
+	})
+}

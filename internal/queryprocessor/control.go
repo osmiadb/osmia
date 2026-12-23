@@ -253,7 +253,7 @@ func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, class b
 	}
 	snapCatalog := s.Catalog().Version()
 	tx := p.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
-	if err := p.auth.controlAdmin(func() (catalog.AuthSnapshot, error) { return s.Catalog().Auth(s.Scan) }, cap, "OUTBOX pause and resume require the admin role"); err != nil {
+	if _, err := p.auth.controlAdmin(func() (catalog.AuthSnapshot, error) { return s.Catalog().Auth(s.Scan) }, cap, "OUTBOX pause and resume require the admin role"); err != nil {
 		return ControlResult{}, 0, abort(tx, err)
 	}
 	state, err := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) }).ControlState()
@@ -298,13 +298,13 @@ func (p *Processor) dropOutbox(ctx context.Context, parsed *syntax.Parsed, param
 	if err := p.catchUpCatalog(ctx, shardmap.MetaID); err != nil {
 		return ControlResult{}, err
 	}
-	d, tenantType, err := p.outboxDropOf(ctx, parsed, params, cap)
+	d, tenantType, roles, err := p.outboxDropOf(ctx, parsed, params, cap)
 	if err != nil {
 		return ControlResult{}, err
 	}
 	d.DiskFullPolicy = policy
 	counts, err := p.router.DropOutbox(ctx, d)
-	emitDropOutboxAuditLines(ctx, p, parsed, d, tenantType, counts, cap.Principal())
+	emitDropOutboxAuditLines(ctx, p, parsed, d, tenantType, counts, cap.Principal(), roles)
 	if err != nil {
 		return ControlResult{}, err
 	}
@@ -316,73 +316,76 @@ func (p *Processor) dropOutbox(ctx context.Context, parsed *syntax.Parsed, param
 }
 
 // outboxDropOf binds the DROP OUTBOX parsed with the named parameters
-// params on the last committed state of p, and returns what it discards and
-// its resolved tenant type name for audit logging.
-// A tenant ID that is NULL fails with INVALID_VALUE.
-func (p *Processor) outboxDropOf(ctx context.Context, parsed *syntax.Parsed, params ParamMap, cap auth.ControlCap) (OutboxDrop, opt.Val[dberr.Ident], error) {
+// params on the last committed state of p, and returns what it discards,
+// its resolved tenant type name, and the caller's direct live roles for audit
+// logging. A tenant ID that is NULL fails with INVALID_VALUE.
+func (p *Processor) outboxDropOf(ctx context.Context, parsed *syntax.Parsed, params ParamMap, cap auth.ControlCap) (OutboxDrop, opt.Val[dberr.Ident], []authz.RoleName, error) {
 	s, err := p.confirmedSnapshot(ctx, 0)
 	if err != nil {
-		return OutboxDrop{}, opt.None[dberr.Ident](), err
+		return OutboxDrop{}, opt.None[dberr.Ident](), nil, err
 	}
 	q := multiview.NewSingleView(s, nil, newRequest(ctx, tenant.Key{}))
-	d, tenantType, err := p.evalOutboxDrop(q, parsed, params, cap)
+	d, tenantType, roles, err := p.evalOutboxDrop(q, parsed, params, cap)
 	if cerr := q.Close(); cerr != nil {
-		return OutboxDrop{}, opt.None[dberr.Ident](), errors.Join(err, cerr)
+		return OutboxDrop{}, opt.None[dberr.Ident](), nil, errors.Join(err, cerr)
 	}
-	return d, tenantType, err
+	return d, tenantType, roles, err
 }
 
 // evalOutboxDrop checks DROP OUTBOX authorization before binding the tenant
 // expression or ON target, then binds in the catalog of q and evaluates its
 // tenant ID with the named parameters params.
-func (p *Processor) evalOutboxDrop(q *multiview.SingleView, parsed *syntax.Parsed, params ParamMap, cap auth.ControlCap) (OutboxDrop, opt.Val[dberr.Ident], error) {
+func (p *Processor) evalOutboxDrop(q *multiview.SingleView, parsed *syntax.Parsed, params ParamMap, cap auth.ControlCap) (OutboxDrop, opt.Val[dberr.Ident], []authz.RoleName, error) {
 	raw, ok := parsed.Statement.(*syntax.DropOutbox)
 	if !ok {
-		return OutboxDrop{}, opt.None[dberr.Ident](), dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("expected %s, found %s", dberr.IdentOf(statements.DropOutbox), dberr.IdentOf(parsed.Statement.Kind())))
+		return OutboxDrop{}, opt.None[dberr.Ident](), nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("expected %s, found %s", dberr.IdentOf(statements.DropOutbox), dberr.IdentOf(parsed.Statement.Kind())))
 	}
+	var roles []authz.RoleName
+	var aerr error
 	if raw.TenantType == nil {
-		if err := p.auth.controlAdmin(q.AuthSnapshot, cap, "DROP OUTBOX GLOBAL requires the admin role"); err != nil {
-			return OutboxDrop{}, opt.None[dberr.Ident](), err
-		}
-	} else if err := p.auth.controlDropOutboxTenant(q.AuthSnapshot, cap, raw.TenantType, q.Catalog()); err != nil {
-		return OutboxDrop{}, opt.None[dberr.Ident](), err
+		roles, aerr = p.auth.controlAdmin(q.AuthSnapshot, cap, "DROP OUTBOX GLOBAL requires the admin role")
+	} else {
+		roles, aerr = p.auth.controlDropOutboxTenant(q.AuthSnapshot, cap, raw.TenantType, q.Catalog())
+	}
+	if aerr != nil {
+		return OutboxDrop{}, opt.None[dberr.Ident](), nil, aerr
 	}
 	reads := catalog.Get(q.SnapshotLookup)
 	st, paramTable, err := bind.BindDropOutbox(parsed, bind.Catalog{Uses: q.Catalog(), Reads: reads, Snapshot: q.SnapshotCatalog()})
 	if err != nil {
-		return OutboxDrop{}, opt.None[dberr.Ident](), err
+		return OutboxDrop{}, opt.None[dberr.Ident](), nil, err
 	}
 	values, err := namedParams(params, paramTable)
 	if err != nil {
-		return OutboxDrop{}, opt.None[dberr.Ident](), err
+		return OutboxDrop{}, opt.None[dberr.Ident](), nil, err
 	}
 	d := OutboxDrop{To: st.To}
 	if st.Target != nil {
 		d.Target = opt.Some(st.Target.ID)
 	}
 	if st.Tenant == nil {
-		return d, opt.None[dberr.Ident](), nil
+		return d, opt.None[dberr.Ident](), roles, nil
 	}
 	env := &bind.Env{Params: values, Now: q.Time().Truncate(time.Microsecond), IDs: p.lead, Work: q.Account()}
 	v, err := st.Tenant.Eval(nil, env)
 	if err != nil {
-		return OutboxDrop{}, opt.None[dberr.Ident](), err
+		return OutboxDrop{}, opt.None[dberr.Ident](), nil, err
 	}
 	if v.IsNull() {
-		return OutboxDrop{}, opt.None[dberr.Ident](), dberr.New(reasons.InvalidValue, "the tenant of DROP OUTBOX is NULL; give the ID of a tenant")
+		return OutboxDrop{}, opt.None[dberr.Ident](), nil, dberr.New(reasons.InvalidValue, "the tenant of DROP OUTBOX is NULL; give the ID of a tenant")
 	}
 	k, err := tenant.Of(st.TenantType, v, "the tenant of DROP OUTBOX")
 	if err != nil {
-		return OutboxDrop{}, opt.None[dberr.Ident](), err
+		return OutboxDrop{}, opt.None[dberr.Ident](), nil, err
 	}
 	typeName, err := p.tenantTypeName(k.TypeID())
 	if err != nil {
-		return OutboxDrop{}, opt.None[dberr.Ident](), err
+		return OutboxDrop{}, opt.None[dberr.Ident](), nil, err
 	}
 	id, _ := k.Get()
 	d.Tenant = keyspace.ForTenant(k.TypeID(), id)
 	d.TenantKey = k
-	return d, opt.Some(typeName), nil
+	return d, opt.Some(typeName), roles, nil
 }
 
 // allDataShards returns the IDs of the Global Shard and of every other Data
@@ -522,26 +525,25 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 	if err != nil {
 		return ControlResult{}, nil, 0, abort(tx, err)
 	}
-	var privs []idempotency.PrivilegeEntry
 	nsTarget, found, nerr := tx.Catalog().Name(catalog.NoNamespace, nsName)
 	if nerr != nil {
 		return ControlResult{}, nil, 0, abort(tx, nerr)
 	}
-	if found {
-		var tk idempotency.PrivilegeTargetKind
-		switch controlObjectKind(t.object) {
-		case catalog.KindConsumer:
-			tk = idempotency.PrivTargetConsumer
-		case catalog.KindQueue:
-			tk = idempotency.PrivTargetQueue
-		case catalog.KindSchedule:
-			tk = idempotency.PrivTargetSchedule
-		case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType:
-		}
-		if tk != 0 {
-			privs = []idempotency.PrivilegeEntry{idempotency.ObjectPrivilege(tk, authz.PrivPause, nsTarget.ID, d.Object().ID)}
-		}
+	if !found || nsTarget.Kind != catalog.KindNamespace {
+		return ControlResult{}, nil, 0, abort(tx, dberr.Internal(errors.New("control target namespace is missing from catalog")))
 	}
+	var tk idempotency.PrivilegeTargetKind
+	switch controlObjectKind(t.object) {
+	case catalog.KindConsumer:
+		tk = idempotency.PrivTargetConsumer
+	case catalog.KindQueue:
+		tk = idempotency.PrivTargetQueue
+	case catalog.KindSchedule:
+		tk = idempotency.PrivTargetSchedule
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType:
+		return ControlResult{}, nil, 0, abort(tx, dberr.Internal(errors.New("control target has an unsupported object kind")))
+	}
+	privs := []idempotency.PrivilegeEntry{idempotency.ObjectPrivilege(tk, authz.PrivPause, nsTarget.ID, d.Object().ID)}
 	ca := &commitAuth{
 		principal:  cap.Principal(),
 		isCatalog:  true,

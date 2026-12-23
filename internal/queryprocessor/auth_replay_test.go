@@ -13,8 +13,10 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
@@ -231,14 +233,33 @@ func TestLegacyRecordWithoutPrivilegeBitFailsClosedToUnscopedAdmin(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy := idempotency.Record{Kind: idempotency.RecordOfExecuteTx, HasPrivileges: false}
-	_, denyErr := f.l.auth.checkReplayAuth(t.Context(), appLP.Principal(), f.tn, false, 0, legacy)
-	wantReason(t, "non-admin legacy replay", denyErr, reasons.PermissionDenied)
-	_, denyErr = f.l.auth.checkReplayAuth(t.Context(), scopedPrincipal, f.tn, false, 0, legacy)
-	wantReason(t, "tenant-scoped admin legacy replay", denyErr, reasons.PermissionDenied)
-	authErr, denyErr := f.l.auth.checkReplayAuth(t.Context(), adminLP.Principal(), f.tn, false, 0, legacy)
-	if authErr != nil || denyErr != nil {
-		t.Fatalf("unscoped admin legacy replay = (%v, %v), want (nil, nil)", authErr, denyErr)
+	legacy := idempotency.Record{Kind: idempotency.RecordOfExecuteTx, Privileges: idempotency.LegacyPrivileges()}
+	assertDenied := func(label string, out interactive.ReplayAuthOutcome, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s returned unexpected error: %v", label, err)
+		}
+		got := interactive.MatchReplayAuth(out, interactive.ReplayAuthCases[error]{
+			Allowed: func() error { return nil },
+			Unauth:  func(e error) error { return e },
+			Denied:  func(e error) error { return e },
+		})
+		wantReason(t, label, got, reasons.PermissionDenied)
+	}
+	out, err := f.l.auth.checkReplayAuth(t.Context(), appLP.Principal(), f.tn, false, 0, legacy)
+	assertDenied("non-admin legacy replay", out, err)
+	out, err = f.l.auth.checkReplayAuth(t.Context(), scopedPrincipal, f.tn, false, 0, legacy)
+	assertDenied("tenant-scoped admin legacy replay", out, err)
+	out, err = f.l.auth.checkReplayAuth(t.Context(), adminLP.Principal(), f.tn, false, 0, legacy)
+	if err != nil {
+		t.Fatalf("unscoped admin legacy replay err = %v", err)
+	}
+	if !interactive.MatchReplayAuth(out, interactive.ReplayAuthCases[bool]{
+		Allowed: func() bool { return true },
+		Unauth:  func(error) bool { return false },
+		Denied:  func(error) bool { return false },
+	}) {
+		t.Fatalf("unscoped admin legacy replay = %T, want allowed", out)
 	}
 }
 
@@ -402,5 +423,361 @@ func TestDropOutboxEmitsAggregatedPerShardAuditIncludingPartialFailure(t *testin
 	}
 	if len(wantByShard) != 0 {
 		t.Fatalf("missing shards in audit output: %v", wantByShard)
+	}
+}
+
+func TestNonAdminDropSchemaAndPostDropReplay(t *testing.T) {
+	f := newFenceTest(t)
+	batch(t, f.l,
+		step("CREATE SCHEMA s1"),
+		step("CREATE SCHEMA s2"),
+		step("CREATE TABLE s2.t (id INT64, PRIMARY KEY (id))"),
+		step("CREATE ROLE dropper"),
+		step("GRANT DROP ON SCHEMA s1 TO dropper"),
+		step("GRANT DROP ON SCHEMA s2 TO dropper"),
+		step("CREATE ROLE creator"),
+		step("GRANT CREATE SCHEMA TO creator"),
+	)
+	_, dropperLP := mintNamedToken(t, f.l, "dropper", "tok_dropper", 81)
+	_, creatorLP := mintNamedToken(t, f.l, "creator", "tok_creator", 82)
+	dropperCap, err := auth.AuthorizeCatalogTx(dropperLP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creatorCap, err := auth.AuthorizeCatalogTx(creatorLP)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-admin holding only DROP ON SCHEMA s1 can DROP SCHEMA s1.
+	key1 := &Idempotency{
+		Key:      "drop-s1",
+		TTL:      time.Hour,
+		Hash:     [sha256.Size]byte{21},
+		Response: func() ([]byte, error) { return []byte("dropped-s1"), nil },
+		Replay:   func([]byte) error { return nil },
+	}
+	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{
+		Steps: []Step{step("DROP SCHEMA s1")},
+		Key:   key1,
+		Auth:  CatalogBatch(dropperCap),
+	}); err != nil {
+		t.Fatalf("non-admin DROP SCHEMA s1 failed: %v", err)
+	}
+	// DROP TABLE + DROP SCHEMA in one batch succeeds for DROP-only role.
+	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{
+		Steps: []Step{step("DROP TABLE s2.t"), step("DROP SCHEMA s2")},
+		Auth:  CatalogBatch(dropperCap),
+	}); err != nil {
+		t.Fatalf("non-admin DROP TABLE + DROP SCHEMA failed: %v", err)
+	}
+	// Post-drop replay falls back to CREATE SCHEMA: dropper is denied, creator replays.
+	replayed := false
+	key1.Replay = func(b []byte) error { replayed = string(b) == "dropped-s1"; return nil }
+	_, _, err = f.l.ExecuteBatch(t.Context(), Batch{
+		Steps: []Step{step("DROP SCHEMA s1")},
+		Key:   key1,
+		Auth:  CatalogBatch(dropperCap),
+	})
+	wantReason(t, "dropper replay after DROP SCHEMA", err, reasons.PermissionDenied)
+	if replayed {
+		t.Fatal("dropper replayed after DROP SCHEMA without CREATE SCHEMA")
+	}
+	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{
+		Steps: []Step{step("DROP SCHEMA s1")},
+		Key:   key1,
+		Auth:  CatalogBatch(creatorCap),
+	}); err != nil || !replayed {
+		t.Fatalf("creator replay after DROP SCHEMA = (replayed=%v, err=%v), want (true, nil)", replayed, err)
+	}
+}
+
+type gatedWaitStorage struct {
+	Storage
+	ch chan struct{}
+}
+
+func (s gatedWaitStorage) Wait(logentry.LSN) <-chan struct{} { return s.ch }
+
+func TestCommitCatalogEmitsAuditOnUnknownThatApplies(t *testing.T) {
+	f := newFenceTest(t)
+	var auditBuf bytes.Buffer
+	f.l.logger = logging.New(&auditBuf, slog.LevelError)
+	parsed, perr := syntax.Parse("CREATE ROLE r_unknown_applied")
+	if perr != nil {
+		t.Fatal(perr.DBError())
+	}
+	entry, ok := buildAuditEntry(parsed, tenant.Key{}, opt.None[dberr.Ident]())
+	if !ok {
+		t.Fatal("expected audit entry")
+	}
+	tx := begin(t, f.l)
+	if err := tx.Put([]byte("row-write"), []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	applyCh := make(chan struct{})
+	f.l.storage = gatedWaitStorage{Storage: f.l.storage, ch: applyCh}
+	var appliedLSN logentry.LSN
+	realSend := f.l.adj.Commit
+	send := func(sctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+		ans, err := realSend(sctx, req)
+		if err != nil {
+			return ans, err
+		}
+		appliedLSN = ans.Ticket.LSN()
+		// Simulate client cancellation inside Adjudicator.awaitEntry:
+		// entry is committed (ticket non-zero) while caller receives Unknown.
+		f.l.adj.Release(ans.Ticket)
+		return commitrequest.Answer{
+			Kind:   commitrequest.Unknown,
+			LSN:    ans.LSN,
+			Ticket: ans.Ticket,
+			Err:    context.Canceled,
+		}, nil
+	}
+	ca := &commitAuth{
+		principal: internalcap.MintLoopbackCatalogTx().Principal(),
+		isCatalog: true,
+		audits:    []interactive.AuditEntry{entry},
+	}
+	_, _, err := f.l.commitCatalog(t.Context(), tx, send, commitrequest.DiskFullRejectClient, ca)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("commitCatalog err = %v, want context.Canceled", err)
+	}
+	if auditBuf.Len() != 0 {
+		t.Fatalf("audit emitted before apply confirmation: %q", auditBuf.String())
+	}
+	// A later apply confirmation flushes the pending audit exactly once.
+	close(applyCh)
+	f.l.pendingAudits.Flush(appliedLSN)
+	f.l.pendingAudits.Flush(appliedLSN)
+	lines := decodeJSONLines(t, &auditBuf)
+	if len(lines) != 1 || lines[0]["event"] != "audit" || lines[0]["statement"] != "CREATE ROLE r_unknown_applied" {
+		t.Fatalf("audit lines = %v, want 1 audit line for CREATE ROLE r_unknown_applied", lines)
+	}
+	// A pending entry whose Adjudicator stopped before apply is discarded.
+	stopped := make(chan struct{})
+	emittedAfterStop := false
+	f.l.pendingAudits.Add(appliedLSN+1, stopped, func() { emittedAfterStop = true })
+	close(stopped)
+	f.l.pendingAudits.Flush(appliedLSN + 1)
+	if emittedAfterStop {
+		t.Fatal("pending audit emitted after term stopped")
+	}
+}
+
+func TestInteractiveFencedTakeoverAndPostUnfenceZeroStepPrecedence(t *testing.T) {
+	f := newFenceTest(t)
+	batch(t, f.l,
+		step("CREATE ROLE writer"),
+		step("GRANT ANY TENANT ON TENANT TYPE tk_string TO writer"),
+		step("GRANT FENCE ON TENANT TYPE tk_string TO writer"),
+		step("GRANT INSERT ON TABLE public.r TO writer"),
+		step("CREATE ROLE other"),
+		step("GRANT ANY TENANT ON TENANT TYPE tk_string TO other"),
+		step("CREATE TABLE public.other_tbl (tn tk_string, id INT64, PRIMARY KEY (tn, id)) TENANT KEY (tn)"),
+		step("GRANT INSERT ON TABLE public.other_tbl TO other"),
+	)
+	_, writerLP := mintNamedToken(t, f.l, "writer", "tok_writer", 85)
+	_, otherLP := mintNamedToken(t, f.l, "other", "tok_other", 86)
+	writerCap, err := auth.AuthorizeDataTx(writerLP, f.tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCap, err := auth.AuthorizeDataTx(otherLP, f.tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ta := testFenceToken(t, 1)
+	tb := testFenceToken(t, 2)
+
+	// Path 1: tenant fenced with ta; valid recorded key owned by writer;
+	// unauthorized other probe returns probe's error, authorized other probe
+	// returns PERMISSION_DENIED (NOT TENANT_FENCED).
+	kFenced := &Idempotency{
+		Key:      "k-itx-fenced",
+		TTL:      time.Hour,
+		Hash:     [sha256.Size]byte{31},
+		Response: func() ([]byte, error) { return []byte("ok"), nil },
+		Replay:   func([]byte) error { return nil },
+	}
+	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{
+		Tenant: f.tn,
+		Steps:  []Step{step("FENCE TENANT"), step("INSERT INTO r (k) VALUES (1)")},
+		Fence:  ta,
+		Key:    kFenced,
+		Auth:   DataBatch(writerCap),
+	}); err != nil {
+		t.Fatalf("seed fenced key: %v", err)
+	}
+	// Unauthorized probe on fenced takeover Step 0 returns the probe's own
+	// authorization error before the recorded-key denial or TENANT_FENCED.
+	err = f.l.Transaction(t.Context(), Begin{
+		Tenant: f.tn,
+		Fence:  tb,
+		Cap:    otherCap,
+		Key: &InteractiveKey{
+			Key:      "k-itx-fenced",
+			TTL:      time.Hour,
+			Hash:     [sha256.Size]byte{32},
+			Response: func() ([]byte, error) { return nil, nil },
+			Replay:   func([]byte, logentry.LSN) error { return nil },
+		},
+	}, func(it *Interactive) (End, error) {
+		_, serr := it.Execute(step("DELETE FROM other_tbl WHERE id = 1"))
+		return Rollback, serr
+	})
+	wantReason(t, "fenced takeover step 0 unauthorized probe", err, reasons.PermissionDenied)
+	if !strings.Contains(err.Error(), "public.other_tbl") {
+		t.Fatalf("unauthorized probe error = %q, want probe error naming public.other_tbl", err.Error())
+	}
+
+	err = f.l.Transaction(t.Context(), Begin{
+		Tenant: f.tn,
+		Fence:  tb,
+		Cap:    otherCap,
+		Key: &InteractiveKey{
+			Key:      "k-itx-fenced",
+			TTL:      time.Hour,
+			Hash:     [sha256.Size]byte{32},
+			Response: func() ([]byte, error) { return nil, nil },
+			Replay:   func([]byte, logentry.LSN) error { return nil },
+		},
+	}, func(it *Interactive) (End, error) {
+		_, serr := it.Execute(step("INSERT INTO other_tbl (id) VALUES (1)"))
+		return Rollback, serr
+	})
+	wantReason(t, "fenced takeover step 0 denied recorded key before TENANT_FENCED", err, reasons.PermissionDenied)
+	if !strings.Contains(err.Error(), "recorded idempotency key") {
+		t.Fatalf("authorized probe error = %q, want recorded-key denial", err.Error())
+	}
+
+	// Path 2: post-UNFENCE matching token with denied recorded key;
+	// 0-step BeginTx -> CommitTx returns PERMISSION_DENIED, NOT TENANT_FENCED.
+	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{
+		Tenant: f.tn,
+		Steps:  []Step{step("UNFENCE TENANT")},
+		Fence:  ta,
+		Auth:   DataBatch(writerCap),
+	}); err != nil {
+		t.Fatalf("unfence: %v", err)
+	}
+	err = f.l.Transaction(t.Context(), Begin{
+		Tenant: f.tn,
+		Fence:  ta,
+		Cap:    otherCap,
+		Key: &InteractiveKey{
+			Key:      "k-itx-fenced",
+			TTL:      time.Hour,
+			Hash:     [sha256.Size]byte{31},
+			Response: func() ([]byte, error) { return nil, nil },
+			Replay:   func([]byte, logentry.LSN) error { return nil },
+		},
+	}, func(*Interactive) (End, error) {
+		return Commit, nil
+	})
+	wantReason(t, "post-UNFENCE 0-step commit denied recorded key before TENANT_FENCED", err, reasons.PermissionDenied)
+}
+
+func TestLoopbackFenceBatchPersistsFencePrivilege(t *testing.T) {
+	f := newFenceTest(t)
+	ta := testFenceToken(t, 3)
+	key := &Idempotency{
+		Key:      "loopback-fence",
+		TTL:      time.Hour,
+		Hash:     [sha256.Size]byte{41},
+		Response: func() ([]byte, error) { return []byte("fenced"), nil },
+		Replay:   func([]byte) error { return nil },
+	}
+	if _, _, err := f.l.ExecuteBatch(t.Context(), Batch{
+		Tenant: f.tn,
+		Steps:  []Step{step("FENCE TENANT")},
+		Fence:  ta,
+		Key:    key,
+		Auth:   DataBatch(internalcap.MintLoopbackDataTx()),
+	}); err != nil {
+		t.Fatalf("loopback FENCE TENANT: %v", err)
+	}
+	rk, err := idempotency.RecordKey(f.tn, "loopback-fence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	val, found, err := lastStateOf(t, f.l).Get(rk)
+	if err != nil || !found {
+		t.Fatalf("record lookup = (found=%v, err=%v)", found, err)
+	}
+	rec, err := idempotency.DecodeRecord(val)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privs, recorded := rec.Privileges.Get()
+	if !recorded || len(privs) == 0 {
+		t.Fatalf("loopback FENCE TENANT persisted Privileges = (recorded=%v, entries=%v), want FENCE entry", recorded, privs)
+	}
+	hasFence := false
+	for _, pe := range privs {
+		pe.Match(idempotency.PrivilegeTargetCases[struct{}]{
+			Admin:    func() struct{} { return struct{}{} },
+			Instance: func(authz.Privilege) struct{} { return struct{}{} },
+			Schema:   func(authz.Privilege, ids.ObjectID) struct{} { return struct{}{} },
+			TenantType: func(p authz.Privilege, tt ids.TenantTypeID) struct{} {
+				if p == authz.PrivFence && tt == f.tn.TypeID() {
+					hasFence = true
+				}
+				return struct{}{}
+			},
+			Object: func(idempotency.PrivilegeTargetKind, authz.Privilege, ids.ObjectID, ids.ObjectID) struct{} {
+				return struct{}{}
+			},
+			SystemView: func(systemviews.View) struct{} { return struct{}{} },
+		})
+	}
+	if !hasFence {
+		t.Fatalf("loopback FENCE TENANT record missing TenantType(FENCE, %d): %+v", f.tn.TypeID(), privs)
+	}
+}
+
+func TestAuditRoleNamesDirectLiveForCommitAndDropOutbox(t *testing.T) {
+	e := newMultiEnv(t)
+	e.ddl(
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE ROLE base_role"),
+		step("CREATE ROLE app_role"),
+		step("GRANT base_role TO app_role"),
+		step("GRANT ANY TENANT ON TENANT TYPE tk_string TO base_role"),
+		step("GRANT PURGE ON TENANT TYPE tk_string TO base_role"),
+		step("GRANT CREATE SCHEMA TO base_role"),
+	)
+	_, appLP := mintNamedToken(t, e.query, "app_role", "tok_app", 91)
+	catCap, err := auth.AuthorizeCatalogTx(appLP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrlCap, err := auth.AuthorizeControl(appLP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var auditBuf bytes.Buffer
+	e.query.logger = logging.New(&auditBuf, slog.LevelError)
+	if _, _, err := e.query.ExecuteBatch(t.Context(), Batch{
+		Steps: []Step{step("CREATE SCHEMA direct_role_s")},
+		Auth:  CatalogBatch(catCap),
+	}); err != nil {
+		t.Fatalf("ExecuteBatch CREATE SCHEMA: %v", err)
+	}
+	e.router.dropped = []ShardDiscardCount{{ShardID: "shard_1", Count: 2}}
+	e.router.dropErr = nil
+	if _, err := e.query.Control(t.Context(), "DROP OUTBOX TO TENANT tk_string 'acme'", nil, ctrlCap); err != nil {
+		t.Fatalf("Control DROP OUTBOX: %v", err)
+	}
+	lines := decodeJSONLines(t, &auditBuf)
+	if len(lines) != 2 {
+		t.Fatalf("got %d audit lines %v, want 2 (commit + DROP OUTBOX)", len(lines), lines)
+	}
+	for i, l := range lines {
+		roles, ok := l["role_names"].([]any)
+		if !ok || len(roles) != 1 || roles[0] != "app_role" {
+			t.Fatalf("audit line %d role_names = %#v, want [\"app_role\"]", i, l["role_names"])
+		}
 	}
 }

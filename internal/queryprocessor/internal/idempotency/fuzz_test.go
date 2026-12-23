@@ -61,13 +61,14 @@ func FuzzDecodeIdempotencyRecord(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if !r.HasPrivileges {
-			if len(r.Privileges) != 0 {
-				t.Fatalf("legacy record without 0x40 produced %d privileges", len(r.Privileges))
+		privs, recorded := r.Privileges.Get()
+		if !recorded {
+			if len(privs) != 0 {
+				t.Fatalf("legacy record without 0x40 produced %d privileges", len(privs))
 			}
 			return
 		}
-		pb, err := EncodePrivileges(r.Privileges)
+		pb, err := EncodePrivileges(privs)
 		if err != nil {
 			t.Fatalf("EncodePrivileges on decoded record failed: %v", err)
 		}
@@ -78,12 +79,13 @@ func FuzzDecodeIdempotencyRecord(f *testing.F) {
 		if err != nil {
 			t.Fatalf("re-decode failed: %v", err)
 		}
-		if got.Kind != r.Kind || got.Fenced != r.Fenced || !got.HasPrivileges || got.Fence != r.Fence || got.Hash != r.Hash || !bytes.Equal(got.Response, r.Response) || len(got.Privileges) != len(r.Privileges) {
+		gotPrivs, gotRecorded := got.Privileges.Get()
+		if got.Kind != r.Kind || got.Fenced != r.Fenced || !gotRecorded || got.Fence != r.Fence || got.Hash != r.Hash || !bytes.Equal(got.Response, r.Response) || len(gotPrivs) != len(privs) {
 			t.Fatalf("round-trip mismatch: got %+v, want %+v", got, r)
 		}
-		for i := range r.Privileges {
-			if got.Privileges[i] != r.Privileges[i] {
-				t.Fatalf("privilege %d mismatch: got %+v, want %+v", i, got.Privileges[i], r.Privileges[i])
+		for i := range privs {
+			if gotPrivs[i] != privs[i] {
+				t.Fatalf("privilege %d mismatch: got %+v, want %+v", i, gotPrivs[i], privs[i])
 			}
 		}
 	})

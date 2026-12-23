@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -165,37 +166,70 @@ func batchUnfence(parsed []*syntax.Parsed) commitrequest.FenceTransition {
 	return t
 }
 
-// admitBatch implements the leak-free Stage 3-5 replay decision table across
+// firstStepAuth holds the pre-step resolved privileges of step 0 when
+// admitBatch executes FENCE TENANT ahead of runSteps.
+type firstStepAuth struct {
+	privs        []idempotency.PrivilegeEntry
+	nonLifecycle bool
+}
+
+// admitBatch implements the leak-free replay admission decision across
 // no-tenant and all three tenant fence branches, before DISK_FULL admission:
-//  1. Side-effect-free peek of (valid, sameRequest, privsOK, fenceAllows).
-//  2. Fast replay win: iff valid && sameRequest && privsOK && fenceAllows,
+//  1. Side-effect-free peek of the idempotency record and replay auth outcome.
+//  2. Fast replay win: iff valid && sameRequest && allowed && fenceAllows,
 //     return the cached response immediately (skipping fresh bind and
 //     DISK_FULL admission).
 //  3. Confidentiality gate: otherwise bind and authorize the incoming probe
 //     first and return the probe's exact error on auth failure (or on bind
-//     failure when !sameRequest). If valid && sameRequest && !privsOK fails
+//     failure when !sameRequest). If valid && sameRequest && denied fails
 //     fresh bind with OBJECT_NOT_FOUND, return generic PERMISSION_DENIED with
 //     zero recorded object/key metadata.
-//  4. Only after probe authorization passes and valid is true: !privsOK ->
+//  4. Only after probe authorization passes and valid is true: denied ->
 //     generic PERMISSION_DENIED, then fence decision -> TENANT_FENCED, then
 //     !sameRequest -> IDEMPOTENCY_KEY_REUSED.
-func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (first *exec.Result, done bool, err error) {
+func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (first *exec.Result, firstAuth firstStepAuth, done bool, err error) {
 	if b.auth == nil {
-		return nil, false, dberr.Internal(errors.New("batch authorization is missing"))
+		return nil, firstStepAuth{}, false, dberr.Internal(errors.New("batch authorization is missing"))
 	}
 	b.diskFull = diskfull.TxSummary{}
 	hasKey, keyTTL := batchKeyTTL(b.key)
 	tn := tx.Tenant()
+	replayAuthErr := func(pk peekValid) error {
+		return interactive.MatchReplayAuth(pk.auth, interactive.ReplayAuthCases[error]{
+			Allowed: func() error { return nil },
+			Unauth:  func(aerr error) error { return aerr },
+			Denied:  func(derr error) error { return derr },
+		})
+	}
+	replayUnauth := func(pk replayPeek) error {
+		v, ok := pk.(peekValid)
+		if !ok {
+			return nil
+		}
+		return interactive.MatchReplayAuth(v.auth, interactive.ReplayAuthCases[error]{
+			Allowed: func() error { return nil },
+			Unauth:  func(aerr error) error { return aerr },
+			Denied:  func(error) error { return nil },
+		})
+	}
+	replayAllowed := func(v peekValid) bool {
+		return interactive.MatchReplayAuth(v.auth, interactive.ReplayAuthCases[bool]{
+			Allowed: func() bool { return true },
+			Unauth:  func(error) bool { return false },
+			Denied:  func(error) bool { return false },
+		})
+	}
 	authorizeProbe := func(pk replayPeek) error {
-		allowBindNotFound := pk.valid && !pk.sameRequest
+		v, isValid := pk.(peekValid)
+		allowBindNotFound := isValid && !v.sameRequest
 		if b.hasDDL {
-			if pk.valid {
+			if isValid {
 				return p.auth.catalogSteps(ctx, tx, b, allowBindNotFound)
 			}
 			return nil
 		}
 		aerr := p.auth.batchSteps(ctx, tx, b, allowBindNotFound)
-		if aerr == nil && pk.valid && pk.sameRequest && !pk.privsOK {
+		if aerr == nil && isValid && v.sameRequest && !replayAllowed(v) {
 			for i := range b.prebound {
 				if de, ok := errors.AsType[*dberr.Error](b.prebound[i].err); ok && de.Reason() == reasons.ObjectNotFound {
 					return errRecordedReplayDenied()
@@ -208,8 +242,8 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 		if b.key == nil {
 			return nil
 		}
-		if pk.found && !pk.valid {
-			b.key.replaced = int64(pk.rawLen)
+		if ex, isExp := pk.(peekExpired); isExp {
+			b.key.replaced = int64(ex.rawLen)
 		} else {
 			b.key.replaced = 0
 		}
@@ -219,41 +253,41 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 	if _, ok := tn.Get(); !ok {
 		pk, err := p.peekIdempotency(ctx, tx, *b, tx.CatalogVersion(), nil)
 		if err != nil {
-			return nil, false, err
+			return nil, firstStepAuth{}, false, err
 		}
-		if pk.authErr != nil {
-			return nil, false, pk.authErr
+		if uerr := replayUnauth(pk); uerr != nil {
+			return nil, firstStepAuth{}, false, uerr
 		}
-		if pk.valid && pk.sameRequest && pk.privsOK {
-			done, err = p.replayPeeked(*b, pk)
-			return nil, done, err
+		if v, isValid := pk.(peekValid); isValid && v.sameRequest && replayAllowed(v) {
+			done, err = p.replayPeeked(*b, v)
+			return nil, firstStepAuth{}, done, err
 		}
 		if err := authorizeProbe(pk); err != nil {
-			return nil, false, err
+			return nil, firstStepAuth{}, false, err
 		}
-		if pk.valid {
-			if !pk.privsOK {
-				return nil, false, pk.denyErr
+		if v, isValid := pk.(peekValid); isValid {
+			if rerr := replayAuthErr(v); rerr != nil {
+				return nil, firstStepAuth{}, false, rerr
 			}
-			if !pk.sameRequest {
+			if !v.sameRequest {
 				if b.runs > 0 {
 					p.countConflict(kindBatch, b.limited)
 				}
-				return nil, true, idempotency.KeyReused(pk.record, b.key.kind)
+				return nil, firstStepAuth{}, true, idempotency.KeyReused(v.record, b.key.kind)
 			}
 		}
 		if err := recordKeyRead(pk); err != nil {
-			return nil, false, err
+			return nil, firstStepAuth{}, false, err
 		}
 		if b.hasDDL {
-			return nil, false, nil
+			return nil, firstStepAuth{}, false, nil
 		}
-		return nil, false, diskfull.CheckIdempotencyTTL(diskfull.IsFull(p.diskFull), hasKey, keyTTL)
+		return nil, firstStepAuth{}, false, diskfull.CheckIdempotencyTTL(diskfull.IsFull(p.diskFull), hasKey, keyTTL)
 	}
 	tx.RequireFence(b.fence, b.fenceCaller)
 	cur, fenced, err := interactive.FenceAt(tx.Lookup, tn)
 	if err != nil {
-		return nil, false, err
+		return nil, firstStepAuth{}, false, err
 	}
 	passes := (!fenced && !b.fence.Has()) || (fenced && b.fence.Has() && cur.TokenDigest == b.fence.Sum())
 	fenceAllowsFn := func(r idempotency.Record) bool {
@@ -264,26 +298,28 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 	}
 	pk, err := p.peekIdempotency(ctx, tx, *b, tx.CatalogVersion(), fenceAllowsFn)
 	if err != nil {
-		return nil, false, err
+		return nil, firstStepAuth{}, false, err
 	}
-	if pk.authErr != nil {
-		return nil, false, pk.authErr
+	if uerr := replayUnauth(pk); uerr != nil {
+		return nil, firstStepAuth{}, false, uerr
 	}
-	if pk.valid && pk.sameRequest && pk.privsOK && pk.fenceAllows {
-		done, err = p.replayPeeked(*b, pk)
-		return nil, done, err
+	if v, isValid := pk.(peekValid); isValid && v.sameRequest && replayAllowed(v) && v.fenceAllows {
+		done, err = p.replayPeeked(*b, v)
+		return nil, firstStepAuth{}, done, err
 	}
 	if err := authorizeProbe(pk); err != nil {
-		return nil, false, err
+		return nil, firstStepAuth{}, false, err
 	}
-	if pk.valid && !pk.privsOK {
-		return nil, false, pk.denyErr
-	}
-	if pk.valid && pk.fenceAllows && !pk.sameRequest && !passes {
-		if b.runs > 0 {
-			p.countConflict(kindBatch, b.limited)
+	if v, isValid := pk.(peekValid); isValid {
+		if rerr := replayAuthErr(v); rerr != nil {
+			return nil, firstStepAuth{}, false, rerr
 		}
-		return nil, true, idempotency.KeyReused(pk.record, b.key.kind)
+		if v.fenceAllows && !v.sameRequest && !passes {
+			if b.runs > 0 {
+				p.countConflict(kindBatch, b.limited)
+			}
+			return nil, firstStepAuth{}, true, idempotency.KeyReused(v.record, b.key.kind)
+		}
 	}
 	if _, ok := b.parsed[0].Statement.(*syntax.FenceTenant); ok {
 		var pre *preboundStep
@@ -292,41 +328,54 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 		}
 		sa, err := b.auth.stmtAuthFor(ctx, p.auth, tx, b.parsed[0].Statement.Kind())
 		if err != nil {
-			return nil, false, AtStep(0, err)
+			return nil, firstStepAuth{}, false, AtStep(0, err)
 		}
 		postLookup := func(class bind.DiskFullClass) error {
 			return diskfull.AdmitStep(diskfull.IsFull(p.diskFull), b.hasDDL, &b.diskFull, class, b.parsed[0].Statement)
 		}
-		res, err := execute(tx, p.plans, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil, nil, nil, pre, sa, nil, postLookup)
+		var (
+			stepPrivs        []idempotency.PrivilegeEntry
+			stepNonLifecycle bool
+		)
+		onBound := func(bound *plancache.Bound, preCat catalog.Reader) error {
+			pe, nl, rerr := resolvePrivilegeEntries(preCat, tx.Tenant(), b.hasDDL, bound, b.parsed[0].Statement.Kind())
+			if rerr != nil {
+				return rerr
+			}
+			stepPrivs, stepNonLifecycle = pe, nl
+			return nil
+		}
+		res, _, err := executeWithBound(tx, p.plans, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil, nil, nil, pre, sa, nil, postLookup, onBound)
 		if err != nil {
-			return nil, false, AtStep(0, err)
+			return nil, firstStepAuth{}, false, AtStep(0, err)
 		}
 		first = &res
+		firstAuth = firstStepAuth{privs: stepPrivs, nonLifecycle: stepNonLifecycle}
 	}
 	tr := tx.FenceTransition()
 	u := batchUnfence(b.parsed)
 	tr.Unfence, tr.UnfenceAlone = u.Unfence, u.UnfenceAlone
 	_, err = commitrequest.DecideFence(cur, fenced, commitrequest.FencePrecondition{Token: b.fence}, tr)
 	if err != nil {
-		return nil, false, p.fenceError(tn, err)
+		return nil, firstStepAuth{}, false, p.fenceError(tn, err)
 	}
-	if pk.valid {
-		if !pk.sameRequest {
+	if v, isValid := pk.(peekValid); isValid {
+		if !v.sameRequest {
 			if b.runs > 0 {
 				p.countConflict(kindBatch, b.limited)
 			}
-			return nil, true, idempotency.KeyReused(pk.record, b.key.kind)
+			return nil, firstStepAuth{}, true, idempotency.KeyReused(v.record, b.key.kind)
 		}
-		done, err = p.replayPeeked(*b, pk)
-		return nil, done, err
+		done, err = p.replayPeeked(*b, v)
+		return nil, firstStepAuth{}, done, err
 	}
 	if err := recordKeyRead(pk); err != nil {
-		return nil, false, err
+		return nil, firstStepAuth{}, false, err
 	}
 	if err := diskfull.CheckIdempotencyTTL(diskfull.IsFull(p.diskFull), hasKey, keyTTL); err != nil {
-		return nil, false, err
+		return nil, firstStepAuth{}, false, err
 	}
-	return first, false, nil
+	return first, firstAuth, false, nil
 }
 
 // checkFencePlace checks the places of FENCE TENANT and UNFENCE TENANT in

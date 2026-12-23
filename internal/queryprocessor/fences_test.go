@@ -541,7 +541,7 @@ func TestAdmitBatchFailsWhenSnapshotExpiredOrContextCanceled(t *testing.T) {
 			req := account.NewRequest(ctx, f.tn, account.User)
 			tx := txn.New(snap, nil, req)
 			defer func() { _ = tx.Close() }()
-			_, _, err := f.l.admitBatch(ctx, tx, &batchRun{req: req, parsed: []*syntax.Parsed{parsed}, auth: DataBatch(internalcap.MintLoopbackDataTx())})
+			_, _, _, err := f.l.admitBatch(ctx, tx, &batchRun{req: req, parsed: []*syntax.Parsed{parsed}, auth: DataBatch(internalcap.MintLoopbackDataTx())})
 			if tc.wantSnapshot {
 				wantReason(t, tc.name, err, reasons.SnapshotExpired)
 			} else if !errors.Is(err, context.Canceled) {

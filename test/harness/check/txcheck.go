@@ -228,8 +228,10 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 	if err := c.probes.CheckDryRuns(pe); err != nil {
 		return nil, err
 	}
-	denials := authcheck.CheckWithDenials(c.historyIndex(), c.modelView(), &c.findings, nil)
-	idempotency.CheckKeysWithAuth(c.historyIndex(), c.idem.Index(), c.purgeIndex(), &c.findings, c.historyIndex().Done(), denials)
+	hi := c.historyIndex()
+	hi.AuthObs = buildAuthObs(hi, c.idem.Index(), commits)
+	denials := authcheck.CheckWithDenials(hi, c.modelView(), &c.findings, nil)
+	idempotency.CheckKeysWithAuth(hi, c.idem.Index(), c.purgeIndex(), &c.findings, hi.Done(), denials)
 	if err := c.probes.CheckReads(pe); err != nil {
 		return nil, err
 	}

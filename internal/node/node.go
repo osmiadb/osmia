@@ -303,8 +303,9 @@ type shardUnit struct {
 	term logentry.Term
 	// watch is the stage that watches the leadership of the shard, after
 	// Lead.
-	watch *background.Stage
-	proc  *queryprocessor.Processor
+	watch         *background.Stage
+	proc          *queryprocessor.Processor
+	pendingAudits *queryprocessor.PendingAudits
 }
 
 func (sh *shardUnit) catalogVersion() logentry.LSN {
@@ -570,10 +571,11 @@ func open(o Options) (*Node, error) {
 			saved = machines[i].AppliedLSN()
 		}
 		shards = append(shards, &shardUnit{
-			id:      id,
-			log:     StopOnFailure(logs[i], o.Stop),
-			machine: machines[i],
-			saved:   saved,
+			id:            id,
+			log:           StopOnFailure(logs[i], o.Stop),
+			machine:       machines[i],
+			saved:         saved,
+			pendingAudits: queryprocessor.NewPendingAudits(),
 		})
 	}
 	if firstErr != nil {
@@ -778,19 +780,20 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	metaViews := n.meta.machine.Views()
 
 	metaProc, err := queryprocessor.Start(ctx, queryprocessor.Config{
-		Ref:         n.refSrc,
-		Storage:     metaStorageViews{stateViews: stateViews{metaViews}, n: n},
-		Journal:     n.meta.log,
-		Adjudicator: n.metaAdj,
-		Clock:       n.o.Clock,
-		Metrics:     metaQPM,
-		Server:      n.server(),
-		Router:      n.router,
-		Catalogs:    n.catalogs,
-		ShardID:     shardmap.MetaID,
-		Holding:     &n.holding,
-		Logger:      n.o.Logger,
-		DiskFull:    n.diskMon.IsDiskFull,
+		Ref:           n.refSrc,
+		Storage:       metaStorageViews{stateViews: stateViews{metaViews}, n: n},
+		Journal:       n.meta.log,
+		Adjudicator:   n.metaAdj,
+		Clock:         n.o.Clock,
+		Metrics:       metaQPM,
+		Server:        n.server(),
+		Router:        n.router,
+		Catalogs:      n.catalogs,
+		ShardID:       shardmap.MetaID,
+		Holding:       &n.holding,
+		Logger:        n.o.Logger,
+		PendingAudits: n.meta.pendingAudits,
+		DiskFull:      n.diskMon.IsDiskFull,
 	})
 	if err != nil {
 		return nil, err
@@ -835,6 +838,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			SkipBootstrap: true,
 			Holding:       &n.holding,
 			Logger:        n.o.Logger,
+			PendingAudits: sh.pendingAudits,
 			DiskFull:      n.diskMon.IsDiskFull,
 		})
 		if err != nil {

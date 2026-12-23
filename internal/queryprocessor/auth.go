@@ -310,24 +310,24 @@ func (a authorizer) controlEntry(ctx context.Context, cap auth.ControlCap) error
 	return err
 }
 
-func (a authorizer) controlAdmin(load authSnapshotSource, cap auth.ControlCap, msg dberr.ConstMsg) error {
+func (a authorizer) controlAdmin(load authSnapshotSource, cap auth.ControlCap, msg dberr.ConstMsg) ([]authz.RoleName, error) {
 	if err := cap.Check(); err != nil {
-		return err
+		return nil, err
 	}
 	if cap.Principal().IsLoopback() {
-		return nil
+		return cap.Principal().Roles(), nil
 	}
 	lp, _, err := a.verify(cap.Principal(), load)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := auth.AuthorizeControl(lp); err != nil {
-		return err
+		return nil, err
 	}
 	if !slices.Contains(lp.ExpandedRoles(), authz.RoleAdmin()) {
-		return dberr.NewMsg(reasons.PermissionDenied, dberr.Const(msg))
+		return nil, dberr.NewMsg(reasons.PermissionDenied, dberr.Const(msg))
 	}
-	return nil
+	return lp.DirectRoles(), nil
 }
 
 func (a authorizer) controlTarget(load authSnapshotSource, cap auth.ControlCap, kind catalog.ObjectKind, schema, object string) error {
@@ -357,30 +357,33 @@ func (a authorizer) controlTarget(load authSnapshotSource, cap auth.ControlCap, 
 	})
 }
 
-func (a authorizer) controlDropOutboxTenant(load authSnapshotSource, cap auth.ControlCap, tenantTypeName *syntax.ObjectName, cat catalog.Reader) error {
+func (a authorizer) controlDropOutboxTenant(load authSnapshotSource, cap auth.ControlCap, tenantTypeName *syntax.ObjectName, cat catalog.Reader) ([]authz.RoleName, error) {
 	if err := cap.Check(); err != nil {
-		return err
+		return nil, err
 	}
 	if cap.Principal().IsLoopback() {
-		return nil
+		return cap.Principal().Roles(), nil
 	}
 	lp, _, err := a.verify(cap.Principal(), load)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := auth.AuthorizeControl(lp); err != nil {
-		return err
+		return nil, err
 	}
 	if slices.Contains(lp.ExpandedRoles(), authz.RoleAdmin()) {
-		return nil
+		return lp.DirectRoles(), nil
 	}
 	tenantType, err := bind.ResolveDropOutboxTenantType(tenantTypeName, cat)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	target := authz.TenantTypeTarget(tenantType)
 	if err := auth.AuthorizePrivilege(lp, authz.RequiredPrivilege{Privilege: authz.PrivAnyTenant, Target: target}); err != nil {
-		return err
+		return nil, err
 	}
-	return auth.AuthorizePrivilege(lp, authz.RequiredPrivilege{Privilege: authz.PrivPurge, Target: target})
+	if err := auth.AuthorizePrivilege(lp, authz.RequiredPrivilege{Privilege: authz.PrivPurge, Target: target}); err != nil {
+		return nil, err
+	}
+	return lp.DirectRoles(), nil
 }

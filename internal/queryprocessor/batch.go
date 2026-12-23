@@ -396,11 +396,11 @@ func (p *Processor) runUncommitted(ctx context.Context, b *batchRun) ([]exec.Res
 	if b.readOnly {
 		tx.ReadOnly()
 	}
-	first, _, err := p.admitBatch(ctx, tx, b)
+	first, firstAuth, _, err := p.admitBatch(ctx, tx, b)
 	if err != nil {
 		return nil, 0, abort(tx, err)
 	}
-	results, err := runSteps(ctx, p.auth, tx, b, p.lead, errDryRunDeferred, first, diskfull.IsFull(p.diskFull))
+	results, err := runSteps(ctx, p.auth, tx, b, p.lead, errDryRunDeferred, first, firstAuth, diskfull.IsFull(p.diskFull))
 	if err = abort(tx, err); err != nil {
 		return nil, 0, err
 	}
@@ -515,7 +515,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 	}
 	snapCatalog := s.Catalog().Version()
 	tx := p.newTxWithShared(s, shared, b.req)
-	first, done, err := p.admitBatch(ctx, tx, b)
+	first, firstAuth, done, err := p.admitBatch(ctx, tx, b)
 	if done || err != nil {
 		if done && err == nil {
 			b.catalogVersion = snapCatalog
@@ -529,7 +529,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 	}
 	b.runs++
 	start := p.wall.Now()
-	results, err := run(ctx, p.auth, tx, b, p.lead, first, diskfull.IsFull(p.diskFull))
+	results, err := run(ctx, p.auth, tx, b, p.lead, first, firstAuth, diskfull.IsFull(p.diskFull))
 	b.took = p.wall.Now().Sub(start)
 	if d, ok := errors.AsType[commitrequest.CounterDeleted](err); ok {
 		// The run took a number of a counter that an entry after its
@@ -551,20 +551,12 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 			return nil, abort(tx, err)
 		}
 	}
-	var privPtr *[]byte
-	var recKey []byte
-	if b.key != nil {
-		privPtr = &b.key.privBytes
-		recKey = b.key.record
-	}
 	ca := &commitAuth{
 		principal:    b.auth.principal(),
 		tenant:       tx.Tenant(),
 		isCatalog:    b.hasDDL,
 		privileges:   b.privs,
 		nonLifecycle: b.nonLifecycle,
-		recordKey:    recKey,
-		privBytes:    privPtr,
 		audits:       audits,
 	}
 	ver, committed, err := p.commitCatalog(ctx, tx, p.adj.Commit, batchDiskFullPolicy(b), ca)
@@ -686,7 +678,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		} else {
 			tx = txn.New(s, p.txLeader(alone), b.req)
 		}
-		first, done, err := p.admitBatch(ctx, tx, b)
+		first, firstAuth, done, err := p.admitBatch(ctx, tx, b)
 		if done || err != nil {
 			if done && err == nil {
 				b.catalogVersion = snapCatalog
@@ -696,7 +688,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		if err := p.again(s, *b); err != nil {
 			return nil, abort(tx, err)
 		}
-		results, err := run(ctx, p.auth, tx, b, p.lead, first, diskfull.IsFull(p.diskFull))
+		results, err := run(ctx, p.auth, tx, b, p.lead, first, firstAuth, diskfull.IsFull(p.diskFull))
 		if err != nil {
 			return nil, abort(tx, err)
 		}
@@ -716,20 +708,12 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 			sent = true
 			return alone.Commit(ctx, req)
 		}
-		var privPtr *[]byte
-		var recKey []byte
-		if b.key != nil {
-			privPtr = &b.key.privBytes
-			recKey = b.key.record
-		}
 		ca := &commitAuth{
 			principal:    b.auth.principal(),
 			tenant:       tx.Tenant(),
 			isCatalog:    b.hasDDL,
 			privileges:   b.privs,
 			nonLifecycle: b.nonLifecycle,
-			recordKey:    recKey,
-			privBytes:    privPtr,
 			audits:       audits,
 		}
 		ver, committed, err := p.commitCatalog(ctx, tx, send, batchDiskFullPolicy(b), ca)
@@ -763,8 +747,8 @@ func newStepBinder(steps []Step) *stepbind.Resolver {
 // returns the result of each step, as runSteps does. When the batch emits
 // events, the commit of tx completes the results, as complete does. first
 // is the result of the first step when it ran before, or nil.
-func run(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead exec.Leader, first *exec.Result, full bool) ([]exec.Result, error) {
-	results, err := runSteps(ctx, az, tx, b, lead, nil, first, full)
+func run(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead exec.Leader, first *exec.Result, firstAuth firstStepAuth, full bool) ([]exec.Result, error) {
+	results, err := runSteps(ctx, az, tx, b, lead, nil, first, firstAuth, full)
 	if err != nil {
 		return nil, err
 	}
@@ -815,7 +799,7 @@ func batchKeyTTL(k *keyOfBatch) (bool, time.Duration) {
 // commit gives, or nil when the commit completes the results. first is the
 // result of the first step when it ran before, as admitBatch runs FENCE
 // TENANT, or nil.
-func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *exec.Result, full bool) ([]exec.Result, error) {
+func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *exec.Result, firstAuth firstStepAuth, full bool) ([]exec.Result, error) {
 	if b.auth == nil {
 		return nil, dberr.Internal(errors.New("batch authorization is missing"))
 	}
@@ -828,15 +812,9 @@ func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead 
 	binder := newStepBinder(b.steps)
 	for i, s := range b.steps {
 		if i == 0 && first != nil {
-			if len(b.prebound) > 0 {
-				if pe, nl, rerr := resolvePrivilegeEntries(tx.Catalog(), tx.Tenant(), b.hasDDL, b.prebound[0].cp.Bound, b.parsed[0].Statement.Kind()); rerr != nil {
-					return nil, AtStep(0, rerr)
-				} else {
-					b.privs = append(b.privs, pe...)
-					if nl {
-						b.nonLifecycle = true
-					}
-				}
+			b.privs = append(b.privs, firstAuth.privs...)
+			if firstAuth.nonLifecycle {
+				b.nonLifecycle = true
 			}
 			results[0] = *first
 			continue
@@ -858,17 +836,25 @@ func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead 
 			}
 			return diskfull.AdmitStep(full, b.hasDDL, &b.diskFull, class, b.parsed[i].Statement)
 		}
-		res, bound, err := executeWithBound(tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], results[:i], binder, pre, sa, nil, postLookup)
+		var (
+			stepPrivs        []idempotency.PrivilegeEntry
+			stepNonLifecycle bool
+		)
+		onBound := func(bound *plancache.Bound, preCat catalog.Reader) error {
+			pe, nl, rerr := resolvePrivilegeEntries(preCat, tx.Tenant(), b.hasDDL, bound, b.parsed[i].Statement.Kind())
+			if rerr != nil {
+				return rerr
+			}
+			stepPrivs, stepNonLifecycle = pe, nl
+			return nil
+		}
+		res, _, err := executeWithBound(tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], results[:i], binder, pre, sa, nil, postLookup, onBound)
 		if err != nil {
 			return nil, AtStep(i, err)
 		}
-		if pe, nl, rerr := resolvePrivilegeEntries(tx.Catalog(), tx.Tenant(), b.hasDDL, bound, b.parsed[i].Statement.Kind()); rerr != nil {
-			return nil, AtStep(i, rerr)
-		} else {
-			b.privs = append(b.privs, pe...)
-			if nl {
-				b.nonLifecycle = true
-			}
+		b.privs = append(b.privs, stepPrivs...)
+		if stepNonLifecycle {
+			b.nonLifecycle = true
 		}
 		results[i] = res
 	}
@@ -918,11 +904,11 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 // EMIT, and a RETURNING that reads them fails with deferred. readOnly is true
 // for a read-only transaction.
 func execute(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver, pre *preboundStep, sa stmtAuth, before func() error, postLookup func(bind.DiskFullClass) error) (exec.Result, error) {
-	res, _, err := executeWithBound(tx, plans, stmtNum, parsed, s, page, lead, readOnly, deferred, reuse, results, binder, pre, sa, before, postLookup)
+	res, _, err := executeWithBound(tx, plans, stmtNum, parsed, s, page, lead, readOnly, deferred, reuse, results, binder, pre, sa, before, postLookup, nil)
 	return res, err
 }
 
-func executeWithBound(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver, pre *preboundStep, sa stmtAuth, before func() error, postLookup func(bind.DiskFullClass) error) (exec.Result, *plancache.Bound, error) {
+func executeWithBound(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver, pre *preboundStep, sa stmtAuth, before func() error, postLookup func(bind.DiskFullClass) error, onBound func(bound *plancache.Bound, preCat catalog.Reader) error) (exec.Result, *plancache.Bound, error) {
 	if sa == nil {
 		return exec.Result{}, nil, dberr.Internal(errors.New("statement authorization mode is missing"))
 	}
@@ -992,6 +978,11 @@ func executeWithBound(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *s
 	var runTx exec.Txn = tx
 	if pr.Crossed {
 		runTx = crossedTx{Tx: tx, tn: pr.Filler}
+	}
+	if onBound != nil {
+		if err := onBound(cp.Bound, tx.Catalog()); err != nil {
+			return exec.Result{}, nil, err
+		}
 	}
 	res, err := exec.ExecutePage(runTx, acct, pr.Plan, pr.Values, lead, page)
 	if err == nil {

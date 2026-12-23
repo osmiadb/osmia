@@ -1449,11 +1449,11 @@ func (a *Adjudicator) awaitEntry(ctx context.Context, ans commitrequest.Answer) 
 	case a.entryLost != nil && errors.Is(err, a.entryLost):
 		return commitrequest.Answer{}, dberr.New(reasons.LeaderUnavailable, "the log layer lost the entry of the transaction after a change of the leader, so the transaction did not commit")
 	case ctx.Err() != nil:
-		return commitrequest.Answer{Kind: commitrequest.Unknown, Err: ctx.Err()}, nil
+		return commitrequest.Answer{Kind: commitrequest.Unknown, LSN: ans.LSN, Ticket: ans.Ticket, OutboxDiscarded: ans.OutboxDiscarded, Err: ctx.Err()}, nil
 	case a.waits.passed():
-		return commitrequest.Answer{Kind: commitrequest.Unknown, Err: dberr.New(reasons.CommitResultUnknown, "the server stopped waiting for the log layer to confirm the commit of the entry of the transaction, because the wait for the transactions in progress reached its limit while the server stops; the transaction may have committed or not")}, nil
+		return commitrequest.Answer{Kind: commitrequest.Unknown, LSN: ans.LSN, Ticket: ans.Ticket, OutboxDiscarded: ans.OutboxDiscarded, Err: dberr.New(reasons.CommitResultUnknown, "the server stopped waiting for the log layer to confirm the commit of the entry of the transaction, because the wait for the transactions in progress reached its limit while the server stops; the transaction may have committed or not")}, nil
 	}
-	return commitrequest.Answer{Kind: commitrequest.Unknown, Err: dberr.New(reasons.CommitResultUnknown, "the log layer did not confirm the commit of the entry of the transaction, so the transaction may have committed or not")}, nil
+	return commitrequest.Answer{Kind: commitrequest.Unknown, LSN: ans.LSN, Ticket: ans.Ticket, OutboxDiscarded: ans.OutboxDiscarded, Err: dberr.New(reasons.CommitResultUnknown, "the log layer did not confirm the commit of the entry of the transaction, so the transaction may have committed or not")}, nil
 }
 
 // Release records that the caller of the commit of the entry of ticket,

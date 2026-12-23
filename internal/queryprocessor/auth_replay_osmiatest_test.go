@@ -50,7 +50,8 @@ func TestAuthReplaySkipsPrivilegeDefect(t *testing.T) {
 	})
 	wantReason(t, "revoked replay without defect", err, reasons.PermissionDenied)
 
-	// With defect enabled: replay skips privilege check and replays cached bytes.
+	// With defect enabled: revoked caller skips privilege check and replays cached bytes,
+	// while a dropped token STILL fails with UNAUTHENTICATED.
 	testport.SetDefect(testport.AuthReplaySkipsPrivilege, true)
 	t.Cleanup(func() { testport.SetDefect(testport.AuthReplaySkipsPrivilege, false) })
 	replayed := false
@@ -62,5 +63,17 @@ func TestAuthReplaySkipsPrivilegeDefect(t *testing.T) {
 		Auth:   DataBatch(appCap),
 	}); err != nil || !replayed {
 		t.Fatalf("with %s enabled: replayed=%v err=%v, want (true, nil)", testport.AuthReplaySkipsPrivilege, replayed, err)
+	}
+	batch(t, f.l, step("DROP TOKEN tok_app"))
+	replayed = false
+	_, _, err = f.l.ExecuteBatch(t.Context(), Batch{
+		Tenant: f.tn,
+		Steps:  []Step{step("INSERT INTO r (k) VALUES (1)")},
+		Key:    key,
+		Auth:   DataBatch(appCap),
+	})
+	wantReason(t, "dropped token with AuthReplaySkipsPrivilege", err, reasons.Unauthenticated)
+	if replayed {
+		t.Fatal("dropped token replayed cached bytes under AuthReplaySkipsPrivilege")
 	}
 }

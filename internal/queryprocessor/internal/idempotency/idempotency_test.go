@@ -5,11 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -128,14 +130,16 @@ func TestPrivilegeCodecValidationAndAlwaysSetBit(t *testing.T) {
 		t.Fatalf("RecordSize = %d, want %d", got, 1+len(raw))
 	}
 	dec, err := DecodeRecord(raw)
-	if err != nil || !dec.HasPrivileges || len(dec.Privileges) != 0 || string(dec.Response) != "r" {
+	decPrivs, decRecorded := dec.Privileges.Get()
+	if err != nil || !decRecorded || len(decPrivs) != 0 || string(dec.Response) != "r" {
 		t.Fatalf("DecodeRecord(0-priv) = (%+v, %v)", dec, err)
 	}
 
-	// Legacy record without 0x40 decodes with HasPrivileges = false.
+	// Legacy record without 0x40 decodes with unrecorded PrivilegeList.
 	legacy := encodeTestRecord(RecordOfExecuteTx, t0, t0.Add(time.Minute), "old")
 	ldec, err := DecodeRecord(legacy)
-	if err != nil || ldec.HasPrivileges || string(ldec.Response) != "old" {
+	_, lRecorded := ldec.Privileges.Get()
+	if err != nil || lRecorded || string(ldec.Response) != "old" {
 		t.Fatalf("DecodeRecord(legacy) = (%+v, %v)", ldec, err)
 	}
 
@@ -176,15 +180,57 @@ func TestPrivilegeCodecValidationAndAlwaysSetBit(t *testing.T) {
 	if _, err := DecodeRecord(wrap([]byte{1, byte(PrivTargetSchema), byte(authz.PrivCreate), 0x81, 0x00})); err == nil {
 		t.Fatal("non-canonical schema ID varint must fail")
 	}
-	// Reject privilege list exceeding MaxPrivilegeListBytes.
-	oversized := make([]byte, MaxPrivilegeListBytes+4)
-	n := binary.PutUvarint(oversized, 1)
-	oversized[n] = byte(PrivTargetSystemView)
-	oversized[n+1] = byte(authz.PrivSelect)
-	n2 := binary.PutUvarint(oversized[n+2:], uint64(MaxPrivilegeListBytes+1))
-	_ = n2
-	if _, err := DecodeRecord(wrap(oversized)); err == nil {
-		t.Fatal("oversized privilege list must fail")
+	// Exact decode boundary: maxDecodePrivilegeListBytes succeeds and +1 fails
+	// specifically with the internal size-bound error.
+	// Use 3-byte varint schema IDs (16384..2097151; 5 bytes per entry) with a
+	// 3-byte leading count varint, adjusting the final 1..4 bytes with smaller
+	// valid entries.
+	makeBoundary := func(targetLen int) []PrivilegeEntry {
+		var entries []PrivilegeEntry
+		rem := targetLen - 3
+		for i := 0; rem >= 5; i++ {
+			id := ids.ObjectID(16384 + i)
+			entries = append(entries, SchemaPrivilege(authz.PrivCreate, id))
+			rem -= 5
+		}
+		switch rem {
+		case 1:
+			// Replace last 5-byte entry with two 3-byte entries (total +1).
+			entries = entries[:len(entries)-1]
+			entries = append(entries, SchemaPrivilege(authz.PrivCreate, 1), SchemaPrivilege(authz.PrivCreate, 2))
+		case 2:
+			entries = append(entries, AdminPrivilege())
+		case 3:
+			entries = append(entries, SchemaPrivilege(authz.PrivCreate, 1))
+		case 4:
+			entries = append(entries, SchemaPrivilege(authz.PrivCreate, 128))
+		}
+		return entries
+	}
+	exactEntries := makeBoundary(maxDecodePrivilegeListBytes)
+	exactBytes, err := EncodePrivileges(exactEntries)
+	if err != nil {
+		t.Fatalf("EncodePrivileges(exact): %v", err)
+	}
+	if len(exactBytes) != maxDecodePrivilegeListBytes {
+		t.Fatalf("len(exactBytes) = %d, want %d", len(exactBytes), maxDecodePrivilegeListBytes)
+	}
+	if d, derr := DecodeRecord(wrap(exactBytes)); derr != nil {
+		t.Fatalf("DecodeRecord(exact %d bytes) failed: %v", maxDecodePrivilegeListBytes, derr)
+	} else if got, ok := d.Privileges.Get(); !ok || len(got) != len(exactEntries) {
+		t.Fatalf("DecodeRecord(exact) got (%d, %v), want (%d, true)", len(got), ok, len(exactEntries))
+	}
+	// Encode does not enforce a client-visible 1 MiB idempotency_privileges error.
+	overEntries := makeBoundary(maxDecodePrivilegeListBytes + 1)
+	overBytes, err := EncodePrivileges(overEntries)
+	if err != nil {
+		t.Fatalf("EncodePrivileges(over 1 MiB) failed unexpectedly: %v", err)
+	}
+	if len(overBytes) != maxDecodePrivilegeListBytes+1 {
+		t.Fatalf("len(overBytes) = %d, want %d", len(overBytes), maxDecodePrivilegeListBytes+1)
+	}
+	if _, derr := DecodeRecord(wrap(overBytes)); derr == nil || !strings.Contains(derr.Error(), "exceeds") {
+		t.Fatalf("DecodeRecord(over %d bytes) = %v, want size bound error", maxDecodePrivilegeListBytes+1, derr)
 	}
 	// Encode deduplicates and sorts, and RecordSize includes encoded length.
 	privBytes, err := EncodePrivileges([]PrivilegeEntry{
@@ -201,7 +247,8 @@ func TestPrivilegeCodecValidationAndAlwaysSetBit(t *testing.T) {
 		t.Fatalf("RecordSize(with privs) = %d, want %d", got, 1+len(raw2))
 	}
 	dec2, err := DecodeRecord(raw2)
-	if err != nil || len(dec2.Privileges) != 2 || string(dec2.Response) != "ok" {
+	dec2Privs, _ := dec2.Privileges.Get()
+	if err != nil || len(dec2Privs) != 2 || string(dec2.Response) != "ok" {
 		t.Fatalf("DecodeRecord(sorted/dedup) = (%+v, %v), want 2 entries", dec2, err)
 	}
 }

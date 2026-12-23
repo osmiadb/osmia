@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -32,7 +33,10 @@ func errRecordedReplayDenied() error {
 }
 
 // resolvePrivilegeEntries translates bound authorization requirements into
-// ObjectID-based persisted privilege entries using cat.
+// ObjectID-based persisted privilege entries using the pre-step catalog cat
+// (so DROP/RENAME statements still resolve the existing SchemaID and ObjectID
+// while schemas/objects created by earlier steps in the same transaction are
+// visible).
 func resolvePrivilegeEntries(cat catalog.Reader, tn tenant.Key, isCatalog bool, b *plancache.Bound, stmtKind statements.Kind) ([]idempotency.PrivilegeEntry, bool, error) {
 	if b == nil {
 		return nil, false, nil
@@ -110,7 +114,7 @@ func resolvePrivilegeEntries(cat catalog.Reader, tn tenant.Key, isCatalog bool, 
 			SystemView: func(v types.ValidName) res {
 				sv, ok := systemviews.Lookup(v.String())
 				if !ok {
-					return res{entry: idempotency.AdminPrivilege()}
+					return res{err: dberr.Internal(errors.New("bound privilege references an unknown system view"))}
 				}
 				return res{entry: idempotency.SystemViewPrivilege(sv)}
 			},
@@ -118,14 +122,17 @@ func resolvePrivilegeEntries(cat catalog.Reader, tn tenant.Key, isCatalog bool, 
 		if r.err != nil {
 			return nil, false, r.err
 		}
-		if r.entry.Valid() {
-			out = append(out, r.entry)
+		if !r.entry.Valid() {
+			return nil, false, dberr.Internal(errors.New("resolved idempotency privilege entry is invalid"))
 		}
+		out = append(out, r.entry)
 	}
 	for _, sv := range b.Sysviews {
-		if view, ok := systemviews.Lookup(sv.View.String()); ok {
-			out = append(out, idempotency.SystemViewPrivilege(view))
+		view, ok := systemviews.Lookup(sv.View.String())
+		if !ok {
+			return nil, false, dberr.Internal(errors.New("bound query references an unknown system view"))
 		}
+		out = append(out, idempotency.SystemViewPrivilege(view))
 	}
 	if _, hasTenant := tn.Get(); hasTenant && nonLifecycle {
 		out = append(out, idempotency.TenantTypePrivilege(authz.PrivAnyTenant, tn.TypeID()))
@@ -168,7 +175,11 @@ func (a authorizer) liveSnapshotAtLeast(ctx context.Context, minCatalog logentry
 	return snap, v.Scan, v.Close, nil
 }
 
-func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.Key, isCatalog, lifecycleOnly bool, entries []idempotency.PrivilegeEntry) error {
+func errCommitDenied() error {
+	return dberr.NewMsg(reasons.PermissionDenied, dberr.Const("credential lacks permission to commit this operation"))
+}
+
+func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.Key, isCatalog, lifecycleOnly, forReplay bool, entries []idempotency.PrivilegeEntry) error {
 	if slices.Contains(lp.ExpandedRoles(), authz.RoleAdmin()) {
 		return nil
 	}
@@ -181,11 +192,11 @@ func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.K
 	for _, entry := range entries {
 		err := entry.Match(idempotency.PrivilegeTargetCases[error]{
 			Admin: func() error {
-				return errRecordedReplayDenied()
+				return dberr.NewMsg(reasons.PermissionDenied, dberr.Const("statement requires the admin role"))
 			},
 			Instance: func(priv authz.Privilege) error {
 				if lifecycleOnly {
-					return errRecordedReplayDenied()
+					return errCommitDenied()
 				}
 				return auth.AuthorizePrivilege(lp, authz.RequiredPrivilege{
 					Privilege: priv,
@@ -194,20 +205,20 @@ func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.K
 			},
 			Schema: func(priv authz.Privilege, schemaID ids.ObjectID) error {
 				if lifecycleOnly {
-					return errRecordedReplayDenied()
+					return errCommitDenied()
 				}
 				sn, found, err := cache.Schema(schemaID)
 				if err != nil {
 					return err
 				}
 				if !found {
-					if isCatalog {
+					if forReplay && isCatalog {
 						return auth.AuthorizePrivilege(lp, authz.RequiredPrivilege{
 							Privilege: authz.PrivCreateSchema,
 							Target:    authz.InstanceTarget(),
 						})
 					}
-					return errRecordedReplayDenied()
+					return errCommitDenied()
 				}
 				return auth.AuthorizePrivilege(lp, authz.RequiredPrivilege{
 					Privilege: priv,
@@ -217,7 +228,7 @@ func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.K
 			},
 			TenantType: func(priv authz.Privilege, ttID ids.TenantTypeID) error {
 				if lifecycleOnly && ((priv != authz.PrivFence && priv != authz.PrivPurge) || ttID != tn.TypeID()) {
-					return errRecordedReplayDenied()
+					return errCommitDenied()
 				}
 				if priv == authz.PrivAnyTenant && isBound && boundTn == tn && ttID == tn.TypeID() {
 					return nil
@@ -230,7 +241,7 @@ func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.K
 			},
 			Object: func(kind idempotency.PrivilegeTargetKind, priv authz.Privilege, schemaID, objectID ids.ObjectID) error {
 				if lifecycleOnly {
-					return errRecordedReplayDenied()
+					return errCommitDenied()
 				}
 				var catKind catalog.ObjectKind
 				var makeTarget func(s, n types.ValidName) authz.PrivilegeTarget
@@ -248,9 +259,9 @@ func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.K
 				case idempotency.PrivTargetAdmin, idempotency.PrivTargetInstance,
 					idempotency.PrivTargetSchema, idempotency.PrivTargetTenantType,
 					idempotency.PrivTargetSystemView:
-					return errRecordedReplayDenied()
+					return dberr.Internal(errors.New("object privilege entry has a non-object target kind"))
 				default:
-					return errRecordedReplayDenied()
+					return dberr.Internal(errors.New("object privilege entry has an unknown target kind"))
 				}
 				sn, on, schemaFound, objFound, err := cache.Object(schemaID, objectID, catKind)
 				if err != nil {
@@ -270,17 +281,17 @@ func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.K
 						Tenant:    optTn,
 					})
 				}
-				if isCatalog {
+				if forReplay && isCatalog {
 					return auth.AuthorizePrivilege(lp, authz.RequiredPrivilege{
 						Privilege: authz.PrivCreateSchema,
 						Target:    authz.InstanceTarget(),
 					})
 				}
-				return errRecordedReplayDenied()
+				return errCommitDenied()
 			},
 			SystemView: func(view systemviews.View) error {
 				if lifecycleOnly {
-					return errRecordedReplayDenied()
+					return errCommitDenied()
 				}
 				spec := catalog.SystemViewSpecOf(view)
 				var mode authz.SysviewMode
@@ -291,7 +302,7 @@ func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.K
 				}
 				vn, err := catalog.SystemViewValidName(view)
 				if err != nil {
-					return errRecordedReplayDenied()
+					return dberr.Internal(err)
 				}
 				return auth.AuthorizeSysview(lp, authz.SysviewRequirement{
 					View:     vn,
@@ -301,95 +312,96 @@ func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.K
 			},
 		})
 		if err != nil {
-			if _, isAuth := errors.AsType[*auth.AuthFailureError](err); isAuth {
-				return err
-			}
-			if de, isDB := errors.AsType[*dberr.Error](err); isDB && de.Reason() == reasons.PermissionDenied {
-				return errRecordedReplayDenied()
-			}
 			return err
 		}
 	}
 	return nil
 }
 
-func (a authorizer) checkReplayAuth(ctx context.Context, principal authz.Principal, tn tenant.Key, isCatalog bool, minCatalog logentry.LSN, rec idempotency.Record) (authErr, denyErr error) {
-	if testport.Enabled && testport.Defect(testport.AuthReplaySkipsPrivilege) {
-		return nil, nil
-	}
+func (a authorizer) checkReplayAuth(ctx context.Context, principal authz.Principal, tn tenant.Key, isCatalog bool, minCatalog logentry.LSN, rec idempotency.Record) (out interactive.ReplayAuthOutcome, err error) {
 	if principal.IsLoopback() {
-		return nil, nil
+		return interactive.ReplayAuthAllowed(), nil
 	}
 	snap, scan, closeFn, err := a.liveSnapshotAtLeast(ctx, minCatalog)
 	if err != nil {
-		return err, nil
+		return nil, err
 	}
-	defer func() { _ = closeFn() }()
+	defer func() {
+		if cerr := closeFn(); cerr != nil {
+			err = errors.Join(err, cerr)
+		}
+	}()
 	liveSnap := snap.WithAuthEnabled(true)
 	lp, af := auth.VerifyLiveCredential(principal, a.clock.Now(), liveSnap)
 	if af != nil {
-		return af, nil
+		return interactive.ReplayAuthUnauth(af), nil
 	}
 	entry := entryDataTx
 	if isCatalog {
 		entry = entryCatalogTx
 	}
-	lifecycleOnly, err := checkEntry(entry, lp, tn)
-	if err != nil {
-		return nil, errRecordedReplayDenied()
+	lifecycleOnly, cerr := checkEntry(entry, lp, tn)
+	if cerr != nil {
+		if de, isDB := errors.AsType[*dberr.Error](cerr); isDB && de.Reason() == reasons.PermissionDenied {
+			return interactive.ReplayAuthDenied(errRecordedReplayDenied()), nil
+		}
+		return nil, cerr
 	}
-	if !rec.HasPrivileges {
+	if testport.Enabled && testport.Defect(testport.AuthReplaySkipsPrivilege) {
+		return interactive.ReplayAuthAllowed(), nil
+	}
+	privs, recorded := rec.Privileges.Get()
+	if !recorded {
 		if lp.Principal().Scope().IsUnbound() && slices.Contains(lp.ExpandedRoles(), authz.RoleAdmin()) {
-			return nil, nil
+			return interactive.ReplayAuthAllowed(), nil
 		}
-		return nil, errRecordedReplayDenied()
+		return interactive.ReplayAuthDenied(errRecordedReplayDenied()), nil
 	}
-	if err := checkPrivilegeEntries(lp, scan, tn, isCatalog, lifecycleOnly, rec.Privileges); err != nil {
-		if _, isAuth := errors.AsType[*auth.AuthFailureError](err); isAuth {
-			return err, nil
+	if perr := checkPrivilegeEntries(lp, scan, tn, isCatalog, lifecycleOnly, true, privs); perr != nil {
+		if _, isAuth := errors.AsType[*auth.AuthFailureError](perr); isAuth {
+			return interactive.ReplayAuthUnauth(perr), nil
 		}
-		if de, isDB := errors.AsType[*dberr.Error](err); isDB && de.Reason() == reasons.PermissionDenied {
-			return nil, errRecordedReplayDenied()
+		if de, isDB := errors.AsType[*dberr.Error](perr); isDB && de.Reason() == reasons.PermissionDenied {
+			return interactive.ReplayAuthDenied(errRecordedReplayDenied()), nil
 		}
-		return err, nil
+		return nil, perr
 	}
-	return nil, nil
+	return interactive.ReplayAuthAllowed(), nil
 }
 
-func (a authorizer) verifyCommitAuth(ctx context.Context, principal authz.Principal, tn tenant.Key, isCatalog bool, minCatalog logentry.LSN, privs []idempotency.PrivilegeEntry, nonLifecycle bool) ([]byte, []authz.RoleName, error) {
+func (a authorizer) verifyCommitAuth(ctx context.Context, principal authz.Principal, tn tenant.Key, isCatalog bool, minCatalog logentry.LSN, privs []idempotency.PrivilegeEntry, nonLifecycle bool) (roles []authz.RoleName, err error) {
 	if principal.IsLoopback() {
-		pb, err := idempotency.EncodePrivileges(privs)
-		return pb, principal.Roles(), err
+		return principal.Roles(), nil
 	}
 	snap, scan, closeFn, err := a.liveSnapshotAtLeast(ctx, minCatalog)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	defer func() { _ = closeFn() }()
+	defer func() {
+		if cerr := closeFn(); cerr != nil {
+			err = errors.Join(err, cerr)
+		}
+	}()
 	liveSnap := snap.WithAuthEnabled(true)
 	lp, af := auth.VerifyLiveCredential(principal, a.clock.Now(), liveSnap)
 	if af != nil {
-		return nil, nil, af
+		return nil, af
 	}
 	entry := entryDataTx
 	if isCatalog {
 		entry = entryCatalogTx
 	}
-	lifecycleOnly, err := checkEntry(entry, lp, tn)
-	if err != nil {
-		return nil, nil, err
+	lifecycleOnly, cerr := checkEntry(entry, lp, tn)
+	if cerr != nil {
+		return nil, cerr
 	}
 	if lifecycleOnly && nonLifecycle {
-		return nil, nil, dberr.NewMsg(reasons.PermissionDenied, dberr.Const("credential is authorized only for tenant lifecycle statements"))
+		return nil, dberr.NewMsg(reasons.PermissionDenied, dberr.Const("credential is authorized only for tenant lifecycle statements"))
 	}
-	if err := checkPrivilegeEntries(lp, scan, tn, isCatalog, lifecycleOnly, privs); err != nil {
-		return nil, nil, err
+	if perr := checkPrivilegeEntries(lp, scan, tn, isCatalog, lifecycleOnly, false, privs); perr != nil {
+		return nil, perr
 	}
-	pb, err := idempotency.EncodePrivileges(privs)
-	if err != nil {
-		return nil, nil, err
-	}
-	return pb, lp.ExpandedRoles(), nil
+	return lp.DirectRoles(), nil
 }
 
 // catalogSteps binds and authorizes every step of an ExecuteCatalogTx probe

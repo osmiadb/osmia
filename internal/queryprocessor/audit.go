@@ -12,9 +12,17 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/pendingaudit"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
+
+// PendingAudits tracks audit lines awaiting State Machine apply confirmation
+// after a commit returns an Unknown answer.
+type PendingAudits = pendingaudit.Queue
+
+// NewPendingAudits returns an empty PendingAudits queue.
+func NewPendingAudits() *PendingAudits { return pendingaudit.New() }
 
 type auditMode uint8
 
@@ -160,8 +168,9 @@ func emitAuditLines(ctx context.Context, logger *logging.Logger, principal authz
 		return
 	}
 	auditCtx := context.WithoutCancel(ctx)
-	if len(roles) == 0 {
-		roles = principal.Roles()
+	traceID := dberr.Const("")
+	if id, ok := logging.TraceIDMsg(ctx); ok {
+		traceID = id
 	}
 	roleMsgs := make([]dberr.Msg, 0, len(roles))
 	for _, r := range roles {
@@ -204,7 +213,7 @@ func emitAuditLines(ctx context.Context, logger *logging.Logger, principal authz
 			tokenNameMsg,
 			issuerNameMsg,
 			nil,
-			dberr.Const(""),
+			traceID,
 			tenantTypeMsg,
 			tenantMsg,
 			shardIDMsg,
@@ -213,7 +222,7 @@ func emitAuditLines(ctx context.Context, logger *logging.Logger, principal authz
 	}
 }
 
-func emitDropOutboxAuditLines(ctx context.Context, p *Processor, parsed *syntax.Parsed, d OutboxDrop, tenantType opt.Val[dberr.Ident], counts []ShardDiscardCount, principal authz.Principal) {
+func emitDropOutboxAuditLines(ctx context.Context, p *Processor, parsed *syntax.Parsed, d OutboxDrop, tenantType opt.Val[dberr.Ident], counts []ShardDiscardCount, principal authz.Principal, roles []authz.RoleName) {
 	if p.logger == nil || len(counts) == 0 {
 		return
 	}
@@ -242,5 +251,5 @@ func emitDropOutboxAuditLines(ctx context.Context, p *Processor, parsed *syntax.
 			Count:      opt.Some(agg[sid]),
 		})
 	}
-	emitAuditLines(ctx, p.logger, principal, principal.Roles(), entries)
+	emitAuditLines(ctx, p.logger, principal, roles, entries)
 }

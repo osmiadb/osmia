@@ -100,17 +100,42 @@ type Committer interface {
 	Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error)
 }
 
+// PrivilegeList holds either the recorded privilege list of an idempotency
+// record (including an empty list) or the zero legacy state when the record
+// has no recordPrivilegesBit.
+type PrivilegeList struct {
+	recorded bool
+	entries  []PrivilegeEntry
+}
+
+// LegacyPrivileges returns the PrivilegeList representing a legacy record
+// written without recordPrivilegesBit.
+func LegacyPrivileges() PrivilegeList { return PrivilegeList{} }
+
+// RecordedPrivileges returns a recorded PrivilegeList carrying entries.
+func RecordedPrivileges(entries []PrivilegeEntry) PrivilegeList {
+	return PrivilegeList{recorded: true, entries: entries}
+}
+
+// Get returns the recorded privilege entries and true, or (nil, false) for a
+// legacy record without recordPrivilegesBit.
+func (p PrivilegeList) Get() ([]PrivilegeEntry, bool) {
+	if !p.recorded {
+		return nil, false
+	}
+	return p.entries, true
+}
+
 // Record is a decoded idempotency record.
 type Record struct {
-	Kind          RecordKind
-	Fenced        bool
-	HasPrivileges bool
-	Privileges    []PrivilegeEntry
-	Fence         [sha256.Size]byte
-	Hash          [sha256.Size]byte
-	Committed     time.Time
-	Expires       time.Time
-	Response      []byte
+	Kind       RecordKind
+	Fenced     bool
+	Privileges PrivilegeList
+	Fence      [sha256.Size]byte
+	Hash       [sha256.Size]byte
+	Committed  time.Time
+	Expires    time.Time
+	Response   []byte
 }
 
 // DecodeRecord parses value into a Record referencing value's response slice.
@@ -118,10 +143,10 @@ func DecodeRecord(value []byte) (Record, error) {
 	if len(value) == 0 {
 		return Record{}, errors.New("decode the record of an idempotency key: the value is empty")
 	}
+	hasPrivs := value[0]&recordPrivilegesBit != 0
 	r := Record{
-		Kind:          RecordKind(value[0] &^ (recordFencedBit | recordPrivilegesBit)),
-		Fenced:        value[0]&recordFencedBit != 0,
-		HasPrivileges: value[0]&recordPrivilegesBit != 0,
+		Kind:   RecordKind(value[0] &^ (recordFencedBit | recordPrivilegesBit)),
+		Fenced: value[0]&recordFencedBit != 0,
 	}
 	header := recordHeader
 	if r.Fenced {
@@ -143,12 +168,12 @@ func DecodeRecord(value []byte) (Record, error) {
 	r.Committed = commitrequest.DecodeLeaderTime([commitrequest.LeaderTimeBytes]byte(value[at:]))
 	r.expiresFrom(value[at+commitrequest.LeaderTimeBytes:])
 	at = header
-	if r.HasPrivileges {
+	if hasPrivs {
 		privs, consumed, err := decodePrivileges(value[at:])
 		if err != nil {
 			return Record{}, err
 		}
-		r.Privileges = privs
+		r.Privileges = RecordedPrivileges(privs)
 		at += consumed
 	}
 	r.Response = value[at:]

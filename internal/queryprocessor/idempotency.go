@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -45,54 +46,62 @@ type keyGetter interface {
 	Tenant() tenant.Key
 }
 
-type replayPeek struct {
-	found       bool
-	valid       bool
+// replayPeek is the sealed result of inspecting a batch idempotency key
+// without recording an OCC read.
+type replayPeek interface{ replayPeek() }
+
+type peekNone struct{}
+
+type peekExpired struct{ rawLen int }
+
+type peekValid struct {
+	record      idempotency.Record
+	rawLen      int
 	sameRequest bool
 	fenceAllows bool
-	privsOK     bool
-	authErr     error
-	denyErr     error
-	rawLen      int
-	record      idempotency.Record
+	auth        interactive.ReplayAuthOutcome
 }
+
+func (peekNone) replayPeek()    {}
+func (peekExpired) replayPeek() {}
+func (peekValid) replayPeek()   {}
 
 func (p *Processor) peekIdempotency(ctx context.Context, tx keyGetter, b batchRun, snapCatalog logentry.LSN, fenceAllowsFn func(idempotency.Record) bool) (replayPeek, error) {
 	k := b.key
 	if k == nil {
-		return replayPeek{}, nil
+		return peekNone{}, nil
 	}
 	value, found, err := tx.Lookup(k.record)
 	if err != nil || !found {
-		return replayPeek{found: found}, err
+		return peekNone{}, err
 	}
 	r, err := idempotency.DecodeRecord(value)
 	if err != nil {
-		return replayPeek{}, err
+		return peekNone{}, err
 	}
+	rawLen := len(k.record) + len(value)
 	if !r.Valid(p.adj.LeaderTime()) {
-		return replayPeek{found: true, rawLen: len(k.record) + len(value)}, nil
+		return peekExpired{rawLen: rawLen}, nil
 	}
 	sameReq := r.Kind == k.kind && r.Hash == k.Hash
 	fenceAllows := true
 	if fenceAllowsFn != nil {
 		fenceAllows = fenceAllowsFn(r)
 	}
-	authErr, denyErr := p.auth.checkReplayAuth(ctx, b.auth.principal(), tx.Tenant(), b.hasDDL, snapCatalog, r)
-	return replayPeek{
-		found:       true,
-		valid:       true,
+	authOut, err := p.auth.checkReplayAuth(ctx, b.auth.principal(), tx.Tenant(), b.hasDDL, snapCatalog, r)
+	if err != nil {
+		return nil, err
+	}
+	return peekValid{
+		record:      r,
+		rawLen:      rawLen,
 		sameRequest: sameReq,
 		fenceAllows: fenceAllows,
-		privsOK:     authErr == nil && denyErr == nil,
-		authErr:     authErr,
-		denyErr:     denyErr,
-		rawLen:      len(k.record) + len(value),
-		record:      r,
+		auth:        authOut,
 	}, nil
 }
 
-func (p *Processor) replayPeeked(b batchRun, pk replayPeek) (bool, error) {
+func (p *Processor) replayPeeked(b batchRun, pk peekValid) (bool, error) {
 	if b.runs > 0 {
 		p.countConflict(kindBatch, b.limited)
 	}

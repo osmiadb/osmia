@@ -182,12 +182,11 @@ func (s Scan) SchemaNameByID(id ObjectID) (types.ValidName, bool, error) {
 	return out, found, err
 }
 
-// ObjectNamesByID resolves the current names of schemaID and objID (requiring
-// wantKind) by scanning NoNamespace and schemaID.
-func (s Scan) ObjectNamesByID(schemaID, objID ObjectID, wantKind ObjectKind) (schemaName, objName types.ValidName, schemaFound, objFound bool, err error) {
-	schemaName, schemaFound, err = s.SchemaNameByID(schemaID)
-	if err != nil || !schemaFound || objID == 0 {
-		return schemaName, types.ValidName{}, schemaFound, false, err
+// objectNameInSchema resolves the current name of objID (requiring wantKind)
+// within schemaID without re-scanning schema names.
+func (s Scan) objectNameInSchema(schemaID, objID ObjectID, wantKind ObjectKind) (objName types.ValidName, objFound bool, err error) {
+	if objID == 0 {
+		return types.ValidName{}, false, nil
 	}
 	err = s.Names(schemaID, func(name string, target NameTarget) error {
 		if target.Kind == wantKind && target.ID == objID {
@@ -201,16 +200,33 @@ func (s Scan) ObjectNamesByID(schemaID, objID ObjectID, wantKind ObjectKind) (sc
 		return nil
 	})
 	if errors.Is(err, errStopScan) {
-		return schemaName, objName, true, true, nil
+		return objName, true, nil
 	}
+	return objName, objFound, err
+}
+
+// ObjectNamesByID resolves the current names of schemaID and objID (requiring
+// wantKind) by scanning NoNamespace and schemaID.
+func (s Scan) ObjectNamesByID(schemaID, objID ObjectID, wantKind ObjectKind) (schemaName, objName types.ValidName, schemaFound, objFound bool, err error) {
+	schemaName, schemaFound, err = s.SchemaNameByID(schemaID)
+	if err != nil || !schemaFound || objID == 0 {
+		return schemaName, types.ValidName{}, schemaFound, false, err
+	}
+	objName, objFound, err = s.objectNameInSchema(schemaID, objID, wantKind)
 	return schemaName, objName, true, objFound, err
+}
+
+type nameCacheKey struct {
+	schemaID ObjectID
+	objID    ObjectID
+	kind     ObjectKind
 }
 
 // NameCache memoizes ID-to-name lookups against a single catalog Scan.
 type NameCache struct {
 	scan    Scan
 	schemas map[ObjectID]opt.Val[types.ValidName]
-	objs    map[[3]uint64]opt.Val[types.ValidName]
+	objs    map[nameCacheKey]opt.Val[types.ValidName]
 }
 
 // NewNameCache constructs a NameCache backed by scan.
@@ -218,7 +234,7 @@ func NewNameCache(scan Scan) *NameCache {
 	return &NameCache{
 		scan:    scan,
 		schemas: map[ObjectID]opt.Val[types.ValidName]{},
-		objs:    map[[3]uint64]opt.Val[types.ValidName]{},
+		objs:    map[nameCacheKey]opt.Val[types.ValidName]{},
 	}
 }
 
@@ -247,12 +263,12 @@ func (c *NameCache) Object(schemaID, objID ObjectID, wantKind ObjectKind) (schem
 	if err != nil || !schemaFound {
 		return schemaName, types.ValidName{}, schemaFound, false, err
 	}
-	key := [3]uint64{uint64(schemaID), uint64(objID), uint64(wantKind)}
+	key := nameCacheKey{schemaID: schemaID, objID: objID, kind: wantKind}
 	if cached, ok := c.objs[key]; ok {
 		v, has := cached.Get()
 		return schemaName, v, true, has, nil
 	}
-	_, on, _, found, err := c.scan.ObjectNamesByID(schemaID, objID, wantKind)
+	on, found, err := c.scan.objectNameInSchema(schemaID, objID, wantKind)
 	if err != nil {
 		return schemaName, types.ValidName{}, true, false, err
 	}

@@ -129,16 +129,20 @@ func TestLineGetsTheTraceIDOfTheContext(t *testing.T) {
 	ctx := WithTraceID(t.Context(), "0af7651916cd43dd8448eb211c80319c")
 	l.Debug(ctx, "detail")
 	l.Log(ctx, events.InternalError(dberr.Sprintf("4bf92f3577b34da6a3ce929d0e0e4736"), dberr.Sprintf("GetServerInfo"), dberr.Sprintf("defect")))
-	l.Log(ctx, events.Audit(dberr.Sprintf("CREATE ROLE r"), nil, nil, nil, nil, dberr.Const(""), nil, nil, nil, nil))
 	lines := decodeLines(t, b.Bytes())
 	if lines[0]["trace_id"] != "0af7651916cd43dd8448eb211c80319c" {
 		t.Errorf("debug line = %v, want the trace ID of the context", lines[0])
 	}
-	if lines[1]["trace_id"] != "4bf92f3577b34da6a3ce929d0e0e4736" {
-		t.Errorf("internal_error line = %v, want the record trace ID", lines[1])
+	if lines[1]["trace_id"] != "4bf92f3577b34da6a3ce929d0e0e4736" || strings.Count(b.String(), "trace_id") != 2 {
+		t.Errorf("lines = %q, want one trace_id on each line, from the record when it has one", b.String())
 	}
-	if lines[2]["trace_id"] != "0af7651916cd43dd8448eb211c80319c" || strings.Count(b.String(), "trace_id") != 3 {
-		t.Errorf("lines = %q, want one trace_id on each line, filling empty trace_id from context", b.String())
+	if m, ok := TraceIDMsg(ctx); !ok || m.String() != "0af7651916cd43dd8448eb211c80319c" {
+		t.Errorf("TraceIDMsg(valid) = (%q, %v), want valid trace ID", m.String(), ok)
+	}
+	for _, bad := range []string{"", "abc", strings.Repeat("0", 32), strings.ToUpper("0af7651916cd43dd8448eb211c80319c")} {
+		if _, ok := TraceIDMsg(WithTraceID(t.Context(), bad)); ok {
+			t.Errorf("TraceIDMsg(%q) succeeded, want false", bad)
+		}
 	}
 }
 

@@ -32,8 +32,6 @@ type commitAuth struct {
 	isCatalog    bool
 	privileges   []idempotency.PrivilegeEntry
 	nonLifecycle bool
-	recordKey    []byte
-	privBytes    *[]byte
 	audits       []interactive.AuditEntry
 }
 
@@ -261,25 +259,11 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 	var auditRoles []authz.RoleName
 	for {
 		if ca != nil {
-			pb, roles, verr := p.auth.verifyCommitAuth(ctx, ca.principal, ca.tenant, ca.isCatalog, logentry.LSN(req.BaseCatalogVersion), ca.privileges, ca.nonLifecycle)
+			roles, verr := p.auth.verifyCommitAuth(ctx, ca.principal, ca.tenant, ca.isCatalog, logentry.LSN(req.BaseCatalogVersion), ca.privileges, ca.nonLifecycle)
 			if verr != nil {
 				return 0, false, verr
 			}
 			auditRoles = roles
-			if ca.privBytes != nil {
-				prevLen := len(*ca.privBytes)
-				*ca.privBytes = pb
-				if req.Finalize == nil && len(ca.recordKey) > 0 {
-					for i := range req.Marks {
-						if string(req.Marks[i].Key) == string(ca.recordKey) && prevLen <= len(req.Marks[i].Suffix) {
-							suffix := make([]byte, len(pb)+len(req.Marks[i].Suffix)-prevLen)
-							copy(suffix, pb)
-							copy(suffix[len(pb):], req.Marks[i].Suffix[prevLen:])
-							req.Marks[i].Suffix = suffix
-						}
-					}
-				}
-			}
 		}
 		fullAtSend := diskfull.IsFull(p.diskFull)
 		ans, err := send(ctx, req)
@@ -299,6 +283,21 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			}
 			continue
 		case commitrequest.Unknown:
+			if ca != nil && len(ca.audits) > 0 && !ans.Ticket.IsZero() && p.pendingAudits != nil {
+				select {
+				case <-p.storage.Wait(ans.Ticket.LSN()):
+					emitAuditLines(ctx, p.logger, ca.principal, auditRoles, ca.audits)
+				default:
+					auditCtx := context.WithoutCancel(ctx)
+					roles := slices.Clone(auditRoles)
+					audits := ca.audits
+					principal := ca.principal
+					logger := p.logger
+					p.pendingAudits.Add(ans.Ticket.LSN(), p.adj.Stopped(), func() {
+						emitAuditLines(auditCtx, logger, principal, roles, audits)
+					})
+				}
+			}
 			return 0, false, ans.Err
 		case commitrequest.Committed:
 		}

@@ -69,6 +69,9 @@ func TestAuthIdempotencyReplayConfidentialityAndDropFallbacks(t *testing.T) {
 			if strings.Contains(out.response, bad) {
 				t.Errorf("%s leaked %q in response %q", label, bad, out.response)
 			}
+			if strings.Contains(out.message, bad) {
+				t.Errorf("%s leaked %q in error message %q", label, bad, out.message)
+			}
 			for k, v := range out.metadata {
 				if strings.Contains(k, bad) || strings.Contains(v, bad) {
 					t.Errorf("%s leaked %q in metadata %s=%s", label, bad, k, v)
@@ -87,16 +90,43 @@ func TestAuthIdempotencyReplayConfidentialityAndDropFallbacks(t *testing.T) {
 	if out := app.executeTx(t, batchReq); out.code != 0 {
 		t.Fatalf("initial ExecuteTx: %s", out)
 	}
-	// Unauthorized probe with different SQL on the same key gets PERMISSION_DENIED (never IDEMPOTENCY_KEY_REUSED).
+	// Create a distinct schema and table s2.probe_tbl before probing k-secret-batch.
+	if _, err := admin.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
+		Statements: []*osmiav1.SqlStep{
+			sqlStep("CREATE SCHEMA s2"),
+			sqlStep("CREATE TABLE s2.probe_tbl (tn tk_string, id INT64, PRIMARY KEY (tn, id)) TENANT KEY (tn)"),
+		},
+	}); err != nil {
+		t.Fatalf("setup s2.probe_tbl: %v", err)
+	}
+	// Distinct table probe by unauthorized caller returns PERMISSION_DENIED (never IDEMPOTENCY_KEY_REUSED or recorded object names).
 	if out := other.executeTx(t, &osmiav1.ExecuteTxRequest{
 		Tenant:         tenantKey("t1"),
 		IdempotencyKey: "k-secret-batch",
 		IdempotencyTtl: durationpb.New(time.Hour),
-		Steps:          []*osmiav1.SqlStep{sqlStep("INSERT INTO s1.secret_tbl (id) VALUES (2)")},
+		Steps:          []*osmiav1.SqlStep{sqlStep("INSERT INTO s2.probe_tbl (id) VALUES (2)")},
 	}); out.code != connect.CodePermissionDenied {
-		t.Fatalf("unauthorized probe = %s, want PermissionDenied", out)
+		t.Fatalf("unauthorized distinct-table probe = %s, want PermissionDenied", out)
 	} else {
-		assertNoRecordedLeak("unauthorized probe", out)
+		assertNoRecordedLeak("unauthorized distinct-table probe", out)
+	}
+	// Grant INSERT on s2.probe_tbl to other so the probe itself is authorized, verifying the recorded-key denial still hides s1.secret_tbl and k-secret-batch.
+	if _, err := admin.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
+		Statements: []*osmiav1.SqlStep{
+			sqlStep("GRANT INSERT ON TABLE s2.probe_tbl TO other"),
+		},
+	}); err != nil {
+		t.Fatalf("grant s2.probe_tbl: %v", err)
+	}
+	if out := other.executeTx(t, &osmiav1.ExecuteTxRequest{
+		Tenant:         tenantKey("t1"),
+		IdempotencyKey: "k-secret-batch",
+		IdempotencyTtl: durationpb.New(time.Hour),
+		Steps:          []*osmiav1.SqlStep{sqlStep("INSERT INTO s2.probe_tbl (id) VALUES (2)")},
+	}); out.code != connect.CodePermissionDenied {
+		t.Fatalf("authorized distinct-table probe = %s, want PermissionDenied", out)
+	} else {
+		assertNoRecordedLeak("authorized distinct-table probe", out)
 	}
 
 	// Interactive Transaction replay after revoke returns generic PERMISSION_DENIED.
@@ -123,7 +153,7 @@ func TestAuthIdempotencyReplayConfidentialityAndDropFallbacks(t *testing.T) {
 	catProbe, catProbeErr := other.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{
 		IdempotencyKey: "k-secret-cat",
 		IdempotencyTtl: durationpb.New(time.Hour),
-		Statements:     []*osmiav1.SqlStep{sqlStep("CREATE TABLE s1.other_tbl (id INT64, PRIMARY KEY (id))")},
+		Statements:     []*osmiav1.SqlStep{sqlStep("CREATE TABLE s2.other_tbl (id INT64, PRIMARY KEY (id))")},
 	})
 	if out := outcomeOf(t, "ExecuteCatalogTx", catProbe, catProbeErr); out.code != connect.CodePermissionDenied {
 		t.Fatalf("unauthorized catalog probe = %s, want PermissionDenied", out)

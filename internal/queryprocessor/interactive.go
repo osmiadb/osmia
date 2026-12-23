@@ -15,9 +15,11 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -118,7 +120,6 @@ func (p *Processor) interactiveDeps() interactive.Deps[Step] {
 				isCatalog:    false,
 				privileges:   ca.Privileges,
 				nonLifecycle: ca.NonLifecycle,
-				privBytes:    ca.PrivBytes,
 				audits:       ca.Audits,
 			})
 			if c, ok := errors.AsType[conflictError](err); ok {
@@ -126,12 +127,12 @@ func (p *Processor) interactiveDeps() interactive.Deps[Step] {
 			}
 			return err
 		},
-		PeekReplayAuth: func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, rec idempotency.Record) (error, error) {
+		PeekReplayAuth: func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, rec idempotency.Record) (interactive.ReplayAuthOutcome, error) {
 			return p.auth.checkReplayAuth(ctx, principal, tn, false, minCatalog, rec)
 		},
-		VerifyCommitAuth: func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, privs []idempotency.PrivilegeEntry, nonLifecycle bool) ([]byte, error) {
-			pb, _, err := p.auth.verifyCommitAuth(ctx, principal, tn, false, minCatalog, privs, nonLifecycle)
-			return pb, err
+		VerifyCommitAuth: func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, privs []idempotency.PrivilegeEntry, nonLifecycle bool) error {
+			_, err := p.auth.verifyCommitAuth(ctx, principal, tn, false, minCatalog, privs, nonLifecycle)
+			return err
 		},
 		FenceError:  p.fenceError,
 		DiskFull:    p.diskFull,
@@ -170,7 +171,19 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 	if err != nil {
 		return exec.Result{}, err
 	}
-	res, bound, err := executeWithBound(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, sa, before, postLookup)
+	var (
+		stepPrivs        []idempotency.PrivilegeEntry
+		stepNonLifecycle bool
+	)
+	onBound := func(bound *plancache.Bound, preCat catalog.Reader) error {
+		pe, nl, rerr := resolvePrivilegeEntries(preCat, tx.Tenant(), false, bound, parsed.Statement.Kind())
+		if rerr != nil {
+			return rerr
+		}
+		stepPrivs, stepNonLifecycle = pe, nl
+		return nil
+	}
+	res, _, err := executeWithBound(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, sa, before, postLookup, onBound)
 	if err == nil {
 		err = hooks.After(changes)
 	}
@@ -178,10 +191,6 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 		return exec.Result{}, err
 	}
 	if hooks.RecordStepAuth != nil {
-		pe, nl, rerr := resolvePrivilegeEntries(tx.Catalog(), tx.Tenant(), false, bound, parsed.Statement.Kind())
-		if rerr != nil {
-			return exec.Result{}, rerr
-		}
 		var audit opt.Val[interactive.AuditEntry]
 		if statementAuditModes.Get(parsed.Statement.Kind()) != auditNone {
 			tt, terr := resolveTenantTypeIdent(p, tx.Tenant())
@@ -192,7 +201,9 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 				audit = opt.Some(a)
 			}
 		}
-		hooks.RecordStepAuth(pe, nl, audit)
+		if err := hooks.RecordStepAuth(stepPrivs, stepNonLifecycle, audit); err != nil {
+			return exec.Result{}, err
+		}
 	}
 	return res, nil
 }

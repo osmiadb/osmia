@@ -8,9 +8,7 @@ import (
 	"slices"
 	"unicode/utf8"
 
-	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 )
@@ -20,9 +18,10 @@ import (
 // record sets this bit (encoding uvarint(0) when zero privileges are required).
 const recordPrivilegesBit byte = 0x40
 
-// MaxPrivilegeListBytes bounds the encoded byte length of a 0x05 record's
-// privilege list section (including its leading element count varint).
-const MaxPrivilegeListBytes = 1 << 20
+// maxDecodePrivilegeListBytes is an internal corruption bound on the decoded
+// privilege list section of a 0x05 record (including its leading count varint).
+// Encoding relies on the transaction write size limit via RecordSize.
+const maxDecodePrivilegeListBytes = 1 << 20
 
 // PrivilegeTargetKind identifies the target shape of one persisted privilege.
 type PrivilegeTargetKind uint8
@@ -231,10 +230,19 @@ func appendPrivilegeEntry(dst []byte, e PrivilegeEntry) []byte {
 	})
 }
 
+// CanonicalKey returns the canonical encoded bytes of a valid PrivilegeEntry
+// suitable for deduplicating entries in a set.
+func (e PrivilegeEntry) CanonicalKey() (string, error) {
+	if !e.Valid() {
+		return "", errors.New("encode idempotency privilege entry: invalid entry")
+	}
+	return string(appendPrivilegeEntry(nil, e)), nil
+}
+
 // EncodePrivileges validates, sorts in canonical byte order, deduplicates, and
 // encodes entries with a leading canonical uvarint count. An empty slice
-// encodes as []byte{0}. It returns SIZE_LIMIT_EXCEEDED if the encoded bytes
-// exceed MaxPrivilegeListBytes.
+// encodes as []byte{0}. Record write size limits are enforced by the
+// transaction write account via RecordSize.
 func EncodePrivileges(entries []PrivilegeEntry) ([]byte, error) {
 	if len(entries) == 0 {
 		return []byte{0}, nil
@@ -251,10 +259,6 @@ func EncodePrivileges(entries []PrivilegeEntry) ([]byte, error) {
 	total := uvarintLen(uint64(len(raw)))
 	for _, b := range raw {
 		total += len(b)
-		if total > MaxPrivilegeListBytes {
-			return nil, dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("encoded idempotency privilege list exceeds the limit of %d bytes", MaxPrivilegeListBytes),
-				dberr.Field(reasons.MetadataLimit, "idempotency_privileges"))
-		}
 	}
 	out := make([]byte, 0, total)
 	out = binary.AppendUvarint(out, uint64(len(raw)))
@@ -289,14 +293,14 @@ func decodePrivileges(b []byte) ([]PrivilegeEntry, int, error) {
 		return nil, 0, err
 	}
 	at := n
-	if at > MaxPrivilegeListBytes {
-		return nil, 0, fmt.Errorf("decode the privileges of an idempotency key: encoded list exceeds %d bytes", MaxPrivilegeListBytes)
+	if at > maxDecodePrivilegeListBytes {
+		return nil, 0, fmt.Errorf("decode the privileges of an idempotency key: encoded list exceeds %d bytes", maxDecodePrivilegeListBytes)
 	}
 	if count == 0 {
 		return nil, at, nil
 	}
 	// Each entry occupies at least 2 bytes (target kind + privilege).
-	remaining := min(len(b), MaxPrivilegeListBytes) - at
+	remaining := min(len(b), maxDecodePrivilegeListBytes) - at
 	if count > uint64(remaining)/2 {
 		return nil, 0, fmt.Errorf("decode the privileges of an idempotency key: count %d exceeds remaining %d bytes", count, remaining)
 	}
@@ -390,8 +394,8 @@ func decodePrivileges(b []byte) ([]PrivilegeEntry, int, error) {
 		default:
 			return nil, 0, fmt.Errorf("decode the privileges of an idempotency key: entry %d has invalid target kind %d", i, kind)
 		}
-		if at > MaxPrivilegeListBytes {
-			return nil, 0, fmt.Errorf("decode the privileges of an idempotency key: encoded list exceeds %d bytes", MaxPrivilegeListBytes)
+		if at > maxDecodePrivilegeListBytes {
+			return nil, 0, fmt.Errorf("decode the privileges of an idempotency key: encoded list exceeds %d bytes", maxDecodePrivilegeListBytes)
 		}
 		cur := b[entryStart:at]
 		if i > 0 {

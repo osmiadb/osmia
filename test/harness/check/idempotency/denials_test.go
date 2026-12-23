@@ -34,7 +34,7 @@ func TestCheckKeysWithAuthSuppressesOnlyVerifiedDenials(t *testing.T) {
 	h, idx, fVerified := newTestState(ops, map[int][]logentry.LSN{0: {1}}, map[logentry.LSN]int{1: 0}, []logentry.LSN{1, 2}, map[logentry.LSN]time.Time{1: t0, 2: t0.Add(time.Second)}, nil)
 	parseAndGroup(t, h, idx)
 	verified := map[int]checkcore.AuthDenial{
-		1: {Code: "permission_denied", Reason: "PERMISSION_DENIED_TEST", Verified: true},
+		1: {Code: "permission_denied", Reason: "PERMISSION_DENIED_TEST", Basis: checkcore.DenialBasisInsufficientPrivilege},
 	}
 	idempotency.CheckKeysWithAuth(h, idx, checkcore.NewPurgeIndex(h), fVerified, h.Done(), verified)
 	if len(fVerified.Violations()) != 0 {

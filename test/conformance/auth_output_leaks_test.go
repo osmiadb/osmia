@@ -2,6 +2,9 @@ package conformance
 
 import (
 	"bytes"
+	"compress/gzip"
+	"encoding/base64"
+	"encoding/binary"
 	"io"
 	"io/fs"
 	"net/http"
@@ -32,6 +35,8 @@ func (w *wireCaptureTransport) RoundTrip(r *http.Request) (*http.Response, error
 	for k, vs := range w.header {
 		r.Header[k] = vs
 	}
+	r.Header.Set("Accept-Encoding", "identity")
+	r.Header.Set("Grpc-Accept-Encoding", "identity")
 	resp, err := w.base.RoundTrip(r)
 	if err != nil {
 		return nil, err
@@ -42,15 +47,72 @@ func (w *wireCaptureTransport) RoundTrip(r *http.Request) (*http.Response, error
 		return nil, rerr
 	}
 	w.mu.Lock()
-	for k, vs := range resp.Header {
-		for _, v := range vs {
-			w.frames = append(w.frames, []byte(k+": "+v))
+	captureHeader := func(hdr http.Header) {
+		for k, vs := range hdr {
+			for _, v := range vs {
+				w.frames = append(w.frames, []byte(k+": "+v))
+				if strings.EqualFold(k, "grpc-status-details-bin") {
+					if decoded, derr := decodeBase64Details(v); derr == nil {
+						w.frames = append(w.frames, decoded)
+					}
+				}
+			}
 		}
 	}
+	captureHeader(resp.Header)
+	captureHeader(resp.Trailer)
 	w.frames = append(w.frames, raw)
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		if plain, gerr := gunzipAll(raw); gerr == nil {
+			w.frames = append(w.frames, plain)
+		}
+	}
+	if strings.EqualFold(resp.Header.Get("Grpc-Encoding"), "gzip") {
+		w.frames = append(w.frames, decodeGRPCGzipFrames(raw)...)
+	}
 	w.mu.Unlock()
 	resp.Body = io.NopCloser(bytes.NewReader(raw))
 	return resp, nil
+}
+
+func decodeBase64Details(v string) ([]byte, error) {
+	if b, err := base64.RawStdEncoding.DecodeString(v); err == nil {
+		return b, nil
+	}
+	return base64.StdEncoding.DecodeString(v)
+}
+
+func gunzipAll(data []byte) ([]byte, error) {
+	gr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	plain, rerr := io.ReadAll(gr)
+	cerr := gr.Close()
+	if rerr != nil {
+		return nil, rerr
+	}
+	return plain, cerr
+}
+
+func decodeGRPCGzipFrames(raw []byte) [][]byte {
+	var out [][]byte
+	for at := 0; at+5 <= len(raw); {
+		compressed := raw[at]
+		n := int(binary.BigEndian.Uint32(raw[at+1 : at+5]))
+		at += 5
+		if n < 0 || at+n > len(raw) {
+			break
+		}
+		payload := raw[at : at+n]
+		at += n
+		if compressed == 1 {
+			if plain, err := gunzipAll(payload); err == nil {
+				out = append(out, plain)
+			}
+		}
+	}
+	return out
 }
 
 func (w *wireCaptureTransport) scanForToken(t *testing.T, needle string) {
@@ -61,6 +123,89 @@ func (w *wireCaptureTransport) scanForToken(t *testing.T, needle string) {
 		if bytes.Contains(f, []byte(needle)) {
 			t.Errorf("wire response frame %d leaked %q", i, needle)
 		}
+	}
+}
+
+type fakeRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f fakeRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestWireCaptureTransportDetectsGzipAndTrailerLeaks(t *testing.T) {
+	parallel(t)
+	const needle = "osmia_tok_"
+	const secret = needle + "SECRET_DETAIL"
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write([]byte(secret))
+	_ = gw.Close()
+
+	grpcFrame := make([]byte, 5+gzBuf.Len())
+	grpcFrame[0] = 1
+	binary.BigEndian.PutUint32(grpcFrame[1:5], uint32(gzBuf.Len()))
+	copy(grpcFrame[5:], gzBuf.Bytes())
+
+	for _, tc := range []struct {
+		name    string
+		header  http.Header
+		trailer http.Header
+		body    []byte
+	}{
+		{
+			name:   "http_gzip_body",
+			header: http.Header{"Content-Encoding": {"gzip"}},
+			body:   gzBuf.Bytes(),
+		},
+		{
+			name:   "grpc_gzip_frame",
+			header: http.Header{"Grpc-Encoding": {"gzip"}},
+			body:   grpcFrame,
+		},
+		{
+			name:    "grpc_message_trailer",
+			trailer: http.Header{"Grpc-Message": {secret}},
+		},
+		{
+			name:    "grpc_status_details_bin_trailer",
+			trailer: http.Header{"Grpc-Status-Details-Bin": {base64.RawStdEncoding.EncodeToString([]byte("msg:" + secret))}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capTr := &wireCaptureTransport{
+				base: fakeRoundTripper(func(r *http.Request) (*http.Response, error) {
+					if r.Header.Get("Accept-Encoding") != "identity" || r.Header.Get("Grpc-Accept-Encoding") != "identity" {
+						t.Errorf("expected identity encoding headers, got %v", r.Header)
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     tc.header,
+						Trailer:    tc.trailer,
+						Body:       io.NopCloser(bytes.NewReader(tc.body)),
+					}, nil
+				}),
+			}
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://example.invalid/rpc", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := capTr.RoundTrip(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			found := false
+			capTr.mu.Lock()
+			for _, f := range capTr.frames {
+				if bytes.Contains(f, []byte(needle)) {
+					found = true
+					break
+				}
+			}
+			capTr.mu.Unlock()
+			if !found {
+				t.Fatalf("wireCaptureTransport missed %q in %s", needle, tc.name)
+			}
+		})
 	}
 }
 

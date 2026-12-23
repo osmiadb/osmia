@@ -191,8 +191,11 @@ func checkOutputLeaks(ops []history.Op, parsed [][]syntax.Statement, consumes []
 					if v.String != nil && strings.Contains(*v.String, staticTokenPrefix) {
 						vs = append(vs, history.Violation{Check: history.CheckNameOutput, Invariant: "EL-1", Message: fmt.Sprintf("result row %d col %d of statement %d of operation %d holds a static token prefix (osmia_tok_)", ri, ci, j, op.ID)})
 					}
-					if v.Bytes != nil && strings.Contains(*v.Bytes, staticTokenPrefix) {
-						vs = append(vs, history.Violation{Check: history.CheckNameOutput, Invariant: "EL-1", Message: fmt.Sprintf("result row %d col %d of statement %d of operation %d holds a static token prefix (osmia_tok_)", ri, ci, j, op.ID)})
+					if v.Bytes != nil {
+						raw, derr := hex.DecodeString(*v.Bytes)
+						if strings.Contains(*v.Bytes, staticTokenPrefix) || (derr == nil && bytes.Contains(raw, []byte(staticTokenPrefix))) {
+							vs = append(vs, history.Violation{Check: history.CheckNameOutput, Invariant: "EL-1", Message: fmt.Sprintf("result row %d col %d of statement %d of operation %d holds a static token prefix (osmia_tok_)", ri, ci, j, op.ID)})
+						}
 					}
 				}
 			}

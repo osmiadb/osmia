@@ -140,6 +140,13 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 		if err != nil {
 			return
 		}
+		res.Violations = append(res.Violations, check.CheckTokenLeaks(check.TokenLeakSurfaces{Logs: logLines})...)
+		if dirVs, serr := check.ScanDirForTokenLeaks(dir, "admin-token"); serr != nil {
+			err = errors.Join(err, fmt.Errorf("scan run directory for token leaks: %w", serr))
+			return
+		} else {
+			res.Violations = append(res.Violations, dirVs...)
+		}
 		if tc != nil {
 			res.Violations = append(res.Violations, tc.CheckOutputLeaks(res.Consumes, logLines)...)
 			return

@@ -22,16 +22,33 @@ type CredentialIncarnation struct {
 // AuthObservation captures the non-secret credential incarnation and catalog /
 // clock context observed for one operation.
 type AuthObservation struct {
-	Credential     CredentialIncarnation
-	CatalogVersion logentry.LSN
-	ObservedAt     time.Time
-	TokenLive      bool
+	Credential      CredentialIncarnation
+	CatalogVersion  logentry.LSN
+	ObservedAt      time.Time
+	TokenLive       bool
+	PrivilegeDenied bool
 }
+
+// DenialBasis identifies the observed evidence justifying a pre-execution
+// PERMISSION_DENIED or UNAUTHENTICATED outcome. Zero value means unverified.
+type DenialBasis uint8
+
+const (
+	DenialBasisInvalid DenialBasis = iota
+	DenialBasisTokenNotLive
+	DenialBasisTokenExpired
+	DenialBasisInsufficientPrivilege
+)
 
 // AuthDenial records a pre-execution PERMISSION_DENIED or UNAUTHENTICATED
 // decision verified by authcheck and shared with idempotency TX-6 checks.
 type AuthDenial struct {
-	Code     string
-	Reason   string
-	Verified bool
+	Code   string
+	Reason string
+	Basis  DenialBasis
+}
+
+// IsVerified reports whether d carries concrete observed denial evidence.
+func (d AuthDenial) IsVerified() bool {
+	return d.Basis != DenialBasisInvalid
 }

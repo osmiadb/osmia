@@ -99,20 +99,56 @@ func TestStatementShapeRedactsLiteralsAndTruncatesUTF8(t *testing.T) {
 		{
 			name:      "fence_replace_redacts_literal",
 			sql:       "fence /* osmia_tok_c */ tenant replace '0194f000-0000-7000-8000-000000000001';",
-			want:      "fence tenant replace ?",
+			want:      "FENCE TENANT REPLACE ?",
 			forbidden: []string{"0194f000", "osmia_tok_"},
 		},
 		{
 			name:      "drop_outbox_redacts_tenant_expr",
 			sql:       "drop outbox to tenant public.org 'tenant-secret-42' on public.s;",
-			want:      "drop outbox TO tenant public.org ? ON public.s",
+			want:      "DROP OUTBOX TO TENANT public.org ? ON public.s",
 			forbidden: []string{"tenant-secret-42"},
 		},
 		{
-			name:      "dml_redacts_all_literal_kinds",
-			sql:       "SELECT * FROM t WHERE a = 42 AND b = 'secret' AND c = X'DEADBEEF' AND d = TRUE AND e = DATE '2026-01-01' AND f = $p1",
-			want:      "SELECT * FROM t WHERE a = ? AND b = ? AND c = ? AND d = ? AND e = DATE ? AND f = $p1",
-			forbidden: []string{"42", "secret", "DEADBEEF", "2026-01-01", "TRUE"},
+			name:      "dml_redacts_all_literal_kinds_and_keeps_bool_null",
+			sql:       "SELECT * FROM t WHERE a = 42 AND b = 'secret' AND c = X'DEADBEEF' AND d = true AND e = false AND f = null AND g = DATE '2026-01-01' AND h = $p1",
+			want:      "SELECT * FROM t WHERE a = ? AND b = ? AND c = ? AND d = TRUE AND e = FALSE AND f = NULL AND g = ? AND h = $p1",
+			forbidden: []string{"42", "secret", "DEADBEEF", "2026-01-01", "DATE"},
+		},
+		{
+			name:      "in_and_array_collapse_regardless_of_count",
+			sql:       "SELECT count(a), lower(b), CAST(c AS int64) FROM t WHERE a IN (1) AND b IN ('x', 'y', 'z') AND c IN ($p1, $p2) AND d = ARRAY[1, 2] AND e = ARRAY[$p3]",
+			want:      "SELECT COUNT(a), LOWER(b), CAST(c AS INT64) FROM t WHERE a IN (?, ...) AND b IN (?, ...) AND c IN (?, ...) AND d = ARRAY[?, ...] AND e = ARRAY[?, ...]",
+			forbidden: []string{"$p1", "$p2", "$p3"},
+		},
+		{
+			name: "insert_values_collapses_repeated_shapes",
+			sql:  "insert into t (a, b) values (1, 'x'), (2, 'y'), (3, 'z') on row error skip;",
+			want: "INSERT INTO t (a, b) VALUES (?, ?), ... ON ROW ERROR SKIP",
+		},
+		{
+			name: "insert_dead_letters_collapses_repeated_shapes",
+			sql:  "insert into dead_letters(w) (a) values (1), (2);",
+			want: "INSERT INTO dead_letters(w) (a) VALUES (?), ...",
+		},
+		{
+			name: "insert_values_keeps_distinct_shape",
+			sql:  "insert into t (a, b) values (1, 2), (3, 4), (5, 6 + 7);",
+			want: "INSERT INTO t (a, b) VALUES (?, ?), ..., (?, ? + ?)",
+		},
+		{
+			name: "emit_values_collapses_repeated_shapes",
+			sql:  "emit into s (a, b) values (1, 'x'), (2, 'y');",
+			want: "EMIT INTO s (a, b) VALUES (?, ?), ...",
+		},
+		{
+			name: "contextual_keywords_uppercased_user_ident_preserved",
+			sql:  "pause consumer c;",
+			want: "PAUSE CONSUMER c",
+		},
+		{
+			name: "optional_and_switch_uppercased_column_key_preserved",
+			sql:  "select key from t where optional (a = $a) order by switch $s default 'd' when 'd' then key desc end;",
+			want: "SELECT key FROM t WHERE OPTIONAL (a = $a) ORDER BY SWITCH $s DEFAULT ? WHEN ? THEN key DESC END",
 		},
 		{
 			name:      "extend_delivery_redacts_receipt",

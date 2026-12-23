@@ -115,10 +115,20 @@ func (c outboxCommitter) CommitDrop(ctx context.Context, shardID ids.ShardID, op
 		OnAborted:    shardcommit.RetryOnNil(policy.Aborted),
 		OnBuildAgain: waitCatalog(c.n, sh),
 	})
-	if err == nil && fullAtSend && ans.Kind == commitrequest.Committed && ans.LSN != 0 && policy.DiskFullPolicy == commitrequest.DiskFullAdmitClient {
+	if err != nil {
+		if ans.Kind == commitrequest.Unknown && !ans.Ticket.IsZero() && ans.OutboxDiscarded > 0 {
+			select {
+			case <-sh.machine.Views().Wait(ans.Ticket.LSN()):
+				return ans, err
+			default:
+			}
+		}
+		return commitrequest.Answer{}, err
+	}
+	if fullAtSend && ans.Kind == commitrequest.Committed && ans.LSN != 0 && policy.DiskFullPolicy == commitrequest.DiskFullAdmitClient {
 		testport.Scene(testport.DiskFullReclaimAdmitted)
 	}
-	return ans, err
+	return ans, nil
 }
 
 // localOutboxTransport is the outbox.Transport of a node that holds the

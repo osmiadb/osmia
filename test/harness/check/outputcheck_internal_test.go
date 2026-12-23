@@ -1,6 +1,7 @@
 package check
 
 import (
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,18 +34,19 @@ func TestCheckOutputLeaksReportsARowError(t *testing.T) {
 
 func TestCheckOutputLeaksScansResultCellsAndColumnsForStaticToken(t *testing.T) {
 	tok := "osmia_tok_SECRET123"
+	tokHex := hex.EncodeToString([]byte(tok))
 	ops := []history.Op{{
 		ID:      7,
 		Request: &history.Request{Body: history.QueryRequest{}},
 		Outcome: history.OK,
 		Response: &history.Response{Results: []history.StepResult{{
 			Columns: []history.Column{{Name: "col_" + tok}},
-			Rows:    [][]history.Value{{{String: &tok}, {Bytes: &tok}}},
+			Rows:    [][]history.Value{{{String: &tok}, {Bytes: &tokHex}}},
 		}}},
 	}}
 	vs := CheckOutputLeaks(ops, nil, nil)
 	if len(vs) != 3 {
-		t.Fatalf("got %d violations %v, want 3 (column, string cell, bytes cell)", len(vs), vs)
+		t.Fatalf("got %d violations %v, want 3 (column, string cell, hex bytes cell)", len(vs), vs)
 	}
 	for _, v := range vs {
 		if v.Invariant != "EL-1" {

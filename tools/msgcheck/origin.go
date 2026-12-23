@@ -24,6 +24,8 @@ import (
 //     canonical lowercase UUID string.
 //   - shardmap.ShardName: unexported string field constructed only by
 //     ShardNameOf after IsValidShardID.
+//   - logging.TraceIDName: unexported s field constructed only in
+//     TraceIDMsg after verifying 32 non-zero lowercase hexadecimal digits.
 //   - node.adminTokenPath: unexported struct constructed only inside
 //     BootstrapAdmin from filepath.Join(n.o.Dir, AdminTokenFileName), holding
 //     only the token file location and never the token value.
@@ -74,6 +76,7 @@ var namedTypes = map[pkgType]string{
 	{moduleInternal + "fencetoken", "FenceID"}:                      "b",
 	{moduleInternal + "format/shardmap", "ShardName"}:               "s",
 	{moduleInternal + "format/keyspace/outboxkey", "TargetIdent"}:   "s",
+	{moduleInternal + "logging", "TraceIDName"}:                     "s",
 	{moduleInternal + "node", "adminTokenPath"}:                     "path",
 	{moduleInternal + "process/config", "NodeAddr"}:                 "s",
 	{moduleInternal + "queryprocessor/access/codec", "headerName"}:  "s",

@@ -182,22 +182,27 @@ func CheckWithDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings
 			switch {
 			case !hasTok && (!hasObs || !obs.Credential.TokenID.IsSome()):
 				findings.AddViolation("AU-1", "operation %d failed with %s in a run without auth", op.ID, authErrLabel(op))
-			case hasObs && isUnauth:
+			case !hasObs:
+				if newCaller(op.Request).hasAdmin {
+					findings.AddViolation("AU-1", "operation %d failed with %s for caller %q holding role admin", op.ID, authErrLabel(op), tok)
+				}
+			case isUnauth:
 				expired := false
 				if exp, ok := obs.Credential.ExpiresAt.Get(); ok && !obs.ObservedAt.Before(exp) {
 					expired = true
 				}
-				if obs.TokenLive && !expired {
+				switch {
+				case !obs.TokenLive:
+					denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisTokenNotLive)
+				case expired:
+					denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisTokenExpired)
+				default:
 					findings.AddViolation("AU-1", "operation %d failed with %s for live unexpired caller %q", op.ID, authErrLabel(op), tok)
-				} else {
-					denials = recordAuthDenial(denials, i, op)
 				}
-			case hasObs && isPerm && slices.Contains(obs.Credential.RoleNames, authz.RoleAdmin().String()):
+			case isPerm && slices.Contains(obs.Credential.RoleNames, authz.RoleAdmin().String()):
 				findings.AddViolation("AU-1", "operation %d failed with %s for caller %q holding role admin", op.ID, authErrLabel(op), tok)
-			case !hasObs && newCaller(op.Request).hasAdmin:
-				findings.AddViolation("AU-1", "operation %d failed with %s for caller %q holding role admin", op.ID, authErrLabel(op), tok)
-			default:
-				denials = recordAuthDenial(denials, i, op)
+			case isPerm && obs.PrivilegeDenied:
+				denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisInsufficientPrivilege)
 			}
 			continue
 		}
@@ -228,14 +233,17 @@ func authErrLabel(op history.Op) string {
 	return op.Reason
 }
 
-func recordAuthDenial(m map[int]checkcore.AuthDenial, i int, op history.Op) map[int]checkcore.AuthDenial {
+func recordAuthDenial(m map[int]checkcore.AuthDenial, i int, op history.Op, basis checkcore.DenialBasis) map[int]checkcore.AuthDenial {
+	if basis == checkcore.DenialBasisInvalid {
+		return m
+	}
 	if m == nil {
 		m = map[int]checkcore.AuthDenial{}
 	}
 	m[i] = checkcore.AuthDenial{
-		Code:     op.Code,
-		Reason:   op.Reason,
-		Verified: true,
+		Code:   op.Code,
+		Reason: op.Reason,
+		Basis:  basis,
 	}
 	return m
 }

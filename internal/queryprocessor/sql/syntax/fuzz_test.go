@@ -172,6 +172,36 @@ func FuzzStatementShape(f *testing.F) {
 		if len(shape) > MaxNormalizedSQLBytes || !utf8.ValidString(shape) {
 			t.Fatalf("StatementShape(%q) invalid: len=%d utf8=%v", sql, len(shape), utf8.ValidString(shape))
 		}
+		if len(shape) < MaxNormalizedSQLBytes {
+			if toks, ok := lexTokens(shape); ok {
+				for _, tk := range toks {
+					if isLiteralToken(tk.kind) {
+						t.Fatalf("StatementShape(%q) left literal token %v (%q) in %q", sql, tk.kind, tk.text, shape)
+					}
+				}
+			}
+			identText := nonLiteralText(sql)
+			Walk(p.Statement, func(n Node) WalkAction {
+				var raw string
+				switch x := n.(type) {
+				case *Literal:
+					if x.Kind == LiteralString || x.Kind == LiteralBytes {
+						raw = x.Text.Raw()
+					}
+				case *TypedLiteral:
+					raw = x.Text.Raw()
+				}
+				if raw != "" && raw != "?" {
+					if strings.Contains(raw, "osmia_tok_") && !strings.Contains(identText, "osmia_tok_") && strings.Contains(shape, "osmia_tok_") {
+						t.Fatalf("StatementShape(%q) leaked osmia_tok_ from literal into %q", sql, shape)
+					}
+					if len(raw) >= 4 && !strings.Contains(identText, raw) && strings.Contains(shape, raw) {
+						t.Fatalf("StatementShape(%q) leaked literal %q into %q", sql, raw, shape)
+					}
+				}
+				return WalkContinue
+			})
+		}
 		ddl := NormalizeAuditDDL(p).IdentName()
 		if len(ddl) > MaxNormalizedSQLBytes || !utf8.ValidString(ddl) {
 			t.Fatalf("NormalizeAuditDDL(%q) invalid: len=%d utf8=%v", sql, len(ddl), utf8.ValidString(ddl))
@@ -199,4 +229,20 @@ func FuzzStatementShape(f *testing.F) {
 			}
 		}
 	})
+}
+
+func nonLiteralText(sql string) string {
+	toks, ok := lexTokens(sql)
+	if !ok {
+		return ""
+	}
+	var b strings.Builder
+	for _, tk := range toks {
+		if isLiteralToken(tk.kind) {
+			continue
+		}
+		b.WriteByte(' ')
+		b.WriteString(tk.text)
+	}
+	return b.String()
 }

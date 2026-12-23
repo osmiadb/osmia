@@ -9,6 +9,7 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/internal/interactive",
 			"queryprocessor/internal/keyroute",
 			"queryprocessor/internal/multiview",
+			"queryprocessor/internal/pendingaudit",
 			"queryprocessor/internal/plancache",
 			"queryprocessor/internal/sharedrefs",
 			"queryprocessor/internal/slotgate",
@@ -178,6 +179,11 @@ var queryprocessorComponents = map[string]Component{
 		},
 	},
 	"queryprocessor/internal/holdcounter": {},
+	"queryprocessor/internal/pendingaudit": {
+		MayUse: []string{
+			"format/logentry",
+		},
+	},
 	"queryprocessor/internal/idempotency": {
 		MayUse: []string{
 			"commitrequest",

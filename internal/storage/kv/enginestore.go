@@ -777,6 +777,14 @@ func (s *EngineStore) FreezeHold() (HoldAttempt, error) {
 	}
 }
 
+// WaitForHoldSlot blocks until either no frozen memtable awaits flush
+// (returning true) or the active memtable is not full (returning false). It
+// returns an error only when the Store closes or breaks.
+func (s *EngineStore) WaitForHoldSlot() (canArm bool, err error) {
+	canArm, err = engine.WaitForHoldSlot(s.e)
+	return canArm, storeErr(err)
+}
+
 // Wait waits until the frozen batch sequence is durable and reported, and
 // returns its pinned DurableCopy.
 func (h *FrozenHold) Wait(ctx context.Context) (*DurableCopy, error) {

@@ -446,6 +446,10 @@ func (m *Machine) Apply(lsn logentry.LSN, data []byte) error {
 	case slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog):
 		r.catalog = lsn
 	}
+	if err := m.serviceHoldWaiter(); err != nil {
+		m.fail(fmt.Errorf("write the entry at LSN %d: %w", lsn, err))
+		return fmt.Errorf("apply the entry at LSN %d: %w", lsn, err)
+	}
 	if err := m.write(e, r); err != nil {
 		m.fail(fmt.Errorf("write the entry at LSN %d: %w", lsn, err))
 		return fmt.Errorf("apply the entry at LSN %d: %w", lsn, err)
@@ -804,15 +808,19 @@ const sceneCheckpointWritten = "checkpoint_written"
 // the write. Views gives no View after Close, and each View that is open
 // then fails, because its layer closed.
 func (m *Machine) Close() error {
-	var err error
-	switch {
-	case m.closed:
-	case m.failure() != nil:
-		err = m.stopped()
-	default:
-		err = m.Checkpoint()
-	}
+	wasClosed := m.closed
 	m.closed = true
+	// End active holds and snapshots before Checkpoint so concurrent Wait and
+	// Materialize return ErrClosed promptly, while keeping Views unstopped
+	// until Checkpoint finishes so afterFlush still reclaims stream segments.
+	err := m.views.endSnapshots(ErrClosed)
+	switch {
+	case wasClosed:
+	case m.failure() != nil:
+		err = errors.Join(err, m.stopped())
+	default:
+		err = errors.Join(err, m.Checkpoint())
+	}
 	m.views.stop(ErrClosed)
 	err = errors.Join(err, m.views.endSnapshots(ErrClosed))
 	// The Table / State layer syncs the Stream layer before a flush, so it

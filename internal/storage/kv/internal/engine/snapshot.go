@@ -5,7 +5,6 @@ import (
 	"errors"
 	"math"
 	"slices"
-	"sync"
 	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
@@ -56,17 +55,11 @@ type HoldAttempt interface {
 }
 
 // FlushHold is an armed durable-copy hold created by ArmHoldAtFlush. Wait
-// blocks outside engine locks until the frozen batch sequence is durable and
-// reported, and returns the pinned manifest.Copy captured at that exact batch.
+// blocks outside engine locks until the captured batch sequence is durable and
+// reported, and returns the pinned manifest.Copy.
 type FlushHold struct {
-	e   *Engine
-	seq uint64
-	w   *holdWaiter
-
-	mu       sync.Mutex
-	copy     *manifest.Copy
-	canceled bool
-	taken    bool
+	e *Engine
+	w *holdWaiter
 }
 
 func (*FlushHold) isHoldAttempt() {}
@@ -83,9 +76,47 @@ type FlushBusy struct {
 func (FlushBusy) isHoldAttempt() {}
 
 // Wait blocks until the in-flight frozen memtable finishes flushing, the
-// engine closes or breaks, or ctx is canceled.
+// engine closes or breaks, or ctx is canceled. While Wait is blocked,
+// installFlush defers queued freezeWanted requests so the waiting hold can
+// claim the next freeze slot first.
 func (b FlushBusy) Wait(ctx context.Context) error {
-	return b.e.versions.waitFlushed(ctx, b.seq)
+	v := b.e.versions
+	v.mu.Lock()
+	v.holdWaiters++
+	v.mu.Unlock()
+	defer func() {
+		v.mu.Lock()
+		v.holdWaiters--
+		wake := v.holdWaiters == 0 && v.freezeIfWantedLocked()
+		v.mu.Unlock()
+		if wake {
+			b.e.tell()
+		}
+	}()
+	return v.waitFlushed(ctx, b.seq)
+}
+
+// WaitForHoldSlot blocks until either no frozen memtable awaits flush
+// (returning true, so a waiting hold can arm before the caller writes or
+// freezes) or the active memtable is not full (returning false, so a write can
+// proceed without extra stall). It returns an error only when the engine
+// closes or breaks.
+func WaitForHoldSlot(e *Engine) (canArm bool, err error) {
+	v := e.versions
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for {
+		if err := v.usable(); err != nil {
+			return false, err
+		}
+		if v.frozen == nil {
+			return true, nil
+		}
+		if !v.active.m.Full() {
+			return false, nil
+		}
+		v.waitLocked()
+	}
 }
 
 // ArmHoldAtFlush freezes the active memtable and arms a manifest hold captured
@@ -107,26 +138,6 @@ func ArmHoldAtFlush(e *Engine) (HoldAttempt, error) {
 // returns the pinned manifest.Copy. On break, close, Cancel, or ctx
 // cancellation it returns an error and releases any unreturned copy.
 func (h *FlushHold) Wait(ctx context.Context) (*manifest.Copy, error) {
-	h.mu.Lock()
-	if h.canceled {
-		h.mu.Unlock()
-		return nil, ErrHoldCanceled
-	}
-	if h.taken {
-		h.mu.Unlock()
-		return nil, errors.New("wait on a flush hold that was already waited")
-	}
-	h.taken = true
-	cp := h.copy
-	h.copy = nil
-	h.mu.Unlock()
-
-	if cp != nil {
-		if err := h.e.versions.waitFlushed(ctx, h.seq); err != nil {
-			return nil, base.JoinErr(err, cp.Release())
-		}
-		return cp, nil
-	}
 	return h.e.versions.waitHold(ctx, h.w)
 }
 
@@ -134,27 +145,15 @@ func (h *FlushHold) Wait(ctx context.Context) (*manifest.Copy, error) {
 // concurrent Wait cleanly and releasing any already-captured copy. It is safe
 // to call multiple times.
 func (h *FlushHold) Cancel() error {
-	h.mu.Lock()
-	if h.canceled {
-		h.mu.Unlock()
-		return nil
+	v := h.e.versions
+	v.mu.Lock()
+	cp, changed := v.holds.cancel(h.w, ErrHoldCanceled)
+	if changed {
+		v.signalLocked()
 	}
-	h.canceled = true
-	cp := h.copy
-	h.copy = nil
-	h.mu.Unlock()
+	v.mu.Unlock()
 	if cp != nil {
 		return cp.Release()
-	}
-	if h.w != nil {
-		v := h.e.versions
-		v.mu.Lock()
-		cp = v.holds.cancel(h.w, ErrHoldCanceled)
-		v.signalLocked()
-		v.mu.Unlock()
-		if cp != nil {
-			return cp.Release()
-		}
 	}
 	return nil
 }

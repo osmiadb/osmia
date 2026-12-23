@@ -2,6 +2,7 @@ package statemachine
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -227,6 +228,22 @@ type Views struct {
 	// pendingHolds holds checkpoint holds whose KV flush has not yet completed
 	// and promoted into snapshots.
 	pendingHolds []*PendingHold
+	// holdWaiters holds callers blocked in FlushBusy.Wait so Machine.Apply can
+	// arm a PendingHold once no frozen memtable is pending.
+	holdWaiters []*holdWaiter
+}
+
+// holdWaiter represents a caller blocked in FlushBusy.Wait. All fields except
+// cancel and finished are guarded by Views.mu.
+type holdWaiter struct {
+	cancel    context.CancelFunc
+	finished  chan struct{}
+	claimed   bool
+	flushDone bool
+	done      bool
+	canceled  bool
+	pending   *PendingHold
+	err       error
 }
 
 // newViews returns the Views of a Machine that has not opened its layers.
@@ -399,6 +416,147 @@ func (v *Views) forgetPending(p *PendingHold) {
 	v.pendingHolds = slices.DeleteFunc(v.pendingHolds, func(o *PendingHold) bool { return o == p })
 }
 
+func (v *Views) addHoldWaiter(hw *holdWaiter) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.stopped != nil {
+		return v.stopped
+	}
+	v.holdWaiters = append(v.holdWaiters, hw)
+	return nil
+}
+
+func (v *Views) hasHoldWaiters() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return len(v.holdWaiters) > 0
+}
+
+func (v *Views) claimHoldWaiter() *holdWaiter {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if len(v.holdWaiters) == 0 {
+		return nil
+	}
+	hw := v.holdWaiters[0]
+	v.holdWaiters = slices.Delete(v.holdWaiters, 0, 1)
+	hw.claimed = true
+	return hw
+}
+
+func (v *Views) unclaimHoldWaiter(hw *holdWaiter) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if hw.canceled {
+		hw.claimed = false
+		close(hw.finished)
+		return false
+	}
+	if hw.flushDone {
+		hw.claimed = false
+		hw.canceled = true
+		close(hw.finished)
+		return false
+	}
+	hw.claimed = false
+	v.holdWaiters = slices.Insert(v.holdWaiters, 0, hw)
+	return true
+}
+
+func (v *Views) deliverHoldWaiter(hw *holdWaiter, p *PendingHold) {
+	v.mu.Lock()
+	if hw.canceled {
+		err := hw.err
+		if err == nil {
+			err = context.Canceled
+		}
+		close(hw.finished)
+		v.mu.Unlock()
+		v.forgetPending(p)
+		_ = p.end(err)
+		return
+	}
+	hw.pending = p
+	hw.done = true
+	cancel := hw.cancel
+	close(hw.finished)
+	v.mu.Unlock()
+	cancel()
+}
+
+func (v *Views) failHoldWaiter(hw *holdWaiter, err error) {
+	v.mu.Lock()
+	if hw.canceled {
+		close(hw.finished)
+		v.mu.Unlock()
+		return
+	}
+	hw.done = true
+	hw.err = err
+	cancel := hw.cancel
+	close(hw.finished)
+	v.mu.Unlock()
+	cancel()
+}
+
+func (v *Views) finishHoldWaiter(hw *holdWaiter, ctxErr, waitErr error) (*PendingHold, error) {
+	v.mu.Lock()
+	if hw.done {
+		p, err := hw.pending, hw.err
+		hw.pending = nil
+		v.mu.Unlock()
+		if p != nil && ctxErr != nil {
+			v.forgetPending(p)
+			return nil, errors.Join(ctxErr, p.end(ctxErr))
+		}
+		if err != nil {
+			return nil, err
+		}
+		return p, nil
+	}
+	if hw.canceled {
+		err := hw.err
+		v.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrSnapshotClosed
+	}
+	v.holdWaiters = slices.DeleteFunc(v.holdWaiters, func(o *holdWaiter) bool { return o == hw })
+	if ctxErr != nil || waitErr != nil {
+		err := ctxErr
+		if err == nil {
+			err = waitErr
+		}
+		hw.canceled = true
+		hw.err = err
+		v.mu.Unlock()
+		return nil, err
+	}
+	if hw.claimed {
+		hw.flushDone = true
+		finished := hw.finished
+		v.mu.Unlock()
+		<-finished
+		v.mu.Lock()
+		p, err := hw.pending, hw.err
+		hw.pending = nil
+		hw.canceled = true
+		v.mu.Unlock()
+		if p != nil && ctxErr != nil {
+			v.forgetPending(p)
+			return nil, errors.Join(ctxErr, p.end(ctxErr))
+		}
+		if err != nil {
+			return nil, err
+		}
+		return p, nil
+	}
+	hw.canceled = true
+	v.mu.Unlock()
+	return nil, nil
+}
+
 // promotePending atomically moves p from pendingHolds to snapshots and
 // transfers p's columnar and stream holds into s. If p was already removed or
 // ended, or v has stopped, it returns false and the error describing why.
@@ -409,11 +567,14 @@ func (v *Views) promotePending(p *PendingHold, s *Snapshot) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if idx < 0 || p.ended {
-		err := p.endErr
-		if err == nil {
-			err = ErrSnapshotClosed
+		switch {
+		case p.endErr != nil:
+			return false, p.endErr
+		case v.stopped != nil:
+			return false, v.stopped
+		default:
+			return false, ErrSnapshotClosed
 		}
-		return false, err
 	}
 	if v.stopped != nil {
 		return false, v.stopped
@@ -435,20 +596,37 @@ func (v *Views) forget(s *Snapshot) {
 	v.snapshots = slices.DeleteFunc(v.snapshots, func(o *Snapshot) bool { return o == s })
 }
 
-// endSnapshots ends each pending hold and snapshot that is not closed with
-// err, after the reads of its files that run, so that no read sees the files
-// of an install or a closed layer. It returns the errors of the closes of
-// their files.
+// endSnapshots ends each pending hold, hold waiter, and snapshot that is not
+// closed with err, after the reads of its files that run, so that no read sees
+// the files of an install or a closed layer. It returns the errors of the
+// closes of their files.
 func (v *Views) endSnapshots(err error) error {
 	v.mu.Lock()
 	pending := v.pendingHolds
 	v.pendingHolds = nil
 	snapshots := v.snapshots
 	v.snapshots = nil
-	v.mu.Unlock()
-	var errs []error
+	waiters := v.holdWaiters
+	v.holdWaiters = nil
+	for _, hw := range waiters {
+		hw.canceled = true
+		if hw.err == nil {
+			hw.err = err
+		}
+	}
+	var toRelease []pendingResources
 	for _, p := range pending {
-		errs = append(errs, p.end(err))
+		if res, ok := p.markEnded(err); ok {
+			toRelease = append(toRelease, res)
+		}
+	}
+	v.mu.Unlock()
+	for _, hw := range waiters {
+		hw.cancel()
+	}
+	var errs []error
+	for _, res := range toRelease {
+		errs = append(errs, res.release())
 	}
 	for _, s := range snapshots {
 		errs = append(errs, s.end(err))

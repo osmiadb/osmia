@@ -430,3 +430,78 @@ func TestFlushHoldWaitCancelRacesWithCompletion(t *testing.T) {
 		})
 	}
 }
+
+func TestFlushHoldCancelPreFulfilledDuringAfterFlush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		afterEntered := make(chan struct{})
+		afterRelease := make(chan struct{})
+		afterEnterOnce := sync.OnceFunc(func() { close(afterEntered) })
+		afterRelOnce := sync.OnceFunc(func() { close(afterRelease) })
+		e := openHoldTestEngine(t, vfs.NewMem(), func(uint64) {
+			afterEnterOnce()
+			<-afterRelease
+		})
+		defer func() { _ = e.Close() }()
+		defer afterRelOnce()
+
+		if err := e.Write([]memtable.Op{memtable.Set([]byte("k1"), []byte("v1"))}, []byte("a1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Freeze(); err != nil {
+			t.Fatal(err)
+		}
+		stepW := testworkers.Start(1, func(int) error { return drainStep(e) })
+		<-afterEntered
+
+		// Active is empty, frozen is nil, and reported < seq while AfterFlush runs.
+		attempt, err := ArmHoldAtFlush(e)
+		if err != nil {
+			t.Fatalf("ArmHoldAtFlush: %v", err)
+		}
+		fh, ok := attempt.(*FlushHold)
+		if !ok {
+			t.Fatalf("ArmHoldAtFlush returned %T, want *FlushHold", attempt)
+		}
+		waitDone := make(chan struct{})
+		var (
+			cp      *manifest.Copy
+			waitErr error
+		)
+		ww := testworkers.Start(1, func(int) error {
+			cp, waitErr = fh.Wait(t.Context())
+			close(waitDone)
+			return nil
+		})
+		synctest.Wait()
+		select {
+		case <-waitDone:
+			t.Fatal("FlushHold.Wait returned before Cancel while AfterFlush was blocked")
+		default:
+		}
+		if err := fh.Cancel(); err != nil {
+			t.Fatalf("Cancel: %v", err)
+		}
+		synctest.Wait()
+		select {
+		case <-waitDone:
+		default:
+			t.Fatal("FlushHold.Wait did not return promptly on Cancel during AfterFlush")
+		}
+		if err := ww.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if !errors.Is(waitErr, ErrHoldCanceled) || cp != nil {
+			t.Fatalf("Wait = (%v, %v), want (nil, ErrHoldCanceled)", cp, waitErr)
+		}
+		if got := e.dir.HeldBytes(); got != 0 {
+			t.Fatalf("HeldBytes = %d after Cancel, want 0", got)
+		}
+		afterRelOnce()
+		if err := stepW.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.dir.HeldBytes(); got != 0 {
+			t.Fatalf("HeldBytes = %d after AfterFlush finished, want 0", got)
+		}
+	})
+}

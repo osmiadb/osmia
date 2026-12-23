@@ -107,7 +107,9 @@ func (t *holdTable) hasStream(st *stream) bool {
 // the LSN of the owner now. The caller releases the hold.
 func (s *Store) Hold(lsn logentry.LSN) (_ *Hold, _ []HeldFile, err error) {
 	defer func() { s.reportIfBroken(err) }()
-	// Hold takes only s.mu so it never blocks on compaction I/O or fsync.
+	// Hold does not acquire s.reclaiming and never waits for compaction
+	// segment rewrites or .seg.tmp fsyncs. It acquires only s.mu, which
+	// Append and brief compaction install/remove manifest updates share.
 	// Each held *segFile is pinned in s.holds, so a concurrent compaction
 	// that finishes keeps the previous file in seg.prev until Release.
 	s.mu.Lock()

@@ -115,15 +115,12 @@ type Snapshot struct {
 	// sources holds where each file of files is.
 	sources map[string]snapshotSource
 
-	// mu guards closed and ended. A read of a file holds it for reading,
-	// so that an install, which ends the snapshot, waits for the reads that
-	// run, and the reads after it fail.
+	// mu guards state. A read of a file holds it for reading, so that an
+	// install, which ends the snapshot, waits for the reads that run, and
+	// the reads after it fail.
 	mu sync.RWMutex
-	// closed is true after Close, and ended after an install into the
-	// Machine or Close of the Machine. endErr holds the error returned while
-	// ended is true.
-	closed, ended bool
-	endErr        error
+	// state is the sealed lifecycle state of the snapshot.
+	state snapshotState
 	// disk opens the files on the disk that the reads of the snapshot
 	// read, by their paths, in the pool of the open files of the Machine.
 	// A file stays open for the next reads until the pool closes it for
@@ -172,18 +169,42 @@ func (s *Snapshot) Open(path string) (*io.SectionReader, error) {
 	return io.NewSectionReader(snapshotReader{s: s, path: path, src: src}, 0, src.size), nil
 }
 
-// usable returns ErrSnapshotClosed after Close, endErr after the end of s,
-// and nil otherwise.
+// snapshotState is the sealed lifecycle state of a Snapshot under Snapshot.mu.
+type snapshotState interface {
+	isSnapshotState()
+}
+
+type (
+	snapshotOpen   struct{}
+	snapshotEnded  struct{ cause error }
+	snapshotClosed struct{}
+)
+
+func (snapshotOpen) isSnapshotState()   {}
+func (snapshotEnded) isSnapshotState()  {}
+func (snapshotClosed) isSnapshotState() {}
+
+// stateErrLocked returns nil while s is open, the end cause after end, and
+// ErrSnapshotClosed after Close. The caller holds s.mu.
+func (s *Snapshot) stateErrLocked() error {
+	switch st := s.state.(type) {
+	case snapshotOpen:
+		return nil
+	case snapshotEnded:
+		return st.cause
+	case snapshotClosed:
+		return ErrSnapshotClosed
+	default:
+		panic(fmt.Sprintf("snapshot at LSN %d has unexpected state %T", s.lsn, s.state))
+	}
+}
+
+// usable returns ErrSnapshotClosed after Close, the end cause after the end
+// of s, and nil otherwise.
 func (s *Snapshot) usable() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed {
-		return ErrSnapshotClosed
-	}
-	if s.ended {
-		return s.endErr
-	}
-	return nil
+	return s.stateErrLocked()
 }
 
 // snapshotReader reads the file path of s, whose bytes are at src. A ReadAt
@@ -200,11 +221,8 @@ func (r snapshotReader) ReadAt(p []byte, off int64) (int, error) {
 	s := r.s
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed {
-		return 0, fmt.Errorf("read the file %s of the snapshot at LSN %d: %w", r.path, s.lsn, ErrSnapshotClosed)
-	}
-	if s.ended {
-		return 0, fmt.Errorf("read the file %s of the snapshot at LSN %d: %w", r.path, s.lsn, s.endErr)
+	if err := s.stateErrLocked(); err != nil {
+		return 0, fmt.Errorf("read the file %s of the snapshot at LSN %d: %w", r.path, s.lsn, err)
 	}
 	switch {
 	case r.src.held != nil:
@@ -264,9 +282,8 @@ func (s *Snapshot) closeFiles() error {
 func (s *Snapshot) end(err error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.ended {
-		s.ended = true
-		s.endErr = err
+	if _, open := s.state.(snapshotOpen); open {
+		s.state = snapshotEnded{cause: err}
 	}
 	return s.closeFiles()
 }
@@ -275,11 +292,11 @@ func (s *Snapshot) end(err error) error {
 // second Close does nothing.
 func (s *Snapshot) Close() error {
 	s.mu.Lock()
-	if s.closed {
+	if _, closed := s.state.(snapshotClosed); closed {
 		s.mu.Unlock()
 		return nil
 	}
-	s.closed = true
+	s.state = snapshotClosed{}
 	err := s.closeFiles()
 	s.mu.Unlock()
 	err = errors.Join(err, s.tables.Release())
@@ -302,19 +319,71 @@ type HoldAttempt interface {
 // caller releases its apply lock, waits outside the apply lock, and retries
 // BeginHold at the current LSN.
 type FlushBusy struct {
+	m *Machine
 	b kv.FlushBusy
 }
 
 func (FlushBusy) isHoldAttempt() {}
 
-// Wait blocks outside caller locks until the in-flight KV flush completes,
-// the Machine closes, or ctx is canceled.
-func (b FlushBusy) Wait(ctx context.Context) error {
-	err := b.b.Wait(ctx)
-	if errors.Is(err, kv.ErrClosed) {
-		return ErrClosed
+// Wait blocks outside caller locks until either the in-flight KV flush
+// completes (returning nil, nil so the caller retries BeginHold), Apply arms
+// a PendingHold for this waiter once the freeze slot opens (returning that
+// PendingHold directly), the Machine closes or installs a snapshot, or ctx is
+// canceled.
+func (b FlushBusy) Wait(ctx context.Context) (*PendingHold, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return err
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	hw := &holdWaiter{cancel: cancel, finished: make(chan struct{})}
+	if err := b.m.views.addHoldWaiter(hw); err != nil {
+		return nil, err
+	}
+	err := b.b.Wait(waitCtx)
+	if errors.Is(err, kv.ErrClosed) {
+		err = ErrClosed
+	}
+	return b.m.views.finishHoldWaiter(hw, ctx.Err(), err)
+}
+
+// serviceHoldWaiter lets a waiting FlushBusy caller claim the next KV freeze
+// slot before Apply mutates the layers or calls ReserveWrite. It does not
+// stall when the active memtable is not full while a frozen memtable awaits
+// flush.
+func (m *Machine) serviceHoldWaiter() error {
+	for m.views.hasHoldWaiters() {
+		canArm, err := m.tables.WaitForHoldSlot()
+		if err != nil {
+			return err
+		}
+		if !canArm {
+			return nil
+		}
+		hw := m.views.claimHoldWaiter()
+		if hw == nil {
+			return nil
+		}
+		attempt, err := m.BeginHold()
+		if err != nil {
+			m.views.failHoldWaiter(hw, err)
+			return err
+		}
+		switch a := attempt.(type) {
+		case *PendingHold:
+			m.views.deliverHoldWaiter(hw, a)
+			return nil
+		case FlushBusy:
+			if !m.views.unclaimHoldWaiter(hw) {
+				return nil
+			}
+		default:
+			err := fmt.Errorf("begin a hold at LSN %d: unexpected hold attempt %T", m.applied, attempt)
+			m.views.failHoldWaiter(hw, err)
+			return err
+		}
+	}
+	return nil
 }
 
 // PendingHold is an aligned three-layer checkpoint hold started by BeginHold
@@ -402,12 +471,14 @@ func (h *HeldSnapshot) Close() error {
 }
 
 // BeginHold captures the current LSN, KV freeze hold, columnar snapshot and
-// file list, and stream hold in one call without disk reads or sync waits.
-// When the Table / State layer already has a frozen memtable flushing and the
-// active memtable is non-empty, BeginHold returns FlushBusy without taking
-// columnar or stream holds. The caller invokes PendingHold.Wait or
-// FlushBusy.Wait outside the apply lock. An install of a snapshot or Close of
-// m ends the pending hold cleanly.
+// file list, and stream hold in one call without reading snapshot files or
+// waiting for KV flushes or stream compaction rewrites (it acquires only the
+// stream store lock shared with Append and brief compaction install/remove
+// updates). When the Table / State layer already has a frozen memtable
+// flushing and the active memtable is non-empty, BeginHold returns FlushBusy
+// without taking columnar or stream holds. The caller invokes
+// PendingHold.Wait or FlushBusy.Wait outside the apply lock. An install of a
+// snapshot or Close of m ends the pending hold cleanly.
 func (m *Machine) BeginHold() (HoldAttempt, error) {
 	if m.closed {
 		return nil, fmt.Errorf("begin a hold at LSN %d: %w", m.applied, ErrClosed)
@@ -425,7 +496,7 @@ func (m *Machine) BeginHold() (HoldAttempt, error) {
 	case *kv.FrozenHold:
 		kvHold = a
 	case kv.FlushBusy:
-		return FlushBusy{b: a}, nil
+		return FlushBusy{m: m, b: a}, nil
 	default:
 		return nil, fmt.Errorf("begin a hold at LSN %d: unexpected hold attempt %T", lsn, attempt)
 	}
@@ -455,32 +526,47 @@ func (m *Machine) BeginHold() (HoldAttempt, error) {
 	return p, nil
 }
 
-func (p *PendingHold) end(err error) error {
+type pendingResources struct {
+	kvHold *kv.FrozenHold
+	cols   colpart.Snapshot
+	hold   *stream.Hold
+}
+
+func (r pendingResources) release() error {
+	var cerr error
+	if r.kvHold != nil {
+		cerr = r.kvHold.Cancel()
+	}
+	if r.cols != nil {
+		r.cols.Close()
+	}
+	if r.hold != nil {
+		r.hold.Release()
+	}
+	return cerr
+}
+
+func (p *PendingHold) markEnded(err error) (pendingResources, bool) {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.ended || p.promoted {
-		p.mu.Unlock()
-		return nil
+		return pendingResources{}, false
 	}
 	p.ended = true
 	if p.endErr == nil {
 		p.endErr = err
 	}
-	kvHold := p.kvHold
-	cols := p.cols
-	hold := p.hold
+	res := pendingResources{kvHold: p.kvHold, cols: p.cols, hold: p.hold}
 	p.kvHold, p.cols, p.hold = nil, nil, nil
-	p.mu.Unlock()
-	var cerr error
-	if kvHold != nil {
-		cerr = kvHold.Cancel()
+	return res, true
+}
+
+func (p *PendingHold) end(err error) error {
+	res, ok := p.markEnded(err)
+	if !ok {
+		return nil
 	}
-	if cols != nil {
-		cols.Close()
-	}
-	if hold != nil {
-		hold.Release()
-	}
-	return cerr
+	return res.release()
 }
 
 // Wait blocks outside the apply lock until the KV flush for the captured LSN
@@ -549,6 +635,7 @@ func (p *PendingHold) Wait(ctx context.Context) (*HeldSnapshot, error) {
 		tables:  tables,
 		views:   p.views,
 		sources: map[string]snapshotSource{},
+		state:   snapshotOpen{},
 	}
 	s.attach(p.m.files)
 	add := func(rel string, src snapshotSource) {
@@ -595,24 +682,30 @@ func (m *Machine) TakeSnapshot() (*Snapshot, error) {
 		if err != nil {
 			return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
 		}
+		var pending *PendingHold
 		switch a := attempt.(type) {
 		case *PendingHold:
-			h, err := a.Wait(context.Background())
-			if err != nil {
-				return nil, fmt.Errorf("take a snapshot at LSN %d: %w", a.lsn, err)
-			}
-			s, err := h.Materialize()
-			if err != nil {
-				return nil, fmt.Errorf("take a snapshot at LSN %d: %w", a.lsn, err)
-			}
-			return s, nil
+			pending = a
 		case FlushBusy:
-			if err := a.Wait(context.Background()); err != nil {
+			pending, err = a.Wait(context.Background())
+			if err != nil {
 				return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
+			}
+			if pending == nil {
+				continue
 			}
 		default:
 			return nil, fmt.Errorf("take a snapshot at LSN %d: unexpected hold attempt %T", m.applied, attempt)
 		}
+		h, err := pending.Wait(context.Background())
+		if err != nil {
+			return nil, fmt.Errorf("take a snapshot at LSN %d: %w", pending.lsn, err)
+		}
+		s, err := h.Materialize()
+		if err != nil {
+			return nil, fmt.Errorf("take a snapshot at LSN %d: %w", pending.lsn, err)
+		}
+		return s, nil
 	}
 }
 

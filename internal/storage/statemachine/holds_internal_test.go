@@ -397,7 +397,12 @@ func TestBeginHoldReturnsFlushBusyBehindInFlightFreeze(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancelDone := make(chan error, 1)
 		cw := testworkers.Start(1, func(int) error {
-			cancelDone <- busy.Wait(ctx)
+			pending, err := busy.Wait(ctx)
+			if pending != nil {
+				cancelDone <- errors.New("unexpected PendingHold on canceled FlushBusy.Wait")
+				return nil
+			}
+			cancelDone <- err
 			return nil
 		})
 		synctest.Wait()
@@ -412,7 +417,12 @@ func TestBeginHoldReturnsFlushBusyBehindInFlightFreeze(t *testing.T) {
 
 		waitDone := make(chan error, 1)
 		w := testworkers.Start(1, func(int) error {
-			waitDone <- busy.Wait(t.Context())
+			pending, err := busy.Wait(t.Context())
+			if pending != nil {
+				waitDone <- errors.New("unexpected PendingHold without concurrent Apply")
+				return nil
+			}
+			waitDone <- err
 			return nil
 		})
 		synctest.Wait()
@@ -830,20 +840,29 @@ func TestMachineCloseDuringPendingHoldWait(t *testing.T) {
 		p := mustBeginPending(t, m)
 		<-entered
 
+		waitDone := make(chan struct{})
 		var (
-			held     *HeldSnapshot
 			waitErr  error
 			closeErr error
 		)
 		w := testworkers.Start(2, func(i int) error {
 			if i == 0 {
-				held, waitErr = p.Wait(t.Context())
+				_, waitErr = p.Wait(t.Context())
+				close(waitDone)
 				return nil
 			}
 			closeErr = m.Close()
 			return nil
 		})
 		synctest.Wait()
+		select {
+		case <-waitDone:
+		default:
+			holdSync.Store(false)
+			relOnce()
+			_ = w.Wait()
+			t.Fatal("PendingHold.Wait did not return ErrClosed while Close ran during blocked KV sync")
+		}
 		holdSync.Store(false)
 		relOnce()
 		if err := w.Wait(); err != nil {
@@ -852,19 +871,42 @@ func TestMachineCloseDuringPendingHoldWait(t *testing.T) {
 		if closeErr != nil {
 			t.Fatalf("Close: %v", closeErr)
 		}
-		if errors.Is(waitErr, diskerr.ErrDataCorrupted) {
-			t.Fatalf("PendingHold.Wait returned Corrupted: %v", waitErr)
-		}
-		if waitErr == nil {
-			if _, merr := held.Materialize(); !errors.Is(merr, ErrClosed) || errors.Is(merr, diskerr.ErrDataCorrupted) {
-				t.Fatalf("Materialize after Close err = %v, want ErrClosed", merr)
-			}
-			_ = held.Close()
-		} else if !errors.Is(waitErr, ErrClosed) {
-			t.Fatalf("PendingHold.Wait err = %v, want ErrClosed", waitErr)
+		if !errors.Is(waitErr, ErrClosed) || errors.Is(waitErr, diskerr.ErrDataCorrupted) {
+			t.Fatalf("PendingHold.Wait err = %v, want ErrClosed without ErrDataCorrupted", waitErr)
 		}
 		if broken.Load() || m.failure() != nil {
 			t.Fatalf("Close during PendingHold.Wait broke Machine: broken=%t fail=%v", broken.Load(), m.failure())
+		}
+	})
+}
+
+func TestPromotePendingStoppedReturnsErrClosed(t *testing.T) {
+	t.Run("stopped_after_pending_cleared", func(t *testing.T) {
+		v := newViews(nil)
+		v.stop(ErrClosed)
+		p := &PendingHold{lsn: 1}
+		ok, err := v.promotePending(p, &Snapshot{})
+		if ok || !errors.Is(err, ErrClosed) || errors.Is(err, ErrSnapshotClosed) {
+			t.Fatalf("promotePending = (%t, %v), want (false, ErrClosed)", ok, err)
+		}
+	})
+
+	t.Run("ended_by_install_preserves_snapshot_closed", func(t *testing.T) {
+		v := newViews(nil)
+		v.stop(ErrClosed)
+		p := &PendingHold{lsn: 1, ended: true, endErr: ErrSnapshotClosed}
+		ok, err := v.promotePending(p, &Snapshot{})
+		if ok || !errors.Is(err, ErrSnapshotClosed) {
+			t.Fatalf("promotePending = (%t, %v), want (false, ErrSnapshotClosed)", ok, err)
+		}
+	})
+
+	t.Run("cleared_without_stop_returns_snapshot_closed", func(t *testing.T) {
+		v := newViews(nil)
+		p := &PendingHold{lsn: 1}
+		ok, err := v.promotePending(p, &Snapshot{})
+		if ok || !errors.Is(err, ErrSnapshotClosed) {
+			t.Fatalf("promotePending = (%t, %v), want (false, ErrSnapshotClosed)", ok, err)
 		}
 	})
 }

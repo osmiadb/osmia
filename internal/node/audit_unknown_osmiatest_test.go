@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
@@ -71,12 +72,17 @@ func TestCanceledDropOutboxMultiBatchPartialUnknownAudit(t *testing.T) {
 			}
 
 			var requests atomic.Int32
+			var beforeBatch2 atomic.Uint64
 			var hit <-chan struct{}
 			var release func()
 			var armOnce sync.Once
 			e.onDrop(t, func(sh *shardUnit) {
 				if sh == n.global && requests.Add(1) == 2 {
 					armOnce.Do(func() {
+						// Finish the upkeep that batch 1 woke, so that the gate
+						// holds the WAL sync of batch 2 and not one of upkeep.
+						n.o.Executor.RunUntilQuiet()
+						beforeBatch2.Store(uint64(n.global.machine.AppliedLSN()))
 						hit, release = gateFS.arm()
 					})
 				}
@@ -87,7 +93,6 @@ func TestCanceledDropOutboxMultiBatchPartialUnknownAudit(t *testing.T) {
 				}
 			}()
 
-			v0 := n.global.machine.AppliedLSN()
 			ctx1, cancel1 := context.WithCancel(t.Context())
 			defer cancel1()
 			w1 := testworkers.Start(1, func(int) error {
@@ -113,7 +118,7 @@ func TestCanceledDropOutboxMultiBatchPartialUnknownAudit(t *testing.T) {
 			}
 
 			release()
-			waitTestShardApplied(t, n.global, v0+2)
+			waitTestShardApplied(t, n.global, logentry.LSN(beforeBatch2.Load())+1)
 			synctest.Wait()
 
 			totalLines := countAuditLines(t, auditBuf.String(), func(rec map[string]any) bool {
@@ -164,12 +169,17 @@ func TestCanceledDropOutboxMultiBatchPartialUnknownAudit(t *testing.T) {
 			}
 
 			var requests atomic.Int32
+			var beforeBatch2 atomic.Uint64
 			var hit <-chan struct{}
 			var release func()
 			var armOnce sync.Once
 			e.onDrop(t, func(sh *shardUnit) {
 				if sh == n.global && requests.Add(1) == 2 {
 					armOnce.Do(func() {
+						// Finish the upkeep that batch 1 woke, so that the gate
+						// holds the WAL sync of batch 2 and not one of upkeep.
+						n.o.Executor.RunUntilQuiet()
+						beforeBatch2.Store(uint64(n.global.machine.AppliedLSN()))
 						hit, release = gateFS.arm()
 					})
 				}
@@ -180,7 +190,6 @@ func TestCanceledDropOutboxMultiBatchPartialUnknownAudit(t *testing.T) {
 				}
 			}()
 
-			v0 := n.global.machine.AppliedLSN()
 			ctx1, cancel1 := context.WithCancel(t.Context())
 			defer cancel1()
 			w1 := testworkers.Start(1, func(int) error {
@@ -198,6 +207,12 @@ func TestCanceledDropOutboxMultiBatchPartialUnknownAudit(t *testing.T) {
 				t.Fatalf("DROP OUTBOX err = %v, want COMMIT_RESULT_UNKNOWN", err)
 			}
 			e.n.hooks.beforeOutboxDrop.Store(nil)
+			// Must emit zero audit lines for global while batch 2 is still unsettled.
+			if got := countAuditLines(t, auditBuf.String(), func(rec map[string]any) bool {
+				return rec["statement"] == "DROP OUTBOX FROM GLOBAL"
+			}); got != 0 {
+				t.Fatalf("got %d DROP OUTBOX audit lines before batch 2 settled:\n%s", got, auditBuf.String())
+			}
 			// End term before batch 2 sync releases / applies.
 			n.endTerm(n.global)
 			synctest.Wait()
@@ -224,7 +239,7 @@ func TestCanceledDropOutboxMultiBatchPartialUnknownAudit(t *testing.T) {
 			// Release WAL sync so Close can finish cleanly; the discarded
 			// entry must not trigger a second audit line.
 			release()
-			waitTestShardApplied(t, n.global, v0+2)
+			waitTestShardApplied(t, n.global, logentry.LSN(beforeBatch2.Load())+1)
 			synctest.Wait()
 			assertDropOutboxAudit("after release")
 		})
@@ -290,6 +305,9 @@ func TestCanceledDropOutboxMultiBatchPartialUnknownAudit(t *testing.T) {
 					e.onDrop(t, func(sh *shardUnit) {
 						if sh == n.global && requests.Add(1) == 2 {
 							armOnce.Do(func() {
+								// Finish the upkeep that batch 1 woke, so that the gate
+								// holds the WAL sync of batch 2 and not one of upkeep.
+								n.o.Executor.RunUntilQuiet()
 								hit, release = gateFS.arm()
 							})
 						}
@@ -312,6 +330,12 @@ func TestCanceledDropOutboxMultiBatchPartialUnknownAudit(t *testing.T) {
 						t.Fatalf("DROP OUTBOX err = %v, want COMMIT_RESULT_UNKNOWN", err)
 					}
 					e.n.hooks.beforeOutboxDrop.Store(nil)
+					// Must emit zero audit lines for global while batch 2 is still unsettled.
+					if got := countAuditLines(t, auditBuf.String(), func(rec map[string]any) bool {
+						return rec["statement"] == "DROP OUTBOX FROM GLOBAL"
+					}); got != 0 {
+						t.Fatalf("got %d DROP OUTBOX audit lines before batch 2 settled:\n%s", got, auditBuf.String())
+					}
 
 					stopped := n.global.state.Load().adj.Stopped()
 					wClose = testworkers.Start(1, func(int) error {

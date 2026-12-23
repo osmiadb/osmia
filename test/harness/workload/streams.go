@@ -78,6 +78,8 @@ const (
 	StreamAuthAdminToken uint64 = 1<<59 + 1
 )
 
+const StreamBackup uint64 = 1 << 60
+
 func seedRand(seed, stream uint64) *rand.Rand {
 	return rand.New(rand.NewPCG(seed, stream))
 }

@@ -191,6 +191,8 @@ var registry = []Entry{
 	{Name: AuthReplaySkipsPrivilege, GoIdent: "AuthReplaySkipsPrivilege", Kind: PortDefect, Description: "Idempotency replay skips checking persisted required privileges against the caller"},
 	{Name: SysviewIgnoresScope, GoIdent: "SysviewIgnoresScope", Kind: PortDefect, Description: "Authorizing a `CROSS TENANT` system view skips the unbound-scope and `monitor`/`admin` checks"},
 	{Name: BackgroundPausedIgnored, GoIdent: "BackgroundPausedIgnored", Kind: PortDefect, Description: "Autonomous background operations and transitions proceed while `background_paused` is true"},
+	{Name: BackupSkipsWALFrame, GoIdent: "BackupSkipsWALFrame", Kind: PortDefect, Description: "Backup WAL shipping omits one interior frame when a shard batch holds at least three consecutive frames"},
+	{Name: RestoreSkipsRefLSN, GoIdent: "RestoreSkipsRefLSN", Kind: PortDefect, Description: "Backup restore truncates Global Shard replay before maxRefLSN and skips the ref_lsn floor checks"},
 	{Name: CpartSealed, GoIdent: "CpartSealed", Kind: PortScene, Description: "A seal of the Columnar Store installs its `.cpart` files and raises the sealed watermark"},
 	{Name: CpartRewritten, GoIdent: "CpartRewritten", Kind: PortScene, Description: "A rewrite of the Columnar Store replaces a `.cpart` file with the files of its rows that are still live"},
 	{Name: CpartSingleTenantUnlinked, GoIdent: "CpartSingleTenantUnlinked", Kind: PortScene, Description: "A purge or a truncate of a tenant retires a `.cpart` file that holds only rows of the tenant, with no rewrite"},

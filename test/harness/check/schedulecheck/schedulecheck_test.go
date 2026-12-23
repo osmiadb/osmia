@@ -745,3 +745,331 @@ func TestCheckTickReadsAcceptsLowercaseTriggers(t *testing.T) {
 		t.Fatalf("checkTickReads reported %v for lowercase cron/manual triggers, want none", vs)
 	}
 }
+
+func TestScheduleCheckBackgroundPauseLiquidationAndResumeBaseline(t *testing.T) {
+	putState := func(st streamkey.ScheduleState) []logentry.Mutation {
+		return []logentry.Mutation{logentry.TablePut{
+			Key:   streamkey.ScheduleStateKey(ids.ObjectID(uint64(cronSchedID))),
+			Value: streamkey.EncodeScheduleState(st),
+		}}
+	}
+	pausedCtrl := func(at time.Time, resume opt.Val[ids.EpochMicros]) opt.Val[catalog.ControlState] {
+		return opt.Some(catalog.ControlState{
+			BackgroundPaused:         true,
+			BackgroundPausedAtMicros: opt.Some(ids.EpochMicrosOf(at)),
+			ScheduleResumeMicros:     resume,
+		})
+	}
+	resumedCtrl := func(at time.Time) opt.Val[catalog.ControlState] {
+		return opt.Some(catalog.ControlState{
+			ScheduleResumeMicros: opt.Some(ids.EpochMicrosOf(at)),
+		})
+	}
+
+	t.Run("bg pause with valid liquidation and resume baseline floor", func(t *testing.T) {
+		h := newSchedHist(t)
+		h.create(h.at(0, 10))
+		// BG pause at 2m30s liquidates minutes 1 and 2.
+		st := streamkey.ScheduleState{
+			HasLastScheduled:    true,
+			LastScheduledMicros: ids.EpochMicros(h.at(2, 0).UnixMicro()),
+			SkippedMissedCount:  2,
+			LastSkipReason:      streamkey.SkipMissed,
+		}
+		h.state = st
+		h.entry(string(shardmap.GlobalID), h.at(2, 30), -1, ApplyChanges{
+			SchedState:   putState(st),
+			ControlState: pausedCtrl(h.at(2, 30), opt.None[ids.EpochMicros]()),
+		})
+		// Resume at 5m30s floors the baseline so minute 6 fires cleanly without
+		// counting minutes 3, 4, or 5.
+		h.entry(string(shardmap.GlobalID), h.at(5, 30), -1, ApplyChanges{
+			ControlState: resumedCtrl(h.at(5, 30)),
+		})
+		h.fire(h.at(6, 5), 6, 0, 0, h.at(6, 0))
+		if vs := h.violations(""); len(vs) != 0 {
+			t.Fatalf("unexpected violations: %v", vs)
+		}
+	})
+
+	t.Run("missing liquidation on active schedule with no state put reports CR-3", func(t *testing.T) {
+		h := newSchedHist(t)
+		h.create(h.at(0, 10))
+		// Entry transitions background_paused false -> true at 2m30s with no
+		// descriptor put and no ScheduleState put; minutes 1 and 2 are lost.
+		h.entry(string(shardmap.GlobalID), h.at(2, 30), -1, ApplyChanges{
+			ControlState: pausedCtrl(h.at(2, 30), opt.None[ids.EpochMicros]()),
+		})
+		vs := h.violations("CR-3")
+		if len(vs) != 1 {
+			t.Fatalf("violations = %v, want 1 CR-3 for missing liquidation", h.violations(""))
+		}
+	})
+
+	t.Run("pause schedule while background is paused emits no liquidation", func(t *testing.T) {
+		h := newSchedHist(t)
+		h.create(h.at(0, 10))
+		st := streamkey.ScheduleState{
+			HasLastScheduled:    true,
+			LastScheduledMicros: ids.EpochMicros(h.at(2, 0).UnixMicro()),
+			SkippedMissedCount:  2,
+			LastSkipReason:      streamkey.SkipMissed,
+		}
+		h.state = st
+		h.entry(string(shardmap.GlobalID), h.at(2, 30), -1, ApplyChanges{
+			SchedState:   putState(st),
+			ControlState: pausedCtrl(h.at(2, 30), opt.None[ids.EpochMicros]()),
+		})
+		// PAUSE SCHEDULE at 4m30s while background is already paused emits no
+		// liquidation and writes no ScheduleState put.
+		paused := h.def
+		paused.PausedAt = opt.Some(ids.EpochMicrosOf(h.at(4, 30)))
+		h.commitDef(h.at(4, 30), paused, nil)
+		if vs := h.violations(""); len(vs) != 0 {
+			t.Fatalf("unexpected violations on PAUSE SCHEDULE while background paused: %v", vs)
+		}
+	})
+
+	t.Run("alter schedule while background is paused emits no liquidation", func(t *testing.T) {
+		h := newSchedHist(t)
+		h.create(h.at(0, 10))
+		st := streamkey.ScheduleState{
+			HasLastScheduled:    true,
+			LastScheduledMicros: ids.EpochMicros(h.at(2, 0).UnixMicro()),
+			SkippedMissedCount:  2,
+			LastSkipReason:      streamkey.SkipMissed,
+		}
+		h.state = st
+		h.entry(string(shardmap.GlobalID), h.at(2, 30), -1, ApplyChanges{
+			SchedState:   putState(st),
+			ControlState: pausedCtrl(h.at(2, 30), opt.None[ids.EpochMicros]()),
+		})
+		alt := h.def
+		alt.Cron = "*/2 * * * *"
+		alt.Anchor = catalog.StampAt(ids.EpochMicrosOf(h.at(4, 30)))
+		h.commitDef(h.at(4, 30), alt, nil)
+		if vs := h.violations(""); len(vs) != 0 {
+			t.Fatalf("unexpected violations on ALTER SCHEDULE while background paused: %v", vs)
+		}
+	})
+
+	t.Run("counting times on alter schedule while background is paused reports CR-4", func(t *testing.T) {
+		h := newSchedHist(t)
+		h.create(h.at(0, 10))
+		st := streamkey.ScheduleState{
+			HasLastScheduled:    true,
+			LastScheduledMicros: ids.EpochMicros(h.at(2, 0).UnixMicro()),
+			SkippedMissedCount:  2,
+			LastSkipReason:      streamkey.SkipMissed,
+		}
+		h.state = st
+		h.entry(string(shardmap.GlobalID), h.at(2, 30), -1, ApplyChanges{
+			SchedState:   putState(st),
+			ControlState: pausedCtrl(h.at(2, 30), opt.None[ids.EpochMicros]()),
+		})
+		alt := h.def
+		alt.Cron = "*/2 * * * *"
+		alt.Anchor = catalog.StampAt(ids.EpochMicrosOf(h.at(4, 30)))
+		bad := st
+		bad.LastScheduledMicros = ids.EpochMicros(h.at(4, 0).UnixMicro())
+		bad.SkippedMissedCount = 4
+		h.commitDef(h.at(4, 30), alt, &bad)
+		if vs := h.violations("CR-4"); len(vs) != 1 {
+			t.Fatalf("violations = %v, want 1 CR-4", h.violations(""))
+		}
+	})
+
+	t.Run("coalesced create and bg pause", func(t *testing.T) {
+		for _, liquidate := range []bool{true, false} {
+			name := "valid"
+			if !liquidate {
+				name = "missing liquidation"
+			}
+			t.Run(name, func(t *testing.T) {
+				h := newSchedHist(t)
+				d := h.def
+				d.Anchor = catalog.StampAt(ids.EpochMicrosOf(h.at(0, 10)))
+				h.def = d
+				h.entry(string(shardmap.MetaID), h.at(0, 10), -1, ApplyChanges{
+					ScheduleNames: map[string]catalog.ObjectID{"s": cronSchedID},
+					Schedules:     map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d},
+				})
+				ch := ApplyChanges{
+					Schedules:    map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d},
+					ControlState: pausedCtrl(h.at(2, 30), opt.None[ids.EpochMicros]()),
+				}
+				if liquidate {
+					st := streamkey.ScheduleState{
+						HasLastScheduled:    true,
+						LastScheduledMicros: ids.EpochMicros(h.at(2, 0).UnixMicro()),
+						SkippedMissedCount:  2,
+						LastSkipReason:      streamkey.SkipMissed,
+					}
+					ch.SchedState = putState(st)
+				}
+				h.entry(string(shardmap.GlobalID), h.at(2, 30), -1, ch)
+				if liquidate {
+					if vs := h.violations(""); len(vs) != 0 {
+						t.Fatalf("unexpected violations on coalesced create+bg pause: %v", vs)
+					}
+					return
+				}
+				if vs := h.violations("CR-3"); len(vs) != 1 {
+					t.Fatalf("violations = %v, want 1 CR-3", h.violations(""))
+				}
+			})
+		}
+	})
+
+	t.Run("coalesced alter and bg pause", func(t *testing.T) {
+		for _, liquidate := range []bool{true, false} {
+			name := "valid"
+			if !liquidate {
+				name = "missing liquidation"
+			}
+			t.Run(name, func(t *testing.T) {
+				h := newSchedHist(t)
+				h.create(h.at(0, 10))
+				first := h.fire(h.at(1, 5), 1, 0, 0, h.at(1, 0))
+				h.settle(first[0], false)
+				alt := h.def
+				alt.Cron = "*/2 * * * *"
+				alt.Anchor = catalog.StampAt(ids.EpochMicrosOf(h.at(2, 30)))
+				h.entry(string(shardmap.MetaID), h.at(2, 30), -1, ApplyChanges{
+					Schedules: map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &alt},
+				})
+				ch := ApplyChanges{
+					Schedules:    map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &alt},
+					ControlState: pausedCtrl(h.at(4, 30), opt.None[ids.EpochMicros]()),
+				}
+				// (1m..2m30s] on "* * * * *" => [2m], plus (2m30s..4m30s] on "*/2 * * * *" => [4m].
+				if liquidate {
+					st := h.state
+					st.HasLastScheduled = true
+					st.LastScheduledMicros = ids.EpochMicros(h.at(4, 0).UnixMicro())
+					st.SkippedMissedCount += 2
+					st.LastSkipReason = streamkey.SkipMissed
+					ch.SchedState = putState(st)
+				}
+				h.entry(string(shardmap.GlobalID), h.at(4, 30), -1, ch)
+				if liquidate {
+					if vs := h.violations(""); len(vs) != 0 {
+						t.Fatalf("unexpected violations on coalesced alter+bg pause: %v", vs)
+					}
+					return
+				}
+				if vs := h.violations("CR-3"); len(vs) != 1 {
+					t.Fatalf("violations = %v, want 1 CR-3", h.violations(""))
+				}
+			})
+		}
+	})
+
+	t.Run("coalesced resume and bg pause", func(t *testing.T) {
+		for _, liquidate := range []bool{true, false} {
+			name := "valid"
+			if !liquidate {
+				name = "missing liquidation"
+			}
+			t.Run(name, func(t *testing.T) {
+				h := newSchedHist(t)
+				h.create(h.at(0, 10))
+				h.pause(h.at(0, 30), -1, 0)
+				res := h.def
+				res.PausedAt = opt.None[ids.EpochMicros]()
+				res.Anchor = catalog.StampAt(ids.EpochMicrosOf(h.at(2, 10)))
+				h.entry(string(shardmap.MetaID), h.at(2, 10), -1, ApplyChanges{
+					Schedules: map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &res},
+				})
+				ch := ApplyChanges{
+					Schedules:    map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &res},
+					ControlState: pausedCtrl(h.at(4, 30), opt.None[ids.EpochMicros]()),
+				}
+				// (2m10s..4m30s] on "* * * * *" => [3m, 4m].
+				if liquidate {
+					st := h.state
+					st.HasLastScheduled = true
+					st.LastScheduledMicros = ids.EpochMicros(h.at(4, 0).UnixMicro())
+					st.SkippedMissedCount += 2
+					st.LastSkipReason = streamkey.SkipMissed
+					ch.SchedState = putState(st)
+				}
+				h.entry(string(shardmap.GlobalID), h.at(4, 30), -1, ch)
+				if liquidate {
+					if vs := h.violations(""); len(vs) != 0 {
+						t.Fatalf("unexpected violations on coalesced resume+bg pause: %v", vs)
+					}
+					return
+				}
+				if vs := h.violations("CR-3"); len(vs) != 1 {
+					t.Fatalf("violations = %v, want 1 CR-3", h.violations(""))
+				}
+			})
+		}
+	})
+
+	t.Run("create sync moving last_scheduled with 0 due times reports CR-3", func(t *testing.T) {
+		h := newSchedHist(t)
+		d := h.def
+		d.Anchor = catalog.StampAt(ids.EpochMicrosOf(h.at(0, 10)))
+		h.def = d
+		h.entry(string(shardmap.MetaID), h.at(0, 10), -1, ApplyChanges{
+			ScheduleNames: map[string]catalog.ObjectID{"s": cronSchedID},
+			Schedules:     map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d},
+		})
+		bad := streamkey.ScheduleState{
+			HasLastScheduled:    true,
+			LastScheduledMicros: ids.EpochMicros(h.at(0, 20).UnixMicro()),
+		}
+		h.entry(string(shardmap.GlobalID), h.at(0, 20), -1, ApplyChanges{
+			Schedules:  map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d},
+			SchedState: putState(bad),
+		})
+		if vs := h.violations("CR-3"); len(vs) != 1 {
+			t.Fatalf("violations = %v, want 1 CR-3", h.violations(""))
+		}
+	})
+
+	t.Run("background pause moving last_scheduled with 0 due times reports CR-3", func(t *testing.T) {
+		h := newSchedHist(t)
+		h.create(h.at(0, 10))
+		bad := streamkey.ScheduleState{
+			HasLastScheduled:    true,
+			LastScheduledMicros: ids.EpochMicros(h.at(0, 20).UnixMicro()),
+		}
+		h.entry(string(shardmap.GlobalID), h.at(0, 30), -1, ApplyChanges{
+			SchedState:   putState(bad),
+			ControlState: pausedCtrl(h.at(0, 30), opt.None[ids.EpochMicros]()),
+		})
+		if vs := h.violations("CR-3"); len(vs) != 1 {
+			t.Fatalf("violations = %v, want 1 CR-3", h.violations(""))
+		}
+	})
+
+	t.Run("pause then resume then pause floors liquidation at resume time", func(t *testing.T) {
+		h := newSchedHist(t)
+		h.create(h.at(0, 10))
+		// First pause at 0:30 has 0 due times.
+		h.entry(string(shardmap.GlobalID), h.at(0, 30), -1, ApplyChanges{
+			ControlState: pausedCtrl(h.at(0, 30), opt.None[ids.EpochMicros]()),
+		})
+		// Resume at 3:30 establishes ScheduleResumeMicros = 3:30.
+		h.entry(string(shardmap.GlobalID), h.at(3, 30), -1, ApplyChanges{
+			ControlState: resumedCtrl(h.at(3, 30)),
+		})
+		// Second pause at 5:30 must liquidate only minutes 4 and 5 (not 1, 2, 3).
+		st := streamkey.ScheduleState{
+			HasLastScheduled:    true,
+			LastScheduledMicros: ids.EpochMicros(h.at(5, 0).UnixMicro()),
+			SkippedMissedCount:  2,
+			LastSkipReason:      streamkey.SkipMissed,
+		}
+		h.entry(string(shardmap.GlobalID), h.at(5, 30), -1, ApplyChanges{
+			SchedState:   putState(st),
+			ControlState: pausedCtrl(h.at(5, 30), opt.Some(ids.EpochMicrosOf(h.at(3, 30)))),
+		})
+		if vs := h.violations(""); len(vs) != 0 {
+			t.Fatalf("unexpected violations on pause->resume->pause: %v", vs)
+		}
+	})
+}

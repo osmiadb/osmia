@@ -248,7 +248,7 @@ func TestBuildEpochCommitsAndCheckRunTransactionsQuiescePipeline(t *testing.T) {
 			Kind: history.ConsumeControl,
 			Control: &history.ControlRecord{
 				Action:  "PAUSE",
-				Kind:    "BACKGROUND",
+				Kind:    workload.KindBackground,
 				Outcome: history.OK,
 				Changed: true,
 			},

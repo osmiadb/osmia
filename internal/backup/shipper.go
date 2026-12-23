@@ -32,7 +32,12 @@ const (
 	maxWALObjectBytes      = 8 << 20
 	hashChunkBytes         = 64 << 10
 	singleWriterName       = "single"
+
+	defectBackupSkipsWALFrame = testport.BackupSkipsWALFrame
+	defectRestoreSkipsRefLSN  = testport.RestoreSkipsRefLSN
 )
+
+func defectOn(name string) bool { return testport.Enabled && testport.Defect(name) }
 
 // ErrRangeReclaimed reports that a requested WAL LSN was already reclaimed
 // locally before shipping could read it.

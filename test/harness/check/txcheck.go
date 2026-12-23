@@ -1,6 +1,7 @@
 package check
 
 import (
+	"bytes"
 	"fmt"
 	"maps"
 	"slices"
@@ -401,11 +402,16 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		// catalog of Meta, which the checks of the catalog check
 		// (CheckCatalogSync). The checks of the Schedules and OP-4
 		// (quiescecheck) read it.
+		ctrl, err := entryControlState(e)
+		if err != nil {
+			return err
+		}
 		if err := c.schedules.Apply(c.scheduleEnv(), cm.LSN, -1, schedulecheck.ApplyChanges{
 			SchedState:     ch.SchedState,
 			ScheduleNames:  ch.ScheduleNames,
 			Schedules:      ch.Schedules,
 			DroppedObjects: ch.DroppedObjects,
+			ControlState:   ctrl,
 		}); err != nil {
 			return err
 		}
@@ -547,11 +553,16 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 	}); err != nil {
 		return err
 	}
+	ctrl, err := entryControlState(e)
+	if err != nil {
+		return err
+	}
 	if err := c.schedules.Apply(c.scheduleEnv(), cm.LSN, batch, schedulecheck.ApplyChanges{
 		SchedState:     ch.SchedState,
 		ScheduleNames:  ch.ScheduleNames,
 		Schedules:      ch.Schedules,
 		DroppedObjects: ch.DroppedObjects,
+		ControlState:   ctrl,
 	}); err != nil {
 		return err
 	}
@@ -593,4 +604,25 @@ func (c *TxChecker) applyQuiesce(lsn logentry.LSN, e logentry.Entry, clientOp, i
 		shard = shardmap.GlobalID
 	}
 	return c.quiesce.Apply(&c.findings, shard, lsn, e, clientOp, isSync)
+}
+
+func entryControlState(e logentry.Entry) (opt.Val[catalog.ControlState], error) {
+	var out opt.Val[catalog.ControlState]
+	for _, m := range e.Mutations {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			if bytes.Equal(m.Key, keyspace.ControlStateKey()) {
+				st, err := catalog.DecodeControlState(m.Value)
+				if err != nil {
+					return opt.None[catalog.ControlState](), err
+				}
+				out = opt.Some(st)
+			}
+		case logentry.TableDelete:
+			if bytes.Equal(m.Key, keyspace.ControlStateKey()) {
+				out = opt.Some(catalog.ControlState{})
+			}
+		}
+	}
+	return out, nil
 }

@@ -26,4 +26,20 @@
 //     crash-truncated histories retain every probe descriptor.
 //   - JSON decoding rejects unknown probe tags, empty limits on
 //     LimitQueryProbe, and limit fields on non-limit QueryProbe variants.
+//   - BackupObservation is a sealed union of ArchiveObservation,
+//     RestoreObservation, and QuiesceObservation; JSON decoding rejects
+//     unknown tags and cross-variant fields.
+//   - RestoreObservation.Mode (RestoreModePlain, RestoreModeQuiesced,
+//     RestoreModeClone) and RestoreObservation.Outcome (RestorePublished,
+//     RestoreRefusedGap, RestoreRefusedArchive) are sealed unions; JSON
+//     decoding and Validate reject missing tags, empty required fields, and
+//     cross-variant fields.
+//   - BackupPreSendRecord.Action is a sealed union (BackupTableWrite,
+//     BackupStreamEmit, BackupSharedReadWrite, BackupOutboxEmit,
+//     BackupScheduleTrigger), and optional fields (such as Marker and
+//     BackupTableWrite.Tenant) use opt.Val[T] so zero values remain distinct
+//     from absence.
+//   - BackupSidecar enforces contiguous PreSend indices matching Life,
+//     non-negative Op and EventIndex values, and valid actions and
+//     observations.
 package history

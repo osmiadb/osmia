@@ -63,28 +63,24 @@ func parseBearerHeader(vals []string) (fencetoken.BearerSecret, authfailures.Ite
 	return fencetoken.NewBearerSecret(token), authfailures.Item{}, true
 }
 
-// authenticateAndVerify runs AuthenticateBearer and then re-reads gate,
-// snapshot, and clock before VerifyLiveCredential because LookupKeys can wait
-// for an in-flight JWKS fetch during which credentials expire or change.
-func authenticateAndVerify(ctx context.Context, secret fencetoken.BearerSecret, clk clock.Clock, gate *lifecycle.PhaseGate, now time.Time, snap authz.Snapshot, keys auth.IssuerKeySource) (authz.Principal, auth.LivePrincipal, time.Time, lifecycle.AuthBackend, error) {
+// authenticateAndVerify runs AuthenticateBearer and then re-reads snapshot
+// and clock before VerifyLiveCredential because LookupKeys can wait for an
+// in-flight JWKS fetch during which credentials expire or change.
+func authenticateAndVerify(ctx context.Context, secret fencetoken.BearerSecret, clk clock.Clock, ab lifecycle.AuthBackend, now time.Time, snap authz.Snapshot, keys auth.IssuerKeySource) (authz.Principal, auth.LivePrincipal, time.Time, error) {
 	p, af := auth.AuthenticateBearer(ctx, secret, now, snap, keys)
 	if af != nil {
-		return authz.Principal{}, auth.LivePrincipal{}, time.Time{}, nil, af
-	}
-	ab, attached := gate.Auth()
-	if !attached {
-		return authz.Principal{}, auth.LivePrincipal{}, time.Time{}, nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
+		return authz.Principal{}, auth.LivePrincipal{}, time.Time{}, af
 	}
 	freshSnap, hasSnap := ab.AuthSnapshot()
 	if !hasSnap {
-		return authz.Principal{}, auth.LivePrincipal{}, time.Time{}, nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
+		return authz.Principal{}, auth.LivePrincipal{}, time.Time{}, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 	}
 	freshNow := clk.Now()
 	lp, af := auth.VerifyLiveCredential(p, freshNow, freshSnap)
 	if af != nil {
-		return authz.Principal{}, auth.LivePrincipal{}, time.Time{}, nil, af
+		return authz.Principal{}, auth.LivePrincipal{}, time.Time{}, af
 	}
-	return p, lp, freshNow, ab, nil
+	return p, lp, freshNow, nil
 }
 
 // authInterceptor enforces bearer authentication and authorization when
@@ -124,7 +120,7 @@ func authInterceptor(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) c
 				return dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 			}
 			now := d.Clock.Now()
-			p, lp, usedAt, freshAB, err := authenticateAndVerify(ctx, secret, d.Clock, gate, now, snap, ab.IssuerKeys())
+			p, lp, usedAt, err := authenticateAndVerify(ctx, secret, d.Clock, ab, now, snap, ab.IssuerKeys())
 			if err != nil {
 				if af, ok := errors.AsType[*auth.AuthFailureError](err); ok {
 					reg.AuthFailed(af.Cause)
@@ -132,7 +128,7 @@ func authInterceptor(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) c
 				return err
 			}
 			if tokID, hasID := p.TokenID().Get(); hasID {
-				freshAB.RecordTokenUse(tokID, usedAt)
+				ab.RecordTokenUse(tokID, usedAt)
 			}
 			switch {
 			case strings.HasPrefix(spec.Procedure, "/osmia.v1.TestService/"):
@@ -343,7 +339,7 @@ func metricsHandler(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) ht
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		p, lp, usedAt, freshAB, err := authenticateAndVerify(r.Context(), secret, d.Clock, gate, now, snap, keys)
+		p, lp, usedAt, err := authenticateAndVerify(r.Context(), secret, d.Clock, ab, now, snap, keys)
 		if err != nil {
 			if af, ok := errors.AsType[*auth.AuthFailureError](err); ok {
 				if af.Cause == authfailures.IssuerKeysUnavailable {
@@ -362,7 +358,7 @@ func metricsHandler(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) ht
 			return
 		}
 		if tokID, hasID := p.TokenID().Get(); hasID {
-			freshAB.RecordTokenUse(tokID, usedAt)
+			ab.RecordTokenUse(tokID, usedAt)
 		}
 		inner.ServeHTTP(w, r)
 	})

@@ -1,5 +1,12 @@
 package catalog
 
+import (
+	"fmt"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+)
+
 // Reader gives the names and the definitions of the objects of the catalog.
 // A definition that it returns can be shared, so the caller does not change
 // it.
@@ -47,4 +54,32 @@ func (g Get) Descriptor(id ObjectID) (d Descriptor, found bool, err error) {
 		return nil, false, err
 	}
 	return d, true, nil
+}
+
+// ScanSchedules reads every Schedule descriptor reachable through scan and
+// passes its object ID and decoded definition to fn. It returns the first
+// decode error or non-nil error returned by fn.
+func ScanSchedules(scan Scan, fn func(ids.ObjectID, *Schedule) error) error {
+	return scan(keys.Descriptor.Tag(), keys.Descriptor.End(), func(key, value []byte) error {
+		id, err := DecodeDescriptorKey(key)
+		if err != nil {
+			return err
+		}
+		kind, err := PeekDescriptorKind(value)
+		if err != nil {
+			return fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
+		}
+		if kind != KindSchedule {
+			return nil
+		}
+		d, err := DecodeDescriptor(id, value)
+		if err != nil {
+			return err
+		}
+		s, ok := d.(*Schedule)
+		if !ok {
+			return fmt.Errorf("the descriptor of the object %d is not of a schedule", id)
+		}
+		return fn(id, s)
+	})
 }

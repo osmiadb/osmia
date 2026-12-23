@@ -94,3 +94,9 @@ flags {
   default_value: "false"
   description: "Run only in memory (do not persist the data)"
 }
+flags {
+  name: "--quiesce"
+  kind: KIND_BOOL
+  default_value: "false"
+  description: "Start with background work paused"
+}

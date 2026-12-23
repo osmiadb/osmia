@@ -309,6 +309,7 @@ WHERE active = TRUE;
 | `Consume` | グローバル Stream 上の Consumer、グローバル Queue、または Schedule | `SubscribeInit.tenant` 省略で受け取る（`tenant` 指定は `INVALID_REQUEST`） | `SubscribeInit.tenant` 省略で受け取る（`ANY TENANT` は不要） | 断る（Global Shard は単一テナントの外にあるため） |
 | `Extend` | `delivery`（Consumer / Queue / Schedule）または `scheduled`（Stream / Queue） | `TENANT KEY` 対象（テナント型 `T`）およびグローバル対象のリースを（対象権限があれば）延長できる | グローバル対象のリースだけを（対象権限があれば）延長できる。`TENANT KEY` 対象は断る | `tenant = (T_jwt, id_jwt)` の `TENANT KEY` 対象だけを（`delivery` は `CONSUME`、`scheduled` は `EMIT` 権限があれば）延長できる。別テナントまたはグローバル対象は断る |
 | `Control` | クエリ・`Watch`・クラスタ・Consumer・Queue・Schedule・Outbox・Background | 各文の権限（対象の `PAUSE`、`DROP OUTBOX { FROM \| TO } TENANT` ではそのテナント型の `ANY TENANT` と `PURGE`、または `admin`）で実行できる | 各文の権限（対象の `PAUSE` または `admin`。非 `admin` の `DROP OUTBOX { FROM \| TO } TENANT` は断る）で実行できる | 断る |
+| `Clone` | インスタンス全体の物理複製 | `admin` ロールがあれば実行できる | `admin` ロールがあれば実行できる | 断る（インスタンス全体のため） |
 
 * 断る場合は、`PERMISSION_DENIED` を返す。
 * `Consume` は、配信するイベントを認証情報によって黙って絞らない（`TN-3`）。どの範囲のイベントを購読するかは `SubscribeInit.tenant` の有無だけで決まる。`TENANT KEY` 付きの Consumer または Queue では、`SubscribeInit.tenant` を省略した場合は全テナントの共通購読となり（テナント非束縛かつテナント型 `T` に対する `ANY TENANT` と対象の `CONSUME` 権限が必須）、`SubscribeInit.tenant = (T, id)` を指定した場合は担当 Tenant Shard 1 つに直結してその単一テナントのイベントだけを配信する（非束縛の `T` に対する `ANY TENANT` または `(T, id)` に縛られた JWT と、対象の `CONSUME` 権限が必須。`FENCE TENANT` 中もストリームは切断せず一時的に配信対象から外し、`UNFENCE TENANT` 後に自動再開する）。購読の途中で必要な権限が取り消された場合はストリームを `PERMISSION_DENIED` で切る。

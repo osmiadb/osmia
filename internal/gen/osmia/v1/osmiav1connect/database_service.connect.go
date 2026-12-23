@@ -47,6 +47,8 @@ const (
 	// DatabaseServiceGetServerInfoProcedure is the procedure name of the DatabaseService's
 	// GetServerInfo RPC.
 	DatabaseServiceGetServerInfoProcedure = "/osmia.v1.DatabaseService/GetServerInfo"
+	// DatabaseServiceCloneProcedure is the procedure name of the DatabaseService's Clone RPC.
+	DatabaseServiceCloneProcedure = "/osmia.v1.DatabaseService/Clone"
 )
 
 var (
@@ -120,6 +122,13 @@ var (
 			Procedure:  DatabaseServiceGetServerInfoProcedure,
 		}
 	})
+	databaseServiceCloneSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeServer,
+			Schema:     v1.File_osmia_v1_database_service_proto.Services().ByName("DatabaseService").Methods().ByName("Clone"),
+			Procedure:  DatabaseServiceCloneProcedure,
+		}
+	})
 )
 
 // DatabaseServiceClient is a client for the osmia.v1.DatabaseService service.
@@ -144,6 +153,9 @@ type DatabaseServiceClient interface {
 	ControlJob(context.Context, *v1.ControlJobRequest) (*v1.ControlJobResponse, error)
 	// The version of the server, and the level of the features that clients can use.
 	GetServerInfo(context.Context, *v1.GetServerInfoRequest) (*v1.GetServerInfoResponse, error)
+	// Streams a consistent checkpoint and trailing WAL of every shard for
+	// cloning into a new instance. Requires a non-tenant-scoped admin credential.
+	Clone(context.Context, *v1.CloneRequest) (DatabaseServiceCloneClientStream, error)
 }
 
 // NewDatabaseServiceClient constructs a client for the osmia.v1.DatabaseService service. Multiple
@@ -245,6 +257,26 @@ func (s DatabaseServiceConsumeClientStream) Close() error {
 	return s.stream.Close()
 }
 
+// DatabaseServiceCloneClientStream is the client stream for the DatabaseService's Clone RPC.
+type DatabaseServiceCloneClientStream struct {
+	stream connect.ClientStream
+}
+
+// Receive returns the next response message from the server.
+func (s DatabaseServiceCloneClientStream) Receive() (*v1.CloneResponse, error) {
+	var res v1.CloneResponse
+	if err := s.stream.Receive(&res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// Close releases the stream's resources. It is idempotent and is typically deferred to clean up a
+// stream abandoned before io.EOF.
+func (s DatabaseServiceCloneClientStream) Close() error {
+	return s.stream.Close()
+}
+
 // DatabaseServiceHandler is an implementation of the osmia.v1.DatabaseService service.
 type DatabaseServiceHandler interface {
 	// Read-only query. It reads a snapshot.
@@ -267,6 +299,9 @@ type DatabaseServiceHandler interface {
 	ControlJob(context.Context, *v1.ControlJobRequest) (*v1.ControlJobResponse, error)
 	// The version of the server, and the level of the features that clients can use.
 	GetServerInfo(context.Context, *v1.GetServerInfoRequest) (*v1.GetServerInfoResponse, error)
+	// Streams a consistent checkpoint and trailing WAL of every shard for
+	// cloning into a new instance. Requires a non-tenant-scoped admin credential.
+	Clone(context.Context, *v1.CloneRequest, DatabaseServiceCloneServerStream) error
 }
 
 // RegisterDatabaseServiceHandler registers svc as the osmia.v1.DatabaseService implementation on
@@ -284,6 +319,7 @@ func RegisterDatabaseServiceHandler(server *connect.Server, svc DatabaseServiceH
 		connect.Method{Spec: databaseServiceStartJobSpec(), Handler: adapter.startJob},
 		connect.Method{Spec: databaseServiceControlJobSpec(), Handler: adapter.controlJob},
 		connect.Method{Spec: databaseServiceGetServerInfoSpec(), Handler: adapter.getServerInfo},
+		connect.Method{Spec: databaseServiceCloneSpec(), Handler: adapter.clone},
 	)
 }
 
@@ -351,6 +387,21 @@ func (s DatabaseServiceConsumeServerStream) Send(res *v1.ConsumeResponse) error 
 	return s.stream.Send(res)
 }
 
+// DatabaseServiceCloneServerStream is the server stream for the DatabaseService's Clone RPC.
+type DatabaseServiceCloneServerStream struct {
+	stream connect.ServerStream
+}
+
+// SendHeaders flushes the response headers without a message. The first Send does this implicitly.
+func (s DatabaseServiceCloneServerStream) SendHeaders() error {
+	return s.stream.SendHeaders()
+}
+
+// Send sends a response message to the client.
+func (s DatabaseServiceCloneServerStream) Send(res *v1.CloneResponse) error {
+	return s.stream.Send(res)
+}
+
 // UnimplementedDatabaseServiceHandler returns CodeUnimplemented from all methods.
 type UnimplementedDatabaseServiceHandler struct{}
 
@@ -392,6 +443,10 @@ func (UnimplementedDatabaseServiceHandler) ControlJob(context.Context, *v1.Contr
 
 func (UnimplementedDatabaseServiceHandler) GetServerInfo(context.Context, *v1.GetServerInfoRequest) (*v1.GetServerInfoResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.DatabaseService.GetServerInfo is not implemented")
+}
+
+func (UnimplementedDatabaseServiceHandler) Clone(context.Context, *v1.CloneRequest, DatabaseServiceCloneServerStream) error {
+	return connect.NewError(connect.CodeUnimplemented, "osmia.v1.DatabaseService.Clone is not implemented")
 }
 
 type databaseServiceClient struct {
@@ -476,6 +531,14 @@ func (c *databaseServiceClient) GetServerInfo(ctx context.Context, req *v1.GetSe
 		return nil, err
 	}
 	return &res, nil
+}
+
+func (c *databaseServiceClient) Clone(ctx context.Context, req *v1.CloneRequest) (DatabaseServiceCloneClientStream, error) {
+	stream, err := c.client.CallServerStream(ctx, databaseServiceCloneSpec(), req)
+	if err != nil {
+		return DatabaseServiceCloneClientStream{}, err
+	}
+	return DatabaseServiceCloneClientStream{stream: stream}, nil
 }
 
 type databaseServiceHandler struct{ svc DatabaseServiceHandler }
@@ -578,4 +641,12 @@ func (h databaseServiceHandler) getServerInfo(ctx context.Context, _ connect.Spe
 		return err
 	}
 	return stream.Send(res)
+}
+
+func (h databaseServiceHandler) clone(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.CloneRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	return h.svc.Clone(ctx, &req, DatabaseServiceCloneServerStream{stream: stream})
 }

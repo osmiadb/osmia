@@ -111,6 +111,7 @@ var routes = keys.NewTable(keys.Cases[Route]{
 	InboxDedup:        outbox,
 	RetiredDedup:      outbox,
 	ControlState:      meta,
+	DatabaseId:        meta,
 })
 
 // Of returns the route of the keys of the kind k, or the zero Route for

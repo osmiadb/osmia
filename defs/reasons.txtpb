@@ -202,7 +202,7 @@ errors {
 errors {
   name: "SERVER_BUSY"
   code: RESOURCE_EXHAUSTED
-  situation: "The server already has the largest number of transactions and `Query` calls in progress. The request did not run"
+  situation: "The server already has the largest number of transactions and `Query` calls in progress, or an online `Clone` stream is already active. The request did not run"
   retry: RETRY_ALWAYS
 }
 errors {
@@ -335,6 +335,7 @@ metadata_fields {
   values: "transactions_in_progress"
   values: "consume_streams_in_progress"
   values: "outbox"
+  values: "clone_streams_in_progress"
 }
 metadata_fields {
   name: "jobId"

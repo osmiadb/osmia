@@ -319,6 +319,7 @@ var counterKeyChecks = keys.NewTable(keys.Cases[func(def *catalog.Table, key []b
 	InboxDedup:        keepOtherCounter,
 	RetiredDedup:      keepOtherCounter,
 	ControlState:      keepOtherCounter,
+	DatabaseId:        keepOtherCounter,
 })
 
 // Counter reports whether the table def keeps the counter at key: a counter

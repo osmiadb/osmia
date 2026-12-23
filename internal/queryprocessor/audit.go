@@ -99,6 +99,8 @@ var statementAuditModes = statements.NewTable(statements.Cases[auditMode]{
 	ResumeSchedule:         auditShape,
 	PauseOutbox:            auditShape,
 	ResumeOutbox:           auditShape,
+	PauseBackground:        auditShape,
+	ResumeBackground:       auditShape,
 	DropOutbox:             auditShape,
 	KillQuery:              auditShape,
 	AlterCluster:           auditShape,

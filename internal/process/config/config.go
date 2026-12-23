@@ -57,6 +57,7 @@ type Config struct {
 	RaftPeers       string        `flag:"--raft-peers"`
 	RaftCA          string        `flag:"--raft-ca"`
 	InMemory        bool          `flag:"--in-memory"`
+	Quiesce         bool          `flag:"--quiesce"`
 }
 
 // Secret is a value that the server must not show. Its String and LogValue

@@ -855,6 +855,7 @@ var singleTenantDecoders = keys.NewTable(keys.Cases[singleTenantDecoder]{
 	InboxDedup:     noSingleTenant,
 	RetiredDedup:   noSingleTenant,
 	ControlState:   noSingleTenant,
+	DatabaseId:     noSingleTenant,
 })
 
 func singleTenantRange(k keys.Kind, lower, upper []byte, typeID ids.TenantTypeID) (keyspace.Tenant, bool) {

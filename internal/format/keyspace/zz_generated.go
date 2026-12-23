@@ -300,6 +300,12 @@ func ControlStateKey() []byte {
 	return key
 }
 
+// DatabaseIdKey returns the key of the kind database_id.
+func DatabaseIdKey() []byte {
+	key := keys.DatabaseId.Tag()
+	return key
+}
+
 // Group returns the length of the prefix of key that names the group of key
 // in the storage engine: the tag of the kind of key and the first part after
 // the tag. So the rows of one table are one group, and the entries of the

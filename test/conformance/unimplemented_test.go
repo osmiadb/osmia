@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"errors"
 	"testing"
 
 	"connectrpc.com/connect/v2"
@@ -24,10 +25,18 @@ func TestRPCThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 			jobStarted := record(t, "StartJob", startJob, err)
 			controlJob, err := cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "PAUSE JOB 'j'"})
 			jobControlled := record(t, "ControlJob", controlJob, err)
+			cloneStream, cloneErr := cl.db.Clone(t.Context(), &osmiav1.CloneRequest{})
+			var cloneResp *osmiav1.CloneResponse
+			if cloneErr == nil {
+				cloneResp, cloneErr = cloneStream.Receive()
+				cloneErr = errors.Join(cloneErr, cloneStream.Close())
+			}
+			cloned := record(t, "Clone", cloneResp, cloneErr)
 			for _, got := range []outcome{
 				cl.control(t, &osmiav1.ControlRequest{Sql: "ALTER CLUSTER"}),
 				jobStarted,
 				jobControlled,
+				cloned,
 			} {
 				if got.code != connect.CodeUnimplemented || got.reason != "" || len(got.metadata) != 0 {
 					t.Errorf("%s = %+v, want UNIMPLEMENTED without google.rpc.ErrorInfo", got.method, got)

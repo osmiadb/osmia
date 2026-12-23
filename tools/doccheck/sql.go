@@ -172,6 +172,8 @@ var needsNameProbe = statements.NewTable(statements.Cases[bool]{
 	ResumeSchedule:         false,
 	PauseOutbox:            false,
 	ResumeOutbox:           false,
+	PauseBackground:        false,
+	ResumeBackground:       false,
 	DropOutbox:             false,
 	KillQuery:              false,
 	AlterCluster:           false,

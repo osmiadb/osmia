@@ -630,7 +630,7 @@ func TestSystemServerShowsTheBuildAndTheServer(t *testing.T) {
 		DiskSpaceLow:       func() bool { return true },
 	}
 	got := read(t, systemviews.Server, c)
-	want := fmt.Sprintf("'%s' | %d | %d | TRUE | '%s' | '%s' | '%s' | 12345 | 4096 | TRUE | 0 | NULL | FALSE | %d | FALSE",
+	want := fmt.Sprintf("'%s' | %d | %d | TRUE | '%s' | '%s' | '%s' | 12345 | 4096 | TRUE | 0 | NULL | FALSE | %d | FALSE | FALSE",
 		version.String(), version.FormatVersion(), version.FeatureLevel(), version.String(), tzdata.Version(), version.UnicodeVersion(), 1<<30)
 	if !slices.Equal(got, []string{want}) {
 		t.Errorf("system.server has the rows %q, want %q", got, want)
@@ -639,21 +639,25 @@ func TestSystemServerShowsTheBuildAndTheServer(t *testing.T) {
 		DiskFree: func() (opt.Val[uint64], error) { return opt.None[uint64](), nil },
 	}
 	got = read(t, systemviews.Server, c)
-	if len(got) != 1 || !strings.Contains(got[0], " | NULL | 0 | FALSE | 0 | NULL | FALSE | NULL | FALSE") {
+	if len(got) != 1 || !strings.Contains(got[0], " | NULL | 0 | FALSE | 0 | NULL | FALSE | NULL | FALSE | FALSE") {
 		t.Errorf("system.server with None free space has the rows %q, want NULL free space", got)
 	}
 	for _, limit := range []int64{0, math.MaxInt64} {
 		c.Server = Server{InMemory: true, MemoryLimit: limit}
 		got := read(t, systemviews.Server, c)
-		if len(got) != 1 || !strings.HasSuffix(got[0], " | NULL | 0 | FALSE | 0 | NULL | TRUE | NULL | FALSE") {
+		if len(got) != 1 || !strings.HasSuffix(got[0], " | NULL | 0 | FALSE | 0 | NULL | TRUE | NULL | FALSE | FALSE") {
 			t.Errorf("system.server in memory with the limit %d has the rows %q, want no free space, TRUE in memory, and no limit", limit, got)
 		}
 	}
-	// outbox_paused is the control_state key of the catalog at the snapshot
-	// of the statement.
+	// outbox_paused and background_paused are read from control_state at the
+	// snapshot of the statement.
 	paused := newState()
 	for _, ps := range []bool{true, false} {
-		v, err := catalog.EncodeControlState(catalog.ControlState{OutboxPaused: ps})
+		st := catalog.ControlState{OutboxPaused: ps, BackgroundPaused: !ps}
+		if st.BackgroundPaused {
+			st.BackgroundPausedAtMicros = opt.Some(ids.EpochMicros(1000))
+		}
+		v, err := catalog.EncodeControlState(st)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -662,8 +666,9 @@ func TestSystemServerShowsTheBuildAndTheServer(t *testing.T) {
 		}
 		c := paused.context(t, "")
 		got := read(t, systemviews.Server, c)
-		if want := fmt.Sprintf(" | %s", strings.ToUpper(strconv.FormatBool(ps))); len(got) != 1 || !strings.HasSuffix(got[0], want) {
-			t.Errorf("system.server with the outbox paused %t has the rows %q, want outbox_paused %s", ps, got, want[3:])
+		want := fmt.Sprintf(" | %s | %s", strings.ToUpper(strconv.FormatBool(ps)), strings.ToUpper(strconv.FormatBool(!ps)))
+		if len(got) != 1 || !strings.HasSuffix(got[0], want) {
+			t.Errorf("system.server with outbox_paused=%t background_paused=%t has the rows %q, want suffix %q", ps, !ps, got, want)
 		}
 	}
 	if err := paused.Put(keyspace.ControlStateKey(), []byte{0xff}); err != nil {

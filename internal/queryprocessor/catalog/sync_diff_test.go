@@ -288,7 +288,7 @@ func TestScheduleLiquidationsCountTheTimesOfTheRuleThatEnds(t *testing.T) {
 		if s, ok := c.old.Get(); ok {
 			old.put(t, &s, "s")
 		}
-		got, err := ScheduleLiquidations(old.get, []logentry.Mutation{put(c.next), logentry.TablePut{Key: NameKey(PublicID, "s"), Value: []byte{1}}})
+		got, err := ScheduleLiquidations(old.get, old.scan, []logentry.Mutation{put(c.next), logentry.TablePut{Key: NameKey(PublicID, "s"), Value: []byte{1}}})
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
@@ -297,11 +297,40 @@ func TestScheduleLiquidationsCountTheTimesOfTheRuleThatEnds(t *testing.T) {
 		}
 	}
 	bad := memState{string(DescriptorKey(4)): {0xff}}
-	if _, err := ScheduleLiquidations(bad.get, []logentry.Mutation{put(base)}); err == nil {
+	if _, err := ScheduleLiquidations(bad.get, bad.scan, []logentry.Mutation{put(base)}); err == nil {
 		t.Error("the liquidations over a definition that does not decode succeeded, want an error")
 	}
-	if _, err := ScheduleLiquidations(memState{}.get, []logentry.Mutation{logentry.TablePut{Key: DescriptorKey(4), Value: []byte{0xff}}}); err == nil || !strings.Contains(err.Error(), "object 4") {
+	if _, err := ScheduleLiquidations(memState{}.get, memState{}.scan, []logentry.Mutation{logentry.TablePut{Key: DescriptorKey(4), Value: []byte{0xff}}}); err == nil || !strings.Contains(err.Error(), "object 4") {
 		t.Errorf("the liquidations over a put value that does not peek = %v, want error naming object 4", err)
+	}
+}
+
+func TestScanSchedulesReturnsOnlySchedulesAndReportsErrors(t *testing.T) {
+	s1 := newSchedule(4)
+	s2 := newSchedule(7)
+	state := memState{}
+	state.apply(t, mustBootstrap(t))
+	state.put(t, NewStream(2), "st")
+	state.put(t, s1, "sc1")
+	state.put(t, accounts(t, 5), "tb")
+	state.put(t, s2, "sc2")
+
+	var got []ObjectID
+	if err := ScanSchedules(state.scan, func(id ObjectID, s *Schedule) error {
+		if s.ID != id {
+			t.Fatalf("ScanSchedules passed id %d with schedule ID %d", id, s.ID)
+		}
+		got = append(got, id)
+		return nil
+	}); err != nil {
+		t.Fatalf("ScanSchedules: %v", err)
+	}
+	if !reflect.DeepEqual(got, []ObjectID{4, 7}) {
+		t.Fatalf("ScanSchedules IDs = %v, want [4 7]", got)
+	}
+	bad := memState{string(DescriptorKey(9)): {0xff}}
+	if err := ScanSchedules(bad.scan, func(ObjectID, *Schedule) error { return nil }); err == nil || !strings.Contains(err.Error(), "object 9") {
+		t.Fatalf("ScanSchedules on corrupt descriptor = %v, want error naming object 9", err)
 	}
 }
 

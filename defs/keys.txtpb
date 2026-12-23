@@ -360,6 +360,13 @@ kinds {
   description: "The state of the operational controls of the instance. The instance has at most one key of this kind. No key means that no control is set"
   class: KEY_CLASS_CATALOG
 }
+kinds {
+  name: "database_id"
+  tag: "24"
+  value: "The 16-byte UUID identifying this database instance"
+  description: "The instance ID written when the database is initialized, restored, or cloned. Stored as data so catalog synchronization does not copy it from Meta to Data Shards"
+  class: KEY_CLASS_DATA
+}
 retired: "reclaim"
 retired: "columnar_tombstone"
 retired: "columnar_seq"

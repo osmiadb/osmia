@@ -114,6 +114,12 @@ commands {
   description: "Restore from a backup to any point in time"
 }
 commands {
+  name: "clone"
+  kind: KIND_LOCAL
+  server_state: "Live server or stopped directory; writes into a new directory"
+  description: "Clone an instance into a new directory with background work paused"
+}
+commands {
   name: "create-admin-token"
   kind: KIND_LOCAL
   server_state: "Must be stopped"

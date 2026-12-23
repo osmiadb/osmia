@@ -191,7 +191,7 @@ func (e ExitCode) Meaning() string { return e.f.meaning }
 
 // Commands returns every command, in the order of the list.
 func Commands() []Command {
-	return []Command{CommandSql, CommandMigrateUp, CommandMigrateStatus, CommandSchemaInspect, CommandJobs, CommandJobsWait, CommandDlqRedrive, CommandDlqDelete, CommandClusterAdd, CommandClusterRemove, CommandClusterTransferLeader, CommandClusterPinTenant, CommandClusterUnpinTenant, CommandClusterAddLearner, CommandClusterRemoveLearner, CommandFinalize, CommandStatus, CommandUpgradeCheck, CommandRestore, CommandCreateAdminToken, CommandMigrateDiff, CommandMigrateNew, CommandMigrateRebase, CommandMigrateValidate, CommandAuthKeygen, CommandAuthSync, CommandVersion, CommandReady, CommandHelp}
+	return []Command{CommandSql, CommandMigrateUp, CommandMigrateStatus, CommandSchemaInspect, CommandJobs, CommandJobsWait, CommandDlqRedrive, CommandDlqDelete, CommandClusterAdd, CommandClusterRemove, CommandClusterTransferLeader, CommandClusterPinTenant, CommandClusterUnpinTenant, CommandClusterAddLearner, CommandClusterRemoveLearner, CommandFinalize, CommandStatus, CommandUpgradeCheck, CommandRestore, CommandClone, CommandCreateAdminToken, CommandMigrateDiff, CommandMigrateNew, CommandMigrateRebase, CommandMigrateValidate, CommandAuthKeygen, CommandAuthSync, CommandVersion, CommandReady, CommandHelp}
 }
 
 // Options returns every common option, in the order of the list.
@@ -220,6 +220,7 @@ var (
 	CommandStatus                = Command{f: commandFields{name: "status", words: []string{"status"}, arguments: nil, kind: CommandKindLocal, serverState: "Running or stopped", description: "Show the disk format, the finalize state, and the releases to which the data can go back"}}
 	CommandUpgradeCheck          = Command{f: commandFields{name: "upgrade-check", words: []string{"upgrade-check"}, arguments: nil, kind: CommandKindLocal, serverState: "Stopped (or a copy of the data)", description: "Check, without a change to the data, whether the data can move to a new binary"}}
 	CommandRestore               = Command{f: commandFields{name: "restore", words: []string{"restore"}, arguments: nil, kind: CommandKindLocal, serverState: "Restores into a new directory", description: "Restore from a backup to any point in time"}}
+	CommandClone                 = Command{f: commandFields{name: "clone", words: []string{"clone"}, arguments: nil, kind: CommandKindLocal, serverState: "Live server or stopped directory; writes into a new directory", description: "Clone an instance into a new directory with background work paused"}}
 	CommandCreateAdminToken      = Command{f: commandFields{name: "create-admin-token", words: []string{"create-admin-token"}, arguments: nil, kind: CommandKindLocal, serverState: "Must be stopped", description: "Issue a new `admin` token when the token is lost"}}
 	CommandMigrateDiff           = Command{f: commandFields{name: "migrate diff", words: []string{"migrate", "diff"}, arguments: []string{"<name>"}, kind: CommandKindFiles, serverState: "", description: "Write a migration file from the difference with the schema declaration"}}
 	CommandMigrateNew            = Command{f: commandFields{name: "migrate new", words: []string{"migrate", "new"}, arguments: []string{"<name>"}, kind: CommandKindFiles, serverState: "", description: "Make an empty file to write by hand"}}

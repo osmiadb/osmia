@@ -132,6 +132,8 @@ func rpcName(procedure string) dberr.Msg {
 		return dberr.Sprintf("ControlJob")
 	case osmiav1connect.DatabaseServiceGetServerInfoProcedure:
 		return dberr.Sprintf("GetServerInfo")
+	case osmiav1connect.DatabaseServiceCloneProcedure:
+		return dberr.Sprintf("Clone")
 	case osmiav1connect.TestServiceAdvanceClockProcedure:
 		return dberr.Sprintf("AdvanceClock")
 	case osmiav1connect.TestServiceFreezeClockProcedure:

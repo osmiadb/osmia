@@ -153,6 +153,8 @@ var nothingDiskFullClasses = statements.NewTable(statements.Cases[DiskFullClass]
 	ResumeSchedule:         DiskFullRejectClient,
 	PauseOutbox:            DiskFullRejectClient,
 	ResumeOutbox:           DiskFullRejectClient,
+	PauseBackground:        DiskFullRejectClient,
+	ResumeBackground:       DiskFullRejectClient,
 	DropOutbox:             DiskFullRejectClient,
 	KillQuery:              DiskFullRejectClient,
 	AlterCluster:           DiskFullRejectClient,

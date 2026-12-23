@@ -625,4 +625,27 @@ message ControlState {
   // Whether PAUSE OUTBOX paused the delivery of the events of EMIT ASYNC
   // INTO, and RESUME OUTBOX has not resumed it.
   bool outbox_paused = 1;
+  // Whether PAUSE BACKGROUND or --quiesce paused the autonomous background
+  // work of the instance, and RESUME BACKGROUND has not resumed it.
+  //
+  // Skip: an old binary does not read this field and drops it if it writes
+  // ControlState again, which is acceptable because the old binary does not
+  // implement instance-wide background quiesce.
+  bool background_paused = 2;
+  // The commit time of the last RESUME BACKGROUND that switched
+  // background_paused from true to false, in microseconds since the Unix
+  // epoch. Unset when background_paused has never been resumed.
+  //
+  // Skip: an old binary does not read this field and drops it if it writes
+  // ControlState again, which is acceptable because the old binary does not
+  // implement instance-wide background quiesce.
+  optional int64 schedule_resume_micros = 3;
+  // The commit time of the transition that set background_paused to true,
+  // in microseconds since the Unix epoch. Unset while background_paused is
+  // false.
+  //
+  // Skip: an old binary does not read this field and drops it if it writes
+  // ControlState again, which is acceptable because the old binary does not
+  // implement instance-wide background quiesce.
+  optional int64 background_paused_at_micros = 4;
 }

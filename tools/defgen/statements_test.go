@@ -21,11 +21,11 @@ func TestGeneratesACaseForEachStatement(t *testing.T) {
 	}
 	src := string(want["internal/gen/defs/statements/zz_generated.go"])
 	for _, line := range []string{
-		"const Count = 72\n",
+		"const Count = 74\n",
 		"\tKillSession            V\n\tBegin                  V\n",
-		"\t\t68: c.KillSession,\n\t\t69: c.Begin,\n",
-		"\tcase 68:\n\t\treturn c.KillSession\n\tcase 69:\n\t\treturn c.Begin\n",
-		"= Kind{68} // KILL SESSION\n",
+		"\t\t70: c.KillSession,\n\t\t71: c.Begin,\n",
+		"\tcase 70:\n\t\treturn c.KillSession\n\tcase 71:\n\t\treturn c.Begin\n",
+		"= Kind{70} // KILL SESSION\n",
 		"\t{name: \"KILL SESSION\", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},\n",
 		"\t{name: \"INSERT\", class: Class{2}, hasMatchedCount: true, hasChangedCount: true, hasControlCount: false},\n",
 		"\t{name: \"SELECT\", class: Class{1}, hasMatchedCount: true, hasChangedCount: false, hasControlCount: false},\n",

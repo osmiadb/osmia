@@ -256,6 +256,8 @@ func TestStatementsAllClassificationCoverage(t *testing.T) {
 		ResumeSchedule:         stmtCase{mode: modeControl, action: controlResumeTarget{object: syntax.ControlSchedule}, want: bind.DiskFullRejectClient},
 		PauseOutbox:            stmtCase{mode: modeControl, action: controlPauseOutbox{}, want: bind.DiskFullAdmitClient},
 		ResumeOutbox:           stmtCase{mode: modeControl, action: controlResumeOutbox{}, want: bind.DiskFullRejectClient},
+		PauseBackground:        stmtCase{mode: modeUnimplemented},
+		ResumeBackground:       stmtCase{mode: modeUnimplemented},
 		DropOutbox:             stmtCase{mode: modeControl, action: controlDropOutbox{}, want: bind.DiskFullAdmitClient},
 		KillQuery:              stmtCase{mode: modeUnimplemented},
 		AlterCluster:           stmtCase{mode: modeUnimplemented},

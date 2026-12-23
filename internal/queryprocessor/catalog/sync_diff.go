@@ -246,7 +246,7 @@ type ScheduleLiquidation struct {
 // the scheduled times of each rule that passed while it was in force, and
 // that no tick took, are counted in the entry that ends the rule, also when
 // a shard catches up by the difference of two catalogs.
-func ScheduleLiquidations(old Get, mutations []logentry.Mutation) ([]ScheduleLiquidation, error) {
+func ScheduleLiquidations(old Get, _ Scan, mutations []logentry.Mutation) ([]ScheduleLiquidation, error) {
 	var out []ScheduleLiquidation
 	for _, m := range mutations {
 		put, ok := m.(logentry.TablePut)

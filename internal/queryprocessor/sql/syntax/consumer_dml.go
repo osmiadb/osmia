@@ -101,6 +101,8 @@ var settleDelayModes = statements.NewTable(statements.Cases[settleDelayMode]{
 	ResumeSchedule:         settleDelayNone,
 	PauseOutbox:            settleDelayNone,
 	ResumeOutbox:           settleDelayNone,
+	PauseBackground:        settleDelayNone,
+	ResumeBackground:       settleDelayNone,
 	DropOutbox:             settleDelayNone,
 	KillQuery:              settleDelayNone,
 	AlterCluster:           settleDelayNone,

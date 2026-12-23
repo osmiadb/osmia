@@ -15,7 +15,7 @@
   * `osmia migrate status`：[`osmia migrate status`](migrations.ja.md#osmia-migrate-status)
   * `osmia schema inspect`：[`osmia schema inspect`](migrations.ja.md#osmia-schema-inspect)
   * `osmia export`、`osmia import`：[`osmia export` と `osmia import`](#osmia-export-と-osmia-import)（マイグレーションを作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
-  * `osmia clone --from <アドレス>`：[`osmia clone`](#osmia-clone)（バックアップと復元を作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
+  * `osmia clone --from <アドレス>`：[`osmia clone`](#osmia-clone)
   * `osmia jobs`、`osmia jobs wait`：[ジョブ](jobs.ja.md)
   * `osmia dlq redrive`：[再投入](consumers.ja.md#再投入)
   * `osmia dlq delete`：[削除](consumers.ja.md#削除)
@@ -31,7 +31,7 @@
 * 各コマンドの仕様は、次の節にある。
   * `osmia status`、`osmia upgrade-check`：[アップグレード](operations.ja.md#アップグレード)
   * `osmia restore`：[バックアップと復元](operations.ja.md#バックアップと復元)
-  * `osmia clone`：[`osmia clone`](#osmia-clone)（`--from` にサーバーアドレスまたは停止中データディレクトリを取り、`--data-dir` に静止状態の新しいデータディレクトリを作る。バックアップと復元を作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
+  * `osmia clone`：[`osmia clone`](#osmia-clone)（`--from` にサーバーアドレスまたは停止中データディレクトリを取り、`--data-dir` に静止状態の新しいデータディレクトリを作る）
   * `osmia create-admin-token`：[最初の管理者](security.ja.md#最初の管理者)
 
 * バックアップからの任意時点への完全な復元は `osmia restore` で行い、`--backup-url` を経由せずに稼働中サーバーまたは停止中データディレクトリから静止状態（`background_paused = TRUE`）の独立インスタンスを丸ごと複製する用途には [`osmia clone`](#osmia-clone) を使う。稼働中のサーバーから定義・マイグレーションの記録・テーブルの行を空の DB へ論理的に写す用途、および一時復元・複製したインスタンスから特定のテナントだけを書き出して稼働中の DB へ上書き復元する用途には [`osmia export` と `osmia import`](#osmia-export-と-osmia-import) を使い、アドホックなクエリ結果の抽出には [`osmia sql --format json`](#osmia-sql) を使う。`osmia schema inspect` が出力するのは定義だけであり、行とイベントは出力しない。
@@ -230,7 +230,7 @@ osmia clone --from ./osmia-data --data-dir ./osmia-investigate
 バックアップストレージ（`--backup-url`）を介さずに、稼働中のサーバーまたは停止中のデータディレクトリから物理チェックポイントと WAL を写し、**新しい DB ID・単一ノード構成・`background_paused = TRUE`・トークンとトークン発行元が空**の独立したデータディレクトリを作成する（[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)）。トークン（`system.tokens`）とトークン発行元（`system.token_issuers`）は複製先で空に初期化されるため、元の環境の認証情報が複製先で通ることはなく、認証有効で起動したときは[最初の管理者](security.ja.md#最初の管理者)の規則で新しい `admin` トークンを登録したうえで [`osmia auth sync`](#osmia-auth) によりその環境の認証マニフェスト（`auth.toml`）を同期できる。可視化済みの Stream・Queue イベント、Consumer・Queue の配信位置、DLQ を含む全データとスキーマはそのまま複製され、起動後に [`RESUME BACKGROUND`](operations.ja.md#バックグラウンドの静止と複製) を実行するまで自律バックグラウンド処理は一切走らない（`OP-4`）。
 
 * `--from <値>` と `--data-dir <新しいディレクトリ>` を必須とする。`<新しいディレクトリ>` がすでに存在し空でない場合は、既存のデータを壊さないため終了コード `1` で失敗する。失敗した複製は起動可能なデータを `--data-dir` に残さない。
-* `--from` が `<host>:<port>` 形式の接続先アドレスである場合は、[リモート操作コマンド共通](#リモート操作コマンド共通)の接続・TLS・`--token` オプションを使って接続し（`admin` ロールを要し、`--tenant` または `--fence-token` の指定は終了コード `3` のエラー）、稼働中のサーバーを止めずに全シャードの整合チェックポイントと追従 WAL を取得する。`--from` がローカルパス（`/`、`.`、`..` を含むか既存のディレクトリパス）である場合は、コピー元でサーバーが起動していないこと（データディレクトリロックが取得できること）を確かめてオフライン複製する。
+* `--from` が `/` を含まない `<host>:<port>` 形式（ホストが空でなく、ポートが `1`〜`65535` の整数）の接続先アドレスであるかをローカルパス判定より先に検査し、該当する場合は[リモート操作コマンド共通](#リモート操作コマンド共通)の接続・TLS・`--token` オプションを使って接続し（`admin` ロールを要し、`--tenant` または `--fence-token` の指定は終了コード `3` のエラー）、稼働中のサーバーを止めずに全シャードの整合チェックポイントと追従 WAL を取得する。それに該当せず、`/`、`.`、`..` を含むか既存のディレクトリパスである場合はローカルパスとして扱い、コピー元でサーバーが起動していないこと（データディレクトリロックが取得できること）を確かめてオフライン複製する（`<host>:<port>` と同じ名前のローカルディレクトリを指定する場合は `./` を付ける）。どちらにも該当しない場合は終了コード `3` のエラーとする。
 
 ## `osmia ready`
 

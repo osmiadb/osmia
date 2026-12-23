@@ -64,6 +64,7 @@ func readServer(c *Context, yield func(row systemviews.ServerRow[types.Value]) e
 		InMemory:              types.BoolValue(c.Server.InMemory),
 		MemoryLimitBytes:      limit,
 		OutboxPaused:          types.BoolValue(control.OutboxPaused),
+		BackgroundPaused:      types.BoolValue(control.BackgroundPaused),
 	})
 }
 

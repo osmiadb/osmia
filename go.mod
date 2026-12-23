@@ -24,6 +24,19 @@ require (
 	connectrpc.com/otelconnect v0.11.0 // indirect
 	github.com/Microsoft/go-winio v0.6.3 // indirect
 	github.com/antlr4-go/antlr/v4 v4.13.1 // indirect
+	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.8.2 // indirect
+	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.17 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.20 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.20 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.20 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.32 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.11.21 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.20 // indirect
+	github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.21.2 // indirect
+	github.com/aws/aws-sdk-go-v2/service/signin v1.16.3 // indirect
+	github.com/aws/aws-sdk-go-v2/service/sso v1.41.3 // indirect
+	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.3 // indirect
+	github.com/aws/aws-sdk-go-v2/service/sts v1.57.3 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bufbuild/buf v1.74.0 // indirect
 	github.com/bufbuild/protoplugin v0.0.0-20260414125817-25d1d281b46b // indirect
@@ -95,6 +108,11 @@ tool (
 
 require (
 	connectrpc.com/connect/v2 v2.0.2
+	github.com/aws/aws-sdk-go-v2 v1.51.2
+	github.com/aws/aws-sdk-go-v2/config v1.34.3
+	github.com/aws/aws-sdk-go-v2/credentials v1.22.3
+	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.3
+	github.com/aws/smithy-go v1.32.0
 	github.com/bufbuild/protocompile v0.14.2-0.20261013160345-b79bfe2f85df
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/klauspost/compress v1.20.5

@@ -83,7 +83,7 @@ func run() serverexitcodes.Item {
 	// keeps running when it cannot write a log line, and the logger records
 	// the failure.
 	halter := halt.New(logger, os.Exit)
-	err = boot.Run(ctx, server.Deps{Config: cfg, Logger: logger, Clock: clock.Real{}, Halt: halter, MemoryLimit: limit})
+	err = boot.Run(ctx, server.Deps{Config: cfg, Logger: logger, Clock: clock.Real{}, Halt: halter, MemoryLimit: limit, LookupEnv: os.LookupEnv})
 	if _, ok := errors.AsType[*server.StartupError](err); ok {
 		return startupFailed(ctx, logger, err)
 	} else if err != nil {

@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -107,6 +108,114 @@ func WalSegmentKey(shard ids.ShardID, firstLSN, lastLSN logentry.LSN) (ObjectKey
 		return ObjectKey{}, fmt.Errorf("backup WAL segment key: last LSN %d is before first LSN %d", lastLSN, firstLSN)
 	}
 	return ObjectKey{s: fmt.Sprintf("shards/%s/wal/%020d-%020d.wal", shard, firstLSN, lastLSN)}, nil
+}
+
+// ParseObjectKey parses a canonical backup object key produced by MarkerKey,
+// WatermarksKey, ObjectBlobKey, BaseManifestKey, or WalSegmentKey.
+func ParseObjectKey(s string) (ObjectKey, error) {
+	if s == "marker" {
+		return MarkerKey(), nil
+	}
+	if rest, ok := strings.CutPrefix(s, "watermarks/"); ok {
+		writerStr, hasSuffix := strings.CutSuffix(rest, ".pb")
+		if !hasSuffix {
+			return ObjectKey{}, errors.New("backup object key: unrecognized format")
+		}
+		writer, err := ParseWriterID(writerStr)
+		if err != nil {
+			return ObjectKey{}, errors.New("backup object key: invalid writer ID")
+		}
+		return WatermarksKey(writer)
+	}
+	if rest, ok := strings.CutPrefix(s, "shards/"); ok {
+		shardStr, tail, ok := strings.Cut(rest, "/")
+		if !ok {
+			return ObjectKey{}, errors.New("backup object key: unrecognized format")
+		}
+		shard := ids.ShardID(shardStr)
+		if !shardmap.IsValidShardID(shard) {
+			return ObjectKey{}, errors.New("backup object key: invalid shard ID")
+		}
+		if hexStr, ok := strings.CutPrefix(tail, "objects/"); ok {
+			digest, ok := decodeLowerHex32(hexStr)
+			if !ok {
+				return ObjectKey{}, errors.New("backup object key: invalid object digest")
+			}
+			return ObjectBlobKey(shard, digest)
+		}
+		if baseRest, ok := strings.CutPrefix(tail, "bases/"); ok {
+			dir, hasSuffix := strings.CutSuffix(baseRest, "/manifest.pb")
+			if !hasSuffix {
+				return ObjectKey{}, errors.New("backup object key: unrecognized format")
+			}
+			lsnStr, genStr, ok := strings.Cut(dir, "-")
+			if !ok || len(lsnStr) != 20 || len(genStr) != 10 {
+				return ObjectKey{}, errors.New("backup object key: invalid base manifest path")
+			}
+			lsn, ok := parseFixedUint(lsnStr)
+			if !ok {
+				return ObjectKey{}, errors.New("backup object key: invalid base checkpoint LSN")
+			}
+			gen, ok := parseFixedUint(genStr)
+			if !ok || gen > uint64(MaxBaseGen) {
+				return ObjectKey{}, errors.New("backup object key: invalid base generation")
+			}
+			return BaseManifestKey(shard, logentry.LSN(lsn), BaseGen(gen))
+		}
+		if walRest, ok := strings.CutPrefix(tail, "wal/"); ok {
+			span, hasSuffix := strings.CutSuffix(walRest, ".wal")
+			if !hasSuffix {
+				return ObjectKey{}, errors.New("backup object key: unrecognized format")
+			}
+			firstStr, lastStr, ok := strings.Cut(span, "-")
+			if !ok || len(firstStr) != 20 || len(lastStr) != 20 {
+				return ObjectKey{}, errors.New("backup object key: invalid WAL segment path")
+			}
+			firstLSN, ok := parseFixedUint(firstStr)
+			if !ok {
+				return ObjectKey{}, errors.New("backup object key: invalid WAL first LSN")
+			}
+			lastLSN, ok := parseFixedUint(lastStr)
+			if !ok {
+				return ObjectKey{}, errors.New("backup object key: invalid WAL last LSN")
+			}
+			return WalSegmentKey(shard, logentry.LSN(firstLSN), logentry.LSN(lastLSN))
+		}
+	}
+	return ObjectKey{}, errors.New("backup object key: unrecognized format")
+}
+
+func parseFixedUint(s string) (uint64, bool) {
+	var val uint64
+	for i := range len(s) {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := uint64(c - '0')
+		if val > (math.MaxUint64-d)/10 {
+			return 0, false
+		}
+		val = val*10 + d
+	}
+	return val, true
+}
+
+func decodeLowerHex32(s string) ([32]byte, bool) {
+	var out [32]byte
+	if len(s) != 64 {
+		return out, false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return out, false
+		}
+	}
+	if _, err := hex.Decode(out[:], []byte(s)); err != nil {
+		return out, false
+	}
+	return out, true
 }
 
 func validateBaseFilePath(p string) error {

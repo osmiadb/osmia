@@ -65,6 +65,7 @@ type FS interface {
 	Lock(name string) (io.Closer, error)
 	// Statfs returns the space of the disk that holds name.
 	Statfs(name string) (DiskSpace, error)
+	RootOpener
 }
 
 // File is an open file. Read and Write start at the beginning of the file,

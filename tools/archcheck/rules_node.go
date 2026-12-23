@@ -234,4 +234,12 @@ var nodeComponents = map[string]Component{
 		MayUse:     []string{"format/logentry"},
 		MayTestUse: []string{"journal"},
 	},
+	"backup/objstore": {
+		MayUse: []string{
+			"format/backupfmt",
+		},
+		MayTestUse: []string{
+			"format/logentry",
+		},
+	},
 }

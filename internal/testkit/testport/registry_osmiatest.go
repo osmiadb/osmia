@@ -80,6 +80,8 @@ var registry = []Entry{
 	{Name: BatchHoldAll, GoIdent: "BatchHoldAll", Kind: PortDiskFault, Description: "Each batch waits after its reads and before the check of its conflicts, as batches whose reads are slow would"},
 	{Name: OutboxAckHold, GoIdent: "OutboxAckHold", Kind: PortDiskFault, Description: "The delivery of the outboxes waits after the receiver stored a group of events of `EMIT ASYNC INTO` and before the sender removes them from its outbox, while the fault is on, as a sender whose disk stalls there would"},
 	{Name: DiskSpace, GoIdent: "DiskSpace", Kind: PortDiskFault, Description: "Controls simulated free space and capacity limits on the data directory through the space control request"},
+	{Name: BackupDestinationUnreachable, GoIdent: "BackupDestinationUnreachable", Kind: PortNetworkFault, Description: "Makes backup object store operations fail as if the backup destination cannot be reached"},
+	{Name: BackupDestinationConflict409, GoIdent: "BackupDestinationConflict409", Kind: PortNetworkFault, Description: "Makes backup object store conditional creates fail with HTTP 409 conflict semantics"},
 	{Name: DiskFullAllowsWrites, GoIdent: "DiskFullAllowsWrites", Kind: PortDefect, Description: "Allows writes marked DiskFullRejectClient to commit while the disk is below disk_write_stop_bytes"},
 	{Name: DiskFullBlocksReclaim, GoIdent: "DiskFullBlocksReclaim", Kind: PortDefect, Description: "Rejects writes marked DiskFullAdmitClient with DISK_FULL while the disk is below disk_write_stop_bytes"},
 	{Name: ServeTwice, GoIdent: "ServeTwice", Kind: PortDefect, Description: "The server begins to serve a second time after it began to serve"},

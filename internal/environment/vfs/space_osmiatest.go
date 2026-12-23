@@ -388,7 +388,10 @@ func (s *SpaceFS) Create(name string) (File, error) {
 	if err != nil {
 		return nil, err
 	}
-	clean := filepath.Clean(name)
+	return s.trackCreate(filepath.Clean(name), file), nil
+}
+
+func (s *SpaceFS) trackCreate(clean string, file File) File {
 	sf := &spaceFile{s: s, file: file, path: clean}
 	s.mu.Lock()
 	if s.walked {
@@ -401,7 +404,7 @@ func (s *SpaceFS) Create(name string) (File, error) {
 		s.addPreOpenLocked(sf)
 	}
 	s.mu.Unlock()
-	return sf, nil
+	return sf
 }
 
 func (s *SpaceFS) Open(name string) (File, error) {
@@ -409,16 +412,7 @@ func (s *SpaceFS) Open(name string) (File, error) {
 	if err != nil {
 		return nil, err
 	}
-	clean := filepath.Clean(name)
-	sf := &spaceFile{s: s, file: file, path: clean}
-	s.mu.Lock()
-	if s.walked {
-		sf.inode = s.registerExistingLocked(clean, file)
-	} else {
-		s.addPreOpenLocked(sf)
-	}
-	s.mu.Unlock()
-	return sf, nil
+	return s.trackOpen(filepath.Clean(name), file), nil
 }
 
 func (s *SpaceFS) OpenReadWrite(name string) (File, error) {
@@ -426,7 +420,10 @@ func (s *SpaceFS) OpenReadWrite(name string) (File, error) {
 	if err != nil {
 		return nil, err
 	}
-	clean := filepath.Clean(name)
+	return s.trackOpen(filepath.Clean(name), file), nil
+}
+
+func (s *SpaceFS) trackOpen(clean string, file File) File {
 	sf := &spaceFile{s: s, file: file, path: clean}
 	s.mu.Lock()
 	if s.walked {
@@ -435,7 +432,7 @@ func (s *SpaceFS) OpenReadWrite(name string) (File, error) {
 		s.addPreOpenLocked(sf)
 	}
 	s.mu.Unlock()
-	return sf, nil
+	return sf
 }
 
 func (s *SpaceFS) OpenDir(name string) (Dir, error) { return s.fs.OpenDir(name) }
@@ -446,7 +443,11 @@ func (s *SpaceFS) Remove(name string) error {
 	if err := s.fs.Remove(name); err != nil {
 		return err
 	}
-	clean := filepath.Clean(name)
+	s.trackRemove(filepath.Clean(name))
+	return nil
+}
+
+func (s *SpaceFS) trackRemove(clean string) {
 	s.mu.Lock()
 	if s.walked {
 		if ino, ok := s.byPath[clean]; ok {
@@ -460,27 +461,32 @@ func (s *SpaceFS) Remove(name string) error {
 		delete(s.preByPath, clean)
 	}
 	s.mu.Unlock()
-	return nil
 }
 
 func (s *SpaceFS) Rename(oldname, newname string) error {
-	oldClean := filepath.Clean(oldname)
-	newClean := filepath.Clean(newname)
 	if err := s.fs.Rename(oldname, newname); err != nil {
 		return err
 	}
+	newClean := filepath.Clean(newname)
+	s.trackRename(filepath.Clean(oldname), newClean, func() (fs.FileInfo, error) {
+		return s.fs.Stat(newClean)
+	})
+	return nil
+}
+
+func (s *SpaceFS) trackRename(oldClean, newClean string, statNew func() (fs.FileInfo, error)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if oldClean == newClean {
-		return nil
+		return
 	}
 	if !s.walked {
 		s.renamePreOpenLocked(oldClean, newClean)
-		return nil
+		return
 	}
 	if ino, ok := s.byPath[oldClean]; ok {
 		if dst, exists := s.byPath[newClean]; exists && dst == ino {
-			return nil
+			return
 		}
 		if dst, exists := s.byPath[newClean]; exists && dst != ino {
 			s.unlinkInodeLocked(dst)
@@ -491,7 +497,7 @@ func (s *SpaceFS) Rename(oldname, newname string) error {
 		} else {
 			s.unlinkInodeLocked(ino)
 		}
-		return nil
+		return
 	}
 	// If oldname was not in byPath and newname is inside root, check whether a
 	// file moved in from outside root or whether a directory subtree moved.
@@ -516,10 +522,10 @@ func (s *SpaceFS) Rename(oldname, newname string) error {
 				s.unlinkInodeLocked(ino)
 			}
 		}
-		return nil
+		return
 	}
 	if s.inRootLocked(newClean) && !s.inRootLocked(oldClean) {
-		if fi, err := s.fs.Stat(newClean); err == nil && !fi.IsDir() {
+		if fi, err := statNew(); err == nil && !fi.IsDir() {
 			if dst, exists := s.byPath[newClean]; exists {
 				s.unlinkInodeLocked(dst)
 			}
@@ -528,7 +534,6 @@ func (s *SpaceFS) Rename(oldname, newname string) error {
 			s.addUsedLocked(fi.Size())
 		}
 	}
-	return nil
 }
 
 func (s *SpaceFS) renamePreOpenLocked(oldClean, newClean string) {
@@ -580,21 +585,26 @@ func (s *SpaceFS) Link(oldname, newname string) error {
 	if err := s.fs.Link(oldname, newname); err != nil {
 		return err
 	}
-	oldClean := filepath.Clean(oldname)
 	newClean := filepath.Clean(newname)
+	s.trackLink(filepath.Clean(oldname), newClean, func() (fs.FileInfo, error) {
+		return s.fs.Stat(newClean)
+	})
+	return nil
+}
+
+func (s *SpaceFS) trackLink(oldClean, newClean string, statNew func() (fs.FileInfo, error)) {
 	s.mu.Lock()
 	if s.walked && s.inRootLocked(newClean) && s.byPath[newClean] == nil {
 		if ino, ok := s.byPath[oldClean]; ok {
 			ino.links++
 			s.byPath[newClean] = ino
-		} else if fi, err := s.fs.Stat(newClean); err == nil && !fi.IsDir() {
+		} else if fi, err := statNew(); err == nil && !fi.IsDir() {
 			ino := &spaceInode{size: fi.Size(), links: 1}
 			s.byPath[newClean] = ino
 			s.addUsedLocked(fi.Size())
 		}
 	}
 	s.mu.Unlock()
-	return nil
 }
 
 func (s *SpaceFS) List(name string) ([]string, error) { return s.fs.List(name) }
@@ -616,6 +626,12 @@ func (s *SpaceFS) Lock(name string) (io.Closer, error) {
 }
 
 func (s *SpaceFS) Statfs(name string) (DiskSpace, error) {
+	return s.statfsWith(filepath.Clean(name), func() (DiskSpace, error) {
+		return s.fs.Statfs(name)
+	})
+}
+
+func (s *SpaceFS) statfsWith(clean string, baseStatfs func() (DiskSpace, error)) (DiskSpace, error) {
 	s.mu.Lock()
 	override := s.override
 	switch ov := override.(type) {
@@ -623,7 +639,7 @@ func (s *SpaceFS) Statfs(name string) (DiskSpace, error) {
 		if !s.walked {
 			root := s.root
 			if root == "" {
-				root = filepath.Clean(name)
+				root = clean
 			}
 			if err := s.walkLocked(root); err != nil {
 				s.mu.Unlock()
@@ -641,7 +657,7 @@ func (s *SpaceFS) Statfs(name string) (DiskSpace, error) {
 	}
 	s.mu.Unlock()
 
-	base, err := s.fs.Statfs(name)
+	base, err := baseStatfs()
 	switch ov := override.(type) {
 	case spaceAvail:
 		if err != nil && !errors.Is(err, errors.ErrUnsupported) {

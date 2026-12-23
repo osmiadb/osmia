@@ -190,11 +190,12 @@ func (t *Tracker) CheckOutcomes(ops []history.Op, findings *checkcore.Findings) 
 }
 
 // committedTwice reports whether the commits at of the marker of operation i,
-// which has no key group, are more than its sends can make: a single send
-// commits once, and the resends of a reuse probe commit again only after a
-// reset of the record (committedWithoutReset).
+// which has no key group, are more than its sends can make: each send that can
+// have committed (CanCommitCount) commits at most once, and the resends of a
+// reuse probe commit again only after a reset of the record
+// (committedWithoutReset).
 func (t *Tracker) committedTwice(ops []history.Op, i int, at []logentry.LSN) bool {
-	if len(t.idem.Sends(ops, i)) == 1 {
+	if len(at) > t.idem.CanCommitCount(ops, i) {
 		return true
 	}
 	tenant, _ := ops[i].Request.Tenant.Get()

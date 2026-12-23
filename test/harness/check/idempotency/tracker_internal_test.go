@@ -1,6 +1,7 @@
 package idempotency
 
 import (
+	"cmp"
 	"testing"
 	"time"
 
@@ -137,6 +138,7 @@ func TestCheckOutcomesAttributesResendsOfAReuseProbe(t *testing.T) {
 		name    string
 		sends   []send
 		probe   bool
+		ttl     int64 // in seconds; 0 is 3600
 		commits []logentry.LSN
 		purged  bool // PURGE TENANT commits at LSN 5
 		want    int
@@ -147,13 +149,15 @@ func TestCheckOutcomesAttributesResendsOfAReuseProbe(t *testing.T) {
 		{name: "not a probe", sends: []send{{outcome: history.Fail}}, commits: []logentry.LSN{3}, want: 1},
 		{name: "succeeded send was replayed", probe: true, sends: []send{{outcome: history.OK, replayed: true}, {outcome: history.Fail}}, commits: []logentry.LSN{3}, want: 1},
 		{name: "committed again after PURGE TENANT", probe: true, sends: []send{{outcome: history.Unknown}, {outcome: history.OK}}, commits: []logentry.LSN{3, 7}, purged: true},
+		{name: "committed again after the TTL", probe: true, ttl: 4, sends: []send{{outcome: history.Unknown}, {outcome: history.OK}}, commits: []logentry.LSN{3, 7}},
 		{name: "committed twice without a reset", probe: true, sends: []send{{outcome: history.Unknown}, {outcome: history.OK}}, commits: []logentry.LSN{3, 7}, want: 2},
+		{name: "one send can have committed, two commits split by PURGE TENANT", probe: true, sends: []send{{outcome: history.Unknown}, {outcome: history.Fail}}, commits: []logentry.LSN{3, 7}, purged: true, want: 2},
 		{name: "one send committed twice", probe: true, sends: []send{{outcome: history.OK}}, commits: []logentry.LSN{3, 7}, purged: true, want: 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var ops []history.Op
 			for i, s := range c.sends {
-				req := history.ExecuteTxRequest{Key: opt.Some("k"), TTLSeconds: opt.Some[int64](3600)}
+				req := history.ExecuteTxRequest{Key: opt.Some("k"), TTLSeconds: opt.Some(cmp.Or(c.ttl, 3600))}
 				if c.probe {
 					req.Probe = opt.Some(history.KeyReuseExecuteTxProbe())
 				}

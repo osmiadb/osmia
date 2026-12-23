@@ -38,11 +38,14 @@ type recorder struct {
 	at func(events int)
 	// consumes are the records of the Consumers (consumerworker.go).
 	consumes []history.ConsumeRecord
-	// spaceWindows are the life-scoped DiskSpaceWindow marks recorded during
-	// the run. spaceMarks holds the matching VFS recording boundaries when
-	// mark is non-nil.
-	spaceWindows []history.DiskSpaceWindow
-	spaceMarks   []diskSpaceBoundary
+	// spaceWindows couples each life-scoped DiskSpaceWindow with its matching
+	// VFS recording boundaries so marks and boundaries stay paired atomically.
+	spaceWindows []recordedSpaceWindow
+}
+
+type recordedSpaceWindow struct {
+	window history.DiskSpaceWindow
+	marks  diskSpaceBoundary
 }
 
 type diskSpaceBoundary struct {
@@ -52,8 +55,10 @@ type diskSpaceBoundary struct {
 	ClearAck opt.Val[int]
 }
 
-// add records ev at the end of the history. It runs with mu held.
-func (r *recorder) add(ev history.Event) {
+// add records ev at the end of the history and returns a one-shot kill callback
+// to run after releasing r.mu when len(r.events) reaches killAt. It runs with
+// mu held.
+func (r *recorder) add(ev history.Event) func() {
 	ev.Index = len(r.events)
 	r.events = append(r.events, ev)
 	if r.mark != nil {
@@ -68,12 +73,15 @@ func (r *recorder) add(ev history.Event) {
 			r.sinkErr = fmt.Errorf("write event %d of the history: %w", ev.Index, err)
 		}
 	}
+	var killFn func()
 	if r.killAt > 0 && len(r.events) == r.killAt {
-		r.kill()
+		killFn = r.kill
+		r.killAt, r.kill = 0, nil
 	}
 	if r.at != nil {
 		r.at(len(r.events))
 	}
+	return killFn
 }
 
 // start records the start of an operation of worker that sends e, and
@@ -84,12 +92,16 @@ func (r *recorder) start(worker int, e logentry.Entry) (int, error) {
 		return 0, err
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	op := r.ops
 	r.ops++
-	r.add(history.Event{Op: op, Worker: worker, Kind: history.InvokeEntryEvent{Entry: *rec}})
-	if r.sinkErr != nil {
-		return 0, r.sinkErr
+	killFn := r.add(history.Event{Op: op, Worker: worker, Kind: history.InvokeEntryEvent{Entry: *rec}})
+	sinkErr := r.sinkErr
+	r.mu.Unlock()
+	if killFn != nil {
+		killFn()
+	}
+	if sinkErr != nil {
+		return 0, sinkErr
 	}
 	return op, nil
 }
@@ -98,12 +110,16 @@ func (r *recorder) start(worker int, e logentry.Entry) (int, error) {
 // server, and returns the number of the operation.
 func (r *recorder) request(worker int, req history.Request) (int, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	op := r.ops
 	r.ops++
-	r.add(history.Event{Op: op, Worker: worker, Kind: history.InvokeRequestEvent{Request: req}})
-	if r.sinkErr != nil {
-		return 0, r.sinkErr
+	killFn := r.add(history.Event{Op: op, Worker: worker, Kind: history.InvokeRequestEvent{Request: req}})
+	sinkErr := r.sinkErr
+	r.mu.Unlock()
+	if killFn != nil {
+		killFn()
+	}
+	if sinkErr != nil {
+		return 0, sinkErr
 	}
 	return op, nil
 }
@@ -112,17 +128,24 @@ func (r *recorder) request(worker int, req history.Request) (int, error) {
 // The worker records it before it sends it.
 func (r *recorder) step(op, worker int, s history.Step) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.add(history.Event{Op: op, Worker: worker, Kind: history.StepEvent{Step: s}})
-	return r.sinkErr
+	killFn := r.add(history.Event{Op: op, Worker: worker, Kind: history.StepEvent{Step: s}})
+	sinkErr := r.sinkErr
+	r.mu.Unlock()
+	if killFn != nil {
+		killFn()
+	}
+	return sinkErr
 }
 
 // answer records the end ev of the operation op of worker, which sent a
 // request.
 func (r *recorder) answer(op, worker int, end history.EndRequestEvent) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.add(history.Event{Op: op, Worker: worker, Kind: end})
+	killFn := r.add(history.Event{Op: op, Worker: worker, Kind: end})
+	r.mu.Unlock()
+	if killFn != nil {
+		killFn()
+	}
 }
 
 // end records the end of the operation op of worker. An error of the sink
@@ -136,8 +159,11 @@ func (r *recorder) end(op, worker int, o history.Outcome, lsn logentry.LSN, err 
 		end.Error = opt.Some(err.Error())
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.add(history.Event{Op: op, Worker: worker, Kind: end})
+	killFn := r.add(history.Event{Op: op, Worker: worker, Kind: end})
+	r.mu.Unlock()
+	if killFn != nil {
+		killFn()
+	}
 }
 
 func optString(s string) opt.Val[string] {
@@ -189,8 +215,10 @@ func (r *recorder) recordSpaceSet(life int, mark history.DiskSpaceMark) int {
 	if r.mark != nil {
 		bm.Set = opt.Some(r.mark())
 	}
-	r.spaceWindows = append(r.spaceWindows, history.DiskSpaceWindow{Life: life, SetMark: opt.Some(mark)})
-	r.spaceMarks = append(r.spaceMarks, bm)
+	r.spaceWindows = append(r.spaceWindows, recordedSpaceWindow{
+		window: history.DiskSpaceWindow{Life: life, SetMark: opt.Some(mark)},
+		marks:  bm,
+	})
 	return len(r.spaceWindows) - 1
 }
 
@@ -199,9 +227,9 @@ func (r *recorder) recordSpaceAck(idx int, mark history.DiskSpaceMark) {
 	defer r.mu.Unlock()
 	if idx >= 0 && idx < len(r.spaceWindows) {
 		mark.At = len(r.events)
-		r.spaceWindows[idx].AckMark = opt.Some(mark)
+		r.spaceWindows[idx].window.AckMark = opt.Some(mark)
 		if r.mark != nil {
-			r.spaceMarks[idx].Ack = opt.Some(r.mark())
+			r.spaceWindows[idx].marks.Ack = opt.Some(r.mark())
 		}
 	}
 }
@@ -211,9 +239,9 @@ func (r *recorder) recordSpaceClear(idx int, mark history.DiskSpaceMark) {
 	defer r.mu.Unlock()
 	if idx >= 0 && idx < len(r.spaceWindows) {
 		mark.At = len(r.events)
-		r.spaceWindows[idx].ClearMark = opt.Some(mark)
+		r.spaceWindows[idx].window.ClearMark = opt.Some(mark)
 		if r.mark != nil {
-			r.spaceMarks[idx].Clear = opt.Some(r.mark())
+			r.spaceWindows[idx].marks.Clear = opt.Some(r.mark())
 		}
 	}
 }
@@ -223,9 +251,9 @@ func (r *recorder) recordSpaceClearAck(idx int, mark history.DiskSpaceMark) {
 	defer r.mu.Unlock()
 	if idx >= 0 && idx < len(r.spaceWindows) {
 		mark.At = len(r.events)
-		r.spaceWindows[idx].ClearAckMark = opt.Some(mark)
+		r.spaceWindows[idx].window.ClearAckMark = opt.Some(mark)
 		if r.mark != nil {
-			r.spaceMarks[idx].ClearAck = opt.Some(r.mark())
+			r.spaceWindows[idx].marks.ClearAck = opt.Some(r.mark())
 		}
 	}
 }
@@ -233,7 +261,11 @@ func (r *recorder) recordSpaceClearAck(idx int, mark history.DiskSpaceMark) {
 func (r *recorder) diskSpaceWindows() []history.DiskSpaceWindow {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]history.DiskSpaceWindow(nil), r.spaceWindows...)
+	out := make([]history.DiskSpaceWindow, len(r.spaceWindows))
+	for i, rw := range r.spaceWindows {
+		out[i] = rw.window
+	}
+	return out
 }
 
 // errNoWait is why the outcome of an operation whose worker did not wait for

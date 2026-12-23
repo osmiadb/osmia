@@ -54,12 +54,14 @@ func DiskFullPurgeTenant(l TxLoad) string {
 }
 
 // DiskFullSetupOps builds the pre-injection setup operations for FaultDiskFull
-// variant 0: scratch reclaim tables, a seeded isolated tenant, and a CLRows
-// bulk insert into CLGlob followed by a Query gated on AwaitParts = 1 so
+// variant 0: scratch reclaim tables, a seeded isolated tenant, two deliverable
+// events on GqueueName for in-window and post-recovery Consume checks, and a
+// CLRows bulk insert into CLGlob followed by a Query gated on AwaitParts = 1 so
 // columnar sealing finishes before free disk space is dropped.
 func DiskFullSetupOps(l TxLoad, p *Planner, rng *rand.Rand) []TxOp {
 	purgeTn := DiskFullPurgeTenant(l)
 	clLo := CLBulkIDs + (p.Markers+1)*CLBulkSpan
+	evTag := p.Markers + 1
 	settle := QueryStepOp("", history.Step{
 		SQL:    "SELECT id FROM " + CLGlob + " WHERE id >= $p1 ORDER BY id LIMIT 1",
 		Params: []history.Value{history.Int64Value(clLo)},
@@ -76,6 +78,16 @@ func DiskFullSetupOps(l TxLoad, p *Planner, rng *rand.Rand) []TxOp {
 		})...),
 		ExecuteTxOp(purgeTn, p.MarkedIn(purgeTn, []history.Step{
 			{SQL: "INSERT INTO " + l.TenantTables[0] + " " + InsertColumns + " VALUES ($p1, $p2, NULL, $p3)", Params: []history.Value{history.Int64Value(UniqueKeys + 1), p.Writer(), history.Int64Value(StartAmount)}},
+		})...),
+		ExecuteTxOp("", p.Marked([]history.Step{
+			{
+				SQL:    "EMIT INTO " + GqueueName + " (type, payload) VALUES ($p1, $p2)",
+				Params: []history.Value{history.StringValue(CwJobType), history.BytesValue([]byte(EventTag(evTag, 0) + "c1"))},
+			},
+			{
+				SQL:    "EMIT INTO " + GqueueName + " (type, payload) VALUES ($p1, $p2)",
+				Params: []history.Value{history.StringValue(CwJobType), history.BytesValue([]byte(EventTag(evTag, 1) + "c2"))},
+			},
 		})...),
 		ExecuteTxOp("", p.Marked([]history.Step{p.CLRows(rng, clLo)})...),
 		settle,

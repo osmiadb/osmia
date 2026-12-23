@@ -612,7 +612,12 @@ func (l *serverLives) load(ctx context.Context, lifeIdx int, p *serverProcess, l
 		switch {
 		case k.Events > 0:
 			l.rec.mu.Lock()
-			l.rec.killAt, l.rec.kill = k.Events, func() { l.killErr = l.killProcess(lifeIdx, p) }
+			l.rec.killAt, l.rec.kill = k.Events, func() {
+				kerr := l.killProcess(lifeIdx, p)
+				l.rec.mu.Lock()
+				l.killErr = kerr
+				l.rec.mu.Unlock()
+			}
 			l.rec.mu.Unlock()
 			defer func() {
 				l.rec.mu.Lock()
@@ -738,7 +743,7 @@ func (l *serverLives) load(ctx context.Context, lifeIdx int, p *serverProcess, l
 	if !fault {
 		return l.driveJumps, nil
 	}
-	return l.driveJumps, l.fill(ctx, lifeIdx, p, life, injected)
+	return l.driveJumps, l.fill(ctx, p, life, injected)
 }
 
 // fill sends the batches after the workers of the load to the server
@@ -753,7 +758,7 @@ func (l *serverLives) load(ctx context.Context, lifeIdx int, p *serverProcess, l
 // the kill. So fill learns of a kill from the harness or from the file,
 // which come before the kill, and sends no batch to a process that a kill
 // ended.
-func (l *serverLives) fill(ctx context.Context, lifeIdx int, p *serverProcess, life serverLife, injected string) error {
+func (l *serverLives) fill(ctx context.Context, p *serverProcess, life serverLife, injected string) error {
 	c, err := newServerClient(p.addr, history.EntryGRPC, l.auth)
 	if err != nil {
 		return err
@@ -768,7 +773,10 @@ func (l *serverLives) fill(ctx context.Context, lifeIdx int, p *serverProcess, l
 			if p.waitExit(stopWait) {
 				return nil
 			}
-			return l.killProcess(lifeIdx, p)
+			// The child already failed to stop within stopWait after a disk
+			// fault; deliver SIGKILL directly without waiting on a control
+			// scene snapshot.
+			return p.signal(syscall.SIGKILL)
 		case !errors.Is(err, fs.ErrNotExist):
 			return fmt.Errorf("look for the file that tells that a fault of the disk was injected: %w", err)
 		}

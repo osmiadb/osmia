@@ -161,11 +161,8 @@ func (r *recorder) spaceWindowsPrefix(b int) ([]history.DiskSpaceWindow, [32]byt
 		writeU64(uint64(v.StopBytes))
 		writeU64(uint64(v.AvailBytes))
 	}
-	for i, w := range r.spaceWindows {
-		if i >= len(r.spaceMarks) {
-			break
-		}
-		bm := r.spaceMarks[i]
+	for _, rw := range r.spaceWindows {
+		w, bm := rw.window, rw.marks
 		setB, hasSet := bm.Set.Get()
 		if !hasSet || b < setB {
 			continue

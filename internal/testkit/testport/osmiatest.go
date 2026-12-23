@@ -711,6 +711,8 @@ type request struct {
 	// Count is the number of the goroutines that the stalled request waits
 	// for. With no count, it waits for one.
 	Count int `json:"count"`
+	// Names is the list of scene names requested by the scenes op.
+	Names []string `json:"names,omitempty"`
 	// Mode, AvailBytes, CapBytes, and ENOSPC configure the space request.
 	Mode       string  `json:"mode,omitempty"`
 	AvailBytes *uint64 `json:"avail_bytes,omitempty"`
@@ -723,6 +725,8 @@ type response struct {
 	Ports      []string    `json:"ports,omitempty"`
 	FaultKinds []FaultKind `json:"fault_kinds,omitempty"`
 	Count      *uint64     `json:"count,omitempty"`
+	// Scenes holds the counts returned by the scenes request.
+	Scenes map[string]uint64 `json:"scenes,omitempty"`
 	// Now is the time of the clock after the clock or space request, in RFC 3339Nano.
 	Now        string            `json:"now,omitempty"`
 	AvailBytes *uint64           `json:"avail_bytes,omitempty"`
@@ -836,6 +840,25 @@ func handle(b []byte, resume func()) response {
 		defer mu.Unlock()
 		n := scenes[req.Name]
 		return response{Count: &n}
+	case "scenes":
+		if len(req.Names) == 0 {
+			return response{Error: "the scenes request has no names"}
+		}
+		for _, name := range req.Names {
+			if name == "" {
+				return response{Error: "the scenes request has an empty name"}
+			}
+			if resp, bad := unknownNameResponse(PortScene, "the scene", "scene", opt.None[FaultKind](), name); bad {
+				return resp
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		out := make(map[string]uint64, len(req.Names))
+		for _, name := range req.Names {
+			out[name] = scenes[name]
+		}
+		return response{Scenes: out}
 	case "threshold":
 		mu.Lock()
 		defer mu.Unlock()
@@ -888,7 +911,7 @@ func handle(b []byte, resume func()) response {
 		resume()
 		return response{}
 	default:
-		return response{Error: fmt.Sprintf("unknown op %q; the ops are ports, fault, stalled, pass, defect, scene, threshold, clock, space, resume", req.Op)}
+		return response{Error: fmt.Sprintf("unknown op %q; the ops are ports, fault, stalled, pass, defect, scene, scenes, threshold, clock, space, resume", req.Op)}
 	}
 }
 

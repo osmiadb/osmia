@@ -946,3 +946,28 @@ func TestHoldCountsAStallAndWakesItWhenItGoesOn(t *testing.T) {
 		t.Fatalf("after the fault went off, Stalled = %d and wake ran %d times, want no stall and two wakes", n, woken)
 	}
 }
+
+func TestScenesBatchOp(t *testing.T) {
+	keepState(t)
+	useNames(t, map[string]PortKind{"scene_a": PortScene, "scene_b": PortScene})
+	Scene("scene_a")
+	Scene("scene_a")
+	Scene("scene_b")
+
+	resp := handle([]byte(`{"op":"scenes","names":["scene_a","scene_b"]}`), func() { t.Error("scenes op resumed the process") })
+	if resp.Error != "" {
+		t.Fatalf("scenes op error: %s", resp.Error)
+	}
+	if len(resp.Scenes) != 2 || resp.Scenes["scene_a"] != 2 || resp.Scenes["scene_b"] != 1 {
+		t.Fatalf("scenes reply = %v, want scene_a=2 scene_b=1", resp.Scenes)
+	}
+	for _, bad := range []string{
+		`{"op":"scenes"}`,
+		`{"op":"scenes","names":[""]}`,
+		`{"op":"scenes","names":["scene_a","unknown"]}`,
+	} {
+		if r := handle([]byte(bad), func() {}); r.Error == "" {
+			t.Errorf("%s succeeded, want error", bad)
+		}
+	}
+}

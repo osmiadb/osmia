@@ -10,6 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/environment/clock"
 )
 
 // A server process of the test-only build opens a control connection to the
@@ -94,6 +97,8 @@ type controlRequest struct {
 	// Count is the least number of the goroutines that the stalled request
 	// waits for at the point of the fault.
 	Count int `json:"count,omitempty"`
+	// Names is the list of scene names requested by a scenes op.
+	Names []string `json:"names,omitempty"`
 	// Mode, AvailBytes, CapBytes, and ENOSPC configure a space request.
 	Mode       string  `json:"mode,omitempty"`
 	AvailBytes *uint64 `json:"avail_bytes,omitempty"`
@@ -108,6 +113,8 @@ type controlResponse struct {
 	Now string `json:"now,omitempty"`
 	// Count is the count of a scene request.
 	Count *uint64 `json:"count,omitempty"`
+	// Scenes holds the counts returned by a scenes request.
+	Scenes map[string]uint64 `json:"scenes,omitempty"`
 	// AvailBytes, UsedBytes, and SpaceGen are returned by a space request.
 	AvailBytes *uint64 `json:"avail_bytes,omitempty"`
 	UsedBytes  *uint64 `json:"used_bytes,omitempty"`
@@ -132,19 +139,39 @@ func (c *control) do(req controlRequest) (controlResponse, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.doLocked(req.Op, b)
+}
+
+// doWithTimeout sends req with a bounded socket deadline and clears the
+// deadline before releasing c.mu.
+func (c *control) doWithTimeout(req controlRequest, timeout time.Duration) (controlResponse, error) {
+	b, err := json.Marshal(req)
+	if err != nil {
+		return controlResponse{}, fmt.Errorf("encode the %s request: %w", req.Op, err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.conn.SetDeadline(clock.Real{}.Now().Add(timeout)); err != nil {
+		return controlResponse{}, fmt.Errorf("set deadline for the %s request: %w", req.Op, err)
+	}
+	defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
+	return c.doLocked(req.Op, b)
+}
+
+func (c *control) doLocked(op string, b []byte) (controlResponse, error) {
 	if _, err := c.conn.Write(append(b, '\n')); err != nil {
-		return controlResponse{}, fmt.Errorf("send the %s request: %w", req.Op, err)
+		return controlResponse{}, fmt.Errorf("send the %s request: %w", op, err)
 	}
 	line, err := c.in.ReadBytes('\n')
 	if err != nil {
-		return controlResponse{}, fmt.Errorf("read the response to the %s request: %w", req.Op, err)
+		return controlResponse{}, fmt.Errorf("read the response to the %s request: %w", op, err)
 	}
 	var res controlResponse
 	if err := json.Unmarshal(line, &res); err != nil {
-		return controlResponse{}, fmt.Errorf("decode the response to the %s request: %w", req.Op, err)
+		return controlResponse{}, fmt.Errorf("decode the response to the %s request: %w", op, err)
 	}
 	if res.Error != "" {
-		return res, fmt.Errorf("the %s request failed: %s", req.Op, res.Error)
+		return res, fmt.Errorf("the %s request failed: %s", op, res.Error)
 	}
 	return res, nil
 }

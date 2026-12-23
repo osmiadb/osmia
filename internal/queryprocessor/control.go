@@ -259,7 +259,7 @@ func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, class b
 		return ControlResult{}, 0, abort(tx, err)
 	}
 	if diskfull.IsFull(p.diskFull) && class == bind.DiskFullRejectClient {
-		return ControlResult{}, 0, abort(tx, diskfull.Err(dberr.Sprintf("%s OUTBOX is rejected while disk space is below disk_write_stop_bytes; free disk space before retrying", controlPauseWord(pause))))
+		return ControlResult{}, 0, abort(tx, recordDiskFullReject(diskfull.Err(dberr.Sprintf("%s OUTBOX is rejected while disk space is below disk_write_stop_bytes; free disk space before retrying", controlPauseWord(pause)))))
 	}
 	if state.OutboxPaused == pause {
 		return ControlResult{}, snapCatalog, tx.Close()
@@ -491,7 +491,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 		shards = p.allDataShards()
 	}
 	if diskfull.IsFull(p.diskFull) && class == bind.DiskFullRejectClient {
-		return ControlResult{}, nil, 0, abort(tx, diskfull.Err(dberr.Sprintf("%s %s %s is rejected while disk space is below disk_write_stop_bytes; free disk space before retrying", controlPauseWord(pause), controlObjectWord(t.object), full)))
+		return ControlResult{}, nil, 0, abort(tx, recordDiskFullReject(diskfull.Err(dberr.Sprintf("%s %s %s is rejected while disk space is below disk_write_stop_bytes; free disk space before retrying", controlPauseWord(pause), controlObjectWord(t.object), full))))
 	}
 	if paused == pause {
 		return ControlResult{}, shards, snapCatalog, tx.Close()

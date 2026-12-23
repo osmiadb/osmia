@@ -150,8 +150,9 @@ func runServer(path string) serverexitcodes.Item {
 	if spec.Race {
 		raceOnPurpose(nil)
 	}
+	// Recording scenarios back SpaceFS with vfs.Mem, independent of host free space.
 	if spec.Record == "" {
-		if _, _, err := testport.SetDiskSpace(testport.DiskSpaceAvail{AvailBytes: harnessDefaultAvailBytes}); err != nil {
+		if _, _, err := testport.SetDiskSpace(testport.DiskSpaceAvail{AvailBytes: uint64(harnessDefaultAvailBytes)}); err != nil {
 			failChild(fmt.Errorf("pin default simulated free disk space: %w", err))
 		}
 	}

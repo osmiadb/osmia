@@ -186,10 +186,10 @@ func digestScenarioFiles(recording []byte, removedFiles []namedFile) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (r *recorder) spaceWindowsSnapshot() ([]history.DiskSpaceWindow, []diskSpaceBoundary) {
+func (r *recorder) recordedSpaceWindowsSnapshot() []recordedSpaceWindow {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return slices.Clone(r.spaceWindows), slices.Clone(r.spaceMarks)
+	return slices.Clone(r.spaceWindows)
 }
 
 func validateScenarioMarks(sc *serverScenario) error {
@@ -199,23 +199,31 @@ func validateScenarioMarks(sc *serverScenario) error {
 	if len(marks) != len(hist) || !slices.IsSorted(marks) || (len(marks) > 0 && marks[len(marks)-1] > len(ops)) {
 		return fmt.Errorf("the history has %d marks %v for %d events, want one mark of each event, in order, at most %d", len(marks), marks, len(hist), len(ops))
 	}
-	windows, spaceMarks := sc.rec.spaceWindowsSnapshot()
-	if len(spaceMarks) != len(windows) {
-		return fmt.Errorf("the history has %d disk space boundaries for %d disk space windows", len(spaceMarks), len(windows))
-	}
-	for i, bm := range spaceMarks {
-		seq := []opt.Val[int]{bm.Set, bm.Ack, bm.Clear, bm.ClearAck}
+	for i, rw := range sc.rec.recordedSpaceWindowsSnapshot() {
+		checks := []struct {
+			name string
+			mark bool
+			b    opt.Val[int]
+		}{
+			{"Set", rw.window.SetMark.IsSome(), rw.marks.Set},
+			{"Ack", rw.window.AckMark.IsSome(), rw.marks.Ack},
+			{"Clear", rw.window.ClearMark.IsSome(), rw.marks.Clear},
+			{"ClearAck", rw.window.ClearAckMark.IsSome(), rw.marks.ClearAck},
+		}
 		prev := -1
-		for j, mv := range seq {
-			v, ok := mv.Get()
-			if !ok {
+		for _, c := range checks {
+			v, hasB := c.b.Get()
+			if c.mark != hasB {
+				return fmt.Errorf("disk space window %d %s mark presence (%t) disagrees with boundary presence (%t)", i, c.name, c.mark, hasB)
+			}
+			if !hasB {
 				continue
 			}
 			if v < 0 || v > len(ops) {
-				return fmt.Errorf("disk space window %d boundary %d = %d out of range [0, %d]", i, j, v, len(ops))
+				return fmt.Errorf("disk space window %d %s boundary = %d out of range [0, %d]", i, c.name, v, len(ops))
 			}
 			if v < prev {
-				return fmt.Errorf("disk space window %d boundary %d = %d precedes previous boundary %d", i, j, v, prev)
+				return fmt.Errorf("disk space window %d %s boundary = %d precedes previous boundary %d", i, c.name, v, prev)
 			}
 			prev = v
 		}
@@ -231,13 +239,10 @@ func saveServerScenario(dir string, seed Seed, sc *serverScenario, recordingSHA2
 	for i, m := range sc.consumeMarks {
 		cMarks[i] = savedConsumeMark{Invoke: m.invoke, Done: m.done}
 	}
-	windows, spaceMarks := sc.rec.spaceWindowsSnapshot()
-	savedSpace := make([]savedDiskSpaceWindow, len(windows))
-	for i, w := range windows {
-		var bm diskSpaceBoundary
-		if i < len(spaceMarks) {
-			bm = spaceMarks[i]
-		}
+	recorded := sc.rec.recordedSpaceWindowsSnapshot()
+	savedSpace := make([]savedDiskSpaceWindow, len(recorded))
+	for i, rw := range recorded {
+		w, bm := rw.window, rw.marks
 		savedSpace[i] = savedDiskSpaceWindow{
 			Life:             w.Life,
 			SetMark:          w.SetMark,
@@ -321,21 +326,22 @@ func loadServerScenario(ctx context.Context, dir string) (*serverScenario, Seed,
 	for i, m := range doc.ConsumeMarks {
 		cMarks[i] = consumeMark{invoke: m.Invoke, done: m.Done}
 	}
-	spaceWindows := make([]history.DiskSpaceWindow, len(doc.SpaceWindows))
-	spaceMarks := make([]diskSpaceBoundary, len(doc.SpaceWindows))
+	spaceWindows := make([]recordedSpaceWindow, len(doc.SpaceWindows))
 	for i, sw := range doc.SpaceWindows {
-		spaceWindows[i] = history.DiskSpaceWindow{
-			Life:         sw.Life,
-			SetMark:      sw.SetMark,
-			AckMark:      sw.AckMark,
-			ClearMark:    sw.ClearMark,
-			ClearAckMark: sw.ClearAckMark,
-		}
-		spaceMarks[i] = diskSpaceBoundary{
-			Set:      sw.SetBoundary,
-			Ack:      sw.AckBoundary,
-			Clear:    sw.ClearBoundary,
-			ClearAck: sw.ClearAckBoundary,
+		spaceWindows[i] = recordedSpaceWindow{
+			window: history.DiskSpaceWindow{
+				Life:         sw.Life,
+				SetMark:      sw.SetMark,
+				AckMark:      sw.AckMark,
+				ClearMark:    sw.ClearMark,
+				ClearAckMark: sw.ClearAckMark,
+			},
+			marks: diskSpaceBoundary{
+				Set:      sw.SetBoundary,
+				Ack:      sw.AckBoundary,
+				Clear:    sw.ClearBoundary,
+				ClearAck: sw.ClearAckBoundary,
+			},
 		}
 	}
 	sc := &serverScenario{
@@ -345,7 +351,6 @@ func loadServerScenario(ctx context.Context, dir string) (*serverScenario, Seed,
 			ops:          nextHistoryOp(doc.Events),
 			consumes:     doc.Consumes,
 			spaceWindows: spaceWindows,
-			spaceMarks:   spaceMarks,
 		},
 		consumeMarks: cMarks,
 		tenants:      doc.Tenants,

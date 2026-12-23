@@ -5,12 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"slices"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -20,7 +24,11 @@ import (
 // harnessDefaultAvailBytes pins SpaceFS free space to 1 TiB in harness child
 // server processes so non-disk-full runs and disk-full setup/recovery never
 // depend on the host runner's free disk space.
-const harnessDefaultAvailBytes uint64 = 1 << 40
+const harnessDefaultAvailBytes history.DiskBytes = 1 << 40
+
+// sceneSnapshotTimeout bounds the single pre-SIGKILL batch scenes control RPC
+// so a stalled child never delays SIGKILL delivery indefinitely.
+const sceneSnapshotTimeout = time.Second
 
 // lifeSceneSnapshots records per-life scene snapshots keyed by child life
 // index. Because testport.SceneCount is monotonic within a single child life,
@@ -60,38 +68,45 @@ func (s *lifeSceneSnapshots) mergeInto(dst check.Scenes) {
 	}
 }
 
-func isControlClosed(err error) bool {
-	return errors.Is(err, io.EOF) ||
+func isControlClosedOrTimeout(err error) bool {
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
 		errors.Is(err, net.ErrClosed) ||
 		errors.Is(err, syscall.EPIPE) ||
-		errors.Is(err, syscall.ECONNRESET)
+		errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	ne, ok := errors.AsType[net.Error](err)
+	return ok && ne.Timeout()
 }
 
-// snapshotControlScenes queries every exported server scene over ctl. When the
-// child closed the control socket (for example because it exited concurrently),
-// it returns (nil, false, nil).
+// snapshotControlScenes fetches every exported server scene in one batch
+// control RPC with a bounded deadline. When the child closed the control
+// socket or timed out (for example because it exited concurrently or hung), it
+// returns (nil, false, nil) so SIGKILL proceeds promptly.
 func snapshotControlScenes(ctl *control) (check.Scenes, bool, error) {
 	if ctl == nil {
 		return nil, false, nil
 	}
-	snap := make(check.Scenes, len(serverSceneNames))
-	for _, name := range serverSceneNames {
-		resp, err := ctl.do(controlRequest{Op: "scene", Name: name})
-		if err != nil {
-			if isControlClosed(err) {
-				return nil, false, nil
-			}
-			return nil, false, fmt.Errorf("snapshot scene %q before SIGKILL: %w", name, err)
+	resp, err := ctl.doWithTimeout(controlRequest{Op: "scenes", Names: serverSceneNames}, sceneSnapshotTimeout)
+	if err != nil {
+		if isControlClosedOrTimeout(err) {
+			return nil, false, nil
 		}
-		if resp.Count != nil {
-			snap[name] = *resp.Count
-		}
+		return nil, false, fmt.Errorf("snapshot scenes before SIGKILL: %w", err)
 	}
-	return snap, true, nil
+	if resp.Scenes == nil {
+		return nil, false, errors.New("scenes reply omitted scenes map")
+	}
+	return check.Scenes(resp.Scenes), true, nil
 }
 
-// killProcess snapshots exported child scenes over the control socket (when
-// connected) immediately before sending SIGKILL to p.
+// killProcess snapshots exported child scenes in one batch control RPC before
+// sending SIGKILL to p. Lives without a control socket (p.control == nil, such
+// as plain FaultKill lives that omit the control socket to avoid startup
+// resume RPC overhead across completion runs) skip the snapshot, and l.fill
+// fallback kills skip it because the child already failed to exit within
+// stopWait.
 func (l *serverLives) killProcess(life int, p *serverProcess) error {
 	if p.control != nil && !p.hasExited() {
 		snap, ok, err := snapshotControlScenes(p.control)
@@ -111,7 +126,14 @@ type diskSpaceController struct {
 	lastGen uint64
 }
 
-func parseSpaceReplyMark(resp controlResponse, stop uint64) (history.DiskSpaceMark, error) {
+func optDiskBytes(p *uint64) opt.Val[history.DiskBytes] {
+	if p == nil {
+		return opt.None[history.DiskBytes]()
+	}
+	return opt.Some(history.DiskBytes(*p))
+}
+
+func parseSpaceReplyMark(resp controlResponse, stop history.DiskBytes) (history.DiskSpaceMark, error) {
 	var serverTime time.Time
 	if resp.Now != "" {
 		t, err := time.Parse(time.RFC3339Nano, resp.Now)
@@ -123,41 +145,44 @@ func parseSpaceReplyMark(resp controlResponse, stop uint64) (history.DiskSpaceMa
 	if resp.SpaceGen == nil {
 		return history.DiskSpaceMark{}, errors.New("space reply omitted space_gen")
 	}
-	var avail uint64
-	if resp.AvailBytes != nil {
-		avail = *resp.AvailBytes
+	avail, ok := optDiskBytes(resp.AvailBytes).Get()
+	if !ok {
+		return history.DiskSpaceMark{}, errors.New("space reply omitted avail_bytes")
 	}
 	return history.DiskSpaceMark{
 		ServerTime: serverTime,
 		SpaceGen:   *resp.SpaceGen,
-		StopBytes:  history.DiskBytes(stop),
-		AvailBytes: history.DiskBytes(avail),
+		StopBytes:  stop,
+		AvailBytes: avail,
 	}, nil
 }
 
-// setFull records SetMark, issues the space avail override below stop, and
-// records AckMark only after the server confirms the transition.
-func (d *diskSpaceController) setFull(ctl *control, rec *recorder, life int, avail, stop uint64) (winIdx int, err error) {
+// setFull records SetMark, issues the space avail override below stop, confirms
+// avail_bytes < stop in the reply, and only then records AckMark.
+func (d *diskSpaceController) setFull(ctl *control, rec *recorder, life int, avail, stop history.DiskBytes) (int, error) {
 	if ctl == nil {
-		return -1, errors.New("space control requires an open control connection")
+		return 0, errors.New("space control requires an open control connection")
 	}
-	winIdx = rec.recordSpaceSet(life, history.DiskSpaceMark{
+	winIdx := rec.recordSpaceSet(life, history.DiskSpaceMark{
 		SpaceGen:   d.lastGen,
-		StopBytes:  history.DiskBytes(stop),
-		AvailBytes: history.DiskBytes(avail),
+		StopBytes:  stop,
+		AvailBytes: avail,
 	})
 	resp, err := ctl.do(controlRequest{
 		Op:         "space",
 		Name:       testport.DiskSpace,
 		Mode:       "avail",
-		AvailBytes: new(avail),
+		AvailBytes: new(uint64(avail)),
 	})
 	if err != nil {
-		return winIdx, err
+		return 0, err
 	}
 	ack, err := parseSpaceReplyMark(resp, stop)
 	if err != nil {
-		return winIdx, err
+		return 0, err
+	}
+	if ack.AvailBytes >= stop {
+		return 0, fmt.Errorf("space set reply avail_bytes = %d, want < stop %d", ack.AvailBytes, stop)
 	}
 	d.lastGen = ack.SpaceGen
 	rec.recordSpaceAck(winIdx, ack)
@@ -165,22 +190,22 @@ func (d *diskSpaceController) setFull(ctl *control, rec *recorder, life int, ava
 }
 
 // clearToHigh records ClearMark, restores SpaceFS to harnessDefaultAvailBytes
-// (never mode=clear, which falls back to the host disk), and records
-// ClearAckMark after confirmation.
-func (d *diskSpaceController) clearToHigh(ctl *control, rec *recorder, winIdx int, stop uint64) error {
+// (never mode=clear, which falls back to the host disk), confirms
+// avail_bytes >= stop in the reply, and only then records ClearAckMark.
+func (d *diskSpaceController) clearToHigh(ctl *control, rec *recorder, winIdx int, stop history.DiskBytes) error {
 	if ctl == nil {
 		return errors.New("space control requires an open control connection")
 	}
 	rec.recordSpaceClear(winIdx, history.DiskSpaceMark{
 		SpaceGen:   d.lastGen,
-		StopBytes:  history.DiskBytes(stop),
-		AvailBytes: history.DiskBytes(harnessDefaultAvailBytes),
+		StopBytes:  stop,
+		AvailBytes: harnessDefaultAvailBytes,
 	})
 	resp, err := ctl.do(controlRequest{
 		Op:         "space",
 		Name:       testport.DiskSpace,
 		Mode:       "avail",
-		AvailBytes: new(harnessDefaultAvailBytes),
+		AvailBytes: new(uint64(harnessDefaultAvailBytes)),
 	})
 	if err != nil {
 		return err
@@ -189,13 +214,16 @@ func (d *diskSpaceController) clearToHigh(ctl *control, rec *recorder, winIdx in
 	if err != nil {
 		return err
 	}
+	if ack.AvailBytes < stop {
+		return fmt.Errorf("space clear reply avail_bytes = %d, want >= stop %d", ack.AvailBytes, stop)
+	}
 	d.lastGen = ack.SpaceGen
 	rec.recordSpaceClearAck(winIdx, ack)
 	return nil
 }
 
 // readDiskWriteStopBytes scrapes osmia_disk_write_stop_bytes from /metrics.
-func readDiskWriteStopBytes(ctx context.Context, addr string, auth authIdentity) (uint64, error) {
+func readDiskWriteStopBytes(ctx context.Context, addr string, auth authIdentity) (history.DiskBytes, error) {
 	samples, err := readMetrics(ctx, addr, auth)
 	if err != nil {
 		return 0, fmt.Errorf("read metrics for disk_write_stop_bytes: %w", err)
@@ -205,7 +233,7 @@ func readDiskWriteStopBytes(ctx context.Context, addr string, auth authIdentity)
 			if s.value <= 0 {
 				return 0, fmt.Errorf("osmia_disk_write_stop_bytes = %v, want > 0 on durable server", s.value)
 			}
-			return uint64(s.value), nil
+			return history.DiskBytes(uint64(s.value)), nil
 		}
 	}
 	return 0, errors.New("metrics response omitted osmia_disk_write_stop_bytes")
@@ -251,10 +279,12 @@ func diskFullFaultRun(variant int) func(context.Context, string, Seed, []string)
 }
 
 // planDiskFullMidLoad builds FaultDiskFull variant 0: setup (including
-// AwaitParts on CLGlob) completes with high avail pinned, then avail drops
-// below disk_write_stop_bytes across mixed non-exempt and exempt traffic,
-// restores to harnessDefaultAvailBytes, sends post-recovery commits, snapshots
-// child scenes before SIGKILL, restarts, and runs all checkers.
+// AwaitParts on CLGlob and two deliverable events on ev_gq) completes with high
+// avail pinned, then avail drops below disk_write_stop_bytes across mixed
+// non-exempt writes, reclaim operations, and live Consumer Consume/Extend/ACK
+// and PAUSE/RESUME traffic, restores to harnessDefaultAvailBytes, resumes
+// ev_gq, sends post-recovery commits and Consume/ACK, snapshots child scenes
+// before SIGKILL, restarts, and runs all checkers.
 func planDiskFullMidLoad(s Seed, defects []string, serial bool) serverRun {
 	var load workload.TxLoad
 	var planner *workload.Planner
@@ -276,9 +306,30 @@ func planDiskFullMidLoad(s Seed, defects []string, serial bool) serverRun {
 			if err != nil {
 				return err
 			}
+			cl, err := newServerClient(srv.addr, history.EntryGRPC, srv.auth)
+			if err != nil {
+				return err
+			}
+			defer cl.close()
+			cw := &consumerWorker{
+				w: srv.worker + 1, consumer: workload.GqueueName, layout: srv.layout,
+				rng: rand.New(rand.NewPCG(uint64(s), 0)), rec: srv.rec, client: cl,
+				markers: consumerMarkers + int64(len(consumerWorkerOf)+1)*consumerMarkerSpan,
+				acked:   map[string]int{}, termed: map[string]int{},
+			}
+			// Receive msg1 before setFull because delivery dispatcher holds new
+			// deliveries while DISK_FULL is active; then Extend and ACK msg1
+			// and send PAUSE/RESUME inside [AckMark, ClearMark).
+			msg, err := openAndTakeOneDelivery(ctx, cw, probeWait)
+			if err != nil {
+				return err
+			}
 			var sc diskSpaceController
 			winIdx, err := sc.setFull(srv.ctl, srv.rec, 0, stopBytes/2, stopBytes)
 			if err != nil {
+				return errors.Join(err, cw.closeConn())
+			}
+			if err := driveDiskFullConsumerInWindow(ctx, cw, msg); err != nil {
 				return err
 			}
 			if err := sendAll(ctx, srv.addr, history.EntryGRPC, srv.auth, 0, srv.worker, workload.DiskFullNonExemptOps(load, planner), srv.rec); err != nil {
@@ -290,10 +341,68 @@ func planDiskFullMidLoad(s Seed, defects []string, serial bool) serverRun {
 			if err := sc.clearToHigh(srv.ctl, srv.rec, winIdx, stopBytes); err != nil {
 				return err
 			}
+			if _, err := sendControl(ctx, cl.db, srv.rec, cw.w, 0, workload.ActionResume, workload.KindQueue, workload.GqueueName); err != nil {
+				return err
+			}
 			if err := sendAll(ctx, srv.addr, history.EntryGRPC, srv.auth, 0, srv.worker, workload.DiskFullPostRecoveryOps(load, planner), srv.rec); err != nil {
+				return err
+			}
+			if err := driveDiskFullConsumerAfterRecovery(ctx, cw); err != nil {
 				return err
 			}
 			return srv.kill()
 		},
 	}
+}
+
+func takeOneDelivery(cw *consumerWorker, wait time.Duration) (*osmiav1.DeliveredMessage, error) {
+	deadline := clock.Real{}.Now().Add(wait)
+	for {
+		msg, ok, ended := cw.conn.take()
+		switch {
+		case ok:
+			return msg, nil
+		case ended || clock.Real{}.Now().After(deadline):
+			return nil, nil
+		}
+		<-clock.NewTimer(clock.Real{}, consumerPoll).C()
+	}
+}
+
+func openAndTakeOneDelivery(ctx context.Context, cw *consumerWorker, wait time.Duration) (*osmiav1.DeliveredMessage, error) {
+	if err := cw.openWith(ctx, 1); err != nil {
+		return nil, fmt.Errorf("open Consume on %s: %w", cw.consumer, err)
+	}
+	msg, err := takeOneDelivery(cw, wait)
+	if err != nil {
+		return nil, errors.Join(err, cw.closeConn())
+	}
+	if msg == nil {
+		return nil, errors.Join(fmt.Errorf("timed out waiting for delivery on %s", cw.consumer), cw.closeConn())
+	}
+	cw.record(msg)
+	return msg, nil
+}
+
+func driveDiskFullConsumerInWindow(ctx context.Context, cw *consumerWorker, msg *osmiav1.DeliveredMessage) error {
+	extErr := cw.settle(ctx, msg, history.Settlement{Receipt: msg.GetReceipt(), Action: history.SettleExtend})
+	ackErr := cw.settle(ctx, msg, history.Settlement{Receipt: msg.GetReceipt(), Action: history.SettleAck})
+	if err := errors.Join(extErr, ackErr, cw.closeConn()); err != nil {
+		return err
+	}
+	if _, err := sendControl(ctx, cw.client.db, cw.rec, cw.w, 0, workload.ActionPause, workload.KindQueue, cw.consumer); err != nil {
+		return err
+	}
+	if _, err := sendControl(ctx, cw.client.db, cw.rec, cw.w, 0, workload.ActionResume, workload.KindQueue, cw.consumer); err != nil {
+		return err
+	}
+	return nil
+}
+
+func driveDiskFullConsumerAfterRecovery(ctx context.Context, cw *consumerWorker) error {
+	msg, err := openAndTakeOneDelivery(ctx, cw, probeWait)
+	if err != nil {
+		return err
+	}
+	return errors.Join(cw.settle(ctx, msg, history.Settlement{Receipt: msg.GetReceipt(), Action: history.SettleAck}), cw.closeConn())
 }

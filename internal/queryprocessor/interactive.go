@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // Begin is what an interactive transaction begins with.
@@ -114,10 +115,11 @@ func (p *Processor) interactiveDeps() interactive.Deps[Step] {
 			}
 			return err
 		},
-		FenceError:  p.fenceError,
-		DiskFull:    p.diskFull,
-		RunStep:     p.runInteractiveStep,
-		TxCommitted: func() { p.metrics.TxCommitted(kindInteractive) },
+		FenceError:       p.fenceError,
+		DiskFull:         p.diskFull,
+		DiskFullRejected: func() { testport.Scene(testport.DiskFullRejected) },
+		RunStep:          p.runInteractiveStep,
+		TxCommitted:      func() { p.metrics.TxCommitted(kindInteractive) },
 	}
 }
 
@@ -144,7 +146,7 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 	fenceCheck := interactiveFenceCheck(tx, absStmtNum, hooks.Cap, parsed)
 	postLookup := func(class bind.DiskFullClass) error {
 		return hooks.AdmitDiskFull(fenceCheck, func(sum *diskfull.TxSummary) error {
-			return diskfull.AdmitStep(diskfull.IsFull(p.diskFull), false, sum, class, parsed.Statement)
+			return recordDiskFullReject(diskfull.AdmitStep(diskfull.IsFull(p.diskFull), false, sum, class, parsed.Statement))
 		})
 	}
 	sa, err := p.auth.interactiveAuth(tx.Account().Request().Context(), tx, hooks.Cap, parsed.Statement.Kind())

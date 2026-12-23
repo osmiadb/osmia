@@ -90,6 +90,17 @@ func TestEnvelopeRoundTripAndCorruption(t *testing.T) {
 			t.Fatal("DecodeEnvelopeHeader accepted version 2 with valid header CRC")
 		}
 	})
+	t.Run("bad_magic_valid_crc", func(t *testing.T) {
+		badHdr, err := backupfmt.EncodeEnvelopeHeader(dbID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badHdr[0] ^= 0x01
+		recomputeHeaderCRC(&badHdr)
+		if _, err := backupfmt.DecodeEnvelopeHeader(badHdr[:]); err == nil {
+			t.Fatal("DecodeEnvelopeHeader accepted bad magic with valid header CRC")
+		}
+	})
 	t.Run("zero_database_id_valid_crc", func(t *testing.T) {
 		badHdr, err := backupfmt.EncodeEnvelopeHeader(dbID)
 		if err != nil {
@@ -255,6 +266,16 @@ func TestCodecsRoundTripAndRejectInvalid(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(gotBM, bm) {
 		t.Fatalf("DecodeBaseManifest = %+v, %v, want %+v", gotBM, err, bm)
 	}
+	badVersion := bm
+	badVersion.Version = backupfmt.ManifestVersion + 1
+	if _, err := backupfmt.EncodeBaseManifest(badVersion); err == nil {
+		t.Error("EncodeBaseManifest accepted unsupported version")
+	}
+	zeroBM := bm
+	zeroBM.DatabaseID = ids.DatabaseID{}
+	if _, err := backupfmt.EncodeBaseManifest(zeroBM); err == nil {
+		t.Error("EncodeBaseManifest accepted zero DatabaseID")
+	}
 	for _, badShard := range invalidShardIDs {
 		bad := bm
 		bad.ShardID = badShard
@@ -322,6 +343,11 @@ func TestCodecsRoundTripAndRejectInvalid(t *testing.T) {
 	gotNW, err := backupfmt.DecodeNodeWatermarks(nwBytes)
 	if err != nil || !reflect.DeepEqual(gotNW, nw) {
 		t.Fatalf("DecodeNodeWatermarks = %+v, %v, want %+v", gotNW, err, nw)
+	}
+	zeroNW := nw
+	zeroNW.DatabaseID = ids.DatabaseID{}
+	if _, err := backupfmt.EncodeNodeWatermarks(zeroNW); err == nil {
+		t.Error("EncodeNodeWatermarks accepted zero DatabaseID")
 	}
 	zeroWriter := nw
 	zeroWriter.WriterID = backupfmt.WriterID{}

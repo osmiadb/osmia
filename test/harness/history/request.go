@@ -43,6 +43,8 @@ type Request struct {
 	FenceToken opt.Val[string]
 	// TokenName is the authenticated static token name, or None.
 	TokenName opt.Val[string]
+	// TokenGen is the credential generation presented by the caller, or None.
+	TokenGen opt.Val[uint64]
 	// RoleNames are the roles held by the caller when the request ran.
 	RoleNames []string
 	// MinCatalogVersion is the value sent in the x-osmia-min-catalog-version
@@ -324,6 +326,7 @@ type requestCommonWire struct {
 	Tenant            opt.Val[string] `json:"tenant,omitzero"`
 	FenceToken        opt.Val[string] `json:"fence_token,omitzero"`
 	TokenName         opt.Val[string] `json:"token_name,omitzero"`
+	TokenGen          opt.Val[uint64] `json:"token_gen,omitzero"`
 	RoleNames         []string        `json:"role_names,omitempty"`
 	MinCatalogVersion opt.Val[string] `json:"min_catalog_version,omitzero"`
 	Planned           bool            `json:"planned,omitzero"`
@@ -370,6 +373,7 @@ func (r Request) commonWire(method string) requestCommonWire {
 		Tenant:            r.Tenant,
 		FenceToken:        r.FenceToken,
 		TokenName:         r.TokenName,
+		TokenGen:          r.TokenGen,
 		RoleNames:         r.RoleNames,
 		MinCatalogVersion: r.MinCatalogVersion,
 		Planned:           r.Planned,
@@ -384,6 +388,7 @@ func (w requestCommonWire) toRequest(body RequestBody) Request {
 		Tenant:            w.Tenant,
 		FenceToken:        w.FenceToken,
 		TokenName:         w.TokenName,
+		TokenGen:          w.TokenGen,
 		RoleNames:         w.RoleNames,
 		MinCatalogVersion: w.MinCatalogVersion,
 		Planned:           w.Planned,

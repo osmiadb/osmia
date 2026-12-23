@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/wirevalue"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
+	"github.com/osmiadb/osmia/internal/server/internal/session"
 )
 
 // Consume attaches the stream to a Consumer, a Queue, or a Schedule as a
@@ -51,7 +52,7 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	if derr != nil {
 		return s.d.Halt.Stop(ctx, derr)
 	}
-	unreg, err := s.registerStream(ctx, cs, nil, nil)
+	unreg, err := s.registerStream(ctx, session.StreamConsume, cs, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -113,7 +114,7 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	binding := delivery.LoopbackBinding(evict)
 	if lpOpt.IsSome() {
 		binding = delivery.RegisteredBinding(func(fail func(error), recheck func(auth.LivePrincipal) error) (func(), error) {
-			u, rerr := s.registerStream(ctx, cs, fail, recheck)
+			u, rerr := s.registerStream(ctx, session.StreamConsume, cs, fail, recheck)
 			if rerr != nil {
 				regErr = rerr
 				return nil, rerr

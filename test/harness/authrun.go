@@ -3,12 +3,24 @@ package harness
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
+	"syscall"
+	"time"
 
+	"connectrpc.com/connect/v2"
+
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -30,6 +42,7 @@ const (
 type authIdentity struct {
 	token     opt.Val[fencetoken.BearerSecret]
 	tokenName opt.Val[string]
+	tokenGen  opt.Val[uint64]
 	roleNames []string
 }
 
@@ -57,6 +70,7 @@ func (a authIdentity) applyHeader(h http.Header) {
 
 func (a authIdentity) applyRequest(req *history.Request) {
 	req.TokenName = a.tokenName
+	req.TokenGen = a.tokenGen
 	if len(a.roleNames) > 0 {
 		req.RoleNames = slices.Clone(a.roleNames)
 		return
@@ -263,15 +277,627 @@ func authKillReplayRun(seed Seed, defects []string) serverRun {
 	}
 }
 
-// runAuthRun runs an authenticated bootstrapped mixed-tenant server run with
-// post-bootstrap tenant types and tables, role and grant DDL, a live tenant
-// fence, CLI commands, /metrics scrapes (authorized and unauthorized), and
-// serial equivalence verification.
-func runAuthRun(ctx context.Context, root string, seed Seed, defects []string) (*Result, error) {
-	run, err := authSmokeRun(seed, defects)
+// runAuthRun runs a deterministic multi-role authload scenario against a real
+// bootstrapped server process, exercising all six auth scenes, ENFORCED LINK
+// PK-shortcut queries, Mode 3 system views, concurrent revocations, token
+// rotation/expiry, DROP OUTBOX audit verification, and (on odd runIndex)
+// pre-SIGKILL scene snapshot transport plus WAL replay.
+func runAuthRun(ctx context.Context, root string, seed Seed, runIndex int, defects []string) (*Result, error) {
+	res, _, err := runAuthLoadRun(ctx, root, seed, runIndex, defects)
+	return res, err
+}
+
+func deriveNamedToken(seed uint64, stream uint64) (fencetoken.BearerSecret, string, error) {
+	rng := &pcgReader{r: rand.NewPCG(seed, stream), off: 8}
+	tok, shaHex, err := fencetoken.GenerateStaticToken(rng)
+	if err != nil {
+		return fencetoken.BearerSecret{}, "", err
+	}
+	return fencetoken.NewBearerSecret(tok), shaHex, nil
+}
+
+type authSubHandle struct {
+	stream interface {
+		Receive() (*osmiav1.ConsumeResponse, error)
+		Close() error
+	}
+}
+
+func openSubscribedConsume(ctx context.Context, c *serverClient, target, tn string) (*authSubHandle, error) {
+	st, err := c.db.Consume(ctx)
 	if err != nil {
 		return nil, err
 	}
-	res, _, err := runServerFault(ctx, root, run)
-	return res, err
+	initMsg := &osmiav1.SubscribeInit{Target: target}
+	if tn != "" {
+		initMsg.Tenant = check.RequestTenant(tn)
+	}
+	if err := st.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: initMsg}}); err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	msg, err := st.Receive()
+	if err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	if msg.GetSubscribed() == nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("Consume(%q) first frame was %T, want SubscribeResult", target, msg.GetResult())
+	}
+	return &authSubHandle{stream: st}, nil
+}
+
+func (h *authSubHandle) awaitEnd() error {
+	defer func() { _ = h.stream.Close() }()
+	for {
+		_, err := h.stream.Receive()
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func recordAuthConsumeEnd(rec *recorder, worker, life int, target, oneTenant string, auth authIdentity) {
+	rc := auth.applyConsume(history.ConsumeRecord{
+		Worker:    worker,
+		Life:      life,
+		Kind:      history.ConsumeDisconnect,
+		Consumer:  target,
+		OneTenant: oneTenant,
+	})
+	rec.consume(rc)
+}
+
+func runAuthLoadTxMidRevoke(ctx context.Context, txClient, adminClient *serverClient, rec *recorder, life, worker int) error {
+	steps := workload.AuthMidTxInsertSteps()
+	hreq := history.Request{
+		Life: life,
+		Body: history.TransactionRequest{
+			Steps: steps,
+		},
+	}
+	txClient.auth.applyRequest(&hreq)
+	opID, err := rec.request(worker, hreq)
+	if err != nil {
+		return err
+	}
+	st, err := txClient.db.Transaction(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+	if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{}}}); err != nil {
+		return err
+	}
+	if msg, err := st.Receive(); err != nil || msg.GetBegun() == nil {
+		return fmt.Errorf("mid-tx BeginTx: msg=%v err=%w", msg, err)
+	}
+	for _, s := range steps {
+		ps, err := protoStep(s)
+		if err != nil {
+			return err
+		}
+		if err := rec.step(opID, worker, s); err != nil {
+			return err
+		}
+		if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Execute{Execute: ps}}); err != nil {
+			return err
+		}
+		msg, err := st.Receive()
+		if err != nil || msg.GetStep() == nil {
+			return fmt.Errorf("mid-tx Execute(%q): msg=%v err=%w", s.SQL, msg, err)
+		}
+	}
+	if _, _, _, err := adminClient.sendOp(ctx, life, worker+10, workload.AuthRevokeInsertOp(), "", rec); err != nil {
+		return err
+	}
+	if err := st.Send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}}}); err != nil {
+		return err
+	}
+	_, cerr := st.Receive()
+	o, code, reason, oerr := outcomeOf(cerr)
+	if oerr != nil {
+		return oerr
+	}
+	end := history.EndRequestEvent{
+		Outcome: o,
+		Finish:  opt.Some(history.FinishCommit),
+	}
+	if code != "" {
+		end.Code = opt.Some(code)
+	}
+	if reason != "" {
+		end.Reason = opt.Some(reason)
+	}
+	if cerr != nil {
+		end.Error = opt.Some(cerr.Error())
+	}
+	rec.answer(opID, worker, end)
+	if connect.CodeOf(cerr) != connect.CodePermissionDenied {
+		return fmt.Errorf("mid-tx CommitTx after REVOKE INSERT = %w, want PermissionDenied", cerr)
+	}
+	return nil
+}
+
+func checkDropOutboxAuditLines(lines []check.LogLine) bool {
+	for _, l := range lines {
+		if l.Event != "audit" {
+			continue
+		}
+		var doc struct {
+			TenantType string  `json:"tenant_type"`
+			Tenant     string  `json:"tenant"`
+			ShardID    string  `json:"shard_id"`
+			Count      *uint64 `json:"count"`
+		}
+		if json.Unmarshal([]byte(l.Text), &doc) != nil {
+			continue
+		}
+		if doc.TenantType == "public."+workload.AuthTenantType &&
+			doc.Tenant == workload.AuthDstTenant &&
+			doc.ShardID != "" &&
+			doc.Count != nil && *doc.Count == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func runAuthLoadRun(ctx context.Context, root string, seed Seed, runIndex int, defects []string) (*Result, int, error) {
+	if err := checkDefects(defects); err != nil {
+		return nil, 0, err
+	}
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return nil, 0, fmt.Errorf("make the directory of the runs: %w", err)
+	}
+	dir, err := os.MkdirTemp(root, fmt.Sprintf("%s-auth-seed-%s-", ServerLogLayer, seed))
+	if err != nil {
+		return nil, 0, fmt.Errorf("make the directory of the run: %w", err)
+	}
+	res := &Result{Seed: seed, LogLayer: ServerLogLayer, Scenes: check.Scenes{}}
+	keepErr := func(err error) (*Result, int, error) {
+		res.Kept = dir
+		if kerr := res.Keep(dir); kerr != nil {
+			err = errors.Join(err, kerr)
+		}
+		return nil, 0, fmt.Errorf("run auth seed %s, kept in %s: %w", seed, dir, err)
+	}
+	dataDir := filepath.Join(dir, "data")
+	removedDir := filepath.Join(dir, removedWALDir)
+	if err := os.MkdirAll(removedDir, 0o755); err != nil {
+		return keepErr(err)
+	}
+	adminAuth, err := bootstrapAdminIdentity(uint64(seed))
+	if err != nil {
+		return keepErr(err)
+	}
+	plan := workload.NewAuthLoad(uint64(seed), runIndex)
+	ids := map[string]authIdentity{workload.AuthRoleLinkOK: adminAuth}
+	shaByName := make(map[string]string, len(plan.TokenSpecs))
+	for i, spec := range plan.TokenSpecs {
+		tok, sha, derr := deriveNamedToken(uint64(seed), workload.StreamAuth+uint64(100+i))
+		if derr != nil {
+			return keepErr(derr)
+		}
+		shaByName[spec.Name] = sha
+		ids[spec.Name] = authIdentity{
+			token:     opt.Some(tok),
+			tokenName: opt.Some(spec.Name),
+			tokenGen:  opt.Some[uint64](1),
+			roleNames: []string{spec.Role},
+		}
+	}
+	rotTok, rotNewSHA, err := deriveNamedToken(uint64(seed), workload.StreamAuth+900)
+	if err != nil {
+		return keepErr(err)
+	}
+	rotNewAuth := authIdentity{
+		token:     opt.Some(rotTok),
+		tokenName: opt.Some(workload.AuthTokRotate),
+		tokenGen:  opt.Some[uint64](2),
+		roleNames: []string{workload.AuthRoleRotateBase},
+	}
+	_, chgNewSHA, err := deriveNamedToken(uint64(seed), workload.StreamAuth+901)
+	if err != nil {
+		return keepErr(err)
+	}
+	rec := &recorder{}
+	var (
+		lifeScenes lifeSceneSnapshots
+		logLines   []check.LogLine
+		ends       workload.LifeEnds
+		clean      bool
+	)
+	startLife := func(life int, useClock bool) (*serverProcess, *controlSocket, string, error) {
+		scenesPath := filepath.Join(dir, fmt.Sprintf("life-%d.scenes", life))
+		spec := serverSpec{
+			Args:              append(serverArgs(dataDir), "--auth"),
+			KeepWAL:           removedDir,
+			SmallThresholds:   true,
+			AuthBootstrapSeed: opt.Some(uint64(seed)),
+			Defects:           defects,
+			Scenes:            scenesPath,
+		}
+		var ctl *controlSocket
+		var initReqs []controlRequest
+		if useClock && testport.Enabled {
+			var cerr error
+			if ctl, cerr = listenControl(); cerr != nil {
+				return nil, nil, "", cerr
+			}
+			initReqs = append(initReqs, controlRequest{Op: "clock", Name: testport.OsClock, Set: workload.AuthClockStart})
+		}
+		p, serr := startServer(ctx, dir, fmt.Sprintf("life-%d.spec.json", life), spec, ctl, initReqs...)
+		if serr != nil {
+			if ctl != nil {
+				_ = ctl.close()
+			}
+			return nil, nil, "", serr
+		}
+		return p, ctl, scenesPath, nil
+	}
+
+	p0, ctl0, scenes0, err := startLife(0, true)
+	if err != nil {
+		return keepErr(err)
+	}
+	defer func() {
+		if ctl0 != nil {
+			_ = ctl0.close()
+		}
+	}()
+	if p0.addr == "" {
+		stop, _, _ := endServer(p0, dir, 0, syscall.SIGTERM)
+		res.Stop = stop
+		return keepErr(errors.New("auth server life 0 exited before server_started"))
+	}
+	if startAt, perr := time.Parse(time.RFC3339, workload.AuthClockStart); perr == nil {
+		ends.Starts = append(ends.Starts, startAt)
+	}
+	newClient := func(a authIdentity) (*serverClient, error) {
+		return newServerClient(p0.addr, history.EntryGRPC, a)
+	}
+	driveErr := func() error {
+		adminClient, err := newClient(adminAuth)
+		if err != nil {
+			return err
+		}
+		defer adminClient.close()
+		// Setup schema, roles, tokens, and seed rows.
+		setupOps := slices.Concat(
+			workload.AuthSchemaSetupOps(),
+			[]workload.TxOp{workload.AuthCreateTokensOp(plan, shaByName)},
+			workload.AuthSeedDataOps(),
+		)
+		for _, op := range setupOps {
+			if _, _, _, err := adminClient.sendOp(ctx, 0, 0, op, "", rec); err != nil {
+				return err
+			}
+		}
+		if plan.CheckDiskFull && p0.control != nil {
+			stopBytes, merr := readDiskWriteStopBytes(ctx, p0.addr, adminAuth)
+			if merr != nil {
+				return merr
+			}
+			var dc diskSpaceController
+			winIdx, ferr := dc.setFull(p0.control, rec, 0, stopBytes/2, stopBytes)
+			if ferr != nil {
+				return ferr
+			}
+			_, _, _, derr := adminClient.sendOp(ctx, 0, 0, workload.AuthDiskFullRevokeOp(), "", rec)
+			cerr := dc.clearToHigh(p0.control, rec, winIdx, stopBytes)
+			if err := errors.Join(derr, cerr); err != nil {
+				return err
+			}
+		}
+
+		// Phase 1: three concurrent multi-role workers (no raw goroutines).
+		// Worker 0: ENFORCED LINK PK-shortcut, Mode 3 views, held-stream FENCE + REVOKE.
+		// Worker 1: ALTER/DROP TOKEN stream eviction.
+		// Worker 2: mid-Transaction REVOKE, idempotency replay revoke, token rotation replay.
+		wErr := testworkers.EachOn(3, 3, func(w int) error {
+			switch w {
+			case 0:
+				okClient, err := newClient(ids[workload.AuthTokLinkOK])
+				if err != nil {
+					return err
+				}
+				defer okClient.close()
+				noTgtClient, err := newClient(ids[workload.AuthTokLinkNoTgt])
+				if err != nil {
+					return err
+				}
+				defer noTgtClient.close()
+				monClient, err := newClient(ids[workload.AuthTokMonitor])
+				if err != nil {
+					return err
+				}
+				defer monClient.close()
+				readClient, err := newClient(ids[workload.AuthTokReadAll])
+				if err != nil {
+					return err
+				}
+				defer readClient.close()
+				consClient, err := newClient(ids[workload.AuthTokConsume])
+				if err != nil {
+					return err
+				}
+				defer consClient.close()
+				consDirClient, err := newClient(ids[workload.AuthTokConsumeDirect])
+				if err != nil {
+					return err
+				}
+				defer consDirClient.close()
+				admW, err := newClient(adminAuth)
+				if err != nil {
+					return err
+				}
+				defer admW.close()
+				for _, pair := range []struct {
+					c  *serverClient
+					op workload.TxOp
+				}{
+					{okClient, workload.AuthLinkPKShortcutQuery()},
+					{noTgtClient, workload.AuthLinkPKShortcutQuery()},
+					{monClient, workload.AuthMode3FenceQuery()},
+					{readClient, workload.AuthMode3FenceQuery()},
+					{monClient, workload.AuthMode3OutboxQuery()},
+				} {
+					if _, _, _, err := pair.c.sendOp(ctx, 0, 1, pair.op, "", rec); err != nil {
+						return err
+					}
+				}
+				subDirect, err := openSubscribedConsume(ctx, consDirClient, workload.AuthConsumer, workload.AuthConsTenant)
+				if err != nil {
+					return fmt.Errorf("open consume for revoke: %w", err)
+				}
+				if _, _, _, err := admW.sendOp(ctx, 0, 11, workload.AuthRevokeConsumeOp(), "", rec); err != nil {
+					_ = subDirect.stream.Close()
+					return err
+				}
+				evErr := subDirect.awaitEnd()
+				recordAuthConsumeEnd(rec, 1, 0, workload.AuthConsumer, workload.AuthConsTenant, ids[workload.AuthTokConsumeDirect])
+				if connect.CodeOf(evErr) != connect.CodePermissionDenied {
+					return fmt.Errorf("consume after REVOKE CONSUME = %w, want PermissionDenied", evErr)
+				}
+				if plan.CheckFenceHeld {
+					subTen, err := openSubscribedConsume(ctx, consClient, workload.AuthTenConsumer, workload.AuthFencedTenant)
+					if err != nil {
+						return fmt.Errorf("open tenanted consume for fence revoke: %w", err)
+					}
+					fOp, ferr := authFenceOp(seed)
+					if ferr != nil {
+						_ = subTen.stream.Close()
+						return ferr
+					}
+					if _, _, _, err := admW.sendOp(ctx, 0, 11, fOp, "", rec); err != nil {
+						_ = subTen.stream.Close()
+						return err
+					}
+					if _, _, _, err := admW.sendOp(ctx, 0, 11, workload.AuthRevokeAnyTenantOp(), "", rec); err != nil {
+						_ = subTen.stream.Close()
+						return err
+					}
+					tenErr := subTen.awaitEnd()
+					recordAuthConsumeEnd(rec, 1, 0, workload.AuthTenConsumer, workload.AuthFencedTenant, ids[workload.AuthTokConsume])
+					if connect.CodeOf(tenErr) != connect.CodePermissionDenied {
+						return fmt.Errorf("fenced Consume after REVOKE ANY TENANT = %w, want PermissionDenied", tenErr)
+					}
+				}
+				return nil
+			case 1:
+				chgClient, err := newClient(ids[workload.AuthTokChange])
+				if err != nil {
+					return err
+				}
+				defer chgClient.close()
+				admW, err := newClient(adminAuth)
+				if err != nil {
+					return err
+				}
+				defer admW.close()
+				sub, err := openSubscribedConsume(ctx, chgClient, workload.AuthConsumer, workload.AuthChgTenant)
+				if err != nil {
+					return fmt.Errorf("open consume for token change: %w", err)
+				}
+				if _, _, _, err := admW.sendOp(ctx, 0, 21, workload.AuthTokenChangeOp(plan, chgNewSHA), "", rec); err != nil {
+					_ = sub.stream.Close()
+					return err
+				}
+				evErr := sub.awaitEnd()
+				recordAuthConsumeEnd(rec, 2, 0, workload.AuthConsumer, workload.AuthChgTenant, ids[workload.AuthTokChange])
+				if connect.CodeOf(evErr) != connect.CodeUnauthenticated {
+					return fmt.Errorf("consume after token change = %w, want Unauthenticated", evErr)
+				}
+				return nil
+			default:
+				txClient, err := newClient(ids[workload.AuthTokTxRevoke])
+				if err != nil {
+					return err
+				}
+				defer txClient.close()
+				rotClient, err := newClient(ids[workload.AuthTokRotate])
+				if err != nil {
+					return err
+				}
+				defer rotClient.close()
+				rotNewClient, err := newClient(rotNewAuth)
+				if err != nil {
+					return err
+				}
+				defer rotNewClient.close()
+				admW, err := newClient(adminAuth)
+				if err != nil {
+					return err
+				}
+				defer admW.close()
+				replayOp := workload.AuthReplaySeedOp()
+				if _, _, _, err := txClient.sendOp(ctx, 0, 3, replayOp, "", rec); err != nil {
+					return err
+				}
+				if err := runAuthLoadTxMidRevoke(ctx, txClient, admW, rec, 0, 3); err != nil {
+					return err
+				}
+				if _, _, _, err := txClient.sendOp(ctx, 0, 3, replayOp, "", rec); err != nil {
+					return err
+				}
+				rotSeedOp := workload.AuthRotateSeedOp()
+				if _, _, _, err := rotClient.sendOp(ctx, 0, 3, rotSeedOp, "", rec); err != nil {
+					return err
+				}
+				if _, _, _, err := admW.sendOp(ctx, 0, 31, workload.AuthRotateTokenOp(rotNewSHA), "", rec); err != nil {
+					return err
+				}
+				if _, _, _, err := rotClient.sendOp(ctx, 0, 3, rotSeedOp, "", rec); err != nil {
+					return err
+				}
+				if _, _, _, err := rotNewClient.sendOp(ctx, 0, 3, rotSeedOp, "", rec); err != nil {
+					return err
+				}
+				return nil
+			}
+		})
+		if wErr != nil {
+			return wErr
+		}
+
+		// Phase 2: virtual-clock token expiry eviction and DROP OUTBOX audit.
+		if testport.Enabled && p0.control != nil {
+			expClient, err := newClient(ids[workload.AuthTokExpiry])
+			if err != nil {
+				return err
+			}
+			defer expClient.close()
+			subExp, err := openSubscribedConsume(ctx, expClient, workload.AuthConsumer, workload.AuthExpTenant)
+			if err != nil {
+				return fmt.Errorf("open consume for expiry: %w", err)
+			}
+			if _, err := p0.control.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: workload.AuthTokenExpiry}); err != nil {
+				_ = subExp.stream.Close()
+				return err
+			}
+			expErr := subExp.awaitEnd()
+			recordAuthConsumeEnd(rec, 4, 0, workload.AuthConsumer, workload.AuthExpTenant, ids[workload.AuthTokExpiry])
+			if connect.CodeOf(expErr) != connect.CodeUnauthenticated {
+				return fmt.Errorf("consume after clock expiry = %w, want Unauthenticated", expErr)
+			}
+		}
+		if _, err := sendControlSQL(ctx, adminClient.db, rec, 0, 0, check.ActionPauseOutbox, workload.KindOutbox, "", "PAUSE OUTBOX"); err != nil {
+			return err
+		}
+		if _, _, _, err := adminClient.sendOp(ctx, 0, 0, workload.AuthAsyncEmitOp(), "", rec); err != nil {
+			return err
+		}
+		dropRec, err := sendControlSQL(ctx, adminClient.db, rec, 0, 0, check.ActionDropOutbox, workload.KindOutbox, "", workload.AuthDropOutboxSQL())
+		if err != nil {
+			return err
+		}
+		if dropRec.Outcome != history.OK || dropRec.Count != 1 || !dropRec.Changed {
+			return fmt.Errorf("DROP OUTBOX got outcome=%s count=%d changed=%t, want OK count=1 changed=true", dropRec.Outcome, dropRec.Count, dropRec.Changed)
+		}
+		if _, err := sendControlSQL(ctx, adminClient.db, rec, 0, 0, check.ActionResumeOutbox, workload.KindOutbox, "", "RESUME OUTBOX"); err != nil {
+			return err
+		}
+		return nil
+	}()
+	if driveErr != nil {
+		var snapErr error
+		if p0.control != nil {
+			if snap, ok, serr := snapshotControlScenes(p0.control); ok {
+				lifeScenes.record(0, snap)
+			} else if serr != nil {
+				snapErr = serr
+			}
+		}
+		_, _, stopErr := endServer(p0, dir, 0, syscall.SIGKILL)
+		return keepErr(errors.Join(driveErr, snapErr, stopErr))
+	}
+	if plan.KillLife0 {
+		if p0.control != nil && !p0.hasExited() {
+			snap, ok, serr := snapshotControlScenes(p0.control)
+			if ok {
+				lifeScenes.record(0, snap)
+			}
+			if serr != nil {
+				_, _, _ = endServer(p0, dir, 0, syscall.SIGKILL)
+				return keepErr(serr)
+			}
+		}
+		stop0, _, err := endServer(p0, dir, 0, syscall.SIGKILL)
+		if err != nil {
+			return keepErr(err)
+		}
+		logLines = append(logLines, stop0.Lines...)
+		res.Killed++
+		ends.Killed = append(ends.Killed, 0)
+		p1, ctl1, scenes1, err := startLife(1, true)
+		if err != nil {
+			return keepErr(err)
+		}
+		defer func() {
+			if ctl1 != nil {
+				_ = ctl1.close()
+			}
+		}()
+		if p1.addr == "" {
+			stop1, _, _ := endServer(p1, dir, 1, syscall.SIGTERM)
+			res.Stop = stop1
+			return keepErr(errors.New("auth server life 1 exited before server_started"))
+		}
+		if err := sendAll(ctx, p1.addr, history.EntryGRPC, adminAuth, 1, 0, []workload.TxOp{workload.AuthFinalReadOp()}, rec); err != nil {
+			_, _, _ = endServer(p1, dir, 1, syscall.SIGKILL)
+			return keepErr(err)
+		}
+		stop1, _, err := endServer(p1, dir, 1, syscall.SIGTERM)
+		if err != nil {
+			return keepErr(err)
+		}
+		logLines = append(logLines, stop1.Lines...)
+		counted1, err := readScenes(scenes1)
+		if err != nil {
+			return keepErr(err)
+		}
+		lifeScenes.record(1, counted1)
+		res.Stop = stop1
+		clean = !stop1.Stopped && !stop1.Killed
+	} else {
+		stop0, _, err := endServer(p0, dir, 0, syscall.SIGTERM)
+		if err != nil {
+			return keepErr(err)
+		}
+		logLines = append(logLines, stop0.Lines...)
+		counted0, err := readScenes(scenes0)
+		if err != nil {
+			return keepErr(err)
+		}
+		lifeScenes.record(0, counted0)
+		res.Stop = stop0
+		clean = !stop0.Stopped && !stop0.Killed
+	}
+	res.History = rec.history()
+	res.Consumes = rec.consumeHistory()
+	res.SpaceWindows = rec.diskSpaceWindows()
+	lifeScenes.mergeInto(res.Scenes)
+	if !checkDropOutboxAuditLines(logLines) {
+		res.Violations = append(res.Violations, history.Violation{
+			Check:     history.CheckNameHistory,
+			Invariant: "AU-1",
+			Message:   "DROP OUTBOX did not emit the expected structured audit event",
+		})
+	}
+	if err := checkServerRun(ctx, dir, dataDir, res, clean, false, ends, logLines, opt.Some(uint64(seed)), adminAuth, sqlmodel.AuthTenantLayout()); err != nil {
+		return keepErr(err)
+	}
+	if len(res.Violations) == 0 {
+		if err := os.RemoveAll(dir); err != nil {
+			return nil, 0, fmt.Errorf("remove auth run dir: %w", err)
+		}
+		return res, 1, nil
+	}
+	res.Kept = dir
+	if err := res.Keep(dir); err != nil {
+		return nil, 0, fmt.Errorf("keep auth run of seed %s in %s: %w", seed, dir, err)
+	}
+	return res, 1, nil
 }

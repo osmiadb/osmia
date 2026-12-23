@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/test/harness/check/authcheck"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -41,8 +42,17 @@ type authObsSnapshot struct {
 // authcheck verifies AU-1 against real token lifecycle, expiration, and
 // privilege state across each operation's concurrency window [lower, upper].
 func buildAuthObs(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, commits []history.Commit) (map[int]checkcore.AuthObservation, error) {
+	obs, _, err := buildAuthObsWithGrants(hi, idem, commits)
+	return obs, err
+}
+
+// buildAuthObsWithGrants reconstructs per-operation AuthObservation entries and
+// returns a window-aware OpGrantFunc backed by the same committed Meta auth
+// snapshots so authcheck can verify LINK target SELECT privileges without false
+// positives across concurrent GRANT/REVOKE or ALTER TOKEN operations.
+func buildAuthObsWithGrants(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, commits []history.Commit) (map[int]checkcore.AuthObservation, authcheck.OpGrantFunc, error) {
 	if hi == nil || len(hi.Ops) == 0 || len(commits) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	authKV := map[string][]byte{}
 	liveTokens := map[string]authz.TokenEntry{}
@@ -54,7 +64,7 @@ func buildAuthObs(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, 
 		}
 		e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
 		if err != nil {
-			return nil, fmt.Errorf("buildAuthObs decode entry at LSN %d: %w", cm.LSN, err)
+			return nil, nil, fmt.Errorf("buildAuthObs decode entry at LSN %d: %w", cm.LSN, err)
 		}
 		changed := false
 		for _, m := range e.Mutations {
@@ -62,13 +72,13 @@ func buildAuthObs(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, 
 			case logentry.TablePut:
 				c, err := applyAuthPut(cm.LSN, mut.Key, mut.Value, authKV, liveTokens, tokenNameByID)
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				changed = changed || c
 			case logentry.TableDelete:
 				c, err := applyAuthDelete(cm.LSN, mut.Key, authKV, liveTokens, tokenNameByID)
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				changed = changed || c
 			}
@@ -78,7 +88,7 @@ func buildAuthObs(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, 
 		}
 		snap, err := catalog.LoadAuthSnapshot(scanAuthKV(authKV))
 		if err != nil {
-			return nil, fmt.Errorf("buildAuthObs load auth snapshot at LSN %d: %w", cm.LSN, err)
+			return nil, nil, fmt.Errorf("buildAuthObs load auth snapshot at LSN %d: %w", cm.LSN, err)
 		}
 		snap = snap.WithAuthEnabled(true)
 		tokens := make([]authz.TokenEntry, 0, len(liveTokens))
@@ -87,7 +97,7 @@ func buildAuthObs(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, 
 		}
 		events, err := snapshotEventTargets(authKV)
 		if err != nil {
-			return nil, fmt.Errorf("buildAuthObs load event targets at LSN %d: %w", cm.LSN, err)
+			return nil, nil, fmt.Errorf("buildAuthObs load event targets at LSN %d: %w", cm.LSN, err)
 		}
 		snaps = append(snaps, authObsSnapshot{
 			lsn:    cm.LSN,
@@ -98,7 +108,7 @@ func buildAuthObs(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, 
 		})
 	}
 	if len(snaps) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	done := hi.Done()
 	out := map[int]checkcore.AuthObservation{}
@@ -126,10 +136,46 @@ func buildAuthObs(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, 
 		}
 		out[i] = observeAuthOp(hi, snaps, startIdx, endIdx, upper, i, op, tokName)
 	}
-	if len(out) == 0 {
-		return nil, nil
+	opAllows := func(opIdx int, _ []authz.RoleName, req authz.RequiredPrivilege) bool {
+		if opIdx < 0 || opIdx >= len(hi.Ops) {
+			return true
+		}
+		op := hi.Ops[opIdx]
+		if op.Request == nil {
+			return true
+		}
+		tokName, hasTok := op.Request.TokenName.Get()
+		if !hasTok {
+			return true
+		}
+		lower, upper, _ := hi.Window(idem, opIdx, done)
+		startIdx := lastSnapAtOrBefore(snaps, lower)
+		endIdx := lastSnapAtOrBefore(snaps, upper)
+		if endIdx < 0 {
+			return true
+		}
+		sawLive := false
+		for k := max(startIdx, 0); k <= endIdx; k++ {
+			sn := snaps[k]
+			entry, isLive := lookupToken(sn.tokens, tokName)
+			if !isLive {
+				continue
+			}
+			sawLive = true
+			roles := sn.snap.ExpandRoles([]authz.RoleName{entry.Role})
+			if slices.Contains(roles, authz.RoleAdmin()) || slices.Contains(roles, authz.RoleReadAll()) {
+				return true
+			}
+			if sn.snap.HasPrivilege(roles, req) {
+				return true
+			}
+		}
+		return !sawLive
 	}
-	return out, nil
+	if len(out) == 0 {
+		return nil, opAllows, nil
+	}
+	return out, opAllows, nil
 }
 
 func applyAuthPut(lsn logentry.LSN, key, value []byte, authKV map[string][]byte, liveTokens map[string]authz.TokenEntry, tokenNameByID map[string]string) (bool, error) {
@@ -368,6 +414,32 @@ func observeAuthOp(hi *checkcore.HistoryIndex, snaps []authObsSnapshot, startIdx
 		}
 		if obs, ok := nonAdminObs.Get(); ok {
 			return obs
+		}
+	}
+	if op.Outcome == history.OK && checkcore.Replayed(op) && startIdx >= 0 {
+		allDenied := true
+		sawLive := false
+		for k := startIdx; k <= endIdx; k++ {
+			sn := snaps[k]
+			entry, isLive := lookupToken(sn.tokens, tokName)
+			if !isLive {
+				allDenied = false
+				break
+			}
+			sawLive = true
+			roles := sn.snap.ExpandRoles([]authz.RoleName{entry.Role})
+			if privilegeOutcome(sn, roles, hi.Statements, i, op, hi.TenantLayout) != checkcore.PrivilegeDenied {
+				allDenied = false
+				break
+			}
+		}
+		if sawLive && allDenied {
+			sn := snaps[endIdx]
+			obsAt := upperTime
+			if obsAt.IsZero() {
+				obsAt = snapObservedAt(hi, sn, upper)
+			}
+			return obsFromSnapshot(sn, obsAt, op, tokName, checkcore.PrivilegeDenied)
 		}
 	}
 	sn := snaps[endIdx]

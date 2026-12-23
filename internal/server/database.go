@@ -45,12 +45,12 @@ func newDatabaseService(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate
 	return &databaseService{d: d, reg: reg, gate: gate, conns: cs, cg: cg, sessions: sessions}
 }
 
-func (s *databaseService) registerStream(ctx context.Context, st *conns.Stream, fail func(error), recheck func(auth.LivePrincipal) error) (func(), error) {
+func (s *databaseService) registerStream(ctx context.Context, kind session.StreamKind, st *conns.Stream, fail func(error), recheck func(auth.LivePrincipal) error) (func(), error) {
 	p, ok := principalFromContext(ctx)
 	if !ok {
 		return func() {}, nil
 	}
-	unreg, err := s.sessions.RegisterStream(p, s.d.Clock.Now(), s.evictStream(st, fail), recheck)
+	unreg, err := s.sessions.RegisterStream(kind, p, s.d.Clock.Now(), s.evictStream(st, fail), recheck)
 	if err != nil {
 		if af, isAF := errors.AsType[*auth.AuthFailureError](err); isAF {
 			s.reg.AuthFailed(af.Cause)

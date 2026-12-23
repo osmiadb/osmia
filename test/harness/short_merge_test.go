@@ -9,8 +9,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness"
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/check/authcheck"
 	"github.com/osmiadb/osmia/test/harness/check/diskfullcheck"
 )
 
@@ -61,6 +63,7 @@ func fullShortScenes() (servers, total check.Scenes, faults *harness.FaultReport
 		harness.ScheduleRefusalSceneNames,
 		check.OutboxSceneNames,
 		harness.OutboxRefusalSceneNames,
+		authcheck.SceneNames,
 	)
 	return servers, total, faults
 }
@@ -295,6 +298,20 @@ func TestShortRunMergeReports(t *testing.T) {
 		if probs := shortRunMergedProblems(harness.ShortSize(), m4); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), "auth runs") {
 			t.Errorf("insufficient auth runs: probs=%v", probs)
 		}
+		mZeroAuth := baseMerged()
+		mZeroAuth.faults.AuthRunsCompleted = 0
+		if probs := shortRunMergedProblems(harness.ShortSize(), mZeroAuth); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), "auth runs") {
+			t.Errorf("zero auth runs: probs=%v", probs)
+		}
+		if testport.Enabled {
+			for _, sc := range authcheck.SceneNames {
+				mZero := baseMerged()
+				mZero.faults.Scenes[sc] = 0
+				if probs := shortRunMergedProblems(harness.ShortSize(), mZero); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
+					t.Errorf("short merge zero auth scene %s: probs=%v", sc, probs)
+				}
+			}
+		}
 
 		if harness.ShortSize().DiskFulls > 0 {
 			m5 := baseMerged()
@@ -320,6 +337,7 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 	baseReport := func() *harness.FaultReport {
 		rep := newFaultTotal(1)
 		size := harness.CompletionSize
+		rep.AuthRunsCompleted = size.AuthRuns
 		rep.Injected = map[string]int{
 			harness.FaultKill:       size.Kills,
 			harness.FaultCrashPoint: size.CrashPoints,
@@ -358,6 +376,7 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 			check.OutboxSceneNames,
 			harness.OutboxRefusalSceneNames,
 			diskfullcheck.SceneNames,
+			authcheck.SceneNames,
 		)
 		return rep
 	}
@@ -375,6 +394,23 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 		r.Scenes[sc] = 0
 		if probs := completionOutcomeProblems(harness.CompletionSize, r); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
 			t.Errorf("completion outcome zero scene %s: probs=%v", sc, probs)
+		}
+	}
+	if harness.CompletionSize.AuthRuns == 0 {
+		t.Fatal("CompletionSize.AuthRuns = 0, want > 0")
+	}
+	zeroAuth := baseReport()
+	zeroAuth.AuthRunsCompleted = 0
+	if probs := completionOutcomeProblems(harness.CompletionSize, zeroAuth); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), "auth runs") {
+		t.Errorf("zero AuthRunsCompleted: probs=%v", probs)
+	}
+	if testport.Enabled {
+		for _, sc := range authcheck.SceneNames {
+			r := baseReport()
+			r.Scenes[sc] = 0
+			if probs := completionOutcomeProblems(harness.CompletionSize, r); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
+				t.Errorf("completion outcome zero auth scene %s: probs=%v", sc, probs)
+			}
 		}
 	}
 }

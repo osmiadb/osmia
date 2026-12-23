@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/server/internal/session"
 )
 
 // Transaction runs one interactive transaction over the stream. The client
@@ -40,7 +41,7 @@ import (
 func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
 	ctx, ts := s.conns.AttachTx(ctx)
 	defer ts.Cancel(nil)
-	unreg, err := s.registerStream(ctx, ts, nil, nil)
+	unreg, err := s.registerStream(ctx, session.StreamTransaction, ts, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -81,7 +82,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		_, err := auth.AuthorizeDataTx(lp, b.Tenant)
 		return err
 	}
-	unregTenant, err := s.registerStream(ctx, ts, nil, recheck)
+	unregTenant, err := s.registerStream(ctx, session.StreamTransaction, ts, nil, recheck)
 	if err != nil {
 		return err
 	}

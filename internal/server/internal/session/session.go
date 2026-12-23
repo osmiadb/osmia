@@ -30,6 +30,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -42,17 +43,27 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 const expiryTaskName = "session expiry"
 
 var _ authz.CatalogObserver = (*Registry)(nil)
 
+// StreamKind identifies the authenticated streaming RPC tracked by Registry.
+type StreamKind uint8
+
+const (
+	StreamTransaction StreamKind = iota + 1
+	StreamConsume
+)
+
 // streamID uniquely identifies one registered stream inside a Registry.
 type streamID uint64
 
 type entry struct {
 	id        streamID
+	kind      StreamKind
 	principal authz.Principal
 	expiresAt opt.Val[time.Time]
 	evict     func(error)
@@ -62,8 +73,9 @@ type entry struct {
 }
 
 type eviction struct {
-	fn  func(error)
-	err error
+	fn    func(error)
+	err   error
+	scene string
 }
 
 // Registry tracks active authenticated streams and evicts them when their
@@ -149,7 +161,10 @@ func (r *Registry) Close() error {
 // RegisterStream re-verifies p against latestSnap at now under mu, executes
 // recheck (if non-nil) against the verified LivePrincipal, and registers the
 // stream before releasing mu. Call unregister when the stream exits.
-func (r *Registry) RegisterStream(p authz.Principal, now time.Time, evict func(error), recheck func(auth.LivePrincipal) error) (unregister func(), err error) {
+func (r *Registry) RegisterStream(kind StreamKind, p authz.Principal, now time.Time, evict func(error), recheck func(auth.LivePrincipal) error) (unregister func(), err error) {
+	if kind != StreamTransaction && kind != StreamConsume {
+		return nil, dberr.Internal(errors.New("registered stream has an unknown stream kind"))
+	}
 	r.mu.Lock()
 	snap := r.latestSnap
 	if snap == nil {
@@ -180,6 +195,7 @@ func (r *Registry) RegisterStream(p authz.Principal, now time.Time, evict func(e
 	r.nextID++
 	e := &entry{
 		id:        r.nextID,
+		kind:      kind,
 		principal: p,
 		evict:     evict,
 		recheck:   recheck,
@@ -217,13 +233,17 @@ func (r *Registry) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion,
 		lp, af := auth.VerifyLiveCredential(e.principal, now, snap)
 		if af != nil {
 			r.removeLocked(e)
-			toEvict = append(toEvict, eviction{fn: e.evict, err: af})
+			toEvict = append(toEvict, eviction{fn: e.evict, err: af, scene: testport.AuthStreamEvictedOnTokenChange})
 			continue
 		}
 		if e.recheck != nil {
 			if rerr := e.recheck(lp); rerr != nil {
 				r.removeLocked(e)
-				toEvict = append(toEvict, eviction{fn: e.evict, err: rerr})
+				var sc string
+				if e.kind == StreamConsume {
+					sc = testport.AuthConsumeEvictedOnRevoke
+				}
+				toEvict = append(toEvict, eviction{fn: e.evict, err: rerr, scene: sc})
 			}
 		}
 	}
@@ -253,7 +273,7 @@ func (r *Registry) ExpireAt(now time.Time) opt.Val[time.Time] {
 				evictErr = af
 			}
 		}
-		toEvict = append(toEvict, eviction{fn: top.evict, err: evictErr})
+		toEvict = append(toEvict, eviction{fn: top.evict, err: evictErr, scene: testport.AuthStreamEvictedOnExpiry})
 	}
 	nextAt := opt.None[time.Time]()
 	if top, ok := r.expiries.Peek(); ok {
@@ -288,6 +308,9 @@ func (r *Registry) removeLocked(e *entry) {
 
 func runEvictions(list []eviction) {
 	for _, ev := range list {
+		if ev.scene != "" {
+			testport.Scene(ev.scene)
+		}
 		if ev.fn != nil {
 			ev.fn(ev.err)
 		}

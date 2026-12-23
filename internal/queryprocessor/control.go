@@ -116,6 +116,11 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 		}
 		action = controlResumeTarget{object: s.Object, name: s.Name}
 	default:
+		if _, err := meta.auth.controlAdmin(func() (catalog.AuthSnapshot, error) {
+			return meta.auth.liveSnapshot(ctx)
+		}, cap, "statement requires the admin role"); err != nil {
+			return ControlResult{}, err
+		}
 		return ControlResult{}, dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not run %s", dberr.IdentOf(parsed.Statement.Kind())))
 	}
 	class := controlDiskFullClass(action)

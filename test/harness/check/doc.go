@@ -102,7 +102,10 @@
 //     life-scoped DiskSpaceWindow ordering and DISK_FULL rejection and reclaim
 //     admission rules over operations and committed entries (OP-2), and
 //     consumercheck.CheckDiskFull to validate consumer control and settlement
-//     rules under DISK_FULL (OP-2).
+//     rules under DISK_FULL (OP-2). It invokes package authcheck with
+//     per-operation auth snapshot grant checks reconstructed from committed
+//     Meta auth state so TN-3 system view scope, LINK target SELECT, and
+//     revoked idempotency replay rules are enforced across auth runs.
 //   - CheckSerial and CheckSerialState check TX-3 on a serial run: the
 //     batches of a run on a server, sent again one at a time, in the commit
 //     order, to a new server, with the values of NOW() and uuidv7(), and the

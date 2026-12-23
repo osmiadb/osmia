@@ -68,9 +68,9 @@ func linkModel(t *testing.T) (stubModelView, authz.PrivilegeTarget, authz.Privil
 		t.Fatal(err)
 	}
 	mv := stubModelView{tables: map[string]catalog.Table{
-		"public.child":  *child,
-		"public.parent": *parent,
-		"public.grand":  *grand,
+		"child":  *child,
+		"parent": *parent,
+		"grand":  *grand,
 	}}
 	return mv, authz.TableTarget(schemaName, parentName), authz.TableTarget(schemaName, grandName)
 }

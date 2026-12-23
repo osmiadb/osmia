@@ -15,6 +15,10 @@ import (
 // GrantFunc reports whether the caller's roles hold req.
 type GrantFunc func(roles []authz.RoleName, req authz.RequiredPrivilege) bool
 
+// OpGrantFunc reports whether operation opIdx's caller holds req on at least
+// one live auth snapshot in the operation's concurrency window.
+type OpGrantFunc func(opIdx int, roles []authz.RoleName, req authz.RequiredPrivilege) bool
+
 type callerInfo struct {
 	roles       []authz.RoleName
 	hasAdmin    bool
@@ -171,6 +175,19 @@ const SceneAuthPrivNotModelled = "auth_privilege_not_modelled"
 // pre-execution PERMISSION_DENIED/UNAUTHENTICATED denials keyed by op index
 // so idempotency checks keep TX-6 strict without false alarms after revokes.
 func CheckWithDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings *checkcore.Findings, allows GrantFunc) map[int]checkcore.AuthDenial {
+	var opAllows OpGrantFunc
+	if allows != nil {
+		opAllows = func(_ int, roles []authz.RoleName, req authz.RequiredPrivilege) bool {
+			return allows(roles, req)
+		}
+	}
+	return CheckWithOpDenials(h, m, findings, opAllows)
+}
+
+// CheckWithOpDenials verifies TN-3 and AU-1 invariants using per-operation
+// grant lookup opAllows (when non-nil) and returns verified pre-execution
+// denials keyed by op index.
+func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings *checkcore.Findings, opAllows OpGrantFunc) map[int]checkcore.AuthDenial {
 	if h == nil || findings == nil {
 		return nil
 	}
@@ -197,11 +214,19 @@ func CheckWithDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings
 				if exp, ok := obs.Credential.ExpiresAt.Get(); ok && !obs.ObservedAt.Before(exp) {
 					expired = true
 				}
+				rotated := false
+				if reqGen, ok := op.Request.TokenGen.Get(); ok {
+					if obsGen, hasObsGen := obs.Credential.Generation.Get(); hasObsGen && uint64(obsGen) != reqGen {
+						rotated = true
+					}
+				}
 				switch {
 				case !obs.TokenLive:
 					denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisTokenNotLive)
 				case expired:
 					denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisTokenExpired)
+				case rotated:
+					denials = recordAuthDenial(denials, i, op, checkcore.DenialBasisTokenRotated)
 				default:
 					findings.AddViolation("AU-1", "operation %d failed with %s for live unexpired caller %q", op.ID, authErrLabel(op), tok)
 				}
@@ -218,8 +243,21 @@ func CheckWithDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings
 		if op.Outcome != history.OK || !op.Request.TokenName.IsSome() {
 			continue
 		}
+		if checkcore.Replayed(op) {
+			if obs, hasObs := h.AuthObs[i]; hasObs && obs.Privilege == checkcore.PrivilegeDenied {
+				tok, _ := op.Request.TokenName.Get()
+				findings.AddViolation("TN-3", "operation %d replayed with %q after required privilege was revoked", op.ID, tok)
+			}
+		}
 		if i >= len(h.Statements) {
 			continue
+		}
+		var allows GrantFunc
+		if opAllows != nil {
+			opIdx := i
+			allows = func(roles []authz.RoleName, req authz.RequiredPrivilege) bool {
+				return opAllows(opIdx, roles, req)
+			}
 		}
 		env := checkEnv{
 			op:       op,
@@ -413,6 +451,13 @@ func hasOuterQualifier(outer *tableOrigin, parts []*syntax.Ident) bool {
 	return false
 }
 
+func lookupLatestTable(m checkcore.ModelView, schema, name string) (catalog.Table, bool) {
+	if schema == "" || schema == catalog.PublicName {
+		return m.LatestTable(name)
+	}
+	return m.LatestTable(schema + "." + name)
+}
+
 func (e checkEnv) resolveOrigin(name *syntax.ObjectName, alias *syntax.Ident, outer *tableOrigin) *tableOrigin {
 	if name == nil || name.Name == nil || !e.tracksLinks() {
 		return outer
@@ -431,7 +476,7 @@ func (e checkEnv) resolveOrigin(name *syntax.ObjectName, alias *syntax.Ident, ou
 		schema = name.Schema.Name
 	}
 	quals := objectOriginQuals(name, alias)
-	if def, found := e.m.LatestTable(schema + "." + name.Name.Name); found {
+	if def, found := lookupLatestTable(e.m, schema, name.Name.Name); found {
 		return &tableOrigin{
 			target: tableOriginTarget{def: def},
 			quals:  quals,
@@ -728,7 +773,7 @@ func stepLinkTarget(env checkEnv, cur *catalog.Table, name string) *catalog.Tabl
 			return nil
 		}
 	}
-	next, found := env.m.LatestTable(targetSchema + "." + lnk.TargetName)
+	next, found := lookupLatestTable(env.m, targetSchema, lnk.TargetName)
 	if !found {
 		return nil
 	}

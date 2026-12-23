@@ -33,6 +33,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -43,11 +44,15 @@ func TestAuthRunsOutsideFaultNamesAndPartitions(t *testing.T) {
 	if slices.Contains(FaultNames, "auth") {
 		t.Fatalf("FaultNames must not contain auth: %v", FaultNames)
 	}
-	if got := ShortSize().AuthRuns; got != 1 {
-		t.Fatalf("ShortSize().AuthRuns = %d, want 1", got)
+	wantShortAuth := 1
+	if testport.Enabled {
+		wantShortAuth = 2
 	}
-	if got := CompletionSize.AuthRuns; got != 0 {
-		t.Fatalf("CompletionSize.AuthRuns = %d, want 0", got)
+	if got := ShortSize().AuthRuns; got != wantShortAuth {
+		t.Fatalf("ShortSize().AuthRuns = %d, want %d", got, wantShortAuth)
+	}
+	if got := CompletionSize.AuthRuns; got != 250 {
+		t.Fatalf("CompletionSize.AuthRuns = %d, want 250", got)
 	}
 
 	const total = 7

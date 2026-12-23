@@ -261,10 +261,10 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		}
 	}
 	// l.lifeScenes is the sole authoritative owner of serverSceneNames
-	// (check.BatchScenes and diskfullcheck.SceneNames) in res.Scenes for
-	// server-process runs; checkServerRun strips diskfullcheck.SceneNames from
-	// tc.Scenes() so child testport counts are never double-counted with
-	// diskfullcheck or schedulecheck.
+	// (check.BatchScenes, diskfullcheck.SceneNames, and authcheck.SceneNames)
+	// in res.Scenes for server-process runs; checkServerRun strips
+	// diskfullcheck.SceneNames from tc.Scenes() so child testport counts are
+	// never double-counted with diskfullcheck or schedulecheck.
 	l.lifeScenes.mergeInto(res.Scenes)
 	res.Scenes.Add(l.scenes)
 	res.Violations = append(res.Violations, l.cliViolations...)

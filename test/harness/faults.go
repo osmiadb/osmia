@@ -278,12 +278,16 @@ func ShortSize() Size {
 	if diskFaultsBuilt {
 		s.CrashPoints, s.WriteFailures, s.DiskFulls = 1, len(faultVariants(FaultWrite)), len(faultVariants(FaultDiskFull))
 	}
+	if testport.Enabled {
+		s.AuthRuns = 2
+	}
 	return s
 }
 
 // CompletionSize is the size of the faults of the completion run: 10,000
-// kills, and 1,000 of each other fault. It needs the test-only build.
-var CompletionSize = Size{Kills: 10000, CrashPoints: 1000, WriteFailures: 1000, Corruptions: 1000, ClockJumps: 1000, Disconnects: 1000, DiskFulls: 1000}
+// kills, and 1,000 of each other fault, plus 250 auth runs. It needs the
+// test-only build.
+var CompletionSize = Size{Kills: 10000, CrashPoints: 1000, WriteFailures: 1000, Corruptions: 1000, ClockJumps: 1000, Disconnects: 1000, DiskFulls: 1000, AuthRuns: 250}
 
 // check returns an error when this build cannot run a run of the size.
 func (s Size) check() error {
@@ -620,7 +624,7 @@ func RunFaults(ctx context.Context, cfg FaultConfig) (*FaultReport, error) {
 		}
 		if i >= len(runs) {
 			ap := authPlans[i-len(runs)]
-			res, err := runAuthRun(ctx, cfg.Root, ap.seed, cfg.Defects)
+			res, err := runAuthRun(ctx, cfg.Root, ap.seed, ap.index, cfg.Defects)
 			if err != nil {
 				return fmt.Errorf("run auth run %d with the seed %s: %w", ap.index, ap.seed, err)
 			}

@@ -47,6 +47,7 @@ const (
 	DenialBasisInvalid DenialBasis = iota
 	DenialBasisTokenNotLive
 	DenialBasisTokenExpired
+	DenialBasisTokenRotated
 	DenialBasisInsufficientPrivilege
 	DenialBasisNotModelled
 )

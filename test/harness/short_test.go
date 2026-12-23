@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness"
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/check/authcheck"
 )
 
 var (
@@ -523,6 +524,11 @@ func faultProblems(size harness.Size, variant string, n int, rep *harness.FaultR
 	}
 	if rep.AuthRunsCompleted < size.AuthRuns*n {
 		problems = append(problems, fmt.Sprintf("the runs completed %d auth runs, want at least %d", rep.AuthRunsCompleted, size.AuthRuns*n))
+	}
+	if testport.Enabled && variant == "" && size.AuthRuns > 0 {
+		if missing := rep.Scenes.Missing(authcheck.SceneNames); len(missing) > 0 {
+			problems = append(problems, fmt.Sprintf("the auth scenes %v did not happen", missing))
+		}
 	}
 	if size.CrashPoints > 0 {
 		for _, kind := range harness.CrashKinds(variant) {

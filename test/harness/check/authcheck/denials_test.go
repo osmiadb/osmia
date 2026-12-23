@@ -58,6 +58,18 @@ func TestCheckWithDenialsSeparatesVerifiedFromUnverified(t *testing.T) {
 				Outcome: history.Fail,
 				Code:    "permission_denied",
 			},
+			{
+				ID:      7,
+				Request: &history.Request{Body: history.ExecuteTxRequest{}, TokenName: opt.Some("tok_rot"), TokenGen: opt.Some[uint64](1), RoleNames: []string{"app"}},
+				Outcome: history.Fail,
+				Code:    "unauthenticated",
+			},
+			{
+				ID:      8,
+				Request: &history.Request{Body: history.ExecuteTxRequest{}, TokenName: opt.Some("tok_same_gen"), TokenGen: opt.Some[uint64](2), RoleNames: []string{"app"}},
+				Outcome: history.Fail,
+				Code:    "unauthenticated",
+			},
 		},
 		AuthObs: map[int]checkcore.AuthObservation{
 			0: {Credential: checkcore.CredentialIncarnation{TokenID: opt.Some(ids.ObjectID(1)), Generation: opt.Some(authz.TokenGeneration(1)), RoleNames: []string{"app"}}, ObservedAt: now, TokenLive: true, Privilege: checkcore.PrivilegeDenied},
@@ -65,6 +77,8 @@ func TestCheckWithDenialsSeparatesVerifiedFromUnverified(t *testing.T) {
 			3: {Credential: checkcore.CredentialIncarnation{TokenID: opt.Some(ids.ObjectID(3)), Generation: opt.Some(authz.TokenGeneration(1)), RoleNames: []string{"app"}}, ObservedAt: now, TokenLive: true},
 			4: {Credential: checkcore.CredentialIncarnation{TokenID: opt.Some(ids.ObjectID(4)), Generation: opt.Some(authz.TokenGeneration(1)), RoleNames: []string{"admin"}}, ObservedAt: now, TokenLive: true},
 			6: {Credential: checkcore.CredentialIncarnation{TokenID: opt.Some(ids.ObjectID(6)), Generation: opt.Some(authz.TokenGeneration(1)), RoleNames: []string{"app"}}, ObservedAt: now, TokenLive: true, Privilege: checkcore.PrivilegeAllowed},
+			7: {Credential: checkcore.CredentialIncarnation{TokenID: opt.Some(ids.ObjectID(7)), Generation: opt.Some(authz.TokenGeneration(2)), RoleNames: []string{"app"}}, ObservedAt: now, TokenLive: true},
+			8: {Credential: checkcore.CredentialIncarnation{TokenID: opt.Some(ids.ObjectID(8)), Generation: opt.Some(authz.TokenGeneration(2)), RoleNames: []string{"app"}}, ObservedAt: now, TokenLive: true},
 		},
 	}
 	f := checkcore.NewFindings(nil, checkcore.Scenes{})
@@ -75,12 +89,15 @@ func TestCheckWithDenialsSeparatesVerifiedFromUnverified(t *testing.T) {
 	if denials[1].Basis != checkcore.DenialBasisTokenExpired || !denials[1].IsVerified() {
 		t.Fatalf("expected op 1 verified with token expired, got %+v", denials[1])
 	}
-	for _, id := range []int{2, 3, 4, 5, 6} {
+	if denials[7].Basis != checkcore.DenialBasisTokenRotated || !denials[7].IsVerified() {
+		t.Fatalf("expected op 7 verified with token rotated, got %+v", denials[7])
+	}
+	for _, id := range []int{2, 3, 4, 5, 6, 8} {
 		if denials[id].IsVerified() {
 			t.Fatalf("expected op %d NOT to be verified, got %+v", id, denials[id])
 		}
 	}
-	if len(f.Violations()) != 3 {
-		t.Fatalf("got %d violations %v, want 3 AU-1 violations", len(f.Violations()), f.Violations())
+	if len(f.Violations()) != 4 {
+		t.Fatalf("got %d violations %v, want 4 AU-1 violations", len(f.Violations()), f.Violations())
 	}
 }

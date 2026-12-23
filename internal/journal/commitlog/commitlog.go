@@ -41,6 +41,7 @@ import (
 	"io"
 	"io/fs"
 	"path/filepath"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -54,6 +55,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/segindex"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -91,6 +93,11 @@ type Options struct {
 	// closes it.
 	Executor *background.Executor
 
+	// RetainUntilShipped, when true, prevents reclaiming any closed segment
+	// until every shard span in it has also been marked shipped via
+	// MarkShipped.
+	RetainUntilShipped bool
+
 	maxEntry int
 	maxGroup int
 }
@@ -98,6 +105,11 @@ type Options struct {
 // CommitLog is a node-shared multi-shard journal. The zero value is not
 // usable. Call Open.
 type CommitLog struct {
+	// RetainUntilShipped, when true, prevents reclaiming any closed segment
+	// until every shard span in it has also been marked shipped via
+	// MarkShipped.
+	RetainUntilShipped bool
+
 	maxEntry int
 	maxGroup int
 	state    *logstate.State
@@ -159,10 +171,12 @@ func Open(fsys vfs.FS, dir string, opts Options) (*CommitLog, error) {
 		initialMetas[i] = seg.Meta
 	}
 	state := logstate.New(logstate.Config{
-		NextSeq:      rec.nextSeq,
-		NextShardNum: rec.nextShardNum,
-		Shards:       rec.shards,
-		Segments:     rec.segments,
+		NextSeq:            rec.nextSeq,
+		NextShardNum:       rec.nextShardNum,
+		RetainUntilShipped: opts.RetainUntilShipped,
+		Now:                clock.Monotonic(),
+		Shards:             rec.shards,
+		Segments:           rec.segments,
 	})
 	index := segindex.New(fsys, state, initialMetas)
 	remover := reclaim.New(fsys, dir, index)
@@ -251,6 +265,34 @@ func (c *CommitLog) ShardIDs() []ids.ShardID {
 // have checkpointed up to their committed LSNs.
 func (c *CommitLog) PendingBytes() int64 {
 	return c.state.PendingBytes()
+}
+
+// UnshippedBytes returns the total WAL bytes from the oldest segment holding
+// an unshipped entry through the newest segment when RetainUntilShipped is
+// enabled, or 0 otherwise.
+func (c *CommitLog) UnshippedBytes() int64 {
+	return c.state.UnshippedBytes()
+}
+
+// MarkShipped advances shardID's shipped LSN monotonically to lsn and reclaims
+// any closed segments that are now eligible for removal.
+func (c *CommitLog) MarkShipped(shardID ids.ShardID, lsn logentry.LSN) error {
+	return c.cp.markShipped(shardID, lsn)
+}
+
+// SetCloneFloor pins or advances shardID's clone retention floor when floor is
+// Some (keeping every segment holding an entry at or after that LSN), or
+// releases the floor when floor is None, reclaiming any newly eligible closed
+// segments.
+func (c *CommitLog) SetCloneFloor(shardID ids.ShardID, floor opt.Val[logentry.LSN]) error {
+	return c.cp.setCloneFloor(shardID, floor)
+}
+
+// OldestPinnedCloneSegmentAge returns the age on clock.Monotonic of the oldest
+// closed segment whose reclamation is blocked by a shard's clone floor, or
+// opt.None when no closed segment is blocked by one.
+func (c *CommitLog) OldestPinnedCloneSegmentAge() opt.Val[time.Duration] {
+	return c.state.OldestPinnedCloneSegmentAge(clock.Monotonic())
 }
 
 // Close flushes all accepted pending entries (unless a write failure already

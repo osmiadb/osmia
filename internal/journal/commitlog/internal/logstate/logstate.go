@@ -19,9 +19,11 @@ package logstate
 import (
 	"cmp"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -75,10 +77,12 @@ type SegmentInit struct {
 
 // Config holds the recovered initial state passed to New.
 type Config struct {
-	NextSeq      SegmentSeq
-	NextShardNum ShardNum
-	Shards       []ShardRecord
-	Segments     []SegmentInit
+	NextSeq            SegmentSeq
+	NextShardNum       ShardNum
+	RetainUntilShipped bool
+	Now                time.Time
+	Shards             []ShardRecord
+	Segments           []SegmentInit
 }
 
 // GroupEntry records the shard and LSN of one entry inside a group frame.
@@ -102,6 +106,8 @@ type Shard struct {
 	next         logentry.LSN
 	committed    logentry.LSN
 	checkpointed logentry.LSN
+	shipped      logentry.LSN
+	cloneFloor   opt.Val[logentry.LSN]
 	running      bool
 	changed      chan struct{}
 	// commitWaits holds the channels of CaughtUp waiting for a commit of this
@@ -132,8 +138,9 @@ type commitWait struct {
 }
 
 type segmentEntry struct {
-	meta   SegmentMeta
-	shards map[ShardNum]ShardSpan
+	meta      SegmentMeta
+	shards    map[ShardNum]ShardSpan
+	createdAt time.Time
 }
 
 // Rotation is the sealed outcome of AdvanceCheckpoint when no error occurred.
@@ -308,11 +315,12 @@ type FrameSnapshot struct {
 type State struct {
 	mu sync.Mutex
 
-	closed       bool
-	failed       error
-	nextSeq      SegmentSeq
-	nextShardNum ShardNum
-	nextHandleID HandleID
+	closed             bool
+	failed             error
+	retainUntilShipped bool
+	nextSeq            SegmentSeq
+	nextShardNum       ShardNum
+	nextHandleID       HandleID
 
 	shardsByID  map[ids.ShardID]*Shard
 	shardsByNum map[ShardNum]*Shard
@@ -342,6 +350,7 @@ var closedChan = func() chan struct{} {
 // New constructs a State initialized from recovered metadata.
 func New(cfg Config) *State {
 	s := &State{
+		retainUntilShipped:    cfg.RetainUntilShipped,
 		nextSeq:               cfg.NextSeq,
 		nextShardNum:          cfg.NextShardNum,
 		shardsByID:            make(map[ids.ShardID]*Shard, len(cfg.Shards)),
@@ -367,7 +376,7 @@ func New(cfg Config) *State {
 		s.persistedCheckpointed[r.Num] = r.Checkpointed
 	}
 	for i, seg := range cfg.Segments {
-		s.segments[i] = segmentEntry{meta: seg.Meta, shards: maps.Clone(seg.Shards)}
+		s.segments[i] = segmentEntry{meta: seg.Meta, shards: maps.Clone(seg.Shards), createdAt: cfg.Now}
 	}
 	return s
 }
@@ -405,6 +414,14 @@ func (s *State) OpenShard(id ids.ShardID, stopLeading func()) (*Shard, HandleID,
 	if s.closed {
 		return nil, 0, 0, journal.ErrClosed
 	}
+	sh := s.ensureShardLocked(id)
+	hid := s.nextHandleID
+	s.nextHandleID++
+	s.handles[hid] = stopLeading
+	return sh, hid, sh.committed, nil
+}
+
+func (s *State) ensureShardLocked(id ids.ShardID) *Shard {
 	sh, ok := s.shardsByID[id]
 	if !ok {
 		num := s.nextShardNum
@@ -418,10 +435,7 @@ func (s *State) OpenShard(id ids.ShardID, stopLeading func()) (*Shard, HandleID,
 		s.shardsByID[id] = sh
 		s.shardsByNum[num] = sh
 	}
-	hid := s.nextHandleID
-	s.nextHandleID++
-	s.handles[hid] = stopLeading
-	return sh, hid, sh.committed, nil
+	return sh
 }
 
 // CloseHandleAndWait removes hid and waits until all entries already accepted
@@ -500,26 +514,80 @@ func (s *State) Fail(err error) {
 func (s *State) PendingBytes() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	firstUncheckpointed := -1
+	return s.bytesFromFirstLocked(func(num ShardNum, span ShardSpan) bool {
+		return span.Last > s.shardsByNum[num].checkpointed
+	})
+}
+
+// UnshippedBytes returns the total WAL bytes from the oldest segment containing
+// an unshipped entry through the newest segment when RetainUntilShipped is
+// enabled, or 0 otherwise.
+func (s *State) UnshippedBytes() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.retainUntilShipped {
+		return 0
+	}
+	return s.bytesFromFirstLocked(func(num ShardNum, span ShardSpan) bool {
+		return span.Last > s.shardsByNum[num].shipped
+	})
+}
+
+func (s *State) bytesFromFirstLocked(match func(ShardNum, ShardSpan) bool) int64 {
+	first := -1
 	for i, seg := range s.segments {
 		for num, span := range seg.shards {
-			if span.Last > s.shardsByNum[num].checkpointed {
-				firstUncheckpointed = i
+			if match(num, span) {
+				first = i
 				break
 			}
 		}
-		if firstUncheckpointed >= 0 {
+		if first >= 0 {
 			break
 		}
 	}
-	if firstUncheckpointed < 0 {
+	if first < 0 {
 		return 0
 	}
 	var total int64
-	for _, seg := range s.segments[firstUncheckpointed:] {
+	for _, seg := range s.segments[first:] {
 		total += seg.meta.End - seg.meta.Start
 	}
 	return total
+}
+
+// OldestPinnedCloneSegmentAge returns the age on the monotonic clock passed as
+// now of the oldest closed segment whose reclamation is blocked by a shard's
+// clone floor, or opt.None if no closed segment is blocked by one.
+func (s *State) OldestPinnedCloneSegmentAge(now time.Time) opt.Val[time.Duration] {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.segments) < 2 {
+		return opt.None[time.Duration]()
+	}
+	for _, seg := range s.segments[:len(s.segments)-1] {
+		if s.blockedByCloneFloorLocked(seg) {
+			return opt.Some(max(now.Sub(seg.createdAt), 0))
+		}
+	}
+	return opt.None[time.Duration]()
+}
+
+func (s *State) blockedByCloneFloorLocked(seg segmentEntry) bool {
+	pinned := false
+	for num, span := range seg.shards {
+		sh := s.shardsByNum[num]
+		if sh.checkpointed < span.Last {
+			return false
+		}
+		if s.retainUntilShipped && sh.shipped < span.Last {
+			return false
+		}
+		if floor, ok := sh.cloneFloor.Get(); ok && span.Last >= floor {
+			pinned = true
+		}
+	}
+	return pinned
 }
 
 // Enqueue assigns the next LSN on sh, appends the encoded entry to the tail
@@ -657,6 +725,24 @@ func (s *State) FindSegmentForShard(sh *Shard, next logentry.LSN) (opt.Val[Segme
 	return opt.None[SegmentMeta](), sh.checkpointed
 }
 
+// FindShardRangeSegment locates the segment holding exact LSN next for sh. If
+// next was already reclaimed, it returns opt.None and the first LSN still
+// available (or sh.committed+1 when no entry at or after next remains).
+func (s *State) FindShardRangeSegment(sh *Shard, next logentry.LSN) (seg opt.Val[SegmentMeta], firstAvailable, checkpointed logentry.LSN) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, cand := range s.segments {
+		span, ok := cand.shards[sh.num]
+		if ok && span.Last >= next {
+			if span.First > next {
+				return opt.None[SegmentMeta](), span.First, sh.checkpointed
+			}
+			return opt.Some(cand.meta), span.First, sh.checkpointed
+		}
+	}
+	return opt.None[SegmentMeta](), sh.committed + 1, sh.checkpointed
+}
+
 // SnapshotFrames returns a value snapshot of surviving segments and per-shard
 // commit targets, or journal.ErrClosed if closed.
 func (s *State) SnapshotFrames() (FrameSnapshot, error) {
@@ -700,6 +786,112 @@ func (s *State) ShardScanTarget(id ids.ShardID) (sh *Shard, target logentry.LSN,
 	return sh, sh.committed, true, nil
 }
 
+// ShardScanRangeTarget validates a range scan request (afterLSN, upToLSN] for
+// id and returns the shard handle, or nil when the range is empty.
+func (s *State) ShardScanRangeTarget(id ids.ShardID, afterLSN, upToLSN logentry.LSN) (*Shard, error) {
+	if id == "" {
+		return nil, errors.New("scan shard range: shard ID must not be empty")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, journal.ErrClosed
+	}
+	if afterLSN > upToLSN {
+		return nil, fmt.Errorf("scan shard %q range (%d, %d]: start LSN exceeds end LSN", id, afterLSN, upToLSN)
+	}
+	sh, ok := s.shardsByID[id]
+	if !ok {
+		if upToLSN > 0 {
+			return nil, fmt.Errorf("scan shard %q range (%d, %d]: the last committed LSN is 0", id, afterLSN, upToLSN)
+		}
+		return nil, nil
+	}
+	if upToLSN > sh.committed {
+		return nil, fmt.Errorf("scan shard %q range (%d, %d]: the last committed LSN is %d", id, afterLSN, upToLSN, sh.committed)
+	}
+	if afterLSN == upToLSN {
+		return nil, nil
+	}
+	return sh, nil
+}
+
+// MarkShipped advances id's shipped watermark monotonically to lsn and
+// requests segment rotation when unblocking reclamation requires persisting an
+// updated checkpoint floor first.
+func (s *State) MarkShipped(id ids.ShardID, lsn logentry.LSN) (Rotation, error) {
+	if id == "" {
+		return NoRotation{}, errors.New("mark shard shipped: shard ID must not be empty")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.closed:
+		return NoRotation{}, journal.ErrClosed
+	case s.failed != nil:
+		return NoRotation{}, s.failed
+	}
+	sh, ok := s.shardsByID[id]
+	if !ok {
+		if lsn == 0 {
+			return NoRotation{}, nil
+		}
+		return NoRotation{}, fmt.Errorf("mark shard %q shipped at LSN %d: the last committed LSN is 0", id, lsn)
+	}
+	if lsn > sh.committed {
+		return NoRotation{}, fmt.Errorf("mark shard %q shipped at LSN %d: the last committed LSN is %d", id, lsn, sh.committed)
+	}
+	if lsn <= sh.shipped {
+		return NoRotation{}, nil
+	}
+	sh.shipped = lsn
+	if s.needsReclaimRotationLocked() {
+		return s.requestRotationLocked(), nil
+	}
+	return NoRotation{}, nil
+}
+
+// SetCloneFloor pins or monotonically advances id's clone retention floor when
+// floor is Some, or releases it when floor is None. It requests segment
+// rotation when unblocking reclamation requires persisting an updated
+// checkpoint floor first.
+func (s *State) SetCloneFloor(id ids.ShardID, floor opt.Val[logentry.LSN]) (Rotation, error) {
+	if id == "" {
+		return NoRotation{}, errors.New("set shard clone floor: shard ID must not be empty")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.closed:
+		return NoRotation{}, journal.ErrClosed
+	case s.failed != nil:
+		return NoRotation{}, s.failed
+	}
+	if lsn, ok := floor.Get(); ok {
+		if lsn == 0 {
+			return NoRotation{}, fmt.Errorf("set clone floor for shard %q: LSN must be at least 1", id)
+		}
+		sh := s.ensureShardLocked(id)
+		if cur, has := sh.cloneFloor.Get(); has && lsn <= cur {
+			return NoRotation{}, nil
+		}
+		sh.cloneFloor = opt.Some(lsn)
+		if s.needsReclaimRotationLocked() {
+			return s.requestRotationLocked(), nil
+		}
+		return NoRotation{}, nil
+	}
+	sh, ok := s.shardsByID[id]
+	if !ok || !sh.cloneFloor.IsSome() {
+		return NoRotation{}, nil
+	}
+	sh.cloneFloor = opt.None[logentry.LSN]()
+	if s.needsReclaimRotationLocked() {
+		return s.requestRotationLocked(), nil
+	}
+	return NoRotation{}, nil
+}
+
 // AdvanceCheckpoint updates sh.checkpointed to lsn and schedules a segment
 // rotation when needed to persist the new floor before reclaiming segments.
 func (s *State) AdvanceCheckpoint(sh *Shard, lsn logentry.LSN) CheckpointStep {
@@ -719,10 +911,14 @@ func (s *State) AdvanceCheckpoint(sh *Shard, lsn logentry.LSN) CheckpointStep {
 	if !s.needsCheckpointRotationLocked(sh.num, lsn) {
 		return CheckpointAdvanced{Rotation: NoRotation{}}
 	}
+	return CheckpointAdvanced{Rotation: s.requestRotationLocked()}
+}
+
+func (s *State) requestRotationLocked() Rotation {
 	done := make(chan error, 1)
 	s.rotateReq = done
 	s.wakeLocked()
-	return CheckpointAdvanced{Rotation: PendingRotation{done: done}}
+	return PendingRotation{done: done}
 }
 
 func (s *State) needsCheckpointRotationLocked(shardNum ShardNum, lsn logentry.LSN) bool {
@@ -730,19 +926,44 @@ func (s *State) needsCheckpointRotationLocked(shardNum ShardNum, lsn logentry.LS
 	if span, ok := last.shards[shardNum]; ok && span.First <= lsn {
 		return true
 	}
-	if len(s.segments) >= 2 && s.canReclaimLocked(s.segments[0]) {
-		for num, sh := range s.shardsByNum {
-			if s.persistedCheckpointed[num] < sh.checkpointed {
-				return true
-			}
+	return s.needsHeaderPersistRotationLocked(s.allCheckpointedLocked)
+}
+
+func (s *State) needsReclaimRotationLocked() bool {
+	return s.needsHeaderPersistRotationLocked(s.canReclaimLocked)
+}
+
+func (s *State) needsHeaderPersistRotationLocked(eligible func(segmentEntry) bool) bool {
+	if len(s.segments) < 2 || !eligible(s.segments[0]) {
+		return false
+	}
+	for num, sh := range s.shardsByNum {
+		if s.persistedCheckpointed[num] < sh.checkpointed {
+			return true
 		}
 	}
 	return false
 }
 
-func (s *State) canReclaimLocked(seg segmentEntry) bool {
+func (s *State) allCheckpointedLocked(seg segmentEntry) bool {
 	for num, span := range seg.shards {
 		if s.shardsByNum[num].checkpointed < span.Last {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *State) canReclaimLocked(seg segmentEntry) bool {
+	if !s.allCheckpointedLocked(seg) {
+		return false
+	}
+	for num, span := range seg.shards {
+		sh := s.shardsByNum[num]
+		if s.retainUntilShipped && sh.shipped < span.Last {
+			return false
+		}
+		if floor, ok := sh.cloneFloor.Get(); ok && span.Last >= floor {
 			return false
 		}
 	}
@@ -806,12 +1027,13 @@ func (s *State) PrepareNewSegment() (SegmentSeq, []ShardRecord) {
 
 // InstallSegment appends meta, replaces the persisted shard table with records,
 // and pops the oldest segment if it is empty and another segment exists.
-func (s *State) InstallSegment(meta SegmentMeta, records []ShardRecord) opt.Val[SegmentMeta] {
+func (s *State) InstallSegment(meta SegmentMeta, records []ShardRecord, now time.Time) opt.Val[SegmentMeta] {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.segments = append(s.segments, segmentEntry{
-		meta:   meta,
-		shards: make(map[ShardNum]ShardSpan),
+		meta:      meta,
+		shards:    make(map[ShardNum]ShardSpan),
+		createdAt: now,
 	})
 	s.persistedShards = make(map[ShardNum]bool, len(records))
 	s.persistedCheckpointed = make(map[ShardNum]logentry.LSN, len(records))

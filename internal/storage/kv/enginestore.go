@@ -730,6 +730,40 @@ type CopyFile struct {
 	Size int64
 }
 
+// FrozenHold is an armed durable-copy hold returned by FreezeHold. Wait blocks
+// outside caller locks until the frozen batch sequence is durable and returns
+// its DurableCopy.
+type FrozenHold struct {
+	h *engine.FlushHold
+}
+
+// FreezeHold freezes the active memtable (or queues it behind an in-flight
+// frozen memtable without waiting for disk I/O) and arms a manifest hold at
+// the current batch sequence.
+func (s *EngineStore) FreezeHold() (*FrozenHold, error) {
+	h, err := engine.ArmHoldAtFlush(s.e)
+	if err != nil {
+		return nil, storeErr(err)
+	}
+	return &FrozenHold{h: h}, nil
+}
+
+// Wait waits until the frozen batch sequence is durable and reported, and
+// returns its pinned DurableCopy.
+func (h *FrozenHold) Wait() (*DurableCopy, error) {
+	c, err := h.h.Wait()
+	if err != nil {
+		return nil, storeErr(err)
+	}
+	return durableCopyOf(c), nil
+}
+
+// Cancel cancels the armed hold and releases any unreturned copy. A second
+// Cancel does nothing.
+func (h *FrozenHold) Cancel() error {
+	return storeErr(h.h.Cancel())
+}
+
 // HoldDurable returns a hold of the durable state of the Store. The caller
 // releases it.
 func (s *EngineStore) HoldDurable() (*DurableCopy, error) {
@@ -737,6 +771,10 @@ func (s *EngineStore) HoldDurable() (*DurableCopy, error) {
 	if err != nil {
 		return nil, storeErr(err)
 	}
+	return durableCopyOf(c), nil
+}
+
+func durableCopyOf(c *manifest.Copy) *DurableCopy {
 	dc := &DurableCopy{ManifestName: manifest.Name(c.Generation()), Manifest: c.Manifest, c: c}
 	if rec, ok := c.Applied(); ok {
 		dc.Applied = rec
@@ -744,7 +782,7 @@ func (s *EngineStore) HoldDurable() (*DurableCopy, error) {
 	for _, f := range c.Files {
 		dc.Files = append(dc.Files, CopyFile{Name: f.Name.String(), Size: int64(f.Size)})
 	}
-	return dc, nil
+	return dc
 }
 
 // Release ends the hold of the copy. The files that only the copy kept

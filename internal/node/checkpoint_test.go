@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"io"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ type slowSyncFS struct {
 	vfstest.HookFS
 	dir          string
 	onSync       atomic.Pointer[func()]
+	onRead       atomic.Pointer[func()]
 	watchCreates atomic.Bool
 	heldCreates  atomic.Int32
 }
@@ -40,6 +42,10 @@ func newSlowSyncFS(dir string) *slowSyncFS {
 				f.heldCreates.Add(1)
 			}
 			file, err := base.Create(name)
+			return f.wrap(name, file, err)
+		},
+		OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+			file, err := base.Open(name)
 			return f.wrap(name, file, err)
 		},
 		OnOpenReadWrite: func(base vfs.FS, name string) (vfs.File, error) {
@@ -58,12 +64,21 @@ func (f *slowSyncFS) wrap(name string, file vfs.File, err error) (vfs.File, erro
 	if err != nil || !f.inDir(name) {
 		return file, err
 	}
-	return &vfstest.HookFile{Base: file, OnSync: func(base vfs.File) error {
-		if h := f.onSync.Load(); h != nil {
-			(*h)()
-		}
-		return base.Sync()
-	}}, nil
+	return &vfstest.HookFile{
+		Base: file,
+		OnSync: func(base vfs.File) error {
+			if h := f.onSync.Load(); h != nil {
+				(*h)()
+			}
+			return base.Sync()
+		},
+		OnReadAt: func(base vfs.File, p []byte, off int64) (int, error) {
+			if h := f.onRead.Load(); h != nil {
+				(*h)()
+			}
+			return base.ReadAt(p, off)
+		},
+	}, nil
 }
 
 // slowCheckpoint is a node whose KV Store of the Global Shard holds each
@@ -387,6 +402,205 @@ func TestRefKVUsesOwnStepSlotWhileGlobalHoldsPoolSlot(t *testing.T) {
 			t.Fatalf("RefKV.Flush: %v", refErr)
 		}
 		if err := s.n.Close(t.Context(), false); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+}
+
+// TestHoldShardCheckpoint proves that foreground Apply commits proceed with
+// zero stall while HoldShardCheckpoint waits on a slow KV disk sync and while
+// a slow HeldSnapshot.Open stream reads bytes, that TakeSnapshot releases
+// sh.applyMu right after BeginHold, and that two concurrent holds release
+// independently.
+func TestHoldShardCheckpoint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := openSlowCheckpoint(t)
+		entries, _ := sizedEntries(t, 8)
+		if err := s.apply(t.Context(), entries[2]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.n.HoldShardCheckpoint(t.Context(), "missing"); err == nil {
+			t.Fatal("HoldShardCheckpoint on unknown shard succeeded")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := s.n.HoldShardCheckpoint(ctx, shardmap.GlobalID); !errors.Is(err, context.Canceled) {
+			t.Fatalf("HoldShardCheckpoint canceled err = %v, want context.Canceled", err)
+		}
+
+		// Hold KV sync while HoldShardCheckpoint waits in PendingHold.Wait.
+		s.hold()
+		applied := make(chan struct{})
+		holdDone := make(chan struct{})
+		var heldErr error
+
+		w := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				h, err := s.n.HoldShardCheckpoint(t.Context(), shardmap.GlobalID)
+				if err != nil {
+					heldErr = err
+					close(holdDone)
+					return nil
+				}
+				if h.LSN() != 3 {
+					heldErr = errors.New("unexpected held LSN")
+				}
+				t.Cleanup(func() { _ = h.Close() })
+				close(holdDone)
+				return nil
+			}
+			<-s.holding
+			if s.applyHeld.Load() {
+				return errors.New("HoldShardCheckpoint held applyMu during slow sync")
+			}
+			if err := s.apply(t.Context(), entries[3]); err != nil {
+				return err
+			}
+			if err := s.apply(t.Context(), entries[4]); err != nil {
+				return err
+			}
+			close(applied)
+			return nil
+		})
+		synctest.Wait()
+		ok := returned(applied)
+		s.open()
+		if err := w.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			t.Fatal("foreground Apply stalled while HoldShardCheckpoint waited on slow sync")
+		}
+		if heldErr != nil {
+			t.Fatalf("HoldShardCheckpoint: %v", heldErr)
+		}
+
+		// Two concurrent holds release independently, and foreground Apply
+		// proceeds while HeldSnapshot.Open streams a disk file slowly.
+		shipper, err := s.n.HoldShardCheckpoint(t.Context(), shardmap.GlobalID)
+		if err != nil {
+			t.Fatalf("HoldShardCheckpoint shipper: %v", err)
+		}
+		if shipper.LSN() != 5 || len(shipper.Files()) == 0 {
+			t.Fatalf("shipper = (LSN:%d files:%d), want LSN 5 with files", shipper.LSN(), len(shipper.Files()))
+		}
+		diskPath := ""
+		for _, f := range shipper.Files() {
+			if strings.HasPrefix(f.Path, "kv/") && !strings.Contains(strings.ToLower(f.Path), "manifest") && f.Size > 0 {
+				diskPath = f.Path
+				break
+			}
+		}
+		if diskPath == "" {
+			t.Fatalf("shipper files %v contain no disk-backed file", shipper.Files())
+		}
+		readEntered := make(chan struct{})
+		readRelease := make(chan struct{})
+		readEnterOnce := sync.OnceFunc(func() { close(readEntered) })
+		readRelOnce := sync.OnceFunc(func() { close(readRelease) })
+		defer readRelOnce()
+		readHook := func() {
+			readEnterOnce()
+			<-readRelease
+		}
+		s.fsys.onRead.Store(&readHook)
+		r, err := shipper.Open(diskPath)
+		if err != nil {
+			t.Fatalf("shipper.Open(%s): %v", diskPath, err)
+		}
+		readApplied := make(chan struct{})
+		wRead := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				if _, err := io.ReadAll(r); err != nil {
+					return err
+				}
+				return nil
+			}
+			<-readEntered
+			if err := s.apply(t.Context(), entries[5]); err != nil {
+				return err
+			}
+			close(readApplied)
+			return nil
+		})
+		synctest.Wait()
+		readOK := returned(readApplied)
+		s.fsys.onRead.Store(nil)
+		readRelOnce()
+		if err := wRead.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if !readOK {
+			t.Fatal("foreground Apply stalled while HeldSnapshot.Open read disk file slowly")
+		}
+		// Take clone hold while shipper is still open, then release shipper.
+		clone, err := s.n.HoldShardCheckpoint(t.Context(), shardmap.GlobalID)
+		if err != nil {
+			t.Fatalf("HoldShardCheckpoint clone: %v", err)
+		}
+		if clone.LSN() != 6 {
+			t.Fatalf("clone LSN = %d, want 6", clone.LSN())
+		}
+		if err := shipper.Close(); err != nil {
+			t.Fatalf("shipper.Close: %v", err)
+		}
+		for _, f := range clone.Files() {
+			cr, err := clone.Open(f.Path)
+			if err != nil {
+				t.Fatalf("clone.Open(%s): %v", f.Path, err)
+			}
+			if n, err := io.Copy(io.Discard, cr); err != nil || n != f.Size {
+				t.Fatalf("clone file %s read (%d, %v), want %d", f.Path, n, err, f.Size)
+			}
+		}
+		if err := clone.Close(); err != nil {
+			t.Fatalf("clone.Close: %v", err)
+		}
+
+		// TakeSnapshot also releases sh.applyMu right after BeginHold.
+		if err := s.apply(t.Context(), entries[6]); err != nil {
+			t.Fatal(err)
+		}
+		s.holdOnce = sync.Once{}
+		s.releaseOnce = sync.Once{}
+		s.holding = make(chan struct{})
+		s.release = make(chan struct{})
+		s.applyHeld.Store(false)
+		s.hold()
+		appliedSnap := make(chan struct{})
+		var snapErr error
+		w2 := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				snap, err := shardApplier{n: s.n, sh: s.n.global}.TakeSnapshot()
+				snapErr = err
+				if snap != nil {
+					_ = snap.Close()
+				}
+				return nil
+			}
+			<-s.holding
+			if s.applyHeld.Load() {
+				return errors.New("TakeSnapshot held applyMu during slow sync")
+			}
+			if err := s.apply(t.Context(), entries[7]); err != nil {
+				return err
+			}
+			close(appliedSnap)
+			return nil
+		})
+		synctest.Wait()
+		snapOK := returned(appliedSnap)
+		s.open()
+		if err := w2.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if !snapOK {
+			t.Fatal("foreground Apply stalled while TakeSnapshot waited on slow sync")
+		}
+		if snapErr != nil {
+			t.Fatalf("TakeSnapshot: %v", snapErr)
+		}
+		if err := s.n.Close(t.Context(), true); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
 	})

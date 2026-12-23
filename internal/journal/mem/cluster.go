@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // Cluster holds the Logs of the shards of a node for --in-memory. The zero
@@ -27,6 +28,7 @@ type Cluster struct {
 	mu     sync.Mutex
 	closed bool
 	shards map[ids.ShardID]*Log
+	floors map[ids.ShardID]opt.Val[logentry.LSN]
 }
 
 // FrameEntry is an entry that ScanFrames passes.
@@ -38,7 +40,10 @@ type FrameEntry struct {
 
 // NewCluster returns a Cluster with no shards.
 func NewCluster() *Cluster {
-	return &Cluster{shards: make(map[ids.ShardID]*Log)}
+	return &Cluster{
+		shards: make(map[ids.ShardID]*Log),
+		floors: make(map[ids.ShardID]opt.Val[logentry.LSN]),
+	}
 }
 
 // Shard returns a new Log for the shard id. The Cluster opens each shard
@@ -56,6 +61,9 @@ func (c *Cluster) Shard(id ids.ShardID) (*Log, error) {
 		return nil, fmt.Errorf("open the journal of shard %q: the cluster opened it already, and opens each shard once", id)
 	}
 	l := newLog(&c.order)
+	if floor, ok := c.floors[id]; ok {
+		l.cloneFloor = floor
+	}
 	c.shards[id] = l
 	return l, nil
 }
@@ -65,6 +73,34 @@ func (c *Cluster) ShardIDs() []ids.ShardID {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return slices.Sorted(maps.Keys(c.shards))
+}
+
+// SetCloneFloor pins or advances id's clone retention floor when floor is Some
+// (retaining every entry at or after that LSN across checkpoints), or releases
+// it when floor is None, dropping any entries already covered by a checkpoint.
+func (c *Cluster) SetCloneFloor(id ids.ShardID, floor opt.Val[logentry.LSN]) error {
+	if id == "" {
+		return errors.New("set shard clone floor: shard ID must not be empty")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return journal.ErrClosed
+	}
+	if lsn, ok := floor.Get(); ok {
+		if lsn == 0 {
+			return fmt.Errorf("set clone floor for shard %q: LSN must be at least 1", id)
+		}
+		if cur, has := c.floors[id].Get(); !has || lsn > cur {
+			c.floors[id] = opt.Some(lsn)
+		}
+	} else {
+		delete(c.floors, id)
+	}
+	if l, ok := c.shards[id]; ok {
+		return l.setCloneFloor(floor)
+	}
+	return nil
 }
 
 // PendingBytes returns the size of the data of the entries that the Logs of
@@ -151,6 +187,61 @@ func (c *Cluster) ScanShard(ctx context.Context, id ids.ShardID, fn func(logentr
 			return err
 		}
 		if err := fn(logentry.LSN(i+1), bytes.Clone(e.data)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ScanShardRange streams committed entries of shard id in the half-open range
+// (afterLSN, upToLSN] in LSN order. It returns *journal.ErrRangeReclaimed
+// (wrapped with shard context) if any LSN in the range was already dropped by
+// a checkpoint.
+func (c *Cluster) ScanShardRange(ctx context.Context, id ids.ShardID, afterLSN, upToLSN logentry.LSN, fn func(logentry.LSN, []byte) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if id == "" {
+		return errors.New("scan shard range: shard ID must not be empty")
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return journal.ErrClosed
+	}
+	if afterLSN > upToLSN {
+		c.mu.Unlock()
+		return fmt.Errorf("scan shard %q range (%d, %d]: start LSN exceeds end LSN", id, afterLSN, upToLSN)
+	}
+	l, ok := c.shards[id]
+	if !ok {
+		c.mu.Unlock()
+		if upToLSN > 0 {
+			return fmt.Errorf("scan shard %q range (%d, %d]: the last committed LSN is 0", id, afterLSN, upToLSN)
+		}
+		return nil
+	}
+	checkpointed, entries := l.kept()
+	c.mu.Unlock()
+	committed := checkpointed + logentry.LSN(len(entries))
+	if upToLSN > committed {
+		return fmt.Errorf("scan shard %q range (%d, %d]: the last committed LSN is %d", id, afterLSN, upToLSN, committed)
+	}
+	if afterLSN == upToLSN {
+		return nil
+	}
+	first := afterLSN + 1
+	if first <= checkpointed {
+		return fmt.Errorf("scan shard %q: %w", id, &journal.ErrRangeReclaimed{
+			Requested: first,
+			Available: checkpointed + 1,
+		})
+	}
+	for lsn := first; lsn <= upToLSN; lsn++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := fn(lsn, bytes.Clone(entries[lsn-checkpointed-1].data)); err != nil {
 			return err
 		}
 	}

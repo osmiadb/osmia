@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"errors"
 	"math"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
@@ -42,6 +44,112 @@ func (e *Engine) View() (*Snapshot, error) { return e.versions.takeView(e.dir) }
 // does: its manifest, and the data files and the value files that it names,
 // which stay on the disk until the caller releases the copy.
 func (e *Engine) HoldCopy() (*manifest.Copy, error) { return e.versions.holdCopy(e.dir) }
+
+// ErrHoldCanceled is returned by FlushHold.Wait after Cancel ends the hold
+// before its flush completes.
+var ErrHoldCanceled = errors.New("the flush hold was canceled")
+
+// FlushHold is an armed durable-copy hold created by ArmHoldAtFlush. Wait
+// blocks outside engine locks until the frozen batch sequence is durable and
+// reported, and returns the pinned manifest.Copy captured at that exact batch.
+type FlushHold struct {
+	e   *Engine
+	seq uint64
+	w   *holdWaiter
+
+	mu       sync.Mutex
+	copy     *manifest.Copy
+	canceled bool
+	taken    bool
+}
+
+// ArmHoldAtFlush freezes the active memtable (or queues it behind an in-flight
+// frozen memtable so subsequent writes proceed without waiting) and arms a
+// manifest hold captured when that batch sequence becomes durable. It performs
+// no disk reads or sync waits.
+func ArmHoldAtFlush(e *Engine) (*FlushHold, error) {
+	seq, cp, w, wake, err := armHold(e.versions, e.dir)
+	if err != nil {
+		return nil, err
+	}
+	if wake {
+		e.tell()
+	}
+	return &FlushHold{e: e, seq: seq, copy: cp, w: w}, nil
+}
+
+// Wait waits until the frozen batch sequence is durable and reported, and
+// returns the pinned manifest.Copy. On break, close, or Cancel it returns an
+// error and releases any unreturned copy.
+func (h *FlushHold) Wait() (*manifest.Copy, error) {
+	h.mu.Lock()
+	if h.canceled {
+		h.mu.Unlock()
+		return nil, ErrHoldCanceled
+	}
+	if h.taken {
+		h.mu.Unlock()
+		return nil, errors.New("wait on a flush hold that was already waited")
+	}
+	h.taken = true
+	cp := h.copy
+	h.copy = nil
+	h.mu.Unlock()
+
+	if cp != nil {
+		if err := h.e.versions.waitFlushed(h.seq); err != nil {
+			return nil, base.JoinErr(err, cp.Release())
+		}
+		return cp, nil
+	}
+	//detcheck:allow waits for flush-completion hold or engine break
+	select {
+	case res := <-h.w.ch:
+		if res.err != nil {
+			return nil, res.err
+		}
+		if err := h.e.versions.waitFlushed(h.seq); err != nil {
+			return nil, base.JoinErr(err, res.copy.Release())
+		}
+		return res.copy, nil
+	case <-h.e.broken:
+		var relErr error
+		select {
+		case res := <-h.w.ch:
+			if res.copy != nil {
+				relErr = res.copy.Release()
+			}
+		default:
+		}
+		if err := h.e.fs.Err(); err != nil {
+			return nil, base.JoinErr(err, relErr)
+		}
+		return nil, base.JoinErr(ErrClosed, relErr)
+	}
+}
+
+// Cancel ends the hold if Wait has not yet returned its copy, waking a
+// concurrent Wait cleanly and releasing any already-captured copy. It is safe
+// to call multiple times.
+func (h *FlushHold) Cancel() error {
+	h.mu.Lock()
+	if h.canceled {
+		h.mu.Unlock()
+		return nil
+	}
+	h.canceled = true
+	taken := h.taken
+	cp := h.copy
+	h.copy = nil
+	h.mu.Unlock()
+	if cp != nil {
+		return cp.Release()
+	}
+	if h.w != nil {
+		return cancelHold(h.e.versions, h.w, ErrHoldCanceled, !taken)
+	}
+	return nil
+}
 
 // readSeq returns the number of the last batch that the snapshot reads from
 // its memtables: its own number, or the largest number with the defect of

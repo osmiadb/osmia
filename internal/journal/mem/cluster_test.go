@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/mem"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 func shard(t *testing.T, c *mem.Cluster, id ids.ShardID) *mem.Log {
@@ -239,5 +240,104 @@ func TestScansReturnTheErrorOfTheCallerAndOfTheContext(t *testing.T) {
 	}
 	if err := c.ScanShard(ctx, "shard_0", func(logentry.LSN, []byte) error { return nil }); !errors.Is(err, context.Canceled) {
 		t.Errorf("ScanShard with a canceled context = %v, want context.Canceled", err)
+	}
+}
+
+func scanShardRange(t *testing.T, c *mem.Cluster, id ids.ShardID, afterLSN, upToLSN logentry.LSN) ([]scanned, error) {
+	t.Helper()
+	var got []scanned
+	err := c.ScanShardRange(t.Context(), id, afterLSN, upToLSN, func(lsn logentry.LSN, data []byte) error {
+		got = append(got, scanned{string(id), lsn, string(data)})
+		return nil
+	})
+	return got, err
+}
+
+func TestClusterScanShardRangeAndCloneFloor(t *testing.T) {
+	c := mem.NewCluster()
+	defer closeCluster(t, c)
+
+	// Setting a clone floor before opening the shard still pins it once opened.
+	if err := c.SetCloneFloor("s0", opt.Some(logentry.LSN(3))); err != nil {
+		t.Fatalf("SetCloneFloor before Shard: %v", err)
+	}
+	if err := c.SetCloneFloor("", opt.Some(logentry.LSN(1))); err == nil {
+		t.Fatal("SetCloneFloor with empty shard ID succeeded")
+	}
+	if err := c.SetCloneFloor("s0", opt.Some(logentry.LSN(0))); err == nil {
+		t.Fatal("SetCloneFloor with LSN 0 succeeded")
+	}
+
+	s0 := shard(t, c, "s0")
+	s1 := shard(t, c, "s1")
+	for _, d := range []string{"a1", "a2", "a3", "a4", "a5"} {
+		appendData(t, s0, d)
+	}
+	for _, d := range []string{"b1", "b2", "b3"} {
+		appendData(t, s1, d)
+	}
+
+	// Lower floor value must not move the pinned floor backwards.
+	if err := c.SetCloneFloor("s0", opt.Some(logentry.LSN(2))); err != nil {
+		t.Fatalf("SetCloneFloor lower value: %v", err)
+	}
+
+	// Checkpoint s0 past its floor and s1 fully: s0 keeps [3..5], s1 drops all.
+	checkpoint(t, s0, 5)
+	checkpoint(t, s1, 3)
+
+	if got, err := scanShardRange(t, c, "s0", 2, 5); err != nil || !slices.Equal(got, []scanned{{"s0", 3, "a3"}, {"s0", 4, "a4"}, {"s0", 5, "a5"}}) {
+		t.Fatalf("ScanShardRange(s0, 2, 5) = (%v, %v), want LSNs 3..5", got, err)
+	}
+	if got, err := scanShardRange(t, c, "s0", 1, 5); err == nil {
+		t.Fatalf("ScanShardRange(s0, 1, 5) = %v, want ErrRangeReclaimed", got)
+	} else if gap, ok := errors.AsType[*journal.ErrRangeReclaimed](err); !ok || gap.Requested != 2 || gap.Available != 3 {
+		t.Fatalf("ScanShardRange(s0, 1, 5) err = %v, want ErrRangeReclaimed{Requested:2 Available:3}", err)
+	}
+	if got, err := scanShardRange(t, c, "s1", 0, 3); err == nil {
+		t.Fatalf("ScanShardRange(s1, 0, 3) = %v, want ErrRangeReclaimed", got)
+	} else if gap, ok := errors.AsType[*journal.ErrRangeReclaimed](err); !ok || gap.Requested != 1 || gap.Available != 4 {
+		t.Fatalf("ScanShardRange(s1, 0, 3) err = %v, want ErrRangeReclaimed{Requested:1 Available:4}", err)
+	}
+	if c.PendingBytes() != 6 {
+		t.Fatalf("PendingBytes while s0 retains [3..5] = %d, want 6", c.PendingBytes())
+	}
+
+	// Roll clone floor forward to 5: LSNs 3..4 drop immediately.
+	if err := c.SetCloneFloor("s0", opt.Some(logentry.LSN(5))); err != nil {
+		t.Fatalf("SetCloneFloor(5): %v", err)
+	}
+	if got, err := scanShardRange(t, c, "s0", 3, 5); err == nil {
+		t.Fatalf("ScanShardRange(s0, 3, 5) = %v, want ErrRangeReclaimed", got)
+	} else if gap, ok := errors.AsType[*journal.ErrRangeReclaimed](err); !ok || gap.Requested != 4 || gap.Available != 5 {
+		t.Fatalf("ScanShardRange(s0, 3, 5) err = %v, want ErrRangeReclaimed{Requested:4 Available:5}", err)
+	}
+	if got, err := scanShardRange(t, c, "s0", 4, 5); err != nil || !slices.Equal(got, []scanned{{"s0", 5, "a5"}}) {
+		t.Fatalf("ScanShardRange(s0, 4, 5) = (%v, %v), want LSN 5", got, err)
+	}
+
+	// Empty and invalid range checks.
+	if got, err := scanShardRange(t, c, "s0", 5, 5); err != nil || len(got) != 0 {
+		t.Fatalf("ScanShardRange(s0, 5, 5) = (%v, %v), want empty nil", got, err)
+	}
+	if _, err := scanShardRange(t, c, "s0", 4, 3); err == nil {
+		t.Fatal("ScanShardRange(s0, 4, 3) succeeded")
+	}
+	if _, err := scanShardRange(t, c, "s0", 0, 6); err == nil {
+		t.Fatal("ScanShardRange(s0, 0, 6) succeeded past committed")
+	}
+	if _, err := scanShardRange(t, c, "unknown", 0, 0); err != nil {
+		t.Fatalf("ScanShardRange(unknown, 0, 0) = %v, want nil", err)
+	}
+	if _, err := scanShardRange(t, c, "unknown", 0, 1); err == nil {
+		t.Fatal("ScanShardRange(unknown, 0, 1) succeeded")
+	}
+
+	// Releasing clone floor drops entry 5 covered by logicalCheckpointed=5.
+	if err := c.SetCloneFloor("s0", opt.None[logentry.LSN]()); err != nil {
+		t.Fatalf("SetCloneFloor(None): %v", err)
+	}
+	if c.PendingBytes() != 0 {
+		t.Fatalf("PendingBytes after releasing clone floor = %d, want 0", c.PendingBytes())
 	}
 }

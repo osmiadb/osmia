@@ -125,7 +125,7 @@ func (w *segmentWriter) startSegment() (logstate.SegmentMeta, error) {
 	if err := oldFile.Close(); err != nil {
 		return logstate.SegmentMeta{}, writeFailed(fmt.Errorf("close the CommitLog segment before %s: %w", seg.Path, err))
 	}
-	if err := w.remover.InstallSegment(seg, records); err != nil {
+	if err := w.remover.InstallSegment(seg, records, clock.Monotonic()); err != nil {
 		return logstate.SegmentMeta{}, err
 	}
 	return seg, nil

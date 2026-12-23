@@ -7,11 +7,13 @@ import (
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/logstate"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/reclaim"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/segindex"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // checkpointer owns the outermost CommitLog lock (checkpointer.mu), serializing
@@ -59,15 +61,45 @@ func (cp *checkpointer) checkpoint(sh *logstate.Shard, isHandleClosed func() boo
 	case logstate.CheckpointFailed:
 		return fmt.Errorf("drop the entries of shard %q at checkpoint LSN %d: %w", sh.ID(), lsn, step.Err)
 	case logstate.CheckpointAdvanced:
-		switch r := step.Rotation.(type) {
-		case logstate.NoRotation:
-		case logstate.PendingRotation:
-			if err := r.Wait(); err != nil {
-				return fmt.Errorf("rotate CommitLog segment at checkpoint of shard %q at LSN %d: %w", sh.ID(), lsn, err)
-			}
-		}
+		return cp.rotateAndReclaim(step.Rotation, sh.ID(), lsn, "checkpoint")
 	}
 	if err := cp.remover.ReclaimEligible(sh.ID(), lsn); err != nil {
+		cp.state.Fail(err)
+		return err
+	}
+	return nil
+}
+
+func (cp *checkpointer) markShipped(shardID ids.ShardID, lsn logentry.LSN) error {
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	rot, err := cp.state.MarkShipped(shardID, lsn)
+	if err != nil {
+		return err
+	}
+	return cp.rotateAndReclaim(rot, shardID, lsn, "mark shipped")
+}
+
+func (cp *checkpointer) setCloneFloor(shardID ids.ShardID, floor opt.Val[logentry.LSN]) error {
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	rot, err := cp.state.SetCloneFloor(shardID, floor)
+	if err != nil {
+		return err
+	}
+	lsn, _ := floor.Get()
+	return cp.rotateAndReclaim(rot, shardID, lsn, "clone floor")
+}
+
+func (cp *checkpointer) rotateAndReclaim(rot logstate.Rotation, shardID ids.ShardID, lsn logentry.LSN, action string) error {
+	switch r := rot.(type) {
+	case logstate.NoRotation:
+	case logstate.PendingRotation:
+		if err := r.Wait(); err != nil {
+			return fmt.Errorf("rotate CommitLog segment at %s of shard %q at LSN %d: %w", action, shardID, lsn, err)
+		}
+	}
+	if err := cp.remover.ReclaimEligible(shardID, lsn); err != nil {
 		cp.state.Fail(err)
 		return err
 	}

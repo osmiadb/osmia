@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -75,12 +76,49 @@ func (s journalSnapshot) Files() []statemachine.SnapshotFile {
 	return out
 }
 
+// HoldShardCheckpoint captures an aligned three-layer hold of shardID under
+// its apply lock without disk reads or sync waits, then waits outside the
+// apply lock until the KV flush for that LSN completes. The caller closes the
+// returned HeldSnapshot.
+func (n *Node) HoldShardCheckpoint(ctx context.Context, shardID ids.ShardID) (*statemachine.HeldSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sh := n.byID[shardID]
+	if sh == nil {
+		return nil, fmt.Errorf("hold checkpoint of shard %q: unknown shard", shardID)
+	}
+	sh.applyMu.Lock()
+	pending, err := sh.machine.BeginHold()
+	sh.applyMu.Unlock()
+	if err != nil {
+		return nil, fmt.Errorf("hold checkpoint of shard %q: %w", shardID, err)
+	}
+	held, err := pending.Wait()
+	if err != nil {
+		return nil, fmt.Errorf("hold checkpoint of shard %q: %w", shardID, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(err, held.Close())
+	}
+	return held, nil
+}
+
 // TakeSnapshot returns a snapshot of the state of the shard at the LSN of
-// the last entry that it applied.
+// the last entry that it applied. It holds sh.applyMu only for BeginHold and
+// waits for the flush and computes checksums outside sh.applyMu.
 func (a shardApplier) TakeSnapshot() (journal.Snapshot, error) {
 	a.sh.applyMu.Lock()
-	defer a.sh.applyMu.Unlock()
-	snap, err := a.sh.machine.TakeSnapshot()
+	pending, err := a.sh.machine.BeginHold()
+	a.sh.applyMu.Unlock()
+	if err != nil {
+		return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
+	}
+	held, err := pending.Wait()
+	if err != nil {
+		return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
+	}
+	snap, err := held.Materialize()
 	if err != nil {
 		return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
 	}

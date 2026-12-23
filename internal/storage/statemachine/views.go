@@ -224,6 +224,9 @@ type Views struct {
 	releasing  int
 	// snapshots holds the snapshots of the Machine that are not closed.
 	snapshots []*Snapshot
+	// pendingHolds holds checkpoint holds whose KV flush has not yet completed
+	// and promoted into snapshots.
+	pendingHolds []*PendingHold
 }
 
 // newViews returns the Views of a Machine that has not opened its layers.
@@ -382,11 +385,48 @@ func (v *Views) release(unhold func()) error {
 	return err
 }
 
-// remember adds s to the snapshots that an install ends.
-func (v *Views) remember(s *Snapshot) {
+// rememberPending adds p to the pending holds that an install or Close ends.
+func (v *Views) rememberPending(p *PendingHold) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.pendingHolds = append(v.pendingHolds, p)
+}
+
+// forgetPending removes p from pendingHolds without ending it.
+func (v *Views) forgetPending(p *PendingHold) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.pendingHolds = slices.DeleteFunc(v.pendingHolds, func(o *PendingHold) bool { return o == p })
+}
+
+// promotePending atomically moves p from pendingHolds to snapshots and
+// transfers p's columnar and stream holds into s. If p was already removed or
+// ended, or v has stopped, it returns false and the error describing why.
+func (v *Views) promotePending(p *PendingHold, s *Snapshot) (bool, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	idx := slices.Index(v.pendingHolds, p)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if idx < 0 || p.ended {
+		err := p.endErr
+		if err == nil {
+			err = ErrSnapshotClosed
+		}
+		return false, err
+	}
+	if v.stopped != nil {
+		return false, v.stopped
+	}
+	s.cols = p.cols
+	s.hold = p.hold
+	p.cols = nil
+	p.hold = nil
+	p.kvHold = nil
+	p.promoted = true
+	v.pendingHolds = slices.Delete(v.pendingHolds, idx, idx+1)
 	v.snapshots = append(v.snapshots, s)
+	return true, nil
 }
 
 // forget removes s from the snapshots that an install ends. The caller
@@ -395,15 +435,33 @@ func (v *Views) forget(s *Snapshot) {
 	v.snapshots = slices.DeleteFunc(v.snapshots, func(o *Snapshot) bool { return o == s })
 }
 
-// endSnapshots ends each snapshot that is not closed, after the reads of
-// its files that run, so that no read sees the files of an install. It
-// returns the errors of the closes of their files.
+// endPendingHolds ends every pending hold with err.
+func (v *Views) endPendingHolds(err error) error {
+	v.mu.Lock()
+	pending := v.pendingHolds
+	v.pendingHolds = nil
+	v.mu.Unlock()
+	var errs []error
+	for _, p := range pending {
+		errs = append(errs, p.end(err))
+	}
+	return errors.Join(errs...)
+}
+
+// endSnapshots ends each pending hold and snapshot that is not closed, after
+// the reads of its files that run, so that no read sees the files of an
+// install. It returns the errors of the closes of their files.
 func (v *Views) endSnapshots() error {
 	v.mu.Lock()
+	pending := v.pendingHolds
+	v.pendingHolds = nil
 	snapshots := v.snapshots
 	v.snapshots = nil
 	v.mu.Unlock()
 	var errs []error
+	for _, p := range pending {
+		errs = append(errs, p.end(ErrSnapshotClosed))
+	}
 	for _, s := range snapshots {
 		errs = append(errs, s.end())
 	}

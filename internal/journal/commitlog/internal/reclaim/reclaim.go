@@ -13,6 +13,7 @@ package reclaim
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -98,10 +99,10 @@ func (r *Remover) reclaimOne(shardID ids.ShardID, lsn logentry.LSN) (bool, error
 
 // InstallSegment installs meta and records into the segment index and removes
 // and directory-syncs any empty head segment popped during installation.
-func (r *Remover) InstallSegment(meta logstate.SegmentMeta, records []logstate.ShardRecord) error {
+func (r *Remover) InstallSegment(meta logstate.SegmentMeta, records []logstate.ShardRecord, now time.Time) error {
 	r.acquire()
 	defer r.release()
-	dropOpt, err := r.index.InstallSegment(meta, records)
+	dropOpt, err := r.index.InstallSegment(meta, records, now)
 	if err != nil {
 		return err
 	}

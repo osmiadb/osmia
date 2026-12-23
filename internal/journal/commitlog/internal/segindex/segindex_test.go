@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/journal"
@@ -204,7 +205,7 @@ func TestFindShardSegmentRespectsReadLockAndClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = st.InstallSegment(meta1, nil)
+	_ = st.InstallSegment(meta1, nil, time.Time{})
 	if err := st.RecordCommitted(3, []logstate.GroupEntry{{ShardNum: sh.Num(), LSN: 1}}); err != nil {
 		t.Fatal(err)
 	}

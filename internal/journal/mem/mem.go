@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // Log is the Journal for --in-memory. It keeps every entry after the last
@@ -39,8 +40,12 @@ type Log struct {
 	leading chan struct{}
 	closed  bool
 	running bool
-	// checkpointed is the LSN of the last checkpoint, or 0.
-	checkpointed logentry.LSN
+	// checkpointed is the LSN of the oldest dropped entry (entries[0] is at
+	// checkpointed + 1). logicalCheckpointed is the highest LSN passed to
+	// Checkpointed, which cloneFloor may temporarily hold above checkpointed.
+	checkpointed        logentry.LSN
+	logicalCheckpointed logentry.LSN
+	cloneFloor          opt.Val[logentry.LSN]
 	// entries holds the entries after the last checkpoint. entries[i] has
 	// the LSN checkpointed + 1 + i. The Log never changes an entry after
 	// Append.
@@ -216,7 +221,8 @@ func (l *Log) Run(ctx context.Context, sm journal.StateMachine) error {
 	}
 }
 
-// Checkpointed drops the entries up to lsn.
+// Checkpointed records lsn as checkpointed and drops entries up to lsn,
+// stopping below cloneFloor when a clone floor is pinned.
 func (l *Log) Checkpointed(lsn logentry.LSN) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -225,16 +231,45 @@ func (l *Log) Checkpointed(lsn logentry.LSN) error {
 		return journal.ErrClosed
 	case lsn > l.last():
 		return fmt.Errorf("drop the entries of the checkpoint at LSN %d: the last committed LSN is %d, and a checkpoint cannot be after it", lsn, l.last())
-	case lsn <= l.checkpointed:
+	case lsn <= l.logicalCheckpointed:
 		return nil
 	}
-	drop := lsn - l.checkpointed
+	l.logicalCheckpointed = lsn
+	l.dropEligibleLocked()
+	return nil
+}
+
+func (l *Log) setCloneFloor(floor opt.Val[logentry.LSN]) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return journal.ErrClosed
+	}
+	if lsn, ok := floor.Get(); ok {
+		if cur, has := l.cloneFloor.Get(); !has || lsn > cur {
+			l.cloneFloor = opt.Some(lsn)
+		}
+	} else {
+		l.cloneFloor = opt.None[logentry.LSN]()
+	}
+	l.dropEligibleLocked()
+	return nil
+}
+
+func (l *Log) dropEligibleLocked() {
+	target := l.logicalCheckpointed
+	if floor, ok := l.cloneFloor.Get(); ok && floor > 0 && floor-1 < target {
+		target = floor - 1
+	}
+	if target <= l.checkpointed {
+		return
+	}
+	drop := target - l.checkpointed
 	for _, e := range l.entries[:drop] {
 		l.bytes -= int64(len(e.data))
 	}
 	l.entries = slices.Clone(l.entries[drop:])
-	l.checkpointed = lsn
-	return nil
+	l.checkpointed = target
 }
 
 // pending returns the size of the data of the entries after the last

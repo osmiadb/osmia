@@ -337,6 +337,12 @@ type clusterLog interface {
 	PendingBytes() int64
 	// ShardIDs returns the shard IDs registered in the log.
 	ShardIDs() []ids.ShardID
+	// ScanShardRange streams committed entries of shardID in (afterLSN, upToLSN]
+	// in LSN order.
+	ScanShardRange(ctx context.Context, shardID ids.ShardID, afterLSN, upToLSN logentry.LSN, fn func(logentry.LSN, []byte) error) error
+	// SetCloneFloor pins or advances shardID's clone floor when floor is Some,
+	// or releases it when floor is None.
+	SetCloneFloor(shardID ids.ShardID, floor opt.Val[logentry.LSN]) error
 	// Close stops every Journal of the shards.
 	Close() error
 }
@@ -662,7 +668,7 @@ func open(o Options) (*Node, error) {
 	if err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
-	if err := n.initDiskMonitor(); err != nil {
+	if err := initDiskMonitor(n); err != nil {
 		return nil, errors.Join(err, n.Close(context.Background(), false))
 	}
 	return n, nil
@@ -673,7 +679,7 @@ func (n *Node) RefreshDiskSpace() error {
 	return n.diskMon.Refresh()
 }
 
-func (n *Node) initDiskMonitor() error {
+func initDiskMonitor(n *Node) error {
 	if err := n.diskMon.Refresh(); err != nil {
 		if !n.o.InMemory {
 			err = fmt.Errorf("open the data directory %s (%s): %w", n.o.Dir, serverflags.DataDir.Name(), err)

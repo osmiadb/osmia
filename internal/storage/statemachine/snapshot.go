@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -23,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // A snapshot is the durable state of the three layers at one LSN, as a set
@@ -278,6 +280,258 @@ func (s *Snapshot) Close() error {
 	}))
 }
 
+// PendingHold is an aligned three-layer checkpoint hold started by BeginHold
+// before its KV flush completes. Wait blocks outside the apply lock until the
+// captured LSN is durable and returns a HeldSnapshot.
+type PendingHold struct {
+	m          *Machine
+	lsn        logentry.LSN
+	leaderTime time.Time
+	catalog    logentry.LSN
+	colFiles   []SnapshotFile
+	held       []stream.HeldFile
+	views      *Views
+
+	mu       sync.Mutex
+	kvHold   *kv.FrozenHold
+	cols     colpart.Snapshot
+	hold     *stream.Hold
+	ended    bool
+	promoted bool
+	waited   bool
+	endErr   error
+}
+
+// HeldSnapshot holds the aligned durable state of all three layers at one LSN
+// without pre-reading files for CRC-32C checksums. Files stay pinned on disk
+// until Close, or until Materialize computes checksums and transfers ownership
+// to a *Snapshot.
+type HeldSnapshot struct {
+	m          *Machine
+	leaderTime time.Time
+	catalog    logentry.LSN
+	snap       *Snapshot
+
+	matMu        sync.Mutex
+	materialized bool
+}
+
+// LSN returns the LSN of the last entry in h.
+func (h *HeldSnapshot) LSN() logentry.LSN { return h.snap.LSN() }
+
+// LeaderTime returns the leader time of the entry at h.LSN().
+func (h *HeldSnapshot) LeaderTime() time.Time { return h.leaderTime }
+
+// CatalogVersion returns the catalog version of the state at h.LSN().
+func (h *HeldSnapshot) CatalogVersion() logentry.LSN { return h.catalog }
+
+// Files returns the files of h in increasing order of their paths.
+// CRC32C values are 0 until Materialize runs.
+func (h *HeldSnapshot) Files() []SnapshotFile { return h.snap.Files() }
+
+// Open returns a size-bounded reader over the file at path.
+func (h *HeldSnapshot) Open(path string) (*io.SectionReader, error) { return h.snap.Open(path) }
+
+// Materialize computes the CRC-32C checksum of every file in h and transfers
+// ownership of the hold to the returned *Snapshot. After Materialize returns,
+// Close on h is a no-op and the caller closes the returned *Snapshot.
+func (h *HeldSnapshot) Materialize() (*Snapshot, error) {
+	h.matMu.Lock()
+	if h.materialized {
+		h.matMu.Unlock()
+		return nil, fmt.Errorf("materialize the snapshot at LSN %d: %w", h.snap.lsn, ErrSnapshotClosed)
+	}
+	h.materialized = true
+	s := h.snap
+	h.matMu.Unlock()
+	if err := h.m.computeSnapshotCRCs(s); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close releases the files held by h unless Materialize already transferred
+// ownership. A second Close does nothing.
+func (h *HeldSnapshot) Close() error {
+	h.matMu.Lock()
+	if h.materialized {
+		h.matMu.Unlock()
+		return nil
+	}
+	h.materialized = true
+	s := h.snap
+	h.matMu.Unlock()
+	return s.Close()
+}
+
+// BeginHold captures the current LSN, leader time, catalog version, KV freeze
+// hold, columnar snapshot and file list, and stream hold in one call without
+// disk reads or sync waits. The caller invokes PendingHold.Wait outside the
+// apply lock. An install of a snapshot or Close of m ends the pending hold
+// cleanly.
+func (m *Machine) BeginHold() (*PendingHold, error) {
+	if m.closed {
+		return nil, fmt.Errorf("begin a hold at LSN %d: %w", m.applied, ErrClosed)
+	}
+	if m.failure() != nil {
+		return nil, fmt.Errorf("begin a hold at LSN %d: %w", m.applied, m.stopped())
+	}
+	lsn := m.applied
+	cutTime := m.leaderTime
+	catalog := m.catalog
+	kvHold, err := m.tables.FreezeHold()
+	if err != nil {
+		return nil, fmt.Errorf("begin a hold at LSN %d: %w", lsn, err)
+	}
+	// Take the columnar hold and file list in the same apply-locked section as
+	// FreezeHold so no columnar build can be installed between them.
+	cols, colFiles := snapshotOf(m.col.store), m.col.files()
+	var hold *stream.Hold
+	var held []stream.HeldFile
+	if streams := m.streams.Load(); streams != nil {
+		hold, held, err = streams.Hold(lsn)
+		if err != nil {
+			cols.Close()
+			return nil, fmt.Errorf("begin a hold at LSN %d: %w", lsn, errors.Join(err, kvHold.Cancel()))
+		}
+	}
+	p := &PendingHold{
+		m:          m,
+		lsn:        lsn,
+		leaderTime: cutTime,
+		catalog:    catalog,
+		colFiles:   colFiles,
+		held:       held,
+		views:      m.views,
+		kvHold:     kvHold,
+		cols:       cols,
+		hold:       hold,
+	}
+	m.views.rememberPending(p)
+	return p, nil
+}
+
+func (p *PendingHold) end(err error) error {
+	p.mu.Lock()
+	if p.ended || p.promoted {
+		p.mu.Unlock()
+		return nil
+	}
+	p.ended = true
+	if p.endErr == nil {
+		p.endErr = err
+	}
+	kvHold := p.kvHold
+	cols := p.cols
+	hold := p.hold
+	p.kvHold, p.cols, p.hold = nil, nil, nil
+	p.mu.Unlock()
+	var cerr error
+	if kvHold != nil {
+		cerr = kvHold.Cancel()
+	}
+	if cols != nil {
+		cols.Close()
+	}
+	if hold != nil {
+		hold.Release()
+	}
+	return cerr
+}
+
+// Wait blocks outside the apply lock until the KV flush for the captured LSN
+// is durable and returns the pinned HeldSnapshot. If an install or Close ends
+// the pending hold while it waits, Wait releases its holds and returns
+// ErrSnapshotClosed or ErrClosed without failing the Machine.
+func (p *PendingHold) Wait() (*HeldSnapshot, error) {
+	p.mu.Lock()
+	if p.ended {
+		err := p.endErr
+		p.mu.Unlock()
+		return nil, fmt.Errorf("wait for the hold at LSN %d: %w", p.lsn, err)
+	}
+	if p.waited {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("wait for the hold at LSN %d: wait called twice", p.lsn)
+	}
+	p.waited = true
+	kvHold := p.kvHold
+	p.mu.Unlock()
+
+	tables, err := kvHold.Wait()
+	if err != nil {
+		p.views.forgetPending(p)
+		cerr := p.end(err)
+		p.mu.Lock()
+		endedErr := p.endErr
+		p.mu.Unlock()
+		if errors.Is(endedErr, ErrSnapshotClosed) || errors.Is(endedErr, ErrClosed) {
+			return nil, fmt.Errorf("wait for the hold at LSN %d: %w", p.lsn, errors.Join(endedErr, cerr))
+		}
+		if errors.Is(err, kv.ErrClosed) {
+			return nil, fmt.Errorf("wait for the hold at LSN %d: %w", p.lsn, errors.Join(ErrClosed, cerr))
+		}
+		p.m.fail(fmt.Errorf("make a checkpoint at LSN %d: %w", p.lsn, errors.Join(err, cerr)))
+		return nil, fmt.Errorf("wait for the hold at LSN %d: %w", p.lsn, *p.m.failed.Load())
+	}
+	testport.Scene(sceneCheckpointWritten)
+
+	p.mu.Lock()
+	if p.ended {
+		endErr := p.endErr
+		p.mu.Unlock()
+		return nil, fmt.Errorf("wait for the hold at LSN %d: %w", p.lsn, errors.Join(endErr, tables.Release()))
+	}
+	p.mu.Unlock()
+
+	r, err := decodeRecord(tables.Applied)
+	if err == nil && r.lsn != p.lsn {
+		err = fmt.Errorf("the durable state of the table / state layer is at LSN %d after a checkpoint at LSN %d", r.lsn, p.lsn)
+	}
+	if err != nil {
+		p.views.forgetPending(p)
+		err = errors.Join(err, p.end(err), tables.Release())
+		p.m.fail(fmt.Errorf("make a checkpoint at LSN %d: %w", p.lsn, err))
+		return nil, fmt.Errorf("wait for the hold at LSN %d: %w", p.lsn, err)
+	}
+
+	s := &Snapshot{
+		fsys:    p.m.fsys,
+		lsn:     p.lsn,
+		tables:  tables,
+		views:   p.views,
+		sources: map[string]snapshotSource{},
+	}
+	s.attach(p.m.files)
+	add := func(rel string, src snapshotSource) {
+		s.sources[rel] = src
+		s.files = append(s.files, SnapshotFile{Path: rel, Size: src.size})
+	}
+	add(path.Join(tablesDir, tables.ManifestName), snapshotSource{data: tables.Manifest, size: int64(len(tables.Manifest))})
+	for _, f := range tables.Files {
+		add(path.Join(tablesDir, f.Name), snapshotSource{path: filepath.Join(p.m.dir, tablesDir, f.Name), size: f.Size})
+	}
+	for i := range p.held {
+		add(path.Join(streamsDir, p.held[i].Path), snapshotSource{held: &p.held[i], size: p.held[i].Size})
+	}
+	for _, f := range p.colFiles {
+		add(path.Join(columnarDir, f.Path), snapshotSource{path: filepath.Join(p.m.dir, columnarDir, f.Path), size: f.Size})
+	}
+	slices.SortFunc(s.files, func(a, b SnapshotFile) int { return strings.Compare(a.Path, b.Path) })
+
+	if ok, perr := p.views.promotePending(p, s); !ok {
+		cerr := p.end(perr)
+		return nil, fmt.Errorf("wait for the hold at LSN %d: %w", p.lsn, errors.Join(perr, cerr, s.closeFiles(), tables.Release()))
+	}
+	commitStage(StageSnapshotHeld)
+	return &HeldSnapshot{
+		m:          p.m,
+		leaderTime: r.leaderTime,
+		catalog:    r.catalog,
+		snap:       s,
+	}, nil
+}
+
 // TakeSnapshot makes a checkpoint, as Checkpoint does, and returns a
 // snapshot of the durable state at the LSN of the last entry that the
 // Machine applied. The Machine applies later entries while the snapshot is
@@ -288,22 +542,17 @@ func (s *Snapshot) Close() error {
 // TakeSnapshot fails as Checkpoint does, and when it cannot read a file of
 // the state.
 func (m *Machine) TakeSnapshot() (*Snapshot, error) {
-	if m.closed {
-		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, ErrClosed)
-	}
-	// The owner installs no build between the checkpoint and the hold of
-	// the files, so the durable state names the files that the Store holds.
-	if err := m.Checkpoint(); err != nil {
-		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
-	}
-	tables, err := m.tables.HoldDurable()
+	p, err := m.BeginHold()
 	if err != nil {
 		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
 	}
-	cols, files := snapshotOf(m.col.store), m.col.files()
-	s, err := m.takeSnapshot(tables, cols, files)
+	h, err := p.Wait()
 	if err != nil {
-		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
+		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", p.lsn, err)
+	}
+	s, err := h.Materialize()
+	if err != nil {
+		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", p.lsn, err)
 	}
 	return s, nil
 }
@@ -320,64 +569,28 @@ func (c *colState) files() []SnapshotFile {
 	return out
 }
 
-// takeSnapshot holds the files of the durable state, which is at the LSN
-// that m applied, with the hold tables of the Table / State layer, the hold
-// cols of the Columnar Store, and the .cpart files that the state names,
-// and reads them to compute their checksums.
-func (m *Machine) takeSnapshot(tables *kv.DurableCopy, cols colpart.Snapshot, files []SnapshotFile) (_ *Snapshot, err error) {
-	r, err := decodeRecord(tables.Applied)
-	if err == nil && r.lsn != m.applied {
-		err = fmt.Errorf("the durable state of the table / state layer is at LSN %d after a checkpoint at LSN %d", r.lsn, m.applied)
-	}
-	if err != nil {
-		cols.Close()
-		return nil, errors.Join(err, tables.Release())
-	}
-	var hold *stream.Hold
-	var held []stream.HeldFile
-	if streams := m.streams.Load(); streams != nil {
-		hold, held, err = streams.Hold(m.applied)
-		if err != nil {
-			cols.Close()
-			return nil, errors.Join(err, tables.Release())
-		}
-	}
-	s := &Snapshot{fsys: m.fsys, lsn: m.applied, tables: tables, hold: hold, cols: cols, views: m.views, sources: map[string]snapshotSource{}}
-	s.attach(m.files)
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, s.Close())
-		}
-	}()
-	add := func(p string, src snapshotSource) {
-		s.sources[p] = src
-		s.files = append(s.files, SnapshotFile{Path: p, Size: src.size})
-	}
-	add(path.Join(tablesDir, tables.ManifestName), snapshotSource{data: tables.Manifest, size: int64(len(tables.Manifest))})
-	for _, f := range tables.Files {
-		add(path.Join(tablesDir, f.Name), snapshotSource{path: filepath.Join(m.dir, tablesDir, f.Name), size: f.Size})
-	}
-	for i := range held {
-		add(path.Join(streamsDir, held[i].Path), snapshotSource{held: &held[i], size: held[i].Size})
-	}
-	for _, f := range files {
-		add(path.Join(columnarDir, f.Path), snapshotSource{path: filepath.Join(m.dir, columnarDir, f.Path), size: f.Size})
-	}
-	slices.SortFunc(s.files, func(a, b SnapshotFile) int { return strings.Compare(a.Path, b.Path) })
-	commitStage(StageSnapshotHeld)
+// computeSnapshotCRCs reads every file of s once to populate its CRC32C. If a
+// concurrent install or Close ended s, it releases s without failing m.
+func (m *Machine) computeSnapshotCRCs(s *Snapshot) error {
 	buf := make([]byte, snapshotChunk)
 	for i := range s.files {
 		f := &s.files[i]
 		h := crc32.New(crcTable)
 		r, err := s.Open(f.Path)
 		if err != nil {
-			return nil, err
+			if errors.Is(err, ErrSnapshotClosed) {
+				return errors.Join(err, s.Close())
+			}
+			return errors.Join(err, s.Close())
 		}
 		n, err := io.CopyBuffer(h, r, buf)
 		if err == nil && n != f.Size {
 			err = fmt.Errorf("the file has %d bytes, and the state names %d", n, f.Size)
 		}
 		if err != nil {
+			if errors.Is(err, ErrSnapshotClosed) {
+				return errors.Join(err, s.Close())
+			}
 			// The file is a part of the durable state, which the layers
 			// hold, so the layers do not hold what they made durable.
 			err = fmt.Errorf("read the file %s of the snapshot: %w", f.Path, diskerr.Corrupted(err))
@@ -387,12 +600,11 @@ func (m *Machine) takeSnapshot(tables *kv.DurableCopy, cols colpart.Snapshot, fi
 			err = errors.Join(err, s.Close())
 			m.fail(err)
 			m.onBroken(err)
-			return nil, err
+			return err
 		}
 		f.CRC32C = h.Sum32()
 	}
-	m.views.remember(s)
-	return s, nil
+	return nil
 }
 
 // InstallSnapshot replaces the state of m with the state of src, whose LSN

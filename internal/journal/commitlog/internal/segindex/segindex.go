@@ -20,6 +20,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -112,6 +113,18 @@ func (idx *Index) FindShardSegment(sh *logstate.Shard, next logentry.LSN) (opt.V
 	return segOpt, cp, nil
 }
 
+// FindShardRangeSegment locates the segment holding exact LSN next for sh,
+// or returns opt.None and the first available LSN if next was reclaimed.
+func (idx *Index) FindShardRangeSegment(sh *logstate.Shard, next logentry.LSN) (opt.Val[logstate.SegmentMeta], logentry.LSN, logentry.LSN, error) {
+	idx.readMu.RLock()
+	defer idx.readMu.RUnlock()
+	if idx.closed {
+		return opt.None[logstate.SegmentMeta](), 0, 0, journal.ErrClosed
+	}
+	segOpt, firstAvailable, cp := idx.state.FindShardRangeSegment(sh, next)
+	return segOpt, firstAvailable, cp, nil
+}
+
 // ReadAt reads from seg's cached read-only file at offset off while holding
 // Index.readMu for reading. Only the reader lookup, lazy open, and VFS ReadAt
 // execute while Index.readMu is held.
@@ -138,10 +151,10 @@ func (idx *Index) WriterPending() bool {
 // InstallSegment acquires readMu for writing, installs meta and records into
 // state, registers meta's reader, and removes and closes any popped empty
 // head segment's reader.
-func (idx *Index) InstallSegment(meta logstate.SegmentMeta, records []logstate.ShardRecord) (opt.Val[logstate.SegmentMeta], error) {
+func (idx *Index) InstallSegment(meta logstate.SegmentMeta, records []logstate.ShardRecord, now time.Time) (opt.Val[logstate.SegmentMeta], error) {
 	idx.readMu.Lock()
 	defer idx.readMu.Unlock()
-	droppedOpt := idx.state.InstallSegment(meta, records)
+	droppedOpt := idx.state.InstallSegment(meta, records, now)
 	idx.readers[meta.Seq] = &segReader{path: meta.Path}
 	dropped, ok := droppedOpt.Get()
 	if !ok {

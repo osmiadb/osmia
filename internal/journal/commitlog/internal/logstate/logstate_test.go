@@ -3,6 +3,7 @@ package logstate
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
@@ -39,7 +40,7 @@ func TestFailRepliesToPendingRotationAndUnblocksWaiters(t *testing.T) {
 		t.Fatalf("NextWrite = %#v, want RotateAndWriteGroup{Full: false}", step)
 	}
 	seq, recs := s.PrepareNewSegment()
-	_ = s.InstallSegment(SegmentMeta{Path: "/wal/2", Seq: seq, Start: 32, End: 32}, recs)
+	_ = s.InstallSegment(SegmentMeta{Path: "/wal/2", Seq: seq, Start: 32, End: 32}, recs, time.Time{})
 	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries); err != nil {
 		t.Fatalf("RecordCommitted: %v", err)
 	}
@@ -148,7 +149,7 @@ func TestNextWriteSealedVariants(t *testing.T) {
 		t.Fatalf("unpersisted shard NextWrite = %#v, want RotateAndWriteGroup{Full: false}", rw)
 	}
 	seq, recs := s.PrepareNewSegment()
-	_ = s.InstallSegment(SegmentMeta{Path: "/wal/2", Seq: seq, Start: 32, End: 32}, recs)
+	_ = s.InstallSegment(SegmentMeta{Path: "/wal/2", Seq: seq, Start: 32, End: 32}, recs, time.Time{})
 	if err := s.RecordCommitted(int64(len(rw.Group.Buf)), rw.Group.Entries); err != nil {
 		t.Fatal(err)
 	}

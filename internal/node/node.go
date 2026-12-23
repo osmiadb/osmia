@@ -337,6 +337,12 @@ type clusterLog interface {
 	PendingBytes() int64
 	// ShardIDs returns the shard IDs registered in the log.
 	ShardIDs() []ids.ShardID
+	// ScanShardRange streams committed entries of shardID in (afterLSN, upToLSN]
+	// in LSN order.
+	ScanShardRange(ctx context.Context, shardID ids.ShardID, afterLSN, upToLSN logentry.LSN, fn func(logentry.LSN, []byte) error) error
+	// SetCloneFloor pins or advances shardID's clone floor when floor is Some,
+	// or releases it when floor is None.
+	SetCloneFloor(shardID ids.ShardID, floor opt.Val[logentry.LSN]) error
 	// Close stops every Journal of the shards.
 	Close() error
 }
@@ -662,54 +668,12 @@ func open(o Options) (*Node, error) {
 	if err != nil {
 		return nil, cleanup(errors.Join(fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err), ref.Close()))
 	}
-	if err := n.initDiskMonitor(); err != nil {
-		return nil, errors.Join(err, n.Close(context.Background(), false))
-	}
 	return n, nil
 }
 
 // RefreshDiskSpace synchronously refreshes the node's disk space monitor.
 func (n *Node) RefreshDiskSpace() error {
 	return n.diskMon.Refresh()
-}
-
-func (n *Node) initDiskMonitor() error {
-	if err := n.diskMon.Refresh(); err != nil {
-		if !n.o.InMemory {
-			err = fmt.Errorf("open the data directory %s (%s): %w", n.o.Dir, serverflags.DataDir.Name(), err)
-		}
-		return err
-	}
-	if n.o.Metrics != nil {
-		registerFree := !n.o.InMemory && n.diskMon.FreeBytes().IsSome()
-		if err := n.o.Metrics.ObserveDisk(registerFree, func() metrics.Disk {
-			sn := n.diskMon.Snapshot()
-			var free opt.Val[uint64]
-			if b, ok := sn.FreeBytes.Get(); ok {
-				free = opt.Some(uint64(b))
-			}
-			return metrics.Disk{
-				FreeBytes:      free,
-				WriteStopBytes: uint64(sn.StopBytes),
-				SpaceLow:       sn.SpaceLow,
-			}
-		}); err != nil {
-			return fmt.Errorf("register disk metrics: %w", err)
-		}
-	}
-	n.diskMon.Start(n.o.Executor)
-	for _, sh := range n.dataShards {
-		sh.applyMu.Lock()
-		pending := slices.ContainsFunc(sh.machine.ColumnarParts(), func(p statemachine.ColumnarPart) bool {
-			return p.Meta.GetOldestDeletedAtMicros() > 0 || p.Meta.GetMarkedRows() > 0
-		})
-		sh.applyMu.Unlock()
-		if pending {
-			n.columnar.Wake()
-			break
-		}
-	}
-	return nil
 }
 
 func openShardLogs(shardIDs []ids.ShardID, journals map[ids.ShardID]journal.Log, shardLog func(ids.ShardID) (journal.Log, error), machines []*statemachine.Machine) ([]journal.Log, error) {

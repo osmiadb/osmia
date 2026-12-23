@@ -730,6 +730,77 @@ type CopyFile struct {
 	Size int64
 }
 
+// HoldAttempt is the sealed result of EngineStore.FreezeHold.
+type HoldAttempt interface {
+	isHoldAttempt()
+}
+
+// FrozenHold is an armed durable-copy hold returned by FreezeHold. Wait blocks
+// outside caller locks until the frozen batch sequence is durable and returns
+// its DurableCopy.
+type FrozenHold struct {
+	h *engine.FlushHold
+}
+
+func (*FrozenHold) isHoldAttempt() {}
+
+// FlushBusy reports that a frozen memtable already awaits flush while the
+// active memtable holds unflushed batches. Wait blocks outside caller locks
+// until that flush finishes so the caller can retry FreezeHold.
+type FlushBusy struct {
+	b engine.FlushBusy
+}
+
+func (FlushBusy) isHoldAttempt() {}
+
+// Wait blocks until the in-flight frozen memtable finishes flushing, the Store
+// closes or breaks, or ctx is canceled.
+func (b FlushBusy) Wait(ctx context.Context) error {
+	return storeErr(b.b.Wait(ctx))
+}
+
+// FreezeHold freezes the active memtable and arms a manifest hold at the
+// current batch sequence, or returns FlushBusy when a frozen memtable already
+// awaits flush and the active memtable is non-empty.
+func (s *EngineStore) FreezeHold() (HoldAttempt, error) {
+	attempt, err := engine.ArmHoldAtFlush(s.e)
+	if err != nil {
+		return nil, storeErr(err)
+	}
+	switch a := attempt.(type) {
+	case *engine.FlushHold:
+		return &FrozenHold{h: a}, nil
+	case engine.FlushBusy:
+		return FlushBusy{b: a}, nil
+	default:
+		return nil, fmt.Errorf("unexpected flush hold attempt %T", attempt)
+	}
+}
+
+// WaitForHoldSlot blocks until either no frozen memtable awaits flush
+// (returning true) or the active memtable is not full (returning false). It
+// returns an error only when the Store closes or breaks.
+func (s *EngineStore) WaitForHoldSlot() (canArm bool, err error) {
+	canArm, err = engine.WaitForHoldSlot(s.e)
+	return canArm, storeErr(err)
+}
+
+// Wait waits until the frozen batch sequence is durable and reported, and
+// returns its pinned DurableCopy.
+func (h *FrozenHold) Wait(ctx context.Context) (*DurableCopy, error) {
+	c, err := h.h.Wait(ctx)
+	if err != nil {
+		return nil, storeErr(err)
+	}
+	return durableCopyOf(c), nil
+}
+
+// Cancel cancels the armed hold and releases any unreturned copy. A second
+// Cancel does nothing.
+func (h *FrozenHold) Cancel() error {
+	return storeErr(h.h.Cancel())
+}
+
 // HoldDurable returns a hold of the durable state of the Store. The caller
 // releases it.
 func (s *EngineStore) HoldDurable() (*DurableCopy, error) {
@@ -737,6 +808,10 @@ func (s *EngineStore) HoldDurable() (*DurableCopy, error) {
 	if err != nil {
 		return nil, storeErr(err)
 	}
+	return durableCopyOf(c), nil
+}
+
+func durableCopyOf(c *manifest.Copy) *DurableCopy {
 	dc := &DurableCopy{ManifestName: manifest.Name(c.Generation()), Manifest: c.Manifest, c: c}
 	if rec, ok := c.Applied(); ok {
 		dc.Applied = rec
@@ -744,7 +819,7 @@ func (s *EngineStore) HoldDurable() (*DurableCopy, error) {
 	for _, f := range c.Files {
 		dc.Files = append(dc.Files, CopyFile{Name: f.Name.String(), Size: int64(f.Size)})
 	}
-	return dc, nil
+	return dc
 }
 
 // Release ends the hold of the copy. The files that only the copy kept

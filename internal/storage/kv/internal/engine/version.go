@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -34,8 +35,12 @@ type versionState struct {
 	// state is the state of the current manifest.
 	state *manifest.State
 	// active is the memtable that takes the batches, and frozen is the
-	// memtable that waits for its flush, or nil.
+	// memtable that waits for its flush (or nil). At most one frozen memtable
+	// exists at a time.
 	active, frozen *mem
+	// holds tracks flush-completion hold waiters awaiting their exact batch
+	// sequence to become durable in installFlush.
+	holds flushHolds
 	// seq is the number of the last batch that Write finished, or 0.
 	seq uint64
 	// durable is the number of the last batch that the current manifest
@@ -52,7 +57,8 @@ type versionState struct {
 	// the active memtable, so no freeze runs.
 	writing bool
 	// freezeWanted asks for a freeze of the active memtable as soon as no
-	// memtable waits for its flush and no Reservation is open.
+	// memtable waits for its flush, no Reservation is open, and no
+	// FlushBusy.Wait call is active.
 	freezeWanted bool
 	// changed is closed and made again at each change that a waiting Write
 	// or Flush may wait for.
@@ -139,6 +145,32 @@ func (v *versionState) waitLocked() {
 	v.mu.Lock()
 }
 
+// waitCtxLocked waits for the next change, a break, or ctx cancellation. The
+// caller holds mu, and holds it again when waitCtxLocked returns.
+func (v *versionState) waitCtxLocked(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if ctx.Done() == nil {
+		v.waitLocked()
+		return nil
+	}
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		v.mu.Lock()
+		v.signalLocked()
+		v.mu.Unlock()
+	})
+	v.waitLocked()
+	if !stop() {
+		v.mu.Unlock()
+		<-done
+		v.mu.Lock()
+	}
+	return ctx.Err()
+}
+
 // chargeMemLocked sets the bytes of the memtables of the owning engine in its
 // pool: the bytes of its active memtable and of its frozen one. An active
 // memtable with no batch counts no byte, so that the pool chooses no engine
@@ -167,9 +199,11 @@ func (v *versionState) freezeLocked() {
 
 // freezeIfWantedLocked freezes the active memtable when a freeze was asked
 // and can run now, and reports whether it froze it. A freeze of an active
-// memtable with no batch does nothing. The caller holds mu.
+// memtable with no batch does nothing. It defers while a FlushBusy.Wait
+// caller is active so that waiting hold can claim the next freeze slot.
+// The caller holds mu.
 func (v *versionState) freezeIfWantedLocked() bool {
-	if !v.freezeWanted || v.frozen != nil || v.writing {
+	if !v.freezeWanted || v.frozen != nil || v.writing || v.holds.hasBusyLocked() {
 		return false
 	}
 	if v.active.m.Last() == 0 {
@@ -317,18 +351,23 @@ func (v *versionState) requestFlush() (target uint64, wait bool, err error) {
 	return target, true, nil
 }
 
-// waitFlushed waits until reported >= seq, the engine closes, or the engine
-// breaks.
-func (v *versionState) waitFlushed(seq uint64) error {
+// waitFlushed waits until reported >= seq, the engine closes, the engine
+// breaks, or ctx is canceled.
+func (v *versionState) waitFlushed(ctx context.Context, seq uint64) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	for v.reported < seq {
 		if err := v.usable(); err != nil {
 			return err
 		}
-		v.waitLocked()
+		if err := v.waitCtxLocked(ctx); err != nil {
+			return err
+		}
 	}
-	return v.fs.Err()
+	if err := v.usable(); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 func (v *versionState) current() *manifest.State {
@@ -400,10 +439,10 @@ func (v *versionState) installFlush(next *manifest.State, f *mem) {
 	v.frozen = nil
 	v.durable = f.m.Last()
 	v.pinLocked(f.h, f.m.Size())
+	v.holds.fulfillLocked(v.durable, v.owner.dir.HoldCopy)
+	v.freezeIfWantedLocked()
 	v.signalLocked()
-	if !v.freezeIfWantedLocked() {
-		v.chargeMemLocked()
-	}
+	v.chargeMemLocked()
 	v.updateLevelStepMaxLocked(next)
 	v.updateMemStepMaxLocked()
 	v.mu.Unlock()
@@ -448,6 +487,11 @@ func (v *versionState) prepareClose() (moved []string) {
 	defer v.mu.Unlock()
 	v.closed.Store(true)
 	v.memPool.leave(v.owner)
+	cancelErr := v.fs.Err()
+	if cancelErr == nil {
+		cancelErr = ErrClosed
+	}
+	v.holds.cancelAllLocked(cancelErr)
 	moved = v.dropPinsLocked()
 	v.signalLocked()
 	return moved

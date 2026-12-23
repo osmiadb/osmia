@@ -103,7 +103,8 @@ func (e *Engine) flush(f *mem, fd flushed, cur *manifest.State, releaseStep func
 // swap makes next the state in memory, and drops the flushed memtable f from
 // the list of the memtables, in one change under versionState.mu. f stays
 // pinned while a snapshot holds it. A freeze that waited for the flush runs
-// in the same change.
+// in the same change when no Reservation is open and no FlushBusy.Wait call is
+// active. Otherwise it waits until both conditions end.
 func (e *Engine) swap(next *manifest.State, f *mem) {
 	if splitSwap {
 		e.versions.clearFrozenForSplit()

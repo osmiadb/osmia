@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -75,16 +76,102 @@ func (s journalSnapshot) Files() []statemachine.SnapshotFile {
 	return out
 }
 
-// TakeSnapshot returns a snapshot of the state of the shard at the LSN of
-// the last entry that it applied.
-func (a shardApplier) TakeSnapshot() (journal.Snapshot, error) {
-	a.sh.applyMu.Lock()
-	defer a.sh.applyMu.Unlock()
-	snap, err := a.sh.machine.TakeSnapshot()
-	if err != nil {
-		return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
+// HoldShardCheckpoint captures an aligned three-layer hold of shardID under
+// its apply lock without reading snapshot files or waiting for KV flushes or
+// stream compaction rewrites (it acquires only the stream store lock shared
+// with Append and brief compaction install/remove updates), then waits outside
+// the apply lock until the KV flush for that LSN completes. If a frozen
+// memtable already awaits flush while the active memtable is non-empty, it
+// releases sh.applyMu, waits for that flush (honoring ctx), and retries at the
+// current LSN unless Apply already armed a hold for it. The caller closes the
+// returned HeldSnapshot.
+func (n *Node) HoldShardCheckpoint(ctx context.Context, shardID ids.ShardID) (*statemachine.HeldSnapshot, error) {
+	sh := n.byID[shardID]
+	if sh == nil {
+		return nil, fmt.Errorf("hold checkpoint of shard %q: unknown shard", shardID)
 	}
-	return machineSnapshot{snap}, nil
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		sh.applyMu.Lock()
+		attempt, err := sh.machine.BeginHold()
+		sh.applyMu.Unlock()
+		if err != nil {
+			return nil, fmt.Errorf("hold checkpoint of shard %q: %w", shardID, err)
+		}
+		var pending *statemachine.PendingHold
+		switch a := attempt.(type) {
+		case *statemachine.PendingHold:
+			pending = a
+		case statemachine.FlushBusy:
+			res, err := a.Wait(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("hold checkpoint of shard %q: %w", shardID, err)
+			}
+			switch r := res.(type) {
+			case statemachine.HoldArmed:
+				pending = r.Hold
+			case statemachine.HoldRetry:
+				continue
+			default:
+				return nil, fmt.Errorf("hold checkpoint of shard %q: unexpected flush busy result %T", shardID, res)
+			}
+		default:
+			return nil, fmt.Errorf("hold checkpoint of shard %q: unexpected hold attempt %T", shardID, attempt)
+		}
+		held, err := pending.Wait(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("hold checkpoint of shard %q: %w", shardID, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, errors.Join(err, held.Close())
+		}
+		return held, nil
+	}
+}
+
+// TakeSnapshot returns a snapshot of the state of the shard at the LSN of
+// the last entry that it applied. It holds sh.applyMu only for BeginHold and
+// waits for the flush and computes checksums outside sh.applyMu.
+func (a shardApplier) TakeSnapshot() (journal.Snapshot, error) {
+	for {
+		a.sh.applyMu.Lock()
+		attempt, err := a.sh.machine.BeginHold()
+		a.sh.applyMu.Unlock()
+		if err != nil {
+			return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
+		}
+		var pending *statemachine.PendingHold
+		switch h := attempt.(type) {
+		case *statemachine.PendingHold:
+			pending = h
+		case statemachine.FlushBusy:
+			res, err := h.Wait(context.Background())
+			if err != nil {
+				return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
+			}
+			switch r := res.(type) {
+			case statemachine.HoldArmed:
+				pending = r.Hold
+			case statemachine.HoldRetry:
+				continue
+			default:
+				return nil, fmt.Errorf("take a snapshot of shard %q: unexpected flush busy result %T", a.sh.id, res)
+			}
+		default:
+			return nil, fmt.Errorf("take a snapshot of shard %q: unexpected hold attempt %T", a.sh.id, attempt)
+		}
+		held, err := pending.Wait(context.Background())
+		if err != nil {
+			return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
+		}
+		snap, err := held.Materialize()
+		if err != nil {
+			return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
+		}
+		return machineSnapshot{snap}, nil
+	}
 }
 
 // InstallSnapshot replaces the state of the shard with snap, and sets again

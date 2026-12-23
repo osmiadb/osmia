@@ -13,6 +13,7 @@ package reclaim
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -65,8 +66,10 @@ func New(fsys vfs.FS, dir string, index *segindex.Index) *Remover {
 func (r *Remover) acquire() { r.sem <- struct{}{} }
 func (r *Remover) release() { <-r.sem }
 
-// ReclaimEligible removes and directory-syncs every oldest segment whose
-// entries have all been checkpointed, releasing Remover.sem between segments.
+// ReclaimEligible removes and directory-syncs every oldest closed segment
+// eligible for reclamation (all entries checkpointed, shipped when
+// RetainUntilShipped is enabled, and below any active clone floor), releasing
+// Remover.sem between segments.
 func (r *Remover) ReclaimEligible(shardID ids.ShardID, lsn logentry.LSN) error {
 	for {
 		removed, err := r.reclaimOne(shardID, lsn)
@@ -98,10 +101,10 @@ func (r *Remover) reclaimOne(shardID ids.ShardID, lsn logentry.LSN) (bool, error
 
 // InstallSegment installs meta and records into the segment index and removes
 // and directory-syncs any empty head segment popped during installation.
-func (r *Remover) InstallSegment(meta logstate.SegmentMeta, records []logstate.ShardRecord) error {
+func (r *Remover) InstallSegment(meta logstate.SegmentMeta, records []logstate.ShardRecord, now time.Time) error {
 	r.acquire()
 	defer r.release()
-	dropOpt, err := r.index.InstallSegment(meta, records)
+	dropOpt, err := r.index.InstallSegment(meta, records, now)
 	if err != nil {
 		return err
 	}

@@ -55,9 +55,11 @@ type Options struct {
 	OnBroken func(err error)
 	// Wake is called after each call of Freeze and Flush, and after each
 	// Write that froze the active memtable, with no lock of the engine
-	// held, so that the owner calls Step. A Write that froze none changes
-	// no step that the order chooses. Wake must not wait, and must not call
-	// the engine. It can be nil.
+	// held, so that the owner calls Step. A freeze that is asked waits while
+	// a FlushBusy.Wait call is active. When the last such call returns and
+	// freezes the active memtable, Wake is called too. A Write that froze
+	// none changes no step that the order chooses. Wake must not wait, and
+	// must not call the engine. It can be nil.
 	Wake func()
 	// OnStall is called when a Write starts to wait for the flush of the
 	// frozen memtable, with no lock of the engine held, and the function
@@ -484,9 +486,10 @@ func checkKeys(ops []memtable.Op) error {
 }
 
 // Freeze freezes the active memtable, so that the next step flushes it, and
-// does not wait for the flush. When a memtable already waits for its flush,
-// the freeze happens when that flush ends. An active memtable with no batch
-// stays active.
+// does not wait for the flush. The freeze waits while a memtable waits for its
+// flush, while a Reservation is open, and while a FlushBusy.Wait call is
+// active. It happens when the last of these conditions ends. An active
+// memtable with no batch stays active.
 func (e *Engine) Freeze() error {
 	err := e.versions.requestFreeze()
 	if err == nil {
@@ -508,7 +511,7 @@ func (e *Engine) Flush() error {
 		return err
 	}
 	e.tell()
-	return e.versions.waitFlushed(target)
+	return e.versions.waitFlushed(context.Background(), target)
 }
 
 // WaitFlushed waits until the flushes made durable each batch up to the
@@ -519,7 +522,9 @@ func (e *Engine) Flush() error {
 // the first error when the engine breaks before it returns, and its wait
 // ends with ErrClosed when the engine closes. It does not wait for a step,
 // and may run at the same time as a Write.
-func (e *Engine) WaitFlushed(seq uint64) error { return e.versions.waitFlushed(seq) }
+func (e *Engine) WaitFlushed(seq uint64) error {
+	return e.versions.waitFlushed(context.Background(), seq)
+}
 
 // Err returns ErrClosed after Close, the first error after a break, and nil
 // otherwise.

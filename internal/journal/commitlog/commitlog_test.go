@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/commitlog/internal/walformat"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 	"github.com/osmiadb/osmia/internal/testkit/vfstest"
@@ -1094,6 +1096,465 @@ func TestWALReclaimAfterRotationBeforeUnlink(t *testing.T) {
 	}
 	if got := len(segments(t, mem)); got != 1 {
 		t.Fatalf("expected 1 segment after CheckpointNoop reclaim, got %v", segments(t, mem))
+	}
+	mustClose(t, c)
+}
+
+func TestRetainUntilShippedMarkShippedAndUnshippedBytes(t *testing.T) {
+	mem := vfs.NewMem()
+	opts := Options{SegmentSize: 1, RetainUntilShipped: true}
+	c := mustOpen(t, mem, opts)
+	s0 := mustShard(t, c, "shard_0")
+	s1 := mustShard(t, c, "shard_1")
+
+	appendCommitted(t, s0, payload("s0", 1))
+	appendCommitted(t, s1, payload("s1", 1))
+	appendCommitted(t, s0, payload("s0", 2))
+	if got := c.UnshippedBytes(); got <= 0 {
+		t.Fatalf("UnshippedBytes before MarkShipped = %d, want > 0", got)
+	}
+	if err := s0.Checkpointed(2); err != nil {
+		t.Fatalf("s0.Checkpointed(2): %v", err)
+	}
+	if err := s1.Checkpointed(1); err != nil {
+		t.Fatalf("s1.Checkpointed(1): %v", err)
+	}
+	// Checkpointed past every entry, yet RetainUntilShipped keeps all segments.
+	segsBefore := segments(t, mem)
+	if len(segsBefore) < 3 {
+		t.Fatalf("segments retained by RetainUntilShipped = %v, want >= 3", segsBefore)
+	}
+	if got := c.PendingBytes(); got != 0 {
+		t.Fatalf("PendingBytes after checkpoints = %d, want 0", got)
+	}
+	if got := c.UnshippedBytes(); got <= 0 {
+		t.Fatalf("UnshippedBytes while retained = %d, want > 0", got)
+	}
+
+	// Reopening retains segments because shipped watermarks are not persisted.
+	mustClose(t, c)
+	c = mustOpen(t, mem, opts)
+	s0 = mustShard(t, c, "shard_0")
+	s1 = mustShard(t, c, "shard_1")
+	if got := segments(t, mem); !slices.Equal(got, segsBefore) {
+		t.Fatalf("segments after reopen = %v, want %v", got, segsBefore)
+	}
+	if got := c.UnshippedBytes(); got <= 0 {
+		t.Fatalf("UnshippedBytes after reopen = %d, want > 0", got)
+	}
+
+	// Error paths on MarkShipped.
+	if err := c.MarkShipped("", 1); err == nil {
+		t.Fatal("MarkShipped with empty shard ID succeeded")
+	}
+	if err := c.MarkShipped("unknown", 1); err == nil {
+		t.Fatal("MarkShipped on unknown shard with LSN > 0 succeeded")
+	}
+	if err := c.MarkShipped("shard_0", 3); err == nil {
+		t.Fatal("MarkShipped past committed succeeded")
+	}
+
+	// Marking only s0 shipped keeps segments holding s1#1.
+	if err := c.MarkShipped("shard_0", 2); err != nil {
+		t.Fatalf("MarkShipped(s0, 2): %v", err)
+	}
+	if got := len(segments(t, mem)); got < 2 {
+		t.Fatalf("segments with s1#1 still unshipped = %v, want >= 2", segments(t, mem))
+	}
+	if err := c.MarkShipped("shard_1", 1); err != nil {
+		t.Fatalf("MarkShipped(s1, 1): %v", err)
+	}
+	if got := len(segments(t, mem)); got != 1 {
+		t.Fatalf("segments after all shards shipped = %v, want 1", segments(t, mem))
+	}
+	if got := c.UnshippedBytes(); got != 0 {
+		t.Fatalf("UnshippedBytes after all shipped = %d, want 0", got)
+	}
+
+	// Reclaim rotation persistence: rotate past s0#3 while retained so s0 is not
+	// in the tail segment when Checkpointed(3) runs, then verify MarkShipped
+	// persists s0's checkpointed=3 before unlinking the old segment.
+	appendCommitted(t, s0, payload("s0", 3))
+	appendCommitted(t, s1, payload("s1", 2))
+	if err := s1.Checkpointed(2); err != nil {
+		t.Fatalf("s1.Checkpointed(2): %v", err)
+	}
+	if err := s0.Checkpointed(3); err != nil {
+		t.Fatalf("s0.Checkpointed(3): %v", err)
+	}
+	if err := c.MarkShipped("shard_1", 2); err != nil {
+		t.Fatalf("MarkShipped(s1, 2): %v", err)
+	}
+	if err := c.MarkShipped("shard_0", 3); err != nil {
+		t.Fatalf("MarkShipped(s0, 3): %v", err)
+	}
+	if got := len(segments(t, mem)); got != 1 {
+		t.Fatalf("segments after unblocking rotation+reclaim = %v, want 1", segments(t, mem))
+	}
+	mustClose(t, c)
+	lastSeg := filepath.Join(dir, segments(t, mem)[0])
+	data, err := vfs.ReadFile(mem, lastSeg)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", lastSeg, err)
+	}
+	seq, _ := parseSegmentName(filepath.Base(lastSeg))
+	_, recs, err := decodeSegmentHeader(data, seq)
+	if err != nil {
+		t.Fatalf("decodeSegmentHeader: %v", err)
+	}
+	for _, r := range recs {
+		if r.shardID == "shard_0" && r.checkpointed != 3 {
+			t.Fatalf("persisted shard_0 checkpointed = %d, want 3", r.checkpointed)
+		}
+	}
+}
+
+func TestSetCloneFloorRollingAndAge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mem := vfs.NewMem()
+		c := mustOpen(t, mem, Options{SegmentSize: 1})
+		s0 := mustShard(t, c, "shard_0")
+		s1 := mustShard(t, c, "shard_1")
+
+		if age := c.OldestPinnedCloneSegmentAge(); age.IsSome() {
+			t.Fatalf("OldestPinnedCloneSegmentAge when unpinned = %v, want None", age)
+		}
+		if err := c.SetCloneFloor("", opt.Some(logentry.LSN(1))); err == nil {
+			t.Fatal("SetCloneFloor with empty shard ID succeeded")
+		}
+		if err := c.SetCloneFloor("shard_0", opt.Some(logentry.LSN(0))); err == nil {
+			t.Fatal("SetCloneFloor with LSN 0 succeeded")
+		}
+
+		appendCommitted(t, s0, payload("s0", 1))
+		appendCommitted(t, s0, payload("s0", 2))
+		appendCommitted(t, s0, payload("s0", 3))
+		appendCommitted(t, s1, payload("s1", 1))
+
+		// Pin only shard_0 from LSN 2 onward; shard_1#1's closed segment is free to reclaim.
+		if err := c.SetCloneFloor("shard_0", opt.Some(logentry.LSN(2))); err != nil {
+			t.Fatalf("SetCloneFloor(s0, 2): %v", err)
+		}
+		// Lower floor value must not move floor backward.
+		if err := c.SetCloneFloor("shard_0", opt.Some(logentry.LSN(1))); err != nil {
+			t.Fatalf("SetCloneFloor(s0, 1): %v", err)
+		}
+		if err := s0.Checkpointed(3); err != nil {
+			t.Fatalf("s0.Checkpointed(3): %v", err)
+		}
+		if err := s1.Checkpointed(1); err != nil {
+			t.Fatalf("s1.Checkpointed(1): %v", err)
+		}
+		// s0#1 is reclaimed (< floor 2); s0#2 and s0#3 stay pinned (>= floor 2).
+		if err := c.ScanShardRange(t.Context(), "shard_0", 0, 3, func(logentry.LSN, []byte) error { return nil }); err == nil {
+			t.Fatal("ScanShardRange(s0, 0, 3) succeeded after s0#1 was reclaimed")
+		} else if gap, ok := errors.AsType[*journal.ErrRangeReclaimed](err); !ok || gap.Requested != 1 || gap.Available != 2 {
+			t.Fatalf("ScanShardRange(s0, 0, 3) err = %v, want ErrRangeReclaimed{1,2}", err)
+		}
+		var got []logentry.LSN
+		if err := c.ScanShardRange(t.Context(), "shard_0", 1, 3, func(lsn logentry.LSN, _ []byte) error {
+			got = append(got, lsn)
+			return nil
+		}); err != nil || !slices.Equal(got, []logentry.LSN{2, 3}) {
+			t.Fatalf("ScanShardRange(s0, 1, 3) = (%v, %v), want [2 3]", got, err)
+		}
+
+		// Monotonic age grows with virtual monotonic time while pinned.
+		<-clock.NewElapsedTimer(5 * time.Second).C()
+		ageOpt := c.OldestPinnedCloneSegmentAge()
+		age, ok := ageOpt.Get()
+		if !ok || age < 5*time.Second {
+			t.Fatalf("OldestPinnedCloneSegmentAge = %v, want Some(>=5s)", ageOpt)
+		}
+
+		// Roll forward to LSN 3: s0#2 is reclaimed, s0#3 stays.
+		if err := c.SetCloneFloor("shard_0", opt.Some(logentry.LSN(3))); err != nil {
+			t.Fatalf("SetCloneFloor(s0, 3): %v", err)
+		}
+		if err := c.ScanShardRange(t.Context(), "shard_0", 1, 3, func(logentry.LSN, []byte) error { return nil }); err == nil {
+			t.Fatal("ScanShardRange(s0, 1, 3) succeeded after s0#2 was reclaimed")
+		} else if gap, ok := errors.AsType[*journal.ErrRangeReclaimed](err); !ok || gap.Requested != 2 || gap.Available != 3 {
+			t.Fatalf("ScanShardRange(s0, 1, 3) err = %v, want ErrRangeReclaimed{2,3}", err)
+		}
+
+		// Release clone floor: remaining closed segments reclaim immediately.
+		if err := c.SetCloneFloor("shard_0", opt.None[logentry.LSN]()); err != nil {
+			t.Fatalf("SetCloneFloor(s0, None): %v", err)
+		}
+		if age := c.OldestPinnedCloneSegmentAge(); age.IsSome() {
+			t.Fatalf("OldestPinnedCloneSegmentAge after release = %v, want None", age)
+		}
+		if got := len(segments(t, mem)); got != 1 {
+			t.Fatalf("segments after clone floor release = %v, want 1", segments(t, mem))
+		}
+		mustClose(t, c)
+		lastSeg := filepath.Join(dir, segments(t, mem)[0])
+		data, err := vfs.ReadFile(mem, lastSeg)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", lastSeg, err)
+		}
+		seq, _ := parseSegmentName(filepath.Base(lastSeg))
+		_, recs, err := decodeSegmentHeader(data, seq)
+		if err != nil {
+			t.Fatalf("decodeSegmentHeader: %v", err)
+		}
+		for _, r := range recs {
+			if r.shardID == "shard_0" && r.checkpointed != 3 {
+				t.Fatalf("persisted shard_0 checkpointed after clone release = %d, want 3", r.checkpointed)
+			}
+		}
+	})
+}
+
+func TestScanShardRangeAndGapError(t *testing.T) {
+	mem := vfs.NewMem()
+	c := mustOpen(t, mem, Options{SegmentSize: 1})
+	s0 := mustShard(t, c, "shard_0")
+	appendCommitted(t, s0, payloads("s0", 1, 5)...)
+
+	var got []string
+	err := c.ScanShardRange(t.Context(), "shard_0", 1, 4, func(lsn logentry.LSN, data []byte) error {
+		got = append(got, string(data))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ScanShardRange(1, 4): %v", err)
+	}
+	want := []string{"s0 entry 2", "s0 entry 3", "s0 entry 4"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ScanShardRange(1, 4) = %q, want %q", got, want)
+	}
+
+	// Empty and invalid range arguments.
+	if err := c.ScanShardRange(t.Context(), "shard_0", 3, 3, func(logentry.LSN, []byte) error {
+		return errors.New("unexpected call")
+	}); err != nil {
+		t.Fatalf("ScanShardRange(3, 3): %v", err)
+	}
+	if err := c.ScanShardRange(t.Context(), "shard_0", 4, 2, func(logentry.LSN, []byte) error { return nil }); err == nil {
+		t.Fatal("ScanShardRange(4, 2) succeeded")
+	}
+	if err := c.ScanShardRange(t.Context(), "shard_0", 0, 6, func(logentry.LSN, []byte) error { return nil }); err == nil {
+		t.Fatal("ScanShardRange(0, 6) succeeded past committed")
+	}
+	if err := c.ScanShardRange(t.Context(), "unknown", 0, 0, func(logentry.LSN, []byte) error { return nil }); err != nil {
+		t.Fatalf("ScanShardRange(unknown, 0, 0): %v", err)
+	}
+	if err := c.ScanShardRange(t.Context(), "unknown", 0, 1, func(logentry.LSN, []byte) error { return nil }); err == nil {
+		t.Fatal("ScanShardRange(unknown, 0, 1) succeeded")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := c.ScanShardRange(ctx, "shard_0", 0, 1, func(logentry.LSN, []byte) error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ScanShardRange canceled err = %v, want context.Canceled", err)
+	}
+	stopErr := errors.New("stop")
+	if err := c.ScanShardRange(t.Context(), "shard_0", 0, 5, func(logentry.LSN, []byte) error { return stopErr }); !errors.Is(err, stopErr) {
+		t.Fatalf("ScanShardRange callback err = %v, want stop", err)
+	}
+
+	// Reclaim entries 1..3 so requesting (1, 5] returns ErrRangeReclaimed with
+	// Available=4 even though segments for 4..5 remain.
+	if err := s0.Checkpointed(3); err != nil {
+		t.Fatalf("s0.Checkpointed(3): %v", err)
+	}
+	if err := c.ScanShardRange(t.Context(), "shard_0", 1, 5, func(logentry.LSN, []byte) error { return nil }); err == nil {
+		t.Fatal("ScanShardRange(1, 5) succeeded across reclaimed gap")
+	} else if gap, ok := errors.AsType[*journal.ErrRangeReclaimed](err); !ok || gap.Requested != 2 || gap.Available != 4 {
+		t.Fatalf("ScanShardRange(1, 5) err = %v, want ErrRangeReclaimed{2,4}", err)
+	}
+
+	// Existing ScanShard still reports ErrDataCorrupted from LSN 1.
+	if err := c.ScanShard(t.Context(), "shard_0", func(logentry.LSN, []byte) error { return nil }); !errors.Is(err, journal.ErrDataCorrupted) {
+		t.Fatalf("ScanShard after checkpoint err = %v, want ErrDataCorrupted", err)
+	}
+
+	// Corrupting a frame payload in the surviving segment causes CRC failure.
+	segs := segments(t, mem)
+	segPath := filepath.Join(dir, segs[0])
+	flip(t, mem, segPath, fileSize(t, mem, segPath)-1)
+	if err := c.ScanShardRange(t.Context(), "shard_0", 3, 4, func(logentry.LSN, []byte) error { return nil }); !errors.Is(err, journal.ErrDataCorrupted) {
+		t.Fatalf("ScanShardRange on corrupted frame err = %v, want ErrDataCorrupted", err)
+	}
+}
+
+func TestScanShardRangeConcurrentReclaimReturnsGapError(t *testing.T) {
+	mem := vfs.NewMem()
+	headerEntered := make(chan struct{})
+	headerRelease := make(chan struct{})
+	releaseHeader := sync.OnceFunc(func() { close(headerRelease) })
+	defer releaseHeader()
+
+	var armMu sync.Mutex
+	pauseHeaderPath := ""
+	fsys := &vfstest.HookFS{
+		Base: mem,
+		OnOpen: func(base vfs.FS, name string) (vfs.File, error) {
+			f, err := base.Open(name)
+			if err != nil {
+				return nil, err
+			}
+			return &vfstest.HookFile{
+				Base: f,
+				OnReadAt: func(base vfs.File, p []byte, off int64) (int, error) {
+					armMu.Lock()
+					hold := pauseHeaderPath != "" && name == pauseHeaderPath && len(p) == walformat.FrameHeaderSize
+					if hold {
+						pauseHeaderPath = ""
+					}
+					armMu.Unlock()
+					if hold {
+						close(headerEntered)
+						<-headerRelease
+					}
+					return base.ReadAt(p, off)
+				},
+			}, nil
+		},
+	}
+
+	c := mustOpen(t, fsys, Options{SegmentSize: 1 << 20})
+	s0 := mustShard(t, c, "shard_0")
+	s1 := mustShard(t, c, "shard_1")
+	appendCommitted(t, s0, payload("s0", 1))
+	appendCommitted(t, s1, payload("s1", 1))
+	if err := s0.Checkpointed(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.Checkpointed(1); err != nil {
+		t.Fatal(err)
+	}
+	appendCommitted(t, s0, payload("s0", 2))
+	appendCommitted(t, s1, payload("s1", 2))
+	targetSeg := filepath.Join(dir, segments(t, mem)[0])
+	if err := c.SetCloneFloor("shard_0", opt.Some(logentry.LSN(2))); err != nil {
+		t.Fatal(err)
+	}
+	if err := s0.Checkpointed(2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.Checkpointed(2); err != nil {
+		t.Fatal(err)
+	}
+	armMu.Lock()
+	pauseHeaderPath = targetSeg
+	armMu.Unlock()
+
+	startReclaim := make(chan struct{})
+	var scanErr error
+	w := testworkers.Start(3, func(idx int) error {
+		switch idx {
+		case 0:
+			scanErr = c.ScanShardRange(t.Context(), "shard_0", 1, 2, func(logentry.LSN, []byte) error { return nil })
+			return nil
+		case 1:
+			<-headerEntered
+			close(startReclaim)
+			return c.SetCloneFloor("shard_0", opt.None[logentry.LSN]())
+		default:
+			<-startReclaim
+			for !c.index.WriterPending() {
+				runtime.Gosched()
+			}
+			releaseHeader()
+			return nil
+		}
+	})
+	if err := w.Wait(); err != nil {
+		t.Fatalf("concurrent reclaim during ScanShardRange failed: %v", err)
+	}
+	if gap, ok := errors.AsType[*journal.ErrRangeReclaimed](scanErr); !ok || gap.Requested != 2 || gap.Available != 3 {
+		t.Fatalf("ScanShardRange err = %v, want ErrRangeReclaimed{2,3}", scanErr)
+	}
+}
+
+func TestSeedAndReopenMonotonicLSNs(t *testing.T) {
+	mem := vfs.NewMem()
+	if err := Seed(mem, dir, []SeedShard{{ShardID: "", AppliedLSN: 1}}); err == nil {
+		t.Fatal("Seed with empty shard ID succeeded")
+	}
+	if err := Seed(mem, dir, []SeedShard{{ShardID: "s1", AppliedLSN: 1}, {ShardID: "s1", AppliedLSN: 2}}); err == nil {
+		t.Fatal("Seed with duplicate shard ID succeeded")
+	}
+
+	input := []SeedShard{
+		{ShardID: "shard_2", AppliedLSN: 25},
+		{ShardID: "meta", AppliedLSN: 10},
+		{ShardID: "global", AppliedLSN: 0},
+	}
+	if err := Seed(mem, dir, input); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	// Reject seeding a directory that already contains a .wal file.
+	if err := Seed(mem, dir, input); err == nil {
+		t.Fatal("Seed succeeded on directory with existing .wal file")
+	}
+
+	segPath := filepath.Join(dir, "00000000000000000001.wal")
+	data, err := vfs.ReadFile(mem, segPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", segPath, err)
+	}
+	_, recs, err := decodeSegmentHeader(data, 1)
+	if err != nil {
+		t.Fatalf("decodeSegmentHeader: %v", err)
+	}
+	wantIDs := []ids.ShardID{"global", "meta", "shard_2"}
+	wantLSNs := []logentry.LSN{0, 10, 25}
+	if len(recs) != len(wantIDs) {
+		t.Fatalf("seeded records = %+v, want %d records", recs, len(wantIDs))
+	}
+	for i, r := range recs {
+		if r.shardID != wantIDs[i] || r.committed != wantLSNs[i] || r.checkpointed != wantLSNs[i] {
+			t.Fatalf("record %d = %+v, want id=%q committed=checkpointed=%d", i, r, wantIDs[i], wantLSNs[i])
+		}
+	}
+
+	c := mustOpen(t, mem, Options{SegmentSize: 1})
+	meta := mustShard(t, c, "meta")
+	s2 := mustShard(t, c, "shard_2")
+	global := mustShard(t, c, "global")
+	if meta.CommittedLSN() != 10 || s2.CommittedLSN() != 25 || global.CommittedLSN() != 0 {
+		t.Fatalf("reopened committed LSNs = (meta:%d s2:%d global:%d), want (10 25 0)", meta.CommittedLSN(), s2.CommittedLSN(), global.CommittedLSN())
+	}
+	if err := c.ScanShardRange(t.Context(), "meta", 9, 10, func(logentry.LSN, []byte) error { return nil }); err == nil {
+		t.Fatal("ScanShardRange(meta, 9, 10) succeeded on seeded empty WAL")
+	} else if gap, ok := errors.AsType[*journal.ErrRangeReclaimed](err); !ok || gap.Requested != 10 || gap.Available != 11 {
+		t.Fatalf("ScanShardRange(meta, 9, 10) err = %v, want ErrRangeReclaimed{10,11}", err)
+	}
+
+	// Next appends continue strictly monotonically from AppliedLSN+1.
+	metaLSN := mustAppend(t, meta, payload("meta", 11))
+	s2LSN := mustAppend(t, s2, payload("s2", 26))
+	globalLSN := mustAppend(t, global, payload("global", 1))
+	if metaLSN != 11 || s2LSN != 26 || globalLSN != 1 {
+		t.Fatalf("post-seed LSNs = (meta:%d s2:%d global:%d), want (11 26 1)", metaLSN, s2LSN, globalLSN)
+	}
+	for _, pair := range []struct {
+		s   *ShardLog
+		lsn logentry.LSN
+	}{{meta, metaLSN}, {s2, s2LSN}, {global, globalLSN}} {
+		if err := pair.s.WaitCommitted(t.Context(), at(pair.lsn)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustClose(t, c)
+
+	// Reopen again and confirm monotonic LSNs and ScanShardRange survive.
+	c = mustOpen(t, mem, Options{SegmentSize: 1})
+	meta = mustShard(t, c, "meta")
+	if meta.CommittedLSN() != 11 {
+		t.Fatalf("second reopen meta CommittedLSN = %d, want 11", meta.CommittedLSN())
+	}
+	var got []string
+	if err := c.ScanShardRange(t.Context(), "meta", 10, 11, func(lsn logentry.LSN, data []byte) error {
+		if lsn != 11 {
+			t.Errorf("unexpected lsn %d", lsn)
+		}
+		got = append(got, string(data))
+		return nil
+	}); err != nil || !slices.Equal(got, []string{string(payload("meta", 11))}) {
+		t.Fatalf("ScanShardRange(meta, 10, 11) = (%q, %v), want [%q]", got, err, payload("meta", 11))
 	}
 	mustClose(t, c)
 }

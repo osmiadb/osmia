@@ -41,6 +41,7 @@ package journal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
@@ -219,3 +220,14 @@ var ErrWriteFailed = diskerr.ErrWriteFailed
 // diskerr.ErrDataCorrupted, which also marks the corrupted data of the layers
 // under the State Machine.
 var ErrDataCorrupted = diskerr.ErrDataCorrupted
+
+// ErrRangeReclaimed reports that a requested range scan starts at an LSN whose
+// entries have already been reclaimed.
+type ErrRangeReclaimed struct {
+	Requested logentry.LSN
+	Available logentry.LSN
+}
+
+func (e *ErrRangeReclaimed) Error() string {
+	return fmt.Sprintf("scan WAL range at LSN %d: entries before LSN %d were already reclaimed", e.Requested, e.Available)
+}

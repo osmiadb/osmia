@@ -67,7 +67,7 @@ func snapshotOfFile(t *testing.T, fsys *hookFS, limit int) *Snapshot {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	s := &Snapshot{fsys: fsys, sources: map[string]snapshotSource{"kv/a.data": {path: "a.data", size: 5}}}
+	s := &Snapshot{fsys: fsys, sources: map[string]snapshotSource{"kv/a.data": {path: "a.data", size: 5}}, state: snapshotOpen{}}
 	s.attach(filepool.New(limit))
 	return s
 }
@@ -86,7 +86,7 @@ func TestTheEndOfASnapshotClosesItsFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	fsys.failClose = true
-	if err := s.end(); !errors.Is(err, syscall.EIO) {
+	if err := s.end(ErrSnapshotClosed); !errors.Is(err, syscall.EIO) {
 		t.Fatalf("end = %v, want the error of the close", err)
 	}
 	if n := s.disk.Count(); n != 0 {

@@ -524,16 +524,23 @@ func stmtPriv(sn authObsSnapshot, roles []authz.RoleName, hasAdmin bool, st synt
 			}
 			return selectTargetOutcome(sn, roles, tblName)
 		}
-		if stmtHasUnmodelled(s, s, nil, refScope{}) ||
-			orderHasUnmodelledExpr(s.OrderBy, s.OrderSwitch, nil, nil) ||
-			exprHasUnmodelledFor(s.Limit, nil, nil, false) {
+		tail := *s
+		tail.Selects = nil
+		if stmtHasUnmodelled(&tail, &tail, nil, refScope{checkRefs: true}) {
 			return checkcore.PrivilegeNotModelled
 		}
 		out := checkcore.PrivilegeAllowed
 		for _, sel := range s.Selects {
 			tblName, tblAlias, unmodelled := selectSource(sel)
-			if unmodelled || (sel != nil && selectHasUnmodelledExpr(sel, tblName, tblAlias)) {
+			if unmodelled {
 				return checkcore.PrivilegeNotModelled
+			}
+			if sel != nil {
+				branch := &syntax.Query{Selects: []*syntax.Select{sel}}
+				if stmtHasUnmodelled(branch, branch, nil, refScope{table: tblName, alias: tblAlias, checkRefs: true}) ||
+					selectItemsHaveUnmodelledStar(sel.Items, tblName, tblAlias) {
+					return checkcore.PrivilegeNotModelled
+				}
 			}
 			if tblName != nil {
 				out = combinePriv(out, selectTargetOutcome(sn, roles, tblName))
@@ -544,9 +551,17 @@ func stmtPriv(sn authObsSnapshot, roles []authz.RoleName, hasAdmin bool, st synt
 		if s.DeadLetters != nil {
 			return checkcore.PrivilegeNotModelled
 		}
-		if stmtHasUnmodelled(s, nil, s.Query, refScope{table: s.Table, allowExcluded: true, checkRefs: true}) ||
+		base := *s
+		base.OnConflict = nil
+		if stmtHasUnmodelled(&base, nil, s.Query, refScope{table: s.Table, checkRefs: true}) ||
 			selectItemsHaveUnmodelledStar(s.Returning, s.Table, nil) {
 			return checkcore.PrivilegeNotModelled
+		}
+		if s.OnConflict != nil {
+			conflict := &syntax.Insert{Table: s.Table, OnConflict: s.OnConflict}
+			if stmtHasUnmodelled(conflict, nil, nil, refScope{table: s.Table, allowExcluded: !s.OnConflict.DoNothing, checkRefs: true}) {
+				return checkcore.PrivilegeNotModelled
+			}
 		}
 		queryOut := checkcore.PrivilegeAllowed
 		if s.Query != nil {
@@ -556,13 +571,11 @@ func stmtPriv(sn authObsSnapshot, roles []authz.RoleName, hasAdmin bool, st synt
 			}
 		}
 		out := combinePriv(objectReqOutcome(snap, roles, authz.PrivInsert, authz.TableTarget, s.Table), queryOut)
-		needSelect := selectItemsHaveTableColumnRef(s.Returning, false)
 		if s.OnConflict != nil && !s.OnConflict.DoNothing {
 			out = combinePriv(out, objectReqOutcome(snap, roles, authz.PrivUpdate, authz.TableTarget, s.Table))
-			needSelect = needSelect || exprHasTableColumnRef(s.OnConflict.Where, true) || assignmentsHaveTableColumnRef(s.OnConflict.Set, true)
-		}
-		if needSelect {
-			out = combinePriv(out, objectReqOutcome(snap, roles, authz.PrivSelect, authz.TableTarget, s.Table))
+			if selectItemsHaveTableColumnRef(s.Returning, false) || exprHasTableColumnRef(s.OnConflict.Where, true) || assignmentsHaveTableColumnRef(s.OnConflict.Set, true) {
+				out = combinePriv(out, objectReqOutcome(snap, roles, authz.PrivSelect, authz.TableTarget, s.Table))
+			}
 		}
 		return out
 	}
@@ -936,11 +949,6 @@ func stmtHasUnmodelled(st syntax.Statement, selfQuery, allowedSubquery *syntax.Q
 				found = true
 				return syntax.WalkStop
 			}
-		case *syntax.Binary:
-			if x.Op == syntax.OpField || x.Op == syntax.OpProject {
-				found = true
-				return syntax.WalkStop
-			}
 		case *syntax.ColumnRef:
 			if scope.checkRefs && !refQualifierAllowed(x.Parts, scope.table, scope.alias, scope.allowExcluded) {
 				found = true
@@ -1032,37 +1040,6 @@ func starTableAllowed(starTbl, table *syntax.ObjectName, alias *syntax.Ident) bo
 	return starTbl.Schema.Name == tblSchema
 }
 
-func exprHasUnmodelledFor(e syntax.Expr, table *syntax.ObjectName, alias *syntax.Ident, allowExcluded bool) bool {
-	if e == nil {
-		return false
-	}
-	found := false
-	syntax.Walk(e, func(n syntax.Node) syntax.WalkAction {
-		switch x := n.(type) {
-		case *syntax.Query:
-			found = true
-			return syntax.WalkStop
-		case *syntax.Fold:
-			if isUnmodelledFold(x) {
-				found = true
-				return syntax.WalkStop
-			}
-		case *syntax.Binary:
-			if x.Op == syntax.OpField || x.Op == syntax.OpProject {
-				found = true
-				return syntax.WalkStop
-			}
-		case *syntax.ColumnRef:
-			if !refQualifierAllowed(x.Parts, table, alias, allowExcluded) {
-				found = true
-				return syntax.WalkStop
-			}
-		}
-		return syntax.WalkContinue
-	})
-	return found
-}
-
 func assignmentsHaveTableColumnRef(as []*syntax.Assignment, allowExcluded bool) bool {
 	for _, a := range as {
 		if a != nil && exprHasTableColumnRef(a.Value, allowExcluded) {
@@ -1088,52 +1065,6 @@ func orderHasColumnRef(items []*syntax.OrderItem, sw *syntax.OrderSwitch) bool {
 		if br != nil && (exprHasTableColumnRef(br.Label, false) || orderHasColumnRef(br.OrderBy, nil)) {
 			return true
 		}
-	}
-	return false
-}
-
-func orderHasUnmodelledExpr(items []*syntax.OrderItem, sw *syntax.OrderSwitch, table *syntax.ObjectName, alias *syntax.Ident) bool {
-	for _, it := range items {
-		if it != nil && exprHasUnmodelledFor(it.Expr, table, alias, false) {
-			return true
-		}
-	}
-	if sw == nil {
-		return false
-	}
-	if exprHasUnmodelledFor(sw.Param, table, alias, false) || exprHasUnmodelledFor(sw.Default, table, alias, false) {
-		return true
-	}
-	for _, br := range sw.Branches {
-		if br != nil && (exprHasUnmodelledFor(br.Label, table, alias, false) || orderHasUnmodelledExpr(br.OrderBy, nil, table, alias)) {
-			return true
-		}
-	}
-	return false
-}
-
-func selectHasUnmodelledExpr(sel *syntax.Select, table *syntax.ObjectName, alias *syntax.Ident) bool {
-	if selectItemsHaveUnmodelledStar(sel.Items, table, alias) {
-		return true
-	}
-	for _, it := range sel.Items {
-		if it != nil && !it.Star && exprHasUnmodelledFor(it.Expr, table, alias, false) {
-			return true
-		}
-	}
-	if exprHasUnmodelledFor(sel.Where, table, alias, false) || exprHasUnmodelledFor(sel.Having, table, alias, false) {
-		return true
-	}
-	for _, g := range sel.GroupBy {
-		if exprHasUnmodelledFor(g, table, alias, false) {
-			return true
-		}
-	}
-	if sel.Fill != nil {
-		return exprHasUnmodelledFor(sel.Fill.From, table, alias, false) ||
-			exprHasUnmodelledFor(sel.Fill.To, table, alias, false) ||
-			exprHasUnmodelledFor(sel.Fill.Step, table, alias, false) ||
-			exprHasUnmodelledFor(sel.Fill.TimeZone, table, alias, false)
 	}
 	return false
 }

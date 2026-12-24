@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
@@ -257,6 +258,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 		return 0, false, err
 	}
 	var auditRoles []authz.RoleName
+	h, hasHandle := inflight.LookupHandle(ctx)
 	for {
 		if ca != nil {
 			roles, verr := p.auth.verifyCommitAuth(ctx, ca.principal, ca.tenant, ca.isCatalog, logentry.LSN(req.BaseCatalogVersion), ca.privileges, ca.nonLifecycle)
@@ -266,18 +268,44 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			auditRoles = roles
 		}
 		fullAtSend := diskfull.IsFull(p.diskFull)
-		ans, err := send(ctx, req)
+		sendCtx := ctx
+		if hasHandle {
+			var eerr error
+			sendCtx, eerr = h.EnterCommit()
+			if eerr != nil {
+				return 0, false, eerr
+			}
+		}
+		ans, err := send(sendCtx, req)
+		if hasHandle && testport.Enabled {
+			testport.Stall(testport.Disk, testport.CommitApplyHold)
+		}
 		if err != nil {
+			if hasHandle {
+				if kerr := h.LeaveCommit(inflight.OutcomeRetryableAbort); kerr != nil {
+					return 0, false, kerr
+				}
+			}
 			return 0, false, p.fenceError(tx.Tenant(), err)
 		}
 		switch ans.Kind {
 		case commitrequest.Aborted:
+			if hasHandle {
+				if kerr := h.LeaveCommit(inflight.OutcomeRetryableAbort); kerr != nil {
+					return 0, false, kerr
+				}
+			}
 			c := conflictError{last: ans.LSN, reason: ans.Reason}
 			if ans.Reason == commitrequest.Conflict {
 				c.read = tx.Conflicted(ans.Read)
 			}
 			return 0, false, c
 		case commitrequest.BuildAgain:
+			if hasHandle {
+				if kerr := h.LeaveCommit(inflight.OutcomeRetryableAbort); kerr != nil {
+					return 0, false, kerr
+				}
+			}
 			if req, err = p.buildAgain(ctx, tx, req, ans.Catalog); err != nil {
 				return 0, false, err
 			}
@@ -296,8 +324,14 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 					emitAuditLines(auditCtx, logger, principal, roles, audits)
 				})
 			}
-			return 0, false, ans.Err
+			if hasHandle {
+				_ = h.LeaveCommit(inflight.OutcomeUnknown)
+			}
+			return 0, false, commitUnknownErr(ans.Err)
 		case commitrequest.Committed:
+			if hasHandle {
+				_ = h.LeaveCommit(inflight.OutcomeCommitted)
+			}
 		}
 		if failure != nil {
 			return 0, false, failure
@@ -313,9 +347,13 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 		// Each entry keeps more old versions for the live snapshots, so the
 		// snapshots that passed their limit end here.
 		p.snapshots.Expire()
-		appliedErr := p.applied(ctx, ans.Ticket)
+		appliedWaitCtx := ctx
+		if hasHandle {
+			appliedWaitCtx = h.ParentCtx()
+		}
+		appliedErr := p.applied(appliedWaitCtx, ans.Ticket)
 		if ca != nil && len(ca.audits) > 0 {
-			emitAuditLines(ctx, p.logger, ca.principal, auditRoles, ca.audits)
+			emitAuditLines(context.WithoutCancel(ctx), p.logger, ca.principal, auditRoles, ca.audits)
 		}
 		if appliedErr != nil {
 			return 0, false, appliedErr
@@ -327,6 +365,16 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 		}
 		return ver, true, nil
 	}
+}
+
+func commitUnknownErr(err error) error {
+	if e, ok := errors.AsType[*dberr.Error](err); ok {
+		return e
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return dberr.New(reasons.CommitResultUnknown, "the log layer did not confirm the commit of the entry of the transaction, so the transaction may have committed or not")
 }
 
 // buildAgain returns req, the request of tx, with the writes of tx built

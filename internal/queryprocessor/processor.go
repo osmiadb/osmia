@@ -320,6 +320,9 @@ type Config struct {
 	// disk_write_stop_bytes. Start normalizes nil to a predicate returning
 	// false.
 	DiskFull func() bool
+	// InFlight shares the node-wide running-query registry across shards.
+	// When nil, Start allocates a private registry.
+	InFlight *InFlightRegistry
 }
 
 // Processor wires requests on the leader to the domain subsystems owning
@@ -337,6 +340,7 @@ type Processor struct {
 	inProgress    idempotency.Keys
 	records       *idempotency.Counter
 	slots         *slotgate.Gate
+	inFlight      *InFlightRegistry
 	auth          authorizer
 	logger        *logging.Logger
 	pendingAudits *PendingAudits
@@ -399,6 +403,14 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		return nil, errors.New("start the leader: PendingAudits is required")
 	}
 	baseDiskFull := diskfull.Normalize(c.DiskFull)
+	inFlight := c.InFlight
+	if inFlight == nil {
+		inFlight = NewInFlightRegistry()
+	}
+	srv := c.Server
+	if srv.Queries == nil {
+		srv.Queries = sysviewQueries(inFlight)
+	}
 	p := &Processor{
 		adj:           adj,
 		wall:          c.Clock,
@@ -407,6 +419,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		batchHold:     holdcounter.New(c.Holding),
 		records:       idempotency.NewCounter(metrics.IdempotencyRecords),
 		slots:         slotgate.New(func(k slotgate.Kind, n int) { metrics.InProgress(k.String(), n) }),
+		inFlight:      inFlight,
 		logger:        c.Logger,
 		pendingAudits: c.PendingAudits,
 		diskFull: func() bool {
@@ -418,7 +431,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 	}
 	p.reader = newReader(c.Journal, c.Storage, adj.LeaderTime, services{
 		v7:     adj.NewV7,
-		server: c.Server,
+		server: srv,
 		sysLookup: func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc {
 			return multiview.SystemLookupFunc(mvRouterAdapter{r: p.router, admission: slotgate.Counted}, ctx, tn, localLook)
 		},

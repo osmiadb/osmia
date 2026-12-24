@@ -216,6 +216,11 @@ func emitAuditLines(ctx context.Context, logger *logging.Logger, principal authz
 			countVal := c
 			countPtr = &countVal
 		}
+		var queryIDPtr *dberr.Msg
+		if qid, ok := e.QueryID.Get(); ok {
+			m := dberr.Sprintf("%s", dberr.IdentOf(qid))
+			queryIDPtr = &m
+		}
 		logger.Log(auditCtx, events.Audit(
 			e.Statement,
 			roleMsgs,
@@ -227,7 +232,7 @@ func emitAuditLines(ctx context.Context, logger *logging.Logger, principal authz
 			tenantMsg,
 			shardIDMsg,
 			countPtr,
-			nil,
+			queryIDPtr,
 			nil,
 			nil,
 		))

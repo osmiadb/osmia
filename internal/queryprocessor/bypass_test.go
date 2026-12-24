@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 func TestIsSystemBypassOnlyQuery(t *testing.T) {
@@ -129,7 +130,13 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 
 	wantReason(t, "ControlJob while saturated", l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, internalcap.MintLoopbackJob()), reasons.Unimplemented)
 	wantLimit(t, "StartJob while saturated", l.StartJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "START JOB DELETE FROM user_t", nil, internalcap.MintLoopbackJob()), reasons.ServerBusy, "transactions_in_progress")
-	wantReason(t, "system.queries while saturated", l.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries", nil, discardRows{}), reasons.Unimplemented)
+	bypassBefore := testport.SceneCount(testport.QuerySlotBypassed)
+	if _, err := l.QueryPage(t.Context(), tenant.Key{}, "SELECT * FROM system.queries", nil, 0, "", discardRows{}); err != nil {
+		t.Fatalf("system.queries while saturated = %v, want nil", err)
+	}
+	if testport.Enabled && testport.SceneCount(testport.QuerySlotBypassed) <= bypassBefore {
+		t.Fatal("system.queries at MaxInProgress did not emit QuerySlotBypassed scene")
+	}
 	wantLimit(t, "mixed subquery while saturated", l.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries WHERE EXISTS (SELECT 1 FROM user_t)", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")
 	wantLimit(t, "table function while saturated", l.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries, unnest(ARRAY[1]) AS u", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")
 	wantLimit(t, "SELECT 1 while saturated", l.Query(t.Context(), tenant.Key{}, "SELECT 1", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")
@@ -151,8 +158,12 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 	queryMetricBefore := e.metrics.inProgress[kindQuery]
 	e.metrics.mu.Unlock()
 
-	wantReason(t, "multi meta-saturated system.queries", e.query.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries", nil, discardRows{}), reasons.Unimplemented)
-	wantReason(t, "multi meta-saturated EXPLAIN system.queries", e.query.Query(t.Context(), tenant.Key{}, "EXPLAIN SELECT * FROM system.queries", nil, discardRows{}), reasons.Unimplemented)
+	if err := e.query.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries", nil, discardRows{}); err != nil {
+		t.Fatalf("multi meta-saturated system.queries = %v, want nil", err)
+	}
+	if err := e.query.Query(t.Context(), tenant.Key{}, "EXPLAIN SELECT * FROM system.queries", nil, discardRows{}); err != nil {
+		t.Fatalf("multi meta-saturated EXPLAIN system.queries = %v, want nil", err)
+	}
 	if e.router.meta.bypassCalls.Load() <= metaBypassBefore {
 		t.Fatal("system.queries did not call Meta BeginInFlight(SlotBypass)")
 	}
@@ -192,8 +203,10 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 	}()
 	// Normal query touching Global fails with SERVER_BUSY.
 	wantLimit(t, "global-saturated normal query", g.query.Query(t.Context(), tenant.Key{}, "SELECT * FROM shared_g", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")
-	// Diagnostic system.queries succeeds (reaches UNIMPLEMENTED) even with Global saturated.
-	wantReason(t, "global-saturated system.queries", g.query.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries", nil, discardRows{}), reasons.Unimplemented)
+	// Diagnostic system.queries succeeds even with Global saturated.
+	if err := g.query.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries", nil, discardRows{}); err != nil {
+		t.Fatalf("global-saturated system.queries = %v, want nil", err)
+	}
 	// Direct Scatter with Admission=SlotBypass bypasses Global saturation cleanly.
 	globalBypassBefore := g.router.global.bypassCalls.Load()
 	parsed, perr := syntax.Parse("SELECT * FROM shared_g")

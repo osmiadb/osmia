@@ -381,6 +381,7 @@ type Node struct {
 	colCache   *columnar.ChunkCache
 	columnar   *colbuild.Runner
 	catalogs   *catalog.Versions
+	inFlight   *queryprocessor.InFlightRegistry
 	holding    atomic.Bool
 	shards     []*shardUnit
 	byID       map[ids.ShardID]*shardUnit
@@ -853,6 +854,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		Logger:        n.o.Logger,
 		PendingAudits: n.meta.pendingAudits,
 		DiskFull:      n.diskMon.IsDiskFull,
+		InFlight:      n.inFlight,
 	})
 	if err != nil {
 		return nil, err
@@ -922,6 +924,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			Logger:        n.o.Logger,
 			PendingAudits: sh.pendingAudits,
 			DiskFull:      n.diskMon.IsDiskFull,
+			InFlight:      n.inFlight,
 		})
 		if err != nil {
 			return nil, err

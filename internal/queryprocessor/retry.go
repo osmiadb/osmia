@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -70,19 +71,35 @@ func shortBatchLimit() time.Duration {
 // that run was long, runBatch fails with TX_CONFLICT, and does not stop the
 // other commits for the time of a run alone.
 func (p *Processor) runBatch(ctx context.Context, b *batchRun) ([]exec.Result, error) {
+	h, hasHandle := inflight.LookupHandle(ctx)
 	results, err := p.runConcurrent(ctx, b)
 	for errors.Is(err, errConflict) && b.runs < concurrentRuns {
+		if hasHandle {
+			if kerr := h.KillErr(); kerr != nil {
+				return nil, kerr
+			}
+		}
 		testport.Scene(sceneRetried)
 		results, err = p.runConcurrent(ctx, b)
 	}
 	if !errors.Is(err, errConflict) {
 		return results, err
 	}
+	if hasHandle {
+		if kerr := h.KillErr(); kerr != nil {
+			return nil, kerr
+		}
+	}
 	if limit := shortBatchLimit(); b.took >= limit {
 		return nil, p.failLong(ctx, b, limit)
 	}
 	testport.Scene(sceneSerialized)
 	for range aloneSharedRetries {
+		if hasHandle {
+			if kerr := h.KillErr(); kerr != nil {
+				return nil, kerr
+			}
+		}
 		results, err = p.runAloneBatch(ctx, b)
 		if !errors.Is(err, errConflict) {
 			return results, err

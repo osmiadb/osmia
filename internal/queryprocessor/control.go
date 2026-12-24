@@ -21,10 +21,12 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // ControlResult is the result of a statement of operational control: the
@@ -119,6 +121,8 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 		}
 	case *syntax.DropOutbox:
 		action = controlDropOutbox{}
+	case *syntax.KillQuery:
+		action = controlKillQuery{id: s.ID}
 	case *syntax.PauseTarget:
 		if s.Object != syntax.ControlConsumer && s.Object != syntax.ControlQueue && s.Object != syntax.ControlSchedule {
 			return ControlResult{}, dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not run %s", dberr.IdentOf(parsed.Statement.Kind())))
@@ -163,6 +167,44 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 			res, err := meta.dropOutbox(ctx, parsed, params, controlDiskFullPolicy(class), cap)
 			return controlOutcome{res: res, err: err}
 		},
+		KillQuery: func(k controlKillQuery) controlOutcome {
+			roles, err := meta.auth.controlAdmin(func() (catalog.AuthSnapshot, error) {
+				return meta.auth.liveSnapshot(ctx)
+			}, cap, "KILL QUERY requires the admin role")
+			if err != nil {
+				return controlOutcome{err: err}
+			}
+			bound, paramTable, err := bind.BindKillUUID(parsed, k.id, "KILL QUERY")
+			if err != nil {
+				return controlOutcome{err: err}
+			}
+			values, err := namedParams(params, paramTable)
+			if err != nil {
+				return controlOutcome{err: err}
+			}
+			req := newRequest(ctx, tenant.Key{})
+			env := &bind.Env{Params: values, Now: meta.now().Truncate(time.Microsecond), IDs: meta.lead, Work: req.Transaction(nil).Statement()}
+			u, err := bind.KillUUIDValue(bound, env, "KILL QUERY")
+			if err != nil {
+				return controlOutcome{err: err}
+			}
+			qid, err := ids.QueryIDFromBytes(u[:])
+			if err != nil {
+				return controlOutcome{}
+			}
+			changed := meta.inFlight.Kill(qid)
+			if changed {
+				if testport.Enabled {
+					testport.Scene(testport.QueryKilled)
+				}
+				shape := dberr.Sprintf("%s", dberr.IdentOf(syntax.StatementShape(parsed)))
+				emitAuditLines(ctx, meta.logger, cap.Principal(), roles, []interactive.AuditEntry{{
+					Statement: shape,
+					QueryID:   opt.Some(qid),
+				}})
+			}
+			return controlOutcome{res: ControlResult{Changed: changed}}
+		},
 		PauseTarget: func(t controlPauseTarget) controlOutcome {
 			res, err := meta.setPaused(ctx, pauseTarget{object: t.object, name: t.name, pause: true}, class, cap, parsed)
 			return controlOutcome{res: res, err: err}
@@ -184,6 +226,9 @@ type controlResumeOutbox struct{}
 type controlPauseBackground struct{}
 type controlResumeBackground struct{}
 type controlDropOutbox struct{}
+type controlKillQuery struct {
+	id syntax.Expr
+}
 type controlPauseTarget struct {
 	object syntax.ControlObject
 	name   *syntax.ObjectName
@@ -198,6 +243,7 @@ func (controlResumeOutbox) controlAction()     {}
 func (controlPauseBackground) controlAction()  {}
 func (controlResumeBackground) controlAction() {}
 func (controlDropOutbox) controlAction()       {}
+func (controlKillQuery) controlAction()        {}
 func (controlPauseTarget) controlAction()      {}
 func (controlResumeTarget) controlAction()     {}
 
@@ -210,6 +256,7 @@ type ControlActionCases[R any] struct {
 	PauseBackground  func(controlPauseBackground) R
 	ResumeBackground func(controlResumeBackground) R
 	DropOutbox       func(controlDropOutbox) R
+	KillQuery        func(controlKillQuery) R
 	PauseTarget      func(controlPauseTarget) R
 	ResumeTarget     func(controlResumeTarget) R
 }
@@ -227,6 +274,8 @@ func MatchControl[R any](a ControlAction, c ControlActionCases[R]) R {
 		return c.ResumeBackground(v)
 	case controlDropOutbox:
 		return c.DropOutbox(v)
+	case controlKillQuery:
+		return c.KillQuery(v)
 	case controlPauseTarget:
 		return c.PauseTarget(v)
 	case controlResumeTarget:
@@ -243,6 +292,7 @@ func controlDiskFullClass(a ControlAction) bind.DiskFullClass {
 		PauseBackground:  func(controlPauseBackground) bind.DiskFullClass { return bind.DiskFullAdmitClient },
 		ResumeBackground: func(controlResumeBackground) bind.DiskFullClass { return bind.DiskFullRejectClient },
 		DropOutbox:       func(controlDropOutbox) bind.DiskFullClass { return bind.DiskFullAdmitClient },
+		KillQuery:        func(controlKillQuery) bind.DiskFullClass { return bind.DiskFullAdmitClient },
 		PauseTarget:      func(controlPauseTarget) bind.DiskFullClass { return bind.DiskFullAdmitClient },
 		ResumeTarget:     func(controlResumeTarget) bind.DiskFullClass { return bind.DiskFullRejectClient },
 	})

@@ -244,8 +244,11 @@ func (r *Registry) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion,
 		if af != nil {
 			r.removeLocked(e)
 			sc := testport.AuthStreamEvictedOnTokenChange
-			if af.Cause == authfailures.TokenExpired || af.Cause == authfailures.JwtExpired {
+			switch af.Cause {
+			case authfailures.TokenExpired, authfailures.JwtExpired:
 				sc = testport.AuthStreamEvictedOnExpiry
+			case authfailures.IssuerUnknown:
+				sc = testport.JWTStreamEvictedOnIssuerChange
 			}
 			toEvict = append(toEvict, eviction{fn: e.evict, err: af, scene: opt.Some(sc)})
 			continue

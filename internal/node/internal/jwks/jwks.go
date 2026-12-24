@@ -64,6 +64,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/jose"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 const (
@@ -296,18 +297,22 @@ func (m *Manager) LookupKeys(ctx context.Context, issuer authz.IssuerEntry, want
 		return auth.KeysUnavailable()
 	}
 	ks, hasKeys := s.keys.Get()
+	var missedKid opt.Val[string]
 	if hasKeys {
 		kid, hasKid := wantKid.Get()
 		if !hasKid || ks.HasKeyID(kid) {
+			failing := s.failing
 			m.mu.Unlock()
-			return auth.KeysReady(ks)
+			return keysReady(ks, failing)
 		}
+		missedKid = opt.Some(kid)
 	}
 	if s.inFlight == nil {
 		if last, hasLast := s.lastAttemptAt.Get(); hasLast && inCooldown(m.clk.Now(), last) {
+			failing := s.failing
 			m.mu.Unlock()
 			if hasKeys {
-				return auth.KeysReady(ks)
+				return keysReady(ks, failing)
 			}
 			return auth.KeysUnavailable()
 		}
@@ -327,8 +332,9 @@ func (m *Manager) LookupKeys(ctx context.Context, issuer authz.IssuerEntry, want
 		cur, live := m.byID[issuer.ID]
 		if !m.closed && live && cur == s && s.urlEpoch == epoch {
 			if ready, ok := s.keys.Get(); ok {
+				failing := s.failing
 				m.mu.Unlock()
-				return auth.KeysReady(ready)
+				return keysReady(ready, failing)
 			}
 		}
 		m.mu.Unlock()
@@ -342,11 +348,22 @@ func (m *Manager) LookupKeys(ctx context.Context, issuer authz.IssuerEntry, want
 		return auth.KeysUnavailable()
 	}
 	ready, ok := s.keys.Get()
+	failing := s.failing
 	m.mu.Unlock()
 	if !ok {
 		return auth.KeysUnavailable()
 	}
-	return auth.KeysReady(ready)
+	if kid, missed := missedKid.Get(); missed && ready.HasKeyID(kid) {
+		testport.Scene(testport.JWTKeyRotatedOnUnknownKid)
+	}
+	return keysReady(ready, failing)
+}
+
+func keysReady(ks jose.KeySet, failing bool) auth.KeyLookupResult {
+	if failing {
+		testport.Scene(testport.JWTVerifiedUnderJWKSFailure)
+	}
+	return auth.KeysReady(ks)
 }
 
 // Stats returns node-local JWKS fetch status rows sorted by (name, node_id).
@@ -470,6 +487,9 @@ func (s *issuerState) step(stepCtx context.Context) (background.Next, error) {
 	var logFail, logRecover bool
 	issuerName := s.name
 	if fetchErr != nil {
+		if testport.Enabled && testport.Defect(testport.JWKSClearsCacheOnFailure) {
+			s.keys = opt.None[jose.KeySet]()
+		}
 		if !s.failing {
 			s.failing = true
 			logFail = true

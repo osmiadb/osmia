@@ -305,6 +305,11 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 		if fullAtSend && req.DiskFullPolicy == commitrequest.DiskFullAdmitClient {
 			testport.Scene(testport.DiskFullReclaimAdmitted)
 		}
+		if ca != nil && req.FenceTransition.Fence != commitrequest.NoFenceStep {
+			if _, isBound := ca.principal.Scope().Tenant(); isBound && ca.principal.IssuerID().IsSome() {
+				testport.Scene(testport.JWTTenantBoundFenced)
+			}
+		}
 		// Each entry keeps more old versions for the live snapshots, so the
 		// snapshots that passed their limit end here.
 		p.snapshots.Expire()

@@ -34,10 +34,13 @@ import (
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/jose"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/lifecycle"
 	"github.com/osmiadb/osmia/internal/server/internal/session"
+	"github.com/osmiadb/osmia/internal/testkit/jwkstest"
 	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
@@ -52,6 +55,7 @@ func (s stubCloneSource) StreamClone(ctx context.Context, send func(*osmiav1.Clo
 type syncCloneAuthBackend struct {
 	mu   sync.RWMutex
 	snap authz.Snapshot
+	keys auth.IssuerKeySource
 }
 
 func (b *syncCloneAuthBackend) set(s authz.Snapshot) {
@@ -68,7 +72,7 @@ func (b *syncCloneAuthBackend) AuthSnapshot() (authz.Snapshot, bool) {
 	}
 	return b.snap, true
 }
-func (b *syncCloneAuthBackend) IssuerKeys() auth.IssuerKeySource       { return nil }
+func (b *syncCloneAuthBackend) IssuerKeys() auth.IssuerKeySource       { return b.keys }
 func (b *syncCloneAuthBackend) RecordTokenUse(ids.ObjectID, time.Time) {}
 
 func TestCloneRPCLifecycleAndAuth(t *testing.T) {
@@ -86,6 +90,37 @@ func TestCloneRPCLifecycleAndAuth(t *testing.T) {
 		adminTok, adminEnt := makeTestToken(t, 1, "adm", authz.RoleAdmin(), opt.None[time.Time]())
 		userTok, userEnt := makeTestToken(t, 3, "usr", authz.RoleReadAll(), opt.None[time.Time]())
 
+		key := jwkstest.P256().WithKID("k1").WithAlg("ES256")
+		rawJWKS, err := jwkstest.EncodeJWKS(key.PublicJWK())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ks, err := jose.DecodeJWKS(rawJWKS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tidClaim, err := authz.ParseClaimKey("tid")
+		if err != nil {
+			t.Fatal(err)
+		}
+		boundAdminIss := testIssuerEntry(t, 77, "idp_bound")
+		boundAdminIss.TenantBinding = opt.Some(authz.IssuerTenantBinding{
+			TypeID:   1,
+			TypeName: "public.tk_string",
+			BaseKind: types.String,
+			Claim:    tidClaim,
+		})
+		boundAdminJWT, err := jwkstest.MintJWT(key, "ES256", opt.Some("k1"), map[string]any{
+			"iss": boundAdminIss.Issuer.String(),
+			"aud": boundAdminIss.Audience.String(),
+			"sub": "bound-admin",
+			"tid": "t1",
+			"exp": clk.Now().Add(time.Hour).Unix(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
 		sessions := session.New(clk)
 		backend := &syncCloneAuthBackend{
 			snap: stubAuthSnap{
@@ -94,7 +129,11 @@ func TestCloneRPCLifecycleAndAuth(t *testing.T) {
 					1: adminEnt,
 					3: userEnt,
 				},
+				issuers: []authz.IssuerEntry{boundAdminIss},
 			},
+			keys: dynamicKeySource{fn: func(context.Context, authz.IssuerEntry, opt.Val[string]) auth.KeyLookupResult {
+				return auth.KeysReady(ks)
+			}},
 		}
 		sessions.SeedSnapshot(backend.snap)
 
@@ -125,12 +164,15 @@ func TestCloneRPCLifecycleAndAuth(t *testing.T) {
 			)))
 			return cl, tr.CloseIdleConnections
 		}
-		callClone := func(cl osmiav1connect.DatabaseServiceClient) error {
+		callClone := func(cl osmiav1connect.DatabaseServiceClient) (int, error) {
 			st, err := cl.Clone(t.Context(), &osmiav1.CloneRequest{})
 			if err != nil {
-				return err
+				return 0, err
 			}
-			var rerr error
+			var (
+				frames int
+				rerr   error
+			)
 			for {
 				_, err := st.Receive()
 				if err != nil {
@@ -139,14 +181,17 @@ func TestCloneRPCLifecycleAndAuth(t *testing.T) {
 					}
 					break
 				}
+				frames++
 			}
-			return errors.Join(rerr, st.Close())
+			return frames, errors.Join(rerr, st.Close())
 		}
 
 		adminCl, closeAdmin := dial(adminTok)
 		defer closeAdmin()
 		userCl, closeUser := dial(userTok)
 		defer closeUser()
+		boundAdminCl, closeBoundAdmin := dial(boundAdminJWT)
+		defer closeBoundAdmin()
 
 		scrapeCloneGauge := func() string {
 			rec := httptest.NewRecorder()
@@ -160,14 +205,16 @@ func TestCloneRPCLifecycleAndAuth(t *testing.T) {
 		}
 
 		// Before Attach, Clone returns LEADER_UNAVAILABLE.
-		if err := callClone(adminCl); connect.CodeOf(err) != connect.CodeUnavailable {
+		if _, err := callClone(adminCl); connect.CodeOf(err) != connect.CodeUnavailable {
 			t.Fatalf("Clone before Attach = %v, want Unavailable", err)
 		}
 
 		// Attach a controllable clone source.
 		entered := make(chan struct{})
+		var streamCloneCalls atomic.Int32
 		srv.Attach(nil, nil, nil, backend, stubCloneSource{
 			fn: func(ctx context.Context, send func(*osmiav1.CloneResponse) error) error {
+				streamCloneCalls.Add(1)
 				if !active.CompareAndSwap(0, 1) {
 					return dberr.New(reasons.ServerBusy, "clone active", dberr.Field(reasons.MetadataLimit, "clone_streams_in_progress"))
 				}
@@ -183,21 +230,30 @@ func TestCloneRPCLifecycleAndAuth(t *testing.T) {
 			},
 		})
 
-		// Non-admin fails with PERMISSION_DENIED.
-		if err := callClone(userCl); connect.CodeOf(err) != connect.CodePermissionDenied {
-			t.Fatalf("non-admin Clone = %v, want PermissionDenied", err)
+		// Non-admin fails with PERMISSION_DENIED before entering StreamClone.
+		if frames, err := callClone(userCl); connect.CodeOf(err) != connect.CodePermissionDenied || frames != 0 || streamCloneCalls.Load() != 0 {
+			t.Fatalf("non-admin Clone = (frames=%d, calls=%d, err=%v), want (0, 0, PermissionDenied)", frames, streamCloneCalls.Load(), err)
+		}
+
+		// Tenant-bound admin JWT fails with PERMISSION_DENIED before entering StreamClone.
+		if frames, err := callClone(boundAdminCl); connect.CodeOf(err) != connect.CodePermissionDenied || frames != 0 || streamCloneCalls.Load() != 0 {
+			t.Fatalf("tenant-bound admin JWT Clone = (frames=%d, calls=%d, err=%v), want (0, 0, PermissionDenied)", frames, streamCloneCalls.Load(), err)
+		}
+		if got := scrapeCloneGauge(); got != "0" {
+			t.Fatalf("osmia_clone_streams_active after denied tenant-bound admin Clone = %q, want 0", got)
 		}
 
 		// Active Clone bumps osmia_clone_streams_active to 1 and rejects a concurrent Clone with SERVER_BUSY.
 		firstDone := make(chan error, 1)
 		go func() {
-			firstDone <- callClone(adminCl)
+			_, err := callClone(adminCl)
+			firstDone <- err
 		}()
 		<-entered
 		if got := scrapeCloneGauge(); got != "1" {
 			t.Fatalf("osmia_clone_streams_active during clone = %q, want 1", got)
 		}
-		if err := callClone(adminCl); connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "clone") {
+		if _, err := callClone(adminCl); connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "clone") {
 			t.Fatalf("concurrent Clone = %v, want ResourceExhausted SERVER_BUSY", err)
 		}
 

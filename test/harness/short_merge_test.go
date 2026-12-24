@@ -53,6 +53,7 @@ func fullShortScenes() (servers, total check.Scenes, faults *harness.FaultReport
 		harness.FaultDisconnect:        size.Disconnects * n,
 		harness.FaultDiskFull:          size.DiskFulls * n,
 		harness.FaultBackupDestination: size.BackupDestinations * n,
+		harness.FaultJWKS:              size.JWKS * n,
 	}
 	for _, kind := range harness.CrashKinds("") {
 		faults.CrashScenarios[kind] = 1
@@ -146,6 +147,7 @@ func TestShortRunMergeReports(t *testing.T) {
 			harness.FaultDisconnect:        size.Disconnects,
 			harness.FaultDiskFull:          size.DiskFulls,
 			harness.FaultBackupDestination: size.BackupDestinations,
+			harness.FaultJWKS:              size.JWKS,
 		}
 		wantCrashCount := 0
 		for k := range 3 {
@@ -343,6 +345,20 @@ func TestShortRunMergeReports(t *testing.T) {
 				}
 			}
 		}
+		if harness.ShortSize().JWKS > 0 {
+			m7 := baseMerged()
+			m7.faults.Injected[harness.FaultJWKS]--
+			if probs := shortRunMergedProblems(harness.ShortSize(), m7); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), harness.FaultJWKS) {
+				t.Errorf("insufficient FaultJWKS: probs=%v", probs)
+			}
+			for _, sc := range authcheck.JWTSceneNames {
+				mZero := baseMerged()
+				mZero.faults.Scenes[sc] = 0
+				if probs := shortRunMergedProblems(harness.ShortSize(), mZero); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
+					t.Errorf("short merge zero JWT scene %s: probs=%v", sc, probs)
+				}
+			}
+		}
 	})
 }
 
@@ -352,6 +368,9 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 	}
 	if harness.CompletionSize.BackupDestinations != 1000 {
 		t.Fatalf("CompletionSize.BackupDestinations = %d, want 1000", harness.CompletionSize.BackupDestinations)
+	}
+	if harness.CompletionSize.JWKS != 1000 {
+		t.Fatalf("CompletionSize.JWKS = %d, want 1000", harness.CompletionSize.JWKS)
 	}
 	baseReport := func() *harness.FaultReport {
 		rep := newFaultTotal(1)
@@ -366,6 +385,7 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 			harness.FaultDisconnect:        size.Disconnects,
 			harness.FaultDiskFull:          size.DiskFulls,
 			harness.FaultBackupDestination: size.BackupDestinations,
+			harness.FaultJWKS:              size.JWKS,
 		}
 		for _, kind := range harness.CrashKinds("") {
 			rep.CrashScenarios[kind] = 1
@@ -400,6 +420,7 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 			harness.BackupFaultSceneNames,
 			check.BackupCompletionSceneNames(),
 			check.QuiesceSceneNames(),
+			authcheck.JWTSceneNames,
 		)
 		return rep
 	}
@@ -450,6 +471,23 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 			r.Scenes[sc] = 0
 			if probs := completionOutcomeProblems(harness.CompletionSize, r); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
 				t.Errorf("completion outcome zero backup/quiesce/restore scene %s: probs=%v", sc, probs)
+			}
+		}
+		shortJWKS := baseReport()
+		shortJWKS.Injected[harness.FaultJWKS] = 999
+		if probs := completionOutcomeProblems(harness.CompletionSize, shortJWKS); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), harness.FaultJWKS) {
+			t.Errorf("999 FaultJWKS: probs=%v", probs)
+		}
+		exactJWKS := baseReport()
+		exactJWKS.Injected[harness.FaultJWKS] = 1000
+		if probs := completionOutcomeProblems(harness.CompletionSize, exactJWKS); len(probs) != 0 {
+			t.Errorf("1000 FaultJWKS produced problems: %v", probs)
+		}
+		for _, sc := range authcheck.JWTSceneNames {
+			r := baseReport()
+			r.Scenes[sc] = 0
+			if probs := completionOutcomeProblems(harness.CompletionSize, r); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
+				t.Errorf("completion outcome zero JWT scene %s: probs=%v", sc, probs)
 			}
 		}
 	}

@@ -17,6 +17,7 @@ func TestRunFaultsRefusesTheFaultsOfTheTestOnlyBuild(t *testing.T) {
 		{Size: harness.Size{CrashPoints: 1}},
 		{Size: harness.Size{WriteFailures: 1}},
 		{Size: harness.Size{BackupDestinations: 1}},
+		{Size: harness.Size{JWKS: 1}},
 		{Size: harness.Size{Kills: 1}, Defects: []string{"events_without_table_changes"}},
 	} {
 		cfg.Seed, cfg.Root = 1, t.TempDir()

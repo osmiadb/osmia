@@ -182,12 +182,27 @@ func checkUnbound(p authz.Principal) error {
 	return nil
 }
 
+// CheckBoundTenantMatch reports whether a tenant-bound principal's bound
+// tenant permits the requested tenant tn. An omitted tenant is always
+// rejected. Under testport.JWTIgnoresTenantScope, a named foreign tenant is
+// accepted.
+func CheckBoundTenantMatch(bound, tn tenant.Key) error {
+	reqID, hasReq := tn.Get()
+	if !hasReq || reqID == "" {
+		return denied("credential is not authorized for the requested tenant")
+	}
+	if tn != bound && (!testport.Enabled || !testport.Defect(testport.JWTIgnoresTenantScope)) {
+		return denied("credential is not authorized for the requested tenant")
+	}
+	return nil
+}
+
 func checkTenantEntry(lp LivePrincipal, tn tenant.Key, allowLifecycle bool) (lifecycleOnly bool, err error) {
 	bound, isBound := lp.p.Scope().Tenant()
 	reqID, hasReq := tn.Get()
 	if isBound {
-		if !hasReq || tn != bound {
-			return false, denied("credential is not authorized for the requested tenant")
+		if err := CheckBoundTenantMatch(bound, tn); err != nil {
+			return false, err
 		}
 		return false, nil
 	}
@@ -356,8 +371,12 @@ func AuthorizePrivilege(lp LivePrincipal, req authz.RequiredPrivilege) error {
 		}
 	}
 	if bound, isBound := lp.p.Scope().Tenant(); isBound {
-		if tn, hasTn := req.Tenant.Get(); !hasTn || tn != bound {
+		tn, hasTn := req.Tenant.Get()
+		if !hasTn {
 			return denied("credential is not authorized for the requested tenant")
+		}
+		if err := CheckBoundTenantMatch(bound, tn); err != nil {
+			return err
 		}
 	}
 	if slices.Contains(lp.expanded, authz.RoleAdmin()) {

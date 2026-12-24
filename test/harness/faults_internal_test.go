@@ -18,7 +18,7 @@ func TestPlanFaultRunsPartitionsEveryRunOnce(t *testing.T) {
 		wantCount += CompletionSize.WriteFailures + CompletionSize.DiskFulls
 	}
 	if testport.Enabled {
-		wantCount += CompletionSize.BackupDestinations
+		wantCount += CompletionSize.BackupDestinations + CompletionSize.JWKS
 	}
 	if len(whole) != wantCount {
 		t.Fatalf("planFaultRuns planned %d runs, want %d", len(whole), wantCount)
@@ -149,18 +149,27 @@ func checkCrashKindsInParts(t *testing.T, size Size, total int) {
 }
 
 func TestPlanFaultRunsPreservesPriorFaultSeeds(t *testing.T) {
-	withoutBackup := CompletionSize
-	withoutBackup.BackupDestinations = 0
+	withoutJWKS := CompletionSize
+	withoutJWKS.JWKS = 0
+	withoutBackupAndJWKS := withoutJWKS
+	withoutBackupAndJWKS.BackupDestinations = 0
 	for _, total := range []int{1, 48} {
 		for idx := range total {
 			part := FaultPart{Index: idx, Total: total}
-			want := planFaultRuns(FaultConfig{Seed: 424242, Size: withoutBackup, Part: part})
+			wantNoJWKS := planFaultRuns(FaultConfig{Seed: 424242, Size: withoutJWKS, Part: part})
 			got := planFaultRuns(FaultConfig{Seed: 424242, Size: CompletionSize, Part: part})
-			gotPrior := slices.DeleteFunc(slices.Clone(got), func(fr faultRun) bool {
+			gotNoJWKS := slices.DeleteFunc(slices.Clone(got), func(fr faultRun) bool {
+				return fr.fault == FaultJWKS
+			})
+			if !slices.Equal(gotNoJWKS, wantNoJWKS) {
+				t.Fatalf("part %s: prior fault runs shifted after appending %s (got %d, want %d)", part, FaultJWKS, len(gotNoJWKS), len(wantNoJWKS))
+			}
+			wantNoBackupAndJWKS := planFaultRuns(FaultConfig{Seed: 424242, Size: withoutBackupAndJWKS, Part: part})
+			gotNoBackupAndJWKS := slices.DeleteFunc(slices.Clone(gotNoJWKS), func(fr faultRun) bool {
 				return fr.fault == FaultBackupDestination
 			})
-			if !slices.Equal(gotPrior, want) {
-				t.Fatalf("part %s: prior fault runs shifted after appending %s (got %d, want %d)", part, FaultBackupDestination, len(gotPrior), len(want))
+			if !slices.Equal(gotNoBackupAndJWKS, wantNoBackupAndJWKS) {
+				t.Fatalf("part %s: prior fault runs shifted after appending %s (got %d, want %d)", part, FaultBackupDestination, len(gotNoBackupAndJWKS), len(wantNoBackupAndJWKS))
 			}
 		}
 	}

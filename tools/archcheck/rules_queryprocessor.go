@@ -260,6 +260,9 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/sql/syntax",
 			"queryprocessor/types/tenant",
 		},
+		MayTestUse: []string{
+			"queryprocessor/types",
+		},
 	},
 	"queryprocessor/internal/sharedrefs": {
 		MayUse: []string{
@@ -292,6 +295,24 @@ var queryprocessorComponents = map[string]Component{
 		MayTestUse: []string{
 			"queryprocessor/sql/syntax",
 			"queryprocessor/types/tenant",
+		},
+	},
+	"queryprocessor/internal/watchscan": {
+		MayUse: []string{
+			"commitrequest",
+			"format/keyspace",
+			"format/keyspace/bitmap",
+			"format/keyspace/tablekey",
+			"queryprocessor/account",
+			"queryprocessor/authz",
+			"queryprocessor/catalog",
+			"queryprocessor/internal/keyroute",
+			"queryprocessor/sql/bind",
+			"queryprocessor/sql/syntax",
+			"queryprocessor/types/tenant",
+		},
+		MayTestUse: []string{
+			"queryprocessor/types",
 		},
 	},
 	"queryprocessor/txn": {

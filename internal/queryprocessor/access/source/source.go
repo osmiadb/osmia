@@ -152,10 +152,11 @@ func (c txColumnar) Written(lower []byte, upper opt.Val[[]byte], fn func(key []b
 }
 
 // ScanSource is the sealed union of read sources accepted by shared scan
-// algorithms: an immutable snapshot (ReadOnlyScan), a transactional overlay
-// paired with a mandatory OCC read-set recorder (TransactionalScan), or an
-// unrecorded overlay for non-committed estimation probes
-// (UnrecordedEstimateScan).
+// algorithms: an immutable snapshot (ReadOnlyScan), an immutable snapshot
+// paired with a mandatory read-set recorder (RecordedSnapshotScan), a
+// transactional overlay paired with a mandatory OCC read-set recorder
+// (TransactionalScan), or an unrecorded overlay for non-committed estimation
+// probes (UnrecordedEstimateScan).
 type ScanSource interface {
 	scanSource()
 	Lookup(key []byte) (value []byte, found bool, err error)
@@ -174,6 +175,12 @@ type ScanSource interface {
 // ReadOnlyScan returns a ScanSource backed by an immutable snapshot reader.
 func ReadOnlyScan(snap SnapshotReader) ScanSource {
 	return readOnlyScan{snap: snap}
+}
+
+// RecordedSnapshotScan returns a ScanSource backed by an immutable snapshot
+// reader paired with a mandatory OCC read-set recorder.
+func RecordedSnapshotScan(snap SnapshotReader, occ OCCRecorder) ScanSource {
+	return recordedSnapshotScan{snap: snap, occ: occ}
 }
 
 // TransactionalScan returns a ScanSource backed by a transactional overlay
@@ -215,6 +222,48 @@ func (readOnlyScan) RecordReadReverseBitmap(catalog.ReadSource, ids.ObjectID, id
 }
 func (readOnlyScan) RemainingReadRecord() int64 { return math.MaxInt64 }
 func (readOnlyScan) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
+
+type recordedSnapshotScan struct {
+	snap SnapshotReader
+	occ  OCCRecorder
+}
+
+func (recordedSnapshotScan) scanSource() {}
+func (s recordedSnapshotScan) Lookup(key []byte) ([]byte, bool, error) {
+	return s.snap.SnapshotLookup(key)
+}
+func (s recordedSnapshotScan) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	return s.snap.SnapshotLookupRange(lower, upper, fn)
+}
+func (s recordedSnapshotScan) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	return s.snap.SnapshotLookupRangeReverse(lower, upper, fn)
+}
+func (s recordedSnapshotScan) Cursor() (txn.ReadCursor, error) { return s.snap.SnapshotCursor() }
+func (s recordedSnapshotScan) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
+	if err := s.occ.RecordReadKey(src, key); err != nil {
+		return nil, false, err
+	}
+	return s.snap.SnapshotLookup(key)
+}
+func (s recordedSnapshotScan) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+	if err := s.occ.RecordReadRange(src, lower, upper); err != nil {
+		return err
+	}
+	return s.snap.SnapshotLookupRange(lower, upper, fn)
+}
+func (s recordedSnapshotScan) RecordReadRange(src catalog.ReadSource, lower, upper []byte) error {
+	return s.occ.RecordReadRange(src, lower, upper)
+}
+func (s recordedSnapshotScan) RecordReadKey(src catalog.ReadSource, key []byte) error {
+	return s.occ.RecordReadKey(src, key)
+}
+func (s recordedSnapshotScan) RecordReadReverseBitmap(src catalog.ReadSource, tableID ids.ObjectID, indexID ids.IndexID, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error {
+	return s.occ.RecordReadReverseBitmap(src, tableID, indexID, kt, rows)
+}
+func (s recordedSnapshotScan) RemainingReadRecord() int64 { return s.occ.RemainingReadRecord() }
+func (recordedSnapshotScan) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }
 
@@ -303,6 +352,12 @@ func ReadOnlyEventScan(snap EventSnapshotReader) EventScanSource {
 	return readOnlyEventScan{readOnlyScan: readOnlyScan{snap: snap}, snap: snap}
 }
 
+// RecordedSnapshotEventScan returns an EventScanSource backed by an immutable
+// snapshot event reader paired with a mandatory OCC read-set recorder.
+func RecordedSnapshotEventScan(snap EventSnapshotReader, occ OCCRecorder) EventScanSource {
+	return recordedSnapshotEventScan{recordedSnapshotScan: recordedSnapshotScan{snap: snap, occ: occ}, snap: snap}
+}
+
 // TransactionalEventScan returns an EventScanSource backed by a
 // transactional event overlay paired with a mandatory OCC read-set recorder.
 func TransactionalEventScan(overlay EventOverlayReader, occ OCCRecorder) EventScanSource {
@@ -327,6 +382,19 @@ func (s readOnlyEventScan) StreamEvent(key []byte, pos uint64) ([]byte, error) {
 	return s.snap.StreamEvent(key, pos)
 }
 func (s readOnlyEventScan) StreamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error) {
+	return s.snap.StreamEventAt(streamID, key, pos)
+}
+
+type recordedSnapshotEventScan struct {
+	recordedSnapshotScan
+	snap EventSnapshotReader
+}
+
+func (recordedSnapshotEventScan) eventScanSource() {}
+func (s recordedSnapshotEventScan) StreamEvent(key []byte, pos uint64) ([]byte, error) {
+	return s.snap.StreamEvent(key, pos)
+}
+func (s recordedSnapshotEventScan) StreamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error) {
 	return s.snap.StreamEventAt(streamID, key, pos)
 }
 

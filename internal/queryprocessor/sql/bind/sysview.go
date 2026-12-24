@@ -42,8 +42,9 @@ func (b queryBinder) systemView(name *syntax.TableName, sc *scope) (Source, erro
 	if !ok {
 		return nil, catalog.NotFound(catalog.ObjectTable, dberr.Qualified(nameIdent("schema", catalog.SystemName), dberr.IdentOf(name.Name.Name)))
 	}
-	spec := catalog.SystemViewSpecOf(v)
 	fullViewID := dberr.Qualified(nameIdent("schema", catalog.SystemName), dberr.IdentOf(v))
+	b.s.out.recordWatchViolation(name.Pos(), dberr.Sprintf("Watch does not allow system view %s", fullViewID))
+	spec := catalog.SystemViewSpecOf(v)
 	if !b.s.cfg.query && (!b.s.cfg.readOnly || !spec.AllowReadOnlyTx) {
 		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("a transaction cannot read the view %s, which has no history of conflicts; read it with Query", fullViewID))
 	}

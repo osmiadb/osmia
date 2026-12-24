@@ -77,6 +77,8 @@ type Bound struct {
 	Sysviews      []bind.SysviewReq
 	RequiresAdmin bool
 	DiskFullClass bind.DiskFullClass
+	Watchability  bind.Watchability
+	CatalogRefs   []bind.CatalogRef
 }
 
 // BindSource is what bind reads of the transaction or snapshot in which a
@@ -141,12 +143,15 @@ type planEntry struct {
 	filler tenant.Key
 }
 
-// requiredPrivilegeBytes and sysviewReqBytes estimate the per-entry heap
-// footprint of Bound.Privileges and Bound.Sysviews entries (including
-// optional LinkPath header overhead; LinkPath string bytes are added below).
+// requiredPrivilegeBytes, sysviewReqBytes, catalogRefBytes, and
+// watchabilityBytes estimate the per-entry heap footprint of Bound metadata
+// slices and sealed values (LinkPath and CatalogRef name string bytes are
+// added separately).
 const (
 	requiredPrivilegeBytes = 128
 	sysviewReqBytes        = 88
+	catalogRefBytes        = 32
+	watchabilityBytes      = 48
 )
 
 func planEntryBytes(sql string, b *Bound) int {
@@ -158,6 +163,10 @@ func planEntryBytes(sql string, b *Bound) int {
 			if lp, ok := p.LinkPath.Get(); ok {
 				size += len(lp.String())
 			}
+		}
+		size += catalogRefBytes*len(b.CatalogRefs) + watchabilityBytes + b.Watchability.MsgBytes()
+		for _, ref := range b.CatalogRefs {
+			size += ref.NameLen()
 		}
 	}
 	return size
@@ -311,13 +320,20 @@ func (s *planShard) put(e planEntry) {
 
 func bindStatement(tx BindSource, scan catalog.Scan, parsed *syntax.Parsed, req bind.Request) (*Bound, error) {
 	shape := syntax.StatementShapeOf(parsed)
-	bound, err := bind.Bind(parsed, bindCatalog(tx, scan, parsed), req)
+	cat := bindCatalog(tx, scan, parsed)
+	var refs bind.CatalogRefRecorder
+	cat.Uses = refs.Wrap(cat.Uses)
+	cat.Reads = refs.Wrap(cat.Reads)
+	cat.Snapshot = refs.Wrap(cat.Snapshot)
+	bound, err := bind.Bind(parsed, cat, req)
 	if err != nil {
 		return &Bound{
 			Shape:         shape,
 			Privileges:    bound.Privileges,
 			Sysviews:      bound.Sysviews,
 			RequiresAdmin: bound.RequiresAdmin,
+			Watchability:  bound.Watchability,
+			CatalogRefs:   refs.Refs(),
 		}, err
 	}
 	return &Bound{
@@ -329,5 +345,7 @@ func bindStatement(tx BindSource, scan catalog.Scan, parsed *syntax.Parsed, req 
 		Sysviews:      bound.Sysviews,
 		RequiresAdmin: bound.RequiresAdmin,
 		DiskFullClass: bound.DiskFullClass,
+		Watchability:  bound.Watchability,
+		CatalogRefs:   refs.Refs(),
 	}, nil
 }

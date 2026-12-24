@@ -131,6 +131,9 @@ type Bound struct {
 	RequiresAdmin bool
 	// DiskFullClass is the DISK_FULL admission classification of Statement.
 	DiskFullClass DiskFullClass
+	// Watchability reports whether the bound statement satisfies Watch static
+	// determinism rules.
+	Watchability Watchability
 }
 
 // deferredParam records a bare '?' in a SELECT item whose type may be inferred

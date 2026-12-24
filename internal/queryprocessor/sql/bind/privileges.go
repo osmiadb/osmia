@@ -58,6 +58,7 @@ func (o *stmtOutput) boundAuth() Bound {
 		Privileges:    o.sortedPrivileges(),
 		Sysviews:      o.sortedSysviews(),
 		RequiresAdmin: o.requiresAdmin,
+		Watchability:  o.watchability(),
 	}
 }
 
@@ -203,11 +204,59 @@ func (o *stmtOutput) recordSysview(v systemviews.View, cat authz.SystemViewCateg
 	return nil
 }
 
-func (o *stmtOutput) sortedPrivileges() []authz.RequiredPrivilege {
-	if len(o.privileges) == 0 {
+// SelectPrivilege returns a RequiredPrivilege for SELECT on the named catalog
+// object (with optional linkPath), or false when kind or name is not a valid
+// SELECT target.
+func SelectPrivilege(kind catalog.ObjectKind, schema, name string, linkPath opt.Val[authz.LinkPath]) (authz.RequiredPrivilege, bool) {
+	sn, err := types.ParseName("schema", schema)
+	if err != nil {
+		return authz.RequiredPrivilege{}, false
+	}
+	var target authz.PrivilegeTarget
+	switch kind {
+	case catalog.KindTable:
+		if on, err := types.ParseName("table", name); err == nil {
+			target = authz.TableTarget(sn, on)
+		}
+	case catalog.KindStream:
+		if on, err := types.ParseName("stream", name); err == nil {
+			target = authz.StreamTarget(sn, on)
+		}
+	case catalog.KindQueue:
+		if on, err := types.ParseName("queue", name); err == nil {
+			target = authz.QueueTarget(sn, on)
+		}
+	case catalog.KindConsumer:
+		if on, err := types.ParseName("consumer", name); err == nil {
+			target = authz.ConsumerTarget(sn, on)
+		}
+	case catalog.KindSchedule:
+		if on, err := types.ParseName("schedule", name); err == nil {
+			target = authz.ScheduleTarget(sn, on)
+		}
+	case catalog.KindNamespace, catalog.KindType:
+		return authz.RequiredPrivilege{}, false
+	}
+	if !target.Valid() {
+		return authz.RequiredPrivilege{}, false
+	}
+	if lp, ok := linkPath.Get(); ok && !lp.Valid() {
+		return authz.RequiredPrivilege{}, false
+	}
+	return authz.RequiredPrivilege{
+		Privilege: authz.PrivSelect,
+		Target:    target,
+		LinkPath:  linkPath,
+	}, true
+}
+
+// SortPrivileges returns a canonically sorted and deduplicated copy of reqs,
+// keeping the longest LinkPath when two entries share privilege and target.
+func SortPrivileges(reqs []authz.RequiredPrivilege) []authz.RequiredPrivilege {
+	if len(reqs) == 0 {
 		return nil
 	}
-	out := slices.Clone(o.privileges)
+	out := slices.Clone(reqs)
 	slices.SortFunc(out, func(a, b authz.RequiredPrivilege) int {
 		if c := cmp.Compare(a.Privilege, b.Privilege); c != 0 {
 			return c
@@ -222,6 +271,10 @@ func (o *stmtOutput) sortedPrivileges() []authz.RequiredPrivilege {
 	return slices.CompactFunc(out, func(a, b authz.RequiredPrivilege) bool {
 		return a.Privilege == b.Privilege && privilegeTargetKey(a.Target) == privilegeTargetKey(b.Target)
 	})
+}
+
+func (o *stmtOutput) sortedPrivileges() []authz.RequiredPrivilege {
+	return SortPrivileges(o.privileges)
 }
 
 func (o *stmtOutput) sortedSysviews() []SysviewReq {

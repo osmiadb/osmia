@@ -115,6 +115,21 @@ func (t *intervalTree) deleteIfLSN(r keyRange, lsn logentry.LSN) bool {
 	return true
 }
 
+// lookupLSN returns the stored LSN for the exact range r, or false if absent.
+func (t *intervalTree) lookupLSN(r keyRange) (logentry.LSN, bool) {
+	for n := t.root; n != nil; {
+		idx, found := n.find(r)
+		if found {
+			return n.items[idx].lsn, true
+		}
+		if len(n.children) == 0 {
+			return 0, false
+		}
+		n = n.children[idx]
+	}
+	return 0, false
+}
+
 // overlapsAfter reports whether any interval in t with LSN > snapshot overlaps
 // the non-empty range r.
 func (t *intervalTree) overlapsAfter(r keyRange, snapshot logentry.LSN) bool {

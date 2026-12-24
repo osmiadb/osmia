@@ -560,9 +560,11 @@ type Adjudicator struct {
 	// may observe it concurrently through CatalogLSN.
 	catalog    logentry.LSN
 	catalogLSN atomic.Uint64
-	// history is the history of the entries of the term. Only the holder
-	// of the token of serial uses it.
-	history history
+	// term is the leadership term from Config.Term. hist is the shared or
+	// term-local CommitHistory; only the holder of serial records pending
+	// writes against it, while concurrent callers may read or apply entries.
+	term logentry.Term
+	hist *CommitHistory
 	// ids gives the object IDs.
 	ids objectIDs
 	// counters holds the counters of the AUTO_INCREMENT columns and internal
@@ -606,29 +608,16 @@ func Start(c Config) *Adjudicator {
 	if lc == nil {
 		lc = NewLeaderClock(c.Clock, c.LeaderTime)
 	}
-	histMax := int64(maxHistoryBytes)
-	if c.MaxHistoryBytes > 0 {
-		histMax = c.MaxHistoryBytes
-	}
-	delBudget := int64(maxDeleteBytes)
-	if c.MaxCounterDeleteBytes > 0 {
-		delBudget = c.MaxCounterDeleteBytes
-	}
-	heldMax := int(testport.Threshold(maxHeldCounters, smallHeldCounters))
-	if c.MaxHeldCounters > 0 {
-		heldMax = c.MaxHeldCounters
-	}
-	flushMax := int(testport.Threshold(flushCounters, smallFlushCounters))
-	if c.FlushCounters > 0 {
-		flushMax = c.FlushCounters
-	}
-	bmMax := testport.Threshold(int64(maxBitmapCacheBytes), int64(smallBitmapCacheBytes))
-	if c.MaxBitmapCacheBytes > 0 {
-		bmMax = c.MaxBitmapCacheBytes
-	}
-	streamMax := testport.Threshold(maxStreamCacheBytes, smallStreamCacheBytes)
-	if c.MaxStreamCacheBytes > 0 {
-		streamMax = c.MaxStreamCacheBytes
+	histMax := cmp.Or(c.MaxHistoryBytes, int64(maxHistoryBytes))
+	delBudget := cmp.Or(c.MaxCounterDeleteBytes, int64(maxDeleteBytes))
+	heldMax := cmp.Or(c.MaxHeldCounters, int(testport.Threshold(maxHeldCounters, smallHeldCounters)))
+	flushMax := cmp.Or(c.FlushCounters, int(testport.Threshold(flushCounters, smallFlushCounters)))
+	bmMax := cmp.Or(c.MaxBitmapCacheBytes, testport.Threshold(int64(maxBitmapCacheBytes), int64(smallBitmapCacheBytes)))
+	streamMax := cmp.Or(c.MaxStreamCacheBytes, testport.Threshold(maxStreamCacheBytes, smallStreamCacheBytes))
+	ownHistory := c.History == nil
+	hist := c.History
+	if ownHistory {
+		hist = NewCommitHistoryWithBudget(c.Floor, histMax)
 	}
 	a := &Adjudicator{
 		journal:         c.Journal,
@@ -645,7 +634,8 @@ func Start(c Config) *Adjudicator {
 		floor:           c.Floor,
 		refTickets:      refTickets{queues: map[keyspace.Tenant]*tenantRefQueue{}, applied: c.WaitApplied},
 		catalog:         c.CatalogVersion,
-		history:         history{floor: c.Floor, max: histMax},
+		term:            c.Term,
+		hist:            hist,
 		ids:             objectIDs{highest: c.ObjectIDs},
 		counters:        counters{held: map[string]*counter{}, max: heldMax, flush: flushMax, floor: c.Floor, deleteBudget: delBudget, deletesFrom: c.Floor},
 		bitmaps:         newBitmapCache(c.Floor, bmMax),
@@ -653,12 +643,11 @@ func Start(c Config) *Adjudicator {
 		readChunk:       c.ReadChunk,
 		readState:       c.ReadState,
 		waits:           newWaits(),
-
-		fences:         newFences(c.Fences),
-		fenceChanged:   c.FenceChanged,
-		waitApplied:    c.WaitApplied,
-		diskFull:       c.IsDiskFull,
-		strictDiskFull: c.StrictClientDiskFullPolicy,
+		fences:          newFences(c.Fences),
+		fenceChanged:    c.FenceChanged,
+		waitApplied:     c.WaitApplied,
+		diskFull:        c.IsDiskFull,
+		strictDiskFull:  c.StrictClientDiskFullPolicy,
 	}
 	if sd, ok := c.SharedData.Get(); ok {
 		a.shared = sharedData{max: sd.MaxBytes, applied: sd.Applied}
@@ -680,25 +669,27 @@ func Start(c Config) *Adjudicator {
 	}
 	if a.metrics == nil {
 		a.metrics = noMetrics{}
+	} else {
+		a.hist.SetSizeObserver(a.metrics.TxHistorySize)
 	}
 	a.streams.cons.metrics = a.metrics
-	a.share(c.Memory)
-	a.metrics.TxHistorySize(0)
+	a.share(c.Memory, ownHistory)
 	return a
 }
 
-// share makes the history and the caches of a hold their memory in the
-// budget b: the history as a reservation, and the caches in the pool of the
-// caches.
-func (a *Adjudicator) share(b *memlimit.Budget) {
+// share binds caches to b, reserving history only when owned by this term.
+func (a *Adjudicator) share(b *memlimit.Budget, ownHistory bool) {
 	if b == nil {
 		return
 	}
 	pool := b.Caches()
-	hist, bm, st, cons := b.Reservation(), pool.Account(), pool.Account(), pool.Account()
-	a.accounts = []*memlimit.Account{hist, bm, st, cons}
-	a.history.mem = hist
-	a.history.charge()
+	bm, st, cons := pool.Account(), pool.Account(), pool.Account()
+	a.accounts = []*memlimit.Account{bm, st, cons}
+	if ownHistory {
+		hist := b.Reservation()
+		a.accounts = append(a.accounts, hist)
+		a.hist.Reserve(hist)
+	}
 	a.bitmaps.pool, a.bitmaps.mem = pool, bm
 	a.streams.cache.Share(pool, st)
 	a.streams.cons.pool, a.streams.cons.mem = pool, cons
@@ -1077,7 +1068,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if outcomes, held, retry, err := a.streams.heldDelivery(req.StreamOps, pre.streams, now); err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	} else if held {
-		return commitrequest.Answer{Kind: commitrequest.Committed, OutboxDeliver: outcomes}, false, nil
+		return commitrequest.Answer{Kind: commitrequest.Committed, OutboxDeliver: outcomes, CommitPos: opt.None[commitrequest.CommitPos]()}, false, nil
 	}
 	if err := a.checkDiskFullGate(req, fence.Writes()); err != nil {
 		return commitrequest.Answer{}, false, err
@@ -1091,7 +1082,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 	}
 	if req.NoWrite() && !fence.Writes() {
-		return commitrequest.Answer{Kind: commitrequest.Committed}, false, nil
+		return commitrequest.Answer{Kind: commitrequest.Committed, CommitPos: opt.None[commitrequest.CommitPos]()}, false, nil
 	}
 	cc, changesCatalog := req.CatalogChange.Get()
 	target, hasTarget := cc.Target.Get()
@@ -1143,7 +1134,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	streams := run.mutations()
 	if len(streams) == 0 && !fenceWrites && transitionOnly(req) {
 		a.streams.applyConsumers(run)
-		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: pre.promoted.LSN(), Ticket: pre.promoted, More: run.more(), NextDue: run.nextDue(), TickLeft: run.tickGone(),
+		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: pre.promoted.LSN(), Ticket: pre.promoted, CommitPos: opt.None[commitrequest.CommitPos](), More: run.more(), NextDue: run.nextDue(), TickLeft: run.tickGone(),
 			OutboxDeliver: run.outboxDeliver(), OutboxDiscarded: run.outboxDiscarded(), OutboxSweepNext: run.outboxSweepNext()}, false, nil
 	}
 	if len(updates) > 0 || len(streams) > 0 {
@@ -1204,7 +1195,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 		writes = append(allWrites, runWrites...)
 	}
-	a.history.add(lsn, writes)
+	a.hist.RecordPending(ticket, writes)
 	if fenceWrites {
 		if a.fenceChanged != nil {
 			a.fenceChanged(change.tenant, !change.unfence)
@@ -1217,8 +1208,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 			a.catalog = logentry.LSN(target)
 		}
 	}
-	a.metrics.TxHistorySize(a.history.size)
-	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, Emits: run.emits(), Deliveries: run.deliveries(), More: run.more(), NextDue: run.nextDue(), TickLeft: run.tickGone(),
+	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, CommitPos: opt.Some(pos), Emits: run.emits(), Deliveries: run.deliveries(), More: run.more(), NextDue: run.nextDue(), TickLeft: run.tickGone(),
 		OutboxDeliver: run.outboxDeliver(), OutboxDiscarded: run.outboxDiscarded(), OutboxSweepNext: run.outboxSweepNext()}, false, nil
 }
 
@@ -1226,7 +1216,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 // entry after the snapshot of req wrote, or when such an entry wrote into a
 // range that req read. The caller holds the token of serial.
 func (a *Adjudicator) conflict(req commitrequest.Request) (commitrequest.Answer, bool) {
-	r, idx, ok := a.history.check(req.Snapshot, req.Reads)
+	r, idx, ok := a.hist.CheckConflict(a.floor, req.Snapshot, req.Reads)
 	if !ok {
 		return commitrequest.Answer{}, false
 	}

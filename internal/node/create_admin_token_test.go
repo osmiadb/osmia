@@ -824,12 +824,12 @@ type pauseMetaApplySM struct {
 	log *pauseMetaApplyLog
 }
 
-func (m pauseMetaApplySM) Apply(lsn logentry.LSN, data []byte) error {
+func (m pauseMetaApplySM) Apply(ticket logentry.Ticket, data []byte) error {
 	if m.log.armed.Load() {
 		m.log.enteredOnce.Do(func() { close(m.log.entered) })
 		<-m.log.release
 	}
-	return m.StateMachine.Apply(lsn, data)
+	return m.StateMachine.Apply(ticket, data)
 }
 
 func TestFinishAdminTokenRotationWrapsPostCommitErrors(t *testing.T) {

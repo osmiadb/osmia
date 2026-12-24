@@ -1128,6 +1128,10 @@ type Answer struct {
 	// entry: the commit time of the request. It is at or after the
 	// MinCommitTime of the request.
 	CommitTime time.Time
+	// CommitPos is, for Committed with an entry, the causal commit position
+	// of the entry. It holds no value on a Committed answer that wrote no
+	// entry.
+	CommitPos opt.Val[CommitPos]
 	// Emits is, for Committed, what the Adjudicator gave the event of each
 	// StreamEmit, ConsumerInsertDLQ, and OutboxEmit of the request, in the
 	// order of the StreamOps.

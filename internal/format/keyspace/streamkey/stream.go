@@ -232,6 +232,12 @@ func StreamTenantStatsKey(streamID ids.ObjectID, tenant keyspace.Tenant) ([]byte
 	return k.StatsKey(), nil
 }
 
+// IsTenantStatsKey reports whether key is a stream_event tenant-stats key.
+func IsTenantStatsKey(key []byte) bool {
+	_, _, err := DecodeStreamTenantStatsKey(key)
+	return err == nil
+}
+
 // DecodeStreamTenantStatsKey reads a key that StreamTenantStatsKey made. It
 // fails when the key is not such a key.
 func DecodeStreamTenantStatsKey(key []byte) (streamID ids.ObjectID, tenant keyspace.Tenant, err error) {

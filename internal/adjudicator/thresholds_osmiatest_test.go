@@ -32,8 +32,8 @@ func TestTheSmallThresholdsShrinkTheBoundedCachesOfTheAdjudicator(t *testing.T) 
 	if a.counters.flush != smallFlushCounters {
 		t.Fatalf("counters.flush = %d, want %d", a.counters.flush, smallFlushCounters)
 	}
-	if a.history.max != maxHistoryBytes {
-		t.Fatalf("history.max = %d, want %d", a.history.max, maxHistoryBytes)
+	if a.hist.max != maxHistoryBytes {
+		t.Fatalf("history.max = %d, want %d", a.hist.max, maxHistoryBytes)
 	}
 	if a.counters.deleteBudget != maxDeleteBytes {
 		t.Fatalf("counters.deleteBudget = %d, want %d", a.counters.deleteBudget, maxDeleteBytes)

@@ -102,7 +102,7 @@ func TestLiveMachineReportsSE2WhenCheckpointMatchesView(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := live.Apply(lsn, data); err != nil {
+		if err := live.Apply(logentry.NewTicket(0, lsn), data); err != nil {
 			t.Fatalf("apply LSN %d: %v", lsn, err)
 		}
 		commits = append(commits, history.Commit{LSN: lsn, Data: data})

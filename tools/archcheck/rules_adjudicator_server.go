@@ -4,6 +4,7 @@ var adjudicatorServerComponents = map[string]Component{
 	"adjudicator": {
 		MayUse: []string{
 			"adjudicator/internal/dropfence",
+			"adjudicator/internal/entrywrites",
 			"adjudicator/internal/ring",
 			"adjudicator/internal/kvcache",
 			"adjudicator/internal/kvstage",
@@ -21,7 +22,18 @@ var adjudicatorServerComponents = map[string]Component{
 		},
 	},
 	"adjudicator/internal/dropfence": {},
-	"adjudicator/internal/ring":      {},
+	"adjudicator/internal/entrywrites": {
+		MayUse: []string{
+			"commitrequest",
+			"format/keyspace/consumerkey",
+			"format/keyspace/streamkey",
+			"format/logentry",
+		},
+		MayTestUse: []string{
+			"format/keyspace",
+		},
+	},
+	"adjudicator/internal/ring": {},
 	"adjudicator/internal/kvcache": {
 		MayUse: []string{
 			"commitrequest",

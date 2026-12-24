@@ -37,8 +37,7 @@ func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Reque
 				}
 				a.waits.done(ticket)
 				a.streams.commit(ticket.LSN(), nil, run)
-				a.history.add(ticket.LSN(), run.writes())
-				a.metrics.TxHistorySize(a.history.size)
+				a.hist.RecordPending(ticket, run.writes())
 				if yield && !done {
 					return true, nil
 				}
@@ -98,8 +97,7 @@ func (a *Adjudicator) promoteDue(ctx context.Context, pre *preloaded, now time.T
 			}
 			pre.promoted = ticket
 			a.streams.commit(ticket.LSN(), nil, run)
-			a.history.add(ticket.LSN(), run.writes())
-			a.metrics.TxHistorySize(a.history.size)
+			a.hist.RecordPending(ticket, run.writes())
 			if yield && run.more() {
 				return true, nil
 			}

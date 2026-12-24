@@ -1080,7 +1080,7 @@ func (r *replica) Run(ctx context.Context, sm journal.StateMachine) error {
 					}
 				}
 			}
-			if err := sm.Apply(e.lsn, e.data); err != nil {
+			if err := sm.Apply(logentry.NewTicket(e.term, e.lsn), e.data); err != nil {
 				return fmt.Errorf("pass the entry at LSN %d to the state machine: %w", e.lsn, err)
 			}
 			applied = e.lsn

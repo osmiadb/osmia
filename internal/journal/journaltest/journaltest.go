@@ -133,11 +133,11 @@ type upTo struct {
 
 func (s *upTo) AppliedLSN() logentry.LSN { return s.sm.AppliedLSN() }
 
-func (s *upTo) Apply(lsn logentry.LSN, data []byte) error {
-	if lsn > s.target {
+func (s *upTo) Apply(ticket logentry.Ticket, data []byte) error {
+	if ticket.LSN() > s.target {
 		return errPastTarget
 	}
-	if err := s.sm.Apply(lsn, data); err != nil {
+	if err := s.sm.Apply(ticket, data); err != nil {
 		return err
 	}
 	s.check()
@@ -220,11 +220,11 @@ type tracked struct {
 
 func (t tracked) AppliedLSN() logentry.LSN { return t.sm.AppliedLSN() }
 
-func (t tracked) Apply(lsn logentry.LSN, data []byte) error {
-	if err := t.sm.Apply(lsn, data); err != nil {
+func (t tracked) Apply(ticket logentry.Ticket, data []byte) error {
+	if err := t.sm.Apply(ticket, data); err != nil {
 		return err
 	}
-	t.run.advance(lsn)
+	t.run.advance(ticket.LSN())
 	return nil
 }
 
@@ -369,4 +369,8 @@ func WithoutSnapshots(a Applier) journal.StateMachine {
 type withoutSnapshots struct {
 	Applier
 	NoSnapshots
+}
+
+func (w withoutSnapshots) Apply(ticket logentry.Ticket, data []byte) error {
+	return w.Applier.Apply(ticket.LSN(), data)
 }

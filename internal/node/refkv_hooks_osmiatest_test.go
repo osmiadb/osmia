@@ -8,8 +8,10 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
@@ -97,5 +99,79 @@ func TestAnInstallOnTheGlobalShardSetsTheFloorBeforeItPublishes(t *testing.T) {
 	}
 	if err := refMatchesGlobal(n); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestRefKVApplyEntryPublishesBeforeRecordingHistoryAndTracksCatalogKeys verifies
+// that Store.ApplyEntry writes and publishes the projection view before adding
+// the entry's write ranges to the history, and records 0x08/0x09 catalog keys
+// so Watch sees SHARED table schema changes and renames.
+func TestRefKVApplyEntryPublishesBeforeRecordingHistoryAndTracksCatalogKeys(t *testing.T) {
+	n, p := openTestNode(t, clock.Real{})
+	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED")
+	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 10)")
+
+	var mu sync.Mutex
+	var seenSizeBefore int64
+	var seenRoot refkv.Root
+	var captured bool
+	sizeBefore := n.ref.HistorySize()
+	hook := func(root refkv.Root) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !captured && root.LastRef == root.Published {
+			seenRoot = root
+			seenSizeBefore = n.ref.HistorySize()
+			captured = true
+		}
+	}
+	n.ref.SetBeforePublishHook(hook)
+	t.Cleanup(func() { n.ref.SetBeforePublishHook(nil) })
+
+	// Drive an INSERT directly through RefKV with a SHARED row and a catalog
+	// Descriptor key (0x08) to verify publish-before-history ordering.
+	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (2, 20)")
+	mu.Lock()
+	gotCaptured, gotSizeBefore, gotRoot := captured, seenSizeBefore, seenRoot
+	mu.Unlock()
+	if !gotCaptured {
+		t.Fatal("expected publish hook to observe SHARED write entry")
+	}
+	if gotSizeBefore != sizeBefore {
+		t.Fatalf("history grew before publish: at publish=%d before=%d (root=%+v)", gotSizeBefore, sizeBefore, gotRoot)
+	}
+	if n.ref.HistorySize() <= sizeBefore {
+		t.Fatalf("history did not grow after ApplyEntry: after=%d before=%d", n.ref.HistorySize(), sizeBefore)
+	}
+
+	// Verify 0x08 Descriptor and 0x09 Name writes are recorded in RefKV history
+	// via ApplyEntry on a standalone test entry.
+	snap := n.ref.PublishedLSN()
+	descKey := append(keys.Descriptor.Tag(), 0, 0, 0, 0, 0, 0, 0x77, 0x88)
+	nameKey := append(keys.Name.Tag(), "public\x00plans_renamed"...)
+	raw, err := logentry.EncodeEntry(logentry.Entry{
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: descKey, Value: []byte{}},
+			logentry.TableDelete{Key: nameKey},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeEntry: %v", err)
+	}
+	beforeCat := n.ref.HistorySize()
+	n.global.applyMu.Lock()
+	err = n.ref.ApplyEntry(snap+1, raw, func(logentry.LSN, []byte) error { return nil })
+	n.global.applyMu.Unlock()
+	if err != nil {
+		t.Fatalf("ApplyEntry catalog keys: %v", err)
+	}
+	if n.ref.HistorySize() <= beforeCat {
+		t.Fatalf("RefKV history did not record 0x08/0x09 catalog writes: before=%d after=%d", beforeCat, n.ref.HistorySize())
+	}
+	if r, _, ok := n.refSrc.Check(snap, []commitrequest.Range{commitrequest.Point(descKey)}); !ok || r != commitrequest.Conflict {
+		t.Fatalf("RefKV Check(0x08) = (%v, %v), want Conflict", r, ok)
+	}
+	if r, _, ok := n.refSrc.Check(snap, []commitrequest.Range{commitrequest.Point(nameKey)}); !ok || r != commitrequest.Conflict {
+		t.Fatalf("RefKV Check(0x09) = (%v, %v), want Conflict", r, ok)
 	}
 }

@@ -340,11 +340,15 @@ func (m *unifiedAdjModel) routeVisibleToConsumers(st *uStream, ve *uVisibleEvent
 func (m *unifiedAdjModel) verifyC1() {
 	m.t.Helper()
 	a := m.a
-	if a.history.size < 0 || a.history.size > a.history.max {
-		m.t.Fatalf("C-1 violation: history.size=%d > max=%d", a.history.size, a.history.max)
+	if sz := a.hist.Size(); sz < 0 || sz > a.hist.max {
+		m.t.Fatalf("C-1 violation: history.size=%d > max=%d", sz, a.hist.max)
 	}
-	verifyTreeInvariants(m.t, &a.history.points)
-	verifyTreeInvariants(m.t, &a.history.spans)
+	verifyTreeInvariants(m.t, &a.hist.conflict.points)
+	verifyTreeInvariants(m.t, &a.hist.conflict.spans)
+	verifyTreeInvariants(m.t, &a.hist.watchOnly.points)
+	verifyTreeInvariants(m.t, &a.hist.watchOnly.spans)
+	verifyTreeInvariants(m.t, &a.hist.pending.points)
+	verifyTreeInvariants(m.t, &a.hist.pending.spans)
 
 	if a.bitmaps.bytes < 0 || a.bitmaps.bytes > a.bitmaps.maxBytes {
 		m.t.Fatalf("C-1 violation: bitmaps.bytes=%d > maxBytes=%d", a.bitmaps.bytes, a.bitmaps.maxBytes)

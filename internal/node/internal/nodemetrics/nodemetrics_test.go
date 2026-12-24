@@ -2,6 +2,9 @@ package nodemetrics
 
 import (
 	"maps"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,6 +91,39 @@ func TestForShardNilWhenMetricsDisabled(t *testing.T) {
 	agg := NewAggregator(nil)
 	if agg.ForShard("global") != nil {
 		t.Fatal("ForShard returned non-nil sink when Registry is nil")
+	}
+	agg.ClearTxHistorySize("global")
+}
+
+func TestClearTxHistorySizeRecomputesMaxAndZeroesLastShard(t *testing.T) {
+	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	historyLine := func() string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		reg.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+		for line := range strings.SplitSeq(rec.Body.String(), "\n") {
+			if strings.HasPrefix(line, "osmia_tx_history_bytes ") {
+				return line
+			}
+		}
+		return ""
+	}
+	agg := NewAggregator(reg)
+	agg.ForShard("shard_1").TxHistorySize(1024)
+	agg.ForShard("shard_2").TxHistorySize(4096)
+	if got := historyLine(); got != "osmia_tx_history_bytes 4096" {
+		t.Fatalf("after setting two shards: got %q, want 4096", got)
+	}
+	agg.ClearTxHistorySize("shard_2")
+	if got := historyLine(); got != "osmia_tx_history_bytes 1024" {
+		t.Fatalf("after clearing max shard: got %q, want 1024", got)
+	}
+	agg.ClearTxHistorySize("shard_1")
+	if got := historyLine(); got != "osmia_tx_history_bytes 0" {
+		t.Fatalf("after clearing last shard: got %q, want 0", got)
 	}
 }
 

@@ -125,11 +125,11 @@ type heldMachine struct {
 	h *holdLog
 }
 
-func (m heldMachine) Apply(lsn logentry.LSN, data []byte) error {
-	if m.h.held(lsn) {
+func (m heldMachine) Apply(ticket logentry.Ticket, data []byte) error {
+	if m.h.held(ticket.LSN()) {
 		<-m.h.released
 	}
-	return m.StateMachine.Apply(lsn, data)
+	return m.StateMachine.Apply(ticket, data)
 }
 
 // waitHook is the Storage of a shard that calls before with the LSN of each

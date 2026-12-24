@@ -36,7 +36,7 @@ type collector struct {
 
 func (c *collector) AppliedLSN() logentry.LSN { return logentry.LSN(len(c.data)) }
 
-func (c *collector) Apply(lsn logentry.LSN, data []byte) error {
+func (c *collector) Apply(_ logentry.Ticket, data []byte) error {
 	c.data = append(c.data, bytes.Clone(data))
 	return nil
 }

@@ -348,10 +348,11 @@ type stepCommitSM struct {
 	log *stepCommitLog
 }
 
-func (m stepCommitSM) Apply(lsn logentry.LSN, data []byte) error {
+func (m stepCommitSM) Apply(ticket logentry.Ticket, data []byte) error {
+	lsn := ticket.LSN()
 	m.log.committed.Store(uint64(lsn))
 	m.log.steps.Add(1)
-	err := m.StateMachine.Apply(lsn, data)
+	err := m.StateMachine.Apply(ticket, data)
 	if err == nil && lsn >= m.log.target {
 		m.log.once.Do(func() { close(m.log.done) })
 	}

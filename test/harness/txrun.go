@@ -617,7 +617,7 @@ func readMultiCommits(ctx context.Context, walDir, removed, into string) (_ *mul
 				scErr = err
 				break
 			}
-			if err := t.Apply(fe.LSN, fe.Data); err != nil {
+			if err := t.Apply(logentry.NewTicket(0, fe.LSN), fe.Data); err != nil {
 				scErr = err
 				break
 			}

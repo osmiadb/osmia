@@ -976,7 +976,8 @@ type serverRestart struct {
 
 func (r *serverRestart) AppliedLSN() logentry.LSN { return r.m.AppliedLSN() }
 
-func (r *serverRestart) Apply(lsn logentry.LSN, data []byte) error {
+func (r *serverRestart) Apply(ticket logentry.Ticket, data []byte) error {
+	lsn := ticket.LSN()
 	if int(lsn) >= 1 && int(lsn) <= len(r.prefix) && string(data) != string(r.prefix[lsn-1].Data) {
 		r.vs = append(r.vs, history.Violation{
 			Check:     history.CheckNameHistory,

@@ -979,7 +979,9 @@ func TestScanShard(t *testing.T) {
 		defer mustClose(t, archived)
 
 		col := &collector{}
-		if err := archived.ScanShard(t.Context(), "shard_0", col.Apply); err != nil {
+		if err := archived.ScanShard(t.Context(), "shard_0", func(lsn logentry.LSN, data []byte) error {
+			return col.Apply(logentry.NewTicket(0, lsn), data)
+		}); err != nil {
 			t.Fatalf("ScanShard: %v", err)
 		}
 		checkCollected(t, col.got, 0, want)

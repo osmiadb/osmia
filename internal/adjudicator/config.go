@@ -37,6 +37,13 @@ type Config struct {
 	// Floor is the LSN of the last entry before the term. Every snapshot of
 	// a request of the term is at Floor or after it.
 	Floor logentry.LSN
+	// Term is the leadership term of this Adjudicator, used to drop only this
+	// term's unapplied pending writes from History when the term ends.
+	Term logentry.Term
+	// History, when non-nil, is the shard-lifetime two-lane CommitHistory
+	// shared with post-apply Watch invalidation. When nil, Start allocates a
+	// term-local CommitHistory and reserves its memory in Memory.
+	History *CommitHistory
 	// CatalogVersion is the catalog version already applied before the term,
 	// or 0 before any catalog update.
 	CatalogVersion logentry.LSN

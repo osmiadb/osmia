@@ -9,8 +9,9 @@
 //     catalog objects.
 //   - outboxOf returns a cloned discarded map so callers never observe
 //     concurrent mutation after mu unlocks.
-//   - TxHistorySize reports the maximum across shards, while InProgress and
-//     IdempotencyRecords report sums across shards.
+//   - TxHistorySize reports the maximum across shards with a recorded leader
+//     history size (0 when none), while InProgress and IdempotencyRecords
+//     report sums across shards.
 package nodemetrics
 
 import (
@@ -103,6 +104,23 @@ func (m *ShardSink) TxHistorySize(bytes int64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.historyBytes[m.shardID] = bytes
+	a.publishHistorySizeLocked()
+}
+
+// ClearTxHistorySize forgets shardID's recorded history size when the node
+// stops leading shardID and republishes the maximum across remaining led
+// shards (0 when none remain).
+func (a *Aggregator) ClearTxHistorySize(shardID ids.ShardID) {
+	if a == nil || a.reg == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.historyBytes, shardID)
+	a.publishHistorySizeLocked()
+}
+
+func (a *Aggregator) publishHistorySizeLocked() {
 	var maxBytes int64
 	for _, b := range a.historyBytes {
 		maxBytes = max(maxBytes, b)

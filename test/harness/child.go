@@ -549,7 +549,8 @@ type restart struct {
 
 func (r *restart) AppliedLSN() logentry.LSN { return r.m.AppliedLSN() }
 
-func (r *restart) Apply(lsn logentry.LSN, data []byte) error {
+func (r *restart) Apply(ticket logentry.Ticket, data []byte) error {
+	lsn := ticket.LSN()
 	r.commits = append(r.commits, history.Commit{LSN: lsn, Data: append([]byte(nil), data...)})
 	return r.m.Apply(lsn, data)
 }

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -92,10 +93,11 @@ func (r *journalRun) isClosed() bool {
 
 func (r *journalRun) AppliedLSN() logentry.LSN { return r.applier.AppliedLSN() }
 
-func (r *journalRun) Apply(lsn logentry.LSN, data []byte) error {
-	if err := r.applier.Apply(lsn, data); err != nil {
+func (r *journalRun) Apply(ticket logentry.Ticket, data []byte) error {
+	if err := r.applier.Apply(ticket, data); err != nil {
 		return err
 	}
+	lsn := ticket.LSN()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.passed = lsn
@@ -243,18 +245,17 @@ func (a *shardApplier) AppliedLSN() logentry.LSN {
 	return a.sh.machine.AppliedLSN()
 }
 
-func (a *shardApplier) Apply(lsn logentry.LSN, data []byte) error {
+func (a *shardApplier) Apply(ticket logentry.Ticket, data []byte) error {
+	lsn := ticket.LSN()
 	sh := a.sh
 	n := a.n
+	e, decErr := logentry.DecodeEntry(lsn, data)
 	var effects catsync.DeltaEffects
-	if sh.id == shardmap.MetaID {
-		e, err := logentry.DecodeEntry(lsn, data)
-		if err == nil && slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
-			var rerr error
-			effects, rerr = n.syncer.RecordDelta(lsn, e.LeaderTime, e.Mutations)
-			if rerr != nil {
-				return fmt.Errorf("record the catalog changes of the entry at LSN %d on shard %q: %w", lsn, sh.id, rerr)
-			}
+	if sh.id == shardmap.MetaID && decErr == nil && slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
+		var rerr error
+		effects, rerr = n.syncer.RecordDelta(lsn, e.LeaderTime, e.Mutations)
+		if rerr != nil {
+			return fmt.Errorf("record the catalog changes of the entry at LSN %d on shard %q: %w", lsn, sh.id, rerr)
 		}
 	}
 	n.hooks.onBeforeApply(sh, lsn)
@@ -267,6 +268,9 @@ func (a *shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 		err = n.ref.ApplyEntry(lsn, data, sh.machine.Apply)
 	} else {
 		err = sh.machine.Apply(lsn, data)
+	}
+	if err == nil && decErr == nil {
+		sh.history.AddApplied(ticket, adjudicator.DeriveEntryWrites(e.Mutations))
 	}
 	catalogChanged := sh.machine.CatalogVersion() != catalogBefore
 	rangeDeleted := sh.machine.RangeDeletes() != rangeBefore
@@ -364,8 +368,8 @@ func (u *untilApplied) InstallSnapshot(snap journal.Snapshot) error {
 	return u.applier.InstallSnapshot(snap)
 }
 
-func (u *untilApplied) Apply(lsn logentry.LSN, data []byte) error {
-	err := u.applier.Apply(lsn, data)
+func (u *untilApplied) Apply(ticket logentry.Ticket, data []byte) error {
+	err := u.applier.Apply(ticket, data)
 	if u.AppliedLSN() >= u.target {
 		u.done()
 	}

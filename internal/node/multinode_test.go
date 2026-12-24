@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
+	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -27,10 +28,11 @@ import (
 // journaltest.Cluster: one group for each shard, with a replica on each node
 // of the cluster. It runs in a bubble of testing/synctest.
 type simCluster struct {
-	t      *testing.T
-	sim    *journaltest.Cluster
-	groups []*journaltest.Group
-	nodes  map[sim.NodeID]*simNode
+	t           *testing.T
+	sim         *journaltest.Cluster
+	groups      []*journaltest.Group
+	nodes       map[sim.NodeID]*simNode
+	withMetrics bool
 }
 
 // simNode is a node of a simCluster.
@@ -40,6 +42,8 @@ type simNode struct {
 	codes *[]int
 	// proc is the Processor that Lead returned, or nil before Lead.
 	proc *queryprocessor.Processor
+	// reg is the metrics Registry of the node when opened with metrics.
+	reg *metrics.Registry
 	// hooks holds the Journal of each shard, by its ID.
 	hooks map[string]*hookedLog
 }
@@ -63,10 +67,16 @@ func (l *hookedLog) Append(ctx context.Context, data []byte) (logentry.Ticket, e
 // each of those. The caller closes it.
 func newSimCluster(t *testing.T, seed uint64, count, members int) *simCluster {
 	t.Helper()
+	return newSimClusterOpt(t, seed, count, members, false)
+}
+
+func newSimClusterOpt(t *testing.T, seed uint64, count, members int, withMetrics bool) *simCluster {
+	t.Helper()
 	c := &simCluster{
-		t:     t,
-		sim:   journaltest.NewCluster(journaltest.ClusterConfig{Seed: seed, Nodes: count}),
-		nodes: map[sim.NodeID]*simNode{},
+		t:           t,
+		sim:         journaltest.NewCluster(journaltest.ClusterConfig{Seed: seed, Nodes: count}),
+		nodes:       map[sim.NodeID]*simNode{},
+		withMetrics: withMetrics,
 	}
 	ids := make([]sim.NodeID, members)
 	for i := range ids {
@@ -91,13 +101,21 @@ func (c *simCluster) open(node sim.NodeID) *simNode {
 		hooks[string(id)] = h
 		journals[id] = h
 	}
+	var reg *metrics.Registry
+	if c.withMetrics {
+		var err error
+		reg, err = metrics.NewRegistry(func() uint64 { return 0 }, 0)
+		if err != nil {
+			c.t.Fatalf("new metrics registry for node %d: %v", node, err)
+		}
+	}
 	h, _, codes := testHalter()
 	ex := background.New(background.Options{Clock: clock.Real{}})
-	n, err := Open(Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop, Executor: ex, Journals: journals})
+	n, err := Open(Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop, Executor: ex, Journals: journals, Metrics: reg})
 	if err != nil {
 		c.t.Fatalf("open node %d: %v", node, err)
 	}
-	sn := &simNode{n: n, ex: ex, codes: codes, hooks: hooks}
+	sn := &simNode{n: n, ex: ex, codes: codes, reg: reg, hooks: hooks}
 	c.nodes[node] = sn
 	return sn
 }

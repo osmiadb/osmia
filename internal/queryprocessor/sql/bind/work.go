@@ -1,5 +1,7 @@
 package bind
 
+import "github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/opkernel"
+
 // The work of an evaluation.
 //
 // The account of a statement checks its limits after a fixed amount of
@@ -34,6 +36,18 @@ type Work interface {
 	// its limit. It returns the error that ends the statement, such as
 	// SNAPSHOT_EXPIRED, and keeps returning it.
 	Pass(size int) error
+	// RecordComputedValue records the size in bytes of an accepted computed
+	// value on the statement account.
+	RecordComputedValue(size int)
+}
+
+// recorder returns env.Work as an opkernel.ComputedRecorder, or nil when env
+// is nil.
+func (env *Env) recorder() opkernel.ComputedRecorder {
+	if env == nil {
+		return nil
+	}
+	return env.Work
 }
 
 // smallStep is the size of the values under which a step counts nothing. A

@@ -76,7 +76,8 @@ func boundOf(t *testing.T, tbl *catalog.Table, sql string, _ []types.Value) bind
 // stops them.
 type unlimited struct{}
 
-func (unlimited) Pass(int) error { return nil }
+func (unlimited) Pass(int) error          { return nil }
+func (unlimited) RecordComputedValue(int) {}
 
 // bound is a bound of a range with its value.
 type bound struct {

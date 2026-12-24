@@ -413,7 +413,7 @@ func (p *Processor) evalOutboxDrop(q *multiview.SingleView, parsed *syntax.Parse
 	if st.Tenant == nil {
 		return d, opt.None[dberr.Ident](), roles, nil
 	}
-	env := &bind.Env{Params: values, Now: q.Time().Truncate(time.Microsecond), IDs: p.lead, Work: q.Account()}
+	env := &bind.Env{Params: values, Now: q.Time().Truncate(time.Microsecond), IDs: p.lead, Work: q.Account().Statement()}
 	v, err := st.Tenant.Eval(nil, env)
 	if err != nil {
 		return OutboxDrop{}, opt.None[dberr.Ident](), nil, err

@@ -178,7 +178,7 @@ func (b exprBinder) compileArray(e *syntax.ArrayLit, sc *scope, want typerule.Ex
 			}
 			vs[i] = v
 		}
-		return checked(types.ArrayValue(vs), typ, check, "ARRAY[...]", e.At)
+		return checked(env, types.ArrayValue(vs), typ, check, "ARRAY[...]", e.At)
 	}, elems...), nil
 }
 
@@ -254,7 +254,7 @@ func (b exprBinder) compileMap(e *syntax.MapLit, sc *scope, want typerule.Expect
 		if err != nil {
 			return types.Value{}, typerule.InLiteral(err, "MAP[...]", e.At)
 		}
-		return checked(m, typ, check, "MAP[...]", e.At)
+		return checked(env, m, typ, check, "MAP[...]", e.At)
 	}, slices.Concat(keys, values)...), nil
 }
 
@@ -331,7 +331,7 @@ func (b exprBinder) compileStruct(e *syntax.StructLit, sc *scope, want typerule.
 			}
 			vs[i] = v
 		}
-		return checked(types.StructValue(vs), typ, check, "STRUCT(...)", e.At)
+		return checked(env, types.StructValue(vs), typ, check, "STRUCT(...)", e.At)
 	}, fields...), nil
 }
 
@@ -357,13 +357,13 @@ func literalType(w types.Type, kind types.Kind, want typerule.Expect, fits func(
 // checked returns v, the value of the literal what at the offset at, of the
 // type typ. When check is true, it checks v against typ first. It also
 // enforces the computed-value size limit on the constructed composite value.
-func checked(v types.Value, typ types.Type, check bool, what dberr.ConstMsg, at int) (types.Value, error) {
+func checked(env *Env, v types.Value, typ types.Type, check bool, what dberr.ConstMsg, at int) (types.Value, error) {
 	if check {
 		if err := typ.Check(v); err != nil {
 			return types.Value{}, typerule.InLiteral(err, what, at)
 		}
 	}
-	if err := opkernel.CheckComputed(account.ValueMemorySize(v), dberr.Const(what), at); err != nil {
+	if err := opkernel.CheckComputed(env.recorder(), account.ValueMemorySize(v), dberr.Const(what), at); err != nil {
 		return types.Value{}, err
 	}
 	return v, nil
@@ -457,7 +457,7 @@ func (b exprBinder) compileCast(e *syntax.Cast, sc *scope) (*Expr, error) {
 			return types.Value{}, typerule.InLiteral(err, "CAST", e.At)
 		}
 		if !v.IsNull() {
-			if err := opkernel.CheckComputed(account.ValueMemorySize(v), dberr.Sprintf("CAST"), e.At); err != nil {
+			if err := opkernel.CheckComputed(env.recorder(), account.ValueMemorySize(v), dberr.Sprintf("CAST"), e.At); err != nil {
 				return types.Value{}, err
 			}
 		}

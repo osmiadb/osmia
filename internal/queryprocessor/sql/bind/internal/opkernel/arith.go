@@ -30,15 +30,24 @@ import (
 // not built by the expression, so the limits of a row and of a request hold it.
 const computedMax = 32 << 20
 
+// ComputedRecorder records the size in bytes of accepted computed values.
+type ComputedRecorder interface {
+	RecordComputedValue(size int)
+}
+
 // CheckComputed returns nil when size, the size of a value that what at the
 // offset at of the statement computes, is at most the 32 MiB computed-value
-// limit. Otherwise it returns SIZE_LIMIT_EXCEEDED with the limit
-// computed_value. what names the operator or the function, such as "the
-// operator ||". size comes from account.ValueMemorySize, or from
-// account.BytesMemorySize for a value of STRING or BYTES, which a caller can
-// check before it builds the value.
-func CheckComputed(size int, what dberr.Msg, at int) error {
+// limit, recording size on rec when rec is non-nil. Otherwise it returns
+// SIZE_LIMIT_EXCEEDED with the limit computed_value without recording size.
+// what names the operator or the function, such as "the operator ||". size
+// comes from account.ValueMemorySize, or from account.BytesMemorySize for a
+// value of STRING or BYTES, which a caller can check before it builds the
+// value.
+func CheckComputed(rec ComputedRecorder, size int, what dberr.Msg, at int) error {
 	if size <= computedMax {
+		if rec != nil {
+			rec.RecordComputedValue(size)
+		}
 		return nil
 	}
 	return dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("%s at the offset %d computes a value of %d bytes, over the limit of %d bytes of a value that an expression computes", what, at, size, computedMax),

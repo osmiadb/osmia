@@ -24,20 +24,34 @@ func TestACaseMappingThatGrowsOverTheLimitFails(t *testing.T) {
 		t.Fatalf("account.BytesMemorySize(%d) = %d, want %d", 3*k+pad, account.BytesMemorySize(3*k+pad), computedMax)
 	}
 	s := strings.Repeat("Ⱥ", k) + strings.Repeat("a", pad)
-	got, err := MapCase(s, unicode.ToLower, dberr.Sprintf("the function lower"), 7)
+	var spy computedSpy
+	got, err := MapCase(&spy, s, unicode.ToLower, dberr.Sprintf("the function lower"), 7)
 	if err != nil {
 		t.Fatalf("a result of exactly %d bytes: %v, want no error", computedMax, err)
+	}
+	if spy.calls != 1 || spy.peak != computedMax {
+		t.Errorf("MapCase at limit recorded calls=%d peak=%d, want 1, %d", spy.calls, spy.peak, computedMax)
 	}
 	if want := strings.Repeat("ⱥ", k) + strings.Repeat("a", pad); got != want {
 		t.Errorf("the result of %d bytes is not the lower case of the argument", len(got))
 	}
-	_, err = MapCase(s+"a", unicode.ToLower, dberr.Sprintf("the function lower"), 7)
+	_, err = MapCase(&spy, s+"a", unicode.ToLower, dberr.Sprintf("the function lower"), 7)
+	if spy.calls != 1 || spy.peak != computedMax {
+		t.Errorf("rejected MapCase recorded calls=%d peak=%d, want 1, %d", spy.calls, spy.peak, computedMax)
+	}
 	var e *dberr.Error
 	if !errors.As(err, &e) || e.Reason() != reasons.SizeLimitExceeded {
 		t.Fatalf("a result of %d bytes: %v, want SIZE_LIMIT_EXCEEDED", computedMax+1, err)
 	}
 	if !strings.Contains(e.Error(), "the function lower at the offset 7") {
 		t.Errorf("the message %q does not name the function and its offset", e.Error())
+	}
+	var small computedSpy
+	if got, err := MapCase(&small, "Ⱥa", unicode.ToLower, dberr.Sprintf("the function lower"), 7); err != nil || got != "ⱥa" {
+		t.Fatalf("small MapCase = (%q, %v), want (\"ⱥa\", nil)", got, err)
+	}
+	if want := account.BytesMemorySize(len("ⱥa")); small.calls != 1 || small.peak != want {
+		t.Errorf("small MapCase recorded calls=%d peak=%d, want 1, %d", small.calls, small.peak, want)
 	}
 }
 

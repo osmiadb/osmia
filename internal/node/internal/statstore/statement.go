@@ -277,6 +277,7 @@ type shardState struct {
 	cfg       ShardConfig
 	clk       clock.Clock
 	diskState func() diskmon.TransitionGen
+	tenant    *tenantShardState
 
 	mu          sync.Mutex
 	disk        diskmon.TransitionGen
@@ -289,10 +290,15 @@ type shardState struct {
 }
 
 func newShardState(cfg ShardConfig, clk clock.Clock, diskState func() diskmon.TransitionGen) *shardState {
+	var ts *tenantShardState
+	if cfg.EnableTenantStats {
+		ts = newTenantShardState(cfg, clk, diskState)
+	}
 	return &shardState{
 		cfg:       cfg,
 		clk:       clk,
 		diskState: diskState,
+		tenant:    ts,
 	}
 }
 
@@ -472,6 +478,18 @@ func (s *shardState) RecordStatement(sample queryprocessor.StatementSample) {
 	s.mu.Unlock()
 	if overflow && testport.Enabled {
 		testport.Scene(testport.StatementStatsOverflowOther)
+	}
+}
+
+func (s *shardState) RecordTenantQuery(sample queryprocessor.TenantQuerySample) {
+	if s.tenant != nil {
+		s.tenant.recordQuery(sample)
+	}
+}
+
+func (s *shardState) RecordTenantTx(sample queryprocessor.TenantTxSample) {
+	if s.tenant != nil {
+		s.tenant.recordTxSample(sample)
 	}
 }
 

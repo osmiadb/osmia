@@ -114,6 +114,7 @@ type Config struct {
 	Executor      *background.Executor
 	StopOnFailure func(error)
 	DiskFull      func() bool
+	OnDelivered   func(shardID ids.ShardID, origin logentry.LSN, commitTime time.Time, deliveries []commitrequest.Delivery)
 }
 
 // Service holds the subscriptions of the Consumers, Queues, and Schedules of
@@ -123,6 +124,7 @@ type Service struct {
 	executor      *background.Executor
 	stopOnFailure func(error)
 	diskFull      func() bool
+	onDelivered   func(shardID ids.ShardID, origin logentry.LSN, commitTime time.Time, deliveries []commitrequest.Delivery)
 
 	mu sync.Mutex
 	// subs holds the subscriptions of each Consumer, Queue, or Schedule with
@@ -150,6 +152,7 @@ func New(cfg Config) *Service {
 		executor:      cfg.Executor,
 		stopOnFailure: cfg.StopOnFailure,
 		diskFull:      diskFull,
+		onDelivered:   cfg.OnDelivered,
 		subs:          map[ids.ObjectID]map[subKey]*subscription{},
 		live:          map[*subscription]bool{},
 		ctx:           ctx,
@@ -964,6 +967,9 @@ func (sub *subscription) deliver(ctx context.Context, shardID ids.ShardID, limit
 	}
 	if len(ans.Deliveries) == 0 {
 		return ans.More, nil
+	}
+	if sub.s.onDelivered != nil {
+		sub.s.onDelivered(shardID, ans.LSN, ans.CommitTime, ans.Deliveries)
 	}
 	if err := sub.s.shards.WaitApplied(ctx, shardID, ans.LSN); err != nil {
 		return false, err

@@ -96,9 +96,10 @@ func TestCommitOfAbortedReturnsLeaderUnavailableWithoutRetry(t *testing.T) {
 				ConsumerState:      nil,
 				WaitCatalogApplied: func(context.Context) error { return nil },
 			}},
-			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:       nil,
+			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:        nil,
+			OnScheduleFired: nil,
 		})
 		_, err := r.CommitOf(t.Context(), ids.ShardID("global"), commitrequest.ConsumerDeliver{Stream: 1, Consumer: 2, Max: 1}, keyspace.NoTenant(), commitrequest.DiskFullRejectClient)
 		de, ok := errors.AsType[*dberr.Error](err)
@@ -137,9 +138,10 @@ func TestCommitOfBuildAgainWaitsForCatalogAndRetries(t *testing.T) {
 				ConsumerState:      nil,
 				WaitCatalogApplied: func(context.Context) error { waited++; return nil },
 			}},
-			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:       nil,
+			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:        nil,
+			OnScheduleFired: nil,
 		})
 		ans, err := r.CommitOf(t.Context(), ids.ShardID("global"), commitrequest.ConsumerDeliver{Stream: 1, Consumer: 2, Max: 1}, keyspace.NoTenant(), commitrequest.DiskFullRejectClient)
 		if err != nil || ans.LSN != 3 {
@@ -171,10 +173,11 @@ func TestUnknownShardReturnsErrorInsteadOfPanicking(t *testing.T) {
 			}
 		}()
 		r := New(Config{
-			DataShards:     nil,
-			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:       nil,
+			DataShards:      nil,
+			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:        nil,
+			OnScheduleFired: nil,
 		})
 		unknown := ids.ShardID("meta")
 		if _, err := r.Source(unknown)(t.Context(), 0); err == nil {
@@ -285,9 +288,10 @@ func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *test
 				ConsumerState:      nil,
 				WaitCatalogApplied: func(context.Context) error { return nil },
 			}},
-			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:       func() bool { return false },
+			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:        func() bool { return false },
+			OnScheduleFired: nil,
 		})
 		sh := streamupkeep.Shard{
 			ID:           ids.ShardID("global"),
@@ -327,9 +331,10 @@ func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *test
 				ConsumerState:      nil,
 				WaitCatalogApplied: func(context.Context) error { return nil },
 			}},
-			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:       func() bool { return false },
+			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:        func() bool { return false },
+			OnScheduleFired: nil,
 		})
 		var passExp streamupkeep.Pass
 		err = rExp.consumerOp(t.Context(), ids.ShardID("global"), commitrequest.ConsumerExpire{Stream: streamID, Consumer: consumerID}, streamupkeep.Work{Kind: streamupkeep.ConsumerExpireWork, ID: consumerID}, &passExp, commitrequest.DiskFullAllowInternal)

@@ -21,6 +21,7 @@ var nodeComponents = map[string]Component{
 			"node/internal/termclock",
 			"node/internal/tokenuse",
 			"node/internal/uptime",
+			"node/internal/watchreg",
 			"outbox",
 			"queryprocessor",
 			"queryprocessor/access/codec",
@@ -161,6 +162,17 @@ var nodeComponents = map[string]Component{
 			"storage/kv",
 			"storage/statemachine",
 			"storage/stream",
+		},
+	},
+	"node/internal/watchreg": {
+		MayUse: []string{
+			"commitrequest",
+			"format/keyspace",
+			"format/keyspace/bitmap",
+			"format/keyspace/tablekey",
+			"format/logentry",
+			"queryprocessor/authz",
+			"queryprocessor/types/tenant",
 		},
 	},
 	"node/internal/jwks": {

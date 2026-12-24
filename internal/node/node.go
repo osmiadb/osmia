@@ -207,6 +207,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/termclock"
 	"github.com/osmiadb/osmia/internal/node/internal/tokenuse"
 	"github.com/osmiadb/osmia/internal/node/internal/uptime"
+	"github.com/osmiadb/osmia/internal/node/internal/watchreg"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/process/halt"
@@ -380,10 +381,12 @@ type Node struct {
 	memory *memlimit.Budget
 	// colCache is the chunk cache that the Columnar Stores of the shards
 	// share, and columnar runs their background maintenance tasks.
-	colCache   *columnar.ChunkCache
-	columnar   *colbuild.Runner
-	catalogs   *catalog.Versions
+	colCache *columnar.ChunkCache
+	columnar *colbuild.Runner
+	catalogs *catalog.Versions
+	// inFlight tracks active queries and transactions; watches tracks active Watch streams.
 	inFlight   *queryprocessor.InFlightRegistry
+	watches    *watchreg.Registry
 	holding    atomic.Bool
 	shards     []*shardUnit
 	byID       map[ids.ShardID]*shardUnit
@@ -1011,6 +1014,9 @@ func (e expiringViews) View() (queryprocessor.View, error) {
 // closes ShardLogs, CommitLog, State Machines, and kv.Pool.
 func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 	var err error
+	if n.watches != nil {
+		n.watches.Close()
+	}
 	if n.shipper != nil {
 		err = errors.Join(err, n.shipper.Close())
 	}

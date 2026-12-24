@@ -87,6 +87,9 @@ type Registry struct {
 	// cloneStreams gives the value of osmia_clone_streams_active. It is nil
 	// until the server attaches a clone source, and the gauge is 0 then.
 	cloneStreams atomic.Pointer[func() int]
+	// watches gives the values of osmia_watches_active,
+	// osmia_watch_read_record_bytes, and osmia_watch_events_total.
+	watches atomic.Pointer[func() Watches]
 }
 
 // catalogObserver gives the values of the gauges of the catalog: versions
@@ -197,6 +200,9 @@ func NewRegistry(logWriteFailures func() uint64, memoryLimit int64) (*Registry, 
 		return nil, err
 	}
 	if err := r.registerDeliveries(); err != nil {
+		return nil, err
+	}
+	if err := registerWatches(r); err != nil {
 		return nil, err
 	}
 	if err := r.registerSchedules(); err != nil {

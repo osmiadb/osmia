@@ -408,23 +408,34 @@ func catalogAfter(lsn logentry.LSN, e logentry.Entry, before logentry.LSN) logen
 	return before
 }
 
+// Applied holds the published RefKV Root and tracked SHARED/catalog write
+// ranges produced by ApplyEntry.
+type Applied struct {
+	Root   Root
+	Writes []commitrequest.Range
+}
+
 // ApplyEntry projects the Global Shard entry (lsn, data) into the Store and
 // history before invoking applySM to apply the entry to the Global Shard State
-// Machine. Undecodable entries pass straight to applySM. The caller holds the
-// Global Shard apply lock.
-func (s *Store) ApplyEntry(lsn logentry.LSN, data []byte, applySM func(logentry.LSN, []byte) error) error {
+// Machine. Undecodable entries pass straight to applySM and return a zero
+// Applied. The caller holds the Global Shard apply lock.
+func (s *Store) ApplyEntry(lsn logentry.LSN, data []byte, applySM func(logentry.LSN, []byte) error) (Applied, error) {
 	e, err := logentry.DecodeEntry(lsn, data)
 	if err != nil {
-		return applySM(lsn, data)
+		return Applied{}, applySM(lsn, data)
 	}
 	c, err := s.changeOf(e)
 	if err != nil {
-		return fmt.Errorf("project the entry at LSN %d of the Global Shard: %w", lsn, err)
+		return Applied{}, fmt.Errorf("project the entry at LSN %d of the Global Shard: %w", lsn, err)
 	}
-	if err := s.apply(lsn, e, c); err != nil {
-		return err
+	root, err := s.apply(lsn, e, c)
+	if err != nil {
+		return Applied{}, err
 	}
-	return applySM(lsn, data)
+	if err := applySM(lsn, data); err != nil {
+		return Applied{}, err
+	}
+	return Applied{Root: root, Writes: c.writes}, nil
 }
 
 // apply writes entry (lsn, e) with precomputed change c, updates s.root,
@@ -432,14 +443,14 @@ func (s *Store) ApplyEntry(lsn logentry.LSN, data []byte, applySM func(logentry.
 // s.mu. Entries that touch neither catalog nor SHARED table data only advance
 // the in-memory published LSN and catalog version. The caller holds the Global
 // Shard apply lock.
-func (s *Store) apply(lsn logentry.LSN, e logentry.Entry, c change) error {
+func (s *Store) apply(lsn logentry.LSN, e logentry.Entry, c change) (Root, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return kv.ErrClosed
+		return Root{}, kv.ErrClosed
 	}
 	if lsn != s.root.Published+1 {
-		return fmt.Errorf("project the entry at LSN %d of the Global Shard: the projection of the SHARED tables holds the entries up to LSN %d", lsn, s.root.Published)
+		return Root{}, fmt.Errorf("project the entry at LSN %d of the Global Shard: the projection of the SHARED tables holds the entries up to LSN %d", lsn, s.root.Published)
 	}
 	root := s.root
 	root.Published = lsn
@@ -449,11 +460,11 @@ func (s *Store) apply(lsn logentry.LSN, e logentry.Entry, c change) error {
 	}
 	if len(c.mutations) == 0 {
 		s.publish(root, nil)
-		return nil
+		return root, nil
 	}
 	delta, err := s.bytesDelta(c.mutations)
 	if err != nil {
-		return fmt.Errorf("project the entry at LSN %d of the Global Shard: %w", lsn, err)
+		return Root{}, fmt.Errorf("project the entry at LSN %d of the Global Shard: %w", lsn, err)
 	}
 	root.LastRef = lsn
 	root.Bytes += delta
@@ -470,15 +481,15 @@ func (s *Store) apply(lsn logentry.LSN, e logentry.Entry, c change) error {
 	}
 	b.SetApplied(root.Encode())
 	if err := s.store.Write(&b); err != nil {
-		return fmt.Errorf("project the entry at LSN %d of the Global Shard: %w", lsn, err)
+		return Root{}, fmt.Errorf("project the entry at LSN %d of the Global Shard: %w", lsn, err)
 	}
 	if c.catalog {
 		if err := s.loadShared(); err != nil {
-			return err
+			return Root{}, err
 		}
 	}
 	s.publish(root, c.writes)
-	return nil
+	return root, nil
 }
 
 func (s *Store) bytesDelta(mutations []logentry.Mutation) (int64, error) {

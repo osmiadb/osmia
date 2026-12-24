@@ -160,7 +160,7 @@ func TestRefKVApplyEntryPublishesBeforeRecordingHistoryAndTracksCatalogKeys(t *t
 	}
 	beforeCat := n.ref.HistorySize()
 	n.global.applyMu.Lock()
-	err = n.ref.ApplyEntry(snap+1, raw, func(logentry.LSN, []byte) error { return nil })
+	_, err = n.ref.ApplyEntry(snap+1, raw, func(logentry.LSN, []byte) error { return nil })
 	n.global.applyMu.Unlock()
 	if err != nil {
 		t.Fatalf("ApplyEntry catalog keys: %v", err)

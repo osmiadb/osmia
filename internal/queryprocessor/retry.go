@@ -112,8 +112,8 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.S
 // again checks the preconditions of the run of the batch b that conflicted
 // on the snapshot s that the next run of b reads, as recheck does. When one
 // does not hold, b does not run again.
-func (p *Processor) again(s *snapshots.Handle, b batchRun) error {
-	return p.recheck(s, kindBatch, b.conflicted, b.limited)
+func (p *Processor) again(s *snapshots.Handle, b *batchRun) error {
+	return p.recheck(s, kindBatch, b.conflicted, b.limited, &b.tenant)
 }
 
 // recheck checks the preconditions conflicted of a transaction of the kind
@@ -123,24 +123,25 @@ func (p *Processor) again(s *snapshots.Handle, b batchRun) error {
 // wrote, is not a conflict. Otherwise recheck counts the conflict, and also
 // counts it as a conflict at the budget of the history when limited is
 // true.
-func (p *Processor) recheck(s txn.State, kind string, conflicted []txn.Required, limited bool) error {
+func (p *Processor) recheck(s txn.State, kind string, conflicted []txn.Required, limited bool, ta *tenantTxAccum) error {
 	for _, c := range conflicted {
 		if err := c.Check(s); err != nil {
 			return err
 		}
 	}
-	p.countConflict(kind, limited)
+	p.countConflict(kind, limited, ta)
 	return nil
 }
 
 // countConflict counts the conflict of a transaction of the kind kind, and
 // also counts it as a conflict at the budget of the history when limited is
 // true.
-func (p *Processor) countConflict(kind string, limited bool) {
+func (p *Processor) countConflict(kind string, limited bool, ta *tenantTxAccum) {
 	p.metrics.TxConflicted(kind)
 	if limited {
 		p.metrics.TxHistoryLimitConflicted(kind)
 	}
+	ta.addConflict()
 }
 
 // failLong fails the batch b with TX_CONFLICT. b conflicted in each of its
@@ -156,7 +157,7 @@ func (p *Processor) failLong(ctx context.Context, b *batchRun, limit time.Durati
 		return err
 	}
 	tx := p.newTxWithShared(s, nil, b.req)
-	if err := p.again(s, *b); err != nil {
+	if err := p.again(s, b); err != nil {
 		return abort(tx, err)
 	}
 	msg := dberr.Sprintf("the batch conflicted with other transactions in each of its %d runs, and its last run took %s, at or over the limit of %s for a batch that the server runs alone", b.runs, dberr.DurationMsg(b.took), dberr.DurationMsg(limit))
@@ -179,7 +180,7 @@ func (p *Processor) failAloneConflict(ctx context.Context, b *batchRun) error {
 		return err
 	}
 	tx := p.newTxWithShared(s, nil, b.req)
-	if err := p.again(s, *b); err != nil {
+	if err := p.again(s, b); err != nil {
 		return abort(tx, err)
 	}
 	msg := dberr.Sprintf("the batch conflicted with other transactions in each of its %d runs alone", aloneSharedRetries)

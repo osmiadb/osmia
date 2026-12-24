@@ -3,6 +3,7 @@ package queryprocessor
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -177,6 +178,8 @@ type firstStepAuth struct {
 	privs        []idempotency.PrivilegeEntry
 	nonLifecycle bool
 	sample       opt.Val[StatementSample]
+	elapsed      time.Duration
+	scanBytes    uint64
 }
 
 // admitBatch implements the leak-free replay admission decision across
@@ -265,7 +268,7 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 			return nil, firstStepAuth{}, false, uerr
 		}
 		if v, isValid := pk.(peekValid); isValid && v.sameRequest && replayAllowed(v) {
-			b.watermark, done, err = p.replayPeeked(*b, v)
+			b.watermark, done, err = p.replayPeeked(b, v)
 			return nil, firstStepAuth{}, done, err
 		}
 		if err := authorizeProbe(pk); err != nil {
@@ -277,7 +280,7 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 			}
 			if !v.sameRequest {
 				if b.runs > 0 {
-					p.countConflict(kindBatch, b.limited)
+					p.countConflict(kindBatch, b.limited, &b.tenant)
 				}
 				return nil, firstStepAuth{}, true, idempotency.KeyReused(v.record, b.key.kind)
 			}
@@ -310,7 +313,7 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 		return nil, firstStepAuth{}, false, uerr
 	}
 	if v, isValid := pk.(peekValid); isValid && v.sameRequest && replayAllowed(v) && v.fenceAllows {
-		b.watermark, done, err = p.replayPeeked(*b, v)
+		b.watermark, done, err = p.replayPeeked(b, v)
 		return nil, firstStepAuth{}, done, err
 	}
 	if err := authorizeProbe(pk); err != nil {
@@ -322,7 +325,7 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 		}
 		if v.fenceAllows && !v.sameRequest && !passes {
 			if b.runs > 0 {
-				p.countConflict(kindBatch, b.limited)
+				p.countConflict(kindBatch, b.limited, &b.tenant)
 			}
 			return nil, firstStepAuth{}, true, idempotency.KeyReused(v.record, b.key.kind)
 		}
@@ -352,14 +355,21 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 			return nil
 		}
 		ss := stmtStatsOf(p)
-		res, _, firstSample, err := executeWithBound(tx, p.plans, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil, nil, nil, pre, sa, nil, postLookup, onBound, ss)
+		var firstTenant tenantTxAccum
+		firstTenant.beginAdmitted(0, time.Time{})
+		res, _, firstSample, err := executeWithBound(tx, p.plans, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil, nil, nil, pre, sa, nil, postLookup, onBound, ss, &firstTenant)
 		if err != nil {
 			ss.emit(firstSample)
 			return nil, firstStepAuth{}, false, AtStep(0, err)
 		}
 		first = &res
-		firstAuth = firstStepAuth{privs: stepPrivs, nonLifecycle: stepNonLifecycle}
-		firstAuth.sample = firstSample
+		firstAuth = firstStepAuth{
+			privs:        stepPrivs,
+			nonLifecycle: stepNonLifecycle,
+			sample:       firstSample,
+			elapsed:      firstTenant.execTime,
+			scanBytes:    firstTenant.scanBytes,
+		}
 	}
 	tr := tx.FenceTransition()
 	u := batchUnfence(b.parsed)
@@ -371,11 +381,11 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 	if v, isValid := pk.(peekValid); isValid {
 		if !v.sameRequest {
 			if b.runs > 0 {
-				p.countConflict(kindBatch, b.limited)
+				p.countConflict(kindBatch, b.limited, &b.tenant)
 			}
 			return nil, firstStepAuth{}, true, idempotency.KeyReused(v.record, b.key.kind)
 		}
-		b.watermark, done, err = p.replayPeeked(*b, v)
+		b.watermark, done, err = p.replayPeeked(b, v)
 		return nil, firstStepAuth{}, done, err
 	}
 	if err := recordKeyRead(pk); err != nil {

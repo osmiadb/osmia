@@ -47,3 +47,44 @@ func registerStatementStats(r *Registry) error {
 	}
 	return nil
 }
+
+// TenantStats holds the leader-only tenant_stats gauge values for one shard.
+type TenantStats struct {
+	ShardID       ids.ShardID
+	PeriodTenants uint64
+	Bytes         uint64
+}
+
+// ObserveTenantStats makes osmia_tenant_stats_period_tenants and
+// osmia_tenant_stats_bytes read from read on each scrape.
+func ObserveTenantStats(r *Registry, read func() []TenantStats) {
+	r.tenantStats.Store(&read)
+}
+
+func registerTenantStats(r *Registry) error {
+	if err := r.reg.RegisterOsmiaTenantStatsPeriodTenantsFunc(func(add func(shardID string, n float64)) error {
+		read := r.tenantStats.Load()
+		if read == nil {
+			return nil
+		}
+		for _, s := range (*read)() {
+			add(string(s.ShardID), float64(s.PeriodTenants))
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("register osmia_tenant_stats_period_tenants: %w", err)
+	}
+	if err := r.reg.RegisterOsmiaTenantStatsBytesFunc(func(add func(shardID string, n float64)) error {
+		read := r.tenantStats.Load()
+		if read == nil {
+			return nil
+		}
+		for _, s := range (*read)() {
+			add(string(s.ShardID), float64(s.Bytes))
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("register osmia_tenant_stats_bytes: %w", err)
+	}
+	return nil
+}

@@ -54,19 +54,21 @@ func truncateTenant(tx TableWriter, t codec.Table, id tenant.Key) error {
 // txn.Tx.DeleteRanges: the rows of the tenant in each table with a tenant
 // column of its tenant type, with their index entries and unique entries,
 // the counters of the tenant of the AUTO_INCREMENT columns and of the row
-// IDs of those tables, and the idempotency keys of the tenant. The span of the idempotency keys depends on no table,
-// so the delete has a range in every catalog.
+// IDs of those tables, the idempotency keys of the tenant, and the
+// tenant_stats rows of the tenant. The spans of the idempotency keys and
+// tenant_stats depend on no table, so the delete has ranges in every
+// catalog.
 func PurgeTenant(id tenant.Key) txn.Ranges { return purge{id: id} }
 
 // purge is the delete of PURGE TENANT of one tenant.
 type purge struct{ id tenant.Key }
 
 // purgeTenantSpans returns the key spans deleted by PURGE TENANT for tenant id
-// across tables: idempotency keys plus, for every table with a tenant column
-// of the tenant type of id, table_row, index_entry, unique_entry, ref_key,
-// row_id_map, auto_increment, and row_id_counter. The keys of a table hold
-// no tenant type, so a table of another tenant type, whose rows of the same
-// tenant ID are another tenant, has no span.
+// across tables: idempotency keys and tenant_stats plus, for every table with
+// a tenant column of the tenant type of id, table_row, index_entry,
+// unique_entry, ref_key, row_id_map, auto_increment, and row_id_counter. The
+// keys of a table hold no tenant type, so a table of another tenant type,
+// whose rows of the same tenant ID are another tenant, has no span.
 func purgeTenantSpans(tables []*catalog.Table, id tenant.Key) ([]keyspace.Span, error) {
 	s, ok := id.Get()
 	if !ok {
@@ -77,7 +79,11 @@ func purgeTenantSpans(tables []*catalog.Table, id tenant.Key) ([]keyspace.Span, 
 	if err != nil {
 		return nil, err
 	}
-	spans := []keyspace.Span{idempotency}
+	tenantStats, err := keyspace.TenantStatsSpan(scope)
+	if err != nil {
+		return nil, err
+	}
+	spans := []keyspace.Span{idempotency, tenantStats}
 	keepLater := defectOn(defectPurgeKeepsLaterTables)
 	for _, t := range tables {
 		if t.TenantTypeID() != id.TypeID() {

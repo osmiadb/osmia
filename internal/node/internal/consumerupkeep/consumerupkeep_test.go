@@ -96,9 +96,10 @@ func TestCommitOfAbortedReturnsLeaderUnavailableWithoutRetry(t *testing.T) {
 				ConsumerState:      nil,
 				WaitCatalogApplied: func(context.Context) error { return nil },
 			}},
-			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:       nil,
+			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:        nil,
+			OnScheduleFired: nil,
 		})
 		_, err := r.CommitOf(t.Context(), ids.ShardID("global"), commitrequest.ConsumerDeliver{Stream: 1, Consumer: 2, Max: 1}, keyspace.NoTenant(), commitrequest.DiskFullRejectClient)
 		de, ok := errors.AsType[*dberr.Error](err)
@@ -137,9 +138,10 @@ func TestCommitOfBuildAgainWaitsForCatalogAndRetries(t *testing.T) {
 				ConsumerState:      nil,
 				WaitCatalogApplied: func(context.Context) error { waited++; return nil },
 			}},
-			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:       nil,
+			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:        nil,
+			OnScheduleFired: nil,
 		})
 		ans, err := r.CommitOf(t.Context(), ids.ShardID("global"), commitrequest.ConsumerDeliver{Stream: 1, Consumer: 2, Max: 1}, keyspace.NoTenant(), commitrequest.DiskFullRejectClient)
 		if err != nil || ans.LSN != 3 {
@@ -171,10 +173,11 @@ func TestUnknownShardReturnsErrorInsteadOfPanicking(t *testing.T) {
 			}
 		}()
 		r := New(Config{
-			DataShards:     nil,
-			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:       nil,
+			DataShards:      nil,
+			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:        nil,
+			OnScheduleFired: nil,
 		})
 		unknown := ids.ShardID("meta")
 		if _, err := r.Source(unknown)(t.Context(), 0); err == nil {
@@ -285,9 +288,10 @@ func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *test
 				ConsumerState:      nil,
 				WaitCatalogApplied: func(context.Context) error { return nil },
 			}},
-			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:       func() bool { return false },
+			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:        func() bool { return false },
+			OnScheduleFired: nil,
 		})
 		sh := streamupkeep.Shard{
 			ID:           ids.ShardID("global"),
@@ -327,9 +331,10 @@ func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *test
 				ConsumerState:      nil,
 				WaitCatalogApplied: func(context.Context) error { return nil },
 			}},
-			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
-			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
-			DiskFull:       func() bool { return false },
+			CatchUpCatalog:  func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady:  func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:        func() bool { return false },
+			OnScheduleFired: nil,
 		})
 		var passExp streamupkeep.Pass
 		err = rExp.consumerOp(t.Context(), ids.ShardID("global"), commitrequest.ConsumerExpire{Stream: streamID, Consumer: consumerID}, streamupkeep.Work{Kind: streamupkeep.ConsumerExpireWork, ID: consumerID}, &passExp, commitrequest.DiskFullAllowInternal)
@@ -338,6 +343,59 @@ func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *test
 		}
 		if len(leaderExp.policies) != 1 || leaderExp.policies[0] != commitrequest.DiskFullAllowInternal {
 			t.Fatalf("ConsumerExpire policies = %v, want [allow_internal]", leaderExp.policies)
+		}
+	})
+}
+
+func TestFireScheduleReportsStatsCallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		m := openTestMachine(t, clk, ex)
+		commitTime := clk.Now().Round(time.Microsecond)
+		leader := &stubLeader{answers: []commitrequest.Answer{{
+			Kind:       commitrequest.Committed,
+			LSN:        7,
+			CommitTime: commitTime,
+			Emits:      []commitrequest.AssignedEmit{{}, {}},
+		}}}
+		type firedCall struct {
+			shardID    ids.ShardID
+			origin     logentry.LSN
+			commitTime time.Time
+			count      uint64
+		}
+		var calls []firedCall
+		r := New(Config{
+			DataShards: []Shard{{
+				ID:                 ids.ShardID("global"),
+				IsGlobal:           true,
+				Machine:            m,
+				CommittedLSN:       func() logentry.LSN { return 0 },
+				CatalogVersion:     func() logentry.LSN { return 0 },
+				Leading:            func() (shardcommit.Leader, error) { return leader, nil },
+				ConsumerState:      nil,
+				WaitCatalogApplied: func(context.Context) error { return nil },
+			}},
+			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:       nil,
+			OnScheduleFired: func(shardID ids.ShardID, origin logentry.LSN, ct time.Time, count uint64) {
+				calls = append(calls, firedCall{shardID: shardID, origin: origin, commitTime: ct, count: count})
+			},
+		})
+		var pass streamupkeep.Pass
+		pass.Begin()
+		if err := r.fireSchedule(t.Context(), ids.ShardID("global"), ids.ObjectID(42), streamupkeep.Work{Kind: streamupkeep.ScheduleFireWork, ID: 42}, &pass); err != nil {
+			t.Fatal(err)
+		}
+		if len(calls) != 1 || calls[0].shardID != ids.ShardID("global") || calls[0].origin != 7 || !calls[0].commitTime.Equal(commitTime) || calls[0].count != 2 {
+			t.Fatalf("OnScheduleFired calls = %+v, want single (global, 7, %v, 2)", calls, commitTime)
 		}
 	})
 }

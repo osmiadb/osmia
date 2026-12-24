@@ -317,21 +317,23 @@ type Shard struct {
 //
 //exhaustruct:enforce
 type Config struct {
-	DataShards     []Shard
-	CatchUpCatalog func(ctx context.Context, shardID ids.ShardID) error
-	ConsumersReady func(shardID ids.ShardID, consumers []ids.ObjectID)
-	DiskFull       func() bool
+	DataShards      []Shard
+	CatchUpCatalog  func(ctx context.Context, shardID ids.ShardID) error
+	ConsumersReady  func(shardID ids.ShardID, consumers []ids.ObjectID)
+	DiskFull        func() bool
+	OnScheduleFired func(shardID ids.ShardID, origin logentry.LSN, commitTime time.Time, count uint64)
 }
 
 // Runner owns per-shard ConsumerSet caches, consumer commit execution, and
 // consumer/schedule transition steps.
 type Runner struct {
-	shards         map[ids.ShardID]Shard
-	catalogs       map[ids.ShardID]*shardCatalog
-	catchUpCatalog func(ctx context.Context, shardID ids.ShardID) error
-	consumersReady func(shardID ids.ShardID, consumers []ids.ObjectID)
-	diskFull       func() bool
-	hooks          faultHooks
+	shards          map[ids.ShardID]Shard
+	catalogs        map[ids.ShardID]*shardCatalog
+	catchUpCatalog  func(ctx context.Context, shardID ids.ShardID) error
+	consumersReady  func(shardID ids.ShardID, consumers []ids.ObjectID)
+	diskFull        func() bool
+	onScheduleFired func(shardID ids.ShardID, origin logentry.LSN, commitTime time.Time, count uint64)
+	hooks           faultHooks
 }
 
 // New constructs a Runner for cfg.DataShards.
@@ -343,11 +345,12 @@ func New(cfg Config) *Runner {
 		catalogs[sh.ID] = &shardCatalog{global: sh.IsGlobal}
 	}
 	return &Runner{
-		shards:         shards,
-		catalogs:       catalogs,
-		catchUpCatalog: cfg.CatchUpCatalog,
-		consumersReady: cfg.ConsumersReady,
-		diskFull:       cfg.DiskFull,
+		shards:          shards,
+		catalogs:        catalogs,
+		catchUpCatalog:  cfg.CatchUpCatalog,
+		consumersReady:  cfg.ConsumersReady,
+		diskFull:        cfg.DiskFull,
+		onScheduleFired: cfg.OnScheduleFired,
 	}
 }
 
@@ -610,6 +613,9 @@ func (r *Runner) fireSchedule(ctx context.Context, shardID ids.ShardID, id ids.O
 	ans, err := r.CommitOf(ctx, shardID, commitrequest.ScheduleFire{Schedule: id}, keyspace.NoTenant(), commitrequest.DiskFullAllowInternal)
 	if err != nil {
 		return err
+	}
+	if len(ans.Emits) > 0 && r.onScheduleFired != nil {
+		r.onScheduleFired(shardID, ans.LSN, ans.CommitTime, uint64(len(ans.Emits)))
 	}
 	if due, ok := ans.NextDue.Get(); ok {
 		p.Pend(due)

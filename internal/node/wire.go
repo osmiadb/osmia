@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -177,6 +178,9 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		Executor:      o.Executor,
 		StopOnFailure: n.stopOnFailure,
 		DiskFull:      n.diskMon.IsDiskFull,
+		OnDelivered: func(shardID ids.ShardID, origin logentry.LSN, commitTime time.Time, deliveries []commitrequest.Delivery) {
+			recordDeliveries(n, shardID, origin, commitTime, deliveries)
+		},
 	})
 	obShards := make([]outbox.Shard, len(n.dataShards))
 	for i, sh := range n.dataShards {
@@ -312,6 +316,9 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		},
 		ConsumersReady: n.consumers.Ready,
 		DiskFull:       n.diskMon.IsDiskFull,
+		OnScheduleFired: func(shardID ids.ShardID, origin logentry.LSN, commitTime time.Time, count uint64) {
+			recordScheduleFire(n, shardID, origin, commitTime, count)
+		},
 	})
 	n.streamUpkeep = streamupkeep.New(streamupkeep.Config{
 		Clock:         o.Clock,
@@ -421,6 +428,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		o.Metrics.ObserveBackup(n.metricsCol.Backup)
 		metrics.ObserveWatches(o.Metrics, n.watches.MetricsSnapshot)
 		metrics.ObserveStatementStats(o.Metrics, n.stats.Metrics)
+		metrics.ObserveTenantStats(o.Metrics, n.stats.TenantMetrics)
 		registerFree := !o.InMemory && n.diskMon.FreeBytes().IsSome()
 		if err := o.Metrics.ObserveDisk(registerFree, func() metrics.Disk {
 			sn := n.diskMon.Snapshot()
@@ -488,6 +496,7 @@ func (n *Node) server() sysview.Server {
 		OutboxLastError:       n.outbox.LastError,
 		TokenLastUsed:         n.tokenUsage.LastUsed,
 		StatementStatsStreams: n.stats.OpenStreams,
+		TenantStatsStreams:    func() ([]sysview.TenantStatsStream, error) { return openTenantStatsStreams(n) },
 		TokenIssuerStats: func() []sysview.TokenIssuerStat {
 			stats := n.jwks.Stats(nodeID)
 			out := make([]sysview.TokenIssuerStat, len(stats))

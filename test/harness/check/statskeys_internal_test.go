@@ -591,7 +591,8 @@ func TestTxModelCompletedEventAuthorization(t *testing.T) {
 	// PURGE TENANT, TRUNCATE, and DROP authorize exact 0x26 ranges (and only
 	// {0x00, 0x10(bucket), 0x11(bucket)} upkeep on tenant clears).
 	idemSpan := mustSpan(keyspace.IdempotencyKeySpan(tnA.Scope()))
-	purgeBase := func(ch *txmodel.EntryChanges) { ch.Ranges = []logentry.TableDeleteRange{idemSpan} }
+	statsSpan := mustSpan(keyspace.TenantStatsSpan(tnA.Scope()))
+	purgeBase := func(ch *txmodel.EntryChanges) { ch.Ranges = []logentry.TableDeleteRange{idemSpan, statsSpan} }
 	dropBase := func(name string, id catalog.ObjectID) func(*txmodel.EntryChanges) {
 		return func(ch *txmodel.EntryChanges) {
 			ch.Deletes = [][]byte{catalog.NameKey(catalog.PublicID, name), catalog.DescriptorKey(id)}

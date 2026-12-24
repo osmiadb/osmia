@@ -50,18 +50,20 @@ type postWaiter struct {
 }
 
 type testShard struct {
-	t       *testing.T
-	id      ids.ShardID
-	clk     *clock.Virtual
-	ex      *background.Executor
-	pool    *kv.Pool
-	machine *statemachine.Machine
-	log     *mem.Log
-	adj     *adjudicator.Adjudicator
-	coord   *Coordinator
-	disk    atomic.Uint64 // a diskmon.TransitionGen
-	kvReads atomic.Int64
-	commits atomic.Int64
+	t                 *testing.T
+	id                ids.ShardID
+	enableTenantStats bool
+	isGlobal          bool
+	clk               *clock.Virtual
+	ex                *background.Executor
+	pool              *kv.Pool
+	machine           *statemachine.Machine
+	log               *mem.Log
+	adj               *adjudicator.Adjudicator
+	coord             *Coordinator
+	disk              atomic.Uint64 // a diskmon.TransitionGen
+	kvReads           atomic.Int64
+	commits           atomic.Int64
 
 	mu           sync.Mutex
 	onPreApply   func(lsn logentry.LSN, muts []logentry.Mutation)
@@ -206,6 +208,11 @@ func (a testApplier) InstallSnapshot(journal.Snapshot) error {
 
 func newTestShard(t *testing.T, base time.Time) *testShard {
 	t.Helper()
+	return newTestShardWithOptions(t, ids.ShardID("global"), base, false, false)
+}
+
+func newTestShardWithOptions(t *testing.T, id ids.ShardID, base time.Time, enableTenantStats, isGlobal bool) *testShard {
+	t.Helper()
 	clk := clock.NewVirtual(clock.Real{})
 	delta := base.Sub(clk.Now())
 	if delta <= 0 {
@@ -217,7 +224,7 @@ func newTestShard(t *testing.T, base time.Time) *testShard {
 	ex := backgroundtest.New(t, clk)
 	pool := kv.NewPool(kv.PoolOptions{})
 	t.Cleanup(func() { _ = pool.Close() })
-	m, err := statemachine.Open(vfs.NewMem(), "global", statemachine.Options{
+	m, err := statemachine.Open(vfs.NewMem(), string(id), statemachine.Options{
 		Tables:   kv.Options{OnBroken: func(err error) { t.Errorf("kv broken: %v", err) }, Clock: clk, Pool: pool, Executor: ex},
 		Streams:  stream.Options{OnBroken: func(err error) { t.Errorf("stream broken: %v", err) }, Files: pool.Files()},
 		Columnar: columnar.Options{Cache: columnar.NewChunkCache(0), OnCorrupt: func(err error) { t.Errorf("col corrupt: %v", err) }, OnFatalIO: func(err error) { t.Errorf("col io: %v", err) }, Files: pool.Files()},
@@ -229,13 +236,15 @@ func newTestShard(t *testing.T, base time.Time) *testShard {
 	l := mem.New()
 	t.Cleanup(func() { _ = l.Close() })
 	ts := &testShard{
-		t:       t,
-		id:      ids.ShardID("global"),
-		clk:     clk,
-		ex:      ex,
-		pool:    pool,
-		machine: m,
-		log:     l,
+		t:                 t,
+		id:                id,
+		enableTenantStats: enableTenantStats,
+		isGlobal:          isGlobal,
+		clk:               clk,
+		ex:                ex,
+		pool:              pool,
+		machine:           m,
+		log:               l,
 	}
 	stage := ex.Stage("test apply", func(ctx context.Context) error {
 		return l.Run(ctx, testApplier{ts: ts})
@@ -307,7 +316,9 @@ func (ts *testShard) newCoordinator(ex *background.Executor) *Coordinator {
 			ts.t.Errorf("statstore fatal: %v", err)
 		},
 		Shards: []ShardConfig{{
-			ID: ts.id,
+			ID:                ts.id,
+			EnableTenantStats: ts.enableTenantStats,
+			IsGlobal:          ts.isGlobal,
 			OpenView: func() (View, error) {
 				ts.mu.Lock()
 				ov := ts.onOpenView
@@ -955,7 +966,9 @@ func TestRecordStatementDuringRecoveryKeepsHealthySamples(t *testing.T) {
 		},
 		StopOnFailure: func(err error) { t.Errorf("statstore fatal: %v", err) },
 		Shards: []ShardConfig{{
-			ID: ts.id,
+			ID:                ts.id,
+			EnableTenantStats: ts.enableTenantStats,
+			IsGlobal:          ts.isGlobal,
 			OpenView: func() (View, error) {
 				v, err := ts.machine.Views().View()
 				if err != nil {

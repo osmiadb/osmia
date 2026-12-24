@@ -329,7 +329,7 @@ func TestEachSystemViewAnswersInTheModesOfItsKind(t *testing.T) {
 				systemviews.Constraints, systemviews.Links, systemviews.Indexes, systemviews.Streams, systemviews.StreamStats,
 				systemviews.Queues, systemviews.QueueStats, systemviews.Consumers, systemviews.ConsumerStats, systemviews.Schedules,
 				systemviews.Server, systemviews.Queries, systemviews.StatementStats, systemviews.TableTenants, systemviews.StreamTenants, systemviews.QueueTenants, systemviews.ConsumerTenants,
-				systemviews.TenantFences, systemviews.Outbox,
+				systemviews.TenantFences, systemviews.Outbox, systemviews.TenantStats,
 			} {
 				sql := "SELECT * FROM " + v.String() + " LIMIT 0"
 				cross := "CROSS TENANT " + sql

@@ -1,7 +1,8 @@
-// Package statstore accumulates per-shard statement_stats (0x07) deltas in
-// memory, flushes them in bounded chunks via shardcommit every minute,
-// atomically hides evicting periods behind minVisiblePeriod before chunked
-// deletion, and streams merged persisted+unsaved views in O(shards) memory.
+// Package statstore accumulates per-shard statement_stats (0x07) and
+// tenant_stats (0x25) deltas in memory, flushes them in bounded chunks via
+// shardcommit every minute, atomically hides evicting periods behind
+// minVisiblePeriod before chunked deletion, and streams merged
+// persisted+unsaved views in O(shards) memory.
 //
 // # Invariants
 //
@@ -54,6 +55,34 @@
 //   - Eviction always commits an updated minVisiblePeriod key alone and waits
 //     until applied before deleting any row keys below that period in chunks
 //     of at most EvictMaxKeys keys.
+//   - Tenant statistics (0x25) enforce PURGE TENANT non-revival in one term:
+//     a new term sets leaderFloorLSN at OnBecameLeader to the higher of
+//     AppliedLSN and the LSN of the last entry given to PreApplyEntry, which
+//     the shard keeps also without a term, and drops tenant-scoped
+//     SnapshotOrigin and CommitOrigin samples strictly below it (Global
+//     tenantless rows use SnapshotOrigin{} and are exempt). Purges
+//     inside a term record purgedAt[tenant] = purgeLSN for an exact
+//     TenantStatsSpan(tenant.Scope()) TableDeleteRange; SnapshotOrigin samples
+//     with origin < purgeLSN and CommitOrigin samples with origin <= purgeLSN
+//     are dropped. Evicting an oldest purgedAt entry at maxPurgedAtEntries
+//     raises leaderFloorLSN to that entry's LSN so bounded memory never
+//     revives a purged tenant.
+//   - Tenant byte and persisted-tenant accounting updates strictly in LSN
+//     order inside PreApplyEntry (for flushes, evictions, and exact
+//     TenantStatsSpan purges) by reading the pre-entry state before acquiring
+//     s.mu. Zero-byte entries are deleted from periodBytes. Term load carries
+//     its view LSN and reloads if the view is before a stats or purge entry
+//     that passed PreApplyEntry in the term, or before the last entry that
+//     passed it before the term.
+//   - openStream hides tenantChunkInFlight deltas of a purged tenant when
+//     purgedAt[tenant].lsn > snapLSN and viewLSN >= purgedAt[tenant].lsn (or
+//     when snapLSN < leaderFloorLSN and viewLSN >= leaderFloorLSN), keeping
+//     puts intact for matchesFlushMutations.
+//   - Data shards cap distinct tenants per 10-minute period at
+//     MaxTenantsPerPeriod (enforced both at record time and against persisted
+//     tenants at flush and term load) and overflow into (NULL, NULL, TRUE).
+//     The Global Shard never writes is_other. Eviction seek-jumps over live
+//     (tenant, mark, period_start) groups.
 //   - Flushes and evictions never set CatalogChange, so CatalogVersion is
 //     unchanged.
 package statstore
@@ -68,6 +97,7 @@ import (
 	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
@@ -109,14 +139,16 @@ type View interface {
 //
 //exhaustruct:enforce
 type ShardConfig struct {
-	ID           ids.ShardID
-	OpenView     func() (View, error)
-	AppliedLSN   func() (logentry.LSN, error)
-	WaitApplied  func(lsn logentry.LSN) <-chan struct{}
-	Leading      func() (shardcommit.Leader, error)
-	LeaderTime   func() time.Time
-	Stopped      func() <-chan struct{}
-	BeforeCommit func(*commitrequest.Request)
+	ID                ids.ShardID
+	EnableTenantStats bool
+	IsGlobal          bool
+	OpenView          func() (View, error)
+	AppliedLSN        func() (logentry.LSN, error)
+	WaitApplied       func(lsn logentry.LSN) <-chan struct{}
+	Leading           func() (shardcommit.Leader, error)
+	LeaderTime        func() time.Time
+	Stopped           func() <-chan struct{}
+	BeforeCommit      func(*commitrequest.Request)
 }
 
 // Config configures a Coordinator.
@@ -130,8 +162,8 @@ type Config struct {
 	Shards        []ShardConfig
 }
 
-// Coordinator owns statement_stats accumulators, background flush tasks, and
-// streaming readers for all shards on a node.
+// Coordinator owns statement_stats and tenant_stats accumulators, background
+// flush tasks, and streaming readers for all shards on a node.
 type Coordinator struct {
 	clk           clock.Clock
 	executor      *background.Executor
@@ -140,8 +172,9 @@ type Coordinator struct {
 	order         []ids.ShardID
 	shards        map[ids.ShardID]*shardState
 
-	taskMu sync.Mutex
-	tasks  map[ids.ShardID]*background.Task
+	taskMu      sync.Mutex
+	tasks       map[ids.ShardID]*background.Task
+	tenantTasks map[ids.ShardID]*background.Task
 }
 
 // New constructs a Coordinator for cfg.Shards without registering background
@@ -169,6 +202,7 @@ func New(cfg Config) *Coordinator {
 		order:         order,
 		shards:        shards,
 		tasks:         make(map[ids.ShardID]*background.Task, len(cfg.Shards)),
+		tenantTasks:   make(map[ids.ShardID]*background.Task, len(cfg.Shards)),
 	}
 }
 
@@ -181,51 +215,109 @@ func (c *Coordinator) Recorder(shardID ids.ShardID) queryprocessor.StatsRecorder
 	return nil
 }
 
-// StartShard registers shardID's periodic background.Maintenance task. Calling
+// RecordDelivery records delivered_event_count for a committed Consumer, Queue,
+// or Schedule delivery batch on shardID.
+func (c *Coordinator) RecordDelivery(shardID ids.ShardID, origin queryprocessor.CommitOrigin, commitTime time.Time, tn keyspace.Tenant, count uint64) {
+	if s, ok := c.shards[shardID]; ok && s.tenant != nil {
+		s.tenant.recordDelivery(origin, commitTime, tn, count)
+	}
+}
+
+// RecordScheduleFire records emitted_event_count for an automatic Schedule
+// firing on shardID (attributed to the Global tenantless row).
+func (c *Coordinator) RecordScheduleFire(shardID ids.ShardID, origin queryprocessor.CommitOrigin, commitTime time.Time, count uint64) {
+	if s, ok := c.shards[shardID]; ok && s.tenant != nil {
+		s.tenant.recordScheduleFire(origin, commitTime, count)
+	}
+}
+
+// RecordWatchPhase1Tenant records the initial evaluation elapsed time and
+// scanned bytes of a Watch RPC on shardID without incrementing query_count.
+func (c *Coordinator) RecordWatchPhase1Tenant(shardID ids.ShardID, origin queryprocessor.SnapshotOrigin, tn keyspace.Tenant, period ids.StatsPeriodStart, elapsedUs, scanBytes uint64) {
+	if s, ok := c.shards[shardID]; ok && s.tenant != nil {
+		s.tenant.recordWatchPhase1(origin, tn, period, elapsedUs, scanBytes)
+	}
+}
+
+// RecordTenantTx records a transaction or DML job chunk delta on shardID.
+func (c *Coordinator) RecordTenantTx(shardID ids.ShardID, entry TenantTxEntry) {
+	if s, ok := c.shards[shardID]; ok && s.tenant != nil {
+		s.tenant.recordTx(entry)
+	}
+}
+
+// StartShard registers shardID's periodic background.Maintenance tasks. Calling
 // StartShard twice for the same shard is a no-op.
 func (c *Coordinator) StartShard(shardID ids.ShardID) {
 	s, ok := c.shards[shardID]
 	if !ok || c.executor == nil {
 		return
 	}
+	var wakeStmt, wakeTenant *background.Task
 	c.taskMu.Lock()
-	if _, exists := c.tasks[shardID]; exists {
-		c.taskMu.Unlock()
-		return
+	if _, exists := c.tasks[shardID]; !exists {
+		t := c.executor.Register("statement stats "+string(shardID), background.Maintenance, s.flushStep, c.stopOnFailure)
+		c.tasks[shardID] = t
+		wakeStmt = t
 	}
-	task := c.executor.Register("statement stats "+string(shardID), background.Maintenance, s.flushStep, c.stopOnFailure)
-	c.tasks[shardID] = task
+	if s.tenant != nil {
+		if _, exists := c.tenantTasks[shardID]; !exists {
+			t := c.executor.Register("tenant stats "+string(shardID), background.Maintenance, s.tenant.flushStep, c.stopOnFailure)
+			c.tenantTasks[shardID] = t
+			wakeTenant = t
+		}
+	}
 	c.taskMu.Unlock()
-	task.Wake()
+	if wakeStmt != nil {
+		wakeStmt.Wake()
+	}
+	if wakeTenant != nil {
+		wakeTenant.Wake()
+	}
 }
 
-// CloseShard stops and removes shardID's background task if running.
+// CloseShard stops and removes shardID's background tasks if running.
 func (c *Coordinator) CloseShard(shardID ids.ShardID) error {
 	c.taskMu.Lock()
 	task, ok := c.tasks[shardID]
 	if ok {
 		delete(c.tasks, shardID)
 	}
-	c.taskMu.Unlock()
-	if !ok {
-		return nil
+	ttask, tok := c.tenantTasks[shardID]
+	if tok {
+		delete(c.tenantTasks, shardID)
 	}
-	return task.Close()
+	c.taskMu.Unlock()
+	var err error
+	if ok {
+		err = errors.Join(err, task.Close())
+	}
+	if tok {
+		err = errors.Join(err, ttask.Close())
+	}
+	return err
 }
 
 // OnBecameLeader starts a fresh leadership term for shardID and wakes its
-// maintenance task if registered.
+// maintenance tasks if registered.
 func (c *Coordinator) OnBecameLeader(shardID ids.ShardID) {
 	s, ok := c.shards[shardID]
 	if !ok {
 		return
 	}
 	s.onBecameLeader()
+	if s.tenant != nil {
+		s.tenant.onBecameLeader()
+	}
 	c.taskMu.Lock()
 	task := c.tasks[shardID]
+	ttask := c.tenantTasks[shardID]
 	c.taskMu.Unlock()
 	if task != nil {
 		task.Wake()
+	}
+	if ttask != nil {
+		ttask.Wake()
 	}
 }
 
@@ -234,6 +326,9 @@ func (c *Coordinator) OnBecameLeader(shardID ids.ShardID) {
 func (c *Coordinator) OnSteppedDown(shardID ids.ShardID) {
 	if s, ok := c.shards[shardID]; ok {
 		s.onSteppedDown()
+		if s.tenant != nil {
+			s.tenant.onSteppedDown()
+		}
 	}
 }
 
@@ -243,17 +338,25 @@ func (c *Coordinator) OnSteppedDown(shardID ids.ShardID) {
 // the periods that ended while it was active.
 func (c *Coordinator) OnDiskTransition(gen diskmon.TransitionGen) {
 	for _, id := range c.order {
-		c.shards[id].onDiskTransition(gen)
+		s := c.shards[id]
+		s.onDiskTransition(gen)
+		if s.tenant != nil {
+			s.tenant.onDiskTransition(gen)
+		}
 	}
 }
 
 // PreApplyEntry notifies shardID before the State Machine applies entry lsn.
 // If muts matches the shard's in-flight flush, its deltas move to retired
 // tagged with lsn so concurrent readers at lsn-1 include them and readers at
-// lsn exclude them.
+// lsn exclude them. Any PURGE TENANT 0x25 range delete records non-revival
+// state and discards pending deltas for that tenant.
 func (c *Coordinator) PreApplyEntry(shardID ids.ShardID, lsn logentry.LSN, muts []logentry.Mutation) {
 	if s, ok := c.shards[shardID]; ok {
 		s.preApplyEntry(lsn, muts)
+		if s.tenant != nil {
+			s.tenant.preApplyEntry(lsn, muts)
+		}
 	}
 }
 
@@ -274,12 +377,54 @@ func (c *Coordinator) OpenStreams() ([]sysview.StatementStatsStream, error) {
 	return out, nil
 }
 
+// OpenTenantStreams opens ordered per-shard tenant_stats streams across all
+// shards with tenant stats enabled, filtered by ownsTenant from one ShardMap
+// epoch.
+func (c *Coordinator) OpenTenantStreams(ownsTenant func(ids.ShardID, keyspace.Tenant) bool) ([]sysview.TenantStatsStream, error) {
+	out := make([]sysview.TenantStatsStream, 0, len(c.order))
+	for _, id := range c.order {
+		s := c.shards[id]
+		if s.tenant == nil {
+			continue
+		}
+		shardID := id
+		owns := func(tn keyspace.Tenant) bool {
+			return ownsTenant == nil || ownsTenant(shardID, tn)
+		}
+		st, err := s.tenant.openStream(owns)
+		if err != nil {
+			for _, prev := range out {
+				err = errors.Join(err, prev.Close())
+			}
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	return out, nil
+}
+
 // Metrics returns leader-only osmia_statement_stats_* gauge values for every
 // shard currently led by this node.
 func (c *Coordinator) Metrics() []metrics.StatementStats {
 	out := make([]metrics.StatementStats, 0, len(c.order))
 	for _, id := range c.order {
 		if st, ok := c.shards[id].metricsSnapshot(); ok {
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+// TenantMetrics returns leader-only osmia_tenant_stats_* gauge values for
+// every data shard currently led by this node.
+func (c *Coordinator) TenantMetrics() []metrics.TenantStats {
+	out := make([]metrics.TenantStats, 0, len(c.order))
+	for _, id := range c.order {
+		s := c.shards[id]
+		if s.tenant == nil {
+			continue
+		}
+		if st, ok := s.tenant.metricsSnapshot(); ok {
 			out = append(out, st)
 		}
 	}

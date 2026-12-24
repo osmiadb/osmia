@@ -25,8 +25,10 @@ import (
 )
 
 type spyStatsRecorder struct {
-	mu      sync.Mutex
-	samples []StatementSample
+	mu            sync.Mutex
+	samples       []StatementSample
+	tenantQueries []TenantQuerySample
+	tenantTxs     []TenantTxSample
 }
 
 func (s *spyStatsRecorder) RecordStatement(sample StatementSample) {
@@ -35,10 +37,34 @@ func (s *spyStatsRecorder) RecordStatement(sample StatementSample) {
 	s.mu.Unlock()
 }
 
+func (s *spyStatsRecorder) RecordTenantQuery(sample TenantQuerySample) {
+	s.mu.Lock()
+	s.tenantQueries = append(s.tenantQueries, sample)
+	s.mu.Unlock()
+}
+
+func (s *spyStatsRecorder) RecordTenantTx(sample TenantTxSample) {
+	s.mu.Lock()
+	s.tenantTxs = append(s.tenantTxs, sample)
+	s.mu.Unlock()
+}
+
 func (s *spyStatsRecorder) all() []StatementSample {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]StatementSample(nil), s.samples...)
+}
+
+func (s *spyStatsRecorder) allTenantQueries() []TenantQuerySample {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]TenantQuerySample(nil), s.tenantQueries...)
+}
+
+func (s *spyStatsRecorder) allTenantTxs() []TenantTxSample {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]TenantTxSample(nil), s.tenantTxs...)
 }
 
 type discardStatsRows struct{}
@@ -172,6 +198,8 @@ func TestStatsRecorderMappingAndExclusions(t *testing.T) {
 func (s *spyStatsRecorder) reset() {
 	s.mu.Lock()
 	s.samples = nil
+	s.tenantQueries = nil
+	s.tenantTxs = nil
 	s.mu.Unlock()
 }
 
@@ -254,6 +282,9 @@ func TestStatsFenceReplayAndInteractiveAdmissionSuppressLeaks(t *testing.T) {
 	if got := spy.all(); len(got) != 0 {
 		t.Fatalf("rejected interactive FENCE TENANT REPLACE leaked samples: %+v", got)
 	}
+	if got := spy.allTenantTxs(); len(got) != 0 {
+		t.Fatalf("rejected interactive FENCE TENANT REPLACE leaked tenant txs: %+v", got)
+	}
 
 	// B-B11: Interactive statically known FENCE TENANT rejected with
 	// TENANT_FENCED during pre-execution admission must record 0 samples.
@@ -271,6 +302,9 @@ func TestStatsFenceReplayAndInteractiveAdmissionSuppressLeaks(t *testing.T) {
 	wantReason(t, "interactive FENCE TENANT rejected", err, reasons.TenantFenced)
 	if got := spy.all(); len(got) != 0 {
 		t.Fatalf("rejected interactive FENCE TENANT leaked samples: %+v", got)
+	}
+	if got := spy.allTenantTxs(); len(got) != 0 {
+		t.Fatalf("rejected interactive FENCE TENANT leaked tenant txs: %+v", got)
 	}
 }
 

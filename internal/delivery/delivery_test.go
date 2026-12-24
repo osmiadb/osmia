@@ -355,7 +355,20 @@ func TestDeliveryDecodesAndSkipsMissingEvent(t *testing.T) {
 			}, nil
 		}
 		ex := backgroundtest.New(t, clock.Real{})
-		svc := New(Config{Shards: fs, Executor: ex, StopOnFailure: func(err error) { t.Errorf("stop: %v", err) }})
+		type deliveredCall struct {
+			shardID    ids.ShardID
+			origin     logentry.LSN
+			deliveries int
+		}
+		var calls []deliveredCall
+		svc := New(Config{
+			Shards:        fs,
+			Executor:      ex,
+			StopOnFailure: func(err error) { t.Errorf("stop: %v", err) },
+			OnDelivered: func(shardID ids.ShardID, origin logentry.LSN, _ time.Time, deliveries []commitrequest.Delivery) {
+				calls = append(calls, deliveredCall{shardID: shardID, origin: origin, deliveries: len(deliveries)})
+			},
+		})
 		defer func() {
 			if err := svc.Stop(); err != nil {
 				t.Errorf("Stop: %v", err)
@@ -380,6 +393,9 @@ func TestDeliveryDecodesAndSkipsMissingEvent(t *testing.T) {
 		dt, hasTenant := d.Tenant.Get()
 		if d.Receipt != "live" || d.Seq != ids.StreamSeq(2) || !hasTenant || dt.TypeID != fakeTenantType || dt.TypeName != "public.tk" || dt.ID != "acme" || d.OrderingKey != "k1" || d.AckWait != 5*time.Second || d.MaxDeliver != 7 || len(d.Values) != 1 || d.Values[0].AsBytes() != "ok" {
 			t.Fatalf("unexpected delivery: %+v", d)
+		}
+		if len(calls) != 1 || calls[0].shardID != fakeGlobalShard || calls[0].origin != 1 || calls[0].deliveries != 2 {
+			t.Fatalf("OnDelivered calls = %+v, want [{shardID:%s origin:1 deliveries:2}]", calls, fakeGlobalShard)
 		}
 	})
 }

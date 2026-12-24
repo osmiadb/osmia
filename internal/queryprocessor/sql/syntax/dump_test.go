@@ -669,6 +669,8 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, "(on "+dump(n.On)+")")
 		}
 		list("drop-outbox", items...)
+	case *KillQuery:
+		list("kill-query", n.ID)
 	case *CreateRole:
 		items := []any{}
 		if n.IfNotExists {

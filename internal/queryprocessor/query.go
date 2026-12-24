@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
@@ -23,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // Query runs the query sql with the values params of its parameters, and
@@ -53,7 +55,7 @@ func (p *Processor) QueryPage(ctx context.Context, tn tenant.Key, sql string, pa
 // the fence_token whose digest is fence, or with none for the zero Digest.
 // A query of a tenant reads only when the fence of the tenant in its
 // snapshot lets it.
-func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap, pageSize uint32, pageToken string, out exec.Rows, cap auth.QueryCap) (exec.PageTokens, error) {
+func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap, pageSize uint32, pageToken string, out exec.Rows, cap auth.QueryCap) (tokens exec.PageTokens, retErr error) {
 	if err := cap.CheckTenant(tn); err != nil {
 		return exec.PageTokens{}, err
 	}
@@ -65,6 +67,14 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 	if err != nil {
 		return exec.PageTokens{}, err
 	}
+	ctx, h, err := registerInFlight(p, ctx, inflight.KindQuery, cap.Principal(), tn, requestTag(ctx), p.now(), initialShape([]*syntax.Parsed{parsed}))
+	if err != nil {
+		return exec.PageTokens{}, err
+	}
+	defer func() {
+		retErr = finalizeInFlight(h, retErr)
+		h.Close()
+	}()
 	req := newRequest(ctx, tn)
 	admission := slotgate.Counted
 	if isSystemBypassOnlyQuery(parsed.Statement) {
@@ -133,7 +143,14 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 func beginQuerySlot(slots *slotgate.Gate, mode slotgate.Admission) (func(), error) {
 	switch mode {
 	case slotgate.Bypass:
-		return slots.BeginSlot(slotgate.Bypass)
+		release, atCapacity, err := slots.BeginBypass()
+		if err != nil {
+			return nil, err
+		}
+		if atCapacity && testport.Enabled {
+			testport.Scene(testport.QuerySlotBypassed)
+		}
+		return release, nil
 	case slotgate.Counted:
 		if err := slots.Begin(slotgate.KindQuery); err != nil {
 			return nil, err

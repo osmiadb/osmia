@@ -756,8 +756,7 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 	},
 	KillQuery: stmtControlSpec{
 		adminOnly: true,
-		wantOK:    connect.CodeUnimplemented,
-		runSQL:    func(*testing.T, *authMatrixEnv) string { return "KILL QUERY 'q1'" },
+		runSQL:    func(*testing.T, *authMatrixEnv) string { return "KILL QUERY '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'" },
 	},
 	KillWatch: stmtControlSpec{
 		adminOnly: true,
@@ -876,7 +875,7 @@ var authMatrixViews = systemviews.NewTable(systemviews.Cases[authMatrixViewSpec]
 	Schedules:        authMatrixViewSpec{built: true, category: "1A", mode2: true},
 	ScheduleStats:    authMatrixViewSpec{built: true, category: "2", mode2: true},
 	Jobs:             authMatrixViewSpec{built: false, category: "4", mode1: true, mode2: true, mode3: true},
-	Queries:          authMatrixViewSpec{built: false, category: "2", mode2: true},
+	Queries:          authMatrixViewSpec{built: true, category: "2", mode2: true},
 	Watches:          authMatrixViewSpec{built: false, category: "2", mode2: true},
 	StatementStats:   authMatrixViewSpec{built: false, category: "2", mode2: true},
 	TenantStats:      authMatrixViewSpec{built: false, category: "3B", mode3: true},
@@ -1554,8 +1553,8 @@ func TestAuthPrivilegeMatrixSystemViewsTN3(t *testing.T) {
 			}
 		})
 	}
-	if builtCount != 29 {
-		t.Errorf("authMatrixViews reports %d built views, want 29", builtCount)
+	if builtCount != 30 {
+		t.Errorf("authMatrixViews reports %d built views, want 30", builtCount)
 	}
 }
 

@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
@@ -246,7 +247,15 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	return p.executeTxLocal(ctx, tn, br, hasDDL, targetShard, key)
 }
 
-func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchRun, hasDDL bool, targetShard ids.ShardID, key *Idempotency) ([]exec.Result, TxMeta, error) {
+func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchRun, hasDDL bool, targetShard ids.ShardID, key *Idempotency) (results []exec.Result, meta TxMeta, retErr error) {
+	ctx, h, err := registerInFlight(p, ctx, inflight.KindBatchTx, b.auth.principal(), tn, requestTag(ctx), p.now(), initialShape(b.parsed))
+	if err != nil {
+		return nil, TxMeta{}, err
+	}
+	defer func() {
+		retErr = finalizeInFlight(h, retErr)
+		h.Close()
+	}()
 	if err := p.slots.Begin(slotgate.KindBatch); err != nil {
 		return nil, TxMeta{}, err
 	}
@@ -279,11 +288,11 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchR
 		}
 		b.key = &keyOfBatch{Idempotency: *key, record: k, kind: kind, fence: b.fence}
 	}
-	results, err := p.runBatch(ctx, b)
+	results, err = p.runBatch(ctx, b)
 	if err != nil {
 		return nil, TxMeta{}, err
 	}
-	meta := TxMeta{DDL: hasDDL, CatalogVersion: b.catalogVersion}
+	meta = TxMeta{DDL: hasDDL, CatalogVersion: b.catalogVersion}
 	if b.key != nil && b.key.replayed {
 		return nil, meta, nil
 	}
@@ -812,7 +821,12 @@ func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead 
 		b.reuse = make([]reusedPlan, len(b.steps))
 	}
 	binder := newStepBinder(b.steps)
+	h, hasHandle := inflight.LookupHandle(ctx)
 	for i, s := range b.steps {
+		if hasHandle && b.parsed[i] != nil && b.parsed[i].Statement != nil {
+			shape := syntax.StatementShapeOf(b.parsed[i])
+			h.SetStatement(shape.Statement, shape.Truncated)
+		}
 		if i == 0 && first != nil {
 			b.privs = append(b.privs, firstAuth.privs...)
 			if firstAuth.nonLifecycle {

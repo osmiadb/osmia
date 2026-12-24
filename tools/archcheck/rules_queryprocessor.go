@@ -6,6 +6,7 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/internal/diskfull",
 			"queryprocessor/internal/holdcounter",
 			"queryprocessor/internal/idempotency",
+			"queryprocessor/internal/inflight",
 			"queryprocessor/internal/interactive",
 			"queryprocessor/internal/keyroute",
 			"queryprocessor/internal/multiview",
@@ -179,6 +180,13 @@ var queryprocessorComponents = map[string]Component{
 		},
 	},
 	"queryprocessor/internal/holdcounter": {},
+	"queryprocessor/internal/inflight": {
+		MayUse: []string{
+			"queryprocessor/authz",
+			"queryprocessor/sql/syntax",
+			"queryprocessor/types/tenant",
+		},
+	},
 	"queryprocessor/internal/pendingaudit": {
 		MayUse: []string{
 			"format/logentry",

@@ -74,7 +74,8 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 		want   reasons.Error
 	}{
 		{"ALTER CLUSTER", "ALTER CLUSTER", nil, reasons.Unimplemented},
-		{"KILL QUERY with a parameter", "KILL QUERY $p1", id, reasons.Unimplemented},
+		{"KILL QUERY with a non-UUID parameter", "KILL QUERY $p1", id, reasons.TypeMismatch},
+		{"KILL QUERY with a valid UUID", "KILL QUERY '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, reasons.Error{}},
 		{"PAUSE OUTBOX with a parameter that the statement does not have", "PAUSE OUTBOX", id, reasons.InvalidRequest},
 		{"DROP OUTBOX with a parameter that the statement does not have", "DROP OUTBOX TO GLOBAL", id, reasons.InvalidRequest},
 		{"DROP OUTBOX without the shards of a node", "DROP OUTBOX FROM GLOBAL", nil, reasons.Unimplemented},
@@ -84,6 +85,12 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 		{"DDL", "DROP TABLE t", nil, reasons.InvalidRequest},
 	} {
 		_, err := l.Control(t.Context(), c.sql, c.params, internalcap.MintLoopbackControl())
+		if c.want == (reasons.Error{}) {
+			if err != nil {
+				t.Errorf("Control of %s = %v, want nil", c.name, err)
+			}
+			continue
+		}
 		wantReason(t, "Control of "+c.name, err, c.want)
 	}
 }

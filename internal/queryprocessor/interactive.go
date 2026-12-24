@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
@@ -62,7 +63,7 @@ const (
 )
 
 // Transaction runs one interactive transaction on the shard owning b.Tenant.
-func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interactive) (End, error)) error {
+func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interactive) (End, error)) (retErr error) {
 	if err := b.Cap.CheckTenant(b.Tenant); err != nil {
 		return err
 	}
@@ -84,7 +85,15 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 			owner = sp
 		}
 	}
-	return interactive.Run(ctx, owner.interactiveDeps(), interactive.Begin{
+	ctx, h, err := registerInFlight(owner, ctx, inflight.KindInteractiveTx, b.Cap.Principal(), b.Tenant, b.Tag, owner.now(), opt.None[syntax.Shape]())
+	if err != nil {
+		return err
+	}
+	defer func() {
+		retErr = finalizeInFlight(h, retErr)
+		h.Close()
+	}()
+	return interactive.Run(ctx, owner.interactiveDeps(h), interactive.Begin{
 		Tenant:      b.Tenant,
 		Key:         b.Key,
 		ReadOnly:    b.ReadOnly,
@@ -98,7 +107,7 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 
 var errInteractiveDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT, of INSERT INTO dead_letters(), or of TRIGGER SCHEDULE in an interactive transaction cannot read _seq, _emitted_at, _visible_at, _dead_lettered_at, _caused_by, or _scheduled_at without AT, whose values the commit gives; send the statement in ExecuteTx to read them")
 
-func (p *Processor) interactiveDeps() interactive.Deps[Step] {
+func (p *Processor) interactiveDeps(h *inflight.Handle) interactive.Deps[Step] {
 	return interactive.Deps[Step]{
 		Kind:              slotgate.KindInteractive,
 		CatchUpShard:      p.sharedRefs.CommitCatchUpShard(),
@@ -147,6 +156,10 @@ func (p *Processor) interactiveDeps() interactive.Deps[Step] {
 		DiskFull:    p.diskFull,
 		RunStep:     p.runInteractiveStep,
 		TxCommitted: func() { p.metrics.TxCommitted(kindInteractive) },
+		OnIdle:      func() { h.SetState(inflight.ExecIdle) },
+		OnRunning:   func() { h.SetState(inflight.ExecRunning) },
+		OnEnd:       func(err error) { _ = finalizeInFlight(h, err) },
+		MapErr:      h.MapErr,
 	}
 }
 
@@ -160,6 +173,10 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 	}
 	if err != nil {
 		return exec.Result{}, err
+	}
+	if h, ok := inflight.LookupHandle(tx.Account().Request().Context()); ok {
+		shape := syntax.StatementShapeOf(parsed)
+		h.SetStatement(shape.Statement, shape.Truncated)
 	}
 	var page exec.PageRequest
 	if s.PageSize > 0 {

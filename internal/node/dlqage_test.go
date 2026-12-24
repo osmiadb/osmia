@@ -36,6 +36,7 @@ func TestTheSecondDeadLetterDeadlineThatPassesDuringThePassRuns(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				clk, hooked := hookedClock()
 				n, ex := steppedNode(t, hooked)
+				registerTestTenantType(t, n)
 				first, second := c.tenants(t)
 				sh := shardOf(n, first)
 				def := tenantStream()

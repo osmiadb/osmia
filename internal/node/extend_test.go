@@ -100,6 +100,7 @@ func typedQueue() catalog.Queue {
 func TestExtendChecksItsTargetBeforeItsReceipt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		registerTestTenantType(t, n)
 		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
 		createConsumer(t, n, "w", def, "jobs", consumerDef())
@@ -147,6 +148,7 @@ func TestExtendChecksItsTargetBeforeItsReceipt(t *testing.T) {
 func TestExtendMovesTheDeadlineOfTheDelivery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		registerTestTenantType(t, n)
 		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
 		createConsumer(t, n, "w", def, "jobs", consumerDef())
@@ -246,6 +248,7 @@ func otherShardTenants(t *testing.T) (string, string) {
 func TestAWorkerWithNoTenantGetsTheEventsOfEveryTenant(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		registerTestTenantType(t, n)
 		def := testStream()
 		def.Schema = tenantSchema()
 		def.ID = createStream(t, n, "jobs", *def)
@@ -291,6 +294,7 @@ func TestAWorkerWithNoTenantGetsTheEventsOfEveryTenant(t *testing.T) {
 func TestTheLeasesOfAQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		registerTestTenantType(t, n)
 		q := testQueueDef()
 		q.Schema = withPayload(tenantSchema())
 		q.MaxInflight, q.MaxInflightPerTenant = opt.None[uint64](), opt.Some[uint64](16)

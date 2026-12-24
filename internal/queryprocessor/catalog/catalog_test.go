@@ -3,9 +3,12 @@ package catalog
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // state is a state of the catalog in memory, which counts its reads.
@@ -171,8 +174,11 @@ func TestVersionLazyCachesRetryAfterScanErrorAndCacheZeroValues(t *testing.T) {
 	if _, err := v.TenantTypeIDs(scan); !errors.Is(err, context.Canceled) {
 		t.Fatalf("first TenantTypeIDs err = %v, want context.Canceled", err)
 	}
-	if calls != 3 {
-		t.Fatalf("failed scans called %d times, want 3", calls)
+	if _, err := v.TenantTypeNames(scan); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first TenantTypeNames err = %v, want context.Canceled", err)
+	}
+	if calls != 4 {
+		t.Fatalf("failed scans called %d times, want 4", calls)
 	}
 
 	failErr = nil
@@ -185,7 +191,10 @@ func TestVersionLazyCachesRetryAfterScanErrorAndCacheZeroValues(t *testing.T) {
 	if ids, err := v.TenantTypeIDs(scan); err != nil || len(ids) != 0 {
 		t.Fatalf("retry TenantTypeIDs = (%v, %v), want (empty, nil)", ids, err)
 	}
-	wantRetryCalls := 3 + len(SizeSpans()) + 2
+	if names, err := v.TenantTypeNames(scan); err != nil || len(names) != 0 {
+		t.Fatalf("retry TenantTypeNames = (%v, %v), want (empty, nil)", names, err)
+	}
+	wantRetryCalls := 4 + len(SizeSpans()) + 3
 	if calls != wantRetryCalls {
 		t.Fatalf("retry scans called %d times, want %d", calls, wantRetryCalls)
 	}
@@ -200,7 +209,81 @@ func TestVersionLazyCachesRetryAfterScanErrorAndCacheZeroValues(t *testing.T) {
 	if ids, err := v.TenantTypeIDs(scan); err != nil || len(ids) != 0 {
 		t.Fatalf("cached TenantTypeIDs = (%v, %v), want (empty, nil)", ids, err)
 	}
+	if names, err := v.TenantTypeNames(scan); err != nil || len(names) != 0 {
+		t.Fatalf("cached TenantTypeNames = (%v, %v), want (empty, nil)", names, err)
+	}
 	if calls != wantRetryCalls {
 		t.Fatalf("cached reads called scan %d times total, want %d", calls, wantRetryCalls)
+	}
+}
+
+func TestVersionTenantTypeNamesCachesPerVersion(t *testing.T) {
+	const typeID ObjectID = 7
+	nsDesc, err := EncodeDescriptor(&Namespace{ID: PublicID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nsTarget, err := EncodeNameTarget(NameTarget{Kind: KindNamespace, ID: PublicID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	typeDesc, err := EncodeDescriptor(&NominalType{ID: typeID, Base: types.Of(types.String), IsTenant: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	typeTarget, err := EncodeNameTarget(NameTarget{Kind: KindType, ID: typeID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv := map[string][]byte{
+		string(DescriptorKey(PublicID)):          nsDesc,
+		string(NameKey(NoNamespace, PublicName)): nsTarget,
+		string(DescriptorKey(typeID)):            typeDesc,
+		string(NameKey(PublicID, "org_id")):      typeTarget,
+	}
+	var keys []string
+	for k := range kv {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	calls := 0
+	var scan Scan = func(lower, upper []byte, fn func(key, value []byte) error) error {
+		calls++
+		for _, k := range keys {
+			if k >= string(lower) && (upper == nil || k < string(upper)) {
+				if err := fn([]byte(k), kv[k]); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	vs := NewVersions()
+	v := vs.Take(4)
+	defer vs.Release(v)
+
+	got1, err := v.TenantTypeNames(scan)
+	if err != nil {
+		t.Fatalf("first TenantTypeNames: %v", err)
+	}
+	if calls == 0 {
+		t.Fatal("first TenantTypeNames did not scan")
+	}
+	afterFirst := calls
+	if got := got1[ids.TenantTypeID(typeID)].String(); got != "public.org_id" {
+		t.Fatalf("first TenantTypeNames[%d] = %q, want public.org_id", typeID, got)
+	}
+
+	got2, err := v.TenantTypeNames(scan)
+	if err != nil {
+		t.Fatalf("second TenantTypeNames: %v", err)
+	}
+	if calls != afterFirst {
+		t.Fatalf("second TenantTypeNames scanned %d times, want 0", calls-afterFirst)
+	}
+	if got := got2[ids.TenantTypeID(typeID)].String(); got != "public.org_id" {
+		t.Fatalf("second TenantTypeNames[%d] = %q, want public.org_id", typeID, got)
 	}
 }

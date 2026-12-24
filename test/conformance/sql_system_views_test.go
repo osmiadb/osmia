@@ -328,7 +328,7 @@ func TestEachSystemViewAnswersInTheModesOfItsKind(t *testing.T) {
 				systemviews.Schemas, systemviews.Types, systemviews.Tables, systemviews.TableStats, systemviews.Columns,
 				systemviews.Constraints, systemviews.Links, systemviews.Indexes, systemviews.Streams, systemviews.StreamStats,
 				systemviews.Queues, systemviews.QueueStats, systemviews.Consumers, systemviews.ConsumerStats, systemviews.Schedules,
-				systemviews.Server, systemviews.TableTenants, systemviews.StreamTenants, systemviews.QueueTenants, systemviews.ConsumerTenants,
+				systemviews.Server, systemviews.Queries, systemviews.TableTenants, systemviews.StreamTenants, systemviews.QueueTenants, systemviews.ConsumerTenants,
 				systemviews.TenantFences, systemviews.Outbox,
 			} {
 				sql := "SELECT * FROM " + v.String() + " LIMIT 0"

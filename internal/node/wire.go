@@ -32,6 +32,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
@@ -119,6 +120,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		memory:           memory,
 		colCache:         colCache,
 		catalogs:         catalog.NewVersions(),
+		inFlight:         queryprocessor.NewInFlightRegistry(),
 		shards:           shards,
 		byID:             byID,
 		meta:             byID[shardmap.MetaID],

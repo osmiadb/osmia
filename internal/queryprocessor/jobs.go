@@ -12,8 +12,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
-	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
@@ -68,13 +68,12 @@ func (p *Processor) StartJob(ctx context.Context, tn tenant.Key, fence fencetoke
 	case p.sharedRefs.IsMultiShard():
 		target = p.router.Global()
 	}
-	req := newRequest(ctx, tn)
 	if target != nil {
 		if sp, ok := target.Processor(); ok && sp != p {
-			return sp.checkJob(ctx, req, fence, parsed, params, targetShard, cap)
+			return sp.checkJob(ctx, tn, fence, parsed, params, targetShard, cap)
 		}
 	}
-	return p.checkJob(ctx, req, fence, parsed, params, targetShard, cap)
+	return p.checkJob(ctx, tn, fence, parsed, params, targetShard, cap)
 }
 
 // metaJob reports whether the Meta Shard registers the job of j.
@@ -105,11 +104,20 @@ func checkJobRequest(j *syntax.StartJob, paramsList []*syntax.Param, tn tenant.K
 
 // checkJob binds the parsed statement of START JOB with the named
 // parameters params on the last committed state of the shard targetShard,
-// whose processor p is, after it checked the fence of the tenant of req in
+// whose processor p is, after it checked the fence of the tenant tn in
 // that state with the digest fence of the fence_token of the request. It
 // fails with the error of the fence or of the bind, or with UNIMPLEMENTED
 // when the statement binds.
-func (p *Processor) checkJob(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, targetShard ids.ShardID, cap auth.JobCap) error {
+func (p *Processor) checkJob(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, targetShard ids.ShardID, cap auth.JobCap) (retErr error) {
+	ctx, h, err := registerInFlight(p, ctx, inflight.KindQuery, cap.Principal(), tn, requestTag(ctx), p.now(), initialShape([]*syntax.Parsed{parsed}))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		retErr = finalizeInFlight(h, retErr)
+		h.Close()
+	}()
+	req := newRequest(ctx, tn)
 	if err := p.slots.Begin(slotgate.KindQuery); err != nil {
 		return err
 	}

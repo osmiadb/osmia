@@ -307,6 +307,7 @@ func allStmtTypes() []reflect.Type {
 		reflect.TypeFor[*PauseOutbox](),
 		reflect.TypeFor[*PauseBackground](),
 		reflect.TypeFor[*DropOutbox](),
+		reflect.TypeFor[*KillQuery](),
 		reflect.TypeFor[*CreateSchedule](),
 		reflect.TypeFor[*AlterSchedule](),
 		reflect.TypeFor[*DropSchedule](),

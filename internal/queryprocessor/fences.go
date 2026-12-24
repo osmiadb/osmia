@@ -129,14 +129,18 @@ func (p *Processor) tenantTypeName(id ids.TenantTypeID) (dberr.Ident, error) {
 	if err != nil {
 		return dberr.Ident{}, snapshots.StateStopped()
 	}
-	names, err := catalog.Scan(v.Scan).TenantTypeNames()
-	err = errors.Join(err, v.Close())
+	cv := p.catalogs.Take(v.CatalogVersion())
+	names, err := cv.TenantTypeNames(v.Scan)
+	p.catalogs.Release(cv)
+	if cerr := v.Close(); cerr != nil {
+		return dberr.Ident{}, errors.Join(err, cerr)
+	}
 	if err != nil {
 		return dberr.Ident{}, err
 	}
 	name, ok := names[id]
 	if !ok {
-		return dberr.Ident{}, errors.New("the tenant type of the request has no name in the catalog")
+		return dberr.Ident{}, dberr.New(reasons.ObjectNotFound, "the tenant type does not exist", dberr.Field(reasons.MetadataObjectType, catalog.ObjectNominalType))
 	}
 	return name, nil
 }

@@ -569,6 +569,8 @@ func (p *parser) statement() Statement {
 		return pauseBackground(p)
 	case isWord(t, "DROP") && isWord(p.peekAt(1), "OUTBOX"):
 		return p.dropOutbox()
+	case isWord(t, "KILL") && isWord(p.peekAt(1), "QUERY"):
+		return parseKillQuery(p)
 	case isWord(t, "PAUSE") && p.controlObject() != 0:
 		return p.pause(p.controlObject())
 	case isWord(t, "RESUME") && p.controlObject() != 0:

@@ -62,6 +62,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"uuid"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
@@ -201,6 +202,34 @@ type Server struct {
 	// TokenIssuerStats returns the node-local JWKS fetch status rows for
 	// registered token issuers. It is nil when no JWKS manager is attached.
 	TokenIssuerStats func() []TokenIssuerStat
+	// Queries returns the node-local running queries and transactions for
+	// system.queries, already ordered by (started_at, id). It is nil when no
+	// registry is attached.
+	Queries func() []QueryStat
+}
+
+// QueryTenant pairs a tenant key with the snapshot tenant type name recorded
+// when the query started.
+type QueryTenant struct {
+	Key      tenant.Key
+	TypeName string
+}
+
+// QueryStat is one node-local running query or transaction row for
+// system.queries.
+type QueryStat struct {
+	ID                 uuid.UUID
+	Kind               string
+	Tenant             opt.Val[QueryTenant]
+	Tag                opt.Val[ids.Tag]
+	RoleNames          []string
+	TokenName          opt.Val[string]
+	TokenIssuerName    opt.Val[string]
+	Subject            opt.Val[string]
+	StartedAt          time.Time
+	State              string
+	Statement          opt.Val[string]
+	StatementTruncated bool
 }
 
 // TokenIssuerStat is one node-local JWKS fetch status row for
@@ -348,7 +377,7 @@ func (handlers) Jobs(systemviews.View) systemviews.Reader[*Context, systemviews.
 }
 
 func (handlers) Queries(systemviews.View) systemviews.Reader[*Context, systemviews.QueriesRow[types.Value]] {
-	return nil
+	return readQueries
 }
 
 func (handlers) Watches(systemviews.View) systemviews.Reader[*Context, systemviews.WatchesRow[types.Value]] {

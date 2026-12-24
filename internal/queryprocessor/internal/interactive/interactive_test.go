@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
@@ -20,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -134,6 +136,7 @@ func TestSessionExpireSkipsWhenLockedAndEndsOnce(t *testing.T) {
 	var it Session[struct{}]
 	it.deps.Slots = gates
 	it.deps.Kind = slotgate.KindInteractive
+	it.deps.OnEnd = func(error) {}
 	reg := snapshots.NewRegistry(func() time.Time { return time.Unix(10, 0) })
 	cats := catalog.NewVersions()
 	h := snapshots.OpenHandle(&stubView{lsn: 1, catVer: 1}, reg, time.Unix(10, 0), cats)
@@ -206,4 +209,99 @@ func TestRecordStepAuthDeduplicatesPrivilegesAndAuditsWithoutLimit(t *testing.T)
 	if expanded[1001].Statement.String() != "FENCE TENANT" {
 		t.Fatalf("expanded[1001] = %q, want FENCE TENANT", expanded[1001].Statement.String())
 	}
+}
+
+func TestSessionMapsErrorsViaCallbackNotContextCause(t *testing.T) {
+	newSession := func(t *testing.T, mapFn func(error) error, runStep func() error, commitErr error) (*Session[struct{}], *[]string) {
+		t.Helper()
+		ctx, cancel := context.WithCancelCause(t.Context())
+		cancel(dberr.New(reasons.Unauthenticated, "evicted"))
+		gates := slotgate.New(func(slotgate.Kind, int) {})
+		if err := gates.Begin(slotgate.KindInteractive); err != nil {
+			t.Fatal(err)
+		}
+		reg := snapshots.NewRegistry(func() time.Time { return time.Unix(10, 0) })
+		cats := catalog.NewVersions()
+		h := snapshots.OpenHandle(&stubView{lsn: 1, catVer: 1}, reg, time.Unix(10, 0), cats)
+		var events []string
+		it := &Session[struct{}]{
+			ctx:       ctx,
+			tx:        txn.New(h, nil, account.NewRequest(ctx, tenant.Key{}, account.User)),
+			admission: admitOwn{},
+			deps: Deps[struct{}]{
+				Kind:              slotgate.KindInteractive,
+				CatchUpShard:      opt.None[ids.ShardID](),
+				Wall:              nil,
+				Clock:             nil,
+				Saver:             nil,
+				Fences:            nil,
+				Slots:             gates,
+				Snapshots:         nil,
+				SharedRefs:        nil,
+				Keys:              nil,
+				Records:           nil,
+				ConfirmedSnapshot: nil,
+				CatchUpRequested:  nil,
+				CatchUpCatalog:    nil,
+				NewTx:             nil,
+				NewTxCustomShared: nil,
+				CommitTx: func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth) error {
+					return commitErr
+				},
+				PeekReplayAuth: nil,
+				VerifyCommitAuth: func(context.Context, authz.Principal, tenant.Key, logentry.LSN, []idempotency.PrivilegeEntry, bool) error {
+					return nil
+				},
+				FenceError: nil,
+				DiskFull:   nil,
+				RunStep: func(*txn.Tx, int, struct{}, bool, StepHooks) (exec.Result, error) {
+					return exec.Result{}, runStep()
+				},
+				TxCommitted: func() {},
+				OnIdle:      func() { events = append(events, "idle") },
+				OnRunning:   func() { events = append(events, "running") },
+				OnEnd:       func(error) { events = append(events, "end") },
+				MapErr:      mapFn,
+			},
+		}
+		return it, &events
+	}
+
+	t.Run("Execute does not rewrite context.Canceled to UNAUTHENTICATED", func(t *testing.T) {
+		mapped := 0
+		it, _ := newSession(t, func(err error) error {
+			mapped++
+			return err
+		}, func() error { return context.Canceled }, nil)
+		_, err := it.Execute(struct{}{})
+		if !errors.Is(err, context.Canceled) || mapped != 1 {
+			t.Fatalf("Execute = (%v, mapped=%d), want (context.Canceled, 1)", err, mapped)
+		}
+	})
+
+	t.Run("commit does not rewrite context.Canceled to UNAUTHENTICATED", func(t *testing.T) {
+		mapped := 0
+		it, _ := newSession(t, func(err error) error {
+			mapped++
+			return err
+		}, func() error { return nil }, context.Canceled)
+		err := it.commit(it.ctx)
+		if !errors.Is(err, context.Canceled) || mapped != 1 {
+			t.Fatalf("commit = (%v, mapped=%d), want (context.Canceled, 1)", err, mapped)
+		}
+	})
+
+	t.Run("fail routes error through MapErr", func(t *testing.T) {
+		sentinel := errors.New("mapped")
+		it, _ := newSession(t, func(err error) error {
+			if errors.Is(err, context.Canceled) {
+				return sentinel
+			}
+			return err
+		}, func() error { return nil }, nil)
+		err := it.fail(context.Canceled)
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("fail = %v, want sentinel", err)
+		}
+	})
 }

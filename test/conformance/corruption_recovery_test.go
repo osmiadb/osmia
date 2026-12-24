@@ -27,6 +27,23 @@ func flipByteInFile(t *testing.T, path string, at int) {
 	}
 }
 
+func largestFile(t *testing.T, paths []string) string {
+	t.Helper()
+	var bestPath string
+	var bestSize int64 = -1
+	for _, p := range paths {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Size() > bestSize || (fi.Size() == bestSize && p < bestPath) {
+			bestPath = p
+			bestSize = fi.Size()
+		}
+	}
+	return bestPath
+}
+
 func TestSingleNodeCorruptionRecovery(t *testing.T) {
 	parallel(t)
 
@@ -70,18 +87,29 @@ func TestSingleNodeCorruptionRecovery(t *testing.T) {
 		t.Fatalf("source server exit = %d, want 0", code)
 	}
 
+	type corruptMode int
+	const (
+		corruptAll corruptMode = iota
+		corruptLargest
+		corruptTail
+	)
 	targets := []struct {
 		name    string
 		glob    string
-		atTail  bool
+		mode    corruptMode
 		trigger func(t *testing.T, cl *client)
 	}{
 		{
 			name: "sstable",
 			glob: filepath.Join("shards", "global", "kv", "*.data"),
+			mode: corruptLargest,
 			trigger: func(t *testing.T, rcl *client) {
 				// Filter on the primary key so the scan reads KV SSTables rather than the columnar projection.
 				got, _ := rcl.query(t, &osmiav1.QueryRequest{Sql: "SELECT count(*) FROM cp_g WHERE id >= 1"})
+				if got.code == 0 {
+					// Primary key and INDEX (k) entries can reside in separate SSTables.
+					got, _ = rcl.query(t, &osmiav1.QueryRequest{Sql: "SELECT k FROM cp_g WHERE k >= 1 ORDER BY k"})
+				}
 				if got.code == 0 {
 					t.Error("expected query against corrupt SSTable to fail")
 				}
@@ -90,6 +118,7 @@ func TestSingleNodeCorruptionRecovery(t *testing.T) {
 		{
 			name: "cpart",
 			glob: filepath.Join("shards", "*", "columnar", "*.cpart"),
+			mode: corruptAll,
 			trigger: func(t *testing.T, rcl *client) {
 				got, _ := rcl.query(t, &osmiav1.QueryRequest{Sql: "SELECT k, count(*) AS c, sum(v) AS s, max(f) AS m, count(s) AS n, max(ts) AS t FROM cp_g GROUP BY k"})
 				if got.code == 0 {
@@ -100,6 +129,7 @@ func TestSingleNodeCorruptionRecovery(t *testing.T) {
 		{
 			name: "seg",
 			glob: ".seg",
+			mode: corruptAll,
 			trigger: func(t *testing.T, rcl *client) {
 				got, _ := rcl.query(t, &osmiav1.QueryRequest{Sql: "SELECT body FROM rec_s"})
 				if got.code == 0 {
@@ -108,9 +138,9 @@ func TestSingleNodeCorruptionRecovery(t *testing.T) {
 			},
 		},
 		{
-			name:   "tail_wal",
-			glob:   filepath.Join("wal", "*.wal"),
-			atTail: true,
+			name: "tail_wal",
+			glob: filepath.Join("wal", "*.wal"),
+			mode: corruptTail,
 		},
 	}
 
@@ -136,7 +166,14 @@ func TestSingleNodeCorruptionRecovery(t *testing.T) {
 				t.Fatalf("no files matching %s in %s (err=%v)", tc.glob, corruptDir, err)
 			}
 			slices.Sort(matches)
-			if tc.atTail {
+			switch tc.mode {
+			case corruptAll:
+				for _, target := range matches {
+					flipByteInFile(t, target, -1)
+				}
+			case corruptLargest:
+				flipByteInFile(t, largestFile(t, matches), -1)
+			case corruptTail:
 				// Re-seed WAL tail corruption cleanly via existing helper on the copied dir.
 				target := matches[len(matches)-1]
 				b, rerr := os.ReadFile(target)
@@ -144,10 +181,6 @@ func TestSingleNodeCorruptionRecovery(t *testing.T) {
 					t.Fatal(rerr)
 				}
 				flipByteInFile(t, target, max(0, len(b)-10))
-			} else {
-				for _, target := range matches {
-					flipByteInFile(t, target, -1)
-				}
 			}
 
 			if tc.trigger == nil {

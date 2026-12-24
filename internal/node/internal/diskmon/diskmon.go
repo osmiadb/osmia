@@ -143,11 +143,12 @@ type Monitor struct {
 	diskFull     atomic.Bool
 	diskSpaceLow atomic.Bool
 
-	// mu is a leaf lock protecting ring, state transition flags, and onRecover.
+	// mu is a leaf lock protecting ring, state transition flags, onEnter, and onRecover.
 	mu        sync.Mutex
 	ring      sampleRing
 	wasFull   bool
 	wasLow    bool
+	onEnter   []func()
 	onRecover []func()
 }
 
@@ -189,6 +190,17 @@ func (m *Monitor) Close() error {
 		return fmt.Errorf("close the background task %s: %w", taskName, err)
 	}
 	return nil
+}
+
+// OnEnter registers fn to run after mu is released whenever the monitor
+// transitions into DISK_FULL.
+func (m *Monitor) OnEnter(fn func()) {
+	if fn == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onEnter = append(m.onEnter, fn)
+	m.mu.Unlock()
 }
 
 // OnRecover registers fn to run after mu is released whenever the monitor
@@ -286,7 +298,7 @@ func (m *Monitor) refresh() error {
 		enteredFull, exitedFull bool
 		enteredLow, exitedLow   bool
 		avail, stop             uint64
-		recoverCbs              []func()
+		enterCbs, recoverCbs    []func()
 		statErr                 error
 	)
 	m.mu.Lock()
@@ -332,6 +344,9 @@ func (m *Monitor) refresh() error {
 		exitedLow = m.wasLow && !low
 		m.wasFull = full
 		m.wasLow = low
+		if enteredFull {
+			enterCbs = slices.Clone(m.onEnter)
+		}
 		if exitedFull {
 			recoverCbs = slices.Clone(m.onRecover)
 		}
@@ -354,6 +369,11 @@ func (m *Monitor) refresh() error {
 		}
 		if exitedLow {
 			m.logger.Log(ctx, events.DiskSpaceRecovered(avail, stop))
+		}
+	}
+	if enteredFull {
+		for _, cb := range enterCbs {
+			cb()
 		}
 	}
 	if exitedFull {

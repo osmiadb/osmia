@@ -158,7 +158,15 @@ func testRolePut(t *testing.T, name string, members ...string) AuthWrite {
 	slices.SortFunc(memberOf, func(a, b authz.RoleName) int {
 		return strings.Compare(a.String(), b.String())
 	})
-	val, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: rn, BuiltIn: false, MemberOf: memberOf})
+	var h uint64 = 14695981039346656037
+	for _, b := range []byte(name) {
+		h ^= uint64(b)
+		h *= 1099511628211
+	}
+	if h == 0 {
+		h = 1
+	}
+	val, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: rn, BuiltIn: false, MemberOf: memberOf, RoleID: opt.Some(ids.ObjectID(h))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -748,6 +756,27 @@ func TestCheckRowWritesAuthPositive(t *testing.T) {
 			},
 			wantTokAlloc: true,
 		},
+	}
+	roles := []struct {
+		name      string
+		modelMut  func(*Model)
+		sqls      []string
+		auth      []AuthWrite
+		wantAlloc bool
+	}{
+		{name: "create_role_allocates", sqls: []string{"CREATE ROLE r_new"}, auth: []AuthWrite{testRolePut(t, "r_new")}, wantAlloc: true},
+		{name: "create_role_if_not_exists_existing_noop", modelMut: seedR1, sqls: []string{"CREATE ROLE IF NOT EXISTS r1"}, auth: nil, wantAlloc: false},
+	}
+	for _, tc := range roles {
+		t.Run(tc.name, func(t *testing.T) {
+			vs, b := runAuthCheckWithModel(t, tc.modelMut, tc.sqls, tc.auth, nil)
+			if len(vs) != 0 {
+				t.Fatalf("unexpected TX-2 auth violations: %v", vs)
+			}
+			if b.HasCreatedRole() != tc.wantAlloc {
+				t.Fatalf("HasCreatedRole() = %t, want %t", b.HasCreatedRole(), tc.wantAlloc)
+			}
+		})
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1372,7 +1401,10 @@ func (s *simDDLState) simApply(sql string, ch *EntryChanges) (bool, error) {
 		if _, ok := s.roleExists(rn); ok {
 			return st.IfNotExists, nil
 		}
-		val, _ := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: rn})
+		val, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: rn, RoleID: opt.Some(ids.ObjectID(len(s.base) + len(s.buf) + 1))})
+		if err != nil {
+			return false, err
+		}
 		s.put(catalog.RoleKey(rn), val)
 		return true, nil
 	case *syntax.DropRole:
@@ -1690,7 +1722,7 @@ func TestAuthOverlayMatchesSimulatedDDLAcrossRandomSequences(t *testing.T) {
 				sim.tables[pair.name] = pair.id
 			}
 			rn, _ := authz.ParseRoleName("r1")
-			rVal, _ := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: rn})
+			rVal, _ := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: rn, RoleID: opt.Some(ids.ObjectID(1))})
 			sim.base[string(catalog.RoleKey(rn))] = rVal
 			tokEvil, hashEvil := testTokenPut(t, 999, "evil", "r1", "committed-evil")
 			sim.base[string(tokEvil.Key)] = tokEvil.Value

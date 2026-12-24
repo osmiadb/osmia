@@ -96,9 +96,28 @@ func TestRoleLifecycleCyclesDepthAndDependents(t *testing.T) {
 	if err := DropRole(m, rA, false); err != nil {
 		t.Fatalf("DropRole after removing dependents: %v", err)
 	}
-	// Recreating role_a starts with zero grants.
+	// Recreating role_a starts with zero grants and a new strictly higher RoleID.
 	if err := CreateRole(m, rA, false); err != nil {
 		t.Fatal(err)
+	}
+	rawRA, foundRA, err := m.Lookup(catalog.RoleKey(rA))
+	if err != nil || !foundRA {
+		t.Fatalf("lookup recreated role_a: (%v, %v)", foundRA, err)
+	}
+	recRA, err := catalog.DecodeRoleRecord(rawRA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recreatedID, ok := recRA.RoleID.Get()
+	if !ok || recreatedID <= 2 {
+		t.Fatalf("recreated role_a RoleID = %v, want > 2", recRA.RoleID)
+	}
+	nextBefore := m.nextID
+	if err := CreateRole(m, rA, true); err != nil {
+		t.Fatalf("CreateRole IF NOT EXISTS on existing role: %v", err)
+	}
+	if m.nextID != nextBefore {
+		t.Fatalf("CreateRole IF NOT EXISTS allocated ID: nextID went %d -> %d", nextBefore, m.nextID)
 	}
 	gk, err := catalog.GrantKey(g)
 	if err != nil {

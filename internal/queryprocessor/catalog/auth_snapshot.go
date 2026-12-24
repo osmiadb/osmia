@@ -664,6 +664,49 @@ func (s AuthSnapshot) HasPrivilege(roles []authz.RoleName, req authz.RequiredPri
 	return false
 }
 
+// RoleIdentity identifies a role captured with its monotonic RoleID (None for
+// built-in roles, Some(id > 0) for user-defined roles).
+type RoleIdentity struct {
+	Name   authz.RoleName
+	RoleID opt.Val[ids.ObjectID]
+}
+
+// HasRolesPrivilege reports whether the roles identified by roles hold req
+// against the live role graph of s. A user-defined role whose RoleID disagrees
+// with the live RoleRecord (for example after DROP ROLE and CREATE ROLE with
+// the same name) is ignored and grants no privilege.
+func (s AuthSnapshot) HasRolesPrivilege(roles []RoleIdentity, req authz.RequiredPrivilege) bool {
+	if len(roles) == 0 || !req.Privilege.Valid() || !req.Target.Valid() {
+		return false
+	}
+	direct := make([]authz.RoleName, 0, len(roles))
+	for _, ri := range roles {
+		if ri.Name == (authz.RoleName{}) {
+			continue
+		}
+		rec, exists := s.roles[ri.Name]
+		if !exists {
+			continue
+		}
+		if rec.BuiltIn {
+			if ri.RoleID.IsSome() {
+				continue
+			}
+		} else {
+			wantID, ok := ri.RoleID.Get()
+			gotID, hasGot := rec.RoleID.Get()
+			if !ok || !hasGot || wantID == 0 || wantID != gotID {
+				continue
+			}
+		}
+		direct = append(direct, ri.Name)
+	}
+	if len(direct) == 0 {
+		return false
+	}
+	return s.HasPrivilege(s.ExpandRoles(direct), req)
+}
+
 // HasAnyJobControlPrivilege reports whether the pre-expanded roles hold admin,
 // JOB on any table, or ALTER or ALL on any schema.
 func (s AuthSnapshot) HasAnyJobControlPrivilege(roles []authz.RoleName) bool {

@@ -79,6 +79,10 @@ type Txn interface {
 	// the transaction reads it. It adds nothing to the reads of the
 	// transaction.
 	TenantTypes() (int, error)
+	// NewObjectID returns an object ID that the instance never gave, for a
+	// new object or role. It is not a read of the transaction, so
+	// transactions that create objects at the same time do not conflict on it.
+	NewObjectID() (catalog.ObjectID, error)
 }
 
 // unnamed returns the reads of tx with no source, as the statements that

@@ -237,11 +237,6 @@ type ConsumerDMLContext interface {
 // CatalogDDLContext is the write capability for catalog DDL statements.
 type CatalogDDLContext interface {
 	ddl.Txn
-	// NewObjectID returns an object ID that the instance never gave, for a
-	// new object. It is not a read of the transaction, so transactions that
-	// create objects at the same time do not conflict on it. The commit of
-	// the transaction keeps the counter of the IDs above it.
-	NewObjectID() (catalog.ObjectID, error)
 	// DeferDDLCheck registers fn to run at the end of a DDL transaction
 	// against the transaction's final catalog view before committing.
 	DeferDDLCheck(fn func(catalog.Reader) error)

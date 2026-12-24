@@ -52,9 +52,25 @@
 // DropMutations, DroppedSpans, and Diff give the mutations that do so from
 // the definitions alone, so that the entries of the changes and a Data
 // Shard that catches up by the difference of two catalogs delete the same
-// keys. ScheduleLiquidations gives the counts of the scheduled times of the
+// keys. DroppedSpans keeps the row ID counter of a SHARED table until DROP
+// TABLE so row IDs are never reused if an index is added again.
+// ScheduleLiquidations gives the counts of the scheduled times of the
 // rules of Schedules that a change ends, in the same way for both. The
 // package gives these as values, and the caller builds the commit request.
+//
+// # Online DDL staging
+//
+// Table members (columns, indexes, unique constraints, CHECK constraints,
+// links, and incoming table links) carry a SchemaStage whose zero value is
+// StagePublic. Active staged operations live on Table.PendingDDL as the
+// closed PendingDDL union (8 variants matching internal.v1.PendingDdl) with
+// PendingDDLHeader carrying JobID, Stage, StopSeq, and Paused. Free pure
+// functions BeginOnlineDDL, PromoteToWriteOnly, SetPendingDDLPaused,
+// FinalizeOnlineDDL, AbortOnlineDDL, and WriteColumnType clone the input
+// descriptors and validate every invariant without lowering MaxColumnID,
+// MaxIndexID, MaxConstraintID, or MaxLinkID. Lookup helpers IndexOf,
+// UniqueOn, UniqueByID, and KeyName expose only StagePublic elements, while
+// HasConstraint and definition limits inspect all elements.
 //
 // # Catalog versions
 //

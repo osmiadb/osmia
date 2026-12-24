@@ -286,7 +286,13 @@ func FuzzDecodeDescriptor(f *testing.F) {
 	_, _ = sharedWithLink.AddLink(Link{Name: "parent", Columns: []ColumnID{2}, TargetTable: 7, TargetSchema: "public", TargetName: "accounts", Enforced: true})
 	_, _ = sharedWithLink.AddIndex(2)
 	sharedWithLink.AddIncomingTableLink(IncomingTableLink{ChildKind: KindTable, Table: 7, Link: 1, TableName: "public.accounts", LinkName: "parent", Enforced: true})
-	for _, d := range append(someDescriptors(f), nt, sharedWithLink) {
+	pendingTbl := accounts(f, 7)
+	jid, _ := parseTestJobID("01947c00-0000-7000-8000-000000000001")
+	pendingTbl, err := BeginOnlineDDL(pendingTbl, jid, StartAddIndex{Column: 2, KeyVersion: KeyVersion1})
+	if err != nil {
+		f.Fatalf("BeginOnlineDDL: %v", err)
+	}
+	for _, d := range append(someDescriptors(f), nt, sharedWithLink, pendingTbl) {
 		value, err := EncodeDescriptor(d)
 		if err != nil {
 			f.Fatalf("EncodeDescriptor: %v", err)

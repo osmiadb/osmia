@@ -207,6 +207,7 @@ func decodeAuthState(m history.Model, violate func(string, ...any) history.Viola
 		issuersByID   = map[ids.ObjectID]catalog.TokenIssuerRecord{}
 		issuerIDsByNm = map[string]ids.ObjectID{}
 		roleNames     = map[string]bool{}
+		roleIDs       = map[ids.ObjectID]string{}
 		adminID       ids.ObjectID
 		hasAdmin      bool
 	)
@@ -228,6 +229,13 @@ func decodeAuthState(m history.Model, violate func(string, ...any) history.Viola
 			if rec.Name != keyRole {
 				add("the role key %q holds a record for role %q", keyRole.String(), rec.Name.String())
 				continue
+			}
+			if rid, ok := rec.RoleID.Get(); ok {
+				if prev, dup := roleIDs[rid]; dup {
+					add("the role %q shares role_id %d with role %q", rec.Name.String(), rid, prev)
+					continue
+				}
+				roleIDs[rid] = rec.Name.String()
 			}
 			roleNames[rec.Name.String()] = true
 			snap.roles = append(snap.roles, formatRoleRecord(rec))

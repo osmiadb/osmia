@@ -186,6 +186,8 @@ type Table struct {
 	// IncomingTableLinks are the table-level LINKs of tables that point to
 	// t, in the order of their tables and then link IDs.
 	IncomingTableLinks []IncomingTableLink
+	// PendingDDL holds active staged ALTER TABLE operations attached to t.
+	PendingDDL []PendingDDL
 }
 
 // Column is the definition of one column of a table.
@@ -217,6 +219,9 @@ type Column struct {
 	// OriginDefault after ADD COLUMN.
 	HasOriginDefault bool
 	OriginDefault    []byte
+	// Stage is the online schema transition stage of the column. Its zero
+	// value is StagePublic.
+	Stage SchemaStage
 }
 
 // NewColumn returns a Column with ID id, validated name, and type typ.
@@ -358,13 +363,17 @@ func (t *Table) validate() error {
 	if err := t.validateTenant(); err != nil {
 		return err
 	}
-	if err := t.validateIndexes(); err != nil {
+	own, err := validatePendingDDL(t)
+	if err != nil {
+		return err
+	}
+	if err := t.validateIndexes(own.rebuildIndexes); err != nil {
 		return err
 	}
 	if err := t.validateLinks(); err != nil {
 		return err
 	}
-	return t.validateConstraints()
+	return t.validateConstraints(own.rebuildUniques)
 }
 
 // validatePrimaryKey checks the primary key of t: it has a constraint ID and
@@ -526,25 +535,37 @@ func tableMessage(t *Table) (*internalv1.TableDescriptor, error) {
 			ColumnId:   uint32(ix.Column),
 			KeyVersion: uint32(ix.KeyVersion),
 			IsExplicit: true,
+			Stage:      schemaStageMessage(ix.Stage),
 		})
 	}
 	for _, u := range t.Uniques {
-		msg.Uniques = append(msg.Uniques, &internalv1.UniqueDescriptor{ConstraintId: uint32(u.ID), Name: u.Name, ColumnIds: columnIDs(u.Columns), KeyVersion: uint32(u.KeyVersion)})
+		msg.Uniques = append(msg.Uniques, &internalv1.UniqueDescriptor{
+			ConstraintId: uint32(u.ID),
+			Name:         u.Name,
+			ColumnIds:    columnIDs(u.Columns),
+			KeyVersion:   uint32(u.KeyVersion),
+			Stage:        schemaStageMessage(u.Stage),
+		})
 	}
 	msg.Checks = checkMessages(t.Checks)
 	msg.Links = linkMessages(t.Links)
 	for _, l := range t.IncomingTableLinks {
 		msg.IncomingTableLinks = append(msg.IncomingTableLinks, &internalv1.IncomingTableLink{
-			ChildKind: objectKindMessage(l.ChildKind),
-			TableId:   uint64(l.Table),
-			LinkId:    uint32(l.Link),
-			TableName: l.TableName,
-			LinkName:  l.LinkName,
-			Enforced:  l.Enforced,
-
+			ChildKind:      objectKindMessage(l.ChildKind),
+			TableId:        uint64(l.Table),
+			LinkId:         uint32(l.Link),
+			TableName:      l.TableName,
+			LinkName:       l.LinkName,
+			Enforced:       l.Enforced,
 			TargetUniqueId: uint32(l.TargetUnique),
+			Stage:          schemaStageMessage(l.Stage),
 		})
 	}
+	pending, err := pendingDDLMessages(t.PendingDDL)
+	if err != nil {
+		return nil, err
+	}
+	msg.PendingDdl = pending
 	return msg, nil
 }
 
@@ -570,6 +591,7 @@ func columnMessages(cols []Column) ([]*internalv1.ColumnDescriptor, error) {
 
 			HasOriginDefault:     c.HasOriginDefault,
 			OriginDefaultPayload: c.OriginDefault,
+			Stage:                schemaStageMessage(c.Stage),
 		}
 	}
 	return out, nil
@@ -579,7 +601,12 @@ func columnMessages(cols []Column) ([]*internalv1.ColumnDescriptor, error) {
 func checkMessages(checks []Check) []*internalv1.CheckDescriptor {
 	var out []*internalv1.CheckDescriptor
 	for _, c := range checks {
-		out = append(out, &internalv1.CheckDescriptor{ConstraintId: uint32(c.ID), Name: c.Name, Condition: expressionMessage(&c.Condition)})
+		out = append(out, &internalv1.CheckDescriptor{
+			ConstraintId: uint32(c.ID),
+			Name:         c.Name,
+			Condition:    expressionMessage(&c.Condition),
+			Stage:        schemaStageMessage(c.Stage),
+		})
 	}
 	return out
 }
@@ -589,15 +616,15 @@ func linkMessages(links []Link) []*internalv1.LinkDescriptor {
 	var out []*internalv1.LinkDescriptor
 	for _, l := range links {
 		out = append(out, &internalv1.LinkDescriptor{
-			Id:            uint32(l.ID),
-			Name:          l.Name,
-			ColumnIds:     columnIDs(l.Columns),
-			TargetTableId: uint64(l.TargetTable),
-			TargetSchema:  l.TargetSchema,
-			TargetName:    l.TargetName,
-			Enforced:      l.Enforced,
-
+			Id:             uint32(l.ID),
+			Name:           l.Name,
+			ColumnIds:      columnIDs(l.Columns),
+			TargetTableId:  uint64(l.TargetTable),
+			TargetSchema:   l.TargetSchema,
+			TargetName:     l.TargetName,
+			Enforced:       l.Enforced,
 			TargetUniqueId: uint32(l.TargetUnique),
+			Stage:          schemaStageMessage(l.Stage),
 		})
 	}
 	return out
@@ -892,8 +919,14 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 	}
 	pk := msg.GetPrimaryKey()
 	t.PrimaryKey = PrimaryKey{ID: ConstraintID(pk.GetConstraintId()), Name: pk.GetName(), Columns: columnIDsOf(pk.GetColumnIds())}
-	t.Links = linksOf(msg.GetLinks())
+	if t.Links, err = linksOf(msg.GetLinks()); err != nil {
+		return nil, err
+	}
 	for _, m := range msg.GetIncomingTableLinks() {
+		stage, err := memberStageOf(m.GetStage(), "incoming table link")
+		if err != nil {
+			return nil, err
+		}
 		t.IncomingTableLinks = append(t.IncomingTableLinks, IncomingTableLink{
 			ChildKind:    childKind(m.GetChildKind()),
 			Table:        ObjectID(m.GetTableId()),
@@ -902,19 +935,40 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 			LinkName:     m.GetLinkName(),
 			Enforced:     m.GetEnforced(),
 			TargetUnique: ConstraintID(m.GetTargetUniqueId()),
+			Stage:        stage,
 		})
 	}
 	for _, m := range msg.GetIndexes() {
+		stage, err := memberStageOf(m.GetStage(), "index")
+		if err != nil {
+			return nil, err
+		}
 		t.Indexes = append(t.Indexes, Index{
 			ID:         IndexID(m.GetIndexId()),
 			Column:     ColumnID(m.GetColumnId()),
 			KeyVersion: KeyVersion(m.GetKeyVersion()),
+			Stage:      stage,
 		})
 	}
 	for _, m := range msg.GetUniques() {
-		t.Uniques = append(t.Uniques, Unique{ID: ConstraintID(m.GetConstraintId()), Name: m.GetName(), Columns: columnIDsOf(m.GetColumnIds()), KeyVersion: KeyVersion(m.GetKeyVersion())})
+		stage, err := memberStageOf(m.GetStage(), "unique constraint")
+		if err != nil {
+			return nil, err
+		}
+		t.Uniques = append(t.Uniques, Unique{
+			ID:         ConstraintID(m.GetConstraintId()),
+			Name:       m.GetName(),
+			Columns:    columnIDsOf(m.GetColumnIds()),
+			KeyVersion: KeyVersion(m.GetKeyVersion()),
+			Stage:      stage,
+		})
 	}
-	t.Checks = checksOf(msg.GetChecks())
+	if t.Checks, err = checksOf(msg.GetChecks()); err != nil {
+		return nil, err
+	}
+	if t.PendingDDL, err = pendingDDLsOf(msg.GetPendingDdl()); err != nil {
+		return nil, err
+	}
 	return t, nil
 }
 
@@ -938,39 +992,51 @@ func columnsOf(owner string, msgs []*internalv1.ColumnDescriptor) ([]Column, err
 			// message and drops the reason.
 			return nil, fmt.Errorf("the column %q of %s: %s", c.GetName(), owner, err.Error())
 		}
+		stage, err := memberStageOf(c.GetStage(), "column")
+		if err != nil {
+			return nil, fmt.Errorf("the column %q of %s: %w", c.GetName(), owner, err)
+		}
 		out[i] = Column{
-			ID:            ColumnID(c.GetId()),
-			Name:          c.GetName(),
-			Type:          typ,
-			MaxFieldID:    types.FieldID(c.GetMaxFieldId()),
-			Default:       expression(c.GetDefaultValue()),
-			Generated:     expression(c.GetGenerated()),
-			AutoIncrement: c.GetAutoIncrement(),
-
+			ID:               ColumnID(c.GetId()),
+			Name:             c.GetName(),
+			Type:             typ,
+			MaxFieldID:       types.FieldID(c.GetMaxFieldId()),
+			Default:          expression(c.GetDefaultValue()),
+			Generated:        expression(c.GetGenerated()),
+			AutoIncrement:    c.GetAutoIncrement(),
 			HasOriginDefault: c.GetHasOriginDefault(),
 			OriginDefault:    c.GetOriginDefaultPayload(),
+			Stage:            stage,
 		}
 	}
 	return out, nil
 }
 
 // checksOf returns the CHECK constraints of the messages msgs.
-func checksOf(msgs []*internalv1.CheckDescriptor) []Check {
+func checksOf(msgs []*internalv1.CheckDescriptor) ([]Check, error) {
 	var out []Check
 	for _, m := range msgs {
-		c := Check{ID: ConstraintID(m.GetConstraintId()), Name: m.GetName()}
+		stage, err := memberStageOf(m.GetStage(), "CHECK constraint")
+		if err != nil {
+			return nil, err
+		}
+		c := Check{ID: ConstraintID(m.GetConstraintId()), Name: m.GetName(), Stage: stage}
 		if x := expression(m.GetCondition()); x != nil {
 			c.Condition = *x
 		}
 		out = append(out, c)
 	}
-	return out
+	return out, nil
 }
 
 // linksOf returns the links of the messages msgs.
-func linksOf(msgs []*internalv1.LinkDescriptor) []Link {
+func linksOf(msgs []*internalv1.LinkDescriptor) ([]Link, error) {
 	var out []Link
 	for _, m := range msgs {
+		stage, err := memberStageOf(m.GetStage(), "link")
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, Link{
 			ID:           LinkID(m.GetId()),
 			Name:         m.GetName(),
@@ -980,7 +1046,8 @@ func linksOf(msgs []*internalv1.LinkDescriptor) []Link {
 			TargetName:   m.GetTargetName(),
 			Enforced:     m.GetEnforced(),
 			TargetUnique: ConstraintID(m.GetTargetUniqueId()),
+			Stage:        stage,
 		})
 	}
-	return out
+	return out, nil
 }

@@ -381,8 +381,8 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 			add("TX-2", "writes the descriptor of the Stream %d, which has no name of the entry", id)
 		}
 	}
-	if ch.Counter && !createdSchedule && !b.HasCreatedToken() && len(created)+len(createdTypes)+len(createdStreams)+len(createdQueues)+len(createdConsumers)+len(evBatch.Created()) == 0 {
-		add("TX-2", "writes the id_counter, and no statement of the batch creates a table, a type, a Stream, or a token")
+	if ch.Counter && !createdSchedule && !b.HasCreatedToken() && !b.HasCreatedRole() && len(created)+len(createdTypes)+len(createdStreams)+len(createdQueues)+len(createdConsumers)+len(evBatch.Created()) == 0 {
+		add("TX-2", "writes the id_counter, and no statement of the batch creates a table, a type, a Stream, a token, or a role")
 	}
 	if ch.System {
 		add("TX-2", "writes the catalog of a namespace, which no statement of the batch writes")

@@ -29,6 +29,7 @@ var (
 type memTxn struct {
 	keys   map[string][]byte
 	stamps map[string]func(time.Time) ([]byte, error)
+	nextID catalog.ObjectID
 }
 
 func (m *memTxn) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) { return m.get(key) }
@@ -101,7 +102,11 @@ func (m *memTxn) commit(t *testing.T, at time.Time) {
 func (m *memTxn) DeleteRange([]byte, opt.Val[[]byte]) error { return nil }
 func (m *memTxn) CatalogBytes() (int64, error)              { return catalog.Scan(m.scan).Bytes() }
 func (m *memTxn) TenantTypes() (int, error)                 { return catalog.Scan(m.scan).TenantTypes() }
-func (m *memTxn) Lookup(key []byte) ([]byte, bool, error)   { return m.get(key) }
+func (m *memTxn) NewObjectID() (catalog.ObjectID, error) {
+	m.nextID++
+	return m.nextID, nil
+}
+func (m *memTxn) Lookup(key []byte) ([]byte, bool, error) { return m.get(key) }
 
 // wantReason fails the test when err is not the error want of the list.
 func wantReason(t *testing.T, what string, err error, want reasons.Error) {

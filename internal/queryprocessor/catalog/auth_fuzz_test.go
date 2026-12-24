@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
@@ -13,7 +14,7 @@ import (
 
 func FuzzDecodeRoleRecord(f *testing.F) {
 	admin := RoleRecord{Name: authz.RoleAdmin(), BuiltIn: true}
-	r := RoleRecord{Name: mustRole(f, "app_server"), MemberOf: []authz.RoleName{authz.RoleReadAll(), mustRole(f, "base")}}
+	r := RoleRecord{Name: mustRole(f, "app_server"), MemberOf: []authz.RoleName{authz.RoleReadAll(), mustRole(f, "base")}, RoleID: opt.Some(ids.ObjectID(7))}
 	for _, rec := range []RoleRecord{admin, r} {
 		if b, err := EncodeRoleRecord(rec); err == nil {
 			f.Add(b)
@@ -38,7 +39,7 @@ func FuzzDecodeRoleRecord(f *testing.F) {
 		if err != nil {
 			t.Fatalf("re-decode RoleRecord: %v", err)
 		}
-		if got.Name != rec.Name || got.BuiltIn != rec.BuiltIn {
+		if got.Name != rec.Name || got.BuiltIn != rec.BuiltIn || got.RoleID != rec.RoleID {
 			t.Fatalf("round-trip mismatch: %+v vs %+v", got, rec)
 		}
 	})

@@ -255,6 +255,9 @@ func (e *EventSchema) validate(owner string) error {
 		if err := checkFieldIDs(c.Type, c.MaxFieldID, map[types.FieldID]bool{}); err != nil {
 			return fmt.Errorf("%s: %w", what, err)
 		}
+		if c.Stage != StagePublic {
+			return fmt.Errorf("%s has non-public stage %s", what, c.Stage)
+		}
 		if err := checkColumnParts(what, c); err != nil {
 			return err
 		}
@@ -288,6 +291,8 @@ func (e *EventSchema) validateChecks(owner string) error {
 			return fmt.Errorf("the constraint %d of %s has no name", c.ID, owner)
 		case c.Condition.SQL == "":
 			return fmt.Errorf("the CHECK constraint %q of %s has no condition", c.Name, owner)
+		case c.Stage != StagePublic:
+			return fmt.Errorf("the CHECK constraint %q of %s has non-public stage %s", c.Name, owner, c.Stage)
 		}
 		for _, d := range e.Checks[:i] {
 			if d.ID == c.ID {
@@ -318,6 +323,8 @@ func (e *EventSchema) validateLinks(owner string) error {
 			return fmt.Errorf("%s begins with %q, which the system columns of the events have", what, eventNamePrefix)
 		case l.Enforced:
 			return fmt.Errorf("%s is ENFORCED, which a link of events is not", what)
+		case l.Stage != StagePublic:
+			return fmt.Errorf("%s has non-public stage %s", what, l.Stage)
 		case len(l.Columns) == 0:
 			return fmt.Errorf("%s has no column", what)
 		case l.TargetTable == 0 || l.TargetSchema == "" || l.TargetName == "":
@@ -376,6 +383,14 @@ func eventSchema(owner string, msg *internalv1.EventSchemaDescriptor) (EventSche
 	if err != nil {
 		return EventSchema{}, err
 	}
+	checks, err := checksOf(msg.GetChecks())
+	if err != nil {
+		return EventSchema{}, err
+	}
+	links, err := linksOf(msg.GetLinks())
+	if err != nil {
+		return EventSchema{}, err
+	}
 	return EventSchema{ColumnSchema{
 		Columns:         cols,
 		MaxColumnID:     ColumnID(msg.GetMaxColumnId()),
@@ -383,7 +398,7 @@ func eventSchema(owner string, msg *internalv1.EventSchemaDescriptor) (EventSche
 		MaxLinkID:       LinkID(msg.GetMaxLinkId()),
 		TenantColumn:    ColumnID(msg.GetTenantColumnId()),
 		TenantType:      ids.TenantTypeID(msg.GetTenantTypeId()),
-		Checks:          checksOf(msg.GetChecks()),
-		Links:           linksOf(msg.GetLinks()),
+		Checks:          checks,
+		Links:           links,
 	}}, nil
 }

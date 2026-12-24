@@ -54,6 +54,9 @@ type Link struct {
 	// TargetUnique is the ID of the UNIQUE constraint of the target whose
 	// columns Columns match, or 0 for its primary key.
 	TargetUnique ConstraintID
+	// Stage is the online schema transition stage of the link. Its zero value
+	// is StagePublic.
+	Stage SchemaStage
 }
 
 // NewLink returns a Link with validated name and target table name.
@@ -103,6 +106,9 @@ type IncomingTableLink struct {
 	LinkName     string
 	Enforced     bool
 	TargetUnique ConstraintID
+	// Stage is the online schema transition stage of the incoming link. Its
+	// zero value is StagePublic.
+	Stage SchemaStage
 }
 
 // TableIdent returns the validated qualified identifier of the child object.
@@ -150,11 +156,11 @@ func (t *Table) KeyPositions(id ConstraintID) ([]ColPos, bool) {
 	return out, true
 }
 
-// UniqueByID returns the UNIQUE constraint of t with the ID id, and true,
-// or false when t has none.
+// UniqueByID returns the public UNIQUE constraint of t with the ID id, and
+// true, or false when t has none.
 func (t *Table) UniqueByID(id ConstraintID) (Unique, bool) {
 	for _, u := range t.Uniques {
-		if u.ID == id {
+		if u.Stage == StagePublic && u.ID == id {
 			return u, true
 		}
 	}
@@ -301,6 +307,8 @@ func (t *Table) validateLinks() error {
 				return fmt.Errorf("%s points to its table, which lists it with another ENFORCED", what)
 			case t.IncomingTableLinks[i].TargetUnique != l.TargetUnique:
 				return fmt.Errorf("%s points to its table, which lists it with another key", what)
+			case t.IncomingTableLinks[i].Stage != l.Stage:
+				return fmt.Errorf("%s points to its table, which lists it with stage %s instead of %s", what, t.IncomingTableLinks[i].Stage, l.Stage)
 			}
 		}
 	}

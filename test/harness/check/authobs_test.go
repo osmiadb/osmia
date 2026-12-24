@@ -53,7 +53,7 @@ func TestBuildAuthObsLifecycleWindowRevokeAndDecodeErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	roleKey := catalog.RoleKey(appRole)
-	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: appRole})
+	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: appRole, RoleID: opt.Some(ids.ObjectID(10))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +248,7 @@ func TestBuildAuthObsSchemaTargetsMidWindowExpiryAndThreeWayPrivs(t *testing.T) 
 		t.Fatal(err)
 	}
 	roleKey := catalog.RoleKey(appRole)
-	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: appRole})
+	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: appRole, RoleID: opt.Some(ids.ObjectID(10))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -535,7 +535,7 @@ func TestBuildAuthObsNotModelledSuppressesTX6(t *testing.T) {
 		t.Fatal(err)
 	}
 	roleKey := catalog.RoleKey(appRole)
-	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: appRole})
+	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: appRole, RoleID: opt.Some(ids.ObjectID(10))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -756,7 +756,7 @@ func TestBuildAuthObsAvoidsFalseDenied(t *testing.T) {
 		t.Fatal(err)
 	}
 	roleKey := catalog.RoleKey(appRole)
-	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: appRole})
+	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: appRole, RoleID: opt.Some(ids.ObjectID(10))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1144,7 +1144,7 @@ func TestBuildAuthObsLinkMode3AndInvalidOK(t *testing.T) {
 	tokRot, _ := authz.ParseTokenName("t_rot")
 
 	mustRole := func(r authz.RoleName) logentry.TablePut {
-		v, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: r})
+		v, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: r, RoleID: opt.Some(ids.ObjectID(10))})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1317,7 +1317,7 @@ func TestCheckConsumeAuthDetectsInternalUnauthorizedAndInvalidSubscriptions(t *t
 	roleConsOnly, _ := authz.ParseRoleName("r_cons_only")
 	roleEmpty, _ := authz.ParseRoleName("r_empty")
 	mustRole := func(r authz.RoleName) logentry.TablePut {
-		v, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: r})
+		v, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: r, RoleID: opt.Some(ids.ObjectID(10))})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1441,7 +1441,7 @@ func TestCheckConsumeAuthEventWindowBoundaries(t *testing.T) {
 	}
 	role, _ := authz.ParseRoleName("r_dyn")
 	mustRole := func(r authz.RoleName) logentry.TablePut {
-		v, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: r})
+		v, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: r, RoleID: opt.Some(ids.ObjectID(10))})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1650,7 +1650,7 @@ func TestObserveAuthOpMidWindowRotationReportsOnlyTN3(t *testing.T) {
 		t.Fatal(err)
 	}
 	roleEmpty, _ := authz.ParseRoleName("r_empty")
-	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: roleEmpty})
+	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: roleEmpty, RoleID: opt.Some(ids.ObjectID(11))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1738,7 +1738,7 @@ func TestObserveAuthOpUnknownCommittedWithConcurrentDropAndPreSnapshot(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: appRole})
+	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: appRole, RoleID: opt.Some(ids.ObjectID(10))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1854,7 +1854,7 @@ func TestObserveAuthOpSharedMarkerCommitAndRotationWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: appRole})
+	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: appRole, RoleID: opt.Some(ids.ObjectID(10))})
 	if err != nil {
 		t.Fatal(err)
 	}

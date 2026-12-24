@@ -7,20 +7,41 @@
 //
 //   - s.mu is strictly a leaf lock: no KV read, commit, DiskFull predicate,
 //     testport hook, or external callback runs while s.mu is held.
+//   - All leadership-scoped state lives inside opt.Val[leaderTerm] tagged with
+//     a monotonic termID. Stale load, flush, and eviction completions from an
+//     ended term fail the termID check and never mutate a newer term.
 //   - Each shard runs at most one serialized background.Maintenance task, so
-//     at most one flush batch is inFlight per shard at any instant.
-//   - PreApplyEntry moves a matching inFlight flush into retired tagged with
-//     its exact applied entry LSN before the State Machine applies that entry.
-//     Readers register a floor pin before opening a State Machine View and
-//     capture pending, swapped, inFlight, and every retired batch whose
-//     appliedLSN is strictly greater than view.LSN(), guaranteeing zero
-//     double-counts and zero gaps across every LSN boundary.
-//   - Idle shards (no pending deltas, no swapped deltas, and no pending
-//     eviction) perform zero KV reads and zero commits and sleep until
-//     now + FlushInterval.
-//   - While DiskFull reports true, finished periods (< currentPeriod) are
+//     at most one flush chunk is active per shard at any instant. Every active
+//     chunk transitions atomically under s.mu through the sealed chunkState
+//     variants (swapped -> chunkBuilding -> chunkInFlight -> retired), so
+//     concurrent readers never observe a visibility gap.
+//   - PreApplyEntry moves a matching chunkInFlight flush into retired tagged
+//     with its exact applied entry LSN before the State Machine applies that
+//     entry. retired lives outside leaderTerm so reader pins survive
+//     OnSteppedDown. Readers register a floor pin before opening a State
+//     Machine View and capture pending, swapped, chunk, and every retired
+//     batch whose appliedLSN is strictly greater than view.LSN(), guaranteeing
+//     zero double-counts and zero gaps across every LSN boundary.
+//   - Each period's known and persisted pair sets live in one periodPairs
+//     record with one shared lifetime (at most the current and previous period,
+//     plus any period that currently holds unsaved deltas).
+//   - Each leadership term performs one read-only load on its first step so
+//     idle shards enforce 14-day expiry, resume deletions below
+//     minVisiblePeriod, and report persisted osmia_statement_stats_bytes
+//     without waiting for new traffic. Subsequent idle ticks perform zero KV
+//     reads and zero commits and sleep until nextFlush.
+//   - pending swaps into swapped only when nextFlush has elapsed, so
+//     continuous traffic cannot starve eviction or spin tiny flushes.
+//   - Flush and eviction commits absorb only DISK_FULL, LEADER_UNAVAILABLE,
+//     and COMMIT_RESULT_UNKNOWN. Unknown outcomes retain chunkInFlight until
+//     PreApplyEntry or OnSteppedDown instead of merging back into pending.
+//     Unexpected errors propagate to StopOnFailure.
+//   - While DiskFull is active, finished periods (< currentPeriod) are
 //     discarded from memory and nothing is flushed; the ongoing currentPeriod
 //     remains visible in memory until it ends or DiskFull clears.
+//     OnDiskFullEntered and OnDiskFullRecovered track diskFullPeriod and
+//     diskFullCut so finished periods that ended during DISK_FULL are
+//     discarded even if disk recovers before the next flush tick.
 //   - Eviction always commits an updated minVisiblePeriod key alone and waits
 //     until applied before deleting any row keys below that period in chunks
 //     of at most EvictMaxKeys keys.
@@ -182,8 +203,8 @@ func (c *Coordinator) CloseShard(shardID ids.ShardID) error {
 	return task.Close()
 }
 
-// OnBecameLeader marks shardID as led by this node and wakes its flush task if
-// registered.
+// OnBecameLeader starts a fresh leadership term for shardID and wakes its
+// maintenance task if registered.
 func (c *Coordinator) OnBecameLeader(shardID ids.ShardID) {
 	s, ok := c.shards[shardID]
 	if !ok {
@@ -198,11 +219,28 @@ func (c *Coordinator) OnBecameLeader(shardID ids.ShardID) {
 	}
 }
 
-// OnSteppedDown marks shardID as no longer led by this node and clears unsaved
-// leader deltas while retaining retired batches pinned by active readers.
+// OnSteppedDown clears shardID's active leadership term and unsaved deltas
+// while retaining retired batches pinned by active readers.
 func (c *Coordinator) OnSteppedDown(shardID ids.ShardID) {
 	if s, ok := c.shards[shardID]; ok {
 		s.onSteppedDown()
+	}
+}
+
+// OnDiskFullEntered records that DISK_FULL became active so finished periods
+// ending before recovery are discarded even if disk recovers before the next
+// flush tick.
+func (c *Coordinator) OnDiskFullEntered() {
+	for _, id := range c.order {
+		c.shards[id].onDiskFullEntered()
+	}
+}
+
+// OnDiskFullRecovered discards finished periods that ended while DISK_FULL
+// was active and wakes shards when needed.
+func (c *Coordinator) OnDiskFullRecovered() {
+	for _, id := range c.order {
+		c.shards[id].onDiskFullRecovered()
 	}
 }
 

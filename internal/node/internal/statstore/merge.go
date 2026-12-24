@@ -44,8 +44,8 @@ func (s *shardState) openStream() (sysview.StatementStatsStream, error) {
 	}
 	s.mu.Lock()
 	s.nextPinID++
-	pinID := s.nextPinID
-	s.readers = append(s.readers, readerPin{id: pinID, floorLSN: floor})
+	pid := s.nextPinID
+	s.readers = append(s.readers, readerPin{id: pid, floorLSN: floor})
 	s.mu.Unlock()
 
 	releasePin := func() {
@@ -54,7 +54,7 @@ func (s *shardState) openStream() (sysview.StatementStatsStream, error) {
 			applied = 0
 		}
 		s.mu.Lock()
-		s.readers = slices.DeleteFunc(s.readers, func(p readerPin) bool { return p.id == pinID })
+		s.readers = slices.DeleteFunc(s.readers, func(p readerPin) bool { return p.id == pid })
 		s.pruneRetiredLocked(applied)
 		s.mu.Unlock()
 	}
@@ -101,18 +101,28 @@ func (s *shardState) openStream() (sysview.StatementStatsStream, error) {
 			}
 		}
 	}
-	if s.inFlight != nil {
-		for bk, v := range s.inFlight.deltas {
+	if t, ok := s.term.Get(); ok {
+		switch c := t.chunk.(type) {
+		case chunkIdle:
+		case chunkBuilding:
+			for _, it := range c.items {
+				if it.key.period >= t.diskFullCut {
+					mergeInto(it.key, it.val)
+				}
+			}
+		case chunkInFlight:
+			for bk, v := range c.deltas {
+				mergeInto(bk, v)
+			}
+		}
+		for _, it := range t.swapped {
+			mergeInto(it.key, it.val)
+		}
+		for bk, v := range t.pending {
 			mergeInto(bk, v)
 		}
 	}
-	for _, it := range s.swapped {
-		mergeInto(it.key, it.val)
-	}
-	for bk, v := range s.pending {
-		mergeInto(bk, v)
-	}
-	s.readers = slices.DeleteFunc(s.readers, func(p readerPin) bool { return p.id == pinID })
+	s.readers = slices.DeleteFunc(s.readers, func(p readerPin) bool { return p.id == pid })
 	s.pruneRetiredLocked(applied)
 	s.mu.Unlock()
 

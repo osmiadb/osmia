@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,11 +17,13 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/cursor"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
@@ -35,6 +37,10 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
+
+// testBase is fixed far in the future so Virtual.Advance never turns into a
+// no-op against wall time.
+var testBase = time.Date(2100, 1, 1, 10, 0, 0, 0, time.UTC)
 
 type testShard struct {
 	t        *testing.T
@@ -54,27 +60,78 @@ type testShard struct {
 	onPreApply   func(lsn logentry.LSN, muts []logentry.Mutation)
 	onPostApply  func(lsn logentry.LSN)
 	beforeCommit func(*commitrequest.Request)
+	onOpenView   func() (View, bool, error)
+	onGet        func(key []byte)
+	onScan       func(lower, upper []byte)
+	onCursorScan func(rows int)
+	commitWrap   func(shardcommit.Leader) shardcommit.Leader
+	onFatal      func(error)
 	committed    []commitrequest.Request
 }
 
+type hookCursor struct {
+	c            cursor.RangeCursor
+	onCursorScan func(rows int)
+}
+
+func (h hookCursor) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	rows := 0
+	err := h.c.Scan(lower, upper, func(key, value []byte) error {
+		rows++
+		return fn(key, value)
+	})
+	if h.onCursorScan != nil {
+		h.onCursorScan(rows)
+	}
+	return err
+}
+
+func (h hookCursor) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	return h.c.ScanReverse(lower, upper, fn)
+}
+
+func (h hookCursor) Close() error { return h.c.Close() }
+
 type countingView struct {
-	v       *statemachine.View
-	kvReads *atomic.Int64
+	v  *statemachine.View
+	ts *testShard
 }
 
 func (c countingView) LSN() logentry.LSN            { return c.v.LSN() }
 func (c countingView) CatalogVersion() logentry.LSN { return c.v.CatalogVersion() }
 func (c countingView) Close() error                 { return c.v.Close() }
 func (c countingView) Cursor() (cursor.RangeCursor, error) {
-	c.kvReads.Add(1)
-	return c.v.Cursor()
+	c.ts.kvReads.Add(1)
+	cur, err := c.v.Cursor()
+	if err != nil {
+		return nil, err
+	}
+	c.ts.mu.Lock()
+	fn := c.ts.onCursorScan
+	c.ts.mu.Unlock()
+	if fn != nil {
+		return hookCursor{c: cur, onCursorScan: fn}, nil
+	}
+	return cur, nil
 }
 func (c countingView) Get(key []byte) ([]byte, bool, error) {
-	c.kvReads.Add(1)
+	c.ts.kvReads.Add(1)
+	c.ts.mu.Lock()
+	fn := c.ts.onGet
+	c.ts.mu.Unlock()
+	if fn != nil {
+		fn(key)
+	}
 	return c.v.Get(key)
 }
 func (c countingView) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
-	c.kvReads.Add(1)
+	c.ts.kvReads.Add(1)
+	c.ts.mu.Lock()
+	hook := c.ts.onScan
+	c.ts.mu.Unlock()
+	if hook != nil {
+		hook(lower, upper)
+	}
 	return c.v.Scan(lower, upper, fn)
 }
 
@@ -113,10 +170,12 @@ func (a testApplier) InstallSnapshot(journal.Snapshot) error {
 func newTestShard(t *testing.T, base time.Time) *testShard {
 	t.Helper()
 	clk := clock.NewVirtual(clock.Real{})
-	if delta := base.Sub(clk.Now()); delta > 0 {
-		if _, err := clk.Advance(delta); err != nil {
-			t.Fatal(err)
-		}
+	delta := base.Sub(clk.Now())
+	if delta <= 0 {
+		t.Fatalf("test clock base %v is not strictly after wall clock %v (delta=%v)", base, clk.Now(), delta)
+	}
+	if _, err := clk.Advance(delta); err != nil {
+		t.Fatal(err)
 	}
 	ex := backgroundtest.New(t, clk)
 	pool := kv.NewPool(kv.PoolOptions{})
@@ -165,26 +224,60 @@ func newTestShard(t *testing.T, base time.Time) *testShard {
 	return ts
 }
 
+func (ts *testShard) setDiskFull(full bool) {
+	prev := ts.diskFull.Swap(full)
+	if !prev && full {
+		ts.coord.OnDiskFullEntered()
+	} else if prev && !full {
+		ts.coord.OnDiskFullRecovered()
+	}
+}
+
 func (ts *testShard) newCoordinator(ex *background.Executor) *Coordinator {
 	return New(Config{
-		Clock:         ts.clk,
-		Executor:      ex,
-		DiskFull:      ts.diskFull.Load,
-		StopOnFailure: func(err error) { ts.t.Errorf("statstore fatal: %v", err) },
+		Clock:    ts.clk,
+		Executor: ex,
+		DiskFull: ts.diskFull.Load,
+		StopOnFailure: func(err error) {
+			ts.mu.Lock()
+			fn := ts.onFatal
+			ts.mu.Unlock()
+			if fn != nil {
+				fn(err)
+				return
+			}
+			ts.t.Errorf("statstore fatal: %v", err)
+		},
 		Shards: []ShardConfig{{
 			ID: ts.id,
 			OpenView: func() (View, error) {
+				ts.mu.Lock()
+				ov := ts.onOpenView
+				ts.mu.Unlock()
+				if ov != nil {
+					if v, used, err := ov(); used {
+						return v, err
+					}
+				}
 				v, err := ts.machine.Views().View()
 				if err != nil {
 					return nil, err
 				}
-				return countingView{v: v, kvReads: &ts.kvReads}, nil
+				return countingView{v: v, ts: ts}, nil
 			},
 			AppliedLSN:  ts.machine.Views().Applied,
 			WaitApplied: ts.machine.Views().Wait,
-			Leading:     func() (shardcommit.Leader, error) { return ts.adj, nil },
-			LeaderTime:  ts.adj.LeaderTime,
-			Stopped:     ts.adj.Stopped,
+			Leading: func() (shardcommit.Leader, error) {
+				ts.mu.Lock()
+				wrap := ts.commitWrap
+				ts.mu.Unlock()
+				if wrap != nil {
+					return wrap(ts.adj), nil
+				}
+				return ts.adj, nil
+			},
+			LeaderTime: ts.adj.LeaderTime,
+			Stopped:    ts.adj.Stopped,
 			BeforeCommit: func(req *commitrequest.Request) {
 				ts.commits.Add(1)
 				ts.mu.Lock()
@@ -197,6 +290,42 @@ func (ts *testShard) newCoordinator(ex *background.Executor) *Coordinator {
 			},
 		}},
 	})
+}
+
+func (ts *testShard) appendRawMutations(t *testing.T, leaderTime time.Time, muts []logentry.Mutation) logentry.LSN {
+	t.Helper()
+	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: leaderTime, Mutations: muts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket, err := ts.log.Append(t.Context(), data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lsn := ticket.LSN()
+	<-ts.machine.Views().Wait(lsn)
+	return lsn
+}
+
+func (ts *testShard) countPersistedInPeriod(t *testing.T, period ids.StatsPeriodStart) int {
+	t.Helper()
+	sp, err := keyspace.StatementStatsPeriodSpan(period)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := ts.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	n := 0
+	if err := v.Scan(sp.Start, sp.End, func(_, _ []byte) error {
+		n++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
 
 func (ts *testShard) readAll(t *testing.T) []sysview.StatementStatsEntry {
@@ -259,15 +388,55 @@ func makeSampleN(period ids.StatsPeriodStart, i int, stmt string, durUs uint64, 
 	}
 }
 
+func encodeRowKV(t *testing.T, period ids.StatsPeriodStart, i int, stmt string, execs uint64) (k, v []byte) {
+	t.Helper()
+	var fp ids.StatementFingerprint
+	fp[28] = byte(i >> 24)
+	fp[29] = byte(i >> 16)
+	fp[30] = byte(i >> 8)
+	fp[31] = byte(i)
+	k, err := keyspace.EncodeStatementStatsKey(keyspace.StatementStatsKey{
+		PeriodStart: period,
+		Row:         keyspace.StatementStatsShape{Fingerprint: fp},
+		GRPCCode:    0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err = keyspace.EncodeStatementStatsValue(keyspace.StatementStatsValue{
+		Statement:      opt.Some(stmt),
+		ExecutionCount: execs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k, v
+}
+
+type fakeLeader struct {
+	commit func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error)
+}
+
+func (f fakeLeader) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	return f.commit(ctx, req)
+}
+func (f fakeLeader) Release(logentry.Ticket) {}
+
 func TestIdleShardZeroReadsZeroCommits(t *testing.T) {
-	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-	ts := newTestShard(t, base)
+	ts := newTestShard(t, testBase)
 	ts.coord.StartShard(ts.id)
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 
+	// One read-only term-start load runs when the shard starts; subsequent idle
+	// ticks over 10 minutes must perform zero KV reads and zero commits.
+	ts.ex.RunUntilQuiet()
+	readsAfterLoad := ts.kvReads.Load()
+	if got := ts.commits.Load(); got != 0 {
+		t.Fatalf("initial term load performed %d commits, want 0", got)
+	}
 	backgroundtest.RunFor(t, ts.ex, ts.clk, 10*time.Minute)
-	if got := ts.kvReads.Load(); got != 0 {
-		t.Errorf("idle shard performed %d KV reads, want 0", got)
+	if got := ts.kvReads.Load() - readsAfterLoad; got != 0 {
+		t.Errorf("idle shard performed %d KV reads after term load, want 0", got)
 	}
 	if got := ts.commits.Load(); got != 0 {
 		t.Errorf("idle shard performed %d commits, want 0", got)
@@ -275,31 +444,25 @@ func TestIdleShardZeroReadsZeroCommits(t *testing.T) {
 }
 
 func TestPreApplyEntryHandoffNoDoubleCountNoGap(t *testing.T) {
-	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-	ts := newTestShard(t, base)
+	ts := newTestShard(t, testBase)
 	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.adj.LeaderTime()))
 	rec := ts.coord.Recorder(ts.id)
 	rec.RecordStatement(makeSample(p0, "app.op", 1, "SELECT ?", 100, "tr1", 0, opt.None[string]()))
 	rec.RecordStatement(makeSample(p0, "app.op", 1, "SELECT ?", 200, "tr2", 0, opt.None[string]()))
 
-	// Verify exact counts right after PreApplyEntry (before sm.Apply) AND right after sm.Apply.
 	var sawPre, sawPost bool
 	var preExecs, postExecs uint64
 	ts.mu.Lock()
 	ts.onPreApply = func(lsn logentry.LSN, _ []logentry.Mutation) {
 		sawPre = true
-		// At this instant, PreApplyEntry moved inFlight -> retired{appliedLSN: lsn},
-		// while sm.View() still returns lsn-1.
 		rows := ts.readAll(t)
 		if len(rows) == 1 {
 			preExecs = rows[0].Value.ExecutionCount
 		}
-		// Add a new sample concurrently before sm.Apply finishes.
 		rec.RecordStatement(makeSample(p0, "app.op", 1, "SELECT ?", 50, "tr3", 0, opt.None[string]()))
 	}
 	ts.onPostApply = func(lsn logentry.LSN) {
 		sawPost = true
-		// Now sm.View() returns lsn (persisted=2) and pending=1 -> total MUST be 3!
 		rows := ts.readAll(t)
 		if len(rows) == 1 {
 			postExecs = rows[0].Value.ExecutionCount
@@ -323,19 +486,156 @@ func TestPreApplyEntryHandoffNoDoubleCountNoGap(t *testing.T) {
 	}
 }
 
+func TestMidFlushReaderVisibilityNoGap(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.adj.LeaderTime()))
+	rec := ts.coord.Recorder(ts.id)
+	const total = 10
+	for i := range total {
+		rec.RecordStatement(makeSampleN(p0, i, "SELECT ?", uint64(i+1), 0, opt.None[string]()))
+	}
+
+	// Complete the initial read-only load first by starting with a clean view,
+	// then probe inside the first row view.Get of flushOneChunk (chunkBuilding).
+	var probed atomic.Bool
+	var midCount int
+	var minVisKey = keyspace.StatementStatsMinVisiblePeriodKey()
+	ts.mu.Lock()
+	ts.onGet = func(key []byte) {
+		if len(key) > 0 && !slices.Equal(key, minVisKey) && probed.CompareAndSwap(false, true) {
+			midCount = len(ts.readAll(t))
+		}
+	}
+	ts.mu.Unlock()
+
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	if !probed.Load() {
+		t.Fatal("onGet probe inside flushOneChunk never fired")
+	}
+	if midCount != total {
+		t.Fatalf("mid-flush reader saw %d rows, want %d (chunkBuilding visibility gap)", midCount, total)
+	}
+	if got := len(ts.readAll(t)); got != total {
+		t.Fatalf("post-flush reader saw %d rows, want %d", got, total)
+	}
+}
+
+func TestReaderSeesInFlightDuringCommit(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.adj.LeaderTime()))
+	rec := ts.coord.Recorder(ts.id)
+	rec.RecordStatement(makeSample(p0, "app.inflight", 3, "SELECT 3", 30, "ti", 0, opt.None[string]()))
+
+	var sawInFlight bool
+	var inFlightExecs uint64
+	ts.mu.Lock()
+	ts.beforeCommit = func(*commitrequest.Request) {
+		rows := ts.readAll(t)
+		sawInFlight = true
+		if len(rows) == 1 {
+			inFlightExecs = rows[0].Value.ExecutionCount
+		}
+	}
+	ts.mu.Unlock()
+
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	if !sawInFlight || inFlightExecs != 1 {
+		t.Fatalf("during commit (inFlight): saw=%v execs=%d, want true and 1", sawInFlight, inFlightExecs)
+	}
+}
+
+func TestReaderPinProtectsRetiredFlush(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.adj.LeaderTime()))
+	rec := ts.coord.Recorder(ts.id)
+	rec.RecordStatement(makeSample(p0, "app.pinned", 5, "SELECT 5", 50, "tp", 0, opt.None[string]()))
+
+	var (
+		pinnedRows     []sysview.StatementStatsEntry
+		retiredDuring  int
+		retiredAfter   int
+		ranPinScenario atomic.Bool
+	)
+	sh := ts.coord.shards[ts.id]
+	ts.mu.Lock()
+	ts.commitWrap = func(base shardcommit.Leader) shardcommit.Leader {
+		return fakeLeader{commit: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			if !ranPinScenario.CompareAndSwap(false, true) {
+				return base.Commit(ctx, req)
+			}
+			// Take snap0 at L0 BEFORE the flush entry commits and applies.
+			snap0, err := ts.machine.Views().View()
+			if err != nil {
+				return commitrequest.Answer{}, err
+			}
+			var ans commitrequest.Answer
+			var cerr error
+			ts.mu.Lock()
+			ts.onOpenView = func() (View, bool, error) {
+				ts.mu.Lock()
+				ts.onOpenView = nil
+				ts.mu.Unlock()
+				// The reader already registered its floor pin at L0. Commit
+				// and apply L1 (moving inFlight -> retired{L1}), then apply L2
+				// so PreApplyEntry runs pruneRetiredLocked(L1) while the
+				// reader's floor pin at L0 is still held.
+				ans, cerr = base.Commit(ctx, req)
+				if cerr != nil {
+					return nil, true, cerr
+				}
+				<-ts.machine.Views().Wait(ans.LSN)
+				k2, v2 := encodeRowKV(t, p0, 99, "SELECT other", 1)
+				ts.appendRawMutations(t, ts.adj.LeaderTime(), []logentry.Mutation{logentry.TablePut{Key: k2, Value: v2}})
+				sh.mu.Lock()
+				retiredDuring = len(sh.retired)
+				sh.mu.Unlock()
+				return countingView{v: snap0, ts: ts}, true, nil
+			}
+			ts.mu.Unlock()
+
+			pinnedRows = ts.readAll(t)
+			sh.mu.Lock()
+			retiredAfter = len(sh.retired)
+			sh.mu.Unlock()
+			return ans, cerr
+		}}
+	}
+	ts.mu.Unlock()
+
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	if !ranPinScenario.Load() {
+		t.Fatal("reader pin scenario never ran")
+	}
+	if retiredDuring != 1 {
+		t.Errorf("retired count while reader pin held = %d, want 1", retiredDuring)
+	}
+	if len(pinnedRows) != 1 || pinnedRows[0].Value.ExecutionCount != 1 {
+		t.Errorf("pinned reader at L0 saw %+v, want 1 row with ExecutionCount=1", pinnedRows)
+	}
+	if retiredAfter != 0 {
+		t.Errorf("retired count after reader released pin = %d, want 0", retiredAfter)
+	}
+}
+
 func TestFlushAbortedMergesBackWithTiePreservingTraceID(t *testing.T) {
-	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-	ts := newTestShard(t, base)
+	ts := newTestShard(t, testBase)
 	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.adj.LeaderTime()))
 	rec := ts.coord.Recorder(ts.id)
 	rec.RecordStatement(makeSample(p0, "app.retry", 7, "SELECT ?", 500, "earlier-trace", 0, opt.None[string]()))
 
-	// Force the first flush commit to abort by appending a conflicting write on minVisKey.
 	var abortedOnce atomic.Bool
 	ts.mu.Lock()
 	ts.beforeCommit = func(req *commitrequest.Request) {
 		if abortedOnce.CompareAndSwap(false, true) {
-			// Record a tie-duration run while the flush is in flight.
 			rec.RecordStatement(makeSample(p0, "app.retry", 7, "SELECT ?", 500, "later-trace", 0, opt.None[string]()))
 			minVisKey := keyspace.StatementStatsMinVisiblePeriodKey()
 			enc, err := keyspace.EncodeStatsPeriodValue(p0)
@@ -376,8 +676,7 @@ func TestFlushAbortedMergesBackWithTiePreservingTraceID(t *testing.T) {
 }
 
 func TestMultiChunkFlushRespects512KeysAnd2MiB(t *testing.T) {
-	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-	ts := newTestShard(t, base)
+	ts := newTestShard(t, testBase)
 	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.adj.LeaderTime()))
 	rec := ts.coord.Recorder(ts.id)
 	bigStmt := strings.Repeat("a", 3500)
@@ -416,20 +715,18 @@ func TestMultiChunkFlushRespects512KeysAnd2MiB(t *testing.T) {
 }
 
 func TestDiskFullDiscardsFinishedPeriodsKeepsOngoing(t *testing.T) {
-	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-	ts := newTestShard(t, base)
+	ts := newTestShard(t, testBase)
 	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.adj.LeaderTime()))
 	p1 := p0 + ids.StatsPeriodStart(ids.StatsPeriodMicros)
 	rec := ts.coord.Recorder(ts.id)
 
-	ts.diskFull.Store(true)
+	ts.setDiskFull(true)
 	rec.RecordStatement(makeSample(p0, "df.old", 1, "SELECT 1", 10, "t1", 0, opt.None[string]()))
 
 	ts.coord.StartShard(ts.id)
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
 
-	// Ongoing p0 MUST remain visible in memory and MUST NOT commit while DISK_FULL.
 	if got := ts.commits.Load(); got != 0 {
 		t.Fatalf("committed %d times during DISK_FULL, want 0", got)
 	}
@@ -437,7 +734,6 @@ func TestDiskFullDiscardsFinishedPeriodsKeepsOngoing(t *testing.T) {
 		t.Fatalf("ongoing period during DISK_FULL = %+v, want single p0 row", rows)
 	}
 
-	// Advance into p1 while DISK_FULL is still active: p0 has ended and MUST be discarded.
 	backgroundtest.RunFor(t, ts.ex, ts.clk, 10*time.Minute)
 	if got := ts.commits.Load(); got != 0 {
 		t.Fatalf("committed %d times during DISK_FULL after rollover, want 0", got)
@@ -446,9 +742,8 @@ func TestDiskFullDiscardsFinishedPeriodsKeepsOngoing(t *testing.T) {
 		t.Fatalf("finished period p0 was NOT discarded during DISK_FULL: %+v", rows)
 	}
 
-	// Record p1 during DISK_FULL, then clear DISK_FULL: only p1 persists.
 	rec.RecordStatement(makeSample(p1, "df.cur", 2, "SELECT 2", 20, "t2", 0, opt.None[string]()))
-	ts.diskFull.Store(false)
+	ts.setDiskFull(false)
 	backgroundtest.RunFor(t, ts.ex, ts.clk, time.Minute)
 
 	rows := ts.readAll(t)
@@ -457,13 +752,147 @@ func TestDiskFullDiscardsFinishedPeriodsKeepsOngoing(t *testing.T) {
 	}
 }
 
-func TestAtomicMinVisiblePeriodHidesBeforeChunkedDelete(t *testing.T) {
-	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+func TestDiskFullCrossingPeriodBoundaryBeforeTick(t *testing.T) {
+	// Subcase (a): DISK_FULL enters at 10:09:40 and recovers at 10:10:05 before
+	// the next 1-minute tick; finished period 10:00 must be discarded.
+	t.Run("recovers_after_boundary_discards", func(t *testing.T) {
+		base := time.Date(2100, 1, 1, 10, 9, 0, 0, time.UTC)
+		ts := newTestShard(t, base)
+		p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(base))
+		rec := ts.coord.Recorder(ts.id)
+
+		// Start shard and finish initial empty load; nextFlush is now 10:10:00.
+		ts.coord.StartShard(ts.id)
+		t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+		ts.ex.RunUntilQuiet()
+
+		// Record p0 while healthy at 10:09:00, then enter DISK_FULL at 10:09:40.
+		rec.RecordStatement(makeSample(p0, "df.cross", 1, "SELECT 1", 10, "t1", 0, opt.None[string]()))
+		if _, err := ts.clk.Advance(40 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		ts.setDiskFull(true)
+		// Advance to 10:10:05 (across 10:10:00) and recover before any tick runs.
+		if _, err := ts.clk.Advance(25 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		ts.setDiskFull(false)
+		ts.ex.RunUntilQuiet()
+
+		if rows := ts.readAll(t); len(rows) != 0 {
+			t.Fatalf("period p0 that ended during DISK_FULL was not discarded: %+v", rows)
+		}
+		if got := ts.countPersistedInPeriod(t, p0); got != 0 {
+			t.Fatalf("persisted p0 rows = %d, want 0", got)
+		}
+	})
+
+	// Subcase (b): DISK_FULL enters at 10:09:40 and recovers at 10:09:50 (same
+	// period); ongoing period 10:00 must be kept.
+	t.Run("recovers_same_period_keeps", func(t *testing.T) {
+		base := time.Date(2100, 1, 1, 10, 9, 0, 0, time.UTC)
+		ts := newTestShard(t, base)
+		p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(base))
+		rec := ts.coord.Recorder(ts.id)
+
+		ts.coord.StartShard(ts.id)
+		t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+		ts.ex.RunUntilQuiet()
+
+		rec.RecordStatement(makeSample(p0, "df.same", 2, "SELECT 2", 20, "t2", 0, opt.None[string]()))
+		if _, err := ts.clk.Advance(40 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		ts.setDiskFull(true)
+		if _, err := ts.clk.Advance(10 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		ts.setDiskFull(false)
+		backgroundtest.RunFor(t, ts.ex, ts.clk, 20*time.Second)
+
+		if rows := ts.readAll(t); len(rows) != 1 || rows[0].Key.PeriodStart != p0 {
+			t.Fatalf("same-period DISK_FULL recovery lost p0: %+v", rows)
+		}
+	})
+
+	// Subcase (c): RecordStatement observes diskFull without OnDiskFullEntered
+	// and disk clears without OnDiskFullRecovered; the next flush tick still
+	// discards the finished period.
+	t.Run("observed_without_callbacks_discards_on_tick", func(t *testing.T) {
+		base := time.Date(2100, 1, 1, 10, 9, 0, 0, time.UTC)
+		ts := newTestShard(t, base)
+		p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(base))
+		rec := ts.coord.Recorder(ts.id)
+
+		ts.coord.StartShard(ts.id)
+		t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+		ts.ex.RunUntilQuiet()
+
+		if _, err := ts.clk.Advance(40 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		ts.diskFull.Store(true)
+		rec.RecordStatement(makeSample(p0, "df.nocb", 3, "SELECT 3", 30, "t3", 0, opt.None[string]()))
+		if _, err := ts.clk.Advance(25 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		ts.diskFull.Store(false)
+		backgroundtest.RunFor(t, ts.ex, ts.clk, time.Minute)
+
+		if got := ts.countPersistedInPeriod(t, p0); got != 0 {
+			t.Fatalf("persisted p0 rows = %d, want 0", got)
+		}
+		if rows := ts.readAll(t); len(rows) != 0 {
+			t.Fatalf("visible p0 rows = %+v, want empty", rows)
+		}
+	})
+}
+
+func TestDiskFullFlushFailureDiscardsFinishedPeriod(t *testing.T) {
+	base := time.Date(2100, 1, 1, 10, 9, 50, 0, time.UTC)
 	ts := newTestShard(t, base)
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(base))
+	rec := ts.coord.Recorder(ts.id)
+	rec.RecordStatement(makeSample(p0, "df.fail", 4, "SELECT 4", 40, "tf", 0, opt.None[string]()))
+
+	var flipped atomic.Bool
+	ts.mu.Lock()
+	ts.commitWrap = func(baseLeader shardcommit.Leader) shardcommit.Leader {
+		return fakeLeader{commit: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			if flipped.CompareAndSwap(false, true) {
+				if _, err := ts.clk.Advance(15 * time.Second); err != nil {
+					return commitrequest.Answer{}, err
+				}
+				ts.diskFull.Store(true)
+				return commitrequest.Answer{}, dberr.New(reasons.DiskFull, "disk full during flush")
+			}
+			return baseLeader.Commit(ctx, req)
+		}}
+	}
+	ts.mu.Unlock()
+
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	if !flipped.Load() {
+		t.Fatal("DISK_FULL flush failure hook never ran")
+	}
+	if rows := ts.readAll(t); len(rows) != 0 {
+		t.Fatalf("finished period p0 survived DISK_FULL flush failure: %+v", rows)
+	}
+	ts.diskFull.Store(false)
+	backgroundtest.RunFor(t, ts.ex, ts.clk, time.Minute)
+	if got := ts.countPersistedInPeriod(t, p0); got != 0 {
+		t.Fatalf("finished period p0 persisted after recovery: %d rows", got)
+	}
+}
+
+func TestAtomicMinVisiblePeriodHidesBeforeChunkedDelete(t *testing.T) {
+	ts := newTestShard(t, testBase)
 	pNow := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.adj.LeaderTime()))
 	pOld := pNow - ids.StatsPeriodStart(RetentionPeriod.Microseconds()+ids.StatsPeriodMicros)
 
-	// Persist 4,100 old rows (2 delete chunks) directly plus 1 current row.
 	const oldCount = EvictMaxKeys + 4
 	rec := ts.coord.Recorder(ts.id)
 	for i := range oldCount {
@@ -524,20 +953,401 @@ func TestAtomicMinVisiblePeriodHidesBeforeChunkedDelete(t *testing.T) {
 	}
 }
 
+func TestContinuousTrafficDoesNotStarveEviction(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	pNow := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.adj.LeaderTime()))
+	pOld := pNow - ids.StatsPeriodStart(RetentionPeriod.Microseconds()+ids.StatsPeriodMicros)
+
+	// Persist EvictMaxKeys+4 old rows directly so eviction needs E1 + 2x E2 commits.
+	const oldCount = EvictMaxKeys + 4
+	for start := 0; start < oldCount; start += 2000 {
+		end := min(start+2000, oldCount)
+		muts := make([]logentry.Mutation, 0, end-start)
+		for i := start; i < end; i++ {
+			k, v := encodeRowKV(t, pOld, i, "SELECT ?", 1)
+			muts = append(muts, logentry.TablePut{Key: k, Value: v})
+		}
+		ts.appendRawMutations(t, testBase, muts)
+	}
+
+	var applied atomic.Int64
+	var flushCommits atomic.Int64
+	var deleteCommits atomic.Int64
+	rec := ts.coord.Recorder(ts.id)
+	ts.mu.Lock()
+	ts.onPostApply = func(logentry.LSN) {
+		n := applied.Add(1)
+		if n <= 200 {
+			rec.RecordStatement(makeSampleN(pNow, int(n), "SELECT ?", uint64(n), 0, opt.None[string]()))
+		}
+	}
+	ts.beforeCommit = func(req *commitrequest.Request) {
+		if len(req.Mutations) == 0 {
+			return
+		}
+		switch req.Mutations[0].(type) {
+		case logentry.TableDelete:
+			deleteCommits.Add(1)
+		case logentry.TablePut:
+			if _, err := keyspace.DecodeStatementStatsKey(req.Mutations[0].(logentry.TablePut).Key); err == nil {
+				flushCommits.Add(1)
+			}
+		}
+	}
+	ts.mu.Unlock()
+
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	if deleteCommits.Load() != 2 {
+		t.Fatalf("deleteCommits = %d, want 2 (eviction starved)", deleteCommits.Load())
+	}
+	if flushCommits.Load() > 1 {
+		t.Fatalf("flushCommits = %d, want <= 1 (spun tiny flushes during eviction)", flushCommits.Load())
+	}
+	if got := ts.countPersistedInPeriod(t, pOld); got != 0 {
+		t.Fatalf("expired pOld still has %d persisted rows", got)
+	}
+}
+
+func TestPairsRetainAtMostTwoPeriodsAcross30Periods(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	rec := ts.coord.Recorder(ts.id)
+	for i := range 30 {
+		p := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.adj.LeaderTime()))
+		rec.RecordStatement(makeSampleN(p, i, "SELECT ?", uint64(i+1), 0, opt.None[string]()))
+		backgroundtest.RunFor(t, ts.ex, ts.clk, 10*time.Minute)
+	}
+
+	sh := ts.coord.shards[ts.id]
+	sh.mu.Lock()
+	term, ok := sh.term.Get()
+	pairCount := len(term.pairs)
+	sh.mu.Unlock()
+	if !ok {
+		t.Fatal("expected active leader term")
+	}
+	if pairCount > 2 {
+		t.Fatalf("retained %d periods in term.pairs across 30 periods, want <= 2", pairCount)
+	}
+}
+
+func TestIdleShardExpiryAfter20Days(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
+	k, v := encodeRowKV(t, p0, 1, "SELECT 1", 1)
+	ts.appendRawMutations(t, testBase, []logentry.Mutation{logentry.TablePut{Key: k, Value: v}})
+
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+	if got := len(ts.readAll(t)); got != 1 {
+		t.Fatalf("before 20d expiry saw %d rows, want 1", got)
+	}
+
+	// Jump 20 days forward with ZERO new statements.
+	if _, err := ts.clk.Advance(20 * 24 * time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	backgroundtest.RunFor(t, ts.ex, ts.clk, 2*FlushInterval)
+
+	if got := len(ts.readAll(t)); got != 0 {
+		t.Fatalf("after 20d idle expiry saw %d rows, want 0", got)
+	}
+	if got := ts.countPersistedInPeriod(t, p0); got != 0 {
+		t.Fatalf("after 20d idle expiry persisted p0 rows = %d, want 0", got)
+	}
+}
+
+func TestRestartReportsPersistedBytesWithZeroTraffic(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
+	k, v := encodeRowKV(t, p0, 1, "SELECT 1", 1)
+	ts.appendRawMutations(t, testBase, []logentry.Mutation{logentry.TablePut{Key: k, Value: v}})
+
+	ex2 := backgroundtest.New(t, ts.clk)
+	coord2 := ts.newCoordinator(ex2)
+	coord2.OnBecameLeader(ts.id)
+	coord2.StartShard(ts.id)
+	t.Cleanup(func() { _ = coord2.CloseShard(ts.id) })
+	commitsBefore := ts.commits.Load()
+	ex2.RunUntilQuiet()
+
+	ms := coord2.Metrics()
+	if len(ms) != 1 {
+		t.Fatalf("got %d metric entries, want 1", len(ms))
+	}
+	wantBytes := uint64(len(k) + len(v))
+	if ms[0].Bytes != wantBytes {
+		t.Fatalf("osmia_statement_stats_bytes = %d after restart with zero traffic, want %d", ms[0].Bytes, wantBytes)
+	}
+	if got := ts.commits.Load() - commitsBefore; got != 0 {
+		t.Fatalf("restart term load performed %d commits, want 0", got)
+	}
+}
+
+func TestRestartResumesNeedDeleteWithZeroTraffic(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	pNow := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
+	pOld := pNow - ids.StatsPeriodStart(ids.StatsPeriodMicros)
+
+	k, v := encodeRowKV(t, pOld, 1, "SELECT old", 1)
+	encMinVis, err := keyspace.EncodeStatsPeriodValue(pNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts.appendRawMutations(t, testBase, []logentry.Mutation{
+		logentry.TablePut{Key: k, Value: v},
+		logentry.TablePut{Key: keyspace.StatementStatsMinVisiblePeriodKey(), Value: encMinVis},
+	})
+	if got := ts.countPersistedInPeriod(t, pOld); got != 1 {
+		t.Fatalf("seeded pOld count = %d, want 1", got)
+	}
+
+	// Recreate Coordinator with ZERO new statements; startup load must detect
+	// keys below minVisiblePeriod and delete them immediately.
+	ex2 := backgroundtest.New(t, ts.clk)
+	coord2 := ts.newCoordinator(ex2)
+	ts.coord = coord2
+	coord2.OnBecameLeader(ts.id)
+	coord2.StartShard(ts.id)
+	t.Cleanup(func() { _ = coord2.CloseShard(ts.id) })
+	ex2.RunUntilQuiet()
+
+	if got := ts.countPersistedInPeriod(t, pOld); got != 0 {
+		t.Fatalf("after restart with zero traffic, pOld still has %d undeleted keys", got)
+	}
+}
+
+func TestStaleTermLoadDiscarded(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
+	k0, v0 := encodeRowKV(t, p0, 0, "SELECT 0", 1)
+	ts.appendRawMutations(t, testBase, []logentry.Mutation{logentry.TablePut{Key: k0, Value: v0}})
+
+	ex2 := backgroundtest.New(t, ts.clk)
+	coord2 := ts.newCoordinator(ex2)
+	ts.coord = coord2
+
+	var flipped atomic.Bool
+	ts.mu.Lock()
+	ts.onScan = func(_, _ []byte) {
+		if flipped.CompareAndSwap(false, true) {
+			coord2.OnSteppedDown(ts.id)
+			var muts []logentry.Mutation
+			for i := 1; i <= 3; i++ {
+				ki, vi := encodeRowKV(t, p0, i, "SELECT ?", 1)
+				muts = append(muts, logentry.TablePut{Key: ki, Value: vi})
+			}
+			ts.appendRawMutations(t, testBase, muts)
+			coord2.OnBecameLeader(ts.id)
+		}
+	}
+	ts.mu.Unlock()
+
+	coord2.OnBecameLeader(ts.id)
+	coord2.StartShard(ts.id)
+	t.Cleanup(func() { _ = coord2.CloseShard(ts.id) })
+	ex2.RunUntilQuiet()
+
+	if !flipped.Load() {
+		t.Fatal("stale Scan hook never fired")
+	}
+	sh := coord2.shards[ts.id]
+	sh.mu.Lock()
+	term, ok := sh.term.Get()
+	var persistedCount int
+	if ok && term.pairs[p0] != nil {
+		persistedCount = len(term.pairs[p0].persisted)
+	}
+	sh.mu.Unlock()
+	if !ok || !term.loaded {
+		t.Fatalf("new term not loaded: ok=%v loaded=%v", ok, term.loaded)
+	}
+	if persistedCount != 4 {
+		t.Fatalf("new term persisted pair count = %d, want 4 (stale load corrupted new term)", persistedCount)
+	}
+	if ms := coord2.Metrics(); len(ms) != 1 || ms[0].PeriodPairs != 4 {
+		t.Fatalf("metrics after stale load = %+v, want 1 entry with PeriodPairs=4", ms)
+	}
+}
+
+func TestReaderFiltersMinVisibleOnInMemoryDeltas(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	pNow := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
+	pOld := pNow - ids.StatsPeriodStart(ids.StatsPeriodMicros)
+
+	encMinVis, err := keyspace.EncodeStatsPeriodValue(pNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts.appendRawMutations(t, testBase, []logentry.Mutation{
+		logentry.TablePut{Key: keyspace.StatementStatsMinVisiblePeriodKey(), Value: encMinVis},
+	})
+
+	// Inject pOld directly into pending while term.minVisible is still None to
+	// simulate a concurrent sample before the worker refreshes minVisible.
+	sh := ts.coord.shards[ts.id]
+	sh.mu.Lock()
+	sh.withTerm(func(term *leaderTerm) {
+		term.addPendingLocked(bucketKey{period: pOld, other: true}, keyspace.StatementStatsValue{ExecutionCount: 1})
+	})
+	sh.mu.Unlock()
+
+	if rows := ts.readAll(t); len(rows) != 0 {
+		t.Fatalf("reader exposed in-memory delta below persisted minVisible: %+v", rows)
+	}
+}
+
+func TestFlushSkipsPeriodsBelowMinVisible(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	pNow := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
+	pOld := pNow - ids.StatsPeriodStart(ids.StatsPeriodMicros)
+
+	encMinVis, err := keyspace.EncodeStatsPeriodValue(pNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts.appendRawMutations(t, testBase, []logentry.Mutation{
+		logentry.TablePut{Key: keyspace.StatementStatsMinVisiblePeriodKey(), Value: encMinVis},
+	})
+
+	// Start shard so initial load completes, then clear term.minVisible and
+	// inject pOld into pending to exercise planFlushChunk's KV minVisible guard.
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	sh := ts.coord.shards[ts.id]
+	sh.mu.Lock()
+	sh.withTerm(func(term *leaderTerm) {
+		term.minVisible = opt.None[ids.StatsPeriodStart]()
+		term.addPendingLocked(bucketKey{period: pOld, other: true}, keyspace.StatementStatsValue{ExecutionCount: 1})
+	})
+	sh.mu.Unlock()
+
+	backgroundtest.RunFor(t, ts.ex, ts.clk, FlushInterval)
+	if got := ts.countPersistedInPeriod(t, pOld); got != 0 {
+		t.Fatalf("flush persisted %d keys below minVisible, want 0", got)
+	}
+}
+
+func TestStepDownClearsUnsavedDeltasAndHidesGauges(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.adj.LeaderTime()))
+	ts.coord.Recorder(ts.id).RecordStatement(makeSample(p0, "app.unsaved", 8, "SELECT 8", 80, "tu", 0, opt.None[string]()))
+
+	if ms := ts.coord.Metrics(); len(ms) != 1 || ms[0].PeriodPairs != 1 {
+		t.Fatalf("leader Metrics() = %+v, want 1 entry with PeriodPairs=1", ms)
+	}
+	ts.coord.OnSteppedDown(ts.id)
+	if ms := ts.coord.Metrics(); len(ms) != 0 {
+		t.Fatalf("non-leader Metrics() = %+v, want empty", ms)
+	}
+	if rows := ts.readAll(t); len(rows) != 0 {
+		t.Fatalf("after step-down readAll() = %+v, want empty", rows)
+	}
+	ts.coord.OnBecameLeader(ts.id)
+	if rows := ts.readAll(t); len(rows) != 0 {
+		t.Fatalf("after re-election readAll() = %+v, want empty (stale unsaved delta survived step-down)", rows)
+	}
+}
+
+func TestUnexpectedCommitErrorPropagatesToStopOnFailure(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.adj.LeaderTime()))
+	ts.coord.Recorder(ts.id).RecordStatement(makeSample(p0, "app.boom", 11, "SELECT 11", 11, "tb", 0, opt.None[string]()))
+
+	wantErr := dberr.Internal(errors.New("deliberate commit bug"))
+	var gotFatal atomic.Pointer[error]
+	ts.mu.Lock()
+	ts.onFatal = func(err error) {
+		e := err
+		gotFatal.Store(&e)
+	}
+	ts.commitWrap = func(shardcommit.Leader) shardcommit.Leader {
+		return fakeLeader{commit: func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+			return commitrequest.Answer{}, wantErr
+		}}
+	}
+	ts.mu.Unlock()
+
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	fp := gotFatal.Load()
+	if fp == nil || !errors.Is(*fp, wantErr) {
+		t.Fatalf("StopOnFailure got %v, want %v", fp, wantErr)
+	}
+}
+
+func TestUnknownCommitOutcomeDoesNotDoubleCount(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.adj.LeaderTime()))
+	ts.coord.Recorder(ts.id).RecordStatement(makeSample(p0, "app.unk", 12, "SELECT 12", 12, "tk", 0, opt.None[string]()))
+
+	var (
+		returnedUnknown atomic.Bool
+		submittedLSN    atomic.Uint64
+	)
+	ts.mu.Lock()
+	ts.commitWrap = func(base shardcommit.Leader) shardcommit.Leader {
+		return fakeLeader{commit: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			if returnedUnknown.CompareAndSwap(false, true) {
+				// Append the entry directly to the log so it applies after the
+				// flush call receives COMMIT_RESULT_UNKNOWN.
+				data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: testBase, Mutations: req.Mutations})
+				if err != nil {
+					return commitrequest.Answer{}, err
+				}
+				ticket, err := ts.log.Append(ctx, data)
+				if err != nil {
+					return commitrequest.Answer{}, err
+				}
+				submittedLSN.Store(uint64(ticket.LSN()))
+				return commitrequest.Answer{
+					Kind: commitrequest.Unknown,
+					Err:  dberr.New(reasons.CommitResultUnknown, "simulated unknown commit outcome"),
+				}, nil
+			}
+			return base.Commit(ctx, req)
+		}}
+	}
+	ts.mu.Unlock()
+
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	if !returnedUnknown.Load() {
+		t.Fatal("unknown commit wrapper never ran")
+	}
+	<-ts.machine.Views().Wait(logentry.LSN(submittedLSN.Load()))
+	backgroundtest.RunFor(t, ts.ex, ts.clk, 2*FlushInterval)
+
+	rows := ts.readAll(t)
+	if len(rows) != 1 || rows[0].Value.ExecutionCount != 1 {
+		t.Fatalf("after unknown outcome applied, rows = %+v, want 1 row with ExecutionCount=1 (double-counted)", rows)
+	}
+}
+
 func TestOverflow5000PairsAndRestartCap(t *testing.T) {
-	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-	ts := newTestShard(t, base)
+	ts := newTestShard(t, testBase)
 	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.adj.LeaderTime()))
 	rec := ts.coord.Recorder(ts.id)
 
 	for i := range MaxPairsPerPeriod {
 		rec.RecordStatement(makeSampleN(p0, i, "SELECT ?", 10, 0, opt.None[string]()))
 	}
-	// Extra outcome on existing pair #0 MUST NOT overflow.
 	rec.RecordStatement(makeSampleN(p0, 0, "SELECT ?", 15, uint32(connect.CodeInvalidArgument), opt.Some("CHECK_VIOLATION")))
 
 	beforeScene := testport.SceneCount(testport.StatementStatsOverflowOther)
-	// Pairs 5000..5002 overflow into "other" grouped by (grpc_code, reason).
 	rec.RecordStatement(makeSampleN(p0, MaxPairsPerPeriod, "SELECT overflow1", 20, 0, opt.None[string]()))
 	rec.RecordStatement(makeSampleN(p0, MaxPairsPerPeriod+1, "SELECT overflow2", 30, 0, opt.None[string]()))
 	rec.RecordStatement(makeSampleN(p0, MaxPairsPerPeriod+2, "SELECT overflow3", 40, uint32(connect.CodeInvalidArgument), opt.Some("CHECK_VIOLATION")))
@@ -551,7 +1361,6 @@ func TestOverflow5000PairsAndRestartCap(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Simulate restart with a brand-new Coordinator over the same State Machine.
 	ex2 := backgroundtest.New(t, ts.clk)
 	ts.coord = ts.newCoordinator(ex2)
 	ts.coord.OnBecameLeader(ts.id)
@@ -588,78 +1397,49 @@ func TestCapacityEvictionTarget128MiB(t *testing.T) {
 	p0 := ids.StatsPeriodStart(0)
 	p1 := p0 + ids.StatsPeriodStart(ids.StatsPeriodMicros)
 	p2 := p1 + ids.StatsPeriodStart(ids.StatsPeriodMicros)
-	s := newShardState(ShardConfig{
-		ID:           "global",
-		OpenView:     nil,
-		AppliedLSN:   nil,
-		WaitApplied:  nil,
-		Leading:      nil,
-		LeaderTime:   nil,
-		Stopped:      nil,
-		BeforeCommit: nil,
-	}, clock.NewVirtual(clock.Real{}), func() bool { return false })
-	s.periodBytes = map[ids.StatsPeriodStart]int64{
-		p0: 70 << 20,
-		p1: 70 << 20,
-		p2: 1 << 20,
+	term := leaderTerm{
+		periodBytes: map[ids.StatsPeriodStart]int64{
+			p0: 70 << 20,
+			p1: 70 << 20,
+			p2: 1 << 20,
+		},
+		persistedBytes: 141 << 20,
 	}
-	s.persistedBytes = 141 << 20
-	target, ok := s.computeEvictionTargetLocked(p2)
+	target, ok := term.computeEvictionTargetLocked(p2).Get()
 	if !ok || target != p1 {
 		t.Fatalf("computeEvictionTargetLocked = (%d, %v), want (%d, true)", target, ok, p1)
 	}
 }
 
-func TestStreamingCursorMemoryAcross50000Rows(t *testing.T) {
-	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-	ts := newTestShard(t, base)
-	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(base))
+func TestStreamingCursorBatchBoundAcross50000Rows(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
 
-	// Write 51,000 persisted rows in batches through the log so mem.Log.Run
-	// remains the sole caller of machine.Apply.
 	const totalRows = 51000
-	var lastLSN logentry.LSN
 	for start := 0; start < totalRows; start += 2000 {
 		end := min(start+2000, totalRows)
 		muts := make([]logentry.Mutation, 0, end-start)
 		for i := start; i < end; i++ {
-			var fp ids.StatementFingerprint
-			fp[28] = byte(i >> 24)
-			fp[29] = byte(i >> 16)
-			fp[30] = byte(i >> 8)
-			fp[31] = byte(i)
-			k, err := keyspace.EncodeStatementStatsKey(keyspace.StatementStatsKey{
-				PeriodStart: p0,
-				Row:         keyspace.StatementStatsShape{Fingerprint: fp},
-				GRPCCode:    0,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			v, err := keyspace.EncodeStatementStatsValue(keyspace.StatementStatsValue{
-				Statement:      opt.Some("SELECT ?"),
-				ExecutionCount: 1,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
+			k, v := encodeRowKV(t, p0, i, "SELECT ?", 1)
 			muts = append(muts, logentry.TablePut{Key: k, Value: v})
 		}
-		data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: base, Mutations: muts})
-		if err != nil {
-			t.Fatal(err)
-		}
-		ticket, err := ts.log.Append(t.Context(), data)
-		if err != nil {
-			t.Fatal(err)
-		}
-		lastLSN = ticket.LSN()
+		ts.appendRawMutations(t, testBase, muts)
 	}
-	<-ts.machine.Views().Wait(lastLSN)
 
-	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
+	var maxBatch atomic.Int64
+	var scanCalls atomic.Int64
+	ts.mu.Lock()
+	ts.onCursorScan = func(rows int) {
+		scanCalls.Add(1)
+		for {
+			cur := maxBatch.Load()
+			if int64(rows) <= cur || maxBatch.CompareAndSwap(cur, int64(rows)) {
+				break
+			}
+		}
+	}
+	ts.mu.Unlock()
+
 	streams, err := ts.coord.OpenStreams()
 	if err != nil {
 		t.Fatal(err)
@@ -671,12 +1451,14 @@ func TestStreamingCursorMemoryAcross50000Rows(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	runtime.GC()
-	runtime.ReadMemStats(&after)
 	if count != totalRows {
 		t.Fatalf("streamed %d rows, want %d", count, totalRows)
 	}
-	if after.HeapAlloc > before.HeapAlloc && after.HeapAlloc-before.HeapAlloc >= 1<<20 {
-		t.Errorf("streaming %d rows retained %d bytes on heap, want < 1 MiB", count, after.HeapAlloc-before.HeapAlloc)
+	wantCalls := int64((totalRows + cursorBatchKeys - 1) / cursorBatchKeys)
+	if got := maxBatch.Load(); got != cursorBatchKeys {
+		t.Errorf("peak rows held per cursor refill = %d, want %d", got, cursorBatchKeys)
+	}
+	if got := scanCalls.Load(); got != wantCalls {
+		t.Errorf("cursor Scan calls = %d, want %d", got, wantCalls)
 	}
 }

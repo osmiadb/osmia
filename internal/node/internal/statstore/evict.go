@@ -12,28 +12,24 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
-func (s *shardState) ensureLoadedFromView(view View, curPeriod ids.StatsPeriodStart) error {
-	s.mu.Lock()
-	loaded := s.loaded
-	s.mu.Unlock()
-	if loaded {
-		return nil
-	}
+func (s *shardState) ensureLoadedFromView(tid termID, view View, curPeriod ids.StatsPeriodStart) (stale bool, err error) {
 	minVisKey := keyspace.StatementStatsMinVisiblePeriodKey()
 	minVisRaw, hasMinVis, err := view.Get(minVisKey)
 	if err != nil {
-		return err
+		return false, err
 	}
-	var minVis ids.StatsPeriodStart
+	var minVis opt.Val[ids.StatsPeriodStart]
 	if hasMinVis {
-		minVis, err = keyspace.DecodeStatsPeriodValue(minVisRaw)
-		if err != nil {
-			return err
+		mv, derr := keyspace.DecodeStatsPeriodValue(minVisRaw)
+		if derr != nil {
+			return false, derr
 		}
+		minVis = opt.Some(mv)
 	}
+	mv, hasMV := minVis.Get()
 	periodBytes := make(map[ids.StatsPeriodStart]int64)
 	persistedPairs := make(map[ids.StatsPeriodStart]map[pairKey]struct{})
 	var totalBytes int64
@@ -45,7 +41,7 @@ func (s *shardState) ensureLoadedFromView(view View, curPeriod ids.StatsPeriodSt
 		if derr != nil {
 			return derr
 		}
-		if hasMinVis && k.PeriodStart < minVis {
+		if hasMV && k.PeriodStart < mv {
 			needDelete = true
 			return nil
 		}
@@ -71,38 +67,39 @@ func (s *shardState) ensureLoadedFromView(view View, curPeriod ids.StatsPeriodSt
 		return nil
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	s.mu.Lock()
-	s.hasMinVisible = hasMinVis
-	s.minVisible = minVis
-	s.periodBytes = periodBytes
-	s.persistedBytes = totalBytes
-	s.persistedPairs = persistedPairs
-	for p, pset := range persistedPairs {
-		kset := s.knownPairs[p]
-		if kset == nil {
-			kset = make(map[pairKey]struct{}, len(pset))
-			s.knownPairs[p] = kset
+	matched := s.withTermID(tid, func(t *leaderTerm) {
+		t.minVisible = minVis
+		if hasMV {
+			t.discardBeforeLocked(mv)
 		}
-		maps.Copy(kset, pset)
-	}
-	s.loaded = true
-	if needDelete || s.hasEvictableLocked(curPeriod) {
-		s.needEvict = true
-	}
+		t.periodBytes = periodBytes
+		t.persistedBytes = totalBytes
+		for p, pset := range persistedPairs {
+			pp := t.periodPairsOf(p)
+			maps.Copy(pp.persisted, pset)
+			maps.Copy(pp.known, pset)
+		}
+		t.prunePairsLocked(curPeriod)
+		t.loaded = true
+		if needDelete || t.hasEvictableLocked(curPeriod) {
+			t.needEvict = true
+		}
+	})
 	s.mu.Unlock()
-	return nil
+	return !matched, nil
 }
 
-func (s *shardState) computeEvictionTargetLocked(curPeriod ids.StatsPeriodStart) (ids.StatsPeriodStart, bool) {
-	if len(s.periodBytes) == 0 {
-		return 0, false
+func (t *leaderTerm) computeEvictionTargetLocked(curPeriod ids.StatsPeriodStart) opt.Val[ids.StatsPeriodStart] {
+	if len(t.periodBytes) == 0 {
+		return opt.None[ids.StatsPeriodStart]()
 	}
-	periods := make([]ids.StatsPeriodStart, 0, len(s.periodBytes))
+	periods := make([]ids.StatsPeriodStart, 0, len(t.periodBytes))
 	newest := curPeriod
-	for p := range s.periodBytes {
+	for p := range t.periodBytes {
 		periods = append(periods, p)
 		if p > newest {
 			newest = p
@@ -110,17 +107,16 @@ func (s *shardState) computeEvictionTargetLocked(curPeriod ids.StatsPeriodStart)
 	}
 	slices.Sort(periods)
 
-	target := s.minVisible
-	hasTarget := s.hasMinVisible
-	remaining := s.persistedBytes
+	target := t.minVisible
+	remaining := t.persistedBytes
 	retMicros := RetentionPeriod.Microseconds()
 
 	for _, p := range periods {
 		if p >= curPeriod {
 			break
 		}
-		if hasTarget && p < target {
-			remaining -= s.periodBytes[p]
+		if cur, hasCur := target.Get(); hasCur && p < cur {
+			remaining -= t.periodBytes[p]
 			continue
 		}
 		ageExpired := int64(newest-p) > retMicros
@@ -128,114 +124,119 @@ func (s *shardState) computeEvictionTargetLocked(curPeriod ids.StatsPeriodStart)
 		if !ageExpired && !overCap {
 			continue
 		}
-		target = p + ids.StatsPeriodStart(ids.StatsPeriodMicros)
-		hasTarget = true
-		remaining -= s.periodBytes[p]
+		target = opt.Some(p + ids.StatsPeriodStart(ids.StatsPeriodMicros))
+		remaining -= t.periodBytes[p]
 	}
+	cand, hasTarget := target.Get()
 	if !hasTarget {
-		return 0, false
+		return opt.None[ids.StatsPeriodStart]()
 	}
-	if s.hasMinVisible && target <= s.minVisible {
-		return 0, false
+	if cur, hasCur := t.minVisible.Get(); hasCur && cand <= cur {
+		return opt.None[ids.StatsPeriodStart]()
 	}
-	return target, true
+	return opt.Some(cand)
 }
 
-func (s *shardState) hasEvictableLocked(curPeriod ids.StatsPeriodStart) bool {
-	_, advance := s.computeEvictionTargetLocked(curPeriod)
-	return advance
+func (t *leaderTerm) hasEvictableLocked(curPeriod ids.StatsPeriodStart) bool {
+	return t.computeEvictionTargetLocked(curPeriod).IsSome()
 }
 
-func (s *shardState) evictStep(ctx context.Context, curPeriod ids.StatsPeriodStart, nextTick background.Next) (background.Next, error) {
+func (s *shardState) handleEvictErr(ctx context.Context, aborted bool, err error, nextTick background.Next) (background.Next, error) {
+	if aborted {
+		return background.Next{More: true}, nil
+	}
+	switch classifyCommitErr(ctx, err) {
+	case commitErrDidNotRun, commitErrUnknown:
+		return nextTick, nil
+	case commitErrCanceled:
+		return nextTick, ctx.Err()
+	case commitErrFatal:
+		return nextTick, err
+	}
+	return nextTick, err
+}
+
+func (s *shardState) evictStep(ctx context.Context, tid termID, nextTick background.Next) (background.Next, error) {
+	curPeriod := s.currentPeriod()
 	view, err := s.cfg.OpenView()
 	if err != nil {
 		return nextTick, err
 	}
-	if err := s.ensureLoadedFromView(view, curPeriod); err != nil {
-		return nextTick, errors.Join(err, view.Close())
-	}
 	snapLSN := view.LSN()
 	catVer := view.CatalogVersion()
+	minVisKey := keyspace.StatementStatsMinVisiblePeriodKey()
+	minVisRaw, hasMinVis, err := view.Get(minVisKey)
+	if err != nil {
+		return nextTick, errors.Join(err, view.Close())
+	}
+	var viewMinVis opt.Val[ids.StatsPeriodStart]
+	if hasMinVis {
+		mv, derr := keyspace.DecodeStatsPeriodValue(minVisRaw)
+		if derr != nil {
+			return nextTick, errors.Join(derr, view.Close())
+		}
+		viewMinVis = opt.Some(mv)
+	}
 
 	s.mu.Lock()
-	targetMinVis, shouldAdvance := s.computeEvictionTargetLocked(curPeriod)
-	hasMinVis := s.hasMinVisible
-	curMinVis := s.minVisible
+	var (
+		targetMinVis opt.Val[ids.StatsPeriodStart]
+		curMinVis    opt.Val[ids.StatsPeriodStart]
+	)
+	matched := s.withTermID(tid, func(t *leaderTerm) {
+		t.advanceMinVisibleLocked(viewMinVis)
+		targetMinVis = t.computeEvictionTargetLocked(curPeriod)
+		curMinVis = t.minVisible
+	})
 	s.mu.Unlock()
-
-	minVisKey := keyspace.StatementStatsMinVisiblePeriodKey()
+	if !matched {
+		return nextTick, view.Close()
+	}
 
 	// Phase E1: advance and commit minVisiblePeriod BEFORE deleting any row keys.
-	if shouldAdvance {
+	if target, shouldAdvance := targetMinVis.Get(); shouldAdvance {
 		if cerr := view.Close(); cerr != nil {
 			return nextTick, cerr
 		}
-		encMinVis, eerr := keyspace.EncodeStatsPeriodValue(targetMinVis)
+		encMinVis, eerr := keyspace.EncodeStatsPeriodValue(target)
 		if eerr != nil {
 			return nextTick, eerr
 		}
-		var aborted bool
-		_, err = (shardcommit.Committer{
-			Leading: s.cfg.Leading,
-			Build: func(context.Context) (commitrequest.Request, error) {
-				return commitrequest.Request{
-					Snapshot:           snapLSN,
-					Reads:              []commitrequest.Range{commitrequest.Point(minVisKey)},
-					Writes:             []commitrequest.Range{commitrequest.Point(minVisKey)},
-					Mutations:          []logentry.Mutation{logentry.TablePut{Key: minVisKey, Value: encMinVis}},
-					BaseCatalogVersion: ids.CatalogVersion(catVer),
-					DiskFullPolicy:     commitrequest.DiskFullRejectClient,
-				}, nil
-			},
-			Committed: func(ctx context.Context, ans commitrequest.Answer) error {
-				return s.waitApplied(ctx, ans.LSN)
-			},
-			Unknown:      shardcommit.UnknownErr,
-			BeforeCommit: s.cfg.BeforeCommit,
-		}).CommitOnce(ctx, shardcommit.SingleShot{
-			OnAborted: func(commitrequest.Answer) error {
-				aborted = true
-				return nil
-			},
-			OnBuildAgain: func(context.Context, commitrequest.Answer) error {
-				aborted = true
-				return nil
-			},
-		})
-		if err != nil {
-			if ctx.Err() != nil {
-				return nextTick, ctx.Err()
-			}
-			return nextTick, nil
+		aborted, cerr := s.commitOps(
+			ctx, tid, snapLSN, catVer,
+			[]commitrequest.Range{commitrequest.Point(minVisKey)},
+			[]commitrequest.Range{commitrequest.Point(minVisKey)},
+			[]logentry.Mutation{logentry.TablePut{Key: minVisKey, Value: encMinVis}},
+		)
+		if aborted || cerr != nil {
+			return s.handleEvictErr(ctx, aborted, cerr, nextTick)
 		}
-		if aborted {
-			return background.Next{More: true}, nil
-		}
+		afterPeriod := s.currentPeriod()
 		s.mu.Lock()
-		if !s.leading {
-			s.mu.Unlock()
-			return nextTick, nil
-		}
-		s.hasMinVisible = true
-		s.minVisible = targetMinVis
-		s.discardBeforeLocked(targetMinVis)
-		s.needEvict = true
+		s.withTermID(tid, func(t *leaderTerm) {
+			t.advanceMinVisibleLocked(opt.Some(target))
+			t.needEvict = true
+			t.prunePairsLocked(afterPeriod)
+		})
 		s.mu.Unlock()
 		return background.Next{More: true}, nil
 	}
 
-	if !hasMinVis {
+	mv, hasMV := curMinVis.Get()
+	if !hasMV {
 		if cerr := view.Close(); cerr != nil {
 			return nextTick, cerr
 		}
 		s.mu.Lock()
-		s.needEvict = false
+		s.withTermID(tid, func(t *leaderTerm) {
+			t.needEvict = false
+		})
 		s.mu.Unlock()
 		return nextTick, nil
 	}
 
-	// Phase E2: delete row keys strictly below curMinVis in <= EvictMaxKeys chunks.
-	cutoffSpan, serr := keyspace.StatementStatsPeriodSpan(curMinVis)
+	// Phase E2: delete row keys strictly below mv in <= EvictMaxKeys chunks.
+	cutoffSpan, serr := keyspace.StatementStatsPeriodSpan(mv)
 	if serr != nil {
 		return nextTick, errors.Join(serr, view.Close())
 	}
@@ -269,9 +270,13 @@ func (s *shardState) evictStep(ctx context.Context, curPeriod ids.StatsPeriodSta
 		return nextTick, cerr
 	}
 	if len(dels) == 0 {
+		afterPeriod := s.currentPeriod()
 		s.mu.Lock()
-		s.needEvict = s.hasEvictableLocked(curPeriod)
-		more := s.needEvict
+		var more bool
+		s.withTermID(tid, func(t *leaderTerm) {
+			t.needEvict = t.hasEvictableLocked(afterPeriod)
+			more = t.needEvict
+		})
 		s.mu.Unlock()
 		if more {
 			return background.Next{More: true}, nil
@@ -285,66 +290,38 @@ func (s *shardState) evictStep(ctx context.Context, curPeriod ids.StatsPeriodSta
 		writes[i] = commitrequest.Point(d.key)
 		muts[i] = logentry.TableDelete{Key: d.key}
 	}
-	var aborted bool
-	_, err = (shardcommit.Committer{
-		Leading: s.cfg.Leading,
-		Build: func(context.Context) (commitrequest.Request, error) {
-			return commitrequest.Request{
-				Snapshot:           snapLSN,
-				Reads:              []commitrequest.Range{commitrequest.Point(minVisKey)},
-				Writes:             writes,
-				Mutations:          muts,
-				BaseCatalogVersion: ids.CatalogVersion(catVer),
-				DiskFullPolicy:     commitrequest.DiskFullRejectClient,
-			}, nil
-		},
-		Committed: func(ctx context.Context, ans commitrequest.Answer) error {
-			return s.waitApplied(ctx, ans.LSN)
-		},
-		Unknown:      shardcommit.UnknownErr,
-		BeforeCommit: s.cfg.BeforeCommit,
-	}).CommitOnce(ctx, shardcommit.SingleShot{
-		OnAborted: func(commitrequest.Answer) error {
-			aborted = true
-			return nil
-		},
-		OnBuildAgain: func(context.Context, commitrequest.Answer) error {
-			aborted = true
-			return nil
-		},
-	})
-	if err != nil {
-		if ctx.Err() != nil {
-			return nextTick, ctx.Err()
-		}
-		return nextTick, nil
-	}
-	if aborted {
-		return background.Next{More: true}, nil
+	aborted, cerr := s.commitOps(
+		ctx, tid, snapLSN, catVer,
+		[]commitrequest.Range{commitrequest.Point(minVisKey)},
+		writes,
+		muts,
+	)
+	if aborted || cerr != nil {
+		return s.handleEvictErr(ctx, aborted, cerr, nextTick)
 	}
 
+	afterPeriod := s.currentPeriod()
 	s.mu.Lock()
-	if !s.leading {
-		s.mu.Unlock()
-		return nextTick, nil
-	}
-	for _, d := range dels {
-		if cur, ok := s.periodBytes[d.period]; ok {
-			next := cur - d.bytes
-			if next <= 0 {
-				delete(s.periodBytes, d.period)
-				s.persistedBytes -= cur
-			} else {
-				s.periodBytes[d.period] = next
-				s.persistedBytes -= d.bytes
+	var more bool
+	s.withTermID(tid, func(t *leaderTerm) {
+		for _, d := range dels {
+			if cur, ok := t.periodBytes[d.period]; ok {
+				next := cur - d.bytes
+				if next <= 0 {
+					delete(t.periodBytes, d.period)
+					t.persistedBytes -= cur
+				} else {
+					t.periodBytes[d.period] = next
+					t.persistedBytes -= d.bytes
+				}
 			}
 		}
-	}
-	if s.persistedBytes < 0 {
-		s.persistedBytes = 0
-	}
-	more := len(dels) == EvictMaxKeys || s.hasEvictableLocked(curPeriod)
-	s.needEvict = more
+		if t.persistedBytes < 0 {
+			t.persistedBytes = 0
+		}
+		more = len(dels) == EvictMaxKeys || t.hasEvictableLocked(afterPeriod)
+		t.needEvict = more
+	})
 	s.mu.Unlock()
 	if more {
 		return background.Next{More: true}, nil

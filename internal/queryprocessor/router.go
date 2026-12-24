@@ -81,12 +81,12 @@ type singleShard struct {
 	reader *reader
 }
 
-func (s singleShard) ID() ids.ShardID                        { return shardmap.GlobalID }
-func (s singleShard) Storage() Storage                       { return s.reader.storage }
-func (s singleShard) Journal() Journal                       { return s.reader.journal }
-func (s singleShard) LeaderTime() time.Time                  { return s.reader.now() }
+func (s singleShard) ID() ids.ShardID                             { return shardmap.GlobalID }
+func (s singleShard) Storage() Storage                            { return s.reader.storage }
+func (s singleShard) Journal() Journal                            { return s.reader.journal }
+func (s singleShard) LeaderTime() time.Time                       { return s.reader.now() }
 func (s singleShard) BeginInFlight(SlotAdmission) (func(), error) { return func() {}, nil }
-func (s singleShard) Processor() (*Processor, bool)          { return nil, false }
+func (s singleShard) Processor() (*Processor, bool)               { return nil, false }
 
 type singleShardRouter struct {
 	shard singleShard

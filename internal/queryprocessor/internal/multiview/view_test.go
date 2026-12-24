@@ -71,13 +71,13 @@ type openTestShard struct {
 	journal snapshots.Journal
 }
 
-func (s openTestShard) ID() ids.ShardID                         { return s.id }
-func (s openTestShard) Storage() snapshots.Storage              { return s.storage }
-func (s openTestShard) Journal() snapshots.Journal              { return s.journal }
-func (s openTestShard) LeaderTime() time.Time                   { return time.Unix(10, 0) }
+func (s openTestShard) ID() ids.ShardID                                  { return s.id }
+func (s openTestShard) Storage() snapshots.Storage                       { return s.storage }
+func (s openTestShard) Journal() snapshots.Journal                       { return s.journal }
+func (s openTestShard) LeaderTime() time.Time                            { return time.Unix(10, 0) }
 func (s openTestShard) BeginInFlight(slotgate.Admission) (func(), error) { return func() {}, nil }
-func (s openTestShard) Snapshots() (*snapshots.Registry, bool)  { return nil, false }
-func (s openTestShard) WaitAllRefTickets(context.Context) error { return nil }
+func (s openTestShard) Snapshots() (*snapshots.Registry, bool)           { return nil, false }
+func (s openTestShard) WaitAllRefTickets(context.Context) error          { return nil }
 
 func TestOpenShardsParallelFirstNonCancelErrorWins(t *testing.T) {
 	// sh0 blocks in Wait(lsn) until shard 1 fails and cancels openCtx, so sh0

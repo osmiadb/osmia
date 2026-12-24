@@ -192,11 +192,17 @@ func enforceMinWatermark(ctx context.Context, p *Processor, targetID ids.ShardID
 		return watermarkBarrier{}, err
 	}
 	var minLSN logentry.LSN
-	if tok.Pos.ShardMapEpoch == currentEpoch {
+	switch {
+	case tok.Pos.ShardMapEpoch > currentEpoch:
+		return watermarkBarrier{}, dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("the shard map epoch %d of the node is behind epoch %d of min_watermark; send the request again once the shard map updates", uint64(currentEpoch), uint64(tok.Pos.ShardMapEpoch)))
+	case tok.Pos.ShardMapEpoch == currentEpoch:
 		if tok.Pos.LSN > committed {
 			return watermarkBarrier{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the LSN %d of min_watermark exceeds the committed LSN %d of the shard", uint64(tok.Pos.LSN), uint64(committed)))
 		}
 		minLSN = tok.Pos.LSN
+	default:
+		// tok.Pos.ShardMapEpoch < currentEpoch: LSNs from an older epoch are
+		// not comparable against the current epoch's LSN space.
 	}
 	refLSN, hasRef := tok.Pos.RefLSN.Get()
 	catchShards := []ids.ShardID{targetID}
@@ -213,8 +219,11 @@ func enforceMinWatermark(ctx context.Context, p *Processor, targetID ids.ShardID
 				return watermarkBarrier{}, werr
 			}
 			catchShards = append(catchShards, shardmap.GlobalID)
-		} else if refLSN > committed {
-			return watermarkBarrier{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the reference LSN %d of min_watermark exceeds the committed LSN %d of the shard", uint64(refLSN), uint64(committed)))
+		} else {
+			if refLSN > committed {
+				return watermarkBarrier{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the reference LSN %d of min_watermark exceeds the committed LSN %d of the shard", uint64(refLSN), uint64(committed)))
+			}
+			minLSN = max(minLSN, refLSN)
 		}
 	}
 	if err := p.router.CatchUpCatalogFor(ctx, logentry.LSN(tok.Pos.CatalogVersion), "min_watermark", catchShards...); err != nil {

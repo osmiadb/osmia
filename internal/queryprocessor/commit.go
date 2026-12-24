@@ -208,6 +208,14 @@ func (e conflictError) Unwrap() error {
 // other runs, or in a run alone.
 type send func(context.Context, commitrequest.Request) (commitrequest.Answer, error)
 
+// commitResult summarizes the outcome of commitCatalog.
+type commitResult struct {
+	catalogVersion logentry.LSN
+	commitPos      opt.Val[commitrequest.CommitPos]
+	ansLSN         logentry.LSN
+	committed      bool
+}
+
 // commitCatalog commits tx, and returns when the State Machine applied its
 // entry. It sends the commit request of tx with send. A transaction that wrote
 // nothing sends no request, and never conflicts.
@@ -236,13 +244,6 @@ type send func(context.Context, commitrequest.Request) (commitrequest.Answer, er
 //
 // The entry joins the group of the entries that the Journal makes durable
 // together, so the commits that arrive together share one sync.
-type commitResult struct {
-	catalogVersion logentry.LSN
-	commitPos      opt.Val[commitrequest.CommitPos]
-	ansLSN         logentry.LSN
-	committed      bool
-}
-
 func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, diskFullPolicy commitrequest.DiskFullPolicy, ca *commitAuth) (commitResult, error) {
 	if err := tx.CheckLive(); err != nil {
 		return commitResult{}, abort(tx, err)

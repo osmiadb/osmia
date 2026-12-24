@@ -228,7 +228,6 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 			return multiview.PreparedScatter{
 				Plan:       cp.Bound.Plan,
 				NeedGlobal: false,
-				BeforeOpen: nil,
 				OnGlobal:   nil,
 				Stream: func(*multiview.MultiView, *account.Statement, exec.Leader) (exec.PageTokens, error) {
 					return exec.PageTokens{}, nil
@@ -271,7 +270,6 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 			return multiview.PreparedScatter{
 				Plan:       &plan.Select{Root: &plan.SystemView{View: systemviews.StreamStats, Mode: catalog.ModeNoTenant}},
 				NeedGlobal: false,
-				BeforeOpen: nil,
 				OnGlobal:   nil,
 				Stream: func(*multiview.MultiView, *account.Statement, exec.Leader) (exec.PageTokens, error) {
 					return exec.PageTokens{}, nil

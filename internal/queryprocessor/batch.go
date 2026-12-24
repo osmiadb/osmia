@@ -649,7 +649,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 			b.catalogVersion = snapCatalog
 		}
 		if !b.hasDDL {
-			wm, werr := encodeCommittedOrSnapshotWatermark(p.router, b.req.Tenant(), cr.commitPos, sLSN, cr.ansLSN, sharedLSN, snapCatalog)
+			wm, werr := encodeCommittedOrSnapshotWatermark(p.router, b.req.Tenant(), cr.commitPos, sLSN, cr.ansLSN, sharedLSN, b.catalogVersion)
 			if werr != nil {
 				return nil, werr
 			}
@@ -819,7 +819,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 			b.catalogVersion = snapCatalog
 		}
 		if !b.hasDDL {
-			wm, werr := encodeCommittedOrSnapshotWatermark(p.router, b.req.Tenant(), cr.commitPos, sLSN, cr.ansLSN, sharedLSN, snapCatalog)
+			wm, werr := encodeCommittedOrSnapshotWatermark(p.router, b.req.Tenant(), cr.commitPos, sLSN, cr.ansLSN, sharedLSN, b.catalogVersion)
 			if werr != nil {
 				return nil, werr
 			}

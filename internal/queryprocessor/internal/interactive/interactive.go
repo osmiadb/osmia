@@ -414,18 +414,19 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 				return err
 			}
 			if _, own := it.admission.(admitOwn); key != nil && own {
-				if _, _, gerr := it.tx.Get(nil, key.record); gerr != nil {
-					it.end(gerr)
-					return it.err
+				if done, err := it.recorded(); done || err != nil {
+					return err
 				}
 			}
 		}
 	}
-	if deps.CheckDatabaseID != nil {
-		if derr := deps.CheckDatabaseID(); derr != nil {
-			it.end(derr)
-			return it.err
-		}
+	if deps.CheckDatabaseID == nil {
+		it.end(dberr.Internal(errors.New("interactive CheckDatabaseID callback is missing")))
+		return it.err
+	}
+	if derr := deps.CheckDatabaseID(); derr != nil {
+		it.end(derr)
+		return it.err
 	}
 	deps.Snapshots.Watch(s.Entry(), snapshots.HolderTransaction, it.expire)
 	stop := context.AfterFunc(ctx, func() { it.abort(context.Cause(ctx)) })
@@ -672,6 +673,10 @@ func (it *Session[S]) commit(ctx context.Context) error {
 		it.end(dberr.Internal(errors.New("interactive VerifyCommitAuth callback is missing")))
 		return it.err
 	}
+	if it.deps.OnCommitWatermark == nil {
+		it.end(dberr.Internal(errors.New("interactive OnCommitWatermark callback is missing")))
+		return it.err
+	}
 	if verr := it.deps.VerifyCommitAuth(ctx, it.cap.Principal(), it.tx.Tenant(), it.catalog, it.privs, it.nonLifecycle); verr != nil {
 		it.end(verr)
 		return it.err
@@ -721,7 +726,7 @@ func (it *Session[S]) commit(ctx context.Context) error {
 	if err == nil {
 		commitPos, ansLSN, err = it.deps.CommitTx(ctx, tx, policy, ca)
 	}
-	if err == nil && it.deps.OnCommitWatermark != nil {
+	if err == nil {
 		err = it.deps.OnCommitWatermark(commitPos, sLSN, ansLSN, sharedLSN, catVer)
 	}
 	if err != nil {
@@ -817,6 +822,7 @@ func (it *Session[S]) recorded() (bool, error) {
 	it.mu.Lock()
 	defer it.mu.Unlock()
 	k := it.key
+	k.replaced = 0
 	value, found, err := it.tx.Lookup(k.record)
 	if err == nil && found {
 		var r idempotency.Record
@@ -833,10 +839,11 @@ func (it *Session[S]) recorded() (bool, error) {
 							if r.Kind != idempotency.RecordOfTransaction || r.Hash != k.Hash {
 								return idempotency.KeyReused(r, idempotency.RecordOfTransaction)
 							}
-							if it.deps.OnReplayWatermark != nil {
-								if werr := it.deps.OnReplayWatermark(r.CommitPos); werr != nil {
-									return werr
-								}
+							if it.deps.OnReplayWatermark == nil {
+								return dberr.Internal(errors.New("interactive OnReplayWatermark callback is missing"))
+							}
+							if werr := it.deps.OnReplayWatermark(r.CommitPos); werr != nil {
+								return werr
 							}
 							if rerr := k.Replay(r.Response, it.catalog); rerr != nil {
 								return rerr

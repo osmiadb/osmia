@@ -307,7 +307,6 @@ func (mv *MultiView) ShardViews() []exec.ShardView {
 type PreparedScatter struct {
 	Plan       plan.Plan
 	NeedGlobal bool
-	BeforeOpen func(ctx context.Context) (minGlobalLSN, minCatVer logentry.LSN, err error)
 	OnGlobal   func(lsn, catVer logentry.LSN) error
 	Stream     func(mv *MultiView, st *account.Statement, lead exec.Leader) (exec.PageTokens, error)
 }
@@ -349,12 +348,13 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		}
 	}
 
+	var minMetaLSN logentry.LSN
 	for {
 		if err := ctx.Err(); err != nil {
 			return exec.PageTokens{}, err
 		}
 
-		metaSnap, err := openShardSnapshot(ctx, deps.Router.Meta(), 0)
+		metaSnap, err := openShardSnapshot(ctx, deps.Router.Meta(), minMetaLSN)
 		if err != nil {
 			return exec.PageTokens{}, err
 		}
@@ -383,32 +383,22 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		}
 		mv.acct = req.Transaction(mv.checkExpired)
 
-		bindTx := &MetaBindView{mv: mv}
+		bindTx := &MetaBindView{mv: mv, globalIsMeta: deps.Router.Global().ID() == metaSnap.id}
 		ps, err := deps.Prepare(bindTx)
 		if err != nil {
 			qcancel()
 			releaseMeta()
 			return exec.PageTokens{}, err
 		}
-		var minGlobalLSN, minWMCatVer logentry.LSN
-		if ps.BeforeOpen != nil {
-			minGlobalLSN, minWMCatVer, err = ps.BeforeOpen(ctx)
-			if err != nil {
-				qcancel()
-				releaseMeta()
-				return exec.PageTokens{}, err
+		if bindTx.reopen {
+			if bindTx.globalIsMeta {
+				minMetaLSN = max(minMetaLSN, bindTx.minGlobalLSN)
 			}
-			if metaCatVer < minWMCatVer {
-				qcancel()
-				releaseMeta()
-				continue
-			}
-			if ps.NeedGlobal && deps.Router.Global().ID() == metaSnap.id && metaSnap.lsn < minGlobalLSN {
-				qcancel()
-				releaseMeta()
-				continue
-			}
+			qcancel()
+			releaseMeta()
+			continue
 		}
+		minGlobalLSN, minWMCatVer := bindTx.minGlobalLSN, bindTx.minWMCatVer
 		pl := ps.Plan
 		needs := planNeeds(pl)
 
@@ -673,7 +663,29 @@ func openShardsParallel(ctx context.Context, shards []Shard, minShardID ids.Shar
 
 // MetaBindView exposes only Meta's catalog and key lookup during query bind.
 type MetaBindView struct {
-	mv *MultiView
+	mv           *MultiView
+	globalIsMeta bool
+	minGlobalLSN logentry.LSN
+	minWMCatVer  logentry.LSN
+	reopen       bool
+}
+
+// AdmitBeforeOpen runs beforeOpen after authorization and sysview checks on
+// MetaBindView, recording the returned barriers for Scatter. It returns
+// reopen=true when Meta's open snapshot lags minCatVer or (when needGlobal is
+// true and Global shares Meta) minGlobalLSN.
+func (b *MetaBindView) AdmitBeforeOpen(ctx context.Context, needGlobal bool, beforeOpen func(context.Context) (minGlobalLSN, minCatVer logentry.LSN, err error)) (bool, error) {
+	minGlobalLSN, minCatVer, err := beforeOpen(ctx)
+	if err != nil {
+		return false, err
+	}
+	b.minGlobalLSN = minGlobalLSN
+	b.minWMCatVer = minCatVer
+	if b.mv.meta.view.CatalogVersion() < minCatVer || (needGlobal && b.globalIsMeta && b.mv.meta.lsn < minGlobalLSN) {
+		b.reopen = true
+		return true, nil
+	}
+	return false, nil
 }
 
 func (b *MetaBindView) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) {

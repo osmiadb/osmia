@@ -290,14 +290,15 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 			t.Fatalf("HighestObjectID(%s): %v", id, err)
 		}
 		rawAdj := adjudicator.Start(adjudicator.Config{
-			Journal:    log,
-			Closed:     journal.ErrClosed,
-			Clock:      clk,
-			LeaderTime: e.machine.Views().LeaderTime(),
-			Floor:      log.CommittedLSN(),
-			ObjectIDs:  uint64(highest),
-			ReadChunk:  ReadChunk(state),
-			ReadState:  stateReader(state),
+			Journal:       log,
+			Closed:        journal.ErrClosed,
+			Clock:         clk,
+			LeaderTime:    e.machine.Views().LeaderTime(),
+			Floor:         log.CommittedLSN(),
+			ObjectIDs:     uint64(highest),
+			ReadChunk:     ReadChunk(state),
+			ReadState:     stateReader(state),
+			ShardMapEpoch: router.ShardMapEpoch,
 		})
 		var adj Adjudicator = &testAdjudicator{Adjudicator: rawAdj}
 		if c.wrapTenantAdj != nil {

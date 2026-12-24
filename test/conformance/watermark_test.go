@@ -1,6 +1,8 @@
 package conformance
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,13 +73,14 @@ func TestWatermarkEmissionAndValidationAcrossRPCs(t *testing.T) {
 				t.Fatalf("multi-frame Query = (%v, rows=%d, wm=%q), want 3 rows and final watermark", mqGot, len(mqRes.GetRows()), mqRes.GetWatermark())
 			}
 
-			// Mode 2 CROSS TENANT and non-auto_increments system.* emit "" and reject min_watermark with INVALID_REQUEST.
+			// Mode 2 CROSS TENANT and non-auto_increments system.* (including joins/subqueries with auto_increments) emit "" and reject min_watermark with INVALID_REQUEST.
 			for _, tc := range []struct {
 				name string
 				sql  string
 			}{
 				{"cross_tenant", "CROSS TENANT SELECT id FROM t_items"},
 				{"system_tables", "SELECT table_name FROM system.tables"},
+				{"auto_increments_and_tables", "SELECT table_name FROM system.auto_increments WHERE EXISTS (SELECT 1 FROM system.tables)"},
 			} {
 				qGot, qRes := cl.query(t, &osmiav1.QueryRequest{Sql: tc.sql})
 				if qGot.code != 0 || qRes.GetWatermark() != "" {
@@ -85,6 +88,79 @@ func TestWatermarkEmissionAndValidationAcrossRPCs(t *testing.T) {
 				}
 				badGot, _ := cl.query(t, &osmiav1.QueryRequest{Sql: tc.sql, MinWatermark: wWrite})
 				wantError(t, "Query "+tc.name+" with min_watermark", badGot, connect.CodeInvalidArgument, "INVALID_REQUEST", nil)
+			}
+
+			// 0-row Query emits exactly one final frame carrying a non-empty watermark.
+			zeroStream, err := cl.db.Query(t.Context(), &osmiav1.QueryRequest{Sql: "SELECT v FROM items WHERE id = 999999", MinWatermark: wWrite})
+			if err != nil {
+				t.Fatalf("0-row Query start: %v", err)
+			}
+			var zeroFrames []*osmiav1.QueryResponse
+			for {
+				part, rerr := zeroStream.Receive()
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+				if rerr != nil {
+					t.Fatalf("0-row Query Receive: %v", rerr)
+				}
+				zeroFrames = append(zeroFrames, part)
+			}
+			if err := zeroStream.Close(); err != nil {
+				t.Fatalf("0-row Query Close: %v", err)
+			}
+			if len(zeroFrames) != 1 {
+				t.Fatalf("0-row Query frames = %d, want 1", len(zeroFrames))
+			}
+			if len(zeroFrames[0].GetRows()) != 0 || zeroFrames[0].GetWatermark() == "" {
+				t.Fatalf("0-row Query frame = (rows=%d wm=%q), want 0 rows and non-empty watermark", len(zeroFrames[0].GetRows()), zeroFrames[0].GetWatermark())
+			}
+
+			// Paginated multi-frame Query: intermediate frames emit "", final frame emits watermark and next_page_token.
+			readPage := func(pageToken string) (rows int, nextToken, wm string) {
+				t.Helper()
+				stream, serr := cl.db.Query(t.Context(), &osmiav1.QueryRequest{
+					Sql:          "SELECT id, v FROM items WHERE id >= 10 ORDER BY id",
+					PageSize:     2,
+					PageToken:    pageToken,
+					MinWatermark: wWrite,
+				})
+				if serr != nil {
+					t.Fatalf("paginated Query start: %v", serr)
+				}
+				var parts []*osmiav1.QueryResponse
+				for {
+					part, rerr := stream.Receive()
+					if errors.Is(rerr, io.EOF) {
+						break
+					}
+					if rerr != nil {
+						t.Fatalf("paginated Query Receive: %v", rerr)
+					}
+					parts = append(parts, part)
+					rows += len(part.GetRows())
+				}
+				if cerr := stream.Close(); cerr != nil {
+					t.Fatalf("paginated Query Close: %v", cerr)
+				}
+				if len(parts) == 0 {
+					t.Fatal("paginated Query returned 0 frames")
+				}
+				for i, p := range parts[:len(parts)-1] {
+					if p.GetWatermark() != "" {
+						t.Fatalf("paginated Query frame %d emitted watermark %q before final frame", i, p.GetWatermark())
+					}
+				}
+				last := parts[len(parts)-1]
+				return rows, last.GetNextPageToken(), last.GetWatermark()
+			}
+			p1Rows, p1Next, p1WM := readPage("")
+			if p1Rows != 2 || p1Next == "" || p1WM == "" {
+				t.Fatalf("page 1 = (rows=%d next=%q wm=%q), want (2, non-empty, non-empty)", p1Rows, p1Next, p1WM)
+			}
+			p2Rows, p2Next, p2WM := readPage(p1Next)
+			if p2Rows != 1 || p2Next != "" || p2WM == "" {
+				t.Fatalf("page 2 = (rows=%d next=%q wm=%q), want (1, empty, non-empty)", p2Rows, p2Next, p2WM)
 			}
 
 			// Mode 1 tenant watermark and partition mismatch rejection.

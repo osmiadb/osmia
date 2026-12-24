@@ -4,12 +4,16 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -279,4 +283,389 @@ func TestScannedBytesStreamsScheduledDLQUnsettledAndStatsViews(t *testing.T) {
 	if got := statsAcct.ScannedBytes(); got != 0 {
 		t.Errorf("system-view stats helpers recorded ScannedBytes=%d, want 0", got)
 	}
+}
+
+func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
+	i64 := types.Of(types.Int64)
+	str := types.Of(types.String)
+
+	// 1. ScanCrossLinkPage and scanNoBitmapCrossLink (0-bitmap source with PK-prefix link).
+	t.Run("CrossLinkPageAndNoBitmapCrossLink", func(t *testing.T) {
+		projectsDef := catalog.NewTable(611)
+		for _, c := range []catalog.Column{{Name: "id", Type: i64}, {Name: "name", Type: str}} {
+			if _, err := projectsDef.AddColumn(c.Name, c.Type); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := projectsDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+			t.Fatal(err)
+		}
+		nameIdx, err := projectsDef.AddIndex(2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msDef := catalog.NewTable(612)
+		for _, c := range []catalog.Column{
+			{Name: "project_id", Type: i64},
+			{Name: "milestone_no", Type: i64},
+			{Name: "payload", Type: str},
+		} {
+			if _, err := msDef.AddColumn(c.Name, c.Type); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := msDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
+			t.Fatal(err)
+		}
+		projects := codec.Table{TableRef: catalog.TableRef{Def: projectsDef}}
+		ms := codec.Table{TableRef: catalog.TableRef{Def: msDef}}
+		tx := newBitmapMemTxn()
+		setupAcct := statement(t)
+		if err := rowwrite.Apply(tx, setupAcct, &projects, "VALUES", rowwrite.Change{New: encoded(t, projects, []types.Value{types.Int64Value(1), types.StringValue("Alpha")})}); err != nil {
+			t.Fatal(err)
+		}
+		for _, no := range []int64{1, 2} {
+			if err := rowwrite.Apply(tx, setupAcct, &ms, "VALUES", rowwrite.Change{New: encoded(t, ms, []types.Value{types.Int64Value(1), types.Int64Value(no), types.StringValue("payload-data")})}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// ScanCrossLinkPage: acct.ScannedBytes() must equal exact res.ScannedBytes (> 0).
+		pageAcct := statement(t)
+		pageRes, err := ScanCrossLinkPage(source.TransactionalScan(tx, tx), pageAcct, ms, CrossLinkPageOptions{
+			Hop: scanplan.LinkHop[codec.Table, catalog.ReadSource]{
+				Link:     catalog.Link{Columns: []catalog.ColumnID{1}},
+				Origin:   ms,
+				Target:   projects,
+				PKPrefix: true,
+				Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 0, Access: scanplan.LinkColPKPrefix[catalog.ReadSource]{}}},
+			},
+			OrderIndexID: nameIdx,
+			Desc:         false,
+			NullsFirst:   false,
+			PKDesc:       false,
+			Reverse:      false,
+			Boundary:     nil,
+			OrderLower:   nil,
+			OrderUpper:   nil,
+			NullOrder:    NullOrderAll,
+			Where:        nil,
+			LazyLinks:    nil,
+			OrderSource:  nil,
+			RowSource:    nil,
+			ScanLimit:    UnlimitedPageScan(),
+			Want:         opt.None[uint64](),
+			Residual:     false,
+			Columnar:     nil,
+		}, func(codec.Row, types.Value, int) (PageAction, error) {
+			return PageContinue, nil
+		})
+		if err != nil {
+			t.Fatalf("ScanCrossLinkPage: %v", err)
+		}
+		if pageRes.ScannedBytes <= 0 || pageAcct.ScannedBytes() != uint64(pageRes.ScannedBytes) {
+			t.Errorf("ScanCrossLinkPage acct=%d res=%d, want equal and > 0", pageAcct.ScannedBytes(), pageRes.ScannedBytes)
+		}
+
+		// scanNoBitmapCrossLink (pullable small target): exact target bitmap + row_id_map + origin table_row bytes.
+		noBM := statement(t)
+		var originBytes uint64
+		targetPred := EqPred{IndexID: nameIdx, Value: types.StringValue("Alpha")}
+		evalRes, err := EvalBitmap(source.TransactionalScan(tx, tx), statement(t), projects, targetPred)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer evalRes.Release()
+		var mapBytes uint64
+		evalRes.Rows.ForEach(func(raw uint64) bool {
+			mk, mkErr := tablekey.RowIdMapKey(projects.Def.ID, keyspace.NoTenant(), ids.RowID(raw))
+			if mkErr != nil {
+				t.Fatal(mkErr)
+			}
+			mapBytes += uint64(len(mk) + len(tx.keys[string(mk)]))
+			return true
+		})
+		if err := ScanBitmap(source.TransactionalScan(tx, tx), noBM, ms, BitmapScanOptions{
+			LazyLinks: []AdaptiveLinkPred{{
+				Link: BitmapLinkExpr{
+					Hops: []scanplan.LinkHop[codec.Table, catalog.ReadSource]{{
+						Origin:   ms,
+						Target:   projects,
+						PKPrefix: true,
+						Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 0, Access: scanplan.LinkColPKPrefix[catalog.ReadSource]{}}},
+					}},
+					Target: BitmapTargetPred{Expr: targetPred},
+				},
+			}},
+		}, func(_ codec.Row, size int) (bool, error) {
+			originBytes += uint64(size)
+			return true, nil
+		}); err != nil {
+			t.Fatalf("ScanBitmap no-bitmap cross-link: %v", err)
+		}
+		wantNoBM := uint64(evalRes.ScannedBytes) + mapBytes + originBytes
+		if originBytes == 0 || noBM.ScannedBytes() != wantNoBM {
+			t.Errorf("scanNoBitmapCrossLink ScannedBytes=%d, want %d (target=%d map=%d origin=%d)", noBM.ScannedBytes(), wantNoBM, evalRes.ScannedBytes, mapBytes, originBytes)
+		}
+	})
+
+	// 2. ScanBitmapPage and all ScanBitmap lazy-link sub-paths.
+	t.Run("BitmapPageAndLazyLinkSubPaths", func(t *testing.T) {
+		targetsDef := catalog.NewTable(613)
+		for _, c := range []catalog.Column{{Name: "id", Type: i64}, {Name: "flag", Type: i64}} {
+			if _, err := targetsDef.AddColumn(c.Name, c.Type); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := targetsDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+			t.Fatal(err)
+		}
+		flagIdx, err := targetsDef.AddIndex(2)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		itemsDef := catalog.NewTable(614)
+		for _, c := range []catalog.Column{{Name: "id", Type: i64}, {Name: "target_id", Type: i64}, {Name: "grp", Type: i64}} {
+			if _, err := itemsDef.AddColumn(c.Name, c.Type); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := itemsDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+			t.Fatal(err)
+		}
+		tidIdx, err := itemsDef.AddIndex(2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		grpIdx, err := itemsDef.AddIndex(3)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		pkItemsDef := catalog.NewTable(615)
+		for _, c := range []catalog.Column{{Name: "target_id", Type: i64}, {Name: "seq", Type: i64}, {Name: "grp", Type: i64}} {
+			if _, err := pkItemsDef.AddColumn(c.Name, c.Type); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := pkItemsDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pkItemsDef.AddIndex(3); err != nil {
+			t.Fatal(err)
+		}
+
+		targets := codec.Table{TableRef: catalog.TableRef{Def: targetsDef}}
+		items := codec.Table{TableRef: catalog.TableRef{Def: itemsDef}}
+		pkItems := codec.Table{TableRef: catalog.TableRef{Def: pkItemsDef}}
+		tx := newBitmapMemTxn()
+		setupAcct := statement(t)
+
+		// Seed 1030 matching targets (flag=1) so lazy probes trigger (|B_target| > 1024),
+		// plus 1 non-matching target (2000, flag=0).
+		for i := int64(1); i <= 1030; i++ {
+			if err := rowwrite.Apply(tx, setupAcct, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(i), types.Int64Value(1)})}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := rowwrite.Apply(tx, setupAcct, &targets, "VALUES", rowwrite.Change{New: encoded(t, targets, []types.Value{types.Int64Value(2000), types.Int64Value(0)})}); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range [][]types.Value{
+			{types.Int64Value(1), types.Int64Value(2000), types.Int64Value(1)},
+			{types.Int64Value(2), types.Int64Value(1), types.Int64Value(1)},
+			{types.Int64Value(3), types.Int64Value(2), types.Int64Value(1)},
+		} {
+			if err := rowwrite.Apply(tx, setupAcct, &items, "VALUES", rowwrite.Change{New: encoded(t, items, r)}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rowwrite.Apply(tx, setupAcct, &pkItems, "VALUES", rowwrite.Change{New: encoded(t, pkItems, []types.Value{r[1], r[0], r[2]})}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// ScanBitmapPage: acct.ScannedBytes() must equal exact res.ScannedBytes (kills double-count).
+		bmPageAcct := statement(t)
+		bmPageRes, err := ScanBitmapPage(source.TransactionalScan(tx, tx), bmPageAcct, items, BitmapPageOptions{
+			OrderIndexID:   grpIdx,
+			Desc:           false,
+			NullsFirst:     false,
+			PKDesc:         false,
+			Reverse:        false,
+			Boundary:       nil,
+			OrderLower:     nil,
+			OrderUpper:     nil,
+			NullOrder:      NullOrderAll,
+			Where:          nil,
+			LazyLinks:      nil,
+			OrderSource:    nil,
+			RowSource:      nil,
+			ScanLimit:      UnlimitedPageScan(),
+			Want:           opt.None[uint64](),
+			Residual:       false,
+			Columnar:       nil,
+			ThenBy:         nil,
+			ExtraNullWhere: nil,
+			Columns:        nil,
+		}, func(codec.Row, int) (PageAction, error) {
+			return PageContinue, nil
+		})
+		if err != nil {
+			t.Fatalf("ScanBitmapPage: %v", err)
+		}
+		if bmPageRes.ScannedBytes <= 0 || bmPageAcct.ScannedBytes() != uint64(bmPageRes.ScannedBytes) {
+			t.Errorf("ScanBitmapPage acct=%d res=%d, want equal and > 0", bmPageAcct.ScannedBytes(), bmPageRes.ScannedBytes)
+		}
+
+		lazyItemPred := AdaptiveLinkPred{
+			Link: BitmapLinkExpr{
+				Hops: []scanplan.LinkHop[codec.Table, catalog.ReadSource]{{
+					Origin: items,
+					Target: targets,
+					Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Access: scanplan.LinkColIndex[catalog.ReadSource]{IndexID: tidIdx}}},
+				}},
+				Target: BitmapTargetPred{Expr: EqPred{IndexID: flagIdx, Value: types.Int64Value(1)}},
+			},
+		}
+		lazyPKPred := AdaptiveLinkPred{
+			Link: BitmapLinkExpr{
+				Hops: []scanplan.LinkHop[codec.Table, catalog.ReadSource]{{
+					Origin:   pkItems,
+					Target:   targets,
+					PKPrefix: true,
+					Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 0, Access: scanplan.LinkColPKPrefix[catalog.ReadSource]{}}},
+				}},
+				Target: BitmapTargetPred{Expr: EqPred{IndexID: flagIdx, Value: types.Int64Value(1)}},
+			},
+		}
+
+		// Measure target flag=1 bitmap evaluation bytes once.
+		targetEval, err := EvalBitmap(source.TransactionalScan(tx, tx), statement(t), targets, EqPred{IndexID: flagIdx, Value: types.Int64Value(1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer targetEval.Release()
+		flagBMBytes := uint64(targetEval.ScannedBytes)
+
+		// Helper for reverse/forward bitmap + target point bytes.
+		revBytes := func(tbl codec.Table, idx catalog.IndexID, rowID uint64) uint64 {
+			rk, err := tablekey.BitmapReverseKey(tbl.Def.ID, idx, keyspace.NoTenant(), ids.RowID(rowID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			v, ok := tx.keys[string(rk)]
+			if !ok {
+				t.Fatalf("missing reverse key %x", rk)
+			}
+			return uint64(len(rk) + len(v))
+		}
+		mapAndRowBytes := func(tbl codec.Table, rowID uint64) uint64 {
+			mk, err := tablekey.RowIdMapKey(tbl.Def.ID, keyspace.NoTenant(), ids.RowID(rowID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			pk := tx.keys[string(mk)]
+			rp, err := tablekey.TableRowPrefix(tbl.Def.ID, keyspace.NoTenant())
+			if err != nil {
+				t.Fatal(err)
+			}
+			rk := append(rp, pk...)
+			return uint64(len(mk) + len(pk) + len(rk) + len(tx.keys[string(rk)]))
+		}
+		targetRowBytes := func(targetID, flag int64) uint64 {
+			pk := encoded(t, targets, []types.Value{types.Int64Value(targetID), types.Int64Value(flag)}).Key()
+			return uint64(len(pk) + len(tx.keys[string(pk)]))
+		}
+		fwdBytes := func(tbl codec.Table, idx catalog.IndexID) uint64 {
+			sp, err := tablekey.BitmapForwardRangeSpan(tbl.Def.ID, idx, keyspace.NoTenant(), nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var sum uint64
+			if err := tx.LookupRange(sp.Start, sp.End, func(k, v []byte) error {
+				sum += uint64(len(k) + len(v))
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return sum
+		}
+
+		// (a) localBM != nil + lazy probe (kills bitmap_scan.go:232).
+		localEval, err := EvalBitmap(source.TransactionalScan(tx, tx), statement(t), items, EqPred{IndexID: grpIdx, Value: types.Int64Value(1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer localEval.Release()
+		localAcct := statement(t)
+		var localEmit int
+		if err := ScanBitmap(source.TransactionalScan(tx, tx), localAcct, items, BitmapScanOptions{
+			Where:     EqPred{IndexID: grpIdx, Value: types.Int64Value(1)},
+			LazyLinks: []AdaptiveLinkPred{lazyItemPred},
+		}, func(codec.Row, int) (bool, error) {
+			localEmit++
+			return true, nil
+		}); err != nil {
+			t.Fatalf("ScanBitmap local+lazy: %v", err)
+		}
+		wantLocal := uint64(localEval.ScannedBytes) + flagBMBytes +
+			revBytes(items, tidIdx, 1) + revBytes(items, tidIdx, 2) + revBytes(items, tidIdx, 3) +
+			targetRowBytes(2000, 0) + targetRowBytes(1, 1) + targetRowBytes(2, 1) +
+			mapAndRowBytes(items, 2) + mapAndRowBytes(items, 3)
+		if localEmit != 2 || localAcct.ScannedBytes() != wantLocal {
+			t.Errorf("local+lazy emit=%d acct=%d, want 2 and exact %d", localEmit, localAcct.ScannedBytes(), wantLocal)
+		}
+
+		// (b) localBM == nil + PKPrefix lazy probe (kills bitmap_scan.go:300,308).
+		pkLazyAcct := statement(t)
+		var pkRowsBytes uint64
+		var pkEmit int
+		if err := ScanBitmap(source.TransactionalScan(tx, tx), pkLazyAcct, pkItems, BitmapScanOptions{
+			LazyLinks: []AdaptiveLinkPred{lazyPKPred},
+		}, func(_ codec.Row, size int) (bool, error) {
+			pkEmit++
+			pkRowsBytes += uint64(size)
+			return true, nil
+		}); err != nil {
+			t.Fatalf("ScanBitmap PKPrefix lazy: %v", err)
+		}
+		var allPKRowBytes uint64
+		pkSp, err := tablekey.TableRowSpan(pkItems.Def.ID, keyspace.NoTenant().Scope())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.LookupRange(pkSp.Start, pkSp.End, func(k, v []byte) error {
+			allPKRowBytes += uint64(len(k) + len(v))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		wantPK := flagBMBytes + allPKRowBytes +
+			targetRowBytes(1, 1) + targetRowBytes(2, 1) + targetRowBytes(2000, 0)
+		if pkEmit != 2 || pkRowsBytes == 0 || pkLazyAcct.ScannedBytes() != wantPK {
+			t.Errorf("PKPrefix lazy emit=%d acct=%d, want 2 and exact %d", pkEmit, pkLazyAcct.ScannedBytes(), wantPK)
+		}
+
+		// (c) localBM == nil + non-PK forward-index lazy probe + 2nd lazy probe (kills bitmap_scan.go:371,395,421).
+		fwdLazyAcct := statement(t)
+		var fwdEmit int
+		if err := ScanBitmap(source.TransactionalScan(tx, tx), fwdLazyAcct, items, BitmapScanOptions{
+			LazyLinks: []AdaptiveLinkPred{lazyItemPred, lazyItemPred},
+		}, func(codec.Row, int) (bool, error) {
+			fwdEmit++
+			return true, nil
+		}); err != nil {
+			t.Fatalf("ScanBitmap fwd lazy: %v", err)
+		}
+		fwdIdxBytes := fwdBytes(items, tidIdx)
+		wantFwd := 2*flagBMBytes + fwdIdxBytes +
+			targetRowBytes(1, 1) + targetRowBytes(2, 1) + targetRowBytes(2000, 0) +
+			revBytes(items, tidIdx, 2) + revBytes(items, tidIdx, 3) +
+			targetRowBytes(1, 1) + targetRowBytes(2, 1) +
+			mapAndRowBytes(items, 2) + mapAndRowBytes(items, 3)
+		if fwdEmit != 2 || fwdLazyAcct.ScannedBytes() != wantFwd {
+			t.Errorf("fwd lazy emit=%d acct=%d, want 2 and exact %d", fwdEmit, fwdLazyAcct.ScannedBytes(), wantFwd)
+		}
+	})
 }

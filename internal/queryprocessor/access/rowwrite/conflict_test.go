@@ -1,10 +1,11 @@
 package rowwrite
 
 import (
-	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"bytes"
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -48,18 +49,21 @@ func TestConflictFindsTheRowWithTheValuesOfAKey(t *testing.T) {
 		new  []types.Value
 		// want is the id of the row that the new row conflicts with, or 0.
 		want int64
+		// uniqueEntry is true when uniqueRowKey reads an entry of the unique constraint.
+		uniqueEntry bool
 	}{
-		{"the primary key of a row", plain, pk, row(plain, 1, str("b"), 9, ""), 1},
-		{"a primary key that no row has", plain, pk, row(plain, 3, str("a"), 1, ""), 0},
-		{"the values of the constraint of a row", plain, unique, row(plain, 3, str("a"), 1, ""), 1},
-		{"the values of the constraint with another n", plain, unique, row(plain, 3, str("a"), 2, ""), 0},
-		{"NULL in the constraint", plain, unique, row(plain, 3, types.Null(), 2, ""), 0},
-		{"the constraint in the tenant of the row", t1, unique, row(tenanted, 3, str("a"), 1, "t1"), 1},
-		{"the constraint in another tenant", tenanted, unique, row(tenanted, 3, str("a"), 1, "t2"), 0},
-		{"the constraint without a tenant ID", tenanted, unique, row(tenanted, 3, str("a"), 1, "t1"), 1},
-		{"the primary key without a tenant ID", tenanted, pk, row(tenanted, 1, str("b"), 2, "t1"), 1},
+		{"the primary key of a row", plain, pk, row(plain, 1, str("b"), 9, ""), 1, false},
+		{"a primary key that no row has", plain, pk, row(plain, 3, str("a"), 1, ""), 0, false},
+		{"the values of the constraint of a row", plain, unique, row(plain, 3, str("a"), 1, ""), 1, true},
+		{"the values of the constraint with another n", plain, unique, row(plain, 3, str("a"), 2, ""), 0, false},
+		{"NULL in the constraint", plain, unique, row(plain, 3, types.Null(), 2, ""), 0, false},
+		{"the constraint in the tenant of the row", t1, unique, row(tenanted, 3, str("a"), 1, "t1"), 1, true},
+		{"the constraint in another tenant", tenanted, unique, row(tenanted, 3, str("a"), 1, "t2"), 0, false},
+		{"the constraint without a tenant ID", tenanted, unique, row(tenanted, 3, str("a"), 1, "t1"), 1, true},
+		{"the primary key without a tenant ID", tenanted, pk, row(tenanted, 1, str("b"), 2, "t1"), 1, false},
 	} {
-		old, found, err := Conflict(m, statement(t), c.tbl, c.key, *encoded(t, c.tbl, c.new))
+		acct := statement(t)
+		old, found, err := Conflict(m, acct, c.tbl, c.key, *encoded(t, c.tbl, c.new))
 		switch {
 		case err != nil:
 			t.Errorf("%s: Conflict = %v", c.name, err)
@@ -69,6 +73,46 @@ func TestConflictFindsTheRowWithTheValuesOfAKey(t *testing.T) {
 			t.Errorf("%s: Conflict found the row %v, want the row %d", c.name, old.Values, c.want)
 		case found && !slices.Equal(old.Key(), encoded(t, c.tbl, old.Values).Key()):
 			t.Errorf("%s: Conflict found the row %v with the key %x, want the key of its values", c.name, old.Values, old.Key())
+		}
+		if c.want == 0 {
+			if got := acct.ScannedBytes(); got != 0 {
+				t.Errorf("%s: ScannedBytes() = %d, want 0", c.name, got)
+			}
+			continue
+		}
+		rowKey := encoded(t, c.tbl, old.Values).Key()
+		wantBytes := uint64(len(rowKey) + len(m.keys[string(rowKey)]))
+		if c.uniqueEntry {
+			tEntry := c.tbl
+			if tEntry.Def.HasTenant() {
+				id, err := codec.RowTenant(tEntry.Def, tEntry.NameIdent, c.new)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tEntry.Tenant = id
+			}
+			e, err := tEntry.EntryKeysOf(c.key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sp, err := e.Span([]types.Value{c.new[e.Column(0).Pos], c.new[e.Column(1).Pos]})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var entryLen int
+			for k := range m.keys {
+				if bytes.Compare([]byte(k), sp.Start) >= 0 && bytes.Compare([]byte(k), sp.End) < 0 {
+					entryLen = len(k)
+					break
+				}
+			}
+			if entryLen == 0 {
+				t.Fatalf("%s: missing unique entry in test map", c.name)
+			}
+			wantBytes += uint64(entryLen)
+		}
+		if got := acct.ScannedBytes(); got != wantBytes {
+			t.Errorf("%s: ScannedBytes() = %d, want %d", c.name, got, wantBytes)
 		}
 	}
 }

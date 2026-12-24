@@ -5,7 +5,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -157,5 +160,175 @@ func TestScannedBytesAccountingAcrossKVAndColumnar(t *testing.T) {
 	}
 	if bmKV == 0 || bmCol <= bmKV || bmCol-bmKV != totals.bmDeltaForK[2] {
 		t.Errorf("bitmap .cpart (%d) - KV (%d) = %d, want RowMemorySize-raw delta %d", bmCol, bmKV, bmCol-bmKV, totals.bmDeltaForK[2])
+	}
+}
+
+func TestScannedBytesWideUnsealedColumnarAndSemiJoinEvalBitmap(t *testing.T) {
+	// 1. Wide unsealed KV path in colscan.ScanBitmapColumnar (no double-count of raw row bytes).
+	kv, col, at, _ := sealedColWorld(t, 100)
+	setupAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	var unsealedRaw, unsealedMap uint64
+	rowPrefix, err := tablekey.TableRowPrefix(at.Def.ID, keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bm := bitmap.NewRoaring()
+	for id := int64(1000); id < 1070; id++ {
+		vals := []types.Value{
+			types.Int64Value(id),
+			types.Int64Value(2),
+			types.Int64Value(id),
+			types.Float64Value(1.5),
+			types.StringValue(strings.Repeat("u", 128)),
+			typestest.JSON(`"j"`),
+		}
+		row, err := codec.Encode(at, vals)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rowwrite.Apply(kv, setupAcct, &at, "VALUES", rowwrite.Change{New: &row}); err != nil {
+			t.Fatal(err)
+		}
+		val, ok := kv.keys[string(row.Key())]
+		if !ok {
+			t.Fatalf("missing inserted row %d", id)
+		}
+		rid, _, err := codec.DecodeRowIDPrefix(at.Def.ID, val)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bm.Add(uint64(rid))
+		mk, err := tablekey.RowIdMapKey(at.Def.ID, keyspace.NoTenant(), rid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unsealedMap += uint64(len(mk) + len(row.Key()) - len(rowPrefix))
+		unsealedRaw += uint64(len(row.Key()) + len(val))
+	}
+	setUsed(t, kv, at.Def, kv.nextNum)
+	colSrc, ok, err := Transactional(col).Columnar()
+	if err != nil || !ok {
+		t.Fatalf("Transactional(col).Columnar() = (%v, %v, %v)", colSrc, ok, err)
+	}
+	wideAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	var emitted int
+	if err := colscan.ScanBitmapColumnar(
+		source.TransactionalScan(col, col),
+		wideAcct,
+		at,
+		keyspace.NoTenant(),
+		nil,
+		&colscan.Options{Columnar: colSrc, Columns: []int{0, 1, 4}},
+		true,
+		bm,
+		func(ids.RowID) (bool, error) { return true, nil },
+		func(ids.RowID) (bool, error) { return false, nil },
+		func(codec.Row, int) (bool, error) {
+			emitted++
+			return true, nil
+		},
+	); err != nil {
+		t.Fatalf("ScanBitmapColumnar wide: %v", err)
+	}
+	wantWide := unsealedMap + unsealedRaw
+	if emitted != 70 || wideAcct.ScannedBytes() != wantWide {
+		t.Errorf("wide ScanBitmapColumnar emit=%d ScannedBytes=%d, want 70 and %d (map=%d raw=%d)", emitted, wideAcct.ScannedBytes(), wantWide, unsealedMap, unsealedRaw)
+	}
+
+	// 2. Semi-join EvalBitmap candidate count in exec/scan.go.
+	tDef := catalog.NewTable(701)
+	for _, c := range []catalog.Column{
+		{Name: "id", Type: types.Of(types.Int64)},
+		{Name: "k", Type: types.Of(types.Int64)},
+		{Name: "m", Type: types.Of(types.Int64)},
+		{Name: "s", Type: types.Of(types.String)},
+	} {
+		if _, err := tDef.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	kIdx, err := tDef.AddIndex(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tDef.AddIndex(3); err != nil {
+		t.Fatal(err)
+	}
+	uDef := catalog.NewTable(702)
+	for _, c := range []catalog.Column{{Name: "id", Type: types.Of(types.Int64)}, {Name: "ref", Type: types.Of(types.Int64)}} {
+		if _, err := uDef.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := uDef.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := uDef.AddIndex(2); err != nil {
+		t.Fatal(err)
+	}
+	tx := newPageTestTxn(newMultiCatalog(namedTable{"t", tDef}, namedTable{"u", uDef}))
+	tCodec := codec.Prepare(catalog.TableRef{Def: tDef, Name: "public.t"})
+	uCodec := codec.Prepare(catalog.TableRef{Def: uDef, Name: "public.u"})
+	sAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	for id := range int64(20) {
+		row, err := codec.Encode(tCodec, []types.Value{types.Int64Value(id), types.Int64Value(id % 2), types.Int64Value(id), types.StringValue(strings.Repeat("x", 32))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rowwrite.Apply(tx, sAcct, &tCodec, "VALUES", rowwrite.Change{New: &row}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id := range int64(5) {
+		row, err := codec.Encode(uCodec, []types.Value{types.Int64Value(id), types.Int64Value(id * 2)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rowwrite.Apply(tx, sAcct, &uCodec, "VALUES", rowwrite.Change{New: &row}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setUsed(t, tx, tDef, tx.nextNum)
+	setUsed(t, tx, uDef, tx.nextNum)
+
+	evalRes, err := access.EvalBitmap(source.TransactionalScan(tx, tx), account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement(), tCodec, access.EqPred{IndexID: kIdx, Value: types.Int64Value(0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer evalRes.Release()
+	if evalRes.ScannedBytes <= 0 {
+		t.Fatalf("expected EvalBitmap ScannedBytes > 0, got %d", evalRes.ScannedBytes)
+	}
+
+	// Measure the matching outer scan without the semi-join count (k = 0 AND m IN (0,2,4,6,8)).
+	plainP := planSQL(t, tx, "SELECT s FROM t WHERE k = 0 AND m IN (0, 2, 4, 6, 8)", nil, false)
+	plainAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	if _, err := Execute(tx, plainAcct, plainP, bind.Values(), &pageTestLeader{}); err != nil {
+		t.Fatal(err)
+	}
+	// Measure the inner u scan bytes (PullUpTo + Pullback).
+	var uBytes uint64
+	if err := access.Scan(source.TransactionalScan(tx, tx), account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement(), uCodec, access.Range{Key: catalog.PKKey()}, nil, nil, func(_ codec.Row, size int) (bool, error) {
+		uBytes += uint64(size)
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Run semi-join query; chooseBitmap calls EvalBitmap for candidate count.
+	p := planSQL(t, tx, "SELECT s FROM t WHERE k = 0 AND m IN (SELECT ref FROM u)", nil, false)
+	sjAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	res, err := Execute(tx, sjAcct, p, bind.Values(), &pageTestLeader{})
+	if err != nil {
+		t.Fatalf("semi-join query: %v", err)
+	}
+	if len(res.Rows) != 5 {
+		t.Fatalf("semi-join rows = %d, want 5", len(res.Rows))
+	}
+	wantSJ := plainAcct.ScannedBytes() + 2*uBytes + uint64(evalRes.ScannedBytes)
+	if sjAcct.ScannedBytes() != wantSJ {
+		t.Errorf("semi-join ScannedBytes=%d, want exact %d (plain=%d 2*uBytes=%d evalBitmap=%d)", sjAcct.ScannedBytes(), wantSJ, plainAcct.ScannedBytes(), 2*uBytes, evalRes.ScannedBytes)
 	}
 }

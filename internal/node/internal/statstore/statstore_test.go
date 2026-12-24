@@ -42,6 +42,11 @@ import (
 // no-op against wall time.
 var testBase = time.Date(2100, 1, 1, 10, 0, 0, 0, time.UTC)
 
+type postWaiter struct {
+	lsn logentry.LSN
+	ch  chan struct{}
+}
+
 type testShard struct {
 	t        *testing.T
 	id       ids.ShardID
@@ -59,6 +64,8 @@ type testShard struct {
 	mu           sync.Mutex
 	onPreApply   func(lsn logentry.LSN, muts []logentry.Mutation)
 	onPostApply  func(lsn logentry.LSN)
+	postLSN      logentry.LSN
+	postWaiters  []postWaiter
 	beforeCommit func(*commitrequest.Request)
 	onOpenView   func() (View, bool, error)
 	onGet        func(key []byte)
@@ -158,7 +165,34 @@ func (a testApplier) Apply(lsn logentry.LSN, data []byte) error {
 	if post != nil {
 		post(lsn)
 	}
+	a.ts.mu.Lock()
+	if lsn > a.ts.postLSN {
+		a.ts.postLSN = lsn
+	}
+	remaining := a.ts.postWaiters[:0]
+	for _, w := range a.ts.postWaiters {
+		if a.ts.postLSN >= w.lsn {
+			close(w.ch)
+		} else {
+			remaining = append(remaining, w)
+		}
+	}
+	a.ts.postWaiters = remaining
+	a.ts.mu.Unlock()
 	return nil
+}
+
+func (ts *testShard) waitPostApply() {
+	target := ts.log.CommittedLSN()
+	ts.mu.Lock()
+	if ts.postLSN >= target {
+		ts.mu.Unlock()
+		return
+	}
+	ch := make(chan struct{})
+	ts.postWaiters = append(ts.postWaiters, postWaiter{lsn: target, ch: ch})
+	ts.mu.Unlock()
+	<-ch
 }
 func (a testApplier) TakeSnapshot() (journal.Snapshot, error) {
 	return nil, errors.New("unsupported")
@@ -452,6 +486,8 @@ func TestPreApplyEntryHandoffNoDoubleCountNoGap(t *testing.T) {
 
 	var sawPre, sawPost bool
 	var preExecs, postExecs uint64
+	var postOnce sync.Once
+	postDone := make(chan struct{})
 	ts.mu.Lock()
 	ts.onPreApply = func(lsn logentry.LSN, _ []logentry.Mutation) {
 		sawPre = true
@@ -467,6 +503,7 @@ func TestPreApplyEntryHandoffNoDoubleCountNoGap(t *testing.T) {
 		if len(rows) == 1 {
 			postExecs = rows[0].Value.ExecutionCount
 		}
+		postOnce.Do(func() { close(postDone) })
 	}
 	ts.mu.Unlock()
 
@@ -474,6 +511,11 @@ func TestPreApplyEntryHandoffNoDoubleCountNoGap(t *testing.T) {
 	ts.coord.StartShard(ts.id)
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
+	if ts.commits.Load() == 0 {
+		t.Fatal("expected flush commit")
+	}
+	<-postDone
+	ts.waitPostApply()
 
 	if !sawPre || preExecs != 2 {
 		t.Errorf("before sm.Apply: saw=%v execs=%d, want true and 2 (no gap, no double-count)", sawPre, preExecs)
@@ -490,7 +532,7 @@ func TestMidFlushReaderVisibilityNoGap(t *testing.T) {
 	ts := newTestShard(t, testBase)
 	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.adj.LeaderTime()))
 	rec := ts.coord.Recorder(ts.id)
-	const total = 10
+	const total = 600
 	for i := range total {
 		rec.RecordStatement(makeSampleN(p0, i, "SELECT ?", uint64(i+1), 0, opt.None[string]()))
 	}
@@ -679,7 +721,7 @@ func TestMultiChunkFlushRespects512KeysAnd2MiB(t *testing.T) {
 	ts := newTestShard(t, testBase)
 	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.adj.LeaderTime()))
 	rec := ts.coord.Recorder(ts.id)
-	bigStmt := strings.Repeat("a", 3500)
+	bigStmt := strings.Repeat("a", keyspace.StatementStatsMaxStatementBytes)
 	const total = 1200
 	for i := range total {
 		rec.RecordStatement(makeSampleN(p0, i, bigStmt, uint64(i+1), 0, opt.None[string]()))
@@ -693,11 +735,14 @@ func TestMultiChunkFlushRespects512KeysAnd2MiB(t *testing.T) {
 	reqs := append([]commitrequest.Request(nil), ts.committed...)
 	ts.mu.Unlock()
 	if len(reqs) < 3 {
-		t.Fatalf("expected at least 3 chunked flush commits for %d x 3.5 KiB rows, got %d", total, len(reqs))
+		t.Fatalf("expected at least 3 chunked flush commits for %d x 4 KiB rows, got %d", total, len(reqs))
 	}
 	for i, req := range reqs {
 		if len(req.Mutations) > FlushMaxKeys {
 			t.Errorf("commit %d has %d mutations, over FlushMaxKeys %d", i, len(req.Mutations), FlushMaxKeys)
+		}
+		if i < len(reqs)-1 && len(req.Mutations) >= FlushMaxKeys {
+			t.Errorf("commit %d has %d mutations, want < FlushMaxKeys %d (2 MiB byte cap must split before key cap)", i, len(req.Mutations), FlushMaxKeys)
 		}
 		var sz int
 		for _, m := range req.Mutations {
@@ -708,6 +753,9 @@ func TestMultiChunkFlushRespects512KeysAnd2MiB(t *testing.T) {
 		if sz > FlushMaxBytes {
 			t.Errorf("commit %d encoded %d bytes, over FlushMaxBytes %d", i, sz, FlushMaxBytes)
 		}
+	}
+	if got := ts.countPersistedInPeriod(t, p0); got != total {
+		t.Fatalf("persisted rows = %d, want %d", got, total)
 	}
 	if rows := ts.readAll(t); len(rows) != total {
 		t.Fatalf("persisted+visible rows = %d, want %d", len(rows), total)
@@ -815,10 +863,10 @@ func TestDiskFullCrossingPeriodBoundaryBeforeTick(t *testing.T) {
 		}
 	})
 
-	// Subcase (c): RecordStatement observes diskFull without OnDiskFullEntered
-	// and disk clears without OnDiskFullRecovered; the next flush tick still
-	// discards the finished period.
-	t.Run("observed_without_callbacks_discards_on_tick", func(t *testing.T) {
+	// Subcase (c): flipping diskFull without OnDiskFullEntered /
+	// OnDiskFullRecovered does not mutate statstore's owned DISK_FULL state,
+	// so healthy samples in p0 persist.
+	t.Run("unlocked_diskfull_flip_without_callbacks_keeps_healthy", func(t *testing.T) {
 		base := time.Date(2100, 1, 1, 10, 9, 0, 0, time.UTC)
 		ts := newTestShard(t, base)
 		p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(base))
@@ -839,13 +887,84 @@ func TestDiskFullCrossingPeriodBoundaryBeforeTick(t *testing.T) {
 		ts.diskFull.Store(false)
 		backgroundtest.RunFor(t, ts.ex, ts.clk, time.Minute)
 
-		if got := ts.countPersistedInPeriod(t, p0); got != 0 {
-			t.Fatalf("persisted p0 rows = %d, want 0", got)
+		if got := ts.countPersistedInPeriod(t, p0); got != 1 {
+			t.Fatalf("persisted p0 rows = %d, want 1", got)
 		}
-		if rows := ts.readAll(t); len(rows) != 0 {
-			t.Fatalf("visible p0 rows = %+v, want empty", rows)
+		if rows := ts.readAll(t); len(rows) != 1 || rows[0].Key.PeriodStart != p0 {
+			t.Fatalf("visible p0 rows = %+v, want single p0 row", rows)
 		}
 	})
+}
+
+func TestRecordStatementDuringRecoveryKeepsHealthySamples(t *testing.T) {
+	base := time.Date(2100, 1, 1, 10, 9, 0, 0, time.UTC)
+	ts := newTestShard(t, base)
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(base))
+
+	var (
+		simulateRace  atomic.Bool
+		diskFullPolls atomic.Int64
+		coord         *Coordinator
+	)
+	coord = New(Config{
+		Clock:    ts.clk,
+		Executor: ts.ex,
+		DiskFull: func() bool {
+			if simulateRace.CompareAndSwap(true, false) {
+				diskFullPolls.Add(1)
+				// Simulate OnDiskFullRecovered finishing after RecordStatement
+				// observed true and before it acquired s.mu.
+				ts.diskFull.Store(false)
+				coord.OnDiskFullRecovered()
+				return true
+			}
+			return ts.diskFull.Load()
+		},
+		StopOnFailure: func(err error) { t.Errorf("statstore fatal: %v", err) },
+		Shards: []ShardConfig{{
+			ID: ts.id,
+			OpenView: func() (View, error) {
+				v, err := ts.machine.Views().View()
+				if err != nil {
+					return nil, err
+				}
+				return countingView{v: v, ts: ts}, nil
+			},
+			AppliedLSN:   ts.machine.Views().Applied,
+			WaitApplied:  ts.machine.Views().Wait,
+			Leading:      func() (shardcommit.Leader, error) { return ts.adj, nil },
+			LeaderTime:   ts.adj.LeaderTime,
+			Stopped:      ts.adj.Stopped,
+			BeforeCommit: nil,
+		}},
+	})
+	ts.coord = coord
+	coord.OnBecameLeader(ts.id)
+	coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	if _, err := ts.clk.Advance(40 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	ts.setDiskFull(true)
+	rec := coord.Recorder(ts.id)
+	rec.RecordStatement(makeSample(p0, "df.race1", 1, "SELECT 1", 10, "r1", 0, opt.None[string]()))
+
+	simulateRace.Store(true)
+	rec.RecordStatement(makeSample(p0, "df.race2", 2, "SELECT 2", 20, "r2", 0, opt.None[string]()))
+	if simulateRace.CompareAndSwap(true, false) {
+		ts.diskFull.Store(false)
+		coord.OnDiskFullRecovered()
+	}
+
+	if got := diskFullPolls.Load(); got != 0 {
+		t.Fatalf("RecordStatement polled cfg.DiskFull %d times, want 0", got)
+	}
+	backgroundtest.RunFor(t, ts.ex, ts.clk, 20*time.Second)
+	if got := ts.countPersistedInPeriod(t, p0); got != 2 {
+		t.Fatalf("persisted healthy p0 rows after recovery race = %d, want 2", got)
+	}
 }
 
 func TestDiskFullFlushFailureDiscardsFinishedPeriod(t *testing.T) {
@@ -900,12 +1019,14 @@ func TestAtomicMinVisiblePeriodHidesBeforeChunkedDelete(t *testing.T) {
 	}
 	rec.RecordStatement(makeSample(pNow, "cur.op", 9, "SELECT 9", 99, "tcur", 0, opt.None[string]()))
 
-	ts.coord.StartShard(ts.id)
-	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
-
-	var sawMinVisOnly bool
-	var midEvictVisible int
-	var deleteChunks int
+	var (
+		sawMinVisOnly   bool
+		midEvictVisible int
+		minVisCommitted atomic.Bool
+		minVisOnce      sync.Once
+		deleteChunks    atomic.Int64
+	)
+	minVisDone := make(chan struct{})
 	minVisKey := keyspace.StatementStatsMinVisiblePeriodKey()
 	ts.mu.Lock()
 	ts.onPostApply = func(lsn logentry.LSN) {
@@ -918,16 +1039,24 @@ func TestAtomicMinVisiblePeriodHidesBeforeChunkedDelete(t *testing.T) {
 		if hasCut && !sawMinVisOnly {
 			sawMinVisOnly = true
 			midEvictVisible = len(ts.readAll(t))
+			minVisOnce.Do(func() { close(minVisDone) })
 		}
 	}
 	ts.beforeCommit = func(req *commitrequest.Request) {
 		if len(req.Mutations) == 0 {
 			return
 		}
-		if _, isDel := req.Mutations[0].(logentry.TableDelete); isDel {
-			deleteChunks++
-			if !sawMinVisOnly {
+		switch m := req.Mutations[0].(type) {
+		case logentry.TablePut:
+			if slices.Equal(m.Key, minVisKey) {
+				minVisCommitted.Store(true)
+			}
+		case logentry.TableDelete:
+			deleteChunks.Add(1)
+			if !minVisCommitted.Load() {
 				t.Errorf("delete commit ran before minVisiblePeriod was committed and applied")
+			} else {
+				<-minVisDone
 			}
 			if len(req.Mutations) > EvictMaxKeys {
 				t.Errorf("delete chunk has %d keys, over EvictMaxKeys %d", len(req.Mutations), EvictMaxKeys)
@@ -936,7 +1065,14 @@ func TestAtomicMinVisiblePeriodHidesBeforeChunkedDelete(t *testing.T) {
 	}
 	ts.mu.Unlock()
 
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
+	ts.waitPostApply()
+	if !minVisCommitted.Load() {
+		t.Fatal("minVisiblePeriod commit was never observed")
+	}
+	<-minVisDone
 
 	if !sawMinVisOnly {
 		t.Fatal("minVisiblePeriod commit was never observed")
@@ -944,8 +1080,8 @@ func TestAtomicMinVisiblePeriodHidesBeforeChunkedDelete(t *testing.T) {
 	if midEvictVisible != 1 {
 		t.Errorf("mid-eviction reader saw %d rows, want 1 (only pNow, all pOld atomically hidden)", midEvictVisible)
 	}
-	if deleteChunks != 2 {
-		t.Errorf("deleteChunks = %d, want 2 for %d expired keys", deleteChunks, oldCount)
+	if got := deleteChunks.Load(); got != 2 {
+		t.Errorf("deleteChunks = %d, want 2 for %d expired keys", got, oldCount)
 	}
 	rows := ts.readAll(t)
 	if len(rows) != 1 || rows[0].Key.PeriodStart != pNow {
@@ -999,6 +1135,7 @@ func TestContinuousTrafficDoesNotStarveEviction(t *testing.T) {
 	ts.coord.StartShard(ts.id)
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
+	ts.waitPostApply()
 
 	if deleteCommits.Load() != 2 {
 		t.Fatalf("deleteCommits = %d, want 2 (eviction starved)", deleteCommits.Load())
@@ -1195,7 +1332,7 @@ func TestReaderFiltersMinVisibleOnInMemoryDeltas(t *testing.T) {
 	sh := ts.coord.shards[ts.id]
 	sh.mu.Lock()
 	sh.withTerm(func(term *leaderTerm) {
-		term.addPendingLocked(bucketKey{period: pOld, other: true}, keyspace.StatementStatsValue{ExecutionCount: 1})
+		term.addPendingLocked(keyspace.StatementStatsKey{PeriodStart: pOld, Row: keyspace.StatementStatsOther{}}, keyspace.StatementStatsValue{ExecutionCount: 1})
 	})
 	sh.mu.Unlock()
 
@@ -1227,7 +1364,7 @@ func TestFlushSkipsPeriodsBelowMinVisible(t *testing.T) {
 	sh.mu.Lock()
 	sh.withTerm(func(term *leaderTerm) {
 		term.minVisible = opt.None[ids.StatsPeriodStart]()
-		term.addPendingLocked(bucketKey{period: pOld, other: true}, keyspace.StatementStatsValue{ExecutionCount: 1})
+		term.addPendingLocked(keyspace.StatementStatsKey{PeriodStart: pOld, Row: keyspace.StatementStatsOther{}}, keyspace.StatementStatsValue{ExecutionCount: 1})
 	})
 	sh.mu.Unlock()
 
@@ -1428,9 +1565,11 @@ func TestStreamingCursorBatchBoundAcross50000Rows(t *testing.T) {
 
 	var maxBatch atomic.Int64
 	var scanCalls atomic.Int64
+	var totalScannedRows atomic.Int64
 	ts.mu.Lock()
 	ts.onCursorScan = func(rows int) {
 		scanCalls.Add(1)
+		totalScannedRows.Add(int64(rows))
 		for {
 			cur := maxBatch.Load()
 			if int64(rows) <= cur || maxBatch.CompareAndSwap(cur, int64(rows)) {
@@ -1444,9 +1583,41 @@ func TestStreamingCursorBatchBoundAcross50000Rows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got := scanCalls.Load(); got != 0 {
+		t.Fatalf("OpenStreams performed %d Scan calls eagerly, want 0", got)
+	}
+	if got := totalScannedRows.Load(); got != 0 {
+		t.Fatalf("OpenStreams scanned %d rows eagerly, want 0", got)
+	}
+	ss, ok := streams[0].(*shardStream)
+	if !ok {
+		t.Fatalf("stream type = %T, want *shardStream", streams[0])
+	}
 	count := 0
 	if err := sysview.MergeStatementStatsStreams(streams, func(sysview.StatementStatsEntry) error {
 		count++
+		if count == 1 || count == 200 || count == 1000 {
+			wantMaxCalls := int64((count + cursorBatchKeys - 1) / cursorBatchKeys)
+			if got := scanCalls.Load(); got > wantMaxCalls {
+				t.Errorf("after %d rows, Scan calls = %d, want <= %d", count, got, wantMaxCalls)
+			}
+			if got := totalScannedRows.Load(); got > wantMaxCalls*cursorBatchKeys {
+				t.Errorf("after %d rows, scanned rows = %d, want <= %d", count, got, wantMaxCalls*cursorBatchKeys)
+			}
+			if len(ss.buf) > cursorBatchKeys {
+				t.Errorf("after %d rows, buffered rows = %d, want <= %d", count, len(ss.buf), cursorBatchKeys)
+			}
+			if len(ss.deltas) != 0 {
+				t.Errorf("after %d rows, delta slice = %d, want 0", count, len(ss.deltas))
+			}
+			var liveBytes int64
+			for _, e := range ss.buf {
+				liveBytes += approxKeyBytes(e.Key) + approxValBytes(e.Value)
+			}
+			if liveBytes >= 1<<20 {
+				t.Errorf("after %d rows, live buffered bytes = %d, want < 1 MiB", count, liveBytes)
+			}
+		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -1460,5 +1631,253 @@ func TestStreamingCursorBatchBoundAcross50000Rows(t *testing.T) {
 	}
 	if got := scanCalls.Load(); got != wantCalls {
 		t.Errorf("cursor Scan calls = %d, want %d", got, wantCalls)
+	}
+}
+
+func TestCommitOpsChecksTermBeforeLeading(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	sh := ts.coord.shards[ts.id]
+	var leadingCalled atomic.Bool
+	sh.cfg.Leading = func() (shardcommit.Leader, error) {
+		leadingCalled.Store(true)
+		return ts.adj, nil
+	}
+	aborted, err := sh.commitOps(t.Context(), termID(999), 0, 0, nil, nil, nil)
+	if leadingCalled.Load() {
+		t.Fatal("commitOps called Leading for an ended term")
+	}
+	if aborted {
+		t.Fatal("commitOps reported aborted=true for stale term")
+	}
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.LeaderUnavailable {
+		t.Fatalf("commitOps stale term err = %v, want LEADER_UNAVAILABLE", err)
+	}
+}
+
+func TestFlushAbsorbsLeaderUnavailableAndDiskFull(t *testing.T) {
+	for _, reason := range []reasons.Error{reasons.LeaderUnavailable, reasons.DiskFull} {
+		t.Run(reason.Reason(), func(t *testing.T) {
+			ts := newTestShard(t, testBase)
+			p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.adj.LeaderTime()))
+			ts.coord.Recorder(ts.id).RecordStatement(makeSample(p0, "app.absorb", 1, "SELECT 1", 10, "ta", 0, opt.None[string]()))
+
+			var calls atomic.Int64
+			var fatalCalled atomic.Bool
+			ts.mu.Lock()
+			ts.onFatal = func(err error) {
+				fatalCalled.Store(true)
+				t.Errorf("unexpected StopOnFailure for %s: %v", reason.Reason(), err)
+			}
+			ts.commitWrap = func(base shardcommit.Leader) shardcommit.Leader {
+				return fakeLeader{commit: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+					if calls.Add(1) == 1 {
+						return commitrequest.Answer{}, dberr.New(reason, "simulated "+reason.Reason())
+					}
+					return base.Commit(ctx, req)
+				}}
+			}
+			ts.mu.Unlock()
+
+			ts.coord.StartShard(ts.id)
+			t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+			ts.ex.RunUntilQuiet()
+
+			if fatalCalled.Load() {
+				t.Fatalf("%s propagated to StopOnFailure", reason.Reason())
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("commit attempts = %d, want 1", got)
+			}
+			if rows := ts.readAll(t); len(rows) != 1 || rows[0].Value.ExecutionCount != 1 {
+				t.Fatalf("rows after absorbed %s = %+v, want 1 row with ExecutionCount=1", reason.Reason(), rows)
+			}
+			backgroundtest.RunFor(t, ts.ex, ts.clk, FlushInterval)
+			if got := calls.Load(); got != 2 {
+				t.Fatalf("retry commit attempts = %d, want 2", got)
+			}
+			if got := ts.countPersistedInPeriod(t, p0); got != 1 {
+				t.Fatalf("persisted rows after retry = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestRestoreBuildingToSwapped(t *testing.T) {
+	pCur := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
+	pOld := pCur - ids.StatsPeriodStart(ids.StatsPeriodMicros)
+	itOld := deltaItem{key: keyspace.StatementStatsKey{PeriodStart: pOld, Row: keyspace.StatementStatsOther{}}}
+	itCur := deltaItem{key: keyspace.StatementStatsKey{PeriodStart: pCur, Row: keyspace.StatementStatsOther{}}}
+	itTail := deltaItem{key: keyspace.StatementStatsKey{PeriodStart: pCur, Row: keyspace.StatementStatsShape{}}}
+
+	cases := []struct {
+		name     string
+		diskFull bool
+		useTID   func(termID) termID
+		useFID   func(flushID) flushID
+		wantLen  int
+		wantIdle bool
+		wantHead opt.Val[ids.StatsPeriodStart]
+	}{
+		{name: "healthy_prepends", wantLen: 3, wantIdle: true, wantHead: opt.Some(pOld)},
+		{name: "diskfull_drops_old_keeps_current", diskFull: true, wantLen: 2, wantIdle: true, wantHead: opt.Some(pCur)},
+		{name: "stale_fid_noop", useFID: func(f flushID) flushID { return f + 1 }, wantLen: 1, wantIdle: false, wantHead: opt.Some(pCur)},
+		{name: "stale_tid_noop", useTID: func(t termID) termID { return t + 1 }, wantLen: 1, wantIdle: false, wantHead: opt.Some(pCur)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := newTestShard(t, testBase)
+			sh := ts.coord.shards[ts.id]
+			if tc.diskFull {
+				ts.setDiskFull(true)
+			}
+			var tid termID
+			fid := flushID(7)
+			sh.mu.Lock()
+			sh.withTerm(func(term *leaderTerm) {
+				tid = term.id
+				term.swapped = []deltaItem{itTail}
+				term.chunk = chunkBuilding{id: fid, items: []deltaItem{itOld, itCur}}
+			})
+			sh.mu.Unlock()
+			callTID := tid
+			if tc.useTID != nil {
+				callTID = tc.useTID(tid)
+			}
+			callFID := fid
+			if tc.useFID != nil {
+				callFID = tc.useFID(fid)
+			}
+			sh.restoreBuildingToSwapped(callTID, callFID, []deltaItem{itOld, itCur})
+
+			sh.mu.Lock()
+			term, _ := sh.term.Get()
+			_, isIdle := term.chunk.(chunkIdle)
+			swapped := slices.Clone(term.swapped)
+			sh.mu.Unlock()
+			if isIdle != tc.wantIdle {
+				t.Errorf("chunk idle = %v, want %v", isIdle, tc.wantIdle)
+			}
+			if len(swapped) != tc.wantLen {
+				t.Fatalf("len(swapped) = %d, want %d", len(swapped), tc.wantLen)
+			}
+			if wantP, ok := tc.wantHead.Get(); ok && swapped[0].key.PeriodStart != wantP {
+				t.Errorf("swapped[0].PeriodStart = %d, want %d", swapped[0].key.PeriodStart, wantP)
+			}
+		})
+	}
+}
+
+func TestTransitionBuildingToInFlightDiskFull(t *testing.T) {
+	pCur := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
+	pOld := pCur - ids.StatsPeriodStart(ids.StatsPeriodMicros)
+	itOld := deltaItem{key: keyspace.StatementStatsKey{PeriodStart: pOld, Row: keyspace.StatementStatsOther{}}, val: keyspace.StatementStatsValue{ExecutionCount: 1}}
+	itCur := deltaItem{key: keyspace.StatementStatsKey{PeriodStart: pCur, Row: keyspace.StatementStatsOther{}}, val: keyspace.StatementStatsValue{ExecutionCount: 2}}
+
+	cases := []struct {
+		name        string
+		setup       func(ts *testShard)
+		wantOutcome buildTransition
+		wantRows    int
+		wantPeriod  ids.StatsPeriodStart
+	}{
+		{
+			name:        "active_keeps_open_current_period",
+			setup:       func(ts *testShard) { ts.setDiskFull(true) },
+			wantOutcome: buildTransitionDiskFullActive,
+			wantRows:    1,
+			wantPeriod:  pCur,
+		},
+		{
+			name: "recovered_across_boundary_aborts_stale_cut",
+			setup: func(ts *testShard) {
+				sh := ts.coord.shards[ts.id]
+				sh.mu.Lock()
+				sh.withTerm(func(term *leaderTerm) { term.diskFullCut = pCur })
+				sh.mu.Unlock()
+			},
+			wantOutcome: buildTransitionDiskFullCleared,
+			wantRows:    1,
+			wantPeriod:  pCur,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := newTestShard(t, testBase)
+			sh := ts.coord.shards[ts.id]
+			var tid termID
+			fid := flushID(3)
+			batch := []deltaItem{itOld, itCur}
+			sh.mu.Lock()
+			sh.withTerm(func(term *leaderTerm) {
+				tid = term.id
+				term.chunk = chunkBuilding{id: fid, items: batch}
+			})
+			sh.mu.Unlock()
+			tc.setup(ts)
+
+			got := sh.transitionBuildingToInFlight(tid, fid, batch, flushPlan{})
+			if got != tc.wantOutcome {
+				t.Fatalf("outcome = %v, want %v", got, tc.wantOutcome)
+			}
+			rows := ts.readAll(t)
+			if len(rows) != tc.wantRows || rows[0].Key.PeriodStart != tc.wantPeriod {
+				t.Fatalf("visible rows = %+v, want %d row in period %d", rows, tc.wantRows, tc.wantPeriod)
+			}
+		})
+	}
+}
+
+func TestEvictionFatalErrorPropagatesToStopOnFailure(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	pNow := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
+	pOld := pNow - ids.StatsPeriodStart(RetentionPeriod.Microseconds()+ids.StatsPeriodMicros)
+	k, v := encodeRowKV(t, pOld, 1, "SELECT old", 1)
+	ts.appendRawMutations(t, testBase, []logentry.Mutation{logentry.TablePut{Key: k, Value: v}})
+
+	wantErr := dberr.Internal(errors.New("deliberate eviction bug"))
+	var gotFatal atomic.Pointer[error]
+	ts.mu.Lock()
+	ts.onFatal = func(err error) {
+		e := err
+		gotFatal.Store(&e)
+	}
+	ts.commitWrap = func(shardcommit.Leader) shardcommit.Leader {
+		return fakeLeader{commit: func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+			return commitrequest.Answer{}, wantErr
+		}}
+	}
+	ts.mu.Unlock()
+
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	fp := gotFatal.Load()
+	if fp == nil || !errors.Is(*fp, wantErr) {
+		t.Fatalf("StopOnFailure got %v, want %v", fp, wantErr)
+	}
+}
+
+func TestOnBecameLeaderWakesSleepingShard(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	ts.coord.OnSteppedDown(ts.id)
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
+	k, v := encodeRowKV(t, p0, 1, "SELECT 1", 1)
+	ts.appendRawMutations(t, testBase, []logentry.Mutation{logentry.TablePut{Key: k, Value: v}})
+
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+	if ms := ts.coord.Metrics(); len(ms) != 0 {
+		t.Fatalf("non-leader Metrics() = %+v, want empty", ms)
+	}
+
+	ts.coord.OnBecameLeader(ts.id)
+	ts.ex.RunUntilQuiet()
+	ms := ts.coord.Metrics()
+	wantBytes := uint64(len(k) + len(v))
+	if len(ms) != 1 || ms[0].Bytes != wantBytes {
+		t.Fatalf("Metrics() after OnBecameLeader wake = %+v, want 1 entry with Bytes=%d", ms, wantBytes)
 	}
 }

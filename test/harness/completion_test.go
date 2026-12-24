@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness"
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/check/authcheck"
 	"github.com/osmiadb/osmia/test/harness/check/diskfullcheck"
 )
 
@@ -211,6 +212,7 @@ func completionOutcomeProblems(size harness.Size, rep *harness.FaultReport) []st
 		{harness.BackupFaultSceneNames, "the backup destination faults"},
 		{check.BackupCompletionSceneNames(), "the backup and PITR restore checks"},
 		{check.QuiesceSceneNames(), "background quiesce and resume"},
+		{authcheck.JWTSceneNames, "the external JWT and JWKS faults"},
 	}
 	for _, c := range checks {
 		if missing := scenes.Missing(c.names); len(missing) > 0 {

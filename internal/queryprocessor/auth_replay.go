@@ -230,7 +230,7 @@ func checkPrivilegeEntries(lp auth.LivePrincipal, scan catalog.Scan, tn tenant.K
 				if lifecycleOnly && ((priv != authz.PrivFence && priv != authz.PrivPurge) || ttID != tn.TypeID()) {
 					return errCommitDenied()
 				}
-				if priv == authz.PrivAnyTenant && isBound && boundTn == tn && ttID == tn.TypeID() {
+				if priv == authz.PrivAnyTenant && isBound && ttID == tn.TypeID() && auth.CheckBoundTenantMatch(boundTn, tn) == nil {
 					return nil
 				}
 				return auth.AuthorizePrivilege(lp, authz.RequiredPrivilege{

@@ -191,6 +191,8 @@ var registry = []Entry{
 	{Name: AuthSkipsLinkSelect, GoIdent: "AuthSkipsLinkSelect", Kind: PortDefect, Description: "Binding a `LINK` traversal skips recording `SELECT` on the target table"},
 	{Name: AuthReplaySkipsPrivilege, GoIdent: "AuthReplaySkipsPrivilege", Kind: PortDefect, Description: "Idempotency replay skips checking persisted required privileges against the caller"},
 	{Name: SysviewIgnoresScope, GoIdent: "SysviewIgnoresScope", Kind: PortDefect, Description: "Authorizing a `CROSS TENANT` system view skips the unbound-scope and `monitor`/`admin` checks"},
+	{Name: JWTIgnoresTenantScope, GoIdent: "JWTIgnoresTenantScope", Kind: PortDefect, Description: "A tenant-bound principal accepts a named foreign tenant while still rejecting an omitted tenant"},
+	{Name: JWKSClearsCacheOnFailure, GoIdent: "JWKSClearsCacheOnFailure", Kind: PortDefect, Description: "A failed JWKS refresh clears the issuer's previously cached key set"},
 	{Name: BackgroundPausedIgnored, GoIdent: "BackgroundPausedIgnored", Kind: PortDefect, Description: "Autonomous background operations and transitions proceed while `background_paused` is true"},
 	{Name: BackupSkipsWALFrame, GoIdent: "BackupSkipsWALFrame", Kind: PortDefect, Description: "Backup WAL shipping omits one interior frame when a shard batch holds at least three consecutive frames"},
 	{Name: RestoreSkipsRefLSN, GoIdent: "RestoreSkipsRefLSN", Kind: PortDefect, Description: "Backup restore truncates Global Shard replay before maxRefLSN and skips the ref_lsn floor checks"},
@@ -220,6 +222,10 @@ var registry = []Entry{
 	{Name: AuthCommitDeniedAfterRevoke, GoIdent: "AuthCommitDeniedAfterRevoke", Kind: PortScene, Description: "Live commit authorization denies a commit with PERMISSION_DENIED after privileges were revoked"},
 	{Name: AuthReplayDenied, GoIdent: "AuthReplayDenied", Kind: PortScene, Description: "Idempotency replay authorization denies a recorded key with PERMISSION_DENIED"},
 	{Name: AuthDropOutboxAudited, GoIdent: "AuthDropOutboxAudited", Kind: PortScene, Description: "DROP OUTBOX emits at least one audit log event for discarded events"},
+	{Name: JWTVerifiedUnderJWKSFailure, GoIdent: "JWTVerifiedUnderJWKSFailure", Kind: PortScene, Description: "The JWKS manager serves a cached key set for an issuer whose last fetch failed"},
+	{Name: JWTKeyRotatedOnUnknownKid, GoIdent: "JWTKeyRotatedOnUnknownKid", Kind: PortScene, Description: "An unknown-kid JWKS refresh returns a key set containing the requested kid"},
+	{Name: JWTStreamEvictedOnIssuerChange, GoIdent: "JWTStreamEvictedOnIssuerChange", Kind: PortScene, Description: "The session registry evicts an active JWT stream because its issuer changed or was dropped"},
+	{Name: JWTTenantBoundFenced, GoIdent: "JWTTenantBoundFenced", Kind: PortScene, Description: "A FENCE TENANT request from a tenant-bound JWT commits"},
 }
 
 // retired holds the names that entries of the registry had before, and that

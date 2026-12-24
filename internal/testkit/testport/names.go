@@ -144,6 +144,8 @@ const (
 	AuthSkipsLinkSelect                       = "auth_skips_link_select"
 	AuthReplaySkipsPrivilege                  = "auth_replay_skips_privilege"
 	SysviewIgnoresScope                       = "sysview_ignores_scope"
+	JWTIgnoresTenantScope                     = "jwt_ignores_tenant_scope"
+	JWKSClearsCacheOnFailure                  = "jwks_clears_cache_on_failure"
 	BackgroundPausedIgnored                   = "background_paused_ignored"
 	BackupSkipsWALFrame                       = "backup_skips_wal_frame"
 	RestoreSkipsRefLSN                        = "restore_skips_ref_lsn"
@@ -175,4 +177,8 @@ const (
 	AuthCommitDeniedAfterRevoke    = "auth_commit_denied_after_revoke"
 	AuthReplayDenied               = "auth_replay_denied"
 	AuthDropOutboxAudited          = "auth_drop_outbox_audited"
+	JWTVerifiedUnderJWKSFailure    = "jwt_verified_under_jwks_failure"
+	JWTKeyRotatedOnUnknownKid      = "jwt_key_rotated_on_unknown_kid"
+	JWTStreamEvictedOnIssuerChange = "jwt_stream_evicted_on_issuer_change"
+	JWTTenantBoundFenced           = "jwt_tenant_bound_fenced"
 )

@@ -213,8 +213,10 @@ func (s *databaseService) resolveTenantWithScope(ctx context.Context, l *querypr
 		return tenant.Key{}, opt.None[auth.LivePrincipal](), err
 	}
 	if hasLP {
-		if bound, isBound := lp.Principal().Scope().Tenant(); isBound && tn != bound {
-			return tenant.Key{}, opt.None[auth.LivePrincipal](), dberr.NewMsg(reasons.PermissionDenied, dberr.Const("credential is not authorized for the requested tenant"))
+		if bound, isBound := lp.Principal().Scope().Tenant(); isBound {
+			if err := auth.CheckBoundTenantMatch(bound, tn); err != nil {
+				return tenant.Key{}, opt.None[auth.LivePrincipal](), err
+			}
 		}
 	}
 	return tn, lpOpt, nil

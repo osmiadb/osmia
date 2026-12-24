@@ -11,6 +11,11 @@ const (
 	SceneCommitDeniedAfterRevoke    = testport.AuthCommitDeniedAfterRevoke
 	SceneReplayDenied               = testport.AuthReplayDenied
 	SceneDropOutboxAudited          = testport.AuthDropOutboxAudited
+
+	SceneJWTVerifiedUnderJWKSFailure    = testport.JWTVerifiedUnderJWKSFailure
+	SceneJWTKeyRotatedOnUnknownKid      = testport.JWTKeyRotatedOnUnknownKid
+	SceneJWTStreamEvictedOnIssuerChange = testport.JWTStreamEvictedOnIssuerChange
+	SceneJWTTenantBoundFenced           = testport.JWTTenantBoundFenced
 )
 
 // Oracle scene names recorded by authcheck on verified successful reads.
@@ -28,4 +33,13 @@ var SceneNames = []string{
 	SceneCommitDeniedAfterRevoke,
 	SceneReplayDenied,
 	SceneDropOutboxAudited,
+}
+
+// JWTSceneNames lists the four external JWT/JWKS testport scenes verified
+// across FaultJWKS short and completion harness runs.
+var JWTSceneNames = []string{
+	SceneJWTVerifiedUnderJWKSFailure,
+	SceneJWTKeyRotatedOnUnknownKid,
+	SceneJWTStreamEvictedOnIssuerChange,
+	SceneJWTTenantBoundFenced,
 }

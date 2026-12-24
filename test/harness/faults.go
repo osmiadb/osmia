@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/check/authcheck"
 	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -57,10 +58,13 @@ const (
 	// FaultBackupDestination injects backup destination, upload, clock-skew,
 	// quiesce, and online clone faults in the test-only build.
 	FaultBackupDestination = "backup_destination"
+	// FaultJWKS injects fake JWKS availability, refresh, timeout, key rotation,
+	// and issuer DDL faults in the test-only build.
+	FaultJWKS = "jwks"
 )
 
 // FaultNames are the names of the faults.
-var FaultNames = []string{FaultKill, FaultCrashPoint, FaultWrite, FaultCorruption, FaultClock, FaultDisconnect, FaultDiskFull, FaultBackupDestination}
+var FaultNames = []string{FaultKill, FaultCrashPoint, FaultWrite, FaultCorruption, FaultClock, FaultDisconnect, FaultDiskFull, FaultBackupDestination, FaultJWKS}
 
 // Size is the size of a run of the faults: the number of times that it
 // injects each fault. Each run of a fault injects the fault once, except a
@@ -77,6 +81,7 @@ type Size struct {
 	Disconnects        int
 	DiskFulls          int
 	BackupDestinations int
+	JWKS               int
 	// AuthRuns is the number of auth-bootstrapped server runs executed outside
 	// FaultNames using a dedicated deterministic seed stream.
 	AuthRuns int
@@ -257,6 +262,16 @@ func faultVariants(fault string) []faultVariant {
 			{"PAUSE BACKGROUND and --quiesce with SIGKILL, overdue INFLIGHT settlement, and RESUME BACKGROUND", check.QuiesceSceneNames(), quiesceDestinationFaultRun},
 			{"an aborted online clone followed by a live concurrent clone booted quiesced with a fresh admin credential", []string{SceneCloneOnlineQuiesced}, runBackupFaultVariant(cloneOnlineQuiescedFaultRun)},
 		}
+	case FaultJWKS:
+		if !testport.Enabled {
+			return nil
+		}
+		vs = []faultVariant{
+			{"jwks_initial_unavailable: JWKS starts 503 with Stage 9 fast-fail then recovers across child restart", nil, runJWKSFaultVariant(jwksInitialUnavailableRun)},
+			{"jwks_refresh_failure_cached: refresh faults across +10m and SIGKILL keep cached keys verifying before recovery", []string{authcheck.SceneJWTVerifiedUnderJWKSFailure}, runJWKSFaultVariant(jwksRefreshFailureCachedRun)},
+			{"jwks_timeout_and_key_rotation: HangUntilCancel timeout, unknown-kid rotation after cooldown, and tenant-bound FENCE TENANT", []string{authcheck.SceneJWTKeyRotatedOnUnknownKid, authcheck.SceneJWTTenantBoundFenced}, runJWKSFaultVariant(jwksTimeoutAndKeyRotationRun)},
+			{"jwks_flapping_with_issuer_ddl: flapping JWKS interleaved with ALTER/DROP TOKEN ISSUER stream eviction and crashes", []string{authcheck.SceneJWTStreamEvictedOnIssuerChange}, runJWKSFaultVariant(jwksFlappingWithIssuerDDLRun)},
+		}
 	}
 	return vs
 }
@@ -297,6 +312,7 @@ func ShortSize() Size {
 	}
 	if testport.Enabled {
 		s.BackupDestinations = len(faultVariants(FaultBackupDestination))
+		s.JWKS = len(faultVariants(FaultJWKS))
 		s.AuthRuns = 2
 	}
 	return s
@@ -305,15 +321,15 @@ func ShortSize() Size {
 // CompletionSize is the size of the faults of the completion run: 10,000
 // kills, and 1,000 of each other fault, plus 250 auth runs. It needs the
 // test-only build.
-var CompletionSize = Size{Kills: 10000, CrashPoints: 1000, WriteFailures: 1000, Corruptions: 1000, ClockJumps: 1000, Disconnects: 1000, DiskFulls: 1000, BackupDestinations: 1000, AuthRuns: 250}
+var CompletionSize = Size{Kills: 10000, CrashPoints: 1000, WriteFailures: 1000, Corruptions: 1000, ClockJumps: 1000, Disconnects: 1000, DiskFulls: 1000, BackupDestinations: 1000, JWKS: 1000, AuthRuns: 250}
 
 // check returns an error when this build cannot run a run of the size.
 func (s Size) check() error {
-	if s.Kills < 0 || s.CrashPoints < 0 || s.WriteFailures < 0 || s.Corruptions < 0 || s.ClockJumps < 0 || s.Disconnects < 0 || s.DiskFulls < 0 || s.BackupDestinations < 0 || s.AuthRuns < 0 || s.Parallel < 0 {
+	if s.Kills < 0 || s.CrashPoints < 0 || s.WriteFailures < 0 || s.Corruptions < 0 || s.ClockJumps < 0 || s.Disconnects < 0 || s.DiskFulls < 0 || s.BackupDestinations < 0 || s.JWKS < 0 || s.AuthRuns < 0 || s.Parallel < 0 {
 		return fmt.Errorf("the size %+v has a negative number", s)
 	}
-	if !diskFaultsBuilt && (s.CrashPoints > 0 || s.WriteFailures > 0 || s.DiskFulls > 0 || s.BackupDestinations > 0) {
-		return errors.New("the crash points, write failures, disk-full faults, and backup destination faults need the test-only build; run the tests with -tags osmiatest")
+	if !diskFaultsBuilt && (s.CrashPoints > 0 || s.WriteFailures > 0 || s.DiskFulls > 0 || s.BackupDestinations > 0 || s.JWKS > 0) {
+		return errors.New("the crash points, write failures, disk-full faults, backup destination faults, and JWKS faults need the test-only build; run the tests with -tags osmiatest")
 	}
 	return nil
 }
@@ -330,7 +346,7 @@ func (s Size) Scenes(variant string) []string {
 	for _, f := range []struct {
 		fault string
 		runs  int
-	}{{FaultKill, s.Kills}, {FaultWrite, s.WriteFailures}, {FaultCorruption, s.Corruptions}, {FaultClock, s.ClockJumps}, {FaultDisconnect, s.Disconnects}, {FaultDiskFull, s.DiskFulls}, {FaultBackupDestination, s.BackupDestinations}} {
+	}{{FaultKill, s.Kills}, {FaultWrite, s.WriteFailures}, {FaultCorruption, s.Corruptions}, {FaultClock, s.ClockJumps}, {FaultDisconnect, s.Disconnects}, {FaultDiskFull, s.DiskFulls}, {FaultBackupDestination, s.BackupDestinations}, {FaultJWKS, s.JWKS}} {
 		var vs []faultVariant
 		for _, v := range faultVariants(f.fault) {
 			if strings.Contains(v.name, variant) {
@@ -547,6 +563,7 @@ func planFaultRuns(cfg FaultConfig) []faultRun {
 	add(5, cfg.Size.Disconnects)
 	add(6, cfg.Size.DiskFulls)
 	add(7, cfg.Size.BackupDestinations)
+	add(8, cfg.Size.JWKS)
 	return runs
 }
 

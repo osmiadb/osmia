@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
+// OnlineDDLStart is the closed set of operation specs accepted by BeginOnlineDDL.
 type OnlineDDLStart interface {
 	acceptOnlineDDLStart(onlineDDLStartVisitor)
 }
@@ -488,11 +489,18 @@ func SetPendingDDLPaused(t *Table, jobID ids.JobID, paused bool) (*Table, error)
 // FinalizeOnlineDDL returns a clone of t with jobID promoted from
 // StageWriteOnly to StagePublic and removed from PendingDDL, along with cloned
 // modified peer descriptors (updated IncomingTableLink stages for ADD LINK or
-// re-pointed Link.TargetUnique references for REBUILD CONSTRAINT).
-func FinalizeOnlineDDL(t *Table, jobID ids.JobID, peers []*Table, tenantTarget opt.Val[types.NominalTarget]) (*Table, []*Table, error) {
+// re-pointed Link.TargetUnique references across *Table, *Stream, and *Queue
+// peers for REBUILD CONSTRAINT). Duplicate peer IDs, nil peers, peers with
+// t.ID, missing or kind-mismatched peers, and missing matching links return an
+// error.
+func FinalizeOnlineDDL(t *Table, jobID ids.JobID, peers []Descriptor, tenantTarget opt.Val[types.NominalTarget]) (*Table, []Descriptor, error) {
 	idx, p, err := findPendingDDL(t, jobID)
 	if err != nil {
 		return nil, nil, err
+	}
+	peerByID, err := indexOnlineDDLPeers(t.ID, peers)
+	if err != nil {
+		return nil, nil, fmt.Errorf("finalize pending DDL %s: %w", jobID, err)
 	}
 	h := p.DDLHeader()
 	if h.Stage != StageWriteOnly {
@@ -500,7 +508,7 @@ func FinalizeOnlineDDL(t *Table, jobID ids.JobID, peers []*Table, tenantTarget o
 	}
 	out := t.Clone()
 	out.PendingDDL = slices.Delete(out.PendingDDL, idx, idx+1)
-	var updatedPeers []*Table
+	var updatedPeers []Descriptor
 	err = MatchPendingDDL(p, PendingDDLCases[error]{
 		AddIndex: func(op PendingAddIndex) error {
 			return setIndexStage(out, op.IndexID, StagePublic)
@@ -524,18 +532,28 @@ func FinalizeOnlineDDL(t *Table, jobID ids.JobID, peers []*Table, tenantTarget o
 			l := out.Links[i]
 			out.Links[i].Stage = StagePublic
 			if l.TargetTable == out.ID {
-				setIncomingStage(out, out.ID, l.ID, StagePublic)
+				ii, err := findIncomingTableLink(out, out.ID, l, StageWriteOnly)
+				if err != nil {
+					return err
+				}
+				out.IncomingTableLinks[ii].Stage = StagePublic
 				return nil
 			}
-			for _, peer := range peers {
-				if peer == nil || peer.ID != l.TargetTable {
-					continue
-				}
-				cp := peer.Clone()
-				if setIncomingStage(cp, out.ID, l.ID, StagePublic) {
-					updatedPeers = append(updatedPeers, cp)
-				}
+			peer, ok := peerByID[l.TargetTable]
+			if !ok {
+				return fmt.Errorf("parent table peer %d not found for link %d", l.TargetTable, l.ID)
 			}
+			parent, ok := asTablePeer(peer)
+			if !ok {
+				return fmt.Errorf("parent peer %d for link %d is %s, want %s", l.TargetTable, l.ID, peer.Object().Kind, KindTable)
+			}
+			cp := parent.Clone()
+			ii, err := findIncomingTableLink(cp, out.ID, l, StageWriteOnly)
+			if err != nil {
+				return err
+			}
+			cp.IncomingTableLinks[ii].Stage = StagePublic
+			updatedPeers = append(updatedPeers, cp)
 			return nil
 		},
 		SetNotNull: func(op PendingSetNotNull) error {
@@ -565,7 +583,7 @@ func FinalizeOnlineDDL(t *Table, jobID ids.JobID, peers []*Table, tenantTarget o
 				return fmt.Errorf("column %d not found on table %d", op.ColumnID, out.ID)
 			}
 			cur := out.Columns[pos].Type
-			if cur.ValueType().Kind() != types.String {
+			if cur.Kind() != types.String {
 				return fmt.Errorf("column %d has type %s, want STRING or Nullable(STRING)", op.ColumnID, cur)
 			}
 			next := types.NominalOf(nt, types.Of(types.String))
@@ -611,7 +629,7 @@ func FinalizeOnlineDDL(t *Table, jobID ids.JobID, peers []*Table, tenantTarget o
 					}
 					shadow := out.Uniques[si]
 					oi := slices.IndexFunc(out.Uniques, func(u Unique) bool {
-						return u.ID != shadow.ID && u.Stage == StagePublic && u.Name == shadow.Name && sameColumnSet(u.Columns, shadow.Columns)
+						return u.ID != shadow.ID && u.Stage == StagePublic && u.Name == shadow.Name && slices.Equal(u.Columns, shadow.Columns)
 					})
 					if oi < 0 {
 						return fmt.Errorf("public unique constraint for shadow %d not found on table %d", rt.ConstraintID, out.ID)
@@ -619,36 +637,56 @@ func FinalizeOnlineDDL(t *Table, jobID ids.JobID, peers []*Table, tenantTarget o
 					oldID := out.Uniques[oi].ID
 					out.Uniques[si].Stage = StagePublic
 					out.Uniques = slices.Delete(out.Uniques, oi, oi+1)
-					// Re-point self-links and incoming links on out.
+					// Re-point self-links on out.
 					for i := range out.Links {
 						if out.Links[i].TargetTable == out.ID && out.Links[i].TargetUnique == oldID {
 							out.Links[i].TargetUnique = shadow.ID
 						}
 					}
+					// Re-point incoming links on out and across every referenced peer descriptor.
+					clonedByID := map[ObjectID]Descriptor{}
 					for i := range out.IncomingTableLinks {
-						if out.IncomingTableLinks[i].TargetUnique == oldID {
-							out.IncomingTableLinks[i].TargetUnique = shadow.ID
-						}
-					}
-					// Re-point incoming links across peer descriptors.
-					for _, peer := range peers {
-						if peer == nil || peer.ID == out.ID {
+						in := out.IncomingTableLinks[i]
+						if in.TargetUnique != oldID {
 							continue
 						}
-						changed := false
-						var cp *Table
-						for i := range peer.Links {
-							if peer.Links[i].TargetTable == out.ID && peer.Links[i].TargetUnique == oldID {
-								if !changed {
-									cp = peer.Clone()
-									changed = true
-								}
-								cp.Links[i].TargetUnique = shadow.ID
+						out.IncomingTableLinks[i].TargetUnique = shadow.ID
+						if in.ChildKind == KindTable && in.Table == out.ID {
+							hasSelf := slices.ContainsFunc(out.Links, func(l Link) bool {
+								return l.ID == in.Link && l.TargetTable == out.ID && l.TargetUnique == shadow.ID
+							})
+							if !hasSelf {
+								return fmt.Errorf("self link %d targeting unique %d not found on table %d", in.Link, oldID, out.ID)
 							}
+							continue
 						}
-						if changed {
+						cp, already := clonedByID[in.Table]
+						if !already {
+							peer, ok := peerByID[in.Table]
+							if !ok {
+								return fmt.Errorf("child peer %d not found for incoming link %d targeting unique %d", in.Table, in.Link, oldID)
+							}
+							if peer.Object().Kind != in.ChildKind {
+								return fmt.Errorf("child peer %d for incoming link %d is %s, want %s", in.Table, in.Link, peer.Object().Kind, in.ChildKind)
+							}
+							cp, ok = cloneLinkPeer(peer)
+							if !ok {
+								return fmt.Errorf("child peer %d for incoming link %d is %s, which cannot carry links", in.Table, in.Link, peer.Object().Kind)
+							}
+							clonedByID[in.Table] = cp
 							updatedPeers = append(updatedPeers, cp)
 						}
+						cs, ok := ColumnSchemaOf(cp)
+						if !ok {
+							return fmt.Errorf("child peer %d has no column schema", in.Table)
+						}
+						li := slices.IndexFunc(cs.Links, func(l Link) bool {
+							return l.ID == in.Link && l.TargetTable == out.ID && l.TargetUnique == oldID
+						})
+						if li < 0 {
+							return fmt.Errorf("child peer %d is missing link %d targeting table %d unique %d", in.Table, in.Link, out.ID, oldID)
+						}
+						cs.Links[li].TargetUnique = shadow.ID
 					}
 					return nil
 				},
@@ -663,7 +701,7 @@ func FinalizeOnlineDDL(t *Table, jobID ids.JobID, peers []*Table, tenantTarget o
 	}
 	for _, peer := range updatedPeers {
 		if err := peer.validate(); err != nil {
-			return nil, nil, fmt.Errorf("finalize pending DDL %s peer %d: %w", jobID, peer.ID, err)
+			return nil, nil, fmt.Errorf("finalize pending DDL %s peer %d: %w", jobID, peer.Object().ID, err)
 		}
 	}
 	return out, updatedPeers, nil
@@ -672,15 +710,21 @@ func FinalizeOnlineDDL(t *Table, jobID ids.JobID, peers []*Table, tenantTarget o
 // AbortOnlineDDL returns a clone of t with jobID and its staged elements
 // removed, preserving MaxColumnID, MaxIndexID, MaxConstraintID, and MaxLinkID.
 // For PendingAddLink, matching IncomingTableLinks are removed from self or the
-// cloned modified peers returned in updatedPeers.
-func AbortOnlineDDL(t *Table, jobID ids.JobID, peers []*Table) (*Table, []*Table, error) {
+// cloned modified parent *Table peer returned in updatedPeers. Duplicate peer
+// IDs, nil peers, peers with t.ID, missing or non-table parent peers, and
+// missing matching IncomingTableLinks return an error.
+func AbortOnlineDDL(t *Table, jobID ids.JobID, peers []Descriptor) (*Table, []Descriptor, error) {
 	idx, p, err := findPendingDDL(t, jobID)
 	if err != nil {
 		return nil, nil, err
 	}
+	peerByID, err := indexOnlineDDLPeers(t.ID, peers)
+	if err != nil {
+		return nil, nil, fmt.Errorf("abort pending DDL %s: %w", jobID, err)
+	}
 	out := t.Clone()
 	out.PendingDDL = slices.Delete(out.PendingDDL, idx, idx+1)
-	var updatedPeers []*Table
+	var updatedPeers []Descriptor
 	err = MatchPendingDDL(p, PendingDDLCases[error]{
 		AddIndex: func(op PendingAddIndex) error {
 			out.Indexes = slices.DeleteFunc(out.Indexes, func(ix Index) bool { return ix.ID == op.IndexID })
@@ -702,21 +746,26 @@ func AbortOnlineDDL(t *Table, jobID ids.JobID, peers []*Table) (*Table, []*Table
 			l := out.Links[i]
 			out.Links = slices.Delete(out.Links, i, i+1)
 			if l.TargetTable == out.ID {
+				if _, err := findIncomingTableLink(out, out.ID, l, StageWriteOnly); err != nil {
+					return err
+				}
 				out.RemoveIncomingTableLink(out.ID, l.ID)
 				return nil
 			}
-			for _, peer := range peers {
-				if peer == nil || peer.ID != l.TargetTable {
-					continue
-				}
-				if slices.ContainsFunc(peer.IncomingTableLinks, func(in IncomingTableLink) bool {
-					return in.ChildKind == KindTable && in.Table == out.ID && in.Link == l.ID
-				}) {
-					cp := peer.Clone()
-					cp.RemoveIncomingTableLink(out.ID, l.ID)
-					updatedPeers = append(updatedPeers, cp)
-				}
+			peer, ok := peerByID[l.TargetTable]
+			if !ok {
+				return fmt.Errorf("parent table peer %d not found for link %d", l.TargetTable, l.ID)
 			}
+			parent, ok := asTablePeer(peer)
+			if !ok {
+				return fmt.Errorf("parent peer %d for link %d is %s, want %s", l.TargetTable, l.ID, peer.Object().Kind, KindTable)
+			}
+			cp := parent.Clone()
+			if _, err := findIncomingTableLink(cp, out.ID, l, StageWriteOnly); err != nil {
+				return err
+			}
+			cp.RemoveIncomingTableLink(out.ID, l.ID)
+			updatedPeers = append(updatedPeers, cp)
 			return nil
 		},
 		SetNotNull:          func(PendingSetNotNull) error { return nil },
@@ -746,7 +795,7 @@ func AbortOnlineDDL(t *Table, jobID ids.JobID, peers []*Table) (*Table, []*Table
 	}
 	for _, peer := range updatedPeers {
 		if err := peer.validate(); err != nil {
-			return nil, nil, fmt.Errorf("abort pending DDL %s peer %d: %w", jobID, peer.ID, err)
+			return nil, nil, fmt.Errorf("abort pending DDL %s peer %d: %w", jobID, peer.Object().ID, err)
 		}
 	}
 	return out, updatedPeers, nil
@@ -801,7 +850,7 @@ func WriteColumnType(t *Table, colID ColumnID, tenantTarget opt.Val[types.Nomina
 					err = fmt.Errorf("write column type: %w", e)
 					return typ
 				}
-				if typ.ValueType().Kind() != types.String {
+				if typ.Kind() != types.String {
 					err = fmt.Errorf("write column type: column %d has type %s, want STRING or Nullable(STRING)", colID, typ)
 					return typ
 				}
@@ -839,13 +888,66 @@ func setUniqueStage(t *Table, id ConstraintID, stage SchemaStage) error {
 	return nil
 }
 
-func setIncomingStage(t *Table, childID ObjectID, linkID LinkID, stage SchemaStage) bool {
+func indexOnlineDDLPeers(primaryID ObjectID, peers []Descriptor) (map[ObjectID]Descriptor, error) {
+	if len(peers) == 0 {
+		return nil, nil
+	}
+	byID := make(map[ObjectID]Descriptor, len(peers))
+	for i, peer := range peers {
+		if peer == nil {
+			return nil, fmt.Errorf("peer descriptor %d is nil", i)
+		}
+		target := peer.Object()
+		if target.ID == primaryID {
+			return nil, fmt.Errorf("peer descriptor %d duplicates primary table %d", i, primaryID)
+		}
+		if _, dup := byID[target.ID]; dup {
+			return nil, fmt.Errorf("duplicate peer descriptor ID %d", target.ID)
+		}
+		byID[target.ID] = peer
+	}
+	return byID, nil
+}
+
+func asTablePeer(d Descriptor) (*Table, bool) {
+	tbl := MatchDescriptor(d, DescriptorCases[*Table]{
+		Namespace:   func(*Namespace) *Table { return nil },
+		NominalType: func(*NominalType) *Table { return nil },
+		Table:       func(t *Table) *Table { return t },
+		Stream:      func(*Stream) *Table { return nil },
+		Queue:       func(*Queue) *Table { return nil },
+		Consumer:    func(*Consumer) *Table { return nil },
+		Schedule:    func(*Schedule) *Table { return nil },
+	})
+	return tbl, tbl != nil
+}
+
+func cloneLinkPeer(d Descriptor) (Descriptor, bool) {
+	cp := MatchDescriptor(d, DescriptorCases[Descriptor]{
+		Namespace:   func(*Namespace) Descriptor { return nil },
+		NominalType: func(*NominalType) Descriptor { return nil },
+		Table:       func(t *Table) Descriptor { return t.Clone() },
+		Stream:      func(s *Stream) Descriptor { return s.Clone() },
+		Queue:       func(q *Queue) Descriptor { return q.Clone() },
+		Consumer:    func(*Consumer) Descriptor { return nil },
+		Schedule:    func(*Schedule) Descriptor { return nil },
+	})
+	return cp, cp != nil
+}
+
+func findIncomingTableLink(t *Table, childID ObjectID, l Link, wantStage SchemaStage) (int, error) {
 	i := slices.IndexFunc(t.IncomingTableLinks, func(in IncomingTableLink) bool {
-		return in.ChildKind == KindTable && in.Table == childID && in.Link == linkID
+		return in.ChildKind == KindTable && in.Table == childID && in.Link == l.ID
 	})
 	if i < 0 {
-		return false
+		return -1, fmt.Errorf("incoming link (%d, %d) not found on table %d", childID, l.ID, t.ID)
 	}
-	t.IncomingTableLinks[i].Stage = stage
-	return true
+	in := t.IncomingTableLinks[i]
+	if in.Enforced != l.Enforced || in.TargetUnique != l.TargetUnique {
+		return -1, fmt.Errorf("incoming link (%d, %d) on table %d disagrees with link metadata", childID, l.ID, t.ID)
+	}
+	if in.Stage != wantStage {
+		return -1, fmt.Errorf("incoming link (%d, %d) on table %d has stage %s, want %s", childID, l.ID, t.ID, in.Stage, wantStage)
+	}
+	return i, nil
 }

@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"errors"
+	"math"
 	"reflect"
 	"testing"
 
@@ -71,6 +72,9 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 		if kind, _, _ := KeyName(started, IndexKey(started.Indexes[0].ID), -1); kind != "" {
 			t.Fatalf("DELETE_ONLY index leaked through KeyName: %q", kind)
 		}
+		if name, cols := KeyNameIdent(started, IndexKey(started.Indexes[0].ID), -1); name.String() != "" || len(cols) != 0 {
+			t.Fatalf("DELETE_ONLY index leaked through KeyNameIdent: (%q, %v)", name, cols)
+		}
 		roundTripTable(t, started)
 
 		paused, err := SetPendingDDLPaused(started, jid, true)
@@ -98,6 +102,15 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 			t.Fatalf("pausedAgain header = %+v, want Paused=true StopSeq=3", pausedAgain.PendingDDL[0].DDLHeader())
 		}
 		roundTripTable(t, pausedAgain)
+
+		exhausted := started.Clone()
+		exhausted.PendingDDL[0] = PendingAddIndex{
+			Header:  PendingDDLHeader{JobID: jid, Stage: StageDeleteOnly, StopSeq: math.MaxUint64},
+			IndexID: started.Indexes[0].ID,
+		}
+		if _, err := SetPendingDDLPaused(exhausted, jid, true); err == nil {
+			t.Fatal("SetPendingDDLPaused allowed StopSeq overflow past MaxUint64")
+		}
 
 		if _, _, err := FinalizeOnlineDDL(started, jid, nil, opt.None[types.NominalTarget]()); err == nil {
 			t.Fatal("FinalizeOnlineDDL allowed finalizing directly from DELETE_ONLY")
@@ -132,6 +145,9 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 		if kind, _, _ := KeyName(finalized, IndexKey(finalized.Indexes[0].ID), -1); kind != KeyTypeIndex {
 			t.Fatalf("KeyName = %q, want %q", kind, KeyTypeIndex)
 		}
+		if name, cols := KeyNameIdent(finalized, IndexKey(finalized.Indexes[0].ID), -1); name.String() != "owner" || len(cols) != 1 || cols[0].String() != "owner" {
+			t.Fatalf("KeyNameIdent = (%q, %v), want (owner, [owner])", name, cols)
+		}
 	})
 
 	t.Run("add_unique", func(t *testing.T) {
@@ -152,6 +168,9 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 		}
 		if kind, _, _ := KeyName(started, UniqueKey(uid), -1); kind != "" {
 			t.Fatalf("DELETE_ONLY unique leaked through KeyName: %q", kind)
+		}
+		if name, cols := KeyNameIdent(started, UniqueKey(uid), -1); name.String() != "" || len(cols) != 0 {
+			t.Fatalf("DELETE_ONLY unique leaked through KeyNameIdent: (%q, %v)", name, cols)
 		}
 		roundTripTable(t, started)
 
@@ -181,6 +200,9 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 		}
 		if kind, name, _ := KeyName(finalized, UniqueKey(uid), -1); kind != KeyTypeUnique || name != "u_name" {
 			t.Fatalf("KeyName = (%q, %q), want (%q, u_name)", kind, name, KeyTypeUnique)
+		}
+		if name, cols := KeyNameIdent(finalized, UniqueKey(uid), -1); name.String() != "u_name" || len(cols) != 1 || cols[0].String() != "owner" {
+			t.Fatalf("KeyNameIdent = (%q, %v), want (u_name, [owner])", name, cols)
 		}
 	})
 
@@ -235,28 +257,28 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 		roundTripTable(t, started)
 		roundTripTable(t, parentWithIn)
 
-		aborted, peersAfterAbort, err := AbortOnlineDDL(started, jid, []*Table{parentWithIn})
+		aborted, peersAfterAbort, err := AbortOnlineDDL(started, jid, []Descriptor{parentWithIn})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(aborted.Links) != 0 || aborted.MaxLinkID != started.MaxLinkID {
 			t.Fatalf("AbortOnlineDDL lowered MaxLinkID or kept link: %+v", aborted)
 		}
-		if len(peersAfterAbort) != 1 || len(peersAfterAbort[0].IncomingTableLinks) != 0 {
+		if len(peersAfterAbort) != 1 || len(peersAfterAbort[0].(*Table).IncomingTableLinks) != 0 {
 			t.Fatalf("AbortOnlineDDL peers = %+v, want incoming link removed", peersAfterAbort)
 		}
 		if len(parentWithIn.IncomingTableLinks) != 1 {
 			t.Fatal("AbortOnlineDDL mutated peer input")
 		}
 
-		finalized, peersAfterFin, err := FinalizeOnlineDDL(started, jid, []*Table{parentWithIn}, opt.None[types.NominalTarget]())
+		finalized, peersAfterFin, err := FinalizeOnlineDDL(started, jid, []Descriptor{parentWithIn}, opt.None[types.NominalTarget]())
 		if err != nil {
 			t.Fatal(err)
 		}
 		if finalized.Links[0].Stage != StagePublic {
 			t.Fatalf("finalized link stage = %s, want PUBLIC", finalized.Links[0].Stage)
 		}
-		if len(peersAfterFin) != 1 || peersAfterFin[0].IncomingTableLinks[0].Stage != StagePublic {
+		if len(peersAfterFin) != 1 || peersAfterFin[0].(*Table).IncomingTableLinks[0].Stage != StagePublic {
 			t.Fatalf("finalized peer incoming link = %+v, want PUBLIC", peersAfterFin)
 		}
 	})
@@ -369,13 +391,7 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 		}
 
 		// Definition column limit counts non-public staged columns too.
-		full := NewTable(16)
-		for range ColumnsMax {
-			if _, err := full.AddColumn("c"+string(rune('a')), int64Type); err == nil {
-				break
-			}
-		}
-		full = typed(t, 16)
+		full := typed(t, 16)
 		for len(full.Columns) < ColumnsMax {
 			full.MaxColumnID++
 			full.Columns = append(full.Columns, Column{ID: full.MaxColumnID, Name: "col", Type: int64Type})
@@ -477,7 +493,7 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		aborted, _, err := AbortOnlineDDL(writeOnly, jid, []*Table{child, untouched})
+		aborted, _, err := AbortOnlineDDL(writeOnly, jid, []Descriptor{child, untouched})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -485,7 +501,7 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 			t.Fatalf("AbortOnlineDDL = %+v, want old unique %d and MaxConstraintID %d", aborted.Uniques, oldUID, writeOnly.MaxConstraintID)
 		}
 
-		finalized, updatedPeers, err := FinalizeOnlineDDL(writeOnly, jid, []*Table{child, untouched}, opt.None[types.NominalTarget]())
+		finalized, updatedPeers, err := FinalizeOnlineDDL(writeOnly, jid, []Descriptor{child, untouched}, opt.None[types.NominalTarget]())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -500,7 +516,7 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 				t.Fatalf("incoming link %s TargetUnique = %d, want %d", in.LinkName, in.TargetUnique, shadowUID)
 			}
 		}
-		if len(updatedPeers) != 1 || updatedPeers[0].ID != child.ID || updatedPeers[0].Links[0].TargetUnique != shadowUID {
+		if len(updatedPeers) != 1 || updatedPeers[0].Object().ID != child.ID || updatedPeers[0].(*Table).Links[0].TargetUnique != shadowUID {
 			t.Fatalf("updatedPeers = %+v, want child link re-pointed to %d", updatedPeers, shadowUID)
 		}
 		if child.Links[0].TargetUnique != oldUID {
@@ -540,6 +556,28 @@ func TestBeginOnlineDDLRejectsWriteOnlyIncomingLinkConflicts(t *testing.T) {
 
 	_, err = BeginOnlineDDL(parent, jid, StartSetColumnTenantType{Column: 1, TenantTypeID: 99})
 	assertDBReason(t, err, reasons.JobInProgress)
+
+	// Unrelated incoming WRITE_ONLY link on PK (TargetUnique 0) or another unique
+	// must NOT block REBUILD CONSTRAINT or SET DATA TYPE on a different key.
+	u2, err := parent.AddUnique("u_balance", []ColumnID{3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BeginOnlineDDL(parent, jid, StartRebuildKey{Target: RebuildUniqueTarget{ConstraintID: u2}, KeyVersion: KeyVersion1}); err != nil {
+		t.Fatalf("BeginOnlineDDL(RebuildKey u2) blocked by unrelated WRITE_ONLY incoming links: %v", err)
+	}
+	otherParent := accounts(t, 44)
+	uOther, err := otherParent.AddUnique("u_bal", []ColumnID{3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherParent.AddIncomingTableLink(IncomingTableLink{
+		ChildKind: KindTable, Table: 45, Link: 1,
+		TableName: "public.child3", LinkName: "to_u_bal", Enforced: true, TargetUnique: uOther, Stage: StageWriteOnly,
+	})
+	if _, err := BeginOnlineDDL(otherParent, jid, StartSetColumnTenantType{Column: 2, TenantTypeID: 99}); err != nil {
+		t.Fatalf("BeginOnlineDDL(SetColumnTenantType owner) blocked by unrelated WRITE_ONLY incoming link: %v", err)
+	}
 
 	// Reject a second concurrent PendingDDL on the same table.
 	clean := accounts(t, 43)
@@ -675,6 +713,157 @@ func TestPendingDDLDecodeRejectsInvalidWireShapes(t *testing.T) {
 				TableName: "public.c", LinkName: "l", Enforced: false, Stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY,
 			}}
 		},
+		"remote incoming link with delete_only stage": func(tm *internalv1.TableDescriptor) {
+			tm.IncomingTableLinks = []*internalv1.IncomingTableLink{{
+				ChildKind: internalv1.ObjectKind_OBJECT_KIND_TABLE, TableId: 99, LinkId: 1,
+				TableName: "public.c", LinkName: "l", Enforced: true, Stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY,
+			}}
+		},
+		"orphan non-public unique": func(tm *internalv1.TableDescriptor) {
+			tm.MaxConstraintId = 2
+			tm.Uniques = []*internalv1.UniqueDescriptor{{
+				ConstraintId: 2, Name: "u_orphan", ColumnIds: []uint32{2}, KeyVersion: uint32(KeyVersion1),
+				Stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY,
+			}}
+		},
+		"orphan non-public check": func(tm *internalv1.TableDescriptor) {
+			tm.MaxConstraintId = 2
+			tm.Checks = checkMessages([]Check{{ID: 2, Name: "ck_orphan", Condition: Expression{SQL: "balance > 0"}, Stage: StageWriteOnly}})
+		},
+		"orphan non-public link": func(tm *internalv1.TableDescriptor) {
+			tm.MaxLinkId = 1
+			tm.Links = linkMessages([]Link{{
+				ID: 1, Name: "l_orphan", Columns: []ColumnID{2}, TargetTable: 99,
+				TargetSchema: "public", TargetName: "p", Enforced: false, Stage: StageWriteOnly,
+			}})
+		},
+		"index targeting non-public column": func(tm *internalv1.TableDescriptor) {
+			tm.MaxColumnId = 6
+			cols, err := columnMessages([]Column{{
+				ID: 6, Name: "tag", Type: stringType, Default: &Expression{SQL: "'x'"}, Stage: StageDeleteOnly,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tm.Columns = append(tm.Columns, cols...)
+			tm.MaxIndexId = 1
+			tm.Indexes = []*internalv1.IndexDescriptor{{
+				IndexId: 1, ColumnId: 6, KeyVersion: uint32(KeyVersion1), IsExplicit: true,
+			}}
+			tm.PendingDdl = []*internalv1.PendingDdl{{
+				JobId: jb[:],
+				Stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY,
+				Op:    &internalv1.PendingDdl_BackfillColumn{BackfillColumn: &internalv1.PendingBackfillColumn{ColumnId: 6}},
+			}}
+		},
+		"rebuild_key index key version mismatch": func(tm *internalv1.TableDescriptor) {
+			tm.MaxIndexId = 2
+			tm.Indexes = []*internalv1.IndexDescriptor{
+				{IndexId: 1, ColumnId: 2, KeyVersion: uint32(KeyVersion1), IsExplicit: true},
+				{IndexId: 2, ColumnId: 2, KeyVersion: uint32(KeyVersion1 + 1), IsExplicit: true, Stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY},
+			}
+			tm.PendingDdl = []*internalv1.PendingDdl{{
+				JobId: jb[:],
+				Stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY,
+				Op: &internalv1.PendingDdl_RebuildKey{RebuildKey: &internalv1.PendingRebuildKey{
+					Target:     &internalv1.PendingRebuildKey_IndexId{IndexId: 2},
+					KeyVersion: uint32(KeyVersion1),
+				}},
+			}}
+		},
+		"rebuild_key index without public counterpart": func(tm *internalv1.TableDescriptor) {
+			tm.MaxIndexId = 1
+			tm.Indexes = []*internalv1.IndexDescriptor{
+				{IndexId: 1, ColumnId: 2, KeyVersion: uint32(KeyVersion1), IsExplicit: true, Stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY},
+			}
+			tm.PendingDdl = []*internalv1.PendingDdl{{
+				JobId: jb[:],
+				Stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY,
+				Op: &internalv1.PendingDdl_RebuildKey{RebuildKey: &internalv1.PendingRebuildKey{
+					Target:     &internalv1.PendingRebuildKey_IndexId{IndexId: 1},
+					KeyVersion: uint32(KeyVersion1),
+				}},
+			}}
+		},
+		"rebuild_key unique with swapped composite columns": func(tm *internalv1.TableDescriptor) {
+			tm.MaxConstraintId = 3
+			tm.Uniques = []*internalv1.UniqueDescriptor{
+				{ConstraintId: 2, Name: "u_ab", ColumnIds: []uint32{2, 3}, KeyVersion: uint32(KeyVersion1)},
+				{ConstraintId: 3, Name: "u_ab", ColumnIds: []uint32{3, 2}, KeyVersion: uint32(KeyVersion1), Stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY},
+			}
+			tm.PendingDdl = []*internalv1.PendingDdl{{
+				JobId: jb[:],
+				Stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY,
+				Op: &internalv1.PendingDdl_RebuildKey{RebuildKey: &internalv1.PendingRebuildKey{
+					Target:     &internalv1.PendingRebuildKey_ConstraintId{ConstraintId: 3},
+					KeyVersion: uint32(KeyVersion1),
+				}},
+			}}
+		},
+		"pending add_link not enforced": func(tm *internalv1.TableDescriptor) {
+			tm.MaxLinkId = 1
+			tm.Links = linkMessages([]Link{{
+				ID: 1, Name: "l_unenforced", Columns: []ColumnID{2}, TargetTable: 99,
+				TargetSchema: "public", TargetName: "p", Enforced: false, Stage: StageWriteOnly,
+			}})
+			tm.PendingDdl = []*internalv1.PendingDdl{{
+				JobId: jb[:],
+				Stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY,
+				Op:    &internalv1.PendingDdl_AddLink{AddLink: &internalv1.PendingAddLink{LinkId: 1}},
+			}}
+		},
+		"pending backfill_column without default generated or auto_increment": func(tm *internalv1.TableDescriptor) {
+			tm.Columns[4].Stage = internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY
+			tm.PendingDdl = []*internalv1.PendingDdl{{
+				JobId: jb[:],
+				Stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY,
+				Op:    &internalv1.PendingDdl_BackfillColumn{BackfillColumn: &internalv1.PendingBackfillColumn{ColumnId: 5}},
+			}}
+		},
+		"pending backfill_column in primary key": func(tm *internalv1.TableDescriptor) {
+			tm.Columns[0].AutoIncrement = true
+			tm.Columns[0].Stage = internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY
+			tm.PendingDdl = []*internalv1.PendingDdl{{
+				JobId: jb[:],
+				Stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY,
+				Op:    &internalv1.PendingDdl_BackfillColumn{BackfillColumn: &internalv1.PendingBackfillColumn{ColumnId: 1}},
+			}}
+		},
+		"non-shadow duplicate index column": func(tm *internalv1.TableDescriptor) {
+			tm.MaxIndexId = 2
+			tm.Indexes = []*internalv1.IndexDescriptor{
+				{IndexId: 1, ColumnId: 2, KeyVersion: uint32(KeyVersion1), IsExplicit: true},
+				{IndexId: 2, ColumnId: 2, KeyVersion: uint32(KeyVersion1), IsExplicit: true},
+			}
+		},
+		"non-shadow duplicate unique name": func(tm *internalv1.TableDescriptor) {
+			tm.MaxConstraintId = 3
+			tm.Uniques = []*internalv1.UniqueDescriptor{
+				{ConstraintId: 2, Name: "u_dup", ColumnIds: []uint32{2}, KeyVersion: uint32(KeyVersion1)},
+				{ConstraintId: 3, Name: "u_dup", ColumnIds: []uint32{3}, KeyVersion: uint32(KeyVersion1)},
+			}
+		},
+		"self-link stage mismatch": func(tm *internalv1.TableDescriptor) {
+			tm.MaxIndexId = 1
+			tm.Indexes = []*internalv1.IndexDescriptor{
+				{IndexId: 1, ColumnId: 2, KeyVersion: uint32(KeyVersion1), IsExplicit: true},
+			}
+			tm.MaxLinkId = 1
+			tm.Links = linkMessages([]Link{{
+				ID: 1, Name: "l_self", Columns: []ColumnID{2}, TargetTable: 50,
+				TargetSchema: "public", TargetName: "accounts", Enforced: true, Stage: StageWriteOnly,
+			}})
+			tm.IncomingTableLinks = []*internalv1.IncomingTableLink{{
+				ChildKind: internalv1.ObjectKind_OBJECT_KIND_TABLE, TableId: 50, LinkId: 1,
+				TableName: "public.accounts", LinkName: "l_self", Enforced: true,
+				Stage: internalv1.SchemaStage_SCHEMA_STAGE_PUBLIC,
+			}}
+			tm.PendingDdl = []*internalv1.PendingDdl{{
+				JobId: jb[:],
+				Stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY,
+				Op:    &internalv1.PendingDdl_AddLink{AddLink: &internalv1.PendingAddLink{LinkId: 1}},
+			}}
+		},
 		"duplicate job_id": func(tm *internalv1.TableDescriptor) {
 			tm.PendingDdl = []*internalv1.PendingDdl{
 				{
@@ -709,5 +898,369 @@ func TestPendingDDLDecodeRejectsInvalidWireShapes(t *testing.T) {
 	st.Schema.Columns[0].Stage = StageWriteOnly
 	if _, err := EncodeDescriptor(st); err == nil {
 		t.Fatal("EncodeDescriptor accepted non-public column on Stream")
+	}
+
+	// Non-public CHECK on a Stream descriptor is rejected on both encode and decode.
+	stCheck := NewStream(52)
+	if _, err := stCheck.Schema.AddColumn("c", int64Type); err != nil {
+		t.Fatal(err)
+	}
+	stCheck.Schema.MaxConstraintID = 1
+	stCheck.Schema.Checks = []Check{{ID: 1, Name: "ck_s", Condition: Expression{SQL: "c > 0"}, Stage: StageWriteOnly}}
+	if _, err := EncodeDescriptor(stCheck); err == nil {
+		t.Fatal("EncodeDescriptor accepted non-public CHECK on Stream")
+	}
+	if sm, err := streamMessage(stCheck); err != nil {
+		t.Fatal(err)
+	} else {
+		raw := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Stream{Stream: sm}})
+		if _, err := DecodeDescriptor(52, raw); err == nil {
+			t.Fatal("DecodeDescriptor accepted non-public CHECK on Stream")
+		}
+	}
+
+	// Non-public LINK on a Stream descriptor is rejected on both encode and decode.
+	stLink := NewStream(53)
+	if _, err := stLink.Schema.AddColumn("c", int64Type); err != nil {
+		t.Fatal(err)
+	}
+	stLink.Schema.MaxLinkID = 1
+	stLink.Schema.Links = []Link{{
+		ID: 1, Name: "l_s", Columns: []ColumnID{1}, TargetTable: 99,
+		TargetSchema: "public", TargetName: "p", Enforced: false, Stage: StageWriteOnly,
+	}}
+	if _, err := EncodeDescriptor(stLink); err == nil {
+		t.Fatal("EncodeDescriptor accepted non-public LINK on Stream")
+	}
+	if sm, err := streamMessage(stLink); err != nil {
+		t.Fatal(err)
+	} else {
+		raw := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Stream{Stream: sm}})
+		if _, err := DecodeDescriptor(53, raw); err == nil {
+			t.Fatal("DecodeDescriptor accepted non-public LINK on Stream")
+		}
+	}
+
+	// FinalizeOnlineDDL also rejects swapped composite shadow unique columns.
+	swapped := accounts(t, 54)
+	if _, err := swapped.AddUnique("u_ab", []ColumnID{2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	swapped.MaxConstraintID++
+	swappedShadowID := swapped.MaxConstraintID
+	swapped.Uniques = append(swapped.Uniques, Unique{
+		ID: swappedShadowID, Name: "u_ab", Columns: []ColumnID{3, 2}, KeyVersion: KeyVersion1, Stage: StageWriteOnly,
+	})
+	swapped.PendingDDL = []PendingDDL{PendingRebuildKey{
+		Header:     PendingDDLHeader{JobID: jid, Stage: StageWriteOnly},
+		Target:     RebuildUniqueTarget{ConstraintID: swappedShadowID},
+		KeyVersion: KeyVersion1,
+	}}
+	if _, _, err := FinalizeOnlineDDL(swapped, jid, nil, opt.None[types.NominalTarget]()); err == nil {
+		t.Fatal("FinalizeOnlineDDL accepted shadow unique with swapped composite columns")
+	}
+}
+
+func TestOnlineDDLPeerCompletenessAndEventPeers(t *testing.T) {
+	jid := mustJobID(t, "01947c00-0000-7000-8000-000000000040")
+
+	t.Run("add_link_rejects_missing_or_bad_peers", func(t *testing.T) {
+		parent := accounts(t, 60)
+		child := accounts(t, 61)
+		if _, err := child.AddIndex(2); err != nil {
+			t.Fatal(err)
+		}
+		link := Link{Name: "owner_link", Columns: []ColumnID{2}, TargetTable: parent.ID, TargetSchema: "public", TargetName: "parent", Enforced: true}
+		started, err := BeginOnlineDDL(child, jid, StartAddLink{Link: link})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lid := started.Links[0].ID
+		parentWithIn := parent.Clone()
+		parentWithIn.AddIncomingTableLink(IncomingTableLink{
+			ChildKind: KindTable, Table: child.ID, Link: lid,
+			TableName: "public.child", LinkName: "owner_link", Enforced: true, Stage: StageWriteOnly,
+		})
+		streamWithParentID := NewStream(parent.ID)
+		badCases := []struct {
+			name  string
+			peers []Descriptor
+		}{
+			{"nil peers", nil},
+			{"parent lacking incoming link", []Descriptor{parent}},
+			{"non-table parent peer", []Descriptor{streamWithParentID}},
+			{"duplicate peer ID", []Descriptor{parentWithIn, parentWithIn}},
+			{"peer equals primary ID", []Descriptor{parentWithIn, child}},
+			{"nil peer element", []Descriptor{nil}},
+		}
+		for _, tc := range badCases {
+			if _, _, err := FinalizeOnlineDDL(started, jid, tc.peers, opt.None[types.NominalTarget]()); err == nil {
+				t.Errorf("FinalizeOnlineDDL(%s) succeeded, want error", tc.name)
+			}
+			if _, _, err := AbortOnlineDDL(started, jid, tc.peers); err == nil {
+				t.Errorf("AbortOnlineDDL(%s) succeeded, want error", tc.name)
+			}
+		}
+	})
+
+	t.Run("self_link_finalize_and_abort", func(t *testing.T) {
+		tbl := accounts(t, 62)
+		if _, err := tbl.AddIndex(2); err != nil {
+			t.Fatal(err)
+		}
+		link := Link{Name: "self_owner", Columns: []ColumnID{2}, TargetTable: tbl.ID, TargetSchema: "public", TargetName: "accounts", Enforced: true}
+		started, err := BeginOnlineDDL(tbl, jid, StartAddLink{Link: link})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(started.IncomingTableLinks) != 1 || started.IncomingTableLinks[0].Stage != StageWriteOnly {
+			t.Fatalf("started self IncomingTableLinks = %+v, want 1 WRITE_ONLY entry", started.IncomingTableLinks)
+		}
+		aborted, peersAfterAbort, err := AbortOnlineDDL(started, jid, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(aborted.Links) != 0 || len(aborted.IncomingTableLinks) != 0 || len(peersAfterAbort) != 0 {
+			t.Fatalf("AbortOnlineDDL self-link = (links=%d, incoming=%d, peers=%d), want all 0", len(aborted.Links), len(aborted.IncomingTableLinks), len(peersAfterAbort))
+		}
+		finalized, peersAfterFin, err := FinalizeOnlineDDL(started, jid, nil, opt.None[types.NominalTarget]())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(finalized.Links) != 1 || finalized.Links[0].Stage != StagePublic ||
+			len(finalized.IncomingTableLinks) != 1 || finalized.IncomingTableLinks[0].Stage != StagePublic ||
+			len(peersAfterFin) != 0 {
+			t.Fatalf("FinalizeOnlineDDL self-link = (links=%+v, incoming=%+v, peers=%d)", finalized.Links, finalized.IncomingTableLinks, len(peersAfterFin))
+		}
+	})
+
+	t.Run("rebuild_unique_repoints_table_stream_and_queue_and_rejects_missing", func(t *testing.T) {
+		parent := accounts(t, 70)
+		oldUID, err := parent.AddUnique("u_owner", []ColumnID{2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		childTbl := accounts(t, 71)
+		if _, err := childTbl.AddIndex(2); err != nil {
+			t.Fatal(err)
+		}
+		childTblL1, err := childTbl.AddLink(Link{
+			Name: "p_owner_1", Columns: []ColumnID{2}, TargetTable: parent.ID,
+			TargetSchema: "public", TargetName: "parent", Enforced: true, TargetUnique: oldUID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		childTblL2, err := childTbl.AddLink(Link{
+			Name: "p_owner_2", Columns: []ColumnID{2}, TargetTable: parent.ID,
+			TargetSchema: "public", TargetName: "parent", Enforced: false, TargetUnique: oldUID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		childStream := NewStream(72)
+		if _, err := childStream.Schema.AddColumn("owner", stringType); err != nil {
+			t.Fatal(err)
+		}
+		childStream.Schema.MaxLinkID = 1
+		childStream.Schema.Links = []Link{{
+			ID: 1, Name: "s_owner", Columns: []ColumnID{1}, TargetTable: parent.ID,
+			TargetSchema: "public", TargetName: "parent", Enforced: false, TargetUnique: oldUID,
+		}}
+		childQueue := &Queue{
+			ID:             73,
+			DeliveryPolicy: DeliveryPolicy{MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 5, MaxDefer: ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 60_000_000},
+		}
+		if _, err := childQueue.Schema.AddColumn("owner", stringType); err != nil {
+			t.Fatal(err)
+		}
+		childQueue.Schema.MaxLinkID = 1
+		childQueue.Schema.Links = []Link{{
+			ID: 1, Name: "q_owner", Columns: []ColumnID{1}, TargetTable: parent.ID,
+			TargetSchema: "public", TargetName: "parent", Enforced: false, TargetUnique: oldUID,
+		}}
+		parent.AddIncomingTableLink(IncomingTableLink{
+			ChildKind: KindTable, Table: childTbl.ID, Link: childTblL1,
+			TableName: "public.child_tbl", LinkName: "p_owner_1", Enforced: true, TargetUnique: oldUID,
+		})
+		parent.AddIncomingTableLink(IncomingTableLink{
+			ChildKind: KindTable, Table: childTbl.ID, Link: childTblL2,
+			TableName: "public.child_tbl", LinkName: "p_owner_2", Enforced: false, TargetUnique: oldUID,
+		})
+		parent.AddIncomingTableLink(IncomingTableLink{
+			ChildKind: KindStream, Table: childStream.ID, Link: 1,
+			TableName: "public.child_stream", LinkName: "s_owner", Enforced: false, TargetUnique: oldUID,
+		})
+		parent.AddIncomingTableLink(IncomingTableLink{
+			ChildKind: KindQueue, Table: childQueue.ID, Link: 1,
+			TableName: "public.child_queue", LinkName: "q_owner", Enforced: false, TargetUnique: oldUID,
+		})
+
+		started, err := BeginOnlineDDL(parent, jid, StartRebuildKey{Target: RebuildUniqueTarget{ConstraintID: oldUID}, KeyVersion: KeyVersion1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		shadowUID := started.Uniques[1].ID
+		writeOnly, err := PromoteToWriteOnly(started, jid)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Missing peers, partial peers, kind mismatch, and missing link must all fail.
+		wrongKindStream := NewStream(childTbl.ID)
+		childQueueNoLink := childQueue.Clone()
+		childQueueNoLink.Schema.Links = nil
+		for _, tc := range []struct {
+			name  string
+			peers []Descriptor
+		}{
+			{"nil peers", nil},
+			{"missing queue peer", []Descriptor{childTbl, childStream}},
+			{"kind mismatch", []Descriptor{wrongKindStream, childStream, childQueue}},
+			{"child missing link", []Descriptor{childTbl, childStream, childQueueNoLink}},
+		} {
+			if _, _, err := FinalizeOnlineDDL(writeOnly, jid, tc.peers, opt.None[types.NominalTarget]()); err == nil {
+				t.Errorf("FinalizeOnlineDDL(%s) succeeded, want error", tc.name)
+			}
+		}
+
+		finalized, updated, err := FinalizeOnlineDDL(writeOnly, jid, []Descriptor{childTbl, childStream, childQueue}, opt.None[types.NominalTarget]())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(updated) != 3 {
+			t.Fatalf("len(updated) = %d, want 3 (table once, stream, queue)", len(updated))
+		}
+		for _, in := range finalized.IncomingTableLinks {
+			if in.TargetUnique != shadowUID {
+				t.Fatalf("incoming link %s TargetUnique = %d, want %d", in.LinkName, in.TargetUnique, shadowUID)
+			}
+		}
+		var sawTbl, sawStream, sawQueue bool
+		for _, d := range updated {
+			cs, ok := ColumnSchemaOf(d)
+			if !ok {
+				t.Fatalf("updated peer %v has no ColumnSchema", d.Object())
+			}
+			for _, l := range cs.Links {
+				if l.TargetUnique != shadowUID {
+					t.Fatalf("updated peer %v link %s TargetUnique = %d, want %d", d.Object(), l.Name, l.TargetUnique, shadowUID)
+				}
+			}
+			switch d.Object().Kind {
+			case KindTable:
+				sawTbl = true
+			case KindStream:
+				sawStream = true
+			case KindQueue:
+				sawQueue = true
+			case KindNamespace, KindConsumer, KindType, KindSchedule:
+				t.Fatalf("unexpected updated peer kind %s", d.Object().Kind)
+			}
+		}
+		if !sawTbl || !sawStream || !sawQueue {
+			t.Fatalf("updated peer kinds = (table=%v, stream=%v, queue=%v), want all true", sawTbl, sawStream, sawQueue)
+		}
+		// Originals remain unmutated.
+		if childTbl.Links[0].TargetUnique != oldUID || childTbl.Links[1].TargetUnique != oldUID ||
+			childStream.Schema.Links[0].TargetUnique != oldUID || childQueue.Schema.Links[0].TargetUnique != oldUID {
+			t.Fatal("FinalizeOnlineDDL mutated original peer descriptors")
+		}
+	})
+}
+
+func TestSetColumnTenantTypeRejectsNominalAndTenantColumns(t *testing.T) {
+	jid := mustJobID(t, "01947c00-0000-7000-8000-000000000050")
+	srcTT := types.NominalTarget{ID: 88, Schema: "public", Name: "src_id", IsTenant: true}
+	dstTT := types.NominalTarget{ID: 77, Schema: "public", Name: "ws_id", IsTenant: true}
+	srcNominal := types.NominalOf(srcTT, stringType)
+	srcNullNominal := typestest.Nullable(srcNominal)
+
+	// Plain STRING (col 2) and Nullable(STRING) (col 5) succeed across all entry points.
+	for _, colID := range []ColumnID{2, 5} {
+		base := accounts(t, 80+ObjectID(colID))
+		started, err := BeginOnlineDDL(base, jid, StartSetColumnTenantType{Column: colID, TenantTypeID: ids.TenantTypeID(dstTT.ID)})
+		if err != nil {
+			t.Fatalf("col %d BeginOnlineDDL failed: %v", colID, err)
+		}
+		roundTripTable(t, started)
+		eff, err := WriteColumnType(started, colID, opt.Some(dstTT))
+		if err != nil || eff.Kind() != types.Nominal || eff.NominalTarget() != dstTT {
+			t.Fatalf("col %d WriteColumnType = (%s, %v), want %s", colID, eff, err, dstTT.Name)
+		}
+		fin, _, err := FinalizeOnlineDDL(started, jid, nil, opt.Some(dstTT))
+		if err != nil {
+			t.Fatalf("col %d FinalizeOnlineDDL failed: %v", colID, err)
+		}
+		pos, _ := fin.ColumnIndex(colID)
+		if fin.Columns[pos].Type.Kind() != types.Nominal || fin.Columns[pos].Type.NominalTarget() != dstTT {
+			t.Fatalf("col %d finalized type = %s, want %s", colID, fin.Columns[pos].Type, dstTT.Name)
+		}
+	}
+
+	makeNominalTable := func(id ObjectID, colType types.Type, isTenantKey bool) *Table {
+		tbl := accounts(t, id)
+		tbl.Columns[1].Type = colType
+		if isTenantKey {
+			tbl.TenantColumn, tbl.TenantType = 2, ids.TenantTypeID(srcTT.ID)
+		}
+		return tbl
+	}
+	cases := []struct {
+		name  string
+		table func() *Table
+	}{
+		{"nominal_string", func() *Table { return makeNominalTable(86, srcNominal, false) }},
+		{"nullable_nominal_string", func() *Table { return makeNominalTable(87, srcNullNominal, false) }},
+		{"tenant_key", func() *Table { return makeNominalTable(88, srcNominal, true) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tbl := tc.table()
+			if _, err := BeginOnlineDDL(tbl, jid, StartSetColumnTenantType{Column: 2, TenantTypeID: ids.TenantTypeID(dstTT.ID)}); err == nil {
+				t.Fatal("BeginOnlineDDL accepted non-plain-STRING column")
+			}
+			staged := tbl.Clone()
+			staged.PendingDDL = []PendingDDL{PendingSetColumnTenantType{
+				Header:       PendingDDLHeader{JobID: jid, Stage: StageWriteOnly},
+				ColumnID:     2,
+				TenantTypeID: ids.TenantTypeID(dstTT.ID),
+			}}
+			tm, err := tableMessage(staged)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: tm}})
+			if _, err := DecodeDescriptor(tbl.ID, raw); err == nil {
+				t.Fatal("DecodeDescriptor accepted non-plain-STRING column")
+			}
+			if _, err := WriteColumnType(staged, 2, opt.Some(dstTT)); err == nil {
+				t.Fatal("WriteColumnType accepted non-plain-STRING column")
+			}
+			if _, _, err := FinalizeOnlineDDL(staged, jid, nil, opt.Some(dstTT)); err == nil {
+				t.Fatal("FinalizeOnlineDDL accepted non-plain-STRING column")
+			}
+		})
+	}
+}
+
+func TestValidatePendingDDLChecksRebuildIndexKeyVersion(t *testing.T) {
+	jid := mustJobID(t, "01947c00-0000-7000-8000-000000000060")
+	tbl := accounts(t, 90)
+	if _, err := tbl.AddIndex(2); err != nil {
+		t.Fatal(err)
+	}
+	tbl.MaxIndexID++
+	shadowID := tbl.MaxIndexID
+	tbl.Indexes = append(tbl.Indexes, Index{
+		ID: shadowID, Column: 2, KeyVersion: KeyVersion1 + 1, Stage: StageDeleteOnly,
+	})
+	tbl.PendingDDL = []PendingDDL{PendingRebuildKey{
+		Header:     PendingDDLHeader{JobID: jid, Stage: StageDeleteOnly},
+		Target:     RebuildIndexTarget{IndexID: shadowID},
+		KeyVersion: KeyVersion1,
+	}}
+	if _, err := validatePendingDDL(tbl); err == nil {
+		t.Fatal("validatePendingDDL accepted rebuild_key index with mismatched key version")
 	}
 }

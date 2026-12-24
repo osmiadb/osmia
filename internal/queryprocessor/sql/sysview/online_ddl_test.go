@@ -4,8 +4,13 @@ import (
 	"slices"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -180,5 +185,88 @@ func TestSystemViewsHideNonPublicOnlineDDLElements(t *testing.T) {
 	}
 	if !slices.Equal(gotLinks, []string{"l_pub"}) {
 		t.Fatalf("system.links = %v, want [l_pub]", gotLinks)
+	}
+}
+
+func TestSystemAutoIncrementsHidesNonPublicColumns(t *testing.T) {
+	tbl := catalog.NewTable(20)
+	pkID, err := tbl.AddColumn("id", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubAI, err := tbl.AddColumn("pub_seq", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl.Columns[1].AutoIncrement = true
+	if err := tbl.SetPrimaryKey("ai_pk", []catalog.ColumnID{pkID}); err != nil {
+		t.Fatal(err)
+	}
+	tbl.MaxColumnID++
+	delAI := tbl.MaxColumnID
+	tbl.Columns = append(tbl.Columns, catalog.Column{
+		ID: delAI, Name: "del_seq", Type: types.Of(types.Int64), AutoIncrement: true, Stage: catalog.StageDeleteOnly,
+	})
+	tbl.MaxColumnID++
+	woAI := tbl.MaxColumnID
+	tbl.Columns = append(tbl.Columns, catalog.Column{
+		ID: woAI, Name: "wo_seq", Type: types.Of(types.Int64), AutoIncrement: true, Stage: catalog.StageWriteOnly,
+	})
+	jid1, err := ids.ParseJobID("01947c00-0000-7000-8000-000000000201")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jid2, err := ids.ParseJobID("01947c00-0000-7000-8000-000000000202")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl.PendingDDL = []catalog.PendingDDL{
+		catalog.PendingBackfillColumn{Header: catalog.PendingDDLHeader{JobID: jid1, Stage: catalog.StageDeleteOnly}, ColumnID: delAI},
+		catalog.PendingBackfillColumn{Header: catalog.PendingDDLHeader{JobID: jid2, Stage: catalog.StageWriteOnly}, ColumnID: woAI},
+	}
+
+	s := newState()
+	s.object(t, catalog.PublicID, "ai_tbl", tbl)
+	nsTarget, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindNamespace, ID: catalog.PublicID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nsDesc, err := catalog.EncodeDescriptor(&catalog.Namespace{ID: catalog.PublicID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(catalog.NameKey(catalog.NoNamespace, catalog.PublicName), nsTarget); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(catalog.DescriptorKey(catalog.PublicID), nsDesc); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range []struct {
+		col catalog.ColumnID
+		val uint64
+	}{{pubAI, 3}, {delAI, 7}, {woAI, 9}} {
+		key, err := tablekey.AutoIncrementKey(tbl.ID, entry.col, keyspace.NoTenant())
+		if err != nil {
+			t.Fatal(err)
+		}
+		val, err := proto.Marshal(&internalv1.AutoIncrementCounter{HighestNumber: entry.val})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Put(key, val); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx := s.context(t, "")
+	var got []string
+	if err := readAutoIncrements(ctx, func(r systemviews.AutoIncrementsRow[types.Value]) error {
+		got = append(got, r.ColumnName.AsString())
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{"pub_seq"}) {
+		t.Fatalf("system.auto_increments = %v, want [pub_seq]", got)
 	}
 }

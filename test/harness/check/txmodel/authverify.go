@@ -88,6 +88,9 @@ func classifyAuthKey(key []byte) authKeyKind {
 }
 
 func sameRoleRecord(got, want catalog.RoleRecord) bool {
+	if want.RoleID.IsSome() && got.RoleID != want.RoleID {
+		return false
+	}
 	return got.Name == want.Name && got.BuiltIn == want.BuiltIn && slices.Equal(got.MemberOf, want.MemberOf)
 }
 

@@ -70,16 +70,39 @@ func TestRoleLifecycleCyclesDepthAndDependents(t *testing.T) {
 	if err := GrantPrivilege(m, g); err != nil {
 		t.Fatal(err)
 	}
-	// Cycle detection.
+	// Cycle detection and RoleID preservation across GrantRole and RevokeRole.
+	lookupRoleID := func(r authz.RoleName) ids.ObjectID {
+		t.Helper()
+		raw, found, err := m.Lookup(catalog.RoleKey(r))
+		if err != nil || !found {
+			t.Fatalf("lookup role %s: (%v, %v)", r, found, err)
+		}
+		rec, err := catalog.DecodeRoleRecord(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, ok := rec.RoleID.Get()
+		if !ok || id == 0 {
+			t.Fatalf("role %s RoleID = %v, want Some(>0)", r, rec.RoleID)
+		}
+		return id
+	}
+	rBIDBefore := lookupRoleID(rB)
 	wantReason(t, "self grant", GrantRole(m, rA, rA), reasons.InvalidRequest)
 	if err := GrantRole(m, rA, rB); err != nil {
 		t.Fatal(err)
+	}
+	if got := lookupRoleID(rB); got != rBIDBefore {
+		t.Fatalf("GrantRole changed role_b RoleID from %d to %d", rBIDBefore, got)
 	}
 	wantReason(t, "cycle grant", GrantRole(m, rB, rA), reasons.InvalidRequest)
 	// DROP ROLE blocked while role_b inherits role_a.
 	wantReason(t, "DropRole with inheriting role", DropRole(m, rA, false), reasons.DependentsExist)
 	if err := RevokeRole(m, rA, rB); err != nil {
 		t.Fatal(err)
+	}
+	if got := lookupRoleID(rB); got != rBIDBefore {
+		t.Fatalf("RevokeRole changed role_b RoleID from %d to %d", rBIDBefore, got)
 	}
 	// DROP ROLE blocked while a token references role_a.
 	digest := authz.NewTokenDigest(sha256.Sum256([]byte("tok-a")))

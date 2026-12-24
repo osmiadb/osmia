@@ -361,6 +361,43 @@ func TestRoleRecordRoleIDValidationAndHasRolesPrivilege(t *testing.T) {
 	}, req) {
 		t.Error("valid sibling role should grant SELECT even when another role has stale RoleID")
 	}
+
+	// Transitive inheritance: child -> mid -> parent, where parent holds SELECT.
+	parent := mustRole(t, "parent")
+	mid := mustRole(t, "mid")
+	child := mustRole(t, "child")
+	kv[string(RoleKey(parent))] = mustEnc(EncodeRoleRecord(RoleRecord{Name: parent, RoleID: opt.Some(ids.ObjectID(40))}))
+	kv[string(RoleKey(mid))] = mustEnc(EncodeRoleRecord(RoleRecord{Name: mid, MemberOf: []authz.RoleName{parent}, RoleID: opt.Some(ids.ObjectID(41))}))
+	kv[string(RoleKey(child))] = mustEnc(EncodeRoleRecord(RoleRecord{Name: child, MemberOf: []authz.RoleName{mid}, RoleID: opt.Some(ids.ObjectID(42))}))
+	gParent := GrantRecord{Role: parent, Privilege: authz.PrivSelect, Target: TableGrantTarget(pub, tbl)}
+	kv[string(mustEnc(GrantKey(gParent)))] = mustEnc(EncodeGrantRecord(gParent))
+
+	tSnap, err := NewVersions().Take(2).Auth(scanOf(kv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tSnap.HasRolesPrivilege([]RoleIdentity{{Name: child, RoleID: opt.Some(ids.ObjectID(42))}}, req) {
+		t.Error("child with matching RoleID should inherit parent SELECT transitively via mid")
+	}
+	if tSnap.HasRolesPrivilege([]RoleIdentity{{Name: child, RoleID: opt.Some(ids.ObjectID(9))}}, req) {
+		t.Error("child with stale RoleID must not inherit parent SELECT transitively")
+	}
+	// Recreate parent with a strictly newer RoleID; old parent ID must be rejected
+	// while new parent ID succeeds, and mid with a stale ID must be rejected.
+	kv[string(RoleKey(parent))] = mustEnc(EncodeRoleRecord(RoleRecord{Name: parent, RoleID: opt.Some(ids.ObjectID(50))}))
+	rSnap, err := NewVersions().Take(3).Auth(scanOf(kv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rSnap.HasRolesPrivilege([]RoleIdentity{{Name: parent, RoleID: opt.Some(ids.ObjectID(40))}}, req) {
+		t.Error("recreated parent queried with old RoleID must be rejected")
+	}
+	if !rSnap.HasRolesPrivilege([]RoleIdentity{{Name: parent, RoleID: opt.Some(ids.ObjectID(50))}}, req) {
+		t.Error("recreated parent queried with new RoleID should hold SELECT")
+	}
+	if rSnap.HasRolesPrivilege([]RoleIdentity{{Name: mid, RoleID: opt.Some(ids.ObjectID(11))}}, req) {
+		t.Error("mid with stale RoleID must not inherit parent SELECT")
+	}
 }
 
 func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testing.T) {

@@ -141,7 +141,7 @@ func testRoleKey(t *testing.T, name string) []byte {
 	return catalog.RoleKey(rn)
 }
 
-func testRolePut(t *testing.T, name string, members ...string) AuthWrite {
+func testRolePutWithID(t *testing.T, name string, id ids.ObjectID, members ...string) AuthWrite {
 	t.Helper()
 	rn, err := authz.ParseRoleName(name)
 	if err != nil {
@@ -158,6 +158,15 @@ func testRolePut(t *testing.T, name string, members ...string) AuthWrite {
 	slices.SortFunc(memberOf, func(a, b authz.RoleName) int {
 		return strings.Compare(a.String(), b.String())
 	})
+	val, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: rn, BuiltIn: false, MemberOf: memberOf, RoleID: opt.Some(id)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return AuthWrite{Key: catalog.RoleKey(rn), Value: val, Deleted: false}
+}
+
+func testRolePut(t *testing.T, name string, members ...string) AuthWrite {
+	t.Helper()
 	var h uint64 = 14695981039346656037
 	for _, b := range []byte(name) {
 		h ^= uint64(b)
@@ -166,11 +175,7 @@ func testRolePut(t *testing.T, name string, members ...string) AuthWrite {
 	if h == 0 {
 		h = 1
 	}
-	val, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: rn, BuiltIn: false, MemberOf: memberOf, RoleID: opt.Some(ids.ObjectID(h))})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return AuthWrite{Key: catalog.RoleKey(rn), Value: val, Deleted: false}
+	return testRolePutWithID(t, name, ids.ObjectID(h), members...)
 }
 
 func testRoleDelete(t *testing.T, name string) AuthWrite {
@@ -853,6 +858,22 @@ func TestCheckRowWritesAuthNegative(t *testing.T) {
 			},
 			sqls: []string{"GRANT base TO r1"},
 			auth: []AuthWrite{testRolePut(t, "r1", "other")},
+		},
+		{
+			name: "grant_role_mutates_role_id",
+			modelMut: func(m *Model) {
+				seedAuth(t, m, 2, testRolePutWithID(t, "rb", 4), testRolePutWithID(t, "ra", 5))
+			},
+			sqls: []string{"GRANT rb TO ra"},
+			auth: []AuthWrite{testRolePutWithID(t, "ra", 999, "rb")},
+		},
+		{
+			name: "revoke_role_mutates_role_id",
+			modelMut: func(m *Model) {
+				seedAuth(t, m, 2, testRolePutWithID(t, "rb", 4), testRolePutWithID(t, "ra", 5, "rb"))
+			},
+			sqls: []string{"REVOKE rb FROM ra"},
+			auth: []AuthWrite{testRolePutWithID(t, "ra", 999)},
 		},
 		{
 			name: "drop_table_puts_token",

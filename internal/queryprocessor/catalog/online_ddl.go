@@ -289,7 +289,7 @@ func (p PendingSetColumnTenantType) acceptPendingDDL(v pendingDDLVisitor) { v.se
 func (p PendingBackfillColumn) acceptPendingDDL(v pendingDDLVisitor)      { v.backfillColumn(p) }
 func (p PendingRebuildKey) acceptPendingDDL(v pendingDDLVisitor)          { v.rebuildKey(p) }
 
-// OnlineDDLStart is the closed set of operation specs accepted by BeginOnlineDDL.
+// clonePendingDDLs returns a shallow copy of src.
 func clonePendingDDLs(src []PendingDDL) []PendingDDL {
 	return slices.Clone(src)
 }
@@ -646,7 +646,7 @@ func validatePendingDDL(t *Table) (pendingOwnership, error) {
 				if err != nil {
 					return err
 				}
-				if c.Type.ValueType().Kind() != types.String {
+				if c.Type.Kind() != types.String {
 					return fmt.Errorf("the table %d pending set_column_tenant_type targets column %d of type %s, want STRING or Nullable(STRING)", t.ID, op.ColumnID, c.Type)
 				}
 				return nil
@@ -724,7 +724,7 @@ func validatePendingDDL(t *Table) (pendingOwnership, error) {
 							return fmt.Errorf("the table %d pending rebuild_key unique %d key version %d disagrees with %d", t.ID, rt.ConstraintID, shadow.KeyVersion, op.KeyVersion)
 						}
 						hasPublic := slices.ContainsFunc(t.Uniques, func(u Unique) bool {
-							return u.ID != shadow.ID && u.Stage == StagePublic && u.Name == shadow.Name && sameColumnSet(u.Columns, shadow.Columns)
+							return u.ID != shadow.ID && u.Stage == StagePublic && u.Name == shadow.Name && slices.Equal(u.Columns, shadow.Columns)
 						})
 						if !hasPublic {
 							return fmt.Errorf("the table %d pending rebuild_key unique %d has no public counterpart", t.ID, rt.ConstraintID)
@@ -811,8 +811,8 @@ func validatePendingDDL(t *Table) (pendingOwnership, error) {
 		}
 	}
 	for _, in := range t.IncomingTableLinks {
-		if !in.Stage.Valid() {
-			return own, fmt.Errorf("the incoming link %q of the table %d has invalid stage %d", in.LinkName, t.ID, in.Stage)
+		if in.Stage != StagePublic && in.Stage != StageWriteOnly {
+			return own, fmt.Errorf("the incoming link %q of the table %d has invalid stage %s", in.LinkName, t.ID, in.Stage)
 		}
 		if in.Stage != StagePublic && (!in.Enforced || in.ChildKind != KindTable) {
 			return own, fmt.Errorf("the non-public incoming link %q of the table %d must be an enforced table link", in.LinkName, t.ID)

@@ -2,12 +2,15 @@ package interactive
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
@@ -15,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
@@ -245,8 +249,16 @@ func TestSessionMapsErrorsViaCallbackNotContextCause(t *testing.T) {
 				CatchUpCatalog:    nil,
 				NewTx:             nil,
 				NewTxCustomShared: nil,
-				CommitTx: func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth) error {
-					return commitErr
+				CheckDatabaseID:   func() error { return nil },
+				CheckMinWatermark: func(context.Context, tenant.Key, string) (logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], error) {
+					return 0, 0, opt.None[logentry.LSN](), nil
+				},
+				OnCommitWatermark: func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error {
+					return nil
+				},
+				OnReplayWatermark: func(opt.Val[commitrequest.CommitPos]) error { return nil },
+				CommitTx: func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+					return opt.None[commitrequest.CommitPos](), 0, commitErr
 				},
 				PeekReplayAuth: nil,
 				VerifyCommitAuth: func(context.Context, authz.Principal, tenant.Key, logentry.LSN, []idempotency.PrivilegeEntry, bool) error {
@@ -302,6 +314,471 @@ func TestSessionMapsErrorsViaCallbackNotContextCause(t *testing.T) {
 		err := it.fail(context.Canceled)
 		if !errors.Is(err, sentinel) {
 			t.Fatalf("fail = %v, want sentinel", err)
+		}
+	})
+}
+
+type mapView struct {
+	snapshots.View
+	lsn    logentry.LSN
+	catVer logentry.LSN
+	kv     map[string][]byte
+}
+
+func (v *mapView) LSN() logentry.LSN            { return v.lsn }
+func (v *mapView) CatalogVersion() logentry.LSN { return v.catVer }
+func (v *mapView) Close() error                 { return nil }
+func (v *mapView) Get(key []byte) ([]byte, bool, error) {
+	val, ok := v.kv[string(key)]
+	return val, ok, nil
+}
+func (v *mapView) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	return nil
+}
+
+type fixedClockSource struct{ now time.Time }
+
+func (c fixedClockSource) LeaderTime() time.Time { return c.now }
+
+func testInteractiveDeps(t *testing.T, views []*mapView, checkDB func() error, onCommit func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error, onReplay func(opt.Val[commitrequest.CommitPos]) error) Deps[struct{}] {
+	t.Helper()
+	t0 := time.Unix(100, 0)
+	reg := snapshots.NewRegistry(func() time.Time { return t0 })
+	cats := catalog.NewVersions()
+	gates := slotgate.New(func(slotgate.Kind, int) {})
+	role := sharedrefs.SingleShard()
+	var opens int
+	open := func(minLSN logentry.LSN) (*snapshots.Handle, error) {
+		v := views[min(opens, len(views)-1)]
+		if minLSN > 0 {
+			v = views[len(views)-1]
+		}
+		opens++
+		return snapshots.OpenHandle(v, reg, t0, cats), nil
+	}
+	coord := sharedrefs.NewCoordinator(sharedrefs.Deps{
+		Role:              role,
+		Snapshots:         reg,
+		Catalogs:          cats,
+		Now:               func() time.Time { return t0 },
+		ReadLSN:           func(context.Context) (logentry.LSN, error) { return views[len(views)-1].lsn, nil },
+		ConfirmedSnapshot: func(_ context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) { return open(minLSN) },
+		SnapshotAt:        func(_ context.Context, lsn logentry.LSN, _ bool) (*snapshots.Handle, error) { return open(lsn) },
+		CatchUpCatalog:    func(context.Context, logentry.LSN, ...ids.ShardID) error { return nil },
+		MinCatalogVersion: func(context.Context) (logentry.LSN, bool) { return 0, false },
+	})
+	return Deps[struct{}]{
+		Kind:              slotgate.KindInteractive,
+		CatchUpShard:      opt.None[ids.ShardID](),
+		Wall:              nil,
+		Clock:             fixedClockSource{now: t0},
+		Saver:             nil,
+		Fences:            nil,
+		Slots:             gates,
+		Snapshots:         reg,
+		SharedRefs:        coord,
+		Keys:              &idempotency.Keys{},
+		Records:           idempotency.NewCounter(func(int64, int64) {}),
+		ConfirmedSnapshot: func(_ context.Context, minLSN logentry.LSN) (*snapshots.Handle, error) { return open(minLSN) },
+		CatchUpRequested:  func(context.Context, ...ids.ShardID) error { return nil },
+		CatchUpCatalog:    func(context.Context, logentry.LSN, ...ids.ShardID) error { return nil },
+		NewTx: func(s, _ *snapshots.Handle, req *account.Request) *txn.Tx {
+			return txn.New(s, nil, req)
+		},
+		NewTxCustomShared: func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx {
+			return txn.NewWithShared(s, shared, nil, req)
+		},
+		CommitTx: func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+			return opt.None[commitrequest.CommitPos](), views[len(views)-1].lsn, nil
+		},
+		CheckDatabaseID: checkDB,
+		CheckMinWatermark: func(context.Context, tenant.Key, string) (logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], error) {
+			return views[len(views)-1].lsn, views[len(views)-1].catVer, opt.None[logentry.LSN](), nil
+		},
+		OnCommitWatermark: onCommit,
+		OnReplayWatermark: onReplay,
+		PeekReplayAuth: func(context.Context, authz.Principal, tenant.Key, logentry.LSN, idempotency.Record) (ReplayAuthOutcome, error) {
+			return ReplayAuthAllowed(), nil
+		},
+		VerifyCommitAuth: func(context.Context, authz.Principal, tenant.Key, logentry.LSN, []idempotency.PrivilegeEntry, bool) error {
+			return nil
+		},
+		FenceError: func(_ tenant.Key, err error) error { return err },
+		DiskFull:   func() bool { return false },
+		RunStep: func(*txn.Tx, int, struct{}, bool, StepHooks) (exec.Result, error) {
+			return exec.Result{}, nil
+		},
+		TxCommitted: func() {},
+		OnIdle:      func() {},
+		OnRunning:   func() {},
+		OnEnd:       func(error) {},
+		MapErr:      func(err error) error { return err },
+	}
+}
+
+type stubAdminAuthSnap struct {
+	authz.Snapshot
+	entry authz.TokenEntry
+}
+
+func (s stubAdminAuthSnap) AuthEnabled() bool { return true }
+func (s stubAdminAuthSnap) LookupTokenByDigest(d authz.TokenDigest) (authz.TokenEntry, bool) {
+	return s.entry, d == s.entry.Digest
+}
+func (s stubAdminAuthSnap) TokenByID(id ids.ObjectID) (authz.TokenEntry, bool) {
+	return s.entry, id == s.entry.ID
+}
+func (s stubAdminAuthSnap) ExpandRoles(direct []authz.RoleName) []authz.RoleName {
+	return direct
+}
+func (s stubAdminAuthSnap) HasPrivilege([]authz.RoleName, authz.RequiredPrivilege) bool {
+	return true
+}
+
+func testDataTxCap(t *testing.T, tn tenant.Key) auth.DataTxCap {
+	t.Helper()
+	var buf [32]byte
+	buf[0] = 7
+	raw := "osmia_tok_" + base64.RawURLEncoding.EncodeToString(buf[:])
+	sum := sha256.Sum256([]byte(raw))
+	name, err := authz.ParseTokenName("tok_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	snap := stubAdminAuthSnap{entry: authz.TokenEntry{
+		ID:         1,
+		Name:       name,
+		Role:       authz.RoleAdmin(),
+		Digest:     authz.NewTokenDigest(sum),
+		Generation: 1,
+		CreatedAt:  now,
+	}}
+	p, af := auth.AuthenticateBearer(t.Context(), fencetoken.NewBearerSecret(raw), now, snap, nil)
+	if af != nil {
+		t.Fatalf("AuthenticateBearer: %v", af)
+	}
+	lp, af := auth.VerifyLiveCredential(p, now, snap)
+	if af != nil {
+		t.Fatalf("VerifyLiveCredential: %v", af)
+	}
+	dc, err := auth.AuthorizeDataTx(lp, tn)
+	if err != nil {
+		t.Fatalf("AuthorizeDataTx: %v", err)
+	}
+	return dc
+}
+
+func TestNeedReopenTakeOverToOwnReplaysOrRejectsKeyReuse(t *testing.T) {
+	tn, err := tenant.Parse(ids.TenantTypeID(1), "acme", "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kt := sharedrefs.RefTenant(tn)
+	fenceKey, err := keyspace.TenantFenceKey(kt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recKey, err := idempotency.RecordKey(tn, "k-reopen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawTok, err := fencetoken.GenerateFenceToken(fixedZeroReader{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := fencetoken.Parse(rawTok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fenceVal := keyspace.EncodeTenantFence(keyspace.TenantFence{
+		FenceID:     [16]byte{1},
+		TokenDigest: token.Sum(),
+	})
+	hash := sha256.Sum256([]byte("orig"))
+	pos := commitrequest.CommitPos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1}
+	recVal := idempotency.RecordMark(recKey, idempotency.RecordOfTransaction, fencetoken.Digest{}, hash, time.Hour, []byte{0}, []byte("cached")).FillCommitPos(time.Unix(100, 0), pos, opt.None[[]byte]())
+
+	// Snapshot 1 is fenced (admitTakeOver); snapshot 2 is unfenced (admitOwn)
+	// and holds a valid recorded idempotency entry.
+	snap1 := &mapView{lsn: 1, catVer: 1, kv: map[string][]byte{
+		string(fenceKey): fenceVal,
+		string(recKey):   recVal,
+	}}
+	snap2 := &mapView{lsn: 5, catVer: 2, kv: map[string][]byte{
+		string(recKey): recVal,
+	}}
+
+	t.Run("matching hash replays recorded entry with watermark", func(t *testing.T) {
+		var replayed []byte
+		var replayedPos opt.Val[commitrequest.CommitPos]
+		deps := testInteractiveDeps(t, []*mapView{snap1, snap2},
+			func() error { return nil },
+			func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error {
+				return nil
+			},
+			func(cp opt.Val[commitrequest.CommitPos]) error { replayedPos = cp; return nil },
+		)
+		err := Run(t.Context(), deps, Begin{
+			Tenant:       tn,
+			ReadOnly:     false,
+			Fence:        fencetoken.Digest{},
+			MinWatermark: "wm",
+			Tag:          opt.None[ids.Tag](),
+			TraceID:      "",
+			TargetShard:  "",
+			Cap:          testDataTxCap(t, tn),
+			Key: &Key{
+				Key:      "k-reopen",
+				TTL:      time.Hour,
+				Hash:     hash,
+				Response: func() ([]byte, error) { return nil, nil },
+				Replay:   func(resp []byte, _ logentry.LSN) error { replayed = resp; return nil },
+			},
+		}, func(*Session[struct{}]) (End, error) {
+			t.Fatal("replayed session executed body across needReopen")
+			return Rollback, nil
+		})
+		if err != nil {
+			t.Fatalf("Run = %v, want replay nil", err)
+		}
+		if string(replayed) != "cached" || replayedPos != opt.Some(pos) {
+			t.Fatalf("replay = (resp=%q pos=%+v), want (\"cached\", Some(%+v))", replayed, replayedPos, pos)
+		}
+	})
+
+	t.Run("mismatched hash returns IDEMPOTENCY_KEY_REUSED", func(t *testing.T) {
+		deps := testInteractiveDeps(t, []*mapView{snap1, snap2},
+			func() error { return nil },
+			func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error {
+				return nil
+			},
+			func(opt.Val[commitrequest.CommitPos]) error { return nil },
+		)
+		err := Run(t.Context(), deps, Begin{
+			Tenant:       tn,
+			ReadOnly:     false,
+			Fence:        fencetoken.Digest{},
+			MinWatermark: "wm",
+			Tag:          opt.None[ids.Tag](),
+			TraceID:      "",
+			TargetShard:  "",
+			Cap:          testDataTxCap(t, tn),
+			Key: &Key{
+				Key:      "k-reopen",
+				TTL:      time.Hour,
+				Hash:     sha256.Sum256([]byte("different")),
+				Response: func() ([]byte, error) { return nil, nil },
+				Replay:   func([]byte, logentry.LSN) error { return nil },
+			},
+		}, func(*Session[struct{}]) (End, error) {
+			t.Fatal("reused key session executed body across needReopen")
+			return Rollback, nil
+		})
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.IdempotencyKeyReused {
+			t.Fatalf("Run = %v, want IDEMPOTENCY_KEY_REUSED", err)
+		}
+	})
+}
+
+type fixedZeroReader struct{}
+
+func (fixedZeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+type stubFenceReader struct {
+	fence  keyspace.TenantFence
+	fenced bool
+}
+
+func (r stubFenceReader) TenantFence(keyspace.Tenant) (keyspace.TenantFence, bool, error) {
+	return r.fence, r.fenced, nil
+}
+
+func TestNeedReopenResetsReplacedWhenExpiredRecordIsSwept(t *testing.T) {
+	tn, err := tenant.Parse(ids.TenantTypeID(1), "acme", "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kt := sharedrefs.RefTenant(tn)
+	fenceKey, err := keyspace.TenantFenceKey(kt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recKey, err := idempotency.RecordKey(tn, "k-expired-reopen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawTok, err := fencetoken.GenerateFenceToken(fixedZeroReader{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := fencetoken.Parse(rawTok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fenceVal := keyspace.EncodeTenantFence(keyspace.TenantFence{
+		FenceID:     [16]byte{1},
+		TokenDigest: token.Sum(),
+	})
+	hash := sha256.Sum256([]byte("req"))
+	pos := commitrequest.CommitPos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1}
+	expiredVal := idempotency.RecordMark(recKey, idempotency.RecordOfTransaction, fencetoken.Digest{}, hash, time.Second, []byte{0}, []byte("old")).FillCommitPos(time.Unix(50, 0), pos, opt.None[[]byte]())
+	resp := []byte("new")
+	wantSize := idempotency.RecordSize(recKey, resp, fencetoken.Digest{}, []byte{0})
+
+	cases := []struct {
+		name  string
+		snap2 *mapView
+	}{
+		{
+			name: "admitOwn to admitTakeOver resets replaced in recordedAfterTakeOver",
+			snap2: &mapView{lsn: 5, catVer: 2, kv: map[string][]byte{
+				string(fenceKey): fenceVal,
+			}},
+		},
+		{
+			name:  "admitOwn to admitOwn resets replaced in recorded",
+			snap2: &mapView{lsn: 5, catVer: 2, kv: map[string][]byte{}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap1 := &mapView{lsn: 1, catVer: 1, kv: map[string][]byte{
+				string(recKey): expiredVal,
+			}}
+			var gotN, gotB int64
+			deps := testInteractiveDeps(t, []*mapView{snap1, tc.snap2},
+				func() error { return nil },
+				func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error {
+					return nil
+				},
+				func(opt.Val[commitrequest.CommitPos]) error { return nil },
+			)
+			deps.Fences = stubFenceReader{}
+			deps.Records = idempotency.NewCounter(func(n, b int64) { gotN, gotB = n, b })
+			err := Run(t.Context(), deps, Begin{
+				Tenant:       tn,
+				ReadOnly:     false,
+				Fence:        fencetoken.Digest{},
+				MinWatermark: "wm",
+				Tag:          opt.None[ids.Tag](),
+				TraceID:      "",
+				TargetShard:  "",
+				Cap:          testDataTxCap(t, tn),
+				Key: &Key{
+					Key:      "k-expired-reopen",
+					TTL:      time.Hour,
+					Hash:     hash,
+					Response: func() ([]byte, error) { return resp, nil },
+					Replay:   func([]byte, logentry.LSN) error { t.Fatal("expired swept record replayed"); return nil },
+				},
+			}, func(*Session[struct{}]) (End, error) {
+				return Commit, nil
+			})
+			if err != nil {
+				t.Fatalf("Run = %v, want nil", err)
+			}
+			if gotN != 1 || gotB != wantSize {
+				t.Fatalf("record counter = (%d, %d), want (1, %d)", gotN, gotB, wantSize)
+			}
+		})
+	}
+}
+
+func TestRequiredWatermarkCallbacksReturnInternalWhenNil(t *testing.T) {
+	noopCheckDB := func() error { return nil }
+	noopCommit := func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error {
+		return nil
+	}
+	noopReplay := func(opt.Val[commitrequest.CommitPos]) error { return nil }
+	snap := &mapView{lsn: 1, catVer: 1, kv: map[string][]byte{}}
+
+	t.Run("nil CheckDatabaseID returns INTERNAL", func(t *testing.T) {
+		deps := testInteractiveDeps(t, []*mapView{snap}, nil, noopCommit, noopReplay)
+		err := Run(t.Context(), deps, Begin{
+			Tenant:       tenant.Key{},
+			Key:          nil,
+			ReadOnly:     false,
+			Fence:        fencetoken.Digest{},
+			MinWatermark: "",
+			Tag:          opt.None[ids.Tag](),
+			TraceID:      "",
+			TargetShard:  "",
+			Cap:          testDataTxCap(t, tenant.Key{}),
+		}, func(*Session[struct{}]) (End, error) {
+			t.Fatal("body ran with nil CheckDatabaseID")
+			return Rollback, nil
+		})
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.Internal {
+			t.Fatalf("nil CheckDatabaseID = %v, want INTERNAL", err)
+		}
+	})
+
+	t.Run("nil OnCommitWatermark returns INTERNAL", func(t *testing.T) {
+		committed := false
+		deps := testInteractiveDeps(t, []*mapView{snap}, noopCheckDB, nil, noopReplay)
+		deps.CommitTx = func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+			committed = true
+			return opt.None[commitrequest.CommitPos](), 1, nil
+		}
+		err := Run(t.Context(), deps, Begin{
+			Tenant:       tenant.Key{},
+			Key:          nil,
+			ReadOnly:     false,
+			Fence:        fencetoken.Digest{},
+			MinWatermark: "",
+			Tag:          opt.None[ids.Tag](),
+			TraceID:      "",
+			TargetShard:  "",
+			Cap:          testDataTxCap(t, tenant.Key{}),
+		}, func(*Session[struct{}]) (End, error) {
+			return Commit, nil
+		})
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.Internal || committed {
+			t.Fatalf("nil OnCommitWatermark = (err=%v, committed=%t), want (INTERNAL, false)", err, committed)
+		}
+	})
+
+	t.Run("nil OnReplayWatermark returns INTERNAL", func(t *testing.T) {
+		recKey, err := idempotency.RecordKey(tenant.Key{}, "k-nil-replay")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash := sha256.Sum256([]byte("orig"))
+		pos := commitrequest.CommitPos{LSN: 1, CatalogVersion: 1, ShardMapEpoch: 1}
+		recVal := idempotency.RecordMark(recKey, idempotency.RecordOfTransaction, fencetoken.Digest{}, hash, time.Hour, []byte{0}, []byte("cached")).FillCommitPos(time.Unix(100, 0), pos, opt.None[[]byte]())
+		recSnap := &mapView{lsn: 1, catVer: 1, kv: map[string][]byte{string(recKey): recVal}}
+		deps := testInteractiveDeps(t, []*mapView{recSnap}, noopCheckDB, noopCommit, nil)
+		err = Run(t.Context(), deps, Begin{
+			Tenant:       tenant.Key{},
+			ReadOnly:     false,
+			Fence:        fencetoken.Digest{},
+			MinWatermark: "",
+			Tag:          opt.None[ids.Tag](),
+			TraceID:      "",
+			TargetShard:  "",
+			Cap:          testDataTxCap(t, tenant.Key{}),
+			Key: &Key{
+				Key:      "k-nil-replay",
+				TTL:      time.Hour,
+				Hash:     hash,
+				Response: func() ([]byte, error) { return nil, nil },
+				Replay:   func([]byte, logentry.LSN) error { t.Fatal("Replay ran with nil OnReplayWatermark"); return nil },
+			},
+		}, func(*Session[struct{}]) (End, error) {
+			t.Fatal("body ran on replay")
+			return Rollback, nil
+		})
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.Internal {
+			t.Fatalf("nil OnReplayWatermark = %v, want INTERNAL", err)
 		}
 	})
 }

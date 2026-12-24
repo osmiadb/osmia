@@ -263,7 +263,7 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 			return nil, firstStepAuth{}, false, uerr
 		}
 		if v, isValid := pk.(peekValid); isValid && v.sameRequest && replayAllowed(v) {
-			done, err = p.replayPeeked(*b, v)
+			b.watermark, done, err = p.replayPeeked(*b, v)
 			return nil, firstStepAuth{}, done, err
 		}
 		if err := authorizeProbe(pk); err != nil {
@@ -308,7 +308,7 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 		return nil, firstStepAuth{}, false, uerr
 	}
 	if v, isValid := pk.(peekValid); isValid && v.sameRequest && replayAllowed(v) && v.fenceAllows {
-		done, err = p.replayPeeked(*b, v)
+		b.watermark, done, err = p.replayPeeked(*b, v)
 		return nil, firstStepAuth{}, done, err
 	}
 	if err := authorizeProbe(pk); err != nil {
@@ -370,7 +370,7 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 			}
 			return nil, firstStepAuth{}, true, idempotency.KeyReused(v.record, b.key.kind)
 		}
-		done, err = p.replayPeeked(*b, v)
+		b.watermark, done, err = p.replayPeeked(*b, v)
 		return nil, firstStepAuth{}, done, err
 	}
 	if err := recordKeyRead(pk); err != nil {

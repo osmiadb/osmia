@@ -160,7 +160,8 @@ func outcomeOf(t *testing.T, method string, res proto.Message, err error) outcom
 	t.Helper()
 	o := outcome{method: method}
 	if err == nil {
-		b, err := protojson.Marshal(res)
+		norm := normalizeWatermark(t, method, res)
+		b, err := protojson.Marshal(norm)
 		if err != nil {
 			t.Fatalf("encode the response of %s: %v", method, err)
 		}
@@ -189,6 +190,52 @@ func outcomeOf(t *testing.T, method string, res proto.Message, err error) outcom
 		}
 	}
 	return o
+}
+
+func normalizeWatermark(t *testing.T, method string, res proto.Message) proto.Message {
+	t.Helper()
+	switch r := res.(type) {
+	case *osmiav1.ExecuteTxResponse:
+		if r.GetWatermark() == "" {
+			return res
+		}
+		checkOpaqueWatermark(t, method, r.GetWatermark())
+		c := proto.CloneOf(r)
+		c.Watermark = "<watermark>"
+		return c
+	case *osmiav1.QueryResponse:
+		if r.GetWatermark() == "" {
+			return res
+		}
+		checkOpaqueWatermark(t, method, r.GetWatermark())
+		c := proto.CloneOf(r)
+		c.Watermark = "<watermark>"
+		return c
+	case *osmiav1.TransactionResponse:
+		if r.GetCommitted() == nil || r.GetCommitted().GetWatermark() == "" {
+			return res
+		}
+		checkOpaqueWatermark(t, method, r.GetCommitted().GetWatermark())
+		c := proto.CloneOf(r)
+		c.GetCommitted().Watermark = "<watermark>"
+		return c
+	}
+	return res
+}
+
+func checkOpaqueWatermark(t *testing.T, method, wm string) {
+	t.Helper()
+	if len(wm) < 74 || len(wm) > 256 {
+		t.Errorf("%s returned watermark of length %d, want 74..256", method, len(wm))
+		return
+	}
+	for i := range len(wm) {
+		c := wm[i]
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+			t.Errorf("%s returned watermark with non-base64url byte at position %d", method, i)
+			return
+		}
+	}
 }
 
 // equal reports whether o and p are the same outcome.
@@ -367,6 +414,7 @@ func (c *client) query(t *testing.T, req *osmiav1.QueryRequest) (outcome, *osmia
 	if err != nil {
 		return record(t, "Query", nil, err), all
 	}
+	var lastWM string
 	for first := true; ; first = false {
 		part, err := stream.Receive()
 		if errors.Is(err, io.EOF) {
@@ -381,8 +429,13 @@ func (c *client) query(t *testing.T, req *osmiav1.QueryRequest) (outcome, *osmia
 		if first {
 			all.Columns = part.GetColumns()
 		}
+		if lastWM != "" {
+			t.Errorf("Query emitted watermark on an intermediate frame before the final frame")
+		}
+		lastWM = part.GetWatermark()
 		all.Rows = append(all.Rows, part.GetRows()...)
 	}
+	all.Watermark = lastWM
 	if err := stream.Close(); err != nil {
 		t.Fatalf("close the stream of Query: %v", err)
 	}

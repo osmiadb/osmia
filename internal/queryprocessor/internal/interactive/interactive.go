@@ -39,24 +39,19 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
-	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
-	"github.com/osmiadb/osmia/internal/queryprocessor/internal/keyroute"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -231,7 +226,11 @@ type Deps[S any] struct {
 	CatchUpCatalog    func(ctx context.Context, target logentry.LSN, shardIDs ...ids.ShardID) error
 	NewTx             func(s, shared *snapshots.Handle, req *account.Request) *txn.Tx
 	NewTxCustomShared func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx
-	CommitTx          func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca CommitAuth) error
+	CommitTx          func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca CommitAuth) (opt.Val[commitrequest.CommitPos], logentry.LSN, error)
+	CheckDatabaseID   func() error
+	CheckMinWatermark func(ctx context.Context, tn tenant.Key, raw string) (minLSN, minCatVer logentry.LSN, refLSN opt.Val[logentry.LSN], err error)
+	OnCommitWatermark func(commitPos opt.Val[commitrequest.CommitPos], sLSN, ansLSN logentry.LSN, sharedLSN opt.Val[logentry.LSN], catVer logentry.LSN) error
+	OnReplayWatermark func(commitPos opt.Val[commitrequest.CommitPos]) error
 	PeekReplayAuth    func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, rec idempotency.Record) (ReplayAuthOutcome, error)
 	VerifyCommitAuth  func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, privs []idempotency.PrivilegeEntry, nonLifecycle bool) error
 	FenceError        func(tn tenant.Key, err error) error
@@ -257,14 +256,15 @@ type Deps[S any] struct {
 //
 //exhaustruct:enforce
 type Begin struct {
-	Tenant      tenant.Key
-	Key         *Key
-	ReadOnly    bool
-	Fence       fencetoken.Digest
-	Tag         opt.Val[ids.Tag]
-	TraceID     ids.TraceID
-	TargetShard ids.ShardID
-	Cap         auth.DataTxCap
+	Tenant       tenant.Key
+	Key          *Key
+	ReadOnly     bool
+	Fence        fencetoken.Digest
+	MinWatermark string
+	Tag          opt.Val[ids.Tag]
+	TraceID      ids.TraceID
+	TargetShard  ids.ShardID
+	Cap          auth.DataTxCap
 }
 
 var errEnded = errors.New("the interactive transaction ended")
@@ -305,38 +305,49 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 		deps.Slots.End(deps.Kind)
 		return err
 	}
-	var shared *lazyShared
-	if isTenant {
-		has, err := s.Catalog().HasSharedTables(s.Scan)
-		if err != nil {
-			deps.Slots.End(deps.Kind)
-			return errors.Join(err, s.Close())
-		}
-		if has {
-			shared = &lazyShared{
-				ref:    ta.RefAccess,
-				snaps:  deps.Snapshots,
-				catch:  deps.CatchUpCatalog,
-				ctx:    ctx,
-				local:  s,
-				floor:  floor,
-				expire: nil,
+	openSessionTx := func(s *snapshots.Handle, floor logentry.LSN) (*txn.Tx, *lazyShared, error) {
+		var shared *lazyShared
+		if isTenant {
+			has, herr := s.Catalog().HasSharedTables(s.Scan)
+			if herr != nil {
+				return nil, nil, errors.Join(herr, s.Close())
+			}
+			if has {
+				shared = &lazyShared{
+					ref:    ta.RefAccess,
+					snaps:  deps.Snapshots,
+					catch:  deps.CatchUpCatalog,
+					ctx:    ctx,
+					local:  s,
+					floor:  floor,
+					expire: nil,
+				}
 			}
 		}
+		req := account.NewRequest(ctx, b.Tenant, account.User)
+		req.Tag = b.Tag
+		req.TraceID = b.TraceID
+		var tx *txn.Tx
+		if shared != nil {
+			tx = deps.NewTxCustomShared(s, shared, req)
+		} else {
+			tx = deps.NewTx(s, nil, req)
+		}
+		if b.ReadOnly {
+			tx.ReadOnly()
+		}
+		return tx, shared, nil
 	}
-	req := account.NewRequest(ctx, b.Tenant, account.User)
-	req.Tag = b.Tag
-	req.TraceID = b.TraceID
-	var tx *txn.Tx
-	if shared != nil {
-		tx = deps.NewTxCustomShared(s, shared, req)
-	} else {
-		tx = deps.NewTx(s, nil, req)
+	tx, shared, err := openSessionTx(s, floor)
+	if err != nil {
+		deps.Slots.End(deps.Kind)
+		return err
 	}
 	it := &Session[S]{
 		deps:      deps,
 		ctx:       ctx,
 		tx:        tx,
+		shared:    shared,
 		key:       key,
 		readOnly:  b.ReadOnly,
 		catalog:   s.Catalog().Version(),
@@ -346,9 +357,6 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 	if shared != nil {
 		shared.expire = it.expire
 	}
-	if b.ReadOnly {
-		it.tx.ReadOnly()
-	}
 	if err := it.admit(s, b.Fence, b.Cap); err != nil {
 		return err
 	}
@@ -356,6 +364,69 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 		if done, err := it.recorded(); done || err != nil {
 			return err
 		}
+	}
+	if b.MinWatermark != "" {
+		if deps.CheckMinWatermark == nil {
+			it.end(dberr.Internal(errors.New("interactive CheckMinWatermark callback is missing")))
+			return it.err
+		}
+		minLSN, minCatVer, refLSN, werr := deps.CheckMinWatermark(ctx, b.Tenant, b.MinWatermark)
+		if werr != nil {
+			it.end(werr)
+			return it.err
+		}
+		needReopen := s.LSN() < minLSN || s.CatalogVersion() < minCatVer || (isTenant && refLSN.IsSome())
+		if needReopen {
+			if isTenant && refLSN.IsSome() {
+				if err := ta.Barrier.WaitRefTickets(ctx, sharedrefs.RefTenant(b.Tenant)); err != nil {
+					it.end(err)
+					return it.err
+				}
+				floor = ta.Ref().PublishedLSN()
+			}
+			if cerr := it.tx.Close(); cerr != nil {
+				it.tx = nil
+				deps.Slots.End(deps.Kind)
+				deps.OnEnd(cerr)
+				return cerr
+			}
+			s, err = deps.ConfirmedSnapshot(ctx, minLSN)
+			if err != nil {
+				it.tx = nil
+				deps.Slots.End(deps.Kind)
+				deps.OnEnd(err)
+				return err
+			}
+			tx, shared, err = openSessionTx(s, floor)
+			if err != nil {
+				it.tx = nil
+				deps.Slots.End(deps.Kind)
+				deps.OnEnd(err)
+				return err
+			}
+			if shared != nil {
+				shared.expire = it.expire
+			}
+			it.tx = tx
+			it.shared = shared
+			it.catalog = s.Catalog().Version()
+			if err := it.admit(s, b.Fence, b.Cap); err != nil {
+				return err
+			}
+			if _, own := it.admission.(admitOwn); key != nil && own {
+				if done, err := it.recorded(); done || err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if deps.CheckDatabaseID == nil {
+		it.end(dberr.Internal(errors.New("interactive CheckDatabaseID callback is missing")))
+		return it.err
+	}
+	if derr := deps.CheckDatabaseID(); derr != nil {
+		it.end(derr)
+		return it.err
 	}
 	deps.Snapshots.Watch(s.Entry(), snapshots.HolderTransaction, it.expire)
 	stop := context.AfterFunc(ctx, func() { it.abort(context.Cause(ctx)) })
@@ -415,6 +486,7 @@ type Session[S any] struct {
 
 	mu           sync.Mutex
 	tx           *txn.Tx
+	shared       *lazyShared
 	err          error
 	steps        int
 	key          *keyOfInteractive
@@ -601,6 +673,10 @@ func (it *Session[S]) commit(ctx context.Context) error {
 		it.end(dberr.Internal(errors.New("interactive VerifyCommitAuth callback is missing")))
 		return it.err
 	}
+	if it.deps.OnCommitWatermark == nil {
+		it.end(dberr.Internal(errors.New("interactive OnCommitWatermark callback is missing")))
+		return it.err
+	}
 	if verr := it.deps.VerifyCommitAuth(ctx, it.cap.Principal(), it.tx.Tenant(), it.catalog, it.privs, it.nonLifecycle); verr != nil {
 		it.end(verr)
 		return it.err
@@ -636,8 +712,22 @@ func (it *Session[S]) commit(ctx context.Context) error {
 		NonLifecycle: it.nonLifecycle,
 		Audits:       it.expandedAudits(),
 	}
+	snap := tx.PostStepSnapshot()
+	sLSN := snap.LSN()
+	catVer := snap.Catalog().Version()
+	var sharedLSN opt.Val[logentry.LSN]
+	if it.shared != nil && it.shared.pinned != nil {
+		sharedLSN = opt.Some(it.shared.pinned.LSN())
+	}
+	var (
+		commitPos opt.Val[commitrequest.CommitPos]
+		ansLSN    logentry.LSN
+	)
 	if err == nil {
-		err = it.deps.CommitTx(ctx, tx, policy, ca)
+		commitPos, ansLSN, err = it.deps.CommitTx(ctx, tx, policy, ca)
+	}
+	if err == nil {
+		err = it.deps.OnCommitWatermark(commitPos, sLSN, ansLSN, sharedLSN, catVer)
 	}
 	if err != nil {
 		err = it.deps.MapErr(err)
@@ -732,6 +822,7 @@ func (it *Session[S]) recorded() (bool, error) {
 	it.mu.Lock()
 	defer it.mu.Unlock()
 	k := it.key
+	k.replaced = 0
 	value, found, err := it.tx.Lookup(k.record)
 	if err == nil && found {
 		var r idempotency.Record
@@ -747,6 +838,12 @@ func (it *Session[S]) recorded() (bool, error) {
 						Allowed: func() error {
 							if r.Kind != idempotency.RecordOfTransaction || r.Hash != k.Hash {
 								return idempotency.KeyReused(r, idempotency.RecordOfTransaction)
+							}
+							if it.deps.OnReplayWatermark == nil {
+								return dberr.Internal(errors.New("interactive OnReplayWatermark callback is missing"))
+							}
+							if werr := it.deps.OnReplayWatermark(r.CommitPos); werr != nil {
+								return werr
 							}
 							if rerr := k.Replay(r.Response, it.catalog); rerr != nil {
 								return rerr
@@ -973,6 +1070,7 @@ func (it *Session[S]) recordedAfterTakeOver() error {
 	if k == nil {
 		return nil
 	}
+	k.replaced = 0
 	value, found, err := it.tx.Lookup(k.record)
 	if err != nil {
 		return err
@@ -999,181 +1097,4 @@ func (it *Session[S]) recordedAfterTakeOver() error {
 		Unauth:  func(aerr error) error { return aerr },
 		Denied:  func(derr error) error { return derr },
 	})
-}
-
-// lazyShared pins the SHARED-table projection snapshot on first SHARED-table
-// read inside an interactive transaction.
-type lazyShared struct {
-	ref      sharedrefs.RefAccess
-	snaps    *snapshots.Registry
-	catch    func(ctx context.Context, target logentry.LSN, shardIDs ...ids.ShardID) error
-	ctx      context.Context
-	local    *snapshots.Handle
-	floor    logentry.LSN
-	pinned   *snapshots.Handle
-	verified map[ids.ObjectID]struct{}
-	expire   func(error)
-}
-
-var _ txn.Snapshot = (*lazyShared)(nil)
-
-func (l *lazyShared) Columnar() (txn.ColumnarReader, bool) { return nil, false }
-
-func errSharedMoved() error {
-	return dberr.New(reasons.TxConflict, "the transaction read a SHARED table that a transaction that committed after its begin changed, or whose definition changed; run the transaction again from its begin")
-}
-
-func (l *lazyShared) verify(key []byte) error {
-	id, ok := keyroute.RowDataTable(key)
-	if l.pinned == nil {
-		if err := l.ref.Ref().Wait(l.ctx, l.floor); err != nil {
-			return err
-		}
-		pinned, err := l.ref.RefSnapshot()
-		if err != nil {
-			return err
-		}
-		if ver := l.local.CatalogVersion(); pinned.CatalogVersion() < ver {
-			if err := pinned.Close(); err != nil {
-				return err
-			}
-			if pinned, err = l.catchUp(ver); err != nil {
-				return err
-			}
-		}
-		if pinned.CatalogVersion() != l.local.CatalogVersion() {
-			return errors.Join(errSharedMoved(), pinned.Close())
-		}
-		l.pinned = pinned
-		if l.expire != nil {
-			l.snaps.Watch(pinned.Entry(), snapshots.HolderTransaction, l.expire)
-		}
-	}
-	if !ok {
-		return nil
-	}
-	if _, done := l.verified[id]; done {
-		return nil
-	}
-	spans := []keyspace.Span{tablekey.TableRowGroupSpan(id), tablekey.IndexEntryGroupSpan(id), tablekey.UniqueEntryGroupSpan(id), tablekey.RowIdMapGroupSpan(id)}
-	reads := make([]commitrequest.Range, len(spans))
-	for i, sp := range spans {
-		reads[i] = commitrequest.Range{Lower: sp.Start, Upper: sp.End}
-	}
-	if _, _, conflict := l.ref.Ref().Check(l.floor, reads); conflict {
-		return errSharedMoved()
-	}
-	if l.verified == nil {
-		l.verified = map[ids.ObjectID]struct{}{}
-	}
-	l.verified[id] = struct{}{}
-	return nil
-}
-
-func (l *lazyShared) catchUp(ver logentry.LSN) (*snapshots.Handle, error) {
-	if err := l.catch(l.ctx, ver, shardmap.GlobalID); err != nil {
-		return nil, err
-	}
-	if _, err := l.ref.Ref().ReadIndex(l.ctx); err != nil {
-		return nil, err
-	}
-	return l.ref.RefSnapshot()
-}
-
-func (l *lazyShared) Get(key []byte) ([]byte, bool, error) {
-	if err := l.verify(key); err != nil {
-		return nil, false, err
-	}
-	return l.pinned.Get(key)
-}
-
-func (l *lazyShared) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
-	if err := l.verify(lower); err != nil {
-		return err
-	}
-	return l.pinned.Scan(lower, upper, fn)
-}
-
-func (l *lazyShared) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
-	if err := l.verify(lower); err != nil {
-		return err
-	}
-	return l.pinned.ScanReverse(lower, upper, fn)
-}
-
-func (l *lazyShared) Cursor() (cursor.RangeCursor, error) { return &lazyCursor{l: l}, nil }
-
-func (l *lazyShared) StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error) {
-	return nil, fmt.Errorf("read the event at position %d of the stream %d: the snapshot of the SHARED tables holds no event", pos, id)
-}
-
-func (l *lazyShared) LSN() logentry.LSN {
-	if l.pinned == nil {
-		return l.floor
-	}
-	return l.pinned.LSN()
-}
-
-func (l *lazyShared) Taken() time.Time {
-	if l.pinned == nil {
-		return l.local.Taken()
-	}
-	return l.pinned.Taken()
-}
-
-func (l *lazyShared) Catalog() *catalog.Version { return l.local.Catalog() }
-
-func (l *lazyShared) Check() error {
-	if l.pinned == nil {
-		return nil
-	}
-	return l.pinned.Check()
-}
-
-func (l *lazyShared) Close() error {
-	if l.pinned == nil {
-		return nil
-	}
-	return l.pinned.Close()
-}
-
-type lazyCursor struct {
-	l *lazyShared
-	c cursor.RangeCursor
-}
-
-func (c *lazyCursor) open(lower []byte) error {
-	if err := c.l.verify(lower); err != nil {
-		return err
-	}
-	if c.c != nil {
-		return nil
-	}
-	cur, err := c.l.pinned.Cursor()
-	if err != nil {
-		return err
-	}
-	c.c = cur
-	return nil
-}
-
-func (c *lazyCursor) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
-	if err := c.open(lower); err != nil {
-		return err
-	}
-	return c.c.Scan(lower, upper, fn)
-}
-
-func (c *lazyCursor) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
-	if err := c.open(lower); err != nil {
-		return err
-	}
-	return c.c.ScanReverse(lower, upper, fn)
-}
-
-func (c *lazyCursor) Close() error {
-	if c.c == nil {
-		return nil
-	}
-	return c.c.Close()
 }

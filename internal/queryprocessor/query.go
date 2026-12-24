@@ -9,14 +9,17 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -67,6 +70,10 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 	if err != nil {
 		return exec.PageTokens{}, err
 	}
+	minWM := minWatermarkFrom(ctx)
+	if minWM != "" && crossTenant(parsed.Statement) {
+		return exec.PageTokens{}, dberr.New(reasons.InvalidRequest, "a CROSS TENANT query cannot use min_watermark; send a single-partition query")
+	}
 	ctx, h, err := registerInFlight(p, ctx, inflight.KindQuery, cap.Principal(), tn, requestTag(ctx), p.now(), initialShape([]*syntax.Parsed{parsed}))
 	if err != nil {
 		return exec.PageTokens{}, err
@@ -107,6 +114,35 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 				if err := p.auth.query(bindTx.AuthSnapshot, cap, bindTx.Tenant(), parsed.Statement.Kind(), cp.Bound); err != nil {
 					return multiview.PreparedScatter{}, err
 				}
+				emitsWM := !crossTenant(parsed.Statement) && !hasNonAutoIncrementSysview(cp.Bound.Sysviews)
+				if minWM != "" && !crossTenant(parsed.Statement) && !emitsWM {
+					return multiview.PreparedScatter{}, dberr.New(reasons.InvalidRequest, "a query referencing non-auto_increments system views cannot use min_watermark; send a single-partition query")
+				}
+				var onGlobal func(logentry.LSN, logentry.LSN) error
+				if emitsWM {
+					reopen, aerr := bindTx.AdmitBeforeOpen(ctx, true, func(wctx context.Context) (logentry.LSN, logentry.LSN, error) {
+						if minWM == "" {
+							if _, rerr := requireDatabaseID(p.router); rerr != nil {
+								return 0, 0, rerr
+							}
+							return 0, 0, nil
+						}
+						g := p.router.Global()
+						wb, werr := enforceMinWatermark(wctx, p, g.ID(), g.Journal(), bindTx.Tenant(), minWM)
+						return wb.minLSN, wb.minCatVer, werr
+					})
+					if reopen || aerr != nil {
+						return multiview.PreparedScatter{}, aerr
+					}
+					onGlobal = func(lsn, catVer logentry.LSN) error {
+						wm, werr := encodeSnapshotWatermark(p.router, bindTx.Tenant(), lsn, 0, opt.None[logentry.LSN](), catVer)
+						if werr != nil {
+							return werr
+						}
+						reportWatermark(ctx, wm)
+						return nil
+					}
+				}
 				if bindErr != nil {
 					return multiview.PreparedScatter{}, bindErr
 				}
@@ -115,7 +151,9 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 					return multiview.PreparedScatter{}, err
 				}
 				return multiview.PreparedScatter{
-					Plan: cp.Bound.Plan,
+					Plan:       cp.Bound.Plan,
+					NeedGlobal: emitsWM,
+					OnGlobal:   onGlobal,
 					Stream: func(mv *multiview.MultiView, st *account.Statement, lead exec.Leader) (exec.PageTokens, error) {
 						return exec.StreamPage(exec.ShardedReadOnly(mv), st, cp.Bound.Plan, values, lead, page, out)
 					},
@@ -137,7 +175,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 	if err := p.catchUpCatalog(ctx, shardmap.GlobalID); err != nil {
 		return exec.PageTokens{}, err
 	}
-	return p.queryPage(ctx, req, parsed, params, page, cap, p.auth, out)
+	return runSingleMode2(ctx, p, req, parsed, params, page, minWM, cap, out)
 }
 
 func beginQuerySlot(slots *slotgate.Gate, mode slotgate.Admission) (func(), error) {
@@ -243,27 +281,81 @@ func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fe
 	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
 		return exec.PageTokens{}, err
 	}
-	s, err := p.sharedRefs.TenantSnapshot(ctx, req.Tenant(), 0)
-	if err != nil {
-		return exec.PageTokens{}, err
-	}
-	var shared *snapshots.Handle
-	if p.sharedRefs.IsTenantShard() {
-		s, shared, err = p.sharedRefs.Align(ctx, req.Tenant(), s, 0, func(sn *snapshots.Handle) (bool, error) {
-			return sharedrefs.StmtReferences(parsed.Statement, sn)
-		})
+	minWM := minWatermarkFrom(ctx)
+	var minLSN logentry.LSN
+	checked := false
+	for {
+		s, err := p.sharedRefs.TenantSnapshot(ctx, req.Tenant(), minLSN)
 		if err != nil {
 			return exec.PageTokens{}, err
 		}
-	}
-	admit := func() error {
-		if err := p.admitRead(s.Get, req.Tenant(), fence); err != nil {
-			return err
+		var shared *snapshots.Handle
+		if p.sharedRefs.IsTenantShard() {
+			s, shared, err = p.sharedRefs.Align(ctx, req.Tenant(), s, minLSN, func(sn *snapshots.Handle) (bool, error) {
+				return sharedrefs.StmtReferences(parsed.Statement, sn)
+			})
+			if err != nil {
+				return exec.PageTokens{}, err
+			}
 		}
-		reportCatalogVersion(ctx, s.Catalog().Version())
-		return nil
+		sLSN, sCatVer, sharedLSN := s.LSN(), s.CatalogVersion(), sharedHandleLSN(shared)
+		admit := func(_ *plancache.Bound, bindErr error) (bool, error) {
+			checkWM := func() (bool, error) {
+				wb, werr := enforceMinWatermark(ctx, p, targetShard, p.journal, req.Tenant(), minWM)
+				if werr != nil {
+					return false, werr
+				}
+				checked = true
+				minLSN = wb.minLSN
+				refLSN, hasRef := wb.refLSN.Get()
+				if sLSN < wb.minLSN || sCatVer < wb.minCatVer || (hasRef && shared != nil && shared.LSN() < refLSN) {
+					return true, nil
+				}
+				return false, nil
+			}
+			// If binding failed on a potentially stale snapshot before
+			// min_watermark catch-up, catch up first so authorization runs
+			// against newly created objects before fence checks.
+			// When min_watermark itself fails, report a tenant fence error first.
+			if minWM != "" && !checked && bindErr != nil {
+				reopen, werr := checkWM()
+				if werr != nil {
+					if ferr := p.admitRead(s.Get, req.Tenant(), fence); ferr != nil {
+						return false, ferr
+					}
+					return false, werr
+				}
+				if reopen {
+					return true, nil
+				}
+			}
+			if err := p.admitRead(s.Get, req.Tenant(), fence); err != nil {
+				return false, err
+			}
+			if minWM != "" && !checked {
+				if reopen, werr := checkWM(); reopen || werr != nil {
+					return reopen, werr
+				}
+			}
+			if _, rerr := requireDatabaseID(p.router); rerr != nil {
+				return false, rerr
+			}
+			reportCatalogVersion(ctx, s.Catalog().Version())
+			return false, nil
+		}
+		tokens, reopen, err := p.queryPageOn(s, shared, req, parsed, params, page, cap, p.auth, admit, out)
+		if reopen {
+			continue
+		}
+		if err == nil {
+			wm, werr := encodeSnapshotWatermark(p.router, req.Tenant(), sLSN, 0, sharedLSN, sCatVer)
+			if werr != nil {
+				return exec.PageTokens{}, werr
+			}
+			reportWatermark(ctx, wm)
+		}
+		return tokens, err
 	}
-	return p.queryPageOn(s, shared, req, parsed, params, page, cap, p.auth, admit, out)
 }
 
 // LSN is the position of an entry in the log of a shard.
@@ -289,22 +381,56 @@ func reportCatalogVersion(ctx context.Context, ver logentry.LSN) {
 	}
 }
 
-// queryPage runs the parsed query of the request req with the values params of
-// its parameters and optional pagination on the state at the LSN that the
-// Journal committed, passing its result to out.
-func (r *reader) queryPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, cap auth.QueryCap, az authorizer, out exec.Rows) (exec.PageTokens, error) {
-	s, err := r.confirmedSnapshot(ctx, 0)
-	if err != nil {
-		return exec.PageTokens{}, err
+func runSingleMode2(ctx context.Context, p *Processor, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, minWM string, cap auth.QueryCap, out exec.Rows) (exec.PageTokens, error) {
+	var minLSN logentry.LSN
+	checked := false
+	for {
+		s, err := p.confirmedSnapshot(ctx, minLSN)
+		if err != nil {
+			return exec.PageTokens{}, err
+		}
+		sLSN, sCatVer := s.LSN(), s.CatalogVersion()
+		var emitsWM bool
+		admit := func(bound *plancache.Bound, _ error) (bool, error) {
+			emitsWM = !crossTenant(parsed.Statement) && !hasNonAutoIncrementSysview(bound.Sysviews)
+			if minWM != "" && !crossTenant(parsed.Statement) && !emitsWM {
+				return false, dberr.New(reasons.InvalidRequest, "a query referencing non-auto_increments system views cannot use min_watermark; send a single-partition query")
+			}
+			if emitsWM && minWM != "" && !checked {
+				wb, werr := enforceMinWatermark(ctx, p, shardmap.GlobalID, p.journal, req.Tenant(), minWM)
+				if werr != nil {
+					return false, werr
+				}
+				checked = true
+				minLSN = wb.minLSN
+				if sLSN < wb.minLSN || sCatVer < wb.minCatVer {
+					return true, nil
+				}
+			}
+			if emitsWM {
+				if _, rerr := requireDatabaseID(p.router); rerr != nil {
+					return false, rerr
+				}
+			}
+			reportCatalogVersion(ctx, s.Catalog().Version())
+			return false, nil
+		}
+		tokens, reopen, err := p.queryPageOn(s, nil, req, parsed, params, page, cap, p.auth, admit, out)
+		if reopen {
+			continue
+		}
+		if err == nil && emitsWM {
+			wm, werr := encodeSnapshotWatermark(p.router, req.Tenant(), sLSN, 0, opt.None[logentry.LSN](), sCatVer)
+			if werr != nil {
+				return exec.PageTokens{}, werr
+			}
+			reportWatermark(ctx, wm)
+		}
+		return tokens, err
 	}
-	admit := func() error {
-		reportCatalogVersion(ctx, s.Catalog().Version())
-		return nil
-	}
-	return r.queryPageOn(s, nil, req, parsed, params, page, cap, az, admit, out)
 }
 
-func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, cap auth.QueryCap, az authorizer, admit func() error, out exec.Rows) (exec.PageTokens, error) {
+func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, cap auth.QueryCap, az authorizer, admit func(*plancache.Bound, error) (bool, error), out exec.Rows) (exec.PageTokens, bool, error) {
 	q := multiview.NewSingleView(s, shared, req)
 	r.snapshots.Watch(s.Entry(), snapshots.HolderQuery, q.Expire)
 	if shared != nil {
@@ -312,14 +438,15 @@ func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, 
 	}
 	cp, bindErr := r.plans.LookupPlan(q, parsed, bind.Request{Scope: bind.ScopeOf(q.Tenant()), Query: true, ReadOnly: true, Paginated: page.Size > 0}, nil)
 	err := az.query(q.AuthSnapshot, cap, q.Tenant(), parsed.Statement.Kind(), cp.Bound)
+	var reopen bool
 	if err == nil && admit != nil {
-		err = admit()
+		reopen, err = admit(cp.Bound, bindErr)
 	}
-	if err == nil {
+	if err == nil && !reopen {
 		err = bindErr
 	}
 	var tokens exec.PageTokens
-	if err == nil {
+	if err == nil && !reopen {
 		var values *bind.ParamValues
 		if values, err = boundParamValues(params)(cp.Bound.Params, cp.Bound.Optionals); err == nil {
 			var st *account.Statement
@@ -333,7 +460,7 @@ func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, 
 		}
 	}
 	if cerr := q.Close(); cerr != nil {
-		return exec.PageTokens{}, errors.Join(err, cerr)
+		return exec.PageTokens{}, false, errors.Join(err, cerr)
 	}
-	return tokens, err
+	return tokens, reopen && err == nil, err
 }

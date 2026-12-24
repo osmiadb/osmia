@@ -380,11 +380,11 @@ func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, class b
 		privileges: []idempotency.PrivilegeEntry{idempotency.AdminPrivilege()},
 		audits:     audits,
 	}
-	ver, _, err := p.commitCatalog(ctx, tx, p.adj.Commit, controlDiskFullPolicy(class), ca)
+	cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, controlDiskFullPolicy(class), ca)
 	if err != nil {
 		return ControlResult{}, 0, err
 	}
-	return ControlResult{Changed: true}, ver, nil
+	return ControlResult{Changed: true}, cr.catalogVersion, nil
 }
 
 // dropOutbox runs DROP OUTBOX, the statement parsed with the named
@@ -653,11 +653,11 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, class bind
 		privileges: privs,
 		audits:     audits,
 	}
-	ver, _, err := p.commitCatalog(ctx, tx, p.adj.Commit, controlDiskFullPolicy(class), ca)
+	cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, controlDiskFullPolicy(class), ca)
 	if err != nil {
 		return ControlResult{}, nil, 0, err
 	}
-	return ControlResult{Changed: true}, shards, ver, nil
+	return ControlResult{Changed: true}, shards, cr.catalogVersion, nil
 }
 
 // catalogMutator is the subset of a transaction used by putPaused to read,

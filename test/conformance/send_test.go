@@ -115,6 +115,7 @@ func (c *client) sendInteractiveHeld(ctx context.Context, req *osmiav1.ExecuteTx
 		IdempotencyTtl: req.GetIdempotencyTtl(),
 		Tag:            req.GetTag(),
 		FenceToken:     req.GetFenceToken(),
+		MinWatermark:   req.GetMinWatermark(),
 	}))
 	if err != nil {
 		return nil, err
@@ -122,7 +123,7 @@ func (c *client) sendInteractiveHeld(ctx context.Context, req *osmiav1.ExecuteTx
 	if committed := answer.GetCommitted(); committed != nil {
 		// The key of the transaction is recorded: the server ends the stream
 		// with the recorded commit, and runs no statement.
-		return &osmiav1.ExecuteTxResponse{Replayed: committed.GetReplayed()}, endsWithNoError(stream)
+		return &osmiav1.ExecuteTxResponse{Replayed: committed.GetReplayed(), Watermark: committed.GetWatermark()}, endsWithNoError(stream)
 	}
 	if answer.GetBegun() == nil {
 		return nil, fmt.Errorf("the answer to BeginTx is %v, want begun", answer)
@@ -149,6 +150,7 @@ func (c *client) sendInteractiveHeld(ctx context.Context, req *osmiav1.ExecuteTx
 		return nil, fmt.Errorf("the answer to CommitTx is %v, want committed", answer)
 	}
 	res.Replayed = committed.GetReplayed()
+	res.Watermark = committed.GetWatermark()
 	return res, endsWithNoError(stream)
 }
 

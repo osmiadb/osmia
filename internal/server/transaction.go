@@ -92,6 +92,8 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		return cause
 	}
 	var end queryprocessor.End
+	var wm string
+	b.SetWatermark = func(w string) { wm = w }
 	err = l.Transaction(ctx, b, func(tx *queryprocessor.Interactive) (_ queryprocessor.End, err error) {
 		setCatalogVersionHeader(ctx, tx.CatalogVersion())
 		begun := &osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}}}
@@ -117,6 +119,9 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		return s.recordIfAuthFailure(err)
 	}
 	if replayed != nil {
+		if wm != "" {
+			replayed.Watermark = wm
+		}
 		if cause := s.evictErr(ts); cause != nil {
 			return cause
 		}
@@ -125,7 +130,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	if end == queryprocessor.Rollback {
 		return nil
 	}
-	return stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: &osmiav1.CommitTxResult{}}})
+	return stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: &osmiav1.CommitTxResult{Watermark: wm}}})
 }
 
 type txStream interface {
@@ -167,9 +172,6 @@ func begin(ctx context.Context, ts *conns.Stream, stream osmiav1connect.Database
 	if err != nil {
 		return queryprocessor.Begin{}, nil, err
 	}
-	if b.GetMinWatermark() != "" {
-		return queryprocessor.Begin{}, nil, unbuilt("min_watermark", "BeginTx")
-	}
 	fence, err := fenceDigest(b.GetFenceToken(), b.GetTenant(), "BeginTx")
 	if err != nil {
 		return queryprocessor.Begin{}, nil, err
@@ -181,7 +183,7 @@ func begin(ctx context.Context, ts *conns.Stream, stream osmiav1connect.Database
 	if err != nil {
 		return queryprocessor.Begin{}, nil, err
 	}
-	return queryprocessor.Begin{Key: key, ReadOnly: b.GetReadOnly(), Fence: fence, Tag: tag}, b.GetTenant(), nil
+	return queryprocessor.Begin{Key: key, ReadOnly: b.GetReadOnly(), Fence: fence, MinWatermark: b.GetMinWatermark(), Tag: tag}, b.GetTenant(), nil
 }
 
 // runSteps runs in tx each statement that the client sends on the stream,

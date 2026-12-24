@@ -114,6 +114,8 @@ func TestTheHashComparesEveryFieldButTheTag(t *testing.T) {
 	}{
 		{"another tag", func(r *osmiav1.ExecuteTxRequest) { r.Tag = "other" }, true},
 		{"no tag", func(r *osmiav1.ExecuteTxRequest) { r.Tag = "" }, true},
+		{"another min_watermark", func(r *osmiav1.ExecuteTxRequest) { r.MinWatermark = "wm-other" }, true},
+		{"no min_watermark", func(r *osmiav1.ExecuteTxRequest) { r.MinWatermark = "" }, true},
 		{"the map built in another order", func(r *osmiav1.ExecuteTxRequest) {
 			p := map[string]*osmiav1.Value{}
 			for _, k := range []string{"c", "a", "b"} {
@@ -325,6 +327,9 @@ func TestTheHashOfABeginAndItsFingerprint(t *testing.T) {
 	base := hash(&osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: []byte("a")})
 	if hash(&osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: []byte("a"), Tag: "t"}) != base {
 		t.Error("the tag changed the hash of the begin")
+	}
+	if hash(&osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: []byte("a"), MinWatermark: "wm-old"}) != base {
+		t.Error("min_watermark changed the hash of the begin")
 	}
 	var catRes *osmiav1.ExecuteCatalogTxResponse
 	catKey := func(tag string) [32]byte {

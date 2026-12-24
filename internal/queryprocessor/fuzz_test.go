@@ -1127,12 +1127,17 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 	for i, id := range sids {
 		dataShards[i] = byID[id]
 	}
+	testDBID, err := ids.DatabaseIDFromBytes([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3})
+	if err != nil {
+		tb.Fatalf("DatabaseIDFromBytes: %v", err)
+	}
 	router := &multiRouter{
 		meta:       byID[ids.ShardID(string(shardmap.MetaID))],
 		global:     byID[ids.ShardID(string(shardmap.GlobalID))],
 		dataShards: dataShards,
 		byID:       byID,
 		placement:  placement,
+		dbID:       opt.Some(testDBID),
 	}
 	qProc, err := Start(context.Background(), Config{
 		Storage:       instrumentedStorage{byID[ids.ShardID(string(shardmap.MetaID))]},
@@ -1241,12 +1246,17 @@ func (b *cowMultiFuzzBase) clone(tb testing.TB) *cowMultiFuzzCluster {
 	for i, id := range sids {
 		dataShards[i] = byID[id]
 	}
+	testDBID, err := ids.DatabaseIDFromBytes([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3})
+	if err != nil {
+		tb.Fatalf("DatabaseIDFromBytes: %v", err)
+	}
 	router := &multiRouter{
 		meta:       byID[ids.ShardID(string(shardmap.MetaID))],
 		global:     byID[ids.ShardID(string(shardmap.GlobalID))],
 		dataShards: dataShards,
 		byID:       byID,
 		placement:  b.placement,
+		dbID:       opt.Some(testDBID),
 	}
 	qProc, err := Start(context.Background(), Config{
 		Storage:       instrumentedStorage{byID[ids.ShardID(string(shardmap.MetaID))]},

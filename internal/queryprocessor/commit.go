@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -207,6 +208,14 @@ func (e conflictError) Unwrap() error {
 // other runs, or in a run alone.
 type send func(context.Context, commitrequest.Request) (commitrequest.Answer, error)
 
+// commitResult summarizes the outcome of commitCatalog.
+type commitResult struct {
+	catalogVersion logentry.LSN
+	commitPos      opt.Val[commitrequest.CommitPos]
+	ansLSN         logentry.LSN
+	committed      bool
+}
+
 // commitCatalog commits tx, and returns when the State Machine applied its
 // entry. It sends the commit request of tx with send. A transaction that wrote
 // nothing sends no request, and never conflicts.
@@ -235,27 +244,27 @@ type send func(context.Context, commitrequest.Request) (commitrequest.Answer, er
 //
 // The entry joins the group of the entries that the Journal makes durable
 // together, so the commits that arrive together share one sync.
-func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, diskFullPolicy commitrequest.DiskFullPolicy, ca *commitAuth) (ver logentry.LSN, committed bool, err error) {
+func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, diskFullPolicy commitrequest.DiskFullPolicy, ca *commitAuth) (commitResult, error) {
 	if err := tx.CheckLive(); err != nil {
-		return 0, false, abort(tx, err)
+		return commitResult{}, abort(tx, err)
 	}
 	if tx.WroteNothing() {
-		return 0, false, tx.Close()
+		return commitResult{}, tx.Close()
 	}
 	start := p.wall.Now()
 	req, failure, err := tx.Request()
 	if err != nil {
-		return 0, false, abort(tx, err)
+		return commitResult{}, abort(tx, err)
 	}
 	req.Tenant = sharedrefs.RefTenant(tx.Tenant())
 	req.DiskFullPolicy = diskFullPolicy
 	if p.holdsShared() {
 		if err = sharedData(&req, tx.PostStepSnapshot().Get, tx.SnapshotCatalog()); err != nil {
-			return 0, false, abort(tx, err)
+			return commitResult{}, abort(tx, err)
 		}
 	}
 	if err := tx.Close(); err != nil {
-		return 0, false, err
+		return commitResult{}, err
 	}
 	var auditRoles []authz.RoleName
 	h, hasHandle := inflight.LookupHandle(ctx)
@@ -263,7 +272,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 		if ca != nil {
 			roles, verr := p.auth.verifyCommitAuth(ctx, ca.principal, ca.tenant, ca.isCatalog, logentry.LSN(req.BaseCatalogVersion), ca.privileges, ca.nonLifecycle)
 			if verr != nil {
-				return 0, false, verr
+				return commitResult{}, verr
 			}
 			auditRoles = roles
 		}
@@ -273,7 +282,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			var eerr error
 			sendCtx, eerr = h.EnterCommit()
 			if eerr != nil {
-				return 0, false, eerr
+				return commitResult{}, eerr
 			}
 		}
 		ans, err := send(sendCtx, req)
@@ -283,31 +292,31 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 		if err != nil {
 			if hasHandle {
 				if kerr := h.LeaveCommit(inflight.OutcomeRetryableAbort); kerr != nil {
-					return 0, false, kerr
+					return commitResult{}, kerr
 				}
 			}
-			return 0, false, p.fenceError(tx.Tenant(), err)
+			return commitResult{}, p.fenceError(tx.Tenant(), err)
 		}
 		switch ans.Kind {
 		case commitrequest.Aborted:
 			if hasHandle {
 				if kerr := h.LeaveCommit(inflight.OutcomeRetryableAbort); kerr != nil {
-					return 0, false, kerr
+					return commitResult{}, kerr
 				}
 			}
 			c := conflictError{last: ans.LSN, reason: ans.Reason}
 			if ans.Reason == commitrequest.Conflict {
 				c.read = tx.Conflicted(ans.Read)
 			}
-			return 0, false, c
+			return commitResult{}, c
 		case commitrequest.BuildAgain:
 			if hasHandle {
 				if kerr := h.LeaveCommit(inflight.OutcomeRetryableAbort); kerr != nil {
-					return 0, false, kerr
+					return commitResult{}, kerr
 				}
 			}
 			if req, err = p.buildAgain(ctx, tx, req, ans.Catalog); err != nil {
-				return 0, false, err
+				return commitResult{}, err
 			}
 			continue
 		case commitrequest.Unknown:
@@ -327,14 +336,14 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			if hasHandle {
 				_ = h.LeaveCommit(inflight.OutcomeUnknown)
 			}
-			return 0, false, commitUnknownErr(ans.Err)
+			return commitResult{}, commitUnknownErr(ans.Err)
 		case commitrequest.Committed:
 			if hasHandle {
 				_ = h.LeaveCommit(inflight.OutcomeCommitted)
 			}
 		}
 		if failure != nil {
-			return 0, false, failure
+			return commitResult{}, failure
 		}
 		if fullAtSend && req.DiskFullPolicy == commitrequest.DiskFullAdmitClient {
 			testport.Scene(testport.DiskFullReclaimAdmitted)
@@ -356,14 +365,19 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			emitAuditLines(context.WithoutCancel(ctx), p.logger, ca.principal, auditRoles, ca.audits)
 		}
 		if appliedErr != nil {
-			return 0, false, appliedErr
+			return commitResult{}, appliedErr
 		}
 		p.metrics.TxCommitTook(p.wall.Now().Sub(start))
-		ver = logentry.LSN(req.BaseCatalogVersion)
+		ver := logentry.LSN(req.BaseCatalogVersion)
 		if req.CatalogChange.IsSome() {
 			ver = ans.LSN
 		}
-		return ver, true, nil
+		return commitResult{
+			catalogVersion: ver,
+			commitPos:      ans.CommitPos,
+			ansLSN:         ans.LSN,
+			committed:      true,
+		}, nil
 	}
 }
 

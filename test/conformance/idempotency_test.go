@@ -309,7 +309,10 @@ func TestTheRecordOfTheKeyCountsTowardTheWriteLimit(t *testing.T) {
 			big := strings.Repeat("b", bigValueBytes)
 			cl.execDDL(t, sqlStep(createBig), sqlStep(createSmall))
 			cl.batch(t, &osmiav1.SqlStep{Sql: "INSERT INTO big (id, v) VALUES (1, $p1)", Params: paramsOf(stringValue(big))})
-			req, _ := sizedResponse(t, big, responseMaxBytes)
+			_, sample := cl.executeTxResponse(t, sqlBatch("SELECT 1"))
+			sampleWM := sample.GetWatermark()
+			checkOpaqueWatermark(t, "ExecuteTx", sampleWM)
+			req, _ := sizedResponse(t, big, responseMaxBytes, sampleWM)
 			req.IdempotencyKey = "k"
 			got := cl.executeTx(t, req)
 			wantError(t, "a keyed batch with a response of 64 MiB", got, connect.CodeResourceExhausted, "TX_TOO_LARGE", map[string]string{"limit": "writes"})

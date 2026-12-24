@@ -87,6 +87,7 @@ var queryprocessorExternalEnvelope = []string{
 	"format/keyspace/tablekey",
 	"format/logentry",
 	"format/shardmap",
+	"format/watermark",
 	"queryprocessor/access/codec",
 	"queryprocessor/access/rowwrite",
 	"queryprocessor/account",

@@ -76,7 +76,7 @@ func parseSteps(t testing.TB, steps []Step) []*syntax.Parsed {
 // record of the reads.
 func runIn(t testing.TB, tx *txn.Tx, steps ...Step) []exec.Result {
 	t.Helper()
-	res, err := run(t.Context(), authorizer{}, tx, &batchRun{plans: &plancache.Cache{}, parsed: parseSteps(t, steps), steps: steps, auth: DataBatch(internalcap.MintLoopbackDataTx())}, nil, nil, firstStepAuth{}, false)
+	res, err := run(t.Context(), authorizer{}, nil, tx, &batchRun{plans: &plancache.Cache{}, parsed: parseSteps(t, steps), steps: steps, auth: DataBatch(internalcap.MintLoopbackDataTx())}, nil, nil, firstStepAuth{}, false)
 	if err != nil {
 		t.Fatalf("run %v: %v", steps, err)
 	}
@@ -402,25 +402,23 @@ func TestACommitAfterAChangeOfTheCatalogIsBuiltAgain(t *testing.T) {
 	}
 }
 
-// A query reads with a reader alone: a snapshot from the State Machine at
-// the LSN that the Journal committed. It takes no part of the Adjudicator.
+// A query runs via QueryPage without the Adjudicator: it reads a snapshot
+// from the State Machine at the LSN that the Journal committed.
 func TestAQueryRunsWithoutTheAdjudicator(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
 	batch(t, l, step(createT))
 	batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)"))
-	r := newReader(e.log, stateViews{e.machine.Views()}, (&fixedClock{t0}).Now, nil)
-	parsed, err := parse("SELECT * FROM t", statements.RpcQuery, tenant.Key{}, nil, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	prevAdj := l.adj
+	l.adj = nil
+	defer func() { l.adj = prevAdj }()
 	res := &queryRows{Result: exec.Result{Rows: [][]types.Value{}}}
-	if _, err := r.queryPage(t.Context(), newRequest(t.Context(), tenant.Key{}), parsed, nil, exec.PageRequest{}, internalcap.MintLoopbackQuery(), authorizer{}, res); err != nil {
-		t.Fatalf("the query of the reader: %v", err)
+	if _, err := l.QueryPage(t.Context(), tenant.Key{}, "SELECT * FROM t", nil, 0, "", res); err != nil {
+		t.Fatalf("QueryPage without Adjudicator: %v", err)
 	}
 	res.MatchedCount = opt.Some(uint64(len(res.Rows)))
-	checkRows(t, "the query of the reader", res.Result, [][]types.Value{{i64(1), str("a"), types.Null()}})
-	if n := r.snapshots.Len(); n != 0 {
+	checkRows(t, "QueryPage without Adjudicator", res.Result, [][]types.Value{{i64(1), str("a"), types.Null()}})
+	if n := l.snapshots.Len(); n != 0 {
 		t.Errorf("%d snapshots live after the query, want 0", n)
 	}
 }

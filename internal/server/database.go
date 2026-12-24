@@ -114,9 +114,6 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, err
 	}
-	if req.GetMinWatermark() != "" {
-		return nil, unbuilt("min_watermark", "ExecuteTxRequest")
-	}
 	fence, err := fenceDigest(req.GetFenceToken(), req.GetTenant(), "ExecuteTxRequest")
 	if err != nil {
 		return nil, err
@@ -150,13 +147,28 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, err
 	}
+	var wm string
 	fit := func(rs []queryprocessor.Result) error {
-		res = &osmiav1.ExecuteTxResponse{Results: stepResults(rs)}
+		res = &osmiav1.ExecuteTxResponse{Results: stepResults(rs), Watermark: wm}
 		return fitResponse(res)
 	}
-	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key, ReadOnly: req.GetReadOnly(), DryRun: req.GetDryRun(), Fence: fence, Auth: queryprocessor.DataBatch(dc)})
+	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{
+		Tenant:       tn,
+		Steps:        steps,
+		Fit:          fit,
+		Key:          key,
+		ReadOnly:     req.GetReadOnly(),
+		DryRun:       req.GetDryRun(),
+		Fence:        fence,
+		MinWatermark: req.GetMinWatermark(),
+		SetWatermark: func(w string) { wm = w },
+		Auth:         queryprocessor.DataBatch(dc),
+	})
 	if err != nil {
 		return nil, s.recordIfAuthFailure(err)
+	}
+	if meta.Watermark != "" {
+		res.Watermark = meta.Watermark
 	}
 	setCatalogVersionHeader(ctx, meta.CatalogVersion)
 	return res, nil

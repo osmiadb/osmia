@@ -101,10 +101,16 @@ func (p *Processor) peekIdempotency(ctx context.Context, tx keyGetter, b batchRu
 	}, nil
 }
 
-func (p *Processor) replayPeeked(b batchRun, pk peekValid) (bool, error) {
+func (p *Processor) replayPeeked(b batchRun, pk peekValid) (wm string, done bool, err error) {
+	if !b.hasDDL {
+		wm, err = encodeReplayWatermark(p.router, b.req.Tenant(), pk.record.CommitPos)
+		if err != nil {
+			return "", false, err
+		}
+	}
 	if b.runs > 0 {
 		p.countConflict(kindBatch, b.limited)
 	}
 	b.key.replayed = true
-	return true, b.key.Replay(pk.record.Response)
+	return wm, true, b.key.Replay(pk.record.Response)
 }

@@ -335,7 +335,7 @@ func TestCommitCatalogSendRunsOnWithoutCancelContext(t *testing.T) {
 	var killErr error
 	workers := testworkers.Start(2, func(i int) error {
 		if i == 0 {
-			_, _, commitErr = p.commitCatalog(killCtx, tx, send, commitrequest.DiskFullRejectClient, nil)
+			_, commitErr = p.commitCatalog(killCtx, tx, send, commitrequest.DiskFullRejectClient, nil)
 			return nil
 		}
 		<-enteredSend
@@ -566,20 +566,21 @@ func TestInteractiveIdleRetainsStatementAndPreservesKillCause(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	depsUnauth := p.interactiveDeps(hUnauth)
+	depsUnauth := p.interactiveDeps(hUnauth, ids.ShardID("global"), tenant.Key{}, nil)
 	depsUnauth.RunStep = func(*txn.Tx, int, Step, bool, interactive.StepHooks) (exec.Result, error) {
 		unauthCancel(dberr.New(reasons.Unauthenticated, "evicted"))
 		return exec.Result{}, context.Canceled
 	}
 	unauthErr := interactive.Run(unauthCtx, depsUnauth, interactive.Begin{
-		Tenant:      tenant.Key{},
-		Key:         nil,
-		ReadOnly:    false,
-		Fence:       fencetoken.Digest{},
-		Tag:         opt.None[ids.Tag](),
-		TraceID:     "",
-		TargetShard: "",
-		Cap:         internalcap.MintLoopbackDataTx(),
+		Tenant:       tenant.Key{},
+		Key:          nil,
+		ReadOnly:     false,
+		Fence:        fencetoken.Digest{},
+		MinWatermark: "",
+		Tag:          opt.None[ids.Tag](),
+		TraceID:      "",
+		TargetShard:  "",
+		Cap:          internalcap.MintLoopbackDataTx(),
 	}, func(it *Interactive) (End, error) {
 		_, err := it.Execute(Step{SQL: "SELECT 1"})
 		return Rollback, err

@@ -226,7 +226,9 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 				return multiview.PreparedScatter{}, err
 			}
 			return multiview.PreparedScatter{
-				Plan: cp.Bound.Plan,
+				Plan:       cp.Bound.Plan,
+				NeedGlobal: false,
+				OnGlobal:   nil,
 				Stream: func(*multiview.MultiView, *account.Statement, exec.Leader) (exec.PageTokens, error) {
 					return exec.PageTokens{}, nil
 				},
@@ -266,7 +268,9 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 		Lead:      g.query.lead,
 		Prepare: func(*multiview.MetaBindView) (multiview.PreparedScatter, error) {
 			return multiview.PreparedScatter{
-				Plan: &plan.Select{Root: &plan.SystemView{View: systemviews.StreamStats, Mode: catalog.ModeNoTenant}},
+				Plan:       &plan.Select{Root: &plan.SystemView{View: systemviews.StreamStats, Mode: catalog.ModeNoTenant}},
+				NeedGlobal: false,
+				OnGlobal:   nil,
 				Stream: func(*multiview.MultiView, *account.Statement, exec.Leader) (exec.PageTokens, error) {
 					return exec.PageTokens{}, nil
 				},

@@ -91,7 +91,7 @@ func TestOpenShardsParallelFirstNonCancelErrorWins(t *testing.T) {
 		storage: &failingOpenStorage{viewErr: errors.New("storage stopped on shard 1")},
 		journal: openTestJournal{},
 	}
-	snaps, err := openShardsParallel(t.Context(), []Shard{sh0, sh1})
+	snaps, err := openShardsParallel(t.Context(), []Shard{sh0, sh1}, "", 0)
 	if snaps != nil {
 		t.Fatalf("openShardsParallel returned snapshots on failure: %v", snaps)
 	}
@@ -185,12 +185,12 @@ func TestOpenShardsAcquiresOncePerShardAndPropagatesBusy(t *testing.T) {
 	global := newShard("global", false)
 	data := newShard("shard_1", false)
 
-	sn, err := openShardSnapshot(t.Context(), meta)
+	sn, err := openShardSnapshot(t.Context(), meta, 0)
 	if err != nil {
 		t.Fatalf("openShardSnapshot(meta) = %v, want nil", err)
 	}
 	sn.CloseView(nil)
-	snaps, err := openShardsParallel(t.Context(), []Shard{global, data})
+	snaps, err := openShardsParallel(t.Context(), []Shard{global, data}, "", 0)
 	if err != nil {
 		t.Fatalf("openShardsParallel = %v, want nil", err)
 	}
@@ -203,12 +203,12 @@ func TestOpenShardsAcquiresOncePerShardAndPropagatesBusy(t *testing.T) {
 		}
 	}
 	busyMeta := newShard("meta", true)
-	if _, err := openShardSnapshot(t.Context(), busyMeta); err == nil {
+	if _, err := openShardSnapshot(t.Context(), busyMeta, 0); err == nil {
 		t.Fatal("openShardSnapshot(busy meta) succeeded")
 	} else if dbe, ok := errors.AsType[*dberr.Error](err); !ok || dbe.Reason() != reasons.ServerBusy {
 		t.Fatalf("openShardSnapshot(busy meta) = %v, want SERVER_BUSY", err)
 	}
-	if _, err := openShardsParallel(t.Context(), []Shard{newShard("global", true), newShard("shard_1", true)}); err == nil {
+	if _, err := openShardsParallel(t.Context(), []Shard{newShard("global", true), newShard("shard_1", true)}, "", 0); err == nil {
 		t.Fatal("openShardsParallel(busy) succeeded")
 	} else if dbe, ok := errors.AsType[*dberr.Error](err); !ok || dbe.Reason() != reasons.ServerBusy {
 		t.Fatalf("openShardsParallel(busy) = %v, want SERVER_BUSY", err)

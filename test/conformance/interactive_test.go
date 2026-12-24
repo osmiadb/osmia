@@ -228,7 +228,7 @@ func TestAnInteractiveTransactionReadsItsOwnWritesAndCommits(t *testing.T) {
 			t.Errorf("osmia_queries_active{kind=\"INTERACTIVE_TX\"} = %v during the transaction, want 1", n)
 		}
 
-		if got := tx.commit(t); got.code != 0 || got.response != `{"committed":{}}` {
+		if got := tx.commit(t); got.code != 0 || got.response != `{"committed":{"watermark":"<watermark>"}}` {
 			t.Fatalf("CommitTx = %v, want committed", got)
 		}
 		got, res = cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM t ORDER BY id"})
@@ -423,7 +423,7 @@ func TestTheMessagesOfAStreamPipelineToCommit(t *testing.T) {
 			t.Fatalf("pipelined SELECT = %v, want step result", got)
 		}
 		checkResult(t, "pipelined SELECT", res.GetStep(), columns, []*osmiav1.Row{values(int64Value(1), stringValue("a"))}, true)
-		if got, _ = tx.answer(t, "CommitTx"); got.code != 0 || got.response != `{"committed":{}}` {
+		if got, _ = tx.answer(t, "CommitTx"); got.code != 0 || got.response != `{"committed":{"watermark":"<watermark>"}}` {
 			t.Fatalf("pipelined CommitTx = %v, want committed", got)
 		}
 		if end, _ := tx.answer(t, "CommitTx"); end.response != endOfStream {

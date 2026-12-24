@@ -122,7 +122,7 @@ func TestAutoIncrementNumbersTheRowsOfATableAndOfEachTenant(t *testing.T) {
 				if err := endsWithNoError(tx.stream); err != nil {
 					t.Fatalf("CommitTx end = %v", err)
 				}
-				record(t, "ExecuteTx", &osmiav1.ExecuteTxResponse{Results: r, Replayed: committed.GetReplayed()}, nil)
+				record(t, "ExecuteTx", &osmiav1.ExecuteTxResponse{Results: r, Replayed: committed.GetReplayed(), Watermark: committed.GetWatermark()}, nil)
 			default:
 				t.Fatalf("unexpected send mode %q", c.sendMode)
 			}

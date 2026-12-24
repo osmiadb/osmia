@@ -105,11 +105,11 @@ func setBackgroundPausedOnce(p *Processor, ctx context.Context, pause bool, clas
 		privileges: []idempotency.PrivilegeEntry{idempotency.AdminPrivilege()},
 		audits:     audits,
 	}
-	ver, _, err := p.commitCatalog(ctx, tx, stampControlSend(p.adj.Commit, state, pause), controlDiskFullPolicy(class), ca)
+	cr, err := p.commitCatalog(ctx, tx, stampControlSend(p.adj.Commit, state, pause), controlDiskFullPolicy(class), ca)
 	if err != nil {
 		return ControlResult{}, 0, err
 	}
-	return ControlResult{Changed: true}, ver, nil
+	return ControlResult{Changed: true}, cr.catalogVersion, nil
 }
 
 // stampControlSend wraps next so req.Finalize appends a second put of

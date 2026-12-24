@@ -1,0 +1,266 @@
+package queryprocessor
+
+import (
+	"context"
+	"errors"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/watermark"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+)
+
+type minWatermarkKey struct{}
+type watermarkReportKey struct{}
+
+// WithMinWatermark attaches the raw min_watermark token to ctx so Query
+// validates and waits for it after scope, fence, and non-single-shard checks
+// pass.
+func WithMinWatermark(ctx context.Context, raw string) context.Context {
+	if raw == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, minWatermarkKey{}, raw)
+}
+
+func minWatermarkFrom(ctx context.Context) string {
+	raw, _ := ctx.Value(minWatermarkKey{}).(string)
+	return raw
+}
+
+// WithWatermarkReport attaches report to ctx so Query reports the encoded
+// response watermark after execution succeeds.
+func WithWatermarkReport(ctx context.Context, report func(string)) context.Context {
+	if report == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, watermarkReportKey{}, report)
+}
+
+func reportWatermark(ctx context.Context, wm string) {
+	if report, ok := ctx.Value(watermarkReportKey{}).(func(string)); ok {
+		report(wm)
+	}
+}
+
+func requireDatabaseID(r ShardRouter) (ids.DatabaseID, error) {
+	id, ok := r.DatabaseID().Get()
+	if !ok {
+		return ids.DatabaseID{}, dberr.New(reasons.LeaderUnavailable, "the database identity is not initialized yet; send the request again once the leader finishes starting")
+	}
+	return id, nil
+}
+
+func encodeWatermark(r ShardRouter, tn tenant.Key, pos watermark.Pos) (string, error) {
+	dbID, err := requireDatabaseID(r)
+	if err != nil {
+		return "", err
+	}
+	tok, err := watermark.Encode(watermark.Token{
+		DatabaseID: dbID,
+		Partition:  sharedrefs.RefTenant(tn),
+		Pos:        pos,
+	})
+	if err != nil {
+		return "", dberr.Internal(err)
+	}
+	return tok, nil
+}
+
+func encodeCommitPos(r ShardRouter, tn tenant.Key, cp commitrequest.CommitPos) (string, error) {
+	return encodeWatermark(r, tn, watermark.Pos{
+		LSN:            cp.LSN,
+		RefLSN:         cp.RefLSN,
+		CatalogVersion: cp.CatalogVersion,
+		ShardMapEpoch:  cp.ShardMapEpoch,
+	})
+}
+
+func encodeSnapshotWatermark(r ShardRouter, tn tenant.Key, sLSN, ansLSN logentry.LSN, sharedLSN opt.Val[logentry.LSN], catVer logentry.LSN) (string, error) {
+	return encodeWatermark(r, tn, watermark.Pos{
+		LSN:            max(sLSN, ansLSN),
+		RefLSN:         sharedLSN,
+		CatalogVersion: ids.CatalogVersion(catVer),
+		ShardMapEpoch:  r.ShardMapEpoch(),
+	})
+}
+
+func encodeCommittedOrSnapshotWatermark(r ShardRouter, tn tenant.Key, cp opt.Val[commitrequest.CommitPos], sLSN, ansLSN logentry.LSN, sharedLSN opt.Val[logentry.LSN], catVer logentry.LSN) (string, error) {
+	if pos, ok := cp.Get(); ok {
+		return encodeCommitPos(r, tn, pos)
+	}
+	return encodeSnapshotWatermark(r, tn, sLSN, ansLSN, sharedLSN, catVer)
+}
+
+func encodeReplayWatermark(r ShardRouter, tn tenant.Key, cp opt.Val[commitrequest.CommitPos]) (string, error) {
+	pos, ok := cp.Get()
+	if !ok {
+		return "", nil
+	}
+	return encodeCommitPos(r, tn, pos)
+}
+
+func hasNonAutoIncrementSysview(sysviews []bind.SysviewReq) bool {
+	autoName := systemviews.AutoIncrements.Name()
+	for _, sv := range sysviews {
+		if sv.View.String() != autoName {
+			return true
+		}
+	}
+	return false
+}
+
+func metaCommittedState(ctx context.Context, r ShardRouter) (ids.CatalogVersion, ids.ShardMapEpoch, error) {
+	meta := r.Meta()
+	lsn, err := snapshots.ReadLSN(ctx, meta.Journal())
+	if err != nil {
+		return 0, 0, err
+	}
+	select {
+	case <-meta.Storage().Wait(lsn):
+	case <-ctx.Done():
+		return 0, 0, ctx.Err()
+	}
+	if _, err := meta.Storage().Applied(); err != nil {
+		return 0, 0, snapshots.StateStopped()
+	}
+	v, err := meta.Storage().View()
+	if err != nil {
+		return 0, 0, snapshots.StateStopped()
+	}
+	catVer := ids.CatalogVersion(v.CatalogVersion())
+	epoch := r.ShardMapEpoch()
+	rawSM, found, gerr := v.Get(keyspace.ShardMapKey())
+	gerr = errors.Join(gerr, v.Close())
+	if gerr != nil {
+		return 0, 0, gerr
+	}
+	if found {
+		sm, err := shardmap.Unmarshal(rawSM)
+		if err != nil {
+			return 0, 0, dberr.Internal(err)
+		}
+		epoch = sm.Epoch
+	}
+	return catVer, epoch, nil
+}
+
+type watermarkBarrier struct {
+	minLSN    logentry.LSN
+	minCatVer logentry.LSN
+	refLSN    opt.Val[logentry.LSN]
+}
+
+func enforceMinWatermark(ctx context.Context, p *Processor, targetID ids.ShardID, targetJournal Journal, tn tenant.Key, raw string) (watermarkBarrier, error) {
+	currentDBID, err := requireDatabaseID(p.router)
+	if err != nil {
+		return watermarkBarrier{}, err
+	}
+	tok, err := watermark.Decode(raw)
+	if err != nil {
+		return watermarkBarrier{}, dberr.New(reasons.InvalidValue, "the field min_watermark is not a valid watermark token")
+	}
+	if tok.Partition != sharedrefs.RefTenant(tn) {
+		return watermarkBarrier{}, dberr.New(reasons.InvalidValue, "the field min_watermark does not match the partition of the request")
+	}
+	if tok.DatabaseID != currentDBID {
+		return watermarkBarrier{}, dberr.New(reasons.WatermarkInvalid, "the field min_watermark belongs to a different database instance")
+	}
+	metaVer, metaEpoch, err := metaCommittedState(ctx, p.router)
+	if err != nil {
+		return watermarkBarrier{}, err
+	}
+	if tok.Pos.ShardMapEpoch > metaEpoch {
+		return watermarkBarrier{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the shard map epoch %d of min_watermark exceeds the committed epoch %d", uint64(tok.Pos.ShardMapEpoch), uint64(metaEpoch)))
+	}
+	if tok.Pos.CatalogVersion > metaVer {
+		return watermarkBarrier{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the requested min_watermark %d exceeds the committed catalog version %d", uint64(tok.Pos.CatalogVersion), uint64(metaVer)))
+	}
+	currentEpoch := p.router.ShardMapEpoch()
+	committed, err := snapshots.ReadLSN(ctx, targetJournal)
+	if err != nil {
+		return watermarkBarrier{}, err
+	}
+	var minLSN logentry.LSN
+	switch {
+	case tok.Pos.ShardMapEpoch > currentEpoch:
+		return watermarkBarrier{}, dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("the shard map epoch %d of the node is behind epoch %d of min_watermark; send the request again once the shard map updates", uint64(currentEpoch), uint64(tok.Pos.ShardMapEpoch)))
+	case tok.Pos.ShardMapEpoch == currentEpoch:
+		if tok.Pos.LSN > committed {
+			return watermarkBarrier{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the LSN %d of min_watermark exceeds the committed LSN %d of the shard", uint64(tok.Pos.LSN), uint64(committed)))
+		}
+		minLSN = tok.Pos.LSN
+	default:
+		// tok.Pos.ShardMapEpoch < currentEpoch: LSNs from an older epoch are
+		// not comparable against the current epoch's LSN space.
+	}
+	refLSN, hasRef := tok.Pos.RefLSN.Get()
+	catchShards := []ids.ShardID{targetID}
+	if hasRef {
+		if ta, isTenant := p.sharedRefs.TenantAccess(); isTenant {
+			globalLSN, rerr := ta.Ref().ReadIndex(ctx)
+			if rerr != nil {
+				return watermarkBarrier{}, rerr
+			}
+			if refLSN > globalLSN {
+				return watermarkBarrier{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the reference LSN %d of min_watermark exceeds the committed Global Shard LSN %d", uint64(refLSN), uint64(globalLSN)))
+			}
+			if werr := ta.Ref().Wait(ctx, refLSN); werr != nil {
+				return watermarkBarrier{}, werr
+			}
+			catchShards = append(catchShards, shardmap.GlobalID)
+		} else {
+			if refLSN > committed {
+				return watermarkBarrier{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the reference LSN %d of min_watermark exceeds the committed LSN %d of the shard", uint64(refLSN), uint64(committed)))
+			}
+			minLSN = max(minLSN, refLSN)
+		}
+	}
+	if err := p.router.CatchUpCatalogFor(ctx, logentry.LSN(tok.Pos.CatalogVersion), "min_watermark", catchShards...); err != nil {
+		return watermarkBarrier{}, err
+	}
+	if hasRef {
+		if ta, isTenant := p.sharedRefs.TenantAccess(); isTenant {
+			if werr := ta.Ref().Wait(ctx, refLSN); werr != nil {
+				return watermarkBarrier{}, werr
+			}
+		}
+	}
+	return watermarkBarrier{
+		minLSN:    minLSN,
+		minCatVer: logentry.LSN(tok.Pos.CatalogVersion),
+		refLSN:    tok.Pos.RefLSN,
+	}, nil
+}
+
+func sharedHandleLSN(shared *snapshots.Handle) opt.Val[logentry.LSN] {
+	if shared == nil {
+		return opt.None[logentry.LSN]()
+	}
+	return opt.Some(shared.LSN())
+}
+
+func setBatchCandidateWatermark(p *Processor, b *batchRun, tn tenant.Key, s, shared *snapshots.Handle) error {
+	if b.hasDDL {
+		return nil
+	}
+	wm, err := encodeSnapshotWatermark(p.router, tn, s.LSN(), 0, sharedHandleLSN(shared), s.CatalogVersion())
+	if err != nil {
+		return err
+	}
+	b.watermark = wm
+	if b.setWatermark != nil {
+		b.setWatermark(wm)
+	}
+	return nil
+}

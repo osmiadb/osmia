@@ -42,11 +42,12 @@ const (
 	WatchBeforeRegisterStall = testport.WatchBeforeRegister
 )
 
-// waitWatchChannels waits for the first ready signal among wake, hb, or ctx.
-func waitWatchChannels(ctx context.Context, wake <-chan WatchWakeEvent, hb <-chan time.Time) WatchWaitResult {
+// WaitWatchChannels waits for the first ready signal among wake, hb, or ctx,
+// converting a received wake event with convert.
+func WaitWatchChannels[E any](ctx context.Context, wake <-chan E, hb <-chan time.Time, convert func(E) WatchWakeEvent) WatchWaitResult {
 	select {
 	case ev := <-wake:
-		return WatchWaitWake{Event: ev}
+		return WatchWaitWake{Event: convert(ev)}
 	case <-hb:
 		return WatchWaitHeartbeat{}
 	case <-ctx.Done():
@@ -131,8 +132,6 @@ func RunWatch(ctx context.Context, p *Processor, params ParamMap, req WatchReque
 				continue
 			}
 			return err
-		case watchPhase1Reopen:
-			return dberr.Internal(errors.New("watch phase 1 returned unexpected reopen"))
 		default:
 			return dberr.Internal(errors.New("watch phase 1 returned unknown outcome"))
 		}
@@ -278,9 +277,17 @@ func resolveWatchTargetShard(p *Processor, tn tenant.Key) (*Processor, ids.Shard
 	return sp, sh.ID(), nil
 }
 
-// watchPhase1Outcome is the sealed outcome of one Phase 1 snapshot evaluation.
+// watchPhase1Outcome is the sealed outcome of one completed Phase 1 snapshot
+// evaluation.
 type watchPhase1Outcome interface {
+	watchPhase1Step
 	watchPhase1Outcome()
+}
+
+// watchPhase1Step is the sealed result of a single finishWatchPhase1On call,
+// including watchPhase1Reopen which runWatchPhase1 handles internally.
+type watchPhase1Step interface {
+	watchPhase1Step()
 }
 
 type watchPhase1CatalogChanged struct {
@@ -288,6 +295,7 @@ type watchPhase1CatalogChanged struct {
 	surviving WatchSurvivingTargets
 }
 
+func (watchPhase1CatalogChanged) watchPhase1Step()    {}
 func (watchPhase1CatalogChanged) watchPhase1Outcome() {}
 
 type watchPhase1Evaluated struct {
@@ -296,14 +304,14 @@ type watchPhase1Evaluated struct {
 	surviving WatchSurvivingTargets
 }
 
+func (watchPhase1Evaluated) watchPhase1Step()    {}
 func (watchPhase1Evaluated) watchPhase1Outcome() {}
 
 type watchPhase1Reopen struct {
-	after  watermark.Pos
 	minLSN logentry.LSN
 }
 
-func (watchPhase1Reopen) watchPhase1Outcome() {}
+func (watchPhase1Reopen) watchPhase1Step() {}
 
 type watchPhase1Ctx struct {
 	sp       *Processor
@@ -418,15 +426,21 @@ func runWatchPhase1(
 			return nil, nextAfter, runErr
 		}
 		after = nextAfter
-		if reopen, isReopen := res.(watchPhase1Reopen); isReopen {
-			minLSN = reopen.minLSN
+		switch step := res.(type) {
+		case watchPhase1Reopen:
+			minLSN = step.minLSN
 			continue
+		case watchPhase1CatalogChanged:
+			return step, after, nil
+		case watchPhase1Evaluated:
+			return step, after, nil
+		default:
+			return nil, after, dberr.Internal(errors.New("watch phase 1 returned unknown step"))
 		}
-		return res, after, nil
 	}
 }
 
-func finishWatchPhase1On(ctx context.Context, p1c watchPhase1Ctx, params ParamMap, snap watchPhase1Snap) (watchPhase1Outcome, opt.Val[watermark.Pos], error) {
+func finishWatchPhase1On(ctx context.Context, p1c watchPhase1Ctx, params ParamMap, snap watchPhase1Snap) (watchPhase1Step, opt.Val[watermark.Pos], error) {
 	sp, req, q := p1c.sp, p1c.req, snap.q
 	if err := sp.auth.query(q.AuthSnapshot, req.Cap, q.Tenant(), p1c.parsed.Statement.Kind(), snap.cp.Bound); err != nil {
 		return nil, snap.after, err
@@ -443,7 +457,7 @@ func finishWatchPhase1On(ctx context.Context, p1c watchPhase1Ctx, params ParamMa
 		after = opt.Some(pos)
 		refLSN, hasRef := wb.refLSN.Get()
 		if snap.sLSN < wb.minLSN || snap.sCatVer < wb.minCatVer || (hasRef && sp.sharedRefs.IsTenantShard() && (!snap.sharedLSN.IsSome() || mustGet(snap.sharedLSN) < refLSN)) {
-			return watchPhase1Reopen{after: pos, minLSN: wb.minLSN}, after, nil
+			return watchPhase1Reopen{minLSN: wb.minLSN}, after, nil
 		}
 	}
 	wNow := WatchPos{

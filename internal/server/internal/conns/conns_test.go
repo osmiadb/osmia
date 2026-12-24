@@ -1668,3 +1668,29 @@ func TestFlushErrWriterCapturesAndClearsFirstError(t *testing.T) {
 		t.Fatalf("second TakeFlushErr = %v, want nil", got2)
 	}
 }
+
+func TestFlushErrWriterImplementsFlushError(t *testing.T) {
+	want := os.ErrDeadlineExceeded
+	base := &failingFlushWriter{
+		ResponseWriter: &failingDeadlineWriter{header: http.Header{}},
+		errs:           []error{want},
+	}
+	cs := New(testNow)
+	var gotRC, gotTaken error
+	cs.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, st, _, err := cs.AttachWatch(r.Context(), errors.New("stop"))
+		if err != nil {
+			t.Errorf("AttachWatch: %v", err)
+			return
+		}
+		defer st.Cancel(nil)
+		gotRC = http.NewResponseController(w).Flush()
+		gotTaken = st.TakeFlushErr()
+	})).ServeHTTP(base, httptestRequest(t))
+	if !errors.Is(gotRC, want) {
+		t.Fatalf("ResponseController.Flush() = %v, want %v", gotRC, want)
+	}
+	if !errors.Is(gotTaken, want) {
+		t.Fatalf("TakeFlushErr() = %v, want %v", gotTaken, want)
+	}
+}

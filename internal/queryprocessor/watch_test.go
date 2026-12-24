@@ -24,17 +24,19 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 type fakeWatchHandle struct {
-	id        ids.WatchID
-	reg       *fakeWatchRegistry
-	wakeCh    chan WatchWakeEvent
-	promoted  atomic.Bool
-	closed    atomic.Bool
-	onPromote func()
-	onWait    func()
+	id           ids.WatchID
+	reg          *fakeWatchRegistry
+	wakeCh       chan WatchWakeEvent
+	promoted     atomic.Bool
+	promoteCalls atomic.Int64
+	closed       atomic.Bool
+	onPromote    func()
+	onWait       func()
 }
 
 func (h *fakeWatchHandle) ID() ids.WatchID { return h.id }
@@ -46,6 +48,7 @@ func (h *fakeWatchHandle) Promote() bool {
 	if !h.promoted.CompareAndSwap(false, true) {
 		return false
 	}
+	h.promoteCalls.Add(1)
 	if h.onPromote != nil {
 		h.onPromote()
 	}
@@ -74,7 +77,7 @@ func (h *fakeWatchHandle) Wait(ctx context.Context, hb <-chan time.Time) WatchWa
 	if h.onWait != nil {
 		h.onWait()
 	}
-	return waitWatchChannels(ctx, h.wakeCh, hb)
+	return WaitWatchChannels(ctx, h.wakeCh, hb, func(ev WatchWakeEvent) WatchWakeEvent { return ev })
 }
 
 type recordedWatchEvent struct {
@@ -1114,11 +1117,18 @@ func TestRunWatchPreWatchingRevokeAndFenceAndNilLiveAuth(t *testing.T) {
 				}
 				p.router = newWatchRouterWrapper(p.router, wreg)
 
-				var frames []WatchFrame
+				var (
+					frames            []WatchFrame
+					onRegisteredCalls int
+				)
 				runErr := RunWatch(t.Context(), p, nil, WatchRequest{
 					SQL:           "SELECT id FROM items",
 					Cap:           qc,
 					CheckLiveAuth: noopLiveAuth,
+					OnRegistered: func(WatchSurvivingTargets) (func(), error) {
+						onRegisteredCalls++
+						return func() {}, nil
+					},
 					Send: func(fr WatchFrame) error {
 						frames = append(frames, fr)
 						return errors.New("unexpected frame despite pre-WATCHING invalidation")
@@ -1127,6 +1137,16 @@ func TestRunWatchPreWatchingRevokeAndFenceAndNilLiveAuth(t *testing.T) {
 				wantReason(t, "pre-WATCHING revoke "+stage, runErr, reasons.PermissionDenied)
 				if len(frames) != 0 {
 					t.Fatalf("emitted frames %+v despite pre-WATCHING REVOKE", frames)
+				}
+				wantCalls := 0
+				if stage == "after_promote" {
+					wantCalls = 1
+				}
+				if onRegisteredCalls != wantCalls {
+					t.Fatalf("OnRegistered calls at %s = %d, want %d", stage, onRegisteredCalls, wantCalls)
+				}
+				if got := int(wreg.lastHandle.promoteCalls.Load()); got != wantCalls {
+					t.Fatalf("Promote calls at %s = %d, want %d", stage, got, wantCalls)
 				}
 			})
 		}
@@ -1149,12 +1169,19 @@ func TestRunWatchPreWatchingRevokeAndFenceAndNilLiveAuth(t *testing.T) {
 				}
 				f.l.router = newWatchRouterWrapper(f.l.router, wreg)
 
-				var frames []WatchFrame
+				var (
+					frames            []WatchFrame
+					onRegisteredCalls int
+				)
 				runErr := RunWatch(t.Context(), f.l, nil, WatchRequest{
 					Tenant:        f.tn,
 					SQL:           "SELECT k FROM r",
 					Cap:           internalcap.MintLoopbackQuery(),
 					CheckLiveAuth: noopLiveAuth,
+					OnRegistered: func(WatchSurvivingTargets) (func(), error) {
+						onRegisteredCalls++
+						return func() {}, nil
+					},
 					Send: func(fr WatchFrame) error {
 						frames = append(frames, fr)
 						return errors.New("unexpected frame despite pre-WATCHING invalidation")
@@ -1164,7 +1191,135 @@ func TestRunWatchPreWatchingRevokeAndFenceAndNilLiveAuth(t *testing.T) {
 				if len(frames) != 0 {
 					t.Fatalf("emitted frames %+v despite pre-WATCHING FENCE", frames)
 				}
+				wantCalls := 0
+				if stage == "after_promote" {
+					wantCalls = 1
+				}
+				if onRegisteredCalls != wantCalls {
+					t.Fatalf("OnRegistered calls at %s = %d, want %d", stage, onRegisteredCalls, wantCalls)
+				}
+				if got := int(wreg.lastHandle.promoteCalls.Load()); got != wantCalls {
+					t.Fatalf("Promote calls at %s = %d, want %d", stage, got, wantCalls)
+				}
 			})
 		}
 	})
+}
+
+type lagMetaStorage struct {
+	snapshots.Storage
+	stale    snapshots.View
+	caughtUp *atomic.Bool
+}
+
+func (s lagMetaStorage) View() (snapshots.View, error) {
+	if !s.caughtUp.Load() {
+		return &nonClosingView{View: s.stale}, nil
+	}
+	return s.Storage.View()
+}
+
+type lagMetaShard struct {
+	Shard
+	storage snapshots.Storage
+}
+
+func (s lagMetaShard) Storage() snapshots.Storage { return s.storage }
+
+type lagMetaRouter struct {
+	ShardRouter
+	stale       snapshots.View
+	staleVer    logentry.LSN
+	caughtUp    atomic.Bool
+	catchUpVer  logentry.LSN
+	catchUpID   ids.ShardID
+	catchUpHits int
+}
+
+func (r *lagMetaRouter) Meta() Shard {
+	base := r.ShardRouter.Meta()
+	return lagMetaShard{Shard: base, storage: lagMetaStorage{Storage: base.Storage(), stale: r.stale, caughtUp: &r.caughtUp}}
+}
+
+func (r *lagMetaRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, error) {
+	if !r.caughtUp.Load() {
+		return r.staleVer, nil
+	}
+	return r.ShardRouter.MetaCatalogVersion(ctx)
+}
+
+func (r *lagMetaRouter) CatchUpCatalog(_ context.Context, minVer logentry.LSN, shardIDs ...ids.ShardID) error {
+	r.catchUpHits++
+	r.catchUpVer = minVer
+	if len(shardIDs) > 0 {
+		r.catchUpID = shardIDs[0]
+	}
+	r.caughtUp.Store(true)
+	return nil
+}
+
+func TestCheckWatchAuthWaitsForMinCatalogVersion(t *testing.T) {
+	e := newEnv(t, true)
+	p := e.start(t, &fixedClock{t0})
+	batch(t, p,
+		step("CREATE TABLE items (id INT64, PRIMARY KEY (id))"),
+		step("CREATE ROLE watcher"),
+		step("GRANT SELECT ON TABLE public.items TO watcher"),
+	)
+	_, lp := mintNamedToken(t, p, "watcher", "w_lag", 73)
+	qc, err := auth.AuthorizeQuery(lp, tenant.Key{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleView, err := p.storage.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cerr := staleView.Close(); cerr != nil {
+			t.Errorf("close staleView: %v", cerr)
+		}
+	}()
+	verBefore := staleView.CatalogVersion()
+	itemsTarget, found, err := catalog.Get(staleView.Get).Name(catalog.PublicID, "items")
+	if err != nil || !found {
+		t.Fatalf("resolve items: found=%v err=%v", found, err)
+	}
+	surviving := WatchSurvivingTargets{ObjectIDs: []ids.ObjectID{itemsTarget.ID}}
+
+	batch(t, p, step("REVOKE SELECT ON TABLE public.items FROM watcher"))
+	freshView, err := p.storage.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	verAfter := freshView.CatalogVersion()
+	if cerr := freshView.Close(); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if verAfter <= verBefore {
+		t.Fatalf("expected catalog version advance after REVOKE: before=%d after=%d", verBefore, verAfter)
+	}
+
+	origRouter := p.router
+	origAuthRouter := p.auth.router
+	lr := &lagMetaRouter{
+		ShardRouter: origRouter,
+		stale:       staleView,
+		staleVer:    verBefore,
+	}
+	p.router = lr
+	p.auth.router = lr
+	defer func() {
+		p.router = origRouter
+		p.auth.router = origAuthRouter
+	}()
+
+	err = checkWatchEvictAndAuthAndFence(t.Context(), p, WatchRequest{
+		Cap:           qc,
+		CheckLiveAuth: noopLiveAuth,
+	}, surviving, WatchPos{CatalogVersion: ids.CatalogVersion(verAfter)})
+	wantReason(t, "lagging Meta view catches up to minCatalogVersion", err, reasons.PermissionDenied)
+	if lr.catchUpHits != 1 || lr.catchUpVer != verAfter || lr.catchUpID != shardmap.MetaID {
+		t.Fatalf("CatchUpCatalog calls = (hits=%d, ver=%d, shard=%q), want (1, %d, %q)", lr.catchUpHits, lr.catchUpVer, lr.catchUpID, verAfter, shardmap.MetaID)
+	}
 }

@@ -42,8 +42,9 @@
 //     never loosens an already-armed deadline or passes a past deadline.
 //   - Handler wraps each request's ResponseWriter in flushErrWriter so errors
 //     returned by FlushError (such as HTTP/2 write timeouts) are preserved
-//     even when callers invoke http.Flusher.Flush; Stream.TakeFlushErr returns
-//     and clears the joined recorded errors.
+//     even when callers invoke http.Flusher.Flush or
+//     http.ResponseController.Flush; Stream.TakeFlushErr returns and clears
+//     the joined recorded errors.
 //   - Stream.kind holds the sealed *txState, *consumeState, *cloneState, or
 //     *watchState variant, keeping stopCause solely on *consumeState,
 //     *cloneState, and *watchState. Stream.BeginSend (and BeginSendWithTimeout)
@@ -352,12 +353,18 @@ type flushErrWriter struct {
 
 func (w *flushErrWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-func (w *flushErrWriter) Flush() {
-	if err := w.req.rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+func (w *flushErrWriter) FlushError() error {
+	err := w.req.rc.Flush()
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
 		w.cs.mu.Lock()
 		w.req.flushErr = errors.Join(w.req.flushErr, err)
 		w.cs.mu.Unlock()
 	}
+	return err
+}
+
+func (w *flushErrWriter) Flush() {
+	_ = w.FlushError()
 }
 
 // The keys of the values that Conns puts in the contexts of a connection

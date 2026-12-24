@@ -113,14 +113,7 @@ func (h nodeWatchHandle) TryWake() (queryprocessor.WatchWakeEvent, bool) {
 }
 
 func (h nodeWatchHandle) Wait(ctx context.Context, hb <-chan time.Time) queryprocessor.WatchWaitResult {
-	select {
-	case ev := <-h.h.Wake():
-		return queryprocessor.WatchWaitWake{Event: fromWatchregWake(ev)}
-	case <-hb:
-		return queryprocessor.WatchWaitHeartbeat{}
-	case <-ctx.Done():
-		return queryprocessor.WatchWaitDone{Err: ctx.Err()}
-	}
+	return queryprocessor.WaitWatchChannels(ctx, h.h.Wake(), hb, fromWatchregWake)
 }
 
 func toWatchregPos(p queryprocessor.WatchPos) watchreg.Pos {

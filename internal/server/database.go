@@ -88,7 +88,11 @@ func (s *databaseService) sendOnStreamWithTimeout(ctx context.Context, st *conns
 	}
 	err = send()
 	if ferr := st.TakeFlushErr(); err == nil && ferr != nil {
-		err = ferr
+		if isWriteTimeout(ferr) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = ferr
+		} else {
+			err = dberr.New(reasons.Cancelled, "the client disconnected while flushing the stream")
+		}
 	}
 	if s.beforeEndSend != nil {
 		s.beforeEndSend()

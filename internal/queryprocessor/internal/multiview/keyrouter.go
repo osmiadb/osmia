@@ -127,7 +127,7 @@ func (mv *MultiView) perShardScan(k keys.Kind) ([]*shardSnap, error) {
 		return nil, fmt.Errorf("shard %q snapshot was not opened for per-shard key %s", mv.router.Global().ID(), k.Name())
 	}
 	for _, sh := range mv.router.DataShards() {
-		if !slices.ContainsFunc(mv.dataShards, func(sn *shardSnap) bool { return sn != nil && sn.id == sh.ID() }) {
+		if !slices.ContainsFunc(mv.dataShards, func(sn *shardSnap) bool { return sn.id == sh.ID() }) {
 			return nil, fmt.Errorf("shard %q snapshot was not opened for per-shard key %s", sh.ID(), k.Name())
 		}
 	}
@@ -140,9 +140,6 @@ func (mv *MultiView) perShardScan(k keys.Kind) ([]*shardSnap, error) {
 	add(mv.meta)
 	add(mv.global)
 	for _, sn := range mv.dataShards {
-		if sn == nil {
-			return nil, fmt.Errorf("a data shard snapshot was not opened for per-shard key %s", k.Name())
-		}
 		add(sn)
 	}
 	return shards, nil

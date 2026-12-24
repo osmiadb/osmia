@@ -237,10 +237,11 @@ func newShardState(cfg ShardConfig, clk clock.Clock, diskState func() diskmon.Tr
 	}
 	return &shardState{
 		shardCore: shardCore[leaderTerm, *leaderTerm, keyspace.StatementStatsKey, keyspace.StatementStatsValue]{
-			cfg:       cfg,
-			clk:       clk,
-			diskState: diskState,
-			label:     "statement_stats",
+			cfg:            cfg,
+			clk:            clk,
+			diskState:      diskState,
+			waitStoppedMsg: "the shard stopped while waiting for a statement_stats commit to apply",
+			termEndedMsg:   "the statement_stats leadership term ended",
 		},
 		tenant: ts,
 	}

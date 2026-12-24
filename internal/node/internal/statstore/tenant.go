@@ -375,10 +375,11 @@ type tenantShardState struct {
 func newTenantShardState(cfg ShardConfig, clk clock.Clock, diskState func() diskmon.TransitionGen) *tenantShardState {
 	return &tenantShardState{
 		shardCore: shardCore[tenantLeaderTerm, *tenantLeaderTerm, tenantDeltaKey, keyspace.TenantStatsValue]{
-			cfg:       cfg,
-			clk:       clk,
-			diskState: diskState,
-			label:     "tenant_stats",
+			cfg:            cfg,
+			clk:            clk,
+			diskState:      diskState,
+			waitStoppedMsg: "the shard stopped while waiting for a tenant_stats commit to apply",
+			termEndedMsg:   "the tenant_stats leadership term ended",
 		},
 	}
 }

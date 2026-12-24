@@ -283,30 +283,102 @@ func (a *tenantTxAccum) finishBatch(rec StatsRecorder, tn tenant.Key, err error)
 	a.finish(rec, tn, err == nil)
 }
 
+var admissionRejectReasons = reasons.NewTable(reasons.Cases[bool]{
+	TxConflict:            false,
+	LeaderUnavailable:     false,
+	IssuerKeysUnavailable: false,
+	CommitResultUnknown:   false,
+	QueryKilled:           false,
+	AssertionFailed:       false,
+	ReceiptInvalid:        false,
+	WatermarkInvalid:      false,
+	IdempotencyKeyReused:  true,
+	CheckViolation:        false,
+	NotNullViolation:      false,
+	ReferenceViolation:    false,
+	DependentsExist:       false,
+	JobInProgress:         false,
+	InvalidState:          false,
+	TenantNotDrained:      false,
+	TenantFenced:          true,
+	UniqueViolation:       false,
+	NamedEventExists:      false,
+	ObjectAlreadyExists:   false,
+	ObjectNotFound:        false,
+	SqlSyntax:             false,
+	TypeMismatch:          false,
+	TenantMismatch:        false,
+	InvalidRequest:        false,
+	InvalidValue:          false,
+	ValueOutOfRange:       false,
+	DivisionByZero:        false,
+	BufferFull:            false,
+	TenantQuotaExceeded:   false,
+	DiskFull:              false,
+	TxTooLarge:            false,
+	SnapshotExpired:       false,
+	SizeLimitExceeded:     false,
+	ServerBusy:            false,
+	DeadlineExceeded:      false,
+	Cancelled:             false,
+	PermissionDenied:      true,
+	Unauthenticated:       true,
+	Unimplemented:         false,
+	Internal:              false,
+})
+
+var queryValidityRejectReasons = reasons.NewTable(reasons.Cases[bool]{
+	TxConflict:            false,
+	LeaderUnavailable:     false,
+	IssuerKeysUnavailable: false,
+	CommitResultUnknown:   false,
+	QueryKilled:           false,
+	AssertionFailed:       false,
+	ReceiptInvalid:        false,
+	WatermarkInvalid:      false,
+	IdempotencyKeyReused:  false,
+	CheckViolation:        false,
+	NotNullViolation:      false,
+	ReferenceViolation:    false,
+	DependentsExist:       false,
+	JobInProgress:         false,
+	InvalidState:          false,
+	TenantNotDrained:      false,
+	TenantFenced:          false,
+	UniqueViolation:       false,
+	NamedEventExists:      false,
+	ObjectAlreadyExists:   false,
+	ObjectNotFound:        false,
+	SqlSyntax:             false,
+	TypeMismatch:          false,
+	TenantMismatch:        false,
+	InvalidRequest:        true,
+	InvalidValue:          true,
+	ValueOutOfRange:       false,
+	DivisionByZero:        false,
+	BufferFull:            false,
+	TenantQuotaExceeded:   false,
+	DiskFull:              false,
+	TxTooLarge:            false,
+	SnapshotExpired:       false,
+	SizeLimitExceeded:     false,
+	ServerBusy:            false,
+	DeadlineExceeded:      false,
+	Cancelled:             false,
+	PermissionDenied:      false,
+	Unauthenticated:       false,
+	Unimplemented:         true,
+	Internal:              false,
+})
+
 func isAdmissionRejection(err error) bool {
 	de, ok := errors.AsType[*dberr.Error](err)
-	if !ok {
-		return false
-	}
-	switch de.Reason() {
-	case reasons.TenantFenced, reasons.PermissionDenied, reasons.Unauthenticated, reasons.IdempotencyKeyReused:
-		return true
-	default:
-		return false
-	}
+	return ok && admissionRejectReasons.Get(de.Reason())
 }
 
 func isQueryValidityRejection(err error) bool {
 	de, ok := errors.AsType[*dberr.Error](err)
-	if !ok {
-		return false
-	}
-	switch de.Reason() {
-	case reasons.InvalidRequest, reasons.InvalidValue, reasons.Unimplemented:
-		return true
-	default:
-		return false
-	}
+	return ok && queryValidityRejectReasons.Get(de.Reason())
 }
 
 func (s stmtStats) build(req *account.Request, parsed *syntax.Parsed, err error, elapsed time.Duration, matched, changed, rowErrors uint64, st *account.Statement, paginated, readOnly bool, tx *account.Transaction) opt.Val[StatementSample] {

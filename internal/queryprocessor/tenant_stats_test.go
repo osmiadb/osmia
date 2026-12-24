@@ -14,7 +14,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -357,44 +356,35 @@ func TestTenantStatsDroppedTableNotConflict(t *testing.T) {
 }
 
 func TestTenantStatsBuildAgainRefreshesWriteBytes(t *testing.T) {
-	spy := &spyStatsRecorder{}
-	l := newEnv(t, true).startWithStats(t, &fixedClock{t0}, spy)
+	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE TABLE ba (id INT64, name STRING, PRIMARY KEY (id))"))
 	batch(t, l, step("INSERT INTO ba (id, name) VALUES (1, 'a')"))
 
-	// Measure baseline write_bytes without concurrent ALTER TABLE.
-	spy.reset()
-	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{step("INSERT INTO ba (id, name) VALUES (2, 'b')")}, nil, nil); err != nil {
-		t.Fatal(err)
+	tx := begin(t, l)
+	runIn(t, tx, step("INSERT INTO ba (id, name) VALUES (2, 'b')"))
+	before := tx.Account().Writes()
+	calls := 0
+	var rebuiltCat, bumpedVer logentry.LSN
+	retrySend := func(_ context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+		calls++
+		if calls == 1 {
+			batch(t, l, step("ALTER TABLE ba ADD COLUMN pad STRING DEFAULT '0123456789abcdef0123456789abcdef0123456789abcdef'"))
+			bumpedVer = lastStateOf(t, l).CatalogVersion()
+			return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: bumpedVer}, nil
+		}
+		rebuiltCat = logentry.LSN(req.BaseCatalogVersion)
+		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: bumpedVer + 1}, nil
 	}
-	baseTxs := spy.allTenantTxs()
-	if len(baseTxs) != 1 || !baseTxs[0].Committed {
-		t.Fatalf("baseline insert tenant tx = %+v, want 1 committed", baseTxs)
+	cr, err := l.commitCatalog(t.Context(), tx, retrySend, commitrequest.DiskFullRejectClient, nil)
+	if err != nil {
+		t.Fatalf("commitCatalog after BuildAgain failed: %v", err)
 	}
-	baseWriteBytes := baseTxs[0].WriteBytes
-
-	// Now trigger BuildAgain with a concurrent ALTER TABLE ADD COLUMN ... DEFAULT '<48 bytes>'.
-	spy.reset()
-	injected := false
-	if _, _, err := l.ExecuteBatch(t.Context(), Batch{
-		Steps: []Step{step("INSERT INTO ba (id, name) VALUES (3, 'c')")},
-		Fit: func([]exec.Result) error {
-			if !injected {
-				injected = true
-				batch(t, l, step("ALTER TABLE ba ADD COLUMN pad STRING DEFAULT '0123456789abcdef0123456789abcdef0123456789abcdef'"))
-			}
-			return nil
-		},
-		Auth: DataBatch(internalcap.MintLoopbackDataTx()),
-	}); err != nil {
-		t.Fatalf("ExecuteBatch after BuildAgain failed: %v", err)
+	after := tx.Account().Writes()
+	if calls != 2 || rebuiltCat != bumpedVer || after <= before {
+		t.Fatalf("BuildAgain calls=%d rebuiltCat=%d bumpedVer=%d writes before=%d after=%d", calls, rebuiltCat, bumpedVer, before, after)
 	}
-	gotTxs := spy.allTenantTxs()
-	if len(gotTxs) != 1 || !gotTxs[0].Committed {
-		t.Fatalf("BuildAgain tenant tx = %+v, want 1 committed", gotTxs)
-	}
-	if !injected || gotTxs[0].WriteBytes <= baseWriteBytes {
-		t.Fatalf("BuildAgain write_bytes = %d, want > baseline %d (injected=%v)", gotTxs[0].WriteBytes, baseWriteBytes, injected)
+	if cr.writeBytes != uint64(after) {
+		t.Fatalf("commitResult.writeBytes = %d, want %d (before=%d)", cr.writeBytes, after, before)
 	}
 }
 

@@ -1,7 +1,6 @@
 package conformance
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -152,7 +151,7 @@ func TestTenantStatsAuthModesAndAll14Columns(t *testing.T) {
 	// Receive the NAK redelivery so delivered_event_count is exact (6).
 	cs.credit(t, 1)
 	redel := cs.take(t, 1)
-	if !bytes.Equal(redel[0].GetEventId(), ev[1].GetEventId()) {
+	if redel[0].GetEventId() != ev[1].GetEventId() {
 		t.Fatalf("redelivered event = %x, want %x", redel[0].GetEventId(), ev[1].GetEventId())
 	}
 	cs.close(t)

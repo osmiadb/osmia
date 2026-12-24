@@ -165,10 +165,11 @@ func (b *termBase) hasEvictableLocked(curPeriod ids.StatsPeriodStart) bool {
 }
 
 type shardCore[T any, PT termState[T], K comparable, V any] struct {
-	cfg       ShardConfig
-	clk       clock.Clock
-	diskState func() diskmon.TransitionGen
-	label     string
+	cfg            ShardConfig
+	clk            clock.Clock
+	diskState      func() diskmon.TransitionGen
+	waitStoppedMsg string
+	termEndedMsg   string
 
 	mu          sync.Mutex
 	disk        diskmon.TransitionGen
@@ -292,21 +293,17 @@ func (s *shardCore[T, PT, K, V]) waitApplied(ctx context.Context, lsn logentry.L
 	case <-s.cfg.WaitApplied(lsn):
 		return nil
 	case <-stopped:
-		return dberr.NewMsg(reasons.CommitResultUnknown, dberr.Sprintf("the shard stopped while waiting for a %s commit to apply", dberr.IdentOf(commitLabel(s.label))))
+		return dberr.New(reasons.CommitResultUnknown, s.waitStoppedMsg)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-type commitLabel string
-
-func (l commitLabel) IdentName() string { return string(l) }
-
 func (s *shardCore[T, PT, K, V]) commitOps(ctx context.Context, tid termID, snapLSN, catVer logentry.LSN, reads, writes []commitrequest.Range, muts []logentry.Mutation) (aborted bool, err error) {
 	_, err = (shardcommit.Committer{
 		Leading: func() (shardcommit.Leader, error) {
 			if !s.isCurrentTerm(tid) {
-				return nil, dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("the %s leadership term ended", dberr.IdentOf(commitLabel(s.label))))
+				return nil, dberr.New(reasons.LeaderUnavailable, s.termEndedMsg)
 			}
 			return s.cfg.Leading()
 		},

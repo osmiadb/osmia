@@ -324,6 +324,9 @@ type Config struct {
 	// InFlight shares the node-wide running-query registry across shards.
 	// When nil, Start allocates a private registry.
 	InFlight *InFlightRegistry
+	// Stats, when non-nil, receives one StatementSample per executed SQL
+	// statement on this shard.
+	Stats StatsRecorder
 }
 
 // Processor wires requests on the leader to the domain subsystems owning
@@ -346,6 +349,7 @@ type Processor struct {
 	logger        *logging.Logger
 	pendingAudits *PendingAudits
 	diskFull      func() bool
+	stats         StatsRecorder
 }
 
 func shardRoleOf(multiShard bool, shardID ids.ShardID, barrier sharedrefs.Barrier, ref sharedrefs.Ref) (sharedrefs.ShardRole, error) {
@@ -429,6 +433,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 			}
 			return baseDiskFull()
 		},
+		stats: c.Stats,
 	}
 	p.reader = newReader(c.Journal, c.Storage, adj.LeaderTime, services{
 		v7:     adj.NewV7,

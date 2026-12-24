@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
@@ -450,7 +451,7 @@ func (p *Processor) runUncommitted(ctx context.Context, b *batchRun, targetShard
 		if err := setBatchCandidateWatermark(p, b, tx.Tenant(), s, shared); err != nil {
 			return nil, 0, abort(tx, err)
 		}
-		results, err := runSteps(ctx, p.auth, tx, b, p.lead, errDryRunDeferred, first, firstAuth, diskfull.IsFull(p.diskFull))
+		results, err := runSteps(ctx, p.auth, tx, b, p.lead, errDryRunDeferred, first, firstAuth, diskfull.IsFull(p.diskFull), stmtStatsOf(p))
 		if err = abort(tx, err); err != nil {
 			return nil, 0, err
 		}
@@ -603,7 +604,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 		}
 		b.runs++
 		start := p.wall.Now()
-		results, err := run(ctx, p.auth, p.router, tx, b, p.lead, first, firstAuth, diskfull.IsFull(p.diskFull))
+		results, err := run(ctx, p.auth, p.router, tx, b, p.lead, first, firstAuth, diskfull.IsFull(p.diskFull), stmtStatsOf(p))
 		b.took = p.wall.Now().Sub(start)
 		if d, ok := errors.AsType[commitrequest.CounterDeleted](err); ok {
 			// The run took a number of a counter that an entry after its
@@ -775,7 +776,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		if err := setBatchCandidateWatermark(p, b, tx.Tenant(), s, shared); err != nil {
 			return nil, abort(tx, err)
 		}
-		results, err := run(ctx, p.auth, p.router, tx, b, p.lead, first, firstAuth, diskfull.IsFull(p.diskFull))
+		results, err := run(ctx, p.auth, p.router, tx, b, p.lead, first, firstAuth, diskfull.IsFull(p.diskFull), stmtStatsOf(p))
 		if err != nil {
 			return nil, abort(tx, err)
 		}
@@ -841,8 +842,8 @@ func newStepBinder(steps []Step) *stepbind.Resolver {
 // returns the result of each step, as runSteps does. When the batch emits
 // events, the commit of tx completes the results, as complete does. first
 // is the result of the first step when it ran before, or nil.
-func run(ctx context.Context, az authorizer, router ShardRouter, tx *txn.Tx, b *batchRun, lead exec.Leader, first *exec.Result, firstAuth firstStepAuth, full bool) ([]exec.Result, error) {
-	results, err := runSteps(ctx, az, tx, b, lead, nil, first, firstAuth, full)
+func run(ctx context.Context, az authorizer, router ShardRouter, tx *txn.Tx, b *batchRun, lead exec.Leader, first *exec.Result, firstAuth firstStepAuth, full bool, ss stmtStats) ([]exec.Result, error) {
+	results, err := runSteps(ctx, az, tx, b, lead, nil, first, firstAuth, full, ss)
 	if err != nil {
 		return nil, err
 	}
@@ -904,7 +905,7 @@ func batchKeyTTL(k *keyOfBatch) (bool, time.Duration) {
 // commit gives, or nil when the commit completes the results. first is the
 // result of the first step when it ran before, as admitBatch runs FENCE
 // TENANT, or nil.
-func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *exec.Result, firstAuth firstStepAuth, full bool) ([]exec.Result, error) {
+func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *exec.Result, firstAuth firstStepAuth, full bool, ss stmtStats) ([]exec.Result, error) {
 	if b.auth == nil {
 		return nil, dberr.Internal(errors.New("batch authorization is missing"))
 	}
@@ -958,7 +959,8 @@ func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead 
 			stepPrivs, stepNonLifecycle = pe, nl
 			return nil
 		}
-		res, _, err := executeWithBound(tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], results[:i], binder, pre, sa, nil, postLookup, onBound)
+		res, _, sample, err := executeWithBound(tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i], results[:i], binder, pre, sa, nil, postLookup, onBound, ss)
+		ss.emit(sample)
 		if err != nil {
 			return nil, AtStep(i, err)
 		}
@@ -1014,20 +1016,20 @@ func complete(out []exec.Result, f commitrequest.Finalized, causedBy [][16]byte,
 // EMIT, and a RETURNING that reads them fails with deferred. readOnly is true
 // for a read-only transaction.
 func execute(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver, pre *preboundStep, sa stmtAuth, before func() error, postLookup func(bind.DiskFullClass) error) (exec.Result, error) {
-	res, _, err := executeWithBound(tx, plans, stmtNum, parsed, s, page, lead, readOnly, deferred, reuse, results, binder, pre, sa, before, postLookup, nil)
+	res, _, _, err := executeWithBound(tx, plans, stmtNum, parsed, s, page, lead, readOnly, deferred, reuse, results, binder, pre, sa, before, postLookup, nil, stmtStats{})
 	return res, err
 }
 
-func executeWithBound(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver, pre *preboundStep, sa stmtAuth, before func() error, postLookup func(bind.DiskFullClass) error, onBound func(bound *plancache.Bound, preCat catalog.Reader) error) (exec.Result, *plancache.Bound, error) {
+func executeWithBound(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan, results []exec.Result, binder *stepbind.Resolver, pre *preboundStep, sa stmtAuth, before func() error, postLookup func(bind.DiskFullClass) error, onBound func(bound *plancache.Bound, preCat catalog.Reader) error, ss stmtStats) (res exec.Result, bound *plancache.Bound, sample opt.Val[StatementSample], retErr error) {
 	if sa == nil {
-		return exec.Result{}, nil, dberr.Internal(errors.New("statement authorization mode is missing"))
+		return exec.Result{}, nil, opt.None[StatementSample](), dberr.Internal(errors.New("statement authorization mode is missing"))
 	}
 	if tx.FenceTransition().HasUnfence() {
-		return exec.Result{}, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction", dberr.IdentOf(parsed.Statement.Kind())))
+		return exec.Result{}, nil, opt.None[StatementSample](), dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction", dberr.IdentOf(parsed.Statement.Kind())))
 	}
 	acct, err := tx.BeginStatement(stmtNum)
 	if err != nil {
-		return exec.Result{}, nil, err
+		return exec.Result{}, nil, opt.None[StatementSample](), err
 	}
 	var cp plancache.Cached
 	if pre != nil {
@@ -1042,19 +1044,24 @@ func executeWithBound(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *s
 		cp, err = plans.LookupPlanWithScan(tx, scan, parsed, bind.Request{Scope: bind.ScopeOf(tx.Tenant()), ReadOnly: readOnly, Paginated: page.Size > 0}, reuse)
 	}
 	if aerr := sa.authorize(cp.Bound); aerr != nil {
-		return exec.Result{}, nil, aerr
+		return exec.Result{}, nil, opt.None[StatementSample](), aerr
 	}
-	if err != nil {
-		return exec.Result{}, nil, err
-	}
-	if before != nil {
+	if before != nil && err == nil {
 		if berr := before(); berr != nil {
-			return exec.Result{}, nil, berr
+			return exec.Result{}, nil, opt.None[StatementSample](), berr
 		}
+	}
+	start := ss.startTime()
+	var matched, changed, rowErrors uint64
+	defer func() {
+		sample = ss.build(tx.Account().Request(), parsed, retErr, ss.elapsedSince(start), matched, changed, rowErrors, acct, page.Size > 0, readOnly, tx.Account())
+	}()
+	if err != nil {
+		return exec.Result{}, nil, opt.None[StatementSample](), err
 	}
 	if postLookup != nil {
 		if err := postLookup(cp.Bound.DiskFullClass); err != nil {
-			return exec.Result{}, nil, err
+			return exec.Result{}, nil, opt.None[StatementSample](), err
 		}
 	}
 	mergedParams := s.Params
@@ -1064,23 +1071,23 @@ func executeWithBound(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *s
 		}
 		mergedParams, err = binder.Resolve(stmtNum, s.Params, s.StepParams, results, cp.Bound.Params, cp.Bound.Optionals, acct)
 		if err != nil {
-			return exec.Result{}, nil, err
+			return exec.Result{}, nil, opt.None[StatementSample](), err
 		}
 	}
 	resolved, ready, err := s.Assert.resolve(parsed.Statement, cp.Bound.Params, mergedParams)
 	if err != nil {
-		return exec.Result{}, nil, err
+		return exec.Result{}, nil, opt.None[StatementSample](), err
 	}
 	values, err := boundParamValues(mergedParams)(cp.Bound.Params, cp.Bound.Optionals)
 	if err != nil {
-		return exec.Result{}, nil, err
+		return exec.Result{}, nil, opt.None[StatementSample](), err
 	}
 	if !ready {
-		return exec.Result{}, nil, dberr.Internal(errors.New("the assertion target parameter could not be resolved after parameter validation"))
+		return exec.Result{}, nil, opt.None[StatementSample](), dberr.Internal(errors.New("the assertion target parameter could not be resolved after parameter validation"))
 	}
 	pr := prepared{Plan: cp.Bound.Plan, Params: cp.Bound.Params, Values: values, Crossed: cp.Crossed, Filler: cp.Filler}
 	if deferred != nil && readsCommitted(pr.Plan) {
-		return exec.Result{}, nil, deferred
+		return exec.Result{}, nil, opt.None[StatementSample](), deferred
 	}
 	if page.Size > 0 {
 		page.Fingerprint = exec.QueryFingerprint(parsed, mergedParams, tx.Tenant())
@@ -1091,10 +1098,13 @@ func executeWithBound(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *s
 	}
 	if onBound != nil {
 		if err := onBound(cp.Bound, tx.Catalog()); err != nil {
-			return exec.Result{}, nil, err
+			return exec.Result{}, nil, opt.None[StatementSample](), err
 		}
 	}
-	res, err := exec.ExecutePage(runTx, acct, pr.Plan, pr.Values, lead, page)
+	res, err = exec.ExecutePage(runTx, acct, pr.Plan, pr.Values, lead, page)
+	matched, _ = res.MatchedCount.Get()
+	changed, _ = res.ChangedCount.Get()
+	rowErrors = uint64(len(res.RowErrors))
 	if err == nil {
 		err = tx.CheckLive()
 	}
@@ -1102,9 +1112,9 @@ func executeWithBound(tx *txn.Tx, plans *plancache.Cache, stmtNum int, parsed *s
 		err = resolved.check(res)
 	}
 	if err != nil {
-		return exec.Result{}, nil, err
+		return exec.Result{}, nil, opt.None[StatementSample](), err
 	}
-	return res, cp.Bound, nil
+	return res, cp.Bound, opt.None[StatementSample](), nil
 }
 
 // readsCommitted reports whether RETURNING of the plan p of a statement

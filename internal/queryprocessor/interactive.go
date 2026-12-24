@@ -244,7 +244,9 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 		stepPrivs, stepNonLifecycle = pe, nl
 		return nil
 	}
-	res, _, err := executeWithBound(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, sa, before, postLookup, onBound)
+	ss := stmtStatsOf(p)
+	res, _, sample, err := executeWithBound(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, sa, before, postLookup, onBound, ss)
+	ss.emit(sample)
 	if err == nil {
 		err = hooks.After(changes)
 	}

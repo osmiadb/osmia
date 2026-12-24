@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
@@ -175,6 +176,7 @@ func batchUnfence(parsed []*syntax.Parsed) commitrequest.FenceTransition {
 type firstStepAuth struct {
 	privs        []idempotency.PrivilegeEntry
 	nonLifecycle bool
+	sample       opt.Val[StatementSample]
 }
 
 // admitBatch implements the leak-free replay admission decision across
@@ -349,12 +351,15 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 			stepPrivs, stepNonLifecycle = pe, nl
 			return nil
 		}
-		res, _, err := executeWithBound(tx, p.plans, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil, nil, nil, pre, sa, nil, postLookup, onBound)
+		ss := stmtStatsOf(p)
+		res, _, firstSample, err := executeWithBound(tx, p.plans, 0, b.parsed[0], b.steps[0], b.page(0), p.lead, b.readOnly, nil, nil, nil, nil, pre, sa, nil, postLookup, onBound, ss)
 		if err != nil {
+			ss.emit(firstSample)
 			return nil, firstStepAuth{}, false, AtStep(0, err)
 		}
 		first = &res
 		firstAuth = firstStepAuth{privs: stepPrivs, nonLifecycle: stepNonLifecycle}
+		firstAuth.sample = firstSample
 	}
 	tr := tx.FenceTransition()
 	u := batchUnfence(b.parsed)
@@ -363,6 +368,7 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 	if err != nil {
 		return nil, firstStepAuth{}, false, p.fenceError(tn, err)
 	}
+	stmtStatsOf(p).emit(firstAuth.sample)
 	if v, isValid := pk.(peekValid); isValid {
 		if !v.sameRequest {
 			if b.runs > 0 {

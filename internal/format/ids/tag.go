@@ -29,7 +29,7 @@ const (
 // raw bytes from the input.
 type TagError struct {
 	Kind TagErrorKind
-	Pos  int
+	Pos  opt.Val[int] // the byte position of the failure, when it has one
 	Size int
 }
 
@@ -42,13 +42,19 @@ func (e *TagError) Error() string {
 	case TagErrTooLong:
 		return fmt.Sprintf("parse tag: value has %d bytes, over the limit of %d bytes", e.Size, TagMaxBytes)
 	case TagErrEmptySegment:
-		return fmt.Sprintf("parse tag: empty segment at byte %d", e.Pos)
+		if pos, ok := e.Pos.Get(); ok {
+			return fmt.Sprintf("parse tag: empty segment at byte %d", pos)
+		}
 	case TagErrTooManySegments:
 		return fmt.Sprintf("parse tag: value exceeds the limit of %d segments", TagMaxSegments)
 	case TagErrUppercase:
-		return fmt.Sprintf("parse tag: uppercase letter at position %d", e.Pos)
+		if pos, ok := e.Pos.Get(); ok {
+			return fmt.Sprintf("parse tag: uppercase letter at position %d", pos)
+		}
 	case TagErrInvalidByte:
-		return fmt.Sprintf("parse tag: invalid byte at position %d", e.Pos)
+		if pos, ok := e.Pos.Get(); ok {
+			return fmt.Sprintf("parse tag: invalid byte at position %d", pos)
+		}
 	}
 	return fmt.Sprintf("parse tag: invalid value of %d bytes", e.Size)
 }
@@ -76,25 +82,25 @@ func ParseTag(s string) (Tag, error) {
 		c := s[i]
 		if c == '.' {
 			if segLen == 0 {
-				return Tag{}, &TagError{Kind: TagErrEmptySegment, Pos: i, Size: len(s)}
+				return Tag{}, &TagError{Kind: TagErrEmptySegment, Pos: opt.Some(i), Size: len(s)}
 			}
 			segments++
 			if segments > TagMaxSegments {
-				return Tag{}, &TagError{Kind: TagErrTooManySegments, Pos: i, Size: len(s)}
+				return Tag{}, &TagError{Kind: TagErrTooManySegments, Pos: opt.Some(i), Size: len(s)}
 			}
 			segLen = 0
 			continue
 		}
 		if 'A' <= c && c <= 'Z' {
-			return Tag{}, &TagError{Kind: TagErrUppercase, Pos: i, Size: len(s)}
+			return Tag{}, &TagError{Kind: TagErrUppercase, Pos: opt.Some(i), Size: len(s)}
 		}
 		if !isTagChar(c) {
-			return Tag{}, &TagError{Kind: TagErrInvalidByte, Pos: i, Size: len(s)}
+			return Tag{}, &TagError{Kind: TagErrInvalidByte, Pos: opt.Some(i), Size: len(s)}
 		}
 		segLen++
 	}
 	if segLen == 0 {
-		return Tag{}, &TagError{Kind: TagErrEmptySegment, Pos: len(s) - 1, Size: len(s)}
+		return Tag{}, &TagError{Kind: TagErrEmptySegment, Pos: opt.Some(len(s) - 1), Size: len(s)}
 	}
 	return Tag{s: s}, nil
 }

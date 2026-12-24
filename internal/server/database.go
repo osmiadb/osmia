@@ -650,13 +650,19 @@ func invalidTagError(te *ids.TagError, message dberr.ConstMsg) error {
 	case ids.TagErrTooLong:
 		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s has %d bytes, more than the limit of %d bytes", msg, te.Size, ids.TagMaxBytes))
 	case ids.TagErrEmptySegment:
-		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s has an empty segment at position %d; separate non-empty segments with a single dot", msg, te.Pos))
+		if pos, ok := te.Pos.Get(); ok {
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s has an empty segment at position %d; separate non-empty segments with a single dot", msg, pos))
+		}
 	case ids.TagErrTooManySegments:
 		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s exceeds the limit of %d segments", msg, ids.TagMaxSegments))
 	case ids.TagErrUppercase:
-		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s of %d bytes has an uppercase letter at position %d; write the tag in lowercase", msg, te.Size, te.Pos))
+		if pos, ok := te.Pos.Get(); ok {
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s of %d bytes has an uppercase letter at position %d; write the tag in lowercase", msg, te.Size, pos))
+		}
 	case ids.TagErrInvalidByte:
-		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s of %d bytes has an invalid byte at position %d; use lowercase ASCII letters, digits, '_', '-', and '.' between segments", msg, te.Size, te.Pos))
+		if pos, ok := te.Pos.Get(); ok {
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s of %d bytes has an invalid byte at position %d; use lowercase ASCII letters, digits, '_', '-', and '.' between segments", msg, te.Size, pos))
+		}
 	}
 	return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s of %d bytes is invalid", msg, te.Size))
 }

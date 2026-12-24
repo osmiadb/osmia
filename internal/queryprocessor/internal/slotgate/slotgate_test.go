@@ -13,6 +13,11 @@ import (
 func TestBeginEndLimitAndMetrics(t *testing.T) {
 	counts := map[Kind]int{}
 	g := New(func(kind Kind, n int) { counts[kind] = n })
+	// On an empty gate, only the mode check can reject the invalid mode.
+	_, invalid := g.BeginSlot(0)
+	if e, ok := errors.AsType[*dberr.Error](invalid); !ok || e.Reason() != reasons.Internal {
+		t.Fatalf("BeginSlot(0) = %v, want INTERNAL", invalid)
+	}
 	for range MaxInProgress {
 		if err := g.Begin(KindBatch); err != nil {
 			t.Fatal(err)
@@ -24,9 +29,6 @@ func TestBeginEndLimitAndMetrics(t *testing.T) {
 	}
 	if _, err := g.BeginSlot(Counted); err == nil {
 		t.Fatal("BeginSlot(Counted) at MaxInProgress must fail")
-	}
-	if _, err := g.BeginSlot(0); err == nil {
-		t.Fatal("BeginSlot(0) must fail")
 	}
 	g.End(KindBatch)
 	release, err := g.BeginSlot(Counted)

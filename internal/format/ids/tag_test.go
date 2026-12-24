@@ -11,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
@@ -49,28 +50,28 @@ func TestParseTagAndOptionalTag(t *testing.T) {
 	invalid := []struct {
 		raw  string
 		kind ids.TagErrorKind
-		pos  int
+		pos  opt.Val[int]
 		size int
 	}{
-		{"", ids.TagErrEmpty, 0, 0},
-		{".", ids.TagErrEmptySegment, 0, 1},
-		{".a", ids.TagErrEmptySegment, 0, 2},
-		{"a.", ids.TagErrEmptySegment, 1, 2},
-		{"a..b", ids.TagErrEmptySegment, 2, 4},
-		{"A", ids.TagErrUppercase, 0, 1},
-		{"checkout.CreateOrder", ids.TagErrUppercase, 9, 20},
-		{"a b", ids.TagErrInvalidByte, 1, 3},
-		{"a/b", ids.TagErrInvalidByte, 1, 3},
-		{"a:b", ids.TagErrInvalidByte, 1, 3},
-		{"あ", ids.TagErrInvalidByte, 0, len("あ")},
-		{strings.Repeat("a", ids.TagMaxBytes+1), ids.TagErrTooLong, 0, ids.TagMaxBytes + 1},
-		{strings.TrimSuffix(strings.Repeat("a.", ids.TagMaxSegments+1), "."), ids.TagErrTooManySegments, 2*ids.TagMaxSegments - 1, 2*ids.TagMaxSegments + 1},
+		{"", ids.TagErrEmpty, opt.None[int](), 0},
+		{".", ids.TagErrEmptySegment, opt.Some(0), 1},
+		{".a", ids.TagErrEmptySegment, opt.Some(0), 2},
+		{"a.", ids.TagErrEmptySegment, opt.Some(1), 2},
+		{"a..b", ids.TagErrEmptySegment, opt.Some(2), 4},
+		{"A", ids.TagErrUppercase, opt.Some(0), 1},
+		{"checkout.CreateOrder", ids.TagErrUppercase, opt.Some(9), 20},
+		{"a b", ids.TagErrInvalidByte, opt.Some(1), 3},
+		{"a/b", ids.TagErrInvalidByte, opt.Some(1), 3},
+		{"a:b", ids.TagErrInvalidByte, opt.Some(1), 3},
+		{"あ", ids.TagErrInvalidByte, opt.Some(0), len("あ")},
+		{strings.Repeat("a", ids.TagMaxBytes+1), ids.TagErrTooLong, opt.None[int](), ids.TagMaxBytes + 1},
+		{strings.TrimSuffix(strings.Repeat("a.", ids.TagMaxSegments+1), "."), ids.TagErrTooManySegments, opt.Some(2*ids.TagMaxSegments - 1), 2*ids.TagMaxSegments + 1},
 	}
 	for _, tc := range invalid {
 		if got, err := ids.ParseTag(tc.raw); err == nil {
 			t.Errorf("ParseTag(%q) succeeded with %q, want error", tc.raw, got)
 		} else if te, ok := errors.AsType[*ids.TagError](err); !ok || te.Kind != tc.kind || te.Pos != tc.pos || te.Size != tc.size {
-			t.Errorf("ParseTag(%q) err = %#v, want TagError{Kind:%d Pos:%d Size:%d}", tc.raw, err, tc.kind, tc.pos, tc.size)
+			t.Errorf("ParseTag(%q) err = %#v, want TagError{Kind:%d Pos:%v Size:%d}", tc.raw, err, tc.kind, tc.pos, tc.size)
 		}
 		if tc.raw != "" {
 			if got, err := ids.ParseOptionalTag(tc.raw); err == nil {

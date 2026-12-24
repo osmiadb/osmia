@@ -191,6 +191,26 @@ func TestWalkQueryRelations(t *testing.T) {
 			},
 		},
 		{
+			name: "cte of one subquery does not leak to a sibling subquery",
+			sql:  "SELECT * FROM system.queries WHERE EXISTS (WITH u AS (SELECT * FROM system.queries) SELECT * FROM u) AND EXISTS (SELECT * FROM u)",
+			want: []seenRef{
+				{name: "system.queries", isCTE: false},
+				{name: "system.queries", isCTE: false},
+				{name: "u", isCTE: true},
+				{name: "u", isCTE: false},
+			},
+		},
+		{
+			name: "cte of a subquery does not leak to a later union branch",
+			sql:  "SELECT * FROM system.queries WHERE EXISTS (WITH u AS (SELECT * FROM system.queries) SELECT * FROM u) UNION ALL SELECT * FROM u",
+			want: []seenRef{
+				{name: "system.queries", isCTE: false},
+				{name: "system.queries", isCTE: false},
+				{name: "u", isCTE: true},
+				{name: "u", isCTE: false},
+			},
+		},
+		{
 			name:      "table function reported",
 			sql:       "SELECT * FROM system.queries, unnest(ARRAY[1]) AS u",
 			want:      []seenRef{{name: "system.queries", isCTE: false}},

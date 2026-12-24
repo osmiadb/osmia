@@ -63,6 +63,8 @@ func TestIsSystemBypassOnlyQuery(t *testing.T) {
 		{"limit subquery user table", "SELECT * FROM system.queries LIMIT (SELECT count(*) FROM user_t)", false},
 		{"cte shadowed by user table in subquery", "WITH q AS (SELECT * FROM system.queries) SELECT * FROM q WHERE EXISTS (WITH q AS (SELECT * FROM user_t) SELECT * FROM q)", false},
 		{"cte shadowed by bypass view in subquery", "WITH q AS (SELECT * FROM system.queries) SELECT * FROM q WHERE EXISTS (WITH q AS (SELECT * FROM system.queries) SELECT * FROM q)", true},
+		{"cte of one subquery not visible to sibling subquery", "SELECT * FROM system.queries WHERE EXISTS (WITH u AS (SELECT * FROM system.queries) SELECT * FROM u) AND EXISTS (SELECT * FROM u)", false},
+		{"cte of a subquery not visible to later union branch", "SELECT * FROM system.queries WHERE EXISTS (WITH u AS (SELECT * FROM system.queries) SELECT * FROM u) UNION ALL SELECT * FROM u", false},
 		{"table function with bypass view", "SELECT * FROM system.queries, unnest(ARRAY[1]) AS u", false},
 		{"table function only", "SELECT * FROM unnest(ARRAY[1]) AS u", false},
 		{"unused cte referencing user table", "WITH u AS (SELECT * FROM user_t) SELECT * FROM system.queries", false},

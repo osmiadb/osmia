@@ -131,10 +131,10 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 }
 
 func beginQuerySlot(slots *slotgate.Gate, mode slotgate.Admission) (func(), error) {
-	if mode == slotgate.Bypass {
+	switch mode {
+	case slotgate.Bypass:
 		return slots.BeginSlot(slotgate.Bypass)
-	}
-	if mode == slotgate.Counted {
+	case slotgate.Counted:
 		if err := slots.Begin(slotgate.KindQuery); err != nil {
 			return nil, err
 		}

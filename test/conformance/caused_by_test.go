@@ -509,8 +509,8 @@ func TestCausedByWritesMaxLimit(t *testing.T) {
 				sqlStep(createWide()),
 				sqlStep("CREATE STREAM src (n INT64)"),
 				sqlStep("CREATE STREAM dst (n INT64)"),
-				sqlStep("CREATE CONSUMER w1 ON src WITH (ack_wait = '5 minutes')"),
-				sqlStep("CREATE CONSUMER w2 ON src WITH (ack_wait = '5 minutes')"),
+				sqlStep("CREATE CONSUMER w1 ON src WITH (ack_wait = '1 hour')"),
+				sqlStep("CREATE CONSUMER w2 ON src WITH (ack_wait = '1 hour')"),
 			)
 			sz := measureStringKeyTable(t, s, cl, "wide")
 			cl.batch(t, sqlStep("EMIT INTO src (n) VALUES (1), (2)"))
@@ -526,30 +526,43 @@ func TestCausedByWritesMaxLimit(t *testing.T) {
 				r1w2 = m2[1].GetReceipt()
 			}
 
-			// Binary search the exact padding byte budget where dry_run flips to TX_TOO_LARGE(limit="writes").
-			probe := func(emits int, settle1, settle2 string) int {
-				lo, hi := maxTxWriteBytes-4096, maxTxWriteBytes
+			// fits reports whether a dry run with the given padding byte budget
+			// stays within WritesMax. A dry run over the budget must fail with
+			// TX_TOO_LARGE(limit="writes"); any other failure stops the test.
+			fits := func(budget, emits int, settle1, settle2 string) bool {
+				ids := idsOfSize(t, "p", budget, func(id string) int {
+					_, all := sz.rowBytes(id)
+					return all
+				})
+				steps := []*osmiav1.SqlStep{
+					sqlStep(insertWide(ids)),
+					sqlStep("ACK ON w1 $p1", stringValue(settle1)),
+				}
+				if settle2 == r1w2 {
+					steps = append(steps, sqlStep("ACK ON w2 $p1", stringValue(settle2)))
+				} else {
+					steps = append(steps, sqlStep("ACK ON w1 $p1", stringValue(settle2)))
+				}
+				for range emits {
+					steps = append(steps, sqlStep("EMIT INTO dst (n) VALUES (1)"))
+				}
+				req := inTenant("", steps...)
+				req.DryRun = true
+				got := cl.executeTx(t, req)
+				if got.code == 0 {
+					return true
+				}
+				if got.code != connect.CodeResourceExhausted || got.reason != "TX_TOO_LARGE" || got.metadata["limit"] != "writes" {
+					t.Fatalf("dry run at budget %d = %+v, want commit or TX_TOO_LARGE limit=writes", budget, got)
+				}
+				return false
+			}
+			// largest binary searches [lo, hi] for the largest budget that fits
+			// when both settlements are of one event.
+			largest := func(lo, hi, emits int) int {
 				for lo < hi {
 					mid := lo + (hi-lo+1)/2
-					ids := idsOfSize(t, "p", mid, func(id string) int {
-						_, all := sz.rowBytes(id)
-						return all
-					})
-					steps := []*osmiav1.SqlStep{
-						sqlStep(insertWide(ids)),
-						sqlStep("ACK ON w1 $p1", stringValue(settle1)),
-					}
-					if settle2 == r1w2 {
-						steps = append(steps, sqlStep("ACK ON w2 $p1", stringValue(settle2)))
-					} else {
-						steps = append(steps, sqlStep("ACK ON w1 $p1", stringValue(settle2)))
-					}
-					for range emits {
-						steps = append(steps, sqlStep("EMIT INTO dst (n) VALUES (1)"))
-					}
-					req := inTenant("", steps...)
-					req.DryRun = true
-					if got := cl.executeTx(t, req); got.code == 0 {
+					if fits(mid, emits, r1w1, r1w2) {
 						lo = mid
 					} else {
 						hi = mid - 1
@@ -557,19 +570,24 @@ func TestCausedByWritesMaxLimit(t *testing.T) {
 				}
 				return lo
 			}
+			// checkDistinct fails unless want is the largest budget that fits
+			// when the settlements are of two events.
+			checkDistinct := func(want, emits int) {
+				if !fits(want, emits, r1w1, r2w1) {
+					t.Fatalf("%d emits: distinct settlements do not fit budget %d", emits, want)
+				}
+				if fits(want+1, emits, r1w1, r2w1) {
+					t.Fatalf("%d emits: distinct settlements fit budget %d, want at most %d", emits, want+1, want)
+				}
+			}
 
 			// One emit: 2 distinct event IDs cost 18 bytes more than 1 distinct event ID (settled twice).
-			dup1 := probe(1, r1w1, r1w2)
-			dist1 := probe(1, r1w1, r2w1)
-			if gap := dup1 - dist1; gap != 18 {
-				t.Fatalf("1 emit gap (dup - distinct) = %d, want 18", gap)
-			}
-			// Two emits: gap doubles to 36 bytes (2 * 18).
-			dup2 := probe(2, r1w1, r1w2)
-			dist2 := probe(2, r1w1, r2w1)
-			if gap := dup2 - dist2; gap != 36 {
-				t.Fatalf("2 emits gap (dup - distinct) = %d, want 36", gap)
-			}
+			dup1 := largest(maxTxWriteBytes-4096, maxTxWriteBytes, 1)
+			checkDistinct(dup1-18, 1)
+			// Two emits: the gap doubles to 36 bytes (2 * 18).
+			dup2 := largest(dup1-512, dup1, 2)
+			dist2 := dup2 - 36
+			checkDistinct(dist2, 2)
 
 			// Confirm +1 byte past dist2 fails on a real non-dry-run ExecuteTx with TX_TOO_LARGE(limit="writes").
 			ids := idsOfSize(t, "f", dist2+1, func(id string) int {

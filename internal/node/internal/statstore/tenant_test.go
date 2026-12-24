@@ -243,6 +243,11 @@ func TestTenantStatsPreApplyHandoffAndStaleTerm(t *testing.T) {
 	if !ok {
 		t.Fatal("expected active tenant leader term")
 	}
+	// Close background tasks before calling ensureLoadedFromView directly so
+	// test-bgfree synchronous wakes cannot race with the direct assertion.
+	if err := ts.coord.CloseShard(ts.id); err != nil {
+		t.Fatal(err)
+	}
 	ts.coord.OnSteppedDown(ts.id)
 	ts.coord.OnBecameLeader(ts.id)
 	st.mu.Lock()
@@ -557,6 +562,11 @@ func TestTenantStatsLoadReloadsAfterConcurrentPurge(t *testing.T) {
 	ts.ex.RunUntilQuiet()
 	ts.waitPostApply()
 
+	// Close background tasks before re-electing so test-bgfree synchronous
+	// wakes cannot load the new term before preView is tested.
+	if err := ts.coord.CloseShard(ts.id); err != nil {
+		t.Fatal(err)
+	}
 	// Re-elect a fresh unloaded term and capture a view BEFORE the purge applies.
 	ts.coord.OnSteppedDown(ts.id)
 	ts.coord.OnBecameLeader(ts.id)

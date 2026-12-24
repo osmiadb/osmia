@@ -152,6 +152,9 @@ func postfixDefaultIdent(e *syntax.Fold) *syntax.Ident {
 		return e.Steps[last].Name
 	case syntax.OpProject:
 		if last == 0 {
+			if len(ref.Parts) == 0 {
+				return nil
+			}
 			return ref.Parts[len(ref.Parts)-1]
 		}
 		return e.Steps[last-1].Name

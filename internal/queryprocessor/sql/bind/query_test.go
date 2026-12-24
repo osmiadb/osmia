@@ -599,3 +599,57 @@ func TestExprStoredKeepsNameID(t *testing.T) {
 		t.Errorf("Stored() kept (name=%q, nameID=%q), want (%q, %q)", stored.name, stored.nameID.String(), x.name, x.nameID.String())
 	}
 }
+
+func TestSelectItemOutputName(t *testing.T) {
+	firstItem := func(t *testing.T, sql string) *syntax.SelectItem {
+		t.Helper()
+		p, err := syntax.Parse(sql)
+		if err != nil {
+			t.Fatalf("parse %q: %v", sql, err)
+		}
+		return p.Statement.(*syntax.Query).Selects[0].Items[0]
+	}
+	cases := []struct {
+		name   string
+		item   *syntax.SelectItem
+		want   string
+		wantOK bool
+	}{
+		{name: "nil item", item: nil},
+		{name: "unqualified star", item: firstItem(t, "SELECT * FROM t")},
+		{name: "qualified star", item: firstItem(t, "SELECT t.* FROM t")},
+		{name: "explicit alias on expression", item: firstItem(t, "SELECT 1 + 2 AS total FROM t"), want: "total", wantOK: true},
+		{name: "explicit alias overrides column", item: firstItem(t, "SELECT id AS renamed FROM t"), want: "renamed", wantOK: true},
+		{name: "unqualified identifier", item: firstItem(t, "SELECT sh FROM t"), want: "sh", wantOK: true},
+		{name: "qualified identifier", item: firstItem(t, "SELECT s.sh FROM t AS s"), want: "sh", wantOK: true},
+		{name: "postfix field", item: firstItem(t, "SELECT (s).sh FROM t AS s"), want: "sh", wantOK: true},
+		{name: "postfix project direct", item: firstItem(t, "SELECT s.sh.(label) FROM t AS s"), want: "sh", wantOK: true},
+		{name: "postfix field then project", item: firstItem(t, "SELECT (s).sh.(label) FROM t AS s"), want: "sh", wantOK: true},
+		{name: "postfix index then field", item: firstItem(t, "SELECT s.arr[0].sh FROM t AS s")},
+		{name: "postfix json", item: firstItem(t, "SELECT s.doc->'k' FROM t AS s")},
+		{name: "unnamed arithmetic", item: firstItem(t, "SELECT 1 + 2 FROM t")},
+		{name: "unnamed call", item: firstItem(t, "SELECT lower('A') FROM t")},
+		{name: "nil expr without alias", item: &syntax.SelectItem{}},
+		{name: "empty column ref", item: &syntax.SelectItem{Expr: &syntax.ColumnRef{}}},
+		{name: "fold with non-column first", item: &syntax.SelectItem{Expr: &syntax.Fold{
+			First: &syntax.Literal{Kind: syntax.LiteralInt, Text: syntax.NewLiteralText("1")},
+			Steps: []syntax.Step{{Op: syntax.OpField, Name: &syntax.Ident{Name: "sh"}}},
+		}}},
+		{name: "postfix field with nil name", item: &syntax.SelectItem{Expr: &syntax.Fold{
+			First: &syntax.ColumnRef{Parts: []*syntax.Ident{{Name: "s"}}},
+			Steps: []syntax.Step{{Op: syntax.OpField}},
+		}}},
+		{name: "postfix project with empty column ref", item: &syntax.SelectItem{Expr: &syntax.Fold{
+			First: &syntax.ColumnRef{},
+			Steps: []syntax.Step{{Op: syntax.OpProject}},
+		}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := SelectItemOutputName(tc.item)
+			if got != tc.want || ok != tc.wantOK {
+				t.Fatalf("SelectItemOutputName = (%q, %t), want (%q, %t)", got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}

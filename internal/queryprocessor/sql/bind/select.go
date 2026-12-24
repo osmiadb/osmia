@@ -18,6 +18,38 @@ type selectItemsResult struct {
 	deferred []deferredParam
 }
 
+// SelectItemOutputName returns the explicit alias or default output column name
+// of item, or ("", false) when item is nil, a star item, or unnamed.
+func SelectItemOutputName(item *syntax.SelectItem) (string, bool) {
+	id := selectItemOutputIdent(item)
+	if id == nil {
+		return "", false
+	}
+	return id.Name, true
+}
+
+func selectItemOutputIdent(item *syntax.SelectItem) *syntax.Ident {
+	if item == nil || item.Star {
+		return nil
+	}
+	if item.Alias != nil {
+		return item.Alias
+	}
+	return exprDefaultIdent(item.Expr)
+}
+
+func exprDefaultIdent(expr syntax.Expr) *syntax.Ident {
+	switch e := expr.(type) {
+	case *syntax.ColumnRef:
+		if len(e.Parts) > 0 && e.Parts[len(e.Parts)-1] != nil {
+			return e.Parts[len(e.Parts)-1]
+		}
+	case *syntax.Fold:
+		return postfixDefaultIdent(e)
+	}
+	return nil
+}
+
 // selectItems checks the items of a SELECT in the scope sc. It returns the
 // columns of the result, the expression of each column, the items with AS by
 // the name that AS gives, and any bare '?' items deferred for UNION or
@@ -71,14 +103,22 @@ func (b queryBinder) selectItems(list []*syntax.SelectItem, sc *scope) (selectIt
 				return selectItemsResult{}, typerule.Mismatch(item.Expr.Pos(), dberr.Sprintf("the value of the parameter does not give its whole type: an empty Array or Map, or a Struct, whose fields have no names, takes its type from a column, and the item of the SELECT has none"))
 			}
 		}
-		name, nameID := x.name, x.nameID
-		if item.Alias != nil {
-			if err := types.CheckOutputName(item.Alias.Name, item.Alias.Quoted); err != nil {
-				return selectItemsResult{}, err
-			}
-			name, nameID = item.Alias.Name, dberr.IdentOf(item.Alias)
-			if res.aliases[name] == nil {
-				res.aliases[name] = x
+		var name string
+		var nameID dberr.Ident
+		if id := selectItemOutputIdent(item); id != nil {
+			name = id.Name
+			if item.Alias != nil {
+				if err := types.CheckOutputName(id.Name, id.Quoted); err != nil {
+					return selectItemsResult{}, err
+				}
+				nameID = dberr.IdentOf(id)
+				if res.aliases[name] == nil {
+					res.aliases[name] = x
+				}
+			} else if x.nameID != (dberr.Ident{}) {
+				nameID = x.nameID
+			} else {
+				nameID = dberr.IdentOf(id)
 			}
 		}
 		res.cols = append(res.cols, Column{Name: name, Type: x.typ})

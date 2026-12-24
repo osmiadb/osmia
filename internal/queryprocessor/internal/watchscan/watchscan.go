@@ -496,7 +496,7 @@ func (w *privilegeWalker) walkSelect(sel *syntax.Select, outerRels []survivingRe
 			}
 			orderAliases[it.Alias.Name] = struct{}{}
 		}
-		if name, ok := selectItemOutputName(it); ok {
+		if name, ok := bind.SelectItemOutputName(it); ok {
 			if outCols == nil {
 				outCols = map[string]struct{}{}
 			}
@@ -538,48 +538,6 @@ func relMatchesQualifier(rel survivingRel, name *syntax.ObjectName) bool {
 		return rel.alias == name.Name.Name
 	}
 	return rel.object == name.Name.Name
-}
-
-func selectItemOutputName(it *syntax.SelectItem) (string, bool) {
-	if it.Alias != nil {
-		return it.Alias.Name, true
-	}
-	switch e := it.Expr.(type) {
-	case *syntax.ColumnRef:
-		if len(e.Parts) > 0 && e.Parts[len(e.Parts)-1] != nil {
-			return e.Parts[len(e.Parts)-1].Name, true
-		}
-	case *syntax.Fold:
-		ref, ok := e.First.(*syntax.ColumnRef)
-		if !ok || len(e.Steps) == 0 {
-			return "", false
-		}
-		last := len(e.Steps) - 1
-		for i := range last {
-			if e.Steps[i].Op != syntax.OpField {
-				return "", false
-			}
-		}
-		switch e.Steps[last].Op {
-		case syntax.OpField:
-			if e.Steps[last].Name != nil {
-				return e.Steps[last].Name.Name, true
-			}
-		case syntax.OpProject:
-			if last == 0 {
-				if len(ref.Parts) > 0 && ref.Parts[len(ref.Parts)-1] != nil {
-					return ref.Parts[len(ref.Parts)-1].Name, true
-				}
-			} else if e.Steps[last-1].Name != nil {
-				return e.Steps[last-1].Name.Name, true
-			}
-		case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
-			syntax.OpEq, syntax.OpNe, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
-			syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex:
-			return "", false
-		}
-	}
-	return "", false
 }
 
 type eventTableKind uint8

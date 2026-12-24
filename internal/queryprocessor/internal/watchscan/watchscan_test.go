@@ -96,9 +96,19 @@ func newTestCat(t *testing.T) testCat {
 	if _, err := local.AddLink(catalog.NewLink(shName, []catalog.ColumnID{2}, shared.ID, pub, sharedName, false, 0)); err != nil {
 		t.Fatal(err)
 	}
+	for _, ln := range []string{"version", "ev_col", "msg", "_event_id", "_seq", "_receipt", "_state", "_scheduled_at", "unnest", "b"} {
+		lname, err := types.ParseName("link", ln)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := local.AddLink(catalog.NewLink(lname, []catalog.ColumnID{2}, shared.ID, pub, sharedName, false, 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	st := catalog.NewStream(20)
 	_, _ = st.Schema.AddColumn("shared_id", i64)
+	_, _ = st.Schema.AddColumn("ev_col", i64)
 	if _, err := st.Schema.AddLink(catalog.NewLink(shName, []catalog.ColumnID{1}, shared.ID, pub, sharedName, false, 0)); err != nil {
 		t.Fatal(err)
 	}
@@ -648,6 +658,109 @@ func TestSurvivingSelectPrivileges(t *testing.T) {
 			sql:  "SELECT 1 FROM local AS gone WHERE EXISTS (SELECT 1 FROM dead_letters(gone) WHERE gone.sh.label = 'a')",
 			want: []string{
 				mustTarget(authz.TableTarget, pub, "local"),
+			},
+		},
+		{
+			name: "system view column shadows outer link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM system.server WHERE version = 'x')",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+			},
+		},
+		{
+			name: "stream user and system columns shadow outer links",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM s WHERE ev_col = 1 AND _event_id = 1)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.StreamTarget, pub, "s"),
+			},
+		},
+		{
+			name: "queue user and system columns shadow outer links",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM q WHERE msg = 'a' AND _seq = 1)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.QueueTarget, pub, "q"),
+			},
+		},
+		{
+			name: "consumer dead_letters user and system columns shadow outer links",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM dead_letters(c) WHERE ev_col = 1 AND _event_id = 1)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.ConsumerTarget, pub, "c"),
+			},
+		},
+		{
+			name: "scheduled_events user and system columns shadow outer links",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM scheduled_events(q) WHERE msg = 'a' AND _receipt = 'r')",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.QueueTarget, pub, "q"),
+			},
+		},
+		{
+			name: "unsettled_events user and system columns shadow outer links",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM unsettled_events(q) WHERE msg = 'a' AND _state = 's')",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.QueueTarget, pub, "q"),
+			},
+		},
+		{
+			name: "schedule dead_letters system column shadows outer link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM dead_letters(sched) WHERE _scheduled_at = 't')",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.ScheduleTarget, pub, "sched"),
+			},
+		},
+		{
+			name: "unaliased unnest default name shadows outer link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM unnest(ARRAY[1]) WHERE unnest = 1)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+			},
+		},
+		{
+			name: "cte qualified star exposes only matching relation column",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (WITH c AS (SELECT a.* FROM plain AS a, unnest(ARRAY[1]) AS b) SELECT 1 FROM c WHERE sh = 1)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "plain"),
+			},
+		},
+		{
+			name: "cte qualified star does not expose non-matching relation column",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (WITH c AS (SELECT a.* FROM plain AS a, unnest(ARRAY[1]) AS b) SELECT 1 FROM c WHERE b = 1)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "plain"),
+				mustTarget(authz.TableTarget, pub, "shared"),
+			},
+		},
+		{
+			name: "cte postfix field output name shadows outer link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (WITH c AS (SELECT (s).sh FROM structy AS s) SELECT 1 FROM c WHERE sh = 1)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "structy"),
+			},
+		},
+		{
+			name: "cte postfix project output name shadows outer link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (WITH c AS (SELECT s.sh.(label) FROM structy AS s) SELECT 1 FROM c WHERE sh = 1)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "structy"),
+			},
+		},
+		{
+			name: "cte postfix field then project output name shadows outer link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (WITH c AS (SELECT (s).sh.(label) FROM structy AS s) SELECT 1 FROM c WHERE sh = 1)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "structy"),
 			},
 		},
 	}

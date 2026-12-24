@@ -394,8 +394,6 @@ func (k *Stage) First(w *kvcache.Window) Step[opt.Val[commitrequest.KeyValue]] {
 	return Ready(opt.Some(kv))
 }
 
-func compareEntry(e commitrequest.KeyValue, key []byte) int { return bytes.Compare(e.Key, key) }
-
 // Put writes value at key in the staged diff. A fresh key is one that no
 // state has. A key that the run deleted before is not fresh.
 func (k *Stage) Put(key, value []byte, fresh bool) {
@@ -473,11 +471,47 @@ func (k *Stage) Deletes(key []byte) bool {
 	return in && !d.value.IsSome()
 }
 
+// OverlayView holds a point-in-time sorted snapshot of a Stage's diff so
+// callers overlaying many spans avoid re-sorting diff per span. It is valid
+// only until the Stage is next mutated.
+type OverlayView struct {
+	stage   *Stage
+	entries []diffEntry
+}
+
+type diffEntry struct {
+	key   []byte
+	value opt.Val[[]byte]
+}
+
+// OverlayView returns an OverlayView reflecting the Stage's current staged
+// writes and range truncations.
+func (k *Stage) OverlayView() OverlayView {
+	if len(k.diff) == 0 {
+		return OverlayView{stage: k}
+	}
+	keys := slices.Sorted(maps.Keys(k.diff))
+	entries := make([]diffEntry, len(keys))
+	for i, key := range keys {
+		entries[i] = diffEntry{key: []byte(key), value: k.diff[key].value}
+	}
+	return OverlayView{stage: k, entries: entries}
+}
+
+func (v OverlayView) isTruncated(key []byte) bool {
+	for _, t := range v.stage.truncated {
+		if t.span.Contains(key) {
+			return true
+		}
+	}
+	return false
+}
+
 // Overlay returns raw, the first keys of span in the state, as the Stage
 // changes them: with deleted keys omitted and staged puts applied. When more
 // is true, keys added after the last key of raw are omitted.
-func (k *Stage) Overlay(span keyspace.Span, raw []commitrequest.KeyValue, more bool) (entries []commitrequest.KeyValue) {
-	if len(k.diff) == 0 && len(k.truncated) == 0 {
+func (v OverlayView) Overlay(span keyspace.Span, raw []commitrequest.KeyValue, more bool) (entries []commitrequest.KeyValue) {
+	if len(v.stage.diff) == 0 && len(v.stage.truncated) == 0 {
 		return raw
 	}
 	var upper []byte
@@ -486,40 +520,44 @@ func (k *Stage) Overlay(span keyspace.Span, raw []commitrequest.KeyValue, more b
 	} else {
 		upper = span.End
 	}
-	isTrunc := func(key []byte) bool {
-		for _, t := range k.truncated {
-			if t.span.Contains(key) {
-				return true
-			}
-		}
-		return false
-	}
+	ei, _ := slices.BinarySearchFunc(v.entries, span.Start, func(e diffEntry, target []byte) int {
+		return bytes.Compare(e.key, target)
+	})
 	for _, e := range raw {
-		if d, in := k.diff[string(e.Key)]; in {
-			if v, ok := d.value.Get(); ok {
-				entries = append(entries, commitrequest.KeyValue{Key: e.Key, Value: v})
+		for ei < len(v.entries) && bytes.Compare(v.entries[ei].key, e.Key) < 0 && bytes.Compare(v.entries[ei].key, upper) < 0 {
+			if val, ok := v.entries[ei].value.Get(); ok {
+				entries = append(entries, commitrequest.KeyValue{Key: v.entries[ei].key, Value: val})
 			}
+			ei++
+		}
+		if ei < len(v.entries) && bytes.Equal(v.entries[ei].key, e.Key) {
+			if val, ok := v.entries[ei].value.Get(); ok {
+				entries = append(entries, commitrequest.KeyValue{Key: e.Key, Value: val})
+			}
+			ei++
 			continue
 		}
-		if !isTrunc(e.Key) {
+		if !v.isTruncated(e.Key) {
 			entries = append(entries, e)
 		}
 	}
-	for _, key := range slices.Sorted(maps.Keys(k.diff)) {
-		v, ok := k.diff[key].value.Get()
-		if !ok {
-			continue
+	for ei < len(v.entries) && bytes.Compare(v.entries[ei].key, upper) < 0 {
+		if val, ok := v.entries[ei].value.Get(); ok {
+			entries = append(entries, commitrequest.KeyValue{Key: v.entries[ei].key, Value: val})
 		}
-		kb := []byte(key)
-		if bytes.Compare(kb, span.Start) < 0 || bytes.Compare(kb, upper) >= 0 {
-			continue
-		}
-		i, found := slices.BinarySearchFunc(entries, kb, compareEntry)
-		if !found {
-			entries = slices.Insert(entries, i, commitrequest.KeyValue{Key: kb, Value: v})
-		}
+		ei++
 	}
 	return entries
+}
+
+// Overlay returns raw, the first keys of span in the state, as the Stage
+// changes them: with deleted keys omitted and staged puts applied. When more
+// is true, keys added after the last key of raw are omitted.
+func (k *Stage) Overlay(span keyspace.Span, raw []commitrequest.KeyValue, more bool) []commitrequest.KeyValue {
+	if len(k.diff) == 0 && len(k.truncated) == 0 {
+		return raw
+	}
+	return k.OverlayView().Overlay(span, raw, more)
 }
 
 // Mutations returns the staged mutations: truncated ranges first, then key

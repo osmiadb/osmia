@@ -17,9 +17,17 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-// maxCompletedEvictPerExpire bounds the number of 0x26 completed_event records
-// that one ConsumerExpire commit deletes.
-const maxCompletedEvictPerExpire = 256
+const (
+	// maxCompletedEvictPerExpire bounds the number of 0x26 completed_event
+	// records that one ConsumerExpire commit deletes.
+	maxCompletedEvictPerExpire = 256
+	// maxCompletedBucketScanInitial caps the initial key window requested per
+	// bucket when discovering tenants and records in one preload round.
+	maxCompletedBucketScanInitial = 1024
+	// maxCompletedBucketScan caps the key window after doubling when a bucket
+	// contains many small tenants.
+	maxCompletedBucketScan = 4096
+)
 
 // completedEvictCause distinguishes size-limit eviction from age/disabled
 // eviction for scene reporting.
@@ -29,6 +37,19 @@ const (
 	completedEvictSize completedEvictCause = iota + 1
 	completedEvictAge
 )
+
+type evictMode uint8
+
+const (
+	evictModeExpire evictMode = iota + 1
+	evictModeSizeOnly
+)
+
+type evictSingleTenant struct {
+	tenant    keyspace.Tenant
+	counts    consumerkey.CompletedCounts
+	countsKey []byte
+}
 
 // consumerCompleted is the stateless helper that maintains 0x26 completed_event
 // records and their tenant-ID-free bucketed age index (0x10/0x11) inside a
@@ -536,7 +557,11 @@ func (cc *consumerCompleted) record(c *runConsumer, t *runCTenant, eventID [16]b
 	}
 	c.completedRecorded++
 	if sCounts.SizeBytes > c.def.CompletedMaxSizeBytes {
-		if _, ab, ok := cc.enforceSize(c, &sCounts, commitrequest.MaxCompletedEvictPerSettle, kvstage.DefaultWindow).Unwrap(); !ok {
+		only := opt.None[evictSingleTenant]()
+		if tCounts.Count == sCounts.Count {
+			only = opt.Some(evictSingleTenant{tenant: t.tenant, counts: tCounts, countsKey: countsKey})
+		}
+		if _, ab, ok := cc.enforceSize(c, &sCounts, commitrequest.MaxCompletedEvictPerSettle, only).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
 	}
@@ -562,68 +587,18 @@ func (cc *consumerCompleted) expire(c *runConsumer, limit int) kvstage.Step[stru
 	if sCounts.Count == 0 {
 		return kvstage.Ready(struct{}{})
 	}
-	hint := max(kvstage.DefaultWindow, limit+1)
-	rem := limit
-	maxAge := c.def.CompletedMaxAgeMicros
-	if maxAge == 0 {
-		for sCounts.Count > 0 {
-			if rem == 0 {
-				cc.core.setMore(true)
-				return kvstage.Ready(struct{}{})
-			}
-			if _, ab, ok := cc.evictOldest(c, &sCounts, completedEvictAge, hint).Unwrap(); !ok {
-				return ab.Into[struct{}]()
-			}
-			rem--
-		}
-		return kvstage.Ready(struct{}{})
-	}
-	if cc.core.now >= ids.EpochMicros(math.MinInt64).Add(maxAge) {
-		cutoff := cc.core.now.Sub(maxAge)
-		for sCounts.Count > 0 {
-			oldest, ok := sCounts.OldestCompletedAt.Get()
-			if !ok {
-				return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has %d completed_event records and no oldest timestamp", c.id, sCounts.Count))
-			}
-			if oldest > cutoff {
-				if oldest <= ids.EpochMicros(math.MaxInt64).Sub(maxAge) {
-					cc.core.leave(DeadlineCompletedAge, oldest.Add(maxAge))
-				}
-				break
-			}
-			if rem == 0 {
-				cc.core.setMore(true)
-				return kvstage.Ready(struct{}{})
-			}
-			if _, ab, ok := cc.evictOldest(c, &sCounts, completedEvictAge, hint).Unwrap(); !ok {
-				return ab.Into[struct{}]()
-			}
-			rem--
-		}
-	}
-	_, ab, ok = cc.enforceSize(c, &sCounts, rem, hint).Unwrap()
-	if !ok {
+	if _, ab, ok := cc.evictBatch(c, &sCounts, limit, evictModeExpire, opt.None[evictSingleTenant]()).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
 	return kvstage.Ready(struct{}{})
 }
 
 // enforceSize deletes oldest 0x26 records until sCounts.SizeBytes <=
-// CompletedMaxSizeBytes or sCounts.Count == 0, deleting at most limit records
-// and calling setMore(true) if excess bytes remain.
-func (cc *consumerCompleted) enforceSize(c *runConsumer, sCounts *consumerkey.CompletedCounts, limit, hint int) kvstage.Step[int] {
-	evicted := 0
-	for sCounts.Count > 0 && sCounts.SizeBytes > c.def.CompletedMaxSizeBytes {
-		if evicted == limit {
-			cc.core.setMore(true)
-			return kvstage.Ready(evicted)
-		}
-		if _, ab, ok := cc.evictOldest(c, sCounts, completedEvictSize, hint).Unwrap(); !ok {
-			return ab.Into[int]()
-		}
-		evicted++
-	}
-	return kvstage.Ready(evicted)
+// CompletedMaxSizeBytes or sCounts.Count == 0, deleting at most limit records.
+// When excess bytes remain after hitting limit, it sets More=true and leaves a
+// due deadline at now so consumerupkeep wakes ConsumerExpire immediately.
+func (cc *consumerCompleted) enforceSize(c *runConsumer, sCounts *consumerkey.CompletedCounts, limit int, only opt.Val[evictSingleTenant]) kvstage.Step[int] {
+	return cc.evictBatch(c, sCounts, limit, evictModeSizeOnly, only)
 }
 
 // clearTenant erases every 0x26 key belonging to tn for c (via ClearRange on
@@ -713,128 +688,9 @@ func (cc *consumerCompleted) clearTenant(c *runConsumer, tn keyspace.Tenant) kvs
 	return kvstage.Ready(struct{}{})
 }
 
-// evictOldest removes the globally oldest 0x26 record on the shard by reading
-// the first 0x10 bucket age entry and finding that bucket's oldest tenant
-// record.
-func (cc *consumerCompleted) evictOldest(c *runConsumer, sCounts *consumerkey.CompletedCounts, cause completedEvictCause, hint int) kvstage.Step[struct{}] {
-	ageOpt, ab, ok := cc.firstLive(consumerkey.CompletedBucketAgeSpan(c.id), hint).Unwrap()
-	if !ok {
-		return ab.Into[struct{}]()
-	}
-	ageKV, found := ageOpt.Get()
-	if !found {
-		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has %d completed_event records on the shard and no 0x10 bucket age entry", c.id, sCounts.Count))
-	}
-	_, bucketOldestAt, bucketID, err := consumerkey.DecodeCompletedBucketAgeKey(ageKV.Key)
-	if err != nil {
-		return kvstage.Fault[struct{}](err)
-	}
-	info, ab, ok := cc.bucketOldestTenant(c, bucketID).Unwrap()
-	if !ok {
-		return ab.Into[struct{}]()
-	}
-	if !info.found {
-		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has 0x10 entry for bucket %d with no tenant records", c.id, bucketID))
-	}
-	if info.bestOldest != bucketOldestAt {
-		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d bucket %d 0x10 oldest time %d does not match tenant oldest time %d", c.id, bucketID, bucketOldestAt, info.bestOldest))
-	}
-	timeSpan, err := consumerkey.CompletedByTimeSpan(c.id, info.bestTenant)
-	if err != nil {
-		return kvstage.Fault[struct{}](err)
-	}
-	timeOpt, ab, ok := cc.firstLive(timeSpan, hint).Unwrap()
-	if !ok {
-		return ab.Into[struct{}]()
-	}
-	timeKV, found := timeOpt.Get()
-	if !found {
-		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has tenant with %d completed_event records and no 0x03 key", c.id, info.bestCounts.Count))
-	}
-	_, _, completedAt, eventID, err := consumerkey.DecodeCompletedByTimeKey(timeKV.Key)
-	if err != nil {
-		return kvstage.Fault[struct{}](err)
-	}
-	if completedAt != info.bestOldest {
-		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d tenant oldest 0x03 time %d does not match 0x01 oldest time %d", c.id, completedAt, info.bestOldest))
-	}
-	recKey, err := consumerkey.CompletedRecordKey(c.id, info.bestTenant, eventID)
-	if err != nil {
-		return kvstage.Fault[struct{}](err)
-	}
-	recValOpt, ab, ok := cc.core.kv.Lookup(recKey).Unwrap()
-	if !ok {
-		return ab.Into[struct{}]()
-	}
-	recVal, found := recValOpt.Get()
-	if !found {
-		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d has 0x03 index entry with no 0x02 record", c.id))
-	}
-	recBytes, err := consumerkey.CompletedRecordBytes(recKey, recVal)
-	if err != nil {
-		return kvstage.Fault[struct{}](err)
-	}
-	if info.bestCounts.SizeBytes < recBytes || sCounts.Count == 0 || sCounts.SizeBytes < recBytes {
-		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d evicts completed_event record of %d bytes, and its counts do not hold it", c.id, recBytes))
-	}
-	cc.core.kv.DelConflict(recKey)
-	cc.core.kv.DelConflict(timeKV.Key)
-
-	tCounts := info.bestCounts
-	tCounts.Count--
-	tCounts.SizeBytes -= recBytes
-	if tCounts.Count == 0 {
-		tCounts.OldestCompletedAt = opt.None[ids.EpochMicros]()
-	} else {
-		nextOldest, ab, ok := cc.earliestTenantTime(c.id, info.bestTenant, hint).Unwrap()
-		if !ok {
-			return ab.Into[struct{}]()
-		}
-		tCounts.OldestCompletedAt = opt.Some(nextOldest)
-	}
-	countsKey, err := consumerkey.CompletedCountsKey(c.id, info.bestTenant)
-	if err != nil {
-		return kvstage.Fault[struct{}](err)
-	}
-	if err := cc.writeCounts(countsKey, tCounts); err != nil {
-		return kvstage.Fault[struct{}](err)
-	}
-	newBucketOldest := info.secondOldest
-	if tOld, ok := tCounts.OldestCompletedAt.Get(); ok {
-		if prev, has := newBucketOldest.Get(); !has || tOld < prev {
-			newBucketOldest = opt.Some(tOld)
-		}
-	}
-	if err := cc.writeBucketAge(c.id, bucketID, opt.Some(bucketOldestAt), newBucketOldest); err != nil {
-		return kvstage.Fault[struct{}](err)
-	}
-	oldSOldest, hadSOldest := sCounts.OldestCompletedAt.Get()
-	sCounts.Count--
-	sCounts.SizeBytes -= recBytes
-	if sCounts.Count == 0 {
-		sCounts.OldestCompletedAt = opt.None[ids.EpochMicros]()
-	} else if !hadSOldest || completedAt == oldSOldest {
-		if _, ab, ok := cc.refreshShardOldest(c.id, sCounts, hint).Unwrap(); !ok {
-			return ab.Into[struct{}]()
-		}
-	}
-	if err := cc.writeCounts(consumerkey.CompletedShardCountsKey(c.id), *sCounts); err != nil {
-		return kvstage.Fault[struct{}](err)
-	}
-	if cause == completedEvictSize {
-		c.completedEvictedSize++
-	} else {
-		c.completedEvictedAge++
-	}
-	return kvstage.Ready(struct{}{})
-}
-
 type bucketOldestInfo struct {
-	found        bool
-	bestTenant   keyspace.Tenant
-	bestCounts   consumerkey.CompletedCounts
-	bestOldest   ids.EpochMicros
-	secondOldest opt.Val[ids.EpochMicros]
+	found      bool
+	bestOldest ids.EpochMicros
 }
 
 // bucketOldestTenant scans the tenants of c in bucketID by jumping across each
@@ -846,8 +702,7 @@ func (cc *consumerCompleted) bucketOldestTenant(c *runConsumer, bucketID uint16)
 		if bucketID != 0 {
 			return kvstage.Ready(info)
 		}
-		tn := keyspace.NoTenant()
-		countsKey, err := consumerkey.CompletedCountsKey(c.id, tn)
+		countsKey, err := consumerkey.CompletedCountsKey(c.id, keyspace.NoTenant())
 		if err != nil {
 			return kvstage.Fault[bucketOldestInfo](err)
 		}
@@ -861,7 +716,7 @@ func (cc *consumerCompleted) bucketOldestTenant(c *runConsumer, bucketID uint16)
 		}
 		if counts.Count > 0 {
 			oldest, _ := counts.OldestCompletedAt.Get()
-			info = bucketOldestInfo{found: true, bestTenant: tn, bestCounts: counts, bestOldest: oldest}
+			info = bucketOldestInfo{found: true, bestOldest: oldest}
 		}
 		return kvstage.Ready(info)
 	}
@@ -909,16 +764,8 @@ func (cc *consumerCompleted) bucketOldestTenant(c *runConsumer, bucketID uint16)
 		}
 		if counts.Count > 0 {
 			oldest, _ := counts.OldestCompletedAt.Get()
-			switch {
-			case !info.found:
-				info.found, info.bestTenant, info.bestCounts, info.bestOldest = true, tn, counts, oldest
-			case oldest < info.bestOldest:
-				info.secondOldest = opt.Some(info.bestOldest)
-				info.bestTenant, info.bestCounts, info.bestOldest = tn, counts, oldest
-			default:
-				if prev, has := info.secondOldest.Get(); !has || oldest < prev {
-					info.secondOldest = opt.Some(oldest)
-				}
+			if !info.found || oldest < info.bestOldest {
+				info.found, info.bestOldest = true, oldest
 			}
 		}
 		tnSpan, err := consumerkey.CompletedEventSpan(c.id, tn.Scope())

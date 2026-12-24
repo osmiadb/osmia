@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -499,6 +501,9 @@ func TestCompletedSizeInlineCapAndExpireDrain(t *testing.T) {
 	if !ans.More {
 		t.Fatalf("inline eviction left excess bytes without More=true")
 	}
+	if wantDue := opt.Some(ids.EpochMicrosOf(e.clk.now)); ans.NextDue != wantDue {
+		t.Fatalf("inline eviction NextDue = %v, want %v", ans.NextDue, wantDue)
+	}
 	if deleted := countCompleted0x02Deletes(t, e, ans.LSN); deleted != commitrequest.MaxCompletedEvictPerSettle {
 		t.Fatalf("inline settle deleted %d 0x02 records, want %d", deleted, commitrequest.MaxCompletedEvictPerSettle)
 	}
@@ -650,5 +655,283 @@ func TestCompletedRecordedUnderDiskFull(t *testing.T) {
 	}
 	if snap := e.readCompleted(t, c, "acme"); snap.shard.Count != 1 {
 		t.Fatalf("under DISK_FULL completed count = %d, want 1", snap.shard.Count)
+	}
+}
+
+var cachedSameBucketTenants = sync.OnceValue(func() []string {
+	target := keyspace.ForTenant(testTenantType, "tenant-0").Bucket()
+	out := []string{"tenant-0"}
+	for i := 1; len(out) < 256; i++ {
+		cand := fmt.Sprintf("tenant-%d", i)
+		if keyspace.ForTenant(testTenantType, cand).Bucket() == target {
+			out = append(out, cand)
+		}
+	}
+	slices.Sort(out)
+	return out
+})
+
+func sameBucketTenantNames(t *testing.T, n int) []string {
+	t.Helper()
+	all := cachedSameBucketTenants()
+	if n > len(all) {
+		t.Fatalf("requested %d same-bucket tenants, have %d", n, len(all))
+	}
+	return all[:n]
+}
+
+func TestCompletedEvictSameBucketSixTenantsExactNextOldest(t *testing.T) {
+	names := sameBucketTenantNames(t, 6)
+	sharedBucket := keyspace.ForTenant(testTenantType, names[0]).Bucket()
+	c := testConsumer(10, 1)
+	c.Start, c.CompletedMaxAgeMicros = ConsumerStartEarliest, 10_000_000
+	e := newConsumerEnv(newTestSet().add(c))
+	var emitOps []commitrequest.StreamOp
+	for _, tn := range names {
+		emitOps = append(emitOps, e.event(1, tn, "k"))
+	}
+	e.mustCommit(t, emitOps...)
+	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+	ds := e.deliver(t, c, 6)
+	byTn := map[string]commitrequest.Delivery{}
+	for _, d := range ds {
+		id, _ := d.Tenant.ID()
+		byTn[id] = d
+	}
+	// Settle names[0] first (evicted), then names[5..1] in descending
+	// lexicographic order so the true second-oldest tenant (names[5]) is
+	// visited last in bucket scan order.
+	e.mustCommit(t, settleOf(t, c, byTn[names[0]], commitrequest.SettleAck, ""))
+	e.clk.add(2 * time.Second)
+	wantNext := ids.EpochMicrosOf(e.clk.now)
+	for i := len(names) - 1; i >= 1; i-- {
+		e.mustCommit(t, settleOf(t, c, byTn[names[i]], commitrequest.SettleAck, ""))
+		e.clk.add(time.Second)
+	}
+	// Advance so only names[0] is older than 10s (t0 + 10.5s).
+	e.clk.add(3500 * time.Millisecond)
+	e.run(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+	snap := e.readCompleted(t, c, names...)
+	if snap.shard.Count != 5 {
+		t.Fatalf("after expire count = %d, want 5", snap.shard.Count)
+	}
+	if snap.ageIdx[sharedBucket] != wantNext || snap.byIDIdx[sharedBucket] != wantNext {
+		t.Fatalf("bucket %d index = (0x10=%d, 0x11=%d), want %d", sharedBucket, snap.ageIdx[sharedBucket], snap.byIDIdx[sharedBucket], wantNext)
+	}
+}
+
+func TestCompletedDropConsumerEmitsNoMarkerless0x26Range(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.Start = ConsumerStartEarliest
+	e := newConsumerEnv(newTestSet().add(c))
+	e.mustCommit(t, e.event(1, "acme", "k"))
+	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+	ds := e.deliver(t, c, 1)
+	e.mustCommit(t, settleOf(t, c, ds[0], commitrequest.SettleAck, ""))
+	if got := e.readCompleted(t, c, "acme").shard.Count; got != 1 {
+		t.Fatalf("pre-drop completed count = %d, want 1", got)
+	}
+
+	beforeDrop := e.j.last
+	stateSpan := consumerkey.ConsumerStateGroupSpan(c.ID)
+	compSpan := consumerkey.CompletedEventGroupSpan(c.ID)
+	ver := e.a.catalog + 1
+	dropAns, err := e.a.Commit(t.Context(), Request{
+		Snapshot: e.j.last,
+		Writes: []Range{
+			{Lower: stateSpan.Start, Upper: stateSpan.End},
+			{Lower: compSpan.Start, Upper: compSpan.End},
+		},
+		Mutations: []logentry.Mutation{
+			logentry.TableDeleteRange{Lower: stateSpan.Start, Upper: stateSpan.End},
+			logentry.TableDeleteRange{Lower: compSpan.Start, Upper: compSpan.End},
+		},
+		BaseCatalogVersion: ids.CatalogVersion(e.a.catalog),
+		CatalogChange:      opt.Some(commitrequest.CatalogChange{Target: opt.Some(ids.CatalogVersion(ver))}),
+	})
+	if err != nil || dropAns.Kind != Committed {
+		t.Fatalf("drop consumer: %+v %v", dropAns, err)
+	}
+	for lsn := beforeDrop + 1; lsn < dropAns.LSN; lsn++ {
+		for _, m := range e.j.entry(t, lsn).Mutations {
+			var key []byte
+			switch m := m.(type) {
+			case logentry.TablePut:
+				key = m.Key
+			case logentry.TableDelete:
+				key = m.Key
+			case logentry.TableDeleteRange:
+				key = m.Lower
+			}
+			if bytes.HasPrefix(key, keys.CompletedEvent.Tag()) {
+				t.Fatalf("markerless detach entry lsn=%d emitted completed_event mutation %T(%x)", lsn, m, key)
+			}
+		}
+	}
+	var sawSyncRange bool
+	for _, m := range e.j.entry(t, dropAns.LSN).Mutations {
+		r, ok := m.(logentry.TableDeleteRange)
+		if ok && bytes.Equal(r.Lower, compSpan.Start) && bytes.Equal(r.Upper, compSpan.End) {
+			sawSyncRange = true
+		}
+	}
+	if !sawSyncRange {
+		t.Fatalf("catalog sync drop entry lsn=%d missing CompletedEventGroupSpan delete range", dropAns.LSN)
+	}
+	if snap := e.readCompleted(t, c, "acme"); len(snap.rawKeys) != 0 {
+		t.Fatalf("post-drop completed_event keys = %d, want 0", len(snap.rawKeys))
+	}
+}
+
+func TestCompletedEvictionsDecideInConstantRounds(t *testing.T) {
+	const (
+		n            = 256
+		maxDecisions = 8
+	)
+	type modeSpec struct {
+		name    string
+		zeroAge bool
+		sizeCap bool
+	}
+	modes := []modeSpec{
+		{name: "age"},
+		{name: "size", sizeCap: true},
+		{name: "zero-age", zeroAge: true},
+	}
+	setup := func(t *testing.T, tenants []string, perTenant int, mode modeSpec) (*consumerEnv, Consumer) {
+		t.Helper()
+		total := len(tenants) * perTenant
+		c := testConsumer(10, 1)
+		c.Start = ConsumerStartEarliest
+		c.MaxInflight = uint64(total + 16)
+		c.MaxInflightPerTenant = uint64(total + 16)
+		c.CompletedMaxAgeMicros = 10_000_000
+		c.CompletedMaxSizeBytes = 64 << 20
+		e := newConsumerEnv(newTestSet().add(c))
+		var emitOps []commitrequest.StreamOp
+		for _, tn := range tenants {
+			for i := range perTenant {
+				emitOps = append(emitOps, e.event(1, tn, fmt.Sprintf("k%03d", i)))
+			}
+		}
+		e.commitMany(t, emitOps)
+		e.backfillAll(t, c)
+		ds := e.deliverAll(t, c, 4, total+16)
+		if len(ds) != total {
+			t.Fatalf("delivered %d events, want %d", len(ds), total)
+		}
+		for i := 0; i < total; i += 64 {
+			var settleOps []commitrequest.StreamOp
+			for j := i; j < min(i+64, total); j++ {
+				settleOps = append(settleOps, settleOf(t, c, ds[j], commitrequest.SettleAck, ""))
+			}
+			e.mustCommit(t, settleOps...)
+			e.clk.add(time.Microsecond)
+		}
+		switch {
+		case mode.zeroAge:
+			c.CompletedMaxAgeMicros = 0
+			e.alter(t, c)
+		case mode.sizeCap:
+			c.CompletedMaxSizeBytes = 100
+			e.alter(t, c)
+		default:
+			e.clk.add(20 * time.Second)
+		}
+		// Keep scheduler metadata warm while dropping the KV cache, matching
+		// TestDLQEvictionsDecideInConstantRounds.
+		e.run(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: 1})
+		e.dropStreamCache()
+		return e, c
+	}
+
+	manyBuckets := make([]string, n)
+	for i := range n {
+		manyBuckets[i] = fmt.Sprintf("mb-%04d", i)
+	}
+	sameBucket := sameBucketTenantNames(t, n)
+	for _, layout := range []struct {
+		name      string
+		tenants   []string
+		perTenant int
+	}{
+		{name: "single-tenant", tenants: []string{"acme"}, perTenant: n},
+		{name: "many-buckets", tenants: manyBuckets, perTenant: 1},
+		{name: "single-bucket", tenants: sameBucket, perTenant: 1},
+	} {
+		for _, mode := range modes {
+			t.Run(fmt.Sprintf("%s/%s/n=%d", layout.name, mode.name, n), func(t *testing.T) {
+				e, c := setup(t, layout.tenants, layout.perTenant, mode)
+				ans, decisions := countDecisions(e, t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
+				snap := e.readCompleted(t, c)
+				t.Logf("%s/%s n=%d decisions=%d more=%v remaining=%d", layout.name, mode.name, n, decisions, ans.More, snap.shard.Count)
+				if decisions > maxDecisions {
+					t.Errorf("%s/%s n=%d took %d decisions, want <= %d", layout.name, mode.name, n, decisions, maxDecisions)
+				}
+				if mode.sizeCap {
+					if snap.shard.SizeBytes > c.CompletedMaxSizeBytes {
+						t.Errorf("remaining SizeBytes=%d > %d", snap.shard.SizeBytes, c.CompletedMaxSizeBytes)
+					}
+				} else if snap.shard.Count != 0 || snap.hasShard {
+					t.Errorf("remaining count=%d hasShard=%t, want empty", snap.shard.Count, snap.hasShard)
+				}
+			})
+		}
+	}
+
+	for _, tenantCount := range []int{1, 32, 128} {
+		t.Run(fmt.Sprintf("inline-settle-single-bucket/tenants=%d", tenantCount), func(t *testing.T) {
+			tenants := sameBucketTenantNames(t, tenantCount)
+			c := testConsumer(10, 1)
+			c.Start = ConsumerStartEarliest
+			c.MaxInflight = uint64(tenantCount + 16)
+			c.MaxInflightPerTenant = uint64(tenantCount + 16)
+			c.CompletedMaxAgeMicros = 10_000_000
+			c.CompletedMaxSizeBytes = 64 << 20
+			e := newConsumerEnv(newTestSet().add(c))
+			var emitOps []commitrequest.StreamOp
+			for _, tn := range tenants {
+				emitOps = append(emitOps, e.event(1, tn, "k"))
+			}
+			e.commitMany(t, emitOps)
+			e.backfillAll(t, c)
+			ds := e.deliverAll(t, c, 4, tenantCount+16)
+			byTn := map[string]commitrequest.Delivery{}
+			for _, d := range ds {
+				id, _ := d.Tenant.ID()
+				byTn[id] = d
+			}
+			// Leave tenants[0] unsettled for the triggering settle; settle the
+			// remaining tenants in reverse lexicographic order so the oldest
+			// records sit at the end of the bucket scan.
+			for i := tenantCount - 1; i >= 1; i-- {
+				e.mustCommit(t, settleOf(t, c, byTn[tenants[i]], commitrequest.SettleAck, ""))
+				e.clk.add(time.Microsecond)
+			}
+			c.CompletedMaxSizeBytes = 10
+			e.alter(t, c)
+			e.dropStreamCache()
+			ans, decisions := countDecisions(e, t, settleOf(t, c, byTn[tenants[0]], commitrequest.SettleAck, ""))
+			gotDel := countCompleted0x02Deletes(t, e, ans.LSN)
+			snap := e.readCompleted(t, c, tenants...)
+			t.Logf("inline-settle tenants=%d decisions=%d deleted=%d more=%v remaining=%d", tenantCount, decisions, gotDel, ans.More, snap.shard.Count)
+			if decisions > maxDecisions {
+				t.Errorf("inline-settle tenants=%d took %d decisions, want <= %d", tenantCount, decisions, maxDecisions)
+			}
+			if tenantCount == 1 {
+				// The sole record is written and removed within the same Stage,
+				// so Stage.Del drops the fresh put without emitting a TableDelete.
+				if snap.shard.Count != 0 || snap.hasShard {
+					t.Errorf("inline-settle tenants=1 remaining count=%d hasShard=%t, want empty", snap.shard.Count, snap.hasShard)
+				}
+			} else if gotDel != commitrequest.MaxCompletedEvictPerSettle {
+				t.Errorf("inline-settle deleted %d records, want %d", gotDel, commitrequest.MaxCompletedEvictPerSettle)
+			}
+			if tenantCount > commitrequest.MaxCompletedEvictPerSettle {
+				if wantDue := opt.Some(ids.EpochMicrosOf(e.clk.now)); ans.NextDue != wantDue || !ans.More {
+					t.Errorf("inline-settle excess left More=%t NextDue=%v, want More=true NextDue=%v", ans.More, ans.NextDue, wantDue)
+				}
+			}
+		})
 	}
 }

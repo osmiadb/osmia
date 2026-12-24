@@ -475,7 +475,6 @@ func (rt *consumerRouter) detach(id ids.ObjectID) kvstage.Step[bool] {
 			}
 		}
 		if next == nil {
-			rt.core.kv.ClearRange(consumerkey.CompletedEventGroupSpan(id))
 			return kvstage.Ready(true)
 		}
 		pos = next

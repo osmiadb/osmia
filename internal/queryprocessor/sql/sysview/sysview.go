@@ -206,6 +206,10 @@ type Server struct {
 	// system.queries, already ordered by (started_at, id). It is nil when no
 	// registry is attached.
 	Queries func() []QueryStat
+	// StatementStatsStreams opens ordered per-shard streams of visible
+	// statement_stats (0x07) entries merged with unsaved leader deltas. It is
+	// nil when statement statistics collection is disabled.
+	StatementStatsStreams func() ([]StatementStatsStream, error)
 }
 
 // QueryTenant pairs a tenant key with the snapshot tenant type name recorded
@@ -385,7 +389,7 @@ func (handlers) Watches(systemviews.View) systemviews.Reader[*Context, systemvie
 }
 
 func (handlers) StatementStats(systemviews.View) systemviews.Reader[*Context, systemviews.StatementStatsRow[types.Value]] {
-	return nil
+	return readStatementStats
 }
 
 func (handlers) TenantStats(systemviews.View) systemviews.Reader[*Context, systemviews.TenantStatsRow[types.Value]] {

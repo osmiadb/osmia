@@ -50,6 +50,7 @@ func uniqueCheck(def *catalog.Table, u catalog.Unique) func(tx TableWriter, acct
 			if err := acct.Pass(len(key)); err != nil {
 				return err
 			}
+			acct.AddScanBytes(uint64(len(key)))
 			if !bytes.Equal(key, e.key) {
 				return errDuplicateEntry
 			}

@@ -155,12 +155,15 @@ func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, op
 
 	adaptScope := acct.Scope()
 	defer adaptScope.Release()
-	st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, opts.LazyLinks)
+	var adaptBytes int64
+	defer func() {
+		acct.AddScanBytes(uint64(adaptBytes))
+	}()
+	st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, opts.LazyLinks, &adaptBytes)
 	if err != nil {
 		return err
 	}
 	defer st.release()
-	acct.AddScanBytes(uint64(st.scannedBytes))
 	if st.empty {
 		return nil
 	}

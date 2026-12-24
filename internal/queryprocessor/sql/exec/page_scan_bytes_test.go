@@ -1,15 +1,20 @@
 package exec
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -138,7 +143,8 @@ func TestPageScannedBytesSeparatedFromTotalScannedBytes(t *testing.T) {
 		t.Errorf("key-ordered ScannedBytes() = %d, want > PageScannedBytes() = %d (includes semi-join and subquery)", acct.ScannedBytes(), acct.PageScannedBytes())
 	}
 
-	// 2. Non-key-ordered paginated StreamPage: PageScannedBytes equals full ScannedBytes.
+	// 2. Non-key-ordered paginated StreamPage: PageScannedBytes tracks only the
+	// base table scan, matching the plain query even with subqueries and semi-joins.
 	heapSQL := "SELECT sp.id, sp.pad FROM sp ORDER BY sp.pad, sp.id"
 	hp, hfp := compilePaginatedIn(t, tx.cat, heapSQL)
 	if hp.(*plan.Select).Page.KeyOrder != plan.NoKeyOrder {
@@ -151,8 +157,44 @@ func TestPageScannedBytesSeparatedFromTotalScannedBytes(t *testing.T) {
 	}, &pageStreamSink{}); err != nil {
 		t.Fatalf("StreamPage heap: %v", err)
 	}
-	if heapAcct.PageScannedBytes() == 0 || heapAcct.PageScannedBytes() != heapAcct.ScannedBytes() {
-		t.Errorf("heap PageScannedBytes()=%d ScannedBytes()=%d, want equal and > 0", heapAcct.PageScannedBytes(), heapAcct.ScannedBytes())
+	plainPage := heapAcct.PageScannedBytes()
+	if plainPage == 0 || plainPage != heapAcct.ScannedBytes() {
+		t.Fatalf("plain heap PageScannedBytes()=%d ScannedBytes()=%d, want equal and > 0", plainPage, heapAcct.ScannedBytes())
+	}
+	rowBytes := plainPage / 40
+	if plainPage != 40*rowBytes {
+		t.Fatalf("expected uniform row size for 40 sp rows, got plainPage=%d", plainPage)
+	}
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		wantPage uint64
+	}{
+		{"scalar subquery", "SELECT (SELECT count(*) FROM so) AS c, sp.id, sp.pad FROM sp ORDER BY sp.pad, sp.id", plainPage},
+		{"unindexed semi-join", "SELECT sp.id, sp.pad FROM sp WHERE sp.pad IN (SELECT so.z FROM so) ORDER BY sp.pad, sp.id", plainPage},
+		{"where subquery", "SELECT sp.id, sp.pad FROM sp WHERE (SELECT count(*) FROM so) > 0 ORDER BY sp.pad, sp.id", plainPage},
+		{"pk-narrowing semi-join", "SELECT sp.id, sp.pad FROM sp WHERE sp.id IN (SELECT si.y FROM si) ORDER BY sp.pad, sp.id", 30 * rowBytes},
+		{"pk-narrowing semi-join and where subquery", "SELECT sp.id, sp.pad FROM sp WHERE sp.id IN (SELECT si.y FROM si) AND (SELECT count(*) FROM so) > 0 ORDER BY sp.pad, sp.id", 30 * rowBytes},
+	} {
+		t.Run("heap/"+tc.name, func(t *testing.T) {
+			qp, qfp := compilePaginatedIn(t, tx.cat, tc.sql)
+			if qp.(*plan.Select).Page.KeyOrder != plan.NoKeyOrder {
+				t.Fatalf("expected non-key-ordered page plan for %s", tc.sql)
+			}
+			qAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+			if _, err := StreamPage(Transactional(tx), qAcct, qp, bind.Values(), &pageTestLeader{}, PageRequest{
+				Size:        2,
+				Fingerprint: qfp,
+			}, &pageStreamSink{}); err != nil {
+				t.Fatalf("StreamPage %s: %v", tc.name, err)
+			}
+			if got := qAcct.PageScannedBytes(); got != tc.wantPage {
+				t.Errorf("%s PageScannedBytes() = %d, want base scan %d", tc.name, got, tc.wantPage)
+			}
+			if got := qAcct.ScannedBytes(); got <= plainPage {
+				t.Errorf("%s ScannedBytes() = %d, want > plain base scan %d", tc.name, got, plainPage)
+			}
+		})
 	}
 
 	// 3. Unpaginated StreamPage (Size == 0): PageScannedBytes stays 0 while ScannedBytes > 0.
@@ -163,5 +205,229 @@ func TestPageScannedBytesSeparatedFromTotalScannedBytes(t *testing.T) {
 	}
 	if unpAcct.ScannedBytes() == 0 || unpAcct.PageScannedBytes() != 0 {
 		t.Errorf("unpaginated ScannedBytes()=%d PageScannedBytes()=%d, want > 0 and 0", unpAcct.ScannedBytes(), unpAcct.PageScannedBytes())
+	}
+}
+
+func TestPageScannedBytesBitmapIndexAndCrossLinkPages(t *testing.T) {
+	cat, _, projectsDef, tasksDef, _ := buildCrossLinkTestSchema(t)
+	tx := newPageTestTxn(cat)
+	execSQL(t, tx, cat, "INSERT INTO owners (id, name) VALUES (1, 'O1')")
+	execSQL(t, tx, cat, "INSERT INTO projects (id, owner_id, name) VALUES (1, 1, 'Beta'), (2, 1, 'Alpha'), (3, 1, NULL), (4, 1, 'Beta')")
+	execSQL(t, tx, cat, "INSERT INTO tasks (id, project_id, tag) VALUES (1, 1, 20), (2, NULL, 10), (3, 3, 20), (4, 4, 10), (5, 2, 10), (6, 1, 30)")
+	setUsed(t, tx, projectsDef, tx.nextNum)
+	setUsed(t, tx, tasksDef, tx.nextNum)
+
+	tasks := codec.Prepare(catalog.TableRef{Def: tasksDef, Name: "public.tasks"})
+	projects := codec.Prepare(catalog.TableRef{Def: projectsDef, Name: "public.projects"})
+	tagIdx, ok := tasksDef.IndexOf(3)
+	if !ok {
+		t.Fatal("missing tasks.tag index")
+	}
+	projNameIdx, ok := projectsDef.IndexOf(3)
+	if !ok {
+		t.Fatal("missing projects.name index")
+	}
+	projFKIdx, ok := tasksDef.IndexOf(2)
+	if !ok {
+		t.Fatal("missing tasks.project_id index")
+	}
+	orderOpts := func(idxID catalog.IndexID, want uint64) access.OrderPageOptions {
+		return access.OrderPageOptions{
+			OrderIndexID: idxID,
+			Desc:         false,
+			NullsFirst:   false,
+			PKDesc:       false,
+			Reverse:      false,
+			Boundary:     nil,
+			OrderLower:   nil,
+			OrderUpper:   nil,
+			NullOrder:    access.NullOrderAll,
+			Where:        nil,
+			LazyLinks:    nil,
+			OrderSource:  nil,
+			RowSource:    nil,
+			ScanLimit:    access.DefaultPageScanLimit(),
+			Want:         opt.Some(want),
+			Residual:     false,
+			Columnar:     nil,
+		}
+	}
+	crossOpts := access.CrossLinkPageOptions{
+		OrderPageOptions: orderOpts(projNameIdx.ID, 3),
+		Hop: scanplan.LinkHop[codec.Table, catalog.ReadSource]{
+			Origin:   tasks,
+			Target:   projects,
+			Link:     tasksDef.Links[0],
+			Nullable: true,
+			Cols: []scanplan.LinkCol[catalog.ReadSource]{{
+				ColPos: 1,
+				Access: scanplan.LinkColIndex[catalog.ReadSource]{IndexID: projFKIdx.ID},
+			}},
+		},
+	}
+
+	// 1. Index-ordered page exact PageScannedBytes.
+	idxSQL := "SELECT t.id, t.tag FROM tasks AS t ORDER BY t.tag ASC, t.id ASC"
+	idxPlan, idxFP := compilePaginatedIn(t, cat, idxSQL)
+	if kindOfPage(idxPlan.(*plan.Select).Page) != tableIndexOrderPage {
+		t.Fatalf("expected tableIndexOrderPage for %s, got %d", idxSQL, kindOfPage(idxPlan.(*plan.Select).Page))
+	}
+	idxAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	if _, err := ExecutePage(tx, idxAcct, idxPlan, bind.Values(), &pageTestLeader{}, PageRequest{
+		Size:        2,
+		Fingerprint: idxFP,
+	}); err != nil {
+		t.Fatalf("ExecutePage index-order: %v", err)
+	}
+	directIdxAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	seen := 0
+	directIdxRes, err := access.ScanBitmapPage(source.TransactionalScan(tx, tx), directIdxAcct, tasks, access.BitmapPageOptions{
+		OrderPageOptions: orderOpts(tagIdx.ID, 3),
+		ThenBy:           nil,
+		ExtraNullWhere:   nil,
+		Columns:          nil,
+	}, func(codec.Row, int) (access.PageAction, error) {
+		seen++
+		if seen == 2 {
+			return access.PageLookahead, nil
+		}
+		return access.PageContinue, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := idxAcct.PageScannedBytes(); got == 0 || got != uint64(directIdxRes.ScannedBytes) {
+		t.Errorf("index-ordered PageScannedBytes() = %d, want exact %d (> 0)", got, directIdxRes.ScannedBytes)
+	}
+
+	// 2. Cross-link page exact PageScannedBytes.
+	crossSQL := "SELECT t.id, t.project.name FROM tasks AS t ORDER BY t.project.name ASC NULLS LAST"
+	crossPlan, crossFP := compilePaginatedIn(t, cat, crossSQL)
+	if kindOfPage(crossPlan.(*plan.Select).Page) != tableCrossLinkPage {
+		t.Fatalf("expected tableCrossLinkPage for %s, got %d", crossSQL, kindOfPage(crossPlan.(*plan.Select).Page))
+	}
+	crossAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	if _, err := ExecutePage(tx, crossAcct, crossPlan, bind.Values(), &pageTestLeader{}, PageRequest{
+		Size:        2,
+		Fingerprint: crossFP,
+	}); err != nil {
+		t.Fatalf("ExecutePage cross-link: %v", err)
+	}
+	directCrossAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	seen = 0
+	directCrossRes, err := access.ScanCrossLinkPage(source.TransactionalScan(tx, tx), directCrossAcct, tasks, crossOpts, func(codec.Row, types.Value, int) (access.PageAction, error) {
+		seen++
+		if seen == 2 {
+			return access.PageLookahead, nil
+		}
+		return access.PageContinue, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := crossAcct.PageScannedBytes(); got == 0 || got != uint64(directCrossRes.ScannedBytes) {
+		t.Errorf("cross-link PageScannedBytes() = %d, want exact %d (> 0)", got, directCrossRes.ScannedBytes)
+	}
+
+	// 3. Mid-scan errors preserve PageScannedBytes across key-ordered table,
+	// bitmap index-ordered, cross-link, and unsettled event page scans.
+	spTx, sp := pageScanBytesWorld(t)
+	tblErrSQL := "SELECT 100 / (sp.id - 1) AS q, sp.id FROM sp ORDER BY sp.id"
+	tblErrPlan, tblErrFP := compilePaginatedIn(t, spTx.cat, tblErrSQL)
+	tblErrAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	if _, err := StreamPage(Transactional(spTx), tblErrAcct, tblErrPlan, bind.Values(), &pageTestLeader{}, PageRequest{
+		Size:        2,
+		Fingerprint: tblErrFP,
+	}, &pageStreamSink{}); err == nil {
+		t.Fatalf("expected error for %s", tblErrSQL)
+	}
+	wantTblErrAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	seen = 0
+	wantTblErrRes, err := access.ScanPage(source.TransactionalScan(spTx, spTx), wantTblErrAcct, sp, access.Range{Key: catalog.PKKey()}, nil, access.PageScanOptions{
+		ScanLimit: access.DefaultPageScanLimit(),
+	}, func(codec.Row, int) (access.PageAction, error) {
+		seen++
+		if seen == 2 {
+			return access.PageStop, errors.New("boom")
+		}
+		return access.PageContinue, nil
+	})
+	if err == nil {
+		t.Fatal("expected ScanPage callback error")
+	}
+	if got := tblErrAcct.PageScannedBytes(); got == 0 || got != uint64(wantTblErrRes.ScannedBytes) || got != tblErrAcct.ScannedBytes() {
+		t.Errorf("table key-order error PageScannedBytes()=%d ScannedBytes()=%d, want exact %d (> 0)", got, tblErrAcct.ScannedBytes(), wantTblErrRes.ScannedBytes)
+	}
+
+	idxErrSQL := "SELECT 100 / (t.id - 4) AS q, t.id FROM tasks AS t ORDER BY t.tag ASC, t.id ASC"
+	idxErrPlan, idxErrFP := compilePaginatedIn(t, cat, idxErrSQL)
+	idxErrAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	if _, err := StreamPage(Transactional(tx), idxErrAcct, idxErrPlan, bind.Values(), &pageTestLeader{}, PageRequest{
+		Size:        3,
+		Fingerprint: idxErrFP,
+	}, &pageStreamSink{}); err == nil {
+		t.Fatalf("expected error for %s", idxErrSQL)
+	}
+	wantIdxErrAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	seen = 0
+	wantIdxErrRes, err := access.ScanBitmapPage(source.TransactionalScan(tx, tx), wantIdxErrAcct, tasks, access.BitmapPageOptions{
+		OrderPageOptions: orderOpts(tagIdx.ID, 4),
+		ThenBy:           nil,
+		ExtraNullWhere:   nil,
+		Columns:          nil,
+	}, func(codec.Row, int) (access.PageAction, error) {
+		seen++
+		if seen == 2 {
+			return access.PageStop, errors.New("boom")
+		}
+		return access.PageContinue, nil
+	})
+	if err == nil {
+		t.Fatal("expected ScanBitmapPage callback error")
+	}
+	if got := idxErrAcct.PageScannedBytes(); got == 0 || got != uint64(wantIdxErrRes.ScannedBytes) || got != idxErrAcct.ScannedBytes() {
+		t.Errorf("bitmap index-order error PageScannedBytes()=%d ScannedBytes()=%d, want exact %d (> 0)", got, idxErrAcct.ScannedBytes(), wantIdxErrRes.ScannedBytes)
+	}
+
+	// Omitting t.project.name from the projection avoids emitPageBatch so the
+	// division error fires inside ScanCrossLinkPage's callback mid-scan.
+	crossErrSQL := "SELECT 100 / (t.id - 5) AS q, t.id FROM tasks AS t ORDER BY t.project.name ASC NULLS LAST"
+	crossErrPlan, crossErrFP := compilePaginatedIn(t, cat, crossErrSQL)
+	if kindOfPage(crossErrPlan.(*plan.Select).Page) != tableCrossLinkPage {
+		t.Fatalf("expected tableCrossLinkPage for %s", crossErrSQL)
+	}
+	crossErrAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	if _, err := StreamPage(Transactional(tx), crossErrAcct, crossErrPlan, bind.Values(), &pageTestLeader{}, PageRequest{
+		Size:        2,
+		Fingerprint: crossErrFP,
+	}, &pageStreamSink{}); err == nil {
+		t.Fatalf("expected error for %s", crossErrSQL)
+	}
+	wantCrossErrAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	wantCrossErrRes, err := access.ScanCrossLinkPage(source.TransactionalScan(tx, tx), wantCrossErrAcct, tasks, crossOpts, func(codec.Row, types.Value, int) (access.PageAction, error) {
+		return access.PageStop, errors.New("boom")
+	})
+	if err == nil {
+		t.Fatal("expected ScanCrossLinkPage callback error")
+	}
+	// heldPageOrderKey resolves t.project.name on the failing row, so
+	// ScannedBytes() exceeds ScanCrossLinkPage's own scanned bytes.
+	if got := crossErrAcct.PageScannedBytes(); got == 0 || got != uint64(wantCrossErrRes.ScannedBytes) || crossErrAcct.ScannedBytes() <= got {
+		t.Errorf("cross-link error PageScannedBytes()=%d ScannedBytes()=%d, want PageScannedBytes()==%d (> 0) and ScannedBytes()>PageScannedBytes()", got, crossErrAcct.ScannedBytes(), wantCrossErrRes.ScannedBytes)
+	}
+
+	evCat := newEventsCatalog(t, catalog.KindStream)
+	evTx := newUnsettledPageTxn(t, evCat, keyspace.NoTenant(), 5, func(uint64) consumerkey.ConsumerDeliveryState { return 0 }, func(uint64) int64 { return 0 })
+	evErrSQL := "SELECT 100 / (k - 2) AS q, _seq FROM unsettled_events(public.w) ORDER BY _seq"
+	evErrPlan, evErrFP := compileUnsettledPage(t, evCat, tenant.Key{}, evErrSQL)
+	evErrAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	if _, err := StreamPage(Transactional(evTx), evErrAcct, evErrPlan, bind.Values(), &pageTestLeader{}, PageRequest{
+		Size:        3,
+		Fingerprint: evErrFP,
+	}, &pageStreamSink{}); err == nil {
+		t.Fatalf("expected error for %s", evErrSQL)
+	}
+	if got := evErrAcct.PageScannedBytes(); got == 0 || got != evErrAcct.ScannedBytes() {
+		t.Errorf("unsettled event error PageScannedBytes()=%d ScannedBytes()=%d, want equal and > 0", got, evErrAcct.ScannedBytes())
 	}
 }

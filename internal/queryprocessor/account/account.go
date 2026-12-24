@@ -334,6 +334,9 @@ type Statement struct {
 	// whole is the account of the statement, when s is the account of a
 	// scope of it. It is nil for the account of the statement.
 	whole *Statement
+	// parent is the Statement from which Scope created s, or nil for the
+	// root Statement.
+	parent *Statement
 	// memory is the count of the working memory: of the statement with its
 	// scopes, or of the rows that a scope holds itself.
 	memory int64
@@ -403,18 +406,28 @@ func (s *Statement) MaxValueBytes() uint64 {
 	return s.root().maxValueBytes
 }
 
-// AddScanBytes adds n logical scanned bytes to the root Statement of s.
+// AddScanBytes adds n logical scanned bytes to s and each ancestor Statement
+// up to the root Statement of s.
 func (s *Statement) AddScanBytes(n uint64) {
 	if n == 0 {
 		return
 	}
-	s.root().scannedBytes += n
+	for cur := s; cur != nil; cur = cur.parent {
+		cur.scannedBytes += n
+	}
 }
 
 // ScannedBytes returns the cumulative logical scanned bytes recorded on the
-// statement of s.
+// root Statement of s.
 func (s *Statement) ScannedBytes() uint64 {
 	return s.root().scannedBytes
+}
+
+// ScopeScannedBytes returns the cumulative logical scanned bytes recorded
+// through s and child scopes created from s, excluding writes made directly
+// on ancestors or sibling scopes.
+func (s *Statement) ScopeScannedBytes() uint64 {
+	return s.scannedBytes
 }
 
 // RecordPageScannedBytes records the scanned bytes of a paginated statement's
@@ -473,7 +486,7 @@ func (s *Statement) ActiveScopes() int {
 func (s *Statement) Scope() *Statement {
 	whole := s.root()
 	whole.activeScopes++
-	return &Statement{tx: s.tx, whole: whole, active: true}
+	return &Statement{tx: s.tx, whole: whole, parent: s, active: true}
 }
 
 // Release ends the scope s: the statement holds the rows of s no more, and

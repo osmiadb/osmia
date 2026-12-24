@@ -1,6 +1,7 @@
 package access
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -485,7 +486,7 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 			}
 		}
 
-		// ScanBitmapPage: acct.ScannedBytes() must equal exact res.ScannedBytes (kills double-count).
+		// ScanBitmapPage: acct.ScannedBytes() equals res.ScannedBytes.
 		bmPageAcct := statement(t)
 		bmPageRes, err := ScanBitmapPage(source.TransactionalScan(tx, tx), bmPageAcct, items, BitmapPageOptions{
 			OrderIndexID:   grpIdx,
@@ -592,7 +593,7 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 			return sum
 		}
 
-		// (a) localBM != nil + lazy probe (kills bitmap_scan.go:232).
+		// (a) local bitmap filter paired with a lazy cross-link probe.
 		localEval, err := EvalBitmap(source.TransactionalScan(tx, tx), statement(t), items, EqPred{IndexID: grpIdx, Value: types.Int64Value(1)})
 		if err != nil {
 			t.Fatal(err)
@@ -617,7 +618,7 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 			t.Errorf("local+lazy emit=%d acct=%d, want 2 and exact %d", localEmit, localAcct.ScannedBytes(), wantLocal)
 		}
 
-		// (b) localBM == nil + PKPrefix lazy probe (kills bitmap_scan.go:300,308).
+		// (b) no local bitmap filter with a PK-prefix lazy cross-link probe.
 		pkLazyAcct := statement(t)
 		var pkRowsBytes uint64
 		var pkEmit int
@@ -647,7 +648,7 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 			t.Errorf("PKPrefix lazy emit=%d acct=%d, want 2 and exact %d", pkEmit, pkLazyAcct.ScannedBytes(), wantPK)
 		}
 
-		// (c) localBM == nil + non-PK forward-index lazy probe + 2nd lazy probe (kills bitmap_scan.go:371,395,421).
+		// (c) no local bitmap filter with a forward-index lazy probe and a second lazy probe.
 		fwdLazyAcct := statement(t)
 		var fwdEmit int
 		if err := ScanBitmap(source.TransactionalScan(tx, tx), fwdLazyAcct, items, BitmapScanOptions{
@@ -668,4 +669,64 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 			t.Errorf("fwd lazy emit=%d acct=%d, want 2 and exact %d", fwdEmit, fwdLazyAcct.ScannedBytes(), wantFwd)
 		}
 	})
+}
+
+func TestPageScansReturnScannedBytesOnCallbackError(t *testing.T) {
+	boom := errors.New("boom")
+
+	// Stream page scan error returns scanned bytes accumulated before the error.
+	stx, s := pageStream(t, keyspace.NoTenant(), 5, 10)
+	spAcct := pageStatement(t)
+	spRes, err := ScanStreamPage(source.TransactionalEventScan(stx, stx), nil, spAcct, s, StreamRange{}, StreamRange{Index: catalog.IndexEmittedAt}, StreamPageOptions{ScanLimit: UnlimitedPageScan()}, func([]types.Value, int) (PageAction, error) {
+		return PageStop, boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("ScanStreamPage err=%v, want %v", err, boom)
+	}
+	if spRes.ScannedBytes <= 0 || uint64(spRes.ScannedBytes) != spAcct.ScannedBytes() {
+		t.Errorf("ScanStreamPage error res=%d acct=%d, want equal and > 0", spRes.ScannedBytes, spAcct.ScannedBytes())
+	}
+
+	// Scheduled event page scan shares scanEventPage and preserves bytes on error.
+	schBase := &streamMemTxn{pageMemTxn: newPageMemTxn(), events: map[uint64][]byte{}}
+	scheduledStream(t, schBase, keyspace.NoTenant(), 100, 10)
+	schTx := schedMemTxn{schBase}
+	schAcct := pageStatement(t)
+	schRes, err := ScanScheduledPage(source.TransactionalEventScan(schTx, schTx), nil, schAcct, s, StreamRange{}, StreamPageOptions{ScanLimit: UnlimitedPageScan()}, func([]types.Value, int) (PageAction, error) {
+		return PageStop, boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("ScanScheduledPage err=%v, want %v", err, boom)
+	}
+	if schRes.ScannedBytes <= 0 || uint64(schRes.ScannedBytes) != schAcct.ScannedBytes() {
+		t.Errorf("ScanScheduledPage error res=%d acct=%d, want equal and > 0", schRes.ScannedBytes, schAcct.ScannedBytes())
+	}
+
+	// DLQ page scan shares scanEventPage and preserves bytes on error.
+	dtx, d := newDLQTxn(t, 10, keyspace.NoTenant())
+	dlqAcct := pageStatement(t)
+	dlqRes, err := ScanDeadLetterPage(source.TransactionalEventScan(dtx, dtx), nil, dlqAcct, d, keyspace.NoTenant(), DeadLetterPageOptions{ScanLimit: UnlimitedPageScan()}, func([]types.Value, int) (PageAction, error) {
+		return PageStop, boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("ScanDeadLetterPage err=%v, want %v", err, boom)
+	}
+	if dlqRes.ScannedBytes <= 0 || uint64(dlqRes.ScannedBytes) != dlqAcct.ScannedBytes() {
+		t.Errorf("ScanDeadLetterPage error res=%d acct=%d, want equal and > 0", dlqRes.ScannedBytes, dlqAcct.ScannedBytes())
+	}
+
+	// Unsettled page scan preserves bytes on error.
+	es := unsettledModel(5)
+	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
+	utx, owner := newUnsettledTxn(t, es, kt)
+	uAcct := pageStatement(t)
+	uRes, err := ScanUnsettled(source.TransactionalEventScan(utx, utx), uAcct, owner, false, kt, UnsettledRange{AllStates: true}, UnsettledPageOptions{Paged: true, ScanLimit: UnlimitedPageScan()}, func([]types.Value, int) (PageAction, error) {
+		return PageStop, boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("ScanUnsettled err=%v, want %v", err, boom)
+	}
+	if uRes.ScannedBytes <= 0 || uint64(uRes.ScannedBytes) != uAcct.ScannedBytes() {
+		t.Errorf("ScanUnsettled error res=%d acct=%d, want equal and > 0", uRes.ScannedBytes, uAcct.ScannedBytes())
+	}
 }

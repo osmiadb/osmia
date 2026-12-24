@@ -449,6 +449,24 @@ func TestStatementComputedValueAndScanBytesOnRootAndScopes(t *testing.T) {
 	if got := sc.ScannedBytes(); got != 1000 {
 		t.Errorf("sc.ScannedBytes() = %d, want 1000", got)
 	}
+	if got := sc.ScopeScannedBytes(); got != 300 {
+		t.Errorf("sc.ScopeScannedBytes() = %d, want 300 (excludes direct root writes)", got)
+	}
+	nested := sc.Scope()
+	nested.AddScanBytes(50)
+	nested.Release()
+	sibling := st.Scope()
+	sibling.AddScanBytes(100)
+	sibling.Release()
+	if got := nested.ScopeScannedBytes(); got != 50 {
+		t.Errorf("nested.ScopeScannedBytes() = %d, want 50", got)
+	}
+	if got := sc.ScopeScannedBytes(); got != 350 {
+		t.Errorf("sc.ScopeScannedBytes() = %d, want 350 (includes nested, excludes sibling and root)", got)
+	}
+	if got := st.ScannedBytes(); got != 1150 {
+		t.Errorf("st.ScannedBytes() = %d, want 1150", got)
+	}
 	if st.PageScannedBytes() != 0 {
 		t.Errorf("initial PageScannedBytes() = %d, want 0", st.PageScannedBytes())
 	}
@@ -471,8 +489,8 @@ func TestStatementComputedValueAndScanBytesOnRootAndScopes(t *testing.T) {
 	}
 	st.MergeShard(shardA)
 	st.MergeShard(shardB)
-	if got := st.ScannedBytes(); got != 1650 {
-		t.Errorf("after MergeShard ScannedBytes() = %d, want 1650", got)
+	if got := st.ScannedBytes(); got != 1800 {
+		t.Errorf("after MergeShard ScannedBytes() = %d, want 1800", got)
 	}
 	if got := st.MaxValueBytes(); got != 900 {
 		t.Errorf("after MergeShard MaxValueBytes() = %d, want 900", got)

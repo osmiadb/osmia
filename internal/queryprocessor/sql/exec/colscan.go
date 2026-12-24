@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/colscan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/source"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -77,7 +78,7 @@ func (sc *tableScanner) columnar(s *plan.Scan, allowSized, needProjected bool) (
 
 // scanColumnar runs the columnar scan for s when eligible, and reports
 // whether it handled the scan or failed while checking eligibility.
-func (sc *tableScanner) scanColumnar(s *plan.Scan, rng access.Range, hook *colHook, env *bind.Env, fn func(row codec.Row, size int) (bool, error)) (bool, error) {
+func (sc *tableScanner) scanColumnar(scanAcct *account.Statement, s *plan.Scan, rng access.Range, hook *colHook, env *bind.Env, fn func(row codec.Row, size int) (bool, error)) (bool, error) {
 	if len(rng.Columns) > 0 || !s.Unordered && (hook == nil || !hook.unordered) {
 		return false, nil
 	}
@@ -90,7 +91,7 @@ func (sc *tableScanner) scanColumnar(s *plan.Scan, rng access.Range, hook *colHo
 	if err != nil {
 		return true, err
 	}
-	return true, colscan.ScanColumnar(sc.tx.scanSource(), sc.acct, t, req, s, colOpts(col, s, hook, env), func(row codec.Row, size int) (bool, error) {
+	return true, colscan.ScanColumnar(sc.tx.scanSource(), scanAcct, t, req, s, colOpts(col, s, hook, env), func(row codec.Row, size int) (bool, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {
 			return false, err

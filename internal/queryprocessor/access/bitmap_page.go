@@ -218,6 +218,9 @@ type bitmapPagePhase struct {
 // from them without fetching table_row, and counts the bytes of those keys
 // alone.
 func ScanBitmapPage(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapPageOptions, fn func(row codec.Row, size int) (PageAction, error)) (BitmapPageResult, error) {
+	if t.EveryTenant() {
+		return BitmapPageResult{}, fmt.Errorf("bitmap page scan on table %d: tenanted table requires a tenant ID", t.Def.ID)
+	}
 	adaptScope := acct.Scope()
 	defer adaptScope.Release()
 
@@ -227,12 +230,12 @@ func ScanBitmapPage(tx source.ScanSource, acct *account.Statement, t codec.Table
 		extraBytes int64
 	)
 	if opts.Where != nil || len(opts.LazyLinks) > 0 {
-		st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, opts.LazyLinks)
+		st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, opts.LazyLinks, &extraBytes)
 		if err != nil {
-			return BitmapPageResult{}, err
+			acct.AddScanBytes(uint64(extraBytes))
+			return BitmapPageResult{ScannedBytes: extraBytes}, err
 		}
 		defer st.release()
-		extraBytes += st.scannedBytes
 		if st.empty {
 			acct.AddScanBytes(uint64(extraBytes))
 			return BitmapPageResult{ScannedBytes: extraBytes}, nil
@@ -251,17 +254,18 @@ func scanBitmapPageWithProbes(tx source.ScanSource, acct *account.Statement, t c
 	}
 	s, err := newOrderScan(tx, acct, t, opts, whereBM, lazyProbes, initialScannedBytes, fn)
 	if err != nil {
-		return BitmapPageResult{}, err
+		acct.AddScanBytes(uint64(initialScannedBytes))
+		return BitmapPageResult{ScannedBytes: initialScannedBytes}, err
 	}
 	defer func() {
 		acct.AddScanBytes(uint64(s.res.ScannedBytes))
 	}()
 	defer s.release()
 	if err := s.run(); err != nil && !errors.Is(err, errPageStop) {
-		return BitmapPageResult{}, err
+		return s.res, err
 	}
 	if err := s.finish(); err != nil {
-		return BitmapPageResult{}, err
+		return s.res, err
 	}
 	return s.res, nil
 }

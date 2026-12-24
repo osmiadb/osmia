@@ -249,7 +249,7 @@ func scanEventPage(tx source.EventScanSource, acct *account.Statement, src catal
 		return nil
 	})
 	if err != nil {
-		return PageScanResult{}, err
+		return res, err
 	}
 	return res, nil
 }

@@ -361,6 +361,10 @@ func (sc *tableScanner) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn
 // row of a scan of every row of a tenant when the caller does not need the
 // order of the keys, which hook can say (access/colscan).
 func (sc *tableScanner) scanCols(s *plan.Scan, env *bind.Env, left []types.Value, hook *colHook, fn func(row codec.Row, size int) (bool, error)) error {
+	return sc.scanColsWithAcct(sc.acct, s, env, left, hook, fn)
+}
+
+func (sc *tableScanner) scanColsWithAcct(scanAcct *account.Statement, s *plan.Scan, env *bind.Env, left []types.Value, hook *colHook, fn func(row codec.Row, size int) (bool, error)) error {
 	c := sc.cursors.claim(scanCursor{s})
 	defer c.release()
 	var scope *account.Statement
@@ -391,7 +395,7 @@ func (sc *tableScanner) scanCols(s *plan.Scan, env *bind.Env, left []types.Value
 		left = row
 	}
 	if s.Bitmap != nil {
-		return sc.scanBitmap(s, c, env, left, getAcct, hook, fn)
+		return sc.scanBitmap(scanAcct, s, c, env, left, getAcct, hook, fn)
 	}
 	buf := &rangeBuffer{}
 	if c != nil {
@@ -405,7 +409,7 @@ func (sc *tableScanner) scanCols(s *plan.Scan, env *bind.Env, left []types.Value
 		return err
 	}
 	rng.Tenants = tenants
-	if done, err := sc.scanColumnar(s, rng, hook, env, fn); done {
+	if done, err := sc.scanColumnar(scanAcct, s, rng, hook, env, fn); done {
 		return err
 	}
 	tx, err := sc.cursors.reader(c)
@@ -416,7 +420,7 @@ func (sc *tableScanner) scanCols(s *plan.Scan, env *bind.Env, left []types.Value
 	if s.Reverse {
 		scan = access.ScanReverse
 	}
-	return scan(tx, sc.acct, sc.tables.table(s.Table.TableRef), rng, s.ColumnsIn(env), s, func(row codec.Row, size int) (bool, error) {
+	return scan(tx, scanAcct, sc.tables.table(s.Table.TableRef), rng, s.ColumnsIn(env), s, func(row codec.Row, size int) (bool, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {
 			return false, err
@@ -425,7 +429,7 @@ func (sc *tableScanner) scanCols(s *plan.Scan, env *bind.Env, left []types.Value
 	})
 }
 
-func (sc *tableScanner) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Value, getAcct func() *account.Statement, hook *colHook, fn func(row codec.Row, size int) (bool, error)) error {
+func (sc *tableScanner) scanBitmap(scanAcct *account.Statement, s *plan.Scan, c *cursor, env *bind.Env, left []types.Value, getAcct func() *account.Statement, hook *colHook, fn func(row codec.Row, size int) (bool, error)) error {
 	tx, err := sc.cursors.reader(c)
 	if err != nil {
 		return err
@@ -448,7 +452,7 @@ func (sc *tableScanner) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left 
 		if w, ok := sc.wants[s]; ok {
 			opts.Want, opts.Residual = opt.Some(w.n), w.residual
 		}
-		_, err = access.ScanCrossLinkPage(tx, sc.acct, sc.tables.table(s.Table.TableRef), opts, func(row codec.Row, _ types.Value, size int) (access.PageAction, error) {
+		_, err = access.ScanCrossLinkPage(tx, scanAcct, sc.tables.table(s.Table.TableRef), opts, func(row codec.Row, _ types.Value, size int) (access.PageAction, error) {
 			if more, err := fn(row, size); err != nil || !more {
 				return access.PageStop, err
 			}
@@ -476,7 +480,7 @@ func (sc *tableScanner) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left 
 		if w, ok := sc.wants[s]; ok {
 			opts.Want, opts.Residual = opt.Some(w.n), w.residual
 		}
-		_, err = access.ScanBitmapPage(tx, sc.acct, sc.tables.table(s.Table.TableRef), opts, func(row codec.Row, size int) (access.PageAction, error) {
+		_, err = access.ScanBitmapPage(tx, scanAcct, sc.tables.table(s.Table.TableRef), opts, func(row codec.Row, size int) (access.PageAction, error) {
 			if more, err := fn(row, size); err != nil || !more {
 				return access.PageStop, err
 			}
@@ -579,7 +583,7 @@ func (sc *tableScanner) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left 
 		return err
 	}
 	opts.Columnar = colOpts(col, s, nil, env)
-	return access.ScanBitmap(tx, sc.acct, sc.tables.table(s.Table.TableRef), opts, func(row codec.Row, size int) (bool, error) {
+	return access.ScanBitmap(tx, scanAcct, sc.tables.table(s.Table.TableRef), opts, func(row codec.Row, size int) (bool, error) {
 		if more, err := fn(row, size); err != nil || !more {
 			return false, err
 		}
@@ -600,7 +604,11 @@ func (sc *tableScanner) scanRows(n *plan.Scan, env *bind.Env, left []types.Value
 // reads one table, and calls fn with each row for which where holds, and
 // its size. fn returns false to stop the scan.
 func (sc *tableScanner) scanWhere(s *plan.Scan, where opt.Val[bind.EvalExpr], env *bind.Env, fn func(row codec.Row, size int) (bool, error)) error {
-	return sc.scan(s, env, nil, func(row codec.Row, size int) (bool, error) {
+	return sc.scanWhereWithAcct(sc.acct, s, where, env, fn)
+}
+
+func (sc *tableScanner) scanWhereWithAcct(scanAcct *account.Statement, s *plan.Scan, where opt.Val[bind.EvalExpr], env *bind.Env, fn func(row codec.Row, size int) (bool, error)) error {
+	return sc.scanColsWithAcct(scanAcct, s, env, nil, nil, func(row codec.Row, size int) (bool, error) {
 		ok, err := holds(where, row.Values, env)
 		if err != nil || !ok {
 			return err == nil, err

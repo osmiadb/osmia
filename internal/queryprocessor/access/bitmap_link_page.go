@@ -102,12 +102,12 @@ func ScanCrossLinkPage(tx source.ScanSource, acct *account.Statement, t codec.Ta
 	)
 	if opts.Where != nil || len(opts.LazyLinks) > 0 {
 		if catalog.HasBitmapIndexes(t.Def) {
-			st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, opts.LazyLinks)
+			st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, opts.LazyLinks, &initialBytes)
 			if err != nil {
-				return BitmapPageResult{}, err
+				acct.AddScanBytes(uint64(initialBytes))
+				return BitmapPageResult{ScannedBytes: initialBytes}, err
 			}
 			defer st.release()
-			initialBytes += st.scannedBytes
 			if st.empty {
 				acct.AddScanBytes(uint64(initialBytes))
 				return BitmapPageResult{ScannedBytes: initialBytes}, nil
@@ -119,7 +119,8 @@ func ScanCrossLinkPage(tx source.ScanSource, acct *account.Statement, t codec.Ta
 		} else if len(opts.LazyLinks) > 0 {
 			probes, empty, err := prepareNoBitmapLazyProbes(tx, acct, adaptScope, opts.LazyLinks, &initialBytes)
 			if err != nil {
-				return BitmapPageResult{}, err
+				acct.AddScanBytes(uint64(initialBytes))
+				return BitmapPageResult{ScannedBytes: initialBytes}, err
 			}
 			defer func() {
 				for _, p := range probes {
@@ -169,7 +170,7 @@ func ScanCrossLinkPage(tx source.ScanSource, acct *account.Statement, t codec.Ta
 		colState:         columnarUnchecked{},
 	}
 	if err := w.run(r); err != nil && !errors.Is(err, errPageStop) {
-		return BitmapPageResult{}, err
+		return w.res, err
 	}
 	return w.res, nil
 }

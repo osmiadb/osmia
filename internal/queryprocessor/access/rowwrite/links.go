@@ -90,11 +90,17 @@ func (k targetKey) String() string { return string(k.start) }
 // there. It passes the bytes that it read through acct.
 func (k targetKey) find(tx TableWriter, acct *account.Statement, src catalog.ReadSource) (bool, error) {
 	if k.end == nil {
-		_, found, err := tx.Get(src, k.start)
+		val, found, err := tx.Get(src, k.start)
 		if err != nil {
 			return false, err
 		}
-		return found, acct.Pass(len(k.start))
+		if err := acct.Pass(len(k.start) + len(val)); err != nil {
+			return false, err
+		}
+		if found {
+			acct.AddScanBytes(uint64(len(k.start) + len(val)))
+		}
+		return found, nil
 	}
 	found := false
 	err := tx.Scan(src, k.start, k.end, func(key, _ []byte) error {
@@ -102,6 +108,7 @@ func (k targetKey) find(tx TableWriter, acct *account.Statement, src catalog.Rea
 		if err := acct.Pass(len(key)); err != nil {
 			return err
 		}
+		acct.AddScanBytes(uint64(len(key)))
 		return errLinked
 	})
 	if err != nil && !errors.Is(err, errLinked) {
@@ -554,10 +561,11 @@ func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in 
 			return err
 		}
 		src := tableIncomingSource{in: in, prefix: true}
-		err = tx.Scan(src, span.Start, span.End, func(key, _ []byte) error {
-			if err := acct.Pass(len(key)); err != nil {
+		err = tx.Scan(src, span.Start, span.End, func(key, value []byte) error {
+			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
 			}
+			acct.AddScanBytes(uint64(len(key) + len(value)))
 			if skip != nil && bytes.Equal(key, skip.Key()) {
 				return nil
 			}
@@ -585,7 +593,11 @@ func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in 
 			if err := acct.Pass(len(pkKey) + len(val)); err != nil {
 				return err
 			}
-			if !found || skip != nil && bytes.Equal(pkKey, skip.Key()) {
+			if !found {
+				return nil
+			}
+			acct.AddScanBytes(uint64(len(pkKey) + len(val)))
+			if skip != nil && bytes.Equal(pkKey, skip.Key()) {
 				return nil
 			}
 			row, err := (codec.Table{TableRef: catalog.TableRef{Def: def, Name: in.Name, NameIdent: in.NameIdent}}).DecodeRow(pkKey, val)
@@ -630,10 +642,11 @@ func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in 
 			return err
 		}
 		src := tableIncomingSource{in: in, pos: c.colPos}
-		err = tx.Scan(src, span.Start, span.End, func(key, _ []byte) error {
-			if err := acct.Pass(len(key)); err != nil {
+		err = tx.Scan(src, span.Start, span.End, func(key, value []byte) error {
+			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
 			}
+			acct.AddScanBytes(uint64(len(key) + len(value)))
 			return errLinked
 		})
 		if errors.Is(err, errLinked) {
@@ -665,6 +678,7 @@ func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in 
 			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
 			}
+			acct.AddScanBytes(uint64(len(key) + len(value)))
 			_, _, _, _, chunkID, err := tablekey.DecodeBitmapForwardKey(key, def.TenantTypeID(), valKind)
 			if err != nil {
 				return err

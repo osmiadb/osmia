@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -112,8 +113,8 @@ func (pe *pageExecutor) deadLetterSelectPage(pp *plan.PagePlan, tokOpt opt.Val[d
 		return 0, emptyPageTokens(tokOpt, page.Fingerprint), nil
 	}
 	if pp.KeyOrder == plan.NoKeyOrder {
-		return pe.runHeapPage(pp, func(fn func(row codec.Row, size int) (bool, error)) error {
-			err := access.ScanDeadLetters(pe.tx.eventSource(), dp.Scan, pe.acct, d, false, kt, rng, func(values []types.Value) error {
+		return pe.runHeapPage(pp, func(scanAcct *account.Statement, fn func(row codec.Row, size int) (bool, error)) error {
+			err := access.ScanDeadLetters(pe.tx.eventSource(), dp.Scan, scanAcct, d, false, kt, rng, func(values []types.Value) error {
 				ok, err := holds(pp.Where, values, env)
 				if err != nil || !ok {
 					return err

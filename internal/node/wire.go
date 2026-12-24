@@ -148,6 +148,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	// version > 0 reaches the JWKS manager.
 	n.catObservers.Register(n.jwks)
 	n.router = newNodeRouter(n, initMap)
+	n.watches = initWatchRegistry(n)
 	allMachines := make([]*statemachine.Machine, len(n.shards))
 	dataMachines := make([]*statemachine.Machine, len(n.dataShards))
 	allKV := make([]*kv.EngineStore, len(n.shards))
@@ -416,6 +417,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		o.Metrics.ObserveShards(n.metricsCol.Shards)
 		o.Metrics.ObserveColumnar(n.columnar.Metrics)
 		o.Metrics.ObserveBackup(n.metricsCol.Backup)
+		metrics.ObserveWatches(o.Metrics, n.watches.MetricsSnapshot)
 		registerFree := !o.InMemory && n.diskMon.FreeBytes().IsSome()
 		if err := o.Metrics.ObserveDisk(registerFree, func() metrics.Disk {
 			sn := n.diskMon.Snapshot()

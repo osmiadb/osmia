@@ -50,7 +50,7 @@ func TestStoreWaitWakesAfterHistoryAdd(t *testing.T) {
 		writes:    []commitrequest.Range{commitrequest.Point(descKey)},
 		catalog:   true,
 	}
-	if err := store.apply(6, logentry.Entry{Mutations: c.mutations}, c); err != nil {
+	if _, err := store.apply(6, logentry.Entry{Mutations: c.mutations}, c); err != nil {
 		t.Fatalf("apply(6): %v", err)
 	}
 	if !hookCalled {

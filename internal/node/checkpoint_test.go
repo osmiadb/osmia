@@ -374,7 +374,7 @@ func TestRefKVUsesOwnStepSlotWhileGlobalHoldsPoolSlot(t *testing.T) {
 		if err != nil {
 			t.Fatalf("EncodeEntry: %v", err)
 		}
-		if err := s.n.ref.ApplyEntry(lsn, data, func(logentry.LSN, []byte) error { return nil }); err != nil {
+		if _, err := s.n.ref.ApplyEntry(lsn, data, func(logentry.LSN, []byte) error { return nil }); err != nil {
 			t.Fatalf("ApplyEntry on RefKV: %v", err)
 		}
 

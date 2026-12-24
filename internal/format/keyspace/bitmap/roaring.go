@@ -700,6 +700,20 @@ func (b *RoaringBitmap) RunOptimize() {
 	b.recomputeBytes()
 }
 
+// ForEachChunkSpan calls fn for each entry in b in ascending chunk order.
+// Partial containers yield (high, high+1); full-chunk spans yield
+// (high, high+n). Iteration stops when fn returns false.
+func (b *RoaringBitmap) ForEachChunkSpan(fn func(startHigh, endHigh uint64) bool) {
+	if b == nil {
+		return
+	}
+	for _, e := range b.entries {
+		if !fn(e.high, e.end()) {
+			return
+		}
+	}
+}
+
 // ForEach calls fn for every row ID in b in ascending order until fn returns false.
 func (b *RoaringBitmap) ForEach(fn func(rowID uint64) bool) {
 	for _, e := range b.entries {

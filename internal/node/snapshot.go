@@ -5,12 +5,16 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/node/internal/uptime"
+	"github.com/osmiadb/osmia/internal/node/internal/watchreg"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -191,6 +195,8 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 		gone     []*delivery.Subscription
 		metaVer  ids.CatalogVersion
 		metaSnap authz.Snapshot
+		fences   map[keyspace.Tenant]keyspace.TenantFence
+		catVer   ids.CatalogVersion
 	)
 	releaseCol := a.n.columnar.AcquireShard(sh.id)
 	// A checkpoint flushes the State Machine without the lock of the apply,
@@ -203,6 +209,9 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 		a.n.checkpointer.MarkSnapshotInstalled(sh.id)
 		var err error
 		gone, err = a.n.installed(sh, v)
+		if err == nil && sh.id != shardmap.MetaID {
+			fences, err = adjudicator.LoadFences(v.Scan)
+		}
 		if err == nil && sh.id == shardmap.MetaID && !defectOn(defectNodeKeepsStaleState) {
 			rawVer := v.CatalogVersion()
 			metaVer = ids.CatalogVersion(rawVer)
@@ -215,6 +224,9 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 		}
 		return err
 	})
+	if err == nil {
+		catVer = ids.CatalogVersion(sh.machine.CatalogVersion())
+	}
 	if err == nil && sh.id != shardmap.MetaID {
 		pendingCol = a.n.columnar.SyncUptime(sh.id, sh.machine.ColumnarParts())
 	}
@@ -225,6 +237,18 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 	releaseCP()
 	releaseCol()
 	if err == nil {
+		var refPos opt.Val[watchreg.ShardPos]
+		if sh.id == shardmap.GlobalID {
+			refRoot := a.n.ref.Root()
+			refPos = opt.Some(watchreg.ShardPos{
+				LSN:            refRoot.Published,
+				CatalogVersion: ids.CatalogVersion(refRoot.Catalog),
+			})
+		}
+		if sh.id != shardmap.MetaID {
+			a.n.watches.OnShardFencesReplaced(sh.id, watchFenceMap(fences))
+		}
+		a.n.watches.OnSnapshotRestored(sh.id, watchreg.ShardPos{LSN: lsn, CatalogVersion: catVer}, refPos)
 		if pendingCol {
 			a.n.columnar.Wake()
 		}

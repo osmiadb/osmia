@@ -10,12 +10,15 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/node/internal/catsync"
+	"github.com/osmiadb/osmia/internal/node/internal/refkv"
+	"github.com/osmiadb/osmia/internal/node/internal/watchreg"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
@@ -264,20 +267,34 @@ func (a *shardApplier) Apply(ticket logentry.Ticket, data []byte) error {
 	catalogBefore := sh.machine.CatalogVersion()
 	rangeBefore := sh.machine.RangeDeletes()
 	var err error
+	var refApplied refkv.Applied
 	if sh == n.global {
-		err = n.ref.ApplyEntry(lsn, data, sh.machine.Apply)
+		refApplied, err = n.ref.ApplyEntry(lsn, data, sh.machine.Apply)
 	} else {
 		err = sh.machine.Apply(lsn, data)
 	}
+	var watchWrites []commitrequest.Range
 	if err == nil && decErr == nil {
-		sh.history.AddApplied(ticket, adjudicator.DeriveEntryWrites(e.Mutations))
+		watchWrites = adjudicator.DeriveEntryWrites(e.Mutations)
+		sh.history.AddApplied(ticket, watchWrites)
 	}
-	catalogChanged := sh.machine.CatalogVersion() != catalogBefore
+	catVer := ids.CatalogVersion(sh.machine.CatalogVersion())
+	catalogChanged := logentry.LSN(catVer) != catalogBefore
 	rangeDeleted := sh.machine.RangeDeletes() != rangeBefore
 	sh.applyMu.Unlock()
 	if err != nil {
 		return err
 	}
+	if sh == n.global && decErr == nil {
+		n.watches.OnRefApplied(refApplied.Root.Published, ids.CatalogVersion(refApplied.Root.Catalog), refApplied.Writes)
+	}
+	if sh != n.meta && decErr == nil {
+		if err := applyWatchFences(n, sh, e.Mutations); err != nil {
+			n.stopOnFailure(err)
+			return err
+		}
+	}
+	n.watches.OnShardApplied(sh.id, watchreg.ShardPos{LSN: lsn, CatalogVersion: catVer}, watchWrites)
 	sh.pendingAudits.Flush(lsn)
 	if rangeDeleted {
 		n.diskMon.Wake()

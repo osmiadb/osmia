@@ -73,7 +73,7 @@ func TestStoreApplyOrderWaitAndClose(t *testing.T) {
 		}
 
 		// Out-of-order LSN must be rejected without advancing Root.
-		if err := store.apply(7, logentry.Entry{}, change{}); err == nil {
+		if _, err := store.apply(7, logentry.Entry{}, change{}); err == nil {
 			t.Fatal("out-of-order apply succeeded, want error")
 		}
 		if got := store.PublishedLSN(); got != 5 {
@@ -87,7 +87,7 @@ func TestStoreApplyOrderWaitAndClose(t *testing.T) {
 			t.Fatal("Wait(6) closed before LSN 6 was applied")
 		default:
 		}
-		if err := store.apply(6, logentry.Entry{}, change{}); err != nil {
+		if _, err := store.apply(6, logentry.Entry{}, change{}); err != nil {
 			t.Fatalf("apply(6): %v", err)
 		}
 		select {
@@ -106,7 +106,7 @@ func TestStoreApplyOrderWaitAndClose(t *testing.T) {
 		default:
 			t.Fatal("Wait(10) did not close on Store.Close")
 		}
-		if err := store.apply(7, logentry.Entry{}, change{}); !errors.Is(err, kv.ErrClosed) {
+		if _, err := store.apply(7, logentry.Entry{}, change{}); !errors.Is(err, kv.ErrClosed) {
 			t.Fatalf("apply after Close = %v, want kv.ErrClosed", err)
 		}
 		if _, err := store.View(); !errors.Is(err, kv.ErrClosed) {
@@ -234,7 +234,7 @@ func TestApplyForwardsTableDeleteRangeElapsed(t *testing.T) {
 				t.Error(cerr)
 			}
 		})
-		if err := store.apply(2, logentry.Entry{}, change{mutations: []logentry.Mutation{
+		if _, err := store.apply(2, logentry.Entry{}, change{mutations: []logentry.Mutation{
 			logentry.TablePut{Key: []byte("a"), Value: []byte("1")},
 			logentry.TablePut{Key: []byte("b"), Value: []byte("2")},
 			logentry.TablePut{Key: []byte("c"), Value: []byte("3")},
@@ -244,7 +244,7 @@ func TestApplyForwardsTableDeleteRangeElapsed(t *testing.T) {
 		if err := store.Flush(); err != nil {
 			t.Fatalf("Flush 1: %v", err)
 		}
-		if err := store.apply(3, logentry.Entry{}, change{mutations: []logentry.Mutation{
+		if _, err := store.apply(3, logentry.Entry{}, change{mutations: []logentry.Mutation{
 			logentry.TableDeleteRange{Lower: []byte("b"), Upper: []byte("c"), Elapsed: 10 * time.Hour},
 		}}); err != nil {
 			t.Fatalf("apply delete range: %v", err)
@@ -302,7 +302,7 @@ func TestChangeOfTracksDescriptorAndNameAndSkipsOtherCatalogKinds(t *testing.T) 
 	if err != nil {
 		t.Fatalf("EncodeEntry: %v", err)
 	}
-	if err := store.ApplyEntry(8, raw, func(logentry.LSN, []byte) error { return nil }); err == nil {
+	if _, err := store.ApplyEntry(8, raw, func(logentry.LSN, []byte) error { return nil }); err == nil {
 		t.Fatal("out-of-order ApplyEntry succeeded, want error")
 	}
 	if got := store.history.Size(); got != 0 {

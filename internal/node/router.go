@@ -86,6 +86,7 @@ func newNodeRouter(n *Node, initMap opt.Val[shardmap.Map]) *nodeRouter {
 func (r *nodeRouter) setMap(m shardmap.Map) {
 	r.mu.Lock()
 	r.placement = m
+	r.node.watches.OnShardMapEpoch(m.Epoch)
 	r.mu.Unlock()
 }
 

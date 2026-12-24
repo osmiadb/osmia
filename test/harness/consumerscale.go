@@ -505,9 +505,9 @@ func MeasureConsumerDiskWithFlushes(ctx context.Context, dir string, flushAt fun
 	s, closeNode, err := openScaleNode(ctx, dir, 1,
 		workload.CreateTenantType,
 		"CREATE STREAM disk_w "+workload.LoadEventColumns+" WITH (max_age = '1 second')",
-		"CREATE CONSUMER disk_wc ON disk_w WITH (max_inflight_per_tenant = 1000, dead_letter_max_age = '1 second')",
+		"CREATE CONSUMER disk_wc ON disk_w WITH (max_inflight_per_tenant = 1000, dead_letter_max_age = '1 second', completed_max_age = '1 second')",
 		"CREATE STREAM disk_l "+workload.LoadEventColumns+" WITH (max_age = '1 second')",
-		"CREATE CONSUMER disk_lc ON disk_l START AT EARLIEST WITH (max_inflight_per_tenant = 1000, dead_letter_max_age = '1 second')",
+		"CREATE CONSUMER disk_lc ON disk_l START AT EARLIEST WITH (max_inflight_per_tenant = 1000, dead_letter_max_age = '1 second', completed_max_age = '1 second')",
 	)
 	if err != nil {
 		return ConsumerDisk{}, err

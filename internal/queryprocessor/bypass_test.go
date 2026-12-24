@@ -14,15 +14,12 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
-	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -298,37 +295,5 @@ func TestRequestTagAndTraceIDPropagation(t *testing.T) {
 	emptyReq := newRequest(WithRequestTag(t.Context(), opt.None[ids.Tag]()), tenant.Key{})
 	if emptyReq.Tag.IsSome() || emptyReq.TraceID != "" {
 		t.Fatalf("emptyReq = (tag=%v, trace=%q), want (None, \"\")", emptyReq.Tag, emptyReq.TraceID)
-	}
-
-	// Verify interactive Transaction copies Tag and TraceID into account.Request.
-	l := newEnv(t, true).start(t, clock.Real{})
-	deps := l.interactiveDeps()
-	var seenTag opt.Val[ids.Tag]
-	var seenTrace ids.TraceID
-	origNewTx := deps.NewTx
-	deps.NewTx = func(s, shared *snapshots.Handle, r *account.Request) *txn.Tx {
-		seenTag = r.Tag
-		seenTrace = r.TraceID
-		return origNewTx(s, shared, r)
-	}
-	if err := interactive.Run(ctx, deps, interactive.Begin{
-		Tenant:      tenant.Key{},
-		Key:         nil,
-		ReadOnly:    false,
-		Fence:       fencetoken.Digest{},
-		Tag:         requestTag(ctx),
-		TraceID:     requestTraceID(ctx),
-		TargetShard: shardmap.GlobalID,
-		Cap:         internalcap.MintLoopbackDataTx(),
-	}, func(*Interactive) (End, error) {
-		return Rollback, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if got, ok := seenTag.Get(); !ok || got != tag {
-		t.Fatalf("interactive req.Tag = (%v, %t), want (%v, true)", got, ok, tag)
-	}
-	if seenTrace != ids.TraceID(trace) {
-		t.Fatalf("interactive req.TraceID = %q, want %q", seenTrace, trace)
 	}
 }

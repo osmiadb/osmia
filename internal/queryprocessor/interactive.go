@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -40,6 +41,8 @@ type Begin struct {
 	// Fence is the digest of the fence_token of the begin, or the zero
 	// Digest when it has none.
 	Fence fencetoken.Digest
+	// Tag is the validated optional request tag of the begin.
+	Tag opt.Val[ids.Tag]
 	// Cap authorizes the interactive transaction.
 	Cap auth.DataTxCap
 }
@@ -86,7 +89,7 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 		Key:         b.Key,
 		ReadOnly:    b.ReadOnly,
 		Fence:       b.Fence,
-		Tag:         requestTag(ctx),
+		Tag:         b.Tag,
 		TraceID:     requestTraceID(ctx),
 		TargetShard: targetShard,
 		Cap:         b.Cap,
@@ -111,8 +114,12 @@ func (p *Processor) interactiveDeps() interactive.Deps[Step] {
 		ConfirmedSnapshot: p.confirmedSnapshot,
 		CatchUpRequested:  p.catchUpCatalog,
 		CatchUpCatalog:    p.router.CatchUpCatalog,
-		NewTx:             p.newTxWithShared,
+		NewTx: func(s, shared *snapshots.Handle, req *account.Request) *txn.Tx {
+			observeRequest(req.Context(), req)
+			return p.newTxWithShared(s, shared, req)
+		},
 		NewTxCustomShared: func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx {
+			observeRequest(req.Context(), req)
 			return txn.NewWithShared(s, shared, p.txLeader(nil), req)
 		},
 		CommitTx: func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca interactive.CommitAuth) error {

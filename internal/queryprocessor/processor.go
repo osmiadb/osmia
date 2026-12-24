@@ -596,6 +596,7 @@ func newRequest(ctx context.Context, tn tenant.Key) *account.Request {
 	req := account.NewRequest(ctx, tn, account.User)
 	req.Tag = requestTag(ctx)
 	req.TraceID = requestTraceID(ctx)
+	observeRequest(ctx, req)
 	return req
 }
 

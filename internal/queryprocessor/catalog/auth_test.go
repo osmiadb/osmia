@@ -1,12 +1,14 @@
 package catalog
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -277,5 +279,236 @@ func TestRoleGraphMaxDepthAndCycles(t *testing.T) {
 	roles[a] = RoleRecord{Name: a, MemberOf: []authz.RoleName{c}}
 	if _, ok := RoleGraphMaxDepth(roles); ok {
 		t.Fatal("expected cycle detection")
+	}
+}
+
+func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testing.T) {
+	mustEnc := func(b []byte, err error) []byte {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	makeCountingScan := func(kv map[string][]byte) (Scan, *int, *int, *int) {
+		var total, rootNames, descScans int
+		rootSpan := keyspace.NameGroupSpan(NoNamespace)
+		descSpan := keyspace.DescriptorSpan()
+		sc := Scan(func(lower, upper []byte, fn func(key, value []byte) error) error {
+			total++
+			if bytes.Equal(lower, rootSpan.Start) && bytes.Equal(upper, rootSpan.End) {
+				rootNames++
+			}
+			if bytes.Equal(lower, descSpan.Start) && bytes.Equal(upper, descSpan.End) {
+				descScans++
+			}
+			return scanOf(kv)(lower, upper, fn)
+		})
+		return sc, &total, &rootNames, &descScans
+	}
+
+	const (
+		nsID       ObjectID = 2
+		tableID    ObjectID = 10
+		streamID   ObjectID = 11
+		queueID    ObjectID = 12
+		consumerID ObjectID = 13
+		scheduleID ObjectID = 14
+		plainType  ObjectID = 15
+		tenantType ObjectID = 16
+	)
+
+	kv1 := map[string][]byte{}
+	put := func(kv map[string][]byte, k, v []byte) { kv[string(k)] = v }
+	put(kv1, NameKey(NoNamespace, "billing"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindNamespace, ID: nsID})))
+	put(kv1, NameKey(nsID, "invoices"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindTable, ID: tableID})))
+	put(kv1, NameKey(nsID, "events"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindStream, ID: streamID})))
+	put(kv1, NameKey(nsID, "jobs"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindQueue, ID: queueID})))
+	put(kv1, NameKey(nsID, "worker"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindConsumer, ID: consumerID})))
+	put(kv1, NameKey(nsID, "daily"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindSchedule, ID: scheduleID})))
+	put(kv1, NameKey(nsID, "currency"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindType, ID: plainType})))
+	put(kv1, NameKey(nsID, "workspace_id"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindType, ID: tenantType})))
+	put(kv1, DescriptorKey(tenantType), mustEnc(EncodeDescriptor(&NominalType{ID: tenantType, Base: types.Of(types.String), IsTenant: true})))
+
+	// Without tenant-type grants or issuers, LoadAuthSnapshot still scans
+	// Names(NoNamespace) once to populate schemaNames and objectIdentities,
+	// without scanning DescriptorSpan.
+	versions := NewVersions()
+	sc1, total1, rootNames1, descScans1 := makeCountingScan(kv1)
+	snap1, err := versions.Take(1).Auth(sc1)
+	if err != nil {
+		t.Fatalf("v1 Auth: %v", err)
+	}
+	if *rootNames1 != 1 || *descScans1 != 0 {
+		t.Fatalf("v1 scans: rootNames=%d descScans=%d, want (1, 0)", *rootNames1, *descScans1)
+	}
+
+	billing := mustValidName(t, "billing")
+	if got, ok := snap1.SchemaTargetByID(nsID); !ok || got != authz.SchemaTarget(billing) {
+		t.Fatalf("v1 SchemaTargetByID(%d) = (%v, %t), want (%v, true)", nsID, got, ok, authz.SchemaTarget(billing))
+	}
+	wantV1 := []struct {
+		id   ObjectID
+		name string
+		kind authz.TargetKind
+	}{
+		{tableID, "invoices", authz.TargetKindTable},
+		{streamID, "events", authz.TargetKindStream},
+		{queueID, "jobs", authz.TargetKindQueue},
+		{consumerID, "worker", authz.TargetKindConsumer},
+		{scheduleID, "daily", authz.TargetKindSchedule},
+	}
+	for _, tc := range wantV1 {
+		got, ok := snap1.ObjectIdentityByID(tc.id)
+		want := authz.CatalogObjectIdentity{
+			SchemaID: nsID,
+			Schema:   billing,
+			Name:     mustValidName(t, tc.name),
+			Kind:     tc.kind,
+		}
+		if !ok || got != want || !got.PrivilegeTarget().Valid() {
+			t.Fatalf("v1 ObjectIdentityByID(%d) = (%+v, %t), want (%+v, true)", tc.id, got, ok, want)
+		}
+	}
+	if _, ok := snap1.ObjectIdentityByID(nsID); ok {
+		t.Fatal("v1 ObjectIdentityByID unexpectedly returned namespace")
+	}
+	if _, ok := snap1.ObjectIdentityByID(plainType); ok {
+		t.Fatal("v1 ObjectIdentityByID unexpectedly returned plain type")
+	}
+	if _, ok := snap1.ObjectIdentityByID(tenantType); ok {
+		t.Fatal("v1 ObjectIdentityByID unexpectedly returned tenant type")
+	}
+
+	// 10,000 repeated lookups must perform zero additional Scan calls.
+	beforeLookups := *total1
+	for range 10_000 {
+		if _, ok := snap1.ObjectIdentityByID(tableID); !ok {
+			t.Fatal("ObjectIdentityByID(tableID) missing")
+		}
+		if _, ok := snap1.SchemaTargetByID(nsID); !ok {
+			t.Fatal("SchemaTargetByID(nsID) missing")
+		}
+	}
+	if *total1 != beforeLookups {
+		t.Fatalf("lookups triggered %d storage scans, want 0", *total1-beforeLookups)
+	}
+
+	// With both a tenant-type grant and a tenant-type issuer, LoadAuthSnapshot
+	// reuses the same single namespace scan.
+	kvIssuer := make(map[string][]byte, len(kv1)+2)
+	for k, v := range kv1 {
+		kvIssuer[k] = v
+	}
+	ttGrant := GrantRecord{Role: authz.RoleReadAll(), Privilege: authz.PrivCrossTenantSelect, Target: TenantTypeGrantTarget(billing, mustValidName(t, "workspace_id"))}
+	put(kvIssuer, mustEnc(GrantKey(ttGrant)), mustEnc(EncodeGrantRecord(ttGrant)))
+	issName, err := authz.ParseIssuerName("idp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	issClaim, err := authz.ParseIssuerClaim("https://idp.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksURL, err := authz.ParseJWKSURL("https://idp.example/jwks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aud, err := authz.ParseAudience("osmia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimKey, err := authz.ParseClaimKey("ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(kvIssuer, IssuerKey(20), mustEnc(EncodeTokenIssuerRecord(TokenIssuerRecord{
+		Name:       issName,
+		Issuer:     issClaim,
+		JWKSURL:    jwksURL,
+		Audience:   aud,
+		Roles:      []authz.RoleName{authz.RoleReadAll()},
+		Tenant:     opt.Some(IssuerTenantSpec{TypeName: IssuerTenantTypeName{Schema: billing, Type: mustValidName(t, "workspace_id")}, Claim: claimKey}),
+		Generation: 1,
+	})))
+	scIss, _, rootNamesIss, descScansIss := makeCountingScan(kvIssuer)
+	snapIss, err := LoadAuthSnapshot(scIss)
+	if err != nil {
+		t.Fatalf("LoadAuthSnapshot with tenant grant and issuer: %v", err)
+	}
+	if *rootNamesIss != 1 || *descScansIss != 1 {
+		t.Fatalf("tenant grant+issuer scans: rootNames=%d descScans=%d, want (1, 1)", *rootNamesIss, *descScansIss)
+	}
+	if got, ok := snapIss.ObjectIdentityByID(tableID); !ok || got.Name != mustValidName(t, "invoices") {
+		t.Fatalf("snapIss ObjectIdentityByID(%d) = (%+v, %t), want billing.invoices", tableID, got, ok)
+	}
+	if !snapIss.HasPrivilege([]authz.RoleName{authz.RoleReadAll()}, authz.RequiredPrivilege{Privilege: authz.PrivCrossTenantSelect, Target: authz.TenantTypeTarget(ids.TenantTypeID(tenantType))}) {
+		t.Fatal("snapIss missing tenant-type privilege")
+	}
+
+	// Version 2: rename namespace billing -> finance and rename all 5 objects.
+	kv2 := map[string][]byte{}
+	put(kv2, NameKey(NoNamespace, "finance"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindNamespace, ID: nsID})))
+	put(kv2, NameKey(nsID, "bills"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindTable, ID: tableID})))
+	put(kv2, NameKey(nsID, "stream_v2"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindStream, ID: streamID})))
+	put(kv2, NameKey(nsID, "queue_v2"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindQueue, ID: queueID})))
+	put(kv2, NameKey(nsID, "consumer_v2"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindConsumer, ID: consumerID})))
+	put(kv2, NameKey(nsID, "schedule_v2"), mustEnc(EncodeNameTarget(NameTarget{Kind: KindSchedule, ID: scheduleID})))
+	sc2, _, _, _ := makeCountingScan(kv2)
+	snap2, err := versions.Take(2).Auth(sc2)
+	if err != nil {
+		t.Fatalf("v2 Auth: %v", err)
+	}
+	finance := mustValidName(t, "finance")
+	if got, ok := snap2.SchemaTargetByID(nsID); !ok || got != authz.SchemaTarget(finance) {
+		t.Fatalf("v2 SchemaTargetByID(%d) = (%v, %t), want (%v, true)", nsID, got, ok, authz.SchemaTarget(finance))
+	}
+	for _, tc := range []struct {
+		id   ObjectID
+		name string
+		kind authz.TargetKind
+	}{
+		{tableID, "bills", authz.TargetKindTable},
+		{streamID, "stream_v2", authz.TargetKindStream},
+		{queueID, "queue_v2", authz.TargetKindQueue},
+		{consumerID, "consumer_v2", authz.TargetKindConsumer},
+		{scheduleID, "schedule_v2", authz.TargetKindSchedule},
+	} {
+		got, ok := snap2.ObjectIdentityByID(tc.id)
+		want := authz.CatalogObjectIdentity{
+			SchemaID: nsID,
+			Schema:   finance,
+			Name:     mustValidName(t, tc.name),
+			Kind:     tc.kind,
+		}
+		if !ok || got != want {
+			t.Fatalf("v2 ObjectIdentityByID(%d) = (%+v, %t), want (%+v, true)", tc.id, got, ok, want)
+		}
+	}
+	// Earlier snapshot remains immutable.
+	if got, ok := snap1.SchemaTargetByID(nsID); !ok || got != authz.SchemaTarget(billing) {
+		t.Fatalf("v1 SchemaTargetByID mutated: (%v, %t)", got, ok)
+	}
+	if got, ok := snap1.ObjectIdentityByID(tableID); !ok || got.Schema != billing || got.Name != mustValidName(t, "invoices") {
+		t.Fatalf("v1 ObjectIdentityByID mutated: (%+v, %t)", got, ok)
+	}
+
+	// Version 3: drop objects and namespace.
+	kv3 := map[string][]byte{}
+	sc3, _, _, _ := makeCountingScan(kv3)
+	snap3, err := versions.Take(3).Auth(sc3)
+	if err != nil {
+		t.Fatalf("v3 Auth: %v", err)
+	}
+	if _, ok := snap3.SchemaTargetByID(nsID); ok {
+		t.Fatal("v3 SchemaTargetByID returned dropped namespace")
+	}
+	for _, id := range []ObjectID{tableID, streamID, queueID, consumerID, scheduleID} {
+		if _, ok := snap3.ObjectIdentityByID(id); ok {
+			t.Fatalf("v3 ObjectIdentityByID(%d) returned dropped object", id)
+		}
+	}
+	if _, ok := snap2.ObjectIdentityByID(tableID); !ok {
+		t.Fatal("v2 ObjectIdentityByID mutated after v3 drop")
 	}
 }

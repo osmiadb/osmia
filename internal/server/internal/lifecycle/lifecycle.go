@@ -17,7 +17,8 @@
 //     and CloneSource return LEADER_UNAVAILABLE until attached.
 //   - Serve drains in order: refuse new requests (conns.Stop), close listener
 //     and drain Serve result, enter phaseStopping, end Clone streams
-//     immediately (conns.EndClones), wait for active non-Consume/non-Clone
+//     immediately (conns.EndClones), end Watch streams immediately
+//     (conns.EndWatches), wait for active non-Consume/non-Clone/non-Watch
 //     requests up to StopWait, end Consume streams (conns.EndConsumes), and
 //     run hs.Shutdown (falling back to conns.CloseAfter and hs.Close on
 //     deadline exceeded). Serve never drains Consume credit readers; callers
@@ -446,6 +447,11 @@ func (l *Lifecycle) Serve(ctx context.Context, failed <-chan error, stopWaiting 
 	// Online Clone streams are read-only and pin WAL floors, so end them as
 	// soon as SIGTERM begins rather than waiting for StopWait.
 	if err := l.phase.d.Conns.EndClones(); err != nil {
+		return l.phase.bug(stopCtx, err)
+	}
+	// Watch streams are read-only push subscriptions, so end them immediately
+	// when shutdown begins rather than waiting for StopWait.
+	if err := l.phase.d.Conns.EndWatches(); err != nil {
 		return l.phase.bug(stopCtx, err)
 	}
 	// The server waits for the requests in progress, up to the limit. Then

@@ -49,6 +49,12 @@ func (emptyDefectSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName
 func (emptyDefectSnapshot) HasPrivilege([]authz.RoleName, authz.RequiredPrivilege) bool {
 	return false
 }
+func (emptyDefectSnapshot) SchemaTargetByID(ids.ObjectID) (authz.PrivilegeTarget, bool) {
+	return authz.PrivilegeTarget{}, false
+}
+func (emptyDefectSnapshot) ObjectIdentityByID(ids.ObjectID) (authz.CatalogObjectIdentity, bool) {
+	return authz.CatalogObjectIdentity{}, false
+}
 
 func TestSysviewIgnoresScopeDefect(t *testing.T) {
 	iss, err := authz.ParseIssuerName("idp")

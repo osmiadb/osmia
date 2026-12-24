@@ -524,3 +524,41 @@ func TestPrivilegeTargetValidationAndMatch(t *testing.T) {
 		}
 	}
 }
+
+func TestTargetKindAndCatalogObjectIdentity(t *testing.T) {
+	if TargetKindUnspecified.Valid() || TargetKind(99).Valid() {
+		t.Fatal("invalid TargetKind reported valid")
+	}
+	schema := mustValidName(t, "schema", "public")
+	obj := mustValidName(t, "object", "items")
+	if (TargetKindUnspecified.Target(schema, obj)).Valid() {
+		t.Fatal("TargetKindUnspecified produced a valid PrivilegeTarget")
+	}
+	if (CatalogObjectIdentity{SchemaID: 0, Schema: schema, Name: obj, Kind: TargetKindTable}).PrivilegeTarget().Valid() {
+		t.Fatal("CatalogObjectIdentity with SchemaID 0 produced a valid PrivilegeTarget")
+	}
+	if (CatalogObjectIdentity{SchemaID: 1, Schema: types.ValidName{}, Name: obj, Kind: TargetKindTable}).PrivilegeTarget().Valid() {
+		t.Fatal("CatalogObjectIdentity with zero Schema produced a valid PrivilegeTarget")
+	}
+	if (CatalogObjectIdentity{SchemaID: 1, Schema: schema, Name: types.ValidName{}, Kind: TargetKindTable}).PrivilegeTarget().Valid() {
+		t.Fatal("CatalogObjectIdentity with zero Name produced a valid PrivilegeTarget")
+	}
+	for _, tc := range []struct {
+		kind TargetKind
+		want PrivilegeTarget
+	}{
+		{TargetKindTable, TableTarget(schema, obj)},
+		{TargetKindStream, StreamTarget(schema, obj)},
+		{TargetKindQueue, QueueTarget(schema, obj)},
+		{TargetKindConsumer, ConsumerTarget(schema, obj)},
+		{TargetKindSchedule, ScheduleTarget(schema, obj)},
+	} {
+		if !tc.kind.Valid() {
+			t.Errorf("TargetKind %d reported invalid", tc.kind)
+		}
+		got := (CatalogObjectIdentity{SchemaID: 1, Schema: schema, Name: obj, Kind: tc.kind}).PrivilegeTarget()
+		if !got.Valid() || got.TargetMsg().String() != tc.want.TargetMsg().String() {
+			t.Errorf("TargetKind %d PrivilegeTarget = %q, want %q", tc.kind, got.TargetMsg().String(), tc.want.TargetMsg().String())
+		}
+	}
+}

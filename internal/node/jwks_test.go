@@ -44,6 +44,12 @@ func (nodeIssuerSnap) ExpandRoles(direct []authz.RoleName) []authz.RoleName { re
 func (nodeIssuerSnap) HasPrivilege([]authz.RoleName, authz.RequiredPrivilege) bool {
 	return false
 }
+func (nodeIssuerSnap) SchemaTargetByID(ids.ObjectID) (authz.PrivilegeTarget, bool) {
+	return authz.PrivilegeTarget{}, false
+}
+func (nodeIssuerSnap) ObjectIdentityByID(ids.ObjectID) (authz.CatalogObjectIdentity, bool) {
+	return authz.CatalogObjectIdentity{}, false
+}
 
 func TestNodeJWKSRegisteredAndWiredToSysview(t *testing.T) {
 	jwksBody, err := jwkstest.EncodeJWKS(jwkstest.P256().WithKID("k1").WithAlg("ES256").PublicJWK())

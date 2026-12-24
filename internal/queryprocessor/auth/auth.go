@@ -80,6 +80,15 @@ func (lp LivePrincipal) ExpandedRoles() []authz.RoleName {
 	return slices.Clone(lp.expanded)
 }
 
+// Snapshot returns the immutable authz.Snapshot against which lp was verified,
+// or false if lp is invalid.
+func (lp LivePrincipal) Snapshot() (authz.Snapshot, bool) {
+	if !lp.Valid() {
+		return nil, false
+	}
+	return lp.snap, true
+}
+
 // AuthFailureError wraps a client-safe UNAUTHENTICATED error with the
 // specific cause recorded in metrics.
 type AuthFailureError struct {

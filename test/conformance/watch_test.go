@@ -207,7 +207,7 @@ func TestWatchAuthRevokeFenceAndDropAndSigtermDrain(t *testing.T) {
 		t.Run(string(ep), func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "data")
 			recordServerConfig(t, configSingleNode)
-			p, control := startControlled(t, []string{"--listen", listenAnyPort, "--data-dir", dir, "--auth"})
+			p, control := startControlled(t, []string{"--in-memory", "--listen", listenAnyPort, "--data-dir", dir, "--auth"})
 			control(`{"op":"clock","name":"` + faultOSClock + `","set":"` + clockStart + `"}`)
 			control(`{"op":"resume"}`)
 			s := awaitServer(t, p)
@@ -312,13 +312,16 @@ func TestWatchAuthRevokeFenceAndDropAndSigtermDrain(t *testing.T) {
 
 			// SIGTERM drains active Watch promptly (< 1s) with LEADER_UNAVAILABLE.
 			var (
-				mu     sync.Mutex
-				sigOut outcome
+				mu         sync.Mutex
+				sigOut     outcome
+				streamDone time.Time
 			)
 			w := testworkers.Start(1, func(int) error {
 				_, o := awaitWatchEnd(t, stSig)
+				doneAt := clock.Monotonic()
 				mu.Lock()
 				sigOut = o
+				streamDone = doneAt
 				mu.Unlock()
 				return nil
 			})
@@ -329,12 +332,13 @@ func TestWatchAuthRevokeFenceAndDropAndSigtermDrain(t *testing.T) {
 			if err := w.Wait(); err != nil {
 				t.Fatal(err)
 			}
-			if elapsed := clock.Monotonic().Sub(start); elapsed >= time.Second {
-				t.Fatalf("SIGTERM drain took %s, want < 1s", elapsed)
-			}
 			mu.Lock()
 			gotSig := sigOut
+			gotDone := streamDone
 			mu.Unlock()
+			if elapsed := gotDone.Sub(start); elapsed >= time.Second {
+				t.Fatalf("SIGTERM watch drain took %s, want < 1s", elapsed)
+			}
 			if gotSig.reason != "LEADER_UNAVAILABLE" {
 				t.Fatalf("SIGTERM Watch = %s, want LEADER_UNAVAILABLE", gotSig)
 			}

@@ -143,6 +143,9 @@ func (s *Shipper) stepBase(ctx context.Context) (bool, error) {
 		}
 		s.activeBase = b
 		s.mu.Unlock()
+		if testport.Enabled {
+			testport.Stall(testport.Network, testport.BackupBaseHold)
+		}
 		return true, nil
 	}
 

@@ -627,6 +627,7 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 			s.mu.Lock()
 			s.activeGC = nil
 			clear(s.gcActiveRefs)
+			s.gcDue = true
 			s.nextGCWall = s.clk.Now().Add(s.gcInterval)
 			s.nextGCMono = clock.Monotonic().Add(s.gcInterval)
 			s.mu.Unlock()
@@ -636,7 +637,6 @@ func (s *Shipper) Step(ctx context.Context) (background.Next, error) {
 			return background.Next{More: true}, nil
 		}
 		s.mu.Lock()
-		s.gcDue = false
 		s.nextGCWall = s.clk.Now().Add(s.gcInterval)
 		s.nextGCMono = clock.Monotonic().Add(s.gcInterval)
 		s.mu.Unlock()

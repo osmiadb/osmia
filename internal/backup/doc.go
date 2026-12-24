@@ -90,7 +90,9 @@
 //     size <= 1,000 and key-based cursors that only advance; each step fetches
 //     one page, reads one manifest, deletes one candidate, or aborts one
 //     orphaned incomplete upload belonging to this database's shards, its own
-//     watermarks key, or marker.
+//     watermarks key, or marker. gcDue is cleared when a pass starts (not when
+//     it completes) and restored when Step discards a failed pass, so a base
+//     completing or abandoning mid-pass schedules an immediate follow-up pass.
 //   - Restart recovery: list calls use ListPage and ListIncompletePage (under
 //     "shards/", this database's watermarks key, and marker only) with page
 //     size <= 1,000 and advancing cursors; manifest and abort indices advance

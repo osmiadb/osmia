@@ -236,6 +236,10 @@ func backupUnreachableFaultRun(ctx context.Context, dir string, s Seed, defects 
 // multipart upload, subsequent base + retention GC verified from s3fake delete
 // log, and in-range PITR restore.
 func backupKillInBaseUploadFaultRun(ctx context.Context, dir string, s Seed, defects []string, res *Result) (int, error) {
+	return runBackupKillInBaseUpload(ctx, dir, s, defects, res, false)
+}
+
+func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects []string, res *Result, holdGlobalBase3 bool) (int, error) {
 	bucket := fmt.Sprintf("bk-killbase-%s", s)
 	srv := s3fake.New(s3fake.Options{Bucket: bucket, ConditionalMode: s3fake.Conditional412})
 	defer srv.Close()
@@ -390,35 +394,135 @@ func backupKillInBaseUploadFaultRun(ctx context.Context, dir string, s Seed, def
 		}
 	}
 
-	tBase3 := tLife1.Add(backupFaultBasePeriodicGap + 2*time.Minute)
-	if _, err := setOSClock(p1.control, tBase3); err != nil {
+	// Advance to 150h (strictly below the 156h periodic base period and
+	// strictly above the final GC floor at tLife1+132h7m) and commit and apply
+	// one marker on each burst-written shard so base 3 cannot cut inside the
+	// burst and let retention GC discard base 2 and its burst WAL frames.
+	tFence := tLife1.Add(backupFaultBaseFenceOffset)
+	if _, err := setOSClock(p1.control, tFence); err != nil {
 		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
+	}
+	fenceOps := []workload.TxOp{
+		workload.ExecuteTxOp("", workload.MarkerStep(workload.BackupMarkerBase+1000)),
+		workload.ExecuteTxOp(plan.SrcTenant, workload.MarkerStepIn(plan.SrcTenant, workload.BackupMarkerBase+1001)),
+		workload.ExecuteTxOp(plan.DstTenant, workload.MarkerStepIn(plan.DstTenant, workload.BackupMarkerBase+1002)),
+	}
+	for _, op := range fenceOps {
+		if err := sendCheckedOp(ctx, cl1, 1, op, rec, sw); err != nil {
+			_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+			return 0, errors.Join(err, serr)
+		}
+	}
+
+	holdArmed := false
+	releaseHold := func() error {
+		if !holdArmed {
+			return nil
+		}
+		holdArmed = false
+		_, err := p1.control.do(controlRequest{Op: "fault", Kind: "network", Name: testport.BackupBaseHold, On: false})
+		return err
+	}
+	if holdGlobalBase3 {
+		// Pause autonomous background work (such as schedule upkeep on Global)
+		// before jumping to tBase3 so only the backup shipper runs ahead of
+		// bump3.
+		ctrl, err := sendControlSQL(ctx, cl1.db, rec, 0, 1, "PAUSE", workload.KindBackground, "", "PAUSE "+workload.KindBackground)
+		if err != nil {
+			_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+			return 0, errors.Join(err, serr)
+		}
+		if ctrl.Outcome != history.OK {
+			_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+			return 0, errors.Join(fmt.Errorf("PAUSE BACKGROUND failed: outcome=%s reason=%s error=%s", ctrl.Outcome, ctrl.Reason, ctrl.Error), serr)
+		}
+		if _, err := p1.control.do(controlRequest{Op: "fault", Kind: "network", Name: testport.BackupBaseHold, On: true}); err != nil {
+			_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+			return 0, errors.Join(err, serr)
+		}
+		holdArmed = true
+	}
+
+	tBase3 := tLife1.Add(backupFaultBasePeriodicGap + 2*time.Minute)
+	if _, err := setOSClock(p1.control, tBase3); err != nil {
+		rerr := releaseHold()
+		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+		return 0, errors.Join(err, rerr, serr)
+	}
+	if holdGlobalBase3 {
+		// Base queue order follows node.AllShardIDs(): "meta" first, "global"
+		// second. Pass meta's hold, then stall on global's hold so base 3's
+		// CutLSN and CutTime on global are fixed before bump3 executes.
+		if _, err := p1.control.doWithTimeout(controlRequest{Op: "stalled", Kind: "network", Name: testport.BackupBaseHold, Count: 1}, backupShipTimeout); err != nil {
+			rerr := releaseHold()
+			_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+			return 0, errors.Join(fmt.Errorf("wait for meta BackupBaseHold stall: %w", err), rerr, serr)
+		}
+		if _, err := p1.control.do(controlRequest{Op: "pass", Kind: "network", Name: testport.BackupBaseHold}); err != nil {
+			rerr := releaseHold()
+			_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+			return 0, errors.Join(fmt.Errorf("pass meta BackupBaseHold stall: %w", err), rerr, serr)
+		}
+		if _, err := p1.control.doWithTimeout(controlRequest{Op: "stalled", Kind: "network", Name: testport.BackupBaseHold, Count: 1}, backupShipTimeout); err != nil {
+			rerr := releaseHold()
+			_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+			return 0, errors.Join(fmt.Errorf("wait for global BackupBaseHold stall: %w", err), rerr, serr)
+		}
+		heldManifests := latestBaseManifestKeys(srv, backupPrefix)
+		if heldManifests[shardmap.MetaID] <= base2Latest[shardmap.MetaID] || heldManifests[shardmap.GlobalID] > base2Latest[shardmap.GlobalID] {
+			rerr := releaseHold()
+			_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+			return 0, errors.Join(fmt.Errorf("unexpected shard stalled at BackupBaseHold: meta=%q (base2=%q) global=%q (base2=%q)",
+				heldManifests[shardmap.MetaID], base2Latest[shardmap.MetaID],
+				heldManifests[shardmap.GlobalID], base2Latest[shardmap.GlobalID]), rerr, serr)
+		}
 	}
 	bump3 := workload.ExecuteTxOp("", history.Step{
 		SQL:    "INSERT INTO big (id, body) VALUES ($p1, $p2)",
 		Params: []history.Value{history.Int64Value(101), history.BytesValue([]byte("b3"))},
 	})
 	if err := sendCheckedOp(ctx, cl1, 1, bump3, rec, sw); err != nil {
+		rerr := releaseHold()
+		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+		return 0, errors.Join(err, rerr, serr)
+	}
+	if err := releaseHold(); err != nil {
 		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
 	}
-	gcWitnessed := waitForArchiveCondition(backupShipTimeout, func() bool {
-		after := latestBaseManifestKeys(srv, backupPrefix)
-		if after[shardmap.GlobalID] <= base2Latest[shardmap.GlobalID] {
-			return false
+	if holdGlobalBase3 {
+		ctrl, err := sendControlSQL(ctx, cl1.db, rec, 0, 1, "RESUME", workload.KindBackground, "", "RESUME "+workload.KindBackground)
+		if err != nil {
+			_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+			return 0, errors.Join(err, serr)
 		}
+		if ctrl.Outcome != history.OK {
+			_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+			return 0, errors.Join(fmt.Errorf("RESUME BACKGROUND failed: outcome=%s reason=%s error=%s", ctrl.Outcome, ctrl.Reason, ctrl.Error), serr)
+		}
+	}
+	var (
+		base1Deleted bool
+		allBase3     bool
+		gcDone       bool
+	)
+	gcWitnessed := waitForArchiveCondition(backupShipTimeout, func() bool {
 		deleted := srv.DeletedKeys()
+		base1Deleted = false
 		for _, key := range base1Latest {
 			if slices.Contains(deleted, key) {
-				return true
+				base1Deleted = true
+				break
 			}
 		}
-		return false
+		allBase3 = allShardsAdvancedManifests(base2Latest, latestBaseManifestKeys(srv, backupPrefix), wantShards)
+		gcDone = postBase3GCPassCompleted(srv.Requests(), backupPrefix, wantShards, base2Latest)
+		return base1Deleted && allBase3 && gcDone
 	})
 	if !gcWitnessed {
 		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
-		return 0, errors.Join(fmt.Errorf("retention GC did not delete any expired archive object; keys=%v", srv.Keys()), serr)
+		return 0, errors.Join(fmt.Errorf("retention GC after base 3 not witnessed (base1Deleted=%t allBase3=%t postBase3GC=%t); keys=%v", base1Deleted, allBase3, gcDone, srv.Keys()), serr)
 	}
 	res.Scenes[SceneBackupRetentionGC] = 1
 
@@ -438,6 +542,11 @@ func backupKillInBaseUploadFaultRun(ctx context.Context, dir string, s Seed, def
 	if !winOK {
 		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
 		return 0, errors.Join(errors.New("archive window empty after retention GC"), serr)
+	}
+	bases, _ := readArchiveBaseDetails(srv, backupPrefix)
+	if err := checkArchiveCoversBurst(bases, wantShards, burstAt); err != nil {
+		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
+		return 0, errors.Join(err, serr)
 	}
 	objs, err := writeArchiveObs(srv, backupPrefix, bucket, 1, rec.position(), sw)
 	if err != nil {

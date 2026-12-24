@@ -1,0 +1,32 @@
+//go:build osmiatest
+
+package harness
+
+import (
+	"testing"
+
+	"github.com/osmiadb/osmia/test/harness/check"
+)
+
+func TestBackupKillInBaseUploadHoldBeforeBump3(t *testing.T) {
+	if !*processesFlag {
+		t.Skip("pass -processes to run backup variant 1 forced-order regression test")
+	}
+	res := &Result{Seed: Seed(8786345211648201959), LogLayer: ServerLogLayer, Scenes: check.Scenes{}}
+	injected, err := runBackupKillInBaseUpload(Context(t), t.TempDir(), res.Seed, nil, res, true)
+	if err != nil {
+		t.Fatalf("runBackupKillInBaseUpload: %v", err)
+	}
+	if injected != 1 {
+		t.Fatalf("injected = %d, want 1", injected)
+	}
+	if len(res.Violations) != 0 {
+		t.Fatalf("unexpected violations: %+v", res.Violations)
+	}
+	if res.Scenes[SceneBackupKillInBaseUpload] != 1 {
+		t.Fatalf("missing scene %s: %+v", SceneBackupKillInBaseUpload, res.Scenes)
+	}
+	if res.Scenes[SceneBackupRetentionGC] != 1 {
+		t.Fatalf("missing scene %s: %+v", SceneBackupRetentionGC, res.Scenes)
+	}
+}

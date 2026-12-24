@@ -83,6 +83,7 @@ var registry = []Entry{
 	{Name: BackupDestinationUnreachable, GoIdent: "BackupDestinationUnreachable", Kind: PortNetworkFault, Description: "Makes backup object store operations fail as if the backup destination cannot be reached"},
 	{Name: BackupDestinationConflict409, GoIdent: "BackupDestinationConflict409", Kind: PortNetworkFault, Description: "Makes backup object store conditional creates fail with HTTP 409 conflict semantics"},
 	{Name: BackupBaseUploadHold, GoIdent: "BackupBaseUploadHold", Kind: PortNetworkFault, Description: "Pauses a backup base checkpoint upload before writing manifest.pb while the fault is on"},
+	{Name: BackupBaseHold, GoIdent: "BackupBaseHold", Kind: PortNetworkFault, Description: "Pauses a backup base checkpoint immediately after HoldShardCheckpoint returns while the fault is on"},
 	{Name: CloneStreamHold, GoIdent: "CloneStreamHold", Kind: PortNetworkFault, Description: "Pauses an online clone stream after streaming shard bases and before reserving the closed cut while the fault is on"},
 	{Name: DiskFullAllowsWrites, GoIdent: "DiskFullAllowsWrites", Kind: PortDefect, Description: "Allows writes marked DiskFullRejectClient to commit while the disk is below disk_write_stop_bytes"},
 	{Name: DiskFullBlocksReclaim, GoIdent: "DiskFullBlocksReclaim", Kind: PortDefect, Description: "Rejects writes marked DiskFullAdmitClient with DISK_FULL while the disk is below disk_write_stop_bytes"},

@@ -184,7 +184,7 @@ func (scalars) MapKeys(functions.Signature) scalarKernel {
 				keys[i], _ = m.Entry(i)
 			}
 			out := types.ArrayValue(keys)
-			if err := opkernel.CheckComputed(env.recorder(), account.ValueMemorySize(out), dberr.Sprintf("the function map_keys"), c.at); err != nil {
+			if err := opkernel.CheckComputed(env.Work, account.ValueMemorySize(out), dberr.Sprintf("the function map_keys"), c.at); err != nil {
 				return types.Value{}, err
 			}
 			return out, nil

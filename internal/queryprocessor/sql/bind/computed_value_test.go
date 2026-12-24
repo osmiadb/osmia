@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 func TestMaxValueBytesRecordsAllComputedExpressions(t *testing.T) {
@@ -65,16 +66,69 @@ func TestMaxValueBytesRecordsAllComputedExpressions(t *testing.T) {
 			want: uint64(account.BytesMemorySize(len(`{"a":1,"b":"hello"}`))),
 		},
 		{
+			name: "json_array empty",
+			sql:  `SELECT json_array() AS v FROM t`,
+			want: uint64(account.BytesMemorySize(len(`[]`))),
+		},
+		{
+			name: "json_object empty",
+			sql:  `SELECT json_object() AS v FROM t`,
+			want: uint64(account.BytesMemorySize(len(`{}`))),
+		},
+		{
+			name: "json_array single",
+			sql:  `SELECT json_array('ab') AS v FROM t`,
+			want: 70,
+		},
+		{
+			name: "json_object single",
+			sql:  `SELECT json_object('k', 'v') AS v FROM t`,
+			want: 73,
+		},
+		{
 			name: "json_array",
 			sql:  `SELECT json_array('ab', 'cde') AS v FROM t`,
-			// bd.value checks the buffer length before appending the closing ']'.
-			want: uint64(account.BytesMemorySize(len(`["ab","cde"`))),
+			want: uint64(account.BytesMemorySize(len(`["ab","cde"]`))),
 		},
 		{
 			name: "json_object",
 			sql:  `SELECT json_object('k', 'hello') AS v FROM t`,
-			// bd.value checks the buffer length before appending the closing '}'.
-			want: uint64(account.BytesMemorySize(len(`{"k":"hello"`))),
+			want: uint64(account.BytesMemorySize(len(`{"k":"hello"}`))),
+		},
+		{
+			name: "json_remove",
+			sql:  `SELECT json_remove($p1, '$.b') AS v FROM t`,
+			want: uint64(account.BytesMemorySize(len(`{"a":1}`))),
+		},
+		{
+			name: "json_query",
+			sql:  `SELECT json_query($p1, '$.a') AS v FROM t`,
+			want: uint64(account.BytesMemorySize(len(`{"x":1}`))),
+		},
+		{
+			name: "json_value",
+			sql:  `SELECT json_value($p1, '$.a') AS v FROM t`,
+			want: uint64(account.BytesMemorySize(len(`hi`))),
+		},
+		{
+			name: "json postfix ->",
+			sql:  `SELECT $p1->'a' AS v FROM t`,
+			want: uint64(account.BytesMemorySize(len(`{"x":1}`))),
+		},
+		{
+			name: "json postfix ->>",
+			sql:  `SELECT $p1->>'a' AS v FROM t`,
+			want: uint64(account.BytesMemorySize(len(`hi`))),
+		},
+		{
+			name: "trim",
+			sql:  `SELECT trim('  hello  ') AS v FROM t`,
+			want: uint64(account.BytesMemorySize(len(`hello`))),
+		},
+		{
+			name: "substring",
+			sql:  `SELECT substring('abcdef', 2, 3) AS v FROM t`,
+			want: uint64(account.BytesMemorySize(len(`bcd`))),
 		},
 		{
 			name: "struct projection",
@@ -118,6 +172,14 @@ func TestMaxValueBytesRecordsAllComputedExpressions(t *testing.T) {
 			if c.name == "map_keys" {
 				env.Params = []types.Value{mapParam}
 			}
+			switch c.name {
+			case "json_remove":
+				env.Params = []types.Value{typestest.JSON(`{"a":1,"b":2}`)}
+			case "json_query", "json postfix ->":
+				env.Params = []types.Value{typestest.JSON(`{"a":{"x":1}}`)}
+			case "json_value", "json postfix ->>":
+				env.Params = []types.Value{typestest.JSON(`{"a":"hi"}`)}
+			}
 			v, err := sel.Items[0].Eval(c.row, env)
 			if err != nil {
 				t.Fatalf("%s: %v", c.sql, err)
@@ -128,6 +190,16 @@ func TestMaxValueBytesRecordsAllComputedExpressions(t *testing.T) {
 			}
 			if got := acct.MaxValueBytes(); got != want {
 				t.Errorf("%s: MaxValueBytes() = %d, want %d (value=%v)", c.sql, got, want, v)
+			}
+			if c.name == "json_array empty" || c.name == "json_object empty" ||
+				c.name == "json_array single" || c.name == "json_object single" ||
+				c.name == "json_array" || c.name == "json_object" ||
+				c.name == "json_remove" || c.name == "json_query" || c.name == "json_value" ||
+				c.name == "json postfix ->" || c.name == "json postfix ->>" ||
+				c.name == "trim" || c.name == "substring" {
+				if valSize := uint64(account.ValueMemorySize(v)); acct.MaxValueBytes() != valSize {
+					t.Errorf("%s: MaxValueBytes() = %d, want ValueMemorySize(v) = %d", c.sql, acct.MaxValueBytes(), valSize)
+				}
 			}
 		})
 	}

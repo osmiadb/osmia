@@ -186,5 +186,5 @@ func ColumnDefault(t *catalog.Table, col catalog.Column, now time.Time, ids IDs)
 	if err != nil {
 		return types.Value{}, err
 	}
-	return x.Eval(nil, &Env{Now: now.Truncate(time.Microsecond), IDs: ids})
+	return x.Eval(nil, &Env{Now: now.Truncate(time.Microsecond), IDs: ids, Work: unbounded{}})
 }

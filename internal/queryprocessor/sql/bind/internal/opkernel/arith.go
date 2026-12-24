@@ -37,7 +37,7 @@ type ComputedRecorder interface {
 
 // CheckComputed returns nil when size, the size of a value that what at the
 // offset at of the statement computes, is at most the 32 MiB computed-value
-// limit, recording size on rec when rec is non-nil. Otherwise it returns
+// limit, recording size on rec (which must be non-nil). Otherwise it returns
 // SIZE_LIMIT_EXCEEDED with the limit computed_value without recording size.
 // what names the operator or the function, such as "the operator ||". size
 // comes from account.ValueMemorySize, or from account.BytesMemorySize for a
@@ -45,9 +45,7 @@ type ComputedRecorder interface {
 // value.
 func CheckComputed(rec ComputedRecorder, size int, what dberr.Msg, at int) error {
 	if size <= computedMax {
-		if rec != nil {
-			rec.RecordComputedValue(size)
-		}
+		rec.RecordComputedValue(size)
 		return nil
 	}
 	return dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("%s at the offset %d computes a value of %d bytes, over the limit of %d bytes of a value that an expression computes", what, at, size, computedMax),

@@ -363,7 +363,7 @@ func checked(env *Env, v types.Value, typ types.Type, check bool, what dberr.Con
 			return types.Value{}, typerule.InLiteral(err, what, at)
 		}
 	}
-	if err := opkernel.CheckComputed(env.recorder(), account.ValueMemorySize(v), dberr.Const(what), at); err != nil {
+	if err := opkernel.CheckComputed(env.Work, account.ValueMemorySize(v), dberr.Const(what), at); err != nil {
 		return types.Value{}, err
 	}
 	return v, nil
@@ -457,7 +457,7 @@ func (b exprBinder) compileCast(e *syntax.Cast, sc *scope) (*Expr, error) {
 			return types.Value{}, typerule.InLiteral(err, "CAST", e.At)
 		}
 		if !v.IsNull() {
-			if err := opkernel.CheckComputed(env.recorder(), account.ValueMemorySize(v), dberr.Sprintf("CAST"), e.At); err != nil {
+			if err := opkernel.CheckComputed(env.Work, account.ValueMemorySize(v), dberr.Sprintf("CAST"), e.At); err != nil {
 				return types.Value{}, err
 			}
 		}

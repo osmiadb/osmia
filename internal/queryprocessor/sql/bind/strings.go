@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/opkernel"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -54,7 +55,7 @@ func caseMapping(to func(rune) rune) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		what, pos := dberr.Sprintf("the function %s", dberr.IdentOf(c.fn)), c.at
 		return stringCall(c, func(vs argValues, env *Env) (types.Value, error) {
-			s, err := opkernel.MapCase(env.recorder(), vs[0].AsString(), to, what, pos)
+			s, err := opkernel.MapCase(env.Work, vs[0].AsString(), to, what, pos)
 			if err != nil {
 				return types.Value{}, err
 			}
@@ -96,13 +97,17 @@ func (scalars) ByteLengthBytes(functions.Signature) scalarKernel {
 // Trim is the kernel of trim(s [, chars]).
 func (scalars) Trim(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
-		chars := len(c.args) == 2
-		return stringCall(c, func(vs argValues, _ *Env) (types.Value, error) {
+		pos, chars := c.at, len(c.args) == 2
+		return stringCall(c, func(vs argValues, env *Env) (types.Value, error) {
 			cut := opkernel.ASCIISpace
 			if chars {
 				cut = vs[1].AsString()
 			}
-			return types.StringValue(opkernel.Trimmed(vs[0].AsString(), cut)), nil
+			out := opkernel.Trimmed(vs[0].AsString(), cut)
+			if err := opkernel.CheckComputed(env.Work, account.BytesMemorySize(len(out)), dberr.Sprintf("the function trim"), pos); err != nil {
+				return types.Value{}, err
+			}
+			return types.StringValue(out), nil
 		})
 	}
 }
@@ -112,7 +117,7 @@ func (scalars) Trim(functions.Signature) scalarKernel {
 func (scalars) Substring(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		pos, hasLen := c.at, len(c.args) == 3
-		return stringCall(c, func(vs argValues, _ *Env) (types.Value, error) {
+		return stringCall(c, func(vs argValues, env *Env) (types.Value, error) {
 			s, start := vs[0].AsString(), vs[1].AsInt64()
 			if start < 1 {
 				return types.Value{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the function substring at the offset %d takes a start of 1 or more", pos))
@@ -124,7 +129,11 @@ func (scalars) Substring(functions.Signature) scalarKernel {
 					return types.Value{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the function substring at the offset %d takes a length of 0 or more", pos))
 				}
 			}
-			return types.StringValue(opkernel.SubstringOf(s, start, length)), nil
+			out := opkernel.SubstringOf(s, start, length)
+			if err := opkernel.CheckComputed(env.Work, account.BytesMemorySize(len(out)), dberr.Sprintf("the function substring"), pos); err != nil {
+				return types.Value{}, err
+			}
+			return types.StringValue(out), nil
 		})
 	}
 }

@@ -1,9 +1,12 @@
 package bind
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
 // alterActions holds one statement of each action of ALTER TABLE on the
@@ -75,5 +78,21 @@ func TestAlterTableOfTheTTLOfAStandardTableIsNotBuilt(t *testing.T) {
 		if reasonOf(err) != reasons.Unimplemented {
 			t.Errorf("%s: %v, want UNIMPLEMENTED", sql, err)
 		}
+	}
+}
+
+// ColumnDefault evaluates a computed DEFAULT expression of at least 2 KiB
+// without panicking on a nil Work recorder.
+func TestColumnDefaultEvaluatesLargeComputedExpression(t *testing.T) {
+	tbl := items(t)
+	col := tbl.Columns[1]
+	long := strings.Repeat("a", 2000)
+	col.Default = &catalog.Expression{SQL: "'" + long + "' || 'b'"}
+	got, err := ColumnDefault(tbl, col, time.Unix(1000, 0).UTC(), nil)
+	if err != nil {
+		t.Fatalf("ColumnDefault: %v", err)
+	}
+	if want := long + "b"; got.AsString() != want {
+		t.Errorf("ColumnDefault = len %d, want len %d", len(got.AsString()), len(want))
 	}
 }

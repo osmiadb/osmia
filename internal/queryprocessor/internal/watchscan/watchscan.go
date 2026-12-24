@@ -16,9 +16,13 @@
 //   - Point keys, ranges, and reverse bitmap reads are deduplicated per
 //     shard partition; reverse bitmap unions are run-optimized and update the
 //     byte count by the exact encoded delta.
-//   - SurvivingSelectPrivileges tracks lexical WITH CTE scopes so unqualified
-//     CTE references are never mistaken for catalog objects, and skips dropped
-//     schemas, objects, and links while propagating real catalog read errors.
+//   - SurvivingSelectPrivileges tracks lexical WITH CTE scopes (including
+//     their output column names), exposed columns and aliases of surviving
+//     relations, unnest items, and system views, and 1-part SELECT aliases in
+//     ORDER BY and ORDER BY SWITCH so shadowed names never fall through to
+//     outer links. Dropped relations are opaque (their columns are unknown)
+//     and shadow only their own qualifier or alias, failing closed for outer
+//     links. Real catalog read errors are propagated.
 package watchscan
 
 import (
@@ -26,6 +30,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -36,6 +41,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
@@ -334,19 +340,35 @@ func SurvivingSelectPrivileges(stmt *syntax.Query, cat catalog.Reader, tn tenant
 		return nil, nil
 	}
 	w := privilegeWalker{cat: cat, tn: tn}
-	if err := w.walkQuery(stmt, nil, nil); err != nil {
+	if _, err := w.walkQuery(stmt, nil, nil); err != nil {
 		return nil, err
 	}
 	return bind.SortPrivileges(w.reqs), nil
 }
 
+// survivingRel holds the qualifier and exposed names of one FROM relation.
+// A dropped relation is opaque (cols and links are nil) because its columns
+// are unknown; it shadows only its own qualifier or alias and does not shadow
+// unknown unqualified names, failing closed for surviving outer links.
 type survivingRel struct {
 	schema    string
 	object    string
 	alias     string
 	hasAlias  bool
 	nameIdent dberr.Ident
+	cols      map[string]struct{}
 	links     map[string]*catalog.Link
+}
+
+type survivingCTE struct {
+	name string
+	cols map[string]struct{}
+}
+
+type selectResult struct {
+	rels         []survivingRel
+	outCols      map[string]struct{}
+	orderAliases map[string]struct{}
 }
 
 type privilegeWalker struct {
@@ -355,39 +377,46 @@ type privilegeWalker struct {
 	reqs []authz.RequiredPrivilege
 }
 
-func (w *privilegeWalker) walkQuery(q *syntax.Query, outerRels []survivingRel, outerCTEs []string) error {
+func (w *privilegeWalker) walkQuery(q *syntax.Query, outerRels []survivingRel, outerCTEs []survivingCTE) (map[string]struct{}, error) {
 	if q == nil {
-		return nil
+		return nil, nil
 	}
 	ctes := slices.Clone(outerCTEs)
 	for _, cte := range q.With {
 		if cte == nil {
 			continue
 		}
-		if err := w.walkQuery(cte.Query, outerRels, ctes); err != nil {
-			return err
+		cols, err := w.walkQuery(cte.Query, outerRels, ctes)
+		if err != nil {
+			return nil, err
 		}
 		if cte.Name != nil {
-			ctes = append(ctes, cte.Name.Name)
+			ctes = append(ctes, survivingCTE{name: cte.Name.Name, cols: cols})
 		}
 	}
+	var outCols map[string]struct{}
 	var orderRels []survivingRel
+	var orderAliases map[string]struct{}
 	for i, sel := range q.Selects {
 		if sel == nil {
 			continue
 		}
-		rels, err := w.walkSelect(sel, outerRels, ctes)
+		res, err := w.walkSelect(sel, outerRels, ctes)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if i == 0 && len(q.Selects) == 1 && !sel.Distinct {
-			orderRels = rels
+		if i == 0 {
+			outCols = res.outCols
+			if len(q.Selects) == 1 && !sel.Distinct {
+				orderRels = res.rels
+				orderAliases = res.orderAliases
+			}
 		}
 	}
 	for _, it := range q.OrderBy {
 		if it != nil {
-			if err := w.walkExpr(it.Expr, orderRels, ctes); err != nil {
-				return err
+			if err := w.walkOrderExpr(it.Expr, orderRels, orderAliases, ctes); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -398,22 +427,34 @@ func (w *privilegeWalker) walkQuery(q *syntax.Query, outerRels []survivingRel, o
 			}
 			for _, it := range br.OrderBy {
 				if it != nil {
-					if err := w.walkExpr(it.Expr, orderRels, ctes); err != nil {
-						return err
+					if err := w.walkOrderExpr(it.Expr, orderRels, orderAliases, ctes); err != nil {
+						return nil, err
 					}
 				}
 			}
 		}
 	}
-	return w.walkExpr(q.Limit, orderRels, ctes)
+	if err := w.walkExpr(q.Limit, orderRels, ctes); err != nil {
+		return nil, err
+	}
+	return outCols, nil
 }
 
-func (w *privilegeWalker) walkSelect(sel *syntax.Select, outerRels []survivingRel, ctes []string) ([]survivingRel, error) {
+func (w *privilegeWalker) walkOrderExpr(expr syntax.Expr, rels []survivingRel, aliases map[string]struct{}, ctes []survivingCTE) error {
+	if ref, ok := expr.(*syntax.ColumnRef); ok && len(ref.Parts) == 1 {
+		if _, shadowed := aliases[ref.Parts[0].Name]; shadowed {
+			return nil
+		}
+	}
+	return w.walkExpr(expr, rels, ctes)
+}
+
+func (w *privilegeWalker) walkSelect(sel *syntax.Select, outerRels []survivingRel, ctes []survivingCTE) (selectResult, error) {
 	var localRels []survivingRel
 	if sel.From != nil {
 		rel, ok, err := w.walkTableRef(sel.From.First, outerRels, ctes)
 		if err != nil {
-			return nil, err
+			return selectResult{}, err
 		}
 		if ok {
 			localRels = append(localRels, rel)
@@ -421,7 +462,7 @@ func (w *privilegeWalker) walkSelect(sel *syntax.Select, outerRels []survivingRe
 		if sel.From.Unnest != nil {
 			uRel, uOK, err := w.walkTableRef(sel.From.Unnest, slices.Concat(localRels, outerRels), ctes)
 			if err != nil {
-				return nil, err
+				return selectResult{}, err
 			}
 			if uOK {
 				localRels = append(localRels, uRel)
@@ -429,54 +470,142 @@ func (w *privilegeWalker) walkSelect(sel *syntax.Select, outerRels []survivingRe
 		}
 	}
 	rels := slices.Concat(localRels, outerRels)
+	var outCols map[string]struct{}
+	var orderAliases map[string]struct{}
 	for _, it := range sel.Items {
-		if it != nil {
-			if err := w.walkExpr(it.Expr, rels, ctes); err != nil {
-				return nil, err
+		if it == nil {
+			continue
+		}
+		if it.Star {
+			for _, rel := range localRels {
+				if it.Table != nil && !relMatchesQualifier(rel, it.Table) {
+					continue
+				}
+				if len(rel.cols) > 0 {
+					if outCols == nil {
+						outCols = make(map[string]struct{}, len(rel.cols))
+					}
+					maps.Copy(outCols, rel.cols)
+				}
 			}
+			continue
+		}
+		if it.Alias != nil {
+			if orderAliases == nil {
+				orderAliases = map[string]struct{}{}
+			}
+			orderAliases[it.Alias.Name] = struct{}{}
+		}
+		if name, ok := selectItemOutputName(it); ok {
+			if outCols == nil {
+				outCols = map[string]struct{}{}
+			}
+			outCols[name] = struct{}{}
+		}
+		if err := w.walkExpr(it.Expr, rels, ctes); err != nil {
+			return selectResult{}, err
 		}
 	}
 	if err := w.walkExpr(sel.Where, rels, ctes); err != nil {
-		return nil, err
+		return selectResult{}, err
 	}
 	for _, g := range sel.GroupBy {
 		if err := w.walkExpr(g, rels, ctes); err != nil {
-			return nil, err
+			return selectResult{}, err
 		}
 	}
 	if sel.Fill != nil {
 		for _, expr := range []syntax.Expr{sel.Fill.From, sel.Fill.To, sel.Fill.Step, sel.Fill.TimeZone} {
 			if err := w.walkExpr(expr, rels, ctes); err != nil {
-				return nil, err
+				return selectResult{}, err
 			}
 		}
 	}
 	if err := w.walkExpr(sel.Having, rels, ctes); err != nil {
-		return nil, err
+		return selectResult{}, err
 	}
-	return rels, nil
+	return selectResult{rels: rels, outCols: outCols, orderAliases: orderAliases}, nil
+}
+
+func relMatchesQualifier(rel survivingRel, name *syntax.ObjectName) bool {
+	if name == nil || name.Name == nil {
+		return false
+	}
+	if name.Schema != nil {
+		return !rel.hasAlias && rel.schema == name.Schema.Name && rel.object == name.Name.Name
+	}
+	if rel.hasAlias {
+		return rel.alias == name.Name.Name
+	}
+	return rel.object == name.Name.Name
+}
+
+func selectItemOutputName(it *syntax.SelectItem) (string, bool) {
+	if it.Alias != nil {
+		return it.Alias.Name, true
+	}
+	switch e := it.Expr.(type) {
+	case *syntax.ColumnRef:
+		if len(e.Parts) > 0 && e.Parts[len(e.Parts)-1] != nil {
+			return e.Parts[len(e.Parts)-1].Name, true
+		}
+	case *syntax.Fold:
+		ref, ok := e.First.(*syntax.ColumnRef)
+		if !ok || len(e.Steps) == 0 {
+			return "", false
+		}
+		last := len(e.Steps) - 1
+		for i := range last {
+			if e.Steps[i].Op != syntax.OpField {
+				return "", false
+			}
+		}
+		switch e.Steps[last].Op {
+		case syntax.OpField:
+			if e.Steps[last].Name != nil {
+				return e.Steps[last].Name.Name, true
+			}
+		case syntax.OpProject:
+			if last == 0 {
+				if len(ref.Parts) > 0 && ref.Parts[len(ref.Parts)-1] != nil {
+					return ref.Parts[len(ref.Parts)-1].Name, true
+				}
+			} else if e.Steps[last-1].Name != nil {
+				return e.Steps[last-1].Name.Name, true
+			}
+		case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
+			syntax.OpEq, syntax.OpNe, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe,
+			syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText, syntax.OpIndex:
+			return "", false
+		}
+	}
+	return "", false
 }
 
 type eventTableKind uint8
 
 const (
 	eventTableNone eventTableKind = iota
-	eventTableStreamOrQueue
-	eventTableOwner
+	eventTableScheduled
+	eventTableDeadLetters
+	eventTableUnsettled
+	eventTableCompleted
 )
 
 type eventTableClassifier struct{}
 
 func (eventTableClassifier) Unnest(functions.Signature) eventTableKind { return eventTableNone }
 func (eventTableClassifier) ScheduledEvents(functions.Signature) eventTableKind {
-	return eventTableStreamOrQueue
+	return eventTableScheduled
 }
-func (eventTableClassifier) DeadLetters(functions.Signature) eventTableKind { return eventTableOwner }
+func (eventTableClassifier) DeadLetters(functions.Signature) eventTableKind {
+	return eventTableDeadLetters
+}
 func (eventTableClassifier) UnsettledEvents(functions.Signature) eventTableKind {
-	return eventTableOwner
+	return eventTableUnsettled
 }
 func (eventTableClassifier) CompletedEvents(functions.Signature) eventTableKind {
-	return eventTableOwner
+	return eventTableCompleted
 }
 
 var eventTableKinds = functions.TableKernels[eventTableKind](eventTableClassifier{})
@@ -492,7 +621,7 @@ func eventTableKindOf(fn functions.Function) eventTableKind {
 	return eventTableNone
 }
 
-func (w *privilegeWalker) walkTableRef(ref syntax.TableRef, rels []survivingRel, ctes []string) (survivingRel, bool, error) {
+func (w *privilegeWalker) walkTableRef(ref syntax.TableRef, rels []survivingRel, ctes []survivingCTE) (survivingRel, bool, error) {
 	if ref == nil {
 		return survivingRel{}, false, nil
 	}
@@ -501,43 +630,65 @@ func (w *privilegeWalker) walkTableRef(ref syntax.TableRef, rels []survivingRel,
 		if r.Name == nil || r.Name.Name == nil {
 			return survivingRel{}, false, nil
 		}
-		if r.Name.Schema == nil && slices.Contains(ctes, r.Name.Name.Name) {
-			return opaqueRel(r.Name, r.Alias), true, nil
+		if r.Name.Schema == nil {
+			for i := len(ctes) - 1; i >= 0; i-- {
+				if ctes[i].name == r.Name.Name.Name {
+					rel := opaqueRel(r.Name, r.Alias)
+					rel.cols = ctes[i].cols
+					return rel, true, nil
+				}
+			}
 		}
 		if r.Name.Schema != nil && r.Name.Schema.Name == catalog.SystemName {
-			return opaqueRel(r.Name, r.Alias), true, nil
+			rel := opaqueRel(r.Name, r.Alias)
+			if v, ok := systemviews.Lookup(r.Name.Name.Name); ok {
+				vCols := v.Columns()
+				if len(vCols) > 0 {
+					rel.cols = make(map[string]struct{}, len(vCols))
+					for _, c := range vCols {
+						rel.cols[c.Name()] = struct{}{}
+					}
+				}
+			}
+			return rel, true, nil
 		}
-		rel, _, err := w.resolveObject(r.Name, r.Alias, catalog.KindTable, catalog.KindStream, catalog.KindQueue, catalog.KindConsumer, catalog.KindSchedule)
+		rel, _, err := w.resolveObject(r.Name, r.Alias, eventTableNone, catalog.KindTable, catalog.KindStream, catalog.KindQueue, catalog.KindConsumer, catalog.KindSchedule)
 		if err != nil {
 			return survivingRel{}, false, err
 		}
 		return rel, true, nil
 	case *syntax.TableFunc:
 		var eventArg *syntax.ObjectName
+		isUnnest := false
 		if r.Name != nil {
 			fn, ok := functions.Lookup(lowerASCII(r.Name.Name))
-			if ok && fn.Kind() == functions.KindTable && len(r.Args) == 1 {
-				if name, isObj := objectArgName(r.Args[0]); isObj {
-					switch eventTableKindOf(fn) {
-					case eventTableStreamOrQueue:
-						eventArg = name
-						rel, found, err := w.resolveObject(name, r.Alias, catalog.KindStream, catalog.KindQueue)
-						if err != nil {
-							return survivingRel{}, false, err
+			if ok && fn.Kind() == functions.KindTable {
+				if fn == functions.Unnest {
+					isUnnest = true
+				} else if len(r.Args) == 1 {
+					if name, isObj := objectArgName(r.Args[0]); isObj {
+						evKind := eventTableKindOf(fn)
+						switch evKind {
+						case eventTableScheduled:
+							eventArg = name
+							rel, found, err := w.resolveObject(name, r.Alias, evKind, catalog.KindStream, catalog.KindQueue)
+							if err != nil {
+								return survivingRel{}, false, err
+							}
+							if found {
+								return rel, true, nil
+							}
+						case eventTableDeadLetters, eventTableUnsettled, eventTableCompleted:
+							eventArg = name
+							rel, found, err := w.resolveObject(name, r.Alias, evKind, catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule)
+							if err != nil {
+								return survivingRel{}, false, err
+							}
+							if found {
+								return rel, true, nil
+							}
+						case eventTableNone:
 						}
-						if found {
-							return rel, true, nil
-						}
-					case eventTableOwner:
-						eventArg = name
-						rel, found, err := w.resolveObject(name, r.Alias, catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule)
-						if err != nil {
-							return survivingRel{}, false, err
-						}
-						if found {
-							return rel, true, nil
-						}
-					case eventTableNone:
 					}
 				}
 			}
@@ -549,7 +700,7 @@ func (w *privilegeWalker) walkTableRef(ref syntax.TableRef, rels []survivingRel,
 				}
 			}
 		}
-		rel, ok := opaqueTableFuncRel(r, eventArg)
+		rel, ok := opaqueTableFuncRel(r, eventArg, isUnnest)
 		return rel, ok, nil
 	}
 	return survivingRel{}, false, nil
@@ -569,7 +720,26 @@ func opaqueRel(name *syntax.ObjectName, alias *syntax.Ident) survivingRel {
 	return rel
 }
 
-func opaqueTableFuncRel(r *syntax.TableFunc, eventArg *syntax.ObjectName) (survivingRel, bool) {
+func opaqueTableFuncRel(r *syntax.TableFunc, eventArg *syntax.ObjectName, isUnnest bool) (survivingRel, bool) {
+	if isUnnest {
+		rel := survivingRel{hasAlias: true}
+		if r.Alias != nil {
+			rel.alias = r.Alias.Name
+		} else {
+			rel.alias = lowerASCII(r.Name.Name)
+		}
+		if len(r.Columns) > 0 {
+			rel.cols = make(map[string]struct{}, len(r.Columns))
+			for _, c := range r.Columns {
+				if c != nil && c.Name != nil {
+					rel.cols[c.Name.Name] = struct{}{}
+				}
+			}
+		} else {
+			rel.cols = map[string]struct{}{rel.alias: {}}
+		}
+		return rel, true
+	}
 	if r.Alias != nil {
 		return survivingRel{alias: r.Alias.Name, hasAlias: true}, true
 	}
@@ -582,7 +752,7 @@ func opaqueTableFuncRel(r *syntax.TableFunc, eventArg *syntax.ObjectName) (survi
 	return survivingRel{}, false
 }
 
-func (w *privilegeWalker) resolveObject(name *syntax.ObjectName, alias *syntax.Ident, allowed ...catalog.ObjectKind) (survivingRel, bool, error) {
+func (w *privilegeWalker) resolveObject(name *syntax.ObjectName, alias *syntax.Ident, evKind eventTableKind, allowed ...catalog.ObjectKind) (survivingRel, bool, error) {
 	nsName := catalog.PublicName
 	nsID := catalog.PublicID
 	if name.Schema != nil {
@@ -607,7 +777,7 @@ func (w *privilegeWalker) resolveObject(name *syntax.ObjectName, alias *syntax.I
 		return opaqueRel(name, alias), false, nil
 	}
 	w.recordSelect(target.Kind, nsName, name.Name.Name, opt.None[authz.LinkPath]())
-	links, err := w.loadLinks(target)
+	cols, links, err := w.loadRelSchema(target, evKind)
 	if err != nil {
 		return survivingRel{}, false, err
 	}
@@ -615,6 +785,7 @@ func (w *privilegeWalker) resolveObject(name *syntax.ObjectName, alias *syntax.I
 		schema:    nsName,
 		object:    name.Name.Name,
 		nameIdent: dberr.IdentOf(name.Name),
+		cols:      cols,
 		links:     links,
 	}
 	if alias != nil {
@@ -625,45 +796,86 @@ func (w *privilegeWalker) resolveObject(name *syntax.ObjectName, alias *syntax.I
 	return rel, true, nil
 }
 
-func (w *privilegeWalker) loadLinks(target catalog.NameTarget) (map[string]*catalog.Link, error) {
-	d, found, err := w.cat.Descriptor(target.ID)
-	if err != nil || !found {
-		return nil, err
+func (w *privilegeWalker) loadRelSchema(target catalog.NameTarget, evKind eventTableKind) (cols map[string]struct{}, links map[string]*catalog.Link, err error) {
+	var sysCols []catalog.StreamColumn
+	switch evKind {
+	case eventTableScheduled:
+		sysCols = catalog.ScheduledSystemColumns()
+	case eventTableDeadLetters:
+		sysCols = (catalog.DeadLetters{Kind: target.Kind}).DeadLetterColumns()
+	case eventTableUnsettled:
+		sysCols = (catalog.DeadLetters{Kind: target.Kind}).UnsettledColumns()
+	case eventTableCompleted:
+		sysCols = catalog.EventSystemColumns()
+	case eventTableNone:
 	}
+
+	d, found, err := w.cat.Descriptor(target.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	var userCols []catalog.Column
 	var list []catalog.Link
-	switch def := d.(type) {
-	case *catalog.Table:
-		list = def.Links
-	case *catalog.Stream:
-		list = def.Schema.Links
-	case *catalog.Queue:
-		list = def.Schema.Links
-	case *catalog.Consumer:
-		st, ok, err := w.cat.Descriptor(def.Stream)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			if s, isStream := st.(*catalog.Stream); isStream {
-				list = s.Schema.Links
+	if found {
+		switch def := d.(type) {
+		case *catalog.Table:
+			userCols = def.Columns
+			list = def.Links
+		case *catalog.Stream:
+			if sysCols == nil {
+				sysCols = catalog.EventSystemColumns()
+			}
+			userCols = def.Schema.Columns
+			list = def.Schema.Links
+		case *catalog.Queue:
+			if sysCols == nil {
+				sysCols = catalog.EventSystemColumns()
+			}
+			userCols = def.Schema.Columns
+			list = def.Schema.Links
+		case *catalog.Consumer:
+			if sysCols == nil {
+				sysCols = catalog.EventSystemColumns()
+			}
+			st, ok, err := w.cat.Descriptor(def.Stream)
+			if err != nil {
+				return nil, nil, err
+			}
+			if ok {
+				if s, isStream := st.(*catalog.Stream); isStream {
+					userCols = s.Schema.Columns
+					list = s.Schema.Links
+				}
+			}
+		case *catalog.Schedule:
+			if sysCols == nil {
+				sysCols = catalog.EventSystemColumns()
+			}
+			if ev := def.Events(); ev != nil {
+				userCols = ev.Columns
+				list = ev.Links
 			}
 		}
-	case *catalog.Schedule:
-		if ev := def.Events(); ev != nil {
-			list = ev.Links
+	}
+	if n := len(sysCols) + len(userCols); n > 0 {
+		cols = make(map[string]struct{}, n)
+		for _, c := range sysCols {
+			cols[c.Name] = struct{}{}
+		}
+		for _, c := range userCols {
+			cols[c.Name] = struct{}{}
 		}
 	}
-	if len(list) == 0 {
-		return nil, nil
+	if len(list) > 0 {
+		links = make(map[string]*catalog.Link, len(list))
+		for i := range list {
+			links[list[i].Name] = &list[i]
+		}
 	}
-	links := make(map[string]*catalog.Link, len(list))
-	for i := range list {
-		links[list[i].Name] = &list[i]
-	}
-	return links, nil
+	return cols, links, nil
 }
 
-func (w *privilegeWalker) walkExpr(expr syntax.Expr, rels []survivingRel, ctes []string) error {
+func (w *privilegeWalker) walkExpr(expr syntax.Expr, rels []survivingRel, ctes []survivingCTE) error {
 	if expr == nil {
 		return nil
 	}
@@ -674,7 +886,7 @@ func (w *privilegeWalker) walkExpr(expr syntax.Expr, rels []survivingRel, ctes [
 		}
 		switch x := n.(type) {
 		case *syntax.Query:
-			walkErr = w.walkQuery(x, rels, ctes)
+			_, walkErr = w.walkQuery(x, rels, ctes)
 			return syntax.WalkSkip
 		case *syntax.Fold:
 			if ref, ok := x.First.(*syntax.ColumnRef); ok {
@@ -749,6 +961,11 @@ func (w *privilegeWalker) startLinkFromRef(parts []*syntax.Ident, rels []survivi
 				if rel.nameIdent != (dberr.Ident{}) {
 					prefix = []dberr.Ident{rel.nameIdent}
 				}
+			} else if _, ok := rel.cols[parts[0].Name]; ok {
+				// Stop at the first relation exposing parts[0] as a column or
+				// output name so neither 1-part nor multi-part refs fall
+				// through to an outer link with the same name.
+				return nil, nil, false, nil
 			}
 		}
 		if idx < 0 || idx >= len(parts) {

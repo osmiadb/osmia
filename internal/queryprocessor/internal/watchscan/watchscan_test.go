@@ -126,6 +126,20 @@ func newTestCat(t *testing.T) testCat {
 	_, _ = appTbl.AddColumn("id", i64)
 	_ = appTbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
 
+	plain := catalog.NewTable(32)
+	_, _ = plain.AddColumn("id", i64)
+	_, _ = plain.AddColumn("sh", i64)
+	_ = plain.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
+
+	shStruct, err := types.StructOf([]types.Field{{Name: "label", Type: str}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	structy := catalog.NewTable(33)
+	_, _ = structy.AddColumn("id", i64)
+	_, _ = structy.AddColumn("sh", shStruct)
+	_ = structy.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
+
 	return testCat{
 		names: map[catName]catalog.NameTarget{
 			{ns: catalog.NoNamespace, name: catalog.PublicName}: {Kind: catalog.KindNamespace, ID: catalog.PublicID},
@@ -139,6 +153,8 @@ func newTestCat(t *testing.T) testCat {
 			{ns: catalog.PublicID, name: "sched"}:               sch.Object(),
 			{ns: catalog.PublicID, name: "cte"}:                 shadowed.Object(),
 			{ns: catalog.PublicID, name: "other"}:               other.Object(),
+			{ns: catalog.PublicID, name: "plain"}:               plain.Object(),
+			{ns: catalog.PublicID, name: "structy"}:             structy.Object(),
 			{ns: appNS, name: "t"}:                              appTbl.Object(),
 		},
 		descs: map[catalog.ObjectID]catalog.Descriptor{
@@ -151,6 +167,8 @@ func newTestCat(t *testing.T) testCat {
 			sch.ID:      sch,
 			shadowed.ID: shadowed,
 			other.ID:    other,
+			plain.ID:    plain,
+			structy.ID:  structy,
 			appTbl.ID:   appTbl,
 		},
 	}
@@ -522,6 +540,113 @@ func TestSurvivingSelectPrivileges(t *testing.T) {
 			sql:  "SELECT id FROM local GROUP BY id HAVING EXISTS (SELECT 1 FROM grand)",
 			want: []string{
 				mustTarget(authz.TableTarget, pub, "grand"),
+				mustTarget(authz.TableTarget, pub, "local"),
+			},
+		},
+		{
+			name: "inner surviving table column shadows outer link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM plain WHERE plain.id = local.id AND sh = 1) AND EXISTS (SELECT 1 FROM dropped)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "plain"),
+			},
+		},
+		{
+			name: "inner struct column shadows outer link path",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM structy WHERE sh.label = 'a')",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "structy"),
+			},
+		},
+		{
+			name: "unqualified unnest alias shadows outer link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM unnest(ARRAY[1]) AS sh WHERE sh = 1)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+			},
+		},
+		{
+			name: "unnest column list shadows outer link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM unnest(ARRAY[STRUCT(1 AS sh)]) AS u(sh) WHERE sh = 1)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+			},
+		},
+		{
+			name: "cte output alias shadows outer link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (WITH c AS (SELECT id AS sh FROM plain) SELECT 1 FROM c WHERE sh = 1)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "plain"),
+			},
+		},
+		{
+			name: "cte star output column shadows outer link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (WITH c AS (SELECT * FROM plain) SELECT 1 FROM c WHERE sh = 1)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "plain"),
+			},
+		},
+		{
+			name: "cte qualified star struct column shadows outer link path",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (WITH c AS (SELECT s.* FROM structy AS s) SELECT 1 FROM c WHERE sh.label = 'a')",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "structy"),
+			},
+		},
+		{
+			name: "select alias shadows outer link in order by",
+			sql:  "SELECT id AS sh FROM local ORDER BY sh",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+			},
+		},
+		{
+			name: "select alias shadows outer link in order by switch",
+			sql:  "SELECT id AS sh FROM local ORDER BY SWITCH $s WHEN 'a' THEN sh WHEN 'b' THEN id END",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+			},
+		},
+		{
+			name: "multi-part order by ref ignores select alias and follows link",
+			sql:  "SELECT id AS sh FROM local ORDER BY sh.label",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "shared"),
+			},
+		},
+		{
+			name: "unshadowed unqualified link path adds target privilege",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM other WHERE sh.label = 'a')",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "other"),
+				mustTarget(authz.TableTarget, pub, "shared"),
+			},
+		},
+		{
+			name: "dropped relation does not shadow unknown unqualified link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM dropped WHERE sh = 1)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "shared"),
+			},
+		},
+		{
+			name: "event function argument is not walked as outer link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM dead_letters(sh))",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+			},
+		},
+		{
+			name: "dropped event function argument qualifier shadows outer link",
+			sql:  "SELECT 1 FROM local AS gone WHERE EXISTS (SELECT 1 FROM dead_letters(gone) WHERE gone.sh.label = 'a')",
+			want: []string{
 				mustTarget(authz.TableTarget, pub, "local"),
 			},
 		},

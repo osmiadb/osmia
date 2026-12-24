@@ -466,3 +466,117 @@ func TestAnswerCommitPosPopulatedOnlyOnEntryCommit(t *testing.T) {
 		t.Fatalf("held OutboxDeliver answer = %+v, want Committed with CommitPos=None", held)
 	}
 }
+
+func TestCommitHistorySizeObserverTracksEveryMutation(t *testing.T) {
+	h := NewCommitHistory(0)
+	var seen []int64
+	checkLast := func(label string, want int64) {
+		t.Helper()
+		if got := h.Size(); got != want {
+			t.Fatalf("%s: Size() = %d, want %d", label, got, want)
+		}
+		if len(seen) == 0 || seen[len(seen)-1] != want {
+			t.Fatalf("%s: observer saw %v, want last=%d", label, seen, want)
+		}
+	}
+
+	h.SetSizeObserver(func(n int64) { seen = append(seen, n) })
+	checkLast("initial", 0)
+
+	row := Point([]byte("\x01row"))    // 4B
+	desc := Point([]byte("\x08dsc"))   // 4B
+	watch := Point([]byte("\x09name")) // 5B
+	pend2 := Point([]byte("\x01p2"))   // 3B
+	pend3 := Point([]byte("\x01p34"))  // 4B
+	direct := Point([]byte("\x01dir")) // 4B
+
+	// RecordPending -> AddApplied with matching pending plus watchOnly.
+	t1 := logentry.NewTicket(2, 1)
+	h.RecordPending(t1, []Range{row})
+	checkLast("RecordPending(t1)", 4)
+	h.AddApplied(t1, []Range{row, desc})
+	checkLast("AddApplied(t1+watchOnly)", 8)
+
+	// AddApplied with watchOnly-only foreign entry (no matching pending entry).
+	h.AddApplied(logentry.NewTicket(2, 2), []Range{watch})
+	checkLast("AddApplied(watchOnly-only)", 13)
+
+	// Duplicate pending write for an existing conflict key doubles size, then
+	// AddApplied collapses conflict back to one copy.
+	t3 := logentry.NewTicket(2, 3)
+	h.RecordPending(t3, []Range{row})
+	checkLast("RecordPending(dup row)", 17)
+	h.AddApplied(t3, []Range{row})
+	checkLast("AddApplied(dup row supersede)", 13)
+
+	// Direct Add updates observer.
+	h.Add(4, []Range{direct})
+	checkLast("Add(direct)", 17)
+
+	// DropTermPending drops only term 2 pending entries.
+	h.RecordPending(logentry.NewTicket(2, 5), []Range{pend2})
+	checkLast("RecordPending(term2 pend2)", 20)
+	h.RecordPending(logentry.NewTicket(3, 6), []Range{pend3})
+	checkLast("RecordPending(term3 pend3)", 24)
+	h.DropTermPending(2)
+	checkLast("DropTermPending(2)", 21)
+
+	// ResetWatchFloor clears applied lanes while preserving pending above lsn.
+	h.ResetWatchFloor(5)
+	checkLast("ResetWatchFloor(5)", 4)
+
+	// ResetFloor clears all remaining lanes.
+	h.ResetFloor(6)
+	checkLast("ResetFloor(6)", 0)
+
+	// Clearing observer stops notifications.
+	beforeClear := len(seen)
+	h.SetSizeObserver(nil)
+	h.Add(7, []Range{direct})
+	if len(seen) != beforeClear {
+		t.Fatalf("observer fired after SetSizeObserver(nil): %v", seen)
+	}
+
+	// Adjudicator with shared History and Metrics keeps Metrics.TxHistorySize
+	// synchronized across AddApplied (including watchOnly-only), DropTermPending,
+	// and ResetWatchFloor.
+	m := &historyMetrics{}
+	shared := NewCommitHistory(0)
+	j := newJournal(0)
+	a := Start(Config{Journal: j, Clock: fixedClock{}, Term: 2, History: shared, Metrics: m})
+	if m.size != 0 {
+		t.Fatalf("initial metric = %d, want 0", m.size)
+	}
+	ans := commit(t, a, Request{Snapshot: 0, Writes: []Range{row}, Mutations: puts("\x01row")})
+	if ans.Kind != Committed || m.size != 4 {
+		t.Fatalf("after commit: kind=%v metric=%d, want Committed and 4", ans.Kind, m.size)
+	}
+	shared.AddApplied(ans.Ticket, []Range{row, desc})
+	if got := shared.Size(); got != 8 || m.size != got {
+		t.Fatalf("after AddApplied(row+desc): size=%d metric=%d, want 8", got, m.size)
+	}
+	shared.AddApplied(logentry.NewTicket(2, 2), []Range{watch})
+	if got := shared.Size(); got != 13 || m.size != got {
+		t.Fatalf("after AddApplied(watchOnly): size=%d metric=%d, want 13", got, m.size)
+	}
+	shared.RecordPending(logentry.NewTicket(2, 3), []Range{pend2})
+	if got := shared.Size(); got != 16 || m.size != got {
+		t.Fatalf("after RecordPending(pend2): size=%d metric=%d, want 16", got, m.size)
+	}
+	shared.DropTermPending(2)
+	if got := shared.Size(); got != 13 || m.size != got {
+		t.Fatalf("after DropTermPending(2): size=%d metric=%d, want 13", got, m.size)
+	}
+	shared.ResetWatchFloor(10)
+	if got := shared.Size(); got != 0 || m.size != got {
+		t.Fatalf("after ResetWatchFloor(10): size=%d metric=%d, want 0", got, m.size)
+	}
+
+	// Starting an Adjudicator with shared History and nil Metrics preserves the
+	// observer already registered on shared.
+	Start(Config{Journal: newJournal(0), Clock: fixedClock{}, Term: 3, History: shared})
+	shared.Add(11, []Range{row})
+	if m.size != 4 {
+		t.Fatalf("shared observer clobbered by nil Metrics: got %d, want 4", m.size)
+	}
+}

@@ -647,13 +647,9 @@ func open(o Options) (*Node, error) {
 		if machines[i] != nil {
 			saved = machines[i].AppliedLSN()
 		}
-		var hist *adjudicator.CommitHistory
-		var histMem *memlimit.Account
-		if id != shardmap.MetaID {
-			hist = adjudicator.NewCommitHistory(saved)
-			histMem = memory.Reservation()
-			hist.Reserve(histMem)
-		}
+		hist := adjudicator.NewCommitHistory(saved)
+		histMem := memory.Reservation()
+		hist.Reserve(histMem)
 		shards = append(shards, &shardUnit{
 			id:            id,
 			log:           StopOnFailure(logs[i], o.Stop),

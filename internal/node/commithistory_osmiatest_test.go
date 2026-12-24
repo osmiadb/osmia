@@ -439,3 +439,48 @@ func TestDataShardHistoryWiringEndTermAndApplyOrder(t *testing.T) {
 		t.Fatalf("late RecordPending after endTerm entered history: (%v, %v)", r, ok)
 	}
 }
+
+func TestMetaShardHistoryDrainsPendingAndStaysBounded(t *testing.T) {
+	n, p := openTestNode(t, clock.Real{})
+	if n.meta.history == nil {
+		t.Fatal("Meta Shard has nil sh.history; pending writes would never drain")
+	}
+	mustRun(t, p, tenant.Key{},
+		"CREATE TABLE meta_hist_a (id INT64, v INT64, PRIMARY KEY (id)) SHARED")
+
+	rename := func(from, to string) logentry.LSN {
+		t.Helper()
+		_, meta, err := p.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{{SQL: "ALTER TABLE " + from + " RENAME TO " + to}}, nil, nil)
+		if err != nil {
+			t.Fatalf("rename %s -> %s: %v", from, to, err)
+		}
+		if err := n.waitShardAppliedLSN(t.Context(), n.meta, meta.CatalogVersion); err != nil {
+			t.Fatalf("waitShardAppliedLSN(%d): %v", meta.CatalogVersion, err)
+		}
+		return meta.CatalogVersion
+	}
+
+	// Warm up both table name keys so every subsequent rename writes the same
+	// bounded set of catalog keys.
+	rename("meta_hist_a", "meta_hist_b")
+	rename("meta_hist_b", "meta_hist_a")
+	baseSize := n.meta.history.Size()
+	if baseSize == 0 {
+		t.Fatal("expected non-zero Meta history size after warmup renames")
+	}
+	if got := n.meta.history.PendingCount(); got != 0 {
+		t.Fatalf("Meta history pending count after warmup = %d, want 0", got)
+	}
+
+	const pairs = 30
+	for range pairs {
+		rename("meta_hist_a", "meta_hist_b")
+		rename("meta_hist_b", "meta_hist_a")
+	}
+	if got := n.meta.history.PendingCount(); got != 0 {
+		t.Fatalf("Meta history pending count after %d renames = %d, want 0", 2*pairs, got)
+	}
+	if got := n.meta.history.Size(); got != baseSize {
+		t.Fatalf("Meta history size after %d renames = %d, want bounded %d", 2*pairs, got, baseSize)
+	}
+}

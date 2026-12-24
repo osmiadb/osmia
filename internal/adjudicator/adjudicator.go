@@ -643,12 +643,11 @@ func Start(c Config) *Adjudicator {
 		readChunk:       c.ReadChunk,
 		readState:       c.ReadState,
 		waits:           newWaits(),
-
-		fences:         newFences(c.Fences),
-		fenceChanged:   c.FenceChanged,
-		waitApplied:    c.WaitApplied,
-		diskFull:       c.IsDiskFull,
-		strictDiskFull: c.StrictClientDiskFullPolicy,
+		fences:          newFences(c.Fences),
+		fenceChanged:    c.FenceChanged,
+		waitApplied:     c.WaitApplied,
+		diskFull:        c.IsDiskFull,
+		strictDiskFull:  c.StrictClientDiskFullPolicy,
 	}
 	if sd, ok := c.SharedData.Get(); ok {
 		a.shared = sharedData{max: sd.MaxBytes, applied: sd.Applied}
@@ -670,10 +669,11 @@ func Start(c Config) *Adjudicator {
 	}
 	if a.metrics == nil {
 		a.metrics = noMetrics{}
+	} else {
+		a.hist.SetSizeObserver(a.metrics.TxHistorySize)
 	}
 	a.streams.cons.metrics = a.metrics
 	a.share(c.Memory, ownHistory)
-	a.metrics.TxHistorySize(a.hist.Size())
 	return a
 }
 
@@ -1195,7 +1195,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 		writes = append(allWrites, runWrites...)
 	}
-	a.recordPending(ticket, writes)
+	a.hist.RecordPending(ticket, writes)
 	if fenceWrites {
 		if a.fenceChanged != nil {
 			a.fenceChanged(change.tenant, !change.unfence)

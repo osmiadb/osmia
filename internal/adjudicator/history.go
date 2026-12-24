@@ -473,6 +473,12 @@ func (h *history) reverseOverlapsAfter(r commitrequest.Range, snapshot logentry.
 //     the highest live LSN per range. AddApplied therefore always moves a
 //     matching entry's conflict writes into conflict even when a later pending
 //     entry wrote the same range and is later replaced on failover.
+//   - Every owner of a CommitHistory must feed AddApplied (and DropTermPending
+//     or ResetWatchFloor when a term ends or a snapshot is installed) so
+//     pending drains into the applied lanes instead of accumulating for the
+//     term.
+//   - SetSizeObserver registers a leaf callback invoked with Size() whenever
+//     a mutation changes the combined live byte count across lanes.
 type CommitHistory struct {
 	mu          sync.RWMutex
 	conflict    history
@@ -484,6 +490,7 @@ type CommitHistory struct {
 	appliedHead int
 	endedTerm   logentry.Term
 	mem         *memlimit.Account
+	onSize      func(int64)
 }
 
 // NewCommitHistory returns an empty CommitHistory whose continuous-apply floor
@@ -520,15 +527,24 @@ func (c *CommitHistory) chargeLocked() {
 	c.mem.Set(c.memoryLocked())
 }
 
+func (c *CommitHistory) finishMutationLocked(prev int64) {
+	c.chargeLocked()
+	if c.onSize != nil {
+		if sz := c.totalSizeLocked(); sz != prev {
+			c.onSize(sz)
+		}
+	}
+}
+
 func (c *CommitHistory) setMax(maxBytes int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer c.finishMutationLocked(c.totalSizeLocked())
 	if maxBytes <= 0 {
 		maxBytes = maxHistoryBytes
 	}
 	c.max = maxBytes
 	c.evictToBudgetLocked()
-	c.chargeLocked()
 }
 
 func (c *CommitHistory) evictToBudgetLocked() {
@@ -607,7 +623,7 @@ func (c *CommitHistory) RecordPending(ticket logentry.Ticket, conflictWrites []c
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.chargeLocked()
+	defer c.finishMutationLocked(c.totalSizeLocked())
 	if ticket.Term() != 0 && ticket.Term() <= c.endedTerm {
 		return
 	}
@@ -646,7 +662,7 @@ func (c *CommitHistory) AddApplied(ticket logentry.Ticket, watchWrites []commitr
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.chargeLocked()
+	defer c.finishMutationLocked(c.totalSizeLocked())
 	if lsn <= c.watchOnly.floor || lsn <= c.appliedLSN {
 		return
 	}
@@ -683,7 +699,7 @@ func (c *CommitHistory) DropTermPending(term logentry.Term) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.chargeLocked()
+	defer c.finishMutationLocked(c.totalSizeLocked())
 	if term > c.endedTerm {
 		c.endedTerm = term
 	}
@@ -699,7 +715,7 @@ func (c *CommitHistory) Add(lsn logentry.LSN, writes []commitrequest.Range) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.chargeLocked()
+	defer c.finishMutationLocked(c.totalSizeLocked())
 	if lsn <= c.conflict.floor {
 		return
 	}
@@ -718,7 +734,7 @@ func (c *CommitHistory) Add(lsn logentry.LSN, writes []commitrequest.Range) {
 func (c *CommitHistory) ResetWatchFloor(lsn logentry.LSN) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.chargeLocked()
+	defer c.finishMutationLocked(c.totalSizeLocked())
 	c.conflict.clear()
 	c.watchOnly.clear()
 	c.watchOnly.floor = lsn
@@ -737,7 +753,7 @@ func (c *CommitHistory) ResetWatchFloor(lsn logentry.LSN) {
 func (c *CommitHistory) ResetFloor(floor logentry.LSN) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer c.chargeLocked()
+	defer c.finishMutationLocked(c.totalSizeLocked())
 	c.conflict.clear()
 	c.watchOnly.clear()
 	c.pending.clear()
@@ -759,6 +775,19 @@ func (c *CommitHistory) Reserve(a *memlimit.Account) {
 	defer c.mu.Unlock()
 	c.mem = a
 	c.chargeLocked()
+}
+
+// SetSizeObserver installs or clears the callback invoked with Size() whenever
+// a mutation changes the combined live byte count across lanes, and once
+// immediately when fn is non-nil. fn is called while c holds its lock, so it
+// must not block or call back into c.
+func (c *CommitHistory) SetSizeObserver(fn func(int64)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onSize = fn
+	if fn != nil {
+		fn(c.totalSizeLocked())
+	}
 }
 
 // CheckConflict checks reads taken at snapshot against occFloor, conflict

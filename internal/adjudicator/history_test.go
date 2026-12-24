@@ -493,8 +493,8 @@ func TestUpdatesOfOneKeyKeepTheHistoryAtTheBytesOfTheKey(t *testing.T) {
 		memory = max(memory, a.hist.memoryLocked())
 	}
 	wantSize := int64(len("the-hot-key"))
-	if a.hist.Size() != wantSize || m.size != 2*wantSize || a.hist.conflict.limited != 0 || a.hist.pending.count != 0 {
-		t.Fatalf("history size=%d metric=%d limited=%d pending=%d, want %d, %d, 0, 0", a.hist.Size(), m.size, a.hist.conflict.limited, a.hist.pending.count, wantSize, 2*wantSize)
+	if a.hist.Size() != wantSize || m.size != wantSize || a.hist.conflict.limited != 0 || a.hist.pending.count != 0 {
+		t.Fatalf("history size=%d metric=%d limited=%d pending=%d, want %d, %d, 0, 0", a.hist.Size(), m.size, a.hist.conflict.limited, a.hist.pending.count, wantSize, wantSize)
 	}
 	if queue > 4*minCompact || memory > 8192 {
 		t.Fatalf("the queue reached %d entries and the memory %d bytes, want at most %d and 8192", queue, memory, 4*minCompact)

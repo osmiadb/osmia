@@ -109,7 +109,6 @@ func TestCompletedEventsSQLTargetsOutcomesRedriveAndMaxAge(t *testing.T) {
 		advance(time.Second)
 		cl.batchIn(t, "", deferStep("w", mDefer2.GetReceipt(), 1, "wait3"))
 
-		factCols := completedGlobalColumns[1:]
 		const factSQL = "SELECT _seq, _completed_at, _outcome, _deliver_count, _defer_count, _redrive_count, _last_error FROM completed_events(w) ORDER BY _completed_at ASC, _event_id ASC"
 		rows := cl.queryNotRecorded(t, "", factSQL)
 		if len(rows) != 4 {
@@ -154,7 +153,6 @@ func TestCompletedEventsSQLTargetsOutcomesRedriveAndMaxAge(t *testing.T) {
 		if rv[1].GetStringValue() != "ACK" || rv[2].GetUint64Value() != 1 || rv[3].GetStringValue() != "bad" {
 			t.Errorf("after REDRIVE+ACK row = %v, want (ACK, redrive=1, last_error=bad)", rv)
 		}
-		_ = factCols
 
 		// Forward & backward pagination (key-ordered vs heap) across QueryPage and read-only ExecuteTx
 		// before completed_max_age = '0 seconds' drains the records.
@@ -231,6 +229,7 @@ func TestCompletedEventsSQLTargetsOutcomesRedriveAndMaxAge(t *testing.T) {
 		fenceClient{cl}.wantCrossFenced(t, "CROSS TENANT SELECT ws FROM completed_events(tw)", "beta")
 		cl.checkQueryIn(t, "", "CROSS TENANT EXCLUDING FENCED SELECT ws FROM completed_events(tw)", []*osmiav1.Column{wsColumn}, []*osmiav1.Row{values(stringValue("acme"))}, true)
 		cl.checkQueryIn(t, "", "CROSS TENANT SELECT ws FROM completed_events(tw) WHERE ws = 'acme'", []*osmiav1.Column{wsColumn}, []*osmiav1.Row{values(stringValue("acme"))}, true)
+		cl.checkQueryIn(t, "", "EXPLAIN CROSS TENANT SELECT ws FROM completed_events(tw) WHERE ws = 'acme'", explainColumns, []*osmiav1.Row{completedExplainRow("CONSUMER", "tw", nil, "ws")}, true)
 
 		// EXPLAIN output (unpaginated and paginated key_ordered true vs false).
 		cl.checkQueryIn(t, "", "EXPLAIN SELECT * FROM completed_events(w)", explainColumns, []*osmiav1.Row{completedExplainRow("CONSUMER", "w", nil)}, true)
@@ -274,6 +273,8 @@ func TestCompletedEventsSQLTargetsOutcomesRedriveAndMaxAge(t *testing.T) {
 		cl.queryFailsIn(t, "", "SELECT * FROM completed_events(tbl)", invalidRequest)
 		cl.queryFailsIn(t, "", "SELECT * FROM completed_events(jobs)", invalidRequest)
 		cl.queryFailsIn(t, "", "SELECT * FROM completed_events(missing)", notFoundOf("CONSUMER", "public.missing"))
+		cl.queryFailsIn(t, "acme", "SELECT nope FROM completed_events(tw) AS x", notFoundOf("COLUMN", "public.tw.nope"))
+		cl.queryFailsIn(t, "acme", "SELECT x.nope FROM completed_events(tw) AS x", notFoundOf("COLUMN", "public.tw.nope"))
 		cl.queryFailsIn(t, "", "SELECT * FROM completed_events(tw)", invalidRequest)
 		cl.queryFailsIn(t, "acme", "SELECT * FROM completed_events(w)", invalidRequest)
 		cl.queryFailsIn(t, "", "CROSS TENANT SELECT * FROM completed_events(w)", invalidRequest)

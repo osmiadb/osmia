@@ -52,14 +52,17 @@ func TestDiskFullCompletedSettlementsCancelExtend(t *testing.T) {
 	}); out.code != 0 {
 		t.Fatalf("seed visible EMIT: %s", out)
 	}
-	// Emit scheduled events for CANCEL RECEIPT, CANCEL NAMED, and Extend(scheduled).
+	// Emit scheduled events for all four CANCEL combinations (RECEIPT/NAMED x stream/queue) and Extend(scheduled).
 	schedRes := cl.emitIn(t, "",
-		sqlStep("EMIT INTO s (label) VALUES ('cancel-s') VISIBLE AFTER INTERVAL '1 minute' RETURNING _receipt"),
+		sqlStep("EMIT INTO s (label) VALUES ('cancel-s-rcpt') VISIBLE AFTER INTERVAL '1 minute' RETURNING _receipt"),
+		sqlStep("EMIT INTO s (label) VALUES ('cancel-s-named') VISIBLE AFTER INTERVAL '1 minute' NAMED 's-named' RETURNING _receipt"),
 		sqlStep("EMIT INTO s (label) VALUES ('ext-s') VISIBLE AFTER INTERVAL '1 minute' NAMED 's-ext' RETURNING _receipt"),
-		sqlStep("EMIT INTO q (label) VALUES ('cancel-q') VISIBLE AFTER INTERVAL '1 minute' NAMED 'q-named' RETURNING _receipt"),
+		sqlStep("EMIT INTO q (label) VALUES ('cancel-q-rcpt') VISIBLE AFTER INTERVAL '1 minute' RETURNING _receipt"),
+		sqlStep("EMIT INTO q (label) VALUES ('cancel-q-named') VISIBLE AFTER INTERVAL '1 minute' NAMED 'q-named' RETURNING _receipt"),
 	)
 	cancelStreamReceipt := schedRes[0].GetRows().GetRows()[0].GetValues()[0].GetStringValue()
-	extendSchedReceipt := schedRes[1].GetRows().GetRows()[0].GetValues()[0].GetStringValue()
+	extendSchedReceipt := schedRes[2].GetRows().GetRows()[0].GetValues()[0].GetStringValue()
+	cancelQueueReceipt := schedRes[3].GetRows().GetRows()[0].GetValues()[0].GetStringValue()
 
 	cs := cl.consume(t, "c")
 	cs.credit(t, 6)
@@ -138,11 +141,21 @@ func TestDiskFullCompletedSettlementsCancelExtend(t *testing.T) {
 		t.Fatalf("standalone TERM during DISK_FULL failed: %s", out)
 	}
 
-	// Standalone CANCEL ON stream RECEIPT and CANCEL ON queue NAMED succeed during DISK_FULL.
+	// All four standalone CANCEL combinations (stream/queue x RECEIPT/NAMED) succeed during DISK_FULL.
 	if out := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
 		Steps: []*osmiav1.SqlStep{sqlStep("CANCEL ON s RECEIPT $p1", stringValue(cancelStreamReceipt))},
 	}); out.code != 0 {
 		t.Fatalf("standalone CANCEL ON stream RECEIPT during DISK_FULL failed: %s", out)
+	}
+	if out := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
+		Steps: []*osmiav1.SqlStep{sqlStep("CANCEL ON s NAMED 's-named'")},
+	}); out.code != 0 {
+		t.Fatalf("standalone CANCEL ON stream NAMED during DISK_FULL failed: %s", out)
+	}
+	if out := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
+		Steps: []*osmiav1.SqlStep{sqlStep("CANCEL ON q RECEIPT $p1", stringValue(cancelQueueReceipt))},
+	}); out.code != 0 {
+		t.Fatalf("standalone CANCEL ON queue RECEIPT during DISK_FULL failed: %s", out)
 	}
 	if out := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
 		Steps: []*osmiav1.SqlStep{sqlStep("CANCEL ON q NAMED 'q-named'")},
@@ -165,8 +178,7 @@ func TestDiskFullCompletedSettlementsCancelExtend(t *testing.T) {
 	}
 
 	// Advance past ack_wait while still in DISK_FULL so 'expire' transitions to MAX_DELIVER
-	// and records completed_events(), while extended 'ext' stays inflight.
-	// Wait slightly past 10s? 'ext' was extended at t=0, so extend it again by advancing 6s + Extend + 6s.
+	// and records completed_events(), while 'ext' (extended at t=0s and t=6s) stays inflight past t=12s.
 	advanceClock(control, 6*time.Second)
 	if out := cl.extend(t, &osmiav1.ExtendRequest{
 		Target:  &osmiav1.ExtendRequest_Delivery{Delivery: "c"},
@@ -206,6 +218,13 @@ func TestDiskFullCompletedSettlementsCancelExtend(t *testing.T) {
 	}
 	cl.checkQueryIn(t, "", verifySQL, wantCols, wantRows, true)
 	cl.checkQueryIn(t, "", verifyExpSQL, wantCols, wantExpRows, true)
+	cl.checkQueryIn(t, "", "SELECT _seq, _state, _deliver_count FROM unsettled_events(c) WHERE _seq = 6", []*osmiav1.Column{
+		{Name: "_seq", Type: "UINT64"},
+		{Name: "_state", Type: "STRING"},
+		{Name: "_deliver_count", Type: "UINT64"},
+	}, []*osmiav1.Row{
+		values(uint64Value(6), stringValue("INFLIGHT"), uint64Value(1)),
+	}, true)
 
 	// Re-check replay of the admitted idempotency_key <= 1h during DISK_FULL.
 	if out, res := cl.executeTxResponse(t, ackReq); out.code != 0 || !res.GetReplayed() {
@@ -218,7 +237,7 @@ func TestDiskFullCompletedSettlementsCancelExtend(t *testing.T) {
 		t.Errorf("scheduled_events(s) after CANCEL = %v, want [ext-s]", schedRows)
 	}
 	if qSched := cl.queryNotRecorded(t, "", "SELECT label FROM scheduled_events(q)"); len(qSched) != 0 {
-		t.Errorf("scheduled_events(q) after CANCEL NAMED = %v, want empty", qSched)
+		t.Errorf("scheduled_events(q) after CANCEL RECEIPT/NAMED = %v, want empty", qSched)
 	}
 
 	csExp.close(t)

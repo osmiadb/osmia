@@ -146,9 +146,12 @@ func TestStatementStatsAuthAndAll20Columns(t *testing.T) {
 	if connect.CodeOf(jobErr) != connect.CodeUnimplemented {
 		t.Fatalf("StartJob err = %v, want UNIMPLEMENTED", jobErr)
 	}
-	// ControlJob is excluded.
+	// ControlJob and Control (KILL QUERY) are excluded.
 	_, _ = e.admin.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{
 		Sql: "PAUSE JOB 'j1'",
+	})
+	_, _ = e.admin.db.Control(t.Context(), &osmiav1.ControlRequest{
+		Sql: "KILL QUERY 'q1'",
 	})
 
 	_, rows := queryRowsMap(t, monitor, "SELECT * FROM system.statement_stats")
@@ -157,6 +160,13 @@ func TestStatementStatsAuthAndAll20Columns(t *testing.T) {
 		longFPs                                                  = map[string]bool{}
 	)
 	for _, r := range rows {
+		stmtUpper := strings.ToUpper(r["statement"].GetStringValue())
+		if strings.HasPrefix(stmtUpper, "PAUSE JOB") {
+			t.Errorf("ControlJob must be excluded from system.statement_stats: %+v", r)
+		}
+		if strings.HasPrefix(stmtUpper, "KILL QUERY") {
+			t.Errorf("Control (KILL QUERY) must be excluded from system.statement_stats: %+v", r)
+		}
 		tag := r["tag"].GetStringValue()
 		switch tag {
 		case "ss.insert_fold":
@@ -179,8 +189,6 @@ func TestStatementStatsAuthAndAll20Columns(t *testing.T) {
 				t.Errorf("ss.long statement len = %d, want <= 4096", n)
 			}
 			longFPs[r["fingerprint"].GetStringValue()] = true
-		case "ss.control_job_excluded":
-			t.Errorf("ControlJob must be excluded from system.statement_stats: %+v", r)
 		}
 	}
 	if insertFold == nil {

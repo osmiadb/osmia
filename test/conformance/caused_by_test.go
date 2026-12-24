@@ -582,7 +582,7 @@ func TestCausedByWritesMaxLimit(t *testing.T) {
 			}
 
 			// One emit: 2 distinct event IDs cost 18 bytes more than 1 distinct event ID (settled twice).
-			dup1 := largest(maxTxWriteBytes-4096, maxTxWriteBytes, 1)
+			dup1 := largest(maxTxWriteBytes-65536, maxTxWriteBytes, 1)
 			checkDistinct(dup1-18, 1)
 			// Two emits: the gap doubles to 36 bytes (2 * 18).
 			dup2 := largest(dup1-512, dup1, 2)

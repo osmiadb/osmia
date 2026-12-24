@@ -96,6 +96,17 @@ type UnsettledEvents struct {
 
 func (*UnsettledEvents) source() {}
 
+// CompletedEvents is the source of the item
+// completed_events(<consumer|queue|schedule>) of FROM: the bounded terminal
+// records for the Consumer, Queue, or Schedule. Each row carries the eight
+// fixed columns of catalog.CompletedSystemColumns followed by the target's
+// TENANT KEY column when the target declares TENANT KEY.
+type CompletedEvents struct {
+	EventOwner
+}
+
+func (*CompletedEvents) source() {}
+
 // tableKernel is the kernel of a signature of a table function: it adds the
 // relation of the rows of the call c, the item f of FROM, to the scope sc of
 // the binder b, and returns the source of the rows.
@@ -122,8 +133,8 @@ func (b queryBinder) tableFunction(f *syntax.TableFunc, sc *scope) (Source, erro
 	if name == "unsettled_events" && !b.s.cfg.readOnly {
 		return nil, typerule.At(dberr.New(reasons.InvalidRequest, "a statement of a transaction that writes cannot read unsettled_events(), whose rows change with each delivery; read them with Query, or in a read-only transaction"), f.Pos())
 	}
-	if ok && fn == functions.CompletedEvents {
-		return nil, notBuilt(dberr.Sprintf("this server does not build completed_events"))
+	if name == "completed_events" && !b.s.cfg.readOnly {
+		return nil, typerule.At(dberr.New(reasons.InvalidRequest, "a statement of a transaction that writes cannot read completed_events(), whose records do not participate in OCC conflict tracking; read them with Query, or in a read-only transaction"), f.Pos())
 	}
 	if !ok || fn.Kind() != functions.KindTable {
 		return nil, typerule.At(dberr.NewMsg(reasons.SqlSyntax, dberr.Sprintf("the DB has no function %s in FROM", dberr.IdentOf(f.Name))), f.Pos())
@@ -657,11 +668,18 @@ func (b eventBinder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters
 // the object. A request out of the partition of the events fails with
 // INVALID_REQUEST: a Schedule takes no tenant and no CROSS TENANT.
 func (b eventBinder) eventOwner(name *syntax.ObjectName, pos int) (*EventOwner, error) {
+	return b.eventOwnerFor(name, pos, false)
+}
+
+func (b eventBinder) eventOwnerFor(name *syntax.ObjectName, pos int, rejectTableOrStream bool) (*EventOwner, error) {
 	target, nsName, found, err := lookupObject(name, b.s.cfg.catalog.Uses)
 	if err != nil {
 		return nil, typerule.At(err, pos)
 	}
 	full := nsName + "." + name.Name.Name
+	if rejectTableOrStream && found && (target.Kind == catalog.KindTable || target.Kind == catalog.KindStream) {
+		return nil, typerule.At(dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("completed_events() takes a consumer, a queue, or a schedule, not the %s %s", objectKindWord(target.Kind), qualifiedIdent(full))), pos)
+	}
 	if !found || (target.Kind != catalog.KindConsumer && target.Kind != catalog.KindQueue && target.Kind != catalog.KindSchedule) {
 		return nil, typerule.At(catalog.NotFound(catalog.ObjectConsumer, dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(name.Name))), pos)
 	}
@@ -766,10 +784,66 @@ func (tableFunctions) UnsettledEvents(functions.Signature) tableKernel {
 	}
 }
 
-// CompletedEvents reports that this server does not implement
-// completed_events(<consumer|queue|schedule>).
+// CompletedEvents is the kernel of completed_events(<consumer|queue|schedule>).
+// It accepts CONSUMER, QUEUE, or SCHEDULE targets (rejecting TABLE and STREAM
+// with INVALID_REQUEST and missing names with OBJECT_NOT_FOUND), authorizes
+// SELECT on the target (plus CROSS TENANT SELECT on the tenant type for CROSS
+// TENANT queries), and exposes the 8 fixed system columns plus the trailing
+// TENANT KEY column on TENANT KEY targets.
 func (tableFunctions) CompletedEvents(functions.Signature) tableKernel {
-	return func(queryBinder, *call, *syntax.TableFunc, *scope) (Source, error) {
-		return nil, notBuilt(dberr.Sprintf("this server does not build completed_events"))
+	return func(b queryBinder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
+		name, err := objectArg(c, "a consumer, a queue, or a schedule")
+		if err != nil {
+			return nil, err
+		}
+		owner, err := eventBinder(b).eventOwnerFor(name, c.written[0].Pos(), true)
+		if err != nil {
+			return nil, err
+		}
+		if err := b.s.out.recordEventRead(owner.Kind, owner.Schema, owner.Object, owner.Events, owner.Every, b.s.ec.crossPriv()); err != nil {
+			return nil, err
+		}
+		src := &CompletedEvents{EventOwner: *owner}
+		r := completedRelation(src, f.Pos(), f.Alias)
+		if err := sc.add(r, f.Pos()); err != nil {
+			return nil, err
+		}
+		src.As = r.nameText()
+		src.AsIdent = r.nameIdent()
+		return src, nil
+	}
+}
+
+func completedRelation(src *CompletedEvents, at int, alias *syntax.Ident) *relation {
+	sys := catalog.CompletedSystemColumns()
+	cols := make([]Column, 0, len(sys)+1)
+	colIDs := make([]dberr.Ident, 0, len(sys)+1)
+	for _, c := range sys {
+		cols = append(cols, Column{Name: c.Name, Type: c.Type})
+		colIDs = append(colIDs, nameIdent("column", c.Name))
+	}
+	tenantSlot := 0
+	if src.Events.HasTenant() {
+		pos, _ := src.Events.ColumnIndex(src.Events.TenantColumn)
+		tc := src.Events.Columns[pos]
+		cols = append(cols, Column{Name: tc.Name, Type: tc.Type})
+		colIDs = append(colIDs, dberr.IdentOf(tc))
+		if src.Every {
+			tenantSlot = len(sys) + 1
+		}
+	}
+	nameID := nameIdent("object", src.Object)
+	qualifiers := []qualifier{{name: src.Object}}
+	if alias != nil {
+		nameID = dberr.IdentOf(alias)
+		qualifiers = []qualifier{{name: alias.Name}}
+	}
+	return &relation{
+		name:       opt.Some(nameID),
+		columns:    cols,
+		colIDs:     colIDs,
+		qualifiers: qualifiers,
+		at:         at,
+		tenant:     tenantSlot,
 	}
 }

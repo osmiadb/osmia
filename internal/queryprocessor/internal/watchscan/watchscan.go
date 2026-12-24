@@ -764,7 +764,7 @@ func (w *privilegeWalker) loadRelSchema(target catalog.NameTarget, evKind eventT
 	case eventTableUnsettled:
 		sysCols = (catalog.DeadLetters{Kind: target.Kind}).UnsettledColumns()
 	case eventTableCompleted:
-		sysCols = catalog.EventSystemColumns()
+		sysCols = catalog.CompletedSystemColumns()
 	case eventTableNone:
 	}
 
@@ -814,6 +814,35 @@ func (w *privilegeWalker) loadRelSchema(target catalog.NameTarget, evKind eventT
 				list = ev.Links
 			}
 		}
+	}
+	if evKind == eventTableCompleted {
+		var tenantCol []catalog.Column
+		var ev *catalog.EventSchema
+		if found {
+			switch def := d.(type) {
+			case *catalog.Queue:
+				ev = &def.Schema
+			case *catalog.Consumer:
+				st, ok, err := w.cat.Descriptor(def.Stream)
+				if err != nil {
+					return nil, nil, err
+				}
+				if ok {
+					if s, isStream := st.(*catalog.Stream); isStream {
+						ev = &s.Schema
+					}
+				}
+			case *catalog.Schedule:
+				ev = def.Events()
+			}
+		}
+		if ev != nil && ev.HasTenant() {
+			if pos, ok := ev.ColumnIndex(ev.TenantColumn); ok {
+				tenantCol = []catalog.Column{ev.Columns[pos]}
+			}
+		}
+		userCols = tenantCol
+		list = nil
 	}
 	if n := len(sysCols) + len(userCols); n > 0 {
 		cols = make(map[string]struct{}, n)

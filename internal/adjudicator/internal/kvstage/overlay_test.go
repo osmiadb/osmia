@@ -610,6 +610,39 @@ func TestSkipOverlayEdgeCasesAndFreshness(t *testing.T) {
 	}
 }
 
+// A cache that cannot retain a skip-scan still serves it from the run's loads,
+// so a decision does not ask for it again forever.
+func TestSkipOverlayUsesLoadsWhenCacheCannotRetain(t *testing.T) {
+	base := map[string][]byte{
+		"a:1": []byte("a1"),
+		"a:2": []byte("a2"),
+		"b:1": []byte("b1"),
+		"c:1": []byte("c1"),
+	}
+	span := keyspace.Span{Start: []byte("a:"), End: []byte("z;")}
+	c := NewCache(1, 1)
+	l := NewLoads()
+	l.WantSkip(span, 4, groupSkipRule)
+	read := func(_ context.Context, from logentry.LSN) (commitrequest.StateRead, error) {
+		return newMemStateRead(base, max(from, 1)), nil
+	}
+	if err := c.Preload(t.Context(), l, read); err != nil {
+		t.Fatal(err)
+	}
+	res, ab, ok := c.NewStage(l).SkipOverlay(span, 4, groupSkipRule).Unwrap()
+	if !ok {
+		t.Fatalf("SkipOverlay = %v, want ready from the loads", ab)
+	}
+	want := []commitrequest.KeyValue{
+		{Key: []byte("a:1"), Value: []byte("a1")},
+		{Key: []byte("b:1"), Value: []byte("b1")},
+		{Key: []byte("c:1"), Value: []byte("c1")},
+	}
+	if !res.Complete || !equalKVs(res.Entries, want) {
+		t.Fatalf("SkipOverlay = %+v, want complete %+v", res, want)
+	}
+}
+
 func kvcacheCommit(lsn logentry.LSN, key, val []byte) kvcache.Commit {
 	st := NewStage(nil, nil)
 	st.Put(key, val, false)

@@ -1603,7 +1603,7 @@ func TestCompletedEvictSkipPaginationRegrowAndEmptyTimeRetry(t *testing.T) {
 	})
 
 	t.Run("prefix-prune-boundary", func(t *testing.T) {
-		same := sameBucketTenantNames(t, 1)
+		same := sameBucketTenantNames(t, 2)
 		otherAll := multiBucketTenantNames(t, 2, 8)
 		b0 := keyspace.ForTenant(testTenantType, same[0]).Bucket()
 		var b1Tenants []string
@@ -1627,6 +1627,9 @@ func TestCompletedEvictSkipPaginationRegrowAndEmptyTimeRetry(t *testing.T) {
 		baseAt := ids.EpochMicrosOf(t0)
 		recs := []seedRecord{
 			{tenant: same[0], eventID: makeEventID(1), seq: 1, completedAt: baseAt.Add(1)},
+			// Newer than bucket 1's oldest, so bucket 0 alone does not prove
+			// limit tenants older than bucket 1.
+			{tenant: same[1], eventID: makeEventID(20), seq: 20, completedAt: baseAt.Add(200)},
 		}
 		b1Oldest := baseAt.Add(101)
 		for i, tn := range b1Tenants {
@@ -1662,8 +1665,8 @@ func TestCompletedEvictSkipPaginationRegrowAndEmptyTimeRetry(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if len(res.buckets) != 2 || len(res.allTenants) != 9 {
-			t.Fatalf("prefix-prune-boundary: got %d buckets and %d tenants, want 2 buckets and 9 tenants", len(res.buckets), len(res.allTenants))
+		if len(res.buckets) != 2 || len(res.allTenants) != 10 {
+			t.Fatalf("prefix-prune-boundary: got %d buckets and %d tenants, want 2 buckets and 10 tenants", len(res.buckets), len(res.allTenants))
 		}
 		var foundSecondOldest bool
 		for _, et := range res.allTenants {
@@ -1862,6 +1865,83 @@ func TestCompletedMultiSettleSameTenantOverMaxSize(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Two tenants' 0x03 windows run out in one pick loop after earlier settles of
+// the same commit deleted most of their keys, so each window must grow past
+// the tenant's remaining count to reach a live key.
+func TestCompletedMultiSettleRegrowsTwoTenantWindows(t *testing.T) {
+	const (
+		perTenant    = 12
+		batch        = 3
+		maxDecisions = 10
+		guardLimit   = 20
+	)
+	tenants := distinctBucketTenantNames(t, 2)
+	c := testConsumer(10, 1)
+	c.Start = ConsumerStartEarliest
+	c.AckWaitMicros = 60_000_000
+	c.CompletedMaxAgeMicros = 10_000_000
+	c.CompletedMaxSizeBytes = 64 << 20
+	e := newConsumerEnv(newTestSet().add(c))
+
+	baseAt := ids.EpochMicrosOf(t0)
+	var recs []seedRecord
+	for i := range 2 * perTenant {
+		seq := uint64(i + 1)
+		recs = append(recs, seedRecord{
+			tenant:      tenants[i%2],
+			eventID:     makeEventID(seq),
+			seq:         ids.StreamSeq(seq),
+			completedAt: baseAt.Add(ids.DurationMicros(seq)),
+		})
+	}
+	seedCompletedRecords(t, e, c, recs)
+	e.clk.add(100 * time.Microsecond)
+
+	var emitOps []commitrequest.StreamOp
+	for i := range batch {
+		emitOps = append(emitOps, e.event(1, "live-t", fmt.Sprintf("live-%d", i)))
+	}
+	e.mustCommit(t, emitOps...)
+	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+	ds := e.deliver(t, c, batch)
+	if len(ds) != batch {
+		t.Fatalf("delivered %d events, want %d", len(ds), batch)
+	}
+	c.CompletedMaxSizeBytes = 10
+	e.alter(t, c)
+
+	var settleOps []commitrequest.StreamOp
+	for _, d := range ds {
+		settleOps = append(settleOps, settleOf(t, c, d, commitrequest.SettleAck, ""))
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	decisions := 0
+	e.a.afterPreload = func(context.Context) {
+		decisions++
+		if decisions > guardLimit {
+			cancel()
+		}
+	}
+	defer func() { e.a.afterPreload = nil }()
+
+	ans, err := e.a.Commit(ctx, Request{
+		Snapshot:           e.j.last,
+		StreamOps:          settleOps,
+		BaseCatalogVersion: ids.CatalogVersion(e.a.catalog),
+	})
+	if err != nil || ans.Kind != Committed {
+		t.Fatalf("multi-settle commit (decisions=%d): ans=%+v err=%v", decisions, ans, err)
+	}
+	if decisions > maxDecisions {
+		t.Fatalf("multi-settle took %d decisions, want <= %d", decisions, maxDecisions)
+	}
+	want := uint64(2*perTenant + batch - batch*commitrequest.MaxCompletedEvictPerSettle)
+	if snap := e.readCompleted(t, c, tenants...); snap.shard.Count != want {
+		t.Fatalf("remaining count = %d, want %d", snap.shard.Count, want)
 	}
 }
 

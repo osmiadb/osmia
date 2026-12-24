@@ -219,9 +219,13 @@ func TestChangedTableSpansDeletesWhatTheChangeTookAway(t *testing.T) {
 // of a Schedule also the state of its automatic firing, and that of a
 // namespace or a table nothing more.
 func TestDropMutations(t *testing.T) {
-	state := func(id ObjectID) logentry.Mutation {
+	state := func(id ObjectID) []logentry.Mutation {
 		span := consumerkey.ConsumerStateGroupSpan(id)
-		return logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
+		completed := consumerkey.CompletedEventGroupSpan(id)
+		return []logentry.Mutation{
+			logentry.TableDeleteRange{Lower: span.Start, Upper: span.End},
+			logentry.TableDeleteRange{Lower: completed.Start, Upper: completed.End},
+		}
 	}
 	stream := func(id ObjectID) []logentry.Mutation {
 		events, meta := streamkey.StreamEventGroupSpan(id), streamkey.StreamMetaGroupSpan(id)
@@ -236,10 +240,10 @@ func TestDropMutations(t *testing.T) {
 		d    Descriptor
 		want []logentry.Mutation
 	}{
-		{"a consumer", &Consumer{ID: 11, Stream: 10}, []logentry.Mutation{state(11)}},
+		{"a consumer", &Consumer{ID: 11, Stream: 10}, state(11)},
 		{"a stream", NewStream(10), stream(10)},
-		{"a queue", &Queue{ID: 12}, append(stream(12), state(12))},
-		{"a schedule", &Schedule{ID: 13}, append(stream(13), state(13), logentry.TableDelete{Key: streamkey.ScheduleStateKey(13)})},
+		{"a queue", &Queue{ID: 12}, append(stream(12), state(12)...)},
+		{"a schedule", &Schedule{ID: 13}, append(append(stream(13), state(13)...), logentry.TableDelete{Key: streamkey.ScheduleStateKey(13)})},
 		{"a namespace", &Namespace{ID: 5}, nil},
 		{"a table", NewTable(9), nil},
 	} {

@@ -20,6 +20,7 @@ func newSchedule(id ObjectID) *Schedule {
 		DeliveryPolicy: DeliveryPolicy{
 			MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: ConsumerMaxDeferDefault,
 			RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000,
+			CompletedMaxAge: opt.Some(ScheduleCompletedMaxAgeDefaultMicros), CompletedMaxSize: opt.Some(CompletedMaxSizeDefaultBytes),
 		},
 		Anchor: StampAt(ids.EpochMicrosOf(time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC))),
 	}
@@ -35,6 +36,7 @@ func someSchedules() []*Schedule {
 	lowest.RetryDelayMin, lowest.RetryDelayMax = ConsumerRetryDelayMinMicros, ConsumerRetryDelayMinMicros
 	lowest.DeadLetterMaxAge = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros)
 	lowest.DeadLetterMaxSize = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
+	lowest.CompletedMaxAge, lowest.CompletedMaxSize = opt.Some[ids.DurationMicros](0), opt.Some(CompletedMaxSizeMinBytes)
 	anchor, _ := lowest.Anchor.Time()
 	lowest.PausedAt = opt.Some(anchor + 1)
 	highest := &Schedule{
@@ -42,6 +44,7 @@ func someSchedules() []*Schedule {
 		DeliveryPolicy: DeliveryPolicy{
 			MaxInflight: opt.Some[uint64](ConsumerMaxInflightMax), AckWait: ConsumerAckWaitMaxMicros, MaxDeliver: ConsumerMaxDeliverMax, MaxDefer: ConsumerMaxDeferMax,
 			RetryDelayMin: ConsumerRetryDelayMaxMicros, RetryDelayMax: ConsumerRetryDelayMaxMicros,
+			CompletedMaxAge: opt.Some(ScheduleCompletedMaxAgeDefaultMicros), CompletedMaxSize: opt.Some(CompletedMaxSizeDefaultBytes),
 		},
 		Anchor: StampAt(math.MaxInt64),
 	}
@@ -88,6 +91,8 @@ var invalidSchedules = []struct {
 	{"a max_defer of 0", func(s *Schedule) { s.MaxDefer = 0 }},
 	{"a retry_delay_min over retry_delay_max", func(s *Schedule) { s.RetryDelayMin = s.RetryDelayMax + 1 }},
 	{"a dead_letter_max_size under 1 MiB", func(s *Schedule) { s.DeadLetterMaxSize = opt.Some[uint64](DeadLetterMaxSizeMinBytes - 1) }},
+	{"a completed_max_age below zero", func(s *Schedule) { s.CompletedMaxAge = opt.Some[ids.DurationMicros](-1) }},
+	{"a completed_max_size under 1 MiB", func(s *Schedule) { s.CompletedMaxSize = opt.Some(CompletedMaxSizeMinBytes - 1) }},
 }
 
 func TestTheCatalogRefusesAScheduleThatABuildCannotUse(t *testing.T) {

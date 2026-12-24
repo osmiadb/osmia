@@ -2,7 +2,6 @@ package ddlsettings
 
 import (
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -29,8 +28,8 @@ func checkSchedule(t *testing.T, sql string) (map[string]Value, error) {
 }
 
 // A CREATE SCHEDULE with only cron takes the defaults: one tick at a time,
-// UTC, and a max_size of 64 MiB. The values have no completed_max_age and
-// no completed_max_size.
+// UTC, a max_size of 64 MiB, completed_max_age of 7 days, and
+// completed_max_size of 64 MiB.
 func TestScheduleDefaults(t *testing.T) {
 	got, err := checkSchedule(t, "CREATE SCHEDULE s WITH (cron = '0 9 * * *')")
 	if err != nil {
@@ -48,6 +47,8 @@ func TestScheduleDefaults(t *testing.T) {
 		"retry_delay_max":      {Interval: interval(t, 300_000_000)},
 		"dead_letter_max_age":  {Null: true},
 		"dead_letter_max_size": {Null: true},
+		"completed_max_age":    {Interval: interval(t, int64(catalog.ScheduleCompletedMaxAgeDefaultMicros))},
+		"completed_max_size":   {Size: catalog.CompletedMaxSizeDefaultBytes},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("CheckSchedule = %+v, want %+v", got, want)
@@ -87,6 +88,10 @@ func TestAScheduleSettingIsInItsBounds(t *testing.T) {
 		"dead_letter_max_age = NULL",
 		"dead_letter_max_size = '1 MiB'",
 		"dead_letter_max_size = NULL",
+		"completed_max_age = '0 seconds'",
+		"completed_max_age = '3650 days'",
+		"completed_max_size = '1 MiB'",
+		"completed_max_size = '16 TiB'",
 		"cron = '*/15 0-6,22-23 * 1-12/3 1-5'",
 		"time_zone = 'America/New_York'",
 	} {
@@ -108,6 +113,8 @@ func TestAScheduleSettingIsInItsBounds(t *testing.T) {
 		"retry_delay_max = '86401 seconds'",
 		"dead_letter_max_age = '999 milliseconds'",
 		"dead_letter_max_size = '1048575 B'",
+		"completed_max_age = '-1 second'",
+		"completed_max_size = '1048575 B'",
 		"cron = '0 9 * *'",
 		"cron = '0 9 * * * *'",
 		"cron = '60 9 * * *'",
@@ -119,7 +126,7 @@ func TestAScheduleSettingIsInItsBounds(t *testing.T) {
 		"time_zone = ''",
 	}
 	for _, s := range Schedule.Settings {
-		if !s.Nullable && !strings.HasPrefix(s.Name, "completed_") {
+		if !s.Nullable {
 			invalid = append(invalid, s.Name+" = NULL")
 		}
 	}
@@ -130,20 +137,17 @@ func TestAScheduleSettingIsInItsBounds(t *testing.T) {
 }
 
 // A CREATE SCHEDULE without cron, a setting that a Schedule does not have,
-// and a setting written twice fail with INVALID_REQUEST. completed_max_age
-// and completed_max_size fail with UNIMPLEMENTED.
+// and a setting written twice fail with INVALID_REQUEST.
 func TestAScheduleRefusesWhatItDoesNotTake(t *testing.T) {
 	for sql, want := range map[string]reasons.Error{
-		"CREATE SCHEDULE s":                                                        reasons.InvalidRequest,
-		"CREATE SCHEDULE s WITH (time_zone = 'UTC')":                               reasons.InvalidRequest,
-		"CREATE SCHEDULE s WITH (cron = '0 9 * * *', max_age = '1 day')":           reasons.InvalidRequest,
-		"CREATE SCHEDULE s WITH (cron = '0 9 * * *', on_full = 'REJECT')":          reasons.InvalidRequest,
-		"CREATE SCHEDULE s WITH (cron = '0 9 * * *', max_size_per_tenant = NULL)":  reasons.InvalidRequest,
-		"ALTER SCHEDULE s SET (max_inflight_per_tenant = 4)":                       reasons.InvalidRequest,
-		"ALTER SCHEDULE s SET (cron = '0 9 * * *', cron = '0 10 * * *')":           reasons.InvalidRequest,
-		"CREATE SCHEDULE s WITH (cron = '0 9 * * *', completed_max_age = '1 day')": reasons.Unimplemented,
-		"ALTER SCHEDULE s SET (completed_max_size = '1 MiB')":                      reasons.Unimplemented,
-		"ALTER SCHEDULE s SET (cron = 5)":                                          reasons.TypeMismatch,
+		"CREATE SCHEDULE s":                                                       reasons.InvalidRequest,
+		"CREATE SCHEDULE s WITH (time_zone = 'UTC')":                              reasons.InvalidRequest,
+		"CREATE SCHEDULE s WITH (cron = '0 9 * * *', max_age = '1 day')":          reasons.InvalidRequest,
+		"CREATE SCHEDULE s WITH (cron = '0 9 * * *', on_full = 'REJECT')":         reasons.InvalidRequest,
+		"CREATE SCHEDULE s WITH (cron = '0 9 * * *', max_size_per_tenant = NULL)": reasons.InvalidRequest,
+		"ALTER SCHEDULE s SET (max_inflight_per_tenant = 4)":                      reasons.InvalidRequest,
+		"ALTER SCHEDULE s SET (cron = '0 9 * * *', cron = '0 10 * * *')":          reasons.InvalidRequest,
+		"ALTER SCHEDULE s SET (cron = 5)":                                         reasons.TypeMismatch,
 	} {
 		_, err := checkSchedule(t, sql)
 		wantReason(t, sql, err, want)

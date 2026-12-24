@@ -23,6 +23,7 @@ func newConsumer(id ObjectID) *Consumer {
 			AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: ConsumerMaxDeferDefault,
 			RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,
 			DeadLetterMaxAge: opt.Some[ids.DurationMicros](14 * 24 * 3600 * 1_000_000), DeadLetterMaxSize: opt.Some[uint64](1 << 30),
+			CompletedMaxAge: opt.Some(ConsumerCompletedMaxAgeDefaultMicros), CompletedMaxSize: opt.Some(CompletedMaxSizeDefaultBytes),
 		},
 		TenantDeliveryLimits: TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
 	}
@@ -39,6 +40,7 @@ func someConsumers() []*Consumer {
 	lowest.RetryDelayMin, lowest.RetryDelayMax = ConsumerRetryDelayMinMicros, ConsumerRetryDelayMinMicros
 	lowest.DeadLetterMaxAge, lowest.DeadLetterMaxSize = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros), opt.Some[uint64](DeadLetterMaxSizeMinBytes)
 	lowest.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
+	lowest.CompletedMaxAge, lowest.CompletedMaxSize = opt.Some[ids.DurationMicros](0), opt.Some(CompletedMaxSizeMinBytes)
 	highest := newConsumer(math.MaxUint64)
 	highest.Start = StartTime{At: -1}
 	highest.MaxInflightPerTenant, highest.AckWait, highest.MaxDeliver = opt.Some[uint64](ConsumerMaxInflightPerTenantMax), ConsumerAckWaitMaxMicros, ConsumerMaxDeliverMax
@@ -54,10 +56,15 @@ func someConsumers() []*Consumer {
 	return []*Consumer{newConsumer(7), lowest, highest, global, globalLowest, paused}
 }
 
-// A new Consumer has the default max_defer, and no limit of its DLQ.
+// A new Consumer has the default max_defer, completed_max_age, and
+// completed_max_size, and no limit of its DLQ.
 func TestANewConsumerHasTheDefaultMaxDefer(t *testing.T) {
 	c := NewConsumer(5, "public", "jobs")
-	want := Consumer{Stream: 5, StreamSchema: "public", StreamName: "jobs", DeliveryPolicy: DeliveryPolicy{MaxDefer: ConsumerMaxDeferDefault}}
+	want := Consumer{Stream: 5, StreamSchema: "public", StreamName: "jobs", DeliveryPolicy: DeliveryPolicy{
+		MaxDefer:         ConsumerMaxDeferDefault,
+		CompletedMaxAge:  opt.Some(ConsumerCompletedMaxAgeDefaultMicros),
+		CompletedMaxSize: opt.Some(CompletedMaxSizeDefaultBytes),
+	}}
 	if *c != want {
 		t.Errorf("NewConsumer = %+v, want %+v", *c, want)
 	}
@@ -116,6 +123,12 @@ var invalidConsumers = []struct {
 	{"a dead_letter_max_size_per_tenant of a Stream without TENANT KEY", func(c *Consumer) {
 		c.MaxInflightPerTenant, c.MaxInflight = opt.None[uint64](), opt.Some[uint64](16)
 		c.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
+	}},
+	{"a completed_max_age below zero", func(c *Consumer) {
+		c.CompletedMaxAge = opt.Some[ids.DurationMicros](-1)
+	}},
+	{"a completed_max_size under 1 MiB", func(c *Consumer) {
+		c.CompletedMaxSize = opt.Some(CompletedMaxSizeMinBytes - 1)
 	}},
 }
 
@@ -325,5 +338,54 @@ func TestTheCatalogRefusesADeliveryValueThatTheMessageMarksAsMissing(t *testing.
 				t.Errorf("the %s with a %s that the message marks as missing: DecodeDescriptor = %+v, want an error", kind, c.name, got)
 			}
 		}
+	}
+}
+
+// Absent optional completed_max_age_micros and completed_max_size_bytes fields
+// in encoded descriptors default to 24h (Consumer/Queue), 7d (Schedule), and
+// 64 MiB, while an explicit 0 is preserved.
+func TestCompletedSettingsDefaultWhenAbsentAndPreserveZero(t *testing.T) {
+	cm := consumerMessage(newConsumer(5))
+	cm.CompletedMaxAgeMicros, cm.CompletedMaxSizeBytes = nil, nil
+	gotC, err := DecodeDescriptor(5, mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Consumer{Consumer: cm}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := gotC.(*Consumer)
+	if c.CompletedMaxAge != opt.Some(ConsumerCompletedMaxAgeDefaultMicros) || c.CompletedMaxSize != opt.Some(CompletedMaxSizeDefaultBytes) {
+		t.Errorf("legacy consumer completed settings = (%v, %v), want (%v, %v)", c.CompletedMaxAge, c.CompletedMaxSize, ConsumerCompletedMaxAgeDefaultMicros, CompletedMaxSizeDefaultBytes)
+	}
+	qm, err := queueMessage(newQueue(6))
+	if err != nil {
+		t.Fatal(err)
+	}
+	qm.CompletedMaxAgeMicros, qm.CompletedMaxSizeBytes = nil, nil
+	gotQ, err := DecodeDescriptor(6, mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Queue{Queue: qm}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := gotQ.(*Queue)
+	if q.CompletedMaxAge != opt.Some(ConsumerCompletedMaxAgeDefaultMicros) || q.CompletedMaxSize != opt.Some(CompletedMaxSizeDefaultBytes) {
+		t.Errorf("legacy queue completed settings = (%v, %v), want (%v, %v)", q.CompletedMaxAge, q.CompletedMaxSize, ConsumerCompletedMaxAgeDefaultMicros, CompletedMaxSizeDefaultBytes)
+	}
+	sm := scheduleMessage(newSchedule(7))
+	sm.CompletedMaxAgeMicros, sm.CompletedMaxSizeBytes = nil, nil
+	gotS, err := DecodeDescriptor(7, mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Schedule{Schedule: sm}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := gotS.(*Schedule)
+	if s.CompletedMaxAge != opt.Some(ScheduleCompletedMaxAgeDefaultMicros) || s.CompletedMaxSize != opt.Some(CompletedMaxSizeDefaultBytes) {
+		t.Errorf("legacy schedule completed settings = (%v, %v), want (%v, %v)", s.CompletedMaxAge, s.CompletedMaxSize, ScheduleCompletedMaxAgeDefaultMicros, CompletedMaxSizeDefaultBytes)
+	}
+	// Explicit 0 must round-trip without falling back to the default.
+	zero := int64(0)
+	sm.CompletedMaxAgeMicros = &zero
+	gotS0, err := DecodeDescriptor(7, mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Schedule{Schedule: sm}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s0 := gotS0.(*Schedule); s0.CompletedMaxAge != opt.Some[ids.DurationMicros](0) || s0.EffectiveCompletedMaxAge() != 0 {
+		t.Errorf("schedule explicit zero completed_max_age = (%v, %v), want 0", s0.CompletedMaxAge, s0.EffectiveCompletedMaxAge())
 	}
 }

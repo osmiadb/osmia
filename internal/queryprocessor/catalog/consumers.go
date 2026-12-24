@@ -46,6 +46,15 @@ const (
 	// of the largest size fits.
 	DeadLetterMaxAgeMinMicros = 1_000_000
 	DeadLetterMaxSizeMinBytes = 1 << 20
+	// ConsumerCompletedMaxAgeDefaultMicros is the default completed_max_age of
+	// a Consumer or a Queue (24 hours), ScheduleCompletedMaxAgeDefaultMicros
+	// that of a Schedule (7 days), CompletedMaxSizeMinBytes the lowest
+	// completed_max_size (1 MiB), and CompletedMaxSizeDefaultBytes its default
+	// (64 MiB).
+	ConsumerCompletedMaxAgeDefaultMicros ids.DurationMicros = 24 * 60 * 60 * 1_000_000
+	ScheduleCompletedMaxAgeDefaultMicros ids.DurationMicros = 7 * 24 * 60 * 60 * 1_000_000
+	CompletedMaxSizeMinBytes             uint64             = 1 << 20
+	CompletedMaxSizeDefaultBytes         uint64             = 64 << 20
 )
 
 // ConsumerStart is where a Consumer starts to receive the events of its
@@ -149,9 +158,23 @@ func (a AttachedConsumer) Ident() dberr.Ident { return dberr.Qualified(a.SchemaI
 
 // NewConsumer returns the definition of a new Consumer of the Stream stream,
 // which has the name name in the namespace schema, with the object ID 0 and
-// MaxDefer ConsumerMaxDeferDefault. A statement sets the other settings.
+// the default max_defer, completed_max_age, and completed_max_size. A
+// statement sets the other settings.
 func NewConsumer(stream ObjectID, schema, name string) *Consumer {
-	return &Consumer{Stream: stream, StreamSchema: schema, StreamName: name, DeliveryPolicy: DeliveryPolicy{MaxDefer: ConsumerMaxDeferDefault}}
+	return &Consumer{
+		Stream: stream, StreamSchema: schema, StreamName: name,
+		DeliveryPolicy: DeliveryPolicy{
+			MaxDefer:         ConsumerMaxDeferDefault,
+			CompletedMaxAge:  opt.Some(ConsumerCompletedMaxAgeDefaultMicros),
+			CompletedMaxSize: opt.Some(CompletedMaxSizeDefaultBytes),
+		},
+	}
+}
+
+// EffectiveCompletedMaxAge returns the completed_max_age of c, falling back
+// to ConsumerCompletedMaxAgeDefaultMicros when unset.
+func (c *Consumer) EffectiveCompletedMaxAge() ids.DurationMicros {
+	return c.CompletedMaxAgeOr(ConsumerCompletedMaxAgeDefaultMicros)
 }
 
 // Object returns the kind and the ID of the Consumer.
@@ -227,6 +250,8 @@ func consumerMessage(c *Consumer) *internalv1.ConsumerDescriptor {
 
 		HasDeadLetterMaxSizePerTenant:   c.DeadLetterMaxSizePerTenant.IsSome(),
 		DeadLetterMaxSizePerTenantBytes: orZero(c.DeadLetterMaxSizePerTenant),
+		CompletedMaxAgeMicros:           new(int64(c.EffectiveCompletedMaxAge())),
+		CompletedMaxSizeBytes:           new(c.EffectiveCompletedMaxSize()),
 	}
 	MatchConsumerStart(c.Start, ConsumerStartCases[struct{}]{
 		Earliest: func(StartEarliest) struct{} {
@@ -251,7 +276,7 @@ func consumerMessage(c *Consumer) *internalv1.ConsumerDescriptor {
 // msg has the value of a setting that it marks as missing.
 func consumer(id ObjectID, msg *internalv1.ConsumerDescriptor) (*Consumer, error) {
 	owner := fmt.Sprintf("the consumer %d", id)
-	policy, err := deliveryPolicy(owner, msg)
+	policy, err := deliveryPolicy(owner, msg, ConsumerCompletedMaxAgeDefaultMicros, msg.CompletedMaxAgeMicros, msg.CompletedMaxSizeBytes)
 	if err != nil {
 		return nil, err
 	}

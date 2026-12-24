@@ -21,12 +21,16 @@ func newStreamsCatalog() streamsCatalog {
 	jobs := catalog.NewStream(2)
 	jobs.Consumers = []catalog.AttachedConsumer{{ID: 4, Namespace: catalog.PublicID, Schema: "public", Name: "mail"}}
 	mail := &catalog.Consumer{
-		ID:             4,
-		Stream:         2,
-		StreamSchema:   "public",
-		StreamName:     "jobs",
-		Start:          catalog.StartEarliest{},
-		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
+		ID:           4,
+		Stream:       2,
+		StreamSchema: "public",
+		StreamName:   "jobs",
+		Start:        catalog.StartEarliest{},
+		DeliveryPolicy: catalog.DeliveryPolicy{
+			MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
+			RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,
+			CompletedMaxAge: opt.Some(catalog.ConsumerCompletedMaxAgeDefaultMicros), CompletedMaxSize: opt.Some(catalog.CompletedMaxSizeDefaultBytes),
+		},
 	}
 	orders := catalog.NewStream(6)
 	orders.Schema = catalog.EventSchema{
@@ -103,11 +107,15 @@ func TestTheDefinitionOfAConsumer(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := catalog.Consumer{
-		Stream:         3,
-		StreamSchema:   "public",
-		StreamName:     "log",
-		Start:          catalog.StartTime{At: 2_000_000},
-		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
+		Stream:       3,
+		StreamSchema: "public",
+		StreamName:   "log",
+		Start:        catalog.StartTime{At: 2_000_000},
+		DeliveryPolicy: catalog.DeliveryPolicy{
+			MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
+			RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,
+			CompletedMaxAge: opt.Some(catalog.ConsumerCompletedMaxAgeDefaultMicros), CompletedMaxSize: opt.Some(catalog.CompletedMaxSizeDefaultBytes),
+		},
 	}
 	if got := *s.(*CreateConsumer).Def; got != want {
 		t.Errorf("CREATE CONSUMER binds to %+v, want %+v", got, want)

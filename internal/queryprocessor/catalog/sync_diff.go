@@ -50,11 +50,16 @@ func streamDrop(id ObjectID) []logentry.Mutation {
 	}
 }
 
-// consumerDrop returns the mutation that deletes the state of the Consumer
-// or the Queue id from a Data Shard.
+// consumerDrop returns the mutations that delete the delivery state and
+// completed_event records of the Consumer, Queue, or Schedule id from a Data
+// Shard.
 func consumerDrop(id ObjectID) []logentry.Mutation {
 	state := consumerkey.ConsumerStateGroupSpan(id)
-	return []logentry.Mutation{logentry.TableDeleteRange{Lower: state.Start, Upper: state.End}}
+	completed := consumerkey.CompletedEventGroupSpan(id)
+	return []logentry.Mutation{
+		logentry.TableDeleteRange{Lower: state.Start, Upper: state.End},
+		logentry.TableDeleteRange{Lower: completed.Start, Upper: completed.End},
+	}
 }
 
 // DiffChange is the change of one key of the catalog of a Data Shard to the

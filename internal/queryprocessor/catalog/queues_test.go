@@ -47,6 +47,7 @@ func newQueue(id ObjectID) *Queue {
 		DeliveryPolicy: DeliveryPolicy{
 			AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: ConsumerMaxDeferDefault,
 			RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,
+			CompletedMaxAge: opt.Some(ConsumerCompletedMaxAgeDefaultMicros), CompletedMaxSize: opt.Some(CompletedMaxSizeDefaultBytes),
 		},
 		TenantDeliveryLimits: TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
 	}
@@ -64,11 +65,13 @@ func someQueues() []*Queue {
 	lowest.DeadLetterMaxAge = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros)
 	lowest.DeadLetterMaxSize = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
 	lowest.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
+	lowest.CompletedMaxAge, lowest.CompletedMaxSize = opt.Some[ids.DurationMicros](0), opt.Some(CompletedMaxSizeMinBytes)
 	global := &Queue{
 		ID: math.MaxUint64, MaxSize: opt.Some[uint64](math.MaxUint64),
 		DeliveryPolicy: DeliveryPolicy{
 			MaxInflight: opt.Some[uint64](ConsumerMaxInflightMax), AckWait: ConsumerAckWaitMaxMicros, MaxDeliver: ConsumerMaxDeliverMax, MaxDefer: ConsumerMaxDeferMax,
 			RetryDelayMin: ConsumerRetryDelayMaxMicros, RetryDelayMax: ConsumerRetryDelayMaxMicros,
+			CompletedMaxAge: opt.Some(ConsumerCompletedMaxAgeDefaultMicros), CompletedMaxSize: opt.Some(CompletedMaxSizeDefaultBytes),
 		},
 	}
 	highest := newQueue(9)
@@ -135,6 +138,8 @@ var invalidQueues = []struct {
 	{"a retry_delay_min over retry_delay_max", func(q *Queue) { q.RetryDelayMin = q.RetryDelayMax + 1 }},
 	{"a dead_letter_max_age under one second", func(q *Queue) { q.DeadLetterMaxAge = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros - 1) }},
 	{"a dead_letter_max_size under 1 MiB", func(q *Queue) { q.DeadLetterMaxSize = opt.Some[uint64](1) }},
+	{"a completed_max_age below zero", func(q *Queue) { q.CompletedMaxAge = opt.Some[ids.DurationMicros](-1) }},
+	{"a completed_max_size under 1 MiB", func(q *Queue) { q.CompletedMaxSize = opt.Some(CompletedMaxSizeMinBytes - 1) }},
 	{"events that break a rule", func(q *Queue) { q.Schema.Columns[1].Name = "_invoice_id" }},
 }
 

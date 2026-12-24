@@ -33,8 +33,8 @@ func deliverySettings() []Setting {
 		{Name: "dead_letter_max_age", Kind: Interval, Nullable: true, Mutable: true, Min: catalog.DeadLetterMaxAgeMinMicros, Default: Value{Null: true}},
 		{Name: "dead_letter_max_size", Kind: Size, Nullable: true, Mutable: true, Min: catalog.DeadLetterMaxSizeMinBytes, Default: Value{Null: true}},
 		{Name: "dead_letter_max_size_per_tenant", Kind: Size, Nullable: true, Mutable: true, Min: catalog.DeadLetterMaxSizeMinBytes, Default: Value{Null: true}},
-		{Name: "completed_max_age", Kind: Interval, Mutable: true, Default: seconds(24 * 60 * 60)},
-		{Name: "completed_max_size", Kind: Size, Mutable: true, Default: Value{Size: 64 << 20}},
+		{Name: "completed_max_age", Kind: Interval, Mutable: true, Default: seconds(int64(catalog.ConsumerCompletedMaxAgeDefaultMicros / 1_000_000))},
+		{Name: "completed_max_size", Kind: Size, Mutable: true, Min: int64(catalog.CompletedMaxSizeMinBytes), Default: Value{Size: catalog.CompletedMaxSizeDefaultBytes}},
 	}
 }
 
@@ -51,20 +51,20 @@ func CheckQueue(op Op, list []*syntax.Setting, tenant bool) (map[string]Value, e
 
 // checkDelivery checks the settings list of a statement of the kind op on a
 // Consumer or a Queue whose settings s has, for an object whose events have
-// a TENANT KEY when tenant is true.
+// a TENANT KEY when tenant is true. NULL for completed_max_age or
+// completed_max_size fails with INVALID_VALUE.
 func checkDelivery(s *Schema, op Op, list []*syntax.Setting, tenant bool) (map[string]Value, error) {
+	for _, w := range list {
+		if st := s.lookup(w.Name); st != nil && (st.Name == "completed_max_age" || st.Name == "completed_max_size") && isNull(w.Value) {
+			return nil, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the setting %s of a %s does not take NULL", settingMsg(st.Name), objectMsg(s.Object)))
+		}
+	}
 	values, err := s.Check(op, list)
 	if err != nil {
 		return nil, err
 	}
 	if err := checkInflight(s, list, tenant); err != nil {
 		return nil, err
-	}
-	for _, name := range []string{"completed_max_age", "completed_max_size"} {
-		if s.written(list, name) {
-			return nil, dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not keep the records of completed events, and takes no setting %s", settingMsg(name)))
-		}
-		delete(values, name)
 	}
 	if !tenant {
 		delete(values, "max_inflight_per_tenant")

@@ -28,8 +28,8 @@ var Schedule = Schema{
 		{Name: "retry_delay_max", Kind: Interval, Mutable: true, Min: catalog.ConsumerRetryDelayMinMicros, Max: catalog.ConsumerRetryDelayMaxMicros, Default: seconds(5 * 60)},
 		{Name: "dead_letter_max_age", Kind: Interval, Nullable: true, Mutable: true, Min: catalog.DeadLetterMaxAgeMinMicros, Default: Value{Null: true}},
 		{Name: "dead_letter_max_size", Kind: Size, Nullable: true, Mutable: true, Min: catalog.DeadLetterMaxSizeMinBytes, Default: Value{Null: true}},
-		{Name: "completed_max_age", Kind: Interval, Mutable: true, Default: seconds(7 * 24 * 60 * 60)},
-		{Name: "completed_max_size", Kind: Size, Mutable: true, Default: Value{Size: 64 << 20}},
+		{Name: "completed_max_age", Kind: Interval, Mutable: true, Default: seconds(int64(catalog.ScheduleCompletedMaxAgeDefaultMicros / 1_000_000))},
+		{Name: "completed_max_size", Kind: Size, Mutable: true, Min: int64(catalog.CompletedMaxSizeMinBytes), Default: Value{Size: catalog.CompletedMaxSizeDefaultBytes}},
 	},
 }
 
@@ -41,8 +41,6 @@ var Schedule = Schema{
 //     setting of its deliveries.
 //   - A CREATE SCHEDULE that does not write cron fails with
 //     INVALID_REQUEST: cron has no default.
-//   - completed_max_age and completed_max_size fail with UNIMPLEMENTED, as
-//     they do on a Queue, and the values do not have them.
 func CheckSchedule(op Op, list []*syntax.Setting) (map[string]Value, error) {
 	s := &Schedule
 	for _, w := range list {
@@ -53,12 +51,6 @@ func CheckSchedule(op Op, list []*syntax.Setting) (map[string]Value, error) {
 	values, err := s.Check(op, list)
 	if err != nil {
 		return nil, err
-	}
-	for _, name := range []string{"completed_max_age", "completed_max_size"} {
-		if s.written(list, name) {
-			return nil, dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not keep the records of completed events, and takes no setting %s", settingMsg(name)))
-		}
-		delete(values, name)
 	}
 	if op == Create && !s.written(list, "cron") {
 		return nil, dberr.New(reasons.InvalidRequest, "CREATE SCHEDULE has no setting cron; write WITH (cron = '<expression>'), such as cron = '0 9 * * *'")

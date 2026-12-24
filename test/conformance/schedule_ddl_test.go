@@ -131,8 +131,7 @@ func TestScheduleDDLCreatesAltersAndDropsASchedule(t *testing.T) {
 // INVALID_VALUE out of it. NULL fails with INVALID_VALUE for each setting
 // but dead_letter_max_age and dead_letter_max_size. A CREATE SCHEDULE
 // without cron, and a setting that a Schedule does not have, fail with
-// INVALID_REQUEST. completed_max_age and completed_max_size fail with
-// UNIMPLEMENTED. retry_delay_min is at most retry_delay_max after the
+// INVALID_REQUEST. retry_delay_min is at most retry_delay_max after the
 // statement, also when ALTER SCHEDULE writes only one of them.
 func TestScheduleDDLChecksTheSettings(t *testing.T) {
 	parallel(t)
@@ -165,6 +164,10 @@ func TestScheduleDDLChecksTheSettings(t *testing.T) {
 				"dead_letter_max_age = NULL",
 				"dead_letter_max_size = '1 MiB'",
 				"dead_letter_max_size = NULL",
+				"completed_max_age = '0 seconds'",
+				"completed_max_age = '3650 days'",
+				"completed_max_size = '1 MiB'",
+				"completed_max_size = '16 TiB'",
 			} {
 				cl.execDDL(t, sqlStep("CREATE SCHEDULE s WITH ("+withCron(w)+")"), sqlStep("DROP SCHEDULE s"))
 			}
@@ -206,8 +209,10 @@ func TestScheduleDDLChecksTheSettings(t *testing.T) {
 				{"on_full = 'REJECT'", invalidRequest},
 				{"max_size_per_tenant = '1 MiB'", invalidRequest},
 				{"max_inflight_per_tenant = 4", invalidRequest},
-				{"completed_max_age = '1 day'", unimplemented},
-				{"completed_max_size = '1 MiB'", unimplemented},
+				{"completed_max_age = '-1 second'", invalidValue},
+				{"completed_max_age = NULL", invalidValue},
+				{"completed_max_size = '1023 KiB'", invalidValue},
+				{"completed_max_size = NULL", invalidValue},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep("ALTER SCHEDULE s SET ("+f.setting+")"))
 				cl.execDDLFails(t, f.want, sqlStep("CREATE SCHEDULE s2 WITH ("+withCron(f.setting)+")"))

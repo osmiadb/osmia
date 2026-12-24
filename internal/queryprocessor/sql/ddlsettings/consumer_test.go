@@ -63,15 +63,16 @@ func TestConsumerDefaults(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := map[string]Value{
-			"ack_wait":             {Interval: interval(t, 30_000_000)},
-			"max_deliver":          {Int: 20},
-			"max_defer":            {Int: catalog.ConsumerMaxDeferDefault},
-			"retry_delay_min":      {Interval: interval(t, 1_000_000)},
-			"retry_delay_max":      {Interval: interval(t, 300_000_000)},
-			"dead_letter_max_age":  {Null: true},
-			"dead_letter_max_size": {Null: true},
-
+			"ack_wait":                        {Interval: interval(t, 30_000_000)},
+			"max_deliver":                     {Int: 20},
+			"max_defer":                       {Int: catalog.ConsumerMaxDeferDefault},
+			"retry_delay_min":                 {Interval: interval(t, 1_000_000)},
+			"retry_delay_max":                 {Interval: interval(t, 300_000_000)},
+			"dead_letter_max_age":             {Null: true},
+			"dead_letter_max_size":            {Null: true},
 			"dead_letter_max_size_per_tenant": {Null: true},
+			"completed_max_age":               {Interval: interval(t, int64(catalog.ConsumerCompletedMaxAgeDefaultMicros))},
+			"completed_max_size":              {Size: catalog.CompletedMaxSizeDefaultBytes},
 		}
 		if perTenant {
 			want["max_inflight_per_tenant"] = Value{Int: 16}
@@ -146,15 +147,16 @@ func TestDeliverySettings(t *testing.T) {
 				t.Fatalf("%s: %v", kind, err)
 			}
 			want := map[string]Value{
-				"ack_wait":             {Interval: interval(t, 30_000_000)},
-				"max_deliver":          {Int: 20},
-				"max_defer":            {Int: 100},
-				"retry_delay_min":      {Interval: interval(t, 1_000_000)},
-				"retry_delay_max":      {Interval: interval(t, 300_000_000)},
-				"dead_letter_max_age":  {Null: true},
-				"dead_letter_max_size": {Null: true},
-
+				"ack_wait":                        {Interval: interval(t, 30_000_000)},
+				"max_deliver":                     {Int: 20},
+				"max_defer":                       {Int: 100},
+				"retry_delay_min":                 {Interval: interval(t, 1_000_000)},
+				"retry_delay_max":                 {Interval: interval(t, 300_000_000)},
+				"dead_letter_max_age":             {Null: true},
+				"dead_letter_max_size":            {Null: true},
 				"dead_letter_max_size_per_tenant": {Null: true},
+				"completed_max_age":               {Interval: interval(t, int64(catalog.ConsumerCompletedMaxAgeDefaultMicros))},
+				"completed_max_size":              {Size: catalog.CompletedMaxSizeDefaultBytes},
 			}
 			if tenant {
 				want["max_inflight_per_tenant"] = Value{Int: 16}
@@ -195,8 +197,17 @@ func TestDeliverySettings(t *testing.T) {
 			{create + "(dead_letter_max_size_per_tenant = '1 MiB')", false, reasons.InvalidRequest},
 			{create + "(dead_letter_max_size_per_tenant = NULL)", false, reasons.Error{}},
 			{alter + "(dead_letter_max_size_per_tenant = '1 MiB')", false, reasons.InvalidRequest},
-			{create + "(completed_max_age = '1 hour')", true, reasons.Unimplemented},
-			{create + "(completed_max_size = '1 MiB')", false, reasons.Unimplemented},
+			{create + "(completed_max_age = '0 seconds')", true, reasons.Error{}},
+			{create + "(completed_max_age = '1 hour')", true, reasons.Error{}},
+			{create + "(completed_max_age = '-1 second')", true, reasons.InvalidValue},
+			{create + "(completed_max_age = NULL)", true, reasons.InvalidValue},
+			{create + "(completed_max_size = '1 MiB')", false, reasons.Error{}},
+			{create + "(completed_max_size = '16 TiB')", false, reasons.Error{}},
+			{create + "(completed_max_size = '1023 KiB')", false, reasons.InvalidValue},
+			{create + "(completed_max_size = NULL)", false, reasons.InvalidValue},
+			{alter + "(completed_max_age = '0 seconds', completed_max_size = '2 MiB')", true, reasons.Error{}},
+			{alter + "(completed_max_age = NULL)", false, reasons.InvalidValue},
+			{alter + "(completed_max_size = NULL)", true, reasons.InvalidValue},
 			{create + "(filter = '#')", true, reasons.InvalidRequest},
 			{create + "(start_at = 'EARLIEST')", true, reasons.InvalidRequest},
 			{alter + "(max_inflight = 5)", false, reasons.Error{}},

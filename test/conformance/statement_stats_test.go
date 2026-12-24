@@ -138,6 +138,15 @@ func TestStatementStatsAuthAndAll20Columns(t *testing.T) {
 		t.Fatalf("longSQLB failed: %v", got)
 	}
 
+	// Interactive transaction: 1 successful INSERT and 1 duplicate-PK execution error.
+	itx := e.admin.begin(t, &osmiav1.BeginTx{Tag: "ss.interactive"})
+	itx.run(t, sqlStep("INSERT INTO ss.items (id, val, note) VALUES (20, 200, 'tx_ok')"))
+	itxErr, _ := itx.execute(t, sqlStep("INSERT INTO ss.items (id, val, note) VALUES (1, 999, 'tx_dup')"))
+	if itxErr.code != connect.CodeAlreadyExists || itxErr.reason != "UNIQUE_VIOLATION" {
+		t.Fatalf("interactive duplicate PK = %v, want ALREADY_EXISTS/UNIQUE_VIOLATION", itxErr)
+	}
+	itx.call(t, "RollbackTx", rollbackMessage)
+
 	// StartJob is recorded on its executing shard with UNIMPLEMENTED and reason = NULL.
 	_, jobErr := e.admin.db.StartJob(t.Context(), &osmiav1.StartJobRequest{
 		Tag: "ss.start_job",
@@ -156,8 +165,8 @@ func TestStatementStatsAuthAndAll20Columns(t *testing.T) {
 
 	_, rows := queryRowsMap(t, monitor, "SELECT * FROM system.statement_stats")
 	var (
-		insertFold, emitFold, paramRow, rowSkip, paged, startJob map[string]*osmiav1.Value
-		longFPs                                                  = map[string]bool{}
+		insertFold, emitFold, paramRow, rowSkip, paged, startJob, txOK, txErr map[string]*osmiav1.Value
+		longFPs                                                               = map[string]bool{}
 	)
 	for _, r := range rows {
 		stmtUpper := strings.ToUpper(r["statement"].GetStringValue())
@@ -181,6 +190,12 @@ func TestStatementStatsAuthAndAll20Columns(t *testing.T) {
 			paged = r
 		case "ss.start_job":
 			startJob = r
+		case "ss.interactive":
+			if r["grpc_code"].GetStringValue() == "OK" {
+				txOK = r
+			} else {
+				txErr = r
+			}
 		case "ss.long":
 			if !r["statement_truncated"].GetBoolValue() {
 				t.Errorf("ss.long statement_truncated = false, want true")
@@ -235,6 +250,20 @@ func TestStatementStatsAuthAndAll20Columns(t *testing.T) {
 	if startJob["grpc_code"].GetStringValue() != "UNIMPLEMENTED" || !isValNull(startJob["reason"]) {
 		t.Errorf("ss.start_job = (code=%q, reason=%v), want UNIMPLEMENTED and NULL",
 			startJob["grpc_code"].GetStringValue(), startJob["reason"])
+	}
+	if txOK == nil {
+		t.Fatal("missing ss.interactive OK row")
+	}
+	if txOK["execution_count"].GetUint64Value() != 1 || !isValNull(txOK["reason"]) {
+		t.Errorf("ss.interactive OK = (execs=%d, reason=%v), want 1 and NULL",
+			txOK["execution_count"].GetUint64Value(), txOK["reason"])
+	}
+	if txErr == nil {
+		t.Fatal("missing ss.interactive error row")
+	}
+	if txErr["execution_count"].GetUint64Value() != 1 || txErr["grpc_code"].GetStringValue() != "ALREADY_EXISTS" || txErr["reason"].GetStringValue() != "UNIQUE_VIOLATION" {
+		t.Errorf("ss.interactive error = (execs=%d, code=%q, reason=%q), want 1, ALREADY_EXISTS, UNIQUE_VIOLATION",
+			txErr["execution_count"].GetUint64Value(), txErr["grpc_code"].GetStringValue(), txErr["reason"].GetStringValue())
 	}
 }
 

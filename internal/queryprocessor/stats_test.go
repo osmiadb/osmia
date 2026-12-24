@@ -300,3 +300,49 @@ func TestClassifyStatementErrParity(t *testing.T) {
 		}
 	}
 }
+
+func TestStatsInteractiveTransactionSamples(t *testing.T) {
+	spy := &spyStatsRecorder{}
+	l := newEnv(t, true).startWithStats(t, clock.Real{}, spy)
+	batch(t, l, step("CREATE TABLE istats (id INT64, PRIMARY KEY (id))"))
+	batch(t, l, step("INSERT INTO istats (id) VALUES (1)"))
+	spy.reset()
+
+	tag, _ := ids.ParseTag("tx.interactive")
+	err := l.Transaction(WithRequestTag(t.Context(), opt.Some(tag)), Begin{
+		Tag: opt.Some(tag),
+		Cap: internalcap.MintLoopbackDataTx(),
+	}, func(tx *Interactive) (End, error) {
+		if _, e := tx.Execute(step("INSERT INTO istats (id) VALUES (2)")); e != nil {
+			return Rollback, e
+		}
+		_, e := tx.Execute(step("INSERT INTO istats (id) VALUES (1)"))
+		return Rollback, e
+	})
+	wantReason(t, "interactive duplicate PK", err, reasons.UniqueViolation)
+
+	samples := spy.all()
+	if len(samples) != 2 {
+		t.Fatalf("interactive tx samples = %+v, want 2 (1 OK + 1 error)", samples)
+	}
+	var okCount, errCount int
+	for _, s := range samples {
+		if s.GRPCCode == 0 {
+			okCount++
+			if s.Reason.IsSome() {
+				t.Errorf("interactive OK sample must have nil Reason, got %+v", s)
+			}
+			if s.ChangedCount != 1 {
+				t.Errorf("interactive OK sample ChangedCount = %d, want 1", s.ChangedCount)
+			}
+		} else {
+			errCount++
+			if s.GRPCCode != uint32(connect.CodeAlreadyExists) || s.Reason != opt.Some(reasons.UniqueViolation.Reason()) {
+				t.Errorf("interactive error sample = (code=%d, reason=%+v), want (ALREADY_EXISTS, UNIQUE_VIOLATION)", s.GRPCCode, s.Reason)
+			}
+		}
+	}
+	if okCount != 1 || errCount != 1 {
+		t.Fatalf("interactive tx okCount=%d errCount=%d, want 1 and 1", okCount, errCount)
+	}
+}

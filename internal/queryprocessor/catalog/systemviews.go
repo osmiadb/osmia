@@ -136,7 +136,7 @@ var systemViewSpecs = systemviews.NewTable(systemviews.Cases[SystemViewSpec]{
 	Jobs:             withCategory(notBuilt(dualPartitions), authz.Category4),
 	Queries:          withCategory(notBuilt(nodeState), authz.Category2),
 	StatementStats:   withCategory(notBuilt(nodeState), authz.Category2),
-	TenantStats:      withCategory(notBuilt(crossTenantOnly), authz.Category3B),
+	TenantStats:      withCategory(notBuilt(withSource(crossTenantOnly, SourceDualPartition)), authz.Category3B),
 	Tokens:           withCategory(metaOnly, authz.Category1B),
 	TokenIssuers:     withCategory(metaOnly, authz.Category1B),
 	TokenIssuerStats: withCategory(nodeState, authz.Category2),

@@ -67,7 +67,7 @@ func (mv *MultiView) scanShards(lower, upper []byte) ([]*shardSnap, error) {
 	case keyroute.Global:
 		return []*shardSnap{mv.globalOrMeta()}, nil
 	case keyroute.PerShard:
-		return mv.perShardScan(), nil
+		return mv.perShardScan(kind)
 	case keyroute.Stream:
 		return mv.streamShards(kind, lower, upper)
 	case keyroute.Fence:
@@ -114,23 +114,38 @@ func shardLocalKeyError(k keys.Kind) error {
 
 // perShardScan returns the snapshots owned by mv for a per-shard kind such as
 // statement_stats: the single shard for a ShardViews child, or each distinct
-// snapshot across Meta, Global, and Data Shards.
-func (mv *MultiView) perShardScan() []*shardSnap {
+// snapshot across Meta, Global, and all Data Shards. When mv.only is nil, it
+// returns an error if Meta, Global, or any Data Shard is not open.
+func (mv *MultiView) perShardScan(k keys.Kind) ([]*shardSnap, error) {
 	if mv.only != nil {
-		return []*shardSnap{mv.only}
+		return []*shardSnap{mv.only}, nil
+	}
+	if mv.meta == nil {
+		return nil, fmt.Errorf("shard %q snapshot was not opened for per-shard key %s", mv.router.Meta().ID(), k.Name())
+	}
+	if mv.global == nil {
+		return nil, fmt.Errorf("shard %q snapshot was not opened for per-shard key %s", mv.router.Global().ID(), k.Name())
+	}
+	for _, sh := range mv.router.DataShards() {
+		if !slices.ContainsFunc(mv.dataShards, func(sn *shardSnap) bool { return sn != nil && sn.id == sh.ID() }) {
+			return nil, fmt.Errorf("shard %q snapshot was not opened for per-shard key %s", sh.ID(), k.Name())
+		}
 	}
 	shards := make([]*shardSnap, 0, 2+len(mv.dataShards))
 	add := func(sn *shardSnap) {
-		if sn != nil && !slices.Contains(shards, sn) {
+		if !slices.Contains(shards, sn) {
 			shards = append(shards, sn)
 		}
 	}
 	add(mv.meta)
 	add(mv.global)
 	for _, sn := range mv.dataShards {
+		if sn == nil {
+			return nil, fmt.Errorf("a data shard snapshot was not opened for per-shard key %s", k.Name())
+		}
 		add(sn)
 	}
-	return shards
+	return shards, nil
 }
 
 func (mv *MultiView) globalOrMeta() *shardSnap {
@@ -455,7 +470,10 @@ func (mv *MultiView) streamShards(k keys.Kind, lower, upper []byte) ([]*shardSna
 		return mv.viewShards(kt)
 	}
 	if mv.cross {
-		if k == keys.TenantStats && mv.only == nil && mv.global != nil {
+		if k == keys.TenantStats && mv.only == nil {
+			if mv.global == nil {
+				return nil, fmt.Errorf("shard %q snapshot was not opened for the tenantless rows of %s", mv.router.Global().ID(), k.Name())
+			}
 			return mv.globalAndData(), nil
 		}
 		return mv.dataShards, nil

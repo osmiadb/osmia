@@ -30,12 +30,14 @@ func (stubShard) Snapshots() (*snapshots.Registry, bool)  { return nil, false }
 func (stubShard) WaitAllRefTickets(context.Context) error { return nil }
 
 type stubRouter struct {
-	data  []Shard
-	route map[string]Shard
+	meta   Shard
+	global Shard
+	data   []Shard
+	route  map[string]Shard
 }
 
-func (r stubRouter) Meta() Shard         { return nil }
-func (r stubRouter) Global() Shard       { return nil }
+func (r stubRouter) Meta() Shard         { return r.meta }
+func (r stubRouter) Global() Shard       { return r.global }
 func (r stubRouter) DataShards() []Shard { return r.data }
 func (r stubRouter) ShardForTenant(_ ids.TenantTypeID, tenantID string) (Shard, error) {
 	sh, ok := r.route[tenantID]
@@ -117,8 +119,10 @@ func TestStatsAndCompletedKeyAndScanRouting(t *testing.T) {
 	sh1 := stubShard{id: shardmap.DataShardID(1)}
 	sh2 := stubShard{id: shardmap.DataShardID(2)}
 	router := stubRouter{
-		data:  []Shard{sh1, sh2},
-		route: map[string]Shard{"t1": sh1, "t2": sh2},
+		meta:   meta,
+		global: global,
+		data:   []Shard{sh1, sh2},
+		route:  map[string]Shard{"t1": sh1, "t2": sh2},
 	}
 	metaSnap := &shardSnap{id: meta.id, shard: meta}
 	globalSnap := &shardSnap{id: global.id, shard: global}
@@ -259,10 +263,26 @@ func TestStatsAndCompletedKeyAndScanRouting(t *testing.T) {
 		global:     globalSnap,
 		dataShards: []*shardSnap{sh1Snap},
 		only:       sh1Snap,
+		cross:      true,
 		byID:       mv.byID,
 	}
 	got, err = restricted.scanShards(keyspace.StatementStatsSpan().Start, keyspace.StatementStatsSpan().End)
 	wantIDs("0x07_restricted", got, err, sh1.id)
+
+	// Per-shard scan with mv.only == nil fails closed when Meta, Global, or a Data Shard is missing.
+	for _, tc := range []struct {
+		name string
+		view *MultiView
+	}{
+		{"0x07_missing_meta", &MultiView{router: router, global: globalSnap, dataShards: []*shardSnap{sh1Snap, sh2Snap}, byID: mv.byID}},
+		{"0x07_missing_global", &MultiView{router: router, meta: metaSnap, dataShards: []*shardSnap{sh1Snap, sh2Snap}, byID: mv.byID}},
+		{"0x07_missing_data", &MultiView{router: router, meta: metaSnap, global: globalSnap, dataShards: []*shardSnap{sh1Snap}, byID: mv.byID}},
+		{"0x07_meta_only", &MultiView{router: router, meta: metaSnap, byID: map[ids.ShardID]*shardSnap{meta.id: metaSnap}}},
+	} {
+		if got, err := tc.view.scanShards(keyspace.StatementStatsSpan().Start, keyspace.StatementStatsSpan().End); err == nil {
+			t.Errorf("scanShards(%s) = %v, want error for missing shard", tc.name, got)
+		}
+	}
 
 	// Deduplicates when Meta and Global share one snapshot.
 	singleMetaGlobal := &MultiView{
@@ -275,7 +295,8 @@ func TestStatsAndCompletedKeyAndScanRouting(t *testing.T) {
 	got, err = singleMetaGlobal.scanShards(keyspace.StatementStatsSpan().Start, keyspace.StatementStatsSpan().End)
 	wantIDs("0x07_meta_eq_global", got, err, meta.id, sh1.id, sh2.id)
 
-	// Cross-tenant parent scan over TenantStats still includes Global for tenantless rows.
+	// Cross-tenant parent scan over TenantStats still includes Global for tenantless rows,
+	// fails closed when Global is missing, and restricted ShardViews child never reads Global.
 	crossParent := &MultiView{
 		router:     router,
 		meta:       metaSnap,
@@ -287,6 +308,18 @@ func TestStatsAndCompletedKeyAndScanRouting(t *testing.T) {
 	tsAll := mustSpan(keyspace.TenantStatsSpan(keyspace.AllTenants()))
 	got, err = crossParent.scanShards(tsAll.Start, tsAll.End)
 	wantIDs("0x25_cross_parent_includes_global", got, err, global.id, sh1.id, sh2.id)
+	crossNoGlobal := &MultiView{
+		router:     router,
+		meta:       metaSnap,
+		dataShards: []*shardSnap{sh1Snap, sh2Snap},
+		cross:      true,
+		byID:       mv.byID,
+	}
+	if got, err := crossNoGlobal.scanShards(tsAll.Start, tsAll.End); err == nil {
+		t.Errorf("scanShards(0x25_cross_missing_global) = %v, want error for missing global shard", got)
+	}
+	got, err = restricted.scanShards(tsAll.Start, tsAll.End)
+	wantIDs("0x25_cross_child_excludes_global", got, err, sh1.id)
 
 	// TenantStats single-tenant, NoTenant, and full spans.
 	tsSpan1 := mustSpan(keyspace.TenantStatsSpan(tn1.Scope()))

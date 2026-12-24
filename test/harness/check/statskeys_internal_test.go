@@ -461,6 +461,33 @@ func TestMergeShardLayersAndPlacementForStatsAndCompletedKeys(t *testing.T) {
 		})
 	}
 
+	// WAL commits validate TablePut values and skip value decoding on TableDelete.
+	for _, tc := range []struct {
+		name      string
+		mut       logentry.Mutation
+		wantCount int
+	}{
+		{"0x07_put_corrupt", logentry.TablePut{Key: stmtKey, Value: []byte("bad")}, 1},
+		{"0x25_put_corrupt", logentry.TablePut{Key: tsTenantKey, Value: []byte("bad")}, 1},
+		{"0x26_put_corrupt", logentry.TablePut{Key: ceRecordTn, Value: []byte("bad")}, 1},
+		{"0x07_delete_valid", logentry.TableDelete{Key: stmtKey}, 0},
+		{"0x25_delete_valid", logentry.TableDelete{Key: tsTenantKey}, 0},
+		{"0x26_delete_valid", logentry.TableDelete{Key: ceRecordTn}, 0},
+	} {
+		t.Run("commit/"+tc.name, func(t *testing.T) {
+			commits := map[ids.ShardID][]history.Commit{
+				right: {mustEncodeEntry(t, 1, tc.mut)},
+			}
+			vs := CheckShardPlacement(layers(), commits)
+			if len(vs) != tc.wantCount {
+				t.Fatalf("CheckShardPlacement(commit %s) reported %v, want %d SH-1 violations", tc.name, vs, tc.wantCount)
+			}
+			if tc.wantCount == 1 && vs[0].Invariant != "SH-1" {
+				t.Fatalf("CheckShardPlacement(commit %s) invariant = %q, want SH-1", tc.name, vs[0].Invariant)
+			}
+		})
+	}
+
 	// Verify state.go decodeState excludes 0x07, 0x25, and 0x26 from s.other.
 	model := history.Model{
 		Tables: map[string]string{

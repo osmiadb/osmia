@@ -8,7 +8,10 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 )
 
 type failingOpenStorage struct {
@@ -126,5 +129,19 @@ func TestMultiViewCloseReleasesRootAndShardRegistryEntries(t *testing.T) {
 	}
 	if !v.closed || !errors.Is(ctx.Err(), context.Canceled) {
 		t.Fatalf("after Close: viewClosed=%t ctxErr=%v, want true, Canceled", v.closed, ctx.Err())
+	}
+}
+
+func TestTenantStatsViewNeedsGlobalAndDataShardsInCrossTenantMode(t *testing.T) {
+	spec := catalog.SystemViewSpecOf(systemviews.TenantStats)
+	if spec.Source != catalog.SourceDualPartition {
+		t.Fatalf("TenantStats.Source = %v, want SourceDualPartition", spec.Source)
+	}
+	var needs shardNeeds
+	if !viewNeeds(&plan.SystemView{View: systemviews.TenantStats, Mode: catalog.ModeCrossTenant}, &needs) {
+		t.Fatal("viewNeeds(TenantStats, ModeCrossTenant) = false, want true")
+	}
+	if !needs.globalShard || !needs.dataShards {
+		t.Fatalf("viewNeeds(TenantStats, ModeCrossTenant) = %+v, want globalShard=true and dataShards=true", needs)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -41,6 +42,7 @@ func TestTxModelClassifiesStatsCompletedAndCrossKindRanges(t *testing.T) {
 	p := statsTestPeriod()
 	stmtKey, err := keyspace.EncodeStatementStatsKey(keyspace.StatementStatsKey{
 		PeriodStart: p,
+		Row:         keyspace.StatementStatsOther{},
 		GRPCCode:    0,
 	})
 	if err != nil {
@@ -147,7 +149,7 @@ func TestTxModelClassifiesStatsCompletedAndCrossKindRanges(t *testing.T) {
 
 func TestTxCheckStatsAndCompletedMarkerlessRules(t *testing.T) {
 	p := statsTestPeriod()
-	stmtKey, err := keyspace.EncodeStatementStatsKey(keyspace.StatementStatsKey{PeriodStart: p, GRPCCode: 0})
+	stmtKey, err := keyspace.EncodeStatementStatsKey(keyspace.StatementStatsKey{PeriodStart: p, Row: keyspace.StatementStatsOther{}, GRPCCode: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +259,7 @@ func TestMergeShardLayersAndPlacementForStatsAndCompletedKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stmtKey, err := keyspace.EncodeStatementStatsKey(keyspace.StatementStatsKey{PeriodStart: p, GRPCCode: 0})
+	stmtKey, err := keyspace.EncodeStatementStatsKey(keyspace.StatementStatsKey{PeriodStart: p, Row: keyspace.StatementStatsOther{}, GRPCCode: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +340,6 @@ func TestMergeShardLayersAndPlacementForStatsAndCompletedKeys(t *testing.T) {
 	shardLocal := map[string]string{
 		string(stmtKey):       string(stmtVal),
 		string(stmtCutoff):    string(periodVal),
-		string(tsOtherKey):    string(tsVal),
 		string(tsCutoff):      string(periodVal),
 		string(ceShardCounts): string(ceCountsVal),
 		string(ceBucketAge):   "",
@@ -349,6 +350,7 @@ func TestMergeShardLayersAndPlacementForStatsAndCompletedKeys(t *testing.T) {
 			shardmap.MetaID:         {Tables: map[string]string{string(keyspace.ShardMapKey()): string(smBytes)}},
 			shardmap.GlobalID:       {Tables: map[string]string{}},
 			shardmap.DataShardID(1): {Tables: map[string]string{}},
+			shardmap.DataShardID(2): {Tables: map[string]string{}},
 			right:                   {Tables: map[string]string{}},
 			wrong:                   {Tables: map[string]string{}},
 		}
@@ -358,17 +360,20 @@ func TestMergeShardLayersAndPlacementForStatsAndCompletedKeys(t *testing.T) {
 		mergedLocal[shardmap.GlobalID].Tables[k] = v
 		mergedLocal[shardmap.DataShardID(1)].Tables[k] = v
 	}
+	mergedLocal[shardmap.DataShardID(1)].Tables[string(tsOtherKey)] = string(tsVal)
+	mergedLocal[shardmap.DataShardID(2)].Tables[string(tsOtherKey)] = string(tsVal)
 	if _, vs := MergeShardLayers(mergedLocal); len(vs) != 0 {
 		t.Fatalf("MergeShardLayers with shard-local keys on two shards reported %v, want none", vs)
 	}
 
-	// MergeShardLayers MUST still detect SH-1 duplicates for per-tenant 0x25/0x26
-	// keys and global-object 0x26 NoTenant 0x01/0x02/0x03 keys.
+	// MergeShardLayers MUST still detect SH-1 duplicates for tenantless 0x25,
+	// per-tenant 0x25/0x26 keys, and global-object 0x26 NoTenant 0x01/0x02/0x03 keys.
 	for _, tc := range []struct {
 		name string
 		key  []byte
 		val  []byte
 	}{
+		{"tenant_stats_tenantless", tsTenantlessKey, tsVal},
 		{"tenant_stats_per_tenant", tsTenantKey, tsVal},
 		{"completed_counts_tenant", ceCountsTn, ceCountsVal},
 		{"completed_record_tenant", ceRecordTn, ceRecordVal},
@@ -388,8 +393,10 @@ func TestMergeShardLayersAndPlacementForStatsAndCompletedKeys(t *testing.T) {
 		})
 	}
 
-	// Honest placement passes CheckShardPlacement.
+	// Honest placement passes CheckShardPlacement (including valid 0x07 on MetaID).
 	honest := layers()
+	honest[shardmap.MetaID].Tables[string(stmtKey)] = string(stmtVal)
+	honest[shardmap.MetaID].Tables[string(stmtCutoff)] = string(periodVal)
 	honest[right].Tables[string(stmtKey)] = string(stmtVal)
 	honest[right].Tables[string(stmtCutoff)] = string(periodVal)
 	honest[right].Tables[string(tsTenantKey)] = string(tsVal)
@@ -422,12 +429,15 @@ func TestMergeShardLayersAndPlacementForStatsAndCompletedKeys(t *testing.T) {
 		key   []byte
 		val   string
 	}{
-		{"0x07_on_meta", shardmap.MetaID, stmtKey, string(stmtVal)},
+		{"0x07_bad_key_on_meta", shardmap.MetaID, []byte{keys.StatementStats.Tag()[0], 0x01}, string(stmtVal)},
+		{"0x07_bad_value_on_meta", shardmap.MetaID, stmtKey, "bad"},
 		{"0x07_bad_key", right, []byte{keys.StatementStats.Tag()[0], 0x01}, string(stmtVal)},
 		{"0x07_bad_value", right, stmtKey, "bad"},
 		{"0x07_bad_cutoff_value", right, stmtCutoff, "bad"},
+		{"0x25_on_meta", shardmap.MetaID, tsTenantlessKey, string(tsVal)},
 		{"0x25_tenantless_on_non_global", shardmap.DataShardID(1), tsTenantlessKey, string(tsVal)},
 		{"0x25_other_on_meta", shardmap.MetaID, tsOtherKey, string(tsVal)},
+		{"0x25_other_on_global", shardmap.GlobalID, tsOtherKey, string(tsVal)},
 		{"0x25_cutoff_bad_value", right, tsCutoff, "bad"},
 		{"0x25_tenant_wrong_shard", wrong, tsTenantKey, string(tsVal)},
 		{"0x25_bad_value", right, tsTenantKey, "bad"},
@@ -469,5 +479,8 @@ func TestMergeShardLayersAndPlacementForStatsAndCompletedKeys(t *testing.T) {
 	}
 	if len(ds.other) != 0 {
 		t.Fatalf("decodeState placed stats/completed keys in s.other: %v", ds.other)
+	}
+	if keyspace.StatementStatsMaxStatementBytes != syntax.MaxNormalizedSQLBytes {
+		t.Fatalf("StatementStatsMaxStatementBytes = %d, want syntax.MaxNormalizedSQLBytes (%d)", keyspace.StatementStatsMaxStatementBytes, syntax.MaxNormalizedSQLBytes)
 	}
 }

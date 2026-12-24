@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -34,6 +35,8 @@ func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 		return mv.meta, nil
 	case keyroute.Global:
 		return mv.globalOrMeta(), nil
+	case keyroute.PerShard:
+		return nil, shardLocalKeyError(kind)
 	case keyroute.Stream:
 		return mv.streamShardForKey(kind, key)
 	case keyroute.Fence:
@@ -63,6 +66,8 @@ func (mv *MultiView) scanShards(lower, upper []byte) ([]*shardSnap, error) {
 		return []*shardSnap{mv.meta}, nil
 	case keyroute.Global:
 		return []*shardSnap{mv.globalOrMeta()}, nil
+	case keyroute.PerShard:
+		return mv.perShardScan(), nil
 	case keyroute.Stream:
 		return mv.streamShards(kind, lower, upper)
 	case keyroute.Fence:
@@ -101,6 +106,31 @@ func (mv *MultiView) scanShards(lower, upper []byte) ([]*shardSnap, error) {
 
 func unroutedKind(k keys.Kind) error {
 	return fmt.Errorf("the keys of the kind %s have no placement", k.Name())
+}
+
+func shardLocalKeyError(k keys.Kind) error {
+	return fmt.Errorf("a key of the kind %s belongs to each shard, so a read of one such key has no shard", k.Name())
+}
+
+// perShardScan returns the snapshots owned by mv for a per-shard kind such as
+// statement_stats: the single shard for a ShardViews child, or each distinct
+// snapshot across Meta, Global, and Data Shards.
+func (mv *MultiView) perShardScan() []*shardSnap {
+	if mv.only != nil {
+		return []*shardSnap{mv.only}
+	}
+	shards := make([]*shardSnap, 0, 2+len(mv.dataShards))
+	add := func(sn *shardSnap) {
+		if sn != nil && !slices.Contains(shards, sn) {
+			shards = append(shards, sn)
+		}
+	}
+	add(mv.meta)
+	add(mv.global)
+	for _, sn := range mv.dataShards {
+		add(sn)
+	}
+	return shards
 }
 
 func (mv *MultiView) globalOrMeta() *shardSnap {
@@ -298,15 +328,46 @@ var streamTenantDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte
 		return kt, err
 	},
 	TenantStats: func(_ keys.Kind, key []byte) (keyspace.Tenant, error) {
-		kt, _, err := keyspace.DecodeTenantStatsPrefix(key)
-		return kt, err
+		if keyspace.DecodeTenantStatsMinVisiblePeriodKey(key) == nil {
+			return keyspace.Tenant{}, shardLocalKeyError(keys.TenantStats)
+		}
+		row, err := keyspace.DecodeTenantStatsRowKey(key)
+		if err != nil {
+			return keyspace.Tenant{}, err
+		}
+		switch r := row.(type) {
+		case keyspace.TenantStatsTenantRow:
+			return r.Tenant, nil
+		case keyspace.TenantStatsTenantlessRow:
+			return keyspace.NoTenant(), nil
+		case keyspace.TenantStatsOtherRow:
+			return keyspace.Tenant{}, shardLocalKeyError(keys.TenantStats)
+		}
+		return keyspace.Tenant{}, fmt.Errorf("cannot route unexpected tenant_stats row %T", row)
 	},
 	CompletedEvent: func(_ keys.Kind, key []byte) (keyspace.Tenant, error) {
-		_, kt, _, err := consumerkey.DecodeCompletedEventPrefix(key)
-		return kt, err
+		if _, err := consumerkey.DecodeCompletedShardCountsKey(key); err == nil {
+			return keyspace.Tenant{}, shardLocalKeyError(keys.CompletedEvent)
+		}
+		if _, _, _, err := consumerkey.DecodeCompletedBucketAgeKey(key); err == nil {
+			return keyspace.Tenant{}, shardLocalKeyError(keys.CompletedEvent)
+		}
+		if _, _, err := consumerkey.DecodeCompletedBucketByIDKey(key); err == nil {
+			return keyspace.Tenant{}, shardLocalKeyError(keys.CompletedEvent)
+		}
+		if _, tn, err := consumerkey.DecodeCompletedCountsKey(key); err == nil {
+			return tn, nil
+		}
+		if _, tn, _, err := consumerkey.DecodeCompletedRecordKey(key); err == nil {
+			return tn, nil
+		}
+		if _, tn, _, _, err := consumerkey.DecodeCompletedByTimeKey(key); err == nil {
+			return tn, nil
+		}
+		return keyspace.Tenant{}, fmt.Errorf("cannot route malformed key of kind %s", keys.CompletedEvent.Name())
 	},
 	StreamMeta: func(keys.Kind, []byte) (keyspace.Tenant, error) {
-		return keyspace.Tenant{}, fmt.Errorf("a key of the kind %s belongs to each shard, so a read of one such key has no shard", keys.StreamMeta.Name())
+		return keyspace.Tenant{}, shardLocalKeyError(keys.StreamMeta)
 	},
 	TableRow:          notStreamKey,
 	IndexEntry:        notStreamKey,
@@ -394,6 +455,9 @@ func (mv *MultiView) streamShards(k keys.Kind, lower, upper []byte) ([]*shardSna
 		return mv.viewShards(kt)
 	}
 	if mv.cross {
+		if k == keys.TenantStats && mv.only == nil && mv.global != nil {
+			return mv.globalAndData(), nil
+		}
 		return mv.dataShards, nil
 	}
 	if mv.global == nil {

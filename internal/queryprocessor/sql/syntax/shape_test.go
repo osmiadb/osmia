@@ -330,4 +330,57 @@ func TestStatementShapeOfHashesFullNormalizedStreamBeforeTruncation(t *testing.T
 	if wantFP := ids.StatementFingerprint(sha256.Sum256([]byte(wantUnp))); sUnp.Fingerprint != wantFP {
 		t.Fatalf("unparsed fingerprint = %x, want %x", sUnp.Fingerprint, wantFP)
 	}
+
+	// Exact MaxNormalizedSQLBytes (4096) boundary vs 4097 bytes.
+	const exactPrefix = "SELECT "
+	const exactSuffix = " FROM t"
+	exactColLen := MaxNormalizedSQLBytes - len(exactPrefix) - len(exactSuffix)
+	exactSQL := exactPrefix + strings.Repeat("a", exactColLen) + exactSuffix
+	if len(exactSQL) != MaxNormalizedSQLBytes {
+		t.Fatalf("exactSQL len = %d, want %d", len(exactSQL), MaxNormalizedSQLBytes)
+	}
+	pExact, err := Parse(exactSQL)
+	if err != nil {
+		t.Fatalf("Parse exact 4096: %v", err)
+	}
+	sExact := StatementShapeOf(pExact)
+	if sExact.Truncated {
+		t.Fatalf("exact %d-byte statement Truncated = true, want false", MaxNormalizedSQLBytes)
+	}
+	if got := sExact.Statement.String(); got != exactSQL {
+		t.Fatalf("exact statement len = %d, want %d", len(got), MaxNormalizedSQLBytes)
+	}
+	if wantFP := ids.StatementFingerprint(sha256.Sum256([]byte(exactSQL))); sExact.Fingerprint != wantFP {
+		t.Fatalf("exact fingerprint mismatch")
+	}
+
+	overSQL := exactPrefix + strings.Repeat("a", exactColLen+1) + exactSuffix
+	if len(overSQL) != MaxNormalizedSQLBytes+1 {
+		t.Fatalf("overSQL len = %d, want %d", len(overSQL), MaxNormalizedSQLBytes+1)
+	}
+	pOver, err := Parse(overSQL)
+	if err != nil {
+		t.Fatalf("Parse 4097: %v", err)
+	}
+	sOver := StatementShapeOf(pOver)
+	if !sOver.Truncated {
+		t.Fatalf("%d-byte statement Truncated = false, want true", MaxNormalizedSQLBytes+1)
+	}
+	if got := sOver.Statement.String(); len(got) != MaxNormalizedSQLBytes || got != overSQL[:MaxNormalizedSQLBytes] {
+		t.Fatalf("over statement len = %d, want %d", len(got), MaxNormalizedSQLBytes)
+	}
+	if wantFP := ids.StatementFingerprint(sha256.Sum256([]byte(overSQL))); sOver.Fingerprint != wantFP {
+		t.Fatalf("over fingerprint mismatch")
+	}
+
+	// Lex-error fallback hashes and returns the statement kind name without leaking text.
+	lexBad := &Parsed{Text: "SELECT 'unterminated_secret", Statement: &Query{}}
+	sLexBad := StatementShapeOf(lexBad)
+	wantLexBad := lexBad.Statement.Kind().Name()
+	if sLexBad.Truncated || sLexBad.Statement.String() != wantLexBad {
+		t.Fatalf("lex-error shape = (%q, truncated=%v), want (%q, false)", sLexBad.Statement.String(), sLexBad.Truncated, wantLexBad)
+	}
+	if wantFP := ids.StatementFingerprint(sha256.Sum256([]byte(wantLexBad))); sLexBad.Fingerprint != wantFP {
+		t.Fatalf("lex-error fingerprint mismatch")
+	}
 }

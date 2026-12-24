@@ -3,13 +3,17 @@ package multiview
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -104,5 +108,241 @@ func TestExpireClosesUnlockedShardAndRecordsError(t *testing.T) {
 	}
 	if err := mv.checkExpired(); !errors.Is(err, boom) {
 		t.Fatalf("checkExpired = %v, want %v", err, boom)
+	}
+}
+
+func TestStatsAndCompletedKeyAndScanRouting(t *testing.T) {
+	meta := stubShard{id: shardmap.MetaID}
+	global := stubShard{id: shardmap.GlobalID}
+	sh1 := stubShard{id: shardmap.DataShardID(1)}
+	sh2 := stubShard{id: shardmap.DataShardID(2)}
+	router := stubRouter{
+		data:  []Shard{sh1, sh2},
+		route: map[string]Shard{"t1": sh1, "t2": sh2},
+	}
+	metaSnap := &shardSnap{id: meta.id, shard: meta}
+	globalSnap := &shardSnap{id: global.id, shard: global}
+	sh1Snap := &shardSnap{id: sh1.id, shard: sh1}
+	sh2Snap := &shardSnap{id: sh2.id, shard: sh2}
+	mv := &MultiView{
+		router:     router,
+		meta:       metaSnap,
+		global:     globalSnap,
+		dataShards: []*shardSnap{sh1Snap, sh2Snap},
+		byID: map[ids.ShardID]*shardSnap{
+			meta.id:   metaSnap,
+			global.id: globalSnap,
+			sh1.id:    sh1Snap,
+			sh2.id:    sh2Snap,
+		},
+	}
+	const typeID ids.TenantTypeID = 7
+	const objID ids.ObjectID = 42
+	tn1 := keyspace.ForTenant(typeID, "t1")
+	tn2 := keyspace.ForTenant(typeID, "t2")
+	noTn := keyspace.NoTenant()
+	period := ids.StatsPeriodStart(ids.StatsPeriodMicros * 100)
+	evID := [16]byte{1, 2, 3}
+
+	mustBytes := func(b []byte, err error) []byte {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	mustSpan := func(sp keyspace.Span, err error) keyspace.Span {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sp
+	}
+
+	stmtRow := mustBytes(keyspace.EncodeStatementStatsKey(keyspace.StatementStatsKey{
+		PeriodStart: period,
+		Row:         keyspace.StatementStatsOther{},
+	}))
+	stmtCutoff := keyspace.StatementStatsMinVisiblePeriodKey()
+	tsTenant1 := mustBytes(keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsTenantRow{Tenant: tn1, PeriodStart: period}))
+	tsTenant2 := mustBytes(keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsTenantRow{Tenant: tn2, PeriodStart: period}))
+	tsTenantless := mustBytes(keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsTenantlessRow{PeriodStart: period}))
+	tsOther := mustBytes(keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsOtherRow{PeriodStart: period}))
+	tsCutoff := keyspace.TenantStatsMinVisiblePeriodKey()
+	ceShardCounts := consumerkey.CompletedShardCountsKey(objID)
+	ceBucketAge := mustBytes(consumerkey.CompletedBucketAgeKey(objID, 100, 3))
+	ceBucketByID := mustBytes(consumerkey.CompletedBucketByIDKey(objID, 3))
+	ceCountsNoTn := mustBytes(consumerkey.CompletedCountsKey(objID, noTn))
+	ceRecordNoTn := mustBytes(consumerkey.CompletedRecordKey(objID, noTn, evID))
+	ceTimeNoTn := mustBytes(consumerkey.CompletedByTimeKey(objID, noTn, 100, evID))
+	ceCountsTn1 := mustBytes(consumerkey.CompletedCountsKey(objID, tn1))
+	ceRecordTn1 := mustBytes(consumerkey.CompletedRecordKey(objID, tn1, evID))
+	ceTimeTn2 := mustBytes(consumerkey.CompletedByTimeKey(objID, tn2, 100, evID))
+	ceCorruptAge := append(mustBytes(consumerkey.CompletedEventPrefix(objID, noTn)), 0x10, 0x01)
+
+	// Point reads on shard-local keys fail with the same contract as StreamMeta.
+	for _, tc := range []struct {
+		name string
+		key  []byte
+	}{
+		{"0x07_row", stmtRow},
+		{"0x07_cutoff", stmtCutoff},
+		{"0x25_other", tsOther},
+		{"0x25_cutoff", tsCutoff},
+		{"0x26_shard_counts", ceShardCounts},
+		{"0x26_bucket_age", ceBucketAge},
+		{"0x26_bucket_by_id", ceBucketByID},
+	} {
+		if sn, err := mv.shardForKey(tc.key); err == nil || sn != nil || !strings.Contains(err.Error(), "belongs to each shard") {
+			t.Errorf("shardForKey(%s) = (%v, %v), want shard-local error", tc.name, sn, err)
+		}
+	}
+	// Malformed 0x25/0x26 point reads fail instead of defaulting to Global.
+	for _, tc := range []struct {
+		name string
+		key  []byte
+	}{
+		{"0x25_malformed", []byte{keys.TenantStats.Tag()[0], 0x00, 0x00, 0x02}},
+		{"0x26_corrupt_bucket_age", ceCorruptAge},
+	} {
+		if sn, err := mv.shardForKey(tc.key); err == nil || sn != nil {
+			t.Errorf("shardForKey(%s) = (%v, %v), want error", tc.name, sn, err)
+		}
+	}
+
+	// Point reads on single-owner keys route to Global or the tenant's Data Shard.
+	for _, tc := range []struct {
+		name string
+		key  []byte
+		want *shardSnap
+	}{
+		{"0x25_tenantless", tsTenantless, globalSnap},
+		{"0x25_tenant1", tsTenant1, sh1Snap},
+		{"0x25_tenant2", tsTenant2, sh2Snap},
+		{"0x26_global_counts", ceCountsNoTn, globalSnap},
+		{"0x26_global_record", ceRecordNoTn, globalSnap},
+		{"0x26_global_time", ceTimeNoTn, globalSnap},
+		{"0x26_tenant1_counts", ceCountsTn1, sh1Snap},
+		{"0x26_tenant1_record", ceRecordTn1, sh1Snap},
+		{"0x26_tenant2_time", ceTimeTn2, sh2Snap},
+	} {
+		if sn, err := mv.shardForKey(tc.key); err != nil || sn != tc.want {
+			t.Errorf("shardForKey(%s) = (%v, %v), want %v", tc.name, sn, err, tc.want.id)
+		}
+	}
+
+	// Range scans cover every owning shard.
+	wantIDs := func(name string, got []*shardSnap, err error, want ...ids.ShardID) {
+		t.Helper()
+		if err != nil {
+			t.Errorf("scanShards(%s): unexpected error %v", name, err)
+			return
+		}
+		gotIDs := make([]ids.ShardID, len(got))
+		for i, sn := range got {
+			gotIDs[i] = sn.id
+		}
+		if !slices.Equal(gotIDs, want) {
+			t.Errorf("scanShards(%s) = %v, want %v", name, gotIDs, want)
+		}
+	}
+	stmtPeriod := mustSpan(keyspace.StatementStatsPeriodSpan(period))
+	got, err := mv.scanShards(keyspace.StatementStatsSpan().Start, keyspace.StatementStatsSpan().End)
+	wantIDs("0x07_full", got, err, meta.id, global.id, sh1.id, sh2.id)
+	got, err = mv.scanShards(stmtPeriod.Start, stmtPeriod.End)
+	wantIDs("0x07_period", got, err, meta.id, global.id, sh1.id, sh2.id)
+
+	// Restricted ShardViews child keeps 0x07 scan scoped to mv.only.
+	restricted := &MultiView{
+		router:     router,
+		meta:       metaSnap,
+		global:     globalSnap,
+		dataShards: []*shardSnap{sh1Snap},
+		only:       sh1Snap,
+		byID:       mv.byID,
+	}
+	got, err = restricted.scanShards(keyspace.StatementStatsSpan().Start, keyspace.StatementStatsSpan().End)
+	wantIDs("0x07_restricted", got, err, sh1.id)
+
+	// Deduplicates when Meta and Global share one snapshot.
+	singleMetaGlobal := &MultiView{
+		router:     router,
+		meta:       metaSnap,
+		global:     metaSnap,
+		dataShards: []*shardSnap{sh1Snap, sh2Snap},
+		byID:       mv.byID,
+	}
+	got, err = singleMetaGlobal.scanShards(keyspace.StatementStatsSpan().Start, keyspace.StatementStatsSpan().End)
+	wantIDs("0x07_meta_eq_global", got, err, meta.id, sh1.id, sh2.id)
+
+	// Cross-tenant parent scan over TenantStats still includes Global for tenantless rows.
+	crossParent := &MultiView{
+		router:     router,
+		meta:       metaSnap,
+		global:     globalSnap,
+		dataShards: []*shardSnap{sh1Snap, sh2Snap},
+		cross:      true,
+		byID:       mv.byID,
+	}
+	tsAll := mustSpan(keyspace.TenantStatsSpan(keyspace.AllTenants()))
+	got, err = crossParent.scanShards(tsAll.Start, tsAll.End)
+	wantIDs("0x25_cross_parent_includes_global", got, err, global.id, sh1.id, sh2.id)
+
+	// TenantStats single-tenant, NoTenant, and full spans.
+	tsSpan1 := mustSpan(keyspace.TenantStatsSpan(tn1.Scope()))
+	got, err = mv.scanShards(tsSpan1.Start, tsSpan1.End)
+	wantIDs("0x25_single_tenant1", got, err, sh1.id)
+	got, err = restricted.scanShards(tsSpan1.Start, tsSpan1.End)
+	wantIDs("0x25_single_tenant1_on_sh1", got, err, sh1.id)
+	tsSpan2 := mustSpan(keyspace.TenantStatsSpan(tn2.Scope()))
+	got, err = restricted.scanShards(tsSpan2.Start, tsSpan2.End)
+	wantIDs("0x25_single_tenant2_on_sh1", got, err)
+	tsNoTn := mustSpan(keyspace.TenantStatsSpan(noTn.Scope()))
+	got, err = mv.scanShards(tsNoTn.Start, tsNoTn.End)
+	wantIDs("0x25_notenant_covers_other_and_cutoff", got, err, global.id, sh1.id, sh2.id)
+	got, err = mv.scanShards(tsAll.Start, tsAll.End)
+	wantIDs("0x25_all", got, err, global.id, sh1.id, sh2.id)
+	if _, single := singleTenantRange(keys.TenantStats, tsSpan1.Start, nil, 0); single {
+		t.Error("singleTenantRange(0x25, upper=nil) = true, want false")
+	}
+
+	// CompletedEvent single-tenant, bounded NoTenant (0x01..0x03), shard-local, and ConsumerState separation.
+	ceSpan1 := mustSpan(consumerkey.CompletedEventSpan(objID, tn1.Scope()))
+	got, err = mv.scanShards(ceSpan1.Start, ceSpan1.End)
+	wantIDs("0x26_single_tenant1", got, err, sh1.id)
+	ceNoTnState := mustSpan(consumerkey.CompletedTenantStateSpan(objID, noTn))
+	got, err = mv.scanShards(ceNoTnState.Start, ceNoTnState.End)
+	wantIDs("0x26_notenant_state_01_03", got, err, global.id)
+	ceNoTnRecords := mustSpan(consumerkey.CompletedRecordsSpan(objID, noTn))
+	got, err = mv.scanShards(ceNoTnRecords.Start, ceNoTnRecords.End)
+	wantIDs("0x26_notenant_records_02", got, err, global.id)
+	ceNoTnTime := mustSpan(consumerkey.CompletedByTimeSpan(objID, noTn))
+	got, err = mv.scanShards(ceNoTnTime.Start, ceNoTnTime.End)
+	wantIDs("0x26_notenant_time_03", got, err, global.id)
+	ceAgeSpan := consumerkey.CompletedBucketAgeSpan(objID)
+	got, err = mv.scanShards(ceAgeSpan.Start, ceAgeSpan.End)
+	wantIDs("0x26_bucket_age_10", got, err, global.id, sh1.id, sh2.id)
+	ceByIDSpan := consumerkey.CompletedBucketByIDSpan(objID)
+	got, err = mv.scanShards(ceByIDSpan.Start, ceByIDSpan.End)
+	wantIDs("0x26_bucket_by_id_11", got, err, global.id, sh1.id, sh2.id)
+	got, err = mv.scanShards(ceShardCounts, ceNoTnState.End)
+	wantIDs("0x26_00_to_04", got, err, global.id, sh1.id, sh2.id)
+	got, err = mv.scanShards(ceNoTnState.Start, ceAgeSpan.End)
+	wantIDs("0x26_01_to_10", got, err, global.id, sh1.id, sh2.id)
+	got, err = mv.scanShards(ceNoTnState.Start, nil)
+	wantIDs("0x26_unbounded", got, err, global.id, sh1.id, sh2.id)
+	csNoTnSpan := mustSpan(consumerkey.ConsumerTenantStateSpan(objID, noTn))
+	if noTenantCompletedRange(csNoTnSpan.Start, csNoTnSpan.End) {
+		t.Error("noTenantCompletedRange accepted ConsumerState span")
+	}
+	if noTenantConsumerRange(ceNoTnState.Start, ceNoTnState.End) {
+		t.Error("noTenantConsumerRange accepted CompletedEvent span")
+	}
+	if noTenantCompletedRange(ceSpan1.Start, ceSpan1.End) {
+		t.Error("noTenantCompletedRange accepted tenant-bearing span")
+	}
+	ceTn1State := mustSpan(consumerkey.CompletedTenantStateSpan(objID, tn1))
+	if noTenantCompletedRange(ceTn1State.Start, ceTn1State.End) {
+		t.Error("noTenantCompletedRange accepted tenant-bearing state span")
 	}
 }

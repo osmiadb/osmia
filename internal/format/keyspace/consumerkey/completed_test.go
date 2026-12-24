@@ -200,6 +200,63 @@ func TestCompletedEventKeysSpansAndValues(t *testing.T) {
 	if _, err := consumerkey.DecodeCompletedShardCountsKey(badTenantShard); err == nil {
 		t.Error("DecodeCompletedShardCountsKey accepted tenant-prefixed key")
 	}
+
+	// Malformed raw-byte decode rejections for CompletedCounts, bucket IDs, and records.
+	makeCounts := func(count, size uint64, flag byte, extra []byte) []byte {
+		out := binary.BigEndian.AppendUint64(nil, count)
+		out = binary.BigEndian.AppendUint64(out, size)
+		out = append(out, flag)
+		return append(out, extra...)
+	}
+	atBytes := binary.BigEndian.AppendUint64(nil, uint64(completedAt)^0x8000_0000_0000_0000)
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"zero_count_nonzero_size", makeCounts(0, 1, 0, nil)},
+		{"nonzero_count_no_oldest", makeCounts(1, 0, 0, nil)},
+		{"zero_count_with_oldest", makeCounts(0, 0, 1, atBytes)},
+		{"flag_0_with_trailing_bytes", makeCounts(0, 0, 0, atBytes)},
+		{"flag_1_missing_oldest", makeCounts(1, 10, 1, nil)},
+		{"invalid_flag", makeCounts(0, 0, 2, nil)},
+		{"short_value", []byte{1, 2, 3}},
+	} {
+		if _, err := consumerkey.DecodeCompletedCounts(tc.raw); err == nil {
+			t.Errorf("DecodeCompletedCounts(%s) succeeded, want error", tc.name)
+		}
+	}
+	oobBucketAge := binary.BigEndian.AppendUint16(bytes.Clone(bucketAgeKey[:len(bucketAgeKey)-2]), keyspace.BucketCount)
+	if _, _, _, err := consumerkey.DecodeCompletedBucketAgeKey(oobBucketAge); err == nil {
+		t.Error("DecodeCompletedBucketAgeKey accepted bucket ID == BucketCount")
+	}
+	oobBucketByID := binary.BigEndian.AppendUint16(bytes.Clone(bucketByIDKey[:len(bucketByIDKey)-2]), keyspace.BucketCount)
+	if _, _, err := consumerkey.DecodeCompletedBucketByIDKey(oobBucketByID); err == nil {
+		t.Error("DecodeCompletedBucketByIDKey accepted bucket ID == BucketCount")
+	}
+	tnPrefix, err := consumerkey.CompletedEventPrefix(objID, tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := consumerkey.DecodeCompletedBucketAgeKey(append(bytes.Clone(tnPrefix), 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)); err == nil {
+		t.Error("DecodeCompletedBucketAgeKey accepted tenant-prefixed key")
+	}
+	if _, _, err := consumerkey.DecodeCompletedBucketByIDKey(append(bytes.Clone(tnPrefix), 0x11, 0, 1)); err == nil {
+		t.Error("DecodeCompletedBucketByIDKey accepted tenant-prefixed key")
+	}
+	validRec, err := consumerkey.EncodeCompletedRecord(consumerkey.CompletedRecord{Seq: 1, CompletedAt: completedAt, Outcome: consumerkey.CompletedOutcomeAck})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, badOutcome := range []byte{0, 5} {
+		raw := bytes.Clone(validRec)
+		raw[16] = badOutcome
+		if _, err := consumerkey.DecodeCompletedRecord(raw); err == nil {
+			t.Errorf("DecodeCompletedRecord accepted outcome %d", badOutcome)
+		}
+	}
+	if _, err := consumerkey.DecodeCompletedRecord(append(bytes.Clone(validRec), 0x99)); err == nil {
+		t.Error("DecodeCompletedRecord accepted trailing byte")
+	}
 }
 
 func FuzzDecodeCompletedEventKey(f *testing.F) {

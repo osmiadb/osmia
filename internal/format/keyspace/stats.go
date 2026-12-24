@@ -36,22 +36,42 @@ const (
 	stmtKnownFlags                   = stmtFlagHasStatement | stmtFlagTruncated
 )
 
+// StatementStatsRow identifies which row within a period a StatementStatsKey
+// selects: either StatementStatsShape or StatementStatsOther. A tag without a
+// fingerprint cannot be represented.
+type StatementStatsRow interface {
+	statementStatsRow()
+}
+
+// StatementStatsShape identifies a normalized SQL shape row, optionally scoped
+// to a request tag.
+type StatementStatsShape struct {
+	Tag         opt.Val[ids.Tag]
+	Fingerprint ids.StatementFingerprint
+}
+
+// StatementStatsOther identifies the per-period overflow ("other") row
+// (tag = NULL, fingerprint = NULL).
+type StatementStatsOther struct{}
+
+func (StatementStatsShape) statementStatsRow() {}
+func (StatementStatsOther) statementStatsRow() {}
+
 // StatementStatsKey identifies one row of statement_stats (0x07) on a shard.
 // All five parts of the key kind are encoded in order: period_start, tag,
-// fingerprint, grpc_code, and reason. The "other" row has both Tag and
-// Fingerprint absent; Tag may not be set without Fingerprint. GRPCCode == 0
-// (OK) requires Reason to be absent.
+// fingerprint, grpc_code, and reason. A nil Row is rejected by
+// EncodeStatementStatsKey. GRPCCode == 0 (OK) requires Reason to be absent.
 type StatementStatsKey struct {
 	PeriodStart ids.StatsPeriodStart
-	Tag         opt.Val[ids.Tag]
-	Fingerprint opt.Val[ids.StatementFingerprint]
+	Row         StatementStatsRow
 	GRPCCode    uint32
 	Reason      opt.Val[string]
 }
 
 // IsOther reports whether k is the per-period overflow ("other") row.
 func (k StatementStatsKey) IsOther() bool {
-	return !k.Tag.IsSome() && !k.Fingerprint.IsSome()
+	_, ok := k.Row.(StatementStatsOther)
+	return ok
 }
 
 // StatementStatsSpan returns the span of all statement_stats keys (0x07),
@@ -73,8 +93,8 @@ func EncodeStatementStatsKey(k StatementStatsKey) ([]byte, error) {
 	if !k.PeriodStart.IsAligned() {
 		return nil, fmt.Errorf("encode a statement_stats key: period start %d is not aligned to %d microseconds", k.PeriodStart, ids.StatsPeriodMicros)
 	}
-	if k.Tag.IsSome() && !k.Fingerprint.IsSome() {
-		return nil, fmt.Errorf("encode a statement_stats key: tag is set without fingerprint")
+	if k.Row == nil {
+		return nil, fmt.Errorf("encode a statement_stats key: row is nil")
 	}
 	reason, hasReason := k.Reason.Get()
 	if hasReason && reason == "" {
@@ -84,15 +104,19 @@ func EncodeStatementStatsKey(k StatementStatsKey) ([]byte, error) {
 		return nil, fmt.Errorf("encode a statement_stats key: gRPC code 0 cannot have a reason")
 	}
 	key := keyenc.AppendInt64Of(keys.StatementStats.Tag(), k.PeriodStart)
-	if tag, ok := k.Tag.Get(); ok {
-		key = keyenc.AppendString(append(key, statsPartSome), tag.String())
-	} else {
-		key = append(key, statsPartNone)
-	}
-	if fp, ok := k.Fingerprint.Get(); ok {
-		key = append(append(key, statsPartSome), fp[:]...)
-	} else {
-		key = append(key, statsPartNone)
+	switch r := k.Row.(type) {
+	case StatementStatsShape:
+		if tag, ok := r.Tag.Get(); ok {
+			key = keyenc.AppendString(append(key, statsPartSome), tag.String())
+		} else {
+			key = append(key, statsPartNone)
+		}
+		key = append(key, statsPartSome)
+		key = append(key, r.Fingerprint[:]...)
+	case StatementStatsOther:
+		key = append(key, statsPartNone, statsPartNone)
+	default:
+		return nil, fmt.Errorf("encode a statement_stats key: unexpected row type %T", k.Row)
 	}
 	key = keyenc.AppendUint(key, uint64(k.GRPCCode))
 	if hasReason {
@@ -126,6 +150,7 @@ func DecodeStatementStatsKey(key []byte) (StatementStatsKey, error) {
 	if len(rest) == 0 {
 		return StatementStatsKey{}, fmt.Errorf("decode a statement_stats key: key ends before tag flag")
 	}
+	var tagVal opt.Val[ids.Tag]
 	switch rest[0] {
 	case statsPartNone:
 		rest = rest[1:]
@@ -139,7 +164,7 @@ func DecodeStatementStatsKey(key []byte) (StatementStatsKey, error) {
 		if perr != nil {
 			return StatementStatsKey{}, fmt.Errorf("decode a statement_stats key: %w", perr)
 		}
-		k.Tag = opt.Some(tag)
+		tagVal = opt.Some(tag)
 	default:
 		return StatementStatsKey{}, fmt.Errorf("decode a statement_stats key: invalid tag flag %#02x", rest[0])
 	}
@@ -148,6 +173,10 @@ func DecodeStatementStatsKey(key []byte) (StatementStatsKey, error) {
 	}
 	switch rest[0] {
 	case statsPartNone:
+		if tagVal.IsSome() {
+			return StatementStatsKey{}, fmt.Errorf("decode a statement_stats key: tag is set without fingerprint")
+		}
+		k.Row = StatementStatsOther{}
 		rest = rest[1:]
 	case statsPartSome:
 		if len(rest)-1 < ids.StatementFingerprintSize {
@@ -155,13 +184,10 @@ func DecodeStatementStatsKey(key []byte) (StatementStatsKey, error) {
 		}
 		var fp ids.StatementFingerprint
 		copy(fp[:], rest[1:1+ids.StatementFingerprintSize])
-		k.Fingerprint = opt.Some(fp)
+		k.Row = StatementStatsShape{Tag: tagVal, Fingerprint: fp}
 		rest = rest[1+ids.StatementFingerprintSize:]
 	default:
 		return StatementStatsKey{}, fmt.Errorf("decode a statement_stats key: invalid fingerprint flag %#02x", rest[0])
-	}
-	if k.Tag.IsSome() && !k.Fingerprint.IsSome() {
-		return StatementStatsKey{}, fmt.Errorf("decode a statement_stats key: tag is set without fingerprint")
 	}
 	code, rest, err := keyenc.DecodeUint(rest)
 	if err != nil {

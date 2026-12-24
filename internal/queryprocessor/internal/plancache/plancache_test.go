@@ -167,4 +167,47 @@ func TestPlanEntryBytesCountsPrivilegesAndSysviews(t *testing.T) {
 	if got := withSV - base; got < 88 {
 		t.Fatalf("sysview byte delta = %d, want >= %d", got, 88)
 	}
+	parsed, perr := syntax.Parse("SELECT 1 + 2 + 3 + 4 + 5")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	shape := syntax.StatementShapeOf(parsed)
+	withShape := planEntryBytes("SELECT 1", &Bound{Shape: shape})
+	if got, want := withShape-base, len(shape.Statement.String()); got != want {
+		t.Fatalf("shape byte delta = %d, want %d", got, want)
+	}
+}
+
+func TestLookupPlanPopulatesBoundShapeOnAllPaths(t *testing.T) {
+	c := &Cache{}
+	tx := fakeBindSource{version: 1}
+
+	// Cacheable hit/miss path.
+	sel, perr := syntax.Parse("select 42")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	wantSel := syntax.StatementShapeOf(sel)
+	cpSel, err := c.LookupPlan(tx, sel, bind.Request{}, nil)
+	if err != nil || cpSel.Bound.Shape != wantSel {
+		t.Fatalf("cacheable LookupPlan shape = (%+v, %v), want %+v", cpSel.Bound.Shape, err, wantSel)
+	}
+
+	// Bypass path (wroteCatalog).
+	wroteTx := fakeBindSource{version: 1, wroteCatalog: true}
+	cpWrote, err := c.LookupPlan(wroteTx, sel, bind.Request{}, nil)
+	if err != nil || cpWrote.Cached || cpWrote.Bound.Shape != wantSel {
+		t.Fatalf("bypass LookupPlan = (cached=%v, shape=%+v, err=%v), want (false, %+v, nil)", cpWrote.Cached, cpWrote.Bound.Shape, err, wantSel)
+	}
+
+	// Bind-error path still returns Bound.Shape.
+	bad, perr := syntax.Parse("select 1 + 'x'")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	wantBad := syntax.StatementShapeOf(bad)
+	cpBad, err := c.LookupPlan(tx, bad, bind.Request{}, nil)
+	if err == nil || cpBad.Bound == nil || cpBad.Bound.Shape != wantBad {
+		t.Fatalf("bind-error LookupPlan = (bound=%+v, err=%v), want error with shape %+v", cpBad.Bound, err, wantBad)
+	}
 }

@@ -79,80 +79,32 @@ func IsAuthKey(key []byte) bool {
 	return ok && (k == keys.Role || k == keys.Grant || k == keys.Token || k == keys.Issuer || k == keys.TokenHash)
 }
 
-// StatsOrCompletedClass classifies a key into statement_stats (0x07),
-// tenant_stats (0x25), completed_event (0x26), or none of them.
-type StatsOrCompletedClass uint8
-
-// The classes of stats and completed-event keys.
-const (
-	StatsOrCompletedNone StatsOrCompletedClass = iota
-	StatsOrCompletedStatement
-	StatsOrCompletedTenant
-	StatsOrCompletedEvent
-)
-
-var statsOrCompletedClasses = keys.NewTable(keys.Cases[StatsOrCompletedClass]{
-	TableRow:          StatsOrCompletedNone,
-	IndexEntry:        StatsOrCompletedNone,
-	UniqueEntry:       StatsOrCompletedNone,
-	AutoIncrement:     StatsOrCompletedNone,
-	IdempotencyKey:    StatsOrCompletedNone,
-	Job:               StatsOrCompletedNone,
-	StatementStats:    StatsOrCompletedStatement,
-	Descriptor:        StatsOrCompletedNone,
-	Name:              StatsOrCompletedNone,
-	IdCounter:         StatsOrCompletedNone,
-	ConsumerState:     StatsOrCompletedNone,
-	Role:              StatsOrCompletedNone,
-	Grant:             StatsOrCompletedNone,
-	Token:             StatsOrCompletedNone,
-	Issuer:            StatsOrCompletedNone,
-	TokenHash:         StatsOrCompletedNone,
-	ClusterState:      StatsOrCompletedNone,
-	StreamEnd:         StatsOrCompletedNone,
-	ColumnarPart:      StatsOrCompletedNone,
-	ColumnarWatermark: StatsOrCompletedNone,
-	ShardMap:          StatsOrCompletedNone,
-	RowIdCounter:      StatsOrCompletedNone,
-	RowIdMap:          StatsOrCompletedNone,
-	ColumnarMark:      StatsOrCompletedNone,
-	StreamEvent:       StatsOrCompletedNone,
-	StreamMeta:        StatsOrCompletedNone,
-	ScheduleState:     StatsOrCompletedNone,
-	TenantFence:       StatsOrCompletedNone,
-	OutboxMeta:        StatsOrCompletedNone,
-	OutboxPayload:     StatsOrCompletedNone,
-	InboxDedup:        StatsOrCompletedNone,
-	RetiredDedup:      StatsOrCompletedNone,
-	ControlState:      StatsOrCompletedNone,
-	DatabaseId:        StatsOrCompletedNone,
-	TenantStats:       StatsOrCompletedTenant,
-	CompletedEvent:    StatsOrCompletedEvent,
-})
-
-// ClassifyStatsOrCompleted returns the stats or completed-event class of key.
-func ClassifyStatsOrCompleted(key []byte) (StatsOrCompletedClass, keys.Kind) {
-	k, ok := keys.KindOf(key)
-	if !ok {
-		return StatsOrCompletedNone, keys.Kind{}
-	}
-	return statsOrCompletedClasses.Get(k), k
+func rangeOverlaps(r logentry.TableDeleteRange, k keys.Kind) bool {
+	return bytes.Compare(r.Lower, k.End()) < 0 && bytes.Compare(k.Tag(), r.Upper) < 0
 }
 
-var statsKinds = []keys.Kind{keys.StatementStats, keys.TenantStats}
+func rangeWithin(r logentry.TableDeleteRange, k keys.Kind) bool {
+	return bytes.Compare(k.Tag(), r.Lower) <= 0 && bytes.Compare(r.Upper, k.End()) <= 0
+}
+
+// IsStatsKind reports whether k is statement_stats (0x07) or tenant_stats
+// (0x25).
+func IsStatsKind(k keys.Kind) bool {
+	return k == keys.StatementStats || k == keys.TenantStats
+}
 
 // IsStatsKey reports whether key is a statement_stats (0x07) or tenant_stats
 // (0x25) key.
 func IsStatsKey(key []byte) bool {
-	c, _ := ClassifyStatsOrCompleted(key)
-	return c == StatsOrCompletedStatement || c == StatsOrCompletedTenant
+	k, ok := keys.KindOf(key)
+	return ok && IsStatsKind(k)
 }
 
 // IsStatsRange reports whether r overlaps statement_stats (0x07) or
 // tenant_stats (0x25).
 func IsStatsRange(r logentry.TableDeleteRange) bool {
-	for _, k := range statsKinds {
-		if bytes.Compare(r.Lower, k.End()) < 0 && bytes.Compare(k.Tag(), r.Upper) < 0 {
+	for _, k := range keys.Kinds() {
+		if IsStatsKind(k) && rangeOverlaps(r, k) {
 			return true
 		}
 	}
@@ -162,8 +114,8 @@ func IsStatsRange(r logentry.TableDeleteRange) bool {
 // IsStatsRangeOnly reports whether r lies entirely inside a single stats key
 // kind (statement_stats or tenant_stats).
 func IsStatsRangeOnly(r logentry.TableDeleteRange) bool {
-	for _, k := range statsKinds {
-		if bytes.Compare(k.Tag(), r.Lower) <= 0 && bytes.Compare(r.Upper, k.End()) <= 0 {
+	for _, k := range keys.Kinds() {
+		if IsStatsKind(k) && rangeWithin(r, k) {
 			return true
 		}
 	}
@@ -172,19 +124,17 @@ func IsStatsRangeOnly(r logentry.TableDeleteRange) bool {
 
 // IsCompletedKey reports whether key is a completed_event (0x26) key.
 func IsCompletedKey(key []byte) bool {
-	c, _ := ClassifyStatsOrCompleted(key)
-	return c == StatsOrCompletedEvent
+	k, ok := keys.KindOf(key)
+	return ok && k == keys.CompletedEvent
 }
 
 // IsCompletedRange reports whether r overlaps completed_event (0x26).
 func IsCompletedRange(r logentry.TableDeleteRange) bool {
-	k := keys.CompletedEvent
-	return bytes.Compare(r.Lower, k.End()) < 0 && bytes.Compare(k.Tag(), r.Upper) < 0
+	return rangeOverlaps(r, keys.CompletedEvent)
 }
 
 // IsCompletedRangeOnly reports whether r lies entirely inside completed_event
 // (0x26).
 func IsCompletedRangeOnly(r logentry.TableDeleteRange) bool {
-	k := keys.CompletedEvent
-	return bytes.Compare(k.Tag(), r.Lower) <= 0 && bytes.Compare(r.Upper, k.End()) <= 0
+	return rangeWithin(r, keys.CompletedEvent)
 }

@@ -3,12 +3,14 @@ package keyspace_test
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"math"
 	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
@@ -28,11 +30,11 @@ func TestStatementStatsCodecRoundTripAndInvariants(t *testing.T) {
 	tag := mustTag(t, "checkout.create_order")
 
 	validKeys := []keyspace.StatementStatsKey{
-		{PeriodStart: period, Tag: opt.Some(tag), Fingerprint: opt.Some(fp), GRPCCode: 0},
-		{PeriodStart: period, Fingerprint: opt.Some(fp), GRPCCode: 3, Reason: opt.Some("INVALID_VALUE")},
-		{PeriodStart: period, GRPCCode: 0}, // other row (OK)
-		{PeriodStart: period, GRPCCode: 2, Reason: opt.Some("INTERNAL")},
-		{PeriodStart: ids.StatsPeriodStart(-ids.StatsPeriodMicros), Fingerprint: opt.Some(fp), GRPCCode: 14},
+		{PeriodStart: period, Row: keyspace.StatementStatsShape{Tag: opt.Some(tag), Fingerprint: fp}, GRPCCode: 0},
+		{PeriodStart: period, Row: keyspace.StatementStatsShape{Fingerprint: fp}, GRPCCode: 3, Reason: opt.Some("INVALID_VALUE")},
+		{PeriodStart: period, Row: keyspace.StatementStatsOther{}, GRPCCode: 0}, // other row (OK)
+		{PeriodStart: period, Row: keyspace.StatementStatsOther{}, GRPCCode: 2, Reason: opt.Some("INTERNAL")},
+		{PeriodStart: ids.StatsPeriodStart(-ids.StatsPeriodMicros), Row: keyspace.StatementStatsShape{Fingerprint: fp}, GRPCCode: 14},
 	}
 	for i, k := range validKeys {
 		enc, err := keyspace.EncodeStatementStatsKey(k)
@@ -73,11 +75,11 @@ func TestStatementStatsCodecRoundTripAndInvariants(t *testing.T) {
 
 	// Reject invalid shapes.
 	invalidKeys := []keyspace.StatementStatsKey{
-		{PeriodStart: period + 1, Fingerprint: opt.Some(fp)},
-		{PeriodStart: math.MaxInt64, Fingerprint: opt.Some(fp)},
-		{PeriodStart: period, Tag: opt.Some(tag)}, // tag without fingerprint
-		{PeriodStart: period, Fingerprint: opt.Some(fp), GRPCCode: 0, Reason: opt.Some("INVALID_VALUE")},
-		{PeriodStart: period, Fingerprint: opt.Some(fp), GRPCCode: 3, Reason: opt.Some("")},
+		{PeriodStart: period + 1, Row: keyspace.StatementStatsShape{Fingerprint: fp}},
+		{PeriodStart: math.MaxInt64, Row: keyspace.StatementStatsShape{Fingerprint: fp}},
+		{PeriodStart: period, Row: nil},
+		{PeriodStart: period, Row: keyspace.StatementStatsShape{Fingerprint: fp}, GRPCCode: 0, Reason: opt.Some("INVALID_VALUE")},
+		{PeriodStart: period, Row: keyspace.StatementStatsShape{Fingerprint: fp}, GRPCCode: 3, Reason: opt.Some("")},
 	}
 	for i, k := range invalidKeys {
 		if _, err := keyspace.EncodeStatementStatsKey(k); err == nil {
@@ -218,6 +220,150 @@ func TestTenantStatsCodecPrefixSpansAndInvariants(t *testing.T) {
 	}
 }
 
+func TestStatsDecodeMalformedRawBytes(t *testing.T) {
+	period := ids.StatsPeriodStartOf(ids.EpochMicros(1_700_000_000_000_000))
+	fp := ids.StatementFingerprint(sha256.Sum256([]byte("SELECT 1")))
+	tag := mustTag(t, "api.read")
+
+	periodBytes := binary.BigEndian.AppendUint64(nil, uint64(period)^0x8000_0000_0000_0000)
+	appendRawStr := func(dst []byte, s string) []byte {
+		for i := range len(s) {
+			if s[i] == 0x00 {
+				dst = append(dst, 0x00, 0xff)
+			} else {
+				dst = append(dst, s[i])
+			}
+		}
+		return append(dst, 0x00, 0x01)
+	}
+	appendKeyencUint := func(dst []byte, v uint64) []byte {
+		const maxOneByte = 0xf7
+		if v <= maxOneByte {
+			return append(dst, byte(v))
+		}
+		var buf [8]byte
+		binary.BigEndian.PutUint64(buf[:], v)
+		n := 8
+		for buf[8-n] == 0 {
+			n--
+		}
+		dst = append(dst, byte(maxOneByte+n))
+		return append(dst, buf[8-n:]...)
+	}
+	stmtRaw := func(p []byte, tagPart, fpPart []byte, code uint64, reasonPart []byte) []byte {
+		out := append(keys.StatementStats.Tag(), p...)
+		out = append(out, tagPart...)
+		out = append(out, fpPart...)
+		out = appendKeyencUint(out, code)
+		return append(out, reasonPart...)
+	}
+	someTag := appendRawStr([]byte{0x01}, tag.String())
+	someFP := append([]byte{0x01}, fp[:]...)
+	none := []byte{0x00}
+	someReason := appendRawStr([]byte{0x01}, "INVALID_VALUE")
+	emptyReason := appendRawStr([]byte{0x01}, "")
+
+	// Cross-check the raw wire builder against EncodeStatementStatsKey at both 0 and MaxUint32.
+	validEnc, err := keyspace.EncodeStatementStatsKey(keyspace.StatementStatsKey{
+		PeriodStart: period,
+		Row:         keyspace.StatementStatsShape{Tag: opt.Some(tag), Fingerprint: fp},
+		GRPCCode:    math.MaxUint32,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(stmtRaw(periodBytes, someTag, someFP, math.MaxUint32, none), validEnc) {
+		t.Fatalf("stmtRaw helper mismatch: got %x, want %x", stmtRaw(periodBytes, someTag, someFP, math.MaxUint32, none), validEnc)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		raw     []byte
+		wantErr string
+	}{
+		{"tag_without_fingerprint", stmtRaw(periodBytes, someTag, none, 0, none), "tag is set without fingerprint"},
+		{"grpc_code_overflow_uint32", stmtRaw(periodBytes, none, someFP, math.MaxUint32+1, none), "overflows uint32"},
+		{"grpc_code_zero_with_reason", stmtRaw(periodBytes, none, someFP, 0, someReason), "gRPC code 0 cannot have a reason"},
+		{"empty_reason", stmtRaw(periodBytes, none, someFP, 3, emptyReason), "reason is present and empty"},
+		{"invalid_tag_flag", stmtRaw(periodBytes, []byte{0x02}, someFP, 0, none), "invalid tag flag"},
+		{"invalid_fp_flag", stmtRaw(periodBytes, none, []byte{0x02}, 0, none), "invalid fingerprint flag"},
+		{"invalid_reason_flag", stmtRaw(periodBytes, none, someFP, 0, []byte{0x02}), "invalid reason flag"},
+		{"short_fingerprint", stmtRaw(periodBytes, none, []byte{0x01, 0xaa, 0xbb}, 0, none), "fingerprint has"},
+		{"trailing_byte", append(bytes.Clone(validEnc), 0x42), "trailing bytes"},
+		{"unaligned_period", stmtRaw(binary.BigEndian.AppendUint64(nil, uint64(period+1)^0x8000_0000_0000_0000), none, someFP, 0, none), "not aligned"},
+	} {
+		if _, err := keyspace.DecodeStatementStatsKey(tc.raw); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("DecodeStatementStatsKey(%s) err = %v, want %q", tc.name, err, tc.wantErr)
+		}
+	}
+
+	// StatementStatsValue malformed raw bytes.
+	truncatedWithoutStmt := make([]byte, 1+12*8+1)
+	truncatedWithoutStmt[0] = 1 << 1
+	if _, err := keyspace.DecodeStatementStatsValue(truncatedWithoutStmt); err == nil || !strings.Contains(err.Error(), "truncated is set without statement") {
+		t.Errorf("DecodeStatementStatsValue(truncated without stmt) err = %v", err)
+	}
+	overLimit := keyspace.StatementStatsMaxStatementBytes + 1
+	tooLongStmt := make([]byte, 1+12*8)
+	tooLongStmt[0] = 1 << 0
+	tooLongStmt = binary.AppendUvarint(tooLongStmt, uint64(overLimit))
+	tooLongStmt = append(tooLongStmt, bytes.Repeat([]byte{'a'}, overLimit)...)
+	tooLongStmt = binary.AppendUvarint(tooLongStmt, 0)
+	if _, err := keyspace.DecodeStatementStatsValue(tooLongStmt); err == nil || !strings.Contains(err.Error(), "over limit") {
+		t.Errorf("DecodeStatementStatsValue(over limit) err = %v", err)
+	}
+	badUTF8 := make([]byte, 1+12*8)
+	badUTF8[0] = 1 << 0
+	badUTF8 = binary.AppendUvarint(badUTF8, 1)
+	badUTF8 = append(badUTF8, 0xff)
+	badUTF8 = binary.AppendUvarint(badUTF8, 0)
+	if _, err := keyspace.DecodeStatementStatsValue(badUTF8); err == nil || !strings.Contains(err.Error(), "not valid UTF-8") {
+		t.Errorf("DecodeStatementStatsValue(invalid UTF-8) err = %v", err)
+	}
+
+	// DecodeStatsPeriodValue rejects wrong length and unaligned period.
+	if _, err := keyspace.DecodeStatsPeriodValue([]byte{1, 2, 3}); err == nil {
+		t.Error("DecodeStatsPeriodValue accepted 3-byte value")
+	}
+	if _, err := keyspace.DecodeStatsPeriodValue(binary.BigEndian.AppendUint64(nil, uint64(period+1)^0x8000_0000_0000_0000)); err == nil || !strings.Contains(err.Error(), "not aligned") {
+		t.Errorf("DecodeStatsPeriodValue(unaligned) err = %v", err)
+	}
+	if err := keyspace.DecodeStatementStatsMinVisiblePeriodKey(append(keyspace.StatementStatsMinVisiblePeriodKey(), 0x00)); err == nil {
+		t.Error("DecodeStatementStatsMinVisiblePeriodKey accepted trailing byte")
+	}
+
+	// TenantStatsRow malformed raw bytes: Other row carrying a tenant, bad mark, bad length, unaligned period.
+	tn := keyspace.ForTenant(testTenantType, "tenant-a")
+	tnPfx, err := keyspace.TenantStatsPrefix(tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noTnPfx, err := keyspace.TenantStatsPrefix(keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		raw     []byte
+		wantErr string
+	}{
+		{"other_with_tenant", append(append(bytes.Clone(tnPfx), 0x01), periodBytes...), "other row cannot carry a tenant"},
+		{"unexpected_mark", append(append(bytes.Clone(noTnPfx), 0x02), periodBytes...), "unexpected mark"},
+		{"short_after_mark", append(bytes.Clone(noTnPfx), 0x00, 1, 2, 3), "want 8"},
+		{"unaligned_period", append(append(bytes.Clone(noTnPfx), 0x00), binary.BigEndian.AppendUint64(nil, uint64(period+1)^0x8000_0000_0000_0000)...), "not aligned"},
+	} {
+		if _, err := keyspace.DecodeTenantStatsRowKey(tc.raw); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("DecodeTenantStatsRowKey(%s) err = %v, want %q", tc.name, err, tc.wantErr)
+		}
+	}
+	if err := keyspace.DecodeTenantStatsMinVisiblePeriodKey(append(bytes.Clone(tnPfx), 0x10)); err == nil {
+		t.Error("DecodeTenantStatsMinVisiblePeriodKey accepted key carrying a tenant")
+	}
+	if err := keyspace.DecodeTenantStatsMinVisiblePeriodKey(append(bytes.Clone(noTnPfx), 0x01)); err == nil {
+		t.Error("DecodeTenantStatsMinVisiblePeriodKey accepted wrong mark")
+	}
+}
+
 func FuzzDecodeStatementStatsKey(f *testing.F) {
 	period := ids.StatsPeriodStartOf(ids.EpochMicros(1_700_000_000_000_000))
 	fp := ids.StatementFingerprint(sha256.Sum256([]byte("SELECT 1")))
@@ -226,9 +372,9 @@ func FuzzDecodeStatementStatsKey(f *testing.F) {
 		f.Fatal(err)
 	}
 	for _, k := range []keyspace.StatementStatsKey{
-		{PeriodStart: period, Tag: opt.Some(tag), Fingerprint: opt.Some(fp)},
-		{PeriodStart: period, GRPCCode: 3, Reason: opt.Some("INVALID_VALUE")},
-		{PeriodStart: period},
+		{PeriodStart: period, Row: keyspace.StatementStatsShape{Tag: opt.Some(tag), Fingerprint: fp}},
+		{PeriodStart: period, Row: keyspace.StatementStatsOther{}, GRPCCode: 3, Reason: opt.Some("INVALID_VALUE")},
+		{PeriodStart: period, Row: keyspace.StatementStatsOther{}},
 	} {
 		b, err := keyspace.EncodeStatementStatsKey(k)
 		if err != nil {

@@ -846,8 +846,8 @@ func TestNodeRunWatchForcedGapCommitAndSharedOverflow(t *testing.T) {
 	}
 
 	// Force a gap commit between Phase 1 q.Close() and RegisterProvisional using testport.Stall.
-	testport.SetFault(testport.Clock, queryprocessor.WatchBeforeRegisterStall, true)
-	t.Cleanup(func() { testport.SetFault(testport.Clock, queryprocessor.WatchBeforeRegisterStall, false) })
+	testport.SetFault(testport.Clock, testport.WatchBeforeRegister, true)
+	t.Cleanup(func() { testport.SetFault(testport.Clock, testport.WatchBeforeRegister, false) })
 
 	var (
 		mu     sync.Mutex
@@ -870,12 +870,12 @@ func TestNodeRunWatchForcedGapCommitAndSharedOverflow(t *testing.T) {
 			},
 		})
 	})
-	for testport.Stalled(testport.Clock, queryprocessor.WatchBeforeRegisterStall) < 1 {
+	for testport.Stalled(testport.Clock, testport.WatchBeforeRegister) < 1 {
 		runtime.Gosched()
 	}
 	// Commit a mutation strictly inside the (q.Close(), RegisterProvisional) gap.
 	mustRun(t, p, tnA, "INSERT INTO items (id, qty) VALUES (2, 99)")
-	testport.SetFault(testport.Clock, queryprocessor.WatchBeforeRegisterStall, false)
+	testport.SetFault(testport.Clock, testport.WatchBeforeRegister, false)
 	if err := w.Wait(); err != nil {
 		t.Fatalf("RunWatch across forced gap: %v", err)
 	}
@@ -902,7 +902,7 @@ func TestNodeRunWatchForcedGapCommitAndSharedOverflow(t *testing.T) {
 
 	// Force a gap commit on a SHARED table (Global Shard) between Phase 1 q.Close()
 	// and RegisterProvisional so evaluateWatchGap relies on CheckRefHistory.
-	testport.SetFault(testport.Clock, queryprocessor.WatchBeforeRegisterStall, true)
+	testport.SetFault(testport.Clock, testport.WatchBeforeRegister, true)
 	var sharedFrames []queryprocessor.WatchFrame
 	wShared := testworkers.Start(1, func(int) error {
 		return queryprocessor.RunWatch(t.Context(), p, nil, queryprocessor.WatchRequest{
@@ -921,11 +921,11 @@ func TestNodeRunWatchForcedGapCommitAndSharedOverflow(t *testing.T) {
 			},
 		})
 	})
-	for testport.Stalled(testport.Clock, queryprocessor.WatchBeforeRegisterStall) < 1 {
+	for testport.Stalled(testport.Clock, testport.WatchBeforeRegister) < 1 {
 		runtime.Gosched()
 	}
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (2, 20)")
-	testport.SetFault(testport.Clock, queryprocessor.WatchBeforeRegisterStall, false)
+	testport.SetFault(testport.Clock, testport.WatchBeforeRegister, false)
 	if err := wShared.Wait(); err != nil {
 		t.Fatalf("RunWatch across forced SHARED gap: %v", err)
 	}

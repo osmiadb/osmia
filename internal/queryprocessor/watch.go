@@ -37,9 +37,6 @@ const (
 	// for a change.
 	WatchHeartbeatInterval = 30 * time.Second
 	maxWatchGapRetries     = 3
-	// WatchBeforeRegisterStall is the testport clock stall point between
-	// closing the Phase 1 snapshot and calling RegisterProvisional.
-	WatchBeforeRegisterStall = testport.WatchBeforeRegister
 )
 
 // WaitWatchChannels waits for the first ready signal among wake, hb, or ctx,
@@ -155,7 +152,7 @@ func runWatchAttempt(
 	attempt int,
 ) (retry bool, err error) {
 	if testport.Enabled {
-		testport.Stall(testport.Clock, WatchBeforeRegisterStall)
+		testport.Stall(testport.Clock, testport.WatchBeforeRegister)
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err

@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -15,8 +18,10 @@ import (
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/logging"
@@ -138,9 +143,9 @@ func TestWatchTagRejectedAndNoCatalogHeaderAndAuthBeforeValidation(t *testing.T)
 			t.Fatalf("unauth Watch(invalid after_watermark) = %v, want Unauthenticated", err)
 		}
 
-		// Authenticated Watch with invalid after_watermark fails with INVALID_VALUE before reserving a slot.
-		if _, err := drain(adminCl, &osmiav1.WatchRequest{Sql: "SELECT 1", AfterWatermark: "invalid"}); connect.CodeOf(err) != connect.CodeInvalidArgument {
-			t.Fatalf("Watch(invalid after_watermark) = %v, want InvalidArgument", err)
+		// Authenticated Watch with invalid SQL fails with INVALID_REQUEST before reserving a slot.
+		if _, err := drain(adminCl, &osmiav1.WatchRequest{Sql: "EXPLAIN SELECT 1"}); connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Fatalf("Watch(EXPLAIN) = %v, want InvalidArgument", err)
 		}
 	})
 }
@@ -223,5 +228,124 @@ func TestWatchEndWatchesReturnsLeaderUnavailableImmediately(t *testing.T) {
 		if connect.CodeOf(err) != connect.CodeUnavailable {
 			t.Fatalf("Watch after EndWatches = %v, want Unavailable", err)
 		}
+	})
+}
+
+func runWithAttachedWatchStream(t *testing.T, clk *clock.Virtual, h *halt.Halter, logBuf *bytes.Buffer, fn func(svc *databaseService, cs *conns.Conns, watchCtx context.Context, ws *conns.Stream, stopped <-chan struct{})) {
+	t.Helper()
+	logger := logging.New(logBuf, slog.LevelInfo)
+	reg, err := metrics.NewRegistry(logger.WriteFailures, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps := Deps{
+		Config: config.Config{Listen: "127.0.0.1:0"},
+		Logger: logger,
+		Clock:  clk,
+		Halt:   h,
+	}
+	cs := conns.New(clk.Now)
+	svc := newDatabaseService(deps, reg, nil, cs, nil, session.New(clk))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/test", func(_ http.ResponseWriter, r *http.Request) {
+		watchCtx, ws, stopped, derr := cs.AttachWatch(r.Context(), errStopsWatch)
+		if derr != nil {
+			t.Errorf("AttachWatch: %v", derr)
+			return
+		}
+		defer ws.Cancel(nil)
+		fn(svc, cs, watchCtx, ws, stopped)
+	})
+	var h2 http.Protocols
+	h2.SetUnencryptedHTTP2(true)
+	hs := &http.Server{Handler: cs.Handler(mux), Protocols: &h2, ConnContext: cs.ConnContext, ConnState: cs.ConnState}
+	ln := pipelistener.New()
+	served := make(chan error, 1)
+	go func() { served <- hs.Serve(ln) }()
+	defer func() {
+		if err := hs.Close(); err != nil {
+			t.Errorf("hs.Close: %v", err)
+		}
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve = %v, want %v", err, http.ErrServerClosed)
+		}
+	}()
+	tr := &http.Transport{
+		Protocols: &h2,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return ln.Dial(ctx)
+		},
+	}
+	defer tr.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://pipe/test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := (&http.Client{Transport: tr}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+}
+
+func TestSendWatchFrameTimeoutAndHaltAndEvictPrecedence(t *testing.T) {
+	t.Run("write_timeout_maps_to_deadline_exceeded_without_internal_error_log", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			clk := clock.NewVirtual(clock.Real{})
+			h := halt.New(logging.New(&logBuf, slog.LevelInfo), func(int) {})
+			var gotErr error
+			runWithAttachedWatchStream(t, clk, h, &logBuf, func(svc *databaseService, _ *conns.Conns, watchCtx context.Context, ws *conns.Stream, stopped <-chan struct{}) {
+				gotErr = svc.sendWatchFrame(watchCtx, ws, stopped, func(*osmiav1.WatchResponse) error {
+					return fmt.Errorf("write tcp 127.0.0.1:7600: %w", os.ErrDeadlineExceeded)
+				}, queryprocessor.WatchFrame{State: queryprocessor.WatchStateChanged, Watermark: "wm"})
+			})
+			de, ok := errors.AsType[*dberr.Error](gotErr)
+			if !ok || de.Reason() != reasons.DeadlineExceeded {
+				t.Fatalf("sendWatchFrame timeout err = %v, want DEADLINE_EXCEEDED", gotErr)
+			}
+			if strings.Contains(logBuf.String(), `"internal_error"`) {
+				t.Fatalf("unexpected internal_error log:\n%s", logBuf.String())
+			}
+		})
+	})
+
+	t.Run("halt_stopping_wins_over_evict_err_in_send", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			clk := clock.NewVirtual(clock.Real{})
+			h := halt.New(logging.New(&logBuf, slog.LevelInfo), func(int) {})
+			rawSendErr := errors.New("broken pipe during halt")
+			var gotErr error
+			runWithAttachedWatchStream(t, clk, h, &logBuf, func(svc *databaseService, cs *conns.Conns, watchCtx context.Context, ws *conns.Stream, stopped <-chan struct{}) {
+				gotErr = svc.sendWatchFrame(watchCtx, ws, stopped, func(*osmiav1.WatchResponse) error {
+					_ = h.Stop(context.Background(), errors.New("halting"))
+					_ = cs.EndWatches()
+					return rawSendErr
+				}, queryprocessor.WatchFrame{State: queryprocessor.WatchStateChanged, Watermark: "wm"})
+			})
+			if !errors.Is(gotErr, rawSendErr) {
+				t.Fatalf("sendWatchFrame err while halting = %v, want raw send err %v", gotErr, rawSendErr)
+			}
+		})
+	})
+
+	t.Run("evict_err_wins_when_not_halting", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			clk := clock.NewVirtual(clock.Real{})
+			h := halt.New(logging.New(&logBuf, slog.LevelInfo), func(int) {})
+			evictCause := dberr.New(reasons.PermissionDenied, "revoked")
+			var gotErr error
+			runWithAttachedWatchStream(t, clk, h, &logBuf, func(svc *databaseService, _ *conns.Conns, watchCtx context.Context, ws *conns.Stream, stopped <-chan struct{}) {
+				gotErr = svc.sendWatchFrame(watchCtx, ws, stopped, func(*osmiav1.WatchResponse) error {
+					_ = ws.Evict(evictCause)
+					return errors.New("stream reset")
+				}, queryprocessor.WatchFrame{State: queryprocessor.WatchStateChanged, Watermark: "wm"})
+			})
+			if !errors.Is(gotErr, evictCause) {
+				t.Fatalf("sendWatchFrame err after Evict = %v, want %v", gotErr, evictCause)
+			}
+		})
 	})
 }

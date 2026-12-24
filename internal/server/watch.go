@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/session"
 )
 
@@ -24,9 +25,10 @@ var errStopsWatch = dberr.New(reasons.LeaderUnavailable, "the server is stopping
 
 // Watch runs a two-phase single-partition Watch stream over gRPC or HTTP/JSON
 // Connect streaming. It reserves one of the node-wide 10,000 Watch slots after
-// entry auth, syntax, and after_watermark checks and releases the slot on
-// every exit path. Watch emits no x-osmia-catalog-version header and runs
-// unimpeded during DISK_FULL.
+// entry auth and SQL syntax checks, validates after_watermark after auth and
+// tenant fence checks inside RunWatch, and releases the slot on every exit
+// path. Watch emits no x-osmia-catalog-version header and runs unimpeded
+// during DISK_FULL.
 func (s *databaseService) Watch(ctx context.Context, req *osmiav1.WatchRequest, stream osmiav1connect.DatabaseServiceWatchServerStream) error {
 	if req.GetTag() != "" {
 		return unbuilt("tag", "WatchRequest")
@@ -55,8 +57,8 @@ func (s *databaseService) Watch(ctx context.Context, req *osmiav1.WatchRequest, 
 	if err != nil {
 		return err
 	}
-	if err := queryprocessor.ValidateWatchRequest(l, tn, req.GetSql(), ps, req.GetPageSize(), req.GetPageToken(), req.GetAfterWatermark()); err != nil {
-		return s.recordIfAuthFailure(err)
+	if err := queryprocessor.ValidateWatchRequest(tn, req.GetSql(), ps, req.GetPageSize(), req.GetPageToken()); err != nil {
+		return err
 	}
 	watchCtx, ws, stopped, derr := s.conns.AttachWatch(ctx, errStopsWatch)
 	defer ws.Cancel(nil)
@@ -72,6 +74,7 @@ func (s *databaseService) Watch(ctx context.Context, req *osmiav1.WatchRequest, 
 	}
 	defer releaseSlot()
 
+	var regErr error
 	err = queryprocessor.RunWatch(watchCtx, l, ps, queryprocessor.WatchRequest{
 		Tenant:         tn,
 		Fence:          fence,
@@ -81,14 +84,12 @@ func (s *databaseService) Watch(ctx context.Context, req *osmiav1.WatchRequest, 
 		AfterWatermark: req.GetAfterWatermark(),
 		Cap:            qc,
 		CheckLiveAuth: func() (opt.Val[auth.LivePrincipal], error) {
-			return s.livePrincipal(watchCtx)
+			return s.livePrincipalNoCount(watchCtx)
 		},
-		EvictErr: func() error {
-			return s.evictErr(ws)
-		},
-		Evict: s.evictStream(ws, nil),
+		EvictErr: ws.EvictErr,
+		Evict:    s.evictStream(ws, nil),
 		OnRegistered: func(surviving queryprocessor.WatchSurvivingTargets) (func(), error) {
-			if cause := s.evictErr(ws); cause != nil {
+			if cause := ws.EvictErr(); cause != nil {
 				return nil, cause
 			}
 			if isClosed(stopped) {
@@ -98,9 +99,10 @@ func (s *databaseService) Watch(ctx context.Context, req *osmiav1.WatchRequest, 
 				return queryprocessor.CheckWatchPrincipal(lp, tn, surviving)
 			})
 			if rerr != nil {
+				regErr = rerr
 				return nil, rerr
 			}
-			if cause := s.evictErr(ws); cause != nil {
+			if cause := ws.EvictErr(); cause != nil {
 				unreg()
 				return nil, cause
 			}
@@ -111,40 +113,18 @@ func (s *databaseService) Watch(ctx context.Context, req *osmiav1.WatchRequest, 
 			return unreg, nil
 		},
 		Send: func(frame queryprocessor.WatchFrame) error {
-			msg := &osmiav1.WatchResponse{
-				State:     protoWatchState(frame.State),
-				Watermark: frame.Watermark,
-			}
-			sent, serr := s.sendOnStreamWithTimeout(watchCtx, ws, watchSendTimeout, func() error {
-				return stream.Send(msg)
-			})
-			if !sent {
-				return serr
-			}
-			if serr != nil {
-				if s.d.Halt.Stopping() {
-					return serr
-				}
-				if cause := s.evictErr(ws); cause != nil {
-					return cause
-				}
-				if isClosed(stopped) {
-					return errStopsWatch
-				}
-				if isWriteTimeout(serr) {
-					return dberr.New(reasons.DeadlineExceeded, "watch stream aborted because send made no progress before the write timeout")
-				}
-				return serr
-			}
-			return nil
+			return s.sendWatchFrame(watchCtx, ws, stopped, stream.Send, frame)
 		},
 	})
 	if err != nil {
 		if s.d.Halt.Stopping() {
 			return err
 		}
-		if cause := s.evictErr(ws); cause != nil {
-			return cause
+		if regErr != nil && errors.Is(err, regErr) {
+			return err
+		}
+		if cause := ws.EvictErr(); cause != nil {
+			return s.recordIfAuthFailure(cause)
 		}
 		if isClosed(stopped) {
 			return errStopsWatch
@@ -155,6 +135,41 @@ func (s *databaseService) Watch(ctx context.Context, req *osmiav1.WatchRequest, 
 			}
 		}
 		return s.recordIfAuthFailure(err)
+	}
+	return nil
+}
+
+func (s *databaseService) sendWatchFrame(
+	watchCtx context.Context,
+	ws *conns.Stream,
+	stopped <-chan struct{},
+	send func(*osmiav1.WatchResponse) error,
+	frame queryprocessor.WatchFrame,
+) error {
+	msg := &osmiav1.WatchResponse{
+		State:     protoWatchState(frame.State),
+		Watermark: frame.Watermark,
+	}
+	sent, serr := s.sendOnStreamWithTimeout(watchCtx, ws, watchSendTimeout, func() error {
+		return send(msg)
+	})
+	if !sent {
+		return serr
+	}
+	if serr != nil {
+		if s.d.Halt.Stopping() {
+			return serr
+		}
+		if cause := ws.EvictErr(); cause != nil {
+			return cause
+		}
+		if isClosed(stopped) {
+			return errStopsWatch
+		}
+		if isWriteTimeout(serr) {
+			return dberr.New(reasons.DeadlineExceeded, "watch stream aborted because send made no progress before the write timeout")
+		}
+		return serr
 	}
 	return nil
 }

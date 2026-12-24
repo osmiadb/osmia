@@ -382,4 +382,85 @@ func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("Watch_deleted_and_expired_token_single_count", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			adminTok, _ := newCanonicalToken(t)
+			delEvictTok, delEvictHex := newCanonicalToken(t)
+			delCheckTok, delCheckHex := newCanonicalToken(t)
+			expTok, expHex := newCanonicalToken(t)
+			env := startAuthBootEnv(t, opt.Some(mustParseToken(t, adminTok)), true, "memdata", nil)
+			defer env.stop()
+
+			admin := env.dbClient(adminTok)
+			expAt := env.clk.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
+			mustCatalogTx(t, admin,
+				"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
+				"CREATE TOKEN del_evict_tok WITH (role = 'admin', sha256 = '"+delEvictHex+"')",
+				"CREATE TOKEN del_check_tok WITH (role = 'admin', sha256 = '"+delCheckHex+"')",
+				"CREATE TOKEN exp_watch_tok WITH (role = 'admin', sha256 = '"+expHex+"', expires_at = '"+expAt+"')",
+			)
+
+			// 1. Deleted token caught by session eviction on active Watch -> delta == 1.
+			stDelEvict, err := env.dbClient(delEvictTok).Watch(t.Context(), &osmiav1.WatchRequest{Sql: "SELECT id FROM t"})
+			if err != nil {
+				t.Fatalf("Watch del_evict_tok: %v", err)
+			}
+			defer func() { _ = stDelEvict.Close() }()
+			if msg, err := stDelEvict.Receive(); err != nil || msg.GetState() != osmiav1.WatchState_WATCH_STATE_WATCHING {
+				t.Fatalf("del_evict_tok initial = (%v, %v), want WATCHING", msg, err)
+			}
+			beforeDelEvict := scrapeAuthFailureCount(t, env.reg, "token_unknown")
+			mustCatalogTx(t, admin, "DROP TOKEN del_evict_tok")
+			if _, rerr := stDelEvict.Receive(); connect.CodeOf(rerr) != connect.CodeUnauthenticated {
+				t.Fatalf("evicted Watch err = %v, want UNAUTHENTICATED", rerr)
+			}
+			if got := scrapeAuthFailureCount(t, env.reg, "token_unknown"); got != beforeDelEvict+1 {
+				t.Fatalf("Watch deleted token eviction: token_unknown = %d, want %d", got, beforeDelEvict+1)
+			}
+
+			// 2. Expired token on active Watch (caught by CheckLiveAuth on wake/send) -> delta == 1.
+			stExp, err := env.dbClient(expTok).Watch(t.Context(), &osmiav1.WatchRequest{Sql: "SELECT id FROM t"})
+			if err != nil {
+				t.Fatalf("Watch exp_watch_tok: %v", err)
+			}
+			defer func() { _ = stExp.Close() }()
+			if msg, err := stExp.Receive(); err != nil || msg.GetState() != osmiav1.WatchState_WATCH_STATE_WATCHING {
+				t.Fatalf("exp_watch_tok initial = (%v, %v), want WATCHING", msg, err)
+			}
+			beforeExp := scrapeAuthFailureCount(t, env.reg, "token_expired")
+			if _, err := env.clk.Advance(10 * time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := admin.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
+				Steps: []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (1)"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, rerr := stExp.Receive(); connect.CodeOf(rerr) != connect.CodeUnauthenticated {
+				t.Fatalf("expired Watch err = %v, want UNAUTHENTICATED", rerr)
+			}
+			if got := scrapeAuthFailureCount(t, env.reg, "token_expired"); got != beforeExp+1 {
+				t.Fatalf("Watch expired token: token_expired = %d, want %d", got, beforeExp+1)
+			}
+
+			// 3. Deleted token caught before session eviction (via pre-send live recheck) -> delta == 1.
+			stDelCheck, err := env.dbClient(delCheckTok).Watch(t.Context(), &osmiav1.WatchRequest{Sql: "SELECT id FROM t"})
+			if err != nil {
+				t.Fatalf("Watch del_check_tok: %v", err)
+			}
+			defer func() { _ = stDelCheck.Close() }()
+			if msg, err := stDelCheck.Receive(); err != nil || msg.GetState() != osmiav1.WatchState_WATCH_STATE_WATCHING {
+				t.Fatalf("del_check_tok initial = (%v, %v), want WATCHING", msg, err)
+			}
+			beforeDelCheck := scrapeAuthFailureCount(t, env.reg, "token_unknown")
+			mustCatalogTx(t, admin, "DROP TOKEN del_check_tok")
+			if _, rerr := stDelCheck.Receive(); connect.CodeOf(rerr) != connect.CodeUnauthenticated {
+				t.Fatalf("del_check_tok Watch err = %v, want UNAUTHENTICATED", rerr)
+			}
+			if got := scrapeAuthFailureCount(t, env.reg, "token_unknown"); got != beforeDelCheck+1 {
+				t.Fatalf("Watch deleted token (2nd): token_unknown = %d, want %d", got, beforeDelCheck+1)
+			}
+		})
+	})
 }

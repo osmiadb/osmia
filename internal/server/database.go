@@ -87,6 +87,9 @@ func (s *databaseService) sendOnStreamWithTimeout(ctx context.Context, st *conns
 		return false, err
 	}
 	err = send()
+	if ferr := st.TakeFlushErr(); err == nil && ferr != nil {
+		err = ferr
+	}
 	if s.beforeEndSend != nil {
 		s.beforeEndSend()
 	}

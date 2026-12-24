@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
-	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -35,6 +34,7 @@ type fakeWatchHandle struct {
 	promoted  atomic.Bool
 	closed    atomic.Bool
 	onPromote func()
+	onWait    func()
 }
 
 func (h *fakeWatchHandle) ID() ids.WatchID { return h.id }
@@ -66,8 +66,15 @@ func (h *fakeWatchHandle) TryWake() (WatchWakeEvent, bool) {
 	}
 }
 
+func noopLiveAuth() (opt.Val[auth.LivePrincipal], error) {
+	return opt.None[auth.LivePrincipal](), nil
+}
+
 func (h *fakeWatchHandle) Wait(ctx context.Context, hb <-chan time.Time) WatchWaitResult {
-	return WaitWatchChannels(ctx, h.wakeCh, hb)
+	if h.onWait != nil {
+		h.onWait()
+	}
+	return waitWatchChannels(ctx, h.wakeCh, hb)
 }
 
 type recordedWatchEvent struct {
@@ -261,8 +268,9 @@ func TestRunWatchPhase1ReleasesSlotAndViewAndEmits30sHeartbeats(t *testing.T) {
 
 		go func() {
 			errCh <- RunWatch(ctx, p, nil, WatchRequest{
-				SQL: "SELECT id, v FROM items",
-				Cap: internalcap.MintLoopbackQuery(),
+				SQL:           "SELECT id, v FROM items",
+				Cap:           internalcap.MintLoopbackQuery(),
+				CheckLiveAuth: noopLiveAuth,
 				Send: func(f WatchFrame) error {
 					mu.Lock()
 					frames = append(frames, f)
@@ -356,8 +364,9 @@ func TestRunWatchGapCheckDetectsDataCatalogEpochAndRetriesTrimmed(t *testing.T) 
 
 		var frames []WatchFrame
 		err := RunWatch(t.Context(), p, nil, WatchRequest{
-			SQL: "SELECT id FROM items",
-			Cap: internalcap.MintLoopbackQuery(),
+			SQL:           "SELECT id FROM items",
+			Cap:           internalcap.MintLoopbackQuery(),
+			CheckLiveAuth: noopLiveAuth,
 			Send: func(f WatchFrame) error {
 				frames = append(frames, f)
 				if f.State == WatchStateWatching {
@@ -403,8 +412,9 @@ func TestRunWatchGapCheckDetectsDataCatalogEpochAndRetriesTrimmed(t *testing.T) 
 
 		var frames []WatchFrame
 		if err := RunWatch(t.Context(), p, nil, WatchRequest{
-			SQL: "SELECT id FROM items",
-			Cap: internalcap.MintLoopbackQuery(),
+			SQL:           "SELECT id FROM items",
+			Cap:           internalcap.MintLoopbackQuery(),
+			CheckLiveAuth: noopLiveAuth,
 			Send: func(f WatchFrame) error {
 				frames = append(frames, f)
 				if f.State == WatchStateWatching {
@@ -440,8 +450,9 @@ func TestRunWatchGapCheckDetectsDataCatalogEpochAndRetriesTrimmed(t *testing.T) 
 
 		var frames []WatchFrame
 		if err := RunWatch(t.Context(), p, nil, WatchRequest{
-			SQL: "SELECT id FROM items",
-			Cap: internalcap.MintLoopbackQuery(),
+			SQL:           "SELECT id FROM items",
+			Cap:           internalcap.MintLoopbackQuery(),
+			CheckLiveAuth: noopLiveAuth,
 			Send: func(f WatchFrame) error {
 				frames = append(frames, f)
 				if f.State == WatchStateWatching {
@@ -473,8 +484,9 @@ func TestRunWatchGapCheckDetectsDataCatalogEpochAndRetriesTrimmed(t *testing.T) 
 
 		var frames []WatchFrame
 		if err := RunWatch(t.Context(), p, nil, WatchRequest{
-			SQL: "SELECT id FROM items",
-			Cap: internalcap.MintLoopbackQuery(),
+			SQL:           "SELECT id FROM items",
+			Cap:           internalcap.MintLoopbackQuery(),
+			CheckLiveAuth: noopLiveAuth,
 			Send: func(f WatchFrame) error {
 				frames = append(frames, f)
 				if f.State == WatchStateWatching {
@@ -513,6 +525,7 @@ func TestRunWatchGapCheckDetectsDataCatalogEpochAndRetriesTrimmed(t *testing.T) 
 			SQL:            "SELECT id FROM items",
 			AfterWatermark: afterWM,
 			Cap:            internalcap.MintLoopbackQuery(),
+			CheckLiveAuth:  noopLiveAuth,
 			Send: func(f WatchFrame) error {
 				frames = append(frames, f)
 				if f.State == WatchStateWatching {
@@ -607,9 +620,10 @@ func TestRunWatchPreSendRevokeAndFenceBeatChangedWithoutMetric(t *testing.T) {
 
 		var frames []WatchFrame
 		err := RunWatch(t.Context(), f.l, nil, WatchRequest{
-			Tenant: f.tn,
-			SQL:    "SELECT k FROM r",
-			Cap:    internalcap.MintLoopbackQuery(),
+			Tenant:        f.tn,
+			SQL:           "SELECT k FROM r",
+			Cap:           internalcap.MintLoopbackQuery(),
+			CheckLiveAuth: noopLiveAuth,
 			Send: func(fr WatchFrame) error {
 				frames = append(frames, fr)
 				if fr.State == WatchStateWatching {
@@ -726,6 +740,7 @@ func TestRunWatchDropRecreateAndStage1AfterWatermarkAndRename(t *testing.T) {
 			SQL:            "SELECT gone.id FROM gone WHERE EXISTS (SELECT 1 FROM alive WHERE alive.id = gone.id)",
 			AfterWatermark: afterWM,
 			Cap:            qc,
+			CheckLiveAuth:  noopLiveAuth,
 			Send:           func(fr WatchFrame) error { frames = append(frames, fr); return nil },
 		}); err != nil {
 			t.Fatalf("Stage-1 allowed RunWatch: %v", err)
@@ -745,9 +760,20 @@ func TestRunWatchDropRecreateAndStage1AfterWatermarkAndRename(t *testing.T) {
 			SQL:            "SELECT id, NOW() FROM gone",
 			AfterWatermark: afterWM,
 			Cap:            qc,
+			CheckLiveAuth:  noopLiveAuth,
 			Send:           func(WatchFrame) error { return nil },
 		})
 		wantReason(t, "Stage-1 NOW()", err, reasons.InvalidRequest)
+
+		// Non-watchable system.* view fails Stage-1 with INVALID_REQUEST.
+		err = RunWatch(t.Context(), p, nil, WatchRequest{
+			SQL:            "SELECT gone.id FROM gone WHERE EXISTS (SELECT 1 FROM system.server)",
+			AfterWatermark: afterWM,
+			Cap:            qc,
+			CheckLiveAuth:  noopLiveAuth,
+			Send:           func(WatchFrame) error { return nil },
+		})
+		wantReason(t, "Stage-1 system.server", err, reasons.InvalidRequest)
 
 		// Revoking SELECT on surviving table alive beats Stage-1 CHANGED.
 		batch(t, p, step("REVOKE SELECT ON TABLE public.alive FROM watcher"))
@@ -755,11 +781,34 @@ func TestRunWatchDropRecreateAndStage1AfterWatermarkAndRename(t *testing.T) {
 			SQL:            "SELECT gone.id FROM gone WHERE EXISTS (SELECT 1 FROM alive WHERE alive.id = gone.id)",
 			AfterWatermark: afterWM,
 			Cap:            qc,
+			CheckLiveAuth:  noopLiveAuth,
 			Send:           func(WatchFrame) error { return nil },
 		})
 		wantReason(t, "Stage-1 revoked surviving table", err, reasons.PermissionDenied)
 		if len(wreg.events) != 1 {
 			t.Fatalf("osmia_watch_events_total grew on PERMISSION_DENIED: %+v", wreg.events)
+		}
+	})
+
+	t.Run("stage1_equal_catalog_version_returns_object_not_found", func(t *testing.T) {
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		batch(t, p, step("CREATE TABLE existing (id INT64, PRIMARY KEY (id))"))
+		afterWM := queryWatermarkOf(t, p, tenant.Key{}, "SELECT id FROM existing")
+		wreg := newFakeWatchRegistry(p)
+		p.router = newWatchRouterWrapper(p.router, wreg)
+
+		var frames []WatchFrame
+		err := RunWatch(t.Context(), p, nil, WatchRequest{
+			SQL:            "SELECT id FROM never_existed",
+			AfterWatermark: afterWM,
+			Cap:            internalcap.MintLoopbackQuery(),
+			CheckLiveAuth:  noopLiveAuth,
+			Send:           func(fr WatchFrame) error { frames = append(frames, fr); return nil },
+		})
+		wantReason(t, "equal catalog version missing table", err, reasons.ObjectNotFound)
+		if len(frames) != 0 || len(wreg.events) != 0 {
+			t.Fatalf("unexpected frames=%+v events=%+v on equal-version OBJECT_NOT_FOUND", frames, wreg.events)
 		}
 	})
 
@@ -778,21 +827,25 @@ func TestRunWatchDropRecreateAndStage1AfterWatermarkAndRename(t *testing.T) {
 		}
 		tTarget, found, err := s.Catalog().Reader(s.Get).Name(catalog.PublicID, "old_name")
 		_ = s.Close()
-		_ = found
-		if err != nil {
-			t.Fatal(err)
+		if err != nil || !found {
+			t.Fatalf("resolve old_name: found=%v err=%v", found, err)
 		}
-		// Altering grants on the surviving object ID is enforced by CheckWatchPrincipal.
-		if err := CheckWatchPrincipal(lp, tenant.Key{}, WatchSurvivingTargets{ObjectIDs: []ids.ObjectID{tTarget.ID}}); err != nil {
-			t.Fatalf("CheckWatchPrincipal before revoke: %v", err)
+		batch(t, p, step("ALTER TABLE old_name RENAME TO new_name"))
+		snapRenamed := readAuthSnapshot(t, p)
+		lpRenamed, af := auth.VerifyLiveCredential(lp.Principal(), t0, snapRenamed)
+		if af != nil {
+			t.Fatal(af)
 		}
-		batch(t, p, step("REVOKE SELECT ON TABLE public.old_name FROM r"))
+		if err := CheckWatchPrincipal(lpRenamed, tenant.Key{}, WatchSurvivingTargets{ObjectIDs: []ids.ObjectID{tTarget.ID}}); err != nil {
+			t.Fatalf("CheckWatchPrincipal after rename before revoke: %v", err)
+		}
+		batch(t, p, step("REVOKE SELECT ON TABLE public.new_name FROM r"))
 		snapAfter := readAuthSnapshot(t, p)
 		lpAfter, af := auth.VerifyLiveCredential(lp.Principal(), t0, snapAfter)
 		if af != nil {
 			t.Fatal(af)
 		}
-		wantReason(t, "CheckWatchPrincipal after revoke",
+		wantReason(t, "CheckWatchPrincipal after rename+revoke",
 			CheckWatchPrincipal(lpAfter, tenant.Key{}, WatchSurvivingTargets{ObjectIDs: []ids.ObjectID{tTarget.ID}}),
 			reasons.PermissionDenied,
 		)
@@ -800,28 +853,153 @@ func TestRunWatchDropRecreateAndStage1AfterWatermarkAndRename(t *testing.T) {
 }
 
 func TestValidateWatchRequestRejectsBadInputsWithoutSlot(t *testing.T) {
-	e := newEnv(t, true)
-	p := e.start(t, &fixedClock{t0})
-	batch(t, p, step("CREATE TABLE items (id INT64, PRIMARY KEY (id))"))
+	wantReason(t, "EXPLAIN", ValidateWatchRequest(tenant.Key{}, "EXPLAIN SELECT id FROM items", nil, 0, ""), reasons.InvalidRequest)
+	wantReason(t, "INSERT", ValidateWatchRequest(tenant.Key{}, "INSERT INTO items (id) VALUES (1)", nil, 0, ""), reasons.InvalidRequest)
+	wantReason(t, "CROSS TENANT", ValidateWatchRequest(tenant.Key{}, "CROSS TENANT SELECT id FROM items", nil, 0, ""), reasons.InvalidRequest)
+	wantReason(t, "page_token without page_size", ValidateWatchRequest(tenant.Key{}, "SELECT id FROM items", nil, 0, "tok"), reasons.InvalidRequest)
+}
 
-	// Poison ReserveSlot to prove ValidateWatchRequest never touches it.
-	wreg := newFakeWatchRegistry(p)
-	wreg.reserveErr = dberr.New(reasons.ServerBusy, "busy")
-	p.router = newWatchRouterWrapper(p.router, wreg)
+func TestRunWatchPromoteFalseBlocksOnWaitForWake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		batch(t, p, step("CREATE TABLE items (id INT64, PRIMARY KEY (id))"))
 
-	wantReason(t, "EXPLAIN", ValidateWatchRequest(p, tenant.Key{}, "EXPLAIN SELECT id FROM items", nil, 0, "", ""), reasons.InvalidRequest)
-	wantReason(t, "INSERT", ValidateWatchRequest(p, tenant.Key{}, "INSERT INTO items (id) VALUES (1)", nil, 0, "", ""), reasons.InvalidRequest)
-	wantReason(t, "CROSS TENANT", ValidateWatchRequest(p, tenant.Key{}, "CROSS TENANT SELECT id FROM items", nil, 0, "", ""), reasons.InvalidRequest)
-	wantReason(t, "page_token without page_size", ValidateWatchRequest(p, tenant.Key{}, "SELECT id FROM items", nil, 0, "tok", ""), reasons.InvalidRequest)
-	wantReason(t, "bad after_watermark", ValidateWatchRequest(p, tenant.Key{}, "SELECT id FROM items", nil, 0, "", "not-a-watermark"), reasons.InvalidValue)
+		wreg := newFakeWatchRegistry(p)
+		enteredWait := make(chan struct{})
+		wreg.onRegister = func(_ WatchSpec, h *fakeWatchHandle) {
+			// Simulate concurrent claimer marking entry closed/claimed before
+			// sending the WakeEvent on wakeCh so Promote returns false and
+			// wakeCh is still empty when runWatchAttempt branches on !Promote().
+			h.closed.Store(true)
+			h.onWait = func() {
+				close(enteredWait)
+			}
+		}
+		p.router = newWatchRouterWrapper(p.router, wreg)
+
+		var frames []WatchFrame
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- RunWatch(t.Context(), p, nil, WatchRequest{
+				SQL:           "SELECT id FROM items",
+				Cap:           internalcap.MintLoopbackQuery(),
+				CheckLiveAuth: noopLiveAuth,
+				Send: func(f WatchFrame) error {
+					frames = append(frames, f)
+					return nil
+				},
+			})
+		}()
+
+		<-enteredWait
+		wreg.lastHandle.wakeCh <- WatchWakeEvent{
+			Outcome: WatchOutcomeChanged{},
+			Pos:     WatchPos{LSN: 5, CatalogVersion: 1, ShardMapEpoch: p.router.ShardMapEpoch()},
+		}
+		if err := <-errCh; err != nil {
+			t.Fatalf("RunWatch when Promote returned false before sendWakes = %v, want nil with CHANGED", err)
+		}
+		if len(frames) != 1 || frames[0].State != WatchStateChanged || frames[0].Watermark == "" {
+			t.Fatalf("frames = %+v, want single WATCH_STATE_CHANGED", frames)
+		}
+		if len(wreg.events) != 1 {
+			t.Fatalf("events = %+v, want 1", wreg.events)
+		}
+	})
+}
+
+func TestRunWatchRecordEventOnlyAfterSendSucceeds(t *testing.T) {
+	sendErr := errors.New("client disconnected")
+	t.Run("gap_send_failure_skips_record_event", func(t *testing.T) {
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		batch(t, p, step("CREATE TABLE items (id INT64, PRIMARY KEY (id))"))
+
+		wreg := newFakeWatchRegistry(p)
+		wreg.checkLocal = func(_ ids.ShardID, _ logentry.LSN, reads []commitrequest.Range) WatchHistoryResult {
+			cat, data := splitWatchRanges(reads)
+			if len(data) > 0 && len(cat) == 0 {
+				return WatchHistoryChanged
+			}
+			return WatchHistoryClean
+		}
+		p.router = newWatchRouterWrapper(p.router, wreg)
+
+		err := RunWatch(t.Context(), p, nil, WatchRequest{
+			SQL:           "SELECT id FROM items",
+			Cap:           internalcap.MintLoopbackQuery(),
+			CheckLiveAuth: noopLiveAuth,
+			Send:          func(WatchFrame) error { return sendErr },
+		})
+		if !errors.Is(err, sendErr) {
+			t.Fatalf("RunWatch err = %v, want %v", err, sendErr)
+		}
+		if len(wreg.events) != 0 {
+			t.Fatalf("RecordEvent recorded %+v after failed Send, want 0", wreg.events)
+		}
+	})
+
+	t.Run("phase2_send_failure_skips_record_event", func(t *testing.T) {
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		batch(t, p, step("CREATE TABLE items (id INT64, PRIMARY KEY (id))"))
+
+		wreg := newFakeWatchRegistry(p)
+		p.router = newWatchRouterWrapper(p.router, wreg)
+
+		err := RunWatch(t.Context(), p, nil, WatchRequest{
+			SQL:           "SELECT id FROM items",
+			Cap:           internalcap.MintLoopbackQuery(),
+			CheckLiveAuth: noopLiveAuth,
+			Send: func(f WatchFrame) error {
+				if f.State == WatchStateWatching {
+					wreg.lastHandle.wakeCh <- WatchWakeEvent{
+						Outcome: WatchOutcomeChanged{},
+						Pos:     WatchPos{LSN: 5, CatalogVersion: 1, ShardMapEpoch: p.router.ShardMapEpoch()},
+					}
+					return nil
+				}
+				return sendErr
+			},
+		})
+		if !errors.Is(err, sendErr) {
+			t.Fatalf("RunWatch err = %v, want %v", err, sendErr)
+		}
+		if len(wreg.events) != 0 {
+			t.Fatalf("RecordEvent recorded %+v after failed Phase-2 Send, want 0", wreg.events)
+		}
+	})
+}
+
+func TestRunWatchAuthAndFencePrecedeAfterWatermark(t *testing.T) {
+	f := newFenceTest(t)
+	batch(t, f.l,
+		step("CREATE ROLE r_no_sel"),
+		step("GRANT ANY TENANT ON TENANT TYPE tk_string TO r_no_sel"),
+		step("CREATE ROLE r_sel"),
+		step("GRANT ANY TENANT ON TENANT TYPE tk_string TO r_sel"),
+		step("GRANT SELECT ON TABLE public.r TO r_sel"),
+	)
+	_, lpNoSel := mintNamedToken(t, f.l, "r_no_sel", "tok_no_sel", 61)
+	qcNoSel, err := auth.AuthorizeQuery(lpNoSel, f.tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, lpSel := mintNamedToken(t, f.l, "r_sel", "tok_sel", 62)
+	qcSel, err := auth.AuthorizeQuery(lpSel, f.tn)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	otherDBID, err := ids.DatabaseIDFromBytes(bytes.Repeat([]byte{0xAB}, ids.DatabaseIDSize))
 	if err != nil {
 		t.Fatal(err)
 	}
+	tid, _ := f.tn.Get()
 	wrongWM, err := watermark.Encode(watermark.Token{
 		DatabaseID: otherDBID,
-		Partition:  keyspace.NoTenant(),
+		Partition:  keyspace.ForTenant(f.tn.TypeID(), tid),
 		Pos: watermark.Pos{
 			LSN:            0,
 			RefLSN:         opt.None[logentry.LSN](),
@@ -832,8 +1010,161 @@ func TestValidateWatchRequestRejectsBadInputsWithoutSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantReason(t, "wrong DBID after_watermark", ValidateWatchRequest(p, tenant.Key{}, "SELECT id FROM items", nil, 0, "", wrongWM), reasons.WatermarkInvalid)
-	if wreg.maxReserved != 0 {
-		t.Fatalf("ValidateWatchRequest reserved %d slots, want 0", wreg.maxReserved)
+
+	wreg := newFakeWatchRegistry(f.l)
+	f.l.router = newWatchRouterWrapper(f.l.router, wreg)
+
+	// Unfenced: invalid and wrong-DBID after_watermark fail with INVALID_VALUE / WATERMARK_INVALID.
+	wantReason(t, "unfenced malformed after_watermark", RunWatch(t.Context(), f.l, nil, WatchRequest{
+		Tenant:         f.tn,
+		SQL:            "SELECT k FROM r",
+		AfterWatermark: "not-a-watermark",
+		Cap:            qcSel,
+		CheckLiveAuth:  noopLiveAuth,
+		Send:           func(WatchFrame) error { return nil },
+	}), reasons.InvalidValue)
+	wantReason(t, "unfenced wrong-DBID after_watermark", RunWatch(t.Context(), f.l, nil, WatchRequest{
+		Tenant:         f.tn,
+		SQL:            "SELECT k FROM r",
+		AfterWatermark: wrongWM,
+		Cap:            qcSel,
+		CheckLiveAuth:  noopLiveAuth,
+		Send:           func(WatchFrame) error { return nil },
+	}), reasons.WatermarkInvalid)
+
+	// Fence tenant f.tn.
+	tok := testFenceToken(t, 19)
+	f.ok("fence tenant", tok, step("FENCE TENANT"))
+
+	// (a) Unauthorized + fenced + invalid/foreign-DB after_watermark -> PERMISSION_DENIED.
+	for name, wm := range map[string]string{"malformed": "not-a-watermark", "foreign_db": wrongWM} {
+		wantReason(t, "unauth+fenced+"+name, RunWatch(t.Context(), f.l, nil, WatchRequest{
+			Tenant:         f.tn,
+			SQL:            "SELECT k FROM r",
+			AfterWatermark: wm,
+			Cap:            qcNoSel,
+			CheckLiveAuth:  noopLiveAuth,
+			Send:           func(WatchFrame) error { return nil },
+		}), reasons.PermissionDenied)
 	}
+
+	// (b) Authorized + fenced + invalid/foreign-DB after_watermark -> TENANT_FENCED.
+	for name, wm := range map[string]string{"malformed": "not-a-watermark", "foreign_db": wrongWM} {
+		wantReason(t, "auth+fenced+"+name, RunWatch(t.Context(), f.l, nil, WatchRequest{
+			Tenant:         f.tn,
+			SQL:            "SELECT k FROM r",
+			AfterWatermark: wm,
+			Cap:            qcSel,
+			CheckLiveAuth:  noopLiveAuth,
+			Send:           func(WatchFrame) error { return nil },
+		}), reasons.TenantFenced)
+	}
+
+	// (c) Authorized + fenced + missing table + invalid after_watermark -> TENANT_FENCED.
+	wantReason(t, "auth+fenced+missing+bad_wm", RunWatch(t.Context(), f.l, nil, WatchRequest{
+		Tenant:         f.tn,
+		SQL:            "SELECT k FROM does_not_exist",
+		AfterWatermark: "not-a-watermark",
+		Cap:            qcSel,
+		CheckLiveAuth:  noopLiveAuth,
+		Send:           func(WatchFrame) error { return nil },
+	}), reasons.TenantFenced)
+}
+
+func TestRunWatchPreWatchingRevokeAndFenceAndNilLiveAuth(t *testing.T) {
+	t.Run("nil_check_live_auth_fails_closed", func(t *testing.T) {
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		batch(t, p, step("CREATE TABLE items (id INT64, PRIMARY KEY (id))"))
+		wreg := newFakeWatchRegistry(p)
+		p.router = newWatchRouterWrapper(p.router, wreg)
+
+		err := RunWatch(t.Context(), p, nil, WatchRequest{
+			SQL:  "SELECT id FROM items",
+			Cap:  internalcap.MintLoopbackQuery(),
+			Send: func(WatchFrame) error { return nil },
+		})
+		wantReason(t, "nil CheckLiveAuth", err, reasons.Internal)
+	})
+
+	t.Run("pre_watching_revoke_after_register_and_after_promote", func(t *testing.T) {
+		for _, stage := range []string{"after_register", "after_promote"} {
+			t.Run(stage, func(t *testing.T) {
+				e := newEnv(t, true)
+				p := e.start(t, &fixedClock{t0})
+				batch(t, p,
+					step("CREATE TABLE items (id INT64, PRIMARY KEY (id))"),
+					step("CREATE ROLE watcher"),
+					step("GRANT SELECT ON TABLE public.items TO watcher"),
+				)
+				_, lp := mintNamedToken(t, p, "watcher", "w_pre", 71)
+				qc, err := auth.AuthorizeQuery(lp, tenant.Key{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				wreg := newFakeWatchRegistry(p)
+				if stage == "after_register" {
+					wreg.onRegister = func(WatchSpec, *fakeWatchHandle) {
+						batch(t, p, step("REVOKE SELECT ON TABLE public.items FROM watcher"))
+					}
+				} else {
+					wreg.onPromote = func(*fakeWatchHandle) {
+						batch(t, p, step("REVOKE SELECT ON TABLE public.items FROM watcher"))
+					}
+				}
+				p.router = newWatchRouterWrapper(p.router, wreg)
+
+				var frames []WatchFrame
+				runErr := RunWatch(t.Context(), p, nil, WatchRequest{
+					SQL:           "SELECT id FROM items",
+					Cap:           qc,
+					CheckLiveAuth: noopLiveAuth,
+					Send: func(fr WatchFrame) error {
+						frames = append(frames, fr)
+						return errors.New("unexpected frame despite pre-WATCHING invalidation")
+					},
+				})
+				wantReason(t, "pre-WATCHING revoke "+stage, runErr, reasons.PermissionDenied)
+				if len(frames) != 0 {
+					t.Fatalf("emitted frames %+v despite pre-WATCHING REVOKE", frames)
+				}
+			})
+		}
+	})
+
+	t.Run("pre_watching_fence_after_register_and_after_promote", func(t *testing.T) {
+		for _, stage := range []string{"after_register", "after_promote"} {
+			t.Run(stage, func(t *testing.T) {
+				f := newFenceTest(t)
+				tok := testFenceToken(t, 23)
+				wreg := newFakeWatchRegistry(f.l)
+				if stage == "after_register" {
+					wreg.onRegister = func(WatchSpec, *fakeWatchHandle) {
+						f.ok("fence tenant", tok, step("FENCE TENANT"))
+					}
+				} else {
+					wreg.onPromote = func(*fakeWatchHandle) {
+						f.ok("fence tenant", tok, step("FENCE TENANT"))
+					}
+				}
+				f.l.router = newWatchRouterWrapper(f.l.router, wreg)
+
+				var frames []WatchFrame
+				runErr := RunWatch(t.Context(), f.l, nil, WatchRequest{
+					Tenant:        f.tn,
+					SQL:           "SELECT k FROM r",
+					Cap:           internalcap.MintLoopbackQuery(),
+					CheckLiveAuth: noopLiveAuth,
+					Send: func(fr WatchFrame) error {
+						frames = append(frames, fr)
+						return errors.New("unexpected frame despite pre-WATCHING invalidation")
+					},
+				})
+				wantReason(t, "pre-WATCHING fence "+stage, runErr, reasons.TenantFenced)
+				if len(frames) != 0 {
+					t.Fatalf("emitted frames %+v despite pre-WATCHING FENCE", frames)
+				}
+			})
+		}
+	})
 }

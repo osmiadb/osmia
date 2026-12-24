@@ -1,10 +1,13 @@
 package queryprocessor
 
 import (
+	"context"
+	"errors"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -17,19 +20,12 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// ValidateWatchRequest parses sql, checks Watch single-partition SELECT and
-// pagination rules, and validates afterWatermark syntax, partition, and DB ID
-// without acquiring a slotgate or Watch slot.
-func ValidateWatchRequest(p *Processor, tn tenant.Key, sql string, params ParamMap, pageSize uint32, pageToken, afterWatermark string) error {
-	if _, err := parseWatchQuery(sql, tn, params, pageSize, pageToken); err != nil {
-		return err
-	}
-	if afterWatermark != "" {
-		if _, err := decodeWatermarkForRequest(p, tn, afterWatermark, "after_watermark"); err != nil {
-			return err
-		}
-	}
-	return nil
+// ValidateWatchRequest parses sql and checks Watch single-partition SELECT and
+// pagination rules without reading watermarks or acquiring a slotgate or Watch
+// slot.
+func ValidateWatchRequest(tn tenant.Key, sql string, params ParamMap, pageSize uint32, pageToken string) error {
+	_, err := parseWatchQuery(sql, tn, params, pageSize, pageToken)
+	return err
 }
 
 // CheckWatchPrincipal verifies that lp remains live, satisfies Watch entry
@@ -189,19 +185,55 @@ func resolveWatchTargets(cat catalog.Reader, reqs []authz.RequiredPrivilege) (Wa
 	return WatchSurvivingTargets{ObjectIDs: objIDs, ExtraPrivileges: extras}, nil
 }
 
-func checkWatchEvictAndAuthAndFence(sp *Processor, req WatchRequest, surviving WatchSurvivingTargets) error {
+func checkWatchAuthAtLeast(ctx context.Context, sp *Processor, p authz.Principal, tn tenant.Key, surviving WatchSurvivingTargets, minVer ids.CatalogVersion) error {
+	load := func() (catalog.AuthSnapshot, error) {
+		minCat := logentry.LSN(minVer)
+		v, err := sp.router.Meta().Storage().View()
+		if err != nil {
+			return catalog.AuthSnapshot{}, snapshots.StateStopped()
+		}
+		if v.CatalogVersion() >= minCat {
+			cv := sp.auth.catalogs.Take(v.CatalogVersion())
+			snap, aerr := cv.Auth(v.Scan)
+			sp.auth.catalogs.Release(cv)
+			if cerr := v.Close(); cerr != nil {
+				return catalog.AuthSnapshot{}, errors.Join(aerr, cerr)
+			}
+			return snap, aerr
+		}
+		if cerr := v.Close(); cerr != nil {
+			return catalog.AuthSnapshot{}, cerr
+		}
+		snap, _, closeFn, err := sp.auth.liveSnapshotAtLeast(ctx, minCat)
+		if err != nil {
+			return catalog.AuthSnapshot{}, err
+		}
+		if cerr := closeFn(); cerr != nil {
+			return catalog.AuthSnapshot{}, cerr
+		}
+		return snap, nil
+	}
+	lp, _, err := sp.auth.verify(p, load)
+	if err != nil {
+		return err
+	}
+	return CheckWatchPrincipal(lp, tn, surviving)
+}
+
+func checkWatchEvictAndAuthAndFence(ctx context.Context, sp *Processor, req WatchRequest, surviving WatchSurvivingTargets, pos WatchPos) error {
 	if evErr := watchEvictErr(req); evErr != nil {
 		return evErr
 	}
-	if req.CheckLiveAuth != nil {
-		lpOpt, err := req.CheckLiveAuth()
-		if err != nil {
+	if req.CheckLiveAuth == nil {
+		return dberr.Internal(errors.New("watch live auth callback is missing"))
+	}
+	lpOpt, err := req.CheckLiveAuth()
+	if err != nil {
+		return err
+	}
+	if lpOpt.IsSome() || !req.Cap.Principal().IsLoopback() {
+		if err := checkWatchAuthAtLeast(ctx, sp, req.Cap.Principal(), req.Tenant, surviving, pos.CatalogVersion); err != nil {
 			return err
-		}
-		if lp, ok := lpOpt.Get(); ok {
-			if err := CheckWatchPrincipal(lp, req.Tenant, surviving); err != nil {
-				return err
-			}
 		}
 	}
 	if _, hasTenant := req.Tenant.Get(); hasTenant {

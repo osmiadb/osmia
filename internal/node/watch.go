@@ -54,7 +54,6 @@ func (r nodeWatchRegistry) RegisterProvisional(ctx context.Context, spec querypr
 		Statement:          spec.Statement,
 		StatementTruncated: spec.StatementTruncated,
 		Evict:              spec.Evict,
-		ReleaseSlot:        spec.ReleaseSlot,
 	})
 	if err != nil {
 		return nil, queryprocessor.WatchPos{}, err

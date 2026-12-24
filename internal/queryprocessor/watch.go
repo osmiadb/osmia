@@ -42,8 +42,8 @@ const (
 	WatchBeforeRegisterStall = testport.WatchBeforeRegister
 )
 
-// WaitWatchChannels waits for the first ready signal among wake, hb, or ctx.
-func WaitWatchChannels(ctx context.Context, wake <-chan WatchWakeEvent, hb <-chan time.Time) WatchWaitResult {
+// waitWatchChannels waits for the first ready signal among wake, hb, or ctx.
+func waitWatchChannels(ctx context.Context, wake <-chan WatchWakeEvent, hb <-chan time.Time) WatchWaitResult {
 	select {
 	case ev := <-wake:
 		return WatchWaitWake{Event: ev}
@@ -111,30 +111,31 @@ func RunWatch(ctx context.Context, p *Processor, params ParamMap, req WatchReque
 	stmtTrunc := shape.Truncated
 	tag := requestTag(ctx)
 	startedAt := sp.now()
-	hasAfter := req.AfterWatermark != ""
-	var wAfter watermark.Pos
-	afterChecked := false
+	var knownAfter opt.Val[watermark.Pos]
 
 	for attempt := 0; attempt <= maxWatchGapRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		p1, err := runWatchPhase1(ctx, sp, targetID, params, req, parsed, page, wAfter, afterChecked)
+		p1, nextAfter, err := runWatchPhase1(ctx, sp, targetID, params, req, parsed, page, knownAfter)
 		if err != nil {
 			return err
 		}
-		if p1.hasAfter {
-			wAfter = p1.wAfter
-			afterChecked = true
+		knownAfter = nextAfter
+		switch res := p1.(type) {
+		case watchPhase1CatalogChanged:
+			return emitWatchChanged(ctx, sp, wreg, targetID, req, res.surviving, WatchOutcomeCatalogChanged{}, res.wNow)
+		case watchPhase1Evaluated:
+			retry, err := runWatchAttempt(ctx, sp, wreg, targetID, req, res, tenantSpec, tag, startedAt, fpText, stmtText, stmtTrunc, knownAfter, attempt)
+			if retry {
+				continue
+			}
+			return err
+		case watchPhase1Reopen:
+			return dberr.Internal(errors.New("watch phase 1 returned unexpected reopen"))
+		default:
+			return dberr.Internal(errors.New("watch phase 1 returned unknown outcome"))
 		}
-		if p1.stage1CatalogChanged {
-			return emitWatchChanged(ctx, sp, wreg, targetID, req, p1.surviving, WatchOutcomeCatalogChanged{}, p1.wNow)
-		}
-		retry, err := runWatchAttempt(ctx, sp, wreg, targetID, req, p1, tenantSpec, tag, startedAt, fpText, stmtText, stmtTrunc, hasAfter, wAfter, attempt)
-		if retry {
-			continue
-		}
-		return err
 	}
 	return dberr.Internal(errors.New("watch registration retry loop exhausted unexpectedly"))
 }
@@ -145,14 +146,13 @@ func runWatchAttempt(
 	wreg WatchRegistry,
 	targetID ids.ShardID,
 	req WatchRequest,
-	p1 watchPhase1Result,
+	p1 watchPhase1Evaluated,
 	tenantSpec opt.Val[WatchTenantSpec],
 	tag opt.Val[ids.Tag],
 	startedAt time.Time,
 	fpText, stmtText string,
 	stmtTrunc bool,
-	hasAfter bool,
-	wAfter watermark.Pos,
+	after opt.Val[watermark.Pos],
 	attempt int,
 ) (retry bool, err error) {
 	if testport.Enabled {
@@ -161,6 +161,7 @@ func runWatchAttempt(
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	wAfter, hasAfter := after.Get()
 	wBase := p1.wNow
 	if hasAfter {
 		wBase = WatchPos{
@@ -200,7 +201,7 @@ func runWatchAttempt(
 	}
 	defer handle.Close()
 
-	if err := checkWatchEvictAndAuthAndFence(sp, req, p1.surviving); err != nil {
+	if err := checkWatchEvictAndAuthAndFence(ctx, sp, req, p1.surviving, wReg); err != nil {
 		return false, err
 	}
 	gapOutcome, shouldRetry := evaluateWatchGap(wreg, targetID, wBase, wReg, p1.record, hasAfter, attempt)
@@ -226,17 +227,22 @@ func runWatchAttempt(
 	defer unreg()
 
 	if !handle.Promote() {
-		ev, woken := handle.TryWake()
+		res := handle.Wait(ctx, nil)
 		handle.Close()
-		if woken {
-			return false, finishWatchWake(ctx, sp, wreg, targetID, req, p1.surviving, ev)
+		switch r := res.(type) {
+		case WatchWaitWake:
+			return false, finishWatchWake(ctx, sp, wreg, targetID, req, p1.surviving, r.Event)
+		case WatchWaitDone:
+			if evErr := watchEvictErr(req); evErr != nil {
+				return false, evErr
+			}
+			return false, r.Err
+		case WatchWaitHeartbeat:
+			return false, dberr.Internal(errors.New("watch received unexpected heartbeat with nil timer"))
 		}
-		if evErr := watchEvictErr(req); evErr != nil {
-			return false, evErr
-		}
-		return false, dberr.New(reasons.LeaderUnavailable, "the watch stopped before it became active")
+		return false, dberr.Internal(errors.New("watch wait returned an unknown result"))
 	}
-	if err := checkWatchEvictAndAuthAndFence(sp, req, p1.surviving); err != nil {
+	if err := checkWatchEvictAndAuthAndFence(ctx, sp, req, p1.surviving, wReg); err != nil {
 		return false, err
 	}
 	wm, err := encodeWatchPos(sp.router, req.Tenant, wReg)
@@ -246,7 +252,7 @@ func runWatchAttempt(
 	if err := req.Send(WatchFrame{State: WatchStateWatching, Watermark: wm}); err != nil {
 		return false, err
 	}
-	return false, waitWatchPhase2(ctx, sp, wreg, targetID, req, p1.surviving, handle)
+	return false, waitWatchPhase2(ctx, sp, wreg, targetID, req, p1.surviving, wReg, handle)
 }
 
 func resolveWatchTargetShard(p *Processor, tn tenant.Key) (*Processor, ids.ShardID, error) {
@@ -272,13 +278,51 @@ func resolveWatchTargetShard(p *Processor, tn tenant.Key) (*Processor, ids.Shard
 	return sp, sh.ID(), nil
 }
 
-type watchPhase1Result struct {
-	wNow                 WatchPos
-	wAfter               watermark.Pos
-	hasAfter             bool
-	stage1CatalogChanged bool
-	record               watchscan.Record
-	surviving            WatchSurvivingTargets
+// watchPhase1Outcome is the sealed outcome of one Phase 1 snapshot evaluation.
+type watchPhase1Outcome interface {
+	watchPhase1Outcome()
+}
+
+type watchPhase1CatalogChanged struct {
+	wNow      WatchPos
+	surviving WatchSurvivingTargets
+}
+
+func (watchPhase1CatalogChanged) watchPhase1Outcome() {}
+
+type watchPhase1Evaluated struct {
+	wNow      WatchPos
+	record    watchscan.Record
+	surviving WatchSurvivingTargets
+}
+
+func (watchPhase1Evaluated) watchPhase1Outcome() {}
+
+type watchPhase1Reopen struct {
+	after  watermark.Pos
+	minLSN logentry.LSN
+}
+
+func (watchPhase1Reopen) watchPhase1Outcome() {}
+
+type watchPhase1Ctx struct {
+	sp       *Processor
+	targetID ids.ShardID
+	req      WatchRequest
+	parsed   *syntax.Parsed
+	qAST     *syntax.Query
+	page     exec.PageRequest
+}
+
+type watchPhase1Snap struct {
+	q         *multiview.SingleView
+	cp        plancache.Cached
+	bindErr   error
+	s         *snapshots.Handle
+	sharedLSN opt.Val[logentry.LSN]
+	sLSN      logentry.LSN
+	sCatVer   logentry.LSN
+	after     opt.Val[watermark.Pos]
 }
 
 type watchDiscardRows struct{}
@@ -294,22 +338,19 @@ func runWatchPhase1(
 	req WatchRequest,
 	parsed *syntax.Parsed,
 	page exec.PageRequest,
-	knownAfter watermark.Pos,
-	afterChecked bool,
-) (watchPhase1Result, error) {
+	knownAfter opt.Val[watermark.Pos],
+) (watchPhase1Outcome, opt.Val[watermark.Pos], error) {
 	release, err := beginQuerySlot(sp.slots, slotgate.Counted)
 	if err != nil {
-		return watchPhase1Result{}, err
+		return nil, knownAfter, err
 	}
 	defer release()
 	if err := sp.catchUpCatalog(ctx, targetID); err != nil {
-		return watchPhase1Result{}, err
+		return nil, knownAfter, err
 	}
-	hasAfter := req.AfterWatermark != ""
-	wAfter := knownAfter
-	checked := afterChecked
+	after := knownAfter
 	var minLSN logentry.LSN
-	if hasAfter && checked {
+	if wAfter, hasAfter := after.Get(); hasAfter {
 		if wAfter.ShardMapEpoch == sp.router.ShardMapEpoch() {
 			minLSN = wAfter.LSN
 		}
@@ -319,23 +360,31 @@ func runWatchPhase1(
 	}
 	qAST, ok := parsed.Statement.(*syntax.Query)
 	if !ok {
-		return watchPhase1Result{}, dberr.New(reasons.InvalidRequest, "Watch only accepts SELECT statements")
+		return nil, after, dberr.New(reasons.InvalidRequest, "Watch only accepts SELECT statements")
+	}
+	p1c := watchPhase1Ctx{
+		sp:       sp,
+		targetID: targetID,
+		req:      req,
+		parsed:   parsed,
+		qAST:     qAST,
+		page:     page,
 	}
 	for {
 		s, err := sp.sharedRefs.TenantSnapshot(ctx, req.Tenant, minLSN)
 		if err != nil {
-			return watchPhase1Result{}, err
+			return nil, after, err
 		}
 		var shared *snapshots.Handle
 		if sp.sharedRefs.IsTenantShard() {
 			s, shared, err = sp.sharedRefs.Align(ctx, req.Tenant, s, minLSN, func(sn *snapshots.Handle) (bool, error) {
-				if hasAfter && checked && wAfter.RefLSN.IsSome() {
+				if wAfter, hasAfter := after.Get(); hasAfter && wAfter.RefLSN.IsSome() {
 					return true, nil
 				}
 				return sharedrefs.StmtReferences(parsed.Statement, sn)
 			})
 			if err != nil {
-				return watchPhase1Result{}, err
+				return nil, after, err
 			}
 		}
 		sLSN, sCatVer, sharedLSN := s.LSN(), s.CatalogVersion(), sharedHandleLSN(shared)
@@ -352,157 +401,119 @@ func runWatchPhase1(
 			Paginated: page.Size > 0,
 		}, nil)
 
-		res, reopen, runErr := finishWatchPhase1On(ctx, sp, targetID, params, req, parsed, qAST, q, cp, bindErr, page, s, sharedLSN, sLSN, sCatVer, hasAfter, &wAfter, &checked, &minLSN)
+		res, nextAfter, runErr := finishWatchPhase1On(ctx, p1c, params, watchPhase1Snap{
+			q:         q,
+			cp:        cp,
+			bindErr:   bindErr,
+			s:         s,
+			sharedLSN: sharedLSN,
+			sLSN:      sLSN,
+			sCatVer:   sCatVer,
+			after:     after,
+		})
 		if cerr := q.Close(); cerr != nil {
-			return watchPhase1Result{}, errors.Join(runErr, cerr)
+			return nil, nextAfter, errors.Join(runErr, cerr)
 		}
 		if runErr != nil {
-			return watchPhase1Result{}, runErr
+			return nil, nextAfter, runErr
 		}
-		if reopen {
+		after = nextAfter
+		if reopen, isReopen := res.(watchPhase1Reopen); isReopen {
+			minLSN = reopen.minLSN
 			continue
 		}
-		return res, nil
+		return res, after, nil
 	}
 }
 
-func finishWatchPhase1On(
-	ctx context.Context,
-	sp *Processor,
-	targetID ids.ShardID,
-	params ParamMap,
-	req WatchRequest,
-	parsed *syntax.Parsed,
-	qAST *syntax.Query,
-	q *multiview.SingleView,
-	cp plancache.Cached,
-	bindErr error,
-	page exec.PageRequest,
-	s *snapshots.Handle,
-	sharedLSN opt.Val[logentry.LSN],
-	sLSN, sCatVer logentry.LSN,
-	hasAfter bool,
-	wAfter *watermark.Pos,
-	checked *bool,
-	minLSN *logentry.LSN,
-) (watchPhase1Result, bool, error) {
-	checkAfter := func() (bool, error) {
-		wb, pos, werr := enforceWatermark(ctx, sp, targetID, sp.journal, req.Tenant, req.AfterWatermark, "after_watermark")
+func finishWatchPhase1On(ctx context.Context, p1c watchPhase1Ctx, params ParamMap, snap watchPhase1Snap) (watchPhase1Outcome, opt.Val[watermark.Pos], error) {
+	sp, req, q := p1c.sp, p1c.req, snap.q
+	if err := sp.auth.query(q.AuthSnapshot, req.Cap, q.Tenant(), p1c.parsed.Statement.Kind(), snap.cp.Bound); err != nil {
+		return nil, snap.after, err
+	}
+	if err := sp.admitRead(snap.s.Get, req.Tenant, req.Fence); err != nil {
+		return nil, snap.after, err
+	}
+	after := snap.after
+	if req.AfterWatermark != "" && !after.IsSome() {
+		wb, pos, werr := enforceWatermark(ctx, sp, p1c.targetID, sp.journal, req.Tenant, req.AfterWatermark, "after_watermark")
 		if werr != nil {
-			return false, werr
+			return nil, after, werr
 		}
-		*wAfter = pos
-		*checked = true
-		*minLSN = wb.minLSN
+		after = opt.Some(pos)
 		refLSN, hasRef := wb.refLSN.Get()
-		if sLSN < wb.minLSN || sCatVer < wb.minCatVer || (hasRef && sp.sharedRefs.IsTenantShard() && (!sharedLSN.IsSome() || mustGet(sharedLSN) < refLSN)) {
-			return true, nil
-		}
-		return false, nil
-	}
-	if err := sp.auth.query(q.AuthSnapshot, req.Cap, q.Tenant(), parsed.Statement.Kind(), cp.Bound); err != nil {
-		return watchPhase1Result{}, false, err
-	}
-	if hasAfter && !*checked && bindErr != nil {
-		reopen, werr := checkAfter()
-		if werr != nil {
-			if ferr := sp.admitRead(s.Get, req.Tenant, req.Fence); ferr != nil {
-				return watchPhase1Result{}, false, ferr
-			}
-			return watchPhase1Result{}, false, werr
-		}
-		if reopen {
-			return watchPhase1Result{}, true, nil
+		if snap.sLSN < wb.minLSN || snap.sCatVer < wb.minCatVer || (hasRef && sp.sharedRefs.IsTenantShard() && (!snap.sharedLSN.IsSome() || mustGet(snap.sharedLSN) < refLSN)) {
+			return watchPhase1Reopen{after: pos, minLSN: wb.minLSN}, after, nil
 		}
 	}
 	wNow := WatchPos{
-		LSN:            sLSN,
-		RefLSN:         sharedLSN,
-		CatalogVersion: ids.CatalogVersion(sCatVer),
+		LSN:            snap.sLSN,
+		RefLSN:         snap.sharedLSN,
+		CatalogVersion: ids.CatalogVersion(snap.sCatVer),
 		ShardMapEpoch:  sp.router.ShardMapEpoch(),
 	}
-	if hasAfter && *checked && sCatVer > logentry.LSN(wAfter.CatalogVersion) && isWatchObjectNotFound(bindErr) {
-		survivingReqs, serr := watchscan.SurvivingSelectPrivileges(qAST, q.Catalog(), req.Tenant)
+	if wAfter, hasAfter := after.Get(); hasAfter && snap.sCatVer > logentry.LSN(wAfter.CatalogVersion) && isWatchObjectNotFound(snap.bindErr) {
+		survivingReqs, serr := watchscan.SurvivingSelectPrivileges(p1c.qAST, q.Catalog(), req.Tenant)
 		if serr != nil {
-			return watchPhase1Result{}, false, serr
+			return nil, after, serr
 		}
 		if err := authorizeWatchPrivileges(sp, q.AuthSnapshot, req.Cap, req.Tenant, survivingReqs); err != nil {
-			return watchPhase1Result{}, false, err
+			return nil, after, err
 		}
-		if err := sp.admitRead(s.Get, req.Tenant, req.Fence); err != nil {
-			return watchPhase1Result{}, false, err
-		}
-		if err := bind.CheckRawWatchability(qAST); err != nil {
-			return watchPhase1Result{}, false, err
+		if err := bind.CheckRawWatchability(p1c.qAST); err != nil {
+			return nil, after, err
 		}
 		if _, rerr := requireDatabaseID(sp.router); rerr != nil {
-			return watchPhase1Result{}, false, rerr
+			return nil, after, rerr
 		}
 		surviving, rerr := resolveWatchTargets(q.Catalog(), survivingReqs)
 		if rerr != nil {
-			return watchPhase1Result{}, false, rerr
+			return nil, after, rerr
 		}
-		return watchPhase1Result{
-			wNow:                 wNow,
-			wAfter:               *wAfter,
-			hasAfter:             hasAfter,
-			stage1CatalogChanged: true,
-			surviving:            surviving,
-		}, false, nil
-	}
-	if err := sp.admitRead(s.Get, req.Tenant, req.Fence); err != nil {
-		return watchPhase1Result{}, false, err
-	}
-	if hasAfter && !*checked {
-		reopen, werr := checkAfter()
-		if reopen || werr != nil {
-			return watchPhase1Result{}, reopen, werr
-		}
+		return watchPhase1CatalogChanged{wNow: wNow, surviving: surviving}, after, nil
 	}
 	if _, rerr := requireDatabaseID(sp.router); rerr != nil {
-		return watchPhase1Result{}, false, rerr
+		return nil, after, rerr
 	}
-	if bindErr != nil {
-		if isWatchUnimplemented(bindErr) {
-			if werr := bind.CheckRawWatchability(qAST); werr != nil {
-				return watchPhase1Result{}, false, werr
+	if snap.bindErr != nil {
+		if isWatchUnimplemented(snap.bindErr) {
+			if werr := bind.CheckRawWatchability(p1c.qAST); werr != nil {
+				return nil, after, werr
 			}
 		}
-		return watchPhase1Result{}, false, bindErr
+		return nil, after, snap.bindErr
 	}
-	if err := cp.Bound.Watchability.Err(); err != nil {
-		return watchPhase1Result{}, false, err
+	if err := snap.cp.Bound.Watchability.Err(); err != nil {
+		return nil, after, err
 	}
-	values, err := boundParamValues(params)(cp.Bound.Params, cp.Bound.Optionals)
+	values, err := boundParamValues(params)(snap.cp.Bound.Params, snap.cp.Bound.Optionals)
 	if err != nil {
-		return watchPhase1Result{}, false, err
+		return nil, after, err
 	}
 	st, err := sp.statement(q.Account())
 	if err != nil {
-		return watchPhase1Result{}, false, err
+		return nil, after, err
 	}
 	rec := watchscan.NewRecorder(q.Catalog(), sp.sharedRefs.IsTenantShard())
-	if err := rec.RecordCatalogRefs(cp.Bound.CatalogRefs); err != nil {
-		return watchPhase1Result{}, false, err
+	if err := rec.RecordCatalogRefs(snap.cp.Bound.CatalogRefs); err != nil {
+		return nil, after, err
 	}
 	runTx := exec.RecordedReadOnly(q, rec)
-	if cp.Crossed {
-		runTx = exec.RecordedReadOnly(crossedRead{SingleView: q, tn: cp.Filler}, rec)
+	if snap.cp.Crossed {
+		runTx = exec.RecordedReadOnly(crossedRead{SingleView: q, tn: snap.cp.Filler}, rec)
 	}
-	if _, err := exec.StreamPage(runTx, st, cp.Bound.Plan, values, sp.lead, page, watchDiscardRows{}); err != nil {
-		return watchPhase1Result{}, false, err
+	if _, err := exec.StreamPage(runTx, st, snap.cp.Bound.Plan, values, sp.lead, p1c.page, watchDiscardRows{}); err != nil {
+		return nil, after, err
 	}
-	surviving, err := resolveWatchTargets(q.Catalog(), cp.Bound.Privileges)
+	surviving, err := resolveWatchTargets(q.Catalog(), snap.cp.Bound.Privileges)
 	if err != nil {
-		return watchPhase1Result{}, false, err
+		return nil, after, err
 	}
-	return watchPhase1Result{
+	return watchPhase1Evaluated{
 		wNow:      wNow,
-		wAfter:    *wAfter,
-		hasAfter:  hasAfter,
 		record:    rec.Record(),
 		surviving: surviving,
-	}, false, nil
+	}, after, nil
 }
 
 func mustGet[T any](v opt.Val[T]) T {
@@ -583,6 +594,7 @@ func waitWatchPhase2(
 	targetID ids.ShardID,
 	req WatchRequest,
 	surviving WatchSurvivingTargets,
+	wReg WatchPos,
 	handle WatchHandle,
 ) error {
 	hb := clock.NewElapsedTimer(WatchHeartbeatInterval)
@@ -595,7 +607,7 @@ func waitWatchPhase2(
 			if ev, woken := handle.TryWake(); woken {
 				return finishWatchWake(ctx, sp, wreg, targetID, req, surviving, ev)
 			}
-			if err := checkWatchEvictAndAuthAndFence(sp, req, surviving); err != nil {
+			if err := checkWatchEvictAndAuthAndFence(ctx, sp, req, surviving, wReg); err != nil {
 				return err
 			}
 			if err := req.Send(WatchFrame{State: WatchStateHeartbeat}); err != nil {
@@ -650,7 +662,7 @@ func emitWatchChanged(
 	outcome WatchOutcome,
 	pos WatchPos,
 ) error {
-	if err := checkWatchEvictAndAuthAndFence(sp, req, surviving); err != nil {
+	if err := checkWatchEvictAndAuthAndFence(ctx, sp, req, surviving, pos); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -660,8 +672,11 @@ func emitWatchChanged(
 	if err != nil {
 		return err
 	}
+	if err := req.Send(WatchFrame{State: WatchStateChanged, Watermark: wm}); err != nil {
+		return err
+	}
 	wreg.RecordEvent(targetID, outcome)
-	return req.Send(WatchFrame{State: WatchStateChanged, Watermark: wm})
+	return nil
 }
 
 func encodeWatchPos(r ShardRouter, tn tenant.Key, pos WatchPos) (string, error) {

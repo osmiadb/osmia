@@ -125,7 +125,6 @@ type WatchSpec struct {
 	Statement          string
 	StatementTruncated bool
 	Evict              func(error)
-	ReleaseSlot        func()
 }
 
 // WatchHandle is the caller-side handle for one registered Watch.

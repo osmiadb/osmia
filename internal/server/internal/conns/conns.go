@@ -40,6 +40,10 @@
 //     tightens writeDeadline if an earlier deadline is requested (for example
 //     Evict tightening a longer send timeout down to EvictWriteGrace) and
 //     never loosens an already-armed deadline or passes a past deadline.
+//   - Handler wraps each request's ResponseWriter in flushErrWriter so errors
+//     returned by FlushError (such as HTTP/2 write timeouts) are preserved
+//     even when callers invoke http.Flusher.Flush; Stream.TakeFlushErr returns
+//     and clears the joined recorded errors.
 //   - Stream.kind holds the sealed *txState, *consumeState, *cloneState, or
 //     *watchState variant, keeping stopCause solely on *consumeState,
 //     *cloneState, and *watchState. Stream.BeginSend (and BeginSendWithTimeout)
@@ -317,13 +321,43 @@ func (s *Stream) EndSend(sendErr error) error {
 	return derr
 }
 
+// TakeFlushErr returns and clears the joined FlushError values captured by
+// Handler's ResponseWriter wrapper for s's request.
+func (s *Stream) TakeFlushErr() error {
+	if s.req == nil {
+		return nil
+	}
+	s.cs.mu.Lock()
+	err := s.req.flushErr
+	s.req.flushErr = nil
+	s.cs.mu.Unlock()
+	return err
+}
+
 // request is a request in progress.
 type request struct {
 	// cancel ends the context of the request.
-	cancel context.CancelFunc
-	rc     *http.ResponseController
-	state  requestState
-	done   bool
+	cancel   context.CancelFunc
+	rc       *http.ResponseController
+	state    requestState
+	flushErr error
+	done     bool
+}
+
+type flushErrWriter struct {
+	http.ResponseWriter
+	cs  *Conns
+	req *request
+}
+
+func (w *flushErrWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *flushErrWriter) Flush() {
+	if err := w.req.rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		w.cs.mu.Lock()
+		w.req.flushErr = errors.Join(w.req.flushErr, err)
+		w.cs.mu.Unlock()
+	}
 }
 
 // The keys of the values that Conns puts in the contexts of a connection
@@ -385,7 +419,7 @@ func (cs *Conns) Handler(next http.Handler) http.Handler {
 		c, _ := ctx.Value(connKey{}).(net.Conn)
 		cs.add(c, req)
 		defer cs.remove(c, req)
-		next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, requestKey{}, req)))
+		next.ServeHTTP(&flushErrWriter{ResponseWriter: w, cs: cs, req: req}, r.WithContext(context.WithValue(ctx, requestKey{}, req)))
 	})
 }
 

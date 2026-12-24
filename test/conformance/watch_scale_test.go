@@ -16,6 +16,7 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/testkit/procrunner"
@@ -127,11 +128,23 @@ func TestWatchScale10000AndStalledZeroWindowOLTPIsolation(t *testing.T) {
 		t.Fatalf("failed opening 10,000 watches (reached %d, ready=%t): %v", watching.Load(), ready, openErr)
 	}
 
-	// Verify osmia_watches_active sums to 10,000 across shards and 10,001st Watch fails with SERVER_BUSY (limit="watches_in_progress").
+	// Verify osmia_watches_active sums to 10,000 across shards, Phase 2 holds
+	// zero QUERY slots and zero snapshots, and 10,001st Watch fails with
+	// SERVER_BUSY (limit="watches_in_progress").
 	if got := watchActiveTotal(t, s); got != numWatches {
 		cancel()
 		_ = w.Wait()
 		t.Fatalf("osmia_watches_active sum = %v, want %d", got, numWatches)
+	}
+	if got := queriesActive(t, s, "QUERY"); got != 0 {
+		cancel()
+		_ = w.Wait()
+		t.Fatalf(`osmia_queries_active{kind="QUERY"} with 10,000 parked watches = %v, want 0`, got)
+	}
+	if got := gauge(t, s, "osmia_snapshot_oldest_age_seconds"); got != 0 {
+		cancel()
+		_ = w.Wait()
+		t.Fatalf("osmia_snapshot_oldest_age_seconds with 10,000 parked watches = %v, want 0", got)
 	}
 	busyOut := watchOutcome(t, admin, &osmiav1.WatchRequest{Sql: "SELECT id, v FROM watched WHERE id = 0"})
 	wantError(t, "10,001st Watch", busyOut, connect.CodeResourceExhausted, "SERVER_BUSY", map[string]string{"limit": "watches_in_progress"})
@@ -175,14 +188,25 @@ func TestWatchScale10000AndStalledZeroWindowOLTPIsolation(t *testing.T) {
 		t.Fatalf("osmia_watches_active did not return to 0, got %v", watchActiveTotal(t, s))
 	}
 
-	// Verify a stalled zero-window raw HTTP/2 Watch client releases its slot without starving OLTP.
-	stalledConn, err := dialZeroWindowWatch(s.addr, "SELECT id, v FROM watched WHERE id = 1")
+	// Verify a stalled zero-window raw HTTP/2 Watch client releases its slot
+	// after a post-dequeue CHANGED send stalls without starving OLTP, and a new
+	// Watch opens cleanly afterwards.
+	stalledConn, err := dialPostDequeueStalledWatch(s.addr, "SELECT id, v FROM watched WHERE id = 1")
 	if err != nil {
-		t.Fatalf("dialZeroWindowWatch: %v", err)
+		t.Fatalf("dialPostDequeueStalledWatch: %v", err)
 	}
 	defer func() { _ = stalledConn.Close() }()
 	if !procrunner.Until(5*time.Second, func() bool { return watchActiveTotal(t, s) >= 1 }) {
 		t.Fatalf("stalled zero-window Watch did not register; osmia_watches_active=%v", watchActiveTotal(t, s))
+	}
+	// Dequeue the stalled Watch via UPDATE so CHANGED blocks inside server Send.
+	if out := admin.executeTx(t, &osmiav1.ExecuteTxRequest{
+		Steps: []*osmiav1.SqlStep{sqlStep("UPDATE watched SET v = 2 WHERE id = 1")},
+	}); out.code != 0 {
+		t.Fatalf("dequeue UPDATE id=1: %s", out)
+	}
+	if !procrunner.Until(5*time.Second, func() bool { return watchActiveTotal(t, s) == 0 }) {
+		t.Fatalf("dequeued zero-window Watch did not leave osmia_watches_active; got=%v", watchActiveTotal(t, s))
 	}
 	// OLTP write still succeeds immediately while the zero-window client blocks server Send.
 	if out := admin.executeTx(t, &osmiav1.ExecuteTxRequest{
@@ -190,10 +214,82 @@ func TestWatchScale10000AndStalledZeroWindowOLTPIsolation(t *testing.T) {
 	}); out.code != 0 {
 		t.Fatalf("OLTP write with zero-window Watch stalled: %s", out)
 	}
-	// After watchSendTimeout (10s), the server aborts the stalled Watch and frees its slot.
-	if !procrunner.Until(25*time.Second, func() bool { return watchActiveTotal(t, s) == 0 }) {
-		t.Fatalf("stalled zero-window Watch did not release slot after write timeout; osmia_watches_active=%v", watchActiveTotal(t, s))
+	// Wait for the server to abort the stalled post-dequeue CHANGED send with DEADLINE_EXCEEDED.
+	if !procrunner.Until(15*time.Second, func() bool { return watchRPCCodeCount(t, s, "DEADLINE_EXCEEDED") >= 1 }) {
+		_ = stalledConn.SetReadDeadline((clock.Real{}).Now().Add(200 * time.Millisecond))
+		buf := make([]byte, 256)
+		extra, _ := stalledConn.Read(buf)
+		t.Fatalf("stalled post-dequeue CHANGED Watch did not finish with DEADLINE_EXCEEDED; extra_bytes=%d hex=%x rpc=%v watch_events=%v active=%v",
+			extra, buf[:extra],
+			endpointsScrape(t, s)["osmia_rpc_requests_total"].GetMetric(),
+			endpointsScrape(t, s)["osmia_watch_events_total"].GetMetric(),
+			watchActiveTotal(t, s))
 	}
+	// Timed-out CHANGED must not increment osmia_watch_events_total (still 500).
+	if got := watchEventsTotal(t, s); got != 500 {
+		t.Fatalf("osmia_watch_events_total after stalled post-dequeue CHANGED timeout = %v, want 500", got)
+	}
+	// Verify slot recovery: a fresh Watch opens and receives CHANGED cleanly after the stalled client times out.
+	wRec, stRec := openWatch(t, t.Context(), admin, &osmiav1.WatchRequest{Sql: "SELECT id, v FROM watched WHERE id = 2"})
+	if wRec.GetState() != osmiav1.WatchState_WATCH_STATE_WATCHING {
+		t.Fatalf("recovery Watch first frame = %+v, want WATCHING", wRec)
+	}
+	if out := admin.executeTx(t, &osmiav1.ExecuteTxRequest{
+		Steps: []*osmiav1.SqlStep{sqlStep("UPDATE watched SET v = 3 WHERE id = 2")},
+	}); out.code != 0 {
+		t.Fatalf("recovery UPDATE id=2: %s", out)
+	}
+	lastRec, outRec := awaitWatchEnd(t, stRec)
+	if outRec.code != 0 || lastRec.GetState() != osmiav1.WatchState_WATCH_STATE_CHANGED {
+		t.Fatalf("recovery Watch end = (%+v, %s), want OK CHANGED", lastRec, outRec)
+	}
+	if got := watchActiveTotal(t, s); got != 0 {
+		t.Fatalf("osmia_watches_active after recovery Watch = %v, want 0", got)
+	}
+}
+
+func queriesActive(t *testing.T, s *osmiaServer, kind string) float64 {
+	t.Helper()
+	var total float64
+	for _, m := range endpointsScrape(t, s)["osmia_queries_active"].GetMetric() {
+		for _, lp := range m.GetLabel() {
+			if lp.GetName() == "kind" && lp.GetValue() == kind && m.GetGauge() != nil {
+				total += m.GetGauge().GetValue()
+			}
+		}
+	}
+	return total
+}
+
+func watchRPCCodeCount(t *testing.T, s *osmiaServer, code string) float64 {
+	t.Helper()
+	var total float64
+	for _, m := range endpointsScrape(t, s)["osmia_rpc_requests_total"].GetMetric() {
+		var isWatch, isCode bool
+		for _, lp := range m.GetLabel() {
+			if lp.GetName() == "method" && lp.GetValue() == "Watch" {
+				isWatch = true
+			}
+			if lp.GetName() == "grpc_code" && lp.GetValue() == code {
+				isCode = true
+			}
+		}
+		if isWatch && isCode && m.GetCounter() != nil {
+			total += m.GetCounter().GetValue()
+		}
+	}
+	return total
+}
+
+func watchEventsTotal(t *testing.T, s *osmiaServer) float64 {
+	t.Helper()
+	var sum float64
+	for _, m := range endpointsScrape(t, s)["osmia_watch_events_total"].GetMetric() {
+		if m.GetCounter() != nil {
+			sum += m.GetCounter().GetValue()
+		}
+	}
+	return sum
 }
 
 func watchActiveTotal(t *testing.T, s *osmiaServer) float64 {
@@ -207,7 +303,11 @@ func watchActiveTotal(t *testing.T, s *osmiaServer) float64 {
 	return sum
 }
 
-func dialZeroWindowWatch(addr, sql string) (net.Conn, error) {
+// dialPostDequeueStalledWatch opens a raw HTTP/2 Watch stream with the default
+// window so the initial WATCHING frame arrives, then sets INITIAL_WINDOW_SIZE
+// to 0 and waits for the server's SETTINGS ACK so the subsequent CHANGED frame
+// blocks inside HTTP/2 flow control on the server.
+func dialPostDequeueStalledWatch(addr, sql string) (net.Conn, error) {
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
 		return nil, err
@@ -216,11 +316,7 @@ func dialZeroWindowWatch(addr, sql string) (net.Conn, error) {
 		_ = conn.Close()
 		return nil, err
 	}
-	// SETTINGS with INITIAL_WINDOW_SIZE (0x4) = 0.
-	settingsPayload := make([]byte, 6)
-	binary.BigEndian.PutUint16(settingsPayload[0:2], 0x4)
-	binary.BigEndian.PutUint32(settingsPayload[2:6], 0)
-	if err := writeH2Frame(conn, 0x4, 0, 0, settingsPayload); err != nil {
+	if err := writeH2Frame(conn, 0x4, 0, 0, nil); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -247,7 +343,72 @@ func dialZeroWindowWatch(addr, sql string) (net.Conn, error) {
 		_ = conn.Close()
 		return nil, err
 	}
-	return conn, nil
+	if err := conn.SetReadDeadline((clock.Real{}).Now().Add(10 * time.Second)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	gotWatching := false
+	sentZero := false
+	for {
+		typ, flags, streamID, payload, rerr := readH2Frame(conn)
+		if rerr != nil {
+			_ = conn.Close()
+			return nil, rerr
+		}
+		if typ == 0x4 && flags&0x1 == 0 { // server SETTINGS -> ACK
+			if err := writeH2Frame(conn, 0x4, 0x1, 0, nil); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			continue
+		}
+		if typ == 0x0 && streamID == 1 && len(payload) > 0 && !gotWatching {
+			gotWatching = true
+			settingsPayload := make([]byte, 6)
+			binary.BigEndian.PutUint16(settingsPayload[0:2], 0x4)
+			binary.BigEndian.PutUint32(settingsPayload[2:6], 0)
+			if err := writeH2Frame(conn, 0x4, 0, 0, settingsPayload); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			sentZero = true
+			continue
+		}
+		if typ == 0x4 && flags&0x1 != 0 && sentZero {
+			_ = conn.SetReadDeadline(time.Time{})
+			return conn, nil
+		}
+	}
+}
+
+func readH2Frame(conn net.Conn) (typ, flags byte, streamID uint32, payload []byte, err error) {
+	var hdr [9]byte
+	if _, err := readFull(conn, hdr[:]); err != nil {
+		return 0, 0, 0, nil, err
+	}
+	n := int(hdr[0])<<16 | int(hdr[1])<<8 | int(hdr[2])
+	typ = hdr[3]
+	flags = hdr[4]
+	streamID = binary.BigEndian.Uint32(hdr[5:9]) & 0x7fffffff
+	if n > 0 {
+		payload = make([]byte, n)
+		if _, err := readFull(conn, payload); err != nil {
+			return 0, 0, 0, nil, err
+		}
+	}
+	return typ, flags, streamID, payload, nil
+}
+
+func readFull(conn net.Conn, buf []byte) (int, error) {
+	off := 0
+	for off < len(buf) {
+		n, err := conn.Read(buf[off:])
+		off += n
+		if err != nil {
+			return off, err
+		}
+	}
+	return off, nil
 }
 
 func writeH2Frame(conn net.Conn, typ, flags byte, streamID uint32, payload []byte) error {

@@ -1620,3 +1620,51 @@ func TestStopWaitsForNormalRequestAfterWatchExits(t *testing.T) {
 		}
 	})
 }
+
+type failingFlushWriter struct {
+	http.ResponseWriter
+	errs []error
+}
+
+func (w *failingFlushWriter) FlushError() error {
+	if len(w.errs) == 0 {
+		return nil
+	}
+	err := w.errs[0]
+	w.errs = w.errs[1:]
+	return err
+}
+
+func TestFlushErrWriterCapturesAndClearsFirstError(t *testing.T) {
+	first := os.ErrDeadlineExceeded
+	second := errors.New("later flush error")
+	base := &failingFlushWriter{
+		ResponseWriter: &failingDeadlineWriter{header: http.Header{}},
+		errs:           []error{first, second},
+	}
+	cs := New(testNow)
+	var got1, got2 error
+	cs.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, st, _, err := cs.AttachWatch(r.Context(), errors.New("stop"))
+		if err != nil {
+			t.Errorf("AttachWatch: %v", err)
+			return
+		}
+		defer st.Cancel(nil)
+		fl, ok := w.(http.Flusher)
+		if !ok {
+			t.Error("Handler ResponseWriter does not implement http.Flusher")
+			return
+		}
+		fl.Flush()
+		fl.Flush()
+		got1 = st.TakeFlushErr()
+		got2 = st.TakeFlushErr()
+	})).ServeHTTP(base, httptestRequest(t))
+	if !errors.Is(got1, first) || !errors.Is(got1, second) {
+		t.Fatalf("first TakeFlushErr = %v, want errors.Join(%v, %v)", got1, first, second)
+	}
+	if got2 != nil {
+		t.Fatalf("second TakeFlushErr = %v, want nil", got2)
+	}
+}

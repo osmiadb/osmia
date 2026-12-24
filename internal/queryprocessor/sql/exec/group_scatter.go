@@ -109,12 +109,17 @@ func plainOpt(x opt.Val[bind.EvalExpr]) bool {
 // whose part fails.
 func (ge *groupExecutor) groupShards(n *plan.Group, env *bind.Env, views []ShardView, mergers []bind.Merger, all *groups) error {
 	parts := make([]groups, len(views))
+	accts := make([]*account.Statement, len(views))
 	errs := make([]error, len(views))
 	background.ForkJoin(len(views), func(i int) {
 		sr, senv := onShard(views[i], ge.lead, ge.excludingFenced, env)
+		accts[i] = sr.acct
 		parts[i] = newGroups(sr.acct)
 		errs[i] = errors.Join(sr.groups.feed(n, senv, nil, &parts[i]), sr.cursors.close())
 	})
+	for _, acct := range accts {
+		ge.acct.MergeShard(acct)
+	}
 	for _, err := range errs {
 		if err != nil {
 			return err
@@ -210,13 +215,18 @@ func scanOf(n plan.Node) *plan.Scan {
 func (se *sortExecutor) topShards(n *plan.Sort, k int64, env *bind.Env, views []ShardView, scope *account.Statement) ([]held, error) {
 	parts := make([][]held, len(views))
 	sizes := make([][]int, len(views))
+	accts := make([]*account.Statement, len(views))
 	errs := make([]error, len(views))
 	background.ForkJoin(len(views), func(i int) {
 		sr, senv := onShard(views[i], se.lead, se.excludingFenced, env)
+		accts[i] = sr.acct
 		var err error
 		parts[i], sizes[i], err = sr.sorts.topRows(n, k, senv, nil, sr.acct.Scope())
 		errs[i] = errors.Join(err, sr.cursors.close())
 	})
+	for _, acct := range accts {
+		se.acct.MergeShard(acct)
+	}
 	for _, err := range errs {
 		if err != nil {
 			return nil, err

@@ -1,12 +1,18 @@
 package exec
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
@@ -114,4 +120,213 @@ func groupRows(v func(i int) types.Value) [][]types.Value {
 		rows[i] = []types.Value{types.Int64Value(int64(i + 1)), types.Int64Value(int64(i % 64)), v(i)}
 	}
 	return rows
+}
+
+func sortNode(t *testing.T, tx *pageTestTxn, sql string) (*plan.Sort, int64) {
+	t.Helper()
+	n := planSQL(t, tx, sql, nil, false).(*plan.Select).Root
+	var k int64
+	for {
+		switch cur := n.(type) {
+		case *plan.Limit:
+			expr, ok := cur.Limit.Get()
+			if !ok {
+				t.Fatalf("expected LIMIT expression on %s", sql)
+			}
+			v, err := expr.Eval(nil, &bind.Env{Work: account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			k = v.AsInt64()
+			n = cur.Input
+		case *plan.Sort:
+			return cur, k
+		default:
+			n = cur.Inputs()[0]
+		}
+	}
+}
+
+func tenantedShardTable(t *testing.T, rows [][]types.Value, shard func(int) int) (*pageTestTxn, []*pageTestTxn) {
+	t.Helper()
+	tbl := catalog.NewTable(41)
+	for _, c := range []catalog.Column{
+		{Name: "tn", Type: typestest.Tenant(types.Of(types.String))},
+		{Name: "id", Type: types.Of(types.Int64)},
+		{Name: "k", Type: types.Of(types.Int64)},
+		{Name: "s", Type: types.Of(types.String)},
+	} {
+		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tbl.TenantColumn, tbl.TenantType = 1, typestest.TenantTypeID
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{2}); err != nil {
+		t.Fatal(err)
+	}
+	all := newPageTestTxn(oneTable{t: tbl})
+	parts := []*pageTestTxn{newPageTestTxn(oneTable{t: tbl}), newPageTestTxn(oneTable{t: tbl})}
+	for i, vals := range rows {
+		at := codec.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+		at.Tenant = tenantKey(t, vals[0].AsString())
+		k, v, err := at.EncodeRow(vals)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := all.Put(k, v); err != nil {
+			t.Fatal(err)
+		}
+		if err := parts[shard(i)].Put(k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return all, parts
+}
+
+func TestGroupShardsAndTopShardsMergeStatementCounters(t *testing.T) {
+	// 1. groupShards: ScannedBytes and MaxValueBytes match 1-shard execution.
+	rows40 := make([][]types.Value, 40)
+	for i := range rows40 {
+		rows40[i] = []types.Value{types.Int64Value(int64(i + 1)), types.Int64Value(int64(i % 4)), types.StringValue("val")}
+	}
+	allG, partsG := shardTable(t, []catalog.Column{{Name: "k", Type: types.Of(types.Int64)}, {Name: "s", Type: types.Of(types.String)}}, rows40, 2, func(i int) int { return i / 20 })
+	gSQL := "SELECT k, count(*) AS c FROM t WHERE s || 'zzzzzzzz' != 'q' GROUP BY k"
+	g := groupNode(t, allG, gSQL)
+	runG := func(views []ShardView) (*account.Statement, error) {
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+		r := newIsolatedRun(Transactional(allG), acct, &pageTestLeader{}, nil, nil, newTableCache(allG.Tenant()), false)
+		env := &bind.Env{Work: acct, Queries: testQueriesOf(r)}
+		scope := acct.Scope()
+		defer scope.Release()
+		groups := newGroups(scope)
+		if views == nil {
+			return acct, r.groups.feed(g, env, nil, &groups)
+		}
+		mergers := make([]bind.Merger, len(g.Aggregates))
+		for j, a := range g.Aggregates {
+			m, ok := a.Merger()
+			if !ok {
+				t.Fatalf("aggregate %d not mergeable", j)
+			}
+			mergers[j] = m
+		}
+		return acct, r.groups.groupShards(g, env, views, mergers, &groups)
+	}
+	wantG, err := runG(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotG, err := runG(viewsOf(t, partsG))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wantG.ScannedBytes() == 0 || gotG.ScannedBytes() != wantG.ScannedBytes() {
+		t.Errorf("groupShards ScannedBytes() = %d, want %d (> 0)", gotG.ScannedBytes(), wantG.ScannedBytes())
+	}
+	if wantG.MaxValueBytes() == 0 || gotG.MaxValueBytes() != wantG.MaxValueBytes() {
+		t.Errorf("groupShards MaxValueBytes() = %d, want %d (> 0)", gotG.MaxValueBytes(), wantG.MaxValueBytes())
+	}
+
+	// 2. groupShards error path still merges shard counters before returning error.
+	errRows := make([][]types.Value, 10)
+	for i := range errRows {
+		k := int64(i + 1)
+		if i == 9 {
+			k = 0
+		}
+		errRows[i] = []types.Value{types.Int64Value(int64(i + 1)), types.Int64Value(k), types.StringValue("val")}
+	}
+	allGErr, partsGErr := shardTable(t, []catalog.Column{{Name: "k", Type: types.Of(types.Int64)}, {Name: "s", Type: types.Of(types.String)}}, errRows, 2, func(i int) int { return i / 5 })
+	gErr := groupNode(t, allGErr, "SELECT sum(100 / k) AS q FROM t WHERE s || 'zzzzzzzz' != 'q'")
+	errGAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	rGErr := newIsolatedRun(Transactional(allGErr), errGAcct, &pageTestLeader{}, nil, nil, newTableCache(allGErr.Tenant()), false)
+	envGErr := &bind.Env{Work: errGAcct, Queries: testQueriesOf(rGErr)}
+	scopeGErr := errGAcct.Scope()
+	defer scopeGErr.Release()
+	groupsErr := newGroups(scopeGErr)
+	mergersErr := make([]bind.Merger, len(gErr.Aggregates))
+	for j, a := range gErr.Aggregates {
+		m, ok := a.Merger()
+		if !ok {
+			t.Fatalf("aggregate %d not mergeable", j)
+		}
+		mergersErr[j] = m
+	}
+	if err := rGErr.groups.groupShards(gErr, envGErr, viewsOf(t, partsGErr), mergersErr, &groupsErr); reasonOf(err) != reasons.DivisionByZero {
+		t.Fatalf("groupShards error path = %v, want DIVISION_BY_ZERO", err)
+	}
+	if errGAcct.ScannedBytes() == 0 || errGAcct.MaxValueBytes() == 0 {
+		t.Errorf("groupShards error path counters = (scanned=%d, maxVal=%d), want both > 0", errGAcct.ScannedBytes(), errGAcct.MaxValueBytes())
+	}
+
+	// 3. topShards: ScannedBytes and MaxValueBytes match 1-shard execution.
+	tRows := make([][]types.Value, 40)
+	for i := range tRows {
+		tRows[i] = []types.Value{
+			types.StringValue(fmt.Sprintf("t%d", i%2)),
+			types.Int64Value(int64(i + 1)),
+			types.Int64Value(int64(i % 7)),
+			types.StringValue("val"),
+		}
+	}
+	allT, partsT := tenantedShardTable(t, tRows, func(i int) int { return i % 2 })
+	sNode, kLimit := sortNode(t, allT, "CROSS TENANT SELECT id, k, s FROM t WHERE s || 'zzzzzzzz' != 'q' ORDER BY k, id LIMIT 10")
+	runT := func(views []ShardView) (*account.Statement, []held, error) {
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+		r := newIsolatedRun(Transactional(allT), acct, &pageTestLeader{}, nil, nil, newTableCache(allT.Tenant()), false)
+		env := &bind.Env{Work: acct, Queries: testQueriesOf(r)}
+		scope := acct.Scope()
+		defer scope.Release()
+		if views == nil {
+			out, _, err := r.sorts.topRows(sNode, kLimit, env, nil, scope)
+			return acct, out, err
+		}
+		out, err := r.sorts.topShards(sNode, kLimit, env, views, scope)
+		return acct, out, err
+	}
+	wantT, wantRows, err := runT(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotT, gotRows, err := runT(viewsOf(t, partsT))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotRows) != len(wantRows) || len(gotRows) != 10 {
+		t.Fatalf("topShards returned %d rows, want 10 (1-shard=%d)", len(gotRows), len(wantRows))
+	}
+	if wantT.ScannedBytes() == 0 || gotT.ScannedBytes() != wantT.ScannedBytes() {
+		t.Errorf("topShards ScannedBytes() = %d, want %d (> 0)", gotT.ScannedBytes(), wantT.ScannedBytes())
+	}
+	if wantT.MaxValueBytes() == 0 || gotT.MaxValueBytes() != wantT.MaxValueBytes() {
+		t.Errorf("topShards MaxValueBytes() = %d, want %d (> 0)", gotT.MaxValueBytes(), wantT.MaxValueBytes())
+	}
+
+	// 4. topShards error path still merges shard counters before returning error.
+	tErrRows := make([][]types.Value, 10)
+	for i := range tErrRows {
+		k := int64(i + 1)
+		if i == 9 {
+			k = 0
+		}
+		tErrRows[i] = []types.Value{
+			types.StringValue(fmt.Sprintf("t%d", i/5)),
+			types.Int64Value(int64(i + 1)),
+			types.Int64Value(k),
+			types.StringValue("val"),
+		}
+	}
+	allTErr, partsTErr := tenantedShardTable(t, tErrRows, func(i int) int { return i / 5 })
+	sErrNode, kErrLimit := sortNode(t, allTErr, "CROSS TENANT SELECT id, k, s FROM t WHERE s || 'zzzzzzzz' != 'q' AND 100 / k > 0 ORDER BY k, id LIMIT 5")
+	errTAcct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	rTErr := newIsolatedRun(Transactional(allTErr), errTAcct, &pageTestLeader{}, nil, nil, newTableCache(allTErr.Tenant()), false)
+	envTErr := &bind.Env{Work: errTAcct, Queries: testQueriesOf(rTErr)}
+	scopeTErr := errTAcct.Scope()
+	defer scopeTErr.Release()
+	if _, err := rTErr.sorts.topShards(sErrNode, kErrLimit, envTErr, viewsOf(t, partsTErr), scopeTErr); reasonOf(err) != reasons.DivisionByZero {
+		t.Fatalf("topShards error path = %v, want DIVISION_BY_ZERO", err)
+	}
+	if errTAcct.ScannedBytes() == 0 || errTAcct.MaxValueBytes() == 0 {
+		t.Errorf("topShards error path counters = (scanned=%d, maxVal=%d), want both > 0", errTAcct.ScannedBytes(), errTAcct.MaxValueBytes())
+	}
 }

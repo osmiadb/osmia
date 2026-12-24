@@ -248,8 +248,8 @@ func (pe *pageExecutor) selectPage(p *plan.Select, env *bind.Env, page PageReque
 		}
 	case tableHeapPage, pageKinds:
 	}
-	return pe.runHeapPage(pp, func(fn func(row codec.Row, size int) (bool, error)) error {
-		return pe.scanner.scanWhere(pp.Scan, pp.Where, env, fn)
+	return pe.runHeapPage(pp, func(scanAcct *account.Statement, fn func(row codec.Row, size int) (bool, error)) error {
+		return pe.scanner.scanWhereWithAcct(scanAcct, pp.Scan, pp.Where, env, fn)
 	}, tokOpt, page, env, out)
 }
 
@@ -324,8 +324,8 @@ func (pe *pageExecutor) streamSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decod
 		return 0, emptyPageTokens(tokOpt, page.Fingerprint), nil
 	}
 	if pp.KeyOrder == plan.NoKeyOrder {
-		return pe.runHeapPage(pp, func(fn func(row codec.Row, size int) (bool, error)) error {
-			err := scanEvents(pe.tx, pe.acct, sp.Scan, rng, func(values []types.Value) error {
+		return pe.runHeapPage(pp, func(scanAcct *account.Statement, fn func(row codec.Row, size int) (bool, error)) error {
+			err := scanEvents(pe.tx, scanAcct, sp.Scan, rng, func(values []types.Value) error {
 				ok, err := holds(pp.Where, values, env)
 				if err != nil || !ok {
 					return err
@@ -502,11 +502,12 @@ type pageEnd struct {
 	more, cutOff   bool
 	lastRow        []types.Value
 	lastOrderValue opt.Val[types.Value]
+	scannedBytes   int64
 }
 
 // scanPageEnd returns the pageEnd of a key-ordered scan that ended with res.
 func scanPageEnd(res access.PageScanResult) pageEnd {
-	return pageEnd{more: res.HasMore, cutOff: res.CutOff, lastRow: res.LastScannedRow}
+	return pageEnd{more: res.HasMore, cutOff: res.CutOff, lastRow: res.LastScannedRow, scannedBytes: res.ScannedBytes}
 }
 
 // bitmapPageEnd returns the pageEnd of a read of bitmap indexes that ended
@@ -517,6 +518,7 @@ func bitmapPageEnd(res access.BitmapPageResult) pageEnd {
 		cutOff:         res.CutOff,
 		lastRow:        res.LastScannedRow,
 		lastOrderValue: res.LastScannedOrderValue,
+		scannedBytes:   res.ScannedBytes,
 	}
 }
 
@@ -595,6 +597,7 @@ func (pe *pageExecutor) drivePage(pp *plan.PagePlan, read func(fn pageRowFunc) (
 		}
 		return access.PageContinue, nil
 	})
+	pe.acct.RecordPageScannedBytes(uint64(max(end.scannedBytes, 0)))
 	if err != nil {
 		return 0, PageTokens{}, err
 	}
@@ -711,7 +714,12 @@ func pageTokens(pp *plan.PagePlan, isPrev bool, tokOpt opt.Val[decodedPageToken]
 // statement_memory remains O(page_size). It passes the rows of the page to
 // out in the order of ORDER BY in either direction, sharing batched projection
 // with drivePage, and gives the tokens as drivePage does.
-func (pe *pageExecutor) runHeapPage(pp *plan.PagePlan, scan func(fn func(row codec.Row, size int) (bool, error)) error, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+func (pe *pageExecutor) runHeapPage(pp *plan.PagePlan, scan func(scanAcct *account.Statement, fn func(row codec.Row, size int) (bool, error)) error, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+	baseAcct := pe.acct.Scope()
+	defer func() {
+		pe.acct.RecordPageScannedBytes(baseAcct.ScopeScannedBytes())
+		baseAcct.Release()
+	}()
 	tok, hasTok := tokOpt.Get()
 	isPrev := hasTok && tok.isPrev
 	maxHeap := int64(page.Size) + 1
@@ -721,7 +729,7 @@ func (pe *pageExecutor) runHeapPage(pp *plan.PagePlan, scan func(fn func(row cod
 
 	bounded := newPageHeap[struct{}](pp.Order, maxHeap, isPrev)
 
-	err := scan(func(row codec.Row, size int) (bool, error) {
+	err := scan(baseAcct, func(row codec.Row, size int) (bool, error) {
 		keys, err := pe.heldPageOrderKey(pp, row.Values, env)
 		if err != nil {
 			return false, err

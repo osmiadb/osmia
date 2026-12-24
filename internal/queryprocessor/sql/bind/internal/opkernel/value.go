@@ -104,19 +104,24 @@ const ASCIISpace = " \t\n\v\f\r"
 func caseGrowth(n int) int { return n + n/2 }
 
 // MapCase maps each character of s with to. The result can be longer than s,
-// so MapCase checks its size before it builds it, as the value that what at
-// the offset pos computes.
-func MapCase(s string, to func(rune) rune, what dberr.Msg, pos int) (string, error) {
+// so MapCase checks its size before it builds it when caseGrowth exceeds the
+// limit, and otherwise records the mapped length through CheckComputed on rec.
+func MapCase(rec ComputedRecorder, s string, to func(rune) rune, what dberr.Msg, pos int) (string, error) {
 	if account.BytesMemorySize(caseGrowth(len(s))) > computedMax {
 		n := 0
 		for _, r := range s {
 			n += utf8.RuneLen(to(r))
 		}
-		if err := CheckComputed(account.BytesMemorySize(n), what, pos); err != nil {
+		if err := CheckComputed(rec, account.BytesMemorySize(n), what, pos); err != nil {
 			return "", err
 		}
+		return strings.Map(to, s), nil
 	}
-	return strings.Map(to, s), nil
+	out := strings.Map(to, s)
+	if err := CheckComputed(rec, account.BytesMemorySize(len(out)), what, pos); err != nil {
+		return "", err
+	}
+	return out, nil
 }
 
 // shortCut is the most bytes of a cutset that Trimmed searches for each

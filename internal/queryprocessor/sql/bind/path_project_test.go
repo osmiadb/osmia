@@ -77,7 +77,7 @@ func TestCrossTenantLinkQuotedUppercaseAliasDoesNotPanic(t *testing.T) {
 		paths: sel.Paths,
 		rows:  map[string]map[string][]types.Value{"orgs": {"10": {types.StringValue("acme"), types.Int64Value(10), types.StringValue("Acme")}}},
 	}
-	env := &Env{Queries: q}
+	env := &Env{Work: unbounded{}, Queries: q}
 	row := []types.Value{types.StringValue("acme"), types.Int64Value(1), types.Int64Value(10)}
 	got, err := sel.Query.Items[0].Eval(row, env)
 	if err != nil {
@@ -269,7 +269,7 @@ func TestCompositeLinkPKShortcutPartialNullAndProjections(t *testing.T) {
 			},
 		},
 	}
-	env := &Env{Queries: queries}
+	env := &Env{Work: unbounded{}, Queries: queries}
 
 	// 1. Target PK shortcut on composite Nullable LINK:
 	//    - Emits NO Path (no target table read).
@@ -413,7 +413,7 @@ func TestMultiFieldProjectionLimitsAndValidation(t *testing.T) {
 	selBig := bindSelect(t, cat, "SELECT (STRUCT(t.body AS a, t.body AS b)).(a, b) AS x FROM tasks AS t", Request{})
 	bigStr := strings.Repeat("x", 17<<20)
 	bigRow := []types.Value{types.Int64Value(1), types.Int64Value(10), types.Null(), types.Null(), types.StringValue(bigStr)}
-	if _, err := selBig.Items[0].Eval(bigRow, &Env{}); reasonOf(err) != reasons.SizeLimitExceeded {
+	if _, err := selBig.Items[0].Eval(bigRow, &Env{Work: unbounded{}}); reasonOf(err) != reasons.SizeLimitExceeded {
 		t.Fatalf("34 MiB Struct .(...) eval = %v, want SIZE_LIMIT_EXCEEDED", err)
 	}
 }
@@ -574,7 +574,7 @@ func TestARunOfKeyStepsBindsAndRunsInABoundedStack(t *testing.T) {
 				row  []types.Value
 				want types.Value
 			}{{full, tc.full}, {partial, tc.partial}} {
-				v, err := sel.Items[0].Eval(x.row, &Env{Queries: queries})
+				v, err := sel.Items[0].Eval(x.row, &Env{Work: unbounded{}, Queries: queries})
 				if err != nil || !types.Identical(v, x.want) {
 					t.Errorf("%.60s... on %v = %v, %v, want %v", tc.sql, x.row, v, err, x.want)
 				}

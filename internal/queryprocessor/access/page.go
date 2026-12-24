@@ -341,13 +341,16 @@ func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 		// row.
 		passed []byte
 	)
+	defer func() {
+		acct.AddScanBytes(uint64(res.ScannedBytes))
+	}()
 	if opts.Where != nil || len(opts.LazyLinks) > 0 {
 		adaptScope := acct.Scope()
 		defer adaptScope.Release()
 		if !catalog.HasBitmapIndexes(t.Def) {
 			probes, empty, err := prepareNoBitmapLazyProbes(tx, acct, adaptScope, opts.LazyLinks, &res.ScannedBytes)
 			if err != nil {
-				return PageScanResult{}, err
+				return res, err
 			}
 			defer func() {
 				for _, p := range probes {
@@ -359,12 +362,11 @@ func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 			}
 			lazyProbes = probes
 		} else {
-			st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, opts.LazyLinks)
+			st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, opts.LazyLinks, &res.ScannedBytes)
 			if err != nil {
-				return PageScanResult{}, err
+				return res, err
 			}
 			defer st.release()
-			res.ScannedBytes += st.scannedBytes
 			if st.empty {
 				return res, nil
 			}
@@ -632,13 +634,13 @@ func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 		return nil
 	})
 	if err != nil && !errors.Is(err, errPageStop) {
-		return PageScanResult{}, err
+		return res, err
 	}
 	if res.CutOff && passed != nil {
 		// The token of the cutoff holds the place of the row in each item
 		// of ORDER BY, and items can follow the columns of the constraint.
 		if res.LastScannedRow, err = passedRow(tx, acct, t, entries, src, passed); err != nil {
-			return PageScanResult{}, err
+			return res, err
 		}
 	}
 	return res, nil

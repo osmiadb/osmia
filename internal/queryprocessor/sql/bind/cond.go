@@ -545,7 +545,7 @@ func (b exprBinder) compileConcat(e *syntax.Chain, sc *scope, want typerule.Expe
 				}
 				size += len(parts[i])
 				if i > 0 {
-					if err := opkernel.CheckComputed(account.BytesMemorySize(size), dberr.Sprintf("the operator || before the operand"), e.Terms[i].Pos()); err != nil {
+					if err := opkernel.CheckComputed(env.Work, account.BytesMemorySize(size), dberr.Sprintf("the operator || before the operand"), e.Terms[i].Pos()); err != nil {
 						return types.Value{}, err
 					}
 				}

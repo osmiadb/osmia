@@ -389,7 +389,7 @@ func (b queryBinder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, e
 					return true, nil
 				}
 				v = types.StructValue(slices.Clone(r))
-				if err := opkernel.CheckComputed(account.ValueMemorySize(v), dberr.Sprintf("a scalar subquery"), e.Query.At); err != nil {
+				if err := opkernel.CheckComputed(env.Work, account.ValueMemorySize(v), dberr.Sprintf("a scalar subquery"), e.Query.At); err != nil {
 					return false, err
 				}
 				return true, nil
@@ -608,7 +608,7 @@ func (b queryBinder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, 
 					v = types.StructValue(r)
 				}
 				size += account.ValueMemorySize(v)
-				if err := opkernel.CheckComputed(size, dberr.Sprintf("ARRAY(<query>)"), e.At); err != nil {
+				if err := opkernel.CheckComputed(env.Work, size, dberr.Sprintf("ARRAY(<query>)"), e.At); err != nil {
 					return false, err
 				}
 				elems = append(elems, v)
@@ -618,7 +618,7 @@ func (b queryBinder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, 
 				return types.Value{}, err
 			}
 			v := types.ArrayValue(elems)
-			return v, opkernel.CheckComputed(account.ValueMemorySize(v), dberr.Sprintf("ARRAY(<query>)"), e.At)
+			return v, opkernel.CheckComputed(env.Work, account.ValueMemorySize(v), dberr.Sprintf("ARRAY(<query>)"), e.At)
 		})
 	})
 	x.form = SubqueryForm{Query: q}

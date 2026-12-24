@@ -408,7 +408,7 @@ func TestThePageOrderKeyOfARowIsAtMostTheLimit(t *testing.T) {
 			t.Fatalf("a key of %d bytes = %v, want nil", size, err)
 		}
 	}
-	if got := st.PeakPageOrderKey(); got != PageOrderKeyMax-1000 {
+	if got := st.MaxPageOrderKeyBytes(); got != PageOrderKeyMax-1000 {
 		t.Fatalf("the peak key is %d, want %d", got, PageOrderKeyMax-1000)
 	}
 	scope := st.Scope()
@@ -417,7 +417,93 @@ func TestThePageOrderKeyOfARowIsAtMostTheLimit(t *testing.T) {
 	}
 	scope.Release()
 	wantLimit(t, "a key of the limit and one byte more", st.RecordPageOrderKey(PageOrderKeyMax+1), reasons.SizeLimitExceeded, "page_order_key")
-	if got := st.PeakPageOrderKey(); got != PageOrderKeyMax {
+	if got := st.MaxPageOrderKeyBytes(); got != PageOrderKeyMax {
 		t.Errorf("the peak key after the refused key is %d, want the limit %d", got, PageOrderKeyMax)
+	}
+}
+
+func TestStatementComputedValueAndScanBytesOnRootAndScopes(t *testing.T) {
+	st := newTransaction(t).Statement()
+	if st.MaxValueBytes() != 0 || st.ScannedBytes() != 0 {
+		t.Fatalf("initial MaxValueBytes=%d ScannedBytes=%d, want 0, 0", st.MaxValueBytes(), st.ScannedBytes())
+	}
+	st.RecordComputedValue(0)
+	st.RecordComputedValue(-5)
+	st.RecordComputedValue(128)
+	sc := st.Scope()
+	sc.RecordComputedValue(64)
+	sc.RecordComputedValue(512)
+	sc.AddScanBytes(0)
+	sc.AddScanBytes(300)
+	sc.Release()
+	st.AddScanBytes(700)
+	if got := st.MaxValueBytes(); got != 512 {
+		t.Errorf("st.MaxValueBytes() = %d, want 512", got)
+	}
+	if got := sc.MaxValueBytes(); got != 512 {
+		t.Errorf("sc.MaxValueBytes() = %d, want 512", got)
+	}
+	if got := st.ScannedBytes(); got != 1000 {
+		t.Errorf("st.ScannedBytes() = %d, want 1000", got)
+	}
+	if got := sc.ScannedBytes(); got != 1000 {
+		t.Errorf("sc.ScannedBytes() = %d, want 1000", got)
+	}
+	if got := sc.ScopeScannedBytes(); got != 300 {
+		t.Errorf("sc.ScopeScannedBytes() = %d, want 300 (excludes direct root writes)", got)
+	}
+	nested := sc.Scope()
+	nested.AddScanBytes(50)
+	nested.Release()
+	sibling := st.Scope()
+	sibling.AddScanBytes(100)
+	sibling.Release()
+	if got := nested.ScopeScannedBytes(); got != 50 {
+		t.Errorf("nested.ScopeScannedBytes() = %d, want 50", got)
+	}
+	if got := sc.ScopeScannedBytes(); got != 350 {
+		t.Errorf("sc.ScopeScannedBytes() = %d, want 350 (includes nested, excludes sibling and root)", got)
+	}
+	if got := st.ScannedBytes(); got != 1150 {
+		t.Errorf("st.ScannedBytes() = %d, want 1150", got)
+	}
+	if st.PageScannedBytes() != 0 {
+		t.Errorf("initial PageScannedBytes() = %d, want 0", st.PageScannedBytes())
+	}
+	st.RecordPageScannedBytes(1200)
+	sc.RecordPageScannedBytes(800)
+	if got := st.PageScannedBytes(); got != 1200 {
+		t.Errorf("PageScannedBytes() = %d, want 1200", got)
+	}
+	shardA := newTransaction(t).Statement()
+	shardA.AddScanBytes(400)
+	shardA.RecordComputedValue(900)
+	if err := shardA.RecordPageOrderKey(300); err != nil {
+		t.Fatal(err)
+	}
+	shardB := newTransaction(t).Statement()
+	shardB.AddScanBytes(250)
+	shardB.RecordComputedValue(150)
+	if err := shardB.RecordPageOrderKey(700); err != nil {
+		t.Fatal(err)
+	}
+	st.MergeShard(shardA)
+	st.MergeShard(shardB)
+	if got := st.ScannedBytes(); got != 1800 {
+		t.Errorf("after MergeShard ScannedBytes() = %d, want 1800", got)
+	}
+	if got := st.MaxValueBytes(); got != 900 {
+		t.Errorf("after MergeShard MaxValueBytes() = %d, want 900", got)
+	}
+	if got := st.MaxPageOrderKeyBytes(); got != 700 {
+		t.Errorf("after MergeShard MaxPageOrderKeyBytes() = %d, want 700", got)
+	}
+	if err := st.RecordPageOrderKey(PageOrderKeyMax); err != nil {
+		t.Fatal(err)
+	}
+	st.MergeShard(shardA)
+	st.MergeShard(shardB)
+	if got := st.MaxPageOrderKeyBytes(); got != PageOrderKeyMax {
+		t.Errorf("after MergeShard with higher parent peak MaxPageOrderKeyBytes() = %d, want %d", got, PageOrderKeyMax)
 	}
 }

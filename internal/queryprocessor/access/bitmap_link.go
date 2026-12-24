@@ -1472,10 +1472,9 @@ func (p *lazyLinkProbe) probeFirstHopVals(tx source.ScanSource, acct *account.St
 //     (or crossLinkNoLocalPullLimit when localBM == nil) and will be evaluated
 //     lazily with memoized PeekRowID as candidates stream.
 type adaptiveLinkState struct {
-	empty        bool
-	localBM      *trackedbm.Bitmap
-	probes       []*lazyLinkProbe
-	scannedBytes int64
+	empty   bool
+	localBM *trackedbm.Bitmap
+	probes  []*lazyLinkProbe
 }
 
 func (s *adaptiveLinkState) release() {
@@ -1654,11 +1653,12 @@ func evalHopChainTarget(
 // prepareAdaptiveLinks evaluates whereExpr (when non-nil) and lazyLinks on
 // table t (which has HasBitmapIndexes(t.Def) == true), comparing exact
 // RoaringBitmap cardinalities |B_local| vs |B_target| to decide per predicate
-// between pull-back and lazy memoized probing.
-func prepareAdaptiveLinks(tx source.ScanSource, acct, scope *account.Statement, t codec.Table, whereExpr BitmapPredicate, lazyLinks []AdaptiveLinkPred) (*adaptiveLinkState, error) {
+// between pull-back and lazy memoized probing. Scanned bytes are added to
+// *scannedBytes as reads complete so callers retain them even on error.
+func prepareAdaptiveLinks(tx source.ScanSource, acct, scope *account.Statement, t codec.Table, whereExpr BitmapPredicate, lazyLinks []AdaptiveLinkPred, scannedBytes *int64) (*adaptiveLinkState, error) {
 	st := &adaptiveLinkState{}
 	if whereExpr != nil {
-		pair, err := evalBitmapPairOnTable(tx, acct, scope, t, whereExpr, true, false, &st.scannedBytes)
+		pair, err := evalBitmapPairOnTable(tx, acct, scope, t, whereExpr, true, false, scannedBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -1681,7 +1681,7 @@ func prepareAdaptiveLinks(tx source.ScanSource, acct, scope *account.Statement, 
 	}
 
 	for _, pred := range lazyLinks {
-		res, err := evalHopChainTarget(tx, acct, scope, pred, false, &st.scannedBytes)
+		res, err := evalHopChainTarget(tx, acct, scope, pred, false, scannedBytes)
 		if err != nil {
 			cleanupEvals()
 			st.release()
@@ -1721,7 +1721,7 @@ func prepareAdaptiveLinks(tx source.ScanSource, acct, scope *account.Statement, 
 			}
 		}
 		if pullBack {
-			pulled, err := el.pullBack(tx, acct, scope, el.predOf().unsetMatches(), &st.scannedBytes)
+			pulled, err := el.pullBack(tx, acct, scope, el.predOf().unsetMatches(), scannedBytes)
 			el.release()
 			if err != nil {
 				cleanupEvals()

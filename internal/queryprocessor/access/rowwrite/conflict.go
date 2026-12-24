@@ -41,6 +41,7 @@ func Conflict(tx TableWriter, acct *account.Statement, t codec.Table, k catalog.
 	if err := acct.Pass(len(key) + len(value)); err != nil {
 		return codec.Row{}, false, err
 	}
+	acct.AddScanBytes(uint64(len(key) + len(value)))
 	values, rowID, err := t.DecodeRowWithID(key, value)
 	if err != nil {
 		return codec.Row{}, false, err
@@ -76,6 +77,7 @@ func uniqueRowKey(tx TableWriter, acct *account.Statement, t codec.Table, k cata
 		if err := acct.Pass(len(entry)); err != nil {
 			return err
 		}
+		acct.AddScanBytes(uint64(len(entry)))
 		rk, err := e.RowKey(entry)
 		if err != nil {
 			return err

@@ -15,7 +15,8 @@ import (
 // unlimited is a Work that never stops an evaluation.
 type unlimited struct{}
 
-func (unlimited) Pass(int) error { return nil }
+func (unlimited) Pass(int) error          { return nil }
+func (unlimited) RecordComputedValue(int) {}
 
 // errStopped is the error with which a stopAt stops an evaluation.
 var errStopped = errors.New("the account stopped the evaluation")
@@ -34,6 +35,8 @@ func (w *stopAt) Pass(size int) error {
 	}
 	return nil
 }
+
+func (*stopAt) RecordComputedValue(int) {}
 
 // evalWith binds SELECT expr with the values params of its parameters, and
 // evaluates expr in an Env whose account is w.

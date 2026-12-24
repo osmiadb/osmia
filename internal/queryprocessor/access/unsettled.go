@@ -217,6 +217,9 @@ func ScanUnsettled(tx source.EventScanSource, acct *account.Statement, o Unsettl
 		limit = opts.ScanLimit.resolve()
 	}
 	p := &unsettledPage{limit: limit, mode: PageContinue}
+	defer func() {
+		acct.AddScanBytes(uint64(p.res.ScannedBytes))
+	}()
 	if !every {
 		err := p.tenant(tx, acct, o, kt, rng, opts, fn)
 		if errors.Is(err, errPageStop) {
@@ -228,7 +231,7 @@ func ScanUnsettled(tx source.EventScanSource, acct *account.Statement, o Unsettl
 	whole := consumerkey.ConsumerStateGroupSpan(id)
 	end, err := consumerkey.ConsumerStatePrefix(id, keyspace.NoTenant())
 	if err != nil {
-		return PageScanResult{}, err
+		return p.res, err
 	}
 	for from := whole.Start; bytes.Compare(from, end) < 0; {
 		var next []byte
@@ -237,18 +240,18 @@ func ScanUnsettled(tx source.EventScanSource, acct *account.Statement, o Unsettl
 			return errPageStop
 		})
 		if err != nil && !errors.Is(err, errPageStop) {
-			return PageScanResult{}, err
+			return p.res, err
 		}
 		if next == nil {
 			break
 		}
 		_, t, _, err := consumerkey.DecodeConsumerStatePrefix(next)
 		if err != nil {
-			return PageScanResult{}, err
+			return p.res, err
 		}
 		span, err := consumerkey.ConsumerStateSpan(id, t.Scope())
 		if err != nil {
-			return PageScanResult{}, err
+			return p.res, err
 		}
 		if rng.Fenced.Fenced(t) {
 			from = span.End
@@ -258,7 +261,7 @@ func ScanUnsettled(tx source.EventScanSource, acct *account.Statement, o Unsettl
 			if errors.Is(err, errPageStop) {
 				break
 			}
-			return PageScanResult{}, err
+			return p.res, err
 		}
 		from = span.End
 	}

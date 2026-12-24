@@ -239,7 +239,7 @@ func (b pathBinder) compileLinkProject(h *linkHandle, items []*syntax.ProjectIte
 				return types.Value{}, err
 			}
 			v := types.StructValue(vals)
-			if err := opkernel.CheckComputed(account.ValueMemorySize(v), dberr.Sprintf("the projection .(...)"), at); err != nil {
+			if err := opkernel.CheckComputed(env.Work, account.ValueMemorySize(v), dberr.Sprintf("the projection .(...)"), at); err != nil {
 				return types.Value{}, err
 			}
 			return v, nil
@@ -651,7 +651,7 @@ func compileStructProject(t types.Type, items []*syntax.ProjectItem, at int) (ty
 			return types.Value{}, err
 		}
 		out := types.StructValue(vals)
-		if err := opkernel.CheckComputed(account.ValueMemorySize(out), dberr.Sprintf("the projection .(...)"), at); err != nil {
+		if err := opkernel.CheckComputed(env.Work, account.ValueMemorySize(out), dberr.Sprintf("the projection .(...)"), at); err != nil {
 			return types.Value{}, err
 		}
 		return out, nil

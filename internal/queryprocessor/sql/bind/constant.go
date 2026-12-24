@@ -44,7 +44,8 @@ func Constant(e syntax.Expr) (types.Value, types.Type, error) {
 // constant bounds its work, so nothing stops it.
 type unbounded struct{}
 
-func (unbounded) Pass(int) error { return nil }
+func (unbounded) Pass(int) error          { return nil }
+func (unbounded) RecordComputedValue(int) {}
 
 // checkConstant returns the INVALID_REQUEST error of the first part of e
 // that is not a constant, as Constant says, or nil.

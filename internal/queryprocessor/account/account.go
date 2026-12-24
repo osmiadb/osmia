@@ -10,11 +10,16 @@
 // Each owner has its limits:
 //
 //	owner        quantity                       limit          error
-//	statement    working memory                 MemoryMax      SIZE_LIMIT_EXCEEDED, limit=statement_memory
+//	statement    working memory                 MemoryMax        SIZE_LIMIT_EXCEEDED, limit=statement_memory
 //	statement    ORDER BY key of a row of page  PageOrderKeyMax  SIZE_LIMIT_EXCEEDED, limit=page_order_key
-//	transaction  writes                         WritesMax      TX_TOO_LARGE, limit=writes
-//	transaction  record of the reads            ReadRecordMax  TX_TOO_LARGE, limit=read_record
-//	transaction  time that it holds a snapshot  expired        SNAPSHOT_EXPIRED
+//	transaction  writes                         WritesMax        TX_TOO_LARGE, limit=writes
+//	transaction  record of the reads            ReadRecordMax    TX_TOO_LARGE, limit=read_record
+//	transaction  time that it holds a snapshot  expired          SNAPSHOT_EXPIRED
+//
+// A Statement also tracks per-execution peak computed-value bytes
+// (MaxValueBytes), cumulative logical scanned bytes (ScannedBytes), and
+// paginated page scan bytes (PageScannedBytes) on its root account for
+// statement and tenant statistics.
 //
 // The function expired, which Request.Transaction takes, decides the end of
 // the snapshot. The request has no limit of its own. The end of its context
@@ -329,6 +334,9 @@ type Statement struct {
 	// whole is the account of the statement, when s is the account of a
 	// scope of it. It is nil for the account of the statement.
 	whole *Statement
+	// parent is the Statement from which Scope created s, or nil for the
+	// root Statement.
+	parent *Statement
 	// memory is the count of the working memory: of the statement with its
 	// scopes, or of the rows that a scope holds itself.
 	memory int64
@@ -341,8 +349,26 @@ type Statement struct {
 	// orderKeyPeak is the largest ORDER BY key of a row of a page that the
 	// statement recorded, maintained on the root Statement (whole == nil).
 	orderKeyPeak int64
+	// maxValueBytes is the largest accepted computed value recorded on the
+	// statement, maintained on the root Statement (whole == nil).
+	maxValueBytes uint64
+	// scannedBytes is the cumulative logical storage bytes scanned by the
+	// statement, maintained on the root Statement (whole == nil).
+	scannedBytes uint64
+	// pageScannedBytes is the scanned bytes of a paginated execution's page
+	// scan (excluding subqueries, semi-join counts, and lookahead on
+	// key-ordered pages), maintained on the root Statement (whole == nil).
+	pageScannedBytes uint64
 	// active is true while a child scope is counted in whole.activeScopes.
 	active bool
+}
+
+// root returns the root Statement of s.
+func (s *Statement) root() *Statement {
+	if s.whole != nil {
+		return s.whole
+	}
+	return s
 }
 
 // Transaction returns the account of the transaction of s.
@@ -355,21 +381,77 @@ func (s *Statement) Memory() int64 { return s.memory }
 // Available returns the bytes that the statement of s can still hold before
 // its working memory reaches MemoryMax.
 func (s *Statement) Available() int64 {
-	whole := s
-	if s.whole != nil {
-		whole = s.whole
-	}
-	return MemoryMax - whole.memory
+	return MemoryMax - s.root().memory
 }
 
 // PeakMemory returns the highest working memory in bytes that the statement
 // of s held at any point so far.
 func (s *Statement) PeakMemory() int64 {
-	whole := s
-	if s.whole != nil {
-		whole = s.whole
+	return s.root().peak
+}
+
+// RecordComputedValue records the size in bytes of an accepted computed value
+// on the root Statement of s. Non-positive sizes are ignored.
+func (s *Statement) RecordComputedValue(size int) {
+	if size <= 0 {
+		return
 	}
-	return whole.peak
+	whole := s.root()
+	whole.maxValueBytes = max(whole.maxValueBytes, uint64(size))
+}
+
+// MaxValueBytes returns the largest accepted computed value, in bytes,
+// recorded on the statement of s.
+func (s *Statement) MaxValueBytes() uint64 {
+	return s.root().maxValueBytes
+}
+
+// AddScanBytes adds n logical scanned bytes to s and each ancestor Statement
+// up to the root Statement of s.
+func (s *Statement) AddScanBytes(n uint64) {
+	if n == 0 {
+		return
+	}
+	for cur := s; cur != nil; cur = cur.parent {
+		cur.scannedBytes += n
+	}
+}
+
+// ScannedBytes returns the cumulative logical scanned bytes recorded on the
+// root Statement of s.
+func (s *Statement) ScannedBytes() uint64 {
+	return s.root().scannedBytes
+}
+
+// ScopeScannedBytes returns the cumulative logical scanned bytes recorded
+// through s and child scopes created from s, excluding writes made directly
+// on ancestors or sibling scopes.
+func (s *Statement) ScopeScannedBytes() uint64 {
+	return s.scannedBytes
+}
+
+// RecordPageScannedBytes records the scanned bytes of a paginated statement's
+// page scan on the root Statement of s.
+func (s *Statement) RecordPageScannedBytes(n uint64) {
+	whole := s.root()
+	whole.pageScannedBytes = max(whole.pageScannedBytes, n)
+}
+
+// PageScannedBytes returns the scanned bytes recorded for a paginated
+// statement on the root Statement of s, or 0 for an unpaginated statement.
+func (s *Statement) PageScannedBytes() uint64 {
+	return s.root().pageScannedBytes
+}
+
+// MergeShard folds the per-execution counters of a finished shard child
+// statement into the root Statement of s: summing scannedBytes and taking the
+// maximum of maxValueBytes and orderKeyPeak. Callers must call it after all
+// shard goroutines have joined, and never with child on the same root as s.
+func (s *Statement) MergeShard(child *Statement) {
+	whole, cw := s.root(), child.root()
+	whole.scannedBytes += cw.scannedBytes
+	whole.maxValueBytes = max(whole.maxValueBytes, cw.maxValueBytes)
+	whole.orderKeyPeak = max(whole.orderKeyPeak, cw.orderKeyPeak)
 }
 
 // RecordPageOrderKey records the ORDER BY key of one row of a page, of
@@ -377,10 +459,7 @@ func (s *Statement) PeakMemory() int64 {
 // the row. It refuses a key over PageOrderKeyMax with SIZE_LIMIT_EXCEEDED,
 // and does not record it.
 func (s *Statement) RecordPageOrderKey(size int) error {
-	whole := s
-	if s.whole != nil {
-		whole = s.whole
-	}
+	whole := s.root()
 	if size > PageOrderKeyMax {
 		return dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("the ORDER BY key of a row of the page is %d bytes, over the limit of %d bytes", size, PageOrderKeyMax),
 			dberr.Field(reasons.MetadataLimit, "page_order_key"))
@@ -389,36 +468,25 @@ func (s *Statement) RecordPageOrderKey(size int) error {
 	return nil
 }
 
-// PeakPageOrderKey returns the largest ORDER BY key of a row of a page, in
-// bytes, that the statement of s recorded.
-func (s *Statement) PeakPageOrderKey() int64 {
-	whole := s
-	if s.whole != nil {
-		whole = s.whole
-	}
-	return whole.orderKeyPeak
+// MaxPageOrderKeyBytes returns the largest ORDER BY key of a row of a page,
+// in bytes, that the statement of s recorded.
+func (s *Statement) MaxPageOrderKeyBytes() uint64 {
+	return uint64(s.root().orderKeyPeak)
 }
 
 // ActiveScopes returns the number of child scopes of the statement of s that
 // have not been released.
 func (s *Statement) ActiveScopes() int {
-	whole := s
-	if s.whole != nil {
-		whole = s.whole
-	}
-	return whole.activeScopes
+	return s.root().activeScopes
 }
 
 // Scope returns the account of one run of a part of the statement of s.
 // The rows that the run holds count in the working memory of the statement
 // until Release.
 func (s *Statement) Scope() *Statement {
-	whole := s
-	if s.whole != nil {
-		whole = s.whole
-	}
+	whole := s.root()
 	whole.activeScopes++
-	return &Statement{tx: s.tx, whole: whole, active: true}
+	return &Statement{tx: s.tx, whole: whole, parent: s, active: true}
 }
 
 // Release ends the scope s: the statement holds the rows of s no more, and
@@ -437,11 +505,7 @@ func (s *Statement) Release() {
 // ReleaseBytes frees n bytes that s previously held, reducing the working
 // memory of the statement and of s when s is a scope.
 func (s *Statement) ReleaseBytes(n int) {
-	whole := s
-	if s.whole != nil {
-		whole = s.whole
-	}
-	whole.memory -= int64(n)
+	s.root().memory -= int64(n)
 	if s.whole != nil {
 		s.memory -= int64(n)
 	}
@@ -454,10 +518,7 @@ func (s *Statement) ReleaseBytes(n int) {
 // counts its key. Hold refuses the row with SIZE_LIMIT_EXCEEDED when the
 // working memory of the statement would grow over MemoryMax.
 func (s *Statement) Hold(size int) error {
-	whole := s
-	if s.whole != nil {
-		whole = s.whole
-	}
+	whole := s.root()
 	n := whole.memory + int64(size)
 	if n > MemoryMax {
 		return dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("the rows that the statement holds reach %d bytes, over the limit of %d bytes of the working memory of a statement", n, MemoryMax),

@@ -69,7 +69,7 @@ type orderKeyRun struct {
 	next, prev string
 	reason     reasons.Error
 	limit      string
-	peak       int64
+	peak       uint64
 }
 
 // runOrderKeyPage runs the page of req of the paginated SELECT sql, whose
@@ -81,7 +81,7 @@ func runOrderKeyPage(t *testing.T, kv *pageTestTxn, sql string, req PageRequest)
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	sink := &pageStreamSink{}
 	tokens, err := StreamPage(Transactional(kv), acct, p, bind.Values(), &pageTestLeader{}, req, sink)
-	out := orderKeyRun{us: idList(sink.rows), next: tokens.Next, prev: tokens.Prev, peak: acct.PeakPageOrderKey()}
+	out := orderKeyRun{us: idList(sink.rows), next: tokens.Next, prev: tokens.Prev, peak: acct.MaxPageOrderKeyBytes()}
 	if err != nil {
 		e, ok := errors.AsType[*dberr.Error](err)
 		if !ok {
@@ -162,11 +162,15 @@ func TestARowThatWhereExcludesFailsNoPageByItsOrderKey(t *testing.T) {
 	if run.reason != (reasons.Error{}) || len(run.us) != 0 || run.next == "" {
 		t.Fatalf("the first page gives %v, the next token %q, and fails with %v, want no row and a token", run.us, run.next, run.reason)
 	}
+	if run.peak != 0 {
+		t.Errorf("the first page with only a WHERE-excluded row recorded MaxPageOrderKeyBytes()=%d, want 0", run.peak)
+	}
 	if over := account.ValueSlotBytes + 17*(account.ValueSlotBytes+len(big)); over <= account.PageOrderKeyMax {
 		t.Fatalf("the key of the row that WHERE excludes is %d bytes, want more than the limit", over)
 	}
 	var got []int64
 	var last orderKeyRun
+	var maxMatchedPeak uint64
 	for token, i := run.next, 0; token != ""; i++ {
 		if i > 10 {
 			t.Fatalf("no last page after %d pages", i)
@@ -175,11 +179,16 @@ func TestARowThatWhereExcludesFailsNoPageByItsOrderKey(t *testing.T) {
 		if last.reason != (reasons.Error{}) {
 			t.Fatalf("the page after %d tokens fails with %v", i+1, last.reason)
 		}
+		maxMatchedPeak = max(maxMatchedPeak, last.peak)
 		got = append(got, last.us...)
 		token = last.next
 	}
 	if fmt.Sprint(got) != "[2 4]" {
 		t.Fatalf("the pages give %v, want [2 4]", got)
+	}
+	wantMatchedPeak := uint64(account.ValueSlotBytes + 17*(account.ValueSlotBytes+len("b")))
+	if maxMatchedPeak != wantMatchedPeak {
+		t.Errorf("matching pages recorded peak %d, want %d", maxMatchedPeak, wantMatchedPeak)
 	}
 	var back []int64
 	for token, i := last.prev, 0; token != ""; i++ {

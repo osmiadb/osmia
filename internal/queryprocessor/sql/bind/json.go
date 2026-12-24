@@ -47,7 +47,13 @@ func jsonRule(op syntax.BinaryOp) (postfixRule, error) {
 				return types.Value{}, err
 			}
 			found, ok := jsonvalue.Find(v.AsJSON(), path)
-			return read(found, ok).v, nil
+			res := read(found, ok).v
+			if !res.IsNull() {
+				if err := opkernel.CheckComputed(env.Work, account.ValueMemorySize(res), dberr.Sprintf("the operator %s", name), s.At); err != nil {
+					return types.Value{}, err
+				}
+			}
+			return res, nil
 		}}, typ, nil
 	}, nil
 }
@@ -129,10 +135,12 @@ func pathOf(c *call, i int) func(types.Value) (jsonvalue.Path, error) {
 
 // reading returns the kernel of a function that reads the value at a path:
 // json_value, json_query, and json_exists. read gives the result from the
-// value found.
-func reading(read func(found jsonvalue.Doc, ok bool) types.Value) scalarKernel {
+// value found. When check is true, a non-NULL result is checked and recorded
+// through opkernel.CheckComputed.
+func reading(check bool, read func(found jsonvalue.Doc, ok bool) types.Value) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		parse := pathOf(c, 1)
+		what, at := dberr.Sprintf("the function %s", dberr.IdentOf(c.fn)), c.at
 		return c.expr(func(vs argValues, env *Env) (types.Value, error) {
 			if err := env.Step(vs[0].Len() + vs[1].Len()); err != nil {
 				return types.Value{}, err
@@ -142,23 +150,29 @@ func reading(read func(found jsonvalue.Doc, ok bool) types.Value) scalarKernel {
 				return types.Value{}, err
 			}
 			found, ok := jsonvalue.Find(vs[0].AsJSON(), p)
-			return read(found, ok), nil
+			v := read(found, ok)
+			if check && !v.IsNull() {
+				if err := opkernel.CheckComputed(env.Work, account.ValueMemorySize(v), what, at); err != nil {
+					return types.Value{}, err
+				}
+			}
+			return v, nil
 		})
 	}
 }
 
 func (scalars) JsonValue(functions.Signature) scalarKernel {
-	return reading(func(found jsonvalue.Doc, ok bool) types.Value { return valueResult(found, ok).v })
+	return reading(true, func(found jsonvalue.Doc, ok bool) types.Value { return valueResult(found, ok).v })
 }
 
 func (scalars) JsonQuery(functions.Signature) scalarKernel {
-	return reading(func(found jsonvalue.Doc, ok bool) types.Value { return queryResult(found, ok).v })
+	return reading(true, func(found jsonvalue.Doc, ok bool) types.Value { return queryResult(found, ok).v })
 }
 
 // JsonExists is the kernel of json_exists: TRUE when the path matches a
 // value, also null.
 func (scalars) JsonExists(functions.Signature) scalarKernel {
-	return reading(func(_ jsonvalue.Doc, ok bool) types.Value { return types.BoolValue(ok) })
+	return reading(false, func(_ jsonvalue.Doc, ok bool) types.Value { return types.BoolValue(ok) })
 }
 
 // JsonContains is the kernel of json_contains(doc, candidate): whether the
@@ -207,7 +221,7 @@ func (scalars) JsonSet(functions.Signature) scalarKernel {
 			if perr != nil {
 				return types.Value{}, perr.DBError(dberr.Sprintf("the function json_set at the offset %d cannot set the value: the path", at))
 			}
-			if err := opkernel.CheckComputed(account.BytesMemorySize(len(out.Text())), dberr.Sprintf("the function json_set"), at); err != nil {
+			if err := opkernel.CheckComputed(env.Work, account.BytesMemorySize(len(out.Text())), dberr.Sprintf("the function json_set"), at); err != nil {
 				return types.Value{}, err
 			}
 			return types.JSONValue(out), nil
@@ -232,14 +246,18 @@ func (scalars) JsonRemove(functions.Signature) scalarKernel {
 			if perr != nil {
 				return types.Value{}, perr.DBError(dberr.Sprintf("the function json_remove at the offset %d cannot remove the value: the path", at))
 			}
+			if err := opkernel.CheckComputed(env.Work, account.BytesMemorySize(len(out.Text())), dberr.Sprintf("the function json_remove"), at); err != nil {
+				return types.Value{}, err
+			}
 			return types.JSONValue(out), nil
 		})
 	}
 }
 
 // builder builds the text of the JSON that json_object or json_array
-// returns, and checks its size after each part. It counts its work in the
-// account of env: the bytes of each part, and of the text that it checks.
+// returns, and checks its size after each part and on the final encoded text.
+// It counts its work in the account of env: the bytes of each part, and of
+// the text that it checks.
 type builder struct {
 	name dberr.Msg
 	at   int
@@ -252,16 +270,20 @@ type builder struct {
 func (bd *builder) value(v types.Value, t types.Type) error {
 	n := len(bd.buf)
 	bd.buf = cast.AppendJSON(bd.buf, v, t)
-	if err := opkernel.CheckComputed(account.BytesMemorySize(len(bd.buf)), dberr.Sprintf("the function %s", bd.name), bd.at); err != nil {
+	if err := opkernel.CheckComputed(bd.env.Work, account.BytesMemorySize(len(bd.buf)), dberr.Sprintf("the function %s", bd.name), bd.at); err != nil {
 		return err
 	}
 	return bd.env.Step(len(bd.buf) - n)
 }
 
-// done returns the JSON of the text, in its text form. It fails when the
-// text nests objects and arrays deeper than the limit of JSON.
+// done returns the JSON of the text, in its text form. It checks the final
+// encoded text size (including the closing delimiter and empty []/{}) and
+// fails when the text nests objects and arrays deeper than the limit of JSON.
 func (bd *builder) done() (types.Value, error) {
 	if err := bd.env.Step(len(bd.buf)); err != nil {
+		return types.Value{}, err
+	}
+	if err := opkernel.CheckComputed(bd.env.Work, account.BytesMemorySize(len(bd.buf)), dberr.Sprintf("the function %s", bd.name), bd.at); err != nil {
 		return types.Value{}, err
 	}
 	doc, perr := jsonvalue.Parse(string(bd.buf))

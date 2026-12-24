@@ -134,7 +134,7 @@ func ScanStreamPage(tx source.EventScanSource, src catalog.ReadSource, acct *acc
 	if err != nil || !ok {
 		return PageScanResult{}, err
 	}
-	return scanEventPage(tx, src, lower, upper, opts, &visibleReader{tx: tx, acct: acct, cols: s.Events.Columns}, fn)
+	return scanEventPage(tx, acct, src, lower, upper, opts, &visibleReader{tx: tx, acct: acct, cols: s.Events.Columns}, fn)
 }
 
 // ScanScheduledPage reads a page of the scheduled events of the Stream s in
@@ -173,7 +173,7 @@ func ScanScheduledPage(tx source.EventScanSource, src catalog.ReadSource, acct *
 	if bytes.Compare(lower, upper) >= 0 {
 		return PageScanResult{}, nil
 	}
-	return scanEventPage(tx, src, lower, upper, opts, &scheduledReader{tx: tx, acct: acct, id: id, kt: rng.Tenant, cols: s.Events.Columns}, fn)
+	return scanEventPage(tx, acct, src, lower, upper, opts, &scheduledReader{tx: tx, acct: acct, id: id, kt: rng.Tenant, cols: s.Events.Columns}, fn)
 }
 
 // maxKey returns the later of the keys a and b, and minKey the earlier.
@@ -207,13 +207,16 @@ type eventReader interface {
 // opts.Reverse is true. er reads the event of each key, and fn takes it, as
 // ScanStreamPage says. It records the read of the keys that it touched
 // through the source src.
-func scanEventPage(tx source.EventScanSource, src catalog.ReadSource, lower, upper []byte, opts StreamPageOptions, er eventReader, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
+func scanEventPage(tx source.EventScanSource, acct *account.Statement, src catalog.ReadSource, lower, upper []byte, opts StreamPageOptions, er eventReader, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
 	limitBytes, hasLimit := opts.ScanLimit.resolve().Get()
 	var (
 		res     PageScanResult
 		mode    = PageContinue
 		scanned int
 	)
+	defer func() {
+		acct.AddScanBytes(uint64(res.ScannedBytes))
+	}()
 	cs := NewClippedScan(tx, src, keyspace.Span{Start: lower, End: upper}, opts.Reverse)
 	_, err := cs.Run(func(key, value []byte) error {
 		if mode == PageLookahead {
@@ -246,7 +249,7 @@ func scanEventPage(tx source.EventScanSource, src catalog.ReadSource, lower, upp
 		return nil
 	})
 	if err != nil {
-		return PageScanResult{}, err
+		return res, err
 	}
 	return res, nil
 }
@@ -382,13 +385,15 @@ func ScanScheduled(tx source.EventScanSource, src catalog.ReadSource, acct *acco
 func scanScheduled(tx source.EventScanSource, src catalog.ReadSource, acct *account.Statement, id ids.ObjectID, cols []catalog.Column, r StreamRange, fn func(values []types.Value) error) error {
 	er := &scheduledReader{tx: tx, acct: acct, id: id, kt: r.Tenant, cols: cols}
 	visit := func(key, value []byte) error {
-		if _, err := er.size(key, value); err != nil {
+		size, err := er.size(key, value)
+		if err != nil {
 			return err
 		}
 		values, err := er.values()
 		if err != nil {
 			return err
 		}
+		acct.AddScanBytes(uint64(size))
 		return fn(values)
 	}
 	switch r.Index {

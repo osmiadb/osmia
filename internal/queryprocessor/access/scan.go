@@ -689,7 +689,9 @@ func scanRows(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 		if err != nil {
 			return false, err
 		}
-		return fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil), len(key)+len(value))
+		size := len(key) + len(value)
+		acct.AddScanBytes(uint64(size))
+		return fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil), size)
 	})
 }
 

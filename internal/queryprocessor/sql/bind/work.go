@@ -34,6 +34,9 @@ type Work interface {
 	// its limit. It returns the error that ends the statement, such as
 	// SNAPSHOT_EXPIRED, and keeps returning it.
 	Pass(size int) error
+	// RecordComputedValue records the size in bytes of an accepted computed
+	// value on the statement account.
+	RecordComputedValue(size int)
 }
 
 // smallStep is the size of the values under which a step counts nothing. A

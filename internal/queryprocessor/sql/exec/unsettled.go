@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -224,8 +225,8 @@ func (pe *pageExecutor) unsettledSelectPage(pp *plan.PagePlan, tokOpt opt.Val[de
 		return 0, emptyPageTokens(tokOpt, page.Fingerprint), nil
 	}
 	if pp.KeyOrder == plan.NoKeyOrder {
-		return pe.runHeapPage(pp, func(fn func(row codec.Row, size int) (bool, error)) error {
-			_, err := access.ScanUnsettled(pe.tx.eventSource(), pe.acct, owner, false, kt, rng, access.UnsettledPageOptions{}, func(values []types.Value, _ int) (access.PageAction, error) {
+		return pe.runHeapPage(pp, func(scanAcct *account.Statement, fn func(row codec.Row, size int) (bool, error)) error {
+			_, err := access.ScanUnsettled(pe.tx.eventSource(), scanAcct, owner, false, kt, rng, access.UnsettledPageOptions{}, func(values []types.Value, _ int) (access.PageAction, error) {
 				ok, err := holds(pp.Where, values, env)
 				if err != nil || !ok {
 					return access.PageContinue, err

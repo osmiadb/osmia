@@ -89,7 +89,7 @@ func TestSingleNodeCorruptionRecovery(t *testing.T) {
 
 	type corruptMode int
 	const (
-		corruptAll corruptMode = iota
+		corruptAll corruptMode = iota + 1
 		corruptLargest
 		corruptTail
 	)
@@ -181,6 +181,8 @@ func TestSingleNodeCorruptionRecovery(t *testing.T) {
 					t.Fatal(rerr)
 				}
 				flipByteInFile(t, target, max(0, len(b)-10))
+			default:
+				t.Fatalf("unknown corrupt mode %d", tc.mode)
 			}
 
 			if tc.trigger == nil {

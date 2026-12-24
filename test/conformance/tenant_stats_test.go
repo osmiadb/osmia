@@ -263,6 +263,11 @@ func TestTenantStatsAuthModesAndAll14Columns(t *testing.T) {
 	if org1["scan_bytes"] == 0 || org1["write_bytes"] == 0 {
 		t.Errorf("org-1 scan/write bytes = (%d, %d), want both > 0", org1["scan_bytes"], org1["write_bytes"])
 	}
+	if _, nMode1 := sumTenantStatsRow(rows, func(r map[string]*osmiav1.Value) bool {
+		return r["tenant"].GetStringValue() == "org-mode1"
+	}); nMode1 != 0 {
+		t.Errorf("rejected Mode-1 tenant_stats query created %d row(s) for org-mode1, want 0", nMode1)
+	}
 
 	truncRow, nTrunc := sumTenantStatsRow(rows, func(r map[string]*osmiav1.Value) bool {
 		return r["tenant_type"].GetStringValue() == "ts.org_id" && r["tenant"].GetStringValue() == "org-trunc" && !r["is_other"].GetBoolValue()

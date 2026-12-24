@@ -198,6 +198,8 @@ func TestStatsRecorderMappingAndExclusions(t *testing.T) {
 func (s *spyStatsRecorder) reset() {
 	s.mu.Lock()
 	s.samples = nil
+	s.tenantQueries = nil
+	s.tenantTxs = nil
 	s.mu.Unlock()
 }
 
@@ -280,6 +282,9 @@ func TestStatsFenceReplayAndInteractiveAdmissionSuppressLeaks(t *testing.T) {
 	if got := spy.all(); len(got) != 0 {
 		t.Fatalf("rejected interactive FENCE TENANT REPLACE leaked samples: %+v", got)
 	}
+	if got := spy.allTenantTxs(); len(got) != 0 {
+		t.Fatalf("rejected interactive FENCE TENANT REPLACE leaked tenant txs: %+v", got)
+	}
 
 	// B-B11: Interactive statically known FENCE TENANT rejected with
 	// TENANT_FENCED during pre-execution admission must record 0 samples.
@@ -297,6 +302,9 @@ func TestStatsFenceReplayAndInteractiveAdmissionSuppressLeaks(t *testing.T) {
 	wantReason(t, "interactive FENCE TENANT rejected", err, reasons.TenantFenced)
 	if got := spy.all(); len(got) != 0 {
 		t.Fatalf("rejected interactive FENCE TENANT leaked samples: %+v", got)
+	}
+	if got := spy.allTenantTxs(); len(got) != 0 {
+		t.Fatalf("rejected interactive FENCE TENANT leaked tenant txs: %+v", got)
 	}
 }
 

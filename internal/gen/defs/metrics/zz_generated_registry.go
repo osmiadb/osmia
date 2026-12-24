@@ -2000,7 +2000,7 @@ type OsmiaCompletedEventsMetric struct {
 // RegisterOsmiaCompletedEvents registers the gauge osmia_completed_events in r.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaCompletedEvents() (*OsmiaCompletedEventsMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_completed_events", Help: "The number of the completed-event records kept now"}, []string{"object_type", "schema_name", "object_name"})
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_completed_events", Help: "The number of the completed-event records kept now"}, []string{"shard_id", "object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
@@ -2008,8 +2008,8 @@ func (r *Registry) RegisterOsmiaCompletedEvents() (*OsmiaCompletedEventsMetric, 
 }
 
 // Set sets the series with the labels to n.
-func (m *OsmiaCompletedEventsMetric) Set(objectType, schemaName, objectName string, n float64) {
-	m.v.WithLabelValues(objectType, schemaName, objectName).Set(n)
+func (m *OsmiaCompletedEventsMetric) Set(shardID, objectType, schemaName, objectName string, n float64) {
+	m.v.WithLabelValues(shardID, objectType, schemaName, objectName).Set(n)
 }
 
 // RegisterOsmiaCompletedEventsFunc registers the gauge osmia_completed_events in r.
@@ -2017,9 +2017,11 @@ func (m *OsmiaCompletedEventsMetric) Set(objectType, schemaName, objectName stri
 // labels and the value.
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaCompletedEventsFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_completed_events", "The number of the completed-event records kept now", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
-		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
+func (r *Registry) RegisterOsmiaCompletedEventsFunc(f func(add func(shardID, objectType, schemaName, objectName string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_completed_events", "The number of the completed-event records kept now", []string{"shard_id", "object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(shardID, objectType, schemaName, objectName string, n float64) {
+			add(n, shardID, objectType, schemaName, objectName)
+		})
 	}})
 }
 
@@ -2031,7 +2033,7 @@ type OsmiaCompletedSizeBytesMetric struct {
 // RegisterOsmiaCompletedSizeBytes registers the gauge osmia_completed_size_bytes in r.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaCompletedSizeBytes() (*OsmiaCompletedSizeBytesMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_completed_size_bytes", Help: "The size of the completed-event records kept now, in bytes"}, []string{"object_type", "schema_name", "object_name"})
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_completed_size_bytes", Help: "The size of the completed-event records kept now, in bytes"}, []string{"shard_id", "object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
@@ -2039,8 +2041,8 @@ func (r *Registry) RegisterOsmiaCompletedSizeBytes() (*OsmiaCompletedSizeBytesMe
 }
 
 // Set sets the series with the labels to n.
-func (m *OsmiaCompletedSizeBytesMetric) Set(objectType, schemaName, objectName string, n float64) {
-	m.v.WithLabelValues(objectType, schemaName, objectName).Set(n)
+func (m *OsmiaCompletedSizeBytesMetric) Set(shardID, objectType, schemaName, objectName string, n float64) {
+	m.v.WithLabelValues(shardID, objectType, schemaName, objectName).Set(n)
 }
 
 // RegisterOsmiaCompletedSizeBytesFunc registers the gauge osmia_completed_size_bytes in r.
@@ -2048,9 +2050,11 @@ func (m *OsmiaCompletedSizeBytesMetric) Set(objectType, schemaName, objectName s
 // labels and the value.
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaCompletedSizeBytesFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_completed_size_bytes", "The size of the completed-event records kept now, in bytes", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
-		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
+func (r *Registry) RegisterOsmiaCompletedSizeBytesFunc(f func(add func(shardID, objectType, schemaName, objectName string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_completed_size_bytes", "The size of the completed-event records kept now, in bytes", []string{"shard_id", "object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(shardID, objectType, schemaName, objectName string, n float64) {
+			add(n, shardID, objectType, schemaName, objectName)
+		})
 	}})
 }
 

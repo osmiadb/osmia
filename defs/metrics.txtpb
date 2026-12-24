@@ -479,6 +479,7 @@ metrics {
 metrics {
   name: "osmia_completed_events"
   type: METRIC_TYPE_GAUGE
+  labels: "shard_id"
   labels: "object_type"
   labels: "schema_name"
   labels: "object_name"
@@ -488,6 +489,7 @@ metrics {
 metrics {
   name: "osmia_completed_size_bytes"
   type: METRIC_TYPE_GAUGE
+  labels: "shard_id"
   labels: "object_type"
   labels: "schema_name"
   labels: "object_name"

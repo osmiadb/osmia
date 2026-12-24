@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -92,7 +93,9 @@ func (s *sink) ClearBitmapBit(key []byte, offset uint16) error {
 	return nil
 }
 
-func (s *sink) RecordRebuildRead(catalog.ReadSource, commitrequest.Range) error { return nil }
+func (s *sink) RecordRebuildRead(catalog.ReadSource, commitrequest.Range, opt.Val[int]) error {
+	return nil
+}
 
 func (s *sink) IsDropped(key []byte) bool {
 	return s.dropped != nil && s.dropped(key)

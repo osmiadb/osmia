@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
@@ -89,6 +90,9 @@ type write struct {
 	// to another key, or that a delete removed. It is nil for a row that
 	// the transaction inserted, and for a key that is not the key of a row.
 	origin []byte
+	// step is the batch statement index that wrote this row, or none when
+	// written outside a batch step or by an interactive transaction.
+	step opt.Val[int]
 	// onCommit gives the value that the commit writes in place of value,
 	// for a put of Tx.PutOnCommit. It is nil for any other write.
 	onCommit func(commitTime time.Time) ([]byte, error)

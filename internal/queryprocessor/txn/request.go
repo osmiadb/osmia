@@ -379,7 +379,8 @@ func (t *Tx) Conflicted(i int) Conflicted {
 	}
 	if j := i - n; j >= 0 && j < len(t.occ.rebuildReads) {
 		rr := t.occ.rebuildReads[j]
-		return Conflicted{Named: rr.named, Name: rr.name}
+		step, inStep := rr.step.Get()
+		return Conflicted{Step: step, InStep: inStep, Named: rr.named, Name: rr.name}
 	}
 	return Conflicted{}
 }

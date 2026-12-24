@@ -194,7 +194,10 @@ type Tx struct {
 	// step is the index of the statement that runs, in its batch, or -1
 	// before the first statement.
 	step int
-	sp   *Savepoint
+	// interactive is true for an interactive transaction, whose buffered row
+	// writes omit batch step indices.
+	interactive bool
+	sp          *Savepoint
 }
 
 // New returns the transaction of the request req that reads s, and takes
@@ -219,6 +222,22 @@ func NewWithShared(s, shared Snapshot, lead Leader, req *account.Request) *Tx {
 		events: eventTxBuffer{outboxLimits: commitrequest.OutboxQuotas()},
 		step:   -1,
 	}
+}
+
+// NewInteractiveWithShared returns an interactive transaction that reads Data
+// Shard keys from s and SHARED-table keys from shared (when non-nil), and
+// omits batch step indices from buffered row writes.
+func NewInteractiveWithShared(s, shared Snapshot, lead Leader, req *account.Request) *Tx {
+	tx := NewWithShared(s, shared, lead, req)
+	tx.interactive = true
+	return tx
+}
+
+func rowWriteStep(t *Tx) opt.Val[int] {
+	if t.interactive || t.step < 0 {
+		return opt.None[int]()
+	}
+	return opt.Some(t.step)
 }
 
 var _ Columnar = (*Tx)(nil)
@@ -998,7 +1017,7 @@ type Rows interface {
 // statement of t inserted.
 func (t *Tx) PutRow(key, value []byte, rows Rows) error {
 	t.sp.beforeWriteKey(t, string(key))
-	if err := t.writes.set(key, write{value: value, rows: rows, origin: t.writes.origin(rows.From())}); err != nil {
+	if err := t.writes.set(key, write{value: value, rows: rows, origin: t.writes.origin(rows.From()), step: rowWriteStep(t)}); err != nil {
 		return err
 	}
 	t.schema.wrote(logentry.TablePut{Key: key})
@@ -1060,7 +1079,7 @@ func (t *Tx) HasTruncated(id catalog.ObjectID, ten tenant.Key) bool {
 // does.
 func (t *Tx) DeleteRow(key []byte, rows Rows) error {
 	t.sp.beforeWriteKey(t, string(key))
-	if err := t.writes.set(key, write{deleted: true, rows: rows, origin: t.writes.origin(key)}); err != nil {
+	if err := t.writes.set(key, write{deleted: true, rows: rows, origin: t.writes.origin(key), step: rowWriteStep(t)}); err != nil {
 		return err
 	}
 	t.schema.wrote(logentry.TableDelete{Key: key})

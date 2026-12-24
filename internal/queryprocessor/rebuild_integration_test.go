@@ -19,8 +19,10 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -1286,4 +1288,297 @@ func TestBuildAgainCheckRowWithNominalType(t *testing.T) {
 	if !ok || de.Reason() != reasons.CheckViolation {
 		t.Fatalf("violating nominal CHECK row = %v, want CHECK_VIOLATION", err)
 	}
+}
+
+func qpTableDef(t *testing.T, l *Processor, name string) *catalog.Table {
+	t.Helper()
+	view, err := l.storage.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := l.catalogs.Take(view.CatalogVersion())
+	defer func() {
+		l.catalogs.Release(v)
+		_ = view.Close()
+	}()
+	target, found, err := v.Reader(view.Get).Name(catalog.PublicID, name)
+	if err != nil || !found {
+		t.Fatalf("lookup table %s: found=%t err=%v", name, found, err)
+	}
+	desc, found, err := v.Reader(view.Get).Descriptor(target.ID)
+	if err != nil || !found {
+		t.Fatalf("descriptor %s (%d): found=%t err=%v", name, target.ID, found, err)
+	}
+	def, ok := desc.(*catalog.Table)
+	if !ok {
+		t.Fatalf("descriptor %s is %T, want *catalog.Table", name, desc)
+	}
+	return def.Clone()
+}
+
+func TestBuildAgainStepIndexForDirectConstraintErrors(t *testing.T) {
+	wantStepMeta := func(t *testing.T, label string, err error, wantReason reasons.Error, wantStep opt.Val[string]) {
+		t.Helper()
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != wantReason {
+			t.Fatalf("%s: got %v, want %s", label, err, wantReason.Reason())
+		}
+		gotStep, hasStep := de.Value(reasons.MetadataStepIndex)
+		if want, expect := wantStep.Get(); expect {
+			if !hasStep || gotStep != want {
+				t.Fatalf("%s: stepIndex = (%q, %t), want (%q, true)", label, gotStep, hasStep, want)
+			}
+		} else if hasStep {
+			t.Fatalf("%s: stepIndex = %q, want absent", label, gotStep)
+		}
+	}
+
+	t.Run("CHECK", func(t *testing.T) {
+		setup := func(t *testing.T) (*Processor, func()) {
+			t.Helper()
+			e := newEnv(t, true)
+			l := startLeader(t, e)
+			batch(t, l, step("CREATE TABLE ck_t (id INT64, val INT64, PRIMARY KEY (id))"))
+			stage := func() {
+				def := qpTableDef(t, l, "ck_t")
+				ckID, err := def.AddCheck("ck_pos", catalog.Expression{SQL: "val > 0"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				def.Checks[0].Stage = catalog.StageWriteOnly
+				def.PendingDDL = []catalog.PendingDDL{catalog.PendingAddCheck{
+					Header:       catalog.PendingDDLHeader{JobID: qpJobID(t, 31), Stage: catalog.StageWriteOnly, StopSeq: 1},
+					ConstraintID: ckID,
+				}}
+				qpCommitRaw(t, l, commitrequest.Request{
+					Snapshot:      e.log.CommittedLSN(),
+					Mutations:     []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(def.ID), Value: qpMustEncodeDesc(t, def)}},
+					CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+				})
+			}
+			return l, stage
+		}
+		lI, stageI := setup(t)
+		iErr := lI.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
+			if _, err := it.Execute(step("INSERT INTO ck_t (id, val) VALUES (1, 10)")); err != nil {
+				return Rollback, err
+			}
+			if _, err := it.Execute(step("INSERT INTO ck_t (id, val) VALUES (2, -5)")); err != nil {
+				return Rollback, err
+			}
+			stageI()
+			return Commit, nil
+		})
+		wantStepMeta(t, "interactive CHECK", iErr, reasons.CheckViolation, opt.None[string]())
+
+		lB, stageB := setup(t)
+		_, bErr := lB.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+			step("INSERT INTO ck_t (id, val) VALUES (1, 10)"),
+			step("INSERT INTO ck_t (id, val) VALUES (2, -5)"),
+		}, func([]exec.Result) error {
+			stageB()
+			return nil
+		}, nil)
+		wantStepMeta(t, "batch CHECK", bErr, reasons.CheckViolation, opt.Some("1"))
+	})
+
+	t.Run("UNIQUE", func(t *testing.T) {
+		setup := func(t *testing.T) (*env, *Processor, func()) {
+			t.Helper()
+			e := newEnv(t, true)
+			l := startLeader(t, e)
+			batch(t, l, step("CREATE TABLE uq_t (id INT64, email STRING, PRIMARY KEY (id))"))
+			batch(t, l, step("INSERT INTO uq_t (id, email) VALUES (0, 'dup@x')"))
+			stage := func() {
+				def := qpTableDef(t, l, "uq_t")
+				uid, err := def.AddUnique("u_email", []catalog.ColumnID{2})
+				if err != nil {
+					t.Fatal(err)
+				}
+				def.Uniques[0].Stage = catalog.StageWriteOnly
+				def.PendingDDL = []catalog.PendingDDL{catalog.PendingAddUnique{
+					Header:       catalog.PendingDDLHeader{JobID: qpJobID(t, 32), Stage: catalog.StageWriteOnly, StopSeq: 1},
+					ConstraintID: uid,
+				}}
+				dupKey, err := tablekey.UniqueEntryKey(def.ID, uid, keyspace.NoTenant(),
+					[]tablekey.EntryValue{tablekey.EntryOf(tablekey.String("dup@x"), false)},
+					[]tablekey.Value{tablekey.Int64(0)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				qpCommitRaw(t, l, commitrequest.Request{
+					Snapshot: e.log.CommittedLSN(),
+					Mutations: []logentry.Mutation{
+						logentry.TablePut{Key: catalog.DescriptorKey(def.ID), Value: qpMustEncodeDesc(t, def)},
+						logentry.TablePut{Key: dupKey, Value: nil},
+					},
+					CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+				})
+			}
+			return e, l, stage
+		}
+		_, lB, stageB := setup(t)
+		_, bErr := lB.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+			step("INSERT INTO uq_t (id, email) VALUES (1, 'ok@x')"),
+			step("INSERT INTO uq_t (id, email) VALUES (2, 'dup@x')"),
+		}, func([]exec.Result) error {
+			stageB()
+			return nil
+		}, nil)
+		wantStepMeta(t, "batch UNIQUE", bErr, reasons.UniqueViolation, opt.Some("1"))
+
+		_, lI, stageI := setup(t)
+		iErr := lI.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
+			if _, err := it.Execute(step("INSERT INTO uq_t (id, email) VALUES (1, 'ok@x')")); err != nil {
+				return Rollback, err
+			}
+			if _, err := it.Execute(step("INSERT INTO uq_t (id, email) VALUES (2, 'dup@x')")); err != nil {
+				return Rollback, err
+			}
+			stageI()
+			return Commit, nil
+		})
+		wantStepMeta(t, "interactive UNIQUE", iErr, reasons.UniqueViolation, opt.None[string]())
+	})
+
+	t.Run("OUTGOING_LINK", func(t *testing.T) {
+		setup := func(t *testing.T) (*Processor, func()) {
+			t.Helper()
+			e := newEnv(t, true)
+			l := startLeader(t, e)
+			batch(t, l,
+				step("CREATE TABLE out_p (id INT64, PRIMARY KEY (id))"),
+				step("CREATE TABLE out_c (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid))"),
+			)
+			batch(t, l, step("INSERT INTO out_p (id) VALUES (1)"))
+			stage := func() {
+				pDef := qpTableDef(t, l, "out_p")
+				cDef := qpTableDef(t, l, "out_c")
+				linkID, err := cDef.AddLink(catalog.Link{
+					Name: "p_link", Columns: []catalog.ColumnID{2}, TargetTable: pDef.ID,
+					TargetSchema: "public", TargetName: "out_p", Enforced: true, Stage: catalog.StageWriteOnly,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				cDef.PendingDDL = []catalog.PendingDDL{catalog.PendingAddLink{
+					Header: catalog.PendingDDLHeader{JobID: qpJobID(t, 33), Stage: catalog.StageWriteOnly, StopSeq: 1},
+					LinkID: linkID,
+				}}
+				pDef.AddIncomingTableLink(catalog.IncomingTableLink{
+					ChildKind: catalog.KindTable, Table: cDef.ID, Link: linkID,
+					TableName: "public.out_c", LinkName: "p_link", Enforced: true, Stage: catalog.StageWriteOnly,
+				})
+				qpCommitRaw(t, l, commitrequest.Request{
+					Snapshot: e.log.CommittedLSN(),
+					Mutations: []logentry.Mutation{
+						logentry.TablePut{Key: catalog.DescriptorKey(pDef.ID), Value: qpMustEncodeDesc(t, pDef)},
+						logentry.TablePut{Key: catalog.DescriptorKey(cDef.ID), Value: qpMustEncodeDesc(t, cDef)},
+					},
+					CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+				})
+			}
+			return l, stage
+		}
+		lB, stageB := setup(t)
+		_, bErr := lB.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+			step("INSERT INTO out_c (id, pid) VALUES (1, 1)"),
+			step("INSERT INTO out_c (id, pid) VALUES (2, 999)"),
+		}, func([]exec.Result) error {
+			stageB()
+			return nil
+		}, nil)
+		wantStepMeta(t, "batch outgoing ENFORCED link", bErr, reasons.ReferenceViolation, opt.Some("1"))
+
+		lI, stageI := setup(t)
+		iErr := lI.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
+			if _, err := it.Execute(step("INSERT INTO out_c (id, pid) VALUES (1, 1)")); err != nil {
+				return Rollback, err
+			}
+			if _, err := it.Execute(step("INSERT INTO out_c (id, pid) VALUES (2, 999)")); err != nil {
+				return Rollback, err
+			}
+			stageI()
+			return Commit, nil
+		})
+		wantStepMeta(t, "interactive outgoing ENFORCED link", iErr, reasons.ReferenceViolation, opt.None[string]())
+	})
+
+	t.Run("INCOMING_LINK", func(t *testing.T) {
+		setup := func(t *testing.T) (*Processor, func()) {
+			t.Helper()
+			e := newEnv(t, true)
+			l := startLeader(t, e)
+			batch(t, l,
+				step("CREATE TABLE in_p (id INT64, PRIMARY KEY (id))"),
+				step("CREATE TABLE in_c (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid))"),
+			)
+			batch(t, l,
+				step("INSERT INTO in_p (id) VALUES (1), (2)"),
+				step("INSERT INTO in_c (id, pid) VALUES (10, 2)"),
+			)
+			stage := func() {
+				pDef := qpTableDef(t, l, "in_p")
+				cDef := qpTableDef(t, l, "in_c")
+				linkID, err := cDef.AddLink(catalog.Link{
+					Name: "p_link", Columns: []catalog.ColumnID{2}, TargetTable: pDef.ID,
+					TargetSchema: "public", TargetName: "in_p", Enforced: true, Stage: catalog.StageWriteOnly,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				cDef.PendingDDL = []catalog.PendingDDL{catalog.PendingAddLink{
+					Header: catalog.PendingDDLHeader{JobID: qpJobID(t, 34), Stage: catalog.StageWriteOnly, StopSeq: 1},
+					LinkID: linkID,
+				}}
+				pDef.AddIncomingTableLink(catalog.IncomingTableLink{
+					ChildKind: catalog.KindTable, Table: cDef.ID, Link: linkID,
+					TableName: "public.in_c", LinkName: "p_link", Enforced: true, Stage: catalog.StageWriteOnly,
+				})
+				qpCommitRaw(t, l, commitrequest.Request{
+					Snapshot: e.log.CommittedLSN(),
+					Mutations: []logentry.Mutation{
+						logentry.TablePut{Key: catalog.DescriptorKey(pDef.ID), Value: qpMustEncodeDesc(t, pDef)},
+						logentry.TablePut{Key: catalog.DescriptorKey(cDef.ID), Value: qpMustEncodeDesc(t, cDef)},
+					},
+					CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+				})
+			}
+			return l, stage
+		}
+		lB, stageB := setup(t)
+		runs := 0
+		_, bErr := lB.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+			step("INSERT INTO in_p (id) VALUES (3)"),
+			step("DELETE FROM in_p WHERE id = 2"),
+		}, func([]exec.Result) error {
+			runs++
+			if runs == 1 {
+				stageB()
+			}
+			return nil
+		}, nil)
+		if runs != 1 {
+			t.Fatalf("batch incoming link fit runs = %d, want 1 (conflict on run 1, fail in step 1 on retry before fit)", runs)
+		}
+		wantStepMeta(t, "batch incoming ENFORCED link", bErr, reasons.DependentsExist, opt.Some("1"))
+		if de, ok := errors.AsType[*dberr.Error](bErr); !ok {
+			t.Fatalf("batch incoming link error = %v, want *dberr.Error", bErr)
+		} else if got, has := de.Value(reasons.MetadataObjectName); !has || got != "public.in_c.p_link" {
+			t.Fatalf("batch incoming link objectName = (%q, %t), want (\"public.in_c.p_link\", true)", got, has)
+		}
+
+		lI, stageI := setup(t)
+		iErr := lI.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
+			if _, err := it.Execute(step("INSERT INTO in_p (id) VALUES (3)")); err != nil {
+				return Rollback, err
+			}
+			if _, err := it.Execute(step("DELETE FROM in_p WHERE id = 2")); err != nil {
+				return Rollback, err
+			}
+			stageI()
+			return Commit, nil
+		})
+		wantStepMeta(t, "interactive incoming ENFORCED link", iErr, reasons.TxConflict, opt.None[string]())
+	})
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -24,14 +25,16 @@ type recordingSink struct {
 	*sink
 	reads []commitrequest.Range
 	srcs  []catalog.ReadName
+	steps []opt.Val[int]
 }
 
 func newRecordingSink() *recordingSink {
 	return &recordingSink{sink: newSink()}
 }
 
-func (s *recordingSink) RecordRebuildRead(src catalog.ReadSource, rng commitrequest.Range) error {
+func (s *recordingSink) RecordRebuildRead(src catalog.ReadSource, rng commitrequest.Range, step opt.Val[int]) error {
 	s.reads = append(s.reads, rng)
+	s.steps = append(s.steps, step)
 	if src != nil {
 		s.srcs = append(s.srcs, src.ReadName())
 	} else {
@@ -356,7 +359,7 @@ func TestBuilderRowsProbesOutgoingAndIncomingEnforcedLinks(t *testing.T) {
 		t.Fatalf("outgoing link RebuildReads = (%d, %+v), want 1 read on parents", len(sOut.reads), sOut.srcs)
 	}
 
-	// Incoming link via bitmap index detects child and returns DEPENDENTS_EXIST.
+	// Incoming link via bitmap index detects child and returns txn.ErrNewRule.
 	childIx := childWithLink.Indexes[0]
 	fwdKey, err := tablekey.BitmapForwardKey(childWithLink.ID, childIx.ID, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.Int64(7)), 0)
 	if err != nil {
@@ -380,7 +383,9 @@ func TestBuilderRowsProbesOutgoingAndIncomingEnforcedLinks(t *testing.T) {
 		}
 		return nil, false, nil
 	}, newRecordingSink())
-	wantReason(t, "incoming ENFORCED link bitmap match", err, reasons.DependentsExist)
+	if !errors.Is(err, txn.ErrNewRule) {
+		t.Fatalf("incoming ENFORCED link bitmap match = %v, want txn.ErrNewRule", err)
+	}
 
 	// Incoming link with no child succeeds and records RebuildRead on child index.
 	sIn := newRecordingSink()
@@ -542,7 +547,9 @@ func TestBuilderRowsTenantIsolationForTargetUniqueLinks(t *testing.T) {
 		}
 		return nil, false, nil
 	}, newRecordingSink())
-	wantReason(t, "cross-tenant parent move with T1 child", err, reasons.DependentsExist)
+	if !errors.Is(err, txn.ErrNewRule) {
+		t.Fatalf("cross-tenant parent move with T1 child = %v, want txn.ErrNewRule", err)
+	}
 
 	// (b) Self-link in T1 when only T2 has code='only-t2' in out must fail REFERENCE_VIOLATION.
 	rowT1 := encoded(t, newTbl, []types.Value{types.StringValue("t1"), types.Int64Value(10), types.StringValue("c1"), types.StringValue("only-t2")})
@@ -717,5 +724,72 @@ func TestBuilderRowsFailClosedOnNilCallbacks(t *testing.T) {
 	})
 	if err := emptyBuilder.Rows(&rows{t: &tbl}, withLink, []txn.RowChange{{Key: row.Key(), Value: storedRow}}, nilBefore, newRecordingSink()); !errors.Is(err, txn.ErrNewRule) {
 		t.Fatalf("new outgoing link with nil Catalog/Scan = %v, want ErrNewRule", err)
+	}
+}
+
+func TestBuilderRowsStepIndexAndDefaultAndProbeStep(t *testing.T) {
+	base := catalog.NewTable(65)
+	_, _ = base.AddColumn("id", int64Type)
+	_, _ = base.AddColumn("val", int64Type)
+	_ = base.SetPrimaryKey("pk", []catalog.ColumnID{1})
+	oldTbl := codec.Prepare(catalog.TableRef{Def: base, Name: "public.t", NameIdent: identOf("public", "t")})
+	row := encoded(t, oldTbl, []types.Value{types.Int64Value(1), types.Int64Value(1)})
+	storedRow := codec.PrependRowID(row.Value(), ids.RowID(1))
+	nilBefore := func([]byte) ([]byte, bool, error) { return nil, false, nil }
+
+	// Added NOT NULL column whose Default returns INVALID_VALUE / NOT_NULL_VIOLATION propagates stepIndex.
+	withCol := base.Clone()
+	_, _ = withCol.AddColumn("extra", int64Type)
+	withCol.Columns[2].HasOriginDefault = true
+	withCol.Columns[2].OriginDefault = originOf(t, withCol.Columns[2], types.Int64Value(0))
+	bDefault := Builder{
+		Default: func(*catalog.Table, catalog.Column) (types.Value, error) {
+			return types.Value{}, dberr.New(reasons.InvalidValue, "bad default")
+		},
+	}
+	errStep := bDefault.Rows(&rows{t: &oldTbl}, withCol, []txn.RowChange{{Key: row.Key(), Value: storedRow, Step: opt.Some(2)}}, nilBefore, newRecordingSink())
+	de, ok := errors.AsType[*dberr.Error](errStep)
+	if !ok || de.Reason() != reasons.InvalidValue {
+		t.Fatalf("Default INVALID_VALUE with step = %v, want INVALID_VALUE", errStep)
+	}
+	if got, has := de.Value(reasons.MetadataStepIndex); !has || got != "2" {
+		t.Fatalf("Default INVALID_VALUE stepIndex = (%q, %t), want (\"2\", true)", got, has)
+	}
+	errNoStep := bDefault.Rows(&rows{t: &oldTbl}, withCol, []txn.RowChange{{Key: row.Key(), Value: storedRow}}, nilBefore, newRecordingSink())
+	deNo, ok := errors.AsType[*dberr.Error](errNoStep)
+	if !ok || deNo.Reason() != reasons.InvalidValue {
+		t.Fatalf("Default INVALID_VALUE without step = %v, want INVALID_VALUE", errNoStep)
+	}
+	if got, has := deNo.Value(reasons.MetadataStepIndex); has {
+		t.Fatalf("Default INVALID_VALUE without step got stepIndex=%q, want absent", got)
+	}
+
+	// Added NOT NULL column with NULL default fails codec.Encode with NOT_NULL_VIOLATION and stepIndex.
+	bNullDef := Builder{
+		Default: func(*catalog.Table, catalog.Column) (types.Value, error) { return types.Null(), nil },
+	}
+	errNN := bNullDef.Rows(&rows{t: &oldTbl}, withCol, []txn.RowChange{{Key: row.Key(), Value: storedRow, Step: opt.Some(3)}}, nilBefore, newRecordingSink())
+	deNN, ok := errors.AsType[*dberr.Error](errNN)
+	if !ok || deNN.Reason() != reasons.NotNullViolation {
+		t.Fatalf("NOT_NULL_VIOLATION with step = %v, want NOT_NULL_VIOLATION", errNN)
+	}
+	if got, has := deNN.Value(reasons.MetadataStepIndex); !has || got != "3" {
+		t.Fatalf("NOT_NULL_VIOLATION stepIndex = (%q, %t), want (\"3\", true)", got, has)
+	}
+
+	// RecordRebuildRead carries the row change's stepIndex.
+	withUnique := base.Clone()
+	_, _ = withUnique.AddUnique("u_val", []catalog.ColumnID{2})
+	withUnique.Uniques[0].Stage = catalog.StageWriteOnly
+	sProbe := newRecordingSink()
+	bScan := Builder{
+		Default: func(*catalog.Table, catalog.Column) (types.Value, error) { return types.Null(), nil },
+		Scan:    func(_, _ []byte, _ func(key, value []byte) error) error { return nil },
+	}
+	if err := bScan.Rows(&rows{t: &oldTbl}, withUnique, []txn.RowChange{{Key: row.Key(), Value: storedRow, Step: opt.Some(4)}}, nilBefore, sProbe); err != nil {
+		t.Fatalf("UNIQUE probe failed: %v", err)
+	}
+	if len(sProbe.steps) != 1 || sProbe.steps[0] != opt.Some(4) {
+		t.Fatalf("RecordRebuildRead steps = %+v, want [Some(4)]", sProbe.steps)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -565,5 +566,101 @@ func TestACommitAfterANewLinkOnATruncatedTableConflicts(t *testing.T) {
 		if !ok || d.Read.Step != 0 || !d.Read.Named || d.Read.Name.Object != "t" || !d.Read.Name.Definition {
 			t.Errorf("again %v: BuildAgain after a new link on the truncated table = %v, want DefinitionChanged on the definition of t at the statement 0", again, err)
 		}
+	}
+}
+
+type stepEchoBuilder struct {
+	changes []RowChange
+}
+
+func (b *stepEchoBuilder) Rows(_ Rows, def *catalog.Table, changes []RowChange, _ func([]byte) ([]byte, bool, error), w RowWriter) error {
+	b.changes = slices.Clone(changes)
+	for _, ch := range changes {
+		if err := w.RecordRebuildRead(nil, commitrequest.Point(ch.Key), ch.Step); err != nil {
+			return err
+		}
+		var err error
+		if ch.Deleted {
+			err = w.DeleteRow(ch.Key, fromRows{def: def, from: ch.Origin})
+		} else {
+			err = w.PutRow(ch.Key, ch.Value, fromRows{def: def, from: ch.Origin})
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (*stepEchoBuilder) Counter(*catalog.Table, []byte) (bool, error) { return true, nil }
+func (*stepEchoBuilder) Truncation(*catalog.Table, *catalog.Table) error {
+	return nil
+}
+func (*stepEchoBuilder) Event(_ *catalog.EventSchema, _ catalog.StreamRef, e logentry.StreamEvent) (logentry.StreamEvent, error) {
+	return e, nil
+}
+
+func TestRowChangeStepPreservedAcrossBuildAgainAndOmittedForInteractive(t *testing.T) {
+	oldDef := tableOf(t, 7, 1)
+	keyPut := []byte("\x7fa")
+	keyDel := []byte("\x7fb")
+
+	// Batch transaction records Step=0/1 and preserves both across two BuildAgain rounds.
+	tx := New(newSnapshot(3, definition(t, 7, 1)...), &counter{}, request(t))
+	if _, err := tx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.PutRow(keyPut, []byte("v1"), fromRows{def: oldDef}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.BeginStatement(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.DeleteRow(keyDel, fromRows{def: oldDef}); err != nil {
+		t.Fatal(err)
+	}
+	req, _, err := tx.Request()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1 := &stepEchoBuilder{}
+	req, err = tx.BuildAgain(req, newSnapshot(5, definition(t, 7, 2)...), catalog.NewVersions().Take(5), b1)
+	if err != nil {
+		t.Fatalf("1st BuildAgain: %v", err)
+	}
+	b2 := &stepEchoBuilder{}
+	if _, err := tx.BuildAgain(req, newSnapshot(7, definition(t, 7, 3)...), catalog.NewVersions().Take(7), b2); err != nil {
+		t.Fatalf("2nd BuildAgain: %v", err)
+	}
+	for round, got := range [][]RowChange{b1.changes, b2.changes} {
+		if len(got) != 2 || got[0].Step != opt.Some(0) || got[1].Step != opt.Some(1) {
+			t.Fatalf("round %d steps = %+v, want [Some(0), Some(1)]", round+1, got)
+		}
+	}
+	if c := tx.Conflicted(len(req.Reads) + 1); !c.InStep || c.Step != 1 {
+		t.Fatalf("Conflicted for rebuild read 1 = %+v, want Step=1 InStep=true", c)
+	}
+
+	// Interactive transaction omits Step even after BeginStatement(0).
+	itx := NewInteractiveWithShared(newSnapshot(3, definition(t, 7, 1)...), nil, &counter{}, request(t))
+	if _, err := itx.BeginStatement(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := itx.PutRow(keyPut, []byte("v1"), fromRows{def: oldDef}); err != nil {
+		t.Fatal(err)
+	}
+	ireq, _, err := itx.Request()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bi := &stepEchoBuilder{}
+	if _, err := itx.BuildAgain(ireq, newSnapshot(5, definition(t, 7, 2)...), catalog.NewVersions().Take(5), bi); err != nil {
+		t.Fatalf("interactive BuildAgain: %v", err)
+	}
+	if len(bi.changes) != 1 || bi.changes[0].Step.IsSome() {
+		t.Fatalf("interactive RowChange.Step = %+v, want None", bi.changes)
+	}
+	if c := itx.Conflicted(len(ireq.Reads)); c.InStep {
+		t.Fatalf("interactive Conflicted for rebuild read = %+v, want InStep=false", c)
 	}
 }

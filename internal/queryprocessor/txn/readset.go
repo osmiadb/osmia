@@ -109,11 +109,13 @@ func reverseRead(step int, name int32, prefix []byte, rows *bitmap.RoaringBitmap
 }
 
 // rebuildRead is the metadata of one range of RebuildReads: the name of its
-// source, and size, the bytes that the account counts for the range.
+// source, size, the bytes that the account counts for the range, and step,
+// the batch statement index that wrote the probed row when present.
 type rebuildRead struct {
 	name  catalog.ReadName
 	named bool
 	size  int64
+	step  opt.Val[int]
 }
 
 // rebuildSize returns the bytes that the account counts for the ranges of

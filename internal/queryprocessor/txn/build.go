@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -51,10 +52,12 @@ import (
 // conflict on the definition of the table, as a drop of the table does: the
 // batch runs again on a newer snapshot, and an interactive transaction fails
 // with TX_CONFLICT. One such change is a new rule that the probes do not
-// decide, which is ErrNewRule: a new ENFORCED link whose other end is a
-// table that the transaction wrote, a new ENFORCED link that points to a
-// table whose rows it truncated, or a new rule whose check needs a function
-// that the Builder was not given. The other is a change of a part of the
+// decide, which is ErrNewRule: a new incoming ENFORCED link that matches a
+// child row when a parent row is removed or loses its referenced key, a new
+// ENFORCED link whose other end is a table that the transaction wrote, a new
+// ENFORCED link that points to a table whose rows it truncated, or a new rule
+// whose check needs a function that the Builder was not given. The other is a
+// change of a part of the
 // definition of a column that a statement of the transaction used: in the
 // order of the commits, the statement runs after the change, and fails, or
 // gives another result. A statement uses the type of each
@@ -89,6 +92,9 @@ type RowChange struct {
 	// Origin is the key at the snapshot of the row that the write comes
 	// from, or nil for a row that the transaction inserted.
 	Origin []byte
+	// Step is the batch statement index that wrote this row, or none when
+	// written outside a batch step or by an interactive transaction.
+	Step opt.Val[int]
 }
 
 // RowWriter takes the writes that a Builder builds again. PutRow and
@@ -101,7 +107,7 @@ type RowWriter interface {
 	DeleteRow(key []byte, rows Rows) error
 	SetBitmapBit(chunkKey []byte, offset uint16) error
 	ClearBitmapBit(chunkKey []byte, offset uint16) error
-	RecordRebuildRead(src catalog.ReadSource, rng commitrequest.Range) error
+	RecordRebuildRead(src catalog.ReadSource, rng commitrequest.Range, step opt.Val[int]) error
 	// IsDropped reports whether the transaction deleted a range that holds
 	// key, so that a probe does not see the value of the state at key.
 	IsDropped(key []byte) bool
@@ -779,7 +785,7 @@ func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, erro
 			groups[id] = g
 		}
 		g.rows = w.rows
-		g.changes = append(g.changes, RowChange{Key: []byte(k), Value: w.value, Deleted: w.deleted, Origin: w.origin})
+		g.changes = append(g.changes, RowChange{Key: []byte(k), Value: w.value, Deleted: w.deleted, Origin: w.origin, Step: w.step})
 	}
 	touched := make(map[catalog.ObjectID]bool, len(groups))
 	for id := range groups {
@@ -794,7 +800,7 @@ func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, erro
 		}
 		def, ok := d.(*catalog.Table)
 		if !found || !ok {
-			w := &rebuilt{b: &t.writes.buffer, touched: touched, reads: &rebuildRanges, names: &t.occ.rebuildReads}
+			w := newRebuilt(&t.writes.buffer, touched, &rebuildRanges, &t.occ.rebuildReads, g.changes)
 			if err := b.Rows(g.rows, nil, g.changes, before, w); err != nil {
 				if errors.Is(err, ErrNewRule) {
 					return nil, DefinitionChanged{Read: t.definitionRead(id, t.firstUse(id))}
@@ -828,7 +834,7 @@ func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, erro
 			t.writes.baseRows[id] = base
 		}
 		t.writes.forgetTable(id, g.changes)
-		w := &rebuilt{b: &t.writes.buffer, touched: touched, reads: &rebuildRanges, names: &t.occ.rebuildReads}
+		w := newRebuilt(&t.writes.buffer, touched, &rebuildRanges, &t.occ.rebuildReads, g.changes)
 		if err := b.Rows(base, def, g.changes, before, w); err != nil {
 			if errors.Is(err, ErrNewRule) {
 				return nil, DefinitionChanged{Read: t.definitionRead(id, t.firstUse(id))}
@@ -887,12 +893,46 @@ func (b *buffer) forgetTable(id catalog.ObjectID, changes []RowChange) {
 }
 
 // rebuilt is the RowWriter of the writes that a Builder builds again into the
-// buffer b.
+// buffer b. It preserves each change's batch step index across rebuild rounds.
 type rebuilt struct {
-	b       *buffer
-	touched map[catalog.ObjectID]bool
-	reads   *[]commitrequest.Range
-	names   *[]rebuildRead
+	b           *buffer
+	touched     map[catalog.ObjectID]bool
+	reads       *[]commitrequest.Range
+	names       *[]rebuildRead
+	steps       map[string]opt.Val[int]
+	originSteps map[string]opt.Val[int]
+}
+
+func newRebuilt(b *buffer, touched map[catalog.ObjectID]bool, reads *[]commitrequest.Range, names *[]rebuildRead, changes []RowChange) *rebuilt {
+	r := &rebuilt{b: b, touched: touched, reads: reads, names: names}
+	for _, ch := range changes {
+		if !ch.Step.IsSome() {
+			continue
+		}
+		if r.steps == nil {
+			r.steps = make(map[string]opt.Val[int], len(changes))
+		}
+		r.steps[string(ch.Key)] = ch.Step
+		if ch.Origin != nil {
+			if r.originSteps == nil {
+				r.originSteps = make(map[string]opt.Val[int])
+			}
+			r.originSteps[string(ch.Origin)] = ch.Step
+		}
+	}
+	return r
+}
+
+func (r *rebuilt) stepOf(key []byte, rows Rows) opt.Val[int] {
+	if s, ok := r.steps[string(key)]; ok {
+		return s
+	}
+	if from := rows.From(); from != nil {
+		if s, ok := r.originSteps[string(from)]; ok {
+			return s
+		}
+	}
+	return opt.None[int]()
 }
 
 func (r *rebuilt) IsDropped(key []byte) bool { return r.b.dropped(key) }
@@ -903,11 +943,11 @@ func (r *rebuilt) Put(key, value []byte) error { return r.b.put(key, value) }
 func (r *rebuilt) Delete(key []byte) error     { return r.b.del(key) }
 
 func (r *rebuilt) PutRow(key, value []byte, rows Rows) error {
-	return r.b.set(key, write{value: value, rows: rows, origin: rows.From()})
+	return r.b.set(key, write{value: value, rows: rows, origin: rows.From(), step: r.stepOf(key, rows)})
 }
 
 func (r *rebuilt) DeleteRow(key []byte, rows Rows) error {
-	return r.b.set(key, write{deleted: true, rows: rows, origin: rows.From()})
+	return r.b.set(key, write{deleted: true, rows: rows, origin: rows.From(), step: r.stepOf(key, rows)})
 }
 
 func (r *rebuilt) SetBitmapBit(chunkKey []byte, offset uint16) error {
@@ -918,12 +958,12 @@ func (r *rebuilt) ClearBitmapBit(chunkKey []byte, offset uint16) error {
 	return r.b.editBitmap(chunkKey, offset, false)
 }
 
-func (r *rebuilt) RecordRebuildRead(src catalog.ReadSource, rng commitrequest.Range) error {
+func (r *rebuilt) RecordRebuildRead(src catalog.ReadSource, rng commitrequest.Range, step opt.Val[int]) error {
 	if err := r.b.acct.ReadRange(rng.Lower, rng.Upper); err != nil {
 		return err
 	}
 	*r.reads = append(*r.reads, rng)
-	rr := rebuildRead{size: account.RangeReadSize(rng.Lower, rng.Upper)}
+	rr := rebuildRead{size: account.RangeReadSize(rng.Lower, rng.Upper), step: step}
 	if src != nil {
 		rr.name, rr.named = src.ReadName(), true
 	}

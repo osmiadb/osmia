@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -102,6 +103,7 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 	}
 	hasHidden := slices.ContainsFunc(def.Columns, func(c catalog.Column) bool { return wasHiddenInOld(old, c.ID) })
 	var out []Change
+	var outSteps []opt.Val[int]
 	for _, ch := range changes {
 		if ch.Deleted {
 			if _, had := removed[string(ch.Key)]; !had {
@@ -139,7 +141,7 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 		}
 		next, err := b.row(&t, old, ch, prev, prevRaw, hasHidden)
 		if err != nil {
-			return err
+			return withStepIndex(err, ch.Step)
 		}
 		c := Change{New: next, N: -1}
 		if prevInRemoved && (!catalog.HasRowIDs(def) || prev.RowID() == next.RowID() || (def.Shared && prev.RowID() == 0)) {
@@ -147,18 +149,20 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 			delete(removed, string(ch.Origin))
 		}
 		out = append(out, c)
+		outSteps = append(outSteps, ch.Step)
 	}
 	for _, ch := range changes {
 		if prev, ok := removed[string(ch.Key)]; ok {
 			out = append(out, Change{Old: prev, N: -1})
+			outSteps = append(outSteps, ch.Step)
 		}
 	}
-	if err := b.checkNewChecks(def, rw.t.Name, rw.t.NameIdent, old, out); err != nil {
+	if err := b.checkNewChecks(def, rw.t.Name, rw.t.NameIdent, old, out, outSteps); err != nil {
 		return err
 	}
 	reader := &rebuildReader{before: before, scan: b.Scan, w: w}
 	probeAcct := account.NewRequest(context.Background(), rw.t.Tenant, account.User).Transaction(func() error { return nil }).Statement()
-	if err := b.probeNewIncomingLinks(t, old, def, out, reader, probeAcct); err != nil {
+	if err := b.probeNewIncomingLinks(t, old, def, out, outSteps, reader, probeAcct); err != nil {
 		return err
 	}
 	sets, err := uniqueEntrySets(def)
@@ -184,13 +188,28 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 			continue
 		}
 		if err := cw.rebuilt(c, prep[i], written); err != nil {
-			return err
+			return withStepIndex(err, outSteps[i])
 		}
 	}
-	if err := b.probeNewUniques(t, old, def, sets, out, reader, probeAcct); err != nil {
+	if err := b.probeNewUniques(t, old, def, sets, out, outSteps, reader, probeAcct); err != nil {
 		return err
 	}
-	return b.probeNewOutgoingLinks(t, old, def, out, reader, probeAcct)
+	return b.probeNewOutgoingLinks(t, old, def, out, outSteps, reader, probeAcct)
+}
+
+func withStepIndex(err error, step opt.Val[int]) error {
+	s, ok := step.Get()
+	if !ok {
+		return err
+	}
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok || e.Reason() == reasons.Internal {
+		return err
+	}
+	if _, has := e.Value(reasons.MetadataStepIndex); has {
+		return err
+	}
+	return errors.Join(e.With(dberr.FieldInt(reasons.MetadataStepIndex, int64(s))), err)
 }
 
 // row returns the row of the put ch, which the definition old encoded, for
@@ -275,7 +294,7 @@ func wasHiddenInOld(old *catalog.Table, id catalog.ColumnID) bool {
 	return !found || old.Columns[pos].Stage != catalog.StagePublic
 }
 
-func (b Builder) checkNewChecks(def *catalog.Table, name string, nameIdent dberr.Ident, old *catalog.Table, out []Change) error {
+func (b Builder) checkNewChecks(def *catalog.Table, name string, nameIdent dberr.Ident, old *catalog.Table, out []Change, outSteps []opt.Val[int]) error {
 	var added []catalog.Check
 	for _, ck := range def.Checks {
 		if !activeStage(ck.Stage) {
@@ -289,7 +308,7 @@ func (b Builder) checkNewChecks(def *catalog.Table, name string, nameIdent dberr
 	if len(added) == 0 {
 		return nil
 	}
-	for _, c := range out {
+	for i, c := range out {
 		if c.New == nil {
 			continue
 		}
@@ -298,14 +317,14 @@ func (b Builder) checkNewChecks(def *catalog.Table, name string, nameIdent dberr
 		}
 		for _, ck := range added {
 			if err := b.Check(def, name, nameIdent, ck, c.New.Values); err != nil {
-				return err
+				return withStepIndex(err, outSteps[i])
 			}
 		}
 	}
 	return nil
 }
 
-func (b Builder) probeNewIncomingLinks(t codec.Table, old, def *catalog.Table, out []Change, reader *rebuildReader, acct *account.Statement) error {
+func (b Builder) probeNewIncomingLinks(t codec.Table, old, def *catalog.Table, out []Change, outSteps []opt.Val[int], reader *rebuildReader, acct *account.Statement) error {
 	added := newLinks(old, def)
 	if len(added) == 0 {
 		return nil
@@ -328,10 +347,11 @@ func (b Builder) probeNewIncomingLinks(t codec.Table, old, def *catalog.Table, o
 	}
 	skip := rowSkip{keys: skipKeys, rowIDs: skipIDs}
 	for _, l := range added {
-		for _, c := range out {
+		for i, c := range out {
 			if c.Old == nil {
 				continue
 			}
+			reader.step = outSteps[i]
 			id, sameTenant, err := changeTenant(def, t.NameIdent, c)
 			if err != nil {
 				return err
@@ -422,10 +442,13 @@ func (b Builder) probeNewIncomingLinks(t codec.Table, old, def *catalog.Table, o
 							continue
 						}
 					}
-					return tableLinkedRow(t.NameIdent, in)
+					return txn.ErrNewRule
 				}
 			}
 			if err := checkNoTableLinkSkip(reader, acct, r, &in, skip); err != nil {
+				if e, ok := errors.AsType[*dberr.Error](err); ok && e.Reason() == reasons.DependentsExist {
+					return txn.ErrNewRule
+				}
 				return err
 			}
 		}
@@ -513,7 +536,7 @@ func uniqueStillHeld(t codec.Table, unique catalog.ConstraintID, r removedKey, o
 	return found, nil
 }
 
-func (b Builder) probeNewUniques(t codec.Table, old, def *catalog.Table, sets []entrySet, out []Change, reader *rebuildReader, acct *account.Statement) error {
+func (b Builder) probeNewUniques(t codec.Table, old, def *catalog.Table, sets []entrySet, out []Change, outSteps []opt.Val[int], reader *rebuildReader, acct *account.Statement) error {
 	for i, u := range def.Uniques {
 		if !activeStage(u.Stage) {
 			continue
@@ -543,10 +566,11 @@ func (b Builder) probeNewUniques(t codec.Table, old, def *catalog.Table, sets []
 				gone[string(e.key)] = true
 			}
 		}
-		for _, c := range out {
+		for i, c := range out {
 			if c.New == nil {
 				continue
 			}
+			reader.step = outSteps[i]
 			er, err := changedRow(t, c.New)
 			if err != nil {
 				return err
@@ -575,7 +599,7 @@ func (b Builder) probeNewUniques(t codec.Table, old, def *catalog.Table, sets []
 				}
 				tupleKey := string(span.Start)
 				if _, dup := seenTuples[tupleKey]; dup {
-					return uniqueViolation(t, u)
+					return withStepIndex(uniqueViolation(t, u), outSteps[i])
 				}
 				seenTuples[tupleKey] = struct{}{}
 				err = reader.Scan(rebuildUniqueSource{t: t, u: u}, span.Start, span.End, func(key, _ []byte) error {
@@ -588,10 +612,10 @@ func (b Builder) probeNewUniques(t codec.Table, old, def *catalog.Table, sets []
 					return nil
 				})
 				if errors.Is(err, errDuplicateEntry) {
-					return uniqueViolation(t, u)
+					return withStepIndex(uniqueViolation(t, u), outSteps[i])
 				}
 				if err != nil {
-					return err
+					return withStepIndex(err, outSteps[i])
 				}
 			}
 		}
@@ -599,7 +623,7 @@ func (b Builder) probeNewUniques(t codec.Table, old, def *catalog.Table, sets []
 	return nil
 }
 
-func (b Builder) probeNewOutgoingLinks(t codec.Table, old, def *catalog.Table, out []Change, reader *rebuildReader, acct *account.Statement) error {
+func (b Builder) probeNewOutgoingLinks(t codec.Table, old, def *catalog.Table, out []Change, outSteps []opt.Val[int], reader *rebuildReader, acct *account.Statement) error {
 	for _, l := range def.Links {
 		if !l.Enforced || !activeStage(l.Stage) {
 			continue
@@ -614,10 +638,11 @@ func (b Builder) probeNewOutgoingLinks(t codec.Table, old, def *catalog.Table, o
 		var targetDef *catalog.Table
 		var target catalog.TableTarget
 		probed := make(map[string]bool)
-		for _, c := range out {
+		for i, c := range out {
 			if c.New == nil {
 				continue
 			}
+			reader.step = outSteps[i]
 			vals := make([]types.Value, len(cols))
 			hasNull := false
 			for j, pos := range cols {
@@ -695,10 +720,10 @@ func (b Builder) probeNewOutgoingLinks(t codec.Table, old, def *catalog.Table, o
 			probed[dk] = true
 			ok, err := key.find(reader, acct, &target)
 			if err != nil {
-				return err
+				return withStepIndex(err, outSteps[i])
 			}
 			if !ok {
-				return tableReferenceViolation(tableTargetCheck{t: t, target: &target, key: key, row: c.N})
+				return withStepIndex(tableReferenceViolation(tableTargetCheck{t: t, target: &target, key: key, row: c.N}), outSteps[i])
 			}
 		}
 	}
@@ -753,10 +778,11 @@ type rebuildReader struct {
 	before func([]byte) ([]byte, bool, error)
 	scan   func(lower, upper []byte, fn func(key, value []byte) error) error
 	w      txn.RowWriter
+	step   opt.Val[int]
 }
 
 func (r *rebuildReader) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
-	if err := r.w.RecordRebuildRead(src, commitrequest.Point(key)); err != nil {
+	if err := r.w.RecordRebuildRead(src, commitrequest.Point(key), r.step); err != nil {
 		return nil, false, err
 	}
 	if r.w.IsDropped(key) {
@@ -767,7 +793,7 @@ func (r *rebuildReader) Get(src catalog.ReadSource, key []byte) ([]byte, bool, e
 
 func (r *rebuildReader) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	rng := commitrequest.Range{Lower: bytes.Clone(lower), Upper: bytes.Clone(upper)}
-	if err := r.w.RecordRebuildRead(src, rng); err != nil {
+	if err := r.w.RecordRebuildRead(src, rng, r.step); err != nil {
 		return err
 	}
 	return r.scan(lower, upper, func(key, value []byte) error {

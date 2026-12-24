@@ -157,7 +157,10 @@ func (e *completedExpect) checkMutation(b *BatchRun, key []byte, isPut bool) boo
 	}
 	objID := catalog.ObjectID(info.ObjectID)
 	if tenants, ok := e.settled[objID]; ok {
-		if isPut && (info.Kind == checkcore.CompletedKeyRecord || info.Kind == checkcore.CompletedKeyByTime) && info.Tenant.HasTenant() {
+		if isPut && (info.Kind == checkcore.CompletedKeyRecord || info.Kind == checkcore.CompletedKeyByTime) {
+			if !info.Tenant.HasTenant() {
+				return tenants[""]
+			}
 			if b.model == nil {
 				return false
 			}

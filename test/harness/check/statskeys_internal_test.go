@@ -576,6 +576,8 @@ func TestTxModelCompletedEventAuthorization(t *testing.T) {
 		{"settle_wrong_object_del", "TERM ON c_ten 'r'", "tenant-a", logentry.TableDelete{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(queueID))}},
 		{"settle_other_tenant_record_put", "ACK ON c_ten 'r'", "tenant-a", logentry.TablePut{Key: mustKey(consumerkey.CompletedRecordKey(ids.ObjectID(consID), tnB, evID))}},
 		{"settle_other_tenant_time_put", "ACK ON c_ten 'r'", "tenant-a", logentry.TablePut{Key: mustKey(consumerkey.CompletedByTimeKey(ids.ObjectID(consID), tnB, 10, evID))}},
+		{"settle_notenant_record_put", "ACK ON c_ten 'r'", "tenant-a", logentry.TablePut{Key: mustKey(consumerkey.CompletedRecordKey(ids.ObjectID(consID), keyspace.NoTenant(), evID))}},
+		{"settle_notenant_time_put", "ACK ON c_ten 'r'", "tenant-a", logentry.TablePut{Key: mustKey(consumerkey.CompletedByTimeKey(ids.ObjectID(consID), keyspace.NoTenant(), 10, evID))}},
 		{"settle_malformed_key", "ACK ON c_ten 'r'", "tenant-a", logentry.TablePut{Key: []byte{keys.CompletedEvent.Tag()[0], 0x01}}},
 		{"settle_unexpected_range", "ACK ON c_ten 'r'", "tenant-a", groupRange(consID)},
 	} {

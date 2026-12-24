@@ -627,12 +627,12 @@ func (s *tenantShardState) preApplyEntry(lsn logentry.LSN, muts []logentry.Mutat
 	tag := keys.TenantStats.Tag()
 	minVisKey := keyspace.TenantStatsMinVisiblePeriodKey()
 	var (
-		purged     []keyspace.Tenant
-		seenPurge  map[keyspace.Tenant]struct{}
-		puts       []logentry.TablePut
-		dels       [][]byte
-		minVisPut  opt.Val[ids.StatsPeriodStart]
-		minVisBad  bool
+		purged    []keyspace.Tenant
+		seenPurge map[keyspace.Tenant]struct{}
+		puts      []logentry.TablePut
+		dels      [][]byte
+		minVisPut opt.Val[ids.StatsPeriodStart]
+		minVisBad bool
 	)
 	for _, m := range muts {
 		switch op := m.(type) {

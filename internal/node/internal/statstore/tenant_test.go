@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
 )
@@ -69,19 +70,18 @@ func TestTenantStatsGlobalNeverProducesOther(t *testing.T) {
 }
 
 func TestTenantStatsPurgeNonRevivalAndInFlightAbort(t *testing.T) {
+	// Seed A and B, confirm term start waits FlushInterval before first commit.
 	ts := newTestShardWithOptions(t, ids.ShardID("shard_1"), testBase, true, false)
-	ts.coord.StartShard(ts.id)
-	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
-	ts.ex.RunUntilQuiet()
-
 	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
 	rec := ts.coord.Recorder(ts.id)
 	tnA := keyspace.ForTenant(1, "tenant-a")
 	tnB := keyspace.ForTenant(1, "tenant-b")
 
-	// Seed A and B, confirm term start waits FlushInterval before first commit.
 	rec.RecordTenantQuery(queryprocessor.TenantQuerySample{Origin: queryprocessor.SnapshotOrigin{LSN: 0}, Tenant: tnA, PeriodStart: p0, ExecutionTimeUs: 11, ScanBytes: 100})
 	rec.RecordTenantTx(queryprocessor.TenantTxSample{Origin: queryprocessor.SnapshotOrigin{LSN: 0}, Tenant: tnB, PeriodStart: p0, Committed: true, ExecutionTimeUs: 22, WriteBytes: 200})
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
 	if ts.commits.Load() != 0 {
 		t.Fatalf("commits before FlushInterval = %d, want 0", ts.commits.Load())
 	}
@@ -412,5 +412,482 @@ func TestTenantStatsDiskFullAndUnknownOutcome(t *testing.T) {
 	rows := readAllTenantRows(t, ts.coord, nil)
 	if len(rows) != 1 || rows[0].Value.QueryCount != 1 || rows[0].Value.ExecutionTimeUs != 77 {
 		t.Fatalf("after Unknown outcome rows = %+v, want single count=1 exec=77", rows)
+	}
+}
+
+func testPurgeSpanCommit(t *testing.T, ts *testShard, base shardcommit.Leader, tn keyspace.Tenant) logentry.LSN {
+	t.Helper()
+	sp, err := keyspace.TenantStatsSpan(tn.Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ans, err := base.Commit(t.Context(), commitrequest.Request{
+		Snapshot:  ts.machine.AppliedLSN(),
+		Writes:    []commitrequest.Range{{Lower: sp.Start, Upper: sp.End}},
+		Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End}},
+	})
+	if err != nil || ans.Kind != commitrequest.Committed {
+		t.Fatalf("purge commit = (%+v, %v), want Committed", ans, err)
+	}
+	base.Release(ans.Ticket)
+	ts.waitPostApply()
+	return ans.LSN
+}
+
+func testTenantKVBytes(t *testing.T, ts *testShard) int64 {
+	t.Helper()
+	v, err := ts.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	var n int64
+	mk := keyspace.TenantStatsMinVisiblePeriodKey()
+	if err := v.Scan([]byte{0x25}, mk, func(k, val []byte) error {
+		n += int64(len(k) + len(val))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestTenantStatsBytesExactAfterPurgeAndCapSurvives(t *testing.T) {
+	ts := newTestShardWithOptions(t, ids.ShardID("shard_b"), testBase, true, false)
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	p1 := p0 + ids.StatsPeriodStart(ids.StatsPeriodMicros)
+	p2 := p1 + ids.StatsPeriodStart(ids.StatsPeriodMicros)
+	rec := ts.coord.Recorder(ts.id)
+	keep := keyspace.ForTenant(1, "keep")
+	for i := range 100 {
+		rec.RecordTenantQuery(queryprocessor.TenantQuerySample{
+			Origin:          queryprocessor.SnapshotOrigin{LSN: 0},
+			Tenant:          keyspace.ForTenant(1, fmt.Sprintf("b%03d", i)),
+			PeriodStart:     p0,
+			ExecutionTimeUs: 1,
+		})
+	}
+	rec.RecordTenantQuery(queryprocessor.TenantQuerySample{
+		Origin:          queryprocessor.SnapshotOrigin{LSN: 0},
+		Tenant:          keep,
+		PeriodStart:     p0,
+		ExecutionTimeUs: 1,
+	})
+	ts.passFlushInterval(t)
+	ts.ex.RunUntilQuiet()
+	ts.waitPostApply()
+
+	for i := range 100 {
+		testPurgeSpanCommit(t, ts, ts.adj, keyspace.ForTenant(1, fmt.Sprintf("b%03d", i)))
+	}
+	ts.passFlushInterval(t)
+	ts.ex.RunUntilQuiet()
+
+	gotMetric := int64(ts.coord.TenantMetrics()[0].Bytes)
+	gotKV := testTenantKVBytes(t, ts)
+	if gotMetric != gotKV || gotKV == 0 {
+		t.Fatalf("after partial purge metric=%d kv=%d (want equal and > 0)", gotMetric, gotKV)
+	}
+
+	// With p1 sized to exactly MaxBytesPerShard - gotKV, p0 (keep) must NOT be
+	// evicted; phantom purged bytes from b000..b099 would push remaining over
+	// MaxBytesPerShard and evict keep.
+	st := ts.coord.shards[ts.id].tenant
+	st.mu.Lock()
+	tm, _ := st.term.Get()
+	tm.addPeriodBytesLocked(p1, MaxBytesPerShard-gotKV)
+	target := tm.computeEvictionTargetLocked(p2)
+	st.term = opt.Some(tm)
+	st.mu.Unlock()
+	if target.IsSome() {
+		t.Fatalf("computeEvictionTargetLocked = %v, want None (keep must survive capacity check)", target)
+	}
+	// Verify capacity eviction DOES trigger when persistedBytes exceeds MaxBytesPerShard.
+	st.mu.Lock()
+	tm, _ = st.term.Get()
+	tm.addPeriodBytesLocked(p1, 1)
+	overTarget, overOK := tm.computeEvictionTargetLocked(p2).Get()
+	tm.addPeriodBytesLocked(p1, -(MaxBytesPerShard - gotKV + 1))
+	st.term = opt.Some(tm)
+	st.mu.Unlock()
+	if !overOK || overTarget != p1 {
+		t.Fatalf("over-capacity computeEvictionTargetLocked = (%d, %v), want (%d, true)", overTarget, overOK, p1)
+	}
+
+	// Purge keep too, then advance past retention: periodBytes and persistedBytes must be 0.
+	testPurgeSpanCommit(t, ts, ts.adj, keep)
+	if got := int64(ts.coord.TenantMetrics()[0].Bytes); got != 0 {
+		t.Fatalf("after full purge metric = %d, want 0", got)
+	}
+	if _, err := ts.clk.Advance(RetentionPeriod + time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		ts.passFlushInterval(t)
+		ts.ex.RunUntilQuiet()
+	}
+	st.mu.Lock()
+	tm, _ = st.term.Get()
+	pb, pLen := tm.persistedBytes, len(tm.periodBytes)
+	st.mu.Unlock()
+	if pb != 0 || pLen != 0 {
+		t.Fatalf("after purge+retention persistedBytes=%d periodBytes=%d, want 0 and 0", pb, pLen)
+	}
+}
+
+func TestTenantStatsLoadReloadsAfterConcurrentPurge(t *testing.T) {
+	ts := newTestShardWithOptions(t, ids.ShardID("shard_lr"), testBase, true, false)
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	tn := keyspace.ForTenant(1, "stale-load")
+	ts.coord.Recorder(ts.id).RecordTenantQuery(queryprocessor.TenantQuerySample{
+		Origin:          queryprocessor.SnapshotOrigin{LSN: 0},
+		Tenant:          tn,
+		PeriodStart:     p0,
+		ExecutionTimeUs: 1,
+	})
+	ts.passFlushInterval(t)
+	ts.ex.RunUntilQuiet()
+	ts.waitPostApply()
+
+	// Re-elect a fresh unloaded term and capture a view BEFORE the purge applies.
+	ts.coord.OnSteppedDown(ts.id)
+	ts.coord.OnBecameLeader(ts.id)
+	preView, err := ts.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = preView.Close() }()
+
+	testPurgeSpanCommit(t, ts, ts.adj, tn)
+
+	st := ts.coord.shards[ts.id].tenant
+	st.mu.Lock()
+	tm, _ := st.term.Get()
+	tid := tm.id
+	st.mu.Unlock()
+	stale, lerr := st.ensureLoadedFromView(tid, preView, p0)
+	if lerr != nil || !stale {
+		t.Fatalf("ensureLoadedFromView before purge = (stale=%v, err=%v), want (true, nil)", stale, lerr)
+	}
+	st.mu.Lock()
+	tm, _ = st.term.Get()
+	st.mu.Unlock()
+	if tm.loaded || tm.persistedBytes != 0 {
+		t.Fatalf("stale load committed: loaded=%v persistedBytes=%d, want false and 0", tm.loaded, tm.persistedBytes)
+	}
+}
+
+func TestTenantStatsTermFloorAndCap(t *testing.T) {
+	ts := newTestShardWithOptions(t, ids.ShardID("shard_f"), testBase, true, false)
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	rec := ts.coord.Recorder(ts.id)
+	a := keyspace.ForTenant(1, "a")
+
+	// Step-down after purge: next term's leaderFloorLSN rejects pre-purge sample.
+	lsn1 := testPurgeSpanCommit(t, ts, ts.adj, a)
+	ts.coord.OnSteppedDown(ts.id)
+	// Also verify step-down drops leader-only metrics (m16).
+	if m := ts.coord.TenantMetrics(); len(m) != 0 {
+		t.Fatalf("TenantMetrics after OnSteppedDown = %+v, want empty", m)
+	}
+	ts.coord.OnBecameLeader(ts.id)
+	rec.RecordTenantQuery(queryprocessor.TenantQuerySample{Origin: queryprocessor.SnapshotOrigin{LSN: lsn1 - 1}, Tenant: a, PeriodStart: p0, ExecutionTimeUs: 1})
+	// Global tenantless SnapshotOrigin{} (LSN 0) remains exempt from leaderFloorLSN.
+	rec.RecordTenantQuery(queryprocessor.TenantQuerySample{Origin: queryprocessor.SnapshotOrigin{}, Tenant: keyspace.NoTenant(), PeriodStart: p0, ExecutionTimeUs: 2})
+	rows := readAllTenantRows(t, ts.coord, nil)
+	if len(rows) != 1 {
+		t.Fatalf("after step-down purge rows = %+v, want only Global tenantless row", rows)
+	}
+	if _, ok := rows[0].Key.(keyspace.TenantStatsTenantlessRow); !ok {
+		t.Fatalf("expected Global tenantless row, got %#v", rows[0].Key)
+	}
+
+	// Follower-applied purge while stepped down: next term's leaderFloorLSN blocks revival.
+	ts.coord.OnSteppedDown(ts.id)
+	lsn2 := testPurgeSpanCommit(t, ts, ts.adj, a)
+	ts.coord.OnBecameLeader(ts.id)
+	rec.RecordTenantQuery(queryprocessor.TenantQuerySample{Origin: queryprocessor.SnapshotOrigin{LSN: lsn2 - 1}, Tenant: a, PeriodStart: p0, ExecutionTimeUs: 1})
+	for _, r := range readAllTenantRows(t, ts.coord, nil) {
+		if tr, ok := r.Key.(keyspace.TenantStatsTenantRow); ok && tr.Tenant == a {
+			t.Fatalf("follower-applied purge revived tenant a: %+v", r)
+		}
+	}
+
+	// 10,001st purge evicts oldest guard and raises leaderFloorLSN so tenant a cannot revive.
+	mk := func(tn keyspace.Tenant) []logentry.Mutation {
+		sp, err := keyspace.TenantStatsSpan(tn.Scope())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []logentry.Mutation{logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End}}
+	}
+	baseLSN := ts.machine.AppliedLSN() + 10
+	ts.coord.PreApplyEntry(ts.id, baseLSN, mk(a))
+	for i := range maxPurgedAtEntries {
+		ts.coord.PreApplyEntry(ts.id, baseLSN+logentry.LSN(1+i), mk(keyspace.ForTenant(1, fmt.Sprintf("x%d", i))))
+	}
+	rec.RecordTenantQuery(queryprocessor.TenantQuerySample{Origin: queryprocessor.SnapshotOrigin{LSN: baseLSN - 1}, Tenant: a, PeriodStart: p0, ExecutionTimeUs: 1})
+	for _, r := range readAllTenantRows(t, ts.coord, nil) {
+		if tr, ok := r.Key.(keyspace.TenantStatsTenantRow); ok && tr.Tenant == a {
+			t.Fatalf("cap-evicted purge guard revived tenant a: %+v", r)
+		}
+	}
+}
+
+func TestTenantStatsPurgePendingBuildingAndPlanWait(t *testing.T) {
+	ts := newTestShardWithOptions(t, ids.ShardID("shard_pb"), testBase, true, false)
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	rec := ts.coord.Recorder(ts.id)
+	a := keyspace.ForTenant(1, "pend-a")
+	b := keyspace.ForTenant(1, "pend-b")
+
+	// m03: purge clears pending without any flush.
+	rec.RecordTenantQuery(queryprocessor.TenantQuerySample{Origin: queryprocessor.SnapshotOrigin{LSN: 0}, Tenant: a, PeriodStart: p0, ExecutionTimeUs: 1})
+	testPurgeSpanCommit(t, ts, ts.adj, a)
+	if rows := readAllTenantRows(t, ts.coord, nil); len(rows) != 0 {
+		t.Fatalf("pending delta survived purge: %+v", rows)
+	}
+
+	// m05 + m06: purge while chunk is in chunkBuilding removes tenant from building
+	// and causes planFlushChunk on a pre-purge view to return waitPurgeLSN == purgeLSN.
+	rec.RecordTenantQuery(queryprocessor.TenantQuerySample{Origin: queryprocessor.SnapshotOrigin{LSN: 1}, Tenant: a, PeriodStart: p0, ExecutionTimeUs: 1})
+	rec.RecordTenantQuery(queryprocessor.TenantQuerySample{Origin: queryprocessor.SnapshotOrigin{LSN: 1}, Tenant: b, PeriodStart: p0, ExecutionTimeUs: 2})
+	st := ts.coord.shards[ts.id].tenant
+	preView, err := ts.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = preView.Close() }()
+
+	encA, err := keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsTenantRow{Tenant: a, PeriodStart: p0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encB, err := keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsTenantRow{Tenant: b, PeriodStart: p0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := []tenantDeltaItem{
+		{key: tenantDeltaKey{tenant: a, period: p0}, rawKey: encA, val: keyspace.TenantStatsValue{QueryCount: 1}},
+		{key: tenantDeltaKey{tenant: b, period: p0}, rawKey: encB, val: keyspace.TenantStatsValue{QueryCount: 1}},
+	}
+	var tid termID
+	const fid flushID = 77
+	st.mu.Lock()
+	tm, _ := st.term.Get()
+	tid = tm.id
+	tm.pending = make(map[tenantDeltaKey]keyspace.TenantStatsValue)
+	tm.chunk = tenantChunkBuilding{id: fid, items: append([]tenantDeltaItem(nil), batch...)}
+	st.term = opt.Some(tm)
+	st.mu.Unlock()
+
+	purgeLSN := testPurgeSpanCommit(t, ts, ts.adj, a)
+
+	// m06: building chunk must have filtered out a while retaining b.
+	st.mu.Lock()
+	tm, _ = st.term.Get()
+	cb, ok := tm.chunk.(tenantChunkBuilding)
+	st.mu.Unlock()
+	if !ok || len(cb.items) != 1 || cb.items[0].key.tenant != b {
+		t.Fatalf("chunkBuilding after purge = (%+v, ok=%v), want only tenant b", cb.items, ok)
+	}
+
+	// m05: planFlushChunk on pre-purge view with a still in batch (and building restored)
+	// waits for purgeLSN.
+	st.mu.Lock()
+	tm, _ = st.term.Get()
+	tm.chunk = tenantChunkBuilding{id: fid, items: append([]tenantDeltaItem(nil), batch...)}
+	st.term = opt.Some(tm)
+	st.mu.Unlock()
+	plan, perr := st.planFlushChunk(tid, fid, preView, batch)
+	if perr != nil || plan.waitPurgeLSN != purgeLSN {
+		t.Fatalf("planFlushChunk waitPurgeLSN = (%d, %v), want (%d, nil)", plan.waitPurgeLSN, perr, purgeLSN)
+	}
+	// Cleanly restore idle so subsequent tests/cleanup stay tidy.
+	st.mu.Lock()
+	tm, _ = st.term.Get()
+	tm.chunk = tenantChunkIdle{}
+	st.term = opt.Some(tm)
+	st.mu.Unlock()
+}
+
+func TestTenantStatsPersistedCapRestartAndChunkLimit(t *testing.T) {
+	ts := newTestShardWithOptions(t, ids.ShardID("shard_pc"), testBase, true, false)
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	// m18: FlushMaxKeys chunk bound enforced across FlushMaxKeys+5 tenants.
+	var maxMuts atomic.Int64
+	var flushCount atomic.Int64
+	ts.mu.Lock()
+	ts.commitWrap = func(base shardcommit.Leader) shardcommit.Leader {
+		return fakeLeader{commit: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			flushCount.Add(1)
+			n := int64(len(req.Mutations))
+			for {
+				cur := maxMuts.Load()
+				if n <= cur || maxMuts.CompareAndSwap(cur, n) {
+					break
+				}
+			}
+			return base.Commit(ctx, req)
+		}}
+	}
+	ts.mu.Unlock()
+
+	rec := ts.coord.Recorder(ts.id)
+	for i := range FlushMaxKeys + 5 {
+		rec.RecordTenantQuery(queryprocessor.TenantQuerySample{
+			Origin:          queryprocessor.SnapshotOrigin{LSN: 0},
+			Tenant:          keyspace.ForTenant(1, fmt.Sprintf("ck-%04d", i)),
+			PeriodStart:     p0,
+			ExecutionTimeUs: 1,
+		})
+	}
+	ts.passFlushInterval(t)
+	ts.ex.RunUntilQuiet()
+	ts.waitPostApply()
+	if maxMuts.Load() > FlushMaxKeys || flushCount.Load() < 2 {
+		t.Fatalf("chunked flush got maxMuts=%d flushCount=%d, want <= %d and >= 2", maxMuts.Load(), flushCount.Load(), FlushMaxKeys)
+	}
+
+	// Seed remaining tenants directly in KV so p0 holds exactly MaxTenantsPerPeriod persisted rows.
+	ts.mu.Lock()
+	ts.commitWrap = nil
+	ts.mu.Unlock()
+	for start := FlushMaxKeys + 5; start < MaxTenantsPerPeriod; start += 500 {
+		end := min(start+500, MaxTenantsPerPeriod)
+		muts := make([]logentry.Mutation, 0, end-start)
+		for i := start; i < end; i++ {
+			k, err := keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsTenantRow{
+				Tenant:      keyspace.ForTenant(1, fmt.Sprintf("ck-%04d", i)),
+				PeriodStart: p0,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			muts = append(muts, logentry.TablePut{Key: k, Value: keyspace.EncodeTenantStatsValue(keyspace.TenantStatsValue{QueryCount: 1})})
+		}
+		ans, err := ts.adj.Commit(t.Context(), commitrequest.Request{
+			Snapshot:  ts.machine.AppliedLSN(),
+			Mutations: muts,
+		})
+		if err != nil || ans.Kind != commitrequest.Committed {
+			t.Fatalf("seed commit = (%+v, %v)", ans, err)
+		}
+		ts.adj.Release(ans.Ticket)
+		ts.waitPostApply()
+	}
+
+	// m09 + m10: re-elect term 2, record extra tenant BEFORE load runs (so known only
+	// has 1 entry while persisted gets all 5,000 from KV on load), then flush!
+	ts.coord.OnSteppedDown(ts.id)
+	ts.coord.OnBecameLeader(ts.id)
+	extra := keyspace.ForTenant(1, "ck-overflow")
+	rec.RecordTenantQuery(queryprocessor.TenantQuerySample{
+		Origin:          queryprocessor.SnapshotOrigin{LSN: ts.machine.AppliedLSN()},
+		Tenant:          extra,
+		PeriodStart:     p0,
+		ExecutionTimeUs: 1,
+	})
+	ts.ex.RunUntilQuiet()
+	if got := ts.coord.TenantMetrics()[0].PeriodTenants; got != MaxTenantsPerPeriod {
+		t.Fatalf("after restart load PeriodTenants = %d, want %d (m10)", got, MaxTenantsPerPeriod)
+	}
+	ts.passFlushInterval(t)
+	ts.ex.RunUntilQuiet()
+	ts.waitPostApply()
+
+	var otherCount uint64
+	for _, r := range readAllTenantRows(t, ts.coord, nil) {
+		switch tr := r.Key.(type) {
+		case keyspace.TenantStatsTenantRow:
+			if tr.Tenant == extra {
+				t.Fatalf("5001st tenant after restart escaped persisted cap: %+v (m09)", r)
+			}
+		case keyspace.TenantStatsOtherRow:
+			otherCount += r.Value.QueryCount
+		}
+	}
+	if otherCount != 1 {
+		t.Fatalf("other row QueryCount after restart overflow = %d, want 1", otherCount)
+	}
+}
+
+func TestTenantStatsMinVisibleKeyAndReaderCutoff(t *testing.T) {
+	ts := newTestShardWithOptions(t, ids.ShardID("shard_mv"), testBase, true, false)
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+
+	pOld := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now().Add(-RetentionPeriod - time.Hour)))
+	pCur := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	tn := keyspace.ForTenant(1, "mv-t")
+	rec := ts.coord.Recorder(ts.id)
+	rec.RecordTenantQuery(queryprocessor.TenantQuerySample{Origin: queryprocessor.SnapshotOrigin{LSN: 0}, Tenant: tn, PeriodStart: pOld, ExecutionTimeUs: 1})
+	rec.RecordTenantQuery(queryprocessor.TenantQuerySample{Origin: queryprocessor.SnapshotOrigin{LSN: 0}, Tenant: tn, PeriodStart: pCur, ExecutionTimeUs: 2})
+	ts.passFlushInterval(t)
+	ts.ex.RunUntilQuiet()
+	ts.waitPostApply()
+
+	// m13: minVisiblePeriod cutoff key must be written to KV with pOld + 10m.
+	v, err := ts.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, found, gerr := v.Get(keyspace.TenantStatsMinVisiblePeriodKey())
+	_ = v.Close()
+	if gerr != nil || !found {
+		t.Fatalf("minVisiblePeriod key = (found=%v, err=%v), want found", found, gerr)
+	}
+	mv, derr := keyspace.DecodeStatsPeriodValue(raw)
+	if derr != nil || mv != pOld+ids.StatsPeriodStart(ids.StatsPeriodMicros) {
+		t.Fatalf("minVisiblePeriod = (%d, %v), want %d", mv, derr, pOld+ids.StatsPeriodStart(ids.StatsPeriodMicros))
+	}
+
+	// m14: reader enforces minVisiblePeriod cutoff against both persisted rows and pending deltas.
+	oldRawKey, err := keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsTenantRow{Tenant: keyspace.ForTenant(1, "hidden-kv"), PeriodStart: pOld})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ans, err := ts.adj.Commit(t.Context(), commitrequest.Request{
+		Snapshot:  ts.machine.AppliedLSN(),
+		Mutations: []logentry.Mutation{logentry.TablePut{Key: oldRawKey, Value: keyspace.EncodeTenantStatsValue(keyspace.TenantStatsValue{QueryCount: 9})}},
+	})
+	if err != nil || ans.Kind != commitrequest.Committed {
+		t.Fatalf("seed hidden row = (%+v, %v)", ans, err)
+	}
+	ts.adj.Release(ans.Ticket)
+	ts.waitPostApply()
+
+	st := ts.coord.shards[ts.id].tenant
+	st.mu.Lock()
+	tm, _ := st.term.Get()
+	tm.addPendingLocked(tenantDeltaKey{tenant: keyspace.ForTenant(1, "hidden-mem"), period: pOld}, keyspace.TenantStatsValue{QueryCount: 7})
+	st.term = opt.Some(tm)
+	st.mu.Unlock()
+
+	for _, r := range readAllTenantRows(t, ts.coord, nil) {
+		if tr, ok := r.Key.(keyspace.TenantStatsTenantRow); ok && tr.PeriodStart < mv {
+			t.Fatalf("reader exposed row below minVisiblePeriod %d: %+v (m14)", mv, r)
+		}
 	}
 }

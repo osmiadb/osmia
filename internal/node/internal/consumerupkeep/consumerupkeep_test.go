@@ -347,6 +347,59 @@ func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *test
 	})
 }
 
+func TestFireScheduleReportsStatsCallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		m := openTestMachine(t, clk, ex)
+		commitTime := clk.Now().Round(time.Microsecond)
+		leader := &stubLeader{answers: []commitrequest.Answer{{
+			Kind:       commitrequest.Committed,
+			LSN:        7,
+			CommitTime: commitTime,
+			Emits:      []commitrequest.AssignedEmit{{}, {}},
+		}}}
+		type firedCall struct {
+			shardID    ids.ShardID
+			origin     logentry.LSN
+			commitTime time.Time
+			count      uint64
+		}
+		var calls []firedCall
+		r := New(Config{
+			DataShards: []Shard{{
+				ID:                 ids.ShardID("global"),
+				IsGlobal:           true,
+				Machine:            m,
+				CommittedLSN:       func() logentry.LSN { return 0 },
+				CatalogVersion:     func() logentry.LSN { return 0 },
+				Leading:            func() (shardcommit.Leader, error) { return leader, nil },
+				ConsumerState:      nil,
+				WaitCatalogApplied: func(context.Context) error { return nil },
+			}},
+			CatchUpCatalog: func(context.Context, ids.ShardID) error { return nil },
+			ConsumersReady: func(ids.ShardID, []ids.ObjectID) {},
+			DiskFull:       nil,
+			OnScheduleFired: func(shardID ids.ShardID, origin logentry.LSN, ct time.Time, count uint64) {
+				calls = append(calls, firedCall{shardID: shardID, origin: origin, commitTime: ct, count: count})
+			},
+		})
+		var pass streamupkeep.Pass
+		pass.Begin()
+		if err := r.fireSchedule(t.Context(), ids.ShardID("global"), ids.ObjectID(42), streamupkeep.Work{Kind: streamupkeep.ScheduleFireWork, ID: 42}, &pass); err != nil {
+			t.Fatal(err)
+		}
+		if len(calls) != 1 || calls[0].shardID != ids.ShardID("global") || calls[0].origin != 7 || !calls[0].commitTime.Equal(commitTime) || calls[0].count != 2 {
+			t.Fatalf("OnScheduleFired calls = %+v, want single (global, 7, %v, 2)", calls, commitTime)
+		}
+	})
+}
+
 func TestWithDeliveryCompletedDefaultsAndZero(t *testing.T) {
 	c := adjudicatorConsumer(&catalog.Consumer{
 		ID: 1, Stream: 2, Start: catalog.StartLatest{},

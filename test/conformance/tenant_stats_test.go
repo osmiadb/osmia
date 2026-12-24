@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -148,6 +149,12 @@ func TestTenantStatsAuthModesAndAll14Columns(t *testing.T) {
 			t.Fatalf("settle %d (%s) failed: %v", i, stmt, err)
 		}
 	}
+	// Receive the NAK redelivery so delivered_event_count is exact (6).
+	cs.credit(t, 1)
+	redel := cs.take(t, 1)
+	if !bytes.Equal(redel[0].GetEventId(), ev[1].GetEventId()) {
+		t.Fatalf("redelivered event = %x, want %x", redel[0].GetEventId(), ev[1].GetEventId())
+	}
 	cs.close(t)
 
 	// Queue emit + deliver + ACK on org-1.
@@ -247,8 +254,8 @@ func TestTenantStatsAuthModesAndAll14Columns(t *testing.T) {
 	if org1["emitted_event_count"] != 6 {
 		t.Errorf("org-1 emitted_event_count = %d, want 6 (4 ev + 1 async + 1 queue)", org1["emitted_event_count"])
 	}
-	if org1["delivered_event_count"] < 5 {
-		t.Errorf("org-1 delivered_event_count = %d, want >= 5 (4 ev + 1 queue, incl. NAK redelivery)", org1["delivered_event_count"])
+	if org1["delivered_event_count"] != 6 {
+		t.Errorf("org-1 delivered_event_count = %d, want 6 (4 ev + 1 NAK redelivery + 1 queue)", org1["delivered_event_count"])
 	}
 	if org1["settled_event_count"] != 5 {
 		t.Errorf("org-1 settled_event_count = %d, want 5 (ACK+NAK+DEFER+TERM+queue ACK)", org1["settled_event_count"])

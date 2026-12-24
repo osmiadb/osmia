@@ -64,6 +64,7 @@ var BackupFaultSceneNames = []string{
 
 const (
 	backupFaultBasePeriodicGap = 156*time.Hour + time.Minute
+	backupFaultBaseFenceOffset = 150 * time.Hour
 	backupFaultLargeRowBytes   = 3 << 20
 	backupFaultLargeRows       = 3
 	backupFaultTearBytes       = 64
@@ -171,6 +172,32 @@ func archiveWindow(srv *s3fake.Server, prefix string, wantShards []ids.ShardID) 
 		}
 	}
 	return tMin, tSafe, tSafe > tMin
+}
+
+func checkArchiveCoversBurst(bases map[ids.ShardID][]archiveBaseDetail, wantShards []ids.ShardID, burstAt time.Time) error {
+	if len(wantShards) == 0 {
+		return errors.New("archive burst coverage check requires at least one shard")
+	}
+	burstNanos := backupfmt.UnixNanos(burstAt.UTC().UnixNano())
+	for _, sid := range wantShards {
+		sb := bases[sid]
+		if len(sb) == 0 {
+			return fmt.Errorf("archive missing base manifests for shard %q", sid)
+		}
+		minBase := sb[0]
+		for _, b := range sb[1:] {
+			if b.cutTime < minBase.cutTime {
+				minBase = b
+			}
+		}
+		if minBase.cutTime > burstNanos {
+			return fmt.Errorf("shard %q earliest retained base LSN %d cut at %s (%d) is past burst start %s (%d)",
+				sid, minBase.lsn,
+				time.Unix(0, int64(minBase.cutTime)).UTC().Format(time.RFC3339Nano), minBase.cutTime,
+				burstAt.UTC().Format(time.RFC3339Nano), burstNanos)
+		}
+	}
+	return nil
 }
 
 func watermarksAtOrPast(srv *s3fake.Server, prefix string, wantShards []ids.ShardID, floor backupfmt.UnixNanos) bool {

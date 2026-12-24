@@ -171,8 +171,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		DataShards:    dataMachines,
 	})
 	n.stats = newStatsCoordinator(n)
-	n.diskMon.OnEnter(n.stats.OnDiskFullEntered)
-	n.diskMon.OnRecover(n.stats.OnDiskFullRecovered)
+	n.diskMon.OnTransition(n.stats.OnDiskTransition)
 	n.consumers = delivery.New(delivery.Config{
 		Shards:        newDeliveryAccess(n),
 		Executor:      o.Executor,

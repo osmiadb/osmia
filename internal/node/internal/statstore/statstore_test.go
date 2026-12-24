@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/mem"
+	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -36,6 +37,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/stream"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
+	"github.com/osmiadb/osmia/internal/testkit/vfstest"
 )
 
 // testBase is fixed far in the future so Virtual.Advance never turns into a
@@ -48,18 +50,18 @@ type postWaiter struct {
 }
 
 type testShard struct {
-	t        *testing.T
-	id       ids.ShardID
-	clk      *clock.Virtual
-	ex       *background.Executor
-	pool     *kv.Pool
-	machine  *statemachine.Machine
-	log      *mem.Log
-	adj      *adjudicator.Adjudicator
-	coord    *Coordinator
-	diskFull atomic.Bool
-	kvReads  atomic.Int64
-	commits  atomic.Int64
+	t       *testing.T
+	id      ids.ShardID
+	clk     *clock.Virtual
+	ex      *background.Executor
+	pool    *kv.Pool
+	machine *statemachine.Machine
+	log     *mem.Log
+	adj     *adjudicator.Adjudicator
+	coord   *Coordinator
+	disk    atomic.Uint64 // a diskmon.TransitionGen
+	kvReads atomic.Int64
+	commits atomic.Int64
 
 	mu           sync.Mutex
 	onPreApply   func(lsn logentry.LSN, muts []logentry.Mutation)
@@ -249,7 +251,7 @@ func newTestShard(t *testing.T, base time.Time) *testShard {
 		Clock:       clk,
 		LeaderTime:  base,
 		WaitApplied: m.Views().Wait,
-		IsDiskFull:  ts.diskFull.Load,
+		IsDiskFull:  ts.isDiskFull,
 	})
 	t.Cleanup(func() { ts.adj.StopWaiting() })
 
@@ -258,20 +260,32 @@ func newTestShard(t *testing.T, base time.Time) *testShard {
 	return ts
 }
 
+func (ts *testShard) diskState() diskmon.TransitionGen {
+	return diskmon.TransitionGen(ts.disk.Load())
+}
+
+func (ts *testShard) isDiskFull() bool { return ts.diskState().Full() }
+
+// storeDisk changes the disk state without delivering a transition callback.
+func (ts *testShard) storeDisk(full bool) {
+	if ts.isDiskFull() != full {
+		ts.disk.Add(1)
+	}
+}
+
 func (ts *testShard) setDiskFull(full bool) {
-	prev := ts.diskFull.Swap(full)
-	if !prev && full {
-		ts.coord.OnDiskFullEntered()
-	} else if prev && !full {
-		ts.coord.OnDiskFullRecovered()
+	prev := ts.diskState()
+	ts.storeDisk(full)
+	if gen := ts.diskState(); gen != prev {
+		ts.coord.OnDiskTransition(gen)
 	}
 }
 
 func (ts *testShard) newCoordinator(ex *background.Executor) *Coordinator {
 	return New(Config{
-		Clock:    ts.clk,
-		Executor: ex,
-		DiskFull: ts.diskFull.Load,
+		Clock:     ts.clk,
+		Executor:  ex,
+		DiskState: ts.diskState,
 		StopOnFailure: func(err error) {
 			ts.mu.Lock()
 			fn := ts.onFatal
@@ -863,8 +877,8 @@ func TestDiskFullCrossingPeriodBoundaryBeforeTick(t *testing.T) {
 		}
 	})
 
-	// Subcase (c): flipping diskFull without OnDiskFullEntered /
-	// OnDiskFullRecovered does not mutate statstore's owned DISK_FULL state,
+	// Subcase (c): flipping the disk state without a transition callback does
+	// not mutate statstore's owned DISK_FULL state,
 	// so healthy samples in p0 persist.
 	t.Run("unlocked_diskfull_flip_without_callbacks_keeps_healthy", func(t *testing.T) {
 		base := time.Date(2100, 1, 1, 10, 9, 0, 0, time.UTC)
@@ -879,12 +893,12 @@ func TestDiskFullCrossingPeriodBoundaryBeforeTick(t *testing.T) {
 		if _, err := ts.clk.Advance(40 * time.Second); err != nil {
 			t.Fatal(err)
 		}
-		ts.diskFull.Store(true)
+		ts.storeDisk(true)
 		rec.RecordStatement(makeSample(p0, "df.nocb", 3, "SELECT 3", 30, "t3", 0, opt.None[string]()))
 		if _, err := ts.clk.Advance(25 * time.Second); err != nil {
 			t.Fatal(err)
 		}
-		ts.diskFull.Store(false)
+		ts.storeDisk(false)
 		backgroundtest.RunFor(t, ts.ex, ts.clk, time.Minute)
 
 		if got := ts.countPersistedInPeriod(t, p0); got != 1 {
@@ -909,16 +923,17 @@ func TestRecordStatementDuringRecoveryKeepsHealthySamples(t *testing.T) {
 	coord = New(Config{
 		Clock:    ts.clk,
 		Executor: ts.ex,
-		DiskFull: func() bool {
+		DiskState: func() diskmon.TransitionGen {
 			if simulateRace.CompareAndSwap(true, false) {
 				diskFullPolls.Add(1)
-				// Simulate OnDiskFullRecovered finishing after RecordStatement
-				// observed true and before it acquired s.mu.
-				ts.diskFull.Store(false)
-				coord.OnDiskFullRecovered()
-				return true
+				// Simulate the recovery finishing after RecordStatement
+				// observed DISK_FULL and before it acquired s.mu.
+				stale := ts.diskState()
+				ts.storeDisk(false)
+				coord.OnDiskTransition(ts.diskState())
+				return stale
 			}
-			return ts.diskFull.Load()
+			return ts.diskState()
 		},
 		StopOnFailure: func(err error) { t.Errorf("statstore fatal: %v", err) },
 		Shards: []ShardConfig{{
@@ -954,12 +969,11 @@ func TestRecordStatementDuringRecoveryKeepsHealthySamples(t *testing.T) {
 	simulateRace.Store(true)
 	rec.RecordStatement(makeSample(p0, "df.race2", 2, "SELECT 2", 20, "r2", 0, opt.None[string]()))
 	if simulateRace.CompareAndSwap(true, false) {
-		ts.diskFull.Store(false)
-		coord.OnDiskFullRecovered()
+		ts.setDiskFull(false)
 	}
 
 	if got := diskFullPolls.Load(); got != 0 {
-		t.Fatalf("RecordStatement polled cfg.DiskFull %d times, want 0", got)
+		t.Fatalf("RecordStatement polled cfg.DiskState %d times, want 0", got)
 	}
 	backgroundtest.RunFor(t, ts.ex, ts.clk, 20*time.Second)
 	if got := ts.countPersistedInPeriod(t, p0); got != 2 {
@@ -982,7 +996,7 @@ func TestDiskFullFlushFailureDiscardsFinishedPeriod(t *testing.T) {
 				if _, err := ts.clk.Advance(15 * time.Second); err != nil {
 					return commitrequest.Answer{}, err
 				}
-				ts.diskFull.Store(true)
+				ts.storeDisk(true)
 				return commitrequest.Answer{}, dberr.New(reasons.DiskFull, "disk full during flush")
 			}
 			return baseLeader.Commit(ctx, req)
@@ -1000,7 +1014,7 @@ func TestDiskFullFlushFailureDiscardsFinishedPeriod(t *testing.T) {
 	if rows := ts.readAll(t); len(rows) != 0 {
 		t.Fatalf("finished period p0 survived DISK_FULL flush failure: %+v", rows)
 	}
-	ts.diskFull.Store(false)
+	ts.storeDisk(false)
 	backgroundtest.RunFor(t, ts.ex, ts.clk, time.Minute)
 	if got := ts.countPersistedInPeriod(t, p0); got != 0 {
 		t.Fatalf("finished period p0 persisted after recovery: %d rows", got)
@@ -1879,5 +1893,124 @@ func TestOnBecameLeaderWakesSleepingShard(t *testing.T) {
 	wantBytes := uint64(len(k) + len(v))
 	if len(ms) != 1 || ms[0].Bytes != wantBytes {
 		t.Fatalf("Metrics() after OnBecameLeader wake = %+v, want 1 entry with Bytes=%d", ms, wantBytes)
+	}
+}
+
+func TestOutOfOrderDiskTransitionsLeaveShardHealthy(t *testing.T) {
+	base := time.Date(2100, 1, 1, 10, 9, 0, 0, time.UTC)
+	ts := newTestShard(t, base)
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(base))
+	rec := ts.coord.Recorder(ts.id)
+
+	var avail atomic.Uint64
+	m := diskmon.New(diskmon.Config{
+		FS: &vfstest.HookFS{
+			Base: vfs.NewMem(),
+			OnStatfs: func(vfs.FS, string) (vfs.DiskSpace, error) {
+				return vfs.DiskSpace{Avail: avail.Load(), Total: 1 << 50}, nil
+			},
+		},
+		Dir:           "data",
+		InMemory:      false,
+		Clock:         ts.clk,
+		Logger:        nil,
+		StopOnFailure: func(err error) { t.Errorf("diskmon fatal: %v", err) },
+		KVStores:      nil,
+		RefStepMax:    nil,
+		DataShards:    nil,
+	})
+	// The first callback recovers the disk before the shard hears that it
+	// became full, so the shard receives the recovery first.
+	m.OnTransition(func(g diskmon.TransitionGen) {
+		if !g.Full() {
+			return
+		}
+		avail.Store(1 << 40)
+		if err := m.Refresh(); err != nil {
+			t.Error(err)
+		}
+	})
+	m.OnTransition(ts.coord.OnDiskTransition)
+
+	avail.Store(0)
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if m.IsDiskFull() {
+		t.Fatal("monitor stayed in DISK_FULL")
+	}
+	sh := ts.coord.shards[ts.id]
+	sh.mu.Lock()
+	gen := sh.disk
+	sh.mu.Unlock()
+	if gen != m.State() || gen.Full() {
+		t.Fatalf("shard disk state = %d (full=%v), want %d", gen, gen.Full(), m.State())
+	}
+
+	rec.RecordStatement(makeSample(p0, "df.order", 1, "SELECT 1", 10, "o1", 0, opt.None[string]()))
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+	backgroundtest.RunFor(t, ts.ex, ts.clk, 2*time.Minute)
+	if got := ts.countPersistedInPeriod(t, p0); got != 1 {
+		t.Fatalf("persisted p0 rows = %d, want 1", got)
+	}
+}
+
+func TestNewTermSeedsDiskFullWithoutCallback(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	pCur := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
+	pOld := pCur - ids.StatsPeriodStart(ids.StatsPeriodMicros)
+	ts.storeDisk(true)
+	ts.coord.OnBecameLeader(ts.id)
+
+	ts.coord.Recorder(ts.id).RecordStatement(makeSample(pOld, "df.seed", 1, "SELECT 1", 10, "s1", 0, opt.None[string]()))
+	if rows := ts.readAll(t); len(rows) != 0 {
+		t.Fatalf("finished period is visible under DISK_FULL: %+v", rows)
+	}
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+	backgroundtest.RunFor(t, ts.ex, ts.clk, 2*time.Minute)
+	if got := ts.countPersistedInPeriod(t, pOld); got != 0 {
+		t.Fatalf("persisted rows of a finished period = %d, want 0", got)
+	}
+}
+
+func TestRecordStatementDiscardsAtPeriodBoundaryWhileDiskFull(t *testing.T) {
+	base := time.Date(2100, 1, 1, 10, 9, 50, 0, time.UTC)
+	ts := newTestShard(t, base)
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(base))
+	p1 := p0 + ids.StatsPeriodStart(ids.StatsPeriodMicros)
+	rec := ts.coord.Recorder(ts.id)
+	ts.setDiskFull(true)
+	rec.RecordStatement(makeSample(p0, "df.p0", 1, "SELECT 1", 10, "b0", 0, opt.None[string]()))
+
+	if _, err := ts.clk.Advance(20 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	rec.RecordStatement(makeSample(p1, "df.p1", 2, "SELECT 2", 20, "b1", 0, opt.None[string]()))
+	if rows := ts.readAll(t); len(rows) != 1 || rows[0].Key.PeriodStart != p1 {
+		t.Fatalf("visible rows = %+v, want only period %d", rows, p1)
+	}
+}
+
+func TestReadSkipsBuildingItemsBeforeDiskFullCut(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	pCur := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
+	pOld := pCur - ids.StatsPeriodStart(ids.StatsPeriodMicros)
+	sh := ts.coord.shards[ts.id]
+	sh.mu.Lock()
+	sh.withTerm(func(term *leaderTerm) {
+		term.chunk = chunkBuilding{id: 1, items: []deltaItem{
+			{key: keyspace.StatementStatsKey{PeriodStart: pOld, Row: keyspace.StatementStatsOther{}}, val: keyspace.StatementStatsValue{ExecutionCount: 1}},
+			{key: keyspace.StatementStatsKey{PeriodStart: pCur, Row: keyspace.StatementStatsOther{}}, val: keyspace.StatementStatsValue{ExecutionCount: 2}},
+		}}
+	})
+	sh.mu.Unlock()
+	ts.setDiskFull(true)
+
+	if rows := ts.readAll(t); len(rows) != 1 || rows[0].Key.PeriodStart != pCur {
+		t.Fatalf("visible rows = %+v, want only period %d", rows, pCur)
 	}
 }

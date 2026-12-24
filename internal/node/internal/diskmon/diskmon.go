@@ -8,10 +8,14 @@
 //   - IsDiskFull, StopBytes, FreeBytes, DiskSpaceLow, and Snapshot perform only
 //     atomic loads and never acquire mu, so they are safe under any applyMu,
 //     KV gate, or Stream gate.
-//   - mu is a leaf lock held only by Refresh and OnRecover registration.
+//   - mu is a leaf lock held only by Refresh and callback registration.
 //     Refresh never acquires applyMu, KV gates, or Stream gates, and releases
-//     mu before calling stopOnFailure, logger.Log, testport.Scene, or recovery
-//     callbacks.
+//     mu before calling stopOnFailure, logger.Log, testport.Scene, or
+//     transition and recovery callbacks.
+//   - The DISK_FULL state is one TransitionGen, which grows by one under mu on
+//     each transition. Concurrent Refresh calls can deliver callbacks out of
+//     order, so a consumer that keeps the state drops a TransitionGen that is
+//     not newer than the one it holds. OnRecover callbacks are wake-ups only.
 //   - disk_write_stop_bytes is the saturating sum of W_KV (max StepBytesMax
 //     across all shards), W_RefKV (ref StepBytesMax), W_Columnar (max of
 //     DefaultTargetFileBytes and largestLivePartBytes + FrameOverheadBytes
@@ -97,6 +101,13 @@ type Config struct {
 	DataShards    []*statemachine.Machine
 }
 
+// TransitionGen numbers the DISK_FULL transitions of a Monitor. It is 0 before
+// the first transition and grows by one on each, so it also tells the state.
+type TransitionGen uint64
+
+// Full reports whether the transition g left the disk in DISK_FULL.
+func (g TransitionGen) Full() bool { return g&1 == 1 }
+
 // Snapshot holds the published values of Monitor.
 type Snapshot struct {
 	FreeBytes opt.Val[vfs.DiskBytes]
@@ -140,16 +151,16 @@ type Monitor struct {
 	hasFree      atomic.Bool
 	freeBytes    atomic.Uint64
 	stopBytes    atomic.Uint64
-	diskFull     atomic.Bool
+	transition   atomic.Uint64
 	diskSpaceLow atomic.Bool
 
-	// mu is a leaf lock protecting ring, state transition flags, onEnter, and onRecover.
-	mu        sync.Mutex
-	ring      sampleRing
-	wasFull   bool
-	wasLow    bool
-	onEnter   []func()
-	onRecover []func()
+	// mu is a leaf lock protecting ring, wasLow, writes of transition,
+	// onTransition, and onRecover.
+	mu           sync.Mutex
+	ring         sampleRing
+	wasLow       bool
+	onTransition []func(TransitionGen)
+	onRecover    []func()
 }
 
 // New constructs a Monitor without starting its background task or running an
@@ -192,14 +203,14 @@ func (m *Monitor) Close() error {
 	return nil
 }
 
-// OnEnter registers fn to run after mu is released whenever the monitor
-// transitions into DISK_FULL.
-func (m *Monitor) OnEnter(fn func()) {
+// OnTransition registers fn to run after mu is released on each transition into
+// or out of DISK_FULL. Calls can arrive out of order.
+func (m *Monitor) OnTransition(fn func(TransitionGen)) {
 	if fn == nil {
 		return
 	}
 	m.mu.Lock()
-	m.onEnter = append(m.onEnter, fn)
+	m.onTransition = append(m.onTransition, fn)
 	m.mu.Unlock()
 }
 
@@ -216,7 +227,10 @@ func (m *Monitor) OnRecover(fn func()) {
 
 // IsDiskFull reports whether free disk space is currently below
 // disk_write_stop_bytes.
-func (m *Monitor) IsDiskFull() bool { return m.diskFull.Load() }
+func (m *Monitor) IsDiskFull() bool { return m.State().Full() }
+
+// State returns the TransitionGen of the current DISK_FULL state.
+func (m *Monitor) State() TransitionGen { return TransitionGen(m.transition.Load()) }
 
 // StopBytes returns the current disk_write_stop_bytes threshold.
 func (m *Monitor) StopBytes() vfs.DiskBytes {
@@ -241,7 +255,7 @@ func (m *Monitor) Snapshot() Snapshot {
 		FreeBytes: m.FreeBytes(),
 		StopBytes: m.StopBytes(),
 		SpaceLow:  m.diskSpaceLow.Load(),
-		DiskFull:  m.diskFull.Load(),
+		DiskFull:  m.IsDiskFull(),
 	}
 }
 
@@ -298,7 +312,9 @@ func (m *Monitor) refresh() error {
 		enteredFull, exitedFull bool
 		enteredLow, exitedLow   bool
 		avail, stop             uint64
-		enterCbs, recoverCbs    []func()
+		gen                     TransitionGen
+		transitionCbs           []func(TransitionGen)
+		recoverCbs              []func()
 		statErr                 error
 	)
 	m.mu.Lock()
@@ -309,13 +325,8 @@ func (m *Monitor) refresh() error {
 		m.hasFree.Store(false)
 		m.freeBytes.Store(0)
 		m.stopBytes.Store(0)
-		m.diskFull.Store(false)
+		exitedFull = m.State().Full()
 		m.diskSpaceLow.Store(false)
-		if m.wasFull {
-			exitedFull = true
-			m.wasFull = false
-			recoverCbs = slices.Clone(m.onRecover)
-		}
 		if m.wasLow {
 			exitedLow = true
 			m.wasLow = false
@@ -335,21 +346,21 @@ func (m *Monitor) refresh() error {
 		m.freeBytes.Store(avail)
 		m.stopBytes.Store(stop)
 		m.hasFree.Store(true)
-		m.diskFull.Store(full)
 		m.diskSpaceLow.Store(low)
 
-		enteredFull = !m.wasFull && full
-		exitedFull = m.wasFull && !full
+		wasFull := m.State().Full()
+		enteredFull = !wasFull && full
+		exitedFull = wasFull && !full
 		enteredLow = !m.wasLow && low
 		exitedLow = m.wasLow && !low
-		m.wasFull = full
 		m.wasLow = low
-		if enteredFull {
-			enterCbs = slices.Clone(m.onEnter)
-		}
-		if exitedFull {
-			recoverCbs = slices.Clone(m.onRecover)
-		}
+	}
+	if enteredFull || exitedFull {
+		gen = TransitionGen(m.transition.Add(1))
+		transitionCbs = slices.Clone(m.onTransition)
+	}
+	if exitedFull {
+		recoverCbs = slices.Clone(m.onRecover)
 	}
 	m.mu.Unlock()
 
@@ -371,10 +382,8 @@ func (m *Monitor) refresh() error {
 			m.logger.Log(ctx, events.DiskSpaceRecovered(avail, stop))
 		}
 	}
-	if enteredFull {
-		for _, cb := range enterCbs {
-			cb()
-		}
+	for _, cb := range transitionCbs {
+		cb(gen)
 	}
 	if exitedFull {
 		testport.Scene(testport.DiskFullResumed)

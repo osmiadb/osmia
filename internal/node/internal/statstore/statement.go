@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
@@ -273,27 +274,36 @@ func (t *leaderTerm) unsavedBytesLocked() int64 {
 }
 
 type shardState struct {
-	cfg      ShardConfig
-	clk      clock.Clock
-	diskFull func() bool
+	cfg       ShardConfig
+	clk       clock.Clock
+	diskState func() diskmon.TransitionGen
 
-	mu             sync.Mutex
-	diskFullSynced bool
-	diskFullActive bool
-	nextTermID     termID
-	nextFlushID    flushID
-	nextPinID      pinID
-	term           opt.Val[leaderTerm]
-	retired        []retiredFlush
-	readers        []readerPin
+	mu          sync.Mutex
+	disk        diskmon.TransitionGen
+	nextTermID  termID
+	nextFlushID flushID
+	nextPinID   pinID
+	term        opt.Val[leaderTerm]
+	retired     []retiredFlush
+	readers     []readerPin
 }
 
-func newShardState(cfg ShardConfig, clk clock.Clock, diskFull func() bool) *shardState {
+func newShardState(cfg ShardConfig, clk clock.Clock, diskState func() diskmon.TransitionGen) *shardState {
 	return &shardState{
-		cfg:      cfg,
-		clk:      clk,
-		diskFull: diskFull,
+		cfg:       cfg,
+		clk:       clk,
+		diskState: diskState,
 	}
+}
+
+// observeDiskLocked takes gen as the DISK_FULL state if it is newer than the
+// state the shard holds.
+func (s *shardState) observeDiskLocked(gen diskmon.TransitionGen) bool {
+	if gen <= s.disk {
+		return false
+	}
+	s.disk = gen
+	return true
 }
 
 func (s *shardState) withTerm(fn func(*leaderTerm)) bool {
@@ -337,13 +347,10 @@ func (s *shardState) currentPeriod() ids.StatsPeriodStart {
 }
 
 func (s *shardState) onBecameLeader() {
-	initialFull := s.diskFull()
+	gen := s.diskState()
 	curPeriod := s.currentPeriod()
 	s.mu.Lock()
-	if !s.diskFullSynced {
-		s.diskFullActive = initialFull
-		s.diskFullSynced = true
-	}
+	s.observeDiskLocked(gen)
 	s.nextTermID++
 	t := leaderTerm{
 		id:          s.nextTermID,
@@ -352,7 +359,7 @@ func (s *shardState) onBecameLeader() {
 		pairs:       make(map[ids.StatsPeriodStart]*periodPairs),
 		periodBytes: make(map[ids.StatsPeriodStart]int64),
 	}
-	if s.diskFullActive {
+	if s.disk.Full() {
 		t.diskFullPeriod = opt.Some(curPeriod)
 		t.diskFullCut = curPeriod
 	}
@@ -366,30 +373,24 @@ func (s *shardState) onSteppedDown() {
 	s.mu.Unlock()
 }
 
-func (s *shardState) onDiskFullEntered() {
+func (s *shardState) onDiskTransition(gen diskmon.TransitionGen) {
 	curPeriod := s.currentPeriod()
 	s.mu.Lock()
-	s.diskFullActive = true
-	s.diskFullSynced = true
+	defer s.mu.Unlock()
+	if !s.observeDiskLocked(gen) {
+		return
+	}
 	s.withTerm(func(t *leaderTerm) {
-		t.noteDiskFullLocked(curPeriod)
-		t.discardFinishedLocked(curPeriod)
-	})
-	s.mu.Unlock()
-}
-
-func (s *shardState) onDiskFullRecovered() {
-	curPeriod := s.currentPeriod()
-	s.mu.Lock()
-	s.diskFullActive = false
-	s.diskFullSynced = true
-	s.withTerm(func(t *leaderTerm) {
+		if gen.Full() {
+			t.noteDiskFullLocked(curPeriod)
+			t.discardFinishedLocked(curPeriod)
+			return
+		}
 		if dfp, ok := t.diskFullPeriod.Get(); ok && curPeriod > dfp {
 			t.discardFinishedLocked(curPeriod)
 		}
 		t.diskFullPeriod = opt.None[ids.StatsPeriodStart]()
 	})
-	s.mu.Unlock()
 }
 
 func (s *shardState) hasInFlight() bool {
@@ -448,7 +449,7 @@ func (s *shardState) RecordStatement(sample queryprocessor.StatementSample) {
 	var overflow bool
 	s.mu.Lock()
 	s.withTerm(func(t *leaderTerm) {
-		if s.diskFullActive {
+		if s.disk.Full() {
 			if curPeriod > t.diskFullCut {
 				t.discardFinishedLocked(curPeriod)
 			}

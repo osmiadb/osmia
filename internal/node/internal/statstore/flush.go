@@ -67,7 +67,7 @@ func (s *shardState) flushStep(ctx context.Context) (background.Next, error) {
 	)
 	s.mu.Lock()
 	valid := s.withTermID(tid, func(t *leaderTerm) {
-		if s.diskFullActive {
+		if s.disk.Full() {
 			if curPeriod > t.diskFullCut {
 				t.discardFinishedLocked(curPeriod)
 			}
@@ -383,7 +383,7 @@ func (s *shardState) restoreBuildingToSwapped(tid termID, fid flushID, batch []d
 			return
 		}
 		t.chunk = chunkIdle{}
-		isDiskFull := s.diskFullActive
+		isDiskFull := s.disk.Full()
 		if isDiskFull && curPeriod > t.diskFullCut {
 			t.discardFinishedLocked(curPeriod)
 		}
@@ -433,7 +433,7 @@ func (s *shardState) transitionBuildingToInFlight(tid termID, fid flushID, batch
 			return
 		}
 		t.advanceMinVisibleLocked(plan.minVis)
-		if s.diskFullActive {
+		if s.disk.Full() {
 			if curPeriod > t.diskFullCut {
 				t.discardFinishedLocked(curPeriod)
 			}
@@ -633,7 +633,7 @@ func (s *shardState) handleFlushFailure(ctx context.Context, tid termID, fid flu
 func (s *shardState) mergeInFlightBack(tid termID, fid flushID, curPeriod ids.StatsPeriodStart, errIsDiskFull bool) bool {
 	var isDiskFull bool
 	s.mu.Lock()
-	isDiskFull = s.diskFullActive || errIsDiskFull
+	isDiskFull = s.disk.Full() || errIsDiskFull
 	s.withTermID(tid, func(t *leaderTerm) {
 		f, ok := t.chunk.(chunkInFlight)
 		if !ok || f.id != fid {

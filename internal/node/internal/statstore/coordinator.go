@@ -5,7 +5,7 @@
 //
 // # Invariants
 //
-//   - s.mu is strictly a leaf lock: no KV read, commit, DiskFull predicate,
+//   - s.mu is strictly a leaf lock: no KV read, commit, DiskState read,
 //     testport hook, or external callback runs while s.mu is held.
 //   - All leadership-scoped state lives inside opt.Val[leaderTerm] tagged with
 //     a monotonic termID. Stale load, flush, and eviction completions from an
@@ -36,16 +36,18 @@
 //     and COMMIT_RESULT_UNKNOWN. Unknown outcomes retain chunkInFlight until
 //     PreApplyEntry or OnSteppedDown instead of merging back into pending.
 //     Unexpected errors propagate to StopOnFailure.
-//   - DISK_FULL state (diskFullActive and diskFullPeriod) has one owner:
-//     OnDiskFullEntered, OnDiskFullRecovered, and onBecameLeader (which reads
-//     cfg.DiskFull once if no callback has run yet). RecordStatement,
-//     flushStep, restoreBuildingToSwapped, and transitionBuildingToInFlight
-//     read that state under s.mu without polling cfg.DiskFull. While
-//     diskFullActive is true, finished periods (< currentPeriod) are discarded
-//     from memory once per period (O(1) once curPeriod <= diskFullCut) and
-//     nothing is flushed; the ongoing currentPeriod remains visible in memory
-//     until it ends or DiskFull clears. A failed flush with DISK_FULL discards
-//     finished periods (< currentPeriod) without modifying diskFullActive or
+//   - DISK_FULL state has one owner: the newest diskmon.TransitionGen seen by
+//     the shard (from cfg.DiskState in onBecameLeader, and from
+//     OnDiskTransition) together with diskFullPeriod. An older or repeated
+//     TransitionGen is ignored, so callbacks that arrive out of order cannot
+//     leave the shard in DISK_FULL. RecordStatement, flushStep,
+//     restoreBuildingToSwapped, and transitionBuildingToInFlight read that
+//     state under s.mu without polling cfg.DiskState. While the state is
+//     DISK_FULL, finished periods (< currentPeriod) are discarded from memory
+//     once per period (O(1) once curPeriod <= diskFullCut) and nothing is
+//     flushed; the ongoing currentPeriod remains visible in memory until it
+//     ends or DiskFull clears. A failed flush with DISK_FULL discards finished
+//     periods (< currentPeriod) without modifying the TransitionGen or
 //     diskFullPeriod.
 //   - Eviction always commits an updated minVisiblePeriod key alone and waits
 //     until applied before deleting any row keys below that period in chunks
@@ -66,6 +68,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
@@ -120,7 +123,7 @@ type ShardConfig struct {
 type Config struct {
 	Clock         clock.Clock
 	Executor      *background.Executor
-	DiskFull      func() bool
+	DiskState     func() diskmon.TransitionGen
 	StopOnFailure func(error)
 	Shards        []ShardConfig
 }
@@ -130,7 +133,7 @@ type Config struct {
 type Coordinator struct {
 	clk           clock.Clock
 	executor      *background.Executor
-	diskFull      func() bool
+	diskState     func() diskmon.TransitionGen
 	stopOnFailure func(error)
 	order         []ids.ShardID
 	shards        map[ids.ShardID]*shardState
@@ -142,9 +145,9 @@ type Coordinator struct {
 // New constructs a Coordinator for cfg.Shards without registering background
 // tasks yet; call StartShard once a shard is ready to run maintenance.
 func New(cfg Config) *Coordinator {
-	diskFull := cfg.DiskFull
-	if diskFull == nil {
-		diskFull = func() bool { return false }
+	diskState := cfg.DiskState
+	if diskState == nil {
+		diskState = func() diskmon.TransitionGen { return 0 }
 	}
 	stop := cfg.StopOnFailure
 	if stop == nil {
@@ -154,12 +157,12 @@ func New(cfg Config) *Coordinator {
 	shards := make(map[ids.ShardID]*shardState, len(cfg.Shards))
 	for i, sc := range cfg.Shards {
 		order[i] = sc.ID
-		shards[sc.ID] = newShardState(sc, cfg.Clock, diskFull)
+		shards[sc.ID] = newShardState(sc, cfg.Clock, diskState)
 	}
 	return &Coordinator{
 		clk:           cfg.Clock,
 		executor:      cfg.Executor,
-		diskFull:      diskFull,
+		diskState:     diskState,
 		stopOnFailure: stop,
 		order:         order,
 		shards:        shards,
@@ -232,20 +235,13 @@ func (c *Coordinator) OnSteppedDown(shardID ids.ShardID) {
 	}
 }
 
-// OnDiskFullEntered records that DISK_FULL became active so finished periods
-// ending before recovery are discarded even if disk recovers before the next
-// flush tick.
-func (c *Coordinator) OnDiskFullEntered() {
+// OnDiskTransition applies the DISK_FULL transition gen to every shard unless a
+// shard already holds a newer one. Entering DISK_FULL discards finished periods
+// even if the disk recovers before the next flush tick, and leaving it discards
+// the periods that ended while it was active.
+func (c *Coordinator) OnDiskTransition(gen diskmon.TransitionGen) {
 	for _, id := range c.order {
-		c.shards[id].onDiskFullEntered()
-	}
-}
-
-// OnDiskFullRecovered discards finished periods that ended while DISK_FULL
-// was active and wakes shards when needed.
-func (c *Coordinator) OnDiskFullRecovered() {
-	for _, id := range c.order {
-		c.shards[id].onDiskFullRecovered()
+		c.shards[id].onDiskTransition(gen)
 	}
 }
 

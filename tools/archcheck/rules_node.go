@@ -74,6 +74,7 @@ var nodeComponents = map[string]Component{
 			"commitrequest",
 			"format/keyspace",
 			"format/logentry",
+			"node/internal/diskmon",
 			"node/internal/shardcommit",
 			"queryprocessor",
 			"queryprocessor/sql/sysview",

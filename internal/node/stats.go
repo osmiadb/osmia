@@ -36,7 +36,7 @@ func newStatsCoordinator(n *Node) *statstore.Coordinator {
 	return statstore.New(statstore.Config{
 		Clock:         n.o.Clock,
 		Executor:      n.o.Executor,
-		DiskFull:      n.diskMon.IsDiskFull,
+		DiskState:     n.diskMon.State,
 		StopOnFailure: n.stopOnFailure,
 		Shards:        cfgs,
 	})

@@ -127,7 +127,21 @@ func TestTagCLIAndRPCValidationAndReplay(t *testing.T) {
 		t.Fatalf("invalid --tag CLI output = (stdout=%q stderr=%q), want empty stdout and no secret", badCLI.stdout, badCLI.stderr)
 	}
 	runCLI(t, []string{"ready", "--addr", s.addr, "--tag", "health"}, nil, "").wantExit(t, 0)
-	runCLI(t, []string{"version", "--tag", "ops"}, nil, "").wantExit(t, 3)
+	runCLI(t, []string{"ready", "--addr", s.addr, "--tag", "Bad"}, nil, "").wantExit(t, 0)
+	runCLI(t, []string{"ready", "--addr", s.addr}, []string{"OSMIA_TAG=Team/Checkout"}, "").wantExit(t, 0)
+	for _, cmd := range [][]string{
+		{"auth", "keygen"},
+		{"create-admin-token", "--data-dir", "out"},
+		{"restore", "--from", "backup", "--data-dir", "out"},
+		{"clone", "--from", "127.0.0.1:7600", "--data-dir", "out"},
+	} {
+		res := runCLI(t, append(cmd, "--tag", "ops"), nil, "")
+		res.wantExit(t, 3)
+		if res.stdout != "" || !strings.Contains(res.stderr, "--tag") {
+			t.Fatalf("%v --tag ops = (stdout=%q stderr=%q), want empty stdout and --tag in stderr", cmd, res.stdout, res.stderr)
+		}
+	}
+	runCLI(t, []string{"auth", "keygen"}, []string{"OSMIA_TAG=ops"}, "").wantExit(t, 0)
 
 	// osmia auth sync accepts valid --tag against an auth-enabled server.
 	as, adminTok, _ := startAuthSyncServer(t)

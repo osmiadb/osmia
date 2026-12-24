@@ -57,7 +57,7 @@ func runAuthSyncWithTransport(ctx context.Context, args []string, sys IO, rt htt
 		{name: "--auth", value: &authPath, set: &hasAuth},
 		{name: "--dry-run", value: &dryRunRaw, set: &hasDryRun, boolean: true},
 	}
-	values, _, err := parseCommandOptions(clidefs.CommandAuthSync, args, own, authSyncOptions, sys.LookupEnv)
+	po, _, err := parseCommandOptions(clidefs.CommandAuthSync, args, own, authSyncOptions, sys.LookupEnv)
 	if errors.Is(err, errHelp) {
 		if werr := writeAuthSyncHelp(sys.Stdout); werr != nil {
 			return fail(sys, authSyncName, werr)
@@ -66,7 +66,7 @@ func runAuthSyncWithTransport(ctx context.Context, args []string, sys IO, rt htt
 	}
 	var opts remoteOptions
 	if err == nil {
-		opts, err = buildRemoteOptions(values, sys.StdoutTerminal)
+		opts, err = buildRemoteOptions(po, sys.StdoutTerminal, tagSend)
 	}
 	if err == nil && hasAuth && authPath == "" {
 		err = usagef("the flag --auth must not be empty")

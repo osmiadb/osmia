@@ -1328,15 +1328,33 @@ func TestCommandsValidateAndSendTheTag(t *testing.T) {
 		t.Fatalf("sql with empty --tag = (code=%d calls=%q stderr=%q)", code.Code(), rec.calls, stderr.String())
 	}
 
-	// Local and binary commands still refuse --tag / OSMIA_TAG.
-	for _, cmd := range [][]string{{"version"}, {"auth", "keygen"}, {"restore", "x"}, {"clone", "x"}} {
+	// Local and binary commands reject --tag when passed with otherwise-valid
+	// arguments, while OSMIA_TAG is ignored by auth keygen (it reads only
+	// OSMIA_FORMAT).
+	for _, cmd := range [][]string{
+		{"auth", "keygen"},
+		{"create-admin-token", "--data-dir", "out"},
+		{"restore", "--from", "backup", "--data-dir", "out"},
+		{"clone", "--from", "127.0.0.1:7600", "--data-dir", "out"},
+	} {
 		stdout.Reset()
 		stderr.Reset()
 		args := append(slices.Clone(cmd), "--tag", "ops")
 		code = Run(t.Context(), args, IO{Stdin: strings.NewReader(""), Stdout: &stdout, Stderr: &stderr, LookupEnv: func(string) (string, bool) { return "", false }})
-		if code != clidefs.ExitCode3 {
-			t.Errorf("%q exited %d, want 3 (stderr=%q)", args, code.Code(), stderr.String())
+		if code != clidefs.ExitCode3 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "--tag") {
+			t.Errorf("%q = (exit=%d stdout=%q stderr=%q), want exit 3 with empty stdout and --tag in stderr", args, code.Code(), stdout.String(), stderr.String())
 		}
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(t.Context(), []string{"auth", "keygen"}, IO{
+		Stdin:     strings.NewReader(""),
+		Stdout:    &stdout,
+		Stderr:    &stderr,
+		LookupEnv: func(k string) (string, bool) { return "ops", k == "OSMIA_TAG" },
+	})
+	if code != clidefs.ExitCode0 || stderr.Len() != 0 {
+		t.Errorf("OSMIA_TAG=ops osmia auth keygen = (exit=%d stderr=%q), want exit 0 with empty stderr", code.Code(), stderr.String())
 	}
 }
 

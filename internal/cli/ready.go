@@ -25,7 +25,7 @@ func runReady(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 }
 
 func runReadyWithTransport(ctx context.Context, args []string, sys IO, rt http.RoundTripper) clidefs.ExitCode {
-	values, _, err := parseCommandOptions(clidefs.CommandReady, args, nil, readyOptions, sys.LookupEnv)
+	po, _, err := parseCommandOptions(clidefs.CommandReady, args, nil, readyOptions, sys.LookupEnv)
 	if errors.Is(err, errHelp) {
 		if werr := writeReadyHelp(sys.Stdout); werr != nil {
 			return fail(sys, readyName, werr)
@@ -34,7 +34,7 @@ func runReadyWithTransport(ctx context.Context, args []string, sys IO, rt http.R
 	}
 	var opts remoteOptions
 	if err == nil {
-		opts, err = buildRemoteOptions(values, sys.StdoutTerminal)
+		opts, err = buildRemoteOptions(po, sys.StdoutTerminal, tagIgnore)
 	}
 	if err != nil {
 		return fail(sys, readyName, err)

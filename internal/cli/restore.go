@@ -54,7 +54,7 @@ func runRestore(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 		{name: "--to-time", value: &toTimeRaw, set: &toTimeSet},
 		{name: "--quiesce", value: &quiesceRaw, set: &quiesceSet, boolean: true},
 	}
-	values, _, err := parseCommandOptions(clidefs.CommandRestore, args, own, localBuiltOptions, sys.LookupEnv)
+	po, _, err := parseCommandOptions(clidefs.CommandRestore, args, own, localBuiltOptions, sys.LookupEnv)
 	if errors.Is(err, errHelp) {
 		if werr := writeRestoreHelp(sys.Stdout); werr != nil {
 			return fail(sys, restoreName, werr)
@@ -80,7 +80,7 @@ func runRestore(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 	}
 	res, err := sys.Restore(ctx, RestoreRequest{
 		From:    from,
-		DataDir: valueOr(values, clidefs.OptionDataDir),
+		DataDir: valueOr(po.values, clidefs.OptionDataDir),
 		ToTime:  toTime,
 		Quiesce: quiesceSet && quiesceRaw == "true",
 	})

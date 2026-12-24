@@ -309,6 +309,38 @@ func TestReadyCLIRefusesInvalidArguments(t *testing.T) {
 	}
 }
 
+func TestReadyCLIIgnoresInvalidTagFlagAndEnv(t *testing.T) {
+	const secret = "Team/Checkout"
+	for _, tc := range []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{"invalid flag", []string{"--tag", "Bad"}, nil},
+		{"invalid env", nil, map[string]string{"OSMIA_TAG": secret}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			var probed atomic.Bool
+			args := append([]string{"--addr", "127.0.0.1:1"}, tc.args...)
+			code := runReadyWithTransport(t.Context(), args, IO{
+				Stdout: &stdout,
+				Stderr: &stderr,
+				LookupEnv: func(k string) (string, bool) {
+					v, ok := tc.env[k]
+					return v, ok
+				},
+			}, roundTripperFunc(func(*http.Request) (*http.Response, error) {
+				probed.Store(true)
+				return nil, errors.New("probe reached")
+			}))
+			if !probed.Load() || code != clidefs.ExitCode1 || stdout.Len() != 0 || strings.Contains(stderr.String(), secret) {
+				t.Fatalf("ready %v env %v = (probed=%t code=%d out=%q err=%q), want probed=true exit 1 without secret", tc.args, tc.env, probed.Load(), code.Code(), stdout.String(), stderr.String())
+			}
+		})
+	}
+}
+
 func TestDatabaseClientSendsBearerTokenOverTLSAndH2C(t *testing.T) {
 	caPEM, serverCert := testCertPair(t)
 	tok, _, err := fencetoken.GenerateStaticToken(rand.Reader)

@@ -108,16 +108,28 @@ type commandFlag struct {
 // wins over an error in the other arguments.
 var errHelp = errors.New("help")
 
+type tagMode uint8
+
+const (
+	tagSend tagMode = iota + 1
+	tagIgnore
+)
+
+type parsedOptions struct {
+	values  map[string]string
+	sources map[string]string
+}
+
 // parseRemote reads the arguments of a remote RPC command: its own flags, the
 // options in remoteBuiltOptions from the flags and then from the environment,
 // and the positional arguments defined for cmd. stdoutTerminal decides the
 // default of --format.
 func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEnv func(string) (string, bool), stdoutTerminal bool) (remoteOptions, []string, error) {
-	values, positional, err := parseCommandOptions(cmd, args, own, remoteBuiltOptions, lookupEnv)
+	po, positional, err := parseCommandOptions(cmd, args, own, remoteBuiltOptions, lookupEnv)
 	if err != nil {
 		return remoteOptions{}, nil, err
 	}
-	opts, err := buildRemoteOptions(values, stdoutTerminal)
+	opts, err := buildRemoteOptions(po, stdoutTerminal, tagSend)
 	if err != nil {
 		return remoteOptions{}, nil, err
 	}
@@ -128,18 +140,18 @@ func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEn
 // localBuiltOptions from the flags and then from the environment, and the
 // positional arguments defined for cmd.
 func parseLocal(cmd clidefs.Command, args []string, lookupEnv func(string) (string, bool)) (localOptions, []string, error) {
-	values, positional, err := parseCommandOptions(cmd, args, nil, localBuiltOptions, lookupEnv)
+	po, positional, err := parseCommandOptions(cmd, args, nil, localBuiltOptions, lookupEnv)
 	if err != nil {
 		return localOptions{}, nil, err
 	}
-	return localOptions{dataDir: valueOr(values, clidefs.OptionDataDir)}, positional, nil
+	return localOptions{dataDir: valueOr(po.values, clidefs.OptionDataDir)}, positional, nil
 }
 
 // parseCommandOptions reads cmd's own flags, the common options listed in
 // accepted (from flags and then from lookupEnv), and cmd's positional
 // arguments. Any common option in cmd.Options() that is absent from accepted
 // fails with a usageError.
-func parseCommandOptions(cmd clidefs.Command, args []string, own []commandFlag, accepted []clidefs.Option, lookupEnv func(string) (string, bool)) (map[string]string, []string, error) {
+func parseCommandOptions(cmd clidefs.Command, args []string, own []commandFlag, accepted []clidefs.Option, lookupEnv func(string) (string, bool)) (parsedOptions, []string, error) {
 	options := cmd.Options()
 	if asksHelp(func(name string) bool {
 		if f := findFlag(own, name); f != nil {
@@ -147,7 +159,7 @@ func parseCommandOptions(cmd clidefs.Command, args []string, own []commandFlag, 
 		}
 		return optionTakesValue(options)(name)
 	}, args) {
-		return nil, nil, errHelp
+		return parsedOptions{}, nil, errHelp
 	}
 	given := map[string]string{}
 	var positional []string
@@ -160,18 +172,18 @@ func parseCommandOptions(cmd clidefs.Command, args []string, own []commandFlag, 
 		name, value, hasValue := strings.Cut(arg, "=")
 		if f := findFlag(own, name); f != nil {
 			if f.list == nil && *f.set {
-				return nil, nil, usagef("the flag %s is given more than once", f.name)
+				return parsedOptions{}, nil, usagef("the flag %s is given more than once", f.name)
 			}
 			switch {
 			case f.boolean && !hasValue:
 				value = "true"
 			case f.boolean:
 				if err := checkBool(f.name, value); err != nil {
-					return nil, nil, usagef("the flag %s: %v", f.name, err)
+					return parsedOptions{}, nil, usagef("the flag %s: %v", f.name, err)
 				}
 			case !hasValue:
 				if i+1 >= len(args) {
-					return nil, nil, usagef("the flag %s needs a value", f.name)
+					return parsedOptions{}, nil, usagef("the flag %s needs a value", f.name)
 				}
 				i++
 				value = args[i]
@@ -185,17 +197,17 @@ func parseCommandOptions(cmd clidefs.Command, args []string, own []commandFlag, 
 		}
 		o, ok := findOption(options, name)
 		if !ok {
-			return nil, nil, usagef("osmia %s has no flag %s", cmd.Name(), name)
+			return parsedOptions{}, nil, usagef("osmia %s has no flag %s", cmd.Name(), name)
 		}
 		if _, dup := given[o.Name()]; dup {
-			return nil, nil, usagef("the flag %s is given more than once", o.Name())
+			return parsedOptions{}, nil, usagef("the flag %s is given more than once", o.Name())
 		}
 		switch {
 		case o.Kind() == clidefs.OptionKindBool && !hasValue:
 			value = "true"
 		case !hasValue:
 			if i+1 >= len(args) {
-				return nil, nil, usagef("the flag %s needs a value", o.Name())
+				return parsedOptions{}, nil, usagef("the flag %s needs a value", o.Name())
 			}
 			i++
 			value = args[i]
@@ -203,6 +215,7 @@ func parseCommandOptions(cmd clidefs.Command, args []string, own []commandFlag, 
 		given[o.Name()] = value
 	}
 	values := map[string]string{}
+	sources := map[string]string{}
 	for _, o := range options {
 		v, ok := given[o.Name()]
 		source := "the flag " + o.Name()
@@ -215,28 +228,30 @@ func parseCommandOptions(cmd clidefs.Command, args []string, own []commandFlag, 
 		}
 		if !slices.Contains(accepted, o) {
 			if _, flag := given[o.Name()]; flag {
-				return nil, nil, usagef("osmia %s does not accept the flag %s", cmd.Name(), o.Name())
+				return parsedOptions{}, nil, usagef("osmia %s does not accept the flag %s", cmd.Name(), o.Name())
 			}
-			return nil, nil, usagef("osmia %s does not accept %s from %s", cmd.Name(), o.Name(), source)
+			return parsedOptions{}, nil, usagef("osmia %s does not accept %s from %s", cmd.Name(), o.Name(), source)
 		}
 		if err := checkValue(o, v); err != nil {
-			return nil, nil, usagef("%s: %v", source, err)
+			return parsedOptions{}, nil, usagef("%s: %v", source, err)
 		}
 		values[o.Name()] = v
+		sources[o.Name()] = source
 	}
 	if want := cmd.Arguments(); len(positional) != len(want) {
 		if len(want) == 0 {
-			return nil, nil, usagef("osmia %s takes no argument that is not a flag, but got %q", cmd.Name(), positional[0])
+			return parsedOptions{}, nil, usagef("osmia %s takes no argument that is not a flag, but got %q", cmd.Name(), positional[0])
 		}
 		if len(positional) < len(want) {
-			return nil, nil, usagef("osmia %s needs the argument %s", cmd.Name(), want[len(positional)])
+			return parsedOptions{}, nil, usagef("osmia %s needs the argument %s", cmd.Name(), want[len(positional)])
 		}
-		return nil, nil, usagef("osmia %s takes %d arguments that are not flags, but got %d", cmd.Name(), len(want), len(positional))
+		return parsedOptions{}, nil, usagef("osmia %s takes %d arguments that are not flags, but got %d", cmd.Name(), len(want), len(positional))
 	}
-	return values, positional, nil
+	return parsedOptions{values: values, sources: sources}, positional, nil
 }
 
-func buildRemoteOptions(values map[string]string, stdoutTerminal bool) (remoteOptions, error) {
+func buildRemoteOptions(po parsedOptions, stdoutTerminal bool, tag tagMode) (remoteOptions, error) {
+	values := po.values
 	insecure := values[clidefs.OptionInsecure.Name()] == "true"
 	tlsCA := opt.None[string]()
 	if v, ok := values[clidefs.OptionTlsCa.Name()]; ok {
@@ -253,12 +268,14 @@ func buildRemoteOptions(values map[string]string, stdoutTerminal bool) (remoteOp
 		insecure:   insecure,
 		format:     values[clidefs.OptionFormat.Name()],
 	}
-	if v, ok := values[clidefs.OptionTag.Name()]; ok {
-		tag, err := ids.ParseOptionalTag(v)
-		if err != nil {
-			return remoteOptions{}, usagef("%s: %v", clidefs.OptionTag.Name(), err)
+	if tag == tagSend {
+		if v, ok := values[clidefs.OptionTag.Name()]; ok {
+			parsedTag, err := ids.ParseOptionalTag(v)
+			if err != nil {
+				return remoteOptions{}, usagef("%s: %v", po.sources[clidefs.OptionTag.Name()], err)
+			}
+			opts.tag = parsedTag
 		}
-		opts.tag = tag
 	}
 	if v, ok := values[clidefs.OptionTenant.Name()]; ok {
 		tn, err := parseTenant(v)
@@ -315,9 +332,6 @@ func checkValue(o clidefs.Option, v string) error {
 		return checkTokenHeader(v)
 	case o == clidefs.OptionFenceToken:
 		_, err := fencetoken.Parse(v)
-		return err
-	case o == clidefs.OptionTag:
-		_, err := ids.ParseOptionalTag(v)
 		return err
 	case o == clidefs.OptionFormat:
 		if v != formatTable && v != formatJSON {

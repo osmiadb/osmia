@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -1107,7 +1108,17 @@ func TestOnlineDDLPeerCompletenessAndEventPeers(t *testing.T) {
 		}
 
 		// Missing peers, partial peers, kind mismatch, and missing link must all fail.
+		// The stream carries the links of the table child, so only its kind
+		// is wrong.
 		wrongKindStream := NewStream(childTbl.ID)
+		if _, err := wrongKindStream.Schema.AddColumn("owner", stringType); err != nil {
+			t.Fatal(err)
+		}
+		wrongKindStream.Schema.MaxLinkID = childTbl.MaxLinkID
+		for _, l := range childTbl.Links {
+			l.Columns, l.Enforced = []ColumnID{1}, false
+			wrongKindStream.Schema.Links = append(wrongKindStream.Schema.Links, l)
+		}
 		childQueueNoLink := childQueue.Clone()
 		childQueueNoLink.Schema.Links = nil
 		for _, tc := range []struct {
@@ -1262,5 +1273,213 @@ func TestValidatePendingDDLChecksRebuildIndexKeyVersion(t *testing.T) {
 	}}
 	if _, err := validatePendingDDL(tbl); err == nil {
 		t.Fatal("validatePendingDDL accepted rebuild_key index with mismatched key version")
+	}
+}
+
+func assertErrorContains(t *testing.T, err error, want string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("err = %v, want an error with %q", err, want)
+	}
+}
+
+// Each case breaks one rule of an otherwise valid pending DDL, and names the
+// error of that rule.
+func TestValidatePendingDDLRejectsEachBrokenRule(t *testing.T) {
+	jid := mustJobID(t, "01947c00-0000-7000-8000-000000000070")
+	jid2 := mustJobID(t, "01947c00-0000-7000-8000-000000000071")
+	writeOnly := PendingDDLHeader{JobID: jid, Stage: StageWriteOnly}
+	second := PendingDDLHeader{JobID: jid2, Stage: StageWriteOnly}
+	deleteOnly := PendingDDLHeader{JobID: jid, Stage: StageDeleteOnly}
+
+	index := func(tbl *Table, stage SchemaStage) {
+		tbl.MaxIndexID = 1
+		tbl.Indexes = []Index{{ID: 1, Column: 2, KeyVersion: KeyVersion1, Stage: stage}}
+	}
+	unique := func(tbl *Table, stage SchemaStage) {
+		tbl.MaxConstraintID = 2
+		tbl.Uniques = []Unique{{ID: 2, Name: "u", Columns: []ColumnID{2}, KeyVersion: KeyVersion1, Stage: stage}}
+	}
+	check := func(tbl *Table, stage SchemaStage) {
+		tbl.MaxConstraintID = 2
+		tbl.Checks = []Check{{ID: 2, Name: "ck", Condition: Expression{SQL: "balance > 0"}, Stage: stage}}
+	}
+	link := func(tbl *Table, stage SchemaStage) {
+		tbl.MaxLinkID = 1
+		tbl.Links = []Link{{ID: 1, Name: "l", Columns: []ColumnID{2}, TargetTable: 99, TargetSchema: "public", TargetName: "p", Enforced: true, Stage: stage}}
+	}
+	// backfill stages the column note, which is then not public.
+	backfill := func(tbl *Table) {
+		tbl.Columns[4].Stage = StageWriteOnly
+		tbl.Columns[4].Default = &Expression{SQL: "'x'"}
+		tbl.PendingDDL = append(tbl.PendingDDL, PendingBackfillColumn{Header: second, ColumnID: 5})
+	}
+	addTwice := func(tbl *Table, op func(PendingDDLHeader) PendingDDL) {
+		tbl.PendingDDL = []PendingDDL{op(writeOnly), op(second)}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		build func(tbl *Table)
+		want  string
+	}{
+		{"two operations alter one column", func(tbl *Table) {
+			tbl.PendingDDL = []PendingDDL{
+				PendingSetNotNull{Header: writeOnly, ColumnID: 5},
+				PendingSetColumnTenantType{Header: second, ColumnID: 5, TenantTypeID: 9},
+			}
+		}, "two pending DDL operations altering column 5"},
+		{"an altered column is not public", func(tbl *Table) {
+			tbl.PendingDDL = []PendingDDL{PendingSetNotNull{Header: writeOnly, ColumnID: 5}}
+			backfill(tbl)
+		}, "altering non-public column 5"},
+		{"two add_index of one index", func(tbl *Table) {
+			index(tbl, StageWriteOnly)
+			addTwice(tbl, func(h PendingDDLHeader) PendingDDL { return PendingAddIndex{Header: h, IndexID: 1} })
+		}, "two pending DDL entries for index 1"},
+		{"two add_unique of one constraint", func(tbl *Table) {
+			unique(tbl, StageWriteOnly)
+			addTwice(tbl, func(h PendingDDLHeader) PendingDDL { return PendingAddUnique{Header: h, ConstraintID: 2} })
+		}, "two pending DDL entries for unique constraint 2"},
+		{"two add_check of one constraint", func(tbl *Table) {
+			check(tbl, StageWriteOnly)
+			addTwice(tbl, func(h PendingDDLHeader) PendingDDL { return PendingAddCheck{Header: h, ConstraintID: 2} })
+		}, "two pending DDL entries for CHECK constraint 2"},
+		{"two add_link of one link", func(tbl *Table) {
+			link(tbl, StageWriteOnly)
+			addTwice(tbl, func(h PendingDDLHeader) PendingDDL { return PendingAddLink{Header: h, LinkID: 1} })
+		}, "two pending DDL entries for link 1"},
+		{"add_index of a public index", func(tbl *Table) {
+			index(tbl, StagePublic)
+			tbl.PendingDDL = []PendingDDL{PendingAddIndex{Header: writeOnly, IndexID: 1}}
+		}, "disagrees with index stage"},
+		{"add_unique of a public constraint", func(tbl *Table) {
+			unique(tbl, StagePublic)
+			tbl.PendingDDL = []PendingDDL{PendingAddUnique{Header: writeOnly, ConstraintID: 2}}
+		}, "pending add_unique 2 stage"},
+		{"add_check of a public constraint", func(tbl *Table) {
+			check(tbl, StagePublic)
+			tbl.PendingDDL = []PendingDDL{PendingAddCheck{Header: writeOnly, ConstraintID: 2}}
+		}, "pending add_check 2 stage"},
+		{"add_link of a public link", func(tbl *Table) {
+			link(tbl, StagePublic)
+			tbl.PendingDDL = []PendingDDL{PendingAddLink{Header: writeOnly, LinkID: 1}}
+		}, "pending add_link 1 stage"},
+		{"DELETE_ONLY add_check", func(tbl *Table) {
+			check(tbl, StageDeleteOnly)
+			tbl.PendingDDL = []PendingDDL{PendingAddCheck{Header: deleteOnly, ConstraintID: 2}}
+		}, "pending add_check must be WRITE_ONLY"},
+		{"DELETE_ONLY add_link", func(tbl *Table) {
+			link(tbl, StageDeleteOnly)
+			tbl.PendingDDL = []PendingDDL{PendingAddLink{Header: deleteOnly, LinkID: 1}}
+		}, "pending add_link must be WRITE_ONLY"},
+		{"DELETE_ONLY set_column_tenant_type", func(tbl *Table) {
+			tbl.PendingDDL = []PendingDDL{PendingSetColumnTenantType{Header: deleteOnly, ColumnID: 5, TenantTypeID: 9}}
+		}, "pending set_column_tenant_type must be WRITE_ONLY"},
+		{"a unique constraint on a non-public column", func(tbl *Table) {
+			unique(tbl, StagePublic)
+			tbl.Uniques[0].Columns = []ColumnID{5}
+			backfill(tbl)
+		}, `unique constraint "u" of the table 100 references non-public column 5`},
+		{"a link on a non-public column", func(tbl *Table) {
+			link(tbl, StagePublic)
+			tbl.Links[0].Columns = []ColumnID{5}
+			backfill(tbl)
+		}, `link "l" of the table 100 references non-public column 5`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tbl := accounts(t, 100)
+			tc.build(tbl)
+			_, err := validatePendingDDL(tbl)
+			assertErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func TestEncodeRejectsTwoPublicUniquesOnOneColumnSet(t *testing.T) {
+	tbl := accounts(t, 101)
+	if _, err := tbl.AddUnique("u_one", []ColumnID{2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	tbl.MaxConstraintID++
+	tbl.Uniques = append(tbl.Uniques, Unique{ID: tbl.MaxConstraintID, Name: "u_two", Columns: []ColumnID{3, 2}, KeyVersion: KeyVersion1})
+	_, err := EncodeDescriptor(tbl)
+	assertErrorContains(t, err, `has the columns of the unique constraint "u_one"`)
+}
+
+func TestPromoteToWriteOnlyRejectsAWriteOnlyJob(t *testing.T) {
+	jid := mustJobID(t, "01947c00-0000-7000-8000-000000000072")
+	started, err := BeginOnlineDDL(accounts(t, 102), jid, StartAddIndex{Column: 2, KeyVersion: KeyVersion1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeOnly, err := PromoteToWriteOnly(started, jid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = PromoteToWriteOnly(writeOnly, jid)
+	assertErrorContains(t, err, "stage is WRITE_ONLY, want DELETE_ONLY")
+}
+
+func TestFinalizeSetColumnTenantTypeRejectsAWrongTarget(t *testing.T) {
+	jid := mustJobID(t, "01947c00-0000-7000-8000-000000000073")
+	good := types.NominalTarget{ID: 77, Schema: "public", Name: "ws_id", IsTenant: true}
+	started, err := BeginOnlineDDL(accounts(t, 103), jid, StartSetColumnTenantType{Column: 5, TenantTypeID: ids.TenantTypeID(good.ID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*types.NominalTarget){
+		"not a tenant type": func(nt *types.NominalTarget) { nt.IsTenant = false },
+		"another type":      func(nt *types.NominalTarget) { nt.ID++ },
+		"no schema":         func(nt *types.NominalTarget) { nt.Schema = "" },
+		"no name":           func(nt *types.NominalTarget) { nt.Name = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			wrong := good
+			mutate(&wrong)
+			_, _, err := FinalizeOnlineDDL(started, jid, nil, opt.Some(wrong))
+			assertErrorContains(t, err, "invalid tenant nominal target")
+		})
+	}
+}
+
+// FinalizeOnlineDDL and AbortOnlineDDL of ADD LINK reject a parent whose
+// incoming link disagrees with the link or is not WRITE_ONLY.
+func TestAddLinkRejectsAWrongIncomingLinkOfTheParent(t *testing.T) {
+	jid := mustJobID(t, "01947c00-0000-7000-8000-000000000074")
+	parent := accounts(t, 104)
+	child := accounts(t, 105)
+	if _, err := child.AddIndex(2); err != nil {
+		t.Fatal(err)
+	}
+	started, err := BeginOnlineDDL(child, jid, StartAddLink{Link: Link{
+		Name: "owner_link", Columns: []ColumnID{2}, TargetTable: parent.ID,
+		TargetSchema: "public", TargetName: "parent", Enforced: true,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*IncomingTableLink)
+		want   string
+	}{
+		{"not enforced", func(in *IncomingTableLink) { in.Enforced = false }, "disagrees with link metadata"},
+		{"another target unique", func(in *IncomingTableLink) { in.TargetUnique = 7 }, "disagrees with link metadata"},
+		{"public stage", func(in *IncomingTableLink) { in.Stage = StagePublic }, "has stage PUBLIC, want WRITE_ONLY"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := IncomingTableLink{
+				ChildKind: KindTable, Table: child.ID, Link: started.Links[0].ID,
+				TableName: "public.child", LinkName: "owner_link", Enforced: true, Stage: StageWriteOnly,
+			}
+			tc.mutate(&in)
+			withIn := parent.Clone()
+			withIn.AddIncomingTableLink(in)
+			_, _, err := FinalizeOnlineDDL(started, jid, []Descriptor{withIn}, opt.None[types.NominalTarget]())
+			assertErrorContains(t, err, tc.want)
+			_, _, err = AbortOnlineDDL(started, jid, []Descriptor{withIn})
+			assertErrorContains(t, err, tc.want)
+		})
 	}
 }

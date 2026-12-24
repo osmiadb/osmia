@@ -517,7 +517,8 @@ func TestConcurrentInsertsIntoATableWithoutAnIndexBothCommit(t *testing.T) {
 // DROP INDEX of the last index of a table that is not SHARED keeps the row
 // IDs, the row ID map, and the row_id_counter, and the next row takes the
 // next row ID. DROP INDEX of the last index of a SHARED table removes the
-// row ID map and the row_id_counter.
+// row ID map and keeps the row_id_counter at the highest row ID that it gave,
+// so no row ID is given twice.
 func TestDropIndexKeepsTheRowIDsOfATableThatIsNotShared(t *testing.T) {
 	e := newEnv(t, true)
 	l := startLeader(t, e)
@@ -548,16 +549,28 @@ func TestDropIndexKeepsTheRowIDsOfATableThatIsNotShared(t *testing.T) {
 	batch(t, l, step("CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id), INDEX (lim)) SHARED"))
 	batch(t, l, step("INSERT INTO plans (id, lim) VALUES (1, 10), (2, 20)"))
 	id := definitionIn(t, lastState(t, e), "plans").ID
-	spans := []keyspace.Span{tablekey.RowIdMapGroupSpan(id), tablekey.RowIdCounterGroupSpan(id)}
-	for _, s := range spans {
+	rowIDMap, counter := tablekey.RowIdMapGroupSpan(id), tablekey.RowIdCounterGroupSpan(id)
+	for _, s := range []keyspace.Span{rowIDMap, counter} {
 		if got := keysIn(t, lastState(t, e), s.Start, s.End); len(got) == 0 {
 			t.Fatalf("the SHARED table with an index has no key in [%x, %x)", s.Start, s.End)
 		}
 	}
+	highest := slices.Max(slices.Collect(maps.Values(rowIDsOf(t, lastState(t, e), "plans"))))
 	batch(t, l, step("ALTER TABLE plans DROP INDEX (lim)"))
-	for _, s := range spans {
-		if got := keysIn(t, lastState(t, e), s.Start, s.End); len(got) != 0 {
-			t.Errorf("after DROP INDEX of the SHARED table, the row ID keys are %x, want none", got)
-		}
+	if got := keysIn(t, lastState(t, e), rowIDMap.Start, rowIDMap.End); len(got) != 0 {
+		t.Errorf("after DROP INDEX of the SHARED table, the row ID map keys are %x, want none", got)
+	}
+	// A row inserted without an index takes no row ID and leaves the counter.
+	batch(t, l, step("INSERT INTO plans (id, lim) VALUES (3, 30)"))
+	var counters []uint64
+	if err := lastState(t, e).Scan(counter.Start, counter.End, func(_, value []byte) error {
+		rowID, err := codec.DecodeRowIDCounter(value)
+		counters = append(counters, uint64(rowID))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if want := []uint64{highest}; !slices.Equal(counters, want) {
+		t.Errorf("after DROP INDEX of the SHARED table, the row_id_counter values are %v, want %v", counters, want)
 	}
 }

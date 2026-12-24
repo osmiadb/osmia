@@ -17,8 +17,9 @@
 //	transaction  time that it holds a snapshot  expired          SNAPSHOT_EXPIRED
 //
 // A Statement also tracks per-execution peak computed-value bytes
-// (MaxValueBytes) and cumulative logical scanned bytes (ScannedBytes) on its
-// root account for statement and tenant statistics.
+// (MaxValueBytes), cumulative logical scanned bytes (ScannedBytes), and
+// paginated page scan bytes (PageScannedBytes) on its root account for
+// statement and tenant statistics.
 //
 // The function expired, which Request.Transaction takes, decides the end of
 // the snapshot. The request has no limit of its own. The end of its context
@@ -351,6 +352,10 @@ type Statement struct {
 	// scannedBytes is the cumulative logical storage bytes scanned by the
 	// statement, maintained on the root Statement (whole == nil).
 	scannedBytes uint64
+	// pageScannedBytes is the scanned bytes of a paginated execution's page
+	// scan (excluding subqueries, semi-join counts, and lookahead on
+	// key-ordered pages), maintained on the root Statement (whole == nil).
+	pageScannedBytes uint64
 	// active is true while a child scope is counted in whole.activeScopes.
 	active bool
 }
@@ -410,6 +415,30 @@ func (s *Statement) AddScanBytes(n uint64) {
 // statement of s.
 func (s *Statement) ScannedBytes() uint64 {
 	return s.root().scannedBytes
+}
+
+// RecordPageScannedBytes records the scanned bytes of a paginated statement's
+// page scan on the root Statement of s.
+func (s *Statement) RecordPageScannedBytes(n uint64) {
+	whole := s.root()
+	whole.pageScannedBytes = max(whole.pageScannedBytes, n)
+}
+
+// PageScannedBytes returns the scanned bytes recorded for a paginated
+// statement on the root Statement of s, or 0 for an unpaginated statement.
+func (s *Statement) PageScannedBytes() uint64 {
+	return s.root().pageScannedBytes
+}
+
+// MergeShard folds the per-execution counters of a finished shard child
+// statement into the root Statement of s: summing scannedBytes and taking the
+// maximum of maxValueBytes and orderKeyPeak. Callers must call it after all
+// shard goroutines have joined, and never with child on the same root as s.
+func (s *Statement) MergeShard(child *Statement) {
+	whole, cw := s.root(), child.root()
+	whole.scannedBytes += cw.scannedBytes
+	whole.maxValueBytes = max(whole.maxValueBytes, cw.maxValueBytes)
+	whole.orderKeyPeak = max(whole.orderKeyPeak, cw.orderKeyPeak)
 }
 
 // RecordPageOrderKey records the ORDER BY key of one row of a page, of

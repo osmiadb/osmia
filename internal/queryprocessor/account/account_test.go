@@ -449,4 +449,43 @@ func TestStatementComputedValueAndScanBytesOnRootAndScopes(t *testing.T) {
 	if got := sc.ScannedBytes(); got != 1000 {
 		t.Errorf("sc.ScannedBytes() = %d, want 1000", got)
 	}
+	if st.PageScannedBytes() != 0 {
+		t.Errorf("initial PageScannedBytes() = %d, want 0", st.PageScannedBytes())
+	}
+	st.RecordPageScannedBytes(1200)
+	sc.RecordPageScannedBytes(800)
+	if got := st.PageScannedBytes(); got != 1200 {
+		t.Errorf("PageScannedBytes() = %d, want 1200", got)
+	}
+	shardA := newTransaction(t).Statement()
+	shardA.AddScanBytes(400)
+	shardA.RecordComputedValue(900)
+	if err := shardA.RecordPageOrderKey(300); err != nil {
+		t.Fatal(err)
+	}
+	shardB := newTransaction(t).Statement()
+	shardB.AddScanBytes(250)
+	shardB.RecordComputedValue(150)
+	if err := shardB.RecordPageOrderKey(700); err != nil {
+		t.Fatal(err)
+	}
+	st.MergeShard(shardA)
+	st.MergeShard(shardB)
+	if got := st.ScannedBytes(); got != 1650 {
+		t.Errorf("after MergeShard ScannedBytes() = %d, want 1650", got)
+	}
+	if got := st.MaxValueBytes(); got != 900 {
+		t.Errorf("after MergeShard MaxValueBytes() = %d, want 900", got)
+	}
+	if got := st.MaxPageOrderKeyBytes(); got != 700 {
+		t.Errorf("after MergeShard MaxPageOrderKeyBytes() = %d, want 700", got)
+	}
+	if err := st.RecordPageOrderKey(PageOrderKeyMax); err != nil {
+		t.Fatal(err)
+	}
+	st.MergeShard(shardA)
+	st.MergeShard(shardB)
+	if got := st.MaxPageOrderKeyBytes(); got != PageOrderKeyMax {
+		t.Errorf("after MergeShard with higher parent peak MaxPageOrderKeyBytes() = %d, want %d", got, PageOrderKeyMax)
+	}
 }

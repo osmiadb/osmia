@@ -366,6 +366,9 @@ type EntryChanges struct {
 	// Completed holds mutations on completed_event (0x26) keys, in the order
 	// of the entry.
 	Completed []logentry.Mutation
+	// JobProgress holds mutations on job_progress (0x27) keys, in the order
+	// of the entry.
+	JobProgress []logentry.Mutation
 	// Auth holds the writes and the deletes of auth catalog keys (0x0d..0x11),
 	// in the order of the entry.
 	Auth []AuthWrite
@@ -423,6 +426,7 @@ func NewEntryChanges() *EntryChanges {
 		Outbox:         nil,
 		Stats:          nil,
 		Completed:      nil,
+		JobProgress:    nil,
 		Auth:           nil,
 	}
 }
@@ -517,6 +521,8 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 				ch.Stats = append(ch.Stats, eff)
 			case checkcore.IsCompletedKey(eff.Key):
 				ch.Completed = append(ch.Completed, eff)
+			case checkcore.IsJobProgressKey(eff.Key):
+				ch.JobProgress = append(ch.JobProgress, eff)
 			case checkcore.IsAuthKey(eff.Key):
 				ch.Auth = append(ch.Auth, AuthWrite{Key: eff.Key, Value: eff.Value, Deleted: false})
 			default:
@@ -548,6 +554,9 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 			case checkcore.IsCompletedKey(eff.Key):
 				ch.Completed = append(ch.Completed, eff)
 				continue
+			case checkcore.IsJobProgressKey(eff.Key):
+				ch.JobProgress = append(ch.JobProgress, eff)
+				continue
 			case checkcore.IsAuthKey(eff.Key):
 				ch.Auth = append(ch.Auth, AuthWrite{Key: eff.Key, Value: nil, Deleted: true})
 				continue
@@ -570,6 +579,12 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 			if checkcore.IsCompletedRange(eff) {
 				ch.Completed = append(ch.Completed, eff)
 				if checkcore.IsCompletedRangeOnly(eff) {
+					continue
+				}
+			}
+			if checkcore.IsJobProgressRange(eff) {
+				ch.JobProgress = append(ch.JobProgress, eff)
+				if checkcore.IsJobProgressRangeOnly(eff) {
 					continue
 				}
 			}
@@ -718,7 +733,7 @@ func (ch *EntryChanges) NoDataOrCatalogEffects() bool {
 		len(ch.Ranges) == 0 && len(ch.Entries) == 0 &&
 		len(ch.Counters) == 0 && len(ch.RowIDCounters) == 0 && len(ch.Other) == 0 &&
 		len(ch.Streams) == 0 && len(ch.StreamNames) == 0 && len(ch.Queues) == 0 && len(ch.Events) == 0 && len(ch.Fences) == 0 &&
-		len(ch.Outbox) == 0 && len(ch.Stats) == 0 && len(ch.Completed) == 0 && len(ch.Auth) == 0
+		len(ch.Outbox) == 0 && len(ch.Stats) == 0 && len(ch.Completed) == 0 && len(ch.JobProgress) == 0 && len(ch.Auth) == 0
 }
 
 // HasNonStatsEffects reports whether ch mutated any key or stream outside
@@ -731,7 +746,7 @@ func (ch *EntryChanges) HasNonStatsEffects() bool {
 		len(ch.Streams) > 0 || len(ch.StreamNames) > 0 || len(ch.Queues) > 0 || len(ch.Events) > 0 ||
 		len(ch.Consumers) > 0 || len(ch.ConsumerNames) > 0 || len(ch.CState) > 0 || len(ch.Fences) > 0 ||
 		len(ch.Schedules) > 0 || len(ch.ScheduleNames) > 0 || len(ch.SchedState) > 0 ||
-		len(ch.Outbox) > 0 || len(ch.Completed) > 0 || len(ch.Auth) > 0 ||
+		len(ch.Outbox) > 0 || len(ch.Completed) > 0 || len(ch.JobProgress) > 0 || len(ch.Auth) > 0 ||
 		len(ch.Records) > 0 || len(ch.RecordDeletes) > 0
 }
 

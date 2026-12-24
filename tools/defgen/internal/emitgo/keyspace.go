@@ -98,6 +98,8 @@ func uintGoType(t model.KeyUintType) string {
 		return "uint64"
 	case model.KeyObjectID:
 		return "ids.ObjectID"
+	case model.KeyTenantTypeID:
+		return "ids.TenantTypeID"
 	case model.KeyIndexID:
 		return "ids.IndexID"
 	case model.KeyConstraintID:
@@ -161,9 +163,16 @@ func (c codecPkg) params(parts []model.KeyPart) string {
 func appendPart(b *bytes.Buffer, kind string, p model.KeyPart, fail string) {
 	switch p.Encoding() {
 	case model.EncUint:
-		appender := "AppendID"
-		if p.UintType() == model.KeyUint64 {
+		var appender string
+		switch p.UintType() {
+		case model.KeyUint64:
 			appender = "AppendUint"
+		case model.KeyTenantTypeID:
+			appender = "AppendTenantTypeID"
+		case model.KeyObjectID, model.KeyIndexID, model.KeyConstraintID, model.KeyColumnID, model.KeyRowID, model.KeyChunkID:
+			appender = "AppendID"
+		default:
+			panic(fmt.Sprintf("unexpected model.KeyUintType %d", p.UintType()))
 		}
 		fmt.Fprintf(b, "\tkey = keyenc.%s(key, %s)\n", appender, p.Param())
 	case model.EncUint16:
@@ -272,7 +281,7 @@ func (c codecPkg) kindCodec(b *bytes.Buffer, kk model.KeyKind) {
 		fmt.Fprintf(b, "\tspan, err := keyenc.ScopeSpan(key, scope, %t)\n\tif err != nil {\n\t\treturn %sSpan{}, fmt.Errorf(\"encode a key of the kind %s: %%w\", err)\n\t}\n\treturn span, nil\n}\n\n", typed[tenant].Encoding() == model.EncTableTenant, q, kk.Name())
 	}
 
-	if len(kk.Parts()) > 1 && len(typed) > 0 && typed[0].Encoding() == model.EncUint {
+	if len(kk.Parts()) > 1 && len(typed) > 0 && typed[0].Encoding() == model.EncUint && typed[0].UintType() != model.KeyTenantTypeID {
 		first := typed[:1]
 		fmt.Fprintf(b, "// %sGroupSpan returns the range of the keys of the kind %s with the\n// %s.\n", name, kk.Name(), first[0].Text())
 		fmt.Fprintf(b, "func %sGroupSpan(%s) %sSpan {\n\tkey := keys.%s.Tag()\n", name, c.params(first), q, name)
@@ -405,7 +414,9 @@ func Group(key []byte) int {
 		if typed := kk.Typed(); len(typed) > 0 {
 			switch typed[0].Encoding() {
 			case model.EncUint:
-				uints = append(uints, "keys."+kk.Ident())
+				if typed[0].UintType() != model.KeyTenantTypeID {
+					uints = append(uints, "keys."+kk.Ident())
+				}
 			case model.EncTenant:
 				tenants = append(tenants, "keys."+kk.Ident())
 			case model.EncUint16, model.EncUUID, model.EncString, model.EncTableTenant, model.EncOpaque:

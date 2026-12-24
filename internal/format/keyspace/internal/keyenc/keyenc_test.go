@@ -25,6 +25,7 @@ type part[T any] struct {
 var (
 	uintPart         = part[uint64]{"unsigned integer", keyenc.AppendUint, keyenc.DecodeUint, cmp.Compare[uint64]}
 	uint16Part       = part[uint16]{"uint16", keyenc.AppendUint16, keyenc.DecodeUint16, cmp.Compare[uint16]}
+	tenantTypeIDPart = part[ids.TenantTypeID]{"tenant type ID", keyenc.AppendTenantTypeID, keyenc.DecodeTenantTypeID, cmp.Compare[ids.TenantTypeID]}
 	int64Part        = part[int64]{"INT64", keyenc.AppendInt64, keyenc.DecodeInt64, cmp.Compare[int64]}
 	boolPart         = part[bool]{"BOOL", keyenc.AppendBool, keyenc.DecodeBool, compareBool}
 	stringPart       = part[string]{"string", keyenc.AppendString, keyenc.DecodeString, strings.Compare}
@@ -209,6 +210,11 @@ func TestUint16ValuesKeepTheirOrderAndNoEncodingBeginsAnother(t *testing.T) {
 	check(t, uint16Part, values)
 }
 
+func TestTenantTypeIDValuesKeepTheirOrderAndNoEncodingBeginsAnother(t *testing.T) {
+	values := []ids.TenantTypeID{0, 1, 0x00ff, 0x0100, math.MaxUint16, 70000, 1 << 40, math.MaxUint64 - 1, math.MaxUint64}
+	check(t, tenantTypeIDPart, values)
+}
+
 func TestBoolValuesKeepTheirOrderAndNoEncodingBeginsAnother(t *testing.T) {
 	check(t, boolPart, []bool{false, true})
 }
@@ -295,6 +301,7 @@ func TestDecodeRefusesBytesThatNoEncodingWrites(t *testing.T) {
 		{"16 bytes of 15 bytes", decodeBytes16, "000000000000000000000000000000"},
 		{"a uint16 of 0 bytes", decodeUint16, ""},
 		{"a uint16 of 1 byte", decodeUint16, "01"},
+		{"a tenant type ID of 7 bytes", decodeTenantTypeID, "00000000000001"},
 		{"an index ID above the largest uint32", decodeIndexID, "fc0100000000"},
 		{"an object ID with too few bytes", decodeObjectID, "f901"},
 	} {
@@ -304,17 +311,18 @@ func TestDecodeRefusesBytesThatNoEncodingWrites(t *testing.T) {
 	}
 }
 
-func decodeUint(b []byte) error     { _, _, err := keyenc.DecodeUint(b); return err }
-func decodeInt64(b []byte) error    { _, _, err := keyenc.DecodeInt64(b); return err }
-func decodeBool(b []byte) error     { _, _, err := keyenc.DecodeBool(b); return err }
-func decodeString(b []byte) error   { _, _, err := keyenc.DecodeString(b); return err }
-func decodeTenantID(b []byte) error { _, _, err := keyenc.DecodeTenantID(b); return err }
-func decodeFloat64(b []byte) error  { _, _, err := keyenc.DecodeFloat64(b); return err }
-func decodeInt128(b []byte) error   { _, _, _, err := keyenc.DecodeInt128(b); return err }
-func decodeBytes16(b []byte) error  { _, _, err := keyenc.DecodeBytes16(b); return err }
-func decodeUint16(b []byte) error   { _, _, err := keyenc.DecodeUint16(b); return err }
-func decodeIndexID(b []byte) error  { _, _, err := keyenc.DecodeIndexID(b); return err }
-func decodeObjectID(b []byte) error { _, _, err := keyenc.DecodeObjectID(b); return err }
+func decodeUint(b []byte) error         { _, _, err := keyenc.DecodeUint(b); return err }
+func decodeInt64(b []byte) error        { _, _, err := keyenc.DecodeInt64(b); return err }
+func decodeBool(b []byte) error         { _, _, err := keyenc.DecodeBool(b); return err }
+func decodeString(b []byte) error       { _, _, err := keyenc.DecodeString(b); return err }
+func decodeTenantID(b []byte) error     { _, _, err := keyenc.DecodeTenantID(b); return err }
+func decodeFloat64(b []byte) error      { _, _, err := keyenc.DecodeFloat64(b); return err }
+func decodeInt128(b []byte) error       { _, _, _, err := keyenc.DecodeInt128(b); return err }
+func decodeBytes16(b []byte) error      { _, _, err := keyenc.DecodeBytes16(b); return err }
+func decodeUint16(b []byte) error       { _, _, err := keyenc.DecodeUint16(b); return err }
+func decodeTenantTypeID(b []byte) error { _, _, err := keyenc.DecodeTenantTypeID(b); return err }
+func decodeIndexID(b []byte) error      { _, _, err := keyenc.DecodeIndexID(b); return err }
+func decodeObjectID(b []byte) error     { _, _, err := keyenc.DecodeObjectID(b); return err }
 
 func mustHex(t *testing.T, s string) []byte {
 	t.Helper()

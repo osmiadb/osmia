@@ -238,8 +238,8 @@ func (x *JobJWTCredential) GetSubject() string {
 }
 
 // JobCredential identifies the credential that registered a job. An absent
-// credential or unset oneof means the job was registered without
-// authentication.
+// credential message means the job was registered without authentication; a
+// present message must set a known kind oneof arm.
 type JobCredential struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Kind:

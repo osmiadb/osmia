@@ -117,6 +117,17 @@ func CheckRowWrites(b *BatchRun, ch *EntryChanges, add func(invariant, format st
 			gotRanges = append(gotRanges, m)
 		}
 	}
+	for _, m := range ch.JobProgress {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			add("TX-2", "writes the job_progress key %x, which no statement of the batch writes", m.Key)
+		case logentry.TableDelete:
+			add("TX-2", "deletes the job_progress key %x, which no statement of the batch deletes", m.Key)
+		case logentry.TableDeleteRange:
+			ranges[RangeKey{Lower: string(m.Lower), Upper: string(m.Upper)}] = true
+			gotRanges = append(gotRanges, m)
+		}
+	}
 	want := map[RangeKey]bool{}
 	for _, r := range b.ranges {
 		k := RangeKey{Lower: string(r.Lower), Upper: string(r.Upper)}

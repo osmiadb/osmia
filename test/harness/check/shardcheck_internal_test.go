@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
@@ -578,4 +579,155 @@ func TestExternalCatalogStampingInHarnessChecks(t *testing.T) {
 			t.Fatalf("non-sync ScheduleState delete reported %v, want 1 SH-1 schedule_state violation", vs)
 		}
 	})
+}
+
+func TestShardPlacementMergeDecodeAndTxModelForJobProgressKeys(t *testing.T) {
+	sm := shardmap.Default()
+	const (
+		tt        = ids.TenantTypeID(70000)
+		pinnedID  = "pinned-tenant"
+		pinnedTo  = ids.ShardID("shard_8")
+		jobIDText = "019512ef-0000-7000-8000-000000000077"
+	)
+	jobID, err := ids.ParseJobID(jobIDText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinnedBucket := keyspace.BucketOf(tt, pinnedID)
+	bucketShard := sm.ShardForBucket(pinnedBucket)
+	if bucketShard == pinnedTo {
+		t.Fatalf("expected pinnedBucket %d to map off %s", pinnedBucket, pinnedTo)
+	}
+	otherShard := shardmap.DataShardID(2)
+	if otherShard == bucketShard || otherShard == pinnedTo {
+		otherShard = shardmap.DataShardID(3)
+	}
+	sm.Pins = map[shardmap.Tenant]ids.ShardID{
+		{TypeID: tt, ID: pinnedID}: pinnedTo,
+	}
+	smBytes, err := shardmap.Marshal(sm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layers := func() map[ids.ShardID]history.Model {
+		m := map[ids.ShardID]history.Model{}
+		for _, id := range shardIDs() {
+			m[id] = history.Model{Tables: map[string]string{}}
+		}
+		m[shardmap.MetaID] = history.Model{Tables: map[string]string{string(keyspace.ShardMapKey()): string(smBytes)}}
+		return m
+	}
+
+	globalKey := keyspace.JobProgressKey(ids.NoTenantType, 0, jobID)
+	tenantKey := keyspace.JobProgressKey(tt, pinnedBucket, jobID)
+
+	// Valid placement on Global Shard, bucket owner shard, and pinned tenant shard.
+	honest := layers()
+	honest[shardmap.GlobalID].Tables[string(globalKey)] = "g"
+	honest[bucketShard].Tables[string(tenantKey)] = "b"
+	honest[pinnedTo].Tables[string(tenantKey)] = "p"
+	if vs := CheckShardPlacement(honest, nil); len(vs) != 0 {
+		t.Fatalf("honest CheckShardPlacement reported %v, want none", vs)
+	}
+
+	// MergeShardLayers allows identical 0x27 key on bucket shard and pinned shard.
+	if _, vs := MergeShardLayers(honest); len(vs) != 0 {
+		t.Fatalf("MergeShardLayers reported %v for bucket+pinned 0x27 keys, want none", vs)
+	}
+
+	// CheckShardPlacement rejects invalid state and commit entries.
+	badCases := []struct {
+		name  string
+		shard ids.ShardID
+		key   []byte
+		want  string
+	}{
+		{"meta_rejected", shardmap.MetaID, globalKey, "placed on"},
+		{"decode_failure", bucketShard, tenantKey[:26], "does not decode"},
+		{"global_nonzero_tt", shardmap.GlobalID, tenantKey, "non-zero prefix"},
+		{"global_nonzero_bucket", shardmap.GlobalID, keyspace.JobProgressKey(ids.NoTenantType, 1, jobID), "non-zero prefix"},
+		{"tenant_zero_tt", bucketShard, globalKey, "invalid prefix"},
+		{"tenant_max_tt", bucketShard, keyspace.JobProgressKey(keyspace.MaxTenantTypeID, pinnedBucket, jobID), "invalid prefix"},
+		{"tenant_bad_bucket", bucketShard, keyspace.JobProgressKey(tt, keyspace.BucketCount, jobID), "invalid prefix"},
+		{"tenant_wrong_shard", otherShard, tenantKey, "does not own job_progress key"},
+	}
+	for _, tc := range badCases {
+		t.Run("state/"+tc.name, func(t *testing.T) {
+			l := layers()
+			l[tc.shard].Tables[string(tc.key)] = "x"
+			vs := CheckShardPlacement(l, nil)
+			if len(vs) != 1 || vs[0].Invariant != "SH-1" || !strings.Contains(vs[0].Message, tc.want) {
+				t.Fatalf("CheckShardPlacement(%s) = %v, want 1 SH-1 containing %q", tc.name, vs, tc.want)
+			}
+		})
+		t.Run("commit/"+tc.name, func(t *testing.T) {
+			commits := map[ids.ShardID][]history.Commit{
+				tc.shard: {mustEncodeEntry(t, 1, logentry.TablePut{Key: tc.key, Value: []byte("x")})},
+			}
+			vs := CheckShardPlacement(layers(), commits)
+			if len(vs) != 1 || vs[0].Invariant != "SH-1" || !strings.Contains(vs[0].Message, tc.want) {
+				t.Fatalf("CheckShardPlacement(commit %s) = %v, want 1 SH-1 containing %q", tc.name, vs, tc.want)
+			}
+		})
+	}
+
+	// state.go decodeState excludes valid 0x27 keys from s.other.
+	ds, vs := decodeState(history.Model{
+		Tables: map[string]string{
+			string(globalKey): "g",
+			string(tenantKey): "t",
+		},
+	}, sqlmodel.DefaultTenantLayout())
+	if len(vs) != 0 {
+		t.Fatalf("decodeState reported %v, want none", vs)
+	}
+	if len(ds.other) != 0 {
+		t.Fatalf("decodeState placed 0x27 keys in s.other: %v", ds.other)
+	}
+
+	// txmodel.Model.Decode routes 0x27 puts/deletes/ranges into ch.JobProgress.
+	pureRange := logentry.TableDeleteRange{Lower: keys.JobProgress.Tag(), Upper: keys.JobProgress.End()}
+	crossRange := logentry.TableDeleteRange{Lower: keys.JobProgress.Tag(), Upper: []byte{keys.JobProgress.Tag()[0] + 1, 0x01}}
+	entry := logentry.Entry{
+		LSN:        1,
+		LeaderTime: time.Unix(1, 0),
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: tenantKey, Value: []byte("v")},
+			logentry.TableDelete{Key: globalKey},
+			pureRange,
+			crossRange,
+		},
+	}
+	m := txmodel.NewModel(sqlmodel.DefaultTenantLayout())
+	ch, err := m.Decode(entry)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if len(ch.JobProgress) != 4 {
+		t.Fatalf("len(ch.JobProgress) = %d, want 4", len(ch.JobProgress))
+	}
+	if len(ch.Other) != 0 || len(ch.Deletes) != 0 {
+		t.Fatalf("0x27 leaked into Other=%d Deletes=%d", len(ch.Other), len(ch.Deletes))
+	}
+	if len(ch.Ranges) != 1 {
+		t.Fatalf("len(ch.Ranges) = %d, want 1 (cross-kind range only)", len(ch.Ranges))
+	}
+	if ch.NoDataOrCatalogEffects() {
+		t.Fatal("NoDataOrCatalogEffects() = true with JobProgress mutations, want false")
+	}
+	if !ch.HasNonStatsEffects() {
+		t.Fatal("HasNonStatsEffects() = false with JobProgress mutations, want true")
+	}
+	var got []string
+	txmodel.CheckRowWrites(&txmodel.BatchRun{}, ch, func(inv, format string, _ ...any) {
+		got = append(got, inv+":"+format)
+	})
+	if len(got) != 4 {
+		t.Fatalf("CheckRowWrites reported %d violations (%v), want 4 TX-2 violations", len(got), got)
+	}
+	for _, msg := range got {
+		if !strings.HasPrefix(msg, "TX-2:") {
+			t.Errorf("unexpected invariant %q, want TX-2", msg)
+		}
+	}
 }

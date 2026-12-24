@@ -1,7 +1,6 @@
 package keyspace_test
 
 import (
-	"math"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -169,17 +168,18 @@ func FuzzDecodeJobProgressKey(f *testing.F) {
 	if err != nil {
 		f.Fatalf("seed job ID: %v", err)
 	}
-	f.Add(keyspace.JobProgressKey(0, 0, jobID))
+	f.Add(keyspace.JobProgressKey(ids.NoTenantType, 0, jobID))
 	f.Add(keyspace.JobProgressKey(1, 0, jobID))
-	f.Add(keyspace.JobProgressKey(1, 1023, jobID))
-	f.Add(keyspace.JobProgressKey(math.MaxUint16, math.MaxUint16, jobID))
-	f.Add(keyspace.JobProgressKey(0, 0, ids.JobID{}))
+	f.Add(keyspace.JobProgressKey(70000, keyspace.BucketCount-1, jobID))
+	f.Add(keyspace.JobProgressKey(keyspace.MaxTenantTypeID-1, keyspace.BucketCount-1, jobID))
+	f.Add(keyspace.JobProgressKey(ids.NoTenantType, 0, ids.JobID{}))
 	f.Add([]byte{0x27})
-	f.Add(make([]byte, 20))
-	f.Add(make([]byte, 22))
+	f.Add(make([]byte, 26))
+	f.Add(make([]byte, 28))
 	f.Add([]byte{})
 	f.Fuzz(func(t *testing.T, data []byte) {
-		var tt, bucket uint16
+		var tt ids.TenantTypeID
+		var bucket uint16
 		var id ids.JobID
 		var err error
 		fuzzcheck.Alloc(t, len(data), func() {

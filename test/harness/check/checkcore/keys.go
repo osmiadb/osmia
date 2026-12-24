@@ -138,3 +138,20 @@ func IsCompletedRange(r logentry.TableDeleteRange) bool {
 func IsCompletedRangeOnly(r logentry.TableDeleteRange) bool {
 	return rangeWithin(r, keys.CompletedEvent)
 }
+
+// IsJobProgressKey reports whether key is a job_progress (0x27) key.
+func IsJobProgressKey(key []byte) bool {
+	k, ok := keys.KindOf(key)
+	return ok && k == keys.JobProgress
+}
+
+// IsJobProgressRange reports whether r overlaps job_progress (0x27).
+func IsJobProgressRange(r logentry.TableDeleteRange) bool {
+	return rangeOverlaps(r, keys.JobProgress)
+}
+
+// IsJobProgressRangeOnly reports whether r lies entirely inside job_progress
+// (0x27).
+func IsJobProgressRangeOnly(r logentry.TableDeleteRange) bool {
+	return rangeWithin(r, keys.JobProgress)
+}

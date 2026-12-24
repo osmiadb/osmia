@@ -279,6 +279,7 @@ func TestNoteExplicitAutoRaisesChecksCounterWrites(t *testing.T) {
 				Outbox:         nil,
 				Stats:          nil,
 				Completed:      nil,
+				JobProgress:    nil,
 				Auth:           nil,
 			},
 			EventHist:    nil,

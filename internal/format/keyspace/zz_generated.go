@@ -355,9 +355,9 @@ func TenantStatsSpan(scope Scope) (Span, error) {
 
 // JobProgressKey returns the key of the kind job_progress
 // with the tenant type ID, the bucket ID, the job ID.
-func JobProgressKey(tenantTypeID uint16, bucketID uint16, jobID ids.JobID) []byte {
+func JobProgressKey(tenantTypeID ids.TenantTypeID, bucketID uint16, jobID ids.JobID) []byte {
 	key := keys.JobProgress.Tag()
-	key = keyenc.AppendUint16(key, tenantTypeID)
+	key = keyenc.AppendTenantTypeID(key, tenantTypeID)
 	key = keyenc.AppendUint16(key, bucketID)
 	key = keyenc.AppendBytes16(key, jobID.Bytes())
 	return key
@@ -366,14 +366,14 @@ func JobProgressKey(tenantTypeID uint16, bucketID uint16, jobID ids.JobID) []byt
 // DecodeJobProgressKey reads the parts of a key of the kind
 // job_progress. It fails when the
 // key has bytes after them.
-func DecodeJobProgressKey(key []byte) (tenantTypeID uint16, bucketID uint16, jobID ids.JobID, err error) {
+func DecodeJobProgressKey(key []byte) (tenantTypeID ids.TenantTypeID, bucketID uint16, jobID ids.JobID, err error) {
 	var rest []byte
 	rest, err = keyenc.CutTag(key, keys.JobProgress)
 	if err != nil {
 		return 0, 0, ids.JobID{}, err
 	}
 	var raw16 [16]byte
-	tenantTypeID, rest, err = keyenc.DecodeUint16(rest)
+	tenantTypeID, rest, err = keyenc.DecodeTenantTypeID(rest)
 	if err != nil {
 		return 0, 0, ids.JobID{}, fmt.Errorf("decode a job_progress key: %w", err)
 	}

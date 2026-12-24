@@ -82,6 +82,8 @@ const (
 	KeyUint64 KeyUintType = iota + 1
 	// KeyObjectID is an object ID.
 	KeyObjectID
+	// KeyTenantTypeID is a tenant type ID encoded as 8 fixed big-endian bytes.
+	KeyTenantTypeID
 	// KeyIndexID is an index ID.
 	KeyIndexID
 	// KeyConstraintID is a constraint ID.
@@ -95,21 +97,22 @@ const (
 )
 
 var keyUintTypes = map[string]KeyUintType{
-	"table ID":      KeyObjectID,
-	"object ID":     KeyObjectID,
-	"namespace ID":  KeyObjectID,
-	"consumer ID":   KeyObjectID,
-	"token ID":      KeyObjectID,
-	"issuer ID":     KeyObjectID,
-	"stream ID":     KeyObjectID,
-	"schedule ID":   KeyObjectID,
-	"index ID":      KeyIndexID,
-	"constraint ID": KeyConstraintID,
-	"column ID":     KeyColumnID,
-	"row ID":        KeyRowID,
-	"chunk ID":      KeyChunkID,
-	"emit hour":     KeyUint64,
-	"retire hour":   KeyUint64,
+	"table ID":       KeyObjectID,
+	"object ID":      KeyObjectID,
+	"namespace ID":   KeyObjectID,
+	"consumer ID":    KeyObjectID,
+	"token ID":       KeyObjectID,
+	"issuer ID":      KeyObjectID,
+	"stream ID":      KeyObjectID,
+	"schedule ID":    KeyObjectID,
+	"tenant type ID": KeyTenantTypeID,
+	"index ID":       KeyIndexID,
+	"constraint ID":  KeyConstraintID,
+	"column ID":      KeyColumnID,
+	"row ID":         KeyRowID,
+	"chunk ID":       KeyChunkID,
+	"emit hour":      KeyUint64,
+	"retire hour":    KeyUint64,
 }
 
 func keyUintTypeOf(name string) (KeyUintType, bool) {
@@ -118,8 +121,7 @@ func keyUintTypeOf(name string) (KeyUintType, bool) {
 }
 
 var keyUint16Names = map[string]bool{
-	"tenant type ID": true,
-	"bucket ID":      true,
+	"bucket ID": true,
 }
 
 func isKeyUint16Name(name string) bool {

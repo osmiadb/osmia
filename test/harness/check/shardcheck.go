@@ -81,6 +81,37 @@ func consumerShardKeyTenant(key []byte) (tn keyspace.Tenant, what string, ok boo
 	return keyspace.Tenant{}, "", false
 }
 
+// isShardLocalJobProgressKey reports whether key is a valid job_progress
+// (0x27) key. A bucket shard and a pinned tenant shard can both hold
+// JobProgressKey(tt, bucket, jobID) for different tenants in the same bucket,
+// so MergeShardLayers excludes valid 0x27 keys from cross-shard duplicate
+// detection and decodeState omits them from s.other.
+func isShardLocalJobProgressKey(key []byte) bool {
+	tt, bucket, _, err := keyspace.DecodeJobProgressKey(key)
+	if err != nil {
+		return false
+	}
+	if tt == ids.NoTenantType {
+		return bucket == 0
+	}
+	return tt < keyspace.MaxTenantTypeID && bucket < keyspace.BucketCount
+}
+
+// shardOwnsJobProgressBucket reports whether sm assigns (tt, bucket) to
+// shardID either via its bucket range or via an explicit tenant pin whose
+// virtual bucket equals bucket.
+func shardOwnsJobProgressBucket(sm shardmap.Map, shardID ids.ShardID, tt ids.TenantTypeID, bucket uint16) bool {
+	if sm.ShardForBucket(bucket) == shardID {
+		return true
+	}
+	for _, tn := range slices.SortedFunc(maps.Keys(sm.Pins), compareShardTenant) {
+		if sm.Pins[tn] == shardID && tn.TypeID == tt && keyspace.BucketOf(tn.TypeID, tn.ID) == bucket {
+			return true
+		}
+	}
+	return false
+}
+
 // MergeShardLayers combines the KV and Stream layers across all shards into
 // a single unified Model for state-wide validation (catalog and ShardMap
 // from meta, data and streams from Data Shards),
@@ -156,7 +187,7 @@ func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []h
 		}
 		for _, k := range slices.Sorted(maps.Keys(m.Tables)) {
 			kb := []byte(k)
-			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || isShardStreamKey(kb) || isShardLocalStatsOrCompletedKey(kb) {
+			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || isShardStreamKey(kb) || isShardLocalStatsOrCompletedKey(kb) || isShardLocalJobProgressKey(kb) {
 				continue
 			}
 			if slices.ContainsFunc(pendingDropSpans, func(sp keyspace.Span) bool { return sp.Contains(kb) }) {
@@ -627,7 +658,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 			vs = append(vs, checkOutboxPlacement(sm, shardID, key, where)...)
 		case checkcore.IsStatsKey(key), checkcore.IsCompletedKey(key):
 			vs = append(vs, checkStatsOrCompletedPlacement(sm, shardID, key, value, where)...)
-		case bytes.HasPrefix(key, keys.JobProgress.Tag()):
+		case checkcore.IsJobProgressKey(key):
 			if shardID == shardmap.MetaID {
 				vs = append(vs, ShardViolation("SH-1", "job_progress key %x placed on %q (%s)", key, shardID, where))
 				return
@@ -638,13 +669,17 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 				return
 			}
 			if shardID == shardmap.GlobalID {
-				if tt != 0 || bucket != 0 {
+				if tt != ids.NoTenantType || bucket != 0 {
 					vs = append(vs, ShardViolation("SH-1", "global shard %q (%s) has job_progress key %x with non-zero prefix (%d, %d)", shardID, where, key, tt, bucket))
 				}
 				return
 			}
-			if tt == 0 || bucket >= keyspace.BucketCount {
+			if tt == ids.NoTenantType || tt >= keyspace.MaxTenantTypeID || bucket >= keyspace.BucketCount {
 				vs = append(vs, ShardViolation("SH-1", "tenant shard %q (%s) has job_progress key %x with invalid prefix (%d, %d)", shardID, where, key, tt, bucket))
+				return
+			}
+			if !shardOwnsJobProgressBucket(sm, shardID, tt, bucket) {
+				vs = append(vs, ShardViolation("SH-1", "tenant shard %q (%s) does not own job_progress key %x for tenant type %d bucket %d", shardID, where, key, tt, bucket))
 			}
 		}
 	}

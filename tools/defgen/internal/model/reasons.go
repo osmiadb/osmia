@@ -24,7 +24,7 @@ var codeFallbacks = []struct{ code, retry string }{
 // codeFallbackCount returns the number of explicit gRPC code-only retry fallbacks.
 func codeFallbackCount() int { return len(codeFallbacks) }
 
-var reasonsIdents = []string{"Error", "MetadataField"}
+var reasonsIdents = []string{"Error", "MetadataField", "All", "Parse"}
 
 // ReasonsList is the validated list of server errors, metadata fields, and
 // retry fallback policies.

@@ -1,6 +1,5 @@
-// Package jobfmt encodes and decodes persisted job records (0x06), job
-// progress records (0x27), and the bounded uint16 tenant-type prefix used by
-// job_progress keys.
+// Package jobfmt encodes and decodes persisted job records (0x06) and job
+// progress records (0x27).
 //
 // Each value is encoded with deterministic Protobuf serialization and decoded
 // with DiscardUnknown enabled, enforcing upfront byte-length caps and
@@ -8,23 +7,23 @@
 //
 // # Invariants
 //
-//   - CheckedTenantTypePrefix maps ids.NoTenantType to 0, allows 1..math.MaxUint16
-//     without truncation, and rejects any value above math.MaxUint16.
 //   - Every JobID in an encoded or decoded record is non-zero.
-//   - JobSpec, JobCredential, and ProgressCursor are sealed interfaces with
-//     unexported marker methods; nil values and unknown protobuf oneofs are
+//   - JobStatus, JobOrigin, JobSpec, JobCredential, and ProgressCursor are
+//     sealed interfaces with unexported marker methods; nil values and unknown
+//     protobuf oneofs are rejected.
+//   - JobCredential absence (nil protobuf message) decodes to NoCredential; a
+//     present JobCredential message with a nil or unknown kind oneof is
 //     rejected.
 //   - JobKind is derived from JobSpec so record kind and spec cannot disagree.
-//   - FinishedAt is present if and only if State is terminal for the job's
-//     JobKind (SUCCEEDED, KILLED, or DDL FAILED). Failure is present if and
-//     only if State is FAILED.
-//   - JobOwner.MigrationVersion is present if and only if Kind is
-//     JobOwnerMigration.
+//   - StatusFailed.FinishedAt is present if and only if the job kind is
+//     terminal on FAILED (DDL).
+//   - JobRole.ID is opt.None[ids.ObjectID]() for built-in or legacy roles
+//     without an object ID; opt.Some(0) is rejected on encode.
 //   - JobFailure.Reason holds either the zero reasons.Error (no reason string,
 //     for code-only errors such as PERMISSION_DENIED) or a defined
-//     reasons.Error with a non-empty reason string. Code-only non-zero
-//     reasons.Error values are rejected on encode so error identity is never
-//     silently lost.
+//     reasons.Error with a non-empty reason string, decoded via reasons.Parse.
+//     Code-only non-zero reasons.Error values are rejected on encode so error
+//     identity is never silently lost.
 //   - Error messages returned by this package never include statements, JWT
 //     subjects, tenant IDs, primary keys, or failure messages.
 package jobfmt
@@ -32,7 +31,6 @@ package jobfmt
 import (
 	"errors"
 	"fmt"
-	"math"
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -59,21 +57,6 @@ const (
 	// on a job owner.
 	MaxSubjectBytes = keyspace.FenceCallerSubjectMaxBytes
 )
-
-// CheckedTenantTypePrefix converts a TenantTypeID into the 2-byte big-endian
-// prefix stored in job_progress keys (0x27). ids.NoTenantType maps to 0 (for
-// the Global Shard). Any ID above math.MaxUint16 is rejected rather than
-// truncated. Note that math.MaxUint16 is strictly below
-// keyspace.MaxTenantTypeID.
-func CheckedTenantTypePrefix(id ids.TenantTypeID) (uint16, error) {
-	if id == ids.NoTenantType {
-		return 0, nil
-	}
-	if id > math.MaxUint16 {
-		return 0, fmt.Errorf("tenant type ID %d exceeds uint16 prefix limit %d", id, uint16(math.MaxUint16))
-	}
-	return uint16(id), nil
-}
 
 // JobKind identifies the domain kind of a job.
 type JobKind uint8
@@ -166,11 +149,39 @@ const (
 )
 
 // JobRole identifies one role held by the credential that registered a job.
-// ID is 0 when unset (for built-in or legacy roles).
+// ID is absent for built-in or legacy roles without an object ID.
+//
+//exhaustruct:enforce
 type JobRole struct {
-	ID   uint64
+	ID   opt.Val[ids.ObjectID]
 	Name string
 }
+
+// JobOrigin is the sealed set of ownership origins stored on a JobOwner.
+type JobOrigin interface {
+	jobOrigin()
+	Kind() JobOwnerKind
+}
+
+// OriginUser represents a job registered directly through StartJob.
+type OriginUser struct{}
+
+func (OriginUser) jobOrigin() {}
+
+// Kind returns JobOwnerUser.
+func (OriginUser) Kind() JobOwnerKind { return JobOwnerUser }
+
+// OriginMigration represents a job registered through ApplyMigration.
+//
+//exhaustruct:enforce
+type OriginMigration struct {
+	Version uint64
+}
+
+func (OriginMigration) jobOrigin() {}
+
+// Kind returns JobOwnerMigration.
+func (OriginMigration) Kind() JobOwnerKind { return JobOwnerMigration }
 
 // JobCredential is the sealed set of caller credential identities stored on a
 // JobOwner.
@@ -203,10 +214,17 @@ func (JWTCredential) jobCredential() {}
 //
 //exhaustruct:enforce
 type JobOwner struct {
-	Kind             JobOwnerKind
-	MigrationVersion opt.Val[uint64]
-	Roles            []JobRole
-	Credential       JobCredential
+	Origin     JobOrigin
+	Roles      []JobRole
+	Credential JobCredential
+}
+
+// Kind returns the JobOwnerKind of o.Origin, or 0 when o.Origin is nil.
+func (o JobOwner) Kind() JobOwnerKind {
+	if o.Origin == nil {
+		return 0
+	}
+	return o.Origin.Kind()
 }
 
 // JobFailure records the reason and sanitized error message of a FAILED job.
@@ -218,6 +236,67 @@ type JobFailure struct {
 	Reason  reasons.Error
 	Message string
 }
+
+// JobStatus is the sealed set of lifecycle states and their associated fields
+// carried by a JobRecord.
+type JobStatus interface {
+	jobStatus()
+	State() JobState
+}
+
+// StatusRunning represents a job allowed to execute chunks.
+type StatusRunning struct{}
+
+func (StatusRunning) jobStatus() {}
+
+// State returns JobStateRunning.
+func (StatusRunning) State() JobState { return JobStateRunning }
+
+// StatusPaused represents a job paused until resumed or killed.
+type StatusPaused struct{}
+
+func (StatusPaused) jobStatus() {}
+
+// State returns JobStatePaused.
+func (StatusPaused) State() JobState { return JobStatePaused }
+
+// StatusSucceeded represents a job that completed successfully.
+//
+//exhaustruct:enforce
+type StatusSucceeded struct {
+	FinishedAt ids.EpochMicros
+}
+
+func (StatusSucceeded) jobStatus() {}
+
+// State returns JobStateSucceeded.
+func (StatusSucceeded) State() JobState { return JobStateSucceeded }
+
+// StatusFailed represents a job stopped by an error. FinishedAt is present if
+// and only if the job kind is terminal on FAILED (DDL).
+//
+//exhaustruct:enforce
+type StatusFailed struct {
+	FinishedAt opt.Val[ids.EpochMicros]
+	Failure    JobFailure
+}
+
+func (StatusFailed) jobStatus() {}
+
+// State returns JobStateFailed.
+func (StatusFailed) State() JobState { return JobStateFailed }
+
+// StatusKilled represents a job terminated by KILL JOB or DROP CASCADE.
+//
+//exhaustruct:enforce
+type StatusKilled struct {
+	FinishedAt ids.EpochMicros
+}
+
+func (StatusKilled) jobStatus() {}
+
+// State returns JobStateKilled.
+func (StatusKilled) State() JobState { return JobStateKilled }
 
 // JobSpec is the sealed set of job specifications carried by a JobRecord.
 type JobSpec interface {
@@ -246,14 +325,20 @@ func (DDLJobSpec) Kind() JobKind { return JobKindDDL }
 type JobRecord struct {
 	ID            ids.JobID
 	Statement     string
-	State         JobState
+	Status        JobStatus
 	ProcessedRows uint64
 	StartedAt     ids.EpochMicros
-	FinishedAt    opt.Val[ids.EpochMicros]
 	StopSeq       uint64
 	Owner         JobOwner
-	Failure       opt.Val[JobFailure]
 	Spec          JobSpec
+}
+
+// State returns the JobState of r.Status, or 0 when r.Status is nil.
+func (r JobRecord) State() JobState {
+	if r.Status == nil {
+		return 0
+	}
+	return r.Status.State()
 }
 
 // EncodeJobRecord validates and deterministically encodes rec as a
@@ -268,48 +353,58 @@ func EncodeJobRecord(rec JobRecord) ([]byte, error) {
 	if rec.Spec == nil {
 		return nil, errors.New("encode job record: spec is nil")
 	}
-	if !rec.State.Valid() {
-		return nil, fmt.Errorf("encode job record: invalid state %d", rec.State)
-	}
-	pbState, err := jobStateToProto(rec.State)
-	if err != nil {
-		return nil, fmt.Errorf("encode job record: %w", err)
-	}
 	kind := rec.Spec.Kind()
-	finishedAt, hasFinished := rec.FinishedAt.Get()
-	if wantFinished := rec.State.IsTerminal(kind); hasFinished != wantFinished {
-		return nil, fmt.Errorf("encode job record: state %s has finished_at=%t, want %t", rec.State, hasFinished, wantFinished)
-	}
-	failure, hasFailure := rec.Failure.Get()
-	if wantFailure := rec.State == JobStateFailed; hasFailure != wantFailure {
-		return nil, fmt.Errorf("encode job record: state %s has failure=%t, want %t", rec.State, hasFailure, wantFailure)
+
+	var pbState internalv1.JobState
+	var pbFinishedAt *int64
+	var pbFailure *internalv1.JobFailure
+	var err error
+	switch st := rec.Status.(type) {
+	case StatusRunning:
+		pbState = internalv1.JobState_JOB_STATE_RUNNING
+	case StatusPaused:
+		pbState = internalv1.JobState_JOB_STATE_PAUSED
+	case StatusSucceeded:
+		pbState = internalv1.JobState_JOB_STATE_SUCCEEDED
+		pbFinishedAt = new(int64(st.FinishedAt))
+	case StatusFailed:
+		finishedAt, hasFinished := st.FinishedAt.Get()
+		if wantFinished := JobStateFailed.IsTerminal(kind); hasFinished != wantFinished {
+			return nil, fmt.Errorf("encode job record: state %s has finished_at=%t, want %t", JobStateFailed, hasFinished, wantFinished)
+		}
+		pbFailure, err = failureToProto(st.Failure)
+		if err != nil {
+			return nil, fmt.Errorf("encode job record: %w", err)
+		}
+		pbState = internalv1.JobState_JOB_STATE_FAILED
+		if hasFinished {
+			pbFinishedAt = new(int64(finishedAt))
+		}
+	case StatusKilled:
+		pbState = internalv1.JobState_JOB_STATE_KILLED
+		pbFinishedAt = new(int64(st.FinishedAt))
+	case nil:
+		return nil, errors.New("encode job record: status is nil")
+	default:
+		return nil, fmt.Errorf("encode job record: unsupported status %T", rec.Status)
 	}
 
 	pbOwner, err := ownerToProto(rec.Owner)
 	if err != nil {
 		return nil, fmt.Errorf("encode job record: %w", err)
 	}
-	var pbFailure *internalv1.JobFailure
-	if hasFailure {
-		pbFailure, err = failureToProto(failure)
-		if err != nil {
-			return nil, fmt.Errorf("encode job record: %w", err)
-		}
-	}
 
 	idBytes := rec.ID.Bytes()
 	msg := &internalv1.JobRecord{
-		JobId:           idBytes[:],
-		Statement:       rec.Statement,
-		State:           pbState,
-		ProcessedRows:   rec.ProcessedRows,
-		StartedAtMicros: int64(rec.StartedAt),
-		StopSeq:         rec.StopSeq,
-		Owner:           pbOwner,
-		Failure:         pbFailure,
-	}
-	if hasFinished {
-		msg.FinishedAtMicros = new(int64(finishedAt))
+		JobId:            idBytes[:],
+		Statement:        rec.Statement,
+		State:            pbState,
+		ProcessedRows:    rec.ProcessedRows,
+		StartedAtMicros:  int64(rec.StartedAt),
+		FinishedAtMicros: pbFinishedAt,
+		StopSeq:          rec.StopSeq,
+		Owner:            pbOwner,
+		Failure:          pbFailure,
 	}
 	switch sp := rec.Spec.(type) {
 	case DDLJobSpec:
@@ -370,57 +465,73 @@ func DecodeJobRecord(data []byte) (JobRecord, error) {
 		return JobRecord{}, fmt.Errorf("decode job record: %w", err)
 	}
 
-	var finishedAt opt.Val[ids.EpochMicros]
 	hasFinished := msg.FinishedAtMicros != nil
-	if hasFinished {
-		finishedAt = opt.Some(ids.EpochMicros(*msg.FinishedAtMicros))
-	}
-	if wantFinished := state.IsTerminal(spec.Kind()); hasFinished != wantFinished {
-		return JobRecord{}, fmt.Errorf("decode job record: state %s has finished_at=%t, want %t", state, hasFinished, wantFinished)
-	}
-
-	var failure opt.Val[JobFailure]
 	hasFailure := msg.GetFailure() != nil
-	if wantFailure := state == JobStateFailed; hasFailure != wantFailure {
-		return JobRecord{}, fmt.Errorf("decode job record: state %s has failure=%t, want %t", state, hasFailure, wantFailure)
-	}
-	if hasFailure {
+	var status JobStatus
+	switch state {
+	case JobStateRunning:
+		if hasFinished {
+			return JobRecord{}, errors.New("decode job record: state RUNNING must not set finished_at")
+		}
+		if hasFailure {
+			return JobRecord{}, errors.New("decode job record: state RUNNING must not set failure")
+		}
+		status = StatusRunning{}
+	case JobStatePaused:
+		if hasFinished {
+			return JobRecord{}, errors.New("decode job record: state PAUSED must not set finished_at")
+		}
+		if hasFailure {
+			return JobRecord{}, errors.New("decode job record: state PAUSED must not set failure")
+		}
+		status = StatusPaused{}
+	case JobStateSucceeded:
+		if !hasFinished {
+			return JobRecord{}, errors.New("decode job record: state SUCCEEDED requires finished_at")
+		}
+		if hasFailure {
+			return JobRecord{}, errors.New("decode job record: state SUCCEEDED must not set failure")
+		}
+		status = StatusSucceeded{FinishedAt: ids.EpochMicros(*msg.FinishedAtMicros)}
+	case JobStateFailed:
+		wantFinished := JobStateFailed.IsTerminal(spec.Kind())
+		if hasFinished != wantFinished {
+			return JobRecord{}, fmt.Errorf("decode job record: state FAILED has finished_at=%t, want %t", hasFinished, wantFinished)
+		}
+		if !hasFailure {
+			return JobRecord{}, errors.New("decode job record: state FAILED requires failure")
+		}
 		f, err := failureFromProto(msg.GetFailure())
 		if err != nil {
 			return JobRecord{}, fmt.Errorf("decode job record: %w", err)
 		}
-		failure = opt.Some(f)
+		var finishedAt opt.Val[ids.EpochMicros]
+		if hasFinished {
+			finishedAt = opt.Some(ids.EpochMicros(*msg.FinishedAtMicros))
+		}
+		status = StatusFailed{FinishedAt: finishedAt, Failure: f}
+	case JobStateKilled:
+		if !hasFinished {
+			return JobRecord{}, errors.New("decode job record: state KILLED requires finished_at")
+		}
+		if hasFailure {
+			return JobRecord{}, errors.New("decode job record: state KILLED must not set failure")
+		}
+		status = StatusKilled{FinishedAt: ids.EpochMicros(*msg.FinishedAtMicros)}
+	default:
+		return JobRecord{}, fmt.Errorf("decode job record: invalid job state %d", state)
 	}
 
 	return JobRecord{
 		ID:            id,
 		Statement:     msg.GetStatement(),
-		State:         state,
+		Status:        status,
 		ProcessedRows: msg.GetProcessedRows(),
 		StartedAt:     ids.EpochMicros(msg.GetStartedAtMicros()),
-		FinishedAt:    finishedAt,
 		StopSeq:       msg.GetStopSeq(),
 		Owner:         owner,
-		Failure:       failure,
 		Spec:          spec,
 	}, nil
-}
-
-func jobStateToProto(s JobState) (internalv1.JobState, error) {
-	switch s {
-	case JobStateRunning:
-		return internalv1.JobState_JOB_STATE_RUNNING, nil
-	case JobStatePaused:
-		return internalv1.JobState_JOB_STATE_PAUSED, nil
-	case JobStateSucceeded:
-		return internalv1.JobState_JOB_STATE_SUCCEEDED, nil
-	case JobStateFailed:
-		return internalv1.JobState_JOB_STATE_FAILED, nil
-	case JobStateKilled:
-		return internalv1.JobState_JOB_STATE_KILLED, nil
-	default:
-		return internalv1.JobState_JOB_STATE_UNSPECIFIED, fmt.Errorf("invalid job state %d", s)
-	}
 }
 
 func jobStateFromProto(s internalv1.JobState) (JobState, error) {
@@ -468,20 +579,17 @@ func jobSpecFromProto(spec any) (JobSpec, error) {
 
 func ownerToProto(o JobOwner) (*internalv1.JobOwner, error) {
 	var pbKind internalv1.JobOwnerKind
-	migVer, hasMigVer := o.MigrationVersion.Get()
-	switch o.Kind {
-	case JobOwnerUser:
-		if hasMigVer {
-			return nil, errors.New("user job owner must not set migration version")
-		}
+	var pbMigVer *uint64
+	switch orig := o.Origin.(type) {
+	case OriginUser:
 		pbKind = internalv1.JobOwnerKind_JOB_OWNER_KIND_USER
-	case JobOwnerMigration:
-		if !hasMigVer {
-			return nil, errors.New("migration job owner requires migration version")
-		}
+	case OriginMigration:
 		pbKind = internalv1.JobOwnerKind_JOB_OWNER_KIND_MIGRATION
+		pbMigVer = new(orig.Version)
+	case nil:
+		return nil, errors.New("job owner origin is nil")
 	default:
-		return nil, fmt.Errorf("invalid job owner kind %d", o.Kind)
+		return nil, fmt.Errorf("unsupported job owner origin %T", o.Origin)
 	}
 
 	var pbRoles []*internalv1.JobRole
@@ -491,7 +599,14 @@ func ownerToProto(o JobOwner) (*internalv1.JobOwner, error) {
 			if err := validateText("role name", r.Name, MaxIdentityNameBytes); err != nil {
 				return nil, fmt.Errorf("owner role %d: %w", i, err)
 			}
-			pbRoles[i] = &internalv1.JobRole{RoleId: r.ID, Name: r.Name}
+			var roleID uint64
+			if id, ok := r.ID.Get(); ok {
+				if id == 0 {
+					return nil, fmt.Errorf("owner role %d: role ID is zero", i)
+				}
+				roleID = uint64(id)
+			}
+			pbRoles[i] = &internalv1.JobRole{RoleId: roleID, Name: r.Name}
 		}
 	}
 
@@ -527,35 +642,30 @@ func ownerToProto(o JobOwner) (*internalv1.JobOwner, error) {
 		return nil, fmt.Errorf("unsupported job credential %T", o.Credential)
 	}
 
-	out := &internalv1.JobOwner{
-		Kind:       pbKind,
-		Roles:      pbRoles,
-		Credential: pbCred,
-	}
-	if hasMigVer {
-		out.MigrationVersion = new(migVer)
-	}
-	return out, nil
+	return &internalv1.JobOwner{
+		Kind:             pbKind,
+		MigrationVersion: pbMigVer,
+		Roles:            pbRoles,
+		Credential:       pbCred,
+	}, nil
 }
 
 func ownerFromProto(o *internalv1.JobOwner) (JobOwner, error) {
 	if o == nil {
 		return JobOwner{}, errors.New("job owner is missing")
 	}
-	var kind JobOwnerKind
-	var migVer opt.Val[uint64]
+	var origin JobOrigin
 	switch o.GetKind() {
 	case internalv1.JobOwnerKind_JOB_OWNER_KIND_USER:
 		if o.MigrationVersion != nil {
 			return JobOwner{}, errors.New("user job owner must not set migration version")
 		}
-		kind = JobOwnerUser
+		origin = OriginUser{}
 	case internalv1.JobOwnerKind_JOB_OWNER_KIND_MIGRATION:
 		if o.MigrationVersion == nil {
 			return JobOwner{}, errors.New("migration job owner requires migration version")
 		}
-		kind = JobOwnerMigration
-		migVer = opt.Some(*o.MigrationVersion)
+		origin = OriginMigration{Version: *o.MigrationVersion}
 	case internalv1.JobOwnerKind_JOB_OWNER_KIND_UNSPECIFIED:
 		return JobOwner{}, fmt.Errorf("invalid job owner kind %d", o.GetKind())
 	default:
@@ -573,7 +683,11 @@ func ownerFromProto(o *internalv1.JobOwner) (JobOwner, error) {
 			if err := validateText("role name", r.GetName(), MaxIdentityNameBytes); err != nil {
 				return JobOwner{}, fmt.Errorf("owner role %d: %w", i, err)
 			}
-			roles[i] = JobRole{ID: r.GetRoleId(), Name: r.GetName()}
+			var roleID opt.Val[ids.ObjectID]
+			if rawID := r.GetRoleId(); rawID != 0 {
+				roleID = opt.Some(ids.ObjectID(rawID))
+			}
+			roles[i] = JobRole{ID: roleID, Name: r.GetName()}
 		}
 	}
 
@@ -581,7 +695,7 @@ func ownerFromProto(o *internalv1.JobOwner) (JobOwner, error) {
 	if pbCred := o.GetCredential(); pbCred != nil {
 		switch c := pbCred.GetKind().(type) {
 		case nil:
-			cred = NoCredential{}
+			return JobOwner{}, errors.New("job credential kind is missing")
 		case *internalv1.JobCredential_TokenName:
 			if err := validateText("token name", c.TokenName, MaxIdentityNameBytes); err != nil {
 				return JobOwner{}, err
@@ -604,10 +718,9 @@ func ownerFromProto(o *internalv1.JobOwner) (JobOwner, error) {
 	}
 
 	return JobOwner{
-		Kind:             kind,
-		MigrationVersion: migVer,
-		Roles:            roles,
-		Credential:       cred,
+		Origin:     origin,
+		Roles:      roles,
+		Credential: cred,
 	}, nil
 }
 
@@ -631,7 +744,7 @@ func failureFromProto(f *internalv1.JobFailure) (JobFailure, error) {
 	}
 	var errVal reasons.Error
 	if rs := f.GetReason(); rs != "" {
-		found, ok := lookupReason(rs)
+		found, ok := reasons.Parse(rs)
 		if !ok {
 			return JobFailure{}, errors.New("unknown failure reason")
 		}
@@ -651,127 +764,4 @@ func validateText(field, s string, maxBytes int) error {
 		return fmt.Errorf("%s is not valid UTF-8", field)
 	}
 	return nil
-}
-
-func lookupReason(s string) (reasons.Error, bool) {
-	// Exhaustive compile-time check so adding a new error to defs/reasons.txtpb
-	// forces this switch to be updated.
-	var _ = reasons.Cases[struct{}]{
-		TxConflict:            struct{}{},
-		LeaderUnavailable:     struct{}{},
-		IssuerKeysUnavailable: struct{}{},
-		CommitResultUnknown:   struct{}{},
-		QueryKilled:           struct{}{},
-		AssertionFailed:       struct{}{},
-		ReceiptInvalid:        struct{}{},
-		WatermarkInvalid:      struct{}{},
-		IdempotencyKeyReused:  struct{}{},
-		CheckViolation:        struct{}{},
-		NotNullViolation:      struct{}{},
-		ReferenceViolation:    struct{}{},
-		DependentsExist:       struct{}{},
-		JobInProgress:         struct{}{},
-		InvalidState:          struct{}{},
-		TenantNotDrained:      struct{}{},
-		TenantFenced:          struct{}{},
-		UniqueViolation:       struct{}{},
-		NamedEventExists:      struct{}{},
-		ObjectAlreadyExists:   struct{}{},
-		ObjectNotFound:        struct{}{},
-		SqlSyntax:             struct{}{},
-		TypeMismatch:          struct{}{},
-		TenantMismatch:        struct{}{},
-		InvalidRequest:        struct{}{},
-		InvalidValue:          struct{}{},
-		ValueOutOfRange:       struct{}{},
-		DivisionByZero:        struct{}{},
-		BufferFull:            struct{}{},
-		TenantQuotaExceeded:   struct{}{},
-		DiskFull:              struct{}{},
-		TxTooLarge:            struct{}{},
-		SnapshotExpired:       struct{}{},
-		SizeLimitExceeded:     struct{}{},
-		ServerBusy:            struct{}{},
-		DeadlineExceeded:      struct{}{},
-		Cancelled:             struct{}{},
-		PermissionDenied:      struct{}{},
-		Unauthenticated:       struct{}{},
-		Unimplemented:         struct{}{},
-		Internal:              struct{}{},
-	}
-
-	switch s {
-	case reasons.TxConflict.Reason():
-		return reasons.TxConflict, true
-	case reasons.LeaderUnavailable.Reason():
-		return reasons.LeaderUnavailable, true
-	case reasons.IssuerKeysUnavailable.Reason():
-		return reasons.IssuerKeysUnavailable, true
-	case reasons.CommitResultUnknown.Reason():
-		return reasons.CommitResultUnknown, true
-	case reasons.QueryKilled.Reason():
-		return reasons.QueryKilled, true
-	case reasons.AssertionFailed.Reason():
-		return reasons.AssertionFailed, true
-	case reasons.ReceiptInvalid.Reason():
-		return reasons.ReceiptInvalid, true
-	case reasons.WatermarkInvalid.Reason():
-		return reasons.WatermarkInvalid, true
-	case reasons.IdempotencyKeyReused.Reason():
-		return reasons.IdempotencyKeyReused, true
-	case reasons.CheckViolation.Reason():
-		return reasons.CheckViolation, true
-	case reasons.NotNullViolation.Reason():
-		return reasons.NotNullViolation, true
-	case reasons.ReferenceViolation.Reason():
-		return reasons.ReferenceViolation, true
-	case reasons.DependentsExist.Reason():
-		return reasons.DependentsExist, true
-	case reasons.JobInProgress.Reason():
-		return reasons.JobInProgress, true
-	case reasons.InvalidState.Reason():
-		return reasons.InvalidState, true
-	case reasons.TenantNotDrained.Reason():
-		return reasons.TenantNotDrained, true
-	case reasons.TenantFenced.Reason():
-		return reasons.TenantFenced, true
-	case reasons.UniqueViolation.Reason():
-		return reasons.UniqueViolation, true
-	case reasons.NamedEventExists.Reason():
-		return reasons.NamedEventExists, true
-	case reasons.ObjectAlreadyExists.Reason():
-		return reasons.ObjectAlreadyExists, true
-	case reasons.ObjectNotFound.Reason():
-		return reasons.ObjectNotFound, true
-	case reasons.SqlSyntax.Reason():
-		return reasons.SqlSyntax, true
-	case reasons.TypeMismatch.Reason():
-		return reasons.TypeMismatch, true
-	case reasons.TenantMismatch.Reason():
-		return reasons.TenantMismatch, true
-	case reasons.InvalidRequest.Reason():
-		return reasons.InvalidRequest, true
-	case reasons.InvalidValue.Reason():
-		return reasons.InvalidValue, true
-	case reasons.ValueOutOfRange.Reason():
-		return reasons.ValueOutOfRange, true
-	case reasons.DivisionByZero.Reason():
-		return reasons.DivisionByZero, true
-	case reasons.BufferFull.Reason():
-		return reasons.BufferFull, true
-	case reasons.TenantQuotaExceeded.Reason():
-		return reasons.TenantQuotaExceeded, true
-	case reasons.DiskFull.Reason():
-		return reasons.DiskFull, true
-	case reasons.TxTooLarge.Reason():
-		return reasons.TxTooLarge, true
-	case reasons.SnapshotExpired.Reason():
-		return reasons.SnapshotExpired, true
-	case reasons.SizeLimitExceeded.Reason():
-		return reasons.SizeLimitExceeded, true
-	case reasons.ServerBusy.Reason():
-		return reasons.ServerBusy, true
-	default:
-		return reasons.Error{}, false
-	}
 }

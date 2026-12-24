@@ -18,6 +18,7 @@ func FuzzDecode(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		fuzzPart(t, uintPart, data)
 		fuzzPart(t, uint16Part, data)
+		fuzzPart(t, tenantTypeIDPart, data)
 		fuzzPart(t, int64Part, data)
 		fuzzPart(t, boolPart, data)
 		fuzzPart(t, stringPart, data)

@@ -14,21 +14,21 @@ import (
 
 func FuzzDecodeJobRecord(f *testing.F) {
 	rec := jobfmt.JobRecord{
-		ID:            mustJobID(f, "019512ef-0000-7000-8000-000000000044"),
-		Statement:     "START JOB ALTER TABLE public.t ADD INDEX (c)",
-		State:         jobfmt.JobStateFailed,
+		ID:        mustJobID(f, "019512ef-0000-7000-8000-000000000044"),
+		Statement: "START JOB ALTER TABLE public.t ADD INDEX (c)",
+		Status: jobfmt.StatusFailed{
+			FinishedAt: opt.Some(ids.EpochMicros(200)),
+			Failure:    jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "check failed"},
+		},
 		ProcessedRows: 12,
 		StartedAt:     ids.EpochMicros(100),
-		FinishedAt:    opt.Some(ids.EpochMicros(200)),
 		StopSeq:       7,
 		Owner: jobfmt.JobOwner{
-			Kind:             jobfmt.JobOwnerMigration,
-			MigrationVersion: opt.Some(uint64(3)),
-			Roles:            []jobfmt.JobRole{{ID: 1, Name: "admin"}},
-			Credential:       jobfmt.JWTCredential{IssuerName: "idp", Subject: "sub-1"},
+			Origin:     jobfmt.OriginMigration{Version: 3},
+			Roles:      []jobfmt.JobRole{{ID: opt.Some(ids.ObjectID(1)), Name: "admin"}},
+			Credential: jobfmt.JWTCredential{IssuerName: "idp", Subject: "sub-1"},
 		},
-		Failure: opt.Some(jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "check failed"}),
-		Spec:    jobfmt.DDLJobSpec{NamespaceID: 1, TableID: 2, CatalogVersion: 3},
+		Spec: jobfmt.DDLJobSpec{NamespaceID: 1, TableID: 2, CatalogVersion: 3},
 	}
 	seed, err := jobfmt.EncodeJobRecord(rec)
 	if err != nil {

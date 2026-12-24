@@ -180,8 +180,8 @@ func TestGeneratesTheCodecsOfEachKind(t *testing.T) {
 			"func DecodeNameKey(key []byte) (namespaceID ids.ObjectID, name string, err error) {",
 			"func JobKey(jobID ids.JobID) []byte {",
 			"func DecodeJobKey(key []byte) (jobID ids.JobID, err error) {",
-			"func JobProgressKey(tenantTypeID uint16, bucketID uint16, jobID ids.JobID) []byte {",
-			"func DecodeJobProgressKey(key []byte) (tenantTypeID uint16, bucketID uint16, jobID ids.JobID, err error) {",
+			"func JobProgressKey(tenantTypeID ids.TenantTypeID, bucketID uint16, jobID ids.JobID) []byte {",
+			"func DecodeJobProgressKey(key []byte) (tenantTypeID ids.TenantTypeID, bucketID uint16, jobID ids.JobID, err error) {",
 			"func IdCounterKey() []byte {",
 			// A kind that always has a tenant ID has no flag for it.
 			"func DecodeIdempotencyKeyPrefix(key []byte) (tenant Tenant, rest []byte, err error) {",

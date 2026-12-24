@@ -61,6 +61,24 @@ func reasonsGoSource(r model.ReasonsList) []byte {
 	}
 	p(")\n\n")
 
+	p("// All returns every error of the list, in the order of the list.\nfunc All() []Error {\n\treturn []Error{")
+	for i, e := range errs {
+		if i > 0 {
+			p(", ")
+		}
+		p("%s", e.Ident())
+	}
+	p("}\n}\n\n")
+
+	p("// Parse returns the error with the given reason string. It returns false for\n// an empty string, a code-only error name, or an unknown reason.\nfunc Parse(reason string) (Error, bool) {\n\tswitch reason {\n")
+	for _, e := range errs {
+		if e.Reason() == "" {
+			continue
+		}
+		p("\tcase %s:\n\t\treturn %s, true\n", strconv.Quote(e.Reason()), e.Ident())
+	}
+	p("\t}\n\treturn Error{}, false\n}\n\n")
+
 	p("type errorEntry struct {\n\tname string\n\treason string\n\tcode connect.Code\n\tmetadata []MetadataField\n}\n\n")
 	p("// errorTable holds the errors. Its first entry is the zero value of Error.\n")
 	p("var errorTable = [...]errorEntry{\n\t{},\n")

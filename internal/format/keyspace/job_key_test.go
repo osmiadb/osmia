@@ -2,7 +2,6 @@ package keyspace_test
 
 import (
 	"bytes"
-	"math"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -61,21 +60,23 @@ func TestJobProgressKeyRoundTripAndOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := []struct {
-		tt     uint16
+		tt     ids.TenantTypeID
 		bucket uint16
 		id     ids.JobID
 	}{
-		{0, 0, j1},
-		{0, 0, j2},
+		{ids.NoTenantType, 0, j1},
+		{ids.NoTenantType, 0, j2},
 		{1, 0, j1},
-		{1, 1023, j1},
-		{math.MaxUint16, math.MaxUint16, j2},
+		{1, keyspace.BucketCount - 1, j1},
+		{70000, 0, j1},
+		{70000, keyspace.BucketCount - 1, j2},
+		{keyspace.MaxTenantTypeID - 1, keyspace.BucketCount - 1, j2},
 	}
 	var prev []byte
 	for _, tc := range cases {
 		k := keyspace.JobProgressKey(tc.tt, tc.bucket, tc.id)
-		if len(k) != 21 || k[0] != 0x27 {
-			t.Fatalf("JobProgressKey(%d, %d, %s) = %x (len %d), want tag 0x27 and 21 bytes", tc.tt, tc.bucket, tc.id, k, len(k))
+		if len(k) != 27 || k[0] != 0x27 {
+			t.Fatalf("JobProgressKey(%d, %d, %s) = %x (len %d), want tag 0x27 and 27 bytes", tc.tt, tc.bucket, tc.id, k, len(k))
 		}
 		if prev != nil && bytes.Compare(prev, k) >= 0 {
 			t.Fatalf("JobProgressKey order violated: %x >= %x", prev, k)
@@ -89,17 +90,20 @@ func TestJobProgressKeyRoundTripAndOrder(t *testing.T) {
 	if _, _, _, err := keyspace.DecodeJobProgressKey(keyspace.JobProgressKey(1, 2, ids.JobID{})); err == nil {
 		t.Error("DecodeJobProgressKey accepted zero JobID")
 	}
-	sample := keyspace.JobProgressKey(1, 2, j1)
-	if _, _, _, err := keyspace.DecodeJobProgressKey(sample[:20]); err == nil {
-		t.Error("DecodeJobProgressKey accepted 20-byte truncated key")
+	sample := keyspace.JobProgressKey(70000, 2, j1)
+	if _, _, _, err := keyspace.DecodeJobProgressKey(sample[:26]); err == nil {
+		t.Error("DecodeJobProgressKey accepted 26-byte truncated key")
 	}
 	if _, _, _, err := keyspace.DecodeJobProgressKey(append(bytes.Clone(sample), 0)); err == nil {
-		t.Error("DecodeJobProgressKey accepted 22-byte trailing-byte key")
+		t.Error("DecodeJobProgressKey accepted 28-byte trailing-byte key")
 	}
 	if _, _, _, err := keyspace.DecodeJobProgressKey(append([]byte{keys.Job.Tag()[0]}, sample[1:]...)); err == nil {
 		t.Error("DecodeJobProgressKey accepted wrong tag")
 	}
 	if g := keyspace.Group(sample); g != 1 {
 		t.Errorf("Group(JobProgressKey) = %d, want 1", g)
+	}
+	if _, _, ok := keyspace.GroupID(sample); ok {
+		t.Error("GroupID(JobProgressKey) returned ok=true, want false")
 	}
 }

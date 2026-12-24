@@ -399,7 +399,7 @@ kinds {
   parts: "job ID"
   value: "The progress cursor of a Meta-owned job on one shard"
   description: "The progress of one Meta-owned DML job on a data shard: tenant_type_id and bucket_id are 0 on the Global Shard"
-  encodings: "uint16"
+  encodings: "uint"
   encodings: "uint16"
   encodings: "uuid"
   class: KEY_CLASS_DATA

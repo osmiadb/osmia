@@ -120,6 +120,11 @@ func TestTenantStatsPurgeNonRevivalAndInFlightAbort(t *testing.T) {
 				purgeLSN = purgeAns.LSN
 				base.Release(purgeAns.Ticket)
 				ts.waitPostApply()
+				for _, r := range readAllTenantRows(t, ts.coord, nil) {
+					if tr, ok := r.Key.(keyspace.TenantStatsTenantRow); ok && tr.Tenant == tnA {
+						t.Errorf("purged tenant A is visible in stream opened after PURGE TENANT applied while flush is in flight: %+v", r)
+					}
+				}
 			}
 			// Now run the pre-purge flush: Adjudicator MUST abort it due to range
 			// conflict on TenantStatsSpan(A), and mergeInFlightBack MUST drop A
@@ -246,14 +251,20 @@ func TestTenantStatsPreApplyHandoffAndStaleTerm(t *testing.T) {
 	if !ok || newTerm.id == oldTerm.id {
 		t.Fatalf("expected fresh termID after re-election (old=%d new=%d ok=%v)", oldTerm.id, newTerm.id, ok)
 	}
-	st.applyFlushSuccess(oldTerm.id, tenantFlushPlan{
-		deltaBytes: map[ids.StatsPeriodStart]int64{p0: 99999},
-	})
+	view, err := ts.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale, lerr := st.ensureLoadedFromView(oldTerm.id, view, p0)
+	_ = view.Close()
+	if lerr != nil || !stale {
+		t.Fatalf("ensureLoadedFromView(oldTerm) = (stale=%v, err=%v), want (true, nil)", stale, lerr)
+	}
 	st.mu.Lock()
 	gotTerm, gotOK := st.term.Get()
 	st.mu.Unlock()
-	if !gotOK || gotTerm.persistedBytes != 0 {
-		t.Fatalf("stale termID mutated new term persistedBytes = %d (ok=%v), want 0", gotTerm.persistedBytes, gotOK)
+	if !gotOK || gotTerm.loaded || gotTerm.persistedBytes != 0 {
+		t.Fatalf("stale termID mutated new term: loaded=%v persistedBytes=%d (ok=%v)", gotTerm.loaded, gotTerm.persistedBytes, gotOK)
 	}
 }
 

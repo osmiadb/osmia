@@ -128,6 +128,14 @@ func (s *tenantShardState) openStream(ownsTenant func(keyspace.Tenant) bool) (sy
 			}
 		case tenantChunkInFlight:
 			for k, v := range c.deltas {
+				if k.tenant.HasTenant() {
+					if c.snapLSN < t.leaderFloorLSN && viewLSN >= t.leaderFloorLSN {
+						continue
+					}
+					if rec, purged := t.purgedAt[k.tenant]; purged && rec.lsn > c.snapLSN && viewLSN >= rec.lsn {
+						continue
+					}
+				}
 				mergeInto(k, v)
 			}
 		}

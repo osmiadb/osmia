@@ -28,7 +28,7 @@ const (
 )
 
 // TenantTxEntry carries the tenant_stats delta of one completed transaction or
-// DML job chunk. IsJobChunk marks DML job chunk attribution for #1058.
+// DML job chunk. IsJobChunk marks DML job chunk attribution.
 type TenantTxEntry struct {
 	Origin            queryprocessor.SnapshotOrigin
 	Tenant            keyspace.Tenant
@@ -110,11 +110,14 @@ type purgeRecord struct {
 
 type tenantLeaderTerm struct {
 	termBase
-	pending  map[tenantDeltaKey]keyspace.TenantStatsValue
-	swapped  []tenantDeltaItem
-	chunk    tenantChunkState
-	tenants  map[ids.StatsPeriodStart]*tenantPeriodSet
-	purgedAt map[keyspace.Tenant]purgeRecord
+	pending           map[tenantDeltaKey]keyspace.TenantStatsValue
+	swapped           []tenantDeltaItem
+	chunk             tenantChunkState
+	tenants           map[ids.StatsPeriodStart]*tenantPeriodSet
+	purgedAt          map[keyspace.Tenant]purgeRecord
+	leaderFloorLSN    logentry.LSN
+	loadLSN           logentry.LSN
+	lastStatsEntryLSN logentry.LSN
 }
 
 func (t *tenantLeaderTerm) base() *termBase { return &t.termBase }
@@ -267,6 +270,9 @@ func (t *tenantLeaderTerm) prunePurgedLocked(now time.Time) {
 	})
 	drop := len(all) - maxPurgedAtEntries
 	for _, e := range all[:drop] {
+		if e.rec.lsn > t.leaderFloorLSN {
+			t.leaderFloorLSN = e.rec.lsn
+		}
 		delete(t.purgedAt, e.tn)
 	}
 }
@@ -275,6 +281,9 @@ func (t *tenantLeaderTerm) isPurgedSnapshotLocked(tn keyspace.Tenant, origin que
 	if !tn.HasTenant() {
 		return false
 	}
+	if origin.LSN < t.leaderFloorLSN {
+		return true
+	}
 	rec, ok := t.purgedAt[tn]
 	return ok && origin.LSN < rec.lsn
 }
@@ -282,6 +291,9 @@ func (t *tenantLeaderTerm) isPurgedSnapshotLocked(tn keyspace.Tenant, origin que
 func (t *tenantLeaderTerm) isPurgedCommitLocked(tn keyspace.Tenant, origin queryprocessor.CommitOrigin) bool {
 	if !tn.HasTenant() {
 		return false
+	}
+	if origin.LSN < t.leaderFloorLSN {
+		return true
 	}
 	rec, ok := t.purgedAt[tn]
 	return ok && origin.LSN <= rec.lsn
@@ -327,10 +339,8 @@ func (t *tenantLeaderTerm) mergeDeltasBackLocked(snapLSN logentry.LSN, deltas ma
 		if t.isHiddenLocked(k.period) {
 			continue
 		}
-		if k.tenant.HasTenant() {
-			if rec, ok := t.purgedAt[k.tenant]; ok && snapLSN < rec.lsn {
-				continue
-			}
+		if k.tenant.HasTenant() && t.isPurgedSnapshotLocked(k.tenant, queryprocessor.SnapshotOrigin{LSN: snapLSN}) {
+			continue
 		}
 		t.addPendingLocked(k, val)
 	}
@@ -349,6 +359,9 @@ func (t *tenantLeaderTerm) unsavedBytesLocked() int64 {
 		}
 	case tenantChunkInFlight:
 		for k := range c.deltas {
+			if k.tenant.HasTenant() && t.isPurgedSnapshotLocked(k.tenant, queryprocessor.SnapshotOrigin{LSN: c.snapLSN}) {
+				continue
+			}
 			total += approxTenantKeyBytes(k) + tenantValueBytes
 		}
 	}
@@ -371,6 +384,14 @@ func newTenantShardState(cfg ShardConfig, clk clock.Clock, diskState func() disk
 }
 
 func (s *tenantShardState) onBecameLeader() {
+	var floor logentry.LSN
+	if s.cfg.AppliedLSN != nil {
+		var err error
+		floor, err = s.cfg.AppliedLSN()
+		if err != nil {
+			return
+		}
+	}
 	gen := s.diskState()
 	curPeriod := s.currentPeriod()
 	s.mu.Lock()
@@ -379,11 +400,12 @@ func (s *tenantShardState) onBecameLeader() {
 	// The first flush waits a full interval, so becoming leader adds no commit
 	// to the Journal by itself.
 	t := tenantLeaderTerm{
-		termBase: newTermBase(s.nextTermID, s.clk.Now().Add(FlushInterval), s.disk.Full(), curPeriod),
-		pending:  make(map[tenantDeltaKey]keyspace.TenantStatsValue),
-		chunk:    tenantChunkIdle{},
-		tenants:  make(map[ids.StatsPeriodStart]*tenantPeriodSet),
-		purgedAt: make(map[keyspace.Tenant]purgeRecord),
+		termBase:       newTermBase(s.nextTermID, s.clk.Now().Add(FlushInterval), s.disk.Full(), curPeriod),
+		pending:        make(map[tenantDeltaKey]keyspace.TenantStatsValue),
+		chunk:          tenantChunkIdle{},
+		tenants:        make(map[ids.StatsPeriodStart]*tenantPeriodSet),
+		purgedAt:       make(map[keyspace.Tenant]purgeRecord),
+		leaderFloorLSN: floor,
 	}
 	s.term = opt.Some(t)
 	s.mu.Unlock()
@@ -602,22 +624,106 @@ func (s *tenantShardState) preApplyEntry(lsn logentry.LSN, muts []logentry.Mutat
 	if err != nil {
 		applied = 0
 	}
-	var purged []keyspace.Tenant
+	tag := keys.TenantStats.Tag()
+	minVisKey := keyspace.TenantStatsMinVisiblePeriodKey()
+	var (
+		purged     []keyspace.Tenant
+		seenPurge  map[keyspace.Tenant]struct{}
+		puts       []logentry.TablePut
+		dels       [][]byte
+		minVisPut  opt.Val[ids.StatsPeriodStart]
+		minVisBad  bool
+	)
 	for _, m := range muts {
-		dr, ok := m.(logentry.TableDeleteRange)
-		if !ok {
-			continue
-		}
-		if tn, matched := purgedTenantOfRange(dr); matched {
-			purged = append(purged, tn)
+		switch op := m.(type) {
+		case logentry.TableDeleteRange:
+			if tn, matched := purgedTenantOfRange(op); matched {
+				if seenPurge == nil {
+					seenPurge = make(map[keyspace.Tenant]struct{}, 1)
+				}
+				if _, dup := seenPurge[tn]; !dup {
+					seenPurge[tn] = struct{}{}
+					purged = append(purged, tn)
+				}
+			}
+		case logentry.TablePut:
+			if !bytes.HasPrefix(op.Key, tag) {
+				continue
+			}
+			if bytes.Equal(op.Key, minVisKey) {
+				if mv, derr := keyspace.DecodeStatsPeriodValue(op.Value); derr == nil {
+					minVisPut = opt.Some(mv)
+				} else {
+					minVisBad = true
+				}
+				continue
+			}
+			puts = append(puts, op)
+		case logentry.TableDelete:
+			if !bytes.HasPrefix(op.Key, tag) || bytes.Equal(op.Key, minVisKey) {
+				continue
+			}
+			dels = append(dels, op.Key)
 		}
 	}
+
+	hasStatsMut := len(purged) > 0 || len(puts) > 0 || len(dels) > 0 || minVisPut.IsSome() || minVisBad
+	var (
+		needView     bool
+		viewFailed   bool
+		deltaBytes   map[ids.StatsPeriodStart]int64
+		addedTenants map[ids.StatsPeriodStart][]keyspace.Tenant
+	)
+	if len(purged) > 0 || len(puts) > 0 || len(dels) > 0 {
+		s.mu.Lock()
+		if t, ok := s.term.Get(); ok && t.loaded {
+			needView = true
+		}
+		s.mu.Unlock()
+	}
+	if needView {
+		deltaBytes, addedTenants, viewFailed = s.computePreApplyDeltas(purged, puts, dels)
+	}
+
 	now := s.clk.Now()
+	curPeriod := s.currentPeriod()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.withTerm(func(t *tenantLeaderTerm) {
+		if hasStatsMut && lsn > t.lastStatsEntryLSN {
+			t.lastStatsEntryLSN = lsn
+		}
 		for _, tn := range purged {
 			t.recordPurgeLocked(tn, lsn, now)
+		}
+		if minVisPut.IsSome() {
+			t.advanceMinVisibleLocked(minVisPut, t.discardBeforeLocked)
+		}
+		if t.loaded && (len(purged) > 0 || len(puts) > 0 || len(dels) > 0 || minVisBad) {
+			if needView && !viewFailed && !minVisBad {
+				for p, d := range deltaBytes {
+					t.addPeriodBytesLocked(p, d)
+				}
+				for p, tns := range addedTenants {
+					if t.isHiddenLocked(p) {
+						continue
+					}
+					ps := t.periodSetOf(p)
+					for _, tn := range tns {
+						ps.persisted[tn] = struct{}{}
+						ps.known[tn] = struct{}{}
+					}
+				}
+				t.pruneTenantsLocked(curPeriod)
+				if lsn > t.loadLSN {
+					t.loadLSN = lsn
+				}
+				if t.hasEvictableLocked(curPeriod) {
+					t.needEvict = true
+				}
+			} else if viewFailed || minVisBad || t.loadLSN < lsn {
+				t.loaded = false
+			}
 		}
 		if f, ok := t.chunk.(tenantChunkInFlight); ok && matchesFlushMutations(f.puts, muts) {
 			s.retired = append(s.retired, retiredFlush[tenantDeltaKey, keyspace.TenantStatsValue]{
@@ -628,6 +734,74 @@ func (s *tenantShardState) preApplyEntry(lsn logentry.LSN, muts []logentry.Mutat
 		}
 	})
 	s.pruneRetiredLocked(applied)
+}
+
+func (s *tenantShardState) computePreApplyDeltas(purged []keyspace.Tenant, puts []logentry.TablePut, dels [][]byte) (map[ids.StatsPeriodStart]int64, map[ids.StatsPeriodStart][]keyspace.Tenant, bool) {
+	view, err := s.cfg.OpenView()
+	if err != nil {
+		return nil, nil, true
+	}
+	deltaBytes := make(map[ids.StatsPeriodStart]int64)
+	var addedTenants map[ids.StatsPeriodStart][]keyspace.Tenant
+	scanErr := func() error {
+		for _, tn := range purged {
+			sp, serr := keyspace.TenantStatsSpan(tn.Scope())
+			if serr != nil {
+				return serr
+			}
+			if serr := view.Scan(sp.Start, sp.End, func(k, v []byte) error {
+				row, derr := keyspace.DecodeTenantStatsRowKey(k)
+				if derr != nil {
+					return derr
+				}
+				deltaBytes[tenantDeltaKeyOf(row).period] -= int64(len(k) + len(v))
+				return nil
+			}); serr != nil {
+				return serr
+			}
+		}
+		for _, put := range puts {
+			row, derr := keyspace.DecodeTenantStatsRowKey(put.Key)
+			if derr != nil {
+				return derr
+			}
+			dk := tenantDeltaKeyOf(row)
+			oldVal, found, gerr := view.Get(put.Key)
+			if gerr != nil {
+				return gerr
+			}
+			var oldLen int64
+			if found {
+				oldLen = int64(len(put.Key) + len(oldVal))
+			}
+			deltaBytes[dk.period] += int64(len(put.Key)+len(put.Value)) - oldLen
+			if !s.cfg.IsGlobal && dk.tenant.HasTenant() {
+				if addedTenants == nil {
+					addedTenants = make(map[ids.StatsPeriodStart][]keyspace.Tenant)
+				}
+				addedTenants[dk.period] = append(addedTenants[dk.period], dk.tenant)
+			}
+		}
+		for _, delKey := range dels {
+			oldVal, found, gerr := view.Get(delKey)
+			if gerr != nil {
+				return gerr
+			}
+			if !found {
+				continue
+			}
+			row, derr := keyspace.DecodeTenantStatsRowKey(delKey)
+			if derr != nil {
+				return derr
+			}
+			deltaBytes[tenantDeltaKeyOf(row).period] -= int64(len(delKey) + len(oldVal))
+		}
+		return nil
+	}()
+	if cerr := view.Close(); cerr != nil || scanErr != nil {
+		return nil, nil, true
+	}
+	return deltaBytes, addedTenants, false
 }
 
 func (s *tenantShardState) metricsSnapshot() (metrics.TenantStats, bool) {

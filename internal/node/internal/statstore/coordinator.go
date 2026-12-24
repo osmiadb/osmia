@@ -55,6 +55,31 @@
 //   - Eviction always commits an updated minVisiblePeriod key alone and waits
 //     until applied before deleting any row keys below that period in chunks
 //     of at most EvictMaxKeys keys.
+//   - Tenant statistics (0x25) enforce PURGE TENANT non-revival in one term:
+//     a new term sets leaderFloorLSN to AppliedLSN at OnBecameLeader and drops
+//     tenant-scoped SnapshotOrigin and CommitOrigin samples strictly below it
+//     (Global tenantless rows use SnapshotOrigin{} and are exempt). Purges
+//     inside a term record purgedAt[tenant] = purgeLSN for an exact
+//     TenantStatsSpan(tenant.Scope()) TableDeleteRange; SnapshotOrigin samples
+//     with origin < purgeLSN and CommitOrigin samples with origin <= purgeLSN
+//     are dropped. Evicting an oldest purgedAt entry at maxPurgedAtEntries
+//     raises leaderFloorLSN to that entry's LSN so bounded memory never
+//     revives a purged tenant.
+//   - Tenant byte and persisted-tenant accounting updates strictly in LSN
+//     order inside PreApplyEntry (for flushes, evictions, and exact
+//     TenantStatsSpan purges) by reading the pre-entry state before acquiring
+//     s.mu. Zero-byte entries are deleted from periodBytes. Term load carries
+//     its view LSN and reloads if a stats or purge entry with a higher LSN
+//     applied concurrently.
+//   - openStream hides tenantChunkInFlight deltas of a purged tenant when
+//     purgedAt[tenant].lsn > snapLSN and viewLSN >= purgedAt[tenant].lsn (or
+//     when snapLSN < leaderFloorLSN and viewLSN >= leaderFloorLSN), keeping
+//     puts intact for matchesFlushMutations.
+//   - Data shards cap distinct tenants per 10-minute period at
+//     MaxTenantsPerPeriod (enforced both at record time and against persisted
+//     tenants at flush and term load) and overflow into (NULL, NULL, TRUE).
+//     The Global Shard never writes is_other. Eviction seek-jumps over live
+//     (tenant, mark, period_start) groups.
 //   - Flushes and evictions never set CatalogChange, so CatalogVersion is
 //     unchanged.
 package statstore

@@ -54,8 +54,15 @@ func (s *tenantShardState) ensureLoadedFromView(tid termID, view View, curPeriod
 		return false, err
 	}
 
+	viewLSN := view.LSN()
 	s.mu.Lock()
+	reloaded := false
 	matched := s.withTermID(tid, func(t *tenantLeaderTerm) {
+		if t.lastStatsEntryLSN > viewLSN {
+			reloaded = true
+			return
+		}
+		t.loadLSN = viewLSN
 		t.minVisible = minVis
 		if hasMV {
 			t.discardBeforeLocked(mv)
@@ -74,7 +81,7 @@ func (s *tenantShardState) ensureLoadedFromView(tid termID, view View, curPeriod
 		}
 	})
 	s.mu.Unlock()
-	return !matched, nil
+	return !matched || reloaded, nil
 }
 
 var (
@@ -159,28 +166,19 @@ func (s *tenantShardState) evictStep(ctx context.Context, tid termID, nextTick b
 	if err != nil {
 		return nextTick, errors.Join(err, view.Close())
 	}
-	type delEntry struct {
-		key    []byte
-		period ids.StatsPeriodStart
-		bytes  int64
-	}
-	var dels []delEntry
+	var dels [][]byte
 	lower := bytes.Clone(keys.TenantStats.Tag())
 	var scanErr error
 	for bytes.Compare(lower, minVisKey) < 0 {
 		var nextLower []byte
-		scanErr = cur.Scan(lower, minVisKey, func(key, value []byte) error {
+		scanErr = cur.Scan(lower, minVisKey, func(key, _ []byte) error {
 			row, derr := keyspace.DecodeTenantStatsRowKey(key)
 			if derr != nil {
 				return derr
 			}
 			k := tenantDeltaKeyOf(row)
 			if k.period < mv {
-				dels = append(dels, delEntry{
-					key:    bytes.Clone(key),
-					period: k.period,
-					bytes:  int64(len(key) + len(value)),
-				})
+				dels = append(dels, bytes.Clone(key))
 				if len(dels) == EvictMaxKeys {
 					return errTenantEvictFull
 				}
@@ -230,9 +228,9 @@ func (s *tenantShardState) evictStep(ctx context.Context, tid termID, nextTick b
 
 	writes := make([]commitrequest.Range, len(dels))
 	muts := make([]logentry.Mutation, len(dels))
-	for i, d := range dels {
-		writes[i] = commitrequest.Point(d.key)
-		muts[i] = logentry.TableDelete{Key: d.key}
+	for i, key := range dels {
+		writes[i] = commitrequest.Point(key)
+		muts[i] = logentry.TableDelete{Key: key}
 	}
 	aborted, cerr := s.commitOps(
 		ctx, tid, snapLSN, catVer,
@@ -248,9 +246,6 @@ func (s *tenantShardState) evictStep(ctx context.Context, tid termID, nextTick b
 	s.mu.Lock()
 	var more bool
 	s.withTermID(tid, func(t *tenantLeaderTerm) {
-		for _, d := range dels {
-			t.addPeriodBytesLocked(d.period, -d.bytes)
-		}
 		more = len(dels) == EvictMaxKeys || t.hasEvictableLocked(afterPeriod)
 		t.needEvict = more
 	})

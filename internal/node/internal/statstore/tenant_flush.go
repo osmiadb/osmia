@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -82,8 +83,6 @@ type tenantFlushPlan struct {
 	rawKeys        map[tenantDeltaKey][]byte
 	putByKey       map[string][]byte
 	persistedCache map[string][]byte
-	deltaBytes     map[ids.StatsPeriodStart]int64
-	addedTenants   map[ids.StatsPeriodStart][]keyspace.Tenant
 	overflowed     bool
 }
 
@@ -128,7 +127,6 @@ func (s *tenantShardState) flushOneChunk(ctx context.Context, tid termID, fid fl
 		return s.handleFlushFailure(ctx, tid, fid, aborted, err, nextTick, s.mergeInFlightBack)
 	}
 
-	s.applyFlushSuccess(tid, plan)
 	if testport.Enabled {
 		testport.Scene(testport.TenantStatsFlushed)
 	}
@@ -191,8 +189,6 @@ func (s *tenantShardState) planFlushChunk(tid termID, fid flushID, view View, ba
 		rawKeys:        make(map[tenantDeltaKey][]byte, len(batch)),
 		putByKey:       make(map[string][]byte, len(batch)),
 		persistedCache: make(map[string][]byte, len(batch)),
-		deltaBytes:     make(map[ids.StatsPeriodStart]int64),
-		addedTenants:   make(map[ids.StatsPeriodStart][]keyspace.Tenant),
 	}
 
 	loadPersisted := func(raw []byte) ([]byte, bool, error) {
@@ -232,7 +228,6 @@ func (s *tenantShardState) planFlushChunk(tid termID, fid flushID, view View, ba
 			return tenantFlushPlan{}, gerr
 		}
 		var (
-			newTenant    keyspace.Tenant
 			hasNewTenant bool
 			pset         map[keyspace.Tenant]struct{}
 		)
@@ -255,7 +250,6 @@ func (s *tenantShardState) planFlushChunk(tid termID, fid flushID, view View, ba
 						return tenantFlushPlan{}, gerr
 					}
 				} else {
-					newTenant = targetKey.tenant
 					hasNewTenant = true
 				}
 			}
@@ -282,8 +276,7 @@ func (s *tenantShardState) planFlushChunk(tid termID, fid flushID, view View, ba
 			break
 		}
 		if hasNewTenant {
-			pset[newTenant] = struct{}{}
-			plan.addedTenants[targetKey.period] = append(plan.addedTenants[targetKey.period], newTenant)
+			pset[targetKey.tenant] = struct{}{}
 		}
 		chunkBytes = chunkBytes - oldPutLen + entryBytes
 		plan.mergedDeltas[targetKey] = curDelta
@@ -308,11 +301,6 @@ func buildTenantFlushCommitOps(plan tenantFlushPlan) (reads, writes []commitrequ
 	for _, k := range sortedKeys {
 		raw := plan.rawKeys[k]
 		encVal := plan.putByKey[string(raw)]
-		oldLen := int64(0)
-		if prev := plan.persistedCache[string(raw)]; prev != nil {
-			oldLen = int64(len(raw) + len(prev))
-		}
-		plan.deltaBytes[k.period] += int64(len(raw)+len(encVal)) - oldLen
 		reads = append(reads, commitrequest.Point(raw))
 		writes = append(writes, commitrequest.Point(raw))
 		muts = append(muts, logentry.TablePut{Key: raw, Value: encVal})
@@ -430,37 +418,27 @@ func (s *tenantShardState) transitionBuildingToInFlight(tid termID, fid flushID,
 		if excess := filterLiveFromBuilding(t, cb, plan.excess); len(excess) > 0 {
 			t.swapped = append(slices.Clone(excess), t.swapped...)
 		}
+		deltas := plan.mergedDeltas
+		if len(t.purgedAt) > 0 || t.leaderFloorLSN > 0 {
+			deltas = make(map[tenantDeltaKey]keyspace.TenantStatsValue, len(plan.mergedDeltas))
+			origin := queryprocessor.SnapshotOrigin{LSN: plan.snapLSN}
+			for k, v := range plan.mergedDeltas {
+				if k.tenant.HasTenant() && t.isPurgedSnapshotLocked(k.tenant, origin) {
+					continue
+				}
+				deltas[k] = v
+			}
+		}
 		t.chunk = tenantChunkInFlight{
 			id:      fid,
 			snapLSN: plan.snapLSN,
-			deltas:  plan.mergedDeltas,
+			deltas:  deltas,
 			puts:    plan.putByKey,
 		}
 		outcome = buildTransitionProceed
 	})
 	s.mu.Unlock()
 	return outcome
-}
-
-func (s *tenantShardState) applyFlushSuccess(tid termID, plan tenantFlushPlan) {
-	curPeriod := s.currentPeriod()
-	s.mu.Lock()
-	s.withTermID(tid, func(t *tenantLeaderTerm) {
-		for p, d := range plan.deltaBytes {
-			t.addPeriodBytesLocked(p, d)
-		}
-		for p, tns := range plan.addedTenants {
-			ps := t.periodSetOf(p)
-			for _, tn := range tns {
-				ps.persisted[tn] = struct{}{}
-			}
-		}
-		t.pruneTenantsLocked(curPeriod)
-		if t.hasEvictableLocked(curPeriod) {
-			t.needEvict = true
-		}
-	})
-	s.mu.Unlock()
 }
 
 func (s *tenantShardState) mergeInFlightBack(tid termID, fid flushID, curPeriod ids.StatsPeriodStart, errIsDiskFull bool) bool {

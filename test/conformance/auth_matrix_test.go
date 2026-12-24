@@ -873,6 +873,7 @@ var authMatrixViews = systemviews.NewTable(systemviews.Cases[authMatrixViewSpec]
 	Jobs:             authMatrixViewSpec{built: false, category: "4", mode1: true, mode2: true, mode3: true},
 	Queries:          authMatrixViewSpec{built: false, category: "2", mode2: true},
 	StatementStats:   authMatrixViewSpec{built: false, category: "2", mode2: true},
+	TenantStats:      authMatrixViewSpec{built: false, category: "3B", mode3: true},
 	Tokens:           authMatrixViewSpec{built: true, category: "1B", mode2: true},
 	TokenIssuers:     authMatrixViewSpec{built: true, category: "1B", mode2: true},
 	TokenIssuerStats: authMatrixViewSpec{built: true, category: "2", mode2: true},

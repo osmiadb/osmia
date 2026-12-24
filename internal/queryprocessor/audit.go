@@ -226,6 +226,7 @@ func emitAuditLines(ctx context.Context, logger *logging.Logger, principal authz
 			tenantMsg,
 			shardIDMsg,
 			countPtr,
+			nil,
 		))
 	}
 }

@@ -29,6 +29,15 @@ func TestEachKindHasAPlacementThatAgreesWithItsFacts(t *testing.T) {
 	if r := keyroute.Of(keys.Kind{}); r != (keyroute.Route{}) {
 		t.Errorf("the zero Kind has the route %+v, want none", r)
 	}
+	if r := keyroute.Of(keys.StatementStats); r.Placement != keyroute.PerShard {
+		t.Errorf("StatementStats placement = %d, want PerShard (%d)", r.Placement, keyroute.PerShard)
+	}
+	if r := keyroute.Of(keys.TenantStats); r.Placement != keyroute.Stream {
+		t.Errorf("TenantStats placement = %d, want Stream (%d)", r.Placement, keyroute.Stream)
+	}
+	if r := keyroute.Of(keys.CompletedEvent); r.Placement != keyroute.Stream {
+		t.Errorf("CompletedEvent placement = %d, want Stream (%d)", r.Placement, keyroute.Stream)
+	}
 }
 
 // Object gives the ID at the start of a key whose kind begins with the ID of

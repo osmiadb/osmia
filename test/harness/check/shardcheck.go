@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -155,7 +156,7 @@ func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []h
 		}
 		for _, k := range slices.Sorted(maps.Keys(m.Tables)) {
 			kb := []byte(k)
-			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || isShardStreamKey(kb) {
+			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || isShardStreamKey(kb) || isShardLocalStatsOrCompletedKey(kb) {
 				continue
 			}
 			if slices.ContainsFunc(pendingDropSpans, func(sp keyspace.Span) bool { return sp.Contains(kb) }) {
@@ -346,7 +347,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 
 	tables := collectTableDescriptors(layersByShard, commitsByShard)
 
-	checkKey := func(shardID ids.ShardID, key []byte, where string) {
+	checkKey := func(shardID ids.ShardID, key []byte, value opt.Val[[]byte], where string) {
 		switch {
 		case bytes.HasPrefix(key, keys.ShardMap.Tag()):
 			if shardID != shardmap.MetaID {
@@ -624,6 +625,8 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 			vs = append(vs, checkColumnarPlacement(sm, tables, shardID, key, where)...)
 		case outboxcheck.IsOutboxKey(key):
 			vs = append(vs, checkOutboxPlacement(sm, shardID, key, where)...)
+		case checkcore.IsStatsKey(key), checkcore.IsCompletedKey(key):
+			vs = append(vs, checkStatsOrCompletedPlacement(sm, shardID, key, value, where)...)
 		}
 	}
 
@@ -649,7 +652,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 	for _, sid := range shardIDs() {
 		if m, ok := layersByShard[sid]; ok {
 			for _, k := range slices.Sorted(maps.Keys(m.Tables)) {
-				checkKey(sid, []byte(k), "state")
+				checkKey(sid, []byte(k), opt.Some([]byte(m.Tables[k])), "state")
 			}
 			for _, streamID := range slices.Sorted(maps.Keys(m.Streams)) {
 				for _, se := range m.Streams[streamID] {
@@ -671,7 +674,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 			for _, mut := range e.Mutations {
 				switch mut := mut.(type) {
 				case logentry.TablePut:
-					checkKey(sid, mut.Key, where)
+					checkKey(sid, mut.Key, opt.Some(mut.Value), where)
 				case logentry.TableDelete:
 					if isSync && bytes.HasPrefix(mut.Key, keys.ScheduleState.Tag()) {
 						// The sync of the drop of a Schedule deletes the state
@@ -679,7 +682,7 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 						// not hold the key keeps nothing.
 						continue
 					}
-					checkKey(sid, mut.Key, where)
+					checkKey(sid, mut.Key, opt.None[[]byte](), where)
 				case logentry.StreamAppend:
 					for _, raw := range mut.Events {
 						checkStreamEventBytes(sid, mut.Stream, raw, where)

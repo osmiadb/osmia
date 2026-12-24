@@ -78,3 +78,63 @@ func IsAuthKey(key []byte) bool {
 	k, ok := keys.KindOf(key)
 	return ok && (k == keys.Role || k == keys.Grant || k == keys.Token || k == keys.Issuer || k == keys.TokenHash)
 }
+
+func rangeOverlaps(r logentry.TableDeleteRange, k keys.Kind) bool {
+	return bytes.Compare(r.Lower, k.End()) < 0 && bytes.Compare(k.Tag(), r.Upper) < 0
+}
+
+func rangeWithin(r logentry.TableDeleteRange, k keys.Kind) bool {
+	return bytes.Compare(k.Tag(), r.Lower) <= 0 && bytes.Compare(r.Upper, k.End()) <= 0
+}
+
+// IsStatsKind reports whether k is statement_stats (0x07) or tenant_stats
+// (0x25).
+func IsStatsKind(k keys.Kind) bool {
+	return k == keys.StatementStats || k == keys.TenantStats
+}
+
+// IsStatsKey reports whether key is a statement_stats (0x07) or tenant_stats
+// (0x25) key.
+func IsStatsKey(key []byte) bool {
+	k, ok := keys.KindOf(key)
+	return ok && IsStatsKind(k)
+}
+
+// IsStatsRange reports whether r overlaps statement_stats (0x07) or
+// tenant_stats (0x25).
+func IsStatsRange(r logentry.TableDeleteRange) bool {
+	for _, k := range keys.Kinds() {
+		if IsStatsKind(k) && rangeOverlaps(r, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsStatsRangeOnly reports whether r lies entirely inside a single stats key
+// kind (statement_stats or tenant_stats).
+func IsStatsRangeOnly(r logentry.TableDeleteRange) bool {
+	for _, k := range keys.Kinds() {
+		if IsStatsKind(k) && rangeWithin(r, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsCompletedKey reports whether key is a completed_event (0x26) key.
+func IsCompletedKey(key []byte) bool {
+	k, ok := keys.KindOf(key)
+	return ok && k == keys.CompletedEvent
+}
+
+// IsCompletedRange reports whether r overlaps completed_event (0x26).
+func IsCompletedRange(r logentry.TableDeleteRange) bool {
+	return rangeOverlaps(r, keys.CompletedEvent)
+}
+
+// IsCompletedRangeOnly reports whether r lies entirely inside completed_event
+// (0x26).
+func IsCompletedRangeOnly(r logentry.TableDeleteRange) bool {
+	return rangeWithin(r, keys.CompletedEvent)
+}

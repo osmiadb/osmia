@@ -762,3 +762,11 @@ func (tableFunctions) UnsettledEvents(functions.Signature) tableKernel {
 		return src, nil
 	}
 }
+
+// CompletedEvents reports that this server does not implement
+// completed_events(<consumer|queue|schedule>).
+func (tableFunctions) CompletedEvents(functions.Signature) tableKernel {
+	return func(queryBinder, *call, *syntax.TableFunc, *scope) (Source, error) {
+		return nil, notBuilt(dberr.Sprintf("this server does not build completed_events"))
+	}
+}

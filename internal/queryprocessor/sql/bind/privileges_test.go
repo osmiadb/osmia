@@ -473,7 +473,7 @@ func TestLinkTraversalUnprunedCTEsAndStartJob(t *testing.T) {
 	}
 }
 
-func TestAll35SystemViewCategories(t *testing.T) {
+func TestAll36SystemViewCategories(t *testing.T) {
 	counts := map[authz.SystemViewCategory]int{}
 	for _, v := range systemviews.All() {
 		cat := catalog.SystemViewSpecOf(v).Category
@@ -487,7 +487,7 @@ func TestAll35SystemViewCategories(t *testing.T) {
 		authz.Category1B: 4,
 		authz.Category2:  12,
 		authz.Category3A: 4,
-		authz.Category3B: 2,
+		authz.Category3B: 3,
 		authz.Category4:  2,
 	}
 	for cat, n := range want {
@@ -495,8 +495,8 @@ func TestAll35SystemViewCategories(t *testing.T) {
 			t.Errorf("category %d has %d views, want %d", cat, counts[cat], n)
 		}
 	}
-	if len(systemviews.All()) != 35 {
-		t.Fatalf("total system views = %d, want 35", len(systemviews.All()))
+	if len(systemviews.All()) != 36 {
+		t.Fatalf("total system views = %d, want 36", len(systemviews.All()))
 	}
 	// Verify built and unbuilt system views return Sysviews requirements with their categories.
 	pc, _ := newPrivCatalog(t)
@@ -507,6 +507,10 @@ func TestAll35SystemViewCategories(t *testing.T) {
 	bs, err := bindPriv(t, pc, "SELECT * FROM system.token_issuer_stats", Request{Query: true})
 	if err != nil || len(bs.Sysviews) != 1 || bs.Sysviews[0].Category != authz.Category2 {
 		t.Fatalf("system.token_issuer_stats = (%+v, %v), want Category2 + nil error", bs.Sysviews, err)
+	}
+	bt, err := bindPriv(t, pc, "CROSS TENANT SELECT * FROM system.tenant_stats", Request{Query: true})
+	if len(bt.Sysviews) != 1 || bt.Sysviews[0].Category != authz.Category3B {
+		t.Fatalf("system.tenant_stats = (%+v, %v), want Category3B", bt.Sysviews, err)
 	}
 }
 

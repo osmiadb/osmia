@@ -804,4 +804,16 @@ functions {
     description: "Reads the unsettled events of a Consumer, a Queue, or a Schedule with the state of their delivery"
   }
 }
+functions {
+  name: "completed_events"
+  kind: FUNCTION_KIND_TABLE
+  dependence: DEPENDENCE_DATA
+  forms {
+    params { name: "<consumer|queue|schedule>" }
+    signatures {
+      args { rule: ARG_RULE_CONSUMER_OR_QUEUE_OR_SCHEDULE }
+    }
+    description: "Reads the bounded completed-event records of a Consumer, a Queue, or a Schedule"
+  }
+}
 retired: "last_insert_value"

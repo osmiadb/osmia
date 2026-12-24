@@ -306,6 +306,48 @@ func DatabaseIdKey() []byte {
 	return key
 }
 
+// TenantStatsPrefix returns the bytes at the start of each key of the kind tenant_stats
+// with the tenant ID.
+// It fails when the tenant type ID is not valid, or when the tenant ID has
+// the byte that ends a tenant ID in a key.
+func TenantStatsPrefix(tenant Tenant) ([]byte, error) {
+	key := keys.TenantStats.Tag()
+	key, err := keyenc.AppendTenant(key, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("encode a key of the kind tenant_stats: %w", err)
+	}
+	return key, nil
+}
+
+// DecodeTenantStatsPrefix reads the parts of a key of the kind
+// tenant_stats. rest is the
+// bytes of the key after them.
+func DecodeTenantStatsPrefix(key []byte) (tenant Tenant, rest []byte, err error) {
+	rest, err = keyenc.CutTag(key, keys.TenantStats)
+	if err != nil {
+		return Tenant{}, nil, err
+	}
+	tenant, rest, err = keyenc.DecodeTenant(rest)
+	if err != nil {
+		return Tenant{}, nil, fmt.Errorf("decode a tenant_stats key: %w", err)
+	}
+	return tenant, rest, nil
+}
+
+// TenantStatsSpan returns the range of the keys of the kind tenant_stats in the
+// scope: the keys of one tenant, the keys with no tenant ID, the keys of a
+// tenant type in a half-open bucket range, or, for AllTenants, the keys of every tenant. It fails when
+// the tenant ID has the byte that ends a tenant ID in a key, or when a
+// bucket range is not valid.
+func TenantStatsSpan(scope Scope) (Span, error) {
+	key := keys.TenantStats.Tag()
+	span, err := keyenc.ScopeSpan(key, scope, false)
+	if err != nil {
+		return Span{}, fmt.Errorf("encode a key of the kind tenant_stats: %w", err)
+	}
+	return span, nil
+}
+
 // Group returns the length of the prefix of key that names the group of key
 // in the storage engine: the tag of the kind of key and the first part after
 // the tag. So the rows of one table are one group, and the entries of the
@@ -330,9 +372,9 @@ func Group(key []byte) int {
 	var rest []byte
 	var err error
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup, keys.CompletedEvent:
 		_, rest, err = keyenc.DecodeUint(key[tag:])
-	case keys.IdempotencyKey, keys.TenantFence, keys.OutboxMeta, keys.InboxDedup:
+	case keys.IdempotencyKey, keys.TenantFence, keys.OutboxMeta, keys.InboxDedup, keys.TenantStats:
 		_, rest, err = keyenc.DecodeTenant(key[tag:])
 	default:
 		return tag
@@ -353,7 +395,7 @@ func GroupID(key []byte) (kind keys.Kind, id uint64, ok bool) {
 		return keys.Kind{}, 0, false
 	}
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup, keys.CompletedEvent:
 		id, _, err := keyenc.DecodeUint(key[len(kind.Tag()):])
 		return kind, id, err == nil
 	}

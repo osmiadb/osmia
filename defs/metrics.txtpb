@@ -156,6 +156,34 @@ metrics {
   nodes: METRIC_NODES_LEADER
 }
 metrics {
+  name: "osmia_statement_stats_period_pairs"
+  type: METRIC_TYPE_GAUGE
+  labels: "shard_id"
+  description: "The number of tag and statement-shape pairs recorded on the shard for the current period"
+  nodes: METRIC_NODES_LEADER
+}
+metrics {
+  name: "osmia_statement_stats_bytes"
+  type: METRIC_TYPE_GAUGE
+  labels: "shard_id"
+  description: "The size of the statement_stats keys and values held on the shard, in bytes"
+  nodes: METRIC_NODES_LEADER
+}
+metrics {
+  name: "osmia_tenant_stats_period_tenants"
+  type: METRIC_TYPE_GAUGE
+  labels: "shard_id"
+  description: "The number of tenants recorded on the shard for the current period"
+  nodes: METRIC_NODES_LEADER
+}
+metrics {
+  name: "osmia_tenant_stats_bytes"
+  type: METRIC_TYPE_GAUGE
+  labels: "shard_id"
+  description: "The size of the tenant_stats keys and values held on the shard, in bytes"
+  nodes: METRIC_NODES_LEADER
+}
+metrics {
   name: "osmia_snapshot_oldest_age_seconds"
   type: METRIC_TYPE_GAUGE
   description: "The age of the oldest live snapshot of a transaction or a `Query`, in the time of the leader. 0 when no snapshot is live"
@@ -446,6 +474,26 @@ metrics {
   labels: "schema_name"
   labels: "object_name"
   description: "The size of the DLQ"
+  nodes: METRIC_NODES_LEADER
+}
+metrics {
+  name: "osmia_completed_events"
+  type: METRIC_TYPE_GAUGE
+  labels: "shard_id"
+  labels: "object_type"
+  labels: "schema_name"
+  labels: "object_name"
+  description: "The number of the completed-event records kept now"
+  nodes: METRIC_NODES_LEADER
+}
+metrics {
+  name: "osmia_completed_size_bytes"
+  type: METRIC_TYPE_GAUGE
+  labels: "shard_id"
+  labels: "object_type"
+  labels: "schema_name"
+  labels: "object_name"
+  description: "The size of the completed-event records kept now, in bytes"
   nodes: METRIC_NODES_LEADER
 }
 metrics {

@@ -79,6 +79,8 @@ var outboxGroupDecoders = keys.NewTable(keys.Cases[func(key []byte) (outboxGroup
 	TenantFence:       notOutboxGroupKey,
 	ControlState:      notOutboxGroupKey,
 	DatabaseId:        notOutboxGroupKey,
+	TenantStats:       notOutboxGroupKey,
+	CompletedEvent:    notOutboxGroupKey,
 })
 
 type outboxPutKind uint8
@@ -127,4 +129,6 @@ var outboxPutKinds = keys.NewTable(keys.Cases[outboxPutKind]{
 	StreamMeta:        outboxPutNone,
 	ScheduleState:     outboxPutNone,
 	TenantFence:       outboxPutNone,
+	TenantStats:       outboxPutNone,
+	CompletedEvent:    outboxPutNone,
 })

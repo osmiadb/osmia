@@ -26,6 +26,11 @@ const (
 	// Global is the Global Shard, or the Meta Shard for a read without the
 	// Global Shard.
 	Global
+	// PerShard marks a kind whose keys live independently on each shard (the
+	// Meta Shard, the Global Shard, and each Data Shard) under overlapping
+	// bytes, so a point read has no single owning shard and a scan reads every
+	// shard.
+	PerShard
 	// Stream is the Data Shard of the tenant of the key, or the Global Shard
 	// for a key with no tenant: the events of a Stream and the state of a
 	// Consumer. Each shard has its own stream_meta keys and its own keys of
@@ -70,6 +75,7 @@ var (
 	meta         = Route{Placement: Meta}
 	metaObject   = Route{Placement: Meta, Object: true}
 	global       = Route{Placement: Global}
+	perShard     = Route{Placement: PerShard}
 	stream       = Route{Placement: Stream}
 	outbox       = Route{Placement: Outbox}
 	table        = Route{Placement: Table}
@@ -84,7 +90,7 @@ var routes = keys.NewTable(keys.Cases[Route]{
 	AutoIncrement:     tableCounter,
 	IdempotencyKey:    global,
 	Job:               meta,
-	StatementStats:    global,
+	StatementStats:    perShard,
 	Descriptor:        metaObject,
 	Name:              metaObject,
 	IdCounter:         meta,
@@ -112,6 +118,8 @@ var routes = keys.NewTable(keys.Cases[Route]{
 	RetiredDedup:      outbox,
 	ControlState:      meta,
 	DatabaseId:        meta,
+	TenantStats:       stream,
+	CompletedEvent:    stream,
 })
 
 // Of returns the route of the keys of the kind k, or the zero Route for

@@ -296,7 +296,7 @@ GROUP BY fingerprint, statement, reason;
 * 対象は、`Query`、`Watch`（初回評価の SQL 走査）、`ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、および `StartJob` で実行したすべての SQL 文である。すべてのトランザクション操作とジョブ起動が SQL 文に統一されているため、一括追記・イベント発行・未可視予約取り消し・DLQ 直接投入・決着・ジョブ登録も例外なく同じ規則で集計される。`Control`、`ControlJob`、および `Extend`（トランザクション外 RPC）は、ここでは数えない。
 * 一括トランザクションをサーバーが自動でやり直した場合は、やり直した実行も数える（[一括トランザクションのやり直し](transactions.ja.md#一括トランザクションのやり直し)）。競合の多い文が、回数と時間に表れるようにするためである。
 * 実行時間は、サーバーが文の実行を始めてから終えるまでの時間である。コミットの時間は含まない。`Query` では結果を返し終えるまでを含み、`Watch` では初回評価を終えてスナップショットを閉じるまで（`total_matched_count` と `total_changed_count` はともに `0`）とし、その後の変更待機の時間は含まない。
-* 失敗として数えるのは、文の実行で起きた失敗だけである（[`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip) を付けた文が行エラーを `StepResult.row_errors` に捕捉して完了した場合は、`grpc_code = "OK"`・`reason = ""` の成功実行として `execution_count` に 1、`total_matched_count` に `StepResult.matched_count`、`total_changed_count` に `StepResult.changed_count`、`row_error_count` に `len(StepResult.row_errors)` を足す）。コミットのときの失敗（`TX_CONFLICT` など）は、1 つの文に結び付かないので数えない。
+* 失敗として数えるのは、文の実行で起きた失敗だけである（[`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip) を付けた文が行エラーを `StepResult.row_errors` に捕捉して完了した場合は、`grpc_code = "OK"`・`reason = NULL` の成功実行として `execution_count` に 1、`total_matched_count` に `StepResult.matched_count`、`total_changed_count` に `StepResult.changed_count`、`row_error_count` に `len(StepResult.row_errors)` を足す）。コミットのときの失敗（`TX_CONFLICT` など）は、1 つの文に結び付かないので数えない。
 * `grpc_code` と `reason` の値は、[`osmia_rpc_requests_total`](operations.ja.md#監視指標) のラベルと同じ意味である。
 
 ### 文の形

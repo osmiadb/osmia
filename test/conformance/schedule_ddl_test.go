@@ -20,7 +20,8 @@ const schedulesSQL = "SELECT * FROM system.schedules ORDER BY schema_name, sched
 // settings are the defaults of CREATE SCHEDULE.
 func scheduleRow(schema, name, cron, zone string) *osmiav1.Row {
 	return values(stringValue(schema), stringValue(name), stringValue(cron), stringValue(zone), uint64Value(64<<20), uint64Value(1),
-		intervalValue(300, 0), uint64Value(5), uint64Value(100), intervalValue(5, 0), intervalValue(300, 0), nullValue(), nullValue())
+		intervalValue(300, 0), uint64Value(5), uint64Value(100), intervalValue(5, 0), intervalValue(300, 0), nullValue(), nullValue(),
+		intervalValue(7*24*3600, 0), uint64Value(64<<20))
 }
 
 // withCron returns the settings setting of a CREATE SCHEDULE, with the cron
@@ -77,7 +78,8 @@ func TestScheduleDDLCreatesAltersAndDropsASchedule(t *testing.T) {
 
 			cl.execDDL(t, sqlStep("ALTER SCHEDULE sync_exchange_rates SET (cron = '30 */2 * * 1-5', time_zone = 'America/New_York', max_size = '1 MiB', max_inflight = 10000, ack_wait = '1 hour', max_deliver = 1000, max_defer = 1000, retry_delay_min = '1 millisecond', retry_delay_max = '24 hours', dead_letter_max_age = '1 second', dead_letter_max_size = '1 MiB')"))
 			altered := values(stringValue("public"), stringValue("sync_exchange_rates"), stringValue("30 */2 * * 1-5"), stringValue("America/New_York"), uint64Value(1<<20), uint64Value(10_000),
-				intervalValue(3600, 0), uint64Value(1000), uint64Value(1000), intervalValue(0, 1_000_000), intervalValue(24*3600, 0), intervalValue(1, 0), uint64Value(1<<20))
+				intervalValue(3600, 0), uint64Value(1000), uint64Value(1000), intervalValue(0, 1_000_000), intervalValue(24*3600, 0), intervalValue(1, 0), uint64Value(1<<20),
+				intervalValue(7*24*3600, 0), uint64Value(64<<20))
 			cl.checkSchedules(t, scheduleRow("billing", "daily_report", "0 9 * * *", "Asia/Tokyo"), scheduleRow("public", long, "*/5 * * * *", "UTC"), altered)
 			cl.execDDL(t, sqlStep("ALTER SCHEDULE public.sync_exchange_rates SET (dead_letter_max_age = NULL, dead_letter_max_size = NULL, max_inflight = 1)"))
 			altered.GetValues()[5], altered.GetValues()[11], altered.GetValues()[12] = uint64Value(1), nullValue(), nullValue()

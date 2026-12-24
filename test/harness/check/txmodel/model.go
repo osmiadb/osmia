@@ -360,6 +360,12 @@ type EntryChanges struct {
 	// EMIT ASYNC INTO and of the state of the operational controls, and the
 	// ranges of the keys of those events, in the order of the entry.
 	Outbox []logentry.Mutation
+	// Stats holds mutations on statement_stats (0x07) and tenant_stats (0x25)
+	// keys, in the order of the entry.
+	Stats []logentry.Mutation
+	// Completed holds mutations on completed_event (0x26) keys, in the order
+	// of the entry.
+	Completed []logentry.Mutation
 	// Auth holds the writes and the deletes of auth catalog keys (0x0d..0x11),
 	// in the order of the entry.
 	Auth []AuthWrite
@@ -415,6 +421,8 @@ func NewEntryChanges() *EntryChanges {
 		ScheduleNames:  map[string]catalog.ObjectID{},
 		SchedState:     nil,
 		Outbox:         nil,
+		Stats:          nil,
+		Completed:      nil,
 		Auth:           nil,
 	}
 }
@@ -505,6 +513,10 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 				ch.Fences = append(ch.Fences, checkcore.FenceWrite{Key: string(eff.Key), Value: eff.Value})
 			case checkcore.IsOutboxKey(eff.Key):
 				ch.Outbox = append(ch.Outbox, eff)
+			case checkcore.IsStatsKey(eff.Key):
+				ch.Stats = append(ch.Stats, eff)
+			case checkcore.IsCompletedKey(eff.Key):
+				ch.Completed = append(ch.Completed, eff)
 			case checkcore.IsAuthKey(eff.Key):
 				ch.Auth = append(ch.Auth, AuthWrite{Key: eff.Key, Value: eff.Value, Deleted: false})
 			default:
@@ -530,6 +542,12 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 			case checkcore.IsOutboxKey(eff.Key):
 				ch.Outbox = append(ch.Outbox, eff)
 				continue
+			case checkcore.IsStatsKey(eff.Key):
+				ch.Stats = append(ch.Stats, eff)
+				continue
+			case checkcore.IsCompletedKey(eff.Key):
+				ch.Completed = append(ch.Completed, eff)
+				continue
 			case checkcore.IsAuthKey(eff.Key):
 				ch.Auth = append(ch.Auth, AuthWrite{Key: eff.Key, Value: nil, Deleted: true})
 				continue
@@ -543,6 +561,18 @@ func (m *Model) Decode(e logentry.Entry) (*EntryChanges, error) {
 			}
 			ch.Deletes = append(ch.Deletes, eff.Key)
 		case logentry.TableDeleteRange:
+			if checkcore.IsStatsRange(eff) {
+				ch.Stats = append(ch.Stats, eff)
+				if checkcore.IsStatsRangeOnly(eff) {
+					continue
+				}
+			}
+			if checkcore.IsCompletedRange(eff) {
+				ch.Completed = append(ch.Completed, eff)
+				if checkcore.IsCompletedRangeOnly(eff) {
+					continue
+				}
+			}
 			if checkcore.IsStreamRange(eff) {
 				ch.Events = append(ch.Events, eff)
 				continue
@@ -688,7 +718,21 @@ func (ch *EntryChanges) NoDataOrCatalogEffects() bool {
 		len(ch.Ranges) == 0 && len(ch.Entries) == 0 &&
 		len(ch.Counters) == 0 && len(ch.RowIDCounters) == 0 && len(ch.Other) == 0 &&
 		len(ch.Streams) == 0 && len(ch.StreamNames) == 0 && len(ch.Queues) == 0 && len(ch.Events) == 0 && len(ch.Fences) == 0 &&
-		len(ch.Outbox) == 0 && len(ch.Auth) == 0
+		len(ch.Outbox) == 0 && len(ch.Stats) == 0 && len(ch.Completed) == 0 && len(ch.Auth) == 0
+}
+
+// HasNonStatsEffects reports whether ch mutated any key or stream outside
+// statement_stats (0x07) and tenant_stats (0x25).
+func (ch *EntryChanges) HasNonStatsEffects() bool {
+	return len(ch.Names) > 0 || len(ch.Tables) > 0 || len(ch.Types) > 0 || len(ch.TypeNames) > 0 || ch.Counter || ch.System ||
+		len(ch.Puts) > 0 || len(ch.Orphans) > 0 || len(ch.Deletes) > 0 ||
+		len(ch.Ranges) > 0 || len(ch.Entries) > 0 ||
+		len(ch.Counters) > 0 || len(ch.RowIDCounters) > 0 || len(ch.Other) > 0 ||
+		len(ch.Streams) > 0 || len(ch.StreamNames) > 0 || len(ch.Queues) > 0 || len(ch.Events) > 0 ||
+		len(ch.Consumers) > 0 || len(ch.ConsumerNames) > 0 || len(ch.CState) > 0 || len(ch.Fences) > 0 ||
+		len(ch.Schedules) > 0 || len(ch.ScheduleNames) > 0 || len(ch.SchedState) > 0 ||
+		len(ch.Outbox) > 0 || len(ch.Completed) > 0 || len(ch.Auth) > 0 ||
+		len(ch.Records) > 0 || len(ch.RecordDeletes) > 0
 }
 
 // Apply applies the changes ch of the entry at lsn to m, records eventRenames

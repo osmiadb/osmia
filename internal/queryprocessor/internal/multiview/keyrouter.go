@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -34,6 +35,8 @@ func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 		return mv.meta, nil
 	case keyroute.Global:
 		return mv.globalOrMeta(), nil
+	case keyroute.PerShard:
+		return nil, shardLocalKeyError(kind)
 	case keyroute.Stream:
 		return mv.streamShardForKey(kind, key)
 	case keyroute.Fence:
@@ -63,6 +66,8 @@ func (mv *MultiView) scanShards(lower, upper []byte) ([]*shardSnap, error) {
 		return []*shardSnap{mv.meta}, nil
 	case keyroute.Global:
 		return []*shardSnap{mv.globalOrMeta()}, nil
+	case keyroute.PerShard:
+		return mv.perShardScan(kind)
 	case keyroute.Stream:
 		return mv.streamShards(kind, lower, upper)
 	case keyroute.Fence:
@@ -101,6 +106,43 @@ func (mv *MultiView) scanShards(lower, upper []byte) ([]*shardSnap, error) {
 
 func unroutedKind(k keys.Kind) error {
 	return fmt.Errorf("the keys of the kind %s have no placement", k.Name())
+}
+
+func shardLocalKeyError(k keys.Kind) error {
+	return fmt.Errorf("a key of the kind %s belongs to each shard, so a read of one such key has no shard", k.Name())
+}
+
+// perShardScan returns the snapshots owned by mv for a per-shard kind such as
+// statement_stats: the single shard for a ShardViews child, or each distinct
+// snapshot across Meta, Global, and all Data Shards. When mv.only is nil, it
+// returns an error if Meta, Global, or any Data Shard is not open.
+func (mv *MultiView) perShardScan(k keys.Kind) ([]*shardSnap, error) {
+	if mv.only != nil {
+		return []*shardSnap{mv.only}, nil
+	}
+	if mv.meta == nil {
+		return nil, fmt.Errorf("shard %q snapshot was not opened for per-shard key %s", mv.router.Meta().ID(), k.Name())
+	}
+	if mv.global == nil {
+		return nil, fmt.Errorf("shard %q snapshot was not opened for per-shard key %s", mv.router.Global().ID(), k.Name())
+	}
+	for _, sh := range mv.router.DataShards() {
+		if !slices.ContainsFunc(mv.dataShards, func(sn *shardSnap) bool { return sn.id == sh.ID() }) {
+			return nil, fmt.Errorf("shard %q snapshot was not opened for per-shard key %s", sh.ID(), k.Name())
+		}
+	}
+	shards := make([]*shardSnap, 0, 2+len(mv.dataShards))
+	add := func(sn *shardSnap) {
+		if !slices.Contains(shards, sn) {
+			shards = append(shards, sn)
+		}
+	}
+	add(mv.meta)
+	add(mv.global)
+	for _, sn := range mv.dataShards {
+		add(sn)
+	}
+	return shards, nil
 }
 
 func (mv *MultiView) globalOrMeta() *shardSnap {
@@ -209,6 +251,8 @@ var tableKeyTenantDecoders = keys.NewTable(keys.Cases[tableKeyTenantDecoder]{
 	RetiredDedup:   notTableTenant,
 	ControlState:   notTableTenant,
 	DatabaseId:     notTableTenant,
+	TenantStats:    notTableTenant,
+	CompletedEvent: notTableTenant,
 })
 
 func (mv *MultiView) tableShardForKey(k keys.Kind, place keyroute.Placement, key []byte) (*shardSnap, error) {
@@ -295,8 +339,47 @@ var streamTenantDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte
 		_, kt, _, err := consumerkey.DecodeConsumerStatePrefix(key)
 		return kt, err
 	},
+	TenantStats: func(_ keys.Kind, key []byte) (keyspace.Tenant, error) {
+		if keyspace.DecodeTenantStatsMinVisiblePeriodKey(key) == nil {
+			return keyspace.Tenant{}, shardLocalKeyError(keys.TenantStats)
+		}
+		row, err := keyspace.DecodeTenantStatsRowKey(key)
+		if err != nil {
+			return keyspace.Tenant{}, err
+		}
+		switch r := row.(type) {
+		case keyspace.TenantStatsTenantRow:
+			return r.Tenant, nil
+		case keyspace.TenantStatsTenantlessRow:
+			return keyspace.NoTenant(), nil
+		case keyspace.TenantStatsOtherRow:
+			return keyspace.Tenant{}, shardLocalKeyError(keys.TenantStats)
+		}
+		return keyspace.Tenant{}, fmt.Errorf("cannot route unexpected tenant_stats row %T", row)
+	},
+	CompletedEvent: func(_ keys.Kind, key []byte) (keyspace.Tenant, error) {
+		if _, err := consumerkey.DecodeCompletedShardCountsKey(key); err == nil {
+			return keyspace.Tenant{}, shardLocalKeyError(keys.CompletedEvent)
+		}
+		if _, _, _, err := consumerkey.DecodeCompletedBucketAgeKey(key); err == nil {
+			return keyspace.Tenant{}, shardLocalKeyError(keys.CompletedEvent)
+		}
+		if _, _, err := consumerkey.DecodeCompletedBucketByIDKey(key); err == nil {
+			return keyspace.Tenant{}, shardLocalKeyError(keys.CompletedEvent)
+		}
+		if _, tn, err := consumerkey.DecodeCompletedCountsKey(key); err == nil {
+			return tn, nil
+		}
+		if _, tn, _, err := consumerkey.DecodeCompletedRecordKey(key); err == nil {
+			return tn, nil
+		}
+		if _, tn, _, _, err := consumerkey.DecodeCompletedByTimeKey(key); err == nil {
+			return tn, nil
+		}
+		return keyspace.Tenant{}, fmt.Errorf("cannot route malformed key of kind %s", keys.CompletedEvent.Name())
+	},
 	StreamMeta: func(keys.Kind, []byte) (keyspace.Tenant, error) {
-		return keyspace.Tenant{}, fmt.Errorf("a key of the kind %s belongs to each shard, so a read of one such key has no shard", keys.StreamMeta.Name())
+		return keyspace.Tenant{}, shardLocalKeyError(keys.StreamMeta)
 	},
 	TableRow:          notStreamKey,
 	IndexEntry:        notStreamKey,
@@ -340,6 +423,7 @@ func noNoTenantRange([]byte, []byte) bool { return false }
 var noTenantStreamRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byte) bool]{
 	StreamEvent:       noTenantStreamRange,
 	ConsumerState:     noTenantConsumerRange,
+	CompletedEvent:    noTenantCompletedRange,
 	TableRow:          noNoTenantRange,
 	IndexEntry:        noNoTenantRange,
 	UniqueEntry:       noNoTenantRange,
@@ -372,6 +456,7 @@ var noTenantStreamRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byt
 	RetiredDedup:      noNoTenantRange,
 	ControlState:      noNoTenantRange,
 	DatabaseId:        noNoTenantRange,
+	TenantStats:       noNoTenantRange,
 })
 
 // streamShards returns the shards that hold the keys of [lower, upper) of a
@@ -382,6 +467,12 @@ func (mv *MultiView) streamShards(k keys.Kind, lower, upper []byte) ([]*shardSna
 		return mv.viewShards(kt)
 	}
 	if mv.cross {
+		if k == keys.TenantStats && mv.only == nil {
+			if mv.global == nil {
+				return nil, fmt.Errorf("shard %q snapshot was not opened for the tenantless rows of %s", mv.router.Global().ID(), k.Name())
+			}
+			return mv.globalAndData(), nil
+		}
 		return mv.dataShards, nil
 	}
 	if mv.global == nil {
@@ -426,6 +517,18 @@ func noTenantConsumerRange(lower, upper []byte) bool {
 		return false
 	}
 	span, err := consumerkey.ConsumerTenantStateSpan(consumerID, kt)
+	return err == nil && bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0
+}
+
+func noTenantCompletedRange(lower, upper []byte) bool {
+	if upper == nil {
+		return false
+	}
+	objectID, kt, _, err := consumerkey.DecodeCompletedEventPrefix(lower)
+	if err != nil || kt.HasTenant() {
+		return false
+	}
+	span, err := consumerkey.CompletedTenantStateSpan(objectID, kt)
 	return err == nil && bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0
 }
 
@@ -499,6 +602,8 @@ var outboxPartyDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte)
 	TenantFence:       notOutboxKey,
 	ControlState:      notOutboxKey,
 	DatabaseId:        notOutboxKey,
+	TenantStats:       notOutboxKey,
+	CompletedEvent:    notOutboxKey,
 })
 
 func outboxParty(k keys.Kind, key []byte) (keyspace.Tenant, keyspace.Span, error) {

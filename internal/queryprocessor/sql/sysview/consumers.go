@@ -33,8 +33,11 @@ import (
 // The values of the column state of a Consumer or a Queue: consumerActive
 // when it is not paused, and consumerPaused when it is.
 const (
-	consumerActive = "ACTIVE"
-	consumerPaused = "PAUSED"
+	consumerActive                 = "ACTIVE"
+	consumerPaused                 = "PAUSED"
+	defaultCompletedMaxSizeBytes   = 64 << 20
+	defaultConsumerCompletedMaxAge = ids.DurationMicros(24 * 3600 * 1_000_000)
+	defaultScheduleCompletedMaxAge = ids.DurationMicros(7 * 24 * 3600 * 1_000_000)
 )
 
 // pauseState returns the values of the columns state and paused_at of the
@@ -174,22 +177,27 @@ func readConsumers(c *Context, yield func(row systemviews.ConsumersRow[types.Val
 		if err != nil {
 			return err
 		}
+		completedMaxAge, err := interval(d.ID, "completed_max_age", defaultConsumerCompletedMaxAge)
+		if err != nil {
+			return err
+		}
 		return yield(systemviews.ConsumersRow[types.Value]{
-			SchemaName:             types.StringValue(schema),
-			ConsumerName:           types.StringValue(name),
-			StreamSchema:           types.StringValue(d.StreamSchema),
-			StreamName:             types.StringValue(d.StreamName),
-			MaxInflightPerTenant:   v.MaxInflightPerTenant,
-			MaxInflight:            v.MaxInflight,
-			AckWait:                v.AckWait,
-			MaxDeliver:             v.MaxDeliver,
-			MaxDefer:               v.MaxDefer,
-			RetryDelayMin:          v.RetryDelayMin,
-			RetryDelayMax:          v.RetryDelayMax,
-			DeadLetterMaxAge:       v.DeadLetterMaxAge,
-			DeadLetterMaxSizeBytes: v.DeadLetterMaxSize,
-
+			SchemaName:                      types.StringValue(schema),
+			ConsumerName:                    types.StringValue(name),
+			StreamSchema:                    types.StringValue(d.StreamSchema),
+			StreamName:                      types.StringValue(d.StreamName),
+			MaxInflightPerTenant:            v.MaxInflightPerTenant,
+			MaxInflight:                     v.MaxInflight,
+			AckWait:                         v.AckWait,
+			MaxDeliver:                      v.MaxDeliver,
+			MaxDefer:                        v.MaxDefer,
+			RetryDelayMin:                   v.RetryDelayMin,
+			RetryDelayMax:                   v.RetryDelayMax,
+			DeadLetterMaxAge:                v.DeadLetterMaxAge,
+			DeadLetterMaxSizeBytes:          v.DeadLetterMaxSize,
 			DeadLetterMaxSizePerTenantBytes: v.DeadLetterMaxSizePerTenant,
+			CompletedMaxAge:                 completedMaxAge,
+			CompletedMaxSizeBytes:           types.Uint64Value(defaultCompletedMaxSizeBytes),
 		})
 	})
 }
@@ -239,6 +247,8 @@ func readConsumerStats(c *Context, yield func(row systemviews.ConsumerStatsRow[t
 			DeadLetterSizeBytes:     types.Uint64Value(t.DLQBytes),
 			DeadLetterHeldBytes:     types.Uint64Value(t.HeldBytes),
 			DeadLetterDroppedCount:  types.Uint64Value(t.DLQDroppedCount),
+			CompletedCount:          types.Uint64Value(0),
+			CompletedSizeBytes:      types.Uint64Value(0),
 		})
 	})
 }
@@ -295,6 +305,8 @@ func readConsumerTenants(c *Context, yield func(row systemviews.ConsumerTenantsR
 				DeadLetterCount:         types.Uint64Value(ct.Stats.DLQCount),
 				DeadLetterSizeBytes:     types.Uint64Value(ct.Stats.DLQBytes),
 				DeadLetterHeldBytes:     types.Uint64Value(ct.Stats.HeldBytes()),
+				CompletedCount:          types.Uint64Value(0),
+				CompletedSizeBytes:      types.Uint64Value(0),
 			})
 		})
 	})

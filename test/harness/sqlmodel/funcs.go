@@ -77,6 +77,7 @@ func init() {
 		DeadLetters:         nil,
 		ScheduledEvents:     nil,
 		UnsettledEvents:     nil,
+		CompletedEvents:     nil,
 	})
 	formFuncs = map[string]exprFunc{
 		"coalesce": coalesceFunc,

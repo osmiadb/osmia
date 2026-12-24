@@ -53,7 +53,9 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -102,12 +104,15 @@ const (
 	Background
 )
 
-// Request is the account of one request. It carries the tenant ID and the
-// class of the request, and the context whose end cancels it.
+// Request is the account of one request. It carries the tenant ID, the
+// optional request tag, the trace ID, and the class of the request, and the
+// context whose end cancels it.
 type Request struct {
-	ctx    context.Context
-	tenant tenant.Key
-	class  Class
+	ctx     context.Context
+	tenant  tenant.Key
+	class   Class
+	Tag     opt.Val[ids.Tag]
+	TraceID ids.TraceID
 }
 
 // NewRequest returns the account of a request with the tenant ID tenant, or

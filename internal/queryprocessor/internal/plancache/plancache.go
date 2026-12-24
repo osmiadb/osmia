@@ -72,6 +72,7 @@ type Bound struct {
 	Params        bind.ParamTable
 	Optionals     []bind.OptionalItem
 	Plan          plan.Plan
+	Shape         syntax.Shape
 	Privileges    []authz.RequiredPrivilege
 	Sysviews      []bind.SysviewReq
 	RequiresAdmin bool
@@ -151,6 +152,7 @@ const (
 func planEntryBytes(sql string, b *Bound) int {
 	size := 1<<10 + 32*len(sql) + 1
 	if b != nil {
+		size += len(b.Shape.Statement.String())
 		size += requiredPrivilegeBytes*len(b.Privileges) + sysviewReqBytes*len(b.Sysviews)
 		for _, p := range b.Privileges {
 			if lp, ok := p.LinkPath.Get(); ok {
@@ -308,9 +310,11 @@ func (s *planShard) put(e planEntry) {
 }
 
 func bindStatement(tx BindSource, scan catalog.Scan, parsed *syntax.Parsed, req bind.Request) (*Bound, error) {
+	shape := syntax.StatementShapeOf(parsed)
 	bound, err := bind.Bind(parsed, bindCatalog(tx, scan, parsed), req)
 	if err != nil {
 		return &Bound{
+			Shape:         shape,
 			Privileges:    bound.Privileges,
 			Sysviews:      bound.Sysviews,
 			RequiresAdmin: bound.RequiresAdmin,
@@ -320,6 +324,7 @@ func bindStatement(tx BindSource, scan catalog.Scan, parsed *syntax.Parsed, req 
 		Params:        bound.Params,
 		Optionals:     bound.Optionals,
 		Plan:          plan.Build(bound.Statement),
+		Shape:         shape,
 		Privileges:    bound.Privileges,
 		Sysviews:      bound.Sysviews,
 		RequiresAdmin: bound.RequiresAdmin,

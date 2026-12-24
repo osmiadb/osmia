@@ -160,6 +160,7 @@ func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, op
 		return err
 	}
 	defer st.release()
+	acct.AddScanBytes(uint64(st.scannedBytes))
 	if st.empty {
 		return nil
 	}
@@ -180,6 +181,7 @@ func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, op
 			if err := acct.Pass(size); err != nil {
 				return false, err
 			}
+			acct.AddScanBytes(uint64(size))
 			return fn(row, size)
 		}
 		mapKey, err := tablekey.RowIdMapKey(tableID, kt, rowID)
@@ -208,6 +210,7 @@ func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, op
 		if err := acct.Pass(size); err != nil {
 			return false, err
 		}
+		acct.AddScanBytes(uint64(len(mapKey) + len(pkBytes) + size))
 		values, rid, err := t.DecodeRowWithID(rowKey, rowVal)
 		if err != nil {
 			return false, err
@@ -224,8 +227,12 @@ func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, op
 	}
 
 	probesMatchRowID := func(rowID ids.RowID) (bool, error) {
+		var probeBytes int64
+		defer func() {
+			acct.AddScanBytes(uint64(probeBytes))
+		}()
 		for _, p := range st.probes {
-			ok, err := p.probeRowID(tx, acct, rowID, nil, nil)
+			ok, err := p.probeRowID(tx, acct, rowID, nil, &probeBytes)
 			if err != nil || !ok {
 				return false, err
 			}
@@ -290,12 +297,15 @@ func streamLazyLinkOrigin(
 			if err := acct.Pass(size); err != nil {
 				return err
 			}
+			acct.AddScanBytes(uint64(size))
 			values, rowID, err := t.DecodeRowWithID(key, value)
 			if err != nil {
 				return err
 			}
 			for _, p := range probes {
-				ok, err := p.probeRowValues(tx, acct, values, nil)
+				var probeBytes int64
+				ok, err := p.probeRowValues(tx, acct, values, &probeBytes)
+				acct.AddScanBytes(uint64(probeBytes))
 				if err != nil {
 					return err
 				}
@@ -354,9 +364,11 @@ func streamLazyLinkOrigin(
 		cs := NewClippedScan(tx, idxCol0.Source, sp, false)
 		stopped, scanErr := cs.Run(func(key, value []byte) error {
 			cs.Touch(key)
-			if err := acct.Pass(len(key) + len(value)); err != nil {
+			entryBytes := len(key) + len(value)
+			if err := acct.Pass(entryBytes); err != nil {
 				return err
 			}
+			acct.AddScanBytes(uint64(entryBytes))
 			_, _, _, bv, chunkID, err := tablekey.DecodeBitmapForwardKey(key, t.Def.TenantTypeID(), valKind)
 			if err != nil {
 				return err
@@ -378,7 +390,9 @@ func streamLazyLinkOrigin(
 						vals[i] = colVal
 					}
 				}
-				ok, err := p0.probeFirstHopVals(tx, acct, vals, nil)
+				var probeBytes int64
+				ok, err := p0.probeFirstHopVals(tx, acct, vals, &probeBytes)
+				acct.AddScanBytes(uint64(probeBytes))
 				if err != nil {
 					return err
 				}
@@ -402,7 +416,9 @@ func streamLazyLinkOrigin(
 					if pi == 0 {
 						known = &colVal
 					}
-					ok, err := probes[pi].probeRowID(tx, acct, rid, known, nil)
+					var probeBytes int64
+					ok, err := probes[pi].probeRowID(tx, acct, rid, known, &probeBytes)
+					acct.AddScanBytes(uint64(probeBytes))
 					if err != nil {
 						loopErr = err
 						return false
@@ -460,8 +476,13 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 	}
 	defer cleanup()
 
+	var scannedBytes int64
+	defer func() {
+		acct.AddScanBytes(uint64(scannedBytes))
+	}()
+
 	for _, pred := range opts.LazyLinks {
-		res, err := evalHopChainTarget(tx, acct, scope, pred, true, nil)
+		res, err := evalHopChainTarget(tx, acct, scope, pred, true, &scannedBytes)
 		if err != nil {
 			return err
 		}
@@ -491,6 +512,7 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 			if err := acct.Pass(size); err != nil {
 				return err
 			}
+			scannedBytes += int64(size)
 			values, rowID, err := t.DecodeRowWithID(key, value)
 			if err != nil {
 				return err
@@ -551,11 +573,11 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 				return err
 			}
 		}
-		pks, err := driver.targetPKs(tx, acct, scope, driverHop0, nil)
+		pks, err := driver.targetPKs(tx, acct, scope, driverHop0, &scannedBytes)
 		if err != nil {
 			return err
 		}
-		pks, err = hopKeys(tx, acct, scope, driverHop0, pks, nil)
+		pks, err = hopKeys(tx, acct, scope, driverHop0, pks, &scannedBytes)
 		if err != nil {
 			return err
 		}
@@ -586,12 +608,13 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 				if err := acct.Pass(size); err != nil {
 					return err
 				}
+				scannedBytes += int64(size)
 				values, rowID, err := t.DecodeRowWithID(key, value)
 				if err != nil {
 					return err
 				}
 				for _, p := range probes {
-					ok, err := p.probeRowValues(tx, acct, values, nil)
+					ok, err := p.probeRowValues(tx, acct, values, &scannedBytes)
 					if err != nil {
 						return err
 					}
@@ -635,12 +658,13 @@ func scanNoBitmapCrossLink(tx source.ScanSource, acct *account.Statement, t code
 		if err := acct.Pass(size); err != nil {
 			return err
 		}
+		scannedBytes += int64(size)
 		values, rowID, err := t.DecodeRowWithID(key, value)
 		if err != nil {
 			return err
 		}
 		for _, p := range probes {
-			ok, err := p.probeRowValues(tx, acct, values, nil)
+			ok, err := p.probeRowValues(tx, acct, values, &scannedBytes)
 			if err != nil {
 				return err
 			}

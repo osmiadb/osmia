@@ -341,6 +341,9 @@ func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 		// row.
 		passed []byte
 	)
+	defer func() {
+		acct.AddScanBytes(uint64(res.ScannedBytes))
+	}()
 	if opts.Where != nil || len(opts.LazyLinks) > 0 {
 		adaptScope := acct.Scope()
 		defer adaptScope.Release()

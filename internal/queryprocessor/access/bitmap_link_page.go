@@ -109,6 +109,7 @@ func ScanCrossLinkPage(tx source.ScanSource, acct *account.Statement, t codec.Ta
 			defer st.release()
 			initialBytes += st.scannedBytes
 			if st.empty {
+				acct.AddScanBytes(uint64(initialBytes))
 				return BitmapPageResult{ScannedBytes: initialBytes}, nil
 			}
 			if st.localBM != nil {
@@ -126,6 +127,7 @@ func ScanCrossLinkPage(tx source.ScanSource, acct *account.Statement, t codec.Ta
 				}
 			}()
 			if empty {
+				acct.AddScanBytes(uint64(initialBytes))
 				return BitmapPageResult{ScannedBytes: initialBytes}, nil
 			}
 			lazyProbes = probes
@@ -150,6 +152,9 @@ func ScanCrossLinkPage(tx source.ScanSource, acct *account.Statement, t codec.Ta
 		mode:         PageContinue,
 		res:          BitmapPageResult{ScannedBytes: initialBytes},
 	}
+	defer func() {
+		acct.AddScanBytes(uint64(w.res.ScannedBytes))
+	}()
 	r := &crossLinkTieResolver{
 		w:                &w,
 		origin:           t,

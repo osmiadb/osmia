@@ -88,13 +88,15 @@ func scanTenantDeadLetters(tx source.EventScanSource, src catalog.ReadSource, ac
 	}
 	dr := newDeadLetterReader(tx, acct, d, kt, rng.Index)
 	return tx.Scan(src, lower, upper, func(key, value []byte) error {
-		if _, err := dr.size(key, value); err != nil {
+		size, err := dr.size(key, value)
+		if err != nil {
 			return err
 		}
 		values, err := dr.values()
 		if err != nil {
 			return err
 		}
+		acct.AddScanBytes(uint64(size))
 		return fn(values)
 	})
 }
@@ -205,9 +207,11 @@ func MatchDeadLetters(tx source.EventScanSource, src catalog.ReadSource, acct *a
 	dr := newDeadLetterReader(tx, acct, d, kt, rng.Index)
 	cs := NewClippedScan(tx, src, keyspace.Span{Start: lower, End: upper}, false)
 	_, err = cs.Run(func(key, value []byte) error {
-		if _, err := dr.size(key, value); err != nil {
+		size, err := dr.size(key, value)
+		if err != nil {
 			return err
 		}
+		acct.AddScanBytes(uint64(size))
 		cs.Touch(key)
 		more, err := fn(commitrequest.DeadLetter{DeadLetteredAt: dr.at, EventID: dr.id}, dr.values)
 		if err != nil {
@@ -274,7 +278,7 @@ func ScanDeadLetterPage(tx source.EventScanSource, src catalog.ReadSource, acct 
 		}
 	}
 	po := StreamPageOptions{Reverse: opts.Reverse, ScanLimit: opts.ScanLimit}
-	return scanEventPage(tx, src, lower, upper, po, newDeadLetterReader(tx, acct, d, kt, rng.Index), fn)
+	return scanEventPage(tx, acct, src, lower, upper, po, newDeadLetterReader(tx, acct, d, kt, rng.Index), fn)
 }
 
 // pageBoundary narrows the keys from lower up to upper of the index of rng,

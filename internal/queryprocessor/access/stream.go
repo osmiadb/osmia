@@ -369,18 +369,19 @@ func ScanStream(tx source.EventScanSource, src catalog.ReadSource, acct *account
 			}
 		}
 		var pos uint64
+		var evSize uint64
 		if r.Index == catalog.IndexEmittedAt {
 			v, err := streamkey.DecodeStreamByEmittedAtValue(value)
 			if err != nil {
 				return err
 			}
-			pos = uint64(v.Pos)
+			pos, evSize = uint64(v.Pos), uint64(v.Size)
 		} else {
 			v, err := streamkey.DecodeStreamBySeqValue(value)
 			if err != nil {
 				return err
 			}
-			pos = uint64(v.Pos)
+			pos, evSize = uint64(v.Pos), uint64(v.Size)
 		}
 		data, err := tx.StreamEvent(key, pos)
 		if err != nil {
@@ -389,6 +390,7 @@ func ScanStream(tx source.EventScanSource, src catalog.ReadSource, acct *account
 		if err := acct.Pass(len(key) + len(value) + len(data)); err != nil {
 			return err
 		}
+		acct.AddScanBytes(evSize)
 		e, err := logentry.DecodeStreamEvent(data)
 		if err != nil {
 			return err

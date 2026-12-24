@@ -666,7 +666,9 @@ func (c *Scan) kvRow(key, value []byte, fn func(row codec.Row, size int) (bool, 
 	if err != nil {
 		return false, err
 	}
-	return fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil), len(key)+len(value))
+	size := len(key) + len(value)
+	c.acct.AddScanBytes(uint64(size))
+	return fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil), size)
 }
 
 func (c *Scan) mapped(ct *Tenant, r ids.RowID, fn func(row codec.Row, size int) (bool, error)) (bool, error) {
@@ -806,6 +808,11 @@ func outside(zm colpart.ZoneMap, z ZoneBound) bool {
 func (c *Scan) deliver(ct *Tenant, b *colpart.ColBatch, fn func(row codec.Row, size int) (bool, error)) (bool, error) {
 	c.cb.bind(ct, b)
 	if c.opts.Batch != nil {
+		var batchBytes uint64
+		for _, i := range b.Sel {
+			batchBytes += uint64(b.KVBytes[i])
+		}
+		c.acct.AddScanBytes(batchBytes)
 		return c.opts.Batch(&c.cb)
 	}
 	for _, i := range b.Sel {
@@ -813,6 +820,7 @@ func (c *Scan) deliver(ct *Tenant, b *colpart.ColBatch, fn func(row codec.Row, s
 		if err != nil {
 			return false, err
 		}
+		c.acct.AddScanBytes(uint64(size))
 		if more, err := fn(row, size); err != nil || !more {
 			return false, err
 		}
@@ -1064,6 +1072,10 @@ func ScanBitmapColumnar(tx source.ScanSource, acct *account.Statement, t codec.T
 	if loopErr != nil || !more || !wide {
 		return loopErr
 	}
+	rowPrefix, err := tablekey.TableRowPrefix(t.Def.ID, kt)
+	if err != nil {
+		return err
+	}
 	span, err := tablekey.TableRowSpan(t.Def.ID, kt.Scope())
 	if err != nil {
 		return err
@@ -1080,13 +1092,15 @@ func ScanBitmapColumnar(tx source.ScanSource, acct *account.Statement, t codec.T
 		if err != nil || !ok {
 			return err
 		}
-		if err := c.recordRow(kt, r, key); err != nil {
+		mapBytes, err := c.recordRow(kt, r, key, len(key)-len(rowPrefix))
+		if err != nil {
 			return err
 		}
 		size := len(key) + len(value)
 		if err := acct.Pass(size); err != nil {
 			return err
 		}
+		acct.AddScanBytes(uint64(mapBytes))
 		if more, err = c.kvRow(key, value, fn); err == nil && !more {
 			return errStop
 		}
@@ -1135,13 +1149,16 @@ func (c *Scan) wide(ct *Tenant, kt keyspace.Tenant, bm RowIDSet) (bool, error) {
 	return kv >= wideKVRows && 4*kv >= unsealed, nil
 }
 
-func (c *Scan) recordRow(kt keyspace.Tenant, r ids.RowID, key []byte) error {
+func (c *Scan) recordRow(kt keyspace.Tenant, r ids.RowID, key []byte, pkLen int) (int, error) {
 	mapKey, err := tablekey.RowIdMapKey(c.t.Def.ID, kt, r)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if err := c.tx.RecordReadKey(c.src, mapKey); err != nil {
-		return err
+		return 0, err
 	}
-	return c.tx.RecordReadKey(c.src, key)
+	if err := c.tx.RecordReadKey(c.src, key); err != nil {
+		return 0, err
+	}
+	return len(mapKey) + pkLen, nil
 }

@@ -217,6 +217,9 @@ func ScanUnsettled(tx source.EventScanSource, acct *account.Statement, o Unsettl
 		limit = opts.ScanLimit.resolve()
 	}
 	p := &unsettledPage{limit: limit, mode: PageContinue}
+	defer func() {
+		acct.AddScanBytes(uint64(p.res.ScannedBytes))
+	}()
 	if !every {
 		err := p.tenant(tx, acct, o, kt, rng, opts, fn)
 		if errors.Is(err, errPageStop) {

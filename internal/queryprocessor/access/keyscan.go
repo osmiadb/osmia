@@ -77,6 +77,7 @@ func scanEntries(tx source.ScanSource, acct *account.Statement, t codec.Table, r
 			if err != nil {
 				return false, err
 			}
+			acct.AddScanBytes(uint64(len(key)))
 			return fn(row, len(key))
 		}
 		rowKey, err := e.RowKey(key)
@@ -94,6 +95,7 @@ func scanEntries(tx source.ScanSource, acct *account.Statement, t codec.Table, r
 		if err != nil {
 			return false, err
 		}
+		acct.AddScanBytes(uint64(len(key) + len(rowKey) + len(value)))
 		return fn(codec.NewRow(values, rowKey, rowID, false, nil), len(rowKey)+len(value))
 	})
 }

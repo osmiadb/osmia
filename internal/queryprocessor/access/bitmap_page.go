@@ -234,6 +234,7 @@ func ScanBitmapPage(tx source.ScanSource, acct *account.Statement, t codec.Table
 		defer st.release()
 		extraBytes += st.scannedBytes
 		if st.empty {
+			acct.AddScanBytes(uint64(extraBytes))
 			return BitmapPageResult{ScannedBytes: extraBytes}, nil
 		}
 		if st.localBM != nil {
@@ -252,6 +253,9 @@ func scanBitmapPageWithProbes(tx source.ScanSource, acct *account.Statement, t c
 	if err != nil {
 		return BitmapPageResult{}, err
 	}
+	defer func() {
+		acct.AddScanBytes(uint64(s.res.ScannedBytes))
+	}()
 	defer s.release()
 	if err := s.run(); err != nil && !errors.Is(err, errPageStop) {
 		return BitmapPageResult{}, err

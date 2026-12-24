@@ -33,8 +33,10 @@ func (cur *colCursor) emit(r ids.RowID, fetch func(rowID ids.RowID) (bool, error
 	if !ok || ct.dirty[string(b.PKs.At(i))] {
 		return fetch(r)
 	}
-	key := append(slices.Clip(ct.prefix), b.PKs.At(i)...)
-	if err := c.recordRow(ct.kt, r, key); err != nil {
+	pk := b.PKs.At(i)
+	key := append(slices.Clip(ct.prefix), pk...)
+	mapBytes, err := c.recordRow(ct.kt, r, key, len(pk))
+	if err != nil {
 		return false, err
 	}
 	c.cb.bind(ct, b)
@@ -45,6 +47,7 @@ func (cur *colCursor) emit(r ids.RowID, fetch func(rowID ids.RowID) (bool, error
 	if err := c.acct.Pass(size); err != nil {
 		return false, err
 	}
+	c.acct.AddScanBytes(uint64(mapBytes + size))
 	return fn(row, size)
 }
 

@@ -565,6 +565,7 @@ func (sc *tableScanner) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left 
 			return 0, false, err
 		}
 		defer res.Release()
+		acct.AddScanBytes(uint64(res.ScannedBytes))
 		return res.Rows.Cardinality(), true, nil
 	})
 	if err != nil {

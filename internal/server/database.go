@@ -15,6 +15,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -109,10 +110,11 @@ func (*databaseService) GetServerInfo(context.Context, *osmiav1.GetServerInfoReq
 // commits. The response has the catalog version that the batch read or
 // made final in its header.
 func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
-	switch {
-	case req.GetTag() != "":
-		return nil, unbuilt("tag", "ExecuteTxRequest")
-	case req.GetMinWatermark() != "":
+	tag, err := parseRequestTag(req.GetTag(), "ExecuteTxRequest")
+	if err != nil {
+		return nil, err
+	}
+	if req.GetMinWatermark() != "" {
 		return nil, unbuilt("min_watermark", "ExecuteTxRequest")
 	}
 	fence, err := fenceDigest(req.GetFenceToken(), req.GetTenant(), "ExecuteTxRequest")
@@ -139,6 +141,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, err
 	}
+	ctx = queryprocessor.WithRequestTag(ctx, tag)
 	tn, lpOpt, err := s.resolveTenantWithScope(ctx, l, req.GetTenant(), "ExecuteTxRequest")
 	if err != nil {
 		return nil, err
@@ -228,8 +231,9 @@ func refuseUncommitted(commit txCommitMode, keyed bool, message dberr.ConstMsg) 
 // final, or, for a dry run or a transaction that changed nothing, the
 // catalog version of its snapshot.
 func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.ExecuteCatalogTxRequest) (*osmiav1.ExecuteCatalogTxResponse, error) {
-	if req.GetTag() != "" {
-		return nil, unbuilt("tag", "ExecuteCatalogTxRequest")
+	tag, err := parseRequestTag(req.GetTag(), "ExecuteCatalogTxRequest")
+	if err != nil {
+		return nil, err
 	}
 	if err := refuseUncommitted(executeCatalogTxCommitMode(req), req.GetIdempotencyKey() != "" || req.GetIdempotencyTtl() != nil, "ExecuteCatalogTxRequest"); err != nil {
 		return nil, err
@@ -255,6 +259,7 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 	if err != nil {
 		return nil, err
 	}
+	ctx = queryprocessor.WithRequestTag(ctx, tag)
 	fit := func(rs []queryprocessor.Result) error {
 		res = &osmiav1.ExecuteCatalogTxResponse{Results: stepResults(rs)}
 		return fitResponse(res)
@@ -272,10 +277,11 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 // the request decide. This server runs no job, so a statement that passes
 // the checks fails with UNIMPLEMENTED.
 func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobRequest) (*osmiav1.StartJobResponse, error) {
-	switch {
-	case req.GetTag() != "":
-		return nil, unbuilt("tag", "StartJobRequest")
-	case req.GetDryRun():
+	tag, err := parseRequestTag(req.GetTag(), "StartJobRequest")
+	if err != nil {
+		return nil, err
+	}
+	if req.GetDryRun() {
 		return nil, unbuilt("dry_run", "StartJobRequest")
 	}
 	fence, err := fenceDigest(req.GetFenceToken(), req.GetTenant(), "StartJobRequest")
@@ -297,6 +303,7 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 	if err != nil {
 		return nil, err
 	}
+	ctx = queryprocessor.WithRequestTag(ctx, tag)
 	tn, lpOpt, err := s.resolveTenantWithScope(ctx, l, req.GetTenant(), "StartJobRequest")
 	if err != nil {
 		return nil, err
@@ -619,6 +626,45 @@ func unbuilt(field, message dberr.ConstMsg) error {
 // request here alone, and passes it on as a tenant.Key.
 func requestTenant(ctx context.Context, l *queryprocessor.Processor, k *osmiav1.TenantKey, message dberr.ConstMsg) (tenant.Key, error) {
 	return l.ResolveTenant(ctx, k.GetType(), k.GetId(), dberr.Sprintf("the field tenant of %s", dberr.Const(message)))
+}
+
+// parseRequestTag validates raw as an optional request tag for message,
+// returning INVALID_VALUE without echoing any raw bytes on failure.
+func parseRequestTag(raw string, message dberr.ConstMsg) (opt.Val[ids.Tag], error) {
+	tag, err := ids.ParseOptionalTag(raw)
+	if err == nil {
+		return tag, nil
+	}
+	te, ok := errors.AsType[*ids.TagError](err)
+	if !ok {
+		return opt.None[ids.Tag](), dberr.Internal(err)
+	}
+	return opt.None[ids.Tag](), invalidTagError(te, message)
+}
+
+func invalidTagError(te *ids.TagError, message dberr.ConstMsg) error {
+	msg := dberr.Const(message)
+	switch te.Kind {
+	case ids.TagErrEmpty:
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s is empty", msg))
+	case ids.TagErrTooLong:
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s has %d bytes, more than the limit of %d bytes", msg, te.Size, ids.TagMaxBytes))
+	case ids.TagErrEmptySegment:
+		if pos, ok := te.Pos.Get(); ok {
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s has an empty segment at position %d; separate non-empty segments with a single dot", msg, pos))
+		}
+	case ids.TagErrTooManySegments:
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s exceeds the limit of %d segments", msg, ids.TagMaxSegments))
+	case ids.TagErrUppercase:
+		if pos, ok := te.Pos.Get(); ok {
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s of %d bytes has an uppercase letter at position %d; write the tag in lowercase", msg, te.Size, pos))
+		}
+	case ids.TagErrInvalidByte:
+		if pos, ok := te.Pos.Get(); ok {
+			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s of %d bytes has an invalid byte at position %d; use lowercase ASCII letters, digits, '_', '-', and '.' between segments", msg, te.Size, pos))
+		}
+	}
+	return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s of %d bytes is invalid", msg, te.Size))
 }
 
 // fenceDigest returns the digest of the fence_token raw of a request of the

@@ -146,6 +146,123 @@ func TestWalk(t *testing.T) {
 	}
 }
 
+func TestWalkQueryRelations(t *testing.T) {
+	type seenRef struct {
+		name  string
+		isCTE bool
+	}
+	for _, tc := range []struct {
+		name      string
+		sql       string
+		want      []seenRef
+		wantFuncs []string
+	}{
+		{
+			name: "cte chaining, self-shadow, and qualified name",
+			sql:  "WITH a AS (SELECT * FROM a), b AS (SELECT * FROM a) SELECT * FROM b UNION ALL SELECT * FROM public.b",
+			want: []seenRef{
+				{name: "a", isCTE: false},
+				{name: "a", isCTE: true},
+				{name: "b", isCTE: true},
+				{name: "public.b", isCTE: false},
+			},
+		},
+		{
+			name: "nested cte scope does not leak to outer query",
+			sql:  "WITH a AS (WITH inner_cte AS (SELECT * FROM t1) SELECT * FROM inner_cte) SELECT * FROM inner_cte",
+			want: []seenRef{
+				{name: "t1", isCTE: false},
+				{name: "inner_cte", isCTE: true},
+				{name: "inner_cte", isCTE: false},
+			},
+		},
+		{
+			name: "group by, fill, order by switch, and array subqueries",
+			sql:  "SELECT ARRAY(SELECT id FROM t_arr) FROM t_main GROUP BY (SELECT max(id) FROM t_grp) FILL FROM (SELECT min(id) FROM t_from) TO (SELECT max(id) FROM t_to) STEP (SELECT 1 FROM t_step) TIME ZONE (SELECT tz FROM t_tz) ORDER BY SWITCH $p WHEN 'x' THEN (SELECT count(*) FROM t_sw) END",
+			want: []seenRef{
+				{name: "t_arr", isCTE: false},
+				{name: "t_main", isCTE: false},
+				{name: "t_grp", isCTE: false},
+				{name: "t_from", isCTE: false},
+				{name: "t_to", isCTE: false},
+				{name: "t_step", isCTE: false},
+				{name: "t_tz", isCTE: false},
+				{name: "t_sw", isCTE: false},
+			},
+		},
+		{
+			name: "cte of one subquery does not leak to a sibling subquery",
+			sql:  "SELECT * FROM system.queries WHERE EXISTS (WITH u AS (SELECT * FROM system.queries) SELECT * FROM u) AND EXISTS (SELECT * FROM u)",
+			want: []seenRef{
+				{name: "system.queries", isCTE: false},
+				{name: "system.queries", isCTE: false},
+				{name: "u", isCTE: true},
+				{name: "u", isCTE: false},
+			},
+		},
+		{
+			name: "cte of a subquery does not leak to a later union branch",
+			sql:  "SELECT * FROM system.queries WHERE EXISTS (WITH u AS (SELECT * FROM system.queries) SELECT * FROM u) UNION ALL SELECT * FROM u",
+			want: []seenRef{
+				{name: "system.queries", isCTE: false},
+				{name: "system.queries", isCTE: false},
+				{name: "u", isCTE: true},
+				{name: "u", isCTE: false},
+			},
+		},
+		{
+			name:      "table function reported",
+			sql:       "SELECT * FROM system.queries, unnest(ARRAY[1]) AS u",
+			want:      []seenRef{{name: "system.queries", isCTE: false}},
+			wantFuncs: []string{"unnest"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := Parse(tc.sql)
+			if err != nil {
+				t.Fatalf("Parse(%q): %v", tc.sql, err)
+			}
+			var got []seenRef
+			var funcs []string
+			WalkQueryRelations(parsed.Statement.(*Query), QueryRelationVisitor{
+				Query: nil,
+				Table: func(tbl *TableName, isCTE bool) bool {
+					got = append(got, seenRef{name: tbl.Name.IdentName(), isCTE: isCTE})
+					return true
+				},
+				TableFunc: func(f *TableFunc) bool {
+					funcs = append(funcs, f.Name.Name)
+					return true
+				},
+			})
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("tables = %+v, want %+v", got, tc.want)
+			}
+			if !slices.Equal(funcs, tc.wantFuncs) {
+				t.Fatalf("funcs = %+v, want %+v", funcs, tc.wantFuncs)
+			}
+		})
+	}
+
+	// Returning false stops traversal immediately.
+	parsed, err := Parse("SELECT * FROM t1 UNION ALL SELECT * FROM t2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	WalkQueryRelations(parsed.Statement.(*Query), QueryRelationVisitor{
+		Query: nil,
+		Table: func(*TableName, bool) bool {
+			seen++
+			return false
+		},
+		TableFunc: nil,
+	})
+	if seen != 1 {
+		t.Fatalf("WalkQueryRelations stop visited %d tables, want 1", seen)
+	}
+}
+
 var (
 	exprIfaceType      = reflect.TypeFor[Expr]()
 	stmtIfaceType      = reflect.TypeFor[Statement]()

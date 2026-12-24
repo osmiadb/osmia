@@ -26,7 +26,7 @@ func TestShardViewsReadTheKeysOfTheirShardAlone(t *testing.T) {
 	e := newMultiEnv(t)
 	byShard, n := populateObs(e, 4)
 	typeID := tkStringID(t, e.query)
-	router := mvRouterAdapter{e.router}
+	router := mvRouterAdapter{r: e.router, admission: SlotCounted}
 	metaSnap, err := multiview.OpenShardSnapshot(t.Context(), router.Meta())
 	if err != nil {
 		t.Fatal(err)

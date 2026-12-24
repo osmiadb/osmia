@@ -163,10 +163,11 @@ func begin(ctx context.Context, ts *conns.Stream, stream osmiav1connect.Database
 	if b == nil {
 		return queryprocessor.Begin{}, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the first message of the stream is %s; a stream of Transaction begins with BeginTx", action(msg)))
 	}
-	switch {
-	case b.GetTag() != "":
-		return queryprocessor.Begin{}, nil, unbuilt("tag", "BeginTx")
-	case b.GetMinWatermark() != "":
+	tag, err := parseRequestTag(b.GetTag(), "BeginTx")
+	if err != nil {
+		return queryprocessor.Begin{}, nil, err
+	}
+	if b.GetMinWatermark() != "" {
 		return queryprocessor.Begin{}, nil, unbuilt("min_watermark", "BeginTx")
 	}
 	fence, err := fenceDigest(b.GetFenceToken(), b.GetTenant(), "BeginTx")
@@ -180,7 +181,7 @@ func begin(ctx context.Context, ts *conns.Stream, stream osmiav1connect.Database
 	if err != nil {
 		return queryprocessor.Begin{}, nil, err
 	}
-	return queryprocessor.Begin{Key: key, ReadOnly: b.GetReadOnly(), Fence: fence}, b.GetTenant(), nil
+	return queryprocessor.Begin{Key: key, ReadOnly: b.GetReadOnly(), Fence: fence, Tag: tag}, b.GetTenant(), nil
 }
 
 // runSteps runs in tx each statement that the client sends on the stream,

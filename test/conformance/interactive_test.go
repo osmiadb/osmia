@@ -381,10 +381,10 @@ func TestTheMessagesOfAStreamOfTransactionComeInOrder(t *testing.T) {
 		checkFailure(t, "the end of the messages before CommitTx", got, invalid)
 		wantIDs(t, "after the messages out of order", cl)
 
-		got, _ = cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{Tag: "tag"}))
-		if got.code != connect.CodeUnimplemented || got.reason != "" {
-			t.Errorf("BeginTx with a tag = %v, want UNIMPLEMENTED with no reason", got)
-		}
+		tagged := cl.begin(t, &osmiav1.BeginTx{Tag: "checkout.order"})
+		tagged.call(t, "RollbackTx", rollbackMessage)
+		got, _ = cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{Tag: "Bad"}))
+		checkFailure(t, "BeginTx with an invalid tag", got, failure{connect.CodeInvalidArgument, "INVALID_VALUE", map[string]string{}})
 		got, _ = cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{Tenant: tenantKey(strings.Repeat("x", 129))}))
 		checkFailure(t, "BeginTx with a tenant ID over its limit", got, failure{connect.CodeInvalidArgument, "INVALID_VALUE", map[string]string{}})
 		if n := interactiveCount(t, s, "osmia_queries_active"); n != 0 {

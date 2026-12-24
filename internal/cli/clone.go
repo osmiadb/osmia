@@ -112,7 +112,7 @@ func runClone(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 		{name: "--tenant", value: &tenantRaw, set: &tenantSet},
 		{name: "--fence-token", value: &fenceTokenRaw, set: &fenceTokenSet},
 	}
-	values, _, err := parseCommandOptions(clidefs.CommandClone, args, own, localBuiltOptions, sys.LookupEnv)
+	po, _, err := parseCommandOptions(clidefs.CommandClone, args, own, localBuiltOptions, sys.LookupEnv)
 	if errors.Is(err, errHelp) {
 		if werr := writeCloneHelp(sys.Stdout); werr != nil {
 			return fail(sys, cloneName, werr)
@@ -139,7 +139,7 @@ func runClone(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 	if !fromSet || from == "" {
 		return fail(sys, cloneName, usagef("the flag --from is required and must not be empty"))
 	}
-	dataDir, hasDataDir := values[clidefs.OptionDataDir.Name()]
+	dataDir, hasDataDir := po.values[clidefs.OptionDataDir.Name()]
 	if !hasDataDir || dataDir == "" {
 		return fail(sys, cloneName, usagef("the flag --data-dir is required and must not be empty"))
 	}

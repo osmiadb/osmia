@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -30,13 +31,15 @@ func authSyncTestDigest(s string) string {
 }
 
 type fakeAuthSyncDB struct {
-	tokens   []*osmiav1.Row
-	issuers  []*osmiav1.Row
-	catalogs []*osmiav1.ExecuteCatalogTxRequest
-	catErr   error
+	tokens    []*osmiav1.Row
+	issuers   []*osmiav1.Row
+	queryTags []string
+	catalogs  []*osmiav1.ExecuteCatalogTxRequest
+	catErr    error
 }
 
 func (d *fakeAuthSyncDB) Query(_ context.Context, req *osmiav1.QueryRequest, stream osmiav1connect.DatabaseServiceQueryServerStream) error {
+	d.queryTags = append(d.queryTags, req.GetTag())
 	switch {
 	case strings.Contains(req.GetSql(), "system.tokens"):
 		return stream.Send(&osmiav1.QueryResponse{Rows: d.tokens})
@@ -127,8 +130,8 @@ func TestAuthSyncRejectsBadInputsBeforeConnecting(t *testing.T) {
 		{"tenant env", nil, map[string]string{"OSMIA_TENANT": "acme"}, "OSMIA_TENANT"},
 		{"fence flag", []string{"--fence-token", testFenceToken}, nil, "--fence-token"},
 		{"fence env", nil, map[string]string{"OSMIA_FENCE_TOKEN": testFenceToken}, "OSMIA_FENCE_TOKEN"},
-		{"tag flag", []string{"--tag", "ops"}, nil, "--tag"},
-		{"tag env", nil, map[string]string{"OSMIA_TAG": "ops"}, "OSMIA_TAG"},
+		{"invalid tag flag", []string{"--tag", "Bad"}, nil, "--tag"},
+		{"invalid tag env", nil, map[string]string{"OSMIA_TAG": "a..b"}, "OSMIA_TAG"},
 		{"unknown flag", []string{"--bogus"}, nil, "--bogus"},
 		{"positional", []string{"extra"}, nil, "extra"},
 		{"empty auth", []string{"--auth", ""}, nil, "--auth"},
@@ -192,11 +195,15 @@ func TestAuthSyncRPCsNoOpDryRunAndRedaction(t *testing.T) {
 		"create.toml":      []byte("version = 1\n[[token]]\nname = \"keep\"\nrole = \"read_all\"\nsha256 = \"" + dKeep + "\"\n[[token]]\nname = \"new_tok\"\nrole = \"read_all\"\nsha256 = { env = \"NEW_SHA\" }\n"),
 	}
 
-	// Dry-run with changes sends 1 ExecuteCatalogTx with DryRun=true.
-	code, stdout, stderr := runAuthSyncCase(t, []string{"--addr", addr, "--auth", "drop_issuer.toml", "--dry-run", "--format", "json"}, files, nil, nil, nil)
+	// Dry-run with changes and --tag sends tag on Queries and ExecuteCatalogTx.
+	db.queryTags = nil
+	code, stdout, stderr := runAuthSyncCase(t, []string{"--addr", addr, "--auth", "drop_issuer.toml", "--dry-run", "--tag", "ops.auth_sync", "--format", "json"}, files, nil, nil, nil)
 	wantDry := "{\"dry_run\":true,\"tokens\":{\"created\":[],\"updated\":[],\"dropped\":[],\"unchanged\":[\"keep\"]},\"token_issuers\":{\"created\":[],\"updated\":[],\"dropped\":[\"i_keep\"],\"unchanged\":[]}}\n"
 	if code != clidefs.ExitCode0 || stderr != "" || len(db.catalogs) != 1 || !db.catalogs[0].GetDryRun() {
 		t.Fatalf("dry-run diff got code=%d stdout=%q stderr=%q catalogs=%d", code.Code(), stdout, stderr, len(db.catalogs))
+	}
+	if db.catalogs[0].GetTag() != "ops.auth_sync" || !slices.Equal(db.queryTags, []string{"ops.auth_sync", "ops.auth_sync"}) {
+		t.Fatalf("auth sync tag mismatch: queryTags=%q catalogTag=%q", db.queryTags, db.catalogs[0].GetTag())
 	}
 	if stdout != wantDry {
 		t.Fatalf("dry-run json = %q, want %q", stdout, wantDry)

@@ -10,9 +10,11 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
@@ -64,6 +66,10 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 		return exec.PageTokens{}, err
 	}
 	req := newRequest(ctx, tn)
+	admission := slotgate.Counted
+	if isSystemBypassOnlyQuery(parsed.Statement) {
+		admission = slotgate.Bypass
+	}
 	if p.sharedRefs.IsMultiShard() {
 		scope, target, err := p.queryTarget(tn, parsed.Statement)
 		if err != nil {
@@ -71,16 +77,17 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 		}
 		if target != nil {
 			if sp, ok := target.Processor(); ok {
-				return sp.queryLocalPage(ctx, req, fence, parsed, params, page, target.ID(), cap, out)
+				return sp.queryLocalPage(ctx, req, fence, parsed, params, page, target.ID(), cap, admission, out)
 			}
 		}
-		if err := p.slots.Begin(slotgate.KindQuery); err != nil {
+		release, err := beginQuerySlot(p.slots, admission)
+		if err != nil {
 			return exec.PageTokens{}, err
 		}
-		defer p.slots.End(slotgate.KindQuery)
+		defer release()
 		return multiview.Scatter(ctx, multiview.ScatterDeps{
 			Cap:       cap,
-			Router:    mvRouterAdapter{p.router},
+			Router:    mvRouterAdapter{r: p.router, admission: admission},
 			Snapshots: p.snapshots,
 			Catalogs:  p.catalogs,
 			Now:       p.now,
@@ -110,16 +117,81 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 		}, req, scope)
 	}
 	if _, ok := tn.Get(); ok {
-		return p.queryLocalPage(ctx, req, fence, parsed, params, page, shardmap.GlobalID, cap, out)
+		return p.queryLocalPage(ctx, req, fence, parsed, params, page, shardmap.GlobalID, cap, admission, out)
 	}
-	if err := p.slots.Begin(slotgate.KindQuery); err != nil {
+	release, err := beginQuerySlot(p.slots, admission)
+	if err != nil {
 		return exec.PageTokens{}, err
 	}
-	defer p.slots.End(slotgate.KindQuery)
+	defer release()
 	if err := p.catchUpCatalog(ctx, shardmap.GlobalID); err != nil {
 		return exec.PageTokens{}, err
 	}
 	return p.queryPage(ctx, req, parsed, params, page, cap, p.auth, out)
+}
+
+func beginQuerySlot(slots *slotgate.Gate, mode slotgate.Admission) (func(), error) {
+	switch mode {
+	case slotgate.Bypass:
+		return slots.BeginSlot(slotgate.Bypass)
+	case slotgate.Counted:
+		if err := slots.Begin(slotgate.KindQuery); err != nil {
+			return nil, err
+		}
+		return func() { slots.End(slotgate.KindQuery) }, nil
+	}
+	return nil, dberr.Internal(errors.New("invalid slotgate admission mode"))
+}
+
+// isInFlightBypassViewName reports whether name is an in-flight diagnostic
+// system view whose standalone queries bypass slotgate.MaxInProgress.
+func isInFlightBypassViewName(name string) bool {
+	return name == systemviews.Queries.Name()
+}
+
+// isSystemBypassOnlyQuery reports whether s is a non-CROSS-TENANT SELECT or
+// EXPLAIN SELECT that references at least one relation, references only
+// diagnostic bypass system views (and CTEs derived from them), and contains
+// no table functions or other tables.
+func isSystemBypassOnlyQuery(s syntax.Statement) bool {
+	if e, ok := s.(*syntax.Explain); ok {
+		s = e.Statement
+	}
+	q, ok := s.(*syntax.Query)
+	if !ok || q == nil {
+		return false
+	}
+	refs := 0
+	okAll := true
+	syntax.WalkQueryRelations(q, syntax.QueryRelationVisitor{
+		Query: func(sub *syntax.Query) bool {
+			if sub.CrossTenant {
+				okAll = false
+				return false
+			}
+			return true
+		},
+		Table: func(t *syntax.TableName, isCTE bool) bool {
+			if t.Name == nil || t.Name.Name == nil {
+				okAll = false
+				return false
+			}
+			if isCTE {
+				return true
+			}
+			if t.Name.Schema != nil && t.Name.Schema.Name == catalog.SystemName && isInFlightBypassViewName(t.Name.Name.Name) {
+				refs++
+				return true
+			}
+			okAll = false
+			return false
+		},
+		TableFunc: func(*syntax.TableFunc) bool {
+			okAll = false
+			return false
+		},
+	})
+	return okAll && refs > 0
 }
 
 // queryTarget returns the scope of a Query with the tenant tn of the
@@ -145,11 +217,12 @@ func (p *Processor) queryTarget(tn tenant.Key, s syntax.Statement) (multiview.Qu
 // queryLocalPage runs the query of the request req of a tenant on the shard
 // targetShard of p, after the check of the fence of the tenant in its
 // snapshot with the digest fence of the fence_token of the request.
-func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, targetShard ids.ShardID, cap auth.QueryCap, out exec.Rows) (exec.PageTokens, error) {
-	if err := p.slots.Begin(slotgate.KindQuery); err != nil {
+func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, targetShard ids.ShardID, cap auth.QueryCap, admission slotgate.Admission, out exec.Rows) (exec.PageTokens, error) {
+	release, err := beginQuerySlot(p.slots, admission)
+	if err != nil {
 		return exec.PageTokens{}, err
 	}
-	defer p.slots.End(slotgate.KindQuery)
+	defer release()
 	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
 		return exec.PageTokens{}, err
 	}

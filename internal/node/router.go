@@ -39,11 +39,11 @@ func (s nodeShard) Processor() (*queryprocessor.Processor, bool) {
 	return s.unit.proc, s.unit.proc != nil
 }
 
-func (s nodeShard) BeginInFlight() (func(), error) {
+func (s nodeShard) BeginInFlight(mode queryprocessor.SlotAdmission) (func(), error) {
 	if s.unit.proc == nil {
 		return nil, dberr.New(reasons.LeaderUnavailable, "the shard leader is starting")
 	}
-	return s.unit.proc.BeginSlot()
+	return s.unit.proc.BeginSlot(mode)
 }
 
 type nodeRouter struct {

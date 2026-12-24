@@ -1,16 +1,20 @@
-// Package slotgate tracks in-flight transactions and queries against a global
-// concurrency limit and coordinates graceful drain.
+// Package slotgate tracks in-flight transactions and queries against a
+// per-shard concurrency limit and coordinates graceful drain.
 //
 // # Invariants
 //
-//   - Gate.active equals the sum of all per-kind counts in Gate.kinds plus the
-//     number of active anonymous slots acquired via BeginSlot.
+//   - Gate.counted equals the sum of all per-kind counts in Gate.kinds plus the
+//     number of active anonymous slots acquired via BeginSlot(Counted).
+//   - Gate.bypass equals the number of active bypass slots acquired via
+//     BeginSlot(Bypass).
 //   - Once StartDrain or WaitDrain runs, draining remains true permanently and
-//     every subsequent Begin or BeginSlot fails with LEADER_UNAVAILABLE without
-//     changing active or kinds.
-//   - active never exceeds MaxInProgress; a failed Begin or BeginSlot changes
-//     no state and invokes no callback.
-//   - WaitDrain returns nil only after draining is true and active reaches 0.
+//     every subsequent Begin or BeginSlot fails with LEADER_UNAVAILABLE
+//     without changing counted, bypass, or kinds.
+//   - counted never exceeds MaxInProgress; bypass is not bounded by
+//     MaxInProgress and never changes kinds or invokes onInProgress. A failed
+//     Begin or BeginSlot changes no state and invokes no callback.
+//   - WaitDrain returns nil only after draining is true and both counted and
+//     bypass reach 0.
 //   - Gate.onInProgress is non-nil (enforced as a constructor precondition of
 //     New).
 package slotgate
@@ -25,8 +29,20 @@ import (
 )
 
 // MaxInProgress is the limit of the transactions and the queries in progress,
-// for the whole instance. One is in progress from Begin to End.
+// for one shard. One is in progress from Begin to End.
 const MaxInProgress = 1000
+
+// Admission selects whether an acquired anonymous slot counts against
+// MaxInProgress or bypasses it while still honoring drain.
+type Admission uint8
+
+const (
+	// Counted acquires an anonymous slot counted against MaxInProgress.
+	Counted Admission = iota + 1
+	// Bypass acquires a diagnostic or job-control slot that bypasses
+	// MaxInProgress while still honoring drain.
+	Bypass
+)
 
 // Kind identifies the category of an in-flight transaction or query counted by
 // Gate.
@@ -58,7 +74,8 @@ type Gate struct {
 	onInProgress func(kind Kind, n int)
 
 	mu       sync.Mutex
-	active   int
+	counted  int
+	bypass   int
 	kinds    map[Kind]int
 	draining bool
 	idle     chan struct{}
@@ -81,7 +98,7 @@ func (g *Gate) Begin(kind Kind) error {
 	if err := g.admitLocked(); err != nil {
 		return err
 	}
-	g.active++
+	g.counted++
 	g.kinds[kind]++
 	g.onInProgress(kind, g.kinds[kind])
 	return nil
@@ -92,27 +109,44 @@ func (g *Gate) Begin(kind Kind) error {
 func (g *Gate) End(kind Kind) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.active--
+	g.counted--
 	g.kinds[kind]--
 	g.onInProgress(kind, g.kinds[kind])
 	g.notifyIdleLocked()
 }
 
-// BeginSlot acquires one in-flight slot without changing per-kind active
-// metrics, for queries that borrow slots on target shards.
-func (g *Gate) BeginSlot() (func(), error) {
+// BeginSlot acquires one anonymous in-flight slot using mode without changing
+// per-kind active metrics. Counted slots enforce MaxInProgress; Bypass slots
+// ignore MaxInProgress. Both fail with LEADER_UNAVAILABLE once drain starts
+// and block WaitDrain until the returned release function runs.
+func (g *Gate) BeginSlot(mode Admission) (func(), error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if err := g.admitLocked(); err != nil {
-		return nil, err
+	switch mode {
+	case Counted:
+		if err := g.admitLocked(); err != nil {
+			return nil, err
+		}
+		g.counted++
+		return func() {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			g.counted--
+			g.notifyIdleLocked()
+		}, nil
+	case Bypass:
+		if g.draining {
+			return nil, dberr.New(reasons.LeaderUnavailable, "the server is stopping, and starts no new transaction or query")
+		}
+		g.bypass++
+		return func() {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			g.bypass--
+			g.notifyIdleLocked()
+		}, nil
 	}
-	g.active++
-	return func() {
-		g.mu.Lock()
-		defer g.mu.Unlock()
-		g.active--
-		g.notifyIdleLocked()
-	}, nil
+	return nil, dberr.Internal(fmt.Errorf("invalid slotgate admission mode %d", mode))
 }
 
 // StartDrain marks the gate draining so subsequent Begin and BeginSlot calls
@@ -123,20 +157,22 @@ func (g *Gate) StartDrain() {
 	g.mu.Unlock()
 }
 
-// WaitDrain marks the gate draining and waits until all active slots finish,
-// returning ctx's error if ctx ends first. After WaitDrain returns nil, no
-// counted transaction or query reads the state.
+// WaitDrain marks the gate draining and waits until all active counted and
+// bypass slots finish, returning ctx's error if ctx ends first. After
+// WaitDrain returns nil, no counted or bypass transaction or query reads the
+// state.
 func (g *Gate) WaitDrain(ctx context.Context) error {
 	g.mu.Lock()
 	g.draining = true
-	if g.active == 0 {
+	active := g.counted + g.bypass
+	if active == 0 {
 		g.mu.Unlock()
 		return nil
 	}
 	if g.idle == nil {
 		g.idle = make(chan struct{})
 	}
-	idle, active := g.idle, g.active
+	idle := g.idle
 	g.mu.Unlock()
 	select {
 	case <-idle:
@@ -150,15 +186,15 @@ func (g *Gate) admitLocked() error {
 	if g.draining {
 		return dberr.New(reasons.LeaderUnavailable, "the server is stopping, and starts no new transaction or query")
 	}
-	if g.active >= MaxInProgress {
-		return dberr.New(reasons.ServerBusy, fmt.Sprintf("the server did not run the request, because %d transactions and queries are in progress, at the limit of %d", g.active, MaxInProgress),
+	if g.counted >= MaxInProgress {
+		return dberr.New(reasons.ServerBusy, fmt.Sprintf("the server did not run the request, because %d transactions and queries are in progress, at the limit of %d", g.counted, MaxInProgress),
 			dberr.Field(reasons.MetadataLimit, "transactions_in_progress"))
 	}
 	return nil
 }
 
 func (g *Gate) notifyIdleLocked() {
-	if g.active == 0 && g.idle != nil {
+	if g.counted+g.bypass == 0 && g.idle != nil {
 		close(g.idle)
 		g.idle = nil
 	}

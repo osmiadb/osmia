@@ -132,7 +132,7 @@ func (r *routing) multiView(t *testing.T) *multiview.MultiView {
 func (r *routing) multiViewWith(t *testing.T, tweak func(*multiview.OpenConfig)) *multiview.MultiView {
 	t.Helper()
 	e := r.e
-	router := mvRouterAdapter{e.router}
+	router := mvRouterAdapter{r: e.router, admission: SlotCounted}
 	metaSnap, err := multiview.OpenShardSnapshot(t.Context(), router.Meta())
 	if err != nil {
 		t.Fatal(err)
@@ -963,7 +963,7 @@ func TestMultiViewScanMergedMidScanProbeSeesUnboundedBuffer(t *testing.T) {
 // each shard of a CROSS TENANT query runs at one time.
 func TestShardViewsHaveTheTimeOfTheirQuery(t *testing.T) {
 	e := newMultiEnv(t)
-	router := mvRouterAdapter{e.router}
+	router := mvRouterAdapter{r: e.router, admission: SlotCounted}
 	var snaps []*multiview.ShardSnap
 	for _, sh := range router.DataShards() {
 		sn, err := multiview.OpenShardSnapshot(t.Context(), sh)

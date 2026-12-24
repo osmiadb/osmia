@@ -420,10 +420,10 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		v7:     adj.NewV7,
 		server: c.Server,
 		sysLookup: func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc {
-			return multiview.SystemLookupFunc(mvRouterAdapter{p.router}, ctx, tn, localLook)
+			return multiview.SystemLookupFunc(mvRouterAdapter{r: p.router, admission: slotgate.Counted}, ctx, tn, localLook)
 		},
 		sysShard: func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc {
-			return multiview.SystemShardLookupFunc(mvRouterAdapter{p.router}, ctx, tn, localLook)
+			return multiview.SystemShardLookupFunc(mvRouterAdapter{r: p.router, admission: slotgate.Counted}, ctx, tn, localLook)
 		},
 	})
 	p.catalogs = catalogs
@@ -571,8 +571,33 @@ func (p *Processor) txLeader(alone Alone) leader {
 	}
 }
 
+type requestTagKey struct{}
+
+// WithRequestTag returns ctx carrying the validated optional request tag so
+// request accounts record it without widening Processor or Node entry points.
+func WithRequestTag(ctx context.Context, tag opt.Val[ids.Tag]) context.Context {
+	if !tag.IsSome() {
+		return ctx
+	}
+	return context.WithValue(ctx, requestTagKey{}, tag)
+}
+
+func requestTag(ctx context.Context) opt.Val[ids.Tag] {
+	tag, _ := ctx.Value(requestTagKey{}).(opt.Val[ids.Tag])
+	return tag
+}
+
+func requestTraceID(ctx context.Context) ids.TraceID {
+	id, _ := logging.TraceID(ctx)
+	return ids.TraceID(id)
+}
+
 func newRequest(ctx context.Context, tn tenant.Key) *account.Request {
-	return account.NewRequest(ctx, tn, account.User)
+	req := account.NewRequest(ctx, tn, account.User)
+	req.Tag = requestTag(ctx)
+	req.TraceID = requestTraceID(ctx)
+	observeRequest(ctx, req)
+	return req
 }
 
 // reader takes snapshots of storage at LSNs committed by journal without

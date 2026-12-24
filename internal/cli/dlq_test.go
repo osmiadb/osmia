@@ -32,6 +32,7 @@ type dlqCall struct {
 	sql    string
 	tenant string
 	fence  string
+	tag    string
 	params map[string]*osmiav1.Value
 }
 
@@ -76,7 +77,7 @@ func keyText(tn *osmiav1.TenantKey) string {
 
 func (f *fakeDLQ) Query(_ context.Context, req *osmiav1.QueryRequest, stream osmiav1connect.DatabaseServiceQueryServerStream) error {
 	f.mu.Lock()
-	f.calls = append(f.calls, dlqCall{rpc: "Query", sql: req.GetSql(), tenant: keyText(req.GetTenant()), fence: req.GetFenceToken(), params: req.GetParams()})
+	f.calls = append(f.calls, dlqCall{rpc: "Query", sql: req.GetSql(), tenant: keyText(req.GetTenant()), fence: req.GetFenceToken(), tag: req.GetTag(), params: req.GetParams()})
 	f.mu.Unlock()
 	str := func(s string) *osmiav1.Value { return &osmiav1.Value{Kind: &osmiav1.Value_StringValue{StringValue: s}} }
 	scope := []*osmiav1.Value{str("GLOBAL"), {Kind: &osmiav1.Value_Null{}}, {Kind: &osmiav1.Value_Null{}}}
@@ -115,7 +116,7 @@ func (f *fakeDLQ) Query(_ context.Context, req *osmiav1.QueryRequest, stream osm
 func (f *fakeDLQ) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
 	st := req.GetSteps()[0]
 	f.mu.Lock()
-	f.calls = append(f.calls, dlqCall{rpc: "ExecuteTx", sql: st.GetSql(), tenant: keyText(req.GetTenant()), fence: req.GetFenceToken(), params: st.GetParams()})
+	f.calls = append(f.calls, dlqCall{rpc: "ExecuteTx", sql: st.GetSql(), tenant: keyText(req.GetTenant()), fence: req.GetFenceToken(), tag: req.GetTag(), params: st.GetParams()})
 	f.execs++
 	n := f.execs
 	f.mu.Unlock()
@@ -278,7 +279,7 @@ func TestDLQRefusesWrongArgumentsBeforeItSends(t *testing.T) {
 		{"dlq", "delete", "w", "--dry-run=maybe"},
 		{"dlq", "delete", "w", "--yes", "--no-such-flag"},
 		{"dlq", "delete", "w", "--yes", "--format", "xml"},
-		{"dlq", "delete", "w", "--yes", "--tag", "ops"},
+		{"dlq", "delete", "w", "--yes", "--tag", "Bad"},
 		{"dlq", "delete", "w"},
 		{"dlq", "delete", "w", "--yes=false"},
 		{"dlq", "delete", "w", "--yes", "--tenant", ""},
@@ -299,6 +300,41 @@ func TestDLQRefusesWrongArgumentsBeforeItSends(t *testing.T) {
 	}
 	if len(f.calls) != 0 {
 		t.Fatalf("the wrong arguments sent %v", f.calls)
+	}
+}
+
+func TestDLQPropagatesTag(t *testing.T) {
+	f := &fakeDLQ{
+		summaries: map[string][]*osmiav1.Row{
+			"": {{Values: []*osmiav1.Value{
+				{Kind: &osmiav1.Value_StringValue{StringValue: "timeout"}},
+				{Kind: &osmiav1.Value_Int64Value{Int64Value: 2}},
+				{Kind: &osmiav1.Value_TimestampValue{TimestampValue: &timestamppb.Timestamp{Seconds: 100}}},
+			}}},
+		},
+	}
+	addr := startFakeDLQ(t, f)
+	r := runDLQCommand(t.Context(), []string{"dlq", "redrive", "w", "--yes", "--tag", "ops.dlq", "--addr", addr}, "", false, nil)
+	if r.code != clidefs.ExitCode0 {
+		t.Fatalf("dlq redrive --tag failed: code=%d stderr=%q", r.code.Code(), r.stderr)
+	}
+	if len(f.calls) == 0 {
+		t.Fatal("expected DLQ RPC calls")
+	}
+	var sawQuery, sawExec bool
+	for _, c := range f.calls {
+		if c.tag != "ops.dlq" {
+			t.Errorf("%s (%s) tag = %q, want ops.dlq", c.rpc, c.sql, c.tag)
+		}
+		if c.rpc == "Query" {
+			sawQuery = true
+		}
+		if c.rpc == "ExecuteTx" {
+			sawExec = true
+		}
+	}
+	if !sawQuery || !sawExec {
+		t.Fatalf("sawQuery=%t sawExec=%t, want both true", sawQuery, sawExec)
 	}
 }
 

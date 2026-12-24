@@ -60,7 +60,8 @@ func (d *recordingDB) record(call string) {
 }
 
 // withTenant returns the name of an RPC, with the tenant tn when it has one,
-// and the fence token fence in brackets when it is not empty.
+// the fence token fence in brackets when it is not empty, and the tag in
+// braces when it is not empty.
 func withTenant(rpc string, tn *osmiav1.TenantKey, fence string) string {
 	if tn != nil {
 		rpc += "(" + tn.GetType() + ":" + tn.GetId() + ")"
@@ -71,8 +72,15 @@ func withTenant(rpc string, tn *osmiav1.TenantKey, fence string) string {
 	return rpc
 }
 
+func withTag(rpc, tag string) string {
+	if tag == "" {
+		return rpc
+	}
+	return rpc + "{" + tag + "}"
+}
+
 func (d *recordingDB) Query(_ context.Context, req *osmiav1.QueryRequest, stream osmiav1connect.DatabaseServiceQueryServerStream) error {
-	d.record(d.withParams(withTenant("Query", req.GetTenant(), req.GetFenceToken())+":"+req.GetSql(), req.GetParams()))
+	d.record(d.withParams(withTag(withTenant("Query", req.GetTenant(), req.GetFenceToken()), req.GetTag())+":"+req.GetSql(), req.GetParams()))
 	return stream.Send(&osmiav1.QueryResponse{})
 }
 
@@ -81,7 +89,7 @@ func (d *recordingDB) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest
 	for i, st := range req.GetSteps() {
 		sqls[i] = d.withParams(st.GetSql(), st.GetParams())
 	}
-	d.record(withTenant("ExecuteTx", req.GetTenant(), req.GetFenceToken()) + ":" + strings.Join(sqls, " | "))
+	d.record(withTag(withTenant("ExecuteTx", req.GetTenant(), req.GetFenceToken()), req.GetTag()) + ":" + strings.Join(sqls, " | "))
 	results := make([]*osmiav1.StepResult, len(sqls))
 	for i, sql := range sqls {
 		results[i] = stepResultOf(sql)
@@ -130,12 +138,12 @@ func (d *recordingDB) ExecuteCatalogTx(_ context.Context, req *osmiav1.ExecuteCa
 			return nil, ce
 		}
 	}
-	d.record("ExecuteCatalogTx:" + strings.Join(sqls, " | "))
+	d.record(withTag("ExecuteCatalogTx", req.GetTag()) + ":" + strings.Join(sqls, " | "))
 	return &osmiav1.ExecuteCatalogTxResponse{Results: make([]*osmiav1.StepResult, len(req.GetStatements()))}, nil
 }
 
 func (d *recordingDB) StartJob(_ context.Context, req *osmiav1.StartJobRequest) (*osmiav1.StartJobResponse, error) {
-	d.record(d.withParams(withTenant("StartJob", req.GetTenant(), req.GetFenceToken())+":"+req.GetSql(), req.GetParams()))
+	d.record(d.withParams(withTag(withTenant("StartJob", req.GetTenant(), req.GetFenceToken()), req.GetTag())+":"+req.GetSql(), req.GetParams()))
 	return &osmiav1.StartJobResponse{JobId: "j"}, nil
 }
 
@@ -178,6 +186,9 @@ func (d *recordingDB) Transaction(_ context.Context, stream osmiav1connect.Datab
 			}
 			if f := a.Begin.GetFenceToken(); f != "" {
 				begin += " [" + f + "]"
+			}
+			if tag := a.Begin.GetTag(); tag != "" {
+				begin += " {" + tag + "}"
 			}
 			d.record(begin)
 			if err := stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}}}); err != nil {
@@ -1219,20 +1230,26 @@ func TestRPCErrorKeepsTheMetadataThatPlacesNoStatement(t *testing.T) {
 	}
 }
 
-// --tag and OSMIA_TAG are not implemented, so a command refuses to start
-// with either, before it sends anything.
-func TestCommandsRefuseTheTag(t *testing.T) {
+// Valid --tag and OSMIA_TAG attach the tag to tagged RPCs, empty values omit
+// it, invalid values exit 3 without echoing raw bytes or contacting the
+// server, and local/binary commands continue refusing --tag and OSMIA_TAG.
+func TestCommandsValidateAndSendTheTag(t *testing.T) {
 	rec := &recordingDB{}
 	addr := startServer(t, rec)
+	const secret = "SECRET_BAD_TAG"
 	for _, cmd := range [][]string{{"sql", "-c", "SELECT 1"}, {"dlq", "redrive", "w", "--yes"}, {"dlq", "delete", "w", "--yes"}} {
 		for _, tc := range []struct {
 			args []string
 			env  map[string]string
 		}{
-			{args: []string{"--tag", "ops"}},
-			{args: []string{"--tag="}},
-			{env: map[string]string{"OSMIA_TAG": "ops"}},
-			{env: map[string]string{"OSMIA_TAG": ""}},
+			{args: []string{"--tag", secret}},
+			{args: []string{"--tag", "a..b"}},
+			{args: []string{"--tag", ".a"}},
+			{args: []string{"--tag", "a."}},
+			{args: []string{"--tag", strings.Repeat("a", 256)}},
+			{args: []string{"--tag", strings.TrimSuffix(strings.Repeat("a.", 17), ".")}},
+			{env: map[string]string{"OSMIA_TAG": secret}},
+			{env: map[string]string{"OSMIA_TAG": "a/" + secret}},
 		} {
 			var stdout, stderr bytes.Buffer
 			args := append(append(slices.Clone(cmd), "--addr", addr), tc.args...)
@@ -1245,13 +1262,99 @@ func TestCommandsRefuseTheTag(t *testing.T) {
 					return v, ok
 				},
 			})
-			if code != clidefs.ExitCode3 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "--tag") {
-				t.Errorf("%q with %v: exit code %d, stdout %q, stderr %q, want 3 and an error about --tag", args, tc.env, code.Code(), stdout.String(), stderr.String())
+			if code != clidefs.ExitCode3 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "tag") || strings.Contains(stderr.String(), secret) {
+				t.Errorf("%q with %v: exit=%d stdout=%q stderr=%q, want exit 3 without secret", args, tc.env, code.Code(), stdout.String(), stderr.String())
 			}
 		}
 	}
 	if len(rec.calls) != 0 {
-		t.Fatalf("a refused command sent %v", rec.calls)
+		t.Fatalf("an invalid tag sent %v", rec.calls)
+	}
+
+	// Valid --tag overrides OSMIA_TAG and propagates to all 5 tagged RPCs.
+	var stdout, stderr bytes.Buffer
+	script := strings.Join([]string{
+		"SELECT 1",
+		"INSERT INTO t (id) VALUES (1)",
+		"CREATE TABLE u (id INT64, PRIMARY KEY (id))",
+		"START JOB DELETE FROM t",
+		"BEGIN;SELECT 1;ROLLBACK",
+	}, ";")
+	code := Run(t.Context(), []string{"sql", "--addr", addr, "--tag", "cli.override", "-c", script}, IO{
+		Stdin:     strings.NewReader(""),
+		Stdout:    &stdout,
+		Stderr:    &stderr,
+		LookupEnv: func(k string) (string, bool) { return "env.tag", k == "OSMIA_TAG" },
+	})
+	if code != clidefs.ExitCode0 {
+		t.Fatalf("sql with valid --tag exited %d: %s", code.Code(), stderr.String())
+	}
+	want := []string{
+		"Query{cli.override}:SELECT 1",
+		"ExecuteTx{cli.override}:INSERT INTO t (id) VALUES (1)",
+		"ExecuteCatalogTx{cli.override}:CREATE TABLE u (id INT64, PRIMARY KEY (id))",
+		"StartJob{cli.override}:START JOB DELETE FROM t",
+		"Transaction:BEGIN {cli.override}",
+		"Transaction:SELECT 1",
+		"Transaction:ROLLBACK",
+	}
+	if !slices.Equal(rec.calls, want) {
+		t.Fatalf("calls = %q, want %q", rec.calls, want)
+	}
+
+	// OSMIA_TAG alone works, and empty --tag="" omits the tag.
+	rec.calls = nil
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(t.Context(), []string{"sql", "--addr", addr, "-c", "SELECT 1"}, IO{
+		Stdin:     strings.NewReader(""),
+		Stdout:    &stdout,
+		Stderr:    &stderr,
+		LookupEnv: func(k string) (string, bool) { return "env.only", k == "OSMIA_TAG" },
+	})
+	if code != clidefs.ExitCode0 || !slices.Equal(rec.calls, []string{"Query{env.only}:SELECT 1"}) {
+		t.Fatalf("sql with OSMIA_TAG = (code=%d calls=%q stderr=%q)", code.Code(), rec.calls, stderr.String())
+	}
+	rec.calls = nil
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(t.Context(), []string{"sql", "--addr", addr, "--tag=", "-c", "SELECT 1"}, IO{
+		Stdin:     strings.NewReader(""),
+		Stdout:    &stdout,
+		Stderr:    &stderr,
+		LookupEnv: func(k string) (string, bool) { return "env.only", k == "OSMIA_TAG" },
+	})
+	if code != clidefs.ExitCode0 || !slices.Equal(rec.calls, []string{"Query:SELECT 1"}) {
+		t.Fatalf("sql with empty --tag = (code=%d calls=%q stderr=%q)", code.Code(), rec.calls, stderr.String())
+	}
+
+	// Local and binary commands reject --tag when passed with otherwise-valid
+	// arguments, while OSMIA_TAG is ignored by auth keygen (it reads only
+	// OSMIA_FORMAT).
+	for _, cmd := range [][]string{
+		{"auth", "keygen"},
+		{"create-admin-token", "--data-dir", "out"},
+		{"restore", "--from", "backup", "--data-dir", "out"},
+		{"clone", "--from", "127.0.0.1:7600", "--data-dir", "out"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		args := append(slices.Clone(cmd), "--tag", "ops")
+		code = Run(t.Context(), args, IO{Stdin: strings.NewReader(""), Stdout: &stdout, Stderr: &stderr, LookupEnv: func(string) (string, bool) { return "", false }})
+		if code != clidefs.ExitCode3 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "--tag") {
+			t.Errorf("%q = (exit=%d stdout=%q stderr=%q), want exit 3 with empty stdout and --tag in stderr", args, code.Code(), stdout.String(), stderr.String())
+		}
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(t.Context(), []string{"auth", "keygen"}, IO{
+		Stdin:     strings.NewReader(""),
+		Stdout:    &stdout,
+		Stderr:    &stderr,
+		LookupEnv: func(k string) (string, bool) { return "ops", k == "OSMIA_TAG" },
+	})
+	if code != clidefs.ExitCode0 || stderr.Len() != 0 {
+		t.Errorf("OSMIA_TAG=ops osmia auth keygen = (exit=%d stderr=%q), want exit 0 with empty stderr", code.Code(), stderr.String())
 	}
 }
 

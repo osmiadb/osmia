@@ -81,9 +81,7 @@ func TestAFieldThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 
 		job, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB DELETE FROM t", DryRun: true})
 		check("StartJobRequest.dry_run", record(t, "StartJob", job, err))
-		got, _ := cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{Tag: "t"}))
-		check("BeginTx.tag", got)
-		got, _ = cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{MinWatermark: "wm"}))
+		got, _ := cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{MinWatermark: "wm"}))
 		check("BeginTx.min_watermark", got)
 		qGot, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT id FROM t", MinWatermark: "wm"})
 		check("QueryRequest.min_watermark", qGot)

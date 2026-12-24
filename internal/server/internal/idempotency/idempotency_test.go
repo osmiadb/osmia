@@ -326,6 +326,22 @@ func TestTheHashOfABeginAndItsFingerprint(t *testing.T) {
 	if hash(&osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: []byte("a"), Tag: "t"}) != base {
 		t.Error("the tag changed the hash of the begin")
 	}
+	var catRes *osmiav1.ExecuteCatalogTxResponse
+	catKey := func(tag string) [32]byte {
+		t.Helper()
+		k, err := Catalog(&osmiav1.ExecuteCatalogTxRequest{
+			IdempotencyKey: "cat-k",
+			Statements:     []*osmiav1.SqlStep{{Sql: "CREATE TABLE t (id INT64, PRIMARY KEY (id))"}},
+			Tag:            tag,
+		}, &catRes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k.Hash
+	}
+	if catKey("ops.a") != catKey("ops.b") || catKey("ops.a") != catKey("") {
+		t.Error("the tag changed the hash of ExecuteCatalogTxRequest")
+	}
 	for _, b := range []*osmiav1.BeginTx{
 		{IdempotencyKey: "k", IdempotencyFingerprint: []byte("b")},
 		{IdempotencyKey: "k"},

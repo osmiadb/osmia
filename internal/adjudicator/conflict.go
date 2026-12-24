@@ -14,7 +14,7 @@ import (
 // of a backfill entry above max(Snapshot, RebuildReads.Snapshot) fails closed
 // with BuildAgain so writers rebuild and observe the committed backfill state.
 func (c *CommitHistory) decideConflict(occFloor, appendedLSN, catalogLSN logentry.LSN, req commitrequest.Request) (commitrequest.Answer, bool) {
-	if len(req.Reads) == 0 && len(req.RebuildReads.Ranges) == 0 && len(req.RowOriginWrites) == 0 {
+	if len(req.Reads) == 0 && req.RebuildReads.Empty() && len(req.RowOriginWrites) == 0 {
 		return commitrequest.Answer{}, false
 	}
 	c.mu.RLock()

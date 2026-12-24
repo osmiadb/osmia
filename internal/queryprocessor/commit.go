@@ -400,8 +400,9 @@ func commitUnknownErr(err error) error {
 // applied the entry at lsn and the entries that readLSN gave, and reads the
 // catalog of the last state that it applied: the catalog of lsn, or of a
 // later version. The new request has the version of that catalog. The rows
-// that tx wrote give their writes again through the table access, and tx
-// reads no row again. A column that the catalog added has its DEFAULT at the
+// that tx wrote give their writes again through the table access, which
+// probes the state for the rules that the catalog added and records the
+// probes in the request. No statement of tx runs again. A column that the catalog added has its DEFAULT at the
 // transaction time of tx in a row that tx inserted. When a change of a
 // definition conflicts with tx, buildAgain fails with conflictError, which
 // names the definition, and with the LSN to read from at lsn: the batch runs

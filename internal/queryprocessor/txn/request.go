@@ -159,6 +159,11 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 // When a row or a delete does not build, or the writes grow over their
 // limit, BuildAgain fails, and t must not commit.
 func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, b Builder) (commitrequest.Request, error) {
+	// The ranges of an earlier call leave the request, so the record of the
+	// reads no longer counts them.
+	if err := t.acct.AddReadRecord(-t.occ.rebuildSize()); err != nil {
+		return commitrequest.Request{}, err
+	}
 	t.occ.rebuildReads = nil
 	if t.occ.onlyRecord {
 		req.RebuildReads = commitrequest.RebuildReads{}

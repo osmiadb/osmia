@@ -524,20 +524,6 @@ func pointsTo(row []types.Value, in *catalog.TableIncoming, r removedKey) bool {
 	return true
 }
 
-// checkNoTableLink fails with DEPENDENTS_EXIST when any row of child table in
-// points to the parent primary key removed by r.
-//
-// A child row of another tenant names a row of its own tenant, so the check
-// reads the tenant of r alone, where the tenant column of the child has the
-// tenant of r. A constituent column that is that tenant column holds a value
-// that only the target rows whose primary key value there is the tenant of r
-// match. When the other constituent columns are a prefix of the primary key
-// of the child without its tenant column, the check scans the rows of that
-// prefix: with no such column, every row of the tenant. Otherwise, if one
-// constituent column is the child's sole primary-key column, it point-probes
-// that single row; else it intersects forward 0x00 bitmap chunks across the
-// other constituent columns in key_name order. The row whose key is the key
-// of skip, when skip is a row of the child, does not count.
 // rowSkip matches old rows of the same table that a check ignores because the
 // statement or rebuild is removing or replacing them.
 type rowSkip struct {
@@ -571,6 +557,20 @@ func (s rowSkip) removeFrom(acc *trackedbm.Bitmap) error {
 	return nil
 }
 
+// checkNoTableLink fails with DEPENDENTS_EXIST when any row of child table in
+// points to the parent primary key removed by r.
+//
+// A child row of another tenant names a row of its own tenant, so the check
+// reads the tenant of r alone, where the tenant column of the child has the
+// tenant of r. A constituent column that is that tenant column holds a value
+// that only the target rows whose primary key value there is the tenant of r
+// match. When the other constituent columns are a prefix of the primary key
+// of the child without its tenant column, the check scans the rows of that
+// prefix: with no such column, every row of the tenant. Otherwise, if one
+// constituent column is the child's sole primary-key column, it point-probes
+// that single row; else it intersects forward 0x00 bitmap chunks across the
+// other constituent columns in key_name order. The row whose key is the key
+// of skip, when skip is a row of the child, does not count.
 func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in *catalog.TableIncoming, skip *codec.Row) error {
 	return checkNoTableLinkSkip(tx, acct, r, in, rowSkip{row: skip})
 }

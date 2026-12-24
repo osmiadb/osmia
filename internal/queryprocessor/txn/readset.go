@@ -108,9 +108,22 @@ func reverseRead(step int, name int32, prefix []byte, rows *bitmap.RoaringBitmap
 	return Read{Step: step, Kind: kind, Object: object, Lower: span.Start, Upper: span.End, name: name, prefix: prefix, rows: rows}
 }
 
+// rebuildRead is the metadata of one range of RebuildReads: the name of its
+// source, and size, the bytes that the account counts for the range.
 type rebuildRead struct {
 	name  catalog.ReadName
 	named bool
+	size  int64
+}
+
+// rebuildSize returns the bytes that the account counts for the ranges of
+// rebuildReads.
+func (s *occReadSet) rebuildSize() int64 {
+	var n int64
+	for _, r := range s.rebuildReads {
+		n += r.size
+	}
+	return n
 }
 
 // occReadSet holds the recorded OCC reads, preconditions, and last-request

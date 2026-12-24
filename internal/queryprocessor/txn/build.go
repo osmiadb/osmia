@@ -14,18 +14,29 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // When the catalog changed after the snapshot of a transaction, its commit
 // builds its writes again with the definitions of the catalog of the
-// commit, and reads nothing again. A Builder, which package access gives,
-// turns the change of each row into its writes: the row, the entries of the
-// unique constraints and of the indexes, and the row ID map. The commit
-// builds the writes of a table again only when the definition of the table
-// changed, and keeps the writes of the other tables as the statements made
-// them.
+// commit. A Builder, which package access gives, turns the change of each
+// row into its writes: the row, the entries of the unique constraints and of
+// the indexes, and the row ID map. The commit builds the writes of a table
+// again only when the definition of the table changed, and keeps the writes
+// of the other tables as the statements made them.
+//
+// The statements of the transaction are not run again, and their reads
+// stay. A rule that the definition of the commit newly puts on the rows can
+// need a read that no statement made: of the entries of a new unique
+// constraint, or of the rows of the other end of a new ENFORCED link. The
+// Builder probes them on the state that BuildAgain gets, and each probe is
+// a range of RebuildReads, so a commit after that state that wrote into one
+// is a conflict. Each BuildAgain replaces the ranges of the one before. It
+// compares the definitions with those of the snapshot, which the buffer
+// keeps across calls, and not with those of the previous call, so a rule
+// that an earlier call met is checked again.
 //
 // The change of a row is the change from the row before the transaction to
 // its last write. A transaction keeps, with the write of a row, the key at
@@ -36,17 +47,17 @@ import (
 // UPDATE wrote, and the DEFAULT of the column in a row that an INSERT wrote,
 // as a statement after the change of the definition writes them.
 //
-// A change of a definition that the commit cannot follow without reads
-// makes the commit conflict on the definition of the table, as a drop of
-// the table does: the batch runs again on a newer snapshot, and an
-// interactive transaction fails with TX_CONFLICT. One such change is a rule
-// that the new definition puts on the writes of the transaction, of each
-// kind: a link that points to a table whose rows the transaction removed by
-// their keys, or whose rows it truncated, which the statement checked with
-// the links of the definition at the snapshot. The other is a change of a
-// part of the definition of a column that a statement of the transaction
-// used: in the order of the commits, the statement runs after the change,
-// and fails, or gives another result. A statement uses the type of each
+// A change of a definition that the commit cannot follow makes the commit
+// conflict on the definition of the table, as a drop of the table does: the
+// batch runs again on a newer snapshot, and an interactive transaction fails
+// with TX_CONFLICT. One such change is a new rule that the probes do not
+// decide, which is ErrNewRule: a new ENFORCED link whose other end is a
+// table that the transaction wrote, a new ENFORCED link that points to a
+// table whose rows it truncated, or a new rule whose check needs a function
+// that the Builder was not given. The other is a change of a part of the
+// definition of a column that a statement of the transaction used: in the
+// order of the commits, the statement runs after the change, and fails, or
+// gives another result. A statement uses the type of each
 // column that it reads or writes, the DEFAULT of each column that an
 // INSERT leaves out, and the expression of each generated column of the
 // rows that it writes. It also uses each column that it reads or writes by
@@ -91,7 +102,12 @@ type RowWriter interface {
 	SetBitmapBit(chunkKey []byte, offset uint16) error
 	ClearBitmapBit(chunkKey []byte, offset uint16) error
 	RecordRebuildRead(src catalog.ReadSource, rng commitrequest.Range) error
+	// IsDropped reports whether the transaction deleted a range that holds
+	// key, so that a probe does not see the value of the state at key.
 	IsDropped(key []byte) bool
+	// TouchesTable reports whether the transaction wrote a row of the table
+	// id, which a probe of the state does not see. It covers the writes of
+	// rows only: checkTruncations covers TRUNCATE TABLE.
 	TouchesTable(id catalog.ObjectID) bool
 }
 
@@ -127,9 +143,9 @@ type Builder interface {
 	Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry.StreamEvent) (logentry.StreamEvent, error)
 }
 
-// ErrNewRule is the failure of Builder.Rows for a definition with a rule on
-// the changes of the rows that the definition that built them does not
-// have, and that a commit checks only with reads.
+// ErrNewRule is the failure of a Builder for a definition with a rule that
+// the definition that built the writes does not have, and that the commit
+// cannot check.
 var ErrNewRule = errors.New("the definition of the table at the commit has a rule on the writes of the transaction that the definition at its snapshot does not have, and the commit checks it only with reads")
 
 // DefinitionChanged is the failure of BuildAgain when a change of the
@@ -907,9 +923,9 @@ func (r *rebuilt) RecordRebuildRead(src catalog.ReadSource, rng commitrequest.Ra
 		return err
 	}
 	*r.reads = append(*r.reads, rng)
-	var rr rebuildRead
+	rr := rebuildRead{size: account.RangeReadSize(rng.Lower, rng.Upper)}
 	if src != nil {
-		rr = rebuildRead{name: src.ReadName(), named: true}
+		rr.name, rr.named = src.ReadName(), true
 	}
 	*r.names = append(*r.names, rr)
 	return nil

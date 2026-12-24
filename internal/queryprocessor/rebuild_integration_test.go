@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -862,6 +863,79 @@ func TestDoubleBuildAgainPreservesRebuildReadsAndRejectsEnforcedLink(t *testing.
 	c := tx.Conflicted(ans.Read)
 	if !c.Named || c.Name.Object != "children" || c.Name.KeyType != catalog.KeyTypeIndex {
 		t.Fatalf("Conflicted(%d) = %+v, want INDEX read on children", ans.Read, c)
+	}
+}
+
+// Each BuildAgain replaces the RebuildReads of the one before, so the record
+// of the reads counts the probes of the last one alone.
+func TestRepeatedBuildAgainReleasesReplacedRebuildReads(t *testing.T) {
+	const rows, rounds, emailLen = 1000, 6, 500
+	e := newEnv(t, true)
+	p := e.start(t, &fixedClock{t0})
+	defer func() { _ = p.Drain(t.Context()) }()
+
+	oldDef := catalog.NewTable(240)
+	oldDef.Shared = true
+	_, _ = oldDef.AddColumn("id", types.Of(types.Int64))
+	_, _ = oldDef.AddColumn("email", types.Of(types.String))
+	_ = oldDef.SetPrimaryKey("pk", []catalog.ColumnID{1})
+	catLSN := qpCommitRaw(t, p, commitrequest.Request{
+		Snapshot:      e.log.CommittedLSN(),
+		Mutations:     []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(oldDef.ID), Value: qpMustEncodeDesc(t, oldDef)}},
+		CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+	})
+	tbl := codec.Prepare(catalog.TableRef{Def: oldDef, Name: "public.users", NameIdent: qpIdent("public", "users")})
+
+	tx, closeTx := qpOpenTx(t, p)
+	defer closeTx()
+	stmt, _ := tx.BeginStatement(0)
+	tx.UseTable(oldDef.ID, "public", "users", qpIdent("public", "users"))
+	for i := range rows {
+		email := fmt.Sprintf("%0*d", emailLen, i)
+		r := qpMustRow(t, tbl, types.Int64Value(int64(i)), types.StringValue(email))
+		if err := rowwrite.Apply(tx, stmt, &tbl, "INSERT", rowwrite.Change{New: &r}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req, _, err := tx.Request()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = tx.Close()
+
+	staged := oldDef.Clone()
+	uid, err := staged.AddUnique("u_email", []catalog.ColumnID{2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged.Uniques[0].Stage = catalog.StageWriteOnly
+	staged.PendingDDL = []catalog.PendingDDL{catalog.PendingAddUnique{
+		Header:       catalog.PendingDDLHeader{JobID: qpJobID(t, 24), Stage: catalog.StageWriteOnly, StopSeq: 1},
+		ConstraintID: uid,
+	}}
+	stagedLSN := qpCommitRaw(t, p, commitrequest.Request{
+		Snapshot:           catLSN,
+		BaseCatalogVersion: ids.CatalogVersion(catLSN),
+		Mutations:          []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(staged.ID), Value: qpMustEncodeDesc(t, staged)}},
+		CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
+	})
+
+	for round := range rounds {
+		req, err = p.buildAgain(t.Context(), tx, req, stagedLSN)
+		if err != nil {
+			t.Fatalf("buildAgain %d: %v", round, err)
+		}
+		var probed int64
+		for _, r := range req.RebuildReads.Ranges {
+			probed += account.RangeReadSize(r.Lower, r.Upper)
+		}
+		// The rounds together pass the limit, and each round alone does not.
+		if probed >= account.ReadRecordMax/2 || probed*rounds <= account.ReadRecordMax {
+			t.Fatalf("buildAgain %d probed %d bytes, which does not test the limit", round, probed)
+		}
+		if err := tx.Recount(); err != nil {
+			t.Fatalf("Recount after buildAgain %d: %v", round, err)
+		}
 	}
 }
 

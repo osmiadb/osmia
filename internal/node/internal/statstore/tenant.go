@@ -3,7 +3,6 @@ package statstore
 import (
 	"bytes"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -99,11 +98,6 @@ func (tenantChunkIdle) tenantChunkState()     {}
 func (tenantChunkBuilding) tenantChunkState() {}
 func (tenantChunkInFlight) tenantChunkState() {}
 
-type tenantRetiredFlush struct {
-	appliedLSN logentry.LSN
-	deltas     map[tenantDeltaKey]keyspace.TenantStatsValue
-}
-
 type tenantPeriodSet struct {
 	known     map[keyspace.Tenant]struct{}
 	persisted map[keyspace.Tenant]struct{}
@@ -115,22 +109,15 @@ type purgeRecord struct {
 }
 
 type tenantLeaderTerm struct {
-	id             termID
-	loaded         bool
-	nextFlush      time.Time
-	pending        map[tenantDeltaKey]keyspace.TenantStatsValue
-	pendingBytes   int64
-	swapped        []tenantDeltaItem
-	chunk          tenantChunkState
-	tenants        map[ids.StatsPeriodStart]*tenantPeriodSet
-	periodBytes    map[ids.StatsPeriodStart]int64
-	persistedBytes int64
-	minVisible     opt.Val[ids.StatsPeriodStart]
-	needEvict      bool
-	diskFullPeriod opt.Val[ids.StatsPeriodStart]
-	diskFullCut    ids.StatsPeriodStart
-	purgedAt       map[keyspace.Tenant]purgeRecord
+	termBase
+	pending  map[tenantDeltaKey]keyspace.TenantStatsValue
+	swapped  []tenantDeltaItem
+	chunk    tenantChunkState
+	tenants  map[ids.StatsPeriodStart]*tenantPeriodSet
+	purgedAt map[keyspace.Tenant]purgeRecord
 }
+
+func (t *tenantLeaderTerm) base() *termBase { return &t.termBase }
 
 func (t *tenantLeaderTerm) periodSetOf(p ids.StatsPeriodStart) *tenantPeriodSet {
 	ps := t.tenants[p]
@@ -156,12 +143,6 @@ func (t *tenantLeaderTerm) addPendingLocked(k tenantDeltaKey, delta keyspace.Ten
 	}
 	t.pending[k] = delta
 	t.pendingBytes += approxTenantKeyBytes(k) + tenantValueBytes
-}
-
-func (t *tenantLeaderTerm) noteDiskFullLocked(curPeriod ids.StatsPeriodStart) {
-	if dfp, ok := t.diskFullPeriod.Get(); !ok || curPeriod < dfp {
-		t.diskFullPeriod = opt.Some(curPeriod)
-	}
 }
 
 func (t *tenantLeaderTerm) discardFinishedLocked(curPeriod ids.StatsPeriodStart) {
@@ -209,24 +190,6 @@ func (t *tenantLeaderTerm) discardBeforeLocked(minVis ids.StatsPeriodStart) {
 			delete(t.tenants, p)
 		}
 	}
-}
-
-func (t *tenantLeaderTerm) advanceMinVisibleLocked(minVis opt.Val[ids.StatsPeriodStart]) {
-	mv, ok := minVis.Get()
-	if !ok {
-		return
-	}
-	if cur, hasCur := t.minVisible.Get(); !hasCur || mv > cur {
-		t.minVisible = opt.Some(mv)
-		t.discardBeforeLocked(mv)
-	}
-}
-
-func (t *tenantLeaderTerm) isHiddenLocked(p ids.StatsPeriodStart) bool {
-	if mv, ok := t.minVisible.Get(); ok && p < mv {
-		return true
-	}
-	return p < t.diskFullCut
 }
 
 func (t *tenantLeaderTerm) activePeriodsLocked() map[ids.StatsPeriodStart]bool {
@@ -393,74 +356,18 @@ func (t *tenantLeaderTerm) unsavedBytesLocked() int64 {
 }
 
 type tenantShardState struct {
-	cfg       ShardConfig
-	clk       clock.Clock
-	diskState func() diskmon.TransitionGen
-
-	mu          sync.Mutex
-	disk        diskmon.TransitionGen
-	nextTermID  termID
-	nextFlushID flushID
-	nextPinID   pinID
-	term        opt.Val[tenantLeaderTerm]
-	retired     []tenantRetiredFlush
-	readers     []readerPin
+	shardCore[tenantLeaderTerm, *tenantLeaderTerm, tenantDeltaKey, keyspace.TenantStatsValue]
 }
 
 func newTenantShardState(cfg ShardConfig, clk clock.Clock, diskState func() diskmon.TransitionGen) *tenantShardState {
 	return &tenantShardState{
-		cfg:       cfg,
-		clk:       clk,
-		diskState: diskState,
+		shardCore: shardCore[tenantLeaderTerm, *tenantLeaderTerm, tenantDeltaKey, keyspace.TenantStatsValue]{
+			cfg:       cfg,
+			clk:       clk,
+			diskState: diskState,
+			label:     "tenant_stats",
+		},
 	}
-}
-
-func (s *tenantShardState) observeDiskLocked(gen diskmon.TransitionGen) bool {
-	if gen <= s.disk {
-		return false
-	}
-	s.disk = gen
-	return true
-}
-
-func (s *tenantShardState) withTerm(fn func(*tenantLeaderTerm)) bool {
-	t, ok := s.term.Get()
-	if !ok {
-		return false
-	}
-	fn(&t)
-	s.term = opt.Some(t)
-	return true
-}
-
-func (s *tenantShardState) withTermID(tid termID, fn func(*tenantLeaderTerm)) bool {
-	t, ok := s.term.Get()
-	if !ok || t.id != tid {
-		return false
-	}
-	fn(&t)
-	s.term = opt.Some(t)
-	return true
-}
-
-func (s *tenantShardState) isCurrentTerm(tid termID) bool {
-	s.mu.Lock()
-	t, ok := s.term.Get()
-	s.mu.Unlock()
-	return ok && t.id == tid
-}
-
-func (s *tenantShardState) now() time.Time {
-	if s.cfg.LeaderTime != nil {
-		if t := s.cfg.LeaderTime(); !t.IsZero() {
-			return t
-		}
-	}
-	return s.clk.Now()
-}
-
-func (s *tenantShardState) currentPeriod() ids.StatsPeriodStart {
-	return ids.StatsPeriodStartOf(ids.EpochMicrosOf(s.now()))
 }
 
 func (s *tenantShardState) onBecameLeader() {
@@ -472,45 +379,19 @@ func (s *tenantShardState) onBecameLeader() {
 	// The first flush waits a full interval, so becoming leader adds no commit
 	// to the Journal by itself.
 	t := tenantLeaderTerm{
-		id:          s.nextTermID,
-		nextFlush:   s.clk.Now().Add(FlushInterval),
-		pending:     make(map[tenantDeltaKey]keyspace.TenantStatsValue),
-		chunk:       tenantChunkIdle{},
-		tenants:     make(map[ids.StatsPeriodStart]*tenantPeriodSet),
-		periodBytes: make(map[ids.StatsPeriodStart]int64),
-		purgedAt:    make(map[keyspace.Tenant]purgeRecord),
-	}
-	if s.disk.Full() {
-		t.diskFullPeriod = opt.Some(curPeriod)
-		t.diskFullCut = curPeriod
+		termBase: newTermBase(s.nextTermID, s.clk.Now().Add(FlushInterval), s.disk.Full(), curPeriod),
+		pending:  make(map[tenantDeltaKey]keyspace.TenantStatsValue),
+		chunk:    tenantChunkIdle{},
+		tenants:  make(map[ids.StatsPeriodStart]*tenantPeriodSet),
+		purgedAt: make(map[keyspace.Tenant]purgeRecord),
 	}
 	s.term = opt.Some(t)
 	s.mu.Unlock()
 }
 
-func (s *tenantShardState) onSteppedDown() {
-	s.mu.Lock()
-	s.term = opt.None[tenantLeaderTerm]()
-	s.mu.Unlock()
-}
-
 func (s *tenantShardState) onDiskTransition(gen diskmon.TransitionGen) {
-	curPeriod := s.currentPeriod()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.observeDiskLocked(gen) {
-		return
-	}
-	s.withTerm(func(t *tenantLeaderTerm) {
-		if gen.Full() {
-			t.noteDiskFullLocked(curPeriod)
-			t.discardFinishedLocked(curPeriod)
-			return
-		}
-		if dfp, ok := t.diskFullPeriod.Get(); ok && curPeriod > dfp {
-			t.discardFinishedLocked(curPeriod)
-		}
-		t.diskFullPeriod = opt.None[ids.StatsPeriodStart]()
+	s.shardCore.onDiskTransition(gen, func(t *tenantLeaderTerm, curPeriod ids.StatsPeriodStart) {
+		t.discardFinishedLocked(curPeriod)
 	})
 }
 
@@ -739,7 +620,7 @@ func (s *tenantShardState) preApplyEntry(lsn logentry.LSN, muts []logentry.Mutat
 			t.recordPurgeLocked(tn, lsn, now)
 		}
 		if f, ok := t.chunk.(tenantChunkInFlight); ok && matchesFlushMutations(f.puts, muts) {
-			s.retired = append(s.retired, tenantRetiredFlush{
+			s.retired = append(s.retired, retiredFlush[tenantDeltaKey, keyspace.TenantStatsValue]{
 				appliedLSN: lsn,
 				deltas:     f.deltas,
 			})
@@ -747,21 +628,6 @@ func (s *tenantShardState) preApplyEntry(lsn logentry.LSN, muts []logentry.Mutat
 		}
 	})
 	s.pruneRetiredLocked(applied)
-}
-
-func (s *tenantShardState) pruneRetiredLocked(applied logentry.LSN) {
-	if len(s.retired) == 0 {
-		return
-	}
-	minFloor := applied
-	for _, pin := range s.readers {
-		if pin.floorLSN < minFloor {
-			minFloor = pin.floorLSN
-		}
-	}
-	s.retired = slices.DeleteFunc(s.retired, func(r tenantRetiredFlush) bool {
-		return r.appliedLSN <= minFloor
-	})
 }
 
 func (s *tenantShardState) metricsSnapshot() (metrics.TenantStats, bool) {

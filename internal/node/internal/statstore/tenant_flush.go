@@ -6,97 +6,52 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
-	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 func (s *tenantShardState) flushStep(ctx context.Context) (background.Next, error) {
-	now := s.clk.Now()
-	defaultTick := background.Next{At: now.Add(FlushInterval)}
-	s.mu.Lock()
-	t, ok := s.term.Get()
-	if !ok {
-		s.mu.Unlock()
-		return defaultTick, nil
-	}
-	tid := t.id
-	loaded := t.loaded
-	s.mu.Unlock()
-
-	curPeriod := s.currentPeriod()
-	if !loaded {
-		view, err := s.cfg.OpenView()
-		if err != nil {
-			return defaultTick, err
-		}
-		stale, lerr := s.ensureLoadedFromView(tid, view, curPeriod)
-		lerr = errors.Join(lerr, view.Close())
-		if lerr != nil {
-			return defaultTick, lerr
-		}
-		if stale {
-			return background.Next{More: true}, nil
-		}
-	}
-
-	var (
-		batch    []tenantDeltaItem
-		fid      opt.Val[flushID]
-		doEvict  bool
-		skipTick bool
-		nextTick = defaultTick
-		encErr   error
-	)
-	s.mu.Lock()
-	valid := s.withTermID(tid, func(t *tenantLeaderTerm) {
-		if s.disk.Full() {
-			if curPeriod > t.diskFullCut {
-				t.discardFinishedLocked(curPeriod)
+	var batch []tenantDeltaItem
+	return s.runFlushStep(ctx, flushStepHooks[tenantLeaderTerm]{
+		load: s.ensureLoadedFromView,
+		discardOld: func(t *tenantLeaderTerm, curPeriod ids.StatsPeriodStart) {
+			t.discardFinishedLocked(curPeriod)
+		},
+		trySwapAndTake: func(t *tenantLeaderTerm, now time.Time, doSwap bool) (opt.Val[flushID], bool, error) {
+			if _, idle := t.chunk.(tenantChunkIdle); !idle {
+				return opt.None[flushID](), false, nil
 			}
-			skipTick = true
-			return
-		}
-		if _, idle := t.chunk.(tenantChunkIdle); !idle {
-			nextTick = nextIdleTick(now, t.nextFlush)
-			skipTick = true
-			return
-		}
-		if len(t.swapped) == 0 && !now.Before(t.nextFlush) {
-			if len(t.pending) > 0 {
-				items := make([]tenantDeltaItem, 0, len(t.pending))
-				for k, val := range t.pending {
-					enc, err := keyspace.EncodeTenantStatsRowKey(k.toRow())
-					if err != nil {
-						encErr = err
-						return
+			if len(t.swapped) == 0 && doSwap {
+				if len(t.pending) > 0 {
+					items := make([]tenantDeltaItem, 0, len(t.pending))
+					for k, val := range t.pending {
+						enc, err := keyspace.EncodeTenantStatsRowKey(k.toRow())
+						if err != nil {
+							return opt.None[flushID](), true, err
+						}
+						items = append(items, tenantDeltaItem{key: k, rawKey: enc, val: val})
 					}
-					items = append(items, tenantDeltaItem{key: k, rawKey: enc, val: val})
+					clear(t.pending)
+					t.pendingBytes = 0
+					slices.SortFunc(items, func(a, b tenantDeltaItem) int {
+						return bytes.Compare(a.rawKey, b.rawKey)
+					})
+					t.swapped = items
 				}
-				clear(t.pending)
-				t.pendingBytes = 0
-				slices.SortFunc(items, func(a, b tenantDeltaItem) int {
-					return bytes.Compare(a.rawKey, b.rawKey)
-				})
-				t.swapped = items
+				t.nextFlush = now.Add(FlushInterval)
+				t.prunePurgedLocked(now)
 			}
-			t.nextFlush = now.Add(FlushInterval)
-			t.prunePurgedLocked(now)
-		}
-		if t.hasEvictableLocked(curPeriod) {
-			t.needEvict = true
-		}
-		nextTick = nextIdleTick(now, t.nextFlush)
-		if len(t.swapped) > 0 {
+			if len(t.swapped) == 0 {
+				return opt.None[flushID](), true, nil
+			}
 			takeN := min(len(t.swapped), FlushMaxKeys)
 			batch = slices.Clone(t.swapped[:takeN])
 			if takeN == len(t.swapped) {
@@ -106,29 +61,14 @@ func (s *tenantShardState) flushStep(ctx context.Context) (background.Next, erro
 			}
 			s.nextFlushID++
 			id := s.nextFlushID
-			fid = opt.Some(id)
 			t.chunk = tenantChunkBuilding{id: id, items: batch}
-			return
-		}
-		if t.needEvict {
-			doEvict = true
-		}
+			return opt.Some(id), true, nil
+		},
+		flushChunk: func(ctx context.Context, tid termID, fid flushID, nextTick background.Next) (background.Next, error) {
+			return s.flushOneChunk(ctx, tid, fid, batch, nextTick)
+		},
+		evict: s.evictStep,
 	})
-	s.mu.Unlock()
-
-	if encErr != nil {
-		return nextTick, encErr
-	}
-	if !valid || skipTick {
-		return nextTick, nil
-	}
-	if id, ok := fid.Get(); ok {
-		return s.flushOneChunk(ctx, tid, id, batch, nextTick)
-	}
-	if doEvict {
-		return s.evictStep(ctx, tid, nextTick)
-	}
-	return nextTick, nil
 }
 
 type tenantFlushPlan struct {
@@ -171,7 +111,7 @@ func (s *tenantShardState) flushOneChunk(ctx context.Context, tid termID, fid fl
 	}
 	if len(plan.putByKey) == 0 {
 		s.finishEmptyFlush(tid, fid, plan)
-		return s.nextAfterFlush(tid, nextTick), nil
+		return s.nextAfterFlush(tid, nextTick, func(t *tenantLeaderTerm) bool { return len(t.swapped) > 0 }), nil
 	}
 
 	switch s.transitionBuildingToInFlight(tid, fid, batch, plan) {
@@ -185,31 +125,23 @@ func (s *tenantShardState) flushOneChunk(ctx context.Context, tid termID, fid fl
 	reads, writes, muts := buildTenantFlushCommitOps(plan)
 	aborted, err := s.commitOps(ctx, tid, plan.snapLSN, plan.catVer, reads, writes, muts)
 	if aborted || err != nil {
-		return s.handleFlushFailure(ctx, tid, fid, aborted, err, nextTick)
+		return s.handleFlushFailure(ctx, tid, fid, aborted, err, nextTick, s.mergeInFlightBack)
 	}
 
 	s.applyFlushSuccess(tid, plan)
 	if testport.Enabled {
 		testport.Scene(testport.TenantStatsFlushed)
 	}
-	return s.nextAfterFlush(tid, nextTick), nil
+	return s.nextAfterFlush(tid, nextTick, func(t *tenantLeaderTerm) bool { return len(t.swapped) > 0 }), nil
 }
 
 func (s *tenantShardState) planFlushChunk(tid termID, fid flushID, view View, batch []tenantDeltaItem) (tenantFlushPlan, error) {
 	snapLSN := view.LSN()
 	catVer := view.CatalogVersion()
 	minVisKey := keyspace.TenantStatsMinVisiblePeriodKey()
-	minVisRaw, hasMinVis, err := view.Get(minVisKey)
+	minVis, err := loadMinVisible(view, minVisKey)
 	if err != nil {
 		return tenantFlushPlan{}, err
-	}
-	var minVis opt.Val[ids.StatsPeriodStart]
-	if hasMinVis {
-		mv, derr := keyspace.DecodeStatsPeriodValue(minVisRaw)
-		if derr != nil {
-			return tenantFlushPlan{}, derr
-		}
-		minVis = opt.Some(mv)
 	}
 
 	s.mu.Lock()
@@ -445,7 +377,7 @@ func (s *tenantShardState) finishEmptyFlush(tid termID, fid flushID, plan tenant
 		if !ok || cb.id != fid {
 			return
 		}
-		t.advanceMinVisibleLocked(plan.minVis)
+		t.advanceMinVisibleLocked(plan.minVis, t.discardBeforeLocked)
 		if excess := filterLiveFromBuilding(t, cb, plan.excess); len(excess) > 0 {
 			t.swapped = append(slices.Clone(excess), t.swapped...)
 		}
@@ -465,7 +397,7 @@ func (s *tenantShardState) transitionBuildingToInFlight(tid termID, fid flushID,
 			return
 		}
 		live := filterLiveFromBuilding(t, cb, batch)
-		t.advanceMinVisibleLocked(plan.minVis)
+		t.advanceMinVisibleLocked(plan.minVis, t.discardBeforeLocked)
 		if s.disk.Full() {
 			if curPeriod > t.diskFullCut {
 				t.discardFinishedLocked(curPeriod)
@@ -515,8 +447,7 @@ func (s *tenantShardState) applyFlushSuccess(tid termID, plan tenantFlushPlan) {
 	s.mu.Lock()
 	s.withTermID(tid, func(t *tenantLeaderTerm) {
 		for p, d := range plan.deltaBytes {
-			t.periodBytes[p] += d
-			t.persistedBytes += d
+			t.addPeriodBytesLocked(p, d)
 		}
 		for p, tns := range plan.addedTenants {
 			ps := t.periodSetOf(p)
@@ -530,67 +461,6 @@ func (s *tenantShardState) applyFlushSuccess(tid termID, plan tenantFlushPlan) {
 		}
 	})
 	s.mu.Unlock()
-}
-
-func (s *tenantShardState) commitOps(ctx context.Context, tid termID, snapLSN, catVer logentry.LSN, reads, writes []commitrequest.Range, muts []logentry.Mutation) (aborted bool, err error) {
-	_, err = (shardcommit.Committer{
-		Leading: func() (shardcommit.Leader, error) {
-			if !s.isCurrentTerm(tid) {
-				return nil, dberr.New(reasons.LeaderUnavailable, "the tenant_stats leadership term ended")
-			}
-			return s.cfg.Leading()
-		},
-		Build: func(context.Context) (commitrequest.Request, error) {
-			return commitrequest.Request{
-				Snapshot:           snapLSN,
-				Reads:              reads,
-				Writes:             writes,
-				Mutations:          muts,
-				BaseCatalogVersion: ids.CatalogVersion(catVer),
-				DiskFullPolicy:     commitrequest.DiskFullRejectClient,
-			}, nil
-		},
-		Committed: func(ctx context.Context, ans commitrequest.Answer) error {
-			return s.waitApplied(ctx, ans.LSN)
-		},
-		Unknown:      shardcommit.UnknownErr,
-		BeforeCommit: s.cfg.BeforeCommit,
-	}).CommitOnce(ctx, shardcommit.SingleShot{
-		OnAborted: func(commitrequest.Answer) error {
-			aborted = true
-			return nil
-		},
-		OnBuildAgain: func(context.Context, commitrequest.Answer) error {
-			aborted = true
-			return nil
-		},
-	})
-	return aborted, err
-}
-
-func (s *tenantShardState) handleFlushFailure(ctx context.Context, tid termID, fid flushID, aborted bool, err error, nextTick background.Next) (background.Next, error) {
-	curPeriod := s.currentPeriod()
-	errIsDiskFull := false
-	if !aborted {
-		switch classifyCommitErr(ctx, err) {
-		case commitErrDiskFull:
-			errIsDiskFull = true
-		case commitErrLeaderUnavailable:
-			s.mergeInFlightBack(tid, fid, curPeriod, false)
-			return nextTick, nil
-		case commitErrUnknown:
-			return nextTick, nil
-		case commitErrCanceled:
-			return nextTick, ctx.Err()
-		case commitErrFatal:
-			return nextTick, err
-		}
-	}
-	isDiskFull := s.mergeInFlightBack(tid, fid, curPeriod, errIsDiskFull)
-	if isDiskFull {
-		return nextTick, nil
-	}
-	return background.Next{More: true}, nil
 }
 
 func (s *tenantShardState) mergeInFlightBack(tid termID, fid flushID, curPeriod ids.StatsPeriodStart, errIsDiskFull bool) bool {
@@ -611,32 +481,4 @@ func (s *tenantShardState) mergeInFlightBack(tid termID, fid flushID, curPeriod 
 	})
 	s.mu.Unlock()
 	return isDiskFull
-}
-
-func (s *tenantShardState) nextAfterFlush(tid termID, nextTick background.Next) background.Next {
-	s.mu.Lock()
-	var more bool
-	if t, ok := s.term.Get(); ok && t.id == tid {
-		more = len(t.swapped) > 0 || t.needEvict
-	}
-	s.mu.Unlock()
-	if more {
-		return background.Next{More: true}
-	}
-	return nextTick
-}
-
-func (s *tenantShardState) waitApplied(ctx context.Context, lsn logentry.LSN) error {
-	var stopped <-chan struct{}
-	if s.cfg.Stopped != nil {
-		stopped = s.cfg.Stopped()
-	}
-	select {
-	case <-s.cfg.WaitApplied(lsn):
-		return nil
-	case <-stopped:
-		return dberr.New(reasons.CommitResultUnknown, "the shard stopped while waiting for a tenant_stats commit to apply")
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }

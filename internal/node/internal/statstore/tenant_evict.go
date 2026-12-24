@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"slices"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -18,17 +17,9 @@ import (
 
 func (s *tenantShardState) ensureLoadedFromView(tid termID, view View, curPeriod ids.StatsPeriodStart) (stale bool, err error) {
 	minVisKey := keyspace.TenantStatsMinVisiblePeriodKey()
-	minVisRaw, hasMinVis, err := view.Get(minVisKey)
+	minVis, err := loadMinVisible(view, minVisKey)
 	if err != nil {
 		return false, err
-	}
-	var minVis opt.Val[ids.StatsPeriodStart]
-	if hasMinVis {
-		mv, derr := keyspace.DecodeStatsPeriodValue(minVisRaw)
-		if derr != nil {
-			return false, derr
-		}
-		minVis = opt.Some(mv)
 	}
 	mv, hasMV := minVis.Get()
 	periodBytes := make(map[ids.StatsPeriodStart]int64)
@@ -86,69 +77,6 @@ func (s *tenantShardState) ensureLoadedFromView(tid termID, view View, curPeriod
 	return !matched, nil
 }
 
-func (t *tenantLeaderTerm) computeEvictionTargetLocked(curPeriod ids.StatsPeriodStart) opt.Val[ids.StatsPeriodStart] {
-	if len(t.periodBytes) == 0 {
-		return opt.None[ids.StatsPeriodStart]()
-	}
-	periods := make([]ids.StatsPeriodStart, 0, len(t.periodBytes))
-	newest := curPeriod
-	for p := range t.periodBytes {
-		periods = append(periods, p)
-		if p > newest {
-			newest = p
-		}
-	}
-	slices.Sort(periods)
-
-	target := t.minVisible
-	remaining := t.persistedBytes
-	retMicros := RetentionPeriod.Microseconds()
-
-	for _, p := range periods {
-		if p >= curPeriod {
-			break
-		}
-		if cur, hasCur := target.Get(); hasCur && p < cur {
-			remaining -= t.periodBytes[p]
-			continue
-		}
-		ageExpired := int64(newest-p) > retMicros
-		overCap := remaining > MaxBytesPerShard
-		if !ageExpired && !overCap {
-			continue
-		}
-		target = opt.Some(p + ids.StatsPeriodStart(ids.StatsPeriodMicros))
-		remaining -= t.periodBytes[p]
-	}
-	cand, hasTarget := target.Get()
-	if !hasTarget {
-		return opt.None[ids.StatsPeriodStart]()
-	}
-	if cur, hasCur := t.minVisible.Get(); hasCur && cand <= cur {
-		return opt.None[ids.StatsPeriodStart]()
-	}
-	return opt.Some(cand)
-}
-
-func (t *tenantLeaderTerm) hasEvictableLocked(curPeriod ids.StatsPeriodStart) bool {
-	return t.computeEvictionTargetLocked(curPeriod).IsSome()
-}
-
-func (s *tenantShardState) handleEvictErr(ctx context.Context, aborted bool, err error, nextTick background.Next) (background.Next, error) {
-	if aborted {
-		return background.Next{More: true}, nil
-	}
-	switch classifyCommitErr(ctx, err) {
-	case commitErrDiskFull, commitErrLeaderUnavailable, commitErrUnknown:
-		return nextTick, nil
-	case commitErrCanceled:
-		return nextTick, ctx.Err()
-	case commitErrFatal:
-		return nextTick, err
-	}
-	return nextTick, err
-}
-
 var (
 	errTenantSeekJump  = errors.New("seek jump past tenant stats mark")
 	errTenantEvictFull = errors.New("reached tenant eviction chunk limit")
@@ -163,17 +91,9 @@ func (s *tenantShardState) evictStep(ctx context.Context, tid termID, nextTick b
 	snapLSN := view.LSN()
 	catVer := view.CatalogVersion()
 	minVisKey := keyspace.TenantStatsMinVisiblePeriodKey()
-	minVisRaw, hasMinVis, err := view.Get(minVisKey)
+	viewMinVis, err := loadMinVisible(view, minVisKey)
 	if err != nil {
 		return nextTick, errors.Join(err, view.Close())
-	}
-	var viewMinVis opt.Val[ids.StatsPeriodStart]
-	if hasMinVis {
-		mv, derr := keyspace.DecodeStatsPeriodValue(minVisRaw)
-		if derr != nil {
-			return nextTick, errors.Join(derr, view.Close())
-		}
-		viewMinVis = opt.Some(mv)
 	}
 
 	s.mu.Lock()
@@ -182,7 +102,7 @@ func (s *tenantShardState) evictStep(ctx context.Context, tid termID, nextTick b
 		curMinVis    opt.Val[ids.StatsPeriodStart]
 	)
 	matched := s.withTermID(tid, func(t *tenantLeaderTerm) {
-		t.advanceMinVisibleLocked(viewMinVis)
+		t.advanceMinVisibleLocked(viewMinVis, t.discardBeforeLocked)
 		targetMinVis = t.computeEvictionTargetLocked(curPeriod)
 		curMinVis = t.minVisible
 	})
@@ -212,7 +132,7 @@ func (s *tenantShardState) evictStep(ctx context.Context, tid termID, nextTick b
 		afterPeriod := s.currentPeriod()
 		s.mu.Lock()
 		s.withTermID(tid, func(t *tenantLeaderTerm) {
-			t.advanceMinVisibleLocked(opt.Some(target))
+			t.advanceMinVisibleLocked(opt.Some(target), t.discardBeforeLocked)
 			t.needEvict = true
 			t.pruneTenantsLocked(afterPeriod)
 		})
@@ -329,19 +249,7 @@ func (s *tenantShardState) evictStep(ctx context.Context, tid termID, nextTick b
 	var more bool
 	s.withTermID(tid, func(t *tenantLeaderTerm) {
 		for _, d := range dels {
-			if cur, ok := t.periodBytes[d.period]; ok {
-				next := cur - d.bytes
-				if next <= 0 {
-					delete(t.periodBytes, d.period)
-					t.persistedBytes -= cur
-				} else {
-					t.periodBytes[d.period] = next
-					t.persistedBytes -= d.bytes
-				}
-			}
-		}
-		if t.persistedBytes < 0 {
-			t.persistedBytes = 0
+			t.addPeriodBytesLocked(d.period, -d.bytes)
 		}
 		more = len(dels) == EvictMaxKeys || t.hasEvictableLocked(afterPeriod)
 		t.needEvict = more

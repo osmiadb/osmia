@@ -190,4 +190,6 @@ const (
 	CompletedEventEvictedAge       = "completed_event_evicted_age"
 	StatementStatsFlushed          = "statement_stats_flushed"
 	StatementStatsOverflowOther    = "statement_stats_overflow_other"
+	TenantStatsFlushed             = "tenant_stats_flushed"
+	TenantStatsOverflowOther       = "tenant_stats_overflow_other"
 )

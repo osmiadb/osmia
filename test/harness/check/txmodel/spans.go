@@ -63,11 +63,11 @@ func TenantSpans(layout sqlmodel.TenantLayout, t *catalog.Table, tn string) ([]k
 }
 
 // purgeSpans returns the ranges of the keys that PURGE TENANT of the tenant
-// tn deletes on the state of the batch: the idempotency keys of the tenant,
-// and of each table whose tenant column has the tenant type of tn, in the
-// order of the object IDs of the tables, the rows of the tenant with their
-// entries, and the counters of the tenant of its AUTO_INCREMENT columns and
-// of its row IDs.
+// tn deletes on the state of the batch: the idempotency keys and tenant_stats
+// rows of the tenant, and of each table whose tenant column has the tenant
+// type of tn, in the order of the object IDs of the tables, the rows of the
+// tenant with their entries, and the counters of the tenant of its
+// AUTO_INCREMENT columns and of its row IDs.
 func (b *BatchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 	scope := b.model.layout.Keyspace(tn).Scope()
 	typeID := b.model.layout.TypeOf(tn)
@@ -75,7 +75,11 @@ func (b *BatchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 	if err != nil {
 		return nil, err
 	}
-	spans := []keyspace.Span{idempotency}
+	tenantStats, err := keyspace.TenantStatsSpan(scope)
+	if err != nil {
+		return nil, err
+	}
+	spans := []keyspace.Span{idempotency, tenantStats}
 	for _, id := range slices.Sorted(maps.Keys(b.model.tables)) {
 		t := b.model.tables[id]
 		if !t.HasTenant() || t.TenantTypeID() != typeID {

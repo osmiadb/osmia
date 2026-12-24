@@ -121,8 +121,8 @@ func TestPurgeTenantBuildsTheSpansOfItsTenantInEachTableWithATenantColumn(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(spans) != 7 {
-		t.Fatalf("PURGE TENANT built %d spans, want 7: the idempotency keys, plus table_row, row_id_map, and row_id_counter for each of the two tenanted tables", len(spans))
+	if len(spans) != 8 {
+		t.Fatalf("PURGE TENANT built %d spans, want 8: the idempotency keys, tenant_stats, plus table_row, row_id_map, and row_id_counter for each of the two tenanted tables", len(spans))
 	}
 	idempotency, err := keyspace.IdempotencyKeySpan(keyspace.ForTenant(typestest.TenantTypeID, "7").Scope())
 	if err != nil {
@@ -130,6 +130,13 @@ func TestPurgeTenantBuildsTheSpansOfItsTenantInEachTableWithATenantColumn(t *tes
 	}
 	if !bytes.Equal(spans[0].Start, idempotency.Start) || !bytes.Equal(spans[0].End, idempotency.End) {
 		t.Errorf("the first span is [%x, %x), want the idempotency keys of the tenant [%x, %x)", spans[0].Start, spans[0].End, idempotency.Start, idempotency.End)
+	}
+	tenantStats, err := keyspace.TenantStatsSpan(keyspace.ForTenant(typestest.TenantTypeID, "7").Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(spans[1].Start, tenantStats.Start) || !bytes.Equal(spans[1].End, tenantStats.End) {
+		t.Errorf("the second span is [%x, %x), want the tenant_stats keys of the tenant [%x, %x)", spans[1].Start, spans[1].End, tenantStats.Start, tenantStats.End)
 	}
 	holds := func(key []byte) bool {
 		return slices.ContainsFunc(spans, func(s keyspace.Span) bool { return s.Contains(key) })

@@ -322,21 +322,19 @@ func TestAuthM30CrossRestoreQuiesceAndAuthSync(t *testing.T) {
 		t.Fatalf("expected startup JWKS fetch while quiesced (before=%d after=%d)", reqsBefore, srvOld.Requests())
 	}
 
-	// Advance clock across multiple cron minutes while quiesced: zero autonomous transitions.
+	// Advance clock across multiple cron minutes while quiesced; verify zero
+	// autonomous transitions after auth sync completes, then confirm the schedule
+	// fires once background work resumes.
 	readSchCounts := func() (pending, skipped uint64) {
 		rows := rAdmin.queryNotRecorded(t, "", "SELECT pending_count, skipped_count FROM system.schedule_stats WHERE schedule_name = 'sch'")
-		if len(rows) == 0 {
-			return 0, 0
+		if len(rows) != 1 || len(rows[0].GetValues()) != 2 {
+			t.Fatalf("system.schedule_stats(sch) = %v, want 1 row with 2 columns", rows)
 		}
 		vs := rows[0].GetValues()
 		return vs[0].GetUint64Value(), vs[1].GetUint64Value()
 	}
 	basePending, baseSkipped := readSchCounts()
 	askR(`{"op":"clock","name":"` + faultOSClock + `","set":"` + rNow.Add(5*time.Minute).UTC().Format(time.RFC3339) + `"}`)
-	afterPending, afterSkipped := readSchCounts()
-	if afterPending != basePending || afterSkipped != baseSkipped {
-		t.Fatalf("schedule transitioned while quiesced: before=(%d,%d) after=(%d,%d)", basePending, baseSkipped, afterPending, afterSkipped)
-	}
 
 	// Replace non-admin tokens and issuers via osmia auth sync while still quiesced.
 	manifest := fmt.Sprintf(`version = 1
@@ -382,6 +380,19 @@ roles = ["r_ops"]
 	if finalPending != basePending || finalSkipped != baseSkipped {
 		t.Fatalf("schedule transitioned before RESUME BACKGROUND: before=(%d,%d) after=(%d,%d)", basePending, baseSkipped, finalPending, finalSkipped)
 	}
+
+	// Positive control: once background work resumes and the next cron minute
+	// passes, the schedule transitions autonomously.
+	controlled(t, rAdmin, "RESUME BACKGROUND", true)
+	waitServerBackgroundPausedBearer(t, rSrv, rAdmin, adminTok, false)
+	askR(`{"op":"clock","name":"` + faultOSClock + `","set":"` + rNow.Add(6*time.Minute).UTC().Format(time.RFC3339) + `"}`)
+	var resumedPending, resumedSkipped uint64
+	if !procrunner.Until(consumePatience, func() bool {
+		resumedPending, resumedSkipped = readSchCounts()
+		return resumedPending > basePending || resumedSkipped > baseSkipped
+	}) {
+		t.Fatalf("schedule did not transition after RESUME BACKGROUND: base=(%d,%d) got=(%d,%d)", basePending, baseSkipped, resumedPending, resumedSkipped)
+	}
 }
 
 func TestAuthM30CrossPauseResumeBackgroundScopeAndAudit(t *testing.T) {
@@ -390,7 +401,11 @@ func TestAuthM30CrossPauseResumeBackgroundScopeAndAudit(t *testing.T) {
 	key := jwkstest.P256().WithKID("m30bg-1").WithAlg("ES256")
 	jwksSrv := startJWKSServer(t, false, mustEncodeJWKS(t, key.PublicJWK()))
 	s := awaitServer(t, startOsmia(t, []string{"--in-memory", "--data-dir", dir, "--listen", listenAnyPort, "--auth"}, nil))
+	stopped := false
 	defer func() {
+		if stopped {
+			return
+		}
 		if code := s.stop(t); code != 0 {
 			t.Fatalf("server stop exit = %d, want 0", code)
 		}
@@ -443,15 +458,6 @@ func TestAuthM30CrossPauseResumeBackgroundScopeAndAudit(t *testing.T) {
 
 	pauseCl := newBearerClient(t, s, pauseJWT)
 	resumeCl := newBearerClient(t, s, resumeJWT)
-	countAudits := func(iss, sub string) int {
-		n := 0
-		for _, ev := range auditEventsFromLines(t, s.p.logLines()) {
-			if ev["token_issuer_name"] == iss && ev["subject"] == sub {
-				n++
-			}
-		}
-		return n
-	}
 
 	res1, err := pauseCl.db.Control(t.Context(), &osmiav1.ControlRequest{Sql: "PAUSE BACKGROUND"})
 	if err != nil || !res1.GetChanged() {
@@ -470,11 +476,30 @@ func TestAuthM30CrossPauseResumeBackgroundScopeAndAudit(t *testing.T) {
 		t.Fatalf("second RESUME BACKGROUND = (%v, %v), want changed=false", res4, err)
 	}
 
+	// Stop the server before reading logs so stdout is completely drained.
+	stopped = true
+	if code := s.stop(t); code != 0 {
+		t.Fatalf("server stop exit = %d, want 0", code)
+	}
+	audits := auditEventsFromLines(t, s.p.logLines())
+	countAudits := func(iss, sub string) int {
+		n := 0
+		for _, ev := range audits {
+			if ev["token_issuer_name"] == iss && ev["subject"] == sub {
+				n++
+			}
+		}
+		return n
+	}
+
 	if got := countAudits("iss_unscoped", pauseSub); got != 1 {
 		t.Errorf("audit count for (iss_unscoped, %s) = %d, want 1", pauseSub, got)
 	}
 	if got := countAudits("iss_unscoped", resumeSub); got != 1 {
 		t.Errorf("audit count for (iss_unscoped, %s) = %d, want 1", resumeSub, got)
+	}
+	if got := countAudits("iss_bound", "bound-bg-sub"); got != 0 {
+		t.Errorf("audit count for (iss_bound, bound-bg-sub) = %d, want 0", got)
 	}
 }
 
@@ -527,7 +552,8 @@ func TestAuthM30CrossCloneRPCTenantBoundAndUnscoped(t *testing.T) {
 		"exp": now.Add(time.Hour).Unix(),
 	})
 
-	// Tenant-bound admin JWT fails Clone before sending any frame or holding snapshot/WAL floor.
+	// Tenant-bound admin JWT fails Clone with PERMISSION_DENIED and zero frames;
+	// post-RPC checks confirm no stream or pin remains active.
 	boundCl := newBearerClient(t, s, boundJWT)
 	stBad, err := boundCl.db.Clone(t.Context(), &osmiav1.CloneRequest{})
 	frames := 0

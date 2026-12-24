@@ -23,7 +23,7 @@ func runJWTDefectScenario(
 	s Seed,
 	defects []string,
 	scenario func(ctx context.Context, env *jwksFaultEnv, srv *jwkstest.Server, key jwkstest.SigningKey, iss jwksIssuerDef, issID uint64, p0 *serverProcess, admin *serverClient) error,
-) (*Result, int, error) {
+) (result *Result, injected int, err error) {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return nil, 0, err
 	}
@@ -45,7 +45,13 @@ func runJWTDefectScenario(
 	if err != nil {
 		return keepErr(err)
 	}
-	defer func() { _ = srv.Close() }()
+	defer func() {
+		if cerr := srv.Close(); cerr != nil {
+			result = nil
+			injected = 0
+			err = errors.Join(err, cerr)
+		}
+	}()
 
 	env, err := newJWKSFaultEnv(dir, s, defects, res)
 	if err != nil {

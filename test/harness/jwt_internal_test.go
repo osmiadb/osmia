@@ -20,12 +20,8 @@ import (
 	"connectrpc.com/connect/v2"
 
 	"github.com/osmiadb/osmia/internal/fencetoken"
-	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/format/shardmap"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/testkit/jwkstest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness/check"
@@ -84,63 +80,6 @@ func jwtAuthIdentity(spec workload.JWTCallerSpec) authIdentity {
 		roleNames: spec.RoleNames,
 		jwt:       spec.Credential,
 	}
-}
-
-func readIssuerIDs(ctx context.Context, dir, dataDir, removedDir string, seq int) (map[string]uint64, error) {
-	into := filepath.Join(dir, fmt.Sprintf("issuer-readback-%d", seq))
-	defer func() { _ = os.RemoveAll(into) }()
-	mr, err := readMultiCommits(ctx, filepath.Join(dataDir, serverWALDir), removedDir, into)
-	if err != nil {
-		return nil, err
-	}
-	meta := mr.byShard[shardmap.MetaID]
-	if meta == nil {
-		return nil, errors.New("Meta shard missing from WAL readback")
-	}
-	byID := map[uint64]string{}
-	out := map[string]uint64{}
-	for _, cm := range meta.commits {
-		e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
-		if err != nil {
-			return nil, fmt.Errorf("decode Meta entry at LSN %d: %w", cm.LSN, err)
-		}
-		for _, m := range e.Mutations {
-			switch mut := m.(type) {
-			case logentry.TablePut:
-				if !bytes.HasPrefix(mut.Key, keys.Issuer.Tag()) {
-					continue
-				}
-				id, err := catalog.DecodeIssuerKey(mut.Key)
-				if err != nil {
-					return nil, err
-				}
-				rec, err := catalog.DecodeTokenIssuerRecord(mut.Value)
-				if err != nil {
-					return nil, err
-				}
-				if prev, ok := byID[uint64(id)]; ok && prev != rec.Name.String() && out[prev] == uint64(id) {
-					delete(out, prev)
-				}
-				byID[uint64(id)] = rec.Name.String()
-				out[rec.Name.String()] = uint64(id)
-			case logentry.TableDelete:
-				if !bytes.HasPrefix(mut.Key, keys.Issuer.Tag()) {
-					continue
-				}
-				id, err := catalog.DecodeIssuerKey(mut.Key)
-				if err != nil {
-					return nil, err
-				}
-				if prev, ok := byID[uint64(id)]; ok {
-					if out[prev] == uint64(id) {
-						delete(out, prev)
-					}
-					delete(byID, uint64(id))
-				}
-			}
-		}
-	}
-	return out, nil
 }
 
 func openRecordedConsume(ctx context.Context, rec *recorder, worker, life, conn int, c *serverClient, target, tn string, auth authIdentity) (*authSubHandle, error) {

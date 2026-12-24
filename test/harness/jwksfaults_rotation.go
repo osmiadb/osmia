@@ -21,14 +21,14 @@ import (
 // jwksTimeoutAndKeyRotationRun verifies Variant 2: HangUntilCancel triggers
 // the 10s fetch timeout, key rotation (kid_1 -> kid_2) triggers an unknown-kid
 // refresh after cooldown, and a tenant-bound JWT commits FENCE TENANT.
-func jwksTimeoutAndKeyRotationRun(ctx context.Context, dir string, s Seed, defects []string, res *Result) (int, error) {
+func jwksTimeoutAndKeyRotationRun(ctx context.Context, dir string, s Seed, defects []string, res *Result) (injected int, err error) {
 	k1 := jwkstest.P256().WithKID(jwksFaultKid1).WithAlg("ES256")
 	k2 := jwkstest.P256Alt().WithKID(jwksFaultKid2).WithAlg("ES256")
 	srv, err := startJWKSFake(k1.PublicJWK())
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = srv.Close() }()
+	defer func() { err = errors.Join(err, srv.Close()) }()
 
 	env, err := newJWKSFaultEnv(dir, s, defects, res)
 	if err != nil {
@@ -186,13 +186,13 @@ func jwksTimeoutAndKeyRotationRun(ctx context.Context, dir string, s Seed, defec
 // jwksFlappingWithIssuerDDLRun verifies Variant 3: flapping 503 / corrupt-JSON
 // / OK JWKS responses interleave with ALTER/DROP TOKEN ISSUER stream eviction
 // (Transaction and Consume), refused queries, client disconnect, and SIGKILL.
-func jwksFlappingWithIssuerDDLRun(ctx context.Context, dir string, s Seed, defects []string, res *Result) (int, error) {
+func jwksFlappingWithIssuerDDLRun(ctx context.Context, dir string, s Seed, defects []string, res *Result) (injected int, err error) {
 	key := jwkstest.P256().WithKID(jwksFaultKid1).WithAlg("ES256")
 	srv, err := startJWKSFake(key.PublicJWK())
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = srv.Close() }()
+	defer func() { err = errors.Join(err, srv.Close()) }()
 
 	env, err := newJWKSFaultEnv(dir, s, defects, res)
 	if err != nil {

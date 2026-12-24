@@ -352,9 +352,13 @@ func (e *jwksFaultEnv) finalize(ctx context.Context, clean bool) error {
 
 func (e *jwksFaultEnv) lookupIssuerIDs(ctx context.Context) (map[string]uint64, error) {
 	e.seq++
-	into := filepath.Join(e.dir, fmt.Sprintf("jwks-issuer-readback-%d", e.seq))
+	return readIssuerIDs(ctx, e.dir, e.dataDir, e.removedDir, e.seq)
+}
+
+func readIssuerIDs(ctx context.Context, dir, dataDir, removedDir string, seq int) (map[string]uint64, error) {
+	into := filepath.Join(dir, fmt.Sprintf("issuer-readback-%d", seq))
 	defer func() { _ = os.RemoveAll(into) }()
-	mr, err := readMultiCommits(ctx, filepath.Join(e.dataDir, serverWALDir), e.removedDir, into)
+	mr, err := readMultiCommits(ctx, filepath.Join(dataDir, serverWALDir), removedDir, into)
 	if err != nil {
 		return nil, err
 	}
@@ -571,13 +575,13 @@ func jwksSelectOp(tn string, id int64) workload.TxOp {
 // jwksInitialUnavailableRun verifies Variant 0: jwkstest starts with HTTP 503,
 // Stage 9 returns UNAVAILABLE ISSUER_KEYS_UNAVAILABLE quickly (< 10s), then
 // jwkstest flips to OK and retries succeed across a clean child restart.
-func jwksInitialUnavailableRun(ctx context.Context, dir string, s Seed, defects []string, res *Result) (int, error) {
+func jwksInitialUnavailableRun(ctx context.Context, dir string, s Seed, defects []string, res *Result) (injected int, err error) {
 	key := jwkstest.P256().WithKID(jwksFaultKid1).WithAlg("ES256")
 	srv, err := startJWKSFake(key.PublicJWK())
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = srv.Close() }()
+	defer func() { err = errors.Join(err, srv.Close()) }()
 	srv.SetFault(jwkstest.Status(http.StatusServiceUnavailable))
 
 	env, err := newJWKSFaultEnv(dir, s, defects, res)
@@ -758,13 +762,13 @@ func jwksInitialUnavailableRun(ctx context.Context, dir string, s Seed, defects 
 // HTTP 500, Redirect, DisconnectMidBody, OversizeBody, and corrupt JSON fail
 // refreshes across +10m clock steps while cached keys keep authenticating,
 // then recover and survive child SIGKILL.
-func jwksRefreshFailureCachedRun(ctx context.Context, dir string, s Seed, defects []string, res *Result) (int, error) {
+func jwksRefreshFailureCachedRun(ctx context.Context, dir string, s Seed, defects []string, res *Result) (injected int, err error) {
 	key := jwkstest.P256().WithKID(jwksFaultKid1).WithAlg("ES256")
 	srv, err := startJWKSFake(key.PublicJWK())
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = srv.Close() }()
+	defer func() { err = errors.Join(err, srv.Close()) }()
 
 	env, err := newJWKSFaultEnv(dir, s, defects, res)
 	if err != nil {

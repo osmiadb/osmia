@@ -163,8 +163,11 @@ type shardCore[T any, K comparable, V any] struct {
 	cfg       ShardConfig
 	clk       clock.Clock
 	diskState func() diskmon.TransitionGen
-	isTenant  bool
-	baseOf    func(*T) *termBase
+	// errApplyStopped and errTermEnded build the errors of a commit of this
+	// state whose shard stopped or whose term ended.
+	errApplyStopped func() error
+	errTermEnded    func() error
+	baseOf          func(*T) *termBase
 
 	mu          sync.Mutex
 	disk        diskmon.TransitionGen
@@ -288,10 +291,7 @@ func (s *shardCore[T, K, V]) waitApplied(ctx context.Context, lsn logentry.LSN) 
 	case <-s.cfg.WaitApplied(lsn):
 		return nil
 	case <-stopped:
-		if s.isTenant {
-			return dberr.New(reasons.CommitResultUnknown, "the shard stopped while waiting for a tenant_stats commit to apply")
-		}
-		return dberr.New(reasons.CommitResultUnknown, "the shard stopped while waiting for a statement_stats commit to apply")
+		return s.errApplyStopped()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -301,10 +301,7 @@ func (s *shardCore[T, K, V]) commitOps(ctx context.Context, tid termID, snapLSN,
 	_, err = (shardcommit.Committer{
 		Leading: func() (shardcommit.Leader, error) {
 			if !s.isCurrentTerm(tid) {
-				if s.isTenant {
-					return nil, dberr.New(reasons.LeaderUnavailable, "the tenant_stats leadership term ended")
-				}
-				return nil, dberr.New(reasons.LeaderUnavailable, "the statement_stats leadership term ended")
+				return nil, s.errTermEnded()
 			}
 			return s.cfg.Leading()
 		},

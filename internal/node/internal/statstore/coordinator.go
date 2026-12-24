@@ -56,9 +56,11 @@
 //     until applied before deleting any row keys below that period in chunks
 //     of at most EvictMaxKeys keys.
 //   - Tenant statistics (0x25) enforce PURGE TENANT non-revival in one term:
-//     a new term sets leaderFloorLSN to AppliedLSN at OnBecameLeader and drops
-//     tenant-scoped SnapshotOrigin and CommitOrigin samples strictly below it
-//     (Global tenantless rows use SnapshotOrigin{} and are exempt). Purges
+//     a new term sets leaderFloorLSN at OnBecameLeader to the higher of
+//     AppliedLSN and the LSN of the last entry given to PreApplyEntry, which
+//     the shard keeps also without a term, and drops tenant-scoped
+//     SnapshotOrigin and CommitOrigin samples strictly below it (Global
+//     tenantless rows use SnapshotOrigin{} and are exempt). Purges
 //     inside a term record purgedAt[tenant] = purgeLSN for an exact
 //     TenantStatsSpan(tenant.Scope()) TableDeleteRange; SnapshotOrigin samples
 //     with origin < purgeLSN and CommitOrigin samples with origin <= purgeLSN
@@ -69,8 +71,9 @@
 //     order inside PreApplyEntry (for flushes, evictions, and exact
 //     TenantStatsSpan purges) by reading the pre-entry state before acquiring
 //     s.mu. Zero-byte entries are deleted from periodBytes. Term load carries
-//     its view LSN and reloads if a stats or purge entry with a higher LSN
-//     applied concurrently.
+//     its view LSN and reloads if the view is before a stats or purge entry
+//     that passed PreApplyEntry in the term, or before the last entry that
+//     passed it before the term.
 //   - openStream hides tenantChunkInFlight deltas of a purged tenant when
 //     purgedAt[tenant].lsn > snapLSN and viewLSN >= purgedAt[tenant].lsn (or
 //     when snapLSN < leaderFloorLSN and viewLSN >= leaderFloorLSN), keeping

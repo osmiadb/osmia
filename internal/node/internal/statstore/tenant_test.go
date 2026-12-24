@@ -901,3 +901,231 @@ func TestTenantStatsMinVisibleKeyAndReaderCutoff(t *testing.T) {
 		}
 	}
 }
+
+func hasTenantRow(t *testing.T, ts *testShard, tn keyspace.Tenant) bool {
+	t.Helper()
+	for _, r := range readAllTenantRows(t, ts.coord, nil) {
+		if tr, ok := r.Key.(keyspace.TenantStatsTenantRow); ok && tr.Tenant == tn {
+			return true
+		}
+	}
+	return false
+}
+
+// A purge entry that passes PreApplyEntry after a new term read AppliedLSN and
+// before the term exists leaves no record in the term. The floor of the term
+// still covers it.
+func TestTenantStatsPurgePreAppliedWhileTermStarts(t *testing.T) {
+	ts := newTestShardWithOptions(t, ids.ShardID("shard_1"), testBase, true, false)
+	a := keyspace.ForTenant(1, "a")
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	testPurgeSpanCommit(t, ts, ts.adj, keyspace.ForTenant(1, "z"))
+	ts.coord.OnSteppedDown(ts.id)
+
+	st := ts.coord.shards[ts.id].tenant
+	applied := st.cfg.AppliedLSN
+	var before, purge logentry.LSN
+	st.cfg.AppliedLSN = func() (logentry.LSN, error) {
+		lsn, err := applied()
+		if before == 0 {
+			// The purge reads AppliedLSN too, so it must see before set.
+			before = lsn
+			purge = testPurgeSpanCommit(t, ts, ts.adj, a)
+		}
+		return lsn, err
+	}
+	st.onBecameLeader()
+	st.cfg.AppliedLSN = applied
+	if purge <= before {
+		t.Fatalf("purge LSN = %d, want after %d", purge, before)
+	}
+
+	ts.coord.Recorder(ts.id).RecordTenantQuery(queryprocessor.TenantQuerySample{Origin: queryprocessor.SnapshotOrigin{LSN: before}, Tenant: a, PeriodStart: p0, ExecutionTimeUs: 1})
+	if hasTenantRow(t, ts, a) {
+		t.Errorf("a sample of snapshot %d revived the tenant purged at %d", before, purge)
+	}
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+	ts.passFlushInterval(t)
+	ts.ex.RunUntilQuiet()
+	ts.waitPostApply()
+	if n := testTenantKVBytes(t, ts); n != 0 {
+		t.Errorf("%d bytes persisted for the purged tenant, want 0", n)
+	}
+}
+
+// A term that starts between PreApplyEntry and the publish of an entry must
+// not load from a view without that entry.
+func TestTenantStatsTermStartsBetweenPreApplyAndPublish(t *testing.T) {
+	ts := newTestShardWithOptions(t, ids.ShardID("shard_1"), testBase, true, false)
+	a := keyspace.ForTenant(1, "a")
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	ts.coord.StartShard(ts.id)
+	ts.ex.RunUntilQuiet()
+	ts.coord.Recorder(ts.id).RecordTenantQuery(queryprocessor.TenantQuerySample{Tenant: a, PeriodStart: p0, ExecutionTimeUs: 1})
+	ts.passFlushInterval(t)
+	ts.ex.RunUntilQuiet()
+	ts.waitPostApply()
+	if err := ts.coord.CloseShard(ts.id); err != nil {
+		t.Fatal(err)
+	}
+	ts.coord.OnSteppedDown(ts.id)
+
+	st := ts.coord.shards[ts.id].tenant
+	loaded := false
+	ts.mu.Lock()
+	ts.onPreApply = func(logentry.LSN, []logentry.Mutation) {
+		if loaded {
+			return
+		}
+		loaded = true
+		st.onBecameLeader()
+		v, err := st.cfg.OpenView()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		tm, _ := st.term.Get()
+		stale, err := st.ensureLoadedFromView(tm.id, v, p0)
+		if err != nil || !stale {
+			t.Errorf("load of a view before the entry = (stale %v, %v), want stale", stale, err)
+		}
+		if err := v.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+	ts.mu.Unlock()
+	testPurgeSpanCommit(t, ts, ts.adj, a)
+	if !loaded {
+		t.Fatal("the purge entry did not reach the hook")
+	}
+	if m, kv := int64(ts.coord.TenantMetrics()[0].Bytes), testTenantKVBytes(t, ts); m != kv {
+		t.Errorf("tenant_stats bytes metric = %d, want the %d bytes of the KV Store", m, kv)
+	}
+}
+
+// A term sees each entry that passes PreApplyEntry while it lasts, so an entry
+// without tenant_stats mutations does not make a load stale. A shard that
+// always has a commit in flight can then load.
+func TestTenantStatsLoadIgnoresOtherEntriesOfTheTerm(t *testing.T) {
+	ts := newTestShardWithOptions(t, ids.ShardID("shard_1"), testBase, true, false)
+	st := ts.coord.shards[ts.id].tenant
+	v, err := st.cfg.OpenView()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	ts.coord.PreApplyEntry(ts.id, v.LSN()+1, nil)
+	tm, _ := st.term.Get()
+	stale, err := st.ensureLoadedFromView(tm.id, v, st.currentPeriod())
+	if err != nil || stale {
+		t.Fatalf("load = (stale %v, %v), want loaded", stale, err)
+	}
+}
+
+// The bytes that a term holds for the persisted rows equal the bytes of the
+// rows after each entry that changes them.
+func TestTenantStatsPersistedBytesFollowEveryEntry(t *testing.T) {
+	ts := newTestShardWithOptions(t, ids.ShardID("shard_1"), testBase, true, false)
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+	a, b := keyspace.ForTenant(1, "a"), keyspace.ForTenant(1, "b")
+	st := ts.coord.shards[ts.id].tenant
+	check := func(step string) {
+		t.Helper()
+		ts.waitPostApply()
+		st.mu.Lock()
+		tm, _ := st.term.Get()
+		var sum int64
+		for _, n := range tm.periodBytes {
+			sum += n
+		}
+		persisted, loaded := tm.persistedBytes, tm.loaded
+		st.mu.Unlock()
+		if kv := testTenantKVBytes(t, ts); !loaded || persisted != kv || sum != kv {
+			t.Errorf("%s: loaded=%v persistedBytes=%d sum of periodBytes=%d, want the %d bytes of the KV Store", step, loaded, persisted, sum, kv)
+		}
+	}
+	record := func(tn keyspace.Tenant) {
+		ts.coord.Recorder(ts.id).RecordTenantQuery(queryprocessor.TenantQuerySample{Origin: queryprocessor.SnapshotOrigin{LSN: ts.machine.AppliedLSN()}, Tenant: tn, PeriodStart: st.currentPeriod(), ExecutionTimeUs: 1})
+	}
+	flush := func() {
+		ts.passFlushInterval(t)
+		ts.ex.RunUntilQuiet()
+	}
+
+	testPurgeSpanCommit(t, ts, ts.adj, a)
+	check("purge of a tenant without rows")
+	record(a)
+	record(b)
+	flush()
+	check("first flush")
+	record(a)
+	flush()
+	check("flush over a row")
+	testPurgeSpanCommit(t, ts, ts.adj, a)
+	check("purge")
+	testPurgeSpanCommit(t, ts, ts.adj, a)
+	check("second purge")
+	record(a)
+	flush()
+	check("row after the purge")
+	if _, err := ts.clk.Advance(RetentionPeriod + time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	record(b)
+	flush()
+	flush()
+	check("eviction")
+	testPurgeSpanCommit(t, ts, ts.adj, b)
+	check("purge after the eviction")
+}
+
+// An applied flush adds its tenants to the persisted tenants of the period,
+// which count against the limit of the rows of a period.
+func TestTenantStatsAppliedFlushKeepsPersistedTenants(t *testing.T) {
+	ts := newTestShardWithOptions(t, ids.ShardID("shard_1"), testBase, true, false)
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+	a := keyspace.ForTenant(1, "a")
+	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
+	ts.coord.Recorder(ts.id).RecordTenantQuery(queryprocessor.TenantQuerySample{Tenant: a, PeriodStart: p0, ExecutionTimeUs: 1})
+	ts.passFlushInterval(t)
+	ts.ex.RunUntilQuiet()
+	ts.waitPostApply()
+
+	st := ts.coord.shards[ts.id].tenant
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	tm, _ := st.term.Get()
+	ps := tm.tenants[p0]
+	if ps == nil {
+		t.Fatalf("no tenants of the period %v", p0)
+	}
+	if _, ok := ps.persisted[a]; !ok {
+		t.Errorf("persisted tenants = %v, want %v", ps.persisted, a)
+	}
+}
+
+// A new term does not count a delivery of a commit before its floor, because
+// it does not know which tenants were purged before it.
+func TestTenantStatsTermFloorDropsEarlierDelivery(t *testing.T) {
+	ts := newTestShardWithOptions(t, ids.ShardID("shard_1"), testBase, true, false)
+	a, b := keyspace.ForTenant(1, "a"), keyspace.ForTenant(1, "b")
+	ts.coord.OnSteppedDown(ts.id)
+	purge := testPurgeSpanCommit(t, ts, ts.adj, a)
+	ts.coord.OnBecameLeader(ts.id)
+
+	st := ts.coord.shards[ts.id].tenant
+	st.recordDelivery(queryprocessor.CommitOrigin{LSN: purge - 1}, time.Time{}, a, 1)
+	st.recordDelivery(queryprocessor.CommitOrigin{LSN: purge + 1}, time.Time{}, b, 1)
+	if hasTenantRow(t, ts, a) {
+		t.Error("a delivery of a commit before the floor revived the purged tenant")
+	}
+	if !hasTenantRow(t, ts, b) {
+		t.Error("a delivery of a commit after the floor was not counted")
+	}
+}

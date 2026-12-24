@@ -14,7 +14,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -418,21 +417,10 @@ func (s *tenantShardState) transitionBuildingToInFlight(tid termID, fid flushID,
 		if excess := filterLiveFromBuilding(t, cb, plan.excess); len(excess) > 0 {
 			t.swapped = append(slices.Clone(excess), t.swapped...)
 		}
-		deltas := plan.mergedDeltas
-		if len(t.purgedAt) > 0 || t.leaderFloorLSN > 0 {
-			deltas = make(map[tenantDeltaKey]keyspace.TenantStatsValue, len(plan.mergedDeltas))
-			origin := queryprocessor.SnapshotOrigin{LSN: plan.snapLSN}
-			for k, v := range plan.mergedDeltas {
-				if k.tenant.HasTenant() && t.isPurgedSnapshotLocked(k.tenant, origin) {
-					continue
-				}
-				deltas[k] = v
-			}
-		}
 		t.chunk = tenantChunkInFlight{
 			id:      fid,
 			snapLSN: plan.snapLSN,
-			deltas:  deltas,
+			deltas:  plan.mergedDeltas,
 			puts:    plan.putByKey,
 		}
 		outcome = buildTransitionProceed

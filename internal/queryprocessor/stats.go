@@ -165,9 +165,8 @@ const (
 
 type tenantTxAccum struct {
 	state      tenantTxState
-	hasOrigin  bool
 	sawStep    bool
-	origin     SnapshotOrigin
+	origin     opt.Val[SnapshotOrigin]
 	snapTaken  time.Time
 	execTime   time.Duration
 	scanBytes  uint64
@@ -182,8 +181,7 @@ type tenantTxAccum struct {
 
 func (a *tenantTxAccum) beginUnadmitted(lsn logentry.LSN, snapTaken time.Time) {
 	a.state = tenantTxUnadmitted
-	a.origin = SnapshotOrigin{LSN: lsn}
-	a.hasOrigin = true
+	a.origin = opt.Some(SnapshotOrigin{LSN: lsn})
 	a.snapTaken = snapTaken
 }
 
@@ -198,9 +196,8 @@ func (a *tenantTxAccum) beginAdmitted(lsn logentry.LSN, snapTaken time.Time) {
 		return
 	}
 	a.state = tenantTxAdmitted
-	if !a.hasOrigin {
-		a.origin = SnapshotOrigin{LSN: lsn}
-		a.hasOrigin = true
+	if !a.origin.IsSome() {
+		a.origin = opt.Some(SnapshotOrigin{LSN: lsn})
 	}
 	a.snapTaken = snapTaken
 }
@@ -252,7 +249,8 @@ func (a *tenantTxAccum) setCommitted(cr commitResult) {
 }
 
 func (a *tenantTxAccum) finish(rec StatsRecorder, tn tenant.Key, committed bool) {
-	if rec == nil || a.state != tenantTxAdmitted {
+	origin, began := a.origin.Get()
+	if rec == nil || !began || a.state != tenantTxAdmitted {
 		return
 	}
 	if committed && a.purged {
@@ -263,7 +261,7 @@ func (a *tenantTxAccum) finish(rec StatsRecorder, tn tenant.Key, committed bool)
 		endTime = a.commitTime
 	}
 	sample := TenantTxSample{
-		Origin:          a.origin,
+		Origin:          origin,
 		Tenant:          statsTenantOf(tn),
 		PeriodStart:     statsPeriodOf(endTime),
 		Committed:       committed,

@@ -5,11 +5,13 @@ import (
 	"slices"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -368,6 +370,9 @@ func (t *tenantLeaderTerm) unsavedBytesLocked() int64 {
 
 type tenantShardState struct {
 	shardCore[tenantLeaderTerm, tenantDeltaKey, keyspace.TenantStatsValue]
+	// lastPreAppliedLSN is the LSN of the last entry given to preApplyEntry,
+	// with or without a term. It is guarded by mu.
+	lastPreAppliedLSN logentry.LSN
 }
 
 func newTenantShardState(cfg ShardConfig, clk clock.Clock, diskState func() diskmon.TransitionGen) *tenantShardState {
@@ -376,8 +381,13 @@ func newTenantShardState(cfg ShardConfig, clk clock.Clock, diskState func() disk
 			cfg:       cfg,
 			clk:       clk,
 			diskState: diskState,
-			isTenant:  true,
-			baseOf:    func(t *tenantLeaderTerm) *termBase { return &t.termBase },
+			errApplyStopped: func() error {
+				return dberr.New(reasons.CommitResultUnknown, "the shard stopped while waiting for a tenant_stats commit to apply")
+			},
+			errTermEnded: func() error {
+				return dberr.New(reasons.LeaderUnavailable, "the tenant_stats leadership term ended")
+			},
+			baseOf: func(t *tenantLeaderTerm) *termBase { return &t.termBase },
 		},
 	}
 }
@@ -396,15 +406,20 @@ func (s *tenantShardState) onBecameLeader() {
 	s.mu.Lock()
 	s.observeDiskLocked(gen)
 	s.nextTermID++
+	// An entry can pass preApplyEntry after AppliedLSN was read and before
+	// the term exists, so it left no purge record in the term. The floor
+	// covers it, and a view from before it is too old to load the term.
+	floor = max(floor, s.lastPreAppliedLSN)
 	// The first flush waits a full interval, so becoming leader adds no commit
 	// to the Journal by itself.
 	t := tenantLeaderTerm{
-		termBase:       newTermBase(s.nextTermID, s.clk.Now().Add(FlushInterval), s.disk.Full(), curPeriod),
-		pending:        make(map[tenantDeltaKey]keyspace.TenantStatsValue),
-		chunk:          tenantChunkIdle{},
-		tenants:        make(map[ids.StatsPeriodStart]*tenantPeriodSet),
-		purgedAt:       make(map[keyspace.Tenant]purgeRecord),
-		leaderFloorLSN: floor,
+		termBase:          newTermBase(s.nextTermID, s.clk.Now().Add(FlushInterval), s.disk.Full(), curPeriod),
+		pending:           make(map[tenantDeltaKey]keyspace.TenantStatsValue),
+		chunk:             tenantChunkIdle{},
+		tenants:           make(map[ids.StatsPeriodStart]*tenantPeriodSet),
+		purgedAt:          make(map[keyspace.Tenant]purgeRecord),
+		leaderFloorLSN:    floor,
+		lastStatsEntryLSN: s.lastPreAppliedLSN,
 	}
 	s.term = opt.Some(t)
 	s.mu.Unlock()
@@ -688,6 +703,7 @@ func (s *tenantShardState) preApplyEntry(lsn logentry.LSN, muts []logentry.Mutat
 	curPeriod := s.currentPeriod()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.lastPreAppliedLSN = max(s.lastPreAppliedLSN, lsn)
 	s.withTerm(func(t *tenantLeaderTerm) {
 		if hasStatsMut && lsn > t.lastStatsEntryLSN {
 			t.lastStatsEntryLSN = lsn

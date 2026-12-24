@@ -180,7 +180,6 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 			return nil
 		},
 		OnReplayWatermark: func(commitPos opt.Val[commitrequest.CommitPos]) error {
-			ta.markReplayed()
 			wm, err := encodeReplayWatermark(p.router, tn, commitPos)
 			if err != nil {
 				return err
@@ -219,9 +218,19 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 	}
 }
 
-func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readOnly bool, hooks interactive.StepHooks, ta *tenantTxAccum) (exec.Result, error) {
+func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readOnly bool, hooks interactive.StepHooks, ta *tenantTxAccum) (_ exec.Result, retErr error) {
+	// admitRefused is true when hooks.Admit refused the step.
+	var admitRefused bool
 	if absStmtNum == 0 {
 		ta.markSawStep()
+		// A transaction whose first step is refused is not counted, so a
+		// caller cannot fill the rows of tenant_stats with requests that may
+		// not run. This is the only place that decides it for a step.
+		defer func() {
+			if admitRefused || isAdmissionRejection(retErr) {
+				ta.suppressStep0()
+			}
+		}()
 	}
 	parsed, err := parseStep(s, statements.RpcTransaction, tx.Tenant())
 	if err == nil && readOnly {
@@ -246,16 +255,11 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 	before := func() error {
 		if !changes {
 			if err := hooks.Before(); err != nil {
-				if absStmtNum == 0 && isAdmissionRejection(err) {
-					ta.suppressStep0()
-				}
 				return err
 			}
 		}
 		if err := hooks.Admit(fenceCheck); err != nil {
-			if absStmtNum == 0 {
-				ta.suppressStep0()
-			}
+			admitRefused = true
 			return err
 		}
 		return nil
@@ -287,8 +291,6 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 		err = hooks.After(changes)
 		if err == nil {
 			ss.emit(sample)
-		} else if absStmtNum == 0 && isAdmissionRejection(err) {
-			ta.suppressStep0()
 		}
 	} else {
 		ss.emit(sample)

@@ -11,8 +11,11 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -558,5 +561,125 @@ func TestTenantStatsInteractiveReplayRetryConflictsAndIdleWait(t *testing.T) {
 	txs = spy.allTenantTxs()
 	if len(txs) != 1 || txs[0].Committed || txs[0].ConflictCount < 3 {
 		t.Fatalf("retry exhaustion tenant tx = %+v, want aborted with ConflictCount>=3", txs)
+	}
+}
+
+// A step 0 that is refused is not counted, so a role cannot fill the rows of
+// tenant_stats with tenant IDs that it makes up.
+func TestTenantStatsInteractiveRefusedFirstStepNotRecorded(t *testing.T) {
+	f := newFenceTest(t)
+	batch(t, f.l, step("CREATE ROLE nobody"), step("GRANT ANY TENANT ON TENANT TYPE tk_string TO nobody"))
+	_, lp := mintNamedToken(t, f.l, "nobody", "tok_nobody", 77)
+	fake := mustResolveTenant(t, f.l, "public.tk_string", "fake-tenant")
+	dc, err := auth.AuthorizeDataTx(lp, fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spy := &spyStatsRecorder{}
+	f.l.stats = spy
+	insert := func(b Begin) error {
+		return f.l.Transaction(t.Context(), b, func(it *Interactive) (End, error) {
+			_, err := it.Execute(step("INSERT INTO r (k) VALUES (1)"))
+			return Rollback, err
+		})
+	}
+
+	wantReason(t, "step 0 without the privilege", insert(Begin{Tenant: fake, Cap: dc}), reasons.PermissionDenied)
+	if got := spy.allTenantTxs(); len(got) != 0 {
+		t.Errorf("a refused privilege check of step 0 recorded %+v", got)
+	}
+
+	// The check of the TTL of a new idempotency key refuses step 0 too.
+	f.l.diskFull = func() bool { return true }
+	err = insert(Begin{Tenant: f.tn, Cap: internalcap.MintLoopbackDataTx(), Key: &InteractiveKey{
+		Key:      "long-ttl",
+		TTL:      48 * time.Hour,
+		Response: func() ([]byte, error) { return nil, nil },
+		Replay:   func([]byte, logentry.LSN) error { return nil },
+	}})
+	wantReason(t, "step 0 with a long TTL on a full disk", err, reasons.DiskFull)
+	if got := spy.allTenantTxs(); len(got) != 0 {
+		t.Errorf("a refused admission of step 0 recorded %+v", got)
+	}
+}
+
+// A run of a batch that conflicted can find a record of its idempotency key,
+// which another leader wrote between its two runs.
+func TestTenantStatsRetryThatFindsARecord(t *testing.T) {
+	none := func(*testing.T) fencetoken.Digest { return fencetoken.Digest{} }
+	token := func(t *testing.T) fencetoken.Digest { return testFenceToken(t, 1) }
+	insert := []Step{step("INSERT INTO r (k) VALUES (1)")}
+	cross := []Step{step("INSERT INTO x (k) VALUES (1)")}
+	fenced := []Step{step("FENCE TENANT"), step("INSERT INTO r (k) VALUES (1)")}
+	unfenced := []Step{step("FENCE TENANT"), step("UNFENCE TENANT")}
+	for _, tc := range []struct {
+		name          string
+		tenant        string
+		token         func(*testing.T) fencetoken.Digest
+		steps, record []Step
+		recordHash    byte
+		// reason is the error of the batch, or none when it replays.
+		reason opt.Val[reasons.Error]
+	}{
+		{name: "replay", tenant: "a", token: none, steps: insert, record: insert, recordHash: 1},
+		{name: "key reused without a tenant", token: none, steps: cross, record: cross, recordHash: 2, reason: opt.Some(reasons.IdempotencyKeyReused)},
+		{name: "key reused", tenant: "a", token: none, steps: insert, record: insert, recordHash: 2, reason: opt.Some(reasons.IdempotencyKeyReused)},
+		{name: "key reused past the fence", tenant: "a", token: token, steps: fenced, record: unfenced, recordHash: 2, reason: opt.Some(reasons.IdempotencyKeyReused)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, true)
+			spy := &spyStatsRecorder{}
+			l := e.startWithStats(t, &fixedClock{t0}, spy)
+			batch(t, l,
+				step("CREATE TENANT TYPE tk_string AS STRING"),
+				step("CREATE TABLE r (tn tk_string, k INT64, PRIMARY KEY (k)) TENANT KEY (tn)"),
+				step("CREATE TABLE x (k INT64, PRIMARY KEY (k))"),
+			)
+			var tn tenant.Key
+			if tc.tenant != "" {
+				tn = mustResolveTenant(t, l, "public.tk_string", tc.tenant)
+			}
+			other := e.start(t, &fixedClock{t0})
+			send := func(p *Processor, steps []Step, hash byte) error {
+				_, _, err := p.ExecuteBatch(t.Context(), Batch{
+					Tenant: tn, Steps: steps, Fence: tc.token(t), Auth: DataBatch(internalcap.MintLoopbackDataTx()),
+					Key: &Idempotency{
+						Key: "k", TTL: time.Hour, Hash: [sha256.Size]byte{hash},
+						Response: func() ([]byte, error) { return []byte("ok"), nil },
+						Replay:   func([]byte) error { return nil },
+					},
+				})
+				return err
+			}
+			sent := false
+			l.adj = &commitHookAdj{Adjudicator: l.adj, onCommit: func(ctx context.Context, base Adjudicator, req commitrequest.Request) (commitrequest.Answer, error) {
+				if sent {
+					return base.Commit(ctx, req)
+				}
+				sent = true
+				if err := send(other, tc.record, tc.recordHash); err != nil {
+					return commitrequest.Answer{}, err
+				}
+				return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.Conflict, LSN: lastStateOf(t, other).LSN(), Read: -1}, nil
+			}}
+			spy.reset()
+
+			err := send(l, tc.steps, 1)
+			got := spy.allTenantTxs()
+			want, fails := tc.reason.Get()
+			if !fails {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(got) != 0 {
+					t.Errorf("a replay on a retry recorded %+v", got)
+				}
+				return
+			}
+			wantReason(t, tc.name, err, want)
+			if len(got) != 1 || got[0].Committed || got[0].ConflictCount != 1 {
+				t.Errorf("tenant txs = %+v, want 1 aborted with ConflictCount 1", got)
+			}
+		})
 	}
 }

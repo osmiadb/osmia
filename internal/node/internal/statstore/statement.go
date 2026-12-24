@@ -3,10 +3,12 @@ package statstore
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -238,8 +240,13 @@ func newShardState(cfg ShardConfig, clk clock.Clock, diskState func() diskmon.Tr
 			cfg:       cfg,
 			clk:       clk,
 			diskState: diskState,
-			isTenant:  false,
-			baseOf:    func(t *leaderTerm) *termBase { return &t.termBase },
+			errApplyStopped: func() error {
+				return dberr.New(reasons.CommitResultUnknown, "the shard stopped while waiting for a statement_stats commit to apply")
+			},
+			errTermEnded: func() error {
+				return dberr.New(reasons.LeaderUnavailable, "the statement_stats leadership term ended")
+			},
+			baseOf: func(t *leaderTerm) *termBase { return &t.termBase },
 		},
 		tenant: ts,
 	}

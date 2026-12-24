@@ -55,13 +55,7 @@ func (s *shardState) ensureLoadedFromView(tid termID, view View, curPeriod ids.S
 					set = make(map[pairKey]struct{})
 					persistedPairs[k.PeriodStart] = set
 				}
-				var pk pairKey
-				if tg, ok := sh.Tag.Get(); ok {
-					pk.hasTag = true
-					pk.tag = tg
-				}
-				pk.fingerprint = sh.Fingerprint
-				set[pk] = struct{}{}
+				set[pairKeyOf(sh)] = struct{}{}
 			}
 		}
 		return nil
@@ -146,7 +140,7 @@ func (s *shardState) handleEvictErr(ctx context.Context, aborted bool, err error
 		return background.Next{More: true}, nil
 	}
 	switch classifyCommitErr(ctx, err) {
-	case commitErrDidNotRun, commitErrUnknown:
+	case commitErrDiskFull, commitErrLeaderUnavailable, commitErrUnknown:
 		return nextTick, nil
 	case commitErrCanceled:
 		return nextTick, ctx.Err()

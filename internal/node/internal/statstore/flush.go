@@ -57,10 +57,9 @@ func (s *shardState) flushStep(ctx context.Context) (background.Next, error) {
 		}
 	}
 
-	isDiskFull := s.diskFull()
 	var (
 		batch    []deltaItem
-		fid      flushID
+		fid      opt.Val[flushID]
 		doEvict  bool
 		skipTick bool
 		nextTick = defaultTick
@@ -68,15 +67,12 @@ func (s *shardState) flushStep(ctx context.Context) (background.Next, error) {
 	)
 	s.mu.Lock()
 	valid := s.withTermID(tid, func(t *leaderTerm) {
-		if isDiskFull {
-			t.noteDiskFullLocked(curPeriod)
-			t.discardFinishedLocked(curPeriod)
+		if s.diskFullActive {
+			if curPeriod > t.diskFullCut {
+				t.discardFinishedLocked(curPeriod)
+			}
 			skipTick = true
 			return
-		}
-		if dfp, hasDFP := t.diskFullPeriod.Get(); hasDFP && curPeriod > dfp {
-			t.discardFinishedLocked(curPeriod)
-			t.diskFullPeriod = opt.None[ids.StatsPeriodStart]()
 		}
 		if _, idle := t.chunk.(chunkIdle); !idle {
 			nextTick = nextIdleTick(now, t.nextFlush)
@@ -87,7 +83,7 @@ func (s *shardState) flushStep(ctx context.Context) (background.Next, error) {
 			if len(t.pending) > 0 {
 				items := make([]deltaItem, 0, len(t.pending))
 				for bk, val := range t.pending {
-					enc, err := keyspace.EncodeStatementStatsKey(bk.toKeyspace())
+					enc, err := keyspace.EncodeStatementStatsKey(bk)
 					if err != nil {
 						encErr = err
 						return
@@ -116,8 +112,9 @@ func (s *shardState) flushStep(ctx context.Context) (background.Next, error) {
 				t.swapped = slices.Clone(t.swapped[takeN:])
 			}
 			s.nextFlushID++
-			fid = s.nextFlushID
-			t.chunk = chunkBuilding{id: fid, items: batch}
+			id := s.nextFlushID
+			fid = opt.Some(id)
+			t.chunk = chunkBuilding{id: id, items: batch}
 			return
 		}
 		if t.needEvict {
@@ -132,8 +129,8 @@ func (s *shardState) flushStep(ctx context.Context) (background.Next, error) {
 	if !valid || skipTick {
 		return nextTick, nil
 	}
-	if fid != 0 {
-		return s.flushOneChunk(ctx, tid, fid, batch, nextTick)
+	if id, ok := fid.Get(); ok {
+		return s.flushOneChunk(ctx, tid, id, batch, nextTick)
 	}
 	if doEvict {
 		return s.evictStep(ctx, tid, nextTick)
@@ -147,14 +144,23 @@ type flushPlan struct {
 	minVisKey      []byte
 	minVis         opt.Val[ids.StatsPeriodStart]
 	excess         []deltaItem
-	mergedDeltas   map[bucketKey]keyspace.StatementStatsValue
-	rawKeys        map[bucketKey][]byte
+	mergedDeltas   map[keyspace.StatementStatsKey]keyspace.StatementStatsValue
+	rawKeys        map[keyspace.StatementStatsKey][]byte
 	putByKey       map[string][]byte
 	persistedCache map[string][]byte
 	deltaBytes     map[ids.StatsPeriodStart]int64
 	addedPairs     map[ids.StatsPeriodStart][]pairKey
 	overflowed     bool
 }
+
+type buildTransition uint8
+
+const (
+	buildTransitionSkipped buildTransition = iota
+	buildTransitionProceed
+	buildTransitionDiskFullActive
+	buildTransitionDiskFullCleared
+)
 
 func (s *shardState) flushOneChunk(ctx context.Context, tid termID, fid flushID, batch []deltaItem, nextTick background.Next) (background.Next, error) {
 	view, err := s.cfg.OpenView()
@@ -176,15 +182,12 @@ func (s *shardState) flushOneChunk(ctx context.Context, tid termID, fid flushID,
 		return s.nextAfterFlush(tid, nextTick), nil
 	}
 
-	proceed, dfAborted, dfActive := s.transitionBuildingToInFlight(tid, fid, batch, plan)
-	if dfAborted {
-		if dfActive {
-			return nextTick, nil
-		}
-		return background.Next{More: true}, nil
-	}
-	if !proceed {
+	switch s.transitionBuildingToInFlight(tid, fid, batch, plan) {
+	case buildTransitionProceed:
+	case buildTransitionDiskFullActive, buildTransitionSkipped:
 		return nextTick, nil
+	case buildTransitionDiskFullCleared:
+		return background.Next{More: true}, nil
 	}
 
 	reads, writes, muts := buildFlushCommitOps(plan)
@@ -221,11 +224,11 @@ func (s *shardState) planFlushChunk(tid termID, view View, batch []deltaItem) (f
 	persistedSnap := make(map[ids.StatsPeriodStart]map[pairKey]struct{}, 2)
 	if t, ok := s.term.Get(); ok && t.id == tid {
 		for _, it := range batch {
-			if _, seen := persistedSnap[it.key.period]; !seen {
-				if pp := t.pairs[it.key.period]; pp != nil {
-					persistedSnap[it.key.period] = maps.Clone(pp.persisted)
+			if _, seen := persistedSnap[it.key.PeriodStart]; !seen {
+				if pp := t.pairs[it.key.PeriodStart]; pp != nil {
+					persistedSnap[it.key.PeriodStart] = maps.Clone(pp.persisted)
 				} else {
-					persistedSnap[it.key.period] = nil
+					persistedSnap[it.key.PeriodStart] = nil
 				}
 			}
 		}
@@ -237,8 +240,8 @@ func (s *shardState) planFlushChunk(tid termID, view View, batch []deltaItem) (f
 		catVer:         catVer,
 		minVisKey:      minVisKey,
 		minVis:         minVis,
-		mergedDeltas:   make(map[bucketKey]keyspace.StatementStatsValue, len(batch)),
-		rawKeys:        make(map[bucketKey][]byte, len(batch)),
+		mergedDeltas:   make(map[keyspace.StatementStatsKey]keyspace.StatementStatsValue, len(batch)),
+		rawKeys:        make(map[keyspace.StatementStatsKey][]byte, len(batch)),
 		putByKey:       make(map[string][]byte, len(batch)),
 		persistedCache: make(map[string][]byte, len(batch)),
 		deltaBytes:     make(map[ids.StatsPeriodStart]int64),
@@ -265,7 +268,7 @@ func (s *shardState) planFlushChunk(tid termID, view View, batch []deltaItem) (f
 	mv, hasMV := minVis.Get()
 	var chunkBytes int
 	for i, it := range batch {
-		if hasMV && it.key.period < mv {
+		if hasMV && it.key.PeriodStart < mv {
 			continue
 		}
 		targetKey := it.key
@@ -281,17 +284,17 @@ func (s *shardState) planFlushChunk(tid termID, view View, batch []deltaItem) (f
 			hasNewPair bool
 			pset       map[pairKey]struct{}
 		)
-		if !targetKey.other && !hasOld {
-			pset = persistedSnap[targetKey.period]
+		if sh, isShape := targetKey.Row.(keyspace.StatementStatsShape); isShape && !hasOld {
+			pset = persistedSnap[targetKey.PeriodStart]
 			if pset == nil {
 				pset = make(map[pairKey]struct{})
-				persistedSnap[targetKey.period] = pset
+				persistedSnap[targetKey.PeriodStart] = pset
 			}
-			pk := targetKey.pair()
+			pk := pairKeyOf(sh)
 			if _, ok := pset[pk]; !ok {
 				if len(pset) >= MaxPairsPerPeriod {
-					targetKey = targetKey.otherKey()
-					targetRaw, err = keyspace.EncodeStatementStatsKey(targetKey.toKeyspace())
+					targetKey = otherKeyOf(targetKey)
+					targetRaw, err = keyspace.EncodeStatementStatsKey(targetKey)
 					if err != nil {
 						return flushPlan{}, err
 					}
@@ -334,7 +337,7 @@ func (s *shardState) planFlushChunk(tid termID, view View, batch []deltaItem) (f
 		}
 		if hasNewPair {
 			pset[newPair] = struct{}{}
-			plan.addedPairs[targetKey.period] = append(plan.addedPairs[targetKey.period], newPair)
+			plan.addedPairs[targetKey.PeriodStart] = append(plan.addedPairs[targetKey.PeriodStart], newPair)
 		}
 		chunkBytes = chunkBytes - oldPutLen + entryBytes
 		plan.mergedDeltas[targetKey] = curDelta
@@ -345,11 +348,11 @@ func (s *shardState) planFlushChunk(tid termID, view View, batch []deltaItem) (f
 }
 
 func buildFlushCommitOps(plan flushPlan) (reads, writes []commitrequest.Range, muts []logentry.Mutation) {
-	sortedKeys := make([]bucketKey, 0, len(plan.mergedDeltas))
+	sortedKeys := make([]keyspace.StatementStatsKey, 0, len(plan.mergedDeltas))
 	for bk := range plan.mergedDeltas {
 		sortedKeys = append(sortedKeys, bk)
 	}
-	slices.SortFunc(sortedKeys, func(a, b bucketKey) int {
+	slices.SortFunc(sortedKeys, func(a, b keyspace.StatementStatsKey) int {
 		return bytes.Compare(plan.rawKeys[a], plan.rawKeys[b])
 	})
 	reads = make([]commitrequest.Range, 0, len(sortedKeys)+1)
@@ -363,7 +366,7 @@ func buildFlushCommitOps(plan flushPlan) (reads, writes []commitrequest.Range, m
 		if prev := plan.persistedCache[string(raw)]; prev != nil {
 			oldLen = int64(len(raw) + len(prev))
 		}
-		plan.deltaBytes[bk.period] += int64(len(raw)+len(encVal)) - oldLen
+		plan.deltaBytes[bk.PeriodStart] += int64(len(raw)+len(encVal)) - oldLen
 		reads = append(reads, commitrequest.Point(raw))
 		writes = append(writes, commitrequest.Point(raw))
 		muts = append(muts, logentry.TablePut{Key: raw, Value: encVal})
@@ -372,7 +375,6 @@ func buildFlushCommitOps(plan flushPlan) (reads, writes []commitrequest.Range, m
 }
 
 func (s *shardState) restoreBuildingToSwapped(tid termID, fid flushID, batch []deltaItem) {
-	isDiskFull := s.diskFull()
 	curPeriod := s.currentPeriod()
 	s.mu.Lock()
 	s.withTermID(tid, func(t *leaderTerm) {
@@ -381,16 +383,16 @@ func (s *shardState) restoreBuildingToSwapped(tid termID, fid flushID, batch []d
 			return
 		}
 		t.chunk = chunkIdle{}
-		if isDiskFull {
-			t.noteDiskFullLocked(curPeriod)
+		isDiskFull := s.diskFullActive
+		if isDiskFull && curPeriod > t.diskFullCut {
 			t.discardFinishedLocked(curPeriod)
 		}
 		kept := make([]deltaItem, 0, len(batch))
 		for _, it := range batch {
-			if isDiskFull && it.key.period < curPeriod {
+			if isDiskFull && it.key.PeriodStart < curPeriod {
 				continue
 			}
-			if t.isHiddenLocked(it.key.period) {
+			if t.isHiddenLocked(it.key.PeriodStart) {
 				continue
 			}
 			kept = append(kept, it)
@@ -421,10 +423,9 @@ func (s *shardState) finishEmptyFlush(tid termID, fid flushID, plan flushPlan) {
 	s.mu.Unlock()
 }
 
-func (s *shardState) transitionBuildingToInFlight(tid termID, fid flushID, batch []deltaItem, plan flushPlan) (proceed, dfAborted, dfActive bool) {
-	isDiskFull := s.diskFull()
+func (s *shardState) transitionBuildingToInFlight(tid termID, fid flushID, batch []deltaItem, plan flushPlan) buildTransition {
 	curPeriod := s.currentPeriod()
-	dfActive = isDiskFull
+	outcome := buildTransitionSkipped
 	s.mu.Lock()
 	s.withTermID(tid, func(t *leaderTerm) {
 		cb, ok := t.chunk.(chunkBuilding)
@@ -432,23 +433,38 @@ func (s *shardState) transitionBuildingToInFlight(tid termID, fid flushID, batch
 			return
 		}
 		t.advanceMinVisibleLocked(plan.minVis)
-		dfp, hasDFP := t.diskFullPeriod.Get()
-		if isDiskFull || (hasDFP && curPeriod > dfp) {
-			if isDiskFull {
-				t.noteDiskFullLocked(curPeriod)
-			} else {
-				t.diskFullPeriod = opt.None[ids.StatsPeriodStart]()
+		if s.diskFullActive {
+			if curPeriod > t.diskFullCut {
+				t.discardFinishedLocked(curPeriod)
 			}
-			t.discardFinishedLocked(curPeriod)
 			for _, it := range batch {
-				if it.key.period < curPeriod || t.isHiddenLocked(it.key.period) {
+				if it.key.PeriodStart < curPeriod || t.isHiddenLocked(it.key.PeriodStart) {
 					continue
 				}
 				t.addPendingLocked(it.key, it.val)
 			}
 			t.chunk = chunkIdle{}
 			t.prunePairsLocked(curPeriod)
-			dfAborted = true
+			outcome = buildTransitionDiskFullActive
+			return
+		}
+		hasCutItem := false
+		for _, it := range batch {
+			if it.key.PeriodStart < t.diskFullCut {
+				hasCutItem = true
+				break
+			}
+		}
+		if hasCutItem {
+			for _, it := range batch {
+				if t.isHiddenLocked(it.key.PeriodStart) {
+					continue
+				}
+				t.addPendingLocked(it.key, it.val)
+			}
+			t.chunk = chunkIdle{}
+			t.prunePairsLocked(curPeriod)
+			outcome = buildTransitionDiskFullCleared
 			return
 		}
 		if len(plan.excess) > 0 {
@@ -459,10 +475,10 @@ func (s *shardState) transitionBuildingToInFlight(tid termID, fid flushID, batch
 			deltas: plan.mergedDeltas,
 			puts:   plan.putByKey,
 		}
-		proceed = true
+		outcome = buildTransitionProceed
 	})
 	s.mu.Unlock()
-	return proceed, dfAborted, dfActive
+	return outcome
 }
 
 func (s *shardState) applyFlushSuccess(tid termID, plan flushPlan) {
@@ -491,23 +507,62 @@ type commitErrKind uint8
 
 const (
 	commitErrFatal commitErrKind = iota
-	commitErrDidNotRun
+	commitErrDiskFull
+	commitErrLeaderUnavailable
 	commitErrUnknown
 	commitErrCanceled
 )
+
+var commitErrKinds = reasons.NewTable(reasons.Cases[commitErrKind]{
+	TxConflict:            commitErrFatal,
+	LeaderUnavailable:     commitErrLeaderUnavailable,
+	IssuerKeysUnavailable: commitErrFatal,
+	CommitResultUnknown:   commitErrUnknown,
+	QueryKilled:           commitErrFatal,
+	AssertionFailed:       commitErrFatal,
+	ReceiptInvalid:        commitErrFatal,
+	WatermarkInvalid:      commitErrFatal,
+	IdempotencyKeyReused:  commitErrFatal,
+	CheckViolation:        commitErrFatal,
+	NotNullViolation:      commitErrFatal,
+	ReferenceViolation:    commitErrFatal,
+	DependentsExist:       commitErrFatal,
+	JobInProgress:         commitErrFatal,
+	InvalidState:          commitErrFatal,
+	TenantNotDrained:      commitErrFatal,
+	TenantFenced:          commitErrFatal,
+	UniqueViolation:       commitErrFatal,
+	NamedEventExists:      commitErrFatal,
+	ObjectAlreadyExists:   commitErrFatal,
+	ObjectNotFound:        commitErrFatal,
+	SqlSyntax:             commitErrFatal,
+	TypeMismatch:          commitErrFatal,
+	TenantMismatch:        commitErrFatal,
+	InvalidRequest:        commitErrFatal,
+	InvalidValue:          commitErrFatal,
+	ValueOutOfRange:       commitErrFatal,
+	DivisionByZero:        commitErrFatal,
+	BufferFull:            commitErrFatal,
+	TenantQuotaExceeded:   commitErrFatal,
+	DiskFull:              commitErrDiskFull,
+	TxTooLarge:            commitErrFatal,
+	SnapshotExpired:       commitErrFatal,
+	SizeLimitExceeded:     commitErrFatal,
+	ServerBusy:            commitErrFatal,
+	DeadlineExceeded:      commitErrFatal,
+	Cancelled:             commitErrFatal,
+	PermissionDenied:      commitErrFatal,
+	Unauthenticated:       commitErrFatal,
+	Unimplemented:         commitErrFatal,
+	Internal:              commitErrFatal,
+})
 
 func classifyCommitErr(ctx context.Context, err error) commitErrKind {
 	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 		return commitErrCanceled
 	}
 	if de, ok := errors.AsType[*dberr.Error](err); ok {
-		r := de.Reason()
-		if r == reasons.DiskFull || r == reasons.LeaderUnavailable {
-			return commitErrDidNotRun
-		}
-		if r == reasons.CommitResultUnknown {
-			return commitErrUnknown
-		}
+		return commitErrKinds.Get(de.Reason())
 	}
 	return commitErrFatal
 }
@@ -549,12 +604,14 @@ func (s *shardState) commitOps(ctx context.Context, tid termID, snapLSN, catVer 
 }
 
 func (s *shardState) handleFlushFailure(ctx context.Context, tid termID, fid flushID, aborted bool, err error, nextTick background.Next) (background.Next, error) {
-	isDiskFull := s.diskFull()
 	curPeriod := s.currentPeriod()
+	errIsDiskFull := false
 	if !aborted {
 		switch classifyCommitErr(ctx, err) {
-		case commitErrDidNotRun:
-			s.mergeInFlightBack(tid, fid, curPeriod, isDiskFull)
+		case commitErrDiskFull:
+			errIsDiskFull = true
+		case commitErrLeaderUnavailable:
+			s.mergeInFlightBack(tid, fid, curPeriod, false)
 			return nextTick, nil
 		case commitErrUnknown:
 			// Outcome is unknown: retain chunkInFlight until PreApplyEntry or OnSteppedDown.
@@ -566,29 +623,31 @@ func (s *shardState) handleFlushFailure(ctx context.Context, tid termID, fid flu
 			return nextTick, err
 		}
 	}
-	s.mergeInFlightBack(tid, fid, curPeriod, isDiskFull)
+	isDiskFull := s.mergeInFlightBack(tid, fid, curPeriod, errIsDiskFull)
 	if isDiskFull {
 		return nextTick, nil
 	}
 	return background.Next{More: true}, nil
 }
 
-func (s *shardState) mergeInFlightBack(tid termID, fid flushID, curPeriod ids.StatsPeriodStart, isDiskFull bool) {
+func (s *shardState) mergeInFlightBack(tid termID, fid flushID, curPeriod ids.StatsPeriodStart, errIsDiskFull bool) bool {
+	var isDiskFull bool
 	s.mu.Lock()
+	isDiskFull = s.diskFullActive || errIsDiskFull
 	s.withTermID(tid, func(t *leaderTerm) {
 		f, ok := t.chunk.(chunkInFlight)
 		if !ok || f.id != fid {
 			return
 		}
 		t.chunk = chunkIdle{}
-		if isDiskFull {
-			t.noteDiskFullLocked(curPeriod)
+		if isDiskFull && curPeriod > t.diskFullCut {
 			t.discardFinishedLocked(curPeriod)
 		}
 		t.mergeDeltasBackLocked(f.deltas, curPeriod, isDiskFull)
 		t.prunePairsLocked(curPeriod)
 	})
 	s.mu.Unlock()
+	return isDiskFull
 }
 
 func (s *shardState) nextAfterFlush(tid termID, nextTick background.Next) background.Next {

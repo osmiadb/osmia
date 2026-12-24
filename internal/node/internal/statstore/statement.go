@@ -22,8 +22,7 @@ type flushID uint64
 type pinID uint64
 
 type pairKey struct {
-	hasTag      bool
-	tag         ids.Tag
+	tag         opt.Val[ids.Tag]
 	fingerprint ids.StatementFingerprint
 }
 
@@ -32,56 +31,21 @@ type periodPairs struct {
 	persisted map[pairKey]struct{}
 }
 
-type bucketKey struct {
-	period      ids.StatsPeriodStart
-	other       bool
-	hasTag      bool
-	tag         ids.Tag
-	fingerprint ids.StatementFingerprint
-	grpcCode    uint32
-	hasReason   bool
-	reason      string
+func pairKeyOf(sh keyspace.StatementStatsShape) pairKey {
+	return pairKey{tag: sh.Tag, fingerprint: sh.Fingerprint}
 }
 
-func (k bucketKey) toKeyspace() keyspace.StatementStatsKey {
-	var row keyspace.StatementStatsRow
-	if k.other {
-		row = keyspace.StatementStatsOther{}
-	} else {
-		var tag opt.Val[ids.Tag]
-		if k.hasTag {
-			tag = opt.Some(k.tag)
-		}
-		row = keyspace.StatementStatsShape{Tag: tag, Fingerprint: k.fingerprint}
-	}
-	var reason opt.Val[string]
-	if k.grpcCode != 0 && k.hasReason && k.reason != "" {
-		reason = opt.Some(k.reason)
-	}
+func otherKeyOf(k keyspace.StatementStatsKey) keyspace.StatementStatsKey {
 	return keyspace.StatementStatsKey{
-		PeriodStart: k.period,
-		Row:         row,
-		GRPCCode:    k.grpcCode,
-		Reason:      reason,
-	}
-}
-
-func (k bucketKey) pair() pairKey {
-	return pairKey{hasTag: k.hasTag, tag: k.tag, fingerprint: k.fingerprint}
-}
-
-func (k bucketKey) otherKey() bucketKey {
-	return bucketKey{
-		period:    k.period,
-		other:     true,
-		grpcCode:  k.grpcCode,
-		hasReason: k.hasReason,
-		reason:    k.reason,
+		PeriodStart: k.PeriodStart,
+		Row:         keyspace.StatementStatsOther{},
+		GRPCCode:    k.GRPCCode,
+		Reason:      k.Reason,
 	}
 }
 
 type deltaItem struct {
-	key    bucketKey
+	key    keyspace.StatementStatsKey
 	rawKey []byte
 	val    keyspace.StatementStatsValue
 }
@@ -100,7 +64,7 @@ type chunkBuilding struct {
 
 type chunkInFlight struct {
 	id     flushID
-	deltas map[bucketKey]keyspace.StatementStatsValue
+	deltas map[keyspace.StatementStatsKey]keyspace.StatementStatsValue
 	puts   map[string][]byte
 }
 
@@ -110,7 +74,7 @@ func (chunkInFlight) chunkState() {}
 
 type retiredFlush struct {
 	appliedLSN logentry.LSN
-	deltas     map[bucketKey]keyspace.StatementStatsValue
+	deltas     map[keyspace.StatementStatsKey]keyspace.StatementStatsValue
 }
 
 type readerPin struct {
@@ -122,7 +86,7 @@ type leaderTerm struct {
 	id             termID
 	loaded         bool
 	nextFlush      time.Time
-	pending        map[bucketKey]keyspace.StatementStatsValue
+	pending        map[keyspace.StatementStatsKey]keyspace.StatementStatsValue
 	pendingBytes   int64
 	swapped        []deltaItem
 	chunk          chunkState
@@ -147,7 +111,7 @@ func (t *leaderTerm) periodPairsOf(p ids.StatsPeriodStart) *periodPairs {
 	return pp
 }
 
-func (t *leaderTerm) addPendingLocked(bk bucketKey, delta keyspace.StatementStatsValue) {
+func (t *leaderTerm) addPendingLocked(bk keyspace.StatementStatsKey, delta keyspace.StatementStatsValue) {
 	if prev, ok := t.pending[bk]; ok {
 		merged := sysview.MergeStatementStatsValue(prev, delta)
 		t.pendingBytes += approxValBytes(merged) - approxValBytes(prev)
@@ -169,7 +133,7 @@ func (t *leaderTerm) discardFinishedLocked(curPeriod ids.StatsPeriodStart) {
 		t.diskFullCut = curPeriod
 	}
 	for bk, v := range t.pending {
-		if bk.period < curPeriod {
+		if bk.PeriodStart < curPeriod {
 			t.pendingBytes -= approxKeyBytes(bk) + approxValBytes(v)
 			delete(t.pending, bk)
 		}
@@ -179,7 +143,7 @@ func (t *leaderTerm) discardFinishedLocked(curPeriod ids.StatsPeriodStart) {
 	}
 	if len(t.swapped) > 0 {
 		t.swapped = slices.DeleteFunc(t.swapped, func(it deltaItem) bool {
-			return it.key.period < curPeriod
+			return it.key.PeriodStart < curPeriod
 		})
 	}
 	for p := range t.pairs {
@@ -191,7 +155,7 @@ func (t *leaderTerm) discardFinishedLocked(curPeriod ids.StatsPeriodStart) {
 
 func (t *leaderTerm) discardBeforeLocked(minVis ids.StatsPeriodStart) {
 	for bk, v := range t.pending {
-		if bk.period < minVis {
+		if bk.PeriodStart < minVis {
 			t.pendingBytes -= approxKeyBytes(bk) + approxValBytes(v)
 			delete(t.pending, bk)
 		}
@@ -201,7 +165,7 @@ func (t *leaderTerm) discardBeforeLocked(minVis ids.StatsPeriodStart) {
 	}
 	if len(t.swapped) > 0 {
 		t.swapped = slices.DeleteFunc(t.swapped, func(it deltaItem) bool {
-			return it.key.period < minVis
+			return it.key.PeriodStart < minVis
 		})
 	}
 	for p := range t.pairs {
@@ -232,20 +196,20 @@ func (t *leaderTerm) isHiddenLocked(p ids.StatsPeriodStart) bool {
 func (t *leaderTerm) activePeriodsLocked() map[ids.StatsPeriodStart]bool {
 	active := make(map[ids.StatsPeriodStart]bool)
 	for bk := range t.pending {
-		active[bk.period] = true
+		active[bk.PeriodStart] = true
 	}
 	for _, it := range t.swapped {
-		active[it.key.period] = true
+		active[it.key.PeriodStart] = true
 	}
 	switch c := t.chunk.(type) {
 	case chunkIdle:
 	case chunkBuilding:
 		for _, it := range c.items {
-			active[it.key.period] = true
+			active[it.key.PeriodStart] = true
 		}
 	case chunkInFlight:
 		for bk := range c.deltas {
-			active[bk.period] = true
+			active[bk.PeriodStart] = true
 		}
 	}
 	return active
@@ -270,12 +234,12 @@ func (t *leaderTerm) prunePairsLocked(curPeriod ids.StatsPeriodStart) {
 	}
 }
 
-func (t *leaderTerm) mergeDeltasBackLocked(deltas map[bucketKey]keyspace.StatementStatsValue, curPeriod ids.StatsPeriodStart, isDiskFull bool) {
+func (t *leaderTerm) mergeDeltasBackLocked(deltas map[keyspace.StatementStatsKey]keyspace.StatementStatsValue, curPeriod ids.StatsPeriodStart, isDiskFull bool) {
 	for bk, val := range deltas {
-		if isDiskFull && bk.period < curPeriod {
+		if isDiskFull && bk.PeriodStart < curPeriod {
 			continue
 		}
-		if t.isHiddenLocked(bk.period) {
+		if t.isHiddenLocked(bk.PeriodStart) {
 			continue
 		}
 		if cur, ok := t.pending[bk]; ok {
@@ -313,13 +277,15 @@ type shardState struct {
 	clk      clock.Clock
 	diskFull func() bool
 
-	mu          sync.Mutex
-	nextTermID  termID
-	nextFlushID flushID
-	nextPinID   pinID
-	term        opt.Val[leaderTerm]
-	retired     []retiredFlush
-	readers     []readerPin
+	mu             sync.Mutex
+	diskFullSynced bool
+	diskFullActive bool
+	nextTermID     termID
+	nextFlushID    flushID
+	nextPinID      pinID
+	term           opt.Val[leaderTerm]
+	retired        []retiredFlush
+	readers        []readerPin
 }
 
 func newShardState(cfg ShardConfig, clk clock.Clock, diskFull func() bool) *shardState {
@@ -371,19 +337,24 @@ func (s *shardState) currentPeriod() ids.StatsPeriodStart {
 }
 
 func (s *shardState) onBecameLeader() {
-	isDiskFull := s.diskFull()
+	initialFull := s.diskFull()
 	curPeriod := s.currentPeriod()
 	s.mu.Lock()
+	if !s.diskFullSynced {
+		s.diskFullActive = initialFull
+		s.diskFullSynced = true
+	}
 	s.nextTermID++
 	t := leaderTerm{
 		id:          s.nextTermID,
-		pending:     make(map[bucketKey]keyspace.StatementStatsValue),
+		pending:     make(map[keyspace.StatementStatsKey]keyspace.StatementStatsValue),
 		chunk:       chunkIdle{},
 		pairs:       make(map[ids.StatsPeriodStart]*periodPairs),
 		periodBytes: make(map[ids.StatsPeriodStart]int64),
 	}
-	if isDiskFull {
+	if s.diskFullActive {
 		t.diskFullPeriod = opt.Some(curPeriod)
+		t.diskFullCut = curPeriod
 	}
 	s.term = opt.Some(t)
 	s.mu.Unlock()
@@ -398,6 +369,8 @@ func (s *shardState) onSteppedDown() {
 func (s *shardState) onDiskFullEntered() {
 	curPeriod := s.currentPeriod()
 	s.mu.Lock()
+	s.diskFullActive = true
+	s.diskFullSynced = true
 	s.withTerm(func(t *leaderTerm) {
 		t.noteDiskFullLocked(curPeriod)
 		t.discardFinishedLocked(curPeriod)
@@ -406,20 +379,15 @@ func (s *shardState) onDiskFullEntered() {
 }
 
 func (s *shardState) onDiskFullRecovered() {
-	isDiskFull := s.diskFull()
 	curPeriod := s.currentPeriod()
 	s.mu.Lock()
+	s.diskFullActive = false
+	s.diskFullSynced = true
 	s.withTerm(func(t *leaderTerm) {
 		if dfp, ok := t.diskFullPeriod.Get(); ok && curPeriod > dfp {
 			t.discardFinishedLocked(curPeriod)
-		} else if isDiskFull {
-			t.discardFinishedLocked(curPeriod)
 		}
-		if isDiskFull {
-			t.noteDiskFullLocked(curPeriod)
-		} else {
-			t.diskFullPeriod = opt.None[ids.StatsPeriodStart]()
-		}
+		t.diskFullPeriod = opt.None[ids.StatsPeriodStart]()
 	})
 	s.mu.Unlock()
 }
@@ -436,27 +404,26 @@ func (s *shardState) hasInFlight() bool {
 }
 
 func (s *shardState) RecordStatement(sample queryprocessor.StatementSample) {
-	isDiskFull := s.diskFull()
 	curPeriod := s.currentPeriod()
 	period := sample.PeriodStart
 	if !period.IsAligned() {
 		period = ids.StatsPeriodStartOf(period.EpochMicros())
 	}
 
-	bk := bucketKey{
-		period:      period,
-		fingerprint: sample.Fingerprint,
-		grpcCode:    sample.GRPCCode,
-	}
-	if tg, ok := sample.Tag.Get(); ok {
-		bk.hasTag = true
-		bk.tag = tg
-	}
+	var reason opt.Val[string]
 	if sample.GRPCCode != 0 {
 		if rs, ok := sample.Reason.Get(); ok && rs != "" {
-			bk.hasReason = true
-			bk.reason = rs
+			reason = opt.Some(rs)
 		}
+	}
+	bk := keyspace.StatementStatsKey{
+		PeriodStart: period,
+		Row: keyspace.StatementStatsShape{
+			Tag:         sample.Tag,
+			Fingerprint: sample.Fingerprint,
+		},
+		GRPCCode: sample.GRPCCode,
+		Reason:   reason,
 	}
 	val := keyspace.StatementStatsValue{
 		StatementTruncated:   sample.StatementTruncated,
@@ -481,9 +448,10 @@ func (s *shardState) RecordStatement(sample queryprocessor.StatementSample) {
 	var overflow bool
 	s.mu.Lock()
 	s.withTerm(func(t *leaderTerm) {
-		if isDiskFull {
-			t.noteDiskFullLocked(curPeriod)
-			t.discardFinishedLocked(curPeriod)
+		if s.diskFullActive {
+			if curPeriod > t.diskFullCut {
+				t.discardFinishedLocked(curPeriod)
+			}
 			if period < curPeriod {
 				return
 			}
@@ -491,16 +459,18 @@ func (s *shardState) RecordStatement(sample queryprocessor.StatementSample) {
 		if t.isHiddenLocked(period) {
 			return
 		}
-		pp := t.periodPairsOf(period)
-		pk := bk.pair()
-		if _, known := pp.known[pk]; !known {
-			if len(pp.known) >= MaxPairsPerPeriod {
-				bk = bk.otherKey()
-				val.Statement = opt.None[string]()
-				val.StatementTruncated = false
-				overflow = true
-			} else {
-				pp.known[pk] = struct{}{}
+		if sh, ok := bk.Row.(keyspace.StatementStatsShape); ok {
+			pp := t.periodPairsOf(period)
+			pk := pairKeyOf(sh)
+			if _, known := pp.known[pk]; !known {
+				if len(pp.known) >= MaxPairsPerPeriod {
+					bk = otherKeyOf(bk)
+					val.Statement = opt.None[string]()
+					val.StatementTruncated = false
+					overflow = true
+				} else {
+					pp.known[pk] = struct{}{}
+				}
 			}
 		}
 		t.addPendingLocked(bk, val)
@@ -512,16 +482,18 @@ func (s *shardState) RecordStatement(sample queryprocessor.StatementSample) {
 	}
 }
 
-func approxKeyBytes(bk bucketKey) int64 {
+func approxKeyBytes(bk keyspace.StatementStatsKey) int64 {
 	n := int64(16)
-	if bk.hasTag {
-		n += int64(len(bk.tag.String()))
-	}
-	if !bk.other {
+	switch row := bk.Row.(type) {
+	case keyspace.StatementStatsShape:
+		if tg, ok := row.Tag.Get(); ok {
+			n += int64(len(tg.String()))
+		}
 		n += ids.StatementFingerprintSize
+	case keyspace.StatementStatsOther:
 	}
-	if bk.hasReason {
-		n += int64(len(bk.reason))
+	if rs, ok := bk.Reason.Get(); ok {
+		n += int64(len(rs))
 	}
 	return n
 }

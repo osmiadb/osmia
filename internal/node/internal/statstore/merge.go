@@ -86,9 +86,9 @@ func (s *shardState) openStream() (sysview.StatementStatsStream, error) {
 	}
 
 	s.mu.Lock()
-	merged := make(map[bucketKey]keyspace.StatementStatsValue)
-	mergeInto := func(bk bucketKey, v keyspace.StatementStatsValue) {
-		if hasMinVis && bk.period < minVis {
+	merged := make(map[keyspace.StatementStatsKey]keyspace.StatementStatsValue)
+	mergeInto := func(bk keyspace.StatementStatsKey, v keyspace.StatementStatsValue) {
+		if hasMinVis && bk.PeriodStart < minVis {
 			return
 		}
 		merged[bk] = sysview.MergeStatementStatsValue(merged[bk], v)
@@ -106,7 +106,7 @@ func (s *shardState) openStream() (sysview.StatementStatsStream, error) {
 		case chunkIdle:
 		case chunkBuilding:
 			for _, it := range c.items {
-				if it.key.period >= t.diskFullCut {
+				if it.key.PeriodStart >= t.diskFullCut {
 					mergeInto(it.key, it.val)
 				}
 			}
@@ -131,7 +131,7 @@ func (s *shardState) openStream() (sysview.StatementStatsStream, error) {
 		deltas = make([]sysview.StatementStatsEntry, 0, len(merged))
 		for bk, v := range merged {
 			deltas = append(deltas, sysview.StatementStatsEntry{
-				Key:   bk.toKeyspace(),
+				Key:   bk,
 				Value: v,
 			})
 		}

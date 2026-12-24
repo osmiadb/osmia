@@ -36,12 +36,17 @@
 //     and COMMIT_RESULT_UNKNOWN. Unknown outcomes retain chunkInFlight until
 //     PreApplyEntry or OnSteppedDown instead of merging back into pending.
 //     Unexpected errors propagate to StopOnFailure.
-//   - While DiskFull is active, finished periods (< currentPeriod) are
-//     discarded from memory and nothing is flushed; the ongoing currentPeriod
-//     remains visible in memory until it ends or DiskFull clears.
-//     OnDiskFullEntered and OnDiskFullRecovered track diskFullPeriod and
-//     diskFullCut so finished periods that ended during DISK_FULL are
-//     discarded even if disk recovers before the next flush tick.
+//   - DISK_FULL state (diskFullActive and diskFullPeriod) has one owner:
+//     OnDiskFullEntered, OnDiskFullRecovered, and onBecameLeader (which reads
+//     cfg.DiskFull once if no callback has run yet). RecordStatement,
+//     flushStep, restoreBuildingToSwapped, and transitionBuildingToInFlight
+//     read that state under s.mu without polling cfg.DiskFull. While
+//     diskFullActive is true, finished periods (< currentPeriod) are discarded
+//     from memory once per period (O(1) once curPeriod <= diskFullCut) and
+//     nothing is flushed; the ongoing currentPeriod remains visible in memory
+//     until it ends or DiskFull clears. A failed flush with DISK_FULL discards
+//     finished periods (< currentPeriod) without modifying diskFullActive or
+//     diskFullPeriod.
 //   - Eviction always commits an updated minVisiblePeriod key alone and waits
 //     until applied before deleting any row keys below that period in chunks
 //     of at most EvictMaxKeys keys.

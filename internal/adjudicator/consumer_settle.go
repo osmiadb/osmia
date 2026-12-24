@@ -110,6 +110,41 @@ func randomUint64() uint64 {
 	return binary.BigEndian.Uint64(b[:])
 }
 
+// wantConsumerSettle queues the independent point keys read by settle so
+// cold-cache settlements avoid serial preload rounds.
+func wantConsumerSettle(l *kvstage.Loads, op commitrequest.ConsumerSettle) {
+	tenant := op.Tenant
+	l.WantPoint(consumerkey.ConsumerShardMetaKey(op.Consumer))
+	if key, err := consumerkey.ConsumerTenantStatsKey(op.Consumer, tenant); err == nil {
+		l.WantPoint(key)
+	}
+	for _, b := range bands {
+		if key, err := consumerkey.ConsumerActiveKey(op.Consumer, tenant, b, op.EventID); err == nil {
+			l.WantPoint(key)
+		}
+	}
+	if op.Action == commitrequest.SettleAck {
+		l.WantPoint(consumerkey.CompletedShardCountsKey(op.Consumer))
+		if key, err := consumerkey.CompletedCountsKey(op.Consumer, tenant); err == nil {
+			l.WantPoint(key)
+		}
+		if key, err := consumerkey.CompletedRecordKey(op.Consumer, tenant, op.EventID); err == nil {
+			l.WantPoint(key)
+		}
+		if key, err := consumerkey.CompletedBucketByIDKey(op.Consumer, tenant.Bucket()); err == nil {
+			l.WantPoint(key)
+		}
+	}
+}
+
+// wantConsumerExpire queues consumer metadata alongside the shard's 0x00 and
+// 0x10 completed_event roots before the first ConsumerExpire decision.
+func wantConsumerExpire(l *kvstage.Loads, op commitrequest.ConsumerExpire) {
+	l.WantPoint(consumerkey.ConsumerShardMetaKey(op.Consumer))
+	l.WantPoint(consumerkey.CompletedShardCountsKey(op.Consumer))
+	l.WantLoose(consumerkey.CompletedBucketAgeSpan(op.Consumer), max(kvstage.DefaultWindow, maxCompletedEvictPerExpire+1))
+}
+
 // receiptInvalid is the failure of a settlement whose receipt names no
 // delivery in progress.
 func receiptInvalid() error {

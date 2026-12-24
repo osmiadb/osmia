@@ -492,35 +492,12 @@ func (w opWants) VisitConsumerDeliver(op commitrequest.ConsumerDeliver) error {
 }
 
 func (w opWants) VisitConsumerSettle(op commitrequest.ConsumerSettle) error {
-	l, tenant := w.l, op.Tenant
-	l.WantPoint(consumerkey.ConsumerShardMetaKey(op.Consumer))
-	if key, err := consumerkey.ConsumerTenantStatsKey(op.Consumer, tenant); err == nil {
-		l.WantPoint(key)
-	}
-	for _, b := range bands {
-		if key, err := consumerkey.ConsumerActiveKey(op.Consumer, tenant, b, op.EventID); err == nil {
-			l.WantPoint(key)
-		}
-	}
-	if op.Action == commitrequest.SettleAck {
-		l.WantPoint(consumerkey.CompletedShardCountsKey(op.Consumer))
-		if key, err := consumerkey.CompletedCountsKey(op.Consumer, tenant); err == nil {
-			l.WantPoint(key)
-		}
-		if key, err := consumerkey.CompletedRecordKey(op.Consumer, tenant, op.EventID); err == nil {
-			l.WantPoint(key)
-		}
-		if key, err := consumerkey.CompletedBucketByIDKey(op.Consumer, tenant.Bucket()); err == nil {
-			l.WantPoint(key)
-		}
-	}
+	wantConsumerSettle(w.l, op)
 	return nil
 }
 
 func (w opWants) VisitConsumerExpire(op commitrequest.ConsumerExpire) error {
-	w.l.WantPoint(consumerkey.ConsumerShardMetaKey(op.Consumer))
-	w.l.WantPoint(consumerkey.CompletedShardCountsKey(op.Consumer))
-	w.l.WantLoose(consumerkey.CompletedBucketAgeSpan(op.Consumer), max(kvstage.DefaultWindow, maxCompletedEvictPerExpire+1))
+	wantConsumerExpire(w.l, op)
 	return nil
 }
 

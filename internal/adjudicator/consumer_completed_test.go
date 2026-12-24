@@ -1381,6 +1381,34 @@ func TestCompletedEvictionsStressLayouts(t *testing.T) {
 	})
 }
 
+func testCompletedHelper(st *kvstage.Stage) *consumerCompleted {
+	return &consumerCompleted{core: &consumerDecider{
+		kv:   st,
+		cons: nil,
+		now:  0,
+		set:  nil,
+		str: streamHooks{
+			preloadAllocSeq: nil,
+			allocSeq:        nil,
+			freePos:         nil,
+			queueLeave:      nil,
+			queueEnter:      nil,
+			queueFits:       nil,
+			streamTenant:    nil,
+		},
+		sch: scheduleHooks{
+			blockingTick: nil,
+			tickLeft:     nil,
+		},
+		leave:    nil,
+		setMore:  nil,
+		fence:    nil,
+		consMap:  nil,
+		consList: nil,
+		scanned:  0,
+	}}
+}
+
 func TestCompletedEvict300BucketsPaginationAndLookahead(t *testing.T) {
 	buckets := distinctBucketTenantNames(t, 300)
 	c := testConsumer(10, 1)
@@ -1448,7 +1476,7 @@ func TestCompletedEvict300BucketsPaginationAndLookahead(t *testing.T) {
 		}
 		st.Del(ak)
 	}
-	cc := &consumerCompleted{core: &consumerDecider{kv: st}}
+	cc := testCompletedHelper(st)
 	var ageEntries []evictBucketEntry
 	ageRounds := 0
 	for range 4 {
@@ -1524,7 +1552,7 @@ func TestCompletedEvictSkipPaginationRegrowAndEmptyTimeRetry(t *testing.T) {
 		// and 4 pagination windows on bucket 1 (8 tenants).
 		loads := kvstage.NewLoads()
 		st := e.a.streams.cache.NewStage(loads)
-		cc := &consumerCompleted{core: &consumerDecider{kv: st}}
+		cc := testCompletedHelper(st)
 		rc := &runConsumer{id: c.ID, def: c}
 		need := []evictBucketEntry{
 			{oldestAt: baseAt.Add(1), bucketID: b0},
@@ -1554,7 +1582,7 @@ func TestCompletedEvictSkipPaginationRegrowAndEmptyTimeRetry(t *testing.T) {
 		// round 4 remaining, so bucket 1 is pruned once bucket 0 finishes.
 		loads2 := kvstage.NewLoads()
 		st2 := e.a.streams.cache.NewStage(loads2)
-		cc2 := &consumerCompleted{core: &consumerDecider{kv: st2}}
+		cc2 := testCompletedHelper(st2)
 		var pruned evictBucketSet
 		for range 8 {
 			res, ab, ok := cc2.scanEvictBuckets(rc, uint64(len(recs)), st2.OverlayView(), need, 2, 2).Unwrap()
@@ -1650,7 +1678,7 @@ func TestCompletedEvictSkipPaginationRegrowAndEmptyTimeRetry(t *testing.T) {
 			}
 			st.Del(tk)
 		}
-		cc := &consumerCompleted{core: &consumerDecider{kv: st}}
+		cc := testCompletedHelper(st)
 		rc := &runConsumer{id: c.ID, def: c}
 		if _, ab, ok := cc.loadCandidateTimeWindows(rc, st.OverlayView(), cands9, 9).Unwrap(); ok || ab.IsFault() {
 			t.Fatalf("retry round 1 = (%v, ok=%t), want miss", ab, ok)

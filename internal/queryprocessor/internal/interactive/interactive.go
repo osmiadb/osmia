@@ -22,11 +22,13 @@
 //   - On the first statement of a session with an idempotency key, fence
 //     verification runs before recorded-key validation after take-over, which
 //     runs before the DISK_FULL idempotency TTL check (fence -> recorded key ->
-//     TTL). StepHooks.AdmitDiskFull runs this sequence before statement
-//     execution for FenceKnown transitions (and runs recorded key -> TTL after
-//     StepHooks.Before for FenceAlreadyChecked). For FenceDeferred transitions,
-//     StepHooks.After runs fence (when the statement changes the fence) ->
-//     recorded key -> TTL after statement execution evaluates the transition.
+//     TTL). StepHooks.Admit runs this sequence before statement execution for
+//     FenceKnown transitions (and runs recorded key -> TTL after
+//     StepHooks.Before for FenceAlreadyChecked). StepHooks.AdmitDiskFull runs
+//     per-step DISK_FULL admission separately after bind. For FenceDeferred
+//     transitions, StepHooks.After runs fence (when the statement changes the
+//     fence) -> recorded key -> TTL after statement execution evaluates the
+//     transition.
 package interactive
 
 import (
@@ -201,7 +203,8 @@ func FenceDeferred() FenceCheck { return fenceDefer{} }
 type StepHooks struct {
 	Cap            auth.DataTxCap
 	Before         func() error
-	AdmitDiskFull  func(FenceCheck, func(*diskfull.TxSummary) error) error
+	Admit          func(FenceCheck) error
+	AdmitDiskFull  func(func(*diskfull.TxSummary) error) error
 	After          func(changesFence bool) error
 	RecordStepAuth func(privs []idempotency.PrivilegeEntry, nonLifecycle bool, audit opt.Val[AuditEntry]) error
 }
@@ -539,7 +542,7 @@ func (it *Session[S]) stepHooks(absStmtNum int) StepHooks {
 			}
 			return it.checkFence()
 		},
-		AdmitDiskFull: func(fence FenceCheck, fn func(*diskfull.TxSummary) error) error {
+		Admit: func(fence FenceCheck) error {
 			if d, denied := it.admission.(admitDenied); denied {
 				it.admission = admitOwn{}
 				return d.err
@@ -566,6 +569,9 @@ func (it *Session[S]) stepHooks(absStmtNum int) StepHooks {
 			default:
 				return dberr.Internal(errors.New("interactive fence check state is missing"))
 			}
+			return nil
+		},
+		AdmitDiskFull: func(fn func(*diskfull.TxSummary) error) error {
 			return fn(&it.diskFull)
 		},
 		After: func(changes bool) error {

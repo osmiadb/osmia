@@ -17,6 +17,7 @@ var nodeComponents = map[string]Component{
 			"node/internal/nodemetrics",
 			"node/internal/refkv",
 			"node/internal/shardcommit",
+			"node/internal/statstore",
 			"node/internal/streamupkeep",
 			"node/internal/termclock",
 			"node/internal/tokenuse",
@@ -66,6 +67,26 @@ var nodeComponents = map[string]Component{
 		MayUse: []string{
 			"commitrequest",
 			"format/logentry",
+		},
+	},
+	"node/internal/statstore": {
+		MayUse: []string{
+			"commitrequest",
+			"format/keyspace",
+			"format/logentry",
+			"node/internal/diskmon",
+			"node/internal/shardcommit",
+			"queryprocessor",
+			"queryprocessor/sql/sysview",
+		},
+		MayTestUse: []string{
+			"adjudicator",
+			"journal",
+			"journal/mem",
+			"storage/columnar",
+			"storage/kv",
+			"storage/statemachine",
+			"storage/stream",
 		},
 	},
 	"node/internal/catobserver": {

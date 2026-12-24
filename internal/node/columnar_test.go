@@ -724,6 +724,11 @@ func TestARewriteLetsGoOfItsOldFileWithNoNewEntry(t *testing.T) {
 	if !exists() || !sh.machine.Unflushed() {
 		t.Fatal("the old file is gone before a flush made the rewrite durable")
 	}
+	// Stop periodic statement_stats flushes for the setup SQL so no entry
+	// commits on the shard after the rewrite.
+	if err := c.n.stats.CloseShard(sh.id); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := c.vc.Advance(checkpointTime); err != nil {
 		t.Fatal(err)
 	}

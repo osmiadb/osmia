@@ -136,13 +136,16 @@ func (p *Processor) checkJob(ctx context.Context, tn tenant.Key, fence fencetoke
 		err = p.admitRead(s.Get, req.Tenant(), fence)
 	}
 	if err == nil {
+		ss := stmtStatsOf(p)
+		start := ss.startTime()
 		err = bindErr
-	}
-	if err == nil {
-		_, err = boundParamValues(params)(cp.Bound.Params, cp.Bound.Optionals)
-	}
-	if err == nil {
-		err = dberr.New(reasons.Unimplemented, "this server does not run the job of START JOB")
+		if err == nil {
+			_, err = boundParamValues(params)(cp.Bound.Params, cp.Bound.Optionals)
+		}
+		if err == nil {
+			err = dberr.New(reasons.Unimplemented, "this server does not run the job of START JOB")
+		}
+		ss.record(req, parsed, err, ss.elapsedSince(start), 0, 0, 0, nil, false, true, nil)
 	}
 	if cerr := q.Close(); cerr != nil {
 		return errors.Join(err, cerr)

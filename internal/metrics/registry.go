@@ -90,6 +90,9 @@ type Registry struct {
 	// watches gives the values of osmia_watches_active,
 	// osmia_watch_read_record_bytes, and osmia_watch_events_total.
 	watches atomic.Pointer[func() Watches]
+	// statementStats gives the leader-only values of
+	// osmia_statement_stats_period_pairs and osmia_statement_stats_bytes.
+	statementStats atomic.Pointer[func() []StatementStats]
 }
 
 // catalogObserver gives the values of the gauges of the catalog: versions
@@ -235,6 +238,9 @@ func NewRegistry(logWriteFailures func() uint64, memoryLimit int64) (*Registry, 
 		return nil, err
 	}
 	if err := r.registerAuth(); err != nil {
+		return nil, err
+	}
+	if err := registerStatementStats(r); err != nil {
 		return nil, err
 	}
 	if err := registerProcess(r.reg); err != nil {

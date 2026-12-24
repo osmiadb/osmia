@@ -218,13 +218,17 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 		page = exec.PageRequest{Size: s.PageSize, Token: s.PageToken}
 	}
 	changes := fenceStatement(parsed.Statement)
-	var before func() error
-	if !changes {
-		before = hooks.Before
-	}
 	fenceCheck := interactiveFenceCheck(tx, absStmtNum, hooks.Cap, parsed)
+	before := func() error {
+		if !changes {
+			if err := hooks.Before(); err != nil {
+				return err
+			}
+		}
+		return hooks.Admit(fenceCheck)
+	}
 	postLookup := func(class bind.DiskFullClass) error {
-		return hooks.AdmitDiskFull(fenceCheck, func(sum *diskfull.TxSummary) error {
+		return hooks.AdmitDiskFull(func(sum *diskfull.TxSummary) error {
 			return diskfull.AdmitStep(diskfull.IsFull(p.diskFull), false, sum, class, parsed.Statement)
 		})
 	}
@@ -244,9 +248,15 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 		stepPrivs, stepNonLifecycle = pe, nl
 		return nil
 	}
-	res, _, err := executeWithBound(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, sa, before, postLookup, onBound)
+	ss := stmtStatsOf(p)
+	res, _, sample, err := executeWithBound(tx, p.plans, absStmtNum, parsed, s, page, p.lead, readOnly, errInteractiveDeferred, nil, nil, nil, nil, sa, before, postLookup, onBound, ss)
 	if err == nil {
 		err = hooks.After(changes)
+		if err == nil {
+			ss.emit(sample)
+		}
+	} else {
+		ss.emit(sample)
 	}
 	if err != nil {
 		return exec.Result{}, err

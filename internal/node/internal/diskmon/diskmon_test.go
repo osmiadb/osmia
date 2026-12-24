@@ -235,8 +235,20 @@ func TestDiskFullTransitionsForecastHysteresisAndBackwardClock(t *testing.T) {
 		t.Fatalf("at ~78.31h ETA (>76h exit horizon) DiskSpaceLow stayed true")
 	}
 
-	// Enter DISK_FULL and verify recovery callback runs outside mu.
-	var recovered atomic.Int32
+	// Enter DISK_FULL and verify enter and recovery callbacks run outside mu.
+	var entered, recovered atomic.Int32
+	enter := func(g TransitionGen) {
+		if !g.Full() {
+			return
+		}
+		if !m.IsDiskFull() || m.State() != g {
+			t.Error("enter callback observed IsDiskFull=false")
+		}
+		// Registering a callback inside enter proves mu is not held.
+		m.OnTransition(func(TransitionGen) {})
+		entered.Add(1)
+	}
+	m.OnTransition(enter)
 	m.OnRecover(func() {
 		if m.IsDiskFull() {
 			t.Error("recovery callback observed IsDiskFull=true")
@@ -250,12 +262,15 @@ func TestDiskFullTransitionsForecastHysteresisAndBackwardClock(t *testing.T) {
 	if err := m.Refresh(); err != nil {
 		t.Fatal(err)
 	}
-	if !m.IsDiskFull() || !m.DiskSpaceLow() {
-		t.Fatalf("below stop snapshot = %+v, want full=true low=true", m.Snapshot())
+	if !m.IsDiskFull() || !m.DiskSpaceLow() || entered.Load() != 1 {
+		t.Fatalf("below stop snapshot=%+v entered=%d, want full=true low=true entered=1", m.Snapshot(), entered.Load())
 	}
 	// Second refresh while still full emits no duplicate transition.
 	if err := m.Refresh(); err != nil {
 		t.Fatal(err)
+	}
+	if entered.Load() != 1 {
+		t.Fatalf("duplicate refresh while full fired the enter transition %d times, want 1", entered.Load())
 	}
 	avail.Store(stop + 100*giB)
 	if err := m.Refresh(); err != nil {

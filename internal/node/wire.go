@@ -170,6 +170,8 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		RefStepMax:    n.ref.StepBytesMax,
 		DataShards:    dataMachines,
 	})
+	n.stats = newStatsCoordinator(n)
+	n.diskMon.OnTransition(n.stats.OnDiskTransition)
 	n.consumers = delivery.New(delivery.Config{
 		Shards:        newDeliveryAccess(n),
 		Executor:      o.Executor,
@@ -418,6 +420,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		o.Metrics.ObserveColumnar(n.columnar.Metrics)
 		o.Metrics.ObserveBackup(n.metricsCol.Backup)
 		metrics.ObserveWatches(o.Metrics, n.watches.MetricsSnapshot)
+		metrics.ObserveStatementStats(o.Metrics, n.stats.Metrics)
 		registerFree := !o.InMemory && n.diskMon.FreeBytes().IsSome()
 		if err := o.Metrics.ObserveDisk(registerFree, func() metrics.Disk {
 			sn := n.diskMon.Snapshot()
@@ -477,13 +480,14 @@ func startupNeedsCheckpoint(cl clusterLog, shards []*shardUnit) (bool, error) {
 func (n *Node) server() sysview.Server {
 	nodeID := cmp.Or(n.o.NodeID, "local")
 	s := sysview.Server{
-		InMemory:           n.o.InMemory,
-		MemoryLimit:        n.o.MemoryLimit,
-		DiskWriteStopBytes: func() uint64 { return uint64(n.diskMon.StopBytes()) },
-		DiskSpaceLow:       n.diskMon.DiskSpaceLow,
-		ConsumerWorkers:    n.consumers.Workers,
-		OutboxLastError:    n.outbox.LastError,
-		TokenLastUsed:      n.tokenUsage.LastUsed,
+		InMemory:              n.o.InMemory,
+		MemoryLimit:           n.o.MemoryLimit,
+		DiskWriteStopBytes:    func() uint64 { return uint64(n.diskMon.StopBytes()) },
+		DiskSpaceLow:          n.diskMon.DiskSpaceLow,
+		ConsumerWorkers:       n.consumers.Workers,
+		OutboxLastError:       n.outbox.LastError,
+		TokenLastUsed:         n.tokenUsage.LastUsed,
+		StatementStatsStreams: n.stats.OpenStreams,
 		TokenIssuerStats: func() []sysview.TokenIssuerStat {
 			stats := n.jwks.Stats(nodeID)
 			out := make([]sysview.TokenIssuerStat, len(stats))

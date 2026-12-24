@@ -76,7 +76,7 @@ func parseSteps(t testing.TB, steps []Step) []*syntax.Parsed {
 // record of the reads.
 func runIn(t testing.TB, tx *txn.Tx, steps ...Step) []exec.Result {
 	t.Helper()
-	res, err := run(t.Context(), authorizer{}, nil, tx, &batchRun{plans: &plancache.Cache{}, parsed: parseSteps(t, steps), steps: steps, auth: DataBatch(internalcap.MintLoopbackDataTx())}, nil, nil, firstStepAuth{}, false)
+	res, err := run(t.Context(), authorizer{}, nil, tx, &batchRun{plans: &plancache.Cache{}, parsed: parseSteps(t, steps), steps: steps, auth: DataBatch(internalcap.MintLoopbackDataTx())}, nil, nil, firstStepAuth{}, false, stmtStats{})
 	if err != nil {
 		t.Fatalf("run %v: %v", steps, err)
 	}

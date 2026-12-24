@@ -110,6 +110,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 			Now:       p.now,
 			Lead:      p.lead,
 			Prepare: func(bindTx *multiview.MetaBindView) (multiview.PreparedScatter, error) {
+				ss := stmtStatsOf(p)
 				cp, bindErr := p.plans.LookupPlan(bindTx, parsed, bind.Request{Scope: bind.ScopeOf(bindTx.Tenant()), Query: true, ReadOnly: true, Paginated: page.Size > 0}, nil)
 				if err := p.auth.query(bindTx.AuthSnapshot, cap, bindTx.Tenant(), parsed.Statement.Kind(), cp.Bound); err != nil {
 					return multiview.PreparedScatter{}, err
@@ -144,10 +145,12 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 					}
 				}
 				if bindErr != nil {
+					ss.record(req, parsed, bindErr, 0, 0, 0, 0, nil, page.Size > 0, true, nil)
 					return multiview.PreparedScatter{}, bindErr
 				}
 				values, err := boundParamValues(params)(cp.Bound.Params, cp.Bound.Optionals)
 				if err != nil {
+					ss.record(req, parsed, err, 0, 0, 0, 0, nil, page.Size > 0, true, nil)
 					return multiview.PreparedScatter{}, err
 				}
 				return multiview.PreparedScatter{
@@ -155,7 +158,11 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 					NeedGlobal: emitsWM,
 					OnGlobal:   onGlobal,
 					Stream: func(mv *multiview.MultiView, st *account.Statement, lead exec.Leader) (exec.PageTokens, error) {
-						return exec.StreamPage(exec.ShardedReadOnly(mv), st, cp.Bound.Plan, values, lead, page, out)
+						cr := &countingRows{out: out}
+						start := ss.startTime()
+						tokens, err := exec.StreamPage(exec.ShardedReadOnly(mv), st, cp.Bound.Plan, values, lead, page, cr)
+						ss.record(req, parsed, err, ss.elapsedSince(start), cr.count, 0, 0, st, page.Size > 0, true, nil)
+						return tokens, err
 					},
 				}, nil
 			},
@@ -343,7 +350,7 @@ func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fe
 			reportCatalogVersion(ctx, s.Catalog().Version())
 			return false, nil
 		}
-		tokens, reopen, err := p.queryPageOn(s, shared, req, parsed, params, page, cap, p.auth, admit, out)
+		tokens, reopen, err := p.queryPageOn(s, shared, req, parsed, params, page, cap, p.auth, admit, stmtStatsOf(p), out)
 		if reopen {
 			continue
 		}
@@ -415,7 +422,7 @@ func runSingleMode2(ctx context.Context, p *Processor, req *account.Request, par
 			reportCatalogVersion(ctx, s.Catalog().Version())
 			return false, nil
 		}
-		tokens, reopen, err := p.queryPageOn(s, nil, req, parsed, params, page, cap, p.auth, admit, out)
+		tokens, reopen, err := p.queryPageOn(s, nil, req, parsed, params, page, cap, p.auth, admit, stmtStatsOf(p), out)
 		if reopen {
 			continue
 		}
@@ -430,7 +437,7 @@ func runSingleMode2(ctx context.Context, p *Processor, req *account.Request, par
 	}
 }
 
-func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, cap auth.QueryCap, az authorizer, admit func(*plancache.Bound, error) (bool, error), out exec.Rows) (exec.PageTokens, bool, error) {
+func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, cap auth.QueryCap, az authorizer, admit func(*plancache.Bound, error) (bool, error), ss stmtStats, out exec.Rows) (exec.PageTokens, bool, error) {
 	q := multiview.NewSingleView(s, shared, req)
 	r.snapshots.Watch(s.Entry(), snapshots.HolderQuery, q.Expire)
 	if shared != nil {
@@ -442,22 +449,25 @@ func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, 
 	if err == nil && admit != nil {
 		reopen, err = admit(cp.Bound, bindErr)
 	}
-	if err == nil && !reopen {
-		err = bindErr
-	}
 	var tokens exec.PageTokens
 	if err == nil && !reopen {
-		var values *bind.ParamValues
-		if values, err = boundParamValues(params)(cp.Bound.Params, cp.Bound.Optionals); err == nil {
-			var st *account.Statement
-			if st, err = r.statement(q.Account()); err == nil {
-				runTx := exec.ReadOnly(q)
-				if cp.Crossed {
-					runTx = exec.ReadOnly(crossedRead{SingleView: q, tn: cp.Filler})
+		start := ss.startTime()
+		var st *account.Statement
+		cr := &countingRows{out: out}
+		err = bindErr
+		if err == nil {
+			var values *bind.ParamValues
+			if values, err = boundParamValues(params)(cp.Bound.Params, cp.Bound.Optionals); err == nil {
+				if st, err = r.statement(q.Account()); err == nil {
+					runTx := exec.ReadOnly(q)
+					if cp.Crossed {
+						runTx = exec.ReadOnly(crossedRead{SingleView: q, tn: cp.Filler})
+					}
+					tokens, err = exec.StreamPage(runTx, st, cp.Bound.Plan, values, r.lead, page, cr)
 				}
-				tokens, err = exec.StreamPage(runTx, st, cp.Bound.Plan, values, r.lead, page, out)
 			}
 		}
+		ss.record(req, parsed, err, ss.elapsedSince(start), cr.count, 0, 0, st, page.Size > 0, true, nil)
 	}
 	if cerr := q.Close(); cerr != nil {
 		return exec.PageTokens{}, false, errors.Join(err, cerr)

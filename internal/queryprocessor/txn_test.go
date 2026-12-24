@@ -163,7 +163,12 @@ func newEnv(t testing.TB, feed bool) *env {
 // start starts a leader on e with the clock c.
 func (e *env) start(t testing.TB, c clock.Clock) *Processor {
 	t.Helper()
-	l, err := startOn(t.Context(), e.log, e.machine.Views(), c, nil)
+	return e.startWithStats(t, c, nil)
+}
+
+func (e *env) startWithStats(t testing.TB, c clock.Clock, stats StatsRecorder) *Processor {
+	t.Helper()
+	l, err := startOnWithStats(t.Context(), e.log, e.machine.Views(), c, nil, stats)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -181,6 +186,10 @@ type testMetrics interface {
 // new Adjudicator, and the Query Processor on it. Both run on the clock c,
 // and record their metrics in m, which can be nil.
 func startOn(ctx context.Context, log journal.Log, views *statemachine.Views, c clock.Clock, m testMetrics) (*Processor, error) {
+	return startOnWithStats(ctx, log, views, c, m, nil)
+}
+
+func startOnWithStats(ctx context.Context, log journal.Log, views *statemachine.Views, c clock.Clock, m testMetrics, stats StatsRecorder) (*Processor, error) {
 	state := stateViews{views}
 	highest, err := HighestObjectID(state)
 	if err != nil {
@@ -209,7 +218,7 @@ func startOn(ctx context.Context, log journal.Log, views *statemachine.Views, c 
 		ShardID:       "shard_1",
 		ShardMapEpoch: func() ids.ShardMapEpoch { return 1 },
 	})
-	return Start(ctx, Config{Storage: state, Journal: log, Adjudicator: &testAdjudicator{Adjudicator: adj}, Clock: c, Metrics: metrics, PendingAudits: NewPendingAudits()})
+	return Start(ctx, Config{Storage: state, Journal: log, Adjudicator: &testAdjudicator{Adjudicator: adj}, Clock: c, Metrics: metrics, PendingAudits: NewPendingAudits(), Stats: stats})
 }
 
 // stateViews is the State Machine as the Query Processor asks it for

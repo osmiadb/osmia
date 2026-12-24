@@ -203,6 +203,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
+	"github.com/osmiadb/osmia/internal/node/internal/statstore"
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
 	"github.com/osmiadb/osmia/internal/node/internal/termclock"
 	"github.com/osmiadb/osmia/internal/node/internal/tokenuse"
@@ -404,6 +405,7 @@ type Node struct {
 	jwks           *jwks.Manager
 	tokenUsage     *tokenuse.Tracker
 	diskMon        *diskmon.Monitor
+	stats          *statstore.Coordinator
 	metricsAgg     *nodemetrics.Aggregator
 	metricsCol     *nodemetrics.Collector
 	checkpointer   *checkpointer.Checkpointer
@@ -866,6 +868,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		PendingAudits: n.meta.pendingAudits,
 		DiskFull:      n.diskMon.IsDiskFull,
 		InFlight:      n.inFlight,
+		Stats:         n.stats.Recorder(shardmap.MetaID),
 	})
 	if err != nil {
 		return nil, err
@@ -936,6 +939,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			PendingAudits: sh.pendingAudits,
 			DiskFull:      n.diskMon.IsDiskFull,
 			InFlight:      n.inFlight,
+			Stats:         n.stats.Recorder(sh.id),
 		})
 		if err != nil {
 			return nil, err

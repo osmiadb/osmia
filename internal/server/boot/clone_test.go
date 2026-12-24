@@ -272,8 +272,11 @@ func TestCloneIdleSegmentAgeAndPostInsertSucceeds(t *testing.T) {
 			Steps: []*osmiav1.SqlStep{{Sql: "INSERT INTO items (id, body) VALUES (1, 'seed')"}},
 		})
 
-		// Advance past checkpointTime (30m) and run background so the active
-		// WAL segment rotates to a brand-new empty segment with zero frames.
+		// Advance past the 1-minute statement_stats flush interval first so
+		// pending stats flush into the current segment before the 30-minute
+		// idle checkpoint rotates the WAL to a brand-new empty segment.
+		sleepBubble(2 * time.Minute)
+		env.runBackground()
 		sleepBubble(31 * time.Minute)
 		env.runBackground()
 		host := node.CloneHost(env.node)

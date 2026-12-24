@@ -42,11 +42,14 @@ func FuzzDecode(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
+	_, maxToken := mustMaxToken(f, dbID)
 	f.Add("")
 	f.Add("bad")
 	f.Add(noTenant)
 	f.Add(withTenant)
 	f.Add(withTenant + "A")
+	f.Add(maxToken)
+	f.Add(maxToken + "A")
 
 	f.Fuzz(func(t *testing.T, s string) {
 		var tok watermark.Token

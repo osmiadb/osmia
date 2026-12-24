@@ -34,6 +34,31 @@ func sealRaw(raw []byte) string {
 	return base64.RawURLEncoding.Strict().EncodeToString(buf)
 }
 
+func mustMaxToken(t testing.TB, dbID ids.DatabaseID) (tenantID, encoded string) {
+	t.Helper()
+	tenantID = strings.Repeat("aZ0._:-", 18) + "ab"
+	if len(tenantID) != watermark.MaxTenantIDBytes {
+		t.Fatalf("len(tenantID) = %d, want %d", len(tenantID), watermark.MaxTenantIDBytes)
+	}
+	encoded, err := watermark.Encode(watermark.Token{
+		DatabaseID: dbID,
+		Partition:  keyspace.ForTenant(keyspace.MaxTenantTypeID-1, tenantID),
+		Pos: watermark.Pos{
+			LSN:            123456,
+			RefLSN:         opt.Some(logentry.LSN(789)),
+			CatalogVersion: 99,
+			ShardMapEpoch:  5,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Encode max token: %v", err)
+	}
+	if len(encoded) != watermark.MaxEncodedBytes {
+		t.Fatalf("len(maxToken) = %d, want %d", len(encoded), watermark.MaxEncodedBytes)
+	}
+	return tenantID, encoded
+}
+
 func TestEncodeDecodeRoundTrip(t *testing.T) {
 	dbID := mustDBID(t, "019512ef-0000-7000-8000-000000000001")
 	maxTenantID := strings.Repeat("aZ0._:-", 18) + "ab"
@@ -258,46 +283,72 @@ func TestDecodeRejectsMalformedInputs(t *testing.T) {
 	// Build standard-base64 / padded variants.
 	padded := validNoTenant + "=="
 
+	maxTenantID, maxToken := mustMaxToken(t, dbID)
+
+	const (
+		errInvalidLength        = "watermark has invalid encoded length"
+		errInvalidBase64        = "watermark has invalid base64 encoding"
+		errInvalidChecksum      = "watermark checksum mismatch"
+		errInvalidVersion       = "watermark has unsupported version"
+		errZeroDatabaseID       = "watermark has zero database ID"
+		errInvalidPartitionFlag = "watermark has invalid partition flag"
+		errInvalidTenantTypeID  = "watermark has invalid tenant type ID"
+		errInvalidTenantIDLen   = "watermark has invalid tenant ID length"
+		errInvalidTenantIDByte  = "watermark has invalid tenant ID byte"
+		errNonZeroAbsentRefLSN  = "watermark has non-zero reference LSN with absent flag"
+		errInvalidRefFlag       = "watermark has invalid reference LSN flag"
+		errInvalidTrailingBytes = "watermark has unexpected binary length"
+	)
+
 	cases := []struct {
 		name      string
 		input     string
+		wantErr   string
 		forbidden string
 	}{
-		{name: "empty", input: ""},
-		{name: "too short", input: validNoTenant[:10], forbidden: validNoTenant[:10]},
-		{name: "over max encoded bytes", input: strings.Repeat("A", watermark.MaxEncodedBytes+1), forbidden: "AAAA"},
-		{name: "padded base64", input: padded, forbidden: validNoTenant},
-		{name: "embedded CR", input: validNoTenant[:10] + "\r" + validNoTenant[10:], forbidden: "\r"},
-		{name: "embedded LF", input: validNoTenant[:10] + "\n" + validNoTenant[10:], forbidden: "\n"},
-		{name: "invalid base64 char", input: "!" + validNoTenant[1:], forbidden: "!"},
-		{name: "non-canonical padding bits", input: nonCanonicalB64, forbidden: nonCanonicalB64},
-		{name: "checksum mismatch", input: base64.RawURLEncoding.Strict().EncodeToString(badCRC)},
-		{name: "version 0", input: sealRaw(flipByte(payloadValid, 0, 0))},
-		{name: "version 2", input: sealRaw(flipByte(payloadValid, 0, 2))},
-		{name: "zero database ID", input: sealRaw(append([]byte{watermark.Version}, append(make([]byte, 16), payloadValid[17:]...)...))},
-		{name: "invalid partition flag", input: sealRaw(flipByte(payloadValid, 17, 0x02))},
-		{name: "zero tenant type ID", input: sealRaw(makeTenantPayload(0, "t1", 0, 0))},
-		{name: "tenant type ID at bound", input: sealRaw(makeTenantPayload(uint64(keyspace.MaxTenantTypeID), "t1", 0, 0))},
-		{name: "tenant ID length 0", input: sealRaw(makeTenantPayload(1, "", 0, 0))},
-		{name: "tenant ID length 129", input: sealRaw(makeTenantPayload(1, strings.Repeat("x", 129), 0, 0))},
-		{name: "tenant ID invalid byte", input: sealRaw(makeTenantPayload(1, "secret!id", 0, 0)), forbidden: "secret!id"},
-		{name: "tenant ID NUL byte", input: sealRaw(makeTenantPayload(1, "bad\x00id", 0, 0))},
-		{name: "tenant ID non-ASCII byte", input: sealRaw(makeTenantPayload(1, "bad\xffid", 0, 0))},
-		{name: "absent ref flag with non-zero ref LSN", input: sealRaw(makeTenantPayload(1, "t1", 0, 1))},
-		{name: "invalid ref flag", input: sealRaw(makeTenantPayload(1, "t1", 2, 0))},
-		{name: "no tenant absent ref non-zero", input: sealRaw(flipByte(payloadValid, 1+16+1+8+1, 1))},
-		{name: "no tenant invalid ref flag", input: sealRaw(flipByte(payloadValid, 1+16+1+8, 2))},
-		{name: "truncated tenant header", input: sealRaw(payloadValid[:17])},
-		{name: "trailing byte", input: sealRaw(append(append([]byte(nil), payloadValid...), 0x00))},
-		{name: "tenant trailing byte", input: sealRaw(append(makeTenantPayload(1, "t1", 0, 0), 0x00))},
+		{name: "empty", input: "", wantErr: errInvalidLength},
+		{name: "too short", input: validNoTenant[:10], wantErr: errInvalidLength, forbidden: validNoTenant[:10]},
+		{name: "over max encoded bytes", input: strings.Repeat("A", watermark.MaxEncodedBytes+1), wantErr: errInvalidLength, forbidden: "AAAA"},
+		{name: "max token plus one byte", input: maxToken + "A", wantErr: errInvalidLength, forbidden: maxTenantID},
+		{name: "max token plus trailing garbage", input: maxToken + "!!garbage", wantErr: errInvalidLength, forbidden: "!!garbage"},
+		{name: "padded base64", input: padded, wantErr: errInvalidBase64, forbidden: validNoTenant},
+		{name: "embedded CR", input: validNoTenant[:10] + "\r" + validNoTenant[10:], wantErr: errInvalidBase64, forbidden: "\r"},
+		{name: "embedded LF", input: validNoTenant[:10] + "\n" + validNoTenant[10:], wantErr: errInvalidBase64, forbidden: "\n"},
+		{name: "invalid base64 char", input: "!" + validNoTenant[1:], wantErr: errInvalidBase64, forbidden: "!"},
+		{name: "non-canonical padding bits", input: nonCanonicalB64, wantErr: errInvalidBase64, forbidden: nonCanonicalB64},
+		{name: "checksum mismatch", input: base64.RawURLEncoding.Strict().EncodeToString(badCRC), wantErr: errInvalidChecksum},
+		{name: "version 0", input: sealRaw(flipByte(payloadValid, 0, 0)), wantErr: errInvalidVersion},
+		{name: "version 2", input: sealRaw(flipByte(payloadValid, 0, 2)), wantErr: errInvalidVersion},
+		{name: "zero database ID", input: sealRaw(append([]byte{watermark.Version}, append(make([]byte, 16), payloadValid[17:]...)...)), wantErr: errZeroDatabaseID},
+		{name: "invalid partition flag", input: sealRaw(flipByte(payloadValid, 17, 0x02)), wantErr: errInvalidPartitionFlag},
+		{name: "zero tenant type ID", input: sealRaw(makeTenantPayload(0, "t1", 0, 0)), wantErr: errInvalidTenantTypeID},
+		{name: "tenant type ID at bound", input: sealRaw(makeTenantPayload(uint64(keyspace.MaxTenantTypeID), "t1", 0, 0)), wantErr: errInvalidTenantTypeID},
+		{name: "tenant ID length 0", input: sealRaw(makeTenantPayload(1, "", 0, 0)), wantErr: errInvalidTenantIDLen},
+		{name: "tenant ID length 129 over max encoded bytes", input: sealRaw(makeTenantPayload(1, strings.Repeat("x", 129), 0, 0)), wantErr: errInvalidLength, forbidden: strings.Repeat("x", 16)},
+		{name: "tenant ID length 129 in payload", input: sealRaw(flipByte(makeTenantPayload(1, "t1", 0, 0), 26, watermark.MaxTenantIDBytes+1)), wantErr: errInvalidTenantIDLen},
+		{name: "tenant ID invalid byte", input: sealRaw(makeTenantPayload(1, "secret!id", 0, 0)), wantErr: errInvalidTenantIDByte, forbidden: "secret!id"},
+		{name: "tenant ID NUL byte", input: sealRaw(makeTenantPayload(1, "bad\x00id", 0, 0)), wantErr: errInvalidTenantIDByte},
+		{name: "tenant ID non-ASCII byte", input: sealRaw(makeTenantPayload(1, "bad\xffid", 0, 0)), wantErr: errInvalidTenantIDByte},
+		{name: "absent ref flag with non-zero ref LSN", input: sealRaw(makeTenantPayload(1, "t1", 0, 1)), wantErr: errNonZeroAbsentRefLSN},
+		{name: "invalid ref flag", input: sealRaw(makeTenantPayload(1, "t1", 2, 0)), wantErr: errInvalidRefFlag},
+		{name: "no tenant absent ref non-zero", input: sealRaw(flipByte(payloadValid, 1+16+1+8+1, 1)), wantErr: errNonZeroAbsentRefLSN},
+		{name: "no tenant invalid ref flag", input: sealRaw(flipByte(payloadValid, 1+16+1+8, 2)), wantErr: errInvalidRefFlag},
+		{name: "truncated tenant header", input: sealRaw(flipByte(payloadValid, 17, 0x01)), wantErr: errInvalidTrailingBytes},
+		{name: "trailing byte", input: sealRaw(append(append([]byte(nil), payloadValid...), 0x00)), wantErr: errInvalidTrailingBytes},
+		{name: "tenant trailing byte", input: sealRaw(append(makeTenantPayload(1, "t1", 0, 0), 0x00)), wantErr: errInvalidTrailingBytes},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := watermark.Decode(tc.input); err == nil {
 				t.Fatalf("Decode accepted malformed input %s", tc.name)
-			} else if tc.forbidden != "" && strings.Contains(err.Error(), tc.forbidden) {
-				t.Fatalf("Decode error %q echoed input %q", err.Error(), tc.forbidden)
+			} else {
+				if err.Error() != tc.wantErr {
+					t.Fatalf("Decode error = %q, want %q", err.Error(), tc.wantErr)
+				}
+				if tc.forbidden != "" && strings.Contains(err.Error(), tc.forbidden) {
+					t.Fatalf("Decode error %q echoed input %q", err.Error(), tc.forbidden)
+				}
 			}
 		})
 	}

@@ -2,6 +2,7 @@ package txn
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -14,18 +15,30 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // When the catalog changed after the snapshot of a transaction, its commit
 // builds its writes again with the definitions of the catalog of the
-// commit, and reads nothing again. A Builder, which package access gives,
-// turns the change of each row into its writes: the row, the entries of the
-// unique constraints and of the indexes, and the row ID map. The commit
-// builds the writes of a table again only when the definition of the table
-// changed, and keeps the writes of the other tables as the statements made
-// them.
+// commit. A Builder, which package access gives, turns the change of each
+// row into its writes: the row, the entries of the unique constraints and of
+// the indexes, and the row ID map. The commit builds the writes of a table
+// again only when the definition of the table changed, and keeps the writes
+// of the other tables as the statements made them.
+//
+// The statements of the transaction are not run again, and their reads
+// stay. A rule that the definition of the commit newly puts on the rows can
+// need a read that no statement made: of the entries of a new unique
+// constraint, or of the rows of the other end of a new ENFORCED link. The
+// Builder probes them on the state that BuildAgain gets, and each probe is
+// a range of RebuildReads, so a commit after that state that wrote into one
+// is a conflict. Each BuildAgain replaces the ranges of the one before. It
+// compares the definitions with those of the snapshot, which the buffer
+// keeps across calls, and not with those of the previous call, so a rule
+// that an earlier call met is checked again.
 //
 // The change of a row is the change from the row before the transaction to
 // its last write. A transaction keeps, with the write of a row, the key at
@@ -36,17 +49,19 @@ import (
 // UPDATE wrote, and the DEFAULT of the column in a row that an INSERT wrote,
 // as a statement after the change of the definition writes them.
 //
-// A change of a definition that the commit cannot follow without reads
-// makes the commit conflict on the definition of the table, as a drop of
-// the table does: the batch runs again on a newer snapshot, and an
-// interactive transaction fails with TX_CONFLICT. One such change is a rule
-// that the new definition puts on the writes of the transaction, of each
-// kind: a link that points to a table whose rows the transaction removed by
-// their keys, or whose rows it truncated, which the statement checked with
-// the links of the definition at the snapshot. The other is a change of a
-// part of the definition of a column that a statement of the transaction
-// used: in the order of the commits, the statement runs after the change,
-// and fails, or gives another result. A statement uses the type of each
+// A change of a definition that the commit cannot follow makes the commit
+// conflict on the definition of the table, as a drop of the table does: the
+// batch runs again on a newer snapshot, and an interactive transaction fails
+// with TX_CONFLICT. One such change is a new rule that the probes do not
+// decide, which is ErrNewRule: a new incoming ENFORCED link that matches a
+// child row when a parent row is removed or loses its referenced key, a new
+// ENFORCED link whose other end is a table that the transaction wrote, a new
+// ENFORCED link that points to a table whose rows it truncated, or a new rule
+// whose check needs a function that the Builder was not given. The other is a
+// change of a part of the
+// definition of a column that a statement of the transaction used: in the
+// order of the commits, the statement runs after the change, and fails, or
+// gives another result. A statement uses the type of each
 // column that it reads or writes, the DEFAULT of each column that an
 // INSERT leaves out, and the expression of each generated column of the
 // rows that it writes. It also uses each column that it reads or writes by
@@ -78,6 +93,9 @@ type RowChange struct {
 	// Origin is the key at the snapshot of the row that the write comes
 	// from, or nil for a row that the transaction inserted.
 	Origin []byte
+	// Step is the batch statement index that wrote this row, or none when
+	// written outside a batch step or by an interactive transaction.
+	Step opt.Val[int]
 }
 
 // RowWriter takes the writes that a Builder builds again. PutRow and
@@ -90,6 +108,14 @@ type RowWriter interface {
 	DeleteRow(key []byte, rows Rows) error
 	SetBitmapBit(chunkKey []byte, offset uint16) error
 	ClearBitmapBit(chunkKey []byte, offset uint16) error
+	RecordRebuildRead(src catalog.ReadSource, rng commitrequest.Range, step opt.Val[int]) error
+	// IsDropped reports whether the transaction deleted a range that holds
+	// key, so that a probe does not see the value of the state at key.
+	IsDropped(key []byte) bool
+	// TouchesTable reports whether the transaction wrote a row of the table
+	// id, which a probe of the state does not see. It covers the writes of
+	// rows only: checkTruncations covers TRUNCATE TABLE.
+	TouchesTable(id catalog.ObjectID) bool
 }
 
 // Builder builds the writes of a transaction again with the definitions of
@@ -99,7 +125,8 @@ type Builder interface {
 	// Rows writes to w the writes of the changes of the rows of one table,
 	// which rows encoded, built with the definition def of the table: the
 	// deletes and the puts of the rows, the entries of the unique
-	// constraints and of the indexes, and the row ID map. before returns
+	// constraints and of the indexes, and the row ID map. def is nil when
+	// the catalog of the commit no longer has the table. before returns
 	// the value at a key before the transaction. It fails with ErrNewRule
 	// when def has a rule on the changes that the definition of rows does
 	// not have, and that a commit cannot check without reads.
@@ -123,9 +150,9 @@ type Builder interface {
 	Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry.StreamEvent) (logentry.StreamEvent, error)
 }
 
-// ErrNewRule is the failure of Builder.Rows for a definition with a rule on
-// the changes of the rows that the definition that built them does not
-// have, and that a commit checks only with reads.
+// ErrNewRule is the failure of a Builder for a definition with a rule that
+// the definition that built the writes does not have, and that the commit
+// cannot check.
 var ErrNewRule = errors.New("the definition of the table at the commit has a rule on the writes of the transaction that the definition at its snapshot does not have, and the commit checks it only with reads")
 
 // DefinitionChanged is the failure of BuildAgain when a change of the
@@ -736,13 +763,16 @@ type rowGroup struct {
 }
 
 // buildRows builds again, through b, the writes of the rows of each table
-// whose definition in c is not the definition that built them, with the
-// entries and the row ID map of those rows. The writes of the other tables
-// stay. before returns the value at a key before the transaction. It fails
-// with DefinitionChanged when the change of a definition conflicts with the
-// rows, and fails when a row does not build or the writes grow over their
-// limit: t then keeps a part of the writes, and must not commit.
-func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, error), b Builder) error {
+// whose definition in c is not the definition that built them (or that carries
+// active PendingDDL entries, which may receive non-conflicting backfill writes
+// without advancing the catalog version), with the entries and the row ID map
+// of those rows. The writes of the other tables stay. before returns the value
+// at a key before the transaction. It returns the RebuildReads ranges recorded
+// while probing constraints and links, and fails with DefinitionChanged when
+// the change of a definition conflicts with the rows, or when a row does not
+// build or the writes grow over their limit: t then keeps a part of the
+// writes, and must not commit.
+func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, error), b Builder) ([]commitrequest.Range, error) {
 	groups := map[catalog.ObjectID]*rowGroup{}
 	for _, k := range t.writes.keys(everyKey) {
 		w := t.writes.writes[k]
@@ -756,36 +786,102 @@ func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, erro
 			groups[id] = g
 		}
 		g.rows = w.rows
-		g.changes = append(g.changes, RowChange{Key: []byte(k), Value: w.value, Deleted: w.deleted, Origin: w.origin})
+		g.changes = append(g.changes, RowChange{Key: []byte(k), Value: w.value, Deleted: w.deleted, Origin: w.origin, Step: w.step})
 	}
+	touched := make(map[catalog.ObjectID]bool, len(groups))
+	for id := range groups {
+		touched[id] = true
+	}
+	var probes []rebuildProbe
 	for _, id := range slices.Sorted(maps.Keys(groups)) {
 		g := groups[id]
 		d, found, err := c.Descriptor(id)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		def, ok := d.(*catalog.Table)
 		if !found || !ok {
-			return fmt.Errorf("build the rows of the table %d again: the catalog of the commit has no such table", id)
+			w := newRebuilt(&t.writes.buffer, touched, &probes, g.changes)
+			if err := b.Rows(g.rows, nil, g.changes, before, w); err != nil {
+				if errors.Is(err, ErrNewRule) {
+					return nil, DefinitionChanged{Read: t.definitionRead(id, t.firstUse(id))}
+				}
+				return nil, err
+			}
+			return nil, fmt.Errorf("build the rows of the table %d again: the catalog of the commit has no such table", id)
 		}
-		same, err := sameDefinition(g.rows.Def(), def)
+		base, hasBase := t.writes.baseRows[id]
+		if !hasBase {
+			base = g.rows
+		}
+		sameBase, err := sameDefinition(base.Def(), def)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if same {
+		sameEnc := sameBase
+		if hasBase {
+			sameEnc, err = sameDefinition(g.rows.Def(), def)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if sameBase && sameEnc && len(def.PendingDDL) == 0 {
 			continue
 		}
-		t.writes.forgetTable(id, g.changes)
-		w := &rebuilt{b: &t.writes.buffer}
-		if err := b.Rows(g.rows, def, g.changes, before, w); err != nil {
-			if errors.Is(err, ErrNewRule) {
-				return DefinitionChanged{Read: t.definitionRead(id, t.firstUse(id))}
+		if !hasBase {
+			if t.writes.baseRows == nil {
+				t.writes.baseRows = map[catalog.ObjectID]Rows{}
 			}
-			return err
+			t.writes.baseRows[id] = base
+		}
+		t.writes.forgetTable(id, g.changes)
+		w := newRebuilt(&t.writes.buffer, touched, &probes, g.changes)
+		if err := b.Rows(base, def, g.changes, before, w); err != nil {
+			if errors.Is(err, ErrNewRule) {
+				return nil, DefinitionChanged{Read: t.definitionRead(id, t.firstUse(id))}
+			}
+			return nil, err
 		}
 		testport.Scene(sceneRowsBuiltAgain)
 	}
-	return nil
+	return t.occ.keepProbes(probes), nil
+}
+
+// CompareSteps orders the steps of rows and of probes: ascending, with the
+// ones that no step made after all others. A stable sort by it keeps the order
+// of the ones of one step.
+func CompareSteps(a, b opt.Val[int]) int {
+	x, okA := a.Get()
+	y, okB := b.Get()
+	switch {
+	case okA && okB:
+		return cmp.Compare(x, y)
+	case okA:
+		return -1
+	case okB:
+		return 1
+	}
+	return 0
+}
+
+// rebuildProbe is one range of RebuildReads with its metadata.
+type rebuildProbe struct {
+	rng  commitrequest.Range
+	read rebuildRead
+}
+
+// keepProbes sorts probes stably by step across the tables, so the first
+// range that a later commit wrote into is one of the earliest statement. It
+// keeps their metadata, and returns their ranges, each at the index of its
+// metadata.
+func (s *occReadSet) keepProbes(probes []rebuildProbe) []commitrequest.Range {
+	slices.SortStableFunc(probes, func(a, b rebuildProbe) int { return CompareSteps(a.read.step, b.read.step) })
+	var ranges []commitrequest.Range
+	for _, p := range probes {
+		ranges = append(ranges, p.rng)
+		s.rebuildReads = append(s.rebuildReads, p.read)
+	}
+	return ranges
 }
 
 // sceneRowsBuiltAgain is the scene of the test-only build in which buildRows
@@ -835,20 +931,60 @@ func (b *buffer) forgetTable(id catalog.ObjectID, changes []RowChange) {
 }
 
 // rebuilt is the RowWriter of the writes that a Builder builds again into the
-// buffer b.
+// buffer b. It preserves each change's batch step index across rebuild rounds.
 type rebuilt struct {
-	b *buffer
+	b           *buffer
+	touched     map[catalog.ObjectID]bool
+	probes      *[]rebuildProbe
+	steps       map[string]opt.Val[int]
+	originSteps map[string]opt.Val[int]
 }
+
+func newRebuilt(b *buffer, touched map[catalog.ObjectID]bool, probes *[]rebuildProbe, changes []RowChange) *rebuilt {
+	r := &rebuilt{b: b, touched: touched, probes: probes}
+	for _, ch := range changes {
+		if !ch.Step.IsSome() {
+			continue
+		}
+		if r.steps == nil {
+			r.steps = make(map[string]opt.Val[int], len(changes))
+		}
+		r.steps[string(ch.Key)] = ch.Step
+		if ch.Origin != nil {
+			if r.originSteps == nil {
+				r.originSteps = make(map[string]opt.Val[int])
+			}
+			r.originSteps[string(ch.Origin)] = ch.Step
+		}
+	}
+	return r
+}
+
+func (r *rebuilt) stepOf(key []byte, rows Rows) opt.Val[int] {
+	if s, ok := r.steps[string(key)]; ok {
+		return s
+	}
+	if from := rows.From(); from != nil {
+		if s, ok := r.originSteps[string(from)]; ok {
+			return s
+		}
+	}
+	return opt.None[int]()
+}
+
+func (r *rebuilt) IsDropped(key []byte) bool { return r.b.dropped(key) }
+
+func (r *rebuilt) TouchesTable(id catalog.ObjectID) bool { return r.touched[id] }
 
 func (r *rebuilt) Put(key, value []byte) error { return r.b.put(key, value) }
 func (r *rebuilt) Delete(key []byte) error     { return r.b.del(key) }
 
 func (r *rebuilt) PutRow(key, value []byte, rows Rows) error {
-	return r.b.set(key, write{value: value, rows: rows, origin: rows.From()})
+	return r.b.set(key, write{value: value, rows: rows, origin: rows.From(), step: r.stepOf(key, rows)})
 }
 
 func (r *rebuilt) DeleteRow(key []byte, rows Rows) error {
-	return r.b.set(key, write{deleted: true, rows: rows, origin: rows.From()})
+	return r.b.set(key, write{deleted: true, rows: rows, origin: rows.From(), step: r.stepOf(key, rows)})
 }
 
 func (r *rebuilt) SetBitmapBit(chunkKey []byte, offset uint16) error {
@@ -857,6 +993,18 @@ func (r *rebuilt) SetBitmapBit(chunkKey []byte, offset uint16) error {
 
 func (r *rebuilt) ClearBitmapBit(chunkKey []byte, offset uint16) error {
 	return r.b.editBitmap(chunkKey, offset, false)
+}
+
+func (r *rebuilt) RecordRebuildRead(src catalog.ReadSource, rng commitrequest.Range, step opt.Val[int]) error {
+	if err := r.b.acct.ReadRange(rng.Lower, rng.Upper); err != nil {
+		return err
+	}
+	rr := rebuildRead{size: account.RangeReadSize(rng.Lower, rng.Upper), step: step}
+	if src != nil {
+		rr.name, rr.named = src.ReadName(), true
+	}
+	*r.probes = append(*r.probes, rebuildProbe{rng: rng, read: rr})
+	return nil
 }
 
 // survivingMarks returns marks without the marks of the counters that the

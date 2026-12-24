@@ -32,6 +32,7 @@ func (t *Tx) Recount() error {
 	for _, r := range t.occ.reads.reads {
 		reads += r.size()
 	}
+	reads += t.occ.rebuildSize()
 	if writes != t.acct.Writes() || reads != t.acct.ReadRecord() {
 		return fmt.Errorf("the account counts %d bytes of writes and %d bytes of the record of the reads, and the content has %d and %d bytes", t.acct.Writes(), t.acct.ReadRecord(), writes, reads)
 	}

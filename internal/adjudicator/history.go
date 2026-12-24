@@ -15,7 +15,8 @@ import (
 )
 
 // maxHistoryBytes is the combined budget of the history for one shard across
-// conflict, watch-only, and pending lanes, counted as rangeSize counts ranges.
+// conflict, watch-only, pending, backfill, and pending-backfill lanes, counted
+// as rangeSize counts ranges.
 const maxHistoryBytes = 128 << 20
 
 // appliedTailCap bounds the ring buffer of recently applied Tickets used to
@@ -451,8 +452,9 @@ func (h *history) reverseOverlapsAfter(r commitrequest.Range, snapshot logentry.
 	}, visits)
 }
 
-// CommitHistory is a thread-safe, bounded two-lane write history shared by
-// leader OCC validation and post-apply Watch invalidation.
+// CommitHistory is a thread-safe, bounded write history shared by leader OCC
+// validation, post-apply Watch invalidation, and non-conflicting backfill
+// overlap detection.
 //
 // Invariants:
 //   - conflict holds applied writes declared for OCC conflict checks; both
@@ -463,34 +465,44 @@ func (h *history) reverseOverlapsAfter(r commitrequest.Range, snapshot logentry.
 //   - pending holds unapplied leader-term conflict writes matched to applied
 //     entries by exact logentry.Ticket (term, lsn); only CheckConflict inspects
 //     it, and uncommitted entries never leak to CheckWatch.
-//   - conflict.size + watchOnly.size + pending.size never exceeds max.
+//   - backfill holds applied non-conflicting backfill writes; only the
+//     RowOriginWrites BuildAgain check inspects it (never CheckConflict for
+//     Reads/RebuildReads and never CheckWatch).
+//   - pendingBackfill holds unapplied leader-term backfill writes matched to
+//     applied entries by exact logentry.Ticket (term, lsn); only the
+//     RowOriginWrites BuildAgain check inspects it.
+//   - The sum of live bytes across all five lanes never exceeds max.
 //   - Evicting from conflict raises both conflict.limited and watchOnly.limited;
 //     evicting from watchOnly raises only watchOnly.limited; evicting from
-//     pending raises only conflict.limited.
-//   - Pending entries are never superseded inside pending: each keeps its
-//     writes slice and retained byte count in the combined budget until
-//     dropThrough, dropTerm, or eviction, while the interval trees still index
-//     the highest live LSN per range. AddApplied therefore always moves a
-//     matching entry's conflict writes into conflict even when a later pending
-//     entry wrote the same range and is later replaced on failover.
+//     pending raises only conflict.limited; evicting from backfill or
+//     pendingBackfill raises only backfill.limited.
+//   - Pending entries are never superseded inside pending or pendingBackfill:
+//     each keeps its writes slice and retained byte count in the combined
+//     budget until dropThrough, dropTerm, or eviction, while the interval trees
+//     still index the highest live LSN per range. AddApplied therefore always
+//     moves a matching entry's writes into conflict or backfill even when a
+//     later pending entry wrote the same range and is later replaced on
+//     failover.
 //   - Every owner of a CommitHistory must feed AddApplied (and DropTermPending
 //     or ResetWatchFloor when a term ends or a snapshot is installed) so
-//     pending drains into the applied lanes instead of accumulating for the
-//     term.
+//     pending lanes drain into the applied lanes instead of accumulating for
+//     the term.
 //   - SetSizeObserver registers a leaf callback invoked with Size() whenever
 //     a mutation changes the combined live byte count across lanes.
 type CommitHistory struct {
-	mu          sync.RWMutex
-	conflict    history
-	watchOnly   history
-	pending     history
-	max         int64
-	appliedLSN  logentry.LSN
-	appliedTail []appliedEntry
-	appliedHead int
-	endedTerm   logentry.Term
-	mem         *memlimit.Account
-	onSize      func(int64)
+	mu              sync.RWMutex
+	conflict        history
+	watchOnly       history
+	pending         history
+	backfill        history
+	pendingBackfill history
+	max             int64
+	appliedLSN      logentry.LSN
+	appliedTail     []appliedEntry
+	appliedHead     int
+	endedTerm       logentry.Term
+	mem             *memlimit.Account
+	onSize          func(int64)
 }
 
 // NewCommitHistory returns an empty CommitHistory whose continuous-apply floor
@@ -506,20 +518,23 @@ func NewCommitHistoryWithBudget(floor logentry.LSN, maxBytes int64) *CommitHisto
 		maxBytes = maxHistoryBytes
 	}
 	return &CommitHistory{
-		conflict:   history{floor: floor},
-		watchOnly:  history{floor: floor},
-		pending:    history{floor: floor},
-		max:        maxBytes,
-		appliedLSN: floor,
+		conflict:        history{floor: floor},
+		watchOnly:       history{floor: floor},
+		pending:         history{floor: floor},
+		backfill:        history{floor: floor},
+		pendingBackfill: history{floor: floor},
+		max:             maxBytes,
+		appliedLSN:      floor,
 	}
 }
 
 func (c *CommitHistory) totalSizeLocked() int64 {
-	return c.conflict.size + c.watchOnly.size + c.pending.size
+	return c.conflict.size + c.watchOnly.size + c.pending.size + c.backfill.size + c.pendingBackfill.size
 }
 
 func (c *CommitHistory) memoryLocked() int64 {
 	return c.conflict.memory() + c.watchOnly.memory() + c.pending.memory() +
+		c.backfill.memory() + c.pendingBackfill.memory() +
 		int64(len(c.appliedTail))*ticketBytes
 }
 
@@ -552,7 +567,7 @@ func (c *CommitHistory) evictToBudgetLocked() {
 		var pick *history
 		var pickLSN logentry.LSN
 		pickKind := 0
-		for kind, lane := range [4]*history{nil, &c.conflict, &c.watchOnly, &c.pending} {
+		for kind, lane := range [6]*history{nil, &c.conflict, &c.watchOnly, &c.pending, &c.backfill, &c.pendingBackfill} {
 			if lane == nil {
 				continue
 			}
@@ -573,11 +588,15 @@ func (c *CommitHistory) evictToBudgetLocked() {
 			c.watchOnly.limited = max(c.watchOnly.limited, evLSN)
 		case 3:
 			c.conflict.limited = max(c.conflict.limited, evLSN)
+		case 4, 5:
+			c.backfill.limited = max(c.backfill.limited, evLSN)
 		}
 	}
 	c.conflict.maybeCompact()
 	c.watchOnly.maybeCompact()
 	c.pending.maybeCompact()
+	c.backfill.maybeCompact()
+	c.pendingBackfill.maybeCompact()
 }
 
 func (c *CommitHistory) recordAppliedTicketLocked(ticket logentry.Ticket) {
@@ -604,20 +623,27 @@ func (c *CommitHistory) consumeAppliedTicketLocked(ticket logentry.Ticket) bool 
 }
 
 // RecordPending records the leader's conflict write ranges for an appended
-// entry identified by ticket. If the entry was already applied with the exact
-// same (term, lsn) Ticket, its conflict writes move directly into the conflict
-// lane and supersede matching ranges in watchOnly; if a different entry won
-// that LSN, or if ticket belongs to an already-ended term, the writes are
-// dropped.
+// entry identified by ticket.
+func (c *CommitHistory) RecordPending(ticket logentry.Ticket, conflictWrites []commitrequest.Range) {
+	c.RecordPendingWithBackfill(ticket, conflictWrites, nil)
+}
+
+// RecordPendingWithBackfill records the leader's conflict and non-conflicting
+// backfill write ranges for an appended entry identified by ticket. If the
+// entry was already applied with the exact same (term, lsn) Ticket, conflict
+// writes move into conflict (superseding watchOnly) and backfill writes move
+// into backfill (leaving watchOnly intact). If a different entry won that LSN,
+// or if ticket belongs to an already-ended term, the writes are dropped.
 //
 // While the active term holds the Adjudicator's serial token across Append and
-// RecordPending, no later entry of that term can be appended (or applied) until
-// RecordPending returns; more than appliedTailCap later applies before
-// RecordPending is therefore unreachable for the active term, and an ended term
+// RecordPendingWithBackfill, no later entry of that term can be appended (or
+// applied) until this call returns; more than appliedTailCap later applies
+// before it is therefore unreachable for the active term, and an ended term
 // exits early via endedTerm. If an entry with lsn <= appliedLSN is nonetheless
-// absent from a full appliedTail and precedes the ring's oldest LSN,
-// RecordPending fails closed by raising conflict.limited to at least lsn.
-func (c *CommitHistory) RecordPending(ticket logentry.Ticket, conflictWrites []commitrequest.Range) {
+// absent from a full appliedTail and precedes the ring's oldest LSN, it fails
+// closed by raising conflict.limited (and backfill.limited when backfillWrites
+// is non-empty) to at least lsn.
+func (c *CommitHistory) RecordPendingWithBackfill(ticket logentry.Ticket, conflictWrites, backfillWrites []commitrequest.Range) {
 	if ticket.IsZero() || ticket.LSN() == 0 {
 		return
 	}
@@ -632,29 +658,43 @@ func (c *CommitHistory) RecordPending(ticket logentry.Ticket, conflictWrites []c
 		if !c.consumeAppliedTicketLocked(ticket) {
 			if len(c.appliedTail) == appliedTailCap && lsn < c.appliedTail[c.appliedHead].ticket.LSN() {
 				c.conflict.limited = max(c.conflict.limited, lsn)
+				if len(backfillWrites) > 0 {
+					c.backfill.limited = max(c.backfill.limited, lsn)
+				}
 			}
 			return
 		}
-		if len(conflictWrites) == 0 {
+		if len(conflictWrites) == 0 && len(backfillWrites) == 0 {
 			return
 		}
-		c.conflict.addNoEvict(0, lsn, conflictWrites, true, func(r keyRange) {
-			c.watchOnly.supersedeRangeIfAtMost(r, lsn)
-		})
+		if len(conflictWrites) > 0 {
+			c.conflict.addNoEvict(0, lsn, conflictWrites, true, func(r keyRange) {
+				c.watchOnly.supersedeRangeIfAtMost(r, lsn)
+			})
+		}
+		if len(backfillWrites) > 0 {
+			c.backfill.addNoEvict(0, lsn, backfillWrites, true, nil)
+		}
 		c.evictToBudgetLocked()
 		return
 	}
-	if len(conflictWrites) == 0 {
+	if len(conflictWrites) == 0 && len(backfillWrites) == 0 {
 		return
 	}
-	c.pending.addNoEvict(ticket.Term(), lsn, conflictWrites, false, nil)
+	if len(conflictWrites) > 0 {
+		c.pending.addNoEvict(ticket.Term(), lsn, conflictWrites, false, nil)
+	}
+	if len(backfillWrites) > 0 {
+		c.pendingBackfill.addNoEvict(ticket.Term(), lsn, backfillWrites, false, nil)
+	}
 	c.evictToBudgetLocked()
 }
 
 // AddApplied records an applied entry after the State Machine published its
 // view. It matches any pending entry by exact (term, lsn) Ticket: matching
-// pending writes move into conflict and remaining watchWrites enter watchOnly;
-// unmatched or different-term entries insert watchWrites into watchOnly only.
+// pending conflict writes move into conflict, matching pending backfill writes
+// move into backfill, and remaining watchWrites enter watchOnly; unmatched or
+// different-term entries insert watchWrites into watchOnly only.
 func (c *CommitHistory) AddApplied(ticket logentry.Ticket, watchWrites []commitrequest.Range) {
 	lsn := ticket.LSN()
 	if lsn == 0 {
@@ -674,6 +714,9 @@ func (c *CommitHistory) AddApplied(ticket logentry.Ticket, watchWrites []commitr
 			c.watchOnly.supersedeRangeIfAtMost(r, lsn)
 		})
 	}
+	if ev, found := c.pendingBackfill.dropThrough(lsn); found && ev.term == ticket.Term() {
+		c.backfill.addRangesNoEvict(0, lsn, ev.writes, true, nil)
+	}
 	if len(watchWrites) > 0 {
 		var watchOnly []commitrequest.Range
 		for _, w := range watchWrites {
@@ -692,7 +735,7 @@ func (c *CommitHistory) AddApplied(ticket logentry.Ticket, watchWrites []commitr
 
 // DropTermPending drops all unapplied pending entries of term (and ignores any
 // subsequent late RecordPending for term or earlier) while preserving all
-// applied conflict and watchOnly history.
+// applied conflict, backfill, and watchOnly history.
 func (c *CommitHistory) DropTermPending(term logentry.Term) {
 	if term == 0 {
 		return
@@ -704,6 +747,7 @@ func (c *CommitHistory) DropTermPending(term logentry.Term) {
 		c.endedTerm = term
 	}
 	c.pending.dropTerm(term)
+	c.pendingBackfill.dropTerm(term)
 }
 
 // Add records the non-empty write ranges of the applied entry at lsn directly
@@ -728,6 +772,26 @@ func (c *CommitHistory) Add(lsn logentry.LSN, writes []commitrequest.Range) {
 	c.evictToBudgetLocked()
 }
 
+// AddBackfill records the non-empty backfill write ranges of the applied entry
+// at lsn directly into the backfill lane, evicting the oldest entries across
+// lanes when the combined budget is exceeded.
+func (c *CommitHistory) AddBackfill(lsn logentry.LSN, writes []commitrequest.Range) {
+	if len(writes) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.finishMutationLocked(c.totalSizeLocked())
+	if lsn <= c.backfill.floor {
+		return
+	}
+	if lsn > c.appliedLSN {
+		c.appliedLSN = lsn
+	}
+	c.backfill.addNoEvict(0, lsn, writes, true, nil)
+	c.evictToBudgetLocked()
+}
+
 // ResetWatchFloor clears applied history and sets the continuous-apply watch
 // floor to lsn on snapshot installation, dropping any pending entries at or
 // before lsn while preserving pending eviction tracking above lsn.
@@ -737,19 +801,25 @@ func (c *CommitHistory) ResetWatchFloor(lsn logentry.LSN) {
 	defer c.finishMutationLocked(c.totalSizeLocked())
 	c.conflict.clear()
 	c.watchOnly.clear()
+	c.backfill.clear()
 	c.watchOnly.floor = lsn
 	c.watchOnly.limited = 0
 	c.conflict.floor = max(c.conflict.floor, lsn)
 	if c.conflict.limited <= lsn {
 		c.conflict.limited = 0
 	}
+	c.backfill.floor = max(c.backfill.floor, lsn)
+	if c.backfill.limited <= lsn {
+		c.backfill.limited = 0
+	}
 	c.pending.dropThrough(lsn)
+	c.pendingBackfill.dropThrough(lsn)
 	c.appliedLSN = max(c.appliedLSN, lsn)
 	c.appliedTail = nil
 	c.appliedHead = 0
 }
 
-// ResetFloor clears all lanes and sets both continuous-apply floors to floor.
+// ResetFloor clears all lanes and sets continuous-apply floors to floor.
 func (c *CommitHistory) ResetFloor(floor logentry.LSN) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -757,12 +827,18 @@ func (c *CommitHistory) ResetFloor(floor logentry.LSN) {
 	c.conflict.clear()
 	c.watchOnly.clear()
 	c.pending.clear()
+	c.backfill.clear()
+	c.pendingBackfill.clear()
 	c.conflict.floor = floor
 	c.conflict.limited = 0
 	c.watchOnly.floor = floor
 	c.watchOnly.limited = 0
 	c.pending.floor = floor
 	c.pending.limited = 0
+	c.backfill.floor = floor
+	c.backfill.limited = 0
+	c.pendingBackfill.floor = floor
+	c.pendingBackfill.limited = 0
 	c.appliedLSN = floor
 	c.appliedTail = nil
 	c.appliedHead = 0
@@ -799,6 +875,13 @@ func (c *CommitHistory) CheckConflict(occFloor, snapshot logentry.LSN, reads []c
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	return c.checkConflictLocked(occFloor, snapshot, reads)
+}
+
+func (c *CommitHistory) checkConflictLocked(occFloor, snapshot logentry.LSN, reads []commitrequest.Range) (commitrequest.Reason, int, bool) {
+	if len(reads) == 0 {
+		return 0, 0, false
+	}
 	if snapshot < occFloor || snapshot < c.conflict.floor {
 		return commitrequest.BeforeFloor, 0, true
 	}
@@ -839,8 +922,8 @@ func (c *CommitHistory) Check(snapshot logentry.LSN, reads []commitrequest.Range
 	return c.CheckConflict(0, snapshot, reads)
 }
 
-// Size returns the combined live byte size across conflict, watchOnly, and
-// pending lanes.
+// Size returns the combined live byte size across conflict, watchOnly,
+// pending, backfill, and pendingBackfill lanes.
 func (c *CommitHistory) Size() int64 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

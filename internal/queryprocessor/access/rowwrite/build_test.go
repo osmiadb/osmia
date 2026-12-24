@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -42,6 +43,8 @@ type sink struct {
 	deleted map[string]bool
 	origins map[string][]byte
 	edits   map[string][2][]uint16
+	dropped func([]byte) bool
+	touched map[catalog.ObjectID]bool
 }
 
 func newSink() *sink {
@@ -88,6 +91,18 @@ func (s *sink) ClearBitmapBit(key []byte, offset uint16) error {
 	e[1] = append(e[1], offset)
 	s.edits[string(key)] = e
 	return nil
+}
+
+func (s *sink) RecordRebuildRead(catalog.ReadSource, commitrequest.Range, opt.Val[int]) error {
+	return nil
+}
+
+func (s *sink) IsDropped(key []byte) bool {
+	return s.dropped != nil && s.dropped(key)
+}
+
+func (s *sink) TouchesTable(id catalog.ObjectID) bool {
+	return s.touched[id]
 }
 
 // pkOf returns the bytes of the primary key of the row r of tbl, as the row

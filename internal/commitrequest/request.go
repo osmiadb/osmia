@@ -46,6 +46,12 @@ type Request struct {
 	// Reads are the ranges that the transaction read. The request aborts
 	// when an entry after Snapshot wrote into one of them.
 	Reads []Range
+	// RebuildReads are same-shard reads performed during BuildAgain at LSN L1.
+	RebuildReads RebuildReads
+	// BackfillWrites are non-conflicting backfill ranges skipped by Reads checks.
+	BackfillWrites []Range
+	// RowOriginWrites are pre-existing row origins checked against BackfillWrites.
+	RowOriginWrites []Range
 	// SharedSnapshot is the Global Shard LSN of the state of the SHARED
 	// tables that a transaction of a tenant read, when SharedReads is
 	// non-empty, or missing when no SHARED snapshot was referenced.

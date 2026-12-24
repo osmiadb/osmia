@@ -348,8 +348,8 @@ func checkRaises(raises []commitrequest.CounterRaise, marks []commitrequest.Mark
 	}
 	for _, r := range raises {
 		switch kind, ok := keys.KindOf(r.Key); {
-		case !ok || kind != keys.AutoIncrement:
-			return fmt.Errorf("a raise of a counter has a key that is not of the kind %s", keys.AutoIncrement.Name())
+		case !ok || (kind != keys.AutoIncrement && kind != keys.RowIdCounter):
+			return fmt.Errorf("a raise of a counter has a key that is neither %s nor %s", keys.AutoIncrement.Name(), keys.RowIdCounter.Name())
 		case r.Floor == 0 || r.Floor > r.Limit:
 			return fmt.Errorf("a raise of a counter has the floor %d, outside 1 to its limit %d", r.Floor, r.Limit)
 		case !written[string(r.Key)]:
@@ -466,6 +466,13 @@ func (a *Adjudicator) readCounter(ctx context.Context) func(key []byte) commitre
 			value, found := v.Get()
 			if err != nil || !found {
 				return 0, at, err
+			}
+			if kind, ok := keys.KindOf(key); ok && kind == keys.RowIdCounter {
+				var msg internalv1.RowIdCounter
+				if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(value, &msg); err != nil {
+					return 0, at, fmt.Errorf("decode the value of the key of a row ID counter: %w", err)
+				}
+				return msg.GetHighestRowId(), at, nil
 			}
 			var msg internalv1.AutoIncrementCounter
 			if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(value, &msg); err != nil {

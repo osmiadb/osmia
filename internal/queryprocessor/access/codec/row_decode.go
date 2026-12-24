@@ -292,6 +292,26 @@ func DecodeRowIDPrefix(tableID catalog.ObjectID, value []byte) (rowID ids.RowID,
 	return ids.RowID(id), value[1+n:], nil
 }
 
+// RowFieldIDs returns the ascending column IDs physically encoded in value
+// after any internal row ID prefix.
+func RowFieldIDs(tableID catalog.ObjectID, value []byte) ([]catalog.ColumnID, error) {
+	_, rest, err := DecodeRowIDPrefix(tableID, value)
+	if err != nil {
+		return nil, err
+	}
+	var out []catalog.ColumnID
+	var last uint64
+	for len(rest) > 0 {
+		f, after, err := cutField(value, rest, last)
+		if err != nil {
+			return nil, fmt.Errorf("decode the value of a row of the table %d: %w", tableID, err)
+		}
+		last, rest = f.id, after
+		out = append(out, catalog.ColumnID(f.id))
+	}
+	return out, nil
+}
+
 // DecodeRow returns the values of the row of t with the key and the value,
 // one for each column of t, in the order of its columns. It reads the rows
 // of every tenant, whatever the tenant of the transaction is. It skips the

@@ -132,11 +132,14 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 		CatchUpCatalog:    p.router.CatchUpCatalog,
 		NewTx: func(s, shared *snapshots.Handle, req *account.Request) *txn.Tx {
 			observeRequest(req.Context(), req)
-			return p.newTxWithShared(s, shared, req)
+			if shared == nil {
+				return txn.NewInteractiveWithShared(s, nil, p.txLeader(nil), req)
+			}
+			return txn.NewInteractiveWithShared(s, shared, p.txLeader(nil), req)
 		},
 		NewTxCustomShared: func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx {
 			observeRequest(req.Context(), req)
-			return txn.NewWithShared(s, shared, p.txLeader(nil), req)
+			return txn.NewInteractiveWithShared(s, shared, p.txLeader(nil), req)
 		},
 		CommitTx: func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca interactive.CommitAuth) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
 			cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, policy, &commitAuth{

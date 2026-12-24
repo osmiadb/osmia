@@ -9,13 +9,21 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
 // kvWriteOverlay holds the buffered KV writes, bitmap edits, range deletes,
-// and commit-time stamped puts of a transaction.
+// commit-time stamped puts, and pre-BuildAgain baseline table definitions of a
+// transaction.
 type kvWriteOverlay struct {
 	buffer
+	// baseRows holds each rebuilt table's original pre-BuildAgain Rows so
+	// repeated BuildAgain cycles always diff rules, column visibility, and
+	// RebuildReads probes against the snapshot definition rather than the last
+	// re-encoded row format.
+	baseRows map[catalog.ObjectID]Rows
 	// putsOnCommit is true when a statement of the transaction called
 	// PutOnCommit. stamps are the values of the puts of PutOnCommit in the
 	// mutations of the last request, which Finalize fills.
@@ -82,6 +90,9 @@ type write struct {
 	// to another key, or that a delete removed. It is nil for a row that
 	// the transaction inserted, and for a key that is not the key of a row.
 	origin []byte
+	// step is the batch statement index that wrote this row, or none when
+	// written outside a batch step or by an interactive transaction.
+	step opt.Val[int]
 	// onCommit gives the value that the commit writes in place of value,
 	// for a put of Tx.PutOnCommit. It is nil for any other write.
 	onCommit func(commitTime time.Time) ([]byte, error)
@@ -331,6 +342,29 @@ func (b *buffer) empty() bool {
 // caller owns the slice: later writes do not change it.
 func (b *buffer) keys(s KeySpan) []string {
 	return b.order.span(s)
+}
+
+// originWrites returns deduplicated point ranges for every buffered row write
+// whose origin key existed before the transaction.
+func (b *buffer) originWrites() []commitrequest.Range {
+	var seen map[string]struct{}
+	var out []commitrequest.Range
+	for _, k := range b.keys(everyKey) {
+		w := b.writes[k]
+		if w.rows == nil || len(w.origin) == 0 {
+			continue
+		}
+		ok := string(w.origin)
+		if _, dup := seen[ok]; dup {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
+		seen[ok] = struct{}{}
+		out = append(out, commitrequest.Point(w.origin))
+	}
+	return out
 }
 
 // mutations returns the writes as the mutations of an entry: a

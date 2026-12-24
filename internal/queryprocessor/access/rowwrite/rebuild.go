@@ -1,41 +1,69 @@
 package rowwrite
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // Builder builds the writes of a transaction again with the definitions of
-// a newer catalog, for txn.Tx.BuildAgain. Default returns the value of the
-// DEFAULT of the column c of the table def, at the transaction time of the
-// transaction, or NULL when c has no DEFAULT: the value of a column that
-// the definition of the commit added, in a row that the transaction
-// inserted, as an INSERT after the change of the definition writes it. The
-// columns of the events of a Stream or a Queue take it as a table of those
-// columns, for an event that the transaction emitted.
+// a newer catalog (or after a non-conflicting backfill write), for
+// txn.Tx.BuildAgain. Default returns the value of the DEFAULT of the column c
+// of the table def, at the transaction time of the transaction, or NULL when c
+// has no DEFAULT: the value of a column that the definition of the commit
+// added, in a row that the transaction inserted, as an INSERT after the change
+// of the definition writes it. Check evaluates a newly staged CHECK constraint
+// against a rebuilt row, AllocRowID allocates a fresh monotonic row ID for a
+// SHARED table row that lacks one after HasRowIDs becomes true, and Catalog
+// and Scan probe newly staged UNIQUE constraints and ENFORCED links at L1,
+// recording every probe into RebuildReads via txn.RowWriter.RecordRebuildRead.
 //
 // A row of the commit is the last write of the transaction to its key,
 // decoded with the definition of the commit: a field of a column that the
 // definition does not have is skipped, a field of a Struct takes the field
 // with the same ID, and a column that the definition added has the value of
-// the rows that were there when it was added. A row that the transaction
-// inserted has the DEFAULT of such a column instead. The row before the
-// transaction at the key, which the change removes, decodes the same way.
+// the rows that were there when it was added. For an update or move of a
+// pre-existing row (ch.Origin != nil), any backfilled row ID and any
+// physically present non-PUBLIC (DELETE_ONLY or WRITE_ONLY) column field from
+// before(ch.Origin) at L1 is merged into the rebuilt row while preserving
+// user-written PUBLIC column values. A row that the transaction inserted has
+// the DEFAULT of such a column instead.
 type Builder struct {
-	Default func(def *catalog.Table, c catalog.Column) (types.Value, error)
+	Default    func(def *catalog.Table, c catalog.Column) (types.Value, error)
+	Check      func(def *catalog.Table, name string, nameIdent dberr.Ident, ck catalog.Check, row []types.Value) error
+	AllocRowID func(tableID catalog.ObjectID, kt keyspace.Tenant) (ids.RowID, error)
+	Catalog    catalog.Reader
+	Scan       func(lower, upper []byte, fn func(key, value []byte) error) error
 }
 
 var _ txn.Builder = Builder{}
+
+// RowIDCounterMark builds the row_id_counter mark for (tableID, kt).
+func RowIDCounterMark(tableID catalog.ObjectID, kt keyspace.Tenant) (commitrequest.Mark, error) {
+	key, err := tablekey.RowIdCounterKey(tableID, kt)
+	if err != nil {
+		return commitrequest.Mark{}, err
+	}
+	return txn.RowIDCounterMark(key), nil
+}
 
 // rebuiltRow is the writer of the rows that Rows builds again: the row
 // that a write was in a change, or the error of a defect of the caller.
@@ -43,24 +71,25 @@ const rebuiltRow = "a row that the transaction wrote"
 
 // Rows writes the changes of the rows of the table of r to w, built with
 // the definition def, through the changeWriter of the table, as txn.Builder
-// says. The change of a row is from the row before the transaction at the
-// key of its origin to its last write: the row of an UPDATE pairs with the
-// row that it changed, also after it moved it to another key, and keeps its
-// row ID. A row before the transaction that no write took is removed, and
-// a row that the transaction inserted is added. It fails with
-// txn.ErrNewRule when def has an ENFORCED link that points to the table that
-// the definition of r does not have, and a change takes away the key that
-// the link names: the primary key of a row, or a tuple of a UNIQUE
-// constraint. The commit checks the link only with a read.
+// says. It builds, checks, and probes the rows in the order of txn.CompareSteps,
+// so the first failure and the recorded RebuildReads follow the order of the
+// statements and not the order of the keys.
 func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, before func([]byte) ([]byte, bool, error), w txn.RowWriter) error {
 	rw, ok := r.(*rows)
 	if !ok {
-		return fmt.Errorf("build the rows of the table %d again: the rows are of the type %T, which package access does not build", def.ID, r)
+		return fmt.Errorf("build the rows again: the rows are of the type %T, which package access does not build", r)
 	}
 	old := rw.t.Def
+	if def == nil {
+		return fmt.Errorf("build the rows of the table %d again: the catalog of the commit has no such table", old.ID)
+	}
 	t := codec.Prepare(catalog.TableRef{Def: def, Name: rw.t.Name, NameIdent: rw.t.NameIdent})
 	t.Tenant = rw.t.Tenant
+	changes = slices.SortedStableFunc(slices.Values(changes), func(a, b txn.RowChange) int {
+		return txn.CompareSteps(a.Step, b.Step)
+	})
 	removed := map[string]*codec.Row{}
+	removedRaw := map[string][]byte{}
 	for _, ch := range changes {
 		value, found, err := before(ch.Key)
 		if err != nil {
@@ -75,8 +104,11 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 		}
 		oldRow := codec.NewRow(values, ch.Key, rowID, false, nil)
 		removed[string(ch.Key)] = &oldRow
+		removedRaw[string(ch.Key)] = value
 	}
+	hasHidden := slices.ContainsFunc(def.Columns, func(c catalog.Column) bool { return wasHiddenInOld(old, c.ID) })
 	var out []Change
+	var outSteps []opt.Val[int]
 	for _, ch := range changes {
 		if ch.Deleted {
 			if _, had := removed[string(ch.Key)]; !had {
@@ -88,39 +120,55 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 			}
 			continue
 		}
-		next, err := b.row(&t, old, ch)
+		var prev *codec.Row
+		var prevRaw []byte
+		prevInRemoved := false
+		if ch.Origin != nil {
+			if p, ok := removed[string(ch.Origin)]; ok {
+				prev = p
+				prevRaw = removedRaw[string(ch.Origin)]
+				prevInRemoved = true
+			} else {
+				val, found, err := before(ch.Origin)
+				if err != nil {
+					return err
+				}
+				if found {
+					vals, rid, err := t.DecodeRowWithID(ch.Origin, val)
+					if err != nil {
+						return err
+					}
+					decoded := codec.NewRow(vals, ch.Origin, rid, false, nil)
+					prev = &decoded
+					prevRaw = val
+				}
+			}
+		}
+		next, err := b.row(&t, old, ch, prev, prevRaw, hasHidden)
 		if err != nil {
-			return err
+			return withStepIndex(err, ch.Step)
 		}
 		c := Change{New: next, N: -1}
-		if prev, ok := removed[string(ch.Origin)]; ok && ch.Origin != nil && (!catalog.HasRowIDs(def) || prev.RowID() == next.RowID()) {
+		if prevInRemoved && (!catalog.HasRowIDs(def) || prev.RowID() == next.RowID() || (def.Shared && prev.RowID() == 0)) {
 			c.Old = prev
 			delete(removed, string(ch.Origin))
 		}
 		out = append(out, c)
+		outSteps = append(outSteps, ch.Step)
 	}
 	for _, ch := range changes {
 		if prev, ok := removed[string(ch.Key)]; ok {
 			out = append(out, Change{Old: prev, N: -1})
+			outSteps = append(outSteps, ch.Step)
 		}
 	}
-	for _, l := range newLinks(old, def) {
-		for _, c := range out {
-			if c.Old == nil {
-				continue
-			}
-			_, sameTenant, err := changeTenant(def, rw.t.NameIdent, c)
-			if err != nil {
-				return err
-			}
-			_, taken, err := takesKey(def, l.TargetUnique, c, sameTenant)
-			if err != nil {
-				return err
-			}
-			if taken {
-				return txn.ErrNewRule
-			}
-		}
+	if err := b.checkNewChecks(def, rw.t.Name, rw.t.NameIdent, old, out, outSteps); err != nil {
+		return err
+	}
+	reader := &rebuildReader{before: before, scan: b.Scan, w: w}
+	probeAcct := account.NewRequest(context.Background(), rw.t.Tenant, account.User).Transaction(func() error { return nil }).Statement()
+	if err := b.probeNewIncomingLinks(t, old, def, out, outSteps, reader, probeAcct); err != nil {
+		return err
 	}
 	sets, err := uniqueEntrySets(def)
 	if err != nil {
@@ -145,17 +193,36 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 			continue
 		}
 		if err := cw.rebuilt(c, prep[i], written); err != nil {
-			return err
+			return withStepIndex(err, outSteps[i])
 		}
 	}
-	return nil
+	if err := b.probeNewUniques(t, old, def, sets, out, outSteps, reader, probeAcct); err != nil {
+		return err
+	}
+	return b.probeNewOutgoingLinks(t, old, def, out, outSteps, reader, probeAcct)
+}
+
+func withStepIndex(err error, step opt.Val[int]) error {
+	s, ok := step.Get()
+	if !ok {
+		return err
+	}
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok || e.Reason() == reasons.Internal {
+		return err
+	}
+	if _, has := e.Value(reasons.MetadataStepIndex); has {
+		return err
+	}
+	return errors.Join(e.With(dberr.FieldInt(reasons.MetadataStepIndex, int64(s))), err)
 }
 
 // row returns the row of the put ch, which the definition old encoded, for
 // the table t with the definition of the commit. A row that the transaction
-// inserted has the DEFAULT of each column that old does not have. The row
-// keeps its row ID when t has row IDs.
-func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange) (*codec.Row, error) {
+// inserted has the DEFAULT of each column that old does not have. For an
+// update or move of a pre-existing row, any backfilled row ID and any
+// physically present non-PUBLIC column field from prevRaw at L1 is merged in.
+func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev *codec.Row, prevRaw []byte, hasHidden bool) (*codec.Row, error) {
 	values, rowID, err := t.DecodeRowWithID(ch.Key, ch.Value)
 	if err != nil {
 		return nil, err
@@ -164,6 +231,21 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange) (*cod
 		if err := b.defaults(t.Def, old, values); err != nil {
 			return nil, err
 		}
+	} else if prev != nil {
+		if catalog.HasRowIDs(t.Def) && prev.RowID() != 0 && (rowID == 0 || t.Def.Shared) {
+			rowID = prev.RowID()
+		}
+		if hasHidden && len(prevRaw) > 0 {
+			present, err := codec.RowFieldIDs(t.Def.ID, prevRaw)
+			if err != nil {
+				return nil, err
+			}
+			for pos, col := range t.Def.Columns {
+				if wasHiddenInOld(old, col.ID) && slices.Contains(present, col.ID) {
+					values[pos] = prev.Values[pos]
+				}
+			}
+		}
 	}
 	next, err := codec.Encode(*t, values)
 	if err != nil {
@@ -171,7 +253,21 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange) (*cod
 	}
 	if catalog.HasRowIDs(t.Def) {
 		if rowID == 0 {
-			return nil, fmt.Errorf("build a row of the table %d again: the table has row IDs, and the row has no row ID", t.Def.ID)
+			if !t.Def.Shared || b.AllocRowID == nil {
+				return nil, fmt.Errorf("build a row of the table %d again: the table has row IDs, and the row has no row ID", t.Def.ID)
+			}
+			kt, _, err := codec.RowKeyTenantAndPK(t.Def, &next)
+			if err != nil {
+				return nil, err
+			}
+			allocated, err := b.AllocRowID(t.Def.ID, kt)
+			if err != nil {
+				return nil, err
+			}
+			if allocated == 0 {
+				return nil, fmt.Errorf("allocate a row ID for the SHARED table %d: got 0", t.Def.ID)
+			}
+			rowID = allocated
 		}
 		next = next.WithRowID(rowID)
 	}
@@ -192,6 +288,554 @@ func (b Builder) defaults(def, old *catalog.Table, values []types.Value) error {
 		values[pos] = v
 	}
 	return nil
+}
+
+func activeStage(s catalog.SchemaStage) bool {
+	return s == catalog.StageWriteOnly || s == catalog.StagePublic
+}
+
+func wasHiddenInOld(old *catalog.Table, id catalog.ColumnID) bool {
+	pos, found := old.ColumnIndex(id)
+	return !found || old.Columns[pos].Stage != catalog.StagePublic
+}
+
+func (b Builder) checkNewChecks(def *catalog.Table, name string, nameIdent dberr.Ident, old *catalog.Table, out []Change, outSteps []opt.Val[int]) error {
+	var added []catalog.Check
+	for _, ck := range def.Checks {
+		if !activeStage(ck.Stage) {
+			continue
+		}
+		if slices.ContainsFunc(old.Checks, func(o catalog.Check) bool { return o.ID == ck.ID && activeStage(o.Stage) }) {
+			continue
+		}
+		added = append(added, ck)
+	}
+	if len(added) == 0 {
+		return nil
+	}
+	for i, c := range out {
+		if c.New == nil {
+			continue
+		}
+		if b.Check == nil {
+			return txn.ErrNewRule
+		}
+		for _, ck := range added {
+			if err := b.Check(def, name, nameIdent, ck, c.New.Values); err != nil {
+				return withStepIndex(err, outSteps[i])
+			}
+		}
+	}
+	return nil
+}
+
+func (b Builder) probeNewIncomingLinks(t codec.Table, old, def *catalog.Table, out []Change, outSteps []opt.Val[int], reader *rebuildReader, acct *account.Statement) error {
+	added := newLinks(old, def)
+	if len(added) == 0 {
+		return nil
+	}
+	var skipKeys map[string]bool
+	var skipIDs map[uint64]bool
+	for _, c := range out {
+		if c.Old != nil {
+			if skipKeys == nil {
+				skipKeys = make(map[string]bool)
+			}
+			skipKeys[string(c.Old.Key())] = true
+			if c.Old.RowID() != 0 {
+				if skipIDs == nil {
+					skipIDs = make(map[uint64]bool)
+				}
+				skipIDs[uint64(c.Old.RowID())] = true
+			}
+		}
+	}
+	skip := rowSkip{keys: skipKeys, rowIDs: skipIDs}
+	for _, l := range added {
+		for i, c := range out {
+			if c.Old == nil {
+				continue
+			}
+			reader.step = outSteps[i]
+			id, sameTenant, err := changeTenant(def, t.NameIdent, c)
+			if err != nil {
+				return err
+			}
+			vals, taken, err := takesKey(def, l.TargetUnique, c, sameTenant)
+			if err != nil {
+				return err
+			}
+			if !taken {
+				continue
+			}
+			if l.Table != def.ID && reader.w.TouchesTable(l.Table) {
+				return txn.ErrNewRule
+			}
+			if b.Catalog == nil || b.Scan == nil {
+				return txn.ErrNewRule
+			}
+			childDesc, found, err := b.Catalog.Descriptor(l.Table)
+			if err != nil {
+				return err
+			}
+			childDef, isTable := childDesc.(*catalog.Table)
+			if !found || !isTable {
+				return txn.ErrNewRule
+			}
+			linkIdx := slices.IndexFunc(childDef.Links, func(cl catalog.Link) bool { return cl.ID == l.Link })
+			if linkIdx < 0 {
+				return txn.ErrNewRule
+			}
+			link := childDef.Links[linkIdx]
+			childCols, err := columnPositions(childDef, link.Columns)
+			if err != nil {
+				return err
+			}
+			keyCols, err := columnPositions(def, mustTargetKey(def, l.TargetUnique))
+			if err != nil {
+				return err
+			}
+			in := catalog.TableIncoming{
+				Def:       childDef,
+				Name:      l.TableName,
+				NameIdent: l.TableIdent(),
+				Link:      link,
+				Columns:   childCols,
+				Key:       keyCols,
+			}
+			var tenantVal types.Value
+			if def.HasTenant() {
+				pos, _ := def.ColumnIndex(def.TenantColumn)
+				tenantVal = c.Old.Values[pos]
+			}
+			key := targetKey{start: c.Old.Key()}
+			if l.TargetUnique != 0 {
+				span, err := uniqueTupleSpan(def, l.TargetUnique, id, vals)
+				if err != nil {
+					return err
+				}
+				key = targetKey{start: span.Start, end: span.End}
+			}
+			r := removedKey{t: t, unique: l.TargetUnique, key: key, id: id, tenant: tenantVal, values: vals}
+			held, err := heldInOut(def, l.TargetUnique, r, out)
+			if err != nil {
+				return err
+			}
+			if held {
+				continue
+			}
+			if l.TargetUnique != 0 {
+				stillHeld, err := uniqueStillHeld(t, l.TargetUnique, r, out, reader, acct)
+				if err != nil {
+					return err
+				}
+				if stillHeld {
+					continue
+				}
+			}
+			if childDef.ID == def.ID {
+				for _, c2 := range out {
+					if c2.New == nil || !pointsTo(c2.New.Values, &in, r) {
+						continue
+					}
+					if def.HasTenant() {
+						c2ID, err := codec.RowTenant(def, t.NameIdent, c2.New.Values)
+						if err != nil {
+							return err
+						}
+						if c2ID != r.id {
+							continue
+						}
+					}
+					return txn.ErrNewRule
+				}
+			}
+			if err := checkNoTableLinkSkip(reader, acct, r, &in, skip); err != nil {
+				if e, ok := errors.AsType[*dberr.Error](err); ok && e.Reason() == reasons.DependentsExist {
+					return txn.ErrNewRule
+				}
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func heldInOut(def *catalog.Table, unique catalog.ConstraintID, r removedKey, out []Change) (bool, error) {
+	if unique == 0 {
+		return slices.ContainsFunc(out, func(c Change) bool {
+			return c.New != nil && bytes.Equal(c.New.Key(), r.key.start)
+		}), nil
+	}
+	pos, ok := def.KeyPositions(unique)
+	if !ok {
+		return false, nil
+	}
+	for _, c := range out {
+		if c.New == nil {
+			continue
+		}
+		if def.HasTenant() {
+			cID, err := codec.RowTenant(def, r.t.NameIdent, c.New.Values)
+			if err != nil {
+				return false, err
+			}
+			if cID != r.id {
+				continue
+			}
+		}
+		match := true
+		for i, p := range pos {
+			if c.New.Values[p].IsNull() || !types.Equal(c.New.Values[p], r.values[i]) {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func uniqueStillHeld(t codec.Table, unique catalog.ConstraintID, r removedKey, out []Change, reader *rebuildReader, acct *account.Statement) (bool, error) {
+	u, ok := t.Def.UniqueByID(unique)
+	if !ok {
+		return false, nil
+	}
+	s, err := uniqueEntries(t.Def, u)
+	if err != nil {
+		return false, err
+	}
+	gone := make(map[string]bool)
+	for _, c := range out {
+		if c.Old == nil {
+			continue
+		}
+		er, err := changedRow(t, c.Old)
+		if err != nil {
+			return false, err
+		}
+		es, err := s.entriesOf(er, nil, nil)
+		if err != nil {
+			return false, err
+		}
+		for _, e := range es {
+			gone[string(e.key)] = true
+		}
+	}
+	found := false
+	err = reader.Scan(codec.KeyOf(t, catalog.UniqueKey(unique)), r.key.start, r.key.end, func(key, _ []byte) error {
+		if err := acct.Pass(len(key)); err != nil {
+			return err
+		}
+		if gone[string(key)] {
+			return nil
+		}
+		found = true
+		return errLinked
+	})
+	if err != nil && !errors.Is(err, errLinked) {
+		return false, err
+	}
+	return found, nil
+}
+
+func (b Builder) probeNewUniques(t codec.Table, old, def *catalog.Table, sets []entrySet, out []Change, outSteps []opt.Val[int], reader *rebuildReader, acct *account.Statement) error {
+	for i, u := range def.Uniques {
+		if !activeStage(u.Stage) {
+			continue
+		}
+		if slices.ContainsFunc(old.Uniques, func(o catalog.Unique) bool { return o.ID == u.ID && activeStage(o.Stage) }) {
+			continue
+		}
+		s := sets[i]
+		var gone map[string]bool
+		seenTuples := make(map[string]struct{})
+		for _, c := range out {
+			if c.Old == nil {
+				continue
+			}
+			er, err := changedRow(t, c.Old)
+			if err != nil {
+				return err
+			}
+			es, err := s.entriesOf(er, nil, nil)
+			if err != nil {
+				return err
+			}
+			for _, e := range es {
+				if gone == nil {
+					gone = make(map[string]bool)
+				}
+				gone[string(e.key)] = true
+			}
+		}
+		for i, c := range out {
+			if c.New == nil {
+				continue
+			}
+			reader.step = outSteps[i]
+			er, err := changedRow(t, c.New)
+			if err != nil {
+				return err
+			}
+			es, err := s.entriesOf(er, nil, nil)
+			if err != nil {
+				return err
+			}
+			for _, e := range es {
+				hasNull := false
+				for _, v := range e.values {
+					if v.IsNull() {
+						hasNull = true
+						break
+					}
+				}
+				if hasNull {
+					continue
+				}
+				if b.Scan == nil {
+					return txn.ErrNewRule
+				}
+				span, err := tablekey.UniqueEntryValuesSpan(def.ID, u.ID, e.kt, e.values)
+				if err != nil {
+					return err
+				}
+				tupleKey := string(span.Start)
+				if _, dup := seenTuples[tupleKey]; dup {
+					return withStepIndex(uniqueViolation(t, u), outSteps[i])
+				}
+				seenTuples[tupleKey] = struct{}{}
+				err = reader.Scan(rebuildUniqueSource{t: t, u: u}, span.Start, span.End, func(key, _ []byte) error {
+					if err := acct.Pass(len(key)); err != nil {
+						return err
+					}
+					if !bytes.Equal(key, e.key) && !gone[string(key)] {
+						return errDuplicateEntry
+					}
+					return nil
+				})
+				if errors.Is(err, errDuplicateEntry) {
+					return withStepIndex(uniqueViolation(t, u), outSteps[i])
+				}
+				if err != nil {
+					return withStepIndex(err, outSteps[i])
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (b Builder) probeNewOutgoingLinks(t codec.Table, old, def *catalog.Table, out []Change, outSteps []opt.Val[int], reader *rebuildReader, acct *account.Statement) error {
+	for _, l := range def.Links {
+		if !l.Enforced || !activeStage(l.Stage) {
+			continue
+		}
+		if slices.ContainsFunc(old.Links, func(o catalog.Link) bool { return o.ID == l.ID && o.Enforced && activeStage(o.Stage) }) {
+			continue
+		}
+		cols, err := columnPositions(def, l.Columns)
+		if err != nil {
+			return err
+		}
+		var targetDef *catalog.Table
+		var target catalog.TableTarget
+		probed := make(map[string]bool)
+		for i, c := range out {
+			if c.New == nil {
+				continue
+			}
+			reader.step = outSteps[i]
+			vals := make([]types.Value, len(cols))
+			hasNull := false
+			for j, pos := range cols {
+				v := c.New.Values[pos]
+				if v.IsNull() {
+					hasNull = true
+					break
+				}
+				vals[j] = v
+			}
+			if hasNull {
+				continue
+			}
+			if l.TargetTable != def.ID && reader.w.TouchesTable(l.TargetTable) {
+				return txn.ErrNewRule
+			}
+			if b.Catalog == nil || b.Scan == nil {
+				return txn.ErrNewRule
+			}
+			if targetDef == nil {
+				targetDesc, found, err := b.Catalog.Descriptor(l.TargetTable)
+				if err != nil {
+					return err
+				}
+				var isTable bool
+				targetDef, isTable = targetDesc.(*catalog.Table)
+				if !found || !isTable {
+					return txn.ErrNewRule
+				}
+				target = catalog.TableTarget{
+					Link:      l,
+					Columns:   cols,
+					Def:       targetDef,
+					Name:      l.TargetSchema + "." + l.TargetName,
+					NameIdent: dberr.Qualified(l.TargetSchemaIdent(), l.TargetNameIdent()),
+				}
+			}
+			id, err := codec.RowTenant(def, t.NameIdent, c.New.Values)
+			if err != nil {
+				return err
+			}
+			key, err := tableTargetKey(target, id, vals)
+			if err != nil {
+				return err
+			}
+			o := ownedTarget{target: &target, key: key, vals: vals}
+			if targetDef.ID == def.ID {
+				selfHeld := false
+				for _, c2 := range out {
+					if c2.New == nil {
+						continue
+					}
+					if def.HasTenant() {
+						c2ID, err := codec.RowTenant(def, t.NameIdent, c2.New.Values)
+						if err != nil {
+							return err
+						}
+						if c2ID != id {
+							continue
+						}
+					}
+					if ownsTuple(def, l.TargetUnique, c2.New, o) {
+						selfHeld = true
+						break
+					}
+				}
+				if selfHeld {
+					continue
+				}
+			}
+			dk := key.String()
+			if probed[dk] {
+				continue
+			}
+			probed[dk] = true
+			ok, err := key.find(reader, acct, &target)
+			if err != nil {
+				return withStepIndex(err, outSteps[i])
+			}
+			if !ok {
+				return withStepIndex(tableReferenceViolation(tableTargetCheck{t: t, target: &target, key: key, row: c.N}), outSteps[i])
+			}
+		}
+	}
+	return nil
+}
+
+type rebuildUniqueSource struct {
+	t codec.Table
+	u catalog.Unique
+}
+
+func (s rebuildUniqueSource) ReadName() catalog.ReadName {
+	n := codec.KeyOf(s.t, catalog.UniqueKey(s.u.ID)).ReadName()
+	if n.KeyType != "" {
+		return n
+	}
+	n.KeyType = catalog.KeyTypeUnique
+	n.KeyName = s.u.Name
+	n.KeyNameIdent = dberr.IdentOf(s.u)
+	n.RangeColumns = make([]string, len(s.u.Columns))
+	n.RangeColumnIdents = make([]dberr.Ident, len(s.u.Columns))
+	for i, id := range s.u.Columns {
+		if pos, found := s.t.Def.ColumnIndex(id); found {
+			c := s.t.Def.Columns[pos]
+			n.RangeColumns[i] = c.Name
+			n.RangeColumnIdents[i] = dberr.IdentOf(c)
+		}
+	}
+	return n
+}
+
+func columnPositions(def *catalog.Table, ids []catalog.ColumnID) ([]int, error) {
+	out := make([]int, len(ids))
+	for i, id := range ids {
+		pos, found := def.ColumnIndex(id)
+		if !found {
+			return nil, fmt.Errorf("table %d missing column %d", def.ID, id)
+		}
+		out[i] = int(pos)
+	}
+	return out, nil
+}
+
+func mustTargetKey(def *catalog.Table, unique catalog.ConstraintID) []catalog.ColumnID {
+	cols, _ := def.TargetKey(unique)
+	return cols
+}
+
+// rebuildReader adapts L1 Get/Scan callbacks to TableWriter so existing unique
+// and link probe helpers record every probe into RebuildReads.
+type rebuildReader struct {
+	before func([]byte) ([]byte, bool, error)
+	scan   func(lower, upper []byte, fn func(key, value []byte) error) error
+	w      txn.RowWriter
+	step   opt.Val[int]
+}
+
+func (r *rebuildReader) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
+	if err := r.w.RecordRebuildRead(src, commitrequest.Point(key), r.step); err != nil {
+		return nil, false, err
+	}
+	if r.w.IsDropped(key) {
+		return nil, false, nil
+	}
+	return r.before(key)
+}
+
+func (r *rebuildReader) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+	rng := commitrequest.Range{Lower: bytes.Clone(lower), Upper: bytes.Clone(upper)}
+	if err := r.w.RecordRebuildRead(src, rng, r.step); err != nil {
+		return err
+	}
+	return r.scan(lower, upper, func(key, value []byte) error {
+		if r.w.IsDropped(key) {
+			return nil
+		}
+		return fn(key, value)
+	})
+}
+
+func (r *rebuildReader) Put([]byte, []byte) error {
+	return errors.New("rebuild probe cannot write")
+}
+func (r *rebuildReader) Delete([]byte) error { return errors.New("rebuild probe cannot delete") }
+func (r *rebuildReader) PutRow([]byte, []byte, txn.Rows) error {
+	return errors.New("rebuild probe cannot write rows")
+}
+func (r *rebuildReader) DeleteRow([]byte, txn.Rows) error {
+	return errors.New("rebuild probe cannot delete rows")
+}
+func (r *rebuildReader) DeleteRange([]byte, opt.Val[[]byte]) error {
+	return errors.New("rebuild probe cannot delete ranges")
+}
+func (r *rebuildReader) SetBitmapBit([]byte, uint16) error {
+	return errors.New("rebuild probe cannot edit bitmaps")
+}
+func (r *rebuildReader) ClearBitmapBit([]byte, uint16) error {
+	return errors.New("rebuild probe cannot edit bitmaps")
+}
+func (r *rebuildReader) TakeRowID(catalog.ObjectID, keyspace.Tenant) (uint64, error) {
+	return 0, errors.New("rebuild probe cannot allocate row IDs")
+}
+func (r *rebuildReader) Wrote([]byte) bool                    { return false }
+func (r *rebuildReader) Require(txn.Precondition)             {}
+func (r *rebuildReader) Truncated(*catalog.Table, tenant.Key) {}
+func (r *rebuildReader) HasTruncated(catalog.ObjectID, tenant.Key) bool {
+	return false
 }
 
 // Event builds the typed columns of the event e of s again with s.Events,
@@ -260,18 +904,34 @@ func (Builder) Truncation(old, def *catalog.Table) error {
 }
 
 // newLinks returns the ENFORCED links of def that point to the table and
-// that old does not have as ENFORCED links to the same key. A link that is
-// not ENFORCED puts no rule on the rows of the table that it points to.
+// that old does not have as ENFORCED links targeting the same columns. A
+// re-pointed TargetUnique with identical target columns is treated as
+// unchanged.
 func newLinks(old, def *catalog.Table) []catalog.IncomingTableLink {
 	var out []catalog.IncomingTableLink
 	for _, l := range def.IncomingTableLinks {
-		if l.Enforced && !slices.ContainsFunc(old.IncomingTableLinks, func(o catalog.IncomingTableLink) bool {
-			return o.Table == l.Table && o.Link == l.Link && o.Enforced && o.TargetUnique == l.TargetUnique
+		if !l.Enforced || !activeStage(l.Stage) {
+			continue
+		}
+		if !slices.ContainsFunc(old.IncomingTableLinks, func(o catalog.IncomingTableLink) bool {
+			return sameIncomingTarget(old, def, o, l)
 		}) {
 			out = append(out, l)
 		}
 	}
 	return out
+}
+
+func sameIncomingTarget(old, def *catalog.Table, o, l catalog.IncomingTableLink) bool {
+	if o.ChildKind != l.ChildKind || o.Table != l.Table || o.Link != l.Link || !o.Enforced {
+		return false
+	}
+	if o.TargetUnique == l.TargetUnique {
+		return true
+	}
+	oldCols, okOld := old.TargetKey(o.TargetUnique)
+	newCols, okNew := def.TargetKey(l.TargetUnique)
+	return okOld && okNew && slices.Equal(oldCols, newCols)
 }
 
 func keepOtherCounter(*catalog.Table, []byte) (bool, error) { return true, nil }

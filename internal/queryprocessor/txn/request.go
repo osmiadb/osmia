@@ -90,6 +90,7 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 		return req, failure, nil
 	}
 	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(everyKey))
+	req.RowOriginWrites = t.writes.originWrites()
 	req.BitmapEdits = t.writes.bitmapEdits()
 	if t.alloc.gaveIDs {
 		req.Marks = []commitrequest.Mark{{Key: catalog.IDCounterKey(), Prefix: catalog.IDCounterPrefix(), Value: commitrequest.HighestObjectID}}
@@ -158,7 +159,15 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 // When a row or a delete does not build, or the writes grow over their
 // limit, BuildAgain fails, and t must not commit.
 func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, b Builder) (commitrequest.Request, error) {
+	// The ranges of an earlier call leave the request, so the record of the
+	// reads no longer counts them.
+	if err := t.acct.AddReadRecord(-t.occ.rebuildSize()); err != nil {
+		return commitrequest.Request{}, err
+	}
+	t.occ.rebuildReads = nil
 	if t.occ.onlyRecord {
+		req.RebuildReads = commitrequest.RebuildReads{}
+		req.RowOriginWrites = nil
 		req.BaseCatalogVersion = ids.CatalogVersion(v.Version())
 		return req, nil
 	}
@@ -225,7 +234,8 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 		}
 		return s.Get(key)
 	}
-	if err := t.buildRows(c, before, b); err != nil {
+	rebuildRanges, err := t.buildRows(c, before, b)
+	if err != nil {
 		return commitrequest.Request{}, err
 	}
 	if err := t.acct.Err(); err != nil {
@@ -238,6 +248,8 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 	req.Marks = marks
 	req.CounterRaises = survivingRaises(req.CounterRaises, marks)
 	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(everyKey))
+	req.RowOriginWrites = t.writes.originWrites()
+	req.RebuildReads = commitrequest.RebuildReads{Snapshot: req.RebuildReads.Snapshot, Ranges: rebuildRanges}
 	t.writes.stampOnCommit(req.Mutations)
 	req.BitmapEdits = t.writes.bitmapEdits()
 	if rec, ok := t.idem.mark.Get(); ok {
@@ -364,6 +376,11 @@ func (t *Tx) Conflicted(i int) Conflicted {
 			return c
 		}
 		n++
+	}
+	if j := i - n; j >= 0 && j < len(t.occ.rebuildReads) {
+		rr := t.occ.rebuildReads[j]
+		step, inStep := rr.step.Get()
+		return Conflicted{Step: step, InStep: inStep, Named: rr.named, Name: rr.name}
 	}
 	return Conflicted{}
 }

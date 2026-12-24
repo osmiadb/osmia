@@ -24,6 +24,9 @@ const (
 	// number has the key KeyTypeEventSeq.
 	KeyTypeOrderingKey   = "ORDERING_KEY"
 	KeyTypeDeliveryState = "DELIVERY_STATE"
+	// KeyTypeCompletedAt is the key of completed_events() of a Consumer, a
+	// Queue, or a Schedule, ordered by (_completed_at, _event_id).
+	KeyTypeCompletedAt = "COMPLETED_AT"
 )
 
 // KeyName returns the kind of the key k of the table def, as EXPLAIN shows

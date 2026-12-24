@@ -65,6 +65,22 @@ const (
 	LastErrorColumn
 )
 
+// The positions of the fixed system columns of completed_events() for a
+// Consumer, a Queue, or a Schedule. EventIDColumn (0) and SeqColumn (1)
+// precede these columns. A TENANT KEY target appends its tenant key column
+// immediately after these eight columns (at position CompletedSystemColumnCount).
+const (
+	CompletedAtColumn = iota + 2
+	CompletedOutcomeColumn
+	CompletedDeliverCountColumn
+	CompletedDeferCountColumn
+	CompletedRedriveCountColumn
+	CompletedLastErrorColumn
+	// CompletedSystemColumnCount is the number of fixed system columns of
+	// completed_events().
+	CompletedSystemColumnCount
+)
+
 // The system columns of the events of a typed Stream or Queue. Each read of
 // events gives the system columns first, in a fixed order, and then the
 // columns of the EventSchema in the order of their definition. The names of
@@ -130,6 +146,18 @@ var (
 	// eventSystemColumns, tickColumns, and then the columns of the state.
 	tickUnsettledColumns  = withTick(unsettledSystemColumns)
 	tickDeadLetterColumns = withTick(deadLetterSystemColumns)
+	// completedSystemColumns are the eight fixed system columns of
+	// completed_events() for a Consumer, a Queue, or a Schedule.
+	completedSystemColumns = []StreamColumn{
+		{Name: "_event_id", Type: types.Of(types.UUID)},
+		{Name: "_seq", Type: types.Of(types.Uint64)},
+		{Name: "_completed_at", Type: types.Of(types.Timestamp)},
+		{Name: "_outcome", Type: types.Of(types.String)},
+		{Name: "_deliver_count", Type: types.Of(types.Uint64)},
+		{Name: "_defer_count", Type: types.Of(types.Uint64)},
+		{Name: "_redrive_count", Type: types.Of(types.Uint64)},
+		{Name: "_last_error", Type: mustNullable(types.Of(types.String))},
+	}
 )
 
 // withTick returns the columns cols, which start with eventSystemColumns,
@@ -236,4 +264,19 @@ func (d DeadLetters) DeadLetterColumns() []StreamColumn {
 		return tickDeadLetterColumns
 	}
 	return deadLetterSystemColumns
+}
+
+// CompletedSystemColumns returns the eight fixed system columns of
+// completed_events() for a Consumer, a Queue, or a Schedule. The caller does
+// not change them.
+func CompletedSystemColumns() []StreamColumn { return completedSystemColumns }
+
+// CompletedSystemColumnIdent returns the validated identifier of the fixed
+// system column at index col in CompletedSystemColumns.
+func CompletedSystemColumnIdent(col int) dberr.Ident {
+	vn, err := types.ParseName("column", completedSystemColumns[col].Name)
+	if err != nil {
+		panic("catalog: invalid completed system column name: " + err.Error()) // unreachable: completedSystemColumns holds valid constant names
+	}
+	return dberr.IdentOf(vn)
 }

@@ -76,7 +76,7 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []commitrequest.StreamOp{
-		commitrequest.StreamEmit{Stream: 3, Name: qualifiedIdent("public.s"), Event: logentry.StreamEvent{}},
+		commitrequest.StreamEmit{Stream: 3, Name: qualifiedIdent("public.s"), Event: logentry.StreamEvent{CausedBy: [][16]byte{{1}}}},
 		ack,
 		commitrequest.StreamCancel{Stream: 3, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, Token: 5},
 		term,
@@ -107,22 +107,24 @@ func TestASettlementCountsInTheWritesOfItsTransaction(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, room := range []int{size, size - 1} {
+		// One Emit precedes Settle, so the settlement also pays causedByWireBytes.
+		need := size + causedByWireBytes
+		for _, room := range []int{need, need - 1} {
 			tx := New(newSnapshot(7), &counter{}, request(t))
 			if _, err := tx.Emit(3, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{}, commitrequest.Schedule{}, account.WritesMax-room); err != nil {
 				t.Fatal(err)
 			}
 			err := tx.Settle(c.s)
 			switch {
-			case room == size && (err != nil || len(tx.events.ops) != 2 || tx.acct.Writes() != account.WritesMax):
+			case room == need && (err != nil || len(tx.events.ops) != 2 || tx.acct.Writes() != account.WritesMax):
 				t.Errorf("%s with %d bytes of room = %v with %d operations and %d bytes of writes, want no error, 2 operations, and %d bytes", c.name, room, err, len(tx.events.ops), tx.acct.Writes(), account.WritesMax)
-			case room < size:
+			case room < need:
 				wantReason(t, c.name+" over the writes", err, reasons.TxTooLarge)
 				if len(tx.events.ops) != 1 || tx.events.bytes != int64(account.WritesMax-room) {
 					t.Errorf("%s over the writes kept %d operations and %d bytes of streams, want the event alone", c.name, len(tx.events.ops), tx.events.bytes)
 				}
 			}
-			if err := tx.Recount(); room == size && err != nil {
+			if err := tx.Recount(); room == need && err != nil {
 				t.Errorf("%s: %v", c.name, err)
 			}
 		}

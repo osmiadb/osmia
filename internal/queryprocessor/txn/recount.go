@@ -32,5 +32,17 @@ func (t *Tx) Recount() error {
 	if writes != t.acct.Writes() || reads != t.acct.ReadRecord() {
 		return fmt.Errorf("the account counts %d bytes of writes and %d bytes of the record of the reads, and the content has %d and %d bytes", t.acct.Writes(), t.acct.ReadRecord(), writes, reads)
 	}
+	settled := collectCausedBy(t.events.ops)
+	emits := countCausedEmits(t.events.ops)
+	if len(settled) != t.events.caused.settledDistinct || len(settled) != len(t.events.caused.settledSeen) || emits != t.events.caused.causedEmits {
+		return fmt.Errorf("caused_by tracker has settledDistinct=%d settledSeen=%d causedEmits=%d, want %d %d %d",
+			t.events.caused.settledDistinct, len(t.events.caused.settledSeen), t.events.caused.causedEmits,
+			len(settled), len(settled), emits)
+	}
+	for _, id := range settled {
+		if _, ok := t.events.caused.settledSeen[id]; !ok {
+			return fmt.Errorf("caused_by tracker settledSeen missing settled event %x", id)
+		}
+	}
 	return nil
 }

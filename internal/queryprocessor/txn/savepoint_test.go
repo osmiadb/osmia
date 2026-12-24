@@ -214,6 +214,9 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 	preEventsOps := len(tx.events.ops)
 	preReceipts := maps.Clone(tx.events.receipts)
 	preCanceled := maps.Clone(tx.events.names.canceled)
+	preSettledSeen := maps.Clone(tx.events.caused.settledSeen)
+	preSettledDistinct := tx.events.caused.settledDistinct
+	preCausedEmits := tx.events.caused.causedEmits
 	preDefs := len(tx.schema.definitions)
 	preColUses := len(tx.schema.columnUses)
 	preLinkUses := len(tx.schema.linkUses)
@@ -347,6 +350,10 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 	if !maps.Equal(tx.events.receipts, preReceipts) || !maps.Equal(tx.events.names.canceled, preCanceled) {
 		t.Fatalf("event maps not restored: receipts=%v/%v canceled=%v/%v",
 			tx.events.receipts, preReceipts, tx.events.names.canceled, preCanceled)
+	}
+	if !maps.Equal(tx.events.caused.settledSeen, preSettledSeen) || tx.events.caused.settledDistinct != preSettledDistinct || tx.events.caused.causedEmits != preCausedEmits {
+		t.Fatalf("caused_by tracker not restored: seen=%v/%v distinct=%d/%d emits=%d/%d",
+			tx.events.caused.settledSeen, preSettledSeen, tx.events.caused.settledDistinct, preSettledDistinct, tx.events.caused.causedEmits, preCausedEmits)
 	}
 
 	// Counters: mPre floor restored, mNewIdle removed, mNewTaken kept with taken=1 and floor=0.
@@ -706,6 +713,9 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 		preReverseStep := tx.occ.reads.reverseStep
 		preDLQTrunc := maps.Clone(tx.events.dlq.truncated)
 		preDLQPurged := maps.Clone(tx.events.dlq.purged)
+		preSettledSeen := maps.Clone(tx.events.caused.settledSeen)
+		preSettledDistinct := tx.events.caused.settledDistinct
+		preCausedEmits := tx.events.caused.causedEmits
 
 		// Move to a later statement so stepX triggers savedSources, savedSpans,
 		// and savedReverse resets inside the savepoint.
@@ -853,6 +863,11 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 			}
 			if !maps.Equal(tx.events.dlq.purged, preDLQPurged) {
 				t.Fatalf("dlq.purged after Rollback = %+v, want %+v", tx.events.dlq.purged, preDLQPurged)
+			}
+			if !maps.Equal(tx.events.caused.settledSeen, preSettledSeen) || tx.events.caused.settledDistinct != preSettledDistinct || tx.events.caused.causedEmits != preCausedEmits {
+				t.Fatalf("caused_by tracker after Rollback = (seen=%v distinct=%d emits=%d), want (seen=%v distinct=%d emits=%d)",
+					tx.events.caused.settledSeen, tx.events.caused.settledDistinct, tx.events.caused.causedEmits,
+					preSettledSeen, preSettledDistinct, preCausedEmits)
 			}
 			if err := tx.events.finish(commitrequest.Finalized{}); err != nil {
 				t.Fatal(err)

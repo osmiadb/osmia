@@ -97,6 +97,7 @@ type eventTxBuffer struct {
 	ops          []eventOp
 	emits        int
 	bytes        int64
+	caused       causedByTracker
 	outbox       map[string]uint64
 	outboxLimits commitrequest.OutboxLimits
 	names        streamNames
@@ -533,7 +534,7 @@ func (t *Tx) Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, nam
 			return Emitted{}, err
 		}
 	}
-	if err := t.acct.WriteOfSize(nil, size); err != nil {
+	if err := recordCausedEmit(t, size); err != nil {
 		return Emitted{}, err
 	}
 	t.events.ops = append(t.events.ops, &opEmit{stream: id, name: name, nameIdent: nameIdent, objectKind: kind, event: e, schedule: sch})
@@ -544,8 +545,6 @@ func (t *Tx) Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, nam
 		t.sp.beforeNamed(&t.events, string(nameKey))
 		t.events.names.named[string(nameKey)] = namedEvent{idKey: string(idKey), receipt: rc}
 	}
-	t.events.emits++
-	t.events.bytes += int64(size)
 	return Emitted{Index: t.events.emits - 1, Receipt: receipt}, nil
 }
 
@@ -559,12 +558,10 @@ func (t *Tx) Trigger(id catalog.ObjectID, name string, nameIdent dberr.Ident, e 
 	if !e.HasTick {
 		return Emitted{}, fmt.Errorf("a TRIGGER SCHEDULE of the schedule %d adds an event that is no tick", id)
 	}
-	if err := t.acct.WriteOfSize(nil, size); err != nil {
+	if err := recordCausedEmit(t, size); err != nil {
 		return Emitted{}, err
 	}
 	t.events.ops = append(t.events.ops, &opEmit{stream: id, name: name, nameIdent: nameIdent, objectKind: catalog.KindSchedule, event: e, tickAtCommit: atCommit})
-	t.events.emits++
-	t.events.bytes += int64(size)
 	return Emitted{Index: t.events.emits - 1}, nil
 }
 
@@ -840,6 +837,7 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 		return nil, nil
 	}
 	ops := make([]commitrequest.StreamOp, 0, len(t.events.ops))
+	causedBy := collectCausedBy(t.events.ops)
 	limits := map[catalog.ObjectID]eventDef{}
 	var all catalogObjects
 	listed := false
@@ -849,14 +847,14 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 			if err != nil {
 				return err
 			}
-			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.nameIdent, Limits: l.limits, Event: op.event, Schedule: op.schedule, TickAtCommit: op.tickAtCommit})
+			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.nameIdent, Limits: l.limits, Event: withCausedBy(op.event, causedBy), Schedule: op.schedule, TickAtCommit: op.tickAtCommit})
 			return nil
 		},
 		emitAsync: func(op *opEmitAsync) error {
 			if _, err := t.eventDefAt(op.stream, op.name, op.nameIdent, op.objectKind, &op.def, &op.event, limits, c, op.objectKind, b); err != nil {
 				return err
 			}
-			ops = append(ops, outboxEmit(op, version))
+			ops = append(ops, withOutboxCausedBy(outboxEmit(op, version), causedBy))
 			return nil
 		},
 		cancel: func(op opCancel) error {
@@ -915,7 +913,7 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 			if _, err := t.eventDefAt(op.stream, op.name, op.nameIdent, op.objectKind, &op.def, &op.insertDLQ.Event, limits, c, eventsKind, b); err != nil {
 				return err
 			}
-			ops = append(ops, op.insertDLQ)
+			ops = append(ops, withDLQCausedBy(op.insertDLQ, causedBy))
 			return nil
 		},
 		seek: func(op opSeek) error {

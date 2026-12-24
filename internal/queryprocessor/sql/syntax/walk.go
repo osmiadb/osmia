@@ -1,6 +1,9 @@
 package syntax
 
-import "fmt"
+import (
+	"fmt"
+	"maps"
+)
 
 // WalkAction tells Walk how to proceed after visiting a node.
 type WalkAction uint8
@@ -37,8 +40,50 @@ func Walk(n Node, fn func(Node) WalkAction) {
 }
 
 type walker struct {
-	fn      func(Node) WalkAction
-	stopped bool
+	fn       func(Node) WalkAction
+	stopped  bool
+	trackCTE bool
+	ctes     map[string]bool
+}
+
+// QueryRelationVisitor receives every query, table reference, and table
+// function reachable from WalkQueryRelations. Returning false stops traversal
+// immediately. Nil callbacks allow traversal to continue.
+//
+//exhaustruct:enforce
+type QueryRelationVisitor struct {
+	Query     func(q *Query) bool
+	Table     func(t *TableName, isCTE bool) bool
+	TableFunc func(f *TableFunc) bool
+}
+
+// WalkQueryRelations traverses q and all nested queries using Walk's query
+// traversal while tracking the unqualified CTE names visible at each point. A
+// CTE's body sees only outer CTEs and earlier CTEs in the same WITH clause.
+func WalkQueryRelations(q *Query, v QueryRelationVisitor) {
+	if q == nil {
+		return
+	}
+	w := walker{trackCTE: true}
+	w.fn = func(n Node) WalkAction {
+		switch x := n.(type) {
+		case *Query:
+			if v.Query != nil && !v.Query(x) {
+				return WalkStop
+			}
+		case *TableFunc:
+			if v.TableFunc != nil && !v.TableFunc(x) {
+				return WalkStop
+			}
+		case *TableName:
+			inCTE := x.Name != nil && x.Name.Schema == nil && x.Name.Name != nil && w.ctes[x.Name.Name.Name]
+			if v.Table != nil && !v.Table(x, inCTE) {
+				return WalkStop
+			}
+		}
+		return WalkContinue
+	}
+	w.query(q)
 }
 
 func (w *walker) visit(n Node) bool {
@@ -359,10 +404,32 @@ func (w *walker) query(q *Query) {
 	if q == nil || w.stopped || !w.visit(q) {
 		return
 	}
-	for _, cte := range q.With {
-		w.query(cte.Query)
+	prevCTEs := w.ctes
+	if w.trackCTE && len(q.With) > 0 {
+		next := maps.Clone(prevCTEs)
+		if next == nil {
+			next = make(map[string]bool, len(q.With))
+		}
+		for _, cte := range q.With {
+			if cte == nil {
+				continue
+			}
+			w.ctes = next
+			w.query(cte.Query)
+			if cte.Name != nil {
+				next[cte.Name.Name] = true
+			}
+		}
+		w.ctes = next
+	} else {
+		for _, cte := range q.With {
+			w.query(cte.Query)
+		}
 	}
 	for _, sel := range q.Selects {
+		if sel == nil {
+			continue
+		}
 		w.selectItems(sel.Items)
 		w.from(sel.From)
 		w.expr(sel.Where)
@@ -377,6 +444,7 @@ func (w *walker) query(q *Query) {
 	}
 	w.order(q.OrderBy, q.OrderSwitch)
 	w.expr(q.Limit)
+	w.ctes = prevCTEs
 }
 
 func (w *walker) selectItems(items []*SelectItem) {

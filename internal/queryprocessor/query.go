@@ -3,7 +3,6 @@ package queryprocessor
 import (
 	"context"
 	"errors"
-	"maps"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
@@ -165,119 +164,35 @@ func isSystemBypassOnlyQuery(s syntax.Statement) bool {
 	}
 	refs := 0
 	okAll := true
-	walkBypassQuery(q, nil, &refs, &okAll)
+	syntax.WalkQueryRelations(q, syntax.QueryRelationVisitor{
+		Query: func(sub *syntax.Query) bool {
+			if sub.CrossTenant {
+				okAll = false
+				return false
+			}
+			return true
+		},
+		Table: func(t *syntax.TableName, isCTE bool) bool {
+			if t.Name == nil || t.Name.Name == nil {
+				okAll = false
+				return false
+			}
+			if isCTE {
+				return true
+			}
+			if t.Name.Schema != nil && t.Name.Schema.Name == catalog.SystemName && isInFlightBypassViewName(t.Name.Name.Name) {
+				refs++
+				return true
+			}
+			okAll = false
+			return false
+		},
+		TableFunc: func(*syntax.TableFunc) bool {
+			okAll = false
+			return false
+		},
+	})
 	return okAll && refs > 0
-}
-
-func walkBypassQuery(q *syntax.Query, outerCTEs map[string]bool, refs *int, okAll *bool) {
-	if q == nil || !*okAll {
-		return
-	}
-	if q.CrossTenant {
-		*okAll = false
-		return
-	}
-	visible := outerCTEs
-	if len(q.With) > 0 {
-		visible = maps.Clone(outerCTEs)
-		if visible == nil {
-			visible = make(map[string]bool, len(q.With))
-		}
-		for _, cte := range q.With {
-			if cte == nil || cte.Name == nil {
-				*okAll = false
-				return
-			}
-			walkBypassQuery(cte.Query, visible, refs, okAll)
-			if !*okAll {
-				return
-			}
-			visible[cte.Name.Name] = true
-		}
-	}
-	visit := func(n syntax.Node) syntax.WalkAction {
-		if !*okAll {
-			return syntax.WalkStop
-		}
-		switch x := n.(type) {
-		case *syntax.Query:
-			walkBypassQuery(x, visible, refs, okAll)
-			return syntax.WalkSkip
-		case *syntax.TableFunc:
-			*okAll = false
-			return syntax.WalkStop
-		case *syntax.TableName:
-			if x.Name == nil || x.Name.Name == nil {
-				*okAll = false
-				return syntax.WalkStop
-			}
-			if x.Name.Schema == nil {
-				if visible[x.Name.Name.Name] {
-					return syntax.WalkSkip
-				}
-				*okAll = false
-				return syntax.WalkStop
-			}
-			if x.Name.Schema.Name == catalog.SystemName && isInFlightBypassViewName(x.Name.Name.Name) {
-				*refs++
-				return syntax.WalkSkip
-			}
-			*okAll = false
-			return syntax.WalkStop
-		}
-		return syntax.WalkContinue
-	}
-	walkExpr := func(e syntax.Expr) {
-		if *okAll {
-			syntax.Walk(e, visit)
-		}
-	}
-	walkOrder := func(items []*syntax.OrderItem) {
-		for _, it := range items {
-			if it != nil {
-				walkExpr(it.Expr)
-			}
-		}
-	}
-	for _, sel := range q.Selects {
-		if sel == nil {
-			continue
-		}
-		for _, it := range sel.Items {
-			if it != nil {
-				walkExpr(it.Expr)
-			}
-		}
-		if sel.From != nil && *okAll {
-			syntax.Walk(sel.From.First, visit)
-			if *okAll {
-				syntax.Walk(sel.From.Unnest, visit)
-			}
-		}
-		walkExpr(sel.Where)
-		for _, e := range sel.GroupBy {
-			walkExpr(e)
-		}
-		if sel.Fill != nil {
-			walkExpr(sel.Fill.From)
-			walkExpr(sel.Fill.To)
-			walkExpr(sel.Fill.Step)
-			walkExpr(sel.Fill.TimeZone)
-		}
-		walkExpr(sel.Having)
-	}
-	walkOrder(q.OrderBy)
-	if q.OrderSwitch != nil {
-		walkExpr(q.OrderSwitch.Param)
-		walkExpr(q.OrderSwitch.Default)
-		for _, br := range q.OrderSwitch.Branches {
-			if br != nil {
-				walkExpr(br.Label)
-				walkOrder(br.OrderBy)
-			}
-		}
-	}
-	walkExpr(q.Limit)
 }
 
 // queryTarget returns the scope of a Query with the tenant tn of the

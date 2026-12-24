@@ -178,6 +178,8 @@ const (
 	deadLetterHeapPage
 	unsettledKeyPage
 	unsettledHeapPage
+	completedKeyPage
+	completedHeapPage
 	// pageKinds is the number of the kinds.
 	pageKinds
 )
@@ -200,6 +202,10 @@ func kindOfPage(pp *plan.PagePlan) pageKind {
 		return unsettledHeapPage
 	case pp.Unsettled != nil:
 		return unsettledKeyPage
+	case pp.Completed != nil && heap:
+		return completedHeapPage
+	case pp.Completed != nil:
+		return completedKeyPage
 	case heap:
 		return tableHeapPage
 	}
@@ -242,6 +248,8 @@ func (pe *pageExecutor) selectPage(p *plan.Select, env *bind.Env, page PageReque
 		return pe.deadLetterSelectPage(pp, tokOpt, page, env, out)
 	case unsettledKeyPage, unsettledHeapPage:
 		return pe.unsettledSelectPage(pp, tokOpt, page, env, out)
+	case completedKeyPage, completedHeapPage:
+		return pe.completedSelectPage(pp, tokOpt, page, env, out)
 	case tableRangePage, tablePrimaryKeyPage, tableUniquePage, tableIndexOrderPage, tableCrossLinkPage:
 		if n, tokens, done, err := pe.tableKeyOrderPage(kind, pp, tokOpt, page, env, out); done || err != nil {
 			return n, tokens, err
@@ -279,7 +287,7 @@ func (pe *pageExecutor) tableKeyOrderPage(kind pageKind, pp *plan.PagePlan, tokO
 			return 0, PageTokens{}, false, nil
 		}
 		outcome, err = pe.keyRangePageScan(kind, pp, left, tokOpt, page, env)
-	case tableHeapPage, streamSeqPage, streamScheduledPage, streamHeapPage, deadLetterKeyPage, deadLetterHeapPage, unsettledKeyPage, unsettledHeapPage, pageKinds:
+	case tableHeapPage, streamSeqPage, streamScheduledPage, streamHeapPage, deadLetterKeyPage, deadLetterHeapPage, unsettledKeyPage, unsettledHeapPage, completedKeyPage, completedHeapPage, pageKinds:
 		return 0, PageTokens{}, false, nil
 	}
 	if err != nil {

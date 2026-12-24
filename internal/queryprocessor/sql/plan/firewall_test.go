@@ -228,6 +228,10 @@ func TestExportedPlanStructsCarryNoBoundASTOrNested(t *testing.T) {
 		reflect.TypeFor[Union](),
 		// unnest.go
 		reflect.TypeFor[Unnest](),
+		// completed.go
+		reflect.TypeFor[CompletedKeys](),
+		reflect.TypeFor[CompletedScan](),
+		reflect.TypeFor[CompletedPage](),
 		// unsettled.go
 		reflect.TypeFor[KeySet](),
 		reflect.TypeFor[UnsettledKeys](),

@@ -794,12 +794,7 @@ func useTables(tx SchemaUseRecorder, p plan.Plan) {
 		useEvents(tx, s.Stream)
 		useStreamColumns(tx, s.Stream, txn.ColumnUse{Read: readEventColumns(s.Stream.Events, s.Stream.Reads)})
 	}
-	for _, d := range plan.DeadLetterScans(p) {
-		useDeadLetterColumns(tx, &d.Source.EventOwner, txn.ColumnUse{})
-	}
-	for _, u := range plan.UnsettledScans(p) {
-		useDeadLetterColumns(tx, &u.Source.EventOwner, txn.ColumnUse{})
-	}
+	useOwnerScans(tx, p)
 	for _, path := range plan.Paths(p) {
 		tx.UseTable(path.Target.Def.ID, path.Target.Schema, path.Target.Object, path.Target.NameIdent)
 		read := readColumns(path.Target)

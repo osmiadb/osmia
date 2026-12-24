@@ -52,6 +52,7 @@ func init() {
 		StreamScan:     func(c rowCall, n *plan.StreamScan) error { return c.r.streamScan(n, c.env, c.left, c.out) },
 		DeadLetterScan: func(c rowCall, n *plan.DeadLetterScan) error { return c.r.deadLetterScan(n, c.env, c.left, c.out) },
 		UnsettledScan:  func(c rowCall, n *plan.UnsettledScan) error { return c.r.unsettledScan(n, c.env, c.left, c.out) },
+		CompletedScan:  func(c rowCall, n *plan.CompletedScan) error { return c.r.completedScan(n, c.env, c.left, c.out) },
 		SystemView:     func(c rowCall, n *plan.SystemView) error { return c.r.systemView(n, c.env, c.left, c.out) },
 		Join:           func(c rowCall, n *plan.Join) error { return c.r.join(n, c.env, c.left, c.out) },
 		Group:          func(c rowCall, n *plan.Group) error { return c.r.groups.group(n, c.env, c.left, c.out) },

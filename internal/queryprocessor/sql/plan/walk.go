@@ -15,6 +15,7 @@ type NodeHandlers[Ctx, R any] struct {
 	StreamScan     func(Ctx, *StreamScan) R
 	DeadLetterScan func(Ctx, *DeadLetterScan) R
 	UnsettledScan  func(Ctx, *UnsettledScan) R
+	CompletedScan  func(Ctx, *CompletedScan) R
 	SystemView     func(Ctx, *SystemView) R
 	Join           func(Ctx, *Join) R
 	Group          func(Ctx, *Group) R
@@ -49,6 +50,8 @@ func MatchNode[Ctx, R any](n Node, ctx Ctx, h *NodeHandlers[Ctx, R]) R {
 		return h.DeadLetterScan(ctx, x)
 	case *UnsettledScan:
 		return h.UnsettledScan(ctx, x)
+	case *CompletedScan:
+		return h.CompletedScan(ctx, x)
 	case *SystemView:
 		return h.SystemView(ctx, x)
 	case *Join:

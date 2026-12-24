@@ -356,6 +356,7 @@ func inspectBuiltPlan(p Plan) {
 	_ = StreamScans(p)
 	_ = DeadLetterScans(p)
 	_ = UnsettledScans(p)
+	_ = CompletedScans(p)
 	_ = Subqueries(p)
 }
 

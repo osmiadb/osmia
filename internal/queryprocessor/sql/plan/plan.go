@@ -715,6 +715,13 @@ func Reads(p Plan) []Read {
 		}
 		all = append(all, placed{read: r, at: s.At, path: -1})
 	}
+	for _, s := range CompletedScans(p) {
+		r := Read{ReadName: s.ReadName(), Optional: optional[s], top: top == Node(s)}
+		if page != nil && page.Completed != nil && page.Completed.Scan == s {
+			r.Order = page.order()
+		}
+		all = append(all, placed{read: r, at: s.At, path: -1})
+	}
 	for _, path := range Paths(p) {
 		if hrs, ok := hopByPath[path.Index]; ok {
 			for _, r := range hrs {
@@ -793,6 +800,14 @@ func UnsettledScans(p Plan) []*UnsettledScan {
 	return w.unsettled
 }
 
+// CompletedScans returns the scans of completed_events() of the plan p, in
+// the order in which they appear in the statement text.
+func CompletedScans(p Plan) []*CompletedScan {
+	w := walkPlan(p)
+	slices.SortStableFunc(w.completed, func(a, b *CompletedScan) int { return cmp.Compare(a.At, b.At) })
+	return w.completed
+}
+
 // deadLetterMatchOf returns the read of the DLQ of the plan p of a REDRIVE or
 // of a DELETE FROM dead_letters(), or nil for the plan of another statement.
 // An INSERT INTO dead_letters() reads no key of the DLQ.
@@ -862,6 +877,7 @@ type walk struct {
 	streams     []*StreamScan
 	deadLetters []*DeadLetterScan
 	unsettled   []*UnsettledScan
+	completed   []*CompletedScan
 }
 
 // visit records n if it is a scan node.
@@ -875,5 +891,7 @@ func (w *walk) visit(n Node) {
 		w.deadLetters = append(w.deadLetters, n)
 	case *UnsettledScan:
 		w.unsettled = append(w.unsettled, n)
+	case *CompletedScan:
+		w.completed = append(w.completed, n)
 	}
 }

@@ -96,12 +96,14 @@ type PagePlan struct {
 	// Scan is the scan of a table, and nil for a read of a Stream, of a
 	// DLQ, or of the unsettled events.
 	Scan *Scan
-	// Stream is the scan of a Stream, DeadLetters the scan of a DLQ, and
-	// Unsettled the scan of the unsettled events of a Consumer or a Queue.
-	// Each is nil for a read of another source.
+	// Stream is the scan of a Stream, DeadLetters the scan of a DLQ,
+	// Unsettled the scan of the unsettled events, and Completed the scan of
+	// completed events of a Consumer, Queue, or Schedule. Each is nil for a
+	// read of another source.
 	Stream      *StreamPage
 	DeadLetters *DeadLetterPage
 	Unsettled   *UnsettledPage
+	Completed   *CompletedPage
 	Where       opt.Val[bind.EvalExpr]
 	Order       []OrderKey
 	Items       []bind.EvalExpr
@@ -223,6 +225,11 @@ var pagedRootHandlers = NodeHandlers[pagedRootArgs, struct{}]{
 	UnsettledScan: func(a pagedRootArgs, n *UnsettledScan) struct{} {
 		a.page.Unsettled = unsettledPage(n, a.order)
 		a.page.KeyOrder = a.page.Unsettled.keyOrder(a.order)
+		return struct{}{}
+	},
+	CompletedScan: func(a pagedRootArgs, n *CompletedScan) struct{} {
+		a.page.Completed = completedPage(n, a.order)
+		a.page.KeyOrder = a.page.Completed.keyOrder(a.order)
 		return struct{}{}
 	},
 	Scan: func(a pagedRootArgs, n *Scan) struct{} {

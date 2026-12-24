@@ -30,7 +30,7 @@ func topSource(p Plan) Node {
 	var first func(n Node) Node
 	first = func(n Node) Node {
 		switch n.(type) {
-		case *Scan, *StreamScan, *DeadLetterScan, *UnsettledScan:
+		case *Scan, *StreamScan, *DeadLetterScan, *UnsettledScan, *CompletedScan:
 			return n
 		}
 		for _, in := range n.Inputs() {

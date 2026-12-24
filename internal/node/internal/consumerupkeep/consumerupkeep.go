@@ -220,10 +220,10 @@ func adjudicatorSchedule(d *catalog.Schedule, name dberr.Ident) (adjudicator.Con
 		Name:    name,
 		Limits:  AdjudicatorLimits(d.Limits()),
 		Firing:  adjudicator.ScheduleFiring{Cron: rule, Paused: d.PausedAt.IsSome(), AnchorMicros: anchor},
-	}, d.DeliveryPolicy, catalog.TenantDeliveryLimits{}), nil
+	}, d.DeliveryPolicy, catalog.TenantDeliveryLimits{}, catalog.ScheduleCompletedMaxAgeDefaultMicros), nil
 }
 
-func withDelivery(c adjudicator.Consumer, p catalog.DeliveryPolicy, l catalog.TenantDeliveryLimits) adjudicator.Consumer {
+func withDelivery(c adjudicator.Consumer, p catalog.DeliveryPolicy, l catalog.TenantDeliveryLimits, defaultCompletedAge ids.DurationMicros) adjudicator.Consumer {
 	c.MaxInflightPerTenant, _ = l.MaxInflightPerTenant.Get()
 	c.MaxInflight, _ = p.MaxInflight.Get()
 	c.AckWaitMicros, c.MaxDeliver, c.MaxDefer = p.AckWait, p.MaxDeliver, p.MaxDefer
@@ -231,6 +231,8 @@ func withDelivery(c adjudicator.Consumer, p catalog.DeliveryPolicy, l catalog.Te
 	c.DeadLetterMaxAge = p.DeadLetterMaxAge
 	c.DeadLetterMaxSize = p.DeadLetterMaxSize
 	c.DeadLetterMaxSizePerTenant = l.DeadLetterMaxSizePerTenant
+	c.CompletedMaxAgeMicros = p.CompletedMaxAgeOr(defaultCompletedAge)
+	c.CompletedMaxSizeBytes = p.EffectiveCompletedMaxSize()
 	return c
 }
 
@@ -244,7 +246,7 @@ func adjudicatorQueue(q *catalog.Queue, name dberr.Ident) adjudicator.Consumer {
 		Name:       name,
 		Limits:     AdjudicatorLimits(q.Limits()),
 		Paused:     q.PausedAt.IsSome(),
-	}, q.DeliveryPolicy, q.TenantDeliveryLimits)
+	}, q.DeliveryPolicy, q.TenantDeliveryLimits, catalog.ConsumerCompletedMaxAgeDefaultMicros)
 }
 
 func adjudicatorConsumer(c *catalog.Consumer) adjudicator.Consumer {
@@ -252,7 +254,7 @@ func adjudicatorConsumer(c *catalog.Consumer) adjudicator.Consumer {
 		ID:     c.ID,
 		Stream: c.Stream,
 		Paused: c.PausedAt.IsSome(),
-	}, c.DeliveryPolicy, c.TenantDeliveryLimits)
+	}, c.DeliveryPolicy, c.TenantDeliveryLimits, catalog.ConsumerCompletedMaxAgeDefaultMicros)
 	catalog.MatchConsumerStart(c.Start, catalog.ConsumerStartCases[struct{}]{
 		Earliest: func(catalog.StartEarliest) struct{} {
 			out.Start = adjudicator.ConsumerStartEarliest
@@ -511,6 +513,13 @@ func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *sta
 		if at, ok := dlqAt.Get(); ok && at > now {
 			p.Pend(at)
 		}
+		compAt, compDue, err := completedDue(v, c, now)
+		if err != nil {
+			return false, err
+		}
+		if at, ok := compAt.Get(); ok && at > now {
+			p.Pend(at)
+		}
 		waitDueOpt, err := waitDue(v, id)
 		if err != nil {
 			return false, err
@@ -523,7 +532,7 @@ func (r *Runner) RunConsumers(ctx context.Context, sh streamupkeep.Shard, v *sta
 			}
 		}
 		coldInflight := !st.Loaded && meta.ShardDeliveringCount > 0 && !defectOn(defectConsumerColdStartIgnoresInflight)
-		if w := (streamupkeep.Work{Kind: streamupkeep.ConsumerExpireWork, ID: id}); !p.Finished(w) && (st.Due || due || coldInflight) {
+		if w := (streamupkeep.Work{Kind: streamupkeep.ConsumerExpireWork, ID: id}); !p.Finished(w) && (st.Due || due || compDue || coldInflight) {
 			return true, r.consumerOp(ctx, sh.ID, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: id}, w, p, commitrequest.DiskFullAllowInternal)
 		}
 	}
@@ -668,6 +677,33 @@ func dlqDue(v *statemachine.View, c adjudicator.Consumer, meta consumerkey.Consu
 		return opt.None[ids.EpochMicros](), due, nil
 	}
 	ageAt := oldest.Add(maxAge)
+	return opt.Some(ageAt), due || ageAt <= now, nil
+}
+
+// completedDue returns when the oldest 0x26 completed_event record of c passes
+// completed_max_age (if any) and whether completed_max_age or
+// completed_max_size work is due at now.
+func completedDue(v *statemachine.View, c adjudicator.Consumer, now ids.EpochMicros) (at opt.Val[ids.EpochMicros], due bool, err error) {
+	raw, found, err := v.Get(consumerkey.CompletedShardCountsKey(c.ID))
+	if err != nil || !found {
+		return opt.None[ids.EpochMicros](), false, err
+	}
+	cs, err := consumerkey.DecodeCompletedCounts(raw)
+	if err != nil {
+		return opt.None[ids.EpochMicros](), false, err
+	}
+	if cs.Count == 0 {
+		return opt.None[ids.EpochMicros](), false, nil
+	}
+	if c.CompletedMaxAgeMicros == 0 {
+		return opt.None[ids.EpochMicros](), true, nil
+	}
+	due = cs.SizeBytes > c.CompletedMaxSizeBytes
+	oldest, ok := cs.OldestCompletedAt.Get()
+	if !ok || oldest > ids.EpochMicros(math.MaxInt64).Sub(c.CompletedMaxAgeMicros) {
+		return opt.None[ids.EpochMicros](), due, nil
+	}
+	ageAt := oldest.Add(c.CompletedMaxAgeMicros)
 	return opt.Some(ageAt), due || ageAt <= now, nil
 }
 

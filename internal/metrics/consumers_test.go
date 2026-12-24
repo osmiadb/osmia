@@ -36,7 +36,7 @@ func TestTheMetricsOfTheDeliveriesReadTheConsumersAndTheQueues(t *testing.T) {
 	deliveries := []Delivery{
 		{
 			ObjectType: ObjectConsumer, SchemaName: "public", ObjectName: "w", Workers: 2, PendingEvents: 3, OldestPendingAge: opt.Some(4 * time.Second),
-			Inflight:            []ShardInflight{{ShardID: ids.ShardID("shard_0"), Delivering: 1, RetryWaiting: 2, Deferred: 3}, {ShardID: ids.ShardID("shard_1"), Delivering: 5}},
+			Inflight:            []ShardInflight{{ShardID: ids.ShardID("shard_0"), Delivering: 1, RetryWaiting: 2, Deferred: 3, CompletedEvents: 19, CompletedSizeBytes: 2048}, {ShardID: ids.ShardID("shard_1"), Delivering: 5, CompletedEvents: 4, CompletedSizeBytes: 512}},
 			BlockedOrderingKeys: 1, DeadLetterEvents: 6, DeadLetterSizeBytes: 60, Delivered: 7, Acked: 8, Naked: 9, Deferred: 17, Termed: 10, Expired: 11,
 			DeadLetteredMaxDeliver: 12, DeadLetteredMaxDefer: 18, DeadLetteredTerm: 13, DroppedUnconsumed: 14, DeadLetterDropped: 15, Redriven: 16,
 		},
@@ -57,6 +57,10 @@ func TestTheMetricsOfTheDeliveriesReadTheConsumersAndTheQueues(t *testing.T) {
 		inflight("shard_1", "INFLIGHT") + " 5",
 		inflight("shard_1", "RETRY_WAITING") + " 0",
 		inflight("shard_1", "DEFERRED") + " 0",
+		`osmia_completed_events{object_name="w",object_type="CONSUMER",schema_name="public",shard_id="shard_0"} 19`,
+		`osmia_completed_size_bytes{object_name="w",object_type="CONSUMER",schema_name="public",shard_id="shard_0"} 2048`,
+		`osmia_completed_events{object_name="w",object_type="CONSUMER",schema_name="public",shard_id="shard_1"} 4`,
+		`osmia_completed_size_bytes{object_name="w",object_type="CONSUMER",schema_name="public",shard_id="shard_1"} 512`,
 		w("osmia_delivery_blocked_ordering_keys", "") + " 1",
 		w("osmia_dead_letter_events", "") + " 6",
 		w("osmia_dead_letter_size_bytes", "") + " 60",

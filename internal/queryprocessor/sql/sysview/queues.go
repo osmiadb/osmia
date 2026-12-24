@@ -3,6 +3,9 @@ package sysview
 import (
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -60,7 +63,7 @@ func readQueues(c *Context, yield func(row systemviews.QueuesRow[types.Value]) e
 		if err != nil {
 			return err
 		}
-		completedMaxAge, err := interval(q.ID, "completed_max_age", defaultConsumerCompletedMaxAge)
+		completedMaxAge, err := interval(q.ID, "completed_max_age", q.EffectiveCompletedMaxAge())
 		if err != nil {
 			return err
 		}
@@ -83,7 +86,7 @@ func readQueues(c *Context, yield func(row systemviews.QueuesRow[types.Value]) e
 			DeadLetterMaxSizeBytes:          v.DeadLetterMaxSize,
 			DeadLetterMaxSizePerTenantBytes: v.DeadLetterMaxSizePerTenant,
 			CompletedMaxAge:                 completedMaxAge,
-			CompletedMaxSizeBytes:           types.Uint64Value(defaultCompletedMaxSizeBytes),
+			CompletedMaxSizeBytes:           types.Uint64Value(q.EffectiveCompletedMaxSize()),
 		}
 		if size, has := q.MaxSize.Get(); has {
 			row.MaxSizeBytes = types.Uint64Value(size)
@@ -151,66 +154,111 @@ func readQueueStats(c *Context, yield func(row systemviews.QueueStatsRow[types.V
 			DeadLetterSizeBytes:     types.Uint64Value(t.DLQBytes),
 			DeadLetterHeldBytes:     types.Uint64Value(t.HeldBytes),
 			DeadLetterDroppedCount:  types.Uint64Value(t.DLQDroppedCount),
-			CompletedCount:          types.Uint64Value(0),
-			CompletedSizeBytes:      types.Uint64Value(0),
+			CompletedCount:          types.Uint64Value(t.CompletedCount),
+			CompletedSizeBytes:      types.Uint64Value(t.CompletedSizeBytes),
 		})
 	})
 }
 
-// readQueueTenants reads system.queue_tenants: each tenant with events in
-// each Queue, with the counts of its events and of their deliveries. In the
-// mode 1, it reads the tenant of the Query alone.
+// readQueueTenants reads system.queue_tenants: each tenant with events or
+// kept completed_event records in each Queue, with the counts of its events
+// and of their deliveries. In the mode 1, it reads the tenant of the Query alone.
 func readQueueTenants(c *Context, yield func(row systemviews.QueueTenantsRow[types.Value]) error) error {
 	var only tenant.Key
 	if !c.all() {
 		only = c.Tenant
 	}
+	look := access.Look(c.Look)
+	emit := func(schema, name string, q *catalog.Queue, kt keyspace.Tenant, events access.TenantStreamStats, delivery consumerkey.ConsumerTenantStats, comp consumerkey.CompletedCounts) error {
+		tid, ok := kt.ID()
+		if !ok {
+			return nil
+		}
+		typeName, err := c.tenantTypeName(kt.TypeID())
+		if err != nil {
+			return err
+		}
+		var counts deliveryCounts
+		counts.add(delivery)
+		oldest, err := counts.oldestPendingAge(c, q.ID)
+		if err != nil {
+			return err
+		}
+		next, err := nextScheduledAt(q.ID, events.NextScheduledAt)
+		if err != nil {
+			return err
+		}
+		return yield(systemviews.QueueTenantsRow[types.Value]{
+			SchemaName:              types.StringValue(schema),
+			QueueName:               types.StringValue(name),
+			TenantType:              types.StringValue(typeName),
+			Tenant:                  types.StringValue(tid),
+			PendingCount:            types.Uint64Value(counts.pending),
+			InflightCount:           types.Uint64Value(counts.inflight()),
+			DeliveringCount:         types.Uint64Value(counts.delivering),
+			RetryWaitingCount:       types.Uint64Value(counts.retryWaiting),
+			DeferredCount:           types.Uint64Value(counts.deferred),
+			SizeBytes:               types.Uint64Value(events.SizeBytes),
+			UtilizationPct:          utilization(events.SizeBytes, q.MaxSizePerTenant),
+			OldestPendingAge:        oldest,
+			BlockedOrderingKeyCount: types.Uint64Value(counts.blocked),
+			ScheduledEventCount:     types.Uint64Value(events.ScheduledCount),
+			NextScheduledAt:         next,
+			DeadLetterCount:         types.Uint64Value(delivery.DLQCount),
+			DeadLetterSizeBytes:     types.Uint64Value(delivery.DLQBytes),
+			DeadLetterHeldBytes:     types.Uint64Value(delivery.HeldBytes()),
+			CompletedCount:          types.Uint64Value(comp.Count),
+			CompletedSizeBytes:      types.Uint64Value(comp.SizeBytes),
+		})
+	}
 	return eachQueue(c, func(schema, name string, q *catalog.Queue) error {
 		if !c.all() && (!q.Schema.HasTenant() || q.Schema.TenantTypeID() != only.TypeID()) {
 			return nil
 		}
-		return access.ReadQueueTenants(access.Look(c.Look), c.Acct, q.ID, only, func(qt access.QueueTenant) error {
+		emitted := false
+		var seen map[string]bool
+		if c.all() {
+			seen = make(map[string]bool)
+		}
+		err := access.ReadQueueTenants(look, c.Acct, q.ID, only, func(qt access.QueueTenant) error {
 			kt, ok := qt.Events.Tenant.Get()
 			if !ok {
 				return nil
 			}
-			tid, _ := kt.ID()
-			typeName, err := c.tenantTypeName(kt.TypeID())
+			if seen != nil {
+				part, err := streamkey.EncodeStreamTenantPart(kt)
+				if err != nil {
+					return err
+				}
+				seen[string(part)] = true
+			}
+			comp, err := access.ReadCompletedCounts(look, c.Acct, q.ID, kt)
 			if err != nil {
 				return err
 			}
-			var counts deliveryCounts
-			counts.add(qt.Delivery)
-			oldest, err := counts.oldestPendingAge(c, q.ID)
-			if err != nil {
+			emitted = true
+			return emit(schema, name, q, kt, qt.Events, qt.Delivery, comp)
+		})
+		if err != nil {
+			return err
+		}
+		if !c.all() {
+			if emitted {
+				return nil
+			}
+			s, ok := only.Get()
+			if !ok {
+				return nil
+			}
+			kt := keyspace.ForTenant(only.TypeID(), s)
+			comp, err := access.ReadCompletedCounts(look, c.Acct, q.ID, kt)
+			if err != nil || comp.Count == 0 {
 				return err
 			}
-			next, err := nextScheduledAt(q.ID, qt.Events.NextScheduledAt)
-			if err != nil {
-				return err
-			}
-			return yield(systemviews.QueueTenantsRow[types.Value]{
-				SchemaName:              types.StringValue(schema),
-				QueueName:               types.StringValue(name),
-				TenantType:              types.StringValue(typeName),
-				Tenant:                  types.StringValue(tid),
-				PendingCount:            types.Uint64Value(counts.pending),
-				InflightCount:           types.Uint64Value(counts.inflight()),
-				DeliveringCount:         types.Uint64Value(counts.delivering),
-				RetryWaitingCount:       types.Uint64Value(counts.retryWaiting),
-				DeferredCount:           types.Uint64Value(counts.deferred),
-				SizeBytes:               types.Uint64Value(qt.Events.SizeBytes),
-				UtilizationPct:          utilization(qt.Events.SizeBytes, q.MaxSizePerTenant),
-				OldestPendingAge:        oldest,
-				BlockedOrderingKeyCount: types.Uint64Value(counts.blocked),
-				ScheduledEventCount:     types.Uint64Value(qt.Events.ScheduledCount),
-				NextScheduledAt:         next,
-				DeadLetterCount:         types.Uint64Value(qt.Delivery.DLQCount),
-				DeadLetterSizeBytes:     types.Uint64Value(qt.Delivery.DLQBytes),
-				DeadLetterHeldBytes:     types.Uint64Value(qt.Delivery.HeldBytes()),
-				CompletedCount:          types.Uint64Value(0),
-				CompletedSizeBytes:      types.Uint64Value(0),
-			})
+			return emit(schema, name, q, kt, access.TenantStreamStats{}, consumerkey.ConsumerTenantStats{}, comp)
+		}
+		return access.ForEachCompletedTenant(look, c.Acct, q.ID, seen, func(kt keyspace.Tenant, comp consumerkey.CompletedCounts) error {
+			return emit(schema, name, q, kt, access.TenantStreamStats{}, consumerkey.ConsumerTenantStats{}, comp)
 		})
 	})
 }

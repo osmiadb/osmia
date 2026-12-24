@@ -159,3 +159,32 @@ func TestSystemScheduleStatsUsesScheduleResumeMicrosBaseline(t *testing.T) {
 		t.Fatalf("system.schedule_stats = %v, want next_at %s", rows, want)
 	}
 }
+
+func TestScheduleViewsShowLiveCompletedSettingsAndCounts(t *testing.T) {
+	s := newState()
+	eventCatalog(t, s)
+	base := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)
+	s.object(t, catalog.PublicID, "custom", &catalog.Schedule{
+		ID:           71,
+		Cron:         "* * * * *",
+		TimeZone:     "UTC",
+		MaxSizeBytes: 1 << 20,
+		Anchor:       catalog.StampAt(ids.EpochMicros(base.UnixMicro())),
+		DeliveryPolicy: catalog.DeliveryPolicy{
+			MaxInflight: opt.Some[uint64](1), AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1, RetryDelayMin: 1_000, RetryDelayMax: 1_000,
+			CompletedMaxAge: opt.Some[ids.DurationMicros](0), CompletedMaxSize: opt.Some[uint64](8 << 20),
+		},
+	})
+	putCompleted(t, s, 71, keyspace.NoTenant(), 6, 900, ids.EpochMicros(base.UnixMicro()))
+	c := s.context(t, "")
+	c.Now = base
+	c.SystemLookup = func(_ *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error {
+		return s.scan(lower, upper, fn)
+	}
+	if got := read(t, systemviews.Schedules, c); len(got) != 1 || !strings.HasSuffix(got[0], " | INTERVAL 0 µs | 8388608") {
+		t.Errorf("system.schedules = %q, want 0s and 8388608", got)
+	}
+	if got := read(t, systemviews.ScheduleStats, c); len(got) != 1 || !strings.HasSuffix(got[0], " | 6 | 900") {
+		t.Errorf("system.schedule_stats = %q, want completed 6 | 900", got)
+	}
+}

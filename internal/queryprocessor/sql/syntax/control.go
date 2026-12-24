@@ -136,6 +136,26 @@ func (*ResumeTarget) syntaxNode()    {}
 func (*PauseOutbox) syntaxNode()     {}
 func (*PauseBackground) syntaxNode() {}
 func (*DropOutbox) syntaxNode()      {}
+func (*KillQuery) syntaxNode()       {}
+
+// KillQuery is KILL QUERY <expr>.
+type KillQuery struct {
+	At int
+	ID Expr
+}
+
+// Pos returns the offset of KILL.
+func (n *KillQuery) Pos() int { return n.At }
+
+// Kind returns statements.KillQuery.
+func (*KillQuery) Kind() statements.Kind { return statements.KillQuery }
+
+// parseKillQuery parses KILL QUERY <expr>.
+func parseKillQuery(p *parser) *KillQuery {
+	at := p.advance().pos
+	p.expectKeyword("QUERY")
+	return &KillQuery{At: at, ID: p.expr()}
+}
 
 // PauseBackground is PAUSE BACKGROUND, or RESUME BACKGROUND when Resume is true.
 type PauseBackground struct {

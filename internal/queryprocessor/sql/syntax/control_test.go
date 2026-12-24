@@ -73,6 +73,10 @@ func TestOutboxControl(t *testing.T) {
 		{"drop outbox from tenant customer_id $p1 on jobs", "(drop-outbox from (tenant customer_id $p1) (on jobs))", statements.DropOutbox},
 		{"DROP OUTBOX TO GLOBAL", "(drop-outbox to global)", statements.DropOutbox},
 		{"DROP OUTBOX TO TENANT t 'a' || 'b'", "(drop-outbox to (tenant t (|| 'a' 'b')))", statements.DropOutbox},
+		{"KILL QUERY $id", "(kill-query $id)", statements.KillQuery},
+		{"kill query '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091';", "(kill-query '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091')", statements.KillQuery},
+		{"KILL WATCH $id", "(unparsed KILL WATCH)", statements.KillWatch},
+		{"KILL JOB $id", "(unparsed KILL JOB)", statements.KillJob},
 		{"PAUSE QUEUE outbox", "(pause queue outbox)", statements.PauseQueue},
 		{"DROP QUEUE outbox", "(drop-queue outbox)", statements.DropQueue},
 	}

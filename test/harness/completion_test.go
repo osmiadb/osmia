@@ -208,6 +208,9 @@ func completionOutcomeProblems(size harness.Size, rep *harness.FaultReport) []st
 		{harness.FenceFaultSceneNames, "the fences of the tenants"},
 		{slices.Concat(check.OutboxSceneNames, harness.OutboxRefusalSceneNames), "the outboxes"},
 		{diskfullcheck.SceneNames, "disk-full enforcement and recovery"},
+		{harness.BackupFaultSceneNames, "the backup destination faults"},
+		{check.BackupCompletionSceneNames(), "the backup and PITR restore checks"},
+		{check.QuiesceSceneNames(), "background quiesce and resume"},
 	}
 	for _, c := range checks {
 		if missing := scenes.Missing(c.names); len(missing) > 0 {

@@ -18,3 +18,10 @@ func QuiesceSceneNames() []string {
 func BackupSceneNames() []string {
 	return slices.Clone(backupcheck.SceneNames)
 }
+
+// BackupCompletionSceneNames returns the backupcheck scene names guaranteed by
+// completion destination-fault runs without adding mutable package variables
+// to package check.
+func BackupCompletionSceneNames() []string {
+	return slices.Clone(backupcheck.CompletionSceneNames)
+}

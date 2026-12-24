@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness/check"
 )
 
@@ -15,6 +16,9 @@ func TestPlanFaultRunsPartitionsEveryRunOnce(t *testing.T) {
 	wantCount := CompletionSize.Kills + CompletionSize.Corruptions + CompletionSize.ClockJumps + CompletionSize.Disconnects
 	if diskFaultsBuilt {
 		wantCount += CompletionSize.WriteFailures + CompletionSize.DiskFulls
+	}
+	if testport.Enabled {
+		wantCount += CompletionSize.BackupDestinations
 	}
 	if len(whole) != wantCount {
 		t.Fatalf("planFaultRuns planned %d runs, want %d", len(whole), wantCount)
@@ -30,7 +34,7 @@ func TestPlanFaultRunsPartitionsEveryRunOnce(t *testing.T) {
 	wantSorted := slices.Clone(whole)
 	slices.SortFunc(wantSorted, order)
 
-	for _, total := range []int{1, 2, 3, 7, 8, 12, 16, 24, 32} {
+	for _, total := range []int{1, 2, 3, 7, 8, 12, 16, 24, 32, 48} {
 		var combined []faultRun
 		crashSum := 0
 		for idx := range total {
@@ -60,7 +64,7 @@ func TestPlanFaultRunsGivesEachPartAnEqualShareOfEachVariant(t *testing.T) {
 		variant int
 	}
 	base := FaultConfig{Seed: 424242, Size: CompletionSize}
-	for _, total := range []int{2, 3, 7, 8, 12, 16, 24, 32} {
+	for _, total := range []int{2, 3, 7, 8, 12, 16, 24, 32, 48} {
 		shares := map[key][]int{}
 		var sizes []int
 		for idx := range total {
@@ -140,6 +144,24 @@ func checkCrashKindsInParts(t *testing.T, size Size, total int) {
 	for _, kind := range CrashKinds("") {
 		if scenarios[kind] == 0 {
 			t.Errorf("%d parts of %d crash points ran no scenario of the kind %q, want at least one; they ran %v", total, size.CrashPoints, kind, scenarios)
+		}
+	}
+}
+
+func TestPlanFaultRunsPreservesPriorFaultSeeds(t *testing.T) {
+	withoutBackup := CompletionSize
+	withoutBackup.BackupDestinations = 0
+	for _, total := range []int{1, 48} {
+		for idx := range total {
+			part := FaultPart{Index: idx, Total: total}
+			want := planFaultRuns(FaultConfig{Seed: 424242, Size: withoutBackup, Part: part})
+			got := planFaultRuns(FaultConfig{Seed: 424242, Size: CompletionSize, Part: part})
+			gotPrior := slices.DeleteFunc(slices.Clone(got), func(fr faultRun) bool {
+				return fr.fault == FaultBackupDestination
+			})
+			if !slices.Equal(gotPrior, want) {
+				t.Fatalf("part %s: prior fault runs shifted after appending %s (got %d, want %d)", part, FaultBackupDestination, len(gotPrior), len(want))
+			}
 		}
 	}
 }

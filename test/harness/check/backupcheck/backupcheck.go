@@ -48,11 +48,13 @@ import (
 // Scene names owned exclusively by backupcheck so root test/harness/check adds
 // zero mutable package variables.
 const (
-	SceneRestoreExactCut     = "restore_exact_cut"
-	SceneRestoreQuiesced     = "restore_quiesced"
-	SceneRestoreClone        = "restore_clone"
-	SceneRestoreOver64Shards = "restore_over_64_shards"
-	SceneRestoreOutboxCausal = "restore_outbox_causal"
+	SceneRestoreExactCut        = "restore_exact_cut"
+	SceneRestoreQuiesced        = "restore_quiesced"
+	SceneRestoreClone           = "restore_clone"
+	SceneRestoreOver64Shards    = "restore_over_64_shards"
+	SceneRestoreOutboxCausal    = "restore_outbox_causal"
+	SceneRestorePITR            = "restore_pitr"
+	SceneRestoreRefLSNAndOutbox = "restore_ref_lsn_and_outbox"
 )
 
 // SceneNames lists the OP-2 restore scenes tracked by backupcheck.
@@ -62,6 +64,15 @@ var SceneNames = []string{
 	SceneRestoreClone,
 	SceneRestoreOver64Shards,
 	SceneRestoreOutboxCausal,
+	SceneRestorePITR,
+	SceneRestoreRefLSNAndOutbox,
+}
+
+// CompletionSceneNames lists the backupcheck scenes guaranteed by the
+// completion destination-fault runs.
+var CompletionSceneNames = []string{
+	SceneRestorePITR,
+	SceneRestoreRefLSNAndOutbox,
 }
 
 // FixupMode is the oracle's independent sealed representation of pre-start
@@ -166,6 +177,7 @@ func CheckRestore(in Input) (retErr error) {
 	if in.Mode == nil {
 		return errors.New("backupcheck: Mode is nil")
 	}
+	beforeViolations := len(in.Findings.Violations())
 	arch, err := parseArchive(in.ArchiveObjects)
 	if err != nil {
 		in.Findings.AddViolation("OP-2", "parse backup archive: %v", err)
@@ -490,6 +502,14 @@ func CheckRestore(in Input) (retErr error) {
 	}
 	if sawOutbox {
 		in.Findings.RecordScene(SceneRestoreOutboxCausal, 1)
+	}
+	if len(in.Findings.Violations()) == beforeViolations {
+		if in.Target.IsSome() {
+			in.Findings.RecordScene(SceneRestorePITR, 1)
+		}
+		if maxRefLSN > 0 && sawOutbox {
+			in.Findings.RecordScene(SceneRestoreRefLSNAndOutbox, 1)
+		}
 	}
 	return nil
 }

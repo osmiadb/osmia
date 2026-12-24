@@ -509,13 +509,14 @@ func addFaults(total, rep *harness.FaultReport) {
 func faultProblems(size harness.Size, variant string, n int, rep *harness.FaultReport) []string {
 	var problems []string
 	want := map[string]int{
-		harness.FaultKill:       size.Kills,
-		harness.FaultCrashPoint: size.CrashPoints,
-		harness.FaultWrite:      size.WriteFailures,
-		harness.FaultCorruption: size.Corruptions,
-		harness.FaultClock:      size.ClockJumps,
-		harness.FaultDisconnect: size.Disconnects,
-		harness.FaultDiskFull:   size.DiskFulls,
+		harness.FaultKill:              size.Kills,
+		harness.FaultCrashPoint:        size.CrashPoints,
+		harness.FaultWrite:             size.WriteFailures,
+		harness.FaultCorruption:        size.Corruptions,
+		harness.FaultClock:             size.ClockJumps,
+		harness.FaultDisconnect:        size.Disconnects,
+		harness.FaultDiskFull:          size.DiskFulls,
+		harness.FaultBackupDestination: size.BackupDestinations,
 	}
 	for _, name := range harness.FaultNames {
 		if got := rep.Injected[name]; got < want[name]*n {

@@ -54,10 +54,13 @@ const (
 	// disk_write_stop_bytes through the control connection, verifies
 	// rejection and reclaim rules, and restores free space.
 	FaultDiskFull = "disk_full"
+	// FaultBackupDestination injects backup destination, upload, clock-skew,
+	// quiesce, and online clone faults in the test-only build.
+	FaultBackupDestination = "backup_destination"
 )
 
 // FaultNames are the names of the faults.
-var FaultNames = []string{FaultKill, FaultCrashPoint, FaultWrite, FaultCorruption, FaultClock, FaultDisconnect, FaultDiskFull}
+var FaultNames = []string{FaultKill, FaultCrashPoint, FaultWrite, FaultCorruption, FaultClock, FaultDisconnect, FaultDiskFull, FaultBackupDestination}
 
 // Size is the size of a run of the faults: the number of times that it
 // injects each fault. Each run of a fault injects the fault once, except a
@@ -67,12 +70,13 @@ type Size struct {
 	Kills int
 	// CrashPoints is the least number of crash points. The run of the faults
 	// runs scenarios until the boundaries of their recordings reach it.
-	CrashPoints   int
-	WriteFailures int
-	Corruptions   int
-	ClockJumps    int
-	Disconnects   int
-	DiskFulls     int
+	CrashPoints        int
+	WriteFailures      int
+	Corruptions        int
+	ClockJumps         int
+	Disconnects        int
+	DiskFulls          int
+	BackupDestinations int
 	// AuthRuns is the number of auth-bootstrapped server runs executed outside
 	// FaultNames using a dedicated deterministic seed stream.
 	AuthRuns int
@@ -240,6 +244,19 @@ func faultVariants(fault string) []faultVariant {
 			{"a simulated disk-full window across mixed writes, reclaim, recovery, and SIGKILL on a server", []string{check.SceneDiskFullRejected, check.SceneDiskFullReclaimAdmitted, check.SceneDiskFullResumed}, diskFullFaultRun(diskFullMidLoadVariant)},
 			{"a simulated disk-full window blocking a Schedule until free space recovers on a server", []string{check.SceneDiskFullResumed, check.SceneScheduleBlockedDiskFull}, diskFullFaultRun(diskFullScheduleVariant)},
 		}
+	case FaultBackupDestination:
+		if !testport.Enabled {
+			return nil
+		}
+		pitrScenes := check.BackupCompletionSceneNames()
+		vs = []faultVariant{
+			{"an unreachable backup destination at boot and mid-load with recovery drain and PITR restore", []string{SceneBackupUnreachableRecovered, pitrScenes[0]}, runBackupFaultVariant(backupUnreachableFaultRun)},
+			{"a SIGKILL during a backup base upload followed by torn upload cleanup, retention GC, and PITR restore", []string{SceneBackupKillInBaseUpload, SceneBackupRetentionGC, pitrScenes[0]}, runBackupFaultVariant(backupKillInBaseUploadFaultRun)},
+			{"a torn mid-body backup PUT retry and If-None-Match marker contention refusal", []string{SceneBackupTornUploadRetried, SceneBackupDestinationInUse}, runBackupFaultVariant(backupTornUploadAndContentionFaultRun)},
+			{"inter-shard clock skew across SHARED ref_lsn and Outbox with destination stall and PITR restore", pitrScenes, runBackupFaultVariant(backupClockSkewRefLSNPITRFaultRun)},
+			{"PAUSE BACKGROUND and --quiesce with SIGKILL, overdue INFLIGHT settlement, and RESUME BACKGROUND", check.QuiesceSceneNames(), quiesceDestinationFaultRun},
+			{"an aborted online clone followed by a live concurrent clone booted quiesced with a fresh admin credential", []string{SceneCloneOnlineQuiesced}, runBackupFaultVariant(cloneOnlineQuiescedFaultRun)},
+		}
 	}
 	return vs
 }
@@ -279,6 +296,7 @@ func ShortSize() Size {
 		s.CrashPoints, s.WriteFailures, s.DiskFulls = 1, len(faultVariants(FaultWrite)), len(faultVariants(FaultDiskFull))
 	}
 	if testport.Enabled {
+		s.BackupDestinations = len(faultVariants(FaultBackupDestination))
 		s.AuthRuns = 2
 	}
 	return s
@@ -287,15 +305,15 @@ func ShortSize() Size {
 // CompletionSize is the size of the faults of the completion run: 10,000
 // kills, and 1,000 of each other fault, plus 250 auth runs. It needs the
 // test-only build.
-var CompletionSize = Size{Kills: 10000, CrashPoints: 1000, WriteFailures: 1000, Corruptions: 1000, ClockJumps: 1000, Disconnects: 1000, DiskFulls: 1000, AuthRuns: 250}
+var CompletionSize = Size{Kills: 10000, CrashPoints: 1000, WriteFailures: 1000, Corruptions: 1000, ClockJumps: 1000, Disconnects: 1000, DiskFulls: 1000, BackupDestinations: 1000, AuthRuns: 250}
 
 // check returns an error when this build cannot run a run of the size.
 func (s Size) check() error {
-	if s.Kills < 0 || s.CrashPoints < 0 || s.WriteFailures < 0 || s.Corruptions < 0 || s.ClockJumps < 0 || s.Disconnects < 0 || s.DiskFulls < 0 || s.AuthRuns < 0 || s.Parallel < 0 {
+	if s.Kills < 0 || s.CrashPoints < 0 || s.WriteFailures < 0 || s.Corruptions < 0 || s.ClockJumps < 0 || s.Disconnects < 0 || s.DiskFulls < 0 || s.BackupDestinations < 0 || s.AuthRuns < 0 || s.Parallel < 0 {
 		return fmt.Errorf("the size %+v has a negative number", s)
 	}
-	if !diskFaultsBuilt && (s.CrashPoints > 0 || s.WriteFailures > 0 || s.DiskFulls > 0) {
-		return errors.New("the crash points, write failures, and disk-full faults need the test-only build; run the tests with -tags osmiatest")
+	if !diskFaultsBuilt && (s.CrashPoints > 0 || s.WriteFailures > 0 || s.DiskFulls > 0 || s.BackupDestinations > 0) {
+		return errors.New("the crash points, write failures, disk-full faults, and backup destination faults need the test-only build; run the tests with -tags osmiatest")
 	}
 	return nil
 }
@@ -312,7 +330,7 @@ func (s Size) Scenes(variant string) []string {
 	for _, f := range []struct {
 		fault string
 		runs  int
-	}{{FaultKill, s.Kills}, {FaultWrite, s.WriteFailures}, {FaultCorruption, s.Corruptions}, {FaultClock, s.ClockJumps}, {FaultDisconnect, s.Disconnects}, {FaultDiskFull, s.DiskFulls}} {
+	}{{FaultKill, s.Kills}, {FaultWrite, s.WriteFailures}, {FaultCorruption, s.Corruptions}, {FaultClock, s.ClockJumps}, {FaultDisconnect, s.Disconnects}, {FaultDiskFull, s.DiskFulls}, {FaultBackupDestination, s.BackupDestinations}} {
 		var vs []faultVariant
 		for _, v := range faultVariants(f.fault) {
 			if strings.Contains(v.name, variant) {
@@ -528,6 +546,7 @@ func planFaultRuns(cfg FaultConfig) []faultRun {
 	add(4, cfg.Size.ClockJumps)
 	add(5, cfg.Size.Disconnects)
 	add(6, cfg.Size.DiskFulls)
+	add(7, cfg.Size.BackupDestinations)
 	return runs
 }
 

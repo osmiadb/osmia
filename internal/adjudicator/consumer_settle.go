@@ -122,6 +122,11 @@ func receiptInvalid() error {
 // extension fails with VALUE_OUT_OF_RANGE when the new deadline is after
 // op.LatestMicros.
 func (s *consumerSettler) settle(op commitrequest.ConsumerSettle) kvstage.Step[struct{}] {
+	if op.Action == commitrequest.SettleAck {
+		if def, found := s.core.set.Consumer(op.Consumer); found && def.Stream == op.Stream {
+			s.comp.wantAgeIfOverSize(def, commitrequest.MaxCompletedEvictPerSettle)
+		}
+	}
 	c, step := s.core.consumerOf(op.Consumer, op.Stream)
 	found, ab, ok := step.Unwrap()
 	if !ok {
@@ -158,6 +163,7 @@ func (s *consumerSettler) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 		if defectOn(defectRedeliversAcked) {
 			return s.redeliverAcked(c, t, b, op.EventID, f, &old)
 		}
+		s.comp.wantAgeIfOverSize(c.def, commitrequest.MaxCompletedEvictPerSettle)
 		if _, ab, ok := s.core.removeActive(c, t, b, op.EventID, f).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}

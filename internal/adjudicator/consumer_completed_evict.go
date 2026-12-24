@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
@@ -17,6 +18,20 @@ import (
 	"github.com/osmiadb/osmia/internal/heapx"
 	"github.com/osmiadb/osmia/internal/opt"
 )
+
+// evictPolicy is the sealed set of eviction rules for one evictBatch call.
+type evictPolicy interface{ isEvictPolicy() }
+
+type evictDrainAll struct{}
+
+func (evictDrainAll) isEvictPolicy() {}
+
+type evictLimits struct {
+	cutoff  opt.Val[ids.EpochMicros]
+	maxSize uint64
+}
+
+func (evictLimits) isEvictPolicy() {}
 
 type evictBucketEntry struct {
 	oldestAt ids.EpochMicros
@@ -29,38 +44,18 @@ type evictTimeEntry struct {
 	timeKey     []byte
 }
 
-type evictRecordEntry struct {
-	eventID [16]byte
-	raw     []byte
-}
-
 type evictTenant struct {
 	tenant       keyspace.Tenant
 	bucketID     uint16
 	part         string
-	hasCounts    bool
 	counts       consumerkey.CompletedCounts
 	remCounts    consumerkey.CompletedCounts
 	countsKey    []byte
 	oldest       ids.EpochMicros
-	tnComplete   bool
 	timeComplete bool
 	timeBaseLen  int
 	timeEntries  []evictTimeEntry
-	// records holds 0x02 raw values seen during bucket scanning in sorted
-	// eventID order.
-	records      []evictRecordEntry
 	evictedCount int
-}
-
-func (et *evictTenant) cachedRecord(eventID [16]byte) ([]byte, bool) {
-	i, found := slices.BinarySearchFunc(et.records, eventID, func(e evictRecordEntry, id [16]byte) int {
-		return bytes.Compare(e.eventID[:], id[:])
-	})
-	if !found {
-		return nil, false
-	}
-	return et.records[i].raw, true
 }
 
 type evictCursor struct {
@@ -94,46 +89,59 @@ type evictTenantSet struct {
 	allTenants []*evictTenant
 }
 
-func countBoundOf(n uint64) int {
-	return int(min(n, uint64(maxCompletedBucketScan)))
+func skipNextCompletedTenant(key []byte) ([]byte, bool) {
+	objectID, tn, _, err := consumerkey.DecodeCompletedEventPrefix(key)
+	if err != nil {
+		return nil, false
+	}
+	span, err := consumerkey.CompletedEventSpan(objectID, tn.Scope())
+	if err != nil {
+		return nil, false
+	}
+	return span.End, true
 }
 
 // evictBatch gathers and deletes up to limit oldest 0x26 completed_event
 // records in a constant number of batched preload rounds (0x10 bucket ages ->
-// bucket spans & 0x01 counts -> 0x03 windows -> 0x02 records) using a single
-// sorted Stage.OverlayView snapshot, then writes each modified 0x01, 0x10/0x11,
-// and 0x00 key once.
+// 0x01 tenant-head skip-scans -> 0x03 time windows -> 0x02 point reads) using
+// a single sorted Stage.OverlayView snapshot, then writes each modified 0x01,
+// 0x10/0x11, and 0x00 key once.
 func (cc *consumerCompleted) evictBatch(c *runConsumer, sCounts *consumerkey.CompletedCounts, limit int, mode evictMode, only opt.Val[evictSingleTenant]) kvstage.Step[int] {
 	if sCounts.Count == 0 {
 		return kvstage.Ready(0)
 	}
-	var (
-		drainAll   bool
-		cutoff     ids.EpochMicros
-		hasCutoff  bool
-		maxSize    uint64
-		hasMaxSize bool
-	)
+	var policy evictPolicy
 	if mode == evictModeExpire && c.def.CompletedMaxAgeMicros == 0 {
-		drainAll = true
+		policy = evictDrainAll{}
 	} else {
-		maxSize, hasMaxSize = c.def.CompletedMaxSizeBytes, true
+		var cutoff opt.Val[ids.EpochMicros]
 		if mode == evictModeExpire {
 			maxAge := c.def.CompletedMaxAgeMicros
 			if cc.core.now >= ids.EpochMicros(math.MinInt64).Add(maxAge) {
-				cutoff, hasCutoff = cc.core.now.Sub(maxAge), true
+				cutoff = opt.Some(cc.core.now.Sub(maxAge))
 			}
 		}
+		policy = evictLimits{cutoff: cutoff, maxSize: c.def.CompletedMaxSizeBytes}
 	}
-	sizeOver := hasMaxSize && sCounts.SizeBytes > maxSize
-	needWork := drainAll || sizeOver
-	if !needWork && hasCutoff {
-		oldest, ok := sCounts.OldestCompletedAt.Get()
-		if !ok {
-			return kvstage.Fault[int](fmt.Errorf("consumer %d has %d completed_event records and no oldest timestamp", c.id, sCounts.Count))
-		}
-		if oldest <= cutoff {
+	var (
+		needWork  bool
+		ageCutoff opt.Val[ids.EpochMicros]
+	)
+	switch p := policy.(type) {
+	case evictDrainAll:
+		needWork = true
+	case evictLimits:
+		if sCounts.SizeBytes > p.maxSize {
 			needWork = true
+		} else if cAt, ok := p.cutoff.Get(); ok {
+			oldest, hasOld := sCounts.OldestCompletedAt.Get()
+			if !hasOld {
+				return kvstage.Fault[int](fmt.Errorf("consumer %d has %d completed_event records and no oldest timestamp", c.id, sCounts.Count))
+			}
+			if oldest <= cAt {
+				needWork = true
+				ageCutoff = opt.Some(cAt)
+			}
 		}
 	}
 	if !needWork {
@@ -152,7 +160,7 @@ func (cc *consumerCompleted) evictBatch(c *runConsumer, sCounts *consumerkey.Com
 		return kvstage.Ready(0)
 	}
 	ov := cc.core.kv.OverlayView()
-	ts, ab, ok := cc.gatherEvictTenants(c, sCounts, ov, limit, drainAll || sizeOver, cutoff, hasCutoff, only).Unwrap()
+	ts, ab, ok := cc.gatherEvictTenants(c, sCounts, ov, limit, ageCutoff, only).Unwrap()
 	if !ok {
 		return ab.Into[int]()
 	}
@@ -167,11 +175,12 @@ func (cc *consumerCompleted) evictBatch(c *runConsumer, sCounts *consumerkey.Com
 		return cmp.Compare(a.part, b.part)
 	})
 	var candidates []*evictTenant
+	cAt, hasAgeCutoff := ageCutoff.Get()
 	for _, t := range allTenants {
 		if len(candidates) == limit {
 			break
 		}
-		if !drainAll && !sizeOver && hasCutoff && t.oldest > cutoff {
+		if hasAgeCutoff && t.oldest > cAt {
 			break
 		}
 		candidates = append(candidates, t)
@@ -217,15 +226,17 @@ pickLoop:
 		top, _ := h.Peek()
 		te := top.entry()
 		var cause completedEvictCause
-		switch {
-		case drainAll:
+		switch p := policy.(type) {
+		case evictDrainAll:
 			cause = completedEvictAge
-		case hasCutoff && te.completedAt <= cutoff:
-			cause = completedEvictAge
-		case hasMaxSize && remBytes > maxSize:
-			cause = completedEvictSize
-		default:
-			break pickLoop
+		case evictLimits:
+			if cAt, ok := p.cutoff.Get(); ok && te.completedAt <= cAt {
+				cause = completedEvictAge
+			} else if remBytes > p.maxSize {
+				cause = completedEvictSize
+			} else {
+				break pickLoop
+			}
 		}
 		if evicted == limit {
 			hitLimit = true
@@ -236,29 +247,17 @@ pickLoop:
 		if err != nil {
 			return kvstage.Fault[int](err)
 		}
-		var (
-			recRaw  []byte
-			haveRec bool
-		)
-		if raw, ok := cur.tenant.cachedRecord(te.eventID); ok {
-			recRaw, haveRec = raw, true
-		} else {
-			recValOpt, ab, ok := kvstage.Gather(&g, cc.core.kv.Lookup(recKey))
-			if !ok {
-				if ab.IsFault() {
-					return ab.Into[int]()
-				}
-				missingRecs = true
-			} else {
-				var found bool
-				recRaw, found = recValOpt.Get()
-				if !found {
-					return kvstage.Fault[int](fmt.Errorf("consumer %d has 0x03 index entry with no 0x02 record", c.id))
-				}
-				haveRec = true
+		recValOpt, ab, ok := kvstage.Gather(&g, cc.core.kv.Lookup(recKey))
+		if !ok {
+			if ab.IsFault() {
+				return ab.Into[int]()
 			}
-		}
-		if haveRec {
+			missingRecs = true
+		} else {
+			recRaw, found := recValOpt.Get()
+			if !found {
+				return kvstage.Fault[int](fmt.Errorf("consumer %d has 0x03 index entry with no 0x02 record", c.id))
+			}
 			recBytes, err := consumerkey.CompletedRecordBytes(recKey, recRaw)
 			if err != nil {
 				return kvstage.Fault[int](err)
@@ -289,7 +288,13 @@ pickLoop:
 			if err != nil {
 				return kvstage.Fault[int](err)
 			}
-			nextWant := max(kvstage.DefaultWindow, 2*t.timeBaseLen, t.evictedCount+1)
+			capN := int(min(t.counts.Count, uint64(math.MaxInt)))
+			var nextWant int
+			if len(growTime) == 1 {
+				nextWant = min(capN, limit+1)
+			} else {
+				nextWant = min(capN, max(kvstage.DefaultWindow, 2*t.timeBaseLen, t.evictedCount+1))
+			}
 			cc.core.kv.WantLoose(span, nextWant)
 			kvstage.Gather(&g, kvstage.Missing[struct{}]())
 		}
@@ -366,14 +371,16 @@ pickLoop:
 	}
 	moreRemains := hitLimit
 	if !moreRemains && remCount > 0 {
-		switch {
-		case drainAll:
+		switch p := policy.(type) {
+		case evictDrainAll:
 			moreRemains = true
-		case hasMaxSize && remBytes > maxSize:
-			moreRemains = true
-		case hasCutoff:
-			if oldest, ok := newShardOldest.Get(); ok && oldest <= cutoff {
+		case evictLimits:
+			if remBytes > p.maxSize {
 				moreRemains = true
+			} else if cAt, ok := p.cutoff.Get(); ok {
+				if oldest, hasOld := newShardOldest.Get(); hasOld && oldest <= cAt {
+					moreRemains = true
+				}
 			}
 		}
 	}
@@ -395,9 +402,7 @@ func (cc *consumerCompleted) gatherEvictTenants(
 	sCounts *consumerkey.CompletedCounts,
 	ov kvstage.OverlayView,
 	limit int,
-	scanAll bool,
-	cutoff ids.EpochMicros,
-	hasCutoff bool,
+	ageCutoff opt.Val[ids.EpochMicros],
 	only opt.Val[evictSingleTenant],
 ) kvstage.Step[evictTenantSet] {
 	if st, hasOnly := only.Get(); hasOnly {
@@ -414,7 +419,6 @@ func (cc *consumerCompleted) gatherEvictTenants(
 			tenant:    st.tenant,
 			bucketID:  b,
 			part:      string(partBytes),
-			hasCounts: true,
 			counts:    st.counts,
 			remCounts: st.counts,
 			countsKey: st.countsKey,
@@ -426,16 +430,17 @@ func (cc *consumerCompleted) gatherEvictTenants(
 			allTenants: []*evictTenant{et},
 		})
 	}
-	allBuckets, ab, ok := cc.loadEvictAgeEntries(c.id, sCounts.Count, ov, limit, scanAll, cutoff, hasCutoff).Unwrap()
+	allBuckets, ab, ok := cc.loadEvictAgeEntries(c.id, sCounts.Count, ov, limit, ageCutoff).Unwrap()
 	if !ok {
 		return ab.Into[evictTenantSet]()
 	}
 	var needBuckets []evictBucketEntry
+	cAt, hasAgeCutoff := ageCutoff.Get()
 	for _, be := range allBuckets {
 		if len(needBuckets) == limit {
 			break
 		}
-		if !scanAll && hasCutoff && be.oldestAt > cutoff {
+		if hasAgeCutoff && be.oldestAt > cAt {
 			break
 		}
 		needBuckets = append(needBuckets, be)
@@ -475,7 +480,6 @@ func (cc *consumerCompleted) gatherEvictTenants(
 			tenant:    tn,
 			bucketID:  0,
 			part:      string(partBytes),
-			hasCounts: true,
 			counts:    counts,
 			remCounts: counts,
 			countsKey: countsKey,
@@ -487,7 +491,7 @@ func (cc *consumerCompleted) gatherEvictTenants(
 			allTenants: []*evictTenant{et},
 		})
 	}
-	bs, ab, ok := cc.scanEvictBuckets(c, sCounts.Count, ov, needBuckets, limit, len(allBuckets) == 1).Unwrap()
+	bs, ab, ok := cc.scanEvictBuckets(c, sCounts.Count, ov, needBuckets, limit, maxCompletedSkipPerBucket).Unwrap()
 	if !ok {
 		return ab.Into[evictTenantSet]()
 	}
@@ -503,12 +507,11 @@ func (cc *consumerCompleted) loadEvictAgeEntries(
 	shardCount uint64,
 	ov kvstage.OverlayView,
 	limit int,
-	scanAll bool,
-	cutoff ids.EpochMicros,
-	hasCutoff bool,
+	ageCutoff opt.Val[ids.EpochMicros],
 ) kvstage.Step[[]evictBucketEntry] {
 	ageSpan := consumerkey.CompletedBucketAgeSpan(objectID)
 	want := max(kvstage.DefaultWindow, limit+1)
+	cAt, hasAgeCutoff := ageCutoff.Get()
 	pos := ageSpan.Start
 	var out []evictBucketEntry
 	for len(out) < limit+1 && bytes.Compare(pos, ageSpan.End) < 0 {
@@ -526,7 +529,7 @@ func (cc *consumerCompleted) loadEvictAgeEntries(
 				return kvstage.Fault[[]evictBucketEntry](err)
 			}
 			out = append(out, evictBucketEntry{oldestAt: oldestAt, bucketID: bucketID})
-			if len(out) == limit+1 || (!scanAll && hasCutoff && oldestAt > cutoff) {
+			if len(out) == limit+1 || (hasAgeCutoff && oldestAt > cAt) {
 				return kvstage.Ready(out)
 			}
 		}
@@ -541,13 +544,17 @@ func (cc *consumerCompleted) loadEvictAgeEntries(
 	return kvstage.Ready(out)
 }
 
+// scanEvictBuckets discovers active tenant heads (0x01 keys) in needBuckets
+// using kvstage skip-scans, never reading 0x02 record values. After each
+// pagination round, any trailing buckets beaten by at least limit active
+// tenants from a completed prefix of earlier buckets are pruned.
 func (cc *consumerCompleted) scanEvictBuckets(
 	c *runConsumer,
 	shardCount uint64,
 	ov kvstage.OverlayView,
 	needBuckets []evictBucketEntry,
 	limit int,
-	singleBucketShard bool,
+	skipPerBucket int,
 ) kvstage.Step[evictBucketSet] {
 	type bucketCursor struct {
 		bucketIdx int
@@ -556,15 +563,15 @@ func (cc *consumerCompleted) scanEvictBuckets(
 		end       []byte
 		want      int
 	}
-	countBound := countBoundOf(shardCount)
 	var initWant int
-	if singleBucketShard {
-		initWant = min(maxCompletedBucketScanInitial, max(kvstage.DefaultWindow, 3*countBound+1))
+	if len(needBuckets) == 1 {
+		capN := int(min(shardCount, uint64(skipPerBucket)))
+		initWant = min(skipPerBucket, max(kvstage.DefaultWindow, capN+1))
 	} else {
-		perBucket := max(3*limit, min(3*countBound, maxCompletedBucketScanInitial))
-		initWant = max(16, min(maxCompletedBucketScanInitial, perBucket/len(needBuckets)+1))
+		initWant = min(skipPerBucket, max(16, maxCompletedSkipPerRound/len(needBuckets)))
 	}
 	buckets := make([]evictBucketState, len(needBuckets))
+	bucketDone := make([]bool, len(needBuckets))
 	cursors := make([]bucketCursor, 0, len(needBuckets))
 	for i, be := range needBuckets {
 		span, err := consumerkey.CompletedEventSpan(c.id, keyspace.BucketsForType(c.def.TenantType, be.bucketID, be.bucketID+1))
@@ -578,31 +585,25 @@ func (cc *consumerCompleted) scanEvictBuckets(
 	var totalSeenCount uint64
 	for len(cursors) > 0 {
 		var g kvstage.PreloadGather
-		ws := make([]*kvcache.Window, len(cursors))
-		subs := make([]keyspace.Span, len(cursors))
+		results := make([]kvstage.SkipResult, len(cursors))
 		for i, cur := range cursors {
 			sub := keyspace.Span{Start: cur.pos, End: cur.end}
-			w := kvcache.NewWindow(sub)
-			ws[i], subs[i] = w, sub
-			cc.core.kv.WantLoose(sub, cur.want)
-			if _, ab, ok := kvstage.Gather(&g, cc.core.kv.Load(w)); !ok && ab.IsFault() {
-				return ab.Into[evictBucketSet]()
+			res, ab, ok := kvstage.Gather(&g, ov.SkipOverlay(sub, cur.want, skipNextCompletedTenant))
+			if !ok {
+				if ab.IsFault() {
+					return ab.Into[evictBucketSet]()
+				}
+				continue
 			}
+			results[i] = res
 		}
 		if _, ab, ok := g.Done().Unwrap(); !ok {
 			return ab.Into[evictBucketSet]()
 		}
 		var next []bucketCursor
 		for i, cur := range cursors {
-			base := ws[i].Base()
-			more := !ws[i].Complete()
-			live := ov.Overlay(subs[i], base, more)
-			var lastBaseKey []byte
-			if len(base) > 0 {
-				lastBaseKey = base[len(base)-1].Key
-			}
-			inThisWindow := 0
-			for _, kv := range live {
+			res := results[i]
+			for _, kv := range res.Entries {
 				_, tn, rest, err := consumerkey.DecodeCompletedEventPrefix(kv.Key)
 				if err != nil {
 					return kvstage.Fault[evictBucketSet](err)
@@ -610,95 +611,89 @@ func (cc *consumerCompleted) scanEvictBuckets(
 				if len(rest) == 0 {
 					return kvstage.Fault[evictBucketSet](fmt.Errorf("consumer %d completed_event key missing mark byte", c.id))
 				}
+				if rest[0] != 0x01 {
+					return kvstage.Fault[evictBucketSet](fmt.Errorf("consumer %d has a completed_event key with mark %#02x and no 0x01 counts key", c.id, rest[0]))
+				}
 				partBytes, err := streamkey.EncodeStreamTenantPart(tn)
 				if err != nil {
 					return kvstage.Fault[evictBucketSet](err)
 				}
 				part := string(partBytes)
-				et := tenantByPart[part]
-				if et == nil {
-					tnSpan, err := consumerkey.CompletedEventSpan(c.id, tn.Scope())
-					if err != nil {
-						return kvstage.Fault[evictBucketSet](err)
-					}
-					et = &evictTenant{
-						tenant:     tn,
-						bucketID:   cur.bucketID,
-						part:       part,
-						tnComplete: !more || bytes.Compare(tnSpan.End, lastBaseKey) <= 0,
-					}
-					tenantByPart[part] = et
-					buckets[cur.bucketIdx].tenants = append(buckets[cur.bucketIdx].tenants, et)
-					inThisWindow++
+				if tenantByPart[part] != nil {
+					return kvstage.Fault[evictBucketSet](fmt.Errorf("consumer %d has duplicate completed_event 0x01 key", c.id))
 				}
-				switch rest[0] {
-				case 0x01:
-					if et.hasCounts {
-						return kvstage.Fault[evictBucketSet](fmt.Errorf("consumer %d has duplicate completed_event 0x01 key", c.id))
-					}
-					tc, err := consumerkey.DecodeCompletedCounts(kv.Value)
-					if err != nil {
-						return kvstage.Fault[evictBucketSet](fmt.Errorf("consumer %d completed_event tenant counts: %w", c.id, err))
-					}
-					et.hasCounts = true
-					et.counts = tc
-					et.remCounts = tc
-					et.countsKey = kv.Key
-					if tc.Count > 0 {
-						old, okOld := tc.OldestCompletedAt.Get()
-						if !okOld {
-							return kvstage.Fault[evictBucketSet](fmt.Errorf("consumer %d has tenant with %d completed_event records and no oldest timestamp", c.id, tc.Count))
-						}
-						et.oldest = old
-						if tc.Count > shardCount-totalSeenCount {
-							return kvstage.Fault[evictBucketSet](fmt.Errorf("consumer %d completed_event tenant counts exceed shard count %d", c.id, shardCount))
-						}
-						totalSeenCount += tc.Count
-					}
-				case 0x02:
-					if len(rest) != 1+16 {
-						return kvstage.Fault[evictBucketSet](fmt.Errorf("consumer %d has malformed completed_event 0x02 key", c.id))
-					}
-					et.records = append(et.records, evictRecordEntry{
-						eventID: [16]byte(rest[1:]),
-						raw:     kv.Value,
-					})
-				case 0x03:
-					_, _, completedAt, evID, err := consumerkey.DecodeCompletedByTimeKey(kv.Key)
-					if err != nil {
-						return kvstage.Fault[evictBucketSet](err)
-					}
-					et.timeEntries = append(et.timeEntries, evictTimeEntry{
-						completedAt: completedAt,
-						eventID:     evID,
-						timeKey:     kv.Key,
-					})
-				default:
-					return kvstage.Fault[evictBucketSet](fmt.Errorf("consumer %d has unexpected completed_event mark %#02x", c.id, rest[0]))
+				tc, err := consumerkey.DecodeCompletedCounts(kv.Value)
+				if err != nil {
+					return kvstage.Fault[evictBucketSet](fmt.Errorf("consumer %d completed_event tenant counts: %w", c.id, err))
 				}
+				var oldest ids.EpochMicros
+				if tc.Count > 0 {
+					var okOld bool
+					oldest, okOld = tc.OldestCompletedAt.Get()
+					if !okOld {
+						return kvstage.Fault[evictBucketSet](fmt.Errorf("consumer %d has tenant with %d completed_event records and no oldest timestamp", c.id, tc.Count))
+					}
+					if tc.Count > shardCount-totalSeenCount {
+						return kvstage.Fault[evictBucketSet](fmt.Errorf("consumer %d completed_event tenant counts exceed shard count %d", c.id, shardCount))
+					}
+					totalSeenCount += tc.Count
+				}
+				et := &evictTenant{
+					tenant:    tn,
+					bucketID:  cur.bucketID,
+					part:      part,
+					counts:    tc,
+					remCounts: tc,
+					countsKey: kv.Key,
+					oldest:    oldest,
+				}
+				tenantByPart[part] = et
+				buckets[cur.bucketIdx].tenants = append(buckets[cur.bucketIdx].tenants, et)
 			}
-			if !more || len(base) == 0 {
+			if res.Complete || len(res.LastBaseKey) == 0 {
+				bucketDone[cur.bucketIdx] = true
 				continue
 			}
-			_, lastTn, _, err := consumerkey.DecodeCompletedEventPrefix(lastBaseKey)
-			if err != nil {
-				return kvstage.Fault[evictBucketSet](err)
-			}
-			lastTnSpan, err := consumerkey.CompletedEventSpan(c.id, lastTn.Scope())
-			if err != nil {
-				return kvstage.Fault[evictBucketSet](err)
-			}
-			if bytes.Compare(lastTnSpan.End, cur.end) >= 0 {
+			nxt, ok := skipNextCompletedTenant(res.LastBaseKey)
+			if !ok || bytes.Compare(nxt, cur.end) >= 0 {
+				bucketDone[cur.bucketIdx] = true
 				continue
 			}
-			nextWant := min(maxCompletedBucketScanInitial, max(kvstage.DefaultWindow, 3*limit+1))
-			if inThisWindow >= 2 {
-				nextWant = min(maxCompletedBucketScan, cur.want*2)
-			}
-			next = append(next, bucketCursor{bucketIdx: cur.bucketIdx, bucketID: cur.bucketID, pos: lastTnSpan.End, end: cur.end, want: nextWant})
+			next = append(next, bucketCursor{bucketIdx: cur.bucketIdx, bucketID: cur.bucketID, pos: nxt, end: cur.end, want: cur.want})
 		}
-		if totalSeenCount == shardCount {
-			break
+		if len(next) > 0 {
+			var prefixActive []*evictTenant
+			for j := 0; j < len(buckets)-1 && bucketDone[j]; j++ {
+				for _, et := range buckets[j].tenants {
+					if et.counts.Count > 0 {
+						prefixActive = append(prefixActive, et)
+					}
+				}
+				nextOld, nextID := buckets[j+1].oldAt, buckets[j+1].bucketID
+				sure := 0
+				for _, et := range prefixActive {
+					if et.oldest < nextOld || (et.oldest == nextOld && et.bucketID < nextID) {
+						sure++
+					}
+				}
+				if sure >= limit {
+					buckets = buckets[:j+1]
+					var keep []bucketCursor
+					for _, cur := range next {
+						if cur.bucketIdx <= j {
+							keep = append(keep, cur)
+						}
+					}
+					next = keep
+					break
+				}
+			}
+			if len(next) > 0 {
+				roundCap := min(skipPerBucket, max(16, maxCompletedSkipPerRound/len(next)))
+				for i := range next {
+					next[i].want = min(roundCap, max(next[i].want*2, 1))
+				}
+			}
 		}
 		cursors = next
 	}
@@ -711,9 +706,6 @@ func (cc *consumerCompleted) scanEvictBuckets(
 			found     bool
 		)
 		for _, et := range bs.tenants {
-			if !et.hasCounts || (et.counts.Count == 0 && (len(et.records) > 0 || len(et.timeEntries) > 0)) {
-				return kvstage.Fault[evictBucketSet](fmt.Errorf("consumer %d has a completed_event key for a tenant with count 0", c.id))
-			}
 			if et.counts.Count == 0 {
 				continue
 			}
@@ -740,29 +732,21 @@ func (cc *consumerCompleted) loadCandidateTimeWindows(
 	candidates []*evictTenant,
 	limit int,
 ) kvstage.Step[struct{}] {
-	var needTime []*evictTenant
-	for _, t := range candidates {
-		if t.tnComplete {
-			t.timeComplete = true
-		} else {
-			needTime = append(needTime, t)
-		}
-	}
-	if len(needTime) == 0 {
+	if len(candidates) == 0 {
 		return kvstage.Ready(struct{}{})
 	}
-	perTenant := max(1, (limit+len(needTime)-1)/len(needTime))
-	ws := make([]*kvcache.Window, len(needTime))
-	spans := make([]keyspace.Span, len(needTime))
+	perTenant := max(1, (limit+len(candidates)-1)/len(candidates))
+	ws := make([]*kvcache.Window, len(candidates))
+	spans := make([]keyspace.Span, len(candidates))
 	var g kvstage.PreloadGather
-	for i, t := range needTime {
+	for i, t := range candidates {
 		span, err := consumerkey.CompletedByTimeSpan(c.id, t.tenant)
 		if err != nil {
 			return kvstage.Fault[struct{}](err)
 		}
 		capN := int(min(t.counts.Count, uint64(math.MaxInt)))
 		want := min(capN, max(2, perTenant+1))
-		if len(needTime) == 1 {
+		if len(candidates) == 1 || limit <= commitrequest.MaxCompletedEvictPerSettle {
 			want = min(capN, limit+1)
 		}
 		w := kvcache.NewWindow(span)
@@ -776,7 +760,7 @@ func (cc *consumerCompleted) loadCandidateTimeWindows(
 		return ab.Into[struct{}]()
 	}
 	var retryG kvstage.PreloadGather
-	for i, t := range needTime {
+	for i, t := range candidates {
 		base := ws[i].Base()
 		live := ov.Overlay(spans[i], base, !ws[i].Complete())
 		t.timeEntries = t.timeEntries[:0]

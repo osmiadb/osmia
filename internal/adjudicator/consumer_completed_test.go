@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvstage"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -786,7 +787,7 @@ func TestCompletedDropConsumerEmitsNoMarkerless0x26Range(t *testing.T) {
 func TestCompletedEvictionsDecideInConstantRounds(t *testing.T) {
 	const (
 		n            = 256
-		maxDecisions = 8
+		maxDecisions = 6
 	)
 	type modeSpec struct {
 		name    string
@@ -919,10 +920,8 @@ func TestCompletedEvictionsDecideInConstantRounds(t *testing.T) {
 				t.Errorf("inline-settle tenants=%d took %d decisions, want <= %d", tenantCount, decisions, maxDecisions)
 			}
 			if tenantCount == 1 {
-				// The sole record is written and removed within the same Stage,
-				// so Stage.Del drops the fresh put without emitting a TableDelete.
-				if snap.shard.Count != 0 || snap.hasShard {
-					t.Errorf("inline-settle tenants=1 remaining count=%d hasShard=%t, want empty", snap.shard.Count, snap.hasShard)
+				if gotDel != 1 || snap.shard.Count != 0 || snap.hasShard {
+					t.Errorf("inline-settle tenants=1 deleted=%d remaining count=%d hasShard=%t, want deleted=1 and empty", gotDel, snap.shard.Count, snap.hasShard)
 				}
 			} else if gotDel != commitrequest.MaxCompletedEvictPerSettle {
 				t.Errorf("inline-settle deleted %d records, want %d", gotDel, commitrequest.MaxCompletedEvictPerSettle)
@@ -934,4 +933,743 @@ func TestCompletedEvictionsDecideInConstantRounds(t *testing.T) {
 			}
 		})
 	}
+}
+
+type readSpyStats struct {
+	gets         int
+	scans        int
+	keysRead     int
+	rec02Scanned int
+	bytesRead    int
+}
+
+type spyStateRead struct {
+	inner commitrequest.StateRead
+	stats *readSpyStats
+}
+
+func (s *spyStateRead) LSN() logentry.LSN { return s.inner.LSN() }
+
+func (s *spyStateRead) Get(key []byte) (opt.Val[[]byte], error) {
+	v, err := s.inner.Get(key)
+	s.stats.gets++
+	if val, ok := v.Get(); ok {
+		s.stats.keysRead++
+		s.stats.bytesRead += len(key) + len(val)
+	}
+	return v, err
+}
+
+func (s *spyStateRead) Scan(lower, upper []byte, limit int) ([]commitrequest.KeyValue, error) {
+	kvs, err := s.inner.Scan(lower, upper, limit)
+	s.stats.scans++
+	for _, kv := range kvs {
+		s.stats.keysRead++
+		s.stats.bytesRead += len(kv.Key) + len(kv.Value)
+		if _, _, rest, derr := consumerkey.DecodeCompletedEventPrefix(kv.Key); derr == nil && len(rest) > 0 && rest[0] == 0x02 {
+			s.stats.rec02Scanned++
+		}
+	}
+	return kvs, err
+}
+
+func (s *spyStateRead) Close() error { return s.inner.Close() }
+
+func newSpiedConsumerEnv(set *testSet) (*consumerEnv, *readSpyStats) {
+	stats := &readSpyStats{}
+	e := &consumerEnv{streamEnv: &streamEnv{j: newJournal(0), clk: &streamClock{now: t0}}, set: set, ready: map[ids.ObjectID]int{}}
+	e.cs = newChunkStore(e.j)
+	spied := func(ctx context.Context, from logentry.LSN) (commitrequest.StateRead, error) {
+		r, err := e.cs.readState(ctx, from)
+		if err != nil {
+			return nil, err
+		}
+		return &spyStateRead{inner: r, stats: stats}, nil
+	}
+	e.a = Start(Config{
+		Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: spied,
+		Consumers: opt.Some(ConsumersConfig{
+			Source: func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil },
+			Ready: func(idList []ids.ObjectID) {
+				for _, id := range idList {
+					e.ready[id]++
+				}
+			},
+			NextDue: func(ids.EpochMicros) {},
+		}),
+	})
+	return e, stats
+}
+
+func distinctBucketTenantNames(t *testing.T, n int) []string {
+	t.Helper()
+	seen := map[uint16]bool{}
+	out := make([]string, 0, n)
+	for i := 0; len(out) < n; i++ {
+		name := fmt.Sprintf("bk-%05d", i)
+		b := keyspace.ForTenant(testTenantType, name).Bucket()
+		if seen[b] {
+			continue
+		}
+		seen[b] = true
+		out = append(out, name)
+	}
+	return out
+}
+
+func multiBucketTenantNames(t *testing.T, numBuckets, perBucket int) []string {
+	t.Helper()
+	byBucket := map[uint16][]string{}
+	order := make([]uint16, 0, numBuckets)
+	for i := 0; ; i++ {
+		name := fmt.Sprintf("mb-%06d", i)
+		b := keyspace.ForTenant(testTenantType, name).Bucket()
+		if _, ok := byBucket[b]; !ok {
+			if len(order) == numBuckets {
+				continue
+			}
+			order = append(order, b)
+		}
+		if len(byBucket[b]) < perBucket {
+			byBucket[b] = append(byBucket[b], name)
+		}
+		done := len(order) == numBuckets
+		if done {
+			for _, ob := range order {
+				if len(byBucket[ob]) < perBucket {
+					done = false
+					break
+				}
+			}
+			if done {
+				out := make([]string, 0, numBuckets*perBucket)
+				for _, ob := range order {
+					out = append(out, byBucket[ob]...)
+				}
+				return out
+			}
+		}
+	}
+}
+
+type seedRecord struct {
+	tenant      string
+	eventID     [16]byte
+	seq         ids.StreamSeq
+	completedAt ids.EpochMicros
+	lastErr     opt.Val[string]
+}
+
+// seedCompletedRecords writes valid 0x00/0x01/0x02/0x03/0x10/0x11 keys for
+// recs onto an empty completed_event group via journal entries so large layout
+// tests run deterministically in milliseconds.
+func seedCompletedRecords(t *testing.T, e *consumerEnv, c Consumer, recs []seedRecord) {
+	t.Helper()
+	var (
+		muts         []logentry.Mutation
+		shardCounts  consumerkey.CompletedCounts
+		tenantCounts = map[string]consumerkey.CompletedCounts{}
+		bucketOldest = map[uint16]ids.EpochMicros{}
+	)
+	flush := func() {
+		if len(muts) == 0 {
+			return
+		}
+		e.cs.mu.Lock()
+		e.cs.applyLocked()
+		e.cs.mu.Unlock()
+		ans, err := e.a.Commit(t.Context(), Request{
+			Snapshot:           e.j.last,
+			Mutations:          muts,
+			BaseCatalogVersion: ids.CatalogVersion(e.a.catalog),
+		})
+		if err != nil || ans.Kind != Committed {
+			t.Fatalf("seedCompletedRecords commit: %+v %v", ans, err)
+		}
+		muts = nil
+	}
+	for _, r := range recs {
+		tn := keyspace.ForTenant(testTenantType, r.tenant)
+		recKey, err := consumerkey.CompletedRecordKey(c.ID, tn, r.eventID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recVal, err := consumerkey.EncodeCompletedRecord(consumerkey.CompletedRecord{
+			Seq:          r.seq,
+			CompletedAt:  r.completedAt,
+			Outcome:      consumerkey.CompletedOutcomeAck,
+			DeliverCount: 1,
+			LastError:    r.lastErr,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recBytes, err := consumerkey.CompletedRecordBytes(recKey, recVal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		timeKey, err := consumerkey.CompletedByTimeKey(c.ID, tn, r.completedAt, r.eventID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		muts = append(muts,
+			logentry.TablePut{Key: recKey, Value: recVal},
+			logentry.TablePut{Key: timeKey, Value: nil},
+		)
+		tc := tenantCounts[r.tenant]
+		tc.Count++
+		tc.SizeBytes += recBytes
+		if prev, ok := tc.OldestCompletedAt.Get(); !ok || r.completedAt < prev {
+			tc.OldestCompletedAt = opt.Some(r.completedAt)
+		}
+		tenantCounts[r.tenant] = tc
+		shardCounts.Count++
+		shardCounts.SizeBytes += recBytes
+		if prev, ok := shardCounts.OldestCompletedAt.Get(); !ok || r.completedAt < prev {
+			shardCounts.OldestCompletedAt = opt.Some(r.completedAt)
+		}
+		b := tn.Bucket()
+		if prev, ok := bucketOldest[b]; !ok || r.completedAt < prev {
+			bucketOldest[b] = r.completedAt
+		}
+		if len(muts) >= 2000 {
+			flush()
+		}
+	}
+	for _, tnStr := range slices.Sorted(maps.Keys(tenantCounts)) {
+		tn := keyspace.ForTenant(testTenantType, tnStr)
+		ck, err := consumerkey.CompletedCountsKey(c.ID, tn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cv, err := consumerkey.EncodeCompletedCounts(tenantCounts[tnStr])
+		if err != nil {
+			t.Fatal(err)
+		}
+		muts = append(muts, logentry.TablePut{Key: ck, Value: cv})
+	}
+	for _, b := range slices.Sorted(maps.Keys(bucketOldest)) {
+		oldAt := bucketOldest[b]
+		ak, err := consumerkey.CompletedBucketAgeKey(c.ID, oldAt, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bk, err := consumerkey.CompletedBucketByIDKey(c.ID, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		muts = append(muts,
+			logentry.TablePut{Key: ak, Value: nil},
+			logentry.TablePut{Key: bk, Value: consumerkey.EncodeCompletedBucketOldestAt(oldAt)},
+		)
+	}
+	sv, err := consumerkey.EncodeCompletedCounts(shardCounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	muts = append(muts, logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(c.ID), Value: sv})
+	flush()
+	e.cs.mu.Lock()
+	e.cs.applyLocked()
+	e.cs.mu.Unlock()
+	e.dropStreamCache()
+}
+
+func makeEventID(n uint64) [16]byte {
+	var id [16]byte
+	for i := range 8 {
+		id[15-i] = byte(n >> (8 * i))
+	}
+	return id
+}
+
+func TestCompletedEvictionsStressLayouts(t *testing.T) {
+	const maxDecisions = 6
+
+	t.Run("single-bucket-T64-R400", func(t *testing.T) {
+		tenants := sameBucketTenantNames(t, 64)
+		c := testConsumer(10, 1)
+		c.Start = ConsumerStartEarliest
+		c.AckWaitMicros = 60_000_000
+		c.MaxInflight = 64
+		c.MaxInflightPerTenant = 64
+		c.CompletedMaxAgeMicros = 10_000_000
+		c.CompletedMaxSizeBytes = 64 << 20
+		e, spy := newSpiedConsumerEnv(newTestSet().add(c))
+		e.mustCommit(t, e.event(1, "live-t", "k0"))
+		e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+		ds := e.deliver(t, c, 1)
+
+		var recs []seedRecord
+		baseAt := ids.EpochMicrosOf(t0)
+		var seq uint64
+		for r := range 400 {
+			for _, tn := range tenants {
+				seq++
+				recs = append(recs, seedRecord{
+					tenant:      tn,
+					eventID:     makeEventID(seq),
+					seq:         ids.StreamSeq(seq),
+					completedAt: baseAt.Add(ids.DurationMicros(seq)),
+				})
+				_ = r
+			}
+		}
+		seedCompletedRecords(t, e, c, recs)
+		e.clk.add(20 * time.Second)
+		e.dropStreamCache()
+		*spy = readSpyStats{}
+
+		ans, decisions := countDecisions(e, t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
+		expStats := *spy
+		gotDel := countCompleted0x02Deletes(t, e, ans.LSN)
+		t.Logf("T64xR400 expire: decisions=%d deleted=%d keysRead=%d rec02Scanned=%d bytesRead=%d",
+			decisions, gotDel, expStats.keysRead, expStats.rec02Scanned, expStats.bytesRead)
+		if decisions > maxDecisions {
+			t.Errorf("T64xR400 expire decisions=%d, want <= %d", decisions, maxDecisions)
+		}
+		if gotDel != maxCompletedEvictPerExpire {
+			t.Errorf("T64xR400 expire deleted=%d, want %d", gotDel, maxCompletedEvictPerExpire)
+		}
+		if expStats.rec02Scanned != 0 {
+			t.Errorf("T64xR400 expire scanned %d 0x02 keys, want 0", expStats.rec02Scanned)
+		}
+		if expStats.keysRead > 2048 {
+			t.Errorf("T64xR400 expire read %d keys, want <= 2048", expStats.keysRead)
+		}
+
+		// Cold-cache single settle at size cap.
+		c.CompletedMaxSizeBytes = 100
+		e.alter(t, c)
+		e.dropStreamCache()
+		*spy = readSpyStats{}
+		sAns, sDecisions := countDecisions(e, t, settleOf(t, c, ds[0], commitrequest.SettleAck, ""))
+		sStats := *spy
+		sDel := countCompleted0x02Deletes(t, e, sAns.LSN)
+		t.Logf("T64xR400 cold-settle: decisions=%d deleted=%d keysRead=%d rec02Scanned=%d bytesRead=%d",
+			sDecisions, sDel, sStats.keysRead, sStats.rec02Scanned, sStats.bytesRead)
+		if sDecisions > maxDecisions {
+			t.Errorf("T64xR400 cold-settle decisions=%d, want <= %d", sDecisions, maxDecisions)
+		}
+		if sDel != commitrequest.MaxCompletedEvictPerSettle {
+			t.Errorf("T64xR400 cold-settle deleted=%d, want %d", sDel, commitrequest.MaxCompletedEvictPerSettle)
+		}
+		if sStats.rec02Scanned != 0 {
+			t.Errorf("T64xR400 cold-settle scanned %d 0x02 keys, want 0", sStats.rec02Scanned)
+		}
+	})
+
+	t.Run("8x16x100-size-cap", func(t *testing.T) {
+		tenants := multiBucketTenantNames(t, 8, 16)
+		c := testConsumer(10, 1)
+		c.Start = ConsumerStartEarliest
+		c.AckWaitMicros = 60_000_000
+		c.MaxInflight = 64
+		c.MaxInflightPerTenant = 64
+		c.CompletedMaxAgeMicros = 10_000_000
+		c.CompletedMaxSizeBytes = 64 << 20
+		e, spy := newSpiedConsumerEnv(newTestSet().add(c))
+		e.mustCommit(t, e.event(1, "live-1", "k1"), e.event(1, "live-2", "k2"))
+		e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+		ds := e.deliver(t, c, 2)
+
+		var recs []seedRecord
+		baseAt := ids.EpochMicrosOf(t0)
+		var seq uint64
+		// Interleave timestamps across all 8 buckets so every bucket competes
+		// for the oldest 8 records.
+		for r := range 100 {
+			for _, tn := range tenants {
+				seq++
+				recs = append(recs, seedRecord{
+					tenant:      tn,
+					eventID:     makeEventID(seq),
+					seq:         ids.StreamSeq(seq),
+					completedAt: baseAt.Add(ids.DurationMicros(seq)),
+				})
+				_ = r
+			}
+		}
+		seedCompletedRecords(t, e, c, recs)
+		c.CompletedMaxSizeBytes = 100
+		e.alter(t, c)
+
+		// Cold-cache first settle.
+		e.dropStreamCache()
+		*spy = readSpyStats{}
+		ans1, d1 := countDecisions(e, t, settleOf(t, c, ds[0], commitrequest.SettleAck, ""))
+		st1 := *spy
+		del1 := countCompleted0x02Deletes(t, e, ans1.LSN)
+		t.Logf("8x16x100 cold-settle: decisions=%d deleted=%d keysRead=%d rec02Scanned=%d", d1, del1, st1.keysRead, st1.rec02Scanned)
+		if d1 > maxDecisions {
+			t.Errorf("8x16x100 cold-settle decisions=%d, want <= %d", d1, maxDecisions)
+		}
+		if del1 != commitrequest.MaxCompletedEvictPerSettle || st1.rec02Scanned != 0 || st1.keysRead > 512 {
+			t.Errorf("8x16x100 cold-settle deleted=%d rec02Scanned=%d keysRead=%d, want 8, 0, <=512", del1, st1.rec02Scanned, st1.keysRead)
+		}
+
+		// Warm-cache second settle.
+		e.clk.add(time.Microsecond)
+		*spy = readSpyStats{}
+		ans2, d2 := countDecisions(e, t, settleOf(t, c, ds[1], commitrequest.SettleAck, ""))
+		st2 := *spy
+		del2 := countCompleted0x02Deletes(t, e, ans2.LSN)
+		t.Logf("8x16x100 warm-settle: decisions=%d deleted=%d keysRead=%d rec02Scanned=%d", d2, del2, st2.keysRead, st2.rec02Scanned)
+		if d2 > maxDecisions {
+			t.Errorf("8x16x100 warm-settle decisions=%d, want <= %d", d2, maxDecisions)
+		}
+		if del2 != commitrequest.MaxCompletedEvictPerSettle || st2.rec02Scanned != 0 || st2.keysRead > 512 {
+			t.Errorf("8x16x100 warm-settle deleted=%d rec02Scanned=%d keysRead=%d, want 8, 0, <=512", del2, st2.rec02Scanned, st2.keysRead)
+		}
+	})
+
+	t.Run("256x4x40-1KB-last-error", func(t *testing.T) {
+		tenants := multiBucketTenantNames(t, 256, 4)
+		c := testConsumer(10, 1)
+		c.Start = ConsumerStartEarliest
+		c.AckWaitMicros = 60_000_000
+		c.CompletedMaxAgeMicros = 10_000_000
+		c.CompletedMaxSizeBytes = 1 << 30
+		e, spy := newSpiedConsumerEnv(newTestSet().add(c))
+		e.mustCommit(t, e.event(1, "meta-t", "k0"))
+		e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+		_ = e.deliver(t, c, 1)
+
+		err1KB := opt.Some(string(bytes.Repeat([]byte("e"), 1000)))
+		var recs []seedRecord
+		baseAt := ids.EpochMicrosOf(t0)
+		var seq uint64
+		for r := range 40 {
+			for _, tn := range tenants {
+				seq++
+				recs = append(recs, seedRecord{
+					tenant:      tn,
+					eventID:     makeEventID(seq),
+					seq:         ids.StreamSeq(seq),
+					completedAt: baseAt.Add(ids.DurationMicros(seq)),
+					lastErr:     err1KB,
+				})
+				_ = r
+			}
+		}
+		seedCompletedRecords(t, e, c, recs)
+		e.clk.add(20 * time.Second)
+		e.dropStreamCache()
+		*spy = readSpyStats{}
+
+		ans, decisions := countDecisions(e, t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
+		st := *spy
+		gotDel := countCompleted0x02Deletes(t, e, ans.LSN)
+		t.Logf("256x4x40 expire: decisions=%d deleted=%d keysRead=%d rec02Scanned=%d bytesRead=%d",
+			decisions, gotDel, st.keysRead, st.rec02Scanned, st.bytesRead)
+		if decisions > maxDecisions {
+			t.Errorf("256x4x40 expire decisions=%d, want <= %d", decisions, maxDecisions)
+		}
+		if gotDel != maxCompletedEvictPerExpire {
+			t.Errorf("256x4x40 expire deleted=%d, want %d", gotDel, maxCompletedEvictPerExpire)
+		}
+		if st.rec02Scanned != 0 {
+			t.Errorf("256x4x40 expire scanned %d 0x02 keys, want 0", st.rec02Scanned)
+		}
+		// Total keys read is O(tenants + evicted), far below 40,960 records.
+		if st.keysRead > 4096 {
+			t.Errorf("256x4x40 expire read %d keys, want <= 4096 (O(tenants + evicted))", st.keysRead)
+		}
+		if st.bytesRead > 1<<20 {
+			t.Errorf("256x4x40 expire read %d bytes, want <= 1 MiB", st.bytesRead)
+		}
+	})
+}
+
+func TestCompletedEvict300BucketsPaginationAndLookahead(t *testing.T) {
+	buckets := distinctBucketTenantNames(t, 300)
+	c := testConsumer(10, 1)
+	c.Start = ConsumerStartEarliest
+	c.AckWaitMicros = 60_000_000
+	c.MaxInflight = 64
+	c.MaxInflightPerTenant = 64
+	c.CompletedMaxAgeMicros = 10_000_000
+	c.CompletedMaxSizeBytes = 1 << 30
+	e := newConsumerEnv(newTestSet().add(c))
+	// Emit 12 real events across 12 distinct buckets for a batched 12-settle commit.
+	var emitOps []commitrequest.StreamOp
+	for i := range 12 {
+		emitOps = append(emitOps, e.event(1, buckets[i], "live"))
+	}
+	e.mustCommit(t, emitOps...)
+	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+	ds := e.deliver(t, c, 12)
+
+	baseAt := ids.EpochMicrosOf(t0)
+	recs := make([]seedRecord, 300)
+	for i, tn := range buckets {
+		recs[i] = seedRecord{
+			tenant:      tn,
+			eventID:     makeEventID(uint64(i + 1)),
+			seq:         ids.StreamSeq(i + 1),
+			completedAt: baseAt.Add(ids.DurationMicros(i + 1)),
+		}
+	}
+	seedCompletedRecords(t, e, c, recs)
+	e.clk.add(20 * time.Second)
+
+	// ConsumerExpire evicts 256 oldest buckets and relies on the (limit+1)-th
+	// 0x10 entry (buckets[256]) to compute newShardOldest.
+	ans, decisions := countDecisions(e, t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
+	if decisions > 6 {
+		t.Fatalf("300-bucket expire decisions=%d, want <= 6", decisions)
+	}
+	if gotDel := countCompleted0x02Deletes(t, e, ans.LSN); gotDel != maxCompletedEvictPerExpire {
+		t.Fatalf("300-bucket expire deleted=%d, want %d", gotDel, maxCompletedEvictPerExpire)
+	}
+	snap := e.readCompleted(t, c)
+	wantOldest := opt.Some(baseAt.Add(ids.DurationMicros(257)))
+	if snap.shard.Count != 44 || snap.shard.OldestCompletedAt != wantOldest {
+		t.Fatalf("after 300-bucket expire: shard=%+v, want count=44 oldest=%v", snap.shard, wantOldest)
+	}
+
+	// Drain remaining 44 buckets.
+	e.run(t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
+	if snap := e.readCompleted(t, c); snap.shard.Count != 0 || snap.hasShard {
+		t.Fatalf("after second expire: snap=%+v, want empty", snap)
+	}
+
+	// Re-seed 300 buckets, exercise loadEvictAgeEntries pagination by staging
+	// deletions on the first 5 0x10 keys while limit=256 (want=257), forcing a
+	// second 0x10 window, and then run 12 settles in one commit at the size cap.
+	seedCompletedRecords(t, e, c, recs)
+	loads := kvstage.NewLoads()
+	st := e.a.streams.cache.NewStage(loads)
+	for i := range 5 {
+		b := keyspace.ForTenant(testTenantType, buckets[i]).Bucket()
+		ak, err := consumerkey.CompletedBucketAgeKey(c.ID, baseAt.Add(ids.DurationMicros(i+1)), b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.Del(ak)
+	}
+	cc := &consumerCompleted{core: &consumerDecider{kv: st}}
+	var ageEntries []evictBucketEntry
+	ageRounds := 0
+	for range 4 {
+		ageRounds++
+		res, ab, ok := cc.loadEvictAgeEntries(c.ID, 300, st.OverlayView(), 256, opt.None[ids.EpochMicros]()).Unwrap()
+		if ok {
+			ageEntries = res
+			break
+		}
+		if ab.IsFault() {
+			t.Fatalf("loadEvictAgeEntries fault: %v", ab.Err())
+		}
+		if err := e.a.streams.cache.Preload(t.Context(), loads, e.cs.readState); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ageRounds < 3 || len(ageEntries) != 257 {
+		t.Fatalf("paginated loadEvictAgeEntries: rounds=%d len=%d, want >=3 rounds and 257 entries", ageRounds, len(ageEntries))
+	}
+	wantFirst := keyspace.ForTenant(testTenantType, buckets[5]).Bucket()
+	if ageEntries[0].bucketID != wantFirst {
+		t.Fatalf("paginated loadEvictAgeEntries[0].bucketID = %d, want %d", ageEntries[0].bucketID, wantFirst)
+	}
+
+	c.CompletedMaxSizeBytes = 100
+	e.alter(t, c)
+	var settleOps []commitrequest.StreamOp
+	for _, d := range ds {
+		settleOps = append(settleOps, settleOf(t, c, d, commitrequest.SettleAck, ""))
+	}
+	e.mustCommit(t, settleOps...)
+	snap = e.readCompleted(t, c)
+	if wantCount := uint64(300 + 12 - 12*commitrequest.MaxCompletedEvictPerSettle); snap.shard.Count != wantCount {
+		t.Fatalf("after 12-settle commit on 300 buckets: count=%d, want %d", snap.shard.Count, wantCount)
+	}
+}
+
+func TestCompletedEvictSkipPaginationRegrowAndEmptyTimeRetry(t *testing.T) {
+	t.Run("skip-pagination-and-prefix-prune", func(t *testing.T) {
+		same := sameBucketTenantNames(t, 6)
+		otherAll := multiBucketTenantNames(t, 2, 8)
+		b0 := keyspace.ForTenant(testTenantType, same[0]).Bucket()
+		var b1Tenants []string
+		for _, tn := range otherAll {
+			if keyspace.ForTenant(testTenantType, tn).Bucket() != b0 {
+				b1Tenants = append(b1Tenants, tn)
+				if len(b1Tenants) == 8 {
+					break
+				}
+			}
+		}
+		b1 := keyspace.ForTenant(testTenantType, b1Tenants[0]).Bucket()
+		c := testConsumer(10, 1)
+		c.Start = ConsumerStartEarliest
+		c.CompletedMaxAgeMicros = 10_000_000
+		c.CompletedMaxSizeBytes = 1 << 30
+		e := newConsumerEnv(newTestSet().add(c))
+		baseAt := ids.EpochMicrosOf(t0)
+		var recs []seedRecord
+		var seq uint64
+		for _, tn := range same {
+			seq++
+			recs = append(recs, seedRecord{tenant: tn, eventID: makeEventID(seq), seq: ids.StreamSeq(seq), completedAt: baseAt.Add(ids.DurationMicros(seq))})
+		}
+		for _, tn := range b1Tenants {
+			seq++
+			recs = append(recs, seedRecord{tenant: tn, eventID: makeEventID(seq), seq: ids.StreamSeq(seq), completedAt: baseAt.Add(ids.DurationMicros(100 + seq))})
+		}
+		seedCompletedRecords(t, e, c, recs)
+		e.dropStreamCache()
+
+		// skipPerBucket=2 forces 3 pagination windows on bucket 0 (6 tenants)
+		// and 4 pagination windows on bucket 1 (8 tenants).
+		loads := kvstage.NewLoads()
+		st := e.a.streams.cache.NewStage(loads)
+		cc := &consumerCompleted{core: &consumerDecider{kv: st}}
+		rc := &runConsumer{id: c.ID, def: c}
+		need := []evictBucketEntry{
+			{oldestAt: baseAt.Add(1), bucketID: b0},
+			{oldestAt: baseAt.Add(107), bucketID: b1},
+		}
+		var bs evictBucketSet
+		rounds := 0
+		for range 8 {
+			rounds++
+			res, ab, ok := cc.scanEvictBuckets(rc, uint64(len(recs)), st.OverlayView(), need, 14, 2).Unwrap()
+			if ok {
+				bs = res
+				break
+			}
+			if ab.IsFault() {
+				t.Fatalf("scanEvictBuckets fault: %v", ab.Err())
+			}
+			if err := e.a.streams.cache.Preload(t.Context(), loads, e.cs.readState); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if rounds < 4 || len(bs.allTenants) != 14 {
+			t.Fatalf("skip pagination: rounds=%d tenants=%d, want >=4 rounds and 14 tenants", rounds, len(bs.allTenants))
+		}
+
+		// With limit=2, bucket 0 completes in round 3 while bucket 1 still has
+		// round 4 remaining, so bucket 1 is pruned once bucket 0 finishes.
+		loads2 := kvstage.NewLoads()
+		st2 := e.a.streams.cache.NewStage(loads2)
+		cc2 := &consumerCompleted{core: &consumerDecider{kv: st2}}
+		var pruned evictBucketSet
+		for range 8 {
+			res, ab, ok := cc2.scanEvictBuckets(rc, uint64(len(recs)), st2.OverlayView(), need, 2, 2).Unwrap()
+			if ok {
+				pruned = res
+				break
+			}
+			if ab.IsFault() {
+				t.Fatalf("scanEvictBuckets prune fault: %v", ab.Err())
+			}
+			if err := e.a.streams.cache.Preload(t.Context(), loads2, e.cs.readState); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(pruned.buckets) != 1 || pruned.buckets[0].bucketID != b0 || len(pruned.allTenants) != 6 {
+			t.Fatalf("prefix prune: got %d buckets and %d tenants, want 1 bucket (%d) and 6 tenants", len(pruned.buckets), len(pruned.allTenants), b0)
+		}
+	})
+
+	t.Run("growTime-single-tenant-skew", func(t *testing.T) {
+		tenants := distinctBucketTenantNames(t, 2)
+		c := testConsumer(10, 1)
+		c.Start = ConsumerStartEarliest
+		c.AckWaitMicros = 60_000_000
+		c.CompletedMaxAgeMicros = 10_000_000
+		c.CompletedMaxSizeBytes = 1 << 30
+		e := newConsumerEnv(newTestSet().add(c))
+		e.mustCommit(t, e.event(1, "meta-t", "k0"))
+		e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+		_ = e.deliver(t, c, 1)
+		baseAt := ids.EpochMicrosOf(t0)
+		var recs []seedRecord
+		var seq uint64
+		// 200 oldest records in tenants[0], 100 newer records in tenants[1].
+		// With 2 candidates and limit=256, initial 0x03 window is 129, so
+		// pickLoop exhausts tenants[0] and must trigger growTime regrow.
+		for range 200 {
+			seq++
+			recs = append(recs, seedRecord{tenant: tenants[0], eventID: makeEventID(seq), seq: ids.StreamSeq(seq), completedAt: baseAt.Add(ids.DurationMicros(seq))})
+		}
+		for range 100 {
+			seq++
+			recs = append(recs, seedRecord{tenant: tenants[1], eventID: makeEventID(seq), seq: ids.StreamSeq(seq), completedAt: baseAt.Add(ids.DurationMicros(seq))})
+		}
+		seedCompletedRecords(t, e, c, recs)
+		e.clk.add(20 * time.Second)
+		e.dropStreamCache()
+		ans, decisions := countDecisions(e, t, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
+		if decisions > 6 {
+			t.Fatalf("skewed growTime expire decisions=%d, want <= 6", decisions)
+		}
+		if gotDel := countCompleted0x02Deletes(t, e, ans.LSN); gotDel != maxCompletedEvictPerExpire {
+			t.Fatalf("skewed growTime expire deleted=%d, want %d", gotDel, maxCompletedEvictPerExpire)
+		}
+		snap := e.readCompleted(t, c)
+		if snap.shard.Count != 44 {
+			t.Fatalf("after skewed expire count=%d, want 44", snap.shard.Count)
+		}
+	})
+
+	t.Run("empty-0x03-window-retry", func(t *testing.T) {
+		tenants := distinctBucketTenantNames(t, 2)
+		c := testConsumer(10, 1)
+		c.Start = ConsumerStartEarliest
+		c.CompletedMaxAgeMicros = 10_000_000
+		c.CompletedMaxSizeBytes = 1 << 30
+		e := newConsumerEnv(newTestSet().add(c))
+		baseAt := ids.EpochMicrosOf(t0)
+		var recs []seedRecord
+		for i := range 4 {
+			seq := uint64(i + 1)
+			recs = append(recs, seedRecord{tenant: tenants[0], eventID: makeEventID(seq), seq: ids.StreamSeq(seq), completedAt: baseAt.Add(ids.DurationMicros(seq))})
+		}
+		recs = append(recs, seedRecord{tenant: tenants[1], eventID: makeEventID(10), seq: 10, completedAt: baseAt.Add(10)})
+		seedCompletedRecords(t, e, c, recs)
+		e.dropStreamCache()
+
+		tn0 := keyspace.ForTenant(testTenantType, tenants[0])
+		// Use limit=9 (above MaxCompletedEvictPerSettle=8) with 9 candidates
+		// so perTenant=1 and want=2, forcing the empty-window retry.
+		moreTenants := distinctBucketTenantNames(t, 9)
+		cands9 := make([]*evictTenant, 9)
+		cands9[0] = &evictTenant{tenant: tn0, counts: consumerkey.CompletedCounts{Count: 4}}
+		for i := 1; i < 9; i++ {
+			cands9[i] = &evictTenant{tenant: keyspace.ForTenant(testTenantType, moreTenants[i]), counts: consumerkey.CompletedCounts{Count: 1}}
+		}
+		loads := kvstage.NewLoads()
+		st := e.a.streams.cache.NewStage(loads)
+		for i := range 2 {
+			tk, err := consumerkey.CompletedByTimeKey(c.ID, tn0, baseAt.Add(ids.DurationMicros(i+1)), makeEventID(uint64(i+1)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			st.Del(tk)
+		}
+		cc := &consumerCompleted{core: &consumerDecider{kv: st}}
+		rc := &runConsumer{id: c.ID, def: c}
+		if _, ab, ok := cc.loadCandidateTimeWindows(rc, st.OverlayView(), cands9, 9).Unwrap(); ok || ab.IsFault() {
+			t.Fatalf("retry round 1 = (%v, ok=%t), want miss", ab, ok)
+		}
+		if err := e.a.streams.cache.Preload(t.Context(), loads, e.cs.readState); err != nil {
+			t.Fatal(err)
+		}
+		// Round 2 sees len(live)==0 && !complete for tn0 and must return Missing to regrow.
+		if _, ab, ok := cc.loadCandidateTimeWindows(rc, st.OverlayView(), cands9, 9).Unwrap(); ok || ab.IsFault() {
+			t.Fatalf("retry round 2 = (%v, ok=%t), want empty-window retry miss", ab, ok)
+		}
+		if err := e.a.streams.cache.Preload(t.Context(), loads, e.cs.readState); err != nil {
+			t.Fatal(err)
+		}
+		if _, ab, ok := cc.loadCandidateTimeWindows(rc, st.OverlayView(), cands9, 9).Unwrap(); !ok {
+			t.Fatalf("retry round 3 aborted: %v", ab)
+		}
+		if len(cands9[0].timeEntries) != 2 {
+			t.Fatalf("after empty-window retry tn0 has %d time entries, want 2", len(cands9[0].timeEntries))
+		}
+	})
 }

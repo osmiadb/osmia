@@ -21,12 +21,12 @@ const (
 	// maxCompletedEvictPerExpire bounds the number of 0x26 completed_event
 	// records that one ConsumerExpire commit deletes.
 	maxCompletedEvictPerExpire = 256
-	// maxCompletedBucketScanInitial caps the initial key window requested per
-	// bucket when discovering tenants and records in one preload round.
-	maxCompletedBucketScanInitial = 1024
-	// maxCompletedBucketScan caps the key window after doubling when a bucket
-	// contains many small tenants.
-	maxCompletedBucketScan = 4096
+	// maxCompletedSkipPerBucket caps the 0x01 tenant-head skip-scan entries
+	// requested per bucket in one preload round.
+	maxCompletedSkipPerBucket = 1024
+	// maxCompletedSkipPerRound caps the total 0x01 tenant-head skip-scan
+	// entries requested across all candidate buckets in one preload round.
+	maxCompletedSkipPerRound = 4096
 )
 
 // completedEvictCause distinguishes size-limit eviction from age/disabled
@@ -96,6 +96,24 @@ type completedPrefetch struct {
 // extra round at the end of expireConsumer when no 0x26 keys exist.
 func (cc *consumerCompleted) wantShardCounts(c *runConsumer) {
 	cc.core.kv.WantPoint(consumerkey.CompletedShardCountsKey(c.id))
+}
+
+// wantAgeIfOverSize checks the shard's 0x00 counts key when already loaded
+// and queues the 0x10 bucket age span if the shard already exceeds
+// CompletedMaxSizeBytes, overlapping eviction discovery with settlement reads.
+func (cc *consumerCompleted) wantAgeIfOverSize(def Consumer, limit int) {
+	if def.CompletedMaxAgeMicros == 0 {
+		return
+	}
+	val, _, ok := cc.core.kv.Lookup(consumerkey.CompletedShardCountsKey(def.ID)).Unwrap()
+	if !ok {
+		return
+	}
+	sCounts, err := decodeCountsOpt(def.ID, "shard", val)
+	if err != nil || sCounts.Count == 0 || sCounts.SizeBytes <= def.CompletedMaxSizeBytes {
+		return
+	}
+	cc.core.kv.WantLoose(consumerkey.CompletedBucketAgeSpan(def.ID), max(kvstage.DefaultWindow, limit+1))
 }
 
 // wantRecordKeys registers the 0x26 keys read by record for (tenant, id) in

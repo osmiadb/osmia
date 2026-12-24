@@ -265,6 +265,9 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 	}
 	n.hooks.onBeforeTerm(sh)
 	sh.state.Store(&termState{term: st.Term, adj: adj})
+	if n.router.stats != nil {
+		n.router.stats.OnBecameLeader(sh.id)
+	}
 	return nil
 }
 
@@ -285,6 +288,9 @@ func (n *Node) endTerm(sh *shardUnit) {
 	sh.history.SetSizeObserver(nil)
 	sh.history.DropTermPending(cur.term)
 	n.metricsAgg.ClearTxHistorySize(sh.id)
+	if n.router.stats != nil {
+		n.router.stats.OnSteppedDown(sh.id)
+	}
 	sh.pendingAudits.Discard()
 	n.outbox.Reset(sh.id)
 	if derr := n.consumers.DetachShard(sh.id, err); derr != nil {
@@ -297,6 +303,11 @@ func (n *Node) endTerm(sh *shardUnit) {
 // that the node leads it and is ready in that term, and starts the next
 // term when the Journal says that it does.
 func (n *Node) watchLeadership(ctx context.Context, sh *shardUnit) error {
+	defer func() {
+		if n.router.stats != nil {
+			_ = n.router.stats.CloseShard(sh.id)
+		}
+	}()
 	for {
 		st, changed := sh.log.LeaderState()
 		if cur := sh.state.Load(); cur != nil && (!st.Leading || !st.Ready || st.Term != cur.term) {
@@ -336,6 +347,12 @@ func (n *Node) watchLeadership(ctx context.Context, sh *shardUnit) error {
 // shard.
 func (n *Node) watchLeaderships() {
 	for _, sh := range n.shards {
+		if n.router.stats != nil {
+			if sh.proc != nil {
+				queryprocessor.SetStatsRecorder(sh.proc, n.router.stats.Recorder(sh.id))
+			}
+			n.router.stats.StartShard(sh.id)
+		}
 		sh.watch = n.o.Executor.Stage("leadership of "+string(sh.id), func(ctx context.Context) error { return n.watchLeadership(ctx, sh) }, nil)
 	}
 }

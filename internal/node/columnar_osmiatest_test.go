@@ -248,6 +248,11 @@ func TestAnInstallDuringACheckpointLetsGoOfItsOldFile(t *testing.T) {
 			t.Fatal("the old file is gone before a flush made the rewrite durable")
 		}
 
+		// Stop periodic statement_stats flushes for the setup SQL so no entry
+		// commits on the shard after the install.
+		if err := c.n.router.stats.CloseShard(sh.id); err != nil {
+			t.Fatal(err)
+		}
 		c.n.o.Executor.Resume(background.Maintenance)
 		if _, err := c.vc.Advance(checkpointTime); err != nil {
 			t.Fatal(err)

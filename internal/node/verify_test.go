@@ -47,6 +47,11 @@ func TestTheSummaryIsTheSameAtOneLSNWhateverTheFiles(t *testing.T) {
 	c := openColNode(t)
 	tns, shards := c.tenants(2, true)
 	sh := shards[0]
+	// Stop periodic statement_stats flushes on sh so c.run() leaves sh at the
+	// same LSN before and after each seal and rewrite.
+	if err := c.n.router.stats.CloseShard(sh.id); err != nil {
+		t.Fatal(err)
+	}
 	c.insert(tns[0], 0, 100)
 	c.insert(tns[1], 100, 140)
 	before := c.checkSummary("before a seal", sh)

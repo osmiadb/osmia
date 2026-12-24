@@ -114,16 +114,6 @@ func (s JobState) String() string {
 	}
 }
 
-// Valid reports whether s is a defined JobState.
-func (s JobState) Valid() bool {
-	switch s {
-	case JobStateRunning, JobStatePaused, JobStateSucceeded, JobStateFailed, JobStateKilled:
-		return true
-	default:
-		return false
-	}
-}
-
 // IsTerminal reports whether s is a terminal state for a job of kind k.
 func (s JobState) IsTerminal(k JobKind) bool {
 	switch s {

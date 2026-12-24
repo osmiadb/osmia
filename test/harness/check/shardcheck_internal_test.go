@@ -635,6 +635,11 @@ func TestShardPlacementMergeDecodeAndTxModelForJobProgressKeys(t *testing.T) {
 		t.Fatalf("MergeShardLayers reported %v for bucket+pinned 0x27 keys, want none", vs)
 	}
 
+	nonOwnedBucket := uint16(0)
+	for nonOwnedBucket == pinnedBucket || sm.ShardForBucket(nonOwnedBucket) == pinnedTo {
+		nonOwnedBucket++
+	}
+
 	// CheckShardPlacement rejects invalid state and commit entries.
 	badCases := []struct {
 		name  string
@@ -650,6 +655,8 @@ func TestShardPlacementMergeDecodeAndTxModelForJobProgressKeys(t *testing.T) {
 		{"tenant_max_tt", bucketShard, keyspace.JobProgressKey(keyspace.MaxTenantTypeID, pinnedBucket, jobID), "invalid prefix"},
 		{"tenant_bad_bucket", bucketShard, keyspace.JobProgressKey(tt, keyspace.BucketCount, jobID), "invalid prefix"},
 		{"tenant_wrong_shard", otherShard, tenantKey, "does not own job_progress key"},
+		{"pin_of_other_tenant_type", pinnedTo, keyspace.JobProgressKey(tt+1, pinnedBucket, jobID), "does not own job_progress key"},
+		{"pin_of_other_bucket", pinnedTo, keyspace.JobProgressKey(tt, nonOwnedBucket, jobID), "does not own job_progress key"},
 	}
 	for _, tc := range badCases {
 		t.Run("state/"+tc.name, func(t *testing.T) {
@@ -685,6 +692,35 @@ func TestShardPlacementMergeDecodeAndTxModelForJobProgressKeys(t *testing.T) {
 		t.Fatalf("decodeState placed 0x27 keys in s.other: %v", ds.other)
 	}
 
+	// A 0x27 key that is not valid is not shard-local: decodeState keeps it
+	// and MergeShardLayers reports it on two shards.
+	for _, tc := range []struct {
+		name string
+		key  []byte
+	}{
+		{"truncated", tenantKey[:26]},
+		{"global_nonzero_bucket", keyspace.JobProgressKey(ids.NoTenantType, 1, jobID)},
+		{"tenant_max_tt", keyspace.JobProgressKey(keyspace.MaxTenantTypeID, 0, jobID)},
+		{"tenant_bad_bucket", keyspace.JobProgressKey(tt, keyspace.BucketCount, jobID)},
+	} {
+		t.Run("invalid_not_local/"+tc.name, func(t *testing.T) {
+			ds, vs := decodeState(history.Model{Tables: map[string]string{string(tc.key): "x"}}, sqlmodel.DefaultTenantLayout())
+			if len(vs) != 0 {
+				t.Fatalf("decodeState reported %v, want none", vs)
+			}
+			if _, ok := ds.other[string(tc.key)]; !ok {
+				t.Errorf("decodeState left the key %x out of s.other", tc.key)
+			}
+			l := layers()
+			l[bucketShard].Tables[string(tc.key)] = "x"
+			l[pinnedTo].Tables[string(tc.key)] = "x"
+			_, vs = MergeShardLayers(l)
+			if len(vs) != 1 || vs[0].Invariant != "SH-1" || !strings.Contains(vs[0].Message, "appears on both") {
+				t.Errorf("MergeShardLayers of the key %x on two shards = %v, want 1 SH-1 duplicate", tc.key, vs)
+			}
+		})
+	}
+
 	// txmodel.Model.Decode routes 0x27 puts/deletes/ranges into ch.JobProgress.
 	pureRange := logentry.TableDeleteRange{Lower: keys.JobProgress.Tag(), Upper: keys.JobProgress.End()}
 	crossRange := logentry.TableDeleteRange{Lower: keys.JobProgress.Tag(), Upper: []byte{keys.JobProgress.Tag()[0] + 1, 0x01}}
@@ -712,11 +748,31 @@ func TestShardPlacementMergeDecodeAndTxModelForJobProgressKeys(t *testing.T) {
 	if len(ch.Ranges) != 1 {
 		t.Fatalf("len(ch.Ranges) = %d, want 1 (cross-kind range only)", len(ch.Ranges))
 	}
-	if ch.NoDataOrCatalogEffects() {
-		t.Fatal("NoDataOrCatalogEffects() = true with JobProgress mutations, want false")
-	}
-	if !ch.HasNonStatsEffects() {
-		t.Fatal("HasNonStatsEffects() = false with JobProgress mutations, want true")
+	// Each entry writes only 0x27 keys, so only len(ch.JobProgress) decides
+	// both methods.
+	for _, tc := range []struct {
+		name string
+		mut  logentry.Mutation
+	}{
+		{"put", logentry.TablePut{Key: tenantKey, Value: []byte("v")}},
+		{"delete", logentry.TableDelete{Key: globalKey}},
+		{"range", pureRange},
+	} {
+		t.Run("job_progress_only/"+tc.name, func(t *testing.T) {
+			ch, err := m.Decode(logentry.Entry{LSN: 1, LeaderTime: time.Unix(1, 0), Mutations: []logentry.Mutation{tc.mut}})
+			if err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			if len(ch.JobProgress) != 1 {
+				t.Fatalf("len(ch.JobProgress) = %d, want 1", len(ch.JobProgress))
+			}
+			if ch.NoDataOrCatalogEffects() {
+				t.Error("NoDataOrCatalogEffects() = true, want false")
+			}
+			if !ch.HasNonStatsEffects() {
+				t.Error("HasNonStatsEffects() = false, want true")
+			}
+		})
 	}
 	var got []string
 	txmodel.CheckRowWrites(&txmodel.BatchRun{}, ch, func(inv, format string, _ ...any) {

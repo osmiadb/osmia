@@ -391,10 +391,11 @@ func writeKeyGroups(b *bytes.Buffer, kinds []model.KeyKind) {
 // of a group into value files of that group alone, so that the delete of the
 // range of a table removes its value files without a read.
 //
-// The first part of a kind is an unsigned integer or a tenant ID. The group
-// of a kind whose first part is neither is its tag alone: the kinds with no
-// part, and the kinds whose first part the list of the kinds does not
-// describe. The group of a key that no tag begins is the empty prefix, and a
+// The first part groups the keys of a kind when it is a tenant ID, or an
+// unsigned integer of the encoding "uint" other than a tenant type ID. The
+// group of every other kind is its tag alone, such as a kind with no part, a
+// kind whose first part is a tenant type ID, and a kind whose first part the
+// list of the kinds does not describe. The group of a key that no tag begins is the empty prefix, and a
 // key that ends inside its first part, or whose first part is not a valid
 // encoding, has the group of its tag. Group returns the same length for the
 // same key, from 0 to len(key). The group changes no read of the storage
@@ -440,8 +441,8 @@ func Group(key []byte) int {
 
 // GroupID returns the kind of key and the unsigned integer of its first
 // part, such as the ID of the table of a row. ok is false when no tag begins
-// key, when the first part of the kind is not an unsigned integer, and when
-// the key does not hold a valid one.
+// key, when the first part of the kind is not an unsigned integer that groups
+// its keys, and when the key does not hold a valid one.
 func GroupID(key []byte) (kind keys.Kind, id uint64, ok bool) {
 	kind, found := keys.KindOf(key)
 	if !found {

@@ -592,3 +592,29 @@ func TestJobProgressRoundTripAndValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestJobStateNamesAndTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		state    jobfmt.JobState
+		name     string
+		ddl, dml bool
+	}{
+		{jobfmt.JobState(0), "", false, false},
+		{jobfmt.JobStateRunning, "RUNNING", false, false},
+		{jobfmt.JobStatePaused, "PAUSED", false, false},
+		{jobfmt.JobStateSucceeded, "SUCCEEDED", true, true},
+		{jobfmt.JobStateFailed, "FAILED", true, false},
+		{jobfmt.JobStateKilled, "KILLED", true, true},
+		{jobfmt.JobState(99), "", false, false},
+	} {
+		if got := tc.state.String(); got != tc.name {
+			t.Errorf("JobState(%d).String() = %q, want %q", tc.state, got, tc.name)
+		}
+		if got := tc.state.IsTerminal(jobfmt.JobKindDDL); got != tc.ddl {
+			t.Errorf("JobState(%d).IsTerminal(DDL) = %t, want %t", tc.state, got, tc.ddl)
+		}
+		if got := tc.state.IsTerminal(jobfmt.JobKindDML); got != tc.dml {
+			t.Errorf("JobState(%d).IsTerminal(DML) = %t, want %t", tc.state, got, tc.dml)
+		}
+	}
+}

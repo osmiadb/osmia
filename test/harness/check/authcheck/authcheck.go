@@ -555,6 +555,7 @@ var unscopedBoundJWTStmts = statements.NewTable(statements.Cases[bool]{
 	ResumeBackground:       true,
 	DropOutbox:             true,
 	KillQuery:              true,
+	KillWatch:              true,
 	AlterCluster:           true,
 	Begin:                  false,
 	Commit:                 false,

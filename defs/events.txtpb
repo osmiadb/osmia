@@ -281,4 +281,5 @@ events {
   fields { name: "shard_id" type: TYPE_STRING note: "the shard ID of the target; the line does not have it when the statement targets no shard" optional: true }
   fields { name: "count" type: TYPE_UNSIGNED_INTEGER note: "the number of events that `DROP OUTBOX` discarded on the shard; the line has it only for `DROP OUTBOX`" optional: true }
   fields { name: "query_id" type: TYPE_STRING note: "the ID of the running query or transaction; the line does not have it when none applies" optional: true }
+  fields { name: "watch_id" type: TYPE_STRING note: "the ID of the `Watch` stream; the line does not have it when none applies" optional: true }
 }

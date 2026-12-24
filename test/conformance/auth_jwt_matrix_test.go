@@ -681,6 +681,7 @@ func TestAuthJWTScopeMatrixUnboundDenialsAndReplay(t *testing.T) {
 			"DROP OUTBOX FROM TENANT tk_string '" + jwtMatrixID0 + "'",
 		},
 		statements.KillQuery:    {"KILL QUERY 'q1'"},
+		statements.KillWatch:    {"KILL WATCH 'w1'"},
 		statements.AlterCluster: {"ALTER CLUSTER SET (min_version = '0.1.0')"},
 	}
 	var ctrlSQLs []string

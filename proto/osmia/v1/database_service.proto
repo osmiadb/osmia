@@ -19,6 +19,10 @@ service DatabaseService {
   // Read-only query. It reads a snapshot.
   rpc Query(QueryRequest) returns (stream QueryResponse);   // The result comes back in parts.
 
+  // Read-only change notification stream. It emits one invalidation watermark
+  // after a committed change may affect the result of its SELECT statement.
+  rpc Watch(WatchRequest) returns (stream WatchResponse);
+
   // Batch transaction. It commits its SQL steps atomically on one data shard.
   rpc ExecuteTx(ExecuteTxRequest) returns (ExecuteTxResponse);
 
@@ -127,6 +131,7 @@ message QueryRequest {
   uint32 page_size = 5;       // Optional. The maximum number of rows in one page. 0 disables pagination.
   string page_token = 6;      // Optional. An opaque token from a previous page response.
   string fence_token = 8;     // Optional. The fence token of the fenced tenant. A request without tenant must leave it empty.
+  string min_watermark = 9;   // Optional. An opaque watermark that the snapshot must be at or after.
 
   reserved 2;
 }
@@ -136,6 +141,30 @@ message QueryResponse {
   repeated Row rows = 2;
   string next_page_token = 3;  // Set on the last response frame when more rows may follow.
   string prev_page_token = 4;  // Set on the last response frame when a previous page can be requested.
+  string watermark = 5;        // Set on the last response frame for a single-data-shard snapshot. Empty otherwise.
+}
+
+enum WatchState {
+  WATCH_STATE_UNSPECIFIED = 0;
+  WATCH_STATE_WATCHING = 1;    // Initial evaluation completed and the stream is waiting for a change.
+  WATCH_STATE_HEARTBEAT = 2;   // Periodic keepalive sent while waiting; watermark is empty.
+  WATCH_STATE_CHANGED = 3;     // A relevant change occurred; watermark holds the applied position.
+}
+
+message WatchRequest {
+  TenantKey tenant = 1;        // If omitted, the watch runs without a tenant on the Global Shard.
+  string fence_token = 2;      // Optional. The fence token of the fenced tenant. A request without tenant must leave it empty.
+  string sql = 3;              // One deterministic read-only SELECT statement.
+  map<string, Value> params = 4;
+  uint32 page_size = 5;        // Optional. Watches one page of rows when non-zero.
+  string page_token = 6;       // Optional. An opaque token from a previous page response.
+  string after_watermark = 7;  // Optional. An opaque watermark from which to detect changes.
+  string tag = 8;              // Optional. A name that identifies the operation.
+}
+
+message WatchResponse {
+  WatchState state = 1;
+  string watermark = 2;        // Empty for WATCH_STATE_HEARTBEAT.
 }
 
 message TransactionRequest {
@@ -155,6 +184,7 @@ message BeginTx {
   bool read_only = 5;          // The transaction only reads its snapshot.
   bytes idempotency_fingerprint = 6;  // Optional. 0 to 64 bytes that the record of idempotency_key compares.
   string fence_token = 7;      // Optional. The fence token of the fenced tenant. A request without tenant must leave it empty.
+  string min_watermark = 8;    // Optional. An opaque watermark that the snapshot must be at or after.
 }
 
 // Ends the interactive transaction and commits it.
@@ -175,6 +205,7 @@ message BeginTxResult {}
 // The commit response of an interactive transaction.
 message CommitTxResult {
   bool replayed = 1;               // The server returned the first response because of idempotency_key.
+  string watermark = 2;            // Opaque watermark of the committed position or read-only snapshot.
 }
 
 message ExecuteTxRequest {
@@ -199,6 +230,9 @@ message ExecuteTxRequest {
   // Optional. The fence token of the fenced tenant. A request without
   // tenant must leave it empty.
   string fence_token = 12;
+
+  // Optional. An opaque watermark that the snapshot must be at or after.
+  string min_watermark = 13;
 
   reserved 3, 4, 5, 8;
 }
@@ -252,6 +286,7 @@ message CountBound {
 message ExecuteTxResponse {
   repeated StepResult results = 1;   // One for each element of steps, in the same order.
   bool replayed = 3;                 // The server returned the first response because of idempotency_key.
+  string watermark = 5;              // Opaque watermark of the committed position or snapshot.
 
   reserved 2, 4;
 }

@@ -103,6 +103,7 @@ var statementAuditModes = statements.NewTable(statements.Cases[auditMode]{
 	ResumeBackground:       auditShape,
 	DropOutbox:             auditShape,
 	KillQuery:              auditShape,
+	KillWatch:              auditShape,
 	AlterCluster:           auditShape,
 	Begin:                  auditNone,
 	Commit:                 auditNone,
@@ -226,6 +227,7 @@ func emitAuditLines(ctx context.Context, logger *logging.Logger, principal authz
 			tenantMsg,
 			shardIDMsg,
 			countPtr,
+			nil,
 			nil,
 		))
 	}

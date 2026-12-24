@@ -163,8 +163,11 @@ func begin(ctx context.Context, ts *conns.Stream, stream osmiav1connect.Database
 	if b == nil {
 		return queryprocessor.Begin{}, nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the first message of the stream is %s; a stream of Transaction begins with BeginTx", action(msg)))
 	}
-	if b.GetTag() != "" {
+	switch {
+	case b.GetTag() != "":
 		return queryprocessor.Begin{}, nil, unbuilt("tag", "BeginTx")
+	case b.GetMinWatermark() != "":
+		return queryprocessor.Begin{}, nil, unbuilt("min_watermark", "BeginTx")
 	}
 	fence, err := fenceDigest(b.GetFenceToken(), b.GetTenant(), "BeginTx")
 	if err != nil {

@@ -396,7 +396,7 @@ views {
 views {
   name: "queries"
   columns { name: "id" type: "UUID" description: "The ID of the run" }
-  columns { name: "kind" type: "STRING" description: "`'QUERY'`, `'BATCH_TX'`, or `'INTERACTIVE_TX'`" }
+  columns { name: "kind" type: "STRING" description: "`'QUERY'`, `'WATCH'`, `'BATCH_TX'`, or `'INTERACTIVE_TX'`" }
   columns { name: "tenant_type" type: "STRING" nullable: true description: "The tenant type of the transaction or the query, as `<schema>.<type>`. `NULL` when none was given" }
   columns { name: "tenant" type: "STRING" nullable: true description: "The tenant ID of the transaction or the query" }
   columns { name: "tag" type: "STRING" nullable: true description: "The `tag` of the request. `NULL` when it has none" }
@@ -408,6 +408,25 @@ views {
   columns { name: "state" type: "STRING" description: "`'RUNNING'` (running on the server) or `'IDLE'` (waiting for the next request from the client in an interactive transaction)" }
   columns { name: "statement" type: "STRING" nullable: true description: "The normalized SQL statement that runs now. When no SQL statement runs now, the last normalized SQL statement that ran in the transaction. `NULL` when no SQL statement has run" }
   columns { name: "statement_truncated" type: "BOOL" description: "Whether `statement` was truncated. `FALSE` when `statement` is `NULL`" }
+}
+views {
+  name: "watches"
+  columns { name: "id" type: "UUID" description: "The ID of the `Watch` run" }
+  columns { name: "node_id" type: "STRING" description: "The ID of the node that holds the waiting `Watch`" }
+  columns { name: "shard_id" type: "STRING" description: "The ID of the watched data shard (`'global'`, `'shard_1'`, and so on)" }
+  columns { name: "tenant_type" type: "STRING" nullable: true description: "The tenant type of the `Watch`, as `<schema>.<type>`. `NULL` when none was given" }
+  columns { name: "tenant" type: "STRING" nullable: true description: "The tenant ID of the `Watch`. `NULL` when none was given" }
+  columns { name: "tag" type: "STRING" nullable: true description: "The `tag` of the request. `NULL` when it has none" }
+  columns { name: "role_names" type: "Array" element: "STRING" description: "The roles of the credential that runs it. For a JWT, only the roles that the DB has" }
+  columns { name: "token_name" type: "STRING" nullable: true description: "The name of the token issued by the DB. `NULL` for a JWT and without authentication" }
+  columns { name: "token_issuer_name" type: "STRING" nullable: true description: "The name of the issuer of the JWT (the `name` of `system.token_issuers`). `NULL` when it is not a JWT" }
+  columns { name: "subject" type: "STRING" nullable: true description: "The `sub` of the JWT. `NULL` when it is not a JWT" }
+  columns { name: "started_at" type: "TIMESTAMP" description: "The time at which the server accepted the `Watch` request" }
+  columns { name: "fingerprint" type: "STRING" description: "The ID of the form of the statement" }
+  columns { name: "statement" type: "STRING" description: "The normalized SQL statement" }
+  columns { name: "statement_truncated" type: "BOOL" description: "Whether `statement` was truncated" }
+  columns { name: "read_record_bytes" type: "UINT64" description: "The size of the recorded read ranges held by the `Watch`, in bytes" }
+  columns { name: "reads_shared" type: "BOOL" description: "Whether the recorded read ranges include a `SHARED` table" }
 }
 views {
   name: "statement_stats"

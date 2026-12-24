@@ -27,8 +27,11 @@ const queryPartBytes = 1 << 20
 // The response has the catalog version of the snapshot of the query in its
 // header.
 func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, stream osmiav1connect.DatabaseServiceQueryServerStream) error {
-	if req.GetTag() != "" {
+	switch {
+	case req.GetTag() != "":
 		return unbuilt("tag", "QueryRequest")
+	case req.GetMinWatermark() != "":
+		return unbuilt("min_watermark", "QueryRequest")
 	}
 	fence, err := fenceDigest(req.GetFenceToken(), req.GetTenant(), "QueryRequest")
 	if err != nil {

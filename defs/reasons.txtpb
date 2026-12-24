@@ -28,7 +28,7 @@ errors {
 errors {
   name: "QUERY_KILLED"
   code: CANCELLED
-  situation: "`KILL QUERY` stopped the query"
+  situation: "`KILL QUERY` stopped the query, or `KILL WATCH` stopped the `Watch` stream"
   retry: RETRY_NEVER
 }
 errors {
@@ -41,6 +41,12 @@ errors {
   name: "RECEIPT_INVALID"
   code: FAILED_PRECONDITION
   situation: "The `receipt` is not valid"
+  retry: RETRY_NEVER
+}
+errors {
+  name: "WATERMARK_INVALID"
+  code: FAILED_PRECONDITION
+  situation: "The `watermark` belongs to a different database instance (for example, from before `osmia restore` or from the source of `osmia clone`)"
   retry: RETRY_NEVER
 }
 errors {
@@ -202,7 +208,7 @@ errors {
 errors {
   name: "SERVER_BUSY"
   code: RESOURCE_EXHAUSTED
-  situation: "The server already has the largest number of transactions and `Query` calls in progress, or an online `Clone` stream is already active. The request did not run"
+  situation: "The server already has the largest number of transactions and `Query` calls in progress, the largest number of waiting `Watch` streams, or an online `Clone` stream is already active. The request did not run"
   retry: RETRY_ALWAYS
 }
 errors {
@@ -332,7 +338,9 @@ metadata_fields {
   values: "shared_data_size"
   values: "writes"
   values: "read_record"
+  values: "watch_read_record"
   values: "transactions_in_progress"
+  values: "watches_in_progress"
   values: "consume_streams_in_progress"
   values: "outbox"
   values: "clone_streams_in_progress"

@@ -109,8 +109,11 @@ func (*databaseService) GetServerInfo(context.Context, *osmiav1.GetServerInfoReq
 // commits. The response has the catalog version that the batch read or
 // made final in its header.
 func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
-	if req.GetTag() != "" {
+	switch {
+	case req.GetTag() != "":
 		return nil, unbuilt("tag", "ExecuteTxRequest")
+	case req.GetMinWatermark() != "":
+		return nil, unbuilt("min_watermark", "ExecuteTxRequest")
 	}
 	fence, err := fenceDigest(req.GetFenceToken(), req.GetTenant(), "ExecuteTxRequest")
 	if err != nil {

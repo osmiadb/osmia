@@ -36,6 +36,7 @@ var rowCatchableReasonChecks = reasons.NewTable(reasons.Cases[func(*dberr.Error)
 	QueryKilled:           notRowCatchable,
 	AssertionFailed:       notRowCatchable,
 	ReceiptInvalid:        notRowCatchable,
+	WatermarkInvalid:      notRowCatchable,
 	IdempotencyKeyReused:  notRowCatchable,
 	JobInProgress:         notRowCatchable,
 	InvalidState:          notRowCatchable,

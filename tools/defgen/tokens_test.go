@@ -36,7 +36,7 @@ func TestGeneratesTheTableOfEachListOfTokens(t *testing.T) {
 			"\tcase 15:\n\t\treturn c.Map\n\t}\n\tvar zero R\n\treturn zero\n}\n",
 		}, nil},
 		{"reasons", []string{
-			"const Count = 40\n",
+			"const Count = 41\n",
 			"func (e Error) IdentName() string { return errorTable[e.i].name }\n",
 		}, []string{
 			`\tname: +"TX_CONFLICT",\n\t\treason: +"TX_CONFLICT",\n`,

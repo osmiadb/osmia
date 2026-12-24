@@ -450,6 +450,11 @@ statements {
   result {}
 }
 statements {
+  name: "KILL WATCH"
+  class: "control"
+  result {}
+}
+statements {
   name: "ALTER CLUSTER"
   class: "control"
   result {}

@@ -354,6 +354,7 @@ var rowValueReasonChecks = reasons.NewTable(reasons.Cases[func(*dberr.Error) boo
 	QueryKilled:           notRowValueReason,
 	AssertionFailed:       notRowValueReason,
 	ReceiptInvalid:        notRowValueReason,
+	WatermarkInvalid:      notRowValueReason,
 	IdempotencyKeyReused:  notRowValueReason,
 	CheckViolation:        notRowValueReason,
 	NotNullViolation:      notRowValueReason,

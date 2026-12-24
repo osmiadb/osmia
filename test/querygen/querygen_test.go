@@ -138,6 +138,7 @@ var evalReasons = reasons.NewTable(reasons.Cases[bool]{
 	QueryKilled:           false,
 	AssertionFailed:       false,
 	ReceiptInvalid:        false,
+	WatermarkInvalid:      false,
 	IdempotencyKeyReused:  false,
 	CheckViolation:        false,
 	NotNullViolation:      false,

@@ -140,6 +140,7 @@ func authInterceptor(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) c
 				spec.Procedure == osmiav1connect.DatabaseServiceExecuteTxProcedure,
 				spec.Procedure == osmiav1connect.DatabaseServiceTransactionProcedure,
 				spec.Procedure == osmiav1connect.DatabaseServiceQueryProcedure,
+				spec.Procedure == osmiav1connect.DatabaseServiceWatchProcedure,
 				spec.Procedure == osmiav1connect.DatabaseServiceStartJobProcedure,
 				spec.Procedure == osmiav1connect.DatabaseServiceControlJobProcedure,
 				spec.Procedure == osmiav1connect.DatabaseServiceControlProcedure,

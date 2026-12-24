@@ -473,7 +473,7 @@ func TestLinkTraversalUnprunedCTEsAndStartJob(t *testing.T) {
 	}
 }
 
-func TestAll36SystemViewCategories(t *testing.T) {
+func TestAll37SystemViewCategories(t *testing.T) {
 	counts := map[authz.SystemViewCategory]int{}
 	for _, v := range systemviews.All() {
 		cat := catalog.SystemViewSpecOf(v).Category
@@ -485,7 +485,7 @@ func TestAll36SystemViewCategories(t *testing.T) {
 	want := map[authz.SystemViewCategory]int{
 		authz.Category1A: 11,
 		authz.Category1B: 4,
-		authz.Category2:  12,
+		authz.Category2:  13,
 		authz.Category3A: 4,
 		authz.Category3B: 3,
 		authz.Category4:  2,
@@ -495,8 +495,8 @@ func TestAll36SystemViewCategories(t *testing.T) {
 			t.Errorf("category %d has %d views, want %d", cat, counts[cat], n)
 		}
 	}
-	if len(systemviews.All()) != 36 {
-		t.Fatalf("total system views = %d, want 36", len(systemviews.All()))
+	if len(systemviews.All()) != 37 {
+		t.Fatalf("total system views = %d, want 37", len(systemviews.All()))
 	}
 	// Verify built and unbuilt system views return Sysviews requirements with their categories.
 	pc, _ := newPrivCatalog(t)

@@ -152,4 +152,7 @@ var storageComponents = map[string]Component{
 	"format/shardmap": {
 		MayUse: []string{"format/keyspace"},
 	},
+	"format/watermark": {
+		MayUse: []string{"format/keyspace", "format/logentry"},
+	},
 }

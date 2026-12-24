@@ -26,6 +26,8 @@ import (
 //     canonical lowercase UUID string.
 //   - ids.QueryID: unexported [16]byte whose IdentName formats only a
 //     canonical lowercase UUID string.
+//   - ids.WatchID: unexported [16]byte whose IdentName formats only a
+//     canonical lowercase UUID string.
 //   - ids.Tag: unexported string field validated only by ParseTag and
 //     ParseOptionalTag enforcing 1..16 dot-separated segments of [a-z0-9_-]
 //     totaling at most 255 bytes.
@@ -96,6 +98,7 @@ var namedTypes = map[pkgType]string{
 	{moduleInternal + "fencetoken", "FenceID"}:                      "b",
 	{moduleInternal + "format/ids", "DatabaseID"}:                   "b",
 	{moduleInternal + "format/ids", "QueryID"}:                      "b",
+	{moduleInternal + "format/ids", "WatchID"}:                      "b",
 	{moduleInternal + "format/ids", "Tag"}:                          "s",
 	{moduleInternal + "format/backupfmt", "ObjectKey"}:              "s",
 	{moduleInternal + "format/backupfmt", "WriterID"}:               "s",

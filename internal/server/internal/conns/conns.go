@@ -44,7 +44,9 @@
 //     returned by FlushError (such as HTTP/2 write timeouts) are preserved
 //     even when callers invoke http.Flusher.Flush or
 //     http.ResponseController.Flush; Stream.TakeFlushErr returns and clears
-//     the joined recorded errors.
+//     the joined recorded errors, joining ErrWriteDeadlineExceeded when a
+//     non-timeout flush error is taken while writeDeadline is armed and has
+//     elapsed.
 //   - Stream.kind holds the sealed *txState, *consumeState, *cloneState, or
 //     *watchState variant, keeping stopCause solely on *consumeState,
 //     *cloneState, and *watchState. Stream.BeginSend (and BeginSendWithTimeout)
@@ -322,8 +324,24 @@ func (s *Stream) EndSend(sendErr error) error {
 	return derr
 }
 
+// ErrWriteDeadlineExceeded marks a flush error taken at or after a stream's
+// armed write deadline when the transport error does not already report a
+// net.Error timeout.
+var ErrWriteDeadlineExceeded error = writeDeadlineExceededError{}
+
+type writeDeadlineExceededError struct{}
+
+func (writeDeadlineExceededError) Error() string   { return "write deadline exceeded" }
+func (writeDeadlineExceededError) Timeout() bool   { return true }
+func (writeDeadlineExceededError) Temporary() bool { return true }
+
 // TakeFlushErr returns and clears the joined FlushError values captured by
-// Handler's ResponseWriter wrapper for s's request.
+// Handler's ResponseWriter wrapper for s's request. Callers invoke it before
+// EndSend clears writeDeadline: when a flush error was recorded, writeDeadline
+// is armed, and s.cs.now() has reached or passed that deadline without the
+// error already reporting a net.Error timeout, TakeFlushErr joins
+// ErrWriteDeadlineExceeded so transport stream-closed races at timeout are
+// attributed to the write deadline.
 func (s *Stream) TakeFlushErr() error {
 	if s.req == nil {
 		return nil
@@ -331,8 +349,18 @@ func (s *Stream) TakeFlushErr() error {
 	s.cs.mu.Lock()
 	err := s.req.flushErr
 	s.req.flushErr = nil
+	if err != nil && !isTimeoutError(err) {
+		if deadline, ok := s.writeDeadline.Get(); ok && !s.cs.now().Before(deadline) {
+			err = errors.Join(err, ErrWriteDeadlineExceeded)
+		}
+	}
 	s.cs.mu.Unlock()
 	return err
+}
+
+func isTimeoutError(err error) bool {
+	ne, ok := errors.AsType[net.Error](err)
+	return ok && ne.Timeout()
 }
 
 // request is a request in progress.

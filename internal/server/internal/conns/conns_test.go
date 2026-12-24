@@ -1626,6 +1626,8 @@ type failingFlushWriter struct {
 	errs []error
 }
 
+func (w *failingFlushWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *failingFlushWriter) FlushError() error {
 	if len(w.errs) == 0 {
 		return nil
@@ -1692,5 +1694,106 @@ func TestFlushErrWriterImplementsFlushError(t *testing.T) {
 	}
 	if !errors.Is(gotTaken, want) {
 		t.Fatalf("TakeFlushErr() = %v, want %v", gotTaken, want)
+	}
+}
+
+func TestTakeFlushErrArmedWriteDeadlineAttribution(t *testing.T) {
+	streamClosed := errors.New("http2: stream closed")
+	tests := []struct {
+		name        string
+		timeout     time.Duration
+		advance     time.Duration
+		clearFirst  bool
+		flushErr    error
+		wantTimeout bool
+		wantJoined  bool
+		wantExact   bool
+	}{
+		{
+			name:        "before_deadline_keeps_non_timeout_error",
+			timeout:     10 * time.Second,
+			advance:     10*time.Second - time.Nanosecond,
+			flushErr:    streamClosed,
+			wantTimeout: false,
+			wantJoined:  false,
+		},
+		{
+			name:        "at_deadline_joins_write_deadline_exceeded",
+			timeout:     10 * time.Second,
+			advance:     10 * time.Second,
+			flushErr:    streamClosed,
+			wantTimeout: true,
+			wantJoined:  true,
+		},
+		{
+			name:        "unarmed_deadline_keeps_non_timeout_error",
+			timeout:     0,
+			advance:     10 * time.Second,
+			flushErr:    streamClosed,
+			wantTimeout: false,
+			wantJoined:  false,
+		},
+		{
+			name:        "after_end_send_clears_deadline",
+			timeout:     10 * time.Second,
+			advance:     10 * time.Second,
+			clearFirst:  true,
+			flushErr:    streamClosed,
+			wantTimeout: false,
+			wantJoined:  false,
+		},
+		{
+			name:        "already_deadline_exceeded_not_wrapped_twice",
+			timeout:     10 * time.Second,
+			advance:     10 * time.Second,
+			flushErr:    os.ErrDeadlineExceeded,
+			wantTimeout: true,
+			wantJoined:  false,
+			wantExact:   true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			now := testNow()
+			cs := New(func() time.Time { return now })
+			base := &failingFlushWriter{
+				ResponseWriter: &failingDeadlineWriter{header: http.Header{}},
+				errs:           []error{tc.flushErr},
+			}
+			var got error
+			cs.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, st, _, err := cs.AttachWatch(r.Context(), errors.New("stop"))
+				if err != nil {
+					t.Errorf("AttachWatch: %v", err)
+					return
+				}
+				defer st.Cancel(nil)
+				if err := st.BeginSendWithTimeout(tc.timeout); err != nil {
+					t.Errorf("BeginSendWithTimeout: %v", err)
+					return
+				}
+				now = now.Add(tc.advance)
+				if tc.clearFirst {
+					if err := st.EndSend(nil); err != nil {
+						t.Errorf("EndSend: %v", err)
+						return
+					}
+				}
+				w.(http.Flusher).Flush()
+				got = st.TakeFlushErr()
+			})).ServeHTTP(base, httptestRequest(t))
+			if !errors.Is(got, tc.flushErr) {
+				t.Fatalf("TakeFlushErr() = %v, want %v", got, tc.flushErr)
+			}
+			if gotTimeout := isTimeoutError(got); gotTimeout != tc.wantTimeout {
+				t.Fatalf("isTimeoutError(TakeFlushErr()) = %v, want %v (err=%v)", gotTimeout, tc.wantTimeout, got)
+			}
+			if gotJoined := errors.Is(got, ErrWriteDeadlineExceeded); gotJoined != tc.wantJoined {
+				t.Fatalf("errors.Is(TakeFlushErr(), ErrWriteDeadlineExceeded) = %v, want %v (err=%v)", gotJoined, tc.wantJoined, got)
+			}
+			if tc.wantExact && got.Error() != tc.flushErr.Error() {
+				t.Fatalf("TakeFlushErr() = %q, want single %q", got.Error(), tc.flushErr.Error())
+			}
+		})
 	}
 }

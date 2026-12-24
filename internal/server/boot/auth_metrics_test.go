@@ -448,100 +448,23 @@ func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
 			// Use a server where sessions is not registered as a catalog observer so
 			// DROP TOKEN leaves session.Registry un-evicted, then wake the Watch with a
 			// row update to force emitWatchChanged's pre-send recheck to run first.
-			var logBuf3 bytes.Buffer
-			logger3 := logging.New(&logBuf3, slog.LevelInfo)
-			h3 := halt.New(logger3, func(int) {})
-			clk3 := clock.NewVirtual(clock.Real{})
-			sessions3 := session.New(clk3)
-			d3 := server.Deps{
-				Config: config.Config{
-					Listen:   "127.0.0.1:0",
-					DataDir:  "memdata",
-					InMemory: true,
-					Auth:     true,
-				},
-				Logger:   logger3,
-				Clock:    clk3,
-				Halt:     h3,
-				Sessions: sessions3,
-			}
-			reg3, err := metrics.NewRegistry(d3.Logger.WriteFailures, d3.MemoryLimit)
-			if err != nil {
-				t.Fatalf("metrics.NewRegistry: %v", err)
-			}
-			ln3 := pipelistener.New()
-			srv3 := server.New(d3, reg3)
-			srv3.Start(ln3)
-			ctx3, cancel3 := context.WithCancel(t.Context())
-			ex3 := backgroundtest.New(t, clk3)
-			sessions3.Start(ex3, func(err error) { _ = h3.Stop(ctx3, err) })
-			n3, err := openNode(ctx3, d3, vfs.OS{}, reg3, ex3, nil)
-			if err != nil {
-				cancel3()
-				_ = sessions3.Close()
-				_ = srv3.Close()
-				t.Fatalf("openNode: %v", err)
-			}
-			lead3, err := n3.Lead(ctx3)
-			if err != nil {
-				cancel3()
-				_ = sessions3.Close()
-				_ = n3.Close(context.WithoutCancel(ctx3), false)
-				_ = srv3.Close()
-				t.Fatalf("Lead: %v", err)
-			}
 			adminTok3, _ := newCanonicalToken(t)
-			if err := n3.BootstrapAdmin(ctx3, opt.Some(mustParseToken(t, adminTok3))); err != nil {
-				cancel3()
-				_ = sessions3.Close()
-				_ = n3.Close(context.WithoutCancel(ctx3), false)
-				_ = srv3.Close()
-				t.Fatalf("BootstrapAdmin: %v", err)
-			}
-			if snap3, ok := n3.AuthSnapshot(); ok {
-				sessions3.SeedSnapshot(snap3)
-			}
-			srv3.Attach(lead3, n3.Delivery(), n3, n3, nil)
-			done3 := make(chan error, 1)
-			go func() {
-				err := srv3.Serve(ctx3, n3.Failed(), lead3.StopWaiting)
-				done3 <- srv3.Finish(ctx3, err, func(ok bool) error {
-					return errors.Join(sessions3.Close(), n3.Close(context.WithoutCancel(ctx3), ok))
-				})
-			}()
-			<-srv3.Started()
-
-			var h23 http.Protocols
-			h23.SetUnencryptedHTTP2(true)
-			tr3 := &http.Transport{
-				Protocols: &h23,
-				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					return ln3.Dial(ctx)
-				},
-			}
-			defer func() {
-				tr3.CloseIdleConnections()
-				cancel3()
-				if err := <-done3; err != nil {
-					t.Errorf("Serve3: %v", err)
-				}
-			}()
-			client3 := func(tok string) osmiav1connect.DatabaseServiceClient {
-				return osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(
-					&http.Client{Transport: authHeaderTransport{base: tr3, token: tok}},
-					"http://pipe",
-					connecthttp.WithGRPC(),
-				)))
-			}
-			admin3 := client3(adminTok3)
+			env3 := startAuthBootEnvWith(t, authBootOptions{
+				adminToken:          opt.Some(mustParseToken(t, adminTok3)),
+				inMemory:            true,
+				dir:                 "memdata",
+				skipCatalogObserver: true,
+			})
+			defer env3.stop()
+			admin3 := env3.dbClient(adminTok3)
 			mustCatalogTx(t, admin3,
 				"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
 				"CREATE TOKEN del_check_tok WITH (role = 'admin', sha256 = '"+delCheckHex+"')",
 			)
-			if snap3, ok := n3.AuthSnapshot(); ok {
-				sessions3.SeedSnapshot(snap3)
+			if snap3, ok := env3.node.AuthSnapshot(); ok {
+				env3.sessions.SeedSnapshot(snap3)
 			}
-			stDelCheck, err := client3(delCheckTok).Watch(t.Context(), &osmiav1.WatchRequest{Sql: "SELECT id FROM t"})
+			stDelCheck, err := env3.dbClient(delCheckTok).Watch(t.Context(), &osmiav1.WatchRequest{Sql: "SELECT id FROM t"})
 			if err != nil {
 				t.Fatalf("Watch del_check_tok: %v", err)
 			}
@@ -549,12 +472,12 @@ func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
 			if msg, err := stDelCheck.Receive(); err != nil || msg.GetState() != osmiav1.WatchState_WATCH_STATE_WATCHING {
 				t.Fatalf("del_check_tok initial = (%v, %v), want WATCHING", msg, err)
 			}
-			beforeDelCheck := scrapeAuthFailureCount(t, reg3, "token_unknown")
+			beforeDelCheck := scrapeAuthFailureCount(t, env3.reg, "token_unknown")
 			mustCatalogTx(t, admin3, "DROP TOKEN del_check_tok")
 			synctest.Wait()
 			// Confirm session eviction has NOT run yet: Watch remains active.
 			rec3 := httptest.NewRecorder()
-			reg3.Handler().ServeHTTP(rec3, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+			env3.reg.Handler().ServeHTTP(rec3, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
 			activeFound := false
 			for line := range strings.SplitSeq(rec3.Body.String(), "\n") {
 				if strings.HasPrefix(line, "osmia_watches_active{") && strings.HasSuffix(line, " 1") {
@@ -573,14 +496,14 @@ func TestPostInterceptorAuthFailureIncrementsMetric(t *testing.T) {
 			if _, rerr := stDelCheck.Receive(); connect.CodeOf(rerr) != connect.CodeUnauthenticated {
 				t.Fatalf("del_check_tok Watch err = %v, want UNAUTHENTICATED", rerr)
 			}
-			if got := scrapeAuthFailureCount(t, reg3, "token_unknown"); got != beforeDelCheck+1 {
+			if got := scrapeAuthFailureCount(t, env3.reg, "token_unknown"); got != beforeDelCheck+1 {
 				t.Fatalf("Watch pre-send recheck deleted token: token_unknown = %d, want %d", got, beforeDelCheck+1)
 			}
 			// Delivering the catalog update to session.Registry afterwards must not double-count.
-			if freshSnap3, ok := n3.AuthSnapshot(); ok {
-				sessions3.OnCatalogApplied(freshSnap3, 99999, clk3.Now())
+			if freshSnap3, ok := env3.node.AuthSnapshot(); ok {
+				env3.sessions.OnCatalogApplied(freshSnap3, 99999, env3.clk.Now())
 			}
-			if got := scrapeAuthFailureCount(t, reg3, "token_unknown"); got != beforeDelCheck+1 {
+			if got := scrapeAuthFailureCount(t, env3.reg, "token_unknown"); got != beforeDelCheck+1 {
 				t.Fatalf("Watch pre-send recheck after late session eviction: token_unknown = %d, want %d", got, beforeDelCheck+1)
 			}
 		})

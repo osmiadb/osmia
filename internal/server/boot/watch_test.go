@@ -1,10 +1,7 @@
 package boot
 
 import (
-	"bytes"
 	"context"
-	"errors"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,19 +15,9 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
-	"github.com/osmiadb/osmia/internal/environment/vfs"
-	"github.com/osmiadb/osmia/internal/fencetoken"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
-	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
-	"github.com/osmiadb/osmia/internal/opt"
-	"github.com/osmiadb/osmia/internal/process/config"
-	"github.com/osmiadb/osmia/internal/process/halt"
-	"github.com/osmiadb/osmia/internal/server"
-	"github.com/osmiadb/osmia/internal/server/internal/session"
-	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
-	"github.com/osmiadb/osmia/internal/testkit/pipelistener"
 )
 
 func scrapeWatchMetrics(t *testing.T, reg *metrics.Registry) string {
@@ -150,59 +137,12 @@ func waitElapsed(d time.Duration) {
 func TestWatchVirtualHeartbeatBlockedSendCancelAndSlotRelease(t *testing.T) {
 	t.Run("heartbeat_cancel_and_slot_release", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			var logBuf bytes.Buffer
-			logger := logging.New(&logBuf, slog.LevelInfo)
-			h := halt.New(logger, func(int) {})
-			clk := clock.NewVirtual(clock.Real{})
-			sessions := session.New(clk)
-			d := server.Deps{
-				Config:   config.Config{Listen: "127.0.0.1:0", DataDir: "memdata", InMemory: true},
-				Logger:   logger,
-				Clock:    clk,
-				Halt:     h,
-				Sessions: sessions,
-			}
-			reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ln := pipelistener.New()
-			srv := server.New(d, reg)
-			srv.Start(ln)
-			ctx, cancel := context.WithCancel(t.Context())
-			ex := backgroundtest.New(t, clk)
-			sessions.Start(ex, func(err error) { _ = h.Stop(ctx, err) })
-			n, err := openNode(ctx, d, vfs.OS{}, reg, ex, nil)
-			if err != nil {
-				cancel()
-				_ = sessions.Close()
-				_ = srv.Close()
-				t.Fatal(err)
-			}
-			lead, err := n.Lead(ctx)
-			if err != nil {
-				cancel()
-				_ = sessions.Close()
-				_ = n.Close(context.WithoutCancel(ctx), false)
-				_ = srv.Close()
-				t.Fatal(err)
-			}
-			if err := n.BootstrapAdmin(ctx, opt.None[fencetoken.StaticDigest]()); err != nil {
-				cancel()
-				_ = sessions.Close()
-				_ = n.Close(context.WithoutCancel(ctx), false)
-				_ = srv.Close()
-				t.Fatal(err)
-			}
-			srv.Attach(lead, n.Delivery(), n, n, nil)
-			done := make(chan error, 1)
-			go func() {
-				err := srv.Serve(ctx, n.Failed(), lead.StopWaiting)
-				done <- srv.Finish(ctx, err, func(ok bool) error {
-					return errors.Join(sessions.Close(), n.Close(context.WithoutCancel(ctx), ok))
-				})
-			}()
-			<-srv.Started()
+			env := startAuthBootEnvWith(t, authBootOptions{
+				inMemory: true,
+				dir:      "memdata",
+				noAuth:   true,
+			})
+			defer env.stop()
 
 			var h2 http.Protocols
 			h2.SetUnencryptedHTTP2(true)
@@ -213,16 +153,10 @@ func TestWatchVirtualHeartbeatBlockedSendCancelAndSlotRelease(t *testing.T) {
 					MaxReceiveBufferPerStream:     64 << 10,
 				},
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					return ln.Dial(ctx)
+					return env.ln.Dial(ctx)
 				},
 			}
-			defer func() {
-				tr.CloseIdleConnections()
-				cancel()
-				if err := <-done; err != nil {
-					t.Errorf("Serve: %v", err)
-				}
-			}()
+			defer tr.CloseIdleConnections()
 			cl := osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(
 				&http.Client{Transport: tr},
 				"http://pipe",
@@ -241,7 +175,7 @@ func TestWatchVirtualHeartbeatBlockedSendCancelAndSlotRelease(t *testing.T) {
 			}
 
 			// Advance virtual clock by 30s to trigger HEARTBEAT on the parked stream.
-			if _, err := clk.Advance(30 * time.Second); err != nil {
+			if _, err := env.clk.Advance(30 * time.Second); err != nil {
 				t.Fatal(err)
 			}
 			hb, err := st.Receive()
@@ -253,90 +187,43 @@ func TestWatchVirtualHeartbeatBlockedSendCancelAndSlotRelease(t *testing.T) {
 			_ = st.Close()
 			synctest.Wait()
 
-			assertWatchesActiveZero(t, reg)
-			assertReservedWatchSlotsZero(t, n)
+			assertWatchesActiveZero(t, env.reg)
+			assertReservedWatchSlotsZero(t, env.node)
 		})
 	})
 
 	t.Run("blocked_send_timeout_and_slot_release", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			var logBuf bytes.Buffer
-			logger := logging.New(&logBuf, slog.LevelInfo)
-			h := halt.New(logger, func(int) {})
-			clk := clock.NewVirtual(clock.Real{})
-			sessions := session.New(clk)
-			d := server.Deps{
-				Config:   config.Config{Listen: "127.0.0.1:0", DataDir: "memdata", InMemory: true},
-				Logger:   logger,
-				Clock:    clk,
-				Halt:     h,
-				Sessions: sessions,
-			}
-			reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
-			if err != nil {
-				t.Fatal(err)
-			}
-			rawLn := pipelistener.New()
-			ln := &writeStallListener{Listener: rawLn}
-			srv := server.New(d, reg)
-			srv.Start(ln)
-			ctx, cancel := context.WithCancel(t.Context())
-			ex := backgroundtest.New(t, clk)
-			sessions.Start(ex, func(err error) { _ = h.Stop(ctx, err) })
-			n, err := openNode(ctx, d, vfs.OS{}, reg, ex, nil)
-			if err != nil {
-				cancel()
-				_ = sessions.Close()
-				_ = srv.Close()
-				t.Fatal(err)
-			}
-			lead, err := n.Lead(ctx)
-			if err != nil {
-				cancel()
-				_ = sessions.Close()
-				_ = n.Close(context.WithoutCancel(ctx), false)
-				_ = srv.Close()
-				t.Fatal(err)
-			}
-			if err := n.BootstrapAdmin(ctx, opt.None[fencetoken.StaticDigest]()); err != nil {
-				cancel()
-				_ = sessions.Close()
-				_ = n.Close(context.WithoutCancel(ctx), false)
-				_ = srv.Close()
-				t.Fatal(err)
-			}
-			srv.Attach(lead, n.Delivery(), n, n, nil)
-			done := make(chan error, 1)
-			go func() {
-				err := srv.Serve(ctx, n.Failed(), lead.StopWaiting)
-				done <- srv.Finish(ctx, err, func(ok bool) error {
-					return errors.Join(sessions.Close(), n.Close(context.WithoutCancel(ctx), ok))
-				})
-			}()
-			<-srv.Started()
+			var stallLn *writeStallListener
+			env := startAuthBootEnvWith(t, authBootOptions{
+				inMemory: true,
+				dir:      "memdata",
+				noAuth:   true,
+				wrapListener: func(ln net.Listener) net.Listener {
+					stallLn = &writeStallListener{Listener: ln}
+					return stallLn
+				},
+			})
+			defer env.stop()
 
 			var h2 http.Protocols
 			h2.SetUnencryptedHTTP2(true)
 			adminTr := &http.Transport{
 				Protocols: &h2,
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					return rawLn.Dial(ctx)
+					return env.ln.Dial(ctx)
 				},
 			}
 			watchTr := &http.Transport{
 				Protocols: &h2,
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					return rawLn.Dial(ctx)
+					return env.ln.Dial(ctx)
 				},
 			}
 			defer func() {
-				ln.resumeAll()
+				stallLn.resumeAll()
 				watchTr.CloseIdleConnections()
 				adminTr.CloseIdleConnections()
-				cancel()
-				if err := <-done; err != nil {
-					t.Errorf("Serve: %v", err)
-				}
 			}()
 			watchCl := osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(
 				&http.Client{Transport: watchTr},
@@ -362,12 +249,12 @@ func TestWatchVirtualHeartbeatBlockedSendCancelAndSlotRelease(t *testing.T) {
 			// Grab the server-side conn for watchCl before dialing adminCl's next request,
 			// so pausing writes stalls only watchCl's HTTP/2 Flush on WATCH_STATE_CHANGED
 			// until watchSendTimeout (10s) fires.
-			ln.mu.Lock()
+			stallLn.mu.Lock()
 			var watchSrvConn *writeStallConn
-			if len(ln.conns) > 0 {
-				watchSrvConn = ln.conns[len(ln.conns)-1]
+			if len(stallLn.conns) > 0 {
+				watchSrvConn = stallLn.conns[len(stallLn.conns)-1]
 			}
-			ln.mu.Unlock()
+			stallLn.mu.Unlock()
 			if watchSrvConn == nil {
 				t.Fatal("missing server-side writeStallConn for Watch client")
 			}
@@ -377,7 +264,7 @@ func TestWatchVirtualHeartbeatBlockedSendCancelAndSlotRelease(t *testing.T) {
 			// subsequent WATCH_STATE_CHANGED then blocks in FlushError waiting for
 			// the previous frame to finish until watchSendTimeout (10s) fires.
 			watchSrvConn.PauseWrites()
-			if _, err := clk.Advance(30 * time.Second); err != nil {
+			if _, err := env.clk.Advance(30 * time.Second); err != nil {
 				watchSrvConn.ResumeWrites()
 				t.Fatal(err)
 			}
@@ -393,9 +280,9 @@ func TestWatchVirtualHeartbeatBlockedSendCancelAndSlotRelease(t *testing.T) {
 
 			waitElapsed(9 * time.Second)
 			synctest.Wait()
-			if hasWatchEnded(t, reg) {
+			if hasWatchEnded(t, env.reg) {
 				watchSrvConn.ResumeWrites()
-				t.Fatalf("blocked Watch exited before 10s send timeout:\n%s", scrapeWatchMetrics(t, reg))
+				t.Fatalf("blocked Watch exited before 10s send timeout:\n%s", scrapeWatchMetrics(t, env.reg))
 			}
 
 			waitElapsed(2 * time.Second)
@@ -405,7 +292,7 @@ func TestWatchVirtualHeartbeatBlockedSendCancelAndSlotRelease(t *testing.T) {
 			_ = st.Close()
 			synctest.Wait()
 
-			metricsText := scrapeWatchMetrics(t, reg)
+			metricsText := scrapeWatchMetrics(t, env.reg)
 			foundDeadline := false
 			for line := range strings.SplitSeq(metricsText, "\n") {
 				if strings.HasPrefix(line, "osmia_rpc_requests_total{") &&
@@ -419,8 +306,8 @@ func TestWatchVirtualHeartbeatBlockedSendCancelAndSlotRelease(t *testing.T) {
 			if !foundDeadline {
 				t.Fatalf("expected Watch RPC DEADLINE_EXCEEDED metric via TakeFlushErr, got:\n%s", metricsText)
 			}
-			assertWatchesActiveZero(t, reg)
-			assertReservedWatchSlotsZero(t, n)
+			assertWatchesActiveZero(t, env.reg)
+			assertReservedWatchSlotsZero(t, env.node)
 		})
 	})
 }

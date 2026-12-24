@@ -79,6 +79,17 @@ type authBootEnv struct {
 	closed   bool
 }
 
+type authBootOptions struct {
+	adminToken          opt.Val[fencetoken.StaticDigest]
+	inMemory            bool
+	dir                 string
+	fsys                vfs.FS
+	wrap                func(http.Handler) http.Handler
+	wrapListener        func(net.Listener) net.Listener
+	skipCatalogObserver bool
+	noAuth              bool
+}
+
 func startAuthBootEnv(t *testing.T, adminToken opt.Val[fencetoken.StaticDigest], inMemory bool, dir string, wrap func(http.Handler) http.Handler) *authBootEnv {
 	t.Helper()
 	return startAuthBootEnvFS(t, adminToken, inMemory, dir, vfs.OS{}, wrap)
@@ -86,6 +97,20 @@ func startAuthBootEnv(t *testing.T, adminToken opt.Val[fencetoken.StaticDigest],
 
 func startAuthBootEnvFS(t *testing.T, adminToken opt.Val[fencetoken.StaticDigest], inMemory bool, dir string, fsys vfs.FS, wrap func(http.Handler) http.Handler) *authBootEnv {
 	t.Helper()
+	return startAuthBootEnvWith(t, authBootOptions{
+		adminToken: adminToken,
+		inMemory:   inMemory,
+		dir:        dir,
+		fsys:       fsys,
+		wrap:       wrap,
+	})
+}
+
+func startAuthBootEnvWith(t *testing.T, opts authBootOptions) *authBootEnv {
+	t.Helper()
+	if opts.fsys == nil {
+		opts.fsys = vfs.OS{}
+	}
 	var logBuf bytes.Buffer
 	logger := logging.New(&logBuf, slog.LevelInfo)
 	var codes []int
@@ -94,9 +119,9 @@ func startAuthBootEnvFS(t *testing.T, adminToken opt.Val[fencetoken.StaticDigest
 	d := server.Deps{
 		Config: config.Config{
 			Listen:   "127.0.0.1:0",
-			DataDir:  dir,
-			InMemory: inMemory,
-			Auth:     true,
+			DataDir:  opts.dir,
+			InMemory: opts.inMemory,
+			Auth:     !opts.noAuth,
 		},
 		Logger: logger,
 		Clock:  clk,
@@ -106,44 +131,63 @@ func startAuthBootEnvFS(t *testing.T, adminToken opt.Val[fencetoken.StaticDigest
 	if err != nil {
 		t.Fatalf("metrics.NewRegistry: %v", err)
 	}
-	sessions := session.New(clk)
-	d.Sessions = sessions
+	var sessions *session.Registry
+	if !opts.noAuth {
+		sessions = session.New(clk)
+		d.Sessions = sessions
+	}
 	ln := pipelistener.New()
+	var serveLn net.Listener = ln
+	if opts.wrapListener != nil {
+		serveLn = opts.wrapListener(ln)
+	}
 	var srv *server.Server
-	if wrap != nil {
-		srv = server.NewWrapped(d, reg, wrap)
+	if opts.wrap != nil {
+		srv = server.NewWrapped(d, reg, opts.wrap)
 	} else {
 		srv = server.New(d, reg)
 	}
-	srv.Start(ln)
+	srv.Start(serveLn)
 	ctx, cancel := context.WithCancel(t.Context())
 	ex := backgroundtest.New(t, clk)
-	sessions.Start(ex, func(err error) { _ = h.Stop(ctx, err) })
-	n, err := openNode(ctx, d, fsys, reg, ex, nil)
+	closeSessions := func() error {
+		if sessions == nil {
+			return nil
+		}
+		return sessions.Close()
+	}
+	if sessions != nil {
+		sessions.Start(ex, func(err error) { _ = h.Stop(ctx, err) })
+	}
+	n, err := openNode(ctx, d, opts.fsys, reg, ex, nil)
 	if err != nil {
 		cancel()
-		_ = sessions.Close()
+		_ = closeSessions()
 		_ = srv.Close()
 		t.Fatalf("openNode: %v", err)
 	}
-	n.RegisterCatalogObserver(sessions)
+	if sessions != nil && !opts.skipCatalogObserver {
+		n.RegisterCatalogObserver(sessions)
+	}
 	lead, err := n.Lead(ctx)
 	if err != nil {
 		cancel()
-		_ = sessions.Close()
+		_ = closeSessions()
 		_ = n.Close(context.WithoutCancel(ctx), false)
 		_ = srv.Close()
 		t.Fatalf("Lead: %v", err)
 	}
-	if err := n.BootstrapAdmin(ctx, adminToken); err != nil {
-		cancel()
-		_ = sessions.Close()
-		_ = n.Close(context.WithoutCancel(ctx), false)
-		_ = srv.Close()
-		t.Fatalf("BootstrapAdmin: %v", err)
-	}
-	if snap, ok := n.AuthSnapshot(); ok {
-		sessions.SeedSnapshot(snap)
+	if !opts.noAuth {
+		if err := n.BootstrapAdmin(ctx, opts.adminToken); err != nil {
+			cancel()
+			_ = closeSessions()
+			_ = n.Close(context.WithoutCancel(ctx), false)
+			_ = srv.Close()
+			t.Fatalf("BootstrapAdmin: %v", err)
+		}
+		if snap, ok := n.AuthSnapshot(); ok {
+			sessions.SeedSnapshot(snap)
+		}
 	}
 	srv.Attach(lead, n.Delivery(), n, n, nil)
 
@@ -151,7 +195,7 @@ func startAuthBootEnvFS(t *testing.T, adminToken opt.Val[fencetoken.StaticDigest
 	go func() {
 		err := srv.Serve(ctx, n.Failed(), lead.StopWaiting)
 		done <- srv.Finish(ctx, err, func(ok bool) error {
-			return errors.Join(sessions.Close(), n.Close(context.WithoutCancel(ctx), ok))
+			return errors.Join(closeSessions(), n.Close(context.WithoutCancel(ctx), ok))
 		})
 	}()
 	<-srv.Started()

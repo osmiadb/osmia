@@ -353,88 +353,11 @@ func TestSendWatchFrameTimeoutAndHaltAndEvictPrecedence(t *testing.T) {
 
 	t.Run("non_deadline_flush_error_maps_to_cancelled_without_internal_error_log", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			var logBuf bytes.Buffer
-			clk := clock.NewVirtual(clock.Real{})
-			logger := logging.New(&logBuf, slog.LevelInfo)
-			h := halt.New(logger, func(int) {})
-			deps := Deps{
-				Config: config.Config{Listen: "127.0.0.1:0"},
-				Logger: logger,
-				Clock:  clk,
-				Halt:   h,
-			}
-			reg, err := metrics.NewRegistry(logger.WriteFailures, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cs := conns.New(clk.Now)
-			svc := newDatabaseService(deps, reg, nil, cs, nil, session.New(clk))
-			interceptor := errorsInterceptor(deps)
-			flushErr := errors.New("client disconnected")
-			var (
-				ctxErr error
-				rpcErr error
-			)
-			spec := connect.Spec{
-				Procedure:  "/osmia.v1.DatabaseService/Watch",
-				StreamType: connect.StreamTypeServer,
-			}
-			mux := http.NewServeMux()
-			mux.HandleFunc("/flush-err", func(w http.ResponseWriter, r *http.Request) {
-				rpcErr = interceptor(func(ctx context.Context, _ connect.Spec, _ connect.ServerStream) error {
-					watchCtx, ws, stopped, derr := cs.AttachWatch(ctx, errStopsWatch)
-					if derr != nil {
-						return derr
-					}
-					defer ws.Cancel(nil)
-					return svc.sendWatchFrame(watchCtx, ws, stopped, func(*osmiav1.WatchResponse) error {
-						ctxErr = watchCtx.Err()
-						if fl, ok := w.(http.Flusher); ok {
-							fl.Flush()
-						}
-						return nil
-					}, queryprocessor.WatchFrame{State: queryprocessor.WatchStateChanged, Watermark: "wm"})
-				})(r.Context(), spec, nil)
+			logs, ctxErr, rpcErr := runWatchFlushErrCase(t, errors.New("client disconnected"), nil, func(_ *clock.Virtual, w http.ResponseWriter) {
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
 			})
-			var h2 http.Protocols
-			h2.SetUnencryptedHTTP2(true)
-			inner := cs.Handler(mux)
-			hs := &http.Server{
-				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					inner.ServeHTTP(&injectFlushErrWriter{ResponseWriter: w, err: flushErr}, r)
-				}),
-				Protocols:   &h2,
-				ConnContext: cs.ConnContext,
-				ConnState:   cs.ConnState,
-			}
-			ln := pipelistener.New()
-			served := make(chan error, 1)
-			go func() { served <- hs.Serve(ln) }()
-			defer func() {
-				if err := hs.Close(); err != nil {
-					t.Errorf("hs.Close: %v", err)
-				}
-				if err := <-served; !errors.Is(err, http.ErrServerClosed) {
-					t.Errorf("Serve = %v, want %v", err, http.ErrServerClosed)
-				}
-			}()
-			tr := &http.Transport{
-				Protocols: &h2,
-				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					return ln.Dial(ctx)
-				},
-			}
-			defer tr.CloseIdleConnections()
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://pipe/flush-err", nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			resp, err := (&http.Client{Transport: tr}).Do(req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_ = resp.Body.Close()
-
 			if ctxErr != nil {
 				t.Fatalf("expected live ctx during flush error, got %v", ctxErr)
 			}
@@ -444,8 +367,88 @@ func TestSendWatchFrameTimeoutAndHaltAndEvictPrecedence(t *testing.T) {
 			if gotReason := watchErrorReason(t, rpcErr); gotReason != reasons.Cancelled.Reason() {
 				t.Fatalf("errorsInterceptor reason = %q, want %q", gotReason, reasons.Cancelled.Reason())
 			}
-			if strings.Contains(logBuf.String(), `"internal_error"`) {
-				t.Fatalf("unexpected internal_error log:\n%s", logBuf.String())
+			if strings.Contains(logs, `"internal_error"`) {
+				t.Fatalf("unexpected internal_error log:\n%s", logs)
+			}
+		})
+	})
+
+	t.Run("stream_closed_flush_error_after_armed_write_deadline_maps_to_deadline_exceeded", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			logs, ctxErr, rpcErr := runWatchFlushErrCase(t, errors.New("http2: stream closed"), nil, func(clk *clock.Virtual, w http.ResponseWriter) {
+				if _, err := clk.Advance(watchSendTimeout); err != nil {
+					t.Errorf("clk.Advance: %v", err)
+				}
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+			})
+			if ctxErr != nil {
+				t.Fatalf("expected live ctx during post-deadline flush error, got %v", ctxErr)
+			}
+			if connect.CodeOf(rpcErr) != connect.CodeDeadlineExceeded {
+				t.Fatalf("errorsInterceptor code = %v (err=%v), want DeadlineExceeded", connect.CodeOf(rpcErr), rpcErr)
+			}
+			if gotReason := watchErrorReason(t, rpcErr); gotReason != reasons.DeadlineExceeded.Reason() {
+				t.Fatalf("errorsInterceptor reason = %q, want %q", gotReason, reasons.DeadlineExceeded.Reason())
+			}
+			if strings.Contains(logs, `"internal_error"`) {
+				t.Fatalf("unexpected internal_error log:\n%s", logs)
+			}
+		})
+	})
+
+	t.Run("stream_closed_flush_error_before_armed_write_deadline_maps_to_cancelled", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			logs, ctxErr, rpcErr := runWatchFlushErrCase(t, errors.New("http2: stream closed"), nil, func(clk *clock.Virtual, w http.ResponseWriter) {
+				if _, err := clk.Advance(watchSendTimeout - time.Nanosecond); err != nil {
+					t.Errorf("clk.Advance: %v", err)
+				}
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+			})
+			if ctxErr != nil {
+				t.Fatalf("expected live ctx during pre-deadline flush error, got %v", ctxErr)
+			}
+			if connect.CodeOf(rpcErr) != connect.CodeCanceled {
+				t.Fatalf("errorsInterceptor code = %v (err=%v), want Canceled", connect.CodeOf(rpcErr), rpcErr)
+			}
+			if gotReason := watchErrorReason(t, rpcErr); gotReason != reasons.Cancelled.Reason() {
+				t.Fatalf("errorsInterceptor reason = %q, want %q", gotReason, reasons.Cancelled.Reason())
+			}
+			if strings.Contains(logs, `"internal_error"`) {
+				t.Fatalf("unexpected internal_error log:\n%s", logs)
+			}
+		})
+	})
+
+	t.Run("ctx_deadline_exceeded_before_non_timeout_flush_error_maps_to_deadline_exceeded", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const reqTimeout = time.Second
+			wrapCtx := func(parent context.Context) (context.Context, context.CancelFunc) {
+				return context.WithTimeout(parent, reqTimeout)
+			}
+			logs, ctxErr, rpcErr := runWatchFlushErrCase(t, errors.New("http2: stream closed"), wrapCtx, func(_ *clock.Virtual, w http.ResponseWriter) {
+				tm := clock.NewElapsedTimer(reqTimeout)
+				defer tm.Stop()
+				<-tm.C()
+				synctest.Wait()
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+			})
+			if !errors.Is(ctxErr, context.DeadlineExceeded) {
+				t.Fatalf("expected ctx DeadlineExceeded before flush error, got %v", ctxErr)
+			}
+			if connect.CodeOf(rpcErr) != connect.CodeDeadlineExceeded {
+				t.Fatalf("errorsInterceptor code = %v (err=%v), want DeadlineExceeded", connect.CodeOf(rpcErr), rpcErr)
+			}
+			if gotReason := watchErrorReason(t, rpcErr); gotReason != reasons.DeadlineExceeded.Reason() {
+				t.Fatalf("errorsInterceptor reason = %q, want %q", gotReason, reasons.DeadlineExceeded.Reason())
+			}
+			if strings.Contains(logs, `"internal_error"`) {
+				t.Fatalf("unexpected internal_error log:\n%s", logs)
 			}
 		})
 	})
@@ -559,6 +562,96 @@ type injectFlushErrWriter struct {
 
 func (w *injectFlushErrWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (w *injectFlushErrWriter) FlushError() error           { return w.err }
+
+func runWatchFlushErrCase(
+	t *testing.T,
+	flushErr error,
+	wrapCtx func(context.Context) (context.Context, context.CancelFunc),
+	flush func(clk *clock.Virtual, w http.ResponseWriter),
+) (logs string, ctxErr, rpcErr error) {
+	t.Helper()
+	var logBuf bytes.Buffer
+	clk := clock.NewVirtual(clock.Real{})
+	logger := logging.New(&logBuf, slog.LevelInfo)
+	h := halt.New(logger, func(int) {})
+	deps := Deps{
+		Config: config.Config{Listen: "127.0.0.1:0"},
+		Logger: logger,
+		Clock:  clk,
+		Halt:   h,
+	}
+	reg, err := metrics.NewRegistry(logger.WriteFailures, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := conns.New(clk.Now)
+	svc := newDatabaseService(deps, reg, nil, cs, nil, session.New(clk))
+	interceptor := errorsInterceptor(deps)
+	spec := connect.Spec{
+		Procedure:  "/osmia.v1.DatabaseService/Watch",
+		StreamType: connect.StreamTypeServer,
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/flush-err", func(w http.ResponseWriter, r *http.Request) {
+		baseCtx := r.Context()
+		if wrapCtx != nil {
+			var cancel context.CancelFunc
+			baseCtx, cancel = wrapCtx(baseCtx)
+			defer cancel()
+		}
+		rpcErr = interceptor(func(ctx context.Context, _ connect.Spec, _ connect.ServerStream) error {
+			watchCtx, ws, stopped, derr := cs.AttachWatch(ctx, errStopsWatch)
+			if derr != nil {
+				return derr
+			}
+			defer ws.Cancel(nil)
+			return svc.sendWatchFrame(watchCtx, ws, stopped, func(*osmiav1.WatchResponse) error {
+				flush(clk, w)
+				ctxErr = watchCtx.Err()
+				return nil
+			}, queryprocessor.WatchFrame{State: queryprocessor.WatchStateChanged, Watermark: "wm"})
+		})(baseCtx, spec, nil)
+	})
+	var h2 http.Protocols
+	h2.SetUnencryptedHTTP2(true)
+	inner := cs.Handler(mux)
+	hs := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			inner.ServeHTTP(&injectFlushErrWriter{ResponseWriter: w, err: flushErr}, r)
+		}),
+		Protocols:   &h2,
+		ConnContext: cs.ConnContext,
+		ConnState:   cs.ConnState,
+	}
+	ln := pipelistener.New()
+	served := make(chan error, 1)
+	go func() { served <- hs.Serve(ln) }()
+	defer func() {
+		if err := hs.Close(); err != nil {
+			t.Errorf("hs.Close: %v", err)
+		}
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve = %v, want %v", err, http.ErrServerClosed)
+		}
+	}()
+	tr := &http.Transport{
+		Protocols: &h2,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return ln.Dial(ctx)
+		},
+	}
+	defer tr.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://pipe/flush-err", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := (&http.Client{Transport: tr}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	return logBuf.String(), ctxErr, rpcErr
+}
 
 func watchErrorReason(t *testing.T, err error) string {
 	t.Helper()

@@ -28,19 +28,34 @@ type BitmapIndexSpec struct {
 	What    dberr.Msg
 	ColPos  int
 	ColType types.Type
+	Stage   catalog.SchemaStage
 }
 
 // IsArray reports whether the indexed column has an ARRAY type.
 func (spec BitmapIndexSpec) IsArray() bool { return spec.ColType.Kind() == types.Array }
 
-// BitmapIndexSpecs builds the bitmap index descriptors for def.
+// BitmapIndexSpecs builds the bitmap index descriptors for all indexes of def,
+// including non-public staged indexes maintained by writes.
 func BitmapIndexSpecs(def *catalog.Table) ([]BitmapIndexSpec, error) {
+	return bitmapIndexSpecs(def, false)
+}
+
+// PublicBitmapIndexSpecs builds the bitmap index descriptors for def's
+// StagePublic indexes only, for read paths.
+func PublicBitmapIndexSpecs(def *catalog.Table) ([]BitmapIndexSpec, error) {
+	return bitmapIndexSpecs(def, true)
+}
+
+func bitmapIndexSpecs(def *catalog.Table, publicOnly bool) ([]BitmapIndexSpec, error) {
 	n := len(def.Indexes)
 	if n == 0 {
 		return nil, nil
 	}
 	specs := make([]BitmapIndexSpec, 0, n)
 	for _, ix := range def.Indexes {
+		if publicOnly && ix.Stage != catalog.StagePublic {
+			continue
+		}
 		pos, found := def.ColumnIndex(ix.Column)
 		if !found {
 			return nil, fmt.Errorf("bitmap index %d of the table %d references missing column ID %d", ix.ID, def.ID, ix.Column)
@@ -51,6 +66,7 @@ func BitmapIndexSpecs(def *catalog.Table) ([]BitmapIndexSpec, error) {
 			What:    dberr.Sprintf("the index %s", dberr.IdentOf(col)),
 			ColPos:  int(pos),
 			ColType: col.Type,
+			Stage:   ix.Stage,
 		})
 	}
 	return specs, nil
@@ -243,4 +259,17 @@ func RowKeyTenantAndPK(def *catalog.Table, row *Row) (keyspace.Tenant, []byte, e
 		return keyspace.Tenant{}, nil, err
 	}
 	return kt, pkBytes, nil
+}
+
+// TableRowKeyFromPK reconstructs the full table row key from tableID, tenant
+// key kt, and encoded primary key bytes pkBytes.
+func TableRowKeyFromPK(tableID ids.ObjectID, kt keyspace.Tenant, pkBytes []byte) ([]byte, error) {
+	prefix, err := tablekey.TableRowPrefix(tableID, kt)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(prefix)+len(pkBytes))
+	copy(out, prefix)
+	copy(out[len(prefix):], pkBytes)
+	return out, nil
 }

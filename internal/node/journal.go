@@ -329,6 +329,17 @@ func (a *shardApplier) Apply(ticket logentry.Ticket, data []byte) error {
 			return fmt.Errorf("find the Consumers and the Queues that the entry at LSN %d on shard %q puts not paused: %w", lsn, sh.id, err)
 		}
 	}
+	if decErr == nil {
+		if sh.id == shardmap.MetaID {
+			if slices.ContainsFunc(e.Mutations, touchesControlState) {
+				n.jobs.WakeAll()
+			} else if catalogChanged || slices.ContainsFunc(e.Mutations, touchesJobOrControl) {
+				n.jobs.WakeMeta()
+			}
+		} else if catalogChanged {
+			n.jobs.WakeShard(sh.id, false)
+		}
+	}
 	n.hooks.onAfterApply(lsn)
 	if sh != n.meta {
 		n.columnar.Applied()

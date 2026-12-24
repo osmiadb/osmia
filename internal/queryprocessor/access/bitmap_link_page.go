@@ -101,7 +101,7 @@ func ScanCrossLinkPage(tx source.ScanSource, acct *account.Statement, t codec.Ta
 		lazyProbes   []*lazyLinkProbe
 	)
 	if opts.Where != nil || len(opts.LazyLinks) > 0 {
-		if catalog.HasBitmapIndexes(t.Def) {
+		if catalog.HasPublicBitmapIndexes(t.Def) {
 			st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, opts.LazyLinks, &initialBytes)
 			if err != nil {
 				acct.AddScanBytes(uint64(initialBytes))
@@ -161,7 +161,7 @@ func ScanCrossLinkPage(tx source.ScanSource, acct *account.Statement, t codec.Ta
 		origin:           t,
 		originKT:         originKT,
 		originRowPrefix:  originRowPrefix,
-		originHasBitmaps: catalog.HasBitmapIndexes(t.Def),
+		originHasBitmaps: catalog.HasPublicBitmapIndexes(t.Def),
 		target:           target,
 		opts:             opts,
 		whereBM:          whereBM,

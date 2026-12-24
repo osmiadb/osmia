@@ -100,7 +100,7 @@ func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, op
 	// Source table without bitmap indexes (e.g., PK-prefix LINK cross-link WHERE):
 	// handle OrderByKey via ScanPage (with 0-bitmap lazy probes) or pull back small
 	// targets into PK-prefix spans / stream table_row lazily.
-	if !catalog.HasBitmapIndexes(t.Def) {
+	if !catalog.HasPublicBitmapIndexes(t.Def) {
 		if opts.OrderByKey {
 			src := opts.KeySource
 			if src == nil {

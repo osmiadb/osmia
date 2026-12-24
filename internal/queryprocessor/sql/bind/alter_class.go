@@ -82,6 +82,8 @@ func (b alterBinder) checkAlterClass(s *syntax.SchemaAlteration, a *alteration, 
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("ALTER %s ... %s of the %s %s would process the events that it keeps, and the events of a %s do not change; only a %s that the same transaction created takes it", objectKindUpper(a.kind), action, word, qualifiedIdent(a.full), word, word))
 	case !b.s.ec.job:
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("%s of the table %s processes the rows of the table in a job; send it as START JOB ALTER TABLE with StartJob", what, qualifiedIdent(a.full)))
+	case isBuiltDDLJobAction(s.Action):
+		return nil
 	}
 	return notBuilt(dberr.Sprintf("this server does not run the job of START JOB %s", what))
 }

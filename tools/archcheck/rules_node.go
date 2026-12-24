@@ -13,6 +13,7 @@ var nodeComponents = map[string]Component{
 			"node/internal/consumerupkeep",
 			"node/internal/dbid",
 			"node/internal/diskmon",
+			"node/internal/jobrunner",
 			"node/internal/jwks",
 			"node/internal/nodemetrics",
 			"node/internal/refkv",
@@ -194,6 +195,16 @@ var nodeComponents = map[string]Component{
 			"format/logentry",
 			"queryprocessor/authz",
 			"queryprocessor/types/tenant",
+		},
+	},
+	"node/internal/jobrunner": {
+		MayUse: []string{
+			"format/jobfmt",
+			"format/keyspace",
+			"format/logentry",
+			"format/shardmap",
+			"queryprocessor",
+			"queryprocessor/catalog",
 		},
 	},
 	"node/internal/jwks": {

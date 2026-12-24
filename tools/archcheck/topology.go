@@ -17,6 +17,7 @@ var nodeExternalEnvelope = []string{
 	"commitrequest",
 	"delivery",
 	"format/colpart",
+	"format/jobfmt",
 	"format/keyspace",
 	"format/keyspace/bitmap",
 	"format/keyspace/consumerkey",
@@ -79,6 +80,7 @@ var serverExternalEnvelope = []string{
 var queryprocessorExternalEnvelope = []string{
 	"commitrequest",
 	"format/colpart",
+	"format/jobfmt",
 	"format/keyspace",
 	"format/keyspace/bitmap",
 	"format/keyspace/consumerkey",

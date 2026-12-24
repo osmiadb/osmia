@@ -465,8 +465,16 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 		}
 		_, err = c.alter(t, "ALTER TABLE old "+tc.action)
 		failsWith(t, tc.action+" on a table that exists", err, reasons.InvalidRequest, nil)
-		_, err = c.alter(t, "START JOB ALTER TABLE old "+tc.action)
-		failsWith(t, "START JOB "+tc.action+" on a table that exists", err, reasons.Unimplemented, nil)
+		st, err := c.bind(t, "START JOB ALTER TABLE old "+tc.action)
+		if tc.action == "ADD INDEX (k)" {
+			if err != nil {
+				t.Errorf("START JOB %s on a table that exists: %v, want nil", tc.action, err)
+			} else if _, ok := st.(*DDLJobPlan); !ok {
+				t.Errorf("START JOB %s bound to %T, want *DDLJobPlan", tc.action, st)
+			}
+		} else {
+			failsWith(t, "START JOB "+tc.action+" on a table that exists", err, reasons.Unimplemented, nil)
+		}
 	}
 	for _, tc := range []struct {
 		action string

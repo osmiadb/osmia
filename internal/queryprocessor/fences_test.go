@@ -171,8 +171,10 @@ func TestTheFenceOfATenantGatesItsRequests(t *testing.T) {
 	}
 	_, _, err = f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: []Step{step("SELECT k FROM r")}, ReadOnly: true, Auth: DataBatch(internalcap.MintLoopbackDataTx())})
 	f.wantFenced("a read-only batch without a token", err, first[0])
-	f.wantFenced("StartJob without a token", f.l.StartJob(t.Context(), f.tn, none, "START JOB DELETE FROM r", nil, internalcap.MintLoopbackJob()), first[0])
-	wantReason(t, "StartJob with the token of the fence", f.l.StartJob(t.Context(), f.tn, ta, "START JOB DELETE FROM r", nil, internalcap.MintLoopbackJob()), reasons.Unimplemented)
+	_, _, unfencedJobErr := f.l.StartJob(t.Context(), StartJobRequest{Tenant: f.tn, Fence: none, SQL: "START JOB DELETE FROM r", Cap: internalcap.MintLoopbackJob()}, nil)
+	f.wantFenced("StartJob without a token", unfencedJobErr, first[0])
+	_, _, fencedJobErr := f.l.StartJob(t.Context(), StartJobRequest{Tenant: f.tn, Fence: ta, SQL: "START JOB DELETE FROM r", Cap: internalcap.MintLoopbackJob()}, nil)
+	wantReason(t, "StartJob with the token of the fence", fencedJobErr, reasons.Unimplemented)
 	wantReason(t, "PAUSE JOB without a token", f.l.ControlJob(t.Context(), f.tn, none, "PAUSE JOB 'j'", nil, internalcap.MintLoopbackJob()), reasons.Unimplemented)
 	f.wantFenced("PAUSE JOB with another token", f.l.ControlJob(t.Context(), f.tn, tb, "PAUSE JOB 'j'", nil, internalcap.MintLoopbackJob()), first[0])
 	f.wantFenced("RESUME JOB without a token", f.l.ControlJob(t.Context(), f.tn, none, "RESUME JOB 'j'", nil, internalcap.MintLoopbackJob()), first[0])

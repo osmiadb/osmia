@@ -54,7 +54,7 @@ func TestProcessorEntryPointsPropagateTagAndTraceID(t *testing.T) {
 			tag:   "qp.job",
 			trace: "0af7651916cd43dd8448eb211c803104",
 			call: func(ctx context.Context) {
-				_ = l.StartJob(ctx, tenant.Key{}, fencetoken.Digest{}, "START JOB DELETE FROM tag_t", nil, internalcap.MintLoopbackJob())
+				_, _, _ = l.StartJob(ctx, StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM tag_t", Cap: internalcap.MintLoopbackJob()}, nil)
 			},
 		},
 		{

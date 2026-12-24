@@ -176,7 +176,7 @@ func (ev *bitmapEvaluator) evalLink(le *BitmapLinkExpr, needTrue, needFalse bool
 	// Pull back hop by hop from len(Hops)-1 down to 0.
 	for i := len(le.Hops) - 1; i >= 0; i-- {
 		hop := le.Hops[i]
-		if i > 0 && !catalog.HasBitmapIndexes(hop.Origin.Def) {
+		if i > 0 && !catalog.HasPublicBitmapIndexes(hop.Origin.Def) {
 			var nextTrue, nextFalse [][]types.Value
 			if needTrue {
 				nextTrue, err = pullBackHopToPKs(ev.tx, ev.acct, ev.scope, hop, truePKs, &ev.scannedBytes)
@@ -1782,7 +1782,7 @@ func pullBackChainFromTarget(tx source.ScanSource, acct, scope *account.Statemen
 	}
 	for i := len(hops) - 1; i >= 0; i-- {
 		hop := hops[i]
-		if i > 0 && !catalog.HasBitmapIndexes(hop.Origin.Def) {
+		if i > 0 && !catalog.HasPublicBitmapIndexes(hop.Origin.Def) {
 			pks, err = pullBackHopToPKs(tx, acct, scope, hop, pks, scannedBytes)
 			if err != nil {
 				return nil, err

@@ -192,7 +192,6 @@ type Request struct {
 // *CreateConsumer, *AlterConsumer, *DropConsumer, or *Nothing.
 type Statement interface {
 	bound()
-	accept(v statementVisitor)
 	nest(prepare func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))
 }
 

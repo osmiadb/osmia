@@ -39,7 +39,7 @@ func TestTheClassOfAnActionAndStartJobDecideWhetherItBinds(t *testing.T) {
 		{immediate, true, true, reasons.InvalidRequest, false},
 		{immediate, true, false, reasons.InvalidRequest, false},
 		{background, false, true, reasons.InvalidRequest, true},
-		{background, true, true, reasons.Unimplemented, true},
+		{background, true, true, reasons.Error{}, true},
 		{background, false, false, reasons.Error{}, true},
 	} {
 		snap := &catalog.Table{ID: tbl.ID + 1}
@@ -82,7 +82,7 @@ func TestAlterTableChecksStartJobOfTheActionsOfAFixedClass(t *testing.T) {
 		{"ALTER TABLE t ADD CONSTRAINT u UNIQUE (name)", reasons.InvalidRequest},
 		{"ALTER TABLE t ADD CHECK (id > 0)", reasons.InvalidRequest},
 		{"ALTER TABLE t REBUILD CONSTRAINT u", reasons.InvalidRequest},
-		{"START JOB ALTER TABLE t ADD INDEX (name)", reasons.Unimplemented},
+		{"START JOB ALTER TABLE t ADD INDEX (name)", reasons.Error{}},
 		{"START JOB ALTER TABLE t ADD COLUMN n Nullable(INT64)", reasons.InvalidRequest},
 		{"ALTER TABLE t ADD COLUMN n INT64 AS (id) STORED", reasons.InvalidRequest},
 		{"START JOB ALTER TABLE t ADD COLUMN n INT64 AS (id) STORED", reasons.Unimplemented},

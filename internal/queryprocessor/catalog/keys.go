@@ -168,7 +168,18 @@ func HasRowIDs(def *Table) bool {
 }
 
 // HasBitmapIndexes reports whether def has single-column bitmap indexes: an
-// INDEX (<col>). A table with bitmap indexes has row IDs.
+// INDEX (<col>) in any stage. A table with bitmap indexes has row IDs.
 func HasBitmapIndexes(def *Table) bool {
 	return len(def.Indexes) > 0
+}
+
+// HasPublicBitmapIndexes reports whether def has at least one single-column
+// bitmap index in StagePublic.
+func HasPublicBitmapIndexes(def *Table) bool {
+	for _, ix := range def.Indexes {
+		if ix.Stage == StagePublic {
+			return true
+		}
+	}
+	return false
 }

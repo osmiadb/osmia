@@ -1,0 +1,187 @@
+package jobrunner
+
+import (
+	"context"
+
+	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+)
+
+func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
+	cfg := r.cfg.Load()
+	if cfg == nil || !cfg.MetaLeading() {
+		return background.Next{}, nil
+	}
+	paused, err := cfg.IsBackgroundPaused(ctx)
+	if err != nil {
+		if isLeaderLost(err) {
+			return background.Next{}, nil
+		}
+		return background.Next{After: retryInterval}, nil
+	}
+	if paused {
+		return background.Next{}, nil
+	}
+	jobs, err := cfg.ListMetaDDLJobs(ctx)
+	if err != nil {
+		if isLeaderLost(err) {
+			return background.Next{}, nil
+		}
+		return background.Next{After: retryInterval}, nil
+	}
+	var anyDiskFull, anyActive, anyRetry bool
+	for _, job := range jobs {
+		rec := job.Record
+		if rec.State().IsTerminal(rec.Spec.Kind()) || rec.State() == jobfmt.JobStatePaused {
+			continue
+		}
+		hdr, hasHdr := job.Header.Get()
+		if !hasHdr {
+			if _, ferr := cfg.FailDDLJob(ctx, rec.ID, job.Spec.TableID, reasons.ObjectNotFound, "target table no longer exists"); ferr != nil {
+				if isLeaderLost(ferr) {
+					return background.Next{}, nil
+				}
+				anyRetry = true
+			}
+			continue
+		}
+		// PromoteToWriteOnly and FinalizeOnlineDDL accept paused headers, so
+		// the stage driver explicitly guards !hdr.Paused before every advance.
+		if hdr.Paused {
+			continue
+		}
+		switch hdr.Stage {
+		case catalog.StageDeleteOnly:
+			if cfg.IsDiskFull() {
+				anyDiskFull = true
+				continue
+			}
+			if err := cfg.SyncAllTo(ctx, job.MetaCatalogVersion); err != nil {
+				if isLeaderLost(err) {
+					return background.Next{}, nil
+				}
+				anyRetry = true
+				continue
+			}
+			res, err := cfg.PromoteDDLJob(ctx, rec.ID, job.Spec.TableID, catalog.StageDeleteOnly)
+			if err != nil {
+				if isLeaderLost(err) {
+					return background.Next{}, nil
+				}
+				anyRetry = true
+				continue
+			}
+			if res.BackgroundOff || res.Paused || res.Done || res.NotFound {
+				continue
+			}
+			if res.CatalogVersion > 0 {
+				if err := cfg.SyncAllTo(ctx, res.CatalogVersion); err != nil {
+					if isLeaderLost(err) {
+						return background.Next{}, nil
+					}
+					anyRetry = true
+					continue
+				}
+			}
+			for _, sid := range r.owningShards(job) {
+				r.WakeShard(sid, false)
+			}
+			anyActive = true
+		case catalog.StageWriteOnly:
+			if err := cfg.SyncAllTo(ctx, job.MetaCatalogVersion); err != nil {
+				if isLeaderLost(err) {
+					return background.Next{}, nil
+				}
+				anyRetry = true
+				continue
+			}
+			owners := r.owningShards(job)
+			allDone := true
+			var totalProcessed uint64
+			for _, sid := range owners {
+				prog, found, perr := cfg.ReadShardProgress(ctx, sid, job.TenantTypeID, rec.ID)
+				if perr != nil {
+					if isLeaderLost(perr) {
+						return background.Next{}, nil
+					}
+					allDone = false
+					anyRetry = true
+					continue
+				}
+				totalProcessed += prog.ProcessedRows
+				shardDone := false
+				if found {
+					if cur, ok := prog.Cursor.(jobfmt.CursorBucketDone); ok && cur.ThroughBucket >= keyspace.BucketCount-1 {
+						shardDone = true
+					}
+				}
+				if !shardDone {
+					allDone = false
+					r.WakeShard(sid, false)
+				}
+			}
+			if !allDone {
+				if totalProcessed > rec.ProcessedRows && !cfg.IsDiskFull() {
+					_ = cfg.UpdateJobProgress(ctx, rec.ID, totalProcessed)
+				}
+				anyActive = true
+				continue
+			}
+			if cfg.IsDiskFull() {
+				anyDiskFull = true
+				continue
+			}
+			res, err := cfg.FinalizeDDLJob(ctx, rec.ID, job.Spec.TableID, totalProcessed)
+			if err != nil {
+				if isLeaderLost(err) {
+					return background.Next{}, nil
+				}
+				anyRetry = true
+				continue
+			}
+			if res.BackgroundOff || res.Paused || res.NotFound {
+				continue
+			}
+			if res.CatalogVersion > 0 {
+				if err := cfg.SyncAllTo(ctx, logentry.LSN(res.CatalogVersion)); err != nil {
+					if isLeaderLost(err) {
+						return background.Next{}, nil
+					}
+					anyRetry = true
+					continue
+				}
+			}
+		case catalog.StagePublic:
+		}
+	}
+	switch {
+	case anyRetry:
+		return background.Next{After: retryInterval}, nil
+	case anyActive:
+		return background.Next{After: metaPollInterval}, nil
+	case anyDiskFull:
+		return background.Next{After: diskFullWaitInterval}, nil
+	default:
+		return background.Next{}, nil
+	}
+}
+
+func (r *Runner) owningShards(job queryprocessor.MetaDDLJob) []ids.ShardID {
+	if !job.HasTenant {
+		return []ids.ShardID{shardmap.GlobalID}
+	}
+	var out []ids.ShardID
+	for _, sid := range r.dataShardIDs {
+		if sid != shardmap.GlobalID {
+			out = append(out, sid)
+		}
+	}
+	return out
+}

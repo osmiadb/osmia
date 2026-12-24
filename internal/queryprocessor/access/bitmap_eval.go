@@ -69,7 +69,7 @@ func EvalBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, ex
 	if err != nil {
 		return nil, err
 	}
-	specList, err := codec.BitmapIndexSpecs(t.Def)
+	specList, err := codec.PublicBitmapIndexSpecs(t.Def)
 	if err != nil {
 		return nil, err
 	}
@@ -1330,7 +1330,7 @@ func evalBitmapPairOnTable(tx source.ScanSource, acct, scope *account.Statement,
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}
-	specList, err := codec.BitmapIndexSpecs(t.Def)
+	specList, err := codec.PublicBitmapIndexSpecs(t.Def)
 	if err != nil {
 		return bitmapEvalPair{}, err
 	}

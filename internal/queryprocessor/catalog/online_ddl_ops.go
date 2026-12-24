@@ -157,7 +157,9 @@ func BeginOnlineDDL(t *Table, jobID ids.JobID, spec OnlineDDLStart) (*Table, err
 
 func checkTableDDLSlotFree(t *Table) error {
 	if len(t.PendingDDL) > 0 {
-		return dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("table already has active DDL job %s", dberr.IdentOf(t.PendingDDL[0].DDLHeader().JobID)))
+		jid := t.PendingDDL[0].DDLHeader().JobID
+		return dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("table already has active DDL job %s", dberr.IdentOf(jid)),
+			dberr.FieldIdent(reasons.MetadataJobId, dberr.IdentOf(jid)))
 	}
 	return nil
 }

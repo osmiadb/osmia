@@ -66,7 +66,8 @@ func (b stmtBinder) bindStartJob(s *syntax.StartJob) (Statement, error) {
 		return nil, notBuilt(dberr.Sprintf("this server does not build START JOB CROSS TENANT"))
 	}
 	b.s.ec.job = true
-	if _, err := b.statement(s.Statement); err != nil {
+	st, err := b.statement(s.Statement)
+	if err != nil {
 		return nil, err
 	}
 	params, err := b.s.out.paramTable()
@@ -75,6 +76,9 @@ func (b stmtBinder) bindStartJob(s *syntax.StartJob) (Statement, error) {
 	}
 	if _, err := b.s.out.optionalItems(params); err != nil {
 		return nil, err
+	}
+	if plan, ok := st.(*DDLJobPlan); ok {
+		return plan, nil
 	}
 	return nil, notBuilt(dberr.Sprintf("this server does not run the job of START JOB %s", dberr.IdentOf(s.Statement.Kind())))
 }

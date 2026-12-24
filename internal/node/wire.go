@@ -395,7 +395,9 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	n.diskMon.OnRecover(n.streamUpkeep.WakeTransitions)
 	n.diskMon.OnRecover(n.consumers.WakeAll)
 	n.diskMon.OnRecover(n.columnar.Wake)
+	n.jobs = newJobRunnerShell(n)
 	n.diskMon.OnRecover(n.outbox.WakeAllDiskRecovered)
+	n.diskMon.OnRecover(n.jobs.WakeAll)
 	n.metricsAgg = nodemetrics.NewAggregator(o.Metrics)
 	n.metricsCol = nodemetrics.NewCollector(nodemetrics.Config{
 		Clock:           o.Clock,

@@ -262,6 +262,9 @@ func (b alterBinder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is the column of its TENANT KEY, which decides the tenants of the rows and cannot change", dberr.IdentOf(col), qualifiedIdent(full)))
 	}
 	if isTable {
+		if err := checkPendingColumnAlter(t, full, col.ID, dberr.Sprintf("DROP COLUMN %s", dberr.IdentOf(col))); err != nil {
+			return err
+		}
 		for _, u := range t.Uniques {
 			if slices.Contains(u.Columns, col.ID) {
 				return dependentsExist(dberr.IdentOf(col), full, objConstraint, dberr.IdentOf(u))
@@ -477,7 +480,11 @@ func dropIndex(s *syntax.SchemaAlteration, a *alteration) error {
 	}
 	i := -1
 	if pos, found := def.ColumnIndexByName(s.Column.Name); found {
-		i = slices.IndexFunc(def.Indexes, func(ix catalog.Index) bool { return ix.Column == def.Columns[pos].ID })
+		colID := def.Columns[pos].ID
+		if err := checkPendingIndexDrop(def, a.full, colID); err != nil {
+			return err
+		}
+		i = slices.IndexFunc(def.Indexes, func(ix catalog.Index) bool { return ix.Stage == catalog.StagePublic && ix.Column == colID })
 	}
 	if i < 0 {
 		return catalog.NotFound(catalog.ObjectIndex, dberr.Qualified(qualifiedIdent(a.full), dberr.IdentOf(s.Column)))

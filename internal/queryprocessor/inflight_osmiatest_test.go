@@ -1048,7 +1048,7 @@ func TestInFlightRegistryLenZeroAcrossAllPaths(t *testing.T) {
 	assertZero("Transaction error")
 
 	// StartJob: error and kill.
-	err := p.StartJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "START JOB DELETE FROM len_t", nil, internalcap.MintLoopbackJob())
+	_, _, err := p.StartJob(t.Context(), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM len_t", Cap: internalcap.MintLoopbackJob()}, nil)
 	wantReason(t, "StartJob error", err, reasons.Unimplemented)
 	assertZero("StartJob error")
 
@@ -1064,7 +1064,7 @@ func TestInFlightRegistryLenZeroAcrossAllPaths(t *testing.T) {
 	var jobErr, jobKillErr error
 	var jobKillRes ControlResult
 	jobWs := testworkers.Start(1, func(int) error {
-		jobErr = p.StartJob(WithMinCatalogVersion(t.Context(), 0), tenant.Key{}, fencetoken.Digest{}, "START JOB DELETE FROM len_t", nil, internalcap.MintLoopbackJob())
+		_, _, jobErr = p.StartJob(WithMinCatalogVersion(t.Context(), 0), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM len_t", Cap: internalcap.MintLoopbackJob()}, nil)
 		return nil
 	})
 	jc := <-jobCtx
@@ -1337,7 +1337,7 @@ func TestKillQueryAuthOrderDiskFullAndStartJobKind(t *testing.T) {
 	var jobSnap inflight.Snapshot
 	jobWorkers := testworkers.Start(2, func(i int) error {
 		if i == 0 {
-			jobErr = p.StartJob(WithMinCatalogVersion(t.Context(), 0), tenant.Key{}, fencetoken.Digest{}, "START JOB DELETE FROM dft", nil, internalcap.MintLoopbackJob())
+			_, _, jobErr = p.StartJob(WithMinCatalogVersion(t.Context(), 0), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM dft", Cap: internalcap.MintLoopbackJob()}, nil)
 			return nil
 		}
 		<-jobEntered

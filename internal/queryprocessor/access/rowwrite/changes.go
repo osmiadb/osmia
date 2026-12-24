@@ -227,10 +227,28 @@ func (cw *changeWriter) remove(c Change, pc preparedChange) error {
 		return nil
 	}
 	// An UPDATE in one tenant clears the bits of the values that it changes.
+	// A StageDeleteOnly index never sets new bits, so an UPDATE clears all of
+	// its old bits and deletes its reverse entry instead of leaving stale data.
 	if cw.keepOnUpdate {
 		return nil
 	}
 	for j, spec := range cw.specs {
+		if spec.Stage == catalog.StageDeleteOnly {
+			revKey, err := tablekey.BitmapReverseKey(tableID, spec.ID, pc.oldKt, oldID)
+			if err != nil {
+				return err
+			}
+			if err := cw.w.Delete(revKey); err != nil {
+				return err
+			}
+			if err := cw.pass(len(revKey)); err != nil {
+				return err
+			}
+			if err := cw.editBits(spec, pc.oldKt, pc.oldEnc[j].FwdVals, uint64(chunkID), offset, false); err != nil {
+				return err
+			}
+			continue
+		}
 		if bytes.Equal(pc.oldEnc[j].RevVal, pc.newEnc[j].RevVal) {
 			continue
 		}
@@ -271,6 +289,9 @@ func (cw *changeWriter) sized(c Change, pc preparedChange, which dberr.Msg, held
 		return ec, nil
 	}
 	for j, spec := range cw.specs {
+		if spec.Stage == catalog.StageDeleteOnly {
+			continue
+		}
 		vals, _ := cw.setBits(c, pc, j)
 		for _, encVal := range vals {
 			fwdKey, err := tablekey.BitmapForwardKeyEncoded(cw.t.Def.ID, spec.ID, pc.newKt, encVal, lastBitmapChunk)
@@ -294,6 +315,9 @@ var lastBitmapChunk = tablekey.BitmapChunkID(math.MaxUint64)
 // of the new row: every value of an inserted row and of a row that moves to
 // another tenant, and the values that an UPDATE in one tenant adds.
 func (cw *changeWriter) setBits(c Change, pc preparedChange, j int) ([][]byte, bool) {
+	if cw.specs[j].Stage == catalog.StageDeleteOnly {
+		return nil, false
+	}
 	if c.Old == nil || c.Old.RowID() == 0 || !pc.sameTen {
 		return pc.newEnc[j].FwdVals, true
 	}

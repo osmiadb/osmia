@@ -52,6 +52,7 @@ func ClassifyStatement(s Statement) DiskFullClass {
 		CreateTable:       func(*CreateTable) DiskFullClass { return DiskFullRejectClient },
 		DropTable:         func(*DropTable) DiskFullClass { return DiskFullAdmitCatalogDrop },
 		AlterTable:        func(*AlterTable) DiskFullClass { return DiskFullRejectClient },
+		DDLJobPlan:        func(*DDLJobPlan) DiskFullClass { return DiskFullRejectClient },
 		CreateStream:      func(*CreateStream) DiskFullClass { return DiskFullRejectClient },
 		AlterStream:       func(*AlterStream) DiskFullClass { return DiskFullRejectClient },
 		DropStream:        func(*DropStream) DiskFullClass { return DiskFullAdmitCatalogDrop },

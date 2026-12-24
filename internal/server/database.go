@@ -291,23 +291,29 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 	return res, nil
 }
 
-// StartJob checks the statement of the request, START JOB [CROSS TENANT]
-// <statement>, on the shard that its first keywords and the tenant ID of
-// the request decide. This server runs no job, so a statement that passes
-// the checks fails with UNIMPLEMENTED.
+// StartJob registers the job of the statement of the request, START JOB
+// [CROSS TENANT] <statement>, on the shard that its first keywords and the
+// tenant ID of the request decide. A dry run validates the statement,
+// privileges, limits, and table slot without committing and returns an empty
+// job_id. For Meta Shard jobs, the response header carries
+// x-osmia-catalog-version. Unbuilt DDL/DML job forms fail with UNIMPLEMENTED.
 func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobRequest) (*osmiav1.StartJobResponse, error) {
 	tag, err := parseRequestTag(req.GetTag(), "StartJobRequest")
 	if err != nil {
 		return nil, err
 	}
-	if req.GetDryRun() {
-		return nil, unbuilt("dry_run", "StartJobRequest")
-	}
 	fence, err := fenceDigest(req.GetFenceToken(), req.GetTenant(), "StartJobRequest")
 	if err != nil {
 		return nil, err
 	}
-	if _, err := idempotency.ParseKey(req.GetIdempotencyKey(), req.GetIdempotencyTtl(), "StartJobRequest"); err != nil {
+	if req.GetDryRun() {
+		if err := refuseKeyed(req.GetIdempotencyKey() != "" || req.GetIdempotencyTtl() != nil, "dry_run", "StartJobRequest"); err != nil {
+			return nil, err
+		}
+	}
+	var res *osmiav1.StartJobResponse
+	key, err := idempotency.StartJob(req, fence, &res)
+	if err != nil {
 		return nil, err
 	}
 	ps, err := params(req.GetParams(), dberr.Sprintf("the statement"))
@@ -331,7 +337,27 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 	if err != nil {
 		return nil, err
 	}
-	return nil, s.recordIfAuthFailure(l.StartJob(ctx, tn, fence, req.GetSql(), ps, jc))
+	out, meta, err := l.StartJob(ctx, queryprocessor.StartJobRequest{
+		Tenant: tn,
+		Fence:  fence,
+		SQL:    req.GetSql(),
+		Key:    key,
+		DryRun: req.GetDryRun(),
+		Cap:    jc,
+		SetResult: func(jobID string) {
+			res = &osmiav1.StartJobResponse{JobId: jobID}
+		},
+	}, ps)
+	if err != nil {
+		return nil, s.recordIfAuthFailure(err)
+	}
+	if res == nil {
+		res = &osmiav1.StartJobResponse{JobId: out.JobID, Replayed: out.Replayed}
+	}
+	if meta.CatalogVersion > 0 {
+		setCatalogVersionHeader(ctx, meta.CatalogVersion)
+	}
+	return res, nil
 }
 
 // ControlJob checks the statement of the request, of the class of job
@@ -630,12 +656,6 @@ func fitResponse(res proto.Message) error {
 			dberr.Field(reasons.MetadataLimit, "response"))
 	}
 	return nil
-}
-
-// unbuilt returns the UNIMPLEMENTED error of the field field of the message
-// message of osmia.v1, whose feature the server does not build.
-func unbuilt(field, message dberr.ConstMsg) error {
-	return dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not build the field %s of %s", dberr.Const(field), dberr.Const(message)))
 }
 
 // requestTenant returns the tenant in the field tenant of a request of the

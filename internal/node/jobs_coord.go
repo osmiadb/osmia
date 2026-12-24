@@ -1,0 +1,79 @@
+package node
+
+import (
+	"bytes"
+	"context"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/node/internal/jobrunner"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+)
+
+func newJobRunnerShell(n *Node) *jobrunner.Runner {
+	dataIDs := make([]ids.ShardID, len(n.dataShards))
+	for i, sh := range n.dataShards {
+		dataIDs[i] = sh.id
+	}
+	return jobrunner.New(n.o.Executor, dataIDs, n.stopOnFailure)
+}
+
+func jobRunnerConfig(n *Node, metaProc *queryprocessor.Processor) jobrunner.Config {
+	coord := queryprocessor.NewJobCoordinator(metaProc)
+	return jobrunner.Config{
+		SyncAllTo: func(ctx context.Context, version logentry.LSN) error {
+			return n.syncer.SyncAllTo(ctx, version)
+		},
+		MetaLeading: func() bool { return n.meta.currentAdj() != nil },
+		ShardLeading: func(shardID ids.ShardID) bool {
+			sh := n.byID[shardID]
+			return sh != nil && sh.currentAdj() != nil
+		},
+		IsBackgroundPaused:       coord.IsBackgroundPaused,
+		IsDiskFull:               n.diskMon.IsDiskFull,
+		ForegroundCount:          coord.ForegroundCount,
+		ListMetaDDLJobs:          coord.ListMetaDDLJobs,
+		ListShardPendingAddIndex: coord.ListShardPendingAddIndex,
+		ReadShardProgress:        coord.ReadShardProgress,
+		SweepOrphanProgress:      coord.SweepOrphanProgress,
+		PromoteDDLJob:            coord.PromoteDDLJob,
+		FinalizeDDLJob:           coord.FinalizeDDLJob,
+		FailDDLJob:               coord.FailDDLJob,
+		UpdateJobProgress:        coord.UpdateJobProgress,
+		ExecuteAddIndexChunk:     coord.ExecuteAddIndexChunk,
+	}
+}
+
+func closeJobs(r *jobrunner.Runner) error {
+	if r == nil {
+		return nil
+	}
+	return r.Close()
+}
+
+func touchesJobOrControl(m logentry.Mutation) bool {
+	var key []byte
+	switch m := m.(type) {
+	case logentry.TablePut:
+		key = m.Key
+	case logentry.TableDelete:
+		key = m.Key
+	default:
+		return false
+	}
+	return bytes.HasPrefix(key, keys.Job.Tag()) || bytes.HasPrefix(key, keys.ControlState.Tag())
+}
+
+func touchesControlState(m logentry.Mutation) bool {
+	var key []byte
+	switch m := m.(type) {
+	case logentry.TablePut:
+		key = m.Key
+	case logentry.TableDelete:
+		key = m.Key
+	default:
+		return false
+	}
+	return bytes.HasPrefix(key, keys.ControlState.Tag())
+}

@@ -1,0 +1,434 @@
+package jobrunner
+
+import (
+	"context"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+)
+
+func testJobID(b byte) ids.JobID {
+	var raw [ids.JobIDSize]byte
+	raw[15] = b
+	id, err := ids.JobIDFromBytes(raw[:])
+	if err != nil {
+		panic(err)
+	}
+	return id
+}
+
+type fakeHarness struct {
+	mu                 sync.Mutex
+	dataShards         []ids.ShardID
+	metaLeading        bool
+	shardLeading       map[ids.ShardID]bool
+	paused             bool
+	diskFull           bool
+	foreground         map[ids.ShardID]int
+	jobs               []queryprocessor.MetaDDLJob
+	tasks              map[ids.ShardID][]queryprocessor.PendingAddIndexTask
+	progress           map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress
+	syncCalls          []logentry.LSN
+	events             []string
+	promoteCalls       int
+	finalizeCalls      int
+	failCalls          []reasons.Error
+	sweeps             map[ids.ShardID]int
+	chunkArgs          []chunkCall
+	chunkFn            func(shardID ids.ShardID, task queryprocessor.PendingAddIndexTask, maxRows int, useAlone bool) queryprocessor.ChunkOutcome
+	promoteCatalogLSN  logentry.LSN
+	finalizeCatalogLSN logentry.LSN
+}
+
+type chunkCall struct {
+	shardID  ids.ShardID
+	jobID    ids.JobID
+	maxRows  int
+	useAlone bool
+}
+
+func newFakeHarness() *fakeHarness {
+	shards := []ids.ShardID{shardmap.GlobalID, "shard_1", "shard_2"}
+	leading := map[ids.ShardID]bool{}
+	for _, s := range shards {
+		leading[s] = true
+	}
+	return &fakeHarness{
+		dataShards:         shards,
+		metaLeading:        true,
+		shardLeading:       leading,
+		foreground:         map[ids.ShardID]int{},
+		tasks:              map[ids.ShardID][]queryprocessor.PendingAddIndexTask{},
+		progress:           map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress{},
+		sweeps:             map[ids.ShardID]int{},
+		promoteCatalogLSN:  12,
+		finalizeCatalogLSN: 20,
+	}
+}
+
+func (f *fakeHarness) runner(t *testing.T, v *clock.Virtual) (*Runner, Config) {
+	t.Helper()
+	ex := backgroundtest.New(t, v)
+	r := New(ex, f.dataShards, func(err error) { t.Errorf("unexpected fatal stop: %v", err) })
+	cfg := Config{
+		SyncAllTo: func(_ context.Context, ver logentry.LSN) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.syncCalls = append(f.syncCalls, ver)
+			f.events = append(f.events, "sync")
+			return nil
+		},
+		MetaLeading: func() bool {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.metaLeading
+		},
+		ShardLeading: func(sid ids.ShardID) bool {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.shardLeading[sid]
+		},
+		IsBackgroundPaused: func(context.Context) (bool, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.paused, nil
+		},
+		IsDiskFull: func() bool {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.diskFull
+		},
+		ForegroundCount: func(sid ids.ShardID) int {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.foreground[sid]
+		},
+		ListMetaDDLJobs: func(context.Context) ([]queryprocessor.MetaDDLJob, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return slices.Clone(f.jobs), nil
+		},
+		ListShardPendingAddIndex: func(_ context.Context, sid ids.ShardID) ([]queryprocessor.PendingAddIndexTask, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return slices.Clone(f.tasks[sid]), nil
+		},
+		ReadShardProgress: func(_ context.Context, sid ids.ShardID, _ ids.TenantTypeID, jid ids.JobID) (jobfmt.JobProgress, bool, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			p, ok := f.progress[sid][jid]
+			return p, ok, nil
+		},
+		SweepOrphanProgress: func(_ context.Context, sid ids.ShardID) (int, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.sweeps[sid]++
+			return 0, nil
+		},
+		PromoteDDLJob: func(_ context.Context, jid ids.JobID, _ ids.ObjectID, _ catalog.SchemaStage) (queryprocessor.StageTransitionResult, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.promoteCalls++
+			f.events = append(f.events, "promote")
+			for i := range f.jobs {
+				if f.jobs[i].Record.ID == jid {
+					h, _ := f.jobs[i].Header.Get()
+					h.Stage = catalog.StageWriteOnly
+					f.jobs[i].Header = opt.Some(h)
+					f.jobs[i].MetaCatalogVersion = f.promoteCatalogLSN
+				}
+			}
+			return queryprocessor.StageTransitionResult{CatalogVersion: f.promoteCatalogLSN}, nil
+		},
+		FinalizeDDLJob: func(_ context.Context, jid ids.JobID, _ ids.ObjectID, _ uint64) (queryprocessor.StageTransitionResult, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.finalizeCalls++
+			f.events = append(f.events, "finalize")
+			for i := range f.jobs {
+				if f.jobs[i].Record.ID == jid {
+					f.jobs[i].Record.Status = jobfmt.StatusSucceeded{FinishedAt: 1}
+					f.jobs[i].Header = opt.None[catalog.PendingDDLHeader]()
+				}
+			}
+			return queryprocessor.StageTransitionResult{CatalogVersion: f.finalizeCatalogLSN, Done: true}, nil
+		},
+		FailDDLJob: func(_ context.Context, jid ids.JobID, _ ids.ObjectID, reason reasons.Error, _ string) (queryprocessor.StageTransitionResult, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.failCalls = append(f.failCalls, reason)
+			for i := range f.jobs {
+				if f.jobs[i].Record.ID == jid {
+					f.jobs[i].Record.Status = jobfmt.StatusFailed{
+						FinishedAt: opt.Some(ids.EpochMicros(1)),
+						Failure:    jobfmt.JobFailure{Reason: reason, Message: "failed"},
+					}
+				}
+			}
+			return queryprocessor.StageTransitionResult{Done: true}, nil
+		},
+		UpdateJobProgress: func(context.Context, ids.JobID, uint64) error { return nil },
+		ExecuteAddIndexChunk: func(_ context.Context, sid ids.ShardID, task queryprocessor.PendingAddIndexTask, _ jobfmt.JobOwner, maxRows int, useAlone bool) (queryprocessor.ChunkOutcome, error) {
+			f.mu.Lock()
+			f.chunkArgs = append(f.chunkArgs, chunkCall{shardID: sid, jobID: task.JobID, maxRows: maxRows, useAlone: useAlone})
+			fn := f.chunkFn
+			f.mu.Unlock()
+			if fn != nil {
+				return fn(sid, task, maxRows, useAlone), nil
+			}
+			return queryprocessor.ChunkAdvanced{ProcessedRows: 1, Done: true}, nil
+		},
+	}
+	t.Cleanup(func() {
+		if err := r.Close(); err != nil {
+			t.Errorf("close runner: %v", err)
+		}
+	})
+	return r, cfg
+}
+
+func makeMetaJob(jid ids.JobID, hasTenant bool, stage catalog.SchemaStage, paused bool, metaVer logentry.LSN) queryprocessor.MetaDDLJob {
+	return queryprocessor.MetaDDLJob{
+		Record: jobfmt.JobRecord{
+			ID:            jid,
+			Statement:     "START JOB ALTER TABLE t ADD INDEX (k)",
+			Status:        jobfmt.StatusRunning{},
+			ProcessedRows: 0,
+			StartedAt:     0,
+			StopSeq:       0,
+			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+			Spec:          jobfmt.DDLJobSpec{NamespaceID: 1, TableID: 2, CatalogVersion: ids.CatalogVersion(metaVer)},
+		},
+		Spec:               jobfmt.DDLJobSpec{NamespaceID: 1, TableID: 2, CatalogVersion: ids.CatalogVersion(metaVer)},
+		MetaCatalogVersion: metaVer,
+		HasTenant:          hasTenant,
+		Header:             opt.Some(catalog.PendingDDLHeader{JobID: jid, Stage: stage, StopSeq: 1, Paused: paused}),
+	}
+}
+
+func TestMetaDriverSkipsPausedHeaders(t *testing.T) {
+	v := clock.NewVirtual(clock.Real{})
+	f := newFakeHarness()
+	j1, j2 := testJobID(1), testJobID(2)
+	f.jobs = []queryprocessor.MetaDDLJob{
+		makeMetaJob(j1, false, catalog.StageDeleteOnly, true, 10),
+		makeMetaJob(j2, false, catalog.StageWriteOnly, true, 11),
+	}
+	f.progress[shardmap.GlobalID] = map[ids.JobID]jobfmt.JobProgress{
+		j2: {JobID: j2, StopSeq: 1, ProcessedRows: 5, Cursor: jobfmt.CursorBucketDone{ThroughBucket: keyspace.BucketCount - 1}},
+	}
+	r, cfg := f.runner(t, v)
+	r.Start(cfg)
+	r.executor.RunUntilQuiet()
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.promoteCalls != 0 {
+		t.Fatalf("PromoteDDLJob called %d times on paused DELETE_ONLY header, want 0", f.promoteCalls)
+	}
+	if f.finalizeCalls != 0 {
+		t.Fatalf("FinalizeDDLJob called %d times on paused WRITE_ONLY header, want 0", f.finalizeCalls)
+	}
+}
+
+func TestMetaDriverSyncAllToBarrierAndShardOwnership(t *testing.T) {
+	v := clock.NewVirtual(clock.Real{})
+	f := newFakeHarness()
+	jid := testJobID(1)
+	f.jobs = []queryprocessor.MetaDDLJob{
+		makeMetaJob(jid, true, catalog.StageDeleteOnly, false, 10),
+	}
+	r, cfg := f.runner(t, v)
+	if got := r.owningShards(makeMetaJob(jid, false, catalog.StageWriteOnly, false, 10)); !slices.Equal(got, []ids.ShardID{shardmap.GlobalID}) {
+		t.Fatalf("global owningShards = %v, want [global]", got)
+	}
+	if got := r.owningShards(makeMetaJob(jid, true, catalog.StageWriteOnly, false, 10)); !slices.Equal(got, []ids.ShardID{"shard_1", "shard_2"}) {
+		t.Fatalf("tenant owningShards = %v, want [shard_1 shard_2]", got)
+	}
+
+	r.Start(cfg)
+	r.executor.RunUntilQuiet()
+	f.mu.Lock()
+	if f.promoteCalls != 1 || len(f.syncCalls) < 2 || f.syncCalls[0] != 10 || f.syncCalls[1] != 12 {
+		f.mu.Unlock()
+		t.Fatalf("after DELETE_ONLY: promotes=%d syncs=%v events=%v, want promote=1 syncs starting with [10 12]", f.promoteCalls, f.syncCalls, f.events)
+	}
+	if !slices.Equal(f.events[:3], []string{"sync", "promote", "sync"}) {
+		f.mu.Unlock()
+		t.Fatalf("barrier order = %v, want [sync promote sync ...]", f.events)
+	}
+	f.progress["shard_1"] = map[ids.JobID]jobfmt.JobProgress{
+		jid: {JobID: jid, StopSeq: 1, ProcessedRows: 3, Cursor: jobfmt.CursorBucketDone{ThroughBucket: keyspace.BucketCount - 1}},
+	}
+	f.progress["shard_2"] = map[ids.JobID]jobfmt.JobProgress{
+		jid: {JobID: jid, StopSeq: 1, ProcessedRows: 4, Cursor: jobfmt.CursorBucketDone{ThroughBucket: keyspace.BucketCount - 1}},
+	}
+	f.mu.Unlock()
+
+	r.WakeMeta()
+	r.executor.RunUntilQuiet()
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.finalizeCalls != 1 || f.syncCalls[len(f.syncCalls)-1] != 20 {
+		t.Fatalf("after WRITE_ONLY done: finalizes=%d syncs=%v, want finalize=1 and trailing sync 20", f.finalizeCalls, f.syncCalls)
+	}
+}
+
+func TestShardWorkerRoundRobinHalvingAloneAndReset(t *testing.T) {
+	v := clock.NewVirtual(clock.Real{})
+	f := newFakeHarness()
+	j1, j2 := testJobID(1), testJobID(2)
+	f.jobs = []queryprocessor.MetaDDLJob{
+		makeMetaJob(j1, false, catalog.StageWriteOnly, false, 10),
+		makeMetaJob(j2, false, catalog.StageWriteOnly, false, 10),
+	}
+	t1 := queryprocessor.PendingAddIndexTask{TableID: 2, JobID: j1, IndexID: 1, Expected: catalog.PendingDDLHeader{JobID: j1, Stage: catalog.StageWriteOnly, StopSeq: 1}}
+	t2 := queryprocessor.PendingAddIndexTask{TableID: 3, JobID: j2, IndexID: 1, Expected: catalog.PendingDDLHeader{JobID: j2, Stage: catalog.StageWriteOnly, StopSeq: 1}}
+	f.tasks[shardmap.GlobalID] = []queryprocessor.PendingAddIndexTask{t1, t2}
+
+	step := 0
+	f.chunkFn = func(_ ids.ShardID, task queryprocessor.PendingAddIndexTask, maxRows int, useAlone bool) queryprocessor.ChunkOutcome {
+		if task.JobID == j1 {
+			step++
+			if !useAlone {
+				return queryprocessor.ChunkConflict{LastLSN: 5}
+			}
+			return queryprocessor.ChunkAdvanced{ProcessedRows: 1, Done: false}
+		}
+		return queryprocessor.ChunkAdvanced{ProcessedRows: 1, Done: true}
+	}
+	r, cfg := f.runner(t, v)
+	r.Start(cfg)
+	// Run enough virtual time to drive j1 down to maxRows=1, hit alone, and reset.
+	backgroundtest.RunFor(t, r.executor, v, 5*time.Second)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var j1Rows []int
+	var sawAlone, sawReset bool
+	for _, call := range f.chunkArgs {
+		if call.jobID != j1 {
+			continue
+		}
+		j1Rows = append(j1Rows, call.maxRows)
+		if call.useAlone {
+			sawAlone = true
+		} else if sawAlone && call.maxRows == queryprocessor.BackfillMaxRows {
+			sawReset = true
+			break
+		}
+	}
+	if len(j1Rows) < 12 || j1Rows[0] != 1024 || j1Rows[1] != 512 || !sawAlone || !sawReset {
+		t.Fatalf("j1 chunk progression = %v sawAlone=%v sawReset=%v, want halving 1024->512->...->1, alone, then reset to 1024", j1Rows, sawAlone, sawReset)
+	}
+	var j2Count int
+	for _, call := range f.chunkArgs {
+		if call.jobID == j2 {
+			j2Count++
+		}
+	}
+	if j2Count == 0 {
+		t.Fatalf("round-robin starved j2: args=%v", f.chunkArgs)
+	}
+}
+
+func TestBackgroundPausedSilentQuiescenceAndOrphanSweep(t *testing.T) {
+	v := clock.NewVirtual(clock.Real{})
+	f := newFakeHarness()
+	jid := testJobID(1)
+	f.paused = true
+	f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(jid, false, catalog.StageDeleteOnly, false, 10)}
+	r, cfg := f.runner(t, v)
+	r.Start(cfg)
+	backgroundtest.RunFor(t, r.executor, v, 10*time.Second)
+
+	f.mu.Lock()
+	if f.promoteCalls != 0 || f.sweeps[shardmap.GlobalID] != 0 {
+		f.mu.Unlock()
+		t.Fatalf("paused runner acted: promotes=%d sweeps=%v", f.promoteCalls, f.sweeps)
+	}
+	f.paused = false
+	f.mu.Unlock()
+
+	r.WakeAll()
+	r.executor.RunUntilQuiet()
+
+	f.mu.Lock()
+	if f.sweeps[shardmap.GlobalID] != 1 || f.promoteCalls != 1 {
+		f.mu.Unlock()
+		t.Fatalf("after resume: sweeps=%v promotes=%d, want sweep=1 promote=1", f.sweeps, f.promoteCalls)
+	}
+	f.mu.Unlock()
+
+	// Plain wake does not re-sweep; leader-change wake (sweepOrphans=true) does.
+	r.WakeShard(shardmap.GlobalID, false)
+	r.executor.RunUntilQuiet()
+	f.mu.Lock()
+	if f.sweeps[shardmap.GlobalID] != 1 {
+		f.mu.Unlock()
+		t.Fatalf("plain wake re-swept: sweeps=%v", f.sweeps)
+	}
+	f.mu.Unlock()
+
+	r.WakeShard(shardmap.GlobalID, true)
+	r.executor.RunUntilQuiet()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sweeps[shardmap.GlobalID] != 2 {
+		t.Fatalf("leader-change wake did not re-sweep: sweeps=%v", f.sweeps)
+	}
+}
+
+func TestDiskFullAutoWaitAndForegroundYieldAndFailure(t *testing.T) {
+	v := clock.NewVirtual(clock.Real{})
+	f := newFakeHarness()
+	jid := testJobID(1)
+	f.diskFull = true
+	f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(jid, false, catalog.StageDeleteOnly, false, 10)}
+	r, cfg := f.runner(t, v)
+	r.Start(cfg)
+	backgroundtest.RunFor(t, r.executor, v, 10*time.Second)
+
+	f.mu.Lock()
+	if f.promoteCalls != 0 || len(f.failCalls) != 0 {
+		f.mu.Unlock()
+		t.Fatalf("DISK_FULL did not wait silently: promotes=%d fails=%v", f.promoteCalls, f.failCalls)
+	}
+	f.diskFull = false
+	f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(jid, false, catalog.StageWriteOnly, false, 10)}
+	f.tasks[shardmap.GlobalID] = []queryprocessor.PendingAddIndexTask{
+		{TableID: 2, JobID: jid, IndexID: 1, Expected: catalog.PendingDDLHeader{JobID: jid, Stage: catalog.StageWriteOnly, StopSeq: 1}},
+	}
+	f.foreground[shardmap.GlobalID] = 1
+	f.chunkFn = func(ids.ShardID, queryprocessor.PendingAddIndexTask, int, bool) queryprocessor.ChunkOutcome {
+		return queryprocessor.ChunkFailed{Reason: reasons.PermissionDenied, Message: "revoked"}
+	}
+	f.mu.Unlock()
+
+	r.WakeAll()
+	// Bounded foreground yield proceeds even while foreground count remains > 0.
+	backgroundtest.RunFor(t, r.executor, v, time.Second)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.chunkArgs) != 1 {
+		t.Fatalf("expected bounded foreground yield to run 1 chunk, got %d", len(f.chunkArgs))
+	}
+	if len(f.failCalls) != 1 || f.failCalls[0] != reasons.PermissionDenied {
+		t.Fatalf("ChunkFailed failCalls = %v, want [PERMISSION_DENIED]", f.failCalls)
+	}
+}

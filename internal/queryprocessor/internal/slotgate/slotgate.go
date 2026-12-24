@@ -164,6 +164,13 @@ func (g *Gate) beginBypassLocked() (func(), bool, error) {
 	}, atCapacity, nil
 }
 
+// Counted returns the number of active counted foreground slots.
+func (g *Gate) Counted() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.counted
+}
+
 // StartDrain marks the gate draining so subsequent Begin and BeginSlot calls
 // fail with LEADER_UNAVAILABLE.
 func (g *Gate) StartDrain() {

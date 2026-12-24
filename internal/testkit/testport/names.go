@@ -25,6 +25,7 @@ const (
 	BatchHoldAll       = "batch_hold_all"
 	OutboxAckHold      = "outbox_ack_hold"
 	DiskSpace          = "disk_space"
+	CommitApplyHold    = "commit_apply_hold"
 
 	// The network faults.
 	BackupDestinationUnreachable = "backup_destination_unreachable"
@@ -182,4 +183,6 @@ const (
 	JWTKeyRotatedOnUnknownKid      = "jwt_key_rotated_on_unknown_kid"
 	JWTStreamEvictedOnIssuerChange = "jwt_stream_evicted_on_issuer_change"
 	JWTTenantBoundFenced           = "jwt_tenant_bound_fenced"
+	QueryKilled                    = "query_killed"
+	QuerySlotBypassed              = "query_slot_bypassed"
 )

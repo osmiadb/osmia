@@ -135,18 +135,33 @@ func (g *Gate) BeginSlot(mode Admission) (func(), error) {
 			g.notifyIdleLocked()
 		}, nil
 	case Bypass:
-		if g.draining {
-			return nil, dberr.New(reasons.LeaderUnavailable, "the server is stopping, and starts no new transaction or query")
-		}
-		g.bypass++
-		return func() {
-			g.mu.Lock()
-			defer g.mu.Unlock()
-			g.bypass--
-			g.notifyIdleLocked()
-		}, nil
+		release, _, err := g.beginBypassLocked()
+		return release, err
 	}
 	return nil, dberr.Internal(fmt.Errorf("invalid slotgate admission mode %d", mode))
+}
+
+// BeginBypass acquires an anonymous slot bypassing MaxInProgress while still
+// honoring drain, and reports whether counted slots were at or above
+// MaxInProgress at admission time.
+func (g *Gate) BeginBypass() (release func(), atCapacity bool, err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.beginBypassLocked()
+}
+
+func (g *Gate) beginBypassLocked() (func(), bool, error) {
+	if g.draining {
+		return nil, false, dberr.New(reasons.LeaderUnavailable, "the server is stopping, and starts no new transaction or query")
+	}
+	atCapacity := g.counted >= MaxInProgress
+	g.bypass++
+	return func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.bypass--
+		g.notifyIdleLocked()
+	}, atCapacity, nil
 }
 
 // StartDrain marks the gate draining so subsequent Begin and BeginSlot calls

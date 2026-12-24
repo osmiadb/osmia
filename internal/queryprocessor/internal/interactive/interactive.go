@@ -73,6 +73,7 @@ type AuditEntry struct {
 	TenantType opt.Val[dberr.Ident]
 	ShardID    opt.Val[ids.ShardID]
 	Count      opt.Val[uint64]
+	QueryID    opt.Val[ids.QueryID]
 }
 
 // ReplayAuthOutcome is the sealed outcome of verifying a caller against a
@@ -237,6 +238,14 @@ type Deps[S any] struct {
 	DiskFull          func() bool
 	RunStep           func(tx *txn.Tx, absStmtNum int, s S, readOnly bool, hooks StepHooks) (exec.Result, error)
 	TxCommitted       func()
+	// OnIdle runs when the session enters IDLE waiting for the next client
+	// message, retaining any previously recorded statement.
+	OnIdle func()
+	// OnRunning runs when the session resumes active execution (Execute or commit).
+	OnRunning func()
+	// OnEnd runs once when the session ends with its terminal error (nil for
+	// clean commit or rollback).
+	OnEnd func(err error)
 }
 
 // Begin holds the shard-local inputs needed to start one interactive session.
@@ -344,8 +353,11 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 		}
 	}
 	deps.Snapshots.Watch(s.Entry(), snapshots.HolderTransaction, it.expire)
-	stop := context.AfterFunc(ctx, func() { it.abort(ctx.Err()) })
+	stop := context.AfterFunc(ctx, func() { it.abort(context.Cause(ctx)) })
 	defer stop()
+	if deps.OnIdle != nil {
+		deps.OnIdle()
+	}
 	end, err := run(it)
 	switch {
 	case err != nil:
@@ -426,6 +438,9 @@ func (it *Session[S]) Execute(s S) (exec.Result, error) {
 	if it.tx == nil {
 		return exec.Result{}, it.err
 	}
+	if it.deps.OnRunning != nil {
+		it.deps.OnRunning()
+	}
 	absStmtNum := it.steps
 	it.steps++
 	res, err := it.deps.RunStep(it.tx, absStmtNum, s, it.readOnly, it.stepHooks(absStmtNum))
@@ -433,8 +448,12 @@ func (it *Session[S]) Execute(s S) (exec.Result, error) {
 		err = it.deps.Saver.SaveNumbers(it.ctx, saves)
 	}
 	if err != nil {
+		err = preserveKillCause(it.ctx, err)
 		it.end(err)
 		return exec.Result{}, it.err
+	}
+	if it.deps.OnIdle != nil {
+		it.deps.OnIdle()
 	}
 	return res, nil
 }
@@ -562,6 +581,9 @@ func (it *Session[S]) commit(ctx context.Context) error {
 	if it.tx == nil {
 		return it.err
 	}
+	if it.deps.OnRunning != nil {
+		it.deps.OnRunning()
+	}
 	if d, denied := it.admission.(admitDenied); denied {
 		it.admission = admitOwn{}
 		it.end(d.err)
@@ -621,6 +643,7 @@ func (it *Session[S]) commit(ctx context.Context) error {
 		err = it.deps.CommitTx(ctx, tx, policy, ca)
 	}
 	if err != nil {
+		err = preserveKillCause(it.ctx, err)
 		it.end(err)
 		return it.err
 	}
@@ -647,7 +670,7 @@ func (it *Session[S]) fail(err error) error {
 	if it.tx == nil {
 		return err
 	}
-	it.end(err)
+	it.end(preserveKillCause(it.ctx, err))
 	return it.err
 }
 
@@ -674,6 +697,25 @@ func (it *Session[S]) end(err error) {
 	}
 	it.tx, it.err = nil, err
 	it.deps.Slots.End(it.deps.Kind)
+	if it.deps.OnEnd != nil {
+		if errors.Is(err, errEnded) {
+			it.deps.OnEnd(nil)
+		} else {
+			it.deps.OnEnd(err)
+		}
+	}
+}
+
+// preserveKillCause replaces context.Canceled with context.Cause(ctx) when
+// cancellation carries a non-Canceled cause (such as QUERY_KILLED).
+func preserveKillCause(ctx context.Context, err error) error {
+	if err == nil || !errors.Is(err, context.Canceled) {
+		return err
+	}
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return cause
+	}
+	return err
 }
 
 type keyOfInteractive struct {

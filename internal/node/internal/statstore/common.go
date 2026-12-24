@@ -35,11 +35,6 @@ type retiredFlush[K comparable, V any] struct {
 	deltas     map[K]V
 }
 
-type termState[T any] interface {
-	*T
-	base() *termBase
-}
-
 type termBase struct {
 	id             termID
 	loaded         bool
@@ -164,12 +159,12 @@ func (b *termBase) hasEvictableLocked(curPeriod ids.StatsPeriodStart) bool {
 	return b.computeEvictionTargetLocked(curPeriod).IsSome()
 }
 
-type shardCore[T any, PT termState[T], K comparable, V any] struct {
-	cfg            ShardConfig
-	clk            clock.Clock
-	diskState      func() diskmon.TransitionGen
-	waitStoppedMsg string
-	termEndedMsg   string
+type shardCore[T any, K comparable, V any] struct {
+	cfg       ShardConfig
+	clk       clock.Clock
+	diskState func() diskmon.TransitionGen
+	isTenant  bool
+	baseOf    func(*T) *termBase
 
 	mu          sync.Mutex
 	disk        diskmon.TransitionGen
@@ -181,7 +176,7 @@ type shardCore[T any, PT termState[T], K comparable, V any] struct {
 	readers     []readerPin
 }
 
-func (s *shardCore[T, PT, K, V]) observeDiskLocked(gen diskmon.TransitionGen) bool {
+func (s *shardCore[T, K, V]) observeDiskLocked(gen diskmon.TransitionGen) bool {
 	if gen <= s.disk {
 		return false
 	}
@@ -189,7 +184,7 @@ func (s *shardCore[T, PT, K, V]) observeDiskLocked(gen diskmon.TransitionGen) bo
 	return true
 }
 
-func (s *shardCore[T, PT, K, V]) withTerm(fn func(*T)) bool {
+func (s *shardCore[T, K, V]) withTerm(fn func(*T)) bool {
 	t, ok := s.term.Get()
 	if !ok {
 		return false
@@ -199,9 +194,9 @@ func (s *shardCore[T, PT, K, V]) withTerm(fn func(*T)) bool {
 	return true
 }
 
-func (s *shardCore[T, PT, K, V]) withTermID(tid termID, fn func(*T)) bool {
+func (s *shardCore[T, K, V]) withTermID(tid termID, fn func(*T)) bool {
 	t, ok := s.term.Get()
-	if !ok || PT(&t).base().id != tid {
+	if !ok || s.baseOf(&t).id != tid {
 		return false
 	}
 	fn(&t)
@@ -209,14 +204,14 @@ func (s *shardCore[T, PT, K, V]) withTermID(tid termID, fn func(*T)) bool {
 	return true
 }
 
-func (s *shardCore[T, PT, K, V]) isCurrentTerm(tid termID) bool {
+func (s *shardCore[T, K, V]) isCurrentTerm(tid termID) bool {
 	s.mu.Lock()
 	t, ok := s.term.Get()
 	s.mu.Unlock()
-	return ok && PT(&t).base().id == tid
+	return ok && s.baseOf(&t).id == tid
 }
 
-func (s *shardCore[T, PT, K, V]) now() time.Time {
+func (s *shardCore[T, K, V]) now() time.Time {
 	if s.cfg.LeaderTime != nil {
 		if t := s.cfg.LeaderTime(); !t.IsZero() {
 			return t
@@ -225,17 +220,17 @@ func (s *shardCore[T, PT, K, V]) now() time.Time {
 	return s.clk.Now()
 }
 
-func (s *shardCore[T, PT, K, V]) currentPeriod() ids.StatsPeriodStart {
+func (s *shardCore[T, K, V]) currentPeriod() ids.StatsPeriodStart {
 	return ids.StatsPeriodStartOf(ids.EpochMicrosOf(s.now()))
 }
 
-func (s *shardCore[T, PT, K, V]) onSteppedDown() {
+func (s *shardCore[T, K, V]) onSteppedDown() {
 	s.mu.Lock()
 	s.term = opt.None[T]()
 	s.mu.Unlock()
 }
 
-func (s *shardCore[T, PT, K, V]) onDiskTransition(gen diskmon.TransitionGen, discardFinished func(*T, ids.StatsPeriodStart)) {
+func (s *shardCore[T, K, V]) onDiskTransition(gen diskmon.TransitionGen, discardFinished func(*T, ids.StatsPeriodStart)) {
 	curPeriod := s.currentPeriod()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -243,7 +238,7 @@ func (s *shardCore[T, PT, K, V]) onDiskTransition(gen diskmon.TransitionGen, dis
 		return
 	}
 	s.withTerm(func(t *T) {
-		b := PT(t).base()
+		b := s.baseOf(t)
 		if gen.Full() {
 			b.noteDiskFullLocked(curPeriod)
 			discardFinished(t, curPeriod)
@@ -256,7 +251,7 @@ func (s *shardCore[T, PT, K, V]) onDiskTransition(gen diskmon.TransitionGen, dis
 	})
 }
 
-func (s *shardCore[T, PT, K, V]) pruneRetiredLocked(applied logentry.LSN) {
+func (s *shardCore[T, K, V]) pruneRetiredLocked(applied logentry.LSN) {
 	if len(s.retired) == 0 {
 		return
 	}
@@ -271,11 +266,11 @@ func (s *shardCore[T, PT, K, V]) pruneRetiredLocked(applied logentry.LSN) {
 	})
 }
 
-func (s *shardCore[T, PT, K, V]) nextAfterFlush(tid termID, nextTick background.Next, hasMore func(*T) bool) background.Next {
+func (s *shardCore[T, K, V]) nextAfterFlush(tid termID, nextTick background.Next, hasMore func(*T) bool) background.Next {
 	s.mu.Lock()
 	var more bool
-	if t, ok := s.term.Get(); ok && PT(&t).base().id == tid {
-		more = hasMore(&t) || PT(&t).base().needEvict
+	if t, ok := s.term.Get(); ok && s.baseOf(&t).id == tid {
+		more = hasMore(&t) || s.baseOf(&t).needEvict
 	}
 	s.mu.Unlock()
 	if more {
@@ -284,7 +279,7 @@ func (s *shardCore[T, PT, K, V]) nextAfterFlush(tid termID, nextTick background.
 	return nextTick
 }
 
-func (s *shardCore[T, PT, K, V]) waitApplied(ctx context.Context, lsn logentry.LSN) error {
+func (s *shardCore[T, K, V]) waitApplied(ctx context.Context, lsn logentry.LSN) error {
 	var stopped <-chan struct{}
 	if s.cfg.Stopped != nil {
 		stopped = s.cfg.Stopped()
@@ -293,17 +288,23 @@ func (s *shardCore[T, PT, K, V]) waitApplied(ctx context.Context, lsn logentry.L
 	case <-s.cfg.WaitApplied(lsn):
 		return nil
 	case <-stopped:
-		return dberr.New(reasons.CommitResultUnknown, s.waitStoppedMsg)
+		if s.isTenant {
+			return dberr.New(reasons.CommitResultUnknown, "the shard stopped while waiting for a tenant_stats commit to apply")
+		}
+		return dberr.New(reasons.CommitResultUnknown, "the shard stopped while waiting for a statement_stats commit to apply")
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-func (s *shardCore[T, PT, K, V]) commitOps(ctx context.Context, tid termID, snapLSN, catVer logentry.LSN, reads, writes []commitrequest.Range, muts []logentry.Mutation) (aborted bool, err error) {
+func (s *shardCore[T, K, V]) commitOps(ctx context.Context, tid termID, snapLSN, catVer logentry.LSN, reads, writes []commitrequest.Range, muts []logentry.Mutation) (aborted bool, err error) {
 	_, err = (shardcommit.Committer{
 		Leading: func() (shardcommit.Leader, error) {
 			if !s.isCurrentTerm(tid) {
-				return nil, dberr.New(reasons.LeaderUnavailable, s.termEndedMsg)
+				if s.isTenant {
+					return nil, dberr.New(reasons.LeaderUnavailable, "the tenant_stats leadership term ended")
+				}
+				return nil, dberr.New(reasons.LeaderUnavailable, "the statement_stats leadership term ended")
 			}
 			return s.cfg.Leading()
 		},
@@ -335,7 +336,7 @@ func (s *shardCore[T, PT, K, V]) commitOps(ctx context.Context, tid termID, snap
 	return aborted, err
 }
 
-func (s *shardCore[T, PT, K, V]) handleFlushFailure(ctx context.Context, tid termID, fid flushID, aborted bool, err error, nextTick background.Next, mergeBack func(tid termID, fid flushID, curPeriod ids.StatsPeriodStart, errIsDiskFull bool) bool) (background.Next, error) {
+func (s *shardCore[T, K, V]) handleFlushFailure(ctx context.Context, tid termID, fid flushID, aborted bool, err error, nextTick background.Next, mergeBack func(tid termID, fid flushID, curPeriod ids.StatsPeriodStart, errIsDiskFull bool) bool) (background.Next, error) {
 	curPeriod := s.currentPeriod()
 	errIsDiskFull := false
 	if !aborted {
@@ -361,7 +362,7 @@ func (s *shardCore[T, PT, K, V]) handleFlushFailure(ctx context.Context, tid ter
 	return background.Next{More: true}, nil
 }
 
-func (s *shardCore[T, PT, K, V]) handleEvictErr(ctx context.Context, aborted bool, err error, nextTick background.Next) (background.Next, error) {
+func (s *shardCore[T, K, V]) handleEvictErr(ctx context.Context, aborted bool, err error, nextTick background.Next) (background.Next, error) {
 	if aborted {
 		return background.Next{More: true}, nil
 	}
@@ -384,7 +385,7 @@ type flushStepHooks[T any] struct {
 	evict          func(ctx context.Context, tid termID, nextTick background.Next) (background.Next, error)
 }
 
-func (s *shardCore[T, PT, K, V]) runFlushStep(ctx context.Context, hooks flushStepHooks[T]) (background.Next, error) {
+func (s *shardCore[T, K, V]) runFlushStep(ctx context.Context, hooks flushStepHooks[T]) (background.Next, error) {
 	now := s.clk.Now()
 	defaultTick := background.Next{At: now.Add(FlushInterval)}
 	s.mu.Lock()
@@ -393,7 +394,7 @@ func (s *shardCore[T, PT, K, V]) runFlushStep(ctx context.Context, hooks flushSt
 		s.mu.Unlock()
 		return defaultTick, nil
 	}
-	b := PT(&t).base()
+	b := s.baseOf(&t)
 	tid := b.id
 	loaded := b.loaded
 	s.mu.Unlock()
@@ -423,7 +424,7 @@ func (s *shardCore[T, PT, K, V]) runFlushStep(ctx context.Context, hooks flushSt
 	)
 	s.mu.Lock()
 	valid := s.withTermID(tid, func(t *T) {
-		b := PT(t).base()
+		b := s.baseOf(t)
 		if s.disk.Full() {
 			if curPeriod > b.diskFullCut {
 				hooks.discardOld(t, curPeriod)

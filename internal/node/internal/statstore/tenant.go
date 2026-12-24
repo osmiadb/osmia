@@ -120,8 +120,6 @@ type tenantLeaderTerm struct {
 	lastStatsEntryLSN logentry.LSN
 }
 
-func (t *tenantLeaderTerm) base() *termBase { return &t.termBase }
-
 func (t *tenantLeaderTerm) periodSetOf(p ids.StatsPeriodStart) *tenantPeriodSet {
 	ps := t.tenants[p]
 	if ps == nil {
@@ -369,17 +367,17 @@ func (t *tenantLeaderTerm) unsavedBytesLocked() int64 {
 }
 
 type tenantShardState struct {
-	shardCore[tenantLeaderTerm, *tenantLeaderTerm, tenantDeltaKey, keyspace.TenantStatsValue]
+	shardCore[tenantLeaderTerm, tenantDeltaKey, keyspace.TenantStatsValue]
 }
 
 func newTenantShardState(cfg ShardConfig, clk clock.Clock, diskState func() diskmon.TransitionGen) *tenantShardState {
 	return &tenantShardState{
-		shardCore: shardCore[tenantLeaderTerm, *tenantLeaderTerm, tenantDeltaKey, keyspace.TenantStatsValue]{
-			cfg:            cfg,
-			clk:            clk,
-			diskState:      diskState,
-			waitStoppedMsg: "the shard stopped while waiting for a tenant_stats commit to apply",
-			termEndedMsg:   "the tenant_stats leadership term ended",
+		shardCore: shardCore[tenantLeaderTerm, tenantDeltaKey, keyspace.TenantStatsValue]{
+			cfg:       cfg,
+			clk:       clk,
+			diskState: diskState,
+			isTenant:  true,
+			baseOf:    func(t *tenantLeaderTerm) *termBase { return &t.termBase },
 		},
 	}
 }

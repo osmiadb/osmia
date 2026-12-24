@@ -74,8 +74,6 @@ type leaderTerm struct {
 	pairs   map[ids.StatsPeriodStart]*periodPairs
 }
 
-func (t *leaderTerm) base() *termBase { return &t.termBase }
-
 func (t *leaderTerm) periodPairsOf(p ids.StatsPeriodStart) *periodPairs {
 	pp := t.pairs[p]
 	if pp == nil {
@@ -226,7 +224,7 @@ func (t *leaderTerm) unsavedBytesLocked() int64 {
 }
 
 type shardState struct {
-	shardCore[leaderTerm, *leaderTerm, keyspace.StatementStatsKey, keyspace.StatementStatsValue]
+	shardCore[leaderTerm, keyspace.StatementStatsKey, keyspace.StatementStatsValue]
 	tenant *tenantShardState
 }
 
@@ -236,12 +234,12 @@ func newShardState(cfg ShardConfig, clk clock.Clock, diskState func() diskmon.Tr
 		ts = newTenantShardState(cfg, clk, diskState)
 	}
 	return &shardState{
-		shardCore: shardCore[leaderTerm, *leaderTerm, keyspace.StatementStatsKey, keyspace.StatementStatsValue]{
-			cfg:            cfg,
-			clk:            clk,
-			diskState:      diskState,
-			waitStoppedMsg: "the shard stopped while waiting for a statement_stats commit to apply",
-			termEndedMsg:   "the statement_stats leadership term ended",
+		shardCore: shardCore[leaderTerm, keyspace.StatementStatsKey, keyspace.StatementStatsValue]{
+			cfg:       cfg,
+			clk:       clk,
+			diskState: diskState,
+			isTenant:  false,
+			baseOf:    func(t *leaderTerm) *termBase { return &t.termBase },
 		},
 		tenant: ts,
 	}

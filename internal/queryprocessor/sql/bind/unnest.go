@@ -834,9 +834,9 @@ func completedRelation(src *CompletedEvents, at int, alias *syntax.Ident) *relat
 		nameID = dberr.IdentOf(alias)
 		qualifiers = []qualifier{{name: alias.Name}}
 	}
-	// Set schema and object so unknown-column errors report the canonical
-	// catalog column name, without setting events (which would expose links
-	// and payload columns).
+	// schema and object make an unknown-column error name the column under the
+	// canonical catalog object. The links and payload columns of the events are
+	// omitted: a completed event record keeps neither.
 	return &relation{
 		name:       opt.Some(nameID),
 		schema:     src.Schema,

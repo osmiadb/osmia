@@ -48,38 +48,26 @@ type CompletedOwner struct {
 // The set is closed: CompletedTimeRange and CompletedPointRange.
 type CompletedRange interface {
 	completedRange()
-	fenced() FencedSet
 }
 
 // CompletedTimeRange traverses the 0x03 secondary index in
 // (_completed_at, _event_id) order. TimeLower is inclusive and TimeUpper is
-// exclusive.
+// exclusive. Reverse reads the index backwards, and Boundary resumes a
+// key-ordered page.
 type CompletedTimeRange struct {
 	TimeLower, TimeUpper opt.Val[ids.EpochMicros]
-	// Fenced holds the tenants excluded from a CROSS TENANT scan.
-	Fenced FencedSet
+	Reverse              bool
+	Boundary             opt.Val[CompletedBoundary]
 }
 
-func (CompletedTimeRange) completedRange()     {}
-func (r CompletedTimeRange) fenced() FencedSet { return r.Fenced }
+func (CompletedTimeRange) completedRange() {}
 
 // CompletedPointRange performs a single 0x02 primary-record lookup by EventID.
-// TimeLower (inclusive) and TimeUpper (exclusive) filter the matched record.
 type CompletedPointRange struct {
-	EventID              [16]byte
-	TimeLower, TimeUpper opt.Val[ids.EpochMicros]
-	// Fenced holds the tenants excluded from a CROSS TENANT scan.
-	Fenced FencedSet
+	EventID [16]byte
 }
 
-func (CompletedPointRange) completedRange()     {}
-func (r CompletedPointRange) fenced() FencedSet { return r.Fenced }
-
-func (r CompletedPointRange) timeIn(at ids.EpochMicros) bool {
-	lo, hasLo := r.TimeLower.Get()
-	hi, hasHi := r.TimeUpper.Get()
-	return (!hasLo || at >= lo) && (!hasHi || at < hi)
-}
+func (CompletedPointRange) completedRange() {}
 
 // CompletedBoundary is the page-token boundary of a key-ordered
 // completed_events() scan in (_completed_at, _event_id) order.
@@ -89,20 +77,18 @@ type CompletedBoundary struct {
 	Inclusive bool
 }
 
-// CompletedPageOptions configures ScanCompleted pagination and direction.
+// CompletedPageOptions configures ScanCompleted pagination.
 type CompletedPageOptions struct {
-	Reverse   bool
-	Boundary  opt.Val[CompletedBoundary]
 	Paged     bool
 	ScanLimit PageScanLimit
 }
 
 // ScanCompleted reads completed event records for o across the tenant kt (or
-// every non-fenced tenant when every is true, excluding NoTenant). It records
+// every tenant outside fenced when every is true, excluding NoTenant). It records
 // zero OCC reads, passes read bytes through acct.Pass, and adds exact 0x02
 // record bytes (consumerkey.CompletedRecordBytes) via acct.AddScanBytes even
 // when fn or an underlying lookup returns an error.
-func ScanCompleted(tx source.EventScanSource, acct *account.Statement, o CompletedOwner, every bool, kt keyspace.Tenant, rng CompletedRange, opts CompletedPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
+func ScanCompleted(tx source.EventScanSource, acct *account.Statement, o CompletedOwner, every bool, kt keyspace.Tenant, fenced FencedSet, rng CompletedRange, opts CompletedPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
 	if rng == nil {
 		return PageScanResult{}, errors.New("completed_events scan requires a CompletedTimeRange or CompletedPointRange")
 	}
@@ -115,7 +101,7 @@ func ScanCompleted(tx source.EventScanSource, acct *account.Statement, o Complet
 		acct.AddScanBytes(uint64(p.res.ScannedBytes))
 	}()
 	if !every {
-		err := p.tenant(tx, acct, o, kt, rng, opts, fn)
+		err := p.tenant(tx, acct, o, kt, rng, fn)
 		if errors.Is(err, errPageStop) {
 			err = nil
 		}
@@ -146,11 +132,11 @@ func ScanCompleted(tx source.EventScanSource, acct *account.Statement, o Complet
 		if err != nil {
 			return p.res, err
 		}
-		if rng.fenced().Fenced(t) {
+		if fenced.Fenced(t) {
 			from = span.End
 			continue
 		}
-		if err := p.tenant(tx, acct, o, t, rng, opts, fn); err != nil {
+		if err := p.tenant(tx, acct, o, t, rng, fn); err != nil {
 			if errors.Is(err, errPageStop) {
 				break
 			}
@@ -168,7 +154,7 @@ type completedPage struct {
 	res     PageScanResult
 }
 
-func (p *completedPage) tenant(tx source.EventScanSource, acct *account.Statement, o CompletedOwner, kt keyspace.Tenant, rng CompletedRange, opts CompletedPageOptions, fn func(values []types.Value, size int) (PageAction, error)) error {
+func (p *completedPage) tenant(tx source.EventScanSource, acct *account.Statement, o CompletedOwner, kt keyspace.Tenant, rng CompletedRange, fn func(values []types.Value, size int) (PageAction, error)) error {
 	tenantVal, hasTenantCol, err := completedTenantValue(o, kt)
 	if err != nil {
 		return err
@@ -177,14 +163,14 @@ func (p *completedPage) tenant(tx source.EventScanSource, acct *account.Statemen
 	case CompletedPointRange:
 		return p.byEventID(tx, acct, o, kt, r, tenantVal, hasTenantCol, fn)
 	case CompletedTimeRange:
-		return p.byTime(tx, acct, o, kt, r, opts, tenantVal, hasTenantCol, fn)
+		return p.byTime(tx, acct, o, kt, r, tenantVal, hasTenantCol, fn)
 	default:
 		return fmt.Errorf("completed_events scan received unexpected range type %T", rng)
 	}
 }
 
-func (p *completedPage) byTime(tx source.EventScanSource, acct *account.Statement, o CompletedOwner, kt keyspace.Tenant, rng CompletedTimeRange, opts CompletedPageOptions, tenantVal types.Value, hasTenantCol bool, fn func(values []types.Value, size int) (PageAction, error)) error {
-	lower, upper, err := completedTimeBounds(o.ID, kt, rng, opts)
+func (p *completedPage) byTime(tx source.EventScanSource, acct *account.Statement, o CompletedOwner, kt keyspace.Tenant, rng CompletedTimeRange, tenantVal types.Value, hasTenantCol bool, fn func(values []types.Value, size int) (PageAction, error)) error {
+	lower, upper, err := completedTimeBounds(o.ID, kt, rng)
 	if err != nil || bytes.Compare(lower, upper) >= 0 {
 		return err
 	}
@@ -202,7 +188,7 @@ func (p *completedPage) byTime(tx source.EventScanSource, acct *account.Statemen
 		}
 		return p.visitTimeRecord(tx, acct, o, kt, eventID, tenantVal, hasTenantCol, fn)
 	}
-	if opts.Reverse {
+	if rng.Reverse {
 		return tx.LookupRangeReverse(lower, upper, visit)
 	}
 	return tx.LookupRange(lower, upper, visit)
@@ -228,9 +214,6 @@ func (p *completedPage) byEventID(tx source.EventScanSource, acct *account.State
 	}
 	p.scanned++
 	p.res.ScannedBytes += size
-	if !rng.timeIn(rec.CompletedAt) {
-		return nil
-	}
 	return p.emitRecord(rng.EventID, rec, size, tenantVal, hasTenantCol, fn)
 }
 
@@ -292,7 +275,7 @@ func (p *completedPage) emitRecord(eventID [16]byte, rec consumerkey.CompletedRe
 	return nil
 }
 
-func completedTimeBounds(id ids.ObjectID, kt keyspace.Tenant, rng CompletedTimeRange, opts CompletedPageOptions) (lower, upper []byte, err error) {
+func completedTimeBounds(id ids.ObjectID, kt keyspace.Tenant, rng CompletedTimeRange) (lower, upper []byte, err error) {
 	whole, err := consumerkey.CompletedByTimeSpan(id, kt)
 	if err != nil {
 		// A tenant ID with the terminator byte has no completed record.
@@ -309,7 +292,7 @@ func completedTimeBounds(id ids.ObjectID, kt keyspace.Tenant, rng CompletedTimeR
 			return nil, nil, err
 		}
 	}
-	if bnd, has := opts.Boundary.Get(); has {
+	if bnd, has := rng.Boundary.Get(); has {
 		at, err := consumerkey.CompletedByTimeKey(id, kt, bnd.At, bnd.ID)
 		if err != nil {
 			return nil, nil, err
@@ -317,9 +300,9 @@ func completedTimeBounds(id ids.ObjectID, kt keyspace.Tenant, rng CompletedTimeR
 		// All 0x03 keys for one (objectID, tenant) share one byte length, so
 		// KeyAfter(at) sits immediately before the next entry.
 		switch {
-		case !opts.Reverse && bnd.Inclusive:
+		case !rng.Reverse && bnd.Inclusive:
 			lower = maxKey(lower, at)
-		case !opts.Reverse:
+		case !rng.Reverse:
 			lower = maxKey(lower, codec.KeyAfter(at))
 		case bnd.Inclusive:
 			upper = minKey(upper, codec.KeyAfter(at))

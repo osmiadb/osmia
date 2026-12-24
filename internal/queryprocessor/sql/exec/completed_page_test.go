@@ -231,7 +231,7 @@ func TestCompletedPageScannedBytesAndMidScanError(t *testing.T) {
 		t.Fatal(err)
 	}
 	directAcct := newAcct()
-	directRes, err := access.ScanCompleted(source.TransactionalEventScan(tx, tx), directAcct, access.CompletedOwner{ID: cat.consumer.ID, Events: &cat.events.(*catalog.Stream).Schema}, false, kt, access.CompletedTimeRange{}, access.CompletedPageOptions{Paged: true}, func(vals []types.Value, _ int) (access.PageAction, error) {
+	directRes, err := access.ScanCompleted(source.TransactionalEventScan(tx, tx), directAcct, access.CompletedOwner{ID: cat.consumer.ID, Events: &cat.events.(*catalog.Stream).Schema}, false, kt, access.FencedSet{}, access.CompletedTimeRange{}, access.CompletedPageOptions{Paged: true}, func(vals []types.Value, _ int) (access.PageAction, error) {
 		if vals[catalog.SeqColumn].AsUint64() == 2 {
 			return access.PageLookahead, nil
 		}

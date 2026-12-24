@@ -125,49 +125,38 @@ type CompletedPage struct {
 }
 
 func completedPage(s *CompletedScan, order []bind.SortKey) (*CompletedPage, KeyOrder) {
-	ko := completedKeyOrder(s, order)
-	p := &CompletedPage{Scan: s}
-	if ko == NoKeyOrder {
-		return p, ko
-	}
-	var atKey, idKey opt.Val[int]
-	for k, key := range order {
-		slot, ok := key.Value.LocalSlot()
-		if !ok {
-			continue
-		}
-		switch {
-		case slot == catalog.CompletedAtColumn && !atKey.IsSome():
-			atKey = opt.Some(k)
-		case slot == catalog.EventIDColumn && !idKey.IsSome():
-			idKey = opt.Some(k)
-		}
-	}
-	if at, hasAt := atKey.Get(); hasAt {
-		if id, hasID := idKey.Get(); hasID {
-			p.Key = opt.Some(CompletedKeyOrder{AtKey: at, IDKey: id})
-		}
-	}
-	return p, ko
+	key, ko := completedKeyOrder(s, order)
+	return &CompletedPage{Scan: s, Key: key}, ko
 }
 
 // completedKeyOrder reports whether order matches the 0x03 secondary index
 // order (_completed_at, _event_id) in a single direction, ignoring the target's
-// TENANT KEY column in single-tenant pagination.
-func completedKeyOrder(s *CompletedScan, order []bind.SortKey) KeyOrder {
-	keys := orderBesideTenant(order, completedTenantSlot(s.Source.Events))
-	index := []int{catalog.CompletedAtColumn, catalog.EventIDColumn}
-	if len(keys) != len(index) {
-		return NoKeyOrder
-	}
-	for i, k := range keys {
+// TENANT KEY column in single-tenant pagination. When it matches, the positions
+// of the two items in order come with it.
+func completedKeyOrder(s *CompletedScan, order []bind.SortKey) (opt.Val[CompletedKeyOrder], KeyOrder) {
+	none := opt.None[CompletedKeyOrder]()
+	tenant, hasTenant := completedTenantSlot(s.Source.Events).Get()
+	index := [...]int{catalog.CompletedAtColumn, catalog.EventIDColumn}
+	var pos [len(index)]int
+	var n int
+	var desc bool
+	for i, k := range order {
 		slot, ok := k.Value.LocalSlot()
-		if !ok || slot != index[i] || k.Desc != keys[0].Desc {
-			return NoKeyOrder
+		if ok && hasTenant && slot == tenant {
+			continue
 		}
+		if !ok || n == len(index) || slot != index[n] || n > 0 && k.Desc != desc {
+			return none, NoKeyOrder
+		}
+		pos[n], desc = i, k.Desc
+		n++
 	}
-	if keys[0].Desc {
-		return ReverseKeyOrder
+	if n != len(index) {
+		return none, NoKeyOrder
 	}
-	return ForwardKeyOrder
+	key := opt.Some(CompletedKeyOrder{AtKey: pos[0], IDKey: pos[1]})
+	if desc {
+		return key, ReverseKeyOrder
+	}
+	return key, ForwardKeyOrder
 }

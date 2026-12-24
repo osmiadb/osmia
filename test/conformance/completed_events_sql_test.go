@@ -219,6 +219,11 @@ func TestCompletedEventsSQLTargetsOutcomesRedriveAndMaxAge(t *testing.T) {
 			values(stringValue("acme"), stringValue("ACK")),
 			values(stringValue("beta"), stringValue("ACK")),
 		}, true)
+		const byIDSQL = "CROSS TENANT EXCLUDING FENCED SELECT ws FROM completed_events(tw) WHERE _event_id = $p1"
+		eventIDs := map[string]*osmiav1.Value{}
+		for _, tn := range []string{"acme", "beta"} {
+			eventIDs[tn] = cl.queryNotRecorded(t, tn, "SELECT _event_id FROM completed_events(tw)")[0].GetValues()[0]
+		}
 		if out := cl.executeTx(t, &osmiav1.ExecuteTxRequest{
 			Tenant:     tenantKey("beta"),
 			FenceToken: fenceToken("beta"),
@@ -228,6 +233,8 @@ func TestCompletedEventsSQLTargetsOutcomesRedriveAndMaxAge(t *testing.T) {
 		}
 		fenceClient{cl}.wantCrossFenced(t, "CROSS TENANT SELECT ws FROM completed_events(tw)", "beta")
 		cl.checkQueryIn(t, "", "CROSS TENANT EXCLUDING FENCED SELECT ws FROM completed_events(tw)", []*osmiav1.Column{wsColumn}, []*osmiav1.Row{values(stringValue("acme"))}, true)
+		cl.checkQueryParamsIn(t, "", byIDSQL, []*osmiav1.Value{eventIDs["acme"]}, []*osmiav1.Column{wsColumn}, []*osmiav1.Row{values(stringValue("acme"))}, true)
+		cl.checkQueryParamsIn(t, "", byIDSQL, []*osmiav1.Value{eventIDs["beta"]}, []*osmiav1.Column{wsColumn}, nil, true)
 		cl.checkQueryIn(t, "", "CROSS TENANT SELECT ws FROM completed_events(tw) WHERE ws = 'acme'", []*osmiav1.Column{wsColumn}, []*osmiav1.Row{values(stringValue("acme"))}, true)
 		cl.checkQueryIn(t, "", "EXPLAIN CROSS TENANT SELECT ws FROM completed_events(tw) WHERE ws = 'acme'", explainColumns, []*osmiav1.Row{completedExplainRow("CONSUMER", "tw", nil, "ws")}, true)
 

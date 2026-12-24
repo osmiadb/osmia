@@ -200,7 +200,7 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 	}
 	if _, err := multiview.Scatter(t.Context(), multiview.ScatterDeps{
 		Cap:       internalcap.MintLoopbackQuery(),
-		Router:    mvRouterAdapter{g.router},
+		Router:    mvRouterAdapter{r: g.router, admission: slotgate.Bypass},
 		Snapshots: g.query.snapshots,
 		Catalogs:  g.query.catalogs,
 		Now:       g.query.now,
@@ -220,7 +220,6 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 		NewStatement:         g.query.statement,
 		MinCatalogVersion:    minCatalogVersion,
 		ReportCatalogVersion: reportCatalogVersion,
-		Admission:            slotgate.Bypass,
 	}, newRequest(t.Context(), tenant.Key{}), multiview.GlobalScope()); err != nil {
 		t.Fatalf("global-saturated Scatter SlotBypass = %v", err)
 	}
@@ -245,7 +244,7 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 	}
 	allDeps := multiview.ScatterDeps{
 		Cap:       internalcap.MintLoopbackQuery(),
-		Router:    mvRouterAdapter{g.router},
+		Router:    mvRouterAdapter{r: g.router, admission: slotgate.Bypass},
 		Snapshots: g.query.snapshots,
 		Catalogs:  g.query.catalogs,
 		Now:       g.query.now,
@@ -261,7 +260,6 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 		NewStatement:         g.query.statement,
 		MinCatalogVersion:    minCatalogVersion,
 		ReportCatalogVersion: reportCatalogVersion,
-		Admission:            slotgate.Bypass,
 	}
 	if _, err := multiview.Scatter(t.Context(), allDeps, newRequest(t.Context(), tenant.Key{}), multiview.GlobalScope()); err != nil {
 		t.Fatalf("all-shard saturated Scatter SlotBypass = %v, want nil", err)
@@ -271,7 +269,7 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 			t.Errorf("shard %s: bypassCalls=%d inFlightCalls=%d, want 1, 0", sh.id, sh.bypassCalls.Load(), sh.inFlightCalls.Load())
 		}
 	}
-	allDeps.Admission = slotgate.Counted
+	allDeps.Router = mvRouterAdapter{r: g.router, admission: slotgate.Counted}
 	wantLimit(t, "all-shard saturated Scatter SlotCounted", func() error {
 		_, err := multiview.Scatter(t.Context(), allDeps, newRequest(t.Context(), tenant.Key{}), multiview.GlobalScope())
 		return err

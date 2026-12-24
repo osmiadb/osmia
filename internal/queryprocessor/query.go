@@ -87,7 +87,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 		defer release()
 		return multiview.Scatter(ctx, multiview.ScatterDeps{
 			Cap:       cap,
-			Router:    mvRouterAdapter{p.router},
+			Router:    mvRouterAdapter{r: p.router, admission: admission},
 			Snapshots: p.snapshots,
 			Catalogs:  p.catalogs,
 			Now:       p.now,
@@ -114,7 +114,6 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 			NewStatement:         p.statement,
 			MinCatalogVersion:    minCatalogVersion,
 			ReportCatalogVersion: reportCatalogVersion,
-			Admission:            admission,
 		}, req, scope)
 	}
 	if _, ok := tn.Get(); ok {

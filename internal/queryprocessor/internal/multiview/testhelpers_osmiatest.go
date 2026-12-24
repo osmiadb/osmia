@@ -10,7 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 )
 
 // ChunkKeys and ChunkBytes expose the scan chunk limits for osmiatest
@@ -50,7 +49,7 @@ type OpenConfig struct {
 // OpenShardSnapshot exposes openShardSnapshot for osmiatest synthetic
 // MultiView tests.
 func OpenShardSnapshot(ctx context.Context, sh Shard) (*ShardSnap, error) {
-	return openShardSnapshot(ctx, sh, slotgate.Counted)
+	return openShardSnapshot(ctx, sh)
 }
 
 // Open constructs a synthetic MultiView from pre-opened shard snapshots owned

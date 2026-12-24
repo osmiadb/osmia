@@ -29,7 +29,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
-	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -42,7 +41,7 @@ type Shard interface {
 	Storage() snapshots.Storage
 	Journal() snapshots.Journal
 	LeaderTime() time.Time
-	BeginInFlight(mode slotgate.Admission) (release func(), err error)
+	BeginInFlight() (release func(), err error)
 	Snapshots() (*snapshots.Registry, bool)
 	WaitAllRefTickets(ctx context.Context) error
 }
@@ -184,10 +183,10 @@ func (s *shardSnap) closeLocked(err error) {
 	s.err = err
 }
 
-// openShardSnapshot acquires an in-flight slot on sh using mode, confirms
-// leadership, waits for the applied LSN, and opens a snapshot view.
-func openShardSnapshot(ctx context.Context, sh Shard, mode slotgate.Admission) (*shardSnap, error) {
-	release, err := sh.BeginInFlight(mode)
+// openShardSnapshot acquires an in-flight slot on sh, confirms leadership,
+// waits for the applied LSN, and opens a snapshot view.
+func openShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
+	release, err := sh.BeginInFlight()
 	if err != nil {
 		return nil, err
 	}
@@ -323,7 +322,6 @@ type ScatterDeps struct {
 	NewStatement         func(tx *account.Transaction) (*account.Statement, error)
 	MinCatalogVersion    func(ctx context.Context) (logentry.LSN, bool)
 	ReportCatalogVersion func(ctx context.Context, ver logentry.LSN)
-	Admission            slotgate.Admission
 }
 
 // FutureCatalogVersionError reports a requested min catalog version beyond
@@ -334,12 +332,6 @@ func FutureCatalogVersionError(requested, committed logentry.LSN) error {
 
 // Scatter runs a read-only query across the shards required by its bound plan.
 func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope QueryScope) (exec.PageTokens, error) {
-	if deps.Admission != slotgate.Counted && deps.Admission != slotgate.Bypass {
-		return exec.PageTokens{}, dberr.Internal(fmt.Errorf("invalid slotgate admission mode %d", deps.Admission))
-	}
-	if scope.isCross() && deps.Admission == slotgate.Bypass {
-		return exec.PageTokens{}, dberr.Internal(errors.New("CROSS TENANT query cannot bypass slotgate"))
-	}
 	if err := deps.Cap.CheckTenant(req.Tenant()); err != nil {
 		return exec.PageTokens{}, err
 	}
@@ -358,7 +350,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			return exec.PageTokens{}, err
 		}
 
-		metaSnap, err := openShardSnapshot(ctx, deps.Router.Meta(), deps.Admission)
+		metaSnap, err := openShardSnapshot(ctx, deps.Router.Meta())
 		if err != nil {
 			return exec.PageTokens{}, err
 		}
@@ -470,7 +462,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		} else if scope.isCross() && len(targetShards) > 0 {
 			opened, err = openTenantShards(ctx, targetShards)
 		} else if len(targetShards) > 0 {
-			opened, err = openShardsParallel(ctx, targetShards, deps.Admission)
+			opened, err = openShardsParallel(ctx, targetShards)
 		}
 		if err != nil {
 			qcancel()
@@ -600,17 +592,17 @@ func openTenantShards(ctx context.Context, shards []Shard) ([]*shardSnap, error)
 			return nil, err
 		}
 	}
-	return openShardsParallel(ctx, shards, slotgate.Counted)
+	return openShardsParallel(ctx, shards)
 }
 
-func openShardsParallel(ctx context.Context, shards []Shard, mode slotgate.Admission) ([]*shardSnap, error) {
+func openShardsParallel(ctx context.Context, shards []Shard) ([]*shardSnap, error) {
 	openCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	snaps := make([]*shardSnap, len(shards))
 	errs := make([]error, len(shards))
 	background.ForkJoin(len(shards), func(i int) {
-		sn, err := openShardSnapshot(openCtx, shards[i], mode)
+		sn, err := openShardSnapshot(openCtx, shards[i])
 		if err != nil {
 			errs[i] = err
 			cancel()

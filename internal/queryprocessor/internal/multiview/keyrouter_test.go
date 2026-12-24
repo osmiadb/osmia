@@ -16,19 +16,18 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 )
 
 type stubShard struct{ id ids.ShardID }
 
-func (s stubShard) ID() ids.ShardID                                { return s.id }
-func (stubShard) Storage() snapshots.Storage                       { return nil }
-func (stubShard) Journal() snapshots.Journal                       { return nil }
-func (stubShard) LeaderTime() time.Time                            { return time.Time{} }
-func (stubShard) BeginInFlight(slotgate.Admission) (func(), error) { return func() {}, nil }
-func (stubShard) Snapshots() (*snapshots.Registry, bool)           { return nil, false }
-func (stubShard) WaitAllRefTickets(context.Context) error          { return nil }
+func (s stubShard) ID() ids.ShardID                       { return s.id }
+func (stubShard) Storage() snapshots.Storage              { return nil }
+func (stubShard) Journal() snapshots.Journal              { return nil }
+func (stubShard) LeaderTime() time.Time                   { return time.Time{} }
+func (stubShard) BeginInFlight() (func(), error)          { return func() {}, nil }
+func (stubShard) Snapshots() (*snapshots.Registry, bool)  { return nil, false }
+func (stubShard) WaitAllRefTickets(context.Context) error { return nil }
 
 type stubRouter struct {
 	meta   Shard

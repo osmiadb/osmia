@@ -71,7 +71,9 @@ const rebuiltRow = "a row that the transaction wrote"
 
 // Rows writes the changes of the rows of the table of r to w, built with
 // the definition def, through the changeWriter of the table, as txn.Builder
-// says.
+// says. It builds, checks, and probes the rows in the order of txn.CompareSteps,
+// so the first failure and the recorded RebuildReads follow the order of the
+// statements and not the order of the keys.
 func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, before func([]byte) ([]byte, bool, error), w txn.RowWriter) error {
 	rw, ok := r.(*rows)
 	if !ok {
@@ -83,6 +85,9 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 	}
 	t := codec.Prepare(catalog.TableRef{Def: def, Name: rw.t.Name, NameIdent: rw.t.NameIdent})
 	t.Tenant = rw.t.Tenant
+	changes = slices.SortedStableFunc(slices.Values(changes), func(a, b txn.RowChange) int {
+		return txn.CompareSteps(a.Step, b.Step)
+	})
 	removed := map[string]*codec.Row{}
 	removedRaw := map[string][]byte{}
 	for _, ch := range changes {

@@ -2,6 +2,7 @@ package txn
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -791,7 +792,7 @@ func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, erro
 	for id := range groups {
 		touched[id] = true
 	}
-	var rebuildRanges []commitrequest.Range
+	var probes []rebuildProbe
 	for _, id := range slices.Sorted(maps.Keys(groups)) {
 		g := groups[id]
 		d, found, err := c.Descriptor(id)
@@ -800,7 +801,7 @@ func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, erro
 		}
 		def, ok := d.(*catalog.Table)
 		if !found || !ok {
-			w := newRebuilt(&t.writes.buffer, touched, &rebuildRanges, &t.occ.rebuildReads, g.changes)
+			w := newRebuilt(&t.writes.buffer, touched, &probes, g.changes)
 			if err := b.Rows(g.rows, nil, g.changes, before, w); err != nil {
 				if errors.Is(err, ErrNewRule) {
 					return nil, DefinitionChanged{Read: t.definitionRead(id, t.firstUse(id))}
@@ -834,7 +835,7 @@ func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, erro
 			t.writes.baseRows[id] = base
 		}
 		t.writes.forgetTable(id, g.changes)
-		w := newRebuilt(&t.writes.buffer, touched, &rebuildRanges, &t.occ.rebuildReads, g.changes)
+		w := newRebuilt(&t.writes.buffer, touched, &probes, g.changes)
 		if err := b.Rows(base, def, g.changes, before, w); err != nil {
 			if errors.Is(err, ErrNewRule) {
 				return nil, DefinitionChanged{Read: t.definitionRead(id, t.firstUse(id))}
@@ -843,7 +844,44 @@ func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, erro
 		}
 		testport.Scene(sceneRowsBuiltAgain)
 	}
-	return rebuildRanges, nil
+	return t.occ.keepProbes(probes), nil
+}
+
+// CompareSteps orders the steps of rows and of probes: ascending, with the
+// ones that no step made after all others. A stable sort by it keeps the order
+// of the ones of one step.
+func CompareSteps(a, b opt.Val[int]) int {
+	x, okA := a.Get()
+	y, okB := b.Get()
+	switch {
+	case okA && okB:
+		return cmp.Compare(x, y)
+	case okA:
+		return -1
+	case okB:
+		return 1
+	}
+	return 0
+}
+
+// rebuildProbe is one range of RebuildReads with its metadata.
+type rebuildProbe struct {
+	rng  commitrequest.Range
+	read rebuildRead
+}
+
+// keepProbes sorts probes stably by step across the tables, so the first
+// range that a later commit wrote into is one of the earliest statement. It
+// keeps their metadata, and returns their ranges, each at the index of its
+// metadata.
+func (s *occReadSet) keepProbes(probes []rebuildProbe) []commitrequest.Range {
+	slices.SortStableFunc(probes, func(a, b rebuildProbe) int { return CompareSteps(a.read.step, b.read.step) })
+	var ranges []commitrequest.Range
+	for _, p := range probes {
+		ranges = append(ranges, p.rng)
+		s.rebuildReads = append(s.rebuildReads, p.read)
+	}
+	return ranges
 }
 
 // sceneRowsBuiltAgain is the scene of the test-only build in which buildRows
@@ -897,14 +935,13 @@ func (b *buffer) forgetTable(id catalog.ObjectID, changes []RowChange) {
 type rebuilt struct {
 	b           *buffer
 	touched     map[catalog.ObjectID]bool
-	reads       *[]commitrequest.Range
-	names       *[]rebuildRead
+	probes      *[]rebuildProbe
 	steps       map[string]opt.Val[int]
 	originSteps map[string]opt.Val[int]
 }
 
-func newRebuilt(b *buffer, touched map[catalog.ObjectID]bool, reads *[]commitrequest.Range, names *[]rebuildRead, changes []RowChange) *rebuilt {
-	r := &rebuilt{b: b, touched: touched, reads: reads, names: names}
+func newRebuilt(b *buffer, touched map[catalog.ObjectID]bool, probes *[]rebuildProbe, changes []RowChange) *rebuilt {
+	r := &rebuilt{b: b, touched: touched, probes: probes}
 	for _, ch := range changes {
 		if !ch.Step.IsSome() {
 			continue
@@ -962,12 +999,11 @@ func (r *rebuilt) RecordRebuildRead(src catalog.ReadSource, rng commitrequest.Ra
 	if err := r.b.acct.ReadRange(rng.Lower, rng.Upper); err != nil {
 		return err
 	}
-	*r.reads = append(*r.reads, rng)
 	rr := rebuildRead{size: account.RangeReadSize(rng.Lower, rng.Upper), step: step}
 	if src != nil {
 		rr.name, rr.named = src.ReadName(), true
 	}
-	*r.names = append(*r.names, rr)
+	*r.probes = append(*r.probes, rebuildProbe{rng: rng, read: rr})
 	return nil
 }
 

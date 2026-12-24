@@ -1582,3 +1582,194 @@ func TestBuildAgainStepIndexForDirectConstraintErrors(t *testing.T) {
 		wantStepMeta(t, "interactive incoming ENFORCED link", iErr, reasons.TxConflict, opt.None[string]())
 	})
 }
+
+func TestBuildAgainDirectErrorsFollowStepOrderNotKeyOrder(t *testing.T) {
+	stagedUnique := func(t *testing.T, def *catalog.Table) {
+		uid, err := def.AddUnique("u_email", []catalog.ColumnID{2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		def.Uniques[0].Stage = catalog.StageWriteOnly
+		def.PendingDDL = []catalog.PendingDDL{catalog.PendingAddUnique{
+			Header:       catalog.PendingDDLHeader{JobID: qpJobID(t, 41), Stage: catalog.StageWriteOnly, StopSeq: 1},
+			ConstraintID: uid,
+		}}
+	}
+	stagedCheck := func(t *testing.T, def *catalog.Table) {
+		ckID, err := def.AddCheck("ck_pos", catalog.Expression{SQL: "val > 0"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		def.Checks[0].Stage = catalog.StageWriteOnly
+		def.PendingDDL = []catalog.PendingDDL{catalog.PendingAddCheck{
+			Header:       catalog.PendingDDLHeader{JobID: qpJobID(t, 42), Stage: catalog.StageWriteOnly, StopSeq: 1},
+			ConstraintID: ckID,
+		}}
+	}
+	for _, tc := range []struct {
+		name   string
+		create string
+		steps  []string
+		stage  func(*testing.T, *catalog.Table)
+		reason reasons.Error
+		want   string
+	}{
+		{
+			name:   "unique",
+			create: "CREATE TABLE ord_t (id INT64, email STRING, PRIMARY KEY (id))",
+			steps:  []string{"(id, email) VALUES (2, 'dup@x')", "(id, email) VALUES (1, 'dup@x')"},
+			stage:  stagedUnique, reason: reasons.UniqueViolation, want: "1",
+		},
+		{
+			name:   "check_second_step_invalid",
+			create: "CREATE TABLE ord_t (id INT64, val INT64, PRIMARY KEY (id))",
+			steps:  []string{"(id, val) VALUES (2, 10)", "(id, val) VALUES (1, -5)"},
+			stage:  stagedCheck, reason: reasons.CheckViolation, want: "1",
+		},
+		{
+			name:   "check_both_steps_invalid",
+			create: "CREATE TABLE ord_t (id INT64, val INT64, PRIMARY KEY (id))",
+			steps:  []string{"(id, val) VALUES (2, -10)", "(id, val) VALUES (1, -5)"},
+			stage:  stagedCheck, reason: reasons.CheckViolation, want: "0",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, true)
+			l := startLeader(t, e)
+			batch(t, l, step(tc.create))
+			var steps []Step
+			for _, s := range tc.steps {
+				steps = append(steps, step("INSERT INTO ord_t "+s))
+			}
+			_, err := l.ExecuteTx(t.Context(), tenant.Key{}, steps, func([]exec.Result) error {
+				def := qpTableDef(t, l, "ord_t")
+				tc.stage(t, def)
+				qpCommitRaw(t, l, commitrequest.Request{
+					Snapshot:      e.log.CommittedLSN(),
+					Mutations:     []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(def.ID), Value: qpMustEncodeDesc(t, def)}},
+					CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+				})
+				return nil
+			}, nil)
+			de, ok := errors.AsType[*dberr.Error](err)
+			if !ok || de.Reason() != tc.reason {
+				t.Fatalf("got %v, want %s", err, tc.reason.Reason())
+			}
+			if got, _ := de.Value(reasons.MetadataStepIndex); got != tc.want {
+				t.Fatalf("stepIndex = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Statement 0 writes the larger key, or the table of the larger ID, and
+// statement 1 the smaller one. A later commit writes into the probes of both.
+func TestBuildAgainConflictReportsEarliestStep(t *testing.T) {
+	type insert struct {
+		table int
+		id    int64
+		email string
+	}
+	for _, tc := range []struct {
+		name    string
+		inserts []insert
+	}{
+		{name: "descending_keys", inserts: []insert{{0, 2, "a@x"}, {0, 1, "b@x"}}},
+		{name: "descending_tables", inserts: []insert{{1, 1, "a@x"}, {0, 1, "b@x"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, true)
+			p := e.start(t, &fixedClock{t0})
+			defer func() { _ = p.Drain(t.Context()) }()
+
+			var defs []*catalog.Table
+			var muts []logentry.Mutation
+			for _, id := range []catalog.ObjectID{250, 251} {
+				def := catalog.NewTable(id)
+				def.Shared = true
+				_, _ = def.AddColumn("id", types.Of(types.Int64))
+				_, _ = def.AddColumn("email", types.Of(types.String))
+				_ = def.SetPrimaryKey("pk", []catalog.ColumnID{1})
+				defs = append(defs, def)
+				muts = append(muts, logentry.TablePut{Key: catalog.DescriptorKey(id), Value: qpMustEncodeDesc(t, def)})
+			}
+			s0 := qpCommitRaw(t, p, commitrequest.Request{
+				Snapshot:      e.log.CommittedLSN(),
+				Mutations:     muts,
+				CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+			})
+
+			tx, closeTx := qpOpenTx(t, p)
+			defer closeTx()
+			for i, in := range tc.inserts {
+				def := defs[in.table]
+				tbl := codec.Prepare(catalog.TableRef{Def: def, Name: "public.users", NameIdent: qpIdent("public", "users")})
+				stmt, _ := tx.BeginStatement(i)
+				tx.UseTable(def.ID, "public", "users", qpIdent("public", "users"))
+				row := qpMustRow(t, tbl, types.Int64Value(in.id), types.StringValue(in.email))
+				if err := rowwrite.Apply(tx, stmt, &tbl, "INSERT", rowwrite.Change{New: &row}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			req, _, err := tx.Request()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = tx.Close()
+
+			var uids []catalog.ConstraintID
+			muts = nil
+			for i, def := range defs {
+				next := def.Clone()
+				uid, err := next.AddUnique("u_email", []catalog.ColumnID{2})
+				if err != nil {
+					t.Fatal(err)
+				}
+				next.Uniques[0].Stage = catalog.StageWriteOnly
+				next.PendingDDL = []catalog.PendingDDL{catalog.PendingAddUnique{
+					Header:       catalog.PendingDDLHeader{JobID: qpJobID(t, byte(43+i)), Stage: catalog.StageWriteOnly, StopSeq: 1},
+					ConstraintID: uid,
+				}}
+				uids = append(uids, uid)
+				muts = append(muts, logentry.TablePut{Key: catalog.DescriptorKey(next.ID), Value: qpMustEncodeDesc(t, next)})
+			}
+			l1 := qpCommitRaw(t, p, commitrequest.Request{
+				Snapshot:           s0,
+				BaseCatalogVersion: ids.CatalogVersion(s0),
+				Mutations:          muts,
+				CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
+			})
+			rebuilt, err := p.buildAgain(t.Context(), tx, req, l1)
+			if err != nil {
+				t.Fatalf("buildAgain: %v", err)
+			}
+
+			var writes []commitrequest.Range
+			muts = nil
+			for _, in := range tc.inserts {
+				key, err := tablekey.UniqueEntryKey(defs[in.table].ID, uids[in.table], keyspace.NoTenant(),
+					[]tablekey.EntryValue{tablekey.EntryOf(tablekey.String(in.email), false)},
+					[]tablekey.Value{tablekey.Int64(99)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writes = append(writes, commitrequest.Point(key))
+				muts = append(muts, logentry.TablePut{Key: key, Value: nil})
+			}
+			qpCommitRaw(t, p, commitrequest.Request{
+				Snapshot:           l1,
+				BaseCatalogVersion: ids.CatalogVersion(l1),
+				Writes:             writes,
+				Mutations:          muts,
+			})
+
+			ans, err := p.adj.Commit(t.Context(), rebuilt)
+			if err != nil || ans.Kind != commitrequest.Aborted || ans.Reason != commitrequest.Conflict {
+				t.Fatalf("Commit = (%+v, %v), want Aborted Conflict", ans, err)
+			}
+			if c := tx.Conflicted(ans.Read); !c.InStep || c.Step != 0 {
+				t.Fatalf("Conflicted(%d) = %+v, want step 0", ans.Read, c)
+			}
+		})
+	}
+}

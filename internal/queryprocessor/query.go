@@ -316,9 +316,17 @@ func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fe
 			// If binding failed on a potentially stale snapshot before
 			// min_watermark catch-up, catch up first so authorization runs
 			// against newly created objects before fence checks.
+			// When min_watermark itself fails, report a tenant fence error first.
 			if minWM != "" && !checked && bindErr != nil {
-				if reopen, werr := checkWM(); reopen || werr != nil {
-					return reopen, werr
+				reopen, werr := checkWM()
+				if werr != nil {
+					if ferr := p.admitRead(s.Get, req.Tenant(), fence); ferr != nil {
+						return false, ferr
+					}
+					return false, werr
+				}
+				if reopen {
+					return true, nil
 				}
 			}
 			if err := p.admitRead(s.Get, req.Tenant(), fence); err != nil {

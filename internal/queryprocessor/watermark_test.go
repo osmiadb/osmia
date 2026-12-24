@@ -642,6 +642,10 @@ func TestQueryMode1AuthPrecedesFenceAndWatermarkAndAlignUsesMinLSN(t *testing.T)
 		_, err = f.l.FencedQueryPage(badCtx, f.tn, fencetoken.Digest{}, "SELECT k FROM r", nil, 0, "", &out, internalcap.MintLoopbackQuery())
 		wantReason(t, "auth + fenced + invalid min_watermark", err, reasons.TenantFenced)
 
+		out = queryRows{}
+		_, err = f.l.FencedQueryPage(badCtx, f.tn, fencetoken.Digest{}, "SELECT k FROM missing_tbl", nil, 0, "", &out, internalcap.MintLoopbackQuery())
+		wantReason(t, "auth + fenced + missing table + invalid min_watermark", err, reasons.TenantFenced)
+
 		// Capture a stale snapshot handle before creating t_new so the first
 		// open lacks t_new and min_watermark forces reopen + catalog catch-up.
 		staleView, err := f.l.storage.View()
@@ -694,6 +698,17 @@ func TestQueryMode1AuthPrecedesFenceAndWatermarkAndAlignUsesMinLSN(t *testing.T)
 		snapCalls.Store(0)
 		_, err = f.l.FencedQueryPage(wmCtx, f.tn, fencetoken.Digest{}, "SELECT id FROM t_new", nil, 0, "", &out, unauthCap)
 		wantReason(t, "unauth + fenced + reopen t_new", err, reasons.PermissionDenied)
+
+		// Mode 1 Query fails with LEADER_UNAVAILABLE before streaming rows when DatabaseID is None.
+		origRouter := f.l.router
+		f.l.router = newMutableDBRouter(origRouter, opt.None[ids.DatabaseID](), origRouter.ShardMapEpoch())
+		defer func() { f.l.router = origRouter }()
+		out = queryRows{}
+		_, err = f.l.FencedQueryPage(t.Context(), f.tn, ta, "SELECT id FROM t_new", nil, 0, "", &out, internalcap.MintLoopbackQuery())
+		wantReason(t, "mode 1 Query with DatabaseID=None", err, reasons.LeaderUnavailable)
+		if len(out.Rows) != 0 {
+			t.Fatalf("mode 1 Query emitted %d rows despite DatabaseID=None", len(out.Rows))
+		}
 	})
 
 	t.Run("tenant shard Align receives wb.minLSN on reopen", func(t *testing.T) {
@@ -1296,6 +1311,21 @@ func TestSharedRefLSNAndLaggingRefReopenAcrossRPCs(t *testing.T) {
 	wRef2Tok := decodeWM(t, roMeta.Watermark)
 	wRef2Tok.Pos.RefLSN = opt.Some(lsn2)
 	wRef2 := encodeWM(t, wRef2Tok)
+
+	// Query reopen observes row (2, 99) and emits RefLSN >= lsn2 after laggingRef advances on Wait(lsn2).
+	lref.arm(oldView, lsn1, lsn2)
+	qWM = ""
+	out = queryRows{}
+	if _, err := tProc.FencedQueryPage(WithMinWatermark(qCtx, wRef2), tn, fencetoken.Digest{}, "SELECT lim FROM plans WHERE id = 2", nil, 0, "", &out, internalcap.MintLoopbackQuery()); err != nil {
+		t.Fatalf("Query laggingRef reopen: %v", err)
+	}
+	if len(out.Rows) != 1 || out.Rows[0][0].AsInt64() != 99 {
+		t.Fatalf("Query laggingRef reopen rows = %v, want [[99]]", out.Rows)
+	}
+	gotRef, hasGotRef := decodeWM(t, qWM).Pos.RefLSN.Get()
+	if !hasGotRef || gotRef < lsn2 {
+		t.Fatalf("Query laggingRef reopen RefLSN = %+v, want >= %d", decodeWM(t, qWM).Pos.RefLSN, lsn2)
+	}
 
 	// ExecuteTx (read_only -> runUncommitted) reopen observes row (2, 99) after laggingRef advances on Wait(lsn2).
 	lref.arm(oldView, lsn1, lsn2)

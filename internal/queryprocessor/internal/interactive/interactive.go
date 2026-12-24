@@ -1070,6 +1070,7 @@ func (it *Session[S]) recordedAfterTakeOver() error {
 	if k == nil {
 		return nil
 	}
+	k.replaced = 0
 	value, found, err := it.tx.Lookup(k.record)
 	if err != nil {
 		return err

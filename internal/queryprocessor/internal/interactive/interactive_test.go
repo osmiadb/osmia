@@ -589,6 +589,107 @@ func (fixedZeroReader) Read(p []byte) (int, error) {
 	return len(p), nil
 }
 
+type stubFenceReader struct {
+	fence  keyspace.TenantFence
+	fenced bool
+}
+
+func (r stubFenceReader) TenantFence(keyspace.Tenant) (keyspace.TenantFence, bool, error) {
+	return r.fence, r.fenced, nil
+}
+
+func TestNeedReopenResetsReplacedWhenExpiredRecordIsSwept(t *testing.T) {
+	tn, err := tenant.Parse(ids.TenantTypeID(1), "acme", "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kt := sharedrefs.RefTenant(tn)
+	fenceKey, err := keyspace.TenantFenceKey(kt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recKey, err := idempotency.RecordKey(tn, "k-expired-reopen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawTok, err := fencetoken.GenerateFenceToken(fixedZeroReader{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := fencetoken.Parse(rawTok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fenceVal := keyspace.EncodeTenantFence(keyspace.TenantFence{
+		FenceID:     [16]byte{1},
+		TokenDigest: token.Sum(),
+	})
+	hash := sha256.Sum256([]byte("req"))
+	pos := commitrequest.CommitPos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1}
+	expiredVal := idempotency.RecordMark(recKey, idempotency.RecordOfTransaction, fencetoken.Digest{}, hash, time.Second, []byte{0}, []byte("old")).FillCommitPos(time.Unix(50, 0), pos, opt.None[[]byte]())
+	resp := []byte("new")
+	wantSize := idempotency.RecordSize(recKey, resp, fencetoken.Digest{}, []byte{0})
+
+	cases := []struct {
+		name  string
+		snap2 *mapView
+	}{
+		{
+			name: "admitOwn to admitTakeOver resets replaced in recordedAfterTakeOver",
+			snap2: &mapView{lsn: 5, catVer: 2, kv: map[string][]byte{
+				string(fenceKey): fenceVal,
+			}},
+		},
+		{
+			name:  "admitOwn to admitOwn resets replaced in recorded",
+			snap2: &mapView{lsn: 5, catVer: 2, kv: map[string][]byte{}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap1 := &mapView{lsn: 1, catVer: 1, kv: map[string][]byte{
+				string(recKey): expiredVal,
+			}}
+			var gotN, gotB int64
+			deps := testInteractiveDeps(t, []*mapView{snap1, tc.snap2},
+				func() error { return nil },
+				func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error {
+					return nil
+				},
+				func(opt.Val[commitrequest.CommitPos]) error { return nil },
+			)
+			deps.Fences = stubFenceReader{}
+			deps.Records = idempotency.NewCounter(func(n, b int64) { gotN, gotB = n, b })
+			err := Run(t.Context(), deps, Begin{
+				Tenant:       tn,
+				ReadOnly:     false,
+				Fence:        fencetoken.Digest{},
+				MinWatermark: "wm",
+				Tag:          opt.None[ids.Tag](),
+				TraceID:      "",
+				TargetShard:  "",
+				Cap:          testDataTxCap(t, tn),
+				Key: &Key{
+					Key:      "k-expired-reopen",
+					TTL:      time.Hour,
+					Hash:     hash,
+					Response: func() ([]byte, error) { return resp, nil },
+					Replay:   func([]byte, logentry.LSN) error { t.Fatal("expired swept record replayed"); return nil },
+				},
+			}, func(*Session[struct{}]) (End, error) {
+				return Commit, nil
+			})
+			if err != nil {
+				t.Fatalf("Run = %v, want nil", err)
+			}
+			if gotN != 1 || gotB != wantSize {
+				t.Fatalf("record counter = (%d, %d), want (1, %d)", gotN, gotB, wantSize)
+			}
+		})
+	}
+}
+
 func TestRequiredWatermarkCallbacksReturnInternalWhenNil(t *testing.T) {
 	noopCheckDB := func() error { return nil }
 	noopCommit := func(opt.Val[commitrequest.CommitPos], logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], logentry.LSN) error {

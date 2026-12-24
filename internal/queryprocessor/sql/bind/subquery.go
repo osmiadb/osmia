@@ -577,7 +577,7 @@ func (b queryBinder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, 
 	if err != nil {
 		return nil, err
 	}
-	b.s.pass.markArrayQuery(q)
+	b.s.pass.markArrayQuery(q, e.At)
 	cols := q.Query.Columns
 	elem := cols[0].Type
 	if len(cols) == 1 {

@@ -419,8 +419,12 @@ func (w *privilegeWalker) walkSelect(sel *syntax.Select, outerRels []survivingRe
 			localRels = append(localRels, rel)
 		}
 		if sel.From.Unnest != nil {
-			if _, _, err := w.walkTableRef(sel.From.Unnest, slices.Concat(localRels, outerRels), ctes); err != nil {
+			uRel, uOK, err := w.walkTableRef(sel.From.Unnest, slices.Concat(localRels, outerRels), ctes)
+			if err != nil {
 				return nil, err
+			}
+			if uOK {
+				localRels = append(localRels, uRel)
 			}
 		}
 	}
@@ -498,39 +502,84 @@ func (w *privilegeWalker) walkTableRef(ref syntax.TableRef, rels []survivingRel,
 			return survivingRel{}, false, nil
 		}
 		if r.Name.Schema == nil && slices.Contains(ctes, r.Name.Name.Name) {
-			return survivingRel{}, false, nil
+			return opaqueRel(r.Name, r.Alias), true, nil
 		}
 		if r.Name.Schema != nil && r.Name.Schema.Name == catalog.SystemName {
-			return survivingRel{}, false, nil
+			return opaqueRel(r.Name, r.Alias), true, nil
 		}
-		return w.resolveObject(r.Name, r.Alias, catalog.KindTable, catalog.KindStream, catalog.KindQueue, catalog.KindConsumer, catalog.KindSchedule)
+		rel, _, err := w.resolveObject(r.Name, r.Alias, catalog.KindTable, catalog.KindStream, catalog.KindQueue, catalog.KindConsumer, catalog.KindSchedule)
+		if err != nil {
+			return survivingRel{}, false, err
+		}
+		return rel, true, nil
 	case *syntax.TableFunc:
+		var eventArg *syntax.ObjectName
 		if r.Name != nil {
 			fn, ok := functions.Lookup(lowerASCII(r.Name.Name))
 			if ok && fn.Kind() == functions.KindTable && len(r.Args) == 1 {
 				if name, isObj := objectArgName(r.Args[0]); isObj {
 					switch eventTableKindOf(fn) {
 					case eventTableStreamOrQueue:
-						if rel, found, err := w.resolveObject(name, r.Alias, catalog.KindStream, catalog.KindQueue); err != nil || found {
-							return rel, found, err
+						eventArg = name
+						rel, found, err := w.resolveObject(name, r.Alias, catalog.KindStream, catalog.KindQueue)
+						if err != nil {
+							return survivingRel{}, false, err
+						}
+						if found {
+							return rel, true, nil
 						}
 					case eventTableOwner:
-						if rel, found, err := w.resolveObject(name, r.Alias, catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule); err != nil || found {
-							return rel, found, err
+						eventArg = name
+						rel, found, err := w.resolveObject(name, r.Alias, catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule)
+						if err != nil {
+							return survivingRel{}, false, err
+						}
+						if found {
+							return rel, true, nil
 						}
 					case eventTableNone:
 					}
 				}
 			}
 		}
-		for _, arg := range r.Args {
-			if err := w.walkExpr(arg, rels, ctes); err != nil {
-				return survivingRel{}, false, err
+		if eventArg == nil {
+			for _, arg := range r.Args {
+				if err := w.walkExpr(arg, rels, ctes); err != nil {
+					return survivingRel{}, false, err
+				}
 			}
 		}
-		return survivingRel{}, false, nil
+		rel, ok := opaqueTableFuncRel(r, eventArg)
+		return rel, ok, nil
 	}
 	return survivingRel{}, false, nil
+}
+
+func opaqueRel(name *syntax.ObjectName, alias *syntax.Ident) survivingRel {
+	if alias != nil {
+		return survivingRel{alias: alias.Name, hasAlias: true}
+	}
+	if name == nil || name.Name == nil {
+		return survivingRel{}
+	}
+	rel := survivingRel{object: name.Name.Name}
+	if name.Schema != nil {
+		rel.schema = name.Schema.Name
+	}
+	return rel
+}
+
+func opaqueTableFuncRel(r *syntax.TableFunc, eventArg *syntax.ObjectName) (survivingRel, bool) {
+	if r.Alias != nil {
+		return survivingRel{alias: r.Alias.Name, hasAlias: true}, true
+	}
+	if eventArg != nil {
+		return opaqueRel(eventArg, nil), true
+	}
+	if r.Name != nil {
+		return survivingRel{alias: lowerASCII(r.Name.Name), hasAlias: true}, true
+	}
+	return survivingRel{}, false
 }
 
 func (w *privilegeWalker) resolveObject(name *syntax.ObjectName, alias *syntax.Ident, allowed ...catalog.ObjectKind) (survivingRel, bool, error) {
@@ -539,14 +588,14 @@ func (w *privilegeWalker) resolveObject(name *syntax.ObjectName, alias *syntax.I
 	if name.Schema != nil {
 		nsName = name.Schema.Name
 		if nsName == catalog.SystemName {
-			return survivingRel{}, false, nil
+			return opaqueRel(name, alias), false, nil
 		}
 		nsTarget, found, err := w.cat.Name(catalog.NoNamespace, nsName)
 		if err != nil {
 			return survivingRel{}, false, err
 		}
 		if !found || nsTarget.Kind != catalog.KindNamespace {
-			return survivingRel{}, false, nil
+			return opaqueRel(name, alias), false, nil
 		}
 		nsID = nsTarget.ID
 	}
@@ -555,7 +604,7 @@ func (w *privilegeWalker) resolveObject(name *syntax.ObjectName, alias *syntax.I
 		return survivingRel{}, false, err
 	}
 	if !found || !slices.Contains(allowed, target.Kind) {
-		return survivingRel{}, false, nil
+		return opaqueRel(name, alias), false, nil
 	}
 	w.recordSelect(target.Kind, nsName, name.Name.Name, opt.None[authz.LinkPath]())
 	links, err := w.loadLinks(target)
@@ -707,7 +756,7 @@ func (w *privilegeWalker) startLinkFromRef(parts []*syntax.Ident, rels []survivi
 		}
 		lnk, ok := rel.links[parts[idx].Name]
 		if !ok {
-			continue
+			return nil, nil, false, nil
 		}
 		cur, nextPrefix, active, err := w.followLink(lnk, prefix, parts[idx])
 		if err != nil || !active {

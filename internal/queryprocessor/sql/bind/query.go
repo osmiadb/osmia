@@ -611,7 +611,7 @@ func (b queryBinder) bindQueryAt(q *syntax.Query, sc *scope, top bool) (*Query, 
 	if out.Limit, err = b.count(q.Limit); err != nil {
 		return nil, err
 	}
-	b.s.pass.recordConstLimit(out.Limit, q.Limit)
+	b.s.pass.recordLimit(out.Limit, q.Limit)
 	if q.OrderSwitch != nil {
 		if out.Switch, err = b.switchParam(q.OrderSwitch); err != nil {
 			return nil, err

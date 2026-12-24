@@ -574,10 +574,10 @@ type passGates struct {
 	pathGates         map[*Path][]gate
 	pathByKey         map[pathKey]*Path
 	optionalAt        map[int]OptionalID
-	arrayQueries      map[*BoundSubquery]bool
+	arrayQueries      map[*BoundSubquery]int
 	existsPosLitLimit map[*BoundSubquery]bool
-	zeroConstLimits   map[*Expr]bool
-	oneConstLimits    map[*Expr]bool
+	limits            map[*Expr]limitInfo
+	exprSyntax        map[*Expr]syntax.Expr
 }
 
 // exprCtx is the context of the part of the statement that the binder checks.
@@ -731,7 +731,7 @@ func (b stmtBinder) statement(s syntax.Statement) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	b.s.checkWatchable(st)
+	b.s.checkWatchable(st, s.Pos())
 	st.nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink) {
 		b.s.pass.prune(b.s.out)
 		b.s.pass.resolveOptional(b.s.out)

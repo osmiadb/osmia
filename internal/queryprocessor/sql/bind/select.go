@@ -61,6 +61,7 @@ func (b queryBinder) selectItems(list []*syntax.SelectItem, sc *scope) (selectIt
 		if deferred != nil {
 			res.deferred = append(res.deferred, deferredParam{col: len(res.cols), param: deferred})
 		} else {
+			b.s.pass.recordExprSyntax(x, item.Expr)
 			switch {
 			case target:
 				// The column gives the type, and the statement checks it.
@@ -151,6 +152,7 @@ func (b queryBinder) orderBy(order []*syntax.OrderItem, sel selectPart) ([]SortK
 			if x, err = exprBinder(b).compile(o.Expr, sel.sc); err != nil {
 				return nil, err
 			}
+			b.s.pass.recordExprSyntax(x, o.Expr)
 		}
 		if !typerule.IsNull(x.typ) && !x.typ.Kind().Ordered() {
 			return nil, typerule.Mismatch(o.Expr.Pos(), dberr.Sprintf("ORDER BY takes values of a type with an order, and the expression has the type %s", dberr.IdentOf(x.typ)))

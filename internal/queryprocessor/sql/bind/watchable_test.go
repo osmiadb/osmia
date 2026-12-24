@@ -2,9 +2,12 @@ package bind
 
 import (
 	"bytes"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -136,6 +139,66 @@ func newWatchTestCatalog(t *testing.T) watchTestCatalog {
 	}
 	tnTbl.TenantColumn, tnTbl.TenantType = 1, typestest.TenantTypeID
 
+	au := catalog.NewTable(104)
+	if _, err := au.AddColumn("a", i64); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := au.AddColumn("name", str); err != nil {
+		t.Fatal(err)
+	}
+	if err := au.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+
+	o := catalog.NewTable(105)
+	if _, err := o.AddColumn("id", i64); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.AddColumn("aid", i64); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.AddColumn("v", str); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.AddLink(catalog.Link{
+		Name:         "au",
+		Columns:      []catalog.ColumnID{2},
+		TargetTable:  au.ID,
+		TargetSchema: catalog.PublicName,
+		TargetName:   "au",
+		Enforced:     true,
+		TargetUnique: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	settings := catalog.NewTable(106)
+	if _, err := settings.AddColumn("tn", typestest.Tenant(str)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := settings.AddColumn("v", str); err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	settings.TenantColumn, settings.TenantType = 1, typestest.TenantTypeID
+
+	tnUniq := catalog.NewTable(107)
+	if _, err := tnUniq.AddColumn("tn", typestest.Tenant(str)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tnUniq.AddColumn("v", str); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tnUniq.AddUnique("tn_key", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	tnUniq.TenantColumn, tnUniq.TenantType = 1, typestest.TenantTypeID
+
 	st := catalog.NewStream(201)
 	if _, err := st.Schema.AddColumn("msg", str); err != nil {
 		t.Fatal(err)
@@ -148,7 +211,10 @@ func newWatchTestCatalog(t *testing.T) watchTestCatalog {
 	cn.ID = 203
 
 	return watchTestCatalog{
-		tables:    map[string]*catalog.Table{"t": tbl, "comp": comp, "tn": tnTbl},
+		tables: map[string]*catalog.Table{
+			"t": tbl, "comp": comp, "tn": tnTbl,
+			"au": au, "o": o, "settings": settings, "tn_uniq": tnUniq,
+		},
 		streams:   map[string]*catalog.Stream{"s": st},
 		queues:    map[string]*catalog.Queue{"q": q},
 		consumers: map[string]*catalog.Consumer{"c": cn},
@@ -326,6 +392,30 @@ func TestWatchabilityRulesAllCategories(t *testing.T) {
 		{"cte group by omits key", "WITH c AS (SELECT count(*) AS n FROM t GROUP BY name) SELECT n FROM c ORDER BY n LIMIT 5", ro, false},
 		{"cte nullable unique rejected for order", "WITH c AS (SELECT nu, name FROM t) SELECT name FROM c ORDER BY nu LIMIT 5", ro, false},
 		{"cte nullable unique allowed for where pin", "WITH c AS (SELECT nu, name FROM t) SELECT name FROM c WHERE nu = $p LIMIT 5", ro, true},
+
+		// Separate slot spaces: FROM vs GROUP BY vs result slots.
+		{"distinct group by slot space", "SELECT DISTINCT v, count(*) AS c FROM comp WHERE a = 1 GROUP BY v ORDER BY c LIMIT 5", ro, false},
+		{"array distinct group by slot space", "SELECT ARRAY(SELECT DISTINCT v FROM comp WHERE a = 1 GROUP BY v) FROM t", ro, false},
+		{"group by link col order slot space", "SELECT aid, v, count(*) FROM o GROUP BY aid, v ORDER BY au.a, aid LIMIT 5", ro, false},
+		{"cte group by link col slot space", "WITH c AS (SELECT au.a AS z, aid, count(*) AS n FROM o GROUP BY aid, v) SELECT n FROM c ORDER BY z, aid LIMIT 5", ro, false},
+		{"group by link col mirror accepted", "SELECT aid, count(*) FROM o GROUP BY aid ORDER BY au.a LIMIT 5", ro, true},
+		{"cte group by link col mirror accepted", "WITH c AS (SELECT au.a AS z, count(*) AS n FROM o GROUP BY aid) SELECT n FROM c ORDER BY z LIMIT 5", ro, true},
+
+		// Tenant-only PRIMARY KEY and non-NULL UNIQUE tables guarantee at most one row.
+		{"tenant-only pk order limit 1", "SELECT tn, v FROM settings ORDER BY tn LIMIT 1", roTenant, true},
+		{"tenant-only pk where limit 1", "SELECT v FROM settings WHERE tn = $p LIMIT 1", roTenant, true},
+		{"tenant-only pk bare limit 1", "SELECT v FROM settings LIMIT 1", roTenant, true},
+		{"tenant-only unique order limit 1", "SELECT tn, v FROM tn_uniq ORDER BY tn LIMIT 1", roTenant, true},
+		{"tenant-only unique where limit 1", "SELECT v FROM tn_uniq WHERE tn = $p LIMIT 1", roTenant, true},
+		{"tenant-only unique bare limit 1", "SELECT v FROM tn_uniq LIMIT 1", roTenant, true},
+
+		// Structural expression matching in ORDER BY for unnest queries.
+		{"unnest 2-item repeated expr order", "SELECT t.id, x + 1 FROM t, unnest(t.arr) AS x ORDER BY t.id, x + 1 LIMIT 5", ro, true},
+		{"unnest 1-item repeated expr order", "SELECT x + 1 FROM unnest(ARRAY[1,2]) AS x ORDER BY x + 1 LIMIT 5", ro, true},
+		{"array unnest repeated expr order", "SELECT ARRAY(SELECT x + 1 FROM unnest(t.arr) AS x ORDER BY x + 1) FROM t", ro, true},
+		{"unnest 1-item different expr rejected", "SELECT x + 1 FROM unnest(ARRAY[1,2]) AS x ORDER BY x + 2 LIMIT 5", ro, false},
+		{"unnest 1-item aliased expr accepted", "SELECT x + 1 AS y FROM unnest(ARRAY[1,2]) AS x ORDER BY y LIMIT 5", ro, true},
+		{"unnest 1-item aliased repeated expr accepted", "SELECT x + 1 AS y FROM unnest(ARRAY[1,2]) AS x ORDER BY x + 1 LIMIT 5", ro, true},
 	}
 
 	for _, tc := range cases {
@@ -404,5 +494,126 @@ func TestCatalogRefRecorderDeduplicatesAndSorts(t *testing.T) {
 	}
 	if got[1].NameLen() != 1 || got[2].NameLen() != 0 {
 		t.Fatalf("unexpected NameLen: %d, %d", got[1].NameLen(), got[2].NameLen())
+	}
+}
+
+func TestWatchabilityOffsetsAndErrMessage(t *testing.T) {
+	cat := newWatchTestCatalog(t)
+	ro := Request{Query: true, ReadOnly: true}
+	cases := []struct {
+		name   string
+		sql    string
+		req    Request
+		needle string
+	}{
+		{
+			name:   "nested array ordering violation",
+			sql:    "SELECT ARRAY(SELECT name FROM t) FROM t",
+			req:    ro,
+			needle: "ARRAY(",
+		},
+		{
+			name:   "nested limit ordering violation",
+			sql:    "SELECT id FROM t WHERE id IN (SELECT id FROM t LIMIT 1)",
+			req:    ro,
+			needle: "1)",
+		},
+		{
+			name:   "top-level limit ordering violation",
+			sql:    "SELECT id FROM t LIMIT 5",
+			req:    ro,
+			needle: "5",
+		},
+		{
+			name:   "non-select statement violation",
+			sql:    "DELETE FROM t WHERE id = 1",
+			req:    Request{},
+			needle: "DELETE",
+		},
+		{
+			name:   "function violation reports offset once",
+			sql:    "SELECT NOW() FROM t",
+			req:    ro,
+			needle: "NOW()",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := bindWatch(t, cat, tc.sql, tc.req)
+			if err != nil {
+				t.Fatalf("bind %q: %v", tc.sql, err)
+			}
+			wantOffset := strings.Index(tc.sql, tc.needle)
+			if wantOffset < 0 {
+				t.Fatalf("needle %q not found in %q", tc.needle, tc.sql)
+			}
+			gotOffset := b.Watchability.Match(WatchabilityCases[int]{
+				Watchable: func() int {
+					t.Fatalf("%q unexpectedly watchable", tc.sql)
+					return -1
+				},
+				NotWatchable: func(offset int, _ dberr.Msg) int { return offset },
+			})
+			if gotOffset != wantOffset {
+				t.Fatalf("offset = %d, want %d for %q", gotOffset, wantOffset, tc.sql)
+			}
+			errStr := b.Watchability.Err().Error()
+			wantSub := fmt.Sprintf("at offset %d", wantOffset)
+			if !strings.Contains(errStr, wantSub) || strings.Count(errStr, "at offset") != 1 {
+				t.Fatalf("Err() = %q, want substring %q exactly once", errStr, wantSub)
+			}
+		})
+	}
+}
+
+func TestWatchabilityFillGuardsIgnoreWherePins(t *testing.T) {
+	cat := newWatchTestCatalog(t)
+	comp := cat.tables["comp"]
+	i64 := types.Of(types.Int64)
+	keyCol := column(0, 0, "a", dberr.IdentOf(comp.Columns[0]), i64)
+	litOne := &Expr{typ: i64, form: ConstLeaf{}}
+	where := &Expr{
+		typ:  types.Of(types.Bool),
+		form: CompareForm{Op: syntax.OpEq, Left: keyCol, Right: litOne},
+	}
+	groupKeyCol := column(0, 0, "a", dberr.IdentOf(comp.Columns[0]), i64)
+	limitFive := &Expr{typ: i64, form: ConstLeaf{}}
+	q := &Query{
+		From:  []FromItem{{Source: &Table{Def: comp}}},
+		Where: where,
+		Grouping: Grouping{
+			Keys: []*Expr{keyCol},
+			Fill: &Fill{},
+		},
+		Items: []*Expr{groupKeyCol},
+		Limit: limitFive,
+	}
+	chk := watchChecker{
+		out:  &stmtOutput{},
+		pass: &passGates{},
+		memo: map[*Query]cteKeySummary{},
+	}
+	if chk.atMostOneRow(q) {
+		t.Fatal("atMostOneRow returned true for GROUP BY ... FILL despite WHERE pin")
+	}
+	if chk.hasUniqueOrderWithKeys(q, nil) {
+		t.Fatal("hasUniqueOrderWithKeys returned true for unordered GROUP BY ... FILL despite WHERE pin")
+	}
+	sum := chk.computeCTEUniqueKeys(q)
+	if sum.atMostOne || len(sum.keys) != 1 {
+		t.Fatalf("computeCTEUniqueKeys(FILL) = %+v, want atMostOne=false and 1 key", sum)
+	}
+	distinctFill := &Query{
+		From:  q.From,
+		Where: where,
+		Grouping: Grouping{
+			Keys: []*Expr{keyCol},
+			Fill: &Fill{},
+		},
+		Items:    []*Expr{groupKeyCol},
+		Distinct: true,
+	}
+	if chk.hasUniqueOrderWithKeys(distinctFill, nil) {
+		t.Fatal("hasUniqueOrderWithKeys returned true for DISTINCT GROUP BY ... FILL despite WHERE pin")
 	}
 }

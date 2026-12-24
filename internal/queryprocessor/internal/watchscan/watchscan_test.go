@@ -112,6 +112,15 @@ func newTestCat(t *testing.T) testCat {
 	_, _ = shadowed.AddColumn("id", i64)
 	_ = shadowed.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
 
+	arrI64, err := types.ArrayOf(i64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := catalog.NewTable(31)
+	_, _ = other.AddColumn("id", i64)
+	_, _ = other.AddColumn("arr", arrI64)
+	_ = other.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
+
 	appNS := catalog.ObjectID(40)
 	appTbl := catalog.NewTable(41)
 	_, _ = appTbl.AddColumn("id", i64)
@@ -129,6 +138,7 @@ func newTestCat(t *testing.T) testCat {
 			{ns: catalog.PublicID, name: "c"}:                   cn.Object(),
 			{ns: catalog.PublicID, name: "sched"}:               sch.Object(),
 			{ns: catalog.PublicID, name: "cte"}:                 shadowed.Object(),
+			{ns: catalog.PublicID, name: "other"}:               other.Object(),
 			{ns: appNS, name: "t"}:                              appTbl.Object(),
 		},
 		descs: map[catalog.ObjectID]catalog.Descriptor{
@@ -140,6 +150,7 @@ func newTestCat(t *testing.T) testCat {
 			cn.ID:       cn,
 			sch.ID:      sch,
 			shadowed.ID: shadowed,
+			other.ID:    other,
 			appTbl.ID:   appTbl,
 		},
 	}
@@ -299,6 +310,79 @@ func TestRecorderReverseBitmapMergeAndShrinkDelta(t *testing.T) {
 	}
 }
 
+func TestRecorderSharedRange(t *testing.T) {
+	cat := newTestCat(t)
+	rec := NewRecorder(cat, true)
+	sharedLo, err := tablekey.TableRowKey(11, keyspace.NoTenant(), []tablekey.Value{tablekey.Int64(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedHi, err := tablekey.TableRowKey(11, keyspace.NoTenant(), []tablekey.Value{tablekey.Int64(10)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.RecordReadRange(nil, sharedLo, sharedHi); err != nil {
+		t.Fatal(err)
+	}
+	out := rec.Record()
+	if !out.ReadsShared || len(out.SharedReads) != 1 || len(out.LocalReads) != 0 {
+		t.Fatalf("shared range misclassified: %+v", out)
+	}
+	if !bytes.Equal(out.SharedReads[0].Lower, sharedLo) || !bytes.Equal(out.SharedReads[0].Upper, sharedHi) {
+		t.Fatalf("unexpected SharedReads[0]: %+v", out.SharedReads[0])
+	}
+}
+
+func bitmapChunks(start, count uint64) *bitmap.RoaringBitmap {
+	bm := bitmap.NewRoaring()
+	for c := range count {
+		base := (start + c) << 16
+		for i := range uint64(4100) {
+			bm.Add(base + i*2)
+		}
+	}
+	return bm
+}
+
+func assertWatchReadRecordLimit(t *testing.T, err error) {
+	t.Helper()
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.TxTooLarge {
+		t.Fatalf("error = %v, want TX_TOO_LARGE", err)
+	}
+	if got, ok := de.Value(reasons.MetadataLimit); !ok || got != "watch_read_record" {
+		t.Fatalf("limit metadata = (%q, %t), want (watch_read_record, true)", got, ok)
+	}
+}
+
+func TestRecorderReverseBitmapLimit(t *testing.T) {
+	cat := newTestCat(t)
+
+	// First insert exceeding 256 KiB fails without mutating state.
+	rec1 := NewRecorder(cat, true)
+	over := bitmapChunks(0, 33)
+	assertWatchReadRecordLimit(t, rec1.RecordReadReverseBitmap(nil, 11, 1, keyspace.NoTenant(), over))
+	if out := rec1.Record(); out.Bytes != 0 || len(out.SharedReads) != 0 || out.ReadsShared {
+		t.Fatalf("state mutated on rejected initial reverse bitmap: %+v", out)
+	}
+
+	// Merge delta pushing total over 256 KiB fails without mutating state.
+	rec2 := NewRecorder(cat, true)
+	first := bitmapChunks(0, 31)
+	if err := rec2.RecordReadReverseBitmap(nil, 11, 1, keyspace.NoTenant(), first); err != nil {
+		t.Fatalf("initial under-cap reverse bitmap failed: %v", err)
+	}
+	beforeBytes := rec2.Bytes()
+	beforeLen := rec2.Record().SharedReads[0].ReverseRows.EncodedLen()
+	delta := bitmapChunks(31, 2)
+	assertWatchReadRecordLimit(t, rec2.RecordReadReverseBitmap(nil, 11, 1, keyspace.NoTenant(), delta))
+	after := rec2.Record()
+	if after.Bytes != beforeBytes || len(after.SharedReads) != 1 || after.SharedReads[0].ReverseRows.EncodedLen() != beforeLen {
+		t.Fatalf("state mutated on rejected reverse bitmap merge: before=%d/%d after=%d/%d",
+			beforeBytes, beforeLen, after.Bytes, after.SharedReads[0].ReverseRows.EncodedLen())
+	}
+}
+
 func TestSurvivingSelectPrivileges(t *testing.T) {
 	cat := newTestCat(t)
 	var tn tenant.Key
@@ -371,6 +455,76 @@ func TestSurvivingSelectPrivileges(t *testing.T) {
 				mustTarget(authz.ConsumerTarget, pub, "c"),
 			},
 		},
+		{
+			name: "cte shadows catalog table without qualified reference",
+			sql:  "WITH cte AS (SELECT id FROM local) SELECT id FROM cte",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+			},
+		},
+		{
+			name: "dropped alias shadows outer link",
+			sql:  "SELECT 1 FROM local AS x WHERE EXISTS (SELECT 1 FROM dropped AS x WHERE x.sh.label = 'a')",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+			},
+		},
+		{
+			name: "cte alias shadows outer link",
+			sql:  "WITH cte AS (SELECT id FROM other) SELECT 1 FROM local AS x WHERE EXISTS (SELECT 1 FROM cte AS x WHERE x.sh.label = 'a')",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "other"),
+			},
+		},
+		{
+			name: "surviving table without link shadows outer link",
+			sql:  "SELECT 1 FROM local AS x WHERE EXISTS (SELECT 1 FROM other AS x WHERE x.sh.label = 'a')",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "other"),
+			},
+		},
+		{
+			name: "unnest alias shadows outer link",
+			sql:  "SELECT 1 FROM local AS x WHERE EXISTS (SELECT 1 FROM other, unnest(other.arr) AS x WHERE x.sh.label = 'a')",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "other"),
+			},
+		},
+		{
+			name: "order by link privilege",
+			sql:  "SELECT id FROM local ORDER BY sh.label",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "shared"),
+			},
+		},
+		{
+			name: "order by switch link privilege",
+			sql:  "SELECT id FROM local ORDER BY SWITCH $s WHEN 'a' THEN sh.label WHEN 'b' THEN id END",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "shared"),
+			},
+		},
+		{
+			name: "group by link privilege",
+			sql:  "SELECT id FROM local GROUP BY sh.label",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "shared"),
+			},
+		},
+		{
+			name: "having subquery privilege",
+			sql:  "SELECT id FROM local GROUP BY id HAVING EXISTS (SELECT 1 FROM grand)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "grand"),
+				mustTarget(authz.TableTarget, pub, "local"),
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -404,6 +558,35 @@ func TestSurvivingSelectPrivileges(t *testing.T) {
 	}
 	if _, err := SurvivingSelectPrivileges(parsed.Statement.(*syntax.Query), testCat{err: boom}, tn); !errors.Is(err, boom) {
 		t.Fatalf("catalog error = %v, want %v", err, boom)
+	}
+}
+
+func TestSurvivingSelectPrivilegesTenantField(t *testing.T) {
+	cat := newTestCat(t)
+	parsed, perr := syntax.Parse("SELECT id FROM local")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	q := parsed.Statement.(*syntax.Query)
+
+	nonEmpty, err := tenant.Parse(ids.TenantTypeID(1), "acme", "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqs, err := SurvivingSelectPrivileges(q, cat, nonEmpty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reqs) != 1 || reqs[0].Tenant != opt.Some(nonEmpty) {
+		t.Fatalf("non-empty tenant reqs = %+v, want Tenant=%+v", reqs, opt.Some(nonEmpty))
+	}
+
+	emptyReqs, err := SurvivingSelectPrivileges(q, cat, tenant.Key{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(emptyReqs) != 1 || emptyReqs[0].Tenant != opt.None[tenant.Key]() {
+		t.Fatalf("empty tenant reqs = %+v, want Tenant=None", emptyReqs)
 	}
 }
 

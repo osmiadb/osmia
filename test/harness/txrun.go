@@ -459,8 +459,13 @@ func endServer(p *serverProcess, dir string, i int, sig syscall.Signal) (_ check
 
 // copySegments copies the WAL segments, the files *.wal, in the directory
 // from to the directory into. A directory from that does not exist has no
-// segment.
+// segment. Any error reading a listed segment, including fs.ErrNotExist, is
+// returned.
 func copySegments(from, into string) error {
+	return copySegmentsWithOptions(from, into, false, nil)
+}
+
+func copySegmentsWithOptions(from, into string, skipMissing bool, beforeRead func(name string)) error {
 	entries, err := os.ReadDir(from)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -472,8 +477,14 @@ func copySegments(from, into string) error {
 		if !strings.HasSuffix(e.Name(), walSuffix) || !e.Type().IsRegular() {
 			continue
 		}
+		if beforeRead != nil {
+			beforeRead(e.Name())
+		}
 		data, err := os.ReadFile(filepath.Join(from, e.Name()))
 		if err != nil {
+			if skipMissing && errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
 			return fmt.Errorf("read the WAL segment %s: %w", e.Name(), err)
 		}
 		if err := os.WriteFile(filepath.Join(into, e.Name()), data, 0o644); err != nil {
@@ -483,30 +494,48 @@ func copySegments(from, into string) error {
 	return nil
 }
 
-type shardReadBack struct {
-	commits []history.Commit
-	state   check.State
-	layers  history.Model
-	refused error
+// liveCopyHooks holds optional callbacks that force archival interleavings
+// during copyLiveSegmentsWithHooks. The zero value runs no hooks.
+type liveCopyHooks struct {
+	beforeReadWALFile func(name string)
+	betweenDirs       func()
 }
 
-type multiReadBack struct {
-	frames  []commitlog.FrameEntry
-	byShard map[ids.ShardID]*shardReadBack
+// copyLiveSegments snapshots WAL segments from a running server whose disk
+// keeps removed segments via newKeepDisk(linkInto(removed)).
+func copyLiveSegments(walDir, removed, into string) error {
+	return copyLiveSegmentsWithHooks(walDir, removed, into, liveCopyHooks{})
 }
 
-// readMultiCommits reads all CommitLog frames and per-shard committed entries
-// from walDir + removed by copying segments into into, and replays each shard's
-// entries into a fresh empty State Machine.
-func readMultiCommits(ctx context.Context, walDir, removed, into string) (_ *multiReadBack, err error) {
-	if err := os.Mkdir(into, 0o755); err != nil {
-		return nil, fmt.Errorf("make the directory of the copy of the WAL: %w", err)
+// copyLiveSegmentsWithHooks copies walDir first and removed second into into:
+//
+//   - createSegment writes and syncs a .tmp file before atomically renaming it
+//     to .wal, so every visible .wal file has a valid header.
+//   - segmentWriter stops appending to and syncs seq.wal before creating
+//     (seq+1).wal, so only the highest segment in walDir can still be
+//     receiving appends.
+//   - reclaim.Remover removes closed segments in strictly ascending sequence
+//     order, and newKeepDisk (linkInto) links walDir/seq.wal into
+//     removed/seq.wal before unlinking walDir/seq.wal.
+//
+// Copying walDir first (tolerating fs.ErrNotExist only for individual .wal
+// files unlinked between os.ReadDir and os.ReadFile) and then removed (without
+// tolerating fs.ErrNotExist, overwriting any segment already copied from
+// walDir with its sealed immutable copy) guarantees a contiguous 1..S_max
+// prefix where every segment below S_max is sealed and complete and every
+// commit acknowledged before the copy started is included. Any torn active
+// tail on S_max is truncated cleanly by commitlog.Open.
+func copyLiveSegmentsWithHooks(walDir, removed, into string, hooks liveCopyHooks) error {
+	if err := copySegmentsWithOptions(walDir, into, true, hooks.beforeReadWALFile); err != nil {
+		return err
 	}
-	for _, from := range []string{removed, walDir} {
-		if err := copySegments(from, into); err != nil {
-			return nil, err
-		}
+	if hooks.betweenDirs != nil {
+		hooks.betweenDirs()
 	}
+	return copySegments(removed, into)
+}
+
+func scanCopiedCommitLogFrames(ctx context.Context, into string) (_ []commitlog.FrameEntry, err error) {
 	cl, err := commitlog.Open(vfs.OS{}, into, commitlog.Options{})
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -525,6 +554,50 @@ func readMultiCommits(ctx context.Context, walDir, removed, into string) (_ *mul
 		return nil
 	}); err != nil {
 		return nil, fmt.Errorf("scan frames of the copy of the CommitLog: %w", err)
+	}
+	return frames, nil
+}
+
+// readLiveCommitLogFrames copies WAL segments from a running server using
+// copyLiveSegments, opens the copied CommitLog, and returns all scanned frames.
+func readLiveCommitLogFrames(ctx context.Context, walDir, removed, into string) ([]commitlog.FrameEntry, error) {
+	if err := os.Mkdir(into, 0o755); err != nil {
+		return nil, fmt.Errorf("make the directory of the copy of the WAL: %w", err)
+	}
+	if err := copyLiveSegments(walDir, removed, into); err != nil {
+		return nil, err
+	}
+	return scanCopiedCommitLogFrames(ctx, into)
+}
+
+type shardReadBack struct {
+	commits []history.Commit
+	state   check.State
+	layers  history.Model
+	refused error
+}
+
+type multiReadBack struct {
+	frames  []commitlog.FrameEntry
+	byShard map[ids.ShardID]*shardReadBack
+}
+
+// readMultiCommits reads all CommitLog frames and per-shard committed entries
+// from a stopped server's walDir + removed by copying segments into into
+// strictly (never tolerating fs.ErrNotExist on individual files), and replays
+// each shard's entries into a fresh empty State Machine.
+func readMultiCommits(ctx context.Context, walDir, removed, into string) (_ *multiReadBack, err error) {
+	if err := os.Mkdir(into, 0o755); err != nil {
+		return nil, fmt.Errorf("make the directory of the copy of the WAL: %w", err)
+	}
+	for _, from := range []string{removed, walDir} {
+		if err := copySegments(from, into); err != nil {
+			return nil, err
+		}
+	}
+	frames, err := scanCopiedCommitLogFrames(ctx, into)
+	if err != nil {
+		return nil, err
 	}
 	shardFrames, err := bucketFramesByShard(frames)
 	if err != nil {

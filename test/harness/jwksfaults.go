@@ -358,20 +358,26 @@ func (e *jwksFaultEnv) lookupIssuerIDs(ctx context.Context) (map[string]uint64, 
 func readIssuerIDs(ctx context.Context, dir, dataDir, removedDir string, seq int) (map[string]uint64, error) {
 	into := filepath.Join(dir, fmt.Sprintf("issuer-readback-%d", seq))
 	defer func() { _ = os.RemoveAll(into) }()
-	mr, err := readMultiCommits(ctx, filepath.Join(dataDir, serverWALDir), removedDir, into)
+	frames, err := readLiveCommitLogFrames(ctx, filepath.Join(dataDir, serverWALDir), removedDir, into)
 	if err != nil {
 		return nil, err
 	}
-	meta := mr.byShard[shardmap.MetaID]
-	if meta == nil {
-		return nil, errors.New("meta shard missing from WAL readback")
-	}
 	byID := map[uint64]string{}
 	out := map[string]uint64{}
-	for _, cm := range meta.commits {
-		entry, err := logentry.DecodeEntry(cm.LSN, cm.Data)
+	want := logentry.LSN(1)
+	metaFrames := 0
+	for _, fe := range frames {
+		if fe.ShardID != shardmap.MetaID {
+			continue
+		}
+		if fe.LSN != want {
+			return nil, fmt.Errorf("shard %q frame has LSN %d, want contiguous LSN %d", fe.ShardID, fe.LSN, want)
+		}
+		want++
+		metaFrames++
+		entry, err := logentry.DecodeEntry(fe.LSN, fe.Data)
 		if err != nil {
-			return nil, fmt.Errorf("decode Meta entry at LSN %d: %w", cm.LSN, err)
+			return nil, fmt.Errorf("decode Meta entry at LSN %d: %w", fe.LSN, err)
 		}
 		for _, m := range entry.Mutations {
 			switch mut := m.(type) {
@@ -408,6 +414,9 @@ func readIssuerIDs(ctx context.Context, dir, dataDir, removedDir string, seq int
 				}
 			}
 		}
+	}
+	if metaFrames == 0 {
+		return nil, errors.New("meta shard missing from WAL readback")
 	}
 	return out, nil
 }

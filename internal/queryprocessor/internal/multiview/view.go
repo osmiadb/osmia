@@ -1042,7 +1042,7 @@ func planNeeds(p plan.Plan) shardNeeds {
 			if viewNeeds(n, &needs) {
 				shardViews++
 			}
-		case *plan.DeadLetterScan, *plan.UnsettledScan:
+		case *plan.DeadLetterScan, *plan.UnsettledScan, *plan.CompletedScan:
 			needs.dataShards = true
 		}
 	}, roots...)

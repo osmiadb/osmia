@@ -181,6 +181,9 @@ func source(item bind.FromItem, at Place, ctx fromContext) Node {
 		UnsettledEvents: func(s *bind.UnsettledEvents) Node {
 			return &UnsettledScan{Source: *s, At: item.At, Keys: unsettledKeys(*s, terms(ctx.where), at)}
 		},
+		CompletedEvents: func(s *bind.CompletedEvents) Node {
+			return &CompletedScan{Source: *s, At: item.At, Keys: completedKeys(*s, terms(ctx.where), at)}
+		},
 		SystemView: func(src *bind.SystemView) Node {
 			return &SystemView{View: src.View, Mode: src.Mode, width: len(item.Columns)}
 		},

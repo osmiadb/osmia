@@ -103,6 +103,7 @@ var largestTokens = map[pageKind][][]types.Value{
 	streamHeapPage:     {rowOfWhere()},
 	deadLetterHeapPage: {rowOfWhere()},
 	unsettledHeapPage:  {rowOfWhere()},
+	completedHeapPage:  {rowOfWhere()},
 	// The items of ORDER BY are the columns of the key of the range: up to
 	// bind.MaxOrderItems of them, as a column that WHERE sets to one value
 	// can repeat, and then the primary key.
@@ -126,6 +127,7 @@ var largestTokens = map[pageKind][][]types.Value{
 	streamScheduledPage: {rowOfWhere(), appendAll(tenantValues(bind.MaxOrderItems), []types.Value{types.TimestampValue(timeval.Timestamp{}), types.Uint64Value(1)})},
 	deadLetterKeyPage:   {rowOfWhere(), appendAll(tenantValues(bind.MaxOrderItems), []types.Value{types.TimestampValue(timeval.Timestamp{}), types.UUIDValue([16]byte{})})},
 	unsettledKeyPage:    {rowOfWhere(), appendAll(tenantValues(bind.MaxOrderItems), []types.Value{types.TimestampValue(timeval.Timestamp{}), types.Uint64Value(1)})},
+	completedKeyPage:    {rowOfWhere(), appendAll(tenantValues(bind.MaxOrderItems), []types.Value{types.TimestampValue(timeval.Timestamp{}), types.UUIDValue([16]byte{})})},
 }
 
 // maxEncodedPageTokenBytes is the length of the largest token of every

@@ -10,10 +10,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
@@ -2206,5 +2208,163 @@ func TestOrderBySwitchPaginationEquivalence(t *testing.T) {
 	}
 	if orders[true] == 0 || orders[false] == 0 {
 		t.Errorf("the generated branches read in the order of a key %d times and sorted %d times; want both", orders[true], orders[false])
+	}
+}
+
+// TestCompletedEventsPaginationProperty verifies forward and backward
+// pagination equivalence (key-ordered on _completed_at vs bounded heap on
+// _event_id, _deliver_count, and mixed directions) across QueryPage and
+// read-only Interactive transactions for global and TENANT KEY Consumer,
+// Queue, and Schedule targets.
+func TestCompletedEventsPaginationProperty(t *testing.T) {
+	clk := clock.NewVirtual(clock.Real{})
+	bg := backgroundtest.New(t, clk)
+	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := node.Open(node.Options{
+		InMemory: true,
+		Clock:    clk,
+		Metrics:  reg,
+		Stop:     func(_ context.Context, err error) error { return err },
+		Executor: bg,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cerr := n.Close(context.Background(), false); cerr != nil {
+			t.Errorf("close node: %v", cerr)
+		}
+	})
+	p, err := n.Lead(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lp := mintTestAdminPrincipal(t, n, p)
+	mustExec := func(tn tenant.Key, sqls ...string) {
+		t.Helper()
+		steps := make([]queryprocessor.Step, len(sqls))
+		for i, s := range sqls {
+			steps[i] = queryprocessor.Step{SQL: s}
+		}
+		if _, err := executeTx(p, t.Context(), tn, steps, nil, nil); err != nil {
+			t.Fatalf("ExecuteTx(%v, %v): %v", tn, sqls, err)
+		}
+	}
+	mustExec(tenant.Key{},
+		"CREATE TENANT TYPE tk_s AS STRING",
+		"CREATE STREAM gs (k INT64)",
+		"CREATE CONSUMER gc ON gs WITH (retry_delay_min = '0.001 seconds', retry_delay_max = '0.001 seconds')",
+		"CREATE QUEUE gq (k INT64) WITH (retry_delay_min = '0.001 seconds', retry_delay_max = '0.001 seconds')",
+		"CREATE SCHEDULE gsc WITH (cron = '0 0 * * *', retry_delay_min = '0.001 seconds', retry_delay_max = '0.001 seconds')",
+		"CREATE STREAM ts (ws tk_s, k INT64) TENANT KEY (ws)",
+		"CREATE CONSUMER tc ON ts WITH (retry_delay_min = '0.001 seconds', retry_delay_max = '0.001 seconds')",
+		"CREATE QUEUE tq (ws tk_s, k INT64) TENANT KEY (ws) WITH (retry_delay_min = '0.001 seconds', retry_delay_max = '0.001 seconds')",
+	)
+	tnAcme, err := p.ResolveTenant(t.Context(), "public.tk_s", "acme", dberr.Sprintf("the tenant of the test"))
+	if err != nil {
+		t.Fatalf("resolve tenant: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		tn   tenant.Key
+		obj  string
+		emit string
+	}{
+		{"global_consumer", tenant.Key{}, "gc", "EMIT INTO gs (k) VALUES (%d)"},
+		{"global_queue", tenant.Key{}, "gq", "EMIT INTO gq (k) VALUES (%d)"},
+		{"global_schedule", tenant.Key{}, "gsc", "TRIGGER SCHEDULE gsc"},
+		{"tenant_consumer", tnAcme, "tc", "EMIT INTO ts (k) VALUES (%d)"},
+		{"tenant_queue", tnAcme, "tq", "EMIT INTO tq (k) VALUES (%d)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := range 7 {
+				if strings.Contains(tc.emit, "%d") {
+					mustExec(tc.tn, fmt.Sprintf(tc.emit, i))
+				} else {
+					mustExec(tc.tn, tc.emit)
+				}
+			}
+			consumeCap, err := auth.AuthorizeConsume(lp, tc.tn)
+			if err != nil {
+				t.Fatalf("authorize consume: %v", err)
+			}
+			sub, err := n.Delivery().Subscribe(t.Context(), tc.obj, tc.tn, 0, consumeCap, delivery.RegisteredBinding(
+				func(func(error), func(auth.LivePrincipal) error) (func(), error) { return func() {}, nil },
+				func(error) {},
+			))
+			if err != nil {
+				t.Fatalf("subscribe %s: %v", tc.obj, err)
+			}
+			defer sub.Close()
+			if err := sub.AddCredits(16); err != nil {
+				t.Fatalf("add credits: %v", err)
+			}
+			bg.RunUntilQuiet()
+			for i := range 7 {
+				msg, err := sub.Next(t.Context())
+				if err != nil {
+					t.Fatalf("next %s[%d]: %v", tc.obj, i, err)
+				}
+				// Share timestamps across adjacent events to exercise _event_id tie-breaking.
+				if i%2 == 0 {
+					if _, err := clk.Advance(10 * time.Millisecond); err != nil {
+						t.Fatal(err)
+					}
+				}
+				switch i % 3 {
+				case 0:
+					mustExec(tc.tn, fmt.Sprintf("ACK ON %s '%s'", tc.obj, msg.Receipt))
+				case 1:
+					mustExec(tc.tn, fmt.Sprintf("TERM ON %s '%s' REASON 'r%d'", tc.obj, msg.Receipt, i))
+				case 2:
+					mustExec(tc.tn, fmt.Sprintf("NAK ON %s '%s' DELAY INTERVAL '0.001 seconds' REASON 'n%d'", tc.obj, msg.Receipt, i))
+					if _, err := clk.Advance(time.Millisecond); err != nil {
+						t.Fatal(err)
+					}
+					if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+						t.Fatal(err)
+					}
+					bg.RunUntilQuiet()
+					msg2, err := sub.Next(t.Context())
+					if err != nil {
+						t.Fatalf("redeliver %s[%d]: %v", tc.obj, i, err)
+					}
+					mustExec(tc.tn, fmt.Sprintf("ACK ON %s '%s'", tc.obj, msg2.Receipt))
+				}
+				bg.RunUntilQuiet()
+			}
+			queries := []string{
+				"SELECT _event_id, _seq, _completed_at, _outcome, _deliver_count, _last_error FROM completed_events(" + tc.obj + ") ORDER BY _completed_at ASC",
+				"SELECT _event_id, _seq, _completed_at, _outcome, _deliver_count, _last_error FROM completed_events(" + tc.obj + ") ORDER BY _completed_at DESC",
+				"SELECT _event_id, _seq, _completed_at, _outcome, _deliver_count, _last_error FROM completed_events(" + tc.obj + ") ORDER BY _completed_at ASC, _event_id ASC",
+				"SELECT _event_id, _seq, _completed_at, _outcome, _deliver_count, _last_error FROM completed_events(" + tc.obj + ") ORDER BY _completed_at ASC, _event_id DESC",
+				"SELECT _event_id, _seq, _completed_at, _outcome, _deliver_count, _last_error FROM completed_events(" + tc.obj + ") ORDER BY _event_id ASC",
+				"SELECT _event_id, _seq, _completed_at, _outcome, _deliver_count, _last_error FROM completed_events(" + tc.obj + ") ORDER BY _deliver_count DESC, _seq ASC",
+			}
+			if _, hasTn := tc.tn.Get(); hasTn {
+				queries = append(queries,
+					"SELECT _seq, ws FROM completed_events("+tc.obj+") ORDER BY ws ASC, _completed_at ASC",
+					"SELECT _seq, ws FROM completed_events("+tc.obj+") ORDER BY ws DESC, _completed_at DESC",
+				)
+			}
+			for _, sql := range queries {
+				want := runUnpaginatedIn(t, p, tc.tn, sql)
+				if len(want) != 7 {
+					t.Fatalf("%s returned %d rows, want 7", sql, len(want))
+				}
+				for _, ps := range []uint32{1, 2, 3, 7, 10} {
+					walkForwardAndBackwardIn(t, p, tc.tn, sql, ps, want)
+					if err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tc.tn, Cap: authorizeDataTx(t, lp, tc.tn), ReadOnly: true}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
+						walkInteractiveForwardAndBackward(t, itx, sql, ps, want)
+						return queryprocessor.Rollback, nil
+					}); err != nil {
+						t.Fatalf("readonly interactive %q: %v", sql, err)
+					}
+				}
+			}
+		})
 	}
 }

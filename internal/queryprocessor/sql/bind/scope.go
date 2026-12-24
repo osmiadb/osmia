@@ -313,7 +313,7 @@ func (s *scope) resolveMember(ref *syntax.ColumnRef) (*scope, int, memberRef, []
 // such as a query of WITH, is no object of the catalog, and the error names
 // no object.
 func (r *relation) missingColumn(name *syntax.Ident, at int) error {
-	if r.table == nil && r.events == nil {
+	if r.object == "" {
 		return columnNotFound(dberr.Sprintf("%s.%s", r.nameMsg(), dberr.IdentOf(name)), at)
 	}
 	colID := dberr.Qualified(dberr.Qualified(nameIdent("schema", r.schema), nameIdent("object", r.object)), dberr.IdentOf(name))

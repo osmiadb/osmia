@@ -21,8 +21,8 @@ type FromItem struct {
 }
 
 // Source is what gives the rows of an item of FROM: *Table, *Stream,
-// *ScheduledEvents, *DeadLetters, *UnsettledEvents, *SystemView, *Unnest, or
-// *WithRef.
+// *ScheduledEvents, *DeadLetters, *UnsettledEvents, *CompletedEvents,
+// *SystemView, *Unnest, or *WithRef.
 type Source interface {
 	source()
 	accept(v sourceVisitor)
@@ -36,6 +36,7 @@ type sourceVisitor interface {
 	scheduledEvents(*ScheduledEvents)
 	deadLetters(*DeadLetters)
 	unsettledEvents(*UnsettledEvents)
+	completedEvents(*CompletedEvents)
 	systemView(*SystemView)
 	unnest(*Unnest)
 	withRef(*WithRef)
@@ -51,6 +52,7 @@ func (m *sourceMatcher[R]) stream(s *Stream)                   { m.out = m.h.Str
 func (m *sourceMatcher[R]) scheduledEvents(s *ScheduledEvents) { m.out = m.h.ScheduledEvents(s) }
 func (m *sourceMatcher[R]) deadLetters(s *DeadLetters)         { m.out = m.h.DeadLetters(s) }
 func (m *sourceMatcher[R]) unsettledEvents(s *UnsettledEvents) { m.out = m.h.UnsettledEvents(s) }
+func (m *sourceMatcher[R]) completedEvents(s *CompletedEvents) { m.out = m.h.CompletedEvents(s) }
 func (m *sourceMatcher[R]) systemView(s *SystemView)           { m.out = m.h.SystemView(s) }
 func (m *sourceMatcher[R]) unnest(s *Unnest)                   { m.out = m.h.Unnest(s) }
 func (m *sourceMatcher[R]) withRef(s *WithRef)                 { m.out = m.h.WithRef(s) }
@@ -60,6 +62,7 @@ func (s *Stream) accept(v sourceVisitor)          { v.stream(s) }
 func (s *ScheduledEvents) accept(v sourceVisitor) { v.scheduledEvents(s) }
 func (s *DeadLetters) accept(v sourceVisitor)     { v.deadLetters(s) }
 func (s *UnsettledEvents) accept(v sourceVisitor) { v.unsettledEvents(s) }
+func (s *CompletedEvents) accept(v sourceVisitor) { v.completedEvents(s) }
 func (s *SystemView) accept(v sourceVisitor)      { v.systemView(s) }
 func (s *Unnest) accept(v sourceVisitor)          { v.unnest(s) }
 func (s *WithRef) accept(v sourceVisitor)         { v.withRef(s) }
@@ -73,6 +76,7 @@ type SourceHandlers[R any] struct {
 	ScheduledEvents func(*ScheduledEvents) R
 	DeadLetters     func(*DeadLetters) R
 	UnsettledEvents func(*UnsettledEvents) R
+	CompletedEvents func(*CompletedEvents) R
 	SystemView      func(*SystemView) R
 	Unnest          func(*Unnest) R
 	WithRef         func(*WithRef) R

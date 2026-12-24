@@ -58,6 +58,7 @@
 //	{"op":"space","name":"disk_space","mode":"avail","avail_bytes":1024} {"avail_bytes":1024,"used_bytes":0,"now":"2100-01-01T00:05:00Z","space_gen":1}
 //	{"op":"space","name":"disk_space","mode":"cap","cap_bytes":4096,"enospc":true} {"avail_bytes":4096,"used_bytes":0,"now":"2100-01-01T00:05:00Z","space_gen":2}
 //	{"op":"space","name":"disk_space","mode":"clear"} {"avail_bytes":0,"used_bytes":0,"now":"2100-01-01T00:05:00Z","space_gen":3}
+//	{"op":"clone_pinned"}                            {"pinned_clone_bytes":0}
 //	{"op":"resume"}                                  {}
 package testport
 

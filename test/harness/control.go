@@ -119,6 +119,8 @@ type controlResponse struct {
 	AvailBytes *uint64 `json:"avail_bytes,omitempty"`
 	UsedBytes  *uint64 `json:"used_bytes,omitempty"`
 	SpaceGen   *uint64 `json:"space_gen,omitempty"`
+	// PinnedCloneBytes is returned by a clone_pinned request.
+	PinnedCloneBytes *int64 `json:"pinned_clone_bytes,omitempty"`
 }
 
 // control is the control connection of a server process.

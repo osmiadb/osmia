@@ -25,14 +25,17 @@ const (
 )
 
 type quiesceDrive struct {
-	src      string
-	dst      string
-	defects  []string
-	nextMark int64
-	now      time.Time
-	tLife1   time.Time
-	tLife2   time.Time
-	sidecars map[int]*history.BackupSidecar
+	src             string
+	dst             string
+	defects         []string
+	nextMark        int64
+	now             time.Time
+	tLife1          time.Time
+	tLife2          time.Time
+	sidecars        map[int]*history.BackupSidecar
+	overdueInFlight []*osmiav1.DeliveredMessage
+	life2Settled    bool
+	life2Resumed    bool
 }
 
 func (d *quiesceDrive) marker() int64 {
@@ -152,24 +155,30 @@ func (d *quiesceDrive) closeQuiesceObs(dir string, life, endAt int) error {
 }
 
 // QuiesceFaultRun drives Schedules, delayed/expiring Streams, Consumers
-// (ACK/NAK/DEFER/TERM and Extend after ack_wait elapses during pause and
-// immediately after RESUME BACKGROUND), and cross-shard Outbox across PAUSE
-// BACKGROUND, --quiesce restart, SIGKILL, and TRIGGER SCHEDULE. quiescecheck
-// inside CheckRunTransactions is the sole observer of OP-4 and
-// quiescecheck.SceneNames.
+// (ACK/NAK/DEFER/TERM and Extend after ack_wait elapses during pause,
+// immediately after RESUME BACKGROUND, and across life-1 SIGKILL into life 2
+// while still paused), and cross-shard Outbox across PAUSE BACKGROUND,
+// --quiesce restart, SIGKILL, and TRIGGER SCHEDULE. quiescecheck inside
+// CheckRunTransactions is the sole observer of OP-4 and quiescecheck.SceneNames.
 func QuiesceFaultRun(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
+	res, _, _, err := runQuiesceFault(ctx, root, s, defects)
+	return res, 0, err
+}
+
+func runQuiesceFault(ctx context.Context, root string, s Seed, defects []string) (*Result, bool, bool, error) {
 	if !testport.Enabled {
-		return nil, 0, errors.New("a quiesce harness run uses the control clock of the test-only build; run the tests with -tags osmiatest")
+		return nil, false, false, errors.New("a quiesce harness run uses the control clock of the test-only build; run the tests with -tags osmiatest")
 	}
 	layout := sqlmodel.DefaultTenantLayout()
 	src, dst, _, _ := workload.BackupTenantPair(layout)
 	t0 := time.Date(2026, 6, 1, 11, 0, 0, 0, time.UTC).Add(15 * time.Second)
 	// Life 0: client PAUSE BACKGROUND -> settlements/Extend/TRIGGER SCHEDULE/
-	// delayed & expiring emits/cross-shard outbox -> RESUME BACKGROUND.
+	// delayed & expiring emits/cross-shard outbox -> RESUME BACKGROUND -> take
+	// 5 fresh INFLIGHT deliveries left unsettled across life-1 SIGKILL.
 	// Life 1: starts with --quiesce (records background_quiesce_flag), verifies
 	// paused state, persists life-1 sidecar before trigger/kill -> SIGKILL.
-	// Life 2: restarts still paused, verifies paused state, persists life-2
-	// sidecar, then RESUME BACKGROUND.
+	// Life 2: restarts still paused, settles the overdue INFLIGHT receipts
+	// (ACK/NAK/DEFER/TERM + Extend) while paused, then RESUME BACKGROUND.
 	tLife1 := t0.Add(3 * time.Minute)
 	tLife2 := t0.Add(5 * time.Minute)
 	d := &quiesceDrive{
@@ -203,7 +212,8 @@ func QuiesceFaultRun(ctx context.Context, root string, s Seed, defects []string)
 			return d.runRestart(ctx, srv, life)
 		},
 	}
-	return runServerFault(ctx, root, run)
+	res, _, err := runServerFault(ctx, root, run)
+	return res, d.life2Settled, d.life2Resumed, err
 }
 
 func (d *quiesceDrive) runLife0(ctx context.Context, srv scriptServer) error {
@@ -306,14 +316,72 @@ func (d *quiesceDrive) runLife0(ctx context.Context, srv scriptServer) error {
 		return err
 	}
 
-	// Extend the fifth delivery immediately after RESUME BACKGROUND.
+	// Extend the fifth delivery immediately after RESUME BACKGROUND, then ACK
+	// it so c_fan has capacity for a fresh 5-event batch held INFLIGHT across
+	// life-1 SIGKILL.
 	if err := cw.settle(ctx, inFlight[4], history.Settlement{Receipt: inFlight[4].GetReceipt(), Action: history.SettleExtend}); err != nil {
 		return err
 	}
 	if len(d.defects) == 0 && !cw.settled {
 		return errors.New("EXTEND of delivery 4 immediately after RESUME BACKGROUND did not take effect")
 	}
-	return d.advance(srv.ctl, 5*time.Second)
+	if err := cw.settle(ctx, inFlight[4], history.Settlement{Receipt: inFlight[4].GetReceipt(), Action: history.SettleAck}); err != nil {
+		return err
+	}
+	preEventIDs := make(map[string]bool, len(inFlight))
+	for _, msg := range inFlight {
+		preEventIDs[string(msg.GetEventId())] = true
+	}
+	killPreOps := make([]workload.TxOp, 0, 5)
+	for i := range 5 {
+		killPreOps = append(killPreOps, workload.ExecuteTxOp(d.src,
+			history.Step{
+				SQL:    "EMIT INTO " + workload.CwFanStream + " (type, payload) VALUES ($p1, $p2)",
+				Params: []history.Value{history.StringValue(workload.EventTypes[0]), history.BytesValue(fmt.Appendf(nil, "kill-pre-%d", i))},
+			},
+			workload.MarkerStepIn(d.src, d.marker()),
+		))
+	}
+	if err := d.sendOps(ctx, client, srv.rec, 0, 0, "pre-kill-inflight", killPreOps); err != nil {
+		return err
+	}
+	overdue, err := d.takeFreshBatch(ctx, cw, 5, preEventIDs)
+	if err != nil {
+		return err
+	}
+	d.overdueInFlight = overdue
+	return cw.closeConn()
+}
+
+func (d *quiesceDrive) takeFreshBatch(ctx context.Context, cw *consumerWorker, want int, skipEventIDs map[string]bool) ([]*osmiav1.DeliveredMessage, error) {
+	var got []*osmiav1.DeliveredMessage
+	for i := 0; len(got) < want; i++ {
+		msg, ok, ended := cw.conn.take()
+		switch {
+		case ok:
+			cw.record(msg)
+			cw.conn.credit(1)
+			if skipEventIDs[string(msg.GetEventId())] {
+				if err := cw.settle(ctx, msg, history.Settlement{Receipt: msg.GetReceipt(), Action: history.SettleAck}); err != nil {
+					return got, err
+				}
+				continue
+			}
+			got = append(got, msg)
+			continue
+		case ended:
+			return got, fmt.Errorf("consume stream of %s ended after %d of %d fresh deliveries", workload.CwFanName, len(got), want)
+		case i == quiesceTakeTries:
+			if len(d.defects) > 0 {
+				return got, nil
+			}
+			return got, fmt.Errorf("consume stream of %s delivered %d of %d fresh events", workload.CwFanName, len(got), want)
+		case len(d.defects) > 0 && i >= 50:
+			return got, nil
+		}
+		<-clock.NewTimer(clock.Real{}, quiesceTakePoll).C()
+	}
+	return got, nil
 }
 
 func (d *quiesceDrive) runRestart(ctx context.Context, srv scriptServer, life int) error {
@@ -348,8 +416,8 @@ func (d *quiesceDrive) runRestart(ctx context.Context, srv scriptServer, life in
 	case 2:
 		d.now = d.tLife2
 		// Life 2 must recover with background_paused persisted from life 1,
-		// record its observation before RESUME, and verify RESUME BACKGROUND
-		// clears the paused state.
+		// settle the overdue INFLIGHT receipts carried across life-1 SIGKILL
+		// while still paused, then verify RESUME BACKGROUND clears pause.
 		if err := d.checkBackgroundPaused(ctx, client, srv.rec, srv.worker, life, true); err != nil {
 			return err
 		}
@@ -357,6 +425,29 @@ func (d *quiesceDrive) runRestart(ctx context.Context, srv scriptServer, life in
 			return err
 		}
 		<-clock.NewTimer(clock.Real{}, 100*time.Millisecond).C()
+		if len(d.defects) == 0 && len(d.overdueInFlight) != 5 {
+			return fmt.Errorf("life %d carried %d overdue INFLIGHT receipts, want 5", life, len(d.overdueInFlight))
+		}
+		cw := &consumerWorker{
+			w: srv.worker, life: life, consumer: workload.CwFanName, oneTenant: d.src,
+			rng: rand.New(rand.NewPCG(0, 0)), rec: srv.rec, client: client,
+			markers: consumerMarkers, layout: srv.layout, acked: map[string]int{}, termed: map[string]int{},
+		}
+		actions := []string{history.SettleAck, history.SettleNak, history.SettleDefer, history.SettleTerm, history.SettleExtend}
+		allSettled := len(d.overdueInFlight) == len(actions)
+		for i := range min(len(d.overdueInFlight), len(actions)) {
+			action := actions[i]
+			if err := cw.settle(ctx, d.overdueInFlight[i], history.Settlement{Receipt: d.overdueInFlight[i].GetReceipt(), Action: action}); err != nil {
+				return err
+			}
+			if !cw.settled {
+				allSettled = false
+				if len(d.defects) == 0 {
+					return fmt.Errorf("life %d overdue %s of delivery %d while paused did not take effect", life, action, i)
+				}
+			}
+		}
+		d.life2Settled = allSettled
 		if err := d.controlBG(ctx, client.db, srv.rec, srv.worker, life, "RESUME", true); err != nil {
 			return err
 		}
@@ -366,6 +457,7 @@ func (d *quiesceDrive) runRestart(ctx context.Context, srv scriptServer, life in
 		if err := d.checkBackgroundPaused(ctx, client, srv.rec, srv.worker, life, false); err != nil {
 			return err
 		}
+		d.life2Resumed = true
 		return d.advance(srv.ctl, 2*time.Second)
 	default:
 		return nil

@@ -195,3 +195,47 @@ func TestTearBodyBytesDeletedKeysAndRecordedStatus(t *testing.T) {
 		t.Fatalf("CloseErr = %v", err)
 	}
 }
+
+func TestLargeGetRecordedStatusVisibleImmediately(t *testing.T) {
+	srv := s3fake.New(s3fake.Options{Bucket: "bk"})
+	t.Cleanup(srv.Close)
+	client := &http.Client{Transport: srv.Transport()}
+
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 256<<10)
+	putReq, err := http.NewRequestWithContext(t.Context(), http.MethodPut, srv.URL()+"/bk/large", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	putResp, err := client.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT = %d, want 200", putResp.StatusCode)
+	}
+
+	for i := range 32 {
+		srv.ClearRequests()
+		getReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL()+"/bk/large", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		getResp, err := client.Do(getReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, rerr := io.ReadAll(getResp.Body)
+		_ = getResp.Body.Close()
+		if rerr != nil {
+			t.Fatalf("iter %d ReadAll: %v", i, rerr)
+		}
+		if len(got) != len(payload) {
+			t.Fatalf("iter %d len = %d, want %d", i, len(got), len(payload))
+		}
+		reqs := srv.Requests()
+		if len(reqs) != 1 || reqs[0].Status != http.StatusOK {
+			t.Fatalf("iter %d Requests = %+v, want single request with status 200", i, reqs)
+		}
+	}
+}

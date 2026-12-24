@@ -6,7 +6,6 @@
 package s3fake
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -291,29 +290,25 @@ func (s *Server) parseTarget(r *http.Request) (key string, routing RoutingStyle,
 
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
+	onHeader func(code int)
+	wrote    bool
 }
 
 func (sr *statusRecorder) WriteHeader(code int) {
-	if sr.status == 0 {
-		sr.status = code
+	if !sr.wrote {
+		sr.wrote = true
+		if sr.onHeader != nil {
+			sr.onHeader(code)
+		}
 	}
 	sr.ResponseWriter.WriteHeader(code)
 }
 
 func (sr *statusRecorder) Write(p []byte) (int, error) {
-	if sr.status == 0 {
-		sr.status = http.StatusOK
+	if !sr.wrote {
+		sr.WriteHeader(http.StatusOK)
 	}
 	return sr.ResponseWriter.Write(p)
-}
-
-func (sr *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	hj, ok := sr.ResponseWriter.(http.Hijacker)
-	if !ok {
-		return nil, nil, errors.New("response writer does not implement http.Hijacker")
-	}
-	return hj.Hijack()
 }
 
 func (sr *statusRecorder) Unwrap() http.ResponseWriter {
@@ -341,14 +336,16 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	faultFn := s.faultFn
 	s.mu.Unlock()
 
-	rec := &statusRecorder{ResponseWriter: w}
-	defer func() {
-		s.mu.Lock()
-		if s.clearGen == reqGen && reqIdx < len(s.requests) {
-			s.requests[reqIdx].Status = rec.status
-		}
-		s.mu.Unlock()
-	}()
+	rec := &statusRecorder{
+		ResponseWriter: w,
+		onHeader: func(code int) {
+			s.mu.Lock()
+			if s.clearGen == reqGen && reqIdx < len(s.requests) {
+				s.requests[reqIdx].Status = code
+			}
+			s.mu.Unlock()
+		},
+	}
 	w = rec
 
 	if faultFn != nil {
@@ -357,15 +354,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPut && action.TearBodyBytes > 0 {
 				_, _ = io.CopyN(io.Discard, r.Body, int64(action.TearBodyBytes))
 			}
-			if hj, ok := w.(http.Hijacker); ok {
-				if conn, _, err := hj.Hijack(); err == nil {
-					if cerr := conn.Close(); cerr != nil {
-						s.mu.Lock()
-						s.closeErr = errors.Join(s.closeErr, cerr)
-						s.mu.Unlock()
-					}
-					return
+			if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
+				if cerr := conn.Close(); cerr != nil {
+					s.mu.Lock()
+					s.closeErr = errors.Join(s.closeErr, cerr)
+					s.mu.Unlock()
 				}
+				return
 			}
 			w.WriteHeader(http.StatusBadGateway)
 			return

@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/version"
 )
 
@@ -194,6 +195,13 @@ func (c *Cloner) StreamClone(ctx context.Context, send func(*osmiav1.CloneRespon
 		if err := st.drainShards(transferred); err != nil {
 			return err
 		}
+	}
+
+	if testport.Enabled {
+		testport.Stall(testport.Network, testport.CloneStreamHold)
+	}
+	if err := st.checkBounds(); err != nil {
+		return err
 	}
 
 	var cutWall time.Time

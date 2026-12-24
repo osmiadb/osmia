@@ -145,6 +145,7 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 		}
 		return cause
 	}
+	removeClonePinned := func() {}
 	lead, err := n.Lead(ctx)
 	if err == nil {
 		if berr := n.BootstrapAdmin(ctx, configuredAdmin); berr != nil {
@@ -157,8 +158,12 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 			if snap, ok := n.AuthSnapshot(); ok {
 				sessions.SeedSnapshot(snap)
 			}
-			cloner := backup.NewCloner(node.CloneHost(n))
+			cloneHost := node.CloneHost(n)
+			cloner := backup.NewCloner(cloneHost)
 			reg.ObserveCloneStreams(cloner.ActiveStreams)
+			if testport.Enabled {
+				removeClonePinned = testport.OnClonePinnedBytes(cloneHost.PinnedCloneBytes)
+			}
 			srv.Attach(lead, n.Delivery(), n, n, cloner)
 			err = srv.Serve(ctx, n.Failed(), lead.StopWaiting)
 		}
@@ -169,6 +174,7 @@ func Run(ctx context.Context, d server.Deps) (runErr error) {
 	}
 	return srv.Finish(ctx, err, func(ok bool) error {
 		setOnSpace(nil)
+		removeClonePinned()
 		cerr := closeBg()
 		cerr = errors.Join(cerr, n.Close(context.WithoutCancel(ctx), ok))
 		if xerr := ex.Close(); xerr != nil {

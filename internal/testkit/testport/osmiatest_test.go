@@ -250,6 +250,31 @@ func TestRequestsChangeAndReadThePorts(t *testing.T) {
 	}
 }
 
+func TestClonePinnedControlOp(t *testing.T) {
+	resp := handle([]byte(`{"op":"clone_pinned"}`), func() {})
+	if resp.Error == "" {
+		t.Fatalf("clone_pinned without reader unexpectedly succeeded: %+v", resp)
+	}
+	var pinned atomic.Int64
+	remove := OnClonePinnedBytes(pinned.Load)
+	defer remove()
+
+	resp0 := handle([]byte(`{"op":"clone_pinned"}`), func() {})
+	if resp0.Error != "" || resp0.PinnedCloneBytes == nil || *resp0.PinnedCloneBytes != 0 {
+		t.Fatalf("clone_pinned(0) = %+v, want pinned_clone_bytes=0", resp0)
+	}
+	pinned.Store(4096)
+	resp1 := handle([]byte(`{"op":"clone_pinned"}`), func() {})
+	if resp1.Error != "" || resp1.PinnedCloneBytes == nil || *resp1.PinnedCloneBytes != 4096 {
+		t.Fatalf("clone_pinned(4096) = %+v, want pinned_clone_bytes=4096", resp1)
+	}
+	remove()
+	respAfter := handle([]byte(`{"op":"clone_pinned"}`), func() {})
+	if respAfter.Error == "" {
+		t.Fatalf("clone_pinned after remove unexpectedly succeeded: %+v", respAfter)
+	}
+}
+
 // TestTheProcessResumesOnlyAfterTheAnswerToResume gives serve a pipe, which
 // passes the bytes of a write only to a read. So serve waits in the write of
 // its answer until the test reads it, and the test sees whether the process

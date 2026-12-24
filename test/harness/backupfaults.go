@@ -1,12 +1,16 @@
 package harness
 
 import (
+	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,8 +62,6 @@ const (
 	backupFaultTearBytes       = 64
 	backupFaultCloneBurstOps   = 3
 )
-
-var errInjectedCloneAbort = errors.New("injected mid-stream clone abort")
 
 type backupFaultDriver func(ctx context.Context, dir string, s Seed, defects []string, res *Result) (int, error)
 
@@ -266,11 +268,11 @@ func startBackupServerLife(
 	life int,
 	dataDir string,
 	env map[string]string,
-	backupURL string,
+	backupURL opt.Val[string],
 	defects []string,
 	authSeed opt.Val[uint64],
 	ctl *controlSocket,
-	at time.Time,
+	at opt.Val[time.Time],
 	small bool,
 ) (*serverProcess, error) {
 	keepWAL := filepath.Join(dir, fmt.Sprintf("%s-%d", removedWALDir, life))
@@ -278,8 +280,8 @@ func startBackupServerLife(
 		return nil, fmt.Errorf("create removed WAL dir: %w", err)
 	}
 	args := serverArgs(dataDir)
-	if backupURL != "" {
-		args = append(args, "--backup-url", backupURL, "--backup-retention", backupRetention)
+	if u, ok := backupURL.Get(); ok {
+		args = append(args, "--backup-url", u, "--backup-retention", backupRetention)
 	}
 	spec := serverSpec{
 		Args:              args,
@@ -291,8 +293,10 @@ func startBackupServerLife(
 		Scenes:            filepath.Join(dir, fmt.Sprintf("life-%d.scenes", life)),
 	}
 	var initReqs []controlRequest
-	if ctl != nil && !at.IsZero() {
-		initReqs = append(initReqs, controlRequest{Op: "clock", Name: testport.OsClock, Set: at.UTC().Format(time.RFC3339Nano)})
+	if ctl != nil {
+		if ts, ok := at.Get(); ok {
+			initReqs = append(initReqs, controlRequest{Op: "clock", Name: testport.OsClock, Set: ts.UTC().Format(time.RFC3339Nano)})
+		}
 	}
 	return startServer(ctx, dir, fmt.Sprintf("life-%d.spec.json", life), spec, ctl, initReqs...)
 }
@@ -477,4 +481,107 @@ func makeIncompressibleBytes(seed uint64, size int) []byte {
 
 func logHasEvent(stdout, eventName string) bool {
 	return strings.Contains(stdout, `"event":"`+eventName+`"`)
+}
+
+type archivedWALTime struct {
+	lsn  logentry.LSN
+	time backupfmt.UnixNanos
+}
+
+func archivedWALCommitTimes(srv *s3fake.Server, prefix string) (map[ids.ShardID][]archivedWALTime, error) {
+	byShardLSN := map[ids.ShardID]map[logentry.LSN]backupfmt.UnixNanos{}
+	for _, k := range srv.Keys() {
+		rel, ok := strings.CutPrefix(k, prefix)
+		if !ok || !strings.HasPrefix(rel, "shards/") || !strings.HasSuffix(rel, ".wal") {
+			continue
+		}
+		rest := strings.TrimPrefix(rel, "shards/")
+		shardStr, tail, ok := strings.Cut(rest, "/")
+		if !ok || !strings.HasPrefix(tail, "wal/") {
+			continue
+		}
+		raw, exists := srv.RawObject(k)
+		if !exists {
+			continue
+		}
+		_, payload, err := backupfmt.DecodeEnvelope(raw)
+		if err != nil {
+			return nil, fmt.Errorf("decode WAL envelope %s: %w", k, err)
+		}
+		sid := ids.ShardID(shardStr)
+		if byShardLSN[sid] == nil {
+			byShardLSN[sid] = map[logentry.LSN]backupfmt.UnixNanos{}
+		}
+		off := 0
+		for off < len(payload) {
+			if len(payload)-off < 4 {
+				return nil, fmt.Errorf("truncated WAL frame in %s at %d", k, off)
+			}
+			metaLen := int(binary.LittleEndian.Uint32(payload[off : off+4]))
+			off += 4
+			if metaLen < 0 || len(payload)-off < metaLen+4 {
+				return nil, fmt.Errorf("truncated WAL metadata in %s at %d", k, off)
+			}
+			meta, err := backupfmt.DecodeWalEntryMeta(payload[off : off+metaLen])
+			if err != nil {
+				return nil, fmt.Errorf("decode WAL metadata in %s at %d: %w", k, off, err)
+			}
+			off += metaLen
+			entryLen := int(binary.LittleEndian.Uint32(payload[off : off+4]))
+			off += 4
+			if entryLen < 0 || len(payload)-off < entryLen+4 {
+				return nil, fmt.Errorf("truncated WAL entry in %s at %d", k, off)
+			}
+			off += entryLen + 4
+			byShardLSN[sid][meta.LSN] = meta.Time
+		}
+	}
+	out := make(map[ids.ShardID][]archivedWALTime, len(byShardLSN))
+	for sid, m := range byShardLSN {
+		entries := make([]archivedWALTime, 0, len(m))
+		for lsn, ts := range m {
+			entries = append(entries, archivedWALTime{lsn: lsn, time: ts})
+		}
+		slices.SortFunc(entries, func(a, b archivedWALTime) int { return cmp.Compare(a.lsn, b.lsn) })
+		out[sid] = entries
+	}
+	return out, nil
+}
+
+func checkWALMonotonicAndSplit(times map[ids.ShardID][]archivedWALTime, cut backupfmt.UnixNanos) error {
+	var sawBefore, sawAfter bool
+	for sid, entries := range times {
+		for i, e := range entries {
+			if i > 0 && e.time < entries[i-1].time {
+				return fmt.Errorf("shard %q WAL commit time regressed from LSN %d (%d) to LSN %d (%d)", sid, entries[i-1].lsn, entries[i-1].time, e.lsn, e.time)
+			}
+			if e.time < cut {
+				sawBefore = true
+			}
+			if e.time > cut {
+				sawAfter = true
+			}
+		}
+	}
+	if !sawBefore || !sawAfter {
+		return fmt.Errorf("PITR cut %d did not fall strictly inside archived WAL commits (sawBefore=%t sawAfter=%t)", cut, sawBefore, sawAfter)
+	}
+	return nil
+}
+
+func parseWALSpanFile(name string) (first, last logentry.LSN, ok bool) {
+	span, found := strings.CutSuffix(name, ".wal")
+	if !found {
+		return 0, 0, false
+	}
+	a, b, found := strings.Cut(span, "-")
+	if !found {
+		return 0, 0, false
+	}
+	f, ferr := strconv.ParseUint(a, 10, 64)
+	l, lerr := strconv.ParseUint(b, 10, 64)
+	if ferr != nil || lerr != nil {
+		return 0, 0, false
+	}
+	return logentry.LSN(f), logentry.LSN(l), f <= l
 }

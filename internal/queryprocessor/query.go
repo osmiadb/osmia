@@ -67,7 +67,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 	if err != nil {
 		return exec.PageTokens{}, err
 	}
-	ctx, h, err := registerInFlight(p.inFlight, ctx, inflight.KindQuery, cap.Principal(), tn, requestTag(ctx), p.now(), initialShape([]*syntax.Parsed{parsed}))
+	ctx, h, err := registerInFlight(p, ctx, inflight.KindQuery, cap.Principal(), tn, requestTag(ctx), p.now(), initialShape([]*syntax.Parsed{parsed}))
 	if err != nil {
 		return exec.PageTokens{}, err
 	}

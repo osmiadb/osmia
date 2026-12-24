@@ -248,7 +248,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 }
 
 func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchRun, hasDDL bool, targetShard ids.ShardID, key *Idempotency) (results []exec.Result, meta TxMeta, retErr error) {
-	ctx, h, err := registerInFlight(p.inFlight, ctx, inflight.KindBatchTx, b.auth.principal(), tn, requestTag(ctx), p.now(), initialShape(b.parsed))
+	ctx, h, err := registerInFlight(p, ctx, inflight.KindBatchTx, b.auth.principal(), tn, requestTag(ctx), p.now(), initialShape(b.parsed))
 	if err != nil {
 		return nil, TxMeta{}, err
 	}

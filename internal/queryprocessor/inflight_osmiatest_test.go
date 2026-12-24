@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	"uuid"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -26,6 +28,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -328,6 +332,7 @@ func TestCommitCatalogSendRunsOnWithoutCancelContext(t *testing.T) {
 
 	var commitErr error
 	var killWon bool
+	var killErr error
 	workers := testworkers.Start(2, func(i int) error {
 		if i == 0 {
 			_, _, commitErr = p.commitCatalog(killCtx, tx, send, commitrequest.DiskFullRejectClient, nil)
@@ -335,7 +340,7 @@ func TestCommitCatalogSendRunsOnWithoutCancelContext(t *testing.T) {
 		}
 		<-enteredSend
 		killCall := testworkers.Start(1, func(int) error {
-			killWon = p.inFlight.Kill(h.ID())
+			killWon, killErr = p.inFlight.Kill(t.Context(), h.ID())
 			return nil
 		})
 		waitUntil(func() bool { return h.KillErr() != nil })
@@ -351,8 +356,8 @@ func TestCommitCatalogSendRunsOnWithoutCancelContext(t *testing.T) {
 	if commitErr != nil {
 		t.Fatalf("commitCatalog error = %v, want nil", commitErr)
 	}
-	if killWon {
-		t.Fatal("Kill won against committed transaction")
+	if killErr != nil || killWon {
+		t.Fatalf("Kill = (%t, %v), want (false, nil)", killWon, killErr)
 	}
 }
 
@@ -548,15 +553,25 @@ func TestInteractiveIdleRetainsStatementAndPreservesKillCause(t *testing.T) {
 		t.Fatalf("audit lines = %v, want 1 with query_id %s", audits, qid)
 	}
 
-	// Verify interactive.Run preserves QUERY_KILLED from context.Cause(ctx)
-	// before codes.Canceled when canceled directly.
-	causeCtx, causeCancel := context.WithCancelCause(t.Context())
-	var directErr error
-	deps := p.interactiveDeps(nil)
-	deps.OnIdle = nil
-	deps.OnRunning = nil
-	deps.OnEnd = nil
-	directErr = interactive.Run(causeCtx, deps, interactive.Begin{
+	if p.inFlight.Len() != 0 {
+		t.Fatalf("inFlight.Len() after killed interactive tx = %d, want 0", p.inFlight.Len())
+	}
+
+	// Verify interactive.Run routes cancellation through Handle.MapErr so an
+	// unrelated parent cause such as UNAUTHENTICATED never rewrites
+	// context.Canceled, while a state-machine kill returns QUERY_KILLED.
+	unauthParent, unauthCancel := context.WithCancelCause(t.Context())
+	defer unauthCancel(nil)
+	unauthCtx, hUnauth, err := registerInFlight(p, unauthParent, inflight.KindInteractiveTx, internalcap.LoopbackPrincipal(), tenant.Key{}, opt.None[ids.Tag](), p.now(), opt.None[syntax.Shape]())
+	if err != nil {
+		t.Fatal(err)
+	}
+	depsUnauth := p.interactiveDeps(hUnauth)
+	depsUnauth.RunStep = func(*txn.Tx, int, Step, bool, interactive.StepHooks) (exec.Result, error) {
+		unauthCancel(dberr.New(reasons.Unauthenticated, "evicted"))
+		return exec.Result{}, context.Canceled
+	}
+	unauthErr := interactive.Run(unauthCtx, depsUnauth, interactive.Begin{
 		Tenant:      tenant.Key{},
 		Key:         nil,
 		ReadOnly:    false,
@@ -566,11 +581,650 @@ func TestInteractiveIdleRetainsStatementAndPreservesKillCause(t *testing.T) {
 		TargetShard: "",
 		Cap:         internalcap.MintLoopbackDataTx(),
 	}, func(it *Interactive) (End, error) {
-		causeCancel(inflight.KillError())
 		_, err := it.Execute(Step{SQL: "SELECT 1"})
 		return Rollback, err
 	})
-	wantReason(t, "interactive.Run context.Cause QUERY_KILLED", directErr, reasons.QueryKilled)
+	hUnauth.Close()
+	if !errors.Is(unauthErr, context.Canceled) || inflight.IsKilled(unauthErr) {
+		t.Fatalf("interactive.Run with UNAUTHENTICATED parent cause = %v, want context.Canceled", unauthErr)
+	}
+	if p.inFlight.Len() != 0 {
+		t.Fatalf("inFlight.Len() after unauth interactive.Run = %d, want 0", p.inFlight.Len())
+	}
+}
+
+type holdWaitStorage struct {
+	Storage
+	holdLSN    atomic.Uint64
+	ch         chan struct{}
+	waitCalled chan struct{}
+	once       sync.Once
+}
+
+func (s *holdWaitStorage) Wait(lsn logentry.LSN) <-chan struct{} {
+	if target := s.holdLSN.Load(); target != 0 && uint64(lsn) == target {
+		s.once.Do(func() { close(s.waitCalled) })
+		return s.ch
+	}
+	return s.Storage.Wait(lsn)
+}
+
+type hookLeader struct {
+	exec.Leader
+	onNewV7 func()
+}
+
+func (l hookLeader) NewV7() uuid.UUID {
+	if l.onNewV7 != nil {
+		l.onNewV7()
+	}
+	return l.Leader.NewV7()
+}
+
+func TestCommitKillWithParentCancelDoesNotReportQueryKilled(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		interactive bool
+		committed   bool
+	}{
+		{"batch unknown canceled", false, false},
+		{"batch committed applied canceled", false, true},
+		{"interactive unknown canceled", true, false},
+		{"interactive committed applied canceled", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var full atomic.Bool
+			p, hookAdj := startWithDiskFull(t, &full, true)
+			batch(t, p, step("CREATE TABLE ckp (id INT64, PRIMARY KEY (id))"))
+
+			origStorage := p.storage
+			hs := &holdWaitStorage{
+				Storage:    origStorage,
+				ch:         make(chan struct{}),
+				waitCalled: make(chan struct{}),
+			}
+			if tc.committed {
+				p.storage = hs
+			}
+			defer func() {
+				p.storage = origStorage
+				close(hs.ch)
+			}()
+
+			var captured atomic.Pointer[inflight.Handle]
+			realAdj := p.adj
+			p.adj = &overrideCommitAdj{
+				Adjudicator: hookAdj,
+				commit: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+					if h, ok := inflight.LookupHandle(ctx); ok {
+						captured.Store(h)
+					}
+					if !tc.committed {
+						return commitrequest.Answer{Kind: commitrequest.Unknown, Err: context.Canceled}, nil
+					}
+					ans, err := realAdj.Commit(ctx, req)
+					if err == nil && ans.Kind == commitrequest.Committed {
+						hs.holdLSN.Store(uint64(ans.Ticket.LSN()))
+					}
+					return ans, err
+				},
+			}
+
+			testport.SetFault(testport.Disk, testport.CommitApplyHold, true)
+			t.Cleanup(func() { testport.SetFault(testport.Disk, testport.CommitApplyHold, false) })
+
+			parentCtx, parentCancel := context.WithCancelCause(t.Context())
+			defer parentCancel(nil)
+			var txErr error
+			var killRes ControlResult
+			var killErr error
+			wantKind := inflight.KindBatchTx
+			if tc.interactive {
+				wantKind = inflight.KindInteractiveTx
+			}
+			workers := testworkers.Start(1, func(int) error {
+				if tc.interactive {
+					txErr = p.Transaction(parentCtx, Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
+						if _, err := it.Execute(step("INSERT INTO ckp (id) VALUES (1)")); err != nil {
+							return Rollback, err
+						}
+						return Commit, nil
+					})
+				} else {
+					_, txErr = p.ExecuteTx(parentCtx, tenant.Key{}, []Step{step("INSERT INTO ckp (id) VALUES (1)")}, nil, nil)
+				}
+				return nil
+			})
+			waitUntil(func() bool {
+				return testport.Stalled(testport.Disk, testport.CommitApplyHold) == 1
+			})
+			qid := singleActiveID(t, p.inFlight, wantKind)
+			killCall := testworkers.Start(1, func(int) error {
+				killRes, killErr = p.Control(t.Context(), "KILL QUERY $id", ParamMap{
+					"id": {State: ParamValue, Value: types.UUIDValue(uuid.UUID(qid.Bytes()))},
+				}, internalcap.MintLoopbackControl())
+				return nil
+			})
+			waitUntil(func() bool {
+				h := captured.Load()
+				return h != nil && h.KillErr() != nil
+			})
+			if !tc.committed {
+				parentCancel(errors.New("client disconnected"))
+				testport.SetFault(testport.Disk, testport.CommitApplyHold, false)
+			} else {
+				testport.SetFault(testport.Disk, testport.CommitApplyHold, false)
+				if err := killCall.Wait(); err != nil {
+					_ = workers.Wait()
+					t.Fatal(err)
+				}
+				<-hs.waitCalled
+				parentCancel(errors.New("client disconnected during applied"))
+			}
+			if !tc.committed {
+				if err := killCall.Wait(); err != nil {
+					_ = workers.Wait()
+					t.Fatal(err)
+				}
+			}
+			if err := workers.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			p.storage = origStorage
+			if killErr != nil || killRes != (ControlResult{Count: 0, Changed: false}) {
+				t.Fatalf("KILL QUERY = (%+v, %v), want Changed=false", killRes, killErr)
+			}
+			if inflight.IsKilled(txErr) {
+				t.Fatalf("txErr = %v, must not be QUERY_KILLED", txErr)
+			}
+			if !errors.Is(txErr, context.Canceled) {
+				t.Fatalf("txErr = %v, want context.Canceled", txErr)
+			}
+			if p.inFlight.Len() != 0 {
+				t.Fatalf("inFlight.Len() = %d, want 0", p.inFlight.Len())
+			}
+			if tc.committed {
+				if rows := query(t, p, "SELECT id FROM ckp").Rows; len(rows) != 1 || rows[0][0].AsInt64() != 1 {
+					t.Fatalf("ckp rows = %v, want [[1]]", rows)
+				}
+			}
+		})
+	}
+}
+
+func TestControlKillQueryRespectsCallerContext(t *testing.T) {
+	var full atomic.Bool
+	p, hookAdj := startWithDiskFull(t, &full, true)
+	batch(t, p, step("CREATE TABLE kctx (id INT64, PRIMARY KEY (id))"))
+
+	var captured atomic.Pointer[inflight.Handle]
+	realAdj := p.adj
+	p.adj = &overrideCommitAdj{
+		Adjudicator: hookAdj,
+		commit: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			if h, ok := inflight.LookupHandle(ctx); ok {
+				captured.Store(h)
+			}
+			return realAdj.Commit(ctx, req)
+		},
+	}
+	testport.SetFault(testport.Disk, testport.CommitApplyHold, true)
+	t.Cleanup(func() { testport.SetFault(testport.Disk, testport.CommitApplyHold, false) })
+
+	var txErr, killErr error
+	var killRes ControlResult
+	workers := testworkers.Start(1, func(int) error {
+		_, txErr = p.ExecuteTx(t.Context(), tenant.Key{}, []Step{step("INSERT INTO kctx (id) VALUES (9)")}, nil, nil)
+		return nil
+	})
+	waitUntil(func() bool {
+		return testport.Stalled(testport.Disk, testport.CommitApplyHold) == 1
+	})
+	qid := singleActiveID(t, p.inFlight, inflight.KindBatchTx)
+	callerCtx, cancelCaller := context.WithCancel(t.Context())
+	killCall := testworkers.Start(1, func(int) error {
+		killRes, killErr = p.Control(callerCtx, "KILL QUERY $id", ParamMap{
+			"id": {State: ParamValue, Value: types.UUIDValue(uuid.UUID(qid.Bytes()))},
+		}, internalcap.MintLoopbackControl())
+		return nil
+	})
+	waitUntil(func() bool {
+		h := captured.Load()
+		return h != nil && h.KillErr() != nil
+	})
+	cancelCaller()
+	kWaitErr := killCall.Wait()
+	testport.SetFault(testport.Disk, testport.CommitApplyHold, false)
+	if err := workers.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if kWaitErr != nil {
+		t.Fatal(kWaitErr)
+	}
+	if !errors.Is(killErr, context.Canceled) || killRes.Changed {
+		t.Fatalf("canceled KILL QUERY = (%+v, %v), want (Changed=false, context.Canceled)", killRes, killErr)
+	}
+	if txErr != nil {
+		t.Fatalf("ExecuteTx = %v, want nil", txErr)
+	}
+	if rows := query(t, p, "SELECT id FROM kctx").Rows; len(rows) != 1 || rows[0][0].AsInt64() != 9 {
+		t.Fatalf("kctx rows = %v, want [[9]]", rows)
+	}
+	if p.inFlight.Len() != 0 {
+		t.Fatalf("inFlight.Len() = %d, want 0", p.inFlight.Len())
+	}
+}
+
+func TestSystemQueriesTenantTypeSurvivesDropType(t *testing.T) {
+	var full atomic.Bool
+	p, _ := startWithDiskFull(t, &full, true)
+	batch(t, p, step("CREATE TENANT TYPE tk_tmp AS STRING"))
+
+	tn, err := p.ResolveTenant(t.Context(), "tk_tmp", "t1", dberr.Const("test tenant"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{})
+	release := make(chan struct{})
+	var txErr error
+	var killRes ControlResult
+	var killErr error
+	var rowState, rowTT, rowTN string
+
+	workers := testworkers.Start(1, func(int) error {
+		txErr = p.Transaction(t.Context(), Begin{Tenant: tn, Cap: internalcap.MintLoopbackDataTx()}, func(*Interactive) (End, error) {
+			close(ready)
+			<-release
+			return Rollback, nil
+		})
+		return nil
+	})
+	<-ready
+	batch(t, p, step("DROP TYPE tk_tmp"))
+	res := query(t, p, "SELECT tenant_type, tenant, state FROM system.queries WHERE kind = 'INTERACTIVE_TX'")
+	if len(res.Rows) != 1 {
+		close(release)
+		_ = workers.Wait()
+		t.Fatalf("system.queries interactive rows = %v, want 1", res.Rows)
+	}
+	rowTT = res.Rows[0][0].AsString()
+	rowTN = res.Rows[0][1].AsString()
+	rowState = res.Rows[0][2].AsString()
+	qid := singleActiveID(t, p.inFlight, inflight.KindInteractiveTx)
+	killRes, killErr = p.Control(t.Context(), "KILL QUERY $id", ParamMap{
+		"id": {State: ParamValue, Value: types.UUIDValue(uuid.UUID(qid.Bytes()))},
+	}, internalcap.MintLoopbackControl())
+	close(release)
+	if err := workers.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if rowTT != "public.tk_tmp" || rowTN != "t1" || rowState != "IDLE" {
+		t.Fatalf("system.queries row = (%q, %q, %q), want (public.tk_tmp, t1, IDLE)", rowTT, rowTN, rowState)
+	}
+	if killErr != nil || killRes != (ControlResult{Count: 0, Changed: true}) {
+		t.Fatalf("KILL QUERY = (%+v, %v), want Changed=true", killRes, killErr)
+	}
+	wantReason(t, "killed tx after DROP TYPE", txErr, reasons.QueryKilled)
+	if p.inFlight.Len() != 0 {
+		t.Fatalf("inFlight.Len() = %d, want 0", p.inFlight.Len())
+	}
+}
+
+func TestInFlightRegistryLenZeroAcrossAllPaths(t *testing.T) {
+	var full atomic.Bool
+	p, hookAdj := startWithDiskFull(t, &full, true)
+	batch(t, p, step("CREATE TABLE len_t (id INT64, PRIMARY KEY (id))"))
+	for i := range 2000 {
+		if i%500 == 0 {
+			var steps []Step
+			for j := range 500 {
+				s := step("INSERT INTO len_t (id) VALUES ($p1)")
+				s.Params = paramsOf(types.Int64Value(int64(i + j)))
+				steps = append(steps, s)
+			}
+			batch(t, p, steps...)
+		}
+	}
+	assertZero := func(label string) {
+		t.Helper()
+		if got := p.inFlight.Len(); got != 0 {
+			t.Fatalf("inFlight.Len() after %s = %d, want 0", label, got)
+		}
+	}
+
+	// Query: success, error, kill.
+	query(t, p, "SELECT COUNT(*) FROM len_t")
+	assertZero("Query success")
+	if err := p.Query(t.Context(), tenant.Key{}, "SELECT * FROM no_such_len_t", nil, discardRows{}); err == nil {
+		t.Fatal("Query on missing table succeeded")
+	}
+	assertZero("Query error")
+
+	origRouter := p.router
+	qCtx := make(chan context.Context, 1)
+	p.router = &hookRouter{
+		ShardRouter: origRouter,
+		onCatchUp:   func(ctx context.Context) { qCtx <- ctx },
+	}
+	qOut := &blockingRows{entered: make(chan struct{}), release: make(chan struct{})}
+	var qErr error
+	var qKillRes ControlResult
+	var qKillErr error
+	qWorkers := testworkers.Start(1, func(int) error {
+		qErr = p.Query(WithMinCatalogVersion(t.Context(), 0), tenant.Key{}, "SELECT id FROM len_t", nil, qOut)
+		return nil
+	})
+	<-qOut.entered
+	kc := <-qCtx
+	qid := singleActiveID(t, p.inFlight, inflight.KindQuery)
+	killCall := testworkers.Start(1, func(int) error {
+		qKillRes, qKillErr = p.Control(t.Context(), "KILL QUERY $id", ParamMap{
+			"id": {State: ParamValue, Value: types.UUIDValue(uuid.UUID(qid.Bytes()))},
+		}, internalcap.MintLoopbackControl())
+		return nil
+	})
+	<-kc.Done()
+	close(qOut.release)
+	if err := killCall.Wait(); err != nil {
+		_ = qWorkers.Wait()
+		t.Fatal(err)
+	}
+	if err := qWorkers.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	p.router = origRouter
+	if qKillErr != nil || !qKillRes.Changed {
+		t.Fatalf("Query kill = (%+v, %v), want Changed=true", qKillRes, qKillErr)
+	}
+	wantReason(t, "Query kill", qErr, reasons.QueryKilled)
+	assertZero("Query kill")
+
+	// ExecuteTx: success, error, kill.
+	batch(t, p, step("INSERT INTO len_t (id) VALUES (3000)"))
+	assertZero("ExecuteTx success")
+	if _, err := p.ExecuteTx(t.Context(), tenant.Key{}, []Step{step("SELECT * FROM no_such_len_t")}, nil, nil); err == nil {
+		t.Fatal("ExecuteTx on missing table succeeded")
+	}
+	assertZero("ExecuteTx error")
+
+	// ExecuteCatalogTx: success, error, kill.
+	if _, _, err := p.ExecuteCatalogTx(t.Context(), []Step{step("CREATE TABLE len_cat (id INT64, PRIMARY KEY (id))")}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertZero("ExecuteCatalogTx success")
+	if _, _, err := p.ExecuteCatalogTx(t.Context(), []Step{step("CREATE TABLE len_cat (id INT64, PRIMARY KEY (id))")}, nil, nil); err == nil {
+		t.Fatal("duplicate CREATE TABLE succeeded")
+	}
+	assertZero("ExecuteCatalogTx error")
+
+	var captured atomic.Pointer[inflight.Handle]
+	realAdj := p.adj
+	p.adj = &overrideCommitAdj{
+		Adjudicator: hookAdj,
+		commit: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			if h, ok := inflight.LookupHandle(ctx); ok {
+				captured.Store(h)
+			}
+			return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.Conflict}, nil
+		},
+	}
+	for _, tc := range []struct {
+		name string
+		run  func() error
+	}{
+		{
+			name: "ExecuteTx kill",
+			run: func() error {
+				_, err := p.ExecuteTx(t.Context(), tenant.Key{}, []Step{step("INSERT INTO len_t (id) VALUES (3001)")}, nil, nil)
+				return err
+			},
+		},
+		{
+			name: "ExecuteCatalogTx kill",
+			run: func() error {
+				_, _, err := p.ExecuteCatalogTx(t.Context(), []Step{step("CREATE TABLE len_cat2 (id INT64, PRIMARY KEY (id))")}, nil, nil)
+				return err
+			},
+		},
+	} {
+		captured.Store(nil)
+		testport.SetFault(testport.Disk, testport.CommitApplyHold, true)
+		t.Cleanup(func() { testport.SetFault(testport.Disk, testport.CommitApplyHold, false) })
+		var runErr, kErr error
+		var kRes ControlResult
+		ws := testworkers.Start(1, func(int) error {
+			runErr = tc.run()
+			return nil
+		})
+		waitUntil(func() bool { return testport.Stalled(testport.Disk, testport.CommitApplyHold) == 1 })
+		qid := singleActiveID(t, p.inFlight, inflight.KindBatchTx)
+		killCall := testworkers.Start(1, func(int) error {
+			kRes, kErr = p.Control(t.Context(), "KILL QUERY $id", ParamMap{
+				"id": {State: ParamValue, Value: types.UUIDValue(uuid.UUID(qid.Bytes()))},
+			}, internalcap.MintLoopbackControl())
+			return nil
+		})
+		waitUntil(func() bool {
+			h := captured.Load()
+			return h != nil && h.KillErr() != nil
+		})
+		testport.SetFault(testport.Disk, testport.CommitApplyHold, false)
+		if err := killCall.Wait(); err != nil {
+			_ = ws.Wait()
+			t.Fatal(err)
+		}
+		if err := ws.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if kErr != nil || !kRes.Changed {
+			t.Fatalf("%s control = (%+v, %v), want Changed=true", tc.name, kRes, kErr)
+		}
+		wantReason(t, tc.name, runErr, reasons.QueryKilled)
+		assertZero(tc.name)
+	}
+	p.adj = realAdj
+
+	// Transaction: commit, rollback, error, kill.
+	if err := p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
+		_, err := it.Execute(step("INSERT INTO len_t (id) VALUES (3002)"))
+		return Commit, err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertZero("Transaction commit")
+	if err := p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(*Interactive) (End, error) {
+		return Rollback, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertZero("Transaction rollback")
+	if err := p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
+		_, err := it.Execute(step("SELECT * FROM no_such_len_t"))
+		return Rollback, err
+	}); err == nil {
+		t.Fatal("Transaction error path succeeded")
+	}
+	assertZero("Transaction error")
+
+	// StartJob: error and kill.
+	err := p.StartJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "START JOB DELETE FROM len_t", nil, internalcap.MintLoopbackJob())
+	wantReason(t, "StartJob error", err, reasons.Unimplemented)
+	assertZero("StartJob error")
+
+	jobCtx := make(chan context.Context, 1)
+	jobRelease := make(chan struct{})
+	p.router = &hookRouter{
+		ShardRouter: origRouter,
+		onCatchUp: func(ctx context.Context) {
+			jobCtx <- ctx
+			<-jobRelease
+		},
+	}
+	var jobErr, jobKillErr error
+	var jobKillRes ControlResult
+	jobWs := testworkers.Start(1, func(int) error {
+		jobErr = p.StartJob(WithMinCatalogVersion(t.Context(), 0), tenant.Key{}, fencetoken.Digest{}, "START JOB DELETE FROM len_t", nil, internalcap.MintLoopbackJob())
+		return nil
+	})
+	jc := <-jobCtx
+	jobQID := singleActiveID(t, p.inFlight, inflight.KindQuery)
+	jobKillCall := testworkers.Start(1, func(int) error {
+		jobKillRes, jobKillErr = p.Control(t.Context(), "KILL QUERY $id", ParamMap{
+			"id": {State: ParamValue, Value: types.UUIDValue(uuid.UUID(jobQID.Bytes()))},
+		}, internalcap.MintLoopbackControl())
+		return nil
+	})
+	<-jc.Done()
+	close(jobRelease)
+	if err := jobKillCall.Wait(); err != nil {
+		_ = jobWs.Wait()
+		t.Fatal(err)
+	}
+	if err := jobWs.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	p.router = origRouter
+	if jobKillErr != nil || !jobKillRes.Changed {
+		t.Fatalf("StartJob kill = (%+v, %v), want Changed=true", jobKillRes, jobKillErr)
+	}
+	wantReason(t, "StartJob kill", jobErr, reasons.QueryKilled)
+	assertZero("StartJob kill")
+}
+
+func TestBatchMultiStepAndRetryUpdatesStatement(t *testing.T) {
+	var full atomic.Bool
+	p, hookAdj := startWithDiskFull(t, &full, true)
+	batch(t, p,
+		step("CREATE TABLE mt1 (id INT64, u UUID, PRIMARY KEY (id))"),
+		step("CREATE TABLE mt2 (id INT64, u UUID, PRIMARY KEY (id))"),
+	)
+
+	var mu sync.Mutex
+	var seen []string
+	origLead := p.lead
+	p.lead = hookLeader{
+		Leader: origLead,
+		onNewV7: func() {
+			for _, sn := range p.inFlight.List() {
+				if sn.Kind == inflight.KindBatchTx {
+					if st, ok := sn.Statement.Get(); ok {
+						mu.Lock()
+						seen = append(seen, st.String())
+						mu.Unlock()
+					}
+				}
+			}
+		},
+	}
+	defer func() { p.lead = origLead }()
+
+	var attempts atomic.Int32
+	realAdj := p.adj
+	p.adj = &overrideCommitAdj{
+		Adjudicator: hookAdj,
+		commit: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			if attempts.Add(1) == 1 {
+				return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.Conflict}, nil
+			}
+			return realAdj.Commit(ctx, req)
+		},
+	}
+
+	if _, err := p.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO mt1 (id, u) VALUES (1, uuidv7())"),
+		step("INSERT INTO mt2 (id, u) VALUES (2, uuidv7())"),
+	}, nil, nil); err != nil {
+		t.Fatalf("ExecuteTx: %v", err)
+	}
+	want := []string{
+		"INSERT INTO mt1 (id, u) VALUES (?, UUIDV7())",
+		"INSERT INTO mt2 (id, u) VALUES (?, UUIDV7())",
+		"INSERT INTO mt1 (id, u) VALUES (?, UUIDV7())",
+		"INSERT INTO mt2 (id, u) VALUES (?, UUIDV7())",
+	}
+	if !slices.Equal(seen, want) {
+		t.Fatalf("observed statements = %q, want %q", seen, want)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+	if p.inFlight.Len() != 0 {
+		t.Fatalf("inFlight.Len() = %d, want 0", p.inFlight.Len())
+	}
+}
+
+func TestInteractiveStateAndStatementTransitions(t *testing.T) {
+	var full atomic.Bool
+	p, hookAdj := startWithDiskFull(t, &full, true)
+	batch(t, p, step("CREATE TABLE itx_s (id INT64, u UUID, PRIMARY KEY (id))"))
+
+	var execState inflight.ExecState
+	var execStmt string
+	origLead := p.lead
+	p.lead = hookLeader{
+		Leader: origLead,
+		onNewV7: func() {
+			for _, sn := range p.inFlight.List() {
+				if sn.Kind == inflight.KindInteractiveTx {
+					execState = sn.State
+					if st, ok := sn.Statement.Get(); ok {
+						execStmt = st.String()
+					}
+				}
+			}
+		},
+	}
+	defer func() { p.lead = origLead }()
+
+	var commitState inflight.ExecState
+	var commitStmt string
+	realAdj := p.adj
+	p.adj = &overrideCommitAdj{
+		Adjudicator: hookAdj,
+		commit: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			for _, sn := range p.inFlight.List() {
+				if sn.Kind == inflight.KindInteractiveTx {
+					commitState = sn.State
+					if st, ok := sn.Statement.Get(); ok {
+						commitStmt = st.String()
+					}
+				}
+			}
+			return realAdj.Commit(ctx, req)
+		},
+	}
+
+	var idleAfterExec inflight.Snapshot
+	err := p.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
+		res := query(t, p, "SELECT state, statement, statement_truncated FROM system.queries WHERE kind = 'INTERACTIVE_TX'")
+		if len(res.Rows) != 1 {
+			t.Fatalf("initial interactive system.queries rows = %v, want 1", res.Rows)
+		}
+		if res.Rows[0][0].AsString() != "IDLE" || !res.Rows[0][1].IsNull() || res.Rows[0][2].AsBool() {
+			t.Fatalf("initial IDLE row = %v, want (IDLE, NULL, FALSE)", res.Rows[0])
+		}
+		if _, err := it.Execute(step("INSERT INTO itx_s (id, u) VALUES (1, uuidv7())")); err != nil {
+			return Rollback, err
+		}
+		idleAfterExec = waitActiveHandle(p.inFlight, inflight.KindInteractiveTx)
+		return Commit, nil
+	})
+	if err != nil {
+		t.Fatalf("Transaction: %v", err)
+	}
+	wantStmt := "INSERT INTO itx_s (id, u) VALUES (?, UUIDV7())"
+	if execState != inflight.ExecRunning || execStmt != wantStmt {
+		t.Fatalf("during Execute = (%v, %q), want (RUNNING, %q)", execState, execStmt, wantStmt)
+	}
+	if s, ok := idleAfterExec.Statement.Get(); idleAfterExec.State != inflight.ExecIdle || !ok || s.String() != wantStmt {
+		t.Fatalf("IDLE after Execute = (%v, %q, %t), want (IDLE, %q, true)", idleAfterExec.State, s.String(), ok, wantStmt)
+	}
+	if commitState != inflight.ExecRunning || commitStmt != wantStmt {
+		t.Fatalf("during Commit = (%v, %q), want (RUNNING, %q)", commitState, commitStmt, wantStmt)
+	}
+	if p.inFlight.Len() != 0 {
+		t.Fatalf("inFlight.Len() = %d, want 0", p.inFlight.Len())
+	}
 }
 
 func TestKillQueryAuthOrderDiskFullAndStartJobKind(t *testing.T) {

@@ -192,7 +192,10 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 			if err != nil {
 				return controlOutcome{}
 			}
-			changed := meta.inFlight.Kill(qid)
+			changed, err := meta.inFlight.Kill(ctx, qid)
+			if err != nil {
+				return controlOutcome{err: err}
+			}
 			if changed {
 				if testport.Enabled {
 					testport.Scene(testport.QueryKilled)

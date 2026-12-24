@@ -85,7 +85,7 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 			owner = sp
 		}
 	}
-	ctx, h, err := registerInFlight(owner.inFlight, ctx, inflight.KindInteractiveTx, b.Cap.Principal(), b.Tenant, b.Tag, owner.now(), opt.None[syntax.Shape]())
+	ctx, h, err := registerInFlight(owner, ctx, inflight.KindInteractiveTx, b.Cap.Principal(), b.Tenant, b.Tag, owner.now(), opt.None[syntax.Shape]())
 	if err != nil {
 		return err
 	}
@@ -159,6 +159,7 @@ func (p *Processor) interactiveDeps(h *inflight.Handle) interactive.Deps[Step] {
 		OnIdle:      func() { h.SetState(inflight.ExecIdle) },
 		OnRunning:   func() { h.SetState(inflight.ExecRunning) },
 		OnEnd:       func(err error) { _ = finalizeInFlight(h, err) },
+		MapErr:      h.MapErr,
 	}
 }
 

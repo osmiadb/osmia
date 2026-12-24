@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -56,12 +57,19 @@ func TestRegisterWithIDAndCloseOwnership(t *testing.T) {
 	}
 
 	ctx, h, err := reg.RegisterWithID(t.Context(), id, Entry{
-		Kind:      KindWatch,
-		Principal: p,
-		StartedAt: t0,
+		Kind:       KindWatch,
+		Principal:  p,
+		TenantType: opt.Some(dberr.IdentOf(id)),
+		StartedAt:  t0,
 	})
 	if err != nil {
 		t.Fatalf("RegisterWithID: %v", err)
+	}
+	if reg.Len() != 1 {
+		t.Fatalf("Len after RegisterWithID = %d, want 1", reg.Len())
+	}
+	if snaps := reg.List(); len(snaps) != 1 || snaps[0].TenantType != opt.Some(dberr.IdentOf(id)) {
+		t.Fatalf("snapshot TenantType = %+v, want %q", snaps, dberr.IdentOf(id))
 	}
 	if got, ok := LookupHandle(ctx); !ok || got != h {
 		t.Fatalf("LookupHandle = (%v, %t), want (%v, true)", got, ok, h)
@@ -76,14 +84,20 @@ func TestRegisterWithIDAndCloseOwnership(t *testing.T) {
 	if snaps := reg.List(); len(snaps) != 0 {
 		t.Fatalf("List after Finish = %+v, want empty", snaps)
 	}
+	if reg.Len() != 1 {
+		t.Fatalf("Len after Finish = %d, want 1 before Close", reg.Len())
+	}
 	if _, _, err := reg.RegisterWithID(t.Context(), id, Entry{Kind: KindQuery, Principal: p, StartedAt: t0}); err == nil {
 		t.Fatal("Finish removed id from byID before Close")
 	}
-	if reg.Kill(id) {
-		t.Fatal("Kill after Finish returned true, want false")
+	if won, err := reg.Kill(t.Context(), id); err != nil || won {
+		t.Fatalf("Kill after Finish = (%t, %v), want (false, nil)", won, err)
 	}
 
 	h.Close()
+	if reg.Len() != 0 {
+		t.Fatalf("Len after Close = %d, want 0", reg.Len())
+	}
 	// Calling Close twice is a safe no-op.
 	h.Close()
 	_, h2, err := reg.RegisterWithID(t.Context(), id, Entry{Kind: KindQuery, Principal: p, StartedAt: t0})
@@ -91,6 +105,9 @@ func TestRegisterWithIDAndCloseOwnership(t *testing.T) {
 		t.Fatalf("RegisterWithID after Close failed: %v", err)
 	}
 	h2.Close()
+	if reg.Len() != 0 {
+		t.Fatalf("Len after second Close = %d, want 0", reg.Len())
+	}
 }
 
 func TestListSortsByStartedAtThenIDAndIdleRetainsStatement(t *testing.T) {
@@ -167,11 +184,15 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 		if err := h.LeaveCommit(OutcomeCommitted); err != nil {
 			t.Fatalf("LeaveCommit(OutcomeCommitted) = %v, want nil", err)
 		}
-		if reg.Kill(h.ID()) {
-			t.Fatal("Kill after OutcomeCommitted returned true")
+		if won, err := reg.Kill(t.Context(), h.ID()); err != nil || won {
+			t.Fatalf("Kill after OutcomeCommitted = (%t, %v), want (false, nil)", won, err)
 		}
 	})
 
+	type killResult struct {
+		won bool
+		err error
+	}
 	for _, tc := range []struct {
 		name      string
 		outcome   Outcome
@@ -195,11 +216,17 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 				if err != nil {
 					t.Fatalf("EnterCommit: %v", err)
 				}
-				killDone := make(chan bool, 1)
-				kill2Done := make(chan bool, 1)
-				go func() { killDone <- reg.Kill(h.ID()) }()
+				killDone := make(chan killResult, 1)
+				kill2Done := make(chan killResult, 1)
+				go func() {
+					won, err := reg.Kill(t.Context(), h.ID())
+					killDone <- killResult{won: won, err: err}
+				}()
 				synctest.Wait()
-				go func() { kill2Done <- reg.Kill(h.ID()) }()
+				go func() {
+					won, err := reg.Kill(t.Context(), h.ID())
+					kill2Done <- killResult{won: won, err: err}
+				}()
 				synctest.Wait()
 
 				if sendCtx.Err() != nil {
@@ -221,11 +248,11 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 					t.Fatalf("LeaveCommit = %v, want %v", leaveErr, tc.wantLeave)
 				}
 				got1, got2 := <-killDone, <-kill2Done
-				if got1 != tc.wantKill {
-					t.Fatalf("primary Kill = %t, want %t", got1, tc.wantKill)
+				if got1.err != nil || got1.won != tc.wantKill {
+					t.Fatalf("primary Kill = %+v, want {won:%t err:nil}", got1, tc.wantKill)
 				}
-				if got2 {
-					t.Fatal("secondary concurrent Kill returned true, want false")
+				if got2.err != nil || got2.won {
+					t.Fatalf("secondary concurrent Kill = %+v, want {won:false err:nil}", got2)
 				}
 			})
 		})
@@ -240,16 +267,19 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 			}
 			defer h.Close()
 
-			killDone := make(chan bool, 1)
-			go func() { killDone <- reg.Kill(h.ID()) }()
+			killDone := make(chan killResult, 1)
+			go func() {
+				won, err := reg.Kill(t.Context(), h.ID())
+				killDone <- killResult{won: won, err: err}
+			}()
 			synctest.Wait()
 
 			if _, err := h.EnterCommit(); !IsKilled(err) {
 				t.Fatalf("EnterCommit after Kill = %v, want QUERY_KILLED", err)
 			}
 			h.Finish(FinishKilled)
-			if !<-killDone {
-				t.Fatal("Kill returned false after Finish(FinishKilled)")
+			if got := <-killDone; got.err != nil || !got.won {
+				t.Fatalf("Kill after Finish(FinishKilled) = %+v, want {won:true err:nil}", got)
 			}
 		})
 	})
@@ -271,12 +301,15 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer h.Close()
-				killDone := make(chan bool, 1)
-				go func() { killDone <- reg.Kill(h.ID()) }()
+				killDone := make(chan killResult, 1)
+				go func() {
+					won, err := reg.Kill(t.Context(), h.ID())
+					killDone <- killResult{won: won, err: err}
+				}()
 				synctest.Wait()
 				h.Finish(tc.finish)
-				if got := <-killDone; got != tc.wantKill {
-					t.Fatalf("Kill with %s = %t, want %t", tc.name, got, tc.wantKill)
+				if got := <-killDone; got.err != nil || got.won != tc.wantKill {
+					t.Fatalf("Kill with %s = %+v, want {won:%t err:nil}", tc.name, got, tc.wantKill)
 				}
 			})
 		}
@@ -292,17 +325,84 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 			if _, err := h.EnterCommit(); err != nil {
 				t.Fatal(err)
 			}
-			killDone := make(chan bool, 1)
-			go func() { killDone <- reg.Kill(h.ID()) }()
+			killDone := make(chan killResult, 1)
+			go func() {
+				won, err := reg.Kill(t.Context(), h.ID())
+				killDone <- killResult{won: won, err: err}
+			}()
 			synctest.Wait()
 			h.Close()
-			if <-killDone {
-				t.Fatal("Close during CommitKilling returned true to Kill")
+			if got := <-killDone; got.err != nil || got.won {
+				t.Fatalf("Close during CommitKilling = %+v, want {won:false err:nil}", got)
 			}
 		})
 	})
 
-	t.Run("MapErr preserves QUERY_KILLED and ignores unrelated cancellation", func(t *testing.T) {
+	t.Run("Kill returns caller ctx.Err while delivered signal proceeds", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			outcome   Outcome
+			wantLeave reasons.Error
+		}{
+			{"committed completes cleanly", OutcomeCommitted, reasons.Error{}},
+			{"retryable abort still fails with QUERY_KILLED", OutcomeRetryableAbort, reasons.QueryKilled},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					reg := New()
+					_, h, err := reg.Register(t.Context(), Entry{Kind: KindBatchTx, StartedAt: time.Unix(1, 0)})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer h.Close()
+					if _, err := h.EnterCommit(); err != nil {
+						t.Fatal(err)
+					}
+					callerCtx, cancelCaller := context.WithCancel(t.Context())
+					killDone := make(chan killResult, 1)
+					go func() {
+						won, err := reg.Kill(callerCtx, h.ID())
+						killDone <- killResult{won: won, err: err}
+					}()
+					synctest.Wait()
+					if h.KillErr() == nil {
+						t.Fatal("kill signal was not delivered before caller canceled")
+					}
+					cancelCaller()
+					synctest.Wait()
+					got := <-killDone
+					if got.won || !errors.Is(got.err, context.Canceled) {
+						t.Fatalf("Kill after caller cancel = %+v, want {won:false err:context.Canceled}", got)
+					}
+					leaveErr := h.LeaveCommit(tc.outcome)
+					if tc.wantLeave == (reasons.Error{}) {
+						if leaveErr != nil {
+							t.Fatalf("LeaveCommit = %v, want nil", leaveErr)
+						}
+					} else if e, ok := errors.AsType[*dberr.Error](leaveErr); !ok || e.Reason() != tc.wantLeave {
+						t.Fatalf("LeaveCommit = %v, want %v", leaveErr, tc.wantLeave)
+					}
+				})
+			})
+		}
+
+		reg := New()
+		_, h, err := reg.Register(t.Context(), Entry{Kind: KindQuery, StartedAt: time.Unix(1, 0)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if won, err := reg.Kill(canceledCtx, h.ID()); won || !errors.Is(err, context.Canceled) {
+			t.Fatalf("Kill with already-canceled ctx = (%t, %v), want (false, context.Canceled)", won, err)
+		}
+		if h.KillErr() != nil {
+			t.Fatalf("already-canceled Kill marked handle killed: %v", h.KillErr())
+		}
+	})
+
+	t.Run("MapErr follows handle state machine instead of context cause", func(t *testing.T) {
 		parent, parentCancel := context.WithCancelCause(t.Context())
 		reg := New()
 		_, h, err := reg.Register(parent, Entry{Kind: KindQuery, StartedAt: time.Unix(1, 0)})
@@ -310,25 +410,116 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer h.Close()
-		parentCancel(errors.New("client gone"))
-		if got := h.MapErr(context.Canceled); !errors.Is(got, context.Canceled) {
+		parentCancel(dberr.New(reasons.Unauthenticated, "evicted"))
+		if got := h.MapErr(context.Canceled); !errors.Is(got, context.Canceled) || IsKilled(got) {
 			t.Fatalf("parent cancel MapErr = %v, want context.Canceled", got)
 		}
 
-		reg2 := New()
-		_, h2, err := reg2.Register(t.Context(), Entry{Kind: KindQuery, StartedAt: time.Unix(1, 0)})
+		// Raw cancel with KillError without state transition must not rewrite.
+		regRaw := New()
+		_, hRaw, err := regRaw.Register(t.Context(), Entry{Kind: KindQuery, StartedAt: time.Unix(1, 0)})
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer h2.Close()
-		h2.cancel(KillError())
-		if got := h2.MapErr(context.Canceled); !IsKilled(got) {
-			t.Fatalf("killed MapErr = %v, want QUERY_KILLED", got)
+		defer hRaw.Close()
+		hRaw.cancel(KillError())
+		if got := hRaw.MapErr(context.Canceled); !errors.Is(got, context.Canceled) || IsKilled(got) {
+			t.Fatalf("raw cancel without stateKilling MapErr = %v, want context.Canceled", got)
 		}
-		boom := errors.New("other")
-		if got := h2.MapErr(boom); !errors.Is(got, boom) {
-			t.Fatalf("unrelated error MapErr = %v, want boom", got)
+
+		// stateKilling and stateClosed&&killWon map context.Canceled to QUERY_KILLED.
+		synctest.Test(t, func(t *testing.T) {
+			reg2 := New()
+			_, h2, err := reg2.Register(t.Context(), Entry{Kind: KindQuery, StartedAt: time.Unix(1, 0)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h2.Close()
+			killDone := make(chan killResult, 1)
+			go func() {
+				won, err := reg2.Kill(t.Context(), h2.ID())
+				killDone <- killResult{won: won, err: err}
+			}()
+			synctest.Wait()
+			if got := h2.MapErr(context.Canceled); !IsKilled(got) {
+				t.Fatalf("stateKilling MapErr = %v, want QUERY_KILLED", got)
+			}
+			boom := errors.New("other")
+			if got := h2.MapErr(boom); !errors.Is(got, boom) {
+				t.Fatalf("unrelated error MapErr = %v, want boom", got)
+			}
+			h2.Finish(FinishKilled)
+			<-killDone
+			if got := h2.MapErr(context.Canceled); !IsKilled(got) {
+				t.Fatalf("stateClosed+killWon MapErr = %v, want QUERY_KILLED", got)
+			}
+		})
+
+		// stateCommitKilling and stateClosed&&!killWon (Committed/Unknown)
+		// must NEVER rewrite context.Canceled even though killCtx has KillError.
+		for _, tc := range []struct {
+			name    string
+			outcome Outcome
+		}{
+			{"OutcomeCommitted", OutcomeCommitted},
+			{"OutcomeUnknown", OutcomeUnknown},
+		} {
+			synctest.Test(t, func(t *testing.T) {
+				reg3 := New()
+				_, h3, err := reg3.Register(t.Context(), Entry{Kind: KindBatchTx, StartedAt: time.Unix(1, 0)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer h3.Close()
+				if _, err := h3.EnterCommit(); err != nil {
+					t.Fatal(err)
+				}
+				killDone := make(chan killResult, 1)
+				go func() {
+					won, err := reg3.Kill(t.Context(), h3.ID())
+					killDone <- killResult{won: won, err: err}
+				}()
+				synctest.Wait()
+				if got := h3.MapErr(context.Canceled); !errors.Is(got, context.Canceled) || IsKilled(got) {
+					t.Fatalf("stateCommitKilling MapErr = %v, want context.Canceled", got)
+				}
+				if err := h3.LeaveCommit(tc.outcome); err != nil {
+					t.Fatalf("LeaveCommit(%s): %v", tc.name, err)
+				}
+				if got := <-killDone; got.err != nil || got.won {
+					t.Fatalf("Kill(%s) = %+v, want {won:false err:nil}", tc.name, got)
+				}
+				if got := h3.MapErr(context.Canceled); !errors.Is(got, context.Canceled) || IsKilled(got) {
+					t.Fatalf("%s MapErr = %v, want context.Canceled", tc.name, got)
+				}
+			})
 		}
+
+		// OutcomeRetryableAbort during stateCommitKilling sets killWon=true -> QUERY_KILLED.
+		synctest.Test(t, func(t *testing.T) {
+			reg4 := New()
+			_, h4, err := reg4.Register(t.Context(), Entry{Kind: KindBatchTx, StartedAt: time.Unix(1, 0)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h4.Close()
+			if _, err := h4.EnterCommit(); err != nil {
+				t.Fatal(err)
+			}
+			killDone := make(chan killResult, 1)
+			go func() {
+				won, err := reg4.Kill(t.Context(), h4.ID())
+				killDone <- killResult{won: won, err: err}
+			}()
+			synctest.Wait()
+			if err := h4.LeaveCommit(OutcomeRetryableAbort); !IsKilled(err) {
+				t.Fatalf("LeaveCommit(OutcomeRetryableAbort) = %v, want QUERY_KILLED", err)
+			}
+			<-killDone
+			if got := h4.MapErr(context.Canceled); !IsKilled(got) {
+				t.Fatalf("OutcomeRetryableAbort MapErr = %v, want QUERY_KILLED", got)
+			}
+		})
 	})
 
 	t.Run("invalid transitions return INTERNAL", func(t *testing.T) {

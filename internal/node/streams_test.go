@@ -101,6 +101,30 @@ func changeCatalog(t *testing.T, n *Node, mutations []logentry.Mutation, marks [
 	n.o.Executor.RunUntilQuiet()
 }
 
+// registerTestTenantType writes the public.tk tenant type descriptor for
+// testTenantType into Meta's catalog so request paths resolving the tenant
+// type name find it.
+func registerTestTenantType(t *testing.T, n *Node) {
+	t.Helper()
+	def := &catalog.NominalType{
+		ID:       testTenantType,
+		Base:     types.Of(types.String),
+		IsTenant: true,
+	}
+	target, err := catalog.EncodeNameTarget(def.Object())
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc, err := catalog.EncodeDescriptor(def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changeCatalog(t, n, []logentry.Mutation{
+		logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "tk"), Value: target},
+		logentry.TablePut{Key: catalog.DescriptorKey(def.ID), Value: desc},
+	}, []commitrequest.Mark{{Key: catalog.IDCounterKey(), Prefix: catalog.IDCounterPrefix(), Value: commitrequest.HighestObjectID}})
+}
+
 // createStream creates the Stream def with the name name in the namespace
 // public, and returns its ID.
 func createStream(t *testing.T, n *Node, name string, def catalog.Stream) catalog.ObjectID {

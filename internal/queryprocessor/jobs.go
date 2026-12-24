@@ -109,7 +109,7 @@ func checkJobRequest(j *syntax.StartJob, paramsList []*syntax.Param, tn tenant.K
 // fails with the error of the fence or of the bind, or with UNIMPLEMENTED
 // when the statement binds.
 func (p *Processor) checkJob(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, targetShard ids.ShardID, cap auth.JobCap) (retErr error) {
-	ctx, h, err := registerInFlight(p.inFlight, ctx, inflight.KindQuery, cap.Principal(), tn, requestTag(ctx), p.now(), initialShape([]*syntax.Parsed{parsed}))
+	ctx, h, err := registerInFlight(p, ctx, inflight.KindQuery, cap.Principal(), tn, requestTag(ctx), p.now(), initialShape([]*syntax.Parsed{parsed}))
 	if err != nil {
 		return err
 	}

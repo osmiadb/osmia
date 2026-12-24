@@ -213,6 +213,7 @@ type QueryStat struct {
 	ID                 uuid.UUID
 	Kind               string
 	Tenant             tenant.Key
+	TenantType         opt.Val[string]
 	Tag                opt.Val[ids.Tag]
 	RoleNames          []string
 	TokenName          opt.Val[string]

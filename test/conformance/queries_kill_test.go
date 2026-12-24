@@ -144,9 +144,25 @@ func TestQueriesAndKillQuery(t *testing.T) {
 		t.Fatalf("missing KILL QUERY emitted %d audit lines, want 0", got-auditsBeforeMissing)
 	}
 
-	// Open an interactive transaction for tenant t1, execute one statement,
-	// verify IDLE retains the last normalized SQL, and kill it.
+	// Open an interactive transaction for tenant t1, verify IDLE before its
+	// first statement has statement = NULL and statement_truncated = FALSE,
+	// execute one statement, verify IDLE retains the last normalized SQL, and
+	// kill it.
 	tx := e.admin.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("t1")})
+	_, initialRows := queryRowsMap(t, monitor, "SELECT * FROM system.queries")
+	foundInitial := false
+	for _, r := range initialRows {
+		if r["kind"].GetStringValue() == "INTERACTIVE_TX" && r["tenant"].GetStringValue() == "t1" {
+			foundInitial = true
+			_, stmtIsNull := r["statement"].GetKind().(*osmiav1.Value_Null)
+			if r["state"].GetStringValue() != "IDLE" || !stmtIsNull || r["statement_truncated"].GetBoolValue() {
+				t.Fatalf("initial IDLE interactive tx row = %v, want state=IDLE statement=NULL statement_truncated=FALSE", r)
+			}
+		}
+	}
+	if !foundInitial {
+		t.Fatalf("initial IDLE interactive tx row not found in %v", initialRows)
+	}
 	tx.run(t, sqlStep("INSERT INTO s1.kq_ten (id) VALUES (101)"))
 
 	row := waitForInteractiveRow(t, monitor, "INSERT INTO s1.kq_ten (id) VALUES (?)")
@@ -198,6 +214,34 @@ func TestQueriesAndKillQuery(t *testing.T) {
 	if got := len(auditEventsFromLines(t, e.s.p.logLines())); got != auditsAfterKill {
 		t.Fatalf("repeat KILL QUERY emitted %d audit lines, want 0", got-auditsAfterKill)
 	}
+
+	// An IDLE interactive tx whose tenant type is dropped remains visible in
+	// system.queries with its snapshotted tenant_type and can be killed.
+	assertOK(t, "create temporary tenant type", execCatalogErr(t, e.admin, "CREATE TENANT TYPE tk_tmp AS STRING"))
+	tmpTx := e.admin.begin(t, &osmiav1.BeginTx{Tenant: typedTenantKey("tk_tmp", "tmp1")})
+	assertOK(t, "drop temporary tenant type", execCatalogErr(t, e.admin, "DROP TYPE tk_tmp"))
+	_, tmpRows := queryRowsMap(t, monitor, "SELECT * FROM system.queries")
+	var tmpQID string
+	for _, r := range tmpRows {
+		if r["kind"].GetStringValue() == "INTERACTIVE_TX" && r["tenant"].GetStringValue() == "tmp1" {
+			if got := r["tenant_type"].GetStringValue(); got != "public.tk_tmp" {
+				t.Fatalf("dropped-type tenant_type = %q, want public.tk_tmp", got)
+			}
+			tmpQID = r["id"].GetUuidValue()
+		}
+	}
+	if tmpQID == "" {
+		t.Fatalf("IDLE interactive tx for dropped type tk_tmp not found in %v", tmpRows)
+	}
+	tmpKillRes, err := e.admin.db.Control(t.Context(), &osmiav1.ControlRequest{
+		Sql:    "KILL QUERY $id",
+		Params: map[string]*osmiav1.Value{"id": uuidValue(tmpQID)},
+	})
+	if err != nil || !tmpKillRes.GetChanged() {
+		t.Fatalf("KILL QUERY dropped-type tx = (%v, %v), want Changed=true", tmpKillRes, err)
+	}
+	tmpOut, _ := tmpTx.execute(t, sqlStep("SELECT 1"))
+	checkFailure(t, "killed dropped-type interactive tx", tmpOut, failure{code: connect.CodeCanceled, reason: "QUERY_KILLED"})
 
 	// Verify the aborted transaction committed no row.
 	_, checkRows := queryRowsMap(t, e.admin, "SELECT id FROM s1.kq_tbl")

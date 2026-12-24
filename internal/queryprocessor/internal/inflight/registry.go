@@ -22,6 +22,14 @@
 //   - LeaveCommit(OutcomeCommitted) and LeaveCommit(OutcomeUnknown) transition
 //     stateCommitting or stateCommitKilling -> stateClosed with killWon = false,
 //     unblocking any waiting Kill with false.
+//   - Kill(ctx, id) waits (with no registry or handle lock held) until the
+//     target exits, finishes its in-flight commit attempt, or ctx ends. When
+//     ctx ends first, Kill returns (false, ctx.Err()) and the delivered kill
+//     signal still proceeds.
+//   - MapErr rewrites context.Canceled to QUERY_KILLED only when Handle.state
+//     is stateKilling or stateClosed with killWon = true. It never inspects
+//     context.Cause and never rewrites cancellation after OutcomeCommitted or
+//     OutcomeUnknown.
 //   - Only the first Kill call that transitions out of stateRunning or
 //     stateCommitting can return true; concurrent Kill calls wait for the same
 //     channel and return false.
@@ -140,12 +148,13 @@ type handleKey struct{}
 
 // Entry holds the immutable metadata supplied when registering an execution.
 type Entry struct {
-	Kind      Kind
-	Principal authz.Principal
-	Tenant    tenant.Key
-	Tag       opt.Val[ids.Tag]
-	StartedAt time.Time
-	Statement opt.Val[syntax.Shape]
+	Kind       Kind
+	Principal  authz.Principal
+	Tenant     tenant.Key
+	TenantType opt.Val[dberr.Ident]
+	Tag        opt.Val[ids.Tag]
+	StartedAt  time.Time
+	Statement  opt.Val[syntax.Shape]
 }
 
 // Snapshot is an immutable point-in-time view of one active Handle.
@@ -154,6 +163,7 @@ type Snapshot struct {
 	Kind               Kind
 	Principal          authz.Principal
 	Tenant             tenant.Key
+	TenantType         opt.Val[dberr.Ident]
 	Tag                opt.Val[ids.Tag]
 	StartedAt          time.Time
 	State              ExecState
@@ -207,6 +217,7 @@ func (r *Registry) RegisterWithID(parent context.Context, id ids.QueryID, e Entr
 		kind:          e.Kind,
 		principal:     e.Principal,
 		tenant:        e.Tenant,
+		tenantType:    e.TenantType,
 		tag:           e.Tag,
 		startedAt:     e.StartedAt,
 		parent:        parent,
@@ -235,21 +246,36 @@ func LookupHandle(ctx context.Context) (*Handle, bool) {
 	return h, ok && h != nil
 }
 
+// Len returns the number of handles currently stored in byID, including closed
+// handles whose Close has not yet run.
+func (r *Registry) Len() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.byID)
+}
+
 // Kill requests termination of the execution identified by id and waits (with
-// no registry or handle lock held) until the execution either exits or finishes
-// its in-flight commit attempt. It returns true only for the single caller that
-// caused termination.
-func (r *Registry) Kill(id ids.QueryID) bool {
+// no registry or handle lock held) until the execution either exits, finishes
+// its in-flight commit attempt, or ctx ends. It returns true only for the
+// single caller that caused termination. If ctx ends before the target settles,
+// Kill returns (false, ctx.Err()) while the delivered kill signal proceeds.
+func (r *Registry) Kill(ctx context.Context, id ids.QueryID) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if r == nil || id == (ids.QueryID{}) {
-		return false
+		return false, nil
 	}
 	r.mu.Lock()
 	h := r.byID[id]
 	r.mu.Unlock()
 	if h == nil {
-		return false
+		return false, nil
 	}
-	return h.kill()
+	return h.kill(ctx)
 }
 
 // List returns snapshots of all non-closed executions sorted by
@@ -297,17 +323,18 @@ func IsKilled(err error) bool {
 // Handle represents one registered execution in a Registry. Its methods are
 // safe for concurrent use.
 type Handle struct {
-	reg       *Registry
-	id        ids.QueryID
-	kind      Kind
-	principal authz.Principal
-	tenant    tenant.Key
-	tag       opt.Val[ids.Tag]
-	startedAt time.Time
-	parent    context.Context
-	killCtx   context.Context
-	cancel    context.CancelCauseFunc
-	done      chan struct{}
+	reg        *Registry
+	id         ids.QueryID
+	kind       Kind
+	principal  authz.Principal
+	tenant     tenant.Key
+	tenantType opt.Val[dberr.Ident]
+	tag        opt.Val[ids.Tag]
+	startedAt  time.Time
+	parent     context.Context
+	killCtx    context.Context
+	cancel     context.CancelCauseFunc
+	done       chan struct{}
 
 	mu            sync.Mutex
 	state         state
@@ -491,19 +518,23 @@ func (h *Handle) KillErr() error {
 	return nil
 }
 
-// MapErr replaces context.Canceled with the QUERY_KILLED cause when KILL QUERY
-// canceled h's context.
+// MapErr replaces context.Canceled with QUERY_KILLED only when h is in
+// stateKilling or closed with killWon = true. It never inspects context.Cause
+// and never rewrites cancellation after OutcomeCommitted or OutcomeUnknown.
 func (h *Handle) MapErr(err error) error {
 	if err == nil || !errors.Is(err, context.Canceled) {
 		return err
 	}
-	if cause := context.Cause(h.killCtx); IsKilled(cause) {
-		return cause
+	h.mu.Lock()
+	killed := h.state == stateKilling || (h.state == stateClosed && h.killWon)
+	h.mu.Unlock()
+	if killed {
+		return KillError()
 	}
 	return err
 }
 
-func (h *Handle) kill() bool {
+func (h *Handle) kill(ctx context.Context) (bool, error) {
 	h.mu.Lock()
 	var (
 		waitCh   chan struct{}
@@ -513,7 +544,7 @@ func (h *Handle) kill() bool {
 	switch h.state {
 	case stateClosed:
 		h.mu.Unlock()
-		return false
+		return false, nil
 	case stateRunning:
 		h.state = stateKilling
 		waitCh = h.done
@@ -534,14 +565,18 @@ func (h *Handle) kill() bool {
 	if doCancel {
 		h.cancel(KillError())
 	}
-	<-waitCh
+	select {
+	case <-waitCh:
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
 	if !primary {
-		return false
+		return false, nil
 	}
 	h.mu.Lock()
 	won := h.killWon
 	h.mu.Unlock()
-	return won
+	return won, nil
 }
 
 func (h *Handle) snapshot() (Snapshot, bool) {
@@ -555,6 +590,7 @@ func (h *Handle) snapshot() (Snapshot, bool) {
 		Kind:               h.kind,
 		Principal:          h.principal,
 		Tenant:             h.tenant,
+		TenantType:         h.tenantType,
 		Tag:                h.tag,
 		StartedAt:          h.startedAt,
 		State:              h.execState,

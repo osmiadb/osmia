@@ -1,10 +1,7 @@
 package sysview
 
 import (
-	"bytes"
-	"cmp"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -17,16 +14,7 @@ func readQueries(c *Context, yield func(row systemviews.QueriesRow[types.Value])
 	if c.Server.Queries == nil {
 		return nil
 	}
-	rows := slices.Clone(c.Server.Queries())
-	slices.SortFunc(rows, func(a, b QueryStat) int {
-		am := ids.EpochMicrosOf(a.StartedAt.Truncate(time.Microsecond))
-		bm := ids.EpochMicrosOf(b.StartedAt.Truncate(time.Microsecond))
-		if c := cmp.Compare(am, bm); c != 0 {
-			return c
-		}
-		return bytes.Compare(a.ID[:], b.ID[:])
-	})
-	for _, r := range rows {
+	for _, r := range c.Server.Queries() {
 		stmtLen := 0
 		stmt := types.Null()
 		truncated := false
@@ -41,9 +29,15 @@ func readQueries(c *Context, yield func(row systemviews.QueriesRow[types.Value])
 		tenantType := types.Null()
 		tenantID := types.Null()
 		if tid, ok := r.Tenant.Get(); ok {
-			typeName, err := c.tenantTypeName(r.Tenant.TypeID())
-			if err != nil {
-				return err
+			var typeName string
+			if tt, hasTT := r.TenantType.Get(); hasTT {
+				typeName = tt
+			} else {
+				var err error
+				typeName, err = c.tenantTypeName(r.Tenant.TypeID())
+				if err != nil {
+					return err
+				}
 			}
 			tenantType = types.StringValue(typeName)
 			tenantID = types.StringValue(tid)

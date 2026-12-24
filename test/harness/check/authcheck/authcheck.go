@@ -178,7 +178,7 @@ func Check(h *checkcore.HistoryIndex, m checkcore.ModelView, findings *checkcore
 // CheckWithGrants verifies TN-3 system-view scope invariants and, when allows
 // is non-nil, verifies SELECT on every table reached through a LINK traversal.
 func CheckWithGrants(h *checkcore.HistoryIndex, m checkcore.ModelView, findings *checkcore.Findings, allows GrantFunc) {
-	_ = CheckWithDenials(h, nil, m, findings, allows)
+	_ = CheckWithDenials(h, &checkcore.IdempotencyIndex{}, m, findings, allows)
 }
 
 // SceneAuthPrivNotModelled counts PERMISSION_DENIED operations whose required

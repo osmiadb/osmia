@@ -114,7 +114,7 @@ func TestCheckWithDenialsSeparatesVerifiedFromUnverified(t *testing.T) {
 		},
 	}
 	f := checkcore.NewFindings(nil, checkcore.Scenes{})
-	denials := authcheck.CheckWithDenials(h, nil, nil, f, nil)
+	denials := authcheck.CheckWithDenials(h, &checkcore.IdempotencyIndex{}, nil, f, nil)
 	if denials[0].Basis != checkcore.DenialBasisInsufficientPrivilege || !denials[0].IsVerified() {
 		t.Fatalf("expected op 0 verified with insufficient privilege, got %+v", denials[0])
 	}
@@ -164,7 +164,7 @@ func TestCheckWithOpDenialsRejectsSucceededInvalidCredentials(t *testing.T) {
 				AuthObs: map[int]checkcore.AuthObservation{0: tc.obs},
 			}
 			f := checkcore.NewFindings(nil, checkcore.Scenes{})
-			authcheck.CheckWithOpDenials(h, nil, nil, f, nil)
+			authcheck.CheckWithOpDenials(h, &checkcore.IdempotencyIndex{}, nil, f, nil)
 			vs := f.Violations()
 			if len(vs) != 1 || vs[0].Invariant != "AU-1" {
 				t.Fatalf("%s: got violations %+v, want 1 AU-1 violation", tc.name, vs)
@@ -186,7 +186,7 @@ func TestCheckWithOpDenialsRejectsUnauthorizedOKOp(t *testing.T) {
 		},
 	}
 	f := checkcore.NewFindings(nil, checkcore.Scenes{})
-	authcheck.CheckWithOpDenials(h, nil, nil, f, nil)
+	authcheck.CheckWithOpDenials(h, &checkcore.IdempotencyIndex{}, nil, f, nil)
 	vs := f.Violations()
 	if len(vs) != 1 || vs[0].Invariant != "TN-3" {
 		t.Fatalf("got violations %+v, want 1 TN-3 violation", vs)

@@ -1968,7 +1968,7 @@ func TestObserveAuthOpSharedMarkerCommitAndRotationWindow(t *testing.T) {
 			wantBasis: checkcore.DenialBasisTokenRotated,
 		},
 		{
-			name: "gen1_unknown_after_rotation",
+			name: "gen1_unknown_concurrent_with_rotation",
 			setup: func(t *testing.T) (*checkcore.HistoryIndex, *checkcore.IdempotencyIndex, []history.Commit, int) {
 				commits := []history.Commit{
 					encodeEntryCommit(t, 1, t0, authSeedMuts(encodeTok(1, d1, t0.Add(time.Hour)))...),
@@ -1980,8 +1980,8 @@ func TestObserveAuthOpSharedMarkerCommitAndRotationWindow(t *testing.T) {
 				ops := []history.Op{
 					{ID: 0, Invoked: 0, Ended: 1, Request: plainReq("CREATE TOKEN tok_app"), Outcome: history.OK},
 					{ID: 1, Invoked: 2, Ended: 3, Request: markerReq(1), Outcome: history.OK},
-					{ID: 2, Invoked: 4, Ended: 5, Request: plainReq("ALTER TOKEN tok_app"), Outcome: history.OK},
-					{ID: 3, Invoked: 6, Ended: -1, Request: markerReq(1), Outcome: history.Unknown},
+					{ID: 2, Invoked: 4, Ended: 7, Request: plainReq("ALTER TOKEN tok_app"), Outcome: history.OK},
+					{ID: 3, Invoked: 5, Ended: -1, Request: markerReq(1), Outcome: history.Unknown},
 				}
 				hi := &checkcore.HistoryIndex{
 					Ops:        ops,
@@ -1994,6 +1994,9 @@ func TestObserveAuthOpSharedMarkerCommitAndRotationWindow(t *testing.T) {
 				idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
 				return hi, idem, commits, 3
 			},
+			wantObs:  true,
+			wantLive: true,
+			wantGen:  2,
 		},
 		{
 			name: "gen1_unavailable_after_rotation",

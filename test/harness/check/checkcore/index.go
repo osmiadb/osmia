@@ -418,7 +418,7 @@ func (h *HistoryIndex) CommitDoneEnd(done []int) map[logentry.LSN]int {
 
 // Admitted reports whether send i itself executed or committed: true for OK
 // outcomes, false for Fail outcomes, and for Unknown outcomes true only when
-// Committed[i] is attributed solely to send i (or idem is nil).
+// Committed[i] is attributed solely to send i.
 func (h *HistoryIndex) Admitted(idem *IdempotencyIndex, i int) bool {
 	if h == nil || i < 0 || i >= len(h.Ops) {
 		return false
@@ -431,9 +431,6 @@ func (h *HistoryIndex) Admitted(idem *IdempotencyIndex, i int) bool {
 	case history.Unknown:
 		if len(h.Committed[i]) == 0 {
 			return false
-		}
-		if idem == nil {
-			return true
 		}
 		_, made := h.MadeCommit(idem, i)
 		return made

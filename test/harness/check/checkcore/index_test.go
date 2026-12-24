@@ -72,12 +72,12 @@ func TestHistoryIndexAdmitted(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "fail_with_commit_and_nil_idem",
+			name: "fail_with_commit_and_empty_idem",
 			hi: &HistoryIndex{
 				Ops:       []history.Op{{Outcome: history.Fail, Code: "unavailable"}},
 				Committed: map[int][]logentry.LSN{0: {10}},
 			},
-			idem: nil,
+			idem: &IdempotencyIndex{},
 			idx:  0,
 			want: false,
 		},
@@ -88,12 +88,12 @@ func TestHistoryIndexAdmitted(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "unknown_with_commit_and_nil_idem",
+			name: "unknown_with_commit_and_empty_idem",
 			hi: &HistoryIndex{
 				Ops:       []history.Op{{Outcome: history.Unknown}},
 				Committed: map[int][]logentry.LSN{0: {10}},
 			},
-			idem: nil,
+			idem: &IdempotencyIndex{},
 			idx:  0,
 			want: true,
 		},

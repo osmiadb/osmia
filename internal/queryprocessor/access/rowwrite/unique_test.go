@@ -150,6 +150,15 @@ func TestUniqueAndLinkChecksAccountScannedBytes(t *testing.T) {
 		t.Errorf("unique NULL insert ScannedBytes() = %d, want 0", uAcctNull.ScannedBytes())
 	}
 
+	// A duplicate primary key counts the row that the check reads.
+	pk := r1.Key()
+	rDupPK := encoded(t, plain, []types.Value{types.Int64Value(1), str("b"), types.Int64Value(1), types.ArrayValue(nil)})
+	uAcctDupPK := statement(t)
+	wantReason(t, "insert of a duplicate primary key", Apply(m, uAcctDupPK, &plain, "VALUES", Change{New: rDupPK}), reasons.UniqueViolation)
+	if want := uint64(len(pk) + len(m.keys[string(pk)])); uAcctDupPK.ScannedBytes() != want {
+		t.Errorf("duplicate primary key insert ScannedBytes() = %d, want %d", uAcctDupPK.ScannedBytes(), want)
+	}
+
 	// 2. Enforced link target check (PK point probe and UNIQUE span scan).
 	for _, unique := range []bool{false, true} {
 		lm := newBitmapMemTxn()

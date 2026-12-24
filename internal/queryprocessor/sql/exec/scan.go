@@ -409,7 +409,7 @@ func (sc *tableScanner) scanColsWithAcct(scanAcct *account.Statement, s *plan.Sc
 		return err
 	}
 	rng.Tenants = tenants
-	if done, err := sc.scanColumnar(scanAcct, s, rng, hook, env, fn); done {
+	if done, err := sc.scanColumnar(s, rng, hook, env, fn); done {
 		return err
 	}
 	tx, err := sc.cursors.reader(c)
@@ -429,6 +429,9 @@ func (sc *tableScanner) scanColsWithAcct(scanAcct *account.Statement, s *plan.Sc
 	})
 }
 
+// scanBitmap reads the rows of a scan through its Bitmap. A scan in the
+// order of bitmap indexes is never the heap read of a page, so it counts on
+// sc.acct; the other one counts on scanAcct.
 func (sc *tableScanner) scanBitmap(scanAcct *account.Statement, s *plan.Scan, c *cursor, env *bind.Env, left []types.Value, getAcct func() *account.Statement, hook *colHook, fn func(row codec.Row, size int) (bool, error)) error {
 	tx, err := sc.cursors.reader(c)
 	if err != nil {
@@ -452,7 +455,7 @@ func (sc *tableScanner) scanBitmap(scanAcct *account.Statement, s *plan.Scan, c 
 		if w, ok := sc.wants[s]; ok {
 			opts.Want, opts.Residual = opt.Some(w.n), w.residual
 		}
-		_, err = access.ScanCrossLinkPage(tx, scanAcct, sc.tables.table(s.Table.TableRef), opts, func(row codec.Row, _ types.Value, size int) (access.PageAction, error) {
+		_, err = access.ScanCrossLinkPage(tx, sc.acct, sc.tables.table(s.Table.TableRef), opts, func(row codec.Row, _ types.Value, size int) (access.PageAction, error) {
 			if more, err := fn(row, size); err != nil || !more {
 				return access.PageStop, err
 			}
@@ -480,7 +483,7 @@ func (sc *tableScanner) scanBitmap(scanAcct *account.Statement, s *plan.Scan, c 
 		if w, ok := sc.wants[s]; ok {
 			opts.Want, opts.Residual = opt.Some(w.n), w.residual
 		}
-		_, err = access.ScanBitmapPage(tx, scanAcct, sc.tables.table(s.Table.TableRef), opts, func(row codec.Row, size int) (access.PageAction, error) {
+		_, err = access.ScanBitmapPage(tx, sc.acct, sc.tables.table(s.Table.TableRef), opts, func(row codec.Row, size int) (access.PageAction, error) {
 			if more, err := fn(row, size); err != nil || !more {
 				return access.PageStop, err
 			}

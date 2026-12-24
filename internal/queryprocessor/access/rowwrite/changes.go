@@ -455,14 +455,16 @@ func (cw *changeWriter) free(tx TableWriter, c Change, which dberr.Msg) error {
 	if _, _, free := writes(c); !free {
 		return nil
 	}
-	_, found, err := tx.Get(codec.KeyOf(*cw.t, catalog.PKKey()), c.New.Key())
-	if err != nil {
+	key := c.New.Key()
+	value, found, err := tx.Get(codec.KeyOf(*cw.t, catalog.PKKey()), key)
+	if !found || err != nil {
 		return err
 	}
-	if found {
-		return duplicateKey(*cw.t, which)
+	if err := cw.pass(len(key) + len(value)); err != nil {
+		return err
 	}
-	return nil
+	cw.acct.AddScanBytes(uint64(len(key) + len(value)))
+	return duplicateKey(*cw.t, which)
 }
 
 // ApplyRow writes the change ch of one row of the table t, as Apply does

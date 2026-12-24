@@ -5,8 +5,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
@@ -17,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -429,5 +432,128 @@ func TestPageScannedBytesBitmapIndexAndCrossLinkPages(t *testing.T) {
 	}
 	if got := evErrAcct.PageScannedBytes(); got == 0 || got != evErrAcct.ScannedBytes() {
 		t.Errorf("unsettled event error PageScannedBytes()=%d ScannedBytes()=%d, want equal and > 0", got, evErrAcct.ScannedBytes())
+	}
+}
+
+// streamPageTxn is an unsettledPageTxn that also reads the events of its
+// Stream by their position.
+type streamPageTxn struct{ *unsettledPageTxn }
+
+func (m streamPageTxn) StreamEvent(_ []byte, pos uint64) ([]byte, error) { return m.events[pos], nil }
+
+// A page in an order that no key gives reads through a heap, and counts the
+// bytes of the read of its rows or events as the bytes of the page.
+func TestPageScannedBytesHeapPagesOfBitmapAndEventReads(t *testing.T) {
+	newAcct := func() *account.Statement {
+		return account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	}
+
+	t.Run("bitmap", func(t *testing.T) {
+		tx, _ := pageScanBytesWorld(t)
+		var plain uint64
+		for _, c := range []struct {
+			sql      string
+			subquery bool
+		}{
+			{"SELECT si.id, si.y FROM si WHERE si.y >= 0 ORDER BY si.id + si.y", false},
+			{"SELECT (SELECT count(*) FROM so) AS c, si.id, si.y FROM si WHERE si.y >= 0 ORDER BY si.id + si.y", true},
+		} {
+			p, fp := compilePaginatedIn(t, tx.cat, c.sql)
+			pp := p.(*plan.Select).Page
+			if kindOfPage(pp) != tableHeapPage || pp.Scan.Bitmap == nil {
+				t.Fatalf("expected a heap page of a bitmap scan for %s", c.sql)
+			}
+			acct := newAcct()
+			if _, err := StreamPage(Transactional(tx), acct, p, bind.Values(), &pageTestLeader{}, PageRequest{Size: 2, Fingerprint: fp}, &pageStreamSink{}); err != nil {
+				t.Fatalf("StreamPage %s: %v", c.sql, err)
+			}
+			if !c.subquery {
+				plain = acct.ScannedBytes()
+			}
+			if got := acct.PageScannedBytes(); got == 0 || got != plain {
+				t.Errorf("%s PageScannedBytes() = %d, want %d (> 0)", c.sql, got, plain)
+			}
+			if c.subquery && acct.ScannedBytes() <= plain {
+				t.Errorf("%s ScannedBytes() = %d, want > %d", c.sql, acct.ScannedBytes(), plain)
+			}
+		}
+	})
+
+	cat := newEventsCatalog(t, catalog.KindStream)
+	kt := keyspace.NoTenant()
+	tx := streamPageTxn{newUnsettledPageTxn(t, cat, kt, 5, func(uint64) consumerkey.ConsumerDeliveryState { return 0 }, func(uint64) int64 { return 0 })}
+	for seq := uint64(1); seq <= 5; seq++ {
+		ref := streamkey.StreamEventRef{Pos: ids.StreamPos(seq), Size: uint32(len(tx.events[seq]))}
+		key, err := streamkey.StreamBySeqKey(cat.events.(*catalog.Stream).ID, kt, ids.StreamSeq(seq))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Put(key, streamkey.EncodeStreamBySeqValue(streamkey.StreamBySeqValue{StreamEventRef: ref, EmittedAt: 1, VisibleAt: 1})); err != nil {
+			t.Fatal(err)
+		}
+		key, err = consumerkey.ConsumerDLQKey(cat.consumer.ID, kt, ids.EpochMicros(seq), [16]byte{15: byte(seq)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dead := consumerkey.ConsumerDeadLetter{
+			Event:  consumerkey.ConsumerEvent{StreamEventRef: ref, Seq: ids.StreamSeq(seq), EmittedAt: 1, VisibleAt: 1},
+			Reason: consumerkey.DeadLetterTerm,
+		}
+		if err := tx.Put(key, consumerkey.EncodeConsumerDeadLetter(dead)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, c := range []struct {
+		name string
+		sql  string
+		kind pageKind
+		// read reads the events of the range of the page on acct.
+		read func(t *testing.T, pp *plan.PagePlan, acct *account.Statement) error
+	}{
+		{"stream", "SELECT k FROM public.ev ORDER BY k", streamHeapPage, func(_ *testing.T, pp *plan.PagePlan, acct *account.Statement) error {
+			return scanEvents(Transactional(tx), acct, pp.Stream.Scan, access.StreamRange{Tenant: kt}, func([]types.Value) error { return nil })
+		}},
+		{"dead letters", "SELECT k FROM dead_letters(public.w) ORDER BY k", deadLetterHeapPage, func(_ *testing.T, pp *plan.PagePlan, acct *account.Statement) error {
+			return access.ScanDeadLetters(Transactional(tx).eventSource(), pp.DeadLetters.Scan, acct, pp.DeadLetters.Scan.Source.DeadLetters, false, kt, access.DeadLetterRange{}, func([]types.Value) error { return nil })
+		}},
+		{"unsettled events", "SELECT k FROM unsettled_events(public.w) ORDER BY k", unsettledHeapPage, func(t *testing.T, pp *plan.PagePlan, acct *account.Statement) error {
+			up := pp.Unsettled
+			rng, ok := unsettledRange(up.Scan.Keys, false, nil, &bind.Env{})
+			if !ok {
+				t.Fatal("the range of the unsettled events is empty")
+			}
+			_, err := access.ScanUnsettled(Transactional(tx).eventSource(), acct, unsettledOwner(up.Scan), false, kt, rng, access.UnsettledPageOptions{}, func([]types.Value, int) (access.PageAction, error) {
+				return access.PageContinue, nil
+			})
+			return err
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			parsed, perr := syntax.ParseCanonical(c.sql)
+			if perr != nil {
+				t.Fatalf("parse %q: %v", c.sql, perr)
+			}
+			bound, err := bind.Bind(parsed, bind.Catalog{Uses: cat, Reads: cat}, bind.Request{Scope: bind.ScopeOf(tenant.Key{}), Query: true, Paginated: true, ReadOnly: true})
+			if err != nil {
+				t.Fatalf("bind %q: %v", c.sql, err)
+			}
+			p := plan.Build(bound.Statement)
+			pp := p.(*plan.Select).Page
+			if got := kindOfPage(pp); got != c.kind {
+				t.Fatalf("%s reads pages of the kind %d, want %d", c.sql, got, c.kind)
+			}
+			direct := newAcct()
+			if err := c.read(t, pp, direct); err != nil {
+				t.Fatal(err)
+			}
+			acct := newAcct()
+			if _, err := StreamPage(Transactional(tx), acct, p, bind.Values(), &pageTestLeader{}, PageRequest{Size: 2, Fingerprint: QueryFingerprint(parsed, nil, tenant.Key{})}, &pageStreamSink{}); err != nil {
+				t.Fatalf("StreamPage %s: %v", c.sql, err)
+			}
+			if got := acct.PageScannedBytes(); got == 0 || got != direct.ScannedBytes() {
+				t.Errorf("%s PageScannedBytes() = %d, want %d (> 0)", c.sql, got, direct.ScannedBytes())
+			}
+		})
 	}
 }

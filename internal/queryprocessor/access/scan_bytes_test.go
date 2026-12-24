@@ -1,6 +1,7 @@
 package access
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 
@@ -668,6 +669,95 @@ func TestScannedBytesBitmapCrossLinkNoBitmapAndLazyLinks(t *testing.T) {
 		if fwdEmit != 2 || fwdLazyAcct.ScannedBytes() != wantFwd {
 			t.Errorf("fwd lazy emit=%d acct=%d, want 2 and exact %d", fwdEmit, fwdLazyAcct.ScannedBytes(), wantFwd)
 		}
+
+		// (d) a read of the target of a lazy link fails after the read of the
+		// bitmap of WHERE: each scan counts the bytes of that bitmap.
+		flagSpan, err := tablekey.BitmapForwardRangeSpan(targets.Def.ID, flagIdx, keyspace.NoTenant(), nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		failing := failingSpanTxn{bitmapMemTxn: tx, span: flagSpan, err: errors.New("boom")}
+		where := EqPred{IndexID: grpIdx, Value: types.Int64Value(1)}
+		links := []AdaptiveLinkPred{lazyItemPred}
+		whereBytes := uint64(localEval.ScannedBytes)
+		noRow := func(codec.Row, int) (PageAction, error) { return PageContinue, nil }
+		for _, c := range []struct {
+			name string
+			// scan returns the bytes of its result, when it has one.
+			scan func(acct *account.Statement) (opt.Val[int64], error)
+		}{
+			{"ScanPage", func(acct *account.Statement) (opt.Val[int64], error) {
+				res, err := ScanPage(source.TransactionalScan(failing, failing), acct, items, Range{Key: catalog.PKKey()}, nil, PageScanOptions{Where: where, LazyLinks: links, ScanLimit: UnlimitedPageScan()}, noRow)
+				return opt.Some(res.ScannedBytes), err
+			}},
+			{"ScanBitmapPage", func(acct *account.Statement) (opt.Val[int64], error) {
+				res, err := ScanBitmapPage(source.TransactionalScan(failing, failing), acct, items, BitmapPageOptions{
+					OrderPageOptions: OrderPageOptions{
+						OrderIndexID: grpIdx,
+						Desc:         false,
+						NullsFirst:   false,
+						PKDesc:       false,
+						Reverse:      false,
+						Boundary:     nil,
+						OrderLower:   nil,
+						OrderUpper:   nil,
+						NullOrder:    NullOrderAll,
+						Where:        where,
+						LazyLinks:    links,
+						OrderSource:  nil,
+						RowSource:    nil,
+						ScanLimit:    UnlimitedPageScan(),
+						Want:         opt.None[uint64](),
+						Residual:     false,
+						Columnar:     nil,
+					},
+					ThenBy:         nil,
+					ExtraNullWhere: nil,
+					Columns:        nil,
+				}, noRow)
+				return opt.Some(res.ScannedBytes), err
+			}},
+			{"ScanCrossLinkPage", func(acct *account.Statement) (opt.Val[int64], error) {
+				res, err := ScanCrossLinkPage(source.TransactionalScan(failing, failing), acct, items, CrossLinkPageOptions{
+					OrderPageOptions: OrderPageOptions{
+						OrderIndexID: flagIdx,
+						Desc:         false,
+						NullsFirst:   false,
+						PKDesc:       false,
+						Reverse:      false,
+						Boundary:     nil,
+						OrderLower:   nil,
+						OrderUpper:   nil,
+						NullOrder:    NullOrderAll,
+						Where:        where,
+						LazyLinks:    links,
+						OrderSource:  nil,
+						RowSource:    nil,
+						ScanLimit:    UnlimitedPageScan(),
+						Want:         opt.None[uint64](),
+						Residual:     false,
+						Columnar:     nil,
+					},
+					Hop: lazyItemPred.Link.Hops[0],
+				}, func(codec.Row, types.Value, int) (PageAction, error) { return PageContinue, nil })
+				return opt.Some(res.ScannedBytes), err
+			}},
+			{"ScanBitmap", func(acct *account.Statement) (opt.Val[int64], error) {
+				return opt.None[int64](), ScanBitmap(source.TransactionalScan(failing, failing), acct, items, BitmapScanOptions{Where: where, LazyLinks: links}, func(codec.Row, int) (bool, error) { return true, nil })
+			}},
+		} {
+			acct := statement(t)
+			res, err := c.scan(acct)
+			if !errors.Is(err, failing.err) {
+				t.Fatalf("%s err=%v, want %v", c.name, err, failing.err)
+			}
+			if whereBytes == 0 || acct.ScannedBytes() != whereBytes {
+				t.Errorf("%s ScannedBytes() = %d, want the %d bytes of WHERE (> 0)", c.name, acct.ScannedBytes(), whereBytes)
+			}
+			if got, ok := res.Get(); ok && uint64(got) != whereBytes {
+				t.Errorf("%s result ScannedBytes = %d, want %d", c.name, got, whereBytes)
+			}
+		}
 	})
 }
 
@@ -729,4 +819,44 @@ func TestPageScansReturnScannedBytesOnCallbackError(t *testing.T) {
 	if uRes.ScannedBytes <= 0 || uint64(uRes.ScannedBytes) != uAcct.ScannedBytes() {
 		t.Errorf("ScanUnsettled error res=%d acct=%d, want equal and > 0", uRes.ScannedBytes, uAcct.ScannedBytes())
 	}
+}
+
+// failingSpanTxn is a bitmapMemTxn whose reads of the keys of span fail
+// with err.
+type failingSpanTxn struct {
+	*bitmapMemTxn
+	span keyspace.Span
+	err  error
+}
+
+func (m failingSpanTxn) fails(key []byte) bool {
+	return bytes.Compare(key, m.span.Start) >= 0 && bytes.Compare(key, m.span.End) < 0
+}
+
+func (m failingSpanTxn) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
+	if m.fails(key) {
+		return nil, false, m.err
+	}
+	return m.bitmapMemTxn.Get(src, key)
+}
+
+func (m failingSpanTxn) Lookup(key []byte) ([]byte, bool, error) {
+	if m.fails(key) {
+		return nil, false, m.err
+	}
+	return m.bitmapMemTxn.Lookup(key)
+}
+
+func (m failingSpanTxn) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+	if m.fails(lower) {
+		return m.err
+	}
+	return m.bitmapMemTxn.Scan(src, lower, upper, fn)
+}
+
+func (m failingSpanTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	if m.fails(lower) {
+		return m.err
+	}
+	return m.bitmapMemTxn.LookupRange(lower, upper, fn)
 }

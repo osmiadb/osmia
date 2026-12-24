@@ -249,9 +249,6 @@ func ScanBitmapPage(tx source.ScanSource, acct *account.Statement, t codec.Table
 }
 
 func scanBitmapPageWithProbes(tx source.ScanSource, acct *account.Statement, t codec.Table, opts BitmapPageOptions, whereBM *trackedbm.Bitmap, lazyProbes []*lazyLinkProbe, initialScannedBytes int64, fn func(row codec.Row, size int) (PageAction, error)) (BitmapPageResult, error) {
-	if t.EveryTenant() {
-		return BitmapPageResult{}, fmt.Errorf("bitmap page scan on table %d: tenanted table requires a tenant ID", t.Def.ID)
-	}
 	s, err := newOrderScan(tx, acct, t, opts, whereBM, lazyProbes, initialScannedBytes, fn)
 	if err != nil {
 		acct.AddScanBytes(uint64(initialScannedBytes))

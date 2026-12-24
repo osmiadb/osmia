@@ -245,3 +245,37 @@ func TestAdjudicatorCommitSupportsRowIDCounterRaise(t *testing.T) {
 		t.Fatalf("TakeRowID after raise(7) = (%d, %v), want (8, nil)", next, err)
 	}
 }
+
+func TestDecideConflictChecksOccFloorAndBackfillFloor(t *testing.T) {
+	origin := []Range{Point([]byte("\x01row1"))}
+	req := Request{Snapshot: 2, RowOriginWrites: origin}
+
+	// occFloor > anchor forces BuildAgain with Catalog >= occFloor.
+	hOcc := NewCommitHistory(0)
+	ans, ok := hOcc.decideConflict(6, 3, 1, req)
+	if !ok || ans.Kind != BuildAgain || ans.Catalog != 6 {
+		t.Fatalf("occFloor=6 anchor=2 = (%+v, %v), want BuildAgain Catalog=6", ans, ok)
+	}
+
+	// ResetWatchFloor(6) advances backfill.floor and clears backfill.limited.
+	hWatch := NewCommitHistoryWithBudget(0, 1)
+	hWatch.AddBackfill(4, origin)
+	hWatch.ResetWatchFloor(6)
+	ans, ok = hWatch.decideConflict(0, 3, 1, req)
+	if !ok || ans.Kind != BuildAgain || ans.Catalog != 6 {
+		t.Fatalf("ResetWatchFloor(6) anchor=2 = (%+v, %v), want BuildAgain Catalog=6", ans, ok)
+	}
+
+	// ResetFloor(6) advances backfill.floor and zeroes backfill.limited.
+	hFloor := NewCommitHistory(0)
+	hFloor.ResetFloor(6)
+	ans, ok = hFloor.decideConflict(0, 3, 1, req)
+	if !ok || ans.Kind != BuildAgain || ans.Catalog != 6 {
+		t.Fatalf("ResetFloor(6) anchor=2 = (%+v, %v), want BuildAgain Catalog=6", ans, ok)
+	}
+
+	// Anchor at or above floor does not trigger BuildAgain.
+	if ans, ok := hFloor.decideConflict(0, 3, 1, Request{Snapshot: 6, RowOriginWrites: origin}); ok {
+		t.Fatalf("ResetFloor(6) anchor=6 unexpectedly returned (%+v, %v)", ans, ok)
+	}
+}

@@ -102,15 +102,16 @@ func checkScope(d schemaDef, full string, reads *ColumnSet) *scope {
 
 // CheckRow parses, binds, and evaluates ck against row (whose values are in the
 // order of t.Columns), returning CHECK_VIOLATION when the condition evaluates
-// to FALSE. full is the table's qualified name for binding qualified column
-// references, and tableIdent names the table in errors.
-func CheckRow(t *catalog.Table, full string, tableIdent dberr.Ident, ck catalog.Check, row []types.Value) error {
+// to FALSE. cat resolves nominal types referenced by the condition, full is the
+// table's qualified name for binding qualified column references, and
+// tableIdent names the table in errors.
+func CheckRow(cat catalog.Reader, t *catalog.Table, full string, tableIdent dberr.Ident, ck catalog.Check, row []types.Value) error {
 	e, perr := syntax.ParseExpression(ck.Condition.SQL)
 	if perr != nil {
 		return fmt.Errorf("parse the condition of the CHECK constraint %q of the table %d: %s", ck.Name, t.ID, perr.Error())
 	}
 	schema, object := catalog.SplitName(full)
-	b := newBinder(bindConfig{}, nil, 0)
+	b := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: cat}}, nil, 0)
 	w := writeRow{def: tableDef{t}, schema: schema, object: object}
 	x, err := ddlBinder(b).checkCondition(e, w, nil)
 	if err != nil {

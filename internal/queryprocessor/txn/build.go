@@ -91,6 +91,8 @@ type RowWriter interface {
 	SetBitmapBit(chunkKey []byte, offset uint16) error
 	ClearBitmapBit(chunkKey []byte, offset uint16) error
 	RecordRebuildRead(src catalog.ReadSource, rng commitrequest.Range) error
+	IsDropped(key []byte) bool
+	TouchesTable(id catalog.ObjectID) bool
 }
 
 // Builder builds the writes of a transaction again with the definitions of
@@ -763,6 +765,10 @@ func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, erro
 		g.rows = w.rows
 		g.changes = append(g.changes, RowChange{Key: []byte(k), Value: w.value, Deleted: w.deleted, Origin: w.origin})
 	}
+	touched := make(map[catalog.ObjectID]bool, len(groups))
+	for id := range groups {
+		touched[id] = true
+	}
 	var rebuildRanges []commitrequest.Range
 	for _, id := range slices.Sorted(maps.Keys(groups)) {
 		g := groups[id]
@@ -772,7 +778,7 @@ func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, erro
 		}
 		def, ok := d.(*catalog.Table)
 		if !found || !ok {
-			w := &rebuilt{b: &t.writes.buffer, reads: &rebuildRanges, names: &t.occ.rebuildReads}
+			w := &rebuilt{b: &t.writes.buffer, touched: touched, reads: &rebuildRanges, names: &t.occ.rebuildReads}
 			if err := b.Rows(g.rows, nil, g.changes, before, w); err != nil {
 				if errors.Is(err, ErrNewRule) {
 					return nil, DefinitionChanged{Read: t.definitionRead(id, t.firstUse(id))}
@@ -781,16 +787,33 @@ func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, erro
 			}
 			return nil, fmt.Errorf("build the rows of the table %d again: the catalog of the commit has no such table", id)
 		}
-		same, err := sameDefinition(g.rows.Def(), def)
+		base, hasBase := t.writes.baseRows[id]
+		if !hasBase {
+			base = g.rows
+		}
+		sameBase, err := sameDefinition(base.Def(), def)
 		if err != nil {
 			return nil, err
 		}
-		if same && len(def.PendingDDL) == 0 {
+		sameEnc := sameBase
+		if hasBase {
+			sameEnc, err = sameDefinition(g.rows.Def(), def)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if sameBase && sameEnc && len(def.PendingDDL) == 0 {
 			continue
 		}
+		if !hasBase {
+			if t.writes.baseRows == nil {
+				t.writes.baseRows = map[catalog.ObjectID]Rows{}
+			}
+			t.writes.baseRows[id] = base
+		}
 		t.writes.forgetTable(id, g.changes)
-		w := &rebuilt{b: &t.writes.buffer, reads: &rebuildRanges, names: &t.occ.rebuildReads}
-		if err := b.Rows(g.rows, def, g.changes, before, w); err != nil {
+		w := &rebuilt{b: &t.writes.buffer, touched: touched, reads: &rebuildRanges, names: &t.occ.rebuildReads}
+		if err := b.Rows(base, def, g.changes, before, w); err != nil {
 			if errors.Is(err, ErrNewRule) {
 				return nil, DefinitionChanged{Read: t.definitionRead(id, t.firstUse(id))}
 			}
@@ -850,10 +873,15 @@ func (b *buffer) forgetTable(id catalog.ObjectID, changes []RowChange) {
 // rebuilt is the RowWriter of the writes that a Builder builds again into the
 // buffer b.
 type rebuilt struct {
-	b     *buffer
-	reads *[]commitrequest.Range
-	names *[]rebuildRead
+	b       *buffer
+	touched map[catalog.ObjectID]bool
+	reads   *[]commitrequest.Range
+	names   *[]rebuildRead
 }
+
+func (r *rebuilt) IsDropped(key []byte) bool { return r.b.dropped(key) }
+
+func (r *rebuilt) TouchesTable(id catalog.ObjectID) bool { return r.touched[id] }
 
 func (r *rebuilt) Put(key, value []byte) error { return r.b.put(key, value) }
 func (r *rebuilt) Delete(key []byte) error     { return r.b.del(key) }

@@ -10,12 +10,19 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
 // kvWriteOverlay holds the buffered KV writes, bitmap edits, range deletes,
-// and commit-time stamped puts of a transaction.
+// commit-time stamped puts, and pre-BuildAgain baseline table definitions of a
+// transaction.
 type kvWriteOverlay struct {
 	buffer
+	// baseRows holds each rebuilt table's original pre-BuildAgain Rows so
+	// repeated BuildAgain cycles always diff rules, column visibility, and
+	// RebuildReads probes against the snapshot definition rather than the last
+	// re-encoded row format.
+	baseRows map[catalog.ObjectID]Rows
 	// putsOnCommit is true when a statement of the transaction called
 	// PutOnCommit. stamps are the values of the puts of PutOnCommit in the
 	// mutations of the last request, which Finalize fills.

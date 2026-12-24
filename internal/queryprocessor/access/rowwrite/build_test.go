@@ -42,6 +42,8 @@ type sink struct {
 	deleted map[string]bool
 	origins map[string][]byte
 	edits   map[string][2][]uint16
+	dropped func([]byte) bool
+	touched map[catalog.ObjectID]bool
 }
 
 func newSink() *sink {
@@ -91,6 +93,14 @@ func (s *sink) ClearBitmapBit(key []byte, offset uint16) error {
 }
 
 func (s *sink) RecordRebuildRead(catalog.ReadSource, commitrequest.Range) error { return nil }
+
+func (s *sink) IsDropped(key []byte) bool {
+	return s.dropped != nil && s.dropped(key)
+}
+
+func (s *sink) TouchesTable(id catalog.ObjectID) bool {
+	return s.touched[id]
+}
 
 // pkOf returns the bytes of the primary key of the row r of tbl, as the row
 // ID map holds them.

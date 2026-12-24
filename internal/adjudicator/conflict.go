@@ -33,10 +33,10 @@ func (c *CommitHistory) decideConflict(occFloor, appendedLSN, catalogLSN logentr
 	}
 	if len(req.RowOriginWrites) > 0 {
 		anchor := max(req.Snapshot, req.RebuildReads.Snapshot)
-		if anchor < c.backfill.limited {
+		if anchor < occFloor || anchor < c.backfill.floor || anchor < c.backfill.limited {
 			return commitrequest.Answer{
 				Kind:    commitrequest.BuildAgain,
-				Catalog: max(catalogLSN, appendedLSN),
+				Catalog: max(catalogLSN, appendedLSN, occFloor, c.backfill.floor),
 			}, true
 		}
 		for _, r := range req.RowOriginWrites {

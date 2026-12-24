@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
@@ -599,5 +600,616 @@ func TestBuildAgainRealBuilderViaRowWriteRows(t *testing.T) {
 	err := b.Rows(&rowWriteTestRows{def: catalog.NewTable(1)}, catalog.NewTable(1), nil, func([]byte) ([]byte, bool, error) { return nil, false, nil }, nil)
 	if err == nil || errors.Is(err, txn.ErrNewRule) {
 		t.Fatalf("unexpected error for foreign Rows: %v", err)
+	}
+}
+
+func TestDoubleBuildAgainPreservesRebuildReadsAndRejectsDuplicateUnique(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode string // "unrelated", "finalized", "rollback"
+	}{
+		{name: "unrelated_ddl", mode: "unrelated"},
+		{name: "finalized_pending_cleared", mode: "finalized"},
+		{name: "rollback_clears_stale_unique", mode: "rollback"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, true)
+			p := e.start(t, &fixedClock{t0})
+			defer func() { _ = p.Drain(t.Context()) }()
+
+			oldDef := catalog.NewTable(210)
+			oldDef.Shared = true
+			_, _ = oldDef.AddColumn("id", types.Of(types.Int64))
+			_, _ = oldDef.AddColumn("email", types.Of(types.String))
+			_ = oldDef.SetPrimaryKey("pk", []catalog.ColumnID{1})
+			t3Def := catalog.NewTable(211)
+			_, _ = t3Def.AddColumn("id", types.Of(types.Int64))
+			_ = t3Def.SetPrimaryKey("pk", []catalog.ColumnID{1})
+			catLSN := qpCommitRaw(t, p, commitrequest.Request{
+				Snapshot: e.log.CommittedLSN(),
+				Mutations: []logentry.Mutation{
+					logentry.TablePut{Key: catalog.DescriptorKey(oldDef.ID), Value: qpMustEncodeDesc(t, oldDef)},
+					logentry.TablePut{Key: catalog.DescriptorKey(t3Def.ID), Value: qpMustEncodeDesc(t, t3Def)},
+				},
+				CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+			})
+
+			oldTbl := codec.Prepare(catalog.TableRef{Def: oldDef, Name: "public.users", NameIdent: qpIdent("public", "users")})
+			r1 := qpMustRow(t, oldTbl, types.Int64Value(1), types.StringValue("dup@example.com"))
+			r2 := qpMustRow(t, oldTbl, types.Int64Value(2), types.StringValue("dup@example.com"))
+
+			tx, closeTx := qpOpenTx(t, p)
+			defer closeTx()
+			stmt, _ := tx.BeginStatement(0)
+			tx.UseTable(oldDef.ID, "public", "users", qpIdent("public", "users"))
+			if err := rowwrite.Apply(tx, stmt, &oldTbl, "INSERT", rowwrite.Change{New: &r1}); err != nil {
+				t.Fatal(err)
+			}
+			req0, _, err := tx.Request()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = tx.Close()
+
+			// L1: stage UNIQUE(email) in WRITE_ONLY with PendingDDL.
+			v1 := oldDef.Clone()
+			uid, err := v1.AddUnique("u_email", []catalog.ColumnID{2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			v1.Uniques[0].Stage = catalog.StageWriteOnly
+			v1.PendingDDL = []catalog.PendingDDL{catalog.PendingAddUnique{
+				Header:       catalog.PendingDDLHeader{JobID: qpJobID(t, 21), Stage: catalog.StageWriteOnly, StopSeq: 1},
+				ConstraintID: uid,
+			}}
+			catLSN1 := qpCommitRaw(t, p, commitrequest.Request{
+				Snapshot:           catLSN,
+				BaseCatalogVersion: ids.CatalogVersion(catLSN),
+				Mutations:          []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(v1.ID), Value: qpMustEncodeDesc(t, v1)}},
+				CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
+			})
+			rebuilt1, err := p.buildAgain(t.Context(), tx, req0, catLSN1)
+			if err != nil {
+				t.Fatalf("1st buildAgain: %v", err)
+			}
+			if len(rebuilt1.RebuildReads.Ranges) == 0 {
+				t.Fatalf("1st buildAgain produced empty RebuildReads")
+			}
+
+			// L2: trigger a 2nd BuildAgain.
+			var muts []logentry.Mutation
+			switch tc.mode {
+			case "unrelated":
+				t3Next := t3Def.Clone()
+				_, _ = t3Next.AddColumn("note", typestest.Nullable(types.Of(types.String)))
+				muts = []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(t3Next.ID), Value: qpMustEncodeDesc(t, t3Next)}}
+			case "finalized":
+				v2 := v1.Clone()
+				v2.Uniques[0].Stage = catalog.StagePublic
+				v2.PendingDDL = nil
+				muts = []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(v2.ID), Value: qpMustEncodeDesc(t, v2)}}
+			case "rollback":
+				muts = []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(oldDef.ID), Value: qpMustEncodeDesc(t, oldDef)}}
+			}
+			catLSN2 := qpCommitRaw(t, p, commitrequest.Request{
+				Snapshot:           catLSN1,
+				BaseCatalogVersion: ids.CatalogVersion(catLSN1),
+				Mutations:          muts,
+				CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
+			})
+			rebuilt2, err := p.buildAgain(t.Context(), tx, rebuilt1, catLSN2)
+			if err != nil {
+				t.Fatalf("2nd buildAgain: %v", err)
+			}
+
+			if tc.mode == "rollback" {
+				uSpan := tablekey.UniqueEntryGroupSpan(oldDef.ID)
+				for _, m := range rebuilt2.Mutations {
+					if put, ok := m.(logentry.TablePut); ok && uSpan.Contains(put.Key) {
+						t.Fatalf("2nd buildAgain after rollback kept stale UniqueEntry %x", put.Key)
+					}
+				}
+				return
+			}
+
+			if len(rebuilt2.RebuildReads.Ranges) == 0 {
+				t.Fatalf("2nd buildAgain wiped RebuildReads.Ranges")
+			}
+			if rebuilt2.RebuildReads.Snapshot != catLSN2 {
+				t.Fatalf("2nd buildAgain RebuildReads.Snapshot = %d, want %d", rebuilt2.RebuildReads.Snapshot, catLSN2)
+			}
+
+			// Concurrent writer commits duplicate email after L2.
+			dupKey, err := tablekey.UniqueEntryKey(oldDef.ID, uid, keyspace.NoTenant(),
+				[]tablekey.EntryValue{tablekey.EntryOf(tablekey.String("dup@example.com"), false)},
+				[]tablekey.Value{tablekey.Int64(2)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			qpCommitRaw(t, p, commitrequest.Request{
+				Snapshot:           catLSN2,
+				BaseCatalogVersion: ids.CatalogVersion(catLSN2),
+				Writes:             []commitrequest.Range{commitrequest.Point(r2.Key()), commitrequest.Point(dupKey)},
+				Mutations: []logentry.Mutation{
+					logentry.TablePut{Key: r2.Key(), Value: r2.Value()},
+					logentry.TablePut{Key: dupKey, Value: nil},
+				},
+			})
+
+			ans, err := p.adj.Commit(t.Context(), rebuilt2)
+			if err != nil || ans.Kind != commitrequest.Aborted || ans.Reason != commitrequest.Conflict {
+				t.Fatalf("tx commit after 2nd buildAgain = (%+v, %v), want Aborted Conflict", ans, err)
+			}
+			conflicted := tx.Conflicted(ans.Read)
+			if !conflicted.Named || conflicted.Name.KeyType != catalog.KeyTypeUnique || conflicted.Name.KeyName != "u_email" {
+				t.Fatalf("Conflicted(%d) = %+v, want UNIQUE u_email", ans.Read, conflicted)
+			}
+		})
+	}
+}
+
+func TestDoubleBuildAgainPreservesRebuildReadsAndRejectsEnforcedLink(t *testing.T) {
+	e := newEnv(t, true)
+	p := e.start(t, &fixedClock{t0})
+	defer func() { _ = p.Drain(t.Context()) }()
+
+	parentOld := catalog.NewTable(220)
+	parentOld.Shared = true
+	_, _ = parentOld.AddColumn("id", types.Of(types.Int64))
+	_ = parentOld.SetPrimaryKey("pk", []catalog.ColumnID{1})
+
+	childOld := catalog.NewTable(221)
+	childOld.Shared = true
+	_, _ = childOld.AddColumn("id", types.Of(types.Int64))
+	_, _ = childOld.AddColumn("parent_id", types.Of(types.Int64))
+	_ = childOld.SetPrimaryKey("pk", []catalog.ColumnID{1})
+	childIx, _ := childOld.AddIndex(2)
+
+	t3Def := catalog.NewTable(222)
+	_, _ = t3Def.AddColumn("id", types.Of(types.Int64))
+	_ = t3Def.SetPrimaryKey("pk", []catalog.ColumnID{1})
+
+	pTbl := codec.Prepare(catalog.TableRef{Def: parentOld, Name: "public.parents", NameIdent: qpIdent("public", "parents")})
+	pRow := qpMustRow(t, pTbl, types.Int64Value(1))
+	catLSN := qpCommitRaw(t, p, commitrequest.Request{
+		Snapshot: e.log.CommittedLSN(),
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: catalog.DescriptorKey(parentOld.ID), Value: qpMustEncodeDesc(t, parentOld)},
+			logentry.TablePut{Key: catalog.DescriptorKey(childOld.ID), Value: qpMustEncodeDesc(t, childOld)},
+			logentry.TablePut{Key: catalog.DescriptorKey(t3Def.ID), Value: qpMustEncodeDesc(t, t3Def)},
+			logentry.TablePut{Key: pRow.Key(), Value: pRow.Value()},
+		},
+		CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+	})
+
+	tx, closeTx := qpOpenTx(t, p)
+	defer closeTx()
+	stmt, _ := tx.BeginStatement(0)
+	tx.UseTable(parentOld.ID, "public", "parents", qpIdent("public", "parents"))
+	if err := rowwrite.Apply(tx, stmt, &pTbl, "DELETE", rowwrite.Change{Old: &pRow}); err != nil {
+		t.Fatal(err)
+	}
+	req0, _, err := tx.Request()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = tx.Close()
+
+	// L1: stage ENFORCED link children.parent_id -> parents.id.
+	childNew := childOld.Clone()
+	linkID, _ := childNew.AddLink(catalog.Link{
+		Name: "p_link", Columns: []catalog.ColumnID{2}, TargetTable: parentOld.ID,
+		TargetSchema: "public", TargetName: "parents", Enforced: true, Stage: catalog.StageWriteOnly,
+	})
+	childNew.PendingDDL = []catalog.PendingDDL{catalog.PendingAddLink{
+		Header: catalog.PendingDDLHeader{JobID: qpJobID(t, 22), Stage: catalog.StageWriteOnly, StopSeq: 1},
+		LinkID: linkID,
+	}}
+	parentNew := parentOld.Clone()
+	parentNew.AddIncomingTableLink(catalog.IncomingTableLink{
+		ChildKind: catalog.KindTable, Table: childOld.ID, Link: linkID,
+		TableName: "public.children", LinkName: "p_link", Enforced: true, Stage: catalog.StageWriteOnly,
+	})
+	catLSN1 := qpCommitRaw(t, p, commitrequest.Request{
+		Snapshot:           catLSN,
+		BaseCatalogVersion: ids.CatalogVersion(catLSN),
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: catalog.DescriptorKey(parentNew.ID), Value: qpMustEncodeDesc(t, parentNew)},
+			logentry.TablePut{Key: catalog.DescriptorKey(childNew.ID), Value: qpMustEncodeDesc(t, childNew)},
+		},
+		CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+	})
+	rebuilt1, err := p.buildAgain(t.Context(), tx, req0, catLSN1)
+	if err != nil {
+		t.Fatalf("1st buildAgain: %v", err)
+	}
+	if len(rebuilt1.RebuildReads.Ranges) == 0 {
+		t.Fatalf("1st buildAgain produced empty RebuildReads")
+	}
+
+	// L2: unrelated DDL on t3 triggers 2nd BuildAgain.
+	t3Next := t3Def.Clone()
+	_, _ = t3Next.AddColumn("note", typestest.Nullable(types.Of(types.String)))
+	catLSN2 := qpCommitRaw(t, p, commitrequest.Request{
+		Snapshot:           catLSN1,
+		BaseCatalogVersion: ids.CatalogVersion(catLSN1),
+		Mutations:          []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(t3Next.ID), Value: qpMustEncodeDesc(t, t3Next)}},
+		CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
+	})
+	rebuilt2, err := p.buildAgain(t.Context(), tx, rebuilt1, catLSN2)
+	if err != nil {
+		t.Fatalf("2nd buildAgain: %v", err)
+	}
+	if len(rebuilt2.RebuildReads.Ranges) == 0 {
+		t.Fatalf("2nd buildAgain wiped RebuildReads.Ranges")
+	}
+
+	// Concurrent child insert after L2 writes forward bitmap chunk for parent_id=1.
+	fwdKey, err := tablekey.BitmapForwardKey(childOld.ID, childIx, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.Int64(1)), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qpCommitRaw(t, p, commitrequest.Request{
+		Snapshot:           catLSN2,
+		BaseCatalogVersion: ids.CatalogVersion(catLSN2),
+		Writes:             []commitrequest.Range{commitrequest.Point(fwdKey)},
+		Mutations:          []logentry.Mutation{logentry.TablePut{Key: fwdKey, Value: []byte{1}}},
+	})
+	ans, err := p.adj.Commit(t.Context(), rebuilt2)
+	if err != nil || ans.Kind != commitrequest.Aborted || ans.Reason != commitrequest.Conflict {
+		t.Fatalf("parent delete commit after 2nd buildAgain = (%+v, %v), want Aborted Conflict", ans, err)
+	}
+	c := tx.Conflicted(ans.Read)
+	if !c.Named || c.Name.Object != "children" || c.Name.KeyType != catalog.KeyTypeIndex {
+		t.Fatalf("Conflicted(%d) = %+v, want INDEX read on children", ans.Read, c)
+	}
+}
+
+func TestBuildAgainMultiTableAndTruncateVisibility(t *testing.T) {
+	setupLinkedAtS0 := func(t *testing.T) (*Processor, *txn.Tx, func(), *catalog.Table, *catalog.Table, codec.Table, codec.Table, codec.Row, codec.Row, logentry.LSN, logentry.LSN) {
+		t.Helper()
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		t.Cleanup(func() { _ = p.Drain(t.Context()) })
+
+		parentOld := catalog.NewTable(230)
+		parentOld.Shared = true
+		_, _ = parentOld.AddColumn("id", types.Of(types.Int64))
+		_ = parentOld.SetPrimaryKey("pk", []catalog.ColumnID{1})
+
+		childOld := catalog.NewTable(231)
+		childOld.Shared = true
+		_, _ = childOld.AddColumn("id", types.Of(types.Int64))
+		_, _ = childOld.AddColumn("parent_id", types.Of(types.Int64))
+		_ = childOld.SetPrimaryKey("pk", []catalog.ColumnID{1})
+		childIx, _ := childOld.AddIndex(2)
+
+		pTbl := codec.Prepare(catalog.TableRef{Def: parentOld, Name: "public.parents", NameIdent: qpIdent("public", "parents")})
+		cTbl := codec.Prepare(catalog.TableRef{Def: childOld, Name: "public.children", NameIdent: qpIdent("public", "children")})
+		pRow := qpMustRow(t, pTbl, types.Int64Value(1))
+		cRow := qpMustRow(t, cTbl, types.Int64Value(10), types.Int64Value(1))
+		cVal := codec.PrependRowID(cRow.Value(), ids.RowID(1))
+		fwdKey, err := tablekey.BitmapForwardKey(childOld.ID, childIx, keyspace.NoTenant(), tablekey.BitmapOf(tablekey.Int64(1)), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		catLSN := qpCommitRaw(t, p, commitrequest.Request{
+			Snapshot: e.log.CommittedLSN(),
+			Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: catalog.DescriptorKey(parentOld.ID), Value: qpMustEncodeDesc(t, parentOld)},
+				logentry.TablePut{Key: catalog.DescriptorKey(childOld.ID), Value: qpMustEncodeDesc(t, childOld)},
+				logentry.TablePut{Key: pRow.Key(), Value: pRow.Value()},
+				logentry.TablePut{Key: cRow.Key(), Value: cVal},
+				logentry.TablePut{Key: fwdKey, Value: []byte{1}},
+			},
+			CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+		})
+		// Open tx at S0 before committing the staged ENFORCED link at L1.
+		tx, closeTx := qpOpenTx(t, p)
+
+		childNew := childOld.Clone()
+		linkID, _ := childNew.AddLink(catalog.Link{
+			Name: "p_link", Columns: []catalog.ColumnID{2}, TargetTable: parentOld.ID,
+			TargetSchema: "public", TargetName: "parents", Enforced: true, Stage: catalog.StageWriteOnly,
+		})
+		childNew.PendingDDL = []catalog.PendingDDL{catalog.PendingAddLink{
+			Header: catalog.PendingDDLHeader{JobID: qpJobID(t, 23), Stage: catalog.StageWriteOnly, StopSeq: 1},
+			LinkID: linkID,
+		}}
+		parentNew := parentOld.Clone()
+		parentNew.AddIncomingTableLink(catalog.IncomingTableLink{
+			ChildKind: catalog.KindTable, Table: childOld.ID, Link: linkID,
+			TableName: "public.children", LinkName: "p_link", Enforced: true, Stage: catalog.StageWriteOnly,
+		})
+		catLSN2 := qpCommitRaw(t, p, commitrequest.Request{
+			Snapshot:           catLSN,
+			BaseCatalogVersion: ids.CatalogVersion(catLSN),
+			Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: catalog.DescriptorKey(parentNew.ID), Value: qpMustEncodeDesc(t, parentNew)},
+				logentry.TablePut{Key: catalog.DescriptorKey(childNew.ID), Value: qpMustEncodeDesc(t, childNew)},
+			},
+			CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+		})
+		return p, tx, closeTx, parentOld, childOld, pTbl, cTbl, pRow, cRow.WithRowID(1), catLSN, catLSN2
+	}
+
+	wantConflict := func(t *testing.T, name string, err error) {
+		t.Helper()
+		ce, ok := errors.AsType[conflictError](err)
+		if !ok || ce.reason != commitrequest.Conflict {
+			t.Fatalf("%s: buildAgain err = %v, want conflictError", name, err)
+		}
+	}
+
+	t.Run("delete_parent_insert_child", func(t *testing.T) {
+		p, tx, closeTx, pDef, cDef, pTbl, cTbl, pRow, _, _, l1 := setupLinkedAtS0(t)
+		defer closeTx()
+		s1, _ := tx.BeginStatement(0)
+		tx.UseTable(pDef.ID, "public", "parents", qpIdent("public", "parents"))
+		tx.UseTable(cDef.ID, "public", "children", qpIdent("public", "children"))
+		if err := rowwrite.Apply(tx, s1, &pTbl, "DELETE", rowwrite.Change{Old: &pRow}); err != nil {
+			t.Fatal(err)
+		}
+		cNew := qpMustRow(t, cTbl, types.Int64Value(20), types.Int64Value(1))
+		if err := rowwrite.Apply(tx, s1, &cTbl, "INSERT", rowwrite.Change{New: &cNew}); err != nil {
+			t.Fatal(err)
+		}
+		req, _, err := tx.Request()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = tx.Close()
+		_, err = p.buildAgain(t.Context(), tx, req, l1)
+		wantConflict(t, "delete_parent_insert_child", err)
+	})
+
+	t.Run("truncate_parent_insert_child", func(t *testing.T) {
+		p, tx, closeTx, pDef, cDef, pTbl, cTbl, _, _, _, l1 := setupLinkedAtS0(t)
+		defer closeTx()
+		s1, _ := tx.BeginStatement(0)
+		tx.UseTable(pDef.ID, "public", "parents", qpIdent("public", "parents"))
+		tx.UseTable(cDef.ID, "public", "children", qpIdent("public", "children"))
+		if err := rowwrite.TruncateTable(tx, pTbl); err != nil {
+			t.Fatal(err)
+		}
+		cNew := qpMustRow(t, cTbl, types.Int64Value(20), types.Int64Value(1))
+		if err := rowwrite.Apply(tx, s1, &cTbl, "INSERT", rowwrite.Change{New: &cNew}); err != nil {
+			t.Fatal(err)
+		}
+		req, _, err := tx.Request()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = tx.Close()
+		_, err = p.buildAgain(t.Context(), tx, req, l1)
+		wantConflict(t, "truncate_parent_insert_child", err)
+	})
+
+	t.Run("insert_parent_insert_child", func(t *testing.T) {
+		p, tx, closeTx, pDef, cDef, pTbl, cTbl, _, _, _, l1 := setupLinkedAtS0(t)
+		defer closeTx()
+		s1, _ := tx.BeginStatement(0)
+		tx.UseTable(pDef.ID, "public", "parents", qpIdent("public", "parents"))
+		tx.UseTable(cDef.ID, "public", "children", qpIdent("public", "children"))
+		pNew := qpMustRow(t, pTbl, types.Int64Value(2))
+		cNew := qpMustRow(t, cTbl, types.Int64Value(20), types.Int64Value(2))
+		if err := rowwrite.Apply(tx, s1, &pTbl, "INSERT", rowwrite.Change{New: &pNew}); err != nil {
+			t.Fatal(err)
+		}
+		if err := rowwrite.Apply(tx, s1, &cTbl, "INSERT", rowwrite.Change{New: &cNew}); err != nil {
+			t.Fatal(err)
+		}
+		req, _, err := tx.Request()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = tx.Close()
+		_, err = p.buildAgain(t.Context(), tx, req, l1)
+		wantConflict(t, "insert_parent_insert_child", err)
+	})
+
+	t.Run("delete_child_delete_parent", func(t *testing.T) {
+		p, tx, closeTx, pDef, cDef, pTbl, cTbl, pRow, cRow, _, l1 := setupLinkedAtS0(t)
+		defer closeTx()
+		s1, _ := tx.BeginStatement(0)
+		tx.UseTable(pDef.ID, "public", "parents", qpIdent("public", "parents"))
+		tx.UseTable(cDef.ID, "public", "children", qpIdent("public", "children"))
+		if err := rowwrite.Apply(tx, s1, &cTbl, "DELETE", rowwrite.Change{Old: &cRow}); err != nil {
+			t.Fatal(err)
+		}
+		if err := rowwrite.Apply(tx, s1, &pTbl, "DELETE", rowwrite.Change{Old: &pRow}); err != nil {
+			t.Fatal(err)
+		}
+		req, _, err := tx.Request()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = tx.Close()
+		_, err = p.buildAgain(t.Context(), tx, req, l1)
+		wantConflict(t, "delete_child_delete_parent", err)
+	})
+
+	t.Run("truncate_child_delete_parent", func(t *testing.T) {
+		p, tx, closeTx, pDef, cDef, pTbl, cTbl, pRow, _, _, l1 := setupLinkedAtS0(t)
+		defer closeTx()
+		s1, _ := tx.BeginStatement(0)
+		tx.UseTable(pDef.ID, "public", "parents", qpIdent("public", "parents"))
+		tx.UseTable(cDef.ID, "public", "children", qpIdent("public", "children"))
+		if err := rowwrite.TruncateTable(tx, cTbl); err != nil {
+			t.Fatal(err)
+		}
+		if err := rowwrite.Apply(tx, s1, &pTbl, "DELETE", rowwrite.Change{Old: &pRow}); err != nil {
+			t.Fatal(err)
+		}
+		req, _, err := tx.Request()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = tx.Close()
+		rebuilt, err := p.buildAgain(t.Context(), tx, req, l1)
+		if err != nil {
+			t.Fatalf("truncate_child_delete_parent buildAgain failed: %v", err)
+		}
+		if len(rebuilt.RebuildReads.Ranges) == 0 {
+			t.Fatalf("expected RebuildReads recorded for child index probe")
+		}
+	})
+
+	t.Run("truncate_table_insert_unique", func(t *testing.T) {
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		defer func() { _ = p.Drain(t.Context()) }()
+
+		oldDef := catalog.NewTable(232)
+		oldDef.Shared = true
+		_, _ = oldDef.AddColumn("id", types.Of(types.Int64))
+		_, _ = oldDef.AddColumn("email", types.Of(types.String))
+		_ = oldDef.SetPrimaryKey("pk", []catalog.ColumnID{1})
+		oldTbl := codec.Prepare(catalog.TableRef{Def: oldDef, Name: "public.u", NameIdent: qpIdent("public", "u")})
+		preRow := qpMustRow(t, oldTbl, types.Int64Value(99), types.StringValue("dup@example.com"))
+		s0 := qpCommitRaw(t, p, commitrequest.Request{
+			Snapshot: e.log.CommittedLSN(),
+			Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: catalog.DescriptorKey(oldDef.ID), Value: qpMustEncodeDesc(t, oldDef)},
+				logentry.TablePut{Key: preRow.Key(), Value: preRow.Value()},
+			},
+			CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+		})
+		tx, closeTx := qpOpenTx(t, p)
+		defer closeTx()
+
+		newDef := oldDef.Clone()
+		uid, _ := newDef.AddUnique("u_email", []catalog.ColumnID{2})
+		newDef.Uniques[0].Stage = catalog.StageWriteOnly
+		newDef.PendingDDL = []catalog.PendingDDL{catalog.PendingAddUnique{
+			Header:       catalog.PendingDDLHeader{JobID: qpJobID(t, 24), Stage: catalog.StageWriteOnly, StopSeq: 1},
+			ConstraintID: uid,
+		}}
+		preUnique, err := tablekey.UniqueEntryKey(oldDef.ID, uid, keyspace.NoTenant(),
+			[]tablekey.EntryValue{tablekey.EntryOf(tablekey.String("dup@example.com"), false)},
+			[]tablekey.Value{tablekey.Int64(99)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		l1 := qpCommitRaw(t, p, commitrequest.Request{
+			Snapshot:           s0,
+			BaseCatalogVersion: ids.CatalogVersion(s0),
+			Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: catalog.DescriptorKey(newDef.ID), Value: qpMustEncodeDesc(t, newDef)},
+				logentry.TablePut{Key: preUnique, Value: nil},
+			},
+			CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+		})
+
+		stmt, _ := tx.BeginStatement(0)
+		tx.UseTable(oldDef.ID, "public", "u", qpIdent("public", "u"))
+		if err := rowwrite.TruncateTable(tx, oldTbl); err != nil {
+			t.Fatal(err)
+		}
+		ins := qpMustRow(t, oldTbl, types.Int64Value(1), types.StringValue("dup@example.com"))
+		if err := rowwrite.Apply(tx, stmt, &oldTbl, "INSERT", rowwrite.Change{New: &ins}); err != nil {
+			t.Fatal(err)
+		}
+		req, _, err := tx.Request()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = tx.Close()
+		rebuilt, err := p.buildAgain(t.Context(), tx, req, l1)
+		if err != nil {
+			t.Fatalf("truncate_table_insert_unique buildAgain failed: %v", err)
+		}
+		if len(rebuilt.RebuildReads.Ranges) == 0 {
+			t.Fatalf("expected RebuildReads recorded for UNIQUE probe after TRUNCATE")
+		}
+	})
+}
+
+func TestBuildAgainCheckRowWithNominalType(t *testing.T) {
+	e := newEnv(t, true)
+	p := e.start(t, &fixedClock{t0})
+	defer func() { _ = p.Drain(t.Context()) }()
+
+	nsBytes, err := catalog.EncodeDescriptor(&catalog.Namespace{ID: catalog.PublicID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nt := &catalog.NominalType{ID: 240, Base: types.Of(types.Int64)}
+	ntBytes, err := catalog.EncodeDescriptor(nt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ntTarget, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindType, ID: nt.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldDef := catalog.NewTable(241)
+	oldDef.Shared = true
+	_, _ = oldDef.AddColumn("id", types.Of(types.Int64))
+	_, _ = oldDef.AddColumn("val", types.Of(types.Int64))
+	_ = oldDef.SetPrimaryKey("pk", []catalog.ColumnID{1})
+	s0 := qpCommitRaw(t, p, commitrequest.Request{
+		Snapshot: e.log.CommittedLSN(),
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: catalog.DescriptorKey(catalog.PublicID), Value: nsBytes},
+			logentry.TablePut{Key: catalog.DescriptorKey(nt.ID), Value: ntBytes},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "my_nominal"), Value: ntTarget},
+			logentry.TablePut{Key: catalog.DescriptorKey(oldDef.ID), Value: qpMustEncodeDesc(t, oldDef)},
+		},
+		CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+	})
+
+	tbl := codec.Prepare(catalog.TableRef{Def: oldDef, Name: "public.ck_tbl", NameIdent: qpIdent("public", "ck_tbl")})
+	txValid, closeValid := qpOpenTx(t, p)
+	defer closeValid()
+	txBad, closeBad := qpOpenTx(t, p)
+	defer closeBad()
+	for i, tx := range []*txn.Tx{txValid, txBad} {
+		stmt, _ := tx.BeginStatement(0)
+		tx.UseTable(oldDef.ID, "public", "ck_tbl", qpIdent("public", "ck_tbl"))
+		val := int64(5)
+		if i == 1 {
+			val = -3
+		}
+		row := qpMustRow(t, tbl, types.Int64Value(int64(i+1)), types.Int64Value(val))
+		if err := rowwrite.Apply(tx, stmt, &tbl, "INSERT", rowwrite.Change{New: &row}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reqValid, _, err := txValid.Request()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqBad, _, err := txBad.Request()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = txValid.Close()
+	_ = txBad.Close()
+
+	newDef := oldDef.Clone()
+	ckID, err := newDef.AddCheck("ck_nom", catalog.Expression{SQL: "CAST(val AS public.my_nominal) > 0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newDef.Checks[0].Stage = catalog.StageWriteOnly
+	newDef.PendingDDL = []catalog.PendingDDL{catalog.PendingAddCheck{
+		Header:       catalog.PendingDDLHeader{JobID: qpJobID(t, 25), Stage: catalog.StageWriteOnly, StopSeq: 1},
+		ConstraintID: ckID,
+	}}
+	l1 := qpCommitRaw(t, p, commitrequest.Request{
+		Snapshot:           s0,
+		BaseCatalogVersion: ids.CatalogVersion(s0),
+		Mutations:          []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(newDef.ID), Value: qpMustEncodeDesc(t, newDef)}},
+		CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
+	})
+
+	if _, err := p.buildAgain(t.Context(), txValid, reqValid, l1); err != nil {
+		t.Fatalf("valid nominal CHECK row failed: %v", err)
+	}
+	_, err = p.buildAgain(t.Context(), txBad, reqBad, l1)
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.CheckViolation {
+		t.Fatalf("violating nominal CHECK row = %v, want CHECK_VIOLATION", err)
 	}
 }

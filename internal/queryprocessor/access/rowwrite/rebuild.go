@@ -100,7 +100,7 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 		removed[string(ch.Key)] = &oldRow
 		removedRaw[string(ch.Key)] = value
 	}
-	hasHidden := slices.ContainsFunc(def.Columns, func(c catalog.Column) bool { return c.Stage != catalog.StagePublic })
+	hasHidden := slices.ContainsFunc(def.Columns, func(c catalog.Column) bool { return wasHiddenInOld(old, c.ID) })
 	var out []Change
 	for _, ch := range changes {
 		if ch.Deleted {
@@ -208,7 +208,7 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev 
 			return nil, err
 		}
 	} else if prev != nil {
-		if catalog.HasRowIDs(t.Def) && rowID == 0 && prev.RowID() != 0 {
+		if catalog.HasRowIDs(t.Def) && prev.RowID() != 0 && (rowID == 0 || t.Def.Shared) {
 			rowID = prev.RowID()
 		}
 		if hasHidden && len(prevRaw) > 0 {
@@ -217,7 +217,7 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev 
 				return nil, err
 			}
 			for pos, col := range t.Def.Columns {
-				if col.Stage != catalog.StagePublic && slices.Contains(present, col.ID) {
+				if wasHiddenInOld(old, col.ID) && slices.Contains(present, col.ID) {
 					values[pos] = prev.Values[pos]
 				}
 			}
@@ -270,10 +270,12 @@ func activeStage(s catalog.SchemaStage) bool {
 	return s == catalog.StageWriteOnly || s == catalog.StagePublic
 }
 
+func wasHiddenInOld(old *catalog.Table, id catalog.ColumnID) bool {
+	pos, found := old.ColumnIndex(id)
+	return !found || old.Columns[pos].Stage != catalog.StagePublic
+}
+
 func (b Builder) checkNewChecks(def *catalog.Table, name string, nameIdent dberr.Ident, old *catalog.Table, out []Change) error {
-	if b.Check == nil {
-		return nil
-	}
 	var added []catalog.Check
 	for _, ck := range def.Checks {
 		if !activeStage(ck.Stage) {
@@ -290,6 +292,9 @@ func (b Builder) checkNewChecks(def *catalog.Table, name string, nameIdent dberr
 	for _, c := range out {
 		if c.New == nil {
 			continue
+		}
+		if b.Check == nil {
+			return txn.ErrNewRule
 		}
 		for _, ck := range added {
 			if err := b.Check(def, name, nameIdent, ck, c.New.Values); err != nil {
@@ -338,6 +343,9 @@ func (b Builder) probeNewIncomingLinks(t codec.Table, old, def *catalog.Table, o
 			if !taken {
 				continue
 			}
+			if l.Table != def.ID && reader.w.TouchesTable(l.Table) {
+				return txn.ErrNewRule
+			}
 			if b.Catalog == nil || b.Scan == nil {
 				return txn.ErrNewRule
 			}
@@ -384,7 +392,11 @@ func (b Builder) probeNewIncomingLinks(t codec.Table, old, def *catalog.Table, o
 				key = targetKey{start: span.Start, end: span.End}
 			}
 			r := removedKey{t: t, unique: l.TargetUnique, key: key, id: id, tenant: tenantVal, values: vals}
-			if heldInOut(def, l.TargetUnique, r, out) {
+			held, err := heldInOut(def, l.TargetUnique, r, out)
+			if err != nil {
+				return err
+			}
+			if held {
 				continue
 			}
 			if l.TargetUnique != 0 {
@@ -421,19 +433,28 @@ func (b Builder) probeNewIncomingLinks(t codec.Table, old, def *catalog.Table, o
 	return nil
 }
 
-func heldInOut(def *catalog.Table, unique catalog.ConstraintID, r removedKey, out []Change) bool {
+func heldInOut(def *catalog.Table, unique catalog.ConstraintID, r removedKey, out []Change) (bool, error) {
 	if unique == 0 {
 		return slices.ContainsFunc(out, func(c Change) bool {
 			return c.New != nil && bytes.Equal(c.New.Key(), r.key.start)
-		})
+		}), nil
 	}
 	pos, ok := def.KeyPositions(unique)
 	if !ok {
-		return false
+		return false, nil
 	}
 	for _, c := range out {
 		if c.New == nil {
 			continue
+		}
+		if def.HasTenant() {
+			cID, err := codec.RowTenant(def, r.t.NameIdent, c.New.Values)
+			if err != nil {
+				return false, err
+			}
+			if cID != r.id {
+				continue
+			}
 		}
 		match := true
 		for i, p := range pos {
@@ -443,10 +464,10 @@ func heldInOut(def *catalog.Table, unique catalog.ConstraintID, r removedKey, ou
 			}
 		}
 		if match {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func uniqueStillHeld(t codec.Table, unique catalog.ConstraintID, r removedKey, out []Change, reader *rebuildReader, acct *account.Statement) (bool, error) {
@@ -493,9 +514,6 @@ func uniqueStillHeld(t codec.Table, unique catalog.ConstraintID, r removedKey, o
 }
 
 func (b Builder) probeNewUniques(t codec.Table, old, def *catalog.Table, sets []entrySet, out []Change, reader *rebuildReader, acct *account.Statement) error {
-	if b.Scan == nil || len(def.Uniques) == 0 {
-		return nil
-	}
 	for i, u := range def.Uniques {
 		if !activeStage(u.Stage) {
 			continue
@@ -504,7 +522,7 @@ func (b Builder) probeNewUniques(t codec.Table, old, def *catalog.Table, sets []
 			continue
 		}
 		s := sets[i]
-		gone := make(map[string]bool)
+		var gone map[string]bool
 		seenTuples := make(map[string]struct{})
 		for _, c := range out {
 			if c.Old == nil {
@@ -519,6 +537,9 @@ func (b Builder) probeNewUniques(t codec.Table, old, def *catalog.Table, sets []
 				return err
 			}
 			for _, e := range es {
+				if gone == nil {
+					gone = make(map[string]bool)
+				}
 				gone[string(e.key)] = true
 			}
 		}
@@ -544,6 +565,9 @@ func (b Builder) probeNewUniques(t codec.Table, old, def *catalog.Table, sets []
 				}
 				if hasNull {
 					continue
+				}
+				if b.Scan == nil {
+					return txn.ErrNewRule
 				}
 				span, err := tablekey.UniqueEntryValuesSpan(def.ID, u.ID, e.kt, e.values)
 				if err != nil {
@@ -576,9 +600,6 @@ func (b Builder) probeNewUniques(t codec.Table, old, def *catalog.Table, sets []
 }
 
 func (b Builder) probeNewOutgoingLinks(t codec.Table, old, def *catalog.Table, out []Change, reader *rebuildReader, acct *account.Statement) error {
-	if b.Catalog == nil || b.Scan == nil || len(def.Links) == 0 {
-		return nil
-	}
 	for _, l := range def.Links {
 		if !l.Enforced || !activeStage(l.Stage) {
 			continue
@@ -586,33 +607,16 @@ func (b Builder) probeNewOutgoingLinks(t codec.Table, old, def *catalog.Table, o
 		if slices.ContainsFunc(old.Links, func(o catalog.Link) bool { return o.ID == l.ID && o.Enforced && activeStage(o.Stage) }) {
 			continue
 		}
-		targetDesc, found, err := b.Catalog.Descriptor(l.TargetTable)
-		if err != nil {
-			return err
-		}
-		targetDef, isTable := targetDesc.(*catalog.Table)
-		if !found || !isTable {
-			return txn.ErrNewRule
-		}
 		cols, err := columnPositions(def, l.Columns)
 		if err != nil {
 			return err
 		}
-		target := catalog.TableTarget{
-			Link:      l,
-			Columns:   cols,
-			Def:       targetDef,
-			Name:      l.TargetSchema + "." + l.TargetName,
-			NameIdent: dberr.Qualified(l.TargetSchemaIdent(), l.TargetNameIdent()),
-		}
+		var targetDef *catalog.Table
+		var target catalog.TableTarget
 		probed := make(map[string]bool)
 		for _, c := range out {
 			if c.New == nil {
 				continue
-			}
-			id, err := codec.RowTenant(def, t.NameIdent, c.New.Values)
-			if err != nil {
-				return err
 			}
 			vals := make([]types.Value, len(cols))
 			hasNull := false
@@ -627,15 +631,62 @@ func (b Builder) probeNewOutgoingLinks(t codec.Table, old, def *catalog.Table, o
 			if hasNull {
 				continue
 			}
+			if l.TargetTable != def.ID && reader.w.TouchesTable(l.TargetTable) {
+				return txn.ErrNewRule
+			}
+			if b.Catalog == nil || b.Scan == nil {
+				return txn.ErrNewRule
+			}
+			if targetDef == nil {
+				targetDesc, found, err := b.Catalog.Descriptor(l.TargetTable)
+				if err != nil {
+					return err
+				}
+				var isTable bool
+				targetDef, isTable = targetDesc.(*catalog.Table)
+				if !found || !isTable {
+					return txn.ErrNewRule
+				}
+				target = catalog.TableTarget{
+					Link:      l,
+					Columns:   cols,
+					Def:       targetDef,
+					Name:      l.TargetSchema + "." + l.TargetName,
+					NameIdent: dberr.Qualified(l.TargetSchemaIdent(), l.TargetNameIdent()),
+				}
+			}
+			id, err := codec.RowTenant(def, t.NameIdent, c.New.Values)
+			if err != nil {
+				return err
+			}
 			key, err := tableTargetKey(target, id, vals)
 			if err != nil {
 				return err
 			}
 			o := ownedTarget{target: &target, key: key, vals: vals}
-			if targetDef.ID == def.ID && slices.ContainsFunc(out, func(c2 Change) bool {
-				return c2.New != nil && ownsTuple(def, l.TargetUnique, c2.New, o)
-			}) {
-				continue
+			if targetDef.ID == def.ID {
+				selfHeld := false
+				for _, c2 := range out {
+					if c2.New == nil {
+						continue
+					}
+					if def.HasTenant() {
+						c2ID, err := codec.RowTenant(def, t.NameIdent, c2.New.Values)
+						if err != nil {
+							return err
+						}
+						if c2ID != id {
+							continue
+						}
+					}
+					if ownsTuple(def, l.TargetUnique, c2.New, o) {
+						selfHeld = true
+						break
+					}
+				}
+				if selfHeld {
+					continue
+				}
 			}
 			dk := key.String()
 			if probed[dk] {
@@ -708,6 +759,9 @@ func (r *rebuildReader) Get(src catalog.ReadSource, key []byte) ([]byte, bool, e
 	if err := r.w.RecordRebuildRead(src, commitrequest.Point(key)); err != nil {
 		return nil, false, err
 	}
+	if r.w.IsDropped(key) {
+		return nil, false, nil
+	}
 	return r.before(key)
 }
 
@@ -716,7 +770,12 @@ func (r *rebuildReader) Scan(src catalog.ReadSource, lower, upper []byte, fn fun
 	if err := r.w.RecordRebuildRead(src, rng); err != nil {
 		return err
 	}
-	return r.scan(lower, upper, fn)
+	return r.scan(lower, upper, func(key, value []byte) error {
+		if r.w.IsDropped(key) {
+			return nil
+		}
+		return fn(key, value)
+	})
 }
 
 func (r *rebuildReader) Put([]byte, []byte) error {

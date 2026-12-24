@@ -541,7 +541,7 @@ func ApplyRow(tx TableWriter, acct *account.Statement, t *codec.Table, of dberr.
 // UPDATE in one tenant, and a new one from tx for an INSERT or a move to
 // another tenant.
 func takeRowID(tx TableWriter, t *codec.Table, c Change, pc preparedChange, put *codec.Row) error {
-	if c.Old != nil && pc.sameTen {
+	if c.Old != nil && c.Old.RowID() != 0 && pc.sameTen {
 		*put = put.WithRowID(c.Old.RowID())
 		return nil
 	}

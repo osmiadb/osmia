@@ -419,14 +419,17 @@ func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitreques
 		return commitrequest.Request{}, snapshots.StateStopped()
 	}
 	v := p.catalogs.Take(view.CatalogVersion())
+	cat := v.Reader(view.Get)
 	var newMarks []commitrequest.Mark
 	var newRaises []commitrequest.CounterRaise
 	b := rowwrite.Builder{
 		Default: func(def *catalog.Table, c catalog.Column) (types.Value, error) {
 			return bind.ColumnDefault(def, c, tx.Time(), p.lead)
 		},
-		Check:   bind.CheckRow,
-		Catalog: v.Reader(view.Get),
+		Check: func(def *catalog.Table, name string, nameIdent dberr.Ident, ck catalog.Check, row []types.Value) error {
+			return bind.CheckRow(cat, def, name, nameIdent, ck, row)
+		},
+		Catalog: cat,
 		Scan:    view.Scan,
 		AllocRowID: func(tableID catalog.ObjectID, kt keyspace.Tenant) (ids.RowID, error) {
 			m, kerr := rowwrite.RowIDCounterMark(tableID, kt)

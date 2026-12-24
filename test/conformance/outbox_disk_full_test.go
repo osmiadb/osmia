@@ -282,40 +282,35 @@ func TestOutboxDiskFullHoldRecoveryAndErasureBounds(t *testing.T) {
 		cl.emitIn(t, "snd", steps...)
 	}
 
-	// Advance to 01:02 (31m after ack/retire, < 1h from deletion): checkpoint
-	// flushes retired_dedup into .data, reclaims the dropped q_gap stream dirs,
-	// and truncates old WAL segments.
+	// Pace virtual time in 5m steps (matching disk_full_scale_test.go) so the
+	// 1m statement_stats flush completes before the 30m checkpoint flushes
+	// retired_dedup into .data, reclaims the dropped q_gap stream dirs, and
+	// truncates old WAL segments strictly within < 1h from deletion.
 	walDeadline := deletedAt.Add(time.Hour)
+	walStepCap := walDeadline.Add(-5 * time.Minute)
 	walTickCap := walDeadline.Add(-time.Second)
-	clk.step(31 * time.Minute)
 	var lastRet, lastWal []string
-	if !procrunner.Until(30*time.Second, func() bool {
-		retHits := findByteMarkers(collectOutboxScanFiles(t, dir, ".data"), retiredMarkers)
-		var walHits []string
-		walFiles := collectOutboxScanFiles(t, dir, ".wal")
-		walHits = append(walHits, findByteMarkers(walFiles, dataMarkers)...)
-		walHits = append(walHits, findByteMarkers(walFiles, valueMarkers)...)
-		walHits = append(walHits, findByteMarkers(walFiles, retiredMarkers)...)
-		lastRet, lastWal = retHits, walHits
-		if len(retHits) > 0 && len(walHits) == 0 {
-			return true
-		}
-		clk.stepToward(time.Second, walTickCap)
-		procrunner.WaitWallClockAdvance(t, 200*time.Millisecond)
-		return false
-	}) {
-		var walNames []string
-		for p := range collectOutboxScanFiles(t, dir, ".wal") {
-			walNames = append(walNames, filepath.Base(p))
-		}
-		slices.Sort(walNames)
-		t.Fatalf("expected retired_dedup canaries in .data and dead canaries absent from wal/ within < 1h of deletion: offset=%s fromDeletion=%s ret=%d walFiles=%v walHits=%v",
-			clk.offset(), clk.now.Sub(deletedAt), len(lastRet), walNames, lastWal)
-	}
-	if !clk.now.Before(walDeadline) {
-		t.Fatalf("dead canaries cleared wal/ at +%s from deletion (offset %s), want < 1h",
-			clk.now.Sub(deletedAt), clk.offset())
-	}
+	clk.paceUntil(t, "retired_dedup in .data and wal/ clear < 1h", 5*time.Minute, walStepCap, walTickCap, walDeadline,
+		func() bool {
+			retHits := findByteMarkers(collectOutboxScanFiles(t, dir, ".data"), retiredMarkers)
+			var walHits []string
+			walFiles := collectOutboxScanFiles(t, dir, ".wal")
+			walHits = append(walHits, findByteMarkers(walFiles, dataMarkers)...)
+			walHits = append(walHits, findByteMarkers(walFiles, valueMarkers)...)
+			walHits = append(walHits, findByteMarkers(walFiles, retiredMarkers)...)
+			lastRet, lastWal = retHits, walHits
+			return len(retHits) > 0 && len(walHits) == 0
+		},
+		func() string {
+			var walNames []string
+			for p := range collectOutboxScanFiles(t, dir, ".wal") {
+				walNames = append(walNames, filepath.Base(p))
+			}
+			slices.Sort(walNames)
+			return fmt.Sprintf("fromDeletion=%s ret=%d walFiles=%v walHits=%v",
+				clk.now.Sub(deletedAt), len(lastRet), walNames, lastWal)
+		},
+	)
 
 	// Fence all 300 receivers before RESUME OUTBOX (which is rejected while
 	// DISK_FULL) so delivery stalls at TENANT_FENCED until DISK_FULL is active

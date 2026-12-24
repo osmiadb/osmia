@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -217,8 +218,19 @@ func TestResultDeferredFlags(t *testing.T) {
 			}
 			if tc.rows == 1 && res.Complete != nil {
 				now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-				if err := res.Complete([]commitrequest.AssignedEmit{{Seq: 42, EmittedAt: now, VisibleAt: now}}); err != nil {
+				cause1 := [16]byte{0x01, 15: 0xaa}
+				cause2 := [16]byte{0x02, 15: 0xbb}
+				if err := res.Complete([]commitrequest.AssignedEmit{{Seq: 42, EmittedAt: now, VisibleAt: now}}, [][16]byte{cause1, cause2}); err != nil {
 					t.Errorf("Complete: %v", err)
+				}
+				for colIdx, col := range res.Columns {
+					if col.Name != "_caused_by" {
+						continue
+					}
+					v := res.Rows[0][colIdx]
+					if elems := v.Elems(); len(elems) != 2 || elems[0].AsUUID() != uuid.UUID(cause1) || elems[1].AsUUID() != uuid.UUID(cause2) {
+						t.Errorf("_caused_by = %v, want [%x %x]", v, cause1, cause2)
+					}
 				}
 			}
 		})

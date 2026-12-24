@@ -108,8 +108,8 @@ var tickCommitted = append(emitCommitted[:len(emitCommitted):len(emitCommitted)]
 // tickCommittedValues returns the values of the columns of tickCommitted
 // that the commit gave a tick of TRIGGER SCHEDULE without AT, by their
 // positions: its scheduled time is its _emitted_at.
-func tickCommittedValues(a commitrequest.AssignedEmit) (map[int]types.Value, error) {
-	out, err := committedValues(a)
+func tickCommittedValues(a commitrequest.AssignedEmit, causedBy types.Value) (map[int]types.Value, error) {
+	out, err := committedValues(a, causedBy)
 	if err != nil {
 		return nil, err
 	}

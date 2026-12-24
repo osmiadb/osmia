@@ -22,7 +22,10 @@ func (t *Tx) Recount() error {
 	if rec, ok := t.idem.mark.Get(); ok {
 		writes += int64(len(rec.Key) + rec.EncodedLen())
 	}
-	writes += t.events.bytes
+	settled := collectCausedBy(t.events.ops, 0)
+	emits := countCausedEmits(t.events.ops)
+	causedByBytes := int64(len(settled)) * int64(emits) * causedByWireBytes
+	writes += t.events.bytes + causedByBytes
 	for _, u := range t.alloc.counterOrder {
 		writes += int64(len(u.mark.Key) + counterSize(u.mark))
 	}
@@ -31,6 +34,15 @@ func (t *Tx) Recount() error {
 	}
 	if writes != t.acct.Writes() || reads != t.acct.ReadRecord() {
 		return fmt.Errorf("the account counts %d bytes of writes and %d bytes of the record of the reads, and the content has %d and %d bytes", t.acct.Writes(), t.acct.ReadRecord(), writes, reads)
+	}
+	if len(settled) != len(t.events.caused.settledSeen) || emits != t.events.emits {
+		return fmt.Errorf("caused_by tracker has settledSeen=%d emits=%d, want %d %d",
+			len(t.events.caused.settledSeen), t.events.emits, len(settled), emits)
+	}
+	for _, id := range settled {
+		if _, ok := t.events.caused.settledSeen[id]; !ok {
+			return fmt.Errorf("caused_by tracker settledSeen missing settled event %x", id)
+		}
 	}
 	return nil
 }

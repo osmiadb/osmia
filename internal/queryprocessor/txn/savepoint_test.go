@@ -214,6 +214,7 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 	preEventsOps := len(tx.events.ops)
 	preReceipts := maps.Clone(tx.events.receipts)
 	preCanceled := maps.Clone(tx.events.names.canceled)
+	preSettledSeen := maps.Clone(tx.events.caused.settledSeen)
 	preDefs := len(tx.schema.definitions)
 	preColUses := len(tx.schema.columnUses)
 	preLinkUses := len(tx.schema.linkUses)
@@ -347,6 +348,10 @@ func TestSavepointRestoresWritesDeletesReadsSchemaEventsCountersAndAccounts(t *t
 	if !maps.Equal(tx.events.receipts, preReceipts) || !maps.Equal(tx.events.names.canceled, preCanceled) {
 		t.Fatalf("event maps not restored: receipts=%v/%v canceled=%v/%v",
 			tx.events.receipts, preReceipts, tx.events.names.canceled, preCanceled)
+	}
+	if !maps.Equal(tx.events.caused.settledSeen, preSettledSeen) {
+		t.Fatalf("caused_by tracker not restored: seen=%v/%v",
+			tx.events.caused.settledSeen, preSettledSeen)
 	}
 
 	// Counters: mPre floor restored, mNewIdle removed, mNewTaken kept with taken=1 and floor=0.
@@ -629,11 +634,11 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 		rc2 := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{20}, Token: streamkey.NewReceiptToken(2), Tenant: kt}
 		owner := DeadLetterOwner{ID: 9, Stream: 3, Kind: catalog.KindConsumer, Name: "public.c"}
 		finishTag := ""
-		priorFinish := func(commitrequest.Finalized) error {
+		priorFinish := func(commitrequest.Finalized, [][16]byte) error {
 			finishTag = "prior"
 			return nil
 		}
-		spFinish := func(commitrequest.Finalized) error {
+		spFinish := func(commitrequest.Finalized, [][16]byte) error {
 			finishTag = "sp"
 			return nil
 		}
@@ -706,6 +711,7 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 		preReverseStep := tx.occ.reads.reverseStep
 		preDLQTrunc := maps.Clone(tx.events.dlq.truncated)
 		preDLQPurged := maps.Clone(tx.events.dlq.purged)
+		preSettledSeen := maps.Clone(tx.events.caused.settledSeen)
 
 		// Move to a later statement so stepX triggers savedSources, savedSpans,
 		// and savedReverse resets inside the savepoint.
@@ -854,7 +860,11 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 			if !maps.Equal(tx.events.dlq.purged, preDLQPurged) {
 				t.Fatalf("dlq.purged after Rollback = %+v, want %+v", tx.events.dlq.purged, preDLQPurged)
 			}
-			if err := tx.events.finish(commitrequest.Finalized{}); err != nil {
+			if !maps.Equal(tx.events.caused.settledSeen, preSettledSeen) {
+				t.Fatalf("caused_by tracker after Rollback = %v, want %v",
+					tx.events.caused.settledSeen, preSettledSeen)
+			}
+			if err := tx.events.finish(commitrequest.Finalized{}, nil); err != nil {
 				t.Fatal(err)
 			}
 			if finishTag != "prior" {
@@ -880,7 +890,7 @@ func TestSavepointDifferentialReplayMatchesDirectRun(t *testing.T) {
 		}
 
 		stepX()
-		if err := tx.events.finish(commitrequest.Finalized{}); err != nil {
+		if err := tx.events.finish(commitrequest.Finalized{}, nil); err != nil {
 			t.Fatal(err)
 		}
 		recount(t, fmt.Sprintf("withRollback=%v", withRollback), tx)

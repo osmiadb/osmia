@@ -436,7 +436,7 @@ func EventValues(e logentry.StreamEvent, cols []catalog.Column, extra ...types.V
 	if !ok {
 		return nil, fmt.Errorf("the event %d has the visible_at %d, outside the range of TIMESTAMP", e.Seq, e.VisibleAt)
 	}
-	causedBy := causedByValue(e.CausedBy)
+	causedBy := CausedByValue(e.CausedBy)
 	base := catalog.EventSystemColumnCount + len(extra)
 	values := make([]types.Value, base+len(cols))
 	values[catalog.EventIDColumn] = types.UUIDValue(uuid.UUID(e.EventID))
@@ -488,8 +488,9 @@ func ownerEventValues(e logentry.StreamEvent, ticks bool, cols []catalog.Column,
 	return EventValues(e, cols, append(tick, state...)...)
 }
 
-// causedByValue returns the event IDs ids as an Array(UUID) value.
-func causedByValue(ids [][16]byte) types.Value {
+// CausedByValue returns the event IDs ids as an Array(UUID) value preserving
+// order.
+func CausedByValue(ids [][16]byte) types.Value {
 	elems := make([]types.Value, len(ids))
 	for i, id := range ids {
 		elems[i] = types.UUIDValue(uuid.UUID(id))

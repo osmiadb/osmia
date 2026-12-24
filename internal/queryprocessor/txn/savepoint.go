@@ -72,11 +72,12 @@ type Savepoint struct {
 	eventsOpsLen   int
 	eventsEmits    int
 	eventsBytes    int64
-	eventsFinish   func(commitrequest.Finalized) error
+	eventsFinish   func(commitrequest.Finalized, [][16]byte) error
 	outbox         map[string]outboxUndo
 	named          map[string]namedUndo
 	addedCanceled  []string
 	addedReceipts  []string
+	addedSettled   [][16]byte
 	addedDLQEvents []string
 	addedDLQTrunc  []streamTenant
 	addedDLQPurged []keyspace.Tenant
@@ -396,6 +397,9 @@ func (s *Savepoint) rollbackEvents(t *Tx) {
 	for _, k := range s.addedReceipts {
 		delete(ev.receipts, k)
 	}
+	for _, id := range s.addedSettled {
+		delete(ev.caused.settledSeen, id)
+	}
 	for _, k := range s.addedDLQEvents {
 		delete(ev.dlq.events, k)
 	}
@@ -643,6 +647,13 @@ func (s *Savepoint) recordAddedReceipt(k string) {
 		return
 	}
 	s.addedReceipts = append(s.addedReceipts, k)
+}
+
+func (s *Savepoint) recordAddedSettled(id [16]byte) {
+	if s == nil {
+		return
+	}
+	s.addedSettled = append(s.addedSettled, id)
 }
 
 func (s *Savepoint) recordAddedDLQEvent(k string) {

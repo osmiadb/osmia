@@ -49,7 +49,7 @@ func (t *Tx) EmitAsync(id catalog.ObjectID, kind catalog.ObjectKind, name string
 	if err != nil {
 		return Emitted{}, err
 	}
-	if err := t.writeStreamOp(writes); err != nil {
+	if err := t.events.chargeEmit(t.acct, writes); err != nil {
 		return Emitted{}, err
 	}
 	if t.events.outbox == nil {
@@ -60,7 +60,6 @@ func (t *Tx) EmitAsync(id catalog.ObjectID, kind catalog.ObjectKind, name string
 		t.events.outbox[key] += size
 	}
 	t.events.ops = append(t.events.ops, op)
-	t.events.emits++
 	return Emitted{Index: t.events.emits - 1}, nil
 }
 

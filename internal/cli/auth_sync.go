@@ -24,11 +24,12 @@ const (
 )
 
 // authSyncOptions are the common options accepted by osmia auth sync.
-// It rejects --tenant, --fence-token, and --tag (and their environment
-// variables) because catalog synchronization is instance-wide.
+// It rejects --tenant and --fence-token (and their environment variables)
+// because catalog synchronization is instance-wide.
 var authSyncOptions = []clidefs.Option{
 	clidefs.OptionAddr,
 	clidefs.OptionToken,
+	clidefs.OptionTag,
 	clidefs.OptionTlsCa,
 	clidefs.OptionInsecure,
 	clidefs.OptionFormat,
@@ -86,11 +87,12 @@ func runAuthSyncWithTransport(ctx context.Context, args []string, sys IO, rt htt
 	}
 	defer closeIdle()
 
-	liveTokens, err := queryLiveTokens(ctx, db)
+	tag := opts.tagString()
+	liveTokens, err := queryLiveTokens(ctx, db, tag)
 	if err != nil {
 		return fail(sys, authSyncName, err)
 	}
-	liveIssuers, err := queryLiveIssuers(ctx, db)
+	liveIssuers, err := queryLiveIssuers(ctx, db, tag)
 	if err != nil {
 		return fail(sys, authSyncName, err)
 	}
@@ -104,6 +106,7 @@ func runAuthSyncWithTransport(ctx context.Context, args []string, sys IO, rt htt
 		if _, err := db.ExecuteCatalogTx(ctx, &osmiav1.ExecuteCatalogTxRequest{
 			Statements: stmts,
 			DryRun:     dryRun,
+			Tag:        tag,
 		}); err != nil {
 			return fail(sys, authSyncName, rpcError("", err))
 		}
@@ -172,8 +175,8 @@ func writeManifestDiagnostics(w io.Writer, path string, diags []authmanifest.Dia
 	}
 }
 
-func queryLiveRows(ctx context.Context, db osmiav1connect.DatabaseServiceClient, what, sql string, handle func([]*osmiav1.Value) error) error {
-	stream, err := db.Query(ctx, &osmiav1.QueryRequest{Sql: sql})
+func queryLiveRows(ctx context.Context, db osmiav1connect.DatabaseServiceClient, tag, what, sql string, handle func([]*osmiav1.Value) error) error {
+	stream, err := db.Query(ctx, &osmiav1.QueryRequest{Sql: sql, Tag: tag})
 	if err != nil {
 		return fmt.Errorf("%s: %w", what, rpcError("", err))
 	}
@@ -197,10 +200,10 @@ func queryLiveRows(ctx context.Context, db osmiav1connect.DatabaseServiceClient,
 	return nil
 }
 
-func queryLiveTokens(ctx context.Context, db osmiav1connect.DatabaseServiceClient) ([]authmanifest.LiveToken, error) {
+func queryLiveTokens(ctx context.Context, db osmiav1connect.DatabaseServiceClient, tag string) ([]authmanifest.LiveToken, error) {
 	const sql = "SELECT name, role_name, sha256, expires_at FROM system.tokens"
 	var out []authmanifest.LiveToken
-	err := queryLiveRows(ctx, db, "query system.tokens", sql, func(vals []*osmiav1.Value) error {
+	err := queryLiveRows(ctx, db, tag, "query system.tokens", sql, func(vals []*osmiav1.Value) error {
 		if len(vals) != 4 {
 			return errors.New("system.tokens returned a row with an unexpected number of columns")
 		}
@@ -230,10 +233,10 @@ func queryLiveTokens(ctx context.Context, db osmiav1connect.DatabaseServiceClien
 	return out, err
 }
 
-func queryLiveIssuers(ctx context.Context, db osmiav1connect.DatabaseServiceClient) ([]authmanifest.LiveTokenIssuer, error) {
+func queryLiveIssuers(ctx context.Context, db osmiav1connect.DatabaseServiceClient, tag string) ([]authmanifest.LiveTokenIssuer, error) {
 	const sql = "SELECT name, issuer, jwks_url, audience, subject, roles, role_claim, tenant_type, tenant_claim FROM system.token_issuers"
 	var out []authmanifest.LiveTokenIssuer
-	err := queryLiveRows(ctx, db, "query system.token_issuers", sql, func(vals []*osmiav1.Value) error {
+	err := queryLiveRows(ctx, db, tag, "query system.token_issuers", sql, func(vals []*osmiav1.Value) error {
 		if len(vals) != 9 {
 			return errors.New("system.token_issuers returned a row with an unexpected number of columns")
 		}
@@ -403,7 +406,7 @@ func writeAuthSyncOutput(w io.Writer, format string, out authSyncOutput) error {
 
 func writeAuthSyncHelp(w io.Writer) error {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Usage: %s [flags]\n\n%s.\nValidates and resolves the manifest before opening a network connection, and refuses --tenant, --fence-token, and --tag.\n\nFlags:\n", authSyncName, clidefs.CommandAuthSync.Description())
+	fmt.Fprintf(&b, "Usage: %s [flags]\n\n%s.\nValidates and resolves the manifest before opening a network connection, and refuses --tenant and --fence-token.\n\nFlags:\n", authSyncName, clidefs.CommandAuthSync.Description())
 	fmt.Fprintf(&b, "  --auth <file>         Path to a single auth.toml manifest (default: %s)\n", defaultAuthManifest)
 	b.WriteString("  --dry-run             Run ExecuteCatalogTx with dry_run = true and commit nothing\n")
 	b.WriteString("  --help, -h            Show this help message\n")

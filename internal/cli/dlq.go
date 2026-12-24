@@ -480,6 +480,7 @@ func (r *dlqRun) crossSummarySQL(column *syntax.Ident) string {
 // query runs req, and calls row with the values of each row. what names the
 // query in an error.
 func (r *dlqRun) query(ctx context.Context, req *osmiav1.QueryRequest, what string, row func([]*osmiav1.Value) error) error {
+	req.Tag = r.opts.tagString()
 	stream, err := r.db.Query(ctx, req)
 	if err != nil {
 		return fmt.Errorf("%s: %w", what, rpcError("", err))
@@ -581,6 +582,7 @@ func (r *dlqRun) execute(ctx context.Context, plan dlqPlan) (uint64, error) {
 				}},
 				Tenant:     tn.tenant,
 				FenceToken: r.fenceTokenOf(tn.tenant),
+				Tag:        r.opts.tagString(),
 			})
 			if err != nil {
 				if ctx.Err() != nil {

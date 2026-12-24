@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -33,6 +34,7 @@ var remoteBuiltOptions = []clidefs.Option{
 	clidefs.OptionToken,
 	clidefs.OptionTenant,
 	clidefs.OptionFenceToken,
+	clidefs.OptionTag,
 	clidefs.OptionTlsCa,
 	clidefs.OptionInsecure,
 	clidefs.OptionFormat,
@@ -70,9 +72,18 @@ type remoteOptions struct {
 	// fenceToken is the fence token of --fence-token, in its canonical
 	// form, or "" without one.
 	fenceToken string
+	tag        opt.Val[ids.Tag]
 	tlsCA      opt.Val[string]
 	insecure   bool
 	format     string
+}
+
+func (o remoteOptions) tagString() string {
+	t, ok := o.tag.Get()
+	if !ok {
+		return ""
+	}
+	return t.String()
 }
 
 // localOptions are the values of the common options of a local command.
@@ -242,6 +253,13 @@ func buildRemoteOptions(values map[string]string, stdoutTerminal bool) (remoteOp
 		insecure:   insecure,
 		format:     values[clidefs.OptionFormat.Name()],
 	}
+	if v, ok := values[clidefs.OptionTag.Name()]; ok {
+		tag, err := ids.ParseOptionalTag(v)
+		if err != nil {
+			return remoteOptions{}, usagef("%s: %v", clidefs.OptionTag.Name(), err)
+		}
+		opts.tag = tag
+	}
 	if v, ok := values[clidefs.OptionTenant.Name()]; ok {
 		tn, err := parseTenant(v)
 		if err != nil {
@@ -297,6 +315,9 @@ func checkValue(o clidefs.Option, v string) error {
 		return checkTokenHeader(v)
 	case o == clidefs.OptionFenceToken:
 		_, err := fencetoken.Parse(v)
+		return err
+	case o == clidefs.OptionTag:
+		_, err := ids.ParseOptionalTag(v)
 		return err
 	case o == clidefs.OptionFormat:
 		if v != formatTable && v != formatJSON {

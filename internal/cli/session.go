@@ -305,7 +305,7 @@ func (s *session) run(ctx context.Context, sql string) error {
 		}
 		return s.commitCatalog(ctx, "", []catalogStep{{sql: sql, stmt: parsed.Statement}})
 	case c.Sends(statements.RpcStartJob):
-		resp, err := s.db.StartJob(ctx, &osmiav1.StartJobRequest{Sql: sql, Params: s.paramsOf(sql), Tenant: s.opts.tenant, FenceToken: s.opts.fenceToken})
+		resp, err := s.db.StartJob(ctx, &osmiav1.StartJobRequest{Sql: sql, Params: s.paramsOf(sql), Tenant: s.opts.tenant, FenceToken: s.opts.fenceToken, Tag: s.opts.tagString()})
 		if err != nil {
 			return &statementError{err: rpcError("", err, sql)}
 		}
@@ -569,7 +569,7 @@ func (s *session) begin(ctx context.Context, tc syntax.TxControl) error {
 	if tn == nil && s.opts.fenceToken != "" {
 		return &statementError{err: errors.New("BEGIN: a transaction without FOR TENANT and without --tenant has no tenant, and --fence-token goes only with the requests of one tenant; use BEGIN FOR TENANT")}
 	}
-	stream, err := s.openStream(ctx, &osmiav1.BeginTx{Tenant: tn, ReadOnly: tc.ReadOnly, FenceToken: s.opts.fenceToken})
+	stream, err := s.openStream(ctx, &osmiav1.BeginTx{Tenant: tn, ReadOnly: tc.ReadOnly, FenceToken: s.opts.fenceToken, Tag: s.opts.tagString()})
 	if err != nil {
 		return &statementError{err: rpcError("BEGIN", err)}
 	}
@@ -648,7 +648,7 @@ func (s *session) commitCatalog(ctx context.Context, word string, entries []cata
 		steps[i] = &osmiav1.SqlStep{Sql: e.sql}
 		sqls[i] = e.sql
 	}
-	resp, err := s.db.ExecuteCatalogTx(ctx, &osmiav1.ExecuteCatalogTxRequest{Statements: steps})
+	resp, err := s.db.ExecuteCatalogTx(ctx, &osmiav1.ExecuteCatalogTxRequest{Statements: steps, Tag: s.opts.tagString()})
 	if err != nil {
 		return &statementError{err: rpcError(word, err, sqls...), aborted: word != ""}
 	}
@@ -762,6 +762,7 @@ func (s *session) fetchQueryPage(ctx context.Context, sql string, pageSize uint3
 		PageSize:   pageSize,
 		PageToken:  pageToken,
 		FenceToken: s.opts.fenceToken,
+		Tag:        s.opts.tagString(),
 	})
 	if err != nil {
 		return pageResult{}, &statementError{err: rpcError("", err, sql)}
@@ -813,6 +814,7 @@ func (s *session) execute(ctx context.Context, sql string, stmt syntax.Statement
 		Steps:      []*osmiav1.SqlStep{{Sql: sql, Params: s.paramsOf(sql), PageSize: pageSize, PageToken: pageToken}},
 		Tenant:     s.opts.tenant,
 		FenceToken: s.opts.fenceToken,
+		Tag:        s.opts.tagString(),
 	})
 	if err != nil {
 		return &statementError{err: rpcError("", err, sql)}

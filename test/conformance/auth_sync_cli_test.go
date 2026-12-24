@@ -178,7 +178,8 @@ func TestAuthSyncCLIValidationAndRefusals(t *testing.T) {
 		{"tenant env", []string{"--auth", validPath}, []string{"OSMIA_TENANT=acme"}, "OSMIA_TENANT"},
 		{"fence flag", []string{"--auth", validPath, "--fence-token", "osmia_fence_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}, nil, "--fence-token"},
 		{"fence env", []string{"--auth", validPath}, []string{"OSMIA_FENCE_TOKEN=osmia_fence_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}, "OSMIA_FENCE_TOKEN"},
-		{"tag flag", []string{"--auth", validPath, "--tag", "ops"}, nil, "--tag"},
+		{"invalid tag flag", []string{"--auth", validPath, "--tag", "Bad"}, nil, "--tag"},
+		{"invalid tag env", []string{"--auth", validPath}, []string{"OSMIA_TAG=a..b"}, "OSMIA_TAG"},
 		{"unset env", []string{"--auth", envPath}, nil, "SYNC_MISSING_SHA"},
 		{"empty env", []string{"--auth", envPath}, []string{"SYNC_MISSING_SHA="}, "SYNC_MISSING_SHA"},
 	} {

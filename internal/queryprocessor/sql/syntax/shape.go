@@ -6,6 +6,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 )
@@ -16,9 +17,17 @@ const MaxNormalizedSQLBytes = 4096
 // NormalizedSQL holds a secret-redacted, normalized SQL representation
 // truncated on a UTF-8 rune boundary to at most MaxNormalizedSQLBytes bytes.
 // It implements dberr.Named; its unexported field is constructed only by
-// NormalizeAuditDDL and StatementShape.
+// NormalizeAuditDDL, StatementShape, and StatementShapeOf.
 type NormalizedSQL struct {
 	s string
+}
+
+// Shape holds the full-stream SHA-256 fingerprint and bounded secret-safe
+// normalized SQL text of a parsed statement.
+type Shape struct {
+	Fingerprint ids.StatementFingerprint
+	Statement   NormalizedSQL
+	Truncated   bool
 }
 
 // IdentName returns the normalized SQL text for errors and audit logs.
@@ -105,12 +114,33 @@ func StatementShape(parsed *Parsed) NormalizedSQL {
 	if parsed == nil || parsed.Statement == nil {
 		return NormalizedSQL{}
 	}
+	return truncateNormalized(normalizedShapeString(parsed))
+}
+
+// StatementShapeOf returns the SHA-256 fingerprint computed over the full
+// untruncated normalized SQL stream together with the UTF-8-bounded normalized
+// SQL text and whether bytes were dropped during bounding.
+func StatementShapeOf(parsed *Parsed) Shape {
+	if parsed == nil || parsed.Statement == nil {
+		return Shape{}
+	}
+	full := normalizedShapeString(parsed)
+	fp := ids.StatementFingerprint(sha256.Sum256([]byte(full)))
+	stmt, truncated := truncateNormalizedWithFlag(full)
+	return Shape{
+		Fingerprint: fp,
+		Statement:   stmt,
+		Truncated:   truncated,
+	}
+}
+
+func normalizedShapeString(parsed *Parsed) string {
 	if _, unparsed := parsed.Statement.(*Unparsed); unparsed {
-		return truncateNormalized(parsed.Statement.Kind().Name())
+		return parsed.Statement.Kind().Name()
 	}
 	tokens, ok := lexTokens(parsed.Text)
 	if !ok {
-		return truncateNormalized(parsed.Statement.Kind().Name())
+		return parsed.Statement.Kind().Name()
 	}
 	for len(tokens) > 0 && tokens[len(tokens)-1].kind == tSemicolon {
 		tokens = tokens[:len(tokens)-1]
@@ -193,7 +223,7 @@ func StatementShape(parsed *Parsed) NormalizedSQL {
 		}
 		return WalkContinue
 	})
-	return truncateNormalized(formatShapeRange(parsed.Text, tokens, 0, len(tokens)-1, info, repl, true))
+	return formatShapeRange(parsed.Text, tokens, 0, len(tokens)-1, info, repl, true)
 }
 
 func isSimpleListElem(e Expr) bool {
@@ -1008,8 +1038,13 @@ func needsTokenSpace(prev, cur tokenKind, curRedacted bool) bool {
 }
 
 func truncateNormalized(s string) NormalizedSQL {
+	out, _ := truncateNormalizedWithFlag(s)
+	return out
+}
+
+func truncateNormalizedWithFlag(s string) (NormalizedSQL, bool) {
 	if len(s) <= MaxNormalizedSQLBytes && utf8.ValidString(s) {
-		return NormalizedSQL{s: s}
+		return NormalizedSQL{s: s}, false
 	}
 	var b strings.Builder
 	b.Grow(min(len(s), MaxNormalizedSQLBytes))
@@ -1025,5 +1060,5 @@ func truncateNormalized(s string) NormalizedSQL {
 		b.WriteString(s[i : i+size])
 		i += size
 	}
-	return NormalizedSQL{s: b.String()}
+	return NormalizedSQL{s: b.String()}, b.Len() < len(s)
 }

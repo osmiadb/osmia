@@ -1,9 +1,13 @@
 package syntax
 
 import (
+	"crypto/sha256"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 )
 
 func TestNormalizeAuditDDLRedactsInvalidSHA256AndUnparsed(t *testing.T) {
@@ -247,5 +251,83 @@ func TestStatementShapeRedactsLiteralsAndTruncatesUTF8(t *testing.T) {
 	}
 	if !utf8.ValidString(got) {
 		t.Fatal("truncated NormalizedSQL is not valid UTF-8")
+	}
+}
+
+func TestStatementShapeOfHashesFullNormalizedStreamBeforeTruncation(t *testing.T) {
+	if got := StatementShapeOf(nil); got != (Shape{}) {
+		t.Fatalf("StatementShapeOf(nil) = %+v, want zero Shape", got)
+	}
+	if got := StatementShapeOf(&Parsed{}); got != (Shape{}) {
+		t.Fatalf("StatementShapeOf(empty) = %+v, want zero Shape", got)
+	}
+
+	shortSQL := "select a from t where id = 42"
+	shortParsed, err := Parse(shortSQL)
+	if err != nil {
+		t.Fatalf("Parse short: %v", err)
+	}
+	shortShape := StatementShapeOf(shortParsed)
+	if shortShape.Truncated {
+		t.Fatalf("short statement Truncated = true, want false")
+	}
+	if want := StatementShape(shortParsed).String(); shortShape.Statement.String() != want {
+		t.Fatalf("short statement = %q, want %q", shortShape.Statement.String(), want)
+	}
+	if wantFP := ids.StatementFingerprint(sha256.Sum256([]byte(shortShape.Statement.String()))); shortShape.Fingerprint != wantFP {
+		t.Fatalf("short fingerprint = %x, want %x", shortShape.Fingerprint, wantFP)
+	}
+
+	// Build two statements whose normalized text matches for >4 KiB and
+	// differs only after byte MaxNormalizedSQLBytes.
+	pad := strings.Repeat("col_a, ", 700)
+	sqlA := "SELECT " + pad + "tail_alpha FROM t"
+	sqlB := "SELECT " + pad + "tail_beta FROM t"
+	pA, err := Parse(sqlA)
+	if err != nil {
+		t.Fatalf("Parse sqlA: %v", err)
+	}
+	pB, err := Parse(sqlB)
+	if err != nil {
+		t.Fatalf("Parse sqlB: %v", err)
+	}
+	sA := StatementShapeOf(pA)
+	sB := StatementShapeOf(pB)
+	if !sA.Truncated || !sB.Truncated {
+		t.Fatalf("long shapes Truncated = (%v, %v), want (true, true)", sA.Truncated, sB.Truncated)
+	}
+	if sA.Statement.String() != sB.Statement.String() {
+		t.Fatalf("truncated prefixes unexpectedly differ")
+	}
+	if len(sA.Statement.String()) > MaxNormalizedSQLBytes || !utf8.ValidString(sA.Statement.String()) {
+		t.Fatalf("invalid truncated statement: len=%d validUTF8=%v", len(sA.Statement.String()), utf8.ValidString(sA.Statement.String()))
+	}
+	if sA.Fingerprint == sB.Fingerprint {
+		t.Fatalf("long statements differing after %d bytes collided on fingerprint %x", MaxNormalizedSQLBytes, sA.Fingerprint)
+	}
+
+	// Multibyte boundary truncation keeps valid UTF-8 and marks Truncated.
+	multi := `SELECT "` + strings.Repeat("あ", 2000) + `" FROM t`
+	pMulti, err := Parse(multi)
+	if err != nil {
+		t.Fatalf("Parse multi: %v", err)
+	}
+	sMulti := StatementShapeOf(pMulti)
+	if !sMulti.Truncated || len(sMulti.Statement.String()) > MaxNormalizedSQLBytes || !utf8.ValidString(sMulti.Statement.String()) {
+		t.Fatalf("multibyte shape = (truncated=%v, len=%d, valid=%v)", sMulti.Truncated, len(sMulti.Statement.String()), utf8.ValidString(sMulti.Statement.String()))
+	}
+
+	// Unparsed statements hash their statement kind name.
+	unp := &Parsed{Text: "SHOW SECRET", Statement: &Unparsed{At: 0, kind: statements.Select}}
+	sUnp := StatementShapeOf(unp)
+	if sUnp.Truncated {
+		t.Fatalf("unparsed Truncated = true, want false")
+	}
+	wantUnp := unp.Statement.Kind().Name()
+	if sUnp.Statement.String() != wantUnp {
+		t.Fatalf("unparsed statement = %q, want %q", sUnp.Statement.String(), wantUnp)
+	}
+	if wantFP := ids.StatementFingerprint(sha256.Sum256([]byte(wantUnp))); sUnp.Fingerprint != wantFP {
+		t.Fatalf("unparsed fingerprint = %x, want %x", sUnp.Fingerprint, wantFP)
 	}
 }

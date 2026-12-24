@@ -3,6 +3,7 @@ package kvstage
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"maps"
 	"slices"
@@ -94,15 +95,26 @@ func (c *Cache) NewStage(loads *Loads) *Stage {
 	return NewStage(c, loads)
 }
 
-// want is a key or a range that a decision needs.
+// skipID returns the per-request want ID for a skip-scan over span. It uses
+// the "s" prefix so it never collides with kvcache.PointID ("p") or
+// kvcache.WindowID ("w").
+func skipID(span keyspace.Span) string {
+	return "s" + string(binary.AppendUvarint(nil, uint64(len(span.Start)))) + string(span.Start) + string(span.End)
+}
+
+// want is a key, a range, or a skip-scan that a decision needs.
 type want struct {
 	id       string
 	key, end []byte
 	window   bool
-	// n is the number of the first keys of a range.
+	skip     bool
+	// n is the number of the first keys of a range or skip-scan.
 	n int
-	// loose is true for a window that no run replays.
+	// loose is true for a range that no run replays.
 	loose bool
+	// next computes the exclusive start key after the group containing key.
+	// It must be a pure function whose result depends only on key.
+	next func(key []byte) ([]byte, bool)
 }
 
 // loaded is a key or a range that Preload read from the state at the LSN at:
@@ -116,7 +128,7 @@ type loaded struct {
 }
 
 func (l loaded) holds(w want) bool {
-	return !w.window || l.complete || len(l.entries) >= w.n
+	return (!w.window && !w.skip) || l.complete || len(l.entries) >= w.n
 }
 
 // Loads holds the keys and ranges that the decisions of one request need, and
@@ -149,6 +161,24 @@ func (l *Loads) WantWindow(span keyspace.Span, n int) {
 // WantLoose adds the first n keys of a range that no run replays.
 func (l *Loads) WantLoose(span keyspace.Span, n int) {
 	l.addWant(span, n, true)
+}
+
+// WantSkip adds a loose, per-request skip-scan of up to n keys in span.
+// After each scanned key, next returns the exclusive start key of the next
+// group to inspect; returning ok=false or a key <= the scanned key ends the
+// scan as complete. Skip-scans are stored only in Loads and never enter
+// kvcache. next must be a pure function fixed for span.
+func (l *Loads) WantSkip(span keyspace.Span, n int, next func(key []byte) ([]byte, bool)) {
+	id := skipID(span)
+	if i, ok := l.byID[id]; ok {
+		l.wants[i].n = max(l.wants[i].n, n)
+		if l.wants[i].next == nil {
+			l.wants[i].next = next
+		}
+		return
+	}
+	l.byID[id] = len(l.wants)
+	l.wants = append(l.wants, want{id: id, key: span.Start, end: span.End, skip: true, n: n, loose: true, next: next})
 }
 
 func (l *Loads) addWant(span keyspace.Span, n int, loose bool) {
@@ -196,10 +226,13 @@ func (c *Cache) Preload(ctx context.Context, loads *Loads, read commitrequest.Re
 		var from logentry.LSN
 		c.mu.Lock()
 		for _, w := range pending {
-			it := c.cache.Get(w.id)
-			if it != nil && it.Holds(w.n) {
-				c.cache.Touch(it)
-				continue
+			var it *kvcache.Item
+			if !w.skip {
+				it = c.cache.Get(w.id)
+				if it != nil && it.Holds(w.n) {
+					c.cache.Touch(it)
+					continue
+				}
 			}
 			if l, ok := loads.loaded[w.id]; ok && l.holds(w) && c.cache.Fresh(w.id, l.at, w.loose) {
 				continue
@@ -230,6 +263,8 @@ func (c *Cache) Preload(ctx context.Context, loads *Loads, read commitrequest.Re
 			l := got[i]
 			loads.loaded[w.id] = l
 			switch value, found := l.value.Get(); {
+			case w.skip:
+				// Skip-scans stay in loads.loaded only and never pollute kvcache.
 			case w.window:
 				c.cache.PutWindow(keyspace.Span{Start: w.key, End: w.end}, l.entries, l.complete, l.at, w.loose)
 			case found:
@@ -260,10 +295,42 @@ func readWants(ctx context.Context, read commitrequest.ReadState, from logentry.
 	got := make([]loaded, len(wants))
 	for i, w := range wants {
 		l := loaded{at: at}
-		if w.window {
+		switch {
+		case w.skip:
+			cur := w.key
+			for {
+				if bytes.Compare(cur, w.end) >= 0 {
+					l.complete = true
+					break
+				}
+				if len(l.entries) >= w.n {
+					break
+				}
+				var kv []commitrequest.KeyValue
+				kv, err = r.Scan(cur, w.end, 1)
+				if err != nil {
+					break
+				}
+				if len(kv) == 0 {
+					l.complete = true
+					break
+				}
+				l.entries = append(l.entries, kv[0])
+				if w.next == nil {
+					l.complete = true
+					break
+				}
+				nxt, ok := w.next(kv[0].Key)
+				if !ok || bytes.Compare(nxt, kv[0].Key) <= 0 {
+					l.complete = true
+					break
+				}
+				cur = nxt
+			}
+		case w.window:
 			l.entries, err = r.Scan(w.key, w.end, w.n)
 			l.complete = len(l.entries) < w.n
-		} else {
+		default:
 			l.value, err = r.Get(w.key)
 		}
 		if err != nil {
@@ -314,6 +381,11 @@ func (k *Stage) WantWindow(span keyspace.Span, n int) { k.loads.WantWindow(span,
 
 // WantLoose records the first n keys of a loose range as needed for preload.
 func (k *Stage) WantLoose(span keyspace.Span, n int) { k.loads.WantLoose(span, n) }
+
+// WantSkip records a loose, per-request skip-scan of up to n keys in span.
+func (k *Stage) WantSkip(span keyspace.Span, n int, next func(key []byte) ([]byte, bool)) {
+	k.loads.WantSkip(span, n, next)
+}
 
 // Point returns the value of key in the underlying state, which holds no value
 // when the key does not exist, or Missing when the run does not have it.
@@ -558,6 +630,122 @@ func (k *Stage) Overlay(span keyspace.Span, raw []commitrequest.KeyValue, more b
 		return raw
 	}
 	return k.OverlayView().Overlay(span, raw, more)
+}
+
+// SkipResult holds the overlaid entries of a skip-scan and whether the scan
+// reached the end of its span. When Complete is false and the underlying scan
+// returned at least one key, LastBaseKey holds the last key read from the
+// underlying snapshot so callers can advance past it on pagination.
+type SkipResult struct {
+	Entries     []commitrequest.KeyValue
+	Complete    bool
+	LastBaseKey []byte
+}
+
+// SkipOverlay returns up to limit overlaid skip-scan entries from span,
+// merging the preloaded per-request skip-scan with v's staged puts, deletes,
+// and range truncations while advancing via next. It returns Missing when the
+// skip-scan is not loaded, holds fewer than limit entries while incomplete, or
+// is no longer fresh.
+//
+// Callers must pass the same pure next function used with WantSkip and keep
+// each group's lowest key present whenever other keys of that group are staged
+// (or delete the whole group via ClearRange), so SkipOverlay neither drops a
+// staged body key past LastBaseKey nor misses skipped base keys.
+func (v OverlayView) SkipOverlay(span keyspace.Span, limit int, next func(key []byte) ([]byte, bool)) Step[SkipResult] {
+	k := v.stage
+	id := skipID(span)
+	k.cache.mu.Lock()
+	l, found := k.loads.loaded[id]
+	usable := found && (l.complete || len(l.entries) >= limit) && k.cache.cache.Fresh(id, l.at, true)
+	k.cache.mu.Unlock()
+	if !usable {
+		k.loads.WantSkip(span, limit, next)
+		return Missing[SkipResult]()
+	}
+	raw := l.entries
+	more := !l.complete
+	var lastBaseKey []byte
+	if more && len(raw) > 0 {
+		lastBaseKey = raw[len(raw)-1].Key
+	}
+	if len(k.diff) == 0 && len(k.truncated) == 0 {
+		return Ready(SkipResult{Entries: raw, Complete: l.complete, LastBaseKey: lastBaseKey})
+	}
+	var upper []byte
+	if more && len(raw) > 0 {
+		upper = append(bytes.Clone(raw[len(raw)-1].Key), 0)
+	} else {
+		upper = span.End
+	}
+	ei, _ := slices.BinarySearchFunc(v.entries, span.Start, func(e diffEntry, target []byte) int {
+		return bytes.Compare(e.key, target)
+	})
+	var (
+		cur     = span.Start
+		stopped bool
+		out     []commitrequest.KeyValue
+		ri      int
+	)
+	emit := func(kv commitrequest.KeyValue) {
+		out = append(out, kv)
+		if next == nil {
+			stopped = true
+			return
+		}
+		nxt, ok := next(kv.Key)
+		if !ok || bytes.Compare(nxt, kv.Key) <= 0 {
+			stopped = true
+			return
+		}
+		cur = nxt
+	}
+	for !stopped {
+		for ri < len(raw) && bytes.Compare(raw[ri].Key, cur) < 0 {
+			ri++
+		}
+		for ei < len(v.entries) && bytes.Compare(v.entries[ei].key, cur) < 0 {
+			ei++
+		}
+		hasDiff := ei < len(v.entries) && bytes.Compare(v.entries[ei].key, upper) < 0
+		hasRaw := ri < len(raw)
+		if !hasDiff && !hasRaw {
+			break
+		}
+		if hasDiff && (!hasRaw || bytes.Compare(v.entries[ei].key, raw[ri].Key) < 0) {
+			if val, ok := v.entries[ei].value.Get(); ok {
+				emit(commitrequest.KeyValue{Key: v.entries[ei].key, Value: val})
+			}
+			ei++
+			continue
+		}
+		if hasDiff && bytes.Equal(v.entries[ei].key, raw[ri].Key) {
+			if val, ok := v.entries[ei].value.Get(); ok {
+				emit(commitrequest.KeyValue{Key: raw[ri].Key, Value: val})
+			}
+			ei++
+			ri++
+			continue
+		}
+		if !v.isTruncated(raw[ri].Key) {
+			emit(raw[ri])
+		}
+		ri++
+	}
+	complete := l.complete || stopped || bytes.Compare(cur, span.End) >= 0
+	if complete {
+		lastBaseKey = nil
+	}
+	return Ready(SkipResult{Entries: out, Complete: complete, LastBaseKey: lastBaseKey})
+}
+
+// SkipOverlay returns up to limit overlaid skip-scan entries from span using
+// the Stage's current staged writes and range truncations.
+func (k *Stage) SkipOverlay(span keyspace.Span, limit int, next func(key []byte) ([]byte, bool)) Step[SkipResult] {
+	if len(k.diff) == 0 && len(k.truncated) == 0 {
+		return OverlayView{stage: k}.SkipOverlay(span, limit, next)
+	}
+	return k.OverlayView().SkipOverlay(span, limit, next)
 }
 
 // Mutations returns the staged mutations: truncated ranges first, then key

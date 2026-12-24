@@ -108,6 +108,11 @@ func reverseRead(step int, name int32, prefix []byte, rows *bitmap.RoaringBitmap
 	return Read{Step: step, Kind: kind, Object: object, Lower: span.Start, Upper: span.End, name: name, prefix: prefix, rows: rows}
 }
 
+type rebuildRead struct {
+	name  catalog.ReadName
+	named bool
+}
+
 // occReadSet holds the recorded OCC reads, preconditions, and last-request
 // check state of a transaction.
 type occReadSet struct {
@@ -118,6 +123,9 @@ type occReadSet struct {
 	// the idempotency key alone.
 	checked    []Read
 	onlyRecord bool
+	// rebuildReads holds the read metadata for RebuildReads gathered during
+	// the most recent BuildAgain, parallel to req.RebuildReads.Ranges.
+	rebuildReads []rebuildRead
 }
 
 // readSet is the record of the reads of a transaction, in the order of the

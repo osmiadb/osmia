@@ -58,6 +58,9 @@ type changeRecorder struct {
 }
 
 func (r *changeRecorder) Rows(_ Rows, def *catalog.Table, changes []RowChange, _ func([]byte) ([]byte, bool, error), _ RowWriter) error {
+	if def == nil {
+		return fmt.Errorf("build the rows again: the catalog of the commit has no such table")
+	}
 	if r.changes == nil {
 		r.changes = map[catalog.ObjectID][]RowChange{}
 	}

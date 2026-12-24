@@ -54,6 +54,9 @@ type shapes struct {
 }
 
 func (b shapes) Rows(_ Rows, def *catalog.Table, changes []RowChange, _ func([]byte) ([]byte, bool, error), w RowWriter) error {
+	if def == nil {
+		return fmt.Errorf("build the rows again: the catalog of the commit has no such table")
+	}
 	n := len(def.Columns)
 	for _, ch := range changes {
 		key := shapeKey(ch.Key, n)

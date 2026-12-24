@@ -333,6 +333,29 @@ func (b *buffer) keys(s KeySpan) []string {
 	return b.order.span(s)
 }
 
+// originWrites returns deduplicated point ranges for every buffered row write
+// whose origin key existed before the transaction.
+func (b *buffer) originWrites() []commitrequest.Range {
+	var seen map[string]struct{}
+	var out []commitrequest.Range
+	for _, k := range b.keys(everyKey) {
+		w := b.writes[k]
+		if w.rows == nil || len(w.origin) == 0 {
+			continue
+		}
+		ok := string(w.origin)
+		if _, dup := seen[ok]; dup {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
+		seen[ok] = struct{}{}
+		out = append(out, commitrequest.Point(w.origin))
+	}
+	return out
+}
+
 // mutations returns the writes as the mutations of an entry: a
 // TableDeleteRange for each range that the transaction deleted, in the order
 // of the deletes, and then, in the order of keys, a TablePut for each value

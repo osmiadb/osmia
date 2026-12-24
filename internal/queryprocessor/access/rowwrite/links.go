@@ -538,10 +538,47 @@ func pointsTo(row []types.Value, in *catalog.TableIncoming, r removedKey) bool {
 // that single row; else it intersects forward 0x00 bitmap chunks across the
 // other constituent columns in key_name order. The row whose key is the key
 // of skip, when skip is a row of the child, does not count.
+// rowSkip matches old rows of the same table that a check ignores because the
+// statement or rebuild is removing or replacing them.
+type rowSkip struct {
+	row    *codec.Row
+	keys   map[string]bool
+	rowIDs map[uint64]bool
+}
+
+func (s rowSkip) active() bool {
+	return s.row != nil || len(s.keys) > 0
+}
+
+func (s rowSkip) matchesKey(key []byte) bool {
+	if s.row != nil && bytes.Equal(key, s.row.Key()) {
+		return true
+	}
+	return s.keys[string(key)]
+}
+
+func (s rowSkip) removeFrom(acc *trackedbm.Bitmap) error {
+	if s.row != nil {
+		if err := acc.Remove(uint64(s.row.RowID())); err != nil {
+			return err
+		}
+	}
+	for id := range s.rowIDs {
+		if err := acc.Remove(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in *catalog.TableIncoming, skip *codec.Row) error {
+	return checkNoTableLinkSkip(tx, acct, r, in, rowSkip{row: skip})
+}
+
+func checkNoTableLinkSkip(tx TableWriter, acct *account.Statement, r removedKey, in *catalog.TableIncoming, skip rowSkip) error {
 	def := in.Def
-	if skip != nil && def.ID != r.t.Def.ID {
-		skip = nil
+	if skip.active() && def.ID != r.t.Def.ID {
+		skip = rowSkip{}
 	}
 	kt := keyspace.NoTenant()
 	if def.HasTenant() {
@@ -566,7 +603,7 @@ func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in 
 				return err
 			}
 			acct.AddScanBytes(uint64(len(key) + len(value)))
-			if skip != nil && bytes.Equal(key, skip.Key()) {
+			if skip.matchesKey(key) {
 				return nil
 			}
 			return errLinked
@@ -597,7 +634,7 @@ func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in 
 				return nil
 			}
 			acct.AddScanBytes(uint64(len(pkKey) + len(val)))
-			if skip != nil && bytes.Equal(pkKey, skip.Key()) {
+			if skip.matchesKey(pkKey) {
 				return nil
 			}
 			row, err := (codec.Table{TableRef: catalog.TableRef{Def: def, Name: in.Name, NameIdent: in.NameIdent}}).DecodeRow(pkKey, val)
@@ -631,7 +668,7 @@ func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in 
 		cols = append(cols, indexedCol{colName: col.Name, linkIdx: i, colPos: pos, ix: ix})
 	}
 	slices.SortFunc(cols, func(a, b indexedCol) int { return cmp.Compare(a.colName, b.colName) })
-	if len(cols) == 1 && skip == nil {
+	if len(cols) == 1 && !skip.active() {
 		c := cols[0]
 		kv, err := codec.KeyValue(def.Columns[c.colPos].Type, r.values[c.linkIdx])
 		if err != nil {
@@ -694,10 +731,8 @@ func checkNoTableLink(tx TableWriter, acct *account.Statement, r removedKey, in 
 		}
 		if i == 0 {
 			acc = cur
-			if skip != nil {
-				if err := acc.Remove(uint64(skip.RowID())); err != nil {
-					return err
-				}
+			if err := skip.removeFrom(acc); err != nil {
+				return err
 			}
 		} else {
 			err := acc.And(cur)

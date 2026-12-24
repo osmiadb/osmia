@@ -130,7 +130,7 @@ func (cw *changeWriter) prepare(changes []Change) ([]preparedChange, error) {
 	for i, ch := range changes {
 		var pc preparedChange
 		if ch.Old != nil {
-			if ch.Old.RowID() == 0 {
+			if ch.Old.RowID() == 0 && !cw.t.Def.Shared {
 				return nil, fmt.Errorf("change a row of the table %d, which has row IDs: the old row has no row ID", cw.t.Def.ID)
 			}
 			kt, _, err := codec.RowKeyTenantAndPK(cw.t.Def, ch.Old)
@@ -138,8 +138,10 @@ func (cw *changeWriter) prepare(changes []Change) ([]preparedChange, error) {
 				return nil, err
 			}
 			pc.oldKt = kt
-			if pc.oldEnc, err = cw.encode(ch.Old); err != nil {
-				return nil, err
+			if ch.Old.RowID() != 0 {
+				if pc.oldEnc, err = cw.encode(ch.Old); err != nil {
+					return nil, err
+				}
 			}
 		}
 		if ch.New != nil {
@@ -186,7 +188,7 @@ func (cw *changeWriter) remove(c Change, pc preparedChange) error {
 	if err := cw.removeEntries(c); err != nil {
 		return err
 	}
-	if !cw.ids || c.Old == nil {
+	if !cw.ids || c.Old == nil || c.Old.RowID() == 0 {
 		return nil
 	}
 	tableID := cw.t.Def.ID
@@ -292,7 +294,7 @@ var lastBitmapChunk = tablekey.BitmapChunkID(math.MaxUint64)
 // of the new row: every value of an inserted row and of a row that moves to
 // another tenant, and the values that an UPDATE in one tenant adds.
 func (cw *changeWriter) setBits(c Change, pc preparedChange, j int) ([][]byte, bool) {
-	if c.Old == nil || !pc.sameTen {
+	if c.Old == nil || c.Old.RowID() == 0 || !pc.sameTen {
 		return pc.newEnc[j].FwdVals, true
 	}
 	if !bytes.Equal(pc.oldEnc[j].RevVal, pc.newEnc[j].RevVal) {
@@ -334,7 +336,7 @@ func (cw *changeWriter) addRowID(c Change, pc preparedChange, rowID ids.RowID) e
 	tableID := cw.t.Def.ID
 	// The row ID map changes for an INSERT, a move to another tenant, and
 	// a change of the primary key. An UPDATE that keeps the key keeps it.
-	if c.Old == nil || !pc.sameTen || c.moves() {
+	if c.Old == nil || c.Old.RowID() == 0 || !pc.sameTen || c.moves() {
 		mapKey, err := tablekey.RowIdMapKey(tableID, pc.newKt, rowID)
 		if err != nil {
 			return err

@@ -1,6 +1,7 @@
 package bind
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -97,6 +98,38 @@ func checkScope(d schemaDef, full string, reads *ColumnSet) *scope {
 	s := newScope(nil)
 	s.put(r)
 	return s
+}
+
+// CheckRow parses, binds, and evaluates ck against row (whose values are in the
+// order of t.Columns), returning CHECK_VIOLATION when the condition evaluates
+// to FALSE. full is the table's qualified name for binding qualified column
+// references, and tableIdent names the table in errors.
+func CheckRow(t *catalog.Table, full string, tableIdent dberr.Ident, ck catalog.Check, row []types.Value) error {
+	e, perr := syntax.ParseExpression(ck.Condition.SQL)
+	if perr != nil {
+		return fmt.Errorf("parse the condition of the CHECK constraint %q of the table %d: %s", ck.Name, t.ID, perr.Error())
+	}
+	schema, object := catalog.SplitName(full)
+	b := newBinder(bindConfig{}, nil, 0)
+	w := writeRow{def: tableDef{t}, schema: schema, object: object}
+	x, err := ddlBinder(b).checkCondition(e, w, nil)
+	if err != nil {
+		return fmt.Errorf("bind the condition of the CHECK constraint %q of the table %d: %s", ck.Name, t.ID, err.Error())
+	}
+	ckIdent := dberr.IdentOf(ck)
+	ok, err := (Check{Name: ck.Name, NameIdent: ckIdent, Condition: x.AsEval()}).Holds(row, &Env{Work: unbounded{}})
+	if err != nil {
+		if de, isDB := errors.AsType[*dberr.Error](err); isDB {
+			return de.WithinMsg(dberr.Sprintf("the condition of the CHECK constraint %s of the table %s", ckIdent, tableIdent))
+		}
+		return fmt.Errorf("evaluate the CHECK constraint %q of the table %d: %w", ck.Name, t.ID, err)
+	}
+	if !ok {
+		return dberr.NewMsg(reasons.CheckViolation, dberr.Sprintf("a row of the table %s breaks the CHECK constraint %s", tableIdent, ckIdent),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.FieldIdent(reasons.MetadataObjectName, tableIdent),
+			dberr.FieldIdent(reasons.MetadataConstraint, ckIdent))
+	}
+	return nil
 }
 
 // rowChecks returns the CHECK constraints of the row w, which the statement

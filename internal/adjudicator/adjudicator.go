@@ -1182,20 +1182,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		a.fences.commit(change)
 	}
 	a.streams.commit(lsn, req.Mutations, run)
-	writes := req.Writes
-	runWrites := run.writes()
-	if len(updates) > 0 || len(runWrites) > 0 || fenceWrites {
-		allWrites := make([]commitrequest.Range, 0, len(req.Writes)+len(updates)+len(runWrites)+1)
-		allWrites = append(allWrites, req.Writes...)
-		for _, u := range updates {
-			allWrites = append(allWrites, commitrequest.Point(u.key))
-		}
-		if fenceWrites {
-			allWrites = append(allWrites, commitrequest.Point(change.key))
-		}
-		writes = append(allWrites, runWrites...)
-	}
-	a.hist.RecordPending(ticket, writes)
+	a.recordPending(ticket, req, updates, run.writes(), fenceWrites, change.key)
 	if fenceWrites {
 		if a.fenceChanged != nil {
 			a.fenceChanged(change.tenant, !change.unfence)
@@ -1212,18 +1199,11 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		OutboxDeliver: run.outboxDeliver(), OutboxDiscarded: run.outboxDiscarded(), OutboxSweepNext: run.outboxSweepNext()}, false, nil
 }
 
-// conflict returns the answer Aborted when the history cannot tell what an
-// entry after the snapshot of req wrote, or when such an entry wrote into a
-// range that req read. The caller holds the token of serial.
+// conflict returns Aborted or BuildAgain when the history detects a read
+// conflict, history limit, floor violation, or backfill overlap on
+// RowOriginWrites. The caller holds the token of serial.
 func (a *Adjudicator) conflict(req commitrequest.Request) (commitrequest.Answer, bool) {
-	r, idx, ok := a.hist.CheckConflict(a.floor, req.Snapshot, req.Reads)
-	if !ok {
-		return commitrequest.Answer{}, false
-	}
-	if r != commitrequest.Conflict {
-		idx = 0
-	}
-	return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r, LSN: a.appended, Read: idx}, true
+	return a.hist.decideConflict(a.floor, a.appended, a.CatalogLSN(), req)
 }
 
 // fill returns the mutations of an entry: mutations, and then the write of

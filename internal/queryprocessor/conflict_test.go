@@ -475,9 +475,10 @@ func ddlSyncedAsNode(t *testing.T, e *multiEnv, steps ...Step) {
 // A default LINK puts no rule on the rows of the table that it points to, so
 // a link that a concurrent catalog transaction adds to the global table p
 // does not conflict with a transaction that deleted or truncated rows of p
-// at an earlier snapshot: its commit builds its writes again. An ENFORCED
-// link is a rule that the commit checks only with a read, so the same commit
-// conflicts on the definition of p.
+// at an earlier snapshot: its commit builds its writes again. A new ENFORCED
+// link on TRUNCATE TABLE conflicts on the definition of p (Builder.Truncation
+// returns ErrNewRule), while a new ENFORCED link on DELETE probes the empty
+// child index at L1 into RebuildReads and commits cleanly.
 func TestANewDefaultLinkDoesNotConflictWithTheRemovalOfTheRowsOfItsTarget(t *testing.T) {
 	links := []struct {
 		sql      string
@@ -498,7 +499,7 @@ func TestANewDefaultLinkDoesNotConflictWithTheRemovalOfTheRowsOfItsTarget(t *tes
 				runIn(t, a, step(removal))
 				ddlSyncedAsNode(t, e, step(link.sql))
 				err := commitTx(t.Context(), global, a, global.adj.Commit)
-				if link.enforced {
+				if link.enforced && removal == "TRUNCATE TABLE p" {
 					c, ok := errors.AsType[conflictError](err)
 					if !ok || !c.read.Named || c.read.Name.Object != "p" || !c.read.Name.Definition {
 						t.Fatalf("the commit of A after the new ENFORCED link = %v, want a conflict on the definition of p", err)
@@ -506,7 +507,7 @@ func TestANewDefaultLinkDoesNotConflictWithTheRemovalOfTheRowsOfItsTarget(t *tes
 					return
 				}
 				if err != nil {
-					t.Fatalf("the commit of A after the new default link = %v, want nil", err)
+					t.Fatalf("the commit of A = %v, want nil", err)
 				}
 				if got := query(t, global, "SELECT id FROM p"); len(got.Rows) != 0 {
 					t.Errorf("p after A has the rows %v, want none", got.Rows)

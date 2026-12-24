@@ -90,6 +90,8 @@ func (s *sink) ClearBitmapBit(key []byte, offset uint16) error {
 	return nil
 }
 
+func (s *sink) RecordRebuildRead(catalog.ReadSource, commitrequest.Range) error { return nil }
+
 // pkOf returns the bytes of the primary key of the row r of tbl, as the row
 // ID map holds them.
 func pkOf(t *testing.T, tbl codec.Table, r *codec.Row) []byte {

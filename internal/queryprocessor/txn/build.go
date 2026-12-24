@@ -90,6 +90,7 @@ type RowWriter interface {
 	DeleteRow(key []byte, rows Rows) error
 	SetBitmapBit(chunkKey []byte, offset uint16) error
 	ClearBitmapBit(chunkKey []byte, offset uint16) error
+	RecordRebuildRead(src catalog.ReadSource, rng commitrequest.Range) error
 }
 
 // Builder builds the writes of a transaction again with the definitions of
@@ -99,7 +100,8 @@ type Builder interface {
 	// Rows writes to w the writes of the changes of the rows of one table,
 	// which rows encoded, built with the definition def of the table: the
 	// deletes and the puts of the rows, the entries of the unique
-	// constraints and of the indexes, and the row ID map. before returns
+	// constraints and of the indexes, and the row ID map. def is nil when
+	// the catalog of the commit no longer has the table. before returns
 	// the value at a key before the transaction. It fails with ErrNewRule
 	// when def has a rule on the changes that the definition of rows does
 	// not have, and that a commit cannot check without reads.
@@ -736,13 +738,16 @@ type rowGroup struct {
 }
 
 // buildRows builds again, through b, the writes of the rows of each table
-// whose definition in c is not the definition that built them, with the
-// entries and the row ID map of those rows. The writes of the other tables
-// stay. before returns the value at a key before the transaction. It fails
-// with DefinitionChanged when the change of a definition conflicts with the
-// rows, and fails when a row does not build or the writes grow over their
-// limit: t then keeps a part of the writes, and must not commit.
-func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, error), b Builder) error {
+// whose definition in c is not the definition that built them (or that carries
+// active PendingDDL entries, which may receive non-conflicting backfill writes
+// without advancing the catalog version), with the entries and the row ID map
+// of those rows. The writes of the other tables stay. before returns the value
+// at a key before the transaction. It returns the RebuildReads ranges recorded
+// while probing constraints and links, and fails with DefinitionChanged when
+// the change of a definition conflicts with the rows, or when a row does not
+// build or the writes grow over their limit: t then keeps a part of the
+// writes, and must not commit.
+func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, error), b Builder) ([]commitrequest.Range, error) {
 	groups := map[catalog.ObjectID]*rowGroup{}
 	for _, k := range t.writes.keys(everyKey) {
 		w := t.writes.writes[k]
@@ -758,34 +763,42 @@ func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, erro
 		g.rows = w.rows
 		g.changes = append(g.changes, RowChange{Key: []byte(k), Value: w.value, Deleted: w.deleted, Origin: w.origin})
 	}
+	var rebuildRanges []commitrequest.Range
 	for _, id := range slices.Sorted(maps.Keys(groups)) {
 		g := groups[id]
 		d, found, err := c.Descriptor(id)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		def, ok := d.(*catalog.Table)
 		if !found || !ok {
-			return fmt.Errorf("build the rows of the table %d again: the catalog of the commit has no such table", id)
+			w := &rebuilt{b: &t.writes.buffer, reads: &rebuildRanges, names: &t.occ.rebuildReads}
+			if err := b.Rows(g.rows, nil, g.changes, before, w); err != nil {
+				if errors.Is(err, ErrNewRule) {
+					return nil, DefinitionChanged{Read: t.definitionRead(id, t.firstUse(id))}
+				}
+				return nil, err
+			}
+			return nil, fmt.Errorf("build the rows of the table %d again: the catalog of the commit has no such table", id)
 		}
 		same, err := sameDefinition(g.rows.Def(), def)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if same {
+		if same && len(def.PendingDDL) == 0 {
 			continue
 		}
 		t.writes.forgetTable(id, g.changes)
-		w := &rebuilt{b: &t.writes.buffer}
+		w := &rebuilt{b: &t.writes.buffer, reads: &rebuildRanges, names: &t.occ.rebuildReads}
 		if err := b.Rows(g.rows, def, g.changes, before, w); err != nil {
 			if errors.Is(err, ErrNewRule) {
-				return DefinitionChanged{Read: t.definitionRead(id, t.firstUse(id))}
+				return nil, DefinitionChanged{Read: t.definitionRead(id, t.firstUse(id))}
 			}
-			return err
+			return nil, err
 		}
 		testport.Scene(sceneRowsBuiltAgain)
 	}
-	return nil
+	return rebuildRanges, nil
 }
 
 // sceneRowsBuiltAgain is the scene of the test-only build in which buildRows
@@ -837,7 +850,9 @@ func (b *buffer) forgetTable(id catalog.ObjectID, changes []RowChange) {
 // rebuilt is the RowWriter of the writes that a Builder builds again into the
 // buffer b.
 type rebuilt struct {
-	b *buffer
+	b     *buffer
+	reads *[]commitrequest.Range
+	names *[]rebuildRead
 }
 
 func (r *rebuilt) Put(key, value []byte) error { return r.b.put(key, value) }
@@ -857,6 +872,19 @@ func (r *rebuilt) SetBitmapBit(chunkKey []byte, offset uint16) error {
 
 func (r *rebuilt) ClearBitmapBit(chunkKey []byte, offset uint16) error {
 	return r.b.editBitmap(chunkKey, offset, false)
+}
+
+func (r *rebuilt) RecordRebuildRead(src catalog.ReadSource, rng commitrequest.Range) error {
+	if err := r.b.acct.ReadRange(rng.Lower, rng.Upper); err != nil {
+		return err
+	}
+	*r.reads = append(*r.reads, rng)
+	var rr rebuildRead
+	if src != nil {
+		rr = rebuildRead{name: src.ReadName(), named: true}
+	}
+	*r.names = append(*r.names, rr)
+	return nil
 }
 
 // survivingMarks returns marks without the marks of the counters that the

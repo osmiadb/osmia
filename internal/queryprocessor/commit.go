@@ -1,12 +1,15 @@
 package queryprocessor
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"math"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -259,7 +262,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 	req.Tenant = sharedrefs.RefTenant(tx.Tenant())
 	req.DiskFullPolicy = diskFullPolicy
 	if p.holdsShared() {
-		if err = sharedData(&req, tx.PostStepSnapshot().Get, tx.SnapshotCatalog()); err != nil {
+		if err = ComputeSharedDataDelta(&req, tx.PostStepSnapshot().Get, tx.SnapshotCatalog()); err != nil {
 			return commitResult{}, abort(tx, err)
 		}
 	}
@@ -416,12 +419,42 @@ func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitreques
 		return commitrequest.Request{}, snapshots.StateStopped()
 	}
 	v := p.catalogs.Take(view.CatalogVersion())
-	b := rowwrite.Builder{Default: func(def *catalog.Table, c catalog.Column) (types.Value, error) {
-		return bind.ColumnDefault(def, c, tx.Time(), p.lead)
-	}}
+	var newMarks []commitrequest.Mark
+	var newRaises []commitrequest.CounterRaise
+	b := rowwrite.Builder{
+		Default: func(def *catalog.Table, c catalog.Column) (types.Value, error) {
+			return bind.ColumnDefault(def, c, tx.Time(), p.lead)
+		},
+		Check:   bind.CheckRow,
+		Catalog: v.Reader(view.Get),
+		Scan:    view.Scan,
+		AllocRowID: func(tableID catalog.ObjectID, kt keyspace.Tenant) (ids.RowID, error) {
+			m, kerr := rowwrite.RowIDCounterMark(tableID, kt)
+			if kerr != nil {
+				return 0, kerr
+			}
+			n, terr := p.txLeader(nil).TakeNumber(ctx, m, math.MaxUint64, 0, view.LSN())
+			if d, deleted := errors.AsType[commitrequest.CounterDeleted](terr); deleted {
+				return 0, conflictError{last: d.Deleted, reason: commitrequest.Conflict}
+			}
+			if terr != nil {
+				return 0, terr
+			}
+			if n == 0 {
+				return 0, dberr.New(reasons.ValueOutOfRange, "the row ID counter of the table reached its maximum value and has no row ID for the row")
+			}
+			newMarks = append(newMarks, m)
+			newRaises = append(newRaises, commitrequest.CounterRaise{Key: m.Key, Limit: math.MaxUint64, Floor: n})
+			return ids.RowID(n), nil
+		},
+	}
 	req, err = tx.BuildAgain(req, view, v, b)
-	if err == nil && p.holdsShared() {
-		err = sharedData(&req, view.Get, v.Reader(view.Get))
+	if err == nil {
+		req.RebuildReads.Snapshot = view.LSN()
+		mergeCounterMarks(&req, newMarks, newRaises)
+		if p.holdsShared() {
+			err = ComputeSharedDataDelta(&req, view.Get, v.Reader(view.Get))
+		}
 	}
 	p.catalogs.Release(v)
 	err = errors.Join(err, view.Close())
@@ -429,6 +462,22 @@ func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitreques
 		return commitrequest.Request{}, conflictError{last: lsn, reason: commitrequest.Conflict, read: d.Read}
 	}
 	return req, err
+}
+
+func mergeCounterMarks(req *commitrequest.Request, marks []commitrequest.Mark, raises []commitrequest.CounterRaise) {
+	for _, m := range marks {
+		if !slices.ContainsFunc(req.Marks, func(e commitrequest.Mark) bool { return bytes.Equal(e.Key, m.Key) }) {
+			req.Marks = append(req.Marks, m)
+		}
+	}
+	for _, r := range raises {
+		idx := slices.IndexFunc(req.CounterRaises, func(e commitrequest.CounterRaise) bool { return bytes.Equal(e.Key, r.Key) })
+		if idx < 0 {
+			req.CounterRaises = append(req.CounterRaises, r)
+			continue
+		}
+		req.CounterRaises[idx].Floor = max(req.CounterRaises[idx].Floor, r.Floor)
+	}
 }
 
 // applied waits until the State Machine applied the entry of ticket, which
@@ -461,19 +510,18 @@ func (p *Processor) holdsShared() bool {
 	return p.sharedRefs.HoldsShared()
 }
 
-// sharedData sets the SharedDataDelta of req, the change of the bytes of
-// the data of the SHARED tables that the mutations of req make on the state
-// that get reads, whose catalog cat is, and marks the BitmapEdits of req on
-// the SHARED tables as Shared: the Adjudicator adds the change of their
-// chunks, which it makes. The change of the mutations is the sizes of the
-// keys and the values of the rows, the row ID maps, and the entries of the
-// indexes and of the unique constraints of the SHARED tables that they write,
-// less the sizes of those that they replace or delete. A deletion of a range
-// counts as no change, and a key that an earlier deletion of a range in
-// mutations holds counts as absent before. So the change is never less than
-// the change that the entry makes. It reads each key that mutations write
-// once.
-func sharedData(req *commitrequest.Request, get func([]byte) ([]byte, bool, error), cat catalog.Reader) error {
+// ComputeSharedDataDelta sets the SharedDataDelta of req, the change of the
+// bytes of the data of the SHARED tables that the mutations of req make on the
+// state that get reads, whose catalog cat is, and marks the BitmapEdits of req
+// on the SHARED tables as Shared: the Adjudicator adds the change of their
+// chunks, which it makes. The change of the mutations is the sizes of the keys
+// and the values of the rows, the row ID maps, and the entries of the indexes
+// and of the unique constraints of the SHARED tables that they write, less the
+// sizes of those that they replace or delete. A deletion of a range counts as
+// no change, and a key that an earlier deletion of a range in mutations holds
+// counts as absent before. So the change is never less than the change that the
+// entry makes. It reads each key that mutations write once.
+func ComputeSharedDataDelta(req *commitrequest.Request, get func([]byte) ([]byte, bool, error), cat catalog.Reader) error {
 	tables := map[catalog.ObjectID]bool{}
 	shared := func(key []byte) (bool, error) {
 		id, ok := keyroute.RowDataTable(key)

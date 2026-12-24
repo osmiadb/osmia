@@ -85,8 +85,9 @@ func (r *Registry) SetBeforeRefApplyLockHook(fn func(logentry.LSN)) {
 	r.hooks.beforeRefApplyLock.Store(&fn)
 }
 
-// LastMatchVisits returns the tree-node visit count of the most recent
-// OnShardApplied or OnRefApplied match pass.
+// LastMatchVisits returns the count of tree-node visits plus reverse-index
+// candidate checks performed by the most recent OnShardApplied or OnRefApplied
+// match pass.
 func (r *Registry) LastMatchVisits() int {
 	return int(r.hooks.lastMatchVisits.Load())
 }
@@ -123,4 +124,32 @@ func (r *Registry) RefTreeBucketCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.refPoints.count + r.refSpans.count + r.refReverse.prefixes.count
+}
+
+// ReverseIndexStats summarizes the internal container and span map sizes of a
+// shard's reverse index for white-box tests.
+type ReverseIndexStats struct {
+	Prefixes    int
+	AllRefs     int
+	ByContainer int
+	FullSpans   int
+	SpanRefs    int
+}
+
+// ReverseStats returns reverse-index counts summed across all prefixes on shardID.
+func (r *Registry) ReverseStats(shardID ids.ShardID) ReverseIndexStats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sh := r.shards[shardID]
+	if sh == nil {
+		return ReverseIndexStats{}
+	}
+	st := ReverseIndexStats{Prefixes: sh.reverse.prefixes.count}
+	for _, ps := range sh.reverse.byPrefix {
+		st.AllRefs += len(ps.allRefs)
+		st.ByContainer += len(ps.byContainer)
+		st.FullSpans += ps.fullSpans.count
+		st.SpanRefs += len(ps.spanRefs)
+	}
+	return st
 }

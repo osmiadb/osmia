@@ -214,10 +214,17 @@ type SnapshotRow struct {
 	ReadsShared        bool
 }
 
+// ShardPos captures the applied LSN and catalog version of one shard (or of
+// RefKV when passed as a snapshot position).
+type ShardPos struct {
+	LSN            logentry.LSN
+	CatalogVersion ids.CatalogVersion
+}
+
 // ShardInit seeds the initial published state of one shard in Config.
 type ShardInit struct {
 	ID  ids.ShardID
-	Pos Pos
+	Pos ShardPos
 }
 
 // Config configures a Registry.
@@ -663,7 +670,7 @@ func (r *Registry) claimWithOutcomeLocked(entry *watchEntry) bool {
 // OnShardApplied advances shardID's published position, matches writes against
 // shardID's Interval B-Trees, wakes ready RegisterProvisional waiters, and
 // sends non-blocking WakeEvents after releasing Registry.mu.
-func (r *Registry) OnShardApplied(shardID ids.ShardID, pos Pos, writes []commitrequest.Range) {
+func (r *Registry) OnShardApplied(shardID ids.ShardID, pos ShardPos, writes []commitrequest.Range) {
 	r.hooks.onBeforeApplyLock(shardID, pos.LSN)
 	r.mu.Lock()
 	if r.closed {
@@ -788,10 +795,10 @@ func overlapsKind(lower, upper []byte, k keys.Kind) bool {
 }
 
 // OnSnapshotRestored advances shardID's published position (and RefKV's when
-// refRestored is true) after a snapshot install, dequeues affected watches
-// with OutcomeSnapshotRestored, wakes ready RegisterProvisional waiters, and
-// sends WakeEvents after releasing Registry.mu.
-func (r *Registry) OnSnapshotRestored(shardID ids.ShardID, pos Pos, refRestored bool) {
+// refPos is present) after a snapshot install, dequeues affected watches with
+// OutcomeSnapshotRestored, wakes ready RegisterProvisional waiters, and sends
+// WakeEvents after releasing Registry.mu.
+func (r *Registry) OnSnapshotRestored(shardID ids.ShardID, pos ShardPos, refPos opt.Val[ShardPos]) {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -804,13 +811,10 @@ func (r *Registry) OnSnapshotRestored(shardID ids.ShardID, pos Pos, refRestored 
 	}
 	sh.published = max(sh.published, pos.LSN)
 	sh.catalogVer = max(sh.catalogVer, pos.CatalogVersion)
+	rp, refRestored := refPos.Get()
 	if refRestored {
-		if refLSN, ok := pos.RefLSN.Get(); ok {
-			r.refPublished = max(r.refPublished, refLSN)
-		} else {
-			r.refPublished = max(r.refPublished, pos.LSN)
-		}
-		r.refCatalogVer = max(r.refCatalogVer, pos.CatalogVersion)
+		r.refPublished = max(r.refPublished, rp.LSN)
+		r.refCatalogVer = max(r.refCatalogVer, rp.CatalogVersion)
 	}
 	var affected []*watchEntry
 	for e := range sh.watches {

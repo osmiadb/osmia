@@ -8,11 +8,10 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 )
 
-// reverseMaxExpandedChunks bounds how many 65,536-row chunks are expanded into
-// per-chunk hash buckets for a single full-chunk RoaringBitmap span or range
-// write. Larger full-chunk spans live in fullSpans, and wider range writes
-// (such as TRUNCATE, PURGE, or DROP TABLE) scan the prefix's allRefs set.
-const reverseMaxExpandedChunks = 64
+// maxRangeChunkProbe bounds how many 65,536-row chunks a range write probes
+// individually in byContainer before falling back to scanning allRefs (for
+// wide writes such as TRUNCATE, PURGE, or DROP TABLE).
+const maxRangeChunkProbe = 64
 
 type reverseIndex struct {
 	prefixes       intervalTree
@@ -69,16 +68,14 @@ func (idx *reverseIndex) insert(entry *watchEntry, prefix []byte, rows *bitmap.R
 	}
 	ps.allRefs[ref] = struct{}{}
 	ref.rows.ForEachChunkSpan(func(startHigh, endHigh uint64) bool {
-		if endHigh-startHigh <= reverseMaxExpandedChunks {
-			for h := startHigh; h < endHigh; h++ {
-				set := ps.byContainer[h]
-				if set == nil {
-					set = make(map[*reverseRef]struct{})
-					ps.byContainer[h] = set
-				}
-				set[ref] = struct{}{}
-				ref.chunks = append(ref.chunks, h)
+		if endHigh-startHigh == 1 {
+			set := ps.byContainer[startHigh]
+			if set == nil {
+				set = make(map[*reverseRef]struct{})
+				ps.byContainer[startHigh] = set
 			}
+			set[ref] = struct{}{}
+			ref.chunks = append(ref.chunks, startHigh)
 			return true
 		}
 		if ps.spanRefs == nil {
@@ -189,7 +186,7 @@ func matchReverseRange(ps *reversePrefixState, kr keyRange, visits *int, onHit f
 		return
 	}
 	hlo, hhi := uint64(lo)>>16, uint64(hi)>>16
-	if hhi-hlo <= reverseMaxExpandedChunks {
+	if hhi-hlo <= maxRangeChunkProbe {
 		for h := hlo; h <= hhi; h++ {
 			for ref := range ps.byContainer[h] {
 				if visits != nil {

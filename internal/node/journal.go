@@ -285,7 +285,6 @@ func (a *shardApplier) Apply(ticket logentry.Ticket, data []byte) error {
 	if err != nil {
 		return err
 	}
-	epoch := n.router.currentMap().Epoch
 	if sh == n.global && decErr == nil {
 		n.watches.OnRefApplied(refApplied.Root.Published, ids.CatalogVersion(refApplied.Root.Catalog), refApplied.Writes)
 	}
@@ -295,12 +294,7 @@ func (a *shardApplier) Apply(ticket logentry.Ticket, data []byte) error {
 			return err
 		}
 	}
-	pos := watchreg.Pos{
-		LSN:            lsn,
-		CatalogVersion: catVer,
-		ShardMapEpoch:  epoch,
-	}
-	n.watches.OnShardApplied(sh.id, pos, watchWrites)
+	n.watches.OnShardApplied(sh.id, watchreg.ShardPos{LSN: lsn, CatalogVersion: catVer}, watchWrites)
 	sh.pendingAudits.Flush(lsn)
 	if rangeDeleted {
 		n.diskMon.Wake()

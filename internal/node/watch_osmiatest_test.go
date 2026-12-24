@@ -33,6 +33,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 func nodeTestWatchID(n uint64) ids.WatchID {
@@ -712,5 +713,83 @@ func TestNodeWatchBackgroundLifecycle(t *testing.T) {
 		}
 	default:
 		t.Fatal("Node.Close did not wake watch under backgroundtest executor")
+	}
+}
+
+func TestNodeWatchSetMapAdvancesShardMapEpoch(t *testing.T) {
+	n, _ := openTestNode(t, clock.Real{})
+	sh := n.dataShards[0]
+	curMap := n.router.currentMap()
+	nextEpoch := curMap.Epoch + 1
+
+	waiterReady := make(chan struct{}, 1)
+	n.watches.SetWaiterRegisteredHook(func(_ ids.ShardID, base watchreg.Pos) {
+		if base.ShardMapEpoch == nextEpoch {
+			select {
+			case waiterReady <- struct{}{}:
+			default:
+			}
+		}
+	})
+	t.Cleanup(func() { n.watches.SetWaiterRegisteredHook(nil) })
+
+	var gotPos watchreg.Pos
+	w := testworkers.Start(1, func(int) error {
+		h, wReg, err := n.watches.RegisterProvisional(t.Context(), watchreg.Spec{
+			ID:      nodeTestWatchID(201),
+			ShardID: sh.id,
+			BasePos: watchreg.Pos{
+				LSN:            sh.machine.AppliedLSN(),
+				CatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+				ShardMapEpoch:  nextEpoch,
+			},
+			Principal: nodeTestPrincipal(t),
+		})
+		if err != nil {
+			return err
+		}
+		gotPos = wReg
+		h.Close()
+		return nil
+	})
+	<-waiterReady
+	if got := n.watches.WaiterCount(); got != 1 {
+		n.watches.Close()
+		_ = w.Wait()
+		t.Fatalf("WaiterCount before setMap = %d, want 1", got)
+	}
+
+	next := curMap
+	next.Epoch = nextEpoch
+	n.router.setMap(next)
+
+	if got := n.watches.WaiterCount(); got != 0 {
+		n.watches.Close()
+		_ = w.Wait()
+		t.Fatalf("WaiterCount after setMap(epoch=%d) = %d, want 0", nextEpoch, got)
+	}
+	if err := w.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if gotPos.ShardMapEpoch != nextEpoch {
+		t.Fatalf("blocked waiter W_reg.ShardMapEpoch = %d, want %d", gotPos.ShardMapEpoch, nextEpoch)
+	}
+
+	hIdle, wIdle, err := n.watches.RegisterProvisional(t.Context(), watchreg.Spec{
+		ID:      nodeTestWatchID(202),
+		ShardID: sh.id,
+		BasePos: watchreg.Pos{
+			LSN:            sh.machine.AppliedLSN(),
+			CatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+			ShardMapEpoch:  curMap.Epoch,
+		},
+		Principal: nodeTestPrincipal(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hIdle.Close()
+	if wIdle.ShardMapEpoch != nextEpoch {
+		t.Fatalf("idle shard W_reg.ShardMapEpoch = %d, want %d", wIdle.ShardMapEpoch, nextEpoch)
 	}
 }

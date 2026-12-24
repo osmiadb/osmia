@@ -19,10 +19,9 @@ func initWatchRegistry(n *Node) *watchreg.Registry {
 	for _, sh := range n.dataShards {
 		shards = append(shards, watchreg.ShardInit{
 			ID: sh.id,
-			Pos: watchreg.Pos{
+			Pos: watchreg.ShardPos{
 				LSN:            sh.machine.AppliedLSN(),
 				CatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
-				ShardMapEpoch:  epoch,
 			},
 		})
 	}

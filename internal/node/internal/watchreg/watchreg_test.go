@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -107,9 +108,9 @@ func keyOf(prefix string, i int) []byte {
 func newTestReg() *Registry {
 	return New(Config{
 		Shards: []ShardInit{
-			{ID: "global", Pos: Pos{LSN: 10, CatalogVersion: 2, ShardMapEpoch: 1}},
-			{ID: "shard_1", Pos: Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1}},
-			{ID: "shard_2", Pos: Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1}},
+			{ID: "global", Pos: ShardPos{LSN: 10, CatalogVersion: 2}},
+			{ID: "shard_1", Pos: ShardPos{LSN: 5, CatalogVersion: 2}},
+			{ID: "shard_2", Pos: ShardPos{LSN: 5, CatalogVersion: 2}},
 		},
 		ShardMapEpoch:     1,
 		RefLSN:            10,
@@ -197,14 +198,14 @@ func TestRegisterProvisionalWaitsForBasePosAndCancelsCleanly(t *testing.T) {
 			return nil
 		})
 		<-waiterReady
-		r.OnShardApplied("shard_1", Pos{LSN: 8, CatalogVersion: 3, ShardMapEpoch: 1}, nil)
+		r.OnShardApplied("shard_1", ShardPos{LSN: 8, CatalogVersion: 3}, nil)
 		synctest.Wait()
 		select {
 		case <-done:
 			t.Fatal("RegisterProvisional returned before CatalogVersion and RefLSN caught up")
 		default:
 		}
-		r.OnShardApplied("shard_1", Pos{LSN: 8, CatalogVersion: 4, ShardMapEpoch: 1}, nil)
+		r.OnShardApplied("shard_1", ShardPos{LSN: 8, CatalogVersion: 4}, nil)
 		synctest.Wait()
 		select {
 		case <-done:
@@ -313,7 +314,7 @@ func TestRegisterProvisionalForcedInterleavingsZeroLostInvalidation(t *testing.T
 			return err
 		})
 		<-enterReg
-		r.OnShardApplied("shard_1", Pos{LSN: 6, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{commitrequest.Point(key)})
+		r.OnShardApplied("shard_1", ShardPos{LSN: 6, CatalogVersion: 2}, []commitrequest.Range{commitrequest.Point(key)})
 		close(releaseReg)
 		if err := wA.Wait(); err != nil {
 			t.Fatal(err)
@@ -321,7 +322,7 @@ func TestRegisterProvisionalForcedInterleavingsZeroLostInvalidation(t *testing.T
 		if posA.LSN != 6 {
 			t.Fatalf("Interleaving A W_reg.LSN = %d, want 6", posA.LSN)
 		}
-		r.OnShardApplied("shard_1", Pos{LSN: 7, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{commitrequest.Point(key)})
+		r.OnShardApplied("shard_1", ShardPos{LSN: 7, CatalogVersion: 2}, []commitrequest.Range{commitrequest.Point(key)})
 		evA := <-hA.Wake()
 		if _, ok := evA.Outcome.(OutcomeChanged); !ok || evA.Pos.LSN != 7 {
 			t.Fatalf("Interleaving A WakeEvent = %+v, want OutcomeChanged at LSN 7", evA)
@@ -351,7 +352,7 @@ func TestRegisterProvisionalForcedInterleavingsZeroLostInvalidation(t *testing.T
 		})
 		applyDone := make(chan struct{})
 		wApply := testworkers.Start(1, func(int) error {
-			r.OnShardApplied("shard_1", Pos{LSN: 8, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{commitrequest.Point(key)})
+			r.OnShardApplied("shard_1", ShardPos{LSN: 8, CatalogVersion: 2}, []commitrequest.Range{commitrequest.Point(key)})
 			close(applyDone)
 			return nil
 		})
@@ -383,7 +384,7 @@ func TestRegisterProvisionalForcedInterleavingsZeroLostInvalidation(t *testing.T
 			t.Fatalf("Interleaving B W_reg.LSN = %d, want 8", posB.LSN)
 		}
 		// Invalidate before Promote: Promote must return false and emit no metric/snapshot row.
-		r.OnShardApplied("shard_1", Pos{LSN: 9, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{commitrequest.Point(key)})
+		r.OnShardApplied("shard_1", ShardPos{LSN: 9, CatalogVersion: 2}, []commitrequest.Range{commitrequest.Point(key)})
 		if hB.Promote() {
 			t.Fatal("Promote succeeded after provisional watch was invalidated")
 		}
@@ -531,7 +532,7 @@ func TestIntervalTreeMatchesReferenceModel(t *testing.T) {
 			}
 		}
 		lsn++
-		r.OnShardApplied("shard_1", Pos{LSN: lsn, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{write})
+		r.OnShardApplied("shard_1", ShardPos{LSN: lsn, CatalogVersion: 2}, []commitrequest.Range{write})
 
 		for id, m := range model {
 			wantHit := slices.ContainsFunc(m.ranges, func(wr commitrequest.Range) bool { return overlaps(wr, write) })
@@ -575,7 +576,7 @@ func TestTenThousandWatchesBTreePruningAndSharedBucket(t *testing.T) {
 		h.Promote()
 		handles[i] = h
 	}
-	r.OnShardApplied("shard_1", Pos{LSN: 6, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{commitrequest.Point(keyOf("pt", 5000))})
+	r.OnShardApplied("shard_1", ShardPos{LSN: 6, CatalogVersion: 2}, []commitrequest.Range{commitrequest.Point(keyOf("pt", 5000))})
 	if visits := r.LastMatchVisits(); visits > 20 {
 		t.Fatalf("10,000 disjoint point watches visited %d nodes, want <= 20", visits)
 	}
@@ -611,7 +612,7 @@ func TestTenThousandWatchesBTreePruningAndSharedBucket(t *testing.T) {
 		h.Promote()
 		handles[i] = h
 	}
-	r.OnShardApplied("shard_1", Pos{LSN: 7, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{{Lower: keyOf("sp", 14000), Upper: keyOf("sp", 14001)}})
+	r.OnShardApplied("shard_1", ShardPos{LSN: 7, CatalogVersion: 2}, []commitrequest.Range{{Lower: keyOf("sp", 14000), Upper: keyOf("sp", 14001)}})
 	if visits := r.LastMatchVisits(); visits > 20 {
 		t.Fatalf("10,000 disjoint span watches visited %d nodes, want <= 20", visits)
 	}
@@ -646,7 +647,7 @@ func TestTenThousandWatchesBTreePruningAndSharedBucket(t *testing.T) {
 	if got := r.TreeBucketCount("shard_1"); got != 1 {
 		t.Fatalf("TreeBucketCount for 10,000 identical watches = %d, want 1", got)
 	}
-	r.OnShardApplied("shard_1", Pos{LSN: 8, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{commitrequest.Point(sharedKey)})
+	r.OnShardApplied("shard_1", ShardPos{LSN: 8, CatalogVersion: 2}, []commitrequest.Range{commitrequest.Point(sharedKey)})
 	for i, h := range handles {
 		select {
 		case ev := <-h.Wake():
@@ -680,7 +681,7 @@ func TestCatalogPrioritySnapshotRestoreAndMetrics(t *testing.T) {
 	hCat.Promote()
 
 	// Single entry carries data write before catalog write: catalog_changed must win.
-	r.OnShardApplied("shard_1", Pos{LSN: 6, CatalogVersion: 3, ShardMapEpoch: 1}, []commitrequest.Range{
+	r.OnShardApplied("shard_1", ShardPos{LSN: 6, CatalogVersion: 3}, []commitrequest.Range{
 		commitrequest.Point(rowKey),
 		commitrequest.Point(descKey),
 	})
@@ -727,7 +728,7 @@ func TestCatalogPrioritySnapshotRestoreAndMetrics(t *testing.T) {
 	}
 	hOther.Promote()
 
-	r.OnSnapshotRestored("global", Pos{LSN: 20, RefLSN: opt.Some(logentry.LSN(20)), CatalogVersion: 5, ShardMapEpoch: 1}, true)
+	r.OnSnapshotRestored("global", ShardPos{LSN: 20, CatalogVersion: 5}, opt.Some(ShardPos{LSN: 20, CatalogVersion: 5}))
 	for name, h := range map[string]*Handle{"shared": hShared, "global": hGlobal} {
 		select {
 		case ev := <-h.Wake():
@@ -789,7 +790,7 @@ func TestDequeueDoesNotAutoIncrementEventsMetric(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.Promote()
-	r.OnShardApplied("shard_1", Pos{LSN: 6, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{commitrequest.Point(key)})
+	r.OnShardApplied("shard_1", ShardPos{LSN: 6, CatalogVersion: 2}, []commitrequest.Range{commitrequest.Point(key)})
 	<-h.Wake()
 	if ms := r.MetricsSnapshot(); len(ms.Events) != 0 {
 		t.Fatalf("dequeue auto-incremented osmia_watch_events_total: %+v", ms.Events)
@@ -805,7 +806,7 @@ func TestDequeueDoesNotAutoIncrementEventsMetric(t *testing.T) {
 func TestShardMapEpochTrackingAndPosReady(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newTestReg()
-		r.OnShardApplied("shard_1", Pos{LSN: 6, CatalogVersion: 2}, nil)
+		r.OnShardApplied("shard_1", ShardPos{LSN: 6, CatalogVersion: 2}, nil)
 		r.OnShardMapEpoch(2)
 
 		// (a) Older-epoch base with higher LSN returns immediately without deadlocking.
@@ -911,7 +912,7 @@ func TestSharedReadsWithoutReadsSharedFlagSetsRefLSN(t *testing.T) {
 func TestFenceTransitionsEvictAfterUnlock(t *testing.T) {
 	r := New(Config{
 		Shards: []ShardInit{
-			{ID: "shard_1", Pos: Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1}},
+			{ID: "shard_1", Pos: ShardPos{LSN: 5, CatalogVersion: 2}},
 		},
 		ShardMapEpoch: 1,
 	})
@@ -1091,7 +1092,7 @@ func TestKillConvergesAtomicallyAgainstConcurrentWake(t *testing.T) {
 				if idx == 0 {
 					killed.Store(r.Kill(wid))
 				} else {
-					r.OnShardApplied("shard_1", Pos{LSN: curLSN, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{commitrequest.Point(key)})
+					r.OnShardApplied("shard_1", ShardPos{LSN: curLSN, CatalogVersion: 2}, []commitrequest.Range{commitrequest.Point(key)})
 				}
 				return nil
 			})
@@ -1221,7 +1222,7 @@ func TestTenThousandWatchesReverseBitmapSubLinear(t *testing.T) {
 		}
 		span := tablekey.BitmapReverseRowSpan(prefix, ids.RowID(row), ids.RowID(row))
 		lsn++
-		r.OnShardApplied("shard_1", Pos{LSN: lsn, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{{Lower: span.Start, Upper: span.End}})
+		r.OnShardApplied("shard_1", ShardPos{LSN: lsn, CatalogVersion: 2}, []commitrequest.Range{{Lower: span.Start, Upper: span.End}})
 		if visits := r.LastMatchVisits(); visits > 2 {
 			t.Fatalf("write %d (row=%d) visited %d nodes/refs, want <= 2", i, row, visits)
 		}
@@ -1230,7 +1231,7 @@ func TestTenThousandWatchesReverseBitmapSubLinear(t *testing.T) {
 	hitRow := uint64(4242)<<16 | 1
 	hitSpan := tablekey.BitmapReverseRowSpan(prefix, ids.RowID(hitRow), ids.RowID(hitRow))
 	lsn++
-	r.OnShardApplied("shard_1", Pos{LSN: lsn, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{{Lower: hitSpan.Start, Upper: hitSpan.End}})
+	r.OnShardApplied("shard_1", ShardPos{LSN: lsn, CatalogVersion: 2}, []commitrequest.Range{{Lower: hitSpan.Start, Upper: hitSpan.End}})
 	if visits := r.LastMatchVisits(); visits > 2 {
 		t.Fatalf("hitting write visited %d nodes/refs, want <= 2", visits)
 	}
@@ -1242,7 +1243,7 @@ func TestTenThousandWatchesReverseBitmapSubLinear(t *testing.T) {
 	// Wide DeleteRange wakes all remaining watches on the prefix and empties reverse index.
 	wide := tablekey.BitmapReverseRowSpan(prefix, 0, ids.RowID(uint64(MaxWatches)<<16))
 	lsn++
-	r.OnShardApplied("shard_1", Pos{LSN: lsn, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{{Lower: wide.Start, Upper: wide.End}})
+	r.OnShardApplied("shard_1", ShardPos{LSN: lsn, CatalogVersion: 2}, []commitrequest.Range{{Lower: wide.Start, Upper: wide.End}})
 	for i, h := range handles {
 		if i == 4242 {
 			continue
@@ -1256,7 +1257,7 @@ func TestTenThousandWatchesReverseBitmapSubLinear(t *testing.T) {
 	if got := r.TreeBucketCount("shard_1"); got != 0 {
 		t.Fatalf("TreeBucketCount after wide DeleteRange = %d, want 0", got)
 	}
-	// Full-chunk span watch exceeding reverseMaxExpandedChunks uses fullSpans and cleans up.
+	// Multi-chunk full span watch uses fullSpans and cleans up.
 	bigBM := bitmap.NewRoaring()
 	bigBM.AddRange(10<<16, 100<<16)
 	hBig, _, err := r.RegisterProvisional(t.Context(), Spec{
@@ -1272,7 +1273,7 @@ func TestTenThousandWatchesReverseBitmapSubLinear(t *testing.T) {
 	hBig.Promote()
 	bigHit := tablekey.BitmapReverseRowSpan(prefix, 50<<16|7, 50<<16|7)
 	lsn++
-	r.OnShardApplied("shard_1", Pos{LSN: lsn, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{{Lower: bigHit.Start, Upper: bigHit.End}})
+	r.OnShardApplied("shard_1", ShardPos{LSN: lsn, CatalogVersion: 2}, []commitrequest.Range{{Lower: bigHit.Start, Upper: bigHit.End}})
 	select {
 	case <-hBig.Wake():
 	default:
@@ -1577,7 +1578,7 @@ func TestCloseUnblocksWaitersAndConcurrentLocalRefRace(t *testing.T) {
 			race := testworkers.Start(2, func(idx int) error {
 				<-gate
 				if idx == 0 {
-					r2.OnShardApplied("shard_1", Pos{LSN: curLSN, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{commitrequest.Point(localKey)})
+					r2.OnShardApplied("shard_1", ShardPos{LSN: curLSN, CatalogVersion: 2}, []commitrequest.Range{commitrequest.Point(localKey)})
 				} else {
 					r2.OnRefApplied(curRef, 2, []commitrequest.Range{commitrequest.Point(sharedKey)})
 				}
@@ -1605,4 +1606,444 @@ func TestCloseUnblocksWaitersAndConcurrentLocalRefRace(t *testing.T) {
 			h.Close()
 		}
 	})
+}
+
+func TestReverseBitmapSpanIndexBounded(t *testing.T) {
+	r := newTestReg()
+	prefix, err := tablekey.BitmapReversePrefix(7, 2, keyspace.ForTenant(1, "acme"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeSpanBM := func(watchIdx int) *bitmap.RoaringBitmap {
+		bm := bitmap.NewRoaring()
+		for s := range 24 {
+			startHigh := uint64(watchIdx*24+s) * 66
+			bm.AddRange(startHigh<<16, (startHigh+64)<<16)
+		}
+		return bm
+	}
+
+	// Single watch with 24 spans x 64 chunks (~100M rows) inserts 0 byContainer
+	// entries and exactly 24 fullSpans entries rather than expanding to 1,536.
+	firstBM := makeSpanBM(0)
+	if encLen := len(firstBM.Encode()); encLen > 128 {
+		t.Fatalf("encoded 24-span bitmap = %d bytes, want <= 128", encLen)
+	}
+	h0, _, err := r.RegisterProvisional(t.Context(), Spec{
+		ID:         testWatchID(200001),
+		ShardID:    "shard_1",
+		BasePos:    Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1},
+		LocalReads: []commitrequest.Range{commitrequest.ReverseRead(prefix, firstBM)},
+		Principal:  testPrincipal(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOne := ReverseIndexStats{Prefixes: 1, AllRefs: 1, ByContainer: 0, FullSpans: 24, SpanRefs: 24}
+	if got := r.ReverseStats("shard_1"); got != wantOne {
+		t.Fatalf("single 24-span watch ReverseStats = %+v, want %+v", got, wantOne)
+	}
+	h0.Close()
+	if got := r.ReverseStats("shard_1"); got != (ReverseIndexStats{}) {
+		t.Fatalf("after closing single 24-span watch ReverseStats = %+v, want zero", got)
+	}
+
+	// 1,000 watches each carrying 24 x 64-chunk spans keep byContainer empty
+	// and match a single row via fullSpans in O(log spans).
+	const watchCount = 1000
+	handles := make([]*Handle, watchCount)
+	for i := range watchCount {
+		h, _, err := r.RegisterProvisional(t.Context(), Spec{
+			ID:         testWatchID(uint64(210000 + i)),
+			ShardID:    "shard_1",
+			BasePos:    Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1},
+			LocalReads: []commitrequest.Range{commitrequest.ReverseRead(prefix, makeSpanBM(i))},
+			Principal:  testPrincipal(t),
+		})
+		if err != nil {
+			t.Fatalf("RegisterProvisional(%d): %v", i, err)
+		}
+		h.Promote()
+		handles[i] = h
+	}
+	wantMany := ReverseIndexStats{
+		Prefixes:    1,
+		AllRefs:     watchCount,
+		ByContainer: 0,
+		FullSpans:   watchCount * 24,
+		SpanRefs:    watchCount * 24,
+	}
+	if got := r.ReverseStats("shard_1"); got != wantMany {
+		t.Fatalf("1,000-watch ReverseStats = %+v, want %+v", got, wantMany)
+	}
+
+	targetRow := ids.RowID((uint64(500*24+12)*66 + 17) << 16)
+	hit := tablekey.BitmapReverseRowSpan(prefix, targetRow, targetRow)
+	r.OnShardApplied("shard_1", ShardPos{LSN: 6, CatalogVersion: 2}, []commitrequest.Range{{Lower: hit.Start, Upper: hit.End}})
+	if visits := r.LastMatchVisits(); visits > 64 {
+		t.Fatalf("1,000-watch point match visited %d nodes/refs, want <= 64", visits)
+	}
+	for i, h := range handles {
+		if i == 500 {
+			select {
+			case ev := <-h.Wake():
+				if _, ok := ev.Outcome.(OutcomeChanged); !ok {
+					t.Fatalf("target watch 500 outcome = %T, want OutcomeChanged", ev.Outcome)
+				}
+			default:
+				t.Fatal("target watch 500 did not wake")
+			}
+			continue
+		}
+		select {
+		case ev := <-h.Wake():
+			t.Fatalf("non-target watch %d woke: %+v", i, ev)
+		default:
+		}
+		h.Close()
+	}
+	if got := r.ReverseStats("shard_1"); got != (ReverseIndexStats{}) {
+		t.Fatalf("after cleanup ReverseStats = %+v, want zero", got)
+	}
+}
+
+func TestReverseBitmapBoundariesAndInnerPrefixCleanup(t *testing.T) {
+	prefix, err := tablekey.BitmapReversePrefix(7, 2, keyspace.ForTenant(1, "acme"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptWrite := func(row uint64) commitrequest.Range {
+		sp := tablekey.BitmapReverseRowSpan(prefix, ids.RowID(row), ids.RowID(row))
+		return commitrequest.Range{Lower: sp.Start, Upper: sp.End}
+	}
+	rngWrite := func(lo, hi uint64) commitrequest.Range {
+		sp := tablekey.BitmapReverseRowSpan(prefix, ids.RowID(lo), ids.RowID(hi))
+		return commitrequest.Range{Lower: sp.Start, Upper: sp.End}
+	}
+
+	// 1. Inner-prefix cleanup: closing one of two watches sharing a prefix must
+	// delete its empty byContainer, spanRefs, and fullSpans entries immediately.
+	t.Run("inner_prefix_cleanup", func(t *testing.T) {
+		r := newTestReg()
+		bmA := bitmap.NewRoaring()
+		bmA.Add(1<<16 | 7)
+		bmA.AddRange(10<<16, 14<<16)
+		bmB := bitmap.NewRoaring()
+		bmB.Add(5<<16 | 9)
+		bmB.AddRange(20<<16, 25<<16)
+
+		hA, _, err := r.RegisterProvisional(t.Context(), Spec{
+			ID:         testWatchID(300001),
+			ShardID:    "shard_1",
+			BasePos:    Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1},
+			LocalReads: []commitrequest.Range{commitrequest.ReverseRead(prefix, bmA)},
+			Principal:  testPrincipal(t),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hB, _, err := r.RegisterProvisional(t.Context(), Spec{
+			ID:         testWatchID(300002),
+			ShardID:    "shard_1",
+			BasePos:    Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1},
+			LocalReads: []commitrequest.Range{commitrequest.ReverseRead(prefix, bmB)},
+			Principal:  testPrincipal(t),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := r.ReverseStats("shard_1"), (ReverseIndexStats{Prefixes: 1, AllRefs: 2, ByContainer: 2, FullSpans: 2, SpanRefs: 2}); got != want {
+			t.Fatalf("both open ReverseStats = %+v, want %+v", got, want)
+		}
+		hA.Close()
+		if got, want := r.ReverseStats("shard_1"), (ReverseIndexStats{Prefixes: 1, AllRefs: 1, ByContainer: 1, FullSpans: 1, SpanRefs: 1}); got != want {
+			t.Fatalf("after closing A (B still open) ReverseStats = %+v, want %+v", got, want)
+		}
+		hB.Close()
+		if got := r.ReverseStats("shard_1"); got != (ReverseIndexStats{}) {
+			t.Fatalf("after closing B ReverseStats = %+v, want zero", got)
+		}
+	})
+
+	// 2. Shared 1-chunk bucket and shared multi-chunk span stay alive until both close.
+	t.Run("shared_bucket_and_span_retention", func(t *testing.T) {
+		r := newTestReg()
+		bm := bitmap.NewRoaring()
+		bm.Add(3<<16 | 1)
+		bm.AddRange(30<<16, 34<<16)
+		reg := func(id uint64) *Handle {
+			h, _, err := r.RegisterProvisional(t.Context(), Spec{
+				ID:         testWatchID(id),
+				ShardID:    "shard_1",
+				BasePos:    Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1},
+				LocalReads: []commitrequest.Range{commitrequest.ReverseRead(prefix, bm)},
+				Principal:  testPrincipal(t),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return h
+		}
+		hC := reg(300011)
+		hD := reg(300012)
+		if got, want := r.ReverseStats("shard_1"), (ReverseIndexStats{Prefixes: 1, AllRefs: 2, ByContainer: 1, FullSpans: 1, SpanRefs: 1}); got != want {
+			t.Fatalf("both shared open ReverseStats = %+v, want %+v", got, want)
+		}
+		hC.Close()
+		if got, want := r.ReverseStats("shard_1"), (ReverseIndexStats{Prefixes: 1, AllRefs: 1, ByContainer: 1, FullSpans: 1, SpanRefs: 1}); got != want {
+			t.Fatalf("one shared open ReverseStats = %+v, want %+v", got, want)
+		}
+		hD.Close()
+		if got := r.ReverseStats("shard_1"); got != (ReverseIndexStats{}) {
+			t.Fatalf("none shared open ReverseStats = %+v, want zero", got)
+		}
+	})
+
+	// 3. Explicit chunk-boundary cases for point and range writes (0xFFFF, 0x10000,
+	// fullSpans range overlap, exact hiChunk edge, 64/65/66-chunk spans, math.MaxUint64).
+	const maxChunk = math.MaxUint64 >> 16
+	cases := []struct {
+		name  string
+		build func() *bitmap.RoaringBitmap
+		write commitrequest.Range
+		hit   bool
+	}{
+		{
+			name:  "point_0xffff_hit",
+			build: func() *bitmap.RoaringBitmap { b := bitmap.NewRoaring(); b.Add(0xFFFF); return b },
+			write: ptWrite(0xFFFF),
+			hit:   true,
+		},
+		{
+			name:  "point_0xffff_miss_0x10000",
+			build: func() *bitmap.RoaringBitmap { b := bitmap.NewRoaring(); b.Add(0xFFFF); return b },
+			write: ptWrite(0x10000),
+			hit:   false,
+		},
+		{
+			name:  "point_0x10000_miss_0xffff",
+			build: func() *bitmap.RoaringBitmap { b := bitmap.NewRoaring(); b.Add(0x10000); return b },
+			write: ptWrite(0xFFFF),
+			hit:   false,
+		},
+		{
+			name:  "point_0x10000_hit",
+			build: func() *bitmap.RoaringBitmap { b := bitmap.NewRoaring(); b.Add(0x10000); return b },
+			write: ptWrite(0x10000),
+			hit:   true,
+		},
+		{
+			name:  "narrow_range_hits_fullSpans_middle",
+			build: func() *bitmap.RoaringBitmap { b := bitmap.NewRoaring(); b.AddRange(10<<16, 14<<16); return b },
+			write: rngWrite(11<<16, 12<<16|5),
+			hit:   true,
+		},
+		{
+			name:  "narrow_range_hits_fullSpans_at_exact_hiChunk",
+			build: func() *bitmap.RoaringBitmap { b := bitmap.NewRoaring(); b.AddRange(10<<16, 14<<16); return b },
+			write: rngWrite(8<<16, 10<<16),
+			hit:   true,
+		},
+		{
+			name:  "narrow_range_hits_byContainer_at_exact_hiChunk",
+			build: func() *bitmap.RoaringBitmap { b := bitmap.NewRoaring(); b.Add(10<<16 | 3); return b },
+			write: rngWrite(8<<16, 10<<16|3),
+			hit:   true,
+		},
+		{
+			name:  "range_65_chunks_hits_exact_last_chunk",
+			build: func() *bitmap.RoaringBitmap { b := bitmap.NewRoaring(); b.Add(64<<16 | 1); return b },
+			write: rngWrite(0, 64<<16|1),
+			hit:   true,
+		},
+		{
+			name:  "range_66_chunks_falls_back_to_allRefs",
+			build: func() *bitmap.RoaringBitmap { b := bitmap.NewRoaring(); b.Add(65<<16 | 1); return b },
+			write: rngWrite(0, 65<<16|1),
+			hit:   true,
+		},
+		{
+			name:  "range_66_chunks_misses_chunk_66",
+			build: func() *bitmap.RoaringBitmap { b := bitmap.NewRoaring(); b.Add(66<<16 | 1); return b },
+			write: rngWrite(0, 65<<16|0xFFFF),
+			hit:   false,
+		},
+		{
+			name:  "point_maxuint64_hit",
+			build: func() *bitmap.RoaringBitmap { b := bitmap.NewRoaring(); b.Add(math.MaxUint64); return b },
+			write: ptWrite(math.MaxUint64),
+			hit:   true,
+		},
+		{
+			name:  "point_maxuint64_miss_prev",
+			build: func() *bitmap.RoaringBitmap { b := bitmap.NewRoaring(); b.Add(math.MaxUint64); return b },
+			write: ptWrite(math.MaxUint64 - 1),
+			hit:   false,
+		},
+		{
+			name:  "range_ending_at_maxuint64_hit",
+			build: func() *bitmap.RoaringBitmap { b := bitmap.NewRoaring(); b.Add(math.MaxUint64); return b },
+			write: rngWrite(math.MaxUint64-2, math.MaxUint64),
+			hit:   true,
+		},
+		{
+			name: "top_fullSpans_narrow_range_hit",
+			build: func() *bitmap.RoaringBitmap {
+				b := bitmap.NewRoaring()
+				b.AddRange((maxChunk-2)<<16, math.MaxUint64)
+				b.Add(math.MaxUint64)
+				return b
+			},
+			write: rngWrite((maxChunk-1)<<16, math.MaxUint64),
+			hit:   true,
+		},
+		{
+			name: "top_fullSpans_point_before_miss",
+			build: func() *bitmap.RoaringBitmap {
+				b := bitmap.NewRoaring()
+				b.AddRange((maxChunk-2)<<16, math.MaxUint64)
+				b.Add(math.MaxUint64)
+				return b
+			},
+			write: ptWrite(((maxChunk - 3) << 16) | 0xFFFF),
+			hit:   false,
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTestReg()
+			h, _, err := r.RegisterProvisional(t.Context(), Spec{
+				ID:         testWatchID(uint64(310000 + i)),
+				ShardID:    "shard_1",
+				BasePos:    Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1},
+				LocalReads: []commitrequest.Range{commitrequest.ReverseRead(prefix, tc.build())},
+				Principal:  testPrincipal(t),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			r.OnShardApplied("shard_1", ShardPos{LSN: 6, CatalogVersion: 2}, []commitrequest.Range{tc.write})
+			select {
+			case <-h.Wake():
+				if !tc.hit {
+					t.Fatalf("%s woke falsely", tc.name)
+				}
+			default:
+				if tc.hit {
+					t.Fatalf("%s missed matching write", tc.name)
+				}
+			}
+		})
+	}
+}
+
+func TestReverseBitmapMatchesModelAcrossChunks(t *testing.T) {
+	rng := rand.New(rand.NewPCG(3402, 2201))
+	r := newTestReg()
+	prefix, err := tablekey.BitmapReversePrefix(7, 2, keyspace.ForTenant(1, "acme"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const maxChunk = math.MaxUint64 >> 16
+	chunks := []uint64{0, 1, 2, 10, 11, 14, 63, 64, 65, 66, maxChunk - 2, maxChunk - 1}
+	lows := []uint64{0, 1, 7, 0xFFFE, 0xFFFF}
+	randRow := func() uint64 {
+		return chunks[rng.IntN(len(chunks))]<<16 | lows[rng.IntN(len(lows))]
+	}
+	randBM := func() *bitmap.RoaringBitmap {
+		bm := bitmap.NewRoaring()
+		switch rng.IntN(4) {
+		case 0:
+			for range 1 + rng.IntN(3) {
+				bm.Add(randRow())
+			}
+		case 1:
+			c := chunks[rng.IntN(len(chunks)-1)]
+			bm.AddRange(c<<16, (c+1)<<16)
+		case 2:
+			c := chunks[rng.IntN(len(chunks)-2)]
+			span := uint64(2 + rng.IntN(3))
+			if c+span >= maxChunk {
+				bm.AddRange((maxChunk-2)<<16, math.MaxUint64)
+				bm.Add(math.MaxUint64)
+			} else {
+				bm.AddRange(c<<16, (c+span)<<16)
+			}
+		default:
+			bm.Add(randRow())
+			c := chunks[rng.IntN(len(chunks)-2)]
+			if c+2 < maxChunk {
+				bm.AddRange(c<<16, (c+2)<<16)
+			}
+		}
+		return bm
+	}
+	type modelEntry struct {
+		h  *Handle
+		bm *bitmap.RoaringBitmap
+	}
+	model := map[ids.WatchID]modelEntry{}
+	var nextID uint64 = 400000
+	lsn := logentry.LSN(5)
+	for step := range 150 {
+		nextID++
+		id := testWatchID(nextID)
+		bm := randBM()
+		h, _, err := r.RegisterProvisional(t.Context(), Spec{
+			ID:         id,
+			ShardID:    "shard_1",
+			BasePos:    Pos{LSN: lsn, CatalogVersion: 2, ShardMapEpoch: 1},
+			LocalReads: []commitrequest.Range{commitrequest.ReverseRead(prefix, bm)},
+			Principal:  testPrincipal(t),
+		})
+		if err != nil {
+			t.Fatalf("step %d RegisterProvisional: %v", step, err)
+		}
+		model[id] = modelEntry{h: h, bm: bm}
+		if len(model) > 6 && rng.IntN(2) == 0 {
+			for k, m := range model {
+				m.h.Close()
+				delete(model, k)
+				break
+			}
+		}
+		lo, hi := randRow(), randRow()
+		if lo > hi {
+			lo, hi = hi, lo
+		}
+		isPt := rng.IntN(2) == 0
+		if isPt {
+			hi = lo
+		}
+		sp := tablekey.BitmapReverseRowSpan(prefix, ids.RowID(lo), ids.RowID(hi))
+		lsn++
+		r.OnShardApplied("shard_1", ShardPos{LSN: lsn, CatalogVersion: 2}, []commitrequest.Range{{Lower: sp.Start, Upper: sp.End}})
+		for id, m := range model {
+			var want bool
+			if isPt {
+				want = m.bm.Contains(lo)
+			} else {
+				want = m.bm.HasAnyInRange(lo, hi)
+			}
+			select {
+			case <-m.h.Wake():
+				if !want {
+					t.Fatalf("step %d watch %s fired falsely for [%d, %d] (pt=%t)", step, id, lo, hi, isPt)
+				}
+				delete(model, id)
+			default:
+				if want {
+					t.Fatalf("step %d watch %s missed [%d, %d] (pt=%t)", step, id, lo, hi, isPt)
+				}
+			}
+		}
+	}
+	for _, m := range model {
+		m.h.Close()
+	}
+	if got := r.ReverseStats("shard_1"); got != (ReverseIndexStats{}) {
+		t.Fatalf("after closing all model watches ReverseStats = %+v, want zero", got)
+	}
 }

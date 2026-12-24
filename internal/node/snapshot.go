@@ -237,20 +237,18 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 	releaseCP()
 	releaseCol()
 	if err == nil {
-		pos := watchreg.Pos{
-			LSN:            lsn,
-			CatalogVersion: catVer,
-			ShardMapEpoch:  a.n.router.currentMap().Epoch,
-		}
+		var refPos opt.Val[watchreg.ShardPos]
 		if sh.id == shardmap.GlobalID {
 			refRoot := a.n.ref.Root()
-			pos.RefLSN = opt.Some(refRoot.Published)
-			pos.CatalogVersion = ids.CatalogVersion(refRoot.Catalog)
+			refPos = opt.Some(watchreg.ShardPos{
+				LSN:            refRoot.Published,
+				CatalogVersion: ids.CatalogVersion(refRoot.Catalog),
+			})
 		}
 		if sh.id != shardmap.MetaID {
 			a.n.watches.OnShardFencesReplaced(sh.id, watchFenceMap(fences))
 		}
-		a.n.watches.OnSnapshotRestored(sh.id, pos, sh.id == shardmap.GlobalID)
+		a.n.watches.OnSnapshotRestored(sh.id, watchreg.ShardPos{LSN: lsn, CatalogVersion: catVer}, refPos)
 		if pendingCol {
 			a.n.columnar.Wake()
 		}

@@ -469,3 +469,85 @@ func TestDecodeRoaringRefusesOtherForms(t *testing.T) {
 		}
 	}
 }
+
+func TestForEachChunkSpan(t *testing.T) {
+	type chunkSpan struct{ start, end uint64 }
+	collect := func(b *RoaringBitmap, limit int) []chunkSpan {
+		var out []chunkSpan
+		b.ForEachChunkSpan(func(start, end uint64) bool {
+			out = append(out, chunkSpan{start, end})
+			return limit <= 0 || len(out) < limit
+		})
+		return out
+	}
+
+	if got := collect(nil, 0); len(got) != 0 {
+		t.Fatalf("nil ForEachChunkSpan = %v, want empty", got)
+	}
+	if got := collect(NewRoaring(), 0); len(got) != 0 {
+		t.Fatalf("empty ForEachChunkSpan = %v, want empty", got)
+	}
+
+	b := NewRoaring()
+	// chunk 0: array container
+	b.Add(1)
+	b.Add(5)
+	b.Add(17)
+	// chunk 2: bitset container (32,768 alternating bits)
+	for low := uint64(0); low < containerBits; low += 2 {
+		b.Add(2<<16 | low)
+	}
+	// chunk 4: run container
+	b.AddRange(4<<16|100, 4<<16|201)
+	b.AddRange(4<<16|500, 4<<16|601)
+	// chunks 10..15: multi-chunk full span
+	b.AddRange(10<<16, 16<<16)
+	// chunk 20: single full chunk span
+	b.AddRange(20<<16, 21<<16)
+	// chunk 2^48-1: partial container holding math.MaxUint64
+	b.Add(math.MaxUint64 - 1)
+	b.Add(math.MaxUint64)
+	b.RunOptimize()
+
+	if _, ok := b.entries[0].c.(*arrayContainer); !ok {
+		t.Fatalf("entry 0 = %T, want *arrayContainer", b.entries[0].c)
+	}
+	if _, ok := b.entries[1].c.(*bitsetContainer); !ok {
+		t.Fatalf("entry 1 = %T, want *bitsetContainer", b.entries[1].c)
+	}
+	if _, ok := b.entries[2].c.(*runContainer); !ok {
+		t.Fatalf("entry 2 = %T, want *runContainer", b.entries[2].c)
+	}
+	if b.entries[3].c != nil || b.entries[3].n != 6 {
+		t.Fatalf("entry 3 = %+v, want full span of 6 chunks", b.entries[3])
+	}
+	if b.entries[4].c != nil || b.entries[4].n != 1 {
+		t.Fatalf("entry 4 = %+v, want full span of 1 chunk", b.entries[4])
+	}
+
+	want := []chunkSpan{
+		{0, 1},
+		{2, 3},
+		{4, 5},
+		{10, 16},
+		{20, 21},
+		{maxChunks - 1, maxChunks},
+	}
+	if got := collect(b, 0); !slices.Equal(got, want) {
+		t.Fatalf("ForEachChunkSpan = %v, want %v", got, want)
+	}
+	if got := collect(b, 1); !slices.Equal(got, want[:1]) {
+		t.Fatalf("ForEachChunkSpan early stop (1) = %v, want %v", got, want[:1])
+	}
+	if got := collect(b, 2); !slices.Equal(got, want[:2]) {
+		t.Fatalf("ForEachChunkSpan early stop (2) = %v, want %v", got, want[:2])
+	}
+
+	top := NewRoaring()
+	top.AddRange((maxChunks-3)<<16, math.MaxUint64)
+	top.Add(math.MaxUint64)
+	wantTop := []chunkSpan{{maxChunks - 3, maxChunks}}
+	if got := collect(top, 0); !slices.Equal(got, wantTop) {
+		t.Fatalf("top full span ForEachChunkSpan = %v, want %v", got, wantTop)
+	}
+}

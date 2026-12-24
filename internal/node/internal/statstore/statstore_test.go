@@ -149,7 +149,8 @@ type testApplier struct {
 }
 
 func (a testApplier) AppliedLSN() logentry.LSN { return a.ts.machine.AppliedLSN() }
-func (a testApplier) Apply(lsn logentry.LSN, data []byte) error {
+func (a testApplier) Apply(ticket logentry.Ticket, data []byte) error {
+	lsn := ticket.LSN()
 	e, err := logentry.DecodeEntry(lsn, data)
 	if err == nil && a.ts.coord != nil {
 		a.ts.coord.PreApplyEntry(a.ts.id, lsn, e.Mutations)

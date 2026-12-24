@@ -237,8 +237,7 @@ func TestDiskFullTransitionsForecastHysteresisAndBackwardClock(t *testing.T) {
 
 	// Enter DISK_FULL and verify enter and recovery callbacks run outside mu.
 	var entered, recovered atomic.Int32
-	var enter func(TransitionGen)
-	enter = func(g TransitionGen) {
+	enter := func(g TransitionGen) {
 		if !g.Full() {
 			return
 		}

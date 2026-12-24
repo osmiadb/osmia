@@ -393,17 +393,6 @@ func (s *shardState) onDiskTransition(gen diskmon.TransitionGen) {
 	})
 }
 
-func (s *shardState) hasInFlight() bool {
-	s.mu.Lock()
-	t, ok := s.term.Get()
-	var inFlight bool
-	if ok {
-		_, inFlight = t.chunk.(chunkInFlight)
-	}
-	s.mu.Unlock()
-	return inFlight
-}
-
 func (s *shardState) RecordStatement(sample queryprocessor.StatementSample) {
 	curPeriod := s.currentPeriod()
 	period := sample.PeriodStart

@@ -245,16 +245,6 @@ func (c *Coordinator) OnDiskTransition(gen diskmon.TransitionGen) {
 	}
 }
 
-// HasInFlight reports whether shardID currently has an unapplied flush batch
-// waiting for PreApplyEntry.
-func (c *Coordinator) HasInFlight(shardID ids.ShardID) bool {
-	s, ok := c.shards[shardID]
-	if !ok {
-		return false
-	}
-	return s.hasInFlight()
-}
-
 // PreApplyEntry notifies shardID before the State Machine applies entry lsn.
 // If muts matches the shard's in-flight flush, its deltas move to retired
 // tagged with lsn so concurrent readers at lsn-1 include them and readers at

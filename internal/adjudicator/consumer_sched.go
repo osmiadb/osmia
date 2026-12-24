@@ -753,6 +753,17 @@ func (c *streamCache) applyConsumers(r *runCoord) {
 		if rc.counts != (ConsumerCounts{}) {
 			cs.metrics.ConsumerCounted(rc.id, rc.counts)
 		}
+		if testport.Enabled {
+			for range rc.completedRecorded {
+				testport.Scene(testport.CompletedEventRecorded)
+			}
+			for range rc.completedEvictedSize {
+				testport.Scene(testport.CompletedEventEvictedSize)
+			}
+			for range rc.completedEvictedAge {
+				testport.Scene(testport.CompletedEventEvictedAge)
+			}
+		}
 		s, ok := cs.scheds[rc.id]
 		if !ok {
 			continue

@@ -22,6 +22,7 @@ import (
 type consumerRouter struct {
 	core  *consumerDecider
 	holds *consumerHolds
+	comp  *consumerCompleted
 }
 
 // routeVisible gives the event that became visible, of tenant tn of sid, to
@@ -354,6 +355,9 @@ func (rt *consumerRouter) truncateConsumers(sid logentry.StreamID, tn keyspace.T
 		if _, ab, ok := kvstage.Gather(&g, rt.deleteCTenant(c, ct)); !ok && ab.IsFault() {
 			return ab.Into[struct{}]()
 		}
+		if _, ab, ok := kvstage.Gather(&g, rt.comp.clearTenant(c, ct.tenant)); !ok && ab.IsFault() {
+			return ab.Into[struct{}]()
+		}
 	}
 	return g.Done()
 }
@@ -471,6 +475,7 @@ func (rt *consumerRouter) detach(id ids.ObjectID) kvstage.Step[bool] {
 			}
 		}
 		if next == nil {
+			rt.core.kv.ClearRange(consumerkey.CompletedEventGroupSpan(id))
 			return kvstage.Ready(true)
 		}
 		pos = next

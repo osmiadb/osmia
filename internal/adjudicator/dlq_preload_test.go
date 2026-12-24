@@ -793,7 +793,7 @@ func TestPrefetchHoldsCorruptDLQKeyReturnsFault(t *testing.T) {
 	val := consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{Reason: consumerkey.DeadLetterTerm})
 	var core consumerDecider
 	core.set = newTestSet()
-	d := &consumerDLQ{core: &core, holds: nil}
+	d := &consumerDLQ{core: &core, holds: nil, comp: nil}
 	_, ab, ok := d.prefetchHolds(c, rt, []commitrequest.KeyValue{{Key: badKey, Value: val}}, true).Unwrap()
 	if ok || !ab.IsFault() || ab.Err() == nil || ab.Err().Error() != wantErr.Error() {
 		t.Fatalf("prefetchHolds on corrupt DLQ key = (ok=%v, fault=%v, err=%v), want fault %q", ok, ab.IsFault(), ab.Err(), wantErr)

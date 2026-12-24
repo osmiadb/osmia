@@ -22,6 +22,7 @@ import (
 type dlqMove struct {
 	t           *runCTenant
 	band        consumerkey.ConsumerBand
+	id          [16]byte
 	ev          consumerkey.ConsumerEvent
 	fromRedrive bool
 }
@@ -165,6 +166,13 @@ func (d *consumerDLQ) prefetchMoves(c *runConsumer, moves []dlqMove) kvstage.Ste
 		byPart = map[string]*tenantMoveInfo{}
 	}
 	var g kvstage.PreloadGather
+	compItems := make([]completedPrefetch, len(moves))
+	for i, m := range moves {
+		compItems[i] = completedPrefetch{t: m.t, id: m.id}
+	}
+	if _, ab, ok := kvstage.Gather(&g, d.comp.prefetch(c, compItems)); !ok && ab.IsFault() {
+		return ab.Into[struct{}]()
+	}
 	for _, m := range moves {
 		key, err := consumerkey.ConsumerHeldPosKey(c.id, m.t.tenant, consumerkey.HeldByDLQ, m.ev.Pos)
 		if _, ab, ok := d.gatherLookup(&g, key, err).Unwrap(); !ok {

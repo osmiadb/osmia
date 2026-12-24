@@ -33,6 +33,7 @@ type consumerSettler struct {
 	core  *consumerDecider
 	holds *consumerHolds
 	dlq   *consumerDLQ
+	comp  *consumerCompleted
 }
 
 // settled records that the event of the record f of t, a tenant of c, in
@@ -160,7 +161,10 @@ func (s *consumerSettler) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 		if _, ab, ok := s.core.removeActive(c, t, b, op.EventID, f).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
-		return s.settled(c, t, b, f)
+		if _, ab, ok := s.settled(c, t, b, f).Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
+		return s.comp.record(c, t, op.EventID, f, consumerkey.CompletedOutcomeAck)
 	case commitrequest.SettleTerm:
 		c.counts.Termed++
 		return s.dlq.toDLQ(c, t, b, op.EventID, f, consumerkey.DeadLetterTerm, evictPrefetchHere)
@@ -234,6 +238,7 @@ func (s *consumerSettler) expireDeliveries(c *runConsumer, limit int) kvstage.St
 		if err != nil {
 			return kvstage.Fault[struct{}](err)
 		}
+		s.comp.wantRecordKeys(c, tenant, x.id)
 		t, ab, okT := kvstage.Gather(&g, s.core.ctenant(c, tenant))
 		if !okT {
 			if ab.IsFault() {
@@ -270,7 +275,7 @@ func (s *consumerSettler) expireDeliveries(c *runConsumer, limit int) kvstage.St
 		var moves []dlqMove
 		for i, x := range expired {
 			if items[i].f.DeliverCount >= c.def.MaxDeliver {
-				moves = append(moves, dlqMove{t: items[i].t, band: x.band, ev: items[i].f.Event, fromRedrive: items[i].f.FromRedrive})
+				moves = append(moves, dlqMove{t: items[i].t, band: x.band, id: x.id, ev: items[i].f.Event, fromRedrive: items[i].f.FromRedrive})
 			}
 		}
 		if _, ab, ok := s.dlq.prefetchMoves(c, moves).Unwrap(); !ok {
@@ -325,6 +330,7 @@ func (s *consumerSettler) expireConsumer(op commitrequest.ConsumerExpire) kvstag
 	if !sched.loaded {
 		return s.core.walkConsumer(c)
 	}
+	s.comp.wantShardCounts(c)
 	s.core.cons.classify(sched, s.core.now)
 	if !expiryHeld() {
 		if _, ab, ok := s.expireDeliveries(c, maxConsumerChanges).Unwrap(); !ok {
@@ -337,5 +343,8 @@ func (s *consumerSettler) expireConsumer(op commitrequest.ConsumerExpire) kvstag
 	if _, ab, ok := s.dlq.convergeTenantDLQ(c, maxConsumerChanges).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
-	return s.dlq.enforceDLQSize(c, maxConsumerChanges, evictPrefetchHere)
+	if _, ab, ok := s.dlq.enforceDLQSize(c, maxConsumerChanges, evictPrefetchHere).Unwrap(); !ok {
+		return ab.Into[struct{}]()
+	}
+	return s.comp.expire(c, maxCompletedEvictPerExpire)
 }

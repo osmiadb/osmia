@@ -37,6 +37,9 @@ const (
 
 	// CompletedCountsMinSize is the encoded size of a zero CompletedCounts value.
 	CompletedCountsMinSize = 8 + 8 + 1
+	// CompletedCountsMaxSize is the encoded size of a non-empty CompletedCounts
+	// value including OldestCompletedAt.
+	CompletedCountsMaxSize = CompletedCountsMinSize + 8
 	// CompletedBucketTimeValueSize is the encoded size of a 0x11 value.
 	CompletedBucketTimeValueSize = 8
 	completedRecordFixedSize     = 8 + 8 + 1 + 3*8
@@ -359,6 +362,12 @@ func DecodeCompletedBucketOldestAt(value []byte) (ids.EpochMicros, error) {
 		return 0, fmt.Errorf("decode completed_event bucket oldest time: value has %d bytes, want %d", len(value), CompletedBucketTimeValueSize)
 	}
 	return keyenc.DecodeTime(value), nil
+}
+
+// CompletedRecordSize returns the encoded value size of a 0x02
+// completed_event record whose LastError has byte length lastErrorLen.
+func CompletedRecordSize(lastErrorLen opt.Val[int]) int {
+	return completedRecordFixedSize + keyenc.OptionalSize(lastErrorLen)
 }
 
 // EncodeCompletedRecord encodes r as the value of a 0x02 primary record key.

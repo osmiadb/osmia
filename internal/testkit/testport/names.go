@@ -185,4 +185,7 @@ const (
 	JWTTenantBoundFenced           = "jwt_tenant_bound_fenced"
 	QueryKilled                    = "query_killed"
 	QuerySlotBypassed              = "query_slot_bypassed"
+	CompletedEventRecorded         = "completed_event_recorded"
+	CompletedEventEvictedSize      = "completed_event_evicted_size"
+	CompletedEventEvictedAge       = "completed_event_evicted_age"
 )

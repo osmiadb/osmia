@@ -357,11 +357,12 @@ func (c *streamCache) newRun(loads *streamLoads, now time.Time, nextLSN logentry
 		scanned:  0,
 	}
 	holds := &consumerHolds{core: con}
-	dlq := &consumerDLQ{core: con, holds: holds}
+	comp := &consumerCompleted{core: con}
+	dlq := &consumerDLQ{core: con, holds: holds, comp: comp}
 	fence := &consumerFencer{core: con, state: fenceState}
 	seek := &consumerSeeker{core: con, holds: holds}
-	route := &consumerRouter{core: con, holds: holds}
-	settle := &consumerSettler{core: con, holds: holds, dlq: dlq}
+	route := &consumerRouter{core: con, holds: holds, comp: comp}
+	settle := &consumerSettler{core: con, holds: holds, dlq: dlq, comp: comp}
 	deliver := &consumerDeliverer{
 		core:       con,
 		settle:     settle,

@@ -405,3 +405,46 @@ func TestTheEntryOfAnInsertionInADLQWritesAtMostItsBound(t *testing.T) {
 		e.checkConsumer(t, x.target)
 	}
 }
+
+// A settlement that replaces a prior REDRIVE completed_event record and evicts
+// all MaxCompletedEvictPerSettle (8) oldest records inline from a 128-byte
+// tenant stays within ConsumerSettle.MaxWrites().
+func TestSettleWithEightInlineCompletedEvictionsWritesAtMostMaxWrites(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.Start, c.MaxInflightPerTenant, c.MaxInflight = ConsumerStartEarliest, 64, 64
+	e := newConsumerEnv(newTestSet().add(c))
+	const n = commitrequest.MaxCompletedEvictPerSettle + 4
+	var ops []commitrequest.StreamOp
+	for i := range n {
+		ops = append(ops, e.event(1, longTenant, longKey(byte('a'+i))))
+	}
+	e.mustCommit(t, ops...)
+	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+	ds := e.deliver(t, c, n)
+	if len(ds) != n {
+		t.Fatalf("got %d deliveries, want %d", len(ds), n)
+	}
+	// Create a prior completed record for ds[n-1] via TERM -> REDRIVE.
+	e.mustCommit(t, settleOf(t, c, ds[n-1], commitrequest.SettleTerm, longReason))
+	e.mustCommit(t, e.redriveOf(t, c, ds[n-1]))
+	for i := range n - 1 {
+		e.clk.add(time.Microsecond)
+		e.mustCommit(t, settleOf(t, c, ds[i], commitrequest.SettleTerm, longReason))
+	}
+	small := c
+	small.CompletedMaxSizeBytes = 100
+	e.alter(t, small)
+	again := e.deliver(t, small, 1)
+	op := settleOf(t, small, again[0], commitrequest.SettleAck, "")
+	bound, err := op.MaxWrites()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ans := e.mustCommit(t, op)
+	if got := countCompleted0x02Deletes(t, e, ans.LSN); got != commitrequest.MaxCompletedEvictPerSettle {
+		t.Fatalf("inline eviction deleted %d 0x02 records, want %d", got, commitrequest.MaxCompletedEvictPerSettle)
+	}
+	if got := entryWrites(t, e.j, ans.LSN); got > bound {
+		t.Fatalf("settle with 8 inline evictions writes %d bytes, over MaxWrites %d", got, bound)
+	}
+}

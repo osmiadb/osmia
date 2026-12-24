@@ -31,6 +31,7 @@ func countStreamKeys(e *consumerEnv, stream logentry.StreamID) (sched, visible i
 
 func TestBackgroundPausedBlocksAllAutonomousGatesAndResumesFromResumeMicros(t *testing.T) {
 	c := testConsumer(10, 1)
+	c.TenantType = ids.NoTenantType
 	c.MaxDeliver = 2
 	sched := testSchedule(t, 93, "* * * * *", 64<<10)
 	set := newTestSet().add(c).add(sched)
@@ -128,6 +129,7 @@ func TestBackgroundPausedIgnoredDefectBypassesAdjudicatorGates(t *testing.T) {
 	t.Cleanup(func() { testport.SetDefect(testport.BackgroundPausedIgnored, false) })
 
 	c := testConsumer(10, 1)
+	c.TenantType = ids.NoTenantType
 	c.MaxDeliver = 1
 	sched := testSchedule(t, 94, "* * * * *", 64<<10)
 	set := newTestSet().add(c).add(sched)

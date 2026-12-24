@@ -79,6 +79,12 @@ type Consumer struct {
 	// DeadLetterMaxSizePerTenant is the most bytes that the DLQ holds for
 	// one tenant, as DeadLetterMaxSize counts them for the shard.
 	DeadLetterMaxSizePerTenant opt.Val[uint64]
+	// CompletedMaxAgeMicros is how long completed_events() keeps a terminal
+	// record; 0 disables writing new 0x02 records and drains existing ones in
+	// ConsumerExpire. CompletedMaxSizeBytes is the most 0x02 key+value bytes
+	// kept on one shard.
+	CompletedMaxAgeMicros ids.DurationMicros
+	CompletedMaxSizeBytes uint64
 	// Paused is true while PAUSE holds the deliveries of the Consumer: a
 	// decision of the deliveries makes none, and still expires the
 	// deliveries whose ack_wait passed. Every other operation of the
@@ -263,18 +269,21 @@ type dlqWalkUpdate struct {
 
 // runConsumer is the state of a Consumer as a run changes it.
 type runConsumer struct {
-	id       ids.ObjectID
-	def      Consumer
-	sched    *consumerSched
-	meta     consumerkey.ConsumerShardMeta
-	metaHas  bool
-	tenants  []*runCTenant
-	byPart   map[string]*runCTenant
-	changes  runTenantChanges
-	delivery runDeliveryState
-	dlq      runDLQState
-	backfill opt.Val[backfillUpdate]
-	counts   ConsumerCounts
+	id                   ids.ObjectID
+	def                  Consumer
+	sched                *consumerSched
+	meta                 consumerkey.ConsumerShardMeta
+	metaHas              bool
+	tenants              []*runCTenant
+	byPart               map[string]*runCTenant
+	changes              runTenantChanges
+	delivery             runDeliveryState
+	dlq                  runDLQState
+	backfill             opt.Val[backfillUpdate]
+	counts               ConsumerCounts
+	completedRecorded    int
+	completedEvictedSize int
+	completedEvictedAge  int
 }
 
 // runCTenant is the state of a Consumer for one tenant as a run changes it.

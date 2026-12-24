@@ -223,10 +223,14 @@ func (idx *IdempotencyIndex) RecordKey(ops []history.Op, i int) ([]byte, error) 
 // HistoryIndex holds the Pass-1/2 read-only index over the operations, parsed
 // statements, commits, leader times, and shard assignments of a run.
 type HistoryIndex struct {
-	TenantLayout  sqlmodel.TenantLayout
-	Ops           []history.Op
-	Statements    [][]syntax.Statement
-	Refused       map[int]bool
+	TenantLayout sqlmodel.TenantLayout
+	Ops          []history.Op
+	Statements   [][]syntax.Statement
+	Refused      map[int]bool
+	// Committed holds the LSNs of commits of each operation's marker. Sends
+	// sharing an idempotency key share the same marker, so a non-empty entry
+	// does not prove that send i itself committed; use Admitted or MadeCommit
+	// to test send-level attribution.
 	Committed     map[int][]logentry.LSN
 	CommitOp      map[logentry.LSN]int
 	MultiAssigned map[logentry.LSN]bool
@@ -410,6 +414,32 @@ func (h *HistoryIndex) CommitDoneEnd(done []int) map[logentry.LSN]int {
 		}
 	}
 	return out
+}
+
+// Admitted reports whether send i itself executed or committed: true for OK
+// outcomes, false for Fail outcomes, and for Unknown outcomes true only when
+// Committed[i] is attributed solely to send i (or idem is nil).
+func (h *HistoryIndex) Admitted(idem *IdempotencyIndex, i int) bool {
+	if h == nil || i < 0 || i >= len(h.Ops) {
+		return false
+	}
+	switch h.Ops[i].Outcome {
+	case history.OK:
+		return true
+	case history.Fail:
+		return false
+	case history.Unknown:
+		if len(h.Committed[i]) == 0 {
+			return false
+		}
+		if idem == nil {
+			return true
+		}
+		_, made := h.MadeCommit(idem, i)
+		return made
+	default:
+		return false
+	}
 }
 
 // MadeCommit returns the commit that operation i made, and whether the

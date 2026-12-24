@@ -178,7 +178,7 @@ func Check(h *checkcore.HistoryIndex, m checkcore.ModelView, findings *checkcore
 // CheckWithGrants verifies TN-3 system-view scope invariants and, when allows
 // is non-nil, verifies SELECT on every table reached through a LINK traversal.
 func CheckWithGrants(h *checkcore.HistoryIndex, m checkcore.ModelView, findings *checkcore.Findings, allows GrantFunc) {
-	_ = CheckWithDenials(h, m, findings, allows)
+	_ = CheckWithDenials(h, nil, m, findings, allows)
 }
 
 // SceneAuthPrivNotModelled counts PERMISSION_DENIED operations whose required
@@ -189,20 +189,20 @@ const SceneAuthPrivNotModelled = "auth_privilege_not_modelled"
 // CheckWithDenials verifies TN-3 and AU-1 invariants and returns the verified
 // pre-execution PERMISSION_DENIED/UNAUTHENTICATED denials keyed by op index
 // so idempotency checks keep TX-6 strict without false alarms after revokes.
-func CheckWithDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings *checkcore.Findings, allows GrantFunc) map[int]checkcore.AuthDenial {
+func CheckWithDenials(h *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, m checkcore.ModelView, findings *checkcore.Findings, allows GrantFunc) map[int]checkcore.AuthDenial {
 	var opAllows OpGrantFunc
 	if allows != nil {
 		opAllows = func(_ int, roles []authz.RoleName, req authz.RequiredPrivilege) bool {
 			return allows(roles, req)
 		}
 	}
-	return CheckWithOpDenials(h, m, findings, opAllows)
+	return CheckWithOpDenials(h, idem, m, findings, opAllows)
 }
 
-// CheckWithOpDenials verifies TN-3 and AU-1 invariants using per-operation
-// grant lookup opAllows (when non-nil) and returns verified pre-execution
-// denials keyed by op index.
-func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findings *checkcore.Findings, opAllows OpGrantFunc) map[int]checkcore.AuthDenial {
+// CheckWithOpDenials verifies TN-3 and AU-1 invariants using idem for
+// send-level admission attribution and per-operation grant lookup opAllows
+// (when non-nil), returning verified pre-execution denials keyed by op index.
+func CheckWithOpDenials(h *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, m checkcore.ModelView, findings *checkcore.Findings, opAllows OpGrantFunc) map[int]checkcore.AuthDenial {
 	if h == nil || findings == nil {
 		return nil
 	}
@@ -305,7 +305,7 @@ func CheckWithOpDenials(h *checkcore.HistoryIndex, m checkcore.ModelView, findin
 			}
 			continue
 		}
-		admitted := op.Outcome == history.OK || len(h.Committed[i]) > 0
+		admitted := h.Admitted(idem, i)
 		if !admitted || (!hasTok && !hasJWT) {
 			continue
 		}

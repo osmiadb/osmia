@@ -189,7 +189,7 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 			lower, upper, _ := hi.Window(idem, i, done)
 			startIdx := lastSnapAtOrBefore(snaps, lower)
 			endIdx := lastSnapAtOrBefore(snaps, upper)
-			out[i] = observeJWTOp(hi, snaps, issuerEpochs, keyCache, startIdx, endIdx, lower, upper, i, op)
+			out[i] = observeJWTOp(hi, idem, snaps, issuerEpochs, keyCache, startIdx, endIdx, lower, upper, i, op)
 			continue
 		}
 		tokName, hasTok := op.Request.TokenName.Get()
@@ -200,7 +200,7 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 		startIdx := lastSnapAtOrBefore(snaps, lower)
 		endIdx := lastSnapAtOrBefore(snaps, upper)
 		if endIdx < 0 {
-			if (op.Outcome == history.Fail && op.Code == "unauthenticated") || op.Outcome == history.OK || len(hi.Committed[i]) > 0 {
+			if (op.Outcome == history.Fail && op.Code == "unauthenticated") || hi.Admitted(idem, i) {
 				out[i] = checkcore.AuthObservation{
 					Credential:     checkcore.CredentialIncarnation{RoleNames: slices.Clone(op.Request.RoleNames)},
 					CatalogVersion: 0,
@@ -210,7 +210,7 @@ func buildAuthObsState(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIn
 			}
 			continue
 		}
-		out[i] = observeAuthOp(hi, snaps, startIdx, endIdx, lower, upper, i, op, tokName)
+		out[i] = observeAuthOp(hi, idem, snaps, startIdx, endIdx, lower, upper, i, op, tokName)
 	}
 	opAllows := func(opIdx int, _ []authz.RoleName, req authz.RequiredPrivilege) bool {
 		if opIdx < 0 || opIdx >= len(hi.Ops) {
@@ -451,7 +451,7 @@ func obsFromSnapshot(sn authObsSnapshot, obsAt time.Time, op history.Op, tokName
 	}
 }
 
-func observeAuthOp(hi *checkcore.HistoryIndex, snaps []authObsSnapshot, startIdx, endIdx int, lower, upper logentry.LSN, i int, op history.Op, tokName string) checkcore.AuthObservation {
+func observeAuthOp(hi *checkcore.HistoryIndex, idem *checkcore.IdempotencyIndex, snaps []authObsSnapshot, startIdx, endIdx int, lower, upper logentry.LSN, i int, op history.Op, tokName string) checkcore.AuthObservation {
 	lowerTime := hi.LeaderTime[lower]
 	upperTime := hi.LeaderTime[upper]
 	if op.Outcome == history.Fail && op.Code == "unauthenticated" {
@@ -465,7 +465,9 @@ func observeAuthOp(hi *checkcore.HistoryIndex, snaps []authObsSnapshot, startIdx
 				TokenLive:      false,
 			}
 		}
+		reqGen, hasReqGen := op.Request.TokenGen.Get()
 		var expiredObs opt.Val[checkcore.AuthObservation]
+		var rotatedObs opt.Val[checkcore.AuthObservation]
 		for k := startIdx; k <= endIdx; k++ {
 			sn := snaps[k]
 			obsAt := snapObservedAt(hi, sn, upper)
@@ -487,10 +489,22 @@ func observeAuthOp(hi *checkcore.HistoryIndex, snaps []authObsSnapshot, startIdx
 					expiredObs = opt.Some(obsFromSnapshot(sn, intervalEnd, op, tokName, checkcore.PrivilegeAllowed))
 				}
 			}
+			if hasReqGen && uint64(entry.Generation) != uint64(reqGen) && !rotatedObs.IsSome() {
+				rotatedObs = opt.Some(obsFromSnapshot(sn, obsAt, op, tokName, checkcore.PrivilegeAllowed))
+			}
 		}
 		if obs, ok := expiredObs.Get(); ok {
 			return obs
 		}
+		if obs, ok := rotatedObs.Get(); ok {
+			return obs
+		}
+		sn := snaps[endIdx]
+		obsAt := upperTime
+		if obsAt.IsZero() {
+			obsAt = snapObservedAt(hi, sn, upper)
+		}
+		return obsFromSnapshot(sn, obsAt, op, tokName, checkcore.PrivilegeAllowed)
 	}
 	if op.Outcome == history.Fail && op.Code == "permission_denied" {
 		first := max(startIdx, 0)
@@ -524,7 +538,7 @@ func observeAuthOp(hi *checkcore.HistoryIndex, snaps []authObsSnapshot, startIdx
 			return obs
 		}
 	}
-	admitted := op.Outcome == history.OK || len(hi.Committed[i]) > 0
+	admitted := hi.Admitted(idem, i)
 	if admitted {
 		reqGen, hasReqGen := op.Request.TokenGen.Get()
 		var validObs opt.Val[checkcore.AuthObservation]

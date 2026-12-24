@@ -238,7 +238,7 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 		return nil, err
 	}
 	hi.AuthObs = authObs
-	denials := authcheck.CheckWithOpDenials(hi, c.modelView(), &c.findings, opAllows)
+	denials := authcheck.CheckWithOpDenials(hi, c.idem.Index(), c.modelView(), &c.findings, opAllows)
 	checkConsumeAuth(hi, c.idem.Index(), c.consumes, authState, &c.findings)
 	idempotency.CheckKeysWithAuth(hi, c.idem.Index(), c.purgeIndex(), &c.findings, hi.Done(), denials)
 	if err := c.probes.CheckReads(pe); err != nil {

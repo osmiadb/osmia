@@ -492,7 +492,16 @@ func (w opWants) VisitConsumerDeliver(op commitrequest.ConsumerDeliver) error {
 }
 
 func (w opWants) VisitConsumerSettle(op commitrequest.ConsumerSettle) error {
-	wantConsumerSettle(w.l, op)
+	w.l.WantPoint(consumerkey.ConsumerShardMetaKey(op.Consumer))
+	if key, err := consumerkey.ConsumerTenantStatsKey(op.Consumer, op.Tenant); err == nil {
+		w.l.WantPoint(key)
+	}
+	for _, b := range bands {
+		if key, err := consumerkey.ConsumerActiveKey(op.Consumer, op.Tenant, b, op.EventID); err == nil {
+			w.l.WantPoint(key)
+		}
+	}
+	wantCompletedSettle(w.l, op)
 	return nil
 }
 

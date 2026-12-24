@@ -110,30 +110,21 @@ func randomUint64() uint64 {
 	return binary.BigEndian.Uint64(b[:])
 }
 
-// wantConsumerSettle queues the independent point keys read by settle so
-// cold-cache settlements avoid serial preload rounds.
-func wantConsumerSettle(l *kvstage.Loads, op commitrequest.ConsumerSettle) {
-	tenant := op.Tenant
-	l.WantPoint(consumerkey.ConsumerShardMetaKey(op.Consumer))
-	if key, err := consumerkey.ConsumerTenantStatsKey(op.Consumer, tenant); err == nil {
+// wantCompletedSettle queues the 0x26 keys read when recording a SettleAck
+// so cold-cache settlements avoid an extra preload round.
+func wantCompletedSettle(l *kvstage.Loads, op commitrequest.ConsumerSettle) {
+	if op.Action != commitrequest.SettleAck {
+		return
+	}
+	l.WantPoint(consumerkey.CompletedShardCountsKey(op.Consumer))
+	if key, err := consumerkey.CompletedCountsKey(op.Consumer, op.Tenant); err == nil {
 		l.WantPoint(key)
 	}
-	for _, b := range bands {
-		if key, err := consumerkey.ConsumerActiveKey(op.Consumer, tenant, b, op.EventID); err == nil {
-			l.WantPoint(key)
-		}
+	if key, err := consumerkey.CompletedRecordKey(op.Consumer, op.Tenant, op.EventID); err == nil {
+		l.WantPoint(key)
 	}
-	if op.Action == commitrequest.SettleAck {
-		l.WantPoint(consumerkey.CompletedShardCountsKey(op.Consumer))
-		if key, err := consumerkey.CompletedCountsKey(op.Consumer, tenant); err == nil {
-			l.WantPoint(key)
-		}
-		if key, err := consumerkey.CompletedRecordKey(op.Consumer, tenant, op.EventID); err == nil {
-			l.WantPoint(key)
-		}
-		if key, err := consumerkey.CompletedBucketByIDKey(op.Consumer, tenant.Bucket()); err == nil {
-			l.WantPoint(key)
-		}
+	if key, err := consumerkey.CompletedBucketByIDKey(op.Consumer, op.Tenant.Bucket()); err == nil {
+		l.WantPoint(key)
 	}
 }
 

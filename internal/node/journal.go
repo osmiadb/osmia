@@ -264,8 +264,8 @@ func (a *shardApplier) Apply(ticket logentry.Ticket, data []byte) error {
 	n.hooks.onBeforeApply(sh, lsn)
 	pendingBefore := n.checkpointer.Pending()
 	sh.applyMu.Lock()
-	if n.router.stats != nil && decErr == nil {
-		n.router.stats.PreApplyEntry(sh.id, lsn, e.Mutations)
+	if n.stats != nil && decErr == nil {
+		n.stats.PreApplyEntry(sh.id, lsn, e.Mutations)
 	}
 	catalogBefore := sh.machine.CatalogVersion()
 	rangeBefore := sh.machine.RangeDeletes()

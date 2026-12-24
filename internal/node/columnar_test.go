@@ -726,7 +726,7 @@ func TestARewriteLetsGoOfItsOldFileWithNoNewEntry(t *testing.T) {
 	}
 	// Stop periodic statement_stats flushes for the setup SQL so no entry
 	// commits on the shard after the rewrite.
-	if err := c.n.router.stats.CloseShard(sh.id); err != nil {
+	if err := c.n.stats.CloseShard(sh.id); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.vc.Advance(checkpointTime); err != nil {

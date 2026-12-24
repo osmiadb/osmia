@@ -17,7 +17,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
-	"github.com/osmiadb/osmia/internal/node/internal/statstore"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/outbox"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -55,7 +54,6 @@ type nodeRouter struct {
 	byID      map[ids.ShardID]nodeShard
 	mu        sync.RWMutex
 	placement shardmap.Map
-	stats     *statstore.Coordinator
 }
 
 var _ queryprocessor.ShardRouter = (*nodeRouter)(nil)

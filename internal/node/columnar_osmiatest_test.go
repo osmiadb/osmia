@@ -250,7 +250,7 @@ func TestAnInstallDuringACheckpointLetsGoOfItsOldFile(t *testing.T) {
 
 		// Stop periodic statement_stats flushes for the setup SQL so no entry
 		// commits on the shard after the install.
-		if err := c.n.router.stats.CloseShard(sh.id); err != nil {
+		if err := c.n.stats.CloseShard(sh.id); err != nil {
 			t.Fatal(err)
 		}
 		c.n.o.Executor.Resume(background.Maintenance)

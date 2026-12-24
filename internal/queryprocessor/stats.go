@@ -49,12 +49,6 @@ type StatementSample struct {
 	MaxReadRecordBytes   uint64
 }
 
-// SetStatsRecorder installs r on p during node startup, before callers send
-// requests to p. Passing nil disables recording on p.
-func SetStatsRecorder(p *Processor, r StatsRecorder) {
-	p.stats = r
-}
-
 type stmtStats struct {
 	rec  StatsRecorder
 	wall clock.Clock
@@ -88,7 +82,11 @@ func (s stmtStats) build(req *account.Request, parsed *syntax.Parsed, err error,
 			err = h.MapErr(err)
 		}
 	}
-	code, reason, skip := classifyStatementErr(err)
+	var ctxErr error
+	if req != nil {
+		ctxErr = req.Context().Err()
+	}
+	code, reason, skip := classifyStatementErr(err, ctxErr)
 	if skip {
 		return opt.None[StatementSample]()
 	}
@@ -154,11 +152,13 @@ func (s stmtStats) record(req *account.Request, parsed *syntax.Parsed, err error
 	s.emit(s.build(req, parsed, err, elapsed, matched, changed, rowErrors, st, paginated, readOnly, tx))
 }
 
-// classifyStatementErr maps a statement execution outcome to its canonical
-// gRPC status code number and optional error reason. OK always yields a nil
-// reason. Conflicts (commit-time or counter deletion during execution) return
-// skip=true because they are not attributed to one statement.
-func classifyStatementErr(err error) (code uint32, reason opt.Val[string], skip bool) {
+// classifyStatementErr maps a statement execution outcome and request context
+// error to its canonical gRPC status code number and optional error reason,
+// matching the RPC error mapping order (dberr -> DeadlineExceeded -> Canceled
+// -> INTERNAL). OK always yields a nil reason. Conflicts (commit-time or
+// counter deletion during execution) return skip=true because they are not
+// attributed to one statement.
+func classifyStatementErr(err, ctxErr error) (code uint32, reason opt.Val[string], skip bool) {
 	if err == nil {
 		return 0, opt.None[string](), false
 	}
@@ -177,13 +177,13 @@ func classifyStatementErr(err error) (code uint32, reason opt.Val[string], skip 
 		}
 		return code, reason, false
 	}
-	if errors.Is(err, context.Canceled) {
-		return uint32(connect.CodeCanceled), opt.None[string](), false
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctxErr, context.DeadlineExceeded) {
 		return uint32(connect.CodeDeadlineExceeded), opt.None[string](), false
 	}
-	return uint32(connect.CodeUnknown), opt.None[string](), false
+	if errors.Is(err, context.Canceled) || errors.Is(ctxErr, context.Canceled) {
+		return uint32(connect.CodeCanceled), opt.None[string](), false
+	}
+	return uint32(connect.CodeInternal), opt.None[string](), false
 }
 
 type countingRows struct {

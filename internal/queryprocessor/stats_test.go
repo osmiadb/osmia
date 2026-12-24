@@ -1,14 +1,21 @@
 package queryprocessor
 
 import (
+	"context"
+	"crypto/sha256"
+	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect/v2"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -40,9 +47,8 @@ func (discardStatsRows) Row([]types.Value) error     { return nil }
 
 func TestStatsRecorderMappingAndExclusions(t *testing.T) {
 	e := newEnv(t, true)
-	l := e.start(t, clock.Real{})
 	spy := &spyStatsRecorder{}
-	SetStatsRecorder(l, spy)
+	l := e.startWithStats(t, clock.Real{}, spy)
 
 	batch(t, l, step("CREATE TABLE stats_t (id INT64, note STRING, PRIMARY KEY (id))"))
 	batch(t, l, step("INSERT INTO stats_t (id, note) VALUES (1, 'a'), (2, 'b'), (3, 'c')"))
@@ -159,5 +165,138 @@ func TestStatsRecorderMappingAndExclusions(t *testing.T) {
 	}
 	if sawPlainPage && sawSubPage && subPage.MaxScanBytes != plainPage.MaxScanBytes {
 		t.Errorf("subquery MaxScanBytes = %d, want PageScannedBytes == plain %d (not total ScannedBytes)", subPage.MaxScanBytes, plainPage.MaxScanBytes)
+	}
+}
+
+func (s *spyStatsRecorder) reset() {
+	s.mu.Lock()
+	s.samples = nil
+	s.mu.Unlock()
+}
+
+func TestStatsFenceReplayAndInteractiveAdmissionSuppressLeaks(t *testing.T) {
+	spy := &spyStatsRecorder{}
+	l := newEnv(t, true).startWithStats(t, &fixedClock{t0}, spy)
+	batch(t, l, step("CREATE TENANT TYPE tk_string AS STRING"), step("CREATE TABLE r (tn tk_string, k INT64, PRIMARY KEY (k)) TENANT KEY (tn)"))
+	tn, err := tkString(l, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok1 := testFenceToken(t, 1)
+	tok2 := testFenceToken(t, 2)
+	if _, _, err := l.ExecuteBatch(t.Context(), Batch{
+		Tenant: tn,
+		Steps:  []Step{step("FENCE TENANT")},
+		Fence:  tok1,
+		Auth:   DataBatch(internalcap.MintLoopbackDataTx()),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// B-B9: Batch FENCE TENANT FORCE takeover with idempotency key records 1
+	// sample on the first execution and 0 new samples on replay.
+	spy.reset()
+	replayed := false
+	keyHash := sha256.Sum256([]byte("fence-force-replay"))
+	mkKey := func() *Idempotency {
+		return &Idempotency{
+			Key:      "fence-force-replay",
+			TTL:      time.Hour,
+			Hash:     keyHash,
+			Response: func() ([]byte, error) { return []byte("forced"), nil },
+			Replay:   func(b []byte) error { replayed = string(b) == "forced"; return nil },
+		}
+	}
+	tagFirst, _ := ids.ParseTag("fence.force.first")
+	if _, _, err := l.ExecuteBatch(WithRequestTag(t.Context(), opt.Some(tagFirst)), Batch{
+		Tenant: tn,
+		Steps:  []Step{step("FENCE TENANT FORCE")},
+		Fence:  tok2,
+		Key:    mkKey(),
+		Auth:   DataBatch(internalcap.MintLoopbackDataTx()),
+	}); err != nil {
+		t.Fatalf("first FENCE TENANT FORCE failed: %v", err)
+	}
+	if got := spy.all(); len(got) != 1 || got[0].GRPCCode != 0 {
+		t.Fatalf("first FENCE TENANT FORCE samples = %+v, want 1 OK sample", got)
+	}
+
+	spy.reset()
+	tagReplay, _ := ids.ParseTag("fence.force.replay")
+	if _, _, err := l.ExecuteBatch(WithRequestTag(t.Context(), opt.Some(tagReplay)), Batch{
+		Tenant: tn,
+		Steps:  []Step{step("FENCE TENANT FORCE")},
+		Fence:  tok2,
+		Key:    mkKey(),
+		Auth:   DataBatch(internalcap.MintLoopbackDataTx()),
+	}); err != nil || !replayed {
+		t.Fatalf("replay FENCE TENANT FORCE = (replayed=%v, err=%v), want (true, nil)", replayed, err)
+	}
+	if got := spy.all(); len(got) != 0 {
+		t.Fatalf("replayed FENCE TENANT FORCE leaked samples: %+v", got)
+	}
+
+	// B-B10: Interactive deferred FENCE TENANT REPLACE with mismatched fence ID
+	// fails with TENANT_FENCED in hooks.After and must record 0 samples.
+	spy.reset()
+	tagReplace, _ := ids.ParseTag("fence.replace.bad")
+	err = l.Transaction(WithRequestTag(t.Context(), opt.Some(tagReplace)), Begin{
+		Tenant: tn,
+		Fence:  tok1,
+		Tag:    opt.Some(tagReplace),
+		Cap:    internalcap.MintLoopbackDataTx(),
+	}, func(tx *Interactive) (End, error) {
+		_, e := tx.Execute(step("FENCE TENANT REPLACE CAST('ffffffff-ffff-7fff-bfff-ffffffffffff' AS UUID)"))
+		return Rollback, e
+	})
+	wantReason(t, "interactive FENCE TENANT REPLACE wrong id", err, reasons.TenantFenced)
+	if got := spy.all(); len(got) != 0 {
+		t.Fatalf("rejected interactive FENCE TENANT REPLACE leaked samples: %+v", got)
+	}
+
+	// B-B11: Interactive statically known FENCE TENANT rejected with
+	// TENANT_FENCED during pre-execution admission must record 0 samples.
+	spy.reset()
+	tagReady, _ := ids.ParseTag("fence.ready.rejected")
+	err = l.Transaction(WithRequestTag(t.Context(), opt.Some(tagReady)), Begin{
+		Tenant: tn,
+		Fence:  tok1,
+		Tag:    opt.Some(tagReady),
+		Cap:    internalcap.MintLoopbackDataTx(),
+	}, func(tx *Interactive) (End, error) {
+		_, e := tx.Execute(step("FENCE TENANT"))
+		return Rollback, e
+	})
+	wantReason(t, "interactive FENCE TENANT rejected", err, reasons.TenantFenced)
+	if got := spy.all(); len(got) != 0 {
+		t.Fatalf("rejected interactive FENCE TENANT leaked samples: %+v", got)
+	}
+}
+
+func TestClassifyStatementErrParity(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		ctxErr   error
+		wantCode uint32
+		wantRs   opt.Val[string]
+		wantSkip bool
+	}{
+		{name: "ok", err: nil, ctxErr: nil, wantCode: 0, wantRs: opt.None[string](), wantSkip: false},
+		{name: "conflict", err: errConflict, ctxErr: nil, wantCode: 0, wantRs: opt.None[string](), wantSkip: true},
+		{name: "counter_deleted", err: commitrequest.CounterDeleted{}, ctxErr: nil, wantCode: 0, wantRs: opt.None[string](), wantSkip: true},
+		{name: "dberr", err: dberr.New(reasons.ObjectNotFound, "missing"), ctxErr: context.Canceled, wantCode: uint32(connect.CodeNotFound), wantRs: opt.Some(reasons.ObjectNotFound.Reason()), wantSkip: false},
+		{name: "ctx_deadline_wins", err: errors.New("boom"), ctxErr: context.DeadlineExceeded, wantCode: uint32(connect.CodeDeadlineExceeded), wantRs: opt.None[string](), wantSkip: false},
+		{name: "ctx_canceled", err: errors.New("boom"), ctxErr: context.Canceled, wantCode: uint32(connect.CodeCanceled), wantRs: opt.None[string](), wantSkip: false},
+		{name: "err_deadline_before_ctx_canceled", err: context.DeadlineExceeded, ctxErr: context.Canceled, wantCode: uint32(connect.CodeDeadlineExceeded), wantRs: opt.None[string](), wantSkip: false},
+		{name: "err_canceled", err: context.Canceled, ctxErr: nil, wantCode: uint32(connect.CodeCanceled), wantRs: opt.None[string](), wantSkip: false},
+		{name: "fallback_internal", err: errors.New("unexpected bug"), ctxErr: nil, wantCode: uint32(connect.CodeInternal), wantRs: opt.None[string](), wantSkip: false},
+	}
+	for _, tc := range cases {
+		code, rs, skip := classifyStatementErr(tc.err, tc.ctxErr)
+		if code != tc.wantCode || rs != tc.wantRs || skip != tc.wantSkip {
+			t.Errorf("%s: got (code=%d, reason=%+v, skip=%v), want (code=%d, reason=%+v, skip=%v)",
+				tc.name, code, rs, skip, tc.wantCode, tc.wantRs, tc.wantSkip)
+		}
 	}
 }

@@ -368,7 +368,6 @@ func (p *Processor) admitBatch(ctx context.Context, tx *txn.Tx, b *batchRun) (fi
 	if err != nil {
 		return nil, firstStepAuth{}, false, p.fenceError(tn, err)
 	}
-	stmtStatsOf(p).emit(firstAuth.sample)
 	if v, isValid := pk.(peekValid); isValid {
 		if !v.sameRequest {
 			if b.runs > 0 {

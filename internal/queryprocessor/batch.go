@@ -923,6 +923,7 @@ func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead 
 			h.SetStatement(shape.Statement, shape.Truncated)
 		}
 		if i == 0 && first != nil {
+			ss.emit(firstAuth.sample)
 			b.privs = append(b.privs, firstAuth.privs...)
 			if firstAuth.nonLifecycle {
 				b.nonLifecycle = true

@@ -170,7 +170,9 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		RefStepMax:    n.ref.StepBytesMax,
 		DataShards:    dataMachines,
 	})
-	n.router.stats = newStatsCoordinator(n)
+	n.stats = newStatsCoordinator(n)
+	n.diskMon.OnEnter(n.stats.OnDiskFullEntered)
+	n.diskMon.OnRecover(n.stats.OnDiskFullRecovered)
 	n.consumers = delivery.New(delivery.Config{
 		Shards:        newDeliveryAccess(n),
 		Executor:      o.Executor,
@@ -419,7 +421,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		o.Metrics.ObserveColumnar(n.columnar.Metrics)
 		o.Metrics.ObserveBackup(n.metricsCol.Backup)
 		metrics.ObserveWatches(o.Metrics, n.watches.MetricsSnapshot)
-		metrics.ObserveStatementStats(o.Metrics, n.router.stats.Metrics)
+		metrics.ObserveStatementStats(o.Metrics, n.stats.Metrics)
 		registerFree := !o.InMemory && n.diskMon.FreeBytes().IsSome()
 		if err := o.Metrics.ObserveDisk(registerFree, func() metrics.Disk {
 			sn := n.diskMon.Snapshot()
@@ -486,7 +488,7 @@ func (n *Node) server() sysview.Server {
 		ConsumerWorkers:       n.consumers.Workers,
 		OutboxLastError:       n.outbox.LastError,
 		TokenLastUsed:         n.tokenUsage.LastUsed,
-		StatementStatsStreams: n.router.stats.OpenStreams,
+		StatementStatsStreams: n.stats.OpenStreams,
 		TokenIssuerStats: func() []sysview.TokenIssuerStat {
 			stats := n.jwks.Stats(nodeID)
 			out := make([]sysview.TokenIssuerStat, len(stats))

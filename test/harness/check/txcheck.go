@@ -529,7 +529,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		if len(ch.Stats) > 0 && ch.HasNonStatsEffects() {
 			c.findings.AddViolation("TX-2", "the committed entry at LSN %d has no marker, and mixes %d stats mutations with non-stats mutations", cm.LSN, len(ch.Stats))
 		}
-		if len(ch.Completed) > 0 && !allDroppedCompletedRanges(ch.Completed, ch.DroppedObjects) {
+		if len(ch.Completed) > 0 && !authorizedMarkerlessCompleted(ch) {
 			c.findings.AddViolation("TX-2", "the committed entry at LSN %d has no marker, and has %d completed_event mutations outside dropped objects", cm.LSN, len(ch.Completed))
 		}
 		if err := idempotency.CheckRecords(c.ops, c.idem.Index(), &c.findings, cm.LSN, -1, ch.Records, ch.RecordDeletes); err != nil {

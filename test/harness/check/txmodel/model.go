@@ -49,11 +49,16 @@ type Model struct {
 	catalogs map[logentry.LSN]*sqlmodel.Catalog
 	// fwdChunks holds the committed 0x00 forward bitmap chunk bytes by raw key.
 	fwdChunks map[string][]byte
-	// streams holds the object ID of the Stream of each name of the
-	// namespace public, and streamDefs holds the latest committed Stream
-	// descriptor for each Stream object ID.
+	// streams holds the object ID of each Stream and Queue name of the
+	// namespace public, streamDefs holds the latest committed Stream
+	// descriptor, and queues holds the latest committed Queue descriptor.
 	streams    map[string]catalog.ObjectID
 	streamDefs map[catalog.ObjectID]*catalog.Stream
+	queues     map[catalog.ObjectID]*catalog.Queue
+	// consumers holds the object ID of each Consumer name of the namespace
+	// public, and consumerDefs holds the latest committed Consumer descriptor.
+	consumers    map[string]catalog.ObjectID
+	consumerDefs map[catalog.ObjectID]*catalog.Consumer
 	// schedules holds the object ID of the Schedule of each name of the
 	// namespace public.
 	schedules map[string]catalog.ObjectID
@@ -148,31 +153,34 @@ func (v *TableVersion) rowsOf(layout sqlmodel.TenantLayout, tn string) []sqlmode
 // NewModel returns an empty Model under layout.
 func NewModel(layout sqlmodel.TenantLayout) *Model {
 	return &Model{
-		layout:      layout,
-		tables:      map[catalog.ObjectID]*catalog.Table{},
-		names:       map[string]catalog.ObjectID{},
-		types:       map[catalog.ObjectID]*catalog.NominalType{},
-		typeNames:   map[string]catalog.ObjectID{},
-		rows:        map[catalog.ObjectID]map[string]StoredRow{},
-		keys:        map[catalog.ObjectID]map[string]string{},
-		versions:    map[string][]*TableVersion{},
-		catalogs:    map[logentry.LSN]*sqlmodel.Catalog{},
-		fwdChunks:   map[string][]byte{},
-		streams:     map[string]catalog.ObjectID{},
-		streamDefs:  map[catalog.ObjectID]*catalog.Stream{},
-		schedules:   map[string]catalog.ObjectID{},
-		roles:       map[string]catalog.RoleRecord{},
-		grants:      map[authGrantEntry]bool{},
-		tokens:      map[ids.ObjectID]catalog.TokenRecord{},
-		tokenIDs:    map[string]ids.ObjectID{},
-		tokenHashes: map[[32]byte]ids.ObjectID{},
-		issuers:     map[ids.ObjectID]catalog.TokenIssuerRecord{},
-		issuerIDs:   map[string]ids.ObjectID{},
-		renames:     nil,
-		linkedTo:    map[catalog.ObjectID]map[catalog.ObjectID]bool{},
-		named:       map[catalog.ObjectID]map[string]bool{},
-		ids:         map[string]map[catalog.ObjectID]bool{},
-		cat:         sqlmodel.NewCatalog(layout),
+		layout:       layout,
+		tables:       map[catalog.ObjectID]*catalog.Table{},
+		names:        map[string]catalog.ObjectID{},
+		types:        map[catalog.ObjectID]*catalog.NominalType{},
+		typeNames:    map[string]catalog.ObjectID{},
+		rows:         map[catalog.ObjectID]map[string]StoredRow{},
+		keys:         map[catalog.ObjectID]map[string]string{},
+		versions:     map[string][]*TableVersion{},
+		catalogs:     map[logentry.LSN]*sqlmodel.Catalog{},
+		fwdChunks:    map[string][]byte{},
+		streams:      map[string]catalog.ObjectID{},
+		streamDefs:   map[catalog.ObjectID]*catalog.Stream{},
+		queues:       map[catalog.ObjectID]*catalog.Queue{},
+		consumers:    map[string]catalog.ObjectID{},
+		consumerDefs: map[catalog.ObjectID]*catalog.Consumer{},
+		schedules:    map[string]catalog.ObjectID{},
+		roles:        map[string]catalog.RoleRecord{},
+		grants:       map[authGrantEntry]bool{},
+		tokens:       map[ids.ObjectID]catalog.TokenRecord{},
+		tokenIDs:     map[string]ids.ObjectID{},
+		tokenHashes:  map[[32]byte]ids.ObjectID{},
+		issuers:      map[ids.ObjectID]catalog.TokenIssuerRecord{},
+		issuerIDs:    map[string]ids.ObjectID{},
+		renames:      nil,
+		linkedTo:     map[catalog.ObjectID]map[catalog.ObjectID]bool{},
+		named:        map[catalog.ObjectID]map[string]bool{},
+		ids:          map[string]map[catalog.ObjectID]bool{},
+		cat:          sqlmodel.NewCatalog(layout),
 	}
 }
 
@@ -750,6 +758,33 @@ func (ch *EntryChanges) HasNonStatsEffects() bool {
 		len(ch.Records) > 0 || len(ch.RecordDeletes) > 0
 }
 
+// HasNonConsumerUpkeepEffects reports whether ch mutated any key or stream
+// outside completed_event (0x26), consumer_state (0x0b), schedule_state (0x1d),
+// and non-append, non-drop stream mutations (such as freeing positions during
+// DLQ expiry).
+func (ch *EntryChanges) HasNonConsumerUpkeepEffects() bool {
+	if len(ch.Names) > 0 || len(ch.Tables) > 0 || len(ch.Types) > 0 || len(ch.TypeNames) > 0 || ch.Counter || ch.System ||
+		len(ch.Puts) > 0 || len(ch.Orphans) > 0 || len(ch.Deletes) > 0 || len(ch.DroppedObjects) > 0 ||
+		len(ch.Ranges) > 0 || len(ch.Entries) > 0 ||
+		len(ch.Counters) > 0 || len(ch.RowIDCounters) > 0 || len(ch.Other) > 0 ||
+		len(ch.Streams) > 0 || len(ch.StreamNames) > 0 || len(ch.Queues) > 0 ||
+		len(ch.Consumers) > 0 || len(ch.ConsumerNames) > 0 || len(ch.Fences) > 0 ||
+		len(ch.Schedules) > 0 || len(ch.ScheduleNames) > 0 ||
+		len(ch.Outbox) > 0 || len(ch.Stats) > 0 || len(ch.Auth) > 0 ||
+		len(ch.Records) > 0 || len(ch.RecordDeletes) > 0 {
+		return true
+	}
+	return slices.ContainsFunc(ch.Events, func(m logentry.Mutation) bool {
+		switch m := m.(type) {
+		case logentry.StreamAppend, logentry.TableDeleteRange:
+			return true
+		case logentry.StreamDelete:
+			return m.Drop
+		}
+		return false
+	})
+}
+
 // Apply applies the changes ch of the entry at lsn to m, records eventRenames
 // from evolved Streams/Queues, and adds a version of each name that the
 // changes change. The ranges come first, as in the entry, and then the
@@ -805,6 +840,7 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 			if ns == catalog.PublicID {
 				delete(m.streams, name)
 				delete(m.typeNames, name)
+				delete(m.consumers, name)
 				delete(m.schedules, name)
 			}
 		case bytes.HasPrefix(key, keys.Descriptor.Tag()):
@@ -815,6 +851,8 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 			delete(m.tables, id)
 			delete(m.types, id)
 			delete(m.streamDefs, id)
+			delete(m.queues, id)
+			delete(m.consumerDefs, id)
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(ch.Types)) {
@@ -861,8 +899,17 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 	for _, id := range slices.Sorted(maps.Keys(ch.Streams)) {
 		m.streamDefs[id] = ch.Streams[id]
 	}
+	for _, id := range slices.Sorted(maps.Keys(ch.Queues)) {
+		m.queues[id] = ch.Queues[id]
+	}
 	for _, name := range slices.Sorted(maps.Keys(ch.StreamNames)) {
 		m.streams[name] = ch.StreamNames[name]
+	}
+	for _, id := range slices.Sorted(maps.Keys(ch.Consumers)) {
+		m.consumerDefs[id] = ch.Consumers[id]
+	}
+	for _, name := range slices.Sorted(maps.Keys(ch.ConsumerNames)) {
+		m.consumers[name] = ch.ConsumerNames[name]
 	}
 	for _, aw := range ch.Auth {
 		m.applyAuthWrite(aw)

@@ -32,16 +32,26 @@ func scheduleSettings(d *catalog.Schedule, settings []*syntax.Setting) error {
 			d.TimeZone = text
 		case "max_size":
 			d.MaxSizeBytes, err = sizeOfText(text)
-		case "ack_wait", "retry_delay_min", "retry_delay_max":
+		case "completed_max_size":
+			var sz uint64
+			sz, err = sizeOfText(text)
+			if err == nil {
+				d.CompletedMaxSize = opt.Some(sz)
+			}
+		case "ack_wait", "retry_delay_min", "retry_delay_max", "completed_max_age":
 			var iv timeval.Interval
 			iv, err = timeval.ParseInterval(text)
-			switch name {
-			case "ack_wait":
-				d.AckWait = ids.DurationMicros(iv.Micros())
-			case "retry_delay_min":
-				d.RetryDelayMin = ids.DurationMicros(iv.Micros())
-			default:
-				d.RetryDelayMax = ids.DurationMicros(iv.Micros())
+			if err == nil {
+				switch name {
+				case "ack_wait":
+					d.AckWait = ids.DurationMicros(iv.Micros())
+				case "retry_delay_min":
+					d.RetryDelayMin = ids.DurationMicros(iv.Micros())
+				case "retry_delay_max":
+					d.RetryDelayMax = ids.DurationMicros(iv.Micros())
+				default:
+					d.CompletedMaxAge = opt.Some(ids.DurationMicros(iv.Micros()))
+				}
 			}
 		case "max_inflight", "max_deliver", "max_defer":
 			var n uint64
@@ -71,10 +81,16 @@ func sizeOfText(text string) (uint64, error) {
 		return 0, err
 	}
 	switch unit {
+	case "B":
+		return n, nil
 	case "KiB":
 		return n << 10, nil
 	case "MiB":
 		return n << 20, nil
+	case "GiB":
+		return n << 30, nil
+	case "TiB":
+		return n << 40, nil
 	}
 	return 0, fmt.Errorf("the unit %q", unit)
 }
@@ -85,6 +101,7 @@ func defaultSchedule(id catalog.ObjectID) *catalog.Schedule {
 		DeliveryPolicy: catalog.DeliveryPolicy{
 			MaxInflight: opt.Some[uint64](1), AckWait: workload.Micros(5 * time.Minute), MaxDeliver: 5, MaxDefer: 100,
 			RetryDelayMin: workload.Micros(5 * time.Second), RetryDelayMax: workload.Micros(5 * time.Minute),
+			CompletedMaxAge: opt.Some(catalog.ScheduleCompletedMaxAgeDefaultMicros), CompletedMaxSize: opt.Some(catalog.CompletedMaxSizeDefaultBytes),
 		},
 	}
 }

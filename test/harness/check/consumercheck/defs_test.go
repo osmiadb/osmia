@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -81,11 +82,24 @@ func TestCheckDefsValidatesCreateAlterAndAttaches(t *testing.T) {
 		t.Fatalf("wrong stream violations = %v, want TX-2", vs)
 	}
 
-	// Create with mismatched definition.
+	// Create with mismatched definition (including completed_max_age / completed_max_size).
+	if spec.Def.CompletedMaxAge != opt.Some(catalog.ConsumerCompletedMaxAgeDefaultMicros) || spec.Def.CompletedMaxSize != opt.Some(catalog.CompletedMaxSizeDefaultBytes) {
+		t.Fatalf("ConsumerSpec completed defaults = (%+v, %+v), want (%d, %d)", spec.Def.CompletedMaxAge, spec.Def.CompletedMaxSize, catalog.ConsumerCompletedMaxAgeDefaultMicros, catalog.CompletedMaxSizeDefaultBytes)
+	}
 	badDef := wantDef()
 	badDef.MaxDeliver++
 	if vs := run(cc, map[string]*syntax.CreateConsumer{spec.Name: createStmt}, nil, map[string]catalog.ObjectID{spec.Name: cid}, map[catalog.ObjectID]*catalog.Consumer{cid: badDef}, map[string]catalog.ObjectID{spec.Stream: sid}); !slices.ContainsFunc(vs, func(s string) bool { return strings.Contains(s, "with the definition") }) {
 		t.Fatalf("bad create def violations = %v, want TX-2", vs)
+	}
+	badAge := wantDef()
+	badAge.CompletedMaxAge = opt.Some[ids.DurationMicros](0)
+	if vs := run(cc, map[string]*syntax.CreateConsumer{spec.Name: createStmt}, nil, map[string]catalog.ObjectID{spec.Name: cid}, map[catalog.ObjectID]*catalog.Consumer{cid: badAge}, map[string]catalog.ObjectID{spec.Stream: sid}); !slices.ContainsFunc(vs, func(s string) bool { return strings.Contains(s, "with the definition") }) {
+		t.Fatalf("bad completed_max_age create def violations = %v, want TX-2", vs)
+	}
+	badSize := wantDef()
+	badSize.CompletedMaxSize = opt.Some[uint64](catalog.CompletedMaxSizeMinBytes)
+	if vs := run(cc, map[string]*syntax.CreateConsumer{spec.Name: createStmt}, nil, map[string]catalog.ObjectID{spec.Name: cid}, map[catalog.ObjectID]*catalog.Consumer{cid: badSize}, map[string]catalog.ObjectID{spec.Stream: sid}); !slices.ContainsFunc(vs, func(s string) bool { return strings.Contains(s, "with the definition") }) {
+		t.Fatalf("bad completed_max_size create def violations = %v, want TX-2", vs)
 	}
 
 	// Clean alter, mismatched alter, and unexpected write.

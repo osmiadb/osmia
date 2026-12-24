@@ -9,12 +9,14 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -238,6 +240,532 @@ func TestTxCheckStatsAndCompletedMarkerlessRules(t *testing.T) {
 			t.Fatalf("mismatched completed_event drop range reported %v, want TX-2 completed_event violation", vs)
 		}
 	})
+
+	tnA := keyspace.ForTenant(ids.TenantTypeID(sqlmodel.TenantType), "tenant-a")
+	evID := [16]byte{1}
+	cstateKey42, err := consumerkey.ConsumerActiveKey(42, tnA, consumerkey.BandInStream, evID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cstateKey99, err := consumerkey.ConsumerActiveKey(99, tnA, consumerkey.BandInStream, evID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completedRec42, err := consumerkey.CompletedRecordKey(42, tnA, evID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completedRec99, err := consumerkey.CompletedRecordKey(99, tnA, evID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completedRecVal, err := consumerkey.EncodeCompletedRecord(consumerkey.CompletedRecord{
+		Seq: 1, CompletedAt: ids.EpochMicros(100), Outcome: consumerkey.CompletedOutcomeMaxDeliver,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	completedTime42, err := consumerkey.CompletedByTimeKey(42, tnA, ids.EpochMicros(100), evID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	malformedCompleted := []byte{keys.CompletedEvent.Tag()[0], 0x01}
+
+	validStreamEv, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: evID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("markerless pure completed_event expiry allowed", func(t *testing.T) {
+		expire := mustEncodeEntry(t, 1,
+			logentry.TablePut{Key: completedKey, Value: completedVal},
+			logentry.TableDelete{Key: completedRec42},
+			logentry.TableDelete{Key: completedTime42},
+		)
+		vs, err := CheckTransactions(nil, []history.Commit{expire})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(vs) != 0 {
+			t.Fatalf("pure markerless completed_event expiry reported %v, want none", vs)
+		}
+	})
+
+	t.Run("markerless consumer expire with matching cstate and freePos allowed", func(t *testing.T) {
+		expire := mustEncodeEntry(t, 1,
+			logentry.TableDelete{Key: cstateKey42},
+			logentry.TablePut{Key: streamkey.ScheduleStateKey(42), Value: streamkey.EncodeScheduleState(streamkey.ScheduleState{})},
+			logentry.StreamDelete{Stream: 10, Ranges: []logentry.StreamPosRange{{Start: 1, End: 2}}},
+			logentry.TablePut{Key: completedKey, Value: completedVal},
+			logentry.TablePut{Key: completedRec42, Value: completedRecVal},
+		)
+		vs, err := CheckTransactions(nil, []history.Commit{expire})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.ContainsFunc(vs, func(v history.Violation) bool {
+			return strings.Contains(v.Message, "completed_event")
+		}) {
+			t.Fatalf("authorized ConsumerExpire reported %v, want no completed_event violation", vs)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		muts []logentry.Mutation
+	}{
+		{
+			name: "mismatched cstate object ID",
+			muts: []logentry.Mutation{
+				logentry.TableDelete{Key: cstateKey99},
+				logentry.TablePut{Key: completedKey, Value: completedVal},
+			},
+		},
+		{
+			name: "mismatched schedule_state object ID",
+			muts: []logentry.Mutation{
+				logentry.TableDelete{Key: cstateKey42},
+				logentry.TablePut{Key: streamkey.ScheduleStateKey(99), Value: streamkey.EncodeScheduleState(streamkey.ScheduleState{})},
+				logentry.TablePut{Key: completedKey, Value: completedVal},
+			},
+		},
+		{
+			name: "two completed_event object IDs",
+			muts: []logentry.Mutation{
+				logentry.TablePut{Key: completedKey, Value: completedVal},
+				logentry.TablePut{Key: completedRec99, Value: completedRecVal},
+			},
+		},
+		{
+			name: "mixed with stats",
+			muts: []logentry.Mutation{
+				logentry.TablePut{Key: stmtKey, Value: stmtVal},
+				logentry.TablePut{Key: completedKey, Value: completedVal},
+			},
+		},
+		{
+			name: "mixed with cluster state",
+			muts: []logentry.Mutation{
+				logentry.TablePut{Key: keys.ClusterState.Tag(), Value: []byte("x")},
+				logentry.TablePut{Key: completedKey, Value: completedVal},
+			},
+		},
+		{
+			name: "pure expiry writing new record without cstate",
+			muts: []logentry.Mutation{
+				logentry.TablePut{Key: completedKey, Value: completedVal},
+				logentry.TableDelete{Key: completedRec42},
+				logentry.TablePut{Key: completedRec42, Value: completedRecVal},
+			},
+		},
+		{
+			name: "mixed with stream append",
+			muts: []logentry.Mutation{
+				logentry.StreamAppend{Stream: 10, Events: [][]byte{validStreamEv}},
+				logentry.TablePut{Key: completedKey, Value: completedVal},
+			},
+		},
+		{
+			name: "mixed with stream drop",
+			muts: []logentry.Mutation{
+				logentry.StreamDelete{Stream: 10, Drop: true},
+				logentry.TablePut{Key: completedKey, Value: completedVal},
+			},
+		},
+		{
+			name: "malformed completed_event key",
+			muts: []logentry.Mutation{
+				logentry.TablePut{Key: malformedCompleted, Value: completedVal},
+			},
+		},
+		{
+			name: "unmatched completed_event range",
+			muts: []logentry.Mutation{
+				logentry.TableDeleteRange{Lower: dropSpan.Start, Upper: dropSpan.End},
+			},
+		},
+	} {
+		t.Run("markerless rejected/"+tc.name, func(t *testing.T) {
+			vs, err := CheckTransactions(nil, []history.Commit{mustEncodeEntry(t, 1, tc.muts...)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.ContainsFunc(vs, func(v history.Violation) bool {
+				return v.Invariant == "TX-2" && strings.Contains(v.Message, "completed_event")
+			}) {
+				t.Fatalf("markerless %s reported %v, want TX-2 completed_event violation", tc.name, vs)
+			}
+		})
+	}
+}
+
+func TestTxModelCompletedEventAuthorization(t *testing.T) {
+	layout := sqlmodel.DefaultTenantLayout()
+	typeID := ids.TenantTypeID(sqlmodel.TenantType)
+	tnA := layout.Keyspace("tenant-a")
+	tnB := layout.Keyspace("tenant-b")
+	if tnA.Bucket() == tnB.Bucket() {
+		// Pick a distinct bucket deterministically for bucket-isolation assertions.
+		for i := range 200 {
+			cand := layout.Keyspace("other-" + strings.Repeat("x", i%5) + string(rune('a'+i%26)) + string(rune('0'+i/26)))
+			if cand.Bucket() != tnA.Bucket() {
+				tnB = cand
+				break
+			}
+		}
+	}
+	const (
+		streamID  catalog.ObjectID = 10
+		consID    catalog.ObjectID = 11
+		otherCons catalog.ObjectID = 12
+		queueID   catalog.ObjectID = 13
+		gqueueID  catalog.ObjectID = 14
+		schedID   catalog.ObjectID = 15
+		orgStream catalog.ObjectID = 16
+		orgCons   catalog.ObjectID = 17
+		otherType ids.TenantTypeID = 999
+	)
+	m := txmodel.NewModel(layout)
+	initCh := txmodel.NewEntryChanges()
+	initCh.StreamNames["s_ten"] = streamID
+	initCh.Streams[streamID] = &catalog.Stream{
+		ID:     streamID,
+		OnFull: catalog.OnFullReject,
+		Schema: catalog.EventSchema{
+			Columns:      []catalog.Column{catalog.NewColumn(1, mustValidName(t, "g"), types.Of(types.Int64))},
+			TenantColumn: 1,
+			TenantType:   typeID,
+		},
+		Consumers: []catalog.AttachedConsumer{{ID: consID, Name: "c_ten", Schema: "public"}},
+	}
+	initCh.ConsumerNames["c_ten"] = consID
+	initCh.Consumers[consID] = &catalog.Consumer{ID: consID, Stream: streamID, StreamSchema: "public", StreamName: "s_ten", Start: catalog.StartEarliest{}}
+	initCh.ConsumerNames["c_other"] = otherCons
+	initCh.Consumers[otherCons] = &catalog.Consumer{ID: otherCons, Stream: streamID, StreamSchema: "public", StreamName: "s_ten", Start: catalog.StartEarliest{}}
+	initCh.StreamNames["q_ten"] = queueID
+	initCh.Queues[queueID] = &catalog.Queue{
+		ID: queueID,
+		Schema: catalog.EventSchema{
+			Columns:      []catalog.Column{catalog.NewColumn(1, mustValidName(t, "g"), types.Of(types.Int64))},
+			TenantColumn: 1,
+			TenantType:   typeID,
+		},
+	}
+	initCh.StreamNames["q_glob"] = gqueueID
+	initCh.Queues[gqueueID] = &catalog.Queue{ID: gqueueID}
+	initCh.ScheduleNames["sch"] = schedID
+	initCh.Schedules[schedID] = &catalog.Schedule{ID: schedID}
+	initCh.StreamNames["s_org"] = orgStream
+	initCh.Streams[orgStream] = &catalog.Stream{
+		ID:     orgStream,
+		OnFull: catalog.OnFullReject,
+		Schema: catalog.EventSchema{
+			Columns:      []catalog.Column{catalog.NewColumn(1, mustValidName(t, "g"), types.Of(types.Int64))},
+			TenantColumn: 1,
+			TenantType:   otherType,
+		},
+		Consumers: []catalog.AttachedConsumer{{ID: orgCons, Name: "c_org", Schema: "public"}},
+	}
+	initCh.ConsumerNames["c_org"] = orgCons
+	initCh.Consumers[orgCons] = &catalog.Consumer{ID: orgCons, Stream: orgStream, StreamSchema: "public", StreamName: "s_org", Start: catalog.StartEarliest{}}
+	if err := m.Apply(1, initCh, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	evID := [16]byte{5}
+	mustKey := func(k []byte, err error) []byte {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	mustSpan := func(sp keyspace.Span, err error) logentry.TableDeleteRange {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End}
+	}
+	groupRange := func(id catalog.ObjectID) logentry.TableDeleteRange {
+		sp := consumerkey.CompletedEventGroupSpan(ids.ObjectID(id))
+		return logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End}
+	}
+	runCheck := func(sql, tenant string, base func(*txmodel.EntryChanges), completed ...logentry.Mutation) []string {
+		t.Helper()
+		p, err := syntax.Parse(sql)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", sql, err)
+		}
+		b := txmodel.NewBatchRun(txmodel.BatchRunConfig{
+			Model:        m,
+			Changes:      txmodel.NewEntryChanges(),
+			EventHist:    nil,
+			Tenant:       tenant,
+			SharedTables: nil,
+			IDs:          nil,
+			Numbers:      nil,
+			Recorded:     nil,
+			MissingName:  nil,
+			EmitFails:    nil,
+			EmitResult:   nil,
+			DLQFails:     nil,
+		})
+		if _, err := b.Run(p.Statement, nil); err != nil {
+			t.Fatalf("Run(%q): %v", sql, err)
+		}
+		ch := txmodel.NewEntryChanges()
+		if base != nil {
+			base(ch)
+		}
+		ch.Completed = completed
+		var got []string
+		txmodel.CheckRowWrites(b, ch, func(inv, format string, _ ...any) {
+			got = append(got, inv+":"+format)
+		})
+		return got
+	}
+
+	// Settlement puts/deletes allowed ONLY on the settled target object (and
+	// inline eviction may delete another tenant's 0x02/0x03 or update its 0x01).
+	for _, tc := range []struct {
+		sql    string
+		target ids.ObjectID
+		tn     keyspace.Tenant
+		tenant string
+	}{
+		{"ACK ON c_ten 'r'", ids.ObjectID(consID), tnA, "tenant-a"},
+		{"NAK ON c_ten 'r'", ids.ObjectID(consID), tnA, "tenant-a"},
+		{"DEFER ON q_ten 'r' DELAY '1 second'", ids.ObjectID(queueID), tnA, "tenant-a"},
+		{"TERM ON sch 'r'", ids.ObjectID(schedID), keyspace.NoTenant(), ""},
+	} {
+		t.Run("settle_ok/"+tc.sql, func(t *testing.T) {
+			muts := []logentry.Mutation{
+				logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(tc.target)},
+				logentry.TablePut{Key: mustKey(consumerkey.CompletedBucketAgeKey(tc.target, 10, tc.tn.Bucket()))},
+				logentry.TablePut{Key: mustKey(consumerkey.CompletedBucketByIDKey(tc.target, tc.tn.Bucket()))},
+				logentry.TablePut{Key: mustKey(consumerkey.CompletedCountsKey(tc.target, tc.tn))},
+				logentry.TablePut{Key: mustKey(consumerkey.CompletedRecordKey(tc.target, tc.tn, evID))},
+				logentry.TablePut{Key: mustKey(consumerkey.CompletedByTimeKey(tc.target, tc.tn, 10, evID))},
+			}
+			if tc.tn.HasTenant() {
+				// Inline completed_max_size eviction of another tenant's oldest record.
+				muts = append(muts,
+					logentry.TablePut{Key: mustKey(consumerkey.CompletedCountsKey(tc.target, tnB))},
+					logentry.TableDelete{Key: mustKey(consumerkey.CompletedRecordKey(tc.target, tnB, evID))},
+					logentry.TableDelete{Key: mustKey(consumerkey.CompletedByTimeKey(tc.target, tnB, 1, evID))},
+					logentry.TableDelete{Key: mustKey(consumerkey.CompletedBucketAgeKey(tc.target, 1, tnB.Bucket()))},
+					logentry.TableDelete{Key: mustKey(consumerkey.CompletedBucketByIDKey(tc.target, tnB.Bucket()))},
+				)
+			}
+			if vs := runCheck(tc.sql, tc.tenant, nil, muts...); len(vs) != 0 {
+				t.Fatalf("%s reported %v, want none", tc.sql, vs)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		sql    string
+		tenant string
+		mut    logentry.Mutation
+	}{
+		{"select_put", "SELECT 1", "tenant-a", logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(consID))}},
+		{"redrive_put", "REDRIVE FROM dead_letters(c_ten) LIMIT 1", "tenant-a", logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(consID))}},
+		{"seek_put", "SEEK CONSUMER c_ten TO EARLIEST", "tenant-a", logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(consID))}},
+		{"settle_wrong_object_put", "ACK ON c_ten 'r'", "tenant-a", logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(otherCons))}},
+		{"settle_wrong_object_del", "TERM ON c_ten 'r'", "tenant-a", logentry.TableDelete{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(queueID))}},
+		{"settle_other_tenant_record_put", "ACK ON c_ten 'r'", "tenant-a", logentry.TablePut{Key: mustKey(consumerkey.CompletedRecordKey(ids.ObjectID(consID), tnB, evID))}},
+		{"settle_other_tenant_time_put", "ACK ON c_ten 'r'", "tenant-a", logentry.TablePut{Key: mustKey(consumerkey.CompletedByTimeKey(ids.ObjectID(consID), tnB, 10, evID))}},
+		{"settle_malformed_key", "ACK ON c_ten 'r'", "tenant-a", logentry.TablePut{Key: []byte{keys.CompletedEvent.Tag()[0], 0x01}}},
+		{"settle_unexpected_range", "ACK ON c_ten 'r'", "tenant-a", groupRange(consID)},
+	} {
+		t.Run("settle_reject/"+tc.name, func(t *testing.T) {
+			if vs := runCheck(tc.sql, tc.tenant, nil, tc.mut); len(vs) != 1 || !strings.HasPrefix(vs[0], "TX-2:") {
+				t.Fatalf("%s reported %v, want 1 TX-2 violation", tc.name, vs)
+			}
+		})
+	}
+
+	// PURGE TENANT, TRUNCATE, and DROP authorize exact 0x26 ranges (and only
+	// {0x00, 0x10(bucket), 0x11(bucket)} upkeep on tenant clears).
+	idemSpan := mustSpan(keyspace.IdempotencyKeySpan(tnA.Scope()))
+	purgeBase := func(ch *txmodel.EntryChanges) { ch.Ranges = []logentry.TableDeleteRange{idemSpan} }
+	dropBase := func(name string, id catalog.ObjectID) func(*txmodel.EntryChanges) {
+		return func(ch *txmodel.EntryChanges) {
+			ch.Deletes = [][]byte{catalog.NameKey(catalog.PublicID, name), catalog.DescriptorKey(id)}
+		}
+	}
+	purgeSpanCons := mustSpan(consumerkey.CompletedEventSpan(ids.ObjectID(consID), tnA.Scope()))
+	purgeSpanOther := mustSpan(consumerkey.CompletedEventSpan(ids.ObjectID(otherCons), tnA.Scope()))
+	purgeSpanQueue := mustSpan(consumerkey.CompletedEventSpan(ids.ObjectID(queueID), tnA.Scope()))
+	purgeSpanOrg := mustSpan(consumerkey.CompletedEventSpan(ids.ObjectID(orgCons), tnA.Scope()))
+	purgeSpanWrongTn := mustSpan(consumerkey.CompletedEventSpan(ids.ObjectID(consID), tnB.Scope()))
+	globalSpanQueue := mustSpan(consumerkey.CompletedEventSpan(ids.ObjectID(gqueueID), keyspace.NoTenant().Scope()))
+
+	for _, tc := range []struct {
+		name   string
+		sql    string
+		tenant string
+		base   func(*txmodel.EntryChanges)
+		muts   []logentry.Mutation
+	}{
+		{
+			name: "purge_tenant_exact_spans_and_bucket_upkeep",
+			sql:  "PURGE TENANT", tenant: "tenant-a", base: purgeBase,
+			muts: []logentry.Mutation{
+				purgeSpanCons, purgeSpanOther, purgeSpanQueue,
+				logentry.TableDelete{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(consID))},
+				logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(queueID))},
+				logentry.TableDelete{Key: mustKey(consumerkey.CompletedBucketAgeKey(ids.ObjectID(consID), 10, tnA.Bucket()))},
+				logentry.TablePut{Key: mustKey(consumerkey.CompletedBucketByIDKey(ids.ObjectID(consID), tnA.Bucket()))},
+			},
+		},
+		{
+			name: "truncate_stream_exact_spans_and_upkeep",
+			sql:  "TRUNCATE STREAM s_ten", tenant: "tenant-a",
+			muts: []logentry.Mutation{
+				purgeSpanCons, purgeSpanOther,
+				logentry.TableDelete{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(consID))},
+			},
+		},
+		{
+			name: "truncate_queue_tenant_exact_span_and_upkeep",
+			sql:  "TRUNCATE QUEUE q_ten", tenant: "tenant-a",
+			muts: []logentry.Mutation{
+				purgeSpanQueue,
+				logentry.TablePut{Key: mustKey(consumerkey.CompletedBucketByIDKey(ids.ObjectID(queueID), tnA.Bucket()))},
+			},
+		},
+		{
+			name: "truncate_queue_global_exact_span",
+			sql:  "TRUNCATE QUEUE q_glob", tenant: "",
+			muts: []logentry.Mutation{globalSpanQueue},
+		},
+		{
+			name: "drop_stream_cascade",
+			sql:  "DROP STREAM s_ten CASCADE", tenant: "", base: dropBase("s_ten", streamID),
+			muts: []logentry.Mutation{groupRange(consID), groupRange(otherCons)},
+		},
+		{
+			name: "drop_consumer",
+			sql:  "DROP CONSUMER c_ten", tenant: "", base: dropBase("c_ten", consID),
+			muts: []logentry.Mutation{groupRange(consID)},
+		},
+		{
+			name: "drop_queue",
+			sql:  "DROP QUEUE q_ten", tenant: "", base: dropBase("q_ten", queueID),
+			muts: []logentry.Mutation{groupRange(queueID)},
+		},
+		{
+			name: "drop_schedule",
+			sql:  "DROP SCHEDULE sch", tenant: "", base: dropBase("sch", schedID),
+			muts: []logentry.Mutation{groupRange(schedID)},
+		},
+	} {
+		t.Run("range_ok/"+tc.name, func(t *testing.T) {
+			if vs := runCheck(tc.sql, tc.tenant, tc.base, tc.muts...); len(vs) != 0 {
+				t.Fatalf("%s reported %v, want none", tc.name, vs)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		sql    string
+		tenant string
+		base   func(*txmodel.EntryChanges)
+		mut    logentry.Mutation
+	}{
+		{"purge_wrong_tenant_type_span", "PURGE TENANT", "tenant-a", purgeBase, purgeSpanOrg},
+		{"purge_wrong_tenant_span", "PURGE TENANT", "tenant-a", purgeBase, purgeSpanWrongTn},
+		{"purge_group_span", "PURGE TENANT", "tenant-a", purgeBase, groupRange(consID)},
+		{"purge_record_put", "PURGE TENANT", "tenant-a", purgeBase, logentry.TablePut{Key: mustKey(consumerkey.CompletedRecordKey(ids.ObjectID(consID), tnA, evID))}},
+		{"purge_wrong_bucket_upkeep", "PURGE TENANT", "tenant-a", purgeBase, logentry.TableDelete{Key: mustKey(consumerkey.CompletedBucketAgeKey(ids.ObjectID(consID), 10, tnB.Bucket()))}},
+		{"truncate_global_point_upkeep", "TRUNCATE QUEUE q_glob", "", nil, logentry.TableDelete{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(gqueueID))}},
+		{"truncate_stream_wrong_object", "TRUNCATE STREAM s_ten", "tenant-a", nil, purgeSpanQueue},
+		{"drop_stream_no_cascade", "DROP STREAM s_ten", "", dropBase("s_ten", streamID), groupRange(consID)},
+		{"drop_consumer_wrong_id", "DROP CONSUMER c_ten", "", dropBase("c_ten", consID), groupRange(otherCons)},
+		{"select_stray_range", "SELECT 1", "tenant-a", nil, purgeSpanCons},
+	} {
+		t.Run("range_reject/"+tc.name, func(t *testing.T) {
+			if vs := runCheck(tc.sql, tc.tenant, tc.base, tc.mut); len(vs) != 1 || !strings.HasPrefix(vs[0], "TX-2:") {
+				t.Fatalf("%s reported %v, want 1 TX-2 violation", tc.name, vs)
+			}
+		})
+	}
+
+	// Structured ExecuteTxRequest.Settlements follow the exact same object and
+	// tenant restrictions as SQL settlement statements.
+	runStructured := func(tenant string, settlements []history.Settlement, completed ...logentry.Mutation) []string {
+		t.Helper()
+		b := txmodel.NewBatchRun(txmodel.BatchRunConfig{
+			Model:        m,
+			Changes:      txmodel.NewEntryChanges(),
+			EventHist:    nil,
+			Tenant:       tenant,
+			SharedTables: nil,
+			IDs:          nil,
+			Numbers:      nil,
+			Recorded:     nil,
+			MissingName:  nil,
+			EmitFails:    nil,
+			EmitResult:   nil,
+			DLQFails:     nil,
+		})
+		txmodel.RecordSettlements(b, settlements)
+		ch := txmodel.NewEntryChanges()
+		ch.Completed = completed
+		var got []string
+		txmodel.CheckRowWrites(b, ch, func(inv, format string, _ ...any) {
+			got = append(got, inv+":"+format)
+		})
+		return got
+	}
+	t.Run("structured_settle_ok_and_tenant_override", func(t *testing.T) {
+		if vs := runStructured("tenant-a", []history.Settlement{{Action: history.SettleAck, Target: "c_ten"}},
+			logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(consID))},
+			logentry.TablePut{Key: mustKey(consumerkey.CompletedRecordKey(ids.ObjectID(consID), tnA, evID))},
+		); len(vs) != 0 {
+			t.Fatalf("structured ACK c_ten reported %v, want none", vs)
+		}
+		if vs := runStructured("", []history.Settlement{{Action: history.SettleTerm, Target: "sch"}},
+			logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(schedID))},
+			logentry.TablePut{Key: mustKey(consumerkey.CompletedRecordKey(ids.ObjectID(schedID), keyspace.NoTenant(), evID))},
+		); len(vs) != 0 {
+			t.Fatalf("structured TERM sch reported %v, want none", vs)
+		}
+		if vs := runStructured("", []history.Settlement{{Action: history.SettleNak, Target: "c_ten", Tenant: "tenant-a"}},
+			logentry.TablePut{Key: mustKey(consumerkey.CompletedRecordKey(ids.ObjectID(consID), tnA, evID))},
+		); len(vs) != 0 {
+			t.Fatalf("structured NAK with Tenant override reported %v, want none", vs)
+		}
+	})
+	t.Run("structured_settle_reject_wrong_object_and_tenant", func(t *testing.T) {
+		if vs := runStructured("tenant-a", []history.Settlement{{Action: history.SettleAck, Target: "c_ten"}},
+			logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(otherCons))},
+		); len(vs) != 1 || !strings.HasPrefix(vs[0], "TX-2:") {
+			t.Fatalf("structured ACK wrong object reported %v, want 1 TX-2", vs)
+		}
+		if vs := runStructured("tenant-a", []history.Settlement{{Action: history.SettleAck, Target: "c_ten"}},
+			logentry.TablePut{Key: mustKey(consumerkey.CompletedRecordKey(ids.ObjectID(consID), tnB, evID))},
+		); len(vs) != 1 || !strings.HasPrefix(vs[0], "TX-2:") {
+			t.Fatalf("structured ACK wrong tenant record put reported %v, want 1 TX-2", vs)
+		}
+		if vs := runStructured("tenant-a", []history.Settlement{{Action: "extend", Target: "c_ten"}},
+			logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(ids.ObjectID(consID))},
+		); len(vs) != 1 || !strings.HasPrefix(vs[0], "TX-2:") {
+			t.Fatalf("structured extend reported %v, want 1 TX-2", vs)
+		}
+	})
+}
+
+func mustValidName(t *testing.T, s string) types.ValidName {
+	t.Helper()
+	vn, err := types.ParseName("column", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return vn
 }
 
 func TestMergeShardLayersAndPlacementForStatsAndCompletedKeys(t *testing.T) {

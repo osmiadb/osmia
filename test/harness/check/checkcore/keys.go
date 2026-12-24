@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -154,4 +157,57 @@ func IsJobProgressRange(r logentry.TableDeleteRange) bool {
 // (0x27).
 func IsJobProgressRangeOnly(r logentry.TableDeleteRange) bool {
 	return rangeWithin(r, keys.JobProgress)
+}
+
+// CompletedKeyKind identifies the role of a valid completed_event (0x26) key.
+type CompletedKeyKind uint8
+
+const (
+	// CompletedKeyShardCounts is the shard-local 0x00 counts key under NoTenant.
+	CompletedKeyShardCounts CompletedKeyKind = iota + 1
+	// CompletedKeyBucketAge is the shard-local 0x10 bucket age index key under NoTenant.
+	CompletedKeyBucketAge
+	// CompletedKeyBucketByID is the shard-local 0x11 bucket lookup key under NoTenant.
+	CompletedKeyBucketByID
+	// CompletedKeyCounts is the 0x01 per-tenant or global counts key.
+	CompletedKeyCounts
+	// CompletedKeyRecord is the 0x02 terminal event record key.
+	CompletedKeyRecord
+	// CompletedKeyByTime is the 0x03 completion-time index key.
+	CompletedKeyByTime
+)
+
+// CompletedKeyInfo holds the decoded owner, role, and scope metadata of a
+// valid completed_event (0x26) key.
+//
+//exhaustruct:enforce
+type CompletedKeyInfo struct {
+	ObjectID ids.ObjectID
+	Kind     CompletedKeyKind
+	Bucket   uint16
+	Tenant   keyspace.Tenant
+}
+
+// DecodeCompletedKey validates key against the six completed_event (0x26) key
+// shapes and returns its decoded owner and role metadata.
+func DecodeCompletedKey(key []byte) (CompletedKeyInfo, bool) {
+	if objID, err := consumerkey.DecodeCompletedShardCountsKey(key); err == nil {
+		return CompletedKeyInfo{ObjectID: objID, Kind: CompletedKeyShardCounts, Bucket: 0, Tenant: keyspace.NoTenant()}, true
+	}
+	if objID, _, bucket, err := consumerkey.DecodeCompletedBucketAgeKey(key); err == nil {
+		return CompletedKeyInfo{ObjectID: objID, Kind: CompletedKeyBucketAge, Bucket: bucket, Tenant: keyspace.NoTenant()}, true
+	}
+	if objID, bucket, err := consumerkey.DecodeCompletedBucketByIDKey(key); err == nil {
+		return CompletedKeyInfo{ObjectID: objID, Kind: CompletedKeyBucketByID, Bucket: bucket, Tenant: keyspace.NoTenant()}, true
+	}
+	if objID, tn, err := consumerkey.DecodeCompletedCountsKey(key); err == nil {
+		return CompletedKeyInfo{ObjectID: objID, Kind: CompletedKeyCounts, Bucket: tn.Bucket(), Tenant: tn}, true
+	}
+	if objID, tn, _, err := consumerkey.DecodeCompletedRecordKey(key); err == nil {
+		return CompletedKeyInfo{ObjectID: objID, Kind: CompletedKeyRecord, Bucket: tn.Bucket(), Tenant: tn}, true
+	}
+	if objID, tn, _, _, err := consumerkey.DecodeCompletedByTimeKey(key); err == nil {
+		return CompletedKeyInfo{ObjectID: objID, Kind: CompletedKeyByTime, Bucket: tn.Bucket(), Tenant: tn}, true
+	}
+	return CompletedKeyInfo{ObjectID: 0, Kind: 0, Bucket: 0, Tenant: keyspace.Tenant{}}, false
 }

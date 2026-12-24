@@ -31,7 +31,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -192,6 +191,7 @@ type multiRouter struct {
 	dataShards   []*instrumentedShard
 	byID         map[ids.ShardID]*instrumentedShard
 	placement    shardmap.Map
+	dbID         opt.Val[ids.DatabaseID]
 	catchUpErr   error
 	catchUpCalls []catchUpCall
 	onCatchUp    func(ctx context.Context) error
@@ -202,8 +202,10 @@ type multiRouter struct {
 	dropErr error
 }
 
-func (r *multiRouter) Meta() Shard   { return r.meta }
-func (r *multiRouter) Global() Shard { return r.global }
+func (r *multiRouter) Meta() Shard                         { return r.meta }
+func (r *multiRouter) Global() Shard                       { return r.global }
+func (r *multiRouter) DatabaseID() opt.Val[ids.DatabaseID] { return r.dbID }
+func (r *multiRouter) ShardMapEpoch() ids.ShardMapEpoch    { return r.placement.Epoch }
 
 func (r *multiRouter) DataShards() []Shard {
 	out := make([]Shard, len(r.dataShards))
@@ -240,6 +242,10 @@ func (r *multiRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, err
 }
 
 func (r *multiRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...ids.ShardID) error {
+	return r.CatchUpCatalogFor(ctx, minVersion, "x-osmia-min-catalog-version", shardIDs...)
+}
+
+func (r *multiRouter) CatchUpCatalogFor(ctx context.Context, minVersion logentry.LSN, subject dberr.ConstMsg, shardIDs ...ids.ShardID) error {
 	r.catchUpCalls = append(r.catchUpCalls, catchUpCall{minVersion: minVersion, shardIDs: slices.Clone(shardIDs)})
 	if r.onCatchUp != nil {
 		if err := r.onCatchUp(ctx); err != nil {
@@ -254,7 +260,7 @@ func (r *multiRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LS
 		return err
 	}
 	if minVersion > committed {
-		return multiview.FutureCatalogVersionError(minVersion, committed)
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the requested %s %d exceeds the committed catalog version %d", dberr.Const(subject), uint64(minVersion), uint64(committed)))
 	}
 	return nil
 }
@@ -379,12 +385,17 @@ func newMultiEnvClocks(t testing.TB, clocks map[string]clock.Clock) *multiEnv {
 		allShards = append(allShards, sh)
 	}
 
+	testDBID, err := ids.DatabaseIDFromBytes([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})
+	if err != nil {
+		t.Fatalf("DatabaseIDFromBytes: %v", err)
+	}
 	router := &multiRouter{
 		meta:       meta,
 		global:     global,
 		dataShards: dataShards,
 		byID:       byID,
 		placement:  shardmap.Default(),
+		dbID:       opt.Some(testDBID),
 	}
 
 	refEnv := newEnv(t, true)
@@ -794,10 +805,9 @@ func TestSystemViewsOpenTheShardsOfTheirSource(t *testing.T) {
 	}
 }
 
-// An EXPLAIN reads the catalog alone, as a Query of the views of the catalog
-// does: with the Global Shard and every Tenant Shard stopped, EXPLAIN of a
-// read of a view of the catalog, of a table, and of a Stream opens no view
-// of them, and answers.
+// An EXPLAIN of a system catalog view or CROSS TENANT query opens no Global or
+// Tenant Shard view, while a Mode 2 EXPLAIN of user objects opens only the
+// Global Shard (to emit its watermark) and no Tenant Shard.
 func TestAnExplainOpensNoDataShard(t *testing.T) {
 	e := newMultiEnv(t)
 	e.ddl(
@@ -821,9 +831,7 @@ func TestAnExplainOpensNoDataShard(t *testing.T) {
 	}
 	for _, sql := range []string{
 		"EXPLAIN SELECT * FROM system.tables",
-		"EXPLAIN SELECT * FROM plans WHERE id = 1",
 		"EXPLAIN CROSS TENANT SELECT * FROM users",
-		"EXPLAIN SELECT * FROM events",
 	} {
 		e.resetCounters()
 		if _, err := runQueryResult(t.Context(), e.query, tenant.Key{}, sql); err != nil {
@@ -835,6 +843,31 @@ func TestAnExplainOpensNoDataShard(t *testing.T) {
 		}
 		if opened != 0 {
 			t.Errorf("%q opened %d views of the data shards, want none", sql, opened)
+		}
+	}
+	e.router.global.stopped.Store(false)
+	for _, sql := range []string{
+		"EXPLAIN SELECT * FROM plans WHERE id = 1",
+		"EXPLAIN SELECT * FROM events",
+	} {
+		e.resetCounters()
+		var gotWM string
+		ctx := WithWatermarkReport(t.Context(), func(w string) { gotWM = w })
+		if _, err := runQueryResult(ctx, e.query, tenant.Key{}, sql); err != nil {
+			t.Errorf("%q with tenant shards stopped = %v, want its rows", sql, err)
+		}
+		if gotWM == "" {
+			t.Errorf("%q emitted empty watermark, want Global watermark", sql)
+		}
+		if e.router.global.viewsOpened.Load() != 1 {
+			t.Errorf("%q opened %d Global views, want 1", sql, e.router.global.viewsOpened.Load())
+		}
+		var dataOpened int64
+		for _, sh := range e.router.dataShards {
+			dataOpened += sh.viewsOpened.Load()
+		}
+		if dataOpened != 0 {
+			t.Errorf("%q opened %d views of tenant data shards, want none", sql, dataOpened)
 		}
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -93,6 +94,8 @@ func (a *sharedConflictAlone) Commit(ctx context.Context, req commitrequest.Requ
 type twoShardRouter struct {
 	global  twoShardEntry
 	tenant  twoShardEntry
+	dbID    opt.Val[ids.DatabaseID]
+	epoch   ids.ShardMapEpoch
 	catchUp func(ctx context.Context, minVer logentry.LSN, shardIDs ...ids.ShardID) error
 }
 
@@ -110,9 +113,16 @@ func (e twoShardEntry) BeginInFlight(mode SlotAdmission) (func(), error) {
 	return e.proc.BeginSlot(mode)
 }
 
-func (r *twoShardRouter) Meta() Shard         { return r.global }
-func (r *twoShardRouter) Global() Shard       { return r.global }
-func (r *twoShardRouter) DataShards() []Shard { return []Shard{r.tenant} }
+func (r *twoShardRouter) Meta() Shard                         { return r.global }
+func (r *twoShardRouter) Global() Shard                       { return r.global }
+func (r *twoShardRouter) DataShards() []Shard                 { return []Shard{r.tenant} }
+func (r *twoShardRouter) DatabaseID() opt.Val[ids.DatabaseID] { return r.dbID }
+func (r *twoShardRouter) ShardMapEpoch() ids.ShardMapEpoch {
+	if r.epoch == 0 {
+		return shardmap.Default().Epoch
+	}
+	return r.epoch
+}
 func (r *twoShardRouter) ShardForTenant(ids.TenantTypeID, string) (Shard, error) {
 	return r.tenant, nil
 }
@@ -126,6 +136,9 @@ func (r *twoShardRouter) MetaCatalogVersion(context.Context) (logentry.LSN, erro
 	return ver, nil
 }
 func (r *twoShardRouter) CatchUpCatalog(ctx context.Context, minVer logentry.LSN, shardIDs ...ids.ShardID) error {
+	return r.CatchUpCatalogFor(ctx, minVer, "x-osmia-min-catalog-version", shardIDs...)
+}
+func (r *twoShardRouter) CatchUpCatalogFor(ctx context.Context, minVer logentry.LSN, _ dberr.ConstMsg, shardIDs ...ids.ShardID) error {
 	if r.catchUp != nil {
 		return r.catchUp(ctx, minVer, shardIDs...)
 	}
@@ -253,7 +266,11 @@ func (r testRef) Check(snapshot logentry.LSN, reads []commitrequest.Range) (comm
 func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShardRouter) {
 	t.Helper()
 	clk := clock.NewVirtual(&fixedClock{t0})
-	router := &twoShardRouter{}
+	dbID, err := ids.DatabaseIDFromBytes([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2})
+	if err != nil {
+		t.Fatalf("DatabaseIDFromBytes: %v", err)
+	}
+	router := &twoShardRouter{dbID: opt.Some(dbID), epoch: shardmap.Default().Epoch}
 
 	makeShard := func(id string, c twoShards, ref Ref) *Processor {
 		var e *env

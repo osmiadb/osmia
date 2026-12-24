@@ -184,8 +184,8 @@ func (s *shardSnap) closeLocked(err error) {
 }
 
 // openShardSnapshot acquires an in-flight slot on sh, confirms leadership,
-// waits for the applied LSN, and opens a snapshot view.
-func openShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
+// waits for max(ReadLSN, minLSN) to apply, and opens a snapshot view.
+func openShardSnapshot(ctx context.Context, sh Shard, minLSN logentry.LSN) (*shardSnap, error) {
 	release, err := sh.BeginInFlight()
 	if err != nil {
 		return nil, err
@@ -195,8 +195,9 @@ func openShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
 		release()
 		return nil, err
 	}
+	target := max(lsn, minLSN)
 	select {
-	case <-sh.Storage().Wait(lsn):
+	case <-sh.Storage().Wait(target):
 	case <-ctx.Done():
 		release()
 		return nil, ctx.Err()
@@ -304,8 +305,11 @@ func (mv *MultiView) ShardViews() []exec.ShardView {
 //
 //exhaustruct:enforce
 type PreparedScatter struct {
-	Plan   plan.Plan
-	Stream func(mv *MultiView, st *account.Statement, lead exec.Leader) (exec.PageTokens, error)
+	Plan       plan.Plan
+	NeedGlobal bool
+	BeforeOpen func(ctx context.Context) (minGlobalLSN, minCatVer logentry.LSN, err error)
+	OnGlobal   func(lsn, catVer logentry.LSN) error
+	Stream     func(mv *MultiView, st *account.Statement, lead exec.Leader) (exec.PageTokens, error)
 }
 
 // ScatterDeps supplies the narrow dependencies needed by Scatter.
@@ -350,7 +354,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			return exec.PageTokens{}, err
 		}
 
-		metaSnap, err := openShardSnapshot(ctx, deps.Router.Meta())
+		metaSnap, err := openShardSnapshot(ctx, deps.Router.Meta(), 0)
 		if err != nil {
 			return exec.PageTokens{}, err
 		}
@@ -386,6 +390,25 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			releaseMeta()
 			return exec.PageTokens{}, err
 		}
+		var minGlobalLSN, minWMCatVer logentry.LSN
+		if ps.BeforeOpen != nil {
+			minGlobalLSN, minWMCatVer, err = ps.BeforeOpen(ctx)
+			if err != nil {
+				qcancel()
+				releaseMeta()
+				return exec.PageTokens{}, err
+			}
+			if metaCatVer < minWMCatVer {
+				qcancel()
+				releaseMeta()
+				continue
+			}
+			if ps.NeedGlobal && deps.Router.Global().ID() == metaSnap.id && metaSnap.lsn < minGlobalLSN {
+				qcancel()
+				releaseMeta()
+				continue
+			}
+		}
 		pl := ps.Plan
 		needs := planNeeds(pl)
 
@@ -411,7 +434,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 				targetShards = append(targetShards, deps.Router.Global())
 			}
 		case globalScope:
-			if !needs.catalogOnly && deps.Router.Global().ID() != metaSnap.id {
+			if (!needs.catalogOnly || ps.NeedGlobal) && deps.Router.Global().ID() != metaSnap.id {
 				targetShards = append(targetShards, deps.Router.Global())
 			}
 			if needs.allShards {
@@ -437,7 +460,8 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		}
 
 		minVer, set := deps.MinCatalogVersion(ctx)
-		if set || len(targetShards) > 0 || shared {
+		minVer = max(minVer, minWMCatVer)
+		if set || minWMCatVer > 0 || len(targetShards) > 0 || shared {
 			shardIDs := make([]ids.ShardID, 0, len(targetShards)+1)
 			for _, sh := range targetShards {
 				shardIDs = append(shardIDs, sh.ID())
@@ -462,7 +486,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		} else if scope.isCross() && len(targetShards) > 0 {
 			opened, err = openTenantShards(ctx, targetShards)
 		} else if len(targetShards) > 0 {
-			opened, err = openShardsParallel(ctx, targetShards)
+			opened, err = openShardsParallel(ctx, targetShards, deps.Router.Global().ID(), minGlobalLSN)
 		}
 		if err != nil {
 			qcancel()
@@ -533,6 +557,9 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		if err == nil {
 			tokens, err = ps.Stream(mv, st, viewLeader{Leader: deps.Lead, mv: mv})
 		}
+		if err == nil && ps.OnGlobal != nil && mv.global != nil {
+			err = ps.OnGlobal(mv.global.lsn, mv.global.view.CatalogVersion())
+		}
 		if cerr := mv.Close(); cerr != nil {
 			return exec.PageTokens{}, errors.Join(err, cerr)
 		}
@@ -592,17 +619,21 @@ func openTenantShards(ctx context.Context, shards []Shard) ([]*shardSnap, error)
 			return nil, err
 		}
 	}
-	return openShardsParallel(ctx, shards)
+	return openShardsParallel(ctx, shards, "", 0)
 }
 
-func openShardsParallel(ctx context.Context, shards []Shard) ([]*shardSnap, error) {
+func openShardsParallel(ctx context.Context, shards []Shard, minShardID ids.ShardID, minShardLSN logentry.LSN) ([]*shardSnap, error) {
 	openCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	snaps := make([]*shardSnap, len(shards))
 	errs := make([]error, len(shards))
 	background.ForkJoin(len(shards), func(i int) {
-		sn, err := openShardSnapshot(openCtx, shards[i])
+		var minLSN logentry.LSN
+		if minShardLSN > 0 && shards[i].ID() == minShardID {
+			minLSN = minShardLSN
+		}
+		sn, err := openShardSnapshot(openCtx, shards[i], minLSN)
 		if err != nil {
 			errs[i] = err
 			cancel()

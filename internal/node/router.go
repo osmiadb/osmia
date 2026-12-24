@@ -132,6 +132,14 @@ func (r *nodeRouter) shardForTenantIn(m shardmap.Map, typeID ids.TenantTypeID, t
 	return sh, nil
 }
 
+func (r *nodeRouter) DatabaseID() opt.Val[ids.DatabaseID] {
+	return r.node.DatabaseID()
+}
+
+func (r *nodeRouter) ShardMapEpoch() ids.ShardMapEpoch {
+	return r.currentMap().Epoch
+}
+
 func (r *nodeRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, error) {
 	lsn, err := r.node.meta.log.ReadLSN(ctx)
 	if err != nil {
@@ -152,14 +160,18 @@ func (r *nodeRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, erro
 }
 
 func (r *nodeRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...ids.ShardID) error {
+	return r.CatchUpCatalogFor(ctx, minVersion, "x-osmia-min-catalog-version", shardIDs...)
+}
+
+func (r *nodeRouter) CatchUpCatalogFor(ctx context.Context, minVersion logentry.LSN, subject dberr.ConstMsg, shardIDs ...ids.ShardID) error {
 	metaVer, err := r.MetaCatalogVersion(ctx)
 	if err != nil {
 		return err
 	}
 	if minVersion > metaVer {
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the requested x-osmia-min-catalog-version %d exceeds the committed catalog version %d", minVersion, metaVer))
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the requested %s %d exceeds the committed catalog version %d", dberr.Const(subject), uint64(minVersion), uint64(metaVer)))
 	}
-	if defectOn(defectIgnoreMinCatalogVer) {
+	if subject == "x-osmia-min-catalog-version" && defectOn(defectIgnoreMinCatalogVer) {
 		return nil
 	}
 	target := max(minVersion, metaVer)

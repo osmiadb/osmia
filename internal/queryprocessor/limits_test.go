@@ -24,7 +24,7 @@ import (
 )
 
 func commitTx(ctx context.Context, l *Processor, tx *txn.Tx, send send) error {
-	_, _, err := l.commitCatalog(ctx, tx, send, commitrequest.DiskFullRejectClient, nil)
+	_, err := l.commitCatalog(ctx, tx, send, commitrequest.DiskFullRejectClient, nil)
 	return err
 }
 
@@ -151,7 +151,7 @@ func TestABatchAbortedAtTheBudgetOfTheHistoryRunsAgain(t *testing.T) {
 		t.Fatalf("the commit of A at the budget of the history = %v, want errHistoryLimit, which is a conflict", err)
 	}
 	writes := []Step{step("INSERT INTO x (id) VALUES (1)")}
-	if _, err := l.runConcurrent(t.Context(), &batchRun{plans: &plancache.Cache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, writes), steps: writes, limited: true, runs: 1, auth: DataBatch(internalcap.MintLoopbackDataTx())}); err != nil {
+	if _, err := l.runConcurrent(t.Context(), &batchRun{plans: &plancache.Cache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, writes), steps: writes, limited: true, runs: 1, auth: DataBatch(internalcap.MintLoopbackDataTx())}, ""); err != nil {
 		t.Fatalf("the run of A again: %v", err)
 	}
 	if m.conflicts[kindBatch] != 1 || m.limited[kindBatch] != 1 {

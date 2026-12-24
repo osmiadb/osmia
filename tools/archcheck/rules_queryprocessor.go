@@ -34,6 +34,7 @@ var queryprocessorComponents = map[string]Component{
 			"format/keyspace",
 			"format/logentry",
 			"format/shardmap",
+			"format/watermark",
 			"queryprocessor/types/tenant",
 		},
 		MayTestUse: []string{

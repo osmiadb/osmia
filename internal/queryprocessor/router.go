@@ -53,6 +53,9 @@ type ShardRouter interface {
 	ShardForTenant(typeID ids.TenantTypeID, tenantID string) (Shard, error)
 	MetaCatalogVersion(ctx context.Context) (logentry.LSN, error)
 	CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...ids.ShardID) error
+	CatchUpCatalogFor(ctx context.Context, minVersion logentry.LSN, subject dberr.ConstMsg, shardIDs ...ids.ShardID) error
+	DatabaseID() opt.Val[ids.DatabaseID]
+	ShardMapEpoch() ids.ShardMapEpoch
 	DropOutbox(ctx context.Context, d OutboxDrop) ([]ShardDiscardCount, error)
 }
 
@@ -90,11 +93,14 @@ func (s singleShard) Processor() (*Processor, bool)               { return nil, 
 
 type singleShardRouter struct {
 	shard singleShard
+	dbID  opt.Val[ids.DatabaseID]
 }
 
-func (r singleShardRouter) Meta() Shard         { return r.shard }
-func (r singleShardRouter) Global() Shard       { return r.shard }
-func (r singleShardRouter) DataShards() []Shard { return []Shard{r.shard} }
+func (r singleShardRouter) Meta() Shard                         { return r.shard }
+func (r singleShardRouter) Global() Shard                       { return r.shard }
+func (r singleShardRouter) DataShards() []Shard                 { return []Shard{r.shard} }
+func (r singleShardRouter) DatabaseID() opt.Val[ids.DatabaseID] { return r.dbID }
+func (r singleShardRouter) ShardMapEpoch() ids.ShardMapEpoch    { return shardmap.Default().Epoch }
 func (r singleShardRouter) ShardForTenant(ids.TenantTypeID, string) (Shard, error) {
 	return r.shard, nil
 }
@@ -118,13 +124,17 @@ func (r singleShardRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN
 	return ver, nil
 }
 
-func (r singleShardRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, _ ...ids.ShardID) error {
+func (r singleShardRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...ids.ShardID) error {
+	return r.CatchUpCatalogFor(ctx, minVersion, "x-osmia-min-catalog-version", shardIDs...)
+}
+
+func (r singleShardRouter) CatchUpCatalogFor(ctx context.Context, minVersion logentry.LSN, subject dberr.ConstMsg, _ ...ids.ShardID) error {
 	committed, err := r.MetaCatalogVersion(ctx)
 	if err != nil {
 		return err
 	}
 	if minVersion > committed {
-		return multiview.FutureCatalogVersionError(minVersion, committed)
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the requested %s %d exceeds the committed catalog version %d", dberr.Const(subject), uint64(minVersion), uint64(committed)))
 	}
 	return nil
 }

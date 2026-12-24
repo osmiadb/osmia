@@ -31,9 +31,6 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 	if err != nil {
 		return err
 	}
-	if req.GetMinWatermark() != "" {
-		return unbuilt("min_watermark", "QueryRequest")
-	}
 	fence, err := fenceDigest(req.GetFenceToken(), req.GetTenant(), "QueryRequest")
 	if err != nil {
 		return err
@@ -51,6 +48,7 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 		return err
 	}
 	ctx = queryprocessor.WithRequestTag(ctx, tag)
+	ctx = queryprocessor.WithMinWatermark(ctx, req.GetMinWatermark())
 	tn, lpOpt, err := s.resolveTenantWithScope(ctx, l, req.GetTenant(), "QueryRequest")
 	if err != nil {
 		return err
@@ -59,8 +57,9 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 	if err != nil {
 		return err
 	}
-	ctx = queryprocessor.WithCatalogVersionReport(ctx, func(ver queryprocessor.LSN) { setCatalogVersionHeader(ctx, ver) })
 	out := &queryParts{stream: stream}
+	ctx = queryprocessor.WithCatalogVersionReport(ctx, func(ver queryprocessor.LSN) { setCatalogVersionHeader(ctx, ver) })
+	ctx = queryprocessor.WithWatermarkReport(ctx, out.setWatermark)
 	tokens, err := l.FencedQueryPage(ctx, tn, fence, req.GetSql(), ps, req.GetPageSize(), req.GetPageToken(), out, qc)
 	if err != nil {
 		return s.recordIfAuthFailure(err)
@@ -82,6 +81,8 @@ type queryParts struct {
 	sent bool
 	// cols are the columns of the rows.
 	cols []queryprocessor.Column
+	// watermark is attached only to the final response frame after execution succeeds.
+	watermark string
 }
 
 var _ queryprocessor.Rows = (*queryParts)(nil)
@@ -113,10 +114,17 @@ func (p *queryParts) setTokens(tokens queryprocessor.PageTokens) {
 	p.part.PrevPageToken = tokens.Prev
 }
 
+func (p *queryParts) setWatermark(wm string) {
+	p.watermark = wm
+}
+
 // flush sends the part that has rows, the first part when nothing was sent,
-// or a final frame carrying pagination tokens.
+// or a final frame carrying pagination tokens or the response watermark.
 func (p *queryParts) flush() error {
-	if p.part != nil && (len(p.part.Rows) > 0 || !p.sent || p.part.NextPageToken != "" || p.part.PrevPageToken != "") {
+	if p.part != nil && p.watermark != "" {
+		p.part.Watermark = p.watermark
+	}
+	if p.part != nil && (len(p.part.Rows) > 0 || !p.sent || p.part.NextPageToken != "" || p.part.PrevPageToken != "" || p.part.Watermark != "") {
 		return p.send()
 	}
 	return nil

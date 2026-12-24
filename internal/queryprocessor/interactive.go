@@ -42,6 +42,12 @@ type Begin struct {
 	// Fence is the digest of the fence_token of the begin, or the zero
 	// Digest when it has none.
 	Fence fencetoken.Digest
+	// MinWatermark is the optional raw min_watermark token validated after
+	// scope, fence, and idempotency replay checks.
+	MinWatermark string
+	// SetWatermark, when non-nil, receives the encoded commit or replay
+	// watermark of the transaction.
+	SetWatermark func(string)
 	// Tag is the validated optional request tag of the begin.
 	Tag opt.Val[ids.Tag]
 	// Cap authorizes the interactive transaction.
@@ -93,21 +99,22 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 		retErr = finalizeInFlight(h, retErr)
 		h.Close()
 	}()
-	return interactive.Run(ctx, owner.interactiveDeps(h), interactive.Begin{
-		Tenant:      b.Tenant,
-		Key:         b.Key,
-		ReadOnly:    b.ReadOnly,
-		Fence:       b.Fence,
-		Tag:         b.Tag,
-		TraceID:     requestTraceID(ctx),
-		TargetShard: targetShard,
-		Cap:         b.Cap,
+	return interactive.Run(ctx, owner.interactiveDeps(h, targetShard, b.Tenant, b.SetWatermark), interactive.Begin{
+		Tenant:       b.Tenant,
+		Key:          b.Key,
+		ReadOnly:     b.ReadOnly,
+		Fence:        b.Fence,
+		MinWatermark: b.MinWatermark,
+		Tag:          b.Tag,
+		TraceID:      requestTraceID(ctx),
+		TargetShard:  targetShard,
+		Cap:          b.Cap,
 	}, run)
 }
 
 var errInteractiveDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT, of INSERT INTO dead_letters(), or of TRIGGER SCHEDULE in an interactive transaction cannot read _seq, _emitted_at, _visible_at, _dead_lettered_at, _caused_by, or _scheduled_at without AT, whose values the commit gives; send the statement in ExecuteTx to read them")
 
-func (p *Processor) interactiveDeps(h *inflight.Handle) interactive.Deps[Step] {
+func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID, tn tenant.Key, setWatermark func(string)) interactive.Deps[Step] {
 	return interactive.Deps[Step]{
 		Kind:              slotgate.KindInteractive,
 		CatchUpShard:      p.sharedRefs.CommitCatchUpShard(),
@@ -131,8 +138,8 @@ func (p *Processor) interactiveDeps(h *inflight.Handle) interactive.Deps[Step] {
 			observeRequest(req.Context(), req)
 			return txn.NewWithShared(s, shared, p.txLeader(nil), req)
 		},
-		CommitTx: func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca interactive.CommitAuth) error {
-			_, _, err := p.commitCatalog(ctx, tx, p.adj.Commit, policy, &commitAuth{
+		CommitTx: func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca interactive.CommitAuth) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+			cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, policy, &commitAuth{
 				principal:    ca.Principal,
 				tenant:       ca.Tenant,
 				isCatalog:    false,
@@ -141,9 +148,37 @@ func (p *Processor) interactiveDeps(h *inflight.Handle) interactive.Deps[Step] {
 				audits:       ca.Audits,
 			})
 			if c, ok := errors.AsType[conflictError](err); ok {
-				return p.conflicted(ctx, tx.Preconditions(), c)
+				return opt.None[commitrequest.CommitPos](), 0, p.conflicted(ctx, tx.Preconditions(), c)
 			}
+			return cr.commitPos, cr.ansLSN, err
+		},
+		CheckDatabaseID: func() error {
+			_, err := requireDatabaseID(p.router)
 			return err
+		},
+		CheckMinWatermark: func(ctx context.Context, tn tenant.Key, raw string) (logentry.LSN, logentry.LSN, opt.Val[logentry.LSN], error) {
+			wb, err := enforceMinWatermark(ctx, p, targetShard, p.journal, tn, raw)
+			return wb.minLSN, wb.minCatVer, wb.refLSN, err
+		},
+		OnCommitWatermark: func(commitPos opt.Val[commitrequest.CommitPos], sLSN, ansLSN logentry.LSN, sharedLSN opt.Val[logentry.LSN], catVer logentry.LSN) error {
+			wm, err := encodeCommittedOrSnapshotWatermark(p.router, tn, commitPos, sLSN, ansLSN, sharedLSN, catVer)
+			if err != nil {
+				return err
+			}
+			if setWatermark != nil {
+				setWatermark(wm)
+			}
+			return nil
+		},
+		OnReplayWatermark: func(commitPos opt.Val[commitrequest.CommitPos]) error {
+			wm, err := encodeReplayWatermark(p.router, tn, commitPos)
+			if err != nil {
+				return err
+			}
+			if setWatermark != nil {
+				setWatermark(wm)
+			}
+			return nil
 		},
 		PeekReplayAuth: func(ctx context.Context, principal authz.Principal, tn tenant.Key, minCatalog logentry.LSN, rec idempotency.Record) (interactive.ReplayAuthOutcome, error) {
 			return p.auth.checkReplayAuth(ctx, principal, tn, false, minCatalog, rec)

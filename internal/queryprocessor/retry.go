@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -70,9 +71,9 @@ func shortBatchLimit() time.Duration {
 // its last run was short, runBatch runs b alone, so that it commits. When
 // that run was long, runBatch fails with TX_CONFLICT, and does not stop the
 // other commits for the time of a run alone.
-func (p *Processor) runBatch(ctx context.Context, b *batchRun) ([]exec.Result, error) {
+func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.ShardID) ([]exec.Result, error) {
 	h, hasHandle := inflight.LookupHandle(ctx)
-	results, err := p.runConcurrent(ctx, b)
+	results, err := p.runConcurrent(ctx, b, targetShard)
 	for errors.Is(err, errConflict) && b.runs < concurrentRuns {
 		if hasHandle {
 			if kerr := h.KillErr(); kerr != nil {
@@ -80,7 +81,7 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun) ([]exec.Result, e
 			}
 		}
 		testport.Scene(sceneRetried)
-		results, err = p.runConcurrent(ctx, b)
+		results, err = p.runConcurrent(ctx, b, targetShard)
 	}
 	if !errors.Is(err, errConflict) {
 		return results, err

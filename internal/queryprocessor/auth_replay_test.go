@@ -111,7 +111,7 @@ func TestCommitCatalogBuildAgainRechecksLiveAuth(t *testing.T) {
 				ver := lastStateOf(t, f.l).CatalogVersion()
 				return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: ver}, nil
 			}
-			_, _, err = f.l.commitCatalog(t.Context(), tx, retrySend, commitrequest.DiskFullRejectClient, ca)
+			_, err = f.l.commitCatalog(t.Context(), tx, retrySend, commitrequest.DiskFullRejectClient, ca)
 			wantReason(t, tc.name, err, tc.want)
 			if calls != 1 {
 				t.Fatalf("send calls = %d, want 1", calls)
@@ -197,9 +197,9 @@ func TestCommitCatalogBuildAgainRechecksLiveAuthClean(t *testing.T) {
 		}
 		return realSend(ctx, req)
 	}
-	_, committed, err := f.l.commitCatalog(t.Context(), tx, send, commitrequest.DiskFullRejectClient, ca)
-	if err != nil || !committed || calls != 2 {
-		t.Fatalf("commitCatalog = (%v, %v, calls=%d), want committed after 2 calls", committed, err, calls)
+	cr, err := f.l.commitCatalog(t.Context(), tx, send, commitrequest.DiskFullRejectClient, ca)
+	if err != nil || !cr.committed || calls != 2 {
+		t.Fatalf("commitCatalog = (%v, %v, calls=%d), want committed after 2 calls", cr.committed, err, calls)
 	}
 	lines := decodeJSONLines(t, &auditBuf)
 	if len(lines) != 2 || lines[1]["event"] != "audit" || lines[1]["statement"] != "CREATE ROLE audited_role" {
@@ -376,7 +376,7 @@ func TestCommitCatalogEmitsAuditWhenAppliedReturnsCanceled(t *testing.T) {
 		isCatalog: true,
 		audits:    []interactive.AuditEntry{entry},
 	}
-	_, _, err := f.l.commitCatalog(ctx, tx, send, commitrequest.DiskFullRejectClient, ca)
+	_, err := f.l.commitCatalog(ctx, tx, send, commitrequest.DiskFullRejectClient, ca)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("commitCatalog err = %v, want context.Canceled", err)
 	}
@@ -542,7 +542,7 @@ func TestCommitCatalogEmitsAuditOnUnknownThatApplies(t *testing.T) {
 		isCatalog: true,
 		audits:    []interactive.AuditEntry{entry},
 	}
-	_, _, err := f.l.commitCatalog(t.Context(), tx, send, commitrequest.DiskFullRejectClient, ca)
+	_, err := f.l.commitCatalog(t.Context(), tx, send, commitrequest.DiskFullRejectClient, ca)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("commitCatalog err = %v, want context.Canceled", err)
 	}
@@ -837,7 +837,7 @@ func TestCommitCatalogUnknownAfterTermStopEmitsZeroAudits(t *testing.T) {
 		isCatalog: true,
 		audits:    []interactive.AuditEntry{entry},
 	}
-	_, _, err := f.l.commitCatalog(t.Context(), tx, send, commitrequest.DiskFullRejectClient, ca)
+	_, err := f.l.commitCatalog(t.Context(), tx, send, commitrequest.DiskFullRejectClient, ca)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("commitCatalog err = %v, want context.Canceled", err)
 	}
@@ -920,7 +920,7 @@ func TestCommitCatalogUnknownTermRotationEmitsZeroAudits(t *testing.T) {
 		isCatalog: true,
 		audits:    []interactive.AuditEntry{entry},
 	}
-	_, _, err := f.l.commitCatalog(t.Context(), tx, send, commitrequest.DiskFullRejectClient, ca)
+	_, err := f.l.commitCatalog(t.Context(), tx, send, commitrequest.DiskFullRejectClient, ca)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("commitCatalog err = %v, want context.Canceled", err)
 	}

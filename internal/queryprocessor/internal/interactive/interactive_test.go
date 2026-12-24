@@ -245,8 +245,12 @@ func TestSessionMapsErrorsViaCallbackNotContextCause(t *testing.T) {
 				CatchUpCatalog:    nil,
 				NewTx:             nil,
 				NewTxCustomShared: nil,
-				CommitTx: func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth) error {
-					return commitErr
+				CheckDatabaseID:   nil,
+				CheckMinWatermark: nil,
+				OnCommitWatermark: nil,
+				OnReplayWatermark: nil,
+				CommitTx: func(context.Context, *txn.Tx, commitrequest.DiskFullPolicy, CommitAuth) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
+					return opt.None[commitrequest.CommitPos](), 0, commitErr
 				},
 				PeekReplayAuth: nil,
 				VerifyCommitAuth: func(context.Context, authz.Principal, tenant.Key, logentry.LSN, []idempotency.PrivilegeEntry, bool) error {

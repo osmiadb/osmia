@@ -255,9 +255,10 @@ const (
 )
 
 // sizedResponse returns the request and its response, whose Protobuf
-// encoding has n bytes: the batch inserts a row into small, reads the row of
-// big bigCopies times, and reads small. big holds the row (1, big).
-func sizedResponse(t *testing.T, big string, n int) (*osmiav1.ExecuteTxRequest, *osmiav1.ExecuteTxResponse) {
+// encoding (including watermark sampleWM) has n bytes: the batch inserts a row
+// into small, reads the row of big bigCopies times, and reads small. big holds
+// the row (1, big).
+func sizedResponse(t *testing.T, big string, n int, sampleWM string) (*osmiav1.ExecuteTxRequest, *osmiav1.ExecuteTxResponse) {
 	t.Helper()
 	columns := []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "v", Type: "STRING"}}
 	result := func(v string) *osmiav1.StepResult {
@@ -266,7 +267,10 @@ func sizedResponse(t *testing.T, big string, n int) (*osmiav1.ExecuteTxRequest, 
 			Rows:    []*osmiav1.Row{{Values: []*osmiav1.Value{int64Value(1), stringValue(v)}}},
 		}}
 	}
-	res := &osmiav1.ExecuteTxResponse{Results: []*osmiav1.StepResult{{ChangedCount: 1}}}
+	res := &osmiav1.ExecuteTxResponse{
+		Results:   []*osmiav1.StepResult{{ChangedCount: 1}},
+		Watermark: sampleWM,
+	}
 	for range bigCopies {
 		res.Results = append(res.Results, result(big))
 	}
@@ -307,8 +311,11 @@ func TestAResponseOverTheSizeLimitFails(t *testing.T) {
 			big := strings.Repeat("b", bigValueBytes)
 			cl.execDDL(t, sqlStep(createBig), sqlStep(createSmall))
 			cl.batch(t, &osmiav1.SqlStep{Sql: "INSERT INTO big (id, v) VALUES (1, $p1)", Params: paramsOf(stringValue(big))})
+			_, sample := cl.executeTxResponse(t, sqlBatch("SELECT 1"))
+			sampleWM := sample.GetWatermark()
+			checkOpaqueWatermark(t, "ExecuteTx", sampleWM)
 
-			over, _ := sizedResponse(t, big, responseMaxBytes+1)
+			over, _ := sizedResponse(t, big, responseMaxBytes+1, sampleWM)
 			got := cl.executeTx(t, over)
 			wantError(t, "ExecuteTx with a response of a byte over the limit", got, connect.CodeResourceExhausted, "SIZE_LIMIT_EXCEEDED", map[string]string{"limit": "response"})
 			got, rows := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM small"})
@@ -318,13 +325,16 @@ func TestAResponseOverTheSizeLimitFails(t *testing.T) {
 
 			// The response of 64 MiB is not recorded: the comparison of the
 			// entry points would hold its JSON for each combination.
-			at, want := sizedResponse(t, big, responseMaxBytes)
+			at, want := sizedResponse(t, big, responseMaxBytes, sampleWM)
 			res, err := cl.rawTx(t.Context(), at)
 			if err != nil {
 				t.Fatalf("ExecuteTx with a response of %d bytes = %v, want the response", responseMaxBytes, err)
 			}
-			if n := proto.Size(res); n != responseMaxBytes || !proto.Equal(res, want) {
-				t.Errorf("ExecuteTx with a response of %d bytes returned a response of %d bytes that differs from the one wanted: %t", responseMaxBytes, n, !proto.Equal(res, want))
+			checkOpaqueWatermark(t, "ExecuteTx", res.GetWatermark())
+			gotClone := proto.CloneOf(res)
+			gotClone.Watermark = want.GetWatermark()
+			if n := proto.Size(res); n != responseMaxBytes || !proto.Equal(gotClone, want) {
+				t.Errorf("ExecuteTx with a response of %d bytes returned a response of %d bytes that differs from the one wanted: %t", responseMaxBytes, n, !proto.Equal(gotClone, want))
 			}
 		},
 	})

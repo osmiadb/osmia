@@ -59,6 +59,9 @@ type TxMeta struct {
 	// it changed the catalog, and otherwise the catalog version of the
 	// snapshot of the run that ended the batch.
 	CatalogVersion logentry.LSN
+	// Watermark is the opaque encoded causal watermark for a data batch, or
+	// empty for a catalog batch.
+	Watermark string
 }
 
 // ExecuteTx runs steps as one batch transaction with the tenant ID tn, or
@@ -166,6 +169,12 @@ type Batch struct {
 	// Digest when it has none. A batch of a tenant passes the fence of the
 	// tenant with it.
 	Fence fencetoken.Digest
+	// MinWatermark is the optional raw min_watermark token validated after
+	// scope, fence, and idempotency replay checks.
+	MinWatermark string
+	// SetWatermark, when non-nil, receives the candidate or final encoded
+	// watermark before Fit runs.
+	SetWatermark func(string)
 	// Auth selects whether the batch runs as a data or catalog transaction
 	// and carries the matching capability.
 	Auth BatchAuth
@@ -237,6 +246,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	br := &batchRun{
 		parsed: parsed, pages: pages, steps: steps, fit: fit, hasDDL: hasDDL,
 		readOnly: b.ReadOnly, dryRun: b.DryRun, fence: b.Fence, fenceCaller: fenceCaller,
+		minWatermark: b.MinWatermark, setWatermark: b.SetWatermark,
 		auth: b.Auth,
 	}
 	if target != nil {
@@ -263,14 +273,19 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchR
 	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
 		return nil, TxMeta{}, err
 	}
+	if !hasDDL {
+		if _, err := requireDatabaseID(p.router); err != nil {
+			return nil, TxMeta{}, err
+		}
+	}
 	b.req = newRequest(ctx, tn)
 	b.plans = p.plans
 	if b.readOnly || b.dryRun {
-		results, ver, err := p.runUncommitted(ctx, b)
+		results, ver, err := p.runUncommitted(ctx, b, targetShard)
 		if err != nil {
 			return nil, TxMeta{}, err
 		}
-		return results, TxMeta{DDL: hasDDL, CatalogVersion: ver}, nil
+		return results, TxMeta{DDL: hasDDL, CatalogVersion: ver, Watermark: b.watermark}, nil
 	}
 	if key != nil {
 		k, err := idempotency.RecordKey(tn, key.Key)
@@ -288,11 +303,11 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchR
 		}
 		b.key = &keyOfBatch{Idempotency: *key, record: k, kind: kind, fence: b.fence}
 	}
-	results, err = p.runBatch(ctx, b)
+	results, err = p.runBatch(ctx, b, targetShard)
 	if err != nil {
 		return nil, TxMeta{}, err
 	}
-	meta = TxMeta{DDL: hasDDL, CatalogVersion: b.catalogVersion}
+	meta = TxMeta{DDL: hasDDL, CatalogVersion: b.catalogVersion, Watermark: b.watermark}
 	if b.key != nil && b.key.replayed {
 		return nil, meta, nil
 	}
@@ -358,6 +373,12 @@ type batchRun struct {
 	readOnly, dryRun bool
 	fence            fencetoken.Digest
 	fenceCaller      func() (keyspace.FenceCaller, error)
+	minWatermark     string
+	setWatermark     func(string)
+	watermark        string
+	wmChecked        bool
+	minLSN           logentry.LSN
+	minCatVer        logentry.LSN
 	auth             BatchAuth
 	prebound         []preboundStep
 	preboundVersion  logentry.LSN
@@ -380,40 +401,61 @@ func (b *batchRun) page(i int) exec.PageRequest {
 // snapshot. A read-only batch records no read. A dry run runs every check
 // of the statements, and the checks of the end of a transaction of the
 // catalog, as a commit would.
-func (p *Processor) runUncommitted(ctx context.Context, b *batchRun) ([]exec.Result, logentry.LSN, error) {
-	s, err := p.sharedRefs.TenantSnapshot(ctx, b.req.Tenant(), 0)
-	if err != nil {
-		return nil, 0, err
-	}
-	var shared *snapshots.Handle
-	if p.sharedRefs.IsTenantShard() {
-		s, shared, err = p.sharedRefs.Align(ctx, b.req.Tenant(), s, 0, func(sn *snapshots.Handle) (bool, error) {
-			return sharedrefs.BatchReferences(b.parsed, sn)
-		})
+func (p *Processor) runUncommitted(ctx context.Context, b *batchRun, targetShard ids.ShardID) ([]exec.Result, logentry.LSN, error) {
+	for {
+		s, err := p.sharedRefs.TenantSnapshot(ctx, b.req.Tenant(), b.minLSN)
 		if err != nil {
 			return nil, 0, err
 		}
+		var shared *snapshots.Handle
+		if p.sharedRefs.IsTenantShard() {
+			s, shared, err = p.sharedRefs.Align(ctx, b.req.Tenant(), s, b.minLSN, func(sn *snapshots.Handle) (bool, error) {
+				return sharedrefs.BatchReferences(b.parsed, sn)
+			})
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		ver := s.Catalog().Version()
+		lead := &uncommittedLeader{ids: p.adj, state: s, numbers: map[string]uint64{}}
+		var tx *txn.Tx
+		if shared == nil {
+			tx = txn.New(s, lead, b.req)
+		} else {
+			tx = txn.NewWithShared(s, shared, lead, b.req)
+		}
+		if b.readOnly {
+			tx.ReadOnly()
+		}
+		first, firstAuth, _, err := p.admitBatch(ctx, tx, b)
+		if err != nil {
+			return nil, 0, abort(tx, err)
+		}
+		if b.minWatermark != "" && !b.wmChecked {
+			wb, werr := enforceMinWatermark(ctx, p, targetShard, p.journal, b.req.Tenant(), b.minWatermark)
+			if werr != nil {
+				return nil, 0, abort(tx, werr)
+			}
+			b.wmChecked = true
+			b.minLSN = max(b.minLSN, wb.minLSN)
+			b.minCatVer = max(b.minCatVer, wb.minCatVer)
+			refLSN, hasRef := wb.refLSN.Get()
+			if s.LSN() < b.minLSN || s.CatalogVersion() < b.minCatVer || (hasRef && shared != nil && shared.LSN() < refLSN) {
+				if cerr := tx.Close(); cerr != nil {
+					return nil, 0, cerr
+				}
+				continue
+			}
+		}
+		if err := setBatchCandidateWatermark(p, b, tx.Tenant(), s, shared); err != nil {
+			return nil, 0, abort(tx, err)
+		}
+		results, err := runSteps(ctx, p.auth, tx, b, p.lead, errDryRunDeferred, first, firstAuth, diskfull.IsFull(p.diskFull))
+		if err = abort(tx, err); err != nil {
+			return nil, 0, err
+		}
+		return results, ver, nil
 	}
-	ver := s.Catalog().Version()
-	lead := &uncommittedLeader{ids: p.adj, state: s, numbers: map[string]uint64{}}
-	var tx *txn.Tx
-	if shared == nil {
-		tx = txn.New(s, lead, b.req)
-	} else {
-		tx = txn.NewWithShared(s, shared, lead, b.req)
-	}
-	if b.readOnly {
-		tx.ReadOnly()
-	}
-	first, firstAuth, _, err := p.admitBatch(ctx, tx, b)
-	if err != nil {
-		return nil, 0, abort(tx, err)
-	}
-	results, err := runSteps(ctx, p.auth, tx, b, p.lead, errDryRunDeferred, first, firstAuth, diskfull.IsFull(p.diskFull))
-	if err = abort(tx, err); err != nil {
-		return nil, 0, err
-	}
-	return results, ver, nil
 }
 
 // uncommittedLeader is the txn.Leader of a run that commits nothing. It
@@ -505,85 +547,116 @@ func readOnlyStatement(parsed *syntax.Parsed) error {
 // with, and checks the preconditions of that run first. It fails with
 // errConflict when the batch conflicts, and then keeps in b the
 // preconditions of the run and the LSN to read from.
-func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Result, error) {
-	s, err := p.sharedRefs.TenantSnapshot(ctx, b.req.Tenant(), b.seen)
-	if err != nil {
-		return nil, err
-	}
-	var shared *snapshots.Handle
-	if p.sharedRefs.IsTenantShard() {
-		s, shared, err = p.sharedRefs.Align(ctx, b.req.Tenant(), s, b.seen, func(sn *snapshots.Handle) (bool, error) {
-			return sharedrefs.BatchReferences(b.parsed, sn)
-		})
+func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard ids.ShardID) ([]exec.Result, error) {
+	for {
+		minLSN := max(b.seen, b.minLSN)
+		s, err := p.sharedRefs.TenantSnapshot(ctx, b.req.Tenant(), minLSN)
 		if err != nil {
 			return nil, err
 		}
-		if shared != nil {
-			b.usesShared = true
+		var shared *snapshots.Handle
+		if p.sharedRefs.IsTenantShard() {
+			s, shared, err = p.sharedRefs.Align(ctx, b.req.Tenant(), s, minLSN, func(sn *snapshots.Handle) (bool, error) {
+				return sharedrefs.BatchReferences(b.parsed, sn)
+			})
+			if err != nil {
+				return nil, err
+			}
+			if shared != nil {
+				b.usesShared = true
+			}
 		}
-	}
-	snapCatalog := s.Catalog().Version()
-	tx := p.newTxWithShared(s, shared, b.req)
-	first, firstAuth, done, err := p.admitBatch(ctx, tx, b)
-	if done || err != nil {
-		if done && err == nil {
+		sLSN := s.LSN()
+		sharedLSN := sharedHandleLSN(shared)
+		snapCatalog := s.Catalog().Version()
+		tx := p.newTxWithShared(s, shared, b.req)
+		first, firstAuth, done, err := p.admitBatch(ctx, tx, b)
+		if done || err != nil {
+			if done && err == nil {
+				b.catalogVersion = snapCatalog
+			}
+			return nil, abort(tx, err)
+		}
+		if b.minWatermark != "" && !b.wmChecked {
+			wb, werr := enforceMinWatermark(ctx, p, targetShard, p.journal, b.req.Tenant(), b.minWatermark)
+			if werr != nil {
+				return nil, abort(tx, werr)
+			}
+			b.wmChecked = true
+			b.minLSN = max(b.minLSN, wb.minLSN)
+			b.minCatVer = max(b.minCatVer, wb.minCatVer)
+			refLSN, hasRef := wb.refLSN.Get()
+			if sLSN < b.minLSN || snapCatalog < b.minCatVer || (hasRef && shared != nil && shared.LSN() < refLSN) {
+				if cerr := tx.Close(); cerr != nil {
+					return nil, cerr
+				}
+				continue
+			}
+		}
+		if b.runs > 0 {
+			if err := p.again(s, *b); err != nil {
+				return nil, abort(tx, err)
+			}
+		}
+		if err := setBatchCandidateWatermark(p, b, tx.Tenant(), s, shared); err != nil {
+			return nil, abort(tx, err)
+		}
+		b.runs++
+		start := p.wall.Now()
+		results, err := run(ctx, p.auth, p.router, tx, b, p.lead, first, firstAuth, diskfull.IsFull(p.diskFull))
+		b.took = p.wall.Now().Sub(start)
+		if d, ok := errors.AsType[commitrequest.CounterDeleted](err); ok {
+			// The run took a number of a counter that an entry after its
+			// snapshot deleted, so it cannot commit: it conflicts with that
+			// entry, and the next run reads a state at it or after it.
+			b.conflicted, b.limited, b.seen, b.read = tx.Preconditions(), false, max(b.seen, d.Deleted), txn.Conflicted{}
+			return nil, abort(tx, conflictError{last: d.Deleted, reason: commitrequest.Conflict})
+		}
+		if err != nil {
+			return nil, abort(tx, err)
+		}
+		audits, err := buildBatchAudit(p, b.parsed, tx.Tenant())
+		if err != nil {
+			return nil, abort(tx, err)
+		}
+		p.batchHold.Wait()
+		if shardID, ok := p.sharedRefs.CommitCatchUpShard().Get(); ok && !tx.WroteNothing() {
+			if err := p.catchUpCatalog(ctx, shardID); err != nil {
+				return nil, abort(tx, err)
+			}
+		}
+		ca := &commitAuth{
+			principal:    b.auth.principal(),
+			tenant:       tx.Tenant(),
+			isCatalog:    b.hasDDL,
+			privileges:   b.privs,
+			nonLifecycle: b.nonLifecycle,
+			audits:       audits,
+		}
+		cr, err := p.commitCatalog(ctx, tx, p.adj.Commit, batchDiskFullPolicy(b), ca)
+		if err != nil {
+			if c, ok := errors.AsType[conflictError](err); ok {
+				b.conflicted = tx.Preconditions()
+				b.limited = errors.Is(err, errHistoryLimit)
+				b.seen = c.last
+				b.read = c.read
+			}
+			return nil, err
+		}
+		if cr.committed {
+			b.catalogVersion = cr.catalogVersion
+		} else {
 			b.catalogVersion = snapCatalog
 		}
-		return nil, abort(tx, err)
-	}
-	if b.runs > 0 {
-		if err := p.again(s, *b); err != nil {
-			return nil, abort(tx, err)
+		if !b.hasDDL {
+			wm, werr := encodeCommittedOrSnapshotWatermark(p.router, b.req.Tenant(), cr.commitPos, sLSN, cr.ansLSN, sharedLSN, snapCatalog)
+			if werr != nil {
+				return nil, werr
+			}
+			b.watermark = wm
 		}
+		return results, nil
 	}
-	b.runs++
-	start := p.wall.Now()
-	results, err := run(ctx, p.auth, tx, b, p.lead, first, firstAuth, diskfull.IsFull(p.diskFull))
-	b.took = p.wall.Now().Sub(start)
-	if d, ok := errors.AsType[commitrequest.CounterDeleted](err); ok {
-		// The run took a number of a counter that an entry after its
-		// snapshot deleted, so it cannot commit: it conflicts with that
-		// entry, and the next run reads a state at it or after it.
-		b.conflicted, b.limited, b.seen, b.read = tx.Preconditions(), false, max(b.seen, d.Deleted), txn.Conflicted{}
-		return nil, abort(tx, conflictError{last: d.Deleted, reason: commitrequest.Conflict})
-	}
-	if err != nil {
-		return nil, abort(tx, err)
-	}
-	audits, err := buildBatchAudit(p, b.parsed, tx.Tenant())
-	if err != nil {
-		return nil, abort(tx, err)
-	}
-	p.batchHold.Wait()
-	if shardID, ok := p.sharedRefs.CommitCatchUpShard().Get(); ok && !tx.WroteNothing() {
-		if err := p.catchUpCatalog(ctx, shardID); err != nil {
-			return nil, abort(tx, err)
-		}
-	}
-	ca := &commitAuth{
-		principal:    b.auth.principal(),
-		tenant:       tx.Tenant(),
-		isCatalog:    b.hasDDL,
-		privileges:   b.privs,
-		nonLifecycle: b.nonLifecycle,
-		audits:       audits,
-	}
-	ver, committed, err := p.commitCatalog(ctx, tx, p.adj.Commit, batchDiskFullPolicy(b), ca)
-	if err != nil {
-		if c, ok := errors.AsType[conflictError](err); ok {
-			b.conflicted = tx.Preconditions()
-			b.limited = errors.Is(err, errHistoryLimit)
-			b.seen = c.last
-			b.read = c.read
-		}
-		return nil, err
-	}
-	if committed {
-		b.catalogVersion = ver
-	} else {
-		b.catalogVersion = snapCatalog
-	}
-	return results, nil
 }
 
 // runAloneBatch runs the batch b alone, from its snapshot to the append of
@@ -635,7 +708,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		}
 		// The run alone begins once the shard applied its LSN, so the
 		// snapshot does not wait while the run stops every other commit.
-		s, err := p.snapshot(ctx, max(confirmed, alone.LSN()), true)
+		s, err := p.snapshot(ctx, max(confirmed, alone.LSN(), b.minLSN), true)
 		if err != nil {
 			alone.End()
 			return nil, errors.Join(err, snapshots.CloseIfOpen(shared))
@@ -680,6 +753,8 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 			}
 		}
 		defer alone.End()
+		sLSN := s.LSN()
+		sharedLSN := sharedHandleLSN(shared)
 		snapCatalog := s.Catalog().Version()
 		var tx *txn.Tx
 		if shared != nil {
@@ -697,7 +772,10 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		if err := p.again(s, *b); err != nil {
 			return nil, abort(tx, err)
 		}
-		results, err := run(ctx, p.auth, tx, b, p.lead, first, firstAuth, diskfull.IsFull(p.diskFull))
+		if err := setBatchCandidateWatermark(p, b, tx.Tenant(), s, shared); err != nil {
+			return nil, abort(tx, err)
+		}
+		results, err := run(ctx, p.auth, p.router, tx, b, p.lead, first, firstAuth, diskfull.IsFull(p.diskFull))
 		if err != nil {
 			return nil, abort(tx, err)
 		}
@@ -725,7 +803,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 			nonLifecycle: b.nonLifecycle,
 			audits:       audits,
 		}
-		ver, committed, err := p.commitCatalog(ctx, tx, send, batchDiskFullPolicy(b), ca)
+		cr, err := p.commitCatalog(ctx, tx, send, batchDiskFullPolicy(b), ca)
 		if err != nil {
 			if c, ok := errors.AsType[conflictError](err); ok {
 				b.conflicted = tx.Preconditions()
@@ -735,10 +813,17 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 			}
 			return nil, err
 		}
-		if committed {
-			b.catalogVersion = ver
+		if cr.committed {
+			b.catalogVersion = cr.catalogVersion
 		} else {
 			b.catalogVersion = snapCatalog
+		}
+		if !b.hasDDL {
+			wm, werr := encodeCommittedOrSnapshotWatermark(p.router, b.req.Tenant(), cr.commitPos, sLSN, cr.ansLSN, sharedLSN, snapCatalog)
+			if werr != nil {
+				return nil, werr
+			}
+			b.watermark = wm
 		}
 		return results, nil
 	}
@@ -756,12 +841,21 @@ func newStepBinder(steps []Step) *stepbind.Resolver {
 // returns the result of each step, as runSteps does. When the batch emits
 // events, the commit of tx completes the results, as complete does. first
 // is the result of the first step when it ran before, or nil.
-func run(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead exec.Leader, first *exec.Result, firstAuth firstStepAuth, full bool) ([]exec.Result, error) {
+func run(ctx context.Context, az authorizer, router ShardRouter, tx *txn.Tx, b *batchRun, lead exec.Leader, first *exec.Result, firstAuth firstStepAuth, full bool) ([]exec.Result, error) {
 	results, err := runSteps(ctx, az, tx, b, lead, nil, first, firstAuth, full)
 	if err != nil {
 		return nil, err
 	}
 	tx.Finish(func(f commitrequest.Finalized, causedBy [][16]byte) error {
+		if !b.hasDDL {
+			wm, werr := encodeCommitPos(router, tx.Tenant(), f.CommitPos)
+			if werr != nil {
+				return werr
+			}
+			if b.setWatermark != nil {
+				b.setWatermark(wm)
+			}
+		}
 		return complete(results, f, causedBy, b.fit)
 	})
 	if b.key != nil {

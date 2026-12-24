@@ -211,11 +211,11 @@ func recordBytes(m proto.Message) ([]byte, error) {
 }
 
 // requestHash returns the SHA-256 hash of the canonical bytes of the request
-// m without its fields tag and fence_token, and then, when fence is the
-// digest of a token, the field fence_token with the digest in place of the
-// token. Two requests with the same fields and values have the same hash,
-// so the hash compares two requests. The hash reads no fence_token: the DB
-// keeps a fence token only as its digest.
+// m without its fields tag, fence_token, and min_watermark, and then, when
+// fence is the digest of a token, the field fence_token with the digest in
+// place of the token. Two requests with the same fields and values have the
+// same hash, so the hash compares two requests. The hash reads no
+// fence_token: the DB keeps a fence token only as its digest.
 //
 // The canonical bytes are the Protobuf encoding of m with each field in the
 // order of the field numbers, each element of a repeated field as its own
@@ -228,7 +228,7 @@ func recordBytes(m proto.Message) ([]byte, error) {
 // adds is absent from the requests of the clients that do not set it, and
 // does not change their hash.
 func requestHash(m protoreflect.Message, fence fencetoken.Digest) [sha256.Size]byte {
-	b := appendCanonical(nil, m, "tag", "fence_token")
+	b := appendCanonical(nil, m, "tag", "fence_token", "min_watermark")
 	if fd := m.Descriptor().Fields().ByName("fence_token"); fd != nil && fence.Has() {
 		sum := fence.Sum()
 		b = protowire.AppendTag(b, fd.Number(), protowire.BytesType)

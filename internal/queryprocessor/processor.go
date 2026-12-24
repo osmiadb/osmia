@@ -119,6 +119,7 @@ package queryprocessor
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -441,7 +442,11 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 	})
 	p.catalogs = catalogs
 	if p.router == nil {
-		p.router = singleShardRouter{shard: singleShard{reader: p.reader}}
+		dbID, err := ids.NewDatabaseID(rand.Reader)
+		if err != nil {
+			return nil, fmt.Errorf("start the leader: %w", err)
+		}
+		p.router = singleShardRouter{shard: singleShard{reader: p.reader}, dbID: opt.Some(dbID)}
 	}
 	p.auth = authorizer{
 		clock:    c.Clock,

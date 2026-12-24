@@ -81,12 +81,6 @@ func TestAFieldThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 
 		job, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB DELETE FROM t", DryRun: true})
 		check("StartJobRequest.dry_run", record(t, "StartJob", job, err))
-		got, _ := cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{MinWatermark: "wm"}))
-		check("BeginTx.min_watermark", got)
-		qGot, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT id FROM t", MinWatermark: "wm"})
-		check("QueryRequest.min_watermark", qGot)
-		txRes, txErr := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep("SELECT id FROM t")}, MinWatermark: "wm"})
-		check("ExecuteTxRequest.min_watermark", record(t, "ExecuteTx", txRes, txErr))
 
 		wantIDs(t, "after the requests that failed", cl)
 		cl.execDDL(t, sqlStep("CREATE TABLE u (id INT64, PRIMARY KEY (id))"))

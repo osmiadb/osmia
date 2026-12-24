@@ -83,6 +83,7 @@ var settleWritesCompleted = statements.NewTable(statements.Cases[bool]{
 	ResumeBackground:       false,
 	DropOutbox:             false,
 	KillQuery:              false,
+	KillWatch:              false,
 	AlterCluster:           false,
 	Begin:                  false,
 	Commit:                 false,

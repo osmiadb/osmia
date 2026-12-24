@@ -2,8 +2,12 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"time"
 
+	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -11,7 +15,172 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/node/internal/watchreg"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
+
+type nodeWatchRegistry struct {
+	n *Node
+}
+
+var _ queryprocessor.WatchRegistry = nodeWatchRegistry{}
+
+func (r nodeWatchRegistry) ReserveSlot() (func(), error) {
+	return r.n.watches.ReserveSlot()
+}
+
+func (r nodeWatchRegistry) RegisterProvisional(ctx context.Context, spec queryprocessor.WatchSpec) (queryprocessor.WatchHandle, queryprocessor.WatchPos, error) {
+	var tenantSpec opt.Val[watchreg.TenantSpec]
+	if ts, ok := spec.Tenant.Get(); ok {
+		tenantSpec = opt.Some(watchreg.TenantSpec{
+			Key:        ts.Key,
+			TypeName:   ts.TypeName,
+			FenceKey:   ts.FenceKey,
+			FenceToken: ts.FenceToken,
+		})
+	}
+	h, pos, err := r.n.watches.RegisterProvisional(ctx, watchreg.Spec{
+		ID:                 spec.ID,
+		ShardID:            spec.ShardID,
+		BasePos:            toWatchregPos(spec.BasePos),
+		ReadsShared:        spec.ReadsShared,
+		LocalReads:         spec.LocalReads,
+		SharedReads:        spec.SharedReads,
+		ReadRecordBytes:    spec.ReadRecordBytes,
+		Tenant:             tenantSpec,
+		Principal:          spec.Principal,
+		Tag:                spec.Tag,
+		StartedAt:          spec.StartedAt,
+		Fingerprint:        spec.Fingerprint,
+		Statement:          spec.Statement,
+		StatementTruncated: spec.StatementTruncated,
+		Evict:              spec.Evict,
+		ReleaseSlot:        spec.ReleaseSlot,
+	})
+	if err != nil {
+		return nil, queryprocessor.WatchPos{}, err
+	}
+	return nodeWatchHandle{h: h}, fromWatchregPos(pos), nil
+}
+
+func (r nodeWatchRegistry) CheckLocalHistory(shardID ids.ShardID, baseLSN logentry.LSN, reads []commitrequest.Range) queryprocessor.WatchHistoryResult {
+	if len(reads) == 0 {
+		return queryprocessor.WatchHistoryClean
+	}
+	sh := r.n.byID[shardID]
+	if sh == nil || sh.history == nil {
+		return queryprocessor.WatchHistoryTrimmed
+	}
+	return fromAdjWatchHistory(sh.history.CheckWatch(baseLSN, reads))
+}
+
+func (r nodeWatchRegistry) CheckRefHistory(baseRefLSN logentry.LSN, reads []commitrequest.Range) queryprocessor.WatchHistoryResult {
+	if len(reads) == 0 {
+		return queryprocessor.WatchHistoryClean
+	}
+	if r.n.ref == nil {
+		return queryprocessor.WatchHistoryTrimmed
+	}
+	return fromAdjWatchHistory(r.n.ref.CheckWatch(baseRefLSN, reads))
+}
+
+func (r nodeWatchRegistry) RecordEvent(shardID ids.ShardID, outcome queryprocessor.WatchOutcome) {
+	switch outcome.(type) {
+	case queryprocessor.WatchOutcomeChanged:
+		r.n.watches.RecordEvent(shardID, watchreg.OutcomeChanged{})
+	case queryprocessor.WatchOutcomeCatalogChanged:
+		r.n.watches.RecordEvent(shardID, watchreg.OutcomeCatalogChanged{})
+	case queryprocessor.WatchOutcomeHistoryOverflow:
+		r.n.watches.RecordEvent(shardID, watchreg.OutcomeHistoryOverflow{})
+	case queryprocessor.WatchOutcomeSnapshotRestored:
+		r.n.watches.RecordEvent(shardID, watchreg.OutcomeSnapshotRestored{})
+	}
+}
+
+type nodeWatchHandle struct {
+	h *watchreg.Handle
+}
+
+func (h nodeWatchHandle) ID() ids.WatchID { return h.h.ID() }
+func (h nodeWatchHandle) Promote() bool   { return h.h.Promote() }
+func (h nodeWatchHandle) Close()          { h.h.Close() }
+
+func (h nodeWatchHandle) TryWake() (queryprocessor.WatchWakeEvent, bool) {
+	select {
+	case ev := <-h.h.Wake():
+		return fromWatchregWake(ev), true
+	default:
+		return queryprocessor.WatchWakeEvent{}, false
+	}
+}
+
+func (h nodeWatchHandle) Wait(ctx context.Context, hb <-chan time.Time) queryprocessor.WatchWaitResult {
+	select {
+	case ev := <-h.h.Wake():
+		return queryprocessor.WatchWaitWake{Event: fromWatchregWake(ev)}
+	case <-hb:
+		return queryprocessor.WatchWaitHeartbeat{}
+	case <-ctx.Done():
+		return queryprocessor.WatchWaitDone{Err: ctx.Err()}
+	}
+}
+
+func toWatchregPos(p queryprocessor.WatchPos) watchreg.Pos {
+	return watchreg.Pos{
+		LSN:            p.LSN,
+		RefLSN:         p.RefLSN,
+		CatalogVersion: p.CatalogVersion,
+		ShardMapEpoch:  p.ShardMapEpoch,
+	}
+}
+
+func fromWatchregPos(p watchreg.Pos) queryprocessor.WatchPos {
+	return queryprocessor.WatchPos{
+		LSN:            p.LSN,
+		RefLSN:         p.RefLSN,
+		CatalogVersion: p.CatalogVersion,
+		ShardMapEpoch:  p.ShardMapEpoch,
+	}
+}
+
+func fromWatchregWake(ev watchreg.WakeEvent) queryprocessor.WatchWakeEvent {
+	var out queryprocessor.WatchOutcome
+	switch o := ev.Outcome.(type) {
+	case watchreg.OutcomeChanged:
+		out = queryprocessor.WatchOutcomeChanged{}
+	case watchreg.OutcomeCatalogChanged:
+		out = queryprocessor.WatchOutcomeCatalogChanged{}
+	case watchreg.OutcomeHistoryOverflow:
+		out = queryprocessor.WatchOutcomeHistoryOverflow{}
+	case watchreg.OutcomeSnapshotRestored:
+		out = queryprocessor.WatchOutcomeSnapshotRestored{}
+	case watchreg.OutcomeFenced:
+		out = queryprocessor.WatchOutcomeFenced{
+			Tenant:  o.Tenant,
+			Fenced:  o.Fenced,
+			FenceID: o.FenceID,
+		}
+	case watchreg.OutcomeKilled:
+		out = queryprocessor.WatchOutcomeKilled{}
+	case watchreg.OutcomeClosed:
+		out = queryprocessor.WatchOutcomeClosed{}
+	}
+	return queryprocessor.WatchWakeEvent{
+		Outcome: out,
+		Pos:     fromWatchregPos(ev.Pos),
+	}
+}
+
+func fromAdjWatchHistory(res adjudicator.WatchHistoryResult) queryprocessor.WatchHistoryResult {
+	switch res {
+	case adjudicator.WatchHistoryClean:
+		return queryprocessor.WatchHistoryClean
+	case adjudicator.WatchHistoryChanged:
+		return queryprocessor.WatchHistoryChanged
+	case adjudicator.WatchHistoryTrimmed:
+		return queryprocessor.WatchHistoryTrimmed
+	}
+	return queryprocessor.WatchHistoryTrimmed
+}
 
 func initWatchRegistry(n *Node) *watchreg.Registry {
 	epoch := n.router.currentMap().Epoch

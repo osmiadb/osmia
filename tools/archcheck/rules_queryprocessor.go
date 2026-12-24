@@ -16,6 +16,7 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/internal/slotgate",
 			"queryprocessor/internal/snapshots",
 			"queryprocessor/internal/stepbind",
+			"queryprocessor/internal/watchscan",
 			"queryprocessor/sql/exec",
 			"queryprocessor/sql/plan",
 			"queryprocessor/sql/bind",

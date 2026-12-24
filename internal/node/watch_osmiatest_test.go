@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -31,8 +32,10 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -793,3 +796,88 @@ func TestNodeWatchSetMapAdvancesShardMapEpoch(t *testing.T) {
 		t.Fatalf("idle shard W_reg.ShardMapEpoch = %d, want %d", wIdle.ShardMapEpoch, nextEpoch)
 	}
 }
+
+func TestNodeRunWatchForcedGapCommitAndSharedOverflow(t *testing.T) {
+	n, p := openTestNode(t, clock.Real{})
+	tnA, _, _, _ := distinctShardTenants(t, p)
+
+	mustRun(t, p, tenant.Key{},
+		"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+		"CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED",
+		"CREATE TABLE items (tn tk_string, id INT64, qty INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
+	)
+	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 10)")
+	mustRun(t, p, tnA, "INSERT INTO items (id, qty) VALUES (1, 5)")
+
+	// Capture a local-only watermark (no RefLSN) for tnA.
+	var localOnlyWM string
+	qCtx := queryprocessor.WithWatermarkReport(t.Context(), func(w string) { localOnlyWM = w })
+	if err := p.Query(qCtx, tnA, "SELECT id, qty FROM items", nil, noopWatchRows{}); err != nil {
+		t.Fatalf("Query localOnly: %v", err)
+	}
+	if localOnlyWM == "" {
+		t.Fatal("expected non-empty local watermark")
+	}
+
+	// Reading a SHARED table with an after_watermark lacking RefLSN emits WATCH_STATE_CHANGED via HistoryOverflow.
+	var overflowFrames []queryprocessor.WatchFrame
+	if err := queryprocessor.RunWatch(t.Context(), p, nil, queryprocessor.WatchRequest{
+		Tenant:         tnA,
+		SQL:            "SELECT id, lim FROM plans",
+		AfterWatermark: localOnlyWM,
+		Cap:            internalcap.MintLoopbackQuery(),
+		Send: func(f queryprocessor.WatchFrame) error {
+			overflowFrames = append(overflowFrames, f)
+			return nil
+		},
+	}); err != nil {
+		t.Fatalf("RunWatch shared missing RefLSN: %v", err)
+	}
+	if len(overflowFrames) != 1 || overflowFrames[0].State != queryprocessor.WatchStateChanged || overflowFrames[0].Watermark == "" {
+		t.Fatalf("shared missing RefLSN frames = %+v, want single WATCH_STATE_CHANGED", overflowFrames)
+	}
+
+	// Force a gap commit between Phase 1 q.Close() and RegisterProvisional using testport.Stall.
+	testport.SetFault(testport.Clock, queryprocessor.WatchBeforeRegisterStall, true)
+	t.Cleanup(func() { testport.SetFault(testport.Clock, queryprocessor.WatchBeforeRegisterStall, false) })
+
+	var (
+		mu     sync.Mutex
+		frames []queryprocessor.WatchFrame
+	)
+	w := testworkers.Start(1, func(int) error {
+		return queryprocessor.RunWatch(t.Context(), p, nil, queryprocessor.WatchRequest{
+			Tenant: tnA,
+			SQL:    "SELECT id, qty FROM items",
+			Cap:    internalcap.MintLoopbackQuery(),
+			Send: func(f queryprocessor.WatchFrame) error {
+				mu.Lock()
+				frames = append(frames, f)
+				mu.Unlock()
+				return nil
+			},
+		})
+	})
+	for testport.Stalled(testport.Clock, queryprocessor.WatchBeforeRegisterStall) < 1 {
+		runtime.Gosched()
+	}
+	// Commit a mutation strictly inside the (q.Close(), RegisterProvisional) gap.
+	mustRun(t, p, tnA, "INSERT INTO items (id, qty) VALUES (2, 99)")
+	testport.SetFault(testport.Clock, queryprocessor.WatchBeforeRegisterStall, false)
+	if err := w.Wait(); err != nil {
+		t.Fatalf("RunWatch across forced gap: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(frames) != 1 || frames[0].State != queryprocessor.WatchStateChanged || frames[0].Watermark == "" {
+		t.Fatalf("forced gap commit frames = %+v, want single WATCH_STATE_CHANGED without WATCHING", frames)
+	}
+	if got := n.watches.MetricsSnapshot().Shards; len(got) == 0 {
+		t.Fatal("expected watch metrics shards")
+	}
+}
+
+type noopWatchRows struct{}
+
+func (noopWatchRows) Columns([]queryprocessor.Column) error { return nil }
+func (noopWatchRows) Row([]types.Value) error               { return nil }

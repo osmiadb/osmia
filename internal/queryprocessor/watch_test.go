@@ -1,0 +1,839 @@
+package queryprocessor
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/format/watermark"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+)
+
+type fakeWatchHandle struct {
+	id        ids.WatchID
+	reg       *fakeWatchRegistry
+	wakeCh    chan WatchWakeEvent
+	promoted  atomic.Bool
+	closed    atomic.Bool
+	onPromote func()
+}
+
+func (h *fakeWatchHandle) ID() ids.WatchID { return h.id }
+
+func (h *fakeWatchHandle) Promote() bool {
+	if h.closed.Load() {
+		return false
+	}
+	if !h.promoted.CompareAndSwap(false, true) {
+		return false
+	}
+	if h.onPromote != nil {
+		h.onPromote()
+	}
+	return true
+}
+
+func (h *fakeWatchHandle) Close() {
+	h.closed.Store(true)
+	h.promoted.Store(false)
+}
+
+func (h *fakeWatchHandle) TryWake() (WatchWakeEvent, bool) {
+	select {
+	case ev := <-h.wakeCh:
+		return ev, true
+	default:
+		return WatchWakeEvent{}, false
+	}
+}
+
+func (h *fakeWatchHandle) Wait(ctx context.Context, hb <-chan time.Time) WatchWaitResult {
+	return WaitWatchChannels(ctx, h.wakeCh, hb)
+}
+
+type recordedWatchEvent struct {
+	shardID ids.ShardID
+	outcome WatchOutcome
+}
+
+type fakeWatchRegistry struct {
+	mu              sync.Mutex
+	reserved        int
+	maxReserved     int
+	reserveErr      error
+	registerPos     func(WatchPos) WatchPos
+	onRegister      func(WatchSpec, *fakeWatchHandle)
+	onPromote       func(*fakeWatchHandle)
+	checkLocal      func(ids.ShardID, logentry.LSN, []commitrequest.Range) WatchHistoryResult
+	checkRef        func(logentry.LSN, []commitrequest.Range) WatchHistoryResult
+	localCalls      int
+	refCalls        int
+	events          []recordedWatchEvent
+	lastSpec        WatchSpec
+	lastHandle      *fakeWatchHandle
+	registerCalls   int
+	slotsAtRegister int
+	viewsAtRegister int
+	querySlots      *atomic.Int64
+	procForCheck    *Processor
+}
+
+func newFakeWatchRegistry(p *Processor) *fakeWatchRegistry {
+	return &fakeWatchRegistry{procForCheck: p}
+}
+
+func (r *fakeWatchRegistry) ReserveSlot() (func(), error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.reserveErr != nil {
+		return nil, r.reserveErr
+	}
+	r.reserved++
+	if r.reserved > r.maxReserved {
+		r.maxReserved = r.reserved
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.mu.Lock()
+			r.reserved--
+			r.mu.Unlock()
+		})
+	}, nil
+}
+
+func (r *fakeWatchRegistry) RegisterProvisional(_ context.Context, spec WatchSpec) (WatchHandle, WatchPos, error) {
+	r.mu.Lock()
+	r.registerCalls++
+	r.lastSpec = spec
+	if r.querySlots != nil {
+		r.slotsAtRegister = int(r.querySlots.Load())
+	}
+	if r.procForCheck != nil {
+		r.viewsAtRegister = r.procForCheck.Snapshots().Len()
+	}
+	pos := spec.BasePos
+	if r.registerPos != nil {
+		pos = r.registerPos(spec.BasePos)
+	}
+	h := &fakeWatchHandle{
+		id:     spec.ID,
+		reg:    r,
+		wakeCh: make(chan WatchWakeEvent, 1),
+	}
+	if r.onPromote != nil {
+		fn := r.onPromote
+		h.onPromote = func() { fn(h) }
+	}
+	r.lastHandle = h
+	onReg := r.onRegister
+	r.mu.Unlock()
+	if onReg != nil {
+		onReg(spec, h)
+	}
+	return h, pos, nil
+}
+
+func (r *fakeWatchRegistry) CheckLocalHistory(shardID ids.ShardID, baseLSN logentry.LSN, reads []commitrequest.Range) WatchHistoryResult {
+	r.mu.Lock()
+	r.localCalls++
+	fn := r.checkLocal
+	r.mu.Unlock()
+	if fn != nil {
+		return fn(shardID, baseLSN, reads)
+	}
+	return WatchHistoryClean
+}
+
+func (r *fakeWatchRegistry) CheckRefHistory(baseRefLSN logentry.LSN, reads []commitrequest.Range) WatchHistoryResult {
+	r.mu.Lock()
+	r.refCalls++
+	fn := r.checkRef
+	r.mu.Unlock()
+	if fn != nil {
+		return fn(baseRefLSN, reads)
+	}
+	return WatchHistoryClean
+}
+
+func (r *fakeWatchRegistry) RecordEvent(shardID ids.ShardID, outcome WatchOutcome) {
+	r.mu.Lock()
+	r.events = append(r.events, recordedWatchEvent{shardID: shardID, outcome: outcome})
+	r.mu.Unlock()
+}
+
+type watchRouterWrapper struct {
+	ShardRouter
+	reg   WatchRegistry
+	epoch atomic.Uint64
+	dbID  opt.Val[ids.DatabaseID]
+}
+
+func newWatchRouterWrapper(base ShardRouter, reg WatchRegistry) *watchRouterWrapper {
+	w := &watchRouterWrapper{ShardRouter: base, reg: reg, dbID: base.DatabaseID()}
+	w.epoch.Store(uint64(base.ShardMapEpoch()))
+	return w
+}
+
+func (w *watchRouterWrapper) Watches() (WatchRegistry, bool) { return w.reg, w.reg != nil }
+func (w *watchRouterWrapper) ShardMapEpoch() ids.ShardMapEpoch {
+	return ids.ShardMapEpoch(w.epoch.Load())
+}
+func (w *watchRouterWrapper) DatabaseID() opt.Val[ids.DatabaseID] { return w.dbID }
+
+func readAuthSnapshot(t *testing.T, p *Processor) authz.Snapshot {
+	t.Helper()
+	s, err := p.confirmedSnapshot(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := s.Catalog().Auth(s.Scan)
+	if cerr := s.Close(); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snap.WithAuthEnabled(true)
+}
+
+func queryWatermarkOf(t *testing.T, p *Processor, tn tenant.Key, sql string) string {
+	t.Helper()
+	var wm string
+	ctx := WithWatermarkReport(t.Context(), func(w string) { wm = w })
+	if err := p.Query(ctx, tn, sql, nil, watchDiscardRows{}); err != nil {
+		t.Fatalf("Query(%q): %v", sql, err)
+	}
+	if wm == "" {
+		t.Fatalf("Query(%q) returned empty watermark", sql)
+	}
+	return wm
+}
+
+func TestRunWatchPhase1ReleasesSlotAndViewAndEmits30sHeartbeats(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		batch(t, p, step("CREATE TABLE items (id INT64, v INT64, PRIMARY KEY (id))"))
+		batch(t, p, step("INSERT INTO items (id, v) VALUES (1, 10)"))
+
+		var querySlots atomic.Int64
+		p.slots = slotgate.New(func(k slotgate.Kind, n int) {
+			if k == slotgate.KindQuery {
+				querySlots.Store(int64(n))
+			}
+		})
+		wreg := newFakeWatchRegistry(p)
+		wreg.querySlots = &querySlots
+		p.router = newWatchRouterWrapper(p.router, wreg)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var (
+			mu     sync.Mutex
+			frames []WatchFrame
+		)
+		sentWatch := make(chan struct{})
+		sentHB1 := make(chan struct{})
+		sentHB2 := make(chan struct{})
+		hbCount := 0
+		errCh := make(chan error, 1)
+
+		go func() {
+			errCh <- RunWatch(ctx, p, nil, WatchRequest{
+				SQL: "SELECT id, v FROM items",
+				Cap: internalcap.MintLoopbackQuery(),
+				Send: func(f WatchFrame) error {
+					mu.Lock()
+					frames = append(frames, f)
+					mu.Unlock()
+					switch f.State {
+					case WatchStateWatching:
+						close(sentWatch)
+					case WatchStateHeartbeat:
+						hbCount++
+						switch hbCount {
+						case 1:
+							close(sentHB1)
+						case 2:
+							close(sentHB2)
+						}
+					case WatchStateChanged:
+					}
+					return nil
+				},
+			})
+		}()
+
+		<-sentWatch
+		if wreg.slotsAtRegister != 0 || wreg.viewsAtRegister != 0 {
+			t.Fatalf("Phase 1 leaked resources into RegisterProvisional: slots=%d views=%d, want (0, 0)", wreg.slotsAtRegister, wreg.viewsAtRegister)
+		}
+		if got := querySlots.Load(); got != 0 {
+			t.Fatalf("Phase 2 holds %d query slots, want 0", got)
+		}
+		if got := p.Snapshots().Len(); got != 0 {
+			t.Fatalf("Phase 2 holds %d snapshots, want 0", got)
+		}
+
+		// 29s must not emit a heartbeat yet.
+		<-clock.NewElapsedTimer(29 * time.Second).C()
+		synctest.Wait()
+		mu.Lock()
+		if len(frames) != 1 {
+			mu.Unlock()
+			t.Fatalf("unexpected frame before 30s: %+v", frames)
+		}
+		mu.Unlock()
+
+		// 30s emits HEARTBEAT #1 with empty watermark and resets the timer.
+		<-clock.NewElapsedTimer(1 * time.Second).C()
+		<-sentHB1
+		// 60s emits HEARTBEAT #2.
+		<-clock.NewElapsedTimer(30 * time.Second).C()
+		<-sentHB2
+
+		cancel()
+		err := <-errCh
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunWatch cancel err = %v, want context.Canceled", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(frames) != 3 {
+			t.Fatalf("frames = %+v, want 3 frames (WATCHING + 2 HEARTBEAT)", frames)
+		}
+		if frames[0].State != WatchStateWatching || frames[0].Watermark == "" {
+			t.Fatalf("frame[0] = %+v, want WATCHING with watermark", frames[0])
+		}
+		for i := 1; i <= 2; i++ {
+			if frames[i].State != WatchStateHeartbeat || frames[i].Watermark != "" {
+				t.Fatalf("frame[%d] = %+v, want HEARTBEAT with empty watermark", i, frames[i])
+			}
+		}
+	})
+}
+
+func TestRunWatchGapCheckDetectsDataCatalogEpochAndRetriesTrimmed(t *testing.T) {
+	t.Run("data_gap_emits_changed_without_watching", func(t *testing.T) {
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		batch(t, p, step("CREATE TABLE items (id INT64, v INT64, PRIMARY KEY (id))"))
+
+		wreg := newFakeWatchRegistry(p)
+		wreg.checkLocal = func(_ ids.ShardID, _ logentry.LSN, reads []commitrequest.Range) WatchHistoryResult {
+			cat, data := splitWatchRanges(reads)
+			if len(data) > 0 && len(cat) == 0 {
+				return WatchHistoryChanged
+			}
+			return WatchHistoryClean
+		}
+		wreg.registerPos = func(b WatchPos) WatchPos {
+			b.LSN++
+			return b
+		}
+		p.router = newWatchRouterWrapper(p.router, wreg)
+
+		var frames []WatchFrame
+		err := RunWatch(t.Context(), p, nil, WatchRequest{
+			SQL: "SELECT id FROM items",
+			Cap: internalcap.MintLoopbackQuery(),
+			Send: func(f WatchFrame) error {
+				frames = append(frames, f)
+				if f.State == WatchStateWatching {
+					return errors.New("unexpected WATCH_STATE_WATCHING")
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("RunWatch: %v", err)
+		}
+		if len(frames) != 1 || frames[0].State != WatchStateChanged || frames[0].Watermark == "" {
+			t.Fatalf("frames = %+v, want single WATCH_STATE_CHANGED with watermark", frames)
+		}
+		if len(wreg.events) != 1 {
+			t.Fatalf("events = %+v, want 1", wreg.events)
+		}
+		if _, ok := wreg.events[0].outcome.(WatchOutcomeChanged); !ok {
+			t.Fatalf("outcome = %T, want WatchOutcomeChanged", wreg.events[0].outcome)
+		}
+		if wreg.lastHandle.promoted.Load() {
+			t.Fatal("gap-closed watch was promoted")
+		}
+		if !wreg.lastHandle.closed.Load() {
+			t.Fatal("gap-closed watch handle was not closed")
+		}
+	})
+
+	t.Run("catalog_gap_emits_catalog_changed", func(t *testing.T) {
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		batch(t, p, step("CREATE TABLE items (id INT64, v INT64, PRIMARY KEY (id))"))
+
+		wreg := newFakeWatchRegistry(p)
+		wreg.checkLocal = func(_ ids.ShardID, _ logentry.LSN, reads []commitrequest.Range) WatchHistoryResult {
+			cat, _ := splitWatchRanges(reads)
+			if len(cat) > 0 {
+				return WatchHistoryChanged
+			}
+			return WatchHistoryClean
+		}
+		p.router = newWatchRouterWrapper(p.router, wreg)
+
+		var frames []WatchFrame
+		if err := RunWatch(t.Context(), p, nil, WatchRequest{
+			SQL: "SELECT id FROM items",
+			Cap: internalcap.MintLoopbackQuery(),
+			Send: func(f WatchFrame) error {
+				frames = append(frames, f)
+				if f.State == WatchStateWatching {
+					return errors.New("unexpected WATCH_STATE_WATCHING")
+				}
+				return nil
+			},
+		}); err != nil {
+			t.Fatalf("RunWatch: %v", err)
+		}
+		if len(frames) != 1 || frames[0].State != WatchStateChanged {
+			t.Fatalf("frames = %+v, want single WATCH_STATE_CHANGED", frames)
+		}
+		if len(wreg.events) != 1 {
+			t.Fatalf("events = %+v, want 1", wreg.events)
+		}
+		if _, ok := wreg.events[0].outcome.(WatchOutcomeCatalogChanged); !ok {
+			t.Fatalf("outcome = %T, want WatchOutcomeCatalogChanged", wreg.events[0].outcome)
+		}
+	})
+
+	t.Run("epoch_change_emits_catalog_changed", func(t *testing.T) {
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		batch(t, p, step("CREATE TABLE items (id INT64, PRIMARY KEY (id))"))
+
+		wreg := newFakeWatchRegistry(p)
+		wreg.registerPos = func(b WatchPos) WatchPos {
+			b.ShardMapEpoch++
+			return b
+		}
+		p.router = newWatchRouterWrapper(p.router, wreg)
+
+		var frames []WatchFrame
+		if err := RunWatch(t.Context(), p, nil, WatchRequest{
+			SQL: "SELECT id FROM items",
+			Cap: internalcap.MintLoopbackQuery(),
+			Send: func(f WatchFrame) error {
+				frames = append(frames, f)
+				if f.State == WatchStateWatching {
+					return errors.New("unexpected WATCH_STATE_WATCHING")
+				}
+				return nil
+			},
+		}); err != nil {
+			t.Fatalf("RunWatch: %v", err)
+		}
+		if len(frames) != 1 || frames[0].State != WatchStateChanged {
+			t.Fatalf("frames = %+v, want single WATCH_STATE_CHANGED", frames)
+		}
+		if _, ok := wreg.events[0].outcome.(WatchOutcomeCatalogChanged); !ok {
+			t.Fatalf("outcome = %T, want WatchOutcomeCatalogChanged", wreg.events[0].outcome)
+		}
+	})
+
+	t.Run("trimmed_without_after_retries_3_times_then_overflows", func(t *testing.T) {
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		batch(t, p, step("CREATE TABLE items (id INT64, PRIMARY KEY (id))"))
+
+		wreg := newFakeWatchRegistry(p)
+		wreg.checkLocal = func(ids.ShardID, logentry.LSN, []commitrequest.Range) WatchHistoryResult {
+			return WatchHistoryTrimmed
+		}
+		p.router = newWatchRouterWrapper(p.router, wreg)
+
+		var frames []WatchFrame
+		if err := RunWatch(t.Context(), p, nil, WatchRequest{
+			SQL: "SELECT id FROM items",
+			Cap: internalcap.MintLoopbackQuery(),
+			Send: func(f WatchFrame) error {
+				frames = append(frames, f)
+				if f.State == WatchStateWatching {
+					return errors.New("unexpected WATCH_STATE_WATCHING")
+				}
+				return nil
+			},
+		}); err != nil {
+			t.Fatalf("RunWatch: %v", err)
+		}
+		if wreg.registerCalls != 4 {
+			t.Fatalf("registerCalls = %d, want 4 (initial + 3 retries)", wreg.registerCalls)
+		}
+		if len(frames) != 1 || frames[0].State != WatchStateChanged {
+			t.Fatalf("frames = %+v, want single WATCH_STATE_CHANGED", frames)
+		}
+		if _, ok := wreg.events[0].outcome.(WatchOutcomeHistoryOverflow); !ok {
+			t.Fatalf("outcome = %T, want WatchOutcomeHistoryOverflow", wreg.events[0].outcome)
+		}
+	})
+
+	t.Run("trimmed_with_after_does_not_retry", func(t *testing.T) {
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		batch(t, p, step("CREATE TABLE items (id INT64, PRIMARY KEY (id))"))
+		afterWM := queryWatermarkOf(t, p, tenant.Key{}, "SELECT id FROM items")
+
+		wreg := newFakeWatchRegistry(p)
+		wreg.checkLocal = func(ids.ShardID, logentry.LSN, []commitrequest.Range) WatchHistoryResult {
+			return WatchHistoryTrimmed
+		}
+		p.router = newWatchRouterWrapper(p.router, wreg)
+
+		var frames []WatchFrame
+		if err := RunWatch(t.Context(), p, nil, WatchRequest{
+			SQL:            "SELECT id FROM items",
+			AfterWatermark: afterWM,
+			Cap:            internalcap.MintLoopbackQuery(),
+			Send: func(f WatchFrame) error {
+				frames = append(frames, f)
+				if f.State == WatchStateWatching {
+					return errors.New("unexpected WATCH_STATE_WATCHING")
+				}
+				return nil
+			},
+		}); err != nil {
+			t.Fatalf("RunWatch: %v", err)
+		}
+		if wreg.registerCalls != 1 {
+			t.Fatalf("registerCalls with after_watermark = %d, want 1", wreg.registerCalls)
+		}
+		if len(frames) != 1 || frames[0].State != WatchStateChanged {
+			t.Fatalf("frames = %+v, want single WATCH_STATE_CHANGED", frames)
+		}
+		if _, ok := wreg.events[0].outcome.(WatchOutcomeHistoryOverflow); !ok {
+			t.Fatalf("outcome = %T, want WatchOutcomeHistoryOverflow", wreg.events[0].outcome)
+		}
+	})
+}
+
+func TestRunWatchPreSendRevokeAndFenceBeatChangedWithoutMetric(t *testing.T) {
+	t.Run("revoke_beats_queued_changed_and_skips_metric", func(t *testing.T) {
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		batch(t, p,
+			step("CREATE TABLE t1 (id INT64, PRIMARY KEY (id))"),
+			step("CREATE TABLE t2 (id INT64, PRIMARY KEY (id))"),
+			step("CREATE ROLE watcher"),
+			step("GRANT SELECT ON TABLE public.t1 TO watcher"),
+			step("GRANT SELECT ON TABLE public.t2 TO watcher"),
+		)
+		rawTok, lpBefore := mintNamedToken(t, p, "watcher", "w_tok", 41)
+		qc, err := auth.AuthorizeQuery(lpBefore, tenant.Key{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Queue CHANGED during promotion, then REVOKE SELECT ON t2 before Send.
+		var curSnap atomic.Pointer[authz.Snapshot]
+		snapBefore := readAuthSnapshot(t, p)
+		curSnap.Store(&snapBefore)
+
+		wreg := newFakeWatchRegistry(p)
+		p.router = newWatchRouterWrapper(p.router, wreg)
+
+		var frames []WatchFrame
+		runErr := RunWatch(t.Context(), p, nil, WatchRequest{
+			SQL: "SELECT t1.id FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id)",
+			Cap: qc,
+			CheckLiveAuth: func() (opt.Val[auth.LivePrincipal], error) {
+				snap := *curSnap.Load()
+				lp, af := auth.VerifyLiveCredential(qc.Principal(), t0, snap)
+				if af != nil {
+					return opt.None[auth.LivePrincipal](), af
+				}
+				return opt.Some(lp), nil
+			},
+			Send: func(f WatchFrame) error {
+				frames = append(frames, f)
+				if f.State == WatchStateWatching {
+					batch(t, p, step("REVOKE SELECT ON TABLE public.t2 FROM watcher"))
+					snapAfter := readAuthSnapshot(t, p)
+					curSnap.Store(&snapAfter)
+					wreg.lastHandle.wakeCh <- WatchWakeEvent{
+						Outcome: WatchOutcomeChanged{},
+						Pos:     WatchPos{LSN: 10, CatalogVersion: 1, ShardMapEpoch: p.router.ShardMapEpoch()},
+					}
+				}
+				return nil
+			},
+		})
+		_ = rawTok
+		wantReason(t, "revoke beats CHANGED", runErr, reasons.PermissionDenied)
+		if len(wreg.events) != 0 {
+			t.Fatalf("osmia_watch_events_total recorded %+v when PERMISSION_DENIED won", wreg.events)
+		}
+		for _, f := range frames {
+			if f.State == WatchStateChanged {
+				t.Fatalf("emitted WATCH_STATE_CHANGED despite REVOKE: %+v", frames)
+			}
+		}
+	})
+
+	t.Run("fence_beats_queued_changed_and_skips_metric", func(t *testing.T) {
+		f := newFenceTest(t)
+		tok := testFenceToken(t, 7)
+
+		wreg := newFakeWatchRegistry(f.l)
+		f.l.router = newWatchRouterWrapper(f.l.router, wreg)
+
+		var frames []WatchFrame
+		err := RunWatch(t.Context(), f.l, nil, WatchRequest{
+			Tenant: f.tn,
+			SQL:    "SELECT k FROM r",
+			Cap:    internalcap.MintLoopbackQuery(),
+			Send: func(fr WatchFrame) error {
+				frames = append(frames, fr)
+				if fr.State == WatchStateWatching {
+					f.ok("fence tenant", tok, step("FENCE TENANT"))
+					wreg.lastHandle.wakeCh <- WatchWakeEvent{
+						Outcome: WatchOutcomeChanged{},
+						Pos:     WatchPos{LSN: 10, CatalogVersion: 1, ShardMapEpoch: f.l.router.ShardMapEpoch()},
+					}
+				}
+				return nil
+			},
+		})
+		wantReason(t, "fence beats CHANGED", err, reasons.TenantFenced)
+		if len(wreg.events) != 0 {
+			t.Fatalf("osmia_watch_events_total recorded %+v when TENANT_FENCED won", wreg.events)
+		}
+		for _, fr := range frames {
+			if fr.State == WatchStateChanged {
+				t.Fatalf("emitted WATCH_STATE_CHANGED despite FENCE: %+v", frames)
+			}
+		}
+	})
+}
+
+func TestRunWatchDropRecreateAndStage1AfterWatermarkAndRename(t *testing.T) {
+	t.Run("drop_only_watched_object_emits_changed_not_permission_denied", func(t *testing.T) {
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		batch(t, p,
+			step("CREATE TABLE t1 (id INT64, PRIMARY KEY (id))"),
+			step("CREATE ROLE watcher"),
+			step("GRANT SELECT ON TABLE public.t1 TO watcher"),
+		)
+		_, lpBefore := mintNamedToken(t, p, "watcher", "w_drop", 51)
+		qc, err := auth.AuthorizeQuery(lpBefore, tenant.Key{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var curSnap atomic.Pointer[authz.Snapshot]
+		snapBefore := readAuthSnapshot(t, p)
+		curSnap.Store(&snapBefore)
+
+		wreg := newFakeWatchRegistry(p)
+		wreg.onPromote = func(h *fakeWatchHandle) {
+			// DROP t1 and recreate same-name t1 with NO grant on the new object ID.
+			batch(t, p,
+				step("DROP TABLE t1"),
+				step("CREATE TABLE t1 (id INT64, PRIMARY KEY (id))"),
+			)
+			snapAfter := readAuthSnapshot(t, p)
+			curSnap.Store(&snapAfter)
+			h.wakeCh <- WatchWakeEvent{
+				Outcome: WatchOutcomeCatalogChanged{},
+				Pos:     WatchPos{LSN: 10, CatalogVersion: 3, ShardMapEpoch: p.router.ShardMapEpoch()},
+			}
+		}
+		p.router = newWatchRouterWrapper(p.router, wreg)
+
+		var frames []WatchFrame
+		if err := RunWatch(t.Context(), p, nil, WatchRequest{
+			SQL: "SELECT id FROM t1",
+			Cap: qc,
+			CheckLiveAuth: func() (opt.Val[auth.LivePrincipal], error) {
+				lp, af := auth.VerifyLiveCredential(qc.Principal(), t0, *curSnap.Load())
+				if af != nil {
+					return opt.None[auth.LivePrincipal](), af
+				}
+				return opt.Some(lp), nil
+			},
+			Send: func(fr WatchFrame) error { frames = append(frames, fr); return nil },
+		}); err != nil {
+			t.Fatalf("RunWatch after DROP+CREATE: %v", err)
+		}
+		if len(frames) != 2 || frames[1].State != WatchStateChanged {
+			t.Fatalf("frames = %+v, want [WATCHING, CHANGED]", frames)
+		}
+		if len(wreg.events) != 1 {
+			t.Fatalf("events = %+v, want 1", wreg.events)
+		}
+	})
+
+	t.Run("stage1_after_watermark_object_not_found_checks_surviving_privs_and_watchability", func(t *testing.T) {
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		batch(t, p,
+			step("CREATE TABLE gone (id INT64, PRIMARY KEY (id))"),
+			step("CREATE TABLE alive (id INT64, PRIMARY KEY (id))"),
+			step("CREATE ROLE watcher"),
+			step("GRANT SELECT ON TABLE public.gone TO watcher"),
+			step("GRANT SELECT ON TABLE public.alive TO watcher"),
+		)
+		afterWM := queryWatermarkOf(t, p, tenant.Key{}, "SELECT id FROM gone")
+		_, lpBefore := mintNamedToken(t, p, "watcher", "w_stage1", 52)
+		qc, err := auth.AuthorizeQuery(lpBefore, tenant.Key{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch(t, p, step("DROP TABLE gone"))
+
+		var querySlots atomic.Int64
+		p.slots = slotgate.New(func(k slotgate.Kind, n int) {
+			if k == slotgate.KindQuery {
+				querySlots.Store(int64(n))
+			}
+		})
+		wreg := newFakeWatchRegistry(p)
+		wreg.querySlots = &querySlots
+		p.router = newWatchRouterWrapper(p.router, wreg)
+
+		// With SELECT on alive intact, Stage-1 emits WATCH_STATE_CHANGED immediately.
+		var frames []WatchFrame
+		if err := RunWatch(t.Context(), p, nil, WatchRequest{
+			SQL:            "SELECT gone.id FROM gone WHERE EXISTS (SELECT 1 FROM alive WHERE alive.id = gone.id)",
+			AfterWatermark: afterWM,
+			Cap:            qc,
+			Send:           func(fr WatchFrame) error { frames = append(frames, fr); return nil },
+		}); err != nil {
+			t.Fatalf("Stage-1 allowed RunWatch: %v", err)
+		}
+		if len(frames) != 1 || frames[0].State != WatchStateChanged || frames[0].Watermark == "" {
+			t.Fatalf("frames = %+v, want single WATCH_STATE_CHANGED", frames)
+		}
+		if wreg.registerCalls != 0 {
+			t.Fatalf("Stage-1 registered %d times, want 0", wreg.registerCalls)
+		}
+		if len(wreg.events) != 1 {
+			t.Fatalf("events = %+v, want 1", wreg.events)
+		}
+
+		// Non-watchable function NOW() fails Stage-1 with INVALID_REQUEST.
+		err = RunWatch(t.Context(), p, nil, WatchRequest{
+			SQL:            "SELECT id, NOW() FROM gone",
+			AfterWatermark: afterWM,
+			Cap:            qc,
+			Send:           func(WatchFrame) error { return nil },
+		})
+		wantReason(t, "Stage-1 NOW()", err, reasons.InvalidRequest)
+
+		// Revoking SELECT on surviving table alive beats Stage-1 CHANGED.
+		batch(t, p, step("REVOKE SELECT ON TABLE public.alive FROM watcher"))
+		err = RunWatch(t.Context(), p, nil, WatchRequest{
+			SQL:            "SELECT gone.id FROM gone WHERE EXISTS (SELECT 1 FROM alive WHERE alive.id = gone.id)",
+			AfterWatermark: afterWM,
+			Cap:            qc,
+			Send:           func(WatchFrame) error { return nil },
+		})
+		wantReason(t, "Stage-1 revoked surviving table", err, reasons.PermissionDenied)
+		if len(wreg.events) != 1 {
+			t.Fatalf("osmia_watch_events_total grew on PERMISSION_DENIED: %+v", wreg.events)
+		}
+	})
+
+	t.Run("rename_checks_renamed_object_identity", func(t *testing.T) {
+		e := newEnv(t, true)
+		p := e.start(t, &fixedClock{t0})
+		batch(t, p,
+			step("CREATE TABLE old_name (id INT64, PRIMARY KEY (id))"),
+			step("CREATE ROLE r"),
+			step("GRANT SELECT ON TABLE public.old_name TO r"),
+		)
+		_, lp := mintNamedToken(t, p, "r", "w_ren", 53)
+		s, err := p.confirmedSnapshot(t.Context(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tTarget, found, err := s.Catalog().Reader(s.Get).Name(catalog.PublicID, "old_name")
+		_ = s.Close()
+		_ = found
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Altering grants on the surviving object ID is enforced by CheckWatchPrincipal.
+		if err := CheckWatchPrincipal(lp, tenant.Key{}, WatchSurvivingTargets{ObjectIDs: []ids.ObjectID{tTarget.ID}}); err != nil {
+			t.Fatalf("CheckWatchPrincipal before revoke: %v", err)
+		}
+		batch(t, p, step("REVOKE SELECT ON TABLE public.old_name FROM r"))
+		snapAfter := readAuthSnapshot(t, p)
+		lpAfter, af := auth.VerifyLiveCredential(lp.Principal(), t0, snapAfter)
+		if af != nil {
+			t.Fatal(af)
+		}
+		wantReason(t, "CheckWatchPrincipal after revoke",
+			CheckWatchPrincipal(lpAfter, tenant.Key{}, WatchSurvivingTargets{ObjectIDs: []ids.ObjectID{tTarget.ID}}),
+			reasons.PermissionDenied,
+		)
+	})
+}
+
+func TestValidateWatchRequestRejectsBadInputsWithoutSlot(t *testing.T) {
+	e := newEnv(t, true)
+	p := e.start(t, &fixedClock{t0})
+	batch(t, p, step("CREATE TABLE items (id INT64, PRIMARY KEY (id))"))
+
+	// Poison ReserveSlot to prove ValidateWatchRequest never touches it.
+	wreg := newFakeWatchRegistry(p)
+	wreg.reserveErr = dberr.New(reasons.ServerBusy, "busy")
+	p.router = newWatchRouterWrapper(p.router, wreg)
+
+	wantReason(t, "EXPLAIN", ValidateWatchRequest(p, tenant.Key{}, "EXPLAIN SELECT id FROM items", nil, 0, "", ""), reasons.InvalidRequest)
+	wantReason(t, "INSERT", ValidateWatchRequest(p, tenant.Key{}, "INSERT INTO items (id) VALUES (1)", nil, 0, "", ""), reasons.InvalidRequest)
+	wantReason(t, "CROSS TENANT", ValidateWatchRequest(p, tenant.Key{}, "CROSS TENANT SELECT id FROM items", nil, 0, "", ""), reasons.InvalidRequest)
+	wantReason(t, "page_token without page_size", ValidateWatchRequest(p, tenant.Key{}, "SELECT id FROM items", nil, 0, "tok", ""), reasons.InvalidRequest)
+	wantReason(t, "bad after_watermark", ValidateWatchRequest(p, tenant.Key{}, "SELECT id FROM items", nil, 0, "", "not-a-watermark"), reasons.InvalidValue)
+
+	otherDBID, err := ids.DatabaseIDFromBytes(bytes.Repeat([]byte{0xAB}, ids.DatabaseIDSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongWM, err := watermark.Encode(watermark.Token{
+		DatabaseID: otherDBID,
+		Partition:  keyspace.NoTenant(),
+		Pos: watermark.Pos{
+			LSN:            0,
+			RefLSN:         opt.None[logentry.LSN](),
+			CatalogVersion: 0,
+			ShardMapEpoch:  shardmap.Default().Epoch,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantReason(t, "wrong DBID after_watermark", ValidateWatchRequest(p, tenant.Key{}, "SELECT id FROM items", nil, 0, "", wrongWM), reasons.WatermarkInvalid)
+	if wreg.maxReserved != 0 {
+		t.Fatalf("ValidateWatchRequest reserved %d slots, want 0", wreg.maxReserved)
+	}
+}

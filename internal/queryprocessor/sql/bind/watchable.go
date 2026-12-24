@@ -151,6 +151,62 @@ func (o *stmtOutput) checkWatchFunction(fn functions.Function, at int) {
 	o.recordWatchViolation(at, dberr.Sprintf("Watch does not allow function %s", dberr.IdentOf(fn)))
 }
 
+// CheckRawWatchability checks non-catalog Watch rules on an unbound SELECT AST
+// (no CROSS TENANT, no system.* views, and every known function satisfies
+// Watch dependence and table-function rules).
+func CheckRawWatchability(q *syntax.Query) error {
+	if q == nil {
+		return dberr.New(reasons.InvalidRequest, "Watch only accepts SELECT statements")
+	}
+	var out stmtOutput
+	syntax.Walk(q, func(n syntax.Node) syntax.WalkAction {
+		if out.watchErr.IsSome() {
+			return syntax.WalkStop
+		}
+		switch x := n.(type) {
+		case *syntax.Query:
+			if x.CrossTenant {
+				out.recordWatchViolation(x.Pos(), dberr.Const("Watch does not accept CROSS TENANT queries"))
+				return syntax.WalkStop
+			}
+		case *syntax.TableName:
+			if x.Name != nil && x.Name.Schema != nil && x.Name.Name != nil && x.Name.Schema.Name == catalog.SystemName {
+				out.recordWatchViolation(x.Pos(), dberr.Sprintf("Watch does not allow system view %s", dberr.Qualified(nameIdent("schema", catalog.SystemName), dberr.IdentOf(x.Name.Name))))
+				return syntax.WalkStop
+			}
+		case *syntax.TableFunc:
+			if x.Name != nil {
+				if fn, ok := functions.Lookup(rawLowerASCII(x.Name.Name)); ok {
+					out.checkWatchFunction(fn, x.Pos())
+				}
+			}
+		case *syntax.Call:
+			if x.Name != nil {
+				if fn, ok := functions.Lookup(rawLowerASCII(x.Name.Name)); ok {
+					out.checkWatchFunction(fn, x.Name.At)
+				}
+			}
+		}
+		return syntax.WalkContinue
+	})
+	return out.watchability().Err()
+}
+
+func rawLowerASCII(s string) string {
+	for i := range len(s) {
+		if c := s[i]; 'A' <= c && c <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if 'A' <= b[j] && b[j] <= 'Z' {
+					b[j] += 'a' - 'A'
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
 type limitKind uint8
 
 const (

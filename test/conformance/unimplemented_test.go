@@ -51,7 +51,6 @@ func TestRPCThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 				cl.control(t, &osmiav1.ControlRequest{Sql: "ALTER CLUSTER"}),
 				jobStarted,
 				jobControlled,
-				watchOutcome(t, cl, &osmiav1.WatchRequest{Sql: "SELECT id FROM t"}),
 			} {
 				if got.code != connect.CodeUnimplemented || got.reason != "" || len(got.metadata) != 0 {
 					t.Errorf("%s = %+v, want UNIMPLEMENTED without google.rpc.ErrorInfo", got.method, got)
@@ -81,6 +80,7 @@ func TestAFieldThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 
 		job, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB DELETE FROM t", DryRun: true})
 		check("StartJobRequest.dry_run", record(t, "StartJob", job, err))
+		check("WatchRequest.tag", watchOutcome(t, cl, &osmiav1.WatchRequest{Sql: "SELECT id FROM t", Tag: "t1"}))
 
 		wantIDs(t, "after the requests that failed", cl)
 		cl.execDDL(t, sqlStep("CREATE TABLE u (id INT64, PRIMARY KEY (id))"))

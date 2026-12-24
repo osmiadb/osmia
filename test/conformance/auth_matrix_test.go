@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -926,7 +927,7 @@ var authMatrixEndpointCases = []authEndpointCase{
 		assertPermDenied(t, "other Query", drainQueryErr(t, other.client, &osmiav1.QueryRequest{Tenant: tenantKey("ep1"), Sql: "SELECT id FROM s1.secret_tbl"}))
 		assertOK(t, "app Query", drainQueryErr(t, app.client, &osmiav1.QueryRequest{Tenant: tenantKey("ep1"), Sql: "SELECT id FROM s1.secret_tbl"}))
 	}},
-	{"Watch", func(t *testing.T, _ *authMatrixEnv, app, _, _, unauth, _ authMatrixClient) {
+	{"Watch", func(t *testing.T, _ *authMatrixEnv, app, other, _, unauth, _ authMatrixClient) {
 		drain := func(c *client) error {
 			st, err := c.db.Watch(t.Context(), &osmiav1.WatchRequest{Tenant: tenantKey("ep1"), Sql: "SELECT id FROM s1.secret_tbl"})
 			if err != nil {
@@ -945,7 +946,24 @@ var authMatrixEndpointCases = []authEndpointCase{
 			return errors.Join(rerr, st.Close())
 		}
 		assertCode(t, "unauth Watch", drain(unauth.client), connect.CodeUnauthenticated)
-		assertCode(t, "app Watch", drain(app.client), connect.CodeUnimplemented)
+		assertPermDenied(t, "other Watch", drain(other.client))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		st, err := app.db.Watch(ctx, &osmiav1.WatchRequest{Tenant: tenantKey("ep1"), Sql: "SELECT id FROM s1.secret_tbl"})
+		if err != nil {
+			t.Fatalf("app Watch open: %v", err)
+		}
+		msg, err := st.Receive()
+		if err != nil {
+			_ = st.Close()
+			t.Fatalf("app Watch Receive: %v", err)
+		}
+		if msg.GetState() != osmiav1.WatchState_WATCH_STATE_WATCHING || msg.GetWatermark() == "" {
+			_ = st.Close()
+			t.Fatalf("app Watch first frame = %+v, want WATCH_STATE_WATCHING with watermark", msg)
+		}
+		cancel()
+		_ = st.Close()
 	}},
 	{"StartJob", func(t *testing.T, _ *authMatrixEnv, app, other, _, unauth, _ authMatrixClient) {
 		_, uerr := unauth.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Tenant: tenantKey("ep1"), Sql: "START JOB INSERT INTO s1.secret_tbl (id) SELECT id FROM s1.secret_tbl"})

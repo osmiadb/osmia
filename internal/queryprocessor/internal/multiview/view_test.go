@@ -153,7 +153,6 @@ type bypassTrackingShard struct {
 	storage        snapshots.Storage
 	journal        snapshots.Journal
 	inFlightCalled int
-	bypassCalled   int
 	busyInFlight   bool
 }
 

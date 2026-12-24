@@ -6,13 +6,13 @@
 //     SHARED table, and a 32-byte Root record storing lastRef, published LSN,
 //     catalog version, and total SHARED data bytes.
 //   - Each ApplyEntry call must receive LSN == root.published + 1; apply writes
-//     the batch and publishes the projection view before recording the entry's
+//     the batch and updates the projection root before recording the entry's
 //     SHARED table and catalog descriptor/name (0x08/0x09) write ranges in the
-//     history while holding mu, so no reader of PublishedLSN, View, Root, or
-//     SharedData observes the new LSN before the history records its writes,
-//     and Publish runs before the Global Shard State Machine applies the entry
-//     so waiters on the Global Shard observe the projection at least at that
-//     LSN.
+//     history and waking waiters while holding mu, so no reader of
+//     PublishedLSN, View, Root, SharedData, or Wait observes the new LSN before
+//     the history records its writes, and Publish runs before the Global Shard
+//     State Machine applies the entry so waiters on the Global Shard observe
+//     the projection at least at that LSN.
 //   - An entry that touches neither catalog nor SHARED table data advances only
 //     the in-memory published LSN and catalog version without writing a batch.
 //   - Rebuild replaces the store from a GlobalState snapshot and resets the
@@ -266,7 +266,7 @@ func (s *Store) Rebuild(v GlobalState, resetHistory bool) error {
 	if resetHistory {
 		s.history.ResetFloor(v.LSN())
 	}
-	s.publish(root)
+	s.publish(root, nil)
 	return nil
 }
 
@@ -427,11 +427,11 @@ func (s *Store) ApplyEntry(lsn logentry.LSN, data []byte, applySM func(logentry.
 	return applySM(lsn, data)
 }
 
-// apply writes and publishes entry (lsn, e) with precomputed change c before
-// recording c.writes into the history while still holding s.mu. Entries that
-// touch neither catalog nor SHARED table data only advance the in-memory
-// published LSN and catalog version. The caller holds the Global Shard apply
-// lock.
+// apply writes entry (lsn, e) with precomputed change c, updates s.root,
+// records c.writes into the history, and wakes Wait callers while holding
+// s.mu. Entries that touch neither catalog nor SHARED table data only advance
+// the in-memory published LSN and catalog version. The caller holds the Global
+// Shard apply lock.
 func (s *Store) apply(lsn logentry.LSN, e logentry.Entry, c change) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -448,7 +448,7 @@ func (s *Store) apply(lsn logentry.LSN, e logentry.Entry, c change) error {
 		s.leaderTime = e.LeaderTime
 	}
 	if len(c.mutations) == 0 {
-		s.publish(root)
+		s.publish(root, nil)
 		return nil
 	}
 	delta, err := s.bytesDelta(c.mutations)
@@ -477,8 +477,7 @@ func (s *Store) apply(lsn logentry.LSN, e logentry.Entry, c change) error {
 			return err
 		}
 	}
-	s.publish(root)
-	s.history.Add(lsn, c.writes)
+	s.publish(root, c.writes)
 	return nil
 }
 
@@ -545,9 +544,13 @@ func (s *Store) bytesDelta(mutations []logentry.Mutation) (int64, error) {
 	return delta, nil
 }
 
-func (s *Store) publish(root Root) {
+func (s *Store) publish(root Root, writes []commitrequest.Range) {
 	s.hooks.onBeforePublish(root)
 	s.root = root
+	if len(writes) > 0 {
+		s.hooks.onBeforeHistoryAdd(root.Published)
+		s.history.Add(root.Published, writes)
+	}
 	kept := s.waits[:0]
 	for _, w := range s.waits {
 		if w.lsn <= root.Published {

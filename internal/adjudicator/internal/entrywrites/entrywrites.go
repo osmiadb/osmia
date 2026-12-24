@@ -5,8 +5,9 @@
 //   - Every key kind in defs/keys is explicitly classified in tracksHistoryKind
 //     through keys.NewTable so a new key kind fails to compile until classified.
 //   - TableRow, IndexEntry, UniqueEntry, Descriptor, Name, and RowIdMap are
-//     always tracked. StreamEvent is tracked except subkey 0x00 (tenant stats).
-//     ConsumerState is tracked only for DLQ index subkeys 0x0A through 0x0C.
+//     always tracked. StreamEvent is tracked except tenant-stats keys
+//     (streamkey.IsTenantStatsKey). ConsumerState is tracked only for DLQ
+//     index keys (consumerkey.IsDeadLetterIndexKey).
 //   - A TableDeleteRange whose span overlaps only untracked key kinds is
 //     omitted; a span that overlaps a tracked kind or no registered kind tag is
 //     retained with cloned bounds so callers do not pin the entry buffer.
@@ -25,20 +26,10 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 )
 
-const (
-	streamTenantStatsSubkey byte = 0x00
-	consumerDLQFirstSubkey  byte = 0x0A
-	consumerDLQLastSubkey   byte = 0x0C
-)
-
 func trackAll([]byte) bool { return true }
 
 func isTrackedStreamEvent(key []byte) bool {
-	_, _, rest, err := streamkey.DecodeStreamEventPrefix(key)
-	if err != nil || len(rest) == 0 {
-		return true
-	}
-	return rest[0] != streamTenantStatsSubkey
+	return !streamkey.IsTenantStatsKey(key)
 }
 
 func isTrackedConsumerState(key []byte) bool {
@@ -46,7 +37,7 @@ func isTrackedConsumerState(key []byte) bool {
 	if err != nil || len(rest) == 0 {
 		return true
 	}
-	return rest[0] >= consumerDLQFirstSubkey && rest[0] <= consumerDLQLastSubkey
+	return consumerkey.IsDeadLetterIndexKey(key)
 }
 
 var tracksHistoryKind = keys.NewTable(keys.Cases[func([]byte) bool]{

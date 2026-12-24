@@ -4,6 +4,7 @@ package node
 
 import (
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
+	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
@@ -313,4 +315,127 @@ func TestRaftFailoverDropsUnappliedPendingAndPreservesWatchHistory(t *testing.T)
 			t.Fatalf("CheckWatch after failover replacement = %v, want WatchHistoryChanged", got)
 		}
 	})
+}
+
+// TestDataShardHistoryWiringEndTermAndApplyOrder exercises the four node
+// CommitHistory wiring points directly:
+//  1. startTerm passes sh.history to adjudicator.Config.History.
+//  2. shardApplier.Apply invokes sh.history.AddApplied only after Apply
+//     publishes the state-machine view and only when Apply succeeds.
+//  3. installed resets sh.history's watch floor on snapshot installation.
+//  4. endTerm calls sh.history.DropTermPending to clear unapplied pending writes.
+func TestDataShardHistoryWiringEndTermAndApplyOrder(t *testing.T) {
+	n, p := openTestNode(t, clock.Real{})
+	tnA, _, shardA, _ := distinctShardTenants(t, p)
+	sh := n.byID[ids.ShardID(shardA)]
+
+	mustRun(t, p, tenant.Key{},
+		"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+		"CREATE TABLE kv (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
+		"CREATE TABLE ref_ord (id INT64, v INT64, PRIMARY KEY (id)) SHARED")
+	rowSpan := []commitrequest.Range{{Lower: keys.TableRow.Tag(), Upper: keys.TableRow.End()}}
+
+	// 1. startTerm passes History: sh.history, so a committed and applied Data
+	// Shard write enters sh.history's conflict lane (not only watchOnly).
+	snapBefore := sh.history.AppliedLSN()
+	mustRun(t, p, tnA, "INSERT INTO kv (id, v) VALUES (1, 10)")
+	if sh.history.AppliedLSN() <= snapBefore {
+		t.Fatalf("AppliedLSN did not advance: got %d, before %d", sh.history.AppliedLSN(), snapBefore)
+	}
+	if r, _, ok := sh.history.CheckConflict(0, snapBefore, rowSpan); !ok || r != commitrequest.Conflict {
+		t.Fatalf("CheckConflict after Data Shard INSERT = (%v, %v), want Conflict", r, ok)
+	}
+
+	// 2a. shardApplier.Apply runs AddApplied after the state-machine apply on
+	// the Global Shard (observed via RefKV's before-publish hook inside Apply).
+	var mu sync.Mutex
+	var hookSawPremature bool
+	var hookLSN, hookHistLSN logentry.LSN
+	var hookFired bool
+	n.ref.SetBeforePublishHook(func(root refkv.Root) {
+		histLSN := n.global.history.AppliedLSN()
+		mu.Lock()
+		defer mu.Unlock()
+		hookFired = true
+		if histLSN >= root.Published {
+			hookSawPremature = true
+			hookLSN = root.Published
+			hookHistLSN = histLSN
+		}
+	})
+	mustRun(t, p, tenant.Key{}, "INSERT INTO ref_ord (id, v) VALUES (1, 10)")
+	n.ref.SetBeforePublishHook(nil)
+	mu.Lock()
+	fired, premature, hLSN, hHist := hookFired, hookSawPremature, hookLSN, hookHistLSN
+	mu.Unlock()
+	if !fired {
+		t.Fatal("before-publish hook did not run during Global Shard INSERT")
+	}
+	if premature {
+		t.Fatalf("AddApplied ran before machine.Apply: history AppliedLSN=%d >= published LSN=%d", hHist, hLSN)
+	}
+
+	// 2b. shardApplier.Apply skips AddApplied when sh.machine.Apply fails.
+	shApplied := sh.history.AppliedLSN()
+	errKey := append(keys.TableRow.Tag(), "apply-error-key"...)
+	rawErr, err := logentry.EncodeEntry(logentry.Entry{
+		Mutations: []logentry.Mutation{logentry.TablePut{Key: errKey, Value: []byte("v")}},
+	})
+	if err != nil {
+		t.Fatalf("EncodeEntry: %v", err)
+	}
+	if err := (&shardApplier{n: n, sh: sh}).Apply(logentry.NewTicket(1, shApplied+2), rawErr); err == nil {
+		t.Fatal("out-of-order shardApplier.Apply succeeded, want error")
+	}
+	if got := sh.history.AppliedLSN(); got != shApplied {
+		t.Fatalf("AppliedLSN advanced on failed Apply: got %d, want %d", got, shApplied)
+	}
+	if got := sh.history.CheckWatch(shApplied, []commitrequest.Range{commitrequest.Point(errKey)}); got != adjudicator.WatchHistoryClean {
+		t.Fatalf("failed Apply leaked write into Watch history: got %v, want WatchHistoryClean", got)
+	}
+
+	// 3. installed calls ResetWatchFloor(lsn) on Data Shard snapshot install.
+	oldSnap := shApplied - 1
+	sh.applyMu.Lock()
+	v, err := sh.machine.Views().View()
+	if err != nil {
+		sh.applyMu.Unlock()
+		t.Fatal(err)
+	}
+	gone, err := n.installed(sh, v)
+	sh.applyMu.Unlock()
+	vLSN := v.LSN()
+	if cerr := v.Close(); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if err != nil || len(gone) != 0 {
+		t.Fatalf("installed Data Shard at LSN %d: err=%v gone=%d", vLSN, err, len(gone))
+	}
+	if got := sh.history.WatchFloor(); got != vLSN {
+		t.Fatalf("WatchFloor after snapshot install = %d, want %d", got, vLSN)
+	}
+	if got := sh.history.CheckWatch(oldSnap, rowSpan); got != adjudicator.WatchHistoryTrimmed {
+		t.Fatalf("CheckWatch(%d) after snapshot install at %d = %v, want WatchHistoryTrimmed", oldSnap, vLSN, got)
+	}
+
+	// 4. endTerm calls DropTermPending(cur.term), clearing unapplied pending
+	// writes and blocking late RecordPending calls for the ended term.
+	cur := sh.state.Load()
+	if cur == nil {
+		t.Fatal("expected live term on Data Shard")
+	}
+	pendingKey := commitrequest.Point(append(keys.TableRow.Tag(), "endterm-pending"...))
+	pendingLSN := cur.adj.AppendedLSN() + 1
+	sh.history.RecordPending(logentry.NewTicket(cur.term, pendingLSN), []commitrequest.Range{pendingKey})
+	if r, _, ok := sh.history.CheckConflict(vLSN, vLSN, []commitrequest.Range{pendingKey}); !ok || r != commitrequest.Conflict {
+		t.Fatalf("pending write missing before endTerm: (%v, %v)", r, ok)
+	}
+	n.endTerm(sh)
+	if r, _, ok := sh.history.CheckConflict(vLSN, vLSN, []commitrequest.Range{pendingKey}); ok {
+		t.Fatalf("endTerm left pending write in history: (%v, %v)", r, ok)
+	}
+	sh.history.RecordPending(logentry.NewTicket(cur.term, pendingLSN+1), []commitrequest.Range{pendingKey})
+	if r, _, ok := sh.history.CheckConflict(vLSN, vLSN, []commitrequest.Range{pendingKey}); ok {
+		t.Fatalf("late RecordPending after endTerm entered history: (%v, %v)", r, ok)
+	}
 }

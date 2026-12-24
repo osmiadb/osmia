@@ -99,8 +99,10 @@ type fifoEntry struct {
 // addNoEvict records writes at (term, lsn) into h without evicting. If lsn is
 // not strictly after the queue tail (only possible during rare interleavings),
 // it keeps entries sorted by LSN and never lets an older LSN supersede a newer
-// one.
-func (h *history) addNoEvict(term logentry.Term, lsn logentry.LSN, writes []commitrequest.Range, onAdd func(keyRange)) {
+// one. When allowSupersede is false, older entries keep their writes and byte
+// count until dropped or evicted while the interval trees still index the max
+// live LSN per range.
+func (h *history) addNoEvict(term logentry.Term, lsn logentry.LSN, writes []commitrequest.Range, allowSupersede bool, onAdd func(keyRange)) {
 	var e fifoEntry
 	for _, w := range writes {
 		r := keyRangeOf(w)
@@ -110,12 +112,12 @@ func (h *history) addNoEvict(term logentry.Term, lsn logentry.LSN, writes []comm
 		if onAdd != nil {
 			onAdd(r)
 		}
-		h.recordRange(&e, lsn, r, len(writes))
+		h.recordRange(&e, lsn, r, len(writes), allowSupersede)
 	}
 	h.insertEntry(term, lsn, e)
 }
 
-func (h *history) addRangesNoEvict(term logentry.Term, lsn logentry.LSN, writes []keyRange, onAdd func(keyRange)) {
+func (h *history) addRangesNoEvict(term logentry.Term, lsn logentry.LSN, writes []keyRange, allowSupersede bool, onAdd func(keyRange)) {
 	var e fifoEntry
 	for _, r := range writes {
 		if empty(r) {
@@ -124,12 +126,12 @@ func (h *history) addRangesNoEvict(term logentry.Term, lsn logentry.LSN, writes 
 		if onAdd != nil {
 			onAdd(r)
 		}
-		h.recordRange(&e, lsn, r, len(writes))
+		h.recordRange(&e, lsn, r, len(writes), allowSupersede)
 	}
 	h.insertEntry(term, lsn, e)
 }
 
-func (h *history) recordRange(e *fifoEntry, lsn logentry.LSN, r keyRange, capHint int) {
+func (h *history) recordRange(e *fifoEntry, lsn logentry.LSN, r keyRange, capHint int, allowSupersede bool) {
 	t := &h.spans
 	if point(r) {
 		t = &h.points
@@ -145,7 +147,7 @@ func (h *history) recordRange(e *fifoEntry, lsn logentry.LSN, r keyRange, capHin
 	e.writes = append(e.writes, r)
 	e.size += n
 	e.live++
-	if found {
+	if found && allowSupersede {
 		h.supersede(prev, n)
 	}
 }
@@ -346,8 +348,13 @@ const (
 	entryBytes    = int64(unsafe.Sizeof(fifoEntry{}))
 	keyRangeBytes = int64(unsafe.Sizeof(keyRange{}))
 	treeItemBytes = 2 * int64(unsafe.Sizeof(intervalItem{}))
-	ticketBytes   = int64(unsafe.Sizeof(logentry.Ticket{}))
+	ticketBytes   = int64(unsafe.Sizeof(appliedEntry{}))
 )
+
+type appliedEntry struct {
+	ticket   logentry.Ticket
+	consumed bool
+}
 
 func (h *history) memory() int64 {
 	items := int64(h.points.count + h.spans.count)
@@ -460,9 +467,12 @@ func (h *history) reverseOverlapsAfter(r commitrequest.Range, snapshot logentry.
 //   - Evicting from conflict raises both conflict.limited and watchOnly.limited;
 //     evicting from watchOnly raises only watchOnly.limited; evicting from
 //     pending raises only conflict.limited.
-//   - Superseding identical ranges across pending entries is safe because
-//     DropTermPending runs only when a term ends, after which the next term
-//     checks conflicts with occFloor at or above the applied LSN.
+//   - Pending entries are never superseded inside pending: each keeps its
+//     writes slice and retained byte count in the combined budget until
+//     dropThrough, dropTerm, or eviction, while the interval trees still index
+//     the highest live LSN per range. AddApplied therefore always moves a
+//     matching entry's conflict writes into conflict even when a later pending
+//     entry wrote the same range and is later replaced on failover.
 type CommitHistory struct {
 	mu          sync.RWMutex
 	conflict    history
@@ -470,7 +480,7 @@ type CommitHistory struct {
 	pending     history
 	max         int64
 	appliedLSN  logentry.LSN
-	appliedTail []logentry.Ticket
+	appliedTail []appliedEntry
 	appliedHead int
 	endedTerm   logentry.Term
 	mem         *memlimit.Account
@@ -555,18 +565,22 @@ func (c *CommitHistory) evictToBudgetLocked() {
 }
 
 func (c *CommitHistory) recordAppliedTicketLocked(ticket logentry.Ticket) {
+	entry := appliedEntry{ticket: ticket}
 	if len(c.appliedTail) < appliedTailCap {
-		c.appliedTail = append(c.appliedTail, ticket)
+		c.appliedTail = append(c.appliedTail, entry)
 		return
 	}
-	c.appliedTail[c.appliedHead] = ticket
+	c.appliedTail[c.appliedHead] = entry
 	c.appliedHead = (c.appliedHead + 1) % appliedTailCap
 }
 
 func (c *CommitHistory) consumeAppliedTicketLocked(ticket logentry.Ticket) bool {
 	for i := range c.appliedTail {
-		if c.appliedTail[i] == ticket {
-			c.appliedTail[i] = logentry.Ticket{}
+		if c.appliedTail[i].ticket == ticket {
+			if c.appliedTail[i].consumed {
+				return false
+			}
+			c.appliedTail[i].consumed = true
 			return true
 		}
 	}
@@ -579,6 +593,14 @@ func (c *CommitHistory) consumeAppliedTicketLocked(ticket logentry.Ticket) bool 
 // lane and supersede matching ranges in watchOnly; if a different entry won
 // that LSN, or if ticket belongs to an already-ended term, the writes are
 // dropped.
+//
+// While the active term holds the Adjudicator's serial token across Append and
+// RecordPending, no later entry of that term can be appended (or applied) until
+// RecordPending returns; more than appliedTailCap later applies before
+// RecordPending is therefore unreachable for the active term, and an ended term
+// exits early via endedTerm. If an entry with lsn <= appliedLSN is nonetheless
+// absent from a full appliedTail and precedes the ring's oldest LSN,
+// RecordPending fails closed by raising conflict.limited to at least lsn.
 func (c *CommitHistory) RecordPending(ticket logentry.Ticket, conflictWrites []commitrequest.Range) {
 	if ticket.IsZero() || ticket.LSN() == 0 {
 		return
@@ -592,12 +614,15 @@ func (c *CommitHistory) RecordPending(ticket logentry.Ticket, conflictWrites []c
 	lsn := ticket.LSN()
 	if lsn <= c.appliedLSN {
 		if !c.consumeAppliedTicketLocked(ticket) {
+			if len(c.appliedTail) == appliedTailCap && lsn < c.appliedTail[c.appliedHead].ticket.LSN() {
+				c.conflict.limited = max(c.conflict.limited, lsn)
+			}
 			return
 		}
 		if len(conflictWrites) == 0 {
 			return
 		}
-		c.conflict.addNoEvict(0, lsn, conflictWrites, func(r keyRange) {
+		c.conflict.addNoEvict(0, lsn, conflictWrites, true, func(r keyRange) {
 			c.watchOnly.supersedeRangeIfAtMost(r, lsn)
 		})
 		c.evictToBudgetLocked()
@@ -606,7 +631,7 @@ func (c *CommitHistory) RecordPending(ticket logentry.Ticket, conflictWrites []c
 	if len(conflictWrites) == 0 {
 		return
 	}
-	c.pending.addNoEvict(ticket.Term(), lsn, conflictWrites, nil)
+	c.pending.addNoEvict(ticket.Term(), lsn, conflictWrites, false, nil)
 	c.evictToBudgetLocked()
 }
 
@@ -629,7 +654,7 @@ func (c *CommitHistory) AddApplied(ticket logentry.Ticket, watchWrites []commitr
 	c.recordAppliedTicketLocked(ticket)
 
 	if ev, found := c.pending.dropThrough(lsn); found && ev.term == ticket.Term() {
-		c.conflict.addRangesNoEvict(0, lsn, ev.writes, func(r keyRange) {
+		c.conflict.addRangesNoEvict(0, lsn, ev.writes, true, func(r keyRange) {
 			c.watchOnly.supersedeRangeIfAtMost(r, lsn)
 		})
 	}
@@ -643,7 +668,7 @@ func (c *CommitHistory) AddApplied(ticket logentry.Ticket, watchWrites []commitr
 			watchOnly = append(watchOnly, w)
 		}
 		if len(watchOnly) > 0 {
-			c.watchOnly.addNoEvict(0, lsn, watchOnly, nil)
+			c.watchOnly.addNoEvict(0, lsn, watchOnly, true, nil)
 		}
 	}
 	c.evictToBudgetLocked()
@@ -681,7 +706,7 @@ func (c *CommitHistory) Add(lsn logentry.LSN, writes []commitrequest.Range) {
 	if lsn > c.appliedLSN {
 		c.appliedLSN = lsn
 	}
-	c.conflict.addNoEvict(0, lsn, writes, func(r keyRange) {
+	c.conflict.addNoEvict(0, lsn, writes, true, func(r keyRange) {
 		c.watchOnly.supersedeRangeIfAtMost(r, lsn)
 	})
 	c.evictToBudgetLocked()
@@ -689,7 +714,7 @@ func (c *CommitHistory) Add(lsn logentry.LSN, writes []commitrequest.Range) {
 
 // ResetWatchFloor clears applied history and sets the continuous-apply watch
 // floor to lsn on snapshot installation, dropping any pending entries at or
-// before lsn.
+// before lsn while preserving pending eviction tracking above lsn.
 func (c *CommitHistory) ResetWatchFloor(lsn logentry.LSN) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -699,7 +724,9 @@ func (c *CommitHistory) ResetWatchFloor(lsn logentry.LSN) {
 	c.watchOnly.floor = lsn
 	c.watchOnly.limited = 0
 	c.conflict.floor = max(c.conflict.floor, lsn)
-	c.conflict.limited = 0
+	if c.conflict.limited <= lsn {
+		c.conflict.limited = 0
+	}
 	c.pending.dropThrough(lsn)
 	c.appliedLSN = max(c.appliedLSN, lsn)
 	c.appliedTail = nil
@@ -735,14 +762,15 @@ func (c *CommitHistory) Reserve(a *memlimit.Account) {
 }
 
 // CheckConflict checks reads taken at snapshot against occFloor, conflict
-// lane evictions, and writes in conflict and pending after snapshot.
+// floor, conflict lane evictions, and writes in conflict and pending after
+// snapshot.
 func (c *CommitHistory) CheckConflict(occFloor, snapshot logentry.LSN, reads []commitrequest.Range) (commitrequest.Reason, int, bool) {
 	if len(reads) == 0 {
 		return 0, 0, false
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if snapshot < occFloor {
+	if snapshot < occFloor || snapshot < c.conflict.floor {
 		return commitrequest.BeforeFloor, 0, true
 	}
 	if snapshot < c.conflict.limited {
@@ -779,23 +807,7 @@ func (c *CommitHistory) CheckWatch(snapshot logentry.LSN, reads []commitrequest.
 // Check checks reads taken at snapshot against the conflict and pending lanes
 // using the stored conflict floor.
 func (c *CommitHistory) Check(snapshot logentry.LSN, reads []commitrequest.Range) (commitrequest.Reason, int, bool) {
-	if len(reads) == 0 {
-		return 0, 0, false
-	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if snapshot < c.conflict.floor {
-		return commitrequest.BeforeFloor, 0, true
-	}
-	if snapshot < c.conflict.limited {
-		return commitrequest.HistoryLimit, 0, true
-	}
-	for i, r := range reads {
-		if c.conflict.overlapsAfter(r, snapshot) || c.pending.overlapsAfter(r, snapshot) {
-			return commitrequest.Conflict, i, true
-		}
-	}
-	return 0, 0, false
+	return c.CheckConflict(0, snapshot, reads)
 }
 
 // Size returns the combined live byte size across conflict, watchOnly, and

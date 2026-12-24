@@ -178,6 +178,87 @@ func TestCommitHistoryDropTermPendingAndResetWatchFloor(t *testing.T) {
 	}
 }
 
+func TestCommitHistoryPendingSupersedePreservesAppliedConflict(t *testing.T) {
+	h := NewCommitHistory(0)
+	k := Point([]byte("\x01k"))
+	other := Point([]byte("\x01other"))
+	t1 := logentry.NewTicket(2, 1)
+	t2 := logentry.NewTicket(2, 2)
+	t2Failover := logentry.NewTicket(3, 2)
+
+	h.RecordPending(t1, []Range{k})
+	h.RecordPending(t2, []Range{k})
+	if got, want := h.Size(), int64(2*len(k.Lower)); got != want {
+		t.Fatalf("Size with two pending writes to k = %d, want %d (retained bytes counted honestly)", got, want)
+	}
+	// Applying t1 must move t1's conflict write into conflict even though t2
+	// wrote the same range while pending.
+	h.AddApplied(t1, []Range{k})
+	// Failover replaces t2 with a different-term entry writing other.
+	h.AddApplied(t2Failover, []Range{other})
+	if r, idx, ok := h.CheckConflict(0, 0, []Range{k}); !ok || r != Conflict || idx != 0 {
+		t.Fatalf("CheckConflict(occFloor=0, snap=0, [k]) = (%v, %d, %v), want (Conflict, 0, true)", r, idx, ok)
+	}
+}
+
+func TestCommitHistoryAppliedTailOverflowFailsClosed(t *testing.T) {
+	h := NewCommitHistory(0)
+	row := Point([]byte("\x01r"))
+	dup := Point([]byte("\x01dup"))
+	other := Point([]byte("\x01other"))
+	t1 := logentry.NewTicket(2, 1)
+	h.AddApplied(t1, []Range{row})
+	// Apply appliedTailCap more entries so t1 is evicted from appliedTail.
+	for i := range appliedTailCap {
+		h.AddApplied(logentry.NewTicket(2, logentry.LSN(i+2)), nil)
+	}
+	// First RecordPending for in-ring t2 consumes t2; a duplicate RecordPending
+	// for the same consumed ticket is ignored without bumping limited.
+	t2 := logentry.NewTicket(2, 2)
+	h.RecordPending(t2, []Range{row})
+	h.RecordPending(t2, []Range{dup})
+	if r, _, ok := h.CheckConflict(0, 0, []Range{dup}); ok {
+		t.Fatalf("duplicate RecordPending for in-ring consumed ticket aborted: (%v, %v)", r, ok)
+	}
+	if r, _, ok := h.CheckConflict(0, 0, []Range{other}); ok {
+		t.Fatalf("in-ring consumed ticket bumped conflict.limited: (%v, %v)", r, ok)
+	}
+	// Late RecordPending for t1 (older than the full ring's oldest LSN) fails closed.
+	h.RecordPending(t1, []Range{row})
+	if r, _, ok := h.CheckConflict(0, 0, []Range{other}); !ok || r != HistoryLimit {
+		t.Fatalf("CheckConflict after appliedTail overflow = (%v, %v), want (HistoryLimit, true)", r, ok)
+	}
+}
+
+func TestCommitHistoryResetWatchFloorChecksConflictFloorAndPreservesPendingLimited(t *testing.T) {
+	// 1. CheckConflict enforces conflict.floor raised by ResetWatchFloor even
+	// when the caller supplies a lower occFloor.
+	h := NewCommitHistory(0)
+	row := Point([]byte("\x01r"))
+	h.ResetWatchFloor(5)
+	if r, _, ok := h.CheckConflict(0, 4, []Range{row}); !ok || r != BeforeFloor {
+		t.Fatalf("CheckConflict(occFloor=0, snap=4) after ResetWatchFloor(5) = (%v, %v), want (BeforeFloor, true)", r, ok)
+	}
+
+	// 2. Pending eviction with conflict.limited > lsn survives ResetWatchFloor(lsn).
+	hp := NewCommitHistoryWithBudget(0, 10)
+	hp.RecordPending(logentry.NewTicket(2, 5), []Range{Point([]byte("\x0112345"))}) // 6B
+	hp.RecordPending(logentry.NewTicket(2, 8), []Range{Point([]byte("\x01abcde"))}) // 6B -> evicts LSN 5, limited=5
+	hp.ResetWatchFloor(3)
+	if r, _, ok := hp.CheckConflict(3, 4, []Range{row}); !ok || r != HistoryLimit {
+		t.Fatalf("CheckConflict(3, 4) with pending limited=5 after ResetWatchFloor(3) = (%v, %v), want (HistoryLimit, true)", r, ok)
+	}
+	if r, _, ok := hp.CheckConflict(0, 2, []Range{row}); !ok || r != BeforeFloor {
+		t.Fatalf("CheckConflict(0, 2) after ResetWatchFloor(3) = (%v, %v), want (BeforeFloor, true)", r, ok)
+	}
+
+	// 3. conflict.limited <= lsn is cleared by ResetWatchFloor(lsn).
+	hp.ResetWatchFloor(5)
+	if r, _, ok := hp.CheckConflict(5, 5, []Range{row}); ok {
+		t.Fatalf("CheckConflict(5, 5) after ResetWatchFloor(5) = (%v, %v), want clean", r, ok)
+	}
+}
+
 func TestCommitHistoryCombinedBudgetAndLaneSpecificLimits(t *testing.T) {
 	// 1. Evicting watchOnly bumps watchOnly.limited without causing false
 	// HistoryLimit in CheckConflict.
@@ -228,17 +309,22 @@ func TestCommitHistoryCombinedBudgetAndLaneSpecificLimits(t *testing.T) {
 		t.Fatalf("pending eviction trimmed CheckWatch: got %v, want WatchHistoryClean", got)
 	}
 
-	// 4. Superseding p1 by p2 in pending then applying p1 before p2 keeps size exact.
+	// 4. Two pending writes to the same range retain both pending entries'
+	// bytes in the combined budget until applied into conflict, where
+	// supersede collapses the applied size to one range.
 	hs := NewCommitHistory(0)
 	hot := Point([]byte("\x01hot"))
 	s1 := logentry.NewTicket(2, 1)
 	s2 := logentry.NewTicket(2, 2)
 	hs.RecordPending(s1, []Range{hot})
 	hs.RecordPending(s2, []Range{hot})
-	if got := hs.Size(); got != int64(len(hot.Lower)) {
-		t.Fatalf("pending supersede size = %d, want %d", got, len(hot.Lower))
+	if got, want := hs.Size(), int64(2*len(hot.Lower)); got != want {
+		t.Fatalf("two pending writes size = %d, want %d", got, want)
 	}
 	hs.AddApplied(s1, []Range{hot})
+	if got, want := hs.Size(), int64(2*len(hot.Lower)); got != want {
+		t.Fatalf("size after s1 applied with s2 pending = %d, want %d", got, want)
+	}
 	if got := hs.CheckWatch(0, []Range{hot}); got != WatchHistoryChanged {
 		t.Fatalf("CheckWatch(0) after s1 applied = %v, want WatchHistoryChanged", got)
 	}
@@ -250,7 +336,7 @@ func TestCommitHistoryCombinedBudgetAndLaneSpecificLimits(t *testing.T) {
 	}
 	hs.AddApplied(s2, []Range{hot})
 	if got := hs.Size(); got != int64(len(hot.Lower)) {
-		t.Fatalf("size after s2 applied (cross-lane supersede) = %d, want %d", got, len(hot.Lower))
+		t.Fatalf("size after s2 applied (conflict supersede) = %d, want %d", got, len(hot.Lower))
 	}
 	if got := hs.CheckWatch(1, []Range{hot}); got != WatchHistoryChanged {
 		t.Fatalf("CheckWatch(1) after s2 applied = %v, want WatchHistoryChanged", got)

@@ -197,3 +197,33 @@ func TestDeriveRangeEdgeCasesAndUnprefixedKeys(t *testing.T) {
 		t.Fatalf("Derive(nil) = %+v, want nil", got)
 	}
 }
+
+func TestDeriveRetainsStreamAndConsumerDeleteRanges(t *testing.T) {
+	const sid = ids.ObjectID(7)
+	const cid = ids.ObjectID(11)
+	tn := keyspace.ForTenant(1, "acme")
+
+	streamTenant, err := streamkey.StreamEventSpan(sid, tn.Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumerTenant, err := consumerkey.ConsumerTenantStateSpan(cid, tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		span keyspace.Span
+	}{
+		{"stream_group", streamkey.StreamEventGroupSpan(sid)},
+		{"stream_tenant", streamTenant},
+		{"consumer_group", consumerkey.ConsumerStateGroupSpan(cid)},
+		{"consumer_tenant", consumerTenant},
+	}
+	for _, tc := range cases {
+		got := Derive([]logentry.Mutation{logentry.TableDeleteRange{Lower: tc.span.Start, Upper: tc.span.End}})
+		if len(got) != 1 || !bytes.Equal(got[0].Lower, tc.span.Start) || !bytes.Equal(got[0].Upper, tc.span.End) {
+			t.Errorf("%s DeleteRange = %+v, want [{%x %x}]", tc.name, got, tc.span.Start, tc.span.End)
+		}
+	}
+}

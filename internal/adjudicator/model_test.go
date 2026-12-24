@@ -374,6 +374,12 @@ func (m *budgetModel) add(lsn logentry.LSN, writes []Range) {
 		m.entries = append(m.entries, e)
 		m.size += e.size
 	}
+	if m.size > m.max && len(m.entries) > 0 {
+		m.evictToBudget()
+	}
+}
+
+func (m *budgetModel) evictToBudget() {
 	for m.size > m.max && len(m.entries) > 0 {
 		old := m.entries[0]
 		m.entries = m.entries[1:]
@@ -381,9 +387,52 @@ func (m *budgetModel) add(lsn logentry.LSN, writes []Range) {
 			continue
 		}
 		m.size -= old.size
-		m.limited = old.lsn
+		m.limited = max(m.limited, old.lsn)
 		maps.DeleteFunc(m.owner, func(_ string, o logentry.LSN) bool { return o == old.lsn })
 	}
+}
+
+// addPendingAndApply models RecordPending (which retains the deduplicated
+// pending entry alongside conflict entries under the combined budget without
+// superseding conflict yet) followed by AddApplied (which moves it into
+// conflict where matching ranges supersede older applied writes).
+func (m *budgetModel) addPendingAndApply(lsn logentry.LSN, writes []Range) {
+	if m.owner == nil {
+		m.owner = map[string]logentry.LSN{}
+	}
+	seen := map[string]bool{}
+	var dedup []Range
+	var pendingSize int64
+	for _, w := range writes {
+		if empty(keyRangeOf(w)) {
+			continue
+		}
+		k := rangeKey(w)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		dedup = append(dedup, w)
+		pendingSize += rangeBytes(w)
+	}
+	if pendingSize == 0 {
+		return
+	}
+	for m.size+pendingSize > m.max && len(m.entries) > 0 {
+		old := m.entries[0]
+		m.entries = m.entries[1:]
+		if old.live == 0 {
+			continue
+		}
+		m.size -= old.size
+		m.limited = max(m.limited, old.lsn)
+		maps.DeleteFunc(m.owner, func(_ string, o logentry.LSN) bool { return o == old.lsn })
+	}
+	if pendingSize > m.max {
+		m.limited = max(m.limited, lsn)
+		return
+	}
+	m.add(lsn, dedup)
 }
 
 // liveEntries returns the number of the entries that count a range.
@@ -433,7 +482,7 @@ func (m *model) decide(req Request) (Answer, []logentry.Mutation) {
 		mutations = append(mutations, logentry.TablePut{Key: mk.Key, Value: value})
 	}
 	m.log = append(m.log, modelEntry{lsn: lsn, writes: req.Writes})
-	m.kept.add(lsn, req.Writes)
+	m.kept.addPendingAndApply(lsn, req.Writes)
 	if req.CatalogChange.IsSome() {
 		m.catalog = lsn
 	}
@@ -534,6 +583,7 @@ func TestTheAdjudicatorDecidesAsTheModel(t *testing.T) {
 				if !e.LeaderTime.Equal(t0) {
 					t.Fatalf("seed %d, step %d: the entry has the leader time %s, want %s", seed, i, e.LeaderTime, t0)
 				}
+				a.hist.AddApplied(got.Ticket, req.Writes)
 			}
 			if a.hist.Size() != m.kept.size {
 				t.Fatalf("seed %d, step %d: the history has %d bytes, want %d", seed, i, a.hist.Size(), m.kept.size)
@@ -608,7 +658,7 @@ func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
 	} {
 		r := rand.New(rand.NewPCG(cfg.seed, 761))
 		floor := logentry.LSN(r.IntN(4))
-		h := &history{floor: floor}
+		h := NewCommitHistoryWithBudget(floor, cfg.budget)
 		var ref []refEntry
 		kept := budgetModel{max: cfg.budget}
 		lsn := floor
@@ -625,18 +675,18 @@ func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
 				}
 			}
 			lsn++
-			addSingleHistory(h, cfg.budget, lsn, writes)
+			h.Add(lsn, writes)
 
 			ref = append(ref, refEntry{lsn: lsn, writes: writes})
 			kept.add(lsn, writes)
 			refLimited := kept.limited
 
-			if h.size != kept.size || h.limited != refLimited || h.count-h.dead != kept.liveEntries() {
+			if h.Size() != kept.size || h.conflict.limited != refLimited || h.conflict.count-h.conflict.dead != kept.liveEntries() {
 				t.Fatalf("seed %d step %d: history=(size=%d limited=%d live entries=%d), ref=(%d, %d, %d)",
-					cfg.seed, step, h.size, h.limited, h.count-h.dead, kept.size, refLimited, kept.liveEntries())
+					cfg.seed, step, h.Size(), h.conflict.limited, h.conflict.count-h.conflict.dead, kept.size, refLimited, kept.liveEntries())
 			}
-			maxPoints = max(maxPoints, h.points.count)
-			maxSpans = max(maxSpans, h.spans.count)
+			maxPoints = max(maxPoints, h.conflict.points.count)
+			maxSpans = max(maxSpans, h.conflict.spans.count)
 
 			// Check 4 random validation queries against the ground-truth slice model.
 			for range 4 {
@@ -648,7 +698,7 @@ func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
 					reads[i] = genRange(r)
 				}
 
-				gotReason, gotRead, gotAbort := checkSingleHistory(h, snap, reads)
+				gotReason, gotRead, gotAbort := h.CheckConflict(floor, snap, reads)
 				var wantReason commitrequest.Reason
 				var wantRead int
 				var wantAbort bool
@@ -702,8 +752,8 @@ func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
 			}
 
 			if step%100 == 0 || step == cfg.steps-1 {
-				verifyTreeInvariants(t, &h.points)
-				verifyTreeInvariants(t, &h.spans)
+				verifyTreeInvariants(t, &h.conflict.points)
+				verifyTreeInvariants(t, &h.conflict.spans)
 			}
 		}
 	}

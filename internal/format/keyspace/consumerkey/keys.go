@@ -197,6 +197,21 @@ func cutShardKey(tenant keyspace.Tenant, err error, what string) error {
 	return err
 }
 
+// IsDeadLetterIndexKey reports whether key is a consumer_state DLQ index key
+// (ordered by deadline, event ID, or ordering key).
+func IsDeadLetterIndexKey(key []byte) bool {
+	_, _, rest, err := DecodeConsumerStatePrefix(key)
+	if err != nil || len(rest) == 0 {
+		return false
+	}
+	switch rest[0] {
+	case consumerDLQMark, consumerDLQByIDMark, consumerDLQByOrdMark:
+		return true
+	default:
+		return false
+	}
+}
+
 // ConsumerShardMetaKey returns the key of the state of the Consumer on the
 // shard.
 func ConsumerShardMetaKey(consumerID ids.ObjectID) []byte {

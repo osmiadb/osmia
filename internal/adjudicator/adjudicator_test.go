@@ -175,6 +175,44 @@ func TestStopWaitingEndsTheWaitsForTheJournal(t *testing.T) {
 	})
 }
 
+// TestStopWaitingDoesNotDropTermPending verifies that StopWaiting does not
+// end the leadership term or drop pending writes from CommitHistory: both a
+// write appended before StopWaiting and a write appended after StopWaiting
+// remain visible to conflict checks for the live term.
+func TestStopWaitingDoesNotDropTermPending(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		j := newJournal(0)
+		a := Start(Config{Journal: j, Clock: fixedClock{}, Term: journalTerm})
+
+		// Commit 1 before StopWaiting keeps its pending write across StopWaiting.
+		first := commit(t, a, write(0, "pre"))
+		if first.Kind != Committed || first.LSN != 1 {
+			t.Fatalf("pre-StopWaiting commit = %+v, want Committed LSN=1", first)
+		}
+		a.StopWaiting()
+		a.Release(first.Ticket)
+		if r, _, ok := a.hist.CheckConflict(0, 0, points("pre")); !ok || r != Conflict {
+			t.Fatalf("StopWaiting dropped pre-existing pending write: (%v, %v), want Conflict", r, ok)
+		}
+
+		// Commit 2 after StopWaiting appends LSN 2 (answered Unknown), and
+		// Commit 3 at the same snapshot reading and writing the same key must
+		// abort with Conflict instead of also appending.
+		j.block = true
+		c2 := commit(t, a, Request{Snapshot: 1, Reads: points("k"), Writes: points("k"), Mutations: puts("k")})
+		if c2.Kind != Unknown || c2.LSN != 2 {
+			t.Fatalf("first post-StopWaiting commit = %+v, want Unknown LSN=2", c2)
+		}
+		c3 := commit(t, a, Request{Snapshot: 1, Reads: points("k"), Writes: points("k"), Mutations: puts("k")})
+		if c3.Kind != Aborted || c3.Reason != Conflict {
+			t.Fatalf("second post-StopWaiting commit on same snapshot = %+v, want Aborted/Conflict", c3)
+		}
+		if got := j.count(); got != 2 {
+			t.Fatalf("journal appended %d entries, want 2 (second post-StopWaiting commit must not append)", got)
+		}
+	})
+}
+
 // StopWaiting returns the context of a commit answered Committed whose
 // caller waits for Stopped, and calls Release as soon as Stopped closes, as a
 // caller that waits for the apply of the entry does. The hook runs the

@@ -120,14 +120,14 @@ func TestAReverseReadConflictsOnlyWithTheWritesOfTheKeysOfItsRows(t *testing.T) 
 		return Point(reverseKey(prefix, pick()))
 	}
 
-	h := &history{}
+	h := NewCommitHistory(0)
 	var log []modelEntry
 	for lsn := logentry.LSN(1); lsn <= 300; lsn++ {
 		writes := make([]Range, 1+rng.IntN(2))
 		for i := range writes {
 			writes[i] = writeOf()
 		}
-		addSingleHistory(h, maxHistoryBytes, lsn, writes)
+		h.Add(lsn, writes)
 		log = append(log, modelEntry{lsn: lsn, writes: writes})
 	}
 	var conflicts, clean, inSpanOnly, rangeInSpanOnly int
@@ -153,7 +153,7 @@ func TestAReverseReadConflictsOnlyWithTheWritesOfTheKeysOfItsRows(t *testing.T) 
 				}
 			}
 		}
-		got, _ := h.overlapsAfterWithVisits(read, snapshot)
+		got, _ := h.conflict.overlapsAfterWithVisits(read, snapshot)
 		if got != want {
 			t.Fatalf("the reverse read of the rows %v under %x at the snapshot %d conflicts: %t, want %t", ids, prefix, snapshot, got, want)
 		}
@@ -184,17 +184,17 @@ func TestTheCheckOfAReverseReadPrunesTheHistory(t *testing.T) {
 	prefix := reversePrefixOf(t, 7, 2, keyspace.NoTenant())
 	other := reversePrefixOf(t, 7, 3, keyspace.NoTenant())
 	build := func(n int) *history {
-		h := &history{}
+		ch := NewCommitHistory(0)
 		for i := range n {
-			addSingleHistory(h, maxHistoryBytes, logentry.LSN(i+1), []Range{Point(reverseKey(prefix, uint64(i)))})
+			ch.Add(logentry.LSN(i+1), []Range{Point(reverseKey(prefix, uint64(i)))})
 		}
 		for i := range n {
-			addSingleHistory(h, maxHistoryBytes, logentry.LSN(n+i+1), []Range{{Lower: reverseKey(prefix, uint64(2*i)), Upper: reverseKey(prefix, uint64(2*i+1))}})
+			ch.Add(logentry.LSN(n+i+1), []Range{{Lower: reverseKey(prefix, uint64(2*i)), Upper: reverseKey(prefix, uint64(2*i+1))}})
 		}
 		for i := range n {
-			addSingleHistory(h, maxHistoryBytes, logentry.LSN(2*n+i+1), []Range{Point(reverseKey(other, uint64(i))), {Lower: reverseKey(other, uint64(2*i)), Upper: reverseKey(other, uint64(2*i+1))}})
+			ch.Add(logentry.LSN(2*n+i+1), []Range{Point(reverseKey(other, uint64(i))), {Lower: reverseKey(other, uint64(2*i)), Upper: reverseKey(other, uint64(2*i+1))}})
 		}
-		return h
+		return &ch.conflict
 	}
 	visits := func(n int) int {
 		h := build(n)
@@ -262,18 +262,18 @@ func TestAReverseReadOfARequestConflictsWithTheKeysOfItsRows(t *testing.T) {
 // one prefix: the reverse key of the same row under another prefix does not
 // conflict with it, even when the prefixes share their first bytes.
 func TestAReverseReadIsOfOnePrefix(t *testing.T) {
-	h := &history{}
+	h := NewCommitHistory(0)
 	near := reversePrefixOf(t, 7, 2, keyspace.ForTenant(reverseTenantType, "a"))
 	longer := reversePrefixOf(t, 7, 2, keyspace.ForTenant(reverseTenantType, "ab"))
 	for i, p := range [][]byte{near, longer} {
-		addSingleHistory(h, maxHistoryBytes, logentry.LSN(i+1), []Range{Point(reverseKey(p, 42))})
+		h.Add(logentry.LSN(i+1), []Range{Point(reverseKey(p, 42))})
 	}
 	for _, tc := range []struct {
 		prefix   []byte
 		snapshot logentry.LSN
 		want     bool
 	}{{near, 0, true}, {near, 1, false}, {longer, 1, true}, {longer, 2, false}} {
-		if got := h.overlapsAfter(reverseRead(tc.prefix, 42), tc.snapshot); got != tc.want {
+		if got := h.conflict.overlapsAfter(reverseRead(tc.prefix, 42), tc.snapshot); got != tc.want {
 			t.Errorf("the reverse read of row 42 under %s at %d conflicts: %t, want %t", fmt.Sprintf("%x", tc.prefix), tc.snapshot, got, tc.want)
 		}
 	}

@@ -119,24 +119,6 @@ type Config struct {
 	MaxConsumerSchedBytes int64
 }
 
-// share binds caches to b, reserving history only when owned by this term.
-func (a *Adjudicator) share(b *memlimit.Budget, ownHistory bool) {
-	if b == nil {
-		return
-	}
-	pool := b.Caches()
-	bm, st, cons := pool.Account(), pool.Account(), pool.Account()
-	a.accounts = []*memlimit.Account{bm, st, cons}
-	if ownHistory {
-		hist := b.Reservation()
-		a.accounts = append(a.accounts, hist)
-		a.hist.Reserve(hist)
-	}
-	a.bitmaps.pool, a.bitmaps.mem = pool, bm
-	a.streams.cache.Share(pool, st)
-	a.streams.cons.pool, a.streams.cons.mem = pool, cons
-}
-
 // ConsumersConfig is what the Adjudicator of a shard whose Streams have
 // Consumers runs on.
 type ConsumersConfig struct {

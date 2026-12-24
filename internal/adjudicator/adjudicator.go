@@ -608,32 +608,15 @@ func Start(c Config) *Adjudicator {
 	if lc == nil {
 		lc = NewLeaderClock(c.Clock, c.LeaderTime)
 	}
-	histMax := int64(maxHistoryBytes)
-	if c.MaxHistoryBytes > 0 {
-		histMax = c.MaxHistoryBytes
-	}
-	delBudget := int64(maxDeleteBytes)
-	if c.MaxCounterDeleteBytes > 0 {
-		delBudget = c.MaxCounterDeleteBytes
-	}
-	heldMax := int(testport.Threshold(maxHeldCounters, smallHeldCounters))
-	if c.MaxHeldCounters > 0 {
-		heldMax = c.MaxHeldCounters
-	}
-	flushMax := int(testport.Threshold(flushCounters, smallFlushCounters))
-	if c.FlushCounters > 0 {
-		flushMax = c.FlushCounters
-	}
-	bmMax := testport.Threshold(int64(maxBitmapCacheBytes), int64(smallBitmapCacheBytes))
-	if c.MaxBitmapCacheBytes > 0 {
-		bmMax = c.MaxBitmapCacheBytes
-	}
-	streamMax := testport.Threshold(maxStreamCacheBytes, smallStreamCacheBytes)
-	if c.MaxStreamCacheBytes > 0 {
-		streamMax = c.MaxStreamCacheBytes
-	}
+	histMax := cmp.Or(c.MaxHistoryBytes, int64(maxHistoryBytes))
+	delBudget := cmp.Or(c.MaxCounterDeleteBytes, int64(maxDeleteBytes))
+	heldMax := cmp.Or(c.MaxHeldCounters, int(testport.Threshold(maxHeldCounters, smallHeldCounters)))
+	flushMax := cmp.Or(c.FlushCounters, int(testport.Threshold(flushCounters, smallFlushCounters)))
+	bmMax := cmp.Or(c.MaxBitmapCacheBytes, testport.Threshold(int64(maxBitmapCacheBytes), int64(smallBitmapCacheBytes)))
+	streamMax := cmp.Or(c.MaxStreamCacheBytes, testport.Threshold(maxStreamCacheBytes, smallStreamCacheBytes))
+	ownHistory := c.History == nil
 	hist := c.History
-	if hist == nil {
+	if ownHistory {
 		hist = NewCommitHistoryWithBudget(c.Floor, histMax)
 	}
 	a := &Adjudicator{
@@ -689,9 +672,27 @@ func Start(c Config) *Adjudicator {
 		a.metrics = noMetrics{}
 	}
 	a.streams.cons.metrics = a.metrics
-	a.share(c.Memory, c.History == nil)
+	a.share(c.Memory, ownHistory)
 	a.metrics.TxHistorySize(a.hist.Size())
 	return a
+}
+
+// share binds caches to b, reserving history only when owned by this term.
+func (a *Adjudicator) share(b *memlimit.Budget, ownHistory bool) {
+	if b == nil {
+		return
+	}
+	pool := b.Caches()
+	bm, st, cons := pool.Account(), pool.Account(), pool.Account()
+	a.accounts = []*memlimit.Account{bm, st, cons}
+	if ownHistory {
+		hist := b.Reservation()
+		a.accounts = append(a.accounts, hist)
+		a.hist.Reserve(hist)
+	}
+	a.bitmaps.pool, a.bitmaps.mem = pool, bm
+	a.streams.cache.Share(pool, st)
+	a.streams.cons.pool, a.streams.cons.mem = pool, cons
 }
 
 // noMetrics records nothing.
@@ -1345,9 +1346,6 @@ func (a *Adjudicator) Release(ticket logentry.Ticket) { a.waits.done(ticket) }
 func (a *Adjudicator) StopWaiting() []context.Context {
 	if a.beforeStop != nil {
 		a.beforeStop()
-	}
-	if a.term != 0 {
-		a.hist.DropTermPending(a.term)
 	}
 	for _, acc := range a.accounts {
 		acc.Close()

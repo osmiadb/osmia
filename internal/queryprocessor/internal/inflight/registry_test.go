@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -56,11 +57,15 @@ func TestRegisterWithIDAndCloseOwnership(t *testing.T) {
 		t.Fatal("RegisterWithID accepted invalid Kind 0")
 	}
 
+	tn, err := tenant.Parse(900, "acme", "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, h, err := reg.RegisterWithID(t.Context(), id, Entry{
-		Kind:       KindWatch,
-		Principal:  p,
-		TenantType: opt.Some(dberr.IdentOf(id)),
-		StartedAt:  t0,
+		Kind:      KindWatch,
+		Principal: p,
+		Tenant:    opt.Some(TenantInfo{Key: tn, Type: dberr.IdentOf(id)}),
+		StartedAt: t0,
 	})
 	if err != nil {
 		t.Fatalf("RegisterWithID: %v", err)
@@ -68,8 +73,8 @@ func TestRegisterWithIDAndCloseOwnership(t *testing.T) {
 	if reg.Len() != 1 {
 		t.Fatalf("Len after RegisterWithID = %d, want 1", reg.Len())
 	}
-	if snaps := reg.List(); len(snaps) != 1 || snaps[0].TenantType != opt.Some(dberr.IdentOf(id)) {
-		t.Fatalf("snapshot TenantType = %+v, want %q", snaps, dberr.IdentOf(id))
+	if snaps := reg.List(); len(snaps) != 1 || snaps[0].Tenant != opt.Some(TenantInfo{Key: tn, Type: dberr.IdentOf(id)}) {
+		t.Fatalf("snapshot Tenant = %+v, want %+v", snaps, opt.Some(TenantInfo{Key: tn, Type: dberr.IdentOf(id)}))
 	}
 	if got, ok := LookupHandle(ctx); !ok || got != h {
 		t.Fatalf("LookupHandle = (%v, %t), want (%v, true)", got, ok, h)
@@ -90,7 +95,7 @@ func TestRegisterWithIDAndCloseOwnership(t *testing.T) {
 	if _, _, err := reg.RegisterWithID(t.Context(), id, Entry{Kind: KindQuery, Principal: p, StartedAt: t0}); err == nil {
 		t.Fatal("Finish removed id from byID before Close")
 	}
-	if won, err := reg.Kill(t.Context(), id); err != nil || won {
+	if won, err := reg.Kill(t.Context(), id, nil); err != nil || won {
 		t.Fatalf("Kill after Finish = (%t, %v), want (false, nil)", won, err)
 	}
 
@@ -129,7 +134,7 @@ func TestListSortsByStartedAtThenIDAndIdleRetainsStatement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer hB.Close()
-	_, hA, err := reg.RegisterWithID(t.Context(), idA, Entry{Kind: KindBatchTx, StartedAt: t1, Tenant: tenant.Key{}})
+	_, hA, err := reg.RegisterWithID(t.Context(), idA, Entry{Kind: KindBatchTx, StartedAt: t1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +189,7 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 		if err := h.LeaveCommit(OutcomeCommitted); err != nil {
 			t.Fatalf("LeaveCommit(OutcomeCommitted) = %v, want nil", err)
 		}
-		if won, err := reg.Kill(t.Context(), h.ID()); err != nil || won {
+		if won, err := reg.Kill(t.Context(), h.ID(), nil); err != nil || won {
 			t.Fatalf("Kill after OutcomeCommitted = (%t, %v), want (false, nil)", won, err)
 		}
 	})
@@ -219,12 +224,12 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 				killDone := make(chan killResult, 1)
 				kill2Done := make(chan killResult, 1)
 				go func() {
-					won, err := reg.Kill(t.Context(), h.ID())
+					won, err := reg.Kill(t.Context(), h.ID(), nil)
 					killDone <- killResult{won: won, err: err}
 				}()
 				synctest.Wait()
 				go func() {
-					won, err := reg.Kill(t.Context(), h.ID())
+					won, err := reg.Kill(t.Context(), h.ID(), nil)
 					kill2Done <- killResult{won: won, err: err}
 				}()
 				synctest.Wait()
@@ -269,7 +274,7 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 
 			killDone := make(chan killResult, 1)
 			go func() {
-				won, err := reg.Kill(t.Context(), h.ID())
+				won, err := reg.Kill(t.Context(), h.ID(), nil)
 				killDone <- killResult{won: won, err: err}
 			}()
 			synctest.Wait()
@@ -303,7 +308,7 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 				defer h.Close()
 				killDone := make(chan killResult, 1)
 				go func() {
-					won, err := reg.Kill(t.Context(), h.ID())
+					won, err := reg.Kill(t.Context(), h.ID(), nil)
 					killDone <- killResult{won: won, err: err}
 				}()
 				synctest.Wait()
@@ -327,7 +332,7 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 			}
 			killDone := make(chan killResult, 1)
 			go func() {
-				won, err := reg.Kill(t.Context(), h.ID())
+				won, err := reg.Kill(t.Context(), h.ID(), nil)
 				killDone <- killResult{won: won, err: err}
 			}()
 			synctest.Wait()
@@ -361,7 +366,7 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 					callerCtx, cancelCaller := context.WithCancel(t.Context())
 					killDone := make(chan killResult, 1)
 					go func() {
-						won, err := reg.Kill(callerCtx, h.ID())
+						won, err := reg.Kill(callerCtx, h.ID(), nil)
 						killDone <- killResult{won: won, err: err}
 					}()
 					synctest.Wait()
@@ -394,7 +399,7 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 		defer h.Close()
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
-		if won, err := reg.Kill(canceledCtx, h.ID()); won || !errors.Is(err, context.Canceled) {
+		if won, err := reg.Kill(canceledCtx, h.ID(), nil); won || !errors.Is(err, context.Canceled) {
 			t.Fatalf("Kill with already-canceled ctx = (%t, %v), want (false, context.Canceled)", won, err)
 		}
 		if h.KillErr() != nil {
@@ -437,7 +442,7 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 			defer h2.Close()
 			killDone := make(chan killResult, 1)
 			go func() {
-				won, err := reg2.Kill(t.Context(), h2.ID())
+				won, err := reg2.Kill(t.Context(), h2.ID(), nil)
 				killDone <- killResult{won: won, err: err}
 			}()
 			synctest.Wait()
@@ -476,7 +481,7 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 				}
 				killDone := make(chan killResult, 1)
 				go func() {
-					won, err := reg3.Kill(t.Context(), h3.ID())
+					won, err := reg3.Kill(t.Context(), h3.ID(), nil)
 					killDone <- killResult{won: won, err: err}
 				}()
 				synctest.Wait()
@@ -508,7 +513,7 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 			}
 			killDone := make(chan killResult, 1)
 			go func() {
-				won, err := reg4.Kill(t.Context(), h4.ID())
+				won, err := reg4.Kill(t.Context(), h4.ID(), nil)
 				killDone <- killResult{won: won, err: err}
 			}()
 			synctest.Wait()
@@ -592,6 +597,173 @@ func TestCommitStateMachineRetryAndKillOutcomes(t *testing.T) {
 		}
 		if err := h.LeaveCommit(OutcomeUnknown); err != nil {
 			t.Fatalf("LeaveCommit: %v", err)
+		}
+	})
+}
+
+func TestKillOnWinAndWaitChPreference(t *testing.T) {
+	type killResult struct {
+		won bool
+		err error
+	}
+
+	t.Run("immediate kill invokes primary onWin once before returning and ignores secondary", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			reg := New()
+			_, h, err := reg.Register(t.Context(), Entry{Kind: KindQuery, StartedAt: time.Unix(1, 0)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+
+			var primaryWins, secondaryWins atomic.Int32
+			killDone := make(chan killResult, 1)
+			kill2Done := make(chan killResult, 1)
+			go func() {
+				won, err := reg.Kill(t.Context(), h.ID(), func() {
+					if h.KillErr() == nil || !IsKilled(h.MapErr(context.Canceled)) || len(reg.List()) != 0 {
+						panic("onWin saw unsettled handle state")
+					}
+					primaryWins.Add(1)
+				})
+				killDone <- killResult{won: won, err: err}
+			}()
+			synctest.Wait()
+			go func() {
+				won, err := reg.Kill(t.Context(), h.ID(), func() { secondaryWins.Add(1) })
+				kill2Done <- killResult{won: won, err: err}
+			}()
+			synctest.Wait()
+
+			h.Finish(FinishKilled)
+			got1, got2 := <-killDone, <-kill2Done
+			if got1.err != nil || !got1.won {
+				t.Fatalf("primary Kill = %+v, want {won:true err:nil}", got1)
+			}
+			if got2.err != nil || got2.won {
+				t.Fatalf("secondary Kill = %+v, want {won:false err:nil}", got2)
+			}
+			if primaryWins.Load() != 1 || secondaryWins.Load() != 0 {
+				t.Fatalf("onWin counts = (%d, %d), want (1, 0)", primaryWins.Load(), secondaryWins.Load())
+			}
+		})
+	})
+
+	t.Run("non-killed finishes discard onWin", func(t *testing.T) {
+		for _, finish := range []FinishOutcome{FinishOK, FinishFailed} {
+			synctest.Test(t, func(t *testing.T) {
+				reg := New()
+				_, h, err := reg.Register(t.Context(), Entry{Kind: KindQuery, StartedAt: time.Unix(1, 0)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer h.Close()
+
+				var wins atomic.Int32
+				killDone := make(chan killResult, 1)
+				go func() {
+					won, err := reg.Kill(t.Context(), h.ID(), func() { wins.Add(1) })
+					killDone <- killResult{won: won, err: err}
+				}()
+				synctest.Wait()
+				h.Finish(finish)
+				got := <-killDone
+				if got.err != nil || got.won || wins.Load() != 0 {
+					t.Fatalf("finish %d: Kill=%+v wins=%d, want (false, nil, 0)", finish, got, wins.Load())
+				}
+			})
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		outcome  Outcome
+		wantWins int32
+	}{
+		{"committing aborted after caller cancel fires onWin once", OutcomeRetryableAbort, 1},
+		{"committing committed after caller cancel discards onWin", OutcomeCommitted, 0},
+		{"committing unknown after caller cancel discards onWin", OutcomeUnknown, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reg := New()
+				_, h, err := reg.Register(t.Context(), Entry{Kind: KindBatchTx, StartedAt: time.Unix(1, 0)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer h.Close()
+				if _, err := h.EnterCommit(); err != nil {
+					t.Fatal(err)
+				}
+
+				var primaryWins, secondaryWins atomic.Int32
+				callerCtx, cancelCaller := context.WithCancel(t.Context())
+				killDone := make(chan killResult, 1)
+				kill2Done := make(chan killResult, 1)
+				go func() {
+					won, err := reg.Kill(callerCtx, h.ID(), func() {
+						if h.KillErr() == nil || !IsKilled(h.MapErr(context.Canceled)) || len(reg.List()) != 0 {
+							panic("onWin saw unsettled handle state")
+						}
+						primaryWins.Add(1)
+					})
+					killDone <- killResult{won: won, err: err}
+				}()
+				synctest.Wait()
+				go func() {
+					won, err := reg.Kill(t.Context(), h.ID(), func() { secondaryWins.Add(1) })
+					kill2Done <- killResult{won: won, err: err}
+				}()
+				synctest.Wait()
+
+				cancelCaller()
+				synctest.Wait()
+				got1 := <-killDone
+				if got1.won || !errors.Is(got1.err, context.Canceled) {
+					t.Fatalf("canceled Kill = %+v, want {won:false err:context.Canceled}", got1)
+				}
+				if primaryWins.Load() != 0 {
+					t.Fatalf("onWin fired before LeaveCommit")
+				}
+
+				leaveErr := h.LeaveCommit(tc.outcome)
+				if tc.wantWins == 1 && !IsKilled(leaveErr) {
+					t.Fatalf("LeaveCommit = %v, want QUERY_KILLED", leaveErr)
+				}
+				if tc.wantWins == 0 && leaveErr != nil {
+					t.Fatalf("LeaveCommit = %v, want nil", leaveErr)
+				}
+				got2 := <-kill2Done
+				if got2.err != nil || got2.won {
+					t.Fatalf("secondary Kill = %+v, want {won:false err:nil}", got2)
+				}
+				if primaryWins.Load() != tc.wantWins || secondaryWins.Load() != 0 {
+					t.Fatalf("onWin counts = (%d, %d), want (%d, 0)", primaryWins.Load(), secondaryWins.Load(), tc.wantWins)
+				}
+			})
+		})
+	}
+
+	t.Run("waitCh wins deterministically when waitCh and ctx.Done are both ready", func(t *testing.T) {
+		for range 100 {
+			reg := New()
+			_, h, err := reg.Register(t.Context(), Entry{Kind: KindQuery, StartedAt: time.Unix(1, 0)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			callerCtx, cancelCaller := context.WithCancel(t.Context())
+			origCancel := h.cancel
+			h.cancel = func(cause error) {
+				origCancel(cause)
+				h.Finish(FinishKilled)
+				cancelCaller()
+			}
+			var wins int
+			won, err := reg.Kill(callerCtx, h.ID(), func() { wins++ })
+			h.Close()
+			if err != nil || !won || wins != 1 {
+				t.Fatalf("Kill with both waitCh and ctx.Done ready = (%t, %v, wins=%d), want (true, nil, 1)", won, err, wins)
+			}
 		}
 	})
 }

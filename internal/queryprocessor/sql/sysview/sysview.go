@@ -203,8 +203,16 @@ type Server struct {
 	// registered token issuers. It is nil when no JWKS manager is attached.
 	TokenIssuerStats func() []TokenIssuerStat
 	// Queries returns the node-local running queries and transactions for
-	// system.queries. It is nil when no registry is attached.
+	// system.queries, already ordered by (started_at, id). It is nil when no
+	// registry is attached.
 	Queries func() []QueryStat
+}
+
+// QueryTenant pairs a tenant key with the snapshot tenant type name recorded
+// when the query started.
+type QueryTenant struct {
+	Key      tenant.Key
+	TypeName string
 }
 
 // QueryStat is one node-local running query or transaction row for
@@ -212,8 +220,7 @@ type Server struct {
 type QueryStat struct {
 	ID                 uuid.UUID
 	Kind               string
-	Tenant             tenant.Key
-	TenantType         opt.Val[string]
+	Tenant             opt.Val[QueryTenant]
 	Tag                opt.Val[ids.Tag]
 	RoleNames          []string
 	TokenName          opt.Val[string]

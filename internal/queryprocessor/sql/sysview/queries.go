@@ -28,19 +28,11 @@ func readQueries(c *Context, yield func(row systemviews.QueriesRow[types.Value])
 		}
 		tenantType := types.Null()
 		tenantID := types.Null()
-		if tid, ok := r.Tenant.Get(); ok {
-			var typeName string
-			if tt, hasTT := r.TenantType.Get(); hasTT {
-				typeName = tt
-			} else {
-				var err error
-				typeName, err = c.tenantTypeName(r.Tenant.TypeID())
-				if err != nil {
-					return err
-				}
+		if qt, ok := r.Tenant.Get(); ok {
+			if tid, hasID := qt.Key.Get(); hasID {
+				tenantType = types.StringValue(qt.TypeName)
+				tenantID = types.StringValue(tid)
 			}
-			tenantType = types.StringValue(typeName)
-			tenantID = types.StringValue(tid)
 		}
 		tag := types.Null()
 		if tg, ok := r.Tag.Get(); ok {

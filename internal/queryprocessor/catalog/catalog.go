@@ -95,8 +95,9 @@ package catalog
 import (
 	"sync"
 
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // Versions keeps the decoded catalog of each catalog version that a live
@@ -161,21 +162,23 @@ func (vs *Versions) Len() int {
 // after first use.
 type lazyCache[T any] struct {
 	mu  sync.Mutex
-	val opt.Val[T]
+	ok  bool
+	val T
 }
 
 func (c *lazyCache[T]) get(load func() (T, error)) (T, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if v, ok := c.val.Get(); ok {
-		return v, nil
+	if c.ok {
+		return c.val, nil
 	}
 	v, err := load()
 	if err != nil {
 		var zero T
 		return zero, err
 	}
-	c.val = opt.Some(v)
+	c.val = v
+	c.ok = true
 	return v, nil
 }
 
@@ -187,10 +190,11 @@ type Version struct {
 	// of Versions guards it.
 	holds int
 
-	size        lazyCache[int64]
-	hasShared   lazyCache[bool]
-	tenantTypes lazyCache[[]ObjectID]
-	auth        lazyCache[AuthSnapshot]
+	size            lazyCache[int64]
+	hasShared       lazyCache[bool]
+	tenantTypes     lazyCache[[]ObjectID]
+	tenantTypeNames lazyCache[map[ids.TenantTypeID]dberr.Ident]
+	auth            lazyCache[AuthSnapshot]
 
 	mu sync.RWMutex
 	// names holds the objects of the names that exist, and descriptors the
@@ -238,6 +242,16 @@ func (v *Version) TenantTypes(scan Scan) (int, error) {
 // the slice.
 func (v *Version) TenantTypeIDs(scan Scan) ([]ObjectID, error) {
 	return v.tenantTypes.get(scan.TenantTypeIDs)
+}
+
+// TenantTypeNames returns the name of each tenant type of the catalog of v
+// with its namespace, such as "public.org_id", by the tenant type ID of the
+// tenant type. scan reads a state whose catalog version is the version of v.
+// The first call reads every definition and the names of every namespace with
+// scan, and later calls return the same map without a scan. The caller does
+// not change the map.
+func (v *Version) TenantTypeNames(scan Scan) (map[ids.TenantTypeID]dberr.Ident, error) {
+	return v.tenantTypeNames.get(scan.TenantTypeNames)
 }
 
 // Auth returns the immutable auth catalog snapshot loaded from keys 0x0d..0x11

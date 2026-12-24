@@ -340,7 +340,7 @@ func TestCommitCatalogSendRunsOnWithoutCancelContext(t *testing.T) {
 		}
 		<-enteredSend
 		killCall := testworkers.Start(1, func(int) error {
-			killWon, killErr = p.inFlight.Kill(t.Context(), h.ID())
+			killWon, killErr = p.inFlight.Kill(t.Context(), h.ID(), nil)
 			return nil
 		})
 		waitUntil(func() bool { return h.KillErr() != nil })
@@ -1378,5 +1378,245 @@ func TestKillQueryAuthOrderDiskFullAndStartJobKind(t *testing.T) {
 	}
 	if catSnap.Kind != inflight.KindBatchTx {
 		t.Fatalf("ExecuteCatalogTx kind = %v, want BATCH_TX", catSnap.Kind)
+	}
+}
+
+type countingScanView struct {
+	View
+	scans *atomic.Int64
+}
+
+func (v countingScanView) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	v.scans.Add(1)
+	return v.View.Scan(lower, upper, fn)
+}
+
+type countingScanStorage struct {
+	Storage
+	scans *atomic.Int64
+}
+
+func (s countingScanStorage) View() (View, error) {
+	v, err := s.Storage.View()
+	if err != nil {
+		return nil, err
+	}
+	return countingScanView{View: v, scans: s.scans}, nil
+}
+
+type countingMetaShard struct {
+	Shard
+	storage Storage
+}
+
+func (s countingMetaShard) Storage() Storage { return s.storage }
+
+type countingMetaRouter struct {
+	ShardRouter
+	meta Shard
+}
+
+func (r countingMetaRouter) Meta() Shard { return r.meta }
+
+func TestResolveTenantTypeIdentCachesPerCatalogVersion(t *testing.T) {
+	var full atomic.Bool
+	p, _ := startWithDiskFull(t, &full, true)
+	batch(t, p, step("CREATE TENANT TYPE tk_cache AS STRING"))
+	tn, err := p.ResolveTenant(t.Context(), "tk_cache", "t1", dberr.Const("test tenant"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var scans atomic.Int64
+	origRouter := p.router
+	origMeta := origRouter.Meta()
+	p.router = countingMetaRouter{
+		ShardRouter: origRouter,
+		meta:        countingMetaShard{Shard: origMeta, storage: countingScanStorage{Storage: origMeta.Storage(), scans: &scans}},
+	}
+	defer func() { p.router = origRouter }()
+
+	_, h1, err := registerInFlight(p, t.Context(), inflight.KindQuery, internalcap.LoopbackPrincipal(), tn, opt.None[ids.Tag](), p.now(), opt.None[syntax.Shape]())
+	if err != nil {
+		t.Fatalf("first registerInFlight: %v", err)
+	}
+	h1.Close()
+	afterFirst := scans.Load()
+	if afterFirst == 0 {
+		t.Fatal("first registerInFlight did not scan catalog")
+	}
+
+	_, h2, err := registerInFlight(p, t.Context(), inflight.KindQuery, internalcap.LoopbackPrincipal(), tn, opt.None[ids.Tag](), p.now(), opt.None[syntax.Shape]())
+	if err != nil {
+		t.Fatalf("second registerInFlight: %v", err)
+	}
+	h2.Close()
+	if got := scans.Load(); got != afterFirst {
+		t.Fatalf("second registerInFlight scanned %d times, want 0", got-afterFirst)
+	}
+}
+
+func TestPostDropTypeQueryAndExecuteTxReturnObjectNotFound(t *testing.T) {
+	var full atomic.Bool
+	p, _ := startWithDiskFull(t, &full, true)
+	batch(t, p, step("CREATE TENANT TYPE tk_gone AS STRING"))
+	tn, err := p.ResolveTenant(t.Context(), "tk_gone", "t1", dberr.Const("test tenant"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch(t, p, step("DROP TYPE tk_gone"))
+
+	check := func(name string, err error) {
+		t.Helper()
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok {
+			t.Fatalf("%s error = %T (%v), want *dberr.Error OBJECT_NOT_FOUND", name, err, err)
+		}
+		if de.Reason() != reasons.ObjectNotFound {
+			t.Fatalf("%s reason = %s, want %s", name, de.Reason().Reason(), reasons.ObjectNotFound.Reason())
+		}
+		if ot, has := de.Value(reasons.MetadataObjectType); !has || ot != "TYPE" {
+			t.Fatalf("%s objectType metadata = (%q, %t), want (TYPE, true)", name, ot, has)
+		}
+		if p.inFlight.Len() != 0 {
+			t.Fatalf("%s left inFlight.Len() = %d, want 0", name, p.inFlight.Len())
+		}
+	}
+
+	check("Query", p.Query(t.Context(), tn, "SELECT 1", nil, discardRows{}))
+	_, txErr := p.ExecuteTx(t.Context(), tn, []Step{step("SELECT 1")}, nil, nil)
+	check("ExecuteTx", txErr)
+}
+
+func TestKillQueryCanceledCallerAuditFollowsOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		outcome    commitrequest.Kind
+		wantTxErr  reasons.Error
+		wantAudits int
+		wantRow    bool
+	}{
+		{
+			name:       "aborted emits one audit",
+			outcome:    commitrequest.Aborted,
+			wantTxErr:  reasons.QueryKilled,
+			wantAudits: 1,
+			wantRow:    false,
+		},
+		{
+			name:       "committed emits zero audits",
+			outcome:    commitrequest.Committed,
+			wantAudits: 0,
+			wantRow:    true,
+		},
+		{
+			name:       "unknown emits zero audits",
+			outcome:    commitrequest.Unknown,
+			wantTxErr:  reasons.CommitResultUnknown,
+			wantAudits: 0,
+			wantRow:    false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var full atomic.Bool
+			p, hookAdj := startWithDiskFull(t, &full, true)
+			var auditBuf lockedBuf
+			p.logger = logging.New(&auditBuf, slog.LevelError)
+			batch(t, p, step("CREATE TABLE kca (id INT64, PRIMARY KEY (id))"))
+			auditBuf.Reset()
+
+			var captured atomic.Pointer[inflight.Handle]
+			realAdj := p.adj
+			p.adj = &overrideCommitAdj{
+				Adjudicator: hookAdj,
+				commit: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+					if h, ok := inflight.LookupHandle(ctx); ok {
+						captured.Store(h)
+					}
+					switch tc.outcome {
+					case commitrequest.Aborted:
+						return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.Conflict}, nil
+					case commitrequest.Unknown:
+						return commitrequest.Answer{Kind: commitrequest.Unknown, Err: errors.New("lost answer")}, nil
+					case commitrequest.Committed:
+						return realAdj.Commit(ctx, req)
+					case commitrequest.BuildAgain:
+						return commitrequest.Answer{}, errors.New("unexpected BuildAgain outcome in test")
+					default:
+						return commitrequest.Answer{}, errors.New("unexpected commit outcome in test")
+					}
+				},
+			}
+
+			testport.SetFault(testport.Disk, testport.CommitApplyHold, true)
+			t.Cleanup(func() { testport.SetFault(testport.Disk, testport.CommitApplyHold, false) })
+
+			scenesBefore := testport.SceneCount(testport.QueryKilled)
+			var txErr, killErr error
+			var killRes ControlResult
+			workers := testworkers.Start(1, func(int) error {
+				_, txErr = p.ExecuteTx(t.Context(), tenant.Key{}, []Step{step("INSERT INTO kca (id) VALUES (5)")}, nil, nil)
+				return nil
+			})
+			waitUntil(func() bool {
+				return testport.Stalled(testport.Disk, testport.CommitApplyHold) == 1
+			})
+			qid := singleActiveID(t, p.inFlight, inflight.KindBatchTx)
+			callerCtx, cancelCaller := context.WithCancel(t.Context())
+			killCall := testworkers.Start(1, func(int) error {
+				killRes, killErr = p.Control(callerCtx, "KILL QUERY $id", ParamMap{
+					"id": {State: ParamValue, Value: types.UUIDValue(uuid.UUID(qid.Bytes()))},
+				}, internalcap.MintLoopbackControl())
+				return nil
+			})
+			waitUntil(func() bool {
+				h := captured.Load()
+				return h != nil && h.KillErr() != nil
+			})
+			cancelCaller()
+			if err := killCall.Wait(); err != nil {
+				_ = workers.Wait()
+				t.Fatal(err)
+			}
+			if !errors.Is(killErr, context.Canceled) || killRes.Changed {
+				t.Fatalf("canceled KILL QUERY = (%+v, %v), want (Changed=false, context.Canceled)", killRes, killErr)
+			}
+
+			testport.SetFault(testport.Disk, testport.CommitApplyHold, false)
+			if err := workers.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantTxErr == (reasons.Error{}) {
+				if txErr != nil {
+					t.Fatalf("ExecuteTx = %v, want nil", txErr)
+				}
+			} else {
+				wantReason(t, "ExecuteTx", txErr, tc.wantTxErr)
+			}
+
+			retryRes, retryErr := p.Control(t.Context(), "KILL QUERY $id", ParamMap{
+				"id": {State: ParamValue, Value: types.UUIDValue(uuid.UUID(qid.Bytes()))},
+			}, internalcap.MintLoopbackControl())
+			if retryErr != nil || retryRes != (ControlResult{Count: 0, Changed: false}) {
+				t.Fatalf("resent KILL QUERY = (%+v, %v), want (Changed=false, nil)", retryRes, retryErr)
+			}
+
+			audits := auditLinesIn(auditBuf.String())
+			if len(audits) != tc.wantAudits {
+				t.Fatalf("audit lines = %d (%v), want %d", len(audits), audits, tc.wantAudits)
+			}
+			if tc.wantAudits == 1 && !strings.Contains(audits[0], `"query_id":"`+qid.String()+`"`) {
+				t.Fatalf("audit line %s missing query_id %s", audits[0], qid)
+			}
+			if got := testport.SceneCount(testport.QueryKilled) - scenesBefore; got != uint64(tc.wantAudits) {
+				t.Fatalf("QueryKilled scene delta = %d, want %d", got, tc.wantAudits)
+			}
+			if rows := query(t, p, "SELECT id FROM kca").Rows; (len(rows) == 1) != tc.wantRow {
+				t.Fatalf("kca rows = %v, wantRow = %t", rows, tc.wantRow)
+			}
+			if p.inFlight.Len() != 0 {
+				t.Fatalf("inFlight.Len() = %d, want 0", p.inFlight.Len())
+			}
+		})
 	}
 }

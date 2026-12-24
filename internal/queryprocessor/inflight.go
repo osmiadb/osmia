@@ -29,18 +29,21 @@ func initialShape(parsed []*syntax.Parsed) opt.Val[syntax.Shape] {
 }
 
 func registerInFlight(p *Processor, ctx context.Context, kind inflight.Kind, principal authz.Principal, tn tenant.Key, tag opt.Val[ids.Tag], startedAt time.Time, stmt opt.Val[syntax.Shape]) (context.Context, *inflight.Handle, error) {
-	tenantType, err := resolveTenantTypeIdent(p, tn)
-	if err != nil {
-		return nil, nil, err
+	var tenantInfo opt.Val[inflight.TenantInfo]
+	if _, ok := tn.Get(); ok {
+		typeName, err := p.tenantTypeName(tn.TypeID())
+		if err != nil {
+			return nil, nil, err
+		}
+		tenantInfo = opt.Some(inflight.TenantInfo{Key: tn, Type: typeName})
 	}
 	return p.inFlight.Register(ctx, inflight.Entry{
-		Kind:       kind,
-		Principal:  principal,
-		Tenant:     tn,
-		TenantType: tenantType,
-		Tag:        tag,
-		StartedAt:  startedAt,
-		Statement:  stmt,
+		Kind:      kind,
+		Principal: principal,
+		Tenant:    tenantInfo,
+		Tag:       tag,
+		StartedAt: startedAt,
+		Statement: stmt,
 	})
 }
 
@@ -77,9 +80,12 @@ func sysviewQueries(reg *InFlightRegistry) func() []sysview.QueryStat {
 			if sub, ok := sn.Principal.Subject().Get(); ok {
 				subject = opt.Some(sub.CatalogText())
 			}
-			var tenantType opt.Val[string]
-			if tt, ok := sn.TenantType.Get(); ok {
-				tenantType = opt.Some(tt.String())
+			var qt opt.Val[sysview.QueryTenant]
+			if ti, ok := sn.Tenant.Get(); ok {
+				qt = opt.Some(sysview.QueryTenant{
+					Key:      ti.Key,
+					TypeName: ti.Type.String(),
+				})
 			}
 			var stmt opt.Val[string]
 			if s, ok := sn.Statement.Get(); ok {
@@ -88,8 +94,7 @@ func sysviewQueries(reg *InFlightRegistry) func() []sysview.QueryStat {
 			out[i] = sysview.QueryStat{
 				ID:                 uuid.UUID(sn.ID.Bytes()),
 				Kind:               sn.Kind.String(),
-				Tenant:             sn.Tenant,
-				TenantType:         tenantType,
+				Tenant:             qt,
 				Tag:                sn.Tag,
 				RoleNames:          roleNames,
 				TokenName:          tokenName,

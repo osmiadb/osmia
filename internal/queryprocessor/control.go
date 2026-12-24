@@ -192,19 +192,22 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 			if err != nil {
 				return controlOutcome{}
 			}
-			changed, err := meta.inFlight.Kill(ctx, qid)
-			if err != nil {
-				return controlOutcome{err: err}
-			}
-			if changed {
+			auditCtx := context.WithoutCancel(ctx)
+			principal := cap.Principal()
+			auditRoles := slices.Clone(roles)
+			shape := dberr.Sprintf("%s", dberr.IdentOf(syntax.StatementShape(parsed)))
+			onWin := func() {
 				if testport.Enabled {
 					testport.Scene(testport.QueryKilled)
 				}
-				shape := dberr.Sprintf("%s", dberr.IdentOf(syntax.StatementShape(parsed)))
-				emitAuditLines(ctx, meta.logger, cap.Principal(), roles, []interactive.AuditEntry{{
+				emitAuditLines(auditCtx, meta.logger, principal, auditRoles, []interactive.AuditEntry{{
 					Statement: shape,
 					QueryID:   opt.Some(qid),
 				}})
+			}
+			changed, err := meta.inFlight.Kill(ctx, qid, onWin)
+			if err != nil {
+				return controlOutcome{err: err}
 			}
 			return controlOutcome{res: ControlResult{Changed: changed}}
 		},

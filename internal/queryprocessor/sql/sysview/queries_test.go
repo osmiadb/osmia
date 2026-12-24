@@ -56,7 +56,7 @@ func TestSystemQueriesRendersColumnsAndPreservesOrder(t *testing.T) {
 			{
 				ID:        id2,
 				Kind:      "INTERACTIVE_TX",
-				Tenant:    tnA,
+				Tenant:    opt.Some(QueryTenant{Key: tnA, TypeName: "public.tk_string"}),
 				Tag:       opt.Some(tag),
 				RoleNames: []string{"app"},
 				StartedAt: t1,
@@ -67,8 +67,7 @@ func TestSystemQueriesRendersColumnsAndPreservesOrder(t *testing.T) {
 			{
 				ID:                 id3,
 				Kind:               "QUERY",
-				Tenant:             tnDropped,
-				TenantType:         opt.Some("public.tk_dropped"),
+				Tenant:             opt.Some(QueryTenant{Key: tnDropped, TypeName: "public.tk_dropped"}),
 				RoleNames:          []string{"admin"},
 				TokenName:          opt.Some("ops"),
 				StartedAt:          t2,

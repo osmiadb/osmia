@@ -408,7 +408,7 @@ func TestThePageOrderKeyOfARowIsAtMostTheLimit(t *testing.T) {
 			t.Fatalf("a key of %d bytes = %v, want nil", size, err)
 		}
 	}
-	if got := st.PeakPageOrderKey(); got != PageOrderKeyMax-1000 {
+	if got := st.MaxPageOrderKeyBytes(); got != PageOrderKeyMax-1000 {
 		t.Fatalf("the peak key is %d, want %d", got, PageOrderKeyMax-1000)
 	}
 	scope := st.Scope()
@@ -417,7 +417,36 @@ func TestThePageOrderKeyOfARowIsAtMostTheLimit(t *testing.T) {
 	}
 	scope.Release()
 	wantLimit(t, "a key of the limit and one byte more", st.RecordPageOrderKey(PageOrderKeyMax+1), reasons.SizeLimitExceeded, "page_order_key")
-	if got := st.PeakPageOrderKey(); got != PageOrderKeyMax {
+	if got := st.MaxPageOrderKeyBytes(); got != PageOrderKeyMax {
 		t.Errorf("the peak key after the refused key is %d, want the limit %d", got, PageOrderKeyMax)
+	}
+}
+
+func TestStatementComputedValueAndScanBytesOnRootAndScopes(t *testing.T) {
+	st := newTransaction(t).Statement()
+	if st.MaxValueBytes() != 0 || st.ScannedBytes() != 0 {
+		t.Fatalf("initial MaxValueBytes=%d ScannedBytes=%d, want 0, 0", st.MaxValueBytes(), st.ScannedBytes())
+	}
+	st.RecordComputedValue(0)
+	st.RecordComputedValue(-5)
+	st.RecordComputedValue(128)
+	sc := st.Scope()
+	sc.RecordComputedValue(64)
+	sc.RecordComputedValue(512)
+	sc.AddScanBytes(0)
+	sc.AddScanBytes(300)
+	sc.Release()
+	st.AddScanBytes(700)
+	if got := st.MaxValueBytes(); got != 512 {
+		t.Errorf("st.MaxValueBytes() = %d, want 512", got)
+	}
+	if got := sc.MaxValueBytes(); got != 512 {
+		t.Errorf("sc.MaxValueBytes() = %d, want 512", got)
+	}
+	if got := st.ScannedBytes(); got != 1000 {
+		t.Errorf("st.ScannedBytes() = %d, want 1000", got)
+	}
+	if got := sc.ScannedBytes(); got != 1000 {
+		t.Errorf("sc.ScannedBytes() = %d, want 1000", got)
 	}
 }

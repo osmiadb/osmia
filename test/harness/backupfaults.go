@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -190,8 +192,8 @@ func checkArchiveCoversBurst(bases map[ids.ShardID][]archiveBaseDetail, wantShar
 				minBase = b
 			}
 		}
-		if minBase.cutTime > burstNanos {
-			return fmt.Errorf("shard %q earliest retained base LSN %d cut at %s (%d) is past burst start %s (%d)",
+		if minBase.cutTime >= burstNanos {
+			return fmt.Errorf("shard %q earliest retained base LSN %d cut at %s (%d) is not before burst start %s (%d)",
 				sid, minBase.lsn,
 				time.Unix(0, int64(minBase.cutTime)).UTC().Format(time.RFC3339Nano), minBase.cutTime,
 				burstAt.UTC().Format(time.RFC3339Nano), burstNanos)
@@ -259,6 +261,135 @@ func allShardsAdvancedManifests(before, after map[ids.ShardID]string, wantShards
 		}
 	}
 	return true
+}
+
+func parseBaseManifestPutShard(req s3fake.RecordedRequest, prefix string) (ids.ShardID, string, bool) {
+	if req.Method != http.MethodPut || req.Status != http.StatusOK {
+		return "", "", false
+	}
+	if q, err := url.ParseQuery(req.RawQuery); err != nil || q.Has("uploadId") || q.Has("partNumber") {
+		return "", "", false
+	}
+	rel, ok := strings.CutPrefix(req.Key, prefix)
+	if !ok {
+		return "", "", false
+	}
+	if _, err := backupfmt.ParseObjectKey(rel); err != nil {
+		return "", "", false
+	}
+	rest, ok := strings.CutPrefix(rel, "shards/")
+	if !ok {
+		return "", "", false
+	}
+	shardStr, tail, ok := strings.Cut(rest, "/")
+	if !ok || !strings.HasPrefix(tail, "bases/") || !strings.HasSuffix(tail, "/manifest.pb") {
+		return "", "", false
+	}
+	return ids.ShardID(shardStr), req.Key, true
+}
+
+// postBase3GCPassCompleted reports whether reqs contains a successful base
+// manifest PUT newer than base2Latest for every shard in wantShards followed
+// by a complete retention GC pass (listing bases for every shard in wantShards
+// and then incomplete uploads for shards/, watermarks/single.pb, and marker).
+func postBase3GCPassCompleted(reqs []s3fake.RecordedRequest, prefix string, wantShards []ids.ShardID, base2Latest map[ids.ShardID]string) bool {
+	if len(wantShards) == 0 {
+		return false
+	}
+	wantSet := make(map[ids.ShardID]struct{}, len(wantShards))
+	baseListPrefixes := make(map[string]ids.ShardID, len(wantShards))
+	for _, sid := range wantShards {
+		if base2Latest[sid] == "" {
+			return false
+		}
+		wantSet[sid] = struct{}{}
+		baseListPrefixes[prefix+"shards/"+string(sid)+"/bases/"] = sid
+	}
+	wantIncomplete := map[string]struct{}{
+		prefix + "shards/":              {},
+		prefix + "watermarks/single.pb": {},
+		prefix + "marker":               {},
+	}
+
+	seenBase3 := make(map[ids.ShardID]struct{}, len(wantSet))
+	lastBase3Idx := -1
+	for i, req := range reqs {
+		sid, key, ok := parseBaseManifestPutShard(req, prefix)
+		if !ok {
+			continue
+		}
+		if _, wanted := wantSet[sid]; !wanted || key <= base2Latest[sid] {
+			continue
+		}
+		if _, already := seenBase3[sid]; !already {
+			seenBase3[sid] = struct{}{}
+			lastBase3Idx = i
+			if len(seenBase3) == len(wantSet) {
+				break
+			}
+		}
+	}
+	if len(seenBase3) < len(wantSet) {
+		return false
+	}
+
+	listedBases := make(map[ids.ShardID]struct{}, len(wantSet))
+	listedIncomplete := make(map[string]struct{}, len(wantIncomplete))
+	sawIncomplete := false
+	for _, req := range reqs[lastBase3Idx+1:] {
+		if req.Method != http.MethodGet || req.Key != "" {
+			continue
+		}
+		q, err := url.ParseQuery(req.RawQuery)
+		if err != nil {
+			continue
+		}
+		if q.Get("list-type") == "2" {
+			if q.Get("continuation-token") != "" {
+				continue
+			}
+			sid, ok := baseListPrefixes[q.Get("prefix")]
+			if !ok {
+				continue
+			}
+			if req.Status != http.StatusOK {
+				clear(listedBases)
+				clear(listedIncomplete)
+				sawIncomplete = false
+				continue
+			}
+			if _, dup := listedBases[sid]; sawIncomplete || dup {
+				clear(listedBases)
+				clear(listedIncomplete)
+				sawIncomplete = false
+			}
+			listedBases[sid] = struct{}{}
+			continue
+		}
+		if q.Has("uploads") {
+			if q.Get("key-marker") != "" {
+				continue
+			}
+			pfx := q.Get("prefix")
+			if _, ok := wantIncomplete[pfx]; !ok {
+				continue
+			}
+			if req.Status != http.StatusOK {
+				clear(listedBases)
+				clear(listedIncomplete)
+				sawIncomplete = false
+				continue
+			}
+			sawIncomplete = true
+			if len(listedBases) == len(wantSet) {
+				listedIncomplete[pfx] = struct{}{}
+				if len(listedIncomplete) == len(wantIncomplete) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func pickPITRTarget(rng *rand.Rand, tMin, tSafe, minPref, maxPref backupfmt.UnixNanos) (time.Time, error) {

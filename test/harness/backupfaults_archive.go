@@ -502,22 +502,27 @@ func runBackupKillInBaseUpload(ctx context.Context, dir string, s Seed, defects 
 			return 0, errors.Join(fmt.Errorf("RESUME BACKGROUND failed: outcome=%s reason=%s error=%s", ctrl.Outcome, ctrl.Reason, ctrl.Error), serr)
 		}
 	}
+	var (
+		base1Deleted bool
+		allBase3     bool
+		gcDone       bool
+	)
 	gcWitnessed := waitForArchiveCondition(backupShipTimeout, func() bool {
-		after := latestBaseManifestKeys(srv, backupPrefix)
-		if after[shardmap.GlobalID] <= base2Latest[shardmap.GlobalID] {
-			return false
-		}
 		deleted := srv.DeletedKeys()
+		base1Deleted = false
 		for _, key := range base1Latest {
 			if slices.Contains(deleted, key) {
-				return true
+				base1Deleted = true
+				break
 			}
 		}
-		return false
+		allBase3 = allShardsAdvancedManifests(base2Latest, latestBaseManifestKeys(srv, backupPrefix), wantShards)
+		gcDone = postBase3GCPassCompleted(srv.Requests(), backupPrefix, wantShards, base2Latest)
+		return base1Deleted && allBase3 && gcDone
 	})
 	if !gcWitnessed {
 		_, _, serr := endServer(p1, dir, 1, syscall.SIGTERM)
-		return 0, errors.Join(fmt.Errorf("retention GC did not delete any expired archive object; keys=%v", srv.Keys()), serr)
+		return 0, errors.Join(fmt.Errorf("retention GC after base 3 not witnessed (base1Deleted=%t allBase3=%t postBase3GC=%t); keys=%v", base1Deleted, allBase3, gcDone, srv.Keys()), serr)
 	}
 	res.Scenes[SceneBackupRetentionGC] = 1
 

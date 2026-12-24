@@ -91,7 +91,8 @@ type chain struct {
 
 func (c *chain) AppliedLSN() logentry.LSN { return c.applied }
 
-func (c *chain) Apply(lsn logentry.LSN, data []byte) error {
+func (c *chain) Apply(ticket logentry.Ticket, data []byte) error {
+	lsn := ticket.LSN()
 	if lsn != c.applied+1 {
 		return fmt.Errorf("the log passed the entry at LSN %d after the entry at LSN %d", lsn, c.applied)
 	}

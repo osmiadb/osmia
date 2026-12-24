@@ -10,8 +10,10 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -258,4 +260,52 @@ func TestApplyForwardsTableDeleteRangeElapsed(t *testing.T) {
 			t.Fatalf("TableStats after Elapsed=10h delete = %+v, want DeletedDataFiles=1 DeletedDataOldestAge=10h", st)
 		}
 	})
+}
+
+func TestChangeOfTracksDescriptorAndNameAndSkipsOtherCatalogKinds(t *testing.T) {
+	s := &Store{shared: map[ids.ObjectID]struct{}{}}
+	descKey := append(keys.Descriptor.Tag(), 0, 0, 0, 0, 0, 0, 0, 99)
+	nameKey := append(keys.Name.Tag(), "public\x00t"...)
+	idCounterKey := keys.IdCounter.Tag()
+	roleKey := append(keys.Role.Tag(), "admin"...)
+	controlKey := keys.ControlState.Tag()
+
+	e := logentry.Entry{
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: descKey, Value: []byte{}},
+			logentry.TableDelete{Key: nameKey},
+			logentry.TablePut{Key: idCounterKey, Value: []byte{1}},
+			logentry.TablePut{Key: roleKey, Value: []byte{1}},
+			logentry.TablePut{Key: controlKey, Value: []byte{1}},
+			logentry.TableDeleteRange{Lower: keys.Role.Tag(), Upper: keys.Grant.Tag()},
+			logentry.TableDeleteRange{Lower: keys.Descriptor.Tag(), Upper: keys.Name.Tag()},
+		},
+	}
+	c, err := s.changeOf(e)
+	if err != nil {
+		t.Fatalf("changeOf: %v", err)
+	}
+	if !c.catalog || len(c.writes) != 3 {
+		t.Fatalf("changeOf = (catalog=%v, len(writes)=%d %+v), want (true, 3)", c.catalog, len(c.writes), c.writes)
+	}
+
+	// Failed ApplyEntry (out-of-order LSN) must not record writes in s.history.
+	budget := memlimit.NewBudget(0)
+	store, err := Open(vfs.NewMem(), Dir, kv.Options{Clock: clock.Real{}}, fakeGlobal{lsn: 5, catalog: 1}, budget.Reservation())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	raw, err := logentry.EncodeEntry(logentry.Entry{
+		Mutations: []logentry.Mutation{logentry.TableDelete{Key: nameKey}},
+	})
+	if err != nil {
+		t.Fatalf("EncodeEntry: %v", err)
+	}
+	if err := store.ApplyEntry(8, raw, func(logentry.LSN, []byte) error { return nil }); err == nil {
+		t.Fatal("out-of-order ApplyEntry succeeded, want error")
+	}
+	if got := store.history.Size(); got != 0 {
+		t.Fatalf("history size after failed ApplyEntry = %d, want 0", got)
+	}
 }

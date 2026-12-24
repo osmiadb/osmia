@@ -249,10 +249,10 @@ func (s *machine) AppliedLSN() logentry.LSN {
 	return s.m.AppliedLSN()
 }
 
-func (s *machine) Apply(lsn logentry.LSN, data []byte) error {
+func (s *machine) Apply(ticket logentry.Ticket, data []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.m.Apply(lsn, data); err != nil {
+	if err := s.m.Apply(ticket.LSN(), data); err != nil {
 		return err
 	}
 	s.times = append(s.times, s.m.LeaderTime())

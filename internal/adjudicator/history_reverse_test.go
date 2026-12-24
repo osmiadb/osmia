@@ -120,14 +120,14 @@ func TestAReverseReadConflictsOnlyWithTheWritesOfTheKeysOfItsRows(t *testing.T) 
 		return Point(reverseKey(prefix, pick()))
 	}
 
-	h := &history{max: maxHistoryBytes}
+	h := &history{}
 	var log []modelEntry
 	for lsn := logentry.LSN(1); lsn <= 300; lsn++ {
 		writes := make([]Range, 1+rng.IntN(2))
 		for i := range writes {
 			writes[i] = writeOf()
 		}
-		h.add(lsn, writes)
+		addSingleHistory(h, maxHistoryBytes, lsn, writes)
 		log = append(log, modelEntry{lsn: lsn, writes: writes})
 	}
 	var conflicts, clean, inSpanOnly, rangeInSpanOnly int
@@ -184,15 +184,15 @@ func TestTheCheckOfAReverseReadPrunesTheHistory(t *testing.T) {
 	prefix := reversePrefixOf(t, 7, 2, keyspace.NoTenant())
 	other := reversePrefixOf(t, 7, 3, keyspace.NoTenant())
 	build := func(n int) *history {
-		h := &history{max: maxHistoryBytes}
+		h := &history{}
 		for i := range n {
-			h.add(logentry.LSN(i+1), []Range{Point(reverseKey(prefix, uint64(i)))})
+			addSingleHistory(h, maxHistoryBytes, logentry.LSN(i+1), []Range{Point(reverseKey(prefix, uint64(i)))})
 		}
 		for i := range n {
-			h.add(logentry.LSN(n+i+1), []Range{{Lower: reverseKey(prefix, uint64(2*i)), Upper: reverseKey(prefix, uint64(2*i+1))}})
+			addSingleHistory(h, maxHistoryBytes, logentry.LSN(n+i+1), []Range{{Lower: reverseKey(prefix, uint64(2*i)), Upper: reverseKey(prefix, uint64(2*i+1))}})
 		}
 		for i := range n {
-			h.add(logentry.LSN(2*n+i+1), []Range{Point(reverseKey(other, uint64(i))), {Lower: reverseKey(other, uint64(2*i)), Upper: reverseKey(other, uint64(2*i+1))}})
+			addSingleHistory(h, maxHistoryBytes, logentry.LSN(2*n+i+1), []Range{Point(reverseKey(other, uint64(i))), {Lower: reverseKey(other, uint64(2*i)), Upper: reverseKey(other, uint64(2*i+1))}})
 		}
 		return h
 	}
@@ -262,11 +262,11 @@ func TestAReverseReadOfARequestConflictsWithTheKeysOfItsRows(t *testing.T) {
 // one prefix: the reverse key of the same row under another prefix does not
 // conflict with it, even when the prefixes share their first bytes.
 func TestAReverseReadIsOfOnePrefix(t *testing.T) {
-	h := &history{max: maxHistoryBytes}
+	h := &history{}
 	near := reversePrefixOf(t, 7, 2, keyspace.ForTenant(reverseTenantType, "a"))
 	longer := reversePrefixOf(t, 7, 2, keyspace.ForTenant(reverseTenantType, "ab"))
 	for i, p := range [][]byte{near, longer} {
-		h.add(logentry.LSN(i+1), []Range{Point(reverseKey(p, 42))})
+		addSingleHistory(h, maxHistoryBytes, logentry.LSN(i+1), []Range{Point(reverseKey(p, 42))})
 	}
 	for _, tc := range []struct {
 		prefix   []byte

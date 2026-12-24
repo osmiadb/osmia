@@ -409,7 +409,8 @@ type collector struct {
 
 func (c *collector) AppliedLSN() logentry.LSN { return c.applied }
 
-func (c *collector) Apply(lsn logentry.LSN, data []byte) error {
+func (c *collector) Apply(ticket logentry.Ticket, data []byte) error {
+	lsn := ticket.LSN()
 	c.commits = append(c.commits, history.Commit{LSN: lsn, Data: append([]byte(nil), data...)})
 	c.applied = lsn
 	return nil

@@ -406,7 +406,8 @@ func (s *liveMachine) recordEntryStreams(lsn logentry.LSN, data []byte) {
 	}
 }
 
-func (s *liveMachine) Apply(lsn logentry.LSN, data []byte) error {
+func (s *liveMachine) Apply(ticket logentry.Ticket, data []byte) error {
+	lsn := ticket.LSN()
 	if s.hold {
 		s.recordEntryStreams(lsn, data)
 	}
@@ -479,7 +480,8 @@ type tap struct {
 
 func (t *tap) AppliedLSN() logentry.LSN { return t.applied }
 
-func (t *tap) Apply(lsn logentry.LSN, data []byte) error {
+func (t *tap) Apply(ticket logentry.Ticket, data []byte) error {
+	lsn := ticket.LSN()
 	t.commits = append(t.commits, history.Commit{LSN: lsn, Data: append([]byte(nil), data...)})
 	if t.refused == nil {
 		if err := t.m.Apply(lsn, data); err != nil {

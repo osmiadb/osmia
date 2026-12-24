@@ -230,6 +230,8 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		LeaderClock:                n.termClock.Raise(views.LeaderTime()),
 		LeaderTime:                 views.LeaderTime(),
 		Floor:                      st.ReadyLSN,
+		Term:                       st.Term,
+		History:                    sh.history,
 		CatalogVersion:             sh.catalogVersion(),
 		ExternalCatalog:            sh != n.meta,
 		ObjectIDs:                  uint64(highest),
@@ -280,6 +282,9 @@ func (n *Node) endTerm(sh *shardUnit) {
 		sh.proc.EndInProgress(err)
 	}
 	adj.StopWaiting()
+	if sh.history != nil {
+		sh.history.DropTermPending(cur.term)
+	}
 	sh.pendingAudits.Discard()
 	n.outbox.Reset(sh.id)
 	if derr := n.consumers.DetachShard(sh.id, err); derr != nil {

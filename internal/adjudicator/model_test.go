@@ -437,7 +437,13 @@ func (m *model) decide(req Request) (Answer, []logentry.Mutation) {
 	if req.CatalogChange.IsSome() {
 		m.catalog = lsn
 	}
-	return Answer{Kind: Committed, LSN: lsn, Ticket: logentry.NewTicket(journalTerm, lsn), CommitTime: t0}, mutations
+	return Answer{
+		Kind:       Committed,
+		LSN:        lsn,
+		Ticket:     logentry.NewTicket(journalTerm, lsn),
+		CommitTime: t0,
+		CommitPos:  opt.Some(commitrequest.CommitPos{LSN: lsn, RefLSN: req.SharedSnapshot, CatalogVersion: ids.CatalogVersion(m.catalog)}),
+	}, mutations
 }
 
 // appendUvarint appends v to b in the varint encoding of unsigned
@@ -487,7 +493,7 @@ func TestTheAdjudicatorDecidesAsTheModel(t *testing.T) {
 		j := newJournal(floor)
 		a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: floor, ObjectIDs: 10})
 		const budget = 6
-		a.history.max = budget
+		a.hist.setMax(budget)
 		m := &model{floor: floor, appended: floor, kept: budgetModel{max: budget}, highest: 10}
 		for i := range 300 {
 			if r.IntN(5) == 0 {
@@ -529,8 +535,8 @@ func TestTheAdjudicatorDecidesAsTheModel(t *testing.T) {
 					t.Fatalf("seed %d, step %d: the entry has the leader time %s, want %s", seed, i, e.LeaderTime, t0)
 				}
 			}
-			if a.history.size != m.kept.size {
-				t.Fatalf("seed %d, step %d: the history has %d bytes, want %d", seed, i, a.history.size, m.kept.size)
+			if a.hist.Size() != m.kept.size {
+				t.Fatalf("seed %d, step %d: the history has %d bytes, want %d", seed, i, a.hist.Size(), m.kept.size)
 			}
 		}
 	}
@@ -602,7 +608,7 @@ func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
 	} {
 		r := rand.New(rand.NewPCG(cfg.seed, 761))
 		floor := logentry.LSN(r.IntN(4))
-		h := &history{floor: floor, max: cfg.budget}
+		h := &history{floor: floor}
 		var ref []refEntry
 		kept := budgetModel{max: cfg.budget}
 		lsn := floor
@@ -619,7 +625,7 @@ func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
 				}
 			}
 			lsn++
-			h.add(lsn, writes)
+			addSingleHistory(h, cfg.budget, lsn, writes)
 
 			ref = append(ref, refEntry{lsn: lsn, writes: writes})
 			kept.add(lsn, writes)
@@ -642,7 +648,7 @@ func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
 					reads[i] = genRange(r)
 				}
 
-				gotReason, gotRead, gotAbort := h.check(snap, reads)
+				gotReason, gotRead, gotAbort := checkSingleHistory(h, snap, reads)
 				var wantReason commitrequest.Reason
 				var wantRead int
 				var wantAbort bool

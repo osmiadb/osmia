@@ -1,0 +1,316 @@
+//go:build osmiatest
+
+package node
+
+import (
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+)
+
+func TestDataShardDDLSyncPreservesBuildAgainAndNotifiesWatch(t *testing.T) {
+	cases := []struct {
+		name      string
+		ddl       string
+		checkName bool
+		addIndex  bool
+	}{
+		{"add_column", "ALTER TABLE orders ADD COLUMN note STRING DEFAULT ''", false, false},
+		{"rename_table", "ALTER TABLE orders RENAME TO orders_v2", true, false},
+		{"create_index", "", false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			n, p := openTestNode(t, clock.Real{})
+			tnA, _, shardA, _ := distinctShardTenants(t, p)
+			sh := n.byID[ids.ShardID(shardA)]
+
+			mustRun(t, p, tenant.Key{},
+				"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+				"CREATE TABLE orders (tn tk_string, id INT64, qty INT64, PRIMARY KEY (id)) TENANT KEY (tn)")
+			mustRun(t, p, tnA, "INSERT INTO orders (id, qty) VALUES (1, 10)")
+
+			// 1. Interactive DML transaction open while DDL syncs on Data Shard:
+			// BuildAgain rebuilds and commits without TX_CONFLICT while
+			// CheckWatch reports WatchHistoryChanged for 0x08 (and 0x09 on rename).
+			var snapBefore logentry.LSN
+			var baseCatalog ids.CatalogVersion
+			err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA, Cap: internalcap.MintLoopbackDataTx()}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+				if _, err := it.Execute(queryprocessor.Step{SQL: "SELECT qty FROM orders WHERE id = 1"}); err != nil {
+					return queryprocessor.Rollback, err
+				}
+				if _, err := it.Execute(queryprocessor.Step{SQL: "INSERT INTO orders (id, qty) VALUES (2, 20)"}); err != nil {
+					return queryprocessor.Rollback, err
+				}
+				snapBefore = sh.history.AppliedLSN()
+				baseCatalog = ids.CatalogVersion(sh.catalogVersion())
+				var syncVer logentry.LSN
+				if tc.addIndex {
+					// START JOB ALTER TABLE ... ADD INDEX is not implemented on
+					// populated tables; commit the equivalent catalog descriptor
+					// update on Meta so catsync replicates 0x08 to the Data Shard.
+					mv, err := n.meta.machine.Views().View()
+					if err != nil {
+						return queryprocessor.Rollback, err
+					}
+					target, found, err := catalog.Get(mv.Get).Name(catalog.PublicID, "orders")
+					if err != nil || !found {
+						_ = mv.Close()
+						t.Fatalf("resolve public.orders: found=%v err=%v", found, err)
+					}
+					desc, found, err := catalog.Get(mv.Get).Descriptor(target.ID)
+					_ = mv.Close()
+					if err != nil || !found {
+						t.Fatalf("load orders descriptor: found=%v err=%v", found, err)
+					}
+					tbl := desc.(*catalog.Table)
+					var qtyID catalog.ColumnID
+					for _, col := range tbl.Columns {
+						if col.Name == "qty" {
+							qtyID = col.ID
+						}
+					}
+					if _, err := tbl.AddIndex(qtyID); err != nil {
+						t.Fatalf("AddIndex(qty): %v", err)
+					}
+					encoded, err := catalog.EncodeDescriptor(tbl)
+					if err != nil {
+						return queryprocessor.Rollback, err
+					}
+					descKey := catalog.DescriptorKey(tbl.ID)
+					metaAdj, err := n.meta.leading()
+					if err != nil {
+						return queryprocessor.Rollback, err
+					}
+					ans, err := metaAdj.Commit(t.Context(), commitrequest.Request{
+						Snapshot:           n.meta.log.CommittedLSN(),
+						Writes:             []commitrequest.Range{commitrequest.Point(descKey)},
+						Mutations:          []logentry.Mutation{logentry.TablePut{Key: descKey, Value: encoded}},
+						BaseCatalogVersion: ids.CatalogVersion(n.meta.catalogVersion()),
+						CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
+						DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
+					})
+					if err != nil || ans.Kind != commitrequest.Committed {
+						t.Fatalf("Meta descriptor update for create_index: (%+v, %v)", ans, err)
+					}
+					if err := n.waitShardAppliedLSN(t.Context(), n.meta, ans.LSN); err != nil {
+						return queryprocessor.Rollback, err
+					}
+					syncVer = ans.LSN
+				} else {
+					_, meta, err := p.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{{SQL: tc.ddl}}, nil, nil)
+					if err != nil {
+						return queryprocessor.Rollback, err
+					}
+					syncVer = meta.CatalogVersion
+				}
+				if err := n.syncer.SyncShardsTo(t.Context(), syncVer, sh.id); err != nil {
+					return queryprocessor.Rollback, err
+				}
+				return queryprocessor.Commit, nil
+			})
+			if err != nil {
+				t.Fatalf("interactive DML across %s failed: %v, want BuildAgain commit", tc.name, err)
+			}
+			if err := n.waitShardCatalogApplied(t.Context(), sh); err != nil {
+				t.Fatalf("waitShardCatalogApplied: %v", err)
+			}
+			descSpan := []commitrequest.Range{{Lower: keys.Descriptor.Tag(), Upper: keys.Descriptor.End()}}
+			if got := sh.history.CheckWatch(snapBefore, descSpan); got != adjudicator.WatchHistoryChanged {
+				t.Fatalf("CheckWatch(0x08) after %s = %v, want WatchHistoryChanged", tc.name, got)
+			}
+			if tc.checkName {
+				nameSpan := []commitrequest.Range{{Lower: keys.Name.Tag(), Upper: keys.Name.End()}}
+				if got := sh.history.CheckWatch(snapBefore, nameSpan); got != adjudicator.WatchHistoryChanged {
+					t.Fatalf("CheckWatch(0x09) after %s = %v, want WatchHistoryChanged", tc.name, got)
+				}
+			}
+
+			// 2. Batch-style commit request reading Descriptor keys at pre-DDL
+			// snapshot gets BuildAgain (not TX_CONFLICT) because 0x08 lands in
+			// watchOnly only.
+			if r, _, ok := sh.history.CheckConflict(0, snapBefore, descSpan); ok {
+				t.Fatalf("CheckConflict(0x08) after %s falsely aborted on descriptor keys: %v", tc.name, r)
+			}
+			adj, err := sh.leading()
+			if err != nil {
+				t.Fatalf("leading: %v", err)
+			}
+			rawKey := append(keys.TableRow.Tag(), "synthetic-batch-row"...)
+			ans, err := adj.Commit(t.Context(), commitrequest.Request{
+				Snapshot:           snapBefore,
+				Reads:              descSpan,
+				Writes:             []commitrequest.Range{commitrequest.Point(rawKey)},
+				Mutations:          []logentry.Mutation{logentry.TablePut{Key: rawKey, Value: []byte("v")}},
+				BaseCatalogVersion: baseCatalog,
+				DiskFullPolicy:     commitrequest.DiskFullAllowInternal,
+			})
+			if err != nil || ans.Kind != commitrequest.BuildAgain {
+				t.Fatalf("batch commit at pre-%s snapshot = (%+v, %v), want BuildAgain", tc.name, ans, err)
+			}
+		})
+	}
+}
+
+func TestStreamPromoteMaxAgeDLQMaxAgeTruncateAndPurgeNotifyWatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk, hooked := hookedClock()
+		n, ex := steppedNode(t, hooked)
+		first, _ := sameShardTenants(t)
+		sh := shardOf(n, first)
+
+		def := tenantStream()
+		def.MaxAge = opt.Some[ids.DurationMicros](1_000_000)
+		def.ID = createStream(t, n, "events", *def)
+		cdef := consumerDef()
+		cdef.DeadLetterMaxAge = opt.Some[ids.DurationMicros](1_500_000)
+		cid := createConsumer(t, n, "w", def, "events", cdef)
+		ex.RunUntilQuiet()
+
+		streamSpan := []commitrequest.Range{{Lower: keys.StreamEvent.Tag(), Upper: keys.StreamEvent.End()}}
+		dlqSpan := []commitrequest.Range{{Lower: keys.ConsumerState.Tag(), Upper: keys.ConsumerState.End()}}
+
+		// 1. VISIBLE AT promotion triggers CheckWatch.
+		nowMicros := ids.EpochMicros(clk.Now().UnixMicro())
+		var eid [16]byte
+		eid[0] = 0x11
+		commitOn(t, sh, commitrequest.Request{
+			Snapshot: sh.log.CommittedLSN(),
+			StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
+				Stream:   logentry.StreamID(def.ID),
+				Limits:   consumerupkeep.AdjudicatorLimits(def.Limits()),
+				Schedule: commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: nowMicros + 500_000},
+				Event:    logentry.StreamEvent{EventID: eid, HasTenant: true, TenantTypeID: testTenantType, Tenant: first, Payload: logentry.NewEventBytes([]byte("p"))},
+			}},
+			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+		})
+		ex.RunUntilQuiet()
+		snapBeforePromote := sh.history.AppliedLSN()
+		advance(t, clk, 600*time.Millisecond)
+		ex.RunUntilQuiet()
+		if got := sh.history.CheckWatch(snapBeforePromote, streamSpan); got != adjudicator.WatchHistoryChanged {
+			t.Fatalf("CheckWatch after VISIBLE AT promotion = %v, want WatchHistoryChanged", got)
+		}
+
+		// 2. Move event to DLQ via TERM, then verify Stream max_age expiry triggers CheckWatch.
+		ds := deliverOn(t, n, sh, def.ID, uint64(cid), 1)
+		term(t, n, ds, first, 0)
+		ex.RunUntilQuiet()
+		snapBeforeMaxAge := sh.history.AppliedLSN()
+		advance(t, clk, 1100*time.Millisecond)
+		ex.RunUntilQuiet()
+		if got := sh.history.CheckWatch(snapBeforeMaxAge, streamSpan); got != adjudicator.WatchHistoryChanged {
+			t.Fatalf("CheckWatch after Stream max_age expiry = %v, want WatchHistoryChanged", got)
+		}
+
+		// 3. DLQ dead_letter_max_age expiry triggers CheckWatch.
+		snapBeforeDLQAge := sh.history.AppliedLSN()
+		advance(t, clk, 600*time.Millisecond)
+		stepUntil(t, ex, func() bool { return deadLettersOn(t, sh, cid) == 0 })
+		if got := sh.history.CheckWatch(snapBeforeDLQAge, dlqSpan); got != adjudicator.WatchHistoryChanged {
+			t.Fatalf("CheckWatch after DLQ dead_letter_max_age expiry = %v, want WatchHistoryChanged", got)
+		}
+
+		// 4. TRUNCATE and PURGE TENANT trigger CheckWatch.
+		emitFor(t, sh, def.ID, *def, first)
+		ex.RunUntilQuiet()
+		snapBeforeTruncate := sh.history.AppliedLSN()
+		commitOn(t, sh, commitrequest.Request{
+			Snapshot: sh.log.CommittedLSN(),
+			StreamOps: []commitrequest.StreamOp{commitrequest.StreamTruncate{
+				Stream: logentry.StreamID(def.ID),
+				Tenant: keyspace.ForTenant(testTenantType, first),
+			}},
+			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+		})
+		ex.RunUntilQuiet()
+		if got := sh.history.CheckWatch(snapBeforeTruncate, streamSpan); got != adjudicator.WatchHistoryChanged {
+			t.Fatalf("CheckWatch after TRUNCATE STREAM = %v, want WatchHistoryChanged", got)
+		}
+
+		emitFor(t, sh, def.ID, *def, first)
+		ex.RunUntilQuiet()
+		snapBeforePurge := sh.history.AppliedLSN()
+		commitOn(t, sh, commitrequest.Request{
+			Snapshot: sh.log.CommittedLSN(),
+			StreamOps: []commitrequest.StreamOp{commitrequest.StreamPurgeTenant{
+				Stream:       logentry.StreamID(def.ID),
+				TenantTypeID: testTenantType,
+				Tenant:       first,
+			}},
+			BaseCatalogVersion: ids.CatalogVersion(sh.catalogVersion()),
+		})
+		ex.RunUntilQuiet()
+		if got := sh.history.CheckWatch(snapBeforePurge, streamSpan); got != adjudicator.WatchHistoryChanged {
+			t.Fatalf("CheckWatch after PURGE TENANT = %v, want WatchHistoryChanged", got)
+		}
+	})
+}
+
+func TestRaftFailoverDropsUnappliedPendingAndPreservesWatchHistory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newSimCluster(t, 2, 3, 3)
+		defer c.close()
+		p1 := c.lead(1)
+		ta, _, shardA, _ := distinctShardTenants(t, p1)
+		c.createTables(p1, ta)
+		sh1 := c.nodes[1].n.byID[ids.ShardID(shardA)]
+		g := c.groupOf(shardA)
+
+		snapBeforeLost := sh1.history.AppliedLSN()
+		rowSpan := []commitrequest.Range{{Lower: keys.TableRow.Tag(), Upper: keys.TableRow.End()}}
+
+		// Isolate node 1 right before Append so its entry at LSN lost never commits.
+		isolate := func() { c.sim.Isolate(1) }
+		c.nodes[1].hooks[shardA].beforeAppend.Store(&isolate)
+		ctx, cancel := c.within(time.Minute)
+		err := execOn(ctx, p1, ta, "INSERT INTO kv (id, v) VALUES (2, 20)")
+		cancel()
+		if r := reasonOf(err); r != reasons.CommitResultUnknown && r != reasons.LeaderUnavailable {
+			t.Fatalf("isolated commit = %v, want COMMIT_RESULT_UNKNOWN or LEADER_UNAVAILABLE", err)
+		}
+		lost := g.Info(1).LastLSN
+		if lost <= g.Info(1).CommittedLSN {
+			t.Fatalf("isolated leader committed LSN %d", lost)
+		}
+		// Unapplied pending append must never leak to CheckWatch.
+		if got := sh1.history.CheckWatch(snapBeforeLost, rowSpan); got != adjudicator.WatchHistoryClean {
+			t.Fatalf("CheckWatch leaked unapplied pending entry: got %v, want WatchHistoryClean", got)
+		}
+
+		// Node 2 takes over and commits a different entry at the same LSN.
+		p2 := c.lead(2)
+		c.mustExec(p2, ta, "INSERT INTO kv (id, v) VALUES (3, 30)")
+		if g.Info(2).CommittedLSN < lost {
+			t.Fatalf("new leader committed LSN %d < lost LSN %d", g.Info(2).CommittedLSN, lost)
+		}
+
+		// Heal node 1: it applies node 2's entry at lost and leads again.
+		// Applied watch history from before failover survives endTerm/startTerm.
+		c.sim.Heal(1)
+		c.caughtUp(1, 2)
+		p1 = c.lead(1)
+		if got := c.mustInts(p1, ta, "SELECT id FROM kv ORDER BY id"); !slices.Equal(got, []int64{1, 3}) {
+			t.Fatalf("recovered leader rows = %v, want [1 3]", got)
+		}
+		if got := sh1.history.CheckWatch(snapBeforeLost, rowSpan); got != adjudicator.WatchHistoryChanged {
+			t.Fatalf("CheckWatch after failover replacement = %v, want WatchHistoryChanged", got)
+		}
+	})
+}

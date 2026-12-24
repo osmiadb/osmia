@@ -309,12 +309,14 @@ type termState struct {
 }
 
 type shardUnit struct {
-	id      ids.ShardID
-	log     journal.Log
-	machine *statemachine.Machine
-	run     *journalRun
-	applyMu sync.Mutex
-	saved   logentry.LSN
+	id         ids.ShardID
+	log        journal.Log
+	machine    *statemachine.Machine
+	run        *journalRun
+	applyMu    sync.Mutex
+	saved      logentry.LSN
+	history    *adjudicator.CommitHistory
+	historyMem *memlimit.Account
 	// state holds the term and Adjudicator that the node leads on the shard,
 	// or nil while the node does not lead the shard or is not ready.
 	state atomic.Pointer[termState]
@@ -592,6 +594,7 @@ func open(o Options) (*Node, error) {
 					cause = errors.Join(cause, fmt.Errorf("close shard %q state machine: %w", sh.id, cerr))
 				}
 			}
+			sh.historyMem.Close()
 		}
 		if cerr := tu.Close(); cerr != nil {
 			cause = errors.Join(cause, fmt.Errorf("close token usage tracker: %w", cerr))
@@ -644,11 +647,20 @@ func open(o Options) (*Node, error) {
 		if machines[i] != nil {
 			saved = machines[i].AppliedLSN()
 		}
+		var hist *adjudicator.CommitHistory
+		var histMem *memlimit.Account
+		if id != shardmap.MetaID {
+			hist = adjudicator.NewCommitHistory(saved)
+			histMem = memory.Reservation()
+			hist.Reserve(histMem)
+		}
 		shards = append(shards, &shardUnit{
 			id:            id,
 			log:           StopOnFailure(logs[i], o.Stop),
 			machine:       machines[i],
 			saved:         saved,
+			history:       hist,
+			historyMem:    histMem,
 			pendingAudits: queryprocessor.NewPendingAudits(),
 		})
 	}
@@ -1063,6 +1075,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 		if cur := sh.state.Swap(nil); cur != nil {
 			cur.adj.StopWaiting()
 		}
+		sh.historyMem.Close()
 		sh.pendingAudits.Discard()
 	}
 	for _, sh := range n.shards {

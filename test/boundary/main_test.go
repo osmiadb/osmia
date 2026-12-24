@@ -275,7 +275,8 @@ func (r *recorder) AppliedLSN() logentry.LSN {
 	return r.applied
 }
 
-func (r *recorder) Apply(lsn logentry.LSN, data []byte) error {
+func (r *recorder) Apply(ticket logentry.Ticket, data []byte) error {
+	lsn := ticket.LSN()
 	// The Journal holds no lock while it calls the State Machine, so this
 	// call does not wait.
 	committed := r.log.CommittedLSN()

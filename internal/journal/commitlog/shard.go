@@ -182,7 +182,11 @@ func (s *ShardLog) Run(ctx context.Context, sm journal.StateMachine) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := sm.Apply(e.lsn, e.data); err != nil {
+			entryTerm := term
+			if e.lsn <= s.ready {
+				entryTerm = 0
+			}
+			if err := sm.Apply(logentry.NewTicket(entryTerm, e.lsn), e.data); err != nil {
 				return fmt.Errorf("pass the entry of shard %q at LSN %d to the state machine: %w", sh.ID(), e.lsn, err)
 			}
 			next = e.lsn + 1

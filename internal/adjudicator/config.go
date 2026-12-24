@@ -37,6 +37,13 @@ type Config struct {
 	// Floor is the LSN of the last entry before the term. Every snapshot of
 	// a request of the term is at Floor or after it.
 	Floor logentry.LSN
+	// Term is the leadership term of this Adjudicator, used to drop only this
+	// term's unapplied pending writes from History when the term ends.
+	Term logentry.Term
+	// History, when non-nil, is the shard-lifetime two-lane CommitHistory
+	// shared with post-apply Watch invalidation. When nil, Start allocates a
+	// term-local CommitHistory and reserves its memory in Memory.
+	History *CommitHistory
 	// CatalogVersion is the catalog version already applied before the term,
 	// or 0 before any catalog update.
 	CatalogVersion logentry.LSN
@@ -110,6 +117,24 @@ type Config struct {
 	MaxBitmapCacheBytes   int64
 	MaxStreamCacheBytes   int64
 	MaxConsumerSchedBytes int64
+}
+
+// share binds caches to b, reserving history only when owned by this term.
+func (a *Adjudicator) share(b *memlimit.Budget, ownHistory bool) {
+	if b == nil {
+		return
+	}
+	pool := b.Caches()
+	bm, st, cons := pool.Account(), pool.Account(), pool.Account()
+	a.accounts = []*memlimit.Account{bm, st, cons}
+	if ownHistory {
+		hist := b.Reservation()
+		a.accounts = append(a.accounts, hist)
+		a.hist.Reserve(hist)
+	}
+	a.bitmaps.pool, a.bitmaps.mem = pool, bm
+	a.streams.cache.Share(pool, st)
+	a.streams.cons.pool, a.streams.cons.mem = pool, cons
 }
 
 // ConsumersConfig is what the Adjudicator of a shard whose Streams have

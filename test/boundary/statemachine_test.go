@@ -64,7 +64,8 @@ func (m *stateMachine) AppliedLSN() logentry.LSN {
 	return logentry.LSN(len(m.state))
 }
 
-func (m *stateMachine) Apply(lsn logentry.LSN, data []byte) error {
+func (m *stateMachine) Apply(ticket logentry.Ticket, data []byte) error {
+	lsn := ticket.LSN()
 	m.mu.Lock()
 	l, hold := m.log, m.hold
 	m.mu.Unlock()

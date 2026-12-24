@@ -148,9 +148,9 @@ type StateMachine interface {
 	// AppliedLSN returns the LSN of the last entry in the state, or 0 for
 	// the empty state.
 	AppliedLSN() logentry.LSN
-	// Apply applies the committed entry at lsn with the bytes data. lsn
-	// follows AppliedLSN. Apply must not change data.
-	Apply(lsn logentry.LSN, data []byte) error
+	// Apply applies the committed entry identified by ticket with the bytes
+	// data. ticket.LSN() follows AppliedLSN. Apply must not change data.
+	Apply(ticket logentry.Ticket, data []byte) error
 	// TakeSnapshot returns a snapshot of the state at AppliedLSN. The
 	// Journal calls it when it must send a snapshot that it does not keep.
 	// The caller closes the snapshot.

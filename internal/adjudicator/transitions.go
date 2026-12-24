@@ -9,6 +9,11 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
+func (a *Adjudicator) recordPending(ticket logentry.Ticket, writes []commitrequest.Range) {
+	a.hist.RecordPending(ticket, writes)
+	a.metrics.TxHistorySize(a.hist.Size())
+}
+
 // detachDropped takes each Consumer that the catalog change req drops off
 // the shard before the entry of req: in entries of their own, it deletes the
 // state of its tenants and the keys of the Stream that its DLQ holds. The entry of req then deletes what is
@@ -37,8 +42,7 @@ func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Reque
 				}
 				a.waits.done(ticket)
 				a.streams.commit(ticket.LSN(), nil, run)
-				a.history.add(ticket.LSN(), run.writes())
-				a.metrics.TxHistorySize(a.history.size)
+				a.recordPending(ticket, run.writes())
 				if yield && !done {
 					return true, nil
 				}
@@ -98,8 +102,7 @@ func (a *Adjudicator) promoteDue(ctx context.Context, pre *preloaded, now time.T
 			}
 			pre.promoted = ticket
 			a.streams.commit(ticket.LSN(), nil, run)
-			a.history.add(ticket.LSN(), run.writes())
-			a.metrics.TxHistorySize(a.history.size)
+			a.recordPending(ticket, run.writes())
 			if yield && run.more() {
 				return true, nil
 			}

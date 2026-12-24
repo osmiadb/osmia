@@ -45,8 +45,8 @@ func newHalter(b *bytes.Buffer) (*halt.Halter, *exits) {
 // noMachine is a State Machine that applies nothing.
 type noMachine struct{ journaltest.NoSnapshots }
 
-func (noMachine) AppliedLSN() logentry.LSN         { return 0 }
-func (noMachine) Apply(logentry.LSN, []byte) error { return nil }
+func (noMachine) AppliedLSN() logentry.LSN            { return 0 }
+func (noMachine) Apply(logentry.Ticket, []byte) error { return nil }
 
 // failingLog is a Journal whose calls return the errors of its fields.
 type failingLog struct {

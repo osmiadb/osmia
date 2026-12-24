@@ -81,11 +81,41 @@ func (m *historyMetrics) OutboxDiscarded(string, uint64)               {}
 // to its metric. A snapshot before an entry that the budget dropped aborts
 // with HistoryLimit, also when no kept entry wrote into its reads. A
 // snapshot at the dropped entry does not.
+func addSingleHistory(h *history, maxBytes int64, lsn logentry.LSN, writes []commitrequest.Range) {
+	h.addNoEvict(0, lsn, writes, nil)
+	for h.size > maxBytes && h.count > 0 {
+		evLSN := h.evictOneLive()
+		if evLSN == 0 {
+			break
+		}
+		h.limited = evLSN
+	}
+	h.maybeCompact()
+}
+
+func checkSingleHistory(h *history, snapshot logentry.LSN, reads []commitrequest.Range) (commitrequest.Reason, int, bool) {
+	if len(reads) == 0 {
+		return 0, 0, false
+	}
+	if snapshot < h.floor {
+		return commitrequest.BeforeFloor, 0, true
+	}
+	if snapshot < h.limited {
+		return commitrequest.HistoryLimit, 0, true
+	}
+	for i, r := range reads {
+		if h.overlapsAfter(r, snapshot) {
+			return commitrequest.Conflict, i, true
+		}
+	}
+	return 0, 0, false
+}
+
 func TestTheHistoryKeepsItsSizeWithinItsBudget(t *testing.T) {
 	m := &historyMetrics{}
 	j := newJournal(0)
 	a := Start(Config{Journal: j, Clock: fixedClock{}, Metrics: m})
-	a.history.max = 10
+	a.hist.setMax(10)
 	reads := points("\x01z")
 	type state struct {
 		size    int64
@@ -94,7 +124,7 @@ func TestTheHistoryKeepsItsSizeWithinItsBudget(t *testing.T) {
 	}
 	check := func(what string, want state) {
 		t.Helper()
-		if got := (state{a.history.size, a.history.limited, a.history.count}); got != want || m.size != want.size {
+		if got := (state{a.hist.Size(), a.hist.conflict.limited, a.hist.pending.count}); got != want || m.size != want.size {
 			t.Errorf("after %s: %+v and the metric %d, want %+v", what, got, m.size, want)
 		}
 	}
@@ -128,11 +158,11 @@ func TestARequestThatReadsNothingCommitsBeforeTheFloorAndTheLimit(t *testing.T) 
 	const floor = 5
 	j := newJournal(floor)
 	a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: floor})
-	a.history.max = 4
+	a.hist.setMax(4)
 	commit(t, a, write(floor, "\x01abc"))
 	commit(t, a, write(floor+1, "\x01d"))
-	if a.history.limited != floor+1 {
-		t.Fatalf("the history dropped the entries before %d, want %d", a.history.limited, floor+1)
+	if a.hist.conflict.limited != floor+1 {
+		t.Fatalf("the history dropped the entries before %d, want %d", a.hist.conflict.limited, floor+1)
 	}
 	for _, c := range []struct {
 		snapshot logentry.LSN
@@ -401,26 +431,26 @@ func TestIntervalTreeSplitRebalanceMergeAndInvariants(t *testing.T) {
 // adjacency.
 func TestHistoryHotKeyOverwriteAndFIFOEvictionGuard(t *testing.T) {
 	var h history
-	h.max = 20
+	const maxBytes = 20
 
 	hotPoint := Point([]byte("hot"))
 	hotSpan := Range{Lower: []byte("aa"), Upper: []byte("cc")}
 
 	// Commit 1 writes hotPoint (3B) + hotSpan (4B) + pad01 (5B) = 12B.
-	h.add(1, []Range{hotPoint, hotSpan, Point([]byte("pad01"))})
+	addSingleHistory(&h, maxBytes, 1, []Range{hotPoint, hotSpan, Point([]byte("pad01"))})
 	// Commit 2 overwrites hotPoint and hotSpan: commit 1 keeps pad01 (5B),
 	// and commit 2 counts 7B, so the total stays 12B.
-	h.add(2, []Range{hotPoint, hotSpan})
+	addSingleHistory(&h, maxBytes, 2, []Range{hotPoint, hotSpan})
 	if h.size != 12 || h.limited != 0 || h.count-h.dead != 2 {
 		t.Fatalf("after commit 2: size=%d limited=%d live=%d, want 12, 0, 2", h.size, h.limited, h.count-h.dead)
 	}
 	// Commit 3 writes pad02 (5B): 17B <= 20B.
-	h.add(3, []Range{Point([]byte("pad02"))})
+	addSingleHistory(&h, maxBytes, 3, []Range{Point([]byte("pad02"))})
 	// Commit 4 has duplicate identical ranges in the same commit, which
 	// count once: 5B. 22B > 20B evicts commit 1 (5B), leaving 17B. Commit 2
 	// still owns hotPoint & hotSpan.
 	dupKey := Point([]byte("dup01"))
-	h.add(4, []Range{dupKey, dupKey})
+	addSingleHistory(&h, maxBytes, 4, []Range{dupKey, dupKey})
 	if h.size != 17 || h.limited != 1 || h.count-h.dead != 3 {
 		t.Fatalf("after commit 4: size=%d limited=%d live=%d, want 17, 1, 3", h.size, h.limited, h.count-h.dead)
 	}
@@ -428,15 +458,15 @@ func TestHistoryHotKeyOverwriteAndFIFOEvictionGuard(t *testing.T) {
 	verifyTreeInvariants(t, &h.spans)
 
 	// Snapshot 1 is at limited (not before), and must still conflict with commit 2.
-	if reason, read, ok := h.check(1, []Range{Point([]byte("zzz")), hotPoint}); !ok || reason != Conflict || read != 1 {
+	if reason, read, ok := checkSingleHistory(&h, 1, []Range{Point([]byte("zzz")), hotPoint}); !ok || reason != Conflict || read != 1 {
 		t.Fatalf("check(1, hotPoint) = (%d, %d, %t), want (Conflict, 1, true)", reason, read, ok)
 	}
-	if reason, read, ok := h.check(1, []Range{Range{Lower: []byte("bb"), Upper: []byte("dd")}}); !ok || reason != Conflict || read != 0 {
+	if reason, read, ok := checkSingleHistory(&h, 1, []Range{Range{Lower: []byte("bb"), Upper: []byte("dd")}}); !ok || reason != Conflict || read != 0 {
 		t.Fatalf("check(1, overlapping hotSpan) = (%d, %d, %t), want (Conflict, 0, true)", reason, read, ok)
 	}
 	// Exact boundary adjacency: [cc, dd) does not overlap [aa, cc), and
 	// [hot\x00, pad02) sits strictly between Point("hot") and Point("pad02").
-	if reason, _, ok := h.check(1, []Range{
+	if reason, _, ok := checkSingleHistory(&h, 1, []Range{
 		{Lower: []byte("cc"), Upper: []byte("dd")},
 		{Lower: []byte("hot\x00"), Upper: []byte("pad02")},
 		{Lower: []byte("00"), Upper: []byte("aa")},
@@ -445,12 +475,12 @@ func TestHistoryHotKeyOverwriteAndFIFOEvictionGuard(t *testing.T) {
 		t.Fatalf("adjacent non-overlapping reads got abort reason=%d, want no conflict", reason)
 	}
 	// Snapshot 2 sees no conflict on hotPoint or hotSpan.
-	if reason, _, ok := h.check(2, []Range{hotPoint, hotSpan}); ok {
+	if reason, _, ok := checkSingleHistory(&h, 2, []Range{hotPoint, hotSpan}); ok {
 		t.Fatalf("check(2, hotPoint+hotSpan) got abort reason=%d, want no conflict", reason)
 	}
 
 	// Commit 5 is 20B: 37B evicts commits 2, 3, and 4, leaving 20B.
-	h.add(5, []Range{Point([]byte("12345678901234567890"))})
+	addSingleHistory(&h, maxBytes, 5, []Range{Point([]byte("12345678901234567890"))})
 	if h.size != 20 || h.limited != 4 || h.points.count != 1 || h.spans.count != 0 {
 		t.Fatalf("after commit 5: size=%d limited=%d points=%d spans=%d, want 20, 4, 1, 0",
 			h.size, h.limited, h.points.count, h.spans.count)
@@ -459,7 +489,7 @@ func TestHistoryHotKeyOverwriteAndFIFOEvictionGuard(t *testing.T) {
 		t.Fatal("evicted hotPoint/hotSpan still reported overlap")
 	}
 	// Snapshot 3 is now before limited (4) -> HistoryLimit.
-	if reason, _, ok := h.check(3, []Range{hotPoint}); !ok || reason != HistoryLimit {
+	if reason, _, ok := checkSingleHistory(&h, 3, []Range{hotPoint}); !ok || reason != HistoryLimit {
 		t.Fatalf("check(3) after evicting commit 4 got (%d, %t), want (HistoryLimit, true)", reason, ok)
 	}
 	verifyTreeInvariants(t, &h.points)
@@ -487,25 +517,25 @@ func TestUpdatesOfOneKeyKeepTheHistoryAtTheBytesOfTheKey(t *testing.T) {
 		if ans := commit(t, a, req); ans.Kind != Committed {
 			t.Fatalf("commit %d: %+v, want Committed", i, ans)
 		}
-		queue = max(queue, int64(len(a.history.entries)))
-		memory = max(memory, a.history.memory())
+		queue = max(queue, int64(len(a.hist.pending.entries)))
+		memory = max(memory, a.hist.memoryLocked())
 	}
-	if a.history.size != int64(len("the-hot-key")) || m.size != a.history.size || a.history.limited != 0 {
-		t.Fatalf("history size=%d metric=%d limited=%d, want %d, %d, 0", a.history.size, m.size, a.history.limited, len("the-hot-key"), len("the-hot-key"))
+	if a.hist.Size() != int64(len("the-hot-key")) || m.size != a.hist.Size() || a.hist.conflict.limited != 0 {
+		t.Fatalf("history size=%d metric=%d limited=%d, want %d, %d, 0", a.hist.Size(), m.size, a.hist.conflict.limited, len("the-hot-key"), len("the-hot-key"))
 	}
 	if queue > 4*minCompact || memory > 4096 {
 		t.Fatalf("the queue reached %d entries and the memory %d bytes, want at most %d and 4096", queue, memory, 4*minCompact)
 	}
 	pressure.Close()
-	if got := budget.Reserved(); got != a.history.memory() {
-		t.Fatalf("the reservation holds %d bytes, want the memory of the history %d", got, a.history.memory())
+	if got := budget.Reserved(); got != a.hist.memoryLocked() {
+		t.Fatalf("the reservation holds %d bytes, want the memory of the history %d", got, a.hist.memoryLocked())
 	}
 	for snap := range logentry.LSN(n) {
-		if reason, _, ok := a.history.check(snap, []Range{key}); !ok || reason != Conflict {
+		if reason, _, ok := a.hist.CheckConflict(a.floor, snap, []Range{key}); !ok || reason != Conflict {
 			t.Fatalf("check(%d) = (%d, %t), want a conflict", snap, reason, ok)
 		}
 	}
-	if reason, _, ok := a.history.check(n, []Range{key}); ok {
+	if reason, _, ok := a.hist.CheckConflict(a.floor, n, []Range{key}); ok {
 		t.Fatalf("check(%d) aborted with %d, want no conflict", n, reason)
 	}
 }
@@ -517,8 +547,8 @@ func TestHistoryBudget128MiBEvictionCycle(t *testing.T) {
 	m := &historyMetrics{}
 	j := newJournal(0)
 	a := Start(Config{Journal: j, Clock: fixedClock{}, Metrics: m})
-	if a.history.max != maxHistoryBytes {
-		t.Fatalf("default history max=%d, want %d", a.history.max, maxHistoryBytes)
+	if a.hist.max != maxHistoryBytes {
+		t.Fatalf("default history max=%d, want %d", a.hist.max, maxHistoryBytes)
 	}
 
 	// Each commit writes 256 point keys of 4 KiB each = 1 MiB.
@@ -555,13 +585,13 @@ func TestHistoryBudget128MiBEvictionCycle(t *testing.T) {
 		}
 		wantSize := int64(min(batch, 128)) * commitBytes
 		wantLimited := logentry.LSN(max(0, batch-128))
-		if a.history.size != wantSize || m.size != wantSize || a.history.limited != wantLimited {
+		if a.hist.Size() != wantSize || m.size != wantSize || a.hist.conflict.limited != wantLimited {
 			t.Fatalf("batch %d: size=%d metric=%d limited=%d, want %d, %d, %d",
-				batch, a.history.size, m.size, a.history.limited, wantSize, wantSize, wantLimited)
+				batch, a.hist.Size(), m.size, a.hist.conflict.limited, wantSize, wantSize, wantLimited)
 		}
 	}
-	verifyTreeInvariants(t, &a.history.points)
-	verifyTreeInvariants(t, &a.history.spans)
+	verifyTreeInvariants(t, &a.hist.pending.points)
+	verifyTreeInvariants(t, &a.hist.pending.spans)
 
 	if ans := commit(t, a, Request{Snapshot: 6, Reads: []Range{firstKey}}); ans.Kind != Aborted || ans.Reason != HistoryLimit {
 		t.Fatalf("snapshot before evicted LSN 7 got %+v, want HistoryLimit", ans)
@@ -575,17 +605,16 @@ func TestHistoryBudget128MiBEvictionCycle(t *testing.T) {
 // history allocates zero objects on the heap.
 func TestHistoryValidationZeroAllocs(t *testing.T) {
 	var h history
-	h.max = maxHistoryBytes
 	for i := 1; i <= 2000; i++ {
 		k := fmt.Appendf(nil, "p/%06d", i)
-		h.add(logentry.LSN(i), []Range{Point(k)})
+		addSingleHistory(&h, maxHistoryBytes, logentry.LSN(i), []Range{Point(k)})
 	}
 	for i := 1; i <= 200; i++ {
 		lo := fmt.Appendf(nil, "s/%06d", i*2)
 		hi := fmt.Appendf(nil, "s/%06d", i*2+1)
-		h.add(logentry.LSN(2000+i), []Range{{Lower: lo, Upper: hi}})
+		addSingleHistory(&h, maxHistoryBytes, logentry.LSN(2000+i), []Range{{Lower: lo, Upper: hi}})
 	}
-	h.add(2201, []Range{{Lower: []byte("u/900000")}})
+	addSingleHistory(&h, maxHistoryBytes, 2201, []Range{{Lower: []byte("u/900000")}})
 
 	cases := []struct {
 		name  string
@@ -612,7 +641,7 @@ func TestHistoryValidationZeroAllocs(t *testing.T) {
 			t.Errorf("%s: overlapsAfter allocated %v objects, want 0", tc.name, allocs)
 		}
 		checkAllocs := testing.AllocsPerRun(100, func() {
-			_, _, _ = h.check(tc.snap, tc.reads)
+			_, _, _ = checkSingleHistory(&h, tc.snap, tc.reads)
 		})
 		if checkAllocs != 0 {
 			t.Errorf("%s: history.check allocated %v objects, want 0", tc.name, checkAllocs)
@@ -650,18 +679,18 @@ func TestHistoryValidationZeroAllocs(t *testing.T) {
 // points/spans separation, maxLSN pruning, and O(1) guaranteed-overlap return.
 func TestHistoryPruningScalesSublinearlyWith10xEntries(t *testing.T) {
 	buildHistory := func(n int) *history {
-		h := &history{max: maxHistoryBytes}
+		h := &history{}
 		// Commit 1 writes a wide DeleteRange across the table prefix at LSN 1
 		// so that points/spans separation is tested whenever snapshot >= 1.
-		h.add(1, []Range{{Lower: []byte("t1/"), Upper: []byte("t1/\xff")}})
+		addSingleHistory(h, maxHistoryBytes, 1, []Range{{Lower: []byte("t1/"), Upper: []byte("t1/\xff")}})
 		for i := range n {
 			k := fmt.Appendf(nil, "t1/k%07d", i*2)
-			h.add(logentry.LSN(i+2), []Range{Point(k)})
+			addSingleHistory(h, maxHistoryBytes, logentry.LSN(i+2), []Range{Point(k)})
 		}
 		// Add a few newer writes in a disjoint table prefix.
 		for i := range 5 {
 			k := fmt.Appendf(nil, "t2/k%07d", i)
-			h.add(logentry.LSN(n+2+i), []Range{Point(k)})
+			addSingleHistory(h, maxHistoryBytes, logentry.LSN(n+2+i), []Range{Point(k)})
 		}
 		return h
 	}

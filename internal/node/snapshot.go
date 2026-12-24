@@ -269,6 +269,9 @@ func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*delivery.Subsc
 			}
 		}
 	}
+	if sh.history != nil {
+		sh.history.ResetWatchFloor(lsn)
+	}
 	if sh.id != shardmap.MetaID {
 		stamps := sh.machine.StreamDeletedStamps()
 		entries := make([]uptime.SegEntry, 0, len(stamps))

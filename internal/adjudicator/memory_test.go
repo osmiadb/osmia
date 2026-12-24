@@ -57,7 +57,7 @@ func TestStopWaitingGivesBackTheMemoryOfTheAdjudicator(t *testing.T) {
 			t.Fatalf("commit %d: %+v, want Committed", i, ans)
 		}
 	}
-	if got, want := b.Reserved(), a.history.memory(); got != want || got == 0 {
+	if got, want := b.Reserved(), a.hist.memoryLocked(); got != want || got == 0 {
 		t.Fatalf("the reservation holds %d bytes, want the memory of the history %d", got, want)
 	}
 	a.StopWaiting()

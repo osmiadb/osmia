@@ -219,7 +219,8 @@ func (c *collector) AppliedLSN() logentry.LSN {
 	return c.applied
 }
 
-func (c *collector) Apply(lsn logentry.LSN, data []byte) error {
+func (c *collector) Apply(ticket logentry.Ticket, data []byte) error {
+	lsn := ticket.LSN()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if lsn != c.applied+1 {

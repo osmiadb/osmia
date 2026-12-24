@@ -67,7 +67,7 @@ func (l *script) Run(ctx context.Context, sm journal.StateMachine) error {
 		if !l.eager && ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := sm.Apply(lsn, nil); err != nil {
+		if err := sm.Apply(logentry.NewTicket(1, lsn), nil); err != nil {
 			return err
 		}
 	}
@@ -106,7 +106,8 @@ func (m *machine) AppliedLSN() logentry.LSN {
 	return m.applied
 }
 
-func (m *machine) Apply(lsn logentry.LSN, _ []byte) error {
+func (m *machine) Apply(ticket logentry.Ticket, _ []byte) error {
+	lsn := ticket.LSN()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if lsn == m.failAt {

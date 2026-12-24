@@ -216,7 +216,7 @@ func (l *Log) Run(ctx context.Context, sm journal.StateMachine) error {
 				return err
 			}
 			lsn := first + logentry.LSN(i)
-			if err := sm.Apply(lsn, e.data); err != nil {
+			if err := sm.Apply(logentry.NewTicket(term, lsn), e.data); err != nil {
 				return fmt.Errorf("pass the entry at LSN %d to the state machine: %w", lsn, err)
 			}
 			next = lsn + 1

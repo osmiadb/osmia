@@ -458,7 +458,7 @@ func (p *Processor) runUncommitted(ctx context.Context, b *batchRun, targetShard
 		if err := setBatchCandidateWatermark(p, b, tx.Tenant(), s, shared); err != nil {
 			return nil, 0, abort(tx, err)
 		}
-		b.tenant.begin(s.LSN(), s.Taken())
+		b.tenant.beginAdmitted(s.LSN(), s.Taken())
 		results, err := runSteps(ctx, p.auth, tx, b, p.lead, errDryRunDeferred, first, firstAuth, diskfull.IsFull(p.diskFull), stmtStatsOf(p))
 		if err = abort(tx, err); err != nil {
 			return nil, 0, err
@@ -603,14 +603,14 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun, targetShard 
 			}
 		}
 		if b.runs > 0 {
-			if err := p.again(s, *b); err != nil {
+			if err := p.again(s, b); err != nil {
 				return nil, abort(tx, err)
 			}
 		}
 		if err := setBatchCandidateWatermark(p, b, tx.Tenant(), s, shared); err != nil {
 			return nil, abort(tx, err)
 		}
-		b.tenant.begin(sLSN, s.Taken())
+		b.tenant.beginAdmitted(sLSN, s.Taken())
 		b.runs++
 		start := p.wall.Now()
 		results, err := run(ctx, p.auth, p.router, tx, b, p.lead, first, firstAuth, diskfull.IsFull(p.diskFull), stmtStatsOf(p))
@@ -780,13 +780,13 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 			}
 			return nil, abort(tx, err)
 		}
-		if err := p.again(s, *b); err != nil {
+		if err := p.again(s, b); err != nil {
 			return nil, abort(tx, err)
 		}
 		if err := setBatchCandidateWatermark(p, b, tx.Tenant(), s, shared); err != nil {
 			return nil, abort(tx, err)
 		}
-		b.tenant.begin(sLSN, s.Taken())
+		b.tenant.beginAdmitted(sLSN, s.Taken())
 		results, err := run(ctx, p.auth, p.router, tx, b, p.lead, first, firstAuth, diskfull.IsFull(p.diskFull), stmtStatsOf(p))
 		if err != nil {
 			return nil, abort(tx, err)
@@ -936,6 +936,7 @@ func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead 
 		}
 		if i == 0 && first != nil {
 			ss.emit(firstAuth.sample)
+			b.tenant.addStepRaw(firstAuth.elapsed, firstAuth.scanBytes)
 			b.privs = append(b.privs, firstAuth.privs...)
 			if firstAuth.nonLifecycle {
 				b.nonLifecycle = true

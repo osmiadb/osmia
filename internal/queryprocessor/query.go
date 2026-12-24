@@ -473,7 +473,9 @@ func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, 
 		}
 		elapsed := ss.elapsedSince(start)
 		ss.record(req, parsed, err, elapsed, cr.count, 0, 0, st, page.Size > 0, true, nil)
-		ss.recordTenantQuery(SnapshotOrigin{LSN: s.LSN()}, req.Tenant(), s.Taken(), elapsed, st)
+		if st != nil || !isQueryValidityRejection(err) {
+			ss.recordTenantQuery(SnapshotOrigin{LSN: s.LSN()}, req.Tenant(), s.Taken(), elapsed, st)
+		}
 	}
 	if cerr := q.Close(); cerr != nil {
 		return exec.PageTokens{}, false, errors.Join(err, cerr)

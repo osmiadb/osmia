@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
@@ -152,43 +153,91 @@ func (s stmtStats) recordTenantQuery(origin SnapshotOrigin, tn tenant.Key, snapT
 	})
 }
 
+type tenantTxState uint8
+
+const (
+	tenantTxIdle tenantTxState = iota
+	tenantTxUnadmitted
+	tenantTxAdmitted
+	tenantTxReplayed
+	tenantTxSuppressed
+)
+
 type tenantTxAccum struct {
-	active      bool
-	admitted    bool
-	replayed    bool
-	deniedStep0 bool
-	origin      SnapshotOrigin
-	snapTaken   time.Time
-	execTime    time.Duration
-	scanBytes   uint64
-	conflicts   uint64
-	committed   bool
-	commitTime  time.Time
-	writeBytes  uint64
-	emitted     uint64
-	settled     uint64
-	purged      bool
+	state      tenantTxState
+	hasOrigin  bool
+	sawStep    bool
+	origin     SnapshotOrigin
+	snapTaken  time.Time
+	execTime   time.Duration
+	scanBytes  uint64
+	conflicts  uint64
+	committed  bool
+	commitTime time.Time
+	writeBytes uint64
+	emitted    uint64
+	settled    uint64
+	purged     bool
 }
 
-func (a *tenantTxAccum) begin(lsn logentry.LSN, snapTaken time.Time) {
-	a.active = true
-	a.admitted = true
+func (a *tenantTxAccum) beginUnadmitted(lsn logentry.LSN, snapTaken time.Time) {
+	a.state = tenantTxUnadmitted
 	a.origin = SnapshotOrigin{LSN: lsn}
+	a.hasOrigin = true
 	a.snapTaken = snapTaken
 }
 
-func (a *tenantTxAccum) addStep(elapsed time.Duration, st *account.Statement) {
-	if a == nil || !a.active {
-		return
-	}
-	a.execTime += max(0, elapsed)
-	if st != nil {
-		a.scanBytes += st.ScannedBytes()
+func (a *tenantTxAccum) admit() {
+	if a.state == tenantTxUnadmitted {
+		a.state = tenantTxAdmitted
 	}
 }
 
+func (a *tenantTxAccum) beginAdmitted(lsn logentry.LSN, snapTaken time.Time) {
+	if a.state == tenantTxReplayed || a.state == tenantTxSuppressed {
+		return
+	}
+	a.state = tenantTxAdmitted
+	if !a.hasOrigin {
+		a.origin = SnapshotOrigin{LSN: lsn}
+		a.hasOrigin = true
+	}
+	a.snapTaken = snapTaken
+}
+
+func (a *tenantTxAccum) markReplayed() {
+	a.state = tenantTxReplayed
+}
+
+func (a *tenantTxAccum) suppressStep0() {
+	a.state = tenantTxSuppressed
+}
+
+func (a *tenantTxAccum) markSawStep() {
+	a.sawStep = true
+}
+
+func (a *tenantTxAccum) addStep(elapsed time.Duration, st *account.Statement) {
+	if a == nil || a.state != tenantTxAdmitted {
+		return
+	}
+	var scan uint64
+	if st != nil {
+		scan = st.ScannedBytes()
+	}
+	a.addStepRaw(elapsed, scan)
+}
+
+func (a *tenantTxAccum) addStepRaw(elapsed time.Duration, scanBytes uint64) {
+	if a == nil || a.state != tenantTxAdmitted {
+		return
+	}
+	a.execTime += max(0, elapsed)
+	a.scanBytes += scanBytes
+}
+
 func (a *tenantTxAccum) addConflict() {
-	if a.active {
+	if a != nil && a.state == tenantTxAdmitted {
 		a.conflicts++
 	}
 }
@@ -203,7 +252,7 @@ func (a *tenantTxAccum) setCommitted(cr commitResult) {
 }
 
 func (a *tenantTxAccum) finish(rec StatsRecorder, tn tenant.Key, committed bool) {
-	if rec == nil || !a.active || !a.admitted || a.replayed || a.deniedStep0 {
+	if rec == nil || a.state != tenantTxAdmitted {
 		return
 	}
 	if committed && a.purged {
@@ -232,6 +281,32 @@ func (a *tenantTxAccum) finish(rec StatsRecorder, tn tenant.Key, committed bool)
 
 func (a *tenantTxAccum) finishBatch(rec StatsRecorder, tn tenant.Key, err error) {
 	a.finish(rec, tn, err == nil)
+}
+
+func isAdmissionRejection(err error) bool {
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok {
+		return false
+	}
+	switch de.Reason() {
+	case reasons.TenantFenced, reasons.PermissionDenied, reasons.Unauthenticated, reasons.IdempotencyKeyReused:
+		return true
+	default:
+		return false
+	}
+}
+
+func isQueryValidityRejection(err error) bool {
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok {
+		return false
+	}
+	switch de.Reason() {
+	case reasons.InvalidRequest, reasons.InvalidValue, reasons.Unimplemented:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s stmtStats) build(req *account.Request, parsed *syntax.Parsed, err error, elapsed time.Duration, matched, changed, rowErrors uint64, st *account.Statement, paginated, readOnly bool, tx *account.Transaction) opt.Val[StatementSample] {

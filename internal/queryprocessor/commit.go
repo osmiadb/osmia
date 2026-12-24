@@ -261,7 +261,6 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 		return commitResult{}, tx.Close()
 	}
 	start := p.wall.Now()
-	writeBytes := uint64(max(tx.Account().Writes(), 0))
 	req, failure, err := tx.Request()
 	if err != nil {
 		return commitResult{}, abort(tx, err)
@@ -389,7 +388,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			commitPos:      ans.CommitPos,
 			ansLSN:         ans.LSN,
 			commitTime:     ans.CommitTime,
-			writeBytes:     writeBytes,
+			writeBytes:     uint64(max(tx.Account().Writes(), 0)),
 			emitted:        emitted,
 			settled:        settled,
 			purged:         purged,

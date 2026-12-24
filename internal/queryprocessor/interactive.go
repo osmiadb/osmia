@@ -133,7 +133,7 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 		CatchUpCatalog:    p.router.CatchUpCatalog,
 		NewTx: func(s, shared *snapshots.Handle, req *account.Request) *txn.Tx {
 			observeRequest(req.Context(), req)
-			ta.begin(s.LSN(), s.Taken())
+			ta.beginUnadmitted(s.LSN(), s.Taken())
 			if shared == nil {
 				return txn.NewInteractiveWithShared(s, nil, p.txLeader(nil), req)
 			}
@@ -141,7 +141,7 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 		},
 		NewTxCustomShared: func(s *snapshots.Handle, shared txn.Snapshot, req *account.Request) *txn.Tx {
 			observeRequest(req.Context(), req)
-			ta.begin(s.LSN(), s.Taken())
+			ta.beginUnadmitted(s.LSN(), s.Taken())
 			return txn.NewInteractiveWithShared(s, shared, p.txLeader(nil), req)
 		},
 		CommitTx: func(ctx context.Context, tx *txn.Tx, policy commitrequest.DiskFullPolicy, ca interactive.CommitAuth) (opt.Val[commitrequest.CommitPos], logentry.LSN, error) {
@@ -154,8 +154,7 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 				audits:       ca.Audits,
 			})
 			if c, ok := errors.AsType[conflictError](err); ok {
-				ta.addConflict()
-				return opt.None[commitrequest.CommitPos](), 0, p.conflicted(ctx, tx.Preconditions(), c)
+				return opt.None[commitrequest.CommitPos](), 0, p.conflicted(ctx, tx.Preconditions(), c, ta)
 			}
 			if err == nil {
 				ta.setCommitted(cr)
@@ -181,7 +180,7 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 			return nil
 		},
 		OnReplayWatermark: func(commitPos opt.Val[commitrequest.CommitPos]) error {
-			ta.replayed = true
+			ta.markReplayed()
 			wm, err := encodeReplayWatermark(p.router, tn, commitPos)
 			if err != nil {
 				return err
@@ -205,11 +204,14 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 		},
 		TxCommitted: func() { p.metrics.TxCommitted(kindInteractive) },
 		OnIdle: func() {
-			ta.admitted = true
+			ta.admit()
 			h.SetState(inflight.ExecIdle)
 		},
 		OnRunning: func() { h.SetState(inflight.ExecRunning) },
 		OnEnd: func(err error) {
+			if !ta.sawStep && isAdmissionRejection(err) {
+				ta.suppressStep0()
+			}
 			ta.finish(p.stats, tn, ta.committed)
 			_ = finalizeInFlight(h, err)
 		},
@@ -218,6 +220,9 @@ func (p *Processor) interactiveDeps(h *inflight.Handle, targetShard ids.ShardID,
 }
 
 func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readOnly bool, hooks interactive.StepHooks, ta *tenantTxAccum) (exec.Result, error) {
+	if absStmtNum == 0 {
+		ta.markSawStep()
+	}
 	parsed, err := parseStep(s, statements.RpcTransaction, tx.Tenant())
 	if err == nil && readOnly {
 		err = readOnlyStatement(parsed)
@@ -241,12 +246,15 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 	before := func() error {
 		if !changes {
 			if err := hooks.Before(); err != nil {
+				if absStmtNum == 0 && isAdmissionRejection(err) {
+					ta.suppressStep0()
+				}
 				return err
 			}
 		}
 		if err := hooks.Admit(fenceCheck); err != nil {
 			if absStmtNum == 0 {
-				ta.deniedStep0 = true
+				ta.suppressStep0()
 			}
 			return err
 		}
@@ -279,6 +287,8 @@ func (p *Processor) runInteractiveStep(tx *txn.Tx, absStmtNum int, s Step, readO
 		err = hooks.After(changes)
 		if err == nil {
 			ss.emit(sample)
+		} else if absStmtNum == 0 && isAdmissionRejection(err) {
+			ta.suppressStep0()
 		}
 	} else {
 		ss.emit(sample)
@@ -336,12 +346,12 @@ func interactiveFenceCheck(tx *txn.Tx, absStmtNum int, dc auth.DataTxCap, parsed
 	}
 }
 
-func (p *Processor) conflicted(ctx context.Context, preconditions []txn.Required, c conflictError) error {
+func (p *Processor) conflicted(ctx context.Context, preconditions []txn.Required, c conflictError, ta *tenantTxAccum) error {
 	s, err := p.confirmedSnapshot(ctx, c.last)
 	if err != nil {
 		return err
 	}
-	err = p.recheck(s, kindInteractive, preconditions, c.reason == commitrequest.HistoryLimit)
+	err = p.recheck(s, kindInteractive, preconditions, c.reason == commitrequest.HistoryLimit, ta)
 	if err == nil {
 		err = interactiveConflict(c)
 	}

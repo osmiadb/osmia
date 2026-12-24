@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -344,5 +345,176 @@ func TestStatsInteractiveTransactionSamples(t *testing.T) {
 	}
 	if okCount != 1 || errCount != 1 {
 		t.Fatalf("interactive tx okCount=%d errCount=%d, want 1 and 1", okCount, errCount)
+	}
+}
+
+func TestStatsMinWatermarkReopenRecordsOnce(t *testing.T) {
+	gProc, tProc, router := startTwoShards(t, twoShards{})
+	ta, ok := tProc.sharedRefs.TenantAccess()
+	if !ok {
+		t.Fatal("expected tenant shard access")
+	}
+	lref := &laggingRef{base: ta.Ref()}
+	role, err := sharedrefs.TenantShard(sharedrefs.TenantAccess{
+		ShardID: ta.ShardID,
+		Barrier: ta.Barrier,
+		Ref:     lref,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tProc.sharedRefs = sharedrefs.NewCoordinator(sharedrefs.Deps{
+		Role:              role,
+		Snapshots:         tProc.snapshots,
+		Catalogs:          tProc.catalogs,
+		Now:               tProc.now,
+		ReadLSN:           tProc.readLSN,
+		ConfirmedSnapshot: tProc.confirmedSnapshot,
+		SnapshotAt:        tProc.snapshot,
+		CatchUpCatalog:    router.CatchUpCatalog,
+		MinCatalogVersion: minCatalogVersion,
+	})
+	spy := &spyStatsRecorder{}
+	tProc.stats = spy
+
+	tn, err := tkString(tProc, "wmstats")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lsn1, err := gProc.readLSN(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldView, err := gProc.storage.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = oldView.Close() }()
+
+	_, roMeta, err := tProc.ExecuteBatch(t.Context(), Batch{
+		Tenant:   tn,
+		Steps:    []Step{step("SELECT lim FROM plans WHERE id = 1")},
+		ReadOnly: true,
+		Auth:     DataBatch(internalcap.MintLoopbackDataTx()),
+	})
+	if err != nil {
+		t.Fatalf("seed read_only ExecuteTx SHARED: %v", err)
+	}
+	if _, err := executeTx(gProc, t.Context(), tenant.Key{}, []Step{step("INSERT INTO plans (id, lim) VALUES (2, 99)")}, nil, nil); err != nil {
+		t.Fatalf("INSERT plans(2, 99): %v", err)
+	}
+	lsn2, err := gProc.readLSN(t.Context())
+	if err != nil || lsn2 <= lsn1 {
+		t.Fatalf("lsn2=%d lsn1=%d err=%v", lsn2, lsn1, err)
+	}
+	wRef2Tok := decodeWM(t, roMeta.Watermark)
+	wRef2Tok.Pos.RefLSN = opt.Some(lsn2)
+	wRef2 := encodeWM(t, wRef2Tok)
+
+	// Query that triggers a min_watermark snapshot reopen records exactly 1 sample.
+	spy.reset()
+	lref.resetCounts()
+	lref.arm(oldView, lsn1, lsn2)
+	tagQ, _ := ids.ParseTag("wm.reopen.query")
+	var out queryRows
+	if _, err := tProc.FencedQueryPage(WithMinWatermark(WithRequestTag(t.Context(), opt.Some(tagQ)), wRef2), tn, fencetoken.Digest{}, "SELECT lim FROM plans WHERE id = 2", nil, 0, "", &out, internalcap.MintLoopbackQuery()); err != nil {
+		t.Fatalf("Query laggingRef reopen: %v", err)
+	}
+	if len(out.Rows) != 1 || out.Rows[0][0].AsInt64() != 99 {
+		t.Fatalf("Query laggingRef reopen rows = %v, want [[99]]", out.Rows)
+	}
+	if _, _, waits := lref.counts(); len(waits) == 0 || waits[0] < lsn2 {
+		t.Fatalf("Query did not trigger min_watermark reopen wait >= %d: waits=%v", lsn2, waits)
+	}
+	if got := spy.all(); len(got) != 1 || got[0].GRPCCode != 0 || got[0].MatchedCount != 1 {
+		t.Fatalf("Query laggingRef reopen samples = %+v, want 1 OK sample with MatchedCount=1", got)
+	}
+
+	// Query rejected by min_watermark before execution records 0 samples.
+	spy.reset()
+	tagQBad, _ := ids.ParseTag("wm.bad.query")
+	_, err = tProc.FencedQueryPage(WithMinWatermark(WithRequestTag(t.Context(), opt.Some(tagQBad)), "bad-token"), tn, fencetoken.Digest{}, "SELECT lim FROM plans WHERE id = 2", nil, 0, "", &queryRows{}, internalcap.MintLoopbackQuery())
+	wantReason(t, "Query invalid min_watermark", err, reasons.InvalidValue)
+	if got := spy.all(); len(got) != 0 {
+		t.Fatalf("rejected Query leaked samples: %+v", got)
+	}
+
+	// read_only ExecuteTx that triggers a min_watermark reopen records exactly 1 sample.
+	spy.reset()
+	lref.resetCounts()
+	lref.arm(oldView, lsn1, lsn2)
+	tagRO, _ := ids.ParseTag("wm.reopen.ro")
+	res, _, err := tProc.ExecuteBatch(WithRequestTag(t.Context(), opt.Some(tagRO)), Batch{
+		Tenant:       tn,
+		Steps:        []Step{step("SELECT lim FROM plans WHERE id = 2")},
+		ReadOnly:     true,
+		MinWatermark: wRef2,
+		Auth:         DataBatch(internalcap.MintLoopbackDataTx()),
+	})
+	if err != nil {
+		t.Fatalf("read_only ExecuteTx laggingRef reopen: %v", err)
+	}
+	if len(res) != 1 || len(res[0].Rows) != 1 || res[0].Rows[0][0].AsInt64() != 99 {
+		t.Fatalf("read_only ExecuteTx laggingRef reopen rows = %v, want [[99]]", res)
+	}
+	if _, _, waits := lref.counts(); len(waits) == 0 || waits[0] < lsn2 {
+		t.Fatalf("read_only ExecuteTx did not trigger min_watermark reopen wait >= %d: waits=%v", lsn2, waits)
+	}
+	if got := spy.all(); len(got) != 1 || got[0].GRPCCode != 0 || got[0].MatchedCount != 1 {
+		t.Fatalf("read_only ExecuteTx laggingRef reopen samples = %+v, want 1 OK sample with MatchedCount=1", got)
+	}
+
+	// Write ExecuteTx with step-0 FENCE TENANT that triggers a min_watermark
+	// reopen emits firstAuth.sample once (3 samples total, not 4).
+	tok1 := testFenceToken(t, 1)
+	spy.reset()
+	lref.resetCounts()
+	lref.arm(oldView, lsn1, lsn2)
+	tagW, _ := ids.ParseTag("wm.reopen.write")
+	res, _, err = tProc.ExecuteBatch(WithRequestTag(t.Context(), opt.Some(tagW)), Batch{
+		Tenant: tn,
+		Fence:  tok1,
+		Steps: []Step{
+			step("FENCE TENANT"),
+			step("SELECT lim FROM plans WHERE id = 2"),
+			step("INSERT INTO items (id, v) VALUES (50, 500)"),
+		},
+		MinWatermark: wRef2,
+		Auth:         DataBatch(internalcap.MintLoopbackDataTx()),
+	})
+	if err != nil {
+		t.Fatalf("write ExecuteTx laggingRef reopen: %v", err)
+	}
+	if len(res) != 3 || len(res[1].Rows) != 1 || res[1].Rows[0][0].AsInt64() != 99 {
+		t.Fatalf("write ExecuteTx laggingRef reopen res = %v, want 3 steps with plans[2]=99", res)
+	}
+	if _, _, waits := lref.counts(); len(waits) == 0 || waits[0] < lsn2 {
+		t.Fatalf("write ExecuteTx did not trigger min_watermark reopen wait >= %d: waits=%v", lsn2, waits)
+	}
+	got := spy.all()
+	if len(got) != 3 {
+		t.Fatalf("write ExecuteTx laggingRef reopen samples = %+v, want 3 (1 per step)", got)
+	}
+	for _, s := range got {
+		if s.GRPCCode != 0 {
+			t.Errorf("write ExecuteTx sample had non-OK code: %+v", s)
+		}
+	}
+
+	// Write ExecuteTx with step-0 FENCE TENANT rejected by min_watermark before
+	// execution records 0 samples (firstAuth.sample is not leaked).
+	tok2 := testFenceToken(t, 2)
+	spy.reset()
+	tagWBad, _ := ids.ParseTag("wm.bad.write")
+	_, _, err = tProc.ExecuteBatch(WithRequestTag(t.Context(), opt.Some(tagWBad)), Batch{
+		Tenant:       tn,
+		Fence:        tok2,
+		Steps:        []Step{step("FENCE TENANT FORCE")},
+		MinWatermark: "bad-token",
+		Auth:         DataBatch(internalcap.MintLoopbackDataTx()),
+	})
+	wantReason(t, "write ExecuteTx invalid min_watermark", err, reasons.InvalidValue)
+	if got := spy.all(); len(got) != 0 {
+		t.Fatalf("rejected write ExecuteTx leaked samples: %+v", got)
 	}
 }

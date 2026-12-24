@@ -145,7 +145,7 @@ func (c Class) Explain() bool { return classTable[c.i].explain }
 
 // All returns every kind, in the order of the list.
 func All() []Kind {
-	return []Kind{Select, Explain, Insert, Update, Delete, TruncateTable, SetAutoIncrement, Emit, Cancel, Ack, Nak, Defer, Term, InsertIntoDeadLetters, RedriveFromDeadLetters, DeleteFromDeadLetters, SeekConsumer, TruncateStream, TruncateQueue, TriggerSchedule, PurgeTenant, FenceTenant, UnfenceTenant, CreateSchema, DropSchema, CreateType, DropType, CreateTable, AlterTable, DropTable, CreateStream, AlterStream, DropStream, CreateQueue, AlterQueue, DropQueue, CreateConsumer, AlterConsumer, DropConsumer, CreateSchedule, AlterSchedule, DropSchedule, CreateRole, DropRole, Grant, Revoke, CreateToken, AlterToken, DropToken, CreateTokenIssuer, AlterTokenIssuer, DropTokenIssuer, StartJob, PauseJob, ResumeJob, KillJob, PauseConsumer, ResumeConsumer, PauseQueue, ResumeQueue, PauseSchedule, ResumeSchedule, PauseOutbox, ResumeOutbox, PauseBackground, ResumeBackground, DropOutbox, KillQuery, AlterCluster, Begin, Commit, Rollback, ExtendOn}
+	return []Kind{Select, Explain, Insert, Update, Delete, TruncateTable, SetAutoIncrement, Emit, Cancel, Ack, Nak, Defer, Term, InsertIntoDeadLetters, RedriveFromDeadLetters, DeleteFromDeadLetters, SeekConsumer, TruncateStream, TruncateQueue, TriggerSchedule, PurgeTenant, FenceTenant, UnfenceTenant, CreateSchema, DropSchema, CreateType, DropType, CreateTable, AlterTable, DropTable, CreateStream, AlterStream, DropStream, CreateQueue, AlterQueue, DropQueue, CreateConsumer, AlterConsumer, DropConsumer, CreateSchedule, AlterSchedule, DropSchedule, CreateRole, DropRole, Grant, Revoke, CreateToken, AlterToken, DropToken, CreateTokenIssuer, AlterTokenIssuer, DropTokenIssuer, StartJob, PauseJob, ResumeJob, KillJob, PauseConsumer, ResumeConsumer, PauseQueue, ResumeQueue, PauseSchedule, ResumeSchedule, PauseOutbox, ResumeOutbox, PauseBackground, ResumeBackground, DropOutbox, KillQuery, KillWatch, AlterCluster, Begin, Commit, Rollback, ExtendOn}
 }
 
 // The kinds of the list, in the order of the list.
@@ -218,11 +218,12 @@ var (
 	ResumeBackground       = Kind{66} // RESUME BACKGROUND
 	DropOutbox             = Kind{67} // DROP OUTBOX
 	KillQuery              = Kind{68} // KILL QUERY
-	AlterCluster           = Kind{69} // ALTER CLUSTER
-	Begin                  = Kind{70} // BEGIN
-	Commit                 = Kind{71} // COMMIT
-	Rollback               = Kind{72} // ROLLBACK
-	ExtendOn               = Kind{73} // EXTEND ON
+	KillWatch              = Kind{69} // KILL WATCH
+	AlterCluster           = Kind{70} // ALTER CLUSTER
+	Begin                  = Kind{71} // BEGIN
+	Commit                 = Kind{72} // COMMIT
+	Rollback               = Kind{73} // ROLLBACK
+	ExtendOn               = Kind{74} // EXTEND ON
 )
 
 type kindEntry struct {
@@ -310,6 +311,7 @@ var kindTable = [...]kindEntry{
 	{name: "RESUME BACKGROUND", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "DROP OUTBOX", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: true},
 	{name: "KILL QUERY", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
+	{name: "KILL WATCH", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "ALTER CLUSTER", class: Class{9}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "BEGIN", class: Class{10}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
 	{name: "COMMIT", class: Class{10}, hasMatchedCount: false, hasChangedCount: false, hasControlCount: false},
@@ -334,7 +336,7 @@ var classTable = [...]classEntry{
 }
 
 // Count is the number of the kinds of the list.
-const Count = 73
+const Count = 74
 
 // kindTable has one entry for each kind, after the entry of the zero Kind.
 var _ *[Count + 1]kindEntry = &kindTable
@@ -417,6 +419,7 @@ type Cases[V any] struct {
 	ResumeBackground       V
 	DropOutbox             V
 	KillQuery              V
+	KillWatch              V
 	AlterCluster           V
 	Begin                  V
 	Commit                 V
@@ -500,11 +503,12 @@ func NewTable[V any](c Cases[V]) Table[V] {
 		66: c.ResumeBackground,
 		67: c.DropOutbox,
 		68: c.KillQuery,
-		69: c.AlterCluster,
-		70: c.Begin,
-		71: c.Commit,
-		72: c.Rollback,
-		73: c.ExtendOn,
+		69: c.KillWatch,
+		70: c.AlterCluster,
+		71: c.Begin,
+		72: c.Commit,
+		73: c.Rollback,
+		74: c.ExtendOn,
 	}}
 }
 
@@ -652,14 +656,16 @@ func (k Kind) Match[R any](c Cases[R]) R {
 	case 68:
 		return c.KillQuery
 	case 69:
-		return c.AlterCluster
+		return c.KillWatch
 	case 70:
-		return c.Begin
+		return c.AlterCluster
 	case 71:
-		return c.Commit
+		return c.Begin
 	case 72:
-		return c.Rollback
+		return c.Commit
 	case 73:
+		return c.Rollback
+	case 74:
 		return c.ExtendOn
 	}
 	var zero R

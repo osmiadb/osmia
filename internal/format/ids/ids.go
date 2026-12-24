@@ -25,6 +25,7 @@
 //   - ShardID: a shard. TraceID: the trace of a request. JobID: a job.
 //   - DatabaseID: a database instance (non-zero 16-byte UUID).
 //   - QueryID: a running query or transaction (non-zero 16-byte UUID).
+//   - WatchID: a Watch stream (non-zero 16-byte UUID).
 //   - Tag: a validated request tag for statistics and query inspection.
 //   - StatementFingerprint: SHA-256 digest of a full normalized SQL shape.
 //   - StatsPeriodStart: UTC Unix microseconds aligned to a 10-minute period.

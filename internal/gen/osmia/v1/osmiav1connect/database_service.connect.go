@@ -26,6 +26,8 @@ const (
 const (
 	// DatabaseServiceQueryProcedure is the procedure name of the DatabaseService's Query RPC.
 	DatabaseServiceQueryProcedure = "/osmia.v1.DatabaseService/Query"
+	// DatabaseServiceWatchProcedure is the procedure name of the DatabaseService's Watch RPC.
+	DatabaseServiceWatchProcedure = "/osmia.v1.DatabaseService/Watch"
 	// DatabaseServiceExecuteTxProcedure is the procedure name of the DatabaseService's ExecuteTx RPC.
 	DatabaseServiceExecuteTxProcedure = "/osmia.v1.DatabaseService/ExecuteTx"
 	// DatabaseServiceTransactionProcedure is the procedure name of the DatabaseService's Transaction
@@ -57,6 +59,13 @@ var (
 			StreamType: connect.StreamTypeServer,
 			Schema:     v1.File_osmia_v1_database_service_proto.Services().ByName("DatabaseService").Methods().ByName("Query"),
 			Procedure:  DatabaseServiceQueryProcedure,
+		}
+	})
+	databaseServiceWatchSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeServer,
+			Schema:     v1.File_osmia_v1_database_service_proto.Services().ByName("DatabaseService").Methods().ByName("Watch"),
+			Procedure:  DatabaseServiceWatchProcedure,
 		}
 	})
 	databaseServiceExecuteTxSpec = sync.OnceValue(func() connect.Spec {
@@ -135,6 +144,9 @@ var (
 type DatabaseServiceClient interface {
 	// Read-only query. It reads a snapshot.
 	Query(context.Context, *v1.QueryRequest) (DatabaseServiceQueryClientStream, error)
+	// Read-only change notification stream. It emits one invalidation watermark
+	// after a committed change may affect the result of its SELECT statement.
+	Watch(context.Context, *v1.WatchRequest) (DatabaseServiceWatchClientStream, error)
 	// Batch transaction. It commits its SQL steps atomically on one data shard.
 	ExecuteTx(context.Context, *v1.ExecuteTxRequest) (*v1.ExecuteTxResponse, error)
 	// Interactive transaction. It reads a snapshot and checks for conflicts at commit.
@@ -181,6 +193,26 @@ func (s DatabaseServiceQueryClientStream) Receive() (*v1.QueryResponse, error) {
 // Close releases the stream's resources. It is idempotent and is typically deferred to clean up a
 // stream abandoned before io.EOF.
 func (s DatabaseServiceQueryClientStream) Close() error {
+	return s.stream.Close()
+}
+
+// DatabaseServiceWatchClientStream is the client stream for the DatabaseService's Watch RPC.
+type DatabaseServiceWatchClientStream struct {
+	stream connect.ClientStream
+}
+
+// Receive returns the next response message from the server.
+func (s DatabaseServiceWatchClientStream) Receive() (*v1.WatchResponse, error) {
+	var res v1.WatchResponse
+	if err := s.stream.Receive(&res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// Close releases the stream's resources. It is idempotent and is typically deferred to clean up a
+// stream abandoned before io.EOF.
+func (s DatabaseServiceWatchClientStream) Close() error {
 	return s.stream.Close()
 }
 
@@ -281,6 +313,9 @@ func (s DatabaseServiceCloneClientStream) Close() error {
 type DatabaseServiceHandler interface {
 	// Read-only query. It reads a snapshot.
 	Query(context.Context, *v1.QueryRequest, DatabaseServiceQueryServerStream) error
+	// Read-only change notification stream. It emits one invalidation watermark
+	// after a committed change may affect the result of its SELECT statement.
+	Watch(context.Context, *v1.WatchRequest, DatabaseServiceWatchServerStream) error
 	// Batch transaction. It commits its SQL steps atomically on one data shard.
 	ExecuteTx(context.Context, *v1.ExecuteTxRequest) (*v1.ExecuteTxResponse, error)
 	// Interactive transaction. It reads a snapshot and checks for conflicts at commit.
@@ -310,6 +345,7 @@ func RegisterDatabaseServiceHandler(server *connect.Server, svc DatabaseServiceH
 	adapter := databaseServiceHandler{svc: svc}
 	server.Register(
 		connect.Method{Spec: databaseServiceQuerySpec(), Handler: adapter.query},
+		connect.Method{Spec: databaseServiceWatchSpec(), Handler: adapter.watch},
 		connect.Method{Spec: databaseServiceExecuteTxSpec(), Handler: adapter.executeTx},
 		connect.Method{Spec: databaseServiceTransactionSpec(), Handler: adapter.transaction},
 		connect.Method{Spec: databaseServiceConsumeSpec(), Handler: adapter.consume},
@@ -335,6 +371,21 @@ func (s DatabaseServiceQueryServerStream) SendHeaders() error {
 
 // Send sends a response message to the client.
 func (s DatabaseServiceQueryServerStream) Send(res *v1.QueryResponse) error {
+	return s.stream.Send(res)
+}
+
+// DatabaseServiceWatchServerStream is the server stream for the DatabaseService's Watch RPC.
+type DatabaseServiceWatchServerStream struct {
+	stream connect.ServerStream
+}
+
+// SendHeaders flushes the response headers without a message. The first Send does this implicitly.
+func (s DatabaseServiceWatchServerStream) SendHeaders() error {
+	return s.stream.SendHeaders()
+}
+
+// Send sends a response message to the client.
+func (s DatabaseServiceWatchServerStream) Send(res *v1.WatchResponse) error {
 	return s.stream.Send(res)
 }
 
@@ -409,6 +460,10 @@ func (UnimplementedDatabaseServiceHandler) Query(context.Context, *v1.QueryReque
 	return connect.NewError(connect.CodeUnimplemented, "osmia.v1.DatabaseService.Query is not implemented")
 }
 
+func (UnimplementedDatabaseServiceHandler) Watch(context.Context, *v1.WatchRequest, DatabaseServiceWatchServerStream) error {
+	return connect.NewError(connect.CodeUnimplemented, "osmia.v1.DatabaseService.Watch is not implemented")
+}
+
 func (UnimplementedDatabaseServiceHandler) ExecuteTx(context.Context, *v1.ExecuteTxRequest) (*v1.ExecuteTxResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.DatabaseService.ExecuteTx is not implemented")
 }
@@ -459,6 +514,14 @@ func (c *databaseServiceClient) Query(ctx context.Context, req *v1.QueryRequest)
 		return DatabaseServiceQueryClientStream{}, err
 	}
 	return DatabaseServiceQueryClientStream{stream: stream}, nil
+}
+
+func (c *databaseServiceClient) Watch(ctx context.Context, req *v1.WatchRequest) (DatabaseServiceWatchClientStream, error) {
+	stream, err := c.client.CallServerStream(ctx, databaseServiceWatchSpec(), req)
+	if err != nil {
+		return DatabaseServiceWatchClientStream{}, err
+	}
+	return DatabaseServiceWatchClientStream{stream: stream}, nil
 }
 
 func (c *databaseServiceClient) ExecuteTx(ctx context.Context, req *v1.ExecuteTxRequest) (*v1.ExecuteTxResponse, error) {
@@ -549,6 +612,14 @@ func (h databaseServiceHandler) query(ctx context.Context, _ connect.Spec, strea
 		return err
 	}
 	return h.svc.Query(ctx, &req, DatabaseServiceQueryServerStream{stream: stream})
+}
+
+func (h databaseServiceHandler) watch(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.WatchRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	return h.svc.Watch(ctx, &req, DatabaseServiceWatchServerStream{stream: stream})
 }
 
 func (h databaseServiceHandler) executeTx(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {

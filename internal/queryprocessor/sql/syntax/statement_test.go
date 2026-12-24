@@ -445,6 +445,7 @@ func TestStatementKinds(t *testing.T) {
 		{"RESUME BACKGROUND", statements.ResumeBackground},
 		{"DROP OUTBOX TO GLOBAL", statements.DropOutbox},
 		{"KILL QUERY $p1", statements.KillQuery},
+		{"KILL WATCH $p1", statements.KillWatch},
 		{"ALTER CLUSTER FINALIZE UPGRADE", statements.AlterCluster},
 		{"BEGIN FOR TENANT 'tenant_42'", statements.Begin},
 		{"commit", statements.Commit},

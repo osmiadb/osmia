@@ -94,6 +94,7 @@ var statementPrivModes = statements.NewTable(statements.Cases[stmtPrivMode]{
 	ResumeBackground:       stmtPrivUnmodelled,
 	DropOutbox:             stmtPrivUnmodelled,
 	KillQuery:              stmtPrivUnmodelled,
+	KillWatch:              stmtPrivUnmodelled,
 	AlterCluster:           stmtPrivUnmodelled,
 	Begin:                  stmtPrivUnmodelled,
 	Commit:                 stmtPrivUnmodelled,

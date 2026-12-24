@@ -420,6 +420,28 @@ metrics {
   nodes: METRIC_NODES_LEADER
 }
 metrics {
+  name: "osmia_watches_active"
+  type: METRIC_TYPE_GAUGE
+  labels: "shard_id"
+  description: "The number of waiting `Watch` streams that the node holds for the shard"
+  nodes: METRIC_NODES_ALL
+}
+metrics {
+  name: "osmia_watch_read_record_bytes"
+  type: METRIC_TYPE_GAUGE
+  labels: "shard_id"
+  description: "The total size of the recorded read ranges of waiting `Watch` streams that the node holds for the shard, in bytes"
+  nodes: METRIC_NODES_ALL
+}
+metrics {
+  name: "osmia_watch_events_total"
+  type: METRIC_TYPE_COUNTER
+  labels: "shard_id"
+  labels: "outcome"
+  description: "The number of `Watch` invalidation events that the node emitted for the shard. `outcome` is `changed`, `catalog_changed`, `history_overflow`, or `snapshot_restored`"
+  nodes: METRIC_NODES_ALL
+}
+metrics {
   name: "osmia_consume_streams_active"
   type: METRIC_TYPE_GAUGE
   description: "The number of the `Consume` streams that the node has open"

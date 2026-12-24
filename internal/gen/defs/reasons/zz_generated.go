@@ -51,39 +51,40 @@ var (
 	QueryKilled           = Error{5}  // QUERY_KILLED
 	AssertionFailed       = Error{6}  // ASSERTION_FAILED
 	ReceiptInvalid        = Error{7}  // RECEIPT_INVALID
-	IdempotencyKeyReused  = Error{8}  // IDEMPOTENCY_KEY_REUSED
-	CheckViolation        = Error{9}  // CHECK_VIOLATION
-	NotNullViolation      = Error{10} // NOT_NULL_VIOLATION
-	ReferenceViolation    = Error{11} // REFERENCE_VIOLATION
-	DependentsExist       = Error{12} // DEPENDENTS_EXIST
-	JobInProgress         = Error{13} // JOB_IN_PROGRESS
-	InvalidState          = Error{14} // INVALID_STATE
-	TenantNotDrained      = Error{15} // TENANT_NOT_DRAINED
-	TenantFenced          = Error{16} // TENANT_FENCED
-	UniqueViolation       = Error{17} // UNIQUE_VIOLATION
-	NamedEventExists      = Error{18} // NAMED_EVENT_EXISTS
-	ObjectAlreadyExists   = Error{19} // OBJECT_ALREADY_EXISTS
-	ObjectNotFound        = Error{20} // OBJECT_NOT_FOUND
-	SqlSyntax             = Error{21} // SQL_SYNTAX
-	TypeMismatch          = Error{22} // TYPE_MISMATCH
-	TenantMismatch        = Error{23} // TENANT_MISMATCH
-	InvalidRequest        = Error{24} // INVALID_REQUEST
-	InvalidValue          = Error{25} // INVALID_VALUE
-	ValueOutOfRange       = Error{26} // VALUE_OUT_OF_RANGE
-	DivisionByZero        = Error{27} // DIVISION_BY_ZERO
-	BufferFull            = Error{28} // BUFFER_FULL
-	TenantQuotaExceeded   = Error{29} // TENANT_QUOTA_EXCEEDED
-	DiskFull              = Error{30} // DISK_FULL
-	TxTooLarge            = Error{31} // TX_TOO_LARGE
-	SnapshotExpired       = Error{32} // SNAPSHOT_EXPIRED
-	SizeLimitExceeded     = Error{33} // SIZE_LIMIT_EXCEEDED
-	ServerBusy            = Error{34} // SERVER_BUSY
-	DeadlineExceeded      = Error{35} // no reason, DEADLINE_EXCEEDED
-	Cancelled             = Error{36} // no reason, CANCELLED
-	PermissionDenied      = Error{37} // no reason, PERMISSION_DENIED
-	Unauthenticated       = Error{38} // no reason, UNAUTHENTICATED
-	Unimplemented         = Error{39} // no reason, UNIMPLEMENTED
-	Internal              = Error{40} // no reason, INTERNAL
+	WatermarkInvalid      = Error{8}  // WATERMARK_INVALID
+	IdempotencyKeyReused  = Error{9}  // IDEMPOTENCY_KEY_REUSED
+	CheckViolation        = Error{10} // CHECK_VIOLATION
+	NotNullViolation      = Error{11} // NOT_NULL_VIOLATION
+	ReferenceViolation    = Error{12} // REFERENCE_VIOLATION
+	DependentsExist       = Error{13} // DEPENDENTS_EXIST
+	JobInProgress         = Error{14} // JOB_IN_PROGRESS
+	InvalidState          = Error{15} // INVALID_STATE
+	TenantNotDrained      = Error{16} // TENANT_NOT_DRAINED
+	TenantFenced          = Error{17} // TENANT_FENCED
+	UniqueViolation       = Error{18} // UNIQUE_VIOLATION
+	NamedEventExists      = Error{19} // NAMED_EVENT_EXISTS
+	ObjectAlreadyExists   = Error{20} // OBJECT_ALREADY_EXISTS
+	ObjectNotFound        = Error{21} // OBJECT_NOT_FOUND
+	SqlSyntax             = Error{22} // SQL_SYNTAX
+	TypeMismatch          = Error{23} // TYPE_MISMATCH
+	TenantMismatch        = Error{24} // TENANT_MISMATCH
+	InvalidRequest        = Error{25} // INVALID_REQUEST
+	InvalidValue          = Error{26} // INVALID_VALUE
+	ValueOutOfRange       = Error{27} // VALUE_OUT_OF_RANGE
+	DivisionByZero        = Error{28} // DIVISION_BY_ZERO
+	BufferFull            = Error{29} // BUFFER_FULL
+	TenantQuotaExceeded   = Error{30} // TENANT_QUOTA_EXCEEDED
+	DiskFull              = Error{31} // DISK_FULL
+	TxTooLarge            = Error{32} // TX_TOO_LARGE
+	SnapshotExpired       = Error{33} // SNAPSHOT_EXPIRED
+	SizeLimitExceeded     = Error{34} // SIZE_LIMIT_EXCEEDED
+	ServerBusy            = Error{35} // SERVER_BUSY
+	DeadlineExceeded      = Error{36} // no reason, DEADLINE_EXCEEDED
+	Cancelled             = Error{37} // no reason, CANCELLED
+	PermissionDenied      = Error{38} // no reason, PERMISSION_DENIED
+	Unauthenticated       = Error{39} // no reason, UNAUTHENTICATED
+	Unimplemented         = Error{40} // no reason, UNIMPLEMENTED
+	Internal              = Error{41} // no reason, INTERNAL
 )
 
 // The fields of the metadata, in the order of the list.
@@ -156,6 +157,11 @@ var errorTable = [...]errorEntry{
 	{
 		name:   "RECEIPT_INVALID",
 		reason: "RECEIPT_INVALID",
+		code:   9, // FAILED_PRECONDITION
+	},
+	{
+		name:   "WATERMARK_INVALID",
+		reason: "WATERMARK_INVALID",
 		code:   9, // FAILED_PRECONDITION
 	},
 	{
@@ -345,7 +351,7 @@ var errorTable = [...]errorEntry{
 }
 
 // Count is the number of the errors of the list.
-const Count = 40
+const Count = 41
 
 // errorTable has one entry for each error, after the entry of the zero Error.
 var _ *[Count + 1]errorEntry = &errorTable
@@ -368,6 +374,7 @@ type Cases[V any] struct {
 	QueryKilled           V
 	AssertionFailed       V
 	ReceiptInvalid        V
+	WatermarkInvalid      V
 	IdempotencyKeyReused  V
 	CheckViolation        V
 	NotNullViolation      V
@@ -418,39 +425,40 @@ func NewTable[V any](c Cases[V]) Table[V] {
 		5:  c.QueryKilled,
 		6:  c.AssertionFailed,
 		7:  c.ReceiptInvalid,
-		8:  c.IdempotencyKeyReused,
-		9:  c.CheckViolation,
-		10: c.NotNullViolation,
-		11: c.ReferenceViolation,
-		12: c.DependentsExist,
-		13: c.JobInProgress,
-		14: c.InvalidState,
-		15: c.TenantNotDrained,
-		16: c.TenantFenced,
-		17: c.UniqueViolation,
-		18: c.NamedEventExists,
-		19: c.ObjectAlreadyExists,
-		20: c.ObjectNotFound,
-		21: c.SqlSyntax,
-		22: c.TypeMismatch,
-		23: c.TenantMismatch,
-		24: c.InvalidRequest,
-		25: c.InvalidValue,
-		26: c.ValueOutOfRange,
-		27: c.DivisionByZero,
-		28: c.BufferFull,
-		29: c.TenantQuotaExceeded,
-		30: c.DiskFull,
-		31: c.TxTooLarge,
-		32: c.SnapshotExpired,
-		33: c.SizeLimitExceeded,
-		34: c.ServerBusy,
-		35: c.DeadlineExceeded,
-		36: c.Cancelled,
-		37: c.PermissionDenied,
-		38: c.Unauthenticated,
-		39: c.Unimplemented,
-		40: c.Internal,
+		8:  c.WatermarkInvalid,
+		9:  c.IdempotencyKeyReused,
+		10: c.CheckViolation,
+		11: c.NotNullViolation,
+		12: c.ReferenceViolation,
+		13: c.DependentsExist,
+		14: c.JobInProgress,
+		15: c.InvalidState,
+		16: c.TenantNotDrained,
+		17: c.TenantFenced,
+		18: c.UniqueViolation,
+		19: c.NamedEventExists,
+		20: c.ObjectAlreadyExists,
+		21: c.ObjectNotFound,
+		22: c.SqlSyntax,
+		23: c.TypeMismatch,
+		24: c.TenantMismatch,
+		25: c.InvalidRequest,
+		26: c.InvalidValue,
+		27: c.ValueOutOfRange,
+		28: c.DivisionByZero,
+		29: c.BufferFull,
+		30: c.TenantQuotaExceeded,
+		31: c.DiskFull,
+		32: c.TxTooLarge,
+		33: c.SnapshotExpired,
+		34: c.SizeLimitExceeded,
+		35: c.ServerBusy,
+		36: c.DeadlineExceeded,
+		37: c.Cancelled,
+		38: c.PermissionDenied,
+		39: c.Unauthenticated,
+		40: c.Unimplemented,
+		41: c.Internal,
 	}}
 }
 
@@ -476,70 +484,72 @@ func (e Error) Match[R any](c Cases[R]) R {
 	case 7:
 		return c.ReceiptInvalid
 	case 8:
-		return c.IdempotencyKeyReused
+		return c.WatermarkInvalid
 	case 9:
-		return c.CheckViolation
+		return c.IdempotencyKeyReused
 	case 10:
-		return c.NotNullViolation
+		return c.CheckViolation
 	case 11:
-		return c.ReferenceViolation
+		return c.NotNullViolation
 	case 12:
-		return c.DependentsExist
+		return c.ReferenceViolation
 	case 13:
-		return c.JobInProgress
+		return c.DependentsExist
 	case 14:
-		return c.InvalidState
+		return c.JobInProgress
 	case 15:
-		return c.TenantNotDrained
+		return c.InvalidState
 	case 16:
-		return c.TenantFenced
+		return c.TenantNotDrained
 	case 17:
-		return c.UniqueViolation
+		return c.TenantFenced
 	case 18:
-		return c.NamedEventExists
+		return c.UniqueViolation
 	case 19:
-		return c.ObjectAlreadyExists
+		return c.NamedEventExists
 	case 20:
-		return c.ObjectNotFound
+		return c.ObjectAlreadyExists
 	case 21:
-		return c.SqlSyntax
+		return c.ObjectNotFound
 	case 22:
-		return c.TypeMismatch
+		return c.SqlSyntax
 	case 23:
-		return c.TenantMismatch
+		return c.TypeMismatch
 	case 24:
-		return c.InvalidRequest
+		return c.TenantMismatch
 	case 25:
-		return c.InvalidValue
+		return c.InvalidRequest
 	case 26:
-		return c.ValueOutOfRange
+		return c.InvalidValue
 	case 27:
-		return c.DivisionByZero
+		return c.ValueOutOfRange
 	case 28:
-		return c.BufferFull
+		return c.DivisionByZero
 	case 29:
-		return c.TenantQuotaExceeded
+		return c.BufferFull
 	case 30:
-		return c.DiskFull
+		return c.TenantQuotaExceeded
 	case 31:
-		return c.TxTooLarge
+		return c.DiskFull
 	case 32:
-		return c.SnapshotExpired
+		return c.TxTooLarge
 	case 33:
-		return c.SizeLimitExceeded
+		return c.SnapshotExpired
 	case 34:
-		return c.ServerBusy
+		return c.SizeLimitExceeded
 	case 35:
-		return c.DeadlineExceeded
+		return c.ServerBusy
 	case 36:
-		return c.Cancelled
+		return c.DeadlineExceeded
 	case 37:
-		return c.PermissionDenied
+		return c.Cancelled
 	case 38:
-		return c.Unauthenticated
+		return c.PermissionDenied
 	case 39:
-		return c.Unimplemented
+		return c.Unauthenticated
 	case 40:
+		return c.Unimplemented
+	case 41:
 		return c.Internal
 	}
 	var zero R
@@ -562,7 +572,7 @@ var fieldTable = [...]fieldEntry{
 	{name: "constraint"},
 	{name: "column"},
 	{name: "link"},
-	{name: "limit", values: []string{"row", "request", "response", "event", "statement_memory", "computed_value", "fill_buckets", "page_order_key", "definition", "catalog", "shared_data_size", "writes", "read_record", "transactions_in_progress", "consume_streams_in_progress", "outbox", "clone_streams_in_progress"}},
+	{name: "limit", values: []string{"row", "request", "response", "event", "statement_memory", "computed_value", "fill_buckets", "page_order_key", "definition", "catalog", "shared_data_size", "writes", "read_record", "watch_read_record", "transactions_in_progress", "watches_in_progress", "consume_streams_in_progress", "outbox", "clone_streams_in_progress"}},
 	{name: "jobId"},
 	{name: "sqlOffset"},
 	{name: "keyType", values: []string{"PRIMARY_KEY", "UNIQUE", "INDEX", "EVENT_NAME", "EVENT_SEQ", "VISIBLE_AT", "DEAD_LETTERED_AT"}},

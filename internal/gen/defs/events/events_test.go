@@ -37,14 +37,14 @@ func TestRecordOfEachType(t *testing.T) {
 	}
 
 	roles := []dberr.Msg{dberr.Sprintf("admin")}
-	r = Audit(dberr.Sprintf("SELECT 1"), roles, nil, nil, nil, dberr.Sprintf("trace"), nil, nil, nil, nil, nil)
+	r = Audit(dberr.Sprintf("SELECT 1"), roles, nil, nil, nil, dberr.Sprintf("trace"), nil, nil, nil, nil, nil, nil)
 	roles[0] = dberr.Sprintf("changed")
 	if got := r.Fields()[1].Value.Any(); !slices.Equal(got.([]string), []string{"admin"}) {
 		t.Errorf("Audit gives the role names %v, want [admin]", got)
 	}
 
 	// No role names give a nil list, which a line writes as null.
-	r = Audit(dberr.Sprintf("SELECT 1"), nil, nil, nil, nil, dberr.Sprintf("trace"), nil, nil, nil, nil, nil)
+	r = Audit(dberr.Sprintf("SELECT 1"), nil, nil, nil, nil, dberr.Sprintf("trace"), nil, nil, nil, nil, nil, nil)
 	if got := r.Fields()[1].Value.Any(); got.([]string) != nil {
 		t.Errorf("Audit with no role names gives %#v, want a nil list", got)
 	}
@@ -58,14 +58,15 @@ func TestOptionalFields(t *testing.T) {
 		}
 		return out
 	}
-	if got := keys(Audit(dberr.Sprintf("SELECT 1"), nil, nil, nil, nil, dberr.Sprintf("trace"), nil, nil, nil, nil, nil)); !slices.Equal(got, []string{"statement", "role_names", "trace_id"}) {
+	if got := keys(Audit(dberr.Sprintf("SELECT 1"), nil, nil, nil, nil, dberr.Sprintf("trace"), nil, nil, nil, nil, nil, nil)); !slices.Equal(got, []string{"statement", "role_names", "trace_id"}) {
 		t.Errorf("Audit with no optional field gives the fields %v", got)
 	}
 	name, issuer, subject := dberr.Sprintf("t"), dberr.Sprintf("i"), dberr.Sprintf("s")
 	tenantType, tenantID, shardID := dberr.Sprintf("public.tk"), dberr.Sprintf("a"), dberr.Sprintf("s0")
 	count := uint64(3)
 	queryID := dberr.Sprintf("0123456789abcdef0123456789abcdef")
-	if got := keys(Audit(dberr.Sprintf("SELECT 1"), nil, &name, &issuer, &subject, dberr.Sprintf("trace"), &tenantType, &tenantID, &shardID, &count, &queryID)); !slices.Equal(got, []string{"statement", "role_names", "token_name", "token_issuer_name", "subject", "trace_id", "tenant_type", "tenant", "shard_id", "count", "query_id"}) {
+	watchID := dberr.Sprintf("fedcba9876543210fedcba9876543210")
+	if got := keys(Audit(dberr.Sprintf("SELECT 1"), nil, &name, &issuer, &subject, dberr.Sprintf("trace"), &tenantType, &tenantID, &shardID, &count, &queryID, &watchID)); !slices.Equal(got, []string{"statement", "role_names", "token_name", "token_issuer_name", "subject", "trace_id", "tenant_type", "tenant", "shard_id", "count", "query_id", "watch_id"}) {
 		t.Errorf("Audit with every optional field gives the fields %v", got)
 	}
 	path := dberr.Sprintf("/tmp/token")

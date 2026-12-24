@@ -1,11 +1,34 @@
 package conformance
 
 import (
+	"errors"
+	"io"
 	"testing"
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
+
+func watchOutcome(t *testing.T, cl *client, req *osmiav1.WatchRequest) outcome {
+	t.Helper()
+	st, err := cl.db.Watch(t.Context(), req)
+	if err != nil {
+		return record(t, "Watch", (*osmiav1.WatchResponse)(nil), err)
+	}
+	var last *osmiav1.WatchResponse
+	var rerr error
+	for {
+		msg, err := st.Receive()
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				rerr = err
+			}
+			break
+		}
+		last = msg
+	}
+	return record(t, "Watch", last, errors.Join(rerr, st.Close()))
+}
 
 // A request of a feature that the server does not build fails with
 // UNIMPLEMENTED. The error has no reason, so it has no google.rpc.ErrorInfo,
@@ -28,6 +51,7 @@ func TestRPCThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 				cl.control(t, &osmiav1.ControlRequest{Sql: "ALTER CLUSTER"}),
 				jobStarted,
 				jobControlled,
+				watchOutcome(t, cl, &osmiav1.WatchRequest{Sql: "SELECT id FROM t"}),
 			} {
 				if got.code != connect.CodeUnimplemented || got.reason != "" || len(got.metadata) != 0 {
 					t.Errorf("%s = %+v, want UNIMPLEMENTED without google.rpc.ErrorInfo", got.method, got)
@@ -59,6 +83,12 @@ func TestAFieldThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 		check("StartJobRequest.dry_run", record(t, "StartJob", job, err))
 		got, _ := cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{Tag: "t"}))
 		check("BeginTx.tag", got)
+		got, _ = cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{MinWatermark: "wm"}))
+		check("BeginTx.min_watermark", got)
+		qGot, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT id FROM t", MinWatermark: "wm"})
+		check("QueryRequest.min_watermark", qGot)
+		txRes, txErr := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep("SELECT id FROM t")}, MinWatermark: "wm"})
+		check("ExecuteTxRequest.min_watermark", record(t, "ExecuteTx", txRes, txErr))
 
 		wantIDs(t, "after the requests that failed", cl)
 		cl.execDDL(t, sqlStep("CREATE TABLE u (id INT64, PRIMARY KEY (id))"))

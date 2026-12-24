@@ -759,6 +759,11 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 		wantOK:    connect.CodeUnimplemented,
 		runSQL:    func(*testing.T, *authMatrixEnv) string { return "KILL QUERY 'q1'" },
 	},
+	KillWatch: stmtControlSpec{
+		adminOnly: true,
+		wantOK:    connect.CodeUnimplemented,
+		runSQL:    func(*testing.T, *authMatrixEnv) string { return "KILL WATCH 'w1'" },
+	},
 	AlterCluster: stmtControlSpec{
 		adminOnly: true,
 		wantOK:    connect.CodeUnimplemented,
@@ -872,6 +877,7 @@ var authMatrixViews = systemviews.NewTable(systemviews.Cases[authMatrixViewSpec]
 	ScheduleStats:    authMatrixViewSpec{built: true, category: "2", mode2: true},
 	Jobs:             authMatrixViewSpec{built: false, category: "4", mode1: true, mode2: true, mode3: true},
 	Queries:          authMatrixViewSpec{built: false, category: "2", mode2: true},
+	Watches:          authMatrixViewSpec{built: false, category: "2", mode2: true},
 	StatementStats:   authMatrixViewSpec{built: false, category: "2", mode2: true},
 	TenantStats:      authMatrixViewSpec{built: false, category: "3B", mode3: true},
 	Tokens:           authMatrixViewSpec{built: true, category: "1B", mode2: true},
@@ -920,6 +926,27 @@ var authMatrixEndpointCases = []authEndpointCase{
 		assertCode(t, "unauth Query", drainQueryErr(t, unauth.client, &osmiav1.QueryRequest{Tenant: tenantKey("ep1"), Sql: "SELECT id FROM s1.secret_tbl"}), connect.CodeUnauthenticated)
 		assertPermDenied(t, "other Query", drainQueryErr(t, other.client, &osmiav1.QueryRequest{Tenant: tenantKey("ep1"), Sql: "SELECT id FROM s1.secret_tbl"}))
 		assertOK(t, "app Query", drainQueryErr(t, app.client, &osmiav1.QueryRequest{Tenant: tenantKey("ep1"), Sql: "SELECT id FROM s1.secret_tbl"}))
+	}},
+	{"Watch", func(t *testing.T, _ *authMatrixEnv, app, _, _, unauth, _ authMatrixClient) {
+		drain := func(c *client) error {
+			st, err := c.db.Watch(t.Context(), &osmiav1.WatchRequest{Tenant: tenantKey("ep1"), Sql: "SELECT id FROM s1.secret_tbl"})
+			if err != nil {
+				return err
+			}
+			var rerr error
+			for {
+				_, err := st.Receive()
+				if err != nil {
+					if !errors.Is(err, io.EOF) {
+						rerr = err
+					}
+					break
+				}
+			}
+			return errors.Join(rerr, st.Close())
+		}
+		assertCode(t, "unauth Watch", drain(unauth.client), connect.CodeUnauthenticated)
+		assertCode(t, "app Watch", drain(app.client), connect.CodeUnimplemented)
 	}},
 	{"StartJob", func(t *testing.T, _ *authMatrixEnv, app, other, _, unauth, _ authMatrixClient) {
 		_, uerr := unauth.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Tenant: tenantKey("ep1"), Sql: "START JOB INSERT INTO s1.secret_tbl (id) SELECT id FROM s1.secret_tbl"})
@@ -1200,8 +1227,8 @@ func assertEndpointCoverage(t *testing.T) {
 func TestAuthPrivilegeMatrixStatements(t *testing.T) {
 	parallel(t)
 	allStmts := statements.All()
-	if len(allStmts) != 73 {
-		t.Fatalf("statements.All() returned %d kinds, want 73", len(allStmts))
+	if len(allStmts) != 74 {
+		t.Fatalf("statements.All() returned %d kinds, want 74", len(allStmts))
 	}
 	assertEndpointCoverage(t)
 	e := newAuthMatrixEnv(t, false)

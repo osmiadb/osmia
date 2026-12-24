@@ -114,6 +114,8 @@ func rpcName(procedure string) dberr.Msg {
 	switch procedure {
 	case osmiav1connect.DatabaseServiceQueryProcedure:
 		return dberr.Sprintf("Query")
+	case osmiav1connect.DatabaseServiceWatchProcedure:
+		return dberr.Sprintf("Watch")
 	case osmiav1connect.DatabaseServiceExecuteTxProcedure:
 		return dberr.Sprintf("ExecuteTx")
 	case osmiav1connect.DatabaseServiceTransactionProcedure:

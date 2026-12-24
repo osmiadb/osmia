@@ -56,7 +56,7 @@ func Lookup(name string) (View, bool) {
 
 // All returns every view, in the order of the list.
 func All() []View {
-	return []View{Server, Cluster, Shards, Settings, Schemas, Types, Tables, TableStats, TableTenants, TenantFences, Columns, AutoIncrements, Indexes, Links, Constraints, Streams, StreamStats, StreamTenants, Queues, QueueStats, QueueTenants, Consumers, ConsumerStats, ConsumerTenants, Outbox, Schedules, ScheduleStats, Jobs, Queries, StatementStats, TenantStats, Tokens, TokenIssuers, TokenIssuerStats, Roles, Grants}
+	return []View{Server, Cluster, Shards, Settings, Schemas, Types, Tables, TableStats, TableTenants, TenantFences, Columns, AutoIncrements, Indexes, Links, Constraints, Streams, StreamStats, StreamTenants, Queues, QueueStats, QueueTenants, Consumers, ConsumerStats, ConsumerTenants, Outbox, Schedules, ScheduleStats, Jobs, Queries, Watches, StatementStats, TenantStats, Tokens, TokenIssuers, TokenIssuerStats, Roles, Grants}
 }
 
 // The views of the list, in the order of the list.
@@ -90,13 +90,14 @@ var (
 	ScheduleStats    = View{27} // system.schedule_stats
 	Jobs             = View{28} // system.jobs
 	Queries          = View{29} // system.queries
-	StatementStats   = View{30} // system.statement_stats
-	TenantStats      = View{31} // system.tenant_stats
-	Tokens           = View{32} // system.tokens
-	TokenIssuers     = View{33} // system.token_issuers
-	TokenIssuerStats = View{34} // system.token_issuer_stats
-	Roles            = View{35} // system.roles
-	Grants           = View{36} // system.grants
+	Watches          = View{30} // system.watches
+	StatementStats   = View{31} // system.statement_stats
+	TenantStats      = View{32} // system.tenant_stats
+	Tokens           = View{33} // system.tokens
+	TokenIssuers     = View{34} // system.token_issuers
+	TokenIssuerStats = View{35} // system.token_issuer_stats
+	Roles            = View{36} // system.roles
+	Grants           = View{37} // system.grants
 )
 
 // Column is a column of a view or of the rows of a statement. Code outside
@@ -198,6 +199,8 @@ type Handlers[C, V any] interface {
 	Jobs(v View) Reader[C, JobsRow[V]]
 	// Queries returns what reads system.queries.
 	Queries(v View) Reader[C, QueriesRow[V]]
+	// Watches returns what reads system.watches.
+	Watches(v View) Reader[C, WatchesRow[V]]
 	// StatementStats returns what reads system.statement_stats.
 	StatementStats(v View) Reader[C, StatementStatsRow[V]]
 	// TenantStats returns what reads system.tenant_stats.
@@ -246,13 +249,14 @@ func NewReaders[C, V any](impl Handlers[C, V]) Readers[C, V] {
 	t.r[27] = values(impl.ScheduleStats(ScheduleStats))
 	t.r[28] = values(impl.Jobs(Jobs))
 	t.r[29] = values(impl.Queries(Queries))
-	t.r[30] = values(impl.StatementStats(StatementStats))
-	t.r[31] = values(impl.TenantStats(TenantStats))
-	t.r[32] = values(impl.Tokens(Tokens))
-	t.r[33] = values(impl.TokenIssuers(TokenIssuers))
-	t.r[34] = values(impl.TokenIssuerStats(TokenIssuerStats))
-	t.r[35] = values(impl.Roles(Roles))
-	t.r[36] = values(impl.Grants(Grants))
+	t.r[30] = values(impl.Watches(Watches))
+	t.r[31] = values(impl.StatementStats(StatementStats))
+	t.r[32] = values(impl.TenantStats(TenantStats))
+	t.r[33] = values(impl.Tokens(Tokens))
+	t.r[34] = values(impl.TokenIssuers(TokenIssuers))
+	t.r[35] = values(impl.TokenIssuerStats(TokenIssuerStats))
+	t.r[36] = values(impl.Roles(Roles))
+	t.r[37] = values(impl.Grants(Grants))
 	return t
 }
 
@@ -946,6 +950,34 @@ func (r QueriesRow[V]) Values() []V {
 	return []V{r.Id, r.Kind, r.TenantType, r.Tenant, r.Tag, r.RoleNames, r.TokenName, r.TokenIssuerName, r.Subject, r.StartedAt, r.State, r.Statement, r.StatementTruncated}
 }
 
+// WatchesRow is a row of system.watches, with one field for each column. The linter
+// exhaustruct fails on a literal of it that does not set every field.
+//
+//exhaustruct:enforce
+type WatchesRow[V any] struct {
+	Id                 V // id UUID
+	NodeId             V // node_id STRING
+	ShardId            V // shard_id STRING
+	TenantType         V // tenant_type Nullable(STRING)
+	Tenant             V // tenant Nullable(STRING)
+	Tag                V // tag Nullable(STRING)
+	RoleNames          V // role_names Array(STRING)
+	TokenName          V // token_name Nullable(STRING)
+	TokenIssuerName    V // token_issuer_name Nullable(STRING)
+	Subject            V // subject Nullable(STRING)
+	StartedAt          V // started_at TIMESTAMP
+	Fingerprint        V // fingerprint STRING
+	Statement          V // statement STRING
+	StatementTruncated V // statement_truncated BOOL
+	ReadRecordBytes    V // read_record_bytes UINT64
+	ReadsShared        V // reads_shared BOOL
+}
+
+// Values returns the values of the row, in the order of the columns.
+func (r WatchesRow[V]) Values() []V {
+	return []V{r.Id, r.NodeId, r.ShardId, r.TenantType, r.Tenant, r.Tag, r.RoleNames, r.TokenName, r.TokenIssuerName, r.Subject, r.StartedAt, r.Fingerprint, r.Statement, r.StatementTruncated, r.ReadRecordBytes, r.ReadsShared}
+}
+
 // StatementStatsRow is a row of system.statement_stats, with one field for each column. The linter
 // exhaustruct fails on a literal of it that does not set every field.
 //
@@ -1488,7 +1520,7 @@ var viewTable = [...]viewEntry{
 	}},
 	{name: "queries", columns: []Column{
 		{name: "id", typeName: "UUID", typ: sqltypes.Uuid, description: "The ID of the run"},
-		{name: "kind", typeName: "STRING", typ: sqltypes.String, description: "`'QUERY'`, `'BATCH_TX'`, or `'INTERACTIVE_TX'`"},
+		{name: "kind", typeName: "STRING", typ: sqltypes.String, description: "`'QUERY'`, `'WATCH'`, `'BATCH_TX'`, or `'INTERACTIVE_TX'`"},
 		{name: "tenant_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant type of the transaction or the query, as `<schema>.<type>`. `NULL` when none was given"},
 		{name: "tenant", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant ID of the transaction or the query"},
 		{name: "tag", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The `tag` of the request. `NULL` when it has none"},
@@ -1500,6 +1532,24 @@ var viewTable = [...]viewEntry{
 		{name: "state", typeName: "STRING", typ: sqltypes.String, description: "`'RUNNING'` (running on the server) or `'IDLE'` (waiting for the next request from the client in an interactive transaction)"},
 		{name: "statement", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The normalized SQL statement that runs now. When no SQL statement runs now, the last normalized SQL statement that ran in the transaction. `NULL` when no SQL statement has run"},
 		{name: "statement_truncated", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether `statement` was truncated. `FALSE` when `statement` is `NULL`"},
+	}},
+	{name: "watches", columns: []Column{
+		{name: "id", typeName: "UUID", typ: sqltypes.Uuid, description: "The ID of the `Watch` run"},
+		{name: "node_id", typeName: "STRING", typ: sqltypes.String, description: "The ID of the node that holds the waiting `Watch`"},
+		{name: "shard_id", typeName: "STRING", typ: sqltypes.String, description: "The ID of the watched data shard (`'global'`, `'shard_1'`, and so on)"},
+		{name: "tenant_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant type of the `Watch`, as `<schema>.<type>`. `NULL` when none was given"},
+		{name: "tenant", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant ID of the `Watch`. `NULL` when none was given"},
+		{name: "tag", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The `tag` of the request. `NULL` when it has none"},
+		{name: "role_names", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The roles of the credential that runs it. For a JWT, only the roles that the DB has"},
+		{name: "token_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the token issued by the DB. `NULL` for a JWT and without authentication"},
+		{name: "token_issuer_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the issuer of the JWT (the `name` of `system.token_issuers`). `NULL` when it is not a JWT"},
+		{name: "subject", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The `sub` of the JWT. `NULL` when it is not a JWT"},
+		{name: "started_at", typeName: "TIMESTAMP", typ: sqltypes.Timestamp, description: "The time at which the server accepted the `Watch` request"},
+		{name: "fingerprint", typeName: "STRING", typ: sqltypes.String, description: "The ID of the form of the statement"},
+		{name: "statement", typeName: "STRING", typ: sqltypes.String, description: "The normalized SQL statement"},
+		{name: "statement_truncated", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether `statement` was truncated"},
+		{name: "read_record_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the recorded read ranges held by the `Watch`, in bytes"},
+		{name: "reads_shared", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether the recorded read ranges include a `SHARED` table"},
 	}},
 	{name: "statement_stats", columns: []Column{
 		{name: "period_start", typeName: "TIMESTAMP", typ: sqltypes.Timestamp, description: "The start of the period"},
@@ -1580,7 +1630,7 @@ var viewTable = [...]viewEntry{
 }
 
 // Count is the number of the views of the list.
-const Count = 36
+const Count = 37
 
 // viewTable has one entry for each view, after the entry of the zero View.
 var _ *[Count + 1]viewEntry = &viewTable
@@ -1624,6 +1674,7 @@ type Cases[V any] struct {
 	ScheduleStats    V
 	Jobs             V
 	Queries          V
+	Watches          V
 	StatementStats   V
 	TenantStats      V
 	Tokens           V
@@ -1670,13 +1721,14 @@ func NewTable[V any](c Cases[V]) Table[V] {
 		27: c.ScheduleStats,
 		28: c.Jobs,
 		29: c.Queries,
-		30: c.StatementStats,
-		31: c.TenantStats,
-		32: c.Tokens,
-		33: c.TokenIssuers,
-		34: c.TokenIssuerStats,
-		35: c.Roles,
-		36: c.Grants,
+		30: c.Watches,
+		31: c.StatementStats,
+		32: c.TenantStats,
+		33: c.Tokens,
+		34: c.TokenIssuers,
+		35: c.TokenIssuerStats,
+		36: c.Roles,
+		37: c.Grants,
 	}}
 }
 
@@ -1746,18 +1798,20 @@ func (v View) Match[R any](c Cases[R]) R {
 	case 29:
 		return c.Queries
 	case 30:
-		return c.StatementStats
+		return c.Watches
 	case 31:
-		return c.TenantStats
+		return c.StatementStats
 	case 32:
-		return c.Tokens
+		return c.TenantStats
 	case 33:
-		return c.TokenIssuers
+		return c.Tokens
 	case 34:
-		return c.TokenIssuerStats
+		return c.TokenIssuers
 	case 35:
-		return c.Roles
+		return c.TokenIssuerStats
 	case 36:
+		return c.Roles
+	case 37:
 		return c.Grants
 	}
 	var zero R

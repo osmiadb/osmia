@@ -351,6 +351,10 @@ func (handlers) Queries(systemviews.View) systemviews.Reader[*Context, systemvie
 	return nil
 }
 
+func (handlers) Watches(systemviews.View) systemviews.Reader[*Context, systemviews.WatchesRow[types.Value]] {
+	return nil
+}
+
 func (handlers) StatementStats(systemviews.View) systemviews.Reader[*Context, systemviews.StatementStatsRow[types.Value]] {
 	return nil
 }

@@ -106,7 +106,7 @@ func (r *Registry) ReservedCount() int {
 }
 
 // TreeBucketCount returns the total number of live interval buckets across
-// shardID's point, span, and reverse trees.
+// shardID's point, span, and reverse prefix trees.
 func (r *Registry) TreeBucketCount(shardID ids.ShardID) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -114,5 +114,13 @@ func (r *Registry) TreeBucketCount(shardID ids.ShardID) int {
 	if sh == nil {
 		return 0
 	}
-	return sh.points.count + sh.spans.count + sh.reverse.count
+	return sh.points.count + sh.spans.count + sh.reverse.prefixes.count
+}
+
+// RefTreeBucketCount returns the total number of live interval buckets across
+// the shared RefKV point, span, and reverse prefix trees.
+func (r *Registry) RefTreeBucketCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.refPoints.count + r.refSpans.count + r.refReverse.prefixes.count
 }

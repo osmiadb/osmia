@@ -3,8 +3,6 @@ package watchreg
 import (
 	"bytes"
 	"sort"
-
-	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 )
 
 const (
@@ -40,16 +38,12 @@ func cloneRange(r keyRange) keyRange {
 }
 
 // intervalRef links one watchEntry into one intervalBucket with O(1) unlink.
-// reversePrefix and reverseRows are populated only for buckets inside a
-// reverse bitmap tree.
 type intervalRef struct {
-	entry         *watchEntry
-	tree          *intervalTree
-	bucket        *intervalBucket
-	prev          *intervalRef
-	next          *intervalRef
-	reversePrefix []byte
-	reverseRows   *bitmap.RoaringBitmap
+	entry  *watchEntry
+	tree   *intervalTree
+	bucket *intervalBucket
+	prev   *intervalRef
+	next   *intervalRef
 }
 
 // intervalBucket groups all active watches that share the exact same keyRange

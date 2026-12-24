@@ -248,7 +248,7 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 			pos.CatalogVersion = ids.CatalogVersion(refRoot.Catalog)
 		}
 		if sh.id != shardmap.MetaID {
-			a.n.watches.OnShardFencesReplaced(sh.id, fences)
+			a.n.watches.OnShardFencesReplaced(sh.id, watchFenceMap(fences))
 		}
 		a.n.watches.OnSnapshotRestored(sh.id, pos, sh.id == shardmap.GlobalID)
 		if pendingCol {

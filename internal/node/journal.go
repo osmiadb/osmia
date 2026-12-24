@@ -19,7 +19,6 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/catsync"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/node/internal/watchreg"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
@@ -300,9 +299,6 @@ func (a *shardApplier) Apply(ticket logentry.Ticket, data []byte) error {
 		LSN:            lsn,
 		CatalogVersion: catVer,
 		ShardMapEpoch:  epoch,
-	}
-	if sh == n.global && decErr == nil {
-		pos.RefLSN = opt.Some(refApplied.Root.Published)
 	}
 	n.watches.OnShardApplied(sh.id, pos, watchWrites)
 	sh.pendingAudits.Flush(lsn)

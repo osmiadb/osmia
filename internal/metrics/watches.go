@@ -14,11 +14,41 @@ type WatchShard struct {
 	ReadRecordBytes int64
 }
 
+// WatchOutcome identifies the outcome label of osmia_watch_events_total.
+type WatchOutcome uint8
+
+const (
+	// WatchOutcomeChanged reports an invalidated Watch caused by a data write.
+	WatchOutcomeChanged WatchOutcome = iota + 1
+	// WatchOutcomeCatalogChanged reports an invalidated Watch caused by a catalog write.
+	WatchOutcomeCatalogChanged
+	// WatchOutcomeHistoryOverflow reports an invalidated Watch caused by history overflow.
+	WatchOutcomeHistoryOverflow
+	// WatchOutcomeSnapshotRestored reports an invalidated Watch caused by snapshot restore.
+	WatchOutcomeSnapshotRestored
+)
+
+// String returns the Prometheus outcome label for o, or "" for an unknown value.
+func (o WatchOutcome) String() string {
+	switch o {
+	case WatchOutcomeChanged:
+		return "changed"
+	case WatchOutcomeCatalogChanged:
+		return "catalog_changed"
+	case WatchOutcomeHistoryOverflow:
+		return "history_overflow"
+	case WatchOutcomeSnapshotRestored:
+		return "snapshot_restored"
+	default:
+		return ""
+	}
+}
+
 // WatchEvent holds one per-(shard_id, outcome) value of
 // osmia_watch_events_total.
 type WatchEvent struct {
 	ShardID ids.ShardID
-	Outcome string
+	Outcome WatchOutcome
 	Count   uint64
 }
 
@@ -72,7 +102,11 @@ func registerWatches(r *Registry) error {
 			return nil
 		}
 		for _, e := range w.Events {
-			add(string(e.ShardID), e.Outcome, float64(e.Count))
+			label := e.Outcome.String()
+			if label == "" {
+				continue
+			}
+			add(string(e.ShardID), label, float64(e.Count))
 		}
 		return nil
 	}); err != nil {

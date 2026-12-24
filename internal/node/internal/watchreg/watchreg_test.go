@@ -10,16 +10,15 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -28,10 +27,10 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -108,11 +107,11 @@ func keyOf(prefix string, i int) []byte {
 func newTestReg() *Registry {
 	return New(Config{
 		Shards: []ShardInit{
-			{ID: "meta", Pos: Pos{LSN: 1, CatalogVersion: 1, ShardMapEpoch: 1}},
 			{ID: "global", Pos: Pos{LSN: 10, CatalogVersion: 2, ShardMapEpoch: 1}},
 			{ID: "shard_1", Pos: Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1}},
 			{ID: "shard_2", Pos: Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1}},
 		},
+		ShardMapEpoch:     1,
 		RefLSN:            10,
 		RefCatalogVersion: 2,
 	})
@@ -744,7 +743,13 @@ func TestCatalogPrioritySnapshotRestoreAndMetrics(t *testing.T) {
 		t.Fatalf("unrelated shard_2 watch woke on global snapshot restore: %+v", ev)
 	default:
 	}
+	r.RecordEvent("shard_1", OutcomeCatalogChanged{})
+	r.RecordEvent("shard_1", OutcomeSnapshotRestored{})
+	r.RecordEvent("global", OutcomeSnapshotRestored{})
 	r.RecordEvent("shard_2", OutcomeHistoryOverflow{})
+	r.RecordEvent("shard_2", OutcomeKilled{})
+	r.RecordEvent("shard_2", OutcomeClosed{})
+	r.RecordEvent("shard_2", OutcomeFenced{})
 	hOther.Close()
 
 	ms := r.MetricsSnapshot()
@@ -753,12 +758,153 @@ func TestCatalogPrioritySnapshotRestoreAndMetrics(t *testing.T) {
 			t.Fatalf("gauge leak on %q: %+v", s.ShardID, s)
 		}
 	}
-	counts := map[string]uint64{}
-	for _, e := range ms.Events {
-		counts[string(e.ShardID)+":"+e.Outcome] = e.Count
+	type evKey struct {
+		shard   ids.ShardID
+		outcome metrics.WatchOutcome
 	}
-	if counts["shard_1:catalog_changed"] != 1 || counts["shard_1:snapshot_restored"] != 1 || counts["global:snapshot_restored"] != 1 || counts["shard_2:history_overflow"] != 1 {
+	counts := map[evKey]uint64{}
+	for _, e := range ms.Events {
+		counts[evKey{e.ShardID, e.Outcome}] = e.Count
+	}
+	if len(counts) != 4 ||
+		counts[evKey{"shard_1", metrics.WatchOutcomeCatalogChanged}] != 1 ||
+		counts[evKey{"shard_1", metrics.WatchOutcomeSnapshotRestored}] != 1 ||
+		counts[evKey{"global", metrics.WatchOutcomeSnapshotRestored}] != 1 ||
+		counts[evKey{"shard_2", metrics.WatchOutcomeHistoryOverflow}] != 1 {
 		t.Fatalf("unexpected event metrics: %v", counts)
+	}
+}
+
+func TestDequeueDoesNotAutoIncrementEventsMetric(t *testing.T) {
+	r := newTestReg()
+	key := []byte("m/1")
+	h, _, err := r.RegisterProvisional(t.Context(), Spec{
+		ID:         testWatchID(34),
+		ShardID:    "shard_1",
+		BasePos:    Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1},
+		LocalReads: []commitrequest.Range{commitrequest.Point(key)},
+		Principal:  testPrincipal(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Promote()
+	r.OnShardApplied("shard_1", Pos{LSN: 6, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{commitrequest.Point(key)})
+	<-h.Wake()
+	if ms := r.MetricsSnapshot(); len(ms.Events) != 0 {
+		t.Fatalf("dequeue auto-incremented osmia_watch_events_total: %+v", ms.Events)
+	}
+	h.Close()
+	r.RecordEvent("shard_1", OutcomeChanged{})
+	ms := r.MetricsSnapshot()
+	if len(ms.Events) != 1 || ms.Events[0].Outcome != metrics.WatchOutcomeChanged || ms.Events[0].Count != 1 {
+		t.Fatalf("RecordEvent metrics = %+v, want single changed=1", ms.Events)
+	}
+}
+
+func TestShardMapEpochTrackingAndPosReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newTestReg()
+		r.OnShardApplied("shard_1", Pos{LSN: 6, CatalogVersion: 2}, nil)
+		r.OnShardMapEpoch(2)
+
+		// (a) Older-epoch base with higher LSN returns immediately without deadlocking.
+		hA, posA, err := r.RegisterProvisional(t.Context(), Spec{
+			ID:        testWatchID(60),
+			ShardID:   "shard_1",
+			BasePos:   Pos{LSN: 1000, CatalogVersion: 2, ShardMapEpoch: 1},
+			Principal: testPrincipal(t),
+		})
+		if err != nil {
+			t.Fatalf("RegisterProvisional older-epoch base: %v", err)
+		}
+		if posA.ShardMapEpoch != 2 || posA.LSN != 6 {
+			t.Fatalf("W_reg = %+v, want LSN=6 ShardMapEpoch=2", posA)
+		}
+		hA.Close()
+
+		// (b) Idle shard returns W_reg.ShardMapEpoch == nodeEpoch after OnShardMapEpoch(7).
+		r.OnShardMapEpoch(7)
+		hIdle, posIdle, err := r.RegisterProvisional(t.Context(), Spec{
+			ID:        testWatchID(61),
+			ShardID:   "shard_2",
+			BasePos:   Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 2},
+			Principal: testPrincipal(t),
+		})
+		if err != nil {
+			t.Fatalf("RegisterProvisional idle shard: %v", err)
+		}
+		if posIdle.ShardMapEpoch != 7 {
+			t.Fatalf("idle shard W_reg.ShardMapEpoch = %d, want 7", posIdle.ShardMapEpoch)
+		}
+		hIdle.Close()
+
+		// (c) Future-epoch base waits until OnShardMapEpoch advances and wakes waiter.
+		waiterReady := make(chan struct{}, 1)
+		r.SetWaiterRegisteredHook(func(ids.ShardID, Pos) {
+			select {
+			case waiterReady <- struct{}{}:
+			default:
+			}
+		})
+		done := make(chan Pos, 1)
+		w := testworkers.Start(1, func(int) error {
+			h, p, err := r.RegisterProvisional(t.Context(), Spec{
+				ID:        testWatchID(62),
+				ShardID:   "shard_2",
+				BasePos:   Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 9},
+				Principal: testPrincipal(t),
+			})
+			if err != nil {
+				return err
+			}
+			h.Close()
+			done <- p
+			return nil
+		})
+		<-waiterReady
+		r.OnShardMapEpoch(8)
+		synctest.Wait()
+		select {
+		case p := <-done:
+			t.Fatalf("RegisterProvisional returned at epoch 8, want wait for epoch 9: %+v", p)
+		default:
+		}
+		r.OnShardMapEpoch(9)
+		if err := w.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-done; got.ShardMapEpoch != 9 {
+			t.Fatalf("W_reg.ShardMapEpoch = %d, want 9", got.ShardMapEpoch)
+		}
+	})
+}
+
+func TestSharedReadsWithoutReadsSharedFlagSetsRefLSN(t *testing.T) {
+	r := newTestReg()
+	h, wReg, err := r.RegisterProvisional(t.Context(), Spec{
+		ID:          testWatchID(65),
+		ShardID:     "shard_1",
+		BasePos:     Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1},
+		ReadsShared: false,
+		SharedReads: []commitrequest.Range{commitrequest.Point([]byte("shared/k"))},
+		Principal:   testPrincipal(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	if got := wReg.RefLSN; got != opt.Some(logentry.LSN(10)) {
+		t.Fatalf("W_reg.RefLSN = %+v, want Some(10)", got)
+	}
+	r.OnRefApplied(11, 2, []commitrequest.Range{commitrequest.Point([]byte("shared/k"))})
+	select {
+	case ev := <-h.Wake():
+		if _, ok := ev.Outcome.(OutcomeChanged); !ok || ev.Pos.RefLSN != opt.Some(logentry.LSN(11)) {
+			t.Fatalf("WakeEvent = %+v, want OutcomeChanged at RefLSN=11", ev)
+		}
+	default:
+		t.Fatal("watch with SharedReads and ReadsShared=false did not wake on OnRefApplied")
 	}
 }
 
@@ -767,26 +913,12 @@ func TestFenceTransitionsEvictAfterUnlock(t *testing.T) {
 		Shards: []ShardInit{
 			{ID: "shard_1", Pos: Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1}},
 		},
-		FormatFenceErr: func(tn tenant.Key, rej *commitrequest.FenceRejected) error {
-			if rej.Fenced {
-				return dberr.New(
-					reasons.TenantFenced,
-					"the tenant is fenced, so the watch requires the matching fence_token; send it again after UNFENCE TENANT",
-					dberr.FieldIdent(reasons.MetadataTenant, dberr.IdentOf(tn)),
-					dberr.FieldIdent(reasons.MetadataFenceId, dberr.IdentOf(fencetoken.NewFenceID(rej.FenceID))),
-				)
-			}
-			return dberr.New(
-				reasons.TenantFenced,
-				"the tenant is not fenced with the fence_token of the watch; send it again without fence_token",
-				dberr.FieldIdent(reasons.MetadataTenant, dberr.IdentOf(tn)),
-			)
-		},
+		ShardMapEpoch: 1,
 	})
 	tokA := testFenceToken(t, 1)
 	tokB := testFenceToken(t, 2)
-	fenceA := keyspace.TenantFence{FenceID: [16]byte{15: 0x0a}, TokenDigest: tokA.Sum()}
-	fenceB := keyspace.TenantFence{FenceID: [16]byte{15: 0x0b}, TokenDigest: tokB.Sum()}
+	fenceA := FenceState{FenceID: fencetoken.NewFenceID([16]byte{15: 0x0a}), TokenDigest: tokA.Sum()}
+	fenceB := FenceState{FenceID: fencetoken.NewFenceID([16]byte{15: 0x0b}), TokenDigest: tokB.Sum()}
 	kt := keyspace.ForTenant(1, "tenant-a")
 
 	var mu sync.Mutex
@@ -818,14 +950,20 @@ func TestFenceTransitionsEvictAfterUnlock(t *testing.T) {
 	hNone := register(40, fencetoken.Digest{})
 	hTokA := register(41, tokA)
 
-	// 1. FENCE with tokA evicts tokenless watch (with fenceId) and keeps tokA watch.
+	// 1. FENCE with tokA evicts tokenless watch (with tenantType, tenant, fenceId) and keeps tokA watch.
 	r.OnFenceApplied("shard_1", kt, opt.Some(fenceA))
 	if err := evicted[hNone.ID()]; err == nil {
 		t.Fatal("tokenless watch was not evicted by FENCE")
 	} else if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.TenantFenced {
 		t.Fatalf("evict error = %v, want TENANT_FENCED", err)
-	} else if fid, ok := de.Value(reasons.MetadataFenceId); !ok || fid != fencetoken.NewFenceID(fenceA.FenceID).IdentName() {
-		t.Fatalf("fenceId metadata = (%q, %t), want %s", fid, ok, fencetoken.NewFenceID(fenceA.FenceID).IdentName())
+	} else if tt, ok := de.Value(reasons.MetadataTenantType); !ok || tt != "public" {
+		t.Fatalf("tenantType metadata = (%q, %t), want public", tt, ok)
+	} else if tn, ok := de.Value(reasons.MetadataTenant); !ok || tn != "tenant-a" {
+		t.Fatalf("tenant metadata = (%q, %t), want tenant-a", tn, ok)
+	} else if fid, ok := de.Value(reasons.MetadataFenceId); !ok || fid != fenceA.FenceID.IdentName() {
+		t.Fatalf("fenceId metadata = (%q, %t), want %s", fid, ok, fenceA.FenceID.IdentName())
+	} else if strings.Contains(de.Error(), "which it cannot carry") || !strings.Contains(de.Error(), "fence_token") {
+		t.Fatalf("unexpected Watch fence message: %q", de.Error())
 	}
 	if _, gone := evicted[hTokA.ID()]; gone {
 		t.Fatal("matching-token watch was evicted by FENCE")
@@ -841,24 +979,86 @@ func TestFenceTransitionsEvictAfterUnlock(t *testing.T) {
 		t.Fatal("new-token watch was evicted by REPLACE/FORCE")
 	}
 
-	// 3. UNFENCE evicts tokB watch (without fenceId) and keeps tokenless watch.
+	// 3. UNFENCE evicts tokB watch (with tenantType, tenant, without fenceId) and keeps tokenless watch.
 	hNone2 := register(43, fencetoken.Digest{})
-	r.OnFenceApplied("shard_1", kt, opt.None[keyspace.TenantFence]())
+	r.OnFenceApplied("shard_1", kt, opt.None[FenceState]())
 	if err := evicted[hTokB.ID()]; err == nil {
 		t.Fatal("tokenized watch was not evicted by UNFENCE")
 	} else if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.TenantFenced {
 		t.Fatalf("UNFENCE evict error = %v, want TENANT_FENCED", err)
+	} else if tt, ok := de.Value(reasons.MetadataTenantType); !ok || tt != "public" {
+		t.Fatalf("UNFENCE tenantType metadata = (%q, %t), want public", tt, ok)
 	} else if _, hasFID := de.Value(reasons.MetadataFenceId); hasFID {
 		t.Fatal("UNFENCE evict error unexpectedly included fenceId")
+	} else if !strings.Contains(de.Error(), "fence_token") {
+		t.Fatalf("unexpected Watch unfence message: %q", de.Error())
 	}
 	if _, gone := evicted[hNone2.ID()]; gone {
 		t.Fatal("tokenless watch was evicted by UNFENCE")
 	}
 
 	// 4. OnShardFencesReplaced evicts tokenless watch when replacement map fences its tenant.
-	r.OnShardFencesReplaced("shard_1", map[keyspace.Tenant]keyspace.TenantFence{kt: fenceA})
+	r.OnShardFencesReplaced("shard_1", map[keyspace.Tenant]FenceState{kt: fenceA})
 	if _, ok := evicted[hNone2.ID()]; !ok {
 		t.Fatal("OnShardFencesReplaced did not evict watch")
+	}
+}
+
+func TestKillGuardsProvisionalAndEvictsAfterUnlock(t *testing.T) {
+	r := newTestReg()
+	wid := testWatchID(70)
+	var evictErr error
+	var evictSawUnlocked bool
+	h, _, err := r.RegisterProvisional(t.Context(), Spec{
+		ID:        wid,
+		ShardID:   "shard_1",
+		BasePos:   Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1},
+		Principal: testPrincipal(t),
+		Evict: func(e error) {
+			// Re-entering Snapshot proves Registry.mu is released before Evict runs.
+			_ = r.Snapshot("n1")
+			evictSawUnlocked = true
+			evictErr = e
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	// Provisional watch must not be killed.
+	if r.Kill(wid) {
+		t.Fatal("Kill returned true on provisional watch, want false")
+	}
+	if evictErr != nil {
+		t.Fatalf("Kill invoked Evict on provisional watch: %v", evictErr)
+	}
+	select {
+	case ev := <-h.Wake():
+		t.Fatalf("Kill woke provisional watch: %+v", ev)
+	default:
+	}
+
+	// Promoting succeeds, proving provisional watch was undisturbed; Kill now evicts and wakes.
+	if !h.Promote() {
+		t.Fatal("Promote failed after rejected Kill on provisional watch")
+	}
+	if !r.Kill(wid) {
+		t.Fatal("Kill returned false on promoted watch, want true")
+	}
+	if !evictSawUnlocked {
+		t.Fatal("Kill did not invoke Evict outside Registry.mu")
+	}
+	if de, ok := errors.AsType[*dberr.Error](evictErr); !ok || de.Reason() != reasons.QueryKilled {
+		t.Fatalf("Kill Evict err = %v, want QUERY_KILLED", evictErr)
+	}
+	select {
+	case ev := <-h.Wake():
+		if _, ok := ev.Outcome.(OutcomeKilled); !ok {
+			t.Fatalf("Kill wake outcome = %T, want OutcomeKilled", ev.Outcome)
+		}
+	default:
+		t.Fatal("Kill did not deliver OutcomeKilled on Wake channel")
 	}
 }
 
@@ -986,45 +1186,423 @@ func TestSnapshotSortingAndFields(t *testing.T) {
 	}
 }
 
-func TestBackgroundLifecycleWithExecutor(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		vc := clock.NewVirtual(clock.Real{})
-		ex := backgroundtest.New(t, vc)
-		r := newTestReg()
-		var h *Handle
-		var err error
-		h, _, err = r.RegisterProvisional(t.Context(), Spec{
-			ID:         testWatchID(900),
+func TestTenThousandWatchesReverseBitmapSubLinear(t *testing.T) {
+	r := newTestReg()
+	prefix, err := tablekey.BitmapReversePrefix(7, 2, keyspace.ForTenant(1, "acme"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handles := make([]*Handle, MaxWatches)
+	for i := range MaxWatches {
+		bm := bitmap.NewRoaring()
+		// Distinct 65,536-row container for each watch, with row offset 1.
+		bm.Add(uint64(i)<<16 | 1)
+		h, _, err := r.RegisterProvisional(t.Context(), Spec{
+			ID:         testWatchID(uint64(10000 + i + 1)),
 			ShardID:    "shard_1",
 			BasePos:    Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1},
-			LocalReads: []commitrequest.Range{commitrequest.Point([]byte("bg/key"))},
+			LocalReads: []commitrequest.Range{commitrequest.ReverseRead(prefix, bm)},
 			Principal:  testPrincipal(t),
 		})
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("RegisterProvisional(%d): %v", i, err)
 		}
 		h.Promote()
+		handles[i] = h
+	}
+	// 1,000 non-hitting writes: half to unoccupied containers, half to occupied containers with different low16.
+	lsn := logentry.LSN(5)
+	for i := range 1000 {
+		var row uint64
+		if i%2 == 0 {
+			row = uint64(MaxWatches+i)<<16 | 1
+		} else {
+			row = uint64(i)<<16 | 2
+		}
+		span := tablekey.BitmapReverseRowSpan(prefix, ids.RowID(row), ids.RowID(row))
+		lsn++
+		r.OnShardApplied("shard_1", Pos{LSN: lsn, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{{Lower: span.Start, Upper: span.End}})
+		if visits := r.LastMatchVisits(); visits > 2 {
+			t.Fatalf("write %d (row=%d) visited %d nodes/refs, want <= 2", i, row, visits)
+		}
+	}
+	// Single hitting point write wakes only watch 4242.
+	hitRow := uint64(4242)<<16 | 1
+	hitSpan := tablekey.BitmapReverseRowSpan(prefix, ids.RowID(hitRow), ids.RowID(hitRow))
+	lsn++
+	r.OnShardApplied("shard_1", Pos{LSN: lsn, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{{Lower: hitSpan.Start, Upper: hitSpan.End}})
+	if visits := r.LastMatchVisits(); visits > 2 {
+		t.Fatalf("hitting write visited %d nodes/refs, want <= 2", visits)
+	}
+	select {
+	case <-handles[4242].Wake():
+	default:
+		t.Fatal("target reverse watch 4242 did not wake")
+	}
+	// Wide DeleteRange wakes all remaining watches on the prefix and empties reverse index.
+	wide := tablekey.BitmapReverseRowSpan(prefix, 0, ids.RowID(uint64(MaxWatches)<<16))
+	lsn++
+	r.OnShardApplied("shard_1", Pos{LSN: lsn, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{{Lower: wide.Start, Upper: wide.End}})
+	for i, h := range handles {
+		if i == 4242 {
+			continue
+		}
+		select {
+		case <-h.Wake():
+		default:
+			t.Fatalf("reverse watch %d did not wake on wide DeleteRange", i)
+		}
+	}
+	if got := r.TreeBucketCount("shard_1"); got != 0 {
+		t.Fatalf("TreeBucketCount after wide DeleteRange = %d, want 0", got)
+	}
+	// Full-chunk span watch exceeding reverseMaxExpandedChunks uses fullSpans and cleans up.
+	bigBM := bitmap.NewRoaring()
+	bigBM.AddRange(10<<16, 100<<16)
+	hBig, _, err := r.RegisterProvisional(t.Context(), Spec{
+		ID:         testWatchID(99999),
+		ShardID:    "shard_1",
+		BasePos:    Pos{LSN: lsn, CatalogVersion: 2, ShardMapEpoch: 1},
+		LocalReads: []commitrequest.Range{commitrequest.ReverseRead(prefix, bigBM)},
+		Principal:  testPrincipal(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hBig.Promote()
+	bigHit := tablekey.BitmapReverseRowSpan(prefix, 50<<16|7, 50<<16|7)
+	lsn++
+	r.OnShardApplied("shard_1", Pos{LSN: lsn, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{{Lower: bigHit.Start, Upper: bigHit.End}})
+	select {
+	case <-hBig.Wake():
+	default:
+		t.Fatal("large full-chunk span reverse watch did not wake")
+	}
+	hBig.Close()
+	if got := r.TreeBucketCount("shard_1"); got != 0 {
+		t.Fatalf("TreeBucketCount after full-chunk span cleanup = %d, want 0", got)
+	}
+}
 
-		applied := make(chan struct{})
-		stage := ex.Stage("watchreg apply driver", func(ctx context.Context) error {
-			r.OnShardApplied("shard_1", Pos{LSN: 6, CatalogVersion: 2, ShardMapEpoch: 1}, nil)
-			r.OnRefApplied(11, 2, nil)
-			close(applied)
-			<-ctx.Done()
-			return ctx.Err()
-		}, func() <-chan struct{} {
-			return applied
+func assertTreeInvariants(t *testing.T, tr *intervalTree) {
+	t.Helper()
+	if tr.root == nil {
+		if tr.count != 0 {
+			t.Fatalf("empty tree has count %d, want 0", tr.count)
+		}
+		return
+	}
+	leafDepth := -1
+	total := 0
+	var prev keyRange
+	hasPrev := false
+	var walk func(n *intervalNode, depth int) ([]byte, []byte, []byte, bool)
+	walk = func(n *intervalNode, depth int) ([]byte, []byte, []byte, bool) {
+		if len(n.items) == 0 || len(n.items) > treeMaxItems {
+			t.Fatalf("node at depth %d has %d items, want 1..%d", depth, len(n.items), treeMaxItems)
+		}
+		if depth > 0 && len(n.items) < treeMinItems {
+			t.Fatalf("non-root node at depth %d has %d items, want >= %d", depth, len(n.items), treeMinItems)
+		}
+		isLeaf := len(n.children) == 0
+		if isLeaf {
+			if leafDepth < 0 {
+				leafDepth = depth
+			} else if depth != leafDepth {
+				t.Fatalf("unbalanced leaf depths: got %d, want %d", depth, leafDepth)
+			}
+		} else if len(n.children) != len(n.items)+1 {
+			t.Fatalf("internal node at depth %d has %d children for %d items", depth, len(n.children), len(n.items))
+		}
+		var minL, maxL, maxE []byte
+		var hasInf bool
+		for i := range len(n.items) {
+			if !isLeaf {
+				cMin, cMax, cEnd, cInf := walk(n.children[i], depth+1)
+				if i == 0 {
+					minL = cMin
+				}
+				maxL = cMax
+				if cInf {
+					hasInf = true
+					maxE = nil
+				} else if !hasInf && (maxE == nil || bytes.Compare(cEnd, maxE) > 0) {
+					maxE = cEnd
+				}
+			}
+			it := n.items[i]
+			if hasPrev && compareRange(prev, it.rng) >= 0 {
+				t.Fatalf("tree order violated: [%x,%x) >= [%x,%x)", prev.Lower, prev.Upper, it.rng.Lower, it.rng.Upper)
+			}
+			prev = it.rng
+			hasPrev = true
+			total++
+			if isLeaf && i == 0 {
+				minL = it.rng.Lower
+			}
+			if isLeaf {
+				maxL = it.rng.Lower
+			}
+			if it.rng.Upper == nil {
+				hasInf = true
+				maxE = nil
+			} else if !hasInf && (maxE == nil || bytes.Compare(it.rng.Upper, maxE) > 0) {
+				maxE = it.rng.Upper
+			}
+		}
+		if !isLeaf {
+			_, cMax, cEnd, cInf := walk(n.children[len(n.items)], depth+1)
+			maxL = cMax
+			if cInf {
+				hasInf = true
+				maxE = nil
+			} else if !hasInf && (maxE == nil || bytes.Compare(cEnd, maxE) > 0) {
+				maxE = cEnd
+			}
+		}
+		if !bytes.Equal(n.minLower, minL) {
+			t.Fatalf("depth %d minLower = %x, want %x", depth, n.minLower, minL)
+		}
+		if !bytes.Equal(n.maxLower, maxL) {
+			t.Fatalf("depth %d maxLower = %x, want %x", depth, n.maxLower, maxL)
+		}
+		if n.hasInf != hasInf {
+			t.Fatalf("depth %d hasInf = %t, want %t", depth, n.hasInf, hasInf)
+		}
+		if !hasInf && !bytes.Equal(n.maxEnd, maxE) {
+			t.Fatalf("depth %d maxEnd = %x, want %x", depth, n.maxEnd, maxE)
+		}
+		return minL, maxL, maxE, hasInf
+	}
+	walk(tr.root, 0)
+	if total != tr.count {
+		t.Fatalf("tree count = %d, walked %d", tr.count, total)
+	}
+}
+
+func treeDepth(tr *intervalTree) int {
+	d := 0
+	for n := tr.root; n != nil; {
+		d++
+		if len(n.children) == 0 {
+			break
+		}
+		n = n.children[0]
+	}
+	return d
+}
+
+func TestIntervalTreeInvariantsAndChurn(t *testing.T) {
+	rng := rand.New(rand.NewPCG(2026, 342201))
+	var tr intervalTree
+	var ptTree intervalTree
+	buckets := make([]*intervalBucket, 0, 2200)
+	byKey := map[string]*intervalBucket{}
+	ptBuckets := make([]*intervalBucket, 0, 2200)
+	ptByKey := map[string]*intervalBucket{}
+	keyStr := func(r keyRange) string {
+		if r.Upper == nil {
+			return fmt.Sprintf("%x|inf", r.Lower)
+		}
+		return fmt.Sprintf("%x|%x", r.Lower, r.Upper)
+	}
+	randKey := func() []byte {
+		return fmt.Appendf(nil, "k%04d", rng.IntN(4000))
+	}
+	randSpan := func() keyRange {
+		a := randKey()
+		if rng.IntN(12) == 0 {
+			return keyRange{Lower: a, Upper: nil}
+		}
+		b := randKey()
+		if c := bytes.Compare(a, b); c > 0 {
+			a, b = b, a
+		} else if c == 0 {
+			b = append(bytes.Clone(a), 0)
+		}
+		return keyRange{Lower: a, Upper: b}
+	}
+	maxDepth := 0
+	for step := range 4500 {
+		// Bias toward growing past 1,500 buckets so depth reaches >= 3 before heavy churn.
+		insertBias := len(buckets) < 1600 || rng.IntN(10) < 6
+		if insertBias {
+			r := randSpan()
+			ks := keyStr(r)
+			if _, exists := byKey[ks]; !exists {
+				b := tr.upsertBucket(r)
+				byKey[ks] = b
+				buckets = append(buckets, b)
+			}
+			pk := randKey()
+			pr := keyRange{Lower: pk, Upper: append(bytes.Clone(pk), 0)}
+			pks := keyStr(pr)
+			if _, exists := ptByKey[pks]; !exists {
+				pb := ptTree.upsertBucket(pr)
+				ptByKey[pks] = pb
+				ptBuckets = append(ptBuckets, pb)
+			}
+		} else if len(buckets) > 0 {
+			// Delete from varied positions to exercise internal deletes, left/right borrows, and merges.
+			idx := rng.IntN(len(buckets))
+			b := buckets[idx]
+			if !tr.deleteBucket(b) {
+				t.Fatalf("step %d: deleteBucket failed", step)
+			}
+			delete(byKey, keyStr(b.rng))
+			last := len(buckets) - 1
+			buckets[idx] = buckets[last]
+			buckets[last] = nil
+			buckets = buckets[:last]
+			if len(ptBuckets) > 0 {
+				pidx := rng.IntN(len(ptBuckets))
+				pb := ptBuckets[pidx]
+				if !ptTree.deleteBucket(pb) {
+					t.Fatalf("step %d: pt deleteBucket failed", step)
+				}
+				delete(ptByKey, keyStr(pb.rng))
+				plast := len(ptBuckets) - 1
+				ptBuckets[pidx] = ptBuckets[plast]
+				ptBuckets[plast] = nil
+				ptBuckets = ptBuckets[:plast]
+			}
+		}
+		if d := treeDepth(&tr); d > maxDepth {
+			maxDepth = d
+		}
+		if step%250 == 0 || step == 4499 {
+			assertTreeInvariants(t, &tr)
+			assertTreeInvariants(t, &ptTree)
+			// Brute-force query equivalence for spans and points.
+			for range 10 {
+				q := randSpan()
+				got := map[*intervalBucket]bool{}
+				tr.collectOverlapping(q, nil, func(b *intervalBucket) { got[b] = true })
+				for _, b := range buckets {
+					overlaps := (b.rng.Upper == nil || bytes.Compare(b.rng.Upper, q.Lower) > 0) &&
+						(q.Upper == nil || bytes.Compare(b.rng.Lower, q.Upper) < 0)
+					if got[b] != overlaps {
+						t.Fatalf("step %d span query [%x,%x) vs [%x,%x): got=%t want=%t", step, q.Lower, q.Upper, b.rng.Lower, b.rng.Upper, got[b], overlaps)
+					}
+				}
+				gotPt := map[*intervalBucket]bool{}
+				ptTree.collectPointsInRange(q, nil, func(b *intervalBucket) { gotPt[b] = true })
+				for _, b := range ptBuckets {
+					in := bytes.Compare(b.rng.Lower, q.Lower) >= 0 && (q.Upper == nil || bytes.Compare(b.rng.Lower, q.Upper) < 0)
+					if gotPt[b] != in {
+						t.Fatalf("step %d point query [%x,%x) vs %x: got=%t want=%t", step, q.Lower, q.Upper, b.rng.Lower, gotPt[b], in)
+					}
+				}
+			}
+		}
+	}
+	if maxDepth < 3 {
+		t.Fatalf("max tree depth = %d, want >= 3", maxDepth)
+	}
+	// Deterministically trigger left borrow and verify ancestor maxEnd/minLower/maxLower invariants after every delete.
+	var lbTree intervalTree
+	lbBuckets := make([]*intervalBucket, 0, 64)
+	for i := range 64 {
+		lo := fmt.Appendf(nil, "a%03d", i)
+		hi := fmt.Appendf(nil, "z%03d", 100-i)
+		lbBuckets = append(lbBuckets, lbTree.upsertBucket(keyRange{Lower: lo, Upper: hi}))
+	}
+	assertTreeInvariants(t, &lbTree)
+	// Delete from right child to force left borrow from left sibling whose rightmost item has a larger maxEnd.
+	for i := 63; i >= 32; i-- {
+		if !lbTree.deleteBucket(lbBuckets[i]) {
+			t.Fatalf("left-borrow delete %d failed", i)
+		}
+		assertTreeInvariants(t, &lbTree)
+	}
+}
+
+func TestCloseUnblocksWaitersAndConcurrentLocalRefRace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newTestReg()
+		waiterReady := make(chan struct{}, 1)
+		r.SetWaiterRegisteredHook(func(ids.ShardID, Pos) {
+			select {
+			case waiterReady <- struct{}{}:
+			default:
+			}
 		})
-		_ = background.Maintenance
-		<-applied
-		if err := stage.Stop(); err != nil && !errors.Is(err, context.Canceled) {
-			t.Fatalf("stage.Stop: %v", err)
-		}
+		errCh := make(chan error, 1)
+		w := testworkers.Start(1, func(int) error {
+			_, _, err := r.RegisterProvisional(t.Context(), Spec{
+				ID:        testWatchID(80),
+				ShardID:   "shard_1",
+				BasePos:   Pos{LSN: 999, CatalogVersion: 2, ShardMapEpoch: 1},
+				Principal: testPrincipal(t),
+			})
+			errCh <- err
+			return nil
+		})
+		<-waiterReady
 		r.Close()
-		ev := <-h.Wake()
-		if _, ok := ev.Outcome.(OutcomeClosed); !ok {
-			t.Fatalf("Close outcome = %T, want OutcomeClosed", ev.Outcome)
+		if err := w.Wait(); err != nil {
+			t.Fatal(err)
 		}
-		h.Close()
+		if err := <-errCh; err == nil {
+			t.Fatal("RegisterProvisional returned nil after Close, want LEADER_UNAVAILABLE")
+		} else if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.LeaderUnavailable {
+			t.Fatalf("RegisterProvisional after Close = %v, want LEADER_UNAVAILABLE", err)
+		}
+
+		// Concurrent OnShardApplied + OnRefApplied on dual local+shared watch:
+		// single wake and zero leftover entries in both trees.
+		r2 := newTestReg()
+		localKey := []byte("local/k")
+		sharedKey := []byte("shared/k")
+		lsn := logentry.LSN(5)
+		refLSN := logentry.LSN(10)
+		for i := range 32 {
+			lsn++
+			refLSN++
+			curLSN, curRef := lsn, refLSN
+			h, _, err := r2.RegisterProvisional(t.Context(), Spec{
+				ID:          testWatchID(uint64(800 + i)),
+				ShardID:     "shard_1",
+				BasePos:     Pos{LSN: curLSN - 1, RefLSN: opt.Some(curRef - 1), CatalogVersion: 2, ShardMapEpoch: 1},
+				ReadsShared: true,
+				LocalReads:  []commitrequest.Range{commitrequest.Point(localKey)},
+				SharedReads: []commitrequest.Range{commitrequest.Point(sharedKey)},
+				Principal:   testPrincipal(t),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Promote()
+			gate := make(chan struct{})
+			race := testworkers.Start(2, func(idx int) error {
+				<-gate
+				if idx == 0 {
+					r2.OnShardApplied("shard_1", Pos{LSN: curLSN, CatalogVersion: 2, ShardMapEpoch: 1}, []commitrequest.Range{commitrequest.Point(localKey)})
+				} else {
+					r2.OnRefApplied(curRef, 2, []commitrequest.Range{commitrequest.Point(sharedKey)})
+				}
+				return nil
+			})
+			close(gate)
+			if err := race.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			ev := <-h.Wake()
+			if _, ok := ev.Outcome.(OutcomeChanged); !ok {
+				t.Fatalf("iter %d: outcome = %T, want OutcomeChanged", i, ev.Outcome)
+			}
+			select {
+			case extra := <-h.Wake():
+				t.Fatalf("iter %d: received duplicate wake: %+v", i, extra)
+			default:
+			}
+			if got := r2.TreeBucketCount("shard_1"); got != 0 {
+				t.Fatalf("iter %d: local TreeBucketCount = %d, want 0", i, got)
+			}
+			if got := r2.RefTreeBucketCount(); got != 0 {
+				t.Fatalf("iter %d: RefTreeBucketCount = %d, want 0", i, got)
+			}
+			h.Close()
+		}
 	})
 }

@@ -10,24 +10,29 @@
 //     idempotent.
 //   - Lock ordering: Registry.mu is a leaf mutex. It is never held while
 //     calling CommitHistory, storage Views, session registries, connection
-//     registries, fence error formatters, eviction callbacks, or slot release
-//     callbacks. Wake channel sends (capacity 1, non-blocking) and eviction
-//     callbacks always run after releasing Registry.mu.
+//     registries, eviction callbacks, or slot release callbacks. Wake channel
+//     sends (capacity 1, non-blocking) and eviction callbacks always run after
+//     releasing Registry.mu.
 //   - Post-apply protocol: callers publish the storage View and append the
 //     entry to CommitHistory (or RefCommitHistory) before calling
 //     OnFenceApplied, OnShardApplied, OnRefApplied, or OnSnapshotRestored.
-//     RegisterProvisional waits until Registry's published shard LSN,
-//     CatalogVersion, and (when ReadsShared or BasePos.RefLSN is set) RefKV LSN
-//     are all >= BasePos, then captures W_reg >= BasePos and inserts the
-//     provisional watch atomically under Registry.mu.
+//     RegisterProvisional waits until Registry's node-wide ShardMapEpoch,
+//     published shard LSN (compared only while ShardMapEpoch equals
+//     BasePos.ShardMapEpoch), CatalogVersion, and (when ReadsShared,
+//     SharedReads is non-empty, or BasePos.RefLSN is set) RefKV LSN are all
+//     >= BasePos, then captures W_reg >= BasePos and inserts the provisional
+//     watch atomically under Registry.mu.
 //   - Every watchEntry terminates at most once under Registry.mu via claimed.
 //     Removal unlinks all intervalRefs in amortized O(1) per registered
-//     interval, deletes now-empty buckets from their B-Trees, updates shard
+//     interval, removes all reverse bitmap refs from their prefix/container
+//     buckets, deletes now-empty buckets from their B-Trees, updates shard
 //     gauges if promoted, and removes the entry from byID, sh.watches,
 //     refWatches, and byTenant.
 //   - Promote exposes a still-live provisional watch in Snapshot and increments
 //     osmia_watches_active and osmia_watch_read_record_bytes. A watch already
 //     claimed before Promote is never exposed or counted.
+//   - osmia_watch_events_total is incremented solely via RecordEvent at the
+//     authoritative emission site, never on dequeue.
 package watchreg
 
 import (
@@ -45,7 +50,6 @@ import (
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -96,12 +100,19 @@ type OutcomeSnapshotRestored struct{}
 
 func (OutcomeSnapshotRestored) watchOutcome() {}
 
+// FenceState carries the decoded public fence ID and token digest of a
+// tenant fence on a shard.
+type FenceState struct {
+	FenceID     fencetoken.FenceID
+	TokenDigest [32]byte
+}
+
 // OutcomeFenced reports that a post-apply tenant fence transition invalidated
 // the watch's fence token.
 type OutcomeFenced struct {
 	Tenant  tenant.Key
 	Fenced  bool
-	FenceID opt.Val[[16]byte]
+	FenceID opt.Val[fencetoken.FenceID]
 }
 
 func (OutcomeFenced) watchOutcome() {}
@@ -132,11 +143,11 @@ const (
 	eventKindCount
 )
 
-var eventLabels = [eventKindCount]string{
-	eventChanged:          "changed",
-	eventCatalogChanged:   "catalog_changed",
-	eventHistoryOverflow:  "history_overflow",
-	eventSnapshotRestored: "snapshot_restored",
+var eventOutcomes = [eventKindCount]metrics.WatchOutcome{
+	eventChanged:          metrics.WatchOutcomeChanged,
+	eventCatalogChanged:   metrics.WatchOutcomeCatalogChanged,
+	eventHistoryOverflow:  metrics.WatchOutcomeHistoryOverflow,
+	eventSnapshotRestored: metrics.WatchOutcomeSnapshotRestored,
 }
 
 func eventKindOf(o Outcome) (eventKind, bool) {
@@ -212,22 +223,18 @@ type ShardInit struct {
 // Config configures a Registry.
 type Config struct {
 	Shards            []ShardInit
+	ShardMapEpoch     ids.ShardMapEpoch
 	RefLSN            logentry.LSN
 	RefCatalogVersion ids.CatalogVersion
-	// FormatFenceErr formats a post-apply fence rejection outside Registry.mu.
-	// When nil, Registry emits a default TENANT_FENCED error without
-	// tenantType metadata.
-	FormatFenceErr func(tenant.Key, *commitrequest.FenceRejected) error
 }
 
 type shardState struct {
 	id              ids.ShardID
 	published       logentry.LSN
 	catalogVer      ids.CatalogVersion
-	epoch           ids.ShardMapEpoch
 	points          intervalTree
 	spans           intervalTree
-	reverse         intervalTree
+	reverse         reverseIndex
 	watches         map[*watchEntry]struct{}
 	active          int64
 	readRecordBytes int64
@@ -257,6 +264,7 @@ type watchEntry struct {
 	evict              func(error)
 	wakeCh             chan WakeEvent
 	refs               []*intervalRef
+	reverseRefs        []*reverseRef
 	queued             bool
 	promoted           bool
 	claimed            bool
@@ -316,47 +324,47 @@ type wakeTarget struct {
 }
 
 type fenceTarget struct {
-	entry *watchEntry
-	tn    tenant.Key
-	rej   *commitrequest.FenceRejected
-	ev    WakeEvent
+	entry   *watchEntry
+	ts      TenantSpec
+	fenceID opt.Val[fencetoken.FenceID]
+	ev      WakeEvent
 }
 
 // Registry owns all node-wide Watch registration, interval matching,
 // admission, snapshots, Kill, and post-apply tenant fence eviction state.
 type Registry struct {
-	formatFenceErr func(tenant.Key, *commitrequest.FenceRejected) error
-	hooks          faultHooks
+	hooks faultHooks
 
 	// mu is a leaf mutex; see package doc for the lock ordering invariant.
 	mu            sync.Mutex
 	closed        bool
 	reserved      int
+	shardMapEpoch ids.ShardMapEpoch
 	shards        map[ids.ShardID]*shardState
 	shardOrder    []*shardState
 	refPublished  logentry.LSN
 	refCatalogVer ids.CatalogVersion
 	refPoints     intervalTree
 	refSpans      intervalTree
-	refReverse    intervalTree
+	refReverse    reverseIndex
 	refWatches    map[*watchEntry]struct{}
 	byID          map[ids.WatchID]*watchEntry
 	byTenant      map[keyspace.Tenant]map[*watchEntry]struct{}
 	waiters       []*posWaiter
 }
 
-// New constructs a Registry seeded with the initial shard and RefKV positions
-// in cfg.
+// New constructs a Registry seeded with the initial shard positions, node-wide
+// ShardMap epoch, and RefKV position in cfg.
 func New(cfg Config) *Registry {
 	r := &Registry{
-		formatFenceErr: cfg.FormatFenceErr,
-		shards:         make(map[ids.ShardID]*shardState, len(cfg.Shards)),
-		shardOrder:     make([]*shardState, 0, len(cfg.Shards)),
-		refPublished:   cfg.RefLSN,
-		refCatalogVer:  cfg.RefCatalogVersion,
-		refWatches:     make(map[*watchEntry]struct{}),
-		byID:           make(map[ids.WatchID]*watchEntry),
-		byTenant:       make(map[keyspace.Tenant]map[*watchEntry]struct{}),
+		shardMapEpoch: cfg.ShardMapEpoch,
+		shards:        make(map[ids.ShardID]*shardState, len(cfg.Shards)),
+		shardOrder:    make([]*shardState, 0, len(cfg.Shards)),
+		refPublished:  cfg.RefLSN,
+		refCatalogVer: cfg.RefCatalogVersion,
+		refWatches:    make(map[*watchEntry]struct{}),
+		byID:          make(map[ids.WatchID]*watchEntry),
+		byTenant:      make(map[keyspace.Tenant]map[*watchEntry]struct{}),
 	}
 	for _, s := range cfg.Shards {
 		if _, exists := r.shards[s.ID]; exists {
@@ -366,7 +374,6 @@ func New(cfg Config) *Registry {
 			id:         s.ID,
 			published:  s.Pos.LSN,
 			catalogVer: s.Pos.CatalogVersion,
-			epoch:      s.Pos.ShardMapEpoch,
 			watches:    make(map[*watchEntry]struct{}),
 		}
 		r.shards[s.ID] = st
@@ -405,10 +412,16 @@ func (r *Registry) ReserveSlot() (release func(), err error) {
 	}, nil
 }
 
-// RegisterProvisional waits until the shard's published LSN, CatalogVersion,
-// and (when spec.ReadsShared or spec.BasePos.RefLSN is set) RefKV LSN are all
-// at least spec.BasePos, then atomically captures W_reg >= BasePos and inserts
-// spec's provisional intervals under Registry.mu.
+// RegisterProvisional waits until the node's ShardMapEpoch, the shard's
+// published LSN (when ShardMapEpoch equals spec.BasePos.ShardMapEpoch),
+// CatalogVersion, and (when spec.ReadsShared, spec.SharedReads is non-empty,
+// or spec.BasePos.RefLSN is set) RefKV LSN are all at least spec.BasePos, then
+// atomically captures W_reg >= BasePos and inserts spec's provisional
+// intervals under Registry.mu.
+//
+// Callers for tenanted Watches must re-read live tenant fence state after
+// RegisterProvisional returns to close the window where OnFenceApplied(N) ran
+// before OnShardApplied(N) published the fence's LSN.
 func (r *Registry) RegisterProvisional(ctx context.Context, spec Spec) (*Handle, Pos, error) {
 	if spec.ID == (ids.WatchID{}) {
 		return nil, Pos{}, errors.New("register watch: watch ID is zero")
@@ -416,7 +429,8 @@ func (r *Registry) RegisterProvisional(ctx context.Context, spec Spec) (*Handle,
 	if spec.ReadRecordBytes < 0 {
 		return nil, Pos{}, fmt.Errorf("register watch: negative read record bytes %d", spec.ReadRecordBytes)
 	}
-	needRef := spec.ReadsShared || spec.BasePos.RefLSN.IsSome()
+	readsShared := spec.ReadsShared || len(spec.SharedReads) > 0
+	needRef := readsShared || spec.BasePos.RefLSN.IsSome()
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, Pos{}, err
@@ -442,7 +456,7 @@ func (r *Registry) RegisterProvisional(ctx context.Context, spec Spec) (*Handle,
 				id:                 spec.ID,
 				shard:              sh,
 				needsRef:           needRef,
-				readsShared:        spec.ReadsShared || len(spec.SharedReads) > 0,
+				readsShared:        readsShared,
 				readRecordBytes:    spec.ReadRecordBytes,
 				tenant:             spec.Tenant,
 				principal:          spec.Principal,
@@ -480,7 +494,13 @@ func (r *Registry) RegisterProvisional(ctx context.Context, spec Spec) (*Handle,
 }
 
 func (r *Registry) posReadyLocked(sh *shardState, base Pos, needRef bool) bool {
-	if sh.published < base.LSN || sh.catalogVer < base.CatalogVersion {
+	if r.shardMapEpoch < base.ShardMapEpoch {
+		return false
+	}
+	if sh.catalogVer < base.CatalogVersion {
+		return false
+	}
+	if r.shardMapEpoch == base.ShardMapEpoch && sh.published < base.LSN {
 		return false
 	}
 	if needRef {
@@ -495,12 +515,27 @@ func (r *Registry) currentPosLocked(sh *shardState, needRef bool) Pos {
 	pos := Pos{
 		LSN:            sh.published,
 		CatalogVersion: sh.catalogVer,
-		ShardMapEpoch:  sh.epoch,
+		ShardMapEpoch:  r.shardMapEpoch,
 	}
 	if needRef {
 		pos.RefLSN = opt.Some(r.refPublished)
 	}
 	return pos
+}
+
+// OnShardMapEpoch advances the node-wide ShardMap epoch and wakes any
+// RegisterProvisional waiters whose base position is now satisfied.
+func (r *Registry) OnShardMapEpoch(epoch ids.ShardMapEpoch) {
+	r.mu.Lock()
+	if r.closed || epoch <= r.shardMapEpoch {
+		r.mu.Unlock()
+		return
+	}
+	r.shardMapEpoch = epoch
+	ready := r.drainReadyWaitersLocked()
+	r.mu.Unlock()
+
+	closeAll(ready)
 }
 
 func (r *Registry) removeWaiterLocked(target *posWaiter) {
@@ -558,28 +593,23 @@ func (r *Registry) insertEntryLocked(entry *watchEntry, sh *shardState, local, s
 	}
 }
 
-func (r *Registry) insertRangeLocked(entry *watchEntry, points, spans, reverse *intervalTree, rng commitrequest.Range) {
+func (r *Registry) insertRangeLocked(entry *watchEntry, points, spans *intervalTree, reverse *reverseIndex, rng commitrequest.Range) {
+	if rng.ReverseRows != nil && rng.ReversePrefix != nil {
+		if ref := reverse.insert(entry, rng.ReversePrefix, rng.ReverseRows); ref != nil {
+			entry.reverseRefs = append(entry.reverseRefs, ref)
+		}
+		return
+	}
 	kr := keyRange{Lower: rng.Lower, Upper: rng.Upper}
 	if isEmptyRange(kr) {
 		return
 	}
 	owned := cloneRange(kr)
-	var tree *intervalTree
-	ref := &intervalRef{entry: entry}
-	switch {
-	case rng.ReverseRows != nil && rng.ReversePrefix != nil:
-		if rng.ReverseRows.IsEmpty() {
-			return
-		}
-		tree = reverse
-		ref.reversePrefix = bytes.Clone(rng.ReversePrefix)
-		ref.reverseRows = rng.ReverseRows.Clone()
-	case isPointRange(owned):
+	tree := spans
+	if isPointRange(owned) {
 		tree = points
-	default:
-		tree = spans
 	}
-	ref.tree = tree
+	ref := &intervalRef{entry: entry, tree: tree}
 	bucket := tree.upsertBucket(owned)
 	bucket.appendRef(ref)
 	entry.refs = append(entry.refs, ref)
@@ -606,10 +636,14 @@ func (r *Registry) removeEntryLocked(entry *watchEntry) {
 		}
 		ref.entry = nil
 		ref.tree = nil
-		ref.reversePrefix = nil
-		ref.reverseRows = nil
 	}
 	entry.refs = nil
+	for _, rref := range entry.reverseRefs {
+		if rref.idx != nil {
+			rref.idx.remove(rref)
+		}
+	}
+	entry.reverseRefs = nil
 	if entry.promoted {
 		entry.shard.active--
 		entry.shard.readRecordBytes -= entry.readRecordBytes
@@ -617,18 +651,12 @@ func (r *Registry) removeEntryLocked(entry *watchEntry) {
 	}
 }
 
-func (r *Registry) claimWithOutcomeLocked(entry *watchEntry, outcome Outcome) bool {
+func (r *Registry) claimWithOutcomeLocked(entry *watchEntry) bool {
 	if entry.claimed {
 		return false
 	}
-	wasPromoted := entry.promoted
 	entry.claimed = true
 	r.removeEntryLocked(entry)
-	if wasPromoted {
-		if ek, ok := eventKindOf(outcome); ok {
-			entry.shard.events[ek]++
-		}
-	}
 	return true
 }
 
@@ -649,7 +677,6 @@ func (r *Registry) OnShardApplied(shardID ids.ShardID, pos Pos, writes []commitr
 	}
 	sh.published = max(sh.published, pos.LSN)
 	sh.catalogVer = max(sh.catalogVer, pos.CatalogVersion)
-	sh.epoch = max(sh.epoch, pos.ShardMapEpoch)
 	var visits int
 	wakes := r.matchTreesLocked(&sh.points, &sh.spans, &sh.reverse, writes, &visits, func(e *watchEntry) Pos {
 		return r.currentPosLocked(e.shard, e.needsRef)
@@ -690,7 +717,7 @@ func (r *Registry) OnRefApplied(lsn logentry.LSN, catalogVer ids.CatalogVersion,
 	sendWakes(wakes)
 }
 
-func (r *Registry) matchTreesLocked(points, spans, reverse *intervalTree, writes []commitrequest.Range, visits *int, posOf func(*watchEntry) Pos) []wakeTarget {
+func (r *Registry) matchTreesLocked(points, spans *intervalTree, reverse *reverseIndex, writes []commitrequest.Range, visits *int, posOf func(*watchEntry) Pos) []wakeTarget {
 	if len(writes) == 0 {
 		return nil
 	}
@@ -720,20 +747,18 @@ func (r *Registry) matchTreesLocked(points, spans, reverse *intervalTree, writes
 			spans.collectOverlapping(kr, visits, func(b *intervalBucket) {
 				hits = appendBucketHits(hits, b)
 			})
-			reverse.collectOverlapping(kr, visits, func(b *intervalBucket) {
-				for ref := b.head; ref != nil; ref = ref.next {
-					if ref.entry.queued || !reverseOverlaps(ref, kr, pt) {
-						continue
-					}
-					ref.entry.queued = true
-					hits = append(hits, ref.entry)
+			reverse.match(kr, pt, visits, func(entry *watchEntry) {
+				if entry.queued {
+					return
 				}
+				entry.queued = true
+				hits = append(hits, entry)
 			})
 		}
 		for _, entry := range hits {
 			entry.queued = false
 			pos := posOf(entry)
-			if r.claimWithOutcomeLocked(entry, outcome) {
+			if r.claimWithOutcomeLocked(entry) {
 				wakes = append(wakes, wakeTarget{entry: entry, ev: WakeEvent{Outcome: outcome, Pos: pos}})
 			}
 		}
@@ -752,19 +777,6 @@ func appendBucketHits(hits []*watchEntry, b *intervalBucket) []*watchEntry {
 		hits = append(hits, ref.entry)
 	}
 	return hits
-}
-
-func reverseOverlaps(ref *intervalRef, w keyRange, pt bool) bool {
-	prefix := ref.reversePrefix
-	if pt {
-		if len(w.Lower) < len(prefix) || !bytes.HasPrefix(w.Lower, prefix) {
-			return false
-		}
-		rowID, ok := tablekey.DecodeBitmapReverseSuffix(w.Lower[len(prefix):])
-		return ok && ref.reverseRows.Contains(uint64(rowID))
-	}
-	lo, hi, ok := tablekey.BitmapReverseRowRange(prefix, w.Lower, w.Upper)
-	return ok && ref.reverseRows.HasAnyInRange(uint64(lo), uint64(hi))
 }
 
 func isCatalogRange(r commitrequest.Range) bool {
@@ -792,7 +804,6 @@ func (r *Registry) OnSnapshotRestored(shardID ids.ShardID, pos Pos, refRestored 
 	}
 	sh.published = max(sh.published, pos.LSN)
 	sh.catalogVer = max(sh.catalogVer, pos.CatalogVersion)
-	sh.epoch = max(sh.epoch, pos.ShardMapEpoch)
 	if refRestored {
 		if refLSN, ok := pos.RefLSN.Get(); ok {
 			r.refPublished = max(r.refPublished, refLSN)
@@ -818,7 +829,7 @@ func (r *Registry) OnSnapshotRestored(shardID ids.ShardID, pos Pos, refRestored 
 		if refRestored && r.refCatalogVer > evPos.CatalogVersion {
 			evPos.CatalogVersion = r.refCatalogVer
 		}
-		if r.claimWithOutcomeLocked(entry, OutcomeSnapshotRestored{}) {
+		if r.claimWithOutcomeLocked(entry) {
 			wakes = append(wakes, wakeTarget{
 				entry: entry,
 				ev:    WakeEvent{Outcome: OutcomeSnapshotRestored{}, Pos: evPos},
@@ -835,7 +846,7 @@ func (r *Registry) OnSnapshotRestored(shardID ids.ShardID, pos Pos, refRestored 
 // OnFenceApplied evaluates a post-apply tenant fence mutation for kt on
 // shardID against every registered watch for kt using commitrequest.DecideFence
 // and invokes eviction callbacks after releasing Registry.mu.
-func (r *Registry) OnFenceApplied(shardID ids.ShardID, kt keyspace.Tenant, fence opt.Val[keyspace.TenantFence]) {
+func (r *Registry) OnFenceApplied(shardID ids.ShardID, kt keyspace.Tenant, fence opt.Val[FenceState]) {
 	cur, fenced := fence.Get()
 	r.mu.Lock()
 	if r.closed {
@@ -857,7 +868,7 @@ func (r *Registry) OnFenceApplied(shardID ids.ShardID, kt keyspace.Tenant, fence
 // (such as after snapshot install or range deletion over tenant_fence) against
 // every tenanted watch on shardID using commitrequest.DecideFence and invokes
 // eviction callbacks after releasing Registry.mu.
-func (r *Registry) OnShardFencesReplaced(shardID ids.ShardID, fences map[keyspace.Tenant]keyspace.TenantFence) {
+func (r *Registry) OnShardFencesReplaced(shardID ids.ShardID, fences map[keyspace.Tenant]FenceState) {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -884,7 +895,7 @@ func (r *Registry) OnShardFencesReplaced(shardID ids.ShardID, fences map[keyspac
 	r.dispatchFenceEvictions(evicts)
 }
 
-func (r *Registry) collectFenceEvictionsLocked(shardID ids.ShardID, set map[*watchEntry]struct{}, cur keyspace.TenantFence, fenced bool) []fenceTarget {
+func (r *Registry) collectFenceEvictionsLocked(shardID ids.ShardID, set map[*watchEntry]struct{}, cur FenceState, fenced bool) []fenceTarget {
 	var evicts []fenceTarget
 	for entry := range set {
 		if entry.shard.id != shardID {
@@ -901,8 +912,13 @@ func (r *Registry) collectFenceEvictionsLocked(shardID ids.ShardID, set map[*wat
 	return evicts
 }
 
-func (r *Registry) evalFenceLocked(entry *watchEntry, ts TenantSpec, cur keyspace.TenantFence, fenced bool) (fenceTarget, bool) {
-	_, err := commitrequest.DecideFence(cur, fenced, commitrequest.FencePrecondition{Token: ts.FenceToken}, commitrequest.FenceTransition{})
+func (r *Registry) evalFenceLocked(entry *watchEntry, ts TenantSpec, cur FenceState, fenced bool) (fenceTarget, bool) {
+	_, err := commitrequest.DecideFence(
+		keyspace.TenantFence{TokenDigest: cur.TokenDigest},
+		fenced,
+		commitrequest.FencePrecondition{Token: ts.FenceToken},
+		commitrequest.FenceTransition{},
+	)
 	if err == nil {
 		return fenceTarget{}, false
 	}
@@ -910,31 +926,26 @@ func (r *Registry) evalFenceLocked(entry *watchEntry, ts TenantSpec, cur keyspac
 	if !ok {
 		return fenceTarget{}, false
 	}
-	var fenceID opt.Val[[16]byte]
+	var fenceID opt.Val[fencetoken.FenceID]
 	if rej.Fenced {
-		fenceID = opt.Some(rej.FenceID)
+		fenceID = opt.Some(cur.FenceID)
 	}
 	outcome := OutcomeFenced{Tenant: ts.Key, Fenced: rej.Fenced, FenceID: fenceID}
 	evPos := r.currentPosLocked(entry.shard, entry.needsRef)
-	if !r.claimWithOutcomeLocked(entry, outcome) {
+	if !r.claimWithOutcomeLocked(entry) {
 		return fenceTarget{}, false
 	}
 	return fenceTarget{
-		entry: entry,
-		tn:    ts.Key,
-		rej:   rej,
-		ev:    WakeEvent{Outcome: outcome, Pos: evPos},
+		entry:   entry,
+		ts:      ts,
+		fenceID: fenceID,
+		ev:      WakeEvent{Outcome: outcome, Pos: evPos},
 	}, true
 }
 
 func (r *Registry) dispatchFenceEvictions(evicts []fenceTarget) {
 	for _, t := range evicts {
-		var fenceErr error
-		if r.formatFenceErr != nil {
-			fenceErr = r.formatFenceErr(t.tn, t.rej)
-		} else {
-			fenceErr = defaultFenceErr(t.tn, t.rej)
-		}
+		fenceErr := formatFenceErr(t.ts, t.fenceID)
 		if t.entry.evict != nil {
 			t.entry.evict(fenceErr)
 		}
@@ -945,18 +956,23 @@ func (r *Registry) dispatchFenceEvictions(evicts []fenceTarget) {
 	}
 }
 
-func defaultFenceErr(tn tenant.Key, rej *commitrequest.FenceRejected) error {
-	if rej.Fenced {
+func formatFenceErr(ts TenantSpec, fenceID opt.Val[fencetoken.FenceID]) error {
+	fields := []dberr.FieldValue{
+		dberr.FieldIdent(reasons.MetadataTenantType, ts.TypeName),
+		dberr.FieldIdent(reasons.MetadataTenant, dberr.IdentOf(ts.Key)),
+	}
+	if fid, ok := fenceID.Get(); ok {
+		fields = append(fields, dberr.FieldIdent(reasons.MetadataFenceId, dberr.IdentOf(fid)))
 		return dberr.New(
 			reasons.TenantFenced,
-			"the tenant is fenced, so the watch requires the matching fence_token; send it again after UNFENCE TENANT",
-			dberr.FieldIdent(reasons.MetadataTenant, dberr.IdentOf(tn)),
+			"the tenant is fenced, and the fence_token of the watch does not match the fence; send it again with the matching fence_token, or after UNFENCE TENANT",
+			fields...,
 		)
 	}
 	return dberr.New(
 		reasons.TenantFenced,
 		"the tenant is not fenced with the fence_token of the watch; send it again without fence_token",
-		dberr.FieldIdent(reasons.MetadataTenant, dberr.IdentOf(tn)),
+		fields...,
 	)
 }
 
@@ -969,25 +985,29 @@ func sendWakes(wakes []wakeTarget) {
 	}
 }
 
-// Kill atomically claims one-shot termination for id against concurrent
-// invalidations, fence evictions, snapshots, and Close.
+// Kill atomically claims one-shot termination for a promoted watch against
+// concurrent invalidations, fence evictions, snapshots, and Close. Provisional
+// watches (not yet promoted) are left untouched and Kill returns false.
 func (r *Registry) Kill(id ids.WatchID) bool {
 	if id == (ids.WatchID{}) {
 		return false
 	}
 	r.mu.Lock()
 	entry := r.byID[id]
-	if entry == nil {
+	if entry == nil || !entry.promoted {
 		r.mu.Unlock()
 		return false
 	}
 	evPos := r.currentPosLocked(entry.shard, entry.needsRef)
-	if !r.claimWithOutcomeLocked(entry, OutcomeKilled{}) {
+	if !r.claimWithOutcomeLocked(entry) {
 		r.mu.Unlock()
 		return false
 	}
 	r.mu.Unlock()
 
+	if entry.evict != nil {
+		entry.evict(dberr.New(reasons.QueryKilled, "the watch was stopped by KILL WATCH"))
+	}
 	select {
 	case entry.wakeCh <- WakeEvent{Outcome: OutcomeKilled{}, Pos: evPos}:
 	default:
@@ -1073,7 +1093,7 @@ func (r *Registry) MetricsSnapshot() metrics.Watches {
 			if count > 0 {
 				events = append(events, metrics.WatchEvent{
 					ShardID: sh.id,
-					Outcome: eventLabels[i],
+					Outcome: eventOutcomes[i],
 					Count:   count,
 				})
 			}
@@ -1101,7 +1121,7 @@ func (r *Registry) Close() {
 	wakes := make([]wakeTarget, 0, len(r.byID))
 	for _, entry := range r.byID {
 		evPos := r.currentPosLocked(entry.shard, entry.needsRef)
-		if r.claimWithOutcomeLocked(entry, OutcomeClosed{}) {
+		if r.claimWithOutcomeLocked(entry) {
 			wakes = append(wakes, wakeTarget{
 				entry: entry,
 				ev:    WakeEvent{Outcome: OutcomeClosed{}, Pos: evPos},

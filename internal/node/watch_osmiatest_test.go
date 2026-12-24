@@ -8,8 +8,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -20,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/watchreg"
@@ -29,6 +32,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 func nodeTestWatchID(n uint64) ids.WatchID {
@@ -208,6 +212,24 @@ func TestNodeWatchFourStepProtocolAndRefKV(t *testing.T) {
 	}
 }
 
+func tenantTypeIdent(t *testing.T, n *Node, typeID ids.TenantTypeID) dberr.Ident {
+	t.Helper()
+	v, err := n.meta.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := catalog.Scan(v.Scan).TenantTypeNames()
+	err = errors.Join(err, v.Close())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, ok := names[typeID]
+	if !ok {
+		t.Fatalf("tenant type ID %d missing from meta catalog", typeID)
+	}
+	return id
+}
+
 func TestNodeWatchFenceEvictionAndMetrics(t *testing.T) {
 	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
 	if err != nil {
@@ -232,22 +254,34 @@ func TestNodeWatchFenceEvictionAndMetrics(t *testing.T) {
 	}
 	tn := tkTenant(t, p, "acme")
 	tid, _ := tn.Get()
+	typeName := tenantTypeIdent(t, n, tn.TypeID())
 	shID := shardmap.Default().ShardForTenant(tn.TypeID(), tid)
 	sh := n.byID[shID]
+
+	// Meta shard must be excluded from watch metrics and rejected by RegisterProvisional.
+	if _, _, err := n.watches.RegisterProvisional(t.Context(), watchreg.Spec{
+		ID:        nodeTestWatchID(999),
+		ShardID:   shardmap.MetaID,
+		Principal: nodeTestPrincipal(t),
+	}); err == nil {
+		t.Fatal("RegisterProvisional accepted meta shard, want error")
+	}
 
 	tok1 := nodeTestFenceToken(t, 11)
 	tok2 := nodeTestFenceToken(t, 22)
 	var mu sync.Mutex
 	evicted := map[ids.WatchID]error{}
-	register := func(id uint64, tok fencetoken.Digest) *watchreg.Handle {
+	register := func(id uint64, tok fencetoken.Digest, reads []commitrequest.Range) *watchreg.Handle {
 		wid := nodeTestWatchID(id)
 		wh, _, err := n.watches.RegisterProvisional(t.Context(), watchreg.Spec{
 			ID:              wid,
 			ShardID:         sh.id,
 			BasePos:         watchreg.Pos{LSN: sh.machine.AppliedLSN(), CatalogVersion: ids.CatalogVersion(sh.catalogVersion()), ShardMapEpoch: n.router.currentMap().Epoch},
+			LocalReads:      reads,
 			ReadRecordBytes: 100,
 			Tenant: opt.Some(watchreg.TenantSpec{
 				Key:        tn,
+				TypeName:   typeName,
 				FenceKey:   keyspace.ForTenant(tn.TypeID(), tid),
 				FenceToken: tok,
 			}),
@@ -265,8 +299,8 @@ func TestNodeWatchFenceEvictionAndMetrics(t *testing.T) {
 		return wh
 	}
 
-	whNone := register(1, fencetoken.Digest{})
-	whTok1 := register(2, tok1)
+	whNone := register(1, fencetoken.Digest{}, nil)
+	whTok1 := register(2, tok1, nil)
 	lines := scrapeMetricLines(t, reg)
 	if got, want := lines[fmt.Sprintf(`osmia_watches_active{shard_id=%q}`, sh.id)], fmt.Sprintf(`osmia_watches_active{shard_id=%q} 2`, sh.id); got != want {
 		t.Fatalf("/metrics active = %q, want %q", got, want)
@@ -274,8 +308,14 @@ func TestNodeWatchFenceEvictionAndMetrics(t *testing.T) {
 	if got, want := lines[fmt.Sprintf(`osmia_watch_read_record_bytes{shard_id=%q}`, sh.id)], fmt.Sprintf(`osmia_watch_read_record_bytes{shard_id=%q} 200`, sh.id); got != want {
 		t.Fatalf("/metrics bytes = %q, want %q", got, want)
 	}
+	if got, exists := lines[`osmia_watches_active{shard_id="meta"}`]; exists {
+		t.Fatalf("/metrics leaked meta active series: %q", got)
+	}
+	if got, exists := lines[`osmia_watch_read_record_bytes{shard_id="meta"}`]; exists {
+		t.Fatalf("/metrics leaked meta bytes series: %q", got)
+	}
 
-	// Real SQL FENCE TENANT evicts whNone (with fenceId and tenantType metadata) and keeps whTok1.
+	// Real SQL FENCE TENANT evicts whNone (with fenceId, tenantType, tenant metadata and Watch message) and keeps whTok1.
 	if _, _, err := p.ExecuteBatch(t.Context(), queryprocessor.Batch{
 		Tenant: tn,
 		Steps:  []queryprocessor.Step{{SQL: "FENCE TENANT"}},
@@ -294,10 +334,14 @@ func TestNodeWatchFenceEvictionAndMetrics(t *testing.T) {
 	mu.Unlock()
 	if de, ok := errors.AsType[*dberr.Error](eNone); !ok || de.Reason() != reasons.TenantFenced {
 		t.Fatalf("FENCE evict error = %v, want TENANT_FENCED", eNone)
-	} else if _, hasType := de.Value(reasons.MetadataTenantType); !hasType {
-		t.Fatalf("FENCE evict error missing tenantType metadata: %v", eNone)
+	} else if tt, hasType := de.Value(reasons.MetadataTenantType); !hasType || tt != typeName.String() {
+		t.Fatalf("FENCE evict error tenantType = (%q, %t), want %q", tt, hasType, typeName.String())
+	} else if tnv, hasTN := de.Value(reasons.MetadataTenant); !hasTN || tnv != tid {
+		t.Fatalf("FENCE evict error tenant = (%q, %t), want %q", tnv, hasTN, tid)
 	} else if _, hasFID := de.Value(reasons.MetadataFenceId); !hasFID {
 		t.Fatalf("FENCE evict error missing fenceId metadata: %v", eNone)
+	} else if strings.Contains(de.Error(), "which it cannot carry") || !strings.Contains(de.Error(), "fence_token") {
+		t.Fatalf("unexpected Watch fence message: %q", de.Error())
 	}
 	if tok1Gone {
 		t.Fatal("matching-token watch was evicted by FENCE TENANT")
@@ -321,10 +365,16 @@ func TestNodeWatchFenceEvictionAndMetrics(t *testing.T) {
 	mu.Unlock()
 	if de, ok := errors.AsType[*dberr.Error](eTok1); !ok || de.Reason() != reasons.TenantFenced {
 		t.Fatalf("FENCE FORCE evict error = %v, want TENANT_FENCED", eTok1)
+	} else if fid, hasFID := de.Value(reasons.MetadataFenceId); !hasFID {
+		t.Fatalf("FENCE FORCE evict error missing fenceId metadata: %v", eTok1)
+	} else if got, _ := evTok1.Outcome.(watchreg.OutcomeFenced).FenceID.Get(); fid != got.IdentName() {
+		t.Fatalf("FENCE FORCE fenceId mismatch: meta=%q outcome=%q", fid, got.IdentName())
+	} else if strings.Contains(de.Error(), "which it cannot carry") || !strings.Contains(de.Error(), "fence_token") {
+		t.Fatalf("unexpected FENCE FORCE Watch message: %q", de.Error())
 	}
 
 	// UNFENCE TENANT FORCE evicts a tok2 watch without fenceId metadata.
-	whTok2 := register(3, tok2)
+	whTok2 := register(3, tok2, nil)
 	if _, _, err := p.ExecuteBatch(t.Context(), queryprocessor.Batch{
 		Tenant: tn,
 		Steps:  []queryprocessor.Step{{SQL: "UNFENCE TENANT FORCE"}},
@@ -341,14 +391,77 @@ func TestNodeWatchFenceEvictionAndMetrics(t *testing.T) {
 	mu.Unlock()
 	if de, ok := errors.AsType[*dberr.Error](eTok2); !ok || de.Reason() != reasons.TenantFenced {
 		t.Fatalf("UNFENCE evict error = %v, want TENANT_FENCED", eTok2)
-	} else if _, hasType := de.Value(reasons.MetadataTenantType); !hasType {
-		t.Fatalf("UNFENCE evict error missing tenantType metadata: %v", eTok2)
+	} else if tt, hasType := de.Value(reasons.MetadataTenantType); !hasType || tt != typeName.String() {
+		t.Fatalf("UNFENCE evict error tenantType = (%q, %t), want %q", tt, hasType, typeName.String())
 	} else if _, hasFID := de.Value(reasons.MetadataFenceId); hasFID {
 		t.Fatalf("UNFENCE evict error unexpectedly included fenceId: %v", eTok2)
+	} else if !strings.Contains(de.Error(), "fence_token") {
+		t.Fatalf("unexpected UNFENCE Watch message: %q", de.Error())
 	}
+
+	// Single-entry FENCE TENANT + overlapping data write: OutcomeFenced takes precedence over OutcomeChanged.
+	mustRun(t, p, tenant.Key{}, "CREATE TABLE watch_items (tn tk_string, id INT64, qty INT64, PRIMARY KEY (id)) TENANT KEY (tn)")
+	mustRun(t, p, tn, "INSERT INTO watch_items (id, qty) VALUES (0, 0)")
+	_, itemsSpan := tableSpanOnShard(t, sh, "watch_items")
+	itemsRange := commitrequest.Range{Lower: itemsSpan.Start, Upper: itemsSpan.End}
+	whPrecedence := register(4, fencetoken.Digest{}, []commitrequest.Range{itemsRange})
+	if _, _, err := p.ExecuteBatch(t.Context(), queryprocessor.Batch{
+		Tenant: tn,
+		Steps: []queryprocessor.Step{
+			{SQL: "FENCE TENANT"},
+			{SQL: "INSERT INTO watch_items (id, qty) VALUES (1, 10)"},
+		},
+		Fence: tok1,
+		Auth:  queryprocessor.DataBatch(internalcap.MintLoopbackDataTx()),
+	}); err != nil {
+		t.Fatalf("FENCE + INSERT batch: %v", err)
+	}
+	evPrec := <-whPrecedence.Wake()
+	if _, ok := evPrec.Outcome.(watchreg.OutcomeFenced); !ok {
+		t.Fatalf("single-entry FENCE+data outcome = %T, want OutcomeFenced", evPrec.Outcome)
+	}
+	mu.Lock()
+	ePrec := evicted[whPrecedence.ID()]
+	mu.Unlock()
+	if de, ok := errors.AsType[*dberr.Error](ePrec); !ok || de.Reason() != reasons.TenantFenced {
+		t.Fatalf("single-entry FENCE+data evict error = %v, want TENANT_FENCED", ePrec)
+	}
+
+	// TableDeleteRange over tenant_fence triggers OnShardFencesReplaced and evicts a matching-token watch.
+	whRangeDel := register(5, tok1, nil)
+	delEntry, err := logentry.EncodeEntry(logentry.Entry{
+		LeaderTime: sh.machine.Views().LeaderTime().Add(time.Millisecond),
+		Mutations:  []logentry.Mutation{logentry.TableDeleteRange{Lower: keys.TenantFence.Tag(), Upper: keys.TenantFence.End()}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket, err := sh.log.Append(t.Context(), delEntry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sh.log.WaitCommitted(t.Context(), ticket); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.waitShardAppliedLSN(t.Context(), sh, ticket.LSN()); err != nil {
+		t.Fatal(err)
+	}
+	evRangeDel := <-whRangeDel.Wake()
+	if of, ok := evRangeDel.Outcome.(watchreg.OutcomeFenced); !ok || of.Fenced || of.FenceID.IsSome() {
+		t.Fatalf("TableDeleteRange tenant_fence outcome = %+v, want OutcomeFenced(Fenced=false, no FenceID)", evRangeDel.Outcome)
+	}
+	mu.Lock()
+	eRangeDel := evicted[whRangeDel.ID()]
+	mu.Unlock()
+	if de, ok := errors.AsType[*dberr.Error](eRangeDel); !ok || de.Reason() != reasons.TenantFenced {
+		t.Fatalf("TableDeleteRange evict error = %v, want TENANT_FENCED", eRangeDel)
+	}
+
 	whNone.Close()
 	whTok1.Close()
 	whTok2.Close()
+	whPrecedence.Close()
+	whRangeDel.Close()
 }
 
 func TestNodeWatchInstallSnapshotRestoresAndLifecycle(t *testing.T) {
@@ -356,12 +469,36 @@ func TestNodeWatchInstallSnapshotRestoresAndLifecycle(t *testing.T) {
 	tnA, _, shardA, _ := distinctShardTenants(t, p1)
 	shA1 := n1.byID[ids.ShardID(shardA)]
 
-	mustRun(t, p1, tenant.Key{}, "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING")
+	mustRun(t, p1, tenant.Key{},
+		"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+		"CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED",
+	)
+	mustRun(t, p1, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 10)", "INSERT INTO plans (id, lim) VALUES (2, 20)")
 	tid, _ := tnA.Get()
 
-	// Open a second node whose shA2 stays behind shA1 (only synced tk_string).
-	n2, p2 := openTestNode(t, clock.Real{})
+	// Open a second node directly so we verify real Node.Close closes n2.watches.
+	h2, _, codes2 := testHalter()
+	n2, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.Real{}, Stop: h2.Stop}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed2 := false
+	t.Cleanup(func() {
+		if !closed2 {
+			if cerr := n2.Close(context.Background(), false); cerr != nil {
+				t.Errorf("n2.Close: %v", cerr)
+			}
+		}
+		if len(*codes2) != 0 {
+			t.Errorf("n2 unexpected exit codes: %v", *codes2)
+		}
+	})
+	p2, err := n2.Lead(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
 	mustRun(t, p2, tenant.Key{}, "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING")
+	typeName := tenantTypeIdent(t, n2, tnA.TypeID())
 	shA2 := n2.byID[ids.ShardID(shardA)]
 
 	// Advance n1's shA1 past shA2 by fencing tnA (and forcing a second fence entry
@@ -378,6 +515,9 @@ func TestNodeWatchInstallSnapshotRestoresAndLifecycle(t *testing.T) {
 		}
 	}
 	if err := n1.waitShardApplied(t.Context(), shA1); err != nil {
+		t.Fatal(err)
+	}
+	if err := n1.waitShardApplied(t.Context(), n1.global); err != nil {
 		t.Fatal(err)
 	}
 	if err := n2.waitShardApplied(t.Context(), shA2); err != nil {
@@ -399,6 +539,7 @@ func TestNodeWatchInstallSnapshotRestoresAndLifecycle(t *testing.T) {
 		BasePos: watchreg.Pos{LSN: shA2.machine.AppliedLSN(), CatalogVersion: ids.CatalogVersion(shA2.catalogVersion()), ShardMapEpoch: n2.router.currentMap().Epoch},
 		Tenant: opt.Some(watchreg.TenantSpec{
 			Key:      tnA,
+			TypeName: typeName,
 			FenceKey: keyspace.ForTenant(tnA.TypeID(), tid),
 		}),
 		Principal: nodeTestPrincipal(t),
@@ -420,6 +561,7 @@ func TestNodeWatchInstallSnapshotRestoresAndLifecycle(t *testing.T) {
 		BasePos: watchreg.Pos{LSN: shA2.machine.AppliedLSN(), CatalogVersion: ids.CatalogVersion(shA2.catalogVersion()), ShardMapEpoch: n2.router.currentMap().Epoch},
 		Tenant: opt.Some(watchreg.TenantSpec{
 			Key:        tnA,
+			TypeName:   typeName,
 			FenceKey:   keyspace.ForTenant(tnA.TypeID(), tid),
 			FenceToken: tok,
 		}),
@@ -440,12 +582,47 @@ func TestNodeWatchInstallSnapshotRestoresAndLifecycle(t *testing.T) {
 	if de, ok := errors.AsType[*dberr.Error](gotFencedErr); !ok || de.Reason() != reasons.TenantFenced {
 		t.Fatalf("InstallSnapshot fenced watch error = %v, want TENANT_FENCED", gotFencedErr)
 	}
-	evRestored := <-hRestored.Wake()
-	if _, ok := evRestored.Outcome.(watchreg.OutcomeSnapshotRestored); !ok {
-		t.Fatalf("InstallSnapshot matching-token watch outcome = %T, want OutcomeSnapshotRestored", evRestored.Outcome)
+	select {
+	case evRestored := <-hRestored.Wake():
+		if _, ok := evRestored.Outcome.(watchreg.OutcomeSnapshotRestored); !ok {
+			t.Fatalf("InstallSnapshot matching-token watch outcome = %T, want OutcomeSnapshotRestored", evRestored.Outcome)
+		}
+	default:
+		t.Fatal("InstallSnapshot matching-token watch did not wake")
 	}
 
-	// Leadership loss (endTerm) preserves follower watch tracking; shutdown closes it.
+	// Global InstallSnapshot wakes a SHARED watch on another Data Shard (shA2) via refRestored.
+	snapGlobal, err := (shardApplier{n: n1, sh: n1.global}).TakeSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = snapGlobal.Close() }()
+	hSharedOther, _, err := n2.watches.RegisterProvisional(t.Context(), watchreg.Spec{
+		ID:          nodeTestWatchID(13),
+		ShardID:     shA2.id,
+		BasePos:     watchreg.Pos{LSN: shA2.machine.AppliedLSN(), RefLSN: opt.Some(n2.ref.PublishedLSN()), CatalogVersion: ids.CatalogVersion(shA2.catalogVersion()), ShardMapEpoch: n2.router.currentMap().Epoch},
+		ReadsShared: true,
+		SharedReads: []commitrequest.Range{commitrequest.Point([]byte("shared/snap"))},
+		Principal:   nodeTestPrincipal(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hSharedOther.Promote()
+	defer hSharedOther.Close()
+	if err := (shardApplier{n: n2, sh: n2.global}).InstallSnapshot(snapGlobal); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case evShared := <-hSharedOther.Wake():
+		if _, ok := evShared.Outcome.(watchreg.OutcomeSnapshotRestored); !ok {
+			t.Fatalf("Global InstallSnapshot shared watch outcome = %T, want OutcomeSnapshotRestored", evShared.Outcome)
+		}
+	default:
+		t.Fatal("Global InstallSnapshot did not wake SHARED watch on another Data Shard")
+	}
+
+	// Leadership loss (endTerm) preserves follower watch tracking; real Node.Close closes it.
 	hLife, _, err := n2.watches.RegisterProvisional(t.Context(), watchreg.Spec{
 		ID:        nodeTestWatchID(12),
 		ShardID:   shA2.id,
@@ -463,9 +640,77 @@ func TestNodeWatchInstallSnapshotRestoresAndLifecycle(t *testing.T) {
 		t.Fatalf("endTerm prematurely woke watch: %+v", ev)
 	default:
 	}
-	n2.watches.Close()
-	evClosed := <-hLife.Wake()
-	if _, ok := evClosed.Outcome.(watchreg.OutcomeClosed); !ok {
-		t.Fatalf("shutdown outcome = %T, want OutcomeClosed", evClosed.Outcome)
+	closed2 = true
+	if err := n2.Close(context.Background(), false); err != nil {
+		t.Fatalf("n2.Close: %v", err)
+	}
+	select {
+	case evClosed := <-hLife.Wake():
+		if _, ok := evClosed.Outcome.(watchreg.OutcomeClosed); !ok {
+			t.Fatalf("Node.Close outcome = %T, want OutcomeClosed", evClosed.Outcome)
+		}
+	default:
+		t.Fatal("real Node.Close did not close n2.watches")
+	}
+}
+
+func TestNodeWatchBackgroundLifecycle(t *testing.T) {
+	vc := clock.NewVirtual(clock.Real{})
+	ex := backgroundtest.New(t, vc)
+	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _, codes := testHalter()
+	n, err := Open(Options{InMemory: true, Clock: vc, Executor: ex, Metrics: reg, Stop: h.Stop})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			if cerr := n.Close(context.Background(), false); cerr != nil {
+				t.Errorf("Close: %v", cerr)
+			}
+		}
+		if len(*codes) != 0 {
+			t.Errorf("unexpected exit codes: %v", *codes)
+		}
+	})
+	p, err := n.Lead(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tn := tkTenant(t, p, "bg-tenant")
+	tid, _ := tn.Get()
+	shID := shardmap.Default().ShardForTenant(tn.TypeID(), tid)
+	sh := n.byID[shID]
+	wh, _, err := n.watches.RegisterProvisional(t.Context(), watchreg.Spec{
+		ID:              nodeTestWatchID(777),
+		ShardID:         sh.id,
+		BasePos:         watchreg.Pos{LSN: sh.machine.AppliedLSN(), CatalogVersion: ids.CatalogVersion(sh.catalogVersion()), ShardMapEpoch: n.router.currentMap().Epoch},
+		ReadRecordBytes: 64,
+		Principal:       nodeTestPrincipal(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wh.Promote()
+	defer wh.Close()
+	lines := scrapeMetricLines(t, reg)
+	if got, want := lines[fmt.Sprintf(`osmia_watches_active{shard_id=%q}`, sh.id)], fmt.Sprintf(`osmia_watches_active{shard_id=%q} 1`, sh.id); got != want {
+		t.Fatalf("/metrics active = %q, want %q", got, want)
+	}
+	closed = true
+	if err := n.Close(context.Background(), false); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case ev := <-wh.Wake():
+		if _, ok := ev.Outcome.(watchreg.OutcomeClosed); !ok {
+			t.Fatalf("Node.Close outcome = %T, want OutcomeClosed", ev.Outcome)
+		}
+	default:
+		t.Fatal("Node.Close did not wake watch under backgroundtest executor")
 	}
 }

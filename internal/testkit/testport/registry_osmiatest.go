@@ -233,6 +233,8 @@ var registry = []Entry{
 	{Name: CompletedEventRecorded, GoIdent: "CompletedEventRecorded", Kind: PortScene, Description: "The Adjudicator writes or replaces a 0x26 completed_event record for a terminal delivery outcome"},
 	{Name: CompletedEventEvictedSize, GoIdent: "CompletedEventEvictedSize", Kind: PortScene, Description: "The Adjudicator deletes an oldest 0x26 completed_event record because completed_max_size was exceeded"},
 	{Name: CompletedEventEvictedAge, GoIdent: "CompletedEventEvictedAge", Kind: PortScene, Description: "The Adjudicator deletes an oldest 0x26 completed_event record because completed_max_age expired or was set to 0 seconds"},
+	{Name: StatementStatsFlushed, GoIdent: "StatementStatsFlushed", Kind: PortScene, Description: "A shard flushed a chunk of statement_stats (0x07) deltas to the Journal"},
+	{Name: StatementStatsOverflowOther, GoIdent: "StatementStatsOverflowOther", Kind: PortScene, Description: "A shard routed a statement_stats pair over the per-period 5,000-pair cap into the other row"},
 }
 
 // retired holds the names that entries of the registry had before, and that

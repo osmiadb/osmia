@@ -56,6 +56,7 @@ type ShardRouter interface {
 	CatchUpCatalogFor(ctx context.Context, minVersion logentry.LSN, subject dberr.ConstMsg, shardIDs ...ids.ShardID) error
 	DatabaseID() opt.Val[ids.DatabaseID]
 	ShardMapEpoch() ids.ShardMapEpoch
+	Watches() (WatchRegistry, bool)
 	DropOutbox(ctx context.Context, d OutboxDrop) ([]ShardDiscardCount, error)
 }
 
@@ -101,6 +102,7 @@ func (r singleShardRouter) Global() Shard                       { return r.shard
 func (r singleShardRouter) DataShards() []Shard                 { return []Shard{r.shard} }
 func (r singleShardRouter) DatabaseID() opt.Val[ids.DatabaseID] { return r.dbID }
 func (r singleShardRouter) ShardMapEpoch() ids.ShardMapEpoch    { return shardmap.Default().Epoch }
+func (r singleShardRouter) Watches() (WatchRegistry, bool)      { return nil, false }
 func (r singleShardRouter) ShardForTenant(ids.TenantTypeID, string) (Shard, error) {
 	return r.shard, nil
 }

@@ -211,6 +211,14 @@ func normalizeWatermark(t *testing.T, method string, res proto.Message) proto.Me
 		c := proto.CloneOf(r)
 		c.Watermark = "<watermark>"
 		return c
+	case *osmiav1.WatchResponse:
+		if r.GetWatermark() == "" {
+			return res
+		}
+		checkOpaqueWatermark(t, method, r.GetWatermark())
+		c := proto.CloneOf(r)
+		c.Watermark = "<watermark>"
+		return c
 	case *osmiav1.TransactionResponse:
 		if r.GetCommitted() == nil || r.GetCommitted().GetWatermark() == "" {
 			return res

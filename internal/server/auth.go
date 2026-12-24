@@ -156,13 +156,23 @@ func authInterceptor(d Deps, reg *metrics.Registry, gate *lifecycle.PhaseGate) c
 }
 
 func (s *databaseService) livePrincipal(ctx context.Context) (opt.Val[auth.LivePrincipal], error) {
+	lp, err := s.livePrincipalNoCount(ctx)
+	if err != nil {
+		return opt.None[auth.LivePrincipal](), s.recordIfAuthFailure(err)
+	}
+	return lp, nil
+}
+
+func (s *databaseService) livePrincipalNoCount(ctx context.Context) (opt.Val[auth.LivePrincipal], error) {
 	if !s.d.Config.Auth {
 		return opt.None[auth.LivePrincipal](), nil
 	}
 	p, ok := principalFromContext(ctx)
 	if !ok {
-		s.reg.AuthFailed(authfailures.TokenMissing)
-		return opt.None[auth.LivePrincipal](), dberr.New(reasons.Unauthenticated, "authentication failed")
+		return opt.None[auth.LivePrincipal](), &auth.AuthFailureError{
+			Cause: authfailures.TokenMissing,
+			Err:   dberr.New(reasons.Unauthenticated, "authentication failed"),
+		}
 	}
 	ab, attached := s.gate.Auth()
 	if !attached {
@@ -174,7 +184,6 @@ func (s *databaseService) livePrincipal(ctx context.Context) (opt.Val[auth.LiveP
 	}
 	lp, af := auth.VerifyLiveCredential(p, s.d.Clock.Now(), snap)
 	if af != nil {
-		s.reg.AuthFailed(af.Cause)
 		return opt.None[auth.LivePrincipal](), af
 	}
 	return opt.Some(lp), nil

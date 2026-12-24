@@ -162,42 +162,56 @@ type watermarkBarrier struct {
 }
 
 func enforceMinWatermark(ctx context.Context, p *Processor, targetID ids.ShardID, targetJournal Journal, tn tenant.Key, raw string) (watermarkBarrier, error) {
+	wb, _, err := enforceWatermark(ctx, p, targetID, targetJournal, tn, raw, "min_watermark")
+	return wb, err
+}
+
+func decodeWatermarkForRequest(p *Processor, tn tenant.Key, raw string, subject dberr.ConstMsg) (watermark.Token, error) {
 	currentDBID, err := requireDatabaseID(p.router)
 	if err != nil {
-		return watermarkBarrier{}, err
+		return watermark.Token{}, err
 	}
 	tok, err := watermark.Decode(raw)
 	if err != nil {
-		return watermarkBarrier{}, dberr.New(reasons.InvalidValue, "the field min_watermark is not a valid watermark token")
+		return watermark.Token{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field %s is not a valid watermark token", dberr.Const(subject)))
 	}
 	if tok.Partition != sharedrefs.RefTenant(tn) {
-		return watermarkBarrier{}, dberr.New(reasons.InvalidValue, "the field min_watermark does not match the partition of the request")
+		return watermark.Token{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field %s does not match the partition of the request", dberr.Const(subject)))
 	}
 	if tok.DatabaseID != currentDBID {
-		return watermarkBarrier{}, dberr.New(reasons.WatermarkInvalid, "the field min_watermark belongs to a different database instance")
+		return watermark.Token{}, dberr.NewMsg(reasons.WatermarkInvalid, dberr.Sprintf("the field %s belongs to a different database instance", dberr.Const(subject)))
+	}
+	return tok, nil
+}
+
+func enforceWatermark(ctx context.Context, p *Processor, targetID ids.ShardID, targetJournal Journal, tn tenant.Key, raw string, subject dberr.ConstMsg) (watermarkBarrier, watermark.Pos, error) {
+	tok, err := decodeWatermarkForRequest(p, tn, raw, subject)
+	if err != nil {
+		return watermarkBarrier{}, watermark.Pos{}, err
 	}
 	metaVer, metaEpoch, err := metaCommittedState(ctx, p.router)
 	if err != nil {
-		return watermarkBarrier{}, err
+		return watermarkBarrier{}, watermark.Pos{}, err
 	}
+	subj := dberr.Const(subject)
 	if tok.Pos.ShardMapEpoch > metaEpoch {
-		return watermarkBarrier{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the shard map epoch %d of min_watermark exceeds the committed epoch %d", uint64(tok.Pos.ShardMapEpoch), uint64(metaEpoch)))
+		return watermarkBarrier{}, watermark.Pos{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the shard map epoch %d of %s exceeds the committed epoch %d", uint64(tok.Pos.ShardMapEpoch), subj, uint64(metaEpoch)))
 	}
 	if tok.Pos.CatalogVersion > metaVer {
-		return watermarkBarrier{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the requested min_watermark %d exceeds the committed catalog version %d", uint64(tok.Pos.CatalogVersion), uint64(metaVer)))
+		return watermarkBarrier{}, watermark.Pos{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the requested %s %d exceeds the committed catalog version %d", subj, uint64(tok.Pos.CatalogVersion), uint64(metaVer)))
 	}
 	currentEpoch := p.router.ShardMapEpoch()
 	committed, err := snapshots.ReadLSN(ctx, targetJournal)
 	if err != nil {
-		return watermarkBarrier{}, err
+		return watermarkBarrier{}, watermark.Pos{}, err
 	}
 	var minLSN logentry.LSN
 	switch {
 	case tok.Pos.ShardMapEpoch > currentEpoch:
-		return watermarkBarrier{}, dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("the shard map epoch %d of the node is behind epoch %d of min_watermark; send the request again once the shard map updates", uint64(currentEpoch), uint64(tok.Pos.ShardMapEpoch)))
+		return watermarkBarrier{}, watermark.Pos{}, dberr.NewMsg(reasons.LeaderUnavailable, dberr.Sprintf("the shard map epoch %d of the node is behind epoch %d of %s; send the request again once the shard map updates", uint64(currentEpoch), uint64(tok.Pos.ShardMapEpoch), subj))
 	case tok.Pos.ShardMapEpoch == currentEpoch:
 		if tok.Pos.LSN > committed {
-			return watermarkBarrier{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the LSN %d of min_watermark exceeds the committed LSN %d of the shard", uint64(tok.Pos.LSN), uint64(committed)))
+			return watermarkBarrier{}, watermark.Pos{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the LSN %d of %s exceeds the committed LSN %d of the shard", uint64(tok.Pos.LSN), subj, uint64(committed)))
 		}
 		minLSN = tok.Pos.LSN
 	default:
@@ -210,29 +224,29 @@ func enforceMinWatermark(ctx context.Context, p *Processor, targetID ids.ShardID
 		if ta, isTenant := p.sharedRefs.TenantAccess(); isTenant {
 			globalLSN, rerr := ta.Ref().ReadIndex(ctx)
 			if rerr != nil {
-				return watermarkBarrier{}, rerr
+				return watermarkBarrier{}, watermark.Pos{}, rerr
 			}
 			if refLSN > globalLSN {
-				return watermarkBarrier{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the reference LSN %d of min_watermark exceeds the committed Global Shard LSN %d", uint64(refLSN), uint64(globalLSN)))
+				return watermarkBarrier{}, watermark.Pos{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the reference LSN %d of %s exceeds the committed Global Shard LSN %d", uint64(refLSN), subj, uint64(globalLSN)))
 			}
 			if werr := ta.Ref().Wait(ctx, refLSN); werr != nil {
-				return watermarkBarrier{}, werr
+				return watermarkBarrier{}, watermark.Pos{}, werr
 			}
 			catchShards = append(catchShards, shardmap.GlobalID)
 		} else {
 			if refLSN > committed {
-				return watermarkBarrier{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the reference LSN %d of min_watermark exceeds the committed LSN %d of the shard", uint64(refLSN), uint64(committed)))
+				return watermarkBarrier{}, watermark.Pos{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the reference LSN %d of %s exceeds the committed LSN %d of the shard", uint64(refLSN), subj, uint64(committed)))
 			}
 			minLSN = max(minLSN, refLSN)
 		}
 	}
-	if err := p.router.CatchUpCatalogFor(ctx, logentry.LSN(tok.Pos.CatalogVersion), "min_watermark", catchShards...); err != nil {
-		return watermarkBarrier{}, err
+	if err := p.router.CatchUpCatalogFor(ctx, logentry.LSN(tok.Pos.CatalogVersion), subject, catchShards...); err != nil {
+		return watermarkBarrier{}, watermark.Pos{}, err
 	}
 	if hasRef {
 		if ta, isTenant := p.sharedRefs.TenantAccess(); isTenant {
 			if werr := ta.Ref().Wait(ctx, refLSN); werr != nil {
-				return watermarkBarrier{}, werr
+				return watermarkBarrier{}, watermark.Pos{}, werr
 			}
 		}
 	}
@@ -240,7 +254,7 @@ func enforceMinWatermark(ctx context.Context, p *Processor, targetID ids.ShardID
 		minLSN:    minLSN,
 		minCatVer: logentry.LSN(tok.Pos.CatalogVersion),
 		refLSN:    tok.Pos.RefLSN,
-	}, nil
+	}, tok.Pos, nil
 }
 
 func sharedHandleLSN(shared *snapshots.Handle) opt.Val[logentry.LSN] {

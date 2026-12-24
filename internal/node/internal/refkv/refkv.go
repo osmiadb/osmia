@@ -763,6 +763,12 @@ func (s Source) Check(snapshot logentry.LSN, reads []commitrequest.Range) (commi
 	return s.store.history.Check(snapshot, reads)
 }
 
+// CheckWatch checks watched SHARED-table reads taken at snapshot against the
+// projection's continuous-apply history and eviction floor.
+func (s *Store) CheckWatch(snapshot logentry.LSN, reads []commitrequest.Range) adjudicator.WatchHistoryResult {
+	return s.history.CheckWatch(snapshot, reads)
+}
+
 // CommitShared commits req on a Tenant Shard that read SHARED tables. It holds
 // the tenant's RefTicket across catchUp, history conflict checking, and commit
 // until the shard applies the committed entry (or the term/ctx ends).

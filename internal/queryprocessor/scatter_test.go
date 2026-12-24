@@ -206,6 +206,7 @@ func (r *multiRouter) Meta() Shard                         { return r.meta }
 func (r *multiRouter) Global() Shard                       { return r.global }
 func (r *multiRouter) DatabaseID() opt.Val[ids.DatabaseID] { return r.dbID }
 func (r *multiRouter) ShardMapEpoch() ids.ShardMapEpoch    { return r.placement.Epoch }
+func (r *multiRouter) Watches() (WatchRegistry, bool)      { return nil, false }
 
 func (r *multiRouter) DataShards() []Shard {
 	out := make([]Shard, len(r.dataShards))

@@ -40,6 +40,13 @@
 //     tightens writeDeadline if an earlier deadline is requested (for example
 //     Evict tightening a longer send timeout down to EvictWriteGrace) and
 //     never loosens an already-armed deadline or passes a past deadline.
+//   - Handler wraps each request's ResponseWriter in flushErrWriter so errors
+//     returned by FlushError (such as HTTP/2 write timeouts) are preserved
+//     even when callers invoke http.Flusher.Flush or
+//     http.ResponseController.Flush; Stream.TakeFlushErr returns and clears
+//     the joined recorded errors, joining ErrWriteDeadlineExceeded when a
+//     non-timeout flush error is taken while writeDeadline is armed and has
+//     elapsed.
 //   - Stream.kind holds the sealed *txState, *consumeState, *cloneState, or
 //     *watchState variant, keeping stopCause solely on *consumeState,
 //     *cloneState, and *watchState. Stream.BeginSend (and BeginSendWithTimeout)
@@ -317,13 +324,75 @@ func (s *Stream) EndSend(sendErr error) error {
 	return derr
 }
 
+// ErrWriteDeadlineExceeded marks a flush error taken at or after a stream's
+// armed write deadline when the transport error does not already report a
+// net.Error timeout.
+var ErrWriteDeadlineExceeded error = writeDeadlineExceededError{}
+
+type writeDeadlineExceededError struct{}
+
+func (writeDeadlineExceededError) Error() string   { return "write deadline exceeded" }
+func (writeDeadlineExceededError) Timeout() bool   { return true }
+func (writeDeadlineExceededError) Temporary() bool { return true }
+
+// TakeFlushErr returns and clears the joined FlushError values captured by
+// Handler's ResponseWriter wrapper for s's request. Callers invoke it before
+// EndSend clears writeDeadline: when a flush error was recorded, writeDeadline
+// is armed, and s.cs.now() has reached or passed that deadline without the
+// error already reporting a net.Error timeout, TakeFlushErr joins
+// ErrWriteDeadlineExceeded so transport stream-closed races at timeout are
+// attributed to the write deadline.
+func (s *Stream) TakeFlushErr() error {
+	if s.req == nil {
+		return nil
+	}
+	s.cs.mu.Lock()
+	err := s.req.flushErr
+	s.req.flushErr = nil
+	if err != nil && !isTimeoutError(err) {
+		if deadline, ok := s.writeDeadline.Get(); ok && !s.cs.now().Before(deadline) {
+			err = errors.Join(err, ErrWriteDeadlineExceeded)
+		}
+	}
+	s.cs.mu.Unlock()
+	return err
+}
+
+func isTimeoutError(err error) bool {
+	ne, ok := errors.AsType[net.Error](err)
+	return ok && ne.Timeout()
+}
+
 // request is a request in progress.
 type request struct {
 	// cancel ends the context of the request.
-	cancel context.CancelFunc
-	rc     *http.ResponseController
-	state  requestState
-	done   bool
+	cancel   context.CancelFunc
+	rc       *http.ResponseController
+	state    requestState
+	flushErr error
+	done     bool
+}
+
+type flushErrWriter struct {
+	http.ResponseWriter
+	cs  *Conns
+	req *request
+}
+
+func (w *flushErrWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *flushErrWriter) FlushError() error {
+	err := w.req.rc.Flush()
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		w.cs.mu.Lock()
+		w.req.flushErr = errors.Join(w.req.flushErr, err)
+		w.cs.mu.Unlock()
+	}
+	return err
+}
+
+func (w *flushErrWriter) Flush() {
+	_ = w.FlushError()
 }
 
 // The keys of the values that Conns puts in the contexts of a connection
@@ -385,7 +454,7 @@ func (cs *Conns) Handler(next http.Handler) http.Handler {
 		c, _ := ctx.Value(connKey{}).(net.Conn)
 		cs.add(c, req)
 		defer cs.remove(c, req)
-		next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, requestKey{}, req)))
+		next.ServeHTTP(&flushErrWriter{ResponseWriter: w, cs: cs, req: req}, r.WithContext(context.WithValue(ctx, requestKey{}, req)))
 	})
 }
 

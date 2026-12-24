@@ -16,6 +16,7 @@ const (
 	DeliveryExpiryHold     = "delivery_expiry_hold"
 	PromotionHold          = "promotion_hold"
 	DropSyncHold           = "drop_sync_hold"
+	WatchBeforeRegister    = "watch_before_register"
 
 	// The disk faults.
 	SyncStall          = "stall"

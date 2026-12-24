@@ -140,6 +140,13 @@ func (r *nodeRouter) ShardMapEpoch() ids.ShardMapEpoch {
 	return r.currentMap().Epoch
 }
 
+func (r *nodeRouter) Watches() (queryprocessor.WatchRegistry, bool) {
+	if r.node == nil || r.node.watches == nil {
+		return nil, false
+	}
+	return nodeWatchRegistry{n: r.node}, true
+}
+
 func (r *nodeRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, error) {
 	lsn, err := r.node.meta.log.ReadLSN(ctx)
 	if err != nil {

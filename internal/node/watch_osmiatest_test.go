@@ -8,14 +8,17 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -28,11 +31,14 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/watchreg"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -793,3 +799,326 @@ func TestNodeWatchSetMapAdvancesShardMapEpoch(t *testing.T) {
 		t.Fatalf("idle shard W_reg.ShardMapEpoch = %d, want %d", wIdle.ShardMapEpoch, nextEpoch)
 	}
 }
+
+func TestNodeRunWatchForcedGapCommitAndSharedOverflow(t *testing.T) {
+	n, p := openTestNode(t, clock.Real{})
+	tnA, _, _, _ := distinctShardTenants(t, p)
+
+	mustRun(t, p, tenant.Key{},
+		"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+		"CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED",
+		"CREATE TABLE items (tn tk_string, id INT64, qty INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
+	)
+	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 10)")
+	mustRun(t, p, tnA, "INSERT INTO items (id, qty) VALUES (1, 5)")
+
+	// Capture a local-only watermark (no RefLSN) for tnA.
+	var localOnlyWM string
+	qCtx := queryprocessor.WithWatermarkReport(t.Context(), func(w string) { localOnlyWM = w })
+	if err := p.Query(qCtx, tnA, "SELECT id, qty FROM items", nil, noopWatchRows{}); err != nil {
+		t.Fatalf("Query localOnly: %v", err)
+	}
+	if localOnlyWM == "" {
+		t.Fatal("expected non-empty local watermark")
+	}
+
+	noopAuth := func() (opt.Val[auth.LivePrincipal], error) {
+		return opt.None[auth.LivePrincipal](), nil
+	}
+
+	// Reading a SHARED table with an after_watermark lacking RefLSN emits WATCH_STATE_CHANGED via HistoryOverflow.
+	var overflowFrames []queryprocessor.WatchFrame
+	if err := queryprocessor.RunWatch(t.Context(), p, nil, queryprocessor.WatchRequest{
+		Tenant:         tnA,
+		SQL:            "SELECT id, lim FROM plans",
+		AfterWatermark: localOnlyWM,
+		Cap:            internalcap.MintLoopbackQuery(),
+		CheckLiveAuth:  noopAuth,
+		Send: func(f queryprocessor.WatchFrame) error {
+			overflowFrames = append(overflowFrames, f)
+			return nil
+		},
+	}); err != nil {
+		t.Fatalf("RunWatch shared missing RefLSN: %v", err)
+	}
+	if len(overflowFrames) != 1 || overflowFrames[0].State != queryprocessor.WatchStateChanged || overflowFrames[0].Watermark == "" {
+		t.Fatalf("shared missing RefLSN frames = %+v, want single WATCH_STATE_CHANGED", overflowFrames)
+	}
+
+	// Force a gap commit between Phase 1 q.Close() and RegisterProvisional using testport.Stall.
+	testport.SetFault(testport.Clock, testport.WatchBeforeRegister, true)
+	t.Cleanup(func() { testport.SetFault(testport.Clock, testport.WatchBeforeRegister, false) })
+
+	var (
+		mu     sync.Mutex
+		frames []queryprocessor.WatchFrame
+	)
+	w := testworkers.Start(1, func(int) error {
+		return queryprocessor.RunWatch(t.Context(), p, nil, queryprocessor.WatchRequest{
+			Tenant:        tnA,
+			SQL:           "SELECT id, qty FROM items",
+			Cap:           internalcap.MintLoopbackQuery(),
+			CheckLiveAuth: noopAuth,
+			Send: func(f queryprocessor.WatchFrame) error {
+				mu.Lock()
+				frames = append(frames, f)
+				mu.Unlock()
+				if f.State == queryprocessor.WatchStateWatching {
+					return errors.New("unexpected WATCH_STATE_WATCHING across local gap commit")
+				}
+				return nil
+			},
+		})
+	})
+	for testport.Stalled(testport.Clock, testport.WatchBeforeRegister) < 1 {
+		runtime.Gosched()
+	}
+	// Commit a mutation strictly inside the (q.Close(), RegisterProvisional) gap.
+	mustRun(t, p, tnA, "INSERT INTO items (id, qty) VALUES (2, 99)")
+	testport.SetFault(testport.Clock, testport.WatchBeforeRegister, false)
+	if err := w.Wait(); err != nil {
+		t.Fatalf("RunWatch across forced gap: %v", err)
+	}
+	mu.Lock()
+	localFrames := append([]queryprocessor.WatchFrame(nil), frames...)
+	mu.Unlock()
+	if len(localFrames) != 1 || localFrames[0].State != queryprocessor.WatchStateChanged || localFrames[0].Watermark == "" {
+		t.Fatalf("forced gap commit frames = %+v, want single WATCH_STATE_CHANGED without WATCHING", localFrames)
+	}
+	if got := n.watches.MetricsSnapshot().Shards; len(got) == 0 {
+		t.Fatal("expected watch metrics shards")
+	}
+
+	// Verify nodeWatchRegistry.RecordEvent increments osmia_watch_events_total{outcome="changed"}.
+	var changedCount uint64
+	for _, ev := range n.watches.MetricsSnapshot().Events {
+		if ev.Outcome == metrics.WatchOutcomeChanged {
+			changedCount += ev.Count
+		}
+	}
+	if changedCount != 1 {
+		t.Fatalf("osmia_watch_events_total{outcome=changed} = %d, want 1", changedCount)
+	}
+
+	// Force a gap commit on a SHARED table (Global Shard) between Phase 1 q.Close()
+	// and RegisterProvisional so evaluateWatchGap relies on CheckRefHistory.
+	testport.SetFault(testport.Clock, testport.WatchBeforeRegister, true)
+	var sharedFrames []queryprocessor.WatchFrame
+	wShared := testworkers.Start(1, func(int) error {
+		return queryprocessor.RunWatch(t.Context(), p, nil, queryprocessor.WatchRequest{
+			Tenant:        tnA,
+			SQL:           "SELECT id, lim FROM plans",
+			Cap:           internalcap.MintLoopbackQuery(),
+			CheckLiveAuth: noopAuth,
+			Send: func(f queryprocessor.WatchFrame) error {
+				mu.Lock()
+				sharedFrames = append(sharedFrames, f)
+				mu.Unlock()
+				if f.State == queryprocessor.WatchStateWatching {
+					return errors.New("unexpected WATCH_STATE_WATCHING across SHARED gap commit")
+				}
+				return nil
+			},
+		})
+	})
+	for testport.Stalled(testport.Clock, testport.WatchBeforeRegister) < 1 {
+		runtime.Gosched()
+	}
+	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (2, 20)")
+	testport.SetFault(testport.Clock, testport.WatchBeforeRegister, false)
+	if err := wShared.Wait(); err != nil {
+		t.Fatalf("RunWatch across forced SHARED gap: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sharedFrames) != 1 || sharedFrames[0].State != queryprocessor.WatchStateChanged || sharedFrames[0].Watermark == "" {
+		t.Fatalf("forced SHARED gap commit frames = %+v, want single WATCH_STATE_CHANGED without WATCHING", sharedFrames)
+	}
+}
+
+func TestNodeRunWatchAuthRecheckAtLeastPosCatalogVersion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vc := clock.NewVirtual(clock.Real{})
+		ex := backgroundtest.New(t, vc)
+		h, _, codes := testHalter()
+		n, err := Open(Options{
+			FS:          vfs.NewMem(),
+			Dir:         "mem",
+			Clock:       vc,
+			Executor:    ex,
+			AuthEnabled: true,
+			Stop:        h.Stop,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := n.Close(context.Background(), false); cerr != nil {
+				t.Errorf("Close: %v", cerr)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes)
+			}
+		}()
+		lead, err := n.Lead(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.BootstrapAdmin(t.Context(), opt.None[fencetoken.StaticDigest]()); err != nil {
+			t.Fatal(err)
+		}
+		tnA, _, _, _ := distinctShardTenants(t, lead)
+		_, hexTok := newTokenHex(t)
+		if _, _, err := lead.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{
+			{SQL: "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"},
+			{SQL: "CREATE TABLE t1 (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"},
+			{SQL: "CREATE TABLE t2 (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"},
+			{SQL: "CREATE ROLE watcher"},
+			{SQL: "GRANT ANY TENANT ON TENANT TYPE tk_string TO watcher"},
+			{SQL: "GRANT SELECT ON TABLE public.t1 TO watcher"},
+			{SQL: "GRANT SELECT ON TABLE public.t2 TO watcher"},
+			{SQL: "CREATE TOKEN w_tok WITH (role = 'watcher', sha256 = '" + hexTok + "')"},
+		}, nil, nil); err != nil {
+			t.Fatalf("setup ExecuteCatalogTx: %v", err)
+		}
+		tokID := findTokenIDByName(t, n, "w_tok")
+		snapBefore, ok := n.AuthSnapshot()
+		if !ok {
+			t.Fatal("missing AuthSnapshot after setup")
+		}
+		ent, ok := snapBefore.TokenByID(tokID)
+		if !ok {
+			t.Fatal("missing w_tok in AuthSnapshot")
+		}
+		cred, err := authz.NewStaticTokenCredential(tokID, ent.Name, ent.Generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		principal, err := authz.NewPrincipal(authz.PrincipalSpec{
+			Credential: opt.Some(cred),
+			Scope:      authz.UnboundScope(),
+			Roles:      []authz.RoleName{ent.Role},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lpBefore, af := auth.VerifyLiveCredential(principal, vc.Now(), snapBefore)
+		if af != nil {
+			t.Fatal(af)
+		}
+		qc, err := auth.AuthorizeQuery(lpBefore, tnA)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Start Watch reading t1 and t2; CheckLiveAuth reads n.AuthSnapshot()
+		// (matching server/watch.go), which lags while Meta is paused inside
+		// beforeDetachInvalid.
+		watching := make(chan struct{})
+		watchErrCh := make(chan error, 1)
+		var (
+			mu     sync.Mutex
+			frames []queryprocessor.WatchFrame
+		)
+		wWatch := testworkers.Start(1, func(int) error {
+			err := queryprocessor.RunWatch(t.Context(), lead, nil, queryprocessor.WatchRequest{
+				Tenant: tnA,
+				SQL:    "SELECT t1.id FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id)",
+				Cap:    qc,
+				CheckLiveAuth: func() (opt.Val[auth.LivePrincipal], error) {
+					snap, has := n.AuthSnapshot()
+					if !has {
+						return opt.None[auth.LivePrincipal](), dberr.New(reasons.LeaderUnavailable, "auth snapshot missing")
+					}
+					lp, af := auth.VerifyLiveCredential(principal, vc.Now(), snap)
+					if af != nil {
+						return opt.None[auth.LivePrincipal](), af
+					}
+					return opt.Some(lp), nil
+				},
+				Send: func(f queryprocessor.WatchFrame) error {
+					mu.Lock()
+					frames = append(frames, f)
+					mu.Unlock()
+					if f.State == queryprocessor.WatchStateWatching {
+						close(watching)
+					}
+					return nil
+				},
+			})
+			watchErrCh <- err
+			return nil
+		})
+		<-watching
+
+		// Hold Meta inside beforeDetachInvalid after committing REVOKE SELECT
+		// on t2 + ALTER TABLE t1 ADD COLUMN extra INT64 in one catalog tx.
+		entered := make(chan logentry.LSN, 1)
+		release := make(chan struct{})
+		once := false
+		hook := func(sh *shardUnit, lsn logentry.LSN) {
+			if sh == n.meta && !once {
+				once = true
+				entered <- lsn
+				<-release
+			}
+		}
+		n.hooks.beforeDetachInvalid.Store(&hook)
+		defer n.hooks.beforeDetachInvalid.Store(nil)
+
+		catDone := make(chan error, 1)
+		wCat := testworkers.Start(1, func(int) error {
+			_, _, err := lead.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{
+				{SQL: "REVOKE SELECT ON TABLE public.t2 FROM watcher"},
+				{SQL: "ALTER TABLE public.t1 ADD COLUMN extra INT64 DEFAULT 0"},
+			}, nil, nil)
+			catDone <- err
+			if err != nil {
+				select {
+				case entered <- 0:
+				default:
+				}
+			}
+			return nil
+		})
+		if lsn := <-entered; lsn == 0 {
+			t.Fatalf("ExecuteCatalogTx exited before beforeDetachInvalid: %v", <-catDone)
+		}
+
+		// A tenant query syncs the tenant shard to catalog version V (reading
+		// Meta's Views, not notifyMetaCatalog) and wakes the Watch at V while
+		// n.AuthSnapshot() is still stuck at V-1.
+		if err := lead.Query(t.Context(), tnA, "SELECT id FROM t1", nil, noopWatchRows{}); err != nil {
+			close(release)
+			t.Fatalf("tenant Query syncing catalog V: %v", err)
+		}
+
+		watchErr := <-watchErrCh
+		close(release)
+		if err := <-catDone; err != nil {
+			t.Fatalf("ExecuteCatalogTx: %v", err)
+		}
+		if err := wCat.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if err := wWatch.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		de, ok := errors.AsType[*dberr.Error](watchErr)
+		if !ok || de.Reason() != reasons.PermissionDenied {
+			t.Fatalf("RunWatch err = %v (frames=%+v), want PERMISSION_DENIED", watchErr, frames)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, f := range frames {
+			if f.State == queryprocessor.WatchStateChanged {
+				t.Fatalf("emitted WATCH_STATE_CHANGED despite REVOKE in same catalog tx: %+v", frames)
+			}
+		}
+	})
+}
+
+type noopWatchRows struct{}
+
+func (noopWatchRows) Columns([]queryprocessor.Column) error { return nil }
+func (noopWatchRows) Row([]types.Value) error               { return nil }

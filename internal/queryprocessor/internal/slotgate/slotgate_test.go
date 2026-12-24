@@ -22,13 +22,16 @@ func TestBeginEndLimitAndMetrics(t *testing.T) {
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.ServerBusy {
 		t.Fatalf("Begin at MaxInProgress = %v, want SERVER_BUSY", err)
 	}
-	if _, err := g.BeginSlot(); err == nil {
-		t.Fatal("BeginSlot at MaxInProgress must fail")
+	if _, err := g.BeginSlot(Counted); err == nil {
+		t.Fatal("BeginSlot(Counted) at MaxInProgress must fail")
+	}
+	if _, err := g.BeginSlot(0); err == nil {
+		t.Fatal("BeginSlot(0) must fail")
 	}
 	g.End(KindBatch)
-	release, err := g.BeginSlot()
+	release, err := g.BeginSlot(Counted)
 	if err != nil {
-		t.Fatalf("BeginSlot after End = %v", err)
+		t.Fatalf("BeginSlot(Counted) after End = %v", err)
 	}
 	if counts[KindBatch] != MaxInProgress-1 {
 		t.Fatalf("counts[KindBatch] = %d, want %d", counts[KindBatch], MaxInProgress-1)
@@ -42,7 +45,7 @@ func TestBeginEndLimitAndMetrics(t *testing.T) {
 	}
 }
 
-func TestBeginBypassIgnoresLimitAndMetricsButHonorsDrain(t *testing.T) {
+func TestBeginSlotBypassIgnoresLimitAndMetricsButHonorsDrain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		calls := 0
 		counts := map[Kind]int{}
@@ -56,8 +59,9 @@ func TestBeginBypassIgnoresLimitAndMetricsButHonorsDrain(t *testing.T) {
 			}
 		}
 		callsBefore := calls
-		if err := g.BeginBypass(); err != nil {
-			t.Fatalf("BeginBypass below MaxInProgress = %v", err)
+		release1, err := g.BeginSlot(Bypass)
+		if err != nil {
+			t.Fatalf("BeginSlot(Bypass) below MaxInProgress = %v", err)
 		}
 		if err := g.Begin(KindBatch); err != nil {
 			t.Fatalf("Begin final counted slot while bypass active = %v", err)
@@ -66,25 +70,27 @@ func TestBeginBypassIgnoresLimitAndMetricsButHonorsDrain(t *testing.T) {
 			t.Fatal("Begin at MaxInProgress must fail")
 		}
 		callsAtFull := calls
-		if err := g.BeginBypass(); err != nil {
-			t.Fatalf("BeginBypass at MaxInProgress = %v", err)
+		release2, err := g.BeginSlot(Bypass)
+		if err != nil {
+			t.Fatalf("BeginSlot(Bypass) at MaxInProgress = %v", err)
 		}
 		if calls != callsAtFull || callsAtFull != callsBefore+1 {
-			t.Fatalf("BeginBypass changed metrics callbacks: before=%d atFull=%d after=%d", callsBefore, callsAtFull, calls)
+			t.Fatalf("BeginSlot(Bypass) changed metrics callbacks: before=%d atFull=%d after=%d", callsBefore, callsAtFull, calls)
 		}
 		if counts[KindBatch] != MaxInProgress || counts[KindQuery] != 0 {
 			t.Fatalf("counts = %v, want batch=%d query=0", counts, MaxInProgress)
 		}
-		g.EndBypass()
-		g.EndBypass()
+		release1()
+		release2()
 		for range MaxInProgress {
 			g.End(KindBatch)
 		}
 
-		// With only a bypass slot active, WaitDrain blocks until EndBypass and
-		// rejects subsequent BeginBypass calls with LEADER_UNAVAILABLE.
-		if err := g.BeginBypass(); err != nil {
-			t.Fatalf("BeginBypass before drain = %v", err)
+		// With only a bypass slot active, WaitDrain blocks until release and
+		// rejects subsequent BeginSlot(Bypass) calls with LEADER_UNAVAILABLE.
+		releaseDrain, err := g.BeginSlot(Bypass)
+		if err != nil {
+			t.Fatalf("BeginSlot(Bypass) before drain = %v", err)
 		}
 		done := make(chan error, 1)
 		go func() { done <- g.WaitDrain(t.Context()) }()
@@ -92,13 +98,13 @@ func TestBeginBypassIgnoresLimitAndMetricsButHonorsDrain(t *testing.T) {
 		if len(done) != 0 {
 			t.Fatal("WaitDrain returned while a bypass slot is active")
 		}
-		err := g.BeginBypass()
+		_, err = g.BeginSlot(Bypass)
 		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.LeaderUnavailable {
-			t.Fatalf("BeginBypass while draining = %v, want LEADER_UNAVAILABLE", err)
+			t.Fatalf("BeginSlot(Bypass) while draining = %v, want LEADER_UNAVAILABLE", err)
 		}
-		g.EndBypass()
+		releaseDrain()
 		if err := <-done; err != nil {
-			t.Fatalf("WaitDrain after EndBypass = %v, want nil", err)
+			t.Fatalf("WaitDrain after release = %v, want nil", err)
 		}
 	})
 }

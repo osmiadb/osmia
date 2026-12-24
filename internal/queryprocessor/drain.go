@@ -1,22 +1,27 @@
 package queryprocessor
 
-import "context"
+import (
+	"context"
 
-// BeginSlot acquires one in-flight transaction or query slot on p without
-// changing osmia_queries_active, for top-level MultiView queries that borrow
-// slots on target shards.
-func (p *Processor) BeginSlot() (func(), error) {
-	return p.slots.BeginSlot()
-}
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
+)
 
-// BeginBypassSlot acquires one diagnostic in-flight slot on p that bypasses
-// slotgate.MaxInProgress and leaves osmia_queries_active unchanged, while
-// still honoring drain.
-func BeginBypassSlot(p *Processor) (func(), error) {
-	if err := p.slots.BeginBypass(); err != nil {
-		return nil, err
-	}
-	return p.slots.EndBypass, nil
+// SlotAdmission selects whether an acquired in-flight slot counts against
+// slotgate.MaxInProgress or bypasses it while still honoring drain.
+type SlotAdmission = slotgate.Admission
+
+const (
+	// SlotCounted counts the slot against slotgate.MaxInProgress.
+	SlotCounted = slotgate.Counted
+	// SlotBypass bypasses slotgate.MaxInProgress while still honoring drain.
+	SlotBypass = slotgate.Bypass
+)
+
+// BeginSlot acquires one in-flight transaction or query slot on p using mode
+// without changing osmia_queries_active, for top-level MultiView queries that
+// borrow slots on target shards.
+func (p *Processor) BeginSlot(mode SlotAdmission) (func(), error) {
+	return p.slots.BeginSlot(mode)
 }
 
 func (p *Processor) allShardProcessors() []*Processor {

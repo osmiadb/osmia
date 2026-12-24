@@ -69,31 +69,33 @@ func (s *instrumentedShard) Journal() Journal              { return s.log }
 func (s *instrumentedShard) LeaderTime() time.Time         { return s.clock.Now() }
 func (s *instrumentedShard) Processor() (*Processor, bool) { return nil, false }
 
-func (s *instrumentedShard) BeginInFlight() (func(), error) {
-	s.inFlightCalls.Add(1)
-	if s.stopped.Load() {
-		return nil, dberr.New(reasons.LeaderUnavailable, "the shard leader is unavailable")
-	}
-	limit := s.inFlightMax.Load()
-	for {
-		cur := s.inFlight.Load()
-		if limit > 0 && cur >= limit {
-			return nil, dberr.New(reasons.ServerBusy, "the shard is busy",
-				dberr.Field(reasons.MetadataLimit, "transactions_in_progress"))
+func (s *instrumentedShard) BeginInFlight(mode SlotAdmission) (func(), error) {
+	switch mode {
+	case SlotBypass:
+		s.bypassCalls.Add(1)
+		if s.stopped.Load() {
+			return nil, dberr.New(reasons.LeaderUnavailable, "the shard leader is unavailable")
 		}
-		if s.inFlight.CompareAndSwap(cur, cur+1) {
-			return func() { s.inFlight.Add(-1) }, nil
+		s.bypassInFlight.Add(1)
+		return func() { s.bypassInFlight.Add(-1) }, nil
+	case SlotCounted:
+		s.inFlightCalls.Add(1)
+		if s.stopped.Load() {
+			return nil, dberr.New(reasons.LeaderUnavailable, "the shard leader is unavailable")
+		}
+		limit := s.inFlightMax.Load()
+		for {
+			cur := s.inFlight.Load()
+			if limit > 0 && cur >= limit {
+				return nil, dberr.New(reasons.ServerBusy, "the shard is busy",
+					dberr.Field(reasons.MetadataLimit, "transactions_in_progress"))
+			}
+			if s.inFlight.CompareAndSwap(cur, cur+1) {
+				return func() { s.inFlight.Add(-1) }, nil
+			}
 		}
 	}
-}
-
-func (s *instrumentedShard) BeginBypass() (func(), error) {
-	s.bypassCalls.Add(1)
-	if s.stopped.Load() {
-		return nil, dberr.New(reasons.LeaderUnavailable, "the shard leader is unavailable")
-	}
-	s.bypassInFlight.Add(1)
-	return func() { s.bypassInFlight.Add(-1) }, nil
+	return nil, dberr.Internal(errors.New("invalid slot admission mode"))
 }
 
 func (s *instrumentedShard) resetCounters() {
@@ -964,7 +966,7 @@ func TestMultiViewMetricsAndInFlightSlots(t *testing.T) {
 	// SERVER_BUSY on shard_4 rejects TENANT KEY query and releases sibling slots,
 	// while a shared-only query (not touching shard_4) still succeeds.
 	e.router.byID["shard_4"].inFlightMax.Store(1)
-	releaseBusy, err := e.router.byID["shard_4"].BeginInFlight()
+	releaseBusy, err := e.router.byID["shard_4"].BeginInFlight(SlotCounted)
 	if err != nil {
 		t.Fatal(err)
 	}

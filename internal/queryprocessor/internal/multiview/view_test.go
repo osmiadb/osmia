@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 )
@@ -74,8 +75,7 @@ func (s openTestShard) ID() ids.ShardID                         { return s.id }
 func (s openTestShard) Storage() snapshots.Storage              { return s.storage }
 func (s openTestShard) Journal() snapshots.Journal              { return s.journal }
 func (s openTestShard) LeaderTime() time.Time                   { return time.Unix(10, 0) }
-func (s openTestShard) BeginInFlight() (func(), error)          { return func() {}, nil }
-func (s openTestShard) BeginBypass() (func(), error)            { return func() {}, nil }
+func (s openTestShard) BeginInFlight(slotgate.Admission) (func(), error) { return func() {}, nil }
 func (s openTestShard) Snapshots() (*snapshots.Registry, bool)  { return nil, false }
 func (s openTestShard) WaitAllRefTickets(context.Context) error { return nil }
 
@@ -92,7 +92,7 @@ func TestOpenShardsParallelFirstNonCancelErrorWins(t *testing.T) {
 		storage: &failingOpenStorage{viewErr: errors.New("storage stopped on shard 1")},
 		journal: openTestJournal{},
 	}
-	snaps, err := openShardsParallel(t.Context(), []Shard{sh0, sh1}, false)
+	snaps, err := openShardsParallel(t.Context(), []Shard{sh0, sh1}, slotgate.Counted)
 	if snaps != nil {
 		t.Fatalf("openShardsParallel returned snapshots on failure: %v", snaps)
 	}
@@ -166,19 +166,22 @@ func (s *bypassTrackingShard) Snapshots() (*snapshots.Registry, bool) {
 	return nil, false
 }
 func (s *bypassTrackingShard) WaitAllRefTickets(context.Context) error { return nil }
-func (s *bypassTrackingShard) BeginInFlight() (func(), error) {
-	s.inFlightCalled++
-	if s.busyInFlight {
-		return nil, dberr.New(reasons.ServerBusy, "busy")
+func (s *bypassTrackingShard) BeginInFlight(mode slotgate.Admission) (func(), error) {
+	switch mode {
+	case slotgate.Bypass:
+		s.bypassCalled++
+		return func() {}, nil
+	case slotgate.Counted:
+		s.inFlightCalled++
+		if s.busyInFlight {
+			return nil, dberr.New(reasons.ServerBusy, "busy")
+		}
+		return func() {}, nil
 	}
-	return func() {}, nil
-}
-func (s *bypassTrackingShard) BeginBypass() (func(), error) {
-	s.bypassCalled++
-	return func() {}, nil
+	return nil, dberr.Internal(errors.New("invalid admission mode"))
 }
 
-func TestOpenShardsBypassUsesBeginBypassOnMetaGlobalAndDataShards(t *testing.T) {
+func TestOpenShardsAdmissionOnMetaGlobalAndDataShards(t *testing.T) {
 	newShard := func(id ids.ShardID) *bypassTrackingShard {
 		return &bypassTrackingShard{
 			id:           id,
@@ -191,14 +194,14 @@ func TestOpenShardsBypassUsesBeginBypassOnMetaGlobalAndDataShards(t *testing.T) 
 	global := newShard("global")
 	data := newShard("shard_1")
 
-	sn, err := openShardSnapshot(t.Context(), meta, true)
+	sn, err := openShardSnapshot(t.Context(), meta, slotgate.Bypass)
 	if err != nil {
-		t.Fatalf("openShardSnapshot(meta, bypass=true) = %v, want nil", err)
+		t.Fatalf("openShardSnapshot(meta, Bypass) = %v, want nil", err)
 	}
 	sn.CloseView(nil)
-	snaps, err := openShardsParallel(t.Context(), []Shard{global, data}, true)
+	snaps, err := openShardsParallel(t.Context(), []Shard{global, data}, slotgate.Bypass)
 	if err != nil {
-		t.Fatalf("openShardsParallel(bypass=true) = %v, want nil", err)
+		t.Fatalf("openShardsParallel(Bypass) = %v, want nil", err)
 	}
 	for _, s := range snaps {
 		s.CloseView(nil)
@@ -208,14 +211,14 @@ func TestOpenShardsBypassUsesBeginBypassOnMetaGlobalAndDataShards(t *testing.T) 
 			t.Errorf("shard %s: bypass=%d inFlight=%d, want 1, 0", sh.id, sh.bypassCalled, sh.inFlightCalled)
 		}
 	}
-	if _, err := openShardSnapshot(t.Context(), meta, false); err == nil {
-		t.Fatal("openShardSnapshot(meta, bypass=false) succeeded with busy shard")
+	if _, err := openShardSnapshot(t.Context(), meta, slotgate.Counted); err == nil {
+		t.Fatal("openShardSnapshot(meta, Counted) succeeded with busy shard")
 	} else if dbe, ok := errors.AsType[*dberr.Error](err); !ok || dbe.Reason() != reasons.ServerBusy {
-		t.Fatalf("openShardSnapshot(meta, bypass=false) = %v, want SERVER_BUSY", err)
+		t.Fatalf("openShardSnapshot(meta, Counted) = %v, want SERVER_BUSY", err)
 	}
-	if _, err := openShardsParallel(t.Context(), []Shard{global, data}, false); err == nil {
-		t.Fatal("openShardsParallel(bypass=false) succeeded with busy shards")
+	if _, err := openShardsParallel(t.Context(), []Shard{global, data}, slotgate.Counted); err == nil {
+		t.Fatal("openShardsParallel(Counted) succeeded with busy shards")
 	} else if dbe, ok := errors.AsType[*dberr.Error](err); !ok || dbe.Reason() != reasons.ServerBusy {
-		t.Fatalf("openShardsParallel(bypass=false) = %v, want SERVER_BUSY", err)
+		t.Fatalf("openShardsParallel(Counted) = %v, want SERVER_BUSY", err)
 	}
 }

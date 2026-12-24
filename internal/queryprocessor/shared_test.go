@@ -106,8 +106,9 @@ func (e twoShardEntry) Storage() Storage               { return e.proc.storage }
 func (e twoShardEntry) Journal() Journal               { return e.proc.journal }
 func (e twoShardEntry) LeaderTime() time.Time          { return e.proc.adj.LeaderTime() }
 func (e twoShardEntry) Processor() (*Processor, bool)  { return e.proc, e.proc != nil }
-func (e twoShardEntry) BeginInFlight() (func(), error) { return e.proc.BeginSlot() }
-func (e twoShardEntry) BeginBypass() (func(), error)   { return BeginBypassSlot(e.proc) }
+func (e twoShardEntry) BeginInFlight(mode SlotAdmission) (func(), error) {
+	return e.proc.BeginSlot(mode)
+}
 
 func (r *twoShardRouter) Meta() Shard         { return r.global }
 func (r *twoShardRouter) Global() Shard       { return r.global }

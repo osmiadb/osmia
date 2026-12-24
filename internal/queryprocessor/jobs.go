@@ -175,10 +175,11 @@ func (p *Processor) ControlJob(ctx context.Context, tn tenant.Key, fence fenceto
 		}
 		targetShard = sh.ID()
 	}
-	if err := p.slots.BeginBypass(); err != nil {
+	release, err := p.slots.BeginSlot(slotgate.Bypass)
+	if err != nil {
 		return err
 	}
-	defer p.slots.EndBypass()
+	defer release()
 	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
 		return err
 	}

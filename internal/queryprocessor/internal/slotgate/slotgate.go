@@ -4,16 +4,15 @@
 // # Invariants
 //
 //   - Gate.counted equals the sum of all per-kind counts in Gate.kinds plus the
-//     number of active anonymous slots acquired via BeginSlot.
+//     number of active anonymous slots acquired via BeginSlot(Counted).
 //   - Gate.bypass equals the number of active bypass slots acquired via
-//     BeginBypass.
+//     BeginSlot(Bypass).
 //   - Once StartDrain or WaitDrain runs, draining remains true permanently and
-//     every subsequent Begin, BeginSlot, or BeginBypass fails with
-//     LEADER_UNAVAILABLE without changing counted, bypass, or kinds.
+//     every subsequent Begin or BeginSlot fails with LEADER_UNAVAILABLE
+//     without changing counted, bypass, or kinds.
 //   - counted never exceeds MaxInProgress; bypass is not bounded by
 //     MaxInProgress and never changes kinds or invokes onInProgress. A failed
-//     Begin, BeginSlot, or BeginBypass changes no state and invokes no
-//     callback.
+//     Begin or BeginSlot changes no state and invokes no callback.
 //   - WaitDrain returns nil only after draining is true and both counted and
 //     bypass reach 0.
 //   - Gate.onInProgress is non-nil (enforced as a constructor precondition of
@@ -32,6 +31,18 @@ import (
 // MaxInProgress is the limit of the transactions and the queries in progress,
 // for one shard. One is in progress from Begin to End.
 const MaxInProgress = 1000
+
+// Admission selects whether an acquired anonymous slot counts against
+// MaxInProgress or bypasses it while still honoring drain.
+type Admission uint8
+
+const (
+	// Counted acquires an anonymous slot counted against MaxInProgress.
+	Counted Admission = iota + 1
+	// Bypass acquires a diagnostic or job-control slot that bypasses
+	// MaxInProgress while still honoring drain.
+	Bypass
+)
 
 // Kind identifies the category of an in-flight transaction or query counted by
 // Gate.
@@ -104,47 +115,42 @@ func (g *Gate) End(kind Kind) {
 	g.notifyIdleLocked()
 }
 
-// BeginSlot acquires one in-flight slot without changing per-kind active
-// metrics, for queries that borrow slots on target shards.
-func (g *Gate) BeginSlot() (func(), error) {
+// BeginSlot acquires one anonymous in-flight slot using mode without changing
+// per-kind active metrics. Counted slots enforce MaxInProgress; Bypass slots
+// ignore MaxInProgress. Both fail with LEADER_UNAVAILABLE once drain starts
+// and block WaitDrain until the returned release function runs.
+func (g *Gate) BeginSlot(mode Admission) (func(), error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if err := g.admitLocked(); err != nil {
-		return nil, err
+	switch mode {
+	case Counted:
+		if err := g.admitLocked(); err != nil {
+			return nil, err
+		}
+		g.counted++
+		return func() {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			g.counted--
+			g.notifyIdleLocked()
+		}, nil
+	case Bypass:
+		if g.draining {
+			return nil, dberr.New(reasons.LeaderUnavailable, "the server is stopping, and starts no new transaction or query")
+		}
+		g.bypass++
+		return func() {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			g.bypass--
+			g.notifyIdleLocked()
+		}, nil
 	}
-	g.counted++
-	return func() {
-		g.mu.Lock()
-		defer g.mu.Unlock()
-		g.counted--
-		g.notifyIdleLocked()
-	}, nil
+	return nil, dberr.Internal(fmt.Errorf("invalid slotgate admission mode %d", mode))
 }
 
-// BeginBypass acquires one diagnostic or job-control slot that bypasses
-// MaxInProgress and never changes per-kind active metrics, while still
-// failing with LEADER_UNAVAILABLE once drain starts and blocking WaitDrain
-// until EndBypass runs.
-func (g *Gate) BeginBypass() error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.draining {
-		return dberr.New(reasons.LeaderUnavailable, "the server is stopping, and starts no new transaction or query")
-	}
-	g.bypass++
-	return nil
-}
-
-// EndBypass releases one slot acquired with BeginBypass.
-func (g *Gate) EndBypass() {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.bypass--
-	g.notifyIdleLocked()
-}
-
-// StartDrain marks the gate draining so subsequent Begin, BeginSlot, and
-// BeginBypass calls fail with LEADER_UNAVAILABLE.
+// StartDrain marks the gate draining so subsequent Begin and BeginSlot calls
+// fail with LEADER_UNAVAILABLE.
 func (g *Gate) StartDrain() {
 	g.mu.Lock()
 	g.draining = true

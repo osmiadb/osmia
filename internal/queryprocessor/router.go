@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -39,8 +40,7 @@ type Shard interface {
 	Storage() Storage
 	Journal() Journal
 	LeaderTime() time.Time
-	BeginInFlight() (release func(), err error)
-	BeginBypass() (release func(), err error)
+	BeginInFlight(mode SlotAdmission) (release func(), err error)
 	Processor() (*Processor, bool)
 }
 
@@ -81,13 +81,12 @@ type singleShard struct {
 	reader *reader
 }
 
-func (s singleShard) ID() ids.ShardID                { return shardmap.GlobalID }
-func (s singleShard) Storage() Storage               { return s.reader.storage }
-func (s singleShard) Journal() Journal               { return s.reader.journal }
-func (s singleShard) LeaderTime() time.Time          { return s.reader.now() }
-func (s singleShard) BeginInFlight() (func(), error) { return func() {}, nil }
-func (s singleShard) BeginBypass() (func(), error)   { return func() {}, nil }
-func (s singleShard) Processor() (*Processor, bool)  { return nil, false }
+func (s singleShard) ID() ids.ShardID                        { return shardmap.GlobalID }
+func (s singleShard) Storage() Storage                       { return s.reader.storage }
+func (s singleShard) Journal() Journal                       { return s.reader.journal }
+func (s singleShard) LeaderTime() time.Time                  { return s.reader.now() }
+func (s singleShard) BeginInFlight(SlotAdmission) (func(), error) { return func() {}, nil }
+func (s singleShard) Processor() (*Processor, bool)          { return nil, false }
 
 type singleShardRouter struct {
 	shard singleShard
@@ -138,12 +137,13 @@ func (singleShardRouter) DropOutbox(context.Context, OutboxDrop) ([]ShardDiscard
 // to internal/multiview.
 type mvShardAdapter struct{ sh Shard }
 
-func (a mvShardAdapter) ID() ids.ShardID                { return a.sh.ID() }
-func (a mvShardAdapter) Storage() snapshots.Storage     { return a.sh.Storage() }
-func (a mvShardAdapter) Journal() snapshots.Journal     { return a.sh.Journal() }
-func (a mvShardAdapter) LeaderTime() time.Time          { return a.sh.LeaderTime() }
-func (a mvShardAdapter) BeginInFlight() (func(), error) { return a.sh.BeginInFlight() }
-func (a mvShardAdapter) BeginBypass() (func(), error)   { return a.sh.BeginBypass() }
+func (a mvShardAdapter) ID() ids.ShardID            { return a.sh.ID() }
+func (a mvShardAdapter) Storage() snapshots.Storage { return a.sh.Storage() }
+func (a mvShardAdapter) Journal() snapshots.Journal { return a.sh.Journal() }
+func (a mvShardAdapter) LeaderTime() time.Time      { return a.sh.LeaderTime() }
+func (a mvShardAdapter) BeginInFlight(mode slotgate.Admission) (func(), error) {
+	return a.sh.BeginInFlight(mode)
+}
 func (a mvShardAdapter) Snapshots() (*snapshots.Registry, bool) {
 	sp, ok := a.sh.Processor()
 	if !ok {

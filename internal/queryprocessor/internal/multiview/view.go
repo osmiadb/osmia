@@ -29,6 +29,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -41,8 +42,7 @@ type Shard interface {
 	Storage() snapshots.Storage
 	Journal() snapshots.Journal
 	LeaderTime() time.Time
-	BeginInFlight() (release func(), err error)
-	BeginBypass() (release func(), err error)
+	BeginInFlight(mode slotgate.Admission) (release func(), err error)
 	Snapshots() (*snapshots.Registry, bool)
 	WaitAllRefTickets(ctx context.Context) error
 }
@@ -184,19 +184,10 @@ func (s *shardSnap) closeLocked(err error) {
 	s.err = err
 }
 
-// openShardSnapshot acquires an in-flight slot on sh (bypassing MaxInProgress
-// when bypassSlot is true), confirms leadership, waits for the applied LSN,
-// and opens a snapshot view.
-func openShardSnapshot(ctx context.Context, sh Shard, bypassSlot bool) (*shardSnap, error) {
-	var (
-		release func()
-		err     error
-	)
-	if bypassSlot {
-		release, err = sh.BeginBypass()
-	} else {
-		release, err = sh.BeginInFlight()
-	}
+// openShardSnapshot acquires an in-flight slot on sh using mode, confirms
+// leadership, waits for the applied LSN, and opens a snapshot view.
+func openShardSnapshot(ctx context.Context, sh Shard, mode slotgate.Admission) (*shardSnap, error) {
+	release, err := sh.BeginInFlight(mode)
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +323,7 @@ type ScatterDeps struct {
 	NewStatement         func(tx *account.Transaction) (*account.Statement, error)
 	MinCatalogVersion    func(ctx context.Context) (logentry.LSN, bool)
 	ReportCatalogVersion func(ctx context.Context, ver logentry.LSN)
-	BypassSlot           bool
+	Admission            slotgate.Admission
 }
 
 // FutureCatalogVersionError reports a requested min catalog version beyond
@@ -343,6 +334,12 @@ func FutureCatalogVersionError(requested, committed logentry.LSN) error {
 
 // Scatter runs a read-only query across the shards required by its bound plan.
 func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope QueryScope) (exec.PageTokens, error) {
+	if deps.Admission != slotgate.Counted && deps.Admission != slotgate.Bypass {
+		return exec.PageTokens{}, dberr.Internal(fmt.Errorf("invalid slotgate admission mode %d", deps.Admission))
+	}
+	if scope.isCross() && deps.Admission == slotgate.Bypass {
+		return exec.PageTokens{}, dberr.Internal(errors.New("CROSS TENANT query cannot bypass slotgate"))
+	}
 	if err := deps.Cap.CheckTenant(req.Tenant()); err != nil {
 		return exec.PageTokens{}, err
 	}
@@ -361,7 +358,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 			return exec.PageTokens{}, err
 		}
 
-		metaSnap, err := openShardSnapshot(ctx, deps.Router.Meta(), deps.BypassSlot)
+		metaSnap, err := openShardSnapshot(ctx, deps.Router.Meta(), deps.Admission)
 		if err != nil {
 			return exec.PageTokens{}, err
 		}
@@ -469,11 +466,11 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 		var opened []*shardSnap
 		var ref *shardSnap
 		if shared {
-			ref, opened, err = openCrossShards(ctx, crossRef, deps.Now, targetShards, sharedTables(pl), metaCatVer, deps.BypassSlot)
+			ref, opened, err = openCrossShards(ctx, crossRef, deps.Now, targetShards, sharedTables(pl), metaCatVer)
 		} else if scope.isCross() && len(targetShards) > 0 {
-			opened, err = openTenantShards(ctx, targetShards, deps.BypassSlot)
+			opened, err = openTenantShards(ctx, targetShards)
 		} else if len(targetShards) > 0 {
-			opened, err = openShardsParallel(ctx, targetShards, deps.BypassSlot)
+			opened, err = openShardsParallel(ctx, targetShards, deps.Admission)
 		}
 		if err != nil {
 			qcancel()
@@ -553,7 +550,7 @@ func Scatter(ctx context.Context, deps ScatterDeps, req *account.Request, scope 
 
 var errCatalogAdvanced = errors.New("the projection of the SHARED tables has a later catalog than the query")
 
-func openCrossShards(ctx context.Context, ref sharedrefs.RefAccess, now func() time.Time, shards []Shard, tables []ids.ObjectID, catVer logentry.LSN, bypassSlot bool) (*shardSnap, []*shardSnap, error) {
+func openCrossShards(ctx context.Context, ref sharedrefs.RefAccess, now func() time.Time, shards []Shard, tables []ids.ObjectID, catVer logentry.LSN) (*shardSnap, []*shardSnap, error) {
 	reads := make([]commitrequest.Range, 0, 4*len(tables))
 	for _, id := range tables {
 		for _, sp := range []keyspace.Span{tablekey.TableRowGroupSpan(id), tablekey.IndexEntryGroupSpan(id), tablekey.UniqueEntryGroupSpan(id), tablekey.RowIdMapGroupSpan(id)} {
@@ -571,7 +568,7 @@ func openCrossShards(ctx context.Context, ref sharedrefs.RefAccess, now func() t
 		if g1.CatalogVersion() > catVer {
 			return nil, nil, errors.Join(errCatalogAdvanced, g1.Close())
 		}
-		opened, err := openTenantShards(ctx, shards, bypassSlot)
+		opened, err := openTenantShards(ctx, shards)
 		if err != nil {
 			return nil, nil, errors.Join(err, g1.Close())
 		}
@@ -594,7 +591,7 @@ func openCrossShards(ctx context.Context, ref sharedrefs.RefAccess, now func() t
 	}
 }
 
-func openTenantShards(ctx context.Context, shards []Shard, bypassSlot bool) ([]*shardSnap, error) {
+func openTenantShards(ctx context.Context, shards []Shard) ([]*shardSnap, error) {
 	for _, sh := range shards {
 		if sh == nil {
 			continue
@@ -603,17 +600,17 @@ func openTenantShards(ctx context.Context, shards []Shard, bypassSlot bool) ([]*
 			return nil, err
 		}
 	}
-	return openShardsParallel(ctx, shards, bypassSlot)
+	return openShardsParallel(ctx, shards, slotgate.Counted)
 }
 
-func openShardsParallel(ctx context.Context, shards []Shard, bypassSlot bool) ([]*shardSnap, error) {
+func openShardsParallel(ctx context.Context, shards []Shard, mode slotgate.Admission) ([]*shardSnap, error) {
 	openCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	snaps := make([]*shardSnap, len(shards))
 	errs := make([]error, len(shards))
 	background.ForkJoin(len(shards), func(i int) {
-		sn, err := openShardSnapshot(openCtx, shards[i], bypassSlot)
+		sn, err := openShardSnapshot(openCtx, shards[i], mode)
 		if err != nil {
 			errs[i] = err
 			cancel()

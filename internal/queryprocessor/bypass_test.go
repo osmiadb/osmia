@@ -134,7 +134,7 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 	e.ddl(step("CREATE TABLE shared_m (id INT64, PRIMARY KEY (id))"))
 	fillSlots(t, e.query.slots)
 	e.router.meta.inFlightMax.Store(1)
-	releaseMeta, err := e.router.meta.BeginInFlight()
+	releaseMeta, err := e.router.meta.BeginInFlight(SlotCounted)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 	wantReason(t, "multi meta-saturated system.queries", e.query.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries", nil, discardRows{}), reasons.Unimplemented)
 	wantReason(t, "multi meta-saturated EXPLAIN system.queries", e.query.Query(t.Context(), tenant.Key{}, "EXPLAIN SELECT * FROM system.queries", nil, discardRows{}), reasons.Unimplemented)
 	if e.router.meta.bypassCalls.Load() <= metaBypassBefore {
-		t.Fatal("system.queries did not call Meta BeginBypass")
+		t.Fatal("system.queries did not call Meta BeginInFlight(SlotBypass)")
 	}
 	e.metrics.mu.Lock()
 	queryMetricAfter := e.metrics.inProgress[kindQuery]
@@ -164,7 +164,7 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 	g := newMultiEnv(t)
 	g.ddl(step("CREATE TABLE shared_g (id INT64, PRIMARY KEY (id))"))
 	g.router.global.inFlightMax.Store(1)
-	releaseGlobal, err := g.router.global.BeginInFlight()
+	releaseGlobal, err := g.router.global.BeginInFlight(SlotCounted)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +172,7 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 	var dataReleases []func()
 	for _, sh := range g.router.dataShards {
 		sh.inFlightMax.Store(1)
-		rel, err := sh.BeginInFlight()
+		rel, err := sh.BeginInFlight(SlotCounted)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -187,7 +187,7 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 	wantLimit(t, "global-saturated normal query", g.query.Query(t.Context(), tenant.Key{}, "SELECT * FROM shared_g", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")
 	// Diagnostic system.queries succeeds (reaches UNIMPLEMENTED) even with Global saturated.
 	wantReason(t, "global-saturated system.queries", g.query.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries", nil, discardRows{}), reasons.Unimplemented)
-	// Direct Scatter with BypassSlot=true bypasses Global saturation cleanly.
+	// Direct Scatter with Admission=SlotBypass bypasses Global saturation cleanly.
 	globalBypassBefore := g.router.global.bypassCalls.Load()
 	parsed, perr := syntax.Parse("SELECT * FROM shared_g")
 	if perr != nil {
@@ -215,21 +215,21 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 		NewStatement:         g.query.statement,
 		MinCatalogVersion:    minCatalogVersion,
 		ReportCatalogVersion: reportCatalogVersion,
-		BypassSlot:           true,
+		Admission:            slotgate.Bypass,
 	}, newRequest(t.Context(), tenant.Key{}), multiview.GlobalScope()); err != nil {
-		t.Fatalf("global-saturated Scatter BypassSlot=true = %v", err)
+		t.Fatalf("global-saturated Scatter SlotBypass = %v", err)
 	}
 	if g.router.global.bypassCalls.Load() <= globalBypassBefore {
-		t.Fatal("global-saturated Scatter BypassSlot=true did not call Global BeginBypass")
+		t.Fatal("global-saturated Scatter SlotBypass did not call Global BeginInFlight(SlotBypass)")
 	}
 	if g.router.global.ID() == shardmap.GlobalID && g.router.global.inFlight.Load() != 1 {
 		t.Fatalf("global inFlight = %d, want 1", g.router.global.inFlight.Load())
 	}
 
-	// Verify Scatter with BypassSlot=true uses BeginBypass (never BeginInFlight)
+	// Verify Scatter with Admission=SlotBypass uses SlotBypass (never SlotCounted)
 	// across Meta, Global, AND every Data Shard when all shards are saturated.
 	g.router.meta.inFlightMax.Store(1)
-	relMeta, err := g.router.meta.BeginInFlight()
+	relMeta, err := g.router.meta.BeginInFlight(SlotCounted)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,18 +256,18 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 		NewStatement:         g.query.statement,
 		MinCatalogVersion:    minCatalogVersion,
 		ReportCatalogVersion: reportCatalogVersion,
-		BypassSlot:           true,
+		Admission:            slotgate.Bypass,
 	}
 	if _, err := multiview.Scatter(t.Context(), allDeps, newRequest(t.Context(), tenant.Key{}), multiview.GlobalScope()); err != nil {
-		t.Fatalf("all-shard saturated Scatter BypassSlot=true = %v, want nil", err)
+		t.Fatalf("all-shard saturated Scatter SlotBypass = %v, want nil", err)
 	}
 	for _, sh := range g.shards {
 		if sh.bypassCalls.Load() != 1 || sh.inFlightCalls.Load() != 0 {
 			t.Errorf("shard %s: bypassCalls=%d inFlightCalls=%d, want 1, 0", sh.id, sh.bypassCalls.Load(), sh.inFlightCalls.Load())
 		}
 	}
-	allDeps.BypassSlot = false
-	wantLimit(t, "all-shard saturated Scatter BypassSlot=false", func() error {
+	allDeps.Admission = slotgate.Counted
+	wantLimit(t, "all-shard saturated Scatter SlotCounted", func() error {
 		_, err := multiview.Scatter(t.Context(), allDeps, newRequest(t.Context(), tenant.Key{}), multiview.GlobalScope())
 		return err
 	}(), reasons.ServerBusy, "transactions_in_progress")

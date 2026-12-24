@@ -67,7 +67,10 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 		return exec.PageTokens{}, err
 	}
 	req := newRequest(ctx, tn)
-	bypassSlot := isSystemBypassOnlyQuery(parsed.Statement)
+	admission := slotgate.Counted
+	if isSystemBypassOnlyQuery(parsed.Statement) {
+		admission = slotgate.Bypass
+	}
 	if p.sharedRefs.IsMultiShard() {
 		scope, target, err := p.queryTarget(tn, parsed.Statement)
 		if err != nil {
@@ -75,10 +78,10 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 		}
 		if target != nil {
 			if sp, ok := target.Processor(); ok {
-				return sp.queryLocalPage(ctx, req, fence, parsed, params, page, target.ID(), cap, bypassSlot, out)
+				return sp.queryLocalPage(ctx, req, fence, parsed, params, page, target.ID(), cap, admission, out)
 			}
 		}
-		release, err := beginQuerySlot(p.slots, bypassSlot)
+		release, err := beginQuerySlot(p.slots, admission)
 		if err != nil {
 			return exec.PageTokens{}, err
 		}
@@ -112,13 +115,13 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 			NewStatement:         p.statement,
 			MinCatalogVersion:    minCatalogVersion,
 			ReportCatalogVersion: reportCatalogVersion,
-			BypassSlot:           bypassSlot,
+			Admission:            admission,
 		}, req, scope)
 	}
 	if _, ok := tn.Get(); ok {
-		return p.queryLocalPage(ctx, req, fence, parsed, params, page, shardmap.GlobalID, cap, bypassSlot, out)
+		return p.queryLocalPage(ctx, req, fence, parsed, params, page, shardmap.GlobalID, cap, admission, out)
 	}
-	release, err := beginQuerySlot(p.slots, bypassSlot)
+	release, err := beginQuerySlot(p.slots, admission)
 	if err != nil {
 		return exec.PageTokens{}, err
 	}
@@ -129,17 +132,17 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 	return p.queryPage(ctx, req, parsed, params, page, cap, p.auth, out)
 }
 
-func beginQuerySlot(slots *slotgate.Gate, bypassSlot bool) (func(), error) {
-	if bypassSlot {
-		if err := slots.BeginBypass(); err != nil {
+func beginQuerySlot(slots *slotgate.Gate, mode slotgate.Admission) (func(), error) {
+	if mode == slotgate.Bypass {
+		return slots.BeginSlot(slotgate.Bypass)
+	}
+	if mode == slotgate.Counted {
+		if err := slots.Begin(slotgate.KindQuery); err != nil {
 			return nil, err
 		}
-		return slots.EndBypass, nil
+		return func() { slots.End(slotgate.KindQuery) }, nil
 	}
-	if err := slots.Begin(slotgate.KindQuery); err != nil {
-		return nil, err
-	}
-	return func() { slots.End(slotgate.KindQuery) }, nil
+	return nil, dberr.Internal(errors.New("invalid slotgate admission mode"))
 }
 
 // isInFlightBypassViewName reports whether name is an in-flight diagnostic
@@ -300,8 +303,8 @@ func (p *Processor) queryTarget(tn tenant.Key, s syntax.Statement) (multiview.Qu
 // queryLocalPage runs the query of the request req of a tenant on the shard
 // targetShard of p, after the check of the fence of the tenant in its
 // snapshot with the digest fence of the fence_token of the request.
-func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, targetShard ids.ShardID, cap auth.QueryCap, bypassSlot bool, out exec.Rows) (exec.PageTokens, error) {
-	release, err := beginQuerySlot(p.slots, bypassSlot)
+func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, targetShard ids.ShardID, cap auth.QueryCap, admission slotgate.Admission, out exec.Rows) (exec.PageTokens, error) {
+	release, err := beginQuerySlot(p.slots, admission)
 	if err != nil {
 		return exec.PageTokens{}, err
 	}

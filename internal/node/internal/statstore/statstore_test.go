@@ -282,6 +282,15 @@ func (ts *testShard) setDiskFull(full bool) {
 	}
 }
 
+// passFlushInterval moves the clock past the first flush interval of a term, so
+// that the next flush step writes what was recorded.
+func (ts *testShard) passFlushInterval(t *testing.T) {
+	t.Helper()
+	if _, err := ts.clk.Advance(FlushInterval); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (ts *testShard) newCoordinator(ex *background.Executor) *Coordinator {
 	return New(Config{
 		Clock:     ts.clk,
@@ -523,6 +532,7 @@ func TestPreApplyEntryHandoffNoDoubleCountNoGap(t *testing.T) {
 	ts.mu.Unlock()
 
 	catBefore := ts.machine.CatalogVersion()
+	ts.passFlushInterval(t)
 	ts.coord.StartShard(ts.id)
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
@@ -565,6 +575,7 @@ func TestMidFlushReaderVisibilityNoGap(t *testing.T) {
 	}
 	ts.mu.Unlock()
 
+	ts.passFlushInterval(t)
 	ts.coord.StartShard(ts.id)
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
@@ -598,6 +609,7 @@ func TestReaderSeesInFlightDuringCommit(t *testing.T) {
 	}
 	ts.mu.Unlock()
 
+	ts.passFlushInterval(t)
 	ts.coord.StartShard(ts.id)
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
@@ -665,6 +677,7 @@ func TestReaderPinProtectsRetiredFlush(t *testing.T) {
 	}
 	ts.mu.Unlock()
 
+	ts.passFlushInterval(t)
 	ts.coord.StartShard(ts.id)
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
@@ -716,6 +729,7 @@ func TestFlushAbortedMergesBackWithTiePreservingTraceID(t *testing.T) {
 	}
 	ts.mu.Unlock()
 
+	ts.passFlushInterval(t)
 	ts.coord.StartShard(ts.id)
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
@@ -742,6 +756,7 @@ func TestMultiChunkFlushRespects512KeysAnd2MiB(t *testing.T) {
 		rec.RecordStatement(makeSampleN(p0, i, bigStmt, uint64(i+1), 0, opt.None[string]()))
 	}
 
+	ts.passFlushInterval(t)
 	ts.coord.StartShard(ts.id)
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
@@ -797,7 +812,9 @@ func TestDiskFullDiscardsFinishedPeriodsKeepsOngoing(t *testing.T) {
 		t.Fatalf("ongoing period during DISK_FULL = %+v, want single p0 row", rows)
 	}
 
-	backgroundtest.RunFor(t, ts.ex, ts.clk, 10*time.Minute)
+	// One flush tick past the end of p0: in the free mode the clock also
+	// follows real time, so a tick due at the boundary can fall after it.
+	backgroundtest.RunFor(t, ts.ex, ts.clk, 10*time.Minute+FlushInterval)
 	if got := ts.commits.Load(); got != 0 {
 		t.Fatalf("committed %d times during DISK_FULL after rollover, want 0", got)
 	}
@@ -1005,6 +1022,7 @@ func TestDiskFullFlushFailureDiscardsFinishedPeriod(t *testing.T) {
 	}
 	ts.mu.Unlock()
 
+	ts.passFlushInterval(t)
 	ts.coord.StartShard(ts.id)
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
@@ -1080,6 +1098,7 @@ func TestAtomicMinVisiblePeriodHidesBeforeChunkedDelete(t *testing.T) {
 	}
 	ts.mu.Unlock()
 
+	ts.passFlushInterval(t)
 	ts.coord.StartShard(ts.id)
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
@@ -1371,6 +1390,7 @@ func TestFlushSkipsPeriodsBelowMinVisible(t *testing.T) {
 
 	// Start shard so initial load completes, then clear term.minVisible and
 	// inject pOld into pending to exercise planFlushChunk's KV minVisible guard.
+	ts.passFlushInterval(t)
 	ts.coord.StartShard(ts.id)
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
@@ -1429,6 +1449,7 @@ func TestUnexpectedCommitErrorPropagatesToStopOnFailure(t *testing.T) {
 	}
 	ts.mu.Unlock()
 
+	ts.passFlushInterval(t)
 	ts.coord.StartShard(ts.id)
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
@@ -1473,6 +1494,7 @@ func TestUnknownCommitOutcomeDoesNotDoubleCount(t *testing.T) {
 	}
 	ts.mu.Unlock()
 
+	ts.passFlushInterval(t)
 	ts.coord.StartShard(ts.id)
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
@@ -1507,6 +1529,7 @@ func TestOverflow5000PairsAndRestartCap(t *testing.T) {
 		t.Errorf("expected StatementStatsOverflowOther scene to fire")
 	}
 
+	ts.passFlushInterval(t)
 	ts.coord.StartShard(ts.id)
 	ts.ex.RunUntilQuiet()
 	if err := ts.coord.CloseShard(ts.id); err != nil {
@@ -1517,6 +1540,7 @@ func TestOverflow5000PairsAndRestartCap(t *testing.T) {
 	ts.coord = ts.newCoordinator(ex2)
 	ts.coord.OnBecameLeader(ts.id)
 	ts.coord.Recorder(ts.id).RecordStatement(makeSampleN(p0, MaxPairsPerPeriod+99, "SELECT after-restart", 50, 0, opt.None[string]()))
+	ts.passFlushInterval(t)
 	ts.coord.StartShard(ts.id)
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ex2.RunUntilQuiet()
@@ -1694,6 +1718,7 @@ func TestFlushAbsorbsLeaderUnavailableAndDiskFull(t *testing.T) {
 			}
 			ts.mu.Unlock()
 
+			ts.passFlushInterval(t)
 			ts.coord.StartShard(ts.id)
 			t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 			ts.ex.RunUntilQuiet()
@@ -2013,5 +2038,21 @@ func TestReadSkipsBuildingItemsBeforeDiskFullCut(t *testing.T) {
 
 	if rows := ts.readAll(t); len(rows) != 1 || rows[0].Key.PeriodStart != pCur {
 		t.Fatalf("visible rows = %+v, want only period %d", rows, pCur)
+	}
+}
+
+func TestNewTermDoesNotFlushBeforeFlushInterval(t *testing.T) {
+	ts := newTestShard(t, testBase)
+	pCur := ids.StatsPeriodStartOf(ids.EpochMicrosOf(testBase))
+	ts.coord.Recorder(ts.id).RecordStatement(makeSample(pCur, "df.first", 1, "SELECT 1", 10, "f1", 0, opt.None[string]()))
+	ts.coord.StartShard(ts.id)
+	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
+	ts.ex.RunUntilQuiet()
+	if got := ts.commits.Load(); got != 0 {
+		t.Fatalf("committed %d times when the term began, want 0", got)
+	}
+	backgroundtest.RunFor(t, ts.ex, ts.clk, 2*FlushInterval)
+	if got := ts.countPersistedInPeriod(t, pCur); got != 1 {
+		t.Fatalf("persisted rows after the flush interval = %d, want 1", got)
 	}
 }

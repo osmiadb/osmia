@@ -31,7 +31,9 @@
 //     without waiting for new traffic. Subsequent idle ticks perform zero KV
 //     reads and zero commits and sleep until nextFlush.
 //   - pending swaps into swapped only when nextFlush has elapsed, so
-//     continuous traffic cannot starve eviction or spin tiny flushes.
+//     continuous traffic cannot starve eviction or spin tiny flushes. A new
+//     term sets nextFlush one FlushInterval ahead, so no flush commit follows
+//     OnBecameLeader before that.
 //   - Flush and eviction commits absorb only DISK_FULL, LEADER_UNAVAILABLE,
 //     and COMMIT_RESULT_UNKNOWN. Unknown outcomes retain chunkInFlight until
 //     PreApplyEntry or OnSteppedDown instead of merging back into pending.

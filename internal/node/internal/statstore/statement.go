@@ -352,8 +352,11 @@ func (s *shardState) onBecameLeader() {
 	s.mu.Lock()
 	s.observeDiskLocked(gen)
 	s.nextTermID++
+	// The first flush waits a full interval, so that becoming leader adds no
+	// commit to the Journal by itself.
 	t := leaderTerm{
 		id:          s.nextTermID,
+		nextFlush:   s.clk.Now().Add(FlushInterval),
 		pending:     make(map[keyspace.StatementStatsKey]keyspace.StatementStatsValue),
 		chunk:       chunkIdle{},
 		pairs:       make(map[ids.StatsPeriodStart]*periodPairs),

@@ -602,10 +602,10 @@ func (h *Handle) kill(ctx context.Context, onWin func()) (bool, error) {
 	}
 	select {
 	case <-waitCh:
-	default:
+	case <-ctx.Done():
 		select {
 		case <-waitCh:
-		case <-ctx.Done():
+		default:
 			return false, ctx.Err()
 		}
 	}

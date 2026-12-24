@@ -649,6 +649,75 @@ func TestKillOnWinAndWaitChPreference(t *testing.T) {
 		})
 	})
 
+	t.Run("immediate kill does not return while onWin is running", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			reg := New()
+			_, h, err := reg.Register(t.Context(), Entry{Kind: KindQuery, StartedAt: time.Unix(1, 0)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+
+			release := make(chan struct{})
+			killDone := make(chan killResult, 1)
+			go func() {
+				won, err := reg.Kill(t.Context(), h.ID(), func() { <-release })
+				killDone <- killResult{won: won, err: err}
+			}()
+			synctest.Wait()
+			go h.Finish(FinishKilled)
+			synctest.Wait()
+
+			returnedEarly := len(killDone) != 0
+			close(release)
+			got := <-killDone
+			if returnedEarly {
+				t.Fatal("Kill returned while onWin was still running")
+			}
+			if got.err != nil || !got.won {
+				t.Fatalf("Kill = %+v, want {won:true err:nil}", got)
+			}
+		})
+	})
+
+	t.Run("commit kill does not return while onWin is running", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			reg := New()
+			_, h, err := reg.Register(t.Context(), Entry{Kind: KindBatchTx, StartedAt: time.Unix(1, 0)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			if _, err := h.EnterCommit(); err != nil {
+				t.Fatal(err)
+			}
+
+			release := make(chan struct{})
+			killDone := make(chan killResult, 1)
+			go func() {
+				won, err := reg.Kill(t.Context(), h.ID(), func() { <-release })
+				killDone <- killResult{won: won, err: err}
+			}()
+			synctest.Wait()
+			leaveDone := make(chan error, 1)
+			go func() { leaveDone <- h.LeaveCommit(OutcomeRetryableAbort) }()
+			synctest.Wait()
+
+			returnedEarly := len(killDone) != 0
+			close(release)
+			got := <-killDone
+			if leaveErr := <-leaveDone; !IsKilled(leaveErr) {
+				t.Fatalf("LeaveCommit = %v, want QUERY_KILLED", leaveErr)
+			}
+			if returnedEarly {
+				t.Fatal("Kill returned while onWin was still running")
+			}
+			if got.err != nil || !got.won {
+				t.Fatalf("Kill = %+v, want {won:true err:nil}", got)
+			}
+		})
+	})
+
 	t.Run("non-killed finishes discard onWin", func(t *testing.T) {
 		for _, finish := range []FinishOutcome{FinishOK, FinishFailed} {
 			synctest.Test(t, func(t *testing.T) {

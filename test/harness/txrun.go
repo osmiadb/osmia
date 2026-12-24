@@ -497,8 +497,9 @@ func copySegmentsWithOptions(from, into string, skipMissing bool, beforeRead fun
 // liveCopyHooks holds optional callbacks that force archival interleavings
 // during copyLiveSegmentsWithHooks. The zero value runs no hooks.
 type liveCopyHooks struct {
-	beforeReadWALFile func(name string)
-	betweenDirs       func()
+	beforeReadWALFile     func(name string)
+	beforeReadRemovedFile func(name string)
+	betweenDirs           func()
 }
 
 // copyLiveSegments snapshots WAL segments from a running server whose disk
@@ -532,7 +533,7 @@ func copyLiveSegmentsWithHooks(walDir, removed, into string, hooks liveCopyHooks
 	if hooks.betweenDirs != nil {
 		hooks.betweenDirs()
 	}
-	return copySegments(removed, into)
+	return copySegmentsWithOptions(removed, into, false, hooks.beforeReadRemovedFile)
 }
 
 func scanCopiedCommitLogFrames(ctx context.Context, into string) (_ []commitlog.FrameEntry, err error) {

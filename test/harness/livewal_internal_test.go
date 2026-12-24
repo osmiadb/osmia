@@ -3,11 +3,14 @@ package harness
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -293,6 +296,90 @@ func TestCopyLiveWALFileUnlinkedMidPass(t *testing.T) {
 	assertFramesEqual(t, got, want)
 }
 
+func TestCopyLiveWALReadErrorNotSwallowed(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	walDir := filepath.Join(root, serverWALDir)
+	removed := filepath.Join(root, removedWALDir)
+	into := filepath.Join(root, "copy")
+	if err := os.MkdirAll(removed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(into, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, seqs := writeSegmentedWAL(t, ctx, walDir, 4)
+	targetSeq := seqs[len(seqs)-1]
+	target := filepath.Base(segmentFilePath(walDir, targetSeq))
+	triggered := false
+	hooks := liveCopyHooks{
+		beforeReadWALFile: func(name string) {
+			if name != target {
+				return
+			}
+			triggered = true
+			path := segmentFilePath(walDir, targetSeq)
+			if err := os.Remove(path); err != nil {
+				t.Fatalf("remove %s: %v", path, err)
+			}
+			if err := os.Mkdir(path, 0o755); err != nil {
+				t.Fatalf("replace %s with directory: %v", path, err)
+			}
+		},
+	}
+	err := copyLiveSegmentsWithHooks(walDir, removed, into, hooks)
+	if !triggered {
+		t.Fatalf("beforeReadWALFile hook did not trigger for %s", target)
+	}
+	if err == nil {
+		t.Fatalf("copyLiveSegmentsWithHooks unexpectedly succeeded when reading %s failed with EISDIR", target)
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("copyLiveSegmentsWithHooks error = %v, want non-ErrNotExist error", err)
+	}
+	if !errors.Is(err, syscall.EISDIR) {
+		t.Fatalf("copyLiveSegmentsWithHooks error = %v, want EISDIR", err)
+	}
+}
+
+func TestCopyLiveWALRemovedMissingFileFails(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	walDir := filepath.Join(root, serverWALDir)
+	removed := filepath.Join(root, removedWALDir)
+	into := filepath.Join(root, "copy")
+	if err := os.MkdirAll(removed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(into, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, seqs := writeSegmentedWAL(t, ctx, walDir, 4)
+	targetSeq := seqs[0]
+	moveWALSegmentToRemoved(t, walDir, removed, targetSeq)
+	target := filepath.Base(segmentFilePath(removed, targetSeq))
+	triggered := false
+	hooks := liveCopyHooks{
+		beforeReadRemovedFile: func(name string) {
+			if name != target {
+				return
+			}
+			triggered = true
+			path := segmentFilePath(removed, targetSeq)
+			if err := os.Remove(path); err != nil {
+				t.Fatalf("unlink %s: %v", path, err)
+			}
+		},
+	}
+	err := copyLiveSegmentsWithHooks(walDir, removed, into, hooks)
+	if !triggered {
+		t.Fatalf("beforeReadRemovedFile hook did not trigger for %s", target)
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("copyLiveSegmentsWithHooks error = %v, want fs.ErrNotExist", err)
+	}
+}
+
 func TestCopyLiveWALActiveTailExtendedAndArchivedBetweenPasses(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
@@ -533,6 +620,32 @@ func TestReadIssuerIDsTracksLifecycleAndRequiresMeta(t *testing.T) {
 		}
 		if err.Error() != "meta shard missing from WAL readback" {
 			t.Fatalf("readIssuerIDs error = %q, want %q", err.Error(), "meta shard missing from WAL readback")
+		}
+	})
+
+	t.Run("non_contiguous_meta_lsn", func(t *testing.T) {
+		root := t.TempDir()
+		dataDir := filepath.Join(root, "data")
+		walDir := filepath.Join(dataDir, serverWALDir)
+		removed := filepath.Join(root, removedWALDir)
+		if err := os.MkdirAll(dataDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(removed, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, seqs := writeSegmentedWAL(t, ctx, walDir, 4)
+		// Drop the oldest Meta segment without archiving it so CommitLog opens at LSN 2.
+		if err := os.Remove(segmentFilePath(walDir, seqs[0])); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readIssuerIDs(ctx, root, dataDir, removed, 1)
+		if err == nil {
+			t.Fatalf("readIssuerIDs unexpectedly succeeded after deleting oldest Meta segment %d", seqs[0])
+		}
+		const want = "has LSN 2, want contiguous LSN 1"
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("readIssuerIDs error = %q, want substring %q", err.Error(), want)
 		}
 	})
 }

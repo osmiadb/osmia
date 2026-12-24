@@ -635,39 +635,30 @@ func parseRequestTag(raw string, message dberr.ConstMsg) (opt.Val[ids.Tag], erro
 	if err == nil {
 		return tag, nil
 	}
-	return opt.None[ids.Tag](), invalidTagError(raw, message)
+	te, ok := errors.AsType[*ids.TagError](err)
+	if !ok {
+		return opt.None[ids.Tag](), dberr.Internal(err)
+	}
+	return opt.None[ids.Tag](), invalidTagError(te, message)
 }
 
-func invalidTagError(raw string, message dberr.ConstMsg) error {
+func invalidTagError(te *ids.TagError, message dberr.ConstMsg) error {
 	msg := dberr.Const(message)
-	if len(raw) > ids.TagMaxBytes {
-		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s has %d bytes, more than the limit of %d bytes", msg, len(raw), ids.TagMaxBytes))
+	switch te.Kind {
+	case ids.TagErrEmpty:
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s is empty", msg))
+	case ids.TagErrTooLong:
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s has %d bytes, more than the limit of %d bytes", msg, te.Size, ids.TagMaxBytes))
+	case ids.TagErrEmptySegment:
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s has an empty segment at position %d; separate non-empty segments with a single dot", msg, te.Pos))
+	case ids.TagErrTooManySegments:
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s exceeds the limit of %d segments", msg, ids.TagMaxSegments))
+	case ids.TagErrUppercase:
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s of %d bytes has an uppercase letter at position %d; write the tag in lowercase", msg, te.Size, te.Pos))
+	case ids.TagErrInvalidByte:
+		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s of %d bytes has an invalid byte at position %d; use lowercase ASCII letters, digits, '_', '-', and '.' between segments", msg, te.Size, te.Pos))
 	}
-	segments := 1
-	segLen := 0
-	for i := range len(raw) {
-		switch c := raw[i]; {
-		case c == '.':
-			if segLen == 0 {
-				return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s has an empty segment at position %d; separate non-empty segments with a single dot", msg, i))
-			}
-			segments++
-			if segments > ids.TagMaxSegments {
-				return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s exceeds the limit of %d segments", msg, ids.TagMaxSegments))
-			}
-			segLen = 0
-		case 'a' <= c && c <= 'z', '0' <= c && c <= '9', c == '_', c == '-':
-			segLen++
-		case 'A' <= c && c <= 'Z':
-			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s of %d bytes has an uppercase letter at position %d; write the tag in lowercase", msg, len(raw), i))
-		default:
-			return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s of %d bytes has an invalid byte at position %d; use lowercase ASCII letters, digits, '_', '-', and '.' between segments", msg, len(raw), i))
-		}
-	}
-	if segLen == 0 {
-		return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s has an empty segment at position %d; separate non-empty segments with a single dot", msg, len(raw)-1))
-	}
-	return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s of %d bytes is invalid", msg, len(raw)))
+	return dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the field tag of %s of %d bytes is invalid", msg, te.Size))
 }
 
 // fenceDigest returns the digest of the fence_token raw of a request of the

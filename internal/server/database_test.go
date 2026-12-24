@@ -159,23 +159,24 @@ func TestParseRequestTag(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		raw  string
+		want string
 	}{
-		{"uppercase secret", secret},
-		{"too long", strings.Repeat("a", ids.TagMaxBytes+1)},
-		{"too many segments", strings.TrimSuffix(strings.Repeat("a.", ids.TagMaxSegments+1), ".")},
-		{"leading dot", ".a"},
-		{"trailing dot", "a."},
-		{"empty middle segment", "a..b"},
-		{"slash secret", "a/" + secret},
-		{"unicode", "あ"},
+		{"uppercase secret", secret, "uppercase letter at position 0"},
+		{"too long", strings.Repeat("a", ids.TagMaxBytes+1), "more than the limit of 255 bytes"},
+		{"too many segments", strings.TrimSuffix(strings.Repeat("a.", ids.TagMaxSegments+1), "."), "exceeds the limit of 16 segments"},
+		{"leading dot", ".a", "empty segment at position 0"},
+		{"trailing dot", "a.", "empty segment at position 1"},
+		{"empty middle segment", "a..b", "empty segment at position 2"},
+		{"slash secret", "a/" + secret, "invalid byte at position 1"},
+		{"unicode", "あ", "invalid byte at position 0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := parseRequestTag(tc.raw, "QueryRequest"); err == nil {
 				t.Fatalf("parseRequestTag(%q) succeeded, want INVALID_VALUE", tc.raw)
 			} else if dbe, ok := errors.AsType[*dberr.Error](err); !ok || dbe.Reason() != reasons.InvalidValue {
 				t.Fatalf("parseRequestTag(%q) = %v, want INVALID_VALUE", tc.raw, err)
-			} else if strings.Contains(dbe.Error(), secret) || strings.Contains(dbe.Error(), "あ") {
-				t.Fatalf("error echoed raw tag bytes: %q", dbe.Error())
+			} else if !strings.Contains(dbe.Error(), tc.want) || strings.Contains(dbe.Error(), secret) || strings.Contains(dbe.Error(), "あ") {
+				t.Fatalf("error = %q, want substring %q without raw tag bytes", dbe.Error(), tc.want)
 			}
 		})
 	}

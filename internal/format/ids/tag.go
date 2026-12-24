@@ -1,7 +1,6 @@
 package ids
 
 import (
-	"errors"
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/opt"
@@ -14,6 +13,46 @@ const (
 	TagMaxSegments = 16
 )
 
+// TagErrorKind classifies why a request Tag failed validation.
+type TagErrorKind uint8
+
+const (
+	TagErrEmpty TagErrorKind = iota + 1
+	TagErrTooLong
+	TagErrEmptySegment
+	TagErrTooManySegments
+	TagErrUppercase
+	TagErrInvalidByte
+)
+
+// TagError describes why a request Tag failed ParseTag without retaining any
+// raw bytes from the input.
+type TagError struct {
+	Kind TagErrorKind
+	Pos  int
+	Size int
+}
+
+// Error returns a message describing the validation failure without echoing raw
+// input bytes.
+func (e *TagError) Error() string {
+	switch e.Kind {
+	case TagErrEmpty:
+		return "parse tag: value is empty"
+	case TagErrTooLong:
+		return fmt.Sprintf("parse tag: value has %d bytes, over the limit of %d bytes", e.Size, TagMaxBytes)
+	case TagErrEmptySegment:
+		return fmt.Sprintf("parse tag: empty segment at byte %d", e.Pos)
+	case TagErrTooManySegments:
+		return fmt.Sprintf("parse tag: value exceeds the limit of %d segments", TagMaxSegments)
+	case TagErrUppercase:
+		return fmt.Sprintf("parse tag: uppercase letter at position %d", e.Pos)
+	case TagErrInvalidByte:
+		return fmt.Sprintf("parse tag: invalid byte at position %d", e.Pos)
+	}
+	return fmt.Sprintf("parse tag: invalid value of %d bytes", e.Size)
+}
+
 // Tag identifies the application operation that sent a request (for example,
 // "checkout.create_order"). Its unexported field holds only validated text
 // containing lowercase ASCII letters, digits, '_', and '-' in 1..16 non-empty
@@ -22,13 +61,14 @@ type Tag struct {
 	s string
 }
 
-// ParseTag validates s as a non-empty request Tag.
+// ParseTag validates s as a non-empty request Tag. On failure it returns a
+// *TagError containing only the failure kind, byte position, and byte length.
 func ParseTag(s string) (Tag, error) {
 	if s == "" {
-		return Tag{}, errors.New("parse tag: value is empty")
+		return Tag{}, &TagError{Kind: TagErrEmpty}
 	}
 	if len(s) > TagMaxBytes {
-		return Tag{}, fmt.Errorf("parse tag: value has %d bytes, over the limit of %d bytes", len(s), TagMaxBytes)
+		return Tag{}, &TagError{Kind: TagErrTooLong, Size: len(s)}
 	}
 	segments := 1
 	segLen := 0
@@ -36,22 +76,25 @@ func ParseTag(s string) (Tag, error) {
 		c := s[i]
 		if c == '.' {
 			if segLen == 0 {
-				return Tag{}, fmt.Errorf("parse tag: empty segment at byte %d", i)
+				return Tag{}, &TagError{Kind: TagErrEmptySegment, Pos: i, Size: len(s)}
 			}
 			segments++
 			if segments > TagMaxSegments {
-				return Tag{}, fmt.Errorf("parse tag: value exceeds the limit of %d segments", TagMaxSegments)
+				return Tag{}, &TagError{Kind: TagErrTooManySegments, Pos: i, Size: len(s)}
 			}
 			segLen = 0
 			continue
 		}
+		if 'A' <= c && c <= 'Z' {
+			return Tag{}, &TagError{Kind: TagErrUppercase, Pos: i, Size: len(s)}
+		}
 		if !isTagChar(c) {
-			return Tag{}, fmt.Errorf("parse tag: invalid byte at position %d", i)
+			return Tag{}, &TagError{Kind: TagErrInvalidByte, Pos: i, Size: len(s)}
 		}
 		segLen++
 	}
 	if segLen == 0 {
-		return Tag{}, fmt.Errorf("parse tag: empty segment at byte %d", len(s)-1)
+		return Tag{}, &TagError{Kind: TagErrEmptySegment, Pos: len(s) - 1, Size: len(s)}
 	}
 	return Tag{s: s}, nil
 }

@@ -186,9 +186,12 @@ func TestCompletionConfigAndReportMerge(t *testing.T) {
 		kinds := harness.CrashKinds("")
 		for k := range 3 {
 			rep := &harness.FaultReport{
-				Seed:           wantSeed,
-				Runs:           k + 1,
-				Injected:       map[string]int{harness.FaultKill: 10 * (k + 1)},
+				Seed: wantSeed,
+				Runs: k + 1,
+				Injected: map[string]int{
+					harness.FaultKill:              10 * (k + 1),
+					harness.FaultBackupDestination: 2 * (k + 1),
+				},
 				CrashScenarios: map[string]int{kinds[k%len(kinds)]: k + 1},
 				Scenes:         check.Scenes{check.SceneUnknown: uint64(k + 1)},
 			}
@@ -205,7 +208,7 @@ func TestCompletionConfigAndReportMerge(t *testing.T) {
 		for k := range 3 {
 			wantCrash[kinds[k%len(kinds)]] += k + 1
 		}
-		if total != 3 || merged.Seed != wantSeed || merged.Runs != 6 || merged.Injected[harness.FaultKill] != 60 || !maps.Equal(merged.CrashScenarios, wantCrash) || merged.Scenes[check.SceneUnknown] != 6 {
+		if total != 3 || merged.Seed != wantSeed || merged.Runs != 6 || merged.Injected[harness.FaultKill] != 60 || merged.Injected[harness.FaultBackupDestination] != 12 || !maps.Equal(merged.CrashScenarios, wantCrash) || merged.Scenes[check.SceneUnknown] != 6 {
 			t.Fatalf("unexpected merged report: total=%d seed=%s runs=%d injected=%v crash scenarios=%v scenes=%v", total, merged.Seed, merged.Runs, merged.Injected, merged.CrashScenarios, merged.Scenes)
 		}
 	})
@@ -271,6 +274,14 @@ func TestCompletionConfigAndReportMerge(t *testing.T) {
 		}
 		if _, _, err := mergeCompletionPartReports(unknownKindDir); err == nil {
 			t.Error("unknown kind of the crash points succeeded, want an error")
+		}
+
+		negBackupDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(negBackupDir, "a.json"), []byte(`{"seed":"1","part_index":0,"part_total":1,"runs":1,"injected":{"backup_destination":-1},"crash_scenarios":{},"scenes":{}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := mergeCompletionPartReports(negBackupDir); err == nil {
+			t.Error("negative backup_destination count succeeded, want an error")
 		}
 	})
 }

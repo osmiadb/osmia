@@ -554,11 +554,86 @@ func TestCheckRestoreOutboxCausalAndOver64Shards(t *testing.T) {
 		t.Fatalf("unexpected violations: %+v", vs)
 	}
 	scenes := f.Scenes()
-	for _, want := range []string{backupcheck.SceneRestoreExactCut, backupcheck.SceneRestoreOver64Shards, backupcheck.SceneRestoreOutboxCausal} {
+	for _, want := range []string{backupcheck.SceneRestoreExactCut, backupcheck.SceneRestoreOver64Shards, backupcheck.SceneRestoreOutboxCausal, backupcheck.SceneRestorePITR} {
 		if scenes[want] == 0 {
 			t.Errorf("expected scene %q recorded, got %+v", want, scenes)
 		}
 	}
+
+	t.Run("completion_scenes_require_clean_verify_and_ref_lsn", func(t *testing.T) {
+		refExtra := map[ids.ShardID][]struct {
+			meta  backupfmt.WalEntryMeta
+			entry logentry.Entry
+		}{
+			shardmap.GlobalID: {{
+				meta: backupfmt.WalEntryMeta{LSN: 1, Time: t1, ShardMapEpoch: 1},
+				entry: logentry.Entry{
+					LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), ShardMapEpoch: 1,
+					Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte("g"), Value: []byte("v")}},
+				},
+			}},
+			shardmap.DataShardID(1): {{
+				meta: backupfmt.WalEntryMeta{LSN: 1, Time: t1, ShardMapEpoch: 1, RefLSN: opt.Some(logentry.LSN(1))},
+				entry: logentry.Entry{
+					LSN: 1, LeaderTime: time.Unix(0, int64(t1)).UTC(), ShardMapEpoch: 1, RefLSN: opt.Some(logentry.LSN(1)),
+					Mutations: []logentry.Mutation{
+						logentry.TablePut{Key: metaKey, Value: metaVal},
+						logentry.TablePut{Key: payloadKey, Value: payloadVal},
+					},
+				},
+			}},
+			shardmap.DataShardID(2): {{
+				meta: backupfmt.WalEntryMeta{LSN: 1, Time: t3, ShardMapEpoch: 1},
+				entry: logentry.Entry{
+					LSN: 1, LeaderTime: time.Unix(0, int64(t3)).UTC(), ShardMapEpoch: 1,
+					Mutations: []logentry.Mutation{logentry.TablePut{Key: inboxKey, Value: []byte{1}}},
+				},
+			}},
+		}
+		refObjs := buildSynthArchive(t, oldID, sm, refExtra, tBase, tSafe)
+		refFS, refDir := materializeRestored(t, refObjs, sm, newID, backupcheck.ModeRestore{}, func(_ vfs.FS, _ string, sid ids.ShardID, m *statemachine.Machine) {
+			if sid == shardmap.GlobalID || sid == shardmap.DataShardID(1) {
+				enc, err := logentry.EncodeEntry(refExtra[sid][0].entry)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := m.Apply(1, enc); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}, 0)
+		cf := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: refObjs, RestoredFS: refFS, RestoredDir: refDir, Target: opt.Some(tCut), NewDBID: newID, Mode: backupcheck.ModeRestore{}, Findings: cf,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if vs := cf.Violations(); len(vs) != 0 {
+			t.Fatalf("unexpected violations: %+v", vs)
+		}
+		for _, want := range backupcheck.CompletionSceneNames {
+			if cf.Scenes()[want] == 0 {
+				t.Errorf("expected completion scene %q recorded, got %+v", want, cf.Scenes())
+			}
+		}
+
+		// A corrupted restored shard must not record SceneRestorePITR or SceneRestoreRefLSNAndOutbox.
+		badFS, badDir := materializeRestored(t, refObjs, sm, newID, backupcheck.ModeRestore{}, nil, 0)
+		bf := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: refObjs, RestoredFS: badFS, RestoredDir: badDir, Target: opt.Some(tCut), NewDBID: newID, Mode: backupcheck.ModeRestore{}, Findings: bf,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(bf.Violations()) == 0 {
+			t.Fatal("expected violation for missing replayed entries")
+		}
+		for _, forbidden := range backupcheck.CompletionSceneNames {
+			if bf.Scenes()[forbidden] != 0 {
+				t.Errorf("scene %q recorded despite OP-2 violation: %+v", forbidden, bf.Scenes())
+			}
+		}
+	})
 
 	t.Run("orphan_inbox_after_cut_fails_EV11", func(t *testing.T) {
 		// Emit at t3 > tCut while inbox entry is placed on shard_2 at t1 <= tCut.

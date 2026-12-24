@@ -45,13 +45,14 @@ func fullShortScenes() (servers, total check.Scenes, faults *harness.FaultReport
 	faults.Runs = n
 	faults.AuthRunsCompleted = size.AuthRuns * n
 	faults.Injected = map[string]int{
-		harness.FaultKill:       size.Kills * n,
-		harness.FaultCrashPoint: size.CrashPoints * n,
-		harness.FaultWrite:      size.WriteFailures * n,
-		harness.FaultCorruption: size.Corruptions * n,
-		harness.FaultClock:      size.ClockJumps * n,
-		harness.FaultDisconnect: size.Disconnects * n,
-		harness.FaultDiskFull:   size.DiskFulls * n,
+		harness.FaultKill:              size.Kills * n,
+		harness.FaultCrashPoint:        size.CrashPoints * n,
+		harness.FaultWrite:             size.WriteFailures * n,
+		harness.FaultCorruption:        size.Corruptions * n,
+		harness.FaultClock:             size.ClockJumps * n,
+		harness.FaultDisconnect:        size.Disconnects * n,
+		harness.FaultDiskFull:          size.DiskFulls * n,
+		harness.FaultBackupDestination: size.BackupDestinations * n,
 	}
 	for _, kind := range harness.CrashKinds("") {
 		faults.CrashScenarios[kind] = 1
@@ -137,13 +138,14 @@ func TestShortRunMergeReports(t *testing.T) {
 			return out
 		}
 		perSeedInjected := map[string]int{
-			harness.FaultKill:       size.Kills,
-			harness.FaultCrashPoint: size.CrashPoints,
-			harness.FaultWrite:      size.WriteFailures,
-			harness.FaultCorruption: size.Corruptions,
-			harness.FaultClock:      size.ClockJumps,
-			harness.FaultDisconnect: size.Disconnects,
-			harness.FaultDiskFull:   size.DiskFulls,
+			harness.FaultKill:              size.Kills,
+			harness.FaultCrashPoint:        size.CrashPoints,
+			harness.FaultWrite:             size.WriteFailures,
+			harness.FaultCorruption:        size.Corruptions,
+			harness.FaultClock:             size.ClockJumps,
+			harness.FaultDisconnect:        size.Disconnects,
+			harness.FaultDiskFull:          size.DiskFulls,
+			harness.FaultBackupDestination: size.BackupDestinations,
 		}
 		wantCrashCount := 0
 		for k := range 3 {
@@ -327,6 +329,20 @@ func TestShortRunMergeReports(t *testing.T) {
 				}
 			}
 		}
+		if harness.ShortSize().BackupDestinations > 0 {
+			m6 := baseMerged()
+			m6.faults.Injected[harness.FaultBackupDestination]--
+			if probs := shortRunMergedProblems(harness.ShortSize(), m6); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), harness.FaultBackupDestination) {
+				t.Errorf("insufficient FaultBackupDestination: probs=%v", probs)
+			}
+			for _, sc := range slices.Concat(harness.BackupFaultSceneNames, check.BackupCompletionSceneNames(), check.QuiesceSceneNames()) {
+				mZero := baseMerged()
+				mZero.faults.Scenes[sc] = 0
+				if probs := shortRunMergedProblems(harness.ShortSize(), mZero); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
+					t.Errorf("short merge zero backup/quiesce/restore scene %s: probs=%v", sc, probs)
+				}
+			}
+		}
 	})
 }
 
@@ -334,18 +350,22 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 	if harness.CompletionSize.DiskFulls == 0 {
 		t.Fatal("CompletionSize.DiskFulls = 0, want > 0")
 	}
+	if harness.CompletionSize.BackupDestinations != 1000 {
+		t.Fatalf("CompletionSize.BackupDestinations = %d, want 1000", harness.CompletionSize.BackupDestinations)
+	}
 	baseReport := func() *harness.FaultReport {
 		rep := newFaultTotal(1)
 		size := harness.CompletionSize
 		rep.AuthRunsCompleted = size.AuthRuns
 		rep.Injected = map[string]int{
-			harness.FaultKill:       size.Kills,
-			harness.FaultCrashPoint: size.CrashPoints,
-			harness.FaultWrite:      size.WriteFailures,
-			harness.FaultCorruption: size.Corruptions,
-			harness.FaultClock:      size.ClockJumps,
-			harness.FaultDisconnect: size.Disconnects,
-			harness.FaultDiskFull:   size.DiskFulls,
+			harness.FaultKill:              size.Kills,
+			harness.FaultCrashPoint:        size.CrashPoints,
+			harness.FaultWrite:             size.WriteFailures,
+			harness.FaultCorruption:        size.Corruptions,
+			harness.FaultClock:             size.ClockJumps,
+			harness.FaultDisconnect:        size.Disconnects,
+			harness.FaultDiskFull:          size.DiskFulls,
+			harness.FaultBackupDestination: size.BackupDestinations,
 		}
 		for _, kind := range harness.CrashKinds("") {
 			rep.CrashScenarios[kind] = 1
@@ -377,6 +397,9 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 			harness.OutboxRefusalSceneNames,
 			diskfullcheck.SceneNames,
 			authcheck.SceneNames,
+			harness.BackupFaultSceneNames,
+			check.BackupCompletionSceneNames(),
+			check.QuiesceSceneNames(),
 		)
 		return rep
 	}
@@ -410,6 +433,23 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 			r.Scenes[sc] = 0
 			if probs := completionOutcomeProblems(harness.CompletionSize, r); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
 				t.Errorf("completion outcome zero auth scene %s: probs=%v", sc, probs)
+			}
+		}
+		shortBackup := baseReport()
+		shortBackup.Injected[harness.FaultBackupDestination] = 999
+		if probs := completionOutcomeProblems(harness.CompletionSize, shortBackup); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), harness.FaultBackupDestination) {
+			t.Errorf("999 FaultBackupDestination: probs=%v", probs)
+		}
+		exactBackup := baseReport()
+		exactBackup.Injected[harness.FaultBackupDestination] = 1000
+		if probs := completionOutcomeProblems(harness.CompletionSize, exactBackup); len(probs) != 0 {
+			t.Errorf("1000 FaultBackupDestination produced problems: %v", probs)
+		}
+		for _, sc := range slices.Concat(harness.BackupFaultSceneNames, check.BackupCompletionSceneNames(), check.QuiesceSceneNames()) {
+			r := baseReport()
+			r.Scenes[sc] = 0
+			if probs := completionOutcomeProblems(harness.CompletionSize, r); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
+				t.Errorf("completion outcome zero backup/quiesce/restore scene %s: probs=%v", sc, probs)
 			}
 		}
 	}

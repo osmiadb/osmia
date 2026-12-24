@@ -109,3 +109,133 @@ func TestDynamicFaultInjectionCloseConnAndStatus(t *testing.T) {
 		t.Fatalf("CloseErr = %v", err)
 	}
 }
+
+func TestTearBodyBytesDeletedKeysAndRecordedStatus(t *testing.T) {
+	srv := s3fake.New(s3fake.Options{Bucket: "bk", ConditionalMode: s3fake.Conditional412})
+	t.Cleanup(srv.Close)
+	client := &http.Client{Transport: srv.Transport()}
+
+	// Torn PUT closes mid-body without storing the object.
+	srv.SetFault(func(r *http.Request) s3fake.FaultAction {
+		if r.Method == http.MethodPut {
+			return s3fake.FaultAction{CloseConn: true, TearBodyBytes: 8}
+		}
+		return s3fake.FaultAction{}
+	})
+	tornReq, err := http.NewRequestWithContext(t.Context(), http.MethodPut, srv.URL()+"/bk/obj", strings.NewReader(strings.Repeat("x", 1024)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := client.Do(tornReq); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("torn PUT unexpectedly succeeded")
+	}
+	if _, ok := srv.RawObject("obj"); ok {
+		t.Fatal("torn PUT stored partial object")
+	}
+	srv.SetFault(nil)
+	srv.ClearRequests()
+
+	putReq, err := http.NewRequestWithContext(t.Context(), http.MethodPut, srv.URL()+"/bk/obj", strings.NewReader("complete"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	putReq.Header.Set("If-None-Match", "*")
+	resp, err := client.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("retry PUT = %d, want 200", resp.StatusCode)
+	}
+
+	dupReq, err := http.NewRequestWithContext(t.Context(), http.MethodPut, srv.URL()+"/bk/obj", strings.NewReader("dup"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupReq.Header.Set("If-None-Match", "*")
+	respDup, err := client.Do(dupReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respDup.Body.Close()
+	if respDup.StatusCode != http.StatusPreconditionFailed {
+		t.Fatalf("duplicate PUT = %d, want 412", respDup.StatusCode)
+	}
+
+	delMiss, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, srv.URL()+"/bk/missing", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respMiss, err := client.Do(delMiss)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respMiss.Body.Close()
+
+	delHit, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, srv.URL()+"/bk/obj", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respHit, err := client.Do(delHit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respHit.Body.Close()
+
+	if got := srv.DeletedKeys(); len(got) != 1 || got[0] != "obj" {
+		t.Fatalf("DeletedKeys = %v, want [obj]", got)
+	}
+	reqs := srv.Requests()
+	if len(reqs) != 4 || reqs[0].Status != http.StatusOK || reqs[1].Status != http.StatusPreconditionFailed || reqs[2].Status != http.StatusNoContent || reqs[3].Status != http.StatusNoContent {
+		t.Fatalf("recorded statuses = %+v, want [200 412 204 204]", reqs)
+	}
+	if err := srv.CloseErr(); err != nil {
+		t.Fatalf("CloseErr = %v", err)
+	}
+}
+
+func TestLargeGetRecordedStatusVisibleImmediately(t *testing.T) {
+	srv := s3fake.New(s3fake.Options{Bucket: "bk"})
+	t.Cleanup(srv.Close)
+	client := &http.Client{Transport: srv.Transport()}
+
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 256<<10)
+	putReq, err := http.NewRequestWithContext(t.Context(), http.MethodPut, srv.URL()+"/bk/large", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	putResp, err := client.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT = %d, want 200", putResp.StatusCode)
+	}
+
+	for i := range 32 {
+		srv.ClearRequests()
+		getReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL()+"/bk/large", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		getResp, err := client.Do(getReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, rerr := io.ReadAll(getResp.Body)
+		_ = getResp.Body.Close()
+		if rerr != nil {
+			t.Fatalf("iter %d ReadAll: %v", i, rerr)
+		}
+		if len(got) != len(payload) {
+			t.Fatalf("iter %d len = %d, want %d", i, len(got), len(payload))
+		}
+		reqs := srv.Requests()
+		if len(reqs) != 1 || reqs[0].Status != http.StatusOK {
+			t.Fatalf("iter %d Requests = %+v, want single request with status 200", i, reqs)
+		}
+	}
+}

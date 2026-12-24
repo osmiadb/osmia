@@ -56,6 +56,10 @@ type FaultAction struct {
 	Message string
 	// CloseConn hijacks and immediately closes the TCP connection.
 	CloseConn bool
+	// TearBodyBytes, when positive on a PUT with CloseConn set, reads at most
+	// TearBodyBytes bytes from the request body before closing the connection,
+	// simulating a mid-body torn upload without storing the object.
+	TearBodyBytes int
 }
 
 // FaultFunc inspects a request before normal S3 handling. Returning a zero
@@ -79,6 +83,7 @@ type RecordedRequest struct {
 	Range       string
 	AuthHeader  string
 	Header      http.Header
+	Status      int
 }
 
 // Options configures a fake S3 server.
@@ -117,6 +122,8 @@ type Server struct {
 	uploads     map[string]*multipartUpload
 	nextUpload  uint64
 	requests    []RecordedRequest
+	clearGen    uint64
+	deleted     []string
 	transports  []*http.Transport
 	closedState bool
 	closeErr    error
@@ -184,7 +191,16 @@ func (s *Server) Requests() []RecordedRequest {
 func (s *Server) ClearRequests() {
 	s.mu.Lock()
 	s.requests = nil
+	s.clearGen++
 	s.mu.Unlock()
+}
+
+// DeletedKeys returns a snapshot of keys that existed and were removed by
+// DeleteObject, in deletion order.
+func (s *Server) DeletedKeys() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.deleted)
 }
 
 // RawObject returns a copy of the stored object bytes at key, if present.
@@ -272,10 +288,39 @@ func (s *Server) parseTarget(r *http.Request) (key string, routing RoutingStyle,
 	return rest, RoutingPathStyle, true
 }
 
+type statusRecorder struct {
+	http.ResponseWriter
+	onHeader func(code int)
+	wrote    bool
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	if !sr.wrote {
+		sr.wrote = true
+		if sr.onHeader != nil {
+			sr.onHeader(code)
+		}
+	}
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Write(p []byte) (int, error) {
+	if !sr.wrote {
+		sr.WriteHeader(http.StatusOK)
+	}
+	return sr.ResponseWriter.Write(p)
+}
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	key, routing, bucketOK := s.parseTarget(r)
 
 	s.mu.Lock()
+	reqIdx := len(s.requests)
+	reqGen := s.clearGen
 	s.requests = append(s.requests, RecordedRequest{
 		Method:      r.Method,
 		Host:        r.Host,
@@ -291,18 +336,31 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	faultFn := s.faultFn
 	s.mu.Unlock()
 
+	rec := &statusRecorder{
+		ResponseWriter: w,
+		onHeader: func(code int) {
+			s.mu.Lock()
+			if s.clearGen == reqGen && reqIdx < len(s.requests) {
+				s.requests[reqIdx].Status = code
+			}
+			s.mu.Unlock()
+		},
+	}
+	w = rec
+
 	if faultFn != nil {
 		action := faultFn(r)
 		if action.CloseConn {
-			if hj, ok := w.(http.Hijacker); ok {
-				if conn, _, err := hj.Hijack(); err == nil {
-					if cerr := conn.Close(); cerr != nil {
-						s.mu.Lock()
-						s.closeErr = errors.Join(s.closeErr, cerr)
-						s.mu.Unlock()
-					}
-					return
+			if r.Method == http.MethodPut && action.TearBodyBytes > 0 {
+				_, _ = io.CopyN(io.Discard, r.Body, int64(action.TearBodyBytes))
+			}
+			if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
+				if cerr := conn.Close(); cerr != nil {
+					s.mu.Lock()
+					s.closeErr = errors.Join(s.closeErr, cerr)
+					s.mu.Unlock()
 				}
+				return
 			}
 			w.WriteHeader(http.StatusBadGateway)
 			return
@@ -469,7 +527,10 @@ func (s *Server) handleHeadObject(w http.ResponseWriter, key string) {
 
 func (s *Server) handleDeleteObject(w http.ResponseWriter, key string) {
 	s.mu.Lock()
-	delete(s.objects, key)
+	if _, existed := s.objects[key]; existed {
+		delete(s.objects, key)
+		s.deleted = append(s.deleted, key)
+	}
 	s.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }

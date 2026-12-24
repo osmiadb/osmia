@@ -149,6 +149,43 @@ var (
 	spaceGen      atomic.Uint64
 )
 
+var (
+	clonePinnedMu      sync.Mutex
+	clonePinnedLastID  uint64
+	clonePinnedReaders = map[uint64]func() int64{}
+)
+
+// OnClonePinnedBytes registers fn to report WAL bytes currently pinned by
+// active clone floors for the clone_pinned control op. The returned remove
+// function detaches only this registration.
+func OnClonePinnedBytes(fn func() int64) (remove func()) {
+	if fn == nil {
+		return func() {}
+	}
+	clonePinnedMu.Lock()
+	clonePinnedLastID++
+	id := clonePinnedLastID
+	clonePinnedReaders[id] = fn
+	clonePinnedMu.Unlock()
+	return func() {
+		clonePinnedMu.Lock()
+		delete(clonePinnedReaders, id)
+		clonePinnedMu.Unlock()
+	}
+}
+
+func readClonePinnedBytes() (int64, error) {
+	clonePinnedMu.Lock()
+	if len(clonePinnedReaders) == 0 {
+		clonePinnedMu.Unlock()
+		return 0, errors.New("no clone pinned bytes reader is registered")
+	}
+	ids := slices.Sorted(maps.Keys(clonePinnedReaders))
+	fn := clonePinnedReaders[ids[len(ids)-1]]
+	clonePinnedMu.Unlock()
+	return fn(), nil
+}
+
 const (
 	wireSpaceAvail = "avail"
 	wireSpaceCap   = "cap"
@@ -743,13 +780,14 @@ type response struct {
 	// Scenes holds the counts returned by the scenes request.
 	Scenes map[string]uint64 `json:"scenes,omitempty"`
 	// Now is the time of the clock after the clock or space request, in RFC 3339Nano.
-	Now        string            `json:"now,omitempty"`
-	AvailBytes *uint64           `json:"avail_bytes,omitempty"`
-	UsedBytes  *uint64           `json:"used_bytes,omitempty"`
-	SpaceGen   *uint64           `json:"space_gen,omitempty"`
-	Error      string            `json:"error,omitempty"`
-	Reason     string            `json:"reason,omitempty"`
-	Metadata   map[string]string `json:"metadata,omitempty"`
+	Now              string            `json:"now,omitempty"`
+	AvailBytes       *uint64           `json:"avail_bytes,omitempty"`
+	UsedBytes        *uint64           `json:"used_bytes,omitempty"`
+	SpaceGen         *uint64           `json:"space_gen,omitempty"`
+	PinnedCloneBytes *int64            `json:"pinned_clone_bytes,omitempty"`
+	Error            string            `json:"error,omitempty"`
+	Reason           string            `json:"reason,omitempty"`
+	Metadata         map[string]string `json:"metadata,omitempty"`
 }
 
 // handle runs the request in the line b, and returns the response.
@@ -922,11 +960,17 @@ func handle(b []byte, resume func()) response {
 			Now:        nowStr,
 			SpaceGen:   new(gen),
 		}
+	case "clone_pinned":
+		pinned, err := readClonePinnedBytes()
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		return response{PinnedCloneBytes: new(pinned)}
 	case "resume":
 		resume()
 		return response{}
 	default:
-		return response{Error: fmt.Sprintf("unknown op %q; the ops are ports, fault, stalled, pass, defect, scene, scenes, threshold, clock, space, resume", req.Op)}
+		return response{Error: fmt.Sprintf("unknown op %q; the ops are ports, fault, stalled, pass, defect, scene, scenes, threshold, clock, space, clone_pinned, resume", req.Op)}
 	}
 }
 

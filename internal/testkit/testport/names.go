@@ -30,6 +30,7 @@ const (
 	BackupDestinationUnreachable = "backup_destination_unreachable"
 	BackupDestinationConflict409 = "backup_destination_conflict_409"
 	BackupBaseUploadHold         = "backup_base_upload_hold"
+	CloneStreamHold              = "clone_stream_hold"
 
 	// The defects.
 	DiskFullAllowsWrites           = "disk_full_allows_writes"

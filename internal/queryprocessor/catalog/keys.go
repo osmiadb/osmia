@@ -37,13 +37,13 @@ func KeyName(def *Table, k Key, n int) (kind, name string, columns []string) {
 		kind, ids = KeyTypePrimaryKey, def.PrimaryKey.Columns
 	case UniqueKeyKind:
 		for _, u := range def.Uniques {
-			if u.ID == k.constraint {
+			if u.Stage == StagePublic && u.ID == k.constraint {
 				kind, name, ids = KeyTypeUnique, u.Name, u.Columns
 			}
 		}
 	case IndexKeyKind:
 		for _, ix := range def.Indexes {
-			if ix.ID == k.index {
+			if ix.Stage == StagePublic && ix.ID == k.index {
 				kind, ids = KeyTypeIndex, []ColumnID{ix.Column}
 				name = columnName(def, ix.Column)
 			}
@@ -70,13 +70,13 @@ func KeyNameIdent(def *Table, k Key, n int) (name dberr.Ident, columns []dberr.I
 		ids = def.PrimaryKey.Columns
 	case UniqueKeyKind:
 		for _, u := range def.Uniques {
-			if u.ID == k.constraint {
+			if u.Stage == StagePublic && u.ID == k.constraint {
 				name, ids = dberr.IdentOf(u), u.Columns
 			}
 		}
 	case IndexKeyKind:
 		for _, ix := range def.Indexes {
-			if ix.ID == k.index {
+			if ix.Stage == StagePublic && ix.ID == k.index {
 				ids = []ColumnID{ix.Column}
 				if pos, found := def.ColumnIndex(ix.Column); found {
 					name = dberr.IdentOf(def.Columns[pos])

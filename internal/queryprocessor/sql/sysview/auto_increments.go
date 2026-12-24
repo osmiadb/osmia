@@ -44,7 +44,7 @@ func readAutoIncrements(c *Context, yield func(row systemviews.AutoIncrementsRow
 			typeName = types.StringValue(tn)
 		}
 		for _, col := range t.Columns {
-			if !col.AutoIncrement {
+			if !col.AutoIncrement || col.Stage != catalog.StagePublic {
 				continue
 			}
 			span, err := tablekey.AutoIncrementSpan(t.ID, col.ID, scope)

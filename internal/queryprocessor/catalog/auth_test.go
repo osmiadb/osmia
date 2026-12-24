@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -44,7 +45,7 @@ func mustValidName(t testing.TB, s string) types.ValidName {
 func TestAuthKeysAndRecordsRoundTrip(t *testing.T) {
 	role := mustRole(t, "app_server")
 	parent := mustRole(t, "billing_reader")
-	rec := RoleRecord{Name: role, MemberOf: []authz.RoleName{parent}}
+	rec := RoleRecord{Name: role, MemberOf: []authz.RoleName{parent}, RoleID: opt.Some(ids.ObjectID(11))}
 	rk := RoleKey(role)
 	gotRole, err := DecodeRoleKey(rk)
 	if err != nil || gotRole != role {
@@ -55,7 +56,7 @@ func TestAuthKeysAndRecordsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	gotRec, err := DecodeRoleRecord(rb)
-	if err != nil || gotRec.Name != rec.Name || !slices.Equal(gotRec.MemberOf, rec.MemberOf) {
+	if err != nil || gotRec.Name != rec.Name || gotRec.RoleID != rec.RoleID || !slices.Equal(gotRec.MemberOf, rec.MemberOf) {
 		t.Fatalf("DecodeRoleRecord = (%+v, %v), want %+v", gotRec, err, rec)
 	}
 
@@ -150,8 +151,8 @@ func TestAuthSnapshotPrivilegesAndScanBytes(t *testing.T) {
 
 	parent := mustRole(t, "base")
 	child := mustRole(t, "worker")
-	put(RoleKey(parent), mustEnc(EncodeRoleRecord(RoleRecord{Name: parent})))
-	put(RoleKey(child), mustEnc(EncodeRoleRecord(RoleRecord{Name: child, MemberOf: []authz.RoleName{parent}})))
+	put(RoleKey(parent), mustEnc(EncodeRoleRecord(RoleRecord{Name: parent, RoleID: opt.Some(ids.ObjectID(1))})))
+	put(RoleKey(child), mustEnc(EncodeRoleRecord(RoleRecord{Name: child, MemberOf: []authz.RoleName{parent}, RoleID: opt.Some(ids.ObjectID(2))})))
 
 	billingSchema := mustValidName(t, "billing")
 	invoicesTable := mustValidName(t, "invoices")
@@ -279,6 +280,123 @@ func TestRoleGraphMaxDepthAndCycles(t *testing.T) {
 	roles[a] = RoleRecord{Name: a, MemberOf: []authz.RoleName{c}}
 	if _, ok := RoleGraphMaxDepth(roles); ok {
 		t.Fatal("expected cycle detection")
+	}
+}
+
+func TestRoleRecordRoleIDValidationAndHasRolesPrivilege(t *testing.T) {
+	user := mustRole(t, "worker")
+	admin := authz.RoleAdmin()
+	if _, err := EncodeRoleRecord(RoleRecord{Name: admin, BuiltIn: true, RoleID: opt.Some(ids.ObjectID(5))}); err == nil {
+		t.Fatal("EncodeRoleRecord accepted built-in role with RoleID")
+	}
+	if _, err := EncodeRoleRecord(RoleRecord{Name: user}); err == nil {
+		t.Fatal("EncodeRoleRecord accepted user role without RoleID")
+	}
+	if _, err := EncodeRoleRecord(RoleRecord{Name: user, RoleID: opt.Some(ids.ObjectID(0))}); err == nil {
+		t.Fatal("EncodeRoleRecord accepted user role with Some(0)")
+	}
+	if b, err := marshal(&internalv1.RoleRecord{Name: admin.String(), BuiltIn: true, RoleId: 5}); err != nil {
+		t.Fatal(err)
+	} else if _, err := DecodeRoleRecord(b); err == nil {
+		t.Fatal("DecodeRoleRecord accepted built-in role with RoleID")
+	}
+	if b, err := marshal(&internalv1.RoleRecord{Name: user.String(), BuiltIn: false, RoleId: 0}); err != nil {
+		t.Fatal(err)
+	} else if _, err := DecodeRoleRecord(b); err == nil {
+		t.Fatal("DecodeRoleRecord accepted user role with role_id=0")
+	}
+	encodedUser, err := EncodeRoleRecord(RoleRecord{Name: user, RoleID: opt.Some(ids.ObjectID(42))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decodedUser, err := DecodeRoleRecord(encodedUser)
+	if err != nil || decodedUser.RoleID != opt.Some(ids.ObjectID(42)) {
+		t.Fatalf("DecodeRoleRecord(user) = (%+v, %v), want RoleID Some(42)", decodedUser, err)
+	}
+
+	kv := map[string][]byte{}
+	mustEnc := func(b []byte, err error) []byte {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	recreated := mustRole(t, "recreated")
+	other := mustRole(t, "other")
+	kv[string(RoleKey(recreated))] = mustEnc(EncodeRoleRecord(RoleRecord{Name: recreated, RoleID: opt.Some(ids.ObjectID(20))}))
+	kv[string(RoleKey(other))] = mustEnc(EncodeRoleRecord(RoleRecord{Name: other, RoleID: opt.Some(ids.ObjectID(30))}))
+	pub, tbl := mustValidName(t, "public"), mustValidName(t, "items")
+	g := GrantRecord{Role: recreated, Privilege: authz.PrivSelect, Target: TableGrantTarget(pub, tbl)}
+	kv[string(mustEnc(GrantKey(g)))] = mustEnc(EncodeGrantRecord(g))
+	gOther := GrantRecord{Role: other, Privilege: authz.PrivSelect, Target: TableGrantTarget(pub, tbl)}
+	kv[string(mustEnc(GrantKey(gOther)))] = mustEnc(EncodeGrantRecord(gOther))
+
+	snap, err := NewVersions().Take(1).Auth(scanOf(kv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: authz.TableTarget(pub, tbl)}
+	if !snap.HasRolesPrivilege([]RoleIdentity{{Name: admin}}, req) {
+		t.Error("built-in admin with None RoleID should hold SELECT")
+	}
+	if snap.HasRolesPrivilege([]RoleIdentity{{Name: admin, RoleID: opt.Some(ids.ObjectID(1))}}, req) {
+		t.Error("built-in admin with Some RoleID must be rejected")
+	}
+	if !snap.HasRolesPrivilege([]RoleIdentity{{Name: recreated, RoleID: opt.Some(ids.ObjectID(20))}}, req) {
+		t.Error("matching RoleID should hold SELECT")
+	}
+	if snap.HasRolesPrivilege([]RoleIdentity{{Name: recreated, RoleID: opt.Some(ids.ObjectID(10))}}, req) {
+		t.Error("stale RoleID after DROP+CREATE ROLE must be rejected")
+	}
+	if snap.HasRolesPrivilege([]RoleIdentity{{Name: recreated}}, req) {
+		t.Error("missing RoleID for user role must be rejected")
+	}
+	if snap.HasRolesPrivilege([]RoleIdentity{{Name: recreated, RoleID: opt.Some(ids.ObjectID(0))}}, req) {
+		t.Error("zero RoleID for user role must be rejected")
+	}
+	if !snap.HasRolesPrivilege([]RoleIdentity{
+		{Name: recreated, RoleID: opt.Some(ids.ObjectID(10))},
+		{Name: other, RoleID: opt.Some(ids.ObjectID(30))},
+	}, req) {
+		t.Error("valid sibling role should grant SELECT even when another role has stale RoleID")
+	}
+
+	// Transitive inheritance: child -> mid -> parent, where parent holds SELECT.
+	parent := mustRole(t, "parent")
+	mid := mustRole(t, "mid")
+	child := mustRole(t, "child")
+	kv[string(RoleKey(parent))] = mustEnc(EncodeRoleRecord(RoleRecord{Name: parent, RoleID: opt.Some(ids.ObjectID(40))}))
+	kv[string(RoleKey(mid))] = mustEnc(EncodeRoleRecord(RoleRecord{Name: mid, MemberOf: []authz.RoleName{parent}, RoleID: opt.Some(ids.ObjectID(41))}))
+	kv[string(RoleKey(child))] = mustEnc(EncodeRoleRecord(RoleRecord{Name: child, MemberOf: []authz.RoleName{mid}, RoleID: opt.Some(ids.ObjectID(42))}))
+	gParent := GrantRecord{Role: parent, Privilege: authz.PrivSelect, Target: TableGrantTarget(pub, tbl)}
+	kv[string(mustEnc(GrantKey(gParent)))] = mustEnc(EncodeGrantRecord(gParent))
+
+	tSnap, err := NewVersions().Take(2).Auth(scanOf(kv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tSnap.HasRolesPrivilege([]RoleIdentity{{Name: child, RoleID: opt.Some(ids.ObjectID(42))}}, req) {
+		t.Error("child with matching RoleID should inherit parent SELECT transitively via mid")
+	}
+	if tSnap.HasRolesPrivilege([]RoleIdentity{{Name: child, RoleID: opt.Some(ids.ObjectID(9))}}, req) {
+		t.Error("child with stale RoleID must not inherit parent SELECT transitively")
+	}
+	// Recreate parent with a strictly newer RoleID; old parent ID must be rejected
+	// while new parent ID succeeds, and mid with a stale ID must be rejected.
+	kv[string(RoleKey(parent))] = mustEnc(EncodeRoleRecord(RoleRecord{Name: parent, RoleID: opt.Some(ids.ObjectID(50))}))
+	rSnap, err := NewVersions().Take(3).Auth(scanOf(kv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rSnap.HasRolesPrivilege([]RoleIdentity{{Name: parent, RoleID: opt.Some(ids.ObjectID(40))}}, req) {
+		t.Error("recreated parent queried with old RoleID must be rejected")
+	}
+	if !rSnap.HasRolesPrivilege([]RoleIdentity{{Name: parent, RoleID: opt.Some(ids.ObjectID(50))}}, req) {
+		t.Error("recreated parent queried with new RoleID should hold SELECT")
+	}
+	if rSnap.HasRolesPrivilege([]RoleIdentity{{Name: mid, RoleID: opt.Some(ids.ObjectID(11))}}, req) {
+		t.Error("mid with stale RoleID must not inherit parent SELECT")
 	}
 }
 

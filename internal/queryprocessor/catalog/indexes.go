@@ -18,6 +18,9 @@ type Index struct {
 	Column ColumnID
 	// KeyVersion is the version of the encoding of the keys of the entries.
 	KeyVersion KeyVersion
+	// Stage is the online schema transition stage of the index. Its zero
+	// value is StagePublic.
+	Stage SchemaStage
 }
 
 // MultiValued reports whether ix is a multi-valued index on an Array(T) column
@@ -38,6 +41,9 @@ type Unique struct {
 	Columns []ColumnID
 	// KeyVersion is the version of the encoding of the keys of the entries.
 	KeyVersion KeyVersion
+	// Stage is the online schema transition stage of the unique constraint.
+	// Its zero value is StagePublic.
+	Stage SchemaStage
 }
 
 // IdentName returns the name of the unique constraint.
@@ -49,6 +55,9 @@ type Check struct {
 	ID        ConstraintID
 	Name      string
 	Condition Expression
+	// Stage is the online schema transition stage of the CHECK constraint.
+	// Its zero value is StagePublic.
+	Stage SchemaStage
 }
 
 // IdentName returns the name of the CHECK constraint.
@@ -93,13 +102,13 @@ func (t *Table) AddUnique(name string, columns []ColumnID) (ConstraintID, error)
 	return id, nil
 }
 
-// UniqueOn returns the first UNIQUE constraint of t whose columns are the
-// columns cols in any order, and true, or false when t has none. A table has
-// at most one UNIQUE constraint on a set of columns, so a LINK that names
-// the columns of a key names one key.
+// UniqueOn returns the first public UNIQUE constraint of t whose columns are
+// the columns cols in any order, and true, or false when t has none. A table
+// has at most one public UNIQUE constraint on a set of columns, so a LINK that
+// names the columns of a key names one key.
 func (t *Table) UniqueOn(cols []ColumnID) (Unique, bool) {
 	for _, u := range t.Uniques {
-		if sameColumnSet(u.Columns, cols) {
+		if u.Stage == StagePublic && sameColumnSet(u.Columns, cols) {
 			return u, true
 		}
 	}
@@ -120,11 +129,11 @@ func sameColumnSet(a, b []ColumnID) bool {
 	return true
 }
 
-// IndexOf returns the secondary index of t on column id. found is false when
-// t has no such index.
+// IndexOf returns the public secondary index of t on column id. found is
+// false when t has no such public index.
 func (t *Table) IndexOf(id ColumnID) (ix Index, found bool) {
 	for _, ix := range t.Indexes {
-		if ix.Column == id {
+		if ix.Stage == StagePublic && ix.Column == id {
 			return ix, true
 		}
 	}
@@ -152,6 +161,7 @@ func (t *Table) Clone() *Table {
 	c.Checks = slices.Clone(t.Checks)
 	c.Links = slices.Clone(t.Links)
 	c.IncomingTableLinks = slices.Clone(t.IncomingTableLinks)
+	c.PendingDDL = clonePendingDDLs(t.PendingDDL)
 	return &c
 }
 
@@ -219,7 +229,7 @@ func inKeyOf(t *Table, id ColumnID) bool {
 // from 1 to t.MaxIndexID and unique, the key version is known, each column
 // exists in t at most once among Indexes, has an indexable type, and is not
 // the sole column of a single-column primary key.
-func (t *Table) validateIndexes() error {
+func (t *Table) validateIndexes(rebuildShadows map[IndexID]bool) error {
 	takes := func(c Column) bool {
 		if c.Type.Kind() == types.Array {
 			return c.Type.Elem().Kind().Ordered()
@@ -239,7 +249,10 @@ func (t *Table) validateIndexes() error {
 				return fmt.Errorf("the table %d has two indexes with the ID %d", t.ID, ix.ID)
 			}
 			if other.Column == ix.Column {
-				return fmt.Errorf("the table %d has two indexes on the column %d", t.ID, ix.Column)
+				pairAllowed := (other.Stage == StagePublic && rebuildShadows[ix.ID]) || (ix.Stage == StagePublic && rebuildShadows[other.ID])
+				if !pairAllowed {
+					return fmt.Errorf("the table %d has two indexes on the column %d", t.ID, ix.Column)
+				}
 			}
 		}
 		if err := t.checkKeyColumns(what, []ColumnID{ix.Column}, takes); err != nil {
@@ -255,16 +268,17 @@ func (t *Table) validateIndexes() error {
 // validateConstraints checks the unique constraints and the CHECK
 // constraints of t: each ID is from 1 to t.MaxConstraintID and is the ID
 // of no other constraint, the primary key included, and each name is set
-// and is the name of no other constraint. A unique constraint has a known
-// key version, and at least one column, each a column of t at most once, of
-// a type with an order. A CHECK constraint has the text of its condition.
-func (t *Table) validateConstraints() error {
+// and is the name of no other constraint, except that a shadow unique owned
+// by PendingRebuildKey may share the name and columns of its public unique.
+func (t *Table) validateConstraints(rebuildShadows map[ConstraintID]bool) error {
 	type constraint struct {
-		id   ConstraintID
-		name string
+		id     ConstraintID
+		name   string
+		stage  SchemaStage
+		unique bool
 	}
-	seen := []constraint{{t.PrimaryKey.ID, t.PrimaryKey.Name}}
-	add := func(id ConstraintID, name string) error {
+	seen := []constraint{{id: t.PrimaryKey.ID, name: t.PrimaryKey.Name, stage: StagePublic}}
+	add := func(id ConstraintID, name string, stage SchemaStage, isUnique bool) error {
 		switch {
 		case id == 0 || id > t.MaxConstraintID:
 			return fmt.Errorf("the constraint %q of the table %d has the ID %d, which is not from 1 to the highest constraint ID %d", name, t.ID, id, t.MaxConstraintID)
@@ -276,14 +290,17 @@ func (t *Table) validateConstraints() error {
 				return fmt.Errorf("the table %d has two constraints with the ID %d", t.ID, id)
 			}
 			if c.name == name {
-				return fmt.Errorf("the table %d has two constraints with the name %q", t.ID, name)
+				pairAllowed := isUnique && c.unique && ((c.stage == StagePublic && rebuildShadows[id]) || (stage == StagePublic && rebuildShadows[c.id]))
+				if !pairAllowed {
+					return fmt.Errorf("the table %d has two constraints with the name %q", t.ID, name)
+				}
 			}
 		}
-		seen = append(seen, constraint{id, name})
+		seen = append(seen, constraint{id: id, name: name, stage: stage, unique: isUnique})
 		return nil
 	}
-	for _, u := range t.Uniques {
-		if err := add(u.ID, u.Name); err != nil {
+	for i, u := range t.Uniques {
+		if err := add(u.ID, u.Name, u.Stage, true); err != nil {
 			return err
 		}
 		what := fmt.Sprintf("the unique constraint %q of the table %d", u.Name, t.ID)
@@ -296,12 +313,18 @@ func (t *Table) validateConstraints() error {
 		if err := t.checkKeyColumns(what, u.Columns, func(c Column) bool { return c.Type.Keyable() }); err != nil {
 			return err
 		}
-		if other, found := t.UniqueOn(u.Columns); found && other.ID != u.ID {
-			return fmt.Errorf("%s has the columns of the unique constraint %q", what, other.Name)
+		for _, other := range t.Uniques[:i] {
+			if !sameColumnSet(other.Columns, u.Columns) {
+				continue
+			}
+			pairAllowed := (other.Stage == StagePublic && rebuildShadows[u.ID]) || (u.Stage == StagePublic && rebuildShadows[other.ID])
+			if !pairAllowed {
+				return fmt.Errorf("%s has the columns of the unique constraint %q", what, other.Name)
+			}
 		}
 	}
 	for _, c := range t.Checks {
-		if err := add(c.ID, c.Name); err != nil {
+		if err := add(c.ID, c.Name, c.Stage, false); err != nil {
 			return err
 		}
 		if c.Condition.SQL == "" {

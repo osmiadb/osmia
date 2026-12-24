@@ -59,9 +59,10 @@ func indexed(t *testing.T, id catalog.ObjectID) *catalog.Table {
 
 // DroppedSpans gives the entries of each index and unique constraint that
 // the new definition does not have, the counters of each AUTO_INCREMENT
-// column that it does not have, and the row ID map and counters when the
-// last bitmap index of a SHARED table goes. A table that is not SHARED keeps
-// its row IDs without an index. A change that keeps them drops nothing.
+// column that it does not have, and the row ID map (retaining the row ID
+// counter) when the last bitmap index of a SHARED table goes. A table that is
+// not SHARED keeps its row IDs without an index. A change that keeps them
+// drops nothing.
 func TestDroppedSpansHoldTheKeysThatTheChangeTakesAway(t *testing.T) {
 	old := indexed(t, 9)
 	all := keyspace.AllTenants()
@@ -75,7 +76,7 @@ func TestDroppedSpansHoldTheKeysThatTheChangeTakesAway(t *testing.T) {
 	index := span(tablekey.IndexEntrySpan(9, old.Indexes[0].ID, all))
 	unique := span(tablekey.UniqueEntrySpan(9, old.Uniques[0].ID, all))
 	counter := span(tablekey.AutoIncrementSpan(9, 4, all))
-	rowIDs := []keyspace.Span{tablekey.RowIdMapGroupSpan(9), tablekey.RowIdCounterGroupSpan(9)}
+	rowIDs := []keyspace.Span{tablekey.RowIdMapGroupSpan(9)}
 	shared := old.Clone()
 	shared.Shared = true
 	without := func(from *catalog.Table, change func(*catalog.Table)) *catalog.Table {

@@ -77,8 +77,8 @@ func (m memState) apply(t *testing.T, mutations []logentry.Mutation) {
 }
 
 // syncTables returns a table 9 with an index, and the same table after the
-// index went: a SHARED table, so the drop of its last index also takes
-// away its row IDs.
+// index went: a SHARED table, so the drop of its last index takes away its
+// index entries and row ID map while retaining its row ID counter.
 func syncTables(t *testing.T) (old, def *Table) {
 	t.Helper()
 	old = accounts(t, 9)
@@ -202,8 +202,8 @@ func TestChangedTableSpansDeletesWhatTheChangeTookAway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(spans) != 3 || !reflect.DeepEqual(got, rangeDeletes(spans)) {
-		t.Fatalf("the sync deletes %v, want the 3 spans %v", got, spans)
+	if len(spans) != 2 || !reflect.DeepEqual(got, rangeDeletes(spans)) {
+		t.Fatalf("the sync deletes %v, want the 2 spans %v", got, spans)
 	}
 	if more, err := changedTableSpans(NameKey(PublicID, "t"), []byte{1}, []byte{2}); err != nil || more != nil {
 		t.Errorf("the sync of a name deletes %v, %v, want nothing", more, err)

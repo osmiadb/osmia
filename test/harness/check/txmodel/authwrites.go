@@ -80,6 +80,7 @@ type authExpect struct {
 	nextFreshID uint64
 
 	sawCreateToken bool
+	sawCreateRole  bool
 
 	roles   map[string]catalog.RoleRecord
 	grants  map[authGrantEntry]bool
@@ -107,6 +108,11 @@ func newAuthExpect(m *Model) authExpect {
 // including IF NOT EXISTS no-ops, because execution allocates an ObjectID
 // before checking whether the token name already exists.
 func (e *authExpect) HasCreatedToken() bool { return e.sawCreateToken }
+
+// HasCreatedRole reports whether any CREATE ROLE statement created a new role
+// in the batch, excluding IF NOT EXISTS no-ops because ddl.CreateRole checks
+// existence before calling NewObjectID.
+func (e *authExpect) HasCreatedRole() bool { return e.sawCreateRole }
 
 func (e *authExpect) ensureInit() {
 	if e.initialized {
@@ -363,6 +369,7 @@ func (e *authExpect) createRole(s *syntax.CreateRole) error {
 		}
 		return fmt.Errorf("the role %q already exists", role.String())
 	}
+	e.sawCreateRole = true
 	e.putRole(catalog.RoleRecord{Name: role, BuiltIn: false, MemberOf: nil})
 	return nil
 }

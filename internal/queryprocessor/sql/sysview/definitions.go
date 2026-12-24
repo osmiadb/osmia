@@ -272,13 +272,18 @@ func readTableTenants(c *Context, yield func(row systemviews.TableTenantsRow[typ
 // their SQL text.
 func readColumns(c *Context, yield func(row systemviews.ColumnsRow[types.Value]) error) error {
 	return eachObject(c, func(schema string, kind catalog.ObjectKind, name string, o definedObject) error {
-		for i, col := range o.cols.Columns {
+		var ordinal uint64
+		for _, col := range o.cols.Columns {
+			if col.Stage != catalog.StagePublic {
+				continue
+			}
+			ordinal++
 			err := yield(systemviews.ColumnsRow[types.Value]{
 				SchemaName:      types.StringValue(schema),
 				ObjectType:      types.StringValue(kind.ObjectType()),
 				ObjectName:      types.StringValue(name),
 				ColumnName:      types.StringValue(col.Name),
-				OrdinalPosition: types.Uint64Value(uint64(i + 1)),
+				OrdinalPosition: types.Uint64Value(ordinal),
 				DataType:        types.StringValue(col.Type.String()),
 				IsNullable:      types.BoolValue(col.Type.Nullable()),
 				DefaultExpr:     expression(col.Default),
@@ -311,6 +316,9 @@ func readIndexes(c *Context, yield func(row systemviews.IndexesRow[types.Value])
 		}
 		entries := make([]entry, 0, len(t.Indexes))
 		for _, ix := range t.Indexes {
+			if ix.Stage != catalog.StagePublic {
+				continue
+			}
 			col, err := columnName(t.ID, t.Columns, ix.Column)
 			if err != nil {
 				return err
@@ -345,6 +353,9 @@ func readLinks(c *Context, yield func(row systemviews.LinksRow[types.Value]) err
 		links := slices.Clone(o.cols.Links)
 		slices.SortFunc(links, func(a, b catalog.Link) int { return cmp.Compare(a.Name, b.Name) })
 		for _, l := range links {
+			if l.Stage != catalog.StagePublic {
+				continue
+			}
 			cols, err := columnList(o, l.Columns)
 			if err != nil {
 				return err
@@ -419,6 +430,9 @@ func readConstraints(c *Context, yield func(row systemviews.ConstraintsRow[types
 				return err
 			}
 			for _, u := range t.Uniques {
+				if u.Stage != catalog.StagePublic {
+					continue
+				}
 				cols, err := columnList(o, u.Columns)
 				if err != nil {
 					return err
@@ -429,6 +443,9 @@ func readConstraints(c *Context, yield func(row systemviews.ConstraintsRow[types
 			}
 		}
 		for _, ch := range o.cols.Checks {
+			if ch.Stage != catalog.StagePublic {
+				continue
+			}
 			if err := row(ch.Name, checkType, []types.Value{}, types.StringValue(ch.Condition.SQL), types.Null()); err != nil {
 				return err
 			}

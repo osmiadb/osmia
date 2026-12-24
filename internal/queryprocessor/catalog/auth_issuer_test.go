@@ -221,7 +221,7 @@ func TestLoadAuthSnapshotLoadsIssuersWithoutTenantGrantsAndCountsUnscopedAdminIs
 	// counts as an active unbound admin credential in HasActiveUnscopedAdmin
 	// and CountUnboundAdminCredentials.
 	adminChild := mustRole(t, "admin_child")
-	put(RoleKey(adminChild), mustEnc(EncodeRoleRecord(RoleRecord{Name: adminChild, MemberOf: []authz.RoleName{authz.RoleAdmin()}})))
+	put(RoleKey(adminChild), mustEnc(EncodeRoleRecord(RoleRecord{Name: adminChild, MemberOf: []authz.RoleName{authz.RoleAdmin()}, RoleID: opt.Some(ids.ObjectID(1))})))
 
 	issAdmin := TokenIssuerRecord{
 		Name:       mustIssuerName(t, "admin_issuer"),

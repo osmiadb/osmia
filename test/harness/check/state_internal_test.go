@@ -548,6 +548,93 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 		m2.Tables[string(ghostMap)] = "pk"
 		stateReports(t, CheckState(m2, sqlmodel.DefaultTenantLayout()), "row_id_map key", "of the table 999, which has no descriptor")
 	})
+
+	t.Run("SHARED table with MaxIndexID > 0 retains row_id_counter", func(t *testing.T) {
+		droppedIdx := catalog.NewTable(13)
+		droppedIdx.Shared = true
+		for _, c := range []struct {
+			name string
+			typ  types.Type
+		}{{"id", types.Of(types.Int64)}, {"val", types.Of(types.Int64)}} {
+			if _, err := droppedIdx.AddColumn(c.name, c.typ); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := droppedIdx.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+			t.Fatal(err)
+		}
+		droppedIdx.MaxIndexID = 1
+		m := clone()
+		desc, err := catalog.EncodeDescriptor(droppedIdx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[string(catalog.DescriptorKey(droppedIdx.ID))] = string(desc)
+		k, v, err := codec.Table{TableRef: catalog.TableRef{Def: droppedIdx}}.EncodeRow([]types.Value{types.Int64Value(1), types.Int64Value(10)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[string(k)] = string(codec.PrependRowID(v, 3))
+		ck, err := tablekey.RowIdCounterKey(droppedIdx.ID, keyspace.NoTenant())
+		if err != nil {
+			t.Fatal(err)
+		}
+		okVal, err := proto.Marshal(&internalv1.RowIdCounter{HighestRowId: 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[string(ck)] = string(okVal)
+		if vs := CheckState(m, sqlmodel.DefaultTenantLayout()); len(vs) != 0 {
+			t.Fatalf("expected retained row_id_counter on SHARED table with MaxIndexID>0 to pass, got %v", vs)
+		}
+		lowVal, err := proto.Marshal(&internalv1.RowIdCounter{HighestRowId: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[string(ck)] = string(lowVal)
+		stateReports(t, CheckState(m, sqlmodel.DefaultTenantLayout()), "row_id_counter entry", "below max live row_id 3")
+	})
+
+	t.Run("duplicate role_id and serial RoleID normalization", func(t *testing.T) {
+		r1, err := authz.ParseRoleName("role_one")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r2, err := authz.ParseRoleName("role_two")
+		if err != nil {
+			t.Fatal(err)
+		}
+		enc := func(r authz.RoleName, id ids.ObjectID) string {
+			b, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: r, RoleID: opt.Some(id)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(b)
+		}
+		dupModel := history.Model{Tables: map[string]string{
+			string(catalog.RoleKey(r1)): enc(r1, 50),
+			string(catalog.RoleKey(r2)): enc(r2, 50),
+		}}
+		_, vs := decodeAuthState(dupModel, stateViolation)
+		if len(vs) == 0 || !strings.Contains(vs[0].Message, "shares role_id 50") {
+			t.Fatalf("decodeAuthState duplicate RoleID = %v, want shares role_id 50", vs)
+		}
+
+		runModel := history.Model{Tables: map[string]string{
+			string(catalog.RoleKey(r1)): enc(r1, 50),
+		}}
+		serialModel := history.Model{Tables: map[string]string{
+			string(catalog.RoleKey(r1)): enc(r1, 99),
+		}}
+		snapA, vsA := decodeAuthState(runModel, stateViolation)
+		snapB, vsB := decodeAuthState(serialModel, stateViolation)
+		if len(vsA) != 0 || len(vsB) != 0 {
+			t.Fatalf("unexpected decode violations: %v %v", vsA, vsB)
+		}
+		if diff := compareAuthSnapshots(snapA, snapB); len(diff) != 0 {
+			t.Fatalf("compareAuthSnapshots failed to normalize internal RoleID: %v", diff)
+		}
+	})
 }
 
 func authRoleKey(name string) string {
@@ -556,7 +643,19 @@ func authRoleKey(name string) string {
 
 func authRoleVal(t *testing.T, name string, builtIn bool, members ...string) string {
 	t.Helper()
-	b, err := proto.Marshal(&internalv1.RoleRecord{Name: name, BuiltIn: builtIn, MemberOf: members})
+	var roleID uint64
+	if !builtIn {
+		var h uint64 = 14695981039346656037
+		for _, ch := range []byte(name) {
+			h ^= uint64(ch)
+			h *= 1099511628211
+		}
+		if h == 0 {
+			h = 1
+		}
+		roleID = h
+	}
+	b, err := proto.Marshal(&internalv1.RoleRecord{Name: name, BuiltIn: builtIn, MemberOf: members, RoleId: roleID})
 	if err != nil {
 		t.Fatal(err)
 	}

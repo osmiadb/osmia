@@ -140,21 +140,23 @@ func TestExecAuthTokenIssuerParkingHandoffAndUnscopedAdminIssuerGuard(t *testing
 		t.Fatalf("move b to sub-1: %v", err)
 	}
 	// Verify generation counters incremented properly (a: 2, b: 3).
-	rawA, foundA, err := tx.Lookup(catalog.IssuerKey(101))
-	if err != nil || !foundA {
-		t.Fatalf("lookup issuer a: (%v, %v)", foundA, err)
+	generations := map[string]uint64{}
+	span := catalog.IssuerSpan()
+	if err := tx.Scan(nil, span.Start, span.End, func(_, value []byte) error {
+		rec, err := catalog.DecodeTokenIssuerRecord(value)
+		if err != nil {
+			return err
+		}
+		generations[rec.Name.String()] = uint64(rec.Generation)
+		return nil
+	}); err != nil {
+		t.Fatalf("scan issuers: %v", err)
 	}
-	recA, err := catalog.DecodeTokenIssuerRecord(rawA)
-	if err != nil || recA.Generation != 2 {
-		t.Fatalf("issuer a = (%+v, %v), want generation 2", recA, err)
+	if got, found := generations["a"]; !found || got != 2 {
+		t.Fatalf("issuer a = (generation %d, found %t), want generation 2", got, found)
 	}
-	rawB, foundB, err := tx.Lookup(catalog.IssuerKey(102))
-	if err != nil || !foundB {
-		t.Fatalf("lookup issuer b: (%v, %v)", foundB, err)
-	}
-	recB, err := catalog.DecodeTokenIssuerRecord(rawB)
-	if err != nil || recB.Generation != 3 {
-		t.Fatalf("issuer b = (%+v, %v), want generation 3", recB, err)
+	if got, found := generations["b"]; !found || got != 3 {
+		t.Fatalf("issuer b = (generation %d, found %t), want generation 3", got, found)
 	}
 
 	// Dropping b and widening a to NULL in the same tx succeeds.

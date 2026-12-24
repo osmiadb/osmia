@@ -49,8 +49,8 @@ func TestAuthSystemViews(t *testing.T) {
 
 	base := parseRole("base")
 	app := parseRole("app")
-	s.keys[string(catalog.RoleKey(base))] = mustEnc(catalog.EncodeRoleRecord(catalog.RoleRecord{Name: base, MemberOf: []authz.RoleName{authz.RoleReadAll()}}))
-	s.keys[string(catalog.RoleKey(app))] = mustEnc(catalog.EncodeRoleRecord(catalog.RoleRecord{Name: app, MemberOf: []authz.RoleName{base}}))
+	s.keys[string(catalog.RoleKey(base))] = mustEnc(catalog.EncodeRoleRecord(catalog.RoleRecord{Name: base, MemberOf: []authz.RoleName{authz.RoleReadAll()}, RoleID: opt.Some(ids.ObjectID(1))}))
+	s.keys[string(catalog.RoleKey(app))] = mustEnc(catalog.EncodeRoleRecord(catalog.RoleRecord{Name: app, MemberOf: []authz.RoleName{base}, RoleID: opt.Some(ids.ObjectID(2))}))
 
 	grants := []catalog.GrantRecord{
 		{Role: base, Privilege: authz.PrivCreateSchema, Target: catalog.InstanceGrantTarget()},

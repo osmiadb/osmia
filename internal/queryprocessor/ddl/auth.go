@@ -91,7 +91,11 @@ func CreateRole(tx Txn, role authz.RoleName, ifNotExists bool) error {
 		return dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the role %s already exists", dberr.IdentOf(role)),
 			dberr.FieldIdent(reasons.MetadataObjectName, dberr.IdentOf(role)))
 	}
-	encoded, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: role})
+	roleID, err := tx.NewObjectID()
+	if err != nil {
+		return err
+	}
+	encoded, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: role, RoleID: opt.Some(roleID)})
 	if err != nil {
 		return err
 	}

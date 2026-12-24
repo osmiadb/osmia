@@ -305,7 +305,7 @@ func RuleViolations(m history.Model) []history.Violation {
 		hasRowIDs, hasBitmap := catalog.HasRowIDs(t), catalog.HasBitmapIndexes(t)
 		counters := map[string]uint64{}
 		for _, key := range within(tablekey.RowIdCounterGroupSpan(id)) {
-			if !hasRowIDs {
+			if !hasRowIDs && (!t.Shared || t.MaxIndexID == 0) {
 				vs = append(vs, stateViolation("the table %d, which has no row IDs, has row_id_counter entry %x", id, key))
 				continue
 			}
@@ -596,11 +596,19 @@ func (s *tableState) row(r *stateRules, key string) []history.Violation {
 				}
 			}
 		}
-	} else if rowID != 0 && t.MaxIndexID == 0 {
+	} else if rowID != 0 {
 		// A row that a SHARED table wrote while it had a single-column bitmap
 		// index keeps its internal row ID after the drop of the last such
 		// index, until the next write of the row: the drop rewrites no row.
-		vs = append(vs, stateViolation("the row %x of the table %d, which has no row IDs, has non-zero internal row ID %d", key, t.ID, rowID))
+		// Track its row ID so the retained row_id_counter stays at or above it.
+		if t.MaxIndexID == 0 {
+			vs = append(vs, stateViolation("the row %x of the table %d, which has no row IDs, has non-zero internal row ID %d", key, t.ID, rowID))
+		} else if ctrKey, cerr := tablekey.RowIdCounterKey(t.ID, keyspace.NoTenant()); cerr == nil {
+			ck := string(ctrKey)
+			if uint64(rowID) > s.maxRowIDs[ck] {
+				s.maxRowIDs[ck] = uint64(rowID)
+			}
+		}
 	}
 	return vs
 }

@@ -75,6 +75,8 @@ type RoleRecord struct {
 	Name     authz.RoleName
 	BuiltIn  bool
 	MemberOf []authz.RoleName
+	// RoleID is None for built-in roles and Some(id > 0) for user-defined roles.
+	RoleID opt.Val[ids.ObjectID]
 }
 
 func (r RoleRecord) validate() error {
@@ -84,8 +86,21 @@ func (r RoleRecord) validate() error {
 	if r.Name.IsBuiltin() != r.BuiltIn {
 		return fmt.Errorf("role record %q has built_in=%t, which disagrees with built-in role set", r.Name, r.BuiltIn)
 	}
-	if r.BuiltIn && len(r.MemberOf) > 0 {
-		return fmt.Errorf("built-in role %q cannot inherit from other roles", r.Name)
+	if r.BuiltIn {
+		if r.RoleID.IsSome() {
+			return fmt.Errorf("built-in role %q cannot have a role_id", r.Name)
+		}
+		if len(r.MemberOf) > 0 {
+			return fmt.Errorf("built-in role %q cannot inherit from other roles", r.Name)
+		}
+	} else {
+		id, ok := r.RoleID.Get()
+		if !ok {
+			return fmt.Errorf("role %q is missing role_id", r.Name)
+		}
+		if id == 0 {
+			return fmt.Errorf("role %q has role_id 0", r.Name)
+		}
 	}
 	for i, m := range r.MemberOf {
 		if m == (authz.RoleName{}) {
@@ -797,10 +812,15 @@ func EncodeRoleRecord(r RoleRecord) ([]byte, error) {
 	for i, m := range r.MemberOf {
 		members[i] = m.String()
 	}
+	var wireRoleID uint64
+	if id, ok := r.RoleID.Get(); ok {
+		wireRoleID = uint64(id)
+	}
 	b, err := marshal(&internalv1.RoleRecord{
 		Name:     r.Name.String(),
 		BuiltIn:  r.BuiltIn,
 		MemberOf: members,
+		RoleId:   wireRoleID,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("encode role record: %w", err)
@@ -837,7 +857,11 @@ func DecodeRoleRecord(value []byte) (RoleRecord, error) {
 			members = append(members, rn)
 		}
 	}
-	r := RoleRecord{Name: name, BuiltIn: msg.GetBuiltIn(), MemberOf: members}
+	var roleID opt.Val[ids.ObjectID]
+	if rawID := msg.GetRoleId(); rawID != 0 {
+		roleID = opt.Some(ids.ObjectID(rawID))
+	}
+	r := RoleRecord{Name: name, BuiltIn: msg.GetBuiltIn(), MemberOf: members, RoleID: roleID}
 	if err := r.validate(); err != nil {
 		return RoleRecord{}, fmt.Errorf("decode role record: %w", err)
 	}

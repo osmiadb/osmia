@@ -1,11 +1,12 @@
 package harness
 
 import (
-	"cmp"
+	"bytes"
 	"context"
-	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -15,12 +16,18 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/backup"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/server/boot"
+	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/s3fake"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness/check"
@@ -227,18 +234,18 @@ func allShardsAdvancedManifests(before, after map[ids.ShardID]string, wantShards
 	return true
 }
 
-func pickPITRTarget(rng *rand.Rand, tMin, tSafe, minPref, maxPref backupfmt.UnixNanos) time.Time {
+func pickPITRTarget(rng *rand.Rand, tMin, tSafe, minPref, maxPref backupfmt.UnixNanos) (time.Time, error) {
 	lo := max(tMin, minPref)
 	hi := min(tSafe, maxPref)
 	if hi <= lo {
-		lo, hi = tMin, tSafe
+		return time.Time{}, fmt.Errorf("preferred PITR range [%d, %d) does not overlap archive window [%d, %d)", minPref, maxPref, tMin, tSafe)
 	}
 	span := hi - lo
 	if span <= 1 {
-		return time.Unix(0, int64(lo)).UTC()
+		return time.Unix(0, int64(lo)).UTC(), nil
 	}
 	delta := backupfmt.UnixNanos(rng.Int64N(int64(span)))
-	return time.Unix(0, int64(lo+delta)).UTC()
+	return time.Unix(0, int64(lo+delta)).UTC(), nil
 }
 
 type backupSidecarWriter struct {
@@ -488,8 +495,151 @@ type archivedWALTime struct {
 	time backupfmt.UnixNanos
 }
 
-func archivedWALCommitTimes(srv *s3fake.Server, prefix string) (map[ids.ShardID][]archivedWALTime, error) {
-	byShardLSN := map[ids.ShardID]map[logentry.LSN]backupfmt.UnixNanos{}
+type markerCommitKey struct {
+	table  string
+	marker int64
+}
+
+type archivedWALLog struct {
+	times       map[ids.ShardID][]archivedWALTime
+	markerTimes map[markerCommitKey]backupfmt.UnixNanos
+}
+
+type archivedStepRef struct {
+	label  string
+	table  string
+	marker int64
+}
+
+func loadArchiveMarkerTables(srv *s3fake.Server, prefix string, metaFrames map[logentry.LSN]backup.DecodedWALFrame) (map[ids.ObjectID]*catalog.Table, map[ids.ObjectID]string, error) {
+	bases, ok := readArchiveBaseDetails(srv, prefix)
+	if !ok || len(bases[shardmap.MetaID]) == 0 {
+		return nil, nil, errors.New("archive missing meta base checkpoint")
+	}
+	latest := bases[shardmap.MetaID][0]
+	for _, b := range bases[shardmap.MetaID][1:] {
+		if b.lsn > latest.lsn {
+			latest = b
+		}
+	}
+	rawManifest, exists := srv.RawObject(latest.key)
+	if !exists {
+		return nil, nil, fmt.Errorf("archive missing meta base manifest %s", latest.key)
+	}
+	_, manifestPayload, err := backupfmt.DecodeEnvelope(rawManifest)
+	if err != nil {
+		return nil, nil, fmt.Errorf("decode meta base manifest envelope %s: %w", latest.key, err)
+	}
+	manifest, err := backupfmt.DecodeBaseManifest(manifestPayload)
+	if err != nil {
+		return nil, nil, fmt.Errorf("decode meta base manifest %s: %w", latest.key, err)
+	}
+	mem := vfs.NewMem()
+	const metaDir = "meta"
+	if err := vfs.MkdirAll(mem, metaDir); err != nil {
+		return nil, nil, err
+	}
+	for _, f := range manifest.Files {
+		objKey := prefix + "shards/" + string(shardmap.MetaID) + "/objects/" + hex.EncodeToString(f.SHA256[:])
+		rawObj, objOK := srv.RawObject(objKey)
+		if !objOK {
+			return nil, nil, fmt.Errorf("archive missing meta object %s", objKey)
+		}
+		_, payload, err := backupfmt.DecodeEnvelope(rawObj)
+		if err != nil {
+			return nil, nil, fmt.Errorf("decode meta object %s: %w", objKey, err)
+		}
+		full := filepath.Join(metaDir, filepath.FromSlash(f.Path))
+		if err := vfs.MkdirAll(mem, filepath.Dir(full)); err != nil {
+			return nil, nil, err
+		}
+		mf, err := mem.Create(full)
+		if err != nil {
+			return nil, nil, err
+		}
+		_, werr := mf.Write(payload)
+		serr := mf.Sync()
+		cerr := mf.Close()
+		if err := errors.Join(werr, serr, cerr); err != nil {
+			return nil, nil, err
+		}
+	}
+	m, err := statemachine.Open(mem, metaDir, statemachine.Options{
+		CatalogOnly: true,
+		Tables:      kv.Options{Clock: clock.Real{}, Timeline: kv.InspectMode{}},
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("open archived meta base checkpoint: %w", err)
+	}
+	names := map[string]catalog.NameTarget{}
+	tablesByID := map[ids.ObjectID]*catalog.Table{}
+	putKV := func(k, v []byte) error {
+		switch {
+		case bytes.HasPrefix(k, keys.Name.Tag()):
+			ns, name, err := catalog.DecodeNameKey(k)
+			if err != nil || ns != catalog.PublicID {
+				return err
+			}
+			tgt, err := catalog.DecodeNameTarget(v)
+			if err != nil {
+				return err
+			}
+			names[name] = tgt
+		case bytes.HasPrefix(k, keys.Descriptor.Tag()):
+			id, err := catalog.DecodeDescriptorKey(k)
+			if err != nil {
+				return err
+			}
+			desc, err := catalog.DecodeDescriptor(id, v)
+			if err != nil {
+				return err
+			}
+			if tbl, isTbl := desc.(*catalog.Table); isTbl {
+				tablesByID[id] = tbl
+			}
+		}
+		return nil
+	}
+	metaTables, _ := m.Layers()
+	scanErr := metaTables.Scan(nil, nil, putKV)
+	closeErr := m.Close()
+	if err := errors.Join(scanErr, closeErr); err != nil {
+		return nil, nil, fmt.Errorf("scan archived meta catalog: %w", err)
+	}
+	// Apply meta WAL entries after the base checkpoint so marker tables
+	// created after the latest base are resolved too.
+	for _, lsn := range slices.Sorted(maps.Keys(metaFrames)) {
+		if lsn <= manifest.CheckpointLSN {
+			continue
+		}
+		fr := metaFrames[lsn]
+		entry, err := logentry.DecodeEntry(lsn, fr.Entry)
+		if err != nil {
+			return nil, nil, fmt.Errorf("decode meta WAL entry LSN %d: %w", lsn, err)
+		}
+		for _, mut := range entry.Mutations {
+			if put, isPut := mut.(logentry.TablePut); isPut {
+				if err := putKV(put.Key, put.Value); err != nil {
+					return nil, nil, fmt.Errorf("apply meta WAL entry LSN %d: %w", lsn, err)
+				}
+			}
+		}
+	}
+	wantTables := map[ids.ObjectID]*catalog.Table{}
+	wantNames := map[ids.ObjectID]string{}
+	for _, name := range []string{workload.MarkerTable, workload.TenantMarkerTable} {
+		tgt, has := names[name]
+		if !has || tgt.Kind != catalog.KindTable || tablesByID[tgt.ID] == nil {
+			return nil, nil, fmt.Errorf("archived meta catalog missing table %q", name)
+		}
+		wantTables[tgt.ID] = tablesByID[tgt.ID]
+		wantNames[tgt.ID] = name
+	}
+	return wantTables, wantNames, nil
+}
+
+func archivedWALCommitTimes(srv *s3fake.Server, prefix string) (archivedWALLog, error) {
+	byShardLSN := map[ids.ShardID]map[logentry.LSN]backup.DecodedWALFrame{}
 	for _, k := range srv.Keys() {
 		rel, ok := strings.CutPrefix(k, prefix)
 		if !ok || !strings.HasPrefix(rel, "shards/") || !strings.HasSuffix(rel, ".wal") {
@@ -506,65 +656,88 @@ func archivedWALCommitTimes(srv *s3fake.Server, prefix string) (map[ids.ShardID]
 		}
 		_, payload, err := backupfmt.DecodeEnvelope(raw)
 		if err != nil {
-			return nil, fmt.Errorf("decode WAL envelope %s: %w", k, err)
+			return archivedWALLog{}, fmt.Errorf("decode WAL envelope %s: %w", k, err)
+		}
+		frames, err := backup.DecodeWALFrames(payload)
+		if err != nil {
+			return archivedWALLog{}, fmt.Errorf("decode WAL frames in %s: %w", k, err)
 		}
 		sid := ids.ShardID(shardStr)
 		if byShardLSN[sid] == nil {
-			byShardLSN[sid] = map[logentry.LSN]backupfmt.UnixNanos{}
+			byShardLSN[sid] = map[logentry.LSN]backup.DecodedWALFrame{}
 		}
-		off := 0
-		for off < len(payload) {
-			if len(payload)-off < 4 {
-				return nil, fmt.Errorf("truncated WAL frame in %s at %d", k, off)
-			}
-			metaLen := int(binary.LittleEndian.Uint32(payload[off : off+4]))
-			off += 4
-			if metaLen < 0 || len(payload)-off < metaLen+4 {
-				return nil, fmt.Errorf("truncated WAL metadata in %s at %d", k, off)
-			}
-			meta, err := backupfmt.DecodeWalEntryMeta(payload[off : off+metaLen])
+		for _, fr := range frames {
+			byShardLSN[sid][fr.Meta.LSN] = fr
+		}
+	}
+	markerTables, markerNames, err := loadArchiveMarkerTables(srv, prefix, byShardLSN[shardmap.MetaID])
+	if err != nil {
+		return archivedWALLog{}, err
+	}
+	times := make(map[ids.ShardID][]archivedWALTime, len(byShardLSN))
+	markerTimes := map[markerCommitKey]backupfmt.UnixNanos{}
+	for _, sid := range slices.Sorted(maps.Keys(byShardLSN)) {
+		m := byShardLSN[sid]
+		lsns := slices.Sorted(maps.Keys(m))
+		entries := make([]archivedWALTime, 0, len(lsns))
+		for _, lsn := range lsns {
+			fr := m[lsn]
+			entries = append(entries, archivedWALTime{lsn: lsn, time: fr.Meta.Time})
+			entry, err := logentry.DecodeEntry(fr.Meta.LSN, fr.Entry)
 			if err != nil {
-				return nil, fmt.Errorf("decode WAL metadata in %s at %d: %w", k, off, err)
+				return archivedWALLog{}, fmt.Errorf("decode WAL entry shard %q LSN %d: %w", sid, fr.Meta.LSN, err)
 			}
-			off += metaLen
-			entryLen := int(binary.LittleEndian.Uint32(payload[off : off+4]))
-			off += 4
-			if entryLen < 0 || len(payload)-off < entryLen+4 {
-				return nil, fmt.Errorf("truncated WAL entry in %s at %d", k, off)
+			for _, mut := range entry.Mutations {
+				put, isPut := mut.(logentry.TablePut)
+				if !isPut || !bytes.HasPrefix(put.Key, keys.TableRow.Tag()) {
+					continue
+				}
+				tid, err := checkcore.RowTable(put.Key)
+				if err != nil {
+					return archivedWALLog{}, fmt.Errorf("decode table row key shard %q LSN %d: %w", sid, fr.Meta.LSN, err)
+				}
+				tbl := markerTables[tid]
+				if tbl == nil {
+					continue
+				}
+				_, row, _, err := checkcore.DecodeRowValues(tbl, put.Key, put.Value)
+				if err != nil {
+					return archivedWALLog{}, fmt.Errorf("decode marker row of %s shard %q LSN %d: %w", markerNames[tid], sid, fr.Meta.LSN, err)
+				}
+				colIdx := slices.IndexFunc(tbl.Columns, func(c catalog.Column) bool { return c.Name == "id" })
+				if colIdx < 0 || colIdx >= len(row) || row[colIdx].Int64 == nil {
+					return archivedWALLog{}, fmt.Errorf("marker row of %s shard %q LSN %d missing int64 id column", markerNames[tid], sid, fr.Meta.LSN)
+				}
+				mk := markerCommitKey{table: markerNames[tid], marker: *row[colIdx].Int64}
+				if prev, exists := markerTimes[mk]; exists && prev != fr.Meta.Time {
+					return archivedWALLog{}, fmt.Errorf("marker %s/%d committed at distinct times %d and %d", mk.table, mk.marker, prev, fr.Meta.Time)
+				}
+				markerTimes[mk] = fr.Meta.Time
 			}
-			off += entryLen + 4
-			byShardLSN[sid][meta.LSN] = meta.Time
 		}
+		times[sid] = entries
 	}
-	out := make(map[ids.ShardID][]archivedWALTime, len(byShardLSN))
-	for sid, m := range byShardLSN {
-		entries := make([]archivedWALTime, 0, len(m))
-		for lsn, ts := range m {
-			entries = append(entries, archivedWALTime{lsn: lsn, time: ts})
-		}
-		slices.SortFunc(entries, func(a, b archivedWALTime) int { return cmp.Compare(a.lsn, b.lsn) })
-		out[sid] = entries
-	}
-	return out, nil
+	return archivedWALLog{times: times, markerTimes: markerTimes}, nil
 }
 
-func checkWALMonotonicAndSplit(times map[ids.ShardID][]archivedWALTime, cut backupfmt.UnixNanos) error {
-	var sawBefore, sawAfter bool
-	for sid, entries := range times {
+func checkWALMonotonicAndSplit(log archivedWALLog, early, late archivedStepRef, cut backupfmt.UnixNanos) error {
+	for sid, entries := range log.times {
 		for i, e := range entries {
 			if i > 0 && e.time < entries[i-1].time {
 				return fmt.Errorf("shard %q WAL commit time regressed from LSN %d (%d) to LSN %d (%d)", sid, entries[i-1].lsn, entries[i-1].time, e.lsn, e.time)
 			}
-			if e.time < cut {
-				sawBefore = true
-			}
-			if e.time > cut {
-				sawAfter = true
-			}
 		}
 	}
-	if !sawBefore || !sawAfter {
-		return fmt.Errorf("PITR cut %d did not fall strictly inside archived WAL commits (sawBefore=%t sawAfter=%t)", cut, sawBefore, sawAfter)
+	earlyTime, ok := log.markerTimes[markerCommitKey{table: early.table, marker: early.marker}]
+	if !ok {
+		return fmt.Errorf("archived WAL missing early burst step %s (%s marker %d)", early.label, early.table, early.marker)
+	}
+	lateTime, ok := log.markerTimes[markerCommitKey{table: late.table, marker: late.marker}]
+	if !ok {
+		return fmt.Errorf("archived WAL missing late burst step %s (%s marker %d)", late.label, late.table, late.marker)
+	}
+	if cut < earlyTime || cut >= lateTime {
+		return fmt.Errorf("PITR cut %d did not fall in [%s=%d, %s=%d)", cut, early.label, earlyTime, late.label, lateTime)
 	}
 	return nil
 }

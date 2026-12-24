@@ -77,4 +77,4 @@ func SetDiskSpace(DiskSpaceRequest) (DiskSpaceReply, uint64, error) {
 }
 
 // OnClonePinnedBytes does nothing in the release build.
-func OnClonePinnedBytes(func() int64) (remove func()) { return nil }
+func OnClonePinnedBytes(func() int64) (remove func()) { return func() {} }

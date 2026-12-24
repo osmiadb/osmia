@@ -200,9 +200,6 @@ func (c *Cloner) StreamClone(ctx context.Context, send func(*osmiav1.CloneRespon
 	if testport.Enabled {
 		testport.Stall(testport.Network, testport.CloneStreamHold)
 	}
-	if err := st.checkBounds(); err != nil {
-		return err
-	}
 
 	var cutWall time.Time
 	if err := st.callWithBoundsWatch(func(wctx context.Context) error {

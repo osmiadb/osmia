@@ -3,7 +3,6 @@ package harness
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
@@ -220,29 +219,36 @@ func cloneOnlineQuiescedFaultRun(ctx context.Context, dir string, s Seed, defect
 			return nil
 		}
 		defer func() {
-			_, _ = pSrc.control.do(controlRequest{Op: "fault", Kind: "network", Name: testport.CloneStreamHold, On: false})
+			if _, ferr := pSrc.control.do(controlRequest{Op: "fault", Kind: "network", Name: testport.CloneStreamHold, On: false}); ferr != nil {
+				probeErr = errors.Join(probeErr, fmt.Errorf("release CloneStreamHold on stream 1: %w", ferr))
+			}
 		}()
 		defer cancelAbort()
 		if _, serr := pSrc.control.doWithTimeout(controlRequest{Op: "stalled", Kind: "network", Name: testport.CloneStreamHold, Count: 1}, backupShipTimeout); serr != nil {
-			probeErr = fmt.Errorf("wait for CloneStreamHold on stream 1: %w", serr)
+			probeErr = errors.Join(probeErr, fmt.Errorf("wait for CloneStreamHold on stream 1: %w", serr))
 			return nil
 		}
-		if g, merr := cloneStreamsActive(ctx, pSrc.addr, srcAuth); merr == nil && g == 1 {
+		g, merr := cloneStreamsActive(ctx, pSrc.addr, srcAuth)
+		if merr != nil {
+			probeErr = errors.Join(probeErr, fmt.Errorf("read osmia_clone_streams_active on stream 1: %w", merr))
+			return nil
+		}
+		if g == 1 {
 			sawActiveOne.Store(true)
 		}
 		wcl, cerr := newServerClient(pSrc.addr, history.EntryGRPC, srcAuth)
 		if cerr != nil {
-			probeErr = cerr
+			probeErr = errors.Join(probeErr, cerr)
 			return nil
 		}
 		defer wcl.close()
 		if perr := sendCheckedOp(ctx, wcl, 0, workload.BackupSharedWriteOp(999, 1, "pin-probe", workload.BackupMarkerBase+900), rec, nil); perr != nil {
-			probeErr = perr
+			probeErr = errors.Join(probeErr, perr)
 			return nil
 		}
 		pinned, perr := clonePinnedBytes(pSrc.control)
 		if perr != nil {
-			probeErr = perr
+			probeErr = errors.Join(probeErr, perr)
 			return nil
 		}
 		if pinned > 0 {
@@ -252,16 +258,46 @@ func cloneOnlineQuiescedFaultRun(ctx context.Context, dir string, s Seed, defect
 	})
 	cancelAbort()
 	_, statErr := os.Stat(abortedDir)
+	dirEntries, readDirErr := os.ReadDir(dir)
+	var leftoverCloneDirs []string
+	for _, ent := range dirEntries {
+		if strings.HasPrefix(ent.Name(), ".osmia-clone-") {
+			leftoverCloneDirs = append(leftoverCloneDirs, ent.Name())
+		}
+	}
 	returnedZero := waitForArchiveCondition(backupShipTimeout, func() bool {
 		g, merr := cloneStreamsActive(ctx, pSrc.addr, srcAuth)
 		return merr == nil && g == 0
 	})
 	pinnedAfterAbort, pinAfterAbortErr := clonePinnedBytes(pSrc.control)
 	abortedClean := abortErr != nil && probeErr == nil && sawActiveOne.Load() && sawPinnedPositive.Load() &&
-		errors.Is(statErr, os.ErrNotExist) && returnedZero && pinAfterAbortErr == nil && pinnedAfterAbort == 0
+		errors.Is(statErr, os.ErrNotExist) && readDirErr == nil && len(leftoverCloneDirs) == 0 &&
+		returnedZero && pinAfterAbortErr == nil && pinnedAfterAbort == 0
 	if !abortedClean {
 		_, _, serr := endServer(pSrc, dir, 0, syscall.SIGTERM)
-		return 0, errors.Join(fmt.Errorf("aborted clone check failed (sawActiveOne=%t sawPinnedPositive=%t returnedZero=%t pinnedAfterAbort=%d): abortErr=%w probeErr=%w pinAfterAbortErr=%w statErr=%w", sawActiveOne.Load(), sawPinnedPositive.Load(), returnedZero, pinnedAfterAbort, abortErr, probeErr, pinAfterAbortErr, statErr), serr)
+		errs := []error{
+			fmt.Errorf(
+				"aborted clone check failed (sawActiveOne=%t sawPinnedPositive=%t returnedZero=%t pinnedAfterAbort=%d leftoverCloneDirs=%v)",
+				sawActiveOne.Load(), sawPinnedPositive.Load(), returnedZero, pinnedAfterAbort, leftoverCloneDirs,
+			),
+		}
+		if abortErr != nil {
+			errs = append(errs, fmt.Errorf("abortErr: %w", abortErr))
+		}
+		if probeErr != nil {
+			errs = append(errs, fmt.Errorf("probeErr: %w", probeErr))
+		}
+		if pinAfterAbortErr != nil {
+			errs = append(errs, fmt.Errorf("pinAfterAbortErr: %w", pinAfterAbortErr))
+		}
+		if statErr != nil {
+			errs = append(errs, fmt.Errorf("statErr: %w", statErr))
+		}
+		if readDirErr != nil {
+			errs = append(errs, fmt.Errorf("readDirErr: %w", readDirErr))
+		}
+		errs = append(errs, serr)
+		return 0, errors.Join(errs...)
 	}
 
 	// Second Clone: hold on the server via CloneStreamHold (after every base
@@ -289,10 +325,12 @@ func cloneOnlineQuiescedFaultRun(ctx context.Context, dir string, s Seed, defect
 			return nil
 		}
 		defer func() {
-			_, _ = pSrc.control.do(controlRequest{Op: "fault", Kind: "network", Name: testport.CloneStreamHold, On: false})
+			if _, ferr := pSrc.control.do(controlRequest{Op: "fault", Kind: "network", Name: testport.CloneStreamHold, On: false}); ferr != nil {
+				writeErr = errors.Join(writeErr, fmt.Errorf("release CloneStreamHold on stream 2: %w", ferr))
+			}
 		}()
 		if _, serr := pSrc.control.doWithTimeout(controlRequest{Op: "stalled", Kind: "network", Name: testport.CloneStreamHold, Count: 1}, backupShipTimeout); serr != nil {
-			writeErr = fmt.Errorf("wait for CloneStreamHold on stream 2: %w", serr)
+			writeErr = errors.Join(writeErr, fmt.Errorf("wait for CloneStreamHold on stream 2: %w", serr))
 			return nil
 		}
 		baseHit.Store(true)
@@ -350,7 +388,7 @@ func cloneOnlineQuiescedFaultRun(ctx context.Context, dir string, s Seed, defect
 	pinnedAfterSecond, err := clonePinnedBytes(pSrc.control)
 	if err != nil || pinnedAfterSecond != 0 {
 		_, _, serr := endServer(pSrc, dir, 0, syscall.SIGTERM)
-		return 0, errors.Join(fmt.Errorf("pinned_clone_bytes after second clone = %d (err=%w), want 0", pinnedAfterSecond, err), serr)
+		return 0, errors.Join(fmt.Errorf("pinned_clone_bytes after second clone = %d, want 0", pinnedAfterSecond), err, serr)
 	}
 
 	stopSrc, _, err := endServer(pSrc, dir, 0, syscall.SIGTERM)
@@ -612,7 +650,11 @@ func scanCloneOutbox(srcM, dstM *statemachine.Machine, obStream *catalog.Stream)
 	if err := srcTables.Scan(nil, nil, func(k, v []byte) error {
 		switch {
 		case bytes.HasPrefix(k, keys.OutboxMeta.Tag()):
-			if mk, err := outboxkey.DecodeOutboxMetaKey(k); err == nil && mk.Kind == outboxkey.OutboxEntryKind {
+			mk, err := outboxkey.DecodeOutboxMetaKey(k)
+			if err != nil {
+				return fmt.Errorf("decode outbox_meta key: %w", err)
+			}
+			if mk.Kind == outboxkey.OutboxEntryKind {
 				ent, derr := outboxkey.DecodeOutboxEntry(v)
 				if derr != nil {
 					return derr
@@ -644,21 +686,27 @@ func scanCloneOutbox(srcM, dstM *statemachine.Machine, obStream *catalog.Stream)
 	if err := dstTables.Scan(nil, nil, func(k, v []byte) error {
 		switch {
 		case bytes.HasPrefix(k, keys.InboxDedup.Tag()):
-			if dk, err := outboxkey.DecodeInboxDedupKey(k); err == nil && !dk.Cutoff {
-				var ms ids.EpochMicros
-				if len(v) == 8 {
-					ms = ids.EpochMicros(binary.BigEndian.Uint64(v))
+			dk, err := outboxkey.DecodeInboxDedupKey(k)
+			if err != nil {
+				return fmt.Errorf("decode inbox_dedup key: %w", err)
+			}
+			if !dk.Cutoff {
+				ms, derr := outboxkey.DecodeDedupCommittedAt(v)
+				if derr != nil {
+					return fmt.Errorf("decode inbox_dedup committed_at: %w", derr)
 				}
 				snap.dedupMicros[dk.EventID] = ms
 			}
 		case bytes.HasPrefix(k, keys.RetiredDedup.Tag()):
-			if _, _, evID, err := outboxkey.DecodeRetiredDedupKey(k); err == nil {
-				var ms ids.EpochMicros
-				if len(v) == 8 {
-					ms = ids.EpochMicros(binary.BigEndian.Uint64(v))
-				}
-				snap.dedupMicros[evID] = ms
+			_, _, evID, err := outboxkey.DecodeRetiredDedupKey(k)
+			if err != nil {
+				return fmt.Errorf("decode retired_dedup key: %w", err)
 			}
+			ms, derr := outboxkey.DecodeDedupCommittedAt(v)
+			if derr != nil {
+				return fmt.Errorf("decode retired_dedup committed_at: %w", derr)
+			}
+			snap.dedupMicros[evID] = ms
 		}
 		return nil
 	}); err != nil {
@@ -908,7 +956,7 @@ func verifyCloneAgainstSourceAtCut(clonedDir, srcData string, plan workload.Back
 					Message: fmt.Sprintf("cloned dedup contains post-cut event %x (%d > %d)", evID, ent.EmittedAtMicros, cutMicros),
 				})
 			}
-			if delivMicros > 0 && delivMicros < ent.EmittedAtMicros {
+			if delivMicros < ent.EmittedAtMicros {
 				vs = append(vs, history.Violation{
 					Check: history.CheckNameBackup, Invariant: "EV-11",
 					Message: fmt.Sprintf("cloned event %x violated causal order emit=%d > deliver=%d", evID, ent.EmittedAtMicros, delivMicros),

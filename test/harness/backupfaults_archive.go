@@ -182,7 +182,7 @@ func backupUnreachableFaultRun(ctx context.Context, dir string, s Seed, defects 
 		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
 	}
-	walTimes, err := archivedWALCommitTimes(srv, backupPrefix)
+	walLog, err := archivedWALCommitTimes(srv, backupPrefix)
 	if err != nil {
 		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
@@ -202,9 +202,25 @@ func backupUnreachableFaultRun(ctx context.Context, dir string, s Seed, defects 
 		res.Scenes[SceneBackupUnreachableRecovered] = 1
 	}
 
+	earlyMk, ok := plan.Steps[3].PreSend.Marker.Get()
+	if !ok {
+		return 0, errors.New("early burst step plan.Steps[3] missing marker")
+	}
+	lateMk, ok := plan.Steps[4].PreSend.Marker.Get()
+	if !ok {
+		return 0, errors.New("late burst step plan.Steps[4] missing marker")
+	}
 	rng := s.Rand(StreamFaults)
-	target := pickPITRTarget(rng, tMin, tSafe, backupfmt.UnixNanos(earlyBurstAt.Add(time.Second).UnixNano()), backupfmt.UnixNanos(lateBurstAt.Add(-time.Second).UnixNano()))
-	if err := checkWALMonotonicAndSplit(walTimes, backupfmt.UnixNanos(target.UnixNano())); err != nil {
+	target, err := pickPITRTarget(rng, tMin, tSafe, backupfmt.UnixNanos(earlyBurstAt.Add(time.Second).UnixNano()), backupfmt.UnixNanos(lateBurstAt.Add(-time.Second).UnixNano()))
+	if err != nil {
+		return 0, err
+	}
+	if err := checkWALMonotonicAndSplit(
+		walLog,
+		archivedStepRef{label: "plan.Steps[3]", table: workload.TenantMarkerTable, marker: earlyMk},
+		archivedStepRef{label: "plan.Steps[4]", table: workload.TenantMarkerTable, marker: lateMk},
+		backupfmt.UnixNanos(target.UnixNano()),
+	); err != nil {
 		return 0, err
 	}
 	if err := verifyBackupPITRRestore(ctx, backupURL, filepath.Join(dir, "restored"), mapLookupEnv(env), objs, target, layout, res, sw); err != nil {
@@ -439,7 +455,10 @@ func backupKillInBaseUploadFaultRun(ctx context.Context, dir string, s Seed, def
 	res.Violations = append(res.Violations, lifeViolations(1, check.CheckStop(stop1, nil))...)
 
 	rng := s.Rand(StreamFaults)
-	target := pickPITRTarget(rng, tMin, tSafe, backupfmt.UnixNanos(burstAt.Add(time.Second).UnixNano()), backupfmt.UnixNanos(burstAt.Add(9*time.Second).UnixNano()))
+	target, err := pickPITRTarget(rng, tMin, tSafe, backupfmt.UnixNanos(burstAt.Add(time.Second).UnixNano()), backupfmt.UnixNanos(burstAt.Add(9*time.Second).UnixNano()))
+	if err != nil {
+		return 0, err
+	}
 	if err := verifyBackupPITRRestore(ctx, backupURL, filepath.Join(dir, "restored"), mapLookupEnv(env), objs, target, layout, res, sw); err != nil {
 		return 0, err
 	}
@@ -852,7 +871,7 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
 	}
-	walTimes, err := archivedWALCommitTimes(srv, backupPrefix)
+	walLog, err := archivedWALCommitTimes(srv, backupPrefix)
 	if err != nil {
 		_, _, serr := endServer(p, dir, 0, syscall.SIGTERM)
 		return 0, errors.Join(err, serr)
@@ -867,12 +886,28 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 	}
 	res.Violations = append(res.Violations, lifeViolations(0, check.CheckStop(stop, nil))...)
 
+	earlyMk, ok := plan.Steps[7].PreSend.Marker.Get()
+	if !ok {
+		return 0, errors.New("early burst step plan.Steps[7] missing marker")
+	}
+	lateMk, ok := postCutSteps[0].PreSend.Marker.Get()
+	if !ok {
+		return 0, errors.New("late burst step postCutSteps[0] missing marker")
+	}
 	// Pick a random PITR cut strictly after midAt (including ref_lsn and Outbox
 	// commits) and strictly before lateAt (excluding post-cut commits).
 	rng := s.Rand(StreamFaults)
-	target := pickPITRTarget(rng, tMin, tSafe, backupfmt.UnixNanos(midAt.Add(time.Second).UnixNano()), backupfmt.UnixNanos(lateAt.Add(-time.Second).UnixNano()))
+	target, err := pickPITRTarget(rng, tMin, tSafe, backupfmt.UnixNanos(midAt.Add(time.Second).UnixNano()), backupfmt.UnixNanos(lateAt.Add(-time.Second).UnixNano()))
+	if err != nil {
+		return 0, err
+	}
 	targetNanos := backupfmt.UnixNanos(target.UnixNano())
-	if err := checkWALMonotonicAndSplit(walTimes, targetNanos); err != nil {
+	if err := checkWALMonotonicAndSplit(
+		walLog,
+		archivedStepRef{label: "plan.Steps[7]", table: workload.TenantMarkerTable, marker: earlyMk},
+		archivedStepRef{label: "postCutSteps[0]", table: workload.MarkerTable, marker: lateMk},
+		targetNanos,
+	); err != nil {
 		return 0, err
 	}
 	earlyNanos := backupfmt.UnixNanos(earlyAt.UnixNano())
@@ -880,7 +915,7 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 	lateNanos := backupfmt.UnixNanos(lateAt.UnixNano())
 	var globalEarly, globalLate int
 	var sawMid bool
-	for _, e := range walTimes[shardmap.GlobalID] {
+	for _, e := range walLog.times[shardmap.GlobalID] {
 		if e.time >= earlyNanos && e.time < midNanos {
 			globalEarly++
 		}
@@ -888,7 +923,7 @@ func backupClockSkewRefLSNPITRFaultRun(ctx context.Context, dir string, s Seed, 
 			globalLate++
 		}
 	}
-	for _, entries := range walTimes {
+	for _, entries := range walLog.times {
 		for _, e := range entries {
 			if e.time >= midNanos && e.time < targetNanos {
 				sawMid = true

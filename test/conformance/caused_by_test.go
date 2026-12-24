@@ -606,3 +606,77 @@ func TestCausedByWritesMaxLimit(t *testing.T) {
 		},
 	})
 }
+
+// TestCausedByQueueSettleAndEmit verifies that Queue settlements (ACK and TERM)
+// populate _caused_by and DeliveredMessage.caused_by on both Queue and Stream
+// targets, and that RETURNING length(_caused_by) and _caused_by[1] match.
+func TestCausedByQueueSettleAndEmit(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  GRPCOnly("Consume uses HTTP/2 bidirectional streaming"),
+		config: AllConfigs(),
+		send:   BatchOnly("RETURNING _caused_by requires ExecuteTx"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE QUEUE qsrc (n INT64)"),
+				sqlStep("CREATE QUEUE qdst (tag STRING)"),
+				sqlStep("CREATE STREAM sdst (tag STRING)"),
+				sqlStep("CREATE CONSUMER sdw ON sdst"),
+			)
+
+			cl.batch(t, sqlStep("EMIT INTO qsrc (n) VALUES (1), (2)"))
+			qcs := cl.consume(t, "qsrc")
+			qcs.credit(t, 2)
+			msgs := qcs.take(t, 2)
+			byNum := make(map[int64]*osmiav1.DeliveredMessage, len(msgs))
+			for _, msg := range msgs {
+				byNum[deliveredValue(msg, "n").GetInt64Value()] = msg
+			}
+			want := []string{byNum[2].GetEventId(), byNum[1].GetEventId()}
+
+			res := cl.batch(t,
+				sqlStep("ACK ON qsrc $p1", stringValue(byNum[2].GetReceipt())),
+				sqlStep("TERM ON qsrc $p1 REASON 'queue-done'", stringValue(byNum[1].GetReceipt())),
+				sqlStep("EMIT INTO qdst (tag) VALUES ('q-to-q') RETURNING tag, length(_caused_by) AS n_causes, _caused_by[1] AS first_cause, _caused_by"),
+				sqlStep("EMIT INTO sdst (tag) VALUES ('q-to-s') RETURNING tag, length(_caused_by) AS n_causes, _caused_by[1] AS first_cause, _caused_by"),
+			)
+			cols := []*osmiav1.Column{
+				{Name: "tag", Type: "STRING"},
+				{Name: "n_causes", Type: "INT64"},
+				{Name: "first_cause", Type: "UUID"},
+				{Name: "_caused_by", Type: "Array(UUID)"},
+			}
+			checkResult(t, "queue settle -> queue emit RETURNING", res[2], cols, []*osmiav1.Row{
+				values(stringValue("q-to-q"), int64Value(2), uuidValue(want[0]), causedByArray(want...)),
+			}, true)
+			checkResult(t, "queue settle -> stream emit RETURNING", res[3], cols, []*osmiav1.Row{
+				values(stringValue("q-to-s"), int64Value(2), uuidValue(want[0]), causedByArray(want...)),
+			}, true)
+
+			cl.checkQueryIn(t, "", "SELECT tag, _caused_by FROM sdst", []*osmiav1.Column{
+				{Name: "tag", Type: "STRING"},
+				{Name: "_caused_by", Type: "Array(UUID)"},
+			}, []*osmiav1.Row{
+				values(stringValue("q-to-s"), causedByArray(want...)),
+			}, true)
+
+			qdstCS := cl.consume(t, "qdst")
+			qdstCS.credit(t, 1)
+			qMsg := qdstCS.next(t)
+			checkCausedBySlice(t, "qdst DeliveredMessage", qMsg.GetCausedBy(), want)
+
+			sdstCS := cl.consume(t, "sdw")
+			sdstCS.credit(t, 1)
+			sMsg := sdstCS.next(t)
+			checkCausedBySlice(t, "sdst DeliveredMessage", sMsg.GetCausedBy(), want)
+
+			qdstCS.quiet(t)
+			sdstCS.quiet(t)
+			qdstCS.close(t)
+			sdstCS.close(t)
+			qcs.close(t)
+		},
+	})
+}

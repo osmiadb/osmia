@@ -60,25 +60,30 @@ func readQueues(c *Context, yield func(row systemviews.QueuesRow[types.Value]) e
 		if err != nil {
 			return err
 		}
+		completedMaxAge, err := interval(q.ID, "completed_max_age", defaultConsumerCompletedMaxAge)
+		if err != nil {
+			return err
+		}
 		row := systemviews.QueuesRow[types.Value]{
-			SchemaName:             types.StringValue(schema),
-			QueueName:              types.StringValue(name),
-			Scope:                  scope,
-			TenantType:             tenantType,
-			TenantKeyColumn:        tenantColumn,
-			MaxSizeBytes:           types.Null(),
-			MaxSizePerTenantBytes:  types.Null(),
-			MaxInflightPerTenant:   v.MaxInflightPerTenant,
-			MaxInflight:            v.MaxInflight,
-			AckWait:                v.AckWait,
-			MaxDeliver:             v.MaxDeliver,
-			MaxDefer:               v.MaxDefer,
-			RetryDelayMin:          v.RetryDelayMin,
-			RetryDelayMax:          v.RetryDelayMax,
-			DeadLetterMaxAge:       v.DeadLetterMaxAge,
-			DeadLetterMaxSizeBytes: v.DeadLetterMaxSize,
-
+			SchemaName:                      types.StringValue(schema),
+			QueueName:                       types.StringValue(name),
+			Scope:                           scope,
+			TenantType:                      tenantType,
+			TenantKeyColumn:                 tenantColumn,
+			MaxSizeBytes:                    types.Null(),
+			MaxSizePerTenantBytes:           types.Null(),
+			MaxInflightPerTenant:            v.MaxInflightPerTenant,
+			MaxInflight:                     v.MaxInflight,
+			AckWait:                         v.AckWait,
+			MaxDeliver:                      v.MaxDeliver,
+			MaxDefer:                        v.MaxDefer,
+			RetryDelayMin:                   v.RetryDelayMin,
+			RetryDelayMax:                   v.RetryDelayMax,
+			DeadLetterMaxAge:                v.DeadLetterMaxAge,
+			DeadLetterMaxSizeBytes:          v.DeadLetterMaxSize,
 			DeadLetterMaxSizePerTenantBytes: v.DeadLetterMaxSizePerTenant,
+			CompletedMaxAge:                 completedMaxAge,
+			CompletedMaxSizeBytes:           types.Uint64Value(defaultCompletedMaxSizeBytes),
 		}
 		if size, has := q.MaxSize.Get(); has {
 			row.MaxSizeBytes = types.Uint64Value(size)
@@ -146,6 +151,8 @@ func readQueueStats(c *Context, yield func(row systemviews.QueueStatsRow[types.V
 			DeadLetterSizeBytes:     types.Uint64Value(t.DLQBytes),
 			DeadLetterHeldBytes:     types.Uint64Value(t.HeldBytes),
 			DeadLetterDroppedCount:  types.Uint64Value(t.DLQDroppedCount),
+			CompletedCount:          types.Uint64Value(0),
+			CompletedSizeBytes:      types.Uint64Value(0),
 		})
 	})
 }
@@ -201,6 +208,8 @@ func readQueueTenants(c *Context, yield func(row systemviews.QueueTenantsRow[typ
 				DeadLetterCount:         types.Uint64Value(qt.Delivery.DLQCount),
 				DeadLetterSizeBytes:     types.Uint64Value(qt.Delivery.DLQBytes),
 				DeadLetterHeldBytes:     types.Uint64Value(qt.Delivery.HeldBytes()),
+				CompletedCount:          types.Uint64Value(0),
+				CompletedSizeBytes:      types.Uint64Value(0),
 			})
 		})
 	})

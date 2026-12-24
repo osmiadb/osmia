@@ -26,7 +26,7 @@ import (
 var scheduleStatColumns = []string{
 	"schema_name", "schedule_name", "state", "paused_at", "next_at", "blocked_reason", "last_scheduled_at", "skipped_count", "last_skip_reason",
 	"worker_count", "pending_count", "inflight_count", "delivering_count", "retry_waiting_count", "deferred_count", "size_bytes", "utilization_pct",
-	"oldest_pending_age", "dead_letter_count", "dead_letter_size_bytes", "dead_letter_dropped_count",
+	"oldest_pending_age", "dead_letter_count", "dead_letter_size_bytes", "dead_letter_dropped_count", "completed_count", "completed_size_bytes",
 }
 
 // scheduleStat returns the values of the columns cols of the row of the
@@ -210,7 +210,7 @@ func TestScheduleAutofireFiresAtMinuteBoundaries(t *testing.T) {
 			want := values(
 				stringValue("public"), stringValue("s"), stringValue("ACTIVE"), nullValue(), timestampValue(due.Add(time.Minute).Unix(), 0), nullValue(),
 				timestampValue(due.Unix(), 0), uint64Value(0), nullValue(), uint64Value(0), uint64Value(1), uint64Value(0), uint64Value(0), uint64Value(0), uint64Value(0),
-				uint64Value(64), float64Value(64.0/(64<<20)*100), intervalValue(0, 0), uint64Value(0), uint64Value(0), uint64Value(0),
+				uint64Value(64), float64Value(64.0/(64<<20)*100), intervalValue(0, 0), uint64Value(0), uint64Value(0), uint64Value(0), uint64Value(0), uint64Value(0),
 			)
 			if got := cl.queryNotRecorded(t, "", "SELECT * FROM system.schedule_stats"); len(got) != 1 || !proto.Equal(got[0], want) {
 				t.Errorf("system.schedule_stats = %v, want %v", got, want)

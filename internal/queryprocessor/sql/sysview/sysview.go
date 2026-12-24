@@ -355,6 +355,10 @@ func (handlers) StatementStats(systemviews.View) systemviews.Reader[*Context, sy
 	return nil
 }
 
+func (handlers) TenantStats(systemviews.View) systemviews.Reader[*Context, systemviews.TenantStatsRow[types.Value]] {
+	return nil
+}
+
 func (handlers) Tokens(systemviews.View) systemviews.Reader[*Context, systemviews.TokensRow[types.Value]] {
 	return readTokens
 }

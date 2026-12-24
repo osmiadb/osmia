@@ -209,6 +209,8 @@ var tableKeyTenantDecoders = keys.NewTable(keys.Cases[tableKeyTenantDecoder]{
 	RetiredDedup:   notTableTenant,
 	ControlState:   notTableTenant,
 	DatabaseId:     notTableTenant,
+	TenantStats:    notTableTenant,
+	CompletedEvent: notTableTenant,
 })
 
 func (mv *MultiView) tableShardForKey(k keys.Kind, place keyroute.Placement, key []byte) (*shardSnap, error) {
@@ -295,6 +297,14 @@ var streamTenantDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte
 		_, kt, _, err := consumerkey.DecodeConsumerStatePrefix(key)
 		return kt, err
 	},
+	TenantStats: func(_ keys.Kind, key []byte) (keyspace.Tenant, error) {
+		kt, _, err := keyspace.DecodeTenantStatsPrefix(key)
+		return kt, err
+	},
+	CompletedEvent: func(_ keys.Kind, key []byte) (keyspace.Tenant, error) {
+		_, kt, _, err := consumerkey.DecodeCompletedEventPrefix(key)
+		return kt, err
+	},
 	StreamMeta: func(keys.Kind, []byte) (keyspace.Tenant, error) {
 		return keyspace.Tenant{}, fmt.Errorf("a key of the kind %s belongs to each shard, so a read of one such key has no shard", keys.StreamMeta.Name())
 	},
@@ -340,6 +350,7 @@ func noNoTenantRange([]byte, []byte) bool { return false }
 var noTenantStreamRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byte) bool]{
 	StreamEvent:       noTenantStreamRange,
 	ConsumerState:     noTenantConsumerRange,
+	CompletedEvent:    noTenantCompletedRange,
 	TableRow:          noNoTenantRange,
 	IndexEntry:        noNoTenantRange,
 	UniqueEntry:       noNoTenantRange,
@@ -372,6 +383,7 @@ var noTenantStreamRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byt
 	RetiredDedup:      noNoTenantRange,
 	ControlState:      noNoTenantRange,
 	DatabaseId:        noNoTenantRange,
+	TenantStats:       noNoTenantRange,
 })
 
 // streamShards returns the shards that hold the keys of [lower, upper) of a
@@ -426,6 +438,18 @@ func noTenantConsumerRange(lower, upper []byte) bool {
 		return false
 	}
 	span, err := consumerkey.ConsumerTenantStateSpan(consumerID, kt)
+	return err == nil && bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0
+}
+
+func noTenantCompletedRange(lower, upper []byte) bool {
+	if upper == nil {
+		return false
+	}
+	objectID, kt, _, err := consumerkey.DecodeCompletedEventPrefix(lower)
+	if err != nil || kt.HasTenant() {
+		return false
+	}
+	span, err := consumerkey.CompletedTenantStateSpan(objectID, kt)
 	return err == nil && bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0
 }
 
@@ -499,6 +523,8 @@ var outboxPartyDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte)
 	TenantFence:       notOutboxKey,
 	ControlState:      notOutboxKey,
 	DatabaseId:        notOutboxKey,
+	TenantStats:       notOutboxKey,
+	CompletedEvent:    notOutboxKey,
 })
 
 func outboxParty(k keys.Kind, key []byte) (keyspace.Tenant, keyspace.Span, error) {

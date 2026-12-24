@@ -508,6 +508,7 @@ func (pageShapeTables) Unnest(functions.Signature) bool          { return false 
 func (pageShapeTables) ScheduledEvents(functions.Signature) bool { return true }
 func (pageShapeTables) DeadLetters(functions.Signature) bool     { return true }
 func (pageShapeTables) UnsettledEvents(functions.Signature) bool { return true }
+func (pageShapeTables) CompletedEvents(functions.Signature) bool { return true }
 
 var pageShapeTableAllowed = functions.TableKernels[bool](pageShapeTables{})
 

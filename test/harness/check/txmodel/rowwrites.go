@@ -90,8 +90,32 @@ func CheckRowWrites(b *BatchRun, ch *EntryChanges, add func(invariant, format st
 	}
 	b.auth.check(ch.Auth, add)
 	ranges := map[RangeKey]bool{}
+	var gotRanges []logentry.TableDeleteRange
 	for _, r := range ch.Ranges {
 		ranges[RangeKey{Lower: string(r.Lower), Upper: string(r.Upper)}] = true
+		gotRanges = append(gotRanges, r)
+	}
+	for _, m := range ch.Stats {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			add("TX-2", "writes the stats key %x, which no statement of the batch writes", m.Key)
+		case logentry.TableDelete:
+			add("TX-2", "deletes the stats key %x, which no statement of the batch deletes", m.Key)
+		case logentry.TableDeleteRange:
+			ranges[RangeKey{Lower: string(m.Lower), Upper: string(m.Upper)}] = true
+			gotRanges = append(gotRanges, m)
+		}
+	}
+	for _, m := range ch.Completed {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			add("TX-2", "writes the completed_event key %x, which no statement of the batch writes", m.Key)
+		case logentry.TableDelete:
+			add("TX-2", "deletes the completed_event key %x, which no statement of the batch deletes", m.Key)
+		case logentry.TableDeleteRange:
+			ranges[RangeKey{Lower: string(m.Lower), Upper: string(m.Upper)}] = true
+			gotRanges = append(gotRanges, m)
+		}
 	}
 	want := map[RangeKey]bool{}
 	for _, r := range b.ranges {
@@ -101,8 +125,11 @@ func CheckRowWrites(b *BatchRun, ch *EntryChanges, add func(invariant, format st
 			add("TX-2", "does not delete the range [%x, %x) of its statements", r.Lower, r.Upper)
 		}
 	}
-	for _, r := range ch.Ranges {
-		if !want[RangeKey{Lower: string(r.Lower), Upper: string(r.Upper)}] {
+	seenUnexpected := map[RangeKey]bool{}
+	for _, r := range gotRanges {
+		rk := RangeKey{Lower: string(r.Lower), Upper: string(r.Upper)}
+		if !want[rk] && !seenUnexpected[rk] {
+			seenUnexpected[rk] = true
 			add("TX-2", "deletes the range [%x, %x), which no statement of the batch deletes", r.Lower, r.Upper)
 		}
 	}

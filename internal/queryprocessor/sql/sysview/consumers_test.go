@@ -125,16 +125,16 @@ func TestTheConsumerViewsReadTheStateOfEachShard(t *testing.T) {
 		c.Server.ConsumerWorkers = func(id catalog.ObjectID) uint64 { return uint64(id) - 9 }
 		return c
 	}
-	want := "'public' | 'w' | 'public' | 'jobs' | 4 | NULL | INTERVAL 10000000 µs | 3 | 100 | INTERVAL 1000000 µs | INTERVAL 60000000 µs | NULL | 1048576 | 2097152"
+	want := "'public' | 'w' | 'public' | 'jobs' | 4 | NULL | INTERVAL 10000000 µs | 3 | 100 | INTERVAL 1000000 µs | INTERVAL 60000000 µs | NULL | 1048576 | 2097152 | INTERVAL 86400000000 µs | 67108864"
 	if got := read(t, systemviews.Consumers, ctx("")); !slices.Equal(got, []string{want}) {
 		t.Errorf("system.consumers = %q, want %q", got, want)
 	}
-	stats := "'public' | 'w' | 'public' | 'jobs' | 'ACTIVE' | NULL | 2 | 1 | 4 | 2 | 1 | 1 | INTERVAL 3000000 µs | 1 | 1 | 1 | 7 | 15 | 2"
+	stats := "'public' | 'w' | 'public' | 'jobs' | 'ACTIVE' | NULL | 2 | 1 | 4 | 2 | 1 | 1 | INTERVAL 3000000 µs | 1 | 1 | 1 | 7 | 15 | 2 | 0 | 0"
 	if got := read(t, systemviews.ConsumerStats, ctx("")); !slices.Equal(got, []string{stats}) {
 		t.Errorf("system.consumer_stats = %q, want %q", got, stats)
 	}
 	tenants := []string{
-		"'public' | 'w' | 'public.tk_string' | 'acme' | 0 | 2 | 1 | 0 | 1 | NULL | 0 | 1 | 7 | 15",
+		"'public' | 'w' | 'public.tk_string' | 'acme' | 0 | 2 | 1 | 0 | 1 | NULL | 0 | 1 | 7 | 15 | 0 | 0",
 	}
 	if got := read(t, systemviews.ConsumerTenants, ctx("*")); !slices.Equal(got, tenants) {
 		t.Errorf("system.consumer_tenants = %q, want %q", got, tenants)

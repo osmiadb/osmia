@@ -50,9 +50,9 @@ func TestSystemSchedulesListsTheSchedulesWithTheirSettings(t *testing.T) {
 		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1, RetryDelayMin: 1_000, RetryDelayMax: 1_000},
 	})
 	want := []string{
-		"'billing' | 'daily_report' | '0 9 * * *' | 'Asia/Tokyo' | 67108864 | 1 | INTERVAL 300000000 µs | 5 | 100 | INTERVAL 5000000 µs | INTERVAL 300000000 µs | NULL | NULL",
-		"'public' | 'a_report' | '30 18 1 * *' | 'UTC' | 1048576 | 1 | INTERVAL 1000000 µs | 1 | 1 | INTERVAL 1000 µs | INTERVAL 1000 µs | NULL | NULL",
-		"'public' | 'sync_rates' | '0 * * * *' | 'UTC' | 1048576 | 10000 | INTERVAL 120000000 µs | 1000 | 1 | INTERVAL 1000 µs | INTERVAL 86400000000 µs | INTERVAL 1000000 µs | 1048576",
+		"'billing' | 'daily_report' | '0 9 * * *' | 'Asia/Tokyo' | 67108864 | 1 | INTERVAL 300000000 µs | 5 | 100 | INTERVAL 5000000 µs | INTERVAL 300000000 µs | NULL | NULL | INTERVAL 604800000000 µs | 67108864",
+		"'public' | 'a_report' | '30 18 1 * *' | 'UTC' | 1048576 | 1 | INTERVAL 1000000 µs | 1 | 1 | INTERVAL 1000 µs | INTERVAL 1000 µs | NULL | NULL | INTERVAL 604800000000 µs | 67108864",
+		"'public' | 'sync_rates' | '0 * * * *' | 'UTC' | 1048576 | 10000 | INTERVAL 120000000 µs | 1000 | 1 | INTERVAL 1000 µs | INTERVAL 86400000000 µs | INTERVAL 1000000 µs | 1048576 | INTERVAL 604800000000 µs | 67108864",
 	}
 	if got := read(t, systemviews.Schedules, s.context(t, "")); !slices.Equal(got, want) {
 		t.Errorf("system.schedules has the rows\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -121,9 +121,9 @@ func TestSystemScheduleStatsShowsTheFiringAndTheTicks(t *testing.T) {
 	c.Server.ConsumerWorkers = func(id catalog.ObjectID) uint64 { return uint64(id) - 50 }
 	at := func(d time.Duration) string { return fmt.Sprintf("TIMESTAMP %d µs", start.Add(d).UnixMicro()) }
 	want := []string{
-		"'public' | 'a_wait' | 'ACTIVE' | NULL | " + at(210*time.Second) + " | 'BUFFER_FULL' | " + at(150*time.Second) + " | 4 | 'STILL_RUNNING' | 1 | 1 | 1 | 1 | 0 | 0 | 524288 | 50 | INTERVAL 180000000 µs | 2 | 128 | 3",
-		"'public' | 'b_paused' | 'PAUSED' | " + at(10*time.Minute) + " | NULL | NULL | " + at(90*time.Second) + " | 1 | 'MISSED' | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | NULL | 0 | 0 | 0",
-		"'public' | 'c_new' | 'ACTIVE' | NULL | " + at(30*time.Second) + " | NULL | NULL | 0 | NULL | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | NULL | 0 | 0 | 0",
+		"'public' | 'a_wait' | 'ACTIVE' | NULL | " + at(210*time.Second) + " | 'BUFFER_FULL' | " + at(150*time.Second) + " | 4 | 'STILL_RUNNING' | 1 | 1 | 1 | 1 | 0 | 0 | 524288 | 50 | INTERVAL 180000000 µs | 2 | 128 | 3 | 0 | 0",
+		"'public' | 'b_paused' | 'PAUSED' | " + at(10*time.Minute) + " | NULL | NULL | " + at(90*time.Second) + " | 1 | 'MISSED' | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | NULL | 0 | 0 | 0 | 0 | 0",
+		"'public' | 'c_new' | 'ACTIVE' | NULL | " + at(30*time.Second) + " | NULL | NULL | 0 | NULL | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | NULL | 0 | 0 | 0 | 0 | 0",
 	}
 	if got := read(t, systemviews.ScheduleStats, c); !slices.Equal(got, want) {
 		t.Errorf("system.schedule_stats has the rows\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))

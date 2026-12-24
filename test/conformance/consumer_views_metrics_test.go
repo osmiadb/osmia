@@ -87,11 +87,13 @@ func TestTheConsumerViewsShowTheStateOfTheConsumers(t *testing.T) {
 		consumers := []string{
 			"schema_name", "consumer_name", "stream_schema", "stream_name", "max_inflight_per_tenant", "max_inflight", "ack_wait", "max_deliver",
 			"max_defer", "retry_delay_min", "retry_delay_max", "dead_letter_max_age", "dead_letter_max_size_bytes", "dead_letter_max_size_per_tenant_bytes",
+			"completed_max_age", "completed_max_size_bytes",
 		}
 		sql := "SELECT * FROM system.consumers ORDER BY consumer_name"
 		want := []*osmiav1.Row{
 			values(stringValue("public"), stringValue("w"), stringValue("public"), stringValue("jobs"), uint64Value(5), nullValue(), intervalValue(10, 0), uint64Value(2),
-				uint64Value(100), intervalValue(2, 0), intervalValue(60, 0), intervalValue(24*3600, 0), uint64Value(2<<20), uint64Value(1<<20)),
+				uint64Value(100), intervalValue(2, 0), intervalValue(60, 0), intervalValue(24*3600, 0), uint64Value(2<<20), uint64Value(1<<20),
+				intervalValue(24*3600, 0), uint64Value(64<<20)),
 		}
 		cl.checkQueryIn(t, "", sql, columnsOf(t, systemviews.Consumers, consumers...), want, true)
 		invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}

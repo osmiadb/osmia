@@ -833,6 +833,22 @@ var singleTenantDecoders = keys.NewTable(keys.Cases[singleTenantDecoder]{
 		span, err := keyspace.TenantFenceSpan(kt.Scope())
 		return kt, span, err == nil
 	},
+	TenantStats: func(lower []byte, _ ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, bool) {
+		kt, _, err := keyspace.DecodeTenantStatsPrefix(lower)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, false
+		}
+		span, err := keyspace.TenantStatsSpan(kt.Scope())
+		return kt, span, err == nil
+	},
+	CompletedEvent: func(lower []byte, _ ids.TenantTypeID) (keyspace.Tenant, keyspace.Span, bool) {
+		objectID, kt, _, err := consumerkey.DecodeCompletedEventPrefix(lower)
+		if err != nil || !kt.HasTenant() {
+			return keyspace.Tenant{}, keyspace.Span{}, false
+		}
+		span, err := consumerkey.CompletedEventSpan(objectID, kt.Scope())
+		return kt, span, err == nil
+	},
 	IdempotencyKey: noSingleTenant,
 	Job:            noSingleTenant,
 	StatementStats: noSingleTenant,

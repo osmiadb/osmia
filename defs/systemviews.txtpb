@@ -204,6 +204,8 @@ views {
   columns { name: "dead_letter_max_age" type: "INTERVAL" nullable: true description: "The setting `dead_letter_max_age`. `NULL` when there is no limit" }
   columns { name: "dead_letter_max_size_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_size`, in bytes. `NULL` when there is no limit" }
   columns { name: "dead_letter_max_size_per_tenant_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_size_per_tenant`, in bytes. `NULL` when there is no limit" }
+  columns { name: "completed_max_age" type: "INTERVAL" description: "The setting `completed_max_age`" }
+  columns { name: "completed_max_size_bytes" type: "UINT64" description: "The setting `completed_max_size`, in bytes" }
 }
 views {
   name: "queue_stats"
@@ -228,6 +230,8 @@ views {
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
   columns { name: "dead_letter_held_bytes" type: "UINT64" description: "The bytes that the limits of the DLQ count now: the size of the DLQ, in bytes" }
   columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the events that `dead_letter_max_age`, `dead_letter_max_size_per_tenant`, or `dead_letter_max_size` removed from the DLQ" }
+  columns { name: "completed_count" type: "UINT64" description: "The number of the completed-event records kept now" }
+  columns { name: "completed_size_bytes" type: "UINT64" description: "The size of the completed-event records kept now, in bytes" }
 }
 views {
   name: "queue_tenants"
@@ -249,6 +253,8 @@ views {
   columns { name: "dead_letter_count" type: "UINT64" description: "The number of the events in the DLQ now" }
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
   columns { name: "dead_letter_held_bytes" type: "UINT64" description: "The bytes that the limits of the DLQ count for the tenant now: the size of the DLQ, in bytes" }
+  columns { name: "completed_count" type: "UINT64" description: "The number of the completed-event records of the tenant kept now" }
+  columns { name: "completed_size_bytes" type: "UINT64" description: "The size of the completed-event records of the tenant kept now, in bytes" }
 }
 views {
   name: "consumers"
@@ -266,6 +272,8 @@ views {
   columns { name: "dead_letter_max_age" type: "INTERVAL" nullable: true description: "The setting `dead_letter_max_age`. `NULL` when there is no limit" }
   columns { name: "dead_letter_max_size_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_size`, in bytes. `NULL` when there is no limit" }
   columns { name: "dead_letter_max_size_per_tenant_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_size_per_tenant`, in bytes. `NULL` when there is no limit" }
+  columns { name: "completed_max_age" type: "INTERVAL" description: "The setting `completed_max_age`" }
+  columns { name: "completed_max_size_bytes" type: "UINT64" description: "The setting `completed_max_size`, in bytes" }
 }
 views {
   name: "consumer_stats"
@@ -288,6 +296,8 @@ views {
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
   columns { name: "dead_letter_held_bytes" type: "UINT64" description: "The bytes that the limits of the DLQ count now: the size of the DLQ, and of the events that `REDRIVE` moved back and that are not settled, in bytes" }
   columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the events that `dead_letter_max_age`, `dead_letter_max_size_per_tenant`, or `dead_letter_max_size` removed from the DLQ" }
+  columns { name: "completed_count" type: "UINT64" description: "The number of the completed-event records kept now" }
+  columns { name: "completed_size_bytes" type: "UINT64" description: "The size of the completed-event records kept now, in bytes" }
 }
 views {
   name: "consumer_tenants"
@@ -305,6 +315,8 @@ views {
   columns { name: "dead_letter_count" type: "UINT64" description: "The number of the events in the DLQ now" }
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
   columns { name: "dead_letter_held_bytes" type: "UINT64" description: "The bytes that the limits of the DLQ count for the tenant now: the size of the DLQ, and of the events that `REDRIVE` moved back and that are not settled, in bytes" }
+  columns { name: "completed_count" type: "UINT64" description: "The number of the completed-event records of the tenant kept now" }
+  columns { name: "completed_size_bytes" type: "UINT64" description: "The size of the completed-event records of the tenant kept now, in bytes" }
 }
 views {
   name: "outbox"
@@ -336,6 +348,8 @@ views {
   columns { name: "retry_delay_max" type: "INTERVAL" description: "The setting `retry_delay_max`" }
   columns { name: "dead_letter_max_age" type: "INTERVAL" nullable: true description: "The setting `dead_letter_max_age`. `NULL` when there is no limit" }
   columns { name: "dead_letter_max_size_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_size`, in bytes. `NULL` when there is no limit" }
+  columns { name: "completed_max_age" type: "INTERVAL" description: "The setting `completed_max_age`" }
+  columns { name: "completed_max_size_bytes" type: "UINT64" description: "The setting `completed_max_size`, in bytes" }
 }
 views {
   name: "schedule_stats"
@@ -360,6 +374,8 @@ views {
   columns { name: "dead_letter_count" type: "UINT64" description: "The number of the ticks in the DLQ now" }
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
   columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the ticks that `dead_letter_max_age` or `dead_letter_max_size` removed from the DLQ" }
+  columns { name: "completed_count" type: "UINT64" description: "The number of the completed-event records kept now" }
+  columns { name: "completed_size_bytes" type: "UINT64" description: "The size of the completed-event records kept now, in bytes" }
 }
 views {
   name: "jobs"
@@ -381,6 +397,7 @@ views {
   name: "queries"
   columns { name: "id" type: "UUID" description: "The ID of the run" }
   columns { name: "kind" type: "STRING" description: "`'QUERY'`, `'BATCH_TX'`, or `'INTERACTIVE_TX'`" }
+  columns { name: "tenant_type" type: "STRING" nullable: true description: "The tenant type of the transaction or the query, as `<schema>.<type>`. `NULL` when none was given" }
   columns { name: "tenant" type: "STRING" nullable: true description: "The tenant ID of the transaction or the query" }
   columns { name: "tag" type: "STRING" nullable: true description: "The `tag` of the request. `NULL` when it has none" }
   columns { name: "role_names" type: "Array" element: "STRING" description: "The roles of the credential that runs it. For a JWT, only the roles that the DB has" }
@@ -409,6 +426,28 @@ views {
   columns { name: "total_changed_count" type: "UINT64" description: "The total of the changed counts of the statements" }
   columns { name: "max_value_bytes" type: "UINT64" description: "The size of the largest value that an expression computed in one run, in bytes" }
   columns { name: "max_memory_bytes" type: "UINT64" description: "The largest working memory that the statement used in one run, in bytes" }
+  columns { name: "row_error_count" type: "UINT64" description: "The total number of skipped row errors reported in `StepResult.row_errors`" }
+  columns { name: "max_scan_bytes" type: "UINT64" description: "The largest number of bytes scanned by one page of a paginated run" }
+  columns { name: "max_page_order_key_bytes" type: "UINT64" description: "The largest `ORDER BY` key of one row of a paginated run, in bytes" }
+  columns { name: "max_write_bytes" type: "UINT64" description: "The largest cumulative transaction write size at the end of a run in a writable transaction, in bytes" }
+  columns { name: "max_read_record_bytes" type: "UINT64" description: "The largest cumulative transaction read-record size at the end of a run in a writable transaction, in bytes" }
+}
+views {
+  name: "tenant_stats"
+  columns { name: "period_start" type: "TIMESTAMP" description: "The start of the period" }
+  columns { name: "tenant_type" type: "STRING" nullable: true description: "The tenant type, as `<schema>.<type>`. `NULL` for the tenantless row and the other row" }
+  columns { name: "tenant" type: "STRING" nullable: true description: "The tenant ID. `NULL` for the tenantless row and the other row" }
+  columns { name: "is_other" type: "BOOL" description: "Whether the row aggregates tenants that exceeded the per-shard period limit" }
+  columns { name: "query_count" type: "UINT64" description: "The number of read-only `Query` calls that ended in the period" }
+  columns { name: "tx_commit_count" type: "UINT64" description: "The number of transactions that committed in the period" }
+  columns { name: "tx_abort_count" type: "UINT64" description: "The number of transactions that ended without committing in the period" }
+  columns { name: "tx_conflict_count" type: "UINT64" description: "The number of conflicts detected in the period" }
+  columns { name: "execution_time_us" type: "UINT64" description: "The total execution time of queries and transactions in the period, in microseconds" }
+  columns { name: "scan_bytes" type: "UINT64" description: "The total number of bytes scanned by queries and transactions in the period" }
+  columns { name: "write_bytes" type: "UINT64" description: "The total number of bytes written by committed transactions in the period" }
+  columns { name: "emitted_event_count" type: "UINT64" description: "The number of events emitted by commits in the period" }
+  columns { name: "delivered_event_count" type: "UINT64" description: "The number of events delivered by Consumers, Queues, and Schedules in the period" }
+  columns { name: "settled_event_count" type: "UINT64" description: "The number of settlements applied by committed transactions in the period" }
 }
 views {
   name: "tokens"
@@ -458,7 +497,7 @@ statements {
   columns { name: "object_type" type: "STRING" description: "The kind of the object that it reads: `'TABLE'`, `'STREAM'`, `'QUEUE'`, `'CONSUMER'`, or `'SCHEDULE'`" }
   columns { name: "schema_name" type: "STRING" description: "The namespace of the object" }
   columns { name: "object_name" type: "STRING" description: "The name of the object" }
-  columns { name: "key_type" type: "STRING" nullable: true description: "The kind of the key that it reads with: `'PRIMARY_KEY'`, `'UNIQUE'` (a unique constraint), or `'INDEX'` (an index) for a table, `'EVENT_SEQ'` for the events of a Stream, `'VISIBLE_AT'` for the scheduled events of a Stream or a Queue, `'DEAD_LETTERED_AT'` for the DLQ of a Consumer or a Queue, and `'ORDERING_KEY'`, `'DELIVERY_STATE'`, or `'EVENT_SEQ'` for the unsettled events of a Consumer or a Queue" }
+  columns { name: "key_type" type: "STRING" nullable: true description: "The kind of the key that it reads with: `'PRIMARY_KEY'`, `'UNIQUE'` (a unique constraint), or `'INDEX'` (an index) for a table, `'EVENT_SEQ'` for the events of a Stream, `'VISIBLE_AT'` for the scheduled events of a Stream or a Queue, `'DEAD_LETTERED_AT'` for the DLQ of a Consumer or a Queue, `'COMPLETED_AT'` for the completed events of a Consumer, a Queue, or a Schedule, and `'ORDERING_KEY'`, `'DELIVERY_STATE'`, or `'EVENT_SEQ'` for the unsettled events of a Consumer or a Queue" }
   columns { name: "key_name" type: "STRING" nullable: true description: "The name of the unique constraint or the indexed column whose key it reads with. `NULL` for the other keys" }
   columns { name: "range_columns" type: "Array" element: "STRING" description: "The columns that narrow the range that it reads, in order. An empty array means that no condition narrows the range" }
   columns { name: "path" type: "STRING" nullable: true description: "Which read of the statement the row shows. For an object that the statement names, its alias, or its name when it has no alias. For a path, the path, such as `e.manager.manager`. `NULL` for a read of a check of a `LINK`, and for the read of the DLQ by `REDRIVE` and `DELETE FROM dead_letters()`" }

@@ -288,6 +288,15 @@ message QueueDescriptor {
   bool has_dead_letter_max_size_per_tenant = 19;
   // Skip: as paused.
   uint64 dead_letter_max_size_per_tenant_bytes = 20;
+  // How long completed_events() keeps a terminal record, in microseconds.
+  //
+  // Skip: as paused.
+  optional int64 completed_max_age_micros = 21;
+  // The most bytes of terminal records that completed_events() keeps on one
+  // shard.
+  //
+  // Skip: as paused.
+  optional uint64 completed_max_size_bytes = 22;
 }
 
 // AttachedConsumer is a Consumer of a Stream, in the definition of the
@@ -357,6 +366,15 @@ message ConsumerDescriptor {
   bool has_dead_letter_max_size_per_tenant = 20;
   // Skip: as max_inflight.
   uint64 dead_letter_max_size_per_tenant_bytes = 21;
+  // How long completed_events() keeps a terminal record, in microseconds.
+  //
+  // Skip: as max_inflight.
+  optional int64 completed_max_age_micros = 22;
+  // The most bytes of terminal records that completed_events() keeps on one
+  // shard.
+  //
+  // Skip: as max_inflight.
+  optional uint64 completed_max_size_bytes = 23;
 }
 
 // ScheduleDescriptor is the definition of a Schedule. A limit that the
@@ -390,6 +408,15 @@ message ScheduleDescriptor {
   // changed cron or time_zone, or of the last RESUME SCHEDULE, since the
   // Unix epoch. The automatic firing counts the scheduled times after it.
   sfixed64 anchor_micros = 16;
+  // How long completed_events() keeps a terminal record, in microseconds.
+  //
+  // Skip: an old binary that skips this field applies each entry as a new
+  // binary does, because the State Machine never reads a descriptor.
+  optional int64 completed_max_age_micros = 17;
+  // The most bytes of terminal records that completed_events() keeps.
+  //
+  // Skip: as completed_max_age_micros.
+  optional uint64 completed_max_size_bytes = 18;
 }
 
 // ConsumerStartAt is where a Consumer starts to receive the events. A build

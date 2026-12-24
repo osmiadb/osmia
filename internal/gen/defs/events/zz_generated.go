@@ -500,7 +500,9 @@ func OutboxEventDiscarded(shardID, targetType, targetSchema, targetName, cause d
 // Field shard_id (string): the shard ID of the target; the line does not have it when the statement targets no shard. A nil value leaves the field out of the line.
 //
 // Field count (unsigned integer): the number of events that `DROP OUTBOX` discarded on the shard; the line has it only for `DROP OUTBOX`. A nil value leaves the field out of the line.
-func Audit(statement dberr.Msg, roleNames []dberr.Msg, tokenName, tokenIssuerName, subject *dberr.Msg, traceID dberr.Msg, tenantType, tenant, shardID *dberr.Msg, count *uint64) Record {
+//
+// Field query_id (string): the ID of the running query or transaction; the line does not have it when none applies. A nil value leaves the field out of the line.
+func Audit(statement dberr.Msg, roleNames []dberr.Msg, tokenName, tokenIssuerName, subject *dberr.Msg, traceID dberr.Msg, tenantType, tenant, shardID *dberr.Msg, count *uint64, queryID *dberr.Msg) Record {
 	r := Record{event: "audit", level: slog.LevelInfo, message: "statement audited"}
 	r.fields = append(r.fields, slog.Attr{Key: "statement", Value: slog.StringValue(dberr.Msg.String(statement))})
 	r.fields = append(r.fields, slog.Attr{Key: "role_names", Value: slog.AnyValue(msgStrings(roleNames))})
@@ -525,6 +527,9 @@ func Audit(statement dberr.Msg, roleNames []dberr.Msg, tokenName, tokenIssuerNam
 	}
 	if count != nil {
 		r.fields = append(r.fields, slog.Attr{Key: "count", Value: slog.Uint64Value(*count)})
+	}
+	if queryID != nil {
+		r.fields = append(r.fields, slog.Attr{Key: "query_id", Value: slog.StringValue(dberr.Msg.String(*queryID))})
 	}
 	return r
 }

@@ -73,3 +73,59 @@ func ConsumerStateGroupSpan(consumerID ids.ObjectID) keyspace.Span {
 	key = keyenc.AppendID(key, consumerID)
 	return keyenc.PrefixSpan(key)
 }
+
+// CompletedEventPrefix returns the bytes at the start of each key of the kind completed_event
+// with the object ID, the tenant ID.
+// It fails when the tenant type ID is not valid, or when the tenant ID has
+// the byte that ends a tenant ID in a key.
+func CompletedEventPrefix(objectID ids.ObjectID, tenant keyspace.Tenant) ([]byte, error) {
+	key := keys.CompletedEvent.Tag()
+	key = keyenc.AppendID(key, objectID)
+	key, err := keyenc.AppendTenant(key, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("encode a key of the kind completed_event: %w", err)
+	}
+	return key, nil
+}
+
+// DecodeCompletedEventPrefix reads the parts of a key of the kind
+// completed_event. rest is the
+// bytes of the key after them.
+func DecodeCompletedEventPrefix(key []byte) (objectID ids.ObjectID, tenant keyspace.Tenant, rest []byte, err error) {
+	rest, err = keyenc.CutTag(key, keys.CompletedEvent)
+	if err != nil {
+		return 0, keyspace.Tenant{}, nil, err
+	}
+	objectID, rest, err = keyenc.DecodeObjectID(rest)
+	if err != nil {
+		return 0, keyspace.Tenant{}, nil, fmt.Errorf("decode a completed_event key: %w", err)
+	}
+	tenant, rest, err = keyenc.DecodeTenant(rest)
+	if err != nil {
+		return 0, keyspace.Tenant{}, nil, fmt.Errorf("decode a completed_event key: %w", err)
+	}
+	return objectID, tenant, rest, nil
+}
+
+// CompletedEventSpan returns the range of the keys of the kind completed_event in the
+// scope: the keys of one tenant, the keys with no tenant ID, the keys of a
+// tenant type in a half-open bucket range, or, for AllTenants, the keys of every tenant. It fails when
+// the tenant ID has the byte that ends a tenant ID in a key, or when a
+// bucket range is not valid.
+func CompletedEventSpan(objectID ids.ObjectID, scope keyspace.Scope) (keyspace.Span, error) {
+	key := keys.CompletedEvent.Tag()
+	key = keyenc.AppendID(key, objectID)
+	span, err := keyenc.ScopeSpan(key, scope, false)
+	if err != nil {
+		return keyspace.Span{}, fmt.Errorf("encode a key of the kind completed_event: %w", err)
+	}
+	return span, nil
+}
+
+// CompletedEventGroupSpan returns the range of the keys of the kind completed_event with the
+// object ID.
+func CompletedEventGroupSpan(objectID ids.ObjectID) keyspace.Span {
+	key := keys.CompletedEvent.Tag()
+	key = keyenc.AppendID(key, objectID)
+	return keyenc.PrefixSpan(key)
+}

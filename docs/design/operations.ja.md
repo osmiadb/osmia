@@ -141,6 +141,7 @@
 * インスタンス全体のバックグラウンド静止状態（[バックグラウンドの静止と複製](#バックグラウンドの静止と複製)）は Meta Shard リーダーが返す `osmia_background_paused`（`0` または `1`）で、ジョブの状態別件数と保持記録容量（[状態と操作](jobs.ja.md#状態と操作)）は各 Raft グループリーダーが返す `osmia_jobs`（ラベルは `shard_id` と `state`）および `osmia_job_records_bytes`（ラベルは `shard_id`）で、遅れたレプリカ向けの Raft ログ保持量と遅れ（[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)）は `osmia_wal_retained_bytes`（ラベルは `shard_id`）および `osmia_raft_peer_lag_bytes`（ラベルは `shard_id` と `peer_node_id`）で示す（`osmia_jobs`、`osmia_job_records_bytes`、`osmia_wal_retained_bytes`、`osmia_raft_peer_lag_bytes` は実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）。
 * 各ノードで待機中の [`Watch`](api.ja.md#watch-とウォーターマーク) の数と読取範囲の記録の合計バイト数は各ノードが返す `osmia_watches_active` および `osmia_watch_read_record_bytes`（いずれもラベルは `shard_id`）で、無効化通知の送出件数は `osmia_watch_events_total`（ラベルは `shard_id` と発火要因 `outcome`：`"changed"`、`"catalog_changed"`、`"history_overflow"`、`"snapshot_restored"`）で、各ノードが開いている `Consume` 双方向ストリーム数は各ノードが返す `osmia_consume_streams_active`（ラベルなし）で示す（実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）。
 * 各ノードで実行中のオンライン [`Clone`](api.ja.md#clone-rpc) ストリーム数は、各ノードが返す `osmia_clone_streams_active`（ラベルなし）で示す。
+* 文の統計とテナントの統計の進行中の区切りの記録数および保持容量は、各シャードのリーダーが `shard_id` ラベル付きで返すゲージ `osmia_statement_stats_period_pairs`・`osmia_statement_stats_bytes`・`osmia_tenant_stats_period_tenants`・`osmia_tenant_stats_bytes` で示す。
 
 ## ログ
 

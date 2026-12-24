@@ -196,7 +196,7 @@ func Lookup(name string) (Function, bool) {
 
 // All returns every function, in the order of the list.
 func All() []Function {
-	return []Function{NonNull, Lower, Upper, CharLength, ByteLength, Trim, Substring, Abs, Round, RoundHalfEven, Now, ToDate, ToTimestamp, ParseTimestamp, DateTrunc, TimeBucket, DatePart, AddMonths, JsonValue, JsonQuery, JsonExists, JsonObject, JsonArray, JsonContains, JsonSet, JsonRemove, Has, HasAny, HasAll, Length, MapContainsKey, MapKeys, Uuidv7, Uuidv4, Count, Sum, Avg, Min, Max, Percentile, ApproxCountDistinct, ApproxPercentile, Unnest, DeadLetters, ScheduledEvents, UnsettledEvents}
+	return []Function{NonNull, Lower, Upper, CharLength, ByteLength, Trim, Substring, Abs, Round, RoundHalfEven, Now, ToDate, ToTimestamp, ParseTimestamp, DateTrunc, TimeBucket, DatePart, AddMonths, JsonValue, JsonQuery, JsonExists, JsonObject, JsonArray, JsonContains, JsonSet, JsonRemove, Has, HasAny, HasAll, Length, MapContainsKey, MapKeys, Uuidv7, Uuidv4, Count, Sum, Avg, Min, Max, Percentile, ApproxCountDistinct, ApproxPercentile, Unnest, DeadLetters, ScheduledEvents, UnsettledEvents, CompletedEvents}
 }
 
 // The functions of the list, in the order of the list.
@@ -247,6 +247,7 @@ var (
 	DeadLetters         = Function{44} // dead_letters
 	ScheduledEvents     = Function{45} // scheduled_events
 	UnsettledEvents     = Function{46} // unsettled_events
+	CompletedEvents     = Function{47} // completed_events
 )
 
 // Scalar is the code that computes the scalar functions. It has one method for
@@ -474,6 +475,8 @@ type Table[K any] interface {
 	ScheduledEvents(s Signature) K
 	// UnsettledEvents returns the kernel of unsettled_events(consumer_or_queue_or_schedule).
 	UnsettledEvents(s Signature) K
+	// CompletedEvents returns the kernel of completed_events(consumer_or_queue_or_schedule).
+	CompletedEvents(s Signature) K
 }
 
 // TableKernels returns the kernel of each signature of the table functions.
@@ -483,6 +486,7 @@ func TableKernels[K any](impl Table[K]) Kernels[K] {
 	ks.k[66] = impl.DeadLetters(Signature{66})
 	ks.k[67] = impl.ScheduledEvents(Signature{67})
 	ks.k[68] = impl.UnsettledEvents(Signature{68})
+	ks.k[69] = impl.CompletedEvents(Signature{69})
 	return ks
 }
 
@@ -567,6 +571,7 @@ var functionTable = [...]functionEntry{
 	{name: "dead_letters", kind: KindTable, dependence: DependenceData, forms: []Form{{47}}},
 	{name: "scheduled_events", kind: KindTable, dependence: DependenceData, forms: []Form{{48}}},
 	{name: "unsettled_events", kind: KindTable, dependence: DependenceData, forms: []Form{{49}}},
+	{name: "completed_events", kind: KindTable, dependence: DependenceData, forms: []Form{{50}}},
 }
 
 // formTable holds the forms. Its first entry is the zero value of Form.
@@ -621,6 +626,7 @@ var formTable = [...]formEntry{
 	{function: Function{44}, params: []Param{{name: "<consumer|queue|schedule>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{66}}},
 	{function: Function{45}, params: []Param{{name: "<stream|queue>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{67}}},
 	{function: Function{46}, params: []Param{{name: "<consumer|queue|schedule>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{68}}},
+	{function: Function{47}, params: []Param{{name: "<consumer|queue|schedule>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{69}}},
 }
 
 // signatureTable holds the signatures. Its first entry is the zero value of
@@ -695,6 +701,7 @@ var signatureTable = [...]signatureEntry{
 	{form: Form{47}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleConsumerOrQueueOrSchedule)}},
 	{form: Form{48}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleStreamOrQueue)}},
 	{form: Form{49}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleConsumerOrQueueOrSchedule)}},
+	{form: Form{50}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleConsumerOrQueueOrSchedule)}},
 }
 
 // byName holds each function by its name.
@@ -745,10 +752,11 @@ var byName = map[string]Function{
 	"dead_letters":          DeadLetters,
 	"scheduled_events":      ScheduledEvents,
 	"unsettled_events":      UnsettledEvents,
+	"completed_events":      CompletedEvents,
 }
 
 // FunctionCount is the number of the functions of the list.
-const FunctionCount = 46
+const FunctionCount = 47
 
 // functionTable has one entry for each function, after the entry of the zero Function.
 var _ *[FunctionCount + 1]functionEntry = &functionTable
@@ -809,6 +817,7 @@ type Cases[V any] struct {
 	DeadLetters         V
 	ScheduledEvents     V
 	UnsettledEvents     V
+	CompletedEvents     V
 }
 
 // FunctionTable holds one value of V for each function of the list.
@@ -865,6 +874,7 @@ func NewFunctionTable[V any](c Cases[V]) FunctionTable[V] {
 		44: c.DeadLetters,
 		45: c.ScheduledEvents,
 		46: c.UnsettledEvents,
+		47: c.CompletedEvents,
 	}}
 }
 
@@ -967,6 +977,8 @@ func (f Function) Match[R any](c Cases[R]) R {
 		return c.ScheduledEvents
 	case 46:
 		return c.UnsettledEvents
+	case 47:
+		return c.CompletedEvents
 	}
 	var zero R
 	return zero

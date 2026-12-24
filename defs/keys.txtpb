@@ -367,6 +367,30 @@ kinds {
   description: "The instance ID written when the database is initialized, restored, or cloned. Stored as data so catalog synchronization does not copy it from Meta to Data Shards"
   class: KEY_CLASS_DATA
 }
+kinds {
+  name: "tenant_stats"
+  tag: "25"
+  parts: "tenant ID (empty for tenantless rows, the other row, and shard metadata)"
+  parts: "unspecified parts"
+  value: "The counts and sums of the tenant statistics for one period, or the minimum visible period cutoff"
+  description: "One row or shard metadata key of the tenant statistics on the shard"
+  encodings: "tenant"
+  encodings: "opaque"
+  class: KEY_CLASS_DATA
+}
+kinds {
+  name: "completed_event"
+  tag: "26"
+  parts: "object ID"
+  parts: "tenant ID (empty for global objects and shard metadata)"
+  parts: "unspecified parts"
+  value: "A terminal event record, or the counts and oldest completion time of the object, tenant, or bucket"
+  description: "The bounded completed-event records and shard metadata of one Consumer, Queue, or Schedule on the shard"
+  encodings: "uint"
+  encodings: "tenant"
+  encodings: "opaque"
+  class: KEY_CLASS_DATA
+}
 retired: "reclaim"
 retired: "columnar_tombstone"
 retired: "columnar_seq"

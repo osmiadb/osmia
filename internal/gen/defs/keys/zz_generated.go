@@ -76,10 +76,12 @@ var (
 	RetiredDedup      = Kind{32} // retired_dedup
 	ControlState      = Kind{33} // control_state
 	DatabaseId        = Kind{34} // database_id
+	TenantStats       = Kind{35} // tenant_stats
+	CompletedEvent    = Kind{36} // completed_event
 )
 
 // kinds are the kinds of the list, in its order.
-var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId}
+var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId, TenantStats, CompletedEvent}
 
 type kindEntry struct {
 	name, tag, end string
@@ -123,10 +125,12 @@ var kindTable = [...]kindEntry{
 	{name: "retired_dedup", tag: "\"", end: "#", catalog: false},
 	{name: "control_state", tag: "#", end: "$", catalog: true},
 	{name: "database_id", tag: "$", end: "%", catalog: false},
+	{name: "tenant_stats", tag: "%", end: "&", catalog: false},
+	{name: "completed_event", tag: "&", end: "'", catalog: false},
 }
 
 // Count is the number of the kinds of the list.
-const Count = 34
+const Count = 36
 
 // kindTable has one entry for each kind, after the entry of the zero Kind.
 var _ *[Count + 1]kindEntry = &kindTable
@@ -175,6 +179,8 @@ type Cases[V any] struct {
 	RetiredDedup      V
 	ControlState      V
 	DatabaseId        V
+	TenantStats       V
+	CompletedEvent    V
 }
 
 // Table holds one value of V for each kind of the list.
@@ -219,6 +225,8 @@ func NewTable[V any](c Cases[V]) Table[V] {
 		32: c.RetiredDedup,
 		33: c.ControlState,
 		34: c.DatabaseId,
+		35: c.TenantStats,
+		36: c.CompletedEvent,
 	}}
 }
 
@@ -297,6 +305,10 @@ func (k Kind) Match[R any](c Cases[R]) R {
 		return c.ControlState
 	case 34:
 		return c.DatabaseId
+	case 35:
+		return c.TenantStats
+	case 36:
+		return c.CompletedEvent
 	}
 	var zero R
 	return zero

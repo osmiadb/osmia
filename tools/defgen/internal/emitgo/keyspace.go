@@ -59,6 +59,8 @@ var keyPackages = map[string]string{
 	"retired_dedup":      outboxKeys,
 	"control_state":      sharedKeys,
 	"database_id":        sharedKeys,
+	"tenant_stats":       sharedKeys,
+	"completed_event":    consumerKeys,
 }
 
 func checkKeyPackages(k model.KeyList) error {

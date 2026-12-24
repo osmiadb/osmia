@@ -56,7 +56,7 @@ func Lookup(name string) (View, bool) {
 
 // All returns every view, in the order of the list.
 func All() []View {
-	return []View{Server, Cluster, Shards, Settings, Schemas, Types, Tables, TableStats, TableTenants, TenantFences, Columns, AutoIncrements, Indexes, Links, Constraints, Streams, StreamStats, StreamTenants, Queues, QueueStats, QueueTenants, Consumers, ConsumerStats, ConsumerTenants, Outbox, Schedules, ScheduleStats, Jobs, Queries, StatementStats, Tokens, TokenIssuers, TokenIssuerStats, Roles, Grants}
+	return []View{Server, Cluster, Shards, Settings, Schemas, Types, Tables, TableStats, TableTenants, TenantFences, Columns, AutoIncrements, Indexes, Links, Constraints, Streams, StreamStats, StreamTenants, Queues, QueueStats, QueueTenants, Consumers, ConsumerStats, ConsumerTenants, Outbox, Schedules, ScheduleStats, Jobs, Queries, StatementStats, TenantStats, Tokens, TokenIssuers, TokenIssuerStats, Roles, Grants}
 }
 
 // The views of the list, in the order of the list.
@@ -91,11 +91,12 @@ var (
 	Jobs             = View{28} // system.jobs
 	Queries          = View{29} // system.queries
 	StatementStats   = View{30} // system.statement_stats
-	Tokens           = View{31} // system.tokens
-	TokenIssuers     = View{32} // system.token_issuers
-	TokenIssuerStats = View{33} // system.token_issuer_stats
-	Roles            = View{34} // system.roles
-	Grants           = View{35} // system.grants
+	TenantStats      = View{31} // system.tenant_stats
+	Tokens           = View{32} // system.tokens
+	TokenIssuers     = View{33} // system.token_issuers
+	TokenIssuerStats = View{34} // system.token_issuer_stats
+	Roles            = View{35} // system.roles
+	Grants           = View{36} // system.grants
 )
 
 // Column is a column of a view or of the rows of a statement. Code outside
@@ -199,6 +200,8 @@ type Handlers[C, V any] interface {
 	Queries(v View) Reader[C, QueriesRow[V]]
 	// StatementStats returns what reads system.statement_stats.
 	StatementStats(v View) Reader[C, StatementStatsRow[V]]
+	// TenantStats returns what reads system.tenant_stats.
+	TenantStats(v View) Reader[C, TenantStatsRow[V]]
 	// Tokens returns what reads system.tokens.
 	Tokens(v View) Reader[C, TokensRow[V]]
 	// TokenIssuers returns what reads system.token_issuers.
@@ -244,11 +247,12 @@ func NewReaders[C, V any](impl Handlers[C, V]) Readers[C, V] {
 	t.r[28] = values(impl.Jobs(Jobs))
 	t.r[29] = values(impl.Queries(Queries))
 	t.r[30] = values(impl.StatementStats(StatementStats))
-	t.r[31] = values(impl.Tokens(Tokens))
-	t.r[32] = values(impl.TokenIssuers(TokenIssuers))
-	t.r[33] = values(impl.TokenIssuerStats(TokenIssuerStats))
-	t.r[34] = values(impl.Roles(Roles))
-	t.r[35] = values(impl.Grants(Grants))
+	t.r[31] = values(impl.TenantStats(TenantStats))
+	t.r[32] = values(impl.Tokens(Tokens))
+	t.r[33] = values(impl.TokenIssuers(TokenIssuers))
+	t.r[34] = values(impl.TokenIssuerStats(TokenIssuerStats))
+	t.r[35] = values(impl.Roles(Roles))
+	t.r[36] = values(impl.Grants(Grants))
 	return t
 }
 
@@ -641,11 +645,13 @@ type QueuesRow[V any] struct {
 	DeadLetterMaxAge                V // dead_letter_max_age Nullable(INTERVAL)
 	DeadLetterMaxSizeBytes          V // dead_letter_max_size_bytes Nullable(UINT64)
 	DeadLetterMaxSizePerTenantBytes V // dead_letter_max_size_per_tenant_bytes Nullable(UINT64)
+	CompletedMaxAge                 V // completed_max_age INTERVAL
+	CompletedMaxSizeBytes           V // completed_max_size_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r QueuesRow[V]) Values() []V {
-	return []V{r.SchemaName, r.QueueName, r.Scope, r.TenantType, r.TenantKeyColumn, r.MaxSizeBytes, r.MaxSizePerTenantBytes, r.MaxInflightPerTenant, r.MaxInflight, r.AckWait, r.MaxDeliver, r.MaxDefer, r.RetryDelayMin, r.RetryDelayMax, r.DeadLetterMaxAge, r.DeadLetterMaxSizeBytes, r.DeadLetterMaxSizePerTenantBytes}
+	return []V{r.SchemaName, r.QueueName, r.Scope, r.TenantType, r.TenantKeyColumn, r.MaxSizeBytes, r.MaxSizePerTenantBytes, r.MaxInflightPerTenant, r.MaxInflight, r.AckWait, r.MaxDeliver, r.MaxDefer, r.RetryDelayMin, r.RetryDelayMax, r.DeadLetterMaxAge, r.DeadLetterMaxSizeBytes, r.DeadLetterMaxSizePerTenantBytes, r.CompletedMaxAge, r.CompletedMaxSizeBytes}
 }
 
 // QueueStatsRow is a row of system.queue_stats, with one field for each column. The linter
@@ -674,11 +680,13 @@ type QueueStatsRow[V any] struct {
 	DeadLetterSizeBytes     V // dead_letter_size_bytes UINT64
 	DeadLetterHeldBytes     V // dead_letter_held_bytes UINT64
 	DeadLetterDroppedCount  V // dead_letter_dropped_count UINT64
+	CompletedCount          V // completed_count UINT64
+	CompletedSizeBytes      V // completed_size_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r QueueStatsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.QueueName, r.Scope, r.State, r.PausedAt, r.WorkerCount, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.SizeBytes, r.UtilizationPct, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.ScheduledEventCount, r.NextScheduledAt, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterHeldBytes, r.DeadLetterDroppedCount}
+	return []V{r.SchemaName, r.QueueName, r.Scope, r.State, r.PausedAt, r.WorkerCount, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.SizeBytes, r.UtilizationPct, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.ScheduledEventCount, r.NextScheduledAt, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterHeldBytes, r.DeadLetterDroppedCount, r.CompletedCount, r.CompletedSizeBytes}
 }
 
 // QueueTenantsRow is a row of system.queue_tenants, with one field for each column. The linter
@@ -704,11 +712,13 @@ type QueueTenantsRow[V any] struct {
 	DeadLetterCount         V // dead_letter_count UINT64
 	DeadLetterSizeBytes     V // dead_letter_size_bytes UINT64
 	DeadLetterHeldBytes     V // dead_letter_held_bytes UINT64
+	CompletedCount          V // completed_count UINT64
+	CompletedSizeBytes      V // completed_size_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r QueueTenantsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.QueueName, r.TenantType, r.Tenant, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.SizeBytes, r.UtilizationPct, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.ScheduledEventCount, r.NextScheduledAt, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterHeldBytes}
+	return []V{r.SchemaName, r.QueueName, r.TenantType, r.Tenant, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.SizeBytes, r.UtilizationPct, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.ScheduledEventCount, r.NextScheduledAt, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterHeldBytes, r.CompletedCount, r.CompletedSizeBytes}
 }
 
 // ConsumersRow is a row of system.consumers, with one field for each column. The linter
@@ -730,11 +740,13 @@ type ConsumersRow[V any] struct {
 	DeadLetterMaxAge                V // dead_letter_max_age Nullable(INTERVAL)
 	DeadLetterMaxSizeBytes          V // dead_letter_max_size_bytes Nullable(UINT64)
 	DeadLetterMaxSizePerTenantBytes V // dead_letter_max_size_per_tenant_bytes Nullable(UINT64)
+	CompletedMaxAge                 V // completed_max_age INTERVAL
+	CompletedMaxSizeBytes           V // completed_max_size_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r ConsumersRow[V]) Values() []V {
-	return []V{r.SchemaName, r.ConsumerName, r.StreamSchema, r.StreamName, r.MaxInflightPerTenant, r.MaxInflight, r.AckWait, r.MaxDeliver, r.MaxDefer, r.RetryDelayMin, r.RetryDelayMax, r.DeadLetterMaxAge, r.DeadLetterMaxSizeBytes, r.DeadLetterMaxSizePerTenantBytes}
+	return []V{r.SchemaName, r.ConsumerName, r.StreamSchema, r.StreamName, r.MaxInflightPerTenant, r.MaxInflight, r.AckWait, r.MaxDeliver, r.MaxDefer, r.RetryDelayMin, r.RetryDelayMax, r.DeadLetterMaxAge, r.DeadLetterMaxSizeBytes, r.DeadLetterMaxSizePerTenantBytes, r.CompletedMaxAge, r.CompletedMaxSizeBytes}
 }
 
 // ConsumerStatsRow is a row of system.consumer_stats, with one field for each column. The linter
@@ -761,11 +773,13 @@ type ConsumerStatsRow[V any] struct {
 	DeadLetterSizeBytes     V // dead_letter_size_bytes UINT64
 	DeadLetterHeldBytes     V // dead_letter_held_bytes UINT64
 	DeadLetterDroppedCount  V // dead_letter_dropped_count UINT64
+	CompletedCount          V // completed_count UINT64
+	CompletedSizeBytes      V // completed_size_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r ConsumerStatsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.ConsumerName, r.StreamSchema, r.StreamName, r.State, r.PausedAt, r.WorkerCount, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.DroppedUnconsumedCount, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterHeldBytes, r.DeadLetterDroppedCount}
+	return []V{r.SchemaName, r.ConsumerName, r.StreamSchema, r.StreamName, r.State, r.PausedAt, r.WorkerCount, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.DroppedUnconsumedCount, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterHeldBytes, r.DeadLetterDroppedCount, r.CompletedCount, r.CompletedSizeBytes}
 }
 
 // ConsumerTenantsRow is a row of system.consumer_tenants, with one field for each column. The linter
@@ -787,11 +801,13 @@ type ConsumerTenantsRow[V any] struct {
 	DeadLetterCount         V // dead_letter_count UINT64
 	DeadLetterSizeBytes     V // dead_letter_size_bytes UINT64
 	DeadLetterHeldBytes     V // dead_letter_held_bytes UINT64
+	CompletedCount          V // completed_count UINT64
+	CompletedSizeBytes      V // completed_size_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r ConsumerTenantsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.ConsumerName, r.TenantType, r.Tenant, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterHeldBytes}
+	return []V{r.SchemaName, r.ConsumerName, r.TenantType, r.Tenant, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterHeldBytes, r.CompletedCount, r.CompletedSizeBytes}
 }
 
 // OutboxRow is a row of system.outbox, with one field for each column. The linter
@@ -836,11 +852,13 @@ type SchedulesRow[V any] struct {
 	RetryDelayMax          V // retry_delay_max INTERVAL
 	DeadLetterMaxAge       V // dead_letter_max_age Nullable(INTERVAL)
 	DeadLetterMaxSizeBytes V // dead_letter_max_size_bytes Nullable(UINT64)
+	CompletedMaxAge        V // completed_max_age INTERVAL
+	CompletedMaxSizeBytes  V // completed_max_size_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r SchedulesRow[V]) Values() []V {
-	return []V{r.SchemaName, r.ScheduleName, r.Cron, r.TimeZone, r.MaxSizeBytes, r.MaxInflight, r.AckWait, r.MaxDeliver, r.MaxDefer, r.RetryDelayMin, r.RetryDelayMax, r.DeadLetterMaxAge, r.DeadLetterMaxSizeBytes}
+	return []V{r.SchemaName, r.ScheduleName, r.Cron, r.TimeZone, r.MaxSizeBytes, r.MaxInflight, r.AckWait, r.MaxDeliver, r.MaxDefer, r.RetryDelayMin, r.RetryDelayMax, r.DeadLetterMaxAge, r.DeadLetterMaxSizeBytes, r.CompletedMaxAge, r.CompletedMaxSizeBytes}
 }
 
 // ScheduleStatsRow is a row of system.schedule_stats, with one field for each column. The linter
@@ -869,11 +887,13 @@ type ScheduleStatsRow[V any] struct {
 	DeadLetterCount        V // dead_letter_count UINT64
 	DeadLetterSizeBytes    V // dead_letter_size_bytes UINT64
 	DeadLetterDroppedCount V // dead_letter_dropped_count UINT64
+	CompletedCount         V // completed_count UINT64
+	CompletedSizeBytes     V // completed_size_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r ScheduleStatsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.ScheduleName, r.State, r.PausedAt, r.NextAt, r.BlockedReason, r.LastScheduledAt, r.SkippedCount, r.LastSkipReason, r.WorkerCount, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.SizeBytes, r.UtilizationPct, r.OldestPendingAge, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterDroppedCount}
+	return []V{r.SchemaName, r.ScheduleName, r.State, r.PausedAt, r.NextAt, r.BlockedReason, r.LastScheduledAt, r.SkippedCount, r.LastSkipReason, r.WorkerCount, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.SizeBytes, r.UtilizationPct, r.OldestPendingAge, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterDroppedCount, r.CompletedCount, r.CompletedSizeBytes}
 }
 
 // JobsRow is a row of system.jobs, with one field for each column. The linter
@@ -908,6 +928,7 @@ func (r JobsRow[V]) Values() []V {
 type QueriesRow[V any] struct {
 	Id                 V // id UUID
 	Kind               V // kind STRING
+	TenantType         V // tenant_type Nullable(STRING)
 	Tenant             V // tenant Nullable(STRING)
 	Tag                V // tag Nullable(STRING)
 	RoleNames          V // role_names Array(STRING)
@@ -922,7 +943,7 @@ type QueriesRow[V any] struct {
 
 // Values returns the values of the row, in the order of the columns.
 func (r QueriesRow[V]) Values() []V {
-	return []V{r.Id, r.Kind, r.Tenant, r.Tag, r.RoleNames, r.TokenName, r.TokenIssuerName, r.Subject, r.StartedAt, r.State, r.Statement, r.StatementTruncated}
+	return []V{r.Id, r.Kind, r.TenantType, r.Tenant, r.Tag, r.RoleNames, r.TokenName, r.TokenIssuerName, r.Subject, r.StartedAt, r.State, r.Statement, r.StatementTruncated}
 }
 
 // StatementStatsRow is a row of system.statement_stats, with one field for each column. The linter
@@ -930,26 +951,57 @@ func (r QueriesRow[V]) Values() []V {
 //
 //exhaustruct:enforce
 type StatementStatsRow[V any] struct {
-	PeriodStart        V // period_start TIMESTAMP
-	Tag                V // tag Nullable(STRING)
-	Fingerprint        V // fingerprint Nullable(STRING)
-	Statement          V // statement Nullable(STRING)
-	StatementTruncated V // statement_truncated BOOL
-	GrpcCode           V // grpc_code STRING
-	Reason             V // reason Nullable(STRING)
-	ExecutionCount     V // execution_count UINT64
-	TotalTimeUs        V // total_time_us UINT64
-	MaxTimeUs          V // max_time_us UINT64
-	MaxTimeTraceId     V // max_time_trace_id STRING
-	TotalMatchedCount  V // total_matched_count UINT64
-	TotalChangedCount  V // total_changed_count UINT64
-	MaxValueBytes      V // max_value_bytes UINT64
-	MaxMemoryBytes     V // max_memory_bytes UINT64
+	PeriodStart          V // period_start TIMESTAMP
+	Tag                  V // tag Nullable(STRING)
+	Fingerprint          V // fingerprint Nullable(STRING)
+	Statement            V // statement Nullable(STRING)
+	StatementTruncated   V // statement_truncated BOOL
+	GrpcCode             V // grpc_code STRING
+	Reason               V // reason Nullable(STRING)
+	ExecutionCount       V // execution_count UINT64
+	TotalTimeUs          V // total_time_us UINT64
+	MaxTimeUs            V // max_time_us UINT64
+	MaxTimeTraceId       V // max_time_trace_id STRING
+	TotalMatchedCount    V // total_matched_count UINT64
+	TotalChangedCount    V // total_changed_count UINT64
+	MaxValueBytes        V // max_value_bytes UINT64
+	MaxMemoryBytes       V // max_memory_bytes UINT64
+	RowErrorCount        V // row_error_count UINT64
+	MaxScanBytes         V // max_scan_bytes UINT64
+	MaxPageOrderKeyBytes V // max_page_order_key_bytes UINT64
+	MaxWriteBytes        V // max_write_bytes UINT64
+	MaxReadRecordBytes   V // max_read_record_bytes UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r StatementStatsRow[V]) Values() []V {
-	return []V{r.PeriodStart, r.Tag, r.Fingerprint, r.Statement, r.StatementTruncated, r.GrpcCode, r.Reason, r.ExecutionCount, r.TotalTimeUs, r.MaxTimeUs, r.MaxTimeTraceId, r.TotalMatchedCount, r.TotalChangedCount, r.MaxValueBytes, r.MaxMemoryBytes}
+	return []V{r.PeriodStart, r.Tag, r.Fingerprint, r.Statement, r.StatementTruncated, r.GrpcCode, r.Reason, r.ExecutionCount, r.TotalTimeUs, r.MaxTimeUs, r.MaxTimeTraceId, r.TotalMatchedCount, r.TotalChangedCount, r.MaxValueBytes, r.MaxMemoryBytes, r.RowErrorCount, r.MaxScanBytes, r.MaxPageOrderKeyBytes, r.MaxWriteBytes, r.MaxReadRecordBytes}
+}
+
+// TenantStatsRow is a row of system.tenant_stats, with one field for each column. The linter
+// exhaustruct fails on a literal of it that does not set every field.
+//
+//exhaustruct:enforce
+type TenantStatsRow[V any] struct {
+	PeriodStart         V // period_start TIMESTAMP
+	TenantType          V // tenant_type Nullable(STRING)
+	Tenant              V // tenant Nullable(STRING)
+	IsOther             V // is_other BOOL
+	QueryCount          V // query_count UINT64
+	TxCommitCount       V // tx_commit_count UINT64
+	TxAbortCount        V // tx_abort_count UINT64
+	TxConflictCount     V // tx_conflict_count UINT64
+	ExecutionTimeUs     V // execution_time_us UINT64
+	ScanBytes           V // scan_bytes UINT64
+	WriteBytes          V // write_bytes UINT64
+	EmittedEventCount   V // emitted_event_count UINT64
+	DeliveredEventCount V // delivered_event_count UINT64
+	SettledEventCount   V // settled_event_count UINT64
+}
+
+// Values returns the values of the row, in the order of the columns.
+func (r TenantStatsRow[V]) Values() []V {
+	return []V{r.PeriodStart, r.TenantType, r.Tenant, r.IsOther, r.QueryCount, r.TxCommitCount, r.TxAbortCount, r.TxConflictCount, r.ExecutionTimeUs, r.ScanBytes, r.WriteBytes, r.EmittedEventCount, r.DeliveredEventCount, r.SettledEventCount}
 }
 
 // TokensRow is a row of system.tokens, with one field for each column. The linter
@@ -1254,6 +1306,8 @@ var viewTable = [...]viewEntry{
 		{name: "dead_letter_max_age", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, description: "The setting `dead_letter_max_age`. `NULL` when there is no limit"},
 		{name: "dead_letter_max_size_bytes", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The setting `dead_letter_max_size`, in bytes. `NULL` when there is no limit"},
 		{name: "dead_letter_max_size_per_tenant_bytes", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The setting `dead_letter_max_size_per_tenant`, in bytes. `NULL` when there is no limit"},
+		{name: "completed_max_age", typeName: "INTERVAL", typ: sqltypes.Interval, description: "The setting `completed_max_age`"},
+		{name: "completed_max_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The setting `completed_max_size`, in bytes"},
 	}},
 	{name: "queue_stats", columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
@@ -1277,6 +1331,8 @@ var viewTable = [...]viewEntry{
 		{name: "dead_letter_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the DLQ now, in bytes"},
 		{name: "dead_letter_held_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The bytes that the limits of the DLQ count now: the size of the DLQ, in bytes"},
 		{name: "dead_letter_dropped_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of the events that `dead_letter_max_age`, `dead_letter_max_size_per_tenant`, or `dead_letter_max_size` removed from the DLQ"},
+		{name: "completed_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the completed-event records kept now"},
+		{name: "completed_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the completed-event records kept now, in bytes"},
 	}},
 	{name: "queue_tenants", columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
@@ -1297,6 +1353,8 @@ var viewTable = [...]viewEntry{
 		{name: "dead_letter_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events in the DLQ now"},
 		{name: "dead_letter_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the DLQ now, in bytes"},
 		{name: "dead_letter_held_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The bytes that the limits of the DLQ count for the tenant now: the size of the DLQ, in bytes"},
+		{name: "completed_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the completed-event records of the tenant kept now"},
+		{name: "completed_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the completed-event records of the tenant kept now, in bytes"},
 	}},
 	{name: "consumers", columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
@@ -1313,6 +1371,8 @@ var viewTable = [...]viewEntry{
 		{name: "dead_letter_max_age", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, description: "The setting `dead_letter_max_age`. `NULL` when there is no limit"},
 		{name: "dead_letter_max_size_bytes", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The setting `dead_letter_max_size`, in bytes. `NULL` when there is no limit"},
 		{name: "dead_letter_max_size_per_tenant_bytes", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The setting `dead_letter_max_size_per_tenant`, in bytes. `NULL` when there is no limit"},
+		{name: "completed_max_age", typeName: "INTERVAL", typ: sqltypes.Interval, description: "The setting `completed_max_age`"},
+		{name: "completed_max_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The setting `completed_max_size`, in bytes"},
 	}},
 	{name: "consumer_stats", columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
@@ -1334,6 +1394,8 @@ var viewTable = [...]viewEntry{
 		{name: "dead_letter_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the DLQ now, in bytes"},
 		{name: "dead_letter_held_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The bytes that the limits of the DLQ count now: the size of the DLQ, and of the events that `REDRIVE` moved back and that are not settled, in bytes"},
 		{name: "dead_letter_dropped_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of the events that `dead_letter_max_age`, `dead_letter_max_size_per_tenant`, or `dead_letter_max_size` removed from the DLQ"},
+		{name: "completed_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the completed-event records kept now"},
+		{name: "completed_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the completed-event records kept now, in bytes"},
 	}},
 	{name: "consumer_tenants", columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
@@ -1350,6 +1412,8 @@ var viewTable = [...]viewEntry{
 		{name: "dead_letter_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events in the DLQ now"},
 		{name: "dead_letter_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the DLQ now, in bytes"},
 		{name: "dead_letter_held_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The bytes that the limits of the DLQ count for the tenant now: the size of the DLQ, and of the events that `REDRIVE` moved back and that are not settled, in bytes"},
+		{name: "completed_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the completed-event records of the tenant kept now"},
+		{name: "completed_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the completed-event records of the tenant kept now, in bytes"},
 	}},
 	{name: "outbox", columns: []Column{
 		{name: "shard_id", typeName: "STRING", typ: sqltypes.String, description: "The ID of the shard that holds the events (`'global'`, `'shard_1'`, and so on)"},
@@ -1379,6 +1443,8 @@ var viewTable = [...]viewEntry{
 		{name: "retry_delay_max", typeName: "INTERVAL", typ: sqltypes.Interval, description: "The setting `retry_delay_max`"},
 		{name: "dead_letter_max_age", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, description: "The setting `dead_letter_max_age`. `NULL` when there is no limit"},
 		{name: "dead_letter_max_size_bytes", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The setting `dead_letter_max_size`, in bytes. `NULL` when there is no limit"},
+		{name: "completed_max_age", typeName: "INTERVAL", typ: sqltypes.Interval, description: "The setting `completed_max_age`"},
+		{name: "completed_max_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The setting `completed_max_size`, in bytes"},
 	}},
 	{name: "schedule_stats", columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
@@ -1402,6 +1468,8 @@ var viewTable = [...]viewEntry{
 		{name: "dead_letter_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the ticks in the DLQ now"},
 		{name: "dead_letter_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the DLQ now, in bytes"},
 		{name: "dead_letter_dropped_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of the ticks that `dead_letter_max_age` or `dead_letter_max_size` removed from the DLQ"},
+		{name: "completed_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the completed-event records kept now"},
+		{name: "completed_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the completed-event records kept now, in bytes"},
 	}},
 	{name: "jobs", columns: []Column{
 		{name: "id", typeName: "UUID", typ: sqltypes.Uuid, description: "The ID of the job"},
@@ -1421,6 +1489,7 @@ var viewTable = [...]viewEntry{
 	{name: "queries", columns: []Column{
 		{name: "id", typeName: "UUID", typ: sqltypes.Uuid, description: "The ID of the run"},
 		{name: "kind", typeName: "STRING", typ: sqltypes.String, description: "`'QUERY'`, `'BATCH_TX'`, or `'INTERACTIVE_TX'`"},
+		{name: "tenant_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant type of the transaction or the query, as `<schema>.<type>`. `NULL` when none was given"},
 		{name: "tenant", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant ID of the transaction or the query"},
 		{name: "tag", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The `tag` of the request. `NULL` when it has none"},
 		{name: "role_names", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The roles of the credential that runs it. For a JWT, only the roles that the DB has"},
@@ -1448,6 +1517,27 @@ var viewTable = [...]viewEntry{
 		{name: "total_changed_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total of the changed counts of the statements"},
 		{name: "max_value_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the largest value that an expression computed in one run, in bytes"},
 		{name: "max_memory_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The largest working memory that the statement used in one run, in bytes"},
+		{name: "row_error_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of skipped row errors reported in `StepResult.row_errors`"},
+		{name: "max_scan_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The largest number of bytes scanned by one page of a paginated run"},
+		{name: "max_page_order_key_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The largest `ORDER BY` key of one row of a paginated run, in bytes"},
+		{name: "max_write_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The largest cumulative transaction write size at the end of a run in a writable transaction, in bytes"},
+		{name: "max_read_record_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The largest cumulative transaction read-record size at the end of a run in a writable transaction, in bytes"},
+	}},
+	{name: "tenant_stats", columns: []Column{
+		{name: "period_start", typeName: "TIMESTAMP", typ: sqltypes.Timestamp, description: "The start of the period"},
+		{name: "tenant_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant type, as `<schema>.<type>`. `NULL` for the tenantless row and the other row"},
+		{name: "tenant", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant ID. `NULL` for the tenantless row and the other row"},
+		{name: "is_other", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether the row aggregates tenants that exceeded the per-shard period limit"},
+		{name: "query_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of read-only `Query` calls that ended in the period"},
+		{name: "tx_commit_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of transactions that committed in the period"},
+		{name: "tx_abort_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of transactions that ended without committing in the period"},
+		{name: "tx_conflict_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of conflicts detected in the period"},
+		{name: "execution_time_us", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total execution time of queries and transactions in the period, in microseconds"},
+		{name: "scan_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of bytes scanned by queries and transactions in the period"},
+		{name: "write_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of bytes written by committed transactions in the period"},
+		{name: "emitted_event_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of events emitted by commits in the period"},
+		{name: "delivered_event_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of events delivered by Consumers, Queues, and Schedules in the period"},
+		{name: "settled_event_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of settlements applied by committed transactions in the period"},
 	}},
 	{name: "tokens", columns: []Column{
 		{name: "name", typeName: "STRING", typ: sqltypes.String, description: "The name of the token"},
@@ -1490,7 +1580,7 @@ var viewTable = [...]viewEntry{
 }
 
 // Count is the number of the views of the list.
-const Count = 35
+const Count = 36
 
 // viewTable has one entry for each view, after the entry of the zero View.
 var _ *[Count + 1]viewEntry = &viewTable
@@ -1535,6 +1625,7 @@ type Cases[V any] struct {
 	Jobs             V
 	Queries          V
 	StatementStats   V
+	TenantStats      V
 	Tokens           V
 	TokenIssuers     V
 	TokenIssuerStats V
@@ -1580,11 +1671,12 @@ func NewTable[V any](c Cases[V]) Table[V] {
 		28: c.Jobs,
 		29: c.Queries,
 		30: c.StatementStats,
-		31: c.Tokens,
-		32: c.TokenIssuers,
-		33: c.TokenIssuerStats,
-		34: c.Roles,
-		35: c.Grants,
+		31: c.TenantStats,
+		32: c.Tokens,
+		33: c.TokenIssuers,
+		34: c.TokenIssuerStats,
+		35: c.Roles,
+		36: c.Grants,
 	}}
 }
 
@@ -1656,14 +1748,16 @@ func (v View) Match[R any](c Cases[R]) R {
 	case 30:
 		return c.StatementStats
 	case 31:
-		return c.Tokens
+		return c.TenantStats
 	case 32:
-		return c.TokenIssuers
+		return c.Tokens
 	case 33:
-		return c.TokenIssuerStats
+		return c.TokenIssuers
 	case 34:
-		return c.Roles
+		return c.TokenIssuerStats
 	case 35:
+		return c.Roles
+	case 36:
 		return c.Grants
 	}
 	var zero R
@@ -1675,7 +1769,7 @@ var explainColumns = []Column{
 	{name: "object_type", typeName: "STRING", typ: sqltypes.String, description: "The kind of the object that it reads: `'TABLE'`, `'STREAM'`, `'QUEUE'`, `'CONSUMER'`, or `'SCHEDULE'`"},
 	{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace of the object"},
 	{name: "object_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the object"},
-	{name: "key_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The kind of the key that it reads with: `'PRIMARY_KEY'`, `'UNIQUE'` (a unique constraint), or `'INDEX'` (an index) for a table, `'EVENT_SEQ'` for the events of a Stream, `'VISIBLE_AT'` for the scheduled events of a Stream or a Queue, `'DEAD_LETTERED_AT'` for the DLQ of a Consumer or a Queue, and `'ORDERING_KEY'`, `'DELIVERY_STATE'`, or `'EVENT_SEQ'` for the unsettled events of a Consumer or a Queue"},
+	{name: "key_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The kind of the key that it reads with: `'PRIMARY_KEY'`, `'UNIQUE'` (a unique constraint), or `'INDEX'` (an index) for a table, `'EVENT_SEQ'` for the events of a Stream, `'VISIBLE_AT'` for the scheduled events of a Stream or a Queue, `'DEAD_LETTERED_AT'` for the DLQ of a Consumer or a Queue, `'COMPLETED_AT'` for the completed events of a Consumer, a Queue, or a Schedule, and `'ORDERING_KEY'`, `'DELIVERY_STATE'`, or `'EVENT_SEQ'` for the unsettled events of a Consumer or a Queue"},
 	{name: "key_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the unique constraint or the indexed column whose key it reads with. `NULL` for the other keys"},
 	{name: "range_columns", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The columns that narrow the range that it reads, in order. An empty array means that no condition narrows the range"},
 	{name: "path", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "Which read of the statement the row shows. For an object that the statement names, its alias, or its name when it has no alias. For a path, the path, such as `e.manager.manager`. `NULL` for a read of a check of a `LINK`, and for the read of the DLQ by `REDRIVE` and `DELETE FROM dead_letters()`"},

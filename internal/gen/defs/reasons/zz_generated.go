@@ -112,6 +112,89 @@ var (
 	MetadataChangedCount    = MetadataField{21} // changedCount
 )
 
+// All returns every error of the list, in the order of the list.
+func All() []Error {
+	return []Error{TxConflict, LeaderUnavailable, IssuerKeysUnavailable, CommitResultUnknown, QueryKilled, AssertionFailed, ReceiptInvalid, WatermarkInvalid, IdempotencyKeyReused, CheckViolation, NotNullViolation, ReferenceViolation, DependentsExist, JobInProgress, InvalidState, TenantNotDrained, TenantFenced, UniqueViolation, NamedEventExists, ObjectAlreadyExists, ObjectNotFound, SqlSyntax, TypeMismatch, TenantMismatch, InvalidRequest, InvalidValue, ValueOutOfRange, DivisionByZero, BufferFull, TenantQuotaExceeded, DiskFull, TxTooLarge, SnapshotExpired, SizeLimitExceeded, ServerBusy, DeadlineExceeded, Cancelled, PermissionDenied, Unauthenticated, Unimplemented, Internal}
+}
+
+// Parse returns the error with the given reason string. It returns false for
+// an empty string, a code-only error name, or an unknown reason.
+func Parse(reason string) (Error, bool) {
+	switch reason {
+	case "TX_CONFLICT":
+		return TxConflict, true
+	case "LEADER_UNAVAILABLE":
+		return LeaderUnavailable, true
+	case "ISSUER_KEYS_UNAVAILABLE":
+		return IssuerKeysUnavailable, true
+	case "COMMIT_RESULT_UNKNOWN":
+		return CommitResultUnknown, true
+	case "QUERY_KILLED":
+		return QueryKilled, true
+	case "ASSERTION_FAILED":
+		return AssertionFailed, true
+	case "RECEIPT_INVALID":
+		return ReceiptInvalid, true
+	case "WATERMARK_INVALID":
+		return WatermarkInvalid, true
+	case "IDEMPOTENCY_KEY_REUSED":
+		return IdempotencyKeyReused, true
+	case "CHECK_VIOLATION":
+		return CheckViolation, true
+	case "NOT_NULL_VIOLATION":
+		return NotNullViolation, true
+	case "REFERENCE_VIOLATION":
+		return ReferenceViolation, true
+	case "DEPENDENTS_EXIST":
+		return DependentsExist, true
+	case "JOB_IN_PROGRESS":
+		return JobInProgress, true
+	case "INVALID_STATE":
+		return InvalidState, true
+	case "TENANT_NOT_DRAINED":
+		return TenantNotDrained, true
+	case "TENANT_FENCED":
+		return TenantFenced, true
+	case "UNIQUE_VIOLATION":
+		return UniqueViolation, true
+	case "NAMED_EVENT_EXISTS":
+		return NamedEventExists, true
+	case "OBJECT_ALREADY_EXISTS":
+		return ObjectAlreadyExists, true
+	case "OBJECT_NOT_FOUND":
+		return ObjectNotFound, true
+	case "SQL_SYNTAX":
+		return SqlSyntax, true
+	case "TYPE_MISMATCH":
+		return TypeMismatch, true
+	case "TENANT_MISMATCH":
+		return TenantMismatch, true
+	case "INVALID_REQUEST":
+		return InvalidRequest, true
+	case "INVALID_VALUE":
+		return InvalidValue, true
+	case "VALUE_OUT_OF_RANGE":
+		return ValueOutOfRange, true
+	case "DIVISION_BY_ZERO":
+		return DivisionByZero, true
+	case "BUFFER_FULL":
+		return BufferFull, true
+	case "TENANT_QUOTA_EXCEEDED":
+		return TenantQuotaExceeded, true
+	case "DISK_FULL":
+		return DiskFull, true
+	case "TX_TOO_LARGE":
+		return TxTooLarge, true
+	case "SNAPSHOT_EXPIRED":
+		return SnapshotExpired, true
+	case "SIZE_LIMIT_EXCEEDED":
+		return SizeLimitExceeded, true
+	case "SERVER_BUSY":
+		return ServerBusy, true
+	}
+	return Error{}, false
+}
+
 type errorEntry struct {
 	name     string
 	reason   string
@@ -572,7 +655,7 @@ var fieldTable = [...]fieldEntry{
 	{name: "constraint"},
 	{name: "column"},
 	{name: "link"},
-	{name: "limit", values: []string{"row", "request", "response", "event", "statement_memory", "computed_value", "fill_buckets", "page_order_key", "definition", "catalog", "shared_data_size", "writes", "read_record", "watch_read_record", "transactions_in_progress", "watches_in_progress", "consume_streams_in_progress", "outbox", "clone_streams_in_progress"}},
+	{name: "limit", values: []string{"row", "request", "response", "event", "statement_memory", "computed_value", "fill_buckets", "page_order_key", "unfinished_jobs", "definition", "catalog", "shared_data_size", "writes", "read_record", "watch_read_record", "transactions_in_progress", "watches_in_progress", "consume_streams_in_progress", "outbox", "clone_streams_in_progress"}},
 	{name: "jobId"},
 	{name: "sqlOffset"},
 	{name: "keyType", values: []string{"PRIMARY_KEY", "UNIQUE", "INDEX", "EVENT_NAME", "EVENT_SEQ", "VISIBLE_AT", "DEAD_LETTERED_AT"}},

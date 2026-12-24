@@ -81,6 +81,7 @@ var outboxGroupDecoders = keys.NewTable(keys.Cases[func(key []byte) (outboxGroup
 	DatabaseId:        notOutboxGroupKey,
 	TenantStats:       notOutboxGroupKey,
 	CompletedEvent:    notOutboxGroupKey,
+	JobProgress:       notOutboxGroupKey,
 })
 
 type outboxPutKind uint8
@@ -131,4 +132,5 @@ var outboxPutKinds = keys.NewTable(keys.Cases[outboxPutKind]{
 	TenantFence:       outboxPutNone,
 	TenantStats:       outboxPutNone,
 	CompletedEvent:    outboxPutNone,
+	JobProgress:       outboxPutNone,
 })

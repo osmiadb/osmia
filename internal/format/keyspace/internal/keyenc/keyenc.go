@@ -111,12 +111,6 @@ func DecodeChunkID(src []byte) (v ids.ChunkID, rest []byte, err error) {
 	return ids.ChunkID(u), rest, err
 }
 
-// DecodeJobID decodes a job ID that AppendID wrote at the start of src.
-func DecodeJobID(src []byte) (v ids.JobID, rest []byte, err error) {
-	u, rest, err := DecodeUint(src)
-	return ids.JobID(u), rest, err
-}
-
 // DecodeIndexID decodes an index ID that AppendID wrote at the start of
 // src. It fails as decodeUint32 does.
 func DecodeIndexID(src []byte) (v ids.IndexID, rest []byte, err error) {
@@ -253,6 +247,34 @@ func DecodeInt128(src []byte) (hi int64, lo uint64, rest []byte, err error) {
 	}
 	hi, _, _ = DecodeInt64(src)
 	return hi, binary.BigEndian.Uint64(src[8:]), src[16:], nil
+}
+
+// AppendTenantTypeID appends v as 8 bytes in big-endian order.
+func AppendTenantTypeID(dst []byte, v ids.TenantTypeID) []byte {
+	return binary.BigEndian.AppendUint64(dst, uint64(v))
+}
+
+// DecodeTenantTypeID decodes an 8-byte big-endian tenant type ID that
+// AppendTenantTypeID wrote at the start of src.
+func DecodeTenantTypeID(src []byte) (v ids.TenantTypeID, rest []byte, err error) {
+	if len(src) < 8 {
+		return 0, nil, fmt.Errorf("decode a tenant type ID: the key has %d bytes for the value, want 8", len(src))
+	}
+	return ids.TenantTypeID(binary.BigEndian.Uint64(src)), src[8:], nil
+}
+
+// AppendUint16 appends v as 2 bytes in big-endian order.
+func AppendUint16(dst []byte, v uint16) []byte {
+	return binary.BigEndian.AppendUint16(dst, v)
+}
+
+// DecodeUint16 decodes a 2-byte big-endian uint16 that AppendUint16 wrote at
+// the start of src.
+func DecodeUint16(src []byte) (v uint16, rest []byte, err error) {
+	if len(src) < 2 {
+		return 0, nil, fmt.Errorf("decode a uint16 value: the key has %d bytes for the value, want 2", len(src))
+	}
+	return binary.BigEndian.Uint16(src), src[2:], nil
 }
 
 // AppendBytes16 appends the 16 bytes of b to dst, as they are, such as the

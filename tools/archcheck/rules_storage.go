@@ -107,6 +107,9 @@ var storageComponents = map[string]Component{
 	"format/colpart": {
 		MayUse: []string{"format/keyspace", "format/keyspace/bitmap"},
 	},
+	"format/jobfmt": {
+		MayUse: []string{"format/keyspace"},
+	},
 	"format/keyspace": {
 		MayTestUse: []string{
 			"format/keyspace/consumerkey",

@@ -786,10 +786,11 @@ func decodeState(m history.Model, layout sqlmodel.TenantLayout) (decodedState, [
 			// Consumers, and of the Schedules follow them through the
 			// entries.
 			continue
-		case checkcore.IsStatsKey(k), checkcore.IsCompletedKey(k):
-			// Statement stats, tenant stats, and completed event records hold
-			// per-run timestamps and operational aggregates that differ across
-			// independent runs.
+		case checkcore.IsStatsKey(k), checkcore.IsCompletedKey(k), isShardLocalJobProgressKey(k):
+			// Statement stats, tenant stats, completed event records, and
+			// job_progress records hold per-run timestamps, operational
+			// aggregates, or random job UUIDs that differ across independent
+			// runs.
 			continue
 		case isColumnarKey(k):
 			// The keys of the projection of the tables are local to each

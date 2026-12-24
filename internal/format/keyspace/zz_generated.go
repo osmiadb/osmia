@@ -62,7 +62,7 @@ func IdempotencyKeySpan(scope Scope) (Span, error) {
 // with the job ID.
 func JobKey(jobID ids.JobID) []byte {
 	key := keys.Job.Tag()
-	key = keyenc.AppendID(key, jobID)
+	key = keyenc.AppendBytes16(key, jobID.Bytes())
 	return key
 }
 
@@ -73,14 +73,19 @@ func DecodeJobKey(key []byte) (jobID ids.JobID, err error) {
 	var rest []byte
 	rest, err = keyenc.CutTag(key, keys.Job)
 	if err != nil {
-		return 0, err
+		return ids.JobID{}, err
 	}
-	jobID, rest, err = keyenc.DecodeJobID(rest)
+	var raw16 [16]byte
+	raw16, rest, err = keyenc.DecodeBytes16(rest)
 	if err != nil {
-		return 0, fmt.Errorf("decode a job key: %w", err)
+		return ids.JobID{}, fmt.Errorf("decode a job key: %w", err)
+	}
+	jobID, err = ids.JobIDFromBytes(raw16[:])
+	if err != nil {
+		return ids.JobID{}, fmt.Errorf("decode a job key: %w", err)
 	}
 	if len(rest) != 0 {
-		return 0, fmt.Errorf("decode a job key: the key has %d bytes after the job ID", len(rest))
+		return ids.JobID{}, fmt.Errorf("decode a job key: the key has %d bytes after the job ID", len(rest))
 	}
 	return jobID, nil
 }
@@ -348,6 +353,48 @@ func TenantStatsSpan(scope Scope) (Span, error) {
 	return span, nil
 }
 
+// JobProgressKey returns the key of the kind job_progress
+// with the tenant type ID, the bucket ID, the job ID.
+func JobProgressKey(tenantTypeID ids.TenantTypeID, bucketID uint16, jobID ids.JobID) []byte {
+	key := keys.JobProgress.Tag()
+	key = keyenc.AppendTenantTypeID(key, tenantTypeID)
+	key = keyenc.AppendUint16(key, bucketID)
+	key = keyenc.AppendBytes16(key, jobID.Bytes())
+	return key
+}
+
+// DecodeJobProgressKey reads the parts of a key of the kind
+// job_progress. It fails when the
+// key has bytes after them.
+func DecodeJobProgressKey(key []byte) (tenantTypeID ids.TenantTypeID, bucketID uint16, jobID ids.JobID, err error) {
+	var rest []byte
+	rest, err = keyenc.CutTag(key, keys.JobProgress)
+	if err != nil {
+		return 0, 0, ids.JobID{}, err
+	}
+	var raw16 [16]byte
+	tenantTypeID, rest, err = keyenc.DecodeTenantTypeID(rest)
+	if err != nil {
+		return 0, 0, ids.JobID{}, fmt.Errorf("decode a job_progress key: %w", err)
+	}
+	bucketID, rest, err = keyenc.DecodeUint16(rest)
+	if err != nil {
+		return 0, 0, ids.JobID{}, fmt.Errorf("decode a job_progress key: %w", err)
+	}
+	raw16, rest, err = keyenc.DecodeBytes16(rest)
+	if err != nil {
+		return 0, 0, ids.JobID{}, fmt.Errorf("decode a job_progress key: %w", err)
+	}
+	jobID, err = ids.JobIDFromBytes(raw16[:])
+	if err != nil {
+		return 0, 0, ids.JobID{}, fmt.Errorf("decode a job_progress key: %w", err)
+	}
+	if len(rest) != 0 {
+		return 0, 0, ids.JobID{}, fmt.Errorf("decode a job_progress key: the key has %d bytes after the job ID", len(rest))
+	}
+	return tenantTypeID, bucketID, jobID, nil
+}
+
 // Group returns the length of the prefix of key that names the group of key
 // in the storage engine: the tag of the kind of key and the first part after
 // the tag. So the rows of one table are one group, and the entries of the
@@ -355,10 +402,11 @@ func TenantStatsSpan(scope Scope) (Span, error) {
 // of a group into value files of that group alone, so that the delete of the
 // range of a table removes its value files without a read.
 //
-// The first part of a kind is an unsigned integer or a tenant ID. The group
-// of a kind whose first part is neither is its tag alone: the kinds with no
-// part, and the kinds whose first part the list of the kinds does not
-// describe. The group of a key that no tag begins is the empty prefix, and a
+// The first part groups the keys of a kind when it is a tenant ID, or an
+// unsigned integer of the encoding "uint" other than a tenant type ID. The
+// group of every other kind is its tag alone, such as a kind with no part, a
+// kind whose first part is a tenant type ID, and a kind whose first part the
+// list of the kinds does not describe. The group of a key that no tag begins is the empty prefix, and a
 // key that ends inside its first part, or whose first part is not a valid
 // encoding, has the group of its tag. Group returns the same length for the
 // same key, from 0 to len(key). The group changes no read of the storage
@@ -372,7 +420,7 @@ func Group(key []byte) int {
 	var rest []byte
 	var err error
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup, keys.CompletedEvent:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup, keys.CompletedEvent:
 		_, rest, err = keyenc.DecodeUint(key[tag:])
 	case keys.IdempotencyKey, keys.TenantFence, keys.OutboxMeta, keys.InboxDedup, keys.TenantStats:
 		_, rest, err = keyenc.DecodeTenant(key[tag:])
@@ -387,15 +435,15 @@ func Group(key []byte) int {
 
 // GroupID returns the kind of key and the unsigned integer of its first
 // part, such as the ID of the table of a row. ok is false when no tag begins
-// key, when the first part of the kind is not an unsigned integer, and when
-// the key does not hold a valid one.
+// key, when the first part of the kind is not an unsigned integer that groups
+// its keys, and when the key does not hold a valid one.
 func GroupID(key []byte) (kind keys.Kind, id uint64, ok bool) {
 	kind, found := keys.KindOf(key)
 	if !found {
 		return keys.Kind{}, 0, false
 	}
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup, keys.CompletedEvent:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.Issuer, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup, keys.CompletedEvent:
 		id, _, err := keyenc.DecodeUint(key[len(kind.Tag()):])
 		return kind, id, err == nil
 	}

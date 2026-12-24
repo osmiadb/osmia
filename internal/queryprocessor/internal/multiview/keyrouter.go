@@ -253,6 +253,7 @@ var tableKeyTenantDecoders = keys.NewTable(keys.Cases[tableKeyTenantDecoder]{
 	DatabaseId:     notTableTenant,
 	TenantStats:    notTableTenant,
 	CompletedEvent: notTableTenant,
+	JobProgress:    notTableTenant,
 })
 
 func (mv *MultiView) tableShardForKey(k keys.Kind, place keyroute.Placement, key []byte) (*shardSnap, error) {
@@ -412,6 +413,7 @@ var streamTenantDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte
 	RetiredDedup:      notStreamKey,
 	ControlState:      notStreamKey,
 	DatabaseId:        notStreamKey,
+	JobProgress:       notStreamKey,
 })
 
 func streamTenant(k keys.Kind, key []byte) (keyspace.Tenant, error) {
@@ -457,6 +459,7 @@ var noTenantStreamRangeChecks = keys.NewTable(keys.Cases[func(lower, upper []byt
 	ControlState:      noNoTenantRange,
 	DatabaseId:        noNoTenantRange,
 	TenantStats:       noNoTenantRange,
+	JobProgress:       noNoTenantRange,
 })
 
 // streamShards returns the shards that hold the keys of [lower, upper) of a
@@ -604,6 +607,7 @@ var outboxPartyDecoders = keys.NewTable(keys.Cases[func(k keys.Kind, key []byte)
 	DatabaseId:        notOutboxKey,
 	TenantStats:       notOutboxKey,
 	CompletedEvent:    notOutboxKey,
+	JobProgress:       notOutboxKey,
 })
 
 func outboxParty(k keys.Kind, key []byte) (keyspace.Tenant, keyspace.Span, error) {

@@ -1,0 +1,123 @@
+syntax = "proto3";
+
+package internal.v1;
+
+// The messages of this file are the values of job keys (0x06) and job_progress
+// keys (0x27) in the KV Store. The keys themselves are not Protobuf. Each
+// message is encoded deterministically so identical records produce identical
+// bytes on every replica.
+
+// JobState is the lifecycle state of a registered job.
+enum JobState {
+  JOB_STATE_UNSPECIFIED = 0;
+  JOB_STATE_RUNNING = 1;
+  JOB_STATE_PAUSED = 2;
+  JOB_STATE_SUCCEEDED = 3;
+  JOB_STATE_FAILED = 4;
+  JOB_STATE_KILLED = 5;
+}
+
+// JobOwnerKind distinguishes user-registered jobs from migration-owned jobs.
+enum JobOwnerKind {
+  JOB_OWNER_KIND_UNSPECIFIED = 0;
+  JOB_OWNER_KIND_USER = 1;
+  JOB_OWNER_KIND_MIGRATION = 2;
+}
+
+// JobRole identifies one role held by the credential that registered a job.
+// role_id is 0 when unset (for built-in or legacy roles).
+message JobRole {
+  uint64 role_id = 1;
+  string name = 2;
+}
+
+// JobJWTCredential identifies the external JWT caller that registered a job.
+message JobJWTCredential {
+  string issuer_name = 1;
+  string subject = 2;
+}
+
+// JobCredential identifies the credential that registered a job. An absent
+// credential message means the job was registered without authentication; a
+// present message must set a known kind oneof arm.
+message JobCredential {
+  oneof kind {
+    string token_name = 1;
+    JobJWTCredential jwt = 2;
+  }
+}
+
+// JobOwner records ownership and executing roles of a job.
+message JobOwner {
+  JobOwnerKind kind = 1;
+  optional uint64 migration_version = 2;
+  repeated JobRole roles = 3;
+  JobCredential credential = 4;
+}
+
+// JobFailure records the reason and sanitized error message of a FAILED job.
+message JobFailure {
+  // Empty when the failure has no reason string (for example code-only errors).
+  string reason = 1;
+  string message = 2;
+}
+
+// DDLJobSpec identifies the target object and registration catalog version of
+// a DDL job.
+message DDLJobSpec {
+  uint64 namespace_id = 1;
+  uint64 table_id = 2;
+  uint64 catalog_version = 3;
+}
+
+// JobRecord is the value of a job key (0x06).
+message JobRecord {
+  bytes job_id = 1;
+  string statement = 2;
+  JobState state = 3;
+  uint64 processed_rows = 4;
+  sfixed64 started_at_micros = 5;
+  optional sfixed64 finished_at_micros = 6;
+  uint64 stop_seq = 7;
+  JobOwner owner = 8;
+  JobFailure failure = 9;
+  oneof spec {
+    DDLJobSpec ddl = 10;
+  }
+  reserved 11;
+  reserved "dml";
+}
+
+// JobProgressRecord is the value of a job_progress key (0x27).
+message JobProgressRecord {
+  bytes job_id = 1;
+  uint64 stop_seq = 2;
+  uint64 processed_rows = 3;
+  oneof cursor {
+    CursorNotStarted not_started = 4;
+    CursorAfterRow after_row = 5;
+    CursorAfterTenant after_tenant = 6;
+    CursorBucketDone bucket_done = 7;
+  }
+}
+
+// CursorNotStarted marks a job progress record before any chunk commits.
+message CursorNotStarted {}
+
+// CursorAfterRow marks progress immediately after a row primary key.
+// tenant_id is absent on the Global Shard and present on a Tenant Shard.
+// tenant_type_id lives in the 0x27 key prefix.
+message CursorAfterRow {
+  optional string tenant_id = 1;
+  bytes primary_key = 2;
+}
+
+// CursorAfterTenant marks progress immediately after finishing a tenant.
+message CursorAfterTenant {
+  string tenant_id = 1;
+}
+
+// CursorBucketDone marks completion through a virtual bucket index (0..1023).
+message CursorBucketDone {
+  uint32 through_bucket = 1;
+}

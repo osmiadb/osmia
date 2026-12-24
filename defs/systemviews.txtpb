@@ -381,13 +381,16 @@ views {
   name: "jobs"
   columns { name: "id" type: "UUID" description: "The ID of the job" }
   columns { name: "kind" type: "STRING" description: "`'DDL'` or `'DML'`" }
-  columns { name: "tenant" type: "STRING" nullable: true description: "The tenant ID of the transaction that registered it. `NULL` when none was given" }
+  columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`" }
+  columns { name: "tenant_type" type: "STRING" nullable: true description: "The tenant type of the request that registered it, as `<schema>.<type>`. `NULL` for a DDL job, a non-tenant DML job, or a cross-tenant DML job" }
+  columns { name: "tenant" type: "STRING" nullable: true description: "The tenant ID of the request that registered it. `NULL` when none was given" }
   columns { name: "statement" type: "STRING" description: "The statement that registered it. For a DML job, the form with each literal replaced by `?`. The values of the parameters are not included" }
   columns { name: "state" type: "STRING" description: "`'RUNNING'`, `'PAUSED'`, `'SUCCEEDED'`, `'FAILED'`, or `'KILLED'`" }
   columns { name: "processed_rows" type: "UINT64" description: "The number of the processed rows. For a DML job, the number of the rows that the committed chunks updated, deleted, or inserted" }
   columns { name: "started_at" type: "TIMESTAMP" description: "The time at which it started" }
   columns { name: "finished_at" type: "TIMESTAMP" nullable: true description: "The time at which it finished" }
   columns { name: "error" type: "STRING" nullable: true description: "The error when it failed" }
+  columns { name: "error_reason" type: "STRING" nullable: true description: "The `reason` of the error when it failed. `NULL` when it has not failed or has no `reason`" }
   columns { name: "role_names" type: "Array" element: "STRING" description: "The roles of the credential that registered it" }
   columns { name: "token_name" type: "STRING" nullable: true description: "The name of the token issued by the DB that registered it. `NULL` for a JWT and without authentication" }
   columns { name: "token_issuer_name" type: "STRING" nullable: true description: "The name of the issuer of the JWT that registered it. `NULL` when it is not a JWT" }

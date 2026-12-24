@@ -76,7 +76,7 @@ kinds {
   parts: "job ID"
   value: "The statement, the state, and the progress of the job"
   description: "One registered job"
-  encodings: "uint"
+  encodings: "uuid"
   class: KEY_CLASS_DATA
 }
 kinds {
@@ -389,6 +389,19 @@ kinds {
   encodings: "uint"
   encodings: "tenant"
   encodings: "opaque"
+  class: KEY_CLASS_DATA
+}
+kinds {
+  name: "job_progress"
+  tag: "27"
+  parts: "tenant type ID"
+  parts: "bucket ID"
+  parts: "job ID"
+  value: "The progress cursor of a Meta-owned job on one shard"
+  description: "The progress of one Meta-owned DML job on a data shard: tenant_type_id and bucket_id are 0 on the Global Shard"
+  encodings: "uint"
+  encodings: "uint16"
+  encodings: "uuid"
   class: KEY_CLASS_DATA
 }
 retired: "reclaim"

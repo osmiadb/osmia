@@ -229,6 +229,7 @@ func emitAuditLines(ctx context.Context, logger *logging.Logger, principal authz
 			countPtr,
 			nil,
 			nil,
+			nil,
 		))
 	}
 }

@@ -101,6 +101,7 @@ var outboxPartyOf = keys.NewTable(keys.Cases[func([]byte) (outboxParty, error)]{
 	DatabaseId:        notOutboxParty,
 	TenantStats:       notOutboxParty,
 	CompletedEvent:    notOutboxParty,
+	JobProgress:       notOutboxParty,
 })
 
 // outboxKeyParty returns the party of key, a key of EMIT ASYNC INTO, whose
@@ -201,4 +202,5 @@ var columnarTenantOf = keys.NewTable(keys.Cases[func([]byte, ids.TenantTypeID) (
 	DatabaseId:     skipColumnarTenant,
 	TenantStats:    skipColumnarTenant,
 	CompletedEvent: skipColumnarTenant,
+	JobProgress:    skipColumnarTenant,
 })

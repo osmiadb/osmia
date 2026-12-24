@@ -22,7 +22,8 @@
 //     StreamSeq: the sequence number of an event in its Stream on its shard.
 //   - CatalogVersion: a version of the catalog. ShardMapEpoch: a version of
 //     the shard map.
-//   - ShardID: a shard. TraceID: the trace of a request. JobID: a job.
+//   - ShardID: a shard. TraceID: the trace of a request.
+//   - JobID: a job (non-zero 16-byte UUID).
 //   - DatabaseID: a database instance (non-zero 16-byte UUID).
 //   - QueryID: a running query or transaction (non-zero 16-byte UUID).
 //   - WatchID: a Watch stream (non-zero 16-byte UUID).
@@ -92,9 +93,6 @@ type ShardID string
 
 // TraceID is the ID of the trace of a request.
 type TraceID string
-
-// JobID is the ID of a job.
-type JobID uint64
 
 // EpochMicros is a time, in microseconds since the Unix epoch, in UTC.
 type EpochMicros int64

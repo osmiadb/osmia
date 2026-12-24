@@ -504,7 +504,9 @@ func OutboxEventDiscarded(shardID, targetType, targetSchema, targetName, cause d
 // Field query_id (string): the ID of the running query or transaction; the line does not have it when none applies. A nil value leaves the field out of the line.
 //
 // Field watch_id (string): the ID of the `Watch` stream; the line does not have it when none applies. A nil value leaves the field out of the line.
-func Audit(statement dberr.Msg, roleNames []dberr.Msg, tokenName, tokenIssuerName, subject *dberr.Msg, traceID dberr.Msg, tenantType, tenant, shardID *dberr.Msg, count *uint64, queryID, watchID *dberr.Msg) Record {
+//
+// Field job_id (string): the ID of the job; the line does not have it when none applies. A nil value leaves the field out of the line.
+func Audit(statement dberr.Msg, roleNames []dberr.Msg, tokenName, tokenIssuerName, subject *dberr.Msg, traceID dberr.Msg, tenantType, tenant, shardID *dberr.Msg, count *uint64, queryID, watchID, jobID *dberr.Msg) Record {
 	r := Record{event: "audit", level: slog.LevelInfo, message: "statement audited"}
 	r.fields = append(r.fields, slog.Attr{Key: "statement", Value: slog.StringValue(dberr.Msg.String(statement))})
 	r.fields = append(r.fields, slog.Attr{Key: "role_names", Value: slog.AnyValue(msgStrings(roleNames))})
@@ -535,6 +537,9 @@ func Audit(statement dberr.Msg, roleNames []dberr.Msg, tokenName, tokenIssuerNam
 	}
 	if watchID != nil {
 		r.fields = append(r.fields, slog.Attr{Key: "watch_id", Value: slog.StringValue(dberr.Msg.String(*watchID))})
+	}
+	if jobID != nil {
+		r.fields = append(r.fields, slog.Attr{Key: "job_id", Value: slog.StringValue(dberr.Msg.String(*jobID))})
 	}
 	return r
 }

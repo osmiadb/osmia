@@ -21,7 +21,7 @@ func TestGeneratesTheTableOfEachListOfTokens(t *testing.T) {
 		patterns []string
 	}{
 		{"keys", []string{
-			"const Count = 36\n",
+			"const Count = 37\n",
 			"var _ *[Count + 1]kindEntry = &kindTable\n",
 			"func (k Kind) IdentName() string { return kindTable[k.i].name }\n",
 			"//exhaustruct:enforce\ntype Cases[V any] struct {\n\tTableRow          V\n",
@@ -37,6 +37,8 @@ func TestGeneratesTheTableOfEachListOfTokens(t *testing.T) {
 		}, nil},
 		{"reasons", []string{
 			"const Count = 41\n",
+			"func All() []Error {",
+			"func Parse(reason string) (Error, bool) {",
 			"func (e Error) IdentName() string { return errorTable[e.i].name }\n",
 		}, []string{
 			`\tname: +"TX_CONFLICT",\n\t\treason: +"TX_CONFLICT",\n`,

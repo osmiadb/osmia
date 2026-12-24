@@ -25,7 +25,13 @@ message KeyKind {
   // What a key of the kind holds.
   string description = 5;
   // The encoding of each part, in the order of parts:
-  //   "uint"          an unsigned integer, such as an object ID
+  //   "uint"          an unsigned integer, such as an object ID, in a variable
+  //                   number of bytes; a tenant type ID is always 8 bytes in
+  //                   big-endian order
+  //   "uint16"        an unsigned integer, such as a bucket ID, in 2 bytes in
+  //                   big-endian order
+  //   "uuid"          a UUID other than the nil UUID, such as a job ID, in 16
+  //                   bytes
   //   "string"        a string
   //   "tenant"        a 2-byte bucket ID and a tenant ID, or the no-bucket
   //                   marker for no tenant

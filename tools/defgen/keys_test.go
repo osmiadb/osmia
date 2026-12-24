@@ -20,7 +20,7 @@ func TestGeneratesTheTagAndTheEndOfEachKind(t *testing.T) {
 		`{name: "table_row", tag: "\x01", end: "\x02", catalog: false},`,
 		`{name: "index_entry", tag: "\x02\xff", end: "\x03", catalog: false},`,
 		`{name: "descriptor", tag: "\b", end: "\t", catalog: true},`,
-		"var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId, TenantStats, CompletedEvent}",
+		"var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId, TenantStats, CompletedEvent, JobProgress}",
 	} {
 		if !strings.Contains(src, line) {
 			t.Errorf("the generated Go code does not contain %q:\n%s", line, src)
@@ -107,7 +107,17 @@ func TestRejectsABrokenListOfKeys(t *testing.T) {
 		{
 			name: "an encoding that the list of the encodings does not have",
 			edit: edit(`encodings: "uint"`, `encodings: "int"`),
-			want: `defs/keys.txtpb: item 1: the part "table ID" of the kind "table_row" has the encoding "int", which is none of uint, string, tenant, table_tenant, and opaque`,
+			want: `defs/keys.txtpb: item 1: the part "table ID" of the kind "table_row" has the encoding "int", which is none of uint, uint16, uuid, string, tenant, table_tenant, and opaque`,
+		},
+		{
+			name: "a uint16 part whose name gives no Go type",
+			edit: edit(`parts: "bucket ID"`, `parts: "slot ID"`),
+			want: `defs/keys.txtpb: item 37: the part "slot ID" of the kind "job_progress" has the encoding uint16, and its name gives no Go type; name a field that the generator knows, or add the name to the generator`,
+		},
+		{
+			name: "a uuid part whose name gives no Go type",
+			edit: edit(`parts: "job ID"`, `parts: "task ID"`),
+			want: `defs/keys.txtpb: item 6: the part "task ID" of the kind "job" has the encoding uuid, and its name gives no Go type; name a UUID ID of a kind that the generator knows, or add the name to the generator`,
 		},
 		{
 			name: "a described part after a part that the list does not describe",
@@ -168,6 +178,10 @@ func TestGeneratesTheCodecsOfEachKind(t *testing.T) {
 			// A kind that the list describes in full gives the whole key.
 			"func NameKey(namespaceID ids.ObjectID, name string) []byte {",
 			"func DecodeNameKey(key []byte) (namespaceID ids.ObjectID, name string, err error) {",
+			"func JobKey(jobID ids.JobID) []byte {",
+			"func DecodeJobKey(key []byte) (jobID ids.JobID, err error) {",
+			"func JobProgressKey(tenantTypeID ids.TenantTypeID, bucketID uint16, jobID ids.JobID) []byte {",
+			"func DecodeJobProgressKey(key []byte) (tenantTypeID ids.TenantTypeID, bucketID uint16, jobID ids.JobID, err error) {",
 			"func IdCounterKey() []byte {",
 			// A kind that always has a tenant ID has no flag for it.
 			"func DecodeIdempotencyKeyPrefix(key []byte) (tenant Tenant, rest []byte, err error) {",

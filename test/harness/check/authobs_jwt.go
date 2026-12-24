@@ -383,6 +383,7 @@ func obsFromJWTSnapshot(
 
 func observeJWTOp(
 	hi *checkcore.HistoryIndex,
+	idem *checkcore.IdempotencyIndex,
 	snaps []authObsSnapshot,
 	epochs [][]issuerSnapEpoch,
 	keyCache issuerKeyCacheIndex,
@@ -525,7 +526,7 @@ func observeJWTOp(
 			return obs
 		}
 	}
-	admitted := op.Outcome == history.OK || len(hi.Committed[i]) > 0
+	admitted := hi.Admitted(idem, i)
 	if admitted {
 		var allowedObs opt.Val[checkcore.AuthObservation]
 		var validObs opt.Val[checkcore.AuthObservation]

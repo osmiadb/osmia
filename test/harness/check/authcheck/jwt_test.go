@@ -118,7 +118,7 @@ func TestBoundTenantTN3AcrossCrashTruncatedPrefix(t *testing.T) {
 				},
 			}
 			var f checkcore.Findings
-			CheckWithOpDenials(h, nil, &f, nil)
+			CheckWithOpDenials(h, &checkcore.IdempotencyIndex{}, nil, &f, nil)
 			if tc.wantInv == "" {
 				if len(f.Violations()) != 0 {
 					t.Fatalf("got unexpected violations: %+v", f.Violations())
@@ -210,7 +210,7 @@ func TestJWTIncarnationAndJWKSCache1AndBoundAdminDenial(t *testing.T) {
 				},
 			}
 			var f checkcore.Findings
-			denials := CheckWithOpDenials(h, nil, &f, nil)
+			denials := CheckWithOpDenials(h, &checkcore.IdempotencyIndex{}, nil, &f, nil)
 			if tc.wantViol == "" {
 				if len(f.Violations()) != 0 {
 					t.Fatalf("got unexpected violations: %+v", f.Violations())
@@ -334,7 +334,7 @@ func TestJWTIncarnationAndJWKSCache1AndBoundAdminDenial(t *testing.T) {
 		},
 	}
 	var f checkcore.Findings
-	denials := CheckWithOpDenials(hAlt, nil, &f, nil)
+	denials := CheckWithOpDenials(hAlt, &checkcore.IdempotencyIndex{}, nil, &f, nil)
 	if len(f.Violations()) != 3 {
 		t.Fatalf("got %d violations %+v, want 3 (op 1 invalid UNAUTHENTICATED AU-1, op 2 same-aud recreate UNAUTHENTICATED AU-1, op 4 non-live PERMISSION_DENIED AU-1)", len(f.Violations()), f.Violations())
 	}

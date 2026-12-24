@@ -191,7 +191,7 @@ func TestBuildAuthObsLifecycleWindowRevokeAndDecodeErrors(t *testing.T) {
 	}
 
 	findings := checkcore.NewFindings(nil, checkcore.Scenes{})
-	denials := authcheck.CheckWithDenials(hi, nil, findings, nil)
+	denials := authcheck.CheckWithDenials(hi, idem, nil, findings, nil)
 	if len(findings.Violations()) != 0 {
 		t.Fatalf("authcheck reported unexpected violations: %+v", findings.Violations())
 	}
@@ -454,7 +454,7 @@ func TestBuildAuthObsSchemaTargetsMidWindowExpiryAndThreeWayPrivs(t *testing.T) 
 	}
 
 	findings := checkcore.NewFindings(nil, checkcore.Scenes{})
-	denials := authcheck.CheckWithDenials(hi, nil, findings, nil)
+	denials := authcheck.CheckWithDenials(hi, idem, nil, findings, nil)
 	if len(findings.Violations()) != 0 {
 		t.Fatalf("unexpected AU-1 violations: %+v", findings.Violations())
 	}
@@ -703,7 +703,7 @@ func TestBuildAuthObsNotModelledSuppressesTX6(t *testing.T) {
 				t.Fatalf("op 2 (%s) Privilege = %v, want PrivilegeNotModelled", tc.sql, obs[2].Privilege)
 			}
 			findings := checkcore.NewFindings(nil, checkcore.Scenes{})
-			denials := authcheck.CheckWithDenials(hi, nil, findings, nil)
+			denials := authcheck.CheckWithDenials(hi, idem, nil, findings, nil)
 			if len(findings.Violations()) != 0 {
 				t.Fatalf("unexpected AU-1 violations: %+v", findings.Violations())
 			}
@@ -1246,7 +1246,7 @@ func TestBuildAuthObsLinkMode3AndInvalidOK(t *testing.T) {
 		t.Errorf("t_mon Mode 3 privilege = %v, want PrivilegeAllowed", obs[4].Privilege)
 	}
 	findings := checkcore.NewFindings(nil, checkcore.Scenes{})
-	authcheck.CheckWithOpDenials(hi, nil, findings, nil)
+	authcheck.CheckWithOpDenials(hi, idem, nil, findings, nil)
 	if got := len(findings.Violations()); got != 5 {
 		t.Fatalf("got %d violations %+v, want 5 AU-1 violations (ops 2, 4, 6, 7, 8)", got, findings.Violations())
 	}
@@ -1278,7 +1278,7 @@ func TestBuildAuthObsLinkMode3AndInvalidOK(t *testing.T) {
 		t.Fatalf("unauthorized OK SELECT Privilege = %v, want PrivilegeDenied", okObs[9].Privilege)
 	}
 	okFindings := checkcore.NewFindings(nil, checkcore.Scenes{})
-	authcheck.CheckWithOpDenials(okHi, nil, okFindings, nil)
+	authcheck.CheckWithOpDenials(okHi, okIdem, nil, okFindings, nil)
 	sawTN3 := false
 	for _, v := range okFindings.Violations() {
 		if v.Invariant == "TN-3" && strings.Contains(v.Message, "operation 9") {
@@ -1721,7 +1721,7 @@ func TestObserveAuthOpMidWindowRotationReportsOnlyTN3(t *testing.T) {
 		t.Fatalf("op 2 observation = %+v, want live credential from generation 1", obs[2])
 	}
 	findings := checkcore.NewFindings(nil, checkcore.Scenes{})
-	authcheck.CheckWithOpDenials(hi, nil, findings, nil)
+	authcheck.CheckWithOpDenials(hi, idem, nil, findings, nil)
 	vs := findings.Violations()
 	if len(vs) != 1 || vs[0].Invariant != "TN-3" {
 		t.Fatalf("got violations %+v, want strictly 1 TN-3 violation and no AU-1", vs)
@@ -1794,7 +1794,7 @@ func TestObserveAuthOpUnknownCommittedWithConcurrentDropAndPreSnapshot(t *testin
 			t.Fatalf("op 1 (Unknown + committed concurrent with DROP TOKEN) TokenLive = false, want true: %+v", obs[1])
 		}
 		findings := checkcore.NewFindings(nil, checkcore.Scenes{})
-		authcheck.CheckWithOpDenials(hi, nil, findings, nil)
+		authcheck.CheckWithOpDenials(hi, idem, nil, findings, nil)
 		if len(findings.Violations()) != 0 {
 			t.Fatalf("unexpected violations: %+v", findings.Violations())
 		}
@@ -1829,9 +1829,457 @@ func TestObserveAuthOpUnknownCommittedWithConcurrentDropAndPreSnapshot(t *testin
 			t.Fatalf("obs[0] = (%+v, %v), want present with TokenLive=false", o, has)
 		}
 		findings := checkcore.NewFindings(nil, checkcore.Scenes{})
-		authcheck.CheckWithOpDenials(hi, nil, findings, nil)
+		authcheck.CheckWithOpDenials(hi, idem, nil, findings, nil)
 		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "AU-1" {
 			t.Fatalf("violations = %+v, want single AU-1", vs)
 		}
 	})
+}
+
+func TestObserveAuthOpSharedMarkerCommitAndRotationWindow(t *testing.T) {
+	t0 := time.Unix(10000, 0).UTC()
+	appRole, err := authz.ParseRoleName("app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokName, err := authz.ParseTokenName("tok_app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubSchema, err := types.ParseName("schema", "public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	markerTblName, err := types.ParseName("table", "marker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	roleVal, err := catalog.EncodeRoleRecord(catalog.RoleRecord{Name: appRole})
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertMarkerGrant := catalog.GrantRecord{
+		Role:      appRole,
+		Privilege: authz.PrivInsert,
+		Target:    catalog.TableGrantTarget(pubSchema, markerTblName),
+	}
+	insertMarkerGrantKey, err := catalog.GrantKey(insertMarkerGrant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertMarkerGrantVal, err := catalog.EncodeGrantRecord(insertMarkerGrant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokID := ids.ObjectID(91)
+	tokKey := catalog.TokenKey(tokID)
+	d1 := authz.NewTokenDigest(sha256.Sum256([]byte("shared-marker-d1")))
+	d2 := authz.NewTokenDigest(sha256.Sum256([]byte("shared-marker-d2")))
+	encodeTok := func(gen authz.TokenGeneration, d authz.TokenDigest, exp time.Time) []byte {
+		t.Helper()
+		b, err := catalog.EncodeTokenRecord(catalog.TokenRecord{
+			Name:       tokName,
+			Role:       appRole,
+			Digest:     d,
+			Generation: gen,
+			CreatedAt:  t0,
+			ExpiresAt:  opt.Some(exp),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	authSeedMuts := func(tokVal []byte) []logentry.Mutation {
+		return []logentry.Mutation{
+			logentry.TablePut{Key: catalog.RoleKey(appRole), Value: roleVal},
+			logentry.TablePut{Key: insertMarkerGrantKey, Value: insertMarkerGrantVal},
+			logentry.TablePut{Key: tokKey, Value: tokVal},
+		}
+	}
+	markerSQL := "INSERT INTO marker (id) VALUES ($p1)"
+	markerStep := history.Step{SQL: markerSQL, Params: []history.Value{{Int64: new(int64(101))}}}
+	parsedMarker, perr := syntax.Parse(markerSQL)
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	markerReq := func(gen history.TokenGeneration) *history.Request {
+		return &history.Request{
+			TokenName: opt.Some("tok_app"),
+			TokenGen:  opt.Some(gen),
+			RoleNames: []string{"app"},
+			Body: history.ExecuteTxRequest{
+				Key:        opt.Some("k1"),
+				TTLSeconds: opt.Some[int64](3600),
+				Steps:      []history.Step{markerStep},
+			},
+		}
+	}
+	markerReqNoAuth := func() *history.Request {
+		return &history.Request{
+			Body: history.ExecuteTxRequest{
+				Key:        opt.Some("k1"),
+				TTLSeconds: opt.Some[int64](3600),
+				Steps:      []history.Step{markerStep},
+			},
+		}
+	}
+	plainReq := func(sql string) *history.Request {
+		return &history.Request{Body: history.ExecuteTxRequest{Steps: []history.Step{{SQL: sql}}}}
+	}
+
+	cases := []struct {
+		name      string
+		setup     func(t *testing.T) (*checkcore.HistoryIndex, *checkcore.IdempotencyIndex, []history.Commit, int)
+		wantInv   string
+		wantBasis checkcore.DenialBasis
+		wantNoObs bool
+		wantObs   bool
+		wantLive  bool
+		wantGen   authz.TokenGeneration
+	}{
+		{
+			name: "gen1_unauth_rotation_in_window",
+			setup: func(t *testing.T) (*checkcore.HistoryIndex, *checkcore.IdempotencyIndex, []history.Commit, int) {
+				commits := []history.Commit{
+					encodeEntryCommit(t, 1, t0, authSeedMuts(encodeTok(1, d1, t0.Add(time.Hour)))...),
+					encodeEntryCommit(t, 2, t0.Add(500*time.Millisecond)),
+					encodeEntryCommit(t, 3, t0.Add(time.Second),
+						logentry.TablePut{Key: tokKey, Value: encodeTok(2, d2, t0.Add(2*time.Hour))},
+					),
+				}
+				ops := []history.Op{
+					{ID: 0, Invoked: 0, Ended: 1, Request: plainReq("CREATE TOKEN tok_app"), Outcome: history.OK},
+					{ID: 1, Invoked: 2, Ended: 3, Request: markerReq(1), Outcome: history.OK},
+					{ID: 2, Invoked: 4, Ended: 7, Request: plainReq("ALTER TOKEN tok_app"), Outcome: history.OK},
+					{ID: 3, Invoked: 5, Ended: 6, Request: markerReq(1), Outcome: history.Fail, Code: "unauthenticated"},
+				}
+				hi := &checkcore.HistoryIndex{
+					Ops:        ops,
+					Statements: [][]syntax.Statement{nil, {parsedMarker.Statement}, nil, {parsedMarker.Statement}},
+					Committed:  map[int][]logentry.LSN{0: {1}, 1: {2}, 2: {3}, 3: {2}},
+					CommitOp:   map[logentry.LSN]int{1: 0, 2: 1, 3: 2},
+					LSNs:       []logentry.LSN{1, 2, 3},
+					LeaderTime: map[logentry.LSN]time.Time{1: t0, 2: t0.Add(500 * time.Millisecond), 3: t0.Add(time.Second)},
+				}
+				idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
+				return hi, idem, commits, 3
+			},
+			wantBasis: checkcore.DenialBasisTokenRotated,
+		},
+		{
+			name: "gen1_unknown_concurrent_with_rotation",
+			setup: func(t *testing.T) (*checkcore.HistoryIndex, *checkcore.IdempotencyIndex, []history.Commit, int) {
+				commits := []history.Commit{
+					encodeEntryCommit(t, 1, t0, authSeedMuts(encodeTok(1, d1, t0.Add(time.Hour)))...),
+					encodeEntryCommit(t, 2, t0.Add(500*time.Millisecond)),
+					encodeEntryCommit(t, 3, t0.Add(time.Second),
+						logentry.TablePut{Key: tokKey, Value: encodeTok(2, d2, t0.Add(2*time.Hour))},
+					),
+				}
+				ops := []history.Op{
+					{ID: 0, Invoked: 0, Ended: 1, Request: plainReq("CREATE TOKEN tok_app"), Outcome: history.OK},
+					{ID: 1, Invoked: 2, Ended: 3, Request: markerReq(1), Outcome: history.OK},
+					{ID: 2, Invoked: 4, Ended: 7, Request: plainReq("ALTER TOKEN tok_app"), Outcome: history.OK},
+					{ID: 3, Invoked: 5, Ended: -1, Request: markerReq(1), Outcome: history.Unknown},
+				}
+				hi := &checkcore.HistoryIndex{
+					Ops:        ops,
+					Statements: [][]syntax.Statement{nil, {parsedMarker.Statement}, nil, {parsedMarker.Statement}},
+					Committed:  map[int][]logentry.LSN{0: {1}, 1: {2}, 2: {3}, 3: {2}},
+					CommitOp:   map[logentry.LSN]int{1: 0, 2: 1, 3: 2},
+					LSNs:       []logentry.LSN{1, 2, 3},
+					LeaderTime: map[logentry.LSN]time.Time{1: t0, 2: t0.Add(500 * time.Millisecond), 3: t0.Add(time.Second)},
+				}
+				idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
+				return hi, idem, commits, 3
+			},
+			wantObs:  true,
+			wantLive: true,
+			wantGen:  2,
+		},
+		{
+			name: "gen1_unavailable_after_rotation",
+			setup: func(t *testing.T) (*checkcore.HistoryIndex, *checkcore.IdempotencyIndex, []history.Commit, int) {
+				commits := []history.Commit{
+					encodeEntryCommit(t, 1, t0, authSeedMuts(encodeTok(1, d1, t0.Add(time.Hour)))...),
+					encodeEntryCommit(t, 2, t0.Add(500*time.Millisecond)),
+					encodeEntryCommit(t, 3, t0.Add(time.Second),
+						logentry.TablePut{Key: tokKey, Value: encodeTok(2, d2, t0.Add(2*time.Hour))},
+					),
+				}
+				ops := []history.Op{
+					{ID: 0, Invoked: 0, Ended: 1, Request: plainReq("CREATE TOKEN tok_app"), Outcome: history.OK},
+					{ID: 1, Invoked: 2, Ended: 3, Request: markerReq(1), Outcome: history.OK},
+					{ID: 2, Invoked: 4, Ended: 5, Request: plainReq("ALTER TOKEN tok_app"), Outcome: history.OK},
+					{ID: 3, Invoked: 6, Ended: 7, Request: markerReq(1), Outcome: history.Fail, Code: "unavailable"},
+				}
+				hi := &checkcore.HistoryIndex{
+					Ops:        ops,
+					Statements: [][]syntax.Statement{nil, {parsedMarker.Statement}, nil, {parsedMarker.Statement}},
+					Committed:  map[int][]logentry.LSN{0: {1}, 1: {2}, 2: {3}, 3: {2}},
+					CommitOp:   map[logentry.LSN]int{1: 0, 2: 1, 3: 2},
+					LSNs:       []logentry.LSN{1, 2, 3},
+					LeaderTime: map[logentry.LSN]time.Time{1: t0, 2: t0.Add(500 * time.Millisecond), 3: t0.Add(time.Second)},
+				}
+				idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
+				return hi, idem, commits, 3
+			},
+		},
+		{
+			name: "gen2_unauth_rotation_in_window",
+			setup: func(t *testing.T) (*checkcore.HistoryIndex, *checkcore.IdempotencyIndex, []history.Commit, int) {
+				commits := []history.Commit{
+					encodeEntryCommit(t, 1, t0, authSeedMuts(encodeTok(1, d1, t0.Add(time.Hour)))...),
+					encodeEntryCommit(t, 2, t0.Add(500*time.Millisecond)),
+					encodeEntryCommit(t, 3, t0.Add(time.Second),
+						logentry.TablePut{Key: tokKey, Value: encodeTok(2, d2, t0.Add(2*time.Hour))},
+					),
+				}
+				ops := []history.Op{
+					{ID: 0, Invoked: 0, Ended: 1, Request: plainReq("CREATE TOKEN tok_app"), Outcome: history.OK},
+					{ID: 1, Invoked: 2, Ended: 3, Request: markerReq(1), Outcome: history.OK},
+					{ID: 2, Invoked: 4, Ended: 7, Request: plainReq("ALTER TOKEN tok_app"), Outcome: history.OK},
+					{ID: 3, Invoked: 5, Ended: 6, Request: markerReq(2), Outcome: history.Fail, Code: "unauthenticated"},
+				}
+				hi := &checkcore.HistoryIndex{
+					Ops:        ops,
+					Statements: [][]syntax.Statement{nil, {parsedMarker.Statement}, nil, {parsedMarker.Statement}},
+					Committed:  map[int][]logentry.LSN{0: {1}, 1: {2}, 2: {3}, 3: {2}},
+					CommitOp:   map[logentry.LSN]int{1: 0, 2: 1, 3: 2},
+					LSNs:       []logentry.LSN{1, 2, 3},
+					LeaderTime: map[logentry.LSN]time.Time{1: t0, 2: t0.Add(500 * time.Millisecond), 3: t0.Add(time.Second)},
+				}
+				idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
+				return hi, idem, commits, 3
+			},
+			wantBasis: checkcore.DenialBasisTokenRotated,
+		},
+		{
+			name: "endIdx_negative_shared_marker_unavailable_no_AU1",
+			setup: func(t *testing.T) (*checkcore.HistoryIndex, *checkcore.IdempotencyIndex, []history.Commit, int) {
+				commits := []history.Commit{
+					encodeEntryCommit(t, 1, t0),
+					encodeEntryCommit(t, 2, t0.Add(time.Second), authSeedMuts(encodeTok(1, d1, t0.Add(time.Hour)))...),
+				}
+				ops := []history.Op{
+					{ID: 0, Invoked: 0, Ended: 1, Request: markerReqNoAuth(), Outcome: history.OK},
+					{ID: 1, Invoked: 2, Ended: 2, Request: markerReq(1), Outcome: history.Fail, Code: "unavailable"},
+					{ID: 2, Invoked: 3, Ended: 4, Request: plainReq("CREATE TOKEN tok_app"), Outcome: history.OK},
+				}
+				hi := &checkcore.HistoryIndex{
+					Ops:        ops,
+					Statements: [][]syntax.Statement{{parsedMarker.Statement}, {parsedMarker.Statement}, nil},
+					Committed:  map[int][]logentry.LSN{0: {1}, 1: {1}, 2: {2}},
+					CommitOp:   map[logentry.LSN]int{1: 0, 2: 2},
+					LSNs:       []logentry.LSN{1, 2},
+					LeaderTime: map[logentry.LSN]time.Time{1: t0, 2: t0.Add(time.Second)},
+				}
+				idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
+				return hi, idem, commits, 1
+			},
+			wantNoObs: true,
+		},
+		{
+			name: "unauth_no_rotation_shared_marker_reports_AU1",
+			setup: func(t *testing.T) (*checkcore.HistoryIndex, *checkcore.IdempotencyIndex, []history.Commit, int) {
+				commits := []history.Commit{
+					encodeEntryCommit(t, 1, t0, authSeedMuts(encodeTok(1, d1, t0.Add(time.Hour)))...),
+					encodeEntryCommit(t, 2, t0.Add(500*time.Millisecond)),
+				}
+				ops := []history.Op{
+					{ID: 0, Invoked: 0, Ended: 1, Request: plainReq("CREATE TOKEN tok_app"), Outcome: history.OK},
+					{ID: 1, Invoked: 2, Ended: 3, Request: markerReq(1), Outcome: history.OK},
+					{ID: 2, Invoked: 4, Ended: 5, Request: markerReq(1), Outcome: history.Fail, Code: "unauthenticated"},
+				}
+				hi := &checkcore.HistoryIndex{
+					Ops:        ops,
+					Statements: [][]syntax.Statement{nil, {parsedMarker.Statement}, {parsedMarker.Statement}},
+					Committed:  map[int][]logentry.LSN{0: {1}, 1: {2}, 2: {2}},
+					CommitOp:   map[logentry.LSN]int{1: 0, 2: 1},
+					LSNs:       []logentry.LSN{1, 2},
+					LeaderTime: map[logentry.LSN]time.Time{1: t0, 2: t0.Add(500 * time.Millisecond)},
+				}
+				idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
+				return hi, idem, commits, 2
+			},
+			wantInv:  "AU-1",
+			wantObs:  true,
+			wantLive: true,
+			wantGen:  1,
+		},
+		{
+			name: "ok_gen1_after_rotation_reports_AU1",
+			setup: func(t *testing.T) (*checkcore.HistoryIndex, *checkcore.IdempotencyIndex, []history.Commit, int) {
+				commits := []history.Commit{
+					encodeEntryCommit(t, 1, t0, authSeedMuts(encodeTok(1, d1, t0.Add(time.Hour)))...),
+					encodeEntryCommit(t, 2, t0.Add(500*time.Millisecond)),
+					encodeEntryCommit(t, 3, t0.Add(time.Second),
+						logentry.TablePut{Key: tokKey, Value: encodeTok(2, d2, t0.Add(2*time.Hour))},
+					),
+				}
+				ops := []history.Op{
+					{ID: 0, Invoked: 0, Ended: 1, Request: plainReq("CREATE TOKEN tok_app"), Outcome: history.OK},
+					{ID: 1, Invoked: 2, Ended: 3, Request: markerReq(1), Outcome: history.OK},
+					{ID: 2, Invoked: 4, Ended: 5, Request: plainReq("ALTER TOKEN tok_app"), Outcome: history.OK},
+					{ID: 3, Invoked: 6, Ended: 7, Request: markerReq(1), Outcome: history.OK},
+				}
+				hi := &checkcore.HistoryIndex{
+					Ops:        ops,
+					Statements: [][]syntax.Statement{nil, {parsedMarker.Statement}, nil, {parsedMarker.Statement}},
+					Committed:  map[int][]logentry.LSN{0: {1}, 1: {2}, 2: {3}, 3: {2}},
+					CommitOp:   map[logentry.LSN]int{1: 0, 2: 1, 3: 2},
+					LSNs:       []logentry.LSN{1, 2, 3},
+					LeaderTime: map[logentry.LSN]time.Time{1: t0, 2: t0.Add(500 * time.Millisecond), 3: t0.Add(time.Second)},
+				}
+				idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
+				return hi, idem, commits, 3
+			},
+			wantInv: "AU-1",
+		},
+		{
+			name: "lone_unknown_in_group_after_rotation_reports_AU1",
+			setup: func(t *testing.T) (*checkcore.HistoryIndex, *checkcore.IdempotencyIndex, []history.Commit, int) {
+				commits := []history.Commit{
+					encodeEntryCommit(t, 1, t0, authSeedMuts(encodeTok(1, d1, t0.Add(time.Hour)))...),
+					encodeEntryCommit(t, 2, t0.Add(time.Second),
+						logentry.TablePut{Key: tokKey, Value: encodeTok(2, d2, t0.Add(2*time.Hour))},
+					),
+					encodeEntryCommit(t, 3, t0.Add(2*time.Second)),
+				}
+				ops := []history.Op{
+					{ID: 0, Invoked: 0, Ended: 1, Request: plainReq("CREATE TOKEN tok_app"), Outcome: history.OK},
+					{ID: 1, Invoked: 2, Ended: 3, Request: plainReq("ALTER TOKEN tok_app"), Outcome: history.OK},
+					{ID: 2, Invoked: 4, Ended: -1, Request: markerReq(1), Outcome: history.Unknown},
+				}
+				hi := &checkcore.HistoryIndex{
+					Ops:        ops,
+					Statements: [][]syntax.Statement{nil, nil, {parsedMarker.Statement}},
+					Committed:  map[int][]logentry.LSN{0: {1}, 1: {2}, 2: {3}},
+					CommitOp:   map[logentry.LSN]int{1: 0, 2: 1, 3: 2},
+					LSNs:       []logentry.LSN{1, 2, 3},
+					LeaderTime: map[logentry.LSN]time.Time{1: t0, 2: t0.Add(time.Second), 3: t0.Add(2 * time.Second)},
+				}
+				idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
+				return hi, idem, commits, 2
+			},
+			wantInv: "AU-1",
+		},
+		{
+			name: "drop_beats_rotation_in_unauth_window",
+			setup: func(t *testing.T) (*checkcore.HistoryIndex, *checkcore.IdempotencyIndex, []history.Commit, int) {
+				commits := []history.Commit{
+					encodeEntryCommit(t, 1, t0, authSeedMuts(encodeTok(1, d1, t0.Add(time.Hour)))...),
+					encodeEntryCommit(t, 2, t0.Add(time.Second),
+						logentry.TablePut{Key: tokKey, Value: encodeTok(2, d2, t0.Add(2*time.Hour))},
+					),
+					encodeEntryCommit(t, 3, t0.Add(2*time.Second),
+						logentry.TableDelete{Key: tokKey},
+					),
+				}
+				ops := []history.Op{
+					{ID: 0, Invoked: 0, Ended: 1, Request: plainReq("CREATE TOKEN tok_app"), Outcome: history.OK},
+					{ID: 1, Invoked: 2, Ended: 7, Request: plainReq("ALTER TOKEN tok_app"), Outcome: history.OK},
+					{ID: 2, Invoked: 2, Ended: 7, Request: plainReq("DROP TOKEN tok_app"), Outcome: history.OK},
+					{ID: 3, Invoked: 3, Ended: 6, Request: markerReq(1), Outcome: history.Fail, Code: "unauthenticated"},
+				}
+				hi := &checkcore.HistoryIndex{
+					Ops:        ops,
+					Statements: [][]syntax.Statement{nil, nil, nil, {parsedMarker.Statement}},
+					Committed:  map[int][]logentry.LSN{0: {1}, 1: {2}, 2: {3}},
+					CommitOp:   map[logentry.LSN]int{1: 0, 2: 1, 3: 2},
+					LSNs:       []logentry.LSN{1, 2, 3},
+					LeaderTime: map[logentry.LSN]time.Time{1: t0, 2: t0.Add(time.Second), 3: t0.Add(2 * time.Second)},
+				}
+				idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
+				return hi, idem, commits, 3
+			},
+			wantBasis: checkcore.DenialBasisTokenNotLive,
+		},
+		{
+			name: "expired_beats_rotation_in_unauth_window",
+			setup: func(t *testing.T) (*checkcore.HistoryIndex, *checkcore.IdempotencyIndex, []history.Commit, int) {
+				commits := []history.Commit{
+					encodeEntryCommit(t, 1, t0, authSeedMuts(encodeTok(1, d1, t0.Add(time.Second)))...),
+					encodeEntryCommit(t, 2, t0.Add(1500*time.Millisecond)),
+					encodeEntryCommit(t, 3, t0.Add(2*time.Second),
+						logentry.TablePut{Key: tokKey, Value: encodeTok(2, d2, t0.Add(2*time.Hour))},
+					),
+				}
+				ops := []history.Op{
+					{ID: 0, Invoked: 0, Ended: 1, Request: plainReq("CREATE TOKEN tok_app"), Outcome: history.OK},
+					{ID: 1, Invoked: 2, Ended: 3, Request: plainReq("noop"), Outcome: history.OK},
+					{ID: 2, Invoked: 4, Ended: 7, Request: plainReq("ALTER TOKEN tok_app"), Outcome: history.OK},
+					{ID: 3, Invoked: 5, Ended: 6, Request: markerReq(1), Outcome: history.Fail, Code: "unauthenticated"},
+				}
+				hi := &checkcore.HistoryIndex{
+					Ops:        ops,
+					Statements: [][]syntax.Statement{nil, nil, nil, {parsedMarker.Statement}},
+					Committed:  map[int][]logentry.LSN{0: {1}, 1: {2}, 2: {3}},
+					CommitOp:   map[logentry.LSN]int{1: 0, 2: 1, 3: 2},
+					LSNs:       []logentry.LSN{1, 2, 3},
+					LeaderTime: map[logentry.LSN]time.Time{1: t0, 2: t0.Add(1500 * time.Millisecond), 3: t0.Add(2 * time.Second)},
+				}
+				idem := &checkcore.IdempotencyIndex{Marker: make([]int64, len(ops)), ByMarker: map[int64]int{}}
+				return hi, idem, commits, 3
+			},
+			wantBasis: checkcore.DenialBasisTokenExpired,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hi, idem, commits, target := tc.setup(t)
+			for i, op := range hi.Ops {
+				if i >= len(hi.Statements) || op.Request == nil {
+					continue
+				}
+				steps := op.Request.Steps()
+				for j, st := range hi.Statements[i] {
+					if m, ok, err := checkcore.MarkerOf(st, steps[j].Params); err == nil && ok {
+						idem.Marker[i] = m
+					}
+				}
+			}
+			if idem.Marker[target] == 0 {
+				t.Fatalf("expected non-zero marker on target op %d", target)
+			}
+			if err := idempotency.GroupKeys(hi.Ops, hi.Statements, idem); err != nil {
+				t.Fatalf("GroupKeys: %v", err)
+			}
+			obs, err := buildAuthObs(hi, idem, commits)
+			if err != nil {
+				t.Fatalf("buildAuthObs: %v", err)
+			}
+			hi.AuthObs = obs
+			if tc.wantNoObs {
+				if o, has := obs[target]; has {
+					t.Fatalf("obs[%d] = %+v, want absent", target, o)
+				}
+			}
+			if tc.wantObs {
+				o, has := obs[target]
+				if !has || o.TokenLive != tc.wantLive {
+					t.Fatalf("obs[%d] = (%+v, %v), want present with TokenLive=%v", target, o, has, tc.wantLive)
+				}
+				gen, hasGen := o.Credential.Generation.Get()
+				if !hasGen || gen != tc.wantGen {
+					t.Fatalf("obs[%d].Generation = (%v, %v), want %v", target, gen, hasGen, tc.wantGen)
+				}
+			}
+			findings := checkcore.NewFindings(nil, checkcore.Scenes{})
+			denials := authcheck.CheckWithOpDenials(hi, idem, nil, findings, nil)
+			vs := findings.Violations()
+			if tc.wantInv == "" {
+				if len(vs) != 0 {
+					t.Fatalf("got unexpected violations: %+v", vs)
+				}
+			} else if len(vs) != 1 || vs[0].Invariant != tc.wantInv {
+				t.Fatalf("got violations %+v, want single %s", vs, tc.wantInv)
+			}
+			if tc.wantBasis != checkcore.DenialBasisInvalid && denials[target].Basis != tc.wantBasis {
+				t.Fatalf("denials[%d].Basis = %v, want %v", target, denials[target].Basis, tc.wantBasis)
+			}
+		})
+	}
 }

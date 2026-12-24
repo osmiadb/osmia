@@ -26,8 +26,9 @@
 //     JWKS-CACHE-1 when obs.IssuerKeyCache proves the issuer's JWKS was already
 //     fetched in the same (Life, issuer ObjectID, contiguous jwks_url epoch)
 //     across the full unambiguous window.
-//   - For succeeded or committed authenticated operations (including
-//     crash-truncated prefixes with committed entries), CheckWithOpDenials
+//   - For admitted authenticated operations (HistoryIndex.Admitted, including
+//     lone Unknown sends in crash-truncated prefixes whose marker committed),
+//     CheckWithOpDenials
 //     reports AU-1 when the observed credential is not live, expired, or
 //     carries a mismatched static TokenGen, and reports TN-3 when a
 //     tenant-bound JWT omits or escapes its BoundTenant, runs CROSS TENANT or

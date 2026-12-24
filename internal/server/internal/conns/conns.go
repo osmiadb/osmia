@@ -5,29 +5,33 @@
 //
 // Locks across session, delivery, and connection tracking are acquired in the
 // strict order session.Registry.mu -> delivery.Service.mu -> conns.Conns.mu.
+// watchreg.mu is a leaf lock and is never held across session or conns calls.
 // Locks are never inverted and never held across stream.Send or Receive.
 //
 // # Invariants
 //
 //   - request.state is guarded by mu and holds one of normalState,
-//     refusedState, *txState, *consumeState, or *cloneState (assigned once in
-//     add and optionally transitioned from normalState in AttachTx,
-//     AttachConsume, or AttachClone).
+//     refusedState, *txState, *consumeState, *cloneState, or *watchState
+//     (assigned once in add and optionally transitioned from normalState in
+//     AttachTx, AttachConsume, AttachClone, or AttachWatch).
 //   - *txState remains counted in accepted so Stop waits for active
-//     Transaction streams, whereas *consumeState and *cloneState leave
-//     accepted so Stop skips them.
-//   - consumes and clones each close at most once in EndConsumes and EndClones
-//     (guarded by consumesDone and clonesDone). consumeReqs holds every active
-//     *consumeState registered before EndConsumes, and cloneReqs holds every
-//     active *cloneState registered before EndClones. Both end helpers close
-//     their channel, expire read deadlines, arm bounded future write deadlines
-//     via Stream.armWriteDeadlineLocked while sending, record stopCause on
-//     streams not already evicted, clear their map, and invoke cancellation
+//     Transaction streams, whereas *consumeState, *cloneState, and *watchState
+//     leave accepted so Stop skips them.
+//   - consumes, clones, and watches each close at most once in EndConsumes,
+//     EndClones, and EndWatches (guarded by consumesDone, clonesDone, and
+//     watchesDone). consumeReqs holds every active *consumeState registered
+//     before EndConsumes, cloneReqs holds every active *cloneState registered
+//     before EndClones, and watchReqs holds every active *watchState
+//     registered before EndWatches. Each end helper closes its channel,
+//     expires read deadlines, arms bounded future write deadlines via
+//     Stream.armWriteDeadlineLocked while sending, records stopCause on
+//     streams not already evicted, clears its map, and invokes cancellation
 //     callbacks after releasing mu.
 //   - request.done becomes true under mu in remove before ServeHTTP returns.
-//     Stream.Evict, AttachConsume, and AttachClone skip ResponseController
-//     deadline calls once request.done is true so HTTP/2 never dereferences a
-//     cleared writer state and HTTP/1.1 never touches a reused connection.
+//     Stream.Evict, AttachConsume, AttachClone, and AttachWatch skip
+//     ResponseController deadline calls once request.done is true so HTTP/2
+//     never dereferences a cleared writer state and HTTP/1.1 never touches a
+//     reused connection.
 //   - Stream.Evict records the first non-nil eviction error monotonically
 //     under mu, expires the stream read deadline immediately, arms a bounded
 //     future write deadline of EvictWriteGrace via armWriteDeadlineLocked
@@ -36,15 +40,16 @@
 //     tightens writeDeadline if an earlier deadline is requested (for example
 //     Evict tightening a longer send timeout down to EvictWriteGrace) and
 //     never loosens an already-armed deadline or passes a past deadline.
-//   - Stream.kind holds the sealed *txState, *consumeState, or *cloneState
-//     variant, keeping stopCause solely on *consumeState and *cloneState.
-//     Stream.BeginSend (and BeginSendWithTimeout) refuses to start a send after
-//     eviction (or after EndConsumes/EndClones for the matching stream kind)
-//     without setting sending or setting a write deadline. Stream.EndSend
-//     clears sending; when sendErr is nil and a write deadline was armed while
-//     sending was true, EndSend clears the write deadline so trailing gRPC
-//     status frames are delivered cleanly, whereas a non-nil sendErr leaves
-//     the write deadline armed so stalled HTTP/2 DATA bytes still unblock.
+//   - Stream.kind holds the sealed *txState, *consumeState, *cloneState, or
+//     *watchState variant, keeping stopCause solely on *consumeState,
+//     *cloneState, and *watchState. Stream.BeginSend (and BeginSendWithTimeout)
+//     refuses to start a send after eviction (or after EndConsumes, EndClones,
+//     or EndWatches for the matching stream kind) without setting sending or
+//     setting a write deadline. Stream.EndSend clears sending; when sendErr is
+//     nil and a write deadline was armed while sending was true, EndSend
+//     clears the write deadline so trailing gRPC status frames are delivered
+//     cleanly, whereas a non-nil sendErr leaves the write deadline armed so
+//     stalled HTTP/2 DATA bytes still unblock.
 package conns
 
 import (
@@ -60,15 +65,15 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 )
 
-// Conns tracks HTTP connections, active non-Consume/non-Clone requests, active
-// Consume streams, and active Clone streams. Its methods are safe for
-// concurrent use.
+// Conns tracks HTTP connections, active non-Consume/non-Clone/non-Watch
+// requests, active Consume streams, active Clone streams, and active Watch
+// streams. Its methods are safe for concurrent use.
 type Conns struct {
 	mu   sync.Mutex
 	now  func() time.Time
 	open map[net.Conn]*connection
 	// accepted counts the requests in progress that came before Stop,
-	// except Consume and Clone streams.
+	// except Consume, Clone, and Watch streams.
 	accepted int
 	// ended is nil before Stop, and is closed when accepted reaches 0 after
 	// Stop.
@@ -83,6 +88,11 @@ type Conns struct {
 	clones     chan struct{}
 	clonesDone bool
 	cloneReqs  map[*request]*cloneState
+	// watches is closed when the server ends Watch streams, and
+	// watchReqs holds active Watch streams registered before EndWatches.
+	watches     chan struct{}
+	watchesDone bool
+	watchReqs   map[*request]*watchState
 }
 
 // connection is a connection of the HTTP server.
@@ -108,19 +118,19 @@ type refusedState struct{}
 func (refusedState) isRequestState() {}
 
 // streamKind is the sealed kind of a Stream, implemented only by *txState,
-// *consumeState, and *cloneState.
+// *consumeState, *cloneState, and *watchState.
 type streamKind interface {
 	isStreamKind()
-	stopErr(consumesDone, clonesDone bool) error
+	stopErr(consumesDone, clonesDone, watchesDone bool) error
 }
 
 type txState struct {
 	stream *Stream
 }
 
-func (*txState) isRequestState()          {}
-func (*txState) isStreamKind()            {}
-func (*txState) stopErr(bool, bool) error { return nil }
+func (*txState) isRequestState()                {}
+func (*txState) isStreamKind()                  {}
+func (*txState) stopErr(bool, bool, bool) error { return nil }
 
 type stopGroupState struct {
 	stream    *Stream
@@ -140,7 +150,7 @@ type consumeState struct {
 func (*consumeState) isRequestState()              {}
 func (*consumeState) isStreamKind()                {}
 func (s *consumeState) stopGroup() *stopGroupState { return &s.stopGroupState }
-func (s *consumeState) stopErr(consumesDone, _ bool) error {
+func (s *consumeState) stopErr(consumesDone, _, _ bool) error {
 	if consumesDone {
 		return s.stopCause
 	}
@@ -154,16 +164,30 @@ type cloneState struct {
 func (*cloneState) isRequestState()              {}
 func (*cloneState) isStreamKind()                {}
 func (s *cloneState) stopGroup() *stopGroupState { return &s.stopGroupState }
-func (s *cloneState) stopErr(_, clonesDone bool) error {
+func (s *cloneState) stopErr(_, clonesDone, _ bool) error {
 	if clonesDone {
 		return s.stopCause
 	}
 	return nil
 }
 
-// Stream tracks one Transaction, Consume, or Clone stream for deadline-backed
-// eviction and monotonic error reporting. All fields are unexported and guarded
-// by cs.mu.
+type watchState struct {
+	stopGroupState
+}
+
+func (*watchState) isRequestState()              {}
+func (*watchState) isStreamKind()                {}
+func (s *watchState) stopGroup() *stopGroupState { return &s.stopGroupState }
+func (s *watchState) stopErr(_, _, watchesDone bool) error {
+	if watchesDone {
+		return s.stopCause
+	}
+	return nil
+}
+
+// Stream tracks one Transaction, Consume, Clone, or Watch stream for
+// deadline-backed eviction and monotonic error reporting. All fields are
+// unexported and guarded by cs.mu.
 type Stream struct {
 	cs            *Conns
 	req           *request
@@ -244,9 +268,9 @@ func (s *Stream) EvictErr() error {
 }
 
 // BeginSend marks s as entering stream.Send. If s was already evicted (or
-// EndConsumes/EndClones has already run for the matching stream kind),
-// BeginSend returns that error without marking s sending or expiring its write
-// deadline.
+// EndConsumes, EndClones, or EndWatches has already run for the matching
+// stream kind), BeginSend returns that error without marking s sending or
+// expiring its write deadline.
 func (s *Stream) BeginSend() error {
 	return s.BeginSendWithTimeout(0)
 }
@@ -260,7 +284,7 @@ func (s *Stream) BeginSendWithTimeout(timeout time.Duration) error {
 	if s.evictErr != nil {
 		return s.evictErr
 	}
-	if err := s.kind.stopErr(s.cs.consumesDone, s.cs.clonesDone); err != nil {
+	if err := s.kind.stopErr(s.cs.consumesDone, s.cs.clonesDone, s.cs.watchesDone); err != nil {
 		return err
 	}
 	s.sending = true
@@ -323,6 +347,8 @@ func New(now func() time.Time) *Conns {
 		consumeReqs: map[*request]*consumeState{},
 		clones:      make(chan struct{}),
 		cloneReqs:   map[*request]*cloneState{},
+		watches:     make(chan struct{}),
+		watchReqs:   map[*request]*watchState{},
 	}
 }
 
@@ -387,10 +413,11 @@ func (cs *Conns) remove(c net.Conn, req *request) {
 		if cs.accepted == 0 && cs.ended != nil {
 			close(cs.ended)
 		}
-	case refusedState, *consumeState, *cloneState:
+	case refusedState, *consumeState, *cloneState, *watchState:
 	}
 	delete(cs.consumeReqs, req)
 	delete(cs.cloneReqs, req)
+	delete(cs.watchReqs, req)
 	if cn, ok := cs.open[c]; ok {
 		delete(cn.requests, req)
 	}
@@ -501,6 +528,18 @@ func (cs *Conns) AttachClone(ctx context.Context, stopCause error) (cloneCtx con
 	})
 }
 
+// AttachWatch records that the request of ctx is a Watch stream: Stop does
+// not wait for it, and EndWatches ends it immediately when shutdown begins.
+// A late attach after EndWatches returns a canceled watchCtx and nil
+// stopCause error; stream.EvictErr and BeginSend report stopCause, and
+// deadlineErr reports any failure expiring the request read deadline.
+func (cs *Conns) AttachWatch(ctx context.Context, stopCause error) (watchCtx context.Context, stream *Stream, stopped <-chan struct{}, deadlineErr error) {
+	sst := &watchState{stopCause: stopCause}
+	return cs.attachStoppable(ctx, sst, cs.watches, &cs.watchesDone, "end the reads of a late stream of Watch", func(req *request) {
+		cs.watchReqs[req] = sst
+	})
+}
+
 type pendingStop struct {
 	req   *request
 	state *stopGroupState
@@ -570,6 +609,19 @@ func (cs *Conns) EndClones() error {
 			out = append(out, pendingStop{req: req, state: &st.stopGroupState})
 		}
 		clear(cs.cloneReqs)
+		return out
+	})
+}
+
+// EndWatches ends active Watch streams immediately, expiring reads and
+// tightening any active Send write deadline to EvictWriteGrace.
+func (cs *Conns) EndWatches() error {
+	return cs.endStoppable(&cs.watchesDone, cs.watches, "end the reads of a stream of Watch", "end the writes of a stream of Watch", func() []pendingStop {
+		out := make([]pendingStop, 0, len(cs.watchReqs))
+		for req, st := range cs.watchReqs {
+			out = append(out, pendingStop{req: req, state: &st.stopGroupState})
+		}
+		clear(cs.watchReqs)
 		return out
 	})
 }

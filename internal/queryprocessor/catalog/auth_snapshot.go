@@ -175,18 +175,39 @@ type grantTenantName struct {
 	object types.ValidName
 }
 
+func targetKindOf(k ObjectKind) (authz.TargetKind, bool) {
+	switch k {
+	case KindTable:
+		return authz.TargetKindTable, true
+	case KindStream:
+		return authz.TargetKindStream, true
+	case KindQueue:
+		return authz.TargetKindQueue, true
+	case KindConsumer:
+		return authz.TargetKindConsumer, true
+	case KindSchedule:
+		return authz.TargetKindSchedule, true
+	case KindNamespace, KindType:
+		return authz.TargetKindUnspecified, false
+	}
+	return authz.TargetKindUnspecified, false
+}
+
 // AuthSnapshot is an immutable point-in-time auth catalog snapshot loaded from
-// keys 0x0d..0x11. It implements authz.Snapshot on value receivers.
+// keys 0x0d..0x11 and the namespace name index (0x09). It implements
+// authz.Snapshot on value receivers.
 type AuthSnapshot struct {
-	authEnabled     bool
-	roles           map[authz.RoleName]RoleRecord
-	grants          map[grantLookupKey]struct{}
-	tokensByID      map[ids.ObjectID]authz.TokenEntry
-	tokenIDByHash   map[authz.TokenDigest]ids.ObjectID
-	issuersByID     map[ids.ObjectID]authz.IssuerEntry
-	issuersByClaim  map[string][]authz.IssuerEntry
-	issuers         []authz.IssuerEntry
-	tenantTypeNames map[ids.TenantTypeID]grantTenantName
+	authEnabled      bool
+	roles            map[authz.RoleName]RoleRecord
+	grants           map[grantLookupKey]struct{}
+	tokensByID       map[ids.ObjectID]authz.TokenEntry
+	tokenIDByHash    map[authz.TokenDigest]ids.ObjectID
+	issuersByID      map[ids.ObjectID]authz.IssuerEntry
+	issuersByClaim   map[string][]authz.IssuerEntry
+	issuers          []authz.IssuerEntry
+	tenantTypeNames  map[ids.TenantTypeID]grantTenantName
+	schemaNames      map[ids.ObjectID]types.ValidName
+	objectIdentities map[ids.ObjectID]authz.CatalogObjectIdentity
 }
 
 // WithAuthEnabled returns a shallow copy of s whose AuthEnabled reports enabled.
@@ -305,9 +326,10 @@ func LoadAuthSnapshot(scan Scan) (AuthSnapshot, error) {
 		tenantNames  map[ids.TenantTypeID]grantTenantName
 		tenantByName map[grantTenantName]ids.TenantTypeID
 		baseKinds    map[ids.TenantTypeID]types.Kind
+		wanted       map[ObjectID]bool
 	)
 	if hasTenantTypeGrant || hasTenantTypeIssuer {
-		wanted := map[ObjectID]bool{}
+		wanted = map[ObjectID]bool{}
 		if hasTenantTypeIssuer {
 			baseKinds = map[ids.TenantTypeID]types.Kind{}
 			dspan := keyspace.DescriptorSpan()
@@ -347,16 +369,21 @@ func LoadAuthSnapshot(scan Scan) (AuthSnapshot, error) {
 		if hasTenantTypeIssuer {
 			tenantByName = make(map[grantTenantName]ids.TenantTypeID, len(wanted))
 		}
-		if err := scan.Names(NoNamespace, func(ns string, target NameTarget) error {
-			if target.Kind != KindNamespace {
-				return nil
-			}
-			sn, err := types.ParseName("schema", ns)
-			if err != nil {
-				return err
-			}
-			return scan.Names(target.ID, func(name string, t NameTarget) error {
-				if t.Kind == KindType && wanted[t.ID] {
+	}
+	schemaNames := map[ids.ObjectID]types.ValidName{}
+	objectIdentities := map[ids.ObjectID]authz.CatalogObjectIdentity{}
+	if err := scan.Names(NoNamespace, func(ns string, target NameTarget) error {
+		if target.Kind != KindNamespace {
+			return nil
+		}
+		sn, err := types.ParseName("schema", ns)
+		if err != nil {
+			return err
+		}
+		schemaNames[target.ID] = sn
+		return scan.Names(target.ID, func(name string, t NameTarget) error {
+			if t.Kind == KindType {
+				if wanted[t.ID] {
 					on, err := types.ParseName("object", name)
 					if err != nil {
 						return err
@@ -369,10 +396,25 @@ func LoadAuthSnapshot(scan Scan) (AuthSnapshot, error) {
 					}
 				}
 				return nil
-			})
-		}); err != nil {
-			return AuthSnapshot{}, err
-		}
+			}
+			tk, ok := targetKindOf(t.Kind)
+			if !ok {
+				return nil
+			}
+			on, err := types.ParseName("object", name)
+			if err != nil {
+				return err
+			}
+			objectIdentities[t.ID] = authz.CatalogObjectIdentity{
+				SchemaID: target.ID,
+				Schema:   sn,
+				Name:     on,
+				Kind:     tk,
+			}
+			return nil
+		})
+	}); err != nil {
+		return AuthSnapshot{}, err
 	}
 
 	slices.SortFunc(rawIssuers, func(a, b rawIssuer) int {
@@ -421,14 +463,16 @@ func LoadAuthSnapshot(scan Scan) (AuthSnapshot, error) {
 	}
 
 	return AuthSnapshot{
-		roles:           roles,
-		grants:          grants,
-		tokensByID:      tokensByID,
-		tokenIDByHash:   tokenIDByHash,
-		issuersByID:     issuersByID,
-		issuersByClaim:  issuersByClaim,
-		issuers:         issuers,
-		tenantTypeNames: tenantNames,
+		roles:            roles,
+		grants:           grants,
+		tokensByID:       tokensByID,
+		tokenIDByHash:    tokenIDByHash,
+		issuersByID:      issuersByID,
+		issuersByClaim:   issuersByClaim,
+		issuers:          issuers,
+		tenantTypeNames:  tenantNames,
+		schemaNames:      schemaNames,
+		objectIdentities: objectIdentities,
 	}, nil
 }
 
@@ -486,6 +530,29 @@ func (s AuthSnapshot) IssuersByClaim(iss string) []authz.IssuerEntry {
 // ID.
 func (s AuthSnapshot) Issuers() []authz.IssuerEntry {
 	return cloneIssuerEntries(s.issuers)
+}
+
+// SchemaName returns the current name of namespace id in this snapshot.
+func (s AuthSnapshot) SchemaName(id ids.ObjectID) (types.ValidName, bool) {
+	name, ok := s.schemaNames[id]
+	return name, ok
+}
+
+// SchemaTargetByID returns the PrivilegeTarget for namespace id in this
+// snapshot.
+func (s AuthSnapshot) SchemaTargetByID(id ids.ObjectID) (authz.PrivilegeTarget, bool) {
+	name, ok := s.schemaNames[id]
+	if !ok {
+		return authz.PrivilegeTarget{}, false
+	}
+	return authz.SchemaTarget(name), true
+}
+
+// ObjectIdentityByID returns the current schema, name, and kind of catalog
+// object id in this snapshot.
+func (s AuthSnapshot) ObjectIdentityByID(id ids.ObjectID) (authz.CatalogObjectIdentity, bool) {
+	ident, ok := s.objectIdentities[id]
+	return ident, ok
 }
 
 // ExpandRoles returns the sorted deduplicated effective role closure for direct.

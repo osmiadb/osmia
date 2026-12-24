@@ -39,6 +39,12 @@ func (s stubSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName {
 	return direct
 }
 func (s stubSnapshot) HasPrivilege([]authz.RoleName, authz.RequiredPrivilege) bool { return false }
+func (stubSnapshot) SchemaTargetByID(ids.ObjectID) (authz.PrivilegeTarget, bool) {
+	return authz.PrivilegeTarget{}, false
+}
+func (stubSnapshot) ObjectIdentityByID(ids.ObjectID) (authz.CatalogObjectIdentity, bool) {
+	return authz.CatalogObjectIdentity{}, false
+}
 
 func TestRegistryDeduplicatesAndAllowsReentrantNotify(t *testing.T) {
 	r := New()

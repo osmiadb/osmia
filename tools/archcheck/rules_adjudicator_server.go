@@ -93,6 +93,9 @@ var adjudicatorServerComponents = map[string]Component{
 			"queryprocessor/auth",
 			"queryprocessor/authz",
 		},
+		MayTestUse: []string{
+			"queryprocessor/types",
+		},
 	},
 	"server/internal/tlsreload": {},
 	"server/boot": {

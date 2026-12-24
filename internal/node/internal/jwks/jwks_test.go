@@ -64,6 +64,12 @@ func (stubSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName { retu
 func (stubSnapshot) HasPrivilege([]authz.RoleName, authz.RequiredPrivilege) bool {
 	return false
 }
+func (stubSnapshot) SchemaTargetByID(ids.ObjectID) (authz.PrivilegeTarget, bool) {
+	return authz.PrivilegeTarget{}, false
+}
+func (stubSnapshot) ObjectIdentityByID(ids.ObjectID) (authz.CatalogObjectIdentity, bool) {
+	return authz.CatalogObjectIdentity{}, false
+}
 
 type syncBuffer struct {
 	mu  sync.Mutex

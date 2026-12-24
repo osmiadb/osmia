@@ -129,6 +129,12 @@ func (s stubAuthSnap) ExpandRoles(direct []authz.RoleName) []authz.RoleName {
 	return out
 }
 func (s stubAuthSnap) HasPrivilege([]authz.RoleName, authz.RequiredPrivilege) bool { return false }
+func (stubAuthSnap) SchemaTargetByID(ids.ObjectID) (authz.PrivilegeTarget, bool) {
+	return authz.PrivilegeTarget{}, false
+}
+func (stubAuthSnap) ObjectIdentityByID(ids.ObjectID) (authz.CatalogObjectIdentity, bool) {
+	return authz.CatalogObjectIdentity{}, false
+}
 
 func makeTestToken(t *testing.T, id ids.ObjectID, name string, role authz.RoleName, exp opt.Val[time.Time]) (raw string, entry authz.TokenEntry) {
 	t.Helper()

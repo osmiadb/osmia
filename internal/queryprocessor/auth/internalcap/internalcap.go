@@ -54,6 +54,12 @@ func (loopbackSnapshot) ExpandRoles(direct []authz.RoleName) []authz.RoleName { 
 func (loopbackSnapshot) HasPrivilege(roles []authz.RoleName, _ authz.RequiredPrivilege) bool {
 	return slices.Contains(roles, authz.RoleAdmin())
 }
+func (loopbackSnapshot) SchemaTargetByID(ids.ObjectID) (authz.PrivilegeTarget, bool) {
+	return authz.PrivilegeTarget{}, false
+}
+func (loopbackSnapshot) ObjectIdentityByID(ids.ObjectID) (authz.CatalogObjectIdentity, bool) {
+	return authz.CatalogObjectIdentity{}, false
+}
 
 // LoopbackPrincipal returns an unbound admin principal for unauthenticated
 // loopback and internal execution paths.

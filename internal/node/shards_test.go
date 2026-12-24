@@ -34,6 +34,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -998,8 +999,12 @@ func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
 				var aloneEntered atomic.Bool
 				var ddl2LSN atomic.Uint64
 				w2 := testworkers.Start(1, func(int) error {
-					catKey := append(bytes.Clone(keys.Name.Tag()), []byte("\x00public\x00probe_ddl2")...)
-					muts := []logentry.Mutation{logentry.TablePut{Key: catKey, Value: []byte("v")}}
+					catKey := catalog.NameKey(catalog.PublicID, "probe_ddl2")
+					catVal, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindTable, ID: 999999})
+					if err != nil {
+						return err
+					}
+					muts := []logentry.Mutation{logentry.TablePut{Key: catKey, Value: catVal}}
 					writes := []commitrequest.Range{commitrequest.Point(catKey)}
 					if mode == "alone" || mode == "stop_waiting" {
 						alone, err := n.metaAdj.Alone(t.Context())

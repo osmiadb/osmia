@@ -7,8 +7,9 @@
 //
 //   - Zero values of Scope, Credential, Principal, RoleName, TokenName,
 //     IssuerName, IssuerClaim, Audience, ClaimKey, JWKSURL, Subject,
-//     AuditSubject, PrivilegeTarget, and SysviewMode represent missing or
-//     invalid values and fail closed in every authorization check.
+//     AuditSubject, PrivilegeTarget, TargetKind, CatalogObjectIdentity, and
+//     SysviewMode represent missing or invalid values and fail closed in every
+//     authorization check.
 //   - RoleName, TokenName, and IssuerName implement dberr.Named. Their s
 //     fields are unexported and populated only by ParseRoleName,
 //     ParseTokenName, ParseIssuerName, or the built-in role constructors, all
@@ -924,6 +925,62 @@ type SysviewRequirement struct {
 	Mode     SysviewMode
 }
 
+// TargetKind identifies the kind of a schema-scoped catalog object recorded in
+// a Snapshot for object-ID privilege lookups.
+type TargetKind uint8
+
+const (
+	TargetKindUnspecified TargetKind = iota
+	TargetKindTable
+	TargetKindStream
+	TargetKindQueue
+	TargetKindConsumer
+	TargetKindSchedule
+)
+
+// Valid reports whether k is a defined schema-scoped object target kind.
+func (k TargetKind) Valid() bool {
+	return k >= TargetKindTable && k <= TargetKindSchedule
+}
+
+// Target returns the PrivilegeTarget for schema.name with kind k, or the zero
+// PrivilegeTarget when k, schema, or name is invalid.
+func (k TargetKind) Target(schema, name types.ValidName) PrivilegeTarget {
+	switch k {
+	case TargetKindTable:
+		return TableTarget(schema, name)
+	case TargetKindStream:
+		return StreamTarget(schema, name)
+	case TargetKindQueue:
+		return QueueTarget(schema, name)
+	case TargetKindConsumer:
+		return ConsumerTarget(schema, name)
+	case TargetKindSchedule:
+		return ScheduleTarget(schema, name)
+	case TargetKindUnspecified:
+	}
+	return PrivilegeTarget{}
+}
+
+// CatalogObjectIdentity identifies a surviving schema-scoped catalog object
+// within an auth Snapshot.
+type CatalogObjectIdentity struct {
+	SchemaID ids.ObjectID
+	Schema   types.ValidName
+	Name     types.ValidName
+	Kind     TargetKind
+}
+
+// PrivilegeTarget converts id into its corresponding PrivilegeTarget, or
+// returns the zero PrivilegeTarget when SchemaID, Kind, Schema, or Name is
+// invalid.
+func (id CatalogObjectIdentity) PrivilegeTarget() PrivilegeTarget {
+	if id.SchemaID == 0 {
+		return PrivilegeTarget{}
+	}
+	return id.Kind.Target(id.Schema, id.Name)
+}
+
 // Snapshot provides read-only auth catalog lookups at a point in time.
 type Snapshot interface {
 	AuthEnabled() bool
@@ -936,6 +993,12 @@ type Snapshot interface {
 	// HasPrivilege reports whether the effective roles hold req.
 	// Callers pass the role slice already expanded by ExpandRoles.
 	HasPrivilege(roles []RoleName, req RequiredPrivilege) bool
+	// SchemaTargetByID returns the PrivilegeTarget for namespace id if it
+	// exists in this snapshot.
+	SchemaTargetByID(id ids.ObjectID) (PrivilegeTarget, bool)
+	// ObjectIdentityByID returns the current schema, name, and kind of catalog
+	// object id if it exists in this snapshot.
+	ObjectIdentityByID(id ids.ObjectID) (CatalogObjectIdentity, bool)
 }
 
 // CatalogObserver receives notifications when auth-relevant catalog state commits.

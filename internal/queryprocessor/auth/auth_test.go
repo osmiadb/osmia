@@ -110,6 +110,14 @@ func (s memSnapshot) HasPrivilege(roles []authz.RoleName, req authz.RequiredPriv
 	return false
 }
 
+func (memSnapshot) SchemaTargetByID(ids.ObjectID) (authz.PrivilegeTarget, bool) {
+	return authz.PrivilegeTarget{}, false
+}
+
+func (memSnapshot) ObjectIdentityByID(ids.ObjectID) (authz.CatalogObjectIdentity, bool) {
+	return authz.CatalogObjectIdentity{}, false
+}
+
 type mismatchDigestSnapshot struct {
 	memSnapshot
 	returned authz.TokenEntry
@@ -1940,4 +1948,29 @@ func TestAuthorizeClone(t *testing.T) {
 			t.Fatalf("AuthorizeClone(%s) = %v, want PERMISSION_DENIED", role.String(), err)
 		}
 	}
+}
+
+func TestLivePrincipalSnapshot(t *testing.T) {
+	if (LivePrincipal{}).Snapshot() != nil {
+		t.Fatal("zero LivePrincipal.Snapshot() must be nil")
+	}
+	if (LivePrincipal{p: authz.Principal{}, snap: memSnapshot{}}).Snapshot() != nil {
+		t.Fatal("unverified LivePrincipal.Snapshot() must be nil")
+	}
+	lp := mustLive(t, loopbackPrincipalForTest(t), time.Time{}, memSnapshot{enabled: false})
+	if lp.Snapshot() == nil {
+		t.Fatal("verified LivePrincipal.Snapshot() returned nil")
+	}
+}
+
+func loopbackPrincipalForTest(t *testing.T) authz.Principal {
+	t.Helper()
+	p, err := authz.NewPrincipal(authz.PrincipalSpec{
+		Scope: authz.UnboundScope(),
+		Roles: []authz.RoleName{authz.RoleAdmin()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
 }

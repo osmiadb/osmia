@@ -76,6 +76,12 @@ func (s fakeAuthSnap) HasPrivilege(roles []authz.RoleName, req authz.RequiredPri
 	}
 	return false
 }
+func (fakeAuthSnap) SchemaTargetByID(ids.ObjectID) (authz.PrivilegeTarget, bool) {
+	return authz.PrivilegeTarget{}, false
+}
+func (fakeAuthSnap) ObjectIdentityByID(ids.ObjectID) (authz.CatalogObjectIdentity, bool) {
+	return authz.CatalogObjectIdentity{}, false
+}
 
 func makeAuthPrincipal(t *testing.T, id ids.ObjectID, name string, role authz.RoleName, exp opt.Val[time.Time]) (authz.Principal, authz.TokenEntry) {
 	t.Helper()

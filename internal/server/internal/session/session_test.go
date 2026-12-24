@@ -16,15 +16,20 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 type stubSnap struct {
-	enabled bool
-	tokens  map[ids.ObjectID]authz.TokenEntry
-	issuers map[ids.ObjectID]authz.IssuerEntry
-	admins  map[authz.RoleName]bool
-	noRole  bool
+	enabled     bool
+	tokens      map[ids.ObjectID]authz.TokenEntry
+	issuers     map[ids.ObjectID]authz.IssuerEntry
+	admins      map[authz.RoleName]bool
+	noRole      bool
+	schemas     map[ids.ObjectID]authz.PrivilegeTarget
+	objects     map[ids.ObjectID]authz.CatalogObjectIdentity
+	grants      map[authz.RequiredPrivilege]bool
+	lookupCalls *int
 }
 
 func (s stubSnap) AuthEnabled() bool { return s.enabled }
@@ -72,7 +77,26 @@ func (s stubSnap) ExpandRoles(direct []authz.RoleName) []authz.RoleName {
 	}
 	return out
 }
-func (s stubSnap) HasPrivilege([]authz.RoleName, authz.RequiredPrivilege) bool { return false }
+func (s stubSnap) HasPrivilege(_ []authz.RoleName, req authz.RequiredPrivilege) bool {
+	if s.lookupCalls != nil {
+		*s.lookupCalls++
+	}
+	return s.grants[req]
+}
+func (s stubSnap) SchemaTargetByID(id ids.ObjectID) (authz.PrivilegeTarget, bool) {
+	if s.lookupCalls != nil {
+		*s.lookupCalls++
+	}
+	target, ok := s.schemas[id]
+	return target, ok
+}
+func (s stubSnap) ObjectIdentityByID(id ids.ObjectID) (authz.CatalogObjectIdentity, bool) {
+	if s.lookupCalls != nil {
+		*s.lookupCalls++
+	}
+	ident, ok := s.objects[id]
+	return ident, ok
+}
 
 func makePrincipal(t *testing.T, id ids.ObjectID, name string, gen authz.TokenGeneration, role authz.RoleName, exp opt.Val[time.Time]) (authz.Principal, authz.TokenEntry) {
 	t.Helper()
@@ -598,5 +622,230 @@ func TestStreamCloneEvictionOnRevokeAndRoleLoss(t *testing.T) {
 	}
 	if r.activeCount() != 0 {
 		t.Fatalf("activeCount = %d, want 0", r.activeCount())
+	}
+}
+
+func TestStreamWatchExpiryUnderBackgroundExecutor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := backgroundtest.New(t, clk)
+		now := clk.Now()
+		exp := now.Add(3 * time.Minute)
+		p, te := makePrincipal(t, 99, "watch_exp", 1, authz.RoleReadAll(), opt.Some(exp))
+
+		r := New(clk)
+		r.SeedSnapshot(stubSnap{enabled: true, tokens: map[ids.ObjectID]authz.TokenEntry{99: te}})
+		r.Start(ex, func(err error) { t.Errorf("unexpected task failure: %v", err) })
+		defer func() {
+			if err := r.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}()
+
+		var evicted error
+		unreg, err := r.RegisterStream(StreamWatch, p, now, func(e error) { evicted = e }, nil)
+		if err != nil {
+			t.Fatalf("RegisterStream(StreamWatch): %v", err)
+		}
+		defer unreg()
+
+		backgroundtest.RunFor(t, ex, clk, 3*time.Minute-time.Nanosecond)
+		if evicted != nil {
+			t.Fatalf("StreamWatch evicted before expiry: %v", evicted)
+		}
+		backgroundtest.RunFor(t, ex, clk, time.Nanosecond)
+		assertDBReason(t, evicted, reasons.Unauthenticated)
+		af, ok := errors.AsType[*auth.AuthFailureError](evicted)
+		if !ok || af.Cause != authfailures.TokenExpired {
+			t.Fatalf("evicted = %v, want TokenExpired", evicted)
+		}
+		if r.activeCount() != 0 {
+			t.Fatalf("activeCount = %d, want 0", r.activeCount())
+		}
+	})
+}
+
+func TestStreamWatchOnCatalogApplied10000RechecksInMemory(t *testing.T) {
+	const (
+		totalStreams                  = 10_000
+		nsID         ids.ObjectID     = 2
+		ttID         ids.TenantTypeID = 50
+		objKeep      ids.ObjectID     = 10
+		objDrop      ids.ObjectID     = 11
+		objRenameBad ids.ObjectID     = 12
+		objRenameOK  ids.ObjectID     = 13
+		objRevoke    ids.ObjectID     = 14
+		objTenant    ids.ObjectID     = 15
+	)
+	mustName := func(kind dberr.ConstMsg, s string) types.ValidName {
+		t.Helper()
+		vn, err := types.ParseName(kind, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return vn
+	}
+	schemaName := mustName("schema", "billing")
+	mustIdent := func(name string) authz.CatalogObjectIdentity {
+		t.Helper()
+		return authz.CatalogObjectIdentity{
+			SchemaID: nsID,
+			Schema:   schemaName,
+			Name:     mustName("table", name),
+			Kind:     authz.TargetKindTable,
+		}
+	}
+	identKeep := mustIdent("keep")
+	identDrop := mustIdent("dropped")
+	identOldBad := mustIdent("rename_bad_old")
+	identNewBad := mustIdent("rename_bad_new")
+	identOldOK := mustIdent("rename_ok_old")
+	identNewOK := mustIdent("rename_ok_new")
+	identRevoke := mustIdent("revoked")
+	identTenant := mustIdent("scoped")
+	schemaTarget := authz.SchemaTarget(identKeep.Schema)
+
+	selReq := func(id authz.CatalogObjectIdentity) authz.RequiredPrivilege {
+		return authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: id.PrivilegeTarget()}
+	}
+	anyTenantReq := authz.RequiredPrivilege{Privilege: authz.PrivAnyTenant, Target: authz.TenantTypeTarget(ttID)}
+
+	objectsV1 := map[ids.ObjectID]authz.CatalogObjectIdentity{
+		objKeep:      identKeep,
+		objDrop:      identDrop,
+		objRenameBad: identOldBad,
+		objRenameOK:  identOldOK,
+		objRevoke:    identRevoke,
+		objTenant:    identTenant,
+	}
+	grantsV1 := map[authz.RequiredPrivilege]bool{
+		selReq(identKeep):   true,
+		selReq(identDrop):   true,
+		selReq(identOldBad): true,
+		selReq(identOldOK):  true,
+		selReq(identRevoke): true,
+		selReq(identTenant): true,
+		anyTenantReq:        true,
+	}
+	objectsV2 := map[ids.ObjectID]authz.CatalogObjectIdentity{
+		objKeep:      identKeep,
+		objRenameBad: identNewBad,
+		objRenameOK:  identNewOK,
+		objRevoke:    identRevoke,
+		objTenant:    identTenant,
+	}
+	grantsV2 := map[authz.RequiredPrivilege]bool{
+		selReq(identKeep):   true,
+		selReq(identNewOK):  true,
+		selReq(identTenant): true,
+	}
+
+	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	p, te := makePrincipal(t, 1, "watch_tok", 1, authz.RoleReadAll(), opt.None[time.Time]())
+
+	var lookupsV1, lookupsV2 int
+	snapV1 := stubSnap{
+		enabled:     true,
+		tokens:      map[ids.ObjectID]authz.TokenEntry{1: te},
+		schemas:     map[ids.ObjectID]authz.PrivilegeTarget{nsID: schemaTarget},
+		objects:     objectsV1,
+		grants:      grantsV1,
+		lookupCalls: &lookupsV1,
+	}
+	snapV2 := stubSnap{
+		enabled:     true,
+		tokens:      map[ids.ObjectID]authz.TokenEntry{1: te},
+		schemas:     map[ids.ObjectID]authz.PrivilegeTarget{nsID: schemaTarget},
+		objects:     objectsV2,
+		grants:      grantsV2,
+		lookupCalls: &lookupsV2,
+	}
+
+	r := New(clock.Real{})
+	r.SeedSnapshot(snapV1)
+
+	if _, err := r.RegisterStream(StreamKind(99), p, now, nil, nil); err == nil {
+		t.Fatal("RegisterStream accepted unknown StreamKind")
+	} else {
+		assertDBReason(t, err, reasons.Internal)
+	}
+
+	watchRecheck := func(objID ids.ObjectID, checkAnyTenant bool) func(auth.LivePrincipal) error {
+		return func(lp auth.LivePrincipal) error {
+			snap := lp.Snapshot()
+			if snap == nil {
+				return dberr.New(reasons.PermissionDenied, "missing auth snapshot")
+			}
+			ident, ok := snap.ObjectIdentityByID(objID)
+			if !ok {
+				return dberr.New(reasons.PermissionDenied, "watched object dropped")
+			}
+			if _, ok := snap.SchemaTargetByID(ident.SchemaID); !ok {
+				return dberr.New(reasons.PermissionDenied, "watched schema dropped")
+			}
+			req := authz.RequiredPrivilege{Privilege: authz.PrivSelect, Target: ident.PrivilegeTarget()}
+			if !snap.HasPrivilege(lp.ExpandedRoles(), req) {
+				return dberr.New(reasons.PermissionDenied, "SELECT revoked")
+			}
+			if checkAnyTenant && !snap.HasPrivilege(lp.ExpandedRoles(), anyTenantReq) {
+				return dberr.New(reasons.PermissionDenied, "ANY TENANT revoked")
+			}
+			return nil
+		}
+	}
+
+	evicted := make([]error, totalStreams)
+	unregs := make([]func(), totalStreams)
+	for i := range totalStreams {
+		objID := objKeep
+		checkTenant := false
+		switch i {
+		case 0:
+			objID = objDrop
+		case 1:
+			objID = objRenameBad
+		case 2:
+			objID = objRevoke
+		case 3:
+			objID = objTenant
+			checkTenant = true
+		case 4:
+			objID = objRenameOK
+		}
+		unreg, err := r.RegisterStream(StreamWatch, p, now, func(e error) { evicted[i] = e }, watchRecheck(objID, checkTenant))
+		if err != nil {
+			t.Fatalf("RegisterStream(%d): %v", i, err)
+		}
+		unregs[i] = unreg
+	}
+	defer func() {
+		for _, u := range unregs {
+			u()
+		}
+	}()
+
+	if got := r.activeCount(); got != totalStreams {
+		t.Fatalf("activeCount before OnCatalogApplied = %d, want %d", got, totalStreams)
+	}
+
+	r.OnCatalogApplied(snapV2, 2, now)
+
+	// Streams 0..3 must be evicted; streams 4..9999 must survive.
+	for i := range 4 {
+		assertDBReason(t, evicted[i], reasons.PermissionDenied)
+	}
+	for i := 4; i < totalStreams; i++ {
+		if evicted[i] != nil {
+			t.Fatalf("stream %d unexpectedly evicted: %v", i, evicted[i])
+		}
+	}
+	if got := r.activeCount(); got != totalStreams-4 {
+		t.Fatalf("activeCount after OnCatalogApplied = %d, want %d", got, totalStreams-4)
+	}
+	// Stream 0 stopped at ObjectIdentity (1 call); streams 1..2 did ObjectIdentity + SchemaName + HasPrivilege (3 calls each);
+	// stream 3 did ObjectIdentity + SchemaName + SELECT + ANY TENANT (4 calls); streams 4..9999 did 3 calls each.
+	wantLookupsV2 := 1 + 3*2 + 4 + 3*(totalStreams-4)
+	if lookupsV2 != wantLookupsV2 {
+		t.Fatalf("lookupsV2 = %d, want %d", lookupsV2, wantLookupsV2)
 	}
 }

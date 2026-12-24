@@ -1,6 +1,6 @@
-// Package session tracks authenticated streaming RPCs (Transaction and Consume)
-// against the latest notified auth catalog snapshot and credential expiry
-// timestamps.
+// Package session tracks authenticated streaming RPCs (Transaction, Consume,
+// Clone, and Watch) against the latest notified auth catalog snapshot and
+// credential expiry timestamps.
 //
 // # Lock order
 //
@@ -58,6 +58,7 @@ const (
 	StreamTransaction StreamKind = iota + 1
 	StreamConsume
 	StreamClone
+	StreamWatch
 )
 
 // streamID uniquely identifies one registered stream inside a Registry.
@@ -166,7 +167,7 @@ func (r *Registry) Close() error {
 // recheck (if non-nil) against the verified LivePrincipal, and registers the
 // stream before releasing mu. Call unregister when the stream exits.
 func (r *Registry) RegisterStream(kind StreamKind, p authz.Principal, now time.Time, evict func(error), recheck func(auth.LivePrincipal) error) (unregister func(), err error) {
-	if kind != StreamTransaction && kind != StreamConsume && kind != StreamClone {
+	if kind != StreamTransaction && kind != StreamConsume && kind != StreamClone && kind != StreamWatch {
 		return nil, dberr.Internal(errors.New("registered stream has an unknown stream kind"))
 	}
 	if r.beforeRegisterLock != nil {

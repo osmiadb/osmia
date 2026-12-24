@@ -44,20 +44,23 @@ import (
 )
 
 type instrumentedShard struct {
-	id          string
-	log         *recordingLog
-	machine     *statemachine.Machine
-	run         *journaltest.Run
-	adj         *adjudicator.Adjudicator
-	proc        *Processor
-	clock       clock.Clock
-	viewsOpened atomic.Int64
-	getsCalled  atomic.Int64
-	scansCalled atomic.Int64
-	keysScanned atomic.Int64
-	inFlight    atomic.Int64
-	inFlightMax atomic.Int64
-	stopped     atomic.Bool
+	id             string
+	log            *recordingLog
+	machine        *statemachine.Machine
+	run            *journaltest.Run
+	adj            *adjudicator.Adjudicator
+	proc           *Processor
+	clock          clock.Clock
+	viewsOpened    atomic.Int64
+	getsCalled     atomic.Int64
+	scansCalled    atomic.Int64
+	keysScanned    atomic.Int64
+	inFlight       atomic.Int64
+	inFlightMax    atomic.Int64
+	bypassInFlight atomic.Int64
+	bypassCalls    atomic.Int64
+	inFlightCalls  atomic.Int64
+	stopped        atomic.Bool
 }
 
 func (s *instrumentedShard) ID() ids.ShardID               { return ids.ShardID(s.id) }
@@ -67,6 +70,7 @@ func (s *instrumentedShard) LeaderTime() time.Time         { return s.clock.Now(
 func (s *instrumentedShard) Processor() (*Processor, bool) { return nil, false }
 
 func (s *instrumentedShard) BeginInFlight() (func(), error) {
+	s.inFlightCalls.Add(1)
 	if s.stopped.Load() {
 		return nil, dberr.New(reasons.LeaderUnavailable, "the shard leader is unavailable")
 	}
@@ -81,6 +85,15 @@ func (s *instrumentedShard) BeginInFlight() (func(), error) {
 			return func() { s.inFlight.Add(-1) }, nil
 		}
 	}
+}
+
+func (s *instrumentedShard) BeginBypass() (func(), error) {
+	s.bypassCalls.Add(1)
+	if s.stopped.Load() {
+		return nil, dberr.New(reasons.LeaderUnavailable, "the shard leader is unavailable")
+	}
+	s.bypassInFlight.Add(1)
+	return func() { s.bypassInFlight.Add(-1) }, nil
 }
 
 func (s *instrumentedShard) resetCounters() {

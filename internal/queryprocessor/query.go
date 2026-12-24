@@ -3,6 +3,7 @@ package queryprocessor
 import (
 	"context"
 	"errors"
+	"maps"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
@@ -10,9 +11,11 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
@@ -64,6 +67,7 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 		return exec.PageTokens{}, err
 	}
 	req := newRequest(ctx, tn)
+	bypassSlot := isSystemBypassOnlyQuery(parsed.Statement)
 	if p.sharedRefs.IsMultiShard() {
 		scope, target, err := p.queryTarget(tn, parsed.Statement)
 		if err != nil {
@@ -71,13 +75,14 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 		}
 		if target != nil {
 			if sp, ok := target.Processor(); ok {
-				return sp.queryLocalPage(ctx, req, fence, parsed, params, page, target.ID(), cap, out)
+				return sp.queryLocalPage(ctx, req, fence, parsed, params, page, target.ID(), cap, bypassSlot, out)
 			}
 		}
-		if err := p.slots.Begin(slotgate.KindQuery); err != nil {
+		release, err := beginQuerySlot(p.slots, bypassSlot)
+		if err != nil {
 			return exec.PageTokens{}, err
 		}
-		defer p.slots.End(slotgate.KindQuery)
+		defer release()
 		return multiview.Scatter(ctx, multiview.ScatterDeps{
 			Cap:       cap,
 			Router:    mvRouterAdapter{p.router},
@@ -107,19 +112,169 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 			NewStatement:         p.statement,
 			MinCatalogVersion:    minCatalogVersion,
 			ReportCatalogVersion: reportCatalogVersion,
+			BypassSlot:           bypassSlot,
 		}, req, scope)
 	}
 	if _, ok := tn.Get(); ok {
-		return p.queryLocalPage(ctx, req, fence, parsed, params, page, shardmap.GlobalID, cap, out)
+		return p.queryLocalPage(ctx, req, fence, parsed, params, page, shardmap.GlobalID, cap, bypassSlot, out)
 	}
-	if err := p.slots.Begin(slotgate.KindQuery); err != nil {
+	release, err := beginQuerySlot(p.slots, bypassSlot)
+	if err != nil {
 		return exec.PageTokens{}, err
 	}
-	defer p.slots.End(slotgate.KindQuery)
+	defer release()
 	if err := p.catchUpCatalog(ctx, shardmap.GlobalID); err != nil {
 		return exec.PageTokens{}, err
 	}
 	return p.queryPage(ctx, req, parsed, params, page, cap, p.auth, out)
+}
+
+func beginQuerySlot(slots *slotgate.Gate, bypassSlot bool) (func(), error) {
+	if bypassSlot {
+		if err := slots.BeginBypass(); err != nil {
+			return nil, err
+		}
+		return slots.EndBypass, nil
+	}
+	if err := slots.Begin(slotgate.KindQuery); err != nil {
+		return nil, err
+	}
+	return func() { slots.End(slotgate.KindQuery) }, nil
+}
+
+// isInFlightBypassViewName reports whether name is an in-flight diagnostic
+// system view whose standalone queries bypass slotgate.MaxInProgress.
+func isInFlightBypassViewName(name string) bool {
+	return name == systemviews.Queries.Name()
+}
+
+// isSystemBypassOnlyQuery reports whether s is a non-CROSS-TENANT SELECT or
+// EXPLAIN SELECT that references at least one relation, references only
+// diagnostic bypass system views (and CTEs derived from them), and contains
+// no table functions or other tables.
+func isSystemBypassOnlyQuery(s syntax.Statement) bool {
+	if e, ok := s.(*syntax.Explain); ok {
+		s = e.Statement
+	}
+	q, ok := s.(*syntax.Query)
+	if !ok || q == nil {
+		return false
+	}
+	refs := 0
+	okAll := true
+	walkBypassQuery(q, nil, &refs, &okAll)
+	return okAll && refs > 0
+}
+
+func walkBypassQuery(q *syntax.Query, outerCTEs map[string]bool, refs *int, okAll *bool) {
+	if q == nil || !*okAll {
+		return
+	}
+	if q.CrossTenant {
+		*okAll = false
+		return
+	}
+	visible := outerCTEs
+	if len(q.With) > 0 {
+		visible = maps.Clone(outerCTEs)
+		if visible == nil {
+			visible = make(map[string]bool, len(q.With))
+		}
+		for _, cte := range q.With {
+			if cte == nil || cte.Name == nil {
+				*okAll = false
+				return
+			}
+			walkBypassQuery(cte.Query, visible, refs, okAll)
+			if !*okAll {
+				return
+			}
+			visible[cte.Name.Name] = true
+		}
+	}
+	visit := func(n syntax.Node) syntax.WalkAction {
+		if !*okAll {
+			return syntax.WalkStop
+		}
+		switch x := n.(type) {
+		case *syntax.Query:
+			walkBypassQuery(x, visible, refs, okAll)
+			return syntax.WalkSkip
+		case *syntax.TableFunc:
+			*okAll = false
+			return syntax.WalkStop
+		case *syntax.TableName:
+			if x.Name == nil || x.Name.Name == nil {
+				*okAll = false
+				return syntax.WalkStop
+			}
+			if x.Name.Schema == nil {
+				if visible[x.Name.Name.Name] {
+					return syntax.WalkSkip
+				}
+				*okAll = false
+				return syntax.WalkStop
+			}
+			if x.Name.Schema.Name == catalog.SystemName && isInFlightBypassViewName(x.Name.Name.Name) {
+				*refs++
+				return syntax.WalkSkip
+			}
+			*okAll = false
+			return syntax.WalkStop
+		}
+		return syntax.WalkContinue
+	}
+	walkExpr := func(e syntax.Expr) {
+		if *okAll {
+			syntax.Walk(e, visit)
+		}
+	}
+	walkOrder := func(items []*syntax.OrderItem) {
+		for _, it := range items {
+			if it != nil {
+				walkExpr(it.Expr)
+			}
+		}
+	}
+	for _, sel := range q.Selects {
+		if sel == nil {
+			continue
+		}
+		for _, it := range sel.Items {
+			if it != nil {
+				walkExpr(it.Expr)
+			}
+		}
+		if sel.From != nil && *okAll {
+			syntax.Walk(sel.From.First, visit)
+			if *okAll {
+				syntax.Walk(sel.From.Unnest, visit)
+			}
+		}
+		walkExpr(sel.Where)
+		for _, e := range sel.GroupBy {
+			walkExpr(e)
+		}
+		if sel.Fill != nil {
+			walkExpr(sel.Fill.From)
+			walkExpr(sel.Fill.To)
+			walkExpr(sel.Fill.Step)
+			walkExpr(sel.Fill.TimeZone)
+		}
+		walkExpr(sel.Having)
+	}
+	walkOrder(q.OrderBy)
+	if q.OrderSwitch != nil {
+		walkExpr(q.OrderSwitch.Param)
+		walkExpr(q.OrderSwitch.Default)
+		for _, br := range q.OrderSwitch.Branches {
+			if br != nil {
+				walkExpr(br.Label)
+				walkOrder(br.OrderBy)
+			}
+		}
+	}
+	walkExpr(q.Limit)
 }
 
 // queryTarget returns the scope of a Query with the tenant tn of the
@@ -145,11 +300,12 @@ func (p *Processor) queryTarget(tn tenant.Key, s syntax.Statement) (multiview.Qu
 // queryLocalPage runs the query of the request req of a tenant on the shard
 // targetShard of p, after the check of the fence of the tenant in its
 // snapshot with the digest fence of the fence_token of the request.
-func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, targetShard ids.ShardID, cap auth.QueryCap, out exec.Rows) (exec.PageTokens, error) {
-	if err := p.slots.Begin(slotgate.KindQuery); err != nil {
+func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, targetShard ids.ShardID, cap auth.QueryCap, bypassSlot bool, out exec.Rows) (exec.PageTokens, error) {
+	release, err := beginQuerySlot(p.slots, bypassSlot)
+	if err != nil {
 		return exec.PageTokens{}, err
 	}
-	defer p.slots.End(slotgate.KindQuery)
+	defer release()
 	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
 		return exec.PageTokens{}, err
 	}

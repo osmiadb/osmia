@@ -46,6 +46,13 @@ func (s nodeShard) BeginInFlight() (func(), error) {
 	return s.unit.proc.BeginSlot()
 }
 
+func (s nodeShard) BeginBypass() (func(), error) {
+	if s.unit.proc == nil {
+		return nil, dberr.New(reasons.LeaderUnavailable, "the shard leader is starting")
+	}
+	return queryprocessor.BeginBypassSlot(s.unit.proc)
+}
+
 type nodeRouter struct {
 	node      *Node
 	meta      nodeShard

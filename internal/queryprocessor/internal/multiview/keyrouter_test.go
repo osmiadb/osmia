@@ -26,6 +26,7 @@ func (stubShard) Storage() snapshots.Storage              { return nil }
 func (stubShard) Journal() snapshots.Journal              { return nil }
 func (stubShard) LeaderTime() time.Time                   { return time.Time{} }
 func (stubShard) BeginInFlight() (func(), error)          { return func() {}, nil }
+func (stubShard) BeginBypass() (func(), error)            { return func() {}, nil }
 func (stubShard) Snapshots() (*snapshots.Registry, bool)  { return nil, false }
 func (stubShard) WaitAllRefTickets(context.Context) error { return nil }
 

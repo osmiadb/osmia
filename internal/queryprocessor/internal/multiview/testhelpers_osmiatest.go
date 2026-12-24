@@ -49,7 +49,7 @@ type OpenConfig struct {
 // OpenShardSnapshot exposes openShardSnapshot for osmiatest synthetic
 // MultiView tests.
 func OpenShardSnapshot(ctx context.Context, sh Shard) (*ShardSnap, error) {
-	return openShardSnapshot(ctx, sh)
+	return openShardSnapshot(ctx, sh, false)
 }
 
 // Open constructs a synthetic MultiView from pre-opened shard snapshots owned

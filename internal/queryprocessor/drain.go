@@ -9,6 +9,16 @@ func (p *Processor) BeginSlot() (func(), error) {
 	return p.slots.BeginSlot()
 }
 
+// BeginBypassSlot acquires one diagnostic in-flight slot on p that bypasses
+// slotgate.MaxInProgress and leaves osmia_queries_active unchanged, while
+// still honoring drain.
+func BeginBypassSlot(p *Processor) (func(), error) {
+	if err := p.slots.BeginBypass(); err != nil {
+		return nil, err
+	}
+	return p.slots.EndBypass, nil
+}
+
 func (p *Processor) allShardProcessors() []*Processor {
 	if !p.sharedRefs.IsMultiShard() {
 		return []*Processor{p}

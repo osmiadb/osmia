@@ -1,0 +1,326 @@
+package queryprocessor
+
+import (
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+)
+
+func TestIsSystemBypassOnlyQuery(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want bool
+	}{
+		{"select system.queries", "SELECT * FROM system.queries", true},
+		{"explain select system.queries", "EXPLAIN SELECT * FROM system.queries", true},
+		{"union system.queries", "SELECT id FROM system.queries UNION ALL SELECT id FROM system.queries", true},
+		{"cte from system.queries", "WITH q AS (SELECT * FROM system.queries) SELECT * FROM q", true},
+		{"chained cte from system.queries", "WITH q AS (SELECT * FROM system.queries), q2 AS (SELECT * FROM q) SELECT * FROM q2", true},
+		{"cte reused in subquery", "WITH q AS (SELECT * FROM system.queries) SELECT * FROM system.queries WHERE id IN (SELECT id FROM q)", true},
+		{"exists system.queries", "SELECT 1 WHERE EXISTS (SELECT 1 FROM system.queries)", true},
+		{"aggregate over system.queries", "SELECT count(*) FROM system.queries", true},
+		{"zero relations", "SELECT 1", false},
+		{"union zero relations", "SELECT 1 UNION ALL SELECT 2", false},
+		{"cte zero relations", "WITH q AS (SELECT 1) SELECT * FROM q", false},
+		{"non-bypass system view", "SELECT * FROM system.tables", false},
+		{"union bypass and system.tables", "SELECT * FROM system.queries UNION ALL SELECT * FROM system.tables", false},
+		{"union bypass and user table", "SELECT * FROM system.queries UNION ALL SELECT * FROM user_t", false},
+		{"user table only", "SELECT * FROM user_t", false},
+		{"unqualified queries", "SELECT * FROM queries", false},
+		{"public.queries", "SELECT * FROM public.queries", false},
+		{"uppercase SYSTEM schema", `SELECT * FROM "SYSTEM".queries`, false},
+		{"uppercase QUERIES name", `SELECT * FROM system."QUERIES"`, false},
+		{"exists subquery user table", "SELECT * FROM system.queries WHERE EXISTS (SELECT 1 FROM user_t)", false},
+		{"in subquery user table", "SELECT * FROM system.queries WHERE id IN (SELECT id FROM user_t)", false},
+		{"scalar subquery user table", "SELECT (SELECT count(*) FROM user_t) FROM system.queries", false},
+		{"array subquery user table", "SELECT ARRAY(SELECT id FROM user_t) FROM system.queries", false},
+		{"order by subquery user table", "SELECT * FROM system.queries ORDER BY (SELECT count(*) FROM user_t)", false},
+		{"having subquery user table", "SELECT * FROM system.queries GROUP BY id HAVING count(*) > (SELECT count(*) FROM user_t)", false},
+		{"limit subquery user table", "SELECT * FROM system.queries LIMIT (SELECT count(*) FROM user_t)", false},
+		{"table function with bypass view", "SELECT * FROM system.queries, unnest(ARRAY[1]) AS u", false},
+		{"table function only", "SELECT * FROM unnest(ARRAY[1]) AS u", false},
+		{"unused cte referencing user table", "WITH u AS (SELECT * FROM user_t) SELECT * FROM system.queries", false},
+		{"qualified name matching cte", "WITH q AS (SELECT * FROM system.queries) SELECT * FROM public.q", false},
+		{"self-referencing cte", "WITH a AS (SELECT * FROM a) SELECT * FROM system.queries", false},
+		{"cross tenant system.queries", "CROSS TENANT SELECT * FROM system.queries", false},
+		{"explain non-query", "EXPLAIN DELETE FROM user_t", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := syntax.Parse(tc.sql)
+			if err != nil {
+				t.Fatalf("syntax.Parse(%q) = %v", tc.sql, err)
+			}
+			if got := isSystemBypassOnlyQuery(parsed.Statement); got != tc.want {
+				t.Fatalf("isSystemBypassOnlyQuery(%q) = %t, want %t", tc.sql, got, tc.want)
+			}
+		})
+	}
+
+	// Verify mixed system.queries + user_t AST directly (even though the SQL
+	// grammar rejects JOIN).
+	mixed := &syntax.Query{
+		Selects: []*syntax.Select{
+			{From: &syntax.From{First: &syntax.TableName{Name: syntax.QualifiedObjectName(&syntax.Ident{Name: "system"}, &syntax.Ident{Name: "queries"})}}},
+			{From: &syntax.From{First: &syntax.TableName{Name: syntax.UnqualifiedObjectName(&syntax.Ident{Name: "user_t"})}}},
+		},
+	}
+	if isSystemBypassOnlyQuery(mixed) {
+		t.Fatal("mixed system.queries and user_t query bypassed slotgate")
+	}
+	nestedCross := &syntax.Query{
+		Selects: []*syntax.Select{{
+			From:  &syntax.From{First: &syntax.TableName{Name: syntax.QualifiedObjectName(&syntax.Ident{Name: "system"}, &syntax.Ident{Name: "queries"})}},
+			Where: &syntax.Exists{Query: &syntax.Query{CrossTenant: true, Selects: []*syntax.Select{{From: &syntax.From{First: &syntax.TableName{Name: syntax.QualifiedObjectName(&syntax.Ident{Name: "system"}, &syntax.Ident{Name: "queries"})}}}}}},
+		}},
+	}
+	if isSystemBypassOnlyQuery(nestedCross) {
+		t.Fatal("nested CROSS TENANT subquery bypassed slotgate")
+	}
+}
+
+func fillSlots(t *testing.T, g *slotgate.Gate) {
+	t.Helper()
+	for range slotgate.MaxInProgress {
+		if err := g.Begin(slotgate.KindBatch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		for range slotgate.MaxInProgress {
+			g.End(slotgate.KindBatch)
+		}
+	})
+}
+
+func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
+	// Single-shard saturation: ControlJob bypasses while StartJob and user
+	// queries fail with SERVER_BUSY, and system.queries bypasses.
+	l := newEnv(t, true).start(t, clock.Real{})
+	batch(t, l, step("CREATE TABLE user_t (id INT64, PRIMARY KEY (id))"))
+	fillSlots(t, l.slots)
+
+	wantReason(t, "ControlJob while saturated", l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, internalcap.MintLoopbackJob()), reasons.Unimplemented)
+	wantLimit(t, "StartJob while saturated", l.StartJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "START JOB DELETE FROM user_t", nil, internalcap.MintLoopbackJob()), reasons.ServerBusy, "transactions_in_progress")
+	wantReason(t, "system.queries while saturated", l.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries", nil, discardRows{}), reasons.Unimplemented)
+	wantLimit(t, "mixed subquery while saturated", l.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries WHERE EXISTS (SELECT 1 FROM user_t)", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")
+	wantLimit(t, "table function while saturated", l.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries, unnest(ARRAY[1]) AS u", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")
+	wantLimit(t, "SELECT 1 while saturated", l.Query(t.Context(), tenant.Key{}, "SELECT 1", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")
+
+	// Multi-shard Meta saturated: system.queries and EXPLAIN bypass Meta's
+	// slotgate and BeginInFlight, while mixed/user queries fail with
+	// SERVER_BUSY and ControlJob stays unblocked.
+	e := newMultiEnv(t)
+	e.ddl(step("CREATE TABLE shared_m (id INT64, PRIMARY KEY (id))"))
+	fillSlots(t, e.query.slots)
+	e.router.meta.inFlightMax.Store(1)
+	releaseMeta, err := e.router.meta.BeginInFlight()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseMeta()
+	metaBypassBefore := e.router.meta.bypassCalls.Load()
+	e.metrics.mu.Lock()
+	queryMetricBefore := e.metrics.inProgress[kindQuery]
+	e.metrics.mu.Unlock()
+
+	wantReason(t, "multi meta-saturated system.queries", e.query.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries", nil, discardRows{}), reasons.Unimplemented)
+	wantReason(t, "multi meta-saturated EXPLAIN system.queries", e.query.Query(t.Context(), tenant.Key{}, "EXPLAIN SELECT * FROM system.queries", nil, discardRows{}), reasons.Unimplemented)
+	if e.router.meta.bypassCalls.Load() <= metaBypassBefore {
+		t.Fatal("system.queries did not call Meta BeginBypass")
+	}
+	e.metrics.mu.Lock()
+	queryMetricAfter := e.metrics.inProgress[kindQuery]
+	e.metrics.mu.Unlock()
+	if queryMetricAfter != queryMetricBefore {
+		t.Fatalf("osmia_queries_active{kind=QUERY} changed from %d to %d during bypass", queryMetricBefore, queryMetricAfter)
+	}
+	wantReason(t, "multi meta-saturated ControlJob", e.query.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, internalcap.MintLoopbackJob()), reasons.Unimplemented)
+	wantLimit(t, "multi meta-saturated mixed union", e.query.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries UNION ALL SELECT * FROM shared_m", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")
+	wantLimit(t, "multi meta-saturated mixed subquery", e.query.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries WHERE EXISTS (SELECT 1 FROM shared_m)", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")
+	wantLimit(t, "multi meta-saturated SELECT 1", e.query.Query(t.Context(), tenant.Key{}, "SELECT 1", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")
+
+	// Independent Global-saturated + Data-saturated check (Meta NOT saturated).
+	g := newMultiEnv(t)
+	g.ddl(step("CREATE TABLE shared_g (id INT64, PRIMARY KEY (id))"))
+	g.router.global.inFlightMax.Store(1)
+	releaseGlobal, err := g.router.global.BeginInFlight()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseGlobal()
+	var dataReleases []func()
+	for _, sh := range g.router.dataShards {
+		sh.inFlightMax.Store(1)
+		rel, err := sh.BeginInFlight()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dataReleases = append(dataReleases, rel)
+	}
+	defer func() {
+		for _, rel := range dataReleases {
+			rel()
+		}
+	}()
+	// Normal query touching Global fails with SERVER_BUSY.
+	wantLimit(t, "global-saturated normal query", g.query.Query(t.Context(), tenant.Key{}, "SELECT * FROM shared_g", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")
+	// Diagnostic system.queries succeeds (reaches UNIMPLEMENTED) even with Global saturated.
+	wantReason(t, "global-saturated system.queries", g.query.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries", nil, discardRows{}), reasons.Unimplemented)
+	// Direct Scatter with BypassSlot=true bypasses Global saturation cleanly.
+	globalBypassBefore := g.router.global.bypassCalls.Load()
+	parsed, perr := syntax.Parse("SELECT * FROM shared_g")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	if _, err := multiview.Scatter(t.Context(), multiview.ScatterDeps{
+		Cap:       internalcap.MintLoopbackQuery(),
+		Router:    mvRouterAdapter{g.router},
+		Snapshots: g.query.snapshots,
+		Catalogs:  g.query.catalogs,
+		Now:       g.query.now,
+		Lead:      g.query.lead,
+		Prepare: func(bindTx *multiview.MetaBindView) (multiview.PreparedScatter, error) {
+			cp, err := g.query.plans.LookupPlan(bindTx, parsed, bind.Request{Query: true, ReadOnly: true}, nil)
+			if err != nil {
+				return multiview.PreparedScatter{}, err
+			}
+			return multiview.PreparedScatter{
+				Plan: cp.Bound.Plan,
+				Stream: func(*multiview.MultiView, *account.Statement, exec.Leader) (exec.PageTokens, error) {
+					return exec.PageTokens{}, nil
+				},
+			}, nil
+		},
+		NewStatement:         g.query.statement,
+		MinCatalogVersion:    minCatalogVersion,
+		ReportCatalogVersion: reportCatalogVersion,
+		BypassSlot:           true,
+	}, newRequest(t.Context(), tenant.Key{}), multiview.GlobalScope()); err != nil {
+		t.Fatalf("global-saturated Scatter BypassSlot=true = %v", err)
+	}
+	if g.router.global.bypassCalls.Load() <= globalBypassBefore {
+		t.Fatal("global-saturated Scatter BypassSlot=true did not call Global BeginBypass")
+	}
+	if g.router.global.ID() == shardmap.GlobalID && g.router.global.inFlight.Load() != 1 {
+		t.Fatalf("global inFlight = %d, want 1", g.router.global.inFlight.Load())
+	}
+
+	// Verify Scatter with BypassSlot=true uses BeginBypass (never BeginInFlight)
+	// across Meta, Global, AND every Data Shard when all shards are saturated.
+	g.router.meta.inFlightMax.Store(1)
+	relMeta, err := g.router.meta.BeginInFlight()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relMeta()
+	for _, sh := range g.shards {
+		sh.bypassCalls.Store(0)
+		sh.inFlightCalls.Store(0)
+	}
+	allDeps := multiview.ScatterDeps{
+		Cap:       internalcap.MintLoopbackQuery(),
+		Router:    mvRouterAdapter{g.router},
+		Snapshots: g.query.snapshots,
+		Catalogs:  g.query.catalogs,
+		Now:       g.query.now,
+		Lead:      g.query.lead,
+		Prepare: func(*multiview.MetaBindView) (multiview.PreparedScatter, error) {
+			return multiview.PreparedScatter{
+				Plan: &plan.Select{Root: &plan.SystemView{View: systemviews.StreamStats, Mode: catalog.ModeNoTenant}},
+				Stream: func(*multiview.MultiView, *account.Statement, exec.Leader) (exec.PageTokens, error) {
+					return exec.PageTokens{}, nil
+				},
+			}, nil
+		},
+		NewStatement:         g.query.statement,
+		MinCatalogVersion:    minCatalogVersion,
+		ReportCatalogVersion: reportCatalogVersion,
+		BypassSlot:           true,
+	}
+	if _, err := multiview.Scatter(t.Context(), allDeps, newRequest(t.Context(), tenant.Key{}), multiview.GlobalScope()); err != nil {
+		t.Fatalf("all-shard saturated Scatter BypassSlot=true = %v, want nil", err)
+	}
+	for _, sh := range g.shards {
+		if sh.bypassCalls.Load() != 1 || sh.inFlightCalls.Load() != 0 {
+			t.Errorf("shard %s: bypassCalls=%d inFlightCalls=%d, want 1, 0", sh.id, sh.bypassCalls.Load(), sh.inFlightCalls.Load())
+		}
+	}
+	allDeps.BypassSlot = false
+	wantLimit(t, "all-shard saturated Scatter BypassSlot=false", func() error {
+		_, err := multiview.Scatter(t.Context(), allDeps, newRequest(t.Context(), tenant.Key{}), multiview.GlobalScope())
+		return err
+	}(), reasons.ServerBusy, "transactions_in_progress")
+}
+
+func TestRequestTagAndTraceIDPropagation(t *testing.T) {
+	tag, err := ids.ParseTag("checkout.read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const trace = "0af7651916cd43dd8448eb211c80319c"
+	ctx := logging.WithTraceID(WithRequestTag(t.Context(), opt.Some(tag)), trace)
+	req := newRequest(ctx, tenant.Key{})
+	if got, ok := req.Tag.Get(); !ok || got != tag {
+		t.Fatalf("req.Tag = (%v, %t), want (%v, true)", got, ok, tag)
+	}
+	if req.TraceID != ids.TraceID(trace) {
+		t.Fatalf("req.TraceID = %q, want %q", req.TraceID, trace)
+	}
+	emptyReq := newRequest(WithRequestTag(t.Context(), opt.None[ids.Tag]()), tenant.Key{})
+	if emptyReq.Tag.IsSome() || emptyReq.TraceID != "" {
+		t.Fatalf("emptyReq = (tag=%v, trace=%q), want (None, \"\")", emptyReq.Tag, emptyReq.TraceID)
+	}
+
+	// Verify interactive Transaction copies Tag and TraceID into account.Request.
+	l := newEnv(t, true).start(t, clock.Real{})
+	deps := l.interactiveDeps()
+	var seenTag opt.Val[ids.Tag]
+	var seenTrace ids.TraceID
+	origNewTx := deps.NewTx
+	deps.NewTx = func(s, shared *snapshots.Handle, r *account.Request) *txn.Tx {
+		seenTag = r.Tag
+		seenTrace = r.TraceID
+		return origNewTx(s, shared, r)
+	}
+	if err := interactive.Run(ctx, deps, interactive.Begin{
+		Tenant:      tenant.Key{},
+		Key:         nil,
+		ReadOnly:    false,
+		Fence:       fencetoken.Digest{},
+		Tag:         requestTag(ctx),
+		TraceID:     requestTraceID(ctx),
+		TargetShard: shardmap.GlobalID,
+		Cap:         internalcap.MintLoopbackDataTx(),
+	}, func(*Interactive) (End, error) {
+		return Rollback, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := seenTag.Get(); !ok || got != tag {
+		t.Fatalf("interactive req.Tag = (%v, %t), want (%v, true)", got, ok, tag)
+	}
+	if seenTrace != ids.TraceID(trace) {
+		t.Fatalf("interactive req.TraceID = %q, want %q", seenTrace, trace)
+	}
+}

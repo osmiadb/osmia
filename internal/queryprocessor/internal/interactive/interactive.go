@@ -247,6 +247,8 @@ type Begin struct {
 	Key         *Key
 	ReadOnly    bool
 	Fence       fencetoken.Digest
+	Tag         opt.Val[ids.Tag]
+	TraceID     ids.TraceID
 	TargetShard ids.ShardID
 	Cap         auth.DataTxCap
 }
@@ -309,6 +311,8 @@ func Run[S any](ctx context.Context, deps Deps[S], b Begin, run func(*Session[S]
 		}
 	}
 	req := account.NewRequest(ctx, b.Tenant, account.User)
+	req.Tag = b.Tag
+	req.TraceID = b.TraceID
 	var tx *txn.Tx
 	if shared != nil {
 		tx = deps.NewTxCustomShared(s, shared, req)

@@ -6,8 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
@@ -73,6 +75,7 @@ func (s openTestShard) Storage() snapshots.Storage              { return s.stora
 func (s openTestShard) Journal() snapshots.Journal              { return s.journal }
 func (s openTestShard) LeaderTime() time.Time                   { return time.Unix(10, 0) }
 func (s openTestShard) BeginInFlight() (func(), error)          { return func() {}, nil }
+func (s openTestShard) BeginBypass() (func(), error)            { return func() {}, nil }
 func (s openTestShard) Snapshots() (*snapshots.Registry, bool)  { return nil, false }
 func (s openTestShard) WaitAllRefTickets(context.Context) error { return nil }
 
@@ -89,7 +92,7 @@ func TestOpenShardsParallelFirstNonCancelErrorWins(t *testing.T) {
 		storage: &failingOpenStorage{viewErr: errors.New("storage stopped on shard 1")},
 		journal: openTestJournal{},
 	}
-	snaps, err := openShardsParallel(t.Context(), []Shard{sh0, sh1})
+	snaps, err := openShardsParallel(t.Context(), []Shard{sh0, sh1}, false)
 	if snaps != nil {
 		t.Fatalf("openShardsParallel returned snapshots on failure: %v", snaps)
 	}
@@ -143,5 +146,76 @@ func TestTenantStatsViewNeedsGlobalAndDataShardsInCrossTenantMode(t *testing.T) 
 	}
 	if !needs.globalShard || !needs.dataShards {
 		t.Fatalf("viewNeeds(TenantStats, ModeCrossTenant) = %+v, want globalShard=true and dataShards=true", needs)
+	}
+}
+
+type bypassTrackingShard struct {
+	id             ids.ShardID
+	storage        snapshots.Storage
+	journal        snapshots.Journal
+	inFlightCalled int
+	bypassCalled   int
+	busyInFlight   bool
+}
+
+func (s *bypassTrackingShard) ID() ids.ShardID            { return s.id }
+func (s *bypassTrackingShard) Storage() snapshots.Storage { return s.storage }
+func (s *bypassTrackingShard) Journal() snapshots.Journal { return s.journal }
+func (s *bypassTrackingShard) LeaderTime() time.Time      { return time.Unix(10, 0) }
+func (s *bypassTrackingShard) Snapshots() (*snapshots.Registry, bool) {
+	return nil, false
+}
+func (s *bypassTrackingShard) WaitAllRefTickets(context.Context) error { return nil }
+func (s *bypassTrackingShard) BeginInFlight() (func(), error) {
+	s.inFlightCalled++
+	if s.busyInFlight {
+		return nil, dberr.New(reasons.ServerBusy, "busy")
+	}
+	return func() {}, nil
+}
+func (s *bypassTrackingShard) BeginBypass() (func(), error) {
+	s.bypassCalled++
+	return func() {}, nil
+}
+
+func TestOpenShardsBypassUsesBeginBypassOnMetaGlobalAndDataShards(t *testing.T) {
+	newShard := func(id ids.ShardID) *bypassTrackingShard {
+		return &bypassTrackingShard{
+			id:           id,
+			storage:      &failingOpenStorage{},
+			journal:      openTestJournal{},
+			busyInFlight: true,
+		}
+	}
+	meta := newShard("meta")
+	global := newShard("global")
+	data := newShard("shard_1")
+
+	sn, err := openShardSnapshot(t.Context(), meta, true)
+	if err != nil {
+		t.Fatalf("openShardSnapshot(meta, bypass=true) = %v, want nil", err)
+	}
+	sn.CloseView(nil)
+	snaps, err := openShardsParallel(t.Context(), []Shard{global, data}, true)
+	if err != nil {
+		t.Fatalf("openShardsParallel(bypass=true) = %v, want nil", err)
+	}
+	for _, s := range snaps {
+		s.CloseView(nil)
+	}
+	for _, sh := range []*bypassTrackingShard{meta, global, data} {
+		if sh.bypassCalled != 1 || sh.inFlightCalled != 0 {
+			t.Errorf("shard %s: bypass=%d inFlight=%d, want 1, 0", sh.id, sh.bypassCalled, sh.inFlightCalled)
+		}
+	}
+	if _, err := openShardSnapshot(t.Context(), meta, false); err == nil {
+		t.Fatal("openShardSnapshot(meta, bypass=false) succeeded with busy shard")
+	} else if dbe, ok := errors.AsType[*dberr.Error](err); !ok || dbe.Reason() != reasons.ServerBusy {
+		t.Fatalf("openShardSnapshot(meta, bypass=false) = %v, want SERVER_BUSY", err)
+	}
+	if _, err := openShardsParallel(t.Context(), []Shard{global, data}, false); err == nil {
+		t.Fatal("openShardsParallel(bypass=false) succeeded with busy shards")
+	} else if dbe, ok := errors.AsType[*dberr.Error](err); !ok || dbe.Reason() != reasons.ServerBusy {
+		t.Fatalf("openShardsParallel(bypass=false) = %v, want SERVER_BUSY", err)
 	}
 }

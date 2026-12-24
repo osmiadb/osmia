@@ -86,6 +86,8 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 		Key:         b.Key,
 		ReadOnly:    b.ReadOnly,
 		Fence:       b.Fence,
+		Tag:         requestTag(ctx),
+		TraceID:     requestTraceID(ctx),
 		TargetShard: targetShard,
 		Cap:         b.Cap,
 	}, run)

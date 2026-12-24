@@ -10,7 +10,6 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
-	"uuid"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -1017,7 +1016,7 @@ func (ret *eventReturning) complete(first int, env *bind.Env) func([]commitreque
 		if first+len(ret.rows) > len(emits) {
 			return fmt.Errorf("the commit gave %d events, and the statement returned the events %d to %d", len(emits), first, first+len(ret.rows))
 		}
-		causedByVal := causedByValue(causedBy)
+		causedByVal := access.CausedByValue(causedBy)
 		for i, row := range ret.rows {
 			committed, err := ret.committed(emits[first+i], causedByVal)
 			if err != nil {
@@ -1049,15 +1048,6 @@ func (ret *eventReturning) complete(first int, env *bind.Env) func([]commitreque
 		}
 		return nil
 	}
-}
-
-// causedByValue returns ids as an Array(UUID) value preserving order.
-func causedByValue(ids [][16]byte) types.Value {
-	elems := make([]types.Value, len(ids))
-	for i, id := range ids {
-		elems[i] = types.UUIDValue(uuid.UUID(id))
-	}
-	return types.ArrayValue(elems)
 }
 
 // committedValues returns the values of the columns _seq, _emitted_at,

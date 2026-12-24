@@ -1,10 +1,13 @@
 package queryprocessor
 
 import (
+	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -12,9 +15,12 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -235,5 +241,86 @@ func TestExecuteBatchFailedFitAfterCompleteCommitsNothing(t *testing.T) {
 	res := query(t, p, "SELECT count(*) FROM ev")
 	if got := res.Rows[0][0].AsInt64(); got != 0 {
 		t.Fatalf("ev has %d events after failed post-Complete Fit, want 0", got)
+	}
+}
+
+type causedByFinalizeSpy struct {
+	Adjudicator
+	ops []commitrequest.StreamOp
+}
+
+func (s *causedByFinalizeSpy) Commit(_ context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	s.ops = req.StreamOps
+	if req.Finalize != nil {
+		if _, err := req.Finalize(commitrequest.Finalized{
+			CommitTime: t0,
+			Emits:      []commitrequest.AssignedEmit{{Seq: ids.StreamSeq(1), EmittedAt: t0, VisibleAt: t0}},
+		}); err != nil {
+			return commitrequest.Answer{}, err
+		}
+	}
+	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: req.Snapshot}, nil
+}
+
+// TestExecuteBatchPopulatesReturnedCausedBy verifies that ExecuteBatch wires
+// the caused_by slice derived by txn through Finish and complete into
+// RETURNING _caused_by and attaches the same slice to StreamEmit.
+func TestExecuteBatchPopulatesReturnedCausedBy(t *testing.T) {
+	e := newEnv(t, true)
+	p := e.start(t, &fixedClock{t0})
+	batch(t, p,
+		step("CREATE STREAM src (k INT64)"),
+		step("CREATE CONSUMER w ON src"),
+		step("CREATE STREAM dst (k INT64)"),
+	)
+	wID := nameIn(t, lastState(t, e), catalog.PublicID, "w")
+	id1 := [16]byte{0x11, 15: 0xaa}
+	id2 := [16]byte{0x22, 15: 0xbb}
+	encode := func(id [16]byte, tok uint64) string {
+		r, err := streamkey.EncodeReceipt(streamkey.Receipt{
+			Kind:      streamkey.ReceiptDelivery,
+			ObjectID:  wID,
+			EventID:   id,
+			SeekEpoch: 1,
+			Token:     streamkey.NewReceiptToken(tok),
+			Tenant:    keyspace.NoTenant(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	r1, r2 := encode(id1, 1), encode(id2, 2)
+
+	origAdj := p.adj
+	spy := &causedByFinalizeSpy{Adjudicator: origAdj}
+	p.adj = spy
+	defer func() { p.adj = origAdj }()
+
+	results, _, err := p.ExecuteBatch(t.Context(), Batch{
+		Steps: []Step{
+			step("ACK ON w $p1", types.StringValue(r1)),
+			step("ACK ON w $p1", types.StringValue(r2)),
+			step("EMIT INTO dst (k) VALUES (1) RETURNING k, _caused_by"),
+		},
+		Auth: DataBatch(internalcap.MintLoopbackDataTx()),
+	})
+	if err != nil {
+		t.Fatalf("ExecuteBatch failed: %v", err)
+	}
+	wantIDs := [][16]byte{id1, id2}
+	if len(spy.ops) != 3 {
+		t.Fatalf("StreamOps len = %d, want 3", len(spy.ops))
+	}
+	emitOp, ok := spy.ops[2].(commitrequest.StreamEmit)
+	if !ok {
+		t.Fatalf("StreamOps[2] = %T, want commitrequest.StreamEmit", spy.ops[2])
+	}
+	if !reflect.DeepEqual(emitOp.Event.CausedBy, wantIDs) {
+		t.Fatalf("StreamEmit.Event.CausedBy = %x, want %x", emitOp.Event.CausedBy, wantIDs)
+	}
+	elems := results[2].Rows[0][1].Elems()
+	if len(elems) != 2 || elems[0].AsUUID() != uuid.UUID(id1) || elems[1].AsUUID() != uuid.UUID(id2) {
+		t.Fatalf("RETURNING _caused_by = %v, want [%s %s]", elems, uuid.UUID(id1), uuid.UUID(id2))
 	}
 }

@@ -56,9 +56,10 @@ func (t *Tx) Settle(s commitrequest.ConsumerSettle) error {
 	if err != nil {
 		return err
 	}
-	if err := recordCausedSettle(t, s, size); err != nil {
+	if err := t.events.caused.chargeSettle(t.acct, t.sp, s, size, t.events.emits); err != nil {
 		return err
 	}
+	t.events.bytes += int64(size)
 	t.events.ops = append(t.events.ops, opSettle{settle: s})
 	return nil
 }
@@ -213,7 +214,7 @@ func (t *Tx) InsertDeadLetter(o DeadLetterOwner, op commitrequest.ConsumerInsert
 	if err != nil {
 		return 0, err
 	}
-	if err := recordCausedEmit(t, size); err != nil {
+	if err := t.events.chargeEmit(t.acct, size); err != nil {
 		return 0, err
 	}
 	t.events.ops = append(t.events.ops, &opInsertDLQ{stream: o.Stream, name: o.Name, nameIdent: o.NameIdent, objectKind: o.Kind, insertDLQ: op})

@@ -102,7 +102,7 @@ type eventTxBuffer struct {
 	outboxLimits commitrequest.OutboxLimits
 	names        streamNames
 	receipts     map[string]struct{}
-	finish       func(commitrequest.Finalized) error
+	finish       func(commitrequest.Finalized, [][16]byte) error
 	dlq          dlqTaken
 }
 
@@ -534,7 +534,7 @@ func (t *Tx) Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, nam
 			return Emitted{}, err
 		}
 	}
-	if err := recordCausedEmit(t, size); err != nil {
+	if err := t.events.chargeEmit(t.acct, size); err != nil {
 		return Emitted{}, err
 	}
 	t.events.ops = append(t.events.ops, &opEmit{stream: id, name: name, nameIdent: nameIdent, objectKind: kind, event: e, schedule: sch})
@@ -558,7 +558,7 @@ func (t *Tx) Trigger(id catalog.ObjectID, name string, nameIdent dberr.Ident, e 
 	if !e.HasTick {
 		return Emitted{}, fmt.Errorf("a TRIGGER SCHEDULE of the schedule %d adds an event that is no tick", id)
 	}
-	if err := recordCausedEmit(t, size); err != nil {
+	if err := t.events.chargeEmit(t.acct, size); err != nil {
 		return Emitted{}, err
 	}
 	t.events.ops = append(t.events.ops, &opEmit{stream: id, name: name, nameIdent: nameIdent, objectKind: catalog.KindSchedule, event: e, tickAtCommit: atCommit})
@@ -824,20 +824,21 @@ func (t *Tx) StreamEventAt(streamID logentry.StreamID, _ []byte, pos uint64) ([]
 // results of t with them. It runs while the Adjudicator decides no other
 // request, so it does a bounded amount of work, and reads no state. When it
 // fails, t does not commit, and the commit returns its error.
-func (t *Tx) Finish(fn func(commitrequest.Finalized) error) { t.events.finish = fn }
+func (t *Tx) Finish(fn func(commitrequest.Finalized, [][16]byte) error) { t.events.finish = fn }
 
 // buildStreamOps returns the operations of t on the Streams, built in the
-// catalog c of the state view. b is nil for the request that Request
-// gives, whose catalog built the events of t: each EMIT keeps the
-// definition of its Stream or Queue in c, and so does each INSERT INTO
-// dead_letters(). BuildAgain gives b, which builds each event again whose
-// Stream or Queue has another definition in c, as eventAgain says.
-func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, b Builder) ([]commitrequest.StreamOp, error) {
+// catalog c of the state view, and the transaction's derived caused_by IDs.
+// b is nil for the request that Request gives, whose catalog built the events
+// of t: each EMIT keeps the definition of its Stream or Queue in c, and so
+// does each INSERT INTO dead_letters(). BuildAgain gives b, which builds each
+// event again whose Stream or Queue has another definition in c, as eventAgain
+// says.
+func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, b Builder) ([]commitrequest.StreamOp, [][16]byte, error) {
 	if len(t.events.ops) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	ops := make([]commitrequest.StreamOp, 0, len(t.events.ops))
-	causedBy := collectCausedBy(t.events.ops)
+	causedBy := t.events.caused.derive(t.events.ops)
 	limits := map[catalog.ObjectID]eventDef{}
 	var all catalogObjects
 	listed := false
@@ -926,10 +927,10 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 	}
 	for _, op := range t.events.ops {
 		if err := matchEventOp(op, cases); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return ops, nil
+	return ops, causedBy, nil
 }
 
 // eventDef is the definition of a Stream or a Queue, with the limits of its
@@ -1092,7 +1093,7 @@ func hasEmit(ops []commitrequest.StreamOp) bool {
 // when the Adjudicator ignored an event of the request: t emits only events
 // whose names it found free, so the commit would not agree with the results
 // of t.
-func (t *Tx) finalize() func(commitrequest.Finalized) ([]logentry.Mutation, error) {
+func (t *Tx) finalize(causedBy [][16]byte) func(commitrequest.Finalized) ([]logentry.Mutation, error) {
 	finish, record, response := t.events.finish, t.idem.mark, t.idem.response
 	return func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
 		for i, a := range f.Emits {
@@ -1101,7 +1102,7 @@ func (t *Tx) finalize() func(commitrequest.Finalized) ([]logentry.Mutation, erro
 			}
 		}
 		if finish != nil {
-			if err := finish(f); err != nil {
+			if err := finish(f, causedBy); err != nil {
 				return nil, err
 			}
 		}

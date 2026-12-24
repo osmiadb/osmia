@@ -3,6 +3,7 @@ package txn
 import (
 	"errors"
 	"maps"
+	"math"
 	"reflect"
 	"testing"
 
@@ -158,30 +159,44 @@ func TestCausedByOrderIndependenceActionFilterAndDedup(t *testing.T) {
 		if err := tx.Recount(); err != nil {
 			t.Fatal(err)
 		}
-		if got := CausedBy(tx); !reflect.DeepEqual(got, want) {
-			t.Fatalf("CausedBy(tx) = %x, want %x", got, want)
-		}
-		ops, err := tx.buildStreamOps(tx.snaps.PostStep(), cat, 0, nil)
+		var finCausedBy [][16]byte
+		tx.Finish(func(_ commitrequest.Finalized, cb [][16]byte) error {
+			finCausedBy = cb
+			return nil
+		})
+		ops, derived, err := tx.buildStreamOps(tx.snaps.PostStep(), cat, 0, nil)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(derived, want) {
+			t.Fatalf("derived caused_by = %x, want %x", derived, want)
+		}
+		if _, err := tx.finalize(derived)(commitrequest.Finalized{Emits: []commitrequest.AssignedEmit{{Seq: 1}, {Seq: 2}, {Seq: 3}, {Seq: 4}}}); err != nil {
+			t.Fatal(err)
+		}
+		if &finCausedBy[0] != &derived[0] {
+			t.Fatalf("Finish callback received a different caused_by backing array than buildStreamOps")
+		}
+		if got := tx.Account().Writes() - tx.events.bytes; got != int64(len(want)*4*causedByWireBytes) {
+			t.Fatalf("caused_by delta = %d, want %d (events.bytes must hold base bytes only)", got, len(want)*4*causedByWireBytes)
 		}
 		var checked int
 		for _, op := range ops {
 			switch o := op.(type) {
 			case commitrequest.StreamEmit:
 				checked++
-				if !reflect.DeepEqual(o.Event.CausedBy, want) {
-					t.Fatalf("StreamEmit(%x) CausedBy = %x, want %x", o.Event.EventID, o.Event.CausedBy, want)
+				if !reflect.DeepEqual(o.Event.CausedBy, want) || &o.Event.CausedBy[0] != &derived[0] {
+					t.Fatalf("StreamEmit(%x) CausedBy = %x, want %x sharing derived backing array", o.Event.EventID, o.Event.CausedBy, want)
 				}
 			case commitrequest.OutboxEmit:
 				checked++
-				if !reflect.DeepEqual(o.Payload.CausedBy, want) {
-					t.Fatalf("OutboxEmit(%x) CausedBy = %x, want %x", o.Payload.EventID, o.Payload.CausedBy, want)
+				if !reflect.DeepEqual(o.Payload.CausedBy, want) || &o.Payload.CausedBy[0] != &derived[0] {
+					t.Fatalf("OutboxEmit(%x) CausedBy = %x, want %x sharing derived backing array", o.Payload.EventID, o.Payload.CausedBy, want)
 				}
 			case commitrequest.ConsumerInsertDLQ:
 				checked++
-				if !reflect.DeepEqual(o.Event.CausedBy, want) {
-					t.Fatalf("ConsumerInsertDLQ(%x) CausedBy = %x, want %x", o.Event.EventID, o.Event.CausedBy, want)
+				if !reflect.DeepEqual(o.Event.CausedBy, want) || &o.Event.CausedBy[0] != &derived[0] {
+					t.Fatalf("ConsumerInsertDLQ(%x) CausedBy = %x, want %x sharing derived backing array", o.Event.EventID, o.Event.CausedBy, want)
 				}
 			}
 		}
@@ -255,12 +270,16 @@ func TestCausedBySavepointRollback(t *testing.T) {
 		if tx.Account().Writes() != preBytes || tx.events.bytes != preEventsBytes {
 			t.Fatalf("bytes after rollback = (%d, %d), want (%d, %d)", tx.Account().Writes(), tx.events.bytes, preBytes, preEventsBytes)
 		}
-		if !maps.Equal(tx.events.caused.settledSeen, preSeen) || tx.events.caused.settledDistinct != 1 || tx.events.caused.causedEmits != 1 {
-			t.Fatalf("tracker after rollback = %+v, want seen=%v distinct=1 emits=1", tx.events.caused, preSeen)
+		if !maps.Equal(tx.events.caused.settledSeen, preSeen) || tx.events.emits != 1 {
+			t.Fatalf("tracker after rollback = %+v emits=%d, want seen=%v emits=1", tx.events.caused, tx.events.emits, preSeen)
 		}
 		want := [][16]byte{{0x01}}
-		if got := CausedBy(tx); !reflect.DeepEqual(got, want) {
-			t.Fatalf("CausedBy after rollback = %x, want %x", got, want)
+		ops, derived, err := tx.buildStreamOps(tx.snaps.PostStep(), cat, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(derived, want) {
+			t.Fatalf("derived caused_by after rollback = %x, want %x", derived, want)
 		}
 		// Settling 0x01 again must still be recognized as already seen (0 extra caused_by bytes).
 		ack := settleOf(0x01, 11, kt, commitrequest.SettleAck, 4)
@@ -274,10 +293,6 @@ func TestCausedBySavepointRollback(t *testing.T) {
 		}
 		if delta := tx.Account().Writes() - beforeDup; delta != int64(ackSize) {
 			t.Fatalf("duplicate settle of pre-savepoint event charged %d bytes, want %d (0 caused_by delta)", delta, ackSize)
-		}
-		ops, err := tx.buildStreamOps(tx.snaps.PostStep(), cat, 0, nil)
-		if err != nil {
-			t.Fatal(err)
 		}
 		if se := ops[1].(commitrequest.StreamEmit); !reflect.DeepEqual(se.Event.CausedBy, want) {
 			t.Fatalf("StreamEmit CausedBy = %x, want %x", se.Event.CausedBy, want)
@@ -306,15 +321,15 @@ func TestCausedBySavepointRollback(t *testing.T) {
 		if err := tx.Recount(); err != nil {
 			t.Fatal(err)
 		}
-		if tx.Account().Writes() != preBytes || tx.events.caused.settledDistinct != 0 || len(tx.events.caused.settledSeen) != 0 || tx.events.caused.causedEmits != 1 {
-			t.Fatalf("after rollback: writes=%d/%d tracker=%+v", tx.Account().Writes(), preBytes, tx.events.caused)
+		if tx.Account().Writes() != preBytes || len(tx.events.caused.settledSeen) != 0 || tx.events.emits != 1 {
+			t.Fatalf("after rollback: writes=%d/%d tracker=%+v emits=%d", tx.Account().Writes(), preBytes, tx.events.caused, tx.events.emits)
 		}
-		if got := CausedBy(tx); got != nil {
-			t.Fatalf("CausedBy after rollback = %x, want nil", got)
-		}
-		ops, err := tx.buildStreamOps(tx.snaps.PostStep(), cat, 0, nil)
+		ops, derived, err := tx.buildStreamOps(tx.snaps.PostStep(), cat, 0, nil)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if derived != nil {
+			t.Fatalf("derived caused_by after rollback = %x, want nil", derived)
 		}
 		if se := ops[0].(commitrequest.StreamEmit); len(se.Event.CausedBy) != 0 {
 			t.Fatalf("StreamEmit CausedBy = %x, want empty", se.Event.CausedBy)
@@ -394,8 +409,8 @@ func TestCausedByWritesMaxQuadraticAccounting(t *testing.T) {
 				continue
 			}
 			wantWritesLimit(t, "emit over quadratic WritesMax", err)
-			if tx.events.caused.causedEmits != nEmits-1 || tx.events.emits != nEmits-1 || len(tx.events.ops) != nSettles+1+nEmits-1 {
-				t.Fatalf("failed emit mutated state: emits=%d causedEmits=%d ops=%d", tx.events.emits, tx.events.caused.causedEmits, len(tx.events.ops))
+			if tx.events.emits != nEmits-1 || len(tx.events.ops) != nSettles+1+nEmits-1 {
+				t.Fatalf("failed emit mutated state: emits=%d ops=%d", tx.events.emits, len(tx.events.ops))
 			}
 		}
 	})
@@ -435,7 +450,7 @@ func TestCausedByWritesMaxQuadraticAccounting(t *testing.T) {
 				continue
 			}
 			wantWritesLimit(t, "settle over quadratic WritesMax", err)
-			if tx.events.caused.settledDistinct != nSettles-1 || len(tx.events.caused.settledSeen) != nSettles-1 {
+			if len(tx.events.caused.settledSeen) != nSettles-1 {
 				t.Fatalf("failed settle mutated tracker: %+v", tx.events.caused)
 			}
 		}
@@ -488,5 +503,88 @@ func TestCausedByWritesMaxQuadraticAccounting(t *testing.T) {
 		if err := tx.Recount(); err != nil {
 			t.Fatal(err)
 		}
+		// Dropping one 18-byte caused_by charge must be caught by Recount.
+		tx.Account().UnwriteOfSize(nil, causedByWireBytes)
+		if err := tx.Recount(); err == nil {
+			t.Fatal("Recount passed after dropping 18-byte caused_by charge")
+		}
 	})
+}
+
+func TestCausedByChargeClampsWithoutOverflow(t *testing.T) {
+	const overLimit = account.WritesMax + 1
+	cases := []struct {
+		name       string
+		base       int
+		otherCount int
+		want       int
+	}{
+		{"exact_writes_max", account.WritesMax - causedByWireBytes, 1, account.WritesMax},
+		{"one_over_writes_max", account.WritesMax - causedByWireBytes + 1, 1, overLimit},
+		{"zero_other_keeps_base", 123, 0, 123},
+		{"max_int_other_clamps", 10, math.MaxInt, overLimit},
+		{"max_int_base_clamps", math.MaxInt, 1, overLimit},
+		{"max_int_base_zero_other_clamps", math.MaxInt, 0, overLimit},
+	}
+	for _, tc := range cases {
+		if got := causedByCharge(tc.base, tc.otherCount); got != tc.want {
+			t.Errorf("%s: causedByCharge(%d, %d) = %d, want %d", tc.name, tc.base, tc.otherCount, got, tc.want)
+		}
+	}
+
+	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
+	for _, name := range []string{"settle_max_int_emits", "emit_max_int_base"} {
+		t.Run(name, func(t *testing.T) {
+			tx := New(newSnapshot(7), &counter{}, request(t))
+			if err := tx.Put([]byte("k"), []byte("v")); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			if name == "settle_max_int_emits" {
+				err = tx.events.caused.chargeSettle(tx.acct, tx.sp, settleOf(1, 9, kt, commitrequest.SettleAck, 1), 10, math.MaxInt)
+			} else {
+				err = tx.events.caused.chargeEmit(tx.acct, math.MaxInt)
+			}
+			e, ok := errors.AsType[*dberr.Error](err)
+			if !ok || e.Reason() != reasons.TxTooLarge {
+				t.Fatalf("err = %v, want TX_TOO_LARGE", err)
+			}
+			if lim, _ := e.Value(reasons.MetadataLimit); lim != "writes" {
+				t.Fatalf("limit metadata = %q, want writes", lim)
+			}
+			if got := tx.Account().Writes(); got != 2 {
+				t.Fatalf("Writes() mutated to %d after rejected charge, want 2", got)
+			}
+		})
+	}
+}
+
+func TestCausedByZeroAllocWithoutCausalSettles(t *testing.T) {
+	tx, cat, _, _ := newCausedByFixture(t)
+	if err := tx.Put([]byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	view := tx.snaps.PostStep()
+	var catReader catalog.Reader = cat
+	allocs := testing.AllocsPerRun(100, func() {
+		ops, cb, err := tx.buildStreamOps(view, catReader, 0, nil)
+		if err != nil || ops != nil || cb != nil {
+			t.Fatalf("unexpected result: ops=%v cb=%v err=%v", ops, cb, err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("buildStreamOps with no stream ops allocated %v times, want 0", allocs)
+	}
+
+	if _, err := tx.Emit(3, catalog.KindStream, "public.s", qualifiedIdent("public.s"), logentry.StreamEvent{EventID: [16]byte{1}}, commitrequest.Schedule{}, 10); err != nil {
+		t.Fatal(err)
+	}
+	allocs = testing.AllocsPerRun(100, func() {
+		if cb := tx.events.caused.derive(tx.events.ops); cb != nil {
+			t.Fatalf("unexpected caused_by %x with no causal settlements", cb)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("derive with no causal settlements allocated %v times, want 0", allocs)
+	}
 }

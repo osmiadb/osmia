@@ -65,7 +65,7 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	if t.writes.empty() && len(t.alloc.counterOrder) == 0 && len(t.events.ops) == 0 && t.fence.transition == (commitrequest.FenceTransition{}) && hasRecord {
 		req = commitrequest.Request{Snapshot: t.snaps.LSN(), Reads: []commitrequest.Range{commitrequest.Point(rec.Key)}, BaseCatalogVersion: ids.CatalogVersion(t.snaps.CatalogVersion())}
 		req.FencePrecondition, req.FenceTransition = fencePre, t.fence.transition
-		t.addRecord(&req)
+		t.addRecord(&req, nil)
 		t.occ.checked, t.occ.onlyRecord = nil, true
 		return req, nil, nil
 	}
@@ -101,10 +101,11 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	if t.schema.wroteCatalog {
 		cat = catalog.Get(writesOver{t: t, state: s}.Get)
 	}
-	if req.StreamOps, err = t.buildStreamOps(s, cat, logentry.LSN(req.BaseCatalogVersion), nil); err != nil {
+	var causedBy [][16]byte
+	if req.StreamOps, causedBy, err = t.buildStreamOps(s, cat, logentry.LSN(req.BaseCatalogVersion), nil); err != nil {
 		return commitrequest.Request{}, nil, err
 	}
-	t.addRecord(&req)
+	t.addRecord(&req, causedBy)
 	if t.writes.stampOnCommit(req.Mutations) {
 		req.Finalize = t.writes.fillStamps(req.Finalize)
 	}
@@ -242,7 +243,7 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 	if rec, ok := t.idem.mark.Get(); ok {
 		req.Writes = append(req.Writes, commitrequest.Point(rec.Key))
 	}
-	ops, err := t.buildStreamOps(view, c, v.Version(), b)
+	ops, _, err := t.buildStreamOps(view, c, v.Version(), b)
 	if err != nil {
 		return commitrequest.Request{}, err
 	}
@@ -256,10 +257,10 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 // the operations of req on the Streams have events, req has the Finalize of
 // t in place of the mark: it completes the results of t, and writes the
 // record with them.
-func (t *Tx) addRecord(req *commitrequest.Request) {
+func (t *Tx) addRecord(req *commitrequest.Request, causedBy [][16]byte) {
 	rec, ok := t.idem.mark.Get()
 	if hasEmit(req.StreamOps) {
-		req.Finalize = t.finalize()
+		req.Finalize = t.finalize(causedBy)
 	} else if ok {
 		req.Marks = append(req.Marks, rec)
 	}

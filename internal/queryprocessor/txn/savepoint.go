@@ -69,20 +69,18 @@ type Savepoint struct {
 	addedUsedLinks   []usedLink
 	ddlChecksLen     int
 
-	eventsOpsLen    int
-	eventsEmits     int
-	eventsBytes     int64
-	settledDistinct int
-	causedEmits     int
-	eventsFinish    func(commitrequest.Finalized) error
-	outbox          map[string]outboxUndo
-	named           map[string]namedUndo
-	addedCanceled   []string
-	addedReceipts   []string
-	addedSettled    [][16]byte
-	addedDLQEvents  []string
-	addedDLQTrunc   []streamTenant
-	addedDLQPurged  []keyspace.Tenant
+	eventsOpsLen   int
+	eventsEmits    int
+	eventsBytes    int64
+	eventsFinish   func(commitrequest.Finalized, [][16]byte) error
+	outbox         map[string]outboxUndo
+	named          map[string]namedUndo
+	addedCanceled  []string
+	addedReceipts  []string
+	addedSettled   [][16]byte
+	addedDLQEvents []string
+	addedDLQTrunc  []streamTenant
+	addedDLQPurged []keyspace.Tenant
 
 	counterOrderLen int
 	counterFloors   map[*counterUse]counterFloorUndo
@@ -151,8 +149,6 @@ func (t *Tx) Savepoint() (*Savepoint, error) {
 		eventsOpsLen:     len(t.events.ops),
 		eventsEmits:      t.events.emits,
 		eventsBytes:      t.events.bytes,
-		settledDistinct:  t.events.caused.settledDistinct,
-		causedEmits:      t.events.caused.causedEmits,
 		eventsFinish:     t.events.finish,
 		counterOrderLen:  len(t.alloc.counterOrder),
 	}
@@ -380,8 +376,6 @@ func (s *Savepoint) rollbackEvents(t *Tx) {
 	ev.ops = ev.ops[:s.eventsOpsLen]
 	ev.emits = s.eventsEmits
 	ev.bytes = s.eventsBytes
-	ev.caused.settledDistinct = s.settledDistinct
-	ev.caused.causedEmits = s.causedEmits
 	ev.finish = s.eventsFinish
 	for k, u := range s.outbox {
 		if u.existed {

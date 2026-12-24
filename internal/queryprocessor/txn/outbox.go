@@ -49,7 +49,7 @@ func (t *Tx) EmitAsync(id catalog.ObjectID, kind catalog.ObjectKind, name string
 	if err != nil {
 		return Emitted{}, err
 	}
-	if err := recordCausedEmit(t, writes); err != nil {
+	if err := t.events.chargeEmit(t.acct, writes); err != nil {
 		return Emitted{}, err
 	}
 	if t.events.outbox == nil {

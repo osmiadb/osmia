@@ -752,8 +752,9 @@ func run(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead exec.
 	if err != nil {
 		return nil, err
 	}
-	causedBy := txn.CausedBy(tx)
-	tx.Finish(func(f commitrequest.Finalized) error { return complete(results, f, causedBy, b.fit) })
+	tx.Finish(func(f commitrequest.Finalized, causedBy [][16]byte) error {
+		return complete(results, f, causedBy, b.fit)
+	})
 	if b.key != nil {
 		privBytes, err := idempotency.EncodePrivileges(b.privs)
 		if err != nil {

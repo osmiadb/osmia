@@ -28,7 +28,7 @@ func TestSystemShardLookupOfOneShardReadsItsShardWithTheStatement(t *testing.T) 
 	}
 	got := map[ids.ShardID]string{}
 	band := outboxkey.OutboxShardMetaSpan()
-	if err := multiview.SystemShardLookupFunc(mvRouterAdapter{r.e.query.router}, t.Context(), tn, local)(band.Start, band.End, func(shardID ids.ShardID, _, value []byte) error {
+	if err := multiview.SystemShardLookupFunc(mvRouterAdapter{r: r.e.query.router, admission: SlotCounted}, t.Context(), tn, local)(band.Start, band.End, func(shardID ids.ShardID, _, value []byte) error {
 		if _, ok := got[shardID]; ok {
 			t.Fatalf("the lookup read the shard %s twice", shardID)
 		}

@@ -420,10 +420,10 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		v7:     adj.NewV7,
 		server: c.Server,
 		sysLookup: func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc {
-			return multiview.SystemLookupFunc(mvRouterAdapter{p.router}, ctx, tn, localLook)
+			return multiview.SystemLookupFunc(mvRouterAdapter{r: p.router, admission: slotgate.Counted}, ctx, tn, localLook)
 		},
 		sysShard: func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc {
-			return multiview.SystemShardLookupFunc(mvRouterAdapter{p.router}, ctx, tn, localLook)
+			return multiview.SystemShardLookupFunc(mvRouterAdapter{r: p.router, admission: slotgate.Counted}, ctx, tn, localLook)
 		},
 	})
 	p.catalogs = catalogs

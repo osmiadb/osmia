@@ -230,6 +230,9 @@ var registry = []Entry{
 	{Name: JWTTenantBoundFenced, GoIdent: "JWTTenantBoundFenced", Kind: PortScene, Description: "A FENCE TENANT request from a tenant-bound JWT commits"},
 	{Name: QueryKilled, GoIdent: "QueryKilled", Kind: PortScene, Description: "KILL QUERY terminated an in-flight query or transaction"},
 	{Name: QuerySlotBypassed, GoIdent: "QuerySlotBypassed", Kind: PortScene, Description: "A query for a diagnostic system view bypassed slotgate.MaxInProgress while counted slots were full"},
+	{Name: CompletedEventRecorded, GoIdent: "CompletedEventRecorded", Kind: PortScene, Description: "The Adjudicator writes or replaces a 0x26 completed_event record for a terminal delivery outcome"},
+	{Name: CompletedEventEvictedSize, GoIdent: "CompletedEventEvictedSize", Kind: PortScene, Description: "The Adjudicator deletes an oldest 0x26 completed_event record because completed_max_size was exceeded"},
+	{Name: CompletedEventEvictedAge, GoIdent: "CompletedEventEvictedAge", Kind: PortScene, Description: "The Adjudicator deletes an oldest 0x26 completed_event record because completed_max_age expired or was set to 0 seconds"},
 }
 
 // retired holds the names that entries of the registry had before, and that

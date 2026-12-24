@@ -64,6 +64,7 @@ func (e *consumerEnv) queueBytes(t *testing.T, c Consumer) (uint64, int) {
 // event counts 64 bytes, the least size of an event.
 func TestAQueueFreesItsRoomAtAnACKAndAtTheDLQ(t *testing.T) {
 	c := testQueue(5, commitrequest.StreamLimits{MaxSize: opt.Some[uint64](192)})
+	c.TenantType = ids.NoTenantType
 	e := newConsumerEnv(newTestSet().add(c))
 	e.mustCommit(t, e.queueEvent(c, ""), e.queueEvent(c, ""), e.queueEvent(c, ""))
 	if _, err := e.commitOps(t, e.queueEvent(c, "")); !hasReason(err, reasons.BufferFull) {
@@ -324,6 +325,7 @@ func TestAnEventPutInTheDLQReachesItsConsumerAlone(t *testing.T) {
 // of the other tenants stays where it was.
 func TestADeliveryForOneTenantKeepsTheTurnOfTheOthers(t *testing.T) {
 	c := testConsumer(10, 1)
+	c.TenantType = ids.NoTenantType
 	e := newConsumerEnv(newTestSet().add(c))
 	var ops []commitrequest.StreamOp
 	for _, tn := range []string{"a", "b", "c"} {
@@ -424,6 +426,7 @@ func TestTheKeyOfTheEarliestWaitingEventFollowsTheWaitingEvents(t *testing.T) {
 // places.
 func TestADeliveryOutOfTheStreamKeepsTheNextEventInTheStream(t *testing.T) {
 	c := testConsumer(10, 1)
+	c.TenantType = ids.NoTenantType
 	e := newConsumerEnv(newTestSet().add(c))
 	first := e.event(1, "", "")
 	e.mustCommit(t, first)
@@ -491,6 +494,7 @@ func TestManyTenantsWithDueRedeliveriesAllComeInTurn(t *testing.T) {
 // the event has, and the DEFERs that it has.
 func TestADeliveryCountsOnFromTheCountsOfAPendingEvent(t *testing.T) {
 	c := testConsumer(10, 1)
+	c.TenantType = ids.NoTenantType
 	e := newConsumerEnv(newTestSet().add(c))
 	ev := e.event(1, "a", "")
 	e.mustCommit(t, ev)

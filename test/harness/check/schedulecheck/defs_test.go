@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -47,9 +48,28 @@ func TestCheckDefsValidatesCreateAlterAndDrop(t *testing.T) {
 	sc := NewChecker()
 	createStmt := parse("CREATE SCHEDULE s WITH (cron = '*/5 * * * *', max_size = '8 MiB')")
 	want := defaultSchedule(schedID)
+	if want.CompletedMaxAge != opt.Some(catalog.ScheduleCompletedMaxAgeDefaultMicros) || want.CompletedMaxSize != opt.Some(catalog.CompletedMaxSizeDefaultBytes) {
+		t.Fatalf("defaultSchedule completed defaults = (%+v, %+v), want (%d, %d)", want.CompletedMaxAge, want.CompletedMaxSize, catalog.ScheduleCompletedMaxAgeDefaultMicros, catalog.CompletedMaxSizeDefaultBytes)
+	}
 	want.Cron = "*/5 * * * *"
 	want.MaxSizeBytes = 8 << 20
 	want.Anchor = catalog.StampAt(ids.EpochMicrosOf(at))
+
+	// Clean create with explicit completed_max_age / completed_max_size overrides.
+	overrideStmt := parse("CREATE SCHEDULE s WITH (cron = '*/5 * * * *', completed_max_age = '0 seconds', completed_max_size = '2 MiB')")
+	wantOverride := defaultSchedule(schedID)
+	wantOverride.Cron = "*/5 * * * *"
+	wantOverride.CompletedMaxAge = opt.Some[ids.DurationMicros](0)
+	wantOverride.CompletedMaxSize = opt.Some[uint64](2 << 20)
+	wantOverride.Anchor = catalog.StampAt(ids.EpochMicrosOf(at))
+	if created, vs := run(&sc, nil, map[string]catalog.ObjectID{"s": schedID}, map[catalog.ObjectID]*catalog.Schedule{schedID: wantOverride}, nil, overrideStmt); !created || len(vs) != 0 {
+		t.Fatalf("override create = (%t, %v), want (true, nil)", created, vs)
+	}
+	badOverride := *wantOverride
+	badOverride.CompletedMaxAge = opt.Some(catalog.ScheduleCompletedMaxAgeDefaultMicros)
+	if _, vs := run(&sc, nil, map[string]catalog.ObjectID{"s": schedID}, map[catalog.ObjectID]*catalog.Schedule{schedID: &badOverride}, nil, overrideStmt); !slices.ContainsFunc(vs, func(s string) bool { return strings.Contains(s, "CREATE SCHEDULE gives") }) {
+		t.Fatalf("mismatched completed_max_age violations = %v, want TX-2", vs)
+	}
 
 	// Clean create.
 	created, vs := run(&sc, nil, map[string]catalog.ObjectID{"s": schedID}, map[catalog.ObjectID]*catalog.Schedule{schedID: want}, nil, createStmt)
@@ -66,13 +86,21 @@ func TestCheckDefsValidatesCreateAlterAndDrop(t *testing.T) {
 	if _, vs := run(&sc, nil, map[string]catalog.ObjectID{"s": schedID}, map[catalog.ObjectID]*catalog.Schedule{schedID: &badCreate}, nil, createStmt); !slices.ContainsFunc(vs, func(s string) bool { return strings.Contains(s, "CREATE SCHEDULE gives") }) {
 		t.Fatalf("bad create def violations = %v, want TX-2", vs)
 	}
+	// Wrong completed_max_age on create (e.g. unset instead of 7d default).
+	unsetAge := *want
+	unsetAge.CompletedMaxAge = opt.None[ids.DurationMicros]()
+	if _, vs := run(&sc, nil, map[string]catalog.ObjectID{"s": schedID}, map[catalog.ObjectID]*catalog.Schedule{schedID: &unsetAge}, nil, createStmt); !slices.ContainsFunc(vs, func(s string) bool { return strings.Contains(s, "CREATE SCHEDULE gives") }) {
+		t.Fatalf("unset completed_max_age violations = %v, want TX-2", vs)
+	}
 
 	// Clean alter and wrong anchor on alter.
 	sc.defs[schedID] = want
 	alterTime := at.Add(time.Minute)
-	alterStmt := parse("ALTER SCHEDULE s SET (cron = '*/10 * * * *')")
+	alterStmt := parse("ALTER SCHEDULE s SET (cron = '*/10 * * * *', completed_max_age = '1 hour', completed_max_size = '1048576 B')")
 	wantAlter := *want
 	wantAlter.Cron = "*/10 * * * *"
+	wantAlter.CompletedMaxAge = opt.Some[ids.DurationMicros](3600_000_000)
+	wantAlter.CompletedMaxSize = opt.Some[uint64](1048576)
 	wantAlter.Anchor = catalog.StampAt(ids.EpochMicrosOf(alterTime))
 	var alterVS []string
 	if _, err := sc.CheckDefs(alterTime, func(name string) (catalog.ObjectID, bool) { return schedID, name == "s" }, nil, map[catalog.ObjectID]*catalog.Schedule{schedID: &wantAlter}, nil, []syntax.Statement{alterStmt}, func(inv, format string, args ...any) {

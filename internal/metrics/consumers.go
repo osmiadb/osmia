@@ -50,11 +50,14 @@ type Delivery struct {
 }
 
 // ShardInflight is the number of the events in process on one shard, in
-// each of their states: in delivery, waiting for a redelivery, and
-// deferred.
+// each of their states (delivering, waiting for a redelivery, and deferred),
+// plus the count and 0x02 byte size of kept completed_event records on that
+// shard.
 type ShardInflight struct {
 	ShardID                            ids.ShardID
 	Delivering, RetryWaiting, Deferred uint64
+	CompletedEvents                    uint64
+	CompletedSizeBytes                 uint64
 }
 
 // The values of the labels state, action, and dead_letter_reason of the
@@ -199,6 +202,26 @@ func (r *Registry) registerDeliveries() error {
 	})
 	if err != nil {
 		return fmt.Errorf("register %s: %w", "osmia_dead_lettered_events_total", err)
+	}
+	err = r.reg.RegisterOsmiaCompletedEventsFunc(func(add func(shardID, objectType, schemaName, objectName string, n float64)) error {
+		return r.eachDelivery(func(d Delivery) {
+			for _, s := range d.Inflight {
+				add(string(s.ShardID), d.ObjectType, d.SchemaName, d.ObjectName, float64(s.CompletedEvents))
+			}
+		})
+	})
+	if err != nil {
+		return fmt.Errorf("register %s: %w", "osmia_completed_events", err)
+	}
+	err = r.reg.RegisterOsmiaCompletedSizeBytesFunc(func(add func(shardID, objectType, schemaName, objectName string, n float64)) error {
+		return r.eachDelivery(func(d Delivery) {
+			for _, s := range d.Inflight {
+				add(string(s.ShardID), d.ObjectType, d.SchemaName, d.ObjectName, float64(s.CompletedSizeBytes))
+			}
+		})
+	})
+	if err != nil {
+		return fmt.Errorf("register %s: %w", "osmia_completed_size_bytes", err)
 	}
 	return nil
 }

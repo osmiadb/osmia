@@ -61,10 +61,14 @@ func TestCreateScheduleBindsItsSettings(t *testing.T) {
 	}
 	got := s.(*CreateSchedule)
 	want := &catalog.Schedule{
-		Cron:           "0 9 * * *",
-		TimeZone:       "Asia/Tokyo",
-		MaxSizeBytes:   64 << 20,
-		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 120_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000, DeadLetterMaxSize: opt.Some[uint64](1 << 20)},
+		Cron:         "0 9 * * *",
+		TimeZone:     "Asia/Tokyo",
+		MaxSizeBytes: 64 << 20,
+		DeliveryPolicy: catalog.DeliveryPolicy{
+			MaxInflight: opt.Some[uint64](1), AckWait: 120_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault,
+			RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000, DeadLetterMaxSize: opt.Some[uint64](1 << 20),
+			CompletedMaxAge: opt.Some(catalog.ScheduleCompletedMaxAgeDefaultMicros), CompletedMaxSize: opt.Some(catalog.CompletedMaxSizeDefaultBytes),
+		},
 	}
 	if got.Namespace != catalog.PublicID || got.Name != "billing_report" || got.Full != "public.billing_report" || *got.Def != *want {
 		t.Errorf("bind = %+v with %+v, want public.billing_report with %+v", got, got.Def, want)

@@ -33,6 +33,7 @@ type consumerSettler struct {
 	core  *consumerDecider
 	holds *consumerHolds
 	dlq   *consumerDLQ
+	comp  *consumerCompleted
 }
 
 // settled records that the event of the record f of t, a tenant of c, in
@@ -109,6 +110,32 @@ func randomUint64() uint64 {
 	return binary.BigEndian.Uint64(b[:])
 }
 
+// wantCompletedSettle queues the 0x26 keys read when recording a SettleAck
+// so cold-cache settlements avoid an extra preload round.
+func wantCompletedSettle(l *kvstage.Loads, op commitrequest.ConsumerSettle) {
+	if op.Action != commitrequest.SettleAck {
+		return
+	}
+	l.WantPoint(consumerkey.CompletedShardCountsKey(op.Consumer))
+	if key, err := consumerkey.CompletedCountsKey(op.Consumer, op.Tenant); err == nil {
+		l.WantPoint(key)
+	}
+	if key, err := consumerkey.CompletedRecordKey(op.Consumer, op.Tenant, op.EventID); err == nil {
+		l.WantPoint(key)
+	}
+	if key, err := consumerkey.CompletedBucketByIDKey(op.Consumer, op.Tenant.Bucket()); err == nil {
+		l.WantPoint(key)
+	}
+}
+
+// wantConsumerExpire queues consumer metadata alongside the shard's 0x00 and
+// 0x10 completed_event roots before the first ConsumerExpire decision.
+func wantConsumerExpire(l *kvstage.Loads, op commitrequest.ConsumerExpire) {
+	l.WantPoint(consumerkey.ConsumerShardMetaKey(op.Consumer))
+	l.WantPoint(consumerkey.CompletedShardCountsKey(op.Consumer))
+	l.WantLoose(consumerkey.CompletedBucketAgeSpan(op.Consumer), max(kvstage.DefaultWindow, maxCompletedEvictPerExpire+1))
+}
+
 // receiptInvalid is the failure of a settlement whose receipt names no
 // delivery in progress.
 func receiptInvalid() error {
@@ -121,6 +148,11 @@ func receiptInvalid() error {
 // extension fails with VALUE_OUT_OF_RANGE when the new deadline is after
 // op.LatestMicros.
 func (s *consumerSettler) settle(op commitrequest.ConsumerSettle) kvstage.Step[struct{}] {
+	if op.Action == commitrequest.SettleAck {
+		if def, found := s.core.set.Consumer(op.Consumer); found && def.Stream == op.Stream {
+			s.comp.wantAgeIfOverSize(def, commitrequest.MaxCompletedEvictPerSettle)
+		}
+	}
 	c, step := s.core.consumerOf(op.Consumer, op.Stream)
 	found, ab, ok := step.Unwrap()
 	if !ok {
@@ -157,10 +189,14 @@ func (s *consumerSettler) settle(op commitrequest.ConsumerSettle) kvstage.Step[s
 		if defectOn(defectRedeliversAcked) {
 			return s.redeliverAcked(c, t, b, op.EventID, f, &old)
 		}
+		s.comp.wantAgeIfOverSize(c.def, commitrequest.MaxCompletedEvictPerSettle)
 		if _, ab, ok := s.core.removeActive(c, t, b, op.EventID, f).Unwrap(); !ok {
 			return ab.Into[struct{}]()
 		}
-		return s.settled(c, t, b, f)
+		if _, ab, ok := s.settled(c, t, b, f).Unwrap(); !ok {
+			return ab.Into[struct{}]()
+		}
+		return s.comp.record(c, t, op.EventID, f, consumerkey.CompletedOutcomeAck)
 	case commitrequest.SettleTerm:
 		c.counts.Termed++
 		return s.dlq.toDLQ(c, t, b, op.EventID, f, consumerkey.DeadLetterTerm, evictPrefetchHere)
@@ -234,6 +270,7 @@ func (s *consumerSettler) expireDeliveries(c *runConsumer, limit int) kvstage.St
 		if err != nil {
 			return kvstage.Fault[struct{}](err)
 		}
+		s.comp.wantRecordKeys(c, tenant, x.id)
 		t, ab, okT := kvstage.Gather(&g, s.core.ctenant(c, tenant))
 		if !okT {
 			if ab.IsFault() {
@@ -270,7 +307,7 @@ func (s *consumerSettler) expireDeliveries(c *runConsumer, limit int) kvstage.St
 		var moves []dlqMove
 		for i, x := range expired {
 			if items[i].f.DeliverCount >= c.def.MaxDeliver {
-				moves = append(moves, dlqMove{t: items[i].t, band: x.band, ev: items[i].f.Event, fromRedrive: items[i].f.FromRedrive})
+				moves = append(moves, dlqMove{t: items[i].t, band: x.band, id: x.id, ev: items[i].f.Event, fromRedrive: items[i].f.FromRedrive})
 			}
 		}
 		if _, ab, ok := s.dlq.prefetchMoves(c, moves).Unwrap(); !ok {
@@ -325,6 +362,7 @@ func (s *consumerSettler) expireConsumer(op commitrequest.ConsumerExpire) kvstag
 	if !sched.loaded {
 		return s.core.walkConsumer(c)
 	}
+	s.comp.wantShardCounts(c)
 	s.core.cons.classify(sched, s.core.now)
 	if !expiryHeld() {
 		if _, ab, ok := s.expireDeliveries(c, maxConsumerChanges).Unwrap(); !ok {
@@ -337,5 +375,8 @@ func (s *consumerSettler) expireConsumer(op commitrequest.ConsumerExpire) kvstag
 	if _, ab, ok := s.dlq.convergeTenantDLQ(c, maxConsumerChanges).Unwrap(); !ok {
 		return ab.Into[struct{}]()
 	}
-	return s.dlq.enforceDLQSize(c, maxConsumerChanges, evictPrefetchHere)
+	if _, ab, ok := s.dlq.enforceDLQSize(c, maxConsumerChanges, evictPrefetchHere).Unwrap(); !ok {
+		return ab.Into[struct{}]()
+	}
+	return s.comp.expire(c, maxCompletedEvictPerExpire)
 }

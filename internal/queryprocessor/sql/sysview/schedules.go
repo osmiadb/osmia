@@ -53,7 +53,7 @@ func readSchedules(c *Context, yield func(row systemviews.SchedulesRow[types.Val
 		if err != nil {
 			return err
 		}
-		completedMaxAge, err := interval(s.ID, "completed_max_age", defaultScheduleCompletedMaxAge)
+		completedMaxAge, err := interval(s.ID, "completed_max_age", s.EffectiveCompletedMaxAge())
 		if err != nil {
 			return err
 		}
@@ -72,7 +72,7 @@ func readSchedules(c *Context, yield func(row systemviews.SchedulesRow[types.Val
 			DeadLetterMaxAge:       v.DeadLetterMaxAge,
 			DeadLetterMaxSizeBytes: v.DeadLetterMaxSize,
 			CompletedMaxAge:        completedMaxAge,
-			CompletedMaxSizeBytes:  types.Uint64Value(defaultCompletedMaxSizeBytes),
+			CompletedMaxSizeBytes:  types.Uint64Value(s.EffectiveCompletedMaxSize()),
 		})
 	})
 }
@@ -141,8 +141,8 @@ func readScheduleStats(c *Context, yield func(row systemviews.ScheduleStatsRow[t
 			DeadLetterCount:        types.Uint64Value(t.DLQCount),
 			DeadLetterSizeBytes:    types.Uint64Value(t.DLQBytes),
 			DeadLetterDroppedCount: types.Uint64Value(t.DLQDroppedCount),
-			CompletedCount:         types.Uint64Value(0),
-			CompletedSizeBytes:     types.Uint64Value(0),
+			CompletedCount:         types.Uint64Value(t.CompletedCount),
+			CompletedSizeBytes:     types.Uint64Value(t.CompletedSizeBytes),
 		}
 		if st.HasLastScheduled {
 			if row.LastScheduledAt, err = scheduleTime(s.ID, "last scheduled time", int64(st.LastScheduledMicros)); err != nil {

@@ -109,10 +109,17 @@ func CheckRowWrites(b *BatchRun, ch *EntryChanges, add func(invariant, format st
 	for _, m := range ch.Completed {
 		switch m := m.(type) {
 		case logentry.TablePut:
-			add("TX-2", "writes the completed_event key %x, which no statement of the batch writes", m.Key)
+			if !b.completed.checkMutation(b, m.Key, true) {
+				add("TX-2", "writes the completed_event key %x, which no statement of the batch writes", m.Key)
+			}
 		case logentry.TableDelete:
-			add("TX-2", "deletes the completed_event key %x, which no statement of the batch deletes", m.Key)
+			if !b.completed.checkMutation(b, m.Key, false) {
+				add("TX-2", "deletes the completed_event key %x, which no statement of the batch deletes", m.Key)
+			}
 		case logentry.TableDeleteRange:
+			if b.completed.hasRange(RangeKey{Lower: string(m.Lower), Upper: string(m.Upper)}) {
+				continue
+			}
 			ranges[RangeKey{Lower: string(m.Lower), Upper: string(m.Upper)}] = true
 			gotRanges = append(gotRanges, m)
 		}

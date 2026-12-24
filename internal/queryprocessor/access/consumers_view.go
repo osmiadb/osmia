@@ -2,6 +2,7 @@ package access
 
 import (
 	"bytes"
+	"errors"
 	"math"
 	"math/bits"
 
@@ -36,11 +37,16 @@ type ConsumerTotals struct {
 	// limits of the Stream and of the DLQ removed, and RedrivenCount the
 	// events that REDRIVE moved back from the DLQ.
 	DroppedUnconsumedCount, DLQDroppedCount, RedrivenCount uint64
+	// CompletedCount is the number of 0x02 completed_event records kept on
+	// the shards, and CompletedSizeBytes is the sum of their 0x02 key and
+	// value sizes.
+	CompletedCount, CompletedSizeBytes uint64
 }
 
 // ReadConsumerTotals reads with look the counts of the Consumer id on the
 // shards that look reads. Each shard has its own key of the counts of the
 // Consumer, so look passes one for each shard where the Consumer has state.
+// It also reads the shard-level 0x26 completed_event counts key (0x00).
 // It passes each key through acct.
 func ReadConsumerTotals(look Look, acct *account.Statement, id catalog.ObjectID) (ConsumerTotals, error) {
 	var t ConsumerTotals
@@ -65,7 +71,117 @@ func ReadConsumerTotals(look Look, acct *account.Statement, id catalog.ObjectID)
 		t.RedrivenCount += m.RedrivenCount
 		return nil
 	})
+	if err != nil {
+		return ConsumerTotals{}, err
+	}
+	ckey := consumerkey.CompletedShardCountsKey(id)
+	err = look(ckey, append(bytes.Clone(ckey), 0), func(k, v []byte) error {
+		if err := pass(acct, len(k)+len(v)); err != nil {
+			return err
+		}
+		c, err := consumerkey.DecodeCompletedCounts(v)
+		if err != nil {
+			return err
+		}
+		t.CompletedCount += c.Count
+		t.CompletedSizeBytes += c.SizeBytes
+		return nil
+	})
 	return t, err
+}
+
+var errNextCompletedTenant = errors.New("advance to next completed tenant")
+
+// ReadCompletedCounts reads with look the 0x26 completed_event counts (0x01)
+// of object id for tenant kt, returning zero counts when absent.
+func ReadCompletedCounts(look Look, acct *account.Statement, id catalog.ObjectID, kt keyspace.Tenant) (consumerkey.CompletedCounts, error) {
+	key, err := consumerkey.CompletedCountsKey(id, kt)
+	if err != nil {
+		// A tenant ID that a key cannot hold has no completed records.
+		return consumerkey.CompletedCounts{}, nil
+	}
+	var counts consumerkey.CompletedCounts
+	err = look(key, append(bytes.Clone(key), 0), func(k, v []byte) error {
+		if err := pass(acct, len(k)+len(v)); err != nil {
+			return err
+		}
+		c, err := consumerkey.DecodeCompletedCounts(v)
+		if err != nil {
+			return err
+		}
+		counts = c
+		return nil
+	})
+	return counts, err
+}
+
+// ForEachCompletedTenant calls fn once for each tenant with 0x26
+// completed_event records for object id whose encoded tenant part is not set
+// in skip. It skips shard-local NoTenant keys by stopping before the NoTenant
+// marker and jumps across each tenant's span so it does not scan 0x02/0x03.
+func ForEachCompletedTenant(look Look, acct *account.Statement, id catalog.ObjectID, skip map[string]bool, fn func(keyspace.Tenant, consumerkey.CompletedCounts) error) error {
+	pos := consumerkey.CompletedEventGroupSpan(id).Start
+	end := bytes.TrimSuffix(consumerkey.CompletedShardCountsKey(id), []byte{0x00})
+	for bytes.Compare(pos, end) < 0 {
+		var (
+			found  bool
+			kt     keyspace.Tenant
+			counts consumerkey.CompletedCounts
+			has01  bool
+		)
+		err := look(pos, end, func(k, v []byte) error {
+			if err := pass(acct, len(k)+len(v)); err != nil {
+				return err
+			}
+			_, decodedTenant, _, err := consumerkey.DecodeCompletedEventPrefix(k)
+			if err != nil {
+				return err
+			}
+			if !decodedTenant.HasTenant() {
+				return errNextCompletedTenant
+			}
+			found, kt = true, decodedTenant
+			if _, _, err := consumerkey.DecodeCompletedCountsKey(k); err == nil {
+				c, err := consumerkey.DecodeCompletedCounts(v)
+				if err != nil {
+					return err
+				}
+				counts, has01 = c, true
+			}
+			return errNextCompletedTenant
+		})
+		if err != nil && !errors.Is(err, errNextCompletedTenant) {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		span, err := consumerkey.CompletedEventSpan(id, kt.Scope())
+		if err != nil {
+			return err
+		}
+		pos = span.End
+		part, err := streamkey.EncodeStreamTenantPart(kt)
+		if err != nil {
+			return err
+		}
+		if skip[string(part)] {
+			continue
+		}
+		if !has01 {
+			counts, err = ReadCompletedCounts(look, acct, id, kt)
+			if err != nil {
+				return err
+			}
+		}
+		if counts.Count == 0 {
+			continue
+		}
+		if err := fn(kt, counts); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ConsumerTenant is the counts of one Consumer for one tenant, or for the

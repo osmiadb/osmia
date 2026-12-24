@@ -341,3 +341,102 @@ func TestConsumerBackfillDiskFullFinishesWorkAndExpirePropagatesDiskFull(t *test
 		}
 	})
 }
+
+func TestWithDeliveryCompletedDefaultsAndZero(t *testing.T) {
+	c := adjudicatorConsumer(&catalog.Consumer{
+		ID: 1, Stream: 2, Start: catalog.StartLatest{},
+		DeliveryPolicy: catalog.DeliveryPolicy{AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1},
+	})
+	if c.CompletedMaxAgeMicros != catalog.ConsumerCompletedMaxAgeDefaultMicros || c.CompletedMaxSizeBytes != catalog.CompletedMaxSizeDefaultBytes {
+		t.Errorf("default consumer completed = (%d, %d), want (%d, %d)", c.CompletedMaxAgeMicros, c.CompletedMaxSizeBytes, catalog.ConsumerCompletedMaxAgeDefaultMicros, catalog.CompletedMaxSizeDefaultBytes)
+	}
+	s, err := adjudicatorSchedule(&catalog.Schedule{
+		ID: 3, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 1 << 20, Anchor: catalog.StampAt(1),
+		DeliveryPolicy: catalog.DeliveryPolicy{AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1},
+	}, dberr.Ident{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.CompletedMaxAgeMicros != catalog.ScheduleCompletedMaxAgeDefaultMicros || s.CompletedMaxSizeBytes != catalog.CompletedMaxSizeDefaultBytes {
+		t.Errorf("default schedule completed = (%d, %d), want (%d, %d)", s.CompletedMaxAgeMicros, s.CompletedMaxSizeBytes, catalog.ScheduleCompletedMaxAgeDefaultMicros, catalog.CompletedMaxSizeDefaultBytes)
+	}
+	s0, err := adjudicatorSchedule(&catalog.Schedule{
+		ID: 4, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 1 << 20, Anchor: catalog.StampAt(1),
+		DeliveryPolicy: catalog.DeliveryPolicy{
+			AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1,
+			CompletedMaxAge: opt.Some[ids.DurationMicros](0), CompletedMaxSize: opt.Some[uint64](catalog.CompletedMaxSizeMinBytes),
+		},
+	}, dberr.Ident{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s0.CompletedMaxAgeMicros != 0 || s0.CompletedMaxSizeBytes != catalog.CompletedMaxSizeMinBytes {
+		t.Errorf("explicit zero schedule completed = (%d, %d), want (0, %d)", s0.CompletedMaxAgeMicros, s0.CompletedMaxSizeBytes, catalog.CompletedMaxSizeMinBytes)
+	}
+}
+
+func TestCompletedDueTriggersAgeZeroAndSize(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		m := openTestMachine(t, clk, ex)
+		const id ids.ObjectID = 9
+		raw, err := consumerkey.EncodeCompletedCounts(consumerkey.CompletedCounts{
+			Count: 3, SizeBytes: 2 << 20, OldestCompletedAt: opt.Some[ids.EpochMicros](100),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry, err := logentry.EncodeEntry(logentry.Entry{
+			LeaderTime:     clk.Now(),
+			CatalogVersion: 1,
+			Mutations:      []logentry.Mutation{logentry.TablePut{Key: consumerkey.CompletedShardCountsKey(id), Value: raw}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Apply(1, entry); err != nil {
+			t.Fatal(err)
+		}
+		v, err := m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cerr := v.Close(); cerr != nil {
+				t.Error(cerr)
+			}
+		}()
+
+		// Future age, within size: not due, returns oldest + maxAge.
+		c := adjudicatorConsumer(&catalog.Consumer{ID: id, Stream: 8, Start: catalog.StartLatest{}, DeliveryPolicy: catalog.DeliveryPolicy{
+			CompletedMaxAge: opt.Some[ids.DurationMicros](500), CompletedMaxSize: opt.Some[uint64](4 << 20),
+		}})
+		at, due, err := completedDue(v, c, 200)
+		if err != nil || due || at != opt.Some[ids.EpochMicros](600) {
+			t.Fatalf("future age: (%v, %v, %v), want (Some(600), false, nil)", at, due, err)
+		}
+		// Age reached: due.
+		at, due, err = completedDue(v, c, 600)
+		if err != nil || !due || at != opt.Some[ids.EpochMicros](600) {
+			t.Fatalf("reached age: (%v, %v, %v), want (Some(600), true, nil)", at, due, err)
+		}
+		// Size exceeded even when age is in the future: due.
+		c.CompletedMaxSizeBytes = 1 << 20
+		at, due, err = completedDue(v, c, 200)
+		if err != nil || !due || at != opt.Some[ids.EpochMicros](600) {
+			t.Fatalf("size exceeded: (%v, %v, %v), want (Some(600), true, nil)", at, due, err)
+		}
+		// completed_max_age == 0 with Count > 0: due immediately for drain.
+		c.CompletedMaxAgeMicros, c.CompletedMaxSizeBytes = 0, 4<<20
+		at, due, err = completedDue(v, c, 0)
+		if err != nil || !due || at.IsSome() {
+			t.Fatalf("age zero: (%v, %v, %v), want (None, true, nil)", at, due, err)
+		}
+	})
+}

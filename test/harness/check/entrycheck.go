@@ -179,6 +179,9 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 		EmitResult:   nil,
 		DLQFails:     nil,
 	}, leaderTime, lsn))
+	if ex, ok := op.Request.ExecuteTx(); ok {
+		txmodel.RecordSettlements(b, ex.Settlements)
+	}
 	prior := make([]sqlmodel.Result, len(stmts))
 	origSteps := op.Request.Steps()
 	parsed := c.probes.Parsed()

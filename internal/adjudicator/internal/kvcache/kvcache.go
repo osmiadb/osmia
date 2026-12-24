@@ -9,7 +9,8 @@
 // value, which is not an empty value: a key can exist with 0 bytes. A
 // window that is not known holds no keys: it only says when the range last
 // changed. Each item has the LSN of the state that it holds, and an ID:
-// PointID of its key, or WindowID of its range.
+// PointID of its key, WindowID of its range, or a caller-supplied ID for a
+// loose range item stored via PutLooseID.
 //
 // # Freshness
 //
@@ -234,6 +235,15 @@ func (c *Cache) putValue(key []byte, value opt.Val[[]byte], lsn logentry.LSN) {
 // range that no run replays.
 func (c *Cache) PutWindow(span keyspace.Span, entries []commitrequest.KeyValue, complete bool, lsn logentry.LSN, loose bool) {
 	c.put(&Item{id: WindowID(span), key: span.Start, end: span.End, window: true, known: true, entries: entries, complete: complete, lsn: lsn, loose: loose})
+}
+
+// PutLooseID holds entries as the keys of a loose range item over span in the
+// state at lsn under the caller-supplied id. id must be disjoint from PointID,
+// WindowID, and IDs used for other projections of span. ApplyCommit drops the
+// item only when an entry writes a key or range overlapping span, and never
+// touches it on unrelated writes or Window replay.
+func (c *Cache) PutLooseID(id string, span keyspace.Span, entries []commitrequest.KeyValue, complete bool, lsn logentry.LSN) {
+	c.put(&Item{id: id, key: span.Start, end: span.End, window: true, known: true, entries: entries, complete: complete, lsn: lsn, loose: true})
 }
 
 func (c *Cache) pushFront(it *Item) {

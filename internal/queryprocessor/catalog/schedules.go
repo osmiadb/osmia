@@ -50,6 +50,12 @@ func (*Schedule) Events() *EventSchema { return &noEvents }
 // Object returns the kind and the ID of the Schedule.
 func (s *Schedule) Object() NameTarget { return NameTarget{Kind: KindSchedule, ID: s.ID} }
 
+// EffectiveCompletedMaxAge returns the completed_max_age of s, falling back
+// to ScheduleCompletedMaxAgeDefaultMicros when unset.
+func (s *Schedule) EffectiveCompletedMaxAge() ids.DurationMicros {
+	return s.CompletedMaxAgeOr(ScheduleCompletedMaxAgeDefaultMicros)
+}
+
 // Limits returns the limits of the ticks of s: a Schedule is a Queue of
 // ticks with a max_size.
 func (s *Schedule) Limits() Limits {
@@ -125,6 +131,8 @@ func scheduleMessage(s *Schedule) *internalv1.ScheduleDescriptor {
 		Paused:                 s.PausedAt.IsSome(),
 		PausedAtMicros:         int64(orZero(s.PausedAt)),
 		AnchorMicros:           s.Anchor.micros(),
+		CompletedMaxAgeMicros:  new(int64(s.EffectiveCompletedMaxAge())),
+		CompletedMaxSizeBytes:  new(s.EffectiveCompletedMaxSize()),
 	}
 }
 
@@ -132,7 +140,7 @@ func scheduleMessage(s *Schedule) *internalv1.ScheduleDescriptor {
 // when msg has the value of a setting that it marks as missing.
 func schedule(id ObjectID, msg *internalv1.ScheduleDescriptor) (*Schedule, error) {
 	owner := fmt.Sprintf("the schedule %d", id)
-	policy, err := deliveryPolicy(owner, msg)
+	policy, err := deliveryPolicy(owner, msg, ScheduleCompletedMaxAgeDefaultMicros, msg.CompletedMaxAgeMicros, msg.CompletedMaxSizeBytes)
 	if err != nil {
 		return nil, err
 	}

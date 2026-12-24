@@ -27,6 +27,30 @@ type DeliveryPolicy struct {
 	// DeadLetterMaxSize the most bytes of events that it keeps on one shard.
 	DeadLetterMaxAge  opt.Val[ids.DurationMicros]
 	DeadLetterMaxSize opt.Val[uint64]
+	// CompletedMaxAge is how long completed_events() keeps a terminal record,
+	// in microseconds; 0 disables recording. When absent, the object's default
+	// applies (24 hours for Consumer/Queue, 7 days for Schedule).
+	CompletedMaxAge opt.Val[ids.DurationMicros]
+	// CompletedMaxSize is the most bytes of 0x02 completed_event records kept
+	// on one shard. When absent, CompletedMaxSizeDefaultBytes (64 MiB) applies.
+	CompletedMaxSize opt.Val[uint64]
+}
+
+// CompletedMaxAgeOr returns CompletedMaxAge when set, or def when absent.
+func (d DeliveryPolicy) CompletedMaxAgeOr(def ids.DurationMicros) ids.DurationMicros {
+	if age, ok := d.CompletedMaxAge.Get(); ok {
+		return age
+	}
+	return def
+}
+
+// EffectiveCompletedMaxSize returns CompletedMaxSize when set, or
+// CompletedMaxSizeDefaultBytes when absent.
+func (d DeliveryPolicy) EffectiveCompletedMaxSize() uint64 {
+	if size, ok := d.CompletedMaxSize.Get(); ok {
+		return size
+	}
+	return CompletedMaxSizeDefaultBytes
 }
 
 // TenantDeliveryLimits is the settings of the deliveries that hold for one
@@ -62,6 +86,12 @@ func (d DeliveryPolicy) validate(owner string) error {
 	if size, ok := d.DeadLetterMaxSize.Get(); ok && size < DeadLetterMaxSizeMinBytes {
 		return fmt.Errorf("%s has a dead_letter_max_size of %d bytes", owner, size)
 	}
+	if age, ok := d.CompletedMaxAge.Get(); ok && age < 0 {
+		return fmt.Errorf("%s has a completed_max_age of %d microseconds", owner, age)
+	}
+	if size, ok := d.CompletedMaxSize.Get(); ok && size < CompletedMaxSizeMinBytes {
+		return fmt.Errorf("%s has a completed_max_size of %d bytes", owner, size)
+	}
 	return nil
 }
 
@@ -94,8 +124,10 @@ type deliveryMessage interface {
 
 // deliveryPolicy returns the settings of the deliveries in msg, of the
 // object that owner names. It fails when msg has the value of a setting
-// that it marks as missing.
-func deliveryPolicy(owner string, msg deliveryMessage) (DeliveryPolicy, error) {
+// that it marks as missing. Absent optional completed_max_age_micros and
+// completed_max_size_bytes fields take defaultCompletedMaxAge and
+// CompletedMaxSizeDefaultBytes, while an explicit 0 is preserved.
+func deliveryPolicy(owner string, msg deliveryMessage, defaultCompletedMaxAge ids.DurationMicros, rawCompletedAge *int64, rawCompletedSize *uint64) (DeliveryPolicy, error) {
 	age, err := present(owner, "dead_letter_max_age", msg.GetHasDeadLetterMaxAge(), ids.DurationMicros(msg.GetDeadLetterMaxAgeMicros()))
 	if err != nil {
 		return DeliveryPolicy{}, err
@@ -103,6 +135,14 @@ func deliveryPolicy(owner string, msg deliveryMessage) (DeliveryPolicy, error) {
 	size, err := present(owner, "dead_letter_max_size", msg.GetHasDeadLetterMaxSize(), msg.GetDeadLetterMaxSizeBytes())
 	if err != nil {
 		return DeliveryPolicy{}, err
+	}
+	completedAge := defaultCompletedMaxAge
+	if rawCompletedAge != nil {
+		completedAge = ids.DurationMicros(*rawCompletedAge)
+	}
+	completedSize := CompletedMaxSizeDefaultBytes
+	if rawCompletedSize != nil {
+		completedSize = *rawCompletedSize
 	}
 	return DeliveryPolicy{
 		MaxInflight:       nonZero(msg.GetMaxInflight()),
@@ -113,6 +153,8 @@ func deliveryPolicy(owner string, msg deliveryMessage) (DeliveryPolicy, error) {
 		RetryDelayMax:     ids.DurationMicros(msg.GetRetryDelayMaxMicros()),
 		DeadLetterMaxAge:  age,
 		DeadLetterMaxSize: size,
+		CompletedMaxAge:   opt.Some(completedAge),
+		CompletedMaxSize:  opt.Some(completedSize),
 	}, nil
 }
 

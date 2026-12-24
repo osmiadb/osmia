@@ -113,8 +113,10 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 				{"CREATE QUEUE q WITH (max_age = '1 day')", invalidRequest},
 				{"CREATE QUEUE q WITH (on_full = 'REJECT')", invalidRequest},
 				{"CREATE QUEUE q WITH (retry_delay_min = '2 seconds', retry_delay_max = '1 second')", invalidValue},
-				{"CREATE QUEUE q WITH (completed_max_age = '1 hour')", unbuilt},
-				{"CREATE QUEUE q WITH (completed_max_size = '1 MiB')", unbuilt},
+				{"CREATE QUEUE q WITH (completed_max_age = '-1 second')", invalidValue},
+				{"CREATE QUEUE q WITH (completed_max_age = NULL)", invalidValue},
+				{"CREATE QUEUE q WITH (completed_max_size = '1023 KiB')", invalidValue},
+				{"CREATE QUEUE q WITH (completed_max_size = NULL)", invalidValue},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
 			}
@@ -133,7 +135,12 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 				sqlStep("CREATE QUEUE gq (a INT64) WITH (max_size_per_tenant = NULL, dead_letter_max_age = NULL, dead_letter_max_size = NULL, dead_letter_max_size_per_tenant = NULL)"),
 			)
 			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER QUEUE gq SET (dead_letter_max_size_per_tenant = '1 MiB')"))
-			cl.execDDL(t, sqlStep("ALTER QUEUE payment_retries SET (dead_letter_max_size_per_tenant = '2 MiB')"), sqlStep("ALTER QUEUE payment_retries SET (dead_letter_max_size_per_tenant = NULL)"))
+			cl.execDDL(t,
+				sqlStep("ALTER QUEUE payment_retries SET (dead_letter_max_size_per_tenant = '2 MiB')"),
+				sqlStep("ALTER QUEUE payment_retries SET (dead_letter_max_size_per_tenant = NULL)"),
+				sqlStep("CREATE QUEUE qc (a INT64) WITH (completed_max_age = '0 seconds', completed_max_size = '1 MiB')"),
+				sqlStep("ALTER QUEUE qc SET (completed_max_age = '3650 days', completed_max_size = '16 TiB')"),
+			)
 		},
 	})
 }
@@ -169,6 +176,8 @@ func TestQueueStreamDDLConsumers(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep("ALTER CONSUMER billing SET (max_inflight_per_tenant = 1, max_defer = 1000, dead_letter_max_age = NULL)"),
 				sqlStep("ALTER CONSUMER listener SET (max_inflight = 1)"),
+				sqlStep("CREATE CONSUMER comp ON changed WITH (completed_max_age = '0 seconds', completed_max_size = '1 MiB')"),
+				sqlStep("ALTER CONSUMER comp SET (completed_max_age = '3650 days', completed_max_size = '16 TiB')"),
 			)
 			for _, f := range []struct {
 				sql  string
@@ -184,7 +193,10 @@ func TestQueueStreamDDLConsumers(t *testing.T) {
 				{"CREATE CONSUMER c ON changed WITH (max_inflight = 10001)", invalidValue},
 				{"CREATE CONSUMER c ON changed WITH (max_defer = 1001)", invalidValue},
 				{"CREATE CONSUMER c ON changed START AT TIMESTAMP '2026-04-01 00:00:00'", invalidValue},
-				{"CREATE CONSUMER c ON changed WITH (completed_max_age = '1 hour')", unbuilt},
+				{"CREATE CONSUMER c ON changed WITH (completed_max_age = '-1 second')", invalidValue},
+				{"CREATE CONSUMER c ON changed WITH (completed_max_age = NULL)", invalidValue},
+				{"CREATE CONSUMER c ON changed WITH (completed_max_size = '1023 KiB')", invalidValue},
+				{"CREATE CONSUMER c ON changed WITH (completed_max_size = NULL)", invalidValue},
 				{"ALTER CONSUMER billing SET (max_inflight = 4)", invalidRequest},
 				{"ALTER CONSUMER listener SET (max_inflight_per_tenant = 4)", invalidRequest},
 				{"ALTER CONSUMER listener SET (start_at = 'EARLIEST')", invalidRequest},

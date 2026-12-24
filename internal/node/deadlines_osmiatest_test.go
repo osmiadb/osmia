@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/node/internal/streamupkeep"
@@ -95,6 +96,23 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 			t.Fatalf("after the TERM, the DLQ has %d events, want 1", got)
 		}
 		return at, func() bool { return deadLetters(t, n, id) == 0 }
+	},
+	adjudicator.DeadlineCompletedAge: func(t *testing.T, n *Node, _ *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
+		def := testStream()
+		def.ID = createStream(t, n, "jobs", *def)
+		c := consumerDef()
+		c.AckWait, c.CompletedMaxAge = ids.DurationMicrosOf(time.Hour), opt.Some(ids.DurationMicrosOf(deadlineDelay))
+		id := uint64(createConsumer(t, n, "w", def, "jobs", c))
+		emitEvents(t, n, def.ID, *def, "", 1)
+		d := deliverOn(t, n, n.global, def.ID, id, 1)
+		at := clk.Now().Add(deadlineDelay)
+		settleOn(t, n, n.global, def.ID, id, d[0].Receipt, commitrequest.SettleAck, 0)
+		if got := keysOf(t, n, consumerkey.CompletedEventGroupSpan(ids.ObjectID(id))); got == 0 {
+			t.Fatalf("after the ACK, completed_event has no keys")
+		}
+		return at, func() bool {
+			return keysOf(t, n, consumerkey.CompletedEventGroupSpan(ids.ObjectID(id))) == 0
+		}
 	},
 	adjudicator.DeadlineScheduleFire: func(t *testing.T, n *Node, _ *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
 		s := pausedScheduleDef()

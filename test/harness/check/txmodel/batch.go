@@ -166,6 +166,9 @@ type BatchRun struct {
 	// alteredConsumers the ALTER CONSUMER statements, in their order.
 	createdConsumers map[string]*syntax.CreateConsumer
 	alteredConsumers []*syntax.AlterConsumer
+	// completed tracks completed_event (0x26) point keys and delete ranges
+	// authorized by statements executed in this batch.
+	completed completedExpect
 	// wrong holds what the entry lacks for the statements to run.
 	wrong []string
 	// ids gives the values of NOW() and uuidv7() of the batch.
@@ -253,6 +256,7 @@ func NewBatchRun(cfg BatchRunConfig) *BatchRun {
 		dlqFails:         cfg.DLQFails,
 		createdConsumers: map[string]*syntax.CreateConsumer{},
 		alteredConsumers: nil,
+		completed:        newCompletedExpect(),
 		wrong:            nil,
 		ids:              ids,
 		fails:            0,
@@ -587,101 +591,6 @@ func (b *BatchRun) deleteRanges(spans []keyspace.Span, covers func(ref RowRef, r
 	}
 }
 
-// truncateSpans returns the ranges of the keys that TRUNCATE TABLE of t
-// deletes for the tenant tn of the batch, or for no tenant when tn is "": the
-// rows of the tenant of a table with a tenant column, with their entries,
-// and otherwise every row, index entry, unique entry, and row ID map entry of
-// t. It leaves out the counters of the AUTO_INCREMENT columns and of the row
-// IDs, which a truncate keeps.
-func truncateSpans(layout sqlmodel.TenantLayout, t *catalog.Table, tn string) ([]keyspace.Span, error) {
-	if tn == "" || !t.HasTenant() {
-		id := t.ID
-		return []keyspace.Span{
-			tablekey.TableRowGroupSpan(id),
-			tablekey.IndexEntryGroupSpan(id),
-			tablekey.UniqueEntryGroupSpan(id),
-			tablekey.RowIdMapGroupSpan(id),
-		}, nil
-	}
-	return TenantSpans(layout, t, tn)
-}
-
-// TenantSpans returns the ranges of the keys of the rows of the tenant tn
-// under layout, a tenant ref of the tenant type of t, which has a tenant
-// column, and of their entries: of the indexes, of the unique constraints, of
-// the keys of the links, and of the row ID map.
-func TenantSpans(layout sqlmodel.TenantLayout, t *catalog.Table, tn string) ([]keyspace.Span, error) {
-	scope := layout.Keyspace(tn).Scope()
-	rows, err := tablekey.TableRowSpan(t.ID, scope)
-	if err != nil {
-		return nil, err
-	}
-	spans := []keyspace.Span{rows}
-	for _, ix := range t.Indexes {
-		s, err := tablekey.IndexEntrySpan(t.ID, ix.ID, scope)
-		if err != nil {
-			return nil, err
-		}
-		spans = append(spans, s)
-	}
-	for _, u := range t.Uniques {
-		s, err := tablekey.UniqueEntrySpan(t.ID, u.ID, scope)
-		if err != nil {
-			return nil, err
-		}
-		spans = append(spans, s)
-	}
-	rowIDMap, err := tablekey.RowIdMapSpan(t.ID, scope)
-	if err != nil {
-		return nil, err
-	}
-	spans = append(spans, rowIDMap)
-	return spans, nil
-}
-
-// purgeSpans returns the ranges of the keys that PURGE TENANT of the tenant
-// tn deletes on the state of the batch: the idempotency keys of the tenant,
-// and of each table whose tenant column has the tenant type of tn, in the
-// order of the object IDs of the tables, the rows of the tenant with their
-// entries, and the counters of the tenant of its AUTO_INCREMENT columns and
-// of its row IDs.
-func (b *BatchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
-	scope := b.model.layout.Keyspace(tn).Scope()
-	typeID := b.model.layout.TypeOf(tn)
-	idempotency, err := keyspace.IdempotencyKeySpan(scope)
-	if err != nil {
-		return nil, err
-	}
-	spans := []keyspace.Span{idempotency}
-	for _, id := range slices.Sorted(maps.Keys(b.model.tables)) {
-		t := b.model.tables[id]
-		if !t.HasTenant() || t.TenantTypeID() != typeID {
-			continue
-		}
-		ts, err := TenantSpans(b.model.layout, t, tn)
-		if err != nil {
-			return nil, err
-		}
-		spans = append(spans, ts...)
-		for _, c := range t.Columns {
-			if !c.AutoIncrement {
-				continue
-			}
-			counters, err := tablekey.AutoIncrementSpan(id, c.ID, scope)
-			if err != nil {
-				return nil, err
-			}
-			spans = append(spans, counters)
-		}
-		rowIDCounter, err := tablekey.RowIdCounterSpan(id, scope)
-		if err != nil {
-			return nil, err
-		}
-		spans = append(spans, rowIDCounter)
-	}
-	return spans, nil
-}
-
 // Run runs the statement s with the parameters params. It returns the result
 // of a query that reads a table, or of a statement with RETURNING, and nil for
 // another statement. It returns an error when the statement fails on the state
@@ -769,7 +678,38 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		b.auth.expectObjectGrantDelete(catalog.GrantTargetStream, schemaOf(s.Name), s.Name.Name.Name)
 		if s.Cascade {
 			b.auth.expectStreamCascadeGrantDelete(id, s.Name.Name.Name, b.createdConsumers)
+			for _, cid := range streamConsumersInBatch(b, id) {
+				b.completed.allowGroupRange(cid)
+			}
 		}
+		return nil, nil
+	case *syntax.DropQueue:
+		name := s.Name.Name.Name
+		id, ok := queueByNameInBatch(b, name)
+		if !ok {
+			if s.IfExists {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("no Queue has the name %s", name)
+		}
+		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
+		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
+		b.auth.expectObjectGrantDelete(catalog.GrantTargetQueue, schemaOf(s.Name), name)
+		b.completed.allowGroupRange(id)
+		return nil, nil
+	case *syntax.DropConsumer:
+		name := s.Name.Name.Name
+		id, ok := consumerByNameInBatch(b, name)
+		if !ok {
+			if s.IfExists {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("no Consumer has the name %s", name)
+		}
+		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
+		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
+		b.auth.expectObjectGrantDelete(catalog.GrantTargetConsumer, schemaOf(s.Name), name)
+		b.completed.allowGroupRange(id)
 		return nil, nil
 	case *syntax.AlterTable:
 		return nil, b.alterTable(s)
@@ -789,7 +729,11 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		return nil, b.alterEvents(catalog.KindStream, &s.AlterEvents)
 	case *syntax.AlterQueue:
 		return nil, b.alterEvents(catalog.KindQueue, &s.AlterEvents)
-	case *syntax.Emit, *syntax.TruncateStream, *syntax.Cancel:
+	case *syntax.TruncateStream:
+		return nil, b.completed.allowTruncateStream(b, s.Stream.Name.Name)
+	case *syntax.TruncateQueue:
+		return nil, b.completed.allowTruncateQueue(b, s.Queue.Name.Name)
+	case *syntax.Emit, *syntax.Cancel:
 		e, ok := s.(*syntax.Emit)
 		if !ok {
 			return nil, nil
@@ -829,7 +773,10 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		return nil, b.auth.recordAuthStmt(s)
 	case *syntax.SetAutoIncrement:
 		return nil, b.setAutoIncrement(s, params)
-	case *syntax.Settle, *syntax.Redrive, *syntax.SeekConsumer:
+	case *syntax.Settle:
+		b.completed.recordSettle(b, s)
+		return nil, nil
+	case *syntax.Redrive, *syntax.SeekConsumer:
 		// The checks of the Consumers compare the moves of the events of the
 		// entry with these statements (consumercheck).
 		return nil, nil
@@ -883,6 +830,9 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			t := b.model.tables[ref.Table]
 			return t != nil && t.HasTenant() && rowTenantIs(b.model.layout, t, row, tn)
 		})
+		if err := b.completed.allowPurge(b, tn); err != nil {
+			return nil, err
+		}
 		return nil, nil
 	case *syntax.Insert:
 		if s.Table == nil {
@@ -982,6 +932,7 @@ func (b *BatchRun) schedule(s syntax.Statement) error {
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(id))] = true
 		b.auth.expectObjectGrantDelete(catalog.GrantTargetSchedule, schemaOf(s.Name), name)
+		b.completed.allowGroupRange(id)
 	case *syntax.AlterSchedule:
 		if !exists(s.Name.Name.Name) {
 			return fmt.Errorf("no Schedule has the name %s", s.Name.Name.Name)

@@ -6,12 +6,14 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/txmodel"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
@@ -41,16 +43,18 @@ func isShardLocalTenantStatsKey(key []byte) bool {
 }
 
 func isShardLocalCompletedEventKey(key []byte) bool {
-	if _, err := consumerkey.DecodeCompletedShardCountsKey(key); err == nil {
-		return true
+	info, ok := checkcore.DecodeCompletedKey(key)
+	if !ok {
+		return false
 	}
-	if _, _, _, err := consumerkey.DecodeCompletedBucketAgeKey(key); err == nil {
+	switch info.Kind {
+	case checkcore.CompletedKeyShardCounts, checkcore.CompletedKeyBucketAge, checkcore.CompletedKeyBucketByID:
 		return true
+	case checkcore.CompletedKeyCounts, checkcore.CompletedKeyRecord, checkcore.CompletedKeyByTime:
+		return false
+	default:
+		return false
 	}
-	if _, _, err := consumerkey.DecodeCompletedBucketByIDKey(key); err == nil {
-		return true
-	}
-	return false
 }
 
 type statsOrCompletedRule struct {
@@ -275,6 +279,86 @@ func checkCompletedTenantShard(sm shardmap.Map, shardID ids.ShardID, key []byte,
 		return []history.Violation{ShardViolation("SH-1", "completed_event key %x %s is on shard %q (%s), want %q", key, checkcore.DescribeTenant(hasTenant, tenantID), shardID, where, want)}
 	}
 	return nil
+}
+
+func authorizedMarkerlessCompleted(ch *txmodel.EntryChanges) bool {
+	if allDroppedCompletedRanges(ch.Completed, ch.DroppedObjects) {
+		return true
+	}
+	if ch.HasNonConsumerUpkeepEffects() {
+		return false
+	}
+	var objID ids.ObjectID
+	haveObj := false
+	hasRecordDelete := false
+	hasRecordPut := false
+	setObj := func(id ids.ObjectID) bool {
+		if !haveObj {
+			objID, haveObj = id, true
+			return true
+		}
+		return id == objID
+	}
+	for _, m := range ch.Completed {
+		var key []byte
+		var isPut bool
+		switch m := m.(type) {
+		case logentry.TablePut:
+			key, isPut = m.Key, true
+		case logentry.TableDelete:
+			key = m.Key
+		default:
+			return false
+		}
+		info, ok := checkcore.DecodeCompletedKey(key)
+		if !ok || !setObj(info.ObjectID) {
+			return false
+		}
+		if info.Kind == checkcore.CompletedKeyRecord || info.Kind == checkcore.CompletedKeyByTime {
+			if isPut {
+				hasRecordPut = true
+			} else if info.Kind == checkcore.CompletedKeyRecord {
+				hasRecordDelete = true
+			}
+		}
+	}
+	for _, m := range ch.CState {
+		var key []byte
+		switch m := m.(type) {
+		case logentry.TablePut:
+			key = m.Key
+		case logentry.TableDelete:
+			key = m.Key
+		default:
+			return false
+		}
+		cid, _, _, err := consumerkey.DecodeConsumerStatePrefix(key)
+		if err != nil || !setObj(cid) {
+			return false
+		}
+	}
+	for _, m := range ch.SchedState {
+		var key []byte
+		switch m := m.(type) {
+		case logentry.TablePut:
+			key = m.Key
+		case logentry.TableDelete:
+			key = m.Key
+		default:
+			return false
+		}
+		sid, err := streamkey.DecodeScheduleStateKey(key)
+		if err != nil || !setObj(sid) {
+			return false
+		}
+	}
+	// Without any consumer_state mutation, only age/size expiry can write 0x26
+	// keys, and each expiry step deletes at least one 0x02 record without
+	// writing new 0x02/0x03 records.
+	if len(ch.CState) == 0 && (!hasRecordDelete || hasRecordPut) {
+		return false
+	}
+	return haveObj
 }
 
 func allDroppedCompletedRanges(muts []logentry.Mutation, dropped []catalog.ObjectID) bool {

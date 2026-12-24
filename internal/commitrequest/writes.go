@@ -18,6 +18,9 @@ import (
 const (
 	MaxOrderingKeyBytes = 255
 	MaxEventNameBytes   = 255
+	// MaxCompletedEvictPerSettle is the maximum number of oldest completed_event
+	// records that one settlement deletes inline to stay within completed_max_size.
+	MaxCompletedEvictPerSettle = 8
 )
 
 // A transaction counts in its writes what the entry of its commit writes for
@@ -62,10 +65,11 @@ const (
 // in process, in the DLQ, and waiting for a delivery after a REDRIVE and
 // after a SEEK.
 var (
-	maxInflightBytes   = consumerkey.ConsumerInflightSize(largestKey, longestReason)
-	maxDeadLetterBytes = consumerkey.ConsumerDeadLetterSize(largestKey, longestReason)
-	maxPendingBytes    = consumerkey.ConsumerPendingSize(largestKey, longestReason, false)
-	maxVisibleBytes    = consumerkey.ConsumerPendingSize(largestKey, opt.None[int](), false)
+	maxInflightBytes        = consumerkey.ConsumerInflightSize(largestKey, longestReason)
+	maxDeadLetterBytes      = consumerkey.ConsumerDeadLetterSize(largestKey, longestReason)
+	maxPendingBytes         = consumerkey.ConsumerPendingSize(largestKey, longestReason, false)
+	maxVisibleBytes         = consumerkey.ConsumerPendingSize(largestKey, opt.None[int](), false)
+	maxCompletedRecordBytes = consumerkey.CompletedRecordSize(longestReason)
 )
 
 // sizeOf returns the size of s, or none when s has no value.
@@ -142,6 +146,46 @@ func queueBound(b *writeBound, st ids.ObjectID, tenant keyspace.Tenant, part int
 	b.n += part + StreamDeleteBytes
 }
 
+// completedBound adds to b the most bytes that recording one 0x26 terminal
+// record (including overwriting a prior REDRIVE record) and evicting up to
+// MaxCompletedEvictPerSettle oldest records for completed_max_size can write.
+// Evicted records may belong to any tenant on the shard, so eviction key
+// lengths use a maximum-length tenant ID of the same tenant type.
+func completedBound(b *writeBound, c ids.ObjectID, tenant keyspace.Tenant) {
+	evictTenant := tenant
+	if tenant.HasTenant() {
+		evictTenant = keyspace.ForTenant(tenant.TypeID(), strings.Repeat("t", 128))
+	}
+	b.add(consumerkey.CompletedRecordKey(c, tenant, [16]byte{}))
+	b.n += maxCompletedRecordBytes
+	b.add(consumerkey.CompletedByTimeKey(c, tenant, 0, [16]byte{}))
+	b.add(consumerkey.CompletedByTimeKey(c, tenant, 0, [16]byte{}))
+	b.add(consumerkey.CompletedCountsKey(c, tenant))
+	b.n += consumerkey.CompletedCountsMaxSize
+	b.add(consumerkey.CompletedShardCountsKey(c), nil)
+	b.n += consumerkey.CompletedCountsMaxSize
+	bucketAge, err := consumerkey.CompletedBucketAgeKey(c, 0, 0)
+	b.add(bucketAge, err)
+	b.add(bucketAge, nil)
+	bucketByID, err := consumerkey.CompletedBucketByIDKey(c, 0)
+	b.add(bucketByID, err)
+	b.n += consumerkey.CompletedBucketTimeValueSize
+
+	var evict writeBound
+	evict.add(consumerkey.CompletedRecordKey(c, evictTenant, [16]byte{}))
+	evict.add(consumerkey.CompletedByTimeKey(c, evictTenant, 0, [16]byte{}))
+	evict.add(consumerkey.CompletedCountsKey(c, evictTenant))
+	evict.n += consumerkey.CompletedCountsMaxSize
+	evict.add(bucketAge, nil)
+	evict.add(bucketAge, nil)
+	evict.add(bucketByID, nil)
+	evict.n += consumerkey.CompletedBucketTimeValueSize
+	if evict.err != nil && b.err == nil {
+		b.err = evict.err
+	}
+	b.n += MaxCompletedEvictPerSettle * evict.n
+}
+
 // MaxWrites returns the most bytes that the entry of a request writes for
 // the settlement s, as a transaction counts its writes. It fails when a key
 // cannot hold the tenant of s.
@@ -162,7 +206,10 @@ func queueBound(b *writeBound, st ids.ObjectID, tenant keyspace.Tenant, part int
 // A NAK or a DEFER writes the record with a new state and a new time, which
 // moves its key by state and the key of the tenant among the earliest
 // waiting events, or, at max_deliver or max_defer, moves the event to the
-// DLQ as a TERM does. An EXTEND writes the record with a new deadline. A
+// DLQ as a TERM does. Each terminal outcome (ACK, TERM, MAX_DELIVER, and
+// MAX_DEFER) may also write one completed_event record (replacing any older
+// record from before a REDRIVE) and evict up to MaxCompletedEvictPerSettle
+// oldest records inline. An EXTEND writes the record with a new deadline. A
 // record keeps the reason of an earlier NAK, DEFER, or TERM when s gives
 // none, so each record counts the longest reason.
 //
@@ -225,6 +272,7 @@ func (s ConsumerSettle) MaxWrites() (int, error) {
 		end.add(consumerkey.ConsumerHeldPosKey(c, tenant, consumerkey.HeldByDLQ, 0))
 		end.n += consumerHeldBytes
 	}
+	completedBound(&end, c, tenant)
 	queueBound(&end, st, tenant, part)
 	if end.err != nil {
 		return 0, end.err

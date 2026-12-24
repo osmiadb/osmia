@@ -201,8 +201,9 @@ func (e *consumerEnv) mustCommit(t *testing.T, ops ...commitrequest.StreamOp) An
 // testConsumer returns a Consumer of the stream with short times.
 func testConsumer(id uint64, stream logentry.StreamID) Consumer {
 	return Consumer{
-		ID: ids.ObjectID(id), Stream: stream, Start: ConsumerStartLatest, MaxInflightPerTenant: 16, MaxInflight: 16, MaxDefer: 3, AckWaitMicros: 10_000_000, MaxDeliver: 5,
+		ID: ids.ObjectID(id), Stream: stream, TenantType: testTenantType, Start: ConsumerStartLatest, MaxInflightPerTenant: 16, MaxInflight: 16, MaxDefer: 3, AckWaitMicros: 10_000_000, MaxDeliver: 5,
 		RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 8_000_000,
+		CompletedMaxAgeMicros: 24 * 3600 * 1_000_000, CompletedMaxSizeBytes: 64 << 20,
 	}
 }
 
@@ -790,7 +791,7 @@ func TestTheDeliveriesKeepTheRulesOfTheStateOfAConsumer(t *testing.T) {
 			c.MaxInflightPerTenant, c.MaxInflight, c.MaxDeliver = 3, 3, 3
 			e := newConsumerEnv(newTestSet().add(c))
 			m := newModelConsumer()
-			tenants := []string{"", "t1", "t2", "t3"}
+			tenants := []string{"t0", "t1", "t2", "t3"}
 			okeys := []string{"", "", "k1", "k2"}
 			for step := range 400 {
 				switch r := rnd.IntN(10); {
@@ -1340,6 +1341,7 @@ func TestTheScanOfATenantGoesOnPastHeldEvents(t *testing.T) {
 // an ACK makes room for one more event.
 func TestAConsumerDeliversTenThousandEventsOfAShardAtMost(t *testing.T) {
 	c := testConsumer(10, 1)
+	c.TenantType = ids.NoTenantType
 	c.AckWaitMicros, c.MaxInflight = ids.DurationMicros(time.Hour.Microseconds()), 2*MaxShardInflight
 	e := newConsumerEnv(newTestSet().add(c))
 	var ops []commitrequest.StreamOp
@@ -1376,13 +1378,13 @@ func TestAConsumerDeliversTenThousandEventsOfAShardAtMost(t *testing.T) {
 func TestADueRedeliveryAtTheShardInflightLimitWaitsForItsTurn(t *testing.T) {
 	const shardCap, visits, waiting = 40, 8, 30
 	c := testConsumer(10, 1)
-	c.AckWaitMicros, c.MaxInflight = ids.DurationMicros(time.Hour.Microseconds()), 2*shardCap
+	c.AckWaitMicros, c.MaxInflight, c.MaxInflightPerTenant = ids.DurationMicros(time.Hour.Microseconds()), 2*shardCap, 2*shardCap
 	e := newConsumerEnv(newTestSet().add(c))
 	e.a.streams.cons.maxShardInflight = shardCap
 	e.a.streams.cons.maxVisits = visits
 	var ops []commitrequest.StreamOp
 	for range shardCap {
-		ops = append(ops, e.event(1, "", ""))
+		ops = append(ops, e.event(1, "g", ""))
 	}
 	e.commitMany(t, ops)
 	all := e.deliverAll(t, c, shardCap/visits+1, commitrequest.MaxDeliveredEvents)
@@ -2027,7 +2029,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 		t.Fatalf("seed %d: scheduler entered walking mode under normal budget", cfg.seed)
 	}
 
-	hot := []string{"", "t-a", "t-b", "t-c", "t-d", "t-e"}
+	hot := []string{"t-0", "t-a", "t-b", "t-c", "t-d", "t-e"}
 	okeys := []string{"", "k1", "k2", "k3"}
 	batches := []int{1, 2, 4, 16, 128, commitrequest.MaxDeliveredEvents}
 
@@ -3072,7 +3074,7 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 		c1.DeadLetterMaxAge = opt.Some(ids.DurationMicros((10 * time.Second).Microseconds()))
 		e := newConsumerEnv(newTestSet().add(c1).add(c2))
 		live := []Consumer{c1, c2}
-		tenants := []string{"", "x", "y"}
+		tenants := []string{"z", "x", "y"}
 		var held []commitrequest.Delivery
 		pick := func(n int) int { return rng.IntN(n) }
 		consumer := func() Consumer { return live[pick(len(live))] }

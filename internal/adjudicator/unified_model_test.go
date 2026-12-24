@@ -537,12 +537,12 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 		m.addStream(dropStream)
 
 		c1 := Consumer{
-			ID: 1, Stream: limitsStream, Start: ConsumerStartLatest,
+			ID: 1, Stream: limitsStream, TenantType: testTenantType, Start: ConsumerStartLatest,
 			MaxInflightPerTenant: 2, AckWaitMicros: 5_000_000, MaxDeliver: 3,
 			RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 5_000_000,
 		}
 		c2 := Consumer{
-			ID: 2, Stream: dropStream, Start: ConsumerStartLatest,
+			ID: 2, Stream: dropStream, TenantType: testTenantType, Start: ConsumerStartLatest,
 			MaxInflightPerTenant: 2, AckWaitMicros: 5_000_000, MaxDeliver: 3,
 			RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 5_000_000,
 		}
@@ -580,7 +580,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 			ctrKeys[i] = ck
 			m.counters[string(ck)] = &uCounter{}
 		}
-		tenants := []string{"", "t-a", "t-b", "t-c", "t-d"}
+		tenants := []string{"t-0", "t-a", "t-b", "t-c", "t-d"}
 
 		// Run mixed operations across all 4 caches.
 		for step := range 120 {
@@ -1095,7 +1095,7 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 	}
 	mkCons := func(id uint64, stream logentry.StreamID) Consumer {
 		return Consumer{
-			ID: ids.ObjectID(id), Stream: stream, Start: ConsumerStartLatest,
+			ID: ids.ObjectID(id), Stream: stream, TenantType: testTenantType, Start: ConsumerStartLatest,
 			MaxInflightPerTenant: 2, AckWaitMicros: 5_000_000, MaxDeliver: 3,
 			RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 5_000_000,
 		}
@@ -1235,7 +1235,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 	})
 	m.addStream(sid)
 	c := Consumer{
-		ID: 201, Stream: sid, Start: ConsumerStartLatest,
+		ID: 201, Stream: sid, TenantType: testTenantType, Start: ConsumerStartLatest,
 		MaxInflightPerTenant: 2, AckWaitMicros: 5_000_000, MaxDeliver: 4,
 		RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 5_000_000,
 	}

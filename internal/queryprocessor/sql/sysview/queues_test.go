@@ -211,3 +211,42 @@ func TestTheQueueViewsReadTheStateOfEachShard(t *testing.T) {
 		t.Errorf("system.queue_tenants of beta = %q, want %q", got, tenants[1:2])
 	}
 }
+
+func TestQueueViewsShowLiveCompletedSettingsAndCompletedOnlyTenants(t *testing.T) {
+	s := newState()
+	q := eventCatalog(t, s)
+	q.CompletedMaxAge = opt.Some[ids.DurationMicros](3600_000_000)
+	q.CompletedMaxSize = opt.Some[uint64](4 << 20)
+	s.object(t, catalog.PublicID, "jobs", q)
+	done := keyspace.ForTenant(typestest.TenantTypeID, "done")
+	putCompleted(t, s, q.ID, keyspace.NoTenant(), 4, 600, 100)
+	putCompleted(t, s, q.ID, done, 4, 600, 100)
+	ctx := func(tn string) *Context {
+		var c *Context
+		if tn == "*" {
+			c = s.crossContext(t)
+		} else {
+			c = s.context(t, tn)
+		}
+		c.Now = time.Unix(1000, 0)
+		c.SystemLookup = func(_ *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error {
+			return s.scan(lower, upper, fn)
+		}
+		return c
+	}
+	if got := read(t, systemviews.Queues, ctx("")); len(got) != 1 || !strings.HasSuffix(got[0], " | INTERVAL 3600000000 µs | 4194304") {
+		t.Errorf("system.queues = %q, want 1h and 4194304", got)
+	}
+	if got := read(t, systemviews.QueueStats, ctx("")); len(got) != 1 || !strings.HasSuffix(got[0], " | 4 | 600") {
+		t.Errorf("system.queue_stats = %q, want completed 4 | 600", got)
+	}
+	wantDone := []string{
+		"'public' | 'jobs' | 'public.tk_string' | 'done' | 0 | 0 | 0 | 0 | 0 | 0 | 0 | NULL | 0 | 0 | NULL | 0 | 0 | 0 | 4 | 600",
+	}
+	if got := read(t, systemviews.QueueTenants, ctx("*")); !slices.Equal(got, wantDone) {
+		t.Errorf("system.queue_tenants(*) = %v, want %v", got, wantDone)
+	}
+	if got := read(t, systemviews.QueueTenants, ctx("done")); !slices.Equal(got, wantDone) {
+		t.Errorf("system.queue_tenants(done) = %v, want %v", got, wantDone)
+	}
+}

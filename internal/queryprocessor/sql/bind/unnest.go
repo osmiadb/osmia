@@ -668,18 +668,11 @@ func (b eventBinder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters
 // the object. A request out of the partition of the events fails with
 // INVALID_REQUEST: a Schedule takes no tenant and no CROSS TENANT.
 func (b eventBinder) eventOwner(name *syntax.ObjectName, pos int) (*EventOwner, error) {
-	return b.eventOwnerFor(name, pos, false)
-}
-
-func (b eventBinder) eventOwnerFor(name *syntax.ObjectName, pos int, rejectTableOrStream bool) (*EventOwner, error) {
 	target, nsName, found, err := lookupObject(name, b.s.cfg.catalog.Uses)
 	if err != nil {
 		return nil, typerule.At(err, pos)
 	}
 	full := nsName + "." + name.Name.Name
-	if rejectTableOrStream && found && (target.Kind == catalog.KindTable || target.Kind == catalog.KindStream) {
-		return nil, typerule.At(dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("completed_events() takes a consumer, a queue, or a schedule, not the %s %s", objectKindWord(target.Kind), qualifiedIdent(full))), pos)
-	}
 	if !found || (target.Kind != catalog.KindConsumer && target.Kind != catalog.KindQueue && target.Kind != catalog.KindSchedule) {
 		return nil, typerule.At(catalog.NotFound(catalog.ObjectConsumer, dberr.Qualified(nameIdent("schema", nsName), dberr.IdentOf(name.Name))), pos)
 	}
@@ -796,7 +789,14 @@ func (tableFunctions) CompletedEvents(functions.Signature) tableKernel {
 		if err != nil {
 			return nil, err
 		}
-		owner, err := eventBinder(b).eventOwnerFor(name, c.written[0].Pos(), true)
+		pos := c.written[0].Pos()
+		if target, nsName, found, err := lookupObject(name, b.s.cfg.catalog.Uses); err != nil {
+			return nil, typerule.At(err, pos)
+		} else if found && (target.Kind == catalog.KindTable || target.Kind == catalog.KindStream) {
+			full := nsName + "." + name.Name.Name
+			return nil, typerule.At(dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("completed_events() takes a consumer, a queue, or a schedule, not the %s %s", objectKindWord(target.Kind), qualifiedIdent(full))), pos)
+		}
+		owner, err := eventBinder(b).eventOwner(name, pos)
 		if err != nil {
 			return nil, err
 		}
@@ -822,15 +822,11 @@ func completedRelation(src *CompletedEvents, at int, alias *syntax.Ident) *relat
 		cols = append(cols, Column{Name: c.Name, Type: c.Type})
 		colIDs = append(colIDs, nameIdent("column", c.Name))
 	}
-	tenantSlot := 0
 	if src.Events.HasTenant() {
 		pos, _ := src.Events.ColumnIndex(src.Events.TenantColumn)
 		tc := src.Events.Columns[pos]
 		cols = append(cols, Column{Name: tc.Name, Type: tc.Type})
 		colIDs = append(colIDs, dberr.IdentOf(tc))
-		if src.Every {
-			tenantSlot = len(sys) + 1
-		}
 	}
 	nameID := nameIdent("object", src.Object)
 	qualifiers := []qualifier{{name: src.Object}}
@@ -838,12 +834,16 @@ func completedRelation(src *CompletedEvents, at int, alias *syntax.Ident) *relat
 		nameID = dberr.IdentOf(alias)
 		qualifiers = []qualifier{{name: alias.Name}}
 	}
+	// Set schema and object so unknown-column errors report the canonical
+	// catalog column name, without setting events (which would expose links
+	// and payload columns).
 	return &relation{
 		name:       opt.Some(nameID),
+		schema:     src.Schema,
+		object:     src.Object,
 		columns:    cols,
 		colIDs:     colIDs,
 		qualifiers: qualifiers,
 		at:         at,
-		tenant:     tenantSlot,
 	}
 }

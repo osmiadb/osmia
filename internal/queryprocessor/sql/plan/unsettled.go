@@ -112,7 +112,7 @@ type UnsettledKeys struct {
 func unsettledKeys(u bind.UnsettledEvents, conds []*bind.Expr, place Place) UnsettledKeys {
 	var k UnsettledKeys
 	if u.Every {
-		if slot := tenantSlot(u.Events, len(u.UnsettledColumns())); slot >= 0 {
+		if slot, ok := tenantSlot(u.Events, len(u.UnsettledColumns())).Get(); ok {
 			k.Tenant = streamKey(conds, place, slot).AsOptEval()
 			k.Tenants = tenantRange(conds, place, place.Offset+slot)
 		}
@@ -365,7 +365,7 @@ func unsettledPage(s *UnsettledScan, order []bind.SortKey) *UnsettledPage {
 func (p *UnsettledPage) keyOrder(order []bind.SortKey) KeyOrder {
 	k := p.Scan.Keys
 	src := p.Scan.Source
-	keys := orderBesideTenant(order, src.Events, len(src.UnsettledColumns()))
+	keys := orderBesideTenant(order, tenantSlot(src.Events, len(src.UnsettledColumns())))
 	var index []int
 	switch {
 	case len(keys) == 1 && (k.KeyType != catalog.KeyTypeOrderingKey || len(k.OrderingKeys.Values) == 1):

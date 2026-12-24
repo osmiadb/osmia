@@ -228,8 +228,7 @@ var pagedRootHandlers = NodeHandlers[pagedRootArgs, struct{}]{
 		return struct{}{}
 	},
 	CompletedScan: func(a pagedRootArgs, n *CompletedScan) struct{} {
-		a.page.Completed = completedPage(n, a.order)
-		a.page.KeyOrder = a.page.Completed.keyOrder(a.order)
+		a.page.Completed, a.page.KeyOrder = completedPage(n, a.order)
 		return struct{}{}
 	},
 	Scan: func(a pagedRootArgs, n *Scan) struct{} {

@@ -30,11 +30,10 @@ func (r *run) completedScan(n *plan.CompletedScan, env *bind.Env, left []types.V
 	if err != nil || !ok || !tenantOK {
 		return err
 	}
-	rng, ok := completedRange(n.Keys, left, env)
+	rng, ok := completedRange(n.Keys, fenced, left, env)
 	if !ok {
 		return nil
 	}
-	rng.Fenced = fenced
 	_, err = access.ScanCompleted(r.tx.eventSource(), r.acct, completedOwner(n), every, kt, rng, access.CompletedPageOptions{}, func(values []types.Value, _ int) (access.PageAction, error) {
 		more, err := out(values, codec.ValuesSize(values))
 		if err != nil || !more {
@@ -49,26 +48,28 @@ func completedOwner(n *plan.CompletedScan) access.CompletedOwner {
 	return access.CompletedOwner{ID: n.Source.ID, Events: n.Source.Events}
 }
 
-func completedRange(k plan.CompletedKeys, left []types.Value, env *bind.Env) (rng access.CompletedRange, ok bool) {
+func completedRange(k plan.CompletedKeys, fenced access.FencedSet, left []types.Value, env *bind.Env) (access.CompletedRange, bool) {
+	var eventID opt.Val[[16]byte]
 	if idExpr, hasID := k.EventID.Get(); hasID {
 		v, err := idExpr.Eval(left, env)
 		switch {
 		case err != nil || !v.IsNull() && v.Kind() != types.UUID:
 		case v.IsNull():
-			return rng, false
+			return nil, false
 		default:
-			rng.Index, rng.EventID = access.CompletedByEventID, v.AsUUID()
+			eventID = opt.Some([16]byte(v.AsUUID()))
 		}
 	}
+	var lo, hi opt.Val[ids.EpochMicros]
 	for _, b := range k.Lower {
 		v, ok, empty := streamBound(b, true, true, left, env)
 		switch {
 		case empty:
-			return rng, false
+			return nil, false
 		case ok:
 			at := ids.EpochMicros(v.time)
-			if prev, has := rng.TimeLower.Get(); !has || at > prev {
-				rng.TimeLower = opt.Some(at)
+			if prev, has := lo.Get(); !has || at > prev {
+				lo = opt.Some(at)
 			}
 		}
 	}
@@ -76,15 +77,27 @@ func completedRange(k plan.CompletedKeys, left []types.Value, env *bind.Env) (rn
 		v, ok, empty := streamBound(b, true, false, left, env)
 		switch {
 		case empty:
-			return rng, false
+			return nil, false
 		case ok:
 			at := ids.EpochMicros(v.time)
-			if prev, has := rng.TimeUpper.Get(); !has || at < prev {
-				rng.TimeUpper = opt.Some(at)
+			if prev, has := hi.Get(); !has || at < prev {
+				hi = opt.Some(at)
 			}
 		}
 	}
-	return rng, true
+	if id, hasID := eventID.Get(); hasID {
+		return access.CompletedPointRange{
+			EventID:   id,
+			TimeLower: lo,
+			TimeUpper: hi,
+			Fenced:    fenced,
+		}, true
+	}
+	return access.CompletedTimeRange{
+		TimeLower: lo,
+		TimeUpper: hi,
+		Fenced:    fenced,
+	}, true
 }
 
 func (pe *pageExecutor) completedSelectPage(pp *plan.PagePlan, tokOpt opt.Val[decodedPageToken], page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
@@ -98,7 +111,7 @@ func (pe *pageExecutor) completedSelectPage(pp *plan.PagePlan, tokOpt opt.Val[de
 		return 0, emptyPageTokens(tokOpt, page.Fingerprint), nil
 	}
 	owner := completedOwner(cp.Scan)
-	rng, ok := completedRange(cp.Scan.Keys, nil, env)
+	rng, ok := completedRange(cp.Scan.Keys, access.FencedSet{}, nil, env)
 	if !ok {
 		return 0, emptyPageTokens(tokOpt, page.Fingerprint), nil
 	}
@@ -120,8 +133,15 @@ func (pe *pageExecutor) completedSelectPage(pp *plan.PagePlan, tokOpt opt.Val[de
 	}
 	opts := access.CompletedPageOptions{Paged: true, ScanLimit: page.ScanLimit}
 	if hasTok {
-		at := tok.values[cp.AtKey]
-		id := tok.values[cp.IDKey]
+		ko, ok := cp.Key.Get()
+		if !ok {
+			return 0, PageTokens{}, invalidPageToken()
+		}
+		if _, isPoint := rng.(access.CompletedPointRange); isPoint {
+			return 0, PageTokens{}, invalidPageToken()
+		}
+		at := tok.values[ko.AtKey]
+		id := tok.values[ko.IDKey]
 		if at.IsNull() || at.Kind() != types.Timestamp || id.IsNull() || id.Kind() != types.UUID {
 			return 0, PageTokens{}, invalidPageToken()
 		}

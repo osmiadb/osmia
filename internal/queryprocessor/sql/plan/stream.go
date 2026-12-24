@@ -95,8 +95,8 @@ func buildStreamScan(s bind.Stream, scheduled bool, at int, where *bind.Expr, pl
 	}
 	conds := terms(where)
 	if s.Every {
-		slot := tenantSlot(s.Events, scan.base())
-		if slot < 0 {
+		slot, ok := tenantSlot(s.Events, scan.base()).Get()
+		if !ok {
 			return scan
 		}
 		scan.Tenants = tenantRange(conds, place, place.Offset+slot)
@@ -308,7 +308,7 @@ func streamPage(s *StreamScan, where *bind.Expr, order []bind.SortKey) *StreamPa
 // only when the other items are the items of the key of the index, in one
 // direction.
 func (p *StreamPage) keyOrder(order []bind.SortKey) KeyOrder {
-	keys := orderBesideTenant(order, p.Scan.Stream.Events, p.Scan.base())
+	keys := orderBesideTenant(order, tenantSlot(p.Scan.Stream.Events, p.Scan.base()))
 	index := []int{catalog.SeqColumn}
 	if p.Scan.Scheduled {
 		index = []int{catalog.VisibleAtColumn, catalog.SeqColumn}

@@ -76,7 +76,7 @@ func TestScanCompletedOrderBoundsBytesAndZeroOCCReads(t *testing.T) {
 	var gotSeqs []uint64
 	var gotOutcomes []string
 	var gotErrors []opt.Val[string]
-	res, err := ScanCompleted(src, acct, owner, false, kt, CompletedRange{}, CompletedPageOptions{}, func(values []types.Value, _ int) (PageAction, error) {
+	res, err := ScanCompleted(src, acct, owner, false, kt, CompletedTimeRange{}, CompletedPageOptions{}, func(values []types.Value, _ int) (PageAction, error) {
 		if len(values) != 8 {
 			t.Fatalf("got %d columns, want 8", len(values))
 		}
@@ -109,7 +109,7 @@ func TestScanCompletedOrderBoundsBytesAndZeroOCCReads(t *testing.T) {
 	// Reverse scan with time bound and exclusive boundary.
 	revAcct := pageStatement(t)
 	var revSeqs []uint64
-	_, err = ScanCompleted(src, revAcct, owner, false, kt, CompletedRange{
+	_, err = ScanCompleted(src, revAcct, owner, false, kt, CompletedTimeRange{
 		TimeLower: opt.Some[ids.EpochMicros](1000),
 		TimeUpper: opt.Some[ids.EpochMicros](2001),
 	}, CompletedPageOptions{
@@ -132,8 +132,7 @@ func TestScanCompletedOrderBoundsBytesAndZeroOCCReads(t *testing.T) {
 	// Point lookup by _event_id, matching and missing.
 	idAcct := pageStatement(t)
 	var idSeqs []uint64
-	_, err = ScanCompleted(src, idAcct, owner, false, kt, CompletedRange{
-		Index:   CompletedByEventID,
+	_, err = ScanCompleted(src, idAcct, owner, false, kt, CompletedPointRange{
 		EventID: ev2,
 	}, CompletedPageOptions{}, func(values []types.Value, _ int) (PageAction, error) {
 		idSeqs = append(idSeqs, values[catalog.SeqColumn].AsUint64())
@@ -147,8 +146,7 @@ func TestScanCompletedOrderBoundsBytesAndZeroOCCReads(t *testing.T) {
 	}
 	missAcct := pageStatement(t)
 	var missCount int
-	_, err = ScanCompleted(src, missAcct, owner, false, kt, CompletedRange{
-		Index:   CompletedByEventID,
+	_, err = ScanCompleted(src, missAcct, owner, false, kt, CompletedPointRange{
 		EventID: [16]byte{15: 99},
 	}, CompletedPageOptions{}, func([]types.Value, int) (PageAction, error) {
 		missCount++
@@ -160,7 +158,7 @@ func TestScanCompletedOrderBoundsBytesAndZeroOCCReads(t *testing.T) {
 
 	// Mid-scan error preserves ScannedBytes charged before failure.
 	errAcct := pageStatement(t)
-	errRes, err := ScanCompleted(src, errAcct, owner, false, kt, CompletedRange{}, CompletedPageOptions{}, func(values []types.Value, _ int) (PageAction, error) {
+	errRes, err := ScanCompleted(src, errAcct, owner, false, kt, CompletedTimeRange{}, CompletedPageOptions{}, func(values []types.Value, _ int) (PageAction, error) {
 		if values[catalog.SeqColumn].AsUint64() == 20 {
 			return PageStop, errors.New("boom")
 		}
@@ -175,7 +173,7 @@ func TestScanCompletedOrderBoundsBytesAndZeroOCCReads(t *testing.T) {
 
 	// ScanLimit cuts off before second record.
 	limAcct := pageStatement(t)
-	limRes, err := ScanCompleted(src, limAcct, owner, false, kt, CompletedRange{}, CompletedPageOptions{
+	limRes, err := ScanCompleted(src, limAcct, owner, false, kt, CompletedTimeRange{}, CompletedPageOptions{
 		Paged:     true,
 		ScanLimit: mustBytesLimit(t, int64(b1)),
 	}, func([]types.Value, int) (PageAction, error) {
@@ -211,7 +209,7 @@ func TestScanCompletedCrossTenantAndFenced(t *testing.T) {
 	src := source.TransactionalEventScan(tx, tx)
 	acct := pageStatement(t)
 	var got []string
-	_, err = ScanCompleted(src, acct, owner, true, keyspace.Tenant{}, CompletedRange{Fenced: fenced}, CompletedPageOptions{}, func(values []types.Value, _ int) (PageAction, error) {
+	_, err = ScanCompleted(src, acct, owner, true, keyspace.Tenant{}, CompletedTimeRange{Fenced: fenced}, CompletedPageOptions{}, func(values []types.Value, _ int) (PageAction, error) {
 		if len(values) != 9 {
 			t.Fatalf("got %d columns, want 9 (8 system + tenant)", len(values))
 		}
@@ -237,7 +235,7 @@ func TestScanCompletedRejectsCorruptOrMissingPrimaryRecord(t *testing.T) {
 	base.keys[string(tk)] = nil
 	tx := noReadTxn{streamMemTxn: base, t: t}
 	acct := pageStatement(t)
-	if _, err := ScanCompleted(source.TransactionalEventScan(tx, tx), acct, owner, false, kt, CompletedRange{}, CompletedPageOptions{}, func([]types.Value, int) (PageAction, error) {
+	if _, err := ScanCompleted(source.TransactionalEventScan(tx, tx), acct, owner, false, kt, CompletedTimeRange{}, CompletedPageOptions{}, func([]types.Value, int) (PageAction, error) {
 		return PageContinue, nil
 	}); err == nil {
 		t.Fatal("expected error when 0x03 index entry lacks 0x02 primary record")

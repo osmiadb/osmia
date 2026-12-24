@@ -34,29 +34,17 @@ type CompletedKeys struct {
 	Tenants      *TenantRange
 }
 
-func completedTenantSlot(e *catalog.EventSchema) int {
+func completedTenantSlot(e *catalog.EventSchema) opt.Val[int] {
 	if !e.HasTenant() {
-		return -1
+		return opt.None[int]()
 	}
-	return catalog.CompletedSystemColumnCount
-}
-
-func completedOrderBesideTenant(order []bind.SortKey, e *catalog.EventSchema) []bind.SortKey {
-	tenant := completedTenantSlot(e)
-	var keys []bind.SortKey
-	for _, k := range order {
-		slot, ok := k.Value.LocalSlot()
-		if tenant < 0 || !ok || slot != tenant {
-			keys = append(keys, k)
-		}
-	}
-	return keys
+	return opt.Some(catalog.CompletedSystemColumnCount)
 }
 
 func completedKeys(c bind.CompletedEvents, conds []*bind.Expr, place Place) CompletedKeys {
 	var k CompletedKeys
 	if c.Every {
-		if slot := completedTenantSlot(c.Events); slot >= 0 {
+		if slot, ok := completedTenantSlot(c.Events).Get(); ok {
 			k.Tenant = streamKey(conds, place, slot).AsOptEval()
 			k.Tenants = tenantRange(conds, place, place.Offset+slot)
 		}
@@ -122,35 +110,52 @@ func (s *CompletedScan) ReadName() catalog.ReadName {
 	}
 }
 
-// CompletedPage holds pagination key positions for a paginated SELECT over
-// completed_events().
-type CompletedPage struct {
-	Scan         *CompletedScan
+// CompletedKeyOrder holds the ORDER BY positions of _completed_at and
+// _event_id for a key-ordered CompletedPage.
+type CompletedKeyOrder struct {
 	AtKey, IDKey int
 }
 
-func completedPage(s *CompletedScan, order []bind.SortKey) *CompletedPage {
-	p := &CompletedPage{Scan: s, AtKey: -1, IDKey: -1}
+// CompletedPage holds pagination metadata for a paginated SELECT over
+// completed_events(). Key is present only when the page reads in 0x03
+// secondary index order.
+type CompletedPage struct {
+	Scan *CompletedScan
+	Key  opt.Val[CompletedKeyOrder]
+}
+
+func completedPage(s *CompletedScan, order []bind.SortKey) (*CompletedPage, KeyOrder) {
+	ko := completedKeyOrder(s, order)
+	p := &CompletedPage{Scan: s}
+	if ko == NoKeyOrder {
+		return p, ko
+	}
+	var atKey, idKey opt.Val[int]
 	for k, key := range order {
 		slot, ok := key.Value.LocalSlot()
 		if !ok {
 			continue
 		}
 		switch {
-		case slot == catalog.CompletedAtColumn && p.AtKey < 0:
-			p.AtKey = k
-		case slot == catalog.EventIDColumn && p.IDKey < 0:
-			p.IDKey = k
+		case slot == catalog.CompletedAtColumn && !atKey.IsSome():
+			atKey = opt.Some(k)
+		case slot == catalog.EventIDColumn && !idKey.IsSome():
+			idKey = opt.Some(k)
 		}
 	}
-	return p
+	if at, hasAt := atKey.Get(); hasAt {
+		if id, hasID := idKey.Get(); hasID {
+			p.Key = opt.Some(CompletedKeyOrder{AtKey: at, IDKey: id})
+		}
+	}
+	return p, ko
 }
 
-// keyOrder reports whether order matches the 0x03 secondary index order
-// (_completed_at, _event_id) in a single direction, ignoring the target's
+// completedKeyOrder reports whether order matches the 0x03 secondary index
+// order (_completed_at, _event_id) in a single direction, ignoring the target's
 // TENANT KEY column in single-tenant pagination.
-func (p *CompletedPage) keyOrder(order []bind.SortKey) KeyOrder {
-	keys := completedOrderBesideTenant(order, p.Scan.Source.Events)
+func completedKeyOrder(s *CompletedScan, order []bind.SortKey) KeyOrder {
+	keys := orderBesideTenant(order, completedTenantSlot(s.Source.Events))
 	index := []int{catalog.CompletedAtColumn, catalog.EventIDColumn}
 	if len(keys) != len(index) {
 		return NoKeyOrder

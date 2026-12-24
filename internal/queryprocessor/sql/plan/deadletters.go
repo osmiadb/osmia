@@ -56,7 +56,7 @@ type DeadLetterKeys struct {
 func deadLetterKeys(d bind.DeadLetters, conds []*bind.Expr, place Place) DeadLetterKeys {
 	var k DeadLetterKeys
 	if d.Every {
-		if slot := tenantSlot(d.Events, len(d.DeadLetterColumns())); slot >= 0 {
+		if slot, ok := tenantSlot(d.Events, len(d.DeadLetterColumns())).Get(); ok {
 			k.Tenant = streamKey(conds, place, slot).AsOptEval()
 			k.Tenants = tenantRange(conds, place, place.Offset+slot)
 		}
@@ -181,7 +181,7 @@ func deadLetterPage(s *DeadLetterScan, order []bind.SortKey) *DeadLetterPage {
 // direction.
 func (p *DeadLetterPage) keyOrder(order []bind.SortKey) KeyOrder {
 	src := p.Scan.Source
-	keys := orderBesideTenant(order, src.Events, len(src.DeadLetterColumns()))
+	keys := orderBesideTenant(order, tenantSlot(src.Events, len(src.DeadLetterColumns())))
 	index := []int{catalog.DeadLetteredAtColumn + src.TickShift(), catalog.EventIDColumn}
 	if len(keys) != len(index) {
 		return NoKeyOrder
@@ -268,26 +268,25 @@ func deadLetterMatch(m bind.DeadLetterMatch) DeadLetterMatch {
 }
 
 // tenantSlot returns the slot of the column of TENANT KEY of the events e
-// in a read whose columns of the events start at the slot base, or -1 when
+// in a read whose columns of the events start at the slot base, or None when
 // the events have no TENANT KEY.
-func tenantSlot(e *catalog.EventSchema, base int) int {
+func tenantSlot(e *catalog.EventSchema, base int) opt.Val[int] {
 	if !e.HasTenant() {
-		return -1
+		return opt.None[int]()
 	}
 	pos, _ := e.ColumnIndex(e.TenantColumn)
-	return base + int(pos)
+	return opt.Some(base + int(pos))
 }
 
-// orderBesideTenant returns the items of order but those of the column of
-// TENANT KEY of the events e, in a read whose columns of the events start at
-// the slot base. A read of one tenant gives that column one value, so its
+// orderBesideTenant returns the items of order without those reading tenant
+// (when present). A read of one tenant gives that column one value, so its
 // items order nothing. Over events with no TENANT KEY, every item stays.
-func orderBesideTenant(order []bind.SortKey, e *catalog.EventSchema, base int) []bind.SortKey {
-	tenant := tenantSlot(e, base)
+func orderBesideTenant(order []bind.SortKey, tenant opt.Val[int]) []bind.SortKey {
+	drop, hasTenant := tenant.Get()
 	var keys []bind.SortKey
 	for _, k := range order {
 		slot, ok := k.Value.LocalSlot()
-		if tenant < 0 || !ok || slot != tenant {
+		if !hasTenant || !ok || slot != drop {
 			keys = append(keys, k)
 		}
 	}

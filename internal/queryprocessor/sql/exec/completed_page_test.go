@@ -104,6 +104,8 @@ func TestCompletedPagesForwardBackwardCutoffAndHeap(t *testing.T) {
 				keyOrder bool
 				want     []uint64
 			}{
+				{"SELECT _seq FROM completed_events(w) WHERE _outcome = 'ACK' ORDER BY _completed_at", true, []uint64{1, 3, 7}},
+				{"SELECT _seq FROM completed_events(w) WHERE _outcome = 'ACK' ORDER BY _completed_at DESC", true, []uint64{7, 3, 1}},
 				{"SELECT _seq FROM completed_events(w) WHERE _outcome = 'TERM' ORDER BY _completed_at", true, []uint64{2, 5, 8}},
 				{"SELECT _seq FROM completed_events(w) WHERE _outcome = 'TERM' ORDER BY _completed_at DESC", true, []uint64{8, 5, 2}},
 				{"SELECT _seq FROM completed_events(w) ORDER BY _completed_at ASC, _event_id ASC", true, []uint64{1, 2, 3, 4, 5, 6, 7, 8}},
@@ -229,7 +231,7 @@ func TestCompletedPageScannedBytesAndMidScanError(t *testing.T) {
 		t.Fatal(err)
 	}
 	directAcct := newAcct()
-	directRes, err := access.ScanCompleted(source.TransactionalEventScan(tx, tx), directAcct, access.CompletedOwner{ID: cat.consumer.ID, Events: &cat.events.(*catalog.Stream).Schema}, false, kt, access.CompletedRange{}, access.CompletedPageOptions{Paged: true}, func(vals []types.Value, _ int) (access.PageAction, error) {
+	directRes, err := access.ScanCompleted(source.TransactionalEventScan(tx, tx), directAcct, access.CompletedOwner{ID: cat.consumer.ID, Events: &cat.events.(*catalog.Stream).Schema}, false, kt, access.CompletedTimeRange{}, access.CompletedPageOptions{Paged: true}, func(vals []types.Value, _ int) (access.PageAction, error) {
 		if vals[catalog.SeqColumn].AsUint64() == 2 {
 			return access.PageLookahead, nil
 		}

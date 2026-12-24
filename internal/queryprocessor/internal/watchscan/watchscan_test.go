@@ -96,7 +96,7 @@ func newTestCat(t *testing.T) testCat {
 	if _, err := local.AddLink(catalog.NewLink(shName, []catalog.ColumnID{2}, shared.ID, pub, sharedName, false, 0)); err != nil {
 		t.Fatal(err)
 	}
-	for _, ln := range []string{"version", "ev_col", "msg", "_event_id", "_seq", "_receipt", "_state", "_scheduled_at", "unnest", "b"} {
+	for _, ln := range []string{"version", "ev_col", "msg", "_event_id", "_seq", "_receipt", "_state", "_scheduled_at", "_outcome", "ws", "unnest", "b"} {
 		lname, err := types.ParseName("link", ln)
 		if err != nil {
 			t.Fatal(err)
@@ -117,6 +117,14 @@ func newTestCat(t *testing.T) testCat {
 	cn := catalog.NewConsumer(st.ID, catalog.PublicName, "s")
 	cn.ID = 22
 	sch := &catalog.Schedule{ID: 23}
+
+	ts := catalog.NewStream(24)
+	wsID, _ := ts.Schema.AddColumn("ws", str)
+	ts.Schema.TenantColumn = wsID
+	ts.Schema.TenantType = 1
+	_, _ = ts.Schema.AddColumn("ev_col", i64)
+	tc := catalog.NewConsumer(ts.ID, catalog.PublicName, "ts")
+	tc.ID = 25
 
 	shadowed := catalog.NewTable(30)
 	_, _ = shadowed.AddColumn("id", i64)
@@ -161,6 +169,8 @@ func newTestCat(t *testing.T) testCat {
 			{ns: catalog.PublicID, name: "q"}:                   q.Object(),
 			{ns: catalog.PublicID, name: "c"}:                   cn.Object(),
 			{ns: catalog.PublicID, name: "sched"}:               sch.Object(),
+			{ns: catalog.PublicID, name: "ts"}:                  ts.Object(),
+			{ns: catalog.PublicID, name: "tc"}:                  tc.Object(),
 			{ns: catalog.PublicID, name: "cte"}:                 shadowed.Object(),
 			{ns: catalog.PublicID, name: "other"}:               other.Object(),
 			{ns: catalog.PublicID, name: "plain"}:               plain.Object(),
@@ -175,6 +185,8 @@ func newTestCat(t *testing.T) testCat {
 			q.ID:        q,
 			cn.ID:       cn,
 			sch.ID:      sch,
+			ts.ID:       ts,
+			tc.ID:       tc,
 			shadowed.ID: shadowed,
 			other.ID:    other,
 			plain.ID:    plain,
@@ -713,6 +725,57 @@ func TestSurvivingSelectPrivileges(t *testing.T) {
 			want: []string{
 				mustTarget(authz.TableTarget, pub, "local"),
 				mustTarget(authz.ScheduleTarget, pub, "sched"),
+			},
+		},
+		{
+			name: "completed_events consumer payload column does not shadow outer link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM completed_events(c) WHERE ev_col = 1)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "shared"),
+				mustTarget(authz.ConsumerTarget, pub, "c"),
+			},
+		},
+		{
+			name: "completed_events queue payload column does not shadow outer link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM completed_events(q) WHERE msg = 'a')",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "shared"),
+				mustTarget(authz.QueueTarget, pub, "q"),
+			},
+		},
+		{
+			name: "completed_events system column shadows outer link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM completed_events(c) WHERE _outcome = 'ACK')",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.ConsumerTarget, pub, "c"),
+			},
+		},
+		{
+			name: "completed_events schedule system column shadows outer link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM completed_events(sched) WHERE _outcome = 'ACK')",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.ScheduleTarget, pub, "sched"),
+			},
+		},
+		{
+			name: "completed_events tenant key shadows outer link while payload does not",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM completed_events(tc) WHERE ws = 'acme' AND ev_col = 1)",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.TableTarget, pub, "shared"),
+				mustTarget(authz.ConsumerTarget, pub, "tc"),
+			},
+		},
+		{
+			name: "completed_events tenant key alone shadows outer link",
+			sql:  "SELECT 1 FROM local WHERE EXISTS (SELECT 1 FROM completed_events(tc) WHERE ws = 'acme')",
+			want: []string{
+				mustTarget(authz.TableTarget, pub, "local"),
+				mustTarget(authz.ConsumerTarget, pub, "tc"),
 			},
 		},
 		{

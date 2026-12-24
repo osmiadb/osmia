@@ -774,75 +774,44 @@ func (w *privilegeWalker) loadRelSchema(target catalog.NameTarget, evKind eventT
 	}
 	var userCols []catalog.Column
 	var list []catalog.Link
+	var ev *catalog.EventSchema
 	if found {
 		switch def := d.(type) {
 		case *catalog.Table:
 			userCols = def.Columns
 			list = def.Links
 		case *catalog.Stream:
-			if sysCols == nil {
-				sysCols = catalog.EventSystemColumns()
-			}
-			userCols = def.Schema.Columns
-			list = def.Schema.Links
+			ev = &def.Schema
 		case *catalog.Queue:
-			if sysCols == nil {
-				sysCols = catalog.EventSystemColumns()
-			}
-			userCols = def.Schema.Columns
-			list = def.Schema.Links
+			ev = &def.Schema
 		case *catalog.Consumer:
-			if sysCols == nil {
-				sysCols = catalog.EventSystemColumns()
-			}
 			st, ok, err := w.cat.Descriptor(def.Stream)
 			if err != nil {
 				return nil, nil, err
 			}
 			if ok {
 				if s, isStream := st.(*catalog.Stream); isStream {
-					userCols = s.Schema.Columns
-					list = s.Schema.Links
+					ev = &s.Schema
 				}
 			}
 		case *catalog.Schedule:
+			ev = def.Events()
+		}
+	}
+	if ev != nil {
+		if evKind == eventTableCompleted {
+			if ev.HasTenant() {
+				if pos, ok := ev.ColumnIndex(ev.TenantColumn); ok {
+					userCols = []catalog.Column{ev.Columns[pos]}
+				}
+			}
+		} else {
 			if sysCols == nil {
 				sysCols = catalog.EventSystemColumns()
 			}
-			if ev := def.Events(); ev != nil {
-				userCols = ev.Columns
-				list = ev.Links
-			}
+			userCols = ev.Columns
+			list = ev.Links
 		}
-	}
-	if evKind == eventTableCompleted {
-		var tenantCol []catalog.Column
-		var ev *catalog.EventSchema
-		if found {
-			switch def := d.(type) {
-			case *catalog.Queue:
-				ev = &def.Schema
-			case *catalog.Consumer:
-				st, ok, err := w.cat.Descriptor(def.Stream)
-				if err != nil {
-					return nil, nil, err
-				}
-				if ok {
-					if s, isStream := st.(*catalog.Stream); isStream {
-						ev = &s.Schema
-					}
-				}
-			case *catalog.Schedule:
-				ev = def.Events()
-			}
-		}
-		if ev != nil && ev.HasTenant() {
-			if pos, ok := ev.ColumnIndex(ev.TenantColumn); ok {
-				tenantCol = []catalog.Column{ev.Columns[pos]}
-			}
-		}
-		userCols = tenantCol
-		list = nil
 	}
 	if n := len(sysCols) + len(userCols); n > 0 {
 		cols = make(map[string]struct{}, n)

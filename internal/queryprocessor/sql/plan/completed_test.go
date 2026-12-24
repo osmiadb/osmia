@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -73,26 +74,68 @@ func TestCompletedEventsPaginationKeyOrder(t *testing.T) {
 	for _, tc := range []struct {
 		sql   string
 		order KeyOrder
-		atKey int
-		idKey int
+		key   opt.Val[CompletedKeyOrder]
 	}{
-		{"SELECT _seq FROM completed_events(w) ORDER BY _completed_at", ForwardKeyOrder, 0, 1},
-		{"SELECT _seq FROM completed_events(w) ORDER BY _completed_at DESC", ReverseKeyOrder, 0, 1},
-		{"SELECT _seq FROM completed_events(w) ORDER BY _completed_at ASC, _event_id ASC", ForwardKeyOrder, 0, 1},
-		{"SELECT _seq FROM completed_events(w) ORDER BY _completed_at DESC, _event_id DESC", ReverseKeyOrder, 0, 1},
-		{"SELECT _seq FROM completed_events(w) ORDER BY tn, _completed_at ASC", ForwardKeyOrder, 1, 2},
-		{"SELECT _seq FROM completed_events(w) ORDER BY tn DESC, _completed_at DESC", ReverseKeyOrder, 1, 2},
-		{"SELECT _seq FROM completed_events(w) ORDER BY _completed_at ASC, _event_id DESC", NoKeyOrder, 0, 1},
-		{"SELECT _seq FROM completed_events(w) ORDER BY _event_id ASC", NoKeyOrder, 1, 0},
-		{"SELECT _seq FROM completed_events(w) ORDER BY _deliver_count DESC", NoKeyOrder, 1, 2},
+		{"SELECT _seq FROM completed_events(w) ORDER BY _completed_at", ForwardKeyOrder, opt.Some(CompletedKeyOrder{AtKey: 0, IDKey: 1})},
+		{"SELECT _seq FROM completed_events(w) ORDER BY _completed_at DESC", ReverseKeyOrder, opt.Some(CompletedKeyOrder{AtKey: 0, IDKey: 1})},
+		{"SELECT _seq FROM completed_events(w) ORDER BY _completed_at ASC, _event_id ASC", ForwardKeyOrder, opt.Some(CompletedKeyOrder{AtKey: 0, IDKey: 1})},
+		{"SELECT _seq FROM completed_events(w) ORDER BY _completed_at DESC, _event_id DESC", ReverseKeyOrder, opt.Some(CompletedKeyOrder{AtKey: 0, IDKey: 1})},
+		{"SELECT _seq FROM completed_events(w) ORDER BY tn, _completed_at ASC", ForwardKeyOrder, opt.Some(CompletedKeyOrder{AtKey: 1, IDKey: 2})},
+		{"SELECT _seq FROM completed_events(w) ORDER BY tn DESC, _completed_at DESC", ReverseKeyOrder, opt.Some(CompletedKeyOrder{AtKey: 1, IDKey: 2})},
+		{"SELECT _seq FROM completed_events(w) ORDER BY _completed_at ASC, _event_id DESC", NoKeyOrder, opt.None[CompletedKeyOrder]()},
+		{"SELECT _seq FROM completed_events(w) ORDER BY _event_id ASC", NoKeyOrder, opt.None[CompletedKeyOrder]()},
+		{"SELECT _seq FROM completed_events(w) ORDER BY _deliver_count DESC", NoKeyOrder, opt.None[CompletedKeyOrder]()},
 	} {
 		sel, err := completedPlanOf(t, tc.sql, true, true)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.sql, err)
 		}
 		p := sel.Page
-		if cp := p.Completed; cp == nil || p.KeyOrder != tc.order || cp.AtKey != tc.atKey || cp.IDKey != tc.idKey {
-			t.Errorf("%s: page=(%+v, order=%d), want order=%d at=%d id=%d", tc.sql, cp, p.KeyOrder, tc.order, tc.atKey, tc.idKey)
+		if cp := p.Completed; cp == nil || p.KeyOrder != tc.order || cp.Key != tc.key {
+			t.Errorf("%s: page=(%+v, order=%d), want order=%d key=%v", tc.sql, cp, p.KeyOrder, tc.order, tc.key)
+		}
+	}
+}
+
+func TestCompletedEventsCrossTenantExplainNarrowsTenant(t *testing.T) {
+	p, perr := syntax.Parse("CROSS TENANT SELECT _seq FROM completed_events(w) WHERE tn = 'acme'")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	c := newOneConsumer()
+	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{Query: true, ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sel := Build(s.Statement).(*Select)
+	scans := CompletedScans(sel)
+	if len(scans) != 1 {
+		t.Fatalf("got %d CompletedScans, want 1", len(scans))
+	}
+	if !scans[0].Keys.Tenant.IsSome() {
+		t.Fatalf("expected Keys.Tenant to be set, got %+v", scans[0].Keys)
+	}
+	rn := scans[0].ReadName()
+	if !slices.Equal(rn.RangeColumns, []string{"tn"}) {
+		t.Fatalf("range_columns = %v, want [tn]", rn.RangeColumns)
+	}
+}
+
+func TestCompletedEventsUnknownColumnReportsCanonicalObjectName(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT nope FROM completed_events(w) AS x",
+		"SELECT x.nope FROM completed_events(w) AS x",
+	} {
+		_, err := completedPlanOf(t, sql, true, false)
+		e, ok := errors.AsType[*dberr.Error](err)
+		if !ok || e.Reason() != reasons.ObjectNotFound {
+			t.Fatalf("%s: err = %v, want OBJECT_NOT_FOUND", sql, err)
+		}
+		if got, ok := e.Value(reasons.MetadataObjectType); !ok || got != catalog.ObjectColumn {
+			t.Errorf("%s: objectType = (%q, %v), want %q", sql, got, ok, catalog.ObjectColumn)
+		}
+		if got, ok := e.Value(reasons.MetadataObjectName); !ok || got != "public.w.nope" {
+			t.Errorf("%s: objectName = (%q, %v), want %q", sql, got, ok, "public.w.nope")
 		}
 	}
 }

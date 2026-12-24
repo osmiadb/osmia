@@ -178,6 +178,7 @@ func TestStreamPromoteMaxAgeDLQMaxAgeTruncateAndPurgeNotifyWatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, hooked := hookedClock()
 		n, ex := steppedNode(t, hooked)
+		registerTestTenantType(t, n)
 		first, _ := sameShardTenants(t)
 		sh := shardOf(n, first)
 

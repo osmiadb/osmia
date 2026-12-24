@@ -81,12 +81,12 @@ func (lp LivePrincipal) ExpandedRoles() []authz.RoleName {
 }
 
 // Snapshot returns the immutable authz.Snapshot against which lp was verified,
-// or nil if lp is invalid.
-func (lp LivePrincipal) Snapshot() authz.Snapshot {
+// or false if lp is invalid.
+func (lp LivePrincipal) Snapshot() (authz.Snapshot, bool) {
 	if !lp.Valid() {
-		return nil
+		return nil, false
 	}
-	return lp.snap
+	return lp.snap, true
 }
 
 // AuthFailureError wraps a client-safe UNAUTHENTICATED error with the

@@ -481,7 +481,7 @@ func (cs *Conns) attachStoppable(
 	if alreadyDone {
 		st.evictErr = gs.stopCause
 	}
-	if req != nil {
+	if req != nil && !req.done {
 		if _, isNormal := req.state.(normalState); isNormal {
 			req.state = sst
 			cs.accepted--
@@ -489,10 +489,8 @@ func (cs *Conns) attachStoppable(
 				close(cs.ended)
 			}
 			if alreadyDone {
-				if !req.done {
-					if rerr := req.rc.SetReadDeadline(past); rerr != nil {
-						deadlineErr = fmt.Errorf("%s: %w", lateLabel, rerr)
-					}
+				if rerr := req.rc.SetReadDeadline(past); rerr != nil {
+					deadlineErr = fmt.Errorf("%s: %w", lateLabel, rerr)
 				}
 			} else {
 				insert(req)

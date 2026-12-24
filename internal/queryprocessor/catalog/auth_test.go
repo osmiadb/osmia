@@ -344,9 +344,6 @@ func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testi
 	}
 
 	billing := mustValidName(t, "billing")
-	if got, ok := snap1.SchemaName(nsID); !ok || got != billing {
-		t.Fatalf("v1 SchemaName(%d) = (%q, %t), want (%q, true)", nsID, got, ok, billing)
-	}
 	if got, ok := snap1.SchemaTargetByID(nsID); !ok || got != authz.SchemaTarget(billing) {
 		t.Fatalf("v1 SchemaTargetByID(%d) = (%v, %t), want (%v, true)", nsID, got, ok, authz.SchemaTarget(billing))
 	}
@@ -463,9 +460,6 @@ func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testi
 		t.Fatalf("v2 Auth: %v", err)
 	}
 	finance := mustValidName(t, "finance")
-	if got, ok := snap2.SchemaName(nsID); !ok || got != finance {
-		t.Fatalf("v2 SchemaName(%d) = (%q, %t), want (%q, true)", nsID, got, ok, finance)
-	}
 	if got, ok := snap2.SchemaTargetByID(nsID); !ok || got != authz.SchemaTarget(finance) {
 		t.Fatalf("v2 SchemaTargetByID(%d) = (%v, %t), want (%v, true)", nsID, got, ok, authz.SchemaTarget(finance))
 	}
@@ -492,8 +486,8 @@ func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testi
 		}
 	}
 	// Earlier snapshot remains immutable.
-	if got, ok := snap1.SchemaName(nsID); !ok || got != billing {
-		t.Fatalf("v1 SchemaName mutated: (%q, %t)", got, ok)
+	if got, ok := snap1.SchemaTargetByID(nsID); !ok || got != authz.SchemaTarget(billing) {
+		t.Fatalf("v1 SchemaTargetByID mutated: (%v, %t)", got, ok)
 	}
 	if got, ok := snap1.ObjectIdentityByID(tableID); !ok || got.Schema != billing || got.Name != mustValidName(t, "invoices") {
 		t.Fatalf("v1 ObjectIdentityByID mutated: (%+v, %t)", got, ok)
@@ -505,9 +499,6 @@ func TestAuthSnapshotObjectIdentityAcrossVersionsAndSingleNamespaceScan(t *testi
 	snap3, err := versions.Take(3).Auth(sc3)
 	if err != nil {
 		t.Fatalf("v3 Auth: %v", err)
-	}
-	if _, ok := snap3.SchemaName(nsID); ok {
-		t.Fatal("v3 SchemaName returned dropped namespace")
 	}
 	if _, ok := snap3.SchemaTargetByID(nsID); ok {
 		t.Fatal("v3 SchemaTargetByID returned dropped namespace")

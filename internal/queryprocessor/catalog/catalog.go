@@ -241,7 +241,8 @@ func (v *Version) TenantTypeIDs(scan Scan) ([]ObjectID, error) {
 }
 
 // Auth returns the immutable auth catalog snapshot loaded from keys 0x0d..0x11
-// for v. The first call loads it with scan and caches it for v.
+// and the name index (0x09) for v. The first call loads it with scan and
+// caches it for v.
 func (v *Version) Auth(scan Scan) (AuthSnapshot, error) {
 	return v.auth.get(func() (AuthSnapshot, error) {
 		return LoadAuthSnapshot(scan)

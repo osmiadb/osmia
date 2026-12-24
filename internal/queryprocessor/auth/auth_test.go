@@ -1951,15 +1951,15 @@ func TestAuthorizeClone(t *testing.T) {
 }
 
 func TestLivePrincipalSnapshot(t *testing.T) {
-	if (LivePrincipal{}).Snapshot() != nil {
-		t.Fatal("zero LivePrincipal.Snapshot() must be nil")
+	if snap, ok := (LivePrincipal{}).Snapshot(); ok || snap != nil {
+		t.Fatalf("zero LivePrincipal.Snapshot() = (%v, %t), want (nil, false)", snap, ok)
 	}
-	if (LivePrincipal{p: authz.Principal{}, snap: memSnapshot{}}).Snapshot() != nil {
-		t.Fatal("unverified LivePrincipal.Snapshot() must be nil")
+	if snap, ok := (LivePrincipal{p: authz.Principal{}, snap: memSnapshot{}}).Snapshot(); ok || snap != nil {
+		t.Fatalf("unverified LivePrincipal.Snapshot() = (%v, %t), want (nil, false)", snap, ok)
 	}
 	lp := mustLive(t, loopbackPrincipalForTest(t), time.Time{}, memSnapshot{enabled: false})
-	if lp.Snapshot() == nil {
-		t.Fatal("verified LivePrincipal.Snapshot() returned nil")
+	if snap, ok := lp.Snapshot(); !ok || snap == nil {
+		t.Fatalf("verified LivePrincipal.Snapshot() = (%v, %t), want (non-nil, true)", snap, ok)
 	}
 }
 

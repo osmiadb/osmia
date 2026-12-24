@@ -216,8 +216,8 @@ func (s AuthSnapshot) WithAuthEnabled(enabled bool) AuthSnapshot {
 	return s
 }
 
-// LoadAuthSnapshot scans keys 0x0d through 0x11 and builds an immutable
-// AuthSnapshot.
+// LoadAuthSnapshot scans keys 0x0d through 0x11 and the name index (0x09) to
+// build an immutable AuthSnapshot.
 func LoadAuthSnapshot(scan Scan) (AuthSnapshot, error) {
 	roles, err := LoadRoles(scan)
 	if err != nil {
@@ -530,12 +530,6 @@ func (s AuthSnapshot) IssuersByClaim(iss string) []authz.IssuerEntry {
 // ID.
 func (s AuthSnapshot) Issuers() []authz.IssuerEntry {
 	return cloneIssuerEntries(s.issuers)
-}
-
-// SchemaName returns the current name of namespace id in this snapshot.
-func (s AuthSnapshot) SchemaName(id ids.ObjectID) (types.ValidName, bool) {
-	name, ok := s.schemaNames[id]
-	return name, ok
 }
 
 // SchemaTargetByID returns the PrivilegeTarget for namespace id in this

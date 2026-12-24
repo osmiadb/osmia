@@ -1434,3 +1434,189 @@ func TestWatchBeginSendWithTimeoutUnblocksBlockedWriter(t *testing.T) {
 		t.Fatalf("write deadlines after nil EndSend = %v, want [non-zero, zero]", fw.writeDeadlines)
 	}
 }
+
+func TestAttachWatchAfterRemoveSkipsRegistrationAndDeadlines(t *testing.T) {
+	stopWatch := errors.New("stop watch")
+
+	// Before EndWatches: post-remove AttachWatch must not underflow accepted,
+	// insert into watchReqs, or let EndWatches expire deadlines on the finished req.
+	cs := New(testNow)
+	fw := &failingDeadlineWriter{header: http.Header{}}
+	var postCtx context.Context
+	cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		postCtx = r.Context()
+	})).ServeHTTP(fw, httptestRequest(t))
+	_, st, _, derr := cs.AttachWatch(postCtx, stopWatch)
+	defer st.Cancel(nil)
+	if derr != nil {
+		t.Fatalf("post-remove AttachWatch deadlineErr = %v, want nil", derr)
+	}
+	cs.mu.Lock()
+	accepted := cs.accepted
+	watchLen := len(cs.watchReqs)
+	cs.mu.Unlock()
+	if accepted != 0 || watchLen != 0 {
+		t.Errorf("after post-remove AttachWatch: accepted=%d watchReqs=%d, want (0, 0)", accepted, watchLen)
+	}
+	if err := cs.EndWatches(); err != nil {
+		t.Fatalf("EndWatches = %v, want nil", err)
+	}
+	if fw.reads != 0 || fw.writes != 0 {
+		t.Fatalf("EndWatches deadline calls on finished req = (read=%d, write=%d), want (0, 0)", fw.reads, fw.writes)
+	}
+
+	// After EndWatches: post-remove AttachWatch still closes stopped and records
+	// stopCause without underflowing accepted or calling SetReadDeadline.
+	// Handler cancels lateCtx on return, so watchCtx carries context.Canceled.
+	csLate := New(testNow)
+	if err := csLate.EndWatches(); err != nil {
+		t.Fatalf("EndWatches = %v, want nil", err)
+	}
+	fwLate := &failingDeadlineWriter{header: http.Header{}, readErr: errors.New("unexpected deadline call")}
+	var lateCtx context.Context
+	csLate.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		lateCtx = r.Context()
+	})).ServeHTTP(fwLate, httptestRequest(t))
+	watchCtx, stLate, stopped, derr := csLate.AttachWatch(lateCtx, stopWatch)
+	defer stLate.Cancel(nil)
+	if derr != nil {
+		t.Fatalf("late post-remove AttachWatch deadlineErr = %v, want nil", derr)
+	}
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("late post-remove AttachWatch stopped channel was open")
+	}
+	if !errors.Is(context.Cause(watchCtx), context.Canceled) {
+		t.Fatalf("late post-remove watchCtx cause = %v, want %v", context.Cause(watchCtx), context.Canceled)
+	}
+	if !errors.Is(stLate.EvictErr(), stopWatch) {
+		t.Fatalf("late post-remove EvictErr = %v, want %v", stLate.EvictErr(), stopWatch)
+	}
+	if err := stLate.BeginSend(); !errors.Is(err, stopWatch) {
+		t.Fatalf("late post-remove BeginSend = %v, want %v", err, stopWatch)
+	}
+	csLate.mu.Lock()
+	lateAccepted := csLate.accepted
+	lateWatchLen := len(csLate.watchReqs)
+	csLate.mu.Unlock()
+	if lateAccepted != 0 || lateWatchLen != 0 {
+		t.Fatalf("after late post-remove AttachWatch: accepted=%d watchReqs=%d, want (0, 0)", lateAccepted, lateWatchLen)
+	}
+	if fwLate.reads != 0 || fwLate.writes != 0 {
+		t.Fatalf("late post-remove deadline calls = (read=%d, write=%d), want (0, 0)", fwLate.reads, fwLate.writes)
+	}
+}
+
+func TestWatchExitWithoutEndWatchesCleansWatchReqs(t *testing.T) {
+	cs := New(testNow)
+	stopWatch := errors.New("stop watch")
+	fw := &failingDeadlineWriter{header: http.Header{}}
+	var derr error
+	cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, st, _, err := cs.AttachWatch(r.Context(), stopWatch)
+		derr = err
+		defer st.Cancel(nil)
+	})).ServeHTTP(fw, httptestRequest(t))
+	if derr != nil {
+		t.Fatalf("AttachWatch: %v", derr)
+	}
+	cs.mu.Lock()
+	accepted := cs.accepted
+	watchLen := len(cs.watchReqs)
+	cs.mu.Unlock()
+	if watchLen != 0 || accepted != 0 {
+		t.Fatalf("after Watch exit without EndWatches: watchReqs=%d accepted=%d, want (0, 0)", watchLen, accepted)
+	}
+}
+
+func TestStopWaitsForNormalRequestAfterWatchExits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cs := New(testNow)
+		stopWatch := errors.New("stop watch")
+		normalEntered := make(chan struct{})
+		releaseNormal := make(chan struct{})
+		normalDone := make(chan struct{})
+		watchEntered := make(chan struct{})
+		releaseWatch := make(chan struct{})
+		watchDone := make(chan struct{})
+		var watchErr error
+		releaseWatchOnce := sync.OnceFunc(func() { close(releaseWatch) })
+		releaseNormalOnce := sync.OnceFunc(func() { close(releaseNormal) })
+		defer func() {
+			releaseWatchOnce()
+			releaseNormalOnce()
+			<-watchDone
+			<-normalDone
+		}()
+
+		go func() {
+			cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+				close(normalEntered)
+				<-releaseNormal
+			})).ServeHTTP(&failingDeadlineWriter{header: http.Header{}}, httptestRequest(t))
+			close(normalDone)
+		}()
+		go func() {
+			cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				_, st, _, err := cs.AttachWatch(r.Context(), stopWatch)
+				watchErr = err
+				if err != nil {
+					close(watchEntered)
+					return
+				}
+				defer st.Cancel(nil)
+				close(watchEntered)
+				<-releaseWatch
+			})).ServeHTTP(&failingDeadlineWriter{header: http.Header{}}, httptestRequest(t))
+			close(watchDone)
+		}()
+
+		<-normalEntered
+		<-watchEntered
+		synctest.Wait()
+
+		ended := cs.Stop()
+		select {
+		case <-ended:
+			t.Fatal("ended closed while normal request and Watch stream were active")
+		default:
+		}
+
+		releaseWatchOnce()
+		<-watchDone
+		if watchErr != nil {
+			t.Fatalf("AttachWatch: %v", watchErr)
+		}
+		synctest.Wait()
+
+		select {
+		case <-ended:
+			t.Fatal("ended closed when Watch stream exited while normal request was still active")
+		default:
+		}
+		cs.mu.Lock()
+		accepted := cs.accepted
+		watchLen := len(cs.watchReqs)
+		cs.mu.Unlock()
+		if accepted != 1 || watchLen != 0 {
+			t.Fatalf("after Watch exit with normal active: accepted=%d watchReqs=%d, want (1, 0)", accepted, watchLen)
+		}
+
+		releaseNormalOnce()
+		<-normalDone
+		synctest.Wait()
+
+		select {
+		case <-ended:
+		default:
+			t.Fatal("ended stayed open after normal request exited")
+		}
+		cs.mu.Lock()
+		accepted = cs.accepted
+		cs.mu.Unlock()
+		if accepted != 0 {
+			t.Fatalf("after normal exit: accepted=%d, want 0", accepted)
+		}
+	})
+}

@@ -772,8 +772,8 @@ func TestStreamWatchOnCatalogApplied10000RechecksInMemory(t *testing.T) {
 
 	watchRecheck := func(objID ids.ObjectID, checkAnyTenant bool) func(auth.LivePrincipal) error {
 		return func(lp auth.LivePrincipal) error {
-			snap := lp.Snapshot()
-			if snap == nil {
+			snap, ok := lp.Snapshot()
+			if !ok {
 				return dberr.New(reasons.PermissionDenied, "missing auth snapshot")
 			}
 			ident, ok := snap.ObjectIdentityByID(objID)
@@ -842,8 +842,8 @@ func TestStreamWatchOnCatalogApplied10000RechecksInMemory(t *testing.T) {
 	if got := r.activeCount(); got != totalStreams-4 {
 		t.Fatalf("activeCount after OnCatalogApplied = %d, want %d", got, totalStreams-4)
 	}
-	// Stream 0 stopped at ObjectIdentity (1 call); streams 1..2 did ObjectIdentity + SchemaName + HasPrivilege (3 calls each);
-	// stream 3 did ObjectIdentity + SchemaName + SELECT + ANY TENANT (4 calls); streams 4..9999 did 3 calls each.
+	// Stream 0 stopped at ObjectIdentity (1 call); streams 1..2 did ObjectIdentity + SchemaTargetByID + HasPrivilege (3 calls each);
+	// stream 3 did ObjectIdentity + SchemaTargetByID + SELECT + ANY TENANT (4 calls); streams 4..9999 did 3 calls each.
 	wantLookupsV2 := 1 + 3*2 + 4 + 3*(totalStreams-4)
 	if lookupsV2 != wantLookupsV2 {
 		t.Fatalf("lookupsV2 = %d, want %d", lookupsV2, wantLookupsV2)

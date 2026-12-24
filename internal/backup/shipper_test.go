@@ -16,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
@@ -271,15 +272,16 @@ func (h *fakeHost) HoldShardCheckpoint(_ context.Context, shardID ids.ShardID) (
 
 type recordingStore struct {
 	objstore.Store
-	mu          sync.Mutex
-	ops         []string
-	putKeys     []string
-	delKeys     []string
-	onAction    func(op objstore.Op, key opt.Val[backupfmt.ObjectKey]) error
-	onPutData   func(key backupfmt.ObjectKey, data []byte) (bool, error)
-	timelineMu  *sync.Mutex
-	timeline    *[]string
-	listPageMax []int
+	mu           sync.Mutex
+	ops          []string
+	putKeys      []string
+	delKeys      []string
+	onAction     func(op objstore.Op, key opt.Val[backupfmt.ObjectKey]) error
+	onPutData    func(key backupfmt.ObjectKey, data []byte) (bool, error)
+	timelineMu   *sync.Mutex
+	timeline     *[]string
+	listPageMax  []int
+	listPrefixes []string
 }
 
 func newRecordingStore(inner objstore.Store) *recordingStore {
@@ -368,6 +370,7 @@ func (r *recordingStore) Delete(ctx context.Context, key backupfmt.ObjectKey) er
 func (r *recordingStore) ListPage(ctx context.Context, prefix string, cursor opt.Val[objstore.PageCursor], maxKeys int) (objstore.ListPageResult, error) {
 	r.mu.Lock()
 	r.listPageMax = append(r.listPageMax, maxKeys)
+	r.listPrefixes = append(r.listPrefixes, prefix)
 	r.mu.Unlock()
 	if err := r.record(objstore.OpList, opt.None[backupfmt.ObjectKey]()); err != nil {
 		return objstore.ListPageResult{}, err
@@ -839,4 +842,315 @@ func TestPeriodicHourlyGCRunsWithoutGCDue(t *testing.T) {
 			t.Fatalf("periodic hourly GC did not run when gcDue==false: expired manifest err=%v", err)
 		}
 	})
+}
+
+func countListPrefix(rec *recordingStore, prefix string) int {
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	n := 0
+	for _, p := range rec.listPrefixes {
+		if p == prefix {
+			n++
+		}
+	}
+	return n
+}
+
+func TestGCDueSetMidPassTriggersImmediateFollowUpPass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dbID := mustDBID(t)
+		mem := objstore.NewMem()
+		rec := newRecordingStore(mem)
+		clk := clock.Real{}
+		now := clk.Now().UTC()
+
+		base1 := writeTestManifest(t, mem, dbID, "meta", 1, 0, now.Add(-48*time.Hour), map[string][]byte{"kv/b1.sst": []byte("b1")})
+		base2 := writeTestManifest(t, mem, dbID, "meta", 2, 0, now.Add(-47*time.Hour), map[string][]byte{"kv/b2.sst": []byte("b2")})
+
+		b3Payload := []byte("b3")
+		b3ObjKey, err := backupfmt.ObjectBlobKey("meta", sha256.Sum256(b3Payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		host := newFakeHost(dbID, newFakeClock(now), "meta")
+		host.heldFiles["meta"] = map[string][]byte{"kv/b3.sst": b3Payload}
+		host.heldLSN["meta"] = 3
+		host.heldTime["meta"] = now.Add(-2 * time.Hour)
+
+		s, err := New(Config{
+			Store:       rec,
+			Retention:   time.Hour,
+			Host:        host,
+			Clock:       clk,
+			WALInterval: time.Second,
+			GCInterval:  time.Hour,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		s.mu.Lock()
+		s.recovered = true
+		s.pendingBaseChecked["meta"] = true
+		s.gcDue = true
+		s.nextWALMono = clock.Monotonic().Add(time.Hour)
+		s.mu.Unlock()
+
+		// Advance GC pass 1 until it finishes listing bases for meta (seeing only base1 and base2).
+		started := false
+		for range 16 {
+			if _, err := s.Step(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			s.mu.Lock()
+			if s.activeGC != nil && s.activeGC.phase == gcReadManifest {
+				started = true
+				gcDue := s.gcDue
+				s.mu.Unlock()
+				if gcDue {
+					t.Fatal("gcDue was not cleared when GC pass 1 started")
+				}
+				break
+			}
+			s.mu.Unlock()
+		}
+		if !started {
+			t.Fatal("GC pass 1 did not reach gcReadManifest")
+		}
+
+		// Preempt in-flight GC pass 1 with base3 so completeBase sets gcDue mid-pass.
+		s.mu.Lock()
+		s.enqueueBaseLocked("meta")
+		s.mu.Unlock()
+		for range 16 {
+			if _, err := s.Step(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			s.mu.Lock()
+			baseDone := s.activeBase == nil && len(s.baseQueue) == 0
+			s.mu.Unlock()
+			if baseDone {
+				break
+			}
+		}
+		base3Key, err := backupfmt.BaseManifestKey("meta", 3, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mem.Get(t.Context(), base3Key); err != nil {
+			t.Fatalf("base3 manifest missing after mid-pass completion: %v", err)
+		}
+		s.mu.Lock()
+		pass1Active := s.activeGC != nil
+		gcDueAfterBase3 := s.gcDue
+		s.mu.Unlock()
+		if !pass1Active {
+			t.Fatal("GC pass 1 ended before base3 completed")
+		}
+		if !gcDueAfterBase3 {
+			t.Fatal("gcDue was not set by completeBase mid-pass")
+		}
+
+		// Finish GC pass 1 and assert gcDue remains true with More=true.
+		var pass1EndNext background.Next
+		pass1Done := false
+		for range 64 {
+			next, err := s.Step(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.mu.Lock()
+			if s.activeGC == nil {
+				pass1Done = true
+				gcDueAtEnd := s.gcDue
+				s.mu.Unlock()
+				pass1EndNext = next
+				if !gcDueAtEnd {
+					t.Fatal("GC pass 1 completion cleared gcDue set by mid-pass completeBase")
+				}
+				break
+			}
+			s.mu.Unlock()
+		}
+		if !pass1Done {
+			t.Fatal("GC pass 1 did not finish")
+		}
+		if !pass1EndNext.More {
+			t.Fatalf("Step after GC pass 1 returned More=false (After=%s), want immediate follow-up GC pass", pass1EndNext.After)
+		}
+		if got := countListPrefix(rec, "shards/meta/bases/"); got != 1 {
+			t.Fatalf("bases list count after pass 1 = %d, want 1", got)
+		}
+		if _, err := mem.Get(t.Context(), base1); !errors.Is(err, objstore.ErrNotFound) {
+			t.Fatalf("pass 1 did not delete expired base1: err=%v", err)
+		}
+		if _, err := mem.Get(t.Context(), base2); err != nil {
+			t.Fatalf("pass 1 unexpectedly deleted base2 before re-listing base3: err=%v", err)
+		}
+		if _, err := mem.Get(t.Context(), b3ObjKey); err != nil {
+			t.Fatalf("pass 1 deleted base3 object despite gcActiveRefs: err=%v", err)
+		}
+
+		// Without advancing virtual time, follow-up GC pass 2 must run immediately and delete base2.
+		var lastNext background.Next
+		idle := false
+		for range 64 {
+			next, err := s.Step(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			lastNext = next
+			if !next.More {
+				idle = true
+				break
+			}
+		}
+		if !idle {
+			t.Fatal("Shipper did not reach idle after follow-up GC pass 2")
+		}
+		if got := countListPrefix(rec, "shards/meta/bases/"); got != 2 {
+			t.Fatalf("bases list count after pass 2 = %d, want 2", got)
+		}
+		if _, err := mem.Get(t.Context(), base2); !errors.Is(err, objstore.ErrNotFound) {
+			t.Fatalf("follow-up GC pass 2 did not delete base2 after base3 became anchor: err=%v", err)
+		}
+		if _, err := mem.Get(t.Context(), base3Key); err != nil {
+			t.Fatalf("base3 manifest missing after GC pass 2: err=%v", err)
+		}
+		if _, err := mem.Get(t.Context(), b3ObjKey); err != nil {
+			t.Fatalf("base3 object missing after GC pass 2: err=%v", err)
+		}
+		s.mu.Lock()
+		finalGCDue := s.gcDue
+		s.mu.Unlock()
+		if finalGCDue {
+			t.Fatal("gcDue remained true after follow-up GC pass 2 completed")
+		}
+		if lastNext.After <= 0 {
+			t.Fatalf("expected positive idle delay after pass 2, got %s", lastNext.After)
+		}
+	})
+}
+
+func TestGCDueRestoredOnPassError(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		periodic bool
+		failOp   objstore.Op
+	}{
+		{name: "start_list_error_with_gc_due", periodic: false, failOp: objstore.OpList},
+		{name: "mid_pass_delete_error_with_gc_due", periodic: false, failOp: objstore.OpDelete},
+		{name: "periodic_list_error", periodic: true, failOp: objstore.OpList},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				dbID := mustDBID(t)
+				mem := objstore.NewMem()
+				rec := newRecordingStore(mem)
+				clk := clock.Real{}
+				now := clk.Now().UTC()
+
+				base1 := writeTestManifest(t, mem, dbID, "meta", 1, 0, now.Add(-48*time.Hour), map[string][]byte{"kv/b1.sst": []byte("b1")})
+				base2 := writeTestManifest(t, mem, dbID, "meta", 2, 0, now.Add(-47*time.Hour), map[string][]byte{"kv/b2.sst": []byte("b2")})
+
+				s, err := New(Config{
+					Store:       rec,
+					Retention:   time.Hour,
+					Host:        newFakeHost(dbID, newFakeClock(now), "meta"),
+					Clock:       clk,
+					WALInterval: time.Second,
+					GCInterval:  time.Hour,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := s.VerifyMarkerAtBoot(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				s.mu.Lock()
+				s.recovered = true
+				s.pendingBaseChecked["meta"] = true
+				s.gcDue = !tc.periodic
+				s.nextWALMono = clock.Monotonic().Add(time.Hour)
+				s.mu.Unlock()
+
+				if tc.periodic {
+					tm := clock.NewTimer(clk, time.Hour)
+					<-tm.C()
+					s.mu.Lock()
+					s.nextWALMono = clock.Monotonic().Add(time.Hour)
+					s.mu.Unlock()
+				}
+
+				failArmed := true
+				sawErr := false
+				var gcDueBeforeErr bool
+				rec.onAction = func(op objstore.Op, _ opt.Val[backupfmt.ObjectKey]) error {
+					if failArmed && op == tc.failOp {
+						failArmed = false
+						sawErr = true
+						s.mu.Lock()
+						gcDueBeforeErr = s.gcDue
+						s.mu.Unlock()
+						return objstore.ErrUnreachable
+					}
+					return nil
+				}
+
+				var errNext background.Next
+				for range 64 {
+					next, err := s.Step(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					errNext = next
+					if !next.More {
+						break
+					}
+				}
+				if !sawErr {
+					t.Fatalf("did not inject %s error", tc.failOp)
+				}
+				if gcDueBeforeErr {
+					t.Fatalf("gcDue was still true when %s failed mid-pass", tc.failOp)
+				}
+				s.mu.Lock()
+				activeAfterErr := s.activeGC
+				gcDueAfterErr := s.gcDue
+				s.mu.Unlock()
+				if activeAfterErr != nil {
+					t.Fatal("activeGC was not cleared on GC error")
+				}
+				if !gcDueAfterErr {
+					t.Fatal("gcDue was not restored to true on GC error")
+				}
+				if errNext.After != time.Second {
+					t.Fatalf("retry delay after GC error = %s, want %s", errNext.After, time.Second)
+				}
+
+				// Wait only walInterval (1s, not gcInterval 1h) and verify GC retries and succeeds.
+				tm := clock.NewTimer(clk, time.Second)
+				<-tm.C()
+				s.mu.Lock()
+				s.nextWALMono = clock.Monotonic().Add(time.Hour)
+				s.mu.Unlock()
+				driveUntilIdle(t, s, 64)
+
+				if _, err := mem.Get(t.Context(), base1); !errors.Is(err, objstore.ErrNotFound) {
+					t.Fatalf("retried GC did not delete expired base1: err=%v", err)
+				}
+				if _, err := mem.Get(t.Context(), base2); err != nil {
+					t.Fatalf("retried GC unexpectedly deleted anchor base2: err=%v", err)
+				}
+				s.mu.Lock()
+				gcDueFinal := s.gcDue
+				s.mu.Unlock()
+				if gcDueFinal {
+					t.Fatal("gcDue remained true after retried GC pass succeeded")
+				}
+			})
+		})
+	}
 }

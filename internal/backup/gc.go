@@ -78,6 +78,9 @@ func (s *Shipper) stepGC(ctx context.Context) (bool, error) {
 		}
 		s.mu.Lock()
 		s.activeGC = g
+		// Consume gcDue when starting the pass so a completeBase or
+		// abandonBase during the pass schedules an immediate follow-up pass.
+		s.gcDue = false
 		s.mu.Unlock()
 	}
 

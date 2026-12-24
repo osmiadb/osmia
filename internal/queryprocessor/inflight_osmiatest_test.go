@@ -566,7 +566,7 @@ func TestInteractiveIdleRetainsStatementAndPreservesKillCause(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	depsUnauth := p.interactiveDeps(hUnauth, ids.ShardID("global"), tenant.Key{}, nil)
+	depsUnauth := p.interactiveDeps(hUnauth, ids.ShardID("global"), tenant.Key{}, nil, &tenantTxAccum{})
 	depsUnauth.RunStep = func(*txn.Tx, int, Step, bool, interactive.StepHooks) (exec.Result, error) {
 		unauthCancel(dberr.New(reasons.Unauthenticated, "evicted"))
 		return exec.Result{}, context.Canceled

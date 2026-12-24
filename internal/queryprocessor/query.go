@@ -161,7 +161,11 @@ func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fe
 						cr := &countingRows{out: out}
 						start := ss.startTime()
 						tokens, err := exec.StreamPage(exec.ShardedReadOnly(mv), st, cp.Bound.Plan, values, lead, page, cr)
-						ss.record(req, parsed, err, ss.elapsedSince(start), cr.count, 0, 0, st, page.Size > 0, true, nil)
+						elapsed := ss.elapsedSince(start)
+						ss.record(req, parsed, err, elapsed, cr.count, 0, 0, st, page.Size > 0, true, nil)
+						if gs := globalStatsRecorder(p); gs != nil {
+							(stmtStats{rec: gs, wall: p.wall, now: p.now}).recordTenantQuery(SnapshotOrigin{}, tenant.Key{}, mv.Time(), elapsed, st)
+						}
 						return tokens, err
 					},
 				}, nil
@@ -467,7 +471,9 @@ func (r *reader) queryPageOn(s, shared *snapshots.Handle, req *account.Request, 
 				}
 			}
 		}
-		ss.record(req, parsed, err, ss.elapsedSince(start), cr.count, 0, 0, st, page.Size > 0, true, nil)
+		elapsed := ss.elapsedSince(start)
+		ss.record(req, parsed, err, elapsed, cr.count, 0, 0, st, page.Size > 0, true, nil)
+		ss.recordTenantQuery(SnapshotOrigin{LSN: s.LSN()}, req.Tenant(), s.Taken(), elapsed, st)
 	}
 	if cerr := q.Close(); cerr != nil {
 		return exec.PageTokens{}, false, errors.Join(err, cerr)

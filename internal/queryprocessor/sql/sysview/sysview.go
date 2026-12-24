@@ -210,6 +210,11 @@ type Server struct {
 	// statement_stats (0x07) entries merged with unsaved leader deltas. It is
 	// nil when statement statistics collection is disabled.
 	StatementStatsStreams func() ([]StatementStatsStream, error)
+	// TenantStatsStreams opens ordered per-shard streams of visible
+	// tenant_stats (0x25) entries merged with unsaved leader deltas and
+	// filtered by a single ShardMap epoch. It is nil when tenant statistics
+	// collection is disabled.
+	TenantStatsStreams func() ([]TenantStatsStream, error)
 }
 
 // QueryTenant pairs a tenant key with the snapshot tenant type name recorded
@@ -393,7 +398,7 @@ func (handlers) StatementStats(systemviews.View) systemviews.Reader[*Context, sy
 }
 
 func (handlers) TenantStats(systemviews.View) systemviews.Reader[*Context, systemviews.TenantStatsRow[types.Value]] {
-	return nil
+	return readTenantStats
 }
 
 func (handlers) Tokens(systemviews.View) systemviews.Reader[*Context, systemviews.TokensRow[types.Value]] {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -216,6 +217,11 @@ type commitResult struct {
 	catalogVersion logentry.LSN
 	commitPos      opt.Val[commitrequest.CommitPos]
 	ansLSN         logentry.LSN
+	commitTime     time.Time
+	writeBytes     uint64
+	emitted        uint64
+	settled        uint64
+	purged         bool
 	committed      bool
 }
 
@@ -255,10 +261,12 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 		return commitResult{}, tx.Close()
 	}
 	start := p.wall.Now()
+	writeBytes := uint64(max(tx.Account().Writes(), 0))
 	req, failure, err := tx.Request()
 	if err != nil {
 		return commitResult{}, abort(tx, err)
 	}
+	emitted, settled, purged := streamOpStats(req.StreamOps)
 	req.Tenant = sharedrefs.RefTenant(tx.Tenant())
 	req.DiskFullPolicy = diskFullPolicy
 	if p.holdsShared() {
@@ -321,6 +329,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			if req, err = p.buildAgain(ctx, tx, req, ans.Catalog); err != nil {
 				return commitResult{}, err
 			}
+			emitted, settled, purged = streamOpStats(req.StreamOps)
 			continue
 		case commitrequest.Unknown:
 			if ca != nil && len(ca.audits) > 0 && !ans.Ticket.IsZero() {
@@ -379,6 +388,11 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			catalogVersion: ver,
 			commitPos:      ans.CommitPos,
 			ansLSN:         ans.LSN,
+			commitTime:     ans.CommitTime,
+			writeBytes:     writeBytes,
+			emitted:        emitted,
+			settled:        settled,
+			purged:         purged,
 			committed:      true,
 		}, nil
 	}

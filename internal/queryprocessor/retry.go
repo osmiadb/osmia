@@ -75,6 +75,7 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.S
 	h, hasHandle := inflight.LookupHandle(ctx)
 	results, err := p.runConcurrent(ctx, b, targetShard)
 	for errors.Is(err, errConflict) && b.runs < concurrentRuns {
+		b.tenant.addConflict()
 		if hasHandle {
 			if kerr := h.KillErr(); kerr != nil {
 				return nil, kerr
@@ -86,6 +87,7 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.S
 	if !errors.Is(err, errConflict) {
 		return results, err
 	}
+	b.tenant.addConflict()
 	if hasHandle {
 		if kerr := h.KillErr(); kerr != nil {
 			return nil, kerr
@@ -105,6 +107,7 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun, targetShard ids.S
 		if !errors.Is(err, errConflict) {
 			return results, err
 		}
+		b.tenant.addConflict()
 	}
 	return nil, p.failAloneConflict(ctx, b)
 }

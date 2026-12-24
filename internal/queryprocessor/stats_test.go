@@ -25,8 +25,10 @@ import (
 )
 
 type spyStatsRecorder struct {
-	mu      sync.Mutex
-	samples []StatementSample
+	mu            sync.Mutex
+	samples       []StatementSample
+	tenantQueries []TenantQuerySample
+	tenantTxs     []TenantTxSample
 }
 
 func (s *spyStatsRecorder) RecordStatement(sample StatementSample) {
@@ -35,10 +37,34 @@ func (s *spyStatsRecorder) RecordStatement(sample StatementSample) {
 	s.mu.Unlock()
 }
 
+func (s *spyStatsRecorder) RecordTenantQuery(sample TenantQuerySample) {
+	s.mu.Lock()
+	s.tenantQueries = append(s.tenantQueries, sample)
+	s.mu.Unlock()
+}
+
+func (s *spyStatsRecorder) RecordTenantTx(sample TenantTxSample) {
+	s.mu.Lock()
+	s.tenantTxs = append(s.tenantTxs, sample)
+	s.mu.Unlock()
+}
+
 func (s *spyStatsRecorder) all() []StatementSample {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]StatementSample(nil), s.samples...)
+}
+
+func (s *spyStatsRecorder) allTenantQueries() []TenantQuerySample {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]TenantQuerySample(nil), s.tenantQueries...)
+}
+
+func (s *spyStatsRecorder) allTenantTxs() []TenantTxSample {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]TenantTxSample(nil), s.tenantTxs...)
 }
 
 type discardStatsRows struct{}

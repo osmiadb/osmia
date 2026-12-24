@@ -282,6 +282,7 @@ var crossTenantOnlyViews = map[systemviews.View]bool{
 	systemviews.ConsumerTenants: true,
 	systemviews.TenantFences:    true,
 	systemviews.Outbox:          true,
+	systemviews.TenantStats:     true,
 }
 
 // Each view answers a Query in the modes that its kind takes, and fails

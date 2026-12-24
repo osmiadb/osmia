@@ -627,6 +627,25 @@ func CheckShardPlacement(layersByShard map[ids.ShardID]history.Model, commitsByS
 			vs = append(vs, checkOutboxPlacement(sm, shardID, key, where)...)
 		case checkcore.IsStatsKey(key), checkcore.IsCompletedKey(key):
 			vs = append(vs, checkStatsOrCompletedPlacement(sm, shardID, key, value, where)...)
+		case bytes.HasPrefix(key, keys.JobProgress.Tag()):
+			if shardID == shardmap.MetaID {
+				vs = append(vs, ShardViolation("SH-1", "job_progress key %x placed on %q (%s)", key, shardID, where))
+				return
+			}
+			tt, bucket, _, derr := keyspace.DecodeJobProgressKey(key)
+			if derr != nil {
+				vs = append(vs, ShardViolation("SH-1", "shard %q (%s) has job_progress key %x, which does not decode: %v", shardID, where, key, derr))
+				return
+			}
+			if shardID == shardmap.GlobalID {
+				if tt != 0 || bucket != 0 {
+					vs = append(vs, ShardViolation("SH-1", "global shard %q (%s) has job_progress key %x with non-zero prefix (%d, %d)", shardID, where, key, tt, bucket))
+				}
+				return
+			}
+			if tt == 0 || bucket >= keyspace.BucketCount {
+				vs = append(vs, ShardViolation("SH-1", "tenant shard %q (%s) has job_progress key %x with invalid prefix (%d, %d)", shardID, where, key, tt, bucket))
+			}
 		}
 	}
 

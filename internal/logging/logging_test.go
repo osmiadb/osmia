@@ -76,7 +76,7 @@ func decodeLines(t *testing.T, b []byte) []map[string]any {
 func TestAuditLineIgnoresTheLevelAndHasTheCategory(t *testing.T) {
 	var b bytes.Buffer
 	l := New(&b, slog.LevelError)
-	l.Log(t.Context(), events.Audit(dberr.Sprintf("CREATE ROLE r"), []dberr.Msg{dberr.Sprintf("admin")}, nil, nil, nil, dberr.Sprintf("0af7651916cd43dd8448eb211c80319c"), nil, nil, nil, nil, nil, nil))
+	l.Log(t.Context(), events.Audit(dberr.Sprintf("CREATE ROLE r"), []dberr.Msg{dberr.Sprintf("admin")}, nil, nil, nil, dberr.Sprintf("0af7651916cd43dd8448eb211c80319c"), nil, nil, nil, nil, nil, nil, nil))
 	l.Log(t.Context(), events.ServerStopping())
 	lines := decodeLines(t, b.Bytes())
 	if len(lines) != 1 {
@@ -110,7 +110,7 @@ func TestAFailedAuditLineStopsTheProcess(t *testing.T) {
 	l := New(&w, slog.LevelInfo)
 	code := -1
 	l.exit = func(c int) { code = c }
-	l.Log(t.Context(), events.Audit(dberr.Sprintf("CREATE ROLE r"), nil, nil, nil, nil, dberr.Sprintf("0af7651916cd43dd8448eb211c80319c"), nil, nil, nil, nil, nil, nil))
+	l.Log(t.Context(), events.Audit(dberr.Sprintf("CREATE ROLE r"), nil, nil, nil, nil, dberr.Sprintf("0af7651916cd43dd8448eb211c80319c"), nil, nil, nil, nil, nil, nil, nil))
 	if code != 1 {
 		t.Errorf("exit code = %d, want 1", code)
 	}
@@ -183,7 +183,7 @@ func TestNoLineFollowsTheLastLine(t *testing.T) {
 	}
 	l.Log(t.Context(), events.ServerStarted(dberr.Sprintf("0.0.0"), dberr.Sprintf("127.0.0.1:1"), nil))
 	l.Debug(t.Context(), "detail")
-	l.Log(t.Context(), events.Audit(dberr.Sprintf("CREATE ROLE r"), nil, nil, nil, nil, dberr.Sprintf("0af7651916cd43dd8448eb211c80319c"), nil, nil, nil, nil, nil, nil))
+	l.Log(t.Context(), events.Audit(dberr.Sprintf("CREATE ROLE r"), nil, nil, nil, nil, dberr.Sprintf("0af7651916cd43dd8448eb211c80319c"), nil, nil, nil, nil, nil, nil, nil))
 	if l.LogLast(t.Context(), events.WriteFailed(dberr.Sprintf("sync"))) {
 		t.Error("a second LogLast wrote a line")
 	}
@@ -207,7 +207,7 @@ func TestNoLineFollowsAFailedAuditLine(t *testing.T) {
 		codes = append(codes, c)
 		l.Log(t.Context(), events.ServerStopping())
 	}
-	l.Log(t.Context(), events.Audit(dberr.Sprintf("CREATE ROLE r"), nil, nil, nil, nil, dberr.Sprintf("0af7651916cd43dd8448eb211c80319c"), nil, nil, nil, nil, nil, nil))
+	l.Log(t.Context(), events.Audit(dberr.Sprintf("CREATE ROLE r"), nil, nil, nil, nil, dberr.Sprintf("0af7651916cd43dd8448eb211c80319c"), nil, nil, nil, nil, nil, nil, nil))
 	lines := decodeLines(t, w.b.Bytes())
 	if len(lines) != 1 || lines[0]["event"] != "audit_write_failed" {
 		t.Errorf("lines = %v, want only the line of audit_write_failed", lines)

@@ -1,6 +1,7 @@
 package keyspace_test
 
 import (
+	"math"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -22,8 +23,12 @@ func FuzzDecodeKeyspaceKeys(f *testing.F) {
 		f.Add(b)
 	}
 
+	jobID, err := ids.ParseJobID("019512ef-0000-7000-8000-000000000007")
+	if err != nil {
+		f.Fatalf("seed job ID: %v", err)
+	}
 	addErr(func() ([]byte, error) { return keyspace.IdempotencyKeyPrefix(tenant) })
-	f.Add(keyspace.JobKey(7))
+	f.Add(keyspace.JobKey(jobID))
 	f.Add(keyspace.DescriptorKey(11))
 	f.Add(keyspace.NameKey(1, "users"))
 	addErr(func() ([]byte, error) { return keyspace.TenantFenceKey(tenant) })
@@ -153,5 +158,39 @@ func FuzzDecodeTenantFence(f *testing.F) {
 		if err == nil {
 			fuzzcheck.SameBytes(t, "tenant_fence value", data, keyspace.EncodeTenantFence(v))
 		}
+	})
+}
+
+// FuzzDecodeJobProgressKey feeds arbitrary bytes to DecodeJobProgressKey,
+// checking bounded allocation, non-zero job ID rejection, and canonical
+// re-encoding.
+func FuzzDecodeJobProgressKey(f *testing.F) {
+	jobID, err := ids.ParseJobID("019512ef-0000-7000-8000-000000000009")
+	if err != nil {
+		f.Fatalf("seed job ID: %v", err)
+	}
+	f.Add(keyspace.JobProgressKey(0, 0, jobID))
+	f.Add(keyspace.JobProgressKey(1, 0, jobID))
+	f.Add(keyspace.JobProgressKey(1, 1023, jobID))
+	f.Add(keyspace.JobProgressKey(math.MaxUint16, math.MaxUint16, jobID))
+	f.Add(keyspace.JobProgressKey(0, 0, ids.JobID{}))
+	f.Add([]byte{0x27})
+	f.Add(make([]byte, 20))
+	f.Add(make([]byte, 22))
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var tt, bucket uint16
+		var id ids.JobID
+		var err error
+		fuzzcheck.Alloc(t, len(data), func() {
+			tt, bucket, id, err = keyspace.DecodeJobProgressKey(data)
+		})
+		if err != nil {
+			return
+		}
+		if id.IsZero() {
+			t.Fatal("DecodeJobProgressKey accepted zero JobID")
+		}
+		fuzzcheck.SameBytes(t, "job_progress key", data, keyspace.JobProgressKey(tt, bucket, id))
 	})
 }

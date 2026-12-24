@@ -214,10 +214,18 @@ metrics {
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_jobs_active"
+  name: "osmia_jobs"
   type: METRIC_TYPE_GAUGE
+  labels: "shard_id"
   labels: "state"
-  description: "The number of jobs that are not complete (`RUNNING`, `PAUSED`, and `FAILED` of DML jobs)"
+  description: "The number of jobs on the shard by state"
+  nodes: METRIC_NODES_LEADER
+}
+metrics {
+  name: "osmia_job_records_bytes"
+  type: METRIC_TYPE_GAUGE
+  labels: "shard_id"
+  description: "The encoded size of the job records kept on the shard, in bytes"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
@@ -758,3 +766,4 @@ retired: "osmia_consumer_redriven_events_total"
 retired: "osmia_consumer_paused"
 retired: "osmia_stream_cron_overdue_seconds"
 retired: "osmia_stream_cron_skipped_total"
+retired: "osmia_jobs_active"

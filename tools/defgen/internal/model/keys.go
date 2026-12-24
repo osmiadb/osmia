@@ -19,6 +19,10 @@ type KeyEncoding int
 const (
 	// EncUint encodes an unsigned integer or typed ID.
 	EncUint KeyEncoding = iota + 1
+	// EncUint16 encodes a fixed 2-byte big-endian unsigned integer.
+	EncUint16
+	// EncUUID encodes a fixed 16-byte non-zero UUID ID.
+	EncUUID
 	// EncString encodes a string.
 	EncString
 	// EncTenant encodes a mandatory tenant ID.
@@ -34,6 +38,10 @@ func (e KeyEncoding) String() string {
 	switch e {
 	case EncUint:
 		return "uint"
+	case EncUint16:
+		return "uint16"
+	case EncUUID:
+		return "uuid"
 	case EncString:
 		return "string"
 	case EncTenant:
@@ -50,6 +58,10 @@ func parseKeyEncoding(s string) (KeyEncoding, bool) {
 	switch s {
 	case "uint":
 		return EncUint, true
+	case "uint16":
+		return EncUint16, true
+	case "uuid":
+		return EncUUID, true
 	case "string":
 		return EncString, true
 	case "tenant":
@@ -80,8 +92,6 @@ const (
 	KeyRowID
 	// KeyChunkID is a chunk ID.
 	KeyChunkID
-	// KeyJobID is a job ID.
-	KeyJobID
 )
 
 var keyUintTypes = map[string]KeyUintType{
@@ -98,7 +108,6 @@ var keyUintTypes = map[string]KeyUintType{
 	"column ID":     KeyColumnID,
 	"row ID":        KeyRowID,
 	"chunk ID":      KeyChunkID,
-	"job ID":        KeyJobID,
 	"emit hour":     KeyUint64,
 	"retire hour":   KeyUint64,
 }
@@ -108,11 +117,38 @@ func keyUintTypeOf(name string) (KeyUintType, bool) {
 	return t, ok
 }
 
+var keyUint16Names = map[string]bool{
+	"tenant type ID": true,
+	"bucket ID":      true,
+}
+
+func isKeyUint16Name(name string) bool {
+	return keyUint16Names[strings.Join(partWords(name), " ")]
+}
+
+// KeyUUIDType identifies the domain UUID type of an EncUUID key part.
+type KeyUUIDType int
+
+const (
+	// KeyUUIDJobID is a non-zero 16-byte job ID.
+	KeyUUIDJobID KeyUUIDType = iota + 1
+)
+
+var keyUUIDTypes = map[string]KeyUUIDType{
+	"job ID": KeyUUIDJobID,
+}
+
+func keyUUIDTypeOf(name string) (KeyUUIDType, bool) {
+	t, ok := keyUUIDTypes[strings.Join(partWords(name), " ")]
+	return t, ok
+}
+
 // KeyPart is one validated part of a key kind.
 type KeyPart struct {
 	name     string
 	encoding KeyEncoding
 	uintType KeyUintType
+	uuidType KeyUUIDType
 	param    string
 	text     string
 }
@@ -122,6 +158,9 @@ func (p KeyPart) Encoding() KeyEncoding { return p.encoding }
 
 // UintType returns the domain integer type for EncUint parts, or 0 otherwise.
 func (p KeyPart) UintType() KeyUintType { return p.uintType }
+
+// UUIDType returns the domain UUID type for EncUUID parts, or 0 otherwise.
+func (p KeyPart) UUIDType() KeyUUIDType { return p.uuidType }
 
 // Param returns the Go parameter name of the part.
 func (p KeyPart) Param() string { return p.param }
@@ -235,10 +274,15 @@ func readKeys(root fs.FS, p string, files *protoregistry.Files) (*KeyList, Sourc
 			if enc == EncUint {
 				uintType, _ = keyUintTypeOf(part)
 			}
+			var uuidType KeyUUIDType
+			if enc == EncUUID {
+				uuidType, _ = keyUUIDTypeOf(part)
+			}
 			kk.parts = append(kk.parts, KeyPart{
 				name:     part,
 				encoding: enc,
 				uintType: uintType,
+				uuidType: uuidType,
 				param:    partParam(part, enc),
 				text:     strings.Join(partWords(part), " "),
 			})
@@ -301,7 +345,7 @@ func checkKeyParts(l *GenericList, i int, item []FieldValue) error {
 	for j, rawEnc := range encodings {
 		enc, ok := parseKeyEncoding(rawEnc)
 		if !ok {
-			return fmt.Errorf("%s: item %d: the part %q of the kind %q has the encoding %q, which is none of %s, %s, %s, %s, and %s", l.path, i+1, parts[j], kindName, rawEnc, EncUint, EncString, EncTenant, EncTableTenant, EncOpaque)
+			return fmt.Errorf("%s: item %d: the part %q of the kind %q has the encoding %q, which is none of %s, %s, %s, %s, %s, %s, and %s", l.path, i+1, parts[j], kindName, rawEnc, EncUint, EncUint16, EncUUID, EncString, EncTenant, EncTableTenant, EncOpaque)
 		}
 		switch enc {
 		case EncOpaque:
@@ -309,13 +353,19 @@ func checkKeyParts(l *GenericList, i int, item []FieldValue) error {
 			continue
 		case EncTenant, EncTableTenant:
 			tenants++
-		case EncUint, EncString:
+		case EncUint, EncUint16, EncUUID, EncString:
 		}
 		if opaque {
 			return fmt.Errorf("%s: item %d: the part %q of the kind %q comes after a part with the encoding %s; put the parts with that encoding last", l.path, i+1, parts[j], kindName, EncOpaque)
 		}
 		if _, ok := keyUintTypeOf(parts[j]); enc == EncUint && !ok {
 			return fmt.Errorf("%s: item %d: the part %q of the kind %q has the encoding %s, and its name gives no Go type; name an ID of a kind that the generator knows, or add the name to the generator", l.path, i+1, parts[j], kindName, EncUint)
+		}
+		if enc == EncUint16 && !isKeyUint16Name(parts[j]) {
+			return fmt.Errorf("%s: item %d: the part %q of the kind %q has the encoding %s, and its name gives no Go type; name a field that the generator knows, or add the name to the generator", l.path, i+1, parts[j], kindName, EncUint16)
+		}
+		if _, ok := keyUUIDTypeOf(parts[j]); enc == EncUUID && !ok {
+			return fmt.Errorf("%s: item %d: the part %q of the kind %q has the encoding %s, and its name gives no Go type; name a UUID ID of a kind that the generator knows, or add the name to the generator", l.path, i+1, parts[j], kindName, EncUUID)
 		}
 		name := partParam(parts[j], enc)
 		if name == "" || names[name] {

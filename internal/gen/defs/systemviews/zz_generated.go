@@ -907,6 +907,8 @@ func (r ScheduleStatsRow[V]) Values() []V {
 type JobsRow[V any] struct {
 	Id              V // id UUID
 	Kind            V // kind STRING
+	ObjectType      V // object_type STRING
+	TenantType      V // tenant_type Nullable(STRING)
 	Tenant          V // tenant Nullable(STRING)
 	Statement       V // statement STRING
 	State           V // state STRING
@@ -914,6 +916,7 @@ type JobsRow[V any] struct {
 	StartedAt       V // started_at TIMESTAMP
 	FinishedAt      V // finished_at Nullable(TIMESTAMP)
 	Error           V // error Nullable(STRING)
+	ErrorReason     V // error_reason Nullable(STRING)
 	RoleNames       V // role_names Array(STRING)
 	TokenName       V // token_name Nullable(STRING)
 	TokenIssuerName V // token_issuer_name Nullable(STRING)
@@ -922,7 +925,7 @@ type JobsRow[V any] struct {
 
 // Values returns the values of the row, in the order of the columns.
 func (r JobsRow[V]) Values() []V {
-	return []V{r.Id, r.Kind, r.Tenant, r.Statement, r.State, r.ProcessedRows, r.StartedAt, r.FinishedAt, r.Error, r.RoleNames, r.TokenName, r.TokenIssuerName, r.Subject}
+	return []V{r.Id, r.Kind, r.ObjectType, r.TenantType, r.Tenant, r.Statement, r.State, r.ProcessedRows, r.StartedAt, r.FinishedAt, r.Error, r.ErrorReason, r.RoleNames, r.TokenName, r.TokenIssuerName, r.Subject}
 }
 
 // QueriesRow is a row of system.queries, with one field for each column. The linter
@@ -1506,13 +1509,16 @@ var viewTable = [...]viewEntry{
 	{name: "jobs", columns: []Column{
 		{name: "id", typeName: "UUID", typ: sqltypes.Uuid, description: "The ID of the job"},
 		{name: "kind", typeName: "STRING", typ: sqltypes.String, description: "`'DDL'` or `'DML'`"},
-		{name: "tenant", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant ID of the transaction that registered it. `NULL` when none was given"},
+		{name: "object_type", typeName: "STRING", typ: sqltypes.String, description: "The kind of the object: `'TABLE'`"},
+		{name: "tenant_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant type of the request that registered it, as `<schema>.<type>`. `NULL` for a DDL job, a non-tenant DML job, or a cross-tenant DML job"},
+		{name: "tenant", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant ID of the request that registered it. `NULL` when none was given"},
 		{name: "statement", typeName: "STRING", typ: sqltypes.String, description: "The statement that registered it. For a DML job, the form with each literal replaced by `?`. The values of the parameters are not included"},
 		{name: "state", typeName: "STRING", typ: sqltypes.String, description: "`'RUNNING'`, `'PAUSED'`, `'SUCCEEDED'`, `'FAILED'`, or `'KILLED'`"},
 		{name: "processed_rows", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the processed rows. For a DML job, the number of the rows that the committed chunks updated, deleted, or inserted"},
 		{name: "started_at", typeName: "TIMESTAMP", typ: sqltypes.Timestamp, description: "The time at which it started"},
 		{name: "finished_at", typeName: "Nullable(TIMESTAMP)", typ: sqltypes.Timestamp, nullable: true, description: "The time at which it finished"},
 		{name: "error", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The error when it failed"},
+		{name: "error_reason", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The `reason` of the error when it failed. `NULL` when it has not failed or has no `reason`"},
 		{name: "role_names", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The roles of the credential that registered it"},
 		{name: "token_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the token issued by the DB that registered it. `NULL` for a JWT and without authentication"},
 		{name: "token_issuer_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the issuer of the JWT that registered it. `NULL` when it is not a JWT"},

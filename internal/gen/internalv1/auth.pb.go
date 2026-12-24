@@ -91,10 +91,16 @@ func (GrantTargetKind) EnumDescriptor() ([]byte, []int) {
 
 // RoleRecord is the value of a role key: one role and its direct parent roles.
 type RoleRecord struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	BuiltIn       bool                   `protobuf:"varint,2,opt,name=built_in,json=builtIn,proto3" json:"built_in,omitempty"`
-	MemberOf      []string               `protobuf:"bytes,3,rep,name=member_of,json=memberOf,proto3" json:"member_of,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Name     string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	BuiltIn  bool                   `protobuf:"varint,2,opt,name=built_in,json=builtIn,proto3" json:"built_in,omitempty"`
+	MemberOf []string               `protobuf:"bytes,3,rep,name=member_of,json=memberOf,proto3" json:"member_of,omitempty"`
+	// Stable non-zero identifier for this role; 0 is unset for built-in or
+	// legacy records written before role IDs were assigned.
+	//
+	// Skip: an old binary does not read role_id and applies each entry as a
+	// new binary does, because the State Machine never reads RoleRecord.
+	RoleId        uint64 `protobuf:"varint,4,opt,name=role_id,json=roleId,proto3" json:"role_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -148,6 +154,13 @@ func (x *RoleRecord) GetMemberOf() []string {
 		return x.MemberOf
 	}
 	return nil
+}
+
+func (x *RoleRecord) GetRoleId() uint64 {
+	if x != nil {
+		return x.RoleId
+	}
+	return 0
 }
 
 // GrantRecord is the value of a grant key: one privilege granted to a role.
@@ -520,12 +533,13 @@ var File_internal_v1_auth_proto protoreflect.FileDescriptor
 
 const file_internal_v1_auth_proto_rawDesc = "" +
 	"\n" +
-	"\x16internal/v1/auth.proto\x12\vinternal.v1\"X\n" +
+	"\x16internal/v1/auth.proto\x12\vinternal.v1\"q\n" +
 	"\n" +
 	"RoleRecord\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x19\n" +
 	"\bbuilt_in\x18\x02 \x01(\bR\abuiltIn\x12\x1b\n" +
-	"\tmember_of\x18\x03 \x03(\tR\bmemberOf\"\xc9\x01\n" +
+	"\tmember_of\x18\x03 \x03(\tR\bmemberOf\x12\x17\n" +
+	"\arole_id\x18\x04 \x01(\x04R\x06roleId\"\xc9\x01\n" +
 	"\vGrantRecord\x12\x1b\n" +
 	"\trole_name\x18\x01 \x01(\tR\broleName\x12\x1c\n" +
 	"\tprivilege\x18\x02 \x01(\tR\tprivilege\x12=\n" +

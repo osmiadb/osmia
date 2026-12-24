@@ -78,10 +78,11 @@ var (
 	DatabaseId        = Kind{34} // database_id
 	TenantStats       = Kind{35} // tenant_stats
 	CompletedEvent    = Kind{36} // completed_event
+	JobProgress       = Kind{37} // job_progress
 )
 
 // kinds are the kinds of the list, in its order.
-var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId, TenantStats, CompletedEvent}
+var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState, DatabaseId, TenantStats, CompletedEvent, JobProgress}
 
 type kindEntry struct {
 	name, tag, end string
@@ -127,10 +128,11 @@ var kindTable = [...]kindEntry{
 	{name: "database_id", tag: "$", end: "%", catalog: false},
 	{name: "tenant_stats", tag: "%", end: "&", catalog: false},
 	{name: "completed_event", tag: "&", end: "'", catalog: false},
+	{name: "job_progress", tag: "'", end: "(", catalog: false},
 }
 
 // Count is the number of the kinds of the list.
-const Count = 36
+const Count = 37
 
 // kindTable has one entry for each kind, after the entry of the zero Kind.
 var _ *[Count + 1]kindEntry = &kindTable
@@ -181,6 +183,7 @@ type Cases[V any] struct {
 	DatabaseId        V
 	TenantStats       V
 	CompletedEvent    V
+	JobProgress       V
 }
 
 // Table holds one value of V for each kind of the list.
@@ -227,6 +230,7 @@ func NewTable[V any](c Cases[V]) Table[V] {
 		34: c.DatabaseId,
 		35: c.TenantStats,
 		36: c.CompletedEvent,
+		37: c.JobProgress,
 	}}
 }
 
@@ -309,6 +313,8 @@ func (k Kind) Match[R any](c Cases[R]) R {
 		return c.TenantStats
 	case 36:
 		return c.CompletedEvent
+	case 37:
+		return c.JobProgress
 	}
 	var zero R
 	return zero

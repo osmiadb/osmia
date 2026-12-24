@@ -106,6 +106,7 @@ func statsRuleFor(kind keys.Kind) statsOrCompletedRule {
 			shardLocal: isShardLocalCompletedEventKey,
 			check:      checkCompletedEventKey,
 		},
+		JobProgress: none,
 	})
 }
 

@@ -132,6 +132,90 @@ message TableDescriptor {
   //
   // Skip: as tenant_column_id.
   uint64 tenant_type_id = 20;
+  // Active staged DDL operations on this table.
+  //
+  // Skip: as tenant_column_id.
+  repeated PendingDdl pending_ddl = 21;
+}
+
+// SchemaStage is the online schema transition stage of a table member or
+// pending DDL operation. UNSPECIFIED is treated as PUBLIC so existing
+// descriptors written before staged DDL remain public.
+enum SchemaStage {
+  SCHEMA_STAGE_UNSPECIFIED = 0;
+  SCHEMA_STAGE_ABSENT = 1;
+  SCHEMA_STAGE_DELETE_ONLY = 2;
+  SCHEMA_STAGE_WRITE_ONLY = 3;
+  SCHEMA_STAGE_PUBLIC = 4;
+}
+
+// PendingDdl records one in-progress staged ALTER TABLE operation attached to
+// a TableDescriptor.
+message PendingDdl {
+  // The 16-byte non-zero UUID of the DDL job driving this operation.
+  bytes job_id = 1;
+  SchemaStage stage = 2;
+  // Monotonic stop fence sequence advanced on pause, kill, or failure.
+  uint64 stop_seq = 3;
+  bool paused = 4;
+  oneof op {
+    PendingAddIndex add_index = 5;
+    PendingAddUnique add_unique = 6;
+    PendingAddCheck add_check = 7;
+    PendingAddLink add_link = 8;
+    PendingSetNotNull set_not_null = 9;
+    PendingSetColumnTenantType set_column_tenant_type = 10;
+    PendingBackfillColumn backfill_column = 11;
+    PendingRebuildKey rebuild_key = 12;
+  }
+}
+
+// PendingAddIndex identifies the index being added by a DDL job.
+message PendingAddIndex {
+  uint32 index_id = 1;
+}
+
+// PendingAddUnique identifies the unique constraint being added by a DDL job.
+message PendingAddUnique {
+  uint32 constraint_id = 1;
+}
+
+// PendingAddCheck identifies the CHECK constraint being added by a DDL job.
+message PendingAddCheck {
+  uint32 constraint_id = 1;
+}
+
+// PendingAddLink identifies the ENFORCED LINK being added by a DDL job.
+message PendingAddLink {
+  uint32 link_id = 1;
+}
+
+// PendingSetNotNull identifies the column being changed to NOT NULL.
+message PendingSetNotNull {
+  uint32 column_id = 1;
+}
+
+// PendingSetColumnTenantType identifies the STRING column being validated for
+// conversion to a STRING-backed tenant type.
+message PendingSetColumnTenantType {
+  uint32 column_id = 1;
+  uint64 tenant_type_id = 2;
+}
+
+// PendingBackfillColumn identifies the column being backfilled (generated
+// expression, uuidv7/uuidv4 default, or AUTO_INCREMENT).
+message PendingBackfillColumn {
+  uint32 column_id = 1;
+}
+
+// PendingRebuildKey identifies the index or unique constraint being rebuilt at
+// a newer key encoding version.
+message PendingRebuildKey {
+  oneof target {
+    uint32 index_id = 1;
+    uint32 constraint_id = 2;
+  }
+  uint32 key_version = 3;
 }
 
 // LinkDescriptor is a table-level LINK definition on a standard table.
@@ -158,6 +242,10 @@ message LinkDescriptor {
   //
   // Skip: as enforced.
   uint32 target_unique_id = 8;
+  // The online schema transition stage of this link.
+  //
+  // Skip: as enforced.
+  SchemaStage stage = 9;
 }
 
 // IncomingTableLink is a LINK of a table, a Stream, or a Queue that points to
@@ -188,6 +276,10 @@ message IncomingTableLink {
   //
   // Skip: as child_kind.
   uint32 target_unique_id = 7;
+  // The online schema transition stage of this incoming link.
+  //
+  // Skip: as child_kind.
+  SchemaStage stage = 8;
 }
 
 // StreamDescriptor is the definition of a Stream. A limit that the Stream
@@ -483,6 +575,10 @@ message ColumnDescriptor {
   bool has_origin_default = 8;
   // Skip: as max_field_id.
   bytes origin_default_payload = 9;
+  // The online schema transition stage of this column.
+  //
+  // Skip: as max_field_id.
+  SchemaStage stage = 10;
 }
 
 // Expression is an expression of the definition of a table: a DEFAULT, the
@@ -511,6 +607,10 @@ message IndexDescriptor {
   //
   // Skip: as column_id.
   bool is_explicit = 6;
+  // The online schema transition stage of this index.
+  //
+  // Skip: as column_id.
+  SchemaStage stage = 7;
 }
 
 // UniqueDescriptor is a unique constraint of a table.
@@ -524,6 +624,11 @@ message UniqueDescriptor {
   // The version of the encoding of the keys of the entries. A build that
   // does not know the version refuses the descriptor.
   uint32 key_version = 4;
+  // The online schema transition stage of this unique constraint.
+  //
+  // Skip: an old binary that skips this field applies each entry as a new
+  // binary does, because the State Machine never reads a descriptor.
+  SchemaStage stage = 5;
 }
 
 // CheckDescriptor is a CHECK constraint of a table.
@@ -533,6 +638,11 @@ message CheckDescriptor {
   string name = 2;
   // The condition that each row meets.
   Expression condition = 3;
+  // The online schema transition stage of this CHECK constraint.
+  //
+  // Skip: an old binary that skips this field applies each entry as a new
+  // binary does, because the State Machine never reads a descriptor.
+  SchemaStage stage = 4;
 }
 
 // ColumnType is the type of a column, or of a part of the type of a column.

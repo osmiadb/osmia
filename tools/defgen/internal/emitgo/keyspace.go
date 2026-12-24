@@ -61,6 +61,7 @@ var keyPackages = map[string]string{
 	"database_id":        sharedKeys,
 	"tenant_stats":       sharedKeys,
 	"completed_event":    consumerKeys,
+	"job_progress":       sharedKeys,
 }
 
 func checkKeyPackages(k model.KeyList) error {
@@ -107,10 +108,26 @@ func uintGoType(t model.KeyUintType) string {
 		return "ids.RowID"
 	case model.KeyChunkID:
 		return "ids.ChunkID"
-	case model.KeyJobID:
-		return "ids.JobID"
 	default:
 		panic(fmt.Sprintf("unexpected model.KeyUintType %d", t))
+	}
+}
+
+func uuidGoType(t model.KeyUUIDType) string {
+	switch t {
+	case model.KeyUUIDJobID:
+		return "ids.JobID"
+	default:
+		panic(fmt.Sprintf("unexpected model.KeyUUIDType %d", t))
+	}
+}
+
+func uuidConstructor(t model.KeyUUIDType) string {
+	switch t {
+	case model.KeyUUIDJobID:
+		return "ids.JobIDFromBytes"
+	default:
+		panic(fmt.Sprintf("unexpected model.KeyUUIDType %d", t))
 	}
 }
 
@@ -118,6 +135,10 @@ func (c codecPkg) partType(p model.KeyPart) string {
 	switch p.Encoding() {
 	case model.EncUint:
 		return uintGoType(p.UintType())
+	case model.EncUint16:
+		return "uint16"
+	case model.EncUUID:
+		return uuidGoType(p.UUIDType())
 	case model.EncString:
 		return "string"
 	case model.EncTenant, model.EncTableTenant:
@@ -145,6 +166,10 @@ func appendPart(b *bytes.Buffer, kind string, p model.KeyPart, fail string) {
 			appender = "AppendUint"
 		}
 		fmt.Fprintf(b, "\tkey = keyenc.%s(key, %s)\n", appender, p.Param())
+	case model.EncUint16:
+		fmt.Fprintf(b, "\tkey = keyenc.AppendUint16(key, %s)\n", p.Param())
+	case model.EncUUID:
+		fmt.Fprintf(b, "\tkey = keyenc.AppendBytes16(key, %s.Bytes())\n", p.Param())
 	case model.EncString:
 		fmt.Fprintf(b, "\tkey = keyenc.AppendString(key, %s)\n", p.Param())
 	case model.EncTenant:
@@ -266,8 +291,10 @@ func (c codecPkg) decoder(b *bytes.Buffer, kk model.KeyKind, suffix string) {
 	zero := make([]string, 0, len(typed)+2)
 	for _, p := range typed {
 		switch p.Encoding() {
-		case model.EncUint:
+		case model.EncUint, model.EncUint16:
 			zero = append(zero, "0")
+		case model.EncUUID:
+			zero = append(zero, uuidGoType(p.UUIDType())+"{}")
 		case model.EncString:
 			zero = append(zero, `""`)
 		case model.EncTenant, model.EncTableTenant:
@@ -298,6 +325,16 @@ func (c codecPkg) decoder(b *bytes.Buffer, kk model.KeyKind, suffix string) {
 		b.WriteString("\tvar rest []byte\n")
 	}
 	fmt.Fprintf(b, "\trest, err = keyenc.CutTag(key, keys.%s)\n\tif err != nil {\n\t\treturn %s, err\n\t}\n", name, fail)
+	hasUUID := false
+	for _, p := range typed {
+		if p.Encoding() == model.EncUUID {
+			hasUUID = true
+			break
+		}
+	}
+	if hasUUID {
+		b.WriteString("\tvar raw16 [16]byte\n")
+	}
 	wrap := fmt.Sprintf("\tif err != nil {\n\t\treturn %s, fmt.Errorf(\"decode a %s key: %%w\", err)\n\t}\n", fail, kk.Name())
 	for _, p := range typed {
 		v := p.Param()
@@ -309,6 +346,11 @@ func (c codecPkg) decoder(b *bytes.Buffer, kk model.KeyKind, suffix string) {
 				decoder = "Decode" + strings.TrimPrefix(gt, "ids.")
 			}
 			fmt.Fprintf(b, "\t%s, rest, err = keyenc.%s(rest)\n%s", v, decoder, wrap)
+		case model.EncUint16:
+			fmt.Fprintf(b, "\t%s, rest, err = keyenc.DecodeUint16(rest)\n%s", v, wrap)
+		case model.EncUUID:
+			fmt.Fprintf(b, "\traw16, rest, err = keyenc.DecodeBytes16(rest)\n%s", wrap)
+			fmt.Fprintf(b, "\t%s, err = %s(raw16[:])\n%s", v, uuidConstructor(p.UUIDType()), wrap)
 		case model.EncString:
 			fmt.Fprintf(b, "\t%s, rest, err = keyenc.DecodeString(rest)\n%s", v, wrap)
 		case model.EncTenant:
@@ -366,7 +408,7 @@ func Group(key []byte) int {
 				uints = append(uints, "keys."+kk.Ident())
 			case model.EncTenant:
 				tenants = append(tenants, "keys."+kk.Ident())
-			case model.EncString, model.EncTableTenant, model.EncOpaque:
+			case model.EncUint16, model.EncUUID, model.EncString, model.EncTableTenant, model.EncOpaque:
 			}
 		}
 	}

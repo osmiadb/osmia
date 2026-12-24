@@ -24,6 +24,8 @@ import (
 //     canonical lowercase UUID string.
 //   - ids.DatabaseID: unexported [16]byte whose IdentName formats only a
 //     canonical lowercase UUID string.
+//   - ids.JobID: unexported [16]byte whose IdentName formats only a
+//     canonical lowercase UUID string.
 //   - ids.QueryID: unexported [16]byte whose IdentName formats only a
 //     canonical lowercase UUID string.
 //   - ids.WatchID: unexported [16]byte whose IdentName formats only a
@@ -97,6 +99,7 @@ var namedTypes = map[pkgType]string{
 	{moduleInternal + "commitrequest", "PendingCategory"}:           "",
 	{moduleInternal + "fencetoken", "FenceID"}:                      "b",
 	{moduleInternal + "format/ids", "DatabaseID"}:                   "b",
+	{moduleInternal + "format/ids", "JobID"}:                        "b",
 	{moduleInternal + "format/ids", "QueryID"}:                      "b",
 	{moduleInternal + "format/ids", "WatchID"}:                      "b",
 	{moduleInternal + "format/ids", "Tag"}:                          "s",

@@ -202,7 +202,7 @@ errors {
 errors {
   name: "SIZE_LIMIT_EXCEEDED"
   code: RESOURCE_EXHAUSTED
-  situation: "A row, a request, a response, an event, the working memory of a statement, the buckets that `GROUP BY ... FILL` makes, a value that an expression computes, a definition, the catalog, or the total data of SHARED tables exceeded its size limit"
+  situation: "A row, a request, a response, an event, the working memory of a statement, the buckets that `GROUP BY ... FILL` makes, the unfinished jobs, a value that an expression computes, a definition, the catalog, or the total data of SHARED tables exceeded its size limit"
   retry: RETRY_NEVER
 }
 errors {
@@ -333,6 +333,7 @@ metadata_fields {
   values: "computed_value"
   values: "fill_buckets"
   values: "page_order_key"
+  values: "unfinished_jobs"
   values: "definition"
   values: "catalog"
   values: "shared_data_size"

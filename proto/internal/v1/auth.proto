@@ -11,6 +11,12 @@ message RoleRecord {
   string name = 1;
   bool built_in = 2;
   repeated string member_of = 3;
+  // Stable non-zero identifier for this role; 0 is unset for built-in or
+  // legacy records written before role IDs were assigned.
+  //
+  // Skip: an old binary does not read role_id and applies each entry as a
+  // new binary does, because the State Machine never reads RoleRecord.
+  uint64 role_id = 4;
 }
 
 // GrantTargetKind identifies the kind of object that a grant applies to.

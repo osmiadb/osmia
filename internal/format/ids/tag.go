@@ -46,7 +46,7 @@ func ParseTag(s string) (Tag, error) {
 			continue
 		}
 		if !isTagChar(c) {
-			return Tag{}, fmt.Errorf("parse tag: invalid byte %#02x at position %d", c, i)
+			return Tag{}, fmt.Errorf("parse tag: invalid byte at position %d", i)
 		}
 		segLen++
 	}

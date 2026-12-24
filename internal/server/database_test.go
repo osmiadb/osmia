@@ -2,9 +2,11 @@ package server
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
@@ -139,6 +141,41 @@ func TestRefuseUncommittedModes(t *testing.T) {
 			}
 			if dbErr.Error() != tc.wantMsg {
 				t.Errorf("message = %q, want %q", dbErr.Error(), tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestParseRequestTag(t *testing.T) {
+	if got, err := parseRequestTag("", "QueryRequest"); err != nil || got.IsSome() {
+		t.Fatalf("parseRequestTag(\"\") = (%v, %v), want (None, nil)", got, err)
+	}
+	if got, err := parseRequestTag("checkout.create_order", "QueryRequest"); err != nil {
+		t.Fatalf("parseRequestTag(valid) = %v", err)
+	} else if v, ok := got.Get(); !ok || v.String() != "checkout.create_order" {
+		t.Fatalf("parseRequestTag(valid) = (%v, %t), want checkout.create_order", v, ok)
+	}
+	const secret = "SECRET_TAG_42"
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"uppercase secret", secret},
+		{"too long", strings.Repeat("a", ids.TagMaxBytes+1)},
+		{"too many segments", strings.TrimSuffix(strings.Repeat("a.", ids.TagMaxSegments+1), ".")},
+		{"leading dot", ".a"},
+		{"trailing dot", "a."},
+		{"empty middle segment", "a..b"},
+		{"slash secret", "a/" + secret},
+		{"unicode", "あ"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseRequestTag(tc.raw, "QueryRequest"); err == nil {
+				t.Fatalf("parseRequestTag(%q) succeeded, want INVALID_VALUE", tc.raw)
+			} else if dbe, ok := errors.AsType[*dberr.Error](err); !ok || dbe.Reason() != reasons.InvalidValue {
+				t.Fatalf("parseRequestTag(%q) = %v, want INVALID_VALUE", tc.raw, err)
+			} else if strings.Contains(dbe.Error(), secret) || strings.Contains(dbe.Error(), "あ") {
+				t.Fatalf("error echoed raw tag bytes: %q", dbe.Error())
 			}
 		})
 	}

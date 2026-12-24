@@ -18,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/backup"
 	"github.com/osmiadb/osmia/internal/backup/objstore"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -294,8 +295,11 @@ func TestCloneIdleSegmentAgeAndPostInsertSucceeds(t *testing.T) {
 			t.Fatalf("Clone immediately after INSERT following 2h idle failed: %v", err)
 		}
 
-		// (c) Age the framed segment past 1h without running background checkpoint:
-		// Clone must fail with INVALID_STATE.
+		// (c) Pause Maintenance tasks (including checkpoint by time) so the
+		// framed segment ages past 1h without being rotated by background
+		// checkpointing: Clone must fail with INVALID_STATE.
+		env.ex.Pause(background.Maintenance)
+		defer env.ex.Resume(background.Maintenance)
 		sleepBubble(time.Hour + time.Minute)
 		err := backup.NewCloner(host).StreamClone(t.Context(), func(*osmiav1.CloneResponse) error { return nil })
 		de, ok := errors.AsType[*dberr.Error](err)

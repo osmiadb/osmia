@@ -282,9 +282,9 @@ func (n *Node) endTerm(sh *shardUnit) {
 		sh.proc.EndInProgress(err)
 	}
 	adj.StopWaiting()
-	if sh.history != nil {
-		sh.history.DropTermPending(cur.term)
-	}
+	sh.history.SetSizeObserver(nil)
+	sh.history.DropTermPending(cur.term)
+	n.metricsAgg.ClearTxHistorySize(sh.id)
 	sh.pendingAudits.Discard()
 	n.outbox.Reset(sh.id)
 	if derr := n.consumers.DetachShard(sh.id, err); derr != nil {

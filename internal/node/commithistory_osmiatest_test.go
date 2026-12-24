@@ -3,7 +3,10 @@
 package node
 
 import (
+	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -17,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -483,4 +487,131 @@ func TestMetaShardHistoryDrainsPendingAndStaysBounded(t *testing.T) {
 	if got := n.meta.history.Size(); got != baseSize {
 		t.Fatalf("Meta history size after %d renames = %d, want bounded %d", 2*pairs, got, baseSize)
 	}
+}
+
+func historyBytesOf(t *testing.T, reg *metrics.Registry) int64 {
+	t.Helper()
+	lines := scrapeMetricLines(t, reg)
+	line, ok := lines["osmia_tx_history_bytes"]
+	if !ok {
+		return 0
+	}
+	_, val, ok := strings.Cut(line, " ")
+	if !ok {
+		t.Fatalf("malformed osmia_tx_history_bytes line: %q", line)
+	}
+	f, err := strconv.ParseFloat(val, 64)
+	if err != nil {
+		t.Fatalf("parse osmia_tx_history_bytes %q: %v", line, err)
+	}
+	if float64(int64(f)) != f {
+		t.Fatalf("non-integer osmia_tx_history_bytes %q", line)
+	}
+	return int64(f)
+}
+
+func maxHistorySize(n *Node) int64 {
+	var best int64
+	for _, sh := range n.shards {
+		best = max(best, sh.history.Size())
+	}
+	return best
+}
+
+func TestLeaderOnlyHistoryBytesMetricAcrossFailover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newSimClusterOpt(t, 2, 3, 3, true)
+		defer c.close()
+
+		p1 := c.lead(1)
+		ta, _, shardA, _ := distinctShardTenants(t, p1)
+		c.createTables(p1, ta)
+		for i := range 20 {
+			c.mustExec(p1, ta, fmt.Sprintf("INSERT INTO kv (id, v) VALUES (%d, %d)", i+10, i))
+		}
+		c.caughtUp(1, 1)
+		c.caughtUp(2, 1)
+		c.caughtUp(3, 1)
+
+		sh1 := c.nodes[1].n.byID[ids.ShardID(shardA)]
+		sh2 := c.nodes[2].n.byID[ids.ShardID(shardA)]
+		if got, want := historyBytesOf(t, c.nodes[1].reg), maxHistorySize(c.nodes[1].n); got <= 0 || got != want {
+			t.Fatalf("leader node 1 osmia_tx_history_bytes = %d, want > 0 and equal to max history size %d", got, want)
+		}
+		if got := sh1.history.Size(); got <= 0 {
+			t.Fatalf("leader node 1 shard %q history size = %d, want > 0", shardA, got)
+		}
+		if got := historyBytesOf(t, c.nodes[2].reg); got != 0 {
+			t.Fatalf("follower node 2 osmia_tx_history_bytes = %d, want 0", got)
+		}
+		if got := historyBytesOf(t, c.nodes[3].reg); got != 0 {
+			t.Fatalf("follower node 3 osmia_tx_history_bytes = %d, want 0", got)
+		}
+
+		// Move leadership from node 1 to node 2 and wait until node 1 ends every term.
+		sizeBeforeFailover := sh2.history.Size()
+		p2 := c.lead(2)
+		ctx, cancel := c.within(time.Minute)
+		err := c.sim.WaitUntil(ctx, func() bool {
+			for _, sh := range c.nodes[1].n.shards {
+				if sh.currentAdj() != nil {
+					return false
+				}
+			}
+			return true
+		})
+		cancel()
+		if err != nil {
+			t.Fatalf("wait for node 1 stepdown: %v", err)
+		}
+		if got := historyBytesOf(t, c.nodes[1].reg); got != 0 {
+			t.Fatalf("ex-leader node 1 osmia_tx_history_bytes after stepdown = %d, want 0", got)
+		}
+
+		// Commit 20 more inserts on new leader node 2 and let ex-leader node 1
+		// and follower node 3 apply all of them.
+		for i := range 20 {
+			c.mustExec(p2, ta, fmt.Sprintf("INSERT INTO kv (id, v) VALUES (%d, %d)", i+100, i))
+		}
+		c.caughtUp(1, 2)
+		c.caughtUp(2, 2)
+		c.caughtUp(3, 2)
+
+		if got := sh1.history.Size(); got <= sizeBeforeFailover {
+			t.Fatalf("ex-leader node 1 did not apply replicated inserts into history: got %d, want > %d", got, sizeBeforeFailover)
+		}
+		if got := historyBytesOf(t, c.nodes[1].reg); got != 0 {
+			t.Fatalf("ex-leader node 1 osmia_tx_history_bytes after replicated inserts = %d, want 0", got)
+		}
+		if got := historyBytesOf(t, c.nodes[3].reg); got != 0 {
+			t.Fatalf("follower node 3 osmia_tx_history_bytes after replicated inserts = %d, want 0", got)
+		}
+		wantNode2 := maxHistorySize(c.nodes[2].n)
+		if got := historyBytesOf(t, c.nodes[2].reg); got <= sizeBeforeFailover || got != wantNode2 {
+			t.Fatalf("new leader node 2 osmia_tx_history_bytes = %d, want > %d and equal to max history size %d", got, sizeBeforeFailover, wantNode2)
+		}
+
+		// Move leadership back to node 1 and verify its observer re-attaches and
+		// immediately publishes its current history size while node 2 retires.
+		c.lead(1)
+		ctx2, cancel2 := c.within(time.Minute)
+		err = c.sim.WaitUntil(ctx2, func() bool {
+			for _, sh := range c.nodes[2].n.shards {
+				if sh.currentAdj() != nil {
+					return false
+				}
+			}
+			return true
+		})
+		cancel2()
+		if err != nil {
+			t.Fatalf("wait for node 2 stepdown: %v", err)
+		}
+		if got, want := historyBytesOf(t, c.nodes[1].reg), maxHistorySize(c.nodes[1].n); got <= 0 || got != want {
+			t.Fatalf("re-elected node 1 osmia_tx_history_bytes = %d, want > 0 and equal to %d", got, want)
+		}
+		if got := historyBytesOf(t, c.nodes[2].reg); got != 0 {
+			t.Fatalf("ex-leader node 2 osmia_tx_history_bytes = %d, want 0", got)
+		}
+	})
 }

@@ -249,13 +249,7 @@ func (a *shardApplier) Apply(ticket logentry.Ticket, data []byte) error {
 	lsn := ticket.LSN()
 	sh := a.sh
 	n := a.n
-	var (
-		e      logentry.Entry
-		decErr = errors.New("entry not decoded")
-	)
-	if sh.id == shardmap.MetaID || sh.history != nil {
-		e, decErr = logentry.DecodeEntry(lsn, data)
-	}
+	e, decErr := logentry.DecodeEntry(lsn, data)
 	var effects catsync.DeltaEffects
 	if sh.id == shardmap.MetaID && decErr == nil && slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
 		var rerr error
@@ -275,7 +269,7 @@ func (a *shardApplier) Apply(ticket logentry.Ticket, data []byte) error {
 	} else {
 		err = sh.machine.Apply(lsn, data)
 	}
-	if err == nil && sh.history != nil && decErr == nil {
+	if err == nil && decErr == nil {
 		sh.history.AddApplied(ticket, adjudicator.DeriveEntryWrites(e.Mutations))
 	}
 	catalogChanged := sh.machine.CatalogVersion() != catalogBefore

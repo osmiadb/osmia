@@ -387,11 +387,6 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 	n.diskMon.OnRecover(n.columnar.Wake)
 	n.diskMon.OnRecover(n.outbox.WakeAllDiskRecovered)
 	n.metricsAgg = nodemetrics.NewAggregator(o.Metrics)
-	for _, sh := range shards {
-		if sm := n.metricsAgg.ForShard(sh.id); sm != nil {
-			sh.history.SetSizeObserver(sm.TxHistorySize)
-		}
-	}
 	n.metricsCol = nodemetrics.NewCollector(nodemetrics.Config{
 		Clock:           o.Clock,
 		Pool:            pool,

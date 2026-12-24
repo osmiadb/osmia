@@ -329,10 +329,12 @@ type Result struct {
 	NextPageToken string
 	PrevPageToken string
 	// Complete, when it is not nil, completes Rows with the values that the
-	// commit gives the events of the statement, such as their seq. The
-	// commit calls it with what the Adjudicator gave each event of the
-	// transaction, in the order of the events, before the result returns.
-	Complete func(emits []commitrequest.AssignedEmit) error
+	// commit gives the events of the statement, such as their seq and
+	// caused_by. The commit calls it with what the Adjudicator gave each
+	// event of the transaction, in the order of the events, and the
+	// deduplicated settled event IDs in first-settlement order, before the
+	// result returns.
+	Complete func(emits []commitrequest.AssignedEmit, causedBy [][16]byte) error
 	// RowErrors holds the failure of each input row that the statement
 	// skipped with ON ROW ERROR SKIP, in the order of the rows.
 	RowErrors []dberr.RowError

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -339,7 +340,7 @@ func TestAnErrorOfReturningFailsTheEventWrite(t *testing.T) {
 func TestTheCommitCompletesTheRowsOfTheEventsThatItTook(t *testing.T) {
 	tx := newStagedEvents(t, catalog.KindStream)
 	tx.events = append(tx.events, logentry.StreamEvent{})
-	sql := "EMIT INTO ev (k, e) VALUES (1, 1), (2, 1 / 0), (3, 3) ON ROW ERROR SKIP RETURNING k, _seq"
+	sql := "EMIT INTO ev (k, e) VALUES (1, 1), (2, 1 / 0), (3, 3) ON ROW ERROR SKIP RETURNING k, _seq, _caused_by"
 	res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx.pageTestTxn, sql, nil, false), bind.Values(), &pageTestLeader{})
 	if err != nil || res.Complete == nil {
 		t.Fatalf("%s = %+v, %v; want a result to complete", sql, res, err)
@@ -349,12 +350,17 @@ func TestTheCommitCompletesTheRowsOfTheEventsThatItTook(t *testing.T) {
 	for seq := range len(tx.events) {
 		emits = append(emits, commitrequest.AssignedEmit{Seq: ids.StreamSeq(100 + seq), EmittedAt: at, VisibleAt: at})
 	}
-	if err := res.Complete(emits); err != nil {
+	cause := [][16]byte{{0x0a, 15: 0x01}, {0x0b, 15: 0x02}}
+	if err := res.Complete(emits, cause); err != nil {
 		t.Fatal(err)
 	}
 	var got []string
 	for _, row := range res.Rows {
 		got = append(got, fmt.Sprintf("%d %d", row[0].AsInt64(), row[1].AsUint64()))
+		cb := row[2]
+		if elems := cb.Elems(); len(elems) != 2 || elems[0].AsUUID() != uuid.UUID(cause[0]) || elems[1].AsUUID() != uuid.UUID(cause[1]) {
+			t.Errorf("row %d _caused_by = %v, want %x", row[0].AsInt64(), cb, cause)
+		}
 	}
 	if want := []string{"1 101", "3 102"}; !slices.Equal(got, want) || !slices.Equal(res.ReturnedRowIndices, []uint32{0, 2}) {
 		t.Errorf("the rows %v at %v, want %v at [0 2]", got, res.ReturnedRowIndices, want)

@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+	"uuid"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -479,14 +480,14 @@ var asyncCommitted = []int{catalog.EmittedAtColumn, catalog.CausedByColumn}
 // asyncCommittedValues returns the values of the columns _emitted_at and
 // _caused_by that the commit gave an event of an EMIT ASYNC INTO, by their
 // positions, as committedValues does for an EMIT.
-func asyncCommittedValues(a commitrequest.AssignedEmit) (map[int]types.Value, error) {
+func asyncCommittedValues(a commitrequest.AssignedEmit, causedBy types.Value) (map[int]types.Value, error) {
 	emitted, err := timestamp(a.EmittedAt)
 	if err != nil {
 		return nil, err
 	}
 	return map[int]types.Value{
 		catalog.EmittedAtColumn: types.TimestampValue(emitted),
-		catalog.CausedByColumn:  types.ArrayValue([]types.Value{}),
+		catalog.CausedByColumn:  causedBy,
 	}, nil
 }
 
@@ -940,7 +941,7 @@ type eventReturning struct {
 	// gives, and committed returns those values of an event by their
 	// positions in the row of the event.
 	late      []bool
-	committed func(commitrequest.AssignedEmit) (map[int]types.Value, error)
+	committed func(commitrequest.AssignedEmit, types.Value) (map[int]types.Value, error)
 	acct      *account.Statement
 	rows      [][]types.Value
 	// deferred is true when an item reads a value that the commit gives.
@@ -954,7 +955,7 @@ type eventReturning struct {
 // RETURNING, which holds them in acct. late and committed are as
 // eventReturning says, and slots holds the positions of the values that
 // committed gives.
-func newEventReturning(items []bind.EvalExpr, committedSlot []opt.Val[int], late []bool, slots []int, committed func(commitrequest.AssignedEmit) (map[int]types.Value, error), acct *account.Statement) eventReturning {
+func newEventReturning(items []bind.EvalExpr, committedSlot []opt.Val[int], late []bool, slots []int, committed func(commitrequest.AssignedEmit, types.Value) (map[int]types.Value, error), acct *account.Statement) eventReturning {
 	ret := eventReturning{items: items, committedSlot: committedSlot, late: late, committed: committed, acct: acct, rows: [][]types.Value{}}
 	for i, d := range late {
 		if !d {
@@ -1008,16 +1009,17 @@ func (ret *eventReturning) add(values []types.Value, env *bind.Env) error {
 }
 
 // complete returns the function that completes the rows of RETURNING with
-// the values that the commit gives the events. The events of the statement
-// are the events of the transaction from the index first, in the order of
-// the rows.
-func (ret *eventReturning) complete(first int, env *bind.Env) func([]commitrequest.AssignedEmit) error {
-	return func(emits []commitrequest.AssignedEmit) error {
+// the values that the commit gives the events and the transaction's
+// deduplicated settled event IDs. The events of the statement are the events
+// of the transaction from the index first, in the order of the rows.
+func (ret *eventReturning) complete(first int, env *bind.Env) func([]commitrequest.AssignedEmit, [][16]byte) error {
+	return func(emits []commitrequest.AssignedEmit, causedBy [][16]byte) error {
 		if first+len(ret.rows) > len(emits) {
 			return fmt.Errorf("the commit gave %d events, and the statement returned the events %d to %d", len(emits), first, first+len(ret.rows))
 		}
+		causedByVal := causedByValue(causedBy)
 		for i, row := range ret.rows {
-			committed, err := ret.committed(emits[first+i])
+			committed, err := ret.committed(emits[first+i], causedByVal)
 			if err != nil {
 				return err
 			}
@@ -1049,11 +1051,19 @@ func (ret *eventReturning) complete(first int, env *bind.Env) func([]commitreque
 	}
 }
 
+// causedByValue returns ids as an Array(UUID) value preserving order.
+func causedByValue(ids [][16]byte) types.Value {
+	elems := make([]types.Value, len(ids))
+	for i, id := range ids {
+		elems[i] = types.UUIDValue(uuid.UUID(id))
+	}
+	return types.ArrayValue(elems)
+}
+
 // committedValues returns the values of the columns _seq, _emitted_at,
 // _visible_at, and _caused_by that the commit gave an event, by their
-// positions. The transaction of the event settled no delivery that its
-// _caused_by names, so _caused_by is empty.
-func committedValues(a commitrequest.AssignedEmit) (map[int]types.Value, error) {
+// positions.
+func committedValues(a commitrequest.AssignedEmit, causedBy types.Value) (map[int]types.Value, error) {
 	emitted, err := timestamp(a.EmittedAt)
 	if err != nil {
 		return nil, err
@@ -1066,7 +1076,7 @@ func committedValues(a commitrequest.AssignedEmit) (map[int]types.Value, error) 
 		catalog.SeqColumn:       types.Uint64Value(uint64(a.Seq)),
 		catalog.EmittedAtColumn: types.TimestampValue(emitted),
 		catalog.VisibleAtColumn: types.TimestampValue(visible),
-		catalog.CausedByColumn:  types.ArrayValue([]types.Value{}),
+		catalog.CausedByColumn:  causedBy,
 	}, nil
 }
 

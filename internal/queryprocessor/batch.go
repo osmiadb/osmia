@@ -752,7 +752,8 @@ func run(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead exec.
 	if err != nil {
 		return nil, err
 	}
-	tx.Finish(func(f commitrequest.Finalized) error { return complete(results, f, b.fit) })
+	causedBy := txn.CausedBy(tx)
+	tx.Finish(func(f commitrequest.Finalized) error { return complete(results, f, causedBy, b.fit) })
 	if b.key != nil {
 		privBytes, err := idempotency.EncodePrivileges(b.privs)
 		if err != nil {
@@ -877,10 +878,10 @@ func runSteps(ctx context.Context, az authorizer, tx *txn.Tx, b *batchRun, lead 
 // returned values that the commit gives, and the error of a statement has
 // the index of the statement in out. Then it checks the results with fit,
 // when fit is not nil.
-func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Result) error) error {
+func complete(out []exec.Result, f commitrequest.Finalized, causedBy [][16]byte, fit func([]exec.Result) error) error {
 	for i, r := range out {
 		if r.Complete != nil {
-			if err := r.Complete(f.Emits); err != nil {
+			if err := r.Complete(f.Emits, causedBy); err != nil {
 				return AtStep(i, err)
 			}
 		}

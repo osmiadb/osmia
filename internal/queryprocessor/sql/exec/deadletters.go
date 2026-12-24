@@ -422,8 +422,8 @@ var deadLetterCommitted = []int{catalog.SeqColumn, catalog.EmittedAtColumn, cata
 // deadLetterCommitted that the commit gave an event of an INSERT INTO
 // dead_letters(), by their positions: the event moved to the DLQ at its
 // commit, so _dead_lettered_at is its _emitted_at.
-func deadLetterCommittedValues(a commitrequest.AssignedEmit) (map[int]types.Value, error) {
-	out, err := committedValues(a)
+func deadLetterCommittedValues(a commitrequest.AssignedEmit, causedBy types.Value) (map[int]types.Value, error) {
+	out, err := committedValues(a, causedBy)
 	if err != nil {
 		return nil, err
 	}

@@ -56,6 +56,12 @@ func (r *memStateRead) Scan(lower, upper []byte, limit int) ([]commitrequest.Key
 
 func (r *memStateRead) Close() error { return nil }
 
+var (
+	groupSkipRule = SkipRule{Name: "group", Next: groupNext}
+	stopSkipRule  = SkipRule{Name: "stop", Next: func([]byte) ([]byte, bool) { return nil, false }}
+	sameSkipRule  = SkipRule{Name: "same", Next: func(k []byte) ([]byte, bool) { return k, true }}
+)
+
 func groupNext(key []byte) ([]byte, bool) {
 	group, _, ok := bytes.Cut(key, []byte{':'})
 	if !ok || len(group) == 0 {
@@ -352,17 +358,17 @@ func TestSkipOverlayMatchesMapModelAndPaginates(t *testing.T) {
 
 		// Single window check against modelSkip.
 		ov := st.OverlayView()
-		_, ab, ok := ov.SkipOverlay(span, limit, groupNext).Unwrap()
+		_, ab, ok := ov.SkipOverlay(span, limit, groupSkipRule).Unwrap()
 		if ok || ab.IsFault() {
 			t.Fatalf("iter=%d: expected initial SkipOverlay miss, got ok=%t ab=%v", iter, ok, ab)
 		}
 		if err := c.Preload(t.Context(), l, read); err != nil {
 			t.Fatalf("iter=%d: Preload: %v", iter, err)
 		}
-		if c.Bytes() != 0 {
-			t.Fatalf("iter=%d: WantSkip polluted kvcache with %d bytes", iter, c.Bytes())
+		if c.Bytes() == 0 {
+			t.Fatalf("iter=%d: WantSkip did not store result in kvcache", iter)
 		}
-		res, ab, ok := ov.SkipOverlay(span, limit, groupNext).Unwrap()
+		res, ab, ok := ov.SkipOverlay(span, limit, groupSkipRule).Unwrap()
 		if !ok {
 			t.Fatalf("iter=%d: SkipOverlay after Preload aborted: %v", iter, ab)
 		}
@@ -376,7 +382,7 @@ func TestSkipOverlayMatchesMapModelAndPaginates(t *testing.T) {
 		pos := span.Start
 		for step := 0; step < 30; step++ {
 			sub := keyspace.Span{Start: pos, End: span.End}
-			stepRes, ab, ok := st.SkipOverlay(sub, limit, groupNext).Unwrap()
+			stepRes, ab, ok := st.SkipOverlay(sub, limit, groupSkipRule).Unwrap()
 			if !ok {
 				if ab.IsFault() {
 					t.Fatalf("iter=%d: fault: %v", iter, ab)
@@ -384,7 +390,7 @@ func TestSkipOverlayMatchesMapModelAndPaginates(t *testing.T) {
 				if err := c.Preload(t.Context(), l, read); err != nil {
 					t.Fatalf("iter=%d: Preload page: %v", iter, err)
 				}
-				stepRes, ab, ok = st.SkipOverlay(sub, limit, groupNext).Unwrap()
+				stepRes, ab, ok = st.SkipOverlay(sub, limit, groupSkipRule).Unwrap()
 				if !ok {
 					t.Fatalf("iter=%d: page still missing: %v", iter, ab)
 				}
@@ -416,12 +422,19 @@ func TestSkipOverlayEdgeCasesAndFreshness(t *testing.T) {
 	}
 	span := keyspace.Span{Start: []byte("a:"), End: []byte("z;")}
 
-	// 1. skipID never collides with PointID or WindowID.
-	if s, w, p := skipID(span), kvcache.WindowID(span), kvcache.PointID(span.Start); s == w || s == p || w == p {
+	// 1. skipID never collides with PointID, WindowID, or another rule on the same span.
+	if s, w, p := skipID(groupSkipRule, span), kvcache.WindowID(span), kvcache.PointID(span.Start); s == w || s == p || w == p {
 		t.Fatalf("ID collision: skip=%q window=%q point=%q", s, w, p)
 	}
+	if s1, s2 := skipID(groupSkipRule, span), skipID(stopSkipRule, span); s1 == s2 {
+		t.Fatalf("distinct rules collided: %q == %q", s1, s2)
+	}
+	if s1, s2 := skipID(SkipRule{Name: "a", Next: groupNext}, keyspace.Span{Start: []byte("\x00b"), End: []byte("z")}),
+		skipID(SkipRule{Name: "a\x00", Next: groupNext}, keyspace.Span{Start: []byte("b"), End: []byte("z")}); s1 == s2 {
+		t.Fatalf("NUL-boundary rule/span collision: %q == %q", s1, s2)
+	}
 
-	// 2. Preload does not pollute kvcache and stops after exact count without extra scan for completed end.
+	// 2. Preload caches skip-scan in kvcache and stops after exact count without extra scan for completed end.
 	c := NewCache(1, 1<<20)
 	l := NewLoads()
 	st := c.NewStage(l)
@@ -430,17 +443,17 @@ func TestSkipOverlayEdgeCasesAndFreshness(t *testing.T) {
 		lastReader = newMemStateRead(base, max(from, 1))
 		return lastReader, nil
 	}
-	st.WantSkip(span, 2, groupNext)
+	st.WantSkip(span, 2, groupSkipRule)
 	if err := c.Preload(t.Context(), l, read); err != nil {
 		t.Fatal(err)
 	}
 	if lastReader.scans != 2 {
 		t.Fatalf("WantSkip(limit=2) issued %d scans, want 2", lastReader.scans)
 	}
-	if c.Bytes() != 0 {
-		t.Fatalf("kvcache holds %d bytes after WantSkip, want 0", c.Bytes())
+	if c.Bytes() == 0 {
+		t.Fatalf("kvcache holds 0 bytes after WantSkip, want cached skip-scan")
 	}
-	res, _, ok := st.SkipOverlay(span, 2, groupNext).Unwrap()
+	res, _, ok := st.SkipOverlay(span, 2, groupSkipRule).Unwrap()
 	if !ok || res.Complete || len(res.Entries) != 2 || string(res.LastBaseKey) != "b:1" {
 		t.Fatalf("SkipOverlay(2) = (%+v, ok=%t), want 2 entries incomplete last=b:1", res, ok)
 	}
@@ -449,20 +462,20 @@ func TestSkipOverlayEdgeCasesAndFreshness(t *testing.T) {
 	// LastBaseKey keeps LastBaseKey for pagination.
 	st.Del([]byte("b:1"))
 	st.Put([]byte("d:1"), []byte("later"), false)
-	res, _, ok = st.SkipOverlay(span, 2, groupNext).Unwrap()
+	res, _, ok = st.SkipOverlay(span, 2, groupSkipRule).Unwrap()
 	if !ok || res.Complete || string(res.LastBaseKey) != "b:1" || len(res.Entries) != 1 || string(res.Entries[0].Key) != "a:1" {
 		t.Fatalf("incomplete SkipOverlay with staged delete+tail put = (%+v, ok=%t), want [a:1] incomplete last=b:1", res, ok)
 	}
 	st = c.NewStage(l)
 
 	// 3. Asking for a larger limit returns Missing and re-preloads.
-	if _, ab, ok := st.SkipOverlay(span, 4, groupNext).Unwrap(); ok || ab.IsFault() {
+	if _, ab, ok := st.SkipOverlay(span, 4, groupSkipRule).Unwrap(); ok || ab.IsFault() {
 		t.Fatalf("SkipOverlay(4) returned ok=%t ab=%v, want miss", ok, ab)
 	}
 	if err := c.Preload(t.Context(), l, read); err != nil {
 		t.Fatal(err)
 	}
-	res, _, ok = st.SkipOverlay(span, 4, groupNext).Unwrap()
+	res, _, ok = st.SkipOverlay(span, 4, groupSkipRule).Unwrap()
 	if !ok || !res.Complete || len(res.Entries) != 3 || res.LastBaseKey != nil {
 		t.Fatalf("SkipOverlay(4) = (%+v, ok=%t), want 3 entries complete", res, ok)
 	}
@@ -474,7 +487,7 @@ func TestSkipOverlayEdgeCasesAndFreshness(t *testing.T) {
 	st.ClearRange(keyspace.Span{Start: []byte("b:"), End: []byte("b;")})
 	st.Put([]byte("d:1"), []byte("newD"), false)
 	st.Put([]byte("d:2"), []byte("skipD"), false)
-	res, _, ok = st.SkipOverlay(span, 4, groupNext).Unwrap()
+	res, _, ok = st.SkipOverlay(span, 4, groupSkipRule).Unwrap()
 	if !ok || !res.Complete {
 		t.Fatalf("staged SkipOverlay = (%+v, ok=%t), want ready complete", res, ok)
 	}
@@ -489,24 +502,58 @@ func TestSkipOverlayEdgeCasesAndFreshness(t *testing.T) {
 		}
 	}
 
-	// 5. Any write commit advances looseFloor and invalidates the per-request skip-scan.
-	c.ApplyCommit(kvcacheCommit(2, []byte("unrelated"), []byte("v")))
-	if _, ab, ok := st.SkipOverlay(span, 4, groupNext).Unwrap(); ok || ab.IsFault() {
-		t.Fatalf("SkipOverlay after ApplyCommit returned ok=%t ab=%v, want miss", ok, ab)
+	// 5. An unrelated commit outside span leaves the skip-scan cached (HIT),
+	// while an overlapping point write or ClearRange invalidates it (MISS).
+	c.ApplyCommit(kvcacheCommit(2, []byte("zz-unrelated"), []byte("v")))
+	lUnrel := NewLoads()
+	lUnrel.WantSkip(span, 4, groupSkipRule)
+	reads := 0
+	countRead := func(_ context.Context, from logentry.LSN) (commitrequest.StateRead, error) {
+		reads++
+		return newMemStateRead(base, max(from, 2)), nil
+	}
+	if err := c.Preload(t.Context(), lUnrel, countRead); err != nil {
+		t.Fatal(err)
+	}
+	if reads != 0 {
+		t.Fatalf("Preload after unrelated commit issued %d reads, want 0 (cache HIT)", reads)
+	}
+	if r, _, ok := c.NewStage(lUnrel).SkipOverlay(span, 4, groupSkipRule).Unwrap(); !ok || !r.Complete || len(r.Entries) != 3 {
+		t.Fatalf("SkipOverlay after unrelated commit = (%+v, ok=%t), want cache HIT with 3 entries complete", r, ok)
+	}
+	// A different rule on the same span misses independently and coexists in kvcache.
+	if _, ab, ok := c.NewStage(lUnrel).SkipOverlay(span, 4, stopSkipRule).Unwrap(); ok || ab.IsFault() {
+		t.Fatalf("different SkipRule on same span unexpectedly hit cache: ok=%t ab=%v", ok, ab)
+	}
+	c.ApplyCommit(kvcacheCommit(3, []byte("b:1"), []byte("v2")))
+	if _, ab, ok := c.NewStage(lUnrel).SkipOverlay(span, 4, groupSkipRule).Unwrap(); ok || ab.IsFault() {
+		t.Fatalf("SkipOverlay after overlapping point commit returned ok=%t ab=%v, want miss", ok, ab)
+	}
+	// Re-preload and invalidate with an overlapping ClearRange (no point writes).
+	lClr := NewLoads()
+	lClr.WantSkip(span, 4, groupSkipRule)
+	if err := c.Preload(t.Context(), lClr, read); err != nil {
+		t.Fatal(err)
+	}
+	clrStage := NewStage(nil, nil)
+	clrStage.ClearRange(keyspace.Span{Start: []byte("b:"), End: []byte("b;")})
+	c.ApplyCommit(clrStage.Commit(4, nil))
+	if _, ab, ok := c.NewStage(lClr).SkipOverlay(span, 4, groupSkipRule).Unwrap(); ok || ab.IsFault() {
+		t.Fatalf("SkipOverlay after overlapping ClearRange returned ok=%t ab=%v, want miss", ok, ab)
 	}
 
 	// 6. Concurrent commit during readWants forces Preload to retry.
 	attempts := 0
 	retryRead := func(_ context.Context, from logentry.LSN) (commitrequest.StateRead, error) {
 		attempts++
-		at := max(from, 2)
+		at := max(from, 4)
 		if attempts == 1 {
-			c.ApplyCommit(kvcacheCommit(3, []byte("concurrent"), []byte("v")))
+			c.ApplyCommit(kvcacheCommit(5, []byte("concurrent"), []byte("v")))
 		}
 		return newMemStateRead(base, at), nil
 	}
 	l2 := NewLoads()
-	l2.WantSkip(span, 4, groupNext)
+	l2.WantSkip(span, 4, groupSkipRule)
 	if err := c.Preload(t.Context(), l2, retryRead); err != nil {
 		t.Fatal(err)
 	}
@@ -514,37 +561,52 @@ func TestSkipOverlayEdgeCasesAndFreshness(t *testing.T) {
 		t.Fatalf("Preload made %d attempts under concurrent commit, want 2", attempts)
 	}
 
-	// 7. next returning ok=false or <= key or nil stops cleanly as complete.
-	for name, fn := range map[string]func([]byte) ([]byte, bool){
-		"nil":  nil,
-		"stop": func([]byte) ([]byte, bool) { return nil, false },
-		"same": func(k []byte) ([]byte, bool) { return k, true },
-	} {
+	// 7. next returning ok=false or <= key stops cleanly as complete.
+	for _, rule := range []SkipRule{stopSkipRule, sameSkipRule} {
 		lc := NewLoads()
-		lc.WantSkip(span, 4, fn)
+		lc.WantSkip(span, 4, rule)
 		if err := c.Preload(t.Context(), lc, read); err != nil {
-			t.Fatalf("%s: Preload: %v", name, err)
+			t.Fatalf("%s: Preload: %v", rule.Name, err)
 		}
-		r, _, ok := c.NewStage(lc).SkipOverlay(span, 4, fn).Unwrap()
+		r, _, ok := c.NewStage(lc).SkipOverlay(span, 4, rule).Unwrap()
 		if !ok || !r.Complete || len(r.Entries) != 1 || string(r.Entries[0].Key) != "a:1" {
-			t.Fatalf("%s: SkipOverlay = (%+v, ok=%t), want [a:1] complete", name, r, ok)
+			t.Fatalf("%s: SkipOverlay = (%+v, ok=%t), want [a:1] complete", rule.Name, r, ok)
 		}
 	}
 
-	// 8. Empty span and limit == 0.
+	// 8. Empty span and limit == 0 on a cold cache; warm cache returns its cached entries.
 	emptySpan := keyspace.Span{Start: []byte("z:"), End: []byte("z:")}
+	cold := NewCache(1, 1<<20)
 	le := NewLoads()
-	le.WantSkip(emptySpan, 4, groupNext)
-	le.WantSkip(span, 0, groupNext)
-	if err := c.Preload(t.Context(), le, read); err != nil {
+	le.WantSkip(emptySpan, 4, groupSkipRule)
+	le.WantSkip(span, 0, groupSkipRule)
+	if err := cold.Preload(t.Context(), le, read); err != nil {
 		t.Fatal(err)
 	}
-	se := c.NewStage(le)
-	if r, _, ok := se.SkipOverlay(emptySpan, 4, groupNext).Unwrap(); !ok || !r.Complete || len(r.Entries) != 0 {
+	se := cold.NewStage(le)
+	if r, _, ok := se.SkipOverlay(emptySpan, 4, groupSkipRule).Unwrap(); !ok || !r.Complete || len(r.Entries) != 0 {
 		t.Fatalf("empty span SkipOverlay = (%+v, ok=%t), want empty complete", r, ok)
 	}
-	if r, _, ok := se.SkipOverlay(span, 0, groupNext).Unwrap(); !ok || r.Complete || len(r.Entries) != 0 {
+	if r, _, ok := se.SkipOverlay(span, 0, groupSkipRule).Unwrap(); !ok || r.Complete || len(r.Entries) != 0 {
 		t.Fatalf("limit=0 SkipOverlay = (%+v, ok=%t), want empty incomplete", r, ok)
+	}
+	if r, _, ok := c.NewStage(NewLoads()).SkipOverlay(span, 0, groupSkipRule).Unwrap(); !ok || !r.Complete || len(r.Entries) != 3 {
+		t.Fatalf("warm cache limit=0 SkipOverlay = (%+v, ok=%t), want cached 3 entries complete", r, ok)
+	}
+
+	// 9. Empty Name or nil Next panics loudly instead of colliding or dropping keys.
+	for _, bad := range []SkipRule{
+		{Name: "", Next: groupNext},
+		{Name: "missing-next", Next: nil},
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("WantSkip accepted invalid SkipRule %+v", bad)
+				}
+			}()
+			NewLoads().WantSkip(span, 1, bad)
+		}()
 	}
 }
 

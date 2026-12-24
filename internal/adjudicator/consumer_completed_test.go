@@ -1602,6 +1602,80 @@ func TestCompletedEvictSkipPaginationRegrowAndEmptyTimeRetry(t *testing.T) {
 		}
 	})
 
+	t.Run("prefix-prune-boundary", func(t *testing.T) {
+		same := sameBucketTenantNames(t, 1)
+		otherAll := multiBucketTenantNames(t, 2, 8)
+		b0 := keyspace.ForTenant(testTenantType, same[0]).Bucket()
+		var b1Tenants []string
+		for _, tn := range otherAll {
+			if keyspace.ForTenant(testTenantType, tn).Bucket() != b0 {
+				b1Tenants = append(b1Tenants, tn)
+				if len(b1Tenants) == 8 {
+					break
+				}
+			}
+		}
+		// Sort b1Tenants so the lexicographically last tenant holds bucket 1's
+		// oldest record and is discovered only on the final pagination round.
+		slices.Sort(b1Tenants)
+		b1 := keyspace.ForTenant(testTenantType, b1Tenants[0]).Bucket()
+		c := testConsumer(10, 1)
+		c.Start = ConsumerStartEarliest
+		c.CompletedMaxAgeMicros = 10_000_000
+		c.CompletedMaxSizeBytes = 1 << 30
+		e := newConsumerEnv(newTestSet().add(c))
+		baseAt := ids.EpochMicrosOf(t0)
+		recs := []seedRecord{
+			{tenant: same[0], eventID: makeEventID(1), seq: 1, completedAt: baseAt.Add(1)},
+		}
+		b1Oldest := baseAt.Add(101)
+		for i, tn := range b1Tenants {
+			seq := uint64(i + 2)
+			at := baseAt.Add(ids.DurationMicros(102 + i))
+			if i == len(b1Tenants)-1 {
+				at = b1Oldest
+			}
+			recs = append(recs, seedRecord{tenant: tn, eventID: makeEventID(seq), seq: ids.StreamSeq(seq), completedAt: at})
+		}
+		seedCompletedRecords(t, e, c, recs)
+		e.dropStreamCache()
+
+		loads := kvstage.NewLoads()
+		st := e.a.streams.cache.NewStage(loads)
+		cc := testCompletedHelper(st)
+		rc := &runConsumer{id: c.ID, def: c}
+		need := []evictBucketEntry{
+			{oldestAt: baseAt.Add(1), bucketID: b0},
+			{oldestAt: b1Oldest, bucketID: b1},
+		}
+		var res evictBucketSet
+		for range 8 {
+			got, ab, ok := cc.scanEvictBuckets(rc, uint64(len(recs)), st.OverlayView(), need, 2, 2).Unwrap()
+			if ok {
+				res = got
+				break
+			}
+			if ab.IsFault() {
+				t.Fatalf("scanEvictBuckets boundary fault: %v", ab.Err())
+			}
+			if err := e.a.streams.cache.Preload(t.Context(), loads, e.cs.readState); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(res.buckets) != 2 || len(res.allTenants) != 9 {
+			t.Fatalf("prefix-prune-boundary: got %d buckets and %d tenants, want 2 buckets and 9 tenants", len(res.buckets), len(res.allTenants))
+		}
+		var foundSecondOldest bool
+		for _, et := range res.allTenants {
+			if et.bucketID == b1 && et.oldest == b1Oldest {
+				foundSecondOldest = true
+			}
+		}
+		if !foundSecondOldest {
+			t.Fatalf("prefix-prune-boundary: bucket 1 oldest tenant (%d) was pruned", b1Oldest)
+		}
+	})
+
 	t.Run("growTime-single-tenant-skew", func(t *testing.T) {
 		tenants := distinctBucketTenantNames(t, 2)
 		c := testConsumer(10, 1)
@@ -1698,6 +1772,224 @@ func TestCompletedEvictSkipPaginationRegrowAndEmptyTimeRetry(t *testing.T) {
 		}
 		if len(cands9[0].timeEntries) != 2 {
 			t.Fatalf("after empty-window retry tn0 has %d time entries, want 2", len(cands9[0].timeEntries))
+		}
+	})
+}
+
+func TestCompletedMultiSettleSameTenantOverMaxSize(t *testing.T) {
+	const (
+		maxDecisions = 7
+		guardLimit   = 20
+	)
+	for _, old := range []int{10, 20, 40} {
+		for _, batch := range []int{2, 3} {
+			t.Run(fmt.Sprintf("old=%d/batch=%d", old, batch), func(t *testing.T) {
+				c := testConsumer(10, 1)
+				c.Start = ConsumerStartEarliest
+				c.AckWaitMicros = 60_000_000
+				c.MaxInflight = 16
+				c.MaxInflightPerTenant = 16
+				c.CompletedMaxAgeMicros = 10_000_000
+				c.CompletedMaxSizeBytes = 64 << 20
+				e := newConsumerEnv(newTestSet().add(c))
+
+				baseAt := ids.EpochMicrosOf(t0)
+				recs := make([]seedRecord, old)
+				for i := range old {
+					seq := uint64(i + 1)
+					recs[i] = seedRecord{
+						tenant:      "acme",
+						eventID:     makeEventID(seq),
+						seq:         ids.StreamSeq(seq),
+						completedAt: baseAt.Add(ids.DurationMicros(seq)),
+					}
+				}
+				seedCompletedRecords(t, e, c, recs)
+				e.clk.add(time.Duration(old+10) * time.Microsecond)
+
+				var emitOps []commitrequest.StreamOp
+				for i := range batch {
+					emitOps = append(emitOps, e.event(1, "acme", fmt.Sprintf("live-%d", i)))
+				}
+				e.mustCommit(t, emitOps...)
+				e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+				ds := e.deliver(t, c, batch)
+				if len(ds) != batch {
+					t.Fatalf("delivered %d events, want %d", len(ds), batch)
+				}
+
+				// Keep delivery metadata warm (as after a normal deliver) while
+				// 0x03/0x02 history remains cold from seedCompletedRecords.
+				c.CompletedMaxSizeBytes = 10
+				e.alter(t, c)
+
+				var settleOps []commitrequest.StreamOp
+				for _, d := range ds {
+					settleOps = append(settleOps, settleOf(t, c, d, commitrequest.SettleAck, ""))
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				decisions := 0
+				e.a.afterPreload = func(context.Context) {
+					decisions++
+					if decisions > guardLimit {
+						cancel()
+					}
+				}
+				defer func() { e.a.afterPreload = nil }()
+
+				ans, err := e.a.Commit(ctx, Request{
+					Snapshot:           e.j.last,
+					StreamOps:          settleOps,
+					BaseCatalogVersion: ids.CatalogVersion(e.a.catalog),
+				})
+				t.Logf("old=%d batch=%d decisions=%d err=%v", old, batch, decisions, err)
+				if err != nil || ans.Kind != Committed {
+					t.Fatalf("multi-settle commit (decisions=%d): ans=%+v err=%v", decisions, ans, err)
+				}
+				if decisions > maxDecisions {
+					t.Fatalf("multi-settle took %d decisions, want <= %d", decisions, maxDecisions)
+				}
+
+				wantRemaining := old
+				for range batch {
+					wantRemaining++
+					wantRemaining = max(0, wantRemaining-commitrequest.MaxCompletedEvictPerSettle)
+				}
+				snap := e.readCompleted(t, c, "acme")
+				if snap.shard.Count != uint64(wantRemaining) {
+					t.Fatalf("remaining count = %d, want %d", snap.shard.Count, wantRemaining)
+				}
+			})
+		}
+	}
+}
+
+func TestCompletedEvictSurvivesUnrelatedStreamCommits(t *testing.T) {
+	const (
+		maxDecisions = 6
+		guardLimit   = 30
+	)
+	commitUnrelated := func(t *testing.T, e *consumerEnv, seq int) {
+		t.Helper()
+		ans, err := e.a.Commit(t.Context(), Request{
+			Snapshot:           e.j.last,
+			StreamOps:          []commitrequest.StreamOp{e.event(2, "other", fmt.Sprintf("u-%d", seq))},
+			BaseCatalogVersion: ids.CatalogVersion(e.a.catalog),
+		})
+		if err != nil || ans.Kind != Committed {
+			t.Fatalf("unrelated stream 2 commit %d: ans=%+v err=%v", seq, ans, err)
+		}
+	}
+
+	setup := func(t *testing.T, perTenant int) (*consumerEnv, Consumer, []string) {
+		t.Helper()
+		tenants := sameBucketTenantNames(t, 16)
+		c := testConsumer(10, 1)
+		c.Start = ConsumerStartEarliest
+		c.AckWaitMicros = 60_000_000
+		c.MaxInflight = 16
+		c.MaxInflightPerTenant = 16
+		c.CompletedMaxAgeMicros = 10_000_000
+		c.CompletedMaxSizeBytes = 64 << 20
+		e := newConsumerEnv(newTestSet().add(c))
+		baseAt := ids.EpochMicrosOf(t0)
+		var recs []seedRecord
+		var seq uint64
+		for range perTenant {
+			for _, tn := range tenants {
+				seq++
+				recs = append(recs, seedRecord{
+					tenant:      tn,
+					eventID:     makeEventID(seq),
+					seq:         ids.StreamSeq(seq),
+					completedAt: baseAt.Add(ids.DurationMicros(seq)),
+				})
+			}
+		}
+		seedCompletedRecords(t, e, c, recs)
+		return e, c, tenants
+	}
+
+	runWithInterference := func(t *testing.T, e *consumerEnv, op commitrequest.StreamOp) (commitrequest.Answer, int, int) {
+		t.Helper()
+		decisions := 0
+		stream2Commits := 0
+		inHook := false
+		e.a.afterPreload = func(context.Context) {
+			if inHook {
+				return
+			}
+			decisions++
+			if decisions > guardLimit {
+				return
+			}
+			inHook = true
+			defer func() { inHook = false }()
+			stream2Commits++
+			commitUnrelated(t, e, stream2Commits)
+		}
+		defer func() { e.a.afterPreload = nil }()
+		ans, err := e.a.Commit(t.Context(), Request{
+			Snapshot:           e.j.last,
+			StreamOps:          []commitrequest.StreamOp{op},
+			BaseCatalogVersion: ids.CatalogVersion(e.a.catalog),
+		})
+		if err != nil || ans.Kind != Committed {
+			t.Fatalf("commit under interference: ans=%+v err=%v", ans, err)
+		}
+		return ans, decisions, stream2Commits
+	}
+
+	t.Run("size-cap-settle", func(t *testing.T) {
+		e, c, tenants := setup(t, 4)
+		e.mustCommit(t, e.event(1, "live-t", "k0"))
+		e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+		ds := e.deliver(t, c, 1)
+		c.CompletedMaxSizeBytes = 10
+		e.alter(t, c)
+		e.dropStreamCache()
+
+		ans, decisions, stream2Commits := runWithInterference(t, e, settleOf(t, c, ds[0], commitrequest.SettleAck, ""))
+		gotDel := countCompleted0x02Deletes(t, e, ans.LSN)
+		t.Logf("size-cap-settle: decisions=%d stream2Commits=%d deleted=%d", decisions, stream2Commits, gotDel)
+		if decisions > maxDecisions {
+			t.Fatalf("size-cap-settle took %d decisions under unrelated stream 2 commits, want <= %d", decisions, maxDecisions)
+		}
+		if stream2Commits != decisions || stream2Commits == 0 {
+			t.Fatalf("stream2Commits = %d, want %d (> 0)", stream2Commits, decisions)
+		}
+		if gotDel != commitrequest.MaxCompletedEvictPerSettle {
+			t.Fatalf("size-cap-settle deleted %d records, want %d", gotDel, commitrequest.MaxCompletedEvictPerSettle)
+		}
+		if snap := e.readCompleted(t, c, tenants...); snap.shard.Count != uint64(64+1-commitrequest.MaxCompletedEvictPerSettle) {
+			t.Fatalf("remaining count = %d, want %d", snap.shard.Count, 64+1-commitrequest.MaxCompletedEvictPerSettle)
+		}
+	})
+
+	t.Run("consumer-expire", func(t *testing.T) {
+		e, c, tenants := setup(t, 20)
+		// Initialize consumer shard metadata without settling so ConsumerExpire runs.
+		e.mustCommit(t, e.event(1, "meta-t", "k0"))
+		e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+		_ = e.deliver(t, c, 1)
+		e.clk.add(20 * time.Second)
+		e.dropStreamCache()
+
+		ans, decisions, stream2Commits := runWithInterference(t, e, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID})
+		gotDel := countCompleted0x02Deletes(t, e, ans.LSN)
+		t.Logf("consumer-expire: decisions=%d stream2Commits=%d deleted=%d", decisions, stream2Commits, gotDel)
+		if decisions > maxDecisions {
+			t.Fatalf("consumer-expire took %d decisions under unrelated stream 2 commits, want <= %d", decisions, maxDecisions)
+		}
+		if stream2Commits != decisions || stream2Commits == 0 {
+			t.Fatalf("stream2Commits = %d, want %d (> 0)", stream2Commits, decisions)
+		}
+		if gotDel != maxCompletedEvictPerExpire {
+			t.Fatalf("consumer-expire deleted %d records, want %d", gotDel, maxCompletedEvictPerExpire)
+		}
+		if snap := e.readCompleted(t, c, tenants...); snap.shard.Count != uint64(320-maxCompletedEvictPerExpire) {
+			t.Fatalf("remaining count = %d, want %d", snap.shard.Count, 320-maxCompletedEvictPerExpire)
 		}
 	})
 }

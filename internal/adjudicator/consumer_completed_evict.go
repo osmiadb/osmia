@@ -89,6 +89,13 @@ type evictTenantSet struct {
 	allTenants []*evictTenant
 }
 
+func completedTenantSkipRule() kvstage.SkipRule {
+	return kvstage.SkipRule{
+		Name: "completed_tenant_head",
+		Next: skipNextCompletedTenant,
+	}
+}
+
 func skipNextCompletedTenant(key []byte) ([]byte, bool) {
 	objectID, tn, _, err := consumerkey.DecodeCompletedEventPrefix(key)
 	if err != nil {
@@ -288,12 +295,11 @@ pickLoop:
 			if err != nil {
 				return kvstage.Fault[int](err)
 			}
-			capN := int(min(t.counts.Count, uint64(math.MaxInt)))
 			var nextWant int
 			if len(growTime) == 1 {
-				nextWant = min(capN, limit+1)
+				nextWant = max(kvstage.DefaultWindow, limit+1, 2*t.timeBaseLen)
 			} else {
-				nextWant = min(capN, max(kvstage.DefaultWindow, 2*t.timeBaseLen, t.evictedCount+1))
+				nextWant = max(kvstage.DefaultWindow, 2*t.timeBaseLen, t.evictedCount+1)
 			}
 			cc.core.kv.WantLoose(span, nextWant)
 			kvstage.Gather(&g, kvstage.Missing[struct{}]())
@@ -588,7 +594,7 @@ func (cc *consumerCompleted) scanEvictBuckets(
 		results := make([]kvstage.SkipResult, len(cursors))
 		for i, cur := range cursors {
 			sub := keyspace.Span{Start: cur.pos, End: cur.end}
-			res, ab, ok := kvstage.Gather(&g, ov.SkipOverlay(sub, cur.want, skipNextCompletedTenant))
+			res, ab, ok := kvstage.Gather(&g, ov.SkipOverlay(sub, cur.want, completedTenantSkipRule()))
 			if !ok {
 				if ab.IsFault() {
 					return ab.Into[evictBucketSet]()

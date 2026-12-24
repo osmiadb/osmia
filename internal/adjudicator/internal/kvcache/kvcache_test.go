@@ -662,3 +662,51 @@ func TestAPutKeepsThePoolOfTheNode(t *testing.T) {
 			len(c.items), c.Floor(false), pool.Used(), pool.Limit()+c.Bytes())
 	}
 }
+
+func TestPutLooseIDRangeTracking(t *testing.T) {
+	c := New(1, 1<<20)
+	sp := span("b", "d")
+	id1 := "s1\x00bd"
+	id2 := "s2\x00bd"
+	entries := []commitrequest.KeyValue{{Key: []byte("b1"), Value: []byte("v1")}, {Key: []byte("c1"), Value: []byte("v2")}}
+	c.PutLooseID(id1, sp, entries, false, 2)
+	c.PutLooseID(id2, sp, entries[:1], true, 2)
+	if c.Get(id1) == nil || c.Get(id2) == nil || c.Get(WindowID(sp)) != nil {
+		t.Fatalf("PutLooseID did not keep distinct IDs disjoint from WindowID")
+	}
+	if !c.Get(id1).Holds(2) || c.Get(id1).Holds(3) || !c.Get(id2).Holds(99) {
+		t.Fatalf("PutLooseID Holds check failed")
+	}
+	wantBytes := 2*sizeOfItem + int64(len(id1)+len(id2)+2*(len("b")+len("d"))) + 3*sizeOfEntry + int64(2*len("b1")+len("c1")+2*len("v1")+len("v2"))
+	if c.Bytes() != wantBytes {
+		t.Fatalf("Bytes = %d, want %d", c.Bytes(), wantBytes)
+	}
+
+	// Unrelated points ("a", exclusive end "d", "z"), unrelated range [d, f),
+	// and Window replay on WindowID(sp) leave both loose items intact.
+	w := NewWindow(sp)
+	w.Insert([]byte("b2"), []byte("x"))
+	c.ApplyCommit(Commit{
+		LSN:     3,
+		Points:  []Point{{Key: []byte("a"), Value: opt.Some([]byte("1"))}, {Key: []byte("d"), Value: opt.Some([]byte("2"))}, {Key: []byte("z"), Value: opt.Some([]byte("3"))}},
+		Ranges:  []commitrequest.Range{{Lower: []byte("d"), Upper: []byte("f")}},
+		Windows: []*Window{w},
+	})
+	if c.Floor(true) != 3 || c.Get(id1) == nil || c.Get(id2) == nil {
+		t.Fatalf("unrelated commit dropped PutLooseID items: floor(true)=%d id1=%v id2=%v", c.Floor(true), c.Get(id1) != nil, c.Get(id2) != nil)
+	}
+
+	// Overlapping point drops both and raises floor.
+	c.ApplyCommit(Commit{LSN: 4, Points: []Point{{Key: []byte("c"), Value: opt.Some([]byte("4"))}}})
+	if c.Get(id1) != nil || c.Get(id2) != nil || c.Floor(false) != 4 {
+		t.Fatalf("overlapping point did not drop PutLooseID items: id1=%v id2=%v floor=%d", c.Get(id1) != nil, c.Get(id2) != nil, c.Floor(false))
+	}
+
+	// Overlapping range without points drops both and raises floor.
+	c.PutLooseID(id1, sp, entries, false, 4)
+	c.PutLooseID(id2, sp, entries[:1], true, 4)
+	c.ApplyCommit(Commit{LSN: 5, Ranges: []commitrequest.Range{{Lower: []byte("c"), Upper: []byte("e")}}})
+	if c.Get(id1) != nil || c.Get(id2) != nil || c.Floor(false) != 5 {
+		t.Fatalf("overlapping range did not drop PutLooseID items: id1=%v id2=%v floor=%d", c.Get(id1) != nil, c.Get(id2) != nil, c.Floor(false))
+	}
+}

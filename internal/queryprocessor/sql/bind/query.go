@@ -98,6 +98,7 @@ func (b queryBinder) bindSelect(q *syntax.Query) (Statement, error) {
 // query that reads a view, which takes no EXCLUDING FENCED, as systemView
 // checks. Each correlated subquery of the query obeys checkCorrelated.
 func (b queryBinder) bindCrossTenant(q *syntax.Query) (Statement, error) {
+	b.s.out.recordWatchViolation(q.At, dberr.Const("Watch does not allow CROSS TENANT queries"))
 	tenanted := b.s.cfg.scope.TenantType.IsSome()
 	switch {
 	case !b.s.cfg.query:
@@ -610,6 +611,7 @@ func (b queryBinder) bindQueryAt(q *syntax.Query, sc *scope, top bool) (*Query, 
 	if out.Limit, err = b.count(q.Limit); err != nil {
 		return nil, err
 	}
+	b.s.pass.recordConstLimit(out.Limit, q.Limit)
 	if q.OrderSwitch != nil {
 		if out.Switch, err = b.switchParam(q.OrderSwitch); err != nil {
 			return nil, err

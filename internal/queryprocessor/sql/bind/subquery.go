@@ -305,6 +305,9 @@ func (b queryBinder) compileExistsTerm(e *syntax.Exists, sc *scope) (*Expr, semi
 	if err != nil {
 		return nil, nil, err
 	}
+	if isPositiveIntLiteral(e.Query.Limit) {
+		b.s.pass.markExistsPosLitLimit(q)
+	}
 	var x *Expr
 	x = q.expr(types.Of(types.Bool), func(row []types.Value, env *Env) (types.Value, error) {
 		if sj, ok := x.Semi().Get(); ok {
@@ -574,6 +577,7 @@ func (b queryBinder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, 
 	if err != nil {
 		return nil, err
 	}
+	b.s.pass.markArrayQuery(q)
 	cols := q.Query.Columns
 	elem := cols[0].Type
 	if len(cols) == 1 {

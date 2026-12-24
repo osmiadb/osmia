@@ -226,4 +226,67 @@ func TestScanSourceDispatchesPureOverlayAndUnrecorded(t *testing.T) {
 	if occ.ranges != 3 || occ.keys != 3 {
 		t.Fatalf("UnrecordedEstimateEventScan recorded OCC calls: %+v", *occ)
 	}
+
+	evSnap := &stubEventSnap{}
+	recOcc := &spyOCC{}
+	rec := RecordedSnapshotScan(evSnap, recOcc)
+	if _, _, err := rec.Get(nil, []byte("k")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Scan(nil, []byte("a"), []byte("b"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.RecordReadReverseBitmap(nil, 1, 1, keyspace.NoTenant(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if rem := rec.RemainingReadRecord(); rem != 42 {
+		t.Fatalf("recordedSnapshotScan.RemainingReadRecord = %d, want 42", rem)
+	}
+	if ranged, err := rec.Written(nil, opt.None[[]byte](), nil); err != nil || ranged {
+		t.Fatalf("recordedSnapshotScan.Written = (%t, %v), want (false, nil)", ranged, err)
+	}
+	if evSnap.lookups != 1 || evSnap.ranges != 1 || recOcc.keys != 1 || recOcc.ranges != 1 || recOcc.reverse != 1 || recOcc.remaining != 1 {
+		t.Fatalf("unexpected recorded snapshot calls: snap=%+v occ=%+v", *evSnap, *recOcc)
+	}
+	recOcc.keyErr, recOcc.rangeErr = errKey, errRange
+	if _, _, err := rec.Get(nil, []byte("k")); !errors.Is(err, errKey) {
+		t.Fatalf("rec.Get error = %v, want %v", err, errKey)
+	}
+	if err := rec.Scan(nil, []byte("a"), []byte("b"), nil); !errors.Is(err, errRange) {
+		t.Fatalf("rec.Scan error = %v, want %v", err, errRange)
+	}
+	if evSnap.lookups != 1 || evSnap.ranges != 1 {
+		t.Fatalf("snapshot read ran after RecordRead error: %+v", *evSnap)
+	}
+	recOcc.keyErr, recOcc.rangeErr = nil, nil
+	evRec := RecordedSnapshotEventScan(evSnap, recOcc)
+	if _, _, err := evRec.Get(nil, []byte("k")); err != nil {
+		t.Fatal(err)
+	}
+	if err := evRec.Scan(nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := evRec.StreamEvent([]byte("k"), 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := evRec.StreamEventAt(1, []byte("k"), 1); err != nil {
+		t.Fatal(err)
+	}
+	if evSnap.events != 1 || evSnap.eventsAt != 1 || recOcc.keys != 3 || recOcc.ranges != 3 {
+		t.Fatalf("unexpected recorded event snapshot calls: snap=%+v occ=%+v", *evSnap, *recOcc)
+	}
+}
+
+type stubEventSnap struct {
+	stubSnap
+	events, eventsAt int
+}
+
+func (s *stubEventSnap) StreamEvent([]byte, uint64) ([]byte, error) {
+	s.events++
+	return nil, nil
+}
+func (s *stubEventSnap) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte, error) {
+	s.eventsAt++
+	return nil, nil
 }

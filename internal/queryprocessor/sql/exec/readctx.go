@@ -35,9 +35,9 @@ type ShardedSnapshotContext interface {
 // ReadContext is the sealed read context in which a statement runs: its scan
 // and event source, tenant, transaction time, catalog, and optional
 // cross-shard scatter views. It is constructed only by ReadOnly,
-// ShardedReadOnly, or Transactional, so a read-write transaction cannot enter
-// the pure-snapshot path and cross-shard scatter requires no runtime type
-// assertion.
+// RecordedReadOnly, ShardedReadOnly, or Transactional, so a read-write
+// transaction cannot enter the pure-snapshot path and cross-shard scatter
+// requires no runtime type assertion.
 type ReadContext interface {
 	readContext()
 	Tenant() tenant.Key
@@ -56,6 +56,12 @@ type ReadContext interface {
 // ReadOnly returns a ReadContext backed by a pure immutable snapshot.
 func ReadOnly(s SnapshotContext) ReadContext {
 	return snapshotContext{s: s}
+}
+
+// RecordedReadOnly returns a ReadContext backed by a pure immutable snapshot
+// paired with a mandatory read-set recorder.
+func RecordedReadOnly(s SnapshotContext, occ source.OCCRecorder) ReadContext {
+	return recordedSnapshotContext{snapshotContext: snapshotContext{s: s}, occ: occ}
 }
 
 // ShardedReadOnly returns a ReadContext backed by a pure immutable snapshot
@@ -94,6 +100,22 @@ func (c snapshotContext) cursorScanSource(cur txn.ReadCursor) source.ScanSource 
 	return source.ReadOnlyScan(&cursorSnapshot{SnapshotReader: c.s, c: cur})
 }
 func (c snapshotContext) unrecorded() ReadContext { return c }
+
+type recordedSnapshotContext struct {
+	snapshotContext
+	occ source.OCCRecorder
+}
+
+func (c recordedSnapshotContext) scanSource() source.ScanSource {
+	return source.RecordedSnapshotScan(c.s, c.occ)
+}
+func (c recordedSnapshotContext) eventSource() source.EventScanSource {
+	return source.RecordedSnapshotEventScan(c.s, c.occ)
+}
+func (c recordedSnapshotContext) cursorScanSource(cur txn.ReadCursor) source.ScanSource {
+	return source.RecordedSnapshotScan(&cursorSnapshot{SnapshotReader: c.s, c: cur}, c.occ)
+}
+func (c recordedSnapshotContext) unrecorded() ReadContext { return c.snapshotContext }
 
 type shardedSnapshotContext struct {
 	snapshotContext

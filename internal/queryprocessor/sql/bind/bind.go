@@ -559,6 +559,9 @@ type stmtOutput struct {
 	privileges    []authz.RequiredPrivilege
 	sysviews      []SysviewReq
 	requiresAdmin bool
+	// watchErr captures the first Watch eligibility violation encountered while
+	// binding the statement, including inside unreferenced CTEs.
+	watchErr opt.Val[watchViolation]
 }
 
 // passGates holds bind-only reachability gating maps, path deduplication
@@ -567,10 +570,14 @@ type stmtOutput struct {
 // that the binder checks again stays one item. It is discarded when the bind
 // call returns.
 type passGates struct {
-	subqueryGates map[*BoundSubquery][]gate
-	pathGates     map[*Path][]gate
-	pathByKey     map[pathKey]*Path
-	optionalAt    map[int]OptionalID
+	subqueryGates     map[*BoundSubquery][]gate
+	pathGates         map[*Path][]gate
+	pathByKey         map[pathKey]*Path
+	optionalAt        map[int]OptionalID
+	arrayQueries      map[*BoundSubquery]bool
+	existsPosLitLimit map[*BoundSubquery]bool
+	zeroConstLimits   map[*Expr]bool
+	oneConstLimits    map[*Expr]bool
 }
 
 // exprCtx is the context of the part of the statement that the binder checks.
@@ -680,10 +687,17 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 			inner = ex.Statement
 		}
 		if _, ok := inner.(*syntax.Query); !ok {
-			return Bound{}, dberr.New(reasons.InvalidRequest, "pagination is only supported for SELECT and EXPLAIN SELECT statements")
+			return Bound{
+				Watchability: NotWatchable(p.Statement.Pos(), dberr.Const("Watch only accepts SELECT statements")),
+			}, dberr.New(reasons.InvalidRequest, "pagination is only supported for SELECT and EXPLAIN SELECT statements")
 		}
 	}
 	b := newBinder(configOf(c, req), p.ParamNames, p.Params)
+	if q, isQuery := p.Statement.(*syntax.Query); !isQuery {
+		b.s.out.recordWatchViolation(p.Statement.Pos(), dberr.Const("Watch only accepts SELECT statements"))
+	} else if q.CrossTenant {
+		b.s.out.recordWatchViolation(q.At, dberr.Const("Watch does not allow CROSS TENANT queries"))
+	}
 	st, err := b.statement(p.Statement)
 	if err != nil {
 		return b.s.out.boundAuth(), err
@@ -717,6 +731,7 @@ func (b stmtBinder) statement(s syntax.Statement) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
+	b.s.checkWatchable(st)
 	st.nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink) {
 		b.s.pass.prune(b.s.out)
 		b.s.pass.resolveOptional(b.s.out)

@@ -53,6 +53,7 @@ func (b callBinder) compileCall(e *syntax.Call, sc *scope, want typerule.Expect)
 	if err := b.s.ec.rule.call(f, e.Pos()); err != nil {
 		return nil, err
 	}
+	b.s.out.checkWatchFunction(f, e.Pos())
 	if e.Filter != nil && f.Kind() != functions.KindAggregate {
 		return nil, filterError(dberr.Sprintf("%s", dberr.IdentOf(f)), e)
 	}

@@ -115,13 +115,16 @@ var tableKernels = functions.TableKernels[tableKernel](tableFunctions{})
 // function in an expression.
 func (b queryBinder) tableFunction(f *syntax.TableFunc, sc *scope) (Source, error) {
 	name := typerule.LowerASCII(f.Name.Name)
+	fn, ok := functions.Lookup(name)
+	if ok && fn.Kind() == functions.KindTable {
+		b.s.out.checkWatchFunction(fn, f.Pos())
+	}
 	if name == "unsettled_events" && !b.s.cfg.readOnly {
 		return nil, typerule.At(dberr.New(reasons.InvalidRequest, "a statement of a transaction that writes cannot read unsettled_events(), whose rows change with each delivery; read them with Query, or in a read-only transaction"), f.Pos())
 	}
-	if name == "completed_events" {
+	if ok && fn == functions.CompletedEvents {
 		return nil, notBuilt(dberr.Sprintf("this server does not build completed_events"))
 	}
-	fn, ok := functions.Lookup(name)
 	if !ok || fn.Kind() != functions.KindTable {
 		return nil, typerule.At(dberr.NewMsg(reasons.SqlSyntax, dberr.Sprintf("the DB has no function %s in FROM", dberr.IdentOf(f.Name))), f.Pos())
 	}

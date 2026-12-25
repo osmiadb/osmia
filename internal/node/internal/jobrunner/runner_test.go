@@ -2,11 +2,13 @@ package jobrunner
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
@@ -47,10 +49,21 @@ type fakeHarness struct {
 	finalizeCalls      int
 	failCalls          []reasons.Error
 	sweeps             map[ids.ShardID]int
+	sweepFn            func(shardID ids.ShardID) (opt.Val[int], error)
+	chunkErr           map[ids.JobID]error
+	reported           []reportedError
+	syncFn             func(version logentry.LSN) error
+	progressErr        error
 	chunkArgs          []chunkCall
 	chunkFn            func(shardID ids.ShardID, task queryprocessor.PendingAddIndexTask, maxRows int, useAlone bool) queryprocessor.ChunkOutcome
 	promoteCatalogLSN  logentry.LSN
 	finalizeCatalogLSN logentry.LSN
+}
+
+type reportedError struct {
+	shardID ids.ShardID
+	jobID   ids.JobID
+	err     error
 }
 
 type chunkCall struct {
@@ -89,6 +102,9 @@ func (f *fakeHarness) runner(t *testing.T, v *clock.Virtual) (*Runner, Config) {
 			defer f.mu.Unlock()
 			f.syncCalls = append(f.syncCalls, ver)
 			f.events = append(f.events, "sync")
+			if f.syncFn != nil {
+				return f.syncFn(ver)
+			}
 			return nil
 		},
 		MetaLeading: func() bool {
@@ -132,11 +148,15 @@ func (f *fakeHarness) runner(t *testing.T, v *clock.Virtual) (*Runner, Config) {
 			p, ok := f.progress[sid][jid]
 			return p, ok, nil
 		},
-		SweepOrphanProgress: func(_ context.Context, sid ids.ShardID) (int, error) {
+		SweepOrphanProgress: func(_ context.Context, sid ids.ShardID) (opt.Val[int], error) {
 			f.mu.Lock()
-			defer f.mu.Unlock()
 			f.sweeps[sid]++
-			return 0, nil
+			fn := f.sweepFn
+			f.mu.Unlock()
+			if fn != nil {
+				return fn(sid)
+			}
+			return opt.Some(0), nil
 		},
 		PromoteDDLJob: func(_ context.Context, jid ids.JobID, _ ids.ObjectID, _ catalog.SchemaStage) (queryprocessor.StageTransitionResult, error) {
 			f.mu.Lock()
@@ -180,12 +200,25 @@ func (f *fakeHarness) runner(t *testing.T, v *clock.Virtual) (*Runner, Config) {
 			}
 			return queryprocessor.StageTransitionResult{Done: true}, nil
 		},
-		UpdateJobProgress: func(context.Context, ids.JobID, uint64) error { return nil },
+		UpdateJobProgress: func(context.Context, ids.JobID, uint64) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.progressErr
+		},
+		ReportChunkError: func(_ context.Context, sid ids.ShardID, jid ids.JobID, err error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.reported = append(f.reported, reportedError{shardID: sid, jobID: jid, err: err})
+		},
 		ExecuteAddIndexChunk: func(_ context.Context, sid ids.ShardID, task queryprocessor.PendingAddIndexTask, _ jobfmt.JobOwner, maxRows int, useAlone bool) (queryprocessor.ChunkOutcome, error) {
 			f.mu.Lock()
 			f.chunkArgs = append(f.chunkArgs, chunkCall{shardID: sid, jobID: task.JobID, maxRows: maxRows, useAlone: useAlone})
 			fn := f.chunkFn
+			cerr := f.chunkErr[task.JobID]
 			f.mu.Unlock()
+			if cerr != nil {
+				return nil, cerr
+			}
 			if fn != nil {
 				return fn(sid, task, maxRows, useAlone), nil
 			}
@@ -568,5 +601,243 @@ func TestShardWorkerQuietWithMultipleDoneTasksAndMissingHeaderSync(t *testing.T)
 	}
 	if f.finalizeCalls != 2 {
 		t.Fatalf("expected both done jobs finalized, got %d", f.finalizeCalls)
+	}
+}
+
+// bind gives r its Config without registering the background tasks, so that a
+// test calls one step at a time, and clears the sweep flags of the start.
+func bind(r *Runner, cfg Config) {
+	r.cfg.Store(&cfg)
+	for _, w := range r.workers {
+		w.sweepNeeded.Store(false)
+	}
+}
+
+func sweepRequests(r *Runner) []ids.ShardID {
+	var out []ids.ShardID
+	for _, w := range r.workers {
+		if w.sweepNeeded.Load() {
+			out = append(out, w.shardID)
+		}
+	}
+	return out
+}
+
+func pendingTask(table ids.ObjectID, jid ids.JobID) queryprocessor.PendingAddIndexTask {
+	return queryprocessor.PendingAddIndexTask{TableID: table, JobID: jid, IndexID: 1, Expected: catalog.PendingDDLHeader{JobID: jid, Stage: catalog.StageWriteOnly, StopSeq: 1}}
+}
+
+func TestEveryEndOfAJobRequestsTheSweepOfEveryOwningShardBeforeTheSync(t *testing.T) {
+	const endLSN = logentry.LSN(33)
+	jid := testJobID(1)
+	owners := []ids.ShardID{"shard_1", "shard_2"}
+	cases := []struct {
+		name  string
+		setup func(f *fakeHarness)
+		step  func(t *testing.T, r *Runner) background.Next
+	}{
+		{
+			name: "chunk failed",
+			setup: func(f *fakeHarness) {
+				f.tasks["shard_1"] = []queryprocessor.PendingAddIndexTask{pendingTask(2, jid)}
+				f.chunkFn = func(ids.ShardID, queryprocessor.PendingAddIndexTask, int, bool) queryprocessor.ChunkOutcome {
+					return queryprocessor.ChunkFailed{Reason: reasons.InvalidValue, Message: "key too large"}
+				}
+			},
+			step: func(t *testing.T, r *Runner) background.Next {
+				next, err := r.shardStep(t.Context(), r.byID["shard_1"])
+				if err != nil {
+					t.Fatal(err)
+				}
+				return next
+			},
+		},
+		{
+			name:  "target table gone",
+			setup: func(f *fakeHarness) { f.jobs[0].Header = opt.None[catalog.PendingDDLHeader]() },
+			step:  stepMeta,
+		},
+		{
+			name: "finalized",
+			setup: func(f *fakeHarness) {
+				done := jobfmt.JobProgress{JobID: jid, StopSeq: 1, ProcessedRows: 1, Cursor: jobfmt.CursorBucketDone{ThroughBucket: keyspace.BucketCount - 1}}
+				for _, sid := range owners {
+					f.progress[sid] = map[ids.JobID]jobfmt.JobProgress{jid: done}
+				}
+				f.finalizeCatalogLSN = endLSN
+			},
+			step: stepMeta,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHarness()
+			f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(jid, true, catalog.StageWriteOnly, false, 10)}
+			tc.setup(f)
+			r, cfg := f.runner(t, clock.NewVirtual(clock.Real{}))
+			origFail := cfg.FailDDLJob
+			cfg.FailDDLJob = func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, reason reasons.Error, msg string) (queryprocessor.StageTransitionResult, error) {
+				if _, err := origFail(ctx, jobID, tableID, reason, msg); err != nil {
+					return queryprocessor.StageTransitionResult{}, err
+				}
+				return queryprocessor.StageTransitionResult{CatalogVersion: endLSN, Done: true}, nil
+			}
+			var atSync []ids.ShardID
+			f.syncFn = func(ver logentry.LSN) error {
+				if ver != endLSN {
+					return nil
+				}
+				atSync = sweepRequests(r)
+				return errors.New("shard unreachable")
+			}
+			bind(r, cfg)
+			next := tc.step(t, r)
+			if !slices.Equal(atSync, owners) {
+				t.Fatalf("sweeps requested when the sync ran = %v, want %v", atSync, owners)
+			}
+			if got := sweepRequests(r); !slices.Equal(got, owners) {
+				t.Fatalf("sweeps requested after the failed sync = %v, want %v", got, owners)
+			}
+			if next != (background.Next{After: retryInterval}) {
+				t.Fatalf("next = %+v, want the retry interval", next)
+			}
+		})
+	}
+}
+
+func stepMeta(t *testing.T, r *Runner) background.Next {
+	t.Helper()
+	next, err := r.metaStep(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return next
+}
+
+func TestShardWorkerReportsAChunkErrorAndMovesToTheNextJob(t *testing.T) {
+	f := newFakeHarness()
+	j1, j2 := testJobID(1), testJobID(2)
+	f.jobs = []queryprocessor.MetaDDLJob{
+		makeMetaJob(j1, false, catalog.StageWriteOnly, false, 10),
+		makeMetaJob(j2, false, catalog.StageWriteOnly, false, 10),
+	}
+	f.tasks[shardmap.GlobalID] = []queryprocessor.PendingAddIndexTask{pendingTask(2, j1), pendingTask(3, j2)}
+	broken := errors.New("broken chunk")
+	f.chunkErr = map[ids.JobID]error{j1: broken}
+	r, cfg := f.runner(t, clock.NewVirtual(clock.Real{}))
+	bind(r, cfg)
+	for range 4 {
+		if _, err := r.shardStep(t.Context(), r.byID[shardmap.GlobalID]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var picked []ids.JobID
+	for _, call := range f.chunkArgs {
+		picked = append(picked, call.jobID)
+	}
+	if want := []ids.JobID{j1, j2, j1, j2}; !slices.Equal(picked, want) {
+		t.Fatalf("picked %v, want %v", picked, want)
+	}
+	want := reportedError{shardID: shardmap.GlobalID, jobID: j1, err: broken}
+	if !slices.Equal(f.reported, []reportedError{want, want}) {
+		t.Fatalf("reported = %v, want the error of job 1 two times", f.reported)
+	}
+}
+
+func TestShardWorkerKeepsASweepRequestThatArrivesDuringASweep(t *testing.T) {
+	f := newFakeHarness()
+	r, cfg := f.runner(t, clock.NewVirtual(clock.Real{}))
+	first := true
+	f.sweepFn = func(sid ids.ShardID) (opt.Val[int], error) {
+		if sid == shardmap.GlobalID && first {
+			first = false
+			r.WakeShard(sid, true)
+		}
+		return opt.Some(0), nil
+	}
+	r.Start(cfg)
+	r.executor.RunUntilQuiet()
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sweeps[shardmap.GlobalID] != 2 {
+		t.Fatalf("sweeps = %v, want 2 of the global shard", f.sweeps)
+	}
+}
+
+func TestShardWorkerKeepsTheSweepRequestOfASweepThatDidNotRun(t *testing.T) {
+	cases := []struct {
+		name   string
+		result error
+	}{
+		{name: "skipped"},
+		{name: "failed", result: errors.New("broken sweep")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHarness()
+			r, cfg := f.runner(t, clock.NewVirtual(clock.Real{}))
+			bind(r, cfg)
+			w := r.byID[shardmap.GlobalID]
+			w.sweepNeeded.Store(true)
+			f.sweepFn = func(ids.ShardID) (opt.Val[int], error) { return opt.None[int](), tc.result }
+			next, err := r.shardStep(t.Context(), w)
+			if err != nil || next != (background.Next{After: retryInterval}) {
+				t.Fatalf("step = (%+v, %v), want the retry interval", next, err)
+			}
+			f.sweepFn = nil
+			for range 2 {
+				if _, err := r.shardStep(t.Context(), w); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if f.sweeps[shardmap.GlobalID] != 2 {
+				t.Fatalf("sweeps = %v, want one more sweep after the one that did not run", f.sweeps)
+			}
+		})
+	}
+}
+
+func TestShardWorkerWaitsAfterAJobThatCannotAdvance(t *testing.T) {
+	jid := testJobID(1)
+	cases := []struct {
+		name    string
+		jobs    []queryprocessor.MetaDDLJob
+		outcome queryprocessor.ChunkOutcome
+	}{
+		{name: "job not found"},
+		{name: "fence changed", jobs: []queryprocessor.MetaDDLJob{makeMetaJob(jid, false, catalog.StageWriteOnly, false, 10)}, outcome: queryprocessor.ChunkFenceChanged{}},
+		{name: "failed", jobs: []queryprocessor.MetaDDLJob{makeMetaJob(jid, false, catalog.StageWriteOnly, false, 10)}, outcome: queryprocessor.ChunkFailed{Reason: reasons.InvalidValue, Message: "key too large"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHarness()
+			f.jobs = tc.jobs
+			f.tasks[shardmap.GlobalID] = []queryprocessor.PendingAddIndexTask{pendingTask(2, jid)}
+			f.chunkFn = func(ids.ShardID, queryprocessor.PendingAddIndexTask, int, bool) queryprocessor.ChunkOutcome {
+				return tc.outcome
+			}
+			r, cfg := f.runner(t, clock.NewVirtual(clock.Real{}))
+			bind(r, cfg)
+			next, err := r.shardStep(t.Context(), r.byID[shardmap.GlobalID])
+			if err != nil || next != (background.Next{After: retryInterval}) {
+				t.Fatalf("step = (%+v, %v), want only the retry interval", next, err)
+			}
+		})
+	}
+}
+
+func TestMetaDriverRetriesAFailedProgressUpdate(t *testing.T) {
+	f := newFakeHarness()
+	jid := testJobID(1)
+	f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(jid, false, catalog.StageWriteOnly, false, 10)}
+	f.progress[shardmap.GlobalID] = map[ids.JobID]jobfmt.JobProgress{
+		jid: {JobID: jid, StopSeq: 1, ProcessedRows: 5, Cursor: jobfmt.CursorNotStarted{}},
+	}
+	f.progressErr = errors.New("broken update")
+	r, cfg := f.runner(t, clock.NewVirtual(clock.Real{}))
+	bind(r, cfg)
+	if next := stepMeta(t, r); next != (background.Next{After: retryInterval}) {
+		t.Fatalf("next = %+v, want the retry interval", next)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -28,14 +29,19 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	if paused {
 		return background.Next{}, nil
 	}
-	if w.sweepNeeded.Load() {
-		if _, err := cfg.SweepOrphanProgress(ctx, w.shardID); err != nil {
+	if w.sweepNeeded.Swap(false) {
+		swept, err := cfg.SweepOrphanProgress(ctx, w.shardID)
+		if err != nil {
+			w.sweepNeeded.Store(true)
 			if isLeaderLost(err) {
 				return background.Next{}, nil
 			}
 			return background.Next{After: retryInterval}, nil
 		}
-		w.sweepNeeded.Store(false)
+		if !swept.IsSome() {
+			w.sweepNeeded.Store(true)
+			return background.Next{After: retryInterval}, nil
+		}
 	}
 	if cfg.IsDiskFull() {
 		return background.Next{After: diskFullWaitInterval}, nil
@@ -73,31 +79,21 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		}
 		return background.Next{After: retryInterval}, nil
 	}
-	var owner jobfmt.JobOwner
-	found := false
-	for _, job := range metaJobs {
-		if job.Record.ID == task.JobID {
-			if job.Record.State().IsTerminal(job.Record.Spec.Kind()) || job.Record.State() == jobfmt.JobStatePaused {
-				w.advance(task)
-				r.WakeMeta()
-				return background.Next{After: retryInterval}, nil
-			}
-			owner = job.Record.Owner
-			found = true
-			break
-		}
-	}
-	if !found {
+	i := slices.IndexFunc(metaJobs, func(j queryprocessor.MetaDDLJob) bool { return j.Record.ID == task.JobID })
+	if i < 0 || metaJobs[i].Record.State().IsTerminal(metaJobs[i].Record.Spec.Kind()) || metaJobs[i].Record.State() == jobfmt.JobStatePaused {
 		w.advance(task)
 		r.WakeMeta()
 		return background.Next{After: retryInterval}, nil
 	}
+	job := metaJobs[i]
 
-	outcome, err := cfg.ExecuteAddIndexChunk(ctx, w.shardID, task, owner, maxRows, useAlone)
+	outcome, err := cfg.ExecuteAddIndexChunk(ctx, w.shardID, task, job.Record.Owner, maxRows, useAlone)
 	if err != nil {
 		if isLeaderLost(err) {
 			return background.Next{}, nil
 		}
+		w.advance(task)
+		cfg.ReportChunkError(ctx, w.shardID, task.JobID, err)
 		return background.Next{After: retryInterval}, nil
 	}
 	switch out := outcome.(type) {
@@ -142,6 +138,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 			}
 			return background.Next{After: retryInterval}, nil
 		}
+		r.requestOrphanSweep(job)
 		if res.CatalogVersion > 0 {
 			if serr := cfg.SyncAllTo(ctx, res.CatalogVersion); serr != nil {
 				if isLeaderLost(serr) {
@@ -150,7 +147,6 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 				return background.Next{After: retryInterval}, nil
 			}
 		}
-		w.sweepNeeded.Store(true)
 		r.WakeMeta()
 		return background.Next{After: retryInterval}, nil
 	case queryprocessor.ChunkDiskFull:

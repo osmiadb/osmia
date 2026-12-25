@@ -3,11 +3,15 @@ package node
 import (
 	"bytes"
 	"context"
+	"log/slog"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/node/internal/jobrunner"
+	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
 
@@ -42,6 +46,22 @@ func jobRunnerConfig(n *Node, metaProc *queryprocessor.Processor) jobrunner.Conf
 		FailDDLJob:               coord.FailDDLJob,
 		UpdateJobProgress:        coord.UpdateJobProgress,
 		ExecuteAddIndexChunk:     coord.ExecuteAddIndexChunk,
+		ReportChunkError:         reportChunkError(n.o.Logger),
+	}
+}
+
+// reportChunkError returns the report of a backfill chunk that failed and runs
+// again. The operator has nothing to do for it, so the line is at the level
+// debug.
+func reportChunkError(logger *logging.Logger) func(context.Context, ids.ShardID, ids.JobID, error) {
+	return func(ctx context.Context, shardID ids.ShardID, jobID ids.JobID, err error) {
+		if logger == nil {
+			return
+		}
+		logger.Debug(ctx, "backfill chunk failed",
+			slog.Any("shard_id", shardMsg(shardID)),
+			slog.Any("job_id", dberr.IdentOf(jobID)),
+			slog.Any("error", halt.DetailMsg(err)))
 	}
 }
 

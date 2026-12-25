@@ -52,6 +52,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 				anyRetry = true
 				continue
 			}
+			r.requestOrphanSweep(job)
 			if res.CatalogVersion > 0 {
 				if serr := cfg.SyncAllTo(ctx, res.CatalogVersion); serr != nil {
 					if isLeaderLost(serr) {
@@ -60,9 +61,6 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 					anyRetry = true
 					continue
 				}
-			}
-			for _, sid := range r.owningShards(job) {
-				r.WakeShard(sid, true)
 			}
 			continue
 		}
@@ -168,6 +166,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 			if res.BackgroundOff || res.Paused || res.NotFound {
 				continue
 			}
+			r.requestOrphanSweep(job)
 			if res.CatalogVersion > 0 {
 				if err := cfg.SyncAllTo(ctx, logentry.LSN(res.CatalogVersion)); err != nil {
 					if isLeaderLost(err) {
@@ -189,6 +188,14 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 		return background.Next{After: diskFullWaitInterval}, nil
 	default:
 		return background.Next{}, nil
+	}
+}
+
+// requestOrphanSweep asks every shard that owns the table of job to delete the
+// progress of ended jobs.
+func (r *Runner) requestOrphanSweep(job queryprocessor.MetaDDLJob) {
+	for _, sid := range r.owningShards(job) {
+		r.WakeShard(sid, true)
 	}
 }
 

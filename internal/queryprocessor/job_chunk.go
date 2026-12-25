@@ -358,7 +358,9 @@ func (c *JobCoordinator) ExecuteAddIndexChunk(ctx context.Context, shardID ids.S
 			return classifyChunkError(err, maxRows)
 		}
 		if !reachedEnd {
-			testport.Stall(testport.Disk, testport.BackfillChunkHold)
+			if testport.Enabled {
+				testport.Stall(testport.Disk, testport.BackfillChunkHold)
+			}
 		}
 		return ChunkAdvanced{ProcessedRows: nextProcessed, Done: reachedEnd}, nil
 	default:

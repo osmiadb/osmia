@@ -650,24 +650,25 @@ func (c *JobCoordinator) updateJobProgressOnce(ctx context.Context, jobID ids.Jo
 // SweepOrphanProgress deletes 0x27 progress keys on shardID whose Meta job
 // record (0x06) is missing or terminal. It confirms Meta leadership and
 // applied state and re-reads all non-terminal 0x06 records on every retry
-// iteration, skipping silently when BackgroundPaused is set.
-func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.ShardID) (int, error) {
+// iteration. It returns the number of keys that it deleted, or no value when it
+// did not sweep: BackgroundPaused is set, or it has no processor for shardID.
+func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.ShardID) (opt.Val[int], error) {
 	p, ok := c.processorFor(shardID)
 	if !ok {
-		return 0, nil
+		return opt.None[int](), nil
 	}
 	var seen logentry.LSN
 	for {
 		metaLSN, err := c.meta.readLSN(ctx)
 		if err != nil {
-			return 0, err
+			return opt.None[int](), err
 		}
 		if err := c.meta.waitApplied(ctx, metaLSN); err != nil {
-			return 0, err
+			return opt.None[int](), err
 		}
 		mv, err := c.meta.storage.View()
 		if err != nil {
-			return 0, snapshots.StateStopped()
+			return opt.None[int](), snapshots.StateStopped()
 		}
 		ctrl, err := catalog.Get(mv.Get).ControlState()
 		active := make(map[ids.JobID]struct{})
@@ -684,19 +685,19 @@ func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.Sh
 			})
 		}
 		if cerr := mv.Close(); cerr != nil {
-			return 0, errors.Join(err, cerr)
+			return opt.None[int](), errors.Join(err, cerr)
 		}
 		if err != nil {
-			return 0, err
+			return opt.None[int](), err
 		}
 		if ctrl.BackgroundPaused {
-			return 0, nil
+			return opt.None[int](), nil
 		}
 		var orphans [][]byte
 		if seen == 0 {
 			v, err := p.storage.View()
 			if err != nil {
-				return 0, snapshots.StateStopped()
+				return opt.None[int](), snapshots.StateStopped()
 			}
 			err = v.Scan(keys.JobProgress.Tag(), keys.JobProgress.End(), func(key, _ []byte) error {
 				_, _, jid, derr := keyspace.DecodeJobProgressKey(key)
@@ -709,15 +710,15 @@ func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.Sh
 				return nil
 			})
 			if cerr := v.Close(); cerr != nil {
-				return 0, errors.Join(err, cerr)
+				return opt.None[int](), errors.Join(err, cerr)
 			}
 			if err != nil {
-				return 0, err
+				return opt.None[int](), err
 			}
 		} else {
 			s, err := p.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, seen)
 			if err != nil {
-				return 0, err
+				return opt.None[int](), err
 			}
 			err = s.Scan(keys.JobProgress.Tag(), keys.JobProgress.End(), func(key, _ []byte) error {
 				_, _, jid, derr := keyspace.DecodeJobProgressKey(key)
@@ -730,26 +731,26 @@ func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.Sh
 				return nil
 			})
 			if cerr := s.Close(); cerr != nil {
-				return 0, errors.Join(err, cerr)
+				return opt.None[int](), errors.Join(err, cerr)
 			}
 			if err != nil {
-				return 0, err
+				return opt.None[int](), err
 			}
 		}
 		if len(orphans) == 0 {
-			return 0, nil
+			return opt.Some(0), nil
 		}
 		s, err := p.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, seen)
 		if err != nil {
-			return 0, err
+			return opt.None[int](), err
 		}
 		tx := p.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
 		for _, k := range orphans {
 			if _, _, gerr := tx.Get(nil, k); gerr != nil {
-				return 0, abort(tx, gerr)
+				return opt.None[int](), abort(tx, gerr)
 			}
 			if derr := tx.Delete(k); derr != nil {
-				return 0, abort(tx, derr)
+				return opt.None[int](), abort(tx, derr)
 			}
 		}
 		_, err = p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil)
@@ -758,9 +759,9 @@ func (c *JobCoordinator) SweepOrphanProgress(ctx context.Context, shardID ids.Sh
 			continue
 		}
 		if err != nil {
-			return 0, err
+			return opt.None[int](), err
 		}
-		return len(orphans), nil
+		return opt.Some(len(orphans)), nil
 	}
 }
 

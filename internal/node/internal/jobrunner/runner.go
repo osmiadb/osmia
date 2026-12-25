@@ -14,6 +14,15 @@
 //     without failing or aborting the job.
 //   - Every Data Shard worker checks its orphan 0x27 sweep flag on startup and
 //     after every leadership acquisition.
+//   - When a job ends, every shard that owns its table is asked to sweep, as
+//     soon as the Meta Shard holds the end of the job and whether or not the
+//     catalog reaches the other shards: the stage driver never visits an ended
+//     job again.
+//   - A sweep flag is cleared before its sweep starts, and set again when the
+//     sweep fails or is skipped, so a request that arrives during a sweep is
+//     kept.
+//   - A chunk that fails with an unclassified error is reported, and the worker
+//     moves to the next job.
 package jobrunner
 
 import (
@@ -29,6 +38,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
@@ -57,12 +67,17 @@ type Config struct {
 	ListMetaDDLJobs          func(ctx context.Context) ([]queryprocessor.MetaDDLJob, error)
 	ListShardPendingAddIndex func(ctx context.Context, shardID ids.ShardID) ([]queryprocessor.PendingAddIndexTask, error)
 	ReadShardProgress        func(ctx context.Context, shardID ids.ShardID, tenantTypeID ids.TenantTypeID, jobID ids.JobID) (jobfmt.JobProgress, bool, error)
-	SweepOrphanProgress      func(ctx context.Context, shardID ids.ShardID) (int, error)
-	PromoteDDLJob            func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, expectedStage catalog.SchemaStage) (queryprocessor.StageTransitionResult, error)
-	FinalizeDDLJob           func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, processedRows uint64) (queryprocessor.StageTransitionResult, error)
-	FailDDLJob               func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, reason reasons.Error, message string) (queryprocessor.StageTransitionResult, error)
-	UpdateJobProgress        func(ctx context.Context, jobID ids.JobID, processedRows uint64) error
-	ExecuteAddIndexChunk     func(ctx context.Context, shardID ids.ShardID, task queryprocessor.PendingAddIndexTask, owner jobfmt.JobOwner, maxRows int, useAlone bool) (queryprocessor.ChunkOutcome, error)
+	// SweepOrphanProgress returns the number of keys that it deleted, or no
+	// value when it did not sweep.
+	SweepOrphanProgress  func(ctx context.Context, shardID ids.ShardID) (opt.Val[int], error)
+	PromoteDDLJob        func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, expectedStage catalog.SchemaStage) (queryprocessor.StageTransitionResult, error)
+	FinalizeDDLJob       func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, processedRows uint64) (queryprocessor.StageTransitionResult, error)
+	FailDDLJob           func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, reason reasons.Error, message string) (queryprocessor.StageTransitionResult, error)
+	UpdateJobProgress    func(ctx context.Context, jobID ids.JobID, processedRows uint64) error
+	ExecuteAddIndexChunk func(ctx context.Context, shardID ids.ShardID, task queryprocessor.PendingAddIndexTask, owner jobfmt.JobOwner, maxRows int, useAlone bool) (queryprocessor.ChunkOutcome, error)
+	// ReportChunkError records an error of ExecuteAddIndexChunk that the
+	// worker retries.
+	ReportChunkError func(ctx context.Context, shardID ids.ShardID, jobID ids.JobID, err error)
 }
 
 type taskCursor struct {

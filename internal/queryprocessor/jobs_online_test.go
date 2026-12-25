@@ -445,15 +445,15 @@ func TestSharedAddIndexResidualRowIDAndChunkFenceAndOrphanSweep(t *testing.T) {
 		t.Fatal(err)
 	}
 	swept, err := coord.SweepOrphanProgress(t.Context(), shardmap.GlobalID)
-	if err != nil || swept != 0 {
-		t.Fatalf("paused SweepOrphanProgress = (%d, %v), want (0, nil)", swept, err)
+	if err != nil || swept.IsSome() {
+		t.Fatalf("paused SweepOrphanProgress = (%v, %v), want (no value, nil)", swept, err)
 	}
 	if _, err := l.Control(t.Context(), "RESUME BACKGROUND", nil, internalcap.MintLoopbackControl()); err != nil {
 		t.Fatal(err)
 	}
 	swept, err = coord.SweepOrphanProgress(t.Context(), shardmap.GlobalID)
-	if err != nil || swept < 1 {
-		t.Fatalf("SweepOrphanProgress = (%d, %v), want >= 1", swept, err)
+	if n, ok := swept.Get(); err != nil || !ok || n < 1 {
+		t.Fatalf("SweepOrphanProgress = (%v, %v), want >= 1", swept, err)
 	}
 	s, _ = l.confirmedSnapshot(t.Context(), 0)
 	_, stillThere, _ := s.Get(orphanKey)

@@ -624,6 +624,31 @@ func TestSweepOrphanProgressConfirmsMetaAndPreservesNonTerminal(t *testing.T) {
 		t.Fatalf("refused sweep touched keys: hasOrphan=%v hasActive=%v", hasOrphan, hasActive)
 	}
 
+	// A Meta state that does not reach the confirmed LSN refuses the sweep.
+	refuseUnapplied := func(step string) {
+		t.Helper()
+		l.journal = &jobHookJournal{
+			Journal: origJournal,
+			readLSNFn: func(context.Context) (logentry.LSN, error) {
+				return math.MaxInt64, nil
+			},
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err := coord.SweepOrphanProgress(ctx, shardmap.GlobalID)
+		l.journal = origJournal
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("%s: sweep = %v, want the end of its context", step, err)
+		}
+	}
+	refuseUnapplied("unapplied meta sweep with an orphan")
+	s, _ = l.confirmedSnapshot(t.Context(), 0)
+	_, hasOrphan, _ = s.Get(orphanProgKey)
+	_ = s.Close()
+	if !hasOrphan {
+		t.Fatal("unapplied meta sweep deleted the orphan key")
+	}
+
 	// Confirmed Meta sweeps orphan while preserving non-terminal 0x06 job.
 	l.journal = &jobHookJournal{
 		Journal: origJournal,
@@ -634,8 +659,8 @@ func TestSweepOrphanProgressConfirmsMetaAndPreservesNonTerminal(t *testing.T) {
 	}
 	swept, err := coord.SweepOrphanProgress(t.Context(), shardmap.GlobalID)
 	l.journal = origJournal
-	if err != nil || swept != 1 {
-		t.Fatalf("SweepOrphanProgress = (%d, %v), want (1, nil)", swept, err)
+	if n, ok := swept.Get(); err != nil || !ok || n != 1 {
+		t.Fatalf("SweepOrphanProgress = (%v, %v), want (1, nil)", swept, err)
 	}
 	s, _ = l.confirmedSnapshot(t.Context(), 0)
 	_, hasOrphan, _ = s.Get(orphanProgKey)
@@ -662,6 +687,7 @@ func TestSweepOrphanProgressConfirmsMetaAndPreservesNonTerminal(t *testing.T) {
 	if readLSNCalls.Load() == 0 {
 		t.Fatal("SweepOrphanProgress did not call Meta readLSN when no orphans existed")
 	}
+	refuseUnapplied("unapplied meta sweep with no orphan")
 }
 
 func TestJobTimestampsLimitsPrivilegeLossAndDroppedSpans(t *testing.T) {
@@ -855,7 +881,7 @@ func TestBackfillResumeBoundsPointReadAndUseAlone(t *testing.T) {
 		step("CREATE TABLE sh_res (id INT64, k INT64, PRIMARY KEY (id)) SHARED"),
 		step("CREATE TABLE tn_res (tn tk_string, id INT64, k INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		step("CREATE TABLE rd_bnd (id INT64, k INT64, pad STRING, PRIMARY KEY (id))"),
-		step("CREATE TABLE wr_bnd (id INT64, k INT64, pad STRING, PRIMARY KEY (id)) SHARED"),
+		step("CREATE TABLE wr_bnd (id INT64, k STRING, PRIMARY KEY (id)) SHARED"),
 		step("CREATE TABLE pt_rd (id INT64, k INT64, PRIMARY KEY (id))"),
 		step("CREATE TABLE sh_alone (id INT64, k INT64, PRIMARY KEY (id)) SHARED"),
 	)
@@ -975,10 +1001,16 @@ func TestBackfillResumeBoundsPointReadAndUseAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 3. 4 MiB write bound splits chunks on SHARED rowID==0 rewrites even with maxRows=1024.
-	pad2M := strings.Repeat("w", 2<<20+1024)
-	for i := int64(1); i <= 3; i++ {
-		if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{step("INSERT INTO wr_bnd (id, k, pad) VALUES ($p1, $p2, $p3)", i64(i), i64(i), str(pad2M))}, nil, nil); err != nil {
+	// 3. 4 MiB write bound splits chunks before the 2 MiB read bound: a SHARED
+	// row with an indexed string of 2 KiB writes the row, the index entry, and
+	// the reverse entry, which each hold the string.
+	const wrRows, wrText = 900, 2000
+	for first := int64(0); first < wrRows; first += 100 {
+		var steps []Step
+		for i := first; i < first+100; i++ {
+			steps = append(steps, step("INSERT INTO wr_bnd (id, k) VALUES ($p1, $p2)", i64(i), str(fmt.Sprintf("%0*d", wrText, i))))
+		}
+		if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, steps, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -999,8 +1031,8 @@ func TestBackfillResumeBoundsPointReadAndUseAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if adv, ok := outWr.(ChunkAdvanced); !ok || adv.Done || adv.ProcessedRows >= 3 {
-		t.Fatalf("4 MiB write bound chunk = %T (%+v), want partial ChunkAdvanced (<3 rows)", outWr, outWr)
+	if adv, ok := outWr.(ChunkAdvanced); !ok || adv.Done || adv.ProcessedRows >= wrRows || adv.ProcessedRows*wrText >= BackfillTargetReadBytes {
+		t.Fatalf("4 MiB write bound chunk = %T (%+v), want partial ChunkAdvanced below the read bound", outWr, outWr)
 	}
 	if _, err := coord.FailDDLJob(t.Context(), jidWr, jobWr.Spec.TableID, reasons.InvalidValue, "done testing"); err != nil {
 		t.Fatal(err)
@@ -1134,4 +1166,53 @@ func listTenantPendingForTest(t *testing.T, coord *JobCoordinator, tableID ids.O
 		}
 	}
 	return nil, errors.New("tenant pending add index task not found")
+}
+
+func TestChunkErrorClassificationOfTheLimitsOfARow(t *testing.T) {
+	for _, reason := range []reasons.Error{reasons.SizeLimitExceeded, reasons.ValueOutOfRange} {
+		out, err := classifyChunkError(dberr.New(reason, "permanent"), BackfillMaxRows)
+		if cf, ok := out.(ChunkFailed); err != nil || !ok || cf.Reason != reason {
+			t.Fatalf("classify %s = (%T, %v), want ChunkFailed", reason.Reason(), out, err)
+		}
+	}
+}
+
+func TestBuildAgainAfterTheJobEndedReportsTheChangedFence(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l, step("CREATE TABLE sh (id INT64, k INT64, PRIMARY KEY (id)) SHARED"))
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{step("INSERT INTO sh (id, k) VALUES (1, 10)")}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	coord := NewJobCoordinator(l)
+	res, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE sh ADD INDEX (k)",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jid, _ := ids.ParseJobID(res.JobID)
+	job := mustSingleDDLJob(t, coord, jid)
+	if _, err := coord.PromoteDDLJob(t.Context(), jid, job.Spec.TableID, catalog.StageDeleteOnly); err != nil {
+		t.Fatal(err)
+	}
+	tasks, _ := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
+
+	origAdj := l.adj
+	l.adj = &jobHookAdj{
+		Adjudicator: origAdj,
+		commitFn: func(ctx context.Context, _ commitrequest.Request) (commitrequest.Answer, error) {
+			l.adj = origAdj
+			ended, err := coord.FailDDLJob(ctx, jid, job.Spec.TableID, reasons.InvalidValue, "ended during the chunk")
+			if err != nil {
+				return commitrequest.Answer{}, err
+			}
+			return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: ended.CatalogVersion}, nil
+		},
+	}
+	out, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasks[0], job.Record.Owner, BackfillMaxRows, false)
+	l.adj = origAdj
+	if err != nil || !isChunkType[ChunkFenceChanged](out) {
+		t.Fatalf("chunk = (%T, %v), want ChunkFenceChanged", out, err)
+	}
 }

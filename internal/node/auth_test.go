@@ -659,7 +659,11 @@ func TestWriteAdminTokenFileOrderAndFailurePropagation(t *testing.T) {
 	if err := writeAdminTokenFile(rec, dir, path, token); err != nil {
 		t.Fatalf("writeAdminTokenFile: %v", err)
 	}
+	parent := filepath.Dir(dir)
 	wantOps := []string{
+		"opendir:" + parent,
+		"dir.sync:" + parent,
+		"dir.close:" + parent,
 		"remove:" + tmpPath,
 		"create:" + tmpPath,
 		"write:" + tmpPath,
@@ -733,6 +737,9 @@ func TestWriteAdminTokenFileOrderAndFailurePropagation(t *testing.T) {
 					return b.Rename(oldname, newname)
 				},
 				OnOpenDir: func(b vfs.FS, name string) (vfs.Dir, error) {
+					if name != dir {
+						return b.OpenDir(name)
+					}
 					if failAt == "opendir" {
 						return nil, injected
 					}

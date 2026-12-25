@@ -121,73 +121,68 @@ func resolveShardIDs(scanned scannedShardDirs, walShards []ids.ShardID, initMap 
 	return defaults, nil
 }
 
+// makeShardDirs makes the directories of shardIDs that do not exist, and
+// syncs the directory that holds them, also when all of them exist.
 func makeShardDirs(fsys vfs.FS, dir string, shardIDs []ids.ShardID) error {
-	shardsRoot := filepath.Join(dir, ShardsDir)
-	created := false
 	for _, id := range shardIDs {
 		sdir := ShardDir(dir, id)
 		info, err := fsys.Stat(sdir)
 		switch {
-		case err == nil && !info.IsDir():
-			return fmt.Errorf("the data directory %s (%s) is a file that is not a directory", sdir, serverflags.DataDir.Name())
-		case err == nil:
-			continue
-		case !errors.Is(err, fs.ErrNotExist):
+		case errors.Is(err, fs.ErrNotExist):
+			if err := fsys.Mkdir(sdir); err != nil {
+				return fmt.Errorf("make the data directory %s (%s): %w", sdir, serverflags.DataDir.Name(), err)
+			}
+		case err != nil:
 			return fmt.Errorf("read the data directory %s (%s): %w", sdir, serverflags.DataDir.Name(), err)
+		case !info.IsDir():
+			return fmt.Errorf("the data directory %s (%s) is a file that is not a directory", sdir, serverflags.DataDir.Name())
 		}
-		if err := fsys.Mkdir(sdir); err != nil {
-			return fmt.Errorf("make the data directory %s (%s): %w", sdir, serverflags.DataDir.Name(), err)
-		}
-		created = true
 	}
-	if !created {
-		return nil
-	}
-	d, err := fsys.OpenDir(shardsRoot)
-	if err != nil {
-		return fmt.Errorf("open the directory %s to sync the new shard directories: %w", shardsRoot, err)
-	}
-	serr := d.Sync()
-	cerr := d.Close()
-	if serr != nil {
-		return fmt.Errorf("sync the directory %s after it got the new shard directories: %w", shardsRoot, serr)
-	}
-	if cerr != nil {
-		return fmt.Errorf("close the directory %s after its sync: %w", shardsRoot, cerr)
-	}
-	return nil
+	return syncDir(fsys, filepath.Join(dir, ShardsDir))
 }
 
+// makeDataDir makes the directory dir and each parent that does not exist,
+// and syncs the parent of each directory that it makes. It syncs the parent
+// of dir also when dir exists, because a stop of the process during an
+// earlier start can leave a directory whose name is not durable. A loss of
+// power then takes the directory away with all that is in it.
 func makeDataDir(fsys vfs.FS, dir string) error {
+	parent := filepath.Dir(dir)
 	info, err := fsys.Stat(dir)
 	switch {
-	case err == nil && !info.IsDir():
-		return fmt.Errorf("the data directory %s (%s) is a file that is not a directory", dir, serverflags.DataDir.Name())
-	case err == nil:
-		return nil
-	case !errors.Is(err, fs.ErrNotExist):
-		return fmt.Errorf("read the data directory %s (%s): %w", dir, serverflags.DataDir.Name(), err)
-	}
-	parent := filepath.Dir(dir)
-	if parent != dir {
-		if err := makeDataDir(fsys, parent); err != nil {
-			return err
+	case errors.Is(err, fs.ErrNotExist):
+		if parent != dir {
+			if err := makeDataDir(fsys, parent); err != nil {
+				return err
+			}
 		}
+		if err := fsys.Mkdir(dir); err != nil {
+			return fmt.Errorf("make the data directory %s (%s): %w", dir, serverflags.DataDir.Name(), err)
+		}
+	case err != nil:
+		return fmt.Errorf("read the data directory %s (%s): %w", dir, serverflags.DataDir.Name(), err)
+	case !info.IsDir():
+		return fmt.Errorf("the data directory %s (%s) is a file that is not a directory", dir, serverflags.DataDir.Name())
 	}
-	if err := fsys.Mkdir(dir); err != nil {
-		return fmt.Errorf("make the data directory %s (%s): %w", dir, serverflags.DataDir.Name(), err)
+	if parent == dir {
+		return nil
 	}
-	d, err := fsys.OpenDir(parent)
+	return syncDir(fsys, parent)
+}
+
+// syncDir syncs the directory dir, which makes the names in it durable.
+func syncDir(fsys vfs.FS, dir string) error {
+	d, err := fsys.OpenDir(dir)
 	if err != nil {
-		return fmt.Errorf("open the directory %s to sync the new data directory %s: %w", parent, dir, err)
+		return fmt.Errorf("open the directory %s to sync the names of the data directories in it: %w", dir, err)
 	}
 	serr := d.Sync()
 	cerr := d.Close()
 	if serr != nil {
-		return fmt.Errorf("sync the directory %s after it got the data directory %s: %w", parent, dir, serr)
+		return fmt.Errorf("sync the directory %s, which holds data directories: %w", dir, serr)
 	}
 	if cerr != nil {
-		return fmt.Errorf("close the directory %s after its sync: %w", parent, cerr)
+		return fmt.Errorf("close the directory %s after its sync: %w", dir, cerr)
 	}
 	return nil
 }

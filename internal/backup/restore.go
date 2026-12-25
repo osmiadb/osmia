@@ -480,24 +480,30 @@ func checkTargetDataDir(fsys vfs.FS, dataDir string) (bool, error) {
 	return true, nil
 }
 
+// ensureParentDir makes the directory dir and each parent that does not
+// exist, and syncs the parent of each directory that it makes. It syncs the
+// parent of dir also when dir exists, because a stop of the process during an
+// earlier restore or clone can leave a directory whose name is not durable.
 func ensureParentDir(fsys vfs.FS, dir string) error {
+	parent := filepath.Dir(dir)
 	info, err := fsys.Stat(dir)
 	switch {
-	case err == nil && !info.IsDir():
-		return fmt.Errorf("restore backup: parent path %s is not a directory", dir)
-	case err == nil:
-		return nil
-	case !errors.Is(err, fs.ErrNotExist):
-		return fmt.Errorf("restore backup: stat parent directory %s: %w", dir, err)
-	}
-	parent := filepath.Dir(dir)
-	if parent != dir {
-		if err := ensureParentDir(fsys, parent); err != nil {
-			return err
+	case errors.Is(err, fs.ErrNotExist):
+		if parent != dir {
+			if err := ensureParentDir(fsys, parent); err != nil {
+				return err
+			}
 		}
+		if err := fsys.Mkdir(dir); err != nil {
+			return fmt.Errorf("restore backup: create parent directory %s: %w", dir, err)
+		}
+	case err != nil:
+		return fmt.Errorf("restore backup: stat parent directory %s: %w", dir, err)
+	case !info.IsDir():
+		return fmt.Errorf("restore backup: parent path %s is not a directory", dir)
 	}
-	if err := fsys.Mkdir(dir); err != nil {
-		return fmt.Errorf("restore backup: create parent directory %s: %w", dir, err)
+	if parent == dir {
+		return nil
 	}
 	return syncDir(fsys, parent)
 }

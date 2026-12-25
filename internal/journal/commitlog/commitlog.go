@@ -23,6 +23,19 @@
 // to all current and subsequent callers without advancing CommittedLSN for
 // unsynced entries.
 //
+// Open gives a CommittedLSN only for entries that it made durable, because the
+// process before it can stop between a write and its fsync, or stop after an
+// fsync that failed. Only the last frame of the last segment, the names in
+// the directory, and the name of the directory can be not durable. So each
+// Open syncs the parent of the directory, writes the last frame again in
+// place, syncs the segment, and syncs the directory. When one of these steps
+// fails, Open fails with journal.ErrWriteFailed.
+//
+// A loss of power during the second write of the last frame can lose that
+// frame on a device that does not keep the old bytes of the sector that it
+// writes. A directory sync that failed in one start and succeeds in the next
+// counts as durable.
+//
 // Synchronization is partitioned into four single-lock owners ordered strictly
 // from outer to inner by package boundaries:
 //
@@ -216,18 +229,21 @@ func Open(fsys vfs.FS, dir string, opts Options) (*CommitLog, error) {
 	}, nil
 }
 
+// makeDir makes the directory dir when it does not exist, and syncs its
+// parent. It syncs the parent also when dir exists, because a stop of the
+// process during an earlier Open can leave a directory whose name is not
+// durable.
 func makeDir(fsys vfs.FS, dir string) error {
 	info, err := fsys.Stat(dir)
 	switch {
-	case err == nil && !info.IsDir():
-		return fmt.Errorf("open the CommitLog directory %s: a file that is not a directory has this name", dir)
-	case err == nil:
-		return nil
-	case !errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, fs.ErrNotExist):
+		if err := fsys.Mkdir(dir); err != nil {
+			return fmt.Errorf("make the CommitLog directory %s: %w", dir, err)
+		}
+	case err != nil:
 		return fmt.Errorf("open the CommitLog directory %s: %w", dir, err)
-	}
-	if err := fsys.Mkdir(dir); err != nil {
-		return fmt.Errorf("make the CommitLog directory %s: %w", dir, err)
+	case !info.IsDir():
+		return fmt.Errorf("open the CommitLog directory %s: a file that is not a directory has this name", dir)
 	}
 	return reclaim.SyncDir(fsys, filepath.Dir(dir))
 }

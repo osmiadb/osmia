@@ -3,6 +3,7 @@
 package commitlog
 
 import (
+	"strings"
 	"testing"
 	"testing/synctest"
 
@@ -100,4 +101,54 @@ func TestDropsSecondShardDefectPort(t *testing.T) {
 			t.Fatalf("with commitlog_drops_second_shard, shard_0 CommittedLSN after restart = %d, want 1", got)
 		}
 	})
+}
+
+// TestOpenWritesAgainAFrameWhoseSyncFailed fails the sync of a frame. The
+// operating system then keeps the frame in memory, and takes it as written.
+// Open reads the frame and gives it as committed, so a loss of power after
+// that must not take it away.
+func TestOpenWritesAgainAFrameWhoseSyncFailed(t *testing.T) {
+	first := vfs.NewRecording(vfs.NewMem())
+	fail := false
+	c := mustOpen(t, hookFS(first, func(op, path string) error {
+		if !fail || op != opSync {
+			return nil
+		}
+		// The writer keeps the file open under the name that it made it with.
+		if err := first.FailSync(strings.TrimSuffix(path, tmpSuffix)); err != nil {
+			return err
+		}
+		return errInjected
+	}), Options{})
+	s := mustShard(t, c, "shard_0")
+	appendCommitted(t, s, payload("shard_0", 1))
+	fail = true
+	lsn := mustAppend(t, s, payload("shard_0", 2))
+	if err := s.WaitCommitted(t.Context(), at(lsn)); err == nil {
+		t.Fatal("WaitCommitted returned no error after the sync failed")
+	}
+
+	rec, err := first.At(len(first.Ops()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = mustOpen(t, rec, Options{})
+	s = mustShard(t, c, "shard_0")
+	if got := s.CommittedLSN(); got != 2 {
+		t.Fatalf("CommittedLSN after Open = %d, want 2", got)
+	}
+	atOnce, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCollected(t, collect(t, mustShard(t, mustOpen(t, atOnce, Options{}), "shard_0"), 0), 0, payloads("shard_0", 1, 2))
+	appendCommitted(t, s, payload("shard_0", 3))
+	mustClose(t, c)
+
+	disk, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = mustOpen(t, disk, Options{})
+	checkCollected(t, collect(t, mustShard(t, c, "shard_0"), 0), 0, payloads("shard_0", 1, 3))
 }

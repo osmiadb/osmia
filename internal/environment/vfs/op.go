@@ -24,6 +24,8 @@ const (
 	OpSync
 	// OpSyncDir synced the directory at Path.
 	OpSyncDir
+	// OpSyncFailed is a sync of the file that failed.
+	OpSyncFailed
 )
 
 // String returns the name of the kind.
@@ -47,6 +49,8 @@ func (k OpKind) String() string {
 		return "sync"
 	case OpSyncDir:
 		return "syncdir"
+	case OpSyncFailed:
+		return "syncfailed"
 	}
 	return fmt.Sprintf("OpKind(%d)", int(k))
 }
@@ -86,7 +90,7 @@ func (o Op) String() string {
 		return fmt.Sprintf("truncate %s to %d", o.Path, o.Offset)
 	case OpLink, OpRename:
 		return fmt.Sprintf("%s %s to %s", o.Kind, o.Path, o.NewPath)
-	case OpCreate, OpMkdir, OpRemove, OpSync, OpSyncDir:
+	case OpCreate, OpMkdir, OpRemove, OpSync, OpSyncDir, OpSyncFailed:
 		return fmt.Sprintf("%s %s", o.Kind, o.Path)
 	}
 	return fmt.Sprintf("%s %s", o.Kind, o.Path)

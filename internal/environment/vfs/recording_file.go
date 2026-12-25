@@ -49,7 +49,7 @@ type savedOp struct {
 }
 
 // opKinds are the kinds of an Op. A savedOp has the name of one of them.
-var opKinds = []OpKind{OpCreate, OpMkdir, OpWrite, OpTruncate, OpLink, OpRename, OpRemove, OpSync, OpSyncDir}
+var opKinds = []OpKind{OpCreate, OpMkdir, OpWrite, OpTruncate, OpLink, OpRename, OpRemove, OpSync, OpSyncDir, OpSyncFailed}
 
 // MarshalJSON returns the Recording as JSON: the disk at its start, and its
 // operations. The same bytes come from the same Recording each time. A

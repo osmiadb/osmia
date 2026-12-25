@@ -116,8 +116,10 @@ func (sc *clScenario) checkpointAt(b int) (completed, started map[string]logentr
 	return completed, started
 }
 
-func checkCommitLogRecovery(ctx context.Context, disk *vfs.Mem, opts commitlog.Options, shards []string, appended, mustHave, cpCompleted, cpStarted map[string]logentry.LSN) (err error) {
-	rec := vfs.NewRecording(disk)
+// checkCommitLogRecovery opens the CommitLog on the machine of rec, checks
+// what it recovers, appends an entry to each shard, and checks both again
+// after a loss of power.
+func checkCommitLogRecovery(ctx context.Context, rec *vfs.Recording, opts commitlog.Options, shards []string, appended, mustHave, cpCompleted, cpStarted map[string]logentry.LSN) (err error) {
 	cl, err := commitlog.Open(rec, commitLogDir, opts)
 	if err != nil {
 		return fmt.Errorf("commitlog.Open: %w", err)
@@ -416,8 +418,21 @@ func TestCommitLogRecoversSH4AtEveryCrashBoundary(t *testing.T) {
 			}
 			checked[key] = true
 			disks.Add(1)
-			if err := checkCommitLogRecovery(t.Context(), disk, opts, shardIDs, sc.appended, mustHave, cpComp, cpStart); err != nil {
+			if err := checkCommitLogRecovery(t.Context(), vfs.NewRecording(disk), opts, shardIDs, sc.appended, mustHave, cpComp, cpStart); err != nil {
 				return fmt.Errorf("crash at boundary %d of %d (%v) with %q: %w", b, len(ops), opBefore(ops, b), c.name, err)
+			}
+		}
+		// The process stops and the operating system runs on, so the restart
+		// reads operations that are not durable. With segments of the size of
+		// the scenario, the restart writes its entries to new segments. With
+		// large ones, it writes them to the last segment.
+		for _, size := range []int64{opts.SegmentSize, 1 << 20} {
+			stopped, err := rec.At(b)
+			if err != nil {
+				return fmt.Errorf("stop at boundary %d: %w", b, err)
+			}
+			if err := checkCommitLogRecovery(t.Context(), stopped, commitlog.Options{SegmentSize: size}, shardIDs, sc.appended, mustHave, cpComp, cpStart); err != nil {
+				return fmt.Errorf("stop of the process at boundary %d of %d (%v), and a restart with segments of %d bytes: %w", b, len(ops), opBefore(ops, b), size, err)
 			}
 		}
 		return nil
@@ -547,7 +562,7 @@ func TestCommitLogCrashCheckCatchesDropsSecondShardDefect(t *testing.T) {
 		appended := map[string]logentry.LSN{"meta": 3, "shard_0": 2}
 		mustHave := map[string]logentry.LSN{"meta": 3, "shard_0": 2}
 		cp := map[string]logentry.LSN{}
-		if err := checkCommitLogRecovery(t.Context(), disk, commitlog.Options{}, []string{"meta", "shard_0"}, appended, mustHave, cp, cp); err == nil {
+		if err := checkCommitLogRecovery(t.Context(), vfs.NewRecording(disk), commitlog.Options{}, []string{"meta", "shard_0"}, appended, mustHave, cp, cp); err == nil {
 			t.Fatal("SH-4 crash recovery check passed despite commitlog_drops_second_shard defect")
 		}
 	})

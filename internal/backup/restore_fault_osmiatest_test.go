@@ -250,3 +250,47 @@ func TestRestoreCleansStagingOnInjectedFaultAndBlocksSymlinkEscape(t *testing.T)
 		}
 	})
 }
+
+// TestRestoreKeepsParentDirectoriesOfAStoppedRestore stops a restore after it
+// made each directory above the data directory, while the operating system
+// runs on. The restore that runs again finds a directory whose name is not
+// durable. It succeeds, so a loss of power after it must keep the data
+// directory.
+func TestRestoreKeepsParentDirectoriesOfAStoppedRestore(t *testing.T) {
+	dbID, err := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000077")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tBase := backupfmt.UnixNanos(time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC).UnixNano())
+	store := objstore.NewMem()
+	populateArchive(t, store, dbID, makeShardMap(2, 1), nil, nil, tBase, tBase+backupfmt.UnixNanos(10*time.Second))
+
+	const dst = "/srv/osmia/restored"
+	restore := func(t *testing.T, fsys vfs.FS) {
+		t.Helper()
+		if _, err := Restore(t.Context(), RestoreOptions{FS: fsys, Store: store, DataDir: dst}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := vfs.NewRecording(vfs.NewMem())
+	restore(t, first)
+	for b, op := range first.Ops() {
+		if op.Kind != vfs.OpMkdir || !strings.HasPrefix(dst, op.Path+"/") {
+			continue
+		}
+		t.Run("stop after "+op.String(), func(t *testing.T) {
+			rec, err := first.At(b + 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			restore(t, rec)
+			disk, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := disk.Stat(dst); err != nil {
+				t.Errorf("after the loss of power, the data directory: %v", err)
+			}
+		})
+	}
+}

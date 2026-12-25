@@ -106,6 +106,65 @@ func TestRecordingLosesUnsyncedWrites(t *testing.T) {
 	wantTree(t, "power loss after the second sync", crash(t, r, now(r), vfs.LoseUnsynced), map[string]string{"/f": "abcde"})
 }
 
+// TestRecordingGoesOnFromABoundary stops a process at a boundary while the
+// operating system runs on. The next process sees each operation before the
+// boundary. A loss of power takes away those that no sync covers, also when
+// the next process syncs something else.
+func TestRecordingGoesOnFromABoundary(t *testing.T) {
+	r := vfs.NewRecording(vfs.NewMem())
+	writeFile(t, r, "/f", "abc", false)
+	stop := now(r)
+	writeFile(t, r, "/after", "after", false)
+
+	next, err := r.At(stop)
+	must(t, err)
+	wantTree(t, "the disk of the next process", next, map[string]string{"/f": "abc"})
+	syncDir(t, next, "/")
+	wantTree(t, "power loss after the sync of the directory", crash(t, next, now(next), vfs.LoseUnsynced), map[string]string{"/f": ""})
+	f, err := next.OpenReadWrite("/f")
+	must(t, err)
+	must(t, f.Sync())
+	closeFile(t, f)
+	writeFile(t, next, "/g", "g", true)
+	syncDir(t, next, "/")
+	wantTree(t, "power loss after the sync of the files", crash(t, next, now(next), vfs.LoseUnsynced), map[string]string{"/f": "abc", "/g": "g"})
+	wantTree(t, "the first disk", r, map[string]string{"/f": "abc", "/after": "after"})
+
+	if _, err := r.At(now(r) + 1); err == nil {
+		t.Error("At after the last boundary returned no error")
+	}
+}
+
+// TestRecordingLosesWritesBeforeAFailedSync fails the sync of a file. No later
+// sync makes the writes before it durable. The same data, written again, is
+// durable after a sync.
+func TestRecordingLosesWritesBeforeAFailedSync(t *testing.T) {
+	r := vfs.NewRecording(vfs.NewMem())
+	writeFile(t, r, "/f", "abc", true)
+	syncDir(t, r, "/")
+	f, err := r.OpenReadWrite("/f")
+	must(t, err)
+	_, err = f.WriteAt([]byte("def"), 3)
+	must(t, err)
+	must(t, r.FailSync("/f"))
+	must(t, f.Sync())
+	wantTree(t, "the disk after the failed sync", r, map[string]string{"/f": "abcdef"})
+	wantTree(t, "power loss after a second sync", crash(t, r, now(r), vfs.LoseUnsynced), map[string]string{"/f": "abc"})
+
+	_, err = f.WriteAt([]byte("def"), 3)
+	must(t, err)
+	must(t, f.Sync())
+	closeFile(t, f)
+	wantTree(t, "power loss after a second write and its sync", crash(t, r, now(r), vfs.LoseUnsynced), map[string]string{"/f": "abcdef"})
+
+	if err := r.FailSync("/"); err == nil {
+		t.Error("FailSync of a directory returned no error")
+	}
+	if err := r.FailSync("/missing"); err == nil {
+		t.Error("FailSync of a missing file returned no error")
+	}
+}
+
 func TestRecordingTearsWrites(t *testing.T) {
 	r := vfs.NewRecording(vfs.NewMem())
 	writeFile(t, r, "/f", "aaaaaaaa", true)
@@ -336,6 +395,7 @@ func TestRecordingFromItsJSONGivesTheSameCrashes(t *testing.T) {
 	_, err = f.WriteAt([]byte("xy"), 12)
 	must(t, err)
 	must(t, f.Truncate(13))
+	must(t, r.FailSync("/a/g"))
 	closeFile(t, f)
 	// A write through one name of the file of the start changes its other
 	// name too.
@@ -368,8 +428,8 @@ func TestRecordingFromItsJSONGivesTheSameCrashes(t *testing.T) {
 	for _, op := range r.Ops() {
 		kinds[op.Kind] = true
 	}
-	if len(kinds) != 9 {
-		t.Fatalf("the recording has %d kinds of operations, want each of the 9 kinds", len(kinds))
+	if len(kinds) != 10 {
+		t.Fatalf("the recording has %d kinds of operations, want each of the 10 kinds", len(kinds))
 	}
 	tearAll := func(_ int, op vfs.Op) vfs.Fate {
 		if op.Kind == vfs.OpWrite && len(op.Data) > 1 {
@@ -591,6 +651,36 @@ func TestCrasherMatchesRecordingCrash(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkBase("after crash replays")
+}
+
+// TestCrasherMatchesRecordingCrashAfterAFailedSync records enough operations
+// for the checkpoints of a Crasher. The write before the failed sync is not
+// durable, and the write over it is. A disk that keeps every write keeps them
+// in the order of the recording.
+func TestCrasherMatchesRecordingCrashAfterAFailedSync(t *testing.T) {
+	r := vfs.NewRecording(vfs.NewMem())
+	f, err := r.Create("/f")
+	must(t, err)
+	syncDir(t, r, "/")
+	_, err = f.WriteAt([]byte("lost"), 0)
+	must(t, err)
+	must(t, r.FailSync("/f"))
+	_, err = f.WriteAt([]byte("kept"), 0)
+	must(t, err)
+	for i := 0; now(r) < 600; i++ {
+		_, err = f.WriteAt(fmt.Appendf(nil, "%04d", i), 4)
+		must(t, err)
+		must(t, f.Sync())
+	}
+	closeFile(t, f)
+	c := r.NewCrasher()
+	for name, fate := range map[string]vfs.Crash{"power loss": vfs.LoseUnsynced, "process crash": vfs.KeepUnsynced} {
+		for b := 0; b <= now(r); b += 50 {
+			got, err := c.Crash(b, fate)
+			must(t, err)
+			wantTree(t, fmt.Sprintf("%s at boundary %d", name, b), got, tree(t, crash(t, r, b, fate)))
+		}
+	}
 }
 
 func TestRecordingRejectsJSONThatIsNotARecording(t *testing.T) {

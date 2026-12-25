@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 const testJobUUID = "019512ef-0000-7000-8000-000000000042"
@@ -82,6 +85,10 @@ func jobRow(id, state string, processed uint64, errMsg, errReason *string) *osmi
 			nullVal(),
 		},
 	}
+}
+
+func snapshotOf(cols []*osmiav1.Column, row *osmiav1.Row) opt.Val[jobSnapshot] {
+	return opt.Some(jobSnapshot{cols: cols, row: row.GetValues()})
 }
 
 type fakeJobsDB struct {
@@ -228,26 +235,26 @@ func TestJobsThreeModesFormatsAndTag(t *testing.T) {
 	tests := []struct {
 		name       string
 		args       []string
-		wantPrefix string
+		wantSQL    string
 		wantTenant string
 		wantFence  string
 		wantTag    string
 	}{
 		{
-			name:       "mode 2 default json",
-			args:       []string{"--addr", addr, "--format", "json", "--tag", "ops.jobs"},
-			wantPrefix: "SELECT id, kind,",
-			wantTag:    "ops.jobs",
+			name:    "mode 2 default json",
+			args:    []string{"--addr", addr, "--format", "json", "--tag", "ops.jobs"},
+			wantSQL: "SELECT * FROM system.jobs",
+			wantTag: "ops.jobs",
 		},
 		{
-			name:       "mode 2 explicit cross-tenant false",
-			args:       []string{"--addr", addr, "--cross-tenant=false", "--format", "table"},
-			wantPrefix: "SELECT id, kind,",
+			name:    "mode 2 explicit cross-tenant false",
+			args:    []string{"--addr", addr, "--cross-tenant=false", "--format", "table"},
+			wantSQL: "SELECT * FROM system.jobs",
 		},
 		{
 			name:       "mode 1 tenant with fence token",
 			args:       []string{"--addr", addr, "--tenant", "app.ws:t1", "--fence-token", testFenceToken, "--format", "json", "--tag", "ops.tenant"},
-			wantPrefix: "SELECT id, kind,",
+			wantSQL:    "SELECT * FROM system.jobs",
 			wantTenant: "app.ws:t1",
 			wantFence:  testFenceToken,
 			wantTag:    "ops.tenant",
@@ -255,14 +262,14 @@ func TestJobsThreeModesFormatsAndTag(t *testing.T) {
 		{
 			name:       "mode 1 with cross-tenant false",
 			args:       []string{"--addr", addr, "--cross-tenant=false", "--tenant", "t1", "--format", "json"},
-			wantPrefix: "SELECT id, kind,",
+			wantSQL:    "SELECT * FROM system.jobs",
 			wantTenant: "t1",
 		},
 		{
-			name:       "mode 3 cross-tenant json",
-			args:       []string{"--addr", addr, "--cross-tenant", "--format", "json", "--tag", "ops.all"},
-			wantPrefix: "CROSS TENANT SELECT id, kind,",
-			wantTag:    "ops.all",
+			name:    "mode 3 cross-tenant json",
+			args:    []string{"--addr", addr, "--cross-tenant", "--format", "json", "--tag", "ops.all"},
+			wantSQL: "CROSS TENANT SELECT * FROM system.jobs",
+			wantTag: "ops.all",
 		},
 	}
 
@@ -285,8 +292,10 @@ func TestJobsThreeModesFormatsAndTag(t *testing.T) {
 			db.mu.Lock()
 			req := db.reqs[0]
 			db.mu.Unlock()
-			if !strings.HasPrefix(req.GetSql(), tc.wantPrefix) {
-				t.Fatalf("sql = %q, want prefix %q", req.GetSql(), tc.wantPrefix)
+			// The exact text also shows that the list has no ORDER BY, which
+			// would make the server hold every row in statement memory.
+			if req.GetSql() != tc.wantSQL {
+				t.Fatalf("sql = %q, want %q", req.GetSql(), tc.wantSQL)
 			}
 			gotTenant := ""
 			if req.GetTenant() != nil {
@@ -365,6 +374,9 @@ func TestJobsWaitTransportAndAuthHeader(t *testing.T) {
 	db.mu.Lock()
 	req := db.reqs[0]
 	db.mu.Unlock()
+	if want := "SELECT * FROM system.jobs WHERE id = $id"; req.GetSql() != want {
+		t.Fatalf("sql = %q, want %q", req.GetSql(), want)
+	}
 	if req.GetParams()["id"].GetUuidValue() != testJobUUID {
 		t.Fatalf("id param = %q, want lowercase %q", req.GetParams()["id"].GetUuidValue(), testJobUUID)
 	}
@@ -414,18 +426,18 @@ func TestJobsWaitSynctestBackoffAndProgress(t *testing.T) {
 				start := clock.Monotonic()
 
 				err := waitForJob(t.Context(), jobID, jobScopeNoTenant{}, "cli.wait", format, &stdout, &stderr,
-					func(_ context.Context, req *osmiav1.QueryRequest) (jobSnapshot, bool, error) {
+					func(_ context.Context, req *osmiav1.QueryRequest) (opt.Val[jobSnapshot], error) {
 						now := clock.Monotonic()
 						if !prev.IsZero() {
 							gaps = append(gaps, now.Sub(prev))
 						}
 						prev = now
 						if req.GetTenant() != nil || req.GetFenceToken() != "" || req.GetTag() != "cli.wait" {
-							return jobSnapshot{}, false, errors.New("unexpected query scope or tag")
+							return opt.None[jobSnapshot](), errors.New("unexpected query scope or tag")
 						}
 						cur := states[idx]
 						idx++
-						return jobSnapshot{cols: cols, row: jobRow(testJobUUID, cur.state, cur.processed, nil, nil).GetValues()}, true, nil
+						return snapshotOf(cols, jobRow(testJobUUID, cur.state, cur.processed, nil, nil)), nil
 					})
 				if err != nil {
 					t.Fatalf("waitForJob: %v", err)
@@ -504,11 +516,11 @@ func TestJobsWaitTerminalErrorsAndCancellation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			err := waitForJob(t.Context(), jobID, jobScopeNoTenant{}, "", formatJSON, &stdout, &stderr,
-				func(context.Context, *osmiav1.QueryRequest) (jobSnapshot, bool, error) {
+				func(context.Context, *osmiav1.QueryRequest) (opt.Val[jobSnapshot], error) {
 					if !tc.found {
-						return jobSnapshot{}, false, nil
+						return opt.None[jobSnapshot](), nil
 					}
-					return jobSnapshot{cols: cols, row: tc.row.GetValues()}, true, nil
+					return snapshotOf(cols, tc.row), nil
 				})
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
@@ -556,15 +568,35 @@ func TestJobsWaitTerminalErrorsAndCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			var stdout, stderr bytes.Buffer
 			err := waitForJob(ctx, jobID, jobScopeNoTenant{}, "", formatTable, &stdout, &stderr,
-				func(context.Context, *osmiav1.QueryRequest) (jobSnapshot, bool, error) {
+				func(context.Context, *osmiav1.QueryRequest) (opt.Val[jobSnapshot], error) {
 					cancel()
-					return jobSnapshot{cols: cols, row: jobRow(testJobUUID, "RUNNING", 1, nil, nil).GetValues()}, true, nil
+					return snapshotOf(cols, jobRow(testJobUUID, "RUNNING", 1, nil, nil)), nil
 				})
 			if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "interrupted while waiting") {
 				t.Fatalf("err = %v, want interrupted context.Canceled", err)
 			}
 			if stdout.Len() != 0 {
 				t.Fatalf("stdout = %q, want empty", stdout.String())
+			}
+		})
+	})
+
+	t.Run("canceled in the middle of a poll wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var stdout, stderr bytes.Buffer
+			start := clock.Monotonic()
+			err := waitForJob(ctx, jobID, jobScopeNoTenant{}, "", formatTable, &stdout, &stderr,
+				func(context.Context, *osmiav1.QueryRequest) (opt.Val[jobSnapshot], error) {
+					go func() {
+						<-clock.NewElapsedTimer(10 * time.Millisecond).C()
+						cancel()
+					}()
+					return snapshotOf(cols, jobRow(testJobUUID, "RUNNING", 1, nil, nil)), nil
+				})
+			if elapsed := clock.Monotonic().Sub(start); !errors.Is(err, context.Canceled) || elapsed != 10*time.Millisecond {
+				t.Fatalf("err = %v after %v, want context.Canceled after 10ms", err, elapsed)
 			}
 		})
 	})
@@ -576,7 +608,7 @@ func TestJobsWaitTerminalErrorsAndCancellation(t *testing.T) {
 			var prev time.Time
 			polls := 0
 			err := waitForJob(t.Context(), jobID, jobScopeNoTenant{}, "", formatTable, &stdout, &stderr,
-				func(context.Context, *osmiav1.QueryRequest) (jobSnapshot, bool, error) {
+				func(context.Context, *osmiav1.QueryRequest) (opt.Val[jobSnapshot], error) {
 					now := clock.Monotonic()
 					if !prev.IsZero() {
 						gaps = append(gaps, now.Sub(prev))
@@ -587,7 +619,7 @@ func TestJobsWaitTerminalErrorsAndCancellation(t *testing.T) {
 					if polls == 8 {
 						state = "SUCCEEDED"
 					}
-					return jobSnapshot{cols: cols, row: jobRow(testJobUUID, state, uint64(polls), nil, nil).GetValues()}, true, nil
+					return snapshotOf(cols, jobRow(testJobUUID, state, uint64(polls), nil, nil)), nil
 				})
 			if err != nil {
 				t.Fatalf("waitForJob: %v", err)
@@ -603,4 +635,169 @@ func TestJobsWaitTerminalErrorsAndCancellation(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestJobsAndWaitRefuseAResultWithoutColumns(t *testing.T) {
+	t.Parallel()
+	for name, frames := range map[string][]*osmiav1.QueryResponse{
+		"no response":    nil,
+		"empty response": {{}},
+	} {
+		for _, format := range []string{formatTable, formatJSON} {
+			for _, wait := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s %s wait=%t", name, format, wait), func(t *testing.T) {
+					addr := startServer(t, &fakeJobsDB{frames: [][]*osmiav1.QueryResponse{frames}})
+					args := []string{"--addr", addr, "--format", format}
+					if wait {
+						args = append(args, testJobUUID)
+					}
+					code, stdout, stderr := runJobsCase(t, wait, args, nil, nil)
+					if code != clidefs.ExitCode1 || stdout != "" || !strings.Contains(stderr, "without column definitions") ||
+						strings.Contains(stderr, reasons.ObjectNotFound.Reason()) {
+						t.Fatalf("got code=%d stdout=%q stderr=%q, want exit 1 for the missing columns", code.Code(), stdout, stderr)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestJobsWaitExitsOneForAFailedOrKilledJob(t *testing.T) {
+	t.Parallel()
+	msg := "duplicate key"
+	reason := "UNIQUE_VIOLATION"
+	for _, tc := range []struct {
+		state   string
+		row     *osmiav1.Row
+		wantErr string
+	}{
+		{"FAILED", jobRow(testJobUUID, "FAILED", 3, &msg, &reason), "FAILED (UNIQUE_VIOLATION): duplicate key"},
+		{"KILLED", jobRow(testJobUUID, "KILLED", 3, nil, nil), "ended with state KILLED"},
+	} {
+		for _, format := range []string{formatTable, formatJSON} {
+			t.Run(tc.state+" "+format, func(t *testing.T) {
+				addr := startServer(t, &fakeJobsDB{frames: [][]*osmiav1.QueryResponse{{
+					{Columns: systemJobsColumns(), Rows: []*osmiav1.Row{tc.row}},
+				}}})
+				code, stdout, stderr := runJobsCase(t, true, []string{"--addr", addr, "--format", format, testJobUUID}, nil, nil)
+				if code != clidefs.ExitCode1 || !strings.Contains(stdout, testJobUUID) || !strings.Contains(stdout, tc.state) || !strings.Contains(stderr, tc.wantErr) {
+					t.Fatalf("got code=%d stdout=%q stderr=%q, want exit 1, the final row, and %q", code.Code(), stdout, stderr, tc.wantErr)
+				}
+			})
+		}
+	}
+}
+
+func TestJobsWaitRefusesARowThatDoesNotMatchTheColumns(t *testing.T) {
+	t.Parallel()
+	jobID, err := ids.ParseJobID(testJobUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cols := systemJobsColumns()
+	full := jobRow(testJobUUID, "SUCCEEDED", 1, nil, nil).GetValues()
+	for name, row := range map[string][]*osmiav1.Value{
+		"one value short":   full[:len(full)-1],
+		"ends before state": full[:2],
+		"one value more":    append(slices.Clone(full), nullVal()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			err := waitForJob(t.Context(), jobID, jobScopeNoTenant{}, "", formatJSON, &stdout, &stderr,
+				func(context.Context, *osmiav1.QueryRequest) (opt.Val[jobSnapshot], error) {
+					return opt.Some(jobSnapshot{cols: cols, row: row}), nil
+				})
+			want := fmt.Sprintf("%d values for %d columns", len(row), len(cols))
+			if err == nil || !strings.Contains(err.Error(), want) || stdout.Len() != 0 {
+				t.Fatalf("err = %v, stdout = %q, want %q and no output", err, stdout.String(), want)
+			}
+		})
+	}
+}
+
+// interruptDB answers the first Query of a wait with a RUNNING job, and each
+// later one with a SUCCEEDED job. With hold set, it calls interrupt during the
+// first Query, and answers only when the client gave up the request.
+type interruptDB struct {
+	osmiav1connect.UnimplementedDatabaseServiceHandler
+
+	interrupt context.CancelFunc
+	hold      bool
+
+	mu       sync.Mutex
+	notified bool
+	calls    int
+}
+
+func (d *interruptDB) Query(ctx context.Context, _ *osmiav1.QueryRequest, stream osmiav1connect.DatabaseServiceQueryServerStream) error {
+	d.mu.Lock()
+	d.calls++
+	first, notified := d.calls == 1, d.notified
+	d.mu.Unlock()
+	state := "SUCCEEDED"
+	if first {
+		state = "RUNNING"
+		if d.hold {
+			d.interrupt()
+			// A command that did not ask for interrupts gets an answer, so
+			// the test fails and does not hang.
+			if notified {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			state = "SUCCEEDED"
+		}
+	}
+	return stream.Send(&osmiav1.QueryResponse{
+		Columns: systemJobsColumns(),
+		Rows:    []*osmiav1.Row{jobRow(testJobUUID, state, 1, nil, nil)},
+	})
+}
+
+// interruptOnWrite calls interrupt at each write. The wait writes its
+// progress just before it waits for the next poll.
+type interruptOnWrite struct {
+	bytes.Buffer
+
+	interrupt context.CancelFunc
+}
+
+func (w *interruptOnWrite) Write(p []byte) (int, error) {
+	w.interrupt()
+	return w.Buffer.Write(p)
+}
+
+func TestJobsWaitStopsOnAnInterrupt(t *testing.T) {
+	t.Parallel()
+	for name, duringQuery := range map[string]bool{"during a query": true, "between polls": false} {
+		t.Run(name, func(t *testing.T) {
+			ictx, interrupt := context.WithCancel(t.Context())
+			defer interrupt()
+			db := &interruptDB{interrupt: interrupt, hold: duringQuery}
+			addr := startServer(t, db)
+			var stdout bytes.Buffer
+			stderr := &interruptOnWrite{interrupt: func() {}}
+			if !duringQuery {
+				stderr.interrupt = interrupt
+			}
+			code := runJobsWaitWithTransport(t.Context(), []string{"--addr", addr, testJobUUID}, IO{
+				Stdin:     failReader{t, "stdin"},
+				Stdout:    &stdout,
+				Stderr:    stderr,
+				LookupEnv: func(string) (string, bool) { return "", false },
+				NotifyInterrupt: func(context.Context) (context.Context, context.CancelFunc) {
+					db.mu.Lock()
+					db.notified = true
+					db.mu.Unlock()
+					return ictx, interrupt
+				},
+			}, nil)
+			db.mu.Lock()
+			calls := db.calls
+			db.mu.Unlock()
+			if code != clidefs.ExitCode1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "interrupted") || calls != 1 {
+				t.Fatalf("got code=%d stdout=%q stderr=%q calls=%d, want exit 1 and interrupted after 1 query", code.Code(), stdout.String(), stderr.String(), calls)
+			}
+		})
+	}
 }

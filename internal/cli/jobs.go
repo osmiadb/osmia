@@ -27,8 +27,12 @@ const (
 	jobsPollInitial = 50 * time.Millisecond
 	jobsPollMax     = time.Second
 
-	listJobsSQL = "SELECT id, kind, object_type, tenant_type, tenant, statement, state, processed_rows, started_at, finished_at, error, error_reason, role_names, token_name, token_issuer_name, subject FROM system.jobs ORDER BY started_at, id"
-	waitJobSQL  = "SELECT id, kind, object_type, tenant_type, tenant, statement, state, processed_rows, started_at, finished_at, error, error_reason, role_names, token_name, token_issuer_name, subject FROM system.jobs WHERE id = $id"
+	// The statements select every column, so that a column that system.jobs
+	// gains appears in the output. The list has no ORDER BY: the server then
+	// streams the rows, and does not hold all of them in the memory of the
+	// statement, which is smaller than the jobs that it retains.
+	listJobsSQL = "SELECT * FROM system.jobs"
+	waitJobSQL  = "SELECT * FROM system.jobs WHERE id = $id"
 )
 
 // jobListScope is the sealed set of scoping modes accepted by osmia jobs.
@@ -179,7 +183,7 @@ func runJobsWithTransport(ctx context.Context, args []string, sys IO, rt http.Ro
 
 	out := newResultWriter(opts.format, sys.Stdout)
 	req := scope.queryRequest(listJobsSQL, nil, opts.tagString())
-	if err := queryJobs(ctx, db, req, out.columns, out.row); err != nil {
+	if err := readQueryTable(ctx, db, req, "system.jobs", out.columns, out.row); err != nil {
 		return fail(sys, jobsName, err)
 	}
 	if err := out.end(); err != nil {
@@ -216,7 +220,7 @@ func runJobsWaitWithTransport(ctx context.Context, args []string, sys IO, rt htt
 		ctx, stop = sys.NotifyInterrupt(ctx)
 		defer stop()
 	}
-	query := func(qctx context.Context, req *osmiav1.QueryRequest) (jobSnapshot, bool, error) {
+	query := func(qctx context.Context, req *osmiav1.QueryRequest) (opt.Val[jobSnapshot], error) {
 		return fetchOneJob(qctx, db, req, jobID)
 	}
 	if err := waitForJob(ctx, jobID, scope, opts.tagString(), opts.format, sys.Stdout, sys.Stderr, query); err != nil {
@@ -278,76 +282,31 @@ func buildJobWaitScope(opts remoteOptions, cmdName string) (jobWaitScope, error)
 	return jobScopeTenant{tenant: opts.tenant, fenceToken: opts.fenceToken}, nil
 }
 
-func queryJobs(
-	ctx context.Context,
-	db osmiav1connect.DatabaseServiceClient,
-	req *osmiav1.QueryRequest,
-	onCols func([]*osmiav1.Column) error,
-	onRow func([]*osmiav1.Value) error,
-) error {
-	stream, err := db.Query(ctx, req)
-	if err != nil {
-		return rpcError("", err)
-	}
-	started := false
-	for {
-		resp, rerr := stream.Receive()
-		if errors.Is(rerr, io.EOF) {
-			break
-		}
-		if rerr != nil {
-			return errors.Join(rpcError("", rerr), stream.Close())
-		}
-		if !started && len(resp.GetColumns()) > 0 {
-			started = true
-			if err := onCols(resp.GetColumns()); err != nil {
-				return errors.Join(err, stream.Close())
-			}
-		}
-		for _, rw := range resp.GetRows() {
-			if !started {
-				return errors.Join(errors.New("the server returned a row of system.jobs without column definitions"), stream.Close())
-			}
-			if err := onRow(rw.GetValues()); err != nil {
-				return errors.Join(err, stream.Close())
-			}
-		}
-	}
-	if err := stream.Close(); err != nil {
-		return rpcError("", err)
-	}
-	if !started {
-		return onCols(nil)
-	}
-	return nil
-}
-
 func fetchOneJob(
 	ctx context.Context,
 	db osmiav1connect.DatabaseServiceClient,
 	req *osmiav1.QueryRequest,
 	jobID ids.JobID,
-) (jobSnapshot, bool, error) {
-	var snap jobSnapshot
-	found := false
-	err := queryJobs(ctx, db, req,
-		func(cols []*osmiav1.Column) error {
-			snap.cols = cols
+) (opt.Val[jobSnapshot], error) {
+	var cols []*osmiav1.Column
+	var found opt.Val[jobSnapshot]
+	err := readQueryTable(ctx, db, req, "system.jobs",
+		func(c []*osmiav1.Column) error {
+			cols = c
 			return nil
 		},
 		func(row []*osmiav1.Value) error {
-			if found {
+			if _, ok := found.Get(); ok {
 				return fmt.Errorf("system.jobs returned more than one row for job %s", jobID)
 			}
-			found = true
-			snap.row = row
+			found = opt.Some(jobSnapshot{cols: cols, row: row})
 			return nil
 		},
 	)
 	if err != nil {
-		return jobSnapshot{}, false, err
+		return opt.None[jobSnapshot](), err
 	}
-	return snap, found, nil
+	return found, nil
 }
 
 func waitForJob(
@@ -358,7 +317,7 @@ func waitForJob(
 	format string,
 	stdout io.Writer,
 	stderr io.Writer,
-	query func(context.Context, *osmiav1.QueryRequest) (jobSnapshot, bool, error),
+	query func(context.Context, *osmiav1.QueryRequest) (opt.Val[jobSnapshot], error),
 ) error {
 	params := map[string]*osmiav1.Value{
 		"id": {Kind: &osmiav1.Value_UuidValue{UuidValue: jobID.String()}},
@@ -368,13 +327,14 @@ func waitForJob(
 	var last opt.Val[jobProgressKey]
 
 	for {
-		snap, found, err := query(ctx, req)
+		result, err := query(ctx, req)
 		if err != nil {
 			if cerr := ctx.Err(); cerr != nil {
 				return fmt.Errorf("interrupted while waiting for job %s: %w", jobID, cerr)
 			}
 			return err
 		}
+		snap, found := result.Get()
 		if !found {
 			return fmt.Errorf("%s: job %s was not found", reasons.ObjectNotFound.Reason(), jobID)
 		}

@@ -175,35 +175,10 @@ func writeManifestDiagnostics(w io.Writer, path string, diags []authmanifest.Dia
 	}
 }
 
-func queryLiveRows(ctx context.Context, db osmiav1connect.DatabaseServiceClient, tag, what, sql string, handle func([]*osmiav1.Value) error) error {
-	stream, err := db.Query(ctx, &osmiav1.QueryRequest{Sql: sql, Tag: tag})
-	if err != nil {
-		return fmt.Errorf("%s: %w", what, rpcError("", err))
-	}
-	for {
-		resp, rerr := stream.Receive()
-		if errors.Is(rerr, io.EOF) {
-			break
-		}
-		if rerr != nil {
-			return fmt.Errorf("%s: %w", what, errors.Join(rpcError("", rerr), stream.Close()))
-		}
-		for _, rw := range resp.GetRows() {
-			if err := handle(rw.GetValues()); err != nil {
-				return errors.Join(err, stream.Close())
-			}
-		}
-	}
-	if err := stream.Close(); err != nil {
-		return fmt.Errorf("%s: %w", what, rpcError("", err))
-	}
-	return nil
-}
-
 func queryLiveTokens(ctx context.Context, db osmiav1connect.DatabaseServiceClient, tag string) ([]authmanifest.LiveToken, error) {
 	const sql = "SELECT name, role_name, sha256, expires_at FROM system.tokens"
 	var out []authmanifest.LiveToken
-	err := queryLiveRows(ctx, db, tag, "query system.tokens", sql, func(vals []*osmiav1.Value) error {
+	err := readQueryRows(ctx, db, &osmiav1.QueryRequest{Sql: sql, Tag: tag}, "query system.tokens", func(vals []*osmiav1.Value) error {
 		if len(vals) != 4 {
 			return errors.New("system.tokens returned a row with an unexpected number of columns")
 		}
@@ -236,7 +211,7 @@ func queryLiveTokens(ctx context.Context, db osmiav1connect.DatabaseServiceClien
 func queryLiveIssuers(ctx context.Context, db osmiav1connect.DatabaseServiceClient, tag string) ([]authmanifest.LiveTokenIssuer, error) {
 	const sql = "SELECT name, issuer, jwks_url, audience, subject, roles, role_claim, tenant_type, tenant_claim FROM system.token_issuers"
 	var out []authmanifest.LiveTokenIssuer
-	err := queryLiveRows(ctx, db, tag, "query system.token_issuers", sql, func(vals []*osmiav1.Value) error {
+	err := readQueryRows(ctx, db, &osmiav1.QueryRequest{Sql: sql, Tag: tag}, "query system.token_issuers", func(vals []*osmiav1.Value) error {
 		if len(vals) != 9 {
 			return errors.New("system.token_issuers returned a row with an unexpected number of columns")
 		}

@@ -3,16 +3,12 @@ package conformance
 import (
 	"encoding/json"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/testkit/procrunner"
-	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 func TestCLIJobsRefusesInvalidArgumentsAndConflicts(t *testing.T) {
@@ -211,39 +207,10 @@ func TestCLIJobsWaitPausedResumedAndKilled(t *testing.T) {
 
 	// PAUSED -> progress printed to stderr -> RESUME -> SUCCEEDED (exit 0) for table and json.
 	resumeID := startAndPause("cjw_resume")
-	stderrPath := filepath.Join(t.TempDir(), "wait-stderr.log")
-	stdoutPath := filepath.Join(t.TempDir(), "wait-stdout.log")
-	stderrFile, err := os.Create(stderrPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stdoutFile, err := os.Create(stdoutPath)
-	if err != nil {
-		_ = stderrFile.Close()
-		t.Fatal(err)
-	}
-	cmd := exec.Command(osmiaPath(t), "jobs", "wait", "--addr", s.addr, "--format", "json", resumeID)
-	cmd.Stdout = stdoutFile
-	cmd.Stderr = stderrFile
-
-	w := testworkers.Start(1, func(int) error {
-		runErr := cmd.Run()
-		_ = stdoutFile.Close()
-		_ = stderrFile.Close()
-		return runErr
+	resume := startProgram(t, osmiaPath(t), []string{"jobs", "wait", "--addr", s.addr, "--format", "json", resumeID}, osmiaEnv(nil))
+	resume.awaitStream(t, procrunner.Stderr, "the progress of the PAUSED job", func(lines []outputLine) bool {
+		return slices.ContainsFunc(lines, func(l outputLine) bool { return l.fields["state"] == "PAUSED" })
 	})
-
-	if !procrunner.Until(10*time.Second, func() bool {
-		b, rerr := os.ReadFile(stderrPath)
-		return rerr == nil && strings.Contains(string(b), `"state":"PAUSED"`)
-	}) {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = w.Wait()
-		b, _ := os.ReadFile(stderrPath)
-		t.Fatalf("jobs wait did not report PAUSED progress on stderr; got %q", string(b))
-	}
 
 	if _, err := cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: fmt.Sprintf("RESUME JOB '%s'", resumeID)}); err != nil {
 		t.Fatalf("RESUME JOB: %v", err)
@@ -251,21 +218,12 @@ func TestCLIJobsWaitPausedResumedAndKilled(t *testing.T) {
 	if _, err := cl.db.Control(t.Context(), &osmiav1.ControlRequest{Sql: "RESUME BACKGROUND"}); err != nil {
 		t.Fatalf("RESUME BACKGROUND: %v", err)
 	}
-	if err := w.Wait(); err != nil {
-		bOut, _ := os.ReadFile(stdoutPath)
-		bErr, _ := os.ReadFile(stderrPath)
-		t.Fatalf("jobs wait failed after resume: %v\nstdout: %s\nstderr: %s", err, string(bOut), string(bErr))
+	if code := resume.wait(t); code != 0 {
+		t.Fatalf("jobs wait exited with %d after resume\nstdout: %q\nstderr: %q", code, resume.stdoutLines(), resume.stderrLines())
 	}
-	bOut, err := os.ReadFile(stdoutPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var final map[string]any
-	if err := json.Unmarshal(bOut, &final); err != nil {
-		t.Fatalf("final stdout not JSON: %q: %v", string(bOut), err)
-	}
-	if final["id"] != resumeID || final["state"] != "SUCCEEDED" {
-		t.Fatalf("final resumed job = %v, want %s SUCCEEDED", final, resumeID)
+	final := resume.stdoutLines()
+	if len(final) != 1 || final[0].fields["id"] != resumeID || final[0].fields["state"] != "SUCCEEDED" {
+		t.Fatalf("final resumed job = %q, want %s SUCCEEDED", final, resumeID)
 	}
 
 	// Table format on already-SUCCEEDED job writes 1 row and exits 0.

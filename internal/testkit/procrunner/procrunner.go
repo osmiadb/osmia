@@ -272,8 +272,13 @@ const (
 	TimedOut
 )
 
-// Await waits until done reports true for the lines that the process has
-// written to stdout, and returns these lines. It calls done again after each
+// Await is AwaitStream for the lines of stdout.
+func (p *Process[L]) Await(limit time.Duration, done func(lines []L) bool) ([]L, Outcome) {
+	return p.AwaitStream(Stdout, limit, done)
+}
+
+// AwaitStream waits until done reports true for the lines that the process
+// has written to s, and returns these lines. It calls done again after each
 // line, and after the exit, and does not sleep between the calls. After the
 // exit, it has every line of the process, and it calls done for them before
 // it reports Exited. When limit is not 0 and passes first, it returns
@@ -281,7 +286,7 @@ const (
 //
 // done runs with the lock of the process held, so it must not call a method
 // of the process.
-func (p *Process[L]) Await(limit time.Duration, done func(lines []L) bool) ([]L, Outcome) {
+func (p *Process[L]) AwaitStream(s Stream, limit time.Duration, done func(lines []L) bool) ([]L, Outcome) {
 	var expired bool
 	if limit > 0 {
 		t := time.AfterFunc(limit, func() {
@@ -295,7 +300,7 @@ func (p *Process[L]) Await(limit time.Duration, done func(lines []L) bool) ([]L,
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for {
-		lines := slices.Clone(p.lines[Stdout])
+		lines := slices.Clone(p.lines[s])
 		if done(lines) {
 			return lines, Done
 		}

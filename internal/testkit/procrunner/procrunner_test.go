@@ -209,6 +209,13 @@ func TestAwaitEndsWithTheLineTheExitOrTheLimit(t *testing.T) {
 			t.Errorf("Await = %q, %v, want Done: the line comes before the exit", lines, out)
 		}
 	})
+	t.Run("a line of stderr", func(t *testing.T) {
+		p := startChild(t, context.Background(), childLines, Command{})
+		onStderr := func(lines []string) bool { return slices.Equal(lines, []string{"on stderr"}) }
+		if lines, out := p.AwaitStream(Stderr, 0, onStderr); out != Done {
+			t.Errorf("AwaitStream = %q, %v, want the line of stderr and Done", lines, out)
+		}
+	})
 	t.Run("the limit", func(t *testing.T) {
 		p := startChild(t, context.Background(), childTerm, Command{})
 		never := func([]string) bool { return false }

@@ -116,7 +116,13 @@ func decodeLine(b []byte) outputLine {
 func (p *process) await(t *testing.T, what string, done func(lines []outputLine) bool) []outputLine {
 	t.Helper()
 	// osmia writes its log to stdout.
-	lines, out := p.proc.Await(processLimit, done)
+	return p.awaitStream(t, procrunner.Stdout, what, done)
+}
+
+// awaitStream is await for the lines of the stream s.
+func (p *process) awaitStream(t *testing.T, s procrunner.Stream, what string, done func(lines []outputLine) bool) []outputLine {
+	t.Helper()
+	lines, out := p.proc.AwaitStream(s, processLimit, done)
 	switch out {
 	case procrunner.Done:
 	case procrunner.Exited:

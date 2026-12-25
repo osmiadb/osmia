@@ -14,7 +14,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
@@ -96,14 +98,6 @@ func writeValidCounts(t *testing.T, tbl map[string]string, objID ids.ObjectID, t
 	if err != nil {
 		t.Fatal(err)
 	}
-	sv, err := consumerkey.EncodeCompletedCounts(consumerkey.CompletedCounts{
-		Count:             count,
-		SizeBytes:         sz,
-		OldestCompletedAt: opt.Some(oldest),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	ak, err := consumerkey.CompletedBucketAgeKey(objID, oldest, tn.Bucket())
 	if err != nil {
 		t.Fatal(err)
@@ -113,9 +107,27 @@ func writeValidCounts(t *testing.T, tbl map[string]string, objID ids.ObjectID, t
 		t.Fatal(err)
 	}
 	tbl[string(ck)] = string(cv)
-	tbl[string(consumerkey.CompletedShardCountsKey(objID))] = string(sv)
+	tbl[string(consumerkey.CompletedShardCountsKey(objID))] = string(cv)
 	tbl[string(ak)] = ""
 	tbl[string(bk)] = string(consumerkey.EncodeCompletedBucketOldestAt(oldest))
+}
+
+func cloneMap(src map[string]string) map[string]string {
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func runCheck(t *testing.T, in Input) *checkcore.Findings {
+	t.Helper()
+	f := checkcore.NewFindings(nil, nil)
+	in.Findings = f
+	if err := Check(in); err != nil {
+		t.Fatal(err)
+	}
+	return f
 }
 
 func hasViolation(vs []history.Violation, inv, substr string) bool {
@@ -136,6 +148,64 @@ func activeKey(t *testing.T, objID ids.ObjectID, tn keyspace.Tenant, evID [16]by
 	return append(append(p, consumerMarkInStreamActive), evID[:]...)
 }
 
+func dlqKeyVal(t *testing.T, objID ids.ObjectID, tn keyspace.Tenant, seq ids.StreamSeq, evID [16]byte, reason consumerkey.DeadLetterReason) ([]byte, []byte) {
+	t.Helper()
+	p, err := consumerkey.ConsumerStatePrefix(objID, tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := append(p, consumerMarkDLQ)
+	k = binary.BigEndian.AppendUint64(k, uint64(seq))
+	k = append(k, evID[:]...)
+	v := consumerkey.EncodeConsumerDeadLetter(consumerkey.ConsumerDeadLetter{Reason: reason, Event: consumerkey.ConsumerEvent{Seq: seq}})
+	return k, v
+}
+
+func descMut(t *testing.T, objID ids.ObjectID, streamID ids.ObjectID, age ids.DurationMicros, maxSize uint64) logentry.Mutation {
+	t.Helper()
+	c := catalog.NewConsumer(catalog.ObjectID(streamID), "public", "c")
+	c.ID = catalog.ObjectID(objID)
+	c.CompletedMaxAge = opt.Some(age)
+	c.CompletedMaxSize = opt.Some(maxSize)
+	c.Start = catalog.StartEarliest{}
+	c.MaxInflight = opt.Some[uint64](8)
+	c.AckWait = 30_000_000
+	c.MaxDeliver = 3
+	c.RetryDelayMin = 1_000_000
+	c.RetryDelayMax = 2_000_000
+	b, err := catalog.EncodeDescriptor(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return logentry.TablePut{Key: catalog.DescriptorKey(catalog.ObjectID(objID)), Value: b}
+}
+
+func streamCommit(t *testing.T, lsn logentry.LSN, evID [16]byte, caused [][16]byte) history.Commit {
+	t.Helper()
+	raw, err := logentry.EncodeStreamEvent(logentry.StreamEvent{
+		EventID:      evID,
+		Seq:          1,
+		HasTenant:    true,
+		TenantTypeID: testTenantType,
+		Tenant:       "tp",
+		CausedBy:     caused,
+		Payload:      logentry.NewEventBytes([]byte("p")),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mustEncodeEntry(t, lsn, logentry.StreamAppend{Stream: 1, Position: 1, Events: [][]byte{raw}})
+}
+
+func TestSceneNamesReturnsFreshCopy(t *testing.T) {
+	s1 := SceneNames()
+	orig := s1[0]
+	s1[0] = "mutated"
+	if got := SceneNames()[0]; got != orig {
+		t.Fatalf("SceneNames()[0] mutated to %q, want %q", got, orig)
+	}
+}
+
 func TestEV12MissingUnderDiskFullAndEvictionOrder(t *testing.T) {
 	sm := shardmap.Default()
 	tn := keyspace.ForTenant(testTenantType, "df-tenant")
@@ -146,43 +216,36 @@ func TestEV12MissingUnderDiskFullAndEvictionOrder(t *testing.T) {
 	at2 := ids.EpochMicros(2_000_000)
 
 	t.Run("missing record under DISK_FULL", func(t *testing.T) {
-		f := checkcore.NewFindings(nil, nil)
-		err := Check(Input{
+		op := history.Op{ID: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{}}}
+		f := runCheck(t, Input{
 			ShardMap:      sm,
 			LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: map[string]string{}}},
 			CommitsByShard: map[ids.ShardID][]history.Commit{
 				sid: {mustEncodeEntry(t, 1, logentry.TableDelete{Key: activeKey(t, objID, tn, evID)})},
 			},
-			Objects: []ObjectConfig{{ID: objID, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: 1 << 20}},
+			Ops:       []history.Op{op},
+			CommitOps: map[checkcore.CommitRef]int{{Shard: sid, LSN: 1}: 0},
+			Objects:   []ObjectConfig{{ID: objID, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: 1 << 20}},
 			SpaceWindows: []history.DiskSpaceWindow{{
 				Life:    0,
 				SetMark: opt.Some(history.DiskSpaceMark{At: 0, SpaceGen: 1, StopBytes: 100, AvailBytes: 50}),
-				AckMark: opt.Some(history.DiskSpaceMark{At: 1, SpaceGen: 2, StopBytes: 100, AvailBytes: 50}),
+				AckMark: opt.Some(history.DiskSpaceMark{At: 0, SpaceGen: 2, StopBytes: 100, AvailBytes: 50}),
 			}},
-			Findings: f,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !hasViolation(f.Violations(), "EV-12", "without writing a 0x02") {
-			t.Fatalf("got violations %+v, want EV-12 missing write", f.Violations())
+		if !hasViolation(f.Violations(), "EV-12", "without writing a 0x02") || !hasViolation(f.Violations(), "EV-12", "DISK_FULL") {
+			t.Fatalf("got violations %+v, want EV-12 missing write during DISK_FULL", f.Violations())
 		}
 	})
 
 	t.Run("disabled completed_max_age=0 allows absence", func(t *testing.T) {
-		f := checkcore.NewFindings(nil, nil)
-		err := Check(Input{
+		f := runCheck(t, Input{
 			ShardMap:      sm,
 			LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: map[string]string{}}},
 			CommitsByShard: map[ids.ShardID][]history.Commit{
 				sid: {mustEncodeEntry(t, 1, logentry.TableDelete{Key: activeKey(t, objID, tn, evID)})},
 			},
-			Objects:  []ObjectConfig{{ID: objID, TenantType: testTenantType, CompletedMaxAgeMicros: 0, CompletedMaxSizeBytes: 1 << 20}},
-			Findings: f,
+			Objects: []ObjectConfig{{ID: objID, TenantType: testTenantType, CompletedMaxAgeMicros: 0, CompletedMaxSizeBytes: 1 << 20}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		if len(f.Violations()) != 0 {
 			t.Fatalf("unexpected violations for completed_max_age=0: %+v", f.Violations())
 		}
@@ -193,13 +256,11 @@ func TestEV12MissingUnderDiskFullAndEvictionOrder(t *testing.T) {
 		tbl := map[string]string{}
 		rk1, rv1, tk1, sz1 := putCompletedRecord(t, tbl, objID, tn, evID, at1, consumerkey.CompletedOutcomeAck)
 		rk2, rv2, tk2, _ := putCompletedRecord(t, tbl, objID, tn, ev2, at2, consumerkey.CompletedOutcomeAck)
-		// Only ev1 remains live after evicting newer ev2.
 		delete(tbl, string(rk2))
 		delete(tbl, string(tk2))
 		writeValidCounts(t, tbl, objID, tn, 1, sz1, at1)
 
-		f := checkcore.NewFindings(nil, nil)
-		err := Check(Input{
+		f := runCheck(t, Input{
 			ShardMap:      sm,
 			LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: tbl}},
 			CommitsByShard: map[ids.ShardID][]history.Commit{
@@ -215,19 +276,229 @@ func TestEV12MissingUnderDiskFullAndEvictionOrder(t *testing.T) {
 					mustEncodeEntry(t, 2, logentry.TableDelete{Key: rk2}, logentry.TableDelete{Key: tk2}),
 				},
 			},
-			Objects:  []ObjectConfig{{ID: objID, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: 1 << 20}},
-			Findings: f,
+			Objects: []ObjectConfig{{ID: objID, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: 1 << 20}},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		if !hasViolation(f.Violations(), "EV-12", "while older event") {
 			t.Fatalf("got violations %+v, want EV-12 eviction order", f.Violations())
 		}
 	})
+
+	t.Run("stream retention delete does not trigger false EV-12", func(t *testing.T) {
+		f := runCheck(t, Input{
+			ShardMap:      sm,
+			LayersByShard: map[ids.ShardID]history.Model{sid: {}},
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				sid: {mustEncodeEntry(t, 1,
+					logentry.TableDelete{Key: activeKey(t, objID, tn, evID)},
+					logentry.StreamDelete{Stream: 9, Ranges: []logentry.StreamPosRange{{Start: 1, End: 2}}},
+				)},
+			},
+			Objects: []ObjectConfig{{ID: objID, StreamID: 9, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: 1 << 20}},
+		})
+		if len(f.Violations()) != 0 {
+			t.Fatalf("unexpected violations for StreamDelete retention: %+v", f.Violations())
+		}
+	})
+
+	t.Run("unrelated StreamDelete does not mask missing ACK", func(t *testing.T) {
+		f := runCheck(t, Input{
+			ShardMap:      sm,
+			LayersByShard: map[ids.ShardID]history.Model{sid: {}},
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				sid: {mustEncodeEntry(t, 1,
+					logentry.TableDelete{Key: activeKey(t, objID, tn, evID)},
+					logentry.StreamDelete{Stream: 999, Ranges: []logentry.StreamPosRange{{Start: 1, End: 2}}},
+				)},
+			},
+			Objects: []ObjectConfig{{ID: objID, StreamID: 9, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: 1 << 20}},
+		})
+		if !hasViolation(f.Violations(), "EV-12", "without writing a 0x02") {
+			t.Fatalf("unrelated StreamDelete masked missing ACK: %+v", f.Violations())
+		}
+	})
+
+	t.Run("P1a P1b P1c config evolution and isolation", func(t *testing.T) {
+		// P1a: later ALTER to 0 does not hide skipped record at LSN 2.
+		p1a := runCheck(t, Input{
+			ShardMap:      sm,
+			LayersByShard: map[ids.ShardID]history.Model{sid: {}},
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shardmap.MetaID: {mustEncodeEntry(t, 1, descMut(t, objID, 9, 60_000_000, 1<<20)), mustEncodeEntry(t, 2, descMut(t, objID, 9, 0, 1<<20))},
+				sid:             {mustEncodeEntry(t, 1, descMut(t, objID, 9, 60_000_000, 1<<20)), mustEncodeEntry(t, 2, logentry.TableDelete{Key: activeKey(t, objID, tn, evID)}), mustEncodeEntry(t, 3, descMut(t, objID, 9, 0, 1<<20))},
+			},
+		})
+		if !hasViolation(p1a.Violations(), "EV-12", "without writing a 0x02") {
+			t.Fatalf("P1a missed EV-12: %+v", p1a.Violations())
+		}
+
+		// P1b: Meta-only descriptors without shard descriptor do not FP.
+		p1b := runCheck(t, Input{
+			ShardMap:      sm,
+			LayersByShard: map[ids.ShardID]history.Model{sid: {}},
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				shardmap.MetaID: {mustEncodeEntry(t, 1, descMut(t, objID, 9, 0, 1<<20)), mustEncodeEntry(t, 2, descMut(t, objID, 9, 60_000_000, 1<<20))},
+				sid:             {mustEncodeEntry(t, 1, logentry.TableDelete{Key: activeKey(t, objID, tn, evID)})},
+			},
+		})
+		if len(p1b.Violations()) != 0 {
+			t.Fatalf("P1b false positive: %+v", p1b.Violations())
+		}
+
+		// P1c: two shards do not leak config across shards.
+		tA, tB, sA, sB := twoShardTenants(sm)
+		mk := func(tn keyspace.Tenant) []history.Commit {
+			return []history.Commit{
+				mustEncodeEntry(t, 1, descMut(t, objID, 9, 0, 1<<20)),
+				mustEncodeEntry(t, 2, logentry.TableDelete{Key: activeKey(t, objID, tn, evID)}),
+				mustEncodeEntry(t, 3, descMut(t, objID, 9, 60_000_000, 1<<20)),
+			}
+		}
+		p1c := runCheck(t, Input{
+			ShardMap:       sm,
+			LayersByShard:  map[ids.ShardID]history.Model{sA: {}, sB: {}},
+			CommitsByShard: map[ids.ShardID][]history.Commit{sA: mk(tA), sB: mk(tB)},
+		})
+		if len(p1c.Violations()) != 0 {
+			t.Fatalf("P1c cross-shard config leak: %+v", p1c.Violations())
+		}
+	})
+
+	t.Run("P3 unjustified eviction and range delete without cause", func(t *testing.T) {
+		tbl := map[string]string{}
+		rk, rv, tk, _ := putCompletedRecord(t, tbl, objID, tn, evID, 1_700_000_000_000_000, consumerkey.CompletedOutcomeAck)
+		f := runCheck(t, Input{
+			ShardMap:      sm,
+			LayersByShard: map[ids.ShardID]history.Model{sid: {}},
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				sid: {
+					mustEncodeEntry(t, 1, logentry.TableDelete{Key: activeKey(t, objID, tn, evID)}, logentry.TablePut{Key: rk, Value: rv}, logentry.TablePut{Key: tk}),
+					mustEncodeEntry(t, 2, logentry.TableDelete{Key: rk}, logentry.TableDelete{Key: tk}),
+				},
+			},
+			Objects: []ObjectConfig{{ID: objID, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: 1 << 20}},
+		})
+		if !hasViolation(f.Violations(), "EV-12", "without completed_max_age") {
+			t.Fatalf("P3 missed unjustified eviction: %+v", f.Violations())
+		}
+
+		sp := consumerkey.CompletedEventGroupSpan(objID)
+		rBad := runCheck(t, Input{
+			ShardMap: sm,
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				sid: {mustEncodeEntry(t, 1, logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End})},
+			},
+		})
+		if !hasViolation(rBad.Violations(), "EV-12", "without DROP, TRUNCATE, or PURGE") {
+			t.Fatalf("unjustified range delete passed: %+v", rBad.Violations())
+		}
+		// DROP justifies the range delete.
+		rDrop := runCheck(t, Input{
+			ShardMap: sm,
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				sid: {mustEncodeEntry(t, 1,
+					logentry.TableDelete{Key: catalog.DescriptorKey(catalog.ObjectID(objID))},
+					logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End},
+				)},
+			},
+		})
+		if len(rDrop.Violations()) != 0 {
+			t.Fatalf("DROP-justified range delete failed: %+v", rDrop.Violations())
+		}
+	})
+
+	t.Run("P18 age eviction attributed to age scene even with put in same commit", func(t *testing.T) {
+		e2, _ := makeUUID(2)
+		tbl := map[string]string{}
+		rk1, rv1, tk1, _ := putCompletedRecord(t, tbl, objID, tn, evID, 1_000_000, consumerkey.CompletedOutcomeAck)
+		rk2, rv2, tk2, _ := putCompletedRecord(t, tbl, objID, tn, e2, 1_700_000_000_000_000, consumerkey.CompletedOutcomeAck)
+		f := runCheck(t, Input{
+			ShardMap: sm,
+			Objects:  []ObjectConfig{{ID: objID, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: 1 << 20}},
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				sid: {
+					mustEncodeEntry(t, 1, logentry.TablePut{Key: rk1, Value: rv1}, logentry.TablePut{Key: tk1}),
+					mustEncodeEntry(t, 2, logentry.TableDelete{Key: rk1}, logentry.TableDelete{Key: tk1}, logentry.TablePut{Key: rk2, Value: rv2}, logentry.TablePut{Key: tk2}),
+				},
+			},
+		})
+		if f.Scenes()[SceneCompletedEventEvictedAge] != 1 || f.Scenes()[SceneCompletedEventEvictedSize] != 0 {
+			t.Fatalf("P18 scenes = age:%d size:%d, want age:1 size:0", f.Scenes()[SceneCompletedEventEvictedAge], f.Scenes()[SceneCompletedEventEvictedSize])
+		}
+	})
+
+	t.Run("MAX_DELIVER REDRIVE live outcome mismatch and missing expected", func(t *testing.T) {
+		dlqK, dlqV := dlqKeyVal(t, objID, tn, 1, evID, consumerkey.DeadLetterMaxDeliver)
+		tbl := map[string]string{}
+		rk, rv, tk, sz := putCompletedRecord(t, tbl, objID, tn, evID, at1, consumerkey.CompletedOutcomeAck)
+		writeValidCounts(t, tbl, objID, tn, 1, sz, at1)
+
+		// MAX_DELIVER DLQ move wrote ACK instead of MAX_DELIVER -> fails both WAL and live outcome check.
+		badMD := runCheck(t, Input{
+			ShardMap:      sm,
+			LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: tbl}},
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				sid: {mustEncodeEntry(t, 1, logentry.TableDelete{Key: activeKey(t, objID, tn, evID)}, logentry.TablePut{Key: dlqK, Value: dlqV}, logentry.TablePut{Key: rk, Value: rv}, logentry.TablePut{Key: tk})},
+			},
+			Objects: []ObjectConfig{{ID: objID, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: 1 << 20}},
+		})
+		if !hasViolation(badMD.Violations(), "EV-12", "want MAX_DELIVER") {
+			t.Fatalf("missing MAX_DELIVER outcome violation: %+v", badMD.Violations())
+		}
+
+		// Live outcome mismatch from ExpectedOutcomes.
+		badLiveOut := runCheck(t, Input{
+			ShardMap:         sm,
+			LayersByShard:    map[ids.ShardID]history.Model{sid: {Tables: tbl}},
+			ExpectedOutcomes: []ExpectedOutcome{{ObjectID: objID, Tenant: tn, EventID: evID, Outcome: consumerkey.CompletedOutcomeTerm, CommitLSN: 1, ShardID: sid}},
+		})
+		if !hasViolation(badLiveOut.Violations(), "EV-12", "live completed_event outcome is ACK, want TERM") {
+			t.Fatalf("missing live outcome mismatch: %+v", badLiveOut.Violations())
+		}
+
+		// Missing expected live record.
+		missingExp := runCheck(t, Input{
+			ShardMap:         sm,
+			LayersByShard:    map[ids.ShardID]history.Model{sid: {}},
+			ExpectedOutcomes: []ExpectedOutcome{{ObjectID: objID, Tenant: tn, EventID: evID, Outcome: consumerkey.CompletedOutcomeAck, CommitLSN: 1, ShardID: sid}},
+		})
+		if !hasViolation(missingExp.Violations(), "EV-12", "missing from live 0x26") {
+			t.Fatalf("missing live presence violation: %+v", missingExp.Violations())
+		}
+
+		// REDRIVE supersedes prior ExpectedOutcome.
+		redriven := runCheck(t, Input{
+			ShardMap:         sm,
+			LayersByShard:    map[ids.ShardID]history.Model{sid: {}},
+			ExpectedOutcomes: []ExpectedOutcome{{ObjectID: objID, Tenant: tn, EventID: evID, Outcome: consumerkey.CompletedOutcomeTerm, CommitLSN: 1, ShardID: sid}},
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				sid: {mustEncodeEntry(t, 2, logentry.TablePut{Key: activeKey(t, objID, tn, evID)})},
+			},
+		})
+		if len(redriven.Violations()) != 0 {
+			t.Fatalf("REDRIVE did not supersede prior settlement: %+v", redriven.Violations())
+		}
+
+		// Range delete clears prior ExpectedOutcome (with TRUNCATE cause).
+		cSp, _ := consumerkey.ConsumerStateSpan(objID, tn.Scope())
+		eSp, _ := consumerkey.CompletedEventSpan(objID, tn.Scope())
+		cleared := runCheck(t, Input{
+			ShardMap:         sm,
+			LayersByShard:    map[ids.ShardID]history.Model{sid: {}},
+			ExpectedOutcomes: []ExpectedOutcome{{ObjectID: objID, Tenant: tn, EventID: evID, Outcome: consumerkey.CompletedOutcomeAck, CommitLSN: 1, ShardID: sid}},
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				sid: {mustEncodeEntry(t, 2,
+					logentry.TableDeleteRange{Lower: cSp.Start, Upper: cSp.End},
+					logentry.TableDeleteRange{Lower: eSp.Start, Upper: eSp.End},
+				)},
+			},
+		})
+		if len(cleared.Violations()) != 0 {
+			t.Fatalf("range delete did not clear prior settlement: %+v", cleared.Violations())
+		}
+	})
 }
 
-func TestEV9ByteRecomputationStaleIndexAndTwoShardIsolation(t *testing.T) {
+func TestEV9AllStructuralAndMaxSizeRules(t *testing.T) {
 	sm := shardmap.Default()
 	tA, tB, sA, sB := twoShardTenants(sm)
 	const objID ids.ObjectID = 20
@@ -235,133 +506,129 @@ func TestEV9ByteRecomputationStaleIndexAndTwoShardIsolation(t *testing.T) {
 	ev2, _ := makeUUID(2)
 	at1 := ids.EpochMicros(10_000)
 
-	// Clean 2-shard identical-object layout passes with zero violations.
 	tblA := map[string]string{}
-	_, _, _, szA := putCompletedRecord(t, tblA, objID, tA, ev1, at1, consumerkey.CompletedOutcomeAck)
+	rkA, _, tkA, szA := putCompletedRecord(t, tblA, objID, tA, ev1, at1, consumerkey.CompletedOutcomeAck)
 	writeValidCounts(t, tblA, objID, tA, 1, szA, at1)
 
 	tblB := map[string]string{}
 	_, _, _, szB := putCompletedRecord(t, tblB, objID, tB, ev2, at1, consumerkey.CompletedOutcomeTerm)
 	writeValidCounts(t, tblB, objID, tB, 1, szB, at1)
 
-	cleanF := checkcore.NewFindings(nil, nil)
-	if err := Check(Input{
-		ShardMap: sm,
-		LayersByShard: map[ids.ShardID]history.Model{
-			sA: {Tables: tblA},
-			sB: {Tables: tblB},
-		},
-		Findings: cleanF,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if len(cleanF.Violations()) != 0 {
-		t.Fatalf("clean 2-shard layout violations = %+v, want none", cleanF.Violations())
+	// Clean 2-shard identical-object layout passes.
+	if f := runCheck(t, Input{ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sA: {Tables: tblA}, sB: {Tables: tblB}}}); len(f.Violations()) != 0 {
+		t.Fatalf("clean 2-shard layout violations = %+v, want none", f.Violations())
 	}
 
-	// Wrong 0x00 SizeBytes by +1 fails EV-9.
-	badBytesTbl := map[string]string{}
-	for k, v := range tblA {
-		badBytesTbl[k] = v
-	}
-	badShardCounts, err := consumerkey.EncodeCompletedCounts(consumerkey.CompletedCounts{
-		Count:             1,
-		SizeBytes:         szA + 1,
-		OldestCompletedAt: opt.Some(at1),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	badBytesTbl[string(consumerkey.CompletedShardCountsKey(objID))] = string(badShardCounts)
-	badF := checkcore.NewFindings(nil, nil)
-	if err := Check(Input{ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sA: {Tables: badBytesTbl}}, Findings: badF}); err != nil {
-		t.Fatal(err)
-	}
-	if !hasViolation(badF.Violations(), "EV-9", "0x00 counts mismatch") {
-		t.Fatalf("got violations %+v, want EV-9 0x00 counts mismatch", badF.Violations())
-	}
+	ckA, _ := consumerkey.CompletedCountsKey(objID, tA)
+	skA := consumerkey.CompletedShardCountsKey(objID)
+	akA, _ := consumerkey.CompletedBucketAgeKey(objID, at1, tA.Bucket())
+	bkA, _ := consumerkey.CompletedBucketByIDKey(objID, tA.Bucket())
+	otherTK, _ := consumerkey.CompletedByTimeKey(objID, tA, at1+500, ev1)
+	orphanTK, _ := consumerkey.CompletedByTimeKey(objID, tA, at1+900, ev2)
+	badVal, _ := consumerkey.EncodeCompletedCounts(consumerkey.CompletedCounts{Count: 1, SizeBytes: szA + 1, OldestCompletedAt: opt.Some(at1)})
+	stale10, _ := consumerkey.CompletedBucketAgeKey(objID, at1+123, 777)
+	stale11, _ := consumerkey.CompletedBucketByIDKey(objID, 777)
+	stale01, _ := consumerkey.CompletedCountsKey(objID, tB)
 
-	// Wrong 0x01 SizeBytes by +1 fails EV-9 independently of 0x00.
-	badTenantTbl := map[string]string{}
-	for k, v := range tblA {
-		badTenantTbl[k] = v
+	cases := []struct {
+		name   string
+		shard  ids.ShardID
+		mutate func(m map[string]string)
+		inv    string
+		substr string
+	}{
+		{"wrong 0x00 bytes", sA, func(m map[string]string) { m[string(skA)] = string(badVal) }, "EV-9", "0x00 counts mismatch"},
+		{"missing 0x00", sA, func(m map[string]string) { delete(m, string(skA)) }, "EV-9", "missing 0x00 counts"},
+		{"stale 0x00", sA, func(m map[string]string) { m[string(consumerkey.CompletedShardCountsKey(99))] = string(badVal) }, "EV-9", "stale 0x00 counts"},
+		{"wrong 0x01 bytes", sA, func(m map[string]string) { m[string(ckA)] = string(badVal) }, "EV-9", "0x01 counts mismatch"},
+		{"missing 0x01", sA, func(m map[string]string) { delete(m, string(ckA)) }, "EV-9", "missing 0x01 counts"},
+		{"stale 0x01", sA, func(m map[string]string) { m[string(stale01)] = string(badVal) }, "EV-9", "stale 0x01 counts"},
+		{"missing 0x03", sA, func(m map[string]string) { delete(m, string(tkA)) }, "EV-9", "without matching 0x03"},
+		{"0x03 time mismatch", sA, func(m map[string]string) { delete(m, string(tkA)); m[string(otherTK)] = "" }, "EV-9", "0x03 completed_at"},
+		{"duplicate 0x03", sA, func(m map[string]string) { m[string(otherTK)] = "" }, "EV-9", "stale duplicate 0x03"},
+		{"orphan 0x03", sA, func(m map[string]string) { m[string(orphanTK)] = "" }, "EV-9", "stale 0x03 key without 0x02"},
+		{"missing 0x10", sA, func(m map[string]string) { delete(m, string(akA)) }, "EV-9", "0x10 index"},
+		{"stale 0x10", sA, func(m map[string]string) { m[string(stale10)] = "" }, "EV-9", "stale 0x10 entry"},
+		{"missing 0x11", sA, func(m map[string]string) { delete(m, string(bkA)) }, "EV-9", "0x11 index"},
+		{"stale 0x11", sA, func(m map[string]string) { m[string(stale11)] = string(consumerkey.EncodeCompletedBucketOldestAt(at1)) }, "EV-9", "stale 0x11 entry"},
+		{"corrupt 0x11 tenant bytes", sA, func(m map[string]string) {
+			m[string(append(bytes.Clone(bkA), []byte("tenant-a")...))] = string(consumerkey.EncodeCompletedBucketOldestAt(at1))
+		}, "EV-9", "malformed completed_event key"},
+		{"meta shard key", shardmap.MetaID, func(m map[string]string) {}, "SH-1", "Meta shard"},
+		{"wrong shard key placement", sB, func(m map[string]string) {}, "SH-1", "is on shard"},
 	}
-	tCountsKey, err := consumerkey.CompletedCountsKey(objID, tA)
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := cloneMap(tblA)
+			tc.mutate(m)
+			f := runCheck(t, Input{ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{tc.shard: {Tables: m}}})
+			if !hasViolation(f.Violations(), tc.inv, tc.substr) {
+				t.Fatalf("got violations %+v, want %s containing %q", f.Violations(), tc.inv, tc.substr)
+			}
+		})
 	}
-	badTenantCounts, err := consumerkey.EncodeCompletedCounts(consumerkey.CompletedCounts{
-		Count:             1,
-		SizeBytes:         szA + 1,
-		OldestCompletedAt: opt.Some(at1),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	badTenantTbl[string(tCountsKey)] = string(badTenantCounts)
-	badTF := checkcore.NewFindings(nil, nil)
-	if err := Check(Input{ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sA: {Tables: badTenantTbl}}, Findings: badTF}); err != nil {
-		t.Fatal(err)
-	}
-	if !hasViolation(badTF.Violations(), "EV-9", "0x01 counts mismatch") {
-		t.Fatalf("got violations %+v, want EV-9 0x01 counts mismatch", badTF.Violations())
-	}
-
-	// Stale 0x03 key fails EV-9.
-	staleTbl := map[string]string{}
-	for k, v := range tblA {
-		staleTbl[k] = v
-	}
-	staleTK, err := consumerkey.CompletedByTimeKey(objID, tA, at1+500, ev1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	staleTbl[string(staleTK)] = ""
-	staleF := checkcore.NewFindings(nil, nil)
-	if err := Check(Input{ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sA: {Tables: staleTbl}}, Findings: staleF}); err != nil {
-		t.Fatal(err)
-	}
-	if !hasViolation(staleF.Violations(), "EV-9", "stale duplicate 0x03") {
-		t.Fatalf("got violations %+v, want EV-9 stale duplicate 0x03", staleF.Violations())
-	}
+	_ = rkA
 
 	// Cross-shard identical 0x02 key fails SH-1.
-	dupF := checkcore.NewFindings(nil, nil)
-	if err := Check(Input{
-		ShardMap: sm,
-		LayersByShard: map[ids.ShardID]history.Model{
-			sA: {Tables: tblA},
-			sB: {Tables: tblA},
-		},
-		Findings: dupF,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	dupF := runCheck(t, Input{ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sA: {Tables: tblA}, sB: {Tables: tblA}}})
 	if !hasViolation(dupF.Violations(), "SH-1", "appears on both") {
 		t.Fatalf("got violations %+v, want SH-1 cross-shard duplicate", dupF.Violations())
 	}
 
-	// Tenant bytes stuffed into 0x11 fail EV-9.
-	corrupt11 := map[string]string{}
-	for k, v := range tblA {
-		corrupt11[k] = v
+	// P14: live bytes over completed_max_size fails EV-9 when no ALTER/cap exemption exists.
+	overF := runCheck(t, Input{
+		ShardMap:      sm,
+		LayersByShard: map[ids.ShardID]history.Model{sA: {Tables: tblA}},
+		Objects:       []ObjectConfig{{ID: objID, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: szA - 1}},
+	})
+	if !hasViolation(overF.Violations(), "EV-9", "exceed completed_max_size") {
+		t.Fatalf("P14 missed EV-9 completed_max_size violation: %+v", overF.Violations())
 	}
-	bk, err := consumerkey.CompletedBucketByIDKey(objID, tA.Bucket())
+
+	// Downward ALTER exempts transient over-size bytes.
+	bigTbl := map[string]string{}
+	bigRK, err := consumerkey.CompletedRecordKey(objID, tA, ev1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	corrupt11[string(append(bytes.Clone(bk), []byte("tenant-a")...))] = string(consumerkey.EncodeCompletedBucketOldestAt(at1))
-	c11F := checkcore.NewFindings(nil, nil)
-	if err := Check(Input{ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sA: {Tables: corrupt11}}, Findings: c11F}); err != nil {
+	bigRV, err := consumerkey.EncodeCompletedRecord(consumerkey.CompletedRecord{
+		Seq: 1, CompletedAt: at1, Outcome: consumerkey.CompletedOutcomeAck, DeliverCount: 1,
+		LastError: opt.Some(strings.Repeat("x", 1<<20)),
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !hasViolation(c11F.Violations(), "EV-9", "malformed completed_event key") {
-		t.Fatalf("got violations %+v, want EV-9 malformed 0x11 key", c11F.Violations())
+	bigTK, err := consumerkey.CompletedByTimeKey(objID, tA, at1, ev1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigSZ, err := consumerkey.CompletedRecordBytes(bigRK, bigRV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigTbl[string(bigRK)] = string(bigRV)
+	bigTbl[string(bigTK)] = ""
+	writeValidCounts(t, bigTbl, objID, tA, 1, bigSZ, at1)
+
+	altF := runCheck(t, Input{
+		ShardMap:      sm,
+		LayersByShard: map[ids.ShardID]history.Model{sA: {Tables: bigTbl}},
+		Objects:       []ObjectConfig{{ID: objID, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: 2 << 20}},
+		CommitsByShard: map[ids.ShardID][]history.Commit{
+			sA: {
+				mustEncodeEntry(t, 1, logentry.TablePut{Key: bigRK, Value: bigRV}, logentry.TablePut{Key: bigTK}),
+				mustEncodeEntry(t, 2, descMut(t, objID, 9, 60_000_000, 1<<20)),
+			},
+		},
+	})
+	if hasViolation(altF.Violations(), "EV-9", "exceed completed_max_size") {
+		t.Fatalf("downward ALTER should exempt transient over-size: %+v", altF.Violations())
 	}
 }
 
-func TestEV11CausedByCrashTruncatedStreamAndOutbox(t *testing.T) {
+func TestEV11CausedByAllPathsAndProbes(t *testing.T) {
 	sm := shardmap.Default()
+	tA, _, sA, sB := twoShardTenants(sm)
 	tn := keyspace.ForTenant(testTenantType, "cb-tenant")
 	sid := sm.ShardForTenant(testTenantType, "cb-tenant")
 	ev1, s1 := makeUUID(1)
@@ -369,11 +636,9 @@ func TestEV11CausedByCrashTruncatedStreamAndOutbox(t *testing.T) {
 	_, sExt := makeUUID(3)
 	outID, _ := makeUUID(9)
 
-	// Crash-truncated history: InvokeRequestEvent exists, EndRequestEvent absent.
+	// Crash-truncated ExecuteTx history: InvokeRequestEvent exists, EndRequestEvent absent.
 	events := []history.Event{{
-		Index:  0,
-		Op:     0,
-		Worker: 0,
+		Index: 0, Op: 0, Worker: 0,
 		Kind: history.InvokeRequestEvent{Request: history.Request{
 			EntryPoint: history.EntryGRPC,
 			Tenant:     opt.Some("cb-tenant"),
@@ -391,119 +656,278 @@ func TestEV11CausedByCrashTruncatedStreamAndOutbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	makeStreamCommit := func(caused [][16]byte) history.Commit {
-		raw, err := logentry.EncodeStreamEvent(logentry.StreamEvent{
-			EventID:      outID,
-			Seq:          1,
-			HasTenant:    true,
-			TenantTypeID: testTenantType,
-			Tenant:       "cb-tenant",
-			CausedBy:     caused,
-			Payload:      logentry.NewEventBytes([]byte("p")),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return mustEncodeEntry(t, 5, logentry.StreamAppend{Stream: 1, Position: 1, Events: [][]byte{raw}})
+	makeStreamCommit := func(lsn logentry.LSN, caused [][16]byte) history.Commit {
+		return streamCommit(t, lsn, outID, caused)
 	}
-	makeOutboxCommit := func(caused [][16]byte) history.Commit {
+	makeOutboxCommit := func(lsn logentry.LSN, caused [][16]byte) history.Commit {
 		pk, err := outboxkey.OutboxPayloadKey(1, outboxkey.OutboxGroup{Src: tn, Dst: tn, Target: 1}, outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 1})
 		if err != nil {
 			t.Fatal(err)
 		}
 		pv, err := outboxkey.EncodeOutboxPayload(outboxkey.OutboxPayload{
-			EventID:         outID,
-			EmittedAtMicros: 100,
-			CatalogVersion:  1,
-			OriginShardID:   sid,
-			Columns:         []byte{1},
-			CausedBy:        caused,
+			EventID: outID, EmittedAtMicros: 100, CatalogVersion: 1, OriginShardID: sid, Columns: []byte{1}, CausedBy: caused,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		return mustEncodeEntry(t, 6, logentry.TablePut{Key: pk, Value: pv})
+		return mustEncodeEntry(t, lsn, logentry.TablePut{Key: pk, Value: pv})
 	}
 
-	// Clean ordered deduplicated [ev1, ev2] passes on crash-truncated op.
-	cleanF := checkcore.NewFindings(nil, nil)
-	if err := Check(Input{
-		ShardMap: sm,
+	if f := runCheck(t, Input{
+		ShardMap:       sm,
+		CommitsByShard: map[ids.ShardID][]history.Commit{sid: {makeStreamCommit(5, [][16]byte{ev1, ev2}), makeOutboxCommit(6, [][16]byte{ev1, ev2})}},
+		Ops:            ops,
+		CommitOps:      map[checkcore.CommitRef]int{{Shard: sid, LSN: 5}: 0, {Shard: sid, LSN: 6}: 0},
+	}); len(f.Violations()) != 0 {
+		t.Fatalf("clean crash-truncated caused_by violations = %+v, want none", f.Violations())
+	}
+
+	badF := runCheck(t, Input{
+		ShardMap:       sm,
+		CommitsByShard: map[ids.ShardID][]history.Commit{sid: {makeStreamCommit(5, [][16]byte{ev2}), makeOutboxCommit(6, [][16]byte{ev2, ev1})}},
+		Ops:            ops,
+		CommitOps:      map[checkcore.CommitRef]int{{Shard: sid, LSN: 5}: 0, {Shard: sid, LSN: 6}: 0},
+	})
+	if !hasViolation(badF.Violations(), "EV-11", "stream 1 event 0 has _caused_by") || !hasViolation(badF.Violations(), "EV-11", "outbox event") {
+		t.Fatalf("got violations %+v, want EV-11 stream and outbox mismatches", badF.Violations())
+	}
+
+	// P4: zero-settlement batch carrying spurious _caused_by fails EV-11.
+	p4Op := history.Op{ID: 0, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{CausalEmits: []history.CausalEmit{{Kind: history.CausalEmitStream, Target: "s"}}}}}
+	p4 := runCheck(t, Input{
+		ShardMap:       sm,
+		Ops:            []history.Op{p4Op},
+		CommitOps:      map[checkcore.CommitRef]int{{Shard: sid, LSN: 5}: 0},
+		CommitsByShard: map[ids.ShardID][]history.Commit{sid: {makeStreamCommit(5, [][16]byte{ev1})}},
+	})
+	if !hasViolation(p4.Violations(), "EV-11", "has _caused_by") {
+		t.Fatalf("P4 missed spurious _caused_by: %+v", p4.Violations())
+	}
+
+	// P6: Outbox source [ev1], destination StreamAppend [] on another shard fails EV-11.
+	p6Op := history.Op{ID: 0, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{
+		CausalSettlements: []history.CausalSettlement{{EventID: s1, Action: history.SettleAck}},
+		CausalEmits:       []history.CausalEmit{{Kind: history.CausalEmitOutbox, Target: "s"}},
+	}}}
+	p6 := runCheck(t, Input{
+		ShardMap:  sm,
+		Ops:       []history.Op{p6Op},
+		CommitOps: map[checkcore.CommitRef]int{{Shard: sA, LSN: 5}: 0},
 		CommitsByShard: map[ids.ShardID][]history.Commit{
-			sid: {makeStreamCommit([][16]byte{ev1, ev2}), makeOutboxCommit([][16]byte{ev1, ev2})},
+			sA: {makeStreamCommit(5, [][16]byte{ev1})},
+			sB: {makeStreamCommit(8, nil)},
 		},
-		Ops:       ops,
-		CommitOps: map[logentry.LSN]int{5: 0, 6: 0},
-		Findings:  cleanF,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if len(cleanF.Violations()) != 0 {
-		t.Fatalf("clean crash-truncated caused_by violations = %+v, want none", cleanF.Violations())
+	})
+	if !hasViolation(p6.Violations(), "EV-11", "destination stream") {
+		t.Fatalf("P6 missed Outbox destination _caused_by loss: %+v", p6.Violations())
 	}
 
-	// Missing first settlement [ev2] fails EV-11 on both Stream and Outbox.
-	badF := checkcore.NewFindings(nil, nil)
-	if err := Check(Input{
+	// P8: per-shard LSN 5 collision across two shards passes with CommitRef.
+	p8 := runCheck(t, Input{
 		ShardMap: sm,
+		Ops: []history.Op{
+			{ID: 0, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{CausalSettlements: []history.CausalSettlement{{EventID: s1, Action: history.SettleAck}}}}},
+			{ID: 1, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{CausalSettlements: []history.CausalSettlement{{EventID: s2, Action: history.SettleAck}}}}},
+		},
+		CommitOps: map[checkcore.CommitRef]int{{Shard: sA, LSN: 5}: 0, {Shard: sB, LSN: 5}: 1},
 		CommitsByShard: map[ids.ShardID][]history.Commit{
-			sid: {makeStreamCommit([][16]byte{ev2}), makeOutboxCommit([][16]byte{ev2, ev1})},
+			sA: {streamCommit(t, 5, ev1, [][16]byte{ev1})},
+			sB: {streamCommit(t, 5, ev2, [][16]byte{ev2})},
 		},
-		Ops:       ops,
-		CommitOps: map[logentry.LSN]int{5: 0, 6: 0},
-		Findings:  badF,
-	}); err != nil {
-		t.Fatal(err)
+	})
+	if len(p8.Violations()) != 0 {
+		t.Fatalf("P8 shard-qualified CommitRef collision failed: %+v", p8.Violations())
 	}
-	if !hasViolation(badF.Violations(), "EV-11", "stream 1 event 0 has _caused_by") {
-		t.Fatalf("got violations %+v, want EV-11 stream caused_by mismatch", badF.Violations())
-	}
-	if !hasViolation(badF.Violations(), "EV-11", "outbox event") {
-		t.Fatalf("got violations %+v, want EV-11 outbox caused_by mismatch", badF.Violations())
-	}
-}
 
-func TestSE8PurgedTenantBytesAndUnmodelledRead(t *testing.T) {
-	sm := shardmap.Default()
-	const tenantID = "purge-marker-xyz-99"
-	tn := keyspace.ForTenant(testTenantType, tenantID)
-	sid := sm.ShardForTenant(testTenantType, tenantID)
-	var raw [16]byte
-	binary.BigEndian.PutUint64(raw[8:], 77)
-
-	f := checkcore.NewFindings(nil, nil)
-	err := Check(Input{
-		ShardMap:      sm,
-		LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: map[string]string{}}},
-		PurgedTenants: []PurgedTenantSpec{{Tenant: tn, TenantID: tenantID, ShardID: sid, PurgeLSN: 4}},
-		CompactedRawBytes: map[ids.ShardID][]byte{
-			sid: []byte("leftover-" + tenantID + "-bytes"),
-		},
-		Reads: []CompletedReadCheck{{
-			Op: history.Op{
-				ID:      1,
-				Outcome: history.Fail,
-				Reason:  "PERMISSION_DENIED",
-			},
-			ObjectID: 1,
-			Tenant:   tn,
-			Allows:   true,
-			Modelled: false,
+	// Interactive Transaction StepEvent causal settlements verified.
+	txOps, err := history.Ops([]history.Event{
+		{Index: 0, Op: 0, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Body: history.TransactionRequest{}}}},
+		{Index: 1, Op: 0, Worker: 0, Kind: history.StepEvent{
+			Step:              history.Step{SQL: "ACK ON c1 'r1'"},
+			CausalSettlements: []history.CausalSettlement{{EventID: s1, Action: history.SettleAck}},
 		}},
-		Findings: f,
+		{Index: 2, Op: 0, Worker: 0, Kind: history.StepEvent{
+			Step:        history.Step{SQL: "EMIT INTO s1 (type, payload) VALUES ('t', x'01')"},
+			CausalEmits: []history.CausalEmit{{Kind: history.CausalEmitStream, Target: "s1"}},
+		}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !hasViolation(f.Violations(), "SE-8", tenantID) {
-		t.Fatalf("got violations %+v, want SE-8 raw tenant bytes", f.Violations())
+	txBad := runCheck(t, Input{
+		ShardMap:       sm,
+		Ops:            txOps,
+		CommitOps:      map[checkcore.CommitRef]int{{Shard: sA, LSN: 7}: 0},
+		CommitsByShard: map[ids.ShardID][]history.Commit{sA: {streamCommit(t, 7, outID, nil)}},
+	})
+	if !hasViolation(txBad.Violations(), "EV-11", "has _caused_by") {
+		t.Fatalf("interactive Transaction missed EV-11: %+v", txBad.Violations())
 	}
-	if hasViolation(f.Violations(), "AU-1", "") {
-		t.Fatalf("unmodelled completed_events() denial credited false AU-1 violation: %+v", f.Violations())
+
+	// Marker-based commit matching works when CommitOps is nil.
+	markerKey := append(keys.TableRow.Tag(), 1)
+	markerKey = binary.BigEndian.AppendUint64(markerKey, uint64(42)^uint64(1<<63))
+	rawEv, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: outID, Seq: 1, Payload: logentry.NewEventBytes([]byte("p"))})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := f.Scenes()[SceneCompletedEventsReadOK]; got != 0 {
-		t.Fatalf("unmodelled denied read credited %s=%d, want 0", SceneCompletedEventsReadOK, got)
+	mkF := runCheck(t, Input{
+		ShardMap: sm,
+		Ops:      txOps,
+		Markers:  map[int64]int{42: 0},
+		CommitsByShard: map[ids.ShardID][]history.Commit{
+			sA: {mustEncodeEntry(t, 9, logentry.TablePut{Key: markerKey, Value: []byte{1}}, logentry.StreamAppend{Stream: 1, Position: 1, Events: [][]byte{rawEv}})},
+		},
+	})
+	if !hasViolation(mkF.Violations(), "EV-11", "has _caused_by") {
+		t.Fatalf("marker matching missed EV-11: %+v", mkF.Violations())
 	}
-	_ = raw
+	_ = tA
+}
+
+func TestSE8PurgeReuseSubstringPrePurgeAndAllReadChecks(t *testing.T) {
+	sm := shardmap.Default()
+	const tid = "t1"
+	tn := keyspace.ForTenant(testTenantType, tid)
+	tnLong := keyspace.ForTenant(testTenantType, "t10")
+	sid := sm.ShardForTenant(testTenantType, tid)
+	const objID ids.ObjectID = 10
+	ev, evStr := makeUUID(1)
+	_, ghostStr := makeUUID(200)
+
+	// P9: tenant reused strictly after purge LSN passes SE-8.
+	tblReuse := map[string]string{}
+	rk, rv, tk, sz := putCompletedRecord(t, tblReuse, objID, tn, ev, 2_000_000, consumerkey.CompletedOutcomeAck)
+	writeValidCounts(t, tblReuse, objID, tn, 1, sz, 2_000_000)
+	p9 := runCheck(t, Input{
+		ShardMap:      sm,
+		LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: tblReuse}},
+		CommitsByShard: map[ids.ShardID][]history.Commit{
+			sid: {mustEncodeEntry(t, 7, logentry.TableDelete{Key: activeKey(t, objID, tn, ev)}, logentry.TablePut{Key: rk, Value: rv}, logentry.TablePut{Key: tk})},
+		},
+		Objects:       []ObjectConfig{{ID: objID, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: 1 << 20}},
+		PurgedTenants: []PurgedTenantSpec{{Tenant: tn, TenantID: tid, ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](3)}},
+	})
+	if len(p9.Violations()) != 0 {
+		t.Fatalf("P9 post-purge reuse false positive: %+v", p9.Violations())
+	}
+
+	// Pre-purge surviving live 0x26 key fails SE-8.
+	purgeLive := runCheck(t, Input{
+		ShardMap:      sm,
+		LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: tblReuse}},
+		PurgedTenants: []PurgedTenantSpec{{Tenant: tn, TenantID: tid, ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](9)}},
+	})
+	if !hasViolation(purgeLive.Violations(), "SE-8", "live completed_event key") {
+		t.Fatalf("missing SE-8 live key after purge: %+v", purgeLive.Violations())
+	}
+
+	// P9b: encoded tenant key bytes for "t10" do not trigger SE-8 for purged "t1".
+	partLong, err := checkcore.EncodedTenantKeyPart(tnLong)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partPurged, err := checkcore.EncodedTenantKeyPart(tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p9b := runCheck(t, Input{
+		ShardMap:          sm,
+		PurgedTenants:     []PurgedTenantSpec{{Tenant: tn, TenantID: tid, ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](3)}},
+		CompactedRawBytes: map[ids.ShardID][]byte{sid: append([]byte("hdr"), partLong...)},
+	})
+	if len(p9b.Violations()) != 0 {
+		t.Fatalf("P9b substring false positive: %+v", p9b.Violations())
+	}
+	rawHit := runCheck(t, Input{
+		ShardMap:          sm,
+		PurgedTenants:     []PurgedTenantSpec{{Tenant: tn, TenantID: tid, ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](3)}},
+		CompactedRawBytes: map[ids.ShardID][]byte{sid: append([]byte("hdr"), partPurged...)},
+	})
+	if !hasViolation(rawHit.Violations(), "SE-8", "encoded tenant key bytes") {
+		t.Fatalf("missing SE-8 encoded tenant key bytes violation: %+v", rawHit.Violations())
+	}
+
+	// P10: read ended strictly before purge op started passes SE-8.
+	purgeOp := history.Op{ID: 50, Invoked: 10, Ended: 12, Outcome: history.OK}
+	makeRead := func(evS, outS string, n int) CompletedReadCheck {
+		rows := make([][]history.Value, 0, n)
+		for range n {
+			rows = append(rows, []history.Value{history.UUIDValue(evS), history.StringValue(outS)})
+		}
+		return CompletedReadCheck{
+			ObjectID: objID,
+			Tenant:   tn,
+			Op: history.Op{
+				ID: 1, Invoked: 1, Ended: 2, Outcome: history.OK,
+				Response: &history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "_event_id"}, {Name: "_outcome"}}, Rows: rows}}},
+			},
+		}
+	}
+	p10 := runCheck(t, Input{
+		ShardMap:      sm,
+		Ops:           []history.Op{purgeOp},
+		Reads:         []CompletedReadCheck{makeRead(evStr, "ACK", 1)},
+		PurgedTenants: []PurgedTenantSpec{{Tenant: tn, TenantID: tid, ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](9), PurgeOp: opt.Some(50)}},
+	})
+	if len(p10.Violations()) != 0 {
+		t.Fatalf("P10 pre-purge read false positive: %+v", p10.Violations())
+	}
+
+	// P12: duplicate _event_id, wrong _outcome, and fabricated _event_id all fail EV-12 without crediting scene.
+	p12 := runCheck(t, Input{
+		ShardMap:      sm,
+		LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: tblReuse}},
+		Reads:         []CompletedReadCheck{makeRead(evStr, "TERM", 2), makeRead(ghostStr, "ACK", 1)},
+	})
+	if !hasViolation(p12.Violations(), "EV-12", "duplicate _event_id") ||
+		!hasViolation(p12.Violations(), "EV-12", "want ACK") ||
+		!hasViolation(p12.Violations(), "EV-12", "unknown or fabricated _event_id") {
+		t.Fatalf("P12 missed read output violations: %+v", p12.Violations())
+	}
+	if p12.Scenes()[SceneCompletedEventsReadOK] != 0 {
+		t.Fatalf("P12 credited completed_events_read_ok=%d, want 0", p12.Scenes()[SceneCompletedEventsReadOK])
+	}
+
+	// All remaining read checks (AU-1, TN-3, JWT cross-tenant, bad column, bad outcome, bad UUID, TN-1, SE-8).
+	jwtReq := &history.Request{JWTCredential: history.JWTCredential{Subject: opt.Some("u")}}
+	authObs := checkcore.AuthObservation{Credential: checkcore.CredentialIncarnation{BoundTenant: opt.Some(history.TenantRef{Type: "h_tenant", ID: tid})}}
+	readCases := []struct {
+		name   string
+		rc     CompletedReadCheck
+		inv    string
+		substr string
+	}{
+		{"modelled deny", CompletedReadCheck{Op: history.Op{ID: 1, Outcome: history.Fail, Reason: "PERMISSION_DENIED"}, Allows: true, Modelled: true}, "AU-1", "was denied"},
+		{"modelled allow", CompletedReadCheck{Op: history.Op{ID: 2, Outcome: history.OK, Response: &history.Response{}}, Allows: false, Modelled: true}, "TN-3", "unauthorized"},
+		{"jwt cross tenant", CompletedReadCheck{Op: history.Op{ID: 3, Outcome: history.OK, Request: jwtReq, Response: &history.Response{}}, CrossTenant: true, Auth: authObs}, "TN-3", "tenant-bound JWT"},
+		{"wrong column name", CompletedReadCheck{Op: history.Op{ID: 4, Outcome: history.OK, Response: &history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "bad"}, {Name: "_seq"}, {Name: "_completed_at"}, {Name: "_outcome"}, {Name: "_deliver_count"}, {Name: "_defer_count"}, {Name: "_redrive_count"}, {Name: "_last_error"}}}}}}}, "EV-12", "column 0"},
+		{"invalid outcome", makeRead(evStr, "BOGUS", 1), "EV-12", "invalid _outcome"},
+		{"invalid uuid", makeRead("not-a-uuid", "ACK", 1), "EV-12", "invalid _event_id"},
+		{"foreign tenant leak", CompletedReadCheck{ObjectID: objID, Tenant: tnLong, Op: history.Op{ID: 7, Outcome: history.OK, Response: &history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "_event_id"}, {Name: "_outcome"}}, Rows: [][]history.Value{{history.UUIDValue(evStr), history.StringValue("ACK")}}}}}}}, "TN-1", "foreign tenant"},
+		{"purged tenant event", CompletedReadCheck{ObjectID: objID, Tenant: tn, Op: history.Op{ID: 8, Invoked: 20, Ended: 21, Outcome: history.OK, Response: &history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "_event_id"}, {Name: "_outcome"}}, Rows: [][]history.Value{{history.UUIDValue(evStr), history.StringValue("ACK")}}}}}}}, "SE-8", "purged tenant event"},
+	}
+	for _, tc := range readCases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := runCheck(t, Input{
+				ShardMap:      sm,
+				Ops:           []history.Op{purgeOp},
+				LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: tblReuse}},
+				PurgedTenants: []PurgedTenantSpec{{Tenant: tn, TenantID: tid, ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](9), PurgeOp: opt.Some(50)}},
+				Reads:         []CompletedReadCheck{tc.rc},
+			})
+			if !hasViolation(f.Violations(), tc.inv, tc.substr) {
+				t.Fatalf("got violations %+v, want %s containing %q", f.Violations(), tc.inv, tc.substr)
+			}
+		})
+	}
+
+	// Unmodelled denial never credits AU-1 or scene.
+	unm := runCheck(t, Input{
+		ShardMap: sm,
+		Reads:    []CompletedReadCheck{{Op: history.Op{ID: 99, Outcome: history.Fail, Reason: "PERMISSION_DENIED"}, Allows: true, Modelled: false}},
+	})
+	if hasViolation(unm.Violations(), "AU-1", "") || unm.Scenes()[SceneCompletedEventsReadOK] != 0 {
+		t.Fatalf("unmodelled denial misbehaved: %+v scenes=%v", unm.Violations(), unm.Scenes())
+	}
 }

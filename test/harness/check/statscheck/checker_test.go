@@ -8,10 +8,12 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
@@ -44,6 +46,16 @@ func twoShardTenants(sm shardmap.Map) (tA, tB keyspace.Tenant, sA, sB ids.ShardI
 	panic("failed to find two tenants on distinct shards")
 }
 
+func runCheck(t *testing.T, in Input) *checkcore.Findings {
+	t.Helper()
+	f := checkcore.NewFindings(nil, nil)
+	in.Findings = f
+	if err := Check(in); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
 func hasViolation(vs []history.Violation, inv, substr string) bool {
 	for _, v := range vs {
 		if v.Invariant == inv && strings.Contains(v.Message, substr) {
@@ -53,11 +65,41 @@ func hasViolation(vs []history.Violation, inv, substr string) bool {
 	return false
 }
 
-func TestKillQueryLinearizabilityAndCrashTruncation(t *testing.T) {
-	// Op 0: OK + Changed=true -> forbidden.
-	// Op 1: QUERY_KILLED + committed -> forbidden.
-	// Op 2: crash-truncated (no EndRequestEvent -> Unknown) + Changed=true -> forbidden.
-	// Op 3: OK + Changed=false -> valid.
+func killEvent(idx, op, worker int, uuid string, changed bool) []history.Event {
+	return []history.Event{
+		{Index: idx, Op: op, Worker: worker, Kind: history.InvokeRequestEvent{Request: history.Request{
+			EntryPoint: history.EntryGRPC,
+			Body: history.ControlRequest{
+				SQL:            "KILL QUERY '" + uuid + "'",
+				KillTargetUUID: opt.Some(uuid),
+			},
+		}}},
+		{Index: idx + 1, Op: op, Worker: worker, Kind: history.EndRequestEvent{
+			Outcome: history.OK,
+			Control: opt.Some(history.ControlResult{Changed: opt.Some(changed)}),
+		}},
+	}
+}
+
+func TestSceneNamesReturnsFreshCopy(t *testing.T) {
+	s1 := SceneNames()
+	orig := s1[0]
+	s1[0] = "mutated"
+	if got := SceneNames()[0]; got != orig {
+		t.Fatalf("SceneNames()[0] mutated to %q, want %q", got, orig)
+	}
+}
+
+func TestKillQueryLinearizabilityAndProbes(t *testing.T) {
+	sm := shardmap.Default()
+	_, _, sA, sB := twoShardTenants(sm)
+
+	// Op 0: OK + committed + Changed=true -> violation.
+	// Op 1: QUERY_KILLED + committed + Changed=false -> violation.
+	// Op 2: crash-truncated Unknown + UNCOMMITTED + Changed=true -> VALID (S3!).
+	// Op 3: OK + Changed=false -> VALID.
+	// Op 4: Fail (CONFLICT) + committed + Changed=true -> violation (S2!).
+	// Op 5: Unknown + COMMITTED + Changed=true -> violation.
 	events := []history.Event{
 		{Index: 0, Op: 0, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Tag: opt.Some("t0"), Body: history.ExecuteTxRequest{}}}},
 		{Index: 1, Op: 0, Worker: 0, Kind: history.EndRequestEvent{Outcome: history.OK}},
@@ -66,47 +108,101 @@ func TestKillQueryLinearizabilityAndCrashTruncation(t *testing.T) {
 		{Index: 4, Op: 2, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Tag: opt.Some("t2"), Body: history.ExecuteTxRequest{}}}},
 		{Index: 5, Op: 3, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Tag: opt.Some("t3"), Body: history.ExecuteTxRequest{}}}},
 		{Index: 6, Op: 3, Worker: 0, Kind: history.EndRequestEvent{Outcome: history.OK}},
-		{Index: 7, Op: 4, Worker: 1, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, KillTargetUUID: opt.Some("uuid-0"), Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}}}}},
-		{Index: 8, Op: 4, Worker: 1, Kind: history.EndRequestEvent{Outcome: history.OK, ControlChanged: opt.Some(true)}},
-		{Index: 9, Op: 5, Worker: 1, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, KillTargetUUID: opt.Some("uuid-2"), Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}}}}},
-		{Index: 10, Op: 5, Worker: 1, Kind: history.EndRequestEvent{Outcome: history.OK, ControlChanged: opt.Some(true)}},
-		{Index: 11, Op: 6, Worker: 1, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, KillTargetUUID: opt.Some("uuid-3"), Body: history.QueryRequest{Step: history.Step{SQL: "SELECT 1"}}}}},
-		{Index: 12, Op: 6, Worker: 1, Kind: history.EndRequestEvent{Outcome: history.OK, ControlChanged: opt.Some(false)}},
+		{Index: 7, Op: 4, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Tag: opt.Some("t4"), Body: history.ExecuteTxRequest{}}}},
+		{Index: 8, Op: 4, Worker: 0, Kind: history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some(reasons.TxConflict.Reason())}},
+		{Index: 9, Op: 5, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Tag: opt.Some("t5"), Body: history.ExecuteTxRequest{}}}},
 	}
+	events = append(events, killEvent(10, 6, 1, "uuid-0", true)...)
+	events = append(events, killEvent(12, 7, 1, "uuid-2", true)...)
+	events = append(events, killEvent(14, 8, 1, "uuid-3", false)...)
+	events = append(events, killEvent(16, 9, 1, "uuid-4", true)...)
+	events = append(events, killEvent(18, 10, 1, "uuid-5", true)...)
 	ops, err := history.Ops(events)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := checkcore.NewFindings(nil, nil)
-	if err := Check(Input{
-		Ops:       ops,
-		CommitOps: map[logentry.LSN]int{10: 0, 11: 1, 12: 3},
-		KillAttempts: []KillAttempt{
-			{TargetOp: 0, TargetUUID: "uuid-0", KillOp: 4},
-			{TargetOp: 1, TargetUUID: "uuid-1", KillOp: 4, Changed: opt.Some(false)},
-			{TargetOp: 2, TargetUUID: "uuid-2", KillOp: 5},
-			{TargetOp: 3, TargetUUID: "uuid-3", KillOp: 6},
+	f := runCheck(t, Input{
+		ShardMap: sm,
+		Ops:      ops,
+		CommitOps: map[checkcore.CommitRef]int{
+			{Shard: sA, LSN: 10}: 0,
+			{Shard: sA, LSN: 11}: 1,
+			{Shard: sA, LSN: 12}: 3,
+			{Shard: sA, LSN: 13}: 4,
+			{Shard: sA, LSN: 14}: 5,
 		},
-		Findings: f,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if !hasViolation(f.Violations(), "TX-2", "Changed=true for committed operation 0") {
+		KillAttempts: []KillAttempt{
+			{TargetOp: 0, TargetUUID: "uuid-0", TargetTag: opt.Some("t0"), KillOp: 6},
+			{TargetOp: 1, TargetUUID: "uuid-1", KillOp: 6, Changed: opt.Some(false)},
+			{TargetOp: 2, TargetUUID: "uuid-2", KillOp: 7},
+			{TargetOp: 3, TargetUUID: "uuid-3", KillOp: 8},
+			{TargetOp: 4, TargetUUID: "uuid-4", KillOp: 9},
+			{TargetOp: 5, TargetUUID: "uuid-5", KillOp: 10},
+		},
+	})
+	if !hasViolation(f.Violations(), "TX-2", "committed operation 0") {
 		t.Errorf("missing OK + Changed=true violation: %+v", f.Violations())
 	}
 	if !hasViolation(f.Violations(), "TX-2", "operation 1 (query uuid-1) returned QUERY_KILLED but committed") {
 		t.Errorf("missing QUERY_KILLED committed violation: %+v", f.Violations())
 	}
-	if !hasViolation(f.Violations(), "TX-2", "operation 2 (query uuid-2) with Unknown outcome") {
-		t.Errorf("missing crash-truncated Unknown + Changed=true violation: %+v", f.Violations())
+	if hasViolation(f.Violations(), "TX-2", "operation 2") {
+		t.Errorf("S3 uncommitted Unknown + Changed=true should be valid: %+v", f.Violations())
 	}
 	if hasViolation(f.Violations(), "TX-2", "operation 3") {
 		t.Errorf("unexpected violation on clean op 3: %+v", f.Violations())
+	}
+	if !hasViolation(f.Violations(), "TX-2", "committed operation 4") {
+		t.Errorf("S2 Fail + committed + Changed=true missed: %+v", f.Violations())
+	}
+	if !hasViolation(f.Violations(), "TX-2", "committed operation 5") {
+		t.Errorf("committed Unknown + Changed=true missed: %+v", f.Violations())
+	}
+
+	// S1: ControlRequest.KillTargetUUID in Ops only (no KillAttempts) fails TX-2 when Changed=true.
+	s1Ops, err := history.Ops(append([]history.Event{
+		{Index: 0, Op: 0, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Tag: opt.Some("t0"), Body: history.ExecuteTxRequest{}}}},
+		{Index: 1, Op: 0, Worker: 0, Kind: history.EndRequestEvent{Outcome: history.OK}},
+	}, killEvent(2, 1, 1, "u1", true)...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1 := runCheck(t, Input{Ops: s1Ops, CommitOps: map[checkcore.CommitRef]int{{Shard: sA, LSN: 5}: 0}})
+	if !hasViolation(s1.Violations(), "TX-2", "unmatched target UUID") {
+		t.Fatalf("S1 missed Ops-only KillTargetUUID: %+v", s1.Violations())
+	}
+
+	// Direct Ops correlation via system.queries id->tag->op also catches TX-2.
+	corrEvents := []history.Event{
+		{Index: 0, Op: 0, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Tag: opt.Some("target.tag"), Body: history.ExecuteTxRequest{}}}},
+		{Index: 1, Op: 0, Worker: 0, Kind: history.EndRequestEvent{Outcome: history.OK}},
+		{Index: 2, Op: 1, Worker: 1, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Body: history.QueryRequest{Step: history.Step{SQL: "SELECT id, tag FROM system.queries"}}}}},
+		{Index: 3, Op: 1, Worker: 1, Kind: history.EndRequestEvent{Outcome: history.OK, Response: opt.Some(history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "id"}, {Name: "tag"}}, Rows: [][]history.Value{{history.UUIDValue("q-live"), history.StringValue("target.tag")}}}}})}},
+	}
+	corrEvents = append(corrEvents, killEvent(4, 2, 1, "q-live", true)...)
+	corrOps, err := history.Ops(corrEvents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrF := runCheck(t, Input{Ops: corrOps, CommitOps: map[checkcore.CommitRef]int{{Shard: sA, LSN: 5}: 0}})
+	if !hasViolation(corrF.Violations(), "TX-2", "committed operation 0") {
+		t.Fatalf("missing correlated Ops KillTargetUUID TX-2: %+v", corrF.Violations())
+	}
+
+	// Shard-qualified TargetCommit: {sB, 5} does not taint uncommitted op on sA.
+	crossF := runCheck(t, Input{
+		Ops:          s1Ops,
+		CommitOps:    map[checkcore.CommitRef]int{{Shard: sB, LSN: 5}: 99},
+		KillAttempts: []KillAttempt{{TargetOp: 0, TargetUUID: "u1", KillOp: 1, TargetOutcome: opt.Some(history.Unknown), Changed: opt.Some(true)}},
+	})
+	if len(crossF.Violations()) != 0 {
+		t.Fatalf("unrelated shard commit falsely tainted KillAttempt: %+v", crossF.Violations())
 	}
 }
 
 func TestDrainedQueriesAndCatalogVersionStability(t *testing.T) {
 	sm := shardmap.Default()
+	_, _, sA, _ := twoShardTenants(sm)
 	p0 := ids.StatsPeriodStartOf(ids.EpochMicros(1_700_000_000_000_000))
 	sk, err := keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsTenantlessRow{PeriodStart: p0})
 	if err != nil {
@@ -114,21 +210,45 @@ func TestDrainedQueriesAndCatalogVersionStability(t *testing.T) {
 	}
 	sv := keyspace.EncodeTenantStatsValue(keyspace.TenantStatsValue{QueryCount: 1})
 
-	f := checkcore.NewFindings(nil, nil)
-	err = Check(Input{
+	// 0x26 completed_event only commit advancing CatalogVersion fails C-H7.
+	evID := [16]byte{1}
+	ck, err := consumerkey.CompletedRecordKey(10, keyspace.NoTenant(), evID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// S8: catalog descriptor put + stats put in same entry fails C-H7.
+	c := catalog.NewConsumer(9, "public", "c")
+	c.ID = 10
+	c.Start = catalog.StartEarliest{}
+	c.MaxInflight = opt.Some[uint64](8)
+	c.AckWait = 30_000_000
+	c.MaxDeliver = 3
+	c.RetryDelayMin = 1_000_000
+	c.RetryDelayMax = 2_000_000
+	descBytes, err := catalog.EncodeDescriptor(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := runCheck(t, Input{
 		ShardMap: sm,
 		CommitsByShard: map[ids.ShardID][]history.Commit{
 			shardmap.GlobalID: {
 				mustEncodeEntry(t, 1, 1),
 				mustEncodeEntry(t, 2, 2, logentry.TablePut{Key: sk, Value: sv}),
+				mustEncodeEntry(t, 3, 3, logentry.TablePut{Key: ck, Value: []byte{1}}),
+			},
+			sA: {
+				mustEncodeEntry(t, 1, 1),
+				mustEncodeEntry(t, 2, 2, logentry.TablePut{Key: sk, Value: sv}, logentry.TablePut{Key: catalog.DescriptorKey(10), Value: descBytes}),
 			},
 		},
 		DrainedQueries: []DrainedQueriesCheck{
 			{
 				SelfQueryTag: opt.Some("drain.obs"),
 				Op: history.Op{
-					ID:      9,
-					Outcome: history.OK,
+					ID: 9, Outcome: history.OK,
 					Response: &history.Response{Results: []history.StepResult{{
 						Columns: []history.Column{{Name: "id"}, {Name: "tag"}, {Name: "statement"}},
 						Rows: [][]history.Value{
@@ -138,149 +258,220 @@ func TestDrainedQueriesAndCatalogVersionStability(t *testing.T) {
 					}}},
 				},
 			},
+			// S9: failed post-drain probe reports OP-3 violation.
+			{Op: history.Op{ID: 10, Outcome: history.Fail, Reason: "INTERNAL"}},
 		},
-		Findings: f,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	if !hasViolation(f.Violations(), "OP-3", "leaked row 1") {
 		t.Errorf("got violations %+v, want leaked system.queries row", f.Violations())
 	}
-	if !hasViolation(f.Violations(), "C-H7", "advanced CatalogVersion") {
-		t.Errorf("got violations %+v, want C-H7 CatalogVersion advancement", f.Violations())
+	if !hasViolation(f.Violations(), "OP-3", "probe operation 10 failed") {
+		t.Errorf("S9 missed failed post-drain probe: %+v", f.Violations())
+	}
+	if !hasViolation(f.Violations(), "C-H7", "LSN 2 advanced CatalogVersion") {
+		t.Errorf("got violations %+v, want C-H7 stats advancement", f.Violations())
+	}
+	if !hasViolation(f.Violations(), "C-H7", "LSN 3 advanced CatalogVersion") {
+		t.Errorf("got violations %+v, want C-H7 0x26-only advancement", f.Violations())
+	}
+	if !hasViolation(f.Violations(), "C-H7", "mixed catalog change with stats/completed_event put") {
+		t.Errorf("S8 missed mixed catalog+stats put: %+v", f.Violations())
 	}
 }
 
-func TestStatsStructureGlobalNoOtherCutoffAndTwoShardIsolation(t *testing.T) {
+func TestStatsStructureAllLayersAndShardRules(t *testing.T) {
 	sm := shardmap.Default()
 	tA, tB, sA, sB := twoShardTenants(sm)
 	pOld := ids.StatsPeriodStartOf(ids.EpochMicros(1_700_000_000_000_000))
 	pNew := pOld + ids.StatsPeriodStart(ids.StatsPeriodMicros)
 
-	otherKey, err := keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsOtherRow{PeriodStart: pNew})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cutVal, err := keyspace.EncodeStatsPeriodValue(pNew)
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldStmtKey, err := keyspace.EncodeStatementStatsKey(keyspace.StatementStatsKey{
-		PeriodStart: pOld,
-		Row:         keyspace.StatementStatsOther{},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldStmtVal, err := keyspace.EncodeStatementStatsValue(keyspace.StatementStatsValue{ExecutionCount: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	tnKeyA, err := keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsTenantRow{Tenant: tA, PeriodStart: pNew})
-	if err != nil {
-		t.Fatal(err)
-	}
-	tnKeyB, err := keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsTenantRow{Tenant: tB, PeriodStart: pNew})
-	if err != nil {
-		t.Fatal(err)
-	}
+	otherKey, _ := keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsOtherRow{PeriodStart: pNew})
+	tenantlessKey, _ := keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsTenantlessRow{PeriodStart: pNew})
+	cutVal, _ := keyspace.EncodeStatsPeriodValue(pNew)
+	oldStmtKey, _ := keyspace.EncodeStatementStatsKey(keyspace.StatementStatsKey{PeriodStart: pOld, Row: keyspace.StatementStatsOther{}})
+	oldStmtVal, _ := keyspace.EncodeStatementStatsValue(keyspace.StatementStatsValue{ExecutionCount: 1})
+	oldTenantKey, _ := keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsTenantRow{Tenant: tA, PeriodStart: pOld})
+	tnKeyA, _ := keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsTenantRow{Tenant: tA, PeriodStart: pNew})
+	tnKeyB, _ := keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsTenantRow{Tenant: tB, PeriodStart: pNew})
 	val80 := keyspace.EncodeTenantStatsValue(keyspace.TenantStatsValue{TxCommitCount: 1})
 
-	// Clean 2-shard identical-period layout passes.
-	cleanF := checkcore.NewFindings(nil, nil)
-	if err := Check(Input{
-		ShardMap: sm,
-		LayersByShard: map[ids.ShardID]history.Model{
-			sA: {Tables: map[string]string{string(tnKeyA): string(val80)}},
-			sB: {Tables: map[string]string{string(tnKeyB): string(val80)}},
-		},
-		Findings: cleanF,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if len(cleanF.Violations()) != 0 {
-		t.Fatalf("clean 2-shard tenant_stats violations = %+v, want none", cleanF.Violations())
+	// Clean 2-shard layout passes.
+	if f := runCheck(t, Input{ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{
+		sA: {Tables: map[string]string{string(tnKeyA): string(val80)}},
+		sB: {Tables: map[string]string{string(tnKeyB): string(val80)}},
+	}}); len(f.Violations()) != 0 {
+		t.Fatalf("clean 2-shard tenant_stats violations = %+v, want none", f.Violations())
 	}
 
-	// Global is_other, cutoff violation, and cross-shard duplicate tenant row all fail.
-	badF := checkcore.NewFindings(nil, nil)
-	if err := Check(Input{
-		ShardMap: sm,
-		LayersByShard: map[ids.ShardID]history.Model{
-			shardmap.GlobalID: {Tables: map[string]string{
-				string(otherKey): string(val80),
-				string(keyspace.StatementStatsMinVisiblePeriodKey()): string(cutVal),
-				string(oldStmtKey): string(oldStmtVal),
-			}},
+	cases := []struct {
+		name   string
+		layers map[ids.ShardID]history.Model
+		inv    string
+		substr string
+	}{
+		{"global is_other", map[ids.ShardID]history.Model{shardmap.GlobalID: {Tables: map[string]string{string(otherKey): string(val80)}}}, "SH-1", "is_other row"},
+		{"stmt cutoff", map[ids.ShardID]history.Model{shardmap.GlobalID: {Tables: map[string]string{string(keyspace.StatementStatsMinVisiblePeriodKey()): string(cutVal), string(oldStmtKey): string(oldStmtVal)}}}, "OP-3", "statement_stats row at period"},
+		{"tenant cutoff", map[ids.ShardID]history.Model{sA: {Tables: map[string]string{string(keyspace.TenantStatsMinVisiblePeriodKey()): string(cutVal), string(oldTenantKey): string(val80)}}}, "OP-3", "tenant_stats row at period"},
+		{"tenantless on wrong shard", map[ids.ShardID]history.Model{sA: {Tables: map[string]string{string(tenantlessKey): string(val80)}}}, "SH-1", "tenantless tenant_stats key"},
+		{"tenant row on wrong shard", map[ids.ShardID]history.Model{sB: {Tables: map[string]string{string(tnKeyA): string(val80)}}}, "SH-1", "is on shard"},
+		{"meta shard 0x25", map[ids.ShardID]history.Model{shardmap.MetaID: {Tables: map[string]string{string(tnKeyA): string(val80)}}}, "SH-1", "Meta shard"},
+		{"invalid 0x07 value", map[ids.ShardID]history.Model{shardmap.GlobalID: {Tables: map[string]string{string(oldStmtKey): "x"}}}, "OP-3", "statement_stats key"},
+		{"invalid 0x25 value", map[ids.ShardID]history.Model{sA: {Tables: map[string]string{string(tnKeyA): "x"}}}, "OP-3", "tenant_stats key"},
+		{"duplicate tenant row across shards", map[ids.ShardID]history.Model{
 			sA: {Tables: map[string]string{string(tnKeyA): string(val80)}},
 			sB: {Tables: map[string]string{string(tnKeyA): string(val80)}},
-		},
-		Findings: badF,
-	}); err != nil {
-		t.Fatal(err)
+		}, "SH-1", "appears on both"},
 	}
-	if !hasViolation(badF.Violations(), "SH-1", "is_other row") {
-		t.Errorf("missing Global no-is_other violation: %+v", badF.Violations())
-	}
-	if !hasViolation(badF.Violations(), "OP-3", "below minVisiblePeriod cutoff") {
-		t.Errorf("missing minVisiblePeriod violation: %+v", badF.Violations())
-	}
-	if !hasViolation(badF.Violations(), "SH-1", "appears on both") {
-		t.Errorf("missing SH-1 duplicate tenant_stats row violation: %+v", badF.Violations())
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := runCheck(t, Input{ShardMap: sm, LayersByShard: tc.layers})
+			if !hasViolation(f.Violations(), tc.inv, tc.substr) {
+				t.Fatalf("got violations %+v, want %s containing %q", f.Violations(), tc.inv, tc.substr)
+			}
+		})
 	}
 }
 
-func TestTN2PurgeNonRevivalSE8ErasureAndUnmodelledRead(t *testing.T) {
+func TestTN2PurgeProbesSE8AndAllReadChecks(t *testing.T) {
 	sm := shardmap.Default()
-	const tid = "purged-stat-tenant-42"
+	const tid = "t1"
 	tn := keyspace.ForTenant(testTenantType, tid)
+	tnLong := keyspace.ForTenant(testTenantType, "t10")
 	sid := sm.ShardForTenant(testTenantType, tid)
-	p0 := ids.StatsPeriodStartOf(ids.EpochMicros(1_700_000_000_000_000))
+	pOld := ids.StatsPeriodStartOf(ids.EpochMicros(1_699_000_000_000_000))
 	sp, err := keyspace.TenantStatsSpan(tn.Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
-	rk, err := keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsTenantRow{Tenant: tn, PeriodStart: p0})
+	rk, err := keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsTenantRow{Tenant: tn, PeriodStart: pOld})
 	if err != nil {
 		t.Fatal(err)
 	}
 	rv := keyspace.EncodeTenantStatsValue(keyspace.TenantStatsValue{QueryCount: 3})
+	delRange := logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End}
 
-	f := checkcore.NewFindings(nil, nil)
-	if err := Check(Input{
-		ShardMap:      sm,
-		LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(rk): string(rv)}}},
+	// S4: absent PurgeLSN derived from WAL range delete; legal flush at LSN 2 before purge at LSN 5 passes.
+	s4 := runCheck(t, Input{
+		ShardMap: sm,
 		CommitsByShard: map[ids.ShardID][]history.Commit{
-			sid: {
-				mustEncodeEntry(t, 5, 1, logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End}),
-				mustEncodeEntry(t, 6, 1, logentry.TablePut{Key: rk, Value: rv}),
-			},
+			sid: {mustEncodeEntry(t, 2, 1, logentry.TablePut{Key: rk, Value: rv}), mustEncodeEntry(t, 5, 1, delRange)},
 		},
-		PurgedTenants: []PurgedTenant{{Tenant: tn, TenantID: tid, ShardID: sid, PurgeLSN: 5}},
-		CompactedRawBytes: map[ids.ShardID][]byte{
-			sid: []byte("sst-block-" + tid),
+		PurgedTenants: []PurgedTenant{{Tenant: tn, TenantID: tid, ShardID: sid}},
+	})
+	if len(s4.Violations()) != 0 {
+		t.Fatalf("S4 absent PurgeLSN false positive: %+v", s4.Violations())
+	}
+
+	// S5: after rewrite at LSN 7, pre-purge period row fails TN-2 in BOTH WAL and Layers.
+	s5 := runCheck(t, Input{
+		ShardMap: sm,
+		CommitsByShard: map[ids.ShardID][]history.Commit{
+			sid: {mustEncodeEntry(t, 5, 1, delRange), mustEncodeEntry(t, 8, 1, logentry.TablePut{Key: rk, Value: rv})},
 		},
+		LayersByShard:       map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(rk): string(rv)}}},
+		PurgedTenants:       []PurgedTenant{{Tenant: tn, TenantID: tid, ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](5)}},
+		RewrittenAfterPurge: map[keyspace.Tenant]logentry.LSN{tn: 7},
+	})
+	if !hasViolation(s5.Violations(), "TN-2", "wrote pre-purge period") || !hasViolation(s5.Violations(), "TN-2", "still has pre-purge period") {
+		t.Fatalf("S5 missed pre-purge period revival after rewrite: %+v", s5.Violations())
+	}
+
+	// S6: revival at LSN 10 between purges at LSN 5 and LSN 20 fails TN-2.
+	s6 := runCheck(t, Input{
+		ShardMap: sm,
+		CommitsByShard: map[ids.ShardID][]history.Commit{
+			sid: {mustEncodeEntry(t, 5, 1, delRange), mustEncodeEntry(t, 10, 1, logentry.TablePut{Key: rk, Value: rv}), mustEncodeEntry(t, 20, 1, delRange)},
+		},
+		PurgedTenants: []PurgedTenant{{Tenant: tn, TenantID: tid, ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](20)}},
+	})
+	if !hasViolation(s6.Violations(), "TN-2", "revived at LSN 10") {
+		t.Fatalf("S6 missed revival between purges: %+v", s6.Violations())
+	}
+
+	// Live surviving 0x25 key after purge fails TN-2; encoded tenant key bytes check avoids t1/t10 collision.
+	partLong, _ := checkcore.EncodedTenantKeyPart(tnLong)
+	partPurged, _ := checkcore.EncodedTenantKeyPart(tn)
+	se8 := runCheck(t, Input{
+		ShardMap:          sm,
+		LayersByShard:     map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(rk): string(rv)}}},
+		PurgedTenants:     []PurgedTenant{{Tenant: tn, TenantID: tid, ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](5)}},
+		CompactedRawBytes: map[ids.ShardID][]byte{sid: append([]byte("sst"), partPurged...)},
+	})
+	if !hasViolation(se8.Violations(), "TN-2", "live tenant_stats key") || !hasViolation(se8.Violations(), "SE-8", "encoded tenant key bytes") {
+		t.Fatalf("missing TN-2 live / SE-8 raw violation: %+v", se8.Violations())
+	}
+	noSub := runCheck(t, Input{
+		ShardMap:          sm,
+		PurgedTenants:     []PurgedTenant{{Tenant: tn, TenantID: tid, ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](5)}},
+		CompactedRawBytes: map[ids.ShardID][]byte{sid: append([]byte("sst"), partLong...)},
+	})
+	if len(noSub.Violations()) != 0 {
+		t.Fatalf("t10 bytes falsely triggered SE-8 for purged t1: %+v", noSub.Violations())
+	}
+
+	// S7: read ended strictly before purge op passes TN-2.
+	purgeOp := history.Op{ID: 50, Invoked: 10, Ended: 12, Outcome: history.OK}
+	s7 := runCheck(t, Input{
+		ShardMap:      sm,
+		Ops:           []history.Op{purgeOp},
+		PurgedTenants: []PurgedTenant{{Tenant: tn, TenantID: tid, ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](9), PurgeOp: opt.Some(50)}},
 		Reads: []StatsReadCheck{{
-			Op:       history.Op{ID: 7, Outcome: history.Fail, Reason: reasons.PermissionDenied.Reason()},
-			View:     StatsViewTenantStats,
-			Allows:   true,
-			Modelled: false,
+			View:        StatsViewTenantStats,
+			CrossTenant: true,
+			Op: history.Op{
+				ID: 1, Invoked: 1, Ended: 2, Outcome: history.OK,
+				Response: &history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "tenant"}}, Rows: [][]history.Value{{history.StringValue(tid)}}}}},
+			},
 		}},
-		Findings: f,
-	}); err != nil {
-		t.Fatal(err)
+	})
+	if len(s7.Violations()) != 0 {
+		t.Fatalf("S7 pre-purge read false positive: %+v", s7.Violations())
 	}
-	if !hasViolation(f.Violations(), "TN-2", "revived at LSN 6") {
-		t.Errorf("missing TN-2 revival violation: %+v", f.Violations())
+
+	// S14 + all remaining stats read checks.
+	jwtReq := &history.Request{JWTCredential: history.JWTCredential{Subject: opt.Some("u")}}
+	authObs := checkcore.AuthObservation{Credential: checkcore.CredentialIncarnation{BoundTenant: opt.Some(history.TenantRef{Type: "h_tenant", ID: tid})}}
+	badCols := make([]history.Column, len(queriesColumns))
+	for i, c := range queriesColumns {
+		badCols[i] = history.Column{Name: c}
 	}
-	if !hasViolation(f.Violations(), "SE-8", tid) {
-		t.Errorf("missing SE-8 raw byte violation: %+v", f.Violations())
+	badCols[0].Name = "wrong"
+
+	readCases := []struct {
+		name   string
+		rc     StatsReadCheck
+		inv    string
+		substr string
+	}{
+		{"modelled deny", StatsReadCheck{Op: history.Op{ID: 1, Outcome: history.Fail, Reason: reasons.PermissionDenied.Reason()}, View: StatsViewQueries, Allows: true, Modelled: true}, "AU-1", "was denied"},
+		{"modelled allow", StatsReadCheck{Op: history.Op{ID: 2, Outcome: history.OK}, View: StatsViewQueries, Allows: false, Modelled: true}, "TN-3", "unauthorized"},
+		{"jwt cross tenant read", StatsReadCheck{Op: history.Op{ID: 3, Outcome: history.OK, Request: jwtReq}, View: StatsViewTenantStats, CrossTenant: true, Auth: authObs}, "TN-3", "CROSS TENANT"},
+		{"S14 jwt kill query", StatsReadCheck{Op: history.Op{ID: 4, Outcome: history.OK, Request: jwtReq}, View: StatsViewKillQuery, Auth: authObs}, "TN-3", "KILL QUERY"},
+		{"wrong column name", StatsReadCheck{Op: history.Op{ID: 5, Outcome: history.OK, Response: &history.Response{Results: []history.StepResult{{Columns: badCols}}}}, View: StatsViewQueries}, "OP-3", "column 0"},
+		{"purged tenant returned", StatsReadCheck{Op: history.Op{ID: 6, Invoked: 20, Ended: 21, Outcome: history.OK, Response: &history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "tenant"}}, Rows: [][]history.Value{{history.StringValue(tid)}}}}}}, View: StatsViewTenantStats, CrossTenant: true}, "TN-2", "purged tenant"},
+		{"foreign tenant leak", StatsReadCheck{Op: history.Op{ID: 7, Outcome: history.OK, Response: &history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "tenant"}}, Rows: [][]history.Value{{history.StringValue("other")}}}}}}, View: StatsViewTenantStats, HasTenant: true, Tenant: tn}, "TN-1", "foreign tenant"},
+		{"is_other exposed to tenant", StatsReadCheck{Op: history.Op{ID: 8, Outcome: history.OK, Response: &history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "tenant"}, {Name: "is_other"}}, Rows: [][]history.Value{{history.NullValue(), history.BoolValue(true)}}}}}}, View: StatsViewTenantStats, HasTenant: true, Tenant: tn}, "TN-1", "is_other row"},
 	}
-	if hasViolation(f.Violations(), "AU-1", "") {
-		t.Errorf("unmodelled denial credited false AU-1 violation: %+v", f.Violations())
+	for _, tc := range readCases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := runCheck(t, Input{
+				ShardMap:      sm,
+				Ops:           []history.Op{purgeOp},
+				PurgedTenants: []PurgedTenant{{Tenant: tn, TenantID: tid, ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](9), PurgeOp: opt.Some(50)}},
+				Reads:         []StatsReadCheck{tc.rc},
+			})
+			if !hasViolation(f.Violations(), tc.inv, tc.substr) {
+				t.Fatalf("got violations %+v, want %s containing %q", f.Violations(), tc.inv, tc.substr)
+			}
+		})
 	}
-	if got := f.Scenes()[SceneStatsReadOK]; got != 0 {
-		t.Errorf("unmodelled denied read credited %s=%d, want 0", SceneStatsReadOK, got)
+
+	// Unmodelled denial never credits AU-1 or scene.
+	unm := runCheck(t, Input{
+		ShardMap: sm,
+		Reads:    []StatsReadCheck{{Op: history.Op{ID: 99, Outcome: history.Fail, Reason: reasons.PermissionDenied.Reason()}, View: StatsViewTenantStats, Allows: true, Modelled: false}},
+	})
+	if hasViolation(unm.Violations(), "AU-1", "") || unm.Scenes()[SceneStatsReadOK] != 0 {
+		t.Fatalf("unmodelled denial misbehaved: %+v scenes=%v", unm.Violations(), unm.Scenes())
 	}
 }

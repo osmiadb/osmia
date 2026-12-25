@@ -85,6 +85,9 @@ func TestJobRetentionWallClockBackgroundPauseAndLeaderMetrics(t *testing.T) {
 		n.o.Executor.RunUntilQuiet()
 
 		// Pause job 2 (PAUSED) so it stays unfinished past 14 days.
+		// Hold background tasks so the runner cannot finish the empty-table
+		// job before PAUSE JOB runs.
+		resume := pauseBackgroundTasks(n.o.Executor)
 		sj2, _, err := p.StartJob(t.Context(), queryprocessor.StartJobRequest{
 			SQL: "START JOB ALTER TABLE ret_b ADD INDEX (k)",
 			Cap: internalcap.MintLoopbackJob(),
@@ -99,6 +102,7 @@ func TestJobRetentionWallClockBackgroundPauseAndLeaderMetrics(t *testing.T) {
 		if _, err := p.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB '"+j2.String()+"'", nil, internalcap.MintLoopbackJob()); err != nil {
 			t.Fatal(err)
 		}
+		resume()
 		n.o.Executor.RunUntilQuiet()
 
 		scrape := func() string {

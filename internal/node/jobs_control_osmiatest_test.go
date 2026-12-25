@@ -131,6 +131,9 @@ func TestSharedTableAddIndexKillAddIndex(t *testing.T) {
 		mustRun(t, p, tenant.Key{}, "CREATE TABLE sh_cycle (id INT64, name STRING, PRIMARY KEY (id)) SHARED")
 		mustRun(t, p, tenant.Key{}, "INSERT INTO sh_cycle (id, name) VALUES (1, 'alpha'), (2, 'beta')")
 
+		// Pause background tasks while staging the first job through one chunk
+		// and killing it so the runner cannot race the manual steps.
+		resume := pauseBackgroundTasks(n.o.Executor)
 		// First ADD INDEX: promote to WRITE_ONLY, run one chunk so index entries exist, then KILL JOB.
 		coord := queryprocessor.NewJobCoordinator(p)
 		sj1, _, err := p.StartJob(t.Context(), queryprocessor.StartJobRequest{
@@ -141,7 +144,10 @@ func TestSharedTableAddIndexKillAddIndex(t *testing.T) {
 			t.Fatal(err)
 		}
 		jid1, _ := ids.ParseJobID(sj1.JobID)
-		jobs1, _ := coord.ListActiveMetaDDLJobs(t.Context())
+		jobs1, err := coord.ListActiveMetaDDLJobs(t.Context())
+		if err != nil || len(jobs1) != 1 {
+			t.Fatalf("jobs1 = (%+v, %v), want 1", jobs1, err)
+		}
 		promoted, err := coord.PromoteDDLJob(t.Context(), jid1, jobs1[0].Spec.TableID, catalog.StageDeleteOnly)
 		if err != nil {
 			t.Fatal(err)
@@ -153,8 +159,9 @@ func TestSharedTableAddIndexKillAddIndex(t *testing.T) {
 		if err != nil || len(tasks1) != 1 {
 			t.Fatalf("tasks1 = (%+v, %v), want 1", tasks1, err)
 		}
-		if _, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasks1[0], jobs1[0].Record.Owner, 1, false); err != nil {
-			t.Fatal(err)
+		out1, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasks1[0], jobs1[0].Record.Owner, 1, false)
+		if adv, ok := out1.(queryprocessor.ChunkAdvanced); err != nil || !ok || adv.Done || adv.ProcessedRows != 1 {
+			t.Fatalf("ExecuteDDLChunk = (%T %+v, %v), want ChunkAdvanced{ProcessedRows: 1, Done: false}", out1, out1, err)
 		}
 		readRowIDs := func(tableID ids.ObjectID) (map[int64]ids.RowID, bool) {
 			t.Helper()
@@ -213,6 +220,7 @@ func TestSharedTableAddIndexKillAddIndex(t *testing.T) {
 			t.Fatalf("StartJob 2: %v", err)
 		}
 		jid2, _ := ids.ParseJobID(sj2.JobID)
+		resume()
 		n.o.Executor.RunUntilQuiet()
 
 		if st2 := systemJobState(t, p, jid2); st2 != "SUCCEEDED" {

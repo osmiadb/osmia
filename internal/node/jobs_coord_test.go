@@ -52,6 +52,9 @@ func TestBackfillOfASharedTableStopsAtTheSharedDataLimit(t *testing.T) {
 			t.Errorf("Close: %v", err)
 		}
 	}()
+	// Pause background tasks so the runner does not advance or fail the job
+	// before the manual chunk execution below.
+	pauseBackgroundTasks(n.o.Executor)
 	coord := queryprocessor.NewJobCoordinator(p)
 	res, _, err := p.StartJob(t.Context(), queryprocessor.StartJobRequest{
 		SQL: "START JOB ALTER TABLE plans ADD INDEX (name)",

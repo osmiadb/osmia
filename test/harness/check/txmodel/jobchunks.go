@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -24,14 +25,11 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
-func chunkCursorRange(m *Model, shard ids.ShardID, tbl *catalog.Table, c JobBackfillChunkCommit, add func(invariant, format string, args ...any)) (startKey, endKey []byte, hasRange bool) {
+func chunkCursorRange(tbl *catalog.Table, c JobBackfillChunkCommit, prior opt.Val[appliedProgress], add func(invariant, format string, args ...any)) (startKey, endKey []byte, hasRange bool) {
 	rowSpan := catalog.RowSpan(tbl.ID)
 	startKey = rowSpan.Start
-	if prev, ok := m.jobProgress[shardProgressKey{shard: shard, key: c.ProgressKey}]; ok {
-		if c.Progress.ProcessedRows < prev.ProcessedRows {
-			add("TX-2", "backfill chunk for job %s decreased processed_rows from %d to %d", c.Meta.JobID, prev.ProcessedRows, c.Progress.ProcessedRows)
-		}
-		switch cur := prev.Cursor.(type) {
+	if prev, ok := prior.Get(); ok {
+		switch cur := prev.progress.Cursor.(type) {
 		case jobfmt.CursorBucketDone:
 			if cur.ThroughBucket >= keyspace.BucketCount-1 {
 				startKey = rowSpan.End
@@ -79,7 +77,47 @@ func chunkCursorRange(m *Model, shard ids.ShardID, tbl *catalog.Table, c JobBack
 	return startKey, endKey, true
 }
 
-func eligibleRowsInRange(m *Model, shard ids.ShardID, tbl *catalog.Table, startKey, endKey []byte) []string {
+// checkProcessedRows fails TX-2 unless the chunk adds to processed_rows the
+// eligible rows that it processed. A chunk reads a snapshot that holds the
+// previous chunk of its shard, or the registration of its job for the first
+// chunk: each row from before that point counts, and a row written after it
+// counts only when the snapshot held it.
+func checkProcessedRows(m *Model, tbl *catalog.Table, c JobBackfillChunkCommit, prior opt.Val[appliedProgress], eligible []string, add func(invariant, format string, args ...any)) {
+	var before uint64
+	seenFrom := m.jobSince[c.Meta.JobID]
+	if prev, ok := prior.Get(); ok {
+		before, seenFrom = prev.progress.ProcessedRows, prev.lsn
+	}
+	lo := before
+	for _, rk := range eligible {
+		if m.rowSince[tbl.ID][rk] <= seenFrom {
+			lo++
+		}
+	}
+	hi := before + uint64(len(eligible))
+	if got := c.Progress.ProcessedRows; got < lo || got > hi {
+		add("TX-2", "backfill chunk for job %s has processed_rows %d, want %d to %d", c.Meta.JobID, got, lo, hi)
+	}
+}
+
+// checkChunkOwnerShard fails TX-2 unless the chunk is on a shard that holds
+// rows of tbl: the Global Shard for a table with no tenant column, and a Tenant
+// Shard for a table with one.
+func checkChunkOwnerShard(shard opt.Val[ids.ShardID], tbl *catalog.Table, jid ids.JobID, add func(invariant, format string, args ...any)) {
+	sid, known := shard.Get()
+	if !known {
+		return
+	}
+	owns := sid == shardmap.GlobalID
+	if tbl.HasTenant() {
+		owns = shardmap.IsValidDataShardID(sid)
+	}
+	if !owns {
+		add("TX-2", "backfill chunk for job %s on table %d appeared on non-owner shard %q", jid, tbl.ID, sid)
+	}
+}
+
+func eligibleRowsInRange(m *Model, shard opt.Val[ids.ShardID], tbl *catalog.Table, startKey, endKey []byte) []string {
 	var out []string
 	sm := shardmap.Default()
 	for _, rk := range slices.Sorted(maps.Keys(m.rows[tbl.ID])) {
@@ -87,9 +125,9 @@ func eligibleRowsInRange(m *Model, shard ids.ShardID, tbl *catalog.Table, startK
 		if bytes.Compare(rkb, startKey) < 0 || bytes.Compare(rkb, endKey) >= 0 {
 			continue
 		}
-		if tbl.HasTenant() && shard != "" && shard != shardmap.GlobalID {
+		if sid, known := shard.Get(); known && tbl.HasTenant() {
 			tn, _ := m.layout.RowTenant(tbl, m.rows[tbl.ID][rk].Values)
-			if tn != "" && ids.ShardID(m.layout.ShardOfTenant(sm, tn)) != shard {
+			if tn != "" && ids.ShardID(m.layout.ShardOfTenant(sm, tn)) != sid {
 				continue
 			}
 		}
@@ -98,8 +136,8 @@ func eligibleRowsInRange(m *Model, shard ids.ShardID, tbl *catalog.Table, startK
 	return out
 }
 
-func checkBackfillChunk(m *Model, shard ids.ShardID, c JobBackfillChunkCommit, ch *EntryChanges, add func(invariant, format string, args ...any)) {
-	if shard == shardmap.MetaID {
+func checkBackfillChunk(m *Model, shard opt.Val[ids.ShardID], c JobBackfillChunkCommit, ch *EntryChanges, add func(invariant, format string, args ...any)) {
+	if sid, known := shard.Get(); known && sid == shardmap.MetaID {
 		add("TX-2", "backfill chunk for job %s appeared on Meta shard", c.Meta.JobID)
 	}
 	checkNoForbiddenJobEffects(ch, false, add)
@@ -136,10 +174,16 @@ func checkBackfillChunk(m *Model, shard ids.ShardID, c JobBackfillChunkCommit, c
 	if c.Progress.JobID != c.Meta.JobID {
 		add("TX-2", "backfill chunk key job ID %s mismatches payload job ID %s", c.Meta.JobID, c.Progress.JobID)
 	}
-	startKey, endKey, hasRange := chunkCursorRange(m, shard, tbl, c, add)
+	checkChunkOwnerShard(shard, tbl, c.Meta.JobID, add)
+	prior := opt.None[appliedProgress]()
+	if prev, ok := m.jobProgress[shardProgressKey{shard: shard, key: c.ProgressKey}]; ok {
+		prior = opt.Some(prev)
+	}
+	startKey, endKey, hasRange := chunkCursorRange(tbl, c, prior, add)
 	var eligible []string
 	if hasRange {
 		eligible = eligibleRowsInRange(m, shard, tbl, startKey, endKey)
+		checkProcessedRows(m, tbl, c, prior, eligible, add)
 	}
 
 	catalog.MatchPendingDDL(pending, catalog.PendingDDLCases[struct{}]{
@@ -347,7 +391,7 @@ func checkUniqueBackfillChunk(m *Model, tbl *catalog.Table, constraintID catalog
 	allowed := map[string]bool{}
 	rowUniqueKey := map[string]string{}
 	ct := codec.Table{Def: tbl}
-	for _, key := range slices.Sorted(maps.Keys(m.rows[tbl.ID])) {
+	for _, key := range eligible {
 		r := m.rows[tbl.ID][key]
 		vals, err := typedRow(tbl, r.Values)
 		if err != nil {
@@ -414,6 +458,10 @@ func checkIndexBackfillChunk(m *Model, tbl *catalog.Table, indexID ids.IndexID, 
 			add("TX-2", "index backfill chunk on non-SHARED table %d rewrites row %x", tbl.ID, []byte(rk))
 			continue
 		}
+		if _, inRange := slices.BinarySearch(eligible, rk); !inRange {
+			add("TX-2", "index backfill chunk on table %d rewrites row %x outside its cursor range", tbl.ID, []byte(rk))
+			continue
+		}
 		oldRow, existed := m.rows[tbl.ID][rk]
 		if !existed {
 			add("TX-2", "index backfill chunk on SHARED table %d inserts non-existent row %x", tbl.ID, []byte(rk))
@@ -450,7 +498,7 @@ func checkIndexBackfillChunk(m *Model, tbl *catalog.Table, indexID ids.IndexID, 
 	allowedRev := map[string][]byte{}
 	allowedMap := map[string][]byte{}
 	expectByRow := map[string]rowIdxExpect{}
-	for _, rk := range slices.Sorted(maps.Keys(m.rows[tbl.ID])) {
+	for _, rk := range eligible {
 		row := m.rows[tbl.ID][rk]
 		rowID := row.RowID
 		if nr, rewritten := ch.Stored[rk]; rewritten && nr.RowID != 0 {
@@ -527,9 +575,13 @@ func checkIndexBackfillChunk(m *Model, tbl *catalog.Table, indexID ids.IndexID, 
 					add("TX-2", "index backfill chunk on table %d writes undecodable bitmap chunk %x: %v", tbl.ID, eb, derr)
 					continue
 				}
+				// The written chunk replaces the old one, so it keeps every
+				// old bit and adds only bits of rows in the cursor range.
+				var kept bitmap.Chunk
 				if prevRaw, hadPrev := m.fwdChunks[ek]; hadPrev {
 					prevBM, perr := bitmap.DecodeChunk(prevRaw)
 					if perr == nil {
+						kept = prevBM
 						prevBM.ForEach(func(o uint16) bool {
 							if !bm.Contains(o) {
 								add("TX-2", "index backfill chunk on table %d cleared existing bit %d in bitmap chunk %x", tbl.ID, o, eb)
@@ -539,7 +591,7 @@ func checkIndexBackfillChunk(m *Model, tbl *catalog.Table, indexID ids.IndexID, 
 					}
 				}
 				bm.ForEach(func(o uint16) bool {
-					if !wantOffs[o] {
+					if !wantOffs[o] && !kept.Contains(o) {
 						add("TX-2", "index backfill chunk on table %d set unrelated bit %d in bitmap chunk %x", tbl.ID, o, eb)
 					}
 					return true
@@ -703,6 +755,10 @@ func checkColumnBackfillChunk(m *Model, tbl *catalog.Table, colID catalog.Column
 		oldRow, existed := m.rows[tbl.ID][rk]
 		if !existed {
 			add("TX-2", "column backfill chunk on table %d inserts non-existent row %x", tbl.ID, []byte(rk))
+			continue
+		}
+		if _, inRange := slices.BinarySearch(eligible, rk); !inRange {
+			add("TX-2", "column backfill chunk on table %d rewrites row %x outside its cursor range", tbl.ID, []byte(rk))
 			continue
 		}
 		if prevRaw, hasRaw := m.rawRows[tbl.ID][rk]; hasRaw {

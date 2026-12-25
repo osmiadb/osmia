@@ -425,7 +425,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		isJobChunk bool
 	)
 	if len(markers) == 0 {
-		if jc, ok := txmodel.ClassifyJobCommit(c.model, c.shardOf[cm.LSN], e.LeaderTime, ch); ok {
+		if jc, ok := txmodel.ClassifyJobCommit(c.model, c.shardAt(cm.LSN), e.LeaderTime, ch); ok {
 			jobCommit = jc
 			isJobEntry = true
 			_, isJobChunk = jc.(txmodel.JobBackfillChunkCommit)
@@ -536,7 +536,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		}
 	default:
 		if isJobEntry {
-			txmodel.CheckJobCommit(c.model, c.shardOf[cm.LSN], jobCommit, ch, c.findings.AddViolation)
+			txmodel.CheckJobCommit(c.model, c.shardAt(cm.LSN), jobCommit, ch, c.findings.AddViolation)
 			break
 		}
 		if names := ch.TableEffects(); len(names) > 0 {
@@ -625,13 +625,22 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 	if err != nil {
 		return err
 	}
-	if err := c.model.ApplyOnShard(c.shardOf[cm.LSN], cm.LSN, ch, eventRenames); err != nil {
+	if err := c.model.ApplyOnShard(c.shardAt(cm.LSN), cm.LSN, ch, eventRenames); err != nil {
 		return err
 	}
 	if len(numbers) > 0 && txmodel.EqualNumbers(c.model, numbers) {
 		c.findings.RecordScene(SceneEqualNumbers, 1)
 	}
 	return nil
+}
+
+// shardAt returns the shard of the commit at lsn, or none in a history of one
+// log.
+func (c *TxChecker) shardAt(lsn logentry.LSN) opt.Val[ids.ShardID] {
+	if sid, ok := c.shardOf[lsn]; ok {
+		return opt.Some(sid)
+	}
+	return opt.None[ids.ShardID]()
 }
 
 func (c *TxChecker) applyQuiesce(lsn logentry.LSN, e logentry.Entry, origin quiescecheck.EntryOrigin) error {

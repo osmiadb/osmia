@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -44,7 +45,11 @@ type Model struct {
 	jobRecords map[ids.JobID]jobfmt.JobRecord
 	// jobProgress tracks the latest committed Data Shard 0x27 job_progress by
 	// shard and raw key.
-	jobProgress map[shardProgressKey]jobfmt.JobProgress
+	jobProgress map[shardProgressKey]appliedProgress
+	// jobSince holds the LSN that registered each job, and rowSince the LSN
+	// that inserted each row of rows.
+	jobSince map[ids.JobID]logentry.LSN
+	rowSince map[catalog.ObjectID]map[string]logentry.LSN
 	// versions holds the states of each name, in LSN order, after each
 	// commit that changed it. Before its first version, a name has no
 	// table.
@@ -176,7 +181,9 @@ func NewModel(layout sqlmodel.TenantLayout) *Model {
 		rawRows:       map[catalog.ObjectID]map[string][]byte{},
 		keys:          map[catalog.ObjectID]map[string]string{},
 		jobRecords:    map[ids.JobID]jobfmt.JobRecord{},
-		jobProgress:   map[shardProgressKey]jobfmt.JobProgress{},
+		jobProgress:   map[shardProgressKey]appliedProgress{},
+		jobSince:      map[ids.JobID]logentry.LSN{},
+		rowSince:      map[catalog.ObjectID]map[string]logentry.LSN{},
 		versions:      map[string][]*TableVersion{},
 		catalogs:      map[logentry.LSN]*sqlmodel.Catalog{},
 		fwdChunks:     map[string][]byte{},
@@ -287,6 +294,7 @@ func (m *Model) removeRow(id catalog.ObjectID, key string) {
 	}
 	delete(m.rows[id], key)
 	delete(m.rawRows[id], key)
+	delete(m.rowSince[id], key)
 	if m.keys[id][r.Key] == key {
 		delete(m.keys[id], r.Key)
 	}
@@ -820,12 +828,12 @@ func (ch *EntryChanges) HasNonConsumerUpkeepEffects() bool {
 // deletes: the entry holds one write for each key, and a write after a range
 // stays.
 func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmodel.Rename) error {
-	return m.ApplyOnShard("", lsn, ch, eventRenames)
+	return m.ApplyOnShard(opt.None[ids.ShardID](), lsn, ch, eventRenames)
 }
 
-// ApplyOnShard applies ch at lsn on shard to m, updating job progress keyed
-// by shard alongside catalog, row, entry, and job record state.
-func (m *Model) ApplyOnShard(shard ids.ShardID, lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmodel.Rename) error {
+// ApplyOnShard applies ch at lsn on shard, which is missing in a history of
+// one log, to m, updating job progress keyed by shard alongside catalog, row, entry, and job record state.
+func (m *Model) ApplyOnShard(shard opt.Val[ids.ShardID], lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmodel.Rename) error {
 	m.renames = append(m.renames, eventRenames...)
 	m.renames = append(m.renames, sqlmodel.TableRenames(lsn, m.tables, m.names, ch.Deletes, ch.Names, ch.Tables)...)
 	changed := map[string]bool{}
@@ -977,9 +985,17 @@ func (m *Model) ApplyOnShard(shard ids.ShardID, lsn logentry.LSN, ch *EntryChang
 		// The model keeps a NULL in a column that does not allow NULL, and
 		// has no row at a key whose value does not decode: the check of TX-5
 		// reports both.
+		since, updated := m.rowSince[t.ID][key]
+		if !updated {
+			since = lsn
+		}
 		m.removeRow(t.ID, key)
 		if r, ok := ch.Stored[key]; ok {
 			m.PutRow(t.ID, key, r)
+			if m.rowSince[t.ID] == nil {
+				m.rowSince[t.ID] = map[string]logentry.LSN{}
+			}
+			m.rowSince[t.ID][key] = since
 		}
 		if m.rawRows[t.ID] == nil {
 			m.rawRows[t.ID] = map[string][]byte{}
@@ -987,10 +1003,10 @@ func (m *Model) ApplyOnShard(shard ids.ShardID, lsn logentry.LSN, ch *EntryChang
 		m.rawRows[t.ID][key] = bytes.Clone(ch.Puts[key])
 		tableChanged(t.ID)
 	}
-	if err := m.applyJobMutations(ch.Jobs); err != nil {
+	if err := m.applyJobMutations(lsn, ch.Jobs); err != nil {
 		return err
 	}
-	if err := m.applyJobProgressMutations(shard, ch.JobProgress); err != nil {
+	if err := m.applyJobProgressMutations(shard, lsn, ch.JobProgress); err != nil {
 		return err
 	}
 	for _, key := range slices.Sorted(maps.Keys(ch.Entries)) {

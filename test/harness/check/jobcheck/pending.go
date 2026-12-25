@@ -18,19 +18,16 @@ import (
 
 type pendingElem struct {
 	stage   catalog.SchemaStage
-	jobID   ids.JobID
 	cursors map[ids.ShardID]jobfmt.ProgressCursor
 }
 
 // PendingExceptions records schema elements on one table backed by an active
 // (RUNNING or PAUSED) PendingDDL entry so state validation can waive only
-// missing un-backfilled rows (using 0x27 progress cursors and rowID == 0 on
-// SHARED tables) while strictly checking already-backfilled rows and rejecting
+// missing un-backfilled rows (those past the 0x27 progress cursor) while strictly checking already-backfilled rows and rejecting
 // dangling or duplicate entries and premature StagePublic transitions.
 type PendingExceptions struct {
 	tableID         ids.ObjectID
 	tenantTypeID    ids.TenantTypeID
-	shared          bool
 	indexes         map[catalog.IndexID]pendingElem
 	uniques         map[catalog.ConstraintID]pendingElem
 	checks          map[catalog.ConstraintID]pendingElem
@@ -74,23 +71,16 @@ func (p PendingExceptions) HasColumn(id catalog.ColumnID) bool {
 // row ID 0 because every index on the table is pending backfill.
 func (p PendingExceptions) AllowZeroRowIDs() bool { return p.allowZeroRowIDs }
 
-// MayLackIndex reports whether row rawKey (with internal rowID) on shard may
-// legally omit entries of pending index id.
-func (p PendingExceptions) MayLackIndex(id catalog.IndexID, shard ids.ShardID, rawKey []byte, rowID uint64) bool {
+// MayLackIndex reports whether row rawKey on shard may legally omit entries of
+// pending index id. Only the 0x27 cursor tells whether the backfill reached the
+// row: a SHARED row can have a row ID from another index of the table.
+func (p PendingExceptions) MayLackIndex(id catalog.IndexID, shard ids.ShardID, rawKey []byte) bool {
 	el, ok := p.indexes[id]
 	if !ok {
 		return false
 	}
 	if el.stage == catalog.StageDeleteOnly {
 		return true
-	}
-	// On a SHARED table, rowID == 0 marks a row not yet backfilled unless the
-	// 0x27 cursor has already advanced past rawKey.
-	if p.shared && rowID == 0 {
-		return p.afterCursor(el, shard, rawKey)
-	}
-	if p.shared && rowID != 0 {
-		return false
 	}
 	return p.afterCursor(el, shard, rawKey)
 }
@@ -225,7 +215,6 @@ func PendingExceptionsWithProgress(
 	pe := PendingExceptions{
 		tableID:      t.ID,
 		tenantTypeID: t.TenantTypeID(),
-		shared:       t.Shared,
 		indexes:      map[catalog.IndexID]pendingElem{},
 		uniques:      map[catalog.ConstraintID]pendingElem{},
 		checks:       map[catalog.ConstraintID]pendingElem{},
@@ -269,7 +258,7 @@ func PendingExceptionsWithProgress(
 				vs = append(vs, stateTX5("the table %d pending DDL %s header disagrees with job record (state=%s stop_seq=%d)", t.ID, hdr.JobID, rec.State(), rec.StopSeq))
 			}
 		}
-		el := pendingElem{stage: hdr.Stage, jobID: hdr.JobID, cursors: cursorsFor(hdr.JobID)}
+		el := pendingElem{stage: hdr.Stage, cursors: cursorsFor(hdr.JobID)}
 		catalog.MatchPendingDDL(p, catalog.PendingDDLCases[struct{}]{
 			AddIndex:            func(op catalog.PendingAddIndex) struct{} { pe.indexes[op.IndexID] = el; return struct{}{} },
 			AddUnique:           func(op catalog.PendingAddUnique) struct{} { pe.uniques[op.ConstraintID] = el; return struct{}{} },

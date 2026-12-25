@@ -754,7 +754,7 @@ func (s *tableState) row(r *stateRules, key string, uniqueTupleOf map[string]str
 				for _, fk := range be.ForwardKeys {
 					req := true
 					if _, ixID, _, _, derr := tablekey.DecodeIndexEntryPrefix(fk, t.TenantTypeID()); derr == nil {
-						req = !s.pending.MayLackIndex(ixID, shard, []byte(key), uint64(rowID))
+						req = !s.pending.MayLackIndex(ixID, shard, []byte(key))
 					}
 					s.fwdChunks[string(fk)] = append(s.fwdChunks[string(fk)], fwdChunkOff{off: off, required: req})
 				}
@@ -762,7 +762,7 @@ func (s *tableState) row(r *stateRules, key string, uniqueTupleOf map[string]str
 					rk := string(rv.Key)
 					req := true
 					if _, ixID, _, _, derr := tablekey.DecodeIndexEntryPrefix(rv.Key, t.TenantTypeID()); derr == nil {
-						req = !s.pending.MayLackIndex(ixID, shard, []byte(key), uint64(rowID))
+						req = !s.pending.MayLackIndex(ixID, shard, []byte(key))
 					}
 					s.revEntries[rk] = revExpect{value: rv.Value, required: req}
 				}

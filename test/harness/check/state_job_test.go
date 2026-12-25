@@ -92,6 +92,13 @@ func TestStatePendingDDLPartialExceptionsAndDanglingRejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	progRaw1, err := jobfmt.EncodeJobProgress(jobfmt.JobProgress{
+		JobID: jid, StopSeq: 0, ProcessedRows: 1,
+		Cursor: jobfmt.CursorAfterRow{TenantID: opt.None[string](), PrimaryKey: pk1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	clean := history.Model{
 		Tables: map[string]string{
 			string(catalog.DescriptorKey(tableID)): string(woRaw),
@@ -102,13 +109,15 @@ func TestStatePendingDDLPartialExceptionsAndDanglingRejection(t *testing.T) {
 			string(mapKey1):                        string(pk1),
 			string(fwdKey1):                        string(bm.Encode()),
 			string(revKey1):                        string(enc1.RevVal),
+			// The cursor is at row 1, so row 1 is backfilled.
+			string(keyspace.JobProgressKey(0, 0, jid)): string(progRaw1),
 		},
 	}
 	if vs := RuleViolations(clean); len(vs) != 0 {
 		t.Fatalf("clean partial-backfill state violations = %+v, want none", vs)
 	}
 
-	// F4(a): Removing 0x02 of ALREADY-backfilled row 1 (rowID != 0) MUST fail RuleViolations!
+	// F4(a): Removing 0x02 of row 1, which the cursor passed, MUST fail RuleViolations!
 	missingBackfilled := history.Model{Tables: maps.Clone(clean.Tables)}
 	delete(missingBackfilled.Tables, string(fwdKey1))
 	if vs := RuleViolations(missingBackfilled); len(vs) == 0 {
@@ -412,5 +421,138 @@ func TestTxCheckCatchesDuplicateAutoIncAndRowIDInBackfillChunks(t *testing.T) {
 	}
 	if !foundAI {
 		t.Fatalf("expected duplicate AUTO_INCREMENT 7 / missing counter violation, got %+v", tcAI.Violations())
+	}
+}
+
+func TestStateSecondIndexBackfillOfSharedTableWithAnIndex(t *testing.T) {
+	const tableID ids.ObjectID = 11
+	first, _ := ids.ParseJobID("019512ef-0000-7000-8000-000000000502")
+	jid, _ := ids.ParseJobID("019512ef-0000-7000-8000-000000000503")
+	def := &catalog.Table{
+		ID: tableID, Shared: true, KeyVersion: catalog.KeyVersion1, MaxColumnID: 3, MaxConstraintID: 1,
+		Columns: []catalog.Column{
+			{ID: 1, Name: "id", Type: types.Of(types.Int64)},
+			{ID: 2, Name: "v", Type: types.Of(types.Int64)},
+			{ID: 3, Name: "w", Type: types.Of(types.Int64)},
+		},
+		PrimaryKey: catalog.PrimaryKey{ID: 1, Name: "pk", Columns: []catalog.ColumnID{1}},
+	}
+	base := def
+	// INDEX (v) is public, so every row has a row ID.
+	for _, step := range []struct {
+		jid    ids.JobID
+		column catalog.ColumnID
+	}{{first, 2}, {jid, 3}} {
+		del, err := catalog.BeginOnlineDDL(def, step.jid, catalog.StartAddIndex{Column: step.column, KeyVersion: catalog.NewEntryKeyVersion})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if def, err = catalog.PromoteToWriteOnly(del, step.jid); err != nil {
+			t.Fatal(err)
+		}
+		if step.jid == first {
+			if def, _, err = catalog.FinalizeOnlineDDL(def, step.jid, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	paused, err := catalog.SetPendingDDLPaused(def, jid, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pausedRaw, err := catalog.EncodeDescriptor(paused)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recRaw, err := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
+		ID: jid, Statement: "START JOB ALTER TABLE t ADD INDEX (w)", Status: jobfmt.StatusPaused{},
+		ProcessedRows: 1, StartedAt: 1, StopSeq: 1,
+		Owner: jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+		Spec:  jobfmt.DDLJobSpec{NamespaceID: catalog.PublicID, TableID: tableID, CatalogVersion: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrKey, err := tablekey.RowIdCounterKey(tableID, keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrVal, err := proto.Marshal(&internalv1.RowIdCounter{HighestRowId: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := history.Model{Tables: map[string]string{
+		string(catalog.DescriptorKey(tableID)): string(pausedRaw),
+		string(keyspace.JobKey(jid)):           string(recRaw),
+		string(ctrKey):                         string(ctrVal),
+	}}
+	pending := paused.Indexes[1].ID
+	chunks := map[string]*bitmap.Chunk{}
+	var backfilled []byte
+	for i := int64(1); i <= 3; i++ {
+		values := []types.Value{types.Int64Value(i), types.Int64Value(10 * i), types.Int64Value(100 * i)}
+		key, val, err := (codec.Table{Def: base}).EncodeRow(values)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rowID := ids.RowID(i)
+		m.Tables[string(key)] = string(codec.PrependRowID(val, rowID))
+		be, err := (codec.Table{Def: paused}).BitmapRowEntries(values, rowID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[string(be.RowIDMapKey)] = string(be.PKBytes)
+		// The first chunk of the second index backfilled row 1 only.
+		keep := func(entry []byte) bool {
+			_, ix, _, _, err := tablekey.DecodeIndexEntryPrefix(entry, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return ix != pending || i == 1
+		}
+		for _, fk := range be.ForwardKeys {
+			if !keep(fk) {
+				continue
+			}
+			if chunks[string(fk)] == nil {
+				chunks[string(fk)] = &bitmap.Chunk{}
+			}
+			chunks[string(fk)].Set(tablekey.BitmapChunkOffset(rowID))
+			if _, ix, _, _, _ := tablekey.DecodeIndexEntryPrefix(fk, 0); ix == pending {
+				backfilled = fk
+			}
+		}
+		for _, rv := range be.Reverse {
+			if keep(rv.Key) {
+				m.Tables[string(rv.Key)] = string(rv.Value)
+			}
+		}
+		if i == 1 {
+			_, _, pk, err := tablekey.DecodeTableRowPrefix(key, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			progRaw, err := jobfmt.EncodeJobProgress(jobfmt.JobProgress{
+				JobID: jid, StopSeq: 1, ProcessedRows: 1,
+				Cursor: jobfmt.CursorAfterRow{TenantID: opt.None[string](), PrimaryKey: pk},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.Tables[string(keyspace.JobProgressKey(0, 0, jid))] = string(progRaw)
+		}
+	}
+	for key, chunk := range maps.All(chunks) {
+		m.Tables[key] = string(chunk.Encode())
+	}
+	if vs := RuleViolations(m); len(vs) != 0 {
+		t.Fatalf("paused second index backfill violations = %+v, want none", vs)
+	}
+
+	// The cursor passed row 1, so row 1 must have its entry.
+	missing := history.Model{Tables: maps.Clone(m.Tables)}
+	delete(missing.Tables, string(backfilled))
+	if vs := RuleViolations(missing); len(vs) == 0 {
+		t.Fatal("removing the entry of a backfilled row passed, want a TX-5 violation")
 	}
 }

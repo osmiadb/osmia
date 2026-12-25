@@ -87,12 +87,12 @@ func runJobCheck(t *testing.T, m *Model, shard ids.ShardID, lsn logentry.LSN, e 
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
-	jc, ok := ClassifyJobCommit(m, shard, e.LeaderTime, ch)
+	jc, ok := ClassifyJobCommit(m, opt.Some(shard), e.LeaderTime, ch)
 	if !ok {
 		t.Fatalf("ClassifyJobCommit returned ok=false on shard %q for entry %+v", shard, e)
 	}
 	var got []string
-	CheckJobCommit(m, shard, jc, ch, func(inv, format string, args ...any) {
+	CheckJobCommit(m, opt.Some(shard), jc, ch, func(inv, format string, args ...any) {
 		got = append(got, inv+": "+strings.TrimSpace(format))
 	})
 	return jc, got
@@ -130,7 +130,7 @@ func seedBaseModel(t *testing.T, tbl *catalog.Table, rows ...[]types.Value) (*Mo
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.ApplyOnShard(shardmap.GlobalID, 1, ch, nil); err != nil {
+	if err := m.ApplyOnShard(opt.Some(shardmap.GlobalID), 1, ch, nil); err != nil {
 		t.Fatal(err)
 	}
 	return m, rks, rvs
@@ -180,11 +180,11 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := ClassifyJobCommit(m, shardmap.GlobalID, time.Time{}, regCh); ok {
+	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.GlobalID), time.Time{}, regCh); ok {
 		t.Fatal("ClassifyJobCommit accepted Register on Data Shard")
 	}
 	var wrongShardVs []string
-	CheckJobCommit(m, shardmap.GlobalID, JobRegisterCommit{Meta: JobCommitMeta{JobID: jid}, Record: recRun, TableID: tableID}, regCh, func(inv, format string, args ...any) {
+	CheckJobCommit(m, opt.Some(shardmap.GlobalID), JobRegisterCommit{Meta: JobCommitMeta{JobID: jid}, Record: recRun, TableID: tableID}, regCh, func(inv, format string, args ...any) {
 		wrongShardVs = append(wrongShardVs, inv+": "+format)
 	})
 	requireTX2(t, "Register on Data Shard", wrongShardVs)
@@ -217,7 +217,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 	if _, ok := jc.(JobRegisterCommit); !ok || len(vs) != 0 {
 		t.Fatalf("JobRegisterCommit = (%T, %v), want clean", jc, vs)
 	}
-	if err := m.ApplyOnShard(shardmap.MetaID, 2, regCh, nil); err != nil {
+	if err := m.ApplyOnShard(opt.Some(shardmap.MetaID), 2, regCh, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -234,7 +234,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := ClassifyJobCommit(m, shardmap.GlobalID, time.Time{}, promCh); ok {
+	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.GlobalID), time.Time{}, promCh); ok {
 		t.Fatal("ClassifyJobCommit accepted Promote on Data Shard")
 	}
 	renamedWO := woTbl.Clone()
@@ -249,7 +249,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 	if _, ok := jc.(JobPromoteCommit); !ok || len(vs) != 0 {
 		t.Fatalf("JobPromoteCommit = (%T, %v), want clean", jc, vs)
 	}
-	if err := m.ApplyOnShard(shardmap.MetaID, 3, promCh, nil); err != nil {
+	if err := m.ApplyOnShard(opt.Some(shardmap.MetaID), 3, promCh, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -290,11 +290,11 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 		t.Fatal(err)
 	}
 	// F5: chunk on Meta Shard must be rejected by ClassifyJobCommit AND checkBackfillChunk.
-	if _, ok := ClassifyJobCommit(m, shardmap.MetaID, time.Time{}, chunkCh); ok {
+	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.MetaID), time.Time{}, chunkCh); ok {
 		t.Fatal("ClassifyJobCommit accepted BackfillChunk on Meta Shard")
 	}
 	var chunkMetaVs []string
-	checkBackfillChunk(m, shardmap.MetaID, JobBackfillChunkCommit{
+	checkBackfillChunk(m, opt.Some(shardmap.MetaID), JobBackfillChunkCommit{
 		Meta: JobCommitMeta{JobID: jid}, TableID: opt.Some(tableID), ProgressKey: string(progKey),
 		Progress: jobfmt.JobProgress{JobID: jid, StopSeq: 0, ProcessedRows: 0, Cursor: jobfmt.CursorAfterRow{TenantID: opt.None[string](), PrimaryKey: pk1}},
 	}, chunkCh, func(inv, format string, args ...any) {
@@ -344,7 +344,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 	if _, ok := jc.(JobBackfillChunkCommit); !ok || len(vs) != 0 {
 		t.Fatalf("valid JobBackfillChunkCommit = (%T, %v), want clean", jc, vs)
 	}
-	if err := m.ApplyOnShard(shardmap.GlobalID, 4, chunkCh, nil); err != nil {
+	if err := m.ApplyOnShard(opt.Some(shardmap.GlobalID), 4, chunkCh, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -372,7 +372,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 		t.Fatalf("JobControlCommit PAUSE = (%T, %v), want clean", jc, vs)
 	}
 	pauseCh, _ := m.Decode(pauseEntry)
-	if err := m.ApplyOnShard(shardmap.MetaID, 5, pauseCh, nil); err != nil {
+	if err := m.ApplyOnShard(opt.Some(shardmap.MetaID), 5, pauseCh, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -391,7 +391,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 		t.Fatalf("JobControlCommit RESUME = (%T, %v), want clean", jc, vs)
 	}
 	resumeCh, _ := m.Decode(resumeEntry)
-	if err := m.ApplyOnShard(shardmap.MetaID, 6, resumeCh, nil); err != nil {
+	if err := m.ApplyOnShard(opt.Some(shardmap.MetaID), 6, resumeCh, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -412,7 +412,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 	})
 	requireTX2(t, "JobProgressCommit decreasing processed_rows", vs)
 	progCh, _ := m.Decode(progEntry)
-	if err := m.ApplyOnShard(shardmap.MetaID, 7, progCh, nil); err != nil {
+	if err := m.ApplyOnShard(opt.Some(shardmap.MetaID), 7, progCh, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -461,7 +461,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 		t.Fatalf("JobFailCommit = (%T, %v), want clean", jc, vs)
 	}
 	failCh, _ := m.Decode(failEntry)
-	if err := m.ApplyOnShard(shardmap.MetaID, 8, failCh, nil); err != nil {
+	if err := m.ApplyOnShard(opt.Some(shardmap.MetaID), 8, failCh, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -471,7 +471,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 		Mutations: []logentry.Mutation{logentry.TableDelete{Key: keyspace.JobProgressKey(0, 0, jid)}},
 	}
 	cleanCh, _ := m.Decode(cleanEntry)
-	if _, ok := ClassifyJobCommit(m, shardmap.MetaID, time.Time{}, cleanCh); ok {
+	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.MetaID), time.Time{}, cleanCh); ok {
 		t.Fatal("ClassifyJobCommit accepted ProgressCleanup on Meta Shard")
 	}
 	jc, vs = runJobCheck(t, m, shardmap.GlobalID, 9, cleanEntry)
@@ -485,7 +485,7 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 		Mutations: []logentry.Mutation{logentry.TableDelete{Key: keyspace.JobKey(jid)}},
 	}
 	gcCh, _ := m.Decode(gcEntry)
-	if _, ok := ClassifyJobCommit(m, shardmap.GlobalID, time.Time{}, gcCh); ok {
+	if _, ok := ClassifyJobCommit(m, opt.Some(shardmap.GlobalID), time.Time{}, gcCh); ok {
 		t.Fatal("ClassifyJobCommit accepted RetentionGC on Data Shard")
 	}
 	jc, vs = runJobCheck(t, m, shardmap.MetaID, 10, gcEntry)
@@ -508,8 +508,8 @@ func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
 }
 
 func TestJobCommitsChunkKindsAndControlKillAbort(t *testing.T) {
-	// Unique, validation (CHECK/LINK), AddColumn (DEFAULT, uuidv7, GENERATED, AUTO_INCREMENT),
-	// and Register/Abort with nominal type users.
+	// Unique, validation (CHECK), AddColumn (constant DEFAULT), and
+	// Register/Abort with nominal type users.
 	jid, _ := ids.ParseJobID("019512ef-0000-7000-8000-000000000250")
 	const tblID ids.ObjectID = 20
 	base := &catalog.Table{
@@ -540,7 +540,7 @@ func TestJobCommitsChunkKindsAndControlKillAbort(t *testing.T) {
 			logentry.TablePut{Key: catalog.DescriptorKey(tblID), Value: mustEncodeDesc(t, wo)},
 			logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, makeJobRec(jid, tblID, jobfmt.StatusRunning{}, 0, 0))},
 		}})
-		_ = m.ApplyOnShard(shardmap.MetaID, 2, ch, nil)
+		_ = m.ApplyOnShard(opt.Some(shardmap.MetaID), 2, ch, nil)
 
 		_, vs := runJobCheck(t, m, shardmap.GlobalID, 3, logentry.Entry{
 			LSN: 3, CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: progKey, Value: doneProg}},
@@ -567,7 +567,7 @@ func TestJobCommitsChunkKindsAndControlKillAbort(t *testing.T) {
 			logentry.TablePut{Key: catalog.DescriptorKey(tblID), Value: mustEncodeDesc(t, wo)},
 			logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, makeJobRec(jid, tblID, jobfmt.StatusRunning{}, 0, 0))},
 		}})
-		_ = mBad.ApplyOnShard(shardmap.MetaID, 2, ch, nil)
+		_ = mBad.ApplyOnShard(opt.Some(shardmap.MetaID), 2, ch, nil)
 		_, vs := runJobCheck(t, mBad, shardmap.GlobalID, 3, logentry.Entry{
 			LSN: 3, CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: progKey, Value: doneProg}},
 		})
@@ -578,7 +578,7 @@ func TestJobCommitsChunkKindsAndControlKillAbort(t *testing.T) {
 			logentry.TablePut{Key: catalog.DescriptorKey(tblID), Value: mustEncodeDesc(t, wo)},
 			logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, makeJobRec(jid, tblID, jobfmt.StatusRunning{}, 0, 0))},
 		}})
-		_ = mOK.ApplyOnShard(shardmap.MetaID, 2, chOK, nil)
+		_ = mOK.ApplyOnShard(opt.Some(shardmap.MetaID), 2, chOK, nil)
 		_, vs = runJobCheck(t, mOK, shardmap.GlobalID, 3, logentry.Entry{
 			LSN: 3, CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: progKey, Value: doneProg}},
 		})
@@ -587,7 +587,7 @@ func TestJobCommitsChunkKindsAndControlKillAbort(t *testing.T) {
 		}
 	})
 
-	// 3. AddColumn DEFAULT constant & uuidv7() & AUTO_INCREMENT.
+	// 3. AddColumn constant DEFAULT, and Register/KILL with nominal types.
 	t.Run("add_column_default_and_auto", func(t *testing.T) {
 		m, _, _ := seedBaseModel(t, base, []types.Value{types.Int64Value(1), types.Int64Value(5)})
 		del, err := catalog.BeginOnlineDDL(base, jid, catalog.StartBackfillColumn{Column: catalog.Column{
@@ -606,7 +606,7 @@ func TestJobCommitsChunkKindsAndControlKillAbort(t *testing.T) {
 			logentry.TablePut{Key: catalog.DescriptorKey(tblID), Value: mustEncodeDesc(t, wo)},
 			logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, makeJobRec(jid, tblID, jobfmt.StatusRunning{}, 0, 0))},
 		}})
-		_ = m.ApplyOnShard(shardmap.MetaID, 2, ch, nil)
+		_ = m.ApplyOnShard(opt.Some(shardmap.MetaID), 2, ch, nil)
 
 		// Wrong default value (99 != 42) must fail TX-2.
 		ctWO := codec.Table{Def: wo}
@@ -659,7 +659,7 @@ func TestJobCommitsChunkKindsAndControlKillAbort(t *testing.T) {
 			logentry.TablePut{Key: catalog.DescriptorKey(typeID), Value: mustEncodeDesc(t, nt)},
 			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "tt"), Value: mustEncodeName(t, catalog.KindType, typeID)},
 		}})
-		_ = mTT.ApplyOnShard(shardmap.MetaID, 2, ntCh, nil)
+		_ = mTT.ApplyOnShard(opt.Some(shardmap.MetaID), 2, ntCh, nil)
 		baseTT := mTT.tables[tblID]
 		woTT, err := catalog.BeginOnlineDDL(baseTT, jid, catalog.StartSetColumnTenantType{
 			Column: 2, TenantTypeID: ids.TenantTypeID(typeID), Schema: "public", Name: "tt",
@@ -691,7 +691,7 @@ func TestJobCommitsChunkKindsAndControlKillAbort(t *testing.T) {
 			t.Fatalf("valid Register SetColumnTenantType violations = %v", vs)
 		}
 		regTTCh, _ := mTT.Decode(regTT)
-		_ = mTT.ApplyOnShard(shardmap.MetaID, 3, regTTCh, nil)
+		_ = mTT.ApplyOnShard(opt.Some(shardmap.MetaID), 3, regTTCh, nil)
 
 		// KILL missing ch.Types removal must fail TX-2!
 		abortedTT, _, _ := catalog.AbortOnlineDDL(woTT, jid, nil)

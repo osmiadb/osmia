@@ -113,7 +113,6 @@ type finalizedJob struct {
 	jobID     ids.JobID
 	tableID   ids.ObjectID
 	hasTenant bool
-	knownTen  bool
 	metaLSN   logentry.LSN
 }
 
@@ -133,7 +132,7 @@ func Check(in Input) error {
 	droppedByShard := map[ids.ShardID][]keyspace.Span{}
 	intervals := map[shardJobKey][]stopInterval{}
 	resumes := map[shardJobKey][]resumeEvent{}
-	doneByShardJob := map[shardJobKey]uint64{}
+	doneByShardJob := map[shardJobKey]struct{}{}
 	var chunks []chunkWrite
 	var finalized []finalizedJob
 	dataShards := map[ids.ShardID]bool{}
@@ -228,7 +227,6 @@ func Check(in Input) error {
 									jobID:     ph.JobID,
 									tableID:   oid,
 									hasTenant: nextTbl.HasTenant(),
-									knownTen:  true,
 									metaLSN:   fr.LSN,
 								})
 							}
@@ -370,8 +368,7 @@ func Check(in Input) error {
 					stopSeq: prog.StopSeq,
 				})
 				if cur, done := prog.Cursor.(jobfmt.CursorBucketDone); done && cur.ThroughBucket >= keyspace.BucketCount-1 {
-					sjk := shardJobKey{shard: sid, jobID: jid}
-					doneByShardJob[sjk] = max(doneByShardJob[sjk], prog.StopSeq)
+					doneByShardJob[shardJobKey{shard: sid, jobID: jid}] = struct{}{}
 				}
 			}
 			if jid, isChunk := frameChunkJob.Get(); isChunk && len(droppedByShard[sid]) > 0 {
@@ -457,7 +454,7 @@ func Check(in Input) error {
 	for _, fj := range finalized {
 		f.RecordScene(SceneFinalizeCoverageChecked, 1)
 		var owners []ids.ShardID
-		if fj.knownTen && !fj.hasTenant {
+		if !fj.hasTenant {
 			owners = []ids.ShardID{shardmap.GlobalID}
 		} else {
 			owners = slices.Sorted(maps.Keys(dataShards))

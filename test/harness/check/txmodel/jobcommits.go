@@ -1,6 +1,7 @@
 package txmodel
 
 import (
+	"bytes"
 	"cmp"
 	"fmt"
 	"maps"
@@ -80,10 +81,7 @@ func MatchJobCommit[R any](jc JobCommit, c JobCommitCases[R]) R {
 
 // JobCommitMeta carries correlation metadata shared across job commit shapes.
 type JobCommitMeta struct {
-	JobID   ids.JobID
-	Stage   opt.Val[catalog.SchemaStage]
-	StopSeq uint64
-	Paused  bool
+	JobID ids.JobID
 }
 
 // JobRegisterCommit represents a StartJob Meta commit attaching PendingDDL and
@@ -185,13 +183,29 @@ type JobRetentionGCCommit struct {
 func (c JobRetentionGCCommit) acceptJobCommit(v jobCommitVisitor) { v.retentionGC(c) }
 func (JobRetentionGCCommit) IsClientOp() bool                     { return false }
 
+// shardProgressKey names a 0x27 record. shard is missing in a history of one
+// log, which has no shard IDs.
 type shardProgressKey struct {
-	shard ids.ShardID
+	shard opt.Val[ids.ShardID]
 	key   string
 }
 
 func compareShardProgressKey(a, b shardProgressKey) int {
-	return cmp.Or(cmp.Compare(a.shard, b.shard), strings.Compare(a.key, b.key))
+	as, aok := a.shard.Get()
+	bs, bok := b.shard.Get()
+	switch {
+	case aok != bok && bok:
+		return -1
+	case aok != bok:
+		return 1
+	}
+	return cmp.Or(cmp.Compare(as, bs), strings.Compare(a.key, b.key))
+}
+
+// appliedProgress is the latest 0x27 record of a key and the LSN that wrote it.
+type appliedProgress struct {
+	progress jobfmt.JobProgress
+	lsn      logentry.LSN
 }
 
 func (m *Model) isReverseIndexEntryKey(key []byte) bool {
@@ -249,7 +263,7 @@ func collapseJobMutations(muts []logentry.Mutation) (puts map[ids.JobID]jobfmt.J
 	return puts, dels, nil
 }
 
-func (m *Model) applyJobMutations(muts []logentry.Mutation) error {
+func (m *Model) applyJobMutations(lsn logentry.LSN, muts []logentry.Mutation) error {
 	if len(muts) == 0 {
 		return nil
 	}
@@ -259,14 +273,18 @@ func (m *Model) applyJobMutations(muts []logentry.Mutation) error {
 	}
 	for _, jid := range dels {
 		delete(m.jobRecords, jid)
+		delete(m.jobSince, jid)
 	}
 	for _, jid := range slices.SortedFunc(maps.Keys(puts), func(a, b ids.JobID) int { return a.Compare(b) }) {
+		if _, known := m.jobRecords[jid]; !known {
+			m.jobSince[jid] = lsn
+		}
 		m.jobRecords[jid] = puts[jid]
 	}
 	return nil
 }
 
-func (m *Model) applyJobProgressMutations(shard ids.ShardID, muts []logentry.Mutation) error {
+func (m *Model) applyJobProgressMutations(shard opt.Val[ids.ShardID], lsn logentry.LSN, muts []logentry.Mutation) error {
 	for _, mut := range muts {
 		switch mm := mut.(type) {
 		case logentry.TablePut:
@@ -277,7 +295,7 @@ func (m *Model) applyJobProgressMutations(shard ids.ShardID, muts []logentry.Mut
 			if err != nil {
 				return fmt.Errorf("invalid job_progress value for key %x: %w", mm.Key, err)
 			}
-			m.jobProgress[shardProgressKey{shard: shard, key: string(mm.Key)}] = prog
+			m.jobProgress[shardProgressKey{shard: shard, key: string(mm.Key)}] = appliedProgress{progress: prog, lsn: lsn}
 		case logentry.TableDelete:
 			if _, _, _, err := keyspace.DecodeJobProgressKey(mm.Key); err != nil {
 				return fmt.Errorf("invalid deleted job_progress key %x: %w", mm.Key, err)
@@ -306,9 +324,9 @@ func (m *Model) JobRecord(jid ids.JobID) (jobfmt.JobRecord, bool) {
 // ClassifyJobCommit classifies a markerless entry into one of the nine sealed
 // JobCommit variants, rejecting commits on the wrong owner shard, or returns
 // (nil, false) when the entry is not a valid job commit for shard.
-func ClassifyJobCommit(m *Model, shard ids.ShardID, leaderTime time.Time, ch *EntryChanges) (JobCommit, bool) {
+func ClassifyJobCommit(m *Model, shard opt.Val[ids.ShardID], leaderTime time.Time, ch *EntryChanges) (JobCommit, bool) {
 	if len(ch.JobProgress) > 0 {
-		if shard == shardmap.MetaID {
+		if sid, known := shard.Get(); known && sid == shardmap.MetaID {
 			return nil, false
 		}
 		hasPut := false
@@ -343,20 +361,11 @@ func ClassifyJobCommit(m *Model, shard ids.ShardID, leaderTime time.Time, ch *En
 				return nil, false
 			}
 			tblID := opt.None[ids.ObjectID]()
-			stageOpt := opt.None[catalog.SchemaStage]()
-			var paused bool
-			if tbl, hdr, ok := findTableWithPendingJob(m, jid); ok {
+			if tbl, _, ok := findPendingDDLForJob(m, jid); ok {
 				tblID = opt.Some(tbl.ID)
-				stageOpt = opt.Some(hdr.Stage)
-				paused = hdr.Paused
 			}
 			return JobBackfillChunkCommit{
-				Meta: JobCommitMeta{
-					JobID:   jid,
-					Stage:   stageOpt,
-					StopSeq: prog.StopSeq,
-					Paused:  paused,
-				},
+				Meta:         JobCommitMeta{JobID: jid},
 				TableID:      tblID,
 				TenantTypeID: tt,
 				Bucket:       bucket,
@@ -372,7 +381,7 @@ func ClassifyJobCommit(m *Model, shard ids.ShardID, leaderTime time.Time, ch *En
 	}
 
 	if len(ch.Jobs) > 0 {
-		if shard != "" && shard != shardmap.MetaID {
+		if sid, known := shard.Get(); known && sid != shardmap.MetaID {
 			return nil, false
 		}
 		puts, dels, err := collapseJobMutations(ch.Jobs)
@@ -392,40 +401,29 @@ func ClassifyJobCommit(m *Model, shard ids.ShardID, leaderTime time.Time, ch *En
 			return nil, false
 		}
 		prev, existed := m.jobRecords[rec.ID]
-		stageOpt := opt.None[catalog.SchemaStage]()
-		if tbl := ch.Tables[ddlSpec.TableID]; tbl != nil {
-			if hdr, ok := tbl.PendingHeader(rec.ID); ok {
-				stageOpt = opt.Some(hdr.Stage)
-			}
-		} else if tbl := m.tables[ddlSpec.TableID]; tbl != nil {
-			if hdr, ok := tbl.PendingHeader(rec.ID); ok {
-				stageOpt = opt.Some(hdr.Stage)
-			}
-		}
-		meta := JobCommitMeta{
-			JobID:   rec.ID,
-			Stage:   stageOpt,
-			StopSeq: rec.StopSeq,
-			Paused:  rec.State() == jobfmt.JobStatePaused,
-		}
+		meta := JobCommitMeta{JobID: rec.ID}
 		if !existed && rec.State() == jobfmt.JobStateRunning && rec.StopSeq == 0 && rec.ProcessedRows == 0 {
 			return JobRegisterCommit{Meta: meta, Record: rec, TableID: ddlSpec.TableID}, true
 		}
 		if !existed {
 			return nil, false
 		}
+		prevSpec, prevDDL := prev.Spec.(jobfmt.DDLJobSpec)
+		if !prevDDL {
+			return nil, false
+		}
 		switch {
 		case (prev.State() == jobfmt.JobStateRunning && rec.State() == jobfmt.JobStatePaused) ||
 			(prev.State() == jobfmt.JobStatePaused && rec.State() == jobfmt.JobStateRunning) ||
 			((prev.State() == jobfmt.JobStateRunning || prev.State() == jobfmt.JobStatePaused) && rec.State() == jobfmt.JobStateKilled):
-			return JobControlCommit{Meta: meta, Prev: prev, Record: rec, TableID: ddlSpec.TableID}, true
+			return JobControlCommit{Meta: meta, Prev: prev, Record: rec, TableID: prevSpec.TableID}, true
 		case prev.State() == jobfmt.JobStateRunning && rec.State() == jobfmt.JobStateSucceeded:
-			return JobFinalizeCommit{Meta: meta, Prev: prev, Record: rec, TableID: ddlSpec.TableID}, true
+			return JobFinalizeCommit{Meta: meta, Prev: prev, Record: rec, TableID: prevSpec.TableID}, true
 		case prev.State() == jobfmt.JobStateRunning && rec.State() == jobfmt.JobStateFailed:
-			return JobFailCommit{Meta: meta, Prev: prev, Record: rec, TableID: ddlSpec.TableID}, true
+			return JobFailCommit{Meta: meta, Prev: prev, Record: rec, TableID: prevSpec.TableID}, true
 		case prev.State() == jobfmt.JobStateRunning && rec.State() == jobfmt.JobStateRunning &&
 			len(ch.Tables) == 0 && len(ch.Types) == 0 && len(ch.Ranges) == 0:
-			return JobProgressCommit{Meta: meta, Prev: prev, Record: rec, TableID: ddlSpec.TableID}, true
+			return JobProgressCommit{Meta: meta, Prev: prev, Record: rec, TableID: prevSpec.TableID}, true
 		default:
 			return nil, false
 		}
@@ -434,7 +432,7 @@ func ClassifyJobCommit(m *Model, shard ids.ShardID, leaderTime time.Time, ch *En
 	// Autonomous PromoteToWriteOnly updates 0x08 without touching 0x06.
 	if len(ch.Tables) == 1 && len(ch.Names) == 0 && len(ch.Puts) == 0 && len(ch.Deletes) == 0 &&
 		len(ch.Ranges) == 0 && len(ch.Entries) == 0 && len(ch.Records) == 0 && len(ch.Types) == 0 {
-		if shard != "" && shard != shardmap.MetaID {
+		if sid, known := shard.Get(); known && sid != shardmap.MetaID {
 			return nil, false
 		}
 		tblID := slices.Sorted(maps.Keys(ch.Tables))[0]
@@ -443,48 +441,26 @@ func ClassifyJobCommit(m *Model, shard ids.ShardID, leaderTime time.Time, ch *En
 		if oldTbl == nil {
 			return nil, false
 		}
-		if jid, hdr, ok := singlePromotedPendingDDL(oldTbl, newTbl); ok {
-			return JobPromoteCommit{
-				Meta: JobCommitMeta{
-					JobID:   jid,
-					Stage:   opt.Some(hdr.Stage),
-					StopSeq: hdr.StopSeq,
-					Paused:  hdr.Paused,
-				},
-				TableID: tblID,
-			}, true
+		if jid, ok := singlePromotedPendingDDL(oldTbl, newTbl); ok {
+			return JobPromoteCommit{Meta: JobCommitMeta{JobID: jid}, TableID: tblID}, true
 		}
 	}
 	return nil, false
 }
 
-func findTableWithPendingJob(m *Model, jid ids.JobID) (*catalog.Table, catalog.PendingDDLHeader, bool) {
-	for _, id := range slices.Sorted(maps.Keys(m.tables)) {
-		t := m.tables[id]
-		if t == nil {
-			continue
-		}
-		if hdr, ok := t.PendingHeader(jid); ok {
-			return t, hdr, true
-		}
-	}
-	return nil, catalog.PendingDDLHeader{}, false
-}
-
-func singlePromotedPendingDDL(oldTbl, newTbl *catalog.Table) (ids.JobID, catalog.PendingDDLHeader, bool) {
+func singlePromotedPendingDDL(oldTbl, newTbl *catalog.Table) (ids.JobID, bool) {
 	if len(oldTbl.PendingDDL) != len(newTbl.PendingDDL) || len(oldTbl.PendingDDL) == 0 {
-		return ids.JobID{}, catalog.PendingDDLHeader{}, false
+		return ids.JobID{}, false
 	}
 	var (
-		promotedID  ids.JobID
-		promotedHdr catalog.PendingDDLHeader
-		changes     int
+		promotedID ids.JobID
+		changes    int
 	)
 	for _, np := range newTbl.PendingDDL {
 		nh := np.DDLHeader()
 		oh, existed := oldTbl.PendingHeader(nh.JobID)
 		if !existed {
-			return ids.JobID{}, catalog.PendingDDLHeader{}, false
+			return ids.JobID{}, false
 		}
 		if oh == nh {
 			continue
@@ -492,21 +468,40 @@ func singlePromotedPendingDDL(oldTbl, newTbl *catalog.Table) (ids.JobID, catalog
 		if oh.Stage == catalog.StageDeleteOnly && nh.Stage == catalog.StageWriteOnly && !oh.Paused && !nh.Paused && oh.StopSeq == nh.StopSeq {
 			changes++
 			promotedID = nh.JobID
-			promotedHdr = nh
 			continue
 		}
-		return ids.JobID{}, catalog.PendingDDLHeader{}, false
+		return ids.JobID{}, false
 	}
 	if changes != 1 {
-		return ids.JobID{}, catalog.PendingDDLHeader{}, false
+		return ids.JobID{}, false
 	}
-	return promotedID, promotedHdr, true
+	return promotedID, true
+}
+
+// checkImmutableJobFields fails TX-2 when rec differs from prev in any field
+// but the ones that the life of a job changes: Status, ProcessedRows, and
+// StopSeq.
+func checkImmutableJobFields(prev, rec jobfmt.JobRecord, what string, add func(invariant, format string, args ...any)) {
+	rec.Status, rec.ProcessedRows, rec.StopSeq = prev.Status, prev.ProcessedRows, prev.StopSeq
+	want, err := jobfmt.EncodeJobRecord(prev)
+	if err != nil {
+		add("TX-2", "%s cannot encode the prior job record: %v", what, err)
+		return
+	}
+	got, err := jobfmt.EncodeJobRecord(rec)
+	if err != nil {
+		add("TX-2", "%s cannot encode the new job record: %v", what, err)
+		return
+	}
+	if !bytes.Equal(got, want) {
+		add("TX-2", "%s changed an immutable field of the job record", what)
+	}
 }
 
 // CheckJobCommit validates that ch contains ONLY the exact allowed descriptors,
 // peer descriptors, nominal types, dropped ranges, and row/entry/counter
 // effects for jc on shard, failing TX-2 on any mismatch or extra write.
-func CheckJobCommit(m *Model, shard ids.ShardID, jc JobCommit, ch *EntryChanges, add func(invariant, format string, args ...any)) {
+func CheckJobCommit(m *Model, shard opt.Val[ids.ShardID], jc JobCommit, ch *EntryChanges, add func(invariant, format string, args ...any)) {
 	MatchJobCommit(jc, JobCommitCases[struct{}]{
 		Register: func(c JobRegisterCommit) struct{} {
 			what := fmt.Sprintf("job register commit %s", c.Meta.JobID)
@@ -601,6 +596,7 @@ func CheckJobCommit(m *Model, shard ids.ShardID, jc JobCommit, ch *EntryChanges,
 			checkMetaOwnerShard(shard, "job control", c.Meta.JobID, add)
 			checkNoForbiddenJobEffects(ch, false, add)
 			checkNoDataEffects(ch, add)
+			checkImmutableJobFields(c.Prev, c.Record, what, add)
 			oldTbl := m.tables[c.TableID]
 			switch c.Record.State() {
 			case jobfmt.JobStatePaused, jobfmt.JobStateRunning:
@@ -662,6 +658,7 @@ func CheckJobCommit(m *Model, shard ids.ShardID, jc JobCommit, ch *EntryChanges,
 			checkMetaOwnerShard(shard, "job finalize", c.Meta.JobID, add)
 			checkNoForbiddenJobEffects(ch, false, add)
 			checkNoDataEffects(ch, add)
+			checkImmutableJobFields(c.Prev, c.Record, what, add)
 			if c.Record.StopSeq != c.Prev.StopSeq {
 				add("TX-2", "%s changed stop_seq from %d to %d", what, c.Prev.StopSeq, c.Record.StopSeq)
 			}
@@ -699,6 +696,7 @@ func CheckJobCommit(m *Model, shard ids.ShardID, jc JobCommit, ch *EntryChanges,
 			checkMetaOwnerShard(shard, "job fail", c.Meta.JobID, add)
 			checkNoForbiddenJobEffects(ch, false, add)
 			checkNoDataEffects(ch, add)
+			checkImmutableJobFields(c.Prev, c.Record, what, add)
 			checkAbortTransition(m, c.TableID, c.Meta.JobID, what, ch, add)
 			return struct{}{}
 		},
@@ -707,6 +705,7 @@ func CheckJobCommit(m *Model, shard ids.ShardID, jc JobCommit, ch *EntryChanges,
 			checkMetaOwnerShard(shard, "job progress update", c.Meta.JobID, add)
 			checkNoForbiddenJobEffects(ch, false, add)
 			checkNoDataEffects(ch, add)
+			checkImmutableJobFields(c.Prev, c.Record, what, add)
 			if len(ch.Ranges) > 0 {
 				add("TX-2", "%s mutated %d ranges", what, len(ch.Ranges))
 			}
@@ -724,7 +723,7 @@ func CheckJobCommit(m *Model, shard ids.ShardID, jc JobCommit, ch *EntryChanges,
 			return struct{}{}
 		},
 		ProgressCleanup: func(c JobProgressCleanupCommit) struct{} {
-			if shard == shardmap.MetaID {
+			if sid, known := shard.Get(); known && sid == shardmap.MetaID {
 				add("TX-2", "job progress cleanup commit appeared on Meta shard")
 			}
 			checkNoForbiddenJobEffects(ch, false, add)

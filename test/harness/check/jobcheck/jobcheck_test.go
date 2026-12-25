@@ -245,6 +245,19 @@ func TestJobCheckDropCascadeDroppedSpansAndCoalescedPauseResume(t *testing.T) {
 		t.Fatalf("coalesced PAUSE->RESUME->PAUSE->RESUME violations = %+v, want none", fCoal.Violations())
 	}
 
+	// A chunk after the resume whose catalog version is before that of the
+	// stop -> JB-3.
+	staleCat := append(append([]RawFrame(nil), coalesced[:4]...),
+		RawFrame{ShardID: shardmap.GlobalID, LSN: 14, Entry: logentry.Entry{LSN: 14, CatalogVersion: 1, Mutations: []logentry.Mutation{makeChunkPut(t, jid, 4, 2, true)}}},
+	)
+	fCat := checkcore.NewFindings(nil, nil)
+	if err := Check(Input{ShardMap: sm, RawFrames: staleCat, Findings: fCat}); err != nil {
+		t.Fatal(err)
+	}
+	if len(fCat.Violations()) == 0 || !strings.Contains(fCat.Violations()[0].Message, "stale catalog version") {
+		t.Fatalf("stale catalog version violations = %+v, want JB-3 stale catalog version", fCat.Violations())
+	}
+
 	// F5: Chunk writing into a previously DroppedSpan on the same shard -> JB-3!
 	dropSpan := keyspace.Span{Start: []byte{0x02, 0x00}, End: []byte{0x02, 0xff}}
 	spanFrames := []RawFrame{

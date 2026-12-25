@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -46,9 +47,9 @@ func checkNoDataEffects(ch *EntryChanges, add func(invariant, format string, arg
 	}
 }
 
-func checkMetaOwnerShard(shard ids.ShardID, what string, jid ids.JobID, add func(invariant, format string, args ...any)) {
-	if shard != "" && shard != shardmap.MetaID {
-		add("TX-2", "%s commit for job %s appeared on non-Meta shard %q", what, jid, shard)
+func checkMetaOwnerShard(shard opt.Val[ids.ShardID], what string, jid ids.JobID, add func(invariant, format string, args ...any)) {
+	if sid, known := shard.Get(); known && sid != shardmap.MetaID {
+		add("TX-2", "%s commit for job %s appeared on non-Meta shard %q", what, jid, sid)
 	}
 }
 

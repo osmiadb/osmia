@@ -22,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
@@ -81,6 +82,25 @@ func putDirectJob(t *testing.T, p *Processor, rec jobfmt.JobRecord) {
 	if _, err := p.commitCatalog(t.Context(), tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// jobRecords returns every persisted job record, finished ones included.
+func jobRecords(t *testing.T, p *Processor) []jobfmt.JobRecord {
+	t.Helper()
+	v, err := p.storage.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []jobfmt.JobRecord
+	err = v.Scan(keys.Job.Tag(), keys.Job.End(), func(_, value []byte) error {
+		rec, derr := jobfmt.DecodeJobRecord(value)
+		out = append(out, rec)
+		return derr
+	})
+	if err := errors.Join(err, v.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 func countEventLines(logs, event string) int {

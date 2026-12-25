@@ -531,3 +531,50 @@ func TestWakeMetaDoesNotScanRetentionAndChunkedScanBoundsWork(t *testing.T) {
 		t.Fatalf("evicted = %v, want %v", evicted, wantEvicted)
 	}
 }
+
+func TestRetentionInvalidationDuringChunkedScanRescans(t *testing.T) {
+	v := clock.NewVirtual(clock.Real{})
+	f := newFakeHarness()
+	r, cfg := f.runner(t, v)
+	r.policy.scanChunk = 1
+
+	// Each full scan has two chunks. A job record changes while the first
+	// scan reads its second chunk.
+	fullScans := 0
+	cfg.ReadShardJobSnapshotChunk = func(_ context.Context, sid ids.ShardID, start opt.Val[ids.JobID], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
+		chunk := queryprocessor.JobShardSnapshotChunk{Counts: queryprocessor.JobShardCounts{ShardID: sid, Running: 1}}
+		if !start.IsSome() {
+			fullScans++
+			chunk.Next = opt.Some(testJobID(2))
+			return chunk, nil
+		}
+		if fullScans == 1 {
+			r.WakeRetention(shardmap.MetaID)
+		} else {
+			chunk.Counts = queryprocessor.JobShardCounts{ShardID: sid, Paused: 1}
+		}
+		return chunk, nil
+	}
+	bind(r, cfg)
+
+	// No background task is started, so only the returned Next asks for more
+	// work.
+	for steps, more := 0, true; more; steps++ {
+		if steps == 10 {
+			t.Fatal("retention did not settle in 10 steps")
+		}
+		next, err := r.retentionStep(t.Context(), r.metaRetention)
+		if err != nil {
+			t.Fatal(err)
+		}
+		more = next.More
+	}
+	if fullScans != 2 {
+		t.Fatalf("full scans = %d, want 2", fullScans)
+	}
+	got, cached := r.metaRetention.cachedIfFresh()
+	want := queryprocessor.JobShardCounts{ShardID: shardmap.MetaID, Running: 1, Paused: 1}
+	if !cached || got != want {
+		t.Fatalf("cached metrics = (%+v, %t), want %+v", got, cached, want)
+	}
+}

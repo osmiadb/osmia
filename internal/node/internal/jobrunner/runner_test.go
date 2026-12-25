@@ -132,7 +132,7 @@ func (f *fakeHarness) runner(t *testing.T, v *clock.Virtual) (*Runner, Config) {
 			defer f.mu.Unlock()
 			return f.foreground[sid]
 		},
-		ListMetaDDLJobs: func(context.Context) ([]queryprocessor.MetaDDLJob, error) {
+		ListActiveMetaDDLJobs: func(context.Context) ([]queryprocessor.MetaDDLJob, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			return slices.Clone(f.jobs), nil

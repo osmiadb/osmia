@@ -287,7 +287,7 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 			rw.dirtyGen.Add(1)
 			return background.Next{More: true}, nil
 		}
-		if plan.More || rw.dirtyGen.Load() != cur.gen {
+		if plan.More {
 			return background.Next{More: true}, nil
 		}
 	}

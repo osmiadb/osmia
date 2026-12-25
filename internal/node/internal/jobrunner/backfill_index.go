@@ -72,7 +72,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	useAlone := w.singleConflicts[task.JobID] >= aloneConflictThreshold
 	w.mu.Unlock()
 
-	metaJobs, err := cfg.ListMetaDDLJobs(ctx)
+	metaJobs, err := cfg.ListActiveMetaDDLJobs(ctx)
 	if err != nil {
 		if isLeaderLost(err) {
 			return background.Next{}, nil

@@ -9,7 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
-	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 )
@@ -173,15 +172,41 @@ func TestReadShardJobSnapshotKeyPlusValueBytesAndChunking(t *testing.T) {
 		t.Fatalf("chunked scan = (counts=%d bytes=%d ids=%v), want (5, %d, %v)", gotCounts, gotTotal, gotIDs, wantTotal, wantIDs)
 	}
 
-	// Verify non-terminal DML FAILED (FinishedAt absent) is not evicted by DeleteShardJobs.
-	jDML := testRetentionJobID(t, 9)
-	dmlRec := makeRetentionJobRec(jDML, jobfmt.StatusFailed{
-		FinishedAt: opt.None[ids.EpochMicros](),
-		Failure:    jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "failed"},
-	}, ddlSpec)
-	// StatusFailed without FinishedAt represents a non-terminal DML failure;
-	// finishedAtOf must exclude it from retention eviction.
-	if _, ok := finishedAtOf(dmlRec); ok {
-		t.Fatal("finishedAtOf returned true for non-terminal StatusFailed without FinishedAt")
+}
+
+func TestDeleteShardJobsWhenBackgroundPausedBeforeCommit(t *testing.T) {
+	var full atomic.Bool
+	l, hookAdj := startWithDiskFull(t, &full, true)
+	coord := NewJobCoordinator(l)
+	ddlSpec := jobfmt.DDLJobSpec{NamespaceID: 1, TableID: 2, CatalogVersion: 3}
+
+	jDone := testRetentionJobID(t, 11)
+	putDirectJob(t, l, makeRetentionJobRec(jDone, jobfmt.StatusSucceeded{FinishedAt: 2000}, ddlSpec))
+
+	// PAUSE BACKGROUND commits after the deletion passed every check and
+	// before the deletion commits.
+	var paused atomic.Bool
+	hookAdj.beforeCommit = func() {
+		if !paused.CompareAndSwap(false, true) {
+			return
+		}
+		if _, err := l.Control(t.Context(), "PAUSE BACKGROUND", nil, internalcap.MintLoopbackControl()); err != nil {
+			t.Error(err)
+		}
+	}
+
+	deleted, bgOff, err := coord.DeleteShardJobs(t.Context(), shardmap.MetaID, []ids.JobID{jDone})
+	if err != nil || !bgOff || deleted != 0 {
+		t.Fatalf("DeleteShardJobs = (deleted=%d, bgOff=%t, err=%v), want (0, true, nil)", deleted, bgOff, err)
+	}
+	if !paused.Load() {
+		t.Fatal("DeleteShardJobs never reached commit")
+	}
+	snap, err := coord.ReadShardJobSnapshot(t.Context(), shardmap.MetaID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Counts.Succeeded != 1 {
+		t.Fatalf("post-pause counts = %+v, want Succeeded=1", snap.Counts)
 	}
 }

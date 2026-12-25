@@ -91,19 +91,27 @@ func (j *jobHookJournal) ReadLSN(ctx context.Context) (logentry.LSN, error) {
 	return j.Journal.ReadLSN(ctx)
 }
 
+// mustSingleDDLJob returns the Meta DDL job jid, finished or not.
 func mustSingleDDLJob(t *testing.T, coord *JobCoordinator, jid ids.JobID) MetaDDLJob {
 	t.Helper()
-	jobs, err := coord.ListMetaDDLJobs(t.Context())
+	rec := readJobRecordDirect(t, coord.meta, jid)
+	spec, isDDL := rec.Spec.(jobfmt.DDLJobSpec)
+	if !isDDL {
+		t.Fatalf("job %s spec = %T, want DDLJobSpec", jid, rec.Spec)
+	}
+	v, err := coord.meta.storage.View()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, j := range jobs {
-		if j.Record.ID == jid {
-			return j
-		}
+	defer func() { _ = v.Close() }()
+	catVer := v.CatalogVersion()
+	cv := coord.meta.catalogs.Take(catVer)
+	defer coord.meta.catalogs.Release(cv)
+	job, err := metaDDLJobOf(cv.Reader(v.Get), catVer, rec, spec)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatalf("job %s not found in Meta DDL jobs", jid)
-	return MetaDDLJob{}
+	return job
 }
 
 func TestNonPublicIndexExcludedFromReadsAndWrites(t *testing.T) {
@@ -1217,7 +1225,7 @@ func TestBuildAgainAfterTheJobEndedReportsTheChangedFence(t *testing.T) {
 	}
 }
 
-func TestListMetaDDLJobsLeavesTheTenancyOfADroppedTableUnknown(t *testing.T) {
+func TestMetaDDLJobLeavesTheTenancyOfADroppedTableUnknown(t *testing.T) {
 	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
 	batch(t, l, step("CREATE TABLE sh (id INT64, k INT64, PRIMARY KEY (id)) SHARED"))
 	coord := NewJobCoordinator(l)

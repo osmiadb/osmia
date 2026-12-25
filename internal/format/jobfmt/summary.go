@@ -21,10 +21,14 @@ type JobRecordSummary struct {
 }
 
 // DecodeJobRecordSummary parses only the envelope fields of data (job_id,
-// state, finished_at_micros, spec kind/IDs, and presence of owner/failure)
-// while skipping Owner.Roles, Statement, and Failure string allocations.
-// Envelope validation matches DecodeJobRecord so any record rejected here is
-// also rejected by DecodeJobRecord.
+// statement, state, finished_at_micros, spec IDs, and presence of
+// owner/failure) while skipping the contents of the owner and failure
+// messages. It reads the wire format as DecodeJobRecord does: a known field
+// with another wire type is an unknown field and is skipped, the last
+// occurrence of a scalar wins, and repeated submessages merge. A record
+// rejected here is also rejected by DecodeJobRecord. A record accepted here
+// can be rejected by DecodeJobRecord only for the contents of the owner or
+// failure messages.
 func DecodeJobRecordSummary(data []byte) (JobRecordSummary, error) {
 	if len(data) > MaxRecordBytes {
 		return JobRecordSummary{}, fmt.Errorf("decode job record summary: %d bytes exceeds limit %d", len(data), MaxRecordBytes)
@@ -41,113 +45,51 @@ func DecodeJobRecordSummary(data []byte) (JobRecordSummary, error) {
 		nsID        uint64
 		tblID       uint64
 	)
-	rest := data
-	for len(rest) > 0 {
-		num, typ, n := protowire.ConsumeTag(rest)
-		if n < 0 {
-			return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", protowire.ParseError(n))
-		}
-		rest = rest[n:]
-		switch int32(num) {
-		case 1:
-			if typ != protowire.BytesType {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: job_id has wire type %d", typ)
-			}
-			v, m := protowire.ConsumeBytes(rest)
-			if m < 0 {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", protowire.ParseError(m))
-			}
+	err := rangeFields(data, func(num protowire.Number, typ protowire.Type, rest []byte) (int, error) {
+		switch {
+		case num == 1 && typ == protowire.BytesType:
+			v, n := protowire.ConsumeBytes(rest)
 			rawID = v
-			rest = rest[m:]
-		case 2:
-			if typ != protowire.BytesType {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: statement has wire type %d", typ)
-			}
-			v, m := protowire.ConsumeBytes(rest)
-			if m < 0 {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", protowire.ParseError(m))
+			return n, nil
+		case num == 2 && typ == protowire.BytesType:
+			v, n := protowire.ConsumeBytes(rest)
+			// A string field must be UTF-8 at every occurrence, not only
+			// at the last one.
+			if n >= 0 && !utf8.Valid(v) {
+				return 0, errors.New("statement is not valid UTF-8")
 			}
 			stmtBytes = v
-			rest = rest[m:]
-		case 3:
-			if typ != protowire.VarintType {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: state has wire type %d", typ)
-			}
-			v, m := protowire.ConsumeVarint(rest)
-			if m < 0 {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", protowire.ParseError(m))
-			}
+			return n, nil
+		case num == 3 && typ == protowire.VarintType:
+			v, n := protowire.ConsumeVarint(rest)
 			rawState = internalv1.JobState(v)
-			rest = rest[m:]
-		case 4, 7:
-			if typ != protowire.VarintType {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: field %d has wire type %d", num, typ)
-			}
-			_, m := protowire.ConsumeVarint(rest)
-			if m < 0 {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", protowire.ParseError(m))
-			}
-			rest = rest[m:]
-		case 5:
-			if typ != protowire.Fixed64Type {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: started_at_micros has wire type %d", typ)
-			}
-			_, m := protowire.ConsumeFixed64(rest)
-			if m < 0 {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", protowire.ParseError(m))
-			}
-			rest = rest[m:]
-		case 6:
-			if typ != protowire.Fixed64Type {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: finished_at_micros has wire type %d", typ)
-			}
-			v, m := protowire.ConsumeFixed64(rest)
-			if m < 0 {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", protowire.ParseError(m))
-			}
+			return n, nil
+		case num == 6 && typ == protowire.Fixed64Type:
+			v, n := protowire.ConsumeFixed64(rest)
 			hasFinished = true
 			finishedAt = ids.EpochMicros(v)
-			rest = rest[m:]
-		case 8:
-			if typ != protowire.BytesType {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: owner has wire type %d", typ)
-			}
-			_, m := protowire.ConsumeBytes(rest)
-			if m < 0 {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", protowire.ParseError(m))
-			}
+			return n, nil
+		case num == 8 && typ == protowire.BytesType:
+			_, n := protowire.ConsumeBytes(rest)
 			hasOwner = true
-			rest = rest[m:]
-		case 9:
-			if typ != protowire.BytesType {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: failure has wire type %d", typ)
-			}
-			_, m := protowire.ConsumeBytes(rest)
-			if m < 0 {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", protowire.ParseError(m))
-			}
+			return n, nil
+		case num == 9 && typ == protowire.BytesType:
+			_, n := protowire.ConsumeBytes(rest)
 			hasFailure = true
-			rest = rest[m:]
-		case 10:
-			if typ != protowire.BytesType {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: ddl spec has wire type %d", typ)
-			}
-			v, m := protowire.ConsumeBytes(rest)
-			if m < 0 {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", protowire.ParseError(m))
-			}
-			if err := consumeDDLSpecSummary(v, &nsID, &tblID); err != nil {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", err)
+			return n, nil
+		case num == 10 && typ == protowire.BytesType:
+			v, n := protowire.ConsumeBytes(rest)
+			if n < 0 {
+				return n, nil
 			}
 			hasDDL = true
-			rest = rest[m:]
+			return n, consumeDDLSpecSummary(v, &nsID, &tblID)
 		default:
-			m := protowire.ConsumeFieldValue(num, typ, rest)
-			if m < 0 {
-				return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", protowire.ParseError(m))
-			}
-			rest = rest[m:]
+			return protowire.ConsumeFieldValue(num, typ, rest), nil
 		}
+	})
+	if err != nil {
+		return JobRecordSummary{}, fmt.Errorf("decode job record summary: %w", err)
 	}
 
 	id, err := ids.JobIDFromBytes(rawID)
@@ -185,57 +127,50 @@ func DecodeJobRecordSummary(data []byte) (JobRecordSummary, error) {
 	}, nil
 }
 
-func consumeDDLSpecSummary(data []byte, nsID, tblID *uint64) error {
+// rangeFields calls field for each field of the encoded message data. field
+// consumes the value at the start of rest and returns its length, or a
+// negative protowire error code. Field numbers outside the valid range are
+// rejected.
+func rangeFields(data []byte, field func(num protowire.Number, typ protowire.Type, rest []byte) (int, error)) error {
 	rest := data
 	for len(rest) > 0 {
 		num, typ, n := protowire.ConsumeTag(rest)
 		if n < 0 {
 			return protowire.ParseError(n)
 		}
-		rest = rest[n:]
-		switch int32(num) {
-		case 1:
-			if typ != protowire.VarintType {
-				return fmt.Errorf("DDL namespace_id has wire type %d", typ)
-			}
-			v, m := protowire.ConsumeVarint(rest)
-			if m < 0 {
-				return protowire.ParseError(m)
-			}
-			if v != 0 {
-				*nsID = v
-			}
-			rest = rest[m:]
-		case 2:
-			if typ != protowire.VarintType {
-				return fmt.Errorf("DDL table_id has wire type %d", typ)
-			}
-			v, m := protowire.ConsumeVarint(rest)
-			if m < 0 {
-				return protowire.ParseError(m)
-			}
-			if v != 0 {
-				*tblID = v
-			}
-			rest = rest[m:]
-		case 3:
-			if typ != protowire.VarintType {
-				return fmt.Errorf("DDL catalog_version has wire type %d", typ)
-			}
-			_, m := protowire.ConsumeVarint(rest)
-			if m < 0 {
-				return protowire.ParseError(m)
-			}
-			rest = rest[m:]
-		default:
-			m := protowire.ConsumeFieldValue(num, typ, rest)
-			if m < 0 {
-				return protowire.ParseError(m)
-			}
-			rest = rest[m:]
+		if num > protowire.MaxValidNumber {
+			return fmt.Errorf("field number %d is out of range", num)
 		}
+		rest = rest[n:]
+		m, err := field(num, typ, rest)
+		if err != nil {
+			return err
+		}
+		if m < 0 {
+			return protowire.ParseError(m)
+		}
+		rest = rest[m:]
 	}
 	return nil
+}
+
+// consumeDDLSpecSummary merges one DDL spec message into nsID and tblID. A
+// field that is present overwrites the earlier value, even with zero.
+func consumeDDLSpecSummary(data []byte, nsID, tblID *uint64) error {
+	return rangeFields(data, func(num protowire.Number, typ protowire.Type, rest []byte) (int, error) {
+		switch {
+		case num == 1 && typ == protowire.VarintType:
+			v, n := protowire.ConsumeVarint(rest)
+			*nsID = v
+			return n, nil
+		case num == 2 && typ == protowire.VarintType:
+			v, n := protowire.ConsumeVarint(rest)
+			*tblID = v
+			return n, nil
+		default:
+			return protowire.ConsumeFieldValue(num, typ, rest), nil
+		}
+	})
 }
 
 func validateJobState(state JobState, kind JobKind, hasFinished bool, finishedAt ids.EpochMicros, hasFailure bool) (opt.Val[ids.EpochMicros], error) {

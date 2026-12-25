@@ -38,7 +38,7 @@ func jobRunnerConfig(n *Node, metaProc *queryprocessor.Processor) jobrunner.Conf
 		IsBackgroundPaused:        coord.IsBackgroundPaused,
 		IsDiskFull:                n.diskMon.IsDiskFull,
 		ForegroundCount:           coord.ForegroundCount,
-		ListMetaDDLJobs:           coord.ListActiveMetaDDLJobs,
+		ListActiveMetaDDLJobs:     coord.ListActiveMetaDDLJobs,
 		ListShardPendingAddIndex:  coord.ListShardPendingAddIndex,
 		ReadShardProgress:         coord.ReadShardProgress,
 		SweepOrphanProgress:       coord.SweepOrphanProgress,

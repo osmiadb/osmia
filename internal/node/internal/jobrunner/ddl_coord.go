@@ -31,7 +31,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 	if paused {
 		return background.Next{}, nil
 	}
-	jobs, err := cfg.ListMetaDDLJobs(ctx)
+	jobs, err := cfg.ListActiveMetaDDLJobs(ctx)
 	if err != nil {
 		if isLeaderLost(err) {
 			return background.Next{}, nil

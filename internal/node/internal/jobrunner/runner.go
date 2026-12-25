@@ -81,7 +81,7 @@ type Config struct {
 	IsBackgroundPaused       func(ctx context.Context) (bool, error)
 	IsDiskFull               func() bool
 	ForegroundCount          func(shardID ids.ShardID) int
-	ListMetaDDLJobs          func(ctx context.Context) ([]queryprocessor.MetaDDLJob, error)
+	ListActiveMetaDDLJobs    func(ctx context.Context) ([]queryprocessor.MetaDDLJob, error)
 	ListShardPendingAddIndex func(ctx context.Context, shardID ids.ShardID) ([]queryprocessor.PendingAddIndexTask, error)
 	ReadShardProgress        func(ctx context.Context, shardID ids.ShardID, tenantTypeID ids.TenantTypeID, jobID ids.JobID) (jobfmt.JobProgress, bool, error)
 	// SweepOrphanProgress returns the number of keys that it deleted, or no

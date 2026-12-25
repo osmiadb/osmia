@@ -122,20 +122,11 @@ type MetaDDLJob struct {
 	Header    opt.Val[catalog.PendingDDLHeader]
 }
 
-// ListMetaDDLJobs returns all persisted DDL job records (0x06) on the Meta
-// Shard paired with their target table's current PendingDDL header, reading
-// locally applied state without opening a foreground snapshot.
-func (c *JobCoordinator) ListMetaDDLJobs(_ context.Context) ([]MetaDDLJob, error) {
-	return c.listMetaDDLJobs(true)
-}
-
-// ListActiveMetaDDLJobs returns only non-terminal persisted DDL job records
-// (0x06) on the Meta Shard, skipping full decoding of finished records.
-func (c *JobCoordinator) ListActiveMetaDDLJobs(_ context.Context) ([]MetaDDLJob, error) {
-	return c.listMetaDDLJobs(false)
-}
-
-func (c *JobCoordinator) listMetaDDLJobs(includeTerminal bool) (out []MetaDDLJob, retErr error) {
+// ListActiveMetaDDLJobs returns the non-terminal DDL job records (0x06) on the
+// Meta Shard paired with their target table's current PendingDDL header,
+// reading locally applied state without opening a foreground snapshot. It does
+// not fully decode finished records.
+func (c *JobCoordinator) ListActiveMetaDDLJobs(_ context.Context) (out []MetaDDLJob, retErr error) {
 	v, err := c.meta.storage.View()
 	if err != nil {
 		return nil, snapshots.StateStopped()
@@ -146,14 +137,12 @@ func (c *JobCoordinator) listMetaDDLJobs(includeTerminal bool) (out []MetaDDLJob
 	defer c.meta.catalogs.Release(cv)
 	cat := cv.Reader(v.Get)
 	err = v.Scan(keys.Job.Tag(), keys.Job.End(), func(_, value []byte) error {
-		if !includeTerminal {
-			sum, derr := jobfmt.DecodeJobRecordSummary(value)
-			if derr != nil {
-				return derr
-			}
-			if sum.State.IsTerminal(sum.Kind) {
-				return nil
-			}
+		sum, derr := jobfmt.DecodeJobRecordSummary(value)
+		if derr != nil {
+			return derr
+		}
+		if sum.State.IsTerminal(sum.Kind) {
+			return nil
 		}
 		rec, derr := jobfmt.DecodeJobRecord(value)
 		if derr != nil {
@@ -163,26 +152,32 @@ func (c *JobCoordinator) listMetaDDLJobs(includeTerminal bool) (out []MetaDDLJob
 		if !isDDL {
 			return nil
 		}
-		entry := MetaDDLJob{
-			Record:             rec,
-			Spec:               spec,
-			MetaCatalogVersion: catVer,
-		}
-		if d, found, derr := cat.Descriptor(spec.TableID); derr == nil && found {
-			if tbl, isTbl := d.(*catalog.Table); isTbl {
-				entry.TenantTypeID = tbl.TenantTypeID()
-				entry.HasTenant = opt.Some(tbl.HasTenant())
-				if hdr, ok := findPendingHeader(tbl, rec.ID); ok {
-					entry.Header = opt.Some(hdr)
-				}
-			}
-		} else if derr != nil {
+		entry, derr := metaDDLJobOf(cat, catVer, rec, spec)
+		if derr != nil {
 			return derr
 		}
 		out = append(out, entry)
 		return nil
 	})
 	return out, err
+}
+
+// metaDDLJobOf pairs rec with the table ownership and PendingDDL header that
+// cat holds at catalog version catVer.
+func metaDDLJobOf(cat catalog.Reader, catVer logentry.LSN, rec jobfmt.JobRecord, spec jobfmt.DDLJobSpec) (MetaDDLJob, error) {
+	entry := MetaDDLJob{Record: rec, Spec: spec, MetaCatalogVersion: catVer}
+	d, found, err := cat.Descriptor(spec.TableID)
+	if err != nil || !found {
+		return entry, err
+	}
+	if tbl, isTbl := d.(*catalog.Table); isTbl {
+		entry.TenantTypeID = tbl.TenantTypeID()
+		entry.HasTenant = opt.Some(tbl.HasTenant())
+		if hdr, ok := findPendingHeader(tbl, rec.ID); ok {
+			entry.Header = opt.Some(hdr)
+		}
+	}
+	return entry, nil
 }
 
 func (c *JobCoordinator) activeDDLJobSpec(jobID ids.JobID) (spec opt.Val[jobfmt.DDLJobSpec], retErr error) {
@@ -952,24 +947,6 @@ func (c *JobCoordinator) readShardJobSnapshot(shardID ids.ShardID, startFrom opt
 		return JobShardSnapshotChunk{}, scanErr
 	}
 	return chunk, nil
-}
-
-func finishedAtOf(rec jobfmt.JobRecord) (ids.EpochMicros, bool) {
-	if rec.Spec == nil || !rec.State().IsTerminal(rec.Spec.Kind()) {
-		return 0, false
-	}
-	switch st := rec.Status.(type) {
-	case jobfmt.StatusSucceeded:
-		return st.FinishedAt, true
-	case jobfmt.StatusKilled:
-		return st.FinishedAt, true
-	case jobfmt.StatusFailed:
-		return st.FinishedAt.Get()
-	case jobfmt.StatusRunning, jobfmt.StatusPaused, nil:
-		return 0, false
-	default:
-		return 0, false
-	}
 }
 
 // DeleteShardJobs transactionally deletes terminal 0x06 job records named by

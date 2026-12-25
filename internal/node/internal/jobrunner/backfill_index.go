@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next, error) {
@@ -26,7 +27,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		}
 		return background.Next{After: retryInterval}, nil
 	}
-	if paused {
+	if paused && (!testport.Enabled || !testport.Defect(testport.DefectJobRunsWhileBackgroundPaused)) {
 		return background.Next{}, nil
 	}
 	if w.sweepNeeded.Swap(false) {
@@ -80,7 +81,8 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 		return background.Next{After: retryInterval}, nil
 	}
 	i := slices.IndexFunc(metaJobs, func(j queryprocessor.MetaDDLJob) bool { return j.Record.ID == task.JobID })
-	if i < 0 || metaJobs[i].Record.State().IsTerminal(metaJobs[i].Record.Spec.Kind()) || metaJobs[i].Record.State() == jobfmt.JobStatePaused {
+	ignoreStopFence := testport.Enabled && testport.Defect(testport.DefectJobChunkIgnoresStopFence)
+	if i < 0 || (!ignoreStopFence && (metaJobs[i].Record.State().IsTerminal(metaJobs[i].Record.Spec.Kind()) || metaJobs[i].Record.State() == jobfmt.JobStatePaused)) {
 		w.advance(task)
 		r.WakeMeta()
 		return background.Next{After: retryInterval}, nil

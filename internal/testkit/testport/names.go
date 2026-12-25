@@ -169,6 +169,10 @@ const (
 	DefectWatchSkipsPreSendAuthRecheck        = "watch_skips_pre_send_auth_recheck"
 	DefectWatchIgnoresFenceApply              = "watch_ignores_fence_apply"
 	DefectWatchPinsPhase1Snapshot             = "watch_pins_phase1_snapshot"
+	DefectJobPromotesPublicBeforeBackfill     = "job_promotes_public_before_backfill"
+	DefectJobBackfillConflictsWithReads       = "job_backfill_conflicts_with_reads"
+	DefectJobChunkIgnoresStopFence            = "job_chunk_ignores_stop_fence"
+	DefectJobRunsWhileBackgroundPaused        = "job_runs_while_background_paused"
 
 	// The scenes.
 	CpartSealed                    = "cpart_sealed"
@@ -216,4 +220,8 @@ const (
 	WatchHistoryTrimmed            = "watch_history_trimmed"
 	WatchFenceEvicted              = "watch_fence_evicted"
 	KillWatchDiskFullAdmitted      = "kill_watch_disk_full_admitted"
+	JobDDLCompleted                = "job_ddl_completed"
+	JobDDLAborted                  = "job_ddl_aborted"
+	JobStopBarrierAcked            = "job_stop_barrier_acked"
+	JobChunkBuiltAgain             = "job_chunk_built_again"
 )

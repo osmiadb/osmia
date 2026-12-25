@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -33,10 +34,14 @@ type Model struct {
 	types     map[catalog.ObjectID]*catalog.NominalType
 	typeNames map[string]catalog.ObjectID
 	// rows holds the rows of each table, by their keys in the Table / State
-	// layer, and keys holds the key of each row of a table by the text of
-	// the key of the row.
-	rows map[catalog.ObjectID]map[string]StoredRow
-	keys map[catalog.ObjectID]map[string]string
+	// layer, rawRows holds the latest raw row bytes for field-presence checks
+	// during BackfillColumn verification, and keys holds the key of each row
+	// of a table by the text of the key of the row.
+	rows    map[catalog.ObjectID]map[string]StoredRow
+	rawRows map[catalog.ObjectID]map[string][]byte
+	keys    map[catalog.ObjectID]map[string]string
+	// jobRecords tracks the latest committed Meta job record (0x06) by job ID.
+	jobRecords map[ids.JobID]jobfmt.JobRecord
 	// versions holds the states of each name, in LSN order, after each
 	// commit that changed it. Before its first version, a name has no
 	// table.
@@ -159,7 +164,9 @@ func NewModel(layout sqlmodel.TenantLayout) *Model {
 		types:        map[catalog.ObjectID]*catalog.NominalType{},
 		typeNames:    map[string]catalog.ObjectID{},
 		rows:         map[catalog.ObjectID]map[string]StoredRow{},
+		rawRows:      map[catalog.ObjectID]map[string][]byte{},
 		keys:         map[catalog.ObjectID]map[string]string{},
+		jobRecords:   map[ids.JobID]jobfmt.JobRecord{},
 		versions:     map[string][]*TableVersion{},
 		catalogs:     map[logentry.LSN]*sqlmodel.Catalog{},
 		fwdChunks:    map[string][]byte{},
@@ -266,6 +273,7 @@ func (m *Model) removeRow(id catalog.ObjectID, key string) {
 		return
 	}
 	delete(m.rows[id], key)
+	delete(m.rawRows[id], key)
 	if m.keys[id][r.Key] == key {
 		delete(m.keys[id], r.Key)
 	}
@@ -934,8 +942,13 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 		if r, ok := ch.Stored[key]; ok {
 			m.PutRow(t.ID, key, r)
 		}
+		if m.rawRows[t.ID] == nil {
+			m.rawRows[t.ID] = map[string][]byte{}
+		}
+		m.rawRows[t.ID][key] = bytes.Clone(ch.Puts[key])
 		tableChanged(t.ID)
 	}
+	m.applyJobMutations(ch.Jobs)
 	for _, key := range slices.Sorted(maps.Keys(ch.Entries)) {
 		written := ch.Entries[key]
 		if !bytes.HasPrefix([]byte(key), keys.IndexEntry.Tag()) {

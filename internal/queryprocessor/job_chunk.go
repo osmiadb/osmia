@@ -98,7 +98,7 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	if err != nil {
 		return classifyChunkError(err, maxRows)
 	}
-	if paused {
+	if paused && (!testport.Enabled || !testport.Defect(testport.DefectJobRunsWhileBackgroundPaused)) {
 		return ChunkBackgroundPaused{}, nil
 	}
 	if diskfull.IsFull(p.diskFull) {
@@ -156,8 +156,11 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	if !found || !isTable {
 		return ChunkFenceChanged{}, s.Close()
 	}
-	if err := rowwrite.CheckChunkFence(tbl, task.Expected); err != nil {
-		return ChunkFenceChanged{}, s.Close()
+	ignoreStopFence := testport.Enabled && testport.Defect(testport.DefectJobChunkIgnoresStopFence)
+	if !ignoreStopFence {
+		if err := rowwrite.CheckChunkFence(tbl, task.Expected); err != nil {
+			return ChunkFenceChanged{}, s.Close()
+		}
 	}
 	tableName, hasName := resolveTableIdent(s.Scan, spec.NamespaceID, tbl.ID)
 	tableNameStr := tableName.String()
@@ -306,8 +309,12 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	}
 	req.Tenant = sharedrefs.RefTenant(tenant.Key{})
 	req.DiskFullPolicy = commitrequest.DiskFullRejectClient
-	req.Writes = stripBackfillWrites(req.Writes, backfillWrites)
-	req.BackfillWrites = backfillWrites
+	if !testport.Enabled || !testport.Defect(testport.DefectJobBackfillConflictsWithReads) {
+		req.Writes = stripBackfillWrites(req.Writes, backfillWrites)
+		req.BackfillWrites = backfillWrites
+	} else {
+		req.BackfillWrites = nil
+	}
 	req.RowOriginWrites = nil
 	if p.holdsShared() {
 		if err := ComputeSharedDataDelta(&req, tx.PostStepSnapshot().Get, tx.SnapshotCatalog()); err != nil {
@@ -331,6 +338,12 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	case commitrequest.Aborted:
 		return ChunkConflict{LastLSN: ans.LSN}, nil
 	case commitrequest.BuildAgain:
+		if testport.Enabled {
+			testport.Scene(testport.JobChunkBuiltAgain)
+		}
+		if ignoreStopFence {
+			return ChunkConflict{LastLSN: ans.Catalog}, nil
+		}
 		target, ferr := checkChunkFenceAt(ctx, p, task, ans.Catalog)
 		if errors.Is(ferr, rowwrite.ErrChunkFenceChanged) {
 			return ChunkFenceChanged{}, nil

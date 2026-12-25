@@ -1,32 +1,28 @@
 package harness
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
 	"time"
 
+	"connectrpc.com/connect/v2"
+
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
-	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
-	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 	"github.com/osmiadb/osmia/test/harness/check"
-	"github.com/osmiadb/osmia/test/harness/check/checkcore"
-	"github.com/osmiadb/osmia/test/harness/check/completedcheck"
-	"github.com/osmiadb/osmia/test/harness/check/statscheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -36,6 +32,7 @@ const (
 	postDrainProbeTag    = "harness.post_drain_probe"
 	m33AgeQueue          = "alt_ev_m33_age"
 	m33SizeQueue         = "alt_ev_m33_sz"
+	m33LightQueue        = "alt_ev_m33_lq"
 	m33KillTable         = "m33_kill_t"
 	m33TenantTable       = "m33_tn_t"
 	m33OverflowCount     = 20
@@ -56,162 +53,67 @@ type drainedProbeRef struct {
 	selfTag string
 }
 
-// checkM33ServerRun runs completedcheck and statscheck over a server run.
-// completedcheck indexes CommitOps by slice position into ops, whereas
-// statscheck indexes CommitOps by op.ID; callers supply each map separately.
-func checkM33ServerRun(
-	ops []history.Op,
-	layers map[ids.ShardID]history.Model,
-	commitsByShard map[ids.ShardID][]history.Commit,
-	commitOpIdx map[checkcore.CommitRef]int,
-	commitOpID map[checkcore.CommitRef]int,
-	spaceWindows []history.DiskSpaceWindow,
-	drainProbes []drainedProbeRef,
-	layout sqlmodel.TenantLayout,
-) ([]history.Violation, check.Scenes, error) {
-	f := checkcore.NewFindings(nil, nil)
-	sm := shardmap.Default()
-	if err := completedcheck.Check(completedcheck.Input{
-		ShardMap:       sm,
-		LayersByShard:  layers,
-		CommitsByShard: commitsByShard,
-		Ops:            ops,
-		CommitOps:      commitOpIdx,
-		SpaceWindows:   spaceWindows,
-		Findings:       f,
-	}); err != nil {
-		return nil, nil, fmt.Errorf("completedcheck: %w", err)
-	}
-	opByID := make(map[int]history.Op, len(ops))
-	for _, op := range ops {
-		opByID[op.ID] = op
-	}
-	drained := make([]statscheck.DrainedQueriesCheck, 0, len(drainProbes))
-	for _, ref := range drainProbes {
-		op, ok := opByID[ref.opID]
-		if !ok {
-			f.AddViolation("OP-3", "post-drain system.queries probe operation %d missing from history", ref.opID)
-			continue
-		}
-		drained = append(drained, statscheck.DrainedQueriesCheck{
-			Op:           op,
-			SelfQueryTag: opt.Some(ref.selfTag),
-		})
-	}
-	if err := statscheck.Check(statscheck.Input{
-		ShardMap:          sm,
-		LayersByShard:     layers,
-		CommitsByShard:    commitsByShard,
-		Ops:               ops,
-		CommitOps:         commitOpID,
-		DrainedQueries:    drained,
-		PostPurgeActivity: buildPostPurgeActivity(ops, commitsByShard, commitOpID, layout),
-		Findings:          f,
-	}); err != nil {
-		return nil, nil, fmt.Errorf("statscheck: %w", err)
-	}
-	// Strip the 9 child-exported M33 testport scenes so lifeSceneSnapshots
-	// stays the sole authoritative observer on server runs.
-	scenes := f.Scenes()
-	for _, name := range check.M33SceneNames() {
-		delete(scenes, name)
-	}
-	return f.Violations(), scenes, nil
+// isCleanLife reports whether life runs to a clean stop without a kill, disk
+// fault, self-stop, or file-corruption injection.
+func (life serverLife) isCleanLife() bool {
+	return life.want == "" &&
+		life.selfStop == nil &&
+		life.engineFlip == nil &&
+		life.streamFlip == nil &&
+		life.streamReadFlip == nil &&
+		life.cpartFlip == nil &&
+		(!life.load || (life.kill == nil && len(life.disk) == 0))
 }
 
-// buildPostPurgeActivity finds exact TenantStatsSpan purge commits and records
-// each purge LSN for which a later client operation (including read-only
-// queries that emit no WAL commit) targeting the same tenant started strictly
-// after the purge completed.
-func buildPostPurgeActivity(
-	ops []history.Op,
-	commitsByShard map[ids.ShardID][]history.Commit,
-	commitOpID map[checkcore.CommitRef]int,
-	layout sqlmodel.TenantLayout,
-) map[keyspace.Tenant][]logentry.LSN {
-	if len(ops) == 0 || len(commitsByShard) == 0 {
+func (l *serverLives) newScriptServer(lifeIdx int, p *serverProcess) scriptServer {
+	return scriptServer{
+		dir: l.dir, addr: p.addr, auth: l.auth, layout: l.layout, ctl: p.control, rec: l.rec, worker: l.driver() + 1, scenes: l.scenes,
+		kill:    func() error { return l.killProcess(lifeIdx, p) },
+		jumped:  func() { l.driveJumps++ },
+		violate: func(v history.Violation) { l.driveViolations = append(l.driveViolations, v) },
+		lightOps: func(ctx context.Context) error {
+			if len(l.run.defects) != 0 || l.run.authSeed.IsSome() || p.addr == "" || l.lifeKilled.Load() || p.hasExited() {
+				return nil
+			}
+			return runM33LightOps(ctx, p.addr, l.auth, l.layout, l.run.seed, lifeIdx, l.driver()+14, l.rec)
+		},
+		probe: func(ctx context.Context) error {
+			if p.addr == "" || l.lifeKilled.Load() || p.hasExited() {
+				return nil
+			}
+			probe, perr := runPostDrainQueriesProbe(ctx, p.addr, l.auth, lifeIdx, l.driver()+15, l.rec)
+			if perr != nil {
+				return perr
+			}
+			l.drainProbes = append(l.drainProbes, probe)
+			return nil
+		},
+	}
+}
+
+func (l *serverLives) hasFlipComparison() bool {
+	return slices.ContainsFunc(l.run.lives, func(lf serverLife) bool {
+		return lf.engineFlip != nil || lf.streamFlip != nil || lf.streamReadFlip != nil || lf.cpartFlip != nil
+	})
+}
+
+func (l *serverLives) maybeRunM33LightOps(ctx context.Context, lifeIdx int, p *serverProcess, life serverLife) error {
+	if len(l.run.defects) != 0 || l.run.authSeed.IsSome() || p.addr == "" || l.lifeKilled.Load() || p.hasExited() || !life.isCleanLife() || l.hasFlipComparison() {
 		return nil
 	}
-	opByID := make(map[int]history.Op, len(ops))
-	for _, op := range ops {
-		opByID[op.ID] = op
-	}
-	type purgeInfo struct {
-		lsn       logentry.LSN
-		hasOp     bool
-		life      int
-		ended     int
-		outcomeOK bool
-	}
-	purges := map[keyspace.Tenant][]purgeInfo{}
-	tag := keys.TenantStats.Tag()
-	for _, sid := range slices.Sorted(maps.Keys(commitsByShard)) {
-		if sid == shardmap.MetaID {
-			continue
-		}
-		for _, cm := range commitsByShard[sid] {
-			e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
-			if err != nil {
-				continue
-			}
-			for _, m := range e.Mutations {
-				dr, ok := m.(logentry.TableDeleteRange)
-				if !ok || !bytes.HasPrefix(dr.Lower, tag) {
-					continue
-				}
-				tn, rest, err := keyspace.DecodeTenantStatsPrefix(dr.Lower)
-				if err != nil || len(rest) != 0 || !tn.HasTenant() {
-					continue
-				}
-				want, err := keyspace.TenantStatsSpan(tn.Scope())
-				if err != nil || !bytes.Equal(dr.Lower, want.Start) || !bytes.Equal(dr.Upper, want.End) {
-					continue
-				}
-				pi := purgeInfo{lsn: cm.LSN}
-				if opID, matched := commitOpID[checkcore.CommitRef{Shard: sid, LSN: cm.LSN}]; matched {
-					if op, ok := opByID[opID]; ok && op.Request != nil {
-						pi.hasOp = true
-						pi.life = op.Request.Life
-						pi.ended = op.Ended
-						pi.outcomeOK = op.Outcome == history.OK
-					}
-				}
-				purges[tn] = append(purges[tn], pi)
-			}
-		}
-	}
-	if len(purges) == 0 {
+	return runM33LightOps(ctx, p.addr, l.auth, l.layout, l.run.seed, lifeIdx, l.driver()+14, l.rec)
+}
+
+func (l *serverLives) maybeRunPostDrainProbe(ctx context.Context, lifeIdx int, p *serverProcess, life serverLife) error {
+	if p.addr == "" || l.lifeKilled.Load() || p.hasExited() || !life.isCleanLife() {
 		return nil
 	}
-	out := map[keyspace.Tenant][]logentry.LSN{}
-	for _, op := range ops {
-		if op.Request == nil || op.Outcome == history.Fail {
-			continue
-		}
-		if _, isCtrl := op.Request.Control(); isCtrl {
-			continue
-		}
-		ref, hasTenant := op.Request.Tenant.Get()
-		if !hasTenant || ref == "" {
-			continue
-		}
-		tn := layout.Keyspace(ref)
-		ps := purges[tn]
-		if len(ps) == 0 {
-			continue
-		}
-		for _, pi := range ps {
-			if !pi.hasOp {
-				continue
-			}
-			if op.Request.Life > pi.life || (op.Request.Life == pi.life && pi.outcomeOK && pi.ended >= 0 && op.Invoked > pi.ended) {
-				if !slices.Contains(out[tn], pi.lsn) {
-					out[tn] = append(out[tn], pi.lsn)
-				}
-			}
-		}
+	probe, perr := runPostDrainQueriesProbe(ctx, p.addr, l.auth, lifeIdx, l.driver()+15, l.rec)
+	if perr != nil {
+		return perr
 	}
-	return out
+	l.drainProbes = append(l.drainProbes, probe)
+	return nil
 }
 
 func runPostDrainQueriesProbe(ctx context.Context, addr string, auth authIdentity, life, worker int, rec *recorder) (drainedProbeRef, error) {
@@ -260,25 +162,35 @@ func runPostDrainQueriesProbe(ctx context.Context, addr string, auth authIdentit
 
 func queriesOnlySelfTag(res *history.Response, selfTag string) bool {
 	if res == nil || len(res.Results) != 1 {
-		return true
+		return false
 	}
 	cols := res.Results[0].Columns
 	tagIdx := slices.IndexFunc(cols, func(c history.Column) bool { return c.Name == "tag" })
 	if tagIdx < 0 {
-		return true
+		return false
 	}
+	sawSelf := false
 	for _, row := range res.Results[0].Rows {
 		if tagIdx >= len(row) || row[tagIdx].String == nil || *row[tagIdx].String != selfTag {
 			return false
 		}
+		if sawSelf {
+			return false
+		}
+		sawSelf = true
 	}
-	return true
+	return sawSelf
 }
 
 func runM33LightOps(ctx context.Context, addr string, auth authIdentity, layout sqlmodel.TenantLayout, seed Seed, life, worker int, rec *recorder) error {
+	_, err := runM33LightOpsMarked(ctx, addr, auth, layout, seed, life, worker, rec)
+	return err
+}
+
+func runM33LightOpsMarked(ctx context.Context, addr string, auth authIdentity, layout sqlmodel.TenantLayout, seed Seed, life, worker int, rec *recorder) ([]consumeMark, error) {
 	cl, err := newServerClient(addr, history.EntryGRPC, auth)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer cl.close()
 	tenants := []string{layout.Ref(layout.Base(), "t0"), layout.Ref(layout.Base(), "t1")}
@@ -288,36 +200,218 @@ func runM33LightOps(ctx context.Context, addr string, auth authIdentity, layout 
 		Steps:   5,
 	}) {
 		if err := sendM33Request(ctx, cl, worker, workload.StatsStepRequest(history.EntryGRPC, life, step), rec); err != nil {
-			return err
+			return nil, err
 		}
+	}
+	marker := consumerMarkers + int64(len(consumerWorkerOf)+20+life)*consumerMarkerSpan
+	marker++
+	// Give each life its own queue name so repeated lives never collide with
+	// txmodel's createEvents check or inherit stale deliveries.
+	queueName := fmt.Sprintf("%s_%d", m33LightQueue, life)
+	setupKey := workload.DDLMarkerKey(marker)
+	setup := []history.Step{
+		{SQL: "CREATE QUEUE " + queueName + " (g h_tenant, type STRING, payload BYTES) TENANT KEY (g) WITH (max_size = '4 MiB', max_inflight_per_tenant = 8, ack_wait = '30 seconds', max_deliver = 2, retry_delay_min = '1 second', retry_delay_max = '2 seconds', completed_max_age = '60 seconds', completed_max_size = '1 MiB')"},
+	}
+	setupTx := history.ExecuteTxRequest{Key: opt.Some(setupKey), Steps: setup}
+	if err := sendM33TxRequest(ctx, cl, worker, history.Request{
+		EntryPoint: history.EntryGRPC,
+		Life:       life,
+		Tag:        opt.Some("m33.completed.setup"),
+		Body:       setupTx,
+	}, setupTx, rec, true); err != nil {
+		// When an earlier life was killed before setup created h_tenant, skip
+		// completed-event writes on this life while keeping stats checks above.
+		if ce, ok := errors.AsType[*connect.Error](err); ok && ce.IsRemote() {
+			if reason, rerr := reasonOf(ce); rerr == nil && reason == reasons.ObjectNotFound.Reason() && strings.Contains(err.Error(), "h_tenant") {
+				return nil, nil
+			}
+		}
+		return nil, fmt.Errorf("m33 light setup: %w", err)
+	}
+	// Select a deterministic seed whose ALTER, SettleAndEmit, and Read steps
+	// all target queueName so two live deliveries are always supplied without
+	// introducing an uncatalogued Consumer or wall-clock-anchored Schedule
+	// into consumercheck/serial checks.
+	const (
+		unusedConsumer = "m33_unused_consumer"
+		unusedSchedule = "m33_unused_schedule"
+	)
+	compSeed := uint64(seed) ^ uint64(life+1)*0x517cc1b7
+	var preview []workload.CompletedLoadStep
+	for {
+		preview = workload.NewCompletedLoad(workload.CompletedLoadConfig{
+			Seed:     compSeed,
+			Consumer: unusedConsumer,
+			Queue:    queueName,
+			Schedule: unusedSchedule,
+			Stream:   queueName,
+			Tenants:  tenants,
+			Steps:    3,
+		})
+		if len(preview) == 3 &&
+			strings.HasPrefix(preview[0].Steps[0].SQL, "ALTER QUEUE ") &&
+			len(preview[1].CausalSettlements) > 0 && preview[1].CausalSettlements[0].Target == queueName &&
+			strings.Contains(preview[2].Steps[0].SQL, "completed_events("+queueName+")") {
+			break
+		}
+		compSeed++
+	}
+	stepTenant := preview[1].Tenant
+	deliveries, cMarks, err := takeM33LightDeliveries(ctx, cl, layout, queueName, stepTenant, worker, life, rec, &marker, 2)
+	if err != nil {
+		return cMarks, err
+	}
+	byEvent := make(map[string]workload.CompletedDelivery, len(deliveries))
+	for _, d := range deliveries {
+		byEvent[d.EventID] = d
 	}
 	for _, step := range workload.NewCompletedLoad(workload.CompletedLoadConfig{
-		Seed:     uint64(seed) ^ uint64(life+1)*0x517cc1b7,
-		Consumer: workload.CwFanName,
-		Queue:    workload.GqueueName,
-		Schedule: workload.GqueueName,
-		Stream:   workload.CwFanStream,
-		Tenants:  tenants,
-		Steps:    3,
+		Seed:       compSeed,
+		Consumer:   unusedConsumer,
+		Queue:      queueName,
+		Schedule:   unusedSchedule,
+		Stream:     queueName,
+		Tenants:    tenants,
+		Deliveries: deliveries,
+		Steps:      3,
 	}) {
-		if step.Kind != workload.CompletedOpRead {
-			continue
+		req := workload.CompletedStepRequest(history.EntryGRPC, life, step)
+		switch step.Kind {
+		case workload.CompletedOpAlter:
+			txReq := req.Body.(history.ExecuteTxRequest)
+			marker++
+			txReq.Key = opt.Some(workload.DDLMarkerKey(marker))
+			req.Body = txReq
+		case workload.CompletedOpSettleAndEmit:
+			txReq := req.Body.(history.ExecuteTxRequest)
+			for _, cs := range txReq.CausalSettlements {
+				d, ok := byEvent[cs.EventID]
+				if !ok {
+					return cMarks, fmt.Errorf("m33 light settle step referenced unknown event %q", cs.EventID)
+				}
+				txReq.Settlements = append(txReq.Settlements, history.Settlement{
+					Receipt: d.Receipt,
+					Action:  cs.Action,
+					Target:  cs.Target,
+				})
+			}
+			marker++
+			txReq.Steps = append(txReq.Steps, m33MarkerStep(stepTenant, marker))
+			req.Body = txReq
+		case workload.CompletedOpRead:
 		}
-		if err := sendM33Request(ctx, cl, worker, workload.CompletedStepRequest(history.EntryGRPC, life, step), rec); err != nil {
-			return err
+		if err := sendM33Request(ctx, cl, worker, req, rec); err != nil {
+			return cMarks, err
 		}
 	}
-	return nil
+	return cMarks, nil
+}
+
+func takeM33LightDeliveries(
+	ctx context.Context,
+	cl *serverClient,
+	layout sqlmodel.TenantLayout,
+	target, tenant string,
+	worker, life int,
+	rec *recorder,
+	marker *int64,
+	want int,
+) (_ []workload.CompletedDelivery, marks []consumeMark, err error) {
+	markNow := func() int {
+		if rec.mark == nil {
+			return 0
+		}
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		return rec.mark()
+	}
+	emitTarget := target
+	emitSteps := make([]history.Step, want+1)
+	for i := range want {
+		emitSteps[i] = history.Step{SQL: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('m33', x'%02x')", emitTarget, i+1)}
+	}
+	*marker++
+	emitSteps[want] = m33MarkerStep(tenant, *marker)
+	emitTx := history.ExecuteTxRequest{
+		Steps:       emitSteps,
+		CausalEmits: []history.CausalEmit{{Kind: history.CausalEmitStream, Target: emitTarget, Tenant: tenant}},
+	}
+	if err := sendM33TxRequest(ctx, cl, worker, history.Request{
+		EntryPoint: history.EntryGRPC,
+		Life:       life,
+		Tenant:     optString(tenant),
+		Tag:        opt.Some("m33.completed.emit_seed"),
+		Body:       emitTx,
+	}, emitTx, rec, true); err != nil {
+		return nil, nil, fmt.Errorf("m33 light emit seed: %w", err)
+	}
+	startConsumes := len(rec.consumeHistory())
+	invMark := markNow()
+	cw := &consumerWorker{
+		w: worker, life: life, consumer: target, layout: layout,
+		rng: rand.New(rand.NewPCG(0x33, uint64(life+1))), rec: rec, client: cl,
+		markers: *marker,
+		acked:   map[string]int{}, termed: map[string]int{},
+	}
+	if err := cw.openWith(ctx, uint32(want+4)); err != nil {
+		return nil, nil, fmt.Errorf("open Consume on %s: %w", target, err)
+	}
+	defer func() {
+		*marker = max(*marker, cw.markers)
+		_ = cw.closeConn()
+		doneMark := markNow()
+		n := len(rec.consumeHistory()) - startConsumes
+		for range n {
+			marks = append(marks, consumeMark{invoke: invMark, done: doneMark})
+		}
+	}()
+	out := make([]workload.CompletedDelivery, 0, want)
+	// Drain at most a few stale NAK/DEFER deliveries from an earlier life on
+	// another tenant before failing with a clear timeout.
+	for drained := 0; len(out) < want; {
+		switch w := cw.awaitDelivery(probeWait).(type) {
+		case deliveryCame:
+			cw.record(w.msg)
+			msgTenant := w.msg.GetTenant().GetId()
+			if msgTenant != tenant {
+				if err := cw.settle(ctx, w.msg, history.Settlement{Receipt: w.msg.GetReceipt(), Action: history.SettleAck}); err != nil {
+					return nil, nil, err
+				}
+				drained++
+				if drained > 16 {
+					return nil, nil, fmt.Errorf("m33 light deliveries on %s exceeded stale drain cap for tenant %q", target, tenant)
+				}
+				cw.conn.credit(1)
+				continue
+			}
+			out = append(out, workload.CompletedDelivery{
+				EventID: w.msg.GetEventId(),
+				Receipt: w.msg.GetReceipt(),
+				Target:  target,
+				Tenant:  tenant,
+			})
+		case deliveryStreamEnded:
+			return nil, nil, fmt.Errorf("m33 light Consume stream on %s ended with %d/%d deliveries", target, len(out), want)
+		case deliveryWaitPassed:
+			return nil, nil, fmt.Errorf("m33 light Consume on %s timed out with %d/%d deliveries for tenant %q", target, len(out), want, tenant)
+		}
+	}
+	return out, nil, nil
+}
+
+func m33MarkerStep(tenant string, marker int64) history.Step {
+	if tenant != "" {
+		return workload.MarkerStepIn(tenant, marker)
+	}
+	return workload.MarkerStep(marker)
 }
 
 func sendM33Request(ctx context.Context, cl *serverClient, worker int, req history.Request, rec *recorder) error {
-	opID, err := rec.request(worker, req)
-	if err != nil {
-		return err
-	}
-	tenant := valOrZero(req.Tenant)
-	tag := valOrZero(req.Tag)
 	if ctrl, isCtrl := req.Control(); isCtrl {
+		opID, err := rec.request(worker, req)
+		if err != nil {
+			return err
+		}
 		resp, cerr := cl.db.Control(ctx, &osmiav1.ControlRequest{Sql: ctrl.SQL})
 		if cerr != nil {
 			rec.answer(opID, worker, endOfM33Err(cerr))
@@ -332,21 +426,120 @@ func sendM33Request(ctx context.Context, cl *serverClient, worker int, req histo
 		})
 		return nil
 	}
+	if txReq, isTx := req.Body.(history.ExecuteTxRequest); isTx {
+		return sendM33TxRequest(ctx, cl, worker, req, txReq, rec, false)
+	}
 	steps := req.Steps()
 	if len(steps) == 0 {
+		opID, err := rec.request(worker, req)
+		if err != nil {
+			return err
+		}
 		rec.answer(opID, worker, history.EndRequestEvent{Outcome: history.OK})
 		return nil
 	}
-	res, qerr := execM33Query(ctx, cl, tenant, tag, steps[0].SQL)
+	_, err := execRecordedM33Query(ctx, cl, worker, req, rec)
+	return err
+}
+
+func sendM33TxRequest(ctx context.Context, cl *serverClient, worker int, req history.Request, txReq history.ExecuteTxRequest, rec *recorder, mustSucceed bool) error {
+	opID, err := rec.request(worker, req)
+	if err != nil {
+		return err
+	}
+	if len(txReq.Steps) == 0 {
+		rec.answer(opID, worker, history.EndRequestEvent{Outcome: history.OK})
+		return nil
+	}
+	protoSteps := make([]*osmiav1.SqlStep, len(txReq.Steps))
+	for i, s := range txReq.Steps {
+		ps, perr := protoStep(s)
+		if perr != nil {
+			rec.answer(opID, worker, endOfM33Err(perr))
+			return perr
+		}
+		protoSteps[i] = ps
+	}
+	isCatalog := false
+	if parsed, perr := syntax.Parse(txReq.Steps[0].SQL); perr == nil && parsed.Statement.Kind().Class().Sends(statements.RpcExecuteCatalogTx) {
+		isCatalog = true
+	}
+	tag := valOrZero(req.Tag)
+	if isCatalog {
+		resp, cerr := cl.db.ExecuteCatalogTx(ctx, &osmiav1.ExecuteCatalogTxRequest{
+			IdempotencyKey: valOrZero(txReq.Key),
+			Tag:            tag,
+			Statements:     protoSteps,
+		})
+		if cerr != nil {
+			rec.answer(opID, worker, endOfM33Err(cerr))
+			if mustSucceed {
+				return cerr
+			}
+			return nil
+		}
+		res, serr := buildM33TxResponse(resp.GetReplayed(), resp.GetResults())
+		if serr != nil {
+			rec.answer(opID, worker, endOfM33Err(serr))
+			return serr
+		}
+		rec.answer(opID, worker, history.EndRequestEvent{Outcome: history.OK, Response: opt.Some(*res)})
+		return nil
+	}
+	tenant := valOrZero(req.Tenant)
+	resp, terr := cl.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
+		Tenant: check.RequestTenant(tenant),
+		Tag:    tag,
+		Steps:  protoSteps,
+	})
+	if terr != nil {
+		rec.answer(opID, worker, endOfM33Err(terr))
+		if mustSucceed {
+			return terr
+		}
+		return nil
+	}
+	res, serr := buildM33TxResponse(resp.GetReplayed(), resp.GetResults())
+	if serr != nil {
+		rec.answer(opID, worker, endOfM33Err(serr))
+		return serr
+	}
+	rec.answer(opID, worker, history.EndRequestEvent{Outcome: history.OK, Response: opt.Some(*res)})
+	return nil
+}
+
+func buildM33TxResponse(replayed bool, results []*osmiav1.StepResult) (*history.Response, error) {
+	res := &history.Response{Replayed: replayed}
+	for _, r := range results {
+		sr, err := stepResultOf(r)
+		if err != nil {
+			return nil, err
+		}
+		res.Results = append(res.Results, sr)
+	}
+	return res, nil
+}
+
+func execRecordedM33Query(ctx context.Context, cl *serverClient, worker int, req history.Request, rec *recorder) (*history.Response, error) {
+	opID, err := rec.request(worker, req)
+	if err != nil {
+		return nil, err
+	}
+	steps := req.Steps()
+	if len(steps) == 0 {
+		rec.answer(opID, worker, history.EndRequestEvent{Outcome: history.OK})
+		return &history.Response{}, nil
+	}
+	res, qerr := execM33Query(ctx, cl, valOrZero(req.Tenant), valOrZero(req.Tag), steps[0].SQL)
 	if qerr != nil {
 		rec.answer(opID, worker, endOfM33Err(qerr))
-		return nil
+		return nil, nil
 	}
 	rec.answer(opID, worker, history.EndRequestEvent{
 		Outcome:  history.OK,
 		Response: opt.Some(*res),
 	})
-	return nil
+	return res, nil
 }
 
 func execM33Query(ctx context.Context, cl *serverClient, tenant, tag, sql string) (*history.Response, error) {
@@ -381,6 +574,23 @@ func execM33Query(ctx context.Context, cl *serverClient, tenant, tag, sql string
 		return nil, err
 	}
 	return &history.Response{Results: []history.StepResult{sr}}, nil
+}
+
+func endOfM33KillTargetErr(err error) (history.EndRequestEvent, string) {
+	ce, ok := errors.AsType[*connect.Error](err)
+	if ok && ce.IsRemote() {
+		if reason, rerr := reasonOf(ce); rerr == nil && reason == reasons.QueryKilled.Reason() {
+			return history.EndRequestEvent{
+				Outcome: history.Fail,
+				Code:    optString(ce.Code().String()),
+				Reason:  opt.Some(reason),
+				Error:   opt.Some(err.Error()),
+			}, reason
+		}
+	}
+	end := endOfM33Err(err)
+	reason, _ := end.Reason.Get()
+	return end, reason
 }
 
 func endOfM33Err(err error) history.EndRequestEvent {
@@ -708,8 +918,17 @@ func runM33KillScene(ctx context.Context, d *scheduleDrive) error {
 		d.s.rec.answer(targetOpID, targetWorker, endOfM33Err(err))
 		return err
 	}
-	qRes, err := execM33Query(ctx, d.client, "", "m33.kill.find", "SELECT id, tag FROM system.queries")
+	qRes, err := execRecordedM33Query(ctx, d.client, killWorker, history.Request{
+		EntryPoint: history.EntryGRPC,
+		Tag:        opt.Some("m33.kill.find"),
+		Body:       history.QueryRequest{Step: history.Step{SQL: "SELECT id, tag FROM system.queries"}},
+	}, d.s.rec)
 	if err != nil {
+		d.s.rec.answer(targetOpID, targetWorker, endOfM33Err(err))
+		return err
+	}
+	if qRes == nil {
+		err := fmt.Errorf("system.queries lookup failed for idle transaction tag %q", targetTag)
 		d.s.rec.answer(targetOpID, targetWorker, endOfM33Err(err))
 		return err
 	}
@@ -769,8 +988,11 @@ func runM33KillScene(ctx context.Context, d *scheduleDrive) error {
 	if execErr == nil {
 		_, execErr = stream.Receive()
 	}
+	var execReason string
 	if execErr != nil {
-		d.s.rec.answer(targetOpID, targetWorker, endOfM33Err(execErr))
+		end, r := endOfM33KillTargetErr(execErr)
+		execReason = r
+		d.s.rec.answer(targetOpID, targetWorker, end)
 	} else {
 		d.s.rec.answer(targetOpID, targetWorker, history.EndRequestEvent{Outcome: history.OK})
 	}
@@ -782,6 +1004,9 @@ func runM33KillScene(ctx context.Context, d *scheduleDrive) error {
 	}
 	if execErr == nil {
 		return fmt.Errorf("killed idle transaction %q accepted SELECT 1 instead of failing with QUERY_KILLED", qid)
+	}
+	if execReason != reasons.QueryKilled.Reason() {
+		return fmt.Errorf("killed idle transaction %q failed with reason %q (err=%w), want %s", qid, execReason, execErr, reasons.QueryKilled.Reason())
 	}
 	return m33WaitScenePast(d.s.ctl, testport.QueryKilled, killBefore, nil)
 }

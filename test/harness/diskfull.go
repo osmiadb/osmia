@@ -350,6 +350,16 @@ func planDiskFullMidLoad(s Seed, defects []string, serial bool) serverRun {
 			if err := driveDiskFullConsumerAfterRecovery(ctx, cw); err != nil {
 				return err
 			}
+			if srv.lightOps != nil {
+				if err := srv.lightOps(ctx); err != nil {
+					return err
+				}
+			}
+			if srv.probe != nil {
+				if err := srv.probe(ctx); err != nil {
+					return err
+				}
+			}
 			return srv.kill()
 		},
 	}

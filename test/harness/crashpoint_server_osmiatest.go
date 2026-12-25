@@ -423,7 +423,9 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 			}
 		}
 		if err == nil && runM33 {
-			err = runM33LightOps(ctx, addr, authIdentity{}, sqlmodel.DefaultTenantLayout(), s, 0, driver+3, rec)
+			var lightMarks []consumeMark
+			lightMarks, err = runM33LightOpsMarked(ctx, addr, authIdentity{}, sqlmodel.DefaultTenantLayout(), s, 0, driver+3, rec)
+			cMarks = append(cMarks, lightMarks...)
 		}
 		if err == nil && runM33 {
 			var probe drainedProbeRef

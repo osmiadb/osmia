@@ -119,10 +119,14 @@ type scriptServer struct {
 	worker int
 	// kill ends the server process with SIGKILL. jumped counts a jump of
 	// the clock of the server that the drive made, as a clock fault of the
-	// run, and scenes holds the scenes that the drive counts.
-	kill   func() error
-	jumped func()
-	scenes check.Scenes
+	// run, and scenes holds the scenes that the drive counts. lightOps runs
+	// light stats/completed-event traffic, and probe runs the post-drain
+	// system.queries leak probe against the live server before a kill.
+	kill     func() error
+	jumped   func()
+	scenes   check.Scenes
+	lightOps func(context.Context) error
+	probe    func(context.Context) error
 	// violate notes a violation that the drive found, as the checks of the
 	// run do.
 	violate func(history.Violation)
@@ -428,13 +432,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 			}
 		}
 		if l.run.restart != nil {
-			srv := scriptServer{
-				dir: l.dir, addr: p.addr, auth: l.auth, layout: l.layout, ctl: p.control, rec: l.rec, worker: l.driver() + 1, scenes: l.scenes,
-				kill:    func() error { return l.killProcess(i, p) },
-				jumped:  func() { l.driveJumps++ },
-				violate: func(v history.Violation) { l.driveViolations = append(l.driveViolations, v) },
-			}
-			loadErr = l.run.restart(ctx, srv, i)
+			loadErr = l.run.restart(ctx, l.newScriptServer(i, p), i)
 		}
 		reads := l.reads(i)
 		if loadErr == nil && life.cpartFlip != nil {
@@ -502,9 +500,8 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 				}
 			}
 		}
-		if loadErr == nil && len(l.run.defects) == 0 && !l.run.authSeed.IsSome() &&
-			life.selfStop == nil && life.engineFlip == nil && life.streamFlip == nil && life.streamReadFlip == nil && life.cpartFlip == nil && !p.hasExited() {
-			loadErr = runM33LightOps(ctx, p.addr, l.auth, l.layout, l.run.seed, i, l.driver()+14, l.rec)
+		if loadErr == nil {
+			loadErr = l.maybeRunM33LightOps(ctx, i, p, life)
 		}
 	default:
 		// The server served, and the fault of the life has not stopped it.
@@ -519,17 +516,8 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 			loadErr = err
 		}
 	}
-	// Live-server post-drain system.queries leak probe runs only on clean,
-	// non-fault-terminated lives after all workload workers and reads join.
-	if loadErr == nil && life.want == "" && p.addr != "" && !l.lifeKilled.Load() && !p.hasExited() &&
-		life.selfStop == nil && life.engineFlip == nil && life.streamFlip == nil && life.streamReadFlip == nil && life.cpartFlip == nil &&
-		(!life.load || (life.kill == nil && len(life.disk) == 0)) {
-		probe, perr := runPostDrainQueriesProbe(ctx, p.addr, l.auth, i, l.driver()+15, l.rec)
-		if perr != nil {
-			loadErr = perr
-		} else {
-			l.drainProbes = append(l.drainProbes, probe)
-		}
+	if loadErr == nil {
+		loadErr = l.maybeRunPostDrainProbe(ctx, i, p, life)
 	}
 	endSig := syscall.SIGTERM
 	if cliAdvance && p.control != nil {
@@ -717,12 +705,7 @@ func (l *serverLives) load(ctx context.Context, lifeIdx int, p *serverProcess, l
 			return 0, err
 		}
 		if l.run.drive != nil && !l.exited(p) {
-			srv := scriptServer{
-				dir: l.dir, addr: p.addr, auth: l.auth, layout: l.layout, ctl: p.control, rec: l.rec, worker: l.driver() + 1,
-				kill: func() error { return l.killProcess(lifeIdx, p) }, jumped: func() { l.driveJumps++ }, scenes: l.scenes,
-				violate: func(v history.Violation) { l.driveViolations = append(l.driveViolations, v) },
-			}
-			if err := l.run.drive(ctx, srv); err != nil {
+			if err := l.run.drive(ctx, l.newScriptServer(lifeIdx, p)); err != nil {
 				return 0, err
 			}
 		}
@@ -767,6 +750,9 @@ func (l *serverLives) load(ctx context.Context, lifeIdx int, p *serverProcess, l
 		}
 	}
 	if !fault {
+		if err := l.maybeRunM33LightOps(ctx, lifeIdx, p, life); err != nil {
+			return l.driveJumps, err
+		}
 		return l.driveJumps, nil
 	}
 	return l.driveJumps, l.fill(ctx, p, life, injected)

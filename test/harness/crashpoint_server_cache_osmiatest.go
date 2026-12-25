@@ -196,13 +196,13 @@ func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]history.Violation, 
 				commitOpID[ref] = ops[opIdx].ID
 			}
 		}
-		opOutcome := make(map[int]history.Outcome, len(ops))
+		opByID := make(map[int]history.Op, len(ops))
 		for _, op := range ops {
-			opOutcome[op.ID] = op.Outcome
+			opByID[op.ID] = op
 		}
 		var probes []drainedProbeRef
 		for _, pr := range sc.drainProbes {
-			if out, ok := opOutcome[pr.opID]; ok && out != history.Unknown {
+			if op, ok := opByID[pr.opID]; ok && op.Ended >= 0 {
 				probes = append(probes, pr)
 			}
 		}

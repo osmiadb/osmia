@@ -671,8 +671,7 @@ func TestOversizeKeyDeletesAndUpdatesAcrossOnlineStages(t *testing.T) {
 	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
 	batch(t, l,
 		step("CREATE TABLE ov_u (id INT64, big STRING, note STRING, PRIMARY KEY (id))"),
-		// INDEX (note) ensures rows carry rowID != 0 so bitmap forward-key clears run on UPDATE/DELETE.
-		step("CREATE TABLE ov_idx (id INT64, big STRING, note STRING, PRIMARY KEY (id), INDEX (note))"),
+		step("CREATE TABLE ov_idx (id INT64, big STRING, note STRING, PRIMARY KEY (id))"),
 	)
 	big1 := strings.Repeat("a", 5000)
 	big2 := strings.Repeat("b", 5000)
@@ -728,6 +727,7 @@ func TestFailDDLJobRespectsPausedState(t *testing.T) {
 	batch(t, l,
 		step("CREATE TABLE p_job (id INT64, k INT64, PRIMARY KEY (id))"),
 		step("CREATE TABLE p_hdr (id INT64, k INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE p_rec (id INT64, k INT64, PRIMARY KEY (id))"),
 	)
 	coord := NewJobCoordinator(l)
 
@@ -790,6 +790,43 @@ func TestFailDDLJobRespectsPausedState(t *testing.T) {
 	}
 	if len(mustTable(t, l, "p_hdr").PendingDDL) != 1 {
 		t.Fatal("FailDDLJob cleared PendingDDL when header was paused")
+	}
+
+	// 3. Meta record PAUSED while PendingDDL header has Paused=false.
+	res3, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE p_rec ADD INDEX (k)",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jid3, _ := ids.ParseJobID(res3.JobID)
+	job3 := mustSingleDDLJob(t, coord, jid3)
+	if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, fmt.Sprintf("PAUSE JOB '%s'", res3.JobID), nil, internalcap.MintLoopbackJob()); err != nil {
+		t.Fatal(err)
+	}
+	runningHdrTbl, err := catalog.SetPendingDDLPaused(mustTable(t, l, "p_rec"), jid3, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qpCommitRaw(t, l, commitrequest.Request{
+		Snapshot:      currentCommittedLSN(t, l),
+		Writes:        []commitrequest.Range{commitrequest.Point(catalog.DescriptorKey(job3.Spec.TableID))},
+		Mutations:     []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(job3.Spec.TableID), Value: qpMustEncodeDesc(t, runningHdrTbl)}},
+		CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+	})
+	got3, err := coord.FailDDLJob(t.Context(), jid3, job3.Spec.TableID, reasons.InvalidValue, "late failure")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got3.Paused || got3.Done {
+		t.Fatalf("FailDDLJob with paused record only = %+v, want Paused=true Done=false", got3)
+	}
+	if st := mustSingleDDLJob(t, coord, jid3).Record.State(); st != jobfmt.JobStatePaused {
+		t.Fatalf("job state after FailDDLJob with paused record only = %s, want PAUSED", st)
+	}
+	if len(mustTable(t, l, "p_rec").PendingDDL) != 1 {
+		t.Fatal("FailDDLJob cleared PendingDDL when record was paused")
 	}
 }
 

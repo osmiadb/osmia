@@ -1000,7 +1000,7 @@ func (r *cmRun) checkDisks() error {
 }
 
 func mustParse(name string) [sha256.Size]byte {
-	h, _ := parseName(name)
+	h, _ := ParseName(name)
 	return h
 }
 

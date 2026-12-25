@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -63,12 +64,19 @@ func (h *fakeCloneHeld) Files() []CheckpointFile {
 	}
 	return out
 }
-func (h *fakeCloneHeld) Open(p string) (*io.SectionReader, error) {
+func (h *fakeCloneHeld) Check(p string, mayRead func() error) (statemachine.FileSums, error) {
+	r, err := h.Open(p, statemachine.FileSums{})
+	if err != nil {
+		return statemachine.FileSums{}, err
+	}
+	return sumsOf(r, mayRead)
+}
+func (h *fakeCloneHeld) Open(p string, _ statemachine.FileSums) (io.Reader, error) {
 	b, ok := h.files[p]
 	if !ok {
 		return nil, fs.ErrNotExist
 	}
-	return io.NewSectionReader(bytes.NewReader(b), 0, int64(len(b))), nil
+	return bytes.NewReader(b), nil
 }
 func (h *fakeCloneHeld) Close() error {
 	h.closed = true
@@ -497,7 +505,14 @@ func (h *slowCloneHeld) CatalogVersion() logentry.LSN { return h.catVer }
 func (h *slowCloneHeld) Files() []CheckpointFile {
 	return []CheckpointFile{{Path: "kv/huge", Size: h.size}}
 }
-func (h *slowCloneHeld) Open(p string) (*io.SectionReader, error) {
+func (h *slowCloneHeld) Check(p string, mayRead func() error) (statemachine.FileSums, error) {
+	r, err := h.Open(p, statemachine.FileSums{})
+	if err != nil {
+		return statemachine.FileSums{}, err
+	}
+	return sumsOf(r, mayRead)
+}
+func (h *slowCloneHeld) Open(p string, _ statemachine.FileSums) (io.Reader, error) {
 	if p != "kv/huge" {
 		return nil, fs.ErrNotExist
 	}
@@ -1668,6 +1683,10 @@ func captureValidCloneStream(t *testing.T, clk clock.Clock) []*osmiav1.CloneResp
 				t.Fatal(lerr)
 			}
 			for _, name := range names {
+				if name == kvLockFileName {
+					// A checkpoint does not hold the lock of the layer.
+					continue
+				}
 				full := filepath.Join(dir, name)
 				info, serr := mem.Stat(full)
 				if serr != nil {
@@ -1835,6 +1854,38 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 			wantSubstr: "sha256 mismatch",
 		},
 		{
+			// A source that did not check its file sends the checksums of
+			// the bytes that it read, which are not the bytes of the file.
+			name: "bytes_of_no_file",
+			mutate: func(s []*osmiav1.CloneResponse) []*osmiav1.CloneResponse {
+				for i, r := range s {
+					fc := r.GetFileChunk()
+					if fc == nil || !strings.HasSuffix(fc.GetPath(), ".data") {
+						continue
+					}
+					chunk := proto.Clone(fc).(*osmiav1.CloneFileChunk)
+					chunk.Data[0] ^= 1
+					chunk.Crc32C = crc32.Checksum(chunk.Data, crc32cTable)
+					sum := sha256.Sum256(chunk.Data)
+					s[i] = &osmiav1.CloneResponse{Part: &osmiav1.CloneResponse_FileChunk{FileChunk: chunk}}
+					for j, r := range s[:i] {
+						if sb := r.GetShardBegin(); sb != nil && sb.GetShardId() == fc.GetShardId() {
+							begin := proto.Clone(sb).(*osmiav1.CloneShardBegin)
+							for _, fm := range begin.Files {
+								if fm.GetPath() == fc.GetPath() {
+									fm.Crc32C, fm.Sha256 = chunk.Crc32C, sum[:]
+								}
+							}
+							s[j] = &osmiav1.CloneResponse{Part: &osmiav1.CloneResponse_ShardBegin{ShardBegin: begin}}
+						}
+					}
+					break
+				}
+				return s
+			},
+			wantSubstr: "which is not the one in its name",
+		},
+		{
 			name: "path_traversal",
 			mutate: func(s []*osmiav1.CloneResponse) []*osmiav1.CloneResponse {
 				for i, r := range s {
@@ -1985,9 +2036,14 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 	errInjectedNestedDirSync := errors.New("injected clone nested dir sync fault")
 	errInjectedParentSync := errors.New("injected parent sync fault")
 
+	// A segment file is the only file whose directory has a parent that the
+	// clone makes with it. This one has a header and no record.
+	const nestedPath = "streams/00000000000000000001/00000000000000000000-00000000.seg"
 	nestedStream := func() []*osmiav1.CloneResponse {
 		s := cloneStream(valid)
-		data := []byte("p")
+		data := binary.BigEndian.AppendUint32([]byte("OSMIASEG"), 1)
+		data = append(data, make([]byte, 16)...)
+		data = binary.BigEndian.AppendUint32(data, crc32.Checksum(data, crc32cTable))
 		sha := sha256.Sum256(data)
 		crc := crc32.Checksum(data, crc32cTable)
 		out := make([]*osmiav1.CloneResponse, 0, len(s)+1)
@@ -1995,7 +2051,7 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 			if sb := r.GetShardBegin(); sb != nil && sb.GetShardId() == string(shardmap.MetaID) {
 				sbCopy := proto.Clone(sb).(*osmiav1.CloneShardBegin)
 				sbCopy.Files = append(sbCopy.Files, &osmiav1.CloneFileMeta{
-					Path:   "nested/deep/probe",
+					Path:   nestedPath,
 					Size:   uint64(len(data)),
 					Crc32C: crc,
 					Sha256: sha[:],
@@ -2004,7 +2060,7 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 					&osmiav1.CloneResponse{Part: &osmiav1.CloneResponse_ShardBegin{ShardBegin: sbCopy}},
 					&osmiav1.CloneResponse{Part: &osmiav1.CloneResponse_FileChunk{FileChunk: &osmiav1.CloneFileChunk{
 						ShardId: string(shardmap.MetaID),
-						Path:    "nested/deep/probe",
+						Path:    nestedPath,
 						Offset:  0,
 						Data:    data,
 						Eof:     true,
@@ -2108,7 +2164,7 @@ func TestCloneRemoteIntegrityMutationsAndDurabilityFaults(t *testing.T) {
 						return &syncFaultRoot{
 							Root: r,
 							onSyncDir: func(name string) error {
-								if !*hit && filepath.ToSlash(filepath.Clean(name)) == "shards/meta/nested" {
+								if !*hit && filepath.ToSlash(filepath.Clean(name)) == "shards/meta/streams" {
 									*hit = true
 									return wantErr
 								}

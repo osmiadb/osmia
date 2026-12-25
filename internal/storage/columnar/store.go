@@ -217,7 +217,7 @@ func Open(fsys vfs.FS, dir string, live []LivePart, opts Options) (*Store, error
 		switch {
 		case strings.HasSuffix(name, tmpSuffix):
 		case strings.HasSuffix(name, partSuffix):
-			h, ok := parseName(name)
+			h, ok := ParseName(name)
 			if !ok {
 				return nil, s.closeAll(s.corrupt(diskerr.Corrupted(fmt.Errorf("open the columnar store in %s: the name %q is not the hash of a .cpart file", dir, name))))
 			}
@@ -260,8 +260,9 @@ func Open(fsys vfs.FS, dir string, live []LivePart, opts Options) (*Store, error
 	return s, nil
 }
 
-// parseName returns the hash of the name of a .cpart file.
-func parseName(name string) ([sha256.Size]byte, bool) {
+// ParseName returns the SHA-256 of the bytes of the .cpart file name, which
+// the name of the file gives. ok is false for another name.
+func ParseName(name string) ([sha256.Size]byte, bool) {
 	var h [sha256.Size]byte
 	hexed, ok := strings.CutSuffix(name, partSuffix)
 	if !ok || len(hexed) != 2*sha256.Size || strings.ToLower(hexed) != hexed {

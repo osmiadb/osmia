@@ -191,6 +191,47 @@ func (rr *recordReader) next() (record, bool, error) {
 	return rec, true, nil
 }
 
+// CheckSegment reads the size bytes of the segment file name from r, and
+// fails unless the header, each record, and each checksum are whole, and the
+// positions are those that the name and the header allow: from the first
+// position that the name gives, one after another in generation 0, and in
+// increasing order before the end of the segment after a compaction.
+func CheckSegment(name string, size int64, r io.Reader) error {
+	first, gen, ok := parseSegmentName(name)
+	if !ok {
+		return fmt.Errorf("%s is not the name of a segment", name)
+	}
+	if size < segmentHeaderSize {
+		return fmt.Errorf("the segment %s has %d bytes, fewer than the %d bytes of its header", name, size, segmentHeaderSize)
+	}
+	head := make([]byte, segmentHeaderSize)
+	if _, err := io.ReadFull(r, head); err != nil {
+		return fmt.Errorf("read the header of the segment %s: %w", name, err)
+	}
+	h, err := decodeSegmentHeader(head, gen)
+	if err != nil {
+		return err
+	}
+	bufSize := int(min(max(size-segmentHeaderSize, 16), readBufferSize))
+	rr := &recordReader{r: bufio.NewReaderSize(r, bufSize), path: name, off: segmentHeaderSize, size: size}
+	for next := first; ; {
+		rec, ok, err := rr.next()
+		if err != nil || !ok {
+			return err
+		}
+		if rec.pos == math.MaxUint64 {
+			return fmt.Errorf("the record at offset %d of the segment %s has the position %d, which leaves no room for the end of the segment", rec.off, name, rec.pos)
+		}
+		if gen == 0 && rec.pos != next {
+			return fmt.Errorf("the record at offset %d of the segment %s has the position %d, want %d", rec.off, name, rec.pos, next)
+		}
+		if gen > 0 && (rec.pos < next || rec.pos >= h.end) {
+			return fmt.Errorf("the record at offset %d of the segment %s has the position %d, want one from %d up to %d", rec.off, name, rec.pos, next, h.end)
+		}
+		next = rec.pos + 1
+	}
+}
+
 // segmentSuffix ends the name of each segment file, and tmpSuffix the name
 // of a segment file that a compaction writes before it renames the file.
 const (

@@ -112,8 +112,12 @@ func (a heldCheckpointAdapter) Files() []backup.CheckpointFile {
 	return out
 }
 
-func (a heldCheckpointAdapter) Open(path string) (*io.SectionReader, error) {
-	return a.held.Open(path)
+func (a heldCheckpointAdapter) Check(path string, mayRead func() error) (statemachine.FileSums, error) {
+	return a.held.Check(path, mayRead)
+}
+
+func (a heldCheckpointAdapter) Open(path string, sums statemachine.FileSums) (io.Reader, error) {
+	return a.held.Open(path, sums)
 }
 
 func (a heldCheckpointAdapter) Close() error {

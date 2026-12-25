@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -869,13 +868,12 @@ func readVerifiedBaseObject(ctx context.Context, store objstore.Store, wantDB id
 	if uint64(len(payload)) != file.Size {
 		return nil, archiveErr(key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)), fmt.Sprintf("file %s size %d does not match manifest size %d", file.Path, len(payload), file.Size), nil)
 	}
-	gotCRC := crc32.Checksum(payload, crc32cTable)
-	if gotCRC != file.CRC32C {
-		return nil, archiveErr(key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)), fmt.Sprintf("file %s crc32c mismatch: got %08x, want %08x", file.Path, gotCRC, file.CRC32C), nil)
+	sums, err := statemachine.CheckFile(file.Path, int64(len(payload)), bytes.NewReader(payload))
+	if err != nil {
+		return nil, archiveErr(key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)), err.Error(), err)
 	}
-	gotSHA := sha256.Sum256(payload)
-	if gotSHA != file.SHA256 {
-		return nil, archiveErr(key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)), fmt.Sprintf("file %s sha256 mismatch: got %x, want %x", file.Path, gotSHA, file.SHA256), nil)
+	if want := (statemachine.FileSums{SHA256: file.SHA256, CRC32C: file.CRC32C}); sums != want {
+		return nil, archiveErr(key, opt.Some(int64(backupfmt.EnvelopeHeaderSize)), fmt.Sprintf("file %s has the checksums %x, want %x", file.Path, sums, want), nil)
 	}
 	return payload, nil
 }

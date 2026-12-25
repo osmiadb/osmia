@@ -144,7 +144,11 @@ func readAllHeld(t *testing.T, h *HeldSnapshot) map[string]uint32 {
 	t.Helper()
 	crcs := make(map[string]uint32, len(h.Files()))
 	for _, f := range h.Files() {
-		r, err := h.Open(f.Path)
+		sums, err := h.Check(f.Path, func() error { return nil })
+		if err != nil {
+			t.Fatalf("Check(%s): %v", f.Path, err)
+		}
+		r, err := h.Open(f.Path, sums)
 		if err != nil {
 			t.Fatalf("Open(%s): %v", f.Path, err)
 		}
@@ -971,7 +975,7 @@ func TestHeldSnapshotOpenBoundsAndPathValidation(t *testing.T) {
 	if !found {
 		t.Fatalf("held files %v missing stream segment", held.Files())
 	}
-	r0, err := held.Open(segFile.Path)
+	r0, err := held.snap.Open(segFile.Path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -990,7 +994,7 @@ func TestHeldSnapshotOpenBoundsAndPathValidation(t *testing.T) {
 		t.Fatalf("segment file size %d did not grow past held size %d", info.Size(), segFile.Size)
 	}
 
-	r1, err := held.Open(segFile.Path)
+	r1, err := held.snap.Open(segFile.Path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1010,7 +1014,10 @@ func TestHeldSnapshotOpenBoundsAndPathValidation(t *testing.T) {
 
 	// Invalid, escaped, and unknown paths must be rejected with fs.ErrNotExist.
 	for _, bad := range []string{"../secret", "kv/../streams/x", "kv/missing.sst", ""} {
-		if _, err := held.Open(bad); !errors.Is(err, fs.ErrNotExist) {
+		if _, err := held.Check(bad, func() error { return nil }); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("held.Check(%q) err = %v, want fs.ErrNotExist", bad, err)
+		}
+		if _, err := held.Open(bad, FileSums{}); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("held.Open(%q) err = %v, want fs.ErrNotExist", bad, err)
 		}
 	}

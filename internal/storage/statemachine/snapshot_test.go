@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"path"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -249,10 +250,11 @@ func TestInstallSnapshotRefusesASnapshotThatIsNotWhole(t *testing.T) {
 			zeroManifest[i].CRC32C = crc32.Checksum(make([]byte, f.Size), crc32.MakeTable(crc32.Castagnoli))
 		}
 	}
-	cases := []struct {
+	type refused struct {
 		name string
 		src  statemachine.SnapshotSource
-	}{
+	}
+	cases := []refused{
 		{"a checksum that does not match", changedSource{SnapshotSource: snap, lsn: snap.LSN(), files: changeLast(func(f *statemachine.SnapshotFile) { f.CRC32C++ })}},
 		{"a size that is shorter", changedSource{SnapshotSource: snap, lsn: snap.LSN(), files: changeLast(func(f *statemachine.SnapshotFile) { f.Size-- })}},
 		{"a size that is longer", changedSource{SnapshotSource: snap, lsn: snap.LSN(), files: changeLast(func(f *statemachine.SnapshotFile) { f.Size++ })}},
@@ -275,6 +277,33 @@ func TestInstallSnapshotRefusesASnapshotThatIsNotWhole(t *testing.T) {
 			return nil, false
 		}}},
 		{"an LSN that is not after the target", changedSource{SnapshotSource: snap, lsn: 1, files: files}},
+	}
+	// A source that did not check its files names the checksum of the bytes
+	// that it gives, which are not the bytes of the file.
+	kinds := map[string]bool{}
+	for i, f := range files {
+		kind := path.Ext(f.Path)
+		if kinds[kind] || kind == ".manifest" {
+			continue
+		}
+		kinds[kind] = true
+		r, err := snap.Open(f.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data[len(data)/2] ^= 1
+		changed := slices.Clone(files)
+		changed[i].CRC32C = crc32.Checksum(data, crc32.MakeTable(crc32.Castagnoli))
+		cases = append(cases, refused{"a changed " + kind + " file", changedSource{SnapshotSource: snap, lsn: snap.LSN(), files: changed, data: func(path string) ([]byte, bool) {
+			return data, path == f.Path
+		}}})
+	}
+	if !kinds[".data"] || !kinds[".seg"] {
+		t.Fatalf("the snapshot has the kinds %v, want .data and .seg", kinds)
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

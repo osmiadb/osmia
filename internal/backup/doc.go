@@ -40,6 +40,19 @@
 //	entryLen(uint32le) | entryBytes(raw logentry) |
 //	crc32c(uint32le over preceding frame bytes)
 //
+// # Check of the content of the files
+//
+// An object or a stream never holds a file whose bytes are not the bytes that
+// the name of the file stands for. A base upload and an online clone read each
+// file that they send from a HeldCheckpoint twice. HeldCheckpoint.Check reads
+// it first, and gives the checksums that name the object and that go into
+// manifest.pb and CloneShardBegin. The reader of HeldCheckpoint.Open reads it
+// for the send, and withholds the last byte when the bytes changed after
+// Check, so that a changed file never becomes a whole object. A part of an
+// object that the destination did not take is sent again from memory. Restore,
+// CloneRemote, and CloneLocal (through TakeSnapshot) check each file with
+// statemachine.CheckFile, whether or not its sender did.
+//
 // # Upload and GC safety invariant
 //
 // Uploads and GC run in the same single task, and both cooperate through

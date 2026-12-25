@@ -2,6 +2,7 @@ package kv
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -728,6 +729,21 @@ type CopyFile struct {
 	Name string
 	// Size is the size of the file in bytes.
 	Size int64
+}
+
+// FileSum returns the SHA-256 of the bytes of the file name of a DurableCopy,
+// which is the name of the file. ok is false when name is not the name of a
+// data file or a value file.
+func FileSum(name string) (sum [sha256.Size]byte, ok bool) {
+	n, ok := base.ParseFileName(name)
+	return n.Sum(), ok
+}
+
+// IsManifestName reports whether name is the name of a manifest, as the
+// ManifestName of a DurableCopy is.
+func IsManifestName(name string) bool {
+	_, ok := manifest.ParseName(name)
+	return ok
 }
 
 // HoldAttempt is the sealed result of EngineStore.FreezeHold.

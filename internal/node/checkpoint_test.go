@@ -494,6 +494,10 @@ func TestHoldShardCheckpoint(t *testing.T) {
 		if diskPath == "" {
 			t.Fatalf("shipper files %v contain no disk-backed file", shipper.Files())
 		}
+		sums, err := shipper.Check(diskPath, t.Context().Err)
+		if err != nil {
+			t.Fatalf("shipper.Check(%s): %v", diskPath, err)
+		}
 		readEntered := make(chan struct{})
 		readRelease := make(chan struct{})
 		readEnterOnce := sync.OnceFunc(func() { close(readEntered) })
@@ -504,7 +508,7 @@ func TestHoldShardCheckpoint(t *testing.T) {
 			<-readRelease
 		}
 		s.fsys.onRead.Store(&readHook)
-		r, err := shipper.Open(diskPath)
+		r, err := shipper.Open(diskPath, sums)
 		if err != nil {
 			t.Fatalf("shipper.Open(%s): %v", diskPath, err)
 		}
@@ -545,7 +549,11 @@ func TestHoldShardCheckpoint(t *testing.T) {
 			t.Fatalf("shipper.Close: %v", err)
 		}
 		for _, f := range clone.Files() {
-			cr, err := clone.Open(f.Path)
+			sums, err := clone.Check(f.Path, t.Context().Err)
+			if err != nil {
+				t.Fatalf("clone.Check(%s): %v", f.Path, err)
+			}
+			cr, err := clone.Open(f.Path, sums)
 			if err != nil {
 				t.Fatalf("clone.Open(%s): %v", f.Path, err)
 			}

@@ -29,7 +29,7 @@ import (
 // RestoreOptions configures Restore.
 type RestoreOptions struct {
 	FS      vfs.FS
-	Store   objstore.Store
+	Store   objstore.Reader
 	DataDir string
 	// ToTime selects an explicit point in time in [TMin, TSafe). When None,
 	// Restore replays all entries with timestamp <= TSafe.

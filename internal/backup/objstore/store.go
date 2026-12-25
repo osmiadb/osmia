@@ -7,6 +7,15 @@
 //   - file:// stores stage temporary single-put files and multipart parts under
 //     ".tmp/" inside a confined vfs.Root, so List excludes unfinished writes
 //     while ListIncomplete discovers them for cleanup.
+//   - A Store answers about a completed object only what a loss of power does
+//     not change: an object that it shows stays, and an object that it does
+//     not show stays away. s3:// keeps this by itself. A file:// store syncs
+//     the directory of a name before it answers, when a stopped process or a
+//     failed sync can have left the name not durable (durableNames). It takes
+//     itself for the only writer of the destination, and does not make the
+//     name of the root directory durable, which the operator made.
+//   - A Reader promises nothing about a loss of power, so nothing may be
+//     deleted, released, or published because of its answers.
 //   - Returned errors omit raw URLs, query parameters, credentials, HTTP
 //     headers, and backend error messages; StoreError carries only the
 //     operation, optional backupfmt.ObjectKey, optional HTTP status code, and
@@ -192,15 +201,31 @@ func storeErr(op Op, key opt.Val[backupfmt.ObjectKey], status opt.Val[int], caus
 	return &StoreError{Op: op, Key: key, StatusCode: status, Cause: cause}
 }
 
-// Store persists backup objects under one destination. Implementations are safe
-// for concurrent use.
-type Store interface {
-	PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error
-	Put(ctx context.Context, key backupfmt.ObjectKey, data []byte) error
+// Reader reads the completed objects of one destination, as a restore does. An
+// answer holds only now: a loss of power can take a shown object away.
+// Implementations are safe for concurrent use.
+type Reader interface {
 	Get(ctx context.Context, key backupfmt.ObjectKey) ([]byte, error)
 	GetRange(ctx context.Context, key backupfmt.ObjectKey, offset, n int64) ([]byte, error)
-	List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 	ListPage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListPageResult, error)
+	Close() error
+}
+
+// Store persists backup objects under one destination. Implementations are safe
+// for concurrent use.
+//
+// The answers of a Store about completed objects also hold after a loss of
+// power. This covers the methods of Reader, List, ErrAlreadyExists of
+// PutExclusive, and a Delete of an object that does not exist. When a Store
+// cannot make an answer durable, it returns an error that is neither
+// ErrNotFound nor ErrAlreadyExists. ListUploadedParts, ListIncomplete, and
+// ListIncompletePage do not promise this: CompleteMultipart checks each part
+// again, and an unfinished upload is only ever aborted.
+type Store interface {
+	Reader
+	PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) error
+	Put(ctx context.Context, key backupfmt.ObjectKey, data []byte) error
+	List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 	Delete(ctx context.Context, key backupfmt.ObjectKey) error
 	StartMultipart(ctx context.Context, key backupfmt.ObjectKey, totalSize int64) (MultipartUpload, error)
 	UploadPart(ctx context.Context, upload MultipartUpload, partNumber int32, data []byte) (CompletedPart, error)
@@ -209,10 +234,9 @@ type Store interface {
 	ListIncomplete(ctx context.Context, prefix string) ([]IncompleteUpload, error)
 	ListIncompletePage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListIncompletePageResult, error)
 	AbortIncomplete(ctx context.Context, upload IncompleteUpload) error
-	Close() error
 }
 
-// Options configures Open.
+// Options configures Open and OpenReader.
 type Options struct {
 	// FS backs file:// destinations and reads credential token files referenced
 	// by s3:// environment variables. When nil, vfs.OS{} is used.
@@ -237,16 +261,36 @@ func Open(ctx context.Context, rawURL string, opts Options) (Store, error) {
 	}
 	switch d := dest.(type) {
 	case fileDest:
-		fsys := opts.FS
-		if fsys == nil {
-			fsys = vfs.OS{}
-		}
-		return openFile(fsys, d.dir)
+		return openFile(opts.fileSystem(), d.dir)
 	case s3Dest:
 		return openS3(ctx, d, opts)
 	default:
 		return nil, &ConfigError{msg: "backup url: unsupported destination scheme"}
 	}
+}
+
+// OpenReader parses rawURL and opens a file:// or s3:// destination only for
+// reading. It writes nothing and syncs nothing.
+func OpenReader(ctx context.Context, rawURL string, opts Options) (Reader, error) {
+	dest, err := parseDestination(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	switch d := dest.(type) {
+	case fileDest:
+		return openFileReader(opts.fileSystem(), d.dir)
+	case s3Dest:
+		return openS3(ctx, d, opts)
+	default:
+		return nil, &ConfigError{msg: "backup url: unsupported destination scheme"}
+	}
+}
+
+func (o Options) fileSystem() vfs.FS {
+	if o.FS == nil {
+		return vfs.OS{}
+	}
+	return o.FS
 }
 
 func validateKey(op Op, key backupfmt.ObjectKey) error {

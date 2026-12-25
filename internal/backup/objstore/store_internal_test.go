@@ -4,8 +4,11 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
+	"path"
+	"slices"
 	"strings"
 	"testing"
 
@@ -27,7 +30,7 @@ func TestValidateSinglePutSize(t *testing.T) {
 	}
 }
 
-func TestFileStoreSyncedDirsBoundedAndEvictsDescendants(t *testing.T) {
+func TestFileStoreSettledDirsAreBounded(t *testing.T) {
 	base := vfs.NewMem()
 	if err := vfs.MkdirAll(base, "/backup"); err != nil {
 		t.Fatal(err)
@@ -76,29 +79,29 @@ func TestFileStoreSyncedDirsBoundedAndEvictsDescendants(t *testing.T) {
 		t.Fatalf("CompleteMultipart: %v", err)
 	}
 
-	wantDirs := map[string]struct{}{
-		".tmp":                {},
-		"shards":              {},
-		"shards/meta":         {},
-		"shards/meta/bases":   {},
-		"shards/meta/wal":     {},
-		"shards/meta/objects": {},
+	settled := func() []string {
+		fs.names.mu.Lock()
+		defer fs.names.mu.Unlock()
+		return slices.Sorted(maps.Keys(fs.names.settled))
 	}
-	fs.dirMu.Lock()
-	if len(fs.syncedDirs) != len(wantDirs) {
-		fs.dirMu.Unlock()
-		t.Fatalf("syncedDirs = %v (len=%d), want %v", fs.syncedDirs, len(fs.syncedDirs), wantDirs)
+	if _, err := fs.List(ctx, ""); err != nil {
+		t.Fatal(err)
 	}
-	for dir := range fs.syncedDirs {
-		if _, ok := wantDirs[dir]; !ok {
-			fs.dirMu.Unlock()
-			t.Fatalf("unexpected unbounded entry %q in syncedDirs", dir)
+	want := []string{".", "shards", "shards/meta", "shards/meta/bases", "shards/meta/objects", "shards/meta/wal"}
+	if got := settled(); !slices.Equal(got, want) {
+		t.Fatalf("settled directories with 50 bases = %q, want %q", got, want)
+	}
+	if entry, ok := lookupTrackedDir("shards/bases"); !ok || entry.dir != "shards/bases" || entry.syncChildren {
+		t.Fatalf("lookupTrackedDir(shards/bases) = %+v, %t; want shards/bases with syncChildren=false", entry, ok)
+	}
+	for _, dir := range []string{"", ".", "./shards/meta/objects/", "shards//meta/objects"} {
+		if err := fs.names.ensureDir(dir); err != nil {
+			t.Fatalf("ensureDir(%q): %v", dir, err)
 		}
 	}
-	fs.dirMu.Unlock()
 
 	// Removing shards/ and writing only an object key must recreate shards/
-	// and evict removed descendants (bases, wal) from syncedDirs.
+	// and the directories below it.
 	if err := vfs.RemoveAll(base, "/backup/shards"); err != nil {
 		t.Fatal(err)
 	}
@@ -109,13 +112,96 @@ func TestFileStoreSyncedDirsBoundedAndEvictsDescendants(t *testing.T) {
 	if err != nil || string(got) != "after-clear" {
 		t.Fatalf("Get after RemoveAll(shards) = %q, %v; want after-clear", got, err)
 	}
-	fs.dirMu.Lock()
-	_, hasBases := fs.syncedDirs["shards/meta/bases"]
-	_, hasWal := fs.syncedDirs["shards/meta/wal"]
-	_, hasObjects := fs.syncedDirs["shards/meta/objects"]
-	fs.dirMu.Unlock()
-	if hasBases || hasWal || !hasObjects {
-		t.Fatalf("syncedDirs after shards removal: hasBases=%t hasWal=%t hasObjects=%t; want false, false, true", hasBases, hasWal, hasObjects)
+}
+
+// probeFS calls probe before each change of a name and each sync of a
+// directory of its Root.
+type probeFS struct {
+	vfs.FS
+	probe func(op string)
+}
+
+func (p probeFS) OpenRoot(dir string) (vfs.Root, error) {
+	r, err := p.FS.OpenRoot(dir)
+	return probeRoot{Root: r, probe: p.probe}, err
+}
+
+type probeRoot struct {
+	vfs.Root
+	probe func(op string)
+}
+
+func (r probeRoot) Rename(oldname, newname string) error {
+	r.probe("rename " + path.Dir(newname))
+	return r.Root.Rename(oldname, newname)
+}
+
+func (r probeRoot) Link(oldname, newname string) error {
+	r.probe("link " + path.Dir(newname))
+	return r.Root.Link(oldname, newname)
+}
+
+func (r probeRoot) Remove(name string) error {
+	r.probe("remove " + path.Dir(name))
+	return r.Root.Remove(name)
+}
+
+func (r probeRoot) SyncDir(name string) error {
+	r.probe("sync " + name)
+	return r.Root.SyncDir(name)
+}
+
+// Another goroutine that settles a directory between the change of a name and
+// its sync would take the change as durable.
+func TestFileStoreHoldsTheLockFromAChangeToTheEndOfItsSync(t *testing.T) {
+	base := vfs.NewMem()
+	if err := vfs.MkdirAll(base, "/backup"); err != nil {
+		t.Fatal(err)
+	}
+	var fs *fileStore
+	var unlocked, seen []string
+	fs, err := openFile(probeFS{FS: base, probe: func(op string) {
+		seen = append(seen, op)
+		if fs.names.mu.TryLock() {
+			fs.names.mu.Unlock()
+			unlocked = append(unlocked, op)
+		}
+	}}, "/backup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fs.Close() })
+	key, err := backupfmt.ObjectBlobKey("meta", sha256.Sum256([]byte("blob")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Put(t.Context(), key, []byte("blob")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.Get(t.Context(), key); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.PutExclusive(t.Context(), key, []byte("blob")); !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("PutExclusive conflict = %v, want ErrAlreadyExists", err)
+	}
+	if err := fs.Delete(t.Context(), key); err != nil {
+		t.Fatalf("Delete = %v, want nil", err)
+	}
+	if want := []string{
+		"sync .",                                    // .tmp has its name.
+		"sync .", "sync shards", "sync shards/meta", // The new directories have their names.
+		"rename shards/meta/objects", "sync shards/meta/objects", // The object has its name.
+		"sync .tmp",
+		"sync shards/meta/objects",                  // The Get settles the directory.
+		"sync .", "sync shards", "sync shards/meta", // ensureDir settles the ancestor directories.
+		"link shards/meta/objects", "remove .tmp", // PutExclusive conflict runs under the lock.
+		"remove shards/meta/objects", "sync shards/meta/objects", // Delete runs and syncs under the lock.
+	}; !slices.Equal(seen, want) {
+		t.Fatalf("Put, Get, PutExclusive conflict, and Delete did %q, want %q", seen, want)
+	}
+	// Nothing answers from the names of the unfinished uploads.
+	if want := []string{"sync .tmp", "remove .tmp"}; !slices.Equal(unlocked, want) {
+		t.Fatalf("the store did %q without its lock, want %q", unlocked, want)
 	}
 }
 

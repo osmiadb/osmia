@@ -179,7 +179,7 @@ type shardMapSnapshot struct {
 // single-DatabaseID backup archive. It performs zero identity-mutating fixups
 // and never writes to store.
 type SnapshotReader struct {
-	store     objstore.Store
+	store     objstore.Reader
 	db        *archiveDB
 	window    RestoreWindow
 	shards    []ids.ShardID
@@ -201,7 +201,7 @@ const maxArchiveScanRetries = 16
 // never advances shipped_lsn past the listed shard set. Concurrent GC
 // deletions returning objstore.ErrNotFound trigger up to maxArchiveScanRetries
 // fresh re-scans.
-func OpenSnapshotReader(ctx context.Context, store objstore.Store) (*SnapshotReader, error) {
+func OpenSnapshotReader(ctx context.Context, store objstore.Reader) (*SnapshotReader, error) {
 	if store == nil {
 		return nil, errors.New("open backup snapshot reader: store is nil")
 	}
@@ -369,7 +369,7 @@ func unixNanosBounded(t time.Time) (backupfmt.UnixNanos, bool) {
 	return backupfmt.UnixNanos(u.UnixNano()), true
 }
 
-func scanArchiveObjects(ctx context.Context, store objstore.Store) (map[ids.DatabaseID]*archiveDB, error) {
+func scanArchiveObjects(ctx context.Context, store objstore.Reader) (map[ids.DatabaseID]*archiveDB, error) {
 	byDB := map[ids.DatabaseID]*archiveDB{}
 	// Read watermarks before listing shards so a live shipper that writes WAL
 	// segments and then advances watermarks never produces a watermark ahead of
@@ -401,7 +401,7 @@ func scanArchiveObjects(ctx context.Context, store objstore.Store) (map[ids.Data
 	return byDB, nil
 }
 
-func listAndIngestPrefix(ctx context.Context, store objstore.Store, byDB map[ids.DatabaseID]*archiveDB, pfx string) error {
+func listAndIngestPrefix(ctx context.Context, store objstore.Reader, byDB map[ids.DatabaseID]*archiveDB, pfx string) error {
 	var cursor opt.Val[objstore.PageCursor]
 	for {
 		page, err := store.ListPage(ctx, pfx, cursor, objstore.MaxListPageSize)
@@ -458,7 +458,7 @@ func ingestMarkerData(byDB map[ids.DatabaseID]*archiveDB, key backupfmt.ObjectKe
 	return nil
 }
 
-func ingestArchiveObject(ctx context.Context, store objstore.Store, byDB map[ids.DatabaseID]*archiveDB, obj objstore.ObjectInfo) error {
+func ingestArchiveObject(ctx context.Context, store objstore.Reader, byDB map[ids.DatabaseID]*archiveDB, obj objstore.ObjectInfo) error {
 	key, err := backupfmt.ParseObjectKey(obj.Key.String())
 	if err != nil {
 		return archiveErr(obj.Key, opt.Some(int64(0)), fmt.Sprintf("unrecognized backup object key: %v", err), err)
@@ -598,7 +598,7 @@ func compareWALSpans(a, b archiveWALSpan) int {
 	return cmp.Compare(a.last, b.last)
 }
 
-func inspectArchiveDB(ctx context.Context, store objstore.Store, db *archiveDB) (RestoreWindow, []ids.ShardID, []shardMapSnapshot, error) {
+func inspectArchiveDB(ctx context.Context, store objstore.Reader, db *archiveDB) (RestoreWindow, []ids.ShardID, []shardMapSnapshot, error) {
 	metaBases := db.bases[shardmap.MetaID]
 	if len(metaBases) == 0 {
 		return RestoreWindow{}, nil, nil, &ArchiveError{Msg: fmt.Sprintf("database %s has no base checkpoint for shard %q", db.id, shardmap.MetaID)}
@@ -657,7 +657,7 @@ type metaRunGap struct {
 // readMetaShardMapHistory rebuilds Meta's 0x17 shard_map timeline one
 // contiguous run at a time, restarting cleanly at each newer base checkpoint
 // when earlier WAL segments have been reclaimed.
-func readMetaShardMapHistory(ctx context.Context, store objstore.Store, db *archiveDB, metaBases []archiveBase, shippedLSN logentry.LSN) ([]shardMapSnapshot, error) {
+func readMetaShardMapHistory(ctx context.Context, store objstore.Reader, db *archiveDB, metaBases []archiveBase, shippedLSN logentry.LSN) ([]shardMapSnapshot, error) {
 	var history []shardMapSnapshot
 	for i := range metaBases {
 		runSnaps, nextLSN, prevTime, gap, reached, err := readMetaShardMapRun(ctx, store, db, metaBases[i], shippedLSN)
@@ -698,7 +698,7 @@ func readMetaShardMapHistory(ctx context.Context, store objstore.Store, db *arch
 
 func readMetaShardMapRun(
 	ctx context.Context,
-	store objstore.Store,
+	store objstore.Reader,
 	db *archiveDB,
 	base archiveBase,
 	shippedLSN logentry.LSN,
@@ -849,7 +849,7 @@ func decodeEnvelopeAt(key backupfmt.ObjectKey, data []byte) (backupfmt.EnvelopeH
 	return hdr, payload, nil
 }
 
-func readVerifiedBaseObject(ctx context.Context, store objstore.Store, wantDB ids.DatabaseID, shardID ids.ShardID, file backupfmt.BaseFile) ([]byte, error) {
+func readVerifiedBaseObject(ctx context.Context, store objstore.Reader, wantDB ids.DatabaseID, shardID ids.ShardID, file backupfmt.BaseFile) ([]byte, error) {
 	key, err := backupfmt.ObjectBlobKey(shardID, file.SHA256)
 	if err != nil {
 		return nil, &ArchiveError{Msg: fmt.Sprintf("build object key for shard %q file %s: %v", shardID, file.Path, err), Err: err}
@@ -878,7 +878,7 @@ func readVerifiedBaseObject(ctx context.Context, store objstore.Store, wantDB id
 	return payload, nil
 }
 
-func readVerifiedWALSegment(ctx context.Context, store objstore.Store, wantDB ids.DatabaseID, key backupfmt.ObjectKey) ([]DecodedWALFrame, error) {
+func readVerifiedWALSegment(ctx context.Context, store objstore.Reader, wantDB ids.DatabaseID, key backupfmt.ObjectKey) ([]DecodedWALFrame, error) {
 	first, last, ok := parseWALKey(key)
 	if !ok {
 		return nil, archiveErr(key, opt.Some(int64(0)), "invalid WAL segment key", nil)

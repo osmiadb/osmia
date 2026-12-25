@@ -75,11 +75,11 @@ func TestBackfillOfASharedTableStopsAtTheSharedDataLimit(t *testing.T) {
 	if err := n.syncer.SyncAllTo(t.Context(), promoted.CatalogVersion); err != nil {
 		t.Fatal(err)
 	}
-	tasks, err := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
+	tasks, err := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
 	if err != nil || len(tasks) != 1 {
 		t.Fatalf("tasks = (%v, %v), want 1", tasks, err)
 	}
-	out, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasks[0], jobs[0].Record.Owner, queryprocessor.BackfillMaxRows, false)
+	out, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasks[0], jobs[0].Record.Owner, queryprocessor.BackfillMaxRows, false)
 	if failed, ok := out.(queryprocessor.ChunkFailed); err != nil || !ok || failed.Reason != reasons.SizeLimitExceeded {
 		t.Fatalf("chunk = (%T %+v, %v), want ChunkFailed{SIZE_LIMIT_EXCEEDED}", out, out, err)
 	}

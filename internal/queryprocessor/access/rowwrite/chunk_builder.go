@@ -140,3 +140,68 @@ func WriteBackfillIndexRow(tx TableWriter, get func([]byte) ([]byte, bool, error
 	writeBytes += len(revKey) + len(enc.RevVal)
 	return rewroteRow, writeBytes, nil
 }
+
+// WriteBackfillUniqueRow writes the unique constraint backfill entry of one
+// scanned row for u into tx. It checks the encoded key against
+// codec.KeyMaxBytes before reading or writing. For a row with any NULL column
+// in u, it skips the duplicate check and writes the entry only when absent.
+// Otherwise it scans the tuple value span for entries of other primary keys
+// (returning UNIQUE_VIOLATION if one exists) and skips Put when this row's own
+// entry is already present.
+func WriteBackfillUniqueRow(tx TableWriter, get func([]byte) ([]byte, bool, error), ct *codec.Table, u catalog.Unique, rowValues []types.Value, which dberr.Msg) (writeBytes int, err error) {
+	s, err := uniqueEntries(ct.Def, u)
+	if err != nil {
+		return 0, err
+	}
+	er, err := codec.EntryRowOf(*ct, rowValues)
+	if err != nil {
+		return 0, err
+	}
+	es, err := s.entries(er, nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	e := es[0]
+	if err := s.checkSize(*ct, e, which); err != nil {
+		return 0, err
+	}
+	hasNull := false
+	for _, v := range e.values {
+		if v.IsNull() {
+			hasNull = true
+			break
+		}
+	}
+	alreadyPresent := false
+	if hasNull {
+		_, alreadyPresent, err = get(e.key)
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		span, err := tablekey.UniqueEntryValuesSpan(ct.Def.ID, u.ID, e.kt, e.values)
+		if err != nil {
+			return 0, err
+		}
+		err = tx.Scan(nil, span.Start, span.End, func(key, _ []byte) error {
+			if bytes.Equal(key, e.key) {
+				alreadyPresent = true
+				return nil
+			}
+			return errDuplicateEntry
+		})
+		if errors.Is(err, errDuplicateEntry) {
+			return 0, uniqueViolation(*ct, u)
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+	if alreadyPresent {
+		return 0, nil
+	}
+	if err := tx.Put(e.key, nil); err != nil {
+		return 0, err
+	}
+	return len(e.key), nil
+}

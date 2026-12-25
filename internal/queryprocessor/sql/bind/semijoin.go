@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/opkernel"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind/internal/typerule"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -314,6 +315,9 @@ func semiCovered(t *Table, cols []int) bool {
 			return true
 		}
 		for _, u := range t.Def.Uniques {
+			if u.Stage != catalog.StagePublic {
+				continue
+			}
 			if len(u.Columns) > 0 && u.Columns[0] == id {
 				return true
 			}

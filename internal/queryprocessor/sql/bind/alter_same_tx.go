@@ -58,7 +58,7 @@ func rebuildIndex(s *syntax.SchemaAlteration, a *alteration) error {
 		return err
 	}
 	col := t.Columns[pos]
-	i := slices.IndexFunc(t.Indexes, func(ix catalog.Index) bool { return ix.Column == col.ID })
+	i := slices.IndexFunc(t.Indexes, func(ix catalog.Index) bool { return ix.Stage == catalog.StagePublic && ix.Column == col.ID })
 	if i < 0 {
 		return notFoundIdent(catalog.ObjectIndex, dberr.Qualified(qualifiedIdent(full), dberr.IdentOf(col)))
 	}
@@ -78,7 +78,7 @@ func rebuildConstraint(s *syntax.SchemaAlteration, a *alteration) error {
 	}
 	full := a.full
 	name := s.ConstraintName.Name
-	i := slices.IndexFunc(t.Uniques, func(u catalog.Unique) bool { return u.Name == name })
+	i := slices.IndexFunc(t.Uniques, func(u catalog.Unique) bool { return u.Stage == catalog.StagePublic && u.Name == name })
 	switch {
 	case i >= 0:
 		t.Uniques[i].KeyVersion = catalog.NewEntryKeyVersion

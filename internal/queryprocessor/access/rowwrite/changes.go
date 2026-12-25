@@ -278,6 +278,9 @@ func (cw *changeWriter) sized(c Change, pc preparedChange, which dberr.Msg, held
 			return nil, err
 		}
 		for i, ch := range ec {
+			if cw.sets[i].stage == catalog.StageDeleteOnly {
+				continue
+			}
 			for _, e := range ch.added {
 				if err := cw.sets[i].checkSize(*cw.t, e, which); err != nil {
 					return nil, err
@@ -403,6 +406,11 @@ func (cw *changeWriter) editBits(spec codec.BitmapIndexSpec, kt keyspace.Tenant,
 		fwdKey, err := tablekey.BitmapForwardKeyEncoded(tableID, spec.ID, kt, encVal, ids.ChunkID(chunkID))
 		if err != nil {
 			return err
+		}
+		// Skip clearing keys exceeding KeyMaxBytes because no committed
+		// forward chunk key can exceed that limit.
+		if !set && len(fwdKey) > codec.KeyMaxBytes {
+			continue
 		}
 		if set {
 			err = cw.w.SetBitmapBit(fwdKey, offset)

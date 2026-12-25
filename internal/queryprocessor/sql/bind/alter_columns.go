@@ -534,7 +534,10 @@ func dropConstraint(s *syntax.SchemaAlteration, a *alteration) error {
 		if name == t.PrimaryKey.Name {
 			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the constraint %s of the table %s is its primary key, which a table keeps", dberr.IdentOf(s.ConstraintName), fullID))
 		}
-		if i := slices.IndexFunc(t.Uniques, func(u catalog.Unique) bool { return u.Name == name }); i >= 0 {
+		if err := checkPendingConstraintDrop(t, a.full, name); err != nil {
+			return err
+		}
+		if i := slices.IndexFunc(t.Uniques, func(u catalog.Unique) bool { return u.Stage == catalog.StagePublic && u.Name == name }); i >= 0 {
 			if in := t.LinksToUnique(t.Uniques[i].ID); len(in) > 0 {
 				l := in[0]
 				tblID := qualifiedIdent(l.TableName)

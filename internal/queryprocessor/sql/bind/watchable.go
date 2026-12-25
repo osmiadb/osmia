@@ -657,6 +657,9 @@ func tableUniqueKeys(t *Table) (atMostOne bool, keys []watchUniqueKey) {
 		keys = append(keys, watchUniqueKey{cols: pkCols, orderOK: true})
 	}
 	for _, u := range def.Uniques {
+		if u.Stage != catalog.StagePublic {
+			continue
+		}
 		cols, allNonNull, ok := nonTenantKeyCols(def, u.Columns, t.EveryTenant())
 		if !ok {
 			continue

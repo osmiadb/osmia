@@ -104,6 +104,9 @@ func conflictKeys(names []*syntax.Ident, t Table) ([]catalog.Key, error) {
 	if names == nil {
 		keys := []catalog.Key{catalog.PKKey()}
 		for _, u := range def.Uniques {
+			if u.Stage != catalog.StagePublic {
+				continue
+			}
 			keys = append(keys, catalog.UniqueKey(u.ID))
 		}
 		return keys, nil
@@ -131,6 +134,9 @@ func conflictKeys(names []*syntax.Ident, t Table) ([]catalog.Key, error) {
 		return []catalog.Key{catalog.PKKey()}, nil
 	}
 	for _, u := range def.Uniques {
+		if u.Stage != catalog.StagePublic {
+			continue
+		}
 		if slices.Equal(keyed(u.Columns), want) {
 			return []catalog.Key{catalog.UniqueKey(u.ID)}, nil
 		}

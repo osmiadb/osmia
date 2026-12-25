@@ -38,7 +38,7 @@ const (
 
 var errBackfillChunkDone = errors.New("backfill chunk limit reached")
 
-// ChunkOutcome is the sealed outcome of executing one ADD INDEX backfill chunk.
+// ChunkOutcome is the sealed outcome of executing one online DDL backfill chunk.
 type ChunkOutcome interface {
 	chunkOutcome()
 }
@@ -81,8 +81,8 @@ func (ChunkDiskFull) chunkOutcome()         {}
 func (ChunkBackgroundPaused) chunkOutcome() {}
 func (ChunkNotLeader) chunkOutcome()        {}
 
-// ExecuteAddIndexChunk executes at most one backfill chunk of task on shardID.
-func (c *JobCoordinator) ExecuteAddIndexChunk(ctx context.Context, shardID ids.ShardID, task PendingAddIndexTask, owner jobfmt.JobOwner, maxRows int, useAlone bool) (out ChunkOutcome, retErr error) {
+// ExecuteDDLChunk executes at most one backfill chunk of task on shardID.
+func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardID, task PendingDDLTask, owner jobfmt.JobOwner, maxRows int, useAlone bool) (out ChunkOutcome, retErr error) {
 	if maxRows <= 0 {
 		maxRows = BackfillMaxRows
 	}
@@ -158,7 +158,7 @@ func (c *JobCoordinator) ExecuteAddIndexChunk(ctx context.Context, shardID ids.S
 	if err := rowwrite.CheckChunkFence(tbl, task.Expected); err != nil {
 		return ChunkFenceChanged{}, s.Close()
 	}
-	ixSpec, err := codec.BitmapIndexByID(tbl, task.IndexID)
+	backfill, err := prepareBackfillTarget(tbl, task.Target)
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
@@ -252,9 +252,7 @@ func (c *JobCoordinator) ExecuteAddIndexChunk(ctx context.Context, shardID ids.S
 			if kerr != nil {
 				return kerr
 			}
-			rewroteRow, wb, werr := rowwrite.WriteBackfillIndexRow(tx, func(k []byte) ([]byte, bool, error) {
-				return tx.Get(nil, k)
-			}, &ct, ixSpec, key, curVal, values, rowID, kt, pkBytes, dberr.Sprintf("row of table %d", tbl.ID))
+			rewroteRow, wb, werr := backfill.applyRow(tx, &ct, key, curVal, values, rowID, kt, pkBytes, dberr.Sprintf("row of table %d", tbl.ID))
 			if werr != nil {
 				return werr
 			}
@@ -403,7 +401,7 @@ var chunkErrClasses = reasons.NewTable(reasons.Cases[chunkErrClass]{
 	InvalidState:          chunkErrUnknown,
 	TenantNotDrained:      chunkErrUnknown,
 	TenantFenced:          chunkErrUnknown,
-	UniqueViolation:       chunkErrUnknown,
+	UniqueViolation:       chunkErrPermanent,
 	NamedEventExists:      chunkErrUnknown,
 	ObjectAlreadyExists:   chunkErrUnknown,
 	ObjectNotFound:        chunkErrPermanent,
@@ -464,7 +462,7 @@ func classifyChunkError(err error, maxRows int) (ChunkOutcome, error) {
 	return nil, err
 }
 
-func checkChunkFenceAt(ctx context.Context, p *Processor, task PendingAddIndexTask, lsn logentry.LSN) (logentry.LSN, error) {
+func checkChunkFenceAt(ctx context.Context, p *Processor, task PendingDDLTask, lsn logentry.LSN) (logentry.LSN, error) {
 	committed, err := p.readLSN(ctx)
 	if err != nil {
 		return 0, err

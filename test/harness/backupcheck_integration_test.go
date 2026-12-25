@@ -2,11 +2,15 @@ package harness_test
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/backup"
@@ -15,10 +19,13 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -280,6 +287,98 @@ func stageArchiveForClone(t *testing.T, store objstore.Store, fsys vfs.FS, dir s
 	return shards, reader.DatabaseID()
 }
 
+// integPendingTable returns the descriptor of a table with one pending ADD INDEX
+// of jobID.
+func integPendingTable(t *testing.T, tableID ids.ObjectID, jobID ids.JobID, stopSeq uint64, paused bool) []byte {
+	t.Helper()
+	int64Type := &internalv1.ColumnType{Kind: internalv1.TypeKind_TYPE_KIND_INT64}
+	jb := jobID.Bytes()
+	raw, err := proto.Marshal(&internalv1.Descriptor{
+		Kind: &internalv1.Descriptor_Table{Table: &internalv1.TableDescriptor{
+			Columns: []*internalv1.ColumnDescriptor{
+				{Id: 1, Name: "id", Type: int64Type},
+				{Id: 2, Name: "k", Type: int64Type},
+			},
+			PrimaryKey:      &internalv1.PrimaryKeyDescriptor{ConstraintId: 1, Name: "pk", ColumnIds: []uint32{1}},
+			KeyVersion:      uint32(catalog.KeyVersion1),
+			MaxColumnId:     2,
+			MaxConstraintId: 1,
+			MaxIndexId:      1,
+			Indexes: []*internalv1.IndexDescriptor{{
+				IndexId: 1, ColumnId: 2, KeyVersion: uint32(catalog.KeyVersion1),
+				Stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY,
+			}},
+			PendingDdl: []*internalv1.PendingDdl{{
+				JobId:   jb[:],
+				Stage:   internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY,
+				StopSeq: stopSeq,
+				Paused:  paused,
+				Op:      &internalv1.PendingDdl_AddIndex{AddIndex: &internalv1.PendingAddIndex{IndexId: 1}},
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc, err := catalog.DecodeDescriptor(tableID, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := catalog.EncodeDescriptor(desc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return enc
+}
+
+// integJobMutations returns a RUNNING and a PAUSED DDL job with their pending
+// DDL, and one job in each terminal state.
+func integJobMutations(t *testing.T) []logentry.Mutation {
+	t.Helper()
+	var muts []logentry.Mutation
+	for i, job := range []struct {
+		status  jobfmt.JobStatus
+		pending opt.Val[bool] // the paused flag of the pending DDL
+	}{
+		{status: jobfmt.StatusRunning{}, pending: opt.Some(false)},
+		{status: jobfmt.StatusPaused{}, pending: opt.Some(true)},
+		{status: jobfmt.StatusSucceeded{FinishedAt: 1}},
+		{status: jobfmt.StatusKilled{FinishedAt: 1}},
+		{status: jobfmt.StatusFailed{
+			FinishedAt: opt.Some(ids.EpochMicros(1)),
+			Failure:    jobfmt.JobFailure{Reason: reasons.InvalidState, Message: "failed"},
+		}},
+	} {
+		jobID, err := ids.ParseJobID(fmt.Sprintf("019512ef-0000-7000-8000-%012d", 600+i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tableID := ids.ObjectID(20 + i)
+		const stopSeq = 2
+		raw, err := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
+			ID:            jobID,
+			Statement:     "START JOB ALTER TABLE t ADD INDEX (k)",
+			Status:        job.status,
+			ProcessedRows: 3,
+			StartedAt:     1,
+			StopSeq:       stopSeq,
+			Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+			Spec:          jobfmt.DDLJobSpec{NamespaceID: catalog.PublicID, TableID: tableID, CatalogVersion: 1},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		muts = append(muts, logentry.TablePut{Key: keyspace.JobKey(jobID), Value: raw})
+		if paused, ok := job.pending.Get(); ok {
+			muts = append(muts, logentry.TablePut{
+				Key:   keyspace.DescriptorKey(tableID),
+				Value: integPendingTable(t, tableID, jobID, stopSeq, paused),
+			})
+		}
+	}
+	return muts
+}
+
 func TestBackupCheckAgainstRealBackupRestore(t *testing.T) {
 	ctx := t.Context()
 	oldID, err := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000501")
@@ -340,8 +439,9 @@ func TestBackupCheckAgainstRealBackupRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	metaMuts := slices.Concat(authMuts, integJobMutations(t))
 	baseMut := map[ids.ShardID][]logentry.Mutation{
-		shardmap.MetaID:          authMuts,
+		shardmap.MetaID:          metaMuts,
 		shardmap.GlobalID:        authMuts,
 		shardmap.DataShardID(65): authMuts,
 	}
@@ -430,7 +530,7 @@ func TestBackupCheckAgainstRealBackupRestore(t *testing.T) {
 
 	t.Run("clone", func(t *testing.T) {
 		cloneStore, cloneObjs := buildIntegArchive(t, oldID, integShardMap(2, 1), map[ids.ShardID][]logentry.Mutation{
-			shardmap.MetaID:         authMuts,
+			shardmap.MetaID:         metaMuts,
 			shardmap.GlobalID:       authMuts,
 			shardmap.DataShardID(1): authMuts,
 		}, nil, tBase, tSafe)

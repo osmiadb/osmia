@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"math"
 	"path/filepath"
 	"slices"
 
@@ -30,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -81,18 +83,26 @@ type FixupMode interface {
 	backupCheckFixup()
 }
 
-// ModeRestore expects only Meta's database_id (0x24) rewritten.
+// ModeRestore expects Meta's database_id (0x24) rewritten, every RUNNING job
+// record (0x06) paused with StopSeq incremented and timestamps preserved
+// (leaving PAUSED and terminal jobs byte-identical), and matching
+// Table.PendingDDL descriptors (0x08) synchronized on Meta.
 type ModeRestore struct{}
 
-// ModeRestoreQuiesced expects Meta's database_id (0x24) rewritten and
-// background_paused = true persisted on Meta's control_state (0x23).
+// ModeRestoreQuiesced expects Meta's database_id (0x24) rewritten,
+// background_paused = true persisted on Meta's control_state (0x23), every
+// RUNNING job record (0x06) paused with StopSeq incremented and timestamps
+// preserved, and matching Table.PendingDDL descriptors (0x08) synchronized on
+// Meta.
 type ModeRestoreQuiesced struct {
 	PausedAt ids.EpochMicros
 }
 
 // ModeClone expects Meta's database_id (0x24) rewritten, background_paused =
-// true persisted on Meta's control_state (0x23), and 0x0f/0x10/0x11
-// range-deleted across Meta, Global, and all tenant shards.
+// true persisted on Meta's control_state (0x23), 0x0f/0x10/0x11 range-deleted
+// across Meta, Global, and all tenant shards, every RUNNING job record (0x06)
+// paused with StopSeq incremented and timestamps preserved, and matching
+// Table.PendingDDL descriptors (0x08) synchronized on Meta.
 type ModeClone struct {
 	PausedAt ids.EpochMicros
 }
@@ -602,6 +612,11 @@ func applyModelFixup(machines map[ids.ShardID]*statemachine.Machine, shardIDs []
 			if clearAuth {
 				muts = append(muts, cloneAuthClear()...)
 			}
+			jobMuts, err := pauseModelRunningJobs(m)
+			if err != nil {
+				return err
+			}
+			muts = append(muts, jobMuts...)
 		} else {
 			catVer = m.CatalogVersion()
 			if clearAuth {
@@ -626,6 +641,103 @@ func applyModelFixup(machines map[ids.ShardID]*statemachine.Machine, shardIDs []
 		}
 	}
 	return nil
+}
+
+func pauseModelRunningJobs(meta *statemachine.Machine) (muts []logentry.Mutation, retErr error) {
+	v, err := meta.Views().View()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		retErr = errors.Join(retErr, v.Close())
+	}()
+
+	var running []jobfmt.JobRecord
+	if err := v.Scan(keys.Job.Tag(), keys.Job.End(), func(key, value []byte) error {
+		keyID, kerr := keyspace.DecodeJobKey(key)
+		if kerr != nil {
+			return kerr
+		}
+		rec, derr := jobfmt.DecodeJobRecord(value)
+		if derr != nil {
+			return fmt.Errorf("decode job %s: %w", keyID, derr)
+		}
+		if rec.ID != keyID {
+			return fmt.Errorf("job key %s does not match record ID %s", keyID, rec.ID)
+		}
+		if rec.State() != jobfmt.JobStateRunning {
+			return nil
+		}
+		running = append(running, rec)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if len(running) == 0 {
+		return nil, nil
+	}
+
+	pendingTables := make(map[ids.ObjectID]*catalog.Table)
+	muts = make([]logentry.Mutation, 0, len(running))
+	for _, rec := range running {
+		if rec.StopSeq == math.MaxUint64 {
+			return nil, fmt.Errorf("job %s stop_seq exhausted", rec.ID)
+		}
+		oldStopSeq := rec.StopSeq
+		if spec, isDDL := rec.Spec.(jobfmt.DDLJobSpec); isDDL {
+			tbl, cached := pendingTables[spec.TableID]
+			if !cached {
+				desc, found, derr := catalog.Get(v.Get).Descriptor(spec.TableID)
+				if derr != nil {
+					return nil, fmt.Errorf("read descriptor %d for job %s: %w", spec.TableID, rec.ID, derr)
+				}
+				if found {
+					t, ok := desc.(*catalog.Table)
+					if !ok {
+						return nil, fmt.Errorf("descriptor %d for job %s is %T, want *catalog.Table", spec.TableID, rec.ID, desc)
+					}
+					tbl = t
+				}
+			}
+			if tbl != nil {
+				for _, p := range tbl.PendingDDL {
+					if p == nil || p.DDLHeader().JobID != rec.ID {
+						continue
+					}
+					if p.DDLHeader().StopSeq != oldStopSeq {
+						return nil, fmt.Errorf("job %s stop_seq %d disagrees with table %d pending DDL stop_seq %d", rec.ID, oldStopSeq, spec.TableID, p.DDLHeader().StopSeq)
+					}
+					updated, serr := catalog.SetPendingDDLPaused(tbl, rec.ID, true)
+					if serr != nil {
+						return nil, fmt.Errorf("pause pending DDL %s on table %d: %w", rec.ID, spec.TableID, serr)
+					}
+					pendingTables[spec.TableID] = updated
+					break
+				}
+			}
+		}
+		rec.StopSeq = oldStopSeq + 1
+		rec.Status = jobfmt.StatusPaused{}
+		encoded, err := jobfmt.EncodeJobRecord(rec)
+		if err != nil {
+			return nil, fmt.Errorf("encode job %s: %w", rec.ID, err)
+		}
+		muts = append(muts, logentry.TablePut{
+			Key:   keyspace.JobKey(rec.ID),
+			Value: encoded,
+		})
+	}
+	for _, tableID := range slices.Sorted(maps.Keys(pendingTables)) {
+		encodedDesc, err := catalog.EncodeDescriptor(pendingTables[tableID])
+		if err != nil {
+			return nil, fmt.Errorf("encode descriptor %d: %w", tableID, err)
+		}
+		muts = append(muts, logentry.TablePut{
+			Key:   keyspace.DescriptorKey(tableID),
+			Value: encodedDesc,
+		})
+	}
+	return muts, nil
 }
 
 func cloneAuthClear() []logentry.Mutation {

@@ -1,13 +1,16 @@
 package backupcheck_test
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,11 +22,13 @@ import (
 	"github.com/osmiadb/osmia/internal/format/backupfmt"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -1502,6 +1507,526 @@ func TestCheckRestoreOutboxFalsifiability(t *testing.T) {
 		}
 		if got := joinedViolations(f); !strings.Contains(got, "outbox_payload contains orphan event") {
 			t.Fatalf("violations = %q, want orphan outbox_payload violation", got)
+		}
+	})
+}
+
+type modelPendingIdx struct {
+	jobID   ids.JobID
+	indexID uint32
+	colID   uint32
+	stage   internalv1.SchemaStage
+	stopSeq uint64
+	paused  bool
+}
+
+func encodeModelPendingTable(t *testing.T, tableID ids.ObjectID, pending []modelPendingIdx) []byte {
+	t.Helper()
+	var indexes []*internalv1.IndexDescriptor
+	var pd []*internalv1.PendingDdl
+	for _, p := range pending {
+		jb := p.jobID.Bytes()
+		indexes = append(indexes, &internalv1.IndexDescriptor{
+			IndexId:    p.indexID,
+			ColumnId:   p.colID,
+			KeyVersion: uint32(catalog.KeyVersion1),
+			Stage:      p.stage,
+		})
+		pd = append(pd, &internalv1.PendingDdl{
+			JobId:   jb[:],
+			Stage:   p.stage,
+			StopSeq: p.stopSeq,
+			Paused:  p.paused,
+			Op: &internalv1.PendingDdl_AddIndex{
+				AddIndex: &internalv1.PendingAddIndex{IndexId: p.indexID},
+			},
+		})
+	}
+	int64Type := func() *internalv1.ColumnType {
+		return &internalv1.ColumnType{Kind: internalv1.TypeKind_TYPE_KIND_INT64}
+	}
+	raw, err := proto.Marshal(&internalv1.Descriptor{
+		Kind: &internalv1.Descriptor_Table{
+			Table: &internalv1.TableDescriptor{
+				Columns: []*internalv1.ColumnDescriptor{
+					{Id: 1, Name: "id", Type: int64Type()},
+					{Id: 2, Name: "k1", Type: int64Type()},
+					{Id: 3, Name: "k2", Type: int64Type()},
+				},
+				PrimaryKey:      &internalv1.PrimaryKeyDescriptor{ConstraintId: 1, Name: "pk", ColumnIds: []uint32{1}},
+				KeyVersion:      uint32(catalog.KeyVersion1),
+				MaxColumnId:     3,
+				MaxConstraintId: 1,
+				MaxIndexId:      uint32(len(pending)),
+				Indexes:         indexes,
+				PendingDdl:      pd,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := catalog.DecodeDescriptor(tableID, raw)
+	if err != nil {
+		t.Fatalf("DecodeDescriptor(%d): %v", tableID, err)
+	}
+	out, err := catalog.EncodeDescriptor(dec)
+	if err != nil {
+		t.Fatalf("EncodeDescriptor(%d): %v", tableID, err)
+	}
+	return out
+}
+
+func makeModelDDLJob(t *testing.T, idHex string, tableID ids.ObjectID, status jobfmt.JobStatus, startedAt ids.EpochMicros, stopSeq uint64) (jobfmt.JobRecord, []byte) {
+	t.Helper()
+	jid, err := ids.ParseJobID(idHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := jobfmt.JobRecord{
+		ID:            jid,
+		Statement:     "START JOB ALTER TABLE t ADD INDEX (k)",
+		Status:        status,
+		ProcessedRows: 3,
+		StartedAt:     startedAt,
+		StopSeq:       stopSeq,
+		Owner: jobfmt.JobOwner{
+			Origin:     jobfmt.OriginUser{},
+			Roles:      nil,
+			Credential: jobfmt.NoCredential{},
+		},
+		Spec: jobfmt.DDLJobSpec{
+			NamespaceID:    catalog.PublicID,
+			TableID:        tableID,
+			CatalogVersion: 1,
+		},
+	}
+	enc, err := jobfmt.EncodeJobRecord(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rec, enc
+}
+
+func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
+	oldID := testDBID(t, "019512ef-0000-7000-8000-000000000051")
+	newID := testDBID(t, "019512ef-0000-7000-8000-000000000052")
+	sm := makeMapWithTenants(2)
+	tBase := backupfmt.UnixNanos(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixNano())
+	tSafe := backupfmt.UnixNanos(time.Date(2026, 1, 1, 0, 1, 0, 0, time.UTC).UnixNano())
+	pausedAt := ids.EpochMicros(tBase / 1000)
+
+	const (
+		tblSharedID  = ids.ObjectID(20)
+		tblPausedID  = ids.ObjectID(21)
+		tblSecondID  = ids.ObjectID(22)
+		tblMissingID = ids.ObjectID(888)
+	)
+	runA, rawRunA := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000301", tblSharedID, jobfmt.StatusRunning{}, 101, 0)
+	runB, rawRunB := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000302", tblSharedID, jobfmt.StatusRunning{}, 202, 2)
+	runMiss, rawRunMiss := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000303", tblMissingID, jobfmt.StatusRunning{}, 303, 1)
+	runSecond, rawRunSecond := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000308", tblSecondID, jobfmt.StatusRunning{}, 808, 8)
+	alreadyPaused, rawPaused := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000304", tblPausedID, jobfmt.StatusPaused{}, 404, 4)
+	succeeded, rawSucceeded := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000305", tblPausedID, jobfmt.StatusSucceeded{FinishedAt: 505}, 500, 3)
+	killed, rawKilled := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000306", tblPausedID, jobfmt.StatusKilled{FinishedAt: 606}, 600, 5)
+	failed, rawFailed := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000307", tblPausedID, jobfmt.StatusFailed{
+		FinishedAt: opt.Some(ids.EpochMicros(707)),
+		Failure:    jobfmt.JobFailure{Reason: reasons.InvalidState, Message: "failed"},
+	}, 700, 6)
+
+	descSharedBefore := encodeModelPendingTable(t, tblSharedID, []modelPendingIdx{
+		{jobID: runA.ID, indexID: 1, colID: 2, stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY, stopSeq: 0, paused: false},
+		{jobID: runB.ID, indexID: 2, colID: 3, stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY, stopSeq: 2, paused: false},
+	})
+	descSharedAfter := encodeModelPendingTable(t, tblSharedID, []modelPendingIdx{
+		{jobID: runA.ID, indexID: 1, colID: 2, stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY, stopSeq: 1, paused: true},
+		{jobID: runB.ID, indexID: 2, colID: 3, stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY, stopSeq: 3, paused: true},
+	})
+	descSecondBefore := encodeModelPendingTable(t, tblSecondID, []modelPendingIdx{
+		{jobID: runSecond.ID, indexID: 1, colID: 2, stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY, stopSeq: 8, paused: false},
+	})
+	descSecondAfter := encodeModelPendingTable(t, tblSecondID, []modelPendingIdx{
+		{jobID: runSecond.ID, indexID: 1, colID: 2, stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY, stopSeq: 9, paused: true},
+	})
+	descPaused := encodeModelPendingTable(t, tblPausedID, []modelPendingIdx{
+		{jobID: alreadyPaused.ID, indexID: 1, colID: 2, stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY, stopSeq: 4, paused: true},
+	})
+
+	baseMut := map[ids.ShardID][]logentry.Mutation{
+		shardmap.MetaID: {
+			logentry.TablePut{Key: keyspace.DescriptorKey(tblSharedID), Value: descSharedBefore},
+			logentry.TablePut{Key: keyspace.DescriptorKey(tblPausedID), Value: descPaused},
+			logentry.TablePut{Key: keyspace.DescriptorKey(tblSecondID), Value: descSecondBefore},
+			logentry.TablePut{Key: keyspace.JobKey(runSecond.ID), Value: rawRunSecond},
+			logentry.TablePut{Key: keyspace.JobKey(runA.ID), Value: rawRunA},
+			logentry.TablePut{Key: keyspace.JobKey(runB.ID), Value: rawRunB},
+			logentry.TablePut{Key: keyspace.JobKey(runMiss.ID), Value: rawRunMiss},
+			logentry.TablePut{Key: keyspace.JobKey(alreadyPaused.ID), Value: rawPaused},
+			logentry.TablePut{Key: keyspace.JobKey(succeeded.ID), Value: rawSucceeded},
+			logentry.TablePut{Key: keyspace.JobKey(killed.ID), Value: rawKilled},
+			logentry.TablePut{Key: keyspace.JobKey(failed.ID), Value: rawFailed},
+		},
+	}
+	objs := buildSynthArchiveWith(t, oldID, sm, baseMut, nil, nil, tBase, tSafe)
+
+	pausedJob := func(rec jobfmt.JobRecord, stopSeq uint64, startedAt ids.EpochMicros) []byte {
+		t.Helper()
+		rec.Status = jobfmt.StatusPaused{}
+		rec.StopSeq = stopSeq
+		rec.StartedAt = startedAt
+		b, err := jobfmt.EncodeJobRecord(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	buildRestored := func(t *testing.T, mode backupcheck.FixupMode, extraMeta func() []logentry.Mutation, extraData func(ids.ShardID) []logentry.Mutation, splitMeta bool) (vfs.FS, string) {
+		t.Helper()
+		fsys := vfs.NewMem()
+		dir := "/restored"
+		if err := vfs.MkdirAll(fsys, filepath.Join(dir, "shards")); err != nil {
+			t.Fatal(err)
+		}
+		shards := append([]ids.ShardID{shardmap.MetaID, shardmap.GlobalID}, sm.ActiveTenantShards()...)
+		var seeds []commitlog.SeedShard
+		for _, sid := range shards {
+			sdir := filepath.Join(dir, "shards", string(sid))
+			if err := vfs.MkdirAll(fsys, sdir); err != nil {
+				t.Fatal(err)
+			}
+			var baseM backupfmt.BaseManifest
+			for k, env := range objs {
+				pfx := "shards/" + string(sid) + "/bases/"
+				if len(k) > len(pfx) && k[:len(pfx)] == pfx {
+					_, payload, err := backupfmt.DecodeEnvelope(env)
+					if err != nil {
+						t.Fatal(err)
+					}
+					baseM, err = backupfmt.DecodeBaseManifest(payload)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			for _, f := range baseM.Files {
+				objKey, _ := backupfmt.ObjectBlobKey(sid, f.SHA256)
+				_, payload, err := backupfmt.DecodeEnvelope(objs[objKey.String()])
+				if err != nil {
+					t.Fatal(err)
+				}
+				full := filepath.Join(sdir, filepath.FromSlash(f.Path))
+				if err := vfs.MkdirAll(fsys, filepath.Dir(full)); err != nil {
+					t.Fatal(err)
+				}
+				fh, err := fsys.Create(full)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := fh.Write(payload); err != nil {
+					t.Fatal(err)
+				}
+				if err := fh.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m, err := statemachine.Open(fsys, sdir, statemachine.Options{
+				CatalogOnly: sid == shardmap.MetaID,
+				Tables:      kv.Options{Clock: clock.Real{}, Timeline: kv.InspectMode{}},
+				Streams:     stream.Options{Timeline: stream.InspectMode{}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var muts []logentry.Mutation
+			var catVer logentry.LSN
+			var jobMuts []logentry.Mutation
+			if sid == shardmap.MetaID {
+				raw := newID.Bytes()
+				muts = append(muts, logentry.TablePut{Key: keyspace.DatabaseIdKey(), Value: raw[:]})
+				switch md := mode.(type) {
+				case backupcheck.ModeRestoreQuiesced:
+					enc, err := catalog.EncodeControlState(catalog.ControlState{BackgroundPaused: true, BackgroundPausedAtMicros: opt.Some(md.PausedAt)})
+					if err != nil {
+						t.Fatal(err)
+					}
+					muts = append(muts, logentry.TablePut{Key: keyspace.ControlStateKey(), Value: enc})
+				case backupcheck.ModeClone:
+					enc, err := catalog.EncodeControlState(catalog.ControlState{BackgroundPaused: true, BackgroundPausedAtMicros: opt.Some(md.PausedAt)})
+					if err != nil {
+						t.Fatal(err)
+					}
+					muts = append(muts,
+						logentry.TablePut{Key: keyspace.ControlStateKey(), Value: enc},
+						logentry.TableDeleteRange{Lower: catalog.TokenSpan().Start, Upper: catalog.TokenSpan().End},
+						logentry.TableDeleteRange{Lower: catalog.IssuerSpan().Start, Upper: catalog.IssuerSpan().End},
+						logentry.TableDeleteRange{Lower: catalog.TokenHashSpan().Start, Upper: catalog.TokenHashSpan().End},
+					)
+				}
+				jobMuts = extraMeta()
+				if !splitMeta {
+					muts = append(muts, jobMuts...)
+				}
+			} else {
+				catVer = m.CatalogVersion()
+				if _, ok := mode.(backupcheck.ModeClone); ok {
+					muts = append(muts,
+						logentry.TableDeleteRange{Lower: catalog.TokenSpan().Start, Upper: catalog.TokenSpan().End},
+						logentry.TableDeleteRange{Lower: catalog.IssuerSpan().Start, Upper: catalog.IssuerSpan().End},
+						logentry.TableDeleteRange{Lower: catalog.TokenHashSpan().Start, Upper: catalog.TokenHashSpan().End},
+					)
+				}
+				if extraData != nil {
+					muts = append(muts, extraData(sid)...)
+				}
+			}
+			apply := func(ms []logentry.Mutation) {
+				next := m.AppliedLSN() + 1
+				enc, err := logentry.EncodeEntry(logentry.Entry{LSN: next, LeaderTime: m.LeaderTime(), CatalogVersion: catVer, Mutations: ms})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := m.Apply(next, enc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(muts) > 0 {
+				apply(muts)
+			}
+			if splitMeta && len(jobMuts) > 0 {
+				apply(jobMuts)
+			}
+			if err := m.Checkpoint(); err != nil {
+				t.Fatal(err)
+			}
+			seeds = append(seeds, commitlog.SeedShard{ShardID: sid, AppliedLSN: m.AppliedLSN()})
+			if err := m.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := commitlog.Seed(fsys, filepath.Join(dir, "wal"), seeds); err != nil {
+			t.Fatal(err)
+		}
+		return fsys, dir
+	}
+
+	validJobMuts := func() []logentry.Mutation {
+		return []logentry.Mutation{
+			logentry.TablePut{Key: keyspace.JobKey(runA.ID), Value: pausedJob(runA, 1, runA.StartedAt)},
+			logentry.TablePut{Key: keyspace.JobKey(runB.ID), Value: pausedJob(runB, 3, runB.StartedAt)},
+			logentry.TablePut{Key: keyspace.JobKey(runMiss.ID), Value: pausedJob(runMiss, 2, runMiss.StartedAt)},
+			logentry.TablePut{Key: keyspace.JobKey(runSecond.ID), Value: pausedJob(runSecond, 9, runSecond.StartedAt)},
+			logentry.TablePut{Key: keyspace.DescriptorKey(tblSharedID), Value: descSharedAfter},
+			logentry.TablePut{Key: keyspace.DescriptorKey(tblSecondID), Value: descSecondAfter},
+		}
+	}
+	// without returns validJobMuts except the puts of the keys.
+	without := func(removed ...[]byte) []logentry.Mutation {
+		return slices.DeleteFunc(validJobMuts(), func(m logentry.Mutation) bool {
+			put, ok := m.(logentry.TablePut)
+			return ok && slices.ContainsFunc(removed, func(k []byte) bool { return bytes.Equal(k, put.Key) })
+		})
+	}
+	// with returns validJobMuts followed by the put of value at key.
+	with := func(key, value []byte) []logentry.Mutation {
+		return append(validJobMuts(), logentry.TablePut{Key: key, Value: value})
+	}
+	mismatch := func(key []byte) string {
+		return fmt.Sprintf("shard %q KV key %x value mismatch", shardmap.MetaID, key)
+	}
+	extraKey := func(sid ids.ShardID, key []byte) string {
+		return fmt.Sprintf("shard %q has unexpected extra KV key %x", sid, key)
+	}
+
+	for _, tc := range []struct {
+		name string
+		mode backupcheck.FixupMode
+	}{
+		{"mode_restore", backupcheck.ModeRestore{}},
+		{"mode_restore_quiesced", backupcheck.ModeRestoreQuiesced{PausedAt: pausedAt}},
+		{"mode_clone", backupcheck.ModeClone{PausedAt: pausedAt}},
+	} {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			fsys, dir := buildRestored(t, tc.mode, validJobMuts, nil, false)
+			f := checkcore.NewFindings(nil, nil)
+			if err := backupcheck.CheckRestore(backupcheck.Input{
+				ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewDBID: newID, Mode: tc.mode, Findings: f,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if vs := f.Violations(); len(vs) != 0 {
+				t.Fatalf("unexpected violations: %+v", vs)
+			}
+		})
+	}
+
+	descSharedOnlyA := encodeModelPendingTable(t, tblSharedID, []modelPendingIdx{
+		{jobID: runA.ID, indexID: 1, colID: 2, stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY, stopSeq: 1, paused: true},
+		{jobID: runB.ID, indexID: 2, colID: 3, stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY, stopSeq: 2, paused: false},
+	})
+	strayJob, rawStray := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000399", tblMissingID, jobfmt.StatusPaused{}, 900, 1)
+
+	descSharedStaleStop := encodeModelPendingTable(t, tblSharedID, []modelPendingIdx{
+		{jobID: runA.ID, indexID: 1, colID: 2, stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY, stopSeq: 0, paused: true},
+		{jobID: runB.ID, indexID: 2, colID: 3, stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY, stopSeq: 3, paused: true},
+	})
+
+	badCases := []struct {
+		name      string
+		extraMeta func() []logentry.Mutation
+		extraData func(ids.ShardID) []logentry.Mutation
+		splitMeta bool
+		want      []string
+	}{
+		{
+			name:      "missing_0x06_pause",
+			extraMeta: func() []logentry.Mutation { return without(keyspace.JobKey(runA.ID)) },
+			want:      []string{mismatch(keyspace.JobKey(runA.ID))},
+		},
+		{
+			name: "missing_0x08_second_pending_sync",
+			extraMeta: func() []logentry.Mutation {
+				return with(keyspace.DescriptorKey(tblSharedID), descSharedOnlyA)
+			},
+			want: []string{mismatch(keyspace.DescriptorKey(tblSharedID))},
+		},
+		{
+			name: "omitted_0x08_descriptor_update",
+			extraMeta: func() []logentry.Mutation {
+				return without(keyspace.DescriptorKey(tblSharedID), keyspace.DescriptorKey(tblSecondID))
+			},
+			want: []string{
+				mismatch(keyspace.DescriptorKey(tblSharedID)),
+				mismatch(keyspace.DescriptorKey(tblSecondID)),
+			},
+		},
+		{
+			name:      "omitted_second_table_0x08_update",
+			extraMeta: func() []logentry.Mutation { return without(keyspace.DescriptorKey(tblSecondID)) },
+			want:      []string{mismatch(keyspace.DescriptorKey(tblSecondID))},
+		},
+		{
+			name: "wrong_0x08_stop_seq_while_paused",
+			extraMeta: func() []logentry.Mutation {
+				return with(keyspace.DescriptorKey(tblSharedID), descSharedStaleStop)
+			},
+			want: []string{mismatch(keyspace.DescriptorKey(tblSharedID))},
+		},
+		{
+			name: "wrong_0x06_stop_seq_while_paused",
+			extraMeta: func() []logentry.Mutation {
+				return with(keyspace.JobKey(runA.ID), pausedJob(runA, 0, runA.StartedAt))
+			},
+			want: []string{mismatch(keyspace.JobKey(runA.ID))},
+		},
+		{
+			name: "mutated_already_paused_job",
+			extraMeta: func() []logentry.Mutation {
+				return with(keyspace.JobKey(alreadyPaused.ID), pausedJob(alreadyPaused, 5, alreadyPaused.StartedAt))
+			},
+			want: []string{mismatch(keyspace.JobKey(alreadyPaused.ID))},
+		},
+		{
+			name: "mutated_succeeded_job",
+			extraMeta: func() []logentry.Mutation {
+				return with(keyspace.JobKey(succeeded.ID), pausedJob(succeeded, 4, succeeded.StartedAt))
+			},
+			want: []string{mismatch(keyspace.JobKey(succeeded.ID))},
+		},
+		{
+			name: "mutated_killed_job",
+			extraMeta: func() []logentry.Mutation {
+				return with(keyspace.JobKey(killed.ID), pausedJob(killed, 6, killed.StartedAt))
+			},
+			want: []string{mismatch(keyspace.JobKey(killed.ID))},
+		},
+		{
+			name: "mutated_failed_job",
+			extraMeta: func() []logentry.Mutation {
+				return with(keyspace.JobKey(failed.ID), pausedJob(failed, 7, failed.StartedAt))
+			},
+			want: []string{mismatch(keyspace.JobKey(failed.ID))},
+		},
+		{
+			name: "mutated_started_at",
+			extraMeta: func() []logentry.Mutation {
+				return with(keyspace.JobKey(runA.ID), pausedJob(runA, 1, runA.StartedAt+999))
+			},
+			want: []string{mismatch(keyspace.JobKey(runA.ID))},
+		},
+		{
+			name: "stray_0x06_on_meta",
+			extraMeta: func() []logentry.Mutation {
+				return with(keyspace.JobKey(strayJob.ID), rawStray)
+			},
+			want: []string{extraKey(shardmap.MetaID, keyspace.JobKey(strayJob.ID))},
+		},
+		{
+			name:      "stray_0x06_on_data_shard",
+			extraMeta: validJobMuts,
+			extraData: func(sid ids.ShardID) []logentry.Mutation {
+				if sid != shardmap.DataShardID(1) {
+					return nil
+				}
+				return []logentry.Mutation{logentry.TablePut{Key: keyspace.JobKey(strayJob.ID), Value: rawStray}}
+			},
+			want: []string{extraKey(shardmap.DataShardID(1), keyspace.JobKey(strayJob.ID))},
+		},
+		{
+			name:      "stray_0x08_on_global_shard",
+			extraMeta: validJobMuts,
+			extraData: func(sid ids.ShardID) []logentry.Mutation {
+				if sid != shardmap.GlobalID {
+					return nil
+				}
+				return []logentry.Mutation{logentry.TablePut{Key: keyspace.DescriptorKey(tblSharedID), Value: descSharedAfter}}
+			},
+			want: []string{extraKey(shardmap.GlobalID, keyspace.DescriptorKey(tblSharedID))},
+		},
+		{
+			name:      "split_meta_entry_wrong_applied_lsn",
+			extraMeta: validJobMuts,
+			splitMeta: true,
+			want: []string{
+				fmt.Sprintf("shard %q AppliedLSN=3, want 2", shardmap.MetaID),
+				fmt.Sprintf("shard %q CatalogVersion=3, want 2", shardmap.MetaID),
+			},
+		},
+	}
+	for _, tc := range badCases {
+		t.Run("falsify_"+tc.name, func(t *testing.T) {
+			fsys, dir := buildRestored(t, backupcheck.ModeRestore{}, tc.extraMeta, tc.extraData, tc.splitMeta)
+			f := checkcore.NewFindings(nil, nil)
+			if err := backupcheck.CheckRestore(backupcheck.Input{
+				ArchiveObjects: objs, RestoredFS: fsys, RestoredDir: dir, NewDBID: newID, Mode: backupcheck.ModeRestore{}, Findings: f,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got := joinedViolations(f)
+			for _, want := range tc.want {
+				if !strings.Contains(got, want) {
+					t.Errorf("violations = %q, want %q", got, want)
+				}
+			}
+		})
+	}
+
+	t.Run("falsify_corrupt_0x06_record", func(t *testing.T) {
+		corruptMut := map[ids.ShardID][]logentry.Mutation{
+			shardmap.MetaID: append(slices.Clone(baseMut[shardmap.MetaID]),
+				logentry.TablePut{Key: keyspace.JobKey(strayJob.ID), Value: []byte{0xff}}),
+		}
+		corruptObjs := buildSynthArchiveWith(t, oldID, sm, corruptMut, nil, nil, tBase, tSafe)
+		fsys, dir := buildRestored(t, backupcheck.ModeRestore{}, validJobMuts, nil, false)
+		f := checkcore.NewFindings(nil, nil)
+		if err := backupcheck.CheckRestore(backupcheck.Input{
+			ArchiveObjects: corruptObjs, RestoredFS: fsys, RestoredDir: dir, NewDBID: newID, Mode: backupcheck.ModeRestore{}, Findings: f,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf("apply independent fixup model: decode job %s", strayJob.ID)
+		if got := joinedViolations(f); !strings.Contains(got, want) {
+			t.Errorf("violations = %q, want %q", got, want)
 		}
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"syscall"
 )
 
 // Recording is a disk in memory that records each change and each sync. It
@@ -25,6 +26,11 @@ import (
 //     sync of the directory that holds the name. A rename changes two names.
 //     When they are in two directories, each name is durable after a sync of
 //     its own directory.
+//
+// A sync of a file that failed (FailSync) covers nothing, and no later sync
+// covers the operations before it: the operating system can take the data that
+// it did not write as written. Only a new write of the same data makes the
+// data durable.
 //
 // A Crash decides what the disk keeps of each operation that was not durable:
 // all of it, none of it, or, for a write, only the first bytes of its data.
@@ -58,6 +64,37 @@ func (r *Recording) Ops() []Op {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.ops)
+}
+
+// At returns a Recording that goes on from the boundary: the process stopped
+// there, and the operating system runs on. Its disk has every operation before
+// the boundary, and has no open files and no locks. The operations that were
+// not durable at the boundary are still not durable. r does not change.
+func (r *Recording) At(boundary int) (*Recording, error) {
+	disk, err := r.Crash(boundary, KeepUnsynced)
+	if err != nil {
+		return nil, err
+	}
+	n := &Recording{Mem: disk, start: r.start, ops: r.Ops()[:boundary]}
+	n.record = func(op Op) { n.ops = append(n.ops, op) }
+	return n, nil
+}
+
+// FailSync records a sync of the file at name that failed. The caller returns
+// the error of the sync.
+func (r *Recording) FailSync(name string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p := clean(name)
+	n, err := r.walk(p)
+	if err == nil && n.dir {
+		err = syscall.EISDIR
+	}
+	if err != nil {
+		return pathError("sync", name, err)
+	}
+	r.emit(Op{Kind: OpSyncFailed, Path: p, node: n.id})
+	return nil
 }
 
 // Fate is what the disk keeps of an operation that was not durable at a
@@ -128,6 +165,8 @@ func syncTargets(ops []Op) (nextSync, altSync []int) {
 		switch op.Kind {
 		case OpSync, OpSyncDir:
 			last[op.node] = i
+		case OpSyncFailed:
+			delete(last, op.node)
 		case OpWrite, OpTruncate:
 			nextSync[i] = syncAfter(op.node)
 		case OpCreate, OpMkdir, OpRemove:
@@ -173,7 +212,9 @@ func (r *Recording) NewCrasher() *Crasher {
 		nextSync: nextSync,
 		altSync:  altSync,
 	}
-	if n < 512 {
+	// A checkpoint holds each operation on a file up to a sync of it, and an
+	// operation before a failed sync is not in that order.
+	if n < 512 || slices.ContainsFunc(ops, func(op Op) bool { return op.Kind == OpSyncFailed }) {
 		return c
 	}
 	startFiles := map[uint64][]byte{}
@@ -224,7 +265,7 @@ func (r *Recording) NewCrasher() *Crasher {
 				}
 			}
 			pending[op.node] = ps[:0]
-		case OpCreate, OpMkdir, OpLink, OpRename, OpRemove, OpSyncDir:
+		case OpCreate, OpMkdir, OpLink, OpRename, OpRemove, OpSyncDir, OpSyncFailed:
 		}
 	}
 	return c
@@ -314,7 +355,7 @@ func (b *rebuild) apply(i int, op Op, durable1, durable2 bool) error {
 		return fate.Keep, nil
 	}
 	switch op.Kind {
-	case OpSync, OpSyncDir:
+	case OpSync, OpSyncDir, OpSyncFailed:
 		return nil
 	case OpCreate, OpMkdir:
 		n := b.get(op.node, op.Kind == OpMkdir)

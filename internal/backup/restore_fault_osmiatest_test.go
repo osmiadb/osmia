@@ -250,3 +250,91 @@ func TestRestoreCleansStagingOnInjectedFaultAndBlocksSymlinkEscape(t *testing.T)
 		}
 	})
 }
+
+// TestRestoreKeepsParentDirectoriesOfAStoppedRestore stops a restore after it
+// made each directory above the data directory, while the operating system
+// runs on. The restore that runs again finds a directory whose name is not
+// durable. It succeeds, so a loss of power after it must keep the data
+// directory.
+func TestRestoreKeepsParentDirectoriesOfAStoppedRestore(t *testing.T) {
+	dbID, err := ids.ParseDatabaseID("019512ef-0000-7000-8000-000000000077")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tBase := backupfmt.UnixNanos(time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC).UnixNano())
+	store := objstore.NewMem()
+	populateArchive(t, store, dbID, makeShardMap(2, 1), nil, nil, tBase, tBase+backupfmt.UnixNanos(10*time.Second))
+
+	const dst = "/srv/osmia/restored"
+	restore := func(t *testing.T, fsys vfs.FS) {
+		t.Helper()
+		if _, err := Restore(t.Context(), RestoreOptions{FS: fsys, Store: store, DataDir: dst}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := vfs.NewRecording(vfs.NewMem())
+	restore(t, first)
+	for b, op := range first.Ops() {
+		if op.Kind != vfs.OpMkdir || !strings.HasPrefix(dst, op.Path+"/") {
+			continue
+		}
+		t.Run("stop after "+op.String(), func(t *testing.T) {
+			rec, err := first.At(b + 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			restore(t, rec)
+			disk, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := disk.Stat(dst); err != nil {
+				t.Errorf("after the loss of power, the data directory: %v", err)
+			}
+		})
+	}
+}
+
+// TestEnsureParentDirCleansNonCanonicalSpellings checks that ensureParentDir
+// cleans dir before computing its parent so trailing-slash and trailing-dot
+// spellings create and sync the real parent directory.
+func TestEnsureParentDirCleansNonCanonicalSpellings(t *testing.T) {
+	spellings := []struct {
+		name string
+		dir  string
+	}{
+		{name: "clean", dir: "/srv/parent"},
+		{name: "trailing_slash", dir: "/srv/parent/"},
+		{name: "trailing_dot", dir: "/srv/parent/."},
+	}
+	for _, existing := range []bool{false, true} {
+		mode := "fresh"
+		if existing {
+			mode = "unsynced_existing"
+		}
+		for _, sp := range spellings {
+			t.Run(mode+"/"+sp.name, func(t *testing.T) {
+				start := vfs.NewMem()
+				if err := start.Mkdir("/srv"); err != nil {
+					t.Fatal(err)
+				}
+				rec := vfs.NewRecording(start)
+				if existing {
+					if err := rec.Mkdir("/srv/parent"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := ensureParentDir(rec, sp.dir); err != nil {
+					t.Fatalf("ensureParentDir(%q): %v", sp.dir, err)
+				}
+				disk, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := disk.Stat("/srv/parent"); err != nil {
+					t.Fatalf("after power loss, /srv/parent: %v", err)
+				}
+			})
+		}
+	}
+}

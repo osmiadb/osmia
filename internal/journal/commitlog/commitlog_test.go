@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -322,6 +323,88 @@ func TestOpenCutsATornTail(t *testing.T) {
 		writeAt(t, fsys, path, make([]byte, 100), end)
 		check(t, fsys, 4)
 	})
+}
+
+// TestOpenFailsWhenItCannotMakeTheLogDurable fails each change and each sync
+// that Open makes on a CommitLog with a torn tail. Open must not give a
+// CommitLog whose entries a loss of power can take away. The next Open finds
+// every whole frame.
+func TestOpenFailsWhenItCannotMakeTheLogDurable(t *testing.T) {
+	inDir := func(want string) func(string) bool {
+		return func(path string) bool { return path == want }
+	}
+	cases := []struct {
+		name  string
+		op    string
+		match func(string) bool
+	}{
+		{"the sync of the parent of the directory", opSyncDir, inDir(filepath.Dir(dir))},
+		{"the cut of the torn tail", opTruncate, isSegment},
+		{"the write of the last frame", opWrite, isSegment},
+		{"the sync of the last segment", opSync, isSegment},
+		{"the sync of the directory", opSyncDir, inDir(dir)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := vfs.NewMem()
+			c := mustOpen(t, mem, Options{})
+			appendCommitted(t, mustShard(t, c, "shard_0"), payloads("s0", 1, 3)...)
+			mustClose(t, c)
+			path := filepath.Join(dir, segments(t, mem)[0])
+			writeAt(t, mem, path, make([]byte, 100), fileSize(t, mem, path))
+
+			f := &faults{}
+			f.arm(tc.op, tc.match)
+			if _, err := Open(hookFS(mem, f.hook), dir, Options{}); !errors.Is(err, journal.ErrWriteFailed) || !errors.Is(err, errInjected) {
+				t.Fatalf("Open = %v, want ErrWriteFailed with errInjected", err)
+			}
+
+			c = mustOpen(t, mem, Options{})
+			checkCollected(t, collect(t, mustShard(t, c, "shard_0"), 0), 0, payloads("s0", 1, 3))
+		})
+	}
+}
+
+// TestOpenAndCloseDoNotGrowTheLog opens and closes a CommitLog many times.
+// Each Open writes the last frame again in place, so the files stay the same.
+func TestOpenAndCloseDoNotGrowTheLog(t *testing.T) {
+	mem := vfs.NewMem()
+	opts := Options{SegmentSize: 128}
+	c := mustOpen(t, mem, opts)
+	appendCommitted(t, mustShard(t, c, "shard_0"), payloads("s0", 1, 10)...)
+	mustClose(t, c)
+	read := func() map[string]string {
+		names, err := mem.List(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files := map[string]string{}
+		for _, name := range names {
+			data, err := vfs.ReadFile(mem, filepath.Join(dir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			files[name] = string(data)
+		}
+		return files
+	}
+	want := read()
+	for range 20 {
+		mustClose(t, mustOpen(t, mem, opts))
+	}
+	if got := read(); !maps.Equal(got, want) {
+		t.Errorf("after 20 restarts, the files of the CommitLog are %q, want %q", got, want)
+	}
+}
+
+// TestOpenDoesNotWriteWhenSegmentHasOnlyHeader verifies that Open skips
+// WriteAt when the last segment holds only its header.
+func TestOpenDoesNotWriteWhenSegmentHasOnlyHeader(t *testing.T) {
+	mem := vfs.NewMem()
+	mustClose(t, mustOpen(t, mem, Options{}))
+	f := &faults{}
+	f.arm(opWrite, isSegment)
+	mustClose(t, mustOpen(t, hookFS(mem, f.hook), Options{}))
 }
 
 func TestOpenReportsCorruptedData(t *testing.T) {

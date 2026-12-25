@@ -9,10 +9,12 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
@@ -20,7 +22,8 @@ import (
 type causedSource struct {
 	shard    ids.ShardID
 	lsn      logentry.LSN
-	opID     int
+	opID     opt.Val[int]
+	isOutbox bool
 	eventID  [16]byte
 	causedBy [][16]byte
 }
@@ -30,6 +33,21 @@ type streamEventLoc struct {
 	lsn      logentry.LSN
 	stream   logentry.StreamID
 	causedBy [][16]byte
+}
+
+type observedEmit struct {
+	kind      history.CausalEmitKind
+	targetID  ids.ObjectID
+	tenant    string
+	hasTenant bool
+	used      bool
+}
+
+type opEmitCheck struct {
+	opID     int
+	firstRef checkcore.CommitRef
+	declared []history.CausalEmit
+	observed []observedEmit
 }
 
 func opCausalInputs(req history.Request) ([]history.CausalSettlement, []history.CausalEmit, bool) {
@@ -52,17 +70,23 @@ func opCausalInputs(req history.Request) ([]history.CausalSettlement, []history.
 }
 
 func checkCausedBy(in Input) {
-	if len(in.Ops) == 0 || (len(in.Markers) == 0 && len(in.CommitOps) == 0) {
-		return
+	nameToObjID := map[string]ids.ObjectID{}
+	for _, cfg := range in.Objects {
+		if cfg.Name != "" {
+			nameToObjID[cfg.Name] = cfg.ID
+		}
 	}
 
-	var sources []causedSource
-	allStreamEvents := map[[16]byte][]streamEventLoc{}
+	var (
+		sources             []causedSource
+		allStreamEvents     = map[[16]byte][]streamEventLoc{}
+		opChecks            = map[int]*opEmitCheck{}
+		unmappedEmitCommits uint64
+	)
 
-	// Resolve commit -> op index using shard-qualified CommitRef (and marker
-	// fallback). Crash-truncated ops (Outcome == Unknown, Ended == -1) are
-	// included because InvokeRequestEvent and StepEvent record causal inputs
-	// before RPC dispatch.
+	// Index StreamAppend destinations and OutboxPayload sources across every
+	// shard before CommitOps matching so Outbox _caused_by loss is caught even
+	// when the source commit is not mapped to an op.
 	for _, sid := range slices.Sorted(maps.Keys(in.CommitsByShard)) {
 		if sid == shardmap.MetaID {
 			continue
@@ -73,36 +97,87 @@ func checkCausedBy(in Input) {
 				continue
 			}
 
-			// Always index StreamAppend events across all shards so Outbox
-			// destination events are verified even when the destination commit
-			// is not mapped in CommitOps.
+			var (
+				hasEmitMut bool
+				outboxPuts []outboxkey.OutboxPayload
+				outboxKeys []outboxkey.OutboxGroup
+				dlqEmits   []observedEmit
+				streamObs  []observedEmit
+			)
 			for _, m := range e.Mutations {
-				sa, ok := m.(logentry.StreamAppend)
-				if !ok {
-					continue
-				}
-				for _, raw := range sa.Events {
-					ev, derr := logentry.DecodeStreamEvent(raw)
-					if derr != nil {
-						continue
+				switch mut := m.(type) {
+				case logentry.StreamAppend:
+					if len(mut.Events) > 0 {
+						hasEmitMut = true
 					}
-					allStreamEvents[ev.EventID] = append(allStreamEvents[ev.EventID], streamEventLoc{
-						shard:    sid,
-						lsn:      cm.LSN,
-						stream:   sa.Stream,
-						causedBy: ev.CausedBy,
-					})
+					for _, raw := range mut.Events {
+						ev, derr := logentry.DecodeStreamEvent(raw)
+						if derr != nil {
+							continue
+						}
+						allStreamEvents[ev.EventID] = append(allStreamEvents[ev.EventID], streamEventLoc{
+							shard:    sid,
+							lsn:      cm.LSN,
+							stream:   mut.Stream,
+							causedBy: ev.CausedBy,
+						})
+						streamObs = append(streamObs, observedEmit{
+							kind:      history.CausalEmitStream,
+							targetID:  ids.ObjectID(mut.Stream),
+							tenant:    ev.Tenant,
+							hasTenant: ev.HasTenant,
+						})
+					}
+				case logentry.TablePut:
+					switch {
+					case bytes.HasPrefix(mut.Key, keys.OutboxPayload.Tag()):
+						hasEmitMut = true
+						p, derr := outboxkey.DecodeOutboxPayload(mut.Value)
+						if derr != nil {
+							in.Findings.AddViolation("EV-11", "shard %q commit LSN %d outbox payload failed to decode: %v", sid, cm.LSN, derr)
+							continue
+						}
+						_, grp, _, kerr := outboxkey.DecodeOutboxPayloadKey(mut.Key)
+						if kerr == nil {
+							outboxKeys = append(outboxKeys, grp)
+						} else {
+							outboxKeys = append(outboxKeys, outboxkey.OutboxGroup{})
+						}
+						outboxPuts = append(outboxPuts, p)
+						sources = append(sources, causedSource{
+							shard:    sid,
+							lsn:      cm.LSN,
+							isOutbox: true,
+							eventID:  p.EventID,
+							causedBy: p.CausedBy,
+						})
+					case bytes.HasPrefix(mut.Key, keys.ConsumerState.Tag()):
+						if objID, tn, rest, derr := consumerkey.DecodeConsumerStatePrefix(mut.Key); derr == nil && len(rest) == 1+8+16 && rest[0] == consumerMarkDLQ {
+							tid, hasT := tn.ID()
+							dlqEmits = append(dlqEmits, observedEmit{
+								kind:      history.CausalEmitDLQ,
+								targetID:  objID,
+								tenant:    tid,
+								hasTenant: hasT,
+							})
+						}
+					}
 				}
 			}
 
 			opIdx, matched := -1, false
-			if in.CommitOps != nil {
-				opIdx, matched = in.CommitOps[checkcore.CommitRef{Shard: sid, LSN: cm.LSN}]
-			}
-			if !matched && len(in.Markers) > 0 {
-				opIdx, matched = matchCommitOp(e, in.Markers)
+			if len(in.Ops) > 0 {
+				if in.CommitOps != nil {
+					opIdx, matched = in.CommitOps[checkcore.CommitRef{Shard: sid, LSN: cm.LSN}]
+				}
+				if !matched && len(in.Markers) > 0 {
+					opIdx, matched = matchCommitOp(e, in.Markers)
+				}
 			}
 			if !matched || opIdx < 0 || opIdx >= len(in.Ops) {
+				if hasEmitMut {
+					unmappedEmitCommits++
+				}
 				continue
 			}
 			op := in.Ops[opIdx]
@@ -113,11 +188,28 @@ func checkCausedBy(in Input) {
 			if !ok {
 				continue
 			}
-			for _, em := range emits {
-				if !em.Kind.Valid() {
-					in.Findings.AddViolation("EV-11", "op %d has invalid pre-send causal emit kind %q", op.ID, em.Kind)
+			oc := opChecks[opIdx]
+			if oc == nil {
+				oc = &opEmitCheck{
+					opID:     op.ID,
+					firstRef: checkcore.CommitRef{Shard: sid, LSN: cm.LSN},
+					declared: emits,
 				}
+				opChecks[opIdx] = oc
 			}
+			oc.observed = append(oc.observed, streamObs...)
+			for i := range outboxPuts {
+				grp := outboxKeys[i]
+				dstTID, hasDst := grp.Dst.ID()
+				oc.observed = append(oc.observed, observedEmit{
+					kind:      history.CausalEmitOutbox,
+					targetID:  grp.Target,
+					tenant:    dstTID,
+					hasTenant: hasDst,
+				})
+			}
+			oc.observed = append(oc.observed, dlqEmits...)
+
 			want, werr := expectedCausedBy(settlements)
 			if werr != nil {
 				in.Findings.AddViolation("EV-11", "op %d has invalid pre-send causal settlement: %v", op.ID, werr)
@@ -126,45 +218,55 @@ func checkCausedBy(in Input) {
 			// Zero-settlement batches are verified against empty _caused_by so
 			// spurious provenance fails EV-11.
 			for _, m := range e.Mutations {
-				switch mut := m.(type) {
-				case logentry.StreamAppend:
-					for j, raw := range mut.Events {
-						ev, derr := logentry.DecodeStreamEvent(raw)
-						if derr != nil {
-							in.Findings.AddViolation("EV-11", "shard %q commit LSN %d op %d stream %d event %d failed to decode: %v", sid, cm.LSN, op.ID, mut.Stream, j, derr)
-							continue
-						}
-						if !slices.Equal(ev.CausedBy, want) {
-							in.Findings.AddViolation("EV-11", "shard %q commit LSN %d op %d stream %d event %d has _caused_by %x, want %x", sid, cm.LSN, op.ID, mut.Stream, j, ev.CausedBy, want)
-						}
-						sources = append(sources, causedSource{
-							shard:    sid,
-							lsn:      cm.LSN,
-							opID:     op.ID,
-							eventID:  ev.EventID,
-							causedBy: ev.CausedBy,
-						})
-					}
-				case logentry.TablePut:
-					if !bytes.HasPrefix(mut.Key, keys.OutboxPayload.Tag()) {
-						continue
-					}
-					p, derr := outboxkey.DecodeOutboxPayload(mut.Value)
+				sa, ok := m.(logentry.StreamAppend)
+				if !ok {
+					continue
+				}
+				for j, raw := range sa.Events {
+					ev, derr := logentry.DecodeStreamEvent(raw)
 					if derr != nil {
-						in.Findings.AddViolation("EV-11", "shard %q commit LSN %d op %d outbox payload failed to decode: %v", sid, cm.LSN, op.ID, derr)
+						in.Findings.AddViolation("EV-11", "shard %q commit LSN %d op %d stream %d event %d failed to decode: %v", sid, cm.LSN, op.ID, sa.Stream, j, derr)
 						continue
 					}
-					if !slices.Equal(p.CausedBy, want) {
-						in.Findings.AddViolation("EV-11", "shard %q commit LSN %d op %d outbox event %x has _caused_by %x, want %x", sid, cm.LSN, op.ID, p.EventID, p.CausedBy, want)
+					if !slices.Equal(ev.CausedBy, want) {
+						in.Findings.AddViolation("EV-11", "shard %q commit LSN %d op %d stream %d event %d has _caused_by %x, want %x", sid, cm.LSN, op.ID, sa.Stream, j, ev.CausedBy, want)
 					}
 					sources = append(sources, causedSource{
 						shard:    sid,
 						lsn:      cm.LSN,
-						opID:     op.ID,
-						eventID:  p.EventID,
-						causedBy: p.CausedBy,
+						opID:     opt.Some(op.ID),
+						eventID:  ev.EventID,
+						causedBy: ev.CausedBy,
 					})
 				}
+			}
+			for _, p := range outboxPuts {
+				if !slices.Equal(p.CausedBy, want) {
+					in.Findings.AddViolation("EV-11", "shard %q commit LSN %d op %d outbox event %x has _caused_by %x, want %x", sid, cm.LSN, op.ID, p.EventID, p.CausedBy, want)
+				}
+			}
+			// Attach op ID to the OutboxPayload sources collected above.
+			for i := len(sources) - 1; i >= 0; i-- {
+				if !sources[i].isOutbox || sources[i].shard != sid || sources[i].lsn != cm.LSN || sources[i].opID.IsSome() {
+					break
+				}
+				sources[i].opID = opt.Some(op.ID)
+			}
+		}
+	}
+
+	in.Findings.RecordScene(SceneCausedByUnmappedEmitCommit, unmappedEmitCommits)
+
+	// Verify every declared pre-send CausalEmit actually committed for its op.
+	for _, opIdx := range slices.Sorted(maps.Keys(opChecks)) {
+		oc := opChecks[opIdx]
+		for _, em := range oc.declared {
+			if !em.Kind.Valid() {
+				in.Findings.AddViolation("EV-11", "op %d has invalid pre-send causal emit kind %q", oc.opID, em.Kind)
+				continue
+			}
+			if !consumeObservedEmit(oc.observed, em, nameToObjID) {
+				in.Findings.AddViolation("EV-11", "shard %q commit LSN %d op %d declared causal emit (%s target=%q tenant=%q) missing from committed entry", oc.firstRef.Shard, oc.firstRef.LSN, oc.opID, em.Kind, em.Target, em.Tenant)
 			}
 		}
 	}
@@ -173,14 +275,41 @@ func checkCausedBy(in Input) {
 	// (including Outbox delivery across shards) preserves _caused_by.
 	for _, src := range sources {
 		for _, dst := range allStreamEvents[src.eventID] {
-			if dst.shard == src.shard && dst.lsn == src.lsn {
+			if !src.isOutbox && dst.shard == src.shard && dst.lsn == src.lsn {
 				continue
 			}
 			if !slices.Equal(dst.causedBy, src.causedBy) {
-				in.Findings.AddViolation("EV-11", "shard %q commit LSN %d op %d destination stream %d event %x has _caused_by %x, want source %x from shard %q LSN %d", dst.shard, dst.lsn, src.opID, dst.stream, src.eventID, dst.causedBy, src.causedBy, src.shard, src.lsn)
+				if opID, hasOp := src.opID.Get(); hasOp {
+					in.Findings.AddViolation("EV-11", "shard %q commit LSN %d op %d destination stream %d event %x has _caused_by %x, want source %x from shard %q LSN %d", dst.shard, dst.lsn, opID, dst.stream, src.eventID, dst.causedBy, src.causedBy, src.shard, src.lsn)
+				} else {
+					in.Findings.AddViolation("EV-11", "shard %q commit LSN %d destination stream %d event %x has _caused_by %x, want source %x from shard %q LSN %d", dst.shard, dst.lsn, dst.stream, src.eventID, dst.causedBy, src.causedBy, src.shard, src.lsn)
+				}
 			}
 		}
 	}
+}
+
+func consumeObservedEmit(observed []observedEmit, em history.CausalEmit, nameToObjID map[string]ids.ObjectID) bool {
+	wantKind := em.Kind
+	if wantKind == history.CausalEmitQueue {
+		wantKind = history.CausalEmitStream
+	}
+	wantID, checkID := nameToObjID[em.Target]
+	for i := range observed {
+		obs := &observed[i]
+		if obs.used || obs.kind != wantKind {
+			continue
+		}
+		if checkID && obs.targetID != wantID {
+			continue
+		}
+		if em.Tenant != "" && (!obs.hasTenant || obs.tenant != em.Tenant) {
+			continue
+		}
+		obs.used = true
+		return true
+	}
+	return false
 }
 
 func matchCommitOp(e logentry.Entry, markers map[int64]int) (int, bool) {

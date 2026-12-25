@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -35,13 +36,28 @@ type walSummary struct {
 	walOutcomes        map[recordKey]map[consumerkey.CompletedOutcome]bool
 	latestPutLSN       map[recordKey]logentry.LSN
 	latestPutByTimeLSN map[string]logentry.LSN
-	latestPutByTenant  map[shardTenantKey]logentry.LSN
-	purges             map[shardTenantKey][]logentry.LSN
+	latestPutByTenant  map[checkcore.ShardTenant]logentry.LSN
+	purges             map[checkcore.ShardTenant][]logentry.LSN
 }
 
-type shardTenantKey struct {
-	sid    ids.ShardID
+type streamTenantKey struct {
+	stream ids.ObjectID
 	tenant keyspace.Tenant
+}
+
+type consumerTenantKey struct {
+	objID  ids.ObjectID
+	tenant keyspace.Tenant
+}
+
+type streamVisDelCounts struct {
+	byVisible int
+	bySeq     int
+	byEmitted int
+}
+
+func (c streamVisDelCounts) completeCount() int {
+	return min(c.byVisible, c.bySeq, c.byEmitted)
 }
 
 func checkWALAndEV12(
@@ -68,20 +84,24 @@ func checkWALAndEV12(
 		walOutcomes:        map[recordKey]map[consumerkey.CompletedOutcome]bool{},
 		latestPutLSN:       map[recordKey]logentry.LSN{},
 		latestPutByTimeLSN: map[string]logentry.LSN{},
-		latestPutByTenant:  map[shardTenantKey]logentry.LSN{},
-		purges:             map[shardTenantKey][]logentry.LSN{},
+		latestPutByTenant:  map[checkcore.ShardTenant]logentry.LSN{},
+		purges:             map[checkcore.ShardTenant][]logentry.LSN{},
 	}
 
-	explicitPurgeAt := map[checkcore.CommitRef]bool{}
+	explicitPurgeTenantsAt := map[checkcore.CommitRef]map[keyspace.Tenant]bool{}
 	for _, p := range in.PurgedTenants {
 		if lsn, ok := p.PurgeLSN.Get(); ok {
-			recordPurgeLSN(ws.purges, p.ShardID, p.Tenant, lsn)
-			explicitPurgeAt[checkcore.CommitRef{Shard: p.ShardID, LSN: lsn}] = true
+			checkcore.RecordPurgeLSN(ws.purges, p.ShardID, p.Tenant, lsn)
+			ref := checkcore.CommitRef{Shard: p.ShardID, LSN: lsn}
+			if explicitPurgeTenantsAt[ref] == nil {
+				explicitPurgeTenantsAt[ref] = map[keyspace.Tenant]bool{}
+			}
+			explicitPurgeTenantsAt[ref][p.Tenant] = true
 		}
 	}
 
-	// Track per-shard config evolution independently so one shard's ALTER never
-	// leaks into another shard.
+	// Track per-shard config and ConsumerShardMeta evolution independently so
+	// one shard's ALTER or retention counter never leaks into another shard.
 	for _, sid := range slices.Sorted(maps.Keys(in.CommitsByShard)) {
 		if sid == shardmap.MetaID {
 			continue
@@ -92,7 +112,8 @@ func checkWALAndEV12(
 		}
 		state := map[recordKey]consumerkey.CompletedRecord{}
 		stateBytes := map[recordKey]uint64{}
-		var recordedCount, evictAgeCount, evictSizeCount uint64
+		prevDropped := map[ids.ObjectID]uint64{}
+		var recordedCount, recordedDiskFullCount, evictAgeCount, evictSizeCount uint64
 
 		for _, cm := range in.CommitsByShard[sid] {
 			e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
@@ -135,37 +156,63 @@ func checkWALAndEV12(
 			}
 
 			var (
-				compRanges           []logentry.TableDeleteRange
-				cstateRanges         []logentry.TableDeleteRange
-				hasPurgeOrTruncCause = explicitPurgeAt[checkcore.CommitRef{Shard: sid, LSN: cm.LSN}]
-				streamDelIDs         = map[ids.ObjectID]bool{}
-				puts02               = map[recordKey]consumerkey.CompletedRecord{}
-				putSizes02           = map[recordKey]uint64{}
-				dels02               = map[recordKey]bool{}
-				activeDels           = map[recordKey]bool{}
-				activePuts           = map[recordKey]bool{}
-				pendingPuts          = map[recordKey]bool{}
-				dlqPuts              = map[recordKey]consumerkey.DeadLetterReason{}
+				compRanges        []logentry.TableDeleteRange
+				cstateRanges      []logentry.TableDeleteRange
+				consumerTruncates = map[consumerTenantKey]bool{}
+				streamTruncates   = map[streamTenantKey]bool{}
+				statsPurgeTenants = map[keyspace.Tenant]bool{}
+				streamDelIDs      = map[ids.ObjectID]bool{}
+				streamDropIDs     = map[ids.ObjectID]bool{}
+				streamVisDels     = map[streamTenantKey]streamVisDelCounts{}
+				curDropped        = map[ids.ObjectID]uint64{}
+				puts02            = map[recordKey]consumerkey.CompletedRecord{}
+				putSizes02        = map[recordKey]uint64{}
+				puts02ByObj       = map[ids.ObjectID]int{}
+				dels02            = map[recordKey]bool{}
+				activeDels        = map[recordKey]bool{}
+				activePuts        = map[recordKey]bool{}
+				pendingPuts       = map[recordKey]bool{}
+				dlqPuts           = map[recordKey]consumerkey.DeadLetterReason{}
 			)
 
 			for _, m := range e.Mutations {
 				switch mut := m.(type) {
 				case logentry.StreamDelete:
-					streamDelIDs[mut.Stream] = true
-					hasPurgeOrTruncCause = true
+					if mut.Drop {
+						streamDropIDs[mut.Stream] = true
+					} else {
+						streamDelIDs[mut.Stream] = true
+					}
 				case logentry.TableDeleteRange:
 					if checkcore.IsCompletedRange(mut) {
 						compRanges = append(compRanges, mut)
-						if _, tn, rest, err := consumerkey.DecodeCompletedEventPrefix(mut.Lower); err == nil && len(rest) == 0 && tn.HasTenant() {
-							recordPurgeLSN(ws.purges, sid, tn, cm.LSN)
+						if oid, tn, rest, err := consumerkey.DecodeCompletedEventPrefix(mut.Lower); err == nil && len(rest) == 0 && tn.HasTenant() {
+							if want, serr := consumerkey.CompletedEventSpan(oid, tn.Scope()); serr == nil && bytes.Equal(mut.Lower, want.Start) && bytes.Equal(mut.Upper, want.End) {
+								checkcore.RecordPurgeLSN(ws.purges, sid, tn, cm.LSN)
+							}
 						}
 					}
 					if checkcore.IsConsumerRange(mut) {
 						cstateRanges = append(cstateRanges, mut)
-						hasPurgeOrTruncCause = true
+						if oid, tn, rest, err := consumerkey.DecodeConsumerStatePrefix(mut.Lower); err == nil && len(rest) == 0 {
+							if want, serr := consumerkey.ConsumerStateSpan(oid, tn.Scope()); serr == nil && bytes.Equal(mut.Lower, want.Start) && bytes.Equal(mut.Upper, want.End) {
+								consumerTruncates[consumerTenantKey{objID: oid, tenant: tn}] = true
+							}
+						}
 					}
-					if checkcore.IsStreamRange(mut) || checkcore.IsStatsRange(mut) || rangeOverlapsKind(mut, keys.TableRow) {
-						hasPurgeOrTruncCause = true
+					if checkcore.IsStreamRange(mut) {
+						if streamID, tn, rest, err := streamkey.DecodeStreamEventPrefix(mut.Lower); err == nil && len(rest) == 0 {
+							if want, serr := streamkey.StreamEventSpan(streamID, tn.Scope()); serr == nil && bytes.Equal(mut.Lower, want.Start) && bytes.Equal(mut.Upper, want.End) {
+								streamTruncates[streamTenantKey{stream: streamID, tenant: tn}] = true
+							}
+						}
+					}
+					if checkcore.IsStatsRange(mut) {
+						if tn, rest, err := keyspace.DecodeTenantStatsPrefix(mut.Lower); err == nil && len(rest) == 0 && tn.HasTenant() {
+							if want, serr := keyspace.TenantStatsSpan(tn.Scope()); serr == nil && bytes.Equal(mut.Lower, want.Start) && bytes.Equal(mut.Upper, want.End) {
+								statsPurgeTenants[tn] = true
+							}
+						}
 					}
 				case logentry.TablePut:
 					switch {
@@ -175,6 +222,7 @@ func checkWALAndEV12(
 							if rerr == nil {
 								rk := recordKey{objID: objID, tenant: tn, eventID: evID}
 								puts02[rk] = rec
+								puts02ByObj[objID]++
 								if sz, serr := consumerkey.CompletedRecordBytes(mut.Key, mut.Value); serr == nil {
 									putSizes02[rk] = sz
 								}
@@ -183,7 +231,7 @@ func checkWALAndEV12(
 								}
 								ws.walOutcomes[rk][rec.Outcome] = true
 								ws.latestPutLSN[rk] = cm.LSN
-								stk := shardTenantKey{sid: sid, tenant: tn}
+								stk := checkcore.ShardTenant{Shard: sid, Tenant: tn}
 								if cm.LSN > ws.latestPutByTenant[stk] {
 									ws.latestPutByTenant[stk] = cm.LSN
 								}
@@ -193,6 +241,12 @@ func checkWALAndEV12(
 							ws.latestPutByTimeLSN[string(mut.Key)] = cm.LSN
 						}
 					case bytes.HasPrefix(mut.Key, keys.ConsumerState.Tag()):
+						if cid, derr := consumerkey.DecodeConsumerShardMetaKey(mut.Key); derr == nil {
+							if meta, merr := consumerkey.DecodeConsumerShardMeta(mut.Value); merr == nil {
+								curDropped[cid] = meta.DroppedUnconsumedCount
+							}
+							continue
+						}
 						if objID, tn, rest, derr := consumerkey.DecodeConsumerStatePrefix(mut.Key); derr == nil && len(rest) > 0 {
 							switch rest[0] {
 							case consumerMarkInStreamActive, consumerMarkOutOfStreamActive:
@@ -227,15 +281,53 @@ func checkWALAndEV12(
 								}
 							}
 						}
+					case bytes.HasPrefix(mut.Key, keys.StreamEvent.Tag()):
+						if streamID, tn, _, _, derr := streamkey.DecodeStreamByVisibleAtKey(mut.Key); derr == nil {
+							k := streamTenantKey{stream: streamID, tenant: tn}
+							c := streamVisDels[k]
+							c.byVisible++
+							streamVisDels[k] = c
+						} else if streamID, tn, _, derr := streamkey.DecodeStreamBySeqKey(mut.Key); derr == nil {
+							k := streamTenantKey{stream: streamID, tenant: tn}
+							c := streamVisDels[k]
+							c.bySeq++
+							streamVisDels[k] = c
+						} else if streamID, tn, _, _, derr := streamkey.DecodeStreamByEmittedAtKey(mut.Key); derr == nil {
+							k := streamTenantKey{stream: streamID, tenant: tn}
+							c := streamVisDels[k]
+							c.byEmitted++
+							streamVisDels[k] = c
+						}
 					}
 				}
 			}
 
-			// Verify every completed_event range delete is justified by DROP,
-			// TRUNCATE, or PURGE in the same commit.
+			// Verify every completed_event range delete matches a DROP,
+			// TRUNCATE, or PURGE cause for the exact same object and tenant.
+			explicitTenants := explicitPurgeTenantsAt[checkcore.CommitRef{Shard: sid, LSN: cm.LSN}]
 			for _, r := range compRanges {
-				if !isJustifiedCompletedRange(r, droppedObjs, hasPurgeOrTruncCause) {
+				if !isJustifiedCompletedRange(r, cfgs, droppedObjs, consumerTruncates, streamTruncates, streamDropIDs, statsPurgeTenants, explicitTenants) {
 					in.Findings.AddViolation("EV-12", "shard %q commit LSN %d range-deleted completed_event [%x, %x) without DROP, TRUNCATE, or PURGE cause", sid, cm.LSN, r.Lower, r.Upper)
+				}
+			}
+
+			explicitAcks := explicitAckEvents(in, e, sid, cm.LSN)
+			retentionDroppedBudget := map[ids.ObjectID]uint64{}
+			for _, cid := range slices.Sorted(maps.Keys(curDropped)) {
+				cur := curDropped[cid]
+				if prev, hadPrev := prevDropped[cid]; hadPrev {
+					if cur > prev {
+						retentionDroppedBudget[cid] = cur - prev
+					}
+				} else if cur > 0 {
+					retentionDroppedBudget[cid] = cur
+				}
+			}
+			maps.Copy(prevDropped, curDropped)
+			retentionVisBudget := map[streamTenantKey]int{}
+			for _, stk := range slices.SortedFunc(maps.Keys(streamVisDels), compareStreamTenantKey) {
+				if n := streamVisDels[stk].completeCount(); n > 0 {
+					retentionVisBudget[stk] = n
 				}
 			}
 
@@ -267,12 +359,13 @@ func checkWALAndEV12(
 					}
 				} else if _, wrote := puts02[rk]; wrote {
 					outcome = consumerkey.CompletedOutcomeAck
-				} else if streamDelMatches(rk.objID, hasCfg, cfg, streamDelIDs) {
-					// Stream max_age / max_size retention removes active state
-					// without calling comp.record.
+				} else if consumeStreamRetentionExcuse(rk, hasCfg, cfg, streamDelIDs, retentionVisBudget, retentionDroppedBudget, explicitAcks) {
+					// Stream max_age / max_size retention removes a Consumer's
+					// active state while deleting all three stream indexes and
+					// incrementing DroppedUnconsumedCount without calling comp.record.
 					continue
 				} else if !hasCfg {
-					// Object configuration is not yet known at this shard LSN.
+					in.Findings.AddViolation("EV-12", "shard %q commit LSN %d settled object %d event %x without known object config or 0x02 completed_event record", sid, cm.LSN, rk.objID, rk.eventID)
 					continue
 				} else {
 					outcome = consumerkey.CompletedOutcomeAck
@@ -288,8 +381,13 @@ func checkWALAndEV12(
 						suffix = " (during DISK_FULL window)"
 					}
 					in.Findings.AddViolation("EV-12", "shard %q commit LSN %d settled object %d event %x (%s) without writing a 0x02 completed_event record%s", sid, cm.LSN, rk.objID, rk.eventID, outcome, suffix)
-				} else if rec.Outcome != outcome {
-					in.Findings.AddViolation("EV-12", "shard %q commit LSN %d wrote completed_event outcome %s for object %d event %x, want %s", sid, cm.LSN, rec.Outcome, rk.objID, rk.eventID, outcome)
+				} else {
+					if inDiskFull {
+						recordedDiskFullCount++
+					}
+					if rec.Outcome != outcome {
+						in.Findings.AddViolation("EV-12", "shard %q commit LSN %d wrote completed_event outcome %s for object %d event %x, want %s", sid, cm.LSN, rec.Outcome, rk.objID, rk.eventID, outcome)
+					}
 				}
 			}
 
@@ -339,7 +437,17 @@ func checkWALAndEV12(
 			for _, rk := range evictKeys {
 				delRec := preState[rk]
 				cfg, hasCfg := cfgs[rk.objID]
-				if hasCfg && (cfg.CompletedMaxAgeMicros == 0 || cfg.Dropped) {
+				if !hasCfg {
+					in.Findings.AddViolation("EV-12", "shard %q commit LSN %d evicted object %d event %x without known object config", sid, cm.LSN, rk.objID, rk.eventID)
+					remObjBytes[rk.objID] -= stateBytes[rk]
+					evictedCount[rk.objID]++
+					if es, ok := expected[rk]; ok && es.lsn <= cm.LSN {
+						es.evicted = true
+						expected[rk] = es
+					}
+					continue
+				}
+				if cfg.CompletedMaxAgeMicros == 0 || cfg.Dropped {
 					evictAgeCount++
 					remObjBytes[rk.objID] -= stateBytes[rk]
 					evictedCount[rk.objID]++
@@ -361,11 +469,9 @@ func checkWALAndEV12(
 						in.Findings.AddViolation("EV-12", "shard %q commit LSN %d evicted object %d event %x (completed_at %d) while older event %x (completed_at %d) survived", sid, cm.LSN, rk.objID, rk.eventID, delRec.CompletedAt, otherRK.eventID, otherRec.CompletedAt)
 					}
 				}
-				ageExpired := hasCfg && leaderMicros >= ids.EpochMicros(math.MinInt64).Add(cfg.CompletedMaxAgeMicros) && delRec.CompletedAt <= leaderMicros.Sub(cfg.CompletedMaxAgeMicros)
-				sizeExceeded := hasCfg && cfg.CompletedMaxSizeBytes > 0 && remObjBytes[rk.objID] > cfg.CompletedMaxSizeBytes
+				ageExpired := leaderMicros >= ids.EpochMicros(math.MinInt64).Add(cfg.CompletedMaxAgeMicros) && delRec.CompletedAt <= leaderMicros.Sub(cfg.CompletedMaxAgeMicros)
+				sizeExceeded := cfg.CompletedMaxSizeBytes > 0 && remObjBytes[rk.objID] > cfg.CompletedMaxSizeBytes
 				switch {
-				case !hasCfg:
-					evictAgeCount++
 				case ageExpired:
 					evictAgeCount++
 				case sizeExceeded:
@@ -409,7 +515,10 @@ func checkWALAndEV12(
 					expected[rk] = es
 				}
 			}
-			// Update per-settle cap / downward ALTER size exemption state.
+			// Update per-settle cap and downward ALTER size exemption state.
+			// A downward ALTER exempts only until the next settlement entry;
+			// every settlement that ends above completed_max_size must evict
+			// MaxCompletedEvictPerSettle records.
 			finalBytes := map[ids.ObjectID]uint64{}
 			for _, rk := range slices.SortedFunc(maps.Keys(stateBytes), compareRecordKey) {
 				finalBytes[rk.objID] += stateBytes[rk]
@@ -417,11 +526,20 @@ func checkWALAndEV12(
 			for _, oid := range slices.Sorted(maps.Keys(cfgs)) {
 				cfg := cfgs[oid]
 				so := shardObjKey{sid: sid, objID: oid}
-				if cfg.CompletedMaxSizeBytes == 0 || finalBytes[oid] <= cfg.CompletedMaxSizeBytes {
+				if cfg.Dropped || cfg.CompletedMaxAgeMicros == 0 || cfg.CompletedMaxSizeBytes == 0 || finalBytes[oid] <= cfg.CompletedMaxSizeBytes {
 					delete(ws.sizeExempt, so)
 					continue
 				}
-				if loweredObjs[oid] || evictedCount[oid] >= maxCompletedEvictPerSettle {
+				if puts02ByObj[oid] > 0 {
+					if evictedCount[oid] >= maxCompletedEvictPerSettle {
+						ws.sizeExempt[so] = true
+					} else {
+						delete(ws.sizeExempt, so)
+						in.Findings.AddViolation("EV-9", "shard %q commit LSN %d object %d settled with live completed_event bytes %d exceeding completed_max_size %d after evicting only %d records (want %d)", sid, cm.LSN, oid, finalBytes[oid], cfg.CompletedMaxSizeBytes, evictedCount[oid], maxCompletedEvictPerSettle)
+					}
+					continue
+				}
+				if loweredObjs[oid] {
 					ws.sizeExempt[so] = true
 				}
 			}
@@ -444,6 +562,7 @@ func checkWALAndEV12(
 			ws.finalCfgs[shardObjKey{sid: sid, objID: oid}] = cfgs[oid]
 		}
 		in.Findings.RecordScene(SceneCompletedEventRecorded, recordedCount)
+		in.Findings.RecordScene(SceneCompletedEventRecordedDiskFull, recordedDiskFullCount)
 		in.Findings.RecordScene(SceneCompletedEventEvictedSize, evictSizeCount)
 		in.Findings.RecordScene(SceneCompletedEventEvictedAge, evictAgeCount)
 	}
@@ -506,32 +625,122 @@ func commitDefinitelyFull(in Input, sid ids.ShardID, lsn logentry.LSN) bool {
 	return history.DefinitelyFull(in.SpaceWindows, op.Request.Life, op.Invoked, op.Ended)
 }
 
-func streamDelMatches(objID ids.ObjectID, hasCfg bool, cfg ObjectConfig, streamDelIDs map[ids.ObjectID]bool) bool {
-	if len(streamDelIDs) == 0 {
+func explicitAckEvents(in Input, e logentry.Entry, sid ids.ShardID, lsn logentry.LSN) map[[16]byte]bool {
+	if len(in.Ops) == 0 {
+		return nil
+	}
+	opIdx, matched := -1, false
+	if in.CommitOps != nil {
+		opIdx, matched = in.CommitOps[checkcore.CommitRef{Shard: sid, LSN: lsn}]
+	}
+	if !matched && len(in.Markers) > 0 {
+		opIdx, matched = matchCommitOp(e, in.Markers)
+	}
+	if !matched || opIdx < 0 || opIdx >= len(in.Ops) {
+		return nil
+	}
+	op := in.Ops[opIdx]
+	if op.Request == nil {
+		return nil
+	}
+	settlements, _, ok := opCausalInputs(*op.Request)
+	if !ok || len(settlements) == 0 {
+		return nil
+	}
+	var out map[[16]byte]bool
+	for _, s := range settlements {
+		if s.Action != history.SettleAck {
+			continue
+		}
+		evID, err := parseUUID16(s.EventID)
+		if err != nil {
+			continue
+		}
+		if out == nil {
+			out = map[[16]byte]bool{}
+		}
+		out[evID] = true
+	}
+	return out
+}
+
+func consumeStreamRetentionExcuse(
+	rk recordKey,
+	hasCfg bool,
+	cfg ObjectConfig,
+	streamDelIDs map[ids.ObjectID]bool,
+	visBudget map[streamTenantKey]int,
+	droppedBudget map[ids.ObjectID]uint64,
+	explicitAcks map[[16]byte]bool,
+) bool {
+	if !hasCfg || effectiveKind(cfg) != ObjectKindConsumer || cfg.StreamID == 0 {
 		return false
 	}
-	if hasCfg && cfg.StreamID != 0 {
-		return streamDelIDs[cfg.StreamID]
+	if explicitAcks[rk.eventID] {
+		return false
 	}
-	_ = objID
+	if !streamDelIDs[cfg.StreamID] {
+		return false
+	}
+	stk := streamTenantKey{stream: cfg.StreamID, tenant: rk.tenant}
+	if visBudget[stk] <= 0 || droppedBudget[rk.objID] == 0 {
+		return false
+	}
+	visBudget[stk]--
+	droppedBudget[rk.objID]--
 	return true
 }
 
-func isJustifiedCompletedRange(r logentry.TableDeleteRange, droppedObjs map[ids.ObjectID]bool, hasPurgeOrTruncCause bool) bool {
-	if hasPurgeOrTruncCause {
-		return true
-	}
+func isJustifiedCompletedRange(
+	r logentry.TableDeleteRange,
+	cfgs map[ids.ObjectID]ObjectConfig,
+	droppedObjs map[ids.ObjectID]bool,
+	consumerTruncates map[consumerTenantKey]bool,
+	streamTruncates map[streamTenantKey]bool,
+	streamDropIDs map[ids.ObjectID]bool,
+	statsPurgeTenants map[keyspace.Tenant]bool,
+	explicitPurgeTenants map[keyspace.Tenant]bool,
+) bool {
 	for _, oid := range slices.Sorted(maps.Keys(droppedObjs)) {
 		span := consumerkey.CompletedEventGroupSpan(oid)
 		if bytes.Equal(r.Lower, span.Start) && bytes.Equal(r.Upper, span.End) {
 			return true
 		}
 	}
+	compObjID, compTenant, compRest, err := consumerkey.DecodeCompletedEventPrefix(r.Lower)
+	if err != nil || len(compRest) != 0 {
+		return false
+	}
+	want, serr := consumerkey.CompletedEventSpan(compObjID, compTenant.Scope())
+	if serr != nil || !bytes.Equal(r.Lower, want.Start) || !bytes.Equal(r.Upper, want.End) {
+		return false
+	}
+	if consumerTruncates[consumerTenantKey{objID: compObjID, tenant: compTenant}] {
+		return true
+	}
+	if cfg, hasCfg := cfgs[compObjID]; hasCfg {
+		streamID := cfg.StreamID
+		if effectiveKind(cfg) != ObjectKindConsumer {
+			streamID = compObjID
+		}
+		if streamID != 0 && (streamTruncates[streamTenantKey{stream: streamID, tenant: compTenant}] || streamDropIDs[streamID]) {
+			return true
+		}
+	}
+	if compTenant.HasTenant() && (statsPurgeTenants[compTenant] || explicitPurgeTenants[compTenant]) {
+		return true
+	}
 	return false
 }
 
-func rangeOverlapsKind(r logentry.TableDeleteRange, k keys.Kind) bool {
-	return bytes.Compare(r.Lower, k.End()) < 0 && bytes.Compare(k.Tag(), r.Upper) < 0
+func compareStreamTenantKey(a, b streamTenantKey) int {
+	if a.stream != b.stream {
+		if a.stream < b.stream {
+			return -1
+		}
+		return 1
+	}
+	return checkcore.CompareTenant(a.tenant, b.tenant)
 }
 
 func updateObjCfg(cfgs map[ids.ObjectID]ObjectConfig, id ids.ObjectID, d catalog.Descriptor) {
@@ -541,6 +750,7 @@ func updateObjCfg(cfgs map[ids.ObjectID]ObjectConfig, id ids.ObjectID, d catalog
 		cfgs[id] = ObjectConfig{
 			ID:                    id,
 			Name:                  prev.Name,
+			Kind:                  ObjectKindConsumer,
 			StreamID:              ids.ObjectID(def.Stream),
 			TenantType:            prev.TenantType,
 			CompletedMaxAgeMicros: def.EffectiveCompletedMaxAge(),
@@ -550,6 +760,7 @@ func updateObjCfg(cfgs map[ids.ObjectID]ObjectConfig, id ids.ObjectID, d catalog
 		cfgs[id] = ObjectConfig{
 			ID:                    id,
 			Name:                  prev.Name,
+			Kind:                  ObjectKindQueue,
 			StreamID:              id,
 			TenantType:            def.Schema.TenantTypeID(),
 			CompletedMaxAgeMicros: def.EffectiveCompletedMaxAge(),
@@ -559,17 +770,11 @@ func updateObjCfg(cfgs map[ids.ObjectID]ObjectConfig, id ids.ObjectID, d catalog
 		cfgs[id] = ObjectConfig{
 			ID:                    id,
 			Name:                  prev.Name,
+			Kind:                  ObjectKindSchedule,
+			TenantType:            ids.NoTenantType,
 			CompletedMaxAgeMicros: def.EffectiveCompletedMaxAge(),
 			CompletedMaxSizeBytes: def.EffectiveCompletedMaxSize(),
 		}
-	}
-}
-
-func recordPurgeLSN(dst map[shardTenantKey][]logentry.LSN, sid ids.ShardID, tn keyspace.Tenant, lsn logentry.LSN) {
-	k := shardTenantKey{sid: sid, tenant: tn}
-	if !slices.Contains(dst[k], lsn) {
-		dst[k] = append(dst[k], lsn)
-		slices.Sort(dst[k])
 	}
 }
 

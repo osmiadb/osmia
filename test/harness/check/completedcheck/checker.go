@@ -23,7 +23,6 @@ package completedcheck
 import (
 	"bytes"
 	"errors"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -38,10 +37,12 @@ import (
 
 // Scene names owned by completedcheck.
 const (
-	SceneCompletedEventRecorded    = testport.CompletedEventRecorded
-	SceneCompletedEventEvictedSize = testport.CompletedEventEvictedSize
-	SceneCompletedEventEvictedAge  = testport.CompletedEventEvictedAge
-	SceneCompletedEventsReadOK     = "completed_events_read_ok"
+	SceneCompletedEventRecorded         = testport.CompletedEventRecorded
+	SceneCompletedEventRecordedDiskFull = "completed_event_recorded_disk_full"
+	SceneCompletedEventEvictedSize      = testport.CompletedEventEvictedSize
+	SceneCompletedEventEvictedAge       = testport.CompletedEventEvictedAge
+	SceneCompletedEventsReadOK          = "completed_events_read_ok"
+	SceneCausedByUnmappedEmitCommit     = "caused_by_unmapped_emit_commit"
 )
 
 // SceneNames returns a fresh copy of the completed_event scene names tracked
@@ -49,9 +50,11 @@ const (
 func SceneNames() []string {
 	return []string{
 		SceneCompletedEventRecorded,
+		SceneCompletedEventRecordedDiskFull,
 		SceneCompletedEventEvictedSize,
 		SceneCompletedEventEvictedAge,
 		SceneCompletedEventsReadOK,
+		SceneCausedByUnmappedEmitCommit,
 	}
 }
 
@@ -65,16 +68,42 @@ const (
 	consumerMarkDLQ               byte = 0x0A
 )
 
+// ObjectKind identifies whether an ObjectConfig describes a Consumer, Queue,
+// or Schedule.
+type ObjectKind uint8
+
+const (
+	ObjectKindUnknown ObjectKind = iota
+	ObjectKindConsumer
+	ObjectKindQueue
+	ObjectKindSchedule
+)
+
 // ObjectConfig supplies initial metadata for a Consumer, Queue, or Schedule
 // when descriptor puts are absent from the inspected WAL prefix.
 type ObjectConfig struct {
 	ID                    ids.ObjectID
 	Name                  string
+	Kind                  ObjectKind
 	StreamID              ids.ObjectID
 	TenantType            ids.TenantTypeID
 	CompletedMaxAgeMicros ids.DurationMicros
 	CompletedMaxSizeBytes uint64
 	Dropped               bool
+}
+
+func effectiveKind(cfg ObjectConfig) ObjectKind {
+	if cfg.Kind != ObjectKindUnknown {
+		return cfg.Kind
+	}
+	switch cfg.StreamID {
+	case 0:
+		return ObjectKindSchedule
+	case cfg.ID:
+		return ObjectKindQueue
+	default:
+		return ObjectKindConsumer
+	}
 }
 
 // ExpectedOutcome states one terminal delivery outcome that must yield a
@@ -92,23 +121,27 @@ type ExpectedOutcome struct {
 // PurgedTenantSpec identifies a purged tenant and its shard for SE-8
 // zero-tenant-byte verification. When PurgeLSN is absent, purge LSNs are derived
 // strictly from WAL TableDeleteRange entries covering the tenant's 0x26 span.
+// PrePurgeMarkers holds sentinel byte sequences that must never remain in
+// CompactedRawBytes even after legitimate post-purge tenant reuse.
 type PurgedTenantSpec struct {
-	Tenant   keyspace.Tenant
-	TenantID string
-	ShardID  ids.ShardID
-	PurgeLSN opt.Val[logentry.LSN]
-	PurgeOp  opt.Val[int]
+	Tenant          keyspace.Tenant
+	TenantID        string
+	ShardID         ids.ShardID
+	PurgeLSN        opt.Val[logentry.LSN]
+	PurgeOp         opt.Val[int]
+	PrePurgeMarkers [][]byte
 }
 
 // CompletedReadCheck pairs one completed_events() operation with its caller
 // target, credential observation, and expected authorization decision.
 type CompletedReadCheck struct {
-	Op          history.Op
-	ObjectID    ids.ObjectID
-	Tenant      keyspace.Tenant
-	CrossTenant bool
-	Auth        checkcore.AuthObservation
-	Allows      bool
+	Op           history.Op
+	ObjectID     ids.ObjectID
+	Tenant       keyspace.Tenant
+	CrossTenant  bool
+	TenantColumn string
+	Auth         checkcore.AuthObservation
+	Allows       bool
 	// Modelled is true only when the caller explicitly modeled the privilege
 	// outcome; unmodelled completed_events() reads never credit verified
 	// privilege scenes.
@@ -176,7 +209,7 @@ func Check(in Input) error {
 	liveRecs := checkLayers(sm, in.LayersByShard, initialCfgs, wal.finalCfgs, wal.sizeExempt, in.Findings)
 	checkCausedBy(in)
 	checkPurgedErasure(in.LayersByShard, in.PurgedTenants, wal.purges, wal.latestPutLSN, wal.latestPutByTimeLSN, wal.latestPutByTenant, in.CompactedRawBytes, in.Findings)
-	checkCompletedReads(in.Reads, in.Ops, in.CommitOps, liveRecs, wal.walOutcomes, in.PurgedTenants, wal.purges, in.Findings)
+	checkCompletedReads(in.Reads, in.Ops, in.CommitOps, initialCfgs, wal.finalCfgs, liveRecs, wal.walOutcomes, wal.latestPutLSN, in.PurgedTenants, wal.purges, in.Findings)
 	return nil
 }
 
@@ -188,7 +221,7 @@ func compareRecordKey(a, b recordKey) int {
 		return 1
 	}
 	if a.tenant != b.tenant {
-		return compareTenant(a.tenant, b.tenant)
+		return checkcore.CompareTenant(a.tenant, b.tenant)
 	}
 	return bytes.Compare(a.eventID[:], b.eventID[:])
 }
@@ -200,7 +233,7 @@ func compareTenantKey(a, b tenantKey) int {
 		}
 		return 1
 	}
-	return compareTenant(a.tenant, b.tenant)
+	return checkcore.CompareTenant(a.tenant, b.tenant)
 }
 
 func compareBucketKey(a, b bucketKey) int {
@@ -217,23 +250,4 @@ func compareBucketKey(a, b bucketKey) int {
 		return 1
 	}
 	return 0
-}
-
-func compareTenant(a, b keyspace.Tenant) int {
-	if a.TypeID() != b.TypeID() {
-		if a.TypeID() < b.TypeID() {
-			return -1
-		}
-		return 1
-	}
-	ai, _ := a.ID()
-	bi, _ := b.ID()
-	return strings.Compare(ai, bi)
-}
-
-func compareShardTenantKey(a, b shardTenantKey) int {
-	if a.sid != b.sid {
-		return strings.Compare(string(a.sid), string(b.sid))
-	}
-	return compareTenant(a.tenant, b.tenant)
 }

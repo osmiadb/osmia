@@ -17,8 +17,9 @@ import (
 
 // StageOnline attaches the pending operation spec of jobID to the table id,
 // whose name with its namespace is full. The new definition passes the limits
-// of the catalog, as putDefinition checks them. A pending tenant-type
-// conversion also records the column as a user of its type.
+// of the catalog, as putDefinition checks them. It registers nominal types
+// referenced by new staged columns and records pending tenant-type conversion
+// users.
 func StageOnline(tx Txn, id catalog.ObjectID, full string, jobID ids.JobID, spec catalog.OnlineDDLStart) error {
 	old, found, err := OnlineTable(tx, id)
 	if err != nil {
@@ -32,6 +33,9 @@ func StageOnline(tx Txn, id catalog.ObjectID, full string, jobID ids.JobID, spec
 		return err
 	}
 	if err := putDefinition(tx, def, full); err != nil {
+		return err
+	}
+	if err := syncTypeUsers(tx, columnsUser{kind: catalog.KindTable, id: old.ID, full: full, cols: old.Columns}, columnsUser{kind: catalog.KindTable, id: def.ID, full: full, cols: def.Columns}); err != nil {
 		return err
 	}
 	for _, p := range def.PendingDDL {
@@ -161,6 +165,9 @@ func AbortOnline(tx Txn, id catalog.ObjectID, jobID ids.JobID) error {
 		return err
 	}
 	if err := removePendingTypeUsers(tx, old, jobID); err != nil {
+		return err
+	}
+	if err := syncTypeUsers(tx, columnsUser{kind: catalog.KindTable, id: old.ID, cols: old.Columns}, columnsUser{kind: catalog.KindTable, id: def.ID, cols: def.Columns}); err != nil {
 		return err
 	}
 	return replaceOnline(tx, old, def, updated)

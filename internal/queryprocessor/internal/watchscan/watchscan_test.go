@@ -909,6 +909,83 @@ func TestSurvivingSelectPrivilegesTenantField(t *testing.T) {
 	}
 }
 
+func TestSurvivingSelectPrivilegesIgnoresNonPublicLinksAndColumns(t *testing.T) {
+	cat := newTestCat(t)
+	i64 := types.Of(types.Int64)
+	pub, err := types.ParseName("schema", catalog.PublicName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := catalog.NewTable(99)
+	_, _ = secret.AddColumn("id", i64)
+	_ = secret.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
+	secretName, err := types.ParseName("table", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat.descs[secret.ID] = secret
+	cat.names[catName{ns: catalog.PublicID, name: "secret"}] = catalog.NameTarget{Kind: catalog.KindTable, ID: secret.ID}
+
+	local := cat.descs[10].(*catalog.Table).Clone()
+	woName, err := types.ParseName("link", "wo_link")
+	if err != nil {
+		t.Fatal(err)
+	}
+	woLink := catalog.NewLink(woName, []catalog.ColumnID{1}, secret.ID, pub, secretName, true, 0)
+	woLink.Stage = catalog.StageWriteOnly
+	if _, err := local.AddLink(woLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := local.AddColumn("sh_hidden", i64); err != nil {
+		t.Fatal(err)
+	}
+	local.Columns[len(local.Columns)-1].Stage = catalog.StageWriteOnly
+	cat.descs[10] = local
+
+	shared := cat.descs[11].(*catalog.Table).Clone()
+	stepWOName, err := types.ParseName("link", "step_wo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stepWOLink := catalog.NewLink(stepWOName, []catalog.ColumnID{1}, secret.ID, pub, secretName, true, 0)
+	stepWOLink.Stage = catalog.StageWriteOnly
+	if _, err := shared.AddLink(stepWOLink); err != nil {
+		t.Fatal(err)
+	}
+	cat.descs[11] = shared
+
+	// Traversing a StageWriteOnly link directly (wo_link) or via stepLink (sh.step_wo) must not emit secret.
+	parsed, perr := syntax.Parse("SELECT wo_link.id, sh.step_wo.id, sh.g.id FROM local")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	reqs, err := SurvivingSelectPrivileges(parsed.Statement.(*syntax.Query), cat, tenant.Key{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]string, len(reqs))
+	for i, r := range reqs {
+		got[i] = targetSortKey(r.Target)
+	}
+	slices.Sort(got)
+	onName := func(n string) types.ValidName {
+		t.Helper()
+		v, err := types.ParseName("object", n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	want := []string{
+		targetSortKey(authz.TableTarget(pub, onName("grand"))),
+		targetSortKey(authz.TableTarget(pub, onName("local"))),
+		targetSortKey(authz.TableTarget(pub, onName("shared"))),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("SurvivingSelectPrivileges = %v, want %v (StageWriteOnly links must be ignored)", got, want)
+	}
+}
+
 func targetSortKey(t authz.PrivilegeTarget) string {
 	return t.Match(authz.PrivilegeTargetCases[string]{
 		Instance:   func() string { return "0:" },

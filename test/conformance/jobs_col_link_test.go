@@ -245,3 +245,213 @@ func TestJobsColLinkAddLinkEnforcedZeroRewriteRollbackAndHold(t *testing.T) {
 		metadata: map[string]string{"objectType": "LINK", "objectName": "s_child.children.p_pk"},
 	}, sqlStep("DROP TABLE s_parent.parents"))
 }
+
+func TestJobsColLinkColumnarSealAndRewriteDuringWriteOnly(t *testing.T) {
+	parallel(t)
+	startHeldColumnar := func(t *testing.T, dir string) (*osmiaServer, func(string) map[string]any) {
+		t.Helper()
+		recordServerConfig(t, configSingleNode)
+		p, ask := startAsked(t, []string{"--listen", listenAnyPort, "--data-dir", dir})
+		ask(`{"op":"threshold","on":true}`)
+		ask(`{"op":"clock","name":"` + faultOSClock + `","set":"` + clockStart + `"}`)
+		ask(`{"op":"fault","kind":"disk","name":"backfill_chunk_hold","on":true}`)
+		ask(`{"op":"resume"}`)
+		s := awaitServer(t, p)
+		t.Cleanup(func() {
+			if code := s.stop(t); code != 0 {
+				t.Errorf("osmia exited with %d on stop, want 0", code)
+			}
+		})
+		return s, ask
+	}
+	ctrlFn := func(ask func(string) map[string]any) func(string) {
+		return func(req string) { ask(req) }
+	}
+
+	// Case 1: .cpart sealed during WRITE_ONLY hold omits the staged column; after finalize,
+	// queries must fall back to KV Store rather than returning NULL.
+	t.Run("seal_during_write_only", func(t *testing.T) {
+		dir := t.TempDir()
+		s, ask := startHeldColumnar(t, dir)
+		control := ctrlFn(ask)
+		cl := newClient(t, s, entryGRPC)
+
+		cl.execDDL(t, sqlStep("CREATE TABLE cw_t (id INT64, x INT64, pad STRING, PRIMARY KEY (id))"))
+		bigPad := strings.Repeat("p", 1<<20+1024)
+		cl.batch(t,
+			sqlStep("INSERT INTO cw_t (id, x, pad) VALUES (1, 10, $p1), (2, 20, $p1), (3, 30, $p1), (4, 40, $p1)", stringValue(bigPad)),
+		)
+		jid := startValidateJob(t, cl, "START JOB ALTER TABLE cw_t ADD COLUMN g INT64 AS (x * 10) STORED")
+		ask(`{"op":"stalled","kind":"disk","name":"backfill_chunk_hold","count":1}`)
+
+		// Insert 300 rows during WRITE_ONLY and seal them into .cpart while g is still StageWriteOnly.
+		var steps []*osmiav1.SqlStep
+		for i := int64(10); i < 310; i++ {
+			steps = append(steps, sqlStep("INSERT INTO cw_t (id, x, pad) VALUES ($p1, $p2, 's')", int64Value(i), int64Value(i*10)))
+		}
+		cl.batch(t, steps...)
+		if !procrunner.Until(processLimit, func() bool {
+			advanceClock(control, 200*time.Millisecond)
+			return len(columnarFiles(t, dir)) > 0
+		}) {
+			t.Fatalf("expected .cpart sealed during WRITE_ONLY hold")
+		}
+		ask(`{"op":"fault","kind":"disk","name":"backfill_chunk_hold","on":false}`)
+		if st, r := waitJobOutcome(t, cl, jid); st != "SUCCEEDED" {
+			t.Fatalf("ADD COLUMN g = (%s, %s), want SUCCEEDED", st, r)
+		}
+		waitColumnType(t, cl, "cw_t", "g", "INT64")
+		cl.checkBoth(t, "SELECT count(*) AS n FROM cw_t WHERE g IS NULL", nil,
+			[]*osmiav1.Column{{Name: "n", Type: "INT64"}},
+			[]*osmiav1.Row{values(int64Value(0))}, false)
+		cl.checkBoth(t, "SELECT g FROM cw_t WHERE x = 200", nil,
+			[]*osmiav1.Column{{Name: "g", Type: "INT64"}},
+			[]*osmiav1.Row{values(int64Value(2000))}, false)
+		cl.checkBoth(t, "SELECT g FROM cw_t WHERE id = 20", nil,
+			[]*osmiav1.Column{{Name: "g", Type: "INT64"}},
+			[]*osmiav1.Row{values(int64Value(2000))}, false)
+
+		// Immediate StagePublic ADD COLUMN ... DEFAULT <const> still reads origin default
+		// from existing .cpart files without rewrite.
+		rewriteBefore := columnarStepBytes(t, s, "rewrite")
+		cl.execDDL(t, sqlStep("ALTER TABLE cw_t ADD COLUMN d INT64 DEFAULT 77"))
+		cl.checkBoth(t, "SELECT d FROM cw_t WHERE x = 200", nil,
+			[]*osmiav1.Column{{Name: "d", Type: "INT64"}},
+			[]*osmiav1.Row{values(int64Value(77))}, false)
+		if got := columnarStepBytes(t, s, "rewrite"); got != rewriteBefore {
+			t.Fatalf("immediate ADD COLUMN DEFAULT rewrote .cpart: %v -> %v", rewriteBefore, got)
+		}
+	})
+
+	// Case 2: .cpart rewritten during WRITE_ONLY hold still omits the staged column; after finalize,
+	// queries must fall back to KV Store rather than returning NULL.
+	t.Run("rewrite_during_write_only", func(t *testing.T) {
+		dir := t.TempDir()
+		s, ask := startHeldColumnar(t, dir)
+		control := ctrlFn(ask)
+		cl := newClient(t, s, entryGRPC)
+
+		cl.execDDL(t, sqlStep("CREATE TABLE rw_t (id INT64, x INT64, pad STRING, PRIMARY KEY (id))"))
+		bigPad := strings.Repeat("p", 1<<20+1024)
+		var steps []*osmiav1.SqlStep
+		steps = append(steps,
+			sqlStep("INSERT INTO rw_t (id, x, pad) VALUES (1, 10, $p1), (2, 20, $p1)", stringValue(bigPad)),
+		)
+		for i := int64(3); i <= 80; i++ {
+			steps = append(steps, sqlStep("INSERT INTO rw_t (id, x, pad) VALUES ($p1, $p2, 's')", int64Value(i), int64Value(i*10)))
+		}
+		cl.batch(t, steps...)
+		if !procrunner.Until(processLimit, func() bool {
+			advanceClock(control, 200*time.Millisecond)
+			return len(columnarFiles(t, dir)) > 0
+		}) {
+			t.Fatalf("expected initial .cpart before ADD COLUMN")
+		}
+
+		rewriteBefore := columnarStepBytes(t, s, "rewrite")
+		jid := startValidateJob(t, cl, "START JOB ALTER TABLE rw_t ADD COLUMN g INT64 AS (x * 10) STORED")
+		ask(`{"op":"stalled","kind":"disk","name":"backfill_chunk_hold","count":1}`)
+		// Update row 1 so the sealed .cpart holds a dirty mark, let colbuild observe it,
+		// then jump os_clock past colMarkAge to trigger a rewrite while g is still StageWriteOnly.
+		for range 10 {
+			advanceClock(control, time.Second)
+			columnarStepBytes(t, s, "rewrite")
+		}
+		advanceClock(control, colMarkAge+time.Minute)
+		if !procrunner.Until(processLimit, func() bool {
+			advanceClock(control, 200*time.Millisecond)
+			return columnarStepBytes(t, s, "rewrite") > rewriteBefore
+		}) {
+			t.Fatalf("expected .cpart rewrite during WRITE_ONLY hold (rewrite stayed %v)", rewriteBefore)
+		}
+		ask(`{"op":"fault","kind":"disk","name":"backfill_chunk_hold","on":false}`)
+		if st, r := waitJobOutcome(t, cl, jid); st != "SUCCEEDED" {
+			t.Fatalf("ADD COLUMN g = (%s, %s), want SUCCEEDED", st, r)
+		}
+		waitColumnType(t, cl, "rw_t", "g", "INT64")
+		cl.checkBoth(t, "SELECT count(*) AS n FROM rw_t WHERE g IS NULL", nil,
+			[]*osmiav1.Column{{Name: "n", Type: "INT64"}},
+			[]*osmiav1.Row{values(int64Value(0))}, false)
+		cl.checkBoth(t, "SELECT g FROM rw_t WHERE x = 200", nil,
+			[]*osmiav1.Column{{Name: "g", Type: "INT64"}},
+			[]*osmiav1.Row{values(int64Value(2000))}, false)
+		cl.checkBoth(t, "SELECT g FROM rw_t WHERE id = 20", nil,
+			[]*osmiav1.Column{{Name: "g", Type: "INT64"}},
+			[]*osmiav1.Row{values(int64Value(2000))}, false)
+		cl.checkBoth(t, "SELECT g FROM rw_t WHERE x = 10", nil,
+			[]*osmiav1.Column{{Name: "g", Type: "INT64"}},
+			[]*osmiav1.Row{values(int64Value(100))}, false)
+	})
+}
+
+func TestJobsColLinkAddColumnAutoIncrementPersistenceAndConcurrency(t *testing.T) {
+	parallel(t)
+	dir := t.TempDir()
+	recordServerConfig(t, configSingleNode)
+
+	// Phase 1: Pure AUTO_INCREMENT backfill must persist its 0x04 counter across restart.
+	p1, ask1 := startAsked(t, []string{"--listen", listenAnyPort, "--data-dir", dir})
+	ask1(`{"op":"resume"}`)
+	s1 := awaitServer(t, p1)
+	cl1 := newClient(t, s1, entryGRPC)
+	cl1.execDDL(t, sqlStep("CREATE TABLE ai_persist (id INT64, x INT64, PRIMARY KEY (id))"))
+	cl1.batch(t,
+		sqlStep("INSERT INTO ai_persist (id, x) VALUES (1, 10), (2, 20), (3, 30)"),
+	)
+	jid1 := startValidateJob(t, cl1, "START JOB ALTER TABLE ai_persist ADD COLUMN seq INT64 AUTO_INCREMENT")
+	if st, r := waitJobOutcome(t, cl1, jid1); st != "SUCCEEDED" {
+		t.Fatalf("ai_persist ADD COLUMN AUTO_INCREMENT = (%s, %s), want SUCCEEDED", st, r)
+	}
+	waitColumnType(t, cl1, "ai_persist", "seq", "INT64")
+	if code := s1.stop(t); code != 0 {
+		t.Fatalf("osmia stop before restart exited %d, want 0", code)
+	}
+
+	// Phase 2: Restart on the same data-dir; next INSERT must receive max(seq)+1 (4),
+	// and concurrent StageWriteOnly INSERT on ai_conc must not be overwritten or duplicated.
+	p2, ask2 := startAsked(t, []string{"--listen", listenAnyPort, "--data-dir", dir})
+	ask2(`{"op":"fault","kind":"disk","name":"backfill_chunk_hold","on":true}`)
+	ask2(`{"op":"resume"}`)
+	s2 := awaitServer(t, p2)
+	t.Cleanup(func() {
+		if code := s2.stop(t); code != 0 {
+			t.Errorf("osmia exited with %d on stop, want 0", code)
+		}
+	})
+	cl2 := newClient(t, s2, entryGRPC)
+	cl2.batch(t, sqlStep("INSERT INTO ai_persist (id, x) VALUES (4, 40)"))
+	cl2.checkBoth(t, "SELECT id, seq FROM ai_persist ORDER BY id", nil,
+		[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "seq", Type: "INT64"}},
+		[]*osmiav1.Row{
+			values(int64Value(1), int64Value(1)),
+			values(int64Value(2), int64Value(2)),
+			values(int64Value(3), int64Value(3)),
+			values(int64Value(4), int64Value(4)),
+		}, false)
+
+	cl2.execDDL(t, sqlStep("CREATE TABLE ai_conc (id INT64, x INT64, pad STRING, PRIMARY KEY (id))"))
+	bigPad := strings.Repeat("p", 1<<20+1024)
+	cl2.batch(t,
+		sqlStep("INSERT INTO ai_conc (id, x, pad) VALUES (1, 10, $p1), (2, 20, $p1), (3, 30, $p1), (4, 40, $p1)", stringValue(bigPad)),
+	)
+	jid2 := startValidateJob(t, cl2, "START JOB ALTER TABLE ai_conc ADD COLUMN seq INT64 AUTO_INCREMENT")
+	ask2(`{"op":"stalled","kind":"disk","name":"backfill_chunk_hold","count":1}`)
+	// Foreground INSERT during StageWriteOnly receives seq = 2 after chunk 1 committed row 1 with seq = 1.
+	cl2.batch(t, sqlStep("INSERT INTO ai_conc (id, x, pad) VALUES (5, 50, 'fg')"))
+	ask2(`{"op":"fault","kind":"disk","name":"backfill_chunk_hold","on":false}`)
+	if st, r := waitJobOutcome(t, cl2, jid2); st != "SUCCEEDED" {
+		t.Fatalf("ai_conc ADD COLUMN AUTO_INCREMENT = (%s, %s), want SUCCEEDED", st, r)
+	}
+	waitColumnType(t, cl2, "ai_conc", "seq", "INT64")
+	cl2.batch(t, sqlStep("INSERT INTO ai_conc (id, x, pad) VALUES (6, 60, 'post')"))
+	cl2.checkBoth(t, "SELECT id, seq FROM ai_conc ORDER BY id", nil,
+		[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "seq", Type: "INT64"}},
+		[]*osmiav1.Row{
+			values(int64Value(1), int64Value(1)),
+			values(int64Value(2), int64Value(3)),
+			values(int64Value(3), int64Value(4)),
+			values(int64Value(4), int64Value(5)),
+			values(int64Value(5), int64Value(2)),
+			values(int64Value(6), int64Value(6)),
+		}, false)
+}

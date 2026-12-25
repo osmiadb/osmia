@@ -17,19 +17,21 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-type backfillColumnMode uint8
-
-const (
-	backfillDefault backfillColumnMode = iota + 1
-	backfillGenerated
-	backfillAutoIncrement
-)
-
-type preparedColumnBackfill struct {
+type preparedDefaultBackfill struct {
 	colID  catalog.ColumnID
 	colPos catalog.ColPos
-	mode   backfillColumnMode
 	expr   bind.EvalExpr
+}
+
+type preparedGeneratedBackfill struct {
+	colID  catalog.ColumnID
+	colPos catalog.ColPos
+	expr   bind.EvalExpr
+}
+
+type preparedAutoIncrementBackfill struct {
+	colID  catalog.ColumnID
+	colPos catalog.ColPos
 }
 
 func prepareColumnBackfill(cat catalog.Reader, tbl *catalog.Table, tableName string, colID catalog.ColumnID) (preparedBackfill, error) {
@@ -38,64 +40,67 @@ func prepareColumnBackfill(cat catalog.Reader, tbl *catalog.Table, tableName str
 		return nil, fmt.Errorf("the table %d has no column with ID %d", tbl.ID, colID)
 	}
 	col := tbl.Columns[pos]
-	p := preparedColumnBackfill{colID: colID, colPos: pos}
 	switch {
 	case col.Default != nil:
-		expr, err := bind.CompileDefault(tbl, tableName, col)
+		expr, err := bind.CompileDefault(cat, tbl, tableName, col)
 		if err != nil {
 			return nil, err
 		}
-		p.mode, p.expr = backfillDefault, expr
+		return preparedDefaultBackfill{colID: colID, colPos: pos, expr: expr}, nil
 	case col.Generated != nil:
 		expr, err := bind.CompileGenerated(cat, tbl, tableName, col)
 		if err != nil {
 			return nil, err
 		}
-		p.mode, p.expr = backfillGenerated, expr
+		return preparedGeneratedBackfill{colID: colID, colPos: pos, expr: expr}, nil
 	case col.AutoIncrement:
-		p.mode = backfillAutoIncrement
+		return preparedAutoIncrementBackfill{colID: colID, colPos: pos}, nil
 	default:
 		return nil, fmt.Errorf("the column %d of table %d has no DEFAULT, generated expression, or AUTO_INCREMENT", colID, tbl.ID)
 	}
-	return p, nil
 }
 
-func (p preparedColumnBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, _ []byte, row codec.Row, _ keyspace.Tenant, _ []byte, _ dberr.Msg, env *bind.Env) (bool, int, error) {
-	if !row.IsMissing(p.colID) {
+func (p preparedDefaultBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, _ []byte, row codec.Row, _ keyspace.Tenant, _ []byte, _ dberr.Msg, env *bind.Env) (bool, int, error) {
+	return applyColumnBackfill(tx, ct, rowKey, row, p.colID, p.colPos, func(col catalog.Column, _ []types.Value) (types.Value, error) {
+		return bind.EvalDefault(ct.NameIdent, col, p.expr, env.Now, env.IDs)
+	})
+}
+
+func (p preparedGeneratedBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, _ []byte, row codec.Row, _ keyspace.Tenant, _ []byte, _ dberr.Msg, env *bind.Env) (bool, int, error) {
+	return applyColumnBackfill(tx, ct, rowKey, row, p.colID, p.colPos, func(col catalog.Column, values []types.Value) (types.Value, error) {
+		return bind.EvalGenerated(ct.NameIdent, col, p.expr, values, env.Now, env.IDs)
+	})
+}
+
+func (p preparedAutoIncrementBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, _ []byte, row codec.Row, _ keyspace.Tenant, _ []byte, _ dberr.Msg, _ *bind.Env) (bool, int, error) {
+	return applyColumnBackfill(tx, ct, rowKey, row, p.colID, p.colPos, func(col catalog.Column, values []types.Value) (types.Value, error) {
+		mk, err := rowwrite.Counter(*ct, col, values)
+		if err != nil {
+			return types.Value{}, err
+		}
+		limit := rowwrite.CounterLimit(col)
+		n, err := tx.TakeNumber(mk, limit)
+		if err != nil {
+			return types.Value{}, err
+		}
+		if n == 0 {
+			return types.Value{}, rowwrite.CounterFull(*ct, col)
+		}
+		return rowwrite.Number(col, n), nil
+	})
+}
+
+func applyColumnBackfill(tx *txn.Tx, ct *codec.Table, rowKey []byte, row codec.Row, colID catalog.ColumnID, colPos catalog.ColPos, compute func(catalog.Column, []types.Value) (types.Value, error)) (bool, int, error) {
+	if !row.IsMissing(colID) {
 		return false, 0, nil
 	}
 	values := slices.Clone(row.Values)
-	col := ct.Def.Columns[p.colPos]
-	var (
-		val types.Value
-		err error
-	)
-	switch p.mode {
-	case backfillDefault:
-		val, err = bind.EvalDefault(ct.NameIdent, col, p.expr, env.Now, env.IDs)
-	case backfillGenerated:
-		val, err = bind.EvalGenerated(ct.NameIdent, col, p.expr, values, env.Now, env.IDs)
-	case backfillAutoIncrement:
-		mk, cerr := rowwrite.Counter(*ct, col, values)
-		if cerr != nil {
-			return false, 0, cerr
-		}
-		limit := rowwrite.CounterLimit(col)
-		n, terr := tx.TakeNumber(mk, limit)
-		if terr != nil {
-			return false, 0, terr
-		}
-		if n == 0 {
-			return false, 0, rowwrite.CounterFull(*ct, col)
-		}
-		val = rowwrite.Number(col, n)
-	default:
-		return false, 0, fmt.Errorf("unknown column backfill mode %d", p.mode)
-	}
+	col := ct.Def.Columns[colPos]
+	val, err := compute(col, values)
 	if err != nil {
 		return false, 0, err
 	}
-	values[p.colPos] = val
+	values[colPos] = val
 	encoded, err := codec.Encode(*ct, values)
 	if err != nil {
 		return false, 0, err

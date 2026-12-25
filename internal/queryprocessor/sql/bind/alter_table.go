@@ -199,16 +199,17 @@ func unbuiltAction(s *syntax.SchemaAlteration) error {
 
 // ColumnDefault returns the value of the DEFAULT of the column col of the
 // table t, as an INSERT with the transaction time now writes it, or NULL when
-// col has no DEFAULT. ids gives the values of uuidv7() and uuidv4(). The
-// commit of a transaction whose catalog changed after its snapshot gives a
-// column that the change added this value in a row that the transaction
-// inserted. CREATE TABLE and ALTER TABLE checked the DEFAULT, so a DEFAULT
-// that does not bind is a defect, which fails with INTERNAL.
-func ColumnDefault(t *catalog.Table, col catalog.Column, now time.Time, ids IDs) (types.Value, error) {
+// col has no DEFAULT. cat resolves nominal types referenced by the DEFAULT.
+// ids gives the values of uuidv7() and uuidv4(). The commit of a transaction
+// whose catalog changed after its snapshot gives a column that the change
+// added this value in a row that the transaction inserted. CREATE TABLE and
+// ALTER TABLE checked the DEFAULT, so a DEFAULT that does not bind is a
+// defect, which fails with INTERNAL.
+func ColumnDefault(cat catalog.Reader, t *catalog.Table, col catalog.Column, now time.Time, ids IDs) (types.Value, error) {
 	if col.Default == nil {
 		return types.Null(), nil
 	}
-	b := newBinder(bindConfig{}, nil, 0)
+	b := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: cat}}, nil, 0)
 	x, err := keptExpr(writeRow{def: tableDef{t}}, col, col.Default, ddlBinder(b).columnDefault)
 	if err != nil {
 		return types.Value{}, err

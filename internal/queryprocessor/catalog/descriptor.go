@@ -209,14 +209,14 @@ type Column struct {
 	// AUTO_INCREMENT column. A column has at most one of the three.
 	Default, Generated *Expression
 	AutoIncrement      bool
-	// HasOriginDefault is true for a column that ALTER TABLE ... ADD COLUMN
-	// added, and false for a column of CREATE TABLE. OriginDefault is then
-	// the value of the column in the rows that were there when the column
-	// was added: a row with no field of the column has it. OriginDefault is
-	// empty for NULL. For another value, it holds the bytes of the field of
-	// the value in a row after the column ID: the unsigned varint of the
-	// size of the payload plus 1, and then the payload. No statement changes
-	// OriginDefault after ADD COLUMN.
+	// HasOriginDefault is true while a column added by ALTER TABLE ... ADD
+	// COLUMN may be absent from stored rows or .cpart files, in which case
+	// reads supply OriginDefault. It is false for CREATE TABLE columns and
+	// for backfilled online ADD COLUMN columns once finalized with every live
+	// row written. OriginDefault is empty for NULL. For another value, it
+	// holds the bytes of the field of the value in a row after the column ID:
+	// the unsigned varint of the size of the payload plus 1, and then the
+	// payload. No statement changes OriginDefault after ADD COLUMN.
 	HasOriginDefault bool
 	OriginDefault    []byte
 	// Stage is the online schema transition stage of the column. Its zero

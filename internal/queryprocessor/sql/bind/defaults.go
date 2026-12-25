@@ -332,10 +332,10 @@ func (b dmlBinder) generatedColumns(w writeRow) ([]ColumnExpr, error) {
 }
 
 // CompileDefault parses and binds the DEFAULT expression of col in t (whose
-// qualified name is full).
-func CompileDefault(t *catalog.Table, full string, col catalog.Column) (EvalExpr, error) {
+// qualified name is full), resolving nominal types through cat.
+func CompileDefault(cat catalog.Reader, t *catalog.Table, full string, col catalog.Column) (EvalExpr, error) {
 	schema, object := catalog.SplitName(full)
-	b := newBinder(bindConfig{}, nil, 0)
+	b := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: cat}}, nil, 0)
 	x, err := keptExpr(writeRow{def: tableDef{t}, schema: schema, object: object}, col, col.Default, ddlBinder(b).columnDefault)
 	if err != nil {
 		return EvalExpr{}, err

@@ -239,3 +239,149 @@ func TestNonPublicColumnsAndLinksAreHiddenFromSQL(t *testing.T) {
 		}
 	}
 }
+
+func TestAlterRejectsHiddenStagedColumns(t *testing.T) {
+	stType, err := types.StructOf([]types.Field{{Name: "a", Type: types.Of(types.Int64)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nullSt, err := types.NullableOf(stType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nullInt, err := types.NullableOf(types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := catalog.NewTable(40)
+	if _, err := base.AddColumn("id", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	jid, _ := ids.ParseJobID("01947c00-0000-7000-8000-000000000902")
+	for _, stage := range []catalog.SchemaStage{catalog.StageDeleteOnly, catalog.StageWriteOnly} {
+		for _, tc := range []struct {
+			name string
+			col  catalog.Column
+			sqls []string
+		}{
+			{
+				name: "default",
+				col:  catalog.Column{Name: "hid", Type: nullInt, Default: &catalog.Expression{SQL: "1"}, HasOriginDefault: true},
+				sqls: []string{
+					"ALTER TABLE t ALTER COLUMN hid DROP DEFAULT",
+					"ALTER TABLE t ALTER COLUMN hid SET DEFAULT 2",
+					"ALTER TABLE t RENAME COLUMN hid TO hid2",
+					"ALTER TABLE t DROP COLUMN hid",
+					"ALTER TABLE t ALTER COLUMN hid SET DATA TYPE INT64",
+				},
+			},
+			{
+				name: "generated",
+				col:  catalog.Column{Name: "hid", Type: types.Of(types.Int64), Generated: &catalog.Expression{SQL: "id + 1"}, HasOriginDefault: true},
+				sqls: []string{
+					"ALTER TABLE t ALTER COLUMN hid DROP EXPRESSION",
+					"ALTER TABLE t RENAME COLUMN hid TO hid2",
+				},
+			},
+			{
+				name: "struct",
+				col:  catalog.Column{Name: "hid", Type: nullSt, Default: &catalog.Expression{SQL: "NULL"}, HasOriginDefault: true},
+				sqls: []string{
+					"ALTER TABLE t ALTER COLUMN hid ADD FIELD b Nullable(INT64)",
+					"ALTER TABLE t ALTER COLUMN hid RENAME FIELD a TO c",
+					"ALTER TABLE t ALTER COLUMN hid DROP FIELD a",
+				},
+			},
+		} {
+			pending, err := catalog.BeginOnlineDDL(base, jid, catalog.StartBackfillColumn{Column: tc.col})
+			if err != nil {
+				t.Fatalf("%s/%s: %v", stage, tc.name, err)
+			}
+			if stage == catalog.StageWriteOnly {
+				pending, err = catalog.PromoteToWriteOnly(pending, jid)
+				if err != nil {
+					t.Fatalf("%s/%s promote: %v", stage, tc.name, err)
+				}
+			}
+			catP := newMemCatalog()
+			catP.addTable(catalog.PublicID, "t", pending)
+			for _, sql := range tc.sqls {
+				if _, err := bindAlter(t, sql, catP, catP, catP); reasonOf(err) != reasons.JobInProgress {
+					t.Errorf("%s/%s %s (with pending job): got %v, want JOB_IN_PROGRESS", stage, tc.name, sql, err)
+				}
+			}
+			orphan := pending.Clone()
+			orphan.PendingDDL = nil
+			catO := newMemCatalog()
+			catO.addTable(catalog.PublicID, "t", orphan)
+			for _, sql := range tc.sqls {
+				if _, err := bindAlter(t, sql, catO, catO, catO); reasonOf(err) != reasons.ObjectNotFound {
+					t.Errorf("%s/%s %s (without pending job): got %v, want OBJECT_NOT_FOUND", stage, tc.name, sql, err)
+				}
+			}
+		}
+	}
+}
+
+func TestMandatoryLinkCycleWithConcurrentJobs(t *testing.T) {
+	nullInt, err := types.NullableOf(types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	makePair := func() (a, b *catalog.Table) {
+		a = catalog.NewTable(50)
+		_, _ = a.AddColumn("id", types.Of(types.Int64))
+		_, _ = a.AddColumn("bid", nullInt)
+		_ = a.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
+		_, _ = a.AddIndex(2)
+
+		b = catalog.NewTable(51)
+		_, _ = b.AddColumn("id", types.Of(types.Int64))
+		_, _ = b.AddColumn("aid", types.Of(types.Int64))
+		_ = b.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
+		_, _ = b.AddIndex(2)
+
+		_, _ = a.AddLink(catalog.Link{
+			Name: "lb", Columns: []catalog.ColumnID{2}, TargetTable: b.ID, TargetSchema: "public", TargetName: "b", Enforced: true, Stage: catalog.StagePublic,
+		})
+		b.AddIncomingTableLink(catalog.IncomingTableLink{
+			ChildKind: catalog.KindTable, Table: a.ID, Link: 1, TableName: "public.a", LinkName: "lb", Enforced: true, Stage: catalog.StagePublic,
+		})
+		return a, b
+	}
+	jid, _ := ids.ParseJobID("01947c00-0000-7000-8000-000000000903")
+
+	// Order 1: a has StageWriteOnly SET NOT NULL on a.bid; starting b -> a ENFORCED must fail.
+	a1, b1 := makePair()
+	a1, err = catalog.BeginOnlineDDL(a1, jid, catalog.StartSetNotNull{Column: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat1 := newMemCatalog()
+	cat1.addTable(catalog.PublicID, "a", a1)
+	cat1.addTable(catalog.PublicID, "b", b1)
+	if _, err := bindAlter(t, "START JOB ALTER TABLE b ADD LINK la (aid) TO a ENFORCED", cat1, cat1, cat1); reasonOf(err) != reasons.InvalidRequest {
+		t.Fatalf("order 1 (pending SET NOT NULL then ADD LINK): got %v, want INVALID_REQUEST", err)
+	}
+
+	// Order 2: b has StageWriteOnly ADD LINK b -> a ENFORCED; starting SET NOT NULL on a.bid must fail.
+	a2, b2 := makePair()
+	b2, err = catalog.BeginOnlineDDL(b2, jid, catalog.StartAddLink{Link: catalog.Link{
+		Name: "la", Columns: []catalog.ColumnID{2}, TargetTable: a2.ID, TargetSchema: "public", TargetName: "a", Enforced: true,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2.AddIncomingTableLink(catalog.IncomingTableLink{
+		ChildKind: catalog.KindTable, Table: b2.ID, Link: 1, TableName: "public.b", LinkName: "la", Enforced: true, Stage: catalog.StageWriteOnly,
+	})
+	cat2 := newMemCatalog()
+	cat2.addTable(catalog.PublicID, "a", a2)
+	cat2.addTable(catalog.PublicID, "b", b2)
+	if _, err := bindAlter(t, "START JOB ALTER TABLE a ALTER COLUMN bid SET DATA TYPE INT64", cat2, cat2, cat2); reasonOf(err) != reasons.InvalidRequest {
+		t.Fatalf("order 2 (pending ADD LINK then SET NOT NULL): got %v, want INVALID_REQUEST", err)
+	}
+}

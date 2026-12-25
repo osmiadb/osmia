@@ -464,7 +464,7 @@ func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 	var changes []rowwrite.Change
 	var pending pendingRaises
 	var returned []codec.Row
-	var matched uint64
+	var matched, changed uint64
 	err := d.scanner.withKVOnly(hasWriteOnlyColumn(t.Def), func() error {
 		return d.writtenRows(&p.Scan, p.Where, p.Written, env, func(old codec.Row, size int) error {
 			row := slices.Clone(old.Values)
@@ -484,7 +484,8 @@ func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 				return err
 			}
 			matched++
-			if !filledWO && !hasMissingWriteOnlyGen(t.Def, old) && sameStoredRow(old.Values, next.Values, len(t.Def.Columns)) {
+			publicChanged := !samePublicStoredRow(old.Values, next.Values, t.Def.Columns)
+			if !filledWO && !hasMissingWriteOnlyGen(t.Def, old) && !publicChanged {
 				if p.Items == nil {
 					return nil
 				}
@@ -495,16 +496,25 @@ func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 				return nil
 			}
 			var rowRaises pendingRaises
-			if err := d.number(t, auto, next.Values, &rowRaises); err != nil {
-				return err
+			if publicChanged {
+				if err := d.number(t, auto, next.Values, &rowRaises); err != nil {
+					return err
+				}
 			}
 			if err := d.acct.Hold(account.RowMemorySize(size, old.Values) + account.RowMemorySize(next.Size(), next.Values)); err != nil {
 				return err
 			}
 			pending.merge(rowRaises)
 			changes = append(changes, rowwrite.Change{Old: &old, New: &next, N: len(changes)})
+			if publicChanged {
+				changed++
+			}
 			if p.Items != nil {
-				returned = append(returned, next)
+				if publicChanged {
+					returned = append(returned, next)
+				} else {
+					returned = append(returned, old)
+				}
 			}
 			return nil
 		})
@@ -524,15 +534,18 @@ func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 	}
 	counts := Result{
 		MatchedCount: opt.Some(matched),
-		ChangedCount: opt.Some(uint64(len(changes))),
+		ChangedCount: opt.Some(changed),
 	}
 	return returnedRows(d.acct, p.Returning, counts, returned, env)
 }
 
-// sameStoredRow reports whether the first cols columns of oldValues and
-// nextValues hold identical canonical stored values.
-func sameStoredRow(oldValues, nextValues []types.Value, cols int) bool {
-	for i := range cols {
+// samePublicStoredRow reports whether every StagePublic column of cols holds
+// identical canonical stored values in oldValues and nextValues.
+func samePublicStoredRow(oldValues, nextValues []types.Value, cols []catalog.Column) bool {
+	for i, col := range cols {
+		if col.Stage != catalog.StagePublic {
+			continue
+		}
 		if !types.SameStoredValue(oldValues[i], nextValues[i]) {
 			return false
 		}

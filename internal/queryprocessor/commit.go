@@ -450,7 +450,7 @@ func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitreques
 	var newRaises []commitrequest.CounterRaise
 	b := rowwrite.Builder{
 		Default: func(def *catalog.Table, c catalog.Column) (types.Value, error) {
-			return bind.ColumnDefault(def, c, tx.Time(), p.lead)
+			return bind.ColumnDefault(cat, def, c, tx.Time(), p.lead)
 		},
 		Generated: func(def *catalog.Table, name string, nameIdent dberr.Ident, c catalog.Column, row []types.Value) (types.Value, error) {
 			expr, gerr := bind.CompileGenerated(cat, def, name, c)

@@ -13,9 +13,11 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -179,6 +181,14 @@ func TestOnlineAddColumnAllModesScopesAndPKOrder(t *testing.T) {
 	if _, err := coord.FinalizeDDLJob(t.Context(), jidDef, jobDef.Spec.TableID, advDef.ProcessedRows); err != nil {
 		t.Fatal(err)
 	}
+	// Finalized backfilled column clears HasOriginDefault; immediate ADD COLUMN keeps it.
+	if pos, ok := mustTable(t, l, "g_col").ColumnIndex(uColID); !ok || mustTable(t, l, "g_col").Columns[pos].HasOriginDefault {
+		t.Fatalf("finalized backfilled column u HasOriginDefault = true, want false")
+	}
+	batch(t, l, step("ALTER TABLE g_col ADD COLUMN imm_d INT64 DEFAULT 42"))
+	if pos, ok := mustTable(t, l, "g_col").ColumnIndexByName("imm_d"); !ok || !mustTable(t, l, "g_col").Columns[pos].HasOriginDefault {
+		t.Fatalf("immediate ADD COLUMN imm_d HasOriginDefault = false, want true")
+	}
 	// Verify row 5 kept its explicit NULL even after backfill + finalize.
 	var qrNull queryRows
 	if err := l.Query(t.Context(), tenant.Key{}, "SELECT id, u IS NULL FROM g_col WHERE id IN (1, 2, 3, 4, 5, 10) ORDER BY id", nil, &qrNull); err != nil {
@@ -228,13 +238,19 @@ func TestOnlineAddColumnAllModesScopesAndPKOrder(t *testing.T) {
 		if err != nil || len(tasksAI) != 1 {
 			t.Fatalf("tasksAI = (%d, %v), want 1", len(tasksAI), err)
 		}
-		outAI, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasksAI[0], jobAI.Record.Owner, 1, stepNum == 3)
+		var outAI ChunkOutcome
+		reqsAI := captureValidationChunkCommits(t, l, func() {
+			outAI, err = coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasksAI[0], jobAI.Record.Owner, 1, stepNum == 3)
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		advAI, ok := outAI.(ChunkAdvanced)
 		if !ok {
 			t.Fatalf("outAI = %#v, want ChunkAdvanced", outAI)
+		}
+		if !advAI.Done && (len(reqsAI) != 1 || len(reqsAI[0].Marks) == 0) {
+			t.Fatalf("AUTO_INCREMENT backfill step %d commits = %+v, want non-empty Marks", stepNum, reqsAI)
 		}
 		if advAI.Done {
 			if _, err := coord.FinalizeDDLJob(t.Context(), jidAI, jobAI.Spec.TableID, advAI.ProcessedRows); err != nil {
@@ -646,5 +662,574 @@ func TestOnlineAddLinkEnforcedLifecycleIntegrityAndCrossSchemaPriv(t *testing.T)
 	}
 	if got := len(mustTable(t, l, "children").Links); got != 2 {
 		t.Fatalf("child Links after rollback = %d, want 2 (only finalized uq_p, sh_l)", got)
+	}
+}
+
+func TestOnlineAddColumnNominalTypesTypeUsersAndBuildAgain(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l,
+		step("CREATE TYPE uid AS UUID"),
+		step("CREATE TYPE gen_uid AS UUID"),
+		step("CREATE TYPE seq_id AS INT64"),
+		step("CREATE TYPE arr_uid AS UUID"),
+		step("CREATE TYPE kill_uid AS UUID"),
+		step("CREATE TYPE fail_uid AS UUID"),
+		step("CREATE TYPE ba_uid AS UUID"),
+		step("CREATE TABLE nt_t (id INT64, x INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE nt_kill (id INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE nt_fail (id INT64, x INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE ba_t (id INT64, x INT64, PRIMARY KEY (id))"),
+	)
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO nt_t (id, x) VALUES (1, 10), (2, 20)"),
+		step("INSERT INTO nt_kill (id) VALUES (1)"),
+		step("INSERT INTO nt_fail (id, x) VALUES (1, 0)"),
+		step("INSERT INTO ba_t (id, x) VALUES (1, 10)"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	coord := NewJobCoordinator(l)
+
+	runColJob := func(tblName, sql, typeName string) {
+		t.Helper()
+		res, _, err := l.StartJob(t.Context(), StartJobRequest{SQL: sql, Cap: internalcap.MintLoopbackJob()}, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		jid, _ := ids.ParseJobID(res.JobID)
+		job := mustSingleDDLJob(t, coord, jid)
+		// Mid-job DROP TYPE must fail DEPENDENTS_EXIST (StageDeleteOnly).
+		_, _, err = l.ExecuteCatalogTx(t.Context(), []Step{step("DROP TYPE " + typeName)}, nil, nil)
+		wantReason(t, "mid-job DELETE_ONLY DROP TYPE "+typeName, err, reasons.DependentsExist)
+		if _, err := coord.PromoteDDLJob(t.Context(), jid, job.Spec.TableID, catalog.StageDeleteOnly); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = l.ExecuteCatalogTx(t.Context(), []Step{step("DROP TYPE " + typeName)}, nil, nil)
+		wantReason(t, "mid-job WRITE_ONLY DROP TYPE "+typeName, err, reasons.DependentsExist)
+		tasks, err := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
+		if err != nil || len(tasks) != 1 {
+			t.Fatalf("%s tasks = (%d, %v), want 1", tblName, len(tasks), err)
+		}
+		out, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasks[0], job.Record.Owner, 1024, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		adv, ok := out.(ChunkAdvanced)
+		if !ok || !adv.Done {
+			t.Fatalf("%s chunk = %#v, want Done ChunkAdvanced", tblName, out)
+		}
+		if _, err := coord.FinalizeDDLJob(t.Context(), jid, job.Spec.TableID, adv.ProcessedRows); err != nil {
+			t.Fatal(err)
+		}
+		// Post-finalize DROP TYPE must still fail DEPENDENTS_EXIST.
+		_, _, err = l.ExecuteCatalogTx(t.Context(), []Step{step("DROP TYPE " + typeName)}, nil, nil)
+		wantReason(t, "post-finalize DROP TYPE "+typeName, err, reasons.DependentsExist)
+	}
+
+	// F2 (backfill) + F3 (mid-job and post-finalize DEPENDENTS_EXIST) across default, generated, AUTO_INCREMENT, and container types.
+	runColJob("nt_t", "START JOB ALTER TABLE nt_t ADD COLUMN u uid DEFAULT CAST(uuidv7() AS uid)", "uid")
+	var qrU queryRows
+	if err := l.Query(t.Context(), tenant.Key{}, "SELECT count(*) FROM nt_t WHERE u IS NOT NULL", nil, &qrU); err != nil || qrU.Rows[0][0].AsInt64() != 2 {
+		t.Fatalf("nt_t non-NULL uid count = (%+v, %v), want 2", qrU.Rows, err)
+	}
+	runColJob("nt_t", "START JOB ALTER TABLE nt_t ADD COLUMN gu gen_uid AS (CAST(CAST(u AS UUID) AS gen_uid)) STORED", "gen_uid")
+	runColJob("nt_t", "START JOB ALTER TABLE nt_t ADD COLUMN seq seq_id AUTO_INCREMENT", "seq_id")
+	runColJob("nt_t", "START JOB ALTER TABLE nt_t ADD COLUMN au Array(arr_uid) AS (ARRAY[CAST(CAST(u AS UUID) AS arr_uid)]) STORED", "arr_uid")
+
+	// F3: KILL JOB releases pending TypeUser so DROP TYPE succeeds.
+	resKill, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE nt_kill ADD COLUMN ku Nullable(kill_uid) DEFAULT CAST(uuidv7() AS kill_uid)",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = l.ExecuteCatalogTx(t.Context(), []Step{step("DROP TYPE kill_uid")}, nil, nil)
+	wantReason(t, "mid-job DROP TYPE kill_uid", err, reasons.DependentsExist)
+	if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+resKill.JobID+"'", nil, internalcap.MintLoopbackJob()); err != nil {
+		t.Fatal(err)
+	}
+	batch(t, l, step("DROP TYPE kill_uid"))
+
+	// F3: FailDDLJob / AbortOnline releases pending TypeUser so DROP TYPE succeeds.
+	resFail, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE nt_fail ADD COLUMN fu fail_uid DEFAULT CAST(uuidv7() AS fail_uid)",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jidFail, _ := ids.ParseJobID(resFail.JobID)
+	jobFail := mustSingleDDLJob(t, coord, jidFail)
+	_, _, err = l.ExecuteCatalogTx(t.Context(), []Step{step("DROP TYPE fail_uid")}, nil, nil)
+	wantReason(t, "mid-job DROP TYPE fail_uid", err, reasons.DependentsExist)
+	if _, err := coord.FailDDLJob(t.Context(), jidFail, jobFail.Spec.TableID, reasons.InvalidRequest, "abort"); err != nil {
+		t.Fatal(err)
+	}
+	batch(t, l, step("DROP TYPE fail_uid"))
+
+	// F2 (BuildAgain) + F9c (Processor.buildAgain firing Generated and AllocAuto with counter persistence).
+	stageInsertReq := func(pk, x int64) (*txn.Tx, commitrequest.Request) {
+		t.Helper()
+		def := mustTable(t, l, "ba_t")
+		ct := codec.Prepare(catalog.TableRef{Def: def, Name: "public.ba_t", NameIdent: qpIdent("public", "ba_t")})
+		tx, closeTx := qpOpenTx(t, l)
+		vals := make([]types.Value, len(def.Columns))
+		vals[0], vals[1] = types.Int64Value(pk), types.Int64Value(x)
+		// Populate already-public columns added by previous subcases so the row encodes under old def.
+		for i := 2; i < len(def.Columns); i++ {
+			c := def.Columns[i]
+			switch {
+			case c.Generated != nil:
+				vals[i] = types.Int64Value(x * 10)
+			case c.AutoIncrement:
+				vals[i] = types.Int64Value(100 + pk)
+			}
+		}
+		row := qpMustRow(t, ct, vals...)
+		stmt, _ := tx.BeginStatement(0)
+		if err := rowwrite.Apply(tx, stmt, &ct, "INSERT", rowwrite.Change{New: &row}); err != nil {
+			closeTx()
+			t.Fatal(err)
+		}
+		req, _, err := tx.Request()
+		if err != nil {
+			closeTx()
+			t.Fatal(err)
+		}
+		closeTx()
+		return tx, req
+	}
+
+	// Subcase 1: Generated callback in buildAgain.
+	txGen, reqGen := stageInsertReq(2, 10)
+	resGen, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE ba_t ADD COLUMN g INT64 AS (x * 10) STORED",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jidGen, _ := ids.ParseJobID(resGen.JobID)
+	prGen, err := coord.PromoteDDLJob(t.Context(), jidGen, mustTable(t, l, "ba_t").ID, catalog.StageDeleteOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuiltGen, err := l.buildAgain(t.Context(), txGen, reqGen, prGen.CatalogVersion)
+	if err != nil {
+		t.Fatalf("buildAgain Generated: %v", err)
+	}
+	ansGen, err := l.adj.Commit(t.Context(), rebuiltGen)
+	if err != nil || ansGen.Kind != commitrequest.Committed {
+		t.Fatalf("commit rebuiltGen = (%+v, %v), want Committed", ansGen, err)
+	}
+	l.adj.Release(ansGen.Ticket)
+	if err := l.applied(t.Context(), ansGen.Ticket); err != nil {
+		t.Fatal(err)
+	}
+	defGen := mustTable(t, l, "ba_t")
+	ctGen := codec.Prepare(catalog.TableRef{Def: defGen, Name: "public.ba_t"})
+	k2, raw2, found2 := qpRawRow(t, l, "ba_t", []types.Value{types.Int64Value(2)})
+	if !found2 {
+		t.Fatal("row 2 missing after buildAgain Generated")
+	}
+	vals2, _, missing2, err := ctGen.DecodeRowWithMissing(k2, raw2)
+	if err != nil || len(missing2) != 0 || vals2[2].AsInt64() != 100 {
+		t.Fatalf("row 2 after buildAgain Generated = (vals=%v missing=%v err=%v), want g=100", vals2, missing2, err)
+	}
+	// Finish Generated job before next column job.
+	tasksGen, _ := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
+	outGen, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasksGen[0], mustSingleDDLJob(t, coord, jidGen).Record.Owner, 1024, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coord.FinalizeDDLJob(t.Context(), jidGen, defGen.ID, outGen.(ChunkAdvanced).ProcessedRows); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subcase 2: AllocAuto callback in buildAgain + 0x04 counter persistence.
+	txAuto, reqAuto := stageInsertReq(3, 30)
+	resAuto, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE ba_t ADD COLUMN seq INT64 AUTO_INCREMENT",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jidAuto, _ := ids.ParseJobID(resAuto.JobID)
+	prAuto, err := coord.PromoteDDLJob(t.Context(), jidAuto, mustTable(t, l, "ba_t").ID, catalog.StageDeleteOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuiltAuto, err := l.buildAgain(t.Context(), txAuto, reqAuto, prAuto.CatalogVersion)
+	if err != nil {
+		t.Fatalf("buildAgain AllocAuto: %v", err)
+	}
+	if len(rebuiltAuto.Marks) == 0 {
+		t.Fatalf("buildAgain AllocAuto produced no Marks (0x04 counter not persisted)")
+	}
+	ansAuto, err := l.adj.Commit(t.Context(), rebuiltAuto)
+	if err != nil || ansAuto.Kind != commitrequest.Committed {
+		t.Fatalf("commit rebuiltAuto = (%+v, %v), want Committed", ansAuto, err)
+	}
+	l.adj.Release(ansAuto.Ticket)
+	if err := l.applied(t.Context(), ansAuto.Ticket); err != nil {
+		t.Fatal(err)
+	}
+	defAuto := mustTable(t, l, "ba_t")
+	ctAuto := codec.Prepare(catalog.TableRef{Def: defAuto, Name: "public.ba_t"})
+	k3, raw3, found3 := qpRawRow(t, l, "ba_t", []types.Value{types.Int64Value(3)})
+	if !found3 {
+		t.Fatal("row 3 missing after buildAgain AllocAuto")
+	}
+	vals3, _, missing3, err := ctAuto.DecodeRowWithMissing(k3, raw3)
+	if err != nil || len(missing3) != 0 || vals3[3].AsInt64() != 1 {
+		t.Fatalf("row 3 after buildAgain AllocAuto = (vals=%v missing=%v err=%v), want seq=1", vals3, missing3, err)
+	}
+	// Verify persisted 0x04 AutoIncrementKey counter in storage view.
+	mk, err := rowwrite.Counter(ctAuto, defAuto.Columns[3], vals3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapAuto, err := l.confirmedSnapshot(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counterRaw, counterFound, err := snapAuto.Get(mk.Key)
+	_ = snapAuto.Close()
+	if err != nil || !counterFound || len(counterRaw) == 0 {
+		t.Fatalf("persisted 0x04 AutoIncrementKey missing after buildAgain AllocAuto: found=%v len=%d err=%v", counterFound, len(counterRaw), err)
+	}
+	tasksAuto, _ := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
+	outAuto, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasksAuto[0], mustSingleDDLJob(t, coord, jidAuto).Record.Owner, 1024, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coord.FinalizeDDLJob(t.Context(), jidAuto, defAuto.ID, outAuto.(ChunkAdvanced).ProcessedRows); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO ba_t (id, x) VALUES (4, 40)"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := qpQueryInt64Pairs(t, l, tenant.Key{}, "SELECT id, seq FROM ba_t WHERE id IN (3, 4) ORDER BY id"); !slices.Equal(got, [][2]int64{{3, 1}, {4, 4}}) {
+		t.Fatalf("ba_t (id, seq) after finalize + insert = %v, want [{3 1} {4 4}]", got)
+	}
+
+	// Subcase 3: Nominal DEFAULT callback in buildAgain (F2: bind.ColumnDefault receives catalog.Reader).
+	txDef, reqDef := stageInsertReq(5, 50)
+	resDef, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE ba_t ADD COLUMN u ba_uid DEFAULT CAST(uuidv7() AS ba_uid)",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jidDef, _ := ids.ParseJobID(resDef.JobID)
+	prDef, err := coord.PromoteDDLJob(t.Context(), jidDef, mustTable(t, l, "ba_t").ID, catalog.StageDeleteOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuiltDef, err := l.buildAgain(t.Context(), txDef, reqDef, prDef.CatalogVersion)
+	if err != nil {
+		t.Fatalf("buildAgain nominal DEFAULT: %v", err)
+	}
+	ansDef, err := l.adj.Commit(t.Context(), rebuiltDef)
+	if err != nil || ansDef.Kind != commitrequest.Committed {
+		t.Fatalf("commit rebuiltDef = (%+v, %v), want Committed", ansDef, err)
+	}
+	l.adj.Release(ansDef.Ticket)
+	if err := l.applied(t.Context(), ansDef.Ticket); err != nil {
+		t.Fatal(err)
+	}
+	defFinal := mustTable(t, l, "ba_t")
+	ctFinal := codec.Prepare(catalog.TableRef{Def: defFinal, Name: "public.ba_t"})
+	k5, raw5, found5 := qpRawRow(t, l, "ba_t", []types.Value{types.Int64Value(5)})
+	if !found5 {
+		t.Fatal("row 5 missing after buildAgain nominal DEFAULT")
+	}
+	vals5, _, missing5, err := ctFinal.DecodeRowWithMissing(k5, raw5)
+	if err != nil || len(missing5) != 0 || vals5[4].IsNull() {
+		t.Fatalf("row 5 after buildAgain nominal DEFAULT = (vals=%v missing=%v err=%v), want non-NULL u", vals5, missing5, err)
+	}
+}
+
+func TestWriteOnlyNoopUpdateAndUpsertChangedCount(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l,
+		step("CREATE TABLE noop_d (id INT64, x INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE noop_g (id INT64, x INT64, PRIMARY KEY (id))"),
+	)
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO noop_d (id, x) VALUES (1, 2), (2, 2), (3, 2)"),
+		step("INSERT INTO noop_g (id, x) VALUES (1, 2), (2, 2)"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	coord := NewJobCoordinator(l)
+
+	// 1. StageWriteOnly volatile DEFAULT: no-op UPDATE and DO UPDATE report changed_count == 0
+	// while still filling the hidden column in KV Store.
+	resD, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE noop_d ADD COLUMN u UUID DEFAULT uuidv7()",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jidD, _ := ids.ParseJobID(resD.JobID)
+	uColID := mustTable(t, l, "noop_d").MaxColumnID
+	if _, err := coord.PromoteDDLJob(t.Context(), jidD, mustTable(t, l, "noop_d").ID, catalog.StageDeleteOnly); err != nil {
+		t.Fatal(err)
+	}
+	rsU, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("UPDATE noop_d SET x = 2 WHERE id = 1"),
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := rsU[0].MatchedCount.Get(); m != 1 {
+		t.Fatalf("no-op UPDATE MatchedCount = %d, want 1", m)
+	}
+	if c, _ := rsU[0].ChangedCount.Get(); c != 0 {
+		t.Fatalf("no-op UPDATE ChangedCount = %d, want 0", c)
+	}
+	rsUp, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO noop_d (id, x) VALUES (2, 2) ON CONFLICT (id) DO UPDATE SET x = excluded.x"),
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := rsUp[0].MatchedCount.Get(); m != 1 {
+		t.Fatalf("no-op DO UPDATE MatchedCount = %d, want 1", m)
+	}
+	if c, _ := rsUp[0].ChangedCount.Get(); c != 0 {
+		t.Fatalf("no-op DO UPDATE ChangedCount = %d, want 0", c)
+	}
+	defD := mustTable(t, l, "noop_d")
+	ctD := codec.Prepare(catalog.TableRef{Def: defD, Name: "public.noop_d"})
+	for _, id := range []int64{1, 2} {
+		k, raw, ok := qpRawRow(t, l, "noop_d", []types.Value{types.Int64Value(id)})
+		if !ok {
+			t.Fatalf("noop_d row %d missing", id)
+		}
+		vals, _, missing, derr := ctD.DecodeRowWithMissing(k, raw)
+		if derr != nil || slices.Contains(missing, uColID) || vals[2].IsNull() {
+			t.Fatalf("noop_d row %d hidden DEFAULT not filled: vals=%v missing=%v err=%v", id, vals, missing, derr)
+		}
+	}
+	rsChg, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("UPDATE noop_d SET x = 9 WHERE id = 3"),
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := rsChg[0].ChangedCount.Get(); c != 1 {
+		t.Fatalf("changing UPDATE ChangedCount = %d, want 1", c)
+	}
+	if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+resD.JobID+"'", nil, internalcap.MintLoopbackJob()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. StageWriteOnly GENERATED STORED: no-op UPDATE and DO UPDATE report changed_count == 0
+	// while still filling the hidden generated column in KV Store.
+	resG, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE noop_g ADD COLUMN g INT64 AS (x * 10) STORED",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jidG, _ := ids.ParseJobID(resG.JobID)
+	gColID := mustTable(t, l, "noop_g").MaxColumnID
+	if _, err := coord.PromoteDDLJob(t.Context(), jidG, mustTable(t, l, "noop_g").ID, catalog.StageDeleteOnly); err != nil {
+		t.Fatal(err)
+	}
+	rsUG, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("UPDATE noop_g SET x = 2 WHERE id = 1"),
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := rsUG[0].ChangedCount.Get(); c != 0 {
+		t.Fatalf("no-op UPDATE (generated) ChangedCount = %d, want 0", c)
+	}
+	rsUpG, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO noop_g (id, x) VALUES (2, 2) ON CONFLICT (id) DO UPDATE SET x = excluded.x"),
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := rsUpG[0].ChangedCount.Get(); c != 0 {
+		t.Fatalf("no-op DO UPDATE (generated) ChangedCount = %d, want 0", c)
+	}
+	defG := mustTable(t, l, "noop_g")
+	ctG := codec.Prepare(catalog.TableRef{Def: defG, Name: "public.noop_g"})
+	for _, id := range []int64{1, 2} {
+		k, raw, ok := qpRawRow(t, l, "noop_g", []types.Value{types.Int64Value(id)})
+		if !ok {
+			t.Fatalf("noop_g row %d missing", id)
+		}
+		vals, _, missing, derr := ctG.DecodeRowWithMissing(k, raw)
+		if derr != nil || slices.Contains(missing, gColID) || vals[2].AsInt64() != 20 {
+			t.Fatalf("noop_g row %d hidden GENERATED not filled: vals=%v missing=%v err=%v", id, vals, missing, derr)
+		}
+	}
+}
+
+func TestOnlineAddLinkEnforcedTenantCompositeAndRevokeAbort(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l,
+		step("CREATE TENANT TYPE tk AS STRING"),
+		step("CREATE SCHEMA sp"),
+		step("CREATE SCHEMA sc"),
+		step("CREATE TABLE sp.tp (tn tk, a INT64, b INT64, code STRING, PRIMARY KEY (a, b), UNIQUE (b, code)) TENANT KEY (tn)"),
+		step("CREATE TABLE sc.tc (tn tk, id INT64, pa Nullable(INT64), pb Nullable(INT64), pcode Nullable(STRING), PRIMARY KEY (id), INDEX (pa), INDEX (pb), INDEX (pcode)) TENANT KEY (tn)"),
+		step("CREATE ROLE mgr2"),
+		step("GRANT ALTER ON SCHEMA sp TO mgr2"),
+		step("GRANT ALTER ON SCHEMA sc TO mgr2"),
+	)
+	ttID := mustTable(t, l, "tp").TenantType
+	alpha, err := tenant.Parse(ttID, "alpha", "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	beta, err := tenant.Parse(ttID, "beta", "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed matching parent keys ONLY in tenant beta.
+	if _, err := l.ExecuteTx(t.Context(), beta, []Step{
+		step("INSERT INTO sp.tp (a, b, code) VALUES (2, 1, 'uq')"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Child in tenant alpha references (pa=1, pb=2, pcode='uq') matching (b=1, a=2) and (code='uq', b=1)
+	// ONLY in tenant beta, plus partial-NULL rows (id=2, id=3) skipped under MATCH SIMPLE.
+	if _, err := l.ExecuteTx(t.Context(), alpha, []Step{
+		step("INSERT INTO sc.tc (id, pa, pb, pcode) VALUES (1, 1, 2, 'uq'), (2, 999, NULL, NULL), (3, NULL, 999, 'missing')"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, lp := mintNamedToken(t, l, "mgr2", "tok_mgr2", 77)
+	jobCap, err := auth.AuthorizeJob(lp, tenant.Key{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord := NewJobCoordinator(l)
+	runChunk := func(jid ids.JobID) (ChunkOutcome, PendingDDLTask, MetaDDLJob) {
+		t.Helper()
+		job := mustSingleDDLJob(t, coord, jid)
+		def := mustTable(t, l, "tc")
+		hdr, ok := def.PendingHeader(jid)
+		if !ok {
+			t.Fatalf("missing PendingHeader on sc.tc for %s", jid)
+		}
+		task := PendingDDLTask{
+			TableID:      def.ID,
+			TenantTypeID: ttID,
+			JobID:        jid,
+			Target:       ValidateLinkTarget{LinkID: def.MaxLinkID},
+			Expected:     hdr,
+		}
+		out, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, task, job.Record.Owner, 1024, false)
+		if err != nil {
+			t.Fatalf("ExecuteDDLChunk(%s): %v", jid, err)
+		}
+		return out, task, job
+	}
+
+	// 1. Cross-tenant PK link with reordered target columns (b, a) must fail REFERENCE_VIOLATION.
+	resPKBad, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE sc.tc ADD LINK lp (pa, pb) TO sp.tp (b, a) ENFORCED",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jidPKBad, _ := ids.ParseJobID(resPKBad.JobID)
+	outPKBad, _, jobPKBad := runChunk(jidPKBad)
+	cfPKBad, ok := outPKBad.(ChunkFailed)
+	if !ok || cfPKBad.Reason != reasons.ReferenceViolation {
+		t.Fatalf("cross-tenant PK link = %#v, want ChunkFailed(REFERENCE_VIOLATION)", outPKBad)
+	}
+	if _, err := coord.FailDDLJob(t.Context(), jidPKBad, jobPKBad.Spec.TableID, cfPKBad.Reason, cfPKBad.Message); err != nil {
+		t.Fatal(err)
+	}
+	if len(mustTable(t, l, "tp").IncomingTableLinks) != 0 || len(mustTable(t, l, "tc").Links) != 0 {
+		t.Fatalf("abort did not clean both sides after cross-tenant PK failure")
+	}
+
+	// 2. Cross-tenant composite UNIQUE link with reordered target columns (code, b) must fail REFERENCE_VIOLATION.
+	resUQBad, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE sc.tc ADD LINK luq (pcode, pa) TO sp.tp (code, b) ENFORCED",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jidUQBad, _ := ids.ParseJobID(resUQBad.JobID)
+	outUQBad, _, jobUQBad := runChunk(jidUQBad)
+	cfUQBad, ok := outUQBad.(ChunkFailed)
+	if !ok || cfUQBad.Reason != reasons.ReferenceViolation {
+		t.Fatalf("cross-tenant UNIQUE link = %#v, want ChunkFailed(REFERENCE_VIOLATION)", outUQBad)
+	}
+	if _, err := coord.FailDDLJob(t.Context(), jidUQBad, jobUQBad.Spec.TableID, cfUQBad.Reason, cfUQBad.Message); err != nil {
+		t.Fatal(err)
+	}
+	if len(mustTable(t, l, "tp").IncomingTableLinks) != 0 || len(mustTable(t, l, "tc").Links) != 0 {
+		t.Fatalf("abort did not clean both sides after cross-tenant UNIQUE failure")
+	}
+
+	// 3. Seed matching parent in tenant alpha; both reordered PK and UNIQUE links succeed,
+	// skipping partial-NULL row 2 under MATCH SIMPLE.
+	if _, err := l.ExecuteTx(t.Context(), alpha, []Step{
+		step("INSERT INTO sp.tp (a, b, code) VALUES (2, 1, 'uq')"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{
+		"START JOB ALTER TABLE sc.tc ADD LINK lp (pa, pb) TO sp.tp (b, a) ENFORCED",
+		"START JOB ALTER TABLE sc.tc ADD LINK luq (pcode, pa) TO sp.tp (code, b) ENFORCED",
+	} {
+		res, _, err := l.StartJob(t.Context(), StartJobRequest{SQL: sql, Cap: internalcap.MintLoopbackJob()}, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		jid, _ := ids.ParseJobID(res.JobID)
+		out, _, job := runChunk(jid)
+		adv, ok := out.(ChunkAdvanced)
+		if !ok || !adv.Done {
+			t.Fatalf("%s chunk = %#v, want Done ChunkAdvanced", sql, out)
+		}
+		if _, err := coord.FinalizeDDLJob(t.Context(), jid, job.Spec.TableID, adv.ProcessedRows); err != nil {
+			t.Fatalf("%s finalize: %v", sql, err)
+		}
+	}
+
+	// 4. Mid-job cross-schema ALTER revocation exercised through ExecuteDDLChunk -> ChunkFailed(PERMISSION_DENIED) -> FailDDLJob.
+	resPriv, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE sc.tc ADD LINK lp2 (pa, pb) TO sp.tp (b, a) ENFORCED",
+		Cap: jobCap,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jidPriv, _ := ids.ParseJobID(resPriv.JobID)
+	batch(t, l, step("REVOKE ALTER ON SCHEMA sp FROM mgr2"))
+	outPriv, _, jobPriv := runChunk(jidPriv)
+	cfPriv, ok := outPriv.(ChunkFailed)
+	if !ok || cfPriv.Reason != reasons.PermissionDenied {
+		t.Fatalf("revoked target schema ExecuteDDLChunk = %#v, want ChunkFailed(PERMISSION_DENIED)", outPriv)
+	}
+	if _, err := coord.FailDDLJob(t.Context(), jidPriv, jobPriv.Spec.TableID, cfPriv.Reason, cfPriv.Message); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(mustTable(t, l, "tp").IncomingTableLinks); got != 2 {
+		t.Fatalf("sp.tp IncomingTableLinks after revoke abort = %d, want 2", got)
+	}
+	if got := len(mustTable(t, l, "tc").Links); got != 2 {
+		t.Fatalf("sc.tc Links after revoke abort = %d, want 2", got)
 	}
 }

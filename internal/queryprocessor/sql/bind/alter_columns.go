@@ -140,7 +140,11 @@ func (b alterBinder) reaches(from, to catalog.ObjectID) (bool, error) {
 			return false, err
 		}
 		for _, l := range def.Links {
-			if isMandatoryLink(&def.ColumnSchema, l) {
+			mand, err := isMandatoryLink(def, l)
+			if err != nil {
+				return false, err
+			}
+			if mand {
 				next = append(next, l.TargetTable)
 			}
 		}
@@ -149,19 +153,23 @@ func (b alterBinder) reaches(from, to catalog.ObjectID) (bool, error) {
 }
 
 // isMandatoryLink reports whether l is ENFORCED and every constituent column
-// of l on def is non-Nullable: only such links make a cycle in which no row
-// could be inserted first.
-func isMandatoryLink(def *catalog.ColumnSchema, l catalog.Link) bool {
-	if !l.Enforced {
-		return false
+// of l on def has a non-Nullable effective write type (including pending
+// StageWriteOnly SET NOT NULL and tenant-type conversions): only such links
+// make a cycle in which no row could be inserted first.
+func isMandatoryLink(def *catalog.Table, l catalog.Link) (bool, error) {
+	if !l.Enforced || len(l.Columns) == 0 {
+		return false, nil
 	}
 	for _, cid := range l.Columns {
-		pos, found := def.ColumnIndex(cid)
-		if !found || def.Columns[pos].Type.Nullable() {
-			return false
+		wt, err := catalog.WriteColumnType(def, cid)
+		if err != nil {
+			return false, err
+		}
+		if wt.Nullable() {
+			return false, nil
 		}
 	}
-	return len(l.Columns) > 0
+	return true, nil
 }
 
 // readTable returns the definition of the table id, which a definition
@@ -224,12 +232,35 @@ func (b alterBinder) eventPeer(a *alteration, id catalog.ObjectID, name string) 
 	return e, nil
 }
 
-// columnOf returns the position of the column name in def, the columns of
-// the object full, whose name has its namespace, or OBJECT_NOT_FOUND.
+// columnOf returns the position of the StagePublic column name in def, the
+// columns of the object full, whose name has its namespace, or
+// OBJECT_NOT_FOUND.
 func columnOf(def *catalog.ColumnSchema, name *syntax.Ident, full string) (catalog.ColPos, error) {
 	pos, found := def.ColumnIndexByName(name.Name)
-	if !found {
+	if !found || def.Columns[pos].Stage != catalog.StagePublic {
 		return 0, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(full), dberr.IdentOf(name)))
+	}
+	return pos, nil
+}
+
+// alterColumnOf resolves name as a StagePublic column of a. On a table, a
+// non-StagePublic column owned by an active PendingDDL job fails with
+// JOB_IN_PROGRESS; any other missing or non-StagePublic column fails with
+// OBJECT_NOT_FOUND.
+func alterColumnOf(a *alteration, name *syntax.Ident, what dberr.Msg) (catalog.ColPos, error) {
+	def := a.def.columns()
+	pos, found := def.ColumnIndexByName(name.Name)
+	if !found {
+		return 0, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(a.full), dberr.IdentOf(name)))
+	}
+	col := def.Columns[pos]
+	if col.Stage != catalog.StagePublic {
+		if t, isTable := a.old.table(); isTable {
+			if err := checkPendingColumnAlter(t, a.full, col.ID, what); err != nil {
+				return 0, err
+			}
+		}
+		return 0, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(a.full), dberr.IdentOf(name)))
 	}
 	return pos, nil
 }
@@ -255,7 +286,7 @@ func dependentsExist(column dberr.Ident, full string, objectType bindObjectType,
 // again.
 func (b alterBinder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error {
 	def, full := a.def.columns(), a.full
-	pos, err := columnOf(def, s.Column, full)
+	pos, err := alterColumnOf(a, s.Column, dberr.Sprintf("DROP COLUMN %s", dberr.IdentOf(s.Column)))
 	if err != nil {
 		return err
 	}
@@ -390,7 +421,7 @@ func (b alterBinder) renameTable(s *syntax.SchemaAlteration, a *alteration) erro
 // name of the link, write the new name too.
 func (b alterBinder) renameColumn(s *syntax.SchemaAlteration, a *alteration) error {
 	def, full := a.def.columns(), a.full
-	pos, err := columnOf(def, s.Column, full)
+	pos, err := alterColumnOf(a, s.Column, dberr.Sprintf("RENAME COLUMN %s", dberr.IdentOf(s.Column)))
 	if err != nil {
 		return err
 	}
@@ -441,7 +472,11 @@ func (b alterBinder) renameColumn(s *syntax.SchemaAlteration, a *alteration) err
 // passes the checks of CREATE TABLE.
 func (b alterBinder) alterDefault(s *syntax.SchemaAlteration, a *alteration) error {
 	def, full := a.def.columns(), a.full
-	pos, err := columnOf(def, s.Column, full)
+	what := dberr.Sprintf("SET DEFAULT on column %s", dberr.IdentOf(s.Column))
+	if s.Action == syntax.AlterDropDefault {
+		what = dberr.Sprintf("DROP DEFAULT on column %s", dberr.IdentOf(s.Column))
+	}
+	pos, err := alterColumnOf(a, s.Column, what)
 	if err != nil {
 		return err
 	}
@@ -490,7 +525,7 @@ func dropIndex(s *syntax.SchemaAlteration, a *alteration) error {
 		return err
 	}
 	i := -1
-	if pos, found := def.ColumnIndexByName(s.Column.Name); found {
+	if pos, found := def.ColumnIndexByName(s.Column.Name); found && def.Columns[pos].Stage == catalog.StagePublic {
 		colID := def.Columns[pos].ID
 		if err := checkPendingIndexDrop(def, a.full, colID); err != nil {
 			return err

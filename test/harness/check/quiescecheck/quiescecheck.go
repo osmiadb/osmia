@@ -8,9 +8,11 @@ package quiescecheck
 
 import (
 	"bytes"
+	"maps"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
@@ -30,14 +32,35 @@ const (
 	SceneBackgroundPaused     = "background_paused"
 	SceneBackgroundResumed    = "background_resumed"
 	SceneBackgroundQuiesceCLI = "background_quiesce_flag"
+	SceneJobPauseChecked      = "job_pause_quiesce_checked"
 )
 
-// SceneNames lists the OP-4 scenes tracked by quiescecheck.
+// SceneNames lists the OP-4 background pause/resume scenes required by the
+// quiesce fault suite. SceneJobPauseChecked is recorded whenever an active job
+// is checked across PAUSE BACKGROUND.
 var SceneNames = []string{
 	SceneBackgroundPaused,
 	SceneBackgroundResumed,
 	SceneBackgroundQuiesceCLI,
 }
+
+// EntryOrigin classifies who initiated a committed WAL entry for OP-4 checks.
+type EntryOrigin uint8
+
+const (
+	// OriginAutonomous marks an autonomous background entry (Deliver, Expire,
+	// ScheduleFire, OutboxDeliver, JobStageAdvance, JobBackfillChunk,
+	// JobProgressCleanup, JobRetentionGC, or PAUSE BACKGROUND control write).
+	OriginAutonomous EntryOrigin = iota
+	// OriginClient marks a client-initiated batch, StartJob, ControlJob, or
+	// DROP CASCADE entry.
+	OriginClient
+	// OriginCatalogSync marks a Data Shard catalog-sync entry.
+	OriginCatalogSync
+	// OriginPreStartFixup marks a restore/clone pre-start fixup entry that is
+	// permitted to flip RUNNING 0x06 records to PAUSED alongside control_state.
+	OriginPreStartFixup
+)
 
 type receiptKey struct {
 	eventID [16]byte
@@ -62,6 +85,8 @@ type Checker struct {
 	prevDelivering map[receiptKey]bool
 	activeToken    map[evConsumerKey]uint64
 	lastSched      map[ids.ObjectID]streamkey.ScheduleState
+	lastJobs       map[ids.JobID]jobfmt.JobRecord
+	lastTables     map[ids.ObjectID]*catalog.Table
 	settles        map[receiptKey][]*settleEntry
 	clientPauseBG  int
 }
@@ -104,6 +129,8 @@ func NewChecker(consumes []history.ConsumeRecord) *Checker {
 		prevDelivering: map[receiptKey]bool{},
 		activeToken:    map[evConsumerKey]uint64{},
 		lastSched:      map[ids.ObjectID]streamkey.ScheduleState{},
+		lastJobs:       map[ids.JobID]jobfmt.JobRecord{},
+		lastTables:     map[ids.ObjectID]*catalog.Table{},
 		settles:        settles,
 		clientPauseBG:  pauseBG,
 	}
@@ -153,11 +180,13 @@ func isTickLeftUpdate(prev streamkey.ScheduleState, hasPrev bool, next streamkey
 	return !next.HasLastScheduled && next.SkippedMissedCount == 0 && next.SkippedStillRunningCount == 0
 }
 
-// Apply inspects one committed entry on shard. clientOp is true when the entry
-// belongs to a recorded client batch or interactive transaction. isSync is true
-// when the entry is a Data Shard catalog-sync entry.
-func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn logentry.LSN, e logentry.Entry, clientOp, isSync bool) error {
-	nextPaused := c.paused[shard]
+// Apply inspects one committed entry on shard under origin.
+func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn logentry.LSN, e logentry.Entry, origin EntryOrigin) error {
+	clientOp := origin == OriginClient
+	isSync := origin == OriginCatalogSync
+	preStartFixup := origin == OriginPreStartFixup
+	prevPaused := c.paused[shard]
+	nextPaused := prevPaused
 	hasControl := false
 	for _, m := range e.Mutations {
 		switch m := m.(type) {
@@ -177,7 +206,7 @@ func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn log
 	}
 	if hasControl {
 		switch {
-		case !c.paused[shard] && nextPaused:
+		case !prevPaused && nextPaused:
 			if findings != nil {
 				findings.RecordScene(SceneBackgroundPaused, 1)
 			}
@@ -188,13 +217,109 @@ func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn log
 					findings.RecordScene(SceneBackgroundQuiesceCLI, 1)
 				}
 			}
-		case c.paused[shard] && !nextPaused:
+		case prevPaused && !nextPaused:
 			if findings != nil {
 				findings.RecordScene(SceneBackgroundResumed, 1)
 			}
 		}
 	}
 	c.paused[shard] = nextPaused
+
+	// Track job (0x06), job_progress (0x27), and PendingDDL (0x08) mutations.
+	jobPuts := map[ids.JobID]jobfmt.JobRecord{}
+	var jobDels []ids.JobID
+	tablePuts := map[ids.ObjectID]*catalog.Table{}
+	var jobChunkPut bool
+	var jobProgressDel bool
+	for _, m := range e.Mutations {
+		switch mm := m.(type) {
+		case logentry.TablePut:
+			switch {
+			case bytes.HasPrefix(mm.Key, keys.Job.Tag()):
+				if jid, derr := keyspace.DecodeJobKey(mm.Key); derr == nil {
+					if rec, rerr := jobfmt.DecodeJobRecord(mm.Value); rerr == nil {
+						jobPuts[jid] = rec
+					}
+				}
+			case bytes.HasPrefix(mm.Key, keys.JobProgress.Tag()):
+				jobChunkPut = true
+			case bytes.HasPrefix(mm.Key, keys.Descriptor.Tag()):
+				if oid, derr := catalog.DecodeDescriptorKey(mm.Key); derr == nil {
+					if desc, rerr := catalog.DecodeDescriptor(oid, mm.Value); rerr == nil {
+						if tbl, ok := desc.(*catalog.Table); ok {
+							tablePuts[oid] = tbl
+						}
+					}
+				}
+			}
+		case logentry.TableDelete:
+			switch {
+			case bytes.HasPrefix(mm.Key, keys.Job.Tag()):
+				if jid, derr := keyspace.DecodeJobKey(mm.Key); derr == nil {
+					delete(jobPuts, jid)
+					jobDels = append(jobDels, jid)
+				}
+			case bytes.HasPrefix(mm.Key, keys.JobProgress.Tag()):
+				jobProgressDel = true
+			}
+		}
+	}
+	enteringPause := hasControl && !prevPaused && nextPaused
+	sortedJobPuts := slices.SortedFunc(maps.Keys(jobPuts), func(a, b ids.JobID) int { return a.Compare(b) })
+	sortedTablePuts := slices.Sorted(maps.Keys(tablePuts))
+	if origin == OriginAutonomous && (enteringPause || nextPaused) {
+		if findings != nil {
+			for _, jid := range sortedJobPuts {
+				next := jobPuts[jid]
+				prev, hadPrev := c.lastJobs[jid]
+				if hadPrev && prev.State() == jobfmt.JobStateRunning && next.State() == jobfmt.JobStatePaused {
+					findings.AddViolation("OP-4", "shard %s LSN %d flipped RUNNING job %s to PAUSED on PAUSE BACKGROUND", shard, lsn, jid)
+					continue
+				}
+				if nextPaused && (!hadPrev || next.State() != prev.State() || next.ProcessedRows > prev.ProcessedRows) {
+					findings.AddViolation("OP-4", "shard %s LSN %d committed JobStageAdvance for job %s while background_paused is true", shard, lsn, jid)
+				}
+			}
+			if nextPaused {
+				if jobChunkPut {
+					findings.AddViolation("OP-4", "shard %s LSN %d committed JobBackfillChunk while background_paused is true", shard, lsn)
+				}
+				if jobProgressDel {
+					findings.AddViolation("OP-4", "shard %s LSN %d committed JobProgressCleanup while background_paused is true", shard, lsn)
+				}
+				if len(jobDels) > 0 {
+					findings.AddViolation("OP-4", "shard %s LSN %d committed JobRetentionGC while background_paused is true", shard, lsn)
+				}
+				for _, oid := range sortedTablePuts {
+					if pendingDDLChanged(c.lastTables[oid], tablePuts[oid]) {
+						findings.AddViolation("OP-4", "shard %s LSN %d committed JobStageAdvance on table %d while background_paused is true", shard, lsn, oid)
+					}
+				}
+			}
+		}
+	}
+	if enteringPause && !preStartFixup && findings != nil {
+		for _, jid := range slices.SortedFunc(maps.Keys(c.lastJobs), func(a, b ids.JobID) int { return a.Compare(b) }) {
+			if c.lastJobs[jid].State() != jobfmt.JobStateRunning {
+				continue
+			}
+			if next, updated := jobPuts[jid]; !updated || next.State() == jobfmt.JobStateRunning {
+				findings.RecordScene(SceneJobPauseChecked, 1)
+				break
+			}
+		}
+	}
+	defer func() {
+		for _, jid := range jobDels {
+			delete(c.lastJobs, jid)
+		}
+		for _, jid := range sortedJobPuts {
+			c.lastJobs[jid] = jobPuts[jid]
+		}
+		for _, oid := range sortedTablePuts {
+			c.lastTables[oid] = tablePuts[oid]
+		}
+	}()
 
 	type schedPutRec struct {
 		id    ids.ObjectID
@@ -443,4 +568,21 @@ func (c *Checker) Apply(findings *checkcore.Findings, shard ids.ShardID, lsn log
 		delete(c.lastSched, id)
 	}
 	return nil
+}
+
+func pendingDDLChanged(prev, next *catalog.Table) bool {
+	if prev == nil {
+		return next != nil && len(next.PendingDDL) > 0
+	}
+	if len(prev.PendingDDL) != len(next.PendingDDL) {
+		return true
+	}
+	for _, np := range next.PendingDDL {
+		nh := np.DDLHeader()
+		ph, ok := prev.PendingHeader(nh.JobID)
+		if !ok || ph != nh {
+			return true
+		}
+	}
+	return false
 }

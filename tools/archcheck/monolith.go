@@ -42,7 +42,7 @@ var legacyFileLOC = map[string]int{
 	"test/rangegen/shadow_exec.go":                      3046,
 	"test/harness/sqlmodel/eval.go":                     1519,
 	"test/harness/sqlmodel/modelbind.go":                1316,
-	"test/harness/sqlmodel/modeleval.go":                1658,
+	"test/harness/sqlmodel/modeleval.go":                1559,
 	"test/harness/sqlmodel/unparse.go":                  1232,
 }
 

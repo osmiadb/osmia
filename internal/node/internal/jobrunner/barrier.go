@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 type activeChunk struct {
@@ -148,6 +149,9 @@ func (r *Runner) AwaitStopBarrier(ctx context.Context, target queryprocessor.Sto
 		for _, sid := range r.dataShardIDs {
 			r.WakeShard(sid, true)
 		}
+	}
+	if testport.Enabled {
+		testport.Scene(testport.JobStopBarrierAcked)
 	}
 	return nil
 }

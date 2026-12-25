@@ -28,7 +28,7 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 		}
 		return background.Next{After: retryInterval}, nil
 	}
-	if paused {
+	if paused && (!testport.Enabled || !testport.Defect(testport.DefectJobRunsWhileBackgroundPaused)) {
 		return background.Next{}, nil
 	}
 	jobs, err := cfg.ListActiveMetaDDLJobs(ctx)
@@ -140,6 +140,9 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 					allDone = false
 					r.WakeShard(sid, false)
 				}
+			}
+			if !allDone && testport.Enabled && testport.Defect(testport.DefectJobPromotesPublicBeforeBackfill) {
+				allDone = true
 			}
 			if !allDone {
 				if totalProcessed > rec.ProcessedRows && !cfg.IsDiskFull() {

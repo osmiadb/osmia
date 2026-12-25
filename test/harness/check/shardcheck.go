@@ -128,7 +128,7 @@ func MergeShardLayers(byShard map[ids.ShardID]history.Model) (history.Model, []h
 	if hasMeta {
 		for _, k := range slices.Sorted(maps.Keys(meta.Tables)) {
 			kb := []byte(k)
-			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || bytes.HasPrefix(kb, keys.IdempotencyKey.Tag()) {
+			if IsCatalogKey(kb) || bytes.HasPrefix(kb, keys.ShardMap.Tag()) || bytes.HasPrefix(kb, keys.IdempotencyKey.Tag()) || bytes.HasPrefix(kb, keys.Job.Tag()) {
 				out.Tables[k] = meta.Tables[k]
 			}
 		}

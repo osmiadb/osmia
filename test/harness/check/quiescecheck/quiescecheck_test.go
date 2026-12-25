@@ -1,9 +1,11 @@
 package quiescecheck
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
@@ -12,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/workload"
@@ -113,10 +116,10 @@ func TestQuiesceCheckCatchesAllAutonomousEntryTypes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var findings checkcore.Findings
 			c := NewChecker(nil)
-			if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), false, true); err != nil {
+			if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), OriginCatalogSync); err != nil {
 				t.Fatal(err)
 			}
-			if err := c.Apply(&findings, shardmap.GlobalID, 2, tc.entry, false, false); err != nil {
+			if err := c.Apply(&findings, shardmap.GlobalID, 2, tc.entry, OriginAutonomous); err != nil {
 				t.Fatal(err)
 			}
 			vs := findings.Violations()
@@ -166,28 +169,28 @@ func TestQuiesceCheckAllowsValidSettlementsExtendAndNonAutonomousWork(t *testing
 	var findings checkcore.Findings
 	// Deliver before pause.
 	deliver := logentry.Entry{Mutations: []logentry.Mutation{inflightPut(t, cid, evID, tok, consumerkey.StateDelivering)}}
-	if err := c.Apply(&findings, shardmap.GlobalID, 1, deliver, false, false); err != nil {
+	if err := c.Apply(&findings, shardmap.GlobalID, 1, deliver, OriginAutonomous); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), false, true); err != nil {
+	if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), OriginCatalogSync); err != nil {
 		t.Fatal(err)
 	}
 	// Recorded Extend keeps the same (evID, token).
-	if err := c.Apply(&findings, shardmap.GlobalID, 3, deliver, false, false); err != nil {
+	if err := c.Apply(&findings, shardmap.GlobalID, 3, deliver, OriginAutonomous); err != nil {
 		t.Fatal(err)
 	}
 	// Recorded lone NAK transitioning to retry waiting is allowed.
 	nak := logentry.Entry{Mutations: []logentry.Mutation{inflightPut(t, cid, evID, tok, consumerkey.StateRetryWaiting)}}
-	if err := c.Apply(&findings, shardmap.GlobalID, 4, nak, false, false); err != nil {
+	if err := c.Apply(&findings, shardmap.GlobalID, 4, nak, OriginAutonomous); err != nil {
 		t.Fatal(err)
 	}
 	// Physical retirement (StreamDelete) and catalog-changing ScheduleLiquidate are allowed.
 	retire := logentry.Entry{Mutations: []logentry.Mutation{logentry.StreamDelete{Stream: 1, Erase: true}}}
-	if err := c.Apply(&findings, shardmap.GlobalID, 5, retire, false, false); err != nil {
+	if err := c.Apply(&findings, shardmap.GlobalID, 5, retire, OriginAutonomous); err != nil {
 		t.Fatal(err)
 	}
 	liq := logentry.Entry{CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: streamkey.ScheduleStateKey(5), Value: streamkey.EncodeScheduleState(streamkey.ScheduleState{})}}}
-	if err := c.Apply(&findings, shardmap.GlobalID, 6, liq, false, true); err != nil {
+	if err := c.Apply(&findings, shardmap.GlobalID, 6, liq, OriginCatalogSync); err != nil {
 		t.Fatal(err)
 	}
 	// Client operation is allowed.
@@ -196,7 +199,7 @@ func TestQuiesceCheckAllowsValidSettlementsExtendAndNonAutonomousWork(t *testing
 		t.Fatal(err)
 	}
 	clientTick := logentry.Entry{Mutations: []logentry.Mutation{logentry.StreamAppend{Stream: 5, Events: [][]byte{tickBytes}}}}
-	if err := c.Apply(&findings, shardmap.GlobalID, 7, clientTick, true, false); err != nil {
+	if err := c.Apply(&findings, shardmap.GlobalID, 7, clientTick, OriginClient); err != nil {
 		t.Fatal(err)
 	}
 	// InboxDedup cutoff (DROP OUTBOX) and outbox retirement delete are allowed.
@@ -212,14 +215,14 @@ func TestQuiesceCheckAllowsValidSettlementsExtendAndNonAutonomousWork(t *testing
 		logentry.TablePut{Key: cutoffKey, Value: []byte{}},
 		logentry.TableDelete{Key: dedupKey},
 	}}
-	if err := c.Apply(&findings, shardmap.GlobalID, 8, outboxMaint, false, false); err != nil {
+	if err := c.Apply(&findings, shardmap.GlobalID, 8, outboxMaint, OriginAutonomous); err != nil {
 		t.Fatal(err)
 	}
 	// Resume records scene and re-allows autonomous work.
-	if err := c.Apply(&findings, shardmap.GlobalID, 9, pauseEntry(t, false), false, true); err != nil {
+	if err := c.Apply(&findings, shardmap.GlobalID, 9, pauseEntry(t, false), OriginCatalogSync); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Apply(&findings, shardmap.GlobalID, 10, logentry.Entry{Mutations: []logentry.Mutation{inflightPut(t, cid, [16]byte{5}, 99, consumerkey.StateDelivering)}}, false, false); err != nil {
+	if err := c.Apply(&findings, shardmap.GlobalID, 10, logentry.Entry{Mutations: []logentry.Mutation{inflightPut(t, cid, [16]byte{5}, 99, consumerkey.StateDelivering)}}, OriginAutonomous); err != nil {
 		t.Fatal(err)
 	}
 	if vs := findings.Violations(); len(vs) > 0 {
@@ -284,16 +287,16 @@ func TestQuiesceCheckAllowsValidAckTickLeftAndTermIntoFullDLQ(t *testing.T) {
 		if err := c.Apply(&findings, shardmap.GlobalID, 1, logentry.Entry{Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: streamkey.ScheduleStateKey(sid), Value: streamkey.EncodeScheduleState(prior)},
 			inflightPut(t, sid, evID, tok, consumerkey.StateDelivering),
-		}}, false, false); err != nil {
+		}}, OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), false, true); err != nil {
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), OriginCatalogSync); err != nil {
 			t.Fatal(err)
 		}
 		if err := c.Apply(&findings, shardmap.GlobalID, 3, logentry.Entry{Mutations: []logentry.Mutation{
 			inflightDel(t, sid, evID),
 			logentry.TablePut{Key: streamkey.ScheduleStateKey(sid), Value: streamkey.EncodeScheduleState(cleared)},
-		}}, false, false); err != nil {
+		}}, OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
 		if vs := findings.Violations(); len(vs) > 0 {
@@ -304,7 +307,7 @@ func TestQuiesceCheckAllowsValidAckTickLeftAndTermIntoFullDLQ(t *testing.T) {
 		advanced.LastScheduledMicros = 110
 		if err := c.Apply(&findings, shardmap.GlobalID, 4, logentry.Entry{Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: streamkey.ScheduleStateKey(sid), Value: streamkey.EncodeScheduleState(advanced)},
-		}}, false, false); err != nil {
+		}}, OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
 		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
@@ -337,17 +340,17 @@ func TestQuiesceCheckAllowsValidAckTickLeftAndTermIntoFullDLQ(t *testing.T) {
 		var findings checkcore.Findings
 		if err := c.Apply(&findings, shardmap.GlobalID, 1, logentry.Entry{Mutations: []logentry.Mutation{
 			inflightPut(t, cid, evID, tok, consumerkey.StateDelivering),
-		}}, false, false); err != nil {
+		}}, OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), false, true); err != nil {
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), OriginCatalogSync); err != nil {
 			t.Fatal(err)
 		}
 		if err := c.Apply(&findings, shardmap.GlobalID, 3, logentry.Entry{Mutations: []logentry.Mutation{
 			inflightDel(t, cid, evID),
 			logentry.TablePut{Key: dlqNew, Value: []byte{}},
 			logentry.TableDelete{Key: dlqOld},
-		}}, false, false); err != nil {
+		}}, OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
 		if vs := findings.Violations(); len(vs) > 0 {
@@ -356,7 +359,7 @@ func TestQuiesceCheckAllowsValidAckTickLeftAndTermIntoFullDLQ(t *testing.T) {
 		// Unrelated DLQ eviction with no settlement must still report OP-4.
 		if err := c.Apply(&findings, shardmap.GlobalID, 4, logentry.Entry{Mutations: []logentry.Mutation{
 			logentry.TableDelete{Key: dlqNew},
-		}}, false, false); err != nil {
+		}}, OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
 		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
@@ -383,16 +386,16 @@ func TestQuiesceCheckAllowsValidAckTickLeftAndTermIntoFullDLQ(t *testing.T) {
 		var findings checkcore.Findings
 		if err := c.Apply(&findings, shardmap.GlobalID, 1, logentry.Entry{Mutations: []logentry.Mutation{
 			inflightPut(t, cid, evID, tok, consumerkey.StateDelivering),
-		}}, false, false); err != nil {
+		}}, OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), false, true); err != nil {
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), OriginCatalogSync); err != nil {
 			t.Fatal(err)
 		}
 		if err := c.Apply(&findings, shardmap.GlobalID, 3, logentry.Entry{Mutations: []logentry.Mutation{
 			inflightDel(t, cid, evID),
 			logentry.TableDelete{Key: dlqKey},
-		}}, false, false); err != nil {
+		}}, OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
 		if vs := findings.Violations(); len(vs) > 0 {
@@ -417,12 +420,12 @@ func TestQuiesceCheckFiltersFailedSettlementsMatchesActionAndConsumesOnce(t *tes
 			},
 		}})
 		var findings checkcore.Findings
-		if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), false, true); err != nil {
+		if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), OriginCatalogSync); err != nil {
 			t.Fatal(err)
 		}
 		if err := c.Apply(&findings, shardmap.GlobalID, 2, logentry.Entry{Mutations: []logentry.Mutation{
 			inflightPut(t, cid, evID, tok, consumerkey.StateRetryWaiting),
-		}}, false, false); err != nil {
+		}}, OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
 		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
@@ -440,12 +443,12 @@ func TestQuiesceCheckFiltersFailedSettlementsMatchesActionAndConsumesOnce(t *tes
 			},
 		}})
 		var findings checkcore.Findings
-		if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), false, true); err != nil {
+		if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), OriginCatalogSync); err != nil {
 			t.Fatal(err)
 		}
 		if err := c.Apply(&findings, shardmap.GlobalID, 2, logentry.Entry{Mutations: []logentry.Mutation{
 			inflightPut(t, cid, evID, tok, consumerkey.StateRetryWaiting),
-		}}, false, false); err != nil {
+		}}, OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
 		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
@@ -463,12 +466,12 @@ func TestQuiesceCheckFiltersFailedSettlementsMatchesActionAndConsumesOnce(t *tes
 			},
 		}})
 		var findings checkcore.Findings
-		if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), false, true); err != nil {
+		if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), OriginCatalogSync); err != nil {
 			t.Fatal(err)
 		}
 		if err := c.Apply(&findings, shardmap.GlobalID, 2, logentry.Entry{Mutations: []logentry.Mutation{
 			inflightPut(t, cid, evID, tok, consumerkey.StateRetryWaiting),
-		}}, false, false); err != nil {
+		}}, OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
 		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
@@ -486,17 +489,17 @@ func TestQuiesceCheckFiltersFailedSettlementsMatchesActionAndConsumesOnce(t *tes
 			},
 		}})
 		var findings checkcore.Findings
-		if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), false, true); err != nil {
+		if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), OriginCatalogSync); err != nil {
 			t.Fatal(err)
 		}
 		entry := logentry.Entry{Mutations: []logentry.Mutation{inflightPut(t, cid, evID, tok, consumerkey.StateRetryWaiting)}}
-		if err := c.Apply(&findings, shardmap.GlobalID, 2, entry, false, false); err != nil {
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, entry, OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
 		if vs := findings.Violations(); len(vs) != 0 {
 			t.Fatalf("first matching NAK violations = %+v, want none", vs)
 		}
-		if err := c.Apply(&findings, shardmap.GlobalID, 3, entry, false, false); err != nil {
+		if err := c.Apply(&findings, shardmap.GlobalID, 3, entry, OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
 		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
@@ -513,17 +516,17 @@ func TestQuiesceCheckFiltersFailedSettlementsMatchesActionAndConsumesOnce(t *tes
 			},
 		}})
 		var findings checkcore.Findings
-		if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), false, true); err != nil {
+		if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), OriginCatalogSync); err != nil {
 			t.Fatal(err)
 		}
 		entry := logentry.Entry{Mutations: []logentry.Mutation{inflightPut(t, cid, evID, tok, consumerkey.StateRetryWaiting)}}
-		if err := c.Apply(&findings, shardmap.GlobalID, 2, entry, false, false); err != nil {
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, entry, OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
 		if vs := findings.Violations(); len(vs) != 0 {
 			t.Fatalf("unknown NAK first transition violations = %+v, want none", vs)
 		}
-		if err := c.Apply(&findings, shardmap.GlobalID, 3, entry, false, false); err != nil {
+		if err := c.Apply(&findings, shardmap.GlobalID, 3, entry, OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
 		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
@@ -535,13 +538,13 @@ func TestQuiesceCheckFiltersFailedSettlementsMatchesActionAndConsumesOnce(t *tes
 		c := NewChecker(nil)
 		var findings checkcore.Findings
 		deliver := logentry.Entry{Mutations: []logentry.Mutation{inflightPut(t, cid, evID, tok, consumerkey.StateDelivering)}}
-		if err := c.Apply(&findings, shardmap.GlobalID, 1, deliver, false, false); err != nil {
+		if err := c.Apply(&findings, shardmap.GlobalID, 1, deliver, OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), false, true); err != nil {
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), OriginCatalogSync); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.Apply(&findings, shardmap.GlobalID, 3, deliver, false, false); err != nil {
+		if err := c.Apply(&findings, shardmap.GlobalID, 3, deliver, OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
 		if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
@@ -565,7 +568,7 @@ func TestQuiesceCheckRecordsEveryScene(t *testing.T) {
 			Outcome: history.Fail,
 		},
 	}})
-	if err := cCLI.Apply(&quiesceFindings, shardmap.MetaID, 1, pauseEntry(t, true), false, false); err != nil {
+	if err := cCLI.Apply(&quiesceFindings, shardmap.MetaID, 1, pauseEntry(t, true), OriginAutonomous); err != nil {
 		t.Fatal(err)
 	}
 	s := quiesceFindings.Scenes()
@@ -575,7 +578,7 @@ func TestQuiesceCheckRecordsEveryScene(t *testing.T) {
 	seen[SceneBackgroundPaused] = true
 	seen[SceneBackgroundQuiesceCLI] = true
 
-	if err := cCLI.Apply(&quiesceFindings, shardmap.MetaID, 2, pauseEntry(t, false), false, false); err != nil {
+	if err := cCLI.Apply(&quiesceFindings, shardmap.MetaID, 2, pauseEntry(t, false), OriginAutonomous); err != nil {
 		t.Fatal(err)
 	}
 	if got := quiesceFindings.Scenes()[SceneBackgroundResumed]; got != 1 {
@@ -595,7 +598,7 @@ func TestQuiesceCheckRecordsEveryScene(t *testing.T) {
 			Changed: true,
 		},
 	}})
-	if err := cRPC.Apply(&rpcFindings, shardmap.MetaID, 1, pauseEntry(t, true), false, false); err != nil {
+	if err := cRPC.Apply(&rpcFindings, shardmap.MetaID, 1, pauseEntry(t, true), OriginAutonomous); err != nil {
 		t.Fatal(err)
 	}
 	sRPC := rpcFindings.Scenes()
@@ -606,14 +609,31 @@ func TestQuiesceCheckRecordsEveryScene(t *testing.T) {
 	// Absent pause records no scenes.
 	var emptyFindings checkcore.Findings
 	cNone := NewChecker(nil)
-	if err := cNone.Apply(&emptyFindings, shardmap.MetaID, 1, pauseEntry(t, false), false, false); err != nil {
+	if err := cNone.Apply(&emptyFindings, shardmap.MetaID, 1, pauseEntry(t, false), OriginAutonomous); err != nil {
 		t.Fatal(err)
 	}
 	if got := emptyFindings.Scenes(); len(got) != 0 {
 		t.Fatalf("unpaused scenes = %+v, want empty", got)
 	}
 
-	for _, name := range SceneNames {
+	jid, _ := ids.ParseJobID("019512ef-0000-7000-8000-000000000499")
+	var jobFindings checkcore.Findings
+	cJob := NewChecker([]history.ConsumeRecord{{
+		Kind: history.ConsumeControl,
+		Control: &history.ControlRecord{
+			Action:  "PAUSE",
+			Kind:    workload.KindBackground,
+			Outcome: history.OK,
+			Changed: true,
+		},
+	}})
+	_ = cJob.Apply(&jobFindings, shardmap.MetaID, 1, testJobEntry(t, jid, jobfmt.StatusRunning{}, 0), OriginClient)
+	_ = cJob.Apply(&jobFindings, shardmap.MetaID, 2, pauseEntry(t, true), OriginAutonomous)
+	for name := range jobFindings.Scenes() {
+		seen[name] = true
+	}
+
+	for _, name := range append(append([]string(nil), SceneNames...), SceneJobPauseChecked) {
 		if !seen[name] {
 			t.Errorf("SceneNames entry %q was not exercised", name)
 		}
@@ -634,7 +654,7 @@ func TestQuiesceCheckBackgroundQuiesceFlagCounting(t *testing.T) {
 		}})
 		shards := append([]ids.ShardID{shardmap.MetaID, shardmap.GlobalID}, shardmap.DefaultDataShardIDs()...)
 		for i, sid := range shards {
-			if err := c.Apply(&findings, sid, logentry.LSN(i+1), pauseEntry(t, true), false, sid != shardmap.MetaID); err != nil {
+			if err := c.Apply(&findings, sid, logentry.LSN(i+1), pauseEntry(t, true), sidOrigin(sid)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -658,10 +678,10 @@ func TestQuiesceCheckBackgroundQuiesceFlagCounting(t *testing.T) {
 				Changed: false,
 			},
 		}})
-		if err := c.Apply(&findings, shardmap.MetaID, 1, pauseEntry(t, true), false, false); err != nil {
+		if err := c.Apply(&findings, shardmap.MetaID, 1, pauseEntry(t, true), OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), false, true); err != nil {
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), OriginCatalogSync); err != nil {
 			t.Fatal(err)
 		}
 		s := findings.Scenes()
@@ -680,10 +700,10 @@ func TestQuiesceCheckBackgroundQuiesceFlagCounting(t *testing.T) {
 				Outcome: history.Unknown,
 			},
 		}})
-		if err := c.Apply(&findings, shardmap.MetaID, 1, pauseEntry(t, true), false, false); err != nil {
+		if err := c.Apply(&findings, shardmap.MetaID, 1, pauseEntry(t, true), OriginAutonomous); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), false, true); err != nil {
+		if err := c.Apply(&findings, shardmap.GlobalID, 2, pauseEntry(t, true), OriginCatalogSync); err != nil {
 			t.Fatal(err)
 		}
 		s := findings.Scenes()
@@ -698,23 +718,187 @@ func TestQuiesceCheckUsesIsSyncNotCatalogVersion(t *testing.T) {
 	cid := ids.ObjectID(10)
 	var findings checkcore.Findings
 	c := NewChecker(nil)
-	if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), false, true); err != nil {
+	if err := c.Apply(&findings, shardmap.GlobalID, 1, pauseEntry(t, true), OriginCatalogSync); err != nil {
 		t.Fatal(err)
 	}
 	stamped := logentry.Entry{
 		CatalogVersion: 1,
 		Mutations:      []logentry.Mutation{inflightPut(t, cid, evID, 55, consumerkey.StateDelivering)},
 	}
-	if err := c.Apply(&findings, shardmap.GlobalID, 2, stamped, false, true); err != nil {
+	if err := c.Apply(&findings, shardmap.GlobalID, 2, stamped, OriginCatalogSync); err != nil {
 		t.Fatal(err)
 	}
 	if vs := findings.Violations(); len(vs) != 0 {
 		t.Fatalf("sync entry violations = %+v, want none", vs)
 	}
-	if err := c.Apply(&findings, shardmap.GlobalID, 3, stamped, false, false); err != nil {
+	if err := c.Apply(&findings, shardmap.GlobalID, 3, stamped, OriginAutonomous); err != nil {
 		t.Fatal(err)
 	}
 	if vs := findings.Violations(); len(vs) != 1 || vs[0].Invariant != "OP-4" {
 		t.Fatalf("non-sync stamped entry violations = %+v, want 1 OP-4", vs)
+	}
+}
+
+func sidOrigin(sid ids.ShardID) EntryOrigin {
+	if sid == shardmap.MetaID {
+		return OriginAutonomous
+	}
+	return OriginCatalogSync
+}
+
+func testJobEntry(t *testing.T, jid ids.JobID, status jobfmt.JobStatus, processed uint64) logentry.Entry {
+	t.Helper()
+	raw, err := jobfmt.EncodeJobRecord(jobfmt.JobRecord{
+		ID:            jid,
+		Statement:     "START JOB ALTER TABLE t ADD INDEX (k)",
+		Status:        status,
+		ProcessedRows: processed,
+		StartedAt:     10,
+		StopSeq:       0,
+		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+		Spec:          jobfmt.DDLJobSpec{NamespaceID: catalog.PublicID, TableID: 5, CatalogVersion: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return logentry.Entry{Mutations: []logentry.Mutation{logentry.TablePut{Key: keyspace.JobKey(jid), Value: raw}}}
+}
+
+func TestQuiesceCheckJobOperationsAndPauseBackground(t *testing.T) {
+	jid, _ := ids.ParseJobID("019512ef-0000-7000-8000-000000000401")
+	tbl := &catalog.Table{
+		ID:              5,
+		KeyVersion:      catalog.KeyVersion1,
+		MaxColumnID:     2,
+		MaxConstraintID: 1,
+		Columns: []catalog.Column{
+			{ID: 1, Name: "id", Type: types.Of(types.Int64)},
+			{ID: 2, Name: "k", Type: types.Of(types.Int64)},
+		},
+		PrimaryKey: catalog.PrimaryKey{ID: 1, Name: "pk", Columns: []catalog.ColumnID{1}},
+	}
+	delOnly, err := catalog.BeginOnlineDDL(tbl, jid, catalog.StartAddIndex{Column: 2, KeyVersion: catalog.NewEntryKeyVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wo, err := catalog.PromoteToWriteOnly(delOnly, jid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	woRaw, err := catalog.EncodeDescriptor(wo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	progRaw, err := jobfmt.EncodeJobProgress(jobfmt.JobProgress{
+		JobID:         jid,
+		StopSeq:       0,
+		ProcessedRows: 1,
+		Cursor:        jobfmt.CursorAfterRow{TenantID: opt.None[string](), PrimaryKey: []byte{1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Clean: RUNNING job survives PAUSE BACKGROUND without flipping to PAUSED,
+	// client ControlJob and catsync are allowed during pause, autonomous chunk
+	// before pause and after resume are allowed.
+	var f checkcore.Findings
+	c := NewChecker([]history.ConsumeRecord{{
+		Kind: history.ConsumeControl,
+		Control: &history.ControlRecord{
+			Action:  "PAUSE",
+			Kind:    workload.KindBackground,
+			Outcome: history.OK,
+			Changed: true,
+		},
+	}})
+	if err := c.Apply(&f, shardmap.MetaID, 1, testJobEntry(t, jid, jobfmt.StatusRunning{}, 0), OriginClient); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Apply(&f, shardmap.MetaID, 2, pauseEntry(t, true), OriginAutonomous); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Apply(&f, shardmap.MetaID, 3, testJobEntry(t, jid, jobfmt.StatusPaused{}, 0), OriginClient); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Apply(&f, shardmap.GlobalID, 4, pauseEntry(t, true), OriginCatalogSync); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Apply(&f, shardmap.GlobalID, 5, logentry.Entry{Mutations: []logentry.Mutation{
+		logentry.TablePut{Key: catalog.DescriptorKey(5), Value: woRaw},
+	}}, OriginCatalogSync); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Apply(&f, shardmap.MetaID, 6, pauseEntry(t, false), OriginAutonomous); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Apply(&f, shardmap.GlobalID, 7, pauseEntry(t, false), OriginCatalogSync); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Apply(&f, shardmap.GlobalID, 8, logentry.Entry{Mutations: []logentry.Mutation{
+		logentry.TablePut{Key: keyspace.JobProgressKey(0, 0, jid), Value: progRaw},
+	}}, OriginAutonomous); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Violations()) != 0 {
+		t.Fatalf("clean job pause violations = %+v, want none", f.Violations())
+	}
+	if f.Scenes()[SceneJobPauseChecked] != 1 {
+		t.Fatalf("%s = %d, want 1", SceneJobPauseChecked, f.Scenes()[SceneJobPauseChecked])
+	}
+
+	// Autonomous job backfill chunk while paused -> OP-4.
+	var fChunk checkcore.Findings
+	cChunk := NewChecker(nil)
+	_ = cChunk.Apply(&fChunk, shardmap.GlobalID, 1, pauseEntry(t, true), OriginCatalogSync)
+	_ = cChunk.Apply(&fChunk, shardmap.GlobalID, 2, logentry.Entry{Mutations: []logentry.Mutation{
+		logentry.TablePut{Key: keyspace.JobProgressKey(0, 0, jid), Value: progRaw},
+	}}, OriginAutonomous)
+	if len(fChunk.Violations()) != 1 || fChunk.Violations()[0].Invariant != "OP-4" {
+		t.Fatalf("chunk while paused violations = %+v, want 1 OP-4", fChunk.Violations())
+	}
+
+	// Autonomous job stage advance (0x08 PendingDDL change and 0x06 SUCCEEDED) while paused -> OP-4.
+	var fStage checkcore.Findings
+	cStage := NewChecker(nil)
+	_ = cStage.Apply(&fStage, shardmap.MetaID, 1, testJobEntry(t, jid, jobfmt.StatusRunning{}, 0), OriginClient)
+	_ = cStage.Apply(&fStage, shardmap.MetaID, 2, pauseEntry(t, true), OriginAutonomous)
+	_ = cStage.Apply(&fStage, shardmap.MetaID, 3, logentry.Entry{Mutations: []logentry.Mutation{
+		logentry.TablePut{Key: catalog.DescriptorKey(5), Value: woRaw},
+		testJobEntry(t, jid, jobfmt.StatusSucceeded{FinishedAt: 50}, 1).Mutations[0],
+	}}, OriginAutonomous)
+	if len(fStage.Violations()) < 2 || fStage.Violations()[0].Invariant != "OP-4" {
+		t.Fatalf("stage advance while paused violations = %+v, want OP-4", fStage.Violations())
+	}
+
+	// PAUSE BACKGROUND flipping RUNNING 0x06 to PAUSED -> OP-4.
+	var fFlip checkcore.Findings
+	cFlip := NewChecker(nil)
+	_ = cFlip.Apply(&fFlip, shardmap.MetaID, 1, testJobEntry(t, jid, jobfmt.StatusRunning{}, 0), OriginClient)
+	pausedAndJob := append(pauseEntry(t, true).Mutations, testJobEntry(t, jid, jobfmt.StatusPaused{}, 0).Mutations...)
+	_ = cFlip.Apply(&fFlip, shardmap.MetaID, 2, logentry.Entry{Mutations: pausedAndJob}, OriginAutonomous)
+	if len(fFlip.Violations()) != 1 || fFlip.Violations()[0].Invariant != "OP-4" || !strings.Contains(fFlip.Violations()[0].Message, "flipped RUNNING job") {
+		t.Fatalf("RUNNING->PAUSED on PAUSE BACKGROUND violations = %+v, want 1 OP-4 flipped RUNNING job", fFlip.Violations())
+	}
+
+	// ApplyPreStartFixup flipping RUNNING 0x06 to PAUSED -> allowed!
+	var fFix checkcore.Findings
+	cFix := NewChecker(nil)
+	_ = cFix.Apply(&fFix, shardmap.MetaID, 1, testJobEntry(t, jid, jobfmt.StatusRunning{}, 0), OriginClient)
+	_ = cFix.Apply(&fFix, shardmap.MetaID, 2, logentry.Entry{Mutations: pausedAndJob}, OriginPreStartFixup)
+	if len(fFix.Violations()) != 0 {
+		t.Fatalf("OriginPreStartFixup violations = %+v, want none", fFix.Violations())
+	}
+
+	// Autonomous orphan 0x27 delete and 0x06 retention GC while paused -> OP-4.
+	var fGC checkcore.Findings
+	cGC := NewChecker(nil)
+	_ = cGC.Apply(&fGC, shardmap.MetaID, 1, pauseEntry(t, true), OriginAutonomous)
+	_ = cGC.Apply(&fGC, shardmap.MetaID, 2, logentry.Entry{Mutations: []logentry.Mutation{
+		logentry.TableDelete{Key: keyspace.JobProgressKey(0, 0, jid)},
+		logentry.TableDelete{Key: keyspace.JobKey(jid)},
+	}}, OriginAutonomous)
+	if len(fGC.Violations()) != 2 {
+		t.Fatalf("GC/cleanup while paused violations = %+v, want 2 OP-4", fGC.Violations())
 	}
 }

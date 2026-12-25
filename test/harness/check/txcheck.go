@@ -415,7 +415,21 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		}); err != nil {
 			return err
 		}
-		return c.applyQuiesce(cm.LSN, e, false, true)
+		return c.applyQuiesce(cm.LSN, e, quiescecheck.OriginCatalogSync)
+	}
+	stmts := c.probes.Statements()
+	markers := d.Markers
+	var (
+		jobCommit  txmodel.JobCommit
+		isJobEntry bool
+		isJobChunk bool
+	)
+	if len(markers) == 0 {
+		if jc, ok := txmodel.ClassifyJobCommit(c.model, c.shardAt(cm.LSN), e.LeaderTime, ch); ok {
+			jobCommit = jc
+			isJobEntry = true
+			_, isJobChunk = jc.(txmodel.JobBackfillChunkCommit)
+		}
 	}
 	gen := tablecheck.GenRows(c.modelView(), func(yield func(*catalog.Table, []history.Value) bool) {
 		for _, k := range slices.Sorted(maps.Keys(ch.Stored)) {
@@ -425,7 +439,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		}
 	})
 	c.tables.RecordGenRows(cm.LSN, gen)
-	for _, v := range txmodel.EntryRowViolations(cm.LSN, ch) {
+	for _, v := range txmodel.EntryRowViolationsWithModel(c.model, cm.LSN, ch) {
 		c.findings.AddRawViolation(v)
 	}
 	for _, key := range ch.Orphans {
@@ -436,10 +450,16 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		c.findings.AddRawViolation(txmodel.StateViolation("the committed entry at LSN %d writes the row %x of the table %d, which has no descriptor", cm.LSN, key, id))
 	}
 	var numbers map[string][]history.Value
-	markers := d.Markers
-	if len(markers) == 1 {
+	switch {
+	case len(markers) == 1:
 		var err error
 		if numbers, err = txmodel.RecordNumbers(c.model, ch); err != nil {
+			return fmt.Errorf("the committed entry at LSN %d: %w", cm.LSN, err)
+		}
+		c.tables.RecordNumbers(cm.LSN, numbers)
+	case isJobChunk:
+		var err error
+		if numbers, err = txmodel.RecordChunkNumbers(c.model, ch); err != nil {
 			return fmt.Errorf("the committed entry at LSN %d: %w", cm.LSN, err)
 		}
 		c.tables.RecordNumbers(cm.LSN, numbers)
@@ -458,7 +478,6 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		},
 		Entries: ch.Entries,
 	})
-	stmts := c.probes.Statements()
 	// batch is the operation of the batch of the entry, or -1.
 	batch := -1
 	switch {
@@ -516,8 +535,15 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 			return err
 		}
 	default:
+		if isJobEntry {
+			txmodel.CheckJobCommit(c.model, c.shardAt(cm.LSN), jobCommit, ch, c.findings.AddViolation)
+			break
+		}
 		if names := ch.TableEffects(); len(names) > 0 {
 			c.findings.AddViolation("TX-2", "the committed entry at LSN %d has no marker, and changes the tables %v, which only a batch changes", cm.LSN, names)
+		}
+		if len(ch.Jobs) > 0 || len(ch.JobProgress) > 0 || len(ch.Tables) > 0 {
+			c.findings.AddViolation("TX-2", "the committed entry at LSN %d has no marker, and has unclassified job (%d), job_progress (%d), or table descriptor (%d) mutations", cm.LSN, len(ch.Jobs), len(ch.JobProgress), len(ch.Tables))
 		}
 		if len(ch.Auth) > 0 {
 			if c.layout == sqlmodel.AuthTenantLayout() && !c.authBootstrapped && isBootstrapAdminAuth(ch.Auth) {
@@ -573,7 +599,11 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		return err
 	}
 	c.fences.Apply(c.historyIndex(), c.idem.Index(), &c.findings, cm.LSN, batch, ch.Fences, ch.Ranges)
-	if err := c.applyQuiesce(cm.LSN, e, batch >= 0, false); err != nil {
+	qOrigin := quiescecheck.OriginAutonomous
+	if batch >= 0 || (isJobEntry && jobCommit.IsClientOp()) {
+		qOrigin = quiescecheck.OriginClient
+	}
+	if err := c.applyQuiesce(cm.LSN, e, qOrigin); err != nil {
 		return err
 	}
 	if c.outbox != nil {
@@ -595,7 +625,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 	if err != nil {
 		return err
 	}
-	if err := c.model.Apply(cm.LSN, ch, eventRenames); err != nil {
+	if err := c.model.ApplyOnShard(c.shardAt(cm.LSN), cm.LSN, ch, eventRenames); err != nil {
 		return err
 	}
 	if len(numbers) > 0 && txmodel.EqualNumbers(c.model, numbers) {
@@ -604,12 +634,21 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 	return nil
 }
 
-func (c *TxChecker) applyQuiesce(lsn logentry.LSN, e logentry.Entry, clientOp, isSync bool) error {
+// shardAt returns the shard of the commit at lsn, or none in a history of one
+// log.
+func (c *TxChecker) shardAt(lsn logentry.LSN) opt.Val[ids.ShardID] {
+	if sid, ok := c.shardOf[lsn]; ok {
+		return opt.Some(sid)
+	}
+	return opt.None[ids.ShardID]()
+}
+
+func (c *TxChecker) applyQuiesce(lsn logentry.LSN, e logentry.Entry, origin quiescecheck.EntryOrigin) error {
 	shard := c.shardOf[lsn]
 	if shard == "" {
 		shard = shardmap.GlobalID
 	}
-	return c.quiesce.Apply(&c.findings, shard, lsn, e, clientOp, isSync)
+	return c.quiesce.Apply(&c.findings, shard, lsn, e, origin)
 }
 
 func entryControlState(e logentry.Entry) (opt.Val[catalog.ControlState], error) {

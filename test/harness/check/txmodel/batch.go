@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
@@ -175,6 +176,9 @@ type BatchRun struct {
 	wrong []string
 	// ids gives the values of NOW() and uuidv7() of the batch.
 	ids sqlmodel.Volatile
+	// leaderTime holds the entry leader commit time when known (for validating
+	// DEFAULT NOW() upper bounds).
+	leaderTime time.Time
 	// fails holds the reasons of the errors that the statements that ran
 	// can end with, and that the batch did not end with.
 	fails sqlmodel.Failures
@@ -262,6 +266,7 @@ func NewBatchRun(cfg BatchRunConfig) *BatchRun {
 		jobs:             newJobExpect(),
 		wrong:            nil,
 		ids:              ids,
+		leaderTime:       time.Time{},
 		fails:            0,
 		numbers:          numbers,
 		counters:         map[string]bool{},
@@ -491,10 +496,20 @@ func (b *BatchRun) eventNames(name string, s syntax.Statement, params []history.
 	return b.missingName(b.Catalog(), s, params)
 }
 
+// SetLeaderTime records the entry's leader commit time for DEFAULT NOW()
+// validation.
+func (b *BatchRun) SetLeaderTime(t time.Time) { b.leaderTime = t }
+
 // txn returns the transaction of the model of the batch.
 func (b *BatchRun) txn() *sqlmodel.Tx {
 	if b.tx == nil {
-		b.tx = sqlmodel.NewTx(b, b.tenant, b.model.layout, sqlmodel.TxOptions{Volatile: b.ids, Number: b.number, Unused: b.unused})
+		b.tx = sqlmodel.NewTx(b, b.tenant, b.model.layout, sqlmodel.TxOptions{
+			Volatile:        b.ids,
+			Number:          b.number,
+			Unused:          b.unused,
+			MissingColumn:   b.missingColumn,
+			DefaultVolatile: b.defaultVolatile,
+		})
 	}
 	return b.tx
 }

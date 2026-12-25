@@ -9,9 +9,11 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -33,10 +35,21 @@ type Model struct {
 	types     map[catalog.ObjectID]*catalog.NominalType
 	typeNames map[string]catalog.ObjectID
 	// rows holds the rows of each table, by their keys in the Table / State
-	// layer, and keys holds the key of each row of a table by the text of
-	// the key of the row.
-	rows map[catalog.ObjectID]map[string]StoredRow
-	keys map[catalog.ObjectID]map[string]string
+	// layer, rawRows holds the latest raw row bytes for field-presence checks
+	// during BackfillColumn verification, and keys holds the key of each row
+	// of a table by the text of the key of the row.
+	rows    map[catalog.ObjectID]map[string]StoredRow
+	rawRows map[catalog.ObjectID]map[string][]byte
+	keys    map[catalog.ObjectID]map[string]string
+	// jobRecords tracks the latest committed Meta job record (0x06) by job ID.
+	jobRecords map[ids.JobID]jobfmt.JobRecord
+	// jobProgress tracks the latest committed Data Shard 0x27 job_progress by
+	// shard and raw key.
+	jobProgress map[shardProgressKey]appliedProgress
+	// jobSince holds the LSN that registered each job, and rowSince the LSN
+	// that inserted each row of rows.
+	jobSince map[ids.JobID]logentry.LSN
+	rowSince map[catalog.ObjectID]map[string]logentry.LSN
 	// versions holds the states of each name, in LSN order, after each
 	// commit that changed it. Before its first version, a name has no
 	// table.
@@ -48,7 +61,13 @@ type Model struct {
 	// bound a statement against (catalogAt).
 	catalogs map[logentry.LSN]*sqlmodel.Catalog
 	// fwdChunks holds the committed 0x00 forward bitmap chunk bytes by raw key.
-	fwdChunks map[string][]byte
+	// revEntries holds 0x01 reverse bitmap entry bytes, uniqueEntries holds
+	// live 0x03 unique entry keys, and rowIDMaps holds live 0x19 row_id_map
+	// values (primary key bytes).
+	fwdChunks     map[string][]byte
+	revEntries    map[string][]byte
+	uniqueEntries map[string]bool
+	rowIDMaps     map[string][]byte
 	// streams holds the object ID of each Stream and Queue name of the
 	// namespace public, streamDefs holds the latest committed Stream
 	// descriptor, and queues holds the latest committed Queue descriptor.
@@ -153,34 +172,42 @@ func (v *TableVersion) rowsOf(layout sqlmodel.TenantLayout, tn string) []sqlmode
 // NewModel returns an empty Model under layout.
 func NewModel(layout sqlmodel.TenantLayout) *Model {
 	return &Model{
-		layout:       layout,
-		tables:       map[catalog.ObjectID]*catalog.Table{},
-		names:        map[string]catalog.ObjectID{},
-		types:        map[catalog.ObjectID]*catalog.NominalType{},
-		typeNames:    map[string]catalog.ObjectID{},
-		rows:         map[catalog.ObjectID]map[string]StoredRow{},
-		keys:         map[catalog.ObjectID]map[string]string{},
-		versions:     map[string][]*TableVersion{},
-		catalogs:     map[logentry.LSN]*sqlmodel.Catalog{},
-		fwdChunks:    map[string][]byte{},
-		streams:      map[string]catalog.ObjectID{},
-		streamDefs:   map[catalog.ObjectID]*catalog.Stream{},
-		queues:       map[catalog.ObjectID]*catalog.Queue{},
-		consumers:    map[string]catalog.ObjectID{},
-		consumerDefs: map[catalog.ObjectID]*catalog.Consumer{},
-		schedules:    map[string]catalog.ObjectID{},
-		roles:        map[string]catalog.RoleRecord{},
-		grants:       map[authGrantEntry]bool{},
-		tokens:       map[ids.ObjectID]catalog.TokenRecord{},
-		tokenIDs:     map[string]ids.ObjectID{},
-		tokenHashes:  map[[32]byte]ids.ObjectID{},
-		issuers:      map[ids.ObjectID]catalog.TokenIssuerRecord{},
-		issuerIDs:    map[string]ids.ObjectID{},
-		renames:      nil,
-		linkedTo:     map[catalog.ObjectID]map[catalog.ObjectID]bool{},
-		named:        map[catalog.ObjectID]map[string]bool{},
-		ids:          map[string]map[catalog.ObjectID]bool{},
-		cat:          sqlmodel.NewCatalog(layout),
+		layout:        layout,
+		tables:        map[catalog.ObjectID]*catalog.Table{},
+		names:         map[string]catalog.ObjectID{},
+		types:         map[catalog.ObjectID]*catalog.NominalType{},
+		typeNames:     map[string]catalog.ObjectID{},
+		rows:          map[catalog.ObjectID]map[string]StoredRow{},
+		rawRows:       map[catalog.ObjectID]map[string][]byte{},
+		keys:          map[catalog.ObjectID]map[string]string{},
+		jobRecords:    map[ids.JobID]jobfmt.JobRecord{},
+		jobProgress:   map[shardProgressKey]appliedProgress{},
+		jobSince:      map[ids.JobID]logentry.LSN{},
+		rowSince:      map[catalog.ObjectID]map[string]logentry.LSN{},
+		versions:      map[string][]*TableVersion{},
+		catalogs:      map[logentry.LSN]*sqlmodel.Catalog{},
+		fwdChunks:     map[string][]byte{},
+		revEntries:    map[string][]byte{},
+		uniqueEntries: map[string]bool{},
+		rowIDMaps:     map[string][]byte{},
+		streams:       map[string]catalog.ObjectID{},
+		streamDefs:    map[catalog.ObjectID]*catalog.Stream{},
+		queues:        map[catalog.ObjectID]*catalog.Queue{},
+		consumers:     map[string]catalog.ObjectID{},
+		consumerDefs:  map[catalog.ObjectID]*catalog.Consumer{},
+		schedules:     map[string]catalog.ObjectID{},
+		roles:         map[string]catalog.RoleRecord{},
+		grants:        map[authGrantEntry]bool{},
+		tokens:        map[ids.ObjectID]catalog.TokenRecord{},
+		tokenIDs:      map[string]ids.ObjectID{},
+		tokenHashes:   map[[32]byte]ids.ObjectID{},
+		issuers:       map[ids.ObjectID]catalog.TokenIssuerRecord{},
+		issuerIDs:     map[string]ids.ObjectID{},
+		renames:       nil,
+		linkedTo:      map[catalog.ObjectID]map[catalog.ObjectID]bool{},
+		named:         map[catalog.ObjectID]map[string]bool{},
+		ids:           map[string]map[catalog.ObjectID]bool{},
+		cat:           sqlmodel.NewCatalog(layout),
 	}
 }
 
@@ -266,6 +293,8 @@ func (m *Model) removeRow(id catalog.ObjectID, key string) {
 		return
 	}
 	delete(m.rows[id], key)
+	delete(m.rawRows[id], key)
+	delete(m.rowSince[id], key)
 	if m.keys[id][r.Key] == key {
 		delete(m.keys[id], r.Key)
 	}
@@ -799,6 +828,12 @@ func (ch *EntryChanges) HasNonConsumerUpkeepEffects() bool {
 // deletes: the entry holds one write for each key, and a write after a range
 // stays.
 func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmodel.Rename) error {
+	return m.ApplyOnShard(opt.None[ids.ShardID](), lsn, ch, eventRenames)
+}
+
+// ApplyOnShard applies ch at lsn on shard, which is missing in a history of
+// one log, to m, updating job progress keyed by shard alongside catalog, row, entry, and job record state.
+func (m *Model) ApplyOnShard(shard opt.Val[ids.ShardID], lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmodel.Rename) error {
 	m.renames = append(m.renames, eventRenames...)
 	m.renames = append(m.renames, sqlmodel.TableRenames(lsn, m.tables, m.names, ch.Deletes, ch.Names, ch.Tables)...)
 	changed := map[string]bool{}
@@ -824,6 +859,26 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 		for _, key := range slices.Sorted(maps.Keys(m.fwdChunks)) {
 			if span.Contains([]byte(key)) {
 				delete(m.fwdChunks, key)
+			}
+		}
+		for _, key := range slices.Sorted(maps.Keys(m.revEntries)) {
+			if span.Contains([]byte(key)) {
+				delete(m.revEntries, key)
+			}
+		}
+		for _, key := range slices.Sorted(maps.Keys(m.uniqueEntries)) {
+			if span.Contains([]byte(key)) {
+				delete(m.uniqueEntries, key)
+			}
+		}
+		for _, key := range slices.Sorted(maps.Keys(m.rowIDMaps)) {
+			if span.Contains([]byte(key)) {
+				delete(m.rowIDMaps, key)
+			}
+		}
+		for _, pk := range slices.SortedFunc(maps.Keys(m.jobProgress), compareShardProgressKey) {
+			if span.Contains([]byte(pk.key)) {
+				delete(m.jobProgress, pk)
 			}
 		}
 	}
@@ -930,21 +985,61 @@ func (m *Model) Apply(lsn logentry.LSN, ch *EntryChanges, eventRenames []sqlmode
 		// The model keeps a NULL in a column that does not allow NULL, and
 		// has no row at a key whose value does not decode: the check of TX-5
 		// reports both.
+		since, updated := m.rowSince[t.ID][key]
+		if !updated {
+			since = lsn
+		}
 		m.removeRow(t.ID, key)
 		if r, ok := ch.Stored[key]; ok {
 			m.PutRow(t.ID, key, r)
+			if m.rowSince[t.ID] == nil {
+				m.rowSince[t.ID] = map[string]logentry.LSN{}
+			}
+			m.rowSince[t.ID][key] = since
 		}
+		if m.rawRows[t.ID] == nil {
+			m.rawRows[t.ID] = map[string][]byte{}
+		}
+		m.rawRows[t.ID][key] = bytes.Clone(ch.Puts[key])
 		tableChanged(t.ID)
+	}
+	if err := m.applyJobMutations(lsn, ch.Jobs); err != nil {
+		return err
+	}
+	if err := m.applyJobProgressMutations(shard, lsn, ch.JobProgress); err != nil {
+		return err
 	}
 	for _, key := range slices.Sorted(maps.Keys(ch.Entries)) {
 		written := ch.Entries[key]
-		if !bytes.HasPrefix([]byte(key), keys.IndexEntry.Tag()) {
-			continue
-		}
-		if written {
-			m.fwdChunks[key] = bytes.Clone(ch.EntryValues[key])
-		} else {
-			delete(m.fwdChunks, key)
+		kb := []byte(key)
+		switch {
+		case bytes.HasPrefix(kb, keys.RowIdMap.Tag()):
+			if written {
+				m.rowIDMaps[key] = bytes.Clone(ch.EntryValues[key])
+			} else {
+				delete(m.rowIDMaps, key)
+			}
+		case bytes.HasPrefix(kb, keys.UniqueEntry.Tag()):
+			if written {
+				m.uniqueEntries[key] = true
+			} else {
+				delete(m.uniqueEntries, key)
+			}
+		case bytes.HasPrefix(kb, keys.IndexEntry.Tag()):
+			isRev := m.isReverseIndexEntryKey(kb)
+			if isRev {
+				if written {
+					m.revEntries[key] = bytes.Clone(ch.EntryValues[key])
+				} else {
+					delete(m.revEntries, key)
+				}
+			} else {
+				if written {
+					m.fwdChunks[key] = bytes.Clone(ch.EntryValues[key])
+				} else {
+					delete(m.fwdChunks, key)
+				}
+			}
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(changed)) {

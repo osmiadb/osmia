@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -243,11 +245,11 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 		pe := preps[i]
 		oldTyped, newTyped := pe.oldTyped, pe.newTyped
 		oldRawKey, newRawKey := pe.oldRawKey, pe.newRawKey
-		oldU, err := uniqueKeySet(t, oldTyped)
+		oldU, err := uniqueKeySet(t, oldTyped, true)
 		if err != nil {
 			return err
 		}
-		nextU, err := uniqueKeySet(t, newTyped)
+		nextU, err := uniqueKeySet(t, newTyped, false)
 		if err != nil {
 			return err
 		}
@@ -269,11 +271,9 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 		var newRowID uint64
 		var isTransient bool
 		if ch.New != nil {
-			if sameTen {
+			if sameTen && oldRowID != 0 {
 				newRowID = oldRowID
-				if newRowID != 0 {
-					b.expectedRowIDs[string(newRawKey)] = newRowID
-				}
+				b.expectedRowIDs[string(newRawKey)] = newRowID
 			} else {
 				_, kt, _, kerr := tablekey.DecodeTableRowPrefix(newRawKey, t.TenantTypeID())
 				if kerr == nil {
@@ -293,14 +293,15 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 			}
 		}
 		var oldBE, newBE codec.BitmapRowEntries
+		var delOnlyOld []indexBitmapEntry
 		if ch.Old != nil && oldRowID != 0 {
-			oldBE, err = rowIDEntries(tbl, oldTyped, oldRawKey, oldRowID)
+			oldBE, delOnlyOld, err = rowIDEntries(tbl, oldTyped, oldRawKey, oldRowID, true)
 			if err != nil {
 				return err
 			}
 		}
 		if ch.New != nil && newRowID != 0 {
-			newBE, err = rowIDEntries(tbl, newTyped, newRawKey, newRowID)
+			newBE, _, err = rowIDEntries(tbl, newTyped, newRawKey, newRowID, false)
 			if err != nil {
 				return err
 			}
@@ -311,7 +312,7 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 			b.entries[k] = false
 			delete(b.rowIDMapValues, k)
 		}
-		if ch.New != nil && newRowID != 0 && (ch.Old == nil || !sameTen || !bytes.Equal(oldRawKey, newRawKey)) {
+		if ch.New != nil && newRowID != 0 && (ch.Old == nil || oldRowID == 0 || !sameTen || !bytes.Equal(oldRawKey, newRawKey)) {
 			k := string(newBE.RowIDMapKey)
 			b.entries[k] = true
 			b.rowIDMapValues[k] = newBE.PKBytes
@@ -324,7 +325,7 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 				delete(b.revValues, k)
 			}
 		}
-		if ch.New != nil && newRowID != 0 && (ch.Old == nil || !sameTen) {
+		if ch.New != nil && newRowID != 0 && (ch.Old == nil || oldRowID == 0 || !sameTen) {
 			for _, rv := range newBE.Reverse {
 				k := string(rv.Key)
 				b.entries[k] = true
@@ -332,8 +333,18 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 			}
 		}
 		if sameTen && oldRowID != 0 && newRowID != 0 {
-			for j := range oldBE.Reverse {
-				if !bytes.Equal(oldBE.Reverse[j].Value, newBE.Reverse[j].Value) {
+			for _, de := range delOnlyOld {
+				k := string(de.revKey)
+				b.entries[k] = false
+				delete(b.revValues, k)
+				off := tablekey.BitmapChunkOffset(ids.RowID(oldRowID))
+				for _, fk := range de.fwdKeys {
+					b.editBitmap(string(fk), off, false, isTransient)
+				}
+			}
+			for j := range newBE.Reverse {
+				oldRev := findReverseValue(oldBE.Reverse, newBE.Reverse[j].Key)
+				if !bytes.Equal(oldRev, newBE.Reverse[j].Value) {
 					k := string(newBE.Reverse[j].Key)
 					b.entries[k] = true
 					b.revValues[k] = newBE.Reverse[j].Value
@@ -347,7 +358,7 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 				b.editBitmap(string(fk), off, false, isTransient)
 			}
 		}
-		if ch.New != nil && newRowID != 0 && (ch.Old == nil || !sameTen) {
+		if ch.New != nil && newRowID != 0 && (ch.Old == nil || oldRowID == 0 || !sameTen) {
 			off := tablekey.BitmapChunkOffset(ids.RowID(newRowID))
 			for _, fk := range newBE.ForwardKeys {
 				b.editBitmap(string(fk), off, true, isTransient)
@@ -470,8 +481,9 @@ func (b *BatchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 }
 
 // uniqueKeySet returns the unique entry keys of the row typed of t, or none
-// for a nil row.
-func uniqueKeySet(t *catalog.Table, typed []types.Value) (map[string]bool, error) {
+// for a nil row. When includeDeleteOnly is false, StageDeleteOnly unique
+// constraints are omitted (matching write maintenance).
+func uniqueKeySet(t *catalog.Table, typed []types.Value, includeDeleteOnly bool) (map[string]bool, error) {
 	out := map[string]bool{}
 	if typed == nil {
 		return out, nil
@@ -480,29 +492,184 @@ func uniqueKeySet(t *catalog.Table, typed []types.Value) (map[string]bool, error
 	if err != nil {
 		return nil, fmt.Errorf("the unique entries of a row of the table %d: %w", t.ID, err)
 	}
-	for _, k := range ks {
+	for i, k := range ks {
+		if !includeDeleteOnly && t.Uniques[i].Stage == catalog.StageDeleteOnly {
+			continue
+		}
 		out[string(k)] = true
 	}
 	return out, nil
 }
 
-// rowIDEntries returns the row ID entries of the row of tbl with the key
-// rawKey, the row ID rowID, and the values typed: with the entries of its
-// bitmap indexes when the table has them, and otherwise its row ID map
-// entry alone, which the key gives.
-func rowIDEntries(tbl codec.Table, typed []types.Value, rawKey []byte, rowID uint64) (codec.BitmapRowEntries, error) {
-	if catalog.HasMaintenanceBitmapIndexes(tbl.Def) {
-		return tbl.BitmapRowEntries(typed, ids.RowID(rowID))
+type indexBitmapEntry struct {
+	fwdKeys [][]byte
+	revKey  []byte
+}
+
+func findReverseValue(list []codec.BitmapReverseKV, key []byte) []byte {
+	for _, rv := range list {
+		if bytes.Equal(rv.Key, key) {
+			return rv.Value
+		}
 	}
+	return nil
+}
+
+// rowIDEntries returns the row ID entries of the row of tbl with the key
+// rawKey, the row ID rowID, and the values typed. When includeDeleteOnly is
+// false, StageDeleteOnly bitmap indexes are omitted from the returned
+// BitmapRowEntries.
+func rowIDEntries(tbl codec.Table, typed []types.Value, rawKey []byte, rowID uint64, includeDeleteOnly bool) (codec.BitmapRowEntries, []indexBitmapEntry, error) {
 	_, kt, pk, err := tablekey.DecodeTableRowPrefix(rawKey, tbl.Def.TenantTypeID())
 	if err != nil {
-		return codec.BitmapRowEntries{}, err
+		return codec.BitmapRowEntries{}, nil, err
 	}
 	mapKey, err := tablekey.RowIdMapKey(tbl.Def.ID, kt, ids.RowID(rowID))
 	if err != nil {
-		return codec.BitmapRowEntries{}, err
+		return codec.BitmapRowEntries{}, nil, err
 	}
-	return codec.BitmapRowEntries{RowIDMapKey: mapKey, PKBytes: pk}, nil
+	if !catalog.HasMaintenanceBitmapIndexes(tbl.Def) {
+		return codec.BitmapRowEntries{RowIDMapKey: mapKey, PKBytes: pk}, nil, nil
+	}
+	specs, err := codec.MaintenanceBitmapIndexSpecs(tbl.Def)
+	if err != nil {
+		return codec.BitmapRowEntries{}, nil, err
+	}
+	chunkID := tablekey.BitmapChunkID(ids.RowID(rowID))
+	out := codec.BitmapRowEntries{RowIDMapKey: mapKey, PKBytes: pk}
+	var delOnly []indexBitmapEntry
+	for _, spec := range specs {
+		if !includeDeleteOnly && spec.Stage == catalog.StageDeleteOnly {
+			continue
+		}
+		enc, eerr := spec.Encode(typed)
+		if eerr != nil {
+			return codec.BitmapRowEntries{}, nil, eerr
+		}
+		revKey, rerr := tablekey.BitmapReverseKey(tbl.Def.ID, spec.ID, kt, ids.RowID(rowID))
+		if rerr != nil {
+			return codec.BitmapRowEntries{}, nil, rerr
+		}
+		var fwdKeys [][]byte
+		for _, fwdVal := range enc.FwdVals {
+			fk, ferr := tablekey.BitmapForwardKeyEncoded(tbl.Def.ID, spec.ID, kt, fwdVal, chunkID)
+			if ferr != nil {
+				return codec.BitmapRowEntries{}, nil, ferr
+			}
+			fwdKeys = append(fwdKeys, fk)
+		}
+		if spec.Stage == catalog.StageDeleteOnly {
+			delOnly = append(delOnly, indexBitmapEntry{fwdKeys: fwdKeys, revKey: revKey})
+			continue
+		}
+		out.ForwardKeys = append(out.ForwardKeys, fwdKeys...)
+		out.Reverse = append(out.Reverse, codec.BitmapReverseKV{Key: revKey, Value: enc.RevVal})
+	}
+	return out, delOnly, nil
+}
+
+// RecordChunkNumbers returns the AUTO_INCREMENT numbers allocated by a
+// BackfillColumn chunk commit for rows that previously lacked colID.
+func RecordChunkNumbers(m *Model, ch *EntryChanges) (map[string][]history.Value, error) {
+	out := map[string][]history.Value{}
+	for _, rk := range slices.Sorted(maps.Keys(ch.Stored)) {
+		t := ch.RowTables[rk]
+		if t == nil {
+			continue
+		}
+		prevRaw, hasRaw := m.rawRows[t.ID][rk]
+		if !hasRaw {
+			continue
+		}
+		fids, ferr := codec.RowFieldIDs(t.ID, prevRaw)
+		if ferr != nil {
+			continue
+		}
+		r := ch.Stored[rk]
+		for i, c := range t.Columns {
+			if !c.AutoIncrement || r.Values[i].IsNull() || slices.Contains(fids, c.ID) {
+				continue
+			}
+			tn, _ := m.layout.RowTenant(t, r.Values)
+			key, err := checkcore.CounterKey(m.layout, t, i, tn)
+			if err != nil {
+				return nil, err
+			}
+			out[key] = append(out[key], r.Values[i])
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(out)) {
+		ns := out[key]
+		slices.SortFunc(ns, func(a, b history.Value) int {
+			c, _ := sqlmodel.CompareValues(a, b)
+			return c
+		})
+		out[key] = ns
+	}
+	return out, nil
+}
+
+func (b *BatchRun) missingColumn(id catalog.ObjectID, key string, colID catalog.ColumnID) bool {
+	rawKey, ok := b.model.keys[id][key]
+	if !ok {
+		return false
+	}
+	raw, ok := b.model.rawRows[id][rawKey]
+	if !ok {
+		return false
+	}
+	fids, err := codec.RowFieldIDs(id, raw)
+	if err != nil {
+		return false
+	}
+	return !slices.Contains(fids, colID)
+}
+
+func (b *BatchRun) defaultVolatile(t *catalog.Table, pos int, row []history.Value, kind types.Kind) (history.Value, bool) {
+	col := t.Columns[pos]
+	if col.Default == nil {
+		return history.Value{}, false
+	}
+	expr := strings.ToLower(strings.TrimSpace(col.Default.SQL))
+	if kind == types.UUID && expr != "uuidv7()" {
+		return history.Value{}, false
+	}
+	if kind == types.Timestamp && expr != "now()" {
+		return history.Value{}, false
+	}
+	rawKey, err := RowRawKey(t, row)
+	if err != nil {
+		return history.Value{}, false
+	}
+	sr, ok := b.ch.Stored[string(rawKey)]
+	if !ok || pos >= len(sr.Values) || sr.Values[pos].IsNull() {
+		return history.Value{}, false
+	}
+	v := sr.Values[pos]
+	if kind == types.UUID {
+		if v.UUID == nil {
+			return history.Value{}, false
+		}
+		u, err := uuidvalue.Parse(*v.UUID)
+		if err != nil || u[6]>>4 != 7 || u[8]>>6 != 2 {
+			return history.Value{}, false
+		}
+		return v, true
+	}
+	if kind == types.Timestamp {
+		if v.Timestamp == nil {
+			return history.Value{}, false
+		}
+		ts, err := history.ParseTimestamp(*v.Timestamp)
+		if err != nil {
+			return history.Value{}, false
+		}
+		if !b.leaderTime.IsZero() && ts.After(b.leaderTime.Truncate(time.Microsecond).Add(time.Microsecond-1)) {
+			return history.Value{}, false
+		}
+		return v, true
+	}
+	return history.Value{}, false
 }
 
 // RowRawKey returns the key of the row row of t in the state, from the values

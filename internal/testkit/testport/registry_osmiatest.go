@@ -216,6 +216,10 @@ var registry = []Entry{
 	{Name: DefectWatchSkipsPreSendAuthRecheck, GoIdent: "DefectWatchSkipsPreSendAuthRecheck", Kind: PortDefect, Description: "Skips Watch stream auth registration and pre-send live auth rechecks so WATCH_STATE_CHANGED can be delivered after REVOKE or token revocation"},
 	{Name: DefectWatchIgnoresFenceApply, GoIdent: "DefectWatchIgnoresFenceApply", Kind: PortDefect, Description: "Skips post-apply tenant fence eviction in watchreg and pre-send fence admission rechecks in Watch so fenced Watches remain open"},
 	{Name: DefectWatchPinsPhase1Snapshot, GoIdent: "DefectWatchPinsPhase1Snapshot", Kind: PortDefect, Description: "Retains the Phase 1 storage snapshot handle and slotgate.KindQuery slot across Phase 2 until Watch exits"},
+	{Name: DefectJobPromotesPublicBeforeBackfill, GoIdent: "DefectJobPromotesPublicBeforeBackfill", Kind: PortDefect, Description: "Skips waiting for shard backfill progress completion before promoting an online DDL job to StagePublic"},
+	{Name: DefectJobBackfillConflictsWithReads, GoIdent: "DefectJobBackfillConflictsWithReads", Kind: PortDefect, Description: "Leaves backfill row rewrites in req.Writes instead of req.BackfillWrites so concurrent interactive readers receive TX_CONFLICT"},
+	{Name: DefectJobChunkIgnoresStopFence, GoIdent: "DefectJobChunkIgnoresStopFence", Kind: PortDefect, Description: "Skips PendingDDL pause and stop_seq fence checks when discovering and executing online DDL backfill chunks"},
+	{Name: DefectJobRunsWhileBackgroundPaused, GoIdent: "DefectJobRunsWhileBackgroundPaused", Kind: PortDefect, Description: "Skips ControlState.BackgroundPaused quiescence guards in the DDL job stage driver and backfill chunk workers"},
 	{Name: CpartSealed, GoIdent: "CpartSealed", Kind: PortScene, Description: "A seal of the Columnar Store installs its `.cpart` files and raises the sealed watermark"},
 	{Name: CpartRewritten, GoIdent: "CpartRewritten", Kind: PortScene, Description: "A rewrite of the Columnar Store replaces a `.cpart` file with the files of its rows that are still live"},
 	{Name: CpartSingleTenantUnlinked, GoIdent: "CpartSingleTenantUnlinked", Kind: PortScene, Description: "A purge or a truncate of a tenant retires a `.cpart` file that holds only rows of the tenant, with no rewrite"},
@@ -261,6 +265,10 @@ var registry = []Entry{
 	{Name: WatchHistoryTrimmed, GoIdent: "WatchHistoryTrimmed", Kind: PortScene, Description: "evaluateWatchGap observed WatchHistoryTrimmed from CommitHistory or RefCommitHistory"},
 	{Name: WatchFenceEvicted, GoIdent: "WatchFenceEvicted", Kind: PortScene, Description: "watchreg evicted an active Watch after a post-apply tenant fence mutation invalidated its fence precondition"},
 	{Name: KillWatchDiskFullAdmitted, GoIdent: "KillWatchDiskFullAdmitted", Kind: PortScene, Description: "KILL WATCH terminated an active Watch while free disk space was below disk_write_stop_bytes"},
+	{Name: JobDDLCompleted, GoIdent: "JobDDLCompleted", Kind: PortScene, Description: "Meta finalized an online DDL job to StagePublic and committed JobStateSucceeded"},
+	{Name: JobDDLAborted, GoIdent: "JobDDLAborted", Kind: PortScene, Description: "Meta aborted an online DDL job and committed JobStateFailed"},
+	{Name: JobStopBarrierAcked, GoIdent: "JobStopBarrierAcked", Kind: PortScene, Description: "AwaitStopBarrier completed local chunk cancellation and catalog sync for a stop fence"},
+	{Name: JobChunkBuiltAgain, GoIdent: "JobChunkBuiltAgain", Kind: PortScene, Description: "ExecuteDDLChunk observed commitrequest.BuildAgain while committing a backfill or validation chunk"},
 }
 
 // retired holds the names that entries of the registry had before, and that

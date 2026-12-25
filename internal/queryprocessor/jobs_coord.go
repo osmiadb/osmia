@@ -27,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // PendingDDLTarget is the sealed set of Data Shard backfill targets.
@@ -252,7 +253,8 @@ func (c *JobCoordinator) activeDDLJobSpec(jobID ids.JobID) (spec opt.Val[jobfmt.
 		return opt.None[jobfmt.DDLJobSpec](), err
 	}
 	ddlSpec, isDDL := rec.Spec.(jobfmt.DDLJobSpec)
-	if !isDDL || rec.State().IsTerminal(rec.Spec.Kind()) || rec.State() == jobfmt.JobStatePaused {
+	ignoreStopFence := testport.Enabled && testport.Defect(testport.DefectJobChunkIgnoresStopFence)
+	if !isDDL || (!ignoreStopFence && (rec.State().IsTerminal(rec.Spec.Kind()) || rec.State() == jobfmt.JobStatePaused)) {
 		return opt.None[jobfmt.DDLJobSpec](), nil
 	}
 	return opt.Some(ddlSpec), nil
@@ -290,7 +292,8 @@ func (c *JobCoordinator) ListShardPendingDDL(_ context.Context, shardID ids.Shar
 				continue
 			}
 			hdr := pending.DDLHeader()
-			if hdr.Paused || hdr.Stage != catalog.StageWriteOnly {
+			ignoreStopFence := testport.Enabled && testport.Defect(testport.DefectJobChunkIgnoresStopFence)
+			if (!ignoreStopFence && hdr.Paused) || hdr.Stage != catalog.StageWriteOnly {
 				continue
 			}
 			mt := catalog.MatchPendingDDL(pending, catalog.PendingDDLCases[matchedTarget]{
@@ -493,7 +496,7 @@ func (c *JobCoordinator) promoteDDLJobOnce(ctx context.Context, jobID ids.JobID,
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
-	if ctrl.BackgroundPaused {
+	if ctrl.BackgroundPaused && (!testport.Enabled || !testport.Defect(testport.DefectJobRunsWhileBackgroundPaused)) {
 		return StageTransitionResult{BackgroundOff: true}, nil
 	}
 	rec, found, err := readMetaJobInTx(tx, jobID)
@@ -565,7 +568,7 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
-	if ctrl.BackgroundPaused {
+	if ctrl.BackgroundPaused && (!testport.Enabled || !testport.Defect(testport.DefectJobRunsWhileBackgroundPaused)) {
 		return StageTransitionResult{BackgroundOff: true}, nil
 	}
 	rec, found, err := readMetaJobInTx(tx, jobID)
@@ -614,6 +617,9 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
+	if cr.committed && testport.Enabled {
+		testport.Scene(testport.JobDDLCompleted)
+	}
 	return StageTransitionResult{CatalogVersion: cr.catalogVersion, Done: true}, nil
 }
 
@@ -649,7 +655,7 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
-	if ctrl.BackgroundPaused {
+	if ctrl.BackgroundPaused && (!testport.Enabled || !testport.Defect(testport.DefectJobRunsWhileBackgroundPaused)) {
 		return StageTransitionResult{BackgroundOff: true}, nil
 	}
 	rec, found, err := readMetaJobInTx(tx, jobID)
@@ -706,6 +712,9 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
+	if cr.committed && testport.Enabled {
+		testport.Scene(testport.JobDDLAborted)
+	}
 	return StageTransitionResult{CatalogVersion: cr.catalogVersion, Done: true}, nil
 }
 
@@ -736,7 +745,7 @@ func (c *JobCoordinator) updateJobProgressOnce(ctx context.Context, jobID ids.Jo
 		}
 	}()
 	ctrl, err := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).ControlState()
-	if err != nil || ctrl.BackgroundPaused {
+	if err != nil || (ctrl.BackgroundPaused && (!testport.Enabled || !testport.Defect(testport.DefectJobRunsWhileBackgroundPaused))) {
 		return err
 	}
 	rec, found, err := readMetaJobInTx(tx, jobID)

@@ -161,6 +161,7 @@ const (
 var checkOracles = []string{
 	"test/harness/check/authcheck",
 	"test/harness/check/backupcheck",
+	"test/harness/check/completedcheck",
 	"test/harness/check/consumercheck",
 	"test/harness/check/ddlcheck",
 	"test/harness/check/diskfullcheck",
@@ -171,6 +172,7 @@ var checkOracles = []string{
 	"test/harness/check/quiescecheck",
 	"test/harness/check/schedulecheck",
 	"test/harness/check/sharedcheck",
+	"test/harness/check/statscheck",
 	"test/harness/check/streamcheck",
 	"test/harness/check/tablecheck",
 	"test/harness/check/txmodel",

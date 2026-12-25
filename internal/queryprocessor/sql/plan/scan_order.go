@@ -593,5 +593,5 @@ func uniqueOrder(s *Scan, keys []bind.SortKey) bool {
 		}
 		return true
 	}
-	return covers(def.PrimaryKey.Columns) || slices.ContainsFunc(def.Uniques, func(u catalog.Unique) bool { return covers(u.Columns) })
+	return covers(def.PrimaryKey.Columns) || slices.ContainsFunc(def.Uniques, func(u catalog.Unique) bool { return u.Stage == catalog.StagePublic && covers(u.Columns) })
 }

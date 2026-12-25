@@ -278,6 +278,9 @@ func (cw *changeWriter) sized(c Change, pc preparedChange, which dberr.Msg, held
 			return nil, err
 		}
 		for i, ch := range ec {
+			if cw.sets[i].stage == catalog.StageDeleteOnly {
+				continue
+			}
 			for _, e := range ch.added {
 				if err := cw.sets[i].checkSize(*cw.t, e, which); err != nil {
 					return nil, err

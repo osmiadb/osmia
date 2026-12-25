@@ -154,10 +154,19 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 		}
 		err = b.addIndex(act, a)
 	case syntax.AlterRebuildIndex:
+		if b.s.ec.job {
+			return bindStartJobRebuildIndex(b, act, a)
+		}
 		err = rebuildIndex(act, a)
 	case syntax.AlterAddConstraint:
+		if b.s.ec.job {
+			return bindStartJobAddUnique(b, act, a)
+		}
 		err = b.addTableConstraint(act, a)
 	case syntax.AlterRebuildConstraint:
+		if b.s.ec.job {
+			return bindStartJobRebuildConstraint(b, act, a)
+		}
 		err = rebuildConstraint(act, a)
 	case syntax.AlterAddLink:
 		err = ddlBinder(b).addTableLink(a.def, act.Link, nil, a.full, map[uint64]int{}, a)

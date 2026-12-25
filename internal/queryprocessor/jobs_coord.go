@@ -29,13 +29,33 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// PendingAddIndexTask describes one runnable StageWriteOnly ADD INDEX job
-// owned by a specific Data Shard.
-type PendingAddIndexTask struct {
+// PendingDDLTarget is the sealed set of Data Shard backfill targets.
+type PendingDDLTarget interface {
+	pendingDDLTarget()
+}
+
+// BackfillIndexTarget backfills a single-column bitmap index (ADD INDEX or
+// REBUILD INDEX shadow).
+type BackfillIndexTarget struct {
+	IndexID ids.IndexID
+}
+
+// BackfillUniqueTarget backfills a UNIQUE constraint (ADD CONSTRAINT UNIQUE or
+// REBUILD CONSTRAINT shadow).
+type BackfillUniqueTarget struct {
+	ConstraintID ids.ConstraintID
+}
+
+func (BackfillIndexTarget) pendingDDLTarget()  {}
+func (BackfillUniqueTarget) pendingDDLTarget() {}
+
+// PendingDDLTask describes one runnable StageWriteOnly DDL backfill job owned
+// by a specific Data Shard.
+type PendingDDLTask struct {
 	TableID      ids.ObjectID
 	TenantTypeID ids.TenantTypeID
 	JobID        ids.JobID
-	IndexID      ids.IndexID
+	Target       PendingDDLTarget
 	Expected     catalog.PendingDDLHeader
 }
 
@@ -201,10 +221,11 @@ func (c *JobCoordinator) activeDDLJobSpec(jobID ids.JobID) (spec opt.Val[jobfmt.
 	return opt.Some(ddlSpec), nil
 }
 
-// ListShardPendingAddIndex returns runnable StageWriteOnly ADD INDEX tasks
-// whose table data lives on shardID, sorted by (TableID, JobID), reading
-// locally applied state without opening a foreground snapshot.
-func (c *JobCoordinator) ListShardPendingAddIndex(_ context.Context, shardID ids.ShardID) (out []PendingAddIndexTask, retErr error) {
+// ListShardPendingDDL returns runnable StageWriteOnly index and UNIQUE
+// backfill tasks whose table data lives on shardID, sorted by
+// (TableID, JobID), reading locally applied state without opening a foreground
+// snapshot.
+func (c *JobCoordinator) ListShardPendingDDL(_ context.Context, shardID ids.ShardID) (out []PendingDDLTask, retErr error) {
 	p, ok := c.processorFor(shardID)
 	if !ok {
 		return nil, nil
@@ -218,18 +239,50 @@ func (c *JobCoordinator) ListShardPendingAddIndex(_ context.Context, shardID ids
 		return nil, errors.Join(err, v.Close())
 	}
 	isGlobal := shardID == shardmap.GlobalID
+	type matchedTarget struct {
+		target PendingDDLTarget
+		ok     bool
+	}
 	for _, named := range tables {
 		tbl := named.Def
 		if tbl.HasTenant() == isGlobal {
 			continue
 		}
 		for _, pending := range tbl.PendingDDL {
-			add, isAdd := pending.(catalog.PendingAddIndex)
-			if !isAdd {
+			if pending == nil {
 				continue
 			}
-			hdr := add.DDLHeader()
+			hdr := pending.DDLHeader()
 			if hdr.Paused || hdr.Stage != catalog.StageWriteOnly {
+				continue
+			}
+			mt := catalog.MatchPendingDDL(pending, catalog.PendingDDLCases[matchedTarget]{
+				AddIndex: func(op catalog.PendingAddIndex) matchedTarget {
+					return matchedTarget{target: BackfillIndexTarget{IndexID: op.IndexID}, ok: true}
+				},
+				AddUnique: func(op catalog.PendingAddUnique) matchedTarget {
+					return matchedTarget{target: BackfillUniqueTarget{ConstraintID: op.ConstraintID}, ok: true}
+				},
+				RebuildKey: func(op catalog.PendingRebuildKey) matchedTarget {
+					if op.Target == nil {
+						return matchedTarget{}
+					}
+					return catalog.MatchRebuildKeyTarget(op.Target, catalog.RebuildKeyTargetCases[matchedTarget]{
+						Index: func(rt catalog.RebuildIndexTarget) matchedTarget {
+							return matchedTarget{target: BackfillIndexTarget{IndexID: rt.IndexID}, ok: true}
+						},
+						Unique: func(rt catalog.RebuildUniqueTarget) matchedTarget {
+							return matchedTarget{target: BackfillUniqueTarget{ConstraintID: rt.ConstraintID}, ok: true}
+						},
+					})
+				},
+				AddCheck:            func(catalog.PendingAddCheck) matchedTarget { return matchedTarget{} },
+				AddLink:             func(catalog.PendingAddLink) matchedTarget { return matchedTarget{} },
+				SetNotNull:          func(catalog.PendingSetNotNull) matchedTarget { return matchedTarget{} },
+				SetColumnTenantType: func(catalog.PendingSetColumnTenantType) matchedTarget { return matchedTarget{} },
+				BackfillColumn:      func(catalog.PendingBackfillColumn) matchedTarget { return matchedTarget{} },
+			})
+			if !mt.ok {
 				continue
 			}
 			raw, found, gerr := v.Get(keyspace.JobProgressKey(tbl.TenantTypeID(), 0, hdr.JobID))
@@ -245,11 +298,11 @@ func (c *JobCoordinator) ListShardPendingAddIndex(_ context.Context, shardID ids
 					continue
 				}
 			}
-			out = append(out, PendingAddIndexTask{
+			out = append(out, PendingDDLTask{
 				TableID:      tbl.ID,
 				TenantTypeID: tbl.TenantTypeID(),
 				JobID:        hdr.JobID,
-				IndexID:      add.IndexID,
+				Target:       mt.target,
 				Expected:     hdr,
 			})
 		}
@@ -257,7 +310,7 @@ func (c *JobCoordinator) ListShardPendingAddIndex(_ context.Context, shardID ids
 	if cerr := v.Close(); cerr != nil {
 		return nil, cerr
 	}
-	slices.SortFunc(out, func(a, b PendingAddIndexTask) int {
+	slices.SortFunc(out, func(a, b PendingDDLTask) int {
 		if n := cmp.Compare(a.TableID, b.TableID); n != 0 {
 			return n
 		}
@@ -492,7 +545,11 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 	if hdr.Stage != catalog.StageWriteOnly {
 		return StageTransitionResult{CatalogVersion: s.Catalog().Version()}, nil
 	}
-	newTbl, _, err := catalog.FinalizeOnlineDDL(oldTbl, jobID, nil, opt.None[types.NominalTarget]())
+	peers, err := loadOnlineDDLPeersInTx(tx, oldTbl, jobID)
+	if err != nil {
+		return StageTransitionResult{}, err
+	}
+	newTbl, updatedPeers, err := catalog.FinalizeOnlineDDL(oldTbl, jobID, peers, opt.None[types.NominalTarget]())
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
@@ -502,6 +559,18 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 	}
 	if err := tx.Put(descKey, newDescBytes); err != nil {
 		return StageTransitionResult{}, err
+	}
+	if err := putUpdatedPeersInTx(tx, updatedPeers); err != nil {
+		return StageTransitionResult{}, err
+	}
+	spans, err := catalog.DroppedSpans(oldTbl, newTbl)
+	if err != nil {
+		return StageTransitionResult{}, err
+	}
+	for _, sp := range spans {
+		if err := tx.DeleteRange(sp.Start, opt.Some(sp.End)); err != nil {
+			return StageTransitionResult{}, err
+		}
 	}
 	rec.ProcessedRows = processedRows
 	rec.Status = jobfmt.StatusSucceeded{FinishedAt: ids.EpochMicros(math.MaxInt64)}
@@ -790,6 +859,115 @@ func findPendingHeader(t *catalog.Table, jobID ids.JobID) (catalog.PendingDDLHea
 		}
 	}
 	return catalog.PendingDDLHeader{}, false
+}
+
+func loadOnlineDDLPeersInTx(tx interface {
+	Get(catalog.ReadSource, []byte) ([]byte, bool, error)
+}, t *catalog.Table, jobID ids.JobID) ([]catalog.Descriptor, error) {
+	var pending catalog.PendingDDL
+	for _, p := range t.PendingDDL {
+		if p != nil && p.DDLHeader().JobID == jobID {
+			pending = p
+			break
+		}
+	}
+	if pending == nil {
+		return nil, nil
+	}
+	var peerIDs []catalog.ObjectID
+	addPeer := func(id catalog.ObjectID) {
+		if id == 0 || id == t.ID || slices.Contains(peerIDs, id) {
+			return
+		}
+		peerIDs = append(peerIDs, id)
+	}
+	catalog.MatchPendingDDL(pending, catalog.PendingDDLCases[struct{}]{
+		AddIndex:            func(catalog.PendingAddIndex) struct{} { return struct{}{} },
+		AddUnique:           func(catalog.PendingAddUnique) struct{} { return struct{}{} },
+		AddCheck:            func(catalog.PendingAddCheck) struct{} { return struct{}{} },
+		SetNotNull:          func(catalog.PendingSetNotNull) struct{} { return struct{}{} },
+		SetColumnTenantType: func(catalog.PendingSetColumnTenantType) struct{} { return struct{}{} },
+		BackfillColumn:      func(catalog.PendingBackfillColumn) struct{} { return struct{}{} },
+		AddLink: func(op catalog.PendingAddLink) struct{} {
+			for _, l := range t.Links {
+				if l.ID == op.LinkID {
+					addPeer(l.TargetTable)
+					break
+				}
+			}
+			return struct{}{}
+		},
+		RebuildKey: func(op catalog.PendingRebuildKey) struct{} {
+			if op.Target == nil {
+				return struct{}{}
+			}
+			catalog.MatchRebuildKeyTarget(op.Target, catalog.RebuildKeyTargetCases[struct{}]{
+				Index: func(catalog.RebuildIndexTarget) struct{} { return struct{}{} },
+				Unique: func(rt catalog.RebuildUniqueTarget) struct{} {
+					oldID, ok := rebuildOldUniqueID(t, rt.ConstraintID)
+					if !ok {
+						return struct{}{}
+					}
+					for _, in := range t.IncomingTableLinks {
+						if in.TargetUnique == oldID {
+							addPeer(in.Table)
+						}
+					}
+					return struct{}{}
+				},
+			})
+			return struct{}{}
+		},
+	})
+	if len(peerIDs) == 0 {
+		return nil, nil
+	}
+	peers := make([]catalog.Descriptor, 0, len(peerIDs))
+	for _, id := range peerIDs {
+		raw, found, err := tx.Get(nil, catalog.DescriptorKey(id))
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, dberr.Internal(fmt.Errorf("online DDL peer descriptor %d for table %d job %s not found", id, t.ID, jobID))
+		}
+		d, err := catalog.DecodeDescriptor(id, raw)
+		if err != nil {
+			return nil, err
+		}
+		peers = append(peers, d)
+	}
+	return peers, nil
+}
+
+func putUpdatedPeersInTx(tx interface {
+	Put([]byte, []byte) error
+}, peers []catalog.Descriptor) error {
+	for _, peer := range peers {
+		encoded, err := catalog.EncodeDescriptor(peer)
+		if err != nil {
+			return err
+		}
+		if err := tx.Put(catalog.DescriptorKey(peer.Object().ID), encoded); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rebuildOldUniqueID(t *catalog.Table, shadowID catalog.ConstraintID) (catalog.ConstraintID, bool) {
+	si := slices.IndexFunc(t.Uniques, func(u catalog.Unique) bool { return u.ID == shadowID })
+	if si < 0 {
+		return 0, false
+	}
+	shadow := t.Uniques[si]
+	oi := slices.IndexFunc(t.Uniques, func(u catalog.Unique) bool {
+		return u.ID != shadow.ID && u.Stage == catalog.StagePublic && u.Name == shadow.Name && slices.Equal(u.Columns, shadow.Columns)
+	})
+	if oi < 0 {
+		return 0, false
+	}
+	return t.Uniques[oi].ID, true
 }
 
 func resolveTableIdent(scan catalog.Scan, schemaID, tableID ids.ObjectID) (dberr.Ident, bool) {

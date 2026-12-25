@@ -45,6 +45,9 @@ func pkAndUniqueKeyDefs(def *catalog.Table) []keyDef {
 	}}
 	var uniques []keyDef
 	for _, u := range def.Uniques {
+		if u.Stage != catalog.StagePublic {
+			continue
+		}
 		uniques = append(uniques, keyDef{
 			key:     catalog.UniqueKey(u.ID),
 			kind:    catalog.KeyTypeUnique,

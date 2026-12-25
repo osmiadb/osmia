@@ -686,7 +686,11 @@ func abortPendingDDLInTx(tx interface {
 	if _, hasPending := findPendingHeader(oldTbl, jobID); !hasPending {
 		return nil
 	}
-	abortedTbl, _, err := catalog.AbortOnlineDDL(oldTbl, jobID, nil)
+	peers, err := loadOnlineDDLPeersInTx(tx, oldTbl, jobID)
+	if err != nil {
+		return err
+	}
+	abortedTbl, updatedPeers, err := catalog.AbortOnlineDDL(oldTbl, jobID, peers)
 	if err != nil {
 		return err
 	}
@@ -695,6 +699,9 @@ func abortPendingDDLInTx(tx interface {
 		return err
 	}
 	if err := tx.Put(catalog.DescriptorKey(tableID), encoded); err != nil {
+		return err
+	}
+	if err := putUpdatedPeersInTx(tx, updatedPeers); err != nil {
 		return err
 	}
 	spans, err := catalog.DroppedSpans(oldTbl, abortedTbl)

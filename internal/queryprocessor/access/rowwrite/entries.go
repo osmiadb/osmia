@@ -35,6 +35,8 @@ import (
 
 // entrySet is the entries of one unique constraint of a table.
 type entrySet struct {
+	// stage is the online schema transition stage of the unique constraint.
+	stage catalog.SchemaStage
 	// what names the constraint in the errors, such as "the constraint _email_key".
 	what dberr.Msg
 	// key returns the key of the entry with the values values of the
@@ -45,7 +47,7 @@ type entrySet struct {
 	columns []codec.EntryColumn
 	// verify checks an entry that a statement wrote, after the statement
 	// wrote the entries of every change that it passed to Apply. It is nil
-	// for a set with nothing to check.
+	// for a set with nothing to check, including StageDeleteOnly constraints.
 	verify func(tx TableWriter, acct *account.Statement, t codec.Table, e writtenEntry) error
 }
 
@@ -61,11 +63,14 @@ type writtenEntry struct {
 // def.
 func uniqueEntries(def *catalog.Table, u catalog.Unique) (entrySet, error) {
 	s := entrySet{
-		what: dberr.Sprintf("the constraint %s", dberr.IdentOf(u)),
+		stage: u.Stage,
+		what:  dberr.Sprintf("the constraint %s", dberr.IdentOf(u)),
 		key: func(kt keyspace.Tenant, values []tablekey.EntryValue, pk []tablekey.Value) ([]byte, error) {
 			return tablekey.UniqueEntryKey(def.ID, u.ID, kt, values, pk)
 		},
-		verify: uniqueCheck(def, u),
+	}
+	if u.Stage != catalog.StageDeleteOnly {
+		s.verify = uniqueCheck(def, u)
 	}
 	for _, id := range u.Columns {
 		col, err := codec.EntryColumnOf(def, id)
@@ -213,6 +218,9 @@ func (cw *changeWriter) removeEntries(c Change) error {
 // sets with a check, for verifyEntries, when written is not nil.
 func (cw *changeWriter) addEntries(ec []entryChange, written [][]writtenEntry) error {
 	for i, ch := range ec {
+		if cw.sets[i].stage == catalog.StageDeleteOnly {
+			continue
+		}
 		for _, e := range ch.added {
 			if err := cw.w.Put(e.key, nil); err != nil {
 				return err

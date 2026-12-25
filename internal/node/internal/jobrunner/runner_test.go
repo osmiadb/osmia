@@ -41,7 +41,7 @@ type fakeHarness struct {
 	diskFull           bool
 	foreground         map[ids.ShardID]int
 	jobs               []queryprocessor.MetaDDLJob
-	tasks              map[ids.ShardID][]queryprocessor.PendingAddIndexTask
+	tasks              map[ids.ShardID][]queryprocessor.PendingDDLTask
 	progress           map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress
 	syncCalls          []logentry.LSN
 	events             []string
@@ -55,7 +55,7 @@ type fakeHarness struct {
 	syncFn             func(version logentry.LSN) error
 	progressErr        error
 	chunkArgs          []chunkCall
-	chunkFn            func(shardID ids.ShardID, task queryprocessor.PendingAddIndexTask, maxRows int, useAlone bool) queryprocessor.ChunkOutcome
+	chunkFn            func(shardID ids.ShardID, task queryprocessor.PendingDDLTask, maxRows int, useAlone bool) queryprocessor.ChunkOutcome
 	promoteCatalogLSN  logentry.LSN
 	finalizeCatalogLSN logentry.LSN
 }
@@ -84,7 +84,7 @@ func newFakeHarness() *fakeHarness {
 		metaLeading:        true,
 		shardLeading:       leading,
 		foreground:         map[ids.ShardID]int{},
-		tasks:              map[ids.ShardID][]queryprocessor.PendingAddIndexTask{},
+		tasks:              map[ids.ShardID][]queryprocessor.PendingDDLTask{},
 		progress:           map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress{},
 		sweeps:             map[ids.ShardID]int{},
 		promoteCatalogLSN:  12,
@@ -137,7 +137,7 @@ func (f *fakeHarness) runner(t *testing.T, v *clock.Virtual) (*Runner, Config) {
 			defer f.mu.Unlock()
 			return slices.Clone(f.jobs), nil
 		},
-		ListShardPendingAddIndex: func(_ context.Context, sid ids.ShardID) ([]queryprocessor.PendingAddIndexTask, error) {
+		ListShardPendingDDL: func(_ context.Context, sid ids.ShardID) ([]queryprocessor.PendingDDLTask, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			return slices.Clone(f.tasks[sid]), nil
@@ -210,7 +210,7 @@ func (f *fakeHarness) runner(t *testing.T, v *clock.Virtual) (*Runner, Config) {
 			defer f.mu.Unlock()
 			f.reported = append(f.reported, reportedError{shardID: sid, jobID: jid, err: err})
 		},
-		ExecuteAddIndexChunk: func(_ context.Context, sid ids.ShardID, task queryprocessor.PendingAddIndexTask, _ jobfmt.JobOwner, maxRows int, useAlone bool) (queryprocessor.ChunkOutcome, error) {
+		ExecuteDDLChunk: func(_ context.Context, sid ids.ShardID, task queryprocessor.PendingDDLTask, _ jobfmt.JobOwner, maxRows int, useAlone bool) (queryprocessor.ChunkOutcome, error) {
 			f.mu.Lock()
 			f.chunkArgs = append(f.chunkArgs, chunkCall{shardID: sid, jobID: task.JobID, maxRows: maxRows, useAlone: useAlone})
 			fn := f.chunkFn
@@ -339,12 +339,12 @@ func TestShardWorkerRoundRobinHalvingAloneAndReset(t *testing.T) {
 		makeMetaJob(j1, false, catalog.StageWriteOnly, false, 10),
 		makeMetaJob(j2, false, catalog.StageWriteOnly, false, 10),
 	}
-	t1 := queryprocessor.PendingAddIndexTask{TableID: 2, JobID: j1, IndexID: 1, Expected: catalog.PendingDDLHeader{JobID: j1, Stage: catalog.StageWriteOnly, StopSeq: 1}}
-	t2 := queryprocessor.PendingAddIndexTask{TableID: 3, JobID: j2, IndexID: 1, Expected: catalog.PendingDDLHeader{JobID: j2, Stage: catalog.StageWriteOnly, StopSeq: 1}}
-	f.tasks[shardmap.GlobalID] = []queryprocessor.PendingAddIndexTask{t1, t2}
+	t1 := queryprocessor.PendingDDLTask{TableID: 2, JobID: j1, Target: queryprocessor.BackfillIndexTarget{IndexID: 1}, Expected: catalog.PendingDDLHeader{JobID: j1, Stage: catalog.StageWriteOnly, StopSeq: 1}}
+	t2 := queryprocessor.PendingDDLTask{TableID: 3, JobID: j2, Target: queryprocessor.BackfillIndexTarget{IndexID: 1}, Expected: catalog.PendingDDLHeader{JobID: j2, Stage: catalog.StageWriteOnly, StopSeq: 1}}
+	f.tasks[shardmap.GlobalID] = []queryprocessor.PendingDDLTask{t1, t2}
 
 	step := 0
-	f.chunkFn = func(_ ids.ShardID, task queryprocessor.PendingAddIndexTask, maxRows int, useAlone bool) queryprocessor.ChunkOutcome {
+	f.chunkFn = func(_ ids.ShardID, task queryprocessor.PendingDDLTask, maxRows int, useAlone bool) queryprocessor.ChunkOutcome {
 		if task.JobID == j1 {
 			step++
 			if !useAlone {
@@ -453,11 +453,11 @@ func TestDiskFullAutoWaitAndForegroundYieldAndFailure(t *testing.T) {
 	}
 	f.diskFull = false
 	f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(jid, false, catalog.StageWriteOnly, false, 10)}
-	f.tasks[shardmap.GlobalID] = []queryprocessor.PendingAddIndexTask{
-		{TableID: 2, JobID: jid, IndexID: 1, Expected: catalog.PendingDDLHeader{JobID: jid, Stage: catalog.StageWriteOnly, StopSeq: 1}},
+	f.tasks[shardmap.GlobalID] = []queryprocessor.PendingDDLTask{
+		{TableID: 2, JobID: jid, Target: queryprocessor.BackfillIndexTarget{IndexID: 1}, Expected: catalog.PendingDDLHeader{JobID: jid, Stage: catalog.StageWriteOnly, StopSeq: 1}},
 	}
 	f.foreground[shardmap.GlobalID] = 1
-	f.chunkFn = func(ids.ShardID, queryprocessor.PendingAddIndexTask, int, bool) queryprocessor.ChunkOutcome {
+	f.chunkFn = func(ids.ShardID, queryprocessor.PendingDDLTask, int, bool) queryprocessor.ChunkOutcome {
 		return queryprocessor.ChunkFailed{Reason: reasons.PermissionDenied, Message: "revoked"}
 	}
 	f.mu.Unlock()
@@ -485,10 +485,10 @@ func TestShardWorkerInvertedTableJobRoundRobin(t *testing.T) {
 		makeMetaJob(j2, false, catalog.StageWriteOnly, false, 10),
 	}
 	// Sorted by (TableID, JobID): (table 2, job 2) precedes (table 3, job 1).
-	tA := queryprocessor.PendingAddIndexTask{TableID: 2, JobID: j2, IndexID: 1, Expected: catalog.PendingDDLHeader{JobID: j2, Stage: catalog.StageWriteOnly, StopSeq: 1}}
-	tB := queryprocessor.PendingAddIndexTask{TableID: 3, JobID: j1, IndexID: 1, Expected: catalog.PendingDDLHeader{JobID: j1, Stage: catalog.StageWriteOnly, StopSeq: 1}}
-	f.tasks[shardmap.GlobalID] = []queryprocessor.PendingAddIndexTask{tA, tB}
-	f.chunkFn = func(ids.ShardID, queryprocessor.PendingAddIndexTask, int, bool) queryprocessor.ChunkOutcome {
+	tA := queryprocessor.PendingDDLTask{TableID: 2, JobID: j2, Target: queryprocessor.BackfillIndexTarget{IndexID: 1}, Expected: catalog.PendingDDLHeader{JobID: j2, Stage: catalog.StageWriteOnly, StopSeq: 1}}
+	tB := queryprocessor.PendingDDLTask{TableID: 3, JobID: j1, Target: queryprocessor.BackfillIndexTarget{IndexID: 1}, Expected: catalog.PendingDDLHeader{JobID: j1, Stage: catalog.StageWriteOnly, StopSeq: 1}}
+	f.tasks[shardmap.GlobalID] = []queryprocessor.PendingDDLTask{tA, tB}
+	f.chunkFn = func(ids.ShardID, queryprocessor.PendingDDLTask, int, bool) queryprocessor.ChunkOutcome {
 		return queryprocessor.ChunkAdvanced{ProcessedRows: 1, Done: false}
 	}
 
@@ -518,10 +518,10 @@ func TestChunkFailedSyncsCatalogAndBecomesQuiet(t *testing.T) {
 	jid := testJobID(1)
 	const failLSN = logentry.LSN(33)
 	f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(jid, false, catalog.StageWriteOnly, false, 10)}
-	f.tasks[shardmap.GlobalID] = []queryprocessor.PendingAddIndexTask{
-		{TableID: 2, JobID: jid, IndexID: 1, Expected: catalog.PendingDDLHeader{JobID: jid, Stage: catalog.StageWriteOnly, StopSeq: 1}},
+	f.tasks[shardmap.GlobalID] = []queryprocessor.PendingDDLTask{
+		{TableID: 2, JobID: jid, Target: queryprocessor.BackfillIndexTarget{IndexID: 1}, Expected: catalog.PendingDDLHeader{JobID: jid, Stage: catalog.StageWriteOnly, StopSeq: 1}},
 	}
-	f.chunkFn = func(ids.ShardID, queryprocessor.PendingAddIndexTask, int, bool) queryprocessor.ChunkOutcome {
+	f.chunkFn = func(ids.ShardID, queryprocessor.PendingDDLTask, int, bool) queryprocessor.ChunkOutcome {
 		return queryprocessor.ChunkFailed{Reason: reasons.InvalidValue, Message: "key too large"}
 	}
 
@@ -588,7 +588,7 @@ func TestShardWorkerQuietWithMultipleDoneTasksAndMissingHeaderSync(t *testing.T)
 			Header:             opt.None[catalog.PendingDDLHeader](),
 		},
 	}
-	// Simulate ListShardPendingAddIndex filtering out CursorBucketDone tasks.
+	// Simulate ListShardPendingDDL filtering out CursorBucketDone tasks.
 	f.progress[shardmap.GlobalID] = map[ids.JobID]jobfmt.JobProgress{
 		j1: {JobID: j1, StopSeq: 1, ProcessedRows: 2, Cursor: jobfmt.CursorBucketDone{ThroughBucket: keyspace.BucketCount - 1}},
 		j2: {JobID: j2, StopSeq: 1, ProcessedRows: 3, Cursor: jobfmt.CursorBucketDone{ThroughBucket: keyspace.BucketCount - 1}},
@@ -633,8 +633,8 @@ func sweepRequests(r *Runner) []ids.ShardID {
 	return out
 }
 
-func pendingTask(table ids.ObjectID, jid ids.JobID) queryprocessor.PendingAddIndexTask {
-	return queryprocessor.PendingAddIndexTask{TableID: table, JobID: jid, IndexID: 1, Expected: catalog.PendingDDLHeader{JobID: jid, Stage: catalog.StageWriteOnly, StopSeq: 1}}
+func pendingTask(table ids.ObjectID, jid ids.JobID) queryprocessor.PendingDDLTask {
+	return queryprocessor.PendingDDLTask{TableID: table, JobID: jid, Target: queryprocessor.BackfillIndexTarget{IndexID: 1}, Expected: catalog.PendingDDLHeader{JobID: jid, Stage: catalog.StageWriteOnly, StopSeq: 1}}
 }
 
 func TestEveryEndOfAJobRequestsTheSweepOfEveryOwningShardBeforeTheSync(t *testing.T) {
@@ -652,8 +652,8 @@ func TestEveryEndOfAJobRequestsTheSweepOfEveryOwningShardBeforeTheSync(t *testin
 			name: "chunk failed",
 			want: owners,
 			setup: func(f *fakeHarness) {
-				f.tasks["shard_1"] = []queryprocessor.PendingAddIndexTask{pendingTask(2, jid)}
-				f.chunkFn = func(ids.ShardID, queryprocessor.PendingAddIndexTask, int, bool) queryprocessor.ChunkOutcome {
+				f.tasks["shard_1"] = []queryprocessor.PendingDDLTask{pendingTask(2, jid)}
+				f.chunkFn = func(ids.ShardID, queryprocessor.PendingDDLTask, int, bool) queryprocessor.ChunkOutcome {
 					return queryprocessor.ChunkFailed{Reason: reasons.InvalidValue, Message: "key too large"}
 				}
 			},
@@ -739,7 +739,7 @@ func TestShardWorkerReportsAChunkErrorAndMovesToTheNextJob(t *testing.T) {
 		makeMetaJob(j1, false, catalog.StageWriteOnly, false, 10),
 		makeMetaJob(j2, false, catalog.StageWriteOnly, false, 10),
 	}
-	f.tasks[shardmap.GlobalID] = []queryprocessor.PendingAddIndexTask{pendingTask(2, j1), pendingTask(3, j2)}
+	f.tasks[shardmap.GlobalID] = []queryprocessor.PendingDDLTask{pendingTask(2, j1), pendingTask(3, j2)}
 	broken := errors.New("broken chunk")
 	f.chunkErr = map[ids.JobID]error{j1: broken}
 	r, cfg := f.runner(t, clock.NewVirtual(clock.Real{}))
@@ -831,8 +831,8 @@ func TestShardWorkerWaitsAfterAJobThatCannotAdvance(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeHarness()
 			f.jobs = tc.jobs
-			f.tasks[shardmap.GlobalID] = []queryprocessor.PendingAddIndexTask{pendingTask(2, jid)}
-			f.chunkFn = func(ids.ShardID, queryprocessor.PendingAddIndexTask, int, bool) queryprocessor.ChunkOutcome {
+			f.tasks[shardmap.GlobalID] = []queryprocessor.PendingDDLTask{pendingTask(2, jid)}
+			f.chunkFn = func(ids.ShardID, queryprocessor.PendingDDLTask, int, bool) queryprocessor.ChunkOutcome {
 				return tc.outcome
 			}
 			r, cfg := f.runner(t, clock.NewVirtual(clock.Real{}))

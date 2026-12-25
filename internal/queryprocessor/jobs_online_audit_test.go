@@ -209,11 +209,11 @@ func TestNonPublicIndexExcludedFromReadsAndWrites(t *testing.T) {
 		}
 		checkStage("WRITE_ONLY", tbl, child)
 
-		tasks, err := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
+		tasks, err := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
 		if err != nil || len(tasks) != 1 {
 			t.Fatalf("tasks for %s = (%+v, %v), want 1", tbl, tasks, err)
 		}
-		out, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasks[0], job.Record.Owner, 1024, false)
+		out, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasks[0], job.Record.Owner, 1024, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -221,10 +221,10 @@ func TestNonPublicIndexExcludedFromReadsAndWrites(t *testing.T) {
 		if !ok || !adv.Done {
 			t.Fatalf("chunk for %s = %T (%+v), want ChunkAdvanced{Done:true}", tbl, out, out)
 		}
-		// F6c: once CursorBucketDone is persisted, ListShardPendingAddIndex filters it out.
-		afterDone, err := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
+		// F6c: once CursorBucketDone is persisted, ListShardPendingDDL filters it out.
+		afterDone, err := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
 		if err != nil || len(afterDone) != 0 {
-			t.Fatalf("ListShardPendingAddIndex after Done = (%+v, %v), want 0", afterDone, err)
+			t.Fatalf("ListShardPendingDDL after Done = (%+v, %v), want 0", afterDone, err)
 		}
 		if _, err := coord.FinalizeDDLJob(t.Context(), jid, tblID, adv.ProcessedRows); err != nil {
 			t.Fatal(err)
@@ -253,8 +253,8 @@ func TestSharedBuildAgainPreservesResidualRowIDIndexAndMap(t *testing.T) {
 	if _, err := coord.PromoteDDLJob(t.Context(), jid1, tblID, catalog.StageDeleteOnly); err != nil {
 		t.Fatal(err)
 	}
-	tasks1, _ := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
-	out1, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasks1[0], job1.Record.Owner, 1024, false)
+	tasks1, _ := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
+	out1, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasks1[0], job1.Record.Owner, 1024, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +302,7 @@ func TestSharedBuildAgainPreservesResidualRowIDIndexAndMap(t *testing.T) {
 	if _, err := coord.PromoteDDLJob(t.Context(), jid2, tblID, catalog.StageDeleteOnly); err != nil {
 		t.Fatal(err)
 	}
-	tasks2, _ := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
+	tasks2, _ := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
 
 	// Force BuildAgain via an unrelated CREATE TABLE committed before the chunk commit.
 	origAdj := l.adj
@@ -321,7 +321,7 @@ func TestSharedBuildAgainPreservesResidualRowIDIndexAndMap(t *testing.T) {
 			return origAdj.Commit(ctx, req)
 		},
 	}
-	outBA, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasks2[0], job2.Record.Owner, 1024, false)
+	outBA, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasks2[0], job2.Record.Owner, 1024, false)
 	l.adj = origAdj
 	if err != nil {
 		t.Fatal(err)
@@ -334,7 +334,7 @@ func TestSharedBuildAgainPreservesResidualRowIDIndexAndMap(t *testing.T) {
 	}
 
 	// Retry cleanly at new catalog version.
-	out2, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasks2[0], job2.Record.Owner, 1024, false)
+	out2, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasks2[0], job2.Record.Owner, 1024, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,7 +384,7 @@ func TestBackfillWritesExcludedFromConflictLane(t *testing.T) {
 	if _, err := coord.PromoteDDLJob(t.Context(), jid, job.Spec.TableID, catalog.StageDeleteOnly); err != nil {
 		t.Fatal(err)
 	}
-	tasks, _ := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
+	tasks, _ := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
 
 	var sawBackfill, leakedInWrites bool
 	origAdj := l.adj
@@ -413,7 +413,7 @@ func TestBackfillWritesExcludedFromConflictLane(t *testing.T) {
 		if _, err := it.Execute(step("INSERT INTO other (id) VALUES (1)")); err != nil {
 			return Rollback, err
 		}
-		out, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasks[0], job.Record.Owner, 1024, false)
+		out, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasks[0], job.Record.Owner, 1024, false)
 		if err != nil {
 			return Rollback, err
 		}
@@ -453,16 +453,16 @@ func TestChunkErrorClassificationRetryableAndPermanent(t *testing.T) {
 	if _, err := coord.PromoteDDLJob(t.Context(), jid, job.Spec.TableID, catalog.StageDeleteOnly); err != nil {
 		t.Fatal(err)
 	}
-	tasks, _ := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
+	tasks, _ := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
 	origAdj := l.adj
 	defer func() { l.adj = origAdj }()
 
 	runWith := func(adj Adjudicator, maxRows int) ChunkOutcome {
 		t.Helper()
 		l.adj = adj
-		out, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasks[0], job.Record.Owner, maxRows, false)
+		out, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasks[0], job.Record.Owner, maxRows, false)
 		if err != nil {
-			t.Fatalf("ExecuteAddIndexChunk unexpected err: %v", err)
+			t.Fatalf("ExecuteDDLChunk unexpected err: %v", err)
 		}
 		return out
 	}
@@ -548,17 +548,17 @@ func TestChunkErrorClassificationRetryableAndPermanent(t *testing.T) {
 	if _, err := coord.PromoteDDLJob(t.Context(), jidInv, jobInv.Spec.TableID, catalog.StageDeleteOnly); err != nil {
 		t.Fatal(err)
 	}
-	tasksInv, err := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
+	tasksInv, err := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var invTask PendingAddIndexTask
+	var invTask PendingDDLTask
 	for _, tk := range tasksInv {
 		if tk.JobID == jidInv {
 			invTask = tk
 		}
 	}
-	outInv, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, invTask, jobInv.Record.Owner, 1024, false)
+	outInv, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, invTask, jobInv.Record.Owner, 1024, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -737,8 +737,8 @@ func TestJobTimestampsLimitsPrivilegeLossAndDroppedSpans(t *testing.T) {
 	if _, err := coord.PromoteDDLJob(t.Context(), jidOK, jobOK.Spec.TableID, catalog.StageDeleteOnly); err != nil {
 		t.Fatal(err)
 	}
-	tasksOK, _ := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
-	outOK, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasksOK[0], jobOK.Record.Owner, 1024, false)
+	tasksOK, _ := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
+	outOK, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasksOK[0], jobOK.Record.Owner, 1024, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -765,13 +765,13 @@ func TestJobTimestampsLimitsPrivilegeLossAndDroppedSpans(t *testing.T) {
 	if _, err := coord.PromoteDDLJob(t.Context(), jidFail, jobFail.Spec.TableID, catalog.StageDeleteOnly); err != nil {
 		t.Fatal(err)
 	}
-	tasksFail, _ := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
-	outSeed, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasksFail[0], jobFail.Record.Owner, 1024, false)
+	tasksFail, _ := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
+	outSeed, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasksFail[0], jobFail.Record.Owner, 1024, false)
 	if err != nil || !isChunkType[ChunkAdvanced](outSeed) {
 		t.Fatalf("seed chunk before revoke = (%T, %v), want ChunkAdvanced", outSeed, err)
 	}
 	batch(t, l, step("REVOKE ALTER ON SCHEMA public FROM r_job"))
-	outRev, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasksFail[0], jobFail.Record.Owner, 1024, false)
+	outRev, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasksFail[0], jobFail.Record.Owner, 1024, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -792,7 +792,7 @@ func TestJobTimestampsLimitsPrivilegeLossAndDroppedSpans(t *testing.T) {
 	}
 	// Verify DroppedSpans removed index entries (0x00/0x01) and SHARED row_id_map (0x19).
 	s, _ := l.confirmedSnapshot(t.Context(), 0)
-	ixSpan, _ := tablekey.IndexEntrySpan(jobFail.Spec.TableID, tasksFail[0].IndexID, keyspace.AllTenants())
+	ixSpan, _ := tablekey.IndexEntrySpan(jobFail.Spec.TableID, tasksFail[0].Target.(BackfillIndexTarget).IndexID, keyspace.AllTenants())
 	mapSpan, _ := tablekey.RowIdMapSpan(jobFail.Spec.TableID, keyspace.AllTenants())
 	for _, sp := range []keyspace.Span{ixSpan, mapSpan} {
 		leftover := 0
@@ -932,14 +932,14 @@ func TestBackfillResumeBoundsPointReadAndUseAlone(t *testing.T) {
 		if _, err := coord.PromoteDDLJob(t.Context(), jid, job.Spec.TableID, catalog.StageDeleteOnly); err != nil {
 			t.Fatal(err)
 		}
-		tasks, _ := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
+		tasks, _ := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
 		if tc.wantTenID {
 			tasks, _ = listTenantPendingForTest(t, coord, job.Spec.TableID)
 		}
 		chunks := 0
 		sawTenantCursor := false
 		for {
-			out, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasks[0], job.Record.Owner, 2, false)
+			out, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasks[0], job.Record.Owner, 2, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -997,8 +997,8 @@ func TestBackfillResumeBoundsPointReadAndUseAlone(t *testing.T) {
 	if _, err := coord.PromoteDDLJob(t.Context(), jidRd, jobRd.Spec.TableID, catalog.StageDeleteOnly); err != nil {
 		t.Fatal(err)
 	}
-	tasksRd, _ := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
-	outRd, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasksRd[0], jobRd.Record.Owner, 1024, false)
+	tasksRd, _ := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
+	outRd, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasksRd[0], jobRd.Record.Owner, 1024, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1034,8 +1034,8 @@ func TestBackfillResumeBoundsPointReadAndUseAlone(t *testing.T) {
 	if _, err := coord.PromoteDDLJob(t.Context(), jidWr, jobWr.Spec.TableID, catalog.StageDeleteOnly); err != nil {
 		t.Fatal(err)
 	}
-	tasksWr, _ := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
-	outWr, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasksWr[0], jobWr.Record.Owner, 1024, false)
+	tasksWr, _ := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
+	outWr, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasksWr[0], jobWr.Record.Owner, 1024, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1062,7 +1062,7 @@ func TestBackfillResumeBoundsPointReadAndUseAlone(t *testing.T) {
 	if _, err := coord.PromoteDDLJob(t.Context(), jidPt, jobPt.Spec.TableID, catalog.StageDeleteOnly); err != nil {
 		t.Fatal(err)
 	}
-	tasksPt, _ := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
+	tasksPt, _ := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
 	origAdj := l.adj
 	var raced atomic.Bool
 	l.adj = &jobHookAdj{
@@ -1077,12 +1077,12 @@ func TestBackfillResumeBoundsPointReadAndUseAlone(t *testing.T) {
 			return origAdj.Commit(ctx, req)
 		},
 	}
-	outPt, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasksPt[0], jobPt.Record.Owner, 1024, false)
+	outPt, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasksPt[0], jobPt.Record.Owner, 1024, false)
 	l.adj = origAdj
 	if err != nil || !isChunkType[ChunkConflict](outPt) {
 		t.Fatalf("concurrent update during chunk = (%T, %v), want ChunkConflict", outPt, err)
 	}
-	outPt2, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasksPt[0], jobPt.Record.Owner, 1024, false)
+	outPt2, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasksPt[0], jobPt.Record.Owner, 1024, false)
 	if err != nil || !isChunkType[ChunkAdvanced](outPt2) {
 		t.Fatalf("retry after concurrent update = (%T, %v), want ChunkAdvanced", outPt2, err)
 	}
@@ -1110,7 +1110,7 @@ func TestBackfillResumeBoundsPointReadAndUseAlone(t *testing.T) {
 	if _, err := coord.PromoteDDLJob(t.Context(), jidAl, jobAl.Spec.TableID, catalog.StageDeleteOnly); err != nil {
 		t.Fatal(err)
 	}
-	tasksAl, _ := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
+	tasksAl, _ := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
 	var usedAloneCommit atomic.Bool
 	l.adj = &jobHookAdj{
 		Adjudicator: origAdj,
@@ -1128,7 +1128,7 @@ func TestBackfillResumeBoundsPointReadAndUseAlone(t *testing.T) {
 			}, nil
 		},
 	}
-	outAl, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasksAl[0], jobAl.Record.Owner, 1, true)
+	outAl, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasksAl[0], jobAl.Record.Owner, 1, true)
 	l.adj = origAdj
 	if err != nil || !isChunkType[ChunkAdvanced](outAl) || !outAl.(ChunkAdvanced).Done {
 		t.Fatalf("useAlone chunk = (%T, %+v, %v), want ChunkAdvanced{Done:true}", outAl, outAl, err)
@@ -1145,7 +1145,7 @@ func TestBackfillResumeBoundsPointReadAndUseAlone(t *testing.T) {
 	}
 }
 
-func listTenantPendingForTest(t *testing.T, coord *JobCoordinator, tableID ids.ObjectID) ([]PendingAddIndexTask, error) {
+func listTenantPendingForTest(t *testing.T, coord *JobCoordinator, tableID ids.ObjectID) ([]PendingDDLTask, error) {
 	t.Helper()
 	// Single-node tests host tenant tables on the Meta/Global processor directly.
 	v, err := coord.meta.storage.View()
@@ -1163,11 +1163,11 @@ func listTenantPendingForTest(t *testing.T, coord *JobCoordinator, tableID ids.O
 		}
 		for _, pending := range named.Def.PendingDDL {
 			if add, ok := pending.(catalog.PendingAddIndex); ok {
-				return []PendingAddIndexTask{{
+				return []PendingDDLTask{{
 					TableID:      named.Def.ID,
 					TenantTypeID: named.Def.TenantTypeID(),
 					JobID:        add.DDLHeader().JobID,
-					IndexID:      add.IndexID,
+					Target:       BackfillIndexTarget{IndexID: add.IndexID},
 					Expected:     add.DDLHeader(),
 				}}, nil
 			}
@@ -1204,7 +1204,7 @@ func TestBuildAgainAfterTheJobEndedReportsTheChangedFence(t *testing.T) {
 	if _, err := coord.PromoteDDLJob(t.Context(), jid, job.Spec.TableID, catalog.StageDeleteOnly); err != nil {
 		t.Fatal(err)
 	}
-	tasks, _ := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
+	tasks, _ := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
 
 	origAdj := l.adj
 	l.adj = &jobHookAdj{
@@ -1218,7 +1218,7 @@ func TestBuildAgainAfterTheJobEndedReportsTheChangedFence(t *testing.T) {
 			return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: ended.CatalogVersion}, nil
 		},
 	}
-	out, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasks[0], job.Record.Owner, BackfillMaxRows, false)
+	out, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasks[0], job.Record.Owner, BackfillMaxRows, false)
 	l.adj = origAdj
 	if err != nil || !isChunkType[ChunkFenceChanged](out) {
 		t.Fatalf("chunk = (%T, %v), want ChunkFenceChanged", out, err)

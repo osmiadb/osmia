@@ -46,7 +46,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	if cfg.IsDiskFull() {
 		return background.Next{After: diskFullWaitInterval}, nil
 	}
-	tasks, err := cfg.ListShardPendingAddIndex(ctx, w.shardID)
+	tasks, err := cfg.ListShardPendingDDL(ctx, w.shardID)
 	if err != nil {
 		if isLeaderLost(err) {
 			return background.Next{}, nil
@@ -88,7 +88,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	job := metaJobs[i]
 
 	chunkCtx, doneChunk := r.chunks.begin(ctx, task.JobID, task.Expected.StopSeq)
-	outcome, err := cfg.ExecuteAddIndexChunk(chunkCtx, w.shardID, task, job.Record.Owner, maxRows, useAlone)
+	outcome, err := cfg.ExecuteDDLChunk(chunkCtx, w.shardID, task, job.Record.Owner, maxRows, useAlone)
 	doneChunk()
 	if err != nil {
 		if errors.Is(err, context.Canceled) && ctx.Err() == nil {
@@ -145,6 +145,9 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 			}
 			return background.Next{After: retryInterval}, nil
 		}
+		if res.BackgroundOff || res.Paused {
+			return background.Next{}, nil
+		}
 		r.requestOrphanSweep(job)
 		if res.CatalogVersion > 0 {
 			if serr := cfg.SyncAllTo(ctx, res.CatalogVersion); serr != nil {
@@ -165,7 +168,7 @@ func (r *Runner) shardStep(ctx context.Context, w *shardWorker) (background.Next
 	}
 }
 
-func (w *shardWorker) advance(task queryprocessor.PendingAddIndexTask) {
+func (w *shardWorker) advance(task queryprocessor.PendingDDLTask) {
 	w.mu.Lock()
 	w.last = taskCursor{tableID: task.TableID, jobID: task.JobID}
 	w.mu.Unlock()
@@ -178,7 +181,7 @@ func (w *shardWorker) clearJob(jobID ids.JobID) {
 	w.mu.Unlock()
 }
 
-func pickRoundRobin(tasks []queryprocessor.PendingAddIndexTask, last taskCursor) queryprocessor.PendingAddIndexTask {
+func pickRoundRobin(tasks []queryprocessor.PendingDDLTask, last taskCursor) queryprocessor.PendingDDLTask {
 	for _, t := range tasks {
 		if n := cmp.Compare(t.TableID, last.tableID); n > 0 || (n == 0 && t.JobID.Compare(last.jobID) > 0) {
 			return t

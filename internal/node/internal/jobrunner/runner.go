@@ -75,24 +75,24 @@ const (
 //
 //exhaustruct:enforce
 type Config struct {
-	SyncAllTo                func(ctx context.Context, version logentry.LSN) error
-	MetaLeading              func() bool
-	ShardLeading             func(shardID ids.ShardID) bool
-	IsBackgroundPaused       func(ctx context.Context) (bool, error)
-	IsDiskFull               func() bool
-	ForegroundCount          func(shardID ids.ShardID) int
-	ListActiveMetaDDLJobs    func(ctx context.Context) ([]queryprocessor.MetaDDLJob, error)
-	ListShardPendingAddIndex func(ctx context.Context, shardID ids.ShardID) ([]queryprocessor.PendingAddIndexTask, error)
-	ReadShardProgress        func(ctx context.Context, shardID ids.ShardID, tenantTypeID ids.TenantTypeID, jobID ids.JobID) (jobfmt.JobProgress, bool, error)
+	SyncAllTo             func(ctx context.Context, version logentry.LSN) error
+	MetaLeading           func() bool
+	ShardLeading          func(shardID ids.ShardID) bool
+	IsBackgroundPaused    func(ctx context.Context) (bool, error)
+	IsDiskFull            func() bool
+	ForegroundCount       func(shardID ids.ShardID) int
+	ListActiveMetaDDLJobs func(ctx context.Context) ([]queryprocessor.MetaDDLJob, error)
+	ListShardPendingDDL   func(ctx context.Context, shardID ids.ShardID) ([]queryprocessor.PendingDDLTask, error)
+	ReadShardProgress     func(ctx context.Context, shardID ids.ShardID, tenantTypeID ids.TenantTypeID, jobID ids.JobID) (jobfmt.JobProgress, bool, error)
 	// SweepOrphanProgress returns the number of keys that it deleted, or no
 	// value when it did not sweep.
-	SweepOrphanProgress  func(ctx context.Context, shardID ids.ShardID) (opt.Val[int], error)
-	PromoteDDLJob        func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, expectedStage catalog.SchemaStage) (queryprocessor.StageTransitionResult, error)
-	FinalizeDDLJob       func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, processedRows uint64) (queryprocessor.StageTransitionResult, error)
-	FailDDLJob           func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, reason reasons.Error, message string) (queryprocessor.StageTransitionResult, error)
-	UpdateJobProgress    func(ctx context.Context, jobID ids.JobID, processedRows uint64) error
-	ExecuteAddIndexChunk func(ctx context.Context, shardID ids.ShardID, task queryprocessor.PendingAddIndexTask, owner jobfmt.JobOwner, maxRows int, useAlone bool) (queryprocessor.ChunkOutcome, error)
-	// ReportChunkError records an error of ExecuteAddIndexChunk that the
+	SweepOrphanProgress func(ctx context.Context, shardID ids.ShardID) (opt.Val[int], error)
+	PromoteDDLJob       func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, expectedStage catalog.SchemaStage) (queryprocessor.StageTransitionResult, error)
+	FinalizeDDLJob      func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, processedRows uint64) (queryprocessor.StageTransitionResult, error)
+	FailDDLJob          func(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, reason reasons.Error, message string) (queryprocessor.StageTransitionResult, error)
+	UpdateJobProgress   func(ctx context.Context, jobID ids.JobID, processedRows uint64) error
+	ExecuteDDLChunk     func(ctx context.Context, shardID ids.ShardID, task queryprocessor.PendingDDLTask, owner jobfmt.JobOwner, maxRows int, useAlone bool) (queryprocessor.ChunkOutcome, error)
+	// ReportChunkError records an error of ExecuteDDLChunk that the
 	// worker retries.
 	ReportChunkError func(ctx context.Context, shardID ids.ShardID, jobID ids.JobID, err error)
 	// ReportRetentionError records a non-LEADER_UNAVAILABLE error of a

@@ -224,8 +224,23 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
 	}
-	addOp, ok := pl.Op.(bind.AddIndexJobOp)
-	if !ok {
+	var startSpec catalog.OnlineDDLStart
+	switch op := pl.Op.(type) {
+	case bind.AddIndexJobOp:
+		startSpec = catalog.StartAddIndex{Column: op.Column, KeyVersion: op.KeyVersion}
+	case bind.AddUniqueJobOp:
+		startSpec = catalog.StartAddUnique{Name: op.Name, Columns: op.Columns, KeyVersion: op.KeyVersion}
+	case bind.RebuildIndexJobOp:
+		startSpec = catalog.StartRebuildKey{
+			Target:     catalog.RebuildIndexTarget{IndexID: op.IndexID},
+			KeyVersion: op.KeyVersion,
+		}
+	case bind.RebuildUniqueJobOp:
+		startSpec = catalog.StartRebuildKey{
+			Target:     catalog.RebuildUniqueTarget{ConstraintID: op.ConstraintID},
+			KeyVersion: op.KeyVersion,
+		}
+	default:
 		err := dberr.Internal(fmt.Errorf("START JOB ALTER TABLE bound unsupported op %T", pl.Op))
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
@@ -260,10 +275,7 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 	if err != nil {
 		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
 	}
-	newTbl, err := catalog.BeginOnlineDDL(oldTbl, jobID, catalog.StartAddIndex{
-		Column:     addOp.Column,
-		KeyVersion: addOp.KeyVersion,
-	})
+	newTbl, err := catalog.BeginOnlineDDL(oldTbl, jobID, startSpec)
 	if err != nil {
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err

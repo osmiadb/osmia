@@ -149,11 +149,11 @@ func TestSharedTableAddIndexKillAddIndex(t *testing.T) {
 		if err := n.syncer.SyncAllTo(t.Context(), promoted.CatalogVersion); err != nil {
 			t.Fatal(err)
 		}
-		tasks1, err := coord.ListShardPendingAddIndex(t.Context(), shardmap.GlobalID)
+		tasks1, err := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
 		if err != nil || len(tasks1) != 1 {
 			t.Fatalf("tasks1 = (%+v, %v), want 1", tasks1, err)
 		}
-		if _, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasks1[0], jobs1[0].Record.Owner, 1, false); err != nil {
+		if _, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasks1[0], jobs1[0].Record.Owner, 1, false); err != nil {
 			t.Fatal(err)
 		}
 		readRowIDs := func(tableID ids.ObjectID) (map[int64]ids.RowID, bool) {
@@ -194,7 +194,7 @@ func TestSharedTableAddIndexKillAddIndex(t *testing.T) {
 		}
 		rowIDsBefore, hasProgBefore := readRowIDs(jobs1[0].Spec.TableID)
 		if !hasProgBefore {
-			t.Fatal("expected 0x27 progress key for jid1 after ExecuteAddIndexChunk")
+			t.Fatal("expected 0x27 progress key for jid1 after ExecuteDDLChunk")
 		}
 		if rowIDsBefore[1] == 0 {
 			t.Fatalf("row 1 rowID after chunk 1 = %d, want > 0", rowIDsBefore[1])

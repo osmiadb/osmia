@@ -37,10 +37,47 @@ type AddIndexJobOp struct {
 	KeyVersion catalog.KeyVersion
 }
 
-func (AddIndexJobOp) ddlJobOp() {}
+// AddUniqueJobOp binds START JOB ALTER TABLE <table> ADD [CONSTRAINT <name>]
+// UNIQUE (<columns>).
+type AddUniqueJobOp struct {
+	Name       string
+	Columns    []catalog.ColumnID
+	KeyVersion catalog.KeyVersion
+}
 
-func isBuiltDDLJobAction(a syntax.AlterAction) bool {
-	return a == syntax.AlterAddIndex
+// RebuildIndexJobOp binds START JOB ALTER TABLE <table> REBUILD INDEX
+// (<column>).
+type RebuildIndexJobOp struct {
+	IndexID    catalog.IndexID
+	KeyVersion catalog.KeyVersion
+}
+
+// RebuildUniqueJobOp binds START JOB ALTER TABLE <table> REBUILD CONSTRAINT
+// <name>.
+type RebuildUniqueJobOp struct {
+	ConstraintID catalog.ConstraintID
+	KeyVersion   catalog.KeyVersion
+}
+
+func (AddIndexJobOp) ddlJobOp()      {}
+func (AddUniqueJobOp) ddlJobOp()     {}
+func (RebuildIndexJobOp) ddlJobOp()  {}
+func (RebuildUniqueJobOp) ddlJobOp() {}
+
+func isBuiltDDLJobAction(s *syntax.SchemaAlteration) bool {
+	switch s.Action {
+	case syntax.AlterAddIndex, syntax.AlterRebuildIndex, syntax.AlterRebuildConstraint:
+		return true
+	case syntax.AlterAddConstraint:
+		return s.Constraint != nil && s.Constraint.Kind == syntax.ConstraintUnique
+	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
+		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterSetDataType, syntax.AlterDropExpression,
+		syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField,
+		syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL, syntax.AlterDropIndex, syntax.AlterDropConstraint,
+		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterAddLink, syntax.AlterDropLink:
+		return false
+	}
+	return false
 }
 
 func bindStartJobAddIndex(b alterBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
@@ -72,6 +109,166 @@ func bindStartJobAddIndex(b alterBinder, s *syntax.SchemaAlteration, a *alterati
 		Old:         oldTbl,
 		Op:          AddIndexJobOp{Column: added.Column, KeyVersion: added.KeyVersion},
 	}, nil
+}
+
+func bindStartJobAddUnique(b alterBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
+	oldTbl, err := oldTableOf(a)
+	if err != nil {
+		return nil, err
+	}
+	if len(oldTbl.PendingDDL) > 0 {
+		return nil, jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("ADD UNIQUE"))
+	}
+	ns, _, err := namespace(a.name.Schema, b.s.cfg.catalog.Reads)
+	if err != nil {
+		return nil, err
+	}
+	def, err := alteredTable(a)
+	if err != nil {
+		return nil, err
+	}
+	decl := &syntax.CreateTable{Name: a.name, Constraints: []*syntax.Constraint{s.Constraint}}
+	if err := uniqueConstraints(def, decl, a.full); err != nil {
+		return nil, err
+	}
+	added := def.Uniques[len(def.Uniques)-1]
+	return &DDLJobPlan{
+		NamespaceID: ns,
+		TableID:     oldTbl.ID,
+		Full:        a.full,
+		FullIdent:   qualifiedIdent(a.full),
+		Old:         oldTbl,
+		Op: AddUniqueJobOp{
+			Name:       added.Name,
+			Columns:    slices.Clone(added.Columns),
+			KeyVersion: added.KeyVersion,
+		},
+	}, nil
+}
+
+func bindStartJobRebuildIndex(b alterBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
+	oldTbl, err := oldTableOf(a)
+	if err != nil {
+		return nil, err
+	}
+	if len(oldTbl.PendingDDL) > 0 {
+		return nil, jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("REBUILD INDEX"))
+	}
+	ns, _, err := namespace(a.name.Schema, b.s.cfg.catalog.Reads)
+	if err != nil {
+		return nil, err
+	}
+	if err := rebuildIndex(s, a); err != nil {
+		return nil, err
+	}
+	pos, err := columnOf(&oldTbl.ColumnSchema, s.Column, a.full)
+	if err != nil {
+		return nil, err
+	}
+	ix, ok := oldTbl.IndexOf(oldTbl.Columns[pos].ID)
+	if !ok {
+		return nil, notFoundIdent(catalog.ObjectIndex, dberr.Qualified(qualifiedIdent(a.full), dberr.IdentOf(oldTbl.Columns[pos])))
+	}
+	return &DDLJobPlan{
+		NamespaceID: ns,
+		TableID:     oldTbl.ID,
+		Full:        a.full,
+		FullIdent:   qualifiedIdent(a.full),
+		Old:         oldTbl,
+		Op: RebuildIndexJobOp{
+			IndexID:    ix.ID,
+			KeyVersion: catalog.NewEntryKeyVersion,
+		},
+	}, nil
+}
+
+func bindStartJobRebuildConstraint(b alterBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
+	oldTbl, err := oldTableOf(a)
+	if err != nil {
+		return nil, err
+	}
+	ns, _, err := namespace(a.name.Schema, b.s.cfg.catalog.Reads)
+	if err != nil {
+		return nil, err
+	}
+	name := s.ConstraintName.Name
+	i := slices.IndexFunc(oldTbl.Uniques, func(u catalog.Unique) bool {
+		return u.Stage == catalog.StagePublic && u.Name == name
+	})
+	if i < 0 {
+		if jid, pending := pendingDDLJobForConstraint(oldTbl, name); pending {
+			return nil, jobInProgressErr(jid, a.full, dberr.Sprintf("REBUILD CONSTRAINT"))
+		}
+		if err := rebuildConstraint(s, a); err != nil {
+			return nil, err
+		}
+		return nil, notFoundIdent(catalog.ObjectConstraint, dberr.Qualified(qualifiedIdent(a.full), dberr.IdentOf(s.ConstraintName)))
+	}
+	oldU := oldTbl.Uniques[i]
+	hasIncomingWO := slices.ContainsFunc(oldTbl.IncomingTableLinks, func(in catalog.IncomingTableLink) bool {
+		return in.Stage == catalog.StageWriteOnly && in.TargetUnique == oldU.ID
+	})
+	if !hasIncomingWO && len(oldTbl.PendingDDL) > 0 {
+		return nil, jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("REBUILD CONSTRAINT"))
+	}
+	return &DDLJobPlan{
+		NamespaceID: ns,
+		TableID:     oldTbl.ID,
+		Full:        a.full,
+		FullIdent:   qualifiedIdent(a.full),
+		Old:         oldTbl,
+		Op: RebuildUniqueJobOp{
+			ConstraintID: oldU.ID,
+			KeyVersion:   catalog.NewEntryKeyVersion,
+		},
+	}, nil
+}
+
+func pendingDDLJobForConstraint(t *catalog.Table, name string) (ids.JobID, bool) {
+	uniqueNamed := func(id catalog.ConstraintID) bool {
+		return slices.ContainsFunc(t.Uniques, func(u catalog.Unique) bool {
+			return u.ID == id && u.Name == name
+		})
+	}
+	checkNamed := func(id catalog.ConstraintID) bool {
+		return slices.ContainsFunc(t.Checks, func(c catalog.Check) bool {
+			return c.ID == id && c.Name == name
+		})
+	}
+	for _, p := range t.PendingDDL {
+		if p == nil {
+			continue
+		}
+		hit := catalog.MatchPendingDDL(p, catalog.PendingDDLCases[bool]{
+			AddIndex:            func(catalog.PendingAddIndex) bool { return false },
+			AddUnique:           func(op catalog.PendingAddUnique) bool { return uniqueNamed(op.ConstraintID) },
+			AddCheck:            func(op catalog.PendingAddCheck) bool { return checkNamed(op.ConstraintID) },
+			AddLink:             func(catalog.PendingAddLink) bool { return false },
+			SetNotNull:          func(catalog.PendingSetNotNull) bool { return false },
+			SetColumnTenantType: func(catalog.PendingSetColumnTenantType) bool { return false },
+			BackfillColumn:      func(catalog.PendingBackfillColumn) bool { return false },
+			RebuildKey: func(op catalog.PendingRebuildKey) bool {
+				if op.Target == nil {
+					return false
+				}
+				return catalog.MatchRebuildKeyTarget(op.Target, catalog.RebuildKeyTargetCases[bool]{
+					Index:  func(catalog.RebuildIndexTarget) bool { return false },
+					Unique: func(rt catalog.RebuildUniqueTarget) bool { return uniqueNamed(rt.ConstraintID) },
+				})
+			},
+		})
+		if hit {
+			return p.DDLHeader().JobID, true
+		}
+	}
+	return ids.JobID{}, false
+}
+
+func checkPendingConstraintDrop(t *catalog.Table, full, name string) error {
+	if jid, ok := pendingDDLJobForConstraint(t, name); ok {
+		return jobInProgressErr(jid, full, dberr.Sprintf("DROP CONSTRAINT"))
+	}
+	return nil
 }
 
 func oldTableOf(a *alteration) (*catalog.Table, error) {

@@ -296,7 +296,12 @@ func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fe
 	var minLSN logentry.LSN
 	checked := false
 	for {
-		s, err := p.sharedRefs.TenantSnapshot(ctx, req.Tenant(), minLSN)
+		var s *snapshots.Handle
+		if minWM != "" && testport.Enabled && testport.Defect(testport.DefectWatchSkipsMinWatermarkCatchUp) {
+			s, err = p.snapshot(ctx, 0, false)
+		} else {
+			s, err = p.sharedRefs.TenantSnapshot(ctx, req.Tenant(), minLSN)
+		}
 		if err != nil {
 			return exec.PageTokens{}, err
 		}

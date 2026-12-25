@@ -101,6 +101,8 @@ var (
 	// smallPageScan reports that the test turned on the small cutoff of
 	// the scan of a page.
 	smallPageScan bool
+	// watchHistoryBudget overrides CommitHistory's default byte budget when > 0.
+	watchHistoryBudget int64
 	// released is true after the control connection ended. Then no stall
 	// waits, because the test can no longer turn a fault off. A process has
 	// one control connection, so serve sets it to false when it starts.
@@ -504,6 +506,25 @@ func SetSmallPageScan(on bool) {
 	mu.Lock()
 	defer mu.Unlock()
 	smallPageScan = on
+}
+
+// WatchHistoryBudget returns the configured CommitHistory override budget when
+// positive, or defaultBytes otherwise.
+func WatchHistoryBudget(defaultBytes int64) int64 {
+	mu.Lock()
+	defer mu.Unlock()
+	if watchHistoryBudget > 0 {
+		return watchHistoryBudget
+	}
+	return defaultBytes
+}
+
+// SetWatchHistoryBudget sets the CommitHistory override budget for Watch
+// history-eviction tests (0 restores the default).
+func SetWatchHistoryBudget(bytes int64) {
+	mu.Lock()
+	defer mu.Unlock()
+	watchHistoryBudget = bytes
 }
 
 // SceneCount returns the count of the scene name, as the scene request does.

@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 type minWatermarkKey struct{}
@@ -188,6 +189,9 @@ func enforceWatermark(ctx context.Context, p *Processor, targetID ids.ShardID, t
 	tok, err := decodeWatermarkForRequest(p, tn, raw, subject)
 	if err != nil {
 		return watermarkBarrier{}, watermark.Pos{}, err
+	}
+	if subject == "min_watermark" && testport.Enabled && testport.Defect(testport.DefectWatchSkipsMinWatermarkCatchUp) {
+		return watermarkBarrier{}, tok.Pos, nil
 	}
 	metaVer, metaEpoch, err := metaCommittedState(ctx, p.router)
 	if err != nil {

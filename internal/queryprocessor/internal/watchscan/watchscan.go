@@ -50,6 +50,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // MaxReadRecordBytes is the maximum combined encoded size of a Watch read
@@ -126,6 +127,9 @@ func (r *Recorder) Record() Record {
 // RecordCatalogRefs seeds the point keys (name and descriptor) for refs into
 // LocalReads, charging them against MaxReadRecordBytes.
 func (r *Recorder) RecordCatalogRefs(refs []bind.CatalogRef) error {
+	if testport.Enabled && testport.Defect(testport.DefectWatchIgnoresCatalogNameKey) {
+		return nil
+	}
 	for _, ref := range refs {
 		k := ref.Key()
 		if len(k) == 0 {

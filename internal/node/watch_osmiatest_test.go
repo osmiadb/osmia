@@ -873,8 +873,15 @@ func TestNodeRunWatchForcedGapCommitAndSharedOverflow(t *testing.T) {
 	for testport.Stalled(testport.Clock, testport.WatchBeforeRegister) < 1 {
 		runtime.Gosched()
 	}
-	// Commit a mutation strictly inside the (q.Close(), RegisterProvisional) gap.
+	// Commit a mutation strictly inside the (q.Close(), RegisterProvisional) gap
+	// and wait until n.watches observes the applied LSN before unblocking.
+	_, _, shardA, _ := distinctShardTenants(t, p)
+	shA := n.byID[ids.ShardID(shardA)]
 	mustRun(t, p, tnA, "INSERT INTO items (id, qty) VALUES (2, 99)")
+	wantLocalLSN := shA.machine.AppliedLSN()
+	for n.watches.PublishedLSN(shA.id) < wantLocalLSN {
+		runtime.Gosched()
+	}
 	testport.SetFault(testport.Clock, testport.WatchBeforeRegister, false)
 	if err := w.Wait(); err != nil {
 		t.Fatalf("RunWatch across forced gap: %v", err)
@@ -925,6 +932,10 @@ func TestNodeRunWatchForcedGapCommitAndSharedOverflow(t *testing.T) {
 		runtime.Gosched()
 	}
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (2, 20)")
+	wantRefLSN := n.global.machine.AppliedLSN()
+	for n.watches.RefPublishedLSN() < wantRefLSN {
+		runtime.Gosched()
+	}
 	testport.SetFault(testport.Clock, testport.WatchBeforeRegister, false)
 	if err := wShared.Wait(); err != nil {
 		t.Fatalf("RunWatch across forced SHARED gap: %v", err)

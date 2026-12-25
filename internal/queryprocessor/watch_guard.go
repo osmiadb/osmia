@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // ValidateWatchRequest parses sql and checks Watch single-partition SELECT and
@@ -227,16 +228,18 @@ func checkWatchEvictAndAuthAndFence(ctx context.Context, sp *Processor, req Watc
 	if req.CheckLiveAuth == nil {
 		return dberr.Internal(errors.New("watch live auth callback is missing"))
 	}
-	lpOpt, err := req.CheckLiveAuth()
-	if err != nil {
-		return err
-	}
-	if lpOpt.IsSome() || !req.Cap.Principal().IsLoopback() {
-		if err := checkWatchAuthAtLeast(ctx, sp, req.Cap.Principal(), req.Tenant, surviving, pos.CatalogVersion); err != nil {
+	if !testport.Enabled || !testport.Defect(testport.DefectWatchSkipsPreSendAuthRecheck) {
+		lpOpt, err := req.CheckLiveAuth()
+		if err != nil {
 			return err
 		}
+		if lpOpt.IsSome() || !req.Cap.Principal().IsLoopback() {
+			if err := checkWatchAuthAtLeast(ctx, sp, req.Cap.Principal(), req.Tenant, surviving, pos.CatalogVersion); err != nil {
+				return err
+			}
+		}
 	}
-	if _, hasTenant := req.Tenant.Get(); hasTenant {
+	if _, hasTenant := req.Tenant.Get(); hasTenant && (!testport.Enabled || !testport.Defect(testport.DefectWatchIgnoresFenceApply)) {
 		v, err := sp.storage.View()
 		if err != nil {
 			return snapshots.StateStopped()

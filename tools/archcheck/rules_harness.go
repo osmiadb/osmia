@@ -177,6 +177,7 @@ var checkOracles = []string{
 	"test/harness/check/streamcheck",
 	"test/harness/check/tablecheck",
 	"test/harness/check/txmodel",
+	"test/harness/check/watchcheck",
 }
 
 // checkAllowedModule reports whether the package <from> under

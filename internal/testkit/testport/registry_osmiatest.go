@@ -75,6 +75,7 @@ var registry = []Entry{
 	{Name: DropSyncHold, GoIdent: "DropSyncHold", Kind: PortClockFault, Description: "While the fault is on, the retirement pass skips syncing dropped Streams, Queues, Consumers, and Schedules from Meta to Data Shards, leaving Data Shards to catch up on a later request, DDL, or restart via catalog.Diff"},
 	{Name: WatchBeforeRegister, GoIdent: "WatchBeforeRegister", Kind: PortClockFault, Description: "While the fault is on, Watch pauses after closing its Phase 1 snapshot and releasing slotgate.KindQuery and before calling RegisterProvisional, allowing tests to force gap commits deterministically"},
 	{Name: WatchPhase1Hold, GoIdent: "WatchPhase1Hold", Kind: PortClockFault, Description: "While the fault is on, Watch pauses during Phase 1 while holding its snapshot and inflight system.queries entry and before closing Phase 1 or registering in system.watches; unblocks promptly when its context cancels"},
+	{Name: WatchApplyHold, GoIdent: "WatchApplyHold", Kind: PortClockFault, Description: "While the fault is on, data shard and Global Shard State Machine apply pauses immediately before Apply, keeping committed entries pending and unapplied for Watch watermark and pending-lane tests"},
 	{Name: SyncStall, GoIdent: "SyncStall", Kind: PortDiskFault, Description: "Each sync on the disk blocks while the fault is on, as on a disk that stalls"},
 	{Name: StartupStall, GoIdent: "StartupStall", Kind: PortDiskFault, Description: "The server waits before it opens the storage, as a long replay of the WAL would"},
 	{Name: BatchHold, GoIdent: "BatchHold", Kind: PortDiskFault, Description: "One batch waits after its reads and before the check of its conflicts, as a batch whose reads are slow would. The other batches do not wait"},
@@ -207,6 +208,14 @@ var registry = []Entry{
 	{Name: CausedByDropsFirstSettlement, GoIdent: "CausedByDropsFirstSettlement", Kind: PortDefect, Description: "Drops the first causal settlement event ID from transaction-scoped caused_by lists"},
 	{Name: KillQueryReportsChangedAfterCommit, GoIdent: "KillQueryReportsChangedAfterCommit", Kind: PortDefect, Description: "Reports Changed true from KILL QUERY when a racing commit finishes with OutcomeCommitted"},
 	{Name: TenantStatsRevivesAfterPurge, GoIdent: "TenantStatsRevivesAfterPurge", Kind: PortDefect, Description: "Skips recording a PURGE TENANT range delete in tenant_stats so pre-purge pending deltas flush back after purge"},
+	{Name: DefectWatchSkipsMinWatermarkCatchUp, GoIdent: "DefectWatchSkipsMinWatermarkCatchUp", Kind: PortDefect, Description: "Skips waiting for min_watermark LSN, RefLSN, and CatalogVersion in enforceWatermark so reads can observe stale unapplied state"},
+	{Name: DefectWatchDropsGapCheck, GoIdent: "DefectWatchDropsGapCheck", Kind: PortDefect, Description: "Skips the (W_base, W_reg] CommitHistory and RefCommitHistory gap check before emitting WATCH_STATE_WATCHING"},
+	{Name: DefectWatchIgnoresCatalogNameKey, GoIdent: "DefectWatchIgnoresCatalogNameKey", Kind: PortDefect, Description: "Omits recording catalog name (0x09) and descriptor (0x08) refs in watchscan.RecordCatalogRefs so DROP+recreate and RENAME changes go undetected by Watch"},
+	{Name: DefectWatchLeaksUnappliedAppend, GoIdent: "DefectWatchLeaksUnappliedAppend", Kind: PortDefect, Description: "Inspects the unapplied pending lane inside CommitHistory.CheckWatch so uncommitted or unapplied appends trigger WATCH_STATE_CHANGED"},
+	{Name: DefectWatchSwallowsHistoryTrimmed, GoIdent: "DefectWatchSwallowsHistoryTrimmed", Kind: PortDefect, Description: "Treats WatchHistoryTrimmed from CommitHistory or RefCommitHistory as clean instead of retrying or emitting WATCH_STATE_CHANGED"},
+	{Name: DefectWatchSkipsPreSendAuthRecheck, GoIdent: "DefectWatchSkipsPreSendAuthRecheck", Kind: PortDefect, Description: "Skips Watch stream auth registration and pre-send live auth rechecks so WATCH_STATE_CHANGED can be delivered after REVOKE or token revocation"},
+	{Name: DefectWatchIgnoresFenceApply, GoIdent: "DefectWatchIgnoresFenceApply", Kind: PortDefect, Description: "Skips post-apply tenant fence eviction in watchreg and pre-send fence admission rechecks in Watch so fenced Watches remain open"},
+	{Name: DefectWatchPinsPhase1Snapshot, GoIdent: "DefectWatchPinsPhase1Snapshot", Kind: PortDefect, Description: "Retains the Phase 1 storage snapshot handle and slotgate.KindQuery slot across Phase 2 until Watch exits"},
 	{Name: CpartSealed, GoIdent: "CpartSealed", Kind: PortScene, Description: "A seal of the Columnar Store installs its `.cpart` files and raises the sealed watermark"},
 	{Name: CpartRewritten, GoIdent: "CpartRewritten", Kind: PortScene, Description: "A rewrite of the Columnar Store replaces a `.cpart` file with the files of its rows that are still live"},
 	{Name: CpartSingleTenantUnlinked, GoIdent: "CpartSingleTenantUnlinked", Kind: PortScene, Description: "A purge or a truncate of a tenant retires a `.cpart` file that holds only rows of the tenant, with no rewrite"},
@@ -246,6 +255,10 @@ var registry = []Entry{
 	{Name: StatementStatsOverflowOther, GoIdent: "StatementStatsOverflowOther", Kind: PortScene, Description: "A shard routed a statement_stats pair over the per-period 5,000-pair cap into the other row"},
 	{Name: TenantStatsFlushed, GoIdent: "TenantStatsFlushed", Kind: PortScene, Description: "A shard flushed a chunk of tenant_stats (0x25) deltas to the Journal"},
 	{Name: TenantStatsOverflowOther, GoIdent: "TenantStatsOverflowOther", Kind: PortScene, Description: "A shard routed a tenant over the per-period 5,000-tenant cap into the other row"},
+	{Name: WatchShardApplied, GoIdent: "WatchShardApplied", Kind: PortScene, Description: "watchreg processed OnShardApplied for a data shard or Global Shard commit"},
+	{Name: WatchRefApplied, GoIdent: "WatchRefApplied", Kind: PortScene, Description: "watchreg processed OnRefApplied for a SHARED RefKV commit"},
+	{Name: WatchGapTriggered, GoIdent: "WatchGapTriggered", Kind: PortScene, Description: "evaluateWatchGap detected a change, catalog change, or history overflow in (W_base, W_reg]"},
+	{Name: WatchHistoryTrimmed, GoIdent: "WatchHistoryTrimmed", Kind: PortScene, Description: "evaluateWatchGap observed WatchHistoryTrimmed from CommitHistory or RefCommitHistory"},
 }
 
 // retired holds the names that entries of the registry had before, and that

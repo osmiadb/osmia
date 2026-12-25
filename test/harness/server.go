@@ -71,6 +71,9 @@ type serverSpec struct {
 	// and the small cutoff of the scan of a page. The release build has
 	// none.
 	SmallThresholds bool `json:"small_thresholds,omitempty"`
+	// WatchHistoryBudget, when positive, overrides CommitHistory's default
+	// byte budget inside the child server process via testport.
+	WatchHistoryBudget int64 `json:"watch_history_budget,omitzero"`
 	// Defects names the defect switches of the test-only build that the
 	// process turns on before the server starts.
 	Defects []string `json:"defects,omitempty"`
@@ -190,6 +193,7 @@ func runServer(path string) serverexitcodes.Item {
 	}
 	testport.SetSmallThresholds(spec.SmallThresholds)
 	testport.SetSmallPageScan(spec.SmallThresholds)
+	testport.SetWatchHistoryBudget(spec.WatchHistoryBudget)
 	var hold <-chan struct{}
 	if spec.HoldSteps {
 		if !testport.Enabled {

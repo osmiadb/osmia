@@ -797,6 +797,92 @@ func FenceTokenTexts(ops []history.Op) map[string]string {
 	return out
 }
 
+// ActiveWatch describes one Watch stream's tenant, fence token digest, and
+// frame/termination timestamps for TN-4 verification against committed tenant
+// fences.
+type ActiveWatch struct {
+	WatchID       int
+	Tenant        string
+	FenceDigest   opt.Val[[32]byte]
+	WatchingAt    int
+	FrameMarks    []int
+	ChangedMarks  []int
+	EndedMark     opt.Val[int]
+	EndedReason   opt.Val[string]
+	PostFenceMark opt.Val[int]
+}
+
+// CheckWatches checks TN-4 for active Watch streams: once a mismatched FENCE
+// TENANT or UNFENCE TENANT commits at entry lsn (with operation end mark),
+// the stream must terminate with TENANT_FENCED before post-fence operations
+// complete and deliver no Watch frame at or after the fence mark.
+func (c *Checker) CheckWatches(h *checkcore.HistoryIndex, f *checkcore.Findings, watches []ActiveWatch) {
+	for _, w := range watches {
+		if w.Tenant == "" {
+			continue
+		}
+		entries := c.log[w.Tenant]
+		if len(entries) == 0 {
+			continue
+		}
+		for _, at := range entries {
+			j, ok := h.CommitOp[at.lsn]
+			if !ok {
+				continue
+			}
+			fenceOp := h.Ops[j]
+			if fenceOp.Outcome != history.OK || fenceOp.Ended < 0 {
+				continue
+			}
+			// Check whether this fence transition mismatches w's token digest.
+			var digest [32]byte
+			hasTok := false
+			if d, ok := w.FenceDigest.Get(); ok {
+				digest, hasTok = d, true
+			}
+			tf, hasFence := at.fence.Get()
+			mismatch := hasFence && (!hasTok || tf.TokenDigest != digest) || !hasFence && hasTok
+			if !mismatch {
+				continue
+			}
+			if w.WatchingAt > fenceOp.Ended {
+				continue
+			}
+			if endedAt, hasEnd := w.EndedMark.Get(); hasEnd && endedAt < fenceOp.Invoked {
+				continue
+			}
+			for _, fm := range w.ChangedMarks {
+				if fm >= fenceOp.Ended {
+					f.AddViolation("TN-4", "watch %d of tenant %q delivered a CHANGED frame at mark %d after mismatched fence transition of operation %d ended at mark %d", w.WatchID, w.Tenant, fm, fenceOp.ID, fenceOp.Ended)
+				}
+			}
+			for _, fm := range w.FrameMarks {
+				if fm > fenceOp.Ended {
+					f.AddViolation("TN-4", "watch %d of tenant %q delivered a frame at mark %d after mismatched fence transition of operation %d ended at mark %d", w.WatchID, w.Tenant, fm, fenceOp.ID, fenceOp.Ended)
+				}
+			}
+			postMark, hasPost := w.PostFenceMark.Get()
+			endedAt, hasEnd := w.EndedMark.Get()
+			reason, hasReason := w.EndedReason.Get()
+			if !hasEnd {
+				if hasPost {
+					f.AddViolation("TN-4", "watch %d of tenant %q remained active past post-fence mark %d after mismatched fence transition of operation %d (LSN %d)", w.WatchID, w.Tenant, postMark, fenceOp.ID, at.lsn)
+				}
+				continue
+			}
+			if !hasReason || reason != reasons.TenantFenced.Reason() {
+				f.AddViolation("TN-4", "watch %d of tenant %q ended with reason %q at mark %d instead of TENANT_FENCED after mismatched fence transition of operation %d (LSN %d)", w.WatchID, w.Tenant, reason, endedAt, fenceOp.ID, at.lsn)
+				continue
+			}
+			if hasPost && endedAt > postMark {
+				f.AddViolation("TN-4", "watch %d of tenant %q terminated with TENANT_FENCED at mark %d after post-fence mark %d following operation %d (LSN %d)", w.WatchID, w.Tenant, endedAt, postMark, fenceOp.ID, at.lsn)
+				continue
+			}
+			f.RecordScene(SceneFenceRefusedQuery, 1)
+		}
+	}
+}
+
 // CheckFenceTokenLeaks checks EL-1 on the fence tokens of ops: no committed
 // entry of commits and no key or value of layers holds a fence_token or its
 // random part.

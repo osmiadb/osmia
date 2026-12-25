@@ -18,6 +18,7 @@ const (
 	DropSyncHold           = "drop_sync_hold"
 	WatchBeforeRegister    = "watch_before_register"
 	WatchPhase1Hold        = "watch_phase1_hold"
+	WatchApplyHold         = "watch_apply_hold"
 
 	// The disk faults.
 	SyncStall          = "stall"
@@ -160,6 +161,14 @@ const (
 	CausedByDropsFirstSettlement              = "caused_by_drops_first_settlement"
 	KillQueryReportsChangedAfterCommit        = "kill_query_reports_changed_after_commit"
 	TenantStatsRevivesAfterPurge              = "tenant_stats_revives_after_purge"
+	DefectWatchSkipsMinWatermarkCatchUp       = "watch_skips_min_watermark_catch_up"
+	DefectWatchDropsGapCheck                  = "watch_drops_gap_check"
+	DefectWatchIgnoresCatalogNameKey          = "watch_ignores_catalog_name_key"
+	DefectWatchLeaksUnappliedAppend           = "watch_leaks_unapplied_append"
+	DefectWatchSwallowsHistoryTrimmed         = "watch_swallows_history_trimmed"
+	DefectWatchSkipsPreSendAuthRecheck        = "watch_skips_pre_send_auth_recheck"
+	DefectWatchIgnoresFenceApply              = "watch_ignores_fence_apply"
+	DefectWatchPinsPhase1Snapshot             = "watch_pins_phase1_snapshot"
 
 	// The scenes.
 	CpartSealed                    = "cpart_sealed"
@@ -201,4 +210,8 @@ const (
 	StatementStatsOverflowOther    = "statement_stats_overflow_other"
 	TenantStatsFlushed             = "tenant_stats_flushed"
 	TenantStatsOverflowOther       = "tenant_stats_overflow_other"
+	WatchShardApplied              = "watch_shard_applied"
+	WatchRefApplied                = "watch_ref_applied"
+	WatchGapTriggered              = "watch_gap_triggered"
+	WatchHistoryTrimmed            = "watch_history_trimmed"
 )

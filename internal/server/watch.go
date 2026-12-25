@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/server/internal/conns"
 	"github.com/osmiadb/osmia/internal/server/internal/session"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // watchSendTimeout bounds a single Watch frame send so a stalled zero-window
@@ -96,6 +97,9 @@ func (s *databaseService) Watch(ctx context.Context, req *osmiav1.WatchRequest, 
 			}
 			if isClosed(stopped) {
 				return nil, errStopsWatch
+			}
+			if testport.Enabled && testport.Defect(testport.DefectWatchSkipsPreSendAuthRecheck) {
+				return func() {}, nil
 			}
 			unreg, rerr := s.registerStream(watchCtx, session.StreamWatch, ws, nil, func(lp auth.LivePrincipal) error {
 				return queryprocessor.CheckWatchPrincipal(lp, tn, surviving)

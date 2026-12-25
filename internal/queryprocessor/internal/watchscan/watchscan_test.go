@@ -308,6 +308,24 @@ func TestRecorderSharedLocalCatalogRefsAndDedup(t *testing.T) {
 	}
 }
 
+func TestRecorderRecordsNameKeyOnlyRef(t *testing.T) {
+	rec := NewRecorder(newTestCat(t), true)
+	wantKey := catalog.NameKey(catalog.PublicID, "renamed_only")
+	if err := rec.RecordCatalogRefs([]bind.CatalogRef{bind.NameCatalogRef(catalog.PublicID, "renamed_only")}); err != nil {
+		t.Fatal(err)
+	}
+	out := rec.Record()
+	if out.ReadsShared || len(out.SharedReads) != 0 {
+		t.Fatalf("name key ref routed to SharedReads: %+v", out)
+	}
+	if len(out.LocalReads) != 1 || !bytes.Equal(out.LocalReads[0].Lower, wantKey) {
+		t.Fatalf("LocalReads = %+v, want single NameKey %x", out.LocalReads, wantKey)
+	}
+	if want := account.KeyReadSize(wantKey); out.Bytes != want {
+		t.Fatalf("Bytes = %d, want %d", out.Bytes, want)
+	}
+}
+
 func TestRecorderReverseBitmapMergeAndShrinkDelta(t *testing.T) {
 	cat := newTestCat(t)
 	rec := NewRecorder(cat, true)

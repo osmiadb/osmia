@@ -694,6 +694,7 @@ func (r *Registry) OnShardApplied(shardID ids.ShardID, pos ShardPos, writes []co
 	r.hooks.recordMatchVisits(visits)
 	closeAll(ready)
 	sendWakes(wakes)
+	sceneShardApplied()
 }
 
 // OnRefApplied advances RefKV's published position, matches writes against the
@@ -722,6 +723,7 @@ func (r *Registry) OnRefApplied(lsn logentry.LSN, catalogVer ids.CatalogVersion,
 	r.hooks.recordMatchVisits(visits)
 	closeAll(ready)
 	sendWakes(wakes)
+	sceneRefApplied()
 }
 
 func (r *Registry) matchTreesLocked(points, spans *intervalTree, reverse *reverseIndex, writes []commitrequest.Range, visits *int, posOf func(*watchEntry) Pos) []wakeTarget {
@@ -851,6 +853,9 @@ func (r *Registry) OnSnapshotRestored(shardID ids.ShardID, pos ShardPos, refPos 
 // shardID against every registered watch for kt using commitrequest.DecideFence
 // and invokes eviction callbacks after releasing Registry.mu.
 func (r *Registry) OnFenceApplied(shardID ids.ShardID, kt keyspace.Tenant, fence opt.Val[FenceState]) {
+	if defectIgnoresFenceApply() {
+		return
+	}
 	cur, fenced := fence.Get()
 	r.mu.Lock()
 	if r.closed {
@@ -873,6 +878,9 @@ func (r *Registry) OnFenceApplied(shardID ids.ShardID, kt keyspace.Tenant, fence
 // every tenanted watch on shardID using commitrequest.DecideFence and invokes
 // eviction callbacks after releasing Registry.mu.
 func (r *Registry) OnShardFencesReplaced(shardID ids.ShardID, fences map[keyspace.Tenant]FenceState) {
+	if defectIgnoresFenceApply() {
+		return
+	}
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()

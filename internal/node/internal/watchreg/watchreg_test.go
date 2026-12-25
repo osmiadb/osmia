@@ -2047,3 +2047,34 @@ func TestReverseBitmapMatchesModelAcrossChunks(t *testing.T) {
 		t.Fatalf("after closing all model watches ReverseStats = %+v, want zero", got)
 	}
 }
+
+func TestNameKeyOnlyWriteInvalidatesAsCatalogChanged(t *testing.T) {
+	r := newTestReg()
+	nameKey := append(bytes.Clone(keys.Name.Tag()), []byte("public\x00items")...)
+	h, _, err := r.RegisterProvisional(t.Context(), Spec{
+		ID:         testWatchID(91),
+		ShardID:    "shard_1",
+		BasePos:    Pos{LSN: 5, CatalogVersion: 2, ShardMapEpoch: 1},
+		LocalReads: []commitrequest.Range{commitrequest.Point(nameKey)},
+		Principal:  testPrincipal(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	if !h.Promote() {
+		t.Fatal("Promote failed")
+	}
+	r.OnShardApplied("shard_1", ShardPos{LSN: 6, CatalogVersion: 3}, []commitrequest.Range{commitrequest.Point(nameKey)})
+	select {
+	case ev := <-h.Wake():
+		if _, ok := ev.Outcome.(OutcomeCatalogChanged); !ok {
+			t.Fatalf("outcome = %T, want OutcomeCatalogChanged", ev.Outcome)
+		}
+		if ev.Pos.LSN != 6 || ev.Pos.CatalogVersion != 3 {
+			t.Fatalf("pos = %+v, want LSN=6 CatalogVersion=3", ev.Pos)
+		}
+	default:
+		t.Fatal("expected wake on 0x09 NameKey-only write")
+	}
+}

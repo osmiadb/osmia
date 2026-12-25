@@ -481,28 +481,7 @@ func (r *dlqRun) crossSummarySQL(column *syntax.Ident) string {
 // query in an error.
 func (r *dlqRun) query(ctx context.Context, req *osmiav1.QueryRequest, what string, row func([]*osmiav1.Value) error) error {
 	req.Tag = r.opts.tagString()
-	stream, err := r.db.Query(ctx, req)
-	if err != nil {
-		return fmt.Errorf("%s: %w", what, rpcError("", err))
-	}
-	for {
-		resp, rerr := stream.Receive()
-		if errors.Is(rerr, io.EOF) {
-			break
-		}
-		if rerr != nil {
-			return fmt.Errorf("%s: %w", what, errors.Join(rpcError("", rerr), stream.Close()))
-		}
-		for _, rw := range resp.GetRows() {
-			if err := row(rw.GetValues()); err != nil {
-				return errors.Join(err, stream.Close())
-			}
-		}
-	}
-	if err := stream.Close(); err != nil {
-		return fmt.Errorf("%s: %w", what, rpcError("", err))
-	}
-	return nil
+	return readQueryRows(ctx, r.db, req, what, row)
 }
 
 // add adds a row of the summary of the tenant tn: the _dead_letter_reason,

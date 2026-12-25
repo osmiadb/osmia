@@ -51,6 +51,18 @@ func TestStreamRetentionIsExcusedForEachConsumer(t *testing.T) {
 		}
 	})
 
+	// The deleted visibility indexes excuse only a Consumer that counts the
+	// event as dropped.
+	t.Run("a consumer without a dropped count is not excused", func(t *testing.T) {
+		muts := append([]logentry.Mutation{
+			logentry.TableDelete{Key: activeKey(t, c1, tn, ev)},
+			logentry.TableDelete{Key: activeKey(t, c2, tn, ev)},
+		}, shared...)
+		if v := check(t, muts); !hasViolation(v, "EV-12", "object 11") {
+			t.Fatalf("retention excused a consumer that dropped nothing: %+v", v)
+		}
+	})
+
 	// Another Consumer holds the event, so the Stream keeps its position and
 	// writes no StreamDelete.
 	t.Run("position held", func(t *testing.T) {

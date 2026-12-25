@@ -43,9 +43,13 @@
 // it raises the pressure on the pools of the node, and the memory of the
 // node never makes it drop an entry. Only its own budget does. The caches
 // of the bitmap chunks, of the state of the Streams, and of the schedulers of
-// the Consumers hold their memory in the pool of the caches of the node, and
-// each lets go of its own least recently used entries when it adds one while
-// the pool is over its limit.
+// the Consumers hold their memory in the pool of the caches of the node. While
+// the pool is over its limit, each lets go of what it holds over an equal part
+// of the pool when it adds an entry. So what the other shards hold, also the
+// idle ones, never empties the caches of a shard. The caches of the bitmap
+// chunks and of the state of the Streams keep the entries that the State
+// Machine has not applied, so the pool never makes a commit wait for a sync.
+//
 // The Adjudicator also maintains a bounded per-shard deterministic LRU cache
 // (32 MiB) of 4,096-bit forward bitmap index chunks so concurrent transactions
 // setting or clearing bits in the same chunk merge cleanly without write-write
@@ -675,24 +679,6 @@ func Start(c Config) *Adjudicator {
 	a.streams.cons.metrics = a.metrics
 	a.share(c.Memory, ownHistory)
 	return a
-}
-
-// share binds caches to b, reserving history only when owned by this term.
-func (a *Adjudicator) share(b *memlimit.Budget, ownHistory bool) {
-	if b == nil {
-		return
-	}
-	pool := b.Caches()
-	bm, st, cons := pool.Account(), pool.Account(), pool.Account()
-	a.accounts = []*memlimit.Account{bm, st, cons}
-	if ownHistory {
-		hist := b.Reservation()
-		a.accounts = append(a.accounts, hist)
-		a.hist.Reserve(hist)
-	}
-	a.bitmaps.pool, a.bitmaps.mem = pool, bm
-	a.streams.cache.Share(pool, st)
-	a.streams.cons.pool, a.streams.cons.mem = pool, cons
 }
 
 // noMetrics records nothing.

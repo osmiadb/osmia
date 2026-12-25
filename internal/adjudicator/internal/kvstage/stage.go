@@ -34,10 +34,10 @@ func NewCache(floor logentry.LSN, maxBytes int64) *Cache {
 	return &Cache{cache: kvcache.New(floor, maxBytes), maxBytes: maxBytes}
 }
 
-// Share registers the cache in pool under acct.
-func (c *Cache) Share(pool *memlimit.Class, acct *memlimit.Account) {
+// Share registers the cache in pool under acct, as kvcache.Cache.Share does.
+func (c *Cache) Share(pool *memlimit.Class, acct *memlimit.Account, applied func(logentry.LSN) bool) {
 	c.mu.Lock()
-	c.cache.Share(pool, acct)
+	c.cache.Share(pool, acct, applied)
 	c.mu.Unlock()
 }
 

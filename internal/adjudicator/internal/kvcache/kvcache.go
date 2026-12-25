@@ -41,11 +41,15 @@
 // its keys and values, and the size of each entry of a window. Bytes is the
 // sum over the items that it holds, and stays at maxBytes or below. A Put
 // lets go of the least recently used items until the cache fits, and holds
-// no item larger than maxBytes. A Cache that Share gave a pool of the budget
-// of the node holds Bytes in its Account, and a put lets go of the least
-// recently used items while the pool is over its limit too. Letting go of
-// an item raises the floor to its LSN, so that the states from the floor
-// still agree on what it held.
+// no item larger than maxBytes. Letting go of an item raises the floor to
+// its LSN, so that the states from the floor still agree on what it held.
+//
+// A Cache that Share gave a pool of the budget of the node holds Bytes in
+// its Account. While the pool is over its limit, a put lets go of the least
+// recently used items over the part of the Cache in the pool too, but of no
+// item whose LSN the State Machine has not applied. A floor above the last
+// applied LSN would make each read of a key with no item wait for the sync
+// of the entries before it.
 //
 // The cache uses no clock and no randomness, and walks its items in the
 // order of its list or of their IDs, never in the order of a map. A Cache is
@@ -145,11 +149,13 @@ type Cache struct {
 	shared opt.Val[sharedPool]
 }
 
-// sharedPool is a pool of the budget of the node, and the Account in it
-// that holds the bytes of a Cache.
+// sharedPool is a pool of the budget of the node, the Account in it that
+// holds the bytes of a Cache, and what reports whether the State Machine
+// applied the entry at an LSN.
 type sharedPool struct {
-	pool *memlimit.Class
-	mem  *memlimit.Account
+	pool    *memlimit.Class
+	mem     *memlimit.Account
+	applied func(logentry.LSN) bool
 }
 
 // New returns an empty Cache whose floor is floor, bounded at maxBytes.
@@ -159,10 +165,14 @@ func New(floor logentry.LSN, maxBytes int64) *Cache {
 
 // Share makes the Account mem hold the bytes of c in the pool of the budget
 // of the node, from now on, and makes each put let go of the least recently
-// used items while the pool is over its limit, down to the item that it
-// puts.
-func (c *Cache) Share(pool *memlimit.Class, mem *memlimit.Account) {
-	c.shared = opt.Some(sharedPool{pool: pool, mem: mem})
+// used items while the pool is over its limit, down to the part of c in the
+// pool, to the item that it puts, or to an item whose LSN applied does not
+// report as applied. applied must not be nil when pool is not nil.
+func (c *Cache) Share(pool *memlimit.Class, mem *memlimit.Account, applied func(logentry.LSN) bool) {
+	if pool != nil && applied == nil {
+		panic("kvcache: applied must not be nil when pool is not nil")
+	}
+	c.shared = opt.Some(sharedPool{pool: pool, mem: mem, applied: applied})
 	mem.Set(c.bytes)
 }
 
@@ -175,11 +185,11 @@ func (c *Cache) account(delta int64) {
 	}
 }
 
-// poolOver reports whether the pool of the node that holds the bytes of c,
-// when it has one, is over its limit.
-func (c *Cache) poolOver() bool {
+// yields reports whether c lets go of its least recently used item for the
+// pool of the node that holds its bytes, when it has one.
+func (c *Cache) yields() bool {
 	s, ok := c.shared.Get()
-	return ok && s.pool.Over()
+	return ok && s.pool.OverPart(c.bytes) && s.applied(c.tail.lsn)
 }
 
 // Bytes returns the bytes of the items that c holds.
@@ -301,7 +311,7 @@ func (c *Cache) put(it *Item) {
 	}
 	c.pushFront(it)
 	c.account(it.size)
-	for c.bytes > c.maxBytes || (c.tail != it && c.poolOver()) {
+	for c.bytes > c.maxBytes || (c.tail != it && c.yields()) {
 		c.drop(c.tail)
 	}
 }

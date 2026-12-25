@@ -89,8 +89,10 @@ type Config struct {
 	// WaitApplied returns a channel that closes when the State Machine of
 	// the shard applied the entry at an LSN, or stopped. A ticket whose
 	// entry the Journal took lasts until it closes, and a run alone begins
-	// once it closes for the last entry. When it is nil, a ticket ends at
-	// its release, and a run alone begins at once.
+	// once it closes for the last entry. The caches keep what an entry left
+	// in them until then, whatever the pool of the caches of Memory holds.
+	// When it is nil, a ticket ends at its release, a run alone begins at
+	// once, and the caches take every entry as applied.
 	WaitApplied func(logentry.LSN) <-chan struct{}
 
 	// IsDiskFull reports whether free disk space is below the write-stop
@@ -103,9 +105,10 @@ type Config struct {
 	// Memory, when it is not nil, is the budget of the memory of the node.
 	// The history holds its memory there as a reservation, and the caches
 	// of the bitmap chunks, of the state of the Streams, and of the
-	// schedulers of the Consumers hold theirs in its pool of the caches,
-	// which they keep within its limit too. StopWaiting gives back what they
-	// hold.
+	// schedulers of the Consumers hold theirs in its pool of the caches.
+	// While that pool is over its limit, each of them keeps itself within
+	// its part of the pool; see memlimit.Class.OverPart. StopWaiting gives
+	// back what they hold.
 	Memory *memlimit.Budget
 
 	// Optional cache budget overrides; zero uses the default (or small-threshold)

@@ -93,6 +93,8 @@ type Result struct {
 	Seed     Seed
 	LogLayer string
 	History  []history.Event
+	// WatchHistory holds the durable wire Watch records of a Watch run.
+	WatchHistory []history.WatchRecord
 	// Consumes is the record of the Consumers of a run on a server.
 	Consumes []history.ConsumeRecord
 	// SpaceWindows holds the life-scoped DiskSpaceWindow marks recorded during

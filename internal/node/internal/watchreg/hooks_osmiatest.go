@@ -106,6 +106,26 @@ func (r *Registry) ReservedCount() int {
 	return r.reserved
 }
 
+// PublishedLSN returns the last LSN processed by OnShardApplied (or seeded in
+// Config) for shardID.
+func (r *Registry) PublishedLSN(shardID ids.ShardID) logentry.LSN {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sh := r.shards[shardID]
+	if sh == nil {
+		return 0
+	}
+	return sh.published
+}
+
+// RefPublishedLSN returns the last RefKV LSN processed by OnRefApplied (or
+// seeded in Config).
+func (r *Registry) RefPublishedLSN() logentry.LSN {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.refPublished
+}
+
 // TreeBucketCount returns the total number of live interval buckets across
 // shardID's point, span, and reverse prefix trees.
 func (r *Registry) TreeBucketCount(shardID ids.ShardID) int {

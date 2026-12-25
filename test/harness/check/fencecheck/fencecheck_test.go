@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
@@ -226,6 +227,220 @@ func TestFenceCallerJWTMatchesAcrossCrashTruncatedPrefix(t *testing.T) {
 			c2.Apply(h, &checkcore.IdempotencyIndex{Marker: []int64{0}}, &f2, 1, -1, writes, nil)
 			if (len(f2.Violations()) > 0) != tc.wantFail {
 				t.Fatalf("Apply(unmarked) violations=%v, wantFail=%t", f2.Violations(), tc.wantFail)
+			}
+		})
+	}
+}
+
+func TestCheckWatchesTN4TerminationAndInFlightFrames(t *testing.T) {
+	digest := sha256.Sum256([]byte("fence-secret-1"))
+	wrongDigest := sha256.Sum256([]byte("fence-secret-2"))
+	fenceKey, err := keyspace.TenantFenceKey(sqlmodel.DefaultTenantLayout().Keyspace("t0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tf := keyspace.TenantFence{FenceID: [16]byte{9}, TokenDigest: digest}
+	parsed, perr := syntax.Parse("FENCE TENANT FORCE")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	h := &checkcore.HistoryIndex{
+		Ops: []history.Op{{
+			ID:      0,
+			Outcome: history.OK,
+			Invoked: 2,
+			Ended:   4,
+			Request: &history.Request{
+				Tenant:     opt.Some("t0"),
+				FenceToken: opt.Some("fence-secret-1"),
+				Body:       history.ExecuteTxRequest{Steps: []history.Step{{SQL: "FENCE TENANT FORCE"}}},
+			},
+		}},
+		Statements: [][]syntax.Statement{{parsed.Statement}},
+		CommitOp:   map[logentry.LSN]int{10: 0},
+	}
+	c := NewChecker(sqlmodel.DefaultTenantLayout())
+	var f0 checkcore.Findings
+	c.Apply(h, &checkcore.IdempotencyIndex{Marker: []int64{0}}, &f0, 10, 0, []checkcore.FenceWrite{{Key: string(fenceKey), Value: keyspace.EncodeTenantFence(tf)}}, nil)
+	if len(f0.Violations()) != 0 {
+		t.Fatalf("Apply fence setup violations = %+v", f0.Violations())
+	}
+
+	// Clean: terminated with TENANT_FENCED before post-fence mark 6.
+	var fClean checkcore.Findings
+	c.CheckWatches(h, &fClean, []ActiveWatch{
+		{WatchID: 1, Tenant: "t0", WatchingAt: opt.Some(1), EndedMark: opt.Some(4), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(6)},
+		{WatchID: 2, Tenant: "t0", FenceDigest: opt.Some(digest), WatchingAt: opt.Some(1), FrameMarks: []int{5}, PostFenceMark: opt.Some(6)},
+	})
+	if len(fClean.Violations()) != 0 {
+		t.Fatalf("clean CheckWatches violations = %+v", fClean.Violations())
+	}
+
+	// Violated: active past post-fence mark, wrong reason, and CHANGED after fence.
+	var fBad checkcore.Findings
+	c.CheckWatches(h, &fBad, []ActiveWatch{
+		{WatchID: 3, Tenant: "t0", WatchingAt: opt.Some(1), PostFenceMark: opt.Some(6)},
+		{WatchID: 4, Tenant: "t0", FenceDigest: opt.Some(wrongDigest), WatchingAt: opt.Some(1), ChangedMarks: []int{5}, EndedMark: opt.Some(5), EndedReason: opt.Some("OK"), PostFenceMark: opt.Some(6)},
+	})
+	if len(fBad.Violations()) < 3 {
+		t.Fatalf("expected >= 3 TN-4 violations, got %+v", fBad.Violations())
+	}
+	for _, v := range fBad.Violations() {
+		if v.Invariant != "TN-4" {
+			t.Errorf("unexpected invariant %q: %s", v.Invariant, v.Message)
+		}
+	}
+}
+
+func TestCheckWatchesTN4RulesAndNegativeControls(t *testing.T) {
+	digest := sha256.Sum256([]byte("fence-secret-1"))
+	fenceKey, err := keyspace.TenantFenceKey(sqlmodel.DefaultTenantLayout().Keyspace("t0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tf := keyspace.TenantFence{FenceID: [16]byte{9}, TokenDigest: digest}
+	parsed, perr := syntax.Parse("FENCE TENANT FORCE")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	setup := func(oc history.Outcome) (*Checker, *checkcore.HistoryIndex) {
+		h := &checkcore.HistoryIndex{
+			Ops: []history.Op{{
+				ID:      0,
+				Outcome: oc,
+				Invoked: 2,
+				Ended:   4,
+				Request: &history.Request{
+					Tenant:     opt.Some("t0"),
+					FenceToken: opt.Some("fence-secret-1"),
+					Body:       history.ExecuteTxRequest{Steps: []history.Step{{SQL: "FENCE TENANT FORCE"}}},
+				},
+			}},
+			Statements: [][]syntax.Statement{{parsed.Statement}},
+			CommitOp:   map[logentry.LSN]int{10: 0},
+		}
+		c := NewChecker(sqlmodel.DefaultTenantLayout())
+		var f0 checkcore.Findings
+		c.Apply(h, &checkcore.IdempotencyIndex{Marker: []int64{0}}, &f0, 10, 0, []checkcore.FenceWrite{{Key: string(fenceKey), Value: keyspace.EncodeTenantFence(tf)}}, nil)
+		if len(f0.Violations()) != 0 {
+			t.Fatalf("Apply setup violations = %+v", f0.Violations())
+		}
+		return &c, h
+	}
+
+	cases := []struct {
+		name       string
+		outcome    history.Outcome
+		watch      ActiveWatch
+		wantCount  int
+		wantSubstr string
+		wantScene  uint64
+	}{
+		{
+			name:      "clean_eviction_credits_watch_scene_not_query_scene",
+			outcome:   history.OK,
+			watch:     ActiveWatch{WatchID: 1, Tenant: "t0", WatchingAt: opt.Some(1), EndedMark: opt.Some(4), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(6)},
+			wantCount: 0,
+			wantScene: 1,
+		},
+		{
+			name:       "entry_refusal_tokenless_watching_after_fence",
+			outcome:    history.OK,
+			watch:      ActiveWatch{WatchID: 2, Tenant: "t0", WatchingAt: opt.Some(5), FrameMarks: []int{5, 8}, ChangedMarks: []int{8}, PostFenceMark: opt.Some(6)},
+			wantCount:  1,
+			wantSubstr: "entered WATCHING",
+		},
+		{
+			name:      "pre_fence_changed_and_end_during_inflight_fence_excluded",
+			outcome:   history.OK,
+			watch:     ActiveWatch{WatchID: 3, Tenant: "t0", WatchingAt: opt.Some(1), FrameMarks: []int{3}, ChangedMarks: []int{3}, EndedMark: opt.Some(3), PostFenceMark: opt.Some(6)},
+			wantCount: 0,
+		},
+		{
+			name:       "unknown_fence_outcome_with_committed_wal_still_checked",
+			outcome:    history.Unknown,
+			watch:      ActiveWatch{WatchID: 4, Tenant: "t0", WatchingAt: opt.Some(1), ChangedMarks: []int{8}, PostFenceMark: opt.Some(6)},
+			wantCount:  2,
+			wantSubstr: "CHANGED",
+		},
+		{
+			name:       "open_watch_without_post_fence_mark_violates",
+			outcome:    history.OK,
+			watch:      ActiveWatch{WatchID: 5, Tenant: "t0", WatchingAt: opt.Some(1)},
+			wantCount:  1,
+			wantSubstr: "without terminating",
+		},
+		{
+			name:       "ended_after_post_fence_mark_violates",
+			outcome:    history.OK,
+			watch:      ActiveWatch{WatchID: 6, Tenant: "t0", WatchingAt: opt.Some(1), EndedMark: opt.Some(8), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(6)},
+			wantCount:  1,
+			wantSubstr: "after post-fence mark",
+		},
+		{
+			name:      "pre_fence_changed_lsn_recorded_after_fence_reply_excluded",
+			outcome:   history.OK,
+			watch:     ActiveWatch{WatchID: 7, Tenant: "t0", WatchingAt: opt.Some(1), FrameMarks: []int{1, 5}, ChangedMarks: []int{5}, ChangedLSN: opt.Some[logentry.LSN](5), EndedMark: opt.Some(6), PostFenceMark: opt.Some(8)},
+			wantCount: 0,
+		},
+		{
+			name:      "missing_watching_at_does_not_credit_scene",
+			outcome:   history.OK,
+			watch:     ActiveWatch{WatchID: 8, Tenant: "t0", WatchingAt: opt.None[int](), EndedMark: opt.Some(5), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(8)},
+			wantCount: 0,
+			wantScene: 0,
+		},
+		{
+			name:       "changed_lsn_at_or_after_fence_with_early_mark_violates",
+			outcome:    history.OK,
+			watch:      ActiveWatch{WatchID: 9, Tenant: "t0", WatchingAt: opt.Some(1), ChangedMarks: []int{3}, ChangedLSN: opt.Some[logentry.LSN](10), EndedMark: opt.Some(5), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(8)},
+			wantCount:  1,
+			wantSubstr: "at LSN",
+		},
+		{
+			name:       "non_changed_frame_after_fence_end_violates",
+			outcome:    history.OK,
+			watch:      ActiveWatch{WatchID: 10, Tenant: "t0", WatchingAt: opt.Some(1), FrameMarks: []int{5}, EndedMark: opt.Some(5), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(8)},
+			wantCount:  1,
+			wantSubstr: "delivered a frame at mark",
+		},
+		{
+			name:       "probe_n5_entry_refusal_beats_old_changed_lsn",
+			outcome:    history.OK,
+			watch:      ActiveWatch{WatchID: 11, Tenant: "t0", WatchingAt: opt.Some(5), ChangedLSN: opt.Some[logentry.LSN](5), FrameMarks: []int{5}, PostFenceMark: opt.Some(6)},
+			wantCount:  1,
+			wantSubstr: "entered WATCHING",
+		},
+		{
+			name:      "immediate_changed_lsn_without_watching_excluded",
+			outcome:   history.OK,
+			watch:     ActiveWatch{WatchID: 13, Tenant: "t0", ChangedLSN: opt.Some[logentry.LSN](5), ChangedMarks: []int{5}, EndedMark: opt.Some(6), PostFenceMark: opt.Some(8)},
+			wantCount: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, h := setup(tc.outcome)
+			var f checkcore.Findings
+			c.CheckWatches(h, &f, []ActiveWatch{tc.watch})
+			vs := f.Violations()
+			if len(vs) != tc.wantCount {
+				t.Fatalf("violations = %+v (len %d), want %d", vs, len(vs), tc.wantCount)
+			}
+			for _, v := range vs {
+				if v.Invariant != "TN-4" {
+					t.Fatalf("unexpected invariant %q: %s", v.Invariant, v.Message)
+				}
+			}
+			if tc.wantSubstr != "" && !strings.Contains(vs[0].Message, tc.wantSubstr) {
+				t.Fatalf("violation message = %q, want substring %q", vs[0].Message, tc.wantSubstr)
+			}
+			if got := f.Scenes()[SceneFenceEvictedWatch]; got != tc.wantScene {
+				t.Fatalf("SceneFenceEvictedWatch = %d, want %d", got, tc.wantScene)
+			}
+			if got := f.Scenes()[SceneFenceRefusedQuery]; got != 0 {
+				t.Fatalf("SceneFenceRefusedQuery = %d, want 0 (Watch must not credit Query scene)", got)
 			}
 		})
 	}

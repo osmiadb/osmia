@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/watchreg"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // journalRun is the run of the Journal of a shard, a stage of the executor
@@ -262,6 +263,9 @@ func (a *shardApplier) Apply(ticket logentry.Ticket, data []byte) error {
 		}
 	}
 	n.hooks.onBeforeApply(sh, lsn)
+	if sh != n.meta && testport.Enabled {
+		testport.Stall(testport.Clock, testport.WatchApplyHold)
+	}
 	pendingBefore := n.checkpointer.Pending()
 	sh.applyMu.Lock()
 	if n.stats != nil && decErr == nil {

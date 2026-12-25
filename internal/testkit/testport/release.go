@@ -53,6 +53,12 @@ func PageScanThreshold(release, _ int64) int64 { return release }
 // SetSmallPageScan does nothing in the release build.
 func SetSmallPageScan(bool) {}
 
+// WatchHistoryBudget returns defaultBytes in the release build.
+func WatchHistoryBudget(defaultBytes int64) int64 { return defaultBytes }
+
+// SetWatchHistoryBudget does nothing in the release build.
+func SetWatchHistoryBudget(int64) {}
+
 // SceneCount returns 0 in the release build.
 func SceneCount(string) uint64 { return 0 }
 

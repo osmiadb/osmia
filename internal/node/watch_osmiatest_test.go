@@ -5,12 +5,14 @@ package node
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -873,8 +875,15 @@ func TestNodeRunWatchForcedGapCommitAndSharedOverflow(t *testing.T) {
 	for testport.Stalled(testport.Clock, testport.WatchBeforeRegister) < 1 {
 		runtime.Gosched()
 	}
-	// Commit a mutation strictly inside the (q.Close(), RegisterProvisional) gap.
+	// Commit a mutation strictly inside the (q.Close(), RegisterProvisional) gap
+	// and wait until n.watches observes the applied LSN before unblocking.
+	_, _, shardA, _ := distinctShardTenants(t, p)
+	shA := n.byID[ids.ShardID(shardA)]
 	mustRun(t, p, tnA, "INSERT INTO items (id, qty) VALUES (2, 99)")
+	wantLocalLSN := shA.machine.AppliedLSN()
+	for n.watches.PublishedLSN(shA.id) < wantLocalLSN {
+		runtime.Gosched()
+	}
 	testport.SetFault(testport.Clock, testport.WatchBeforeRegister, false)
 	if err := w.Wait(); err != nil {
 		t.Fatalf("RunWatch across forced gap: %v", err)
@@ -925,6 +934,10 @@ func TestNodeRunWatchForcedGapCommitAndSharedOverflow(t *testing.T) {
 		runtime.Gosched()
 	}
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (2, 20)")
+	wantRefLSN := n.global.machine.AppliedLSN()
+	for n.watches.RefPublishedLSN() < wantRefLSN {
+		runtime.Gosched()
+	}
 	testport.SetFault(testport.Clock, testport.WatchBeforeRegister, false)
 	if err := wShared.Wait(); err != nil {
 		t.Fatalf("RunWatch across forced SHARED gap: %v", err)
@@ -1116,6 +1129,199 @@ func TestNodeRunWatchAuthRecheckAtLeastPosCatalogVersion(t *testing.T) {
 			}
 		}
 	})
+}
+
+func decodeWatchTestWatermarkPos(t *testing.T, raw string) (lsn logentry.LSN, refLSN opt.Val[logentry.LSN]) {
+	t.Helper()
+	b, err := base64.RawURLEncoding.Strict().DecodeString(raw)
+	if err != nil {
+		t.Fatalf("decode watermark base64 %q: %v", raw, err)
+	}
+	if len(b) < 55 || b[0] != 1 {
+		t.Fatalf("unexpected watermark header: len=%d ver=%d", len(b), b[0])
+	}
+	off := 1 + 16
+	flag := b[off]
+	off++
+	if flag == 1 {
+		off += 8
+		tidLen := int(b[off])
+		off += 1 + tidLen
+	}
+	lsn = logentry.LSN(binary.BigEndian.Uint64(b[off : off+8]))
+	off += 8
+	hasRef := b[off]
+	off++
+	if hasRef == 1 {
+		refLSN = opt.Some(logentry.LSN(binary.BigEndian.Uint64(b[off : off+8])))
+	}
+	return lsn, refLSN
+}
+
+func TestNodeRunWatchGapAdvancesStaleWRegToAppliedLSN(t *testing.T) {
+	n, p := openTestNode(t, clock.Real{})
+	tnA, _, shardA, _ := distinctShardTenants(t, p)
+	shA := n.byID[ids.ShardID(shardA)]
+
+	mustRun(t, p, tenant.Key{},
+		"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+		"CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED",
+		"CREATE TABLE items (tn tk_string, id INT64, qty INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
+	)
+	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 10)")
+	mustRun(t, p, tnA, "INSERT INTO items (id, qty) VALUES (1, 5)")
+
+	noopAuth := func() (opt.Val[auth.LivePrincipal], error) {
+		return opt.None[auth.LivePrincipal](), nil
+	}
+
+	// 1. Force Phase 1 snapshot(L) -> AddApplied(L+1) -> RegisterProvisional
+	// (captures stale wReg = L) -> evaluateWatchGap -> emitWatchChanged ->
+	// OnShardApplied(L+1).
+	var baseLocalWM string
+	qCtx := queryprocessor.WithWatermarkReport(t.Context(), func(w string) { baseLocalWM = w })
+	if err := p.Query(qCtx, tnA, "SELECT id, qty FROM items ORDER BY id", nil, noopWatchRows{}); err != nil {
+		t.Fatalf("Query baseLocal: %v", err)
+	}
+	baseLocalLSN, _ := decodeWatchTestWatermarkPos(t, baseLocalWM)
+	wantLocalLSN := baseLocalLSN + 1
+	testport.SetFault(testport.Clock, testport.WatchBeforeRegister, true)
+	t.Cleanup(func() { testport.SetFault(testport.Clock, testport.WatchBeforeRegister, false) })
+
+	var localFrames []queryprocessor.WatchFrame
+	watchErrCh := make(chan error, 1)
+	watchWorker := testworkers.Start(1, func(int) error {
+		watchErrCh <- queryprocessor.RunWatch(t.Context(), p, nil, queryprocessor.WatchRequest{
+			Tenant:         tnA,
+			SQL:            "SELECT id, qty FROM items ORDER BY id",
+			AfterWatermark: baseLocalWM,
+			Cap:            internalcap.MintLoopbackQuery(),
+			CheckLiveAuth:  noopAuth,
+			Send: func(f queryprocessor.WatchFrame) error {
+				localFrames = append(localFrames, f)
+				return nil
+			},
+		})
+		return nil
+	})
+	for testport.Stalled(testport.Clock, testport.WatchBeforeRegister) < 1 {
+		runtime.Gosched()
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var hooked atomic.Bool
+	n.watches.SetBeforeApplyLockHook(func(sid ids.ShardID, lsn logentry.LSN) {
+		if sid == shA.id && lsn == wantLocalLSN && hooked.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+	})
+	t.Cleanup(func() { n.watches.SetBeforeApplyLockHook(nil) })
+
+	writer := testworkers.Start(1, func(int) error {
+		_, _, werr := p.ExecuteBatch(t.Context(), queryprocessor.Batch{
+			Tenant: tnA,
+			Steps:  []queryprocessor.Step{{SQL: "INSERT INTO items (id, qty) VALUES (2, 42)"}},
+			Auth:   queryprocessor.DataBatch(internalcap.MintLoopbackDataTx()),
+		})
+		return werr
+	})
+	<-entered
+	if got := n.watches.PublishedLSN(shA.id); got != baseLocalLSN {
+		testport.SetFault(testport.Clock, testport.WatchBeforeRegister, false)
+		close(release)
+		_ = errors.Join(watchWorker.Wait(), writer.Wait())
+		t.Fatalf("expected watchreg PublishedLSN to still be stale %d inside hook, got %d", baseLocalLSN, got)
+	}
+	testport.SetFault(testport.Clock, testport.WatchBeforeRegister, false)
+	werr := <-watchErrCh
+	close(release)
+	if err := errors.Join(werr, watchWorker.Wait(), writer.Wait()); err != nil {
+		t.Fatalf("local stale-wReg test failed: %v", err)
+	}
+	if len(localFrames) != 1 || localFrames[0].State != queryprocessor.WatchStateChanged {
+		t.Fatalf("local gap frames = %+v, want single WATCH_STATE_CHANGED", localFrames)
+	}
+	gotLocalLSN, _ := decodeWatchTestWatermarkPos(t, localFrames[0].Watermark)
+	if gotLocalLSN < wantLocalLSN {
+		t.Fatalf("local gap CHANGED watermark LSN = %d, want >= %d (stale wReg leaked)", gotLocalLSN, wantLocalLSN)
+	}
+
+	// 2. Force Phase 1 snapshot(R) -> RefKV ApplyEntry(R+1) + Global
+	// AddApplied(R+1) -> RegisterProvisional (captures stale wReg.RefLSN = R)
+	// -> evaluateWatchGap -> emitWatchChanged -> OnRefApplied(R+1).
+	var baseRefWM string
+	rCtx := queryprocessor.WithWatermarkReport(t.Context(), func(w string) { baseRefWM = w })
+	if err := p.Query(rCtx, tnA, "SELECT id, lim FROM plans ORDER BY id", nil, noopWatchRows{}); err != nil {
+		t.Fatalf("Query baseRef: %v", err)
+	}
+	_, baseRefOpt := decodeWatchTestWatermarkPos(t, baseRefWM)
+	baseRefLSN, ok := baseRefOpt.Get()
+	if !ok {
+		t.Fatalf("expected RefLSN on baseRefWM")
+	}
+	wantRefLSN := baseRefLSN + 1
+	testport.SetFault(testport.Clock, testport.WatchBeforeRegister, true)
+	var refFrames []queryprocessor.WatchFrame
+	refWatchErrCh := make(chan error, 1)
+	refWatchWorker := testworkers.Start(1, func(int) error {
+		refWatchErrCh <- queryprocessor.RunWatch(t.Context(), p, nil, queryprocessor.WatchRequest{
+			Tenant:         tnA,
+			SQL:            "SELECT id, lim FROM plans ORDER BY id",
+			AfterWatermark: baseRefWM,
+			Cap:            internalcap.MintLoopbackQuery(),
+			CheckLiveAuth:  noopAuth,
+			Send: func(f queryprocessor.WatchFrame) error {
+				refFrames = append(refFrames, f)
+				return nil
+			},
+		})
+		return nil
+	})
+	for testport.Stalled(testport.Clock, testport.WatchBeforeRegister) < 1 {
+		runtime.Gosched()
+	}
+
+	refEntered := make(chan struct{})
+	refRelease := make(chan struct{})
+	var refHooked atomic.Bool
+	n.watches.SetBeforeRefApplyLockHook(func(lsn logentry.LSN) {
+		if lsn == wantRefLSN && refHooked.CompareAndSwap(false, true) {
+			close(refEntered)
+			<-refRelease
+		}
+	})
+	t.Cleanup(func() { n.watches.SetBeforeRefApplyLockHook(nil) })
+
+	refWriter := testworkers.Start(1, func(int) error {
+		_, _, rerr := p.ExecuteBatch(t.Context(), queryprocessor.Batch{
+			Steps: []queryprocessor.Step{{SQL: "INSERT INTO plans (id, lim) VALUES (2, 20)"}},
+			Auth:  queryprocessor.DataBatch(internalcap.MintLoopbackDataTx()),
+		})
+		return rerr
+	})
+	<-refEntered
+	if got := n.watches.RefPublishedLSN(); got != baseRefLSN {
+		testport.SetFault(testport.Clock, testport.WatchBeforeRegister, false)
+		close(refRelease)
+		_ = errors.Join(refWatchWorker.Wait(), refWriter.Wait())
+		t.Fatalf("expected watchreg RefPublishedLSN to still be stale %d inside hook, got %d", baseRefLSN, got)
+	}
+	testport.SetFault(testport.Clock, testport.WatchBeforeRegister, false)
+	rwErr := <-refWatchErrCh
+	close(refRelease)
+	if err := errors.Join(rwErr, refWatchWorker.Wait(), refWriter.Wait()); err != nil {
+		t.Fatalf("ref stale-wReg test failed: %v", err)
+	}
+	if len(refFrames) != 1 || refFrames[0].State != queryprocessor.WatchStateChanged {
+		t.Fatalf("ref gap frames = %+v, want single WATCH_STATE_CHANGED", refFrames)
+	}
+	_, gotRefOpt := decodeWatchTestWatermarkPos(t, refFrames[0].Watermark)
+	gotRefLSN, hasRef := gotRefOpt.Get()
+	if !hasRef || gotRefLSN < wantRefLSN {
+		t.Fatalf("ref gap CHANGED watermark RefLSN = (%d, present=%t), want >= %d (stale wReg.RefLSN leaked)", gotRefLSN, hasRef, wantRefLSN)
+	}
 }
 
 type noopWatchRows struct{}

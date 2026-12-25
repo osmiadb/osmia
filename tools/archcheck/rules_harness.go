@@ -17,7 +17,7 @@ const (
 	rangegenModulePolicy    = "the code of test/rangegen may import of the module only test/harness/history and test/harness/sqlmodel"
 	boundaryPolicy          = "test/boundary may import only internal/journal/..., internal/format/ids, internal/format/logentry, internal/environment/..., and internal/testkit/..."
 	checkPolicy             = "test/harness/check may import only the packages of internal/ that tools/archcheck lists for it, and no binder, planner, executor, Adjudicator, node, or server"
-	checkModulePolicy       = "test/harness/check/... may import of the module only test/harness/history, test/harness/sqlmodel, and test/harness/workload; test/harness/check may also import test/harness/check/checkcore and the registered oracle packages, each registered oracle may also import test/harness/check/checkcore, and test/harness/check/checkcore may import no other package under test/harness/check"
+	checkModulePolicy       = "test/harness/check/... may import of the module only test/harness/history, test/harness/sqlmodel, and test/harness/workload; test/harness/check may also import test/harness/check/checkcore and the registered oracle packages, each registered oracle (and each standalone harness oracle) may also import test/harness/check/checkcore, and test/harness/check/checkcore may import no other package under test/harness/check"
 	workloadPolicy          = "test/harness/workload may import only internal/opt, internal/format/..., internal/gen/..., internal/queryprocessor/catalog, internal/queryprocessor/access/codec, internal/queryprocessor/sql/syntax, internal/queryprocessor/types/..., and internal/testkit/leakcheck"
 	workloadModulePolicy    = "test/harness/workload may import of the module only test/harness/history and test/harness/sqlmodel"
 	historyPolicy           = "test/harness/history may import only internal/format/..., internal/gen/..., internal/opt, and internal/testkit/leakcheck"
@@ -179,12 +179,21 @@ var checkOracles = []string{
 	"test/harness/check/txmodel",
 }
 
+// checkHarnessOracles lists oracle sub-packages under test/harness/check that
+// test/harness invokes directly instead of through test/harness/check. Each
+// package in this list may import checkcore and no sibling oracle or root
+// check package, and root check may not import it.
+var checkHarnessOracles = []string{
+	"test/harness/check/watchcheck",
+}
+
 // checkAllowedModule reports whether the package <from> under
 // test/harness/check may import the package <to> of the module: every package
 // under test/harness/check may import the history, the model of SQL, and the
 // workload definitions; test/harness/check may import checkcore and the
-// registered oracle packages; each registered oracle may import checkcore; and
-// checkcore imports no package under test/harness/check.
+// registered oracle packages; each registered oracle and each standalone
+// harness oracle may import checkcore; and checkcore imports no package under
+// test/harness/check.
 func checkAllowedModule(from, to string) bool {
 	if under(to, []string{"test/harness/history", "test/harness/sqlmodel", "test/harness/workload"}) {
 		return true
@@ -192,7 +201,7 @@ func checkAllowedModule(from, to string) bool {
 	switch {
 	case from == checkRootPkg:
 		return to == checkCorePkg || slices.Contains(checkOracles, to)
-	case slices.Contains(checkOracles, from):
+	case slices.Contains(checkOracles, from) || slices.Contains(checkHarnessOracles, from):
 		return to == checkCorePkg
 	default:
 		return false

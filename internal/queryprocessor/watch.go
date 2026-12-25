@@ -165,6 +165,11 @@ func runWatchAttempt(
 	after opt.Val[watermark.Pos],
 	attempt int,
 ) (retry bool, err error) {
+	if p1.releaseHold != nil {
+		defer func() {
+			err = errors.Join(err, p1.releaseHold())
+		}()
+	}
 	if testport.Enabled {
 		testport.Stall(testport.Clock, testport.WatchBeforeRegister)
 	}
@@ -216,7 +221,11 @@ func runWatchAttempt(
 	}
 	if gapOutcome != nil {
 		handle.Close()
-		return false, emitWatchChanged(ctx, sp, wreg, targetID, req, p1.surviving, gapOutcome, wReg)
+		pos, perr := advanceGapWatchPos(sp, wReg, p1.record.ReadsShared)
+		if perr != nil {
+			return false, perr
+		}
+		return false, emitWatchChanged(ctx, sp, wreg, targetID, req, p1.surviving, gapOutcome, pos)
 	}
 	if ev, woken := handle.TryWake(); woken {
 		handle.Close()
@@ -306,9 +315,10 @@ func (watchPhase1CatalogChanged) watchPhase1Step()    {}
 func (watchPhase1CatalogChanged) watchPhase1Outcome() {}
 
 type watchPhase1Evaluated struct {
-	wNow      WatchPos
-	record    watchscan.Record
-	surviving WatchSurvivingTargets
+	wNow        WatchPos
+	record      watchscan.Record
+	surviving   WatchSurvivingTargets
+	releaseHold func() error
 }
 
 func (watchPhase1Evaluated) watchPhase1Step()    {}
@@ -395,7 +405,12 @@ func runWatchPhase1(
 	if err != nil {
 		return nil, knownAfter, err
 	}
-	defer release()
+	pinHold := false
+	defer func() {
+		if !pinHold {
+			release()
+		}
+	}()
 	if err := sp.catchUpCatalog(p1Ctx, targetID); err != nil {
 		return nil, knownAfter, err
 	}
@@ -459,6 +474,17 @@ func runWatchPhase1(
 			sCatVer:   sCatVer,
 			after:     after,
 		})
+		if runErr == nil {
+			if step, ok := stepRes.(watchPhase1Evaluated); ok && testport.Enabled && testport.Defect(testport.DefectWatchPinsPhase1Snapshot) {
+				pinHold = true
+				step.releaseHold = func() error {
+					cerr := q.Close()
+					release()
+					return cerr
+				}
+				return step, nextAfter, nil
+			}
+		}
 		if cerr := q.Close(); cerr != nil {
 			return nil, nextAfter, errors.Join(runErr, cerr)
 		}
@@ -629,9 +655,18 @@ func evaluateWatchGap(
 	attempt int,
 ) (outcome WatchOutcome, retry bool) {
 	if wReg.ShardMapEpoch != wBase.ShardMapEpoch {
+		if testport.Enabled {
+			testport.Scene(testport.WatchGapTriggered)
+		}
 		return WatchOutcomeCatalogChanged{}, false
 	}
+	if testport.Enabled && testport.Defect(testport.DefectWatchDropsGapCheck) {
+		return nil, false
+	}
 	if record.ReadsShared && !wBase.RefLSN.IsSome() {
+		if testport.Enabled {
+			testport.Scene(testport.WatchGapTriggered)
+		}
 		return WatchOutcomeHistoryOverflow{}, false
 	}
 	localCat, localData := splitWatchRanges(record.LocalReads)
@@ -647,15 +682,30 @@ func evaluateWatchGap(
 	}
 	if localCatRes == WatchHistoryTrimmed || localDataRes == WatchHistoryTrimmed ||
 		refCatRes == WatchHistoryTrimmed || refDataRes == WatchHistoryTrimmed {
+		if testport.Enabled {
+			testport.Scene(testport.WatchHistoryTrimmed)
+			if testport.Defect(testport.DefectWatchSwallowsHistoryTrimmed) {
+				return nil, false
+			}
+		}
 		if !hasAfter && attempt < maxWatchGapRetries {
 			return nil, true
+		}
+		if testport.Enabled {
+			testport.Scene(testport.WatchGapTriggered)
 		}
 		return WatchOutcomeHistoryOverflow{}, false
 	}
 	if localCatRes == WatchHistoryChanged || refCatRes == WatchHistoryChanged {
+		if testport.Enabled {
+			testport.Scene(testport.WatchGapTriggered)
+		}
 		return WatchOutcomeCatalogChanged{}, false
 	}
 	if localDataRes == WatchHistoryChanged || refDataRes == WatchHistoryChanged {
+		if testport.Enabled {
+			testport.Scene(testport.WatchGapTriggered)
+		}
 		return WatchOutcomeChanged{}, false
 	}
 	return nil, false
@@ -751,6 +801,53 @@ func emitWatchChanged(
 	}
 	wreg.RecordEvent(targetID, outcome)
 	return nil
+}
+
+// advanceGapWatchPos raises a gap-detected WatchPos to at least the currently
+// published storage View (and RefKV View when applicable) within the same
+// ShardMapEpoch, closing the window where CommitHistory/RefCommitHistory
+// already contain an applied entry before OnShardApplied/OnRefApplied updated
+// watchreg. Unapplied pending entries do not advance Views.
+func advanceGapWatchPos(sp *Processor, wReg WatchPos, readsShared bool) (WatchPos, error) {
+	pos := wReg
+	epochBefore := sp.router.ShardMapEpoch()
+	v, err := sp.storage.View()
+	if err != nil {
+		return WatchPos{}, snapshots.StateStopped()
+	}
+	vLSN := v.LSN()
+	vCat := ids.CatalogVersion(v.CatalogVersion())
+	if cerr := v.Close(); cerr != nil {
+		return WatchPos{}, cerr
+	}
+	sameEpoch := epochBefore == wReg.ShardMapEpoch && sp.router.ShardMapEpoch() == wReg.ShardMapEpoch
+	if sameEpoch {
+		pos.LSN = max(pos.LSN, vLSN)
+		pos.CatalogVersion = max(pos.CatalogVersion, vCat)
+	}
+	needRef := readsShared || pos.RefLSN.IsSome()
+	if ta, isTenant := sp.sharedRefs.TenantAccess(); isTenant && needRef {
+		rv, err := ta.Ref().View()
+		if err != nil {
+			return WatchPos{}, snapshots.StateStopped()
+		}
+		rLSN := rv.LSN()
+		rCat := ids.CatalogVersion(rv.CatalogVersion())
+		if cerr := rv.Close(); cerr != nil {
+			return WatchPos{}, cerr
+		}
+		if cur, ok := pos.RefLSN.Get(); ok {
+			pos.RefLSN = opt.Some(max(cur, rLSN))
+		} else {
+			pos.RefLSN = opt.Some(rLSN)
+		}
+		pos.CatalogVersion = max(pos.CatalogVersion, rCat)
+	} else if !isTenant && sameEpoch {
+		if cur, ok := pos.RefLSN.Get(); ok {
+			pos.RefLSN = opt.Some(max(cur, vLSN))
+		}
+	}
+	return pos, nil
 }
 
 func encodeWatchPos(r ShardRouter, tn tenant.Key, pos WatchPos) (string, error) {

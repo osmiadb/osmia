@@ -28,6 +28,8 @@ const (
 	// fileConsumes holds the record of the Consumers, one record on each
 	// line.
 	fileConsumes = "consumes.jsonl"
+	// fileWatchHistory holds the Watch wire records, one record on each line.
+	fileWatchHistory = "watch_history.jsonl"
 )
 
 // keptRun is the content of fileRun.
@@ -84,6 +86,11 @@ func (r *Result) Keep(dir string) error {
 	}
 	if err := writeFile(filepath.Join(dir, fileConsumes), func(w *bufio.Writer) error { return writeConsumes(w, r.Consumes) }); err != nil {
 		return err
+	}
+	if len(r.WatchHistory) > 0 {
+		if err := writeFile(filepath.Join(dir, fileWatchHistory), func(w *bufio.Writer) error { return history.WriteWatchHistory(w, r.WatchHistory) }); err != nil {
+			return err
+		}
 	}
 	return writeFile(filepath.Join(dir, fileCommits), func(w *bufio.Writer) error { return writeCommits(w, r.Commits) })
 }

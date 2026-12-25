@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/process/memlimit"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // maxHistoryBytes is the combined budget of the history for one shard across
@@ -508,7 +509,7 @@ type CommitHistory struct {
 // NewCommitHistory returns an empty CommitHistory whose continuous-apply floor
 // is floor, bounded at the 128 MiB per-shard history budget.
 func NewCommitHistory(floor logentry.LSN) *CommitHistory {
-	return NewCommitHistoryWithBudget(floor, maxHistoryBytes)
+	return NewCommitHistoryWithBudget(floor, testport.WatchHistoryBudget(maxHistoryBytes))
 }
 
 // NewCommitHistoryWithBudget returns an empty CommitHistory with floor and
@@ -909,7 +910,8 @@ func (c *CommitHistory) CheckWatch(snapshot logentry.LSN, reads []commitrequest.
 		return WatchHistoryTrimmed
 	}
 	for _, r := range reads {
-		if c.conflict.overlapsAfter(r, snapshot) || c.watchOnly.overlapsAfter(r, snapshot) {
+		if c.conflict.overlapsAfter(r, snapshot) || c.watchOnly.overlapsAfter(r, snapshot) ||
+			(testport.Enabled && testport.Defect(testport.DefectWatchLeaksUnappliedAppend) && c.pending.overlapsAfter(r, snapshot)) {
 			return WatchHistoryChanged
 		}
 	}

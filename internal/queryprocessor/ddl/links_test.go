@@ -263,10 +263,10 @@ func TestAddPendingTypeUserEnforcesDefinitionAndCatalogLimits(t *testing.T) {
 		if err := tx.Put(catalog.DescriptorKey(target.ID), raw); err != nil {
 			t.Fatal(err)
 		}
-		err = AddPendingTypeUser(tx, target, 99999, 1, longName)
+		err = addPendingTypeUser(tx, target, 99999, 1, longName)
 		de, ok := errors.AsType[*dberr.Error](err)
 		if !ok || de.Reason() != reasons.SizeLimitExceeded {
-			t.Fatalf("AddPendingTypeUser over DefinitionMaxBytes = %v, want SIZE_LIMIT_EXCEEDED", err)
+			t.Fatalf("addPendingTypeUser over DefinitionMaxBytes = %v, want SIZE_LIMIT_EXCEEDED", err)
 		}
 		if meta := errMetadata(t, de); meta[reasons.MetadataLimit.Name()] != "definition" {
 			t.Fatalf("metadata = %v, want limit=definition", meta)
@@ -297,10 +297,10 @@ func TestAddPendingTypeUserEnforcesDefinitionAndCatalogLimits(t *testing.T) {
 		if got, err := tx.CatalogBytes(); err != nil || got != catalog.MaxBytes {
 			t.Fatalf("seeded CatalogBytes = (%d, %v), want %d", got, err, catalog.MaxBytes)
 		}
-		err = AddPendingTypeUser(tx, target, 2000, 1, fmt.Sprintf("public.%s", strings.Repeat("u", 40)))
+		err = addPendingTypeUser(tx, target, 2000, 1, fmt.Sprintf("public.%s", strings.Repeat("u", 40)))
 		de, ok := errors.AsType[*dberr.Error](err)
 		if !ok || de.Reason() != reasons.SizeLimitExceeded {
-			t.Fatalf("AddPendingTypeUser over catalog.MaxBytes = %v, want SIZE_LIMIT_EXCEEDED", err)
+			t.Fatalf("addPendingTypeUser over catalog.MaxBytes = %v, want SIZE_LIMIT_EXCEEDED", err)
 		}
 		if meta := errMetadata(t, de); meta[reasons.MetadataLimit.Name()] != "catalog" {
 			t.Fatalf("metadata = %v, want limit=catalog", meta)

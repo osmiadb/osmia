@@ -298,3 +298,53 @@ func TestStartJobBindZeroRewriteValidationOps(t *testing.T) {
 		}
 	}
 }
+
+// SET DEFAULT waits only for the jobs that depend on the DEFAULT of the column.
+func TestSetDefaultDuringAPendingJob(t *testing.T) {
+	orgTT := &catalog.NominalType{ID: 90, Base: types.Of(types.String), IsTenant: true}
+	base := catalog.NewTable(101)
+	for _, name := range []string{"id", "s"} {
+		if _, err := base.AddColumn(name, types.Of(types.String)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nullStr, err := types.NullableOf(types.Of(types.String))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := base.AddColumn("ns", nullStr); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	jid, err := ids.ParseJobID("01947c00-0000-7000-8000-000000000089")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, column string
+		spec         catalog.OnlineDDLStart
+		want         reasons.Error
+	}{
+		{"add index", "s", catalog.StartAddIndex{Column: 2}, reasons.Error{}},
+		{"add unique", "s", catalog.StartAddUnique{Name: "u_s", Columns: []catalog.ColumnID{2}}, reasons.Error{}},
+		{"set not null", "ns", catalog.StartSetNotNull{Column: 3}, reasons.JobInProgress},
+		{"set tenant type", "s", catalog.StartSetColumnTenantType{Column: 2, TenantTypeID: ids.TenantTypeID(orgTT.ID), Schema: "public", Name: "org_id"}, reasons.JobInProgress},
+		{"add column", "added", catalog.StartBackfillColumn{Column: catalog.Column{Name: "added", Type: nullStr, Default: &catalog.Expression{SQL: "'x'"}}}, reasons.JobInProgress},
+	} {
+		pending, err := catalog.BeginOnlineDDL(base, jid, tc.spec)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		cat := validateCatalog{tables: tables{"t": pending}, types: map[string]*catalog.NominalType{"org_id": orgTT}}
+		_, err = bindAlter(t, "ALTER TABLE t ALTER COLUMN "+tc.column+" SET DEFAULT 'ok'", cat, cat, cat)
+		if tc.want == (reasons.Error{}) {
+			if err != nil {
+				t.Errorf("SET DEFAULT during %s = %v, want nil", tc.name, err)
+			}
+		} else if reasonOf(err) != tc.want {
+			t.Errorf("SET DEFAULT during %s = %v, want %v", tc.name, err, tc.want.Reason())
+		}
+	}
+}

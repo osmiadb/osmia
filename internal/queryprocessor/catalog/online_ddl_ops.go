@@ -398,6 +398,17 @@ func beginRebuildKey(out *Table, jobID ids.JobID, s StartRebuildKey) error {
 	})
 }
 
+// PendingHeader returns the header of the pending DDL operation of jobID in t,
+// and false when t has none.
+func (t *Table) PendingHeader(jobID ids.JobID) (PendingDDLHeader, bool) {
+	for _, p := range t.PendingDDL {
+		if p != nil && p.DDLHeader().JobID == jobID {
+			return p.DDLHeader(), true
+		}
+	}
+	return PendingDDLHeader{}, false
+}
+
 func findPendingDDL(t *Table, jobID ids.JobID) (int, PendingDDL, error) {
 	if t == nil {
 		return -1, nil, fmt.Errorf("pending DDL lookup: table is nil")

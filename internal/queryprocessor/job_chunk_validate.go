@@ -55,35 +55,3 @@ func prepareColumnValidation(tbl *catalog.Table, colID catalog.ColumnID) (prepar
 	}
 	return preparedColumnValidation{colPos: pos, writeType: writeType}, nil
 }
-
-func checkPendingTenantTypeInTx(tx interface {
-	Get(catalog.ReadSource, []byte) ([]byte, bool, error)
-}, t *catalog.Table, jobID ids.JobID) error {
-	for _, p := range t.PendingDDL {
-		if p == nil || p.DDLHeader().JobID != jobID {
-			continue
-		}
-		op, ok := p.(catalog.PendingSetColumnTenantType)
-		if !ok {
-			return nil
-		}
-		id := catalog.ObjectID(op.TenantTypeID)
-		raw, found, err := tx.Get(nil, catalog.DescriptorKey(id))
-		if err != nil {
-			return err
-		}
-		if !found {
-			return dberr.Internal(fmt.Errorf("nominal type %d for pending DDL job %s on table %d not found", id, jobID, t.ID))
-		}
-		desc, err := catalog.DecodeDescriptor(id, raw)
-		if err != nil {
-			return err
-		}
-		nt, isNT := desc.(*catalog.NominalType)
-		if !isNT || !nt.IsTenant || nt.Base.Kind() != types.String {
-			return dberr.Internal(fmt.Errorf("descriptor %d for pending DDL job %s is not a STRING tenant type", id, jobID))
-		}
-		return nil
-	}
-	return nil
-}

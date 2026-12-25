@@ -357,8 +357,8 @@ func TestEncodeWideTableUsesPrecomputedWriteTypes(t *testing.T) {
 	}
 	ref := catalog.TableRef{Def: def, Name: "public.wide"}
 	plain := Prepare(ref)
-	if len(plain.writeTypes) != 0 {
-		t.Fatalf("plain Prepare populated writeTypes len=%d, want 0", len(plain.writeTypes))
+	if len(preparedTypes(plain)) != 0 {
+		t.Fatalf("plain Prepare populated writeTypes len=%d, want 0", len(preparedTypes(plain)))
 	}
 	allocsPlain := testing.AllocsPerRun(50, func() {
 		if _, err := Encode(plain, vals); err != nil {
@@ -375,8 +375,8 @@ func TestEncodeWideTableUsesPrecomputedWriteTypes(t *testing.T) {
 		t.Fatal(err)
 	}
 	preparedNN := Prepare(catalog.TableRef{Def: withNotNull, Name: "public.wide"})
-	if len(preparedNN.writeTypes) != len(withNotNull.Columns) {
-		t.Fatalf("pending NOT NULL Prepare writeTypes len=%d, want %d", len(preparedNN.writeTypes), len(withNotNull.Columns))
+	if len(preparedTypes(preparedNN)) != len(withNotNull.Columns) {
+		t.Fatalf("pending NOT NULL Prepare writeTypes len=%d, want %d", len(preparedTypes(preparedNN)), len(withNotNull.Columns))
 	}
 	allocsNN := testing.AllocsPerRun(50, func() {
 		if _, err := Encode(preparedNN, vals); err != nil {
@@ -394,8 +394,8 @@ func TestEncodeWideTableUsesPrecomputedWriteTypes(t *testing.T) {
 		t.Fatal(err)
 	}
 	prepared := Prepare(catalog.TableRef{Def: withPending, Name: "public.wide"})
-	if len(prepared.writeTypes) != len(withPending.Columns) {
-		t.Fatalf("pending Prepare writeTypes len=%d, want %d", len(prepared.writeTypes), len(withPending.Columns))
+	if len(preparedTypes(prepared)) != len(withPending.Columns) {
+		t.Fatalf("pending Prepare writeTypes len=%d, want %d", len(preparedTypes(prepared)), len(withPending.Columns))
 	}
 	allocsPending := testing.AllocsPerRun(50, func() {
 		if _, err := Encode(prepared, vals); err != nil {
@@ -425,5 +425,42 @@ func TestEncodeWideTableUsesPrecomputedWriteTypes(t *testing.T) {
 	}
 	if _, err := Encode(unprepared, badTenant); err == nil {
 		t.Fatal("unprepared Encode accepted invalid tenant string")
+	}
+}
+
+func preparedTypes(t Table) []types.Type {
+	p, _ := t.prepared.Get()
+	return p.types
+}
+
+// A prepared Table that gets another definition checks writes against that
+// definition.
+func TestEncodeAfterTheDefinitionChangesChecksTheNewWriteTypes(t *testing.T) {
+	def := catalog.NewTable(78)
+	if _, err := def.AddColumn("id", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := def.AddColumn("ns", typestest.Nullable(types.Of(types.String))); err != nil {
+		t.Fatal(err)
+	}
+	if err := def.SetPrimaryKey("_pk", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	jid, err := ids.ParseJobID("01947c00-0000-7000-8000-000000000078")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := catalog.BeginOnlineDDL(def, jid, catalog.StartSetNotNull{Column: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := []types.Value{types.Int64Value(1), types.Null()}
+	tbl := Prepare(catalog.TableRef{Def: def, Name: "public.t"})
+	if _, err := Encode(tbl, row); err != nil {
+		t.Fatalf("Encode of NULL before SET NOT NULL = %v, want nil", err)
+	}
+	tbl.Def = pending
+	if _, err := Encode(tbl, row); err == nil {
+		t.Fatal("Encode of NULL under pending SET NOT NULL succeeded, want NOT_NULL_VIOLATION")
 	}
 }

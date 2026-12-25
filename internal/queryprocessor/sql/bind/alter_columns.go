@@ -453,7 +453,7 @@ func (b alterBinder) alterDefault(s *syntax.SchemaAlteration, a *alteration) err
 		return nil
 	}
 	if t, isTable := a.def.table(); isTable {
-		if err := checkPendingColumnAlter(t, full, col.ID, dberr.Sprintf("SET DEFAULT on column %s", dberr.IdentOf(col))); err != nil {
+		if err := checkPendingDefaultChange(t, full, col.ID, dberr.Sprintf("SET DEFAULT on column %s", dberr.IdentOf(col))); err != nil {
 			return err
 		}
 	}

@@ -124,8 +124,13 @@ func TestJobsValidateZeroRewriteAcrossScopesWithSealedCparts(t *testing.T) {
 		}
 	}
 
-	// Advance os_clock past colMarkAge so colbuild executes a maintenance pass
-	// and rewrites any sealed .cpart whose rows were dirtied during validation.
+	// colbuild stamps the time of a mark in the first pass that sees it, so
+	// let passes run before the jump. Then advance os_clock past colMarkAge so
+	// that a pass rewrites any sealed .cpart whose rows validation dirtied.
+	for range 20 {
+		advanceClock(control, time.Second)
+		columnarStepBytes(t, s, "rewrite")
+	}
 	advanceClock(control, colMarkAge+time.Minute)
 	if procrunner.Until(2*time.Second, func() bool {
 		advanceClock(control, 200*time.Millisecond)

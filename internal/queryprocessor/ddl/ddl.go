@@ -16,6 +16,13 @@
 // of the objects on the other side (links.go, stream.go). A Stream lists its
 // Consumers in the same way (consumer.go).
 //
+// An online DDL job changes a table in steps, each in its own transaction.
+// This package alone writes what a step changes: the table, its peers, and
+// the users of a nominal type (online.go). A caller decides whether the job
+// may take a step, and writes no descriptor. Staging, promoting, and pausing
+// a job check the limits of the catalog. Finalizing and aborting do not,
+// because a job must be able to end.
+//
 // The functions write no row of a table. When a statement takes a table, an
 // index, a unique constraint, or a column with AUTO_INCREMENT away, they
 // remove the ranges of its keys, as catalog.TableSpans and
@@ -183,11 +190,16 @@ func checkColumnTypes(t *catalog.Table) error {
 // commit writes the definition with its commit time in that anchor. The time is a fixed-size field, so the definition has the
 // size that the limits checked.
 func putDefinition(tx Txn, d catalog.Descriptor, name string) error {
+	return putNamed(tx, d, qualifiedIdent(name))
+}
+
+// putNamed is putDefinition with the name as an identifier.
+func putNamed(tx Txn, d catalog.Descriptor, name dberr.Ident) error {
 	descriptor, err := catalog.EncodeDescriptor(d)
 	if err != nil {
 		return err
 	}
-	if err := catalog.CheckDefinition(d, qualifiedIdent(name), descriptor); err != nil {
+	if err := catalog.CheckDefinition(d, name, descriptor); err != nil {
 		return err
 	}
 	before, err := tx.CatalogBytes()

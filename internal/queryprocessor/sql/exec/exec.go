@@ -8,7 +8,9 @@
 // writes until the commit. A statement reads through Get and Scan what
 // decides the conflicts of the transaction: the keys and the ranges that it
 // reads. The executor reads no name and builds no key: the plan holds the
-// tables, and access builds the keys.
+// tables, and access builds the keys. For an online DDL job the executor
+// maps the plan to the operation of the catalog, and passes each step to
+// package ddl, which owns the descriptors (online_ddl.go).
 //
 // A statement reads through a ReadContext, which has no method that writes
 // and is constructed only from a pure SnapshotContext (ReadOnly), a

@@ -485,3 +485,35 @@ func checkPendingColumnAlter(t *catalog.Table, full string, colID catalog.Column
 	}
 	return nil
 }
+
+// checkPendingDefaultChange fails with JOB_IN_PROGRESS when a pending job
+// changes what the DEFAULT of the column colID must agree with: its NOT NULL,
+// its type, or the values that a new column gets. A job that builds or
+// rebuilds a key or a link over the column does not depend on the DEFAULT.
+func checkPendingDefaultChange(t *catalog.Table, full string, colID catalog.ColumnID, what dberr.Msg) error {
+	for _, p := range t.PendingDDL {
+		if p == nil {
+			continue
+		}
+		hit := catalog.MatchPendingDDL(p, catalog.PendingDDLCases[bool]{
+			AddIndex:  func(catalog.PendingAddIndex) bool { return false },
+			AddUnique: func(catalog.PendingAddUnique) bool { return false },
+			AddCheck:  func(catalog.PendingAddCheck) bool { return false },
+			AddLink:   func(catalog.PendingAddLink) bool { return false },
+			SetNotNull: func(op catalog.PendingSetNotNull) bool {
+				return op.ColumnID == colID
+			},
+			SetColumnTenantType: func(op catalog.PendingSetColumnTenantType) bool {
+				return op.ColumnID == colID
+			},
+			BackfillColumn: func(op catalog.PendingBackfillColumn) bool {
+				return op.ColumnID == colID
+			},
+			RebuildKey: func(catalog.PendingRebuildKey) bool { return false },
+		})
+		if hit {
+			return jobInProgressErr(p.DDLHeader().JobID, full, what)
+		}
+	}
+	return nil
+}

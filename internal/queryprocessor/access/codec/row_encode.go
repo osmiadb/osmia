@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -27,10 +28,9 @@ func Prepare(t catalog.TableRef) Table {
 		out.decoder = d
 	}
 	if !hasWriteTypePending(t.Def) {
-		out.preparedWriteTypes = true
+		out.prepared = opt.Some(preparedWrite{def: t.Def})
 	} else if wt, ok := prepareWriteTypes(t.Def); ok {
-		out.writeTypes = wt
-		out.preparedWriteTypes = true
+		out.prepared = opt.Some(preparedWrite{def: t.Def, types: wt})
 	}
 	return out
 }
@@ -96,19 +96,20 @@ func Encode(t Table, values []types.Value) (Row, error) {
 	if len(values) != len(def.Columns) {
 		return Row{}, fmt.Errorf("encode a row of the table %d: the row has %d values, and the table has %d columns", def.ID, len(values), len(def.Columns))
 	}
-	hasPending := len(def.PendingDDL) > 0
-	useCached := t.preparedWriteTypes && len(t.writeTypes) == len(def.Columns)
+	prepared, ok := t.prepared.Get()
+	cached := ok && prepared.def == def
 	for j, c := range def.Columns {
 		writeType := c.Type
-		if hasPending {
-			if useCached {
-				writeType = t.writeTypes[j]
-			} else if !t.preparedWriteTypes {
-				var err error
-				writeType, err = catalog.WriteColumnType(def, c.ID)
-				if err != nil {
-					return Row{}, err
-				}
+		switch {
+		case cached:
+			if len(prepared.types) > 0 {
+				writeType = prepared.types[j]
+			}
+		case len(def.PendingDDL) > 0:
+			var err error
+			writeType, err = catalog.WriteColumnType(def, c.ID)
+			if err != nil {
+				return Row{}, err
 			}
 		}
 		if err := CheckWriteValue(t, c, writeType, values[j]); err != nil {

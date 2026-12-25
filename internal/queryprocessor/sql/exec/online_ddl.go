@@ -5,8 +5,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
-	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -14,165 +12,65 @@ import (
 )
 
 // StageOnlineDDL attaches the pending DDL operation described by pl for jobID
-// to pl.TableID's descriptor inside tx, enforcing catalog descriptor and size
-// limits and registering pending tenant-type usage through ddl.
+// to the table of pl inside tx.
 func StageOnlineDDL(tx ddl.Txn, pl *plan.DDLJobPlan, jobID ids.JobID) error {
-	var startSpec catalog.OnlineDDLStart
-	var pendingTenantUser opt.Val[bind.SetColumnTenantTypeJobOp]
+	spec, err := onlineDDLStart(pl)
+	if err != nil {
+		return err
+	}
+	return ddl.StageOnline(tx, pl.TableID, pl.Full, jobID, spec)
+}
+
+func onlineDDLStart(pl *plan.DDLJobPlan) (catalog.OnlineDDLStart, error) {
 	switch op := pl.Op.(type) {
 	case bind.AddIndexJobOp:
-		startSpec = catalog.StartAddIndex{Column: op.Column, KeyVersion: op.KeyVersion}
+		return catalog.StartAddIndex{Column: op.Column, KeyVersion: op.KeyVersion}, nil
 	case bind.AddUniqueJobOp:
-		startSpec = catalog.StartAddUnique{Name: op.Name, Columns: op.Columns, KeyVersion: op.KeyVersion}
+		return catalog.StartAddUnique{Name: op.Name, Columns: op.Columns, KeyVersion: op.KeyVersion}, nil
 	case bind.AddCheckJobOp:
-		startSpec = catalog.StartAddCheck{Name: op.Name, Condition: op.Condition}
+		return catalog.StartAddCheck{Name: op.Name, Condition: op.Condition}, nil
 	case bind.SetNotNullJobOp:
-		startSpec = catalog.StartSetNotNull{Column: op.Column}
+		return catalog.StartSetNotNull{Column: op.Column}, nil
 	case bind.SetColumnTenantTypeJobOp:
-		startSpec = catalog.StartSetColumnTenantType{
+		return catalog.StartSetColumnTenantType{
 			Column:       op.Column,
 			TenantTypeID: ids.TenantTypeID(op.Target.ID),
 			Schema:       op.Target.Schema,
 			Name:         op.Target.Name,
 			NullChange:   op.NullChange,
-		}
-		pendingTenantUser = opt.Some(op)
+		}, nil
 	case bind.RebuildIndexJobOp:
-		startSpec = catalog.StartRebuildKey{
-			Target:     catalog.RebuildIndexTarget{IndexID: op.IndexID},
-			KeyVersion: op.KeyVersion,
-		}
+		return catalog.StartRebuildKey{Target: catalog.RebuildIndexTarget{IndexID: op.IndexID}, KeyVersion: op.KeyVersion}, nil
 	case bind.RebuildUniqueJobOp:
-		startSpec = catalog.StartRebuildKey{
-			Target:     catalog.RebuildUniqueTarget{ConstraintID: op.ConstraintID},
-			KeyVersion: op.KeyVersion,
-		}
+		return catalog.StartRebuildKey{Target: catalog.RebuildUniqueTarget{ConstraintID: op.ConstraintID}, KeyVersion: op.KeyVersion}, nil
 	default:
-		return dberr.Internal(fmt.Errorf("START JOB ALTER TABLE bound unsupported op %T", pl.Op))
+		return nil, dberr.Internal(fmt.Errorf("START JOB ALTER TABLE bound unsupported op %T", pl.Op))
 	}
-
-	descKey := catalog.DescriptorKey(pl.TableID)
-	oldDescBytes, found, err := tx.Get(nil, descKey)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the table %s does not exist", pl.FullIdent))
-	}
-	oldDesc, err := catalog.DecodeDescriptor(pl.TableID, oldDescBytes)
-	if err != nil {
-		return err
-	}
-	oldTbl, ok := oldDesc.(*catalog.Table)
-	if !ok {
-		return dberr.Internal(fmt.Errorf("descriptor %d is %T, want *catalog.Table", pl.TableID, oldDesc))
-	}
-	newTbl, err := catalog.BeginOnlineDDL(oldTbl, jobID, startSpec)
-	if err != nil {
-		return err
-	}
-	newDescBytes, err := catalog.EncodeDescriptor(newTbl)
-	if err != nil {
-		return err
-	}
-	if err := catalog.CheckDefinition(newTbl, pl.FullIdent, newDescBytes); err != nil {
-		return err
-	}
-	beforeBytes, err := tx.CatalogBytes()
-	if err != nil {
-		return err
-	}
-	if err := catalog.CheckGrowth(beforeBytes, beforeBytes+int64(len(newDescBytes)-len(oldDescBytes))); err != nil {
-		return err
-	}
-	if err := tx.Put(descKey, newDescBytes); err != nil {
-		return err
-	}
-	if tOp, hasTenant := pendingTenantUser.Get(); hasTenant {
-		if err := ddl.AddPendingTypeUser(tx, tOp.Target, pl.TableID, tOp.Column, pl.Full); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
-// AbortOnlineDDL removes jobID's pending DDL entry from tableID inside tx,
-// releases any pending tenant-type user entries through ddl, updates affected
-// peer descriptors, and deletes dropped key spans.
+// OnlineDDLTable returns the definition of the table id as tx reads it, and
+// false when the catalog has none.
+func OnlineDDLTable(tx ddl.Txn, id ids.ObjectID) (*catalog.Table, bool, error) {
+	return ddl.OnlineTable(tx, id)
+}
+
+// PromoteOnlineDDL moves jobID of the table old to the write-only stage.
+func PromoteOnlineDDL(tx ddl.Txn, old *catalog.Table, jobID ids.JobID, name dberr.Ident) error {
+	return ddl.PromoteOnline(tx, old, jobID, name)
+}
+
+// SetOnlineDDLPaused writes the pause flag of jobID in the table old, and
+// returns the header of the job after the change.
+func SetOnlineDDLPaused(tx ddl.Txn, old *catalog.Table, jobID ids.JobID, paused bool, name dberr.Ident) (catalog.PendingDDLHeader, error) {
+	return ddl.SetOnlinePaused(tx, old, jobID, paused, name)
+}
+
+// FinalizeOnlineDDL makes the element of jobID in the table old public.
+func FinalizeOnlineDDL(tx ddl.Txn, old *catalog.Table, jobID ids.JobID) error {
+	return ddl.FinalizeOnline(tx, old, jobID)
+}
+
+// AbortOnlineDDL removes jobID's pending DDL operation from the table id.
 func AbortOnlineDDL(tx ddl.Txn, tableID ids.ObjectID, jobID ids.JobID) error {
-	descKey := catalog.DescriptorKey(tableID)
-	raw, found, err := tx.Get(nil, descKey)
-	if err != nil || !found {
-		return err
-	}
-	desc, err := catalog.DecodeDescriptor(tableID, raw)
-	if err != nil {
-		return err
-	}
-	oldTbl, ok := desc.(*catalog.Table)
-	if !ok {
-		return dberr.Internal(fmt.Errorf("descriptor %d is %T, want *catalog.Table", tableID, desc))
-	}
-	hasPending := false
-	for _, p := range oldTbl.PendingDDL {
-		if p != nil && p.DDLHeader().JobID == jobID {
-			hasPending = true
-			break
-		}
-	}
-	if !hasPending {
-		return nil
-	}
-	peerIDs, err := catalog.OnlineDDLPeerIDs(oldTbl, jobID)
-	if err != nil {
-		return dberr.Internal(err)
-	}
-	peers := make([]catalog.Descriptor, 0, len(peerIDs))
-	for _, id := range peerIDs {
-		praw, pfound, perr := tx.Get(nil, catalog.DescriptorKey(id))
-		if perr != nil {
-			return perr
-		}
-		if !pfound {
-			return dberr.Internal(fmt.Errorf("online DDL peer descriptor %d for table %d job %s not found", id, tableID, jobID))
-		}
-		pdesc, derr := catalog.DecodeDescriptor(id, praw)
-		if derr != nil {
-			return derr
-		}
-		peers = append(peers, pdesc)
-	}
-	abortedTbl, updatedPeers, err := catalog.AbortOnlineDDL(oldTbl, jobID, peers)
-	if err != nil {
-		return err
-	}
-	encoded, err := catalog.EncodeDescriptor(abortedTbl)
-	if err != nil {
-		return err
-	}
-	if err := tx.Put(descKey, encoded); err != nil {
-		return err
-	}
-	if err := ddl.RemovePendingTypeUsers(tx, oldTbl, jobID); err != nil {
-		return err
-	}
-	for _, peer := range updatedPeers {
-		penc, perr := catalog.EncodeDescriptor(peer)
-		if perr != nil {
-			return perr
-		}
-		if perr := tx.Put(catalog.DescriptorKey(peer.Object().ID), penc); perr != nil {
-			return perr
-		}
-	}
-	spans, err := catalog.DroppedSpans(oldTbl, abortedTbl)
-	if err != nil {
-		return err
-	}
-	for _, sp := range spans {
-		if err := tx.DeleteRange(sp.Start, opt.Some(sp.End)); err != nil {
-			return err
-		}
-	}
-	return nil
+	return ddl.AbortOnline(tx, tableID, jobID)
 }

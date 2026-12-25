@@ -36,6 +36,16 @@ func TestSmallThresholdsShrinkOverflowCaps(t *testing.T) {
 	t.Cleanup(func() { _ = ts.coord.CloseShard(ts.id) })
 	ts.ex.RunUntilQuiet()
 
+	// Flip the global threshold after opening the shard; cached caps must hold
+	// steady without consulting testport.Threshold under s.mu.
+	testport.SetSmallThresholds(false)
+	if got := ts.coord.shards[ts.id].maxPairs; got != smallMaxPairsPerPeriod {
+		t.Fatalf("shard maxPairs = %d, want %d", got, smallMaxPairsPerPeriod)
+	}
+	if got := ts.coord.shards[ts.id].tenant.maxTenants; got != smallMaxTenantsPerPeriod {
+		t.Fatalf("shard maxTenants = %d, want %d", got, smallMaxTenantsPerPeriod)
+	}
+
 	p0 := ids.StatsPeriodStartOf(ids.EpochMicrosOf(ts.clk.Now()))
 	rec := ts.coord.Recorder(ts.id)
 	stmtBefore := testport.SceneCount(testport.StatementStatsOverflowOther)

@@ -207,7 +207,7 @@ func (s *shardState) planFlushChunk(tid termID, view View, batch []deltaItem) (f
 			}
 			pk := pairKeyOf(sh)
 			if _, ok := pset[pk]; !ok {
-				if len(pset) >= maxPairsPerPeriod() {
+				if len(pset) >= s.maxPairs {
 					targetKey = otherKeyOf(targetKey)
 					targetRaw, err = keyspace.EncodeStatementStatsKey(targetKey)
 					if err != nil {

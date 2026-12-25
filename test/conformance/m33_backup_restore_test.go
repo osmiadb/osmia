@@ -166,6 +166,7 @@ func m33VerifyRetained(
 	s *osmiaServer,
 	bearer string,
 	cl *client,
+	wantPeriodStart time.Time,
 	shardA, shardB string,
 	keepA, purgeA, keepB string,
 	evGlobal, evKeepA, evKeepB, evPurgeA string,
@@ -188,12 +189,17 @@ func m33VerifyRetained(
 		}
 	}
 
-	// 2. system.tenant_stats (0x25) retains Global, keepA, keepB and omits purgeA.
+	// 2. system.tenant_stats (0x25) retains Global (from the flushed source
+	//    period with persisted tx_commit_count and emitted_event_count > 0),
+	//    keepA, and keepB, and omits purgeA.
 	_, tnRows := queryRowsMap(t, cl, "CROSS TENANT SELECT * FROM system.tenant_stats")
 	var hasGlobal, hasKeepA, hasKeepB bool
 	for _, r := range tnRows {
 		if isValNull(r["tenant_type"]) && isValNull(r["tenant"]) && !r["is_other"].GetBoolValue() {
-			hasGlobal = true
+			ps := r["period_start"].GetTimestampValue().AsTime().UTC()
+			if ps.Equal(wantPeriodStart) && r["tx_commit_count"].GetUint64Value() > 0 && r["emitted_event_count"].GetUint64Value() > 0 {
+				hasGlobal = true
+			}
 			continue
 		}
 		tn := r["tenant"].GetStringValue()
@@ -207,7 +213,7 @@ func m33VerifyRetained(
 		}
 	}
 	if !hasGlobal || !hasKeepA || !hasKeepB {
-		t.Errorf("%s: system.tenant_stats missing expected rows (global=%t keepA=%t keepB=%t)", label, hasGlobal, hasKeepA, hasKeepB)
+		t.Errorf("%s: system.tenant_stats missing expected rows (global=%t keepA=%t keepB=%t wantPeriod=%s)", label, hasGlobal, hasKeepA, hasKeepB, wantPeriodStart)
 	}
 
 	// 3. completed_events() (0x26) retains Global, keepA, keepB and omits purgeA.
@@ -329,16 +335,9 @@ func TestM33BackupRestoreAndCloneRetention(t *testing.T) {
 	evKeepB := m33EmitAndAck(t, cl, "m33_c", "m33_ev", keepB, "keep-b")
 	evPurgeA := m33EmitAndAck(t, cl, "m33_c", "m33_ev", purgeA, "purge-a")
 
-	// Purge purgeA on the same shard as keepA.
-	if _, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
-		Tenant: &osmiav1.TenantKey{Type: "public.m33_org", Id: purgeA},
-		Steps:  []*osmiav1.SqlStep{sqlStep("PURGE TENANT FORCE")},
-	}); err != nil {
-		t.Fatalf("PURGE TENANT FORCE %s: %v", purgeA, err)
-	}
-
 	// Flush 0x07 on Meta, Global, and every touched tenant shard, and 0x25 on
-	// Global and every touched tenant shard.
+	// Global and every touched tenant shard BEFORE purging purgeA so purgeA has
+	// persisted 0x25 and 0x26 state that PURGE TENANT FORCE must delete.
 	touchedTenantShards := 0
 	for sid, count := range m33TenantStatsPeriodTenants(t, s, srcAdmin) {
 		if sid != "meta" && sid != "global" && count > 0 {
@@ -371,28 +370,58 @@ func TestM33BackupRestoreAndCloneRetention(t *testing.T) {
 	m33ShardGaugePositive(t, s, srcAdmin, "osmia_statement_stats_bytes", "meta", "global", shardA, shardB)
 	m33ShardGaugePositive(t, s, srcAdmin, "osmia_tenant_stats_bytes", "global", shardA, shardB)
 
+	// Positive pre-purge control: confirm purgeA's flushed 0x25 row and 0x26
+	// record are visible before PURGE TENANT FORCE removes them.
+	_, preTnRows := queryRowsMap(t, cl, "CROSS TENANT SELECT * FROM system.tenant_stats")
+	sawPrePurgeTn := false
+	for _, r := range preTnRows {
+		if r["tenant"].GetStringValue() == purgeA {
+			sawPrePurgeTn = true
+			break
+		}
+	}
+	if !sawPrePurgeTn {
+		t.Fatalf("pre-purge control: purgeA %q missing from system.tenant_stats after flush", purgeA)
+	}
+	preEvOut, preEvRows := cl.query(t, &osmiav1.QueryRequest{
+		Tenant: &osmiav1.TenantKey{Type: "public.m33_org", Id: purgeA},
+		Sql:    "SELECT _event_id FROM completed_events(m33_c)",
+	})
+	if preEvOut.code != 0 {
+		t.Fatalf("pre-purge control completed_events(m33_c) failed: %s", preEvOut)
+	}
+	sawPrePurgeEv := false
+	for _, r := range preEvRows.GetRows() {
+		if r.GetValues()[0].GetUuidValue() == evPurgeA {
+			sawPrePurgeEv = true
+			break
+		}
+	}
+	if !sawPrePurgeEv {
+		t.Fatalf("pre-purge control: purgeA event %s missing from completed_events(m33_c)", evPurgeA)
+	}
+
+	// Purge purgeA on the same shard as keepA after its 0x25/0x26 rows are persisted.
+	if _, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
+		Tenant: &osmiav1.TenantKey{Type: "public.m33_org", Id: purgeA},
+		Steps:  []*osmiav1.SqlStep{sqlStep("PURGE TENANT FORCE")},
+	}); err != nil {
+		t.Fatalf("PURGE TENANT FORCE %s: %v", purgeA, err)
+	}
+
 	waitAllBasesPresent(t, bdir, 10)
-	flushDone := clk.now
+	purgeDone := clk.now
 	clk.step(2 * time.Second)
-	waitShippedPast(t, bdir, flushDone)
+	waitShippedPast(t, bdir, purgeDone)
 
 	if code := s.stop(t); code != 0 {
 		t.Fatalf("source server exit = %d, want 0", code)
 	}
 
 	wantTags := slices.Clone([]string{metaTag, globalTag, keepATag, keepBTag})
+	wantPeriodStart := t0.UTC().Truncate(10 * time.Minute)
 
-	// 1. Checkpoint / restart retention on source data dir.
-	t.Run("checkpoint_restart", func(t *testing.T) {
-		rs, _ := startBackupServer(t, srcDir, "file://"+bdir, []string{"--auth"}, nil, false)
-		rcl := newBearerClient(t, rs, srcAdmin)
-		m33VerifyRetained(t, "checkpoint_restart", rs, srcAdmin, rcl, shardA, shardB, keepA, purgeA, keepB, evGlobal, evKeepA, evKeepB, evPurgeA, wantTags)
-		if code := rs.stop(t); code != 0 {
-			t.Fatalf("restarted server exit = %d, want 0", code)
-		}
-	})
-
-	// 2. PITR osmia restore preserves flushed 0x07, 0x25, 0x26 and keeps purgeA absent.
+	// 1. PITR osmia restore from untouched bdir preserves flushed 0x07, 0x25, 0x26 and keeps purgeA absent.
 	t.Run("pitr_restore", func(t *testing.T) {
 		rdir := filepath.Join(t.TempDir(), "restored")
 		r := runCLI(t, []string{"restore", "--from", "file://" + bdir, "--data-dir", rdir}, nil, "")
@@ -401,14 +430,14 @@ func TestM33BackupRestoreAndCloneRetention(t *testing.T) {
 		}
 		rs, _ := startBackupServer(t, rdir, "file://"+t.TempDir(), []string{"--auth"}, nil, false)
 		rcl := newBearerClient(t, rs, srcAdmin)
-		m33VerifyRetained(t, "pitr_restore", rs, srcAdmin, rcl, shardA, shardB, keepA, purgeA, keepB, evGlobal, evKeepA, evKeepB, evPurgeA, wantTags)
+		m33VerifyRetained(t, "pitr_restore", rs, srcAdmin, rcl, wantPeriodStart, shardA, shardB, keepA, purgeA, keepB, evGlobal, evKeepA, evKeepB, evPurgeA, wantTags)
 		if code := rs.stop(t); code != 0 {
 			t.Fatalf("restored server exit = %d, want 0", code)
 		}
 	})
 
-	// 3. Offline osmia clone clears source credentials, pauses background work,
-	//    preserves flushed 0x07, 0x25, 0x26, and keeps purgeA absent.
+	// 2. Offline osmia clone from untouched srcDir clears source credentials,
+	//    pauses background work, preserves flushed 0x07, 0x25, 0x26, and keeps purgeA absent.
 	t.Run("clone", func(t *testing.T) {
 		cloneDir := filepath.Join(t.TempDir(), "clone")
 		r := runCLI(t, []string{"clone", "--from", srcDir, "--data-dir", cloneDir}, nil, "")
@@ -434,9 +463,19 @@ func TestM33BackupRestoreAndCloneRetention(t *testing.T) {
 		if paused[""] != 1 {
 			t.Fatalf("clone osmia_background_paused = %v, want 1", paused)
 		}
-		m33VerifyRetained(t, "clone", cs, cloneAdmin, ccl, shardA, shardB, keepA, purgeA, keepB, evGlobal, evKeepA, evKeepB, evPurgeA, wantTags)
+		m33VerifyRetained(t, "clone", cs, cloneAdmin, ccl, wantPeriodStart, shardA, shardB, keepA, purgeA, keepB, evGlobal, evKeepA, evKeepB, evPurgeA, wantTags)
 		if code := cs.stop(t); code != 0 {
 			t.Fatalf("cloned server exit = %d, want 0", code)
+		}
+	})
+
+	// 3. Checkpoint / restart retention on source data dir with a fresh backup URL.
+	t.Run("checkpoint_restart", func(t *testing.T) {
+		rs, _ := startBackupServer(t, srcDir, "file://"+t.TempDir(), []string{"--auth"}, nil, false)
+		rcl := newBearerClient(t, rs, srcAdmin)
+		m33VerifyRetained(t, "checkpoint_restart", rs, srcAdmin, rcl, wantPeriodStart, shardA, shardB, keepA, purgeA, keepB, evGlobal, evKeepA, evKeepB, evPurgeA, wantTags)
+		if code := rs.stop(t); code != 0 {
+			t.Fatalf("restarted server exit = %d, want 0", code)
 		}
 	})
 }

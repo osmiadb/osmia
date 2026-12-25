@@ -7,9 +7,10 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/statscheck"
 )
 
-// M33SceneNames returns a fresh copy of the 9 Milestone 33 testport scene
-// names exported by child server processes and verified across fault and
-// completion runs, without adding mutable package variables to package check.
+// M33SceneNames returns a fresh copy of the 9 query, completed-event, and
+// statistics testport scene names exported by child server processes and
+// verified across fault and completion runs, without adding mutable package
+// variables to package check.
 func M33SceneNames() []string {
 	return slices.Concat(
 		[]string{

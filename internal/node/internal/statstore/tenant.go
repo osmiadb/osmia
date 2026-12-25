@@ -378,6 +378,7 @@ func (t *tenantLeaderTerm) unsavedBytesLocked() int64 {
 
 type tenantShardState struct {
 	shardCore[tenantLeaderTerm, tenantDeltaKey, keyspace.TenantStatsValue]
+	maxTenants int
 	// lastPreAppliedLSN is the LSN of the last entry given to preApplyEntry,
 	// with or without a term. It is guarded by mu.
 	lastPreAppliedLSN logentry.LSN
@@ -397,6 +398,7 @@ func newTenantShardState(cfg ShardConfig, clk clock.Clock, diskState func() disk
 			},
 			baseOf: func(t *tenantLeaderTerm) *termBase { return &t.termBase },
 		},
+		maxTenants: maxTenantsPerPeriod(),
 	}
 }
 
@@ -468,7 +470,7 @@ func (s *tenantShardState) recordLocked(t *tenantLeaderTerm, curPeriod, period i
 	} else if tn.HasTenant() {
 		ps := t.periodSetOf(period)
 		if _, known := ps.known[tn]; !known {
-			if len(ps.known) >= maxTenantsPerPeriod() {
+			if len(ps.known) >= s.maxTenants {
 				k = tenantDeltaKey{tenant: keyspace.NoTenant(), isOther: true, period: period}
 				overflow = true
 			} else {
@@ -837,7 +839,7 @@ func (s *tenantShardState) metricsSnapshot() (metrics.TenantStats, bool) {
 	}
 	var count uint64
 	if ps := t.tenants[curPeriod]; ps != nil {
-		count = min(uint64(len(ps.known)), uint64(maxTenantsPerPeriod()))
+		count = min(uint64(len(ps.known)), uint64(s.maxTenants))
 	}
 	total := t.persistedBytes + t.unsavedBytesLocked()
 	return metrics.TenantStats{

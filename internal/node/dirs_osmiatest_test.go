@@ -122,3 +122,67 @@ func TestMakeShardDirsMakesFoundDirectoriesDurable(t *testing.T) {
 		}
 	}
 }
+
+// TestDataDirSpellingsKeepDataDurable checks clean, trailing-slash, and
+// trailing-dot spellings of the same data directory for both a fresh start and
+// a start that finds an unsynced directory renamed into place. In every case,
+// the real parent directory is synced so a loss of power keeps the data
+// directory and its committed entries.
+func TestDataDirSpellingsKeepDataDurable(t *testing.T) {
+	spellings := []struct {
+		name string
+		dir  string
+	}{
+		{name: "clean", dir: "/srv/data"},
+		{name: "trailing_slash", dir: "/srv/data/"},
+		{name: "trailing_dot", dir: "/srv/data/."},
+	}
+	openNode := func(t *testing.T, fsys vfs.FS, dir string) *Node {
+		t.Helper()
+		h, _, _ := testHalter()
+		n, err := Open(withExecutor(t, Options{FS: fsys, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
+		if err != nil {
+			t.Fatalf("open node at %q: %v", dir, err)
+		}
+		return n
+	}
+	for _, mode := range []string{"fresh", "unsynced_existing"} {
+		for _, sp := range spellings {
+			t.Run(mode+"/"+sp.name, func(t *testing.T) {
+				start := vfs.NewMem()
+				if err := start.Mkdir("/srv"); err != nil {
+					t.Fatal(err)
+				}
+				rec := vfs.NewRecording(start)
+				if mode == "unsynced_existing" {
+					n := openNode(t, rec, "/srv/staging")
+					if err := n.Close(t.Context(), false); err != nil {
+						t.Fatal(err)
+					}
+					if err := rec.Rename("/srv/staging", "/srv/data"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				n := openNode(t, rec, sp.dir)
+				appendCommitted(t, n, 0, 5)
+				if err := n.Close(t.Context(), true); err != nil {
+					t.Fatal(err)
+				}
+				disk, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := disk.Stat("/srv/data"); err != nil {
+					t.Fatalf("after power loss, /srv/data: %v", err)
+				}
+				n = openNode(t, disk, sp.dir)
+				if got := n.global.log.CommittedLSN(); got != logentry.LSN(5) {
+					t.Errorf("CommittedLSN = %d, want 5", got)
+				}
+				if err := n.Close(t.Context(), false); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	}
+}

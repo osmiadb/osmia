@@ -485,6 +485,7 @@ func checkTargetDataDir(fsys vfs.FS, dataDir string) (bool, error) {
 // parent of dir also when dir exists, because a stop of the process during an
 // earlier restore or clone can leave a directory whose name is not durable.
 func ensureParentDir(fsys vfs.FS, dir string) error {
+	dir = filepath.Clean(dir)
 	parent := filepath.Dir(dir)
 	info, err := fsys.Stat(dir)
 	switch {

@@ -152,3 +152,100 @@ func TestOpenWritesAgainAFrameWhoseSyncFailed(t *testing.T) {
 	c = mustOpen(t, disk, Options{})
 	checkCollected(t, collect(t, mustShard(t, c, "shard_0"), 0), 0, payloads("shard_0", 1, 3))
 }
+
+// TestOpenAndSeedSyncParentForNonCanonicalDirSpellings verifies that Open and
+// Seed clean dir before syncing its parent so trailing-slash and trailing-dot
+// spellings make /srv/wal and its committed entries durable across power loss.
+func TestOpenAndSeedSyncParentForNonCanonicalDirSpellings(t *testing.T) {
+	spellings := []struct {
+		name string
+		dir  string
+	}{
+		{name: "clean", dir: "/srv/wal"},
+		{name: "trailing_slash", dir: "/srv/wal/"},
+		{name: "trailing_dot", dir: "/srv/wal/."},
+	}
+	for _, existing := range []bool{false, true} {
+		mode := "fresh"
+		if existing {
+			mode = "unsynced_existing"
+		}
+		for _, sp := range spellings {
+			t.Run("open/"+mode+"/"+sp.name, func(t *testing.T) {
+				start := vfs.NewMem()
+				if err := start.Mkdir("/srv"); err != nil {
+					t.Fatal(err)
+				}
+				rec := vfs.NewRecording(start)
+				if existing {
+					if err := rec.Mkdir("/srv/wal"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				c, err := Open(rec, sp.dir, Options{})
+				if err != nil {
+					t.Fatalf("Open(%q): %v", sp.dir, err)
+				}
+				s := mustShard(t, c, "shard_0")
+				appendCommitted(t, s, payload("shard_0", 1))
+				mustClose(t, c)
+
+				disk, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := disk.Stat("/srv/wal"); err != nil {
+					t.Fatalf("after power loss, /srv/wal: %v", err)
+				}
+				c2, err := Open(disk, sp.dir, Options{})
+				if err != nil {
+					t.Fatalf("reopen(%q): %v", sp.dir, err)
+				}
+				defer mustClose(t, c2)
+				checkCollected(t, collect(t, mustShard(t, c2, "shard_0"), 0), 0, payloads("shard_0", 1, 1))
+			})
+		}
+	}
+	t.Run("seed/unsynced_existing/trailing_slash", func(t *testing.T) {
+		start := vfs.NewMem()
+		if err := start.Mkdir("/srv"); err != nil {
+			t.Fatal(err)
+		}
+		rec := vfs.NewRecording(start)
+		if err := rec.Mkdir("/srv/wal"); err != nil {
+			t.Fatal(err)
+		}
+		if err := Seed(rec, "/srv/wal/", []SeedShard{{ShardID: "shard_0", AppliedLSN: 3}}); err != nil {
+			t.Fatalf("Seed(/srv/wal/): %v", err)
+		}
+		disk, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := disk.Stat("/srv/wal"); err != nil {
+			t.Fatalf("after power loss, /srv/wal: %v", err)
+		}
+		c, err := Open(disk, "/srv/wal/", Options{})
+		if err != nil {
+			t.Fatalf("Open after Seed: %v", err)
+		}
+		defer mustClose(t, c)
+		if got := mustShard(t, c, "shard_0").CommittedLSN(); got != 3 {
+			t.Fatalf("CommittedLSN = %d, want 3", got)
+		}
+	})
+	t.Run("makeDir/skips_parent_sync_at_root_and_dot", func(t *testing.T) {
+		for _, rootDir := range []string{"/", "."} {
+			mem := vfs.NewMem()
+			fsys := hookFS(mem, func(op, path string) error {
+				if op == opSyncDir {
+					return errInjected
+				}
+				return nil
+			})
+			if err := makeDir(fsys, rootDir); err != nil {
+				t.Fatalf("makeDir(%q) = %v, want nil without syncing itself", rootDir, err)
+			}
+		}
+	})
+}

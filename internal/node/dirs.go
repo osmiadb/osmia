@@ -147,6 +147,7 @@ func makeShardDirs(fsys vfs.FS, dir string, shardIDs []ids.ShardID) error {
 // earlier start can leave a directory whose name is not durable. A loss of
 // power then takes the directory away with all that is in it.
 func makeDataDir(fsys vfs.FS, dir string) error {
+	dir = filepath.Clean(dir)
 	parent := filepath.Dir(dir)
 	info, err := fsys.Stat(dir)
 	switch {

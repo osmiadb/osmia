@@ -234,6 +234,8 @@ func Open(fsys vfs.FS, dir string, opts Options) (*CommitLog, error) {
 // process during an earlier Open can leave a directory whose name is not
 // durable.
 func makeDir(fsys vfs.FS, dir string) error {
+	dir = filepath.Clean(dir)
+	parent := filepath.Dir(dir)
 	info, err := fsys.Stat(dir)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -245,7 +247,10 @@ func makeDir(fsys vfs.FS, dir string) error {
 	case !info.IsDir():
 		return fmt.Errorf("open the CommitLog directory %s: a file that is not a directory has this name", dir)
 	}
-	return reclaim.SyncDir(fsys, filepath.Dir(dir))
+	if parent == dir {
+		return nil
+	}
+	return reclaim.SyncDir(fsys, parent)
 }
 
 func (c *CommitLog) caughtUp() <-chan struct{} {

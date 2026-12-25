@@ -168,7 +168,9 @@ func TestEachPlaneSendsItsStatements(t *testing.T) {
 			if got := startJobDryRun("", "START JOB ALTER TABLE t ADD INDEX (tn)"); got.code != 0 {
 				t.Errorf("StartJob dry_run of START JOB ALTER TABLE ADD INDEX = %v, want a response", got)
 			}
-			unbuilt("StartJob of START JOB ALTER TABLE ADD CHECK", startJob("", "START JOB ALTER TABLE t ADD CHECK (id > 0)"))
+			if got := startJobDryRun("", "START JOB ALTER TABLE t ADD CHECK (id > 0)"); got.code != 0 {
+				t.Errorf("StartJob dry_run of START JOB ALTER TABLE ADD CHECK = %v, want a response", got)
+			}
 			unbuilt("StartJob of START JOB CROSS TENANT", startJob("", "START JOB CROSS TENANT DELETE FROM t"))
 			unbuilt("Query of EXPLAIN START JOB DELETE", queryIn("a", "EXPLAIN START JOB DELETE FROM t"))
 			if got := controlJob("a", "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'"); got.code != connect.CodeNotFound || got.reason != "OBJECT_NOT_FOUND" {

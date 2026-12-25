@@ -139,7 +139,11 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 			err = unbuiltAction(act)
 		}
 	case syntax.AlterSetDataType:
-		err = b.setDataType(act, a)
+		var plan Statement
+		plan, err = b.setDataType(act, a)
+		if err == nil && plan != nil {
+			return plan, nil
+		}
 	case syntax.AlterDropExpression:
 		err = dropExpression(act, a)
 	case syntax.AlterAddField:
@@ -160,6 +164,9 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 		err = rebuildIndex(act, a)
 	case syntax.AlterAddConstraint:
 		if b.s.ec.job {
+			if act.Constraint != nil && act.Constraint.Kind == syntax.ConstraintCheck {
+				return bindStartJobAddCheck(b, act, a)
+			}
 			return bindStartJobAddUnique(b, act, a)
 		}
 		err = b.addTableConstraint(act, a)

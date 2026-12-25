@@ -100,37 +100,52 @@ func checkScope(d schemaDef, full string, reads *ColumnSet) *scope {
 	return s
 }
 
-// CheckRow parses, binds, and evaluates ck against row (whose values are in the
-// order of t.Columns), returning CHECK_VIOLATION when the condition evaluates
-// to FALSE. cat resolves nominal types referenced by the condition, full is the
-// table's qualified name for binding qualified column references, and
-// tableIdent names the table in errors.
-func CheckRow(cat catalog.Reader, t *catalog.Table, full string, tableIdent dberr.Ident, ck catalog.Check, row []types.Value) error {
+// CompileCheck parses and binds ck against t (whose qualified name is full),
+// resolving nominal types through cat.
+func CompileCheck(cat catalog.Reader, t *catalog.Table, full string, ck catalog.Check) (Check, error) {
 	e, perr := syntax.ParseExpression(ck.Condition.SQL)
 	if perr != nil {
-		return fmt.Errorf("parse the condition of the CHECK constraint %q of the table %d: %s", ck.Name, t.ID, perr.Error())
+		return Check{}, fmt.Errorf("parse the condition of the CHECK constraint %q of the table %d: %s", ck.Name, t.ID, perr.Error())
 	}
 	schema, object := catalog.SplitName(full)
 	b := newBinder(bindConfig{catalog: Catalog{Uses: cat, Reads: cat}}, nil, 0)
 	w := writeRow{def: tableDef{t}, schema: schema, object: object}
 	x, err := ddlBinder(b).checkCondition(e, w, nil)
 	if err != nil {
-		return fmt.Errorf("bind the condition of the CHECK constraint %q of the table %d: %s", ck.Name, t.ID, err.Error())
+		return Check{}, fmt.Errorf("bind the condition of the CHECK constraint %q of the table %d: %s", ck.Name, t.ID, err.Error())
 	}
-	ckIdent := dberr.IdentOf(ck)
-	ok, err := (Check{Name: ck.Name, NameIdent: ckIdent, Condition: x.AsEval()}).Holds(row, &Env{Work: unbounded{}})
+	return Check{Name: ck.Name, NameIdent: dberr.IdentOf(ck), Condition: x.AsEval()}, nil
+}
+
+// EvalCheck evaluates a compiled CHECK constraint against row (in t.Columns
+// order), returning CHECK_VIOLATION when the condition evaluates to FALSE.
+func EvalCheck(tableIdent dberr.Ident, ck Check, row []types.Value) error {
+	ok, err := ck.Holds(row, &Env{Work: unbounded{}})
 	if err != nil {
 		if de, isDB := errors.AsType[*dberr.Error](err); isDB {
-			return de.WithinMsg(dberr.Sprintf("the condition of the CHECK constraint %s of the table %s", ckIdent, tableIdent))
+			return de.WithinMsg(dberr.Sprintf("the condition of the CHECK constraint %s of the table %s", ck.NameIdent, tableIdent))
 		}
-		return fmt.Errorf("evaluate the CHECK constraint %q of the table %d: %w", ck.Name, t.ID, err)
+		return fmt.Errorf("evaluate the CHECK constraint %q: %w", ck.Name, err)
 	}
 	if !ok {
-		return dberr.NewMsg(reasons.CheckViolation, dberr.Sprintf("a row of the table %s breaks the CHECK constraint %s", tableIdent, ckIdent),
+		return dberr.NewMsg(reasons.CheckViolation, dberr.Sprintf("a row of the table %s breaks the CHECK constraint %s", tableIdent, ck.NameIdent),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.FieldIdent(reasons.MetadataObjectName, tableIdent),
-			dberr.FieldIdent(reasons.MetadataConstraint, ckIdent))
+			dberr.FieldIdent(reasons.MetadataConstraint, ck.NameIdent))
 	}
 	return nil
+}
+
+// CheckRow parses, binds, and evaluates ck against row (whose values are in the
+// order of t.Columns), returning CHECK_VIOLATION when the condition evaluates
+// to FALSE. cat resolves nominal types referenced by the condition, full is the
+// table's qualified name for binding qualified column references, and
+// tableIdent names the table in errors.
+func CheckRow(cat catalog.Reader, t *catalog.Table, full string, tableIdent dberr.Ident, ck catalog.Check, row []types.Value) error {
+	compiled, err := CompileCheck(cat, t, full, ck)
+	if err != nil {
+		return err
+	}
+	return EvalCheck(tableIdent, compiled, row)
 }
 
 // rowChecks returns the CHECK constraints of the row w, which the statement

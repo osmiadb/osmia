@@ -98,7 +98,6 @@ func TestSetDataTypeChangesAColumnWithItsRows(t *testing.T) {
 				{"ALTER TABLE t ALTER COLUMN at SET DATA TYPE TIMESTAMP('Asia/Tokyo')", failure{code: connect.CodeInvalidArgument, reason: "SQL_SYNTAX", metadata: map[string]string{"sqlOffset": "53"}}},
 				{"START JOB ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(12, 2)", invalidRequest},
 				{"ALTER TABLE t ALTER COLUMN name SET DATA TYPE STRING", invalidRequest},
-				{"START JOB ALTER TABLE t ALTER COLUMN name SET DATA TYPE STRING", unimplemented},
 				{"ALTER TABLE t ADD LINK p_link (p) TO parents ENFORCED", invalidRequest},
 				{"START JOB ALTER TABLE t ADD LINK p_link (p) TO parents ENFORCED", unimplemented},
 				{"ALTER TABLE t SET TTL NOW()", unimplemented},

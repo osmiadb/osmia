@@ -147,7 +147,7 @@ func dropTables(tx Txn, tables []droppedTable, cascade bool, what dberr.ConstMsg
 		if err := unlinkTargets(tx, d.def.ID, d.def.Links, dropped); err != nil {
 			return nil, err
 		}
-		users[i] = columnsUser{kind: catalog.KindTable, id: d.def.ID, full: d.full, cols: d.def.Columns}
+		users[i] = columnsUser{kind: catalog.KindTable, id: d.def.ID, full: d.full, cols: d.def.Columns, pending: d.def.PendingDDL}
 	}
 	if err := removeTypeUsers(tx, users); err != nil {
 		return nil, err
@@ -287,15 +287,16 @@ func collectNominalTypes(t types.Type, out map[catalog.ObjectID]string) {
 // Stream, or a Queue, with its kind, its ID, its name with its namespace,
 // and its columns.
 type columnsUser struct {
-	kind catalog.ObjectKind
-	id   catalog.ObjectID
-	full string
-	cols []catalog.Column
+	kind    catalog.ObjectKind
+	id      catalog.ObjectID
+	full    string
+	cols    []catalog.Column
+	pending []catalog.PendingDDL
 }
 
-// usedTypes returns the nominal types that the columns of u use (including
-// inside Nullable, Array, Map, and Struct), each with its name, and the IDs
-// of the columns that use each.
+// usedTypes returns the nominal types that the columns and pending tenant-type
+// conversions of u use (including inside Nullable, Array, Map, and Struct),
+// each with its name, and the IDs of the columns that use each.
 func (u columnsUser) usedTypes(names map[catalog.ObjectID]string) map[catalog.ObjectID][]catalog.ColumnID {
 	byType := map[catalog.ObjectID][]catalog.ColumnID{}
 	for _, c := range u.cols {
@@ -304,6 +305,15 @@ func (u columnsUser) usedTypes(names map[catalog.ObjectID]string) map[catalog.Ob
 		for tid, tname := range used {
 			names[tid] = tname
 			byType[tid] = append(byType[tid], c.ID)
+		}
+	}
+	for _, p := range u.pending {
+		if op, ok := p.(catalog.PendingSetColumnTenantType); ok {
+			tid := catalog.ObjectID(op.TenantTypeID)
+			names[tid] = op.Target().FullName()
+			if !slices.Contains(byType[tid], op.ColumnID) {
+				byType[tid] = append(byType[tid], op.ColumnID)
+			}
 		}
 	}
 	return byType
@@ -400,9 +410,9 @@ func syncTypeUsers(tx Txn, old, def columnsUser) error {
 }
 
 // RenameTableTypeUsers updates TypeUser.TableName to newFull on every nominal
-// type referenced by any column of def.
+// type referenced by any column or pending tenant-type conversion of def.
 func RenameTableTypeUsers(tx Txn, def *catalog.Table, newFull string) error {
-	return addTypeUsers(tx, columnsUser{kind: catalog.KindTable, id: def.ID, full: newFull, cols: def.Columns})
+	return addTypeUsers(tx, columnsUser{kind: catalog.KindTable, id: def.ID, full: newFull, cols: def.Columns, pending: def.PendingDDL})
 }
 
 // CheckTableLinkTypes verifies at the end of a DDL transaction that every

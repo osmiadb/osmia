@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -53,17 +54,12 @@ func Encode(t Table, values []types.Value) (Row, error) {
 		return Row{}, fmt.Errorf("encode a row of the table %d: the row has %d values, and the table has %d columns", def.ID, len(values), len(def.Columns))
 	}
 	for j, c := range def.Columns {
-		v := values[j]
-		if v.IsNull() {
-			if !allowsNull(c) {
-				return Row{}, dberr.NewMsg(reasons.NotNullViolation, dberr.Sprintf("the column %s of the table %s does not allow NULL", dberr.IdentOf(c), t.NameIdent),
-					dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.FieldIdent(reasons.MetadataObjectName, t.NameIdent),
-					dberr.FieldIdent(reasons.MetadataColumn, dberr.IdentOf(c)))
-			}
-			continue
+		writeType, err := catalog.WriteColumnType(def, c.ID, opt.None[types.NominalTarget]())
+		if err != nil {
+			return Row{}, err
 		}
-		if err := c.Type.Check(v); err != nil {
-			return Row{}, columnError(err, t, c)
+		if err := CheckWriteValue(t, c, writeType, values[j]); err != nil {
+			return Row{}, err
 		}
 	}
 	id, err := t.WrittenTenant(values)
@@ -141,11 +137,35 @@ func valueColumns(t *catalog.Table) []int {
 	return pos
 }
 
-// allowsNull reports whether the column c takes NULL: c allows NULL, or the
-// test-only build has the defect that writes NULL in a column that does not
-// allow NULL.
+// CheckWriteValue checks v against writeType, the effective write type of
+// column c in t (including any StageWriteOnly PendingSetNotNull or
+// PendingSetColumnTenantType). It returns NOT_NULL_VIOLATION for NULL in a
+// non-nullable write type and preserves the reason and metadata of
+// writeType.Check for invalid values.
+func CheckWriteValue(t Table, c catalog.Column, writeType types.Type, v types.Value) error {
+	if v.IsNull() {
+		if !allowsNullType(writeType) {
+			return dberr.NewMsg(reasons.NotNullViolation, dberr.Sprintf("the column %s of the table %s does not allow NULL", dberr.IdentOf(c), t.NameIdent),
+				dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.FieldIdent(reasons.MetadataObjectName, t.NameIdent),
+				dberr.FieldIdent(reasons.MetadataColumn, dberr.IdentOf(c)))
+		}
+		return nil
+	}
+	if err := writeType.Check(v); err != nil {
+		return columnError(err, t, c)
+	}
+	return nil
+}
+
+// allowsNullType reports whether typ takes NULL, honoring the test-only defect
+// that writes NULL in a column that does not allow NULL.
+func allowsNullType(typ types.Type) bool {
+	return typ.Nullable() || defectOn(defectNullInNotNull)
+}
+
+// allowsNull reports whether the column c takes NULL.
 func allowsNull(c catalog.Column) bool {
-	return c.Type.Nullable() || defectOn(defectNullInNotNull)
+	return allowsNullType(c.Type)
 }
 
 // checkValue checks that v fits the column c of t: v is NULL and c takes

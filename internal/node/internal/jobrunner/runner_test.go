@@ -898,3 +898,68 @@ func TestChunkFailedSkipsSyncAndSweepWhenBackgroundOffOrPaused(t *testing.T) {
 		})
 	}
 }
+
+func TestValidationJobSkipsPromoteAndHandlesViolations(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target queryprocessor.PendingDDLTarget
+		fail   reasons.Error
+	}{
+		{name: "check_ok", target: queryprocessor.ValidateCheckTarget{ConstraintID: 2}},
+		{name: "not_null_violation", target: queryprocessor.ValidateNotNullTarget{ColumnID: 3}, fail: reasons.NotNullViolation},
+		{name: "check_violation", target: queryprocessor.ValidateCheckTarget{ConstraintID: 2}, fail: reasons.CheckViolation},
+		{name: "tenant_type_invalid_value", target: queryprocessor.ValidateColumnTenantTypeTarget{ColumnID: 3, TenantTypeID: 9}, fail: reasons.InvalidValue},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHarness()
+			jid := testJobID(7)
+			f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(jid, false, catalog.StageWriteOnly, false, 10)}
+			f.tasks[shardmap.GlobalID] = []queryprocessor.PendingDDLTask{{
+				TableID:  10,
+				JobID:    jid,
+				Target:   tc.target,
+				Expected: catalog.PendingDDLHeader{JobID: jid, Stage: catalog.StageWriteOnly, StopSeq: 1},
+			}}
+			var promoted int
+			r, cfg := f.runner(t, clock.NewVirtual(clock.Real{}))
+			cfg.PromoteDDLJob = func(context.Context, ids.JobID, ids.ObjectID, catalog.SchemaStage) (queryprocessor.StageTransitionResult, error) {
+				promoted++
+				return queryprocessor.StageTransitionResult{}, nil
+			}
+			f.chunkFn = func(sid ids.ShardID, task queryprocessor.PendingDDLTask, _ int, _ bool) queryprocessor.ChunkOutcome {
+				if tc.fail.Reason() != "" {
+					return queryprocessor.ChunkFailed{Reason: tc.fail, Message: "violating row"}
+				}
+				f.mu.Lock()
+				if f.progress[sid] == nil {
+					f.progress[sid] = map[ids.JobID]jobfmt.JobProgress{}
+				}
+				f.progress[sid][task.JobID] = jobfmt.JobProgress{
+					JobID:         task.JobID,
+					StopSeq:       task.Expected.StopSeq,
+					ProcessedRows: 1,
+					Cursor:        jobfmt.CursorBucketDone{ThroughBucket: keyspace.BucketCount - 1},
+				}
+				f.mu.Unlock()
+				return queryprocessor.ChunkAdvanced{ProcessedRows: 1, Done: true}
+			}
+			r.Start(cfg)
+			r.executor.RunUntilQuiet()
+
+			if promoted != 0 {
+				t.Fatalf("PromoteDDLJob called %d times, want 0 for StageWriteOnly validation", promoted)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if tc.fail.Reason() == "" {
+				if f.finalizeCalls != 1 {
+					t.Fatalf("finalizeCalls = %d, want 1", f.finalizeCalls)
+				}
+				return
+			}
+			if !slices.Equal(f.failCalls, []reasons.Error{tc.fail}) {
+				t.Fatalf("failCalls = %v, want [%s]", f.failCalls, tc.fail.Reason())
+			}
+		})
+	}
+}

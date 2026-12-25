@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // DDLJobPlan is a bound START JOB ALTER TABLE statement ready for Meta Shard
@@ -59,25 +60,142 @@ type RebuildUniqueJobOp struct {
 	KeyVersion   catalog.KeyVersion
 }
 
-func (AddIndexJobOp) ddlJobOp()      {}
-func (AddUniqueJobOp) ddlJobOp()     {}
-func (RebuildIndexJobOp) ddlJobOp()  {}
-func (RebuildUniqueJobOp) ddlJobOp() {}
+// AddCheckJobOp binds START JOB ALTER TABLE <table> ADD [CONSTRAINT <name>]
+// CHECK (<condition>).
+type AddCheckJobOp struct {
+	Name      string
+	Condition catalog.Expression
+}
+
+// SetNotNullJobOp binds START JOB ALTER TABLE <table> ALTER COLUMN <column>
+// SET DATA TYPE <non_null_type>.
+type SetNotNullJobOp struct {
+	Column catalog.ColumnID
+}
+
+// SetColumnTenantTypeJobOp binds START JOB ALTER TABLE <table> ALTER COLUMN
+// <column> SET DATA TYPE <as_string_tenant_type> (or Nullable thereof).
+type SetColumnTenantTypeJobOp struct {
+	Column     catalog.ColumnID
+	Target     types.NominalTarget
+	NullChange catalog.TenantNullChange
+}
+
+func (AddIndexJobOp) ddlJobOp()            {}
+func (AddUniqueJobOp) ddlJobOp()           {}
+func (AddCheckJobOp) ddlJobOp()            {}
+func (SetNotNullJobOp) ddlJobOp()          {}
+func (SetColumnTenantTypeJobOp) ddlJobOp() {}
+func (RebuildIndexJobOp) ddlJobOp()        {}
+func (RebuildUniqueJobOp) ddlJobOp()       {}
 
 func isBuiltDDLJobAction(s *syntax.SchemaAlteration) bool {
 	switch s.Action {
-	case syntax.AlterAddIndex, syntax.AlterRebuildIndex, syntax.AlterRebuildConstraint:
+	case syntax.AlterAddIndex, syntax.AlterRebuildIndex, syntax.AlterRebuildConstraint, syntax.AlterSetDataType:
 		return true
 	case syntax.AlterAddConstraint:
-		return s.Constraint != nil && s.Constraint.Kind == syntax.ConstraintUnique
+		return s.Constraint != nil && (s.Constraint.Kind == syntax.ConstraintUnique || s.Constraint.Kind == syntax.ConstraintCheck)
 	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
-		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterSetDataType, syntax.AlterDropExpression,
+		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterDropExpression,
 		syntax.AlterAddField, syntax.AlterRenameField, syntax.AlterDropField,
 		syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL, syntax.AlterDropIndex, syntax.AlterDropConstraint,
 		syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterAddLink, syntax.AlterDropLink:
 		return false
 	}
 	return false
+}
+
+func bindStartJobAddCheck(b alterBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {
+	oldTbl, err := oldTableOf(a)
+	if err != nil {
+		return nil, err
+	}
+	if len(oldTbl.PendingDDL) > 0 {
+		return nil, jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("ADD CHECK"))
+	}
+	ns, _, err := namespace(a.name.Schema, b.s.cfg.catalog.Reads)
+	if err != nil {
+		return nil, err
+	}
+	if err := ddlBinder(b).checkConstraints(a.def, []*syntax.Constraint{s.Constraint}, a.full); err != nil {
+		return nil, err
+	}
+	def, err := alteredTable(a)
+	if err != nil {
+		return nil, err
+	}
+	added := def.Checks[len(def.Checks)-1]
+	return &DDLJobPlan{
+		NamespaceID: ns,
+		TableID:     oldTbl.ID,
+		Full:        a.full,
+		FullIdent:   qualifiedIdent(a.full),
+		Old:         oldTbl,
+		Op:          AddCheckJobOp{Name: added.Name, Condition: added.Condition},
+	}, nil
+}
+
+func bindStartJobSetDataType(b alterBinder, a *alteration, col catalog.Column, c typeChange) (*DDLJobPlan, error) {
+	oldTbl, err := oldTableOf(a)
+	if err != nil {
+		return nil, err
+	}
+	if len(oldTbl.PendingDDL) > 0 {
+		return nil, jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("SET DATA TYPE"))
+	}
+	ns, _, err := namespace(a.name.Schema, b.s.cfg.catalog.Reads)
+	if err != nil {
+		return nil, err
+	}
+	var op DDLJobOp
+	if c.addsTenantRule {
+		nc := catalog.TenantNullKeep
+		switch {
+		case c.refusesNull:
+			nc = catalog.TenantNullForbid
+		case c.allowsNull:
+			nc = catalog.TenantNullAllow
+		}
+		op = SetColumnTenantTypeJobOp{
+			Column:     col.ID,
+			Target:     c.to.NonNull().NominalTarget(),
+			NullChange: nc,
+		}
+	} else {
+		op = SetNotNullJobOp{Column: col.ID}
+	}
+	return &DDLJobPlan{
+		NamespaceID: ns,
+		TableID:     oldTbl.ID,
+		Full:        a.full,
+		FullIdent:   qualifiedIdent(a.full),
+		Old:         oldTbl,
+		Op:          op,
+	}, nil
+}
+
+func checkNoWriteOnlyIncomingOnCol(t *catalog.Table, colID catalog.ColumnID) error {
+	check := func(targetUnique catalog.ConstraintID) error {
+		for _, in := range t.IncomingTableLinks {
+			if in.Stage == catalog.StageWriteOnly && in.TargetUnique == targetUnique {
+				return dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("cannot start SET DATA TYPE while incoming link %s.%s is in WRITE_ONLY stage", in.TableIdent(), in.LinkIdent()))
+			}
+		}
+		return nil
+	}
+	if slices.Contains(t.PrimaryKey.Columns, colID) {
+		if err := check(0); err != nil {
+			return err
+		}
+	}
+	for _, u := range t.Uniques {
+		if u.Stage == catalog.StagePublic && slices.Contains(u.Columns, colID) {
+			if err := check(u.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func bindStartJobAddIndex(b alterBinder, s *syntax.SchemaAlteration, a *alteration) (*DDLJobPlan, error) {

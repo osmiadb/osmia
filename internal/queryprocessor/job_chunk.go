@@ -158,7 +158,12 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 	if err := rowwrite.CheckChunkFence(tbl, task.Expected); err != nil {
 		return ChunkFenceChanged{}, s.Close()
 	}
-	backfill, err := prepareBackfillTarget(tbl, task.Target)
+	tableName, hasName := resolveTableIdent(s.Scan, spec.NamespaceID, tbl.ID)
+	tableNameStr := tableName.String()
+	if !hasName {
+		tableNameStr = "table"
+	}
+	backfill, err := prepareBackfillTarget(catReader, tbl, tableNameStr, task.Target)
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
@@ -212,11 +217,6 @@ func (c *JobCoordinator) ExecuteDDLChunk(ctx context.Context, shardID ids.ShardI
 		}
 	}
 
-	tableName, hasName := resolveTableIdent(s.Scan, spec.NamespaceID, tbl.ID)
-	tableNameStr := tableName.String()
-	if !hasName {
-		tableNameStr = "table"
-	}
 	ct := codec.Prepare(catalog.TableRef{Def: tbl, Name: tableNameStr, NameIdent: tableName})
 	var (
 		chunkRows      int
@@ -393,8 +393,8 @@ var chunkErrClasses = reasons.NewTable(reasons.Cases[chunkErrClass]{
 	ReceiptInvalid:        chunkErrUnknown,
 	WatermarkInvalid:      chunkErrUnknown,
 	IdempotencyKeyReused:  chunkErrUnknown,
-	CheckViolation:        chunkErrUnknown,
-	NotNullViolation:      chunkErrUnknown,
+	CheckViolation:        chunkErrPermanent,
+	NotNullViolation:      chunkErrPermanent,
 	ReferenceViolation:    chunkErrUnknown,
 	DependentsExist:       chunkErrUnknown,
 	JobInProgress:         chunkErrUnknown,
@@ -411,7 +411,7 @@ var chunkErrClasses = reasons.NewTable(reasons.Cases[chunkErrClass]{
 	InvalidRequest:        chunkErrUnknown,
 	InvalidValue:          chunkErrPermanent,
 	ValueOutOfRange:       chunkErrPermanent,
-	DivisionByZero:        chunkErrUnknown,
+	DivisionByZero:        chunkErrPermanent,
 	BufferFull:            chunkErrUnknown,
 	TenantQuotaExceeded:   chunkErrUnknown,
 	DiskFull:              chunkErrDiskFull,

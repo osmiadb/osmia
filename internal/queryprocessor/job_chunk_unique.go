@@ -39,7 +39,7 @@ func (p preparedUniqueBackfill) applyRow(tx *txn.Tx, ct *codec.Table, _, _ []byt
 	return false, wb, err
 }
 
-func prepareBackfillTarget(tbl *catalog.Table, target PendingDDLTarget) (preparedBackfill, error) {
+func prepareBackfillTarget(cat catalog.Reader, tbl *catalog.Table, tableName string, target PendingDDLTarget) (preparedBackfill, error) {
 	switch t := target.(type) {
 	case BackfillIndexTarget:
 		spec, err := codec.BitmapIndexByID(tbl, t.IndexID)
@@ -53,6 +53,12 @@ func prepareBackfillTarget(tbl *catalog.Table, target PendingDDLTarget) (prepare
 			return nil, fmt.Errorf("the table %d has no unique constraint with ID %d", tbl.ID, t.ConstraintID)
 		}
 		return preparedUniqueBackfill{unique: tbl.Uniques[i]}, nil
+	case ValidateCheckTarget:
+		return prepareCheckValidation(cat, tbl, tableName, t.ConstraintID)
+	case ValidateNotNullTarget:
+		return prepareColumnValidation(tbl, t.ColumnID)
+	case ValidateColumnTenantTypeTarget:
+		return prepareColumnValidation(tbl, t.ColumnID)
 	default:
 		return nil, fmt.Errorf("unknown backfill target %T", target)
 	}

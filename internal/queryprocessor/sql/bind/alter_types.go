@@ -91,11 +91,12 @@ func changeOf(col catalog.Column, to types.Type, full string) (typeChange, error
 		}
 		base, c.nominalSwitch = t, true
 	case t.Kind() == types.Nominal && f.Kind() != types.Nominal && f.Equal(t.ValueType()):
-		if from.Nullable() != to.Nullable() {
+		addsTenant := t.NominalTarget().IsTenant && f.Kind() == types.String
+		if from.Nullable() != to.Nullable() && !addsTenant {
 			return typeChange{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("SET DATA TYPE changes both nullability and nominal type of the column %s of the table %s from %s to %s; switch between a nominal type and its base type without changing Nullable", colID, fullID, fromID, toID))
 		}
 		base, c.nominalSwitch = t, true
-		c.addsTenantRule = t.NominalTarget().IsTenant && f.Kind() == types.String
+		c.addsTenantRule = addsTenant
 	default:
 		return typeChange{}, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("SET DATA TYPE changes the type %s of the column %s of the table %s to %s, which needs a conversion of the values; add a column AS (CAST(...)) STORED, and swap the columns after it is filled", fromID, colID, fullID, toID))
 	}
@@ -118,53 +119,70 @@ func changeOf(col catalog.Column, to types.Type, full string) (typeChange, error
 // DEPENDENTS_EXIST. A REF that turns into the type of its key loses its key
 // and its place among the links that point to its target. A REF that stops
 // allowing NULL closes no cycle of such links (alter_same_tx.go).
-func (b alterBinder) setDataType(s *syntax.SchemaAlteration, a *alteration) error {
+func (b alterBinder) setDataType(s *syntax.SchemaAlteration, a *alteration) (Statement, error) {
 	pos, err := alteredColumn(s, a)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	def := a.def.columns()
 	col := def.Columns[pos]
 	if col.ID == def.TenantColumn {
-		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is the column of its TENANT KEY, whose type cannot change", dberr.IdentOf(col), qualifiedIdent(a.full)))
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is the column of its TENANT KEY, whose type cannot change", dberr.IdentOf(col), qualifiedIdent(a.full)))
 	}
 	if t, isTable := a.old.table(); isTable {
 		if err := checkPendingColumnAlter(t, a.full, col.ID, dberr.Sprintf("SET DATA TYPE on column %s", dberr.IdentOf(col))); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	to, err := ddlBinder(b).bindColumnType(s.Type)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := types.CheckStoredColumnType(to); err != nil {
-		return err
+		return nil, err
 	}
 	c, err := changeOf(col, to, a.full)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := b.checkAlterClass(s, a, c.class()); err != nil {
-		return err
+		return nil, err
+	}
+	if b.s.ec.job && c.addsTenantRule {
+		if oldTbl, isTable := a.old.table(); isTable {
+			if err := checkNoWriteOnlyIncomingOnCol(oldTbl, col.ID); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if c.allowsNull {
 		if err := keepsNotNull(a.def, col, a.full); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if err := checkLinkedKey(a.def, col, c.to, c.nominalSwitch, a.full); err != nil {
-		return err
+	if b.s.ec.job && c.refusesNull && !c.nominalSwitch && !col.Type.NonNull().Equal(c.to.NonNull()) {
+		return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("SET DATA TYPE changes both nullability and type of the column %s of the table %s from %s to %s; widen the DECIMAL type first, then remove Nullable", dberr.IdentOf(col), qualifiedIdent(a.full), dberr.IdentOf(col.Type), dberr.IdentOf(c.to)))
 	}
-	if c.nominalSwitch {
+	checkNominalSwitch := c.nominalSwitch && !b.s.ec.job
+	if err := checkLinkedKey(a.def, col, c.to, checkNominalSwitch, a.full); err != nil {
+		return nil, err
+	}
+	if checkNominalSwitch {
 		a.checkLinks = true
 	}
 	def.Columns[pos].Type = c.to
 	if c.refusesNull {
 		if err := b.checkNotNullTableLinks(a, col.ID); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return b.checkDependents(a, dberr.IdentOf(col))
+	if err := b.checkDependents(a, dberr.IdentOf(col)); err != nil {
+		return nil, err
+	}
+	if b.s.ec.job {
+		return bindStartJobSetDataType(b, a, col, c)
+	}
+	return nil, nil
 }
 
 // keepsNotNull fails with INVALID_REQUEST when col, a column of d, which

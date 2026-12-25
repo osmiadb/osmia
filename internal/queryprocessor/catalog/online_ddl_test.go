@@ -317,19 +317,24 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 
 	t.Run("set_column_tenant_type", func(t *testing.T) {
 		base := accounts(t, 14)
-		started, err := BeginOnlineDDL(base, jid, StartSetColumnTenantType{Column: 5, TenantTypeID: ids.TenantTypeID(tt.ID)})
+		started, err := BeginOnlineDDL(base, jid, StartSetColumnTenantType{Column: 5, TenantTypeID: ids.TenantTypeID(tt.ID), Schema: tt.Schema, Name: tt.Name})
 		if err != nil {
 			t.Fatal(err)
 		}
 		roundTripTable(t, started)
 
-		if _, err := WriteColumnType(started, 5, opt.None[types.NominalTarget]()); err == nil {
-			t.Fatal("WriteColumnType must fail without matching NominalTarget")
+		if _, err := WriteColumnType(started, 5, opt.None[types.NominalTarget]()); err != nil {
+			t.Fatalf("WriteColumnType with self-contained target = %v, want nil", err)
 		}
 		wrong := tt
 		wrong.ID = 999
 		if _, err := WriteColumnType(started, 5, opt.Some(wrong)); err == nil {
 			t.Fatal("WriteColumnType must fail with mismatched NominalTarget")
+		}
+		wrongName := tt
+		wrongName.Name = "other"
+		if _, err := WriteColumnType(started, 5, opt.Some(wrongName)); err == nil {
+			t.Fatal("WriteColumnType must fail with mismatched NominalTarget name")
 		}
 		eff, err := WriteColumnType(started, 5, opt.Some(tt))
 		if err != nil {
@@ -347,8 +352,8 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 			t.Fatalf("AbortOnlineDDL changed type to %s", aborted.Columns[4].Type)
 		}
 
-		if _, _, err := FinalizeOnlineDDL(started, jid, nil, opt.None[types.NominalTarget]()); err == nil {
-			t.Fatal("FinalizeOnlineDDL must reject missing tenant target")
+		if _, _, err := FinalizeOnlineDDL(started, jid, nil, opt.None[types.NominalTarget]()); err != nil {
+			t.Fatalf("FinalizeOnlineDDL with self-contained target = %v, want nil", err)
 		}
 		finalized, _, err := FinalizeOnlineDDL(started, jid, nil, opt.Some(tt))
 		if err != nil {
@@ -357,6 +362,58 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 		gotType := finalized.Columns[4].Type
 		if !gotType.Nullable() || gotType.Kind() != types.Nominal || gotType.NominalTarget() != tt {
 			t.Fatalf("finalized column type = %s, want Nullable(public.ws_id)", gotType)
+		}
+	})
+
+	t.Run("set_column_tenant_type_nullability_changes", func(t *testing.T) {
+		base := accounts(t, 141)
+		forbid, err := BeginOnlineDDL(base, jid, StartSetColumnTenantType{
+			Column: 5, TenantTypeID: ids.TenantTypeID(tt.ID), Schema: tt.Schema, Name: tt.Name, NullChange: TenantNullForbid,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		roundTripTable(t, forbid)
+		wt, err := WriteColumnType(forbid, 5, opt.None[types.NominalTarget]())
+		if err != nil || wt.Nullable() || wt.Kind() != types.Nominal || wt.NominalTarget() != tt {
+			t.Fatalf("forbid WriteColumnType = (%s, %v), want non-null public.ws_id", wt, err)
+		}
+		finForbid, _, err := FinalizeOnlineDDL(forbid, jid, nil, opt.None[types.NominalTarget]())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := finForbid.Columns[4].Type; got.Nullable() || got.Kind() != types.Nominal || got.NominalTarget() != tt {
+			t.Fatalf("forbid finalized type = %s, want non-null public.ws_id", got)
+		}
+
+		allow, err := BeginOnlineDDL(base, jid, StartSetColumnTenantType{
+			Column: 2, TenantTypeID: ids.TenantTypeID(tt.ID), Schema: tt.Schema, Name: tt.Name, NullChange: TenantNullAllow,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		roundTripTable(t, allow)
+		wtAllow, err := WriteColumnType(allow, 2, opt.None[types.NominalTarget]())
+		if err != nil || wtAllow.Nullable() || wtAllow.Kind() != types.Nominal || wtAllow.NominalTarget() != tt {
+			t.Fatalf("allow WriteColumnType = (%s, %v), want non-null public.ws_id during WRITE_ONLY", wtAllow, err)
+		}
+		finAllow, _, err := FinalizeOnlineDDL(allow, jid, nil, opt.None[types.NominalTarget]())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := finAllow.Columns[1].Type; !got.Nullable() || got.Kind() != types.Nominal || got.NominalTarget() != tt {
+			t.Fatalf("allow finalized type = %s, want Nullable(public.ws_id)", got)
+		}
+
+		if _, err := BeginOnlineDDL(base, jid, StartSetColumnTenantType{
+			Column: 2, TenantTypeID: ids.TenantTypeID(tt.ID), Schema: tt.Schema, Name: tt.Name, NullChange: TenantNullForbid,
+		}); err == nil {
+			t.Fatal("BeginOnlineDDL accepted TenantNullForbid on non-null STRING")
+		}
+		if _, err := BeginOnlineDDL(base, jid, StartSetColumnTenantType{
+			Column: 5, TenantTypeID: ids.TenantTypeID(tt.ID), Schema: tt.Schema, Name: tt.Name, NullChange: TenantNullAllow,
+		}); err == nil {
+			t.Fatal("BeginOnlineDDL accepted TenantNullAllow on Nullable(STRING)")
 		}
 	})
 
@@ -552,10 +609,10 @@ func TestBeginOnlineDDLRejectsWriteOnlyIncomingLinkConflicts(t *testing.T) {
 	_, err = BeginOnlineDDL(parent, jid, StartRebuildKey{Target: RebuildUniqueTarget{ConstraintID: uid}, KeyVersion: KeyVersion1})
 	assertDBReason(t, err, reasons.JobInProgress)
 
-	_, err = BeginOnlineDDL(parent, jid, StartSetColumnTenantType{Column: 2, TenantTypeID: 99})
+	_, err = BeginOnlineDDL(parent, jid, StartSetColumnTenantType{Column: 2, TenantTypeID: 99, Schema: "public", Name: "ws_id"})
 	assertDBReason(t, err, reasons.JobInProgress)
 
-	_, err = BeginOnlineDDL(parent, jid, StartSetColumnTenantType{Column: 1, TenantTypeID: 99})
+	_, err = BeginOnlineDDL(parent, jid, StartSetColumnTenantType{Column: 1, TenantTypeID: 99, Schema: "public", Name: "ws_id"})
 	assertDBReason(t, err, reasons.JobInProgress)
 
 	// Unrelated incoming WRITE_ONLY link on PK (TargetUnique 0) or another unique
@@ -576,7 +633,7 @@ func TestBeginOnlineDDLRejectsWriteOnlyIncomingLinkConflicts(t *testing.T) {
 		ChildKind: KindTable, Table: 45, Link: 1,
 		TableName: "public.child3", LinkName: "to_u_bal", Enforced: true, TargetUnique: uOther, Stage: StageWriteOnly,
 	})
-	if _, err := BeginOnlineDDL(otherParent, jid, StartSetColumnTenantType{Column: 2, TenantTypeID: 99}); err != nil {
+	if _, err := BeginOnlineDDL(otherParent, jid, StartSetColumnTenantType{Column: 2, TenantTypeID: 99, Schema: "public", Name: "ws_id"}); err != nil {
 		t.Fatalf("BeginOnlineDDL(SetColumnTenantType owner) blocked by unrelated WRITE_ONLY incoming link: %v", err)
 	}
 
@@ -698,14 +755,28 @@ func TestPendingDDLDecodeRejectsInvalidWireShapes(t *testing.T) {
 			tm.PendingDdl = []*internalv1.PendingDdl{{
 				JobId: jb[:],
 				Stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY,
-				Op:    &internalv1.PendingDdl_SetColumnTenantType{SetColumnTenantType: &internalv1.PendingSetColumnTenantType{ColumnId: 3, TenantTypeId: 9}},
+				Op:    &internalv1.PendingDdl_SetColumnTenantType{SetColumnTenantType: &internalv1.PendingSetColumnTenantType{ColumnId: 3, TenantTypeId: 9, SchemaName: "public", TypeName: "ws_id"}},
 			}}
 		},
 		"set_column_tenant_type with zero tenant_type_id": func(tm *internalv1.TableDescriptor) {
 			tm.PendingDdl = []*internalv1.PendingDdl{{
 				JobId: jb[:],
 				Stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY,
-				Op:    &internalv1.PendingDdl_SetColumnTenantType{SetColumnTenantType: &internalv1.PendingSetColumnTenantType{ColumnId: 5}},
+				Op:    &internalv1.PendingDdl_SetColumnTenantType{SetColumnTenantType: &internalv1.PendingSetColumnTenantType{ColumnId: 5, SchemaName: "public", TypeName: "ws_id"}},
+			}}
+		},
+		"set_column_tenant_type missing schema or name": func(tm *internalv1.TableDescriptor) {
+			tm.PendingDdl = []*internalv1.PendingDdl{{
+				JobId: jb[:],
+				Stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY,
+				Op:    &internalv1.PendingDdl_SetColumnTenantType{SetColumnTenantType: &internalv1.PendingSetColumnTenantType{ColumnId: 5, TenantTypeId: 9}},
+			}}
+		},
+		"set_column_tenant_type unknown null_change": func(tm *internalv1.TableDescriptor) {
+			tm.PendingDdl = []*internalv1.PendingDdl{{
+				JobId: jb[:],
+				Stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY,
+				Op:    &internalv1.PendingDdl_SetColumnTenantType{SetColumnTenantType: &internalv1.PendingSetColumnTenantType{ColumnId: 5, TenantTypeId: 9, SchemaName: "public", TypeName: "ws_id", NullChange: internalv1.PendingNullChange(99)}},
 			}}
 		},
 		"non-public incoming link not enforced": func(tm *internalv1.TableDescriptor) {
@@ -875,7 +946,7 @@ func TestPendingDDLDecodeRejectsInvalidWireShapes(t *testing.T) {
 				{
 					JobId: jb[:],
 					Stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY,
-					Op:    &internalv1.PendingDdl_SetColumnTenantType{SetColumnTenantType: &internalv1.PendingSetColumnTenantType{ColumnId: 2, TenantTypeId: 7}},
+					Op:    &internalv1.PendingDdl_SetColumnTenantType{SetColumnTenantType: &internalv1.PendingSetColumnTenantType{ColumnId: 2, TenantTypeId: 7, SchemaName: "public", TypeName: "ws_id"}},
 				},
 			}
 		},
@@ -1190,7 +1261,7 @@ func TestSetColumnTenantTypeRejectsNominalAndTenantColumns(t *testing.T) {
 	// Plain STRING (col 2) and Nullable(STRING) (col 5) succeed across all entry points.
 	for _, colID := range []ColumnID{2, 5} {
 		base := accounts(t, 80+ObjectID(colID))
-		started, err := BeginOnlineDDL(base, jid, StartSetColumnTenantType{Column: colID, TenantTypeID: ids.TenantTypeID(dstTT.ID)})
+		started, err := BeginOnlineDDL(base, jid, StartSetColumnTenantType{Column: colID, TenantTypeID: ids.TenantTypeID(dstTT.ID), Schema: dstTT.Schema, Name: dstTT.Name})
 		if err != nil {
 			t.Fatalf("col %d BeginOnlineDDL failed: %v", colID, err)
 		}
@@ -1228,7 +1299,7 @@ func TestSetColumnTenantTypeRejectsNominalAndTenantColumns(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tbl := tc.table()
-			if _, err := BeginOnlineDDL(tbl, jid, StartSetColumnTenantType{Column: 2, TenantTypeID: ids.TenantTypeID(dstTT.ID)}); err == nil {
+			if _, err := BeginOnlineDDL(tbl, jid, StartSetColumnTenantType{Column: 2, TenantTypeID: ids.TenantTypeID(dstTT.ID), Schema: dstTT.Schema, Name: dstTT.Name}); err == nil {
 				t.Fatal("BeginOnlineDDL accepted non-plain-STRING column")
 			}
 			staged := tbl.Clone()
@@ -1236,6 +1307,8 @@ func TestSetColumnTenantTypeRejectsNominalAndTenantColumns(t *testing.T) {
 				Header:       PendingDDLHeader{JobID: jid, Stage: StageWriteOnly},
 				ColumnID:     2,
 				TenantTypeID: ids.TenantTypeID(dstTT.ID),
+				Schema:       dstTT.Schema,
+				Name:         dstTT.Name,
 			}}
 			tm, err := tableMessage(staged)
 			if err != nil {
@@ -1326,7 +1399,7 @@ func TestValidatePendingDDLRejectsEachBrokenRule(t *testing.T) {
 		{"two operations alter one column", func(tbl *Table) {
 			tbl.PendingDDL = []PendingDDL{
 				PendingSetNotNull{Header: writeOnly, ColumnID: 5},
-				PendingSetColumnTenantType{Header: second, ColumnID: 5, TenantTypeID: 9},
+				PendingSetColumnTenantType{Header: second, ColumnID: 5, TenantTypeID: 9, Schema: "public", Name: "ws_id"},
 			}
 		}, "two pending DDL operations altering column 5"},
 		{"an altered column is not public", func(tbl *Table) {
@@ -1374,7 +1447,7 @@ func TestValidatePendingDDLRejectsEachBrokenRule(t *testing.T) {
 			tbl.PendingDDL = []PendingDDL{PendingAddLink{Header: deleteOnly, LinkID: 1}}
 		}, "pending add_link must be WRITE_ONLY"},
 		{"DELETE_ONLY set_column_tenant_type", func(tbl *Table) {
-			tbl.PendingDDL = []PendingDDL{PendingSetColumnTenantType{Header: deleteOnly, ColumnID: 5, TenantTypeID: 9}}
+			tbl.PendingDDL = []PendingDDL{PendingSetColumnTenantType{Header: deleteOnly, ColumnID: 5, TenantTypeID: 9, Schema: "public", Name: "ws_id"}}
 		}, "pending set_column_tenant_type must be WRITE_ONLY"},
 		{"a unique constraint on a non-public column", func(tbl *Table) {
 			unique(tbl, StagePublic)
@@ -1424,7 +1497,7 @@ func TestPromoteToWriteOnlyRejectsAWriteOnlyJob(t *testing.T) {
 func TestFinalizeSetColumnTenantTypeRejectsAWrongTarget(t *testing.T) {
 	jid := mustJobID(t, "01947c00-0000-7000-8000-000000000073")
 	good := types.NominalTarget{ID: 77, Schema: "public", Name: "ws_id", IsTenant: true}
-	started, err := BeginOnlineDDL(accounts(t, 103), jid, StartSetColumnTenantType{Column: 5, TenantTypeID: ids.TenantTypeID(good.ID)})
+	started, err := BeginOnlineDDL(accounts(t, 103), jid, StartSetColumnTenantType{Column: 5, TenantTypeID: ids.TenantTypeID(good.ID), Schema: good.Schema, Name: good.Name})
 	if err != nil {
 		t.Fatal(err)
 	}

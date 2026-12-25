@@ -701,6 +701,38 @@ func abortPendingDDLInTx(tx interface {
 	if err := tx.Put(catalog.DescriptorKey(tableID), encoded); err != nil {
 		return err
 	}
+	for _, p := range oldTbl.PendingDDL {
+		if p == nil || p.DDLHeader().JobID != jobID {
+			continue
+		}
+		if op, ok := p.(catalog.PendingSetColumnTenantType); ok {
+			ntKey := catalog.DescriptorKey(catalog.ObjectID(op.TenantTypeID))
+			rawNT, ntFound, gerr := tx.Get(nil, ntKey)
+			if gerr != nil {
+				return gerr
+			}
+			if !ntFound {
+				return dberr.Internal(fmt.Errorf("nominal type %d referenced by pending DDL job %s on table %d not found", op.TenantTypeID, jobID, tableID))
+			}
+			desc, derr := catalog.DecodeDescriptor(catalog.ObjectID(op.TenantTypeID), rawNT)
+			if derr != nil {
+				return derr
+			}
+			nt, isNT := desc.(*catalog.NominalType)
+			if !isNT {
+				return dberr.Internal(fmt.Errorf("descriptor %d is %T, want *catalog.NominalType", op.TenantTypeID, desc))
+			}
+			nt = nt.Clone()
+			nt.RemoveUser(tableID, op.ColumnID)
+			newNT, eerr := catalog.EncodeDescriptor(nt)
+			if eerr != nil {
+				return eerr
+			}
+			if perr := tx.Put(ntKey, newNT); perr != nil {
+				return perr
+			}
+		}
+	}
 	if err := putUpdatedPeersInTx(tx, updatedPeers); err != nil {
 		return err
 	}

@@ -63,6 +63,9 @@ type StartSetNotNull struct {
 type StartSetColumnTenantType struct {
 	Column       ColumnID
 	TenantTypeID ids.TenantTypeID
+	Schema       string
+	Name         string
+	NullChange   TenantNullChange
 }
 
 // StartBackfillColumn starts an online ADD COLUMN backfill. Column.ID,
@@ -290,6 +293,9 @@ func beginSetColumnTenantType(out *Table, jobID ids.JobID, s StartSetColumnTenan
 		Header:       PendingDDLHeader{JobID: jobID, Stage: StageWriteOnly},
 		ColumnID:     s.Column,
 		TenantTypeID: s.TenantTypeID,
+		Schema:       s.Schema,
+		Name:         s.Name,
+		NullChange:   s.NullChange,
 	})
 	return nil
 }
@@ -567,18 +573,9 @@ func FinalizeOnlineDDL(t *Table, jobID ids.JobID, peers []Descriptor, tenantTarg
 			return nil
 		},
 		SetColumnTenantType: func(op PendingSetColumnTenantType) error {
-			nt, ok := tenantTarget.Get()
-			if !ok {
-				return fmt.Errorf("finalize set_column_tenant_type %d: missing tenant nominal target", op.TenantTypeID)
-			}
-			if !nt.IsTenant || nt.ID != ids.ObjectID(op.TenantTypeID) || nt.Schema == "" || nt.Name == "" {
-				return fmt.Errorf("finalize set_column_tenant_type %d: invalid tenant nominal target %+v", op.TenantTypeID, nt)
-			}
-			if err := types.CheckName("schema", nt.Schema); err != nil {
-				return fmt.Errorf("finalize set_column_tenant_type %d: %w", op.TenantTypeID, err)
-			}
-			if err := types.CheckName("type", nt.Name); err != nil {
-				return fmt.Errorf("finalize set_column_tenant_type %d: %w", op.TenantTypeID, err)
+			nt, err := resolvePendingTenantTarget(op, tenantTarget, "finalize set_column_tenant_type")
+			if err != nil {
+				return err
 			}
 			pos, found := out.ColumnIndex(op.ColumnID)
 			if !found {
@@ -589,7 +586,15 @@ func FinalizeOnlineDDL(t *Table, jobID ids.JobID, peers []Descriptor, tenantTarg
 				return fmt.Errorf("column %d has type %s, want STRING or Nullable(STRING)", op.ColumnID, cur)
 			}
 			next := types.NominalOf(nt, types.Of(types.String))
-			if cur.Nullable() {
+			wantNull := cur.Nullable()
+			switch op.NullChange {
+			case TenantNullKeep:
+			case TenantNullForbid:
+				wantNull = false
+			case TenantNullAllow:
+				wantNull = true
+			}
+			if wantNull {
 				next, err = types.NullableOf(next)
 				if err != nil {
 					return err
@@ -822,21 +827,9 @@ func WriteColumnType(t *Table, colID ColumnID, tenantTarget opt.Val[types.Nomina
 				if op.ColumnID != colID {
 					return typ
 				}
-				nt, ok := tenantTarget.Get()
-				if !ok {
-					err = fmt.Errorf("write column type: missing tenant nominal target %d for column %d", op.TenantTypeID, colID)
-					return typ
-				}
-				if !nt.IsTenant || nt.ID != ids.ObjectID(op.TenantTypeID) || nt.Schema == "" || nt.Name == "" {
-					err = fmt.Errorf("write column type: invalid tenant nominal target %+v for %d", nt, op.TenantTypeID)
-					return typ
-				}
-				if e := types.CheckName("schema", nt.Schema); e != nil {
-					err = fmt.Errorf("write column type: %w", e)
-					return typ
-				}
-				if e := types.CheckName("type", nt.Name); e != nil {
-					err = fmt.Errorf("write column type: %w", e)
+				nt, e := resolvePendingTenantTarget(op, tenantTarget, "write column type")
+				if e != nil {
+					err = e
 					return typ
 				}
 				if typ.Kind() != types.String {
@@ -844,7 +837,7 @@ func WriteColumnType(t *Table, colID ColumnID, tenantTarget opt.Val[types.Nomina
 					return typ
 				}
 				next := types.NominalOf(nt, types.Of(types.String))
-				if typ.Nullable() {
+				if op.NullChange == TenantNullKeep && typ.Nullable() {
 					next, err = types.NullableOf(next)
 				}
 				return next
@@ -857,6 +850,26 @@ func WriteColumnType(t *Table, colID ColumnID, tenantTarget opt.Val[types.Nomina
 		}
 	}
 	return typ, nil
+}
+
+func resolvePendingTenantTarget(op PendingSetColumnTenantType, tenantTarget opt.Val[types.NominalTarget], what string) (types.NominalTarget, error) {
+	nt, ok := tenantTarget.Get()
+	if !ok {
+		nt = op.Target()
+	}
+	if !nt.IsTenant || nt.ID != ids.ObjectID(op.TenantTypeID) || nt.Schema == "" || nt.Name == "" {
+		return types.NominalTarget{}, fmt.Errorf("%s %d: invalid tenant nominal target %+v", what, op.TenantTypeID, nt)
+	}
+	if ok && (op.Schema != "" && nt.Schema != op.Schema || op.Name != "" && nt.Name != op.Name) {
+		return types.NominalTarget{}, fmt.Errorf("%s %d: invalid tenant nominal target %+v", what, op.TenantTypeID, nt)
+	}
+	if err := types.CheckName("schema", nt.Schema); err != nil {
+		return types.NominalTarget{}, fmt.Errorf("%s %d: %w", what, op.TenantTypeID, err)
+	}
+	if err := types.CheckName("type", nt.Name); err != nil {
+		return types.NominalTarget{}, fmt.Errorf("%s %d: %w", what, op.TenantTypeID, err)
+	}
+	return nt, nil
 }
 
 // OnlineDDLPeerIDs returns the deduplicated IDs of peer descriptors (other

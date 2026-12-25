@@ -25,7 +25,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -46,8 +45,31 @@ type BackfillUniqueTarget struct {
 	ConstraintID ids.ConstraintID
 }
 
-func (BackfillIndexTarget) pendingDDLTarget()  {}
-func (BackfillUniqueTarget) pendingDDLTarget() {}
+// ValidateCheckTarget validates a StageWriteOnly CHECK constraint across all
+// live rows without rewriting row bytes.
+type ValidateCheckTarget struct {
+	ConstraintID ids.ConstraintID
+}
+
+// ValidateNotNullTarget validates a column for NOT NULL across all live rows
+// without rewriting row bytes.
+type ValidateNotNullTarget struct {
+	ColumnID catalog.ColumnID
+}
+
+// ValidateColumnTenantTypeTarget validates a STRING column against a
+// STRING-backed tenant type (and optional nullability change) without
+// rewriting row bytes.
+type ValidateColumnTenantTypeTarget struct {
+	ColumnID     catalog.ColumnID
+	TenantTypeID ids.TenantTypeID
+}
+
+func (BackfillIndexTarget) pendingDDLTarget()            {}
+func (BackfillUniqueTarget) pendingDDLTarget()           {}
+func (ValidateCheckTarget) pendingDDLTarget()            {}
+func (ValidateNotNullTarget) pendingDDLTarget()          {}
+func (ValidateColumnTenantTypeTarget) pendingDDLTarget() {}
 
 // PendingDDLTask describes one runnable StageWriteOnly DDL backfill job owned
 // by a specific Data Shard.
@@ -276,11 +298,17 @@ func (c *JobCoordinator) ListShardPendingDDL(_ context.Context, shardID ids.Shar
 						},
 					})
 				},
-				AddCheck:            func(catalog.PendingAddCheck) matchedTarget { return matchedTarget{} },
-				AddLink:             func(catalog.PendingAddLink) matchedTarget { return matchedTarget{} },
-				SetNotNull:          func(catalog.PendingSetNotNull) matchedTarget { return matchedTarget{} },
-				SetColumnTenantType: func(catalog.PendingSetColumnTenantType) matchedTarget { return matchedTarget{} },
-				BackfillColumn:      func(catalog.PendingBackfillColumn) matchedTarget { return matchedTarget{} },
+				AddCheck: func(op catalog.PendingAddCheck) matchedTarget {
+					return matchedTarget{target: ValidateCheckTarget{ConstraintID: op.ConstraintID}, ok: true}
+				},
+				AddLink: func(catalog.PendingAddLink) matchedTarget { return matchedTarget{} },
+				SetNotNull: func(op catalog.PendingSetNotNull) matchedTarget {
+					return matchedTarget{target: ValidateNotNullTarget{ColumnID: op.ColumnID}, ok: true}
+				},
+				SetColumnTenantType: func(op catalog.PendingSetColumnTenantType) matchedTarget {
+					return matchedTarget{target: ValidateColumnTenantTypeTarget{ColumnID: op.ColumnID, TenantTypeID: op.TenantTypeID}, ok: true}
+				},
+				BackfillColumn: func(catalog.PendingBackfillColumn) matchedTarget { return matchedTarget{} },
 			})
 			if !mt.ok {
 				continue
@@ -549,7 +577,11 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
-	newTbl, updatedPeers, err := catalog.FinalizeOnlineDDL(oldTbl, jobID, peers, opt.None[types.NominalTarget]())
+	tenantTarget, err := loadPendingTenantTargetInTx(tx, oldTbl, jobID)
+	if err != nil {
+		return StageTransitionResult{}, err
+	}
+	newTbl, updatedPeers, err := catalog.FinalizeOnlineDDL(oldTbl, jobID, peers, tenantTarget)
 	if err != nil {
 		return StageTransitionResult{}, err
 	}

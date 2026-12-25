@@ -195,11 +195,22 @@ message PendingSetNotNull {
   uint32 column_id = 1;
 }
 
+// PendingNullChange records whether PendingSetColumnTenantType changes the
+// column's nullability when finalized to StagePublic.
+enum PendingNullChange {
+  PENDING_NULL_CHANGE_UNSPECIFIED = 0;
+  PENDING_NULL_CHANGE_NOT_NULL = 1;
+  PENDING_NULL_CHANGE_ALLOW_NULL = 2;
+}
+
 // PendingSetColumnTenantType identifies the STRING column being validated for
 // conversion to a STRING-backed tenant type.
 message PendingSetColumnTenantType {
   uint32 column_id = 1;
   uint64 tenant_type_id = 2;
+  string schema_name = 3;
+  string type_name = 4;
+  PendingNullChange null_change = 5;
 }
 
 // PendingBackfillColumn identifies the column being backfilled (generated

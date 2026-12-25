@@ -374,7 +374,7 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 		r := rec
 		r.StartedAt = at
 		return r, nil
-	}), commitrequest.DiskFullRejectClient, ca)
+	}), commitrequest.DiskFullRejectClient, ca, jobStateChangedEvent{id: jobID, kind: jobfmt.JobKindDDL, state: jobfmt.JobStateRunning})
 	if err != nil {
 		if _, isConflict := errors.AsType[conflictError](err); !isConflict {
 			recordOutcome(err, txAcct)
@@ -388,7 +388,6 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 	ver := snapCatalog
 	if cr.committed {
 		ver = cr.catalogVersion
-		emitJobStateChanged(ctx, p.logger, jobID, jobfmt.JobKindDDL, jobfmt.JobStateRunning)
 	}
 	return StartJobResult{JobID: jobID.String()}, TxMeta{DDL: true, CatalogVersion: ver}, nil
 }

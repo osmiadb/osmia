@@ -64,10 +64,21 @@ func (t *chunkTracker) begin(parent context.Context, jobID ids.JobID, stopSeq ui
 func (t *chunkTracker) cancelAndWait(ctx context.Context, jobID ids.JobID, stopSeq uint64) error {
 	t.mu.Lock()
 	var waits []chan struct{}
-	for _, c := range t.byJob[jobID] {
-		if c.stopSeq < stopSeq {
-			c.cancel()
-			waits = append(waits, c.done)
+	if jobID.IsZero() {
+		for _, list := range t.byJob {
+			for _, c := range list {
+				if c.stopSeq < stopSeq {
+					c.cancel()
+					waits = append(waits, c.done)
+				}
+			}
+		}
+	} else {
+		for _, c := range t.byJob[jobID] {
+			if c.stopSeq < stopSeq {
+				c.cancel()
+				waits = append(waits, c.done)
+			}
 		}
 	}
 	t.mu.Unlock()
@@ -82,9 +93,10 @@ func (t *chunkTracker) cancelAndWait(ctx context.Context, jobID ids.JobID, stopS
 }
 
 // AwaitStopBarrier cancels all local in-flight chunk executions for jobID
-// whose StopSeq is strictly less than stopSeq, awaits SyncAllTo at commitLSN,
-// cancels and awaits any straggler chunk that began against pre-commitLSN
-// state, and requests orphan 0x27 cleanup on every Data Shard when stopSeq is
+// whose StopSeq is strictly less than stopSeq (or across all jobs when jobID
+// is zero, as on DROP CASCADE replay), awaits SyncAllTo at commitLSN, cancels
+// and awaits any straggler chunk that began against pre-commitLSN state, and
+// requests orphan 0x27 cleanup on every Data Shard when stopSeq is
 // math.MaxUint64 (terminal KILL JOB or DROP CASCADE).
 func (r *Runner) AwaitStopBarrier(ctx context.Context, jobID ids.JobID, stopSeq uint64, commitLSN logentry.LSN) error {
 	if r == nil {

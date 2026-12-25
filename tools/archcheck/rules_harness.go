@@ -108,6 +108,7 @@ var checkInternal = []string{
 	"format/backupfmt",
 	"format/colpart",
 	"format/ids",
+	"format/jobfmt",
 	"format/keyspace",
 	"format/keyspace/bitmap",
 	"format/keyspace/consumerkey",

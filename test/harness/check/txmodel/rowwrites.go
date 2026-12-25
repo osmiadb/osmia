@@ -89,6 +89,7 @@ func CheckRowWrites(b *BatchRun, ch *EntryChanges, add func(invariant, format st
 		add("TX-2", "writes the key %x, which no statement of the batch writes", key)
 	}
 	b.auth.check(ch.Auth, add)
+	b.jobs.check(ch.Jobs, add)
 	ranges := map[RangeKey]bool{}
 	var gotRanges []logentry.TableDeleteRange
 	for _, r := range ch.Ranges {

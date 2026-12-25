@@ -482,12 +482,9 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 		r := rec
 		r.Status = jobfmt.StatusSucceeded{FinishedAt: at}
 		return r, nil
-	}), commitrequest.DiskFullAllowInternal, nil)
+	}), commitrequest.DiskFullAllowInternal, nil, jobStateChangedEvent{id: jobID, kind: rec.Spec.Kind(), state: jobfmt.JobStateSucceeded})
 	if err != nil {
 		return StageTransitionResult{}, err
-	}
-	if cr.committed {
-		emitJobStateChanged(ctx, c.meta.logger, jobID, rec.Spec.Kind(), jobfmt.JobStateSucceeded)
 	}
 	return StageTransitionResult{CatalogVersion: cr.catalogVersion, Done: true}, nil
 }
@@ -563,12 +560,9 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 			Failure:    jobfmt.JobFailure{Reason: recReason, Message: safeMsg},
 		}
 		return r, nil
-	}), commitrequest.DiskFullAllowInternal, nil)
+	}), commitrequest.DiskFullAllowInternal, nil, jobFailedEvent{id: jobID, kind: rec.Spec.Kind()})
 	if err != nil {
 		return StageTransitionResult{}, err
-	}
-	if cr.committed {
-		emitJobFailed(ctx, c.meta.logger, jobID, rec.Spec.Kind())
 	}
 	return StageTransitionResult{CatalogVersion: cr.catalogVersion, Done: true}, nil
 }

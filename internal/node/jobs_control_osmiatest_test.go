@@ -12,9 +12,12 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -154,6 +157,49 @@ func TestSharedTableAddIndexKillAddIndex(t *testing.T) {
 		if _, err := coord.ExecuteAddIndexChunk(t.Context(), shardmap.GlobalID, tasks1[0], jobs1[0].Record.Owner, 1, false); err != nil {
 			t.Fatal(err)
 		}
+		readRowIDs := func(tableID ids.ObjectID) (map[int64]ids.RowID, bool) {
+			t.Helper()
+			mv, verr := n.meta.machine.Views().View()
+			if verr != nil {
+				t.Fatal(verr)
+			}
+			desc, found, derr := catalog.Get(mv.Get).Descriptor(tableID)
+			_ = mv.Close()
+			if derr != nil || !found {
+				t.Fatalf("table descriptor = (%v, %v, %v), want found", desc, found, derr)
+			}
+			tbl := desc.(*catalog.Table)
+			ct := codec.Table{TableRef: catalog.TableRef{Def: tbl}}
+			gv, verr := n.global.machine.Views().View()
+			if verr != nil {
+				t.Fatal(verr)
+			}
+			defer func() { _ = gv.Close() }()
+			out := map[int64]ids.RowID{}
+			sp := tablekey.TableRowGroupSpan(tableID)
+			if serr := gv.Scan(sp.Start, sp.End, func(key, value []byte) error {
+				vals, rid, rerr := ct.DecodeRowWithID(key, value)
+				if rerr != nil {
+					return rerr
+				}
+				out[vals[0].AsInt64()] = rid
+				return nil
+			}); serr != nil {
+				t.Fatal(serr)
+			}
+			_, hasProg, perr := gv.Get(keyspace.JobProgressKey(0, 0, jid1))
+			if perr != nil {
+				t.Fatal(perr)
+			}
+			return out, hasProg
+		}
+		rowIDsBefore, hasProgBefore := readRowIDs(jobs1[0].Spec.TableID)
+		if !hasProgBefore {
+			t.Fatal("expected 0x27 progress key for jid1 after ExecuteAddIndexChunk")
+		}
+		if rowIDsBefore[1] == 0 {
+			t.Fatalf("row 1 rowID after chunk 1 = %d, want > 0", rowIDsBefore[1])
+		}
 		killRes, err := p.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+jid1.String()+"'", nil, internalcap.MintLoopbackJob())
 		if err != nil || killRes.State != "KILLED" || !killRes.Changed {
 			t.Fatalf("KILL JOB 1 = (%+v, %v), want {KILLED true}", killRes, err)
@@ -183,12 +229,29 @@ func TestSharedTableAddIndexKillAddIndex(t *testing.T) {
 		if st2 != "SUCCEEDED" {
 			t.Fatalf("second SHARED ADD INDEX state = %s, want SUCCEEDED", st2)
 		}
+		resAlpha, err := executeTx(p, t.Context(), tenant.Key{}, []queryprocessor.Step{{SQL: "SELECT id FROM sh_cycle WHERE name = 'alpha'"}}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resAlpha) != 1 || len(resAlpha[0].Rows) != 1 || resAlpha[0].Rows[0][0].AsInt64() != 1 {
+			t.Fatalf("SELECT WHERE name = 'alpha' = %+v, want single row id=1", resAlpha)
+		}
 		res, err := executeTx(p, t.Context(), tenant.Key{}, []queryprocessor.Step{{SQL: "SELECT id FROM sh_cycle WHERE name = 'beta'"}}, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(res) != 1 || len(res[0].Rows) != 1 || res[0].Rows[0][0].AsInt64() != 2 {
 			t.Fatalf("SELECT WHERE name = 'beta' = %+v, want single row id=2", res)
+		}
+		rowIDsAfter, hasProgAfter := readRowIDs(jobs1[0].Spec.TableID)
+		if rowIDsAfter[1] != rowIDsBefore[1] {
+			t.Fatalf("row 1 rowID changed from %d to %d, want retained", rowIDsBefore[1], rowIDsAfter[1])
+		}
+		if rowIDsAfter[2] <= rowIDsAfter[1] {
+			t.Fatalf("row 2 rowID = %d, want > row 1 rowID %d", rowIDsAfter[2], rowIDsAfter[1])
+		}
+		if hasProgAfter {
+			t.Fatal("orphan 0x27 progress key for jid1 was not swept")
 		}
 	})
 }

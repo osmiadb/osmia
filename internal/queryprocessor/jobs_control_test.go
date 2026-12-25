@@ -3,12 +3,14 @@ package queryprocessor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -185,6 +187,9 @@ func TestControlJobLifecycleConvergenceEventsAuditAndBarrier(t *testing.T) {
 	killedJob := mustSingleDDLJob(t, coord, jid)
 	if killedJob.Header.IsSome() {
 		t.Fatalf("KILL left PendingDDL header on table: %+v", killedJob.Header)
+	}
+	if killedJob.Record.StopSeq != 3 {
+		t.Fatalf("StopSeq after KILL = %d, want 3", killedJob.Record.StopSeq)
 	}
 	stKilled, ok := killedJob.Record.Status.(jobfmt.StatusKilled)
 	if !ok || stKilled.FinishedAt <= 0 || stKilled.FinishedAt == math.MaxInt64 {
@@ -508,5 +513,446 @@ func TestControlJobDiskFullRules(t *testing.T) {
 	res, err = l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+jid.String()+"'", nil, internalcap.MintLoopbackJob())
 	if err != nil || res.State != "KILLED" || !res.Changed {
 		t.Fatalf("KILL JOB during DISK_FULL = (%+v, %v), want {KILLED true}", res, err)
+	}
+}
+
+type metaVersionHookRouter struct {
+	ShardRouter
+	onMetaVersion func(call int)
+	calls         int
+}
+
+func (r *metaVersionHookRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, error) {
+	r.calls++
+	if r.onMetaVersion != nil {
+		r.onMetaVersion(r.calls)
+	}
+	return r.ShardRouter.MetaCatalogVersion(ctx)
+}
+
+type conflictThenAloneAdjudicator struct {
+	Adjudicator
+	conflictsLeft atomic.Int32
+	aloneCalls    atomic.Int32
+}
+
+func (a *conflictThenAloneAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	if a.conflictsLeft.Add(-1) >= 0 {
+		return commitrequest.Answer{
+			Kind:   commitrequest.Aborted,
+			Reason: commitrequest.Conflict,
+			LSN:    logentry.LSN(req.BaseCatalogVersion),
+		}, nil
+	}
+	return a.Adjudicator.Commit(ctx, req)
+}
+
+func (a *conflictThenAloneAdjudicator) Alone(ctx context.Context) (Alone, error) {
+	a.aloneCalls.Add(1)
+	return a.Adjudicator.Alone(ctx)
+}
+
+func readJobRecordDirect(t *testing.T, p *Processor, jid ids.JobID) jobfmt.JobRecord {
+	t.Helper()
+	v, err := p.storage.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	raw, found, err := v.Get(keyspace.JobKey(jid))
+	if err != nil || !found {
+		t.Fatalf("job %s direct read = (found=%t, err=%v), want found", jid, found, err)
+	}
+	rec, err := jobfmt.DecodeJobRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rec
+}
+
+func TestControlJobNonTenantMinCatalogVersion(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l, step("CREATE TABLE mv (id INT64, k INT64, PRIMARY KEY (id))"))
+	jid := startAddIndexForTest(t, l, "mv", "k")
+	committed, err := l.router.MetaCatalogVersion(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	futureCtx := WithMinCatalogVersion(t.Context(), uint64(committed)+100)
+	for _, verb := range []string{"PAUSE JOB", "KILL JOB"} {
+		_, err := l.ControlJob(futureCtx, tenant.Key{}, fencetoken.Digest{}, verb+" '"+jid.String()+"'", nil, internalcap.MintLoopbackJob())
+		wantReason(t, "non-tenant "+verb+" with future min catalog version", err, reasons.InvalidValue)
+	}
+}
+
+func TestControlJobAndDropCascadeEmitEventBeforeBarrierAndRecoverUnknown(t *testing.T) {
+	var logBuf bytes.Buffer
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	l.logger = logging.New(&logBuf, slog.LevelInfo)
+	errBarrier := errors.New("barrier failed")
+	recRouter := &barrierRecordingRouter{ShardRouter: l.router, err: errBarrier}
+	l.router = recRouter
+
+	batch(t, l,
+		step("CREATE TABLE eb (id INT64, k INT64, PRIMARY KEY (id))"),
+		step("CREATE SCHEMA s_eb"),
+		step("CREATE TABLE s_eb.t1 (id INT64, k INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE s_eb.t2 (id INT64, k INT64, PRIMARY KEY (id))"),
+	)
+	jid := startAddIndexForTest(t, l, "eb", "k")
+
+	// PAUSE fails at barrier yet still emits job_state_changed(PAUSED).
+	logBuf.Reset()
+	recRouter.calls = nil
+	_, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB '"+jid.String()+"'", nil, internalcap.MintLoopbackJob())
+	if !errors.Is(err, errBarrier) {
+		t.Fatalf("PAUSE err = %v, want %v", err, errBarrier)
+	}
+	if countEventLines(logBuf.String(), "job_state_changed") != 1 || !strings.Contains(logBuf.String(), `"state":"PAUSED"`) {
+		t.Fatalf("PAUSE with failing barrier lost event: %s", logBuf.String())
+	}
+
+	// KILL fails at barrier yet still emits job_state_changed(KILLED).
+	logBuf.Reset()
+	recRouter.calls = nil
+	_, err = l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '"+jid.String()+"'", nil, internalcap.MintLoopbackJob())
+	if !errors.Is(err, errBarrier) {
+		t.Fatalf("KILL err = %v, want %v", err, errBarrier)
+	}
+	if countEventLines(logBuf.String(), "job_state_changed") != 1 || !strings.Contains(logBuf.String(), `"state":"KILLED"`) {
+		t.Fatalf("KILL with failing barrier lost event: %s", logBuf.String())
+	}
+
+	// Multi-job DROP SCHEMA CASCADE emits BOTH events and runs BOTH barriers despite errors.
+	jid1 := startAddIndexForTest(t, l, "s_eb.t1", "k")
+	jid2 := startAddIndexForTest(t, l, "s_eb.t2", "k")
+	logBuf.Reset()
+	recRouter.calls = nil
+	_, _, err = l.ExecuteCatalogTx(t.Context(), []Step{step("DROP SCHEMA s_eb CASCADE")}, nil, nil)
+	if !errors.Is(err, errBarrier) {
+		t.Fatalf("DROP SCHEMA CASCADE err = %v, want %v", err, errBarrier)
+	}
+	if got := len(recRouter.calls); got != 2 {
+		t.Fatalf("DROP SCHEMA CASCADE barrier calls = %d (%+v), want 2", got, recRouter.calls)
+	}
+	if !strings.Contains(logBuf.String(), `"job_id":"`+jid1.String()+`"`) || !strings.Contains(logBuf.String(), `"job_id":"`+jid2.String()+`"`) {
+		t.Fatalf("DROP SCHEMA CASCADE missing killed job events: %s", logBuf.String())
+	}
+	if got := countEventLines(logBuf.String(), "job_state_changed"); got != 2 {
+		t.Fatalf("DROP SCHEMA CASCADE job_state_changed count = %d, want 2: %s", got, logBuf.String())
+	}
+
+	// commitrequest.Unknown buffers job_state_changed in pendingAudits and flushes on apply.
+	logBuf.Reset()
+	s, err := l.confirmedSnapshot(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
+	if err := tx.Put(keyspace.JobKey(jid), []byte("placeholder")); err != nil {
+		t.Fatal(err)
+	}
+	ticket := logentry.NewTicket(1, 999)
+	_, err = l.commitCatalog(t.Context(), tx, func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
+		return commitrequest.Answer{
+			Kind:   commitrequest.Unknown,
+			Ticket: ticket,
+			Err:    context.Canceled,
+		}, nil
+	}, commitrequest.DiskFullAllowInternal, nil, jobStateChangedEvent{id: jid, kind: jobfmt.JobKindDDL, state: jobfmt.JobStateKilled})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Unknown commitCatalog err = %v, want context.Canceled", err)
+	}
+	if countEventLines(logBuf.String(), "job_state_changed") != 0 {
+		t.Fatalf("job_state_changed emitted before pendingAudits.Flush: %s", logBuf.String())
+	}
+	l.pendingAudits.Flush(ticket.LSN())
+	l.pendingAudits.Flush(ticket.LSN())
+	if got := countEventLines(logBuf.String(), "job_state_changed"); got != 1 || !strings.Contains(logBuf.String(), `"state":"KILLED"`) {
+		t.Fatalf("job_state_changed after pendingAudits.Flush = %d, want 1: %s", got, logBuf.String())
+	}
+}
+
+func TestDropTableCascadeIdempotencyReplayEnforcesBarrier(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	errBarrier := errors.New("replay barrier failed")
+	recRouter := &barrierRecordingRouter{ShardRouter: l.router, err: errBarrier}
+	l.router = recRouter
+
+	batch(t, l, step("CREATE TABLE rep (id INT64, k INT64, PRIMARY KEY (id))"))
+	jid := startAddIndexForTest(t, l, "rep", "k")
+
+	var stored []byte
+	var replayed bool
+	makeKey := func() *Idempotency {
+		replayed = false
+		return &Idempotency{
+			Key:  "drop-cascade-key",
+			TTL:  time.Hour,
+			Hash: [32]byte{0x42},
+			Response: func() ([]byte, error) {
+				stored = []byte("ok-drop")
+				return stored, nil
+			},
+			Replay: func(b []byte) error {
+				if !bytes.Equal(b, stored) {
+					return fmt.Errorf("replay got %q, want %q", b, stored)
+				}
+				replayed = true
+				return nil
+			},
+		}
+	}
+
+	// Attempt 1: commits DROP TABLE CASCADE, then fails at barrier.
+	_, _, err := l.ExecuteCatalogTx(t.Context(), []Step{step("DROP TABLE rep CASCADE")}, nil, makeKey())
+	if !errors.Is(err, errBarrier) {
+		t.Fatalf("attempt 1 err = %v, want %v", err, errBarrier)
+	}
+	if len(recRouter.calls) != 1 || recRouter.calls[0].jobID != jid || recRouter.calls[0].stopSeq != math.MaxUint64 {
+		t.Fatalf("attempt 1 barrier calls = %+v, want 1 call for %s", recRouter.calls, jid)
+	}
+
+	// Attempt 2 (replay while barrier still fails): MUST run barrier and fail (NOT return success).
+	recRouter.calls = nil
+	_, _, err = l.ExecuteCatalogTx(t.Context(), []Step{step("DROP TABLE rep CASCADE")}, nil, makeKey())
+	if !errors.Is(err, errBarrier) {
+		t.Fatalf("attempt 2 replay err = %v, want %v", err, errBarrier)
+	}
+	if replayed {
+		t.Fatal("attempt 2 returned replayed success while stop barrier failed")
+	}
+	if len(recRouter.calls) != 1 || recRouter.calls[0].stopSeq != math.MaxUint64 || recRouter.calls[0].commitLSN == 0 {
+		t.Fatalf("attempt 2 barrier calls = %+v, want 1 call with MaxUint64 and non-zero commitLSN", recRouter.calls)
+	}
+
+	// Attempt 3 (barrier healed): runs barrier and returns replayed success.
+	recRouter.err = nil
+	recRouter.calls = nil
+	_, _, err = l.ExecuteCatalogTx(t.Context(), []Step{step("DROP TABLE rep CASCADE")}, nil, makeKey())
+	if err != nil {
+		t.Fatalf("attempt 3 replay err = %v, want nil", err)
+	}
+	if !replayed {
+		t.Fatal("attempt 3 did not replay response")
+	}
+	if len(recRouter.calls) != 1 || recRouter.calls[0].stopSeq != math.MaxUint64 || recRouter.calls[0].commitLSN == 0 {
+		t.Fatalf("attempt 3 barrier calls = %+v, want 1 call with MaxUint64 and non-zero commitLSN", recRouter.calls)
+	}
+}
+
+func TestControlJobTenantScopeRejectsDDLJobSpec(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l, step("CREATE TENANT TYPE tk_string AS STRING"))
+	tn, err := tkString(l, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ddlOnTenantID, _ := ids.JobIDFromBytes([]byte{0x01, 0x93, 0xa4, 0xb2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x55})
+	putDirectJob(t, l, jobfmt.JobRecord{
+		ID:            ddlOnTenantID,
+		Statement:     "START JOB ALTER TABLE t ADD INDEX (k)",
+		Status:        jobfmt.StatusRunning{},
+		StartedAt:     1,
+		ProcessedRows: 0,
+		StopSeq:       0,
+		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Credential: jobfmt.NoCredential{}, Roles: nil},
+		Spec:          jobfmt.DDLJobSpec{NamespaceID: 1, TableID: 1, CatalogVersion: 1},
+	})
+	_, err = l.ControlJob(t.Context(), tn, fencetoken.Digest{}, "KILL JOB '"+ddlOnTenantID.String()+"'", nil, internalcap.MintLoopbackJob())
+	wantReason(t, "tenant-scoped KILL JOB on DDLJobSpec", err, reasons.ObjectNotFound)
+}
+
+func TestControlJobGlobalEntryMetaProcessorUnavailable(t *testing.T) {
+	globalProc := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	e := newMultiEnv(t)
+	e.ddl(step("CREATE SCHEMA gm"), step("CREATE TABLE gm.t (id INT64, k INT64, PRIMARY KEY (id))"))
+	metaJobID := startAddIndexForTest(t, e.query, "gm.t", "k")
+
+	origGlobalRouter := globalProc.router
+	origGlobalShared := globalProc.sharedRefs
+	globalProc.router = &twoJobRouter{
+		ShardRouter: e.router,
+		meta:        procShard{Shard: e.router.meta, proc: nil},
+		global:      procShard{Shard: e.router.global, proc: globalProc},
+		data:        []Shard{procShard{Shard: e.router.dataShards[0], proc: globalProc}},
+	}
+	globalProc.sharedRefs = e.query.sharedRefs
+	defer func() {
+		globalProc.router = origGlobalRouter
+		globalProc.sharedRefs = origGlobalShared
+	}()
+
+	_, err := globalProc.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB '"+metaJobID.String()+"'", nil, internalcap.MintLoopbackJob())
+	wantReason(t, "Global entry with Meta processor unavailable", err, reasons.LeaderUnavailable)
+}
+
+func TestControlJobZeroUUIDReturnsObjectNotFound(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	_, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "KILL JOB '00000000-0000-0000-0000-000000000000'", nil, internalcap.MintLoopbackJob())
+	wantReason(t, "KILL JOB zero UUID", err, reasons.ObjectNotFound)
+}
+
+func TestDropTableCascadeStampsKilledJobAndIncrementsStopSeq(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l, step("CREATE TABLE st (id INT64, k INT64, PRIMARY KEY (id))"))
+	jid := startAddIndexForTest(t, l, "st", "k")
+	before := readJobRecordDirect(t, l, jid)
+	batch(t, l, step("DROP TABLE st CASCADE"))
+	after := readJobRecordDirect(t, l, jid)
+	stKilled, ok := after.Status.(jobfmt.StatusKilled)
+	if !ok {
+		t.Fatalf("DROP TABLE CASCADE status = %T, want StatusKilled", after.Status)
+	}
+	if stKilled.FinishedAt <= 0 || stKilled.FinishedAt == math.MaxInt64 {
+		t.Fatalf("DROP TABLE CASCADE FinishedAt = %d, want real commit time in (0, MaxInt64)", stKilled.FinishedAt)
+	}
+	if after.StopSeq != before.StopSeq+1 {
+		t.Fatalf("DROP TABLE CASCADE StopSeq = %d, want %d", after.StopSeq, before.StopSeq+1)
+	}
+}
+
+func TestDropCascadeMigrationAdminPrivilegeReplay(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l,
+		step("CREATE SCHEMA s_mig"),
+		step("CREATE TABLE s_mig.t (id INT64, k INT64, PRIMARY KEY (id))"),
+		step("CREATE ROLE r_mig_drop"),
+		step("GRANT DROP ON SCHEMA s_mig TO r_mig_drop"),
+		step("GRANT admin TO r_mig_drop"),
+	)
+	_, lp := mintNamedToken(t, l, "r_mig_drop", "tok_mig_drop", 91)
+	mintNamedToken(t, l, "admin", "tok_mig_keep_admin", 92)
+	capMigDrop, err := auth.AuthorizeCatalogTx(lp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jid := startAddIndexForTest(t, l, "s_mig.t", "k")
+	coord := NewJobCoordinator(l)
+	migRec := mustSingleDDLJob(t, coord, jid).Record
+	migRec.Owner.Origin = jobfmt.OriginMigration{Version: 1}
+	putDirectJob(t, l, migRec)
+
+	var stored []byte
+	var replayed bool
+	makeKey := func() *Idempotency {
+		replayed = false
+		return &Idempotency{
+			Key:  "mig-drop-key",
+			TTL:  time.Hour,
+			Hash: [32]byte{0x77},
+			Response: func() ([]byte, error) {
+				stored = []byte("ok-mig")
+				return stored, nil
+			},
+			Replay: func(b []byte) error {
+				if !bytes.Equal(b, stored) {
+					return fmt.Errorf("replay got %q, want %q", b, stored)
+				}
+				replayed = true
+				return nil
+			},
+		}
+	}
+
+	if _, _, err := l.ExecuteBatch(t.Context(), Batch{Steps: []Step{step("DROP TABLE s_mig.t CASCADE")}, Auth: CatalogBatch(capMigDrop), Key: makeKey()}); err != nil {
+		t.Fatalf("initial DROP TABLE CASCADE by admin+DROP failed: %v", err)
+	}
+	if _, _, err := l.ExecuteBatch(t.Context(), Batch{Steps: []Step{step("DROP TABLE s_mig.t CASCADE")}, Auth: CatalogBatch(capMigDrop), Key: makeKey()}); err != nil || !replayed {
+		t.Fatalf("replay before revoke = (replayed=%t, err=%v), want (true, nil)", replayed, err)
+	}
+	batch(t, l, step("REVOKE admin FROM r_mig_drop"))
+	_, _, err = l.ExecuteBatch(t.Context(), Batch{Steps: []Step{step("DROP TABLE s_mig.t CASCADE")}, Auth: CatalogBatch(capMigDrop), Key: makeKey()})
+	wantReason(t, "replay after revoking admin on OriginMigration DROP CASCADE", err, reasons.PermissionDenied)
+}
+
+func TestControlJobRevokeBeforeCommitHidesExistence(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		role     string
+		token    string
+		seed     byte
+		grantSel bool
+		wantErr  reasons.Error
+	}{
+		{"hidden without system.jobs SELECT", "r_rev_hide", "tok_rev_hide", 93, false, reasons.ObjectNotFound},
+		{"visible with system.jobs SELECT", "r_rev_vis", "tok_rev_vis", 94, true, reasons.PermissionDenied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+			steps := []Step{
+				step("CREATE SCHEMA rs1"),
+				step("CREATE SCHEMA rs2"),
+				step("CREATE TABLE rs1.t (id INT64, k INT64, PRIMARY KEY (id))"),
+				step("CREATE ROLE " + tc.role),
+				step("GRANT ALTER ON SCHEMA rs1 TO " + tc.role),
+				step("GRANT ALTER ON SCHEMA rs2 TO " + tc.role),
+			}
+			if tc.grantSel {
+				steps = append(steps, step("GRANT SELECT ON TABLE system.jobs TO "+tc.role))
+			}
+			batch(t, l, steps...)
+			_, lp := mintNamedToken(t, l, tc.role, tc.token, tc.seed)
+			jc, err := auth.AuthorizeJob(lp, tenant.Key{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			jid := startAddIndexForTest(t, l, "rs1.t", "k")
+
+			origRouter := l.router
+			origAuthRouter := l.auth.router
+			revoked := false
+			hook := &metaVersionHookRouter{
+				ShardRouter: origRouter,
+				onMetaVersion: func(call int) {
+					if call == 2 && !revoked {
+						revoked = true
+						batch(t, l, step("REVOKE ALTER ON SCHEMA rs1 FROM "+tc.role))
+					}
+				},
+			}
+			l.router = hook
+			l.auth.router = hook
+			defer func() {
+				l.router = origRouter
+				l.auth.router = origAuthRouter
+			}()
+
+			_, err = l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB '"+jid.String()+"'", nil, jc)
+			if !revoked {
+				t.Fatal("test hook did not revoke privilege before commit")
+			}
+			wantReason(t, tc.name, err, tc.wantErr)
+		})
+	}
+}
+
+func TestDropTableCascadeRunAloneBatch(t *testing.T) {
+	var logBuf bytes.Buffer
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	l.logger = logging.New(&logBuf, slog.LevelInfo)
+	recRouter := &barrierRecordingRouter{ShardRouter: l.router}
+	l.router = recRouter
+
+	batch(t, l, step("CREATE TABLE ab (id INT64, k INT64, PRIMARY KEY (id))"))
+	jid := startAddIndexForTest(t, l, "ab", "k")
+
+	origAdj := l.adj
+	wrapped := &conflictThenAloneAdjudicator{Adjudicator: origAdj}
+	wrapped.conflictsLeft.Store(int32(concurrentRuns))
+	l.adj = wrapped
+	defer func() { l.adj = origAdj }()
+
+	logBuf.Reset()
+	recRouter.calls = nil
+	batch(t, l, step("DROP TABLE ab CASCADE"))
+	if wrapped.aloneCalls.Load() < 1 {
+		t.Fatalf("aloneCalls = %d, want >= 1", wrapped.aloneCalls.Load())
+	}
+	if len(recRouter.calls) != 1 || recRouter.calls[0].jobID != jid || recRouter.calls[0].stopSeq != math.MaxUint64 {
+		t.Fatalf("runAloneBatch barrier calls = %+v, want 1 call for %s with MaxUint64", recRouter.calls, jid)
+	}
+	if countEventLines(logBuf.String(), "job_state_changed") != 1 || !strings.Contains(logBuf.String(), `"state":"KILLED"`) {
+		t.Fatalf("runAloneBatch missing job_state_changed(KILLED): %s", logBuf.String())
 	}
 }

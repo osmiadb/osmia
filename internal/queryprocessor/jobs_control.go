@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
@@ -67,6 +68,8 @@ func controlJob(p *Processor, ctx context.Context, tn tenant.Key, fence fencetok
 		if err := p.catchUpCatalog(ctx, tenantShard.ID()); err != nil {
 			return ControlJobResult{}, err
 		}
+	} else if err := p.catchUpCatalog(ctx, shardmap.MetaID); err != nil {
+		return ControlJobResult{}, err
 	}
 	lp, authSnap, err := p.auth.controlJob(ctx, cap, tn)
 	if err != nil {
@@ -100,7 +103,7 @@ func controlJob(p *Processor, ctx context.Context, tn tenant.Key, fence fencetok
 		if !found {
 			return ControlJobResult{}, jobNotFoundErr(jobID)
 		}
-		metaProc := metaProcessorOf(p)
+		metaProc, _ := metaProcessorOf(p)
 		return controlJobOnShard(ctx, p, owner, metaProc, tn, parsed, jc, jobID, cap, lp, authSnap)
 	}
 
@@ -108,8 +111,11 @@ func controlJob(p *Processor, ctx context.Context, tn tenant.Key, fence fencetok
 	if err != nil {
 		return ControlJobResult{}, err
 	}
-	metaProc := metaProcessorOf(p)
+	metaProc, hasMeta := metaProcessorOf(p)
 	if !p.sharedRefs.IsMultiShard() {
+		if !hasMeta {
+			return ControlJobResult{}, dberr.New(reasons.LeaderUnavailable, "the meta shard leader is unavailable")
+		}
 		found, err := hasJobOnShard(ctx, nil, metaProc, jobID)
 		if err != nil {
 			return ControlJobResult{}, err
@@ -129,6 +135,9 @@ func controlJob(p *Processor, ctx context.Context, tn tenant.Key, fence fencetok
 	}
 	metaFound, metaErr := hasJobOnShard(ctx, p.router.Meta(), metaProc, jobID)
 	if metaFound && metaErr == nil {
+		if !hasMeta {
+			return ControlJobResult{}, dberr.New(reasons.LeaderUnavailable, "the meta shard leader is unavailable")
+		}
 		return controlJobOnShard(ctx, p, metaProc, metaProc, tenant.Key{}, parsed, jc, jobID, cap, lp, authSnap)
 	}
 	globalFound, globalErr := hasJobOnShard(ctx, globalShard, globalProc, jobID)
@@ -153,16 +162,16 @@ func controlJob(p *Processor, ctx context.Context, tn tenant.Key, fence fencetok
 	return ControlJobResult{}, jobNotFoundErr(jobID)
 }
 
-func metaProcessorOf(p *Processor) *Processor {
+func metaProcessorOf(p *Processor) (*Processor, bool) {
 	if !p.sharedRefs.IsMultiShard() {
-		return p
+		return p, true
 	}
 	if m := p.router.Meta(); m != nil {
 		if sp, ok := m.Processor(); ok {
-			return sp
+			return sp, true
 		}
 	}
-	return p
+	return nil, false
 }
 
 func evalJobControlID(p *Processor, ctx context.Context, parsed *syntax.Parsed, jc *syntax.JobControl, params ParamMap) (ids.JobID, error) {
@@ -185,6 +194,9 @@ func evalJobControlID(p *Processor, ctx context.Context, parsed *syntax.Parsed, 
 	u, err := bind.KillUUIDValue(bound, env, what)
 	if err != nil {
 		return ids.JobID{}, err
+	}
+	if u == ([ids.JobIDSize]byte{}) {
+		return ids.JobID{}, jobNotFoundErr(ids.JobID{})
 	}
 	jid, err := ids.JobIDFromBytes(u[:])
 	if err != nil {
@@ -300,6 +312,9 @@ func controlJobOnce(
 	if err != nil || !exists {
 		return ControlJobResult{}, exists, err
 	}
+	if !jobMatchesScope(rec.Spec, tn) {
+		return ControlJobResult{}, false, nil
+	}
 
 	var (
 		privs      []idempotency.PrivilegeEntry
@@ -407,12 +422,13 @@ func controlJobOnce(
 			}
 			ca := &commitAuth{
 				principal:  cap.Principal(),
+				tenant:     tn,
 				isCatalog:  owner == metaProc,
 				privileges: privs,
 				audits:     audits,
 			}
 			txOpen = false
-			cr, err := owner.commitCatalog(ctx, tx, owner.adj.Commit, commitrequest.DiskFullAdmitClient, ca)
+			cr, err := owner.commitCatalog(ctx, tx, owner.adj.Commit, commitrequest.DiskFullAdmitClient, ca, jobStateChangedEvent{id: jobID, kind: kind, state: jobfmt.JobStatePaused})
 			if err != nil {
 				return ControlJobResult{}, true, hideRevokedJobErr(err, canSeeJobs, jobID)
 			}
@@ -422,9 +438,6 @@ func controlJobOnce(
 			}
 			if err := owner.router.AwaitJobStopBarrier(ctx, jobID, newStopSeq, commitLSN); err != nil {
 				return ControlJobResult{}, true, err
-			}
-			if cr.committed {
-				emitJobStateChanged(ctx, owner.logger, jobID, kind, jobfmt.JobStatePaused)
 			}
 			return ControlJobResult{State: jobfmt.JobStatePaused.String(), Changed: true}, true, nil
 		case jobfmt.JobStateSucceeded, jobfmt.JobStateFailed, jobfmt.JobStateKilled:
@@ -490,17 +503,15 @@ func controlJobOnce(
 		}
 		ca := &commitAuth{
 			principal:  cap.Principal(),
+			tenant:     tn,
 			isCatalog:  owner == metaProc,
 			privileges: privs,
 			audits:     audits,
 		}
 		txOpen = false
-		cr, err := owner.commitCatalog(ctx, tx, owner.adj.Commit, commitrequest.DiskFullRejectClient, ca)
+		_, err = owner.commitCatalog(ctx, tx, owner.adj.Commit, commitrequest.DiskFullRejectClient, ca, jobStateChangedEvent{id: jobID, kind: kind, state: jobfmt.JobStateRunning})
 		if err != nil {
 			return ControlJobResult{}, true, hideRevokedJobErr(err, canSeeJobs, jobID)
-		}
-		if cr.committed {
-			emitJobStateChanged(ctx, owner.logger, jobID, kind, jobfmt.JobStateRunning)
 		}
 		return ControlJobResult{State: jobfmt.JobStateRunning.String(), Changed: true}, true, nil
 
@@ -547,6 +558,7 @@ func controlJobOnce(
 		}
 		ca := &commitAuth{
 			principal:  cap.Principal(),
+			tenant:     tn,
 			isCatalog:  owner == metaProc,
 			privileges: privs,
 			audits:     audits,
@@ -556,7 +568,7 @@ func controlJobOnce(
 			r := rec
 			r.Status = jobfmt.StatusKilled{FinishedAt: at}
 			return r, nil
-		}), commitrequest.DiskFullAdmitClient, ca)
+		}), commitrequest.DiskFullAdmitClient, ca, jobStateChangedEvent{id: jobID, kind: kind, state: jobfmt.JobStateKilled})
 		if err != nil {
 			return ControlJobResult{}, true, hideRevokedJobErr(err, canSeeJobs, jobID)
 		}
@@ -567,12 +579,19 @@ func controlJobOnce(
 		if err := owner.router.AwaitJobStopBarrier(ctx, jobID, math.MaxUint64, commitLSN); err != nil {
 			return ControlJobResult{}, true, err
 		}
-		if cr.committed {
-			emitJobStateChanged(ctx, owner.logger, jobID, kind, jobfmt.JobStateKilled)
-		}
 		return ControlJobResult{State: jobfmt.JobStateKilled.String(), Changed: true}, true, nil
 	default:
 		return ControlJobResult{}, true, dberr.Internal(fmt.Errorf("unknown job control op %d", jc.Op))
+	}
+}
+
+func jobMatchesScope(spec jobfmt.JobSpec, tn tenant.Key) bool {
+	_, hasTenant := tn.Get()
+	switch spec.(type) {
+	case jobfmt.DDLJobSpec:
+		return !hasTenant
+	default:
+		return false
 	}
 }
 
@@ -855,12 +874,74 @@ func stampKilledJobs(next send, killed []killedJobEntry) send {
 	return next
 }
 
+type jobEvent interface {
+	emit(ctx context.Context, logger *logging.Logger)
+}
+
+type jobStateChangedEvent struct {
+	id    ids.JobID
+	kind  jobfmt.JobKind
+	state jobfmt.JobState
+}
+
+func (e jobStateChangedEvent) emit(ctx context.Context, logger *logging.Logger) {
+	emitJobStateChanged(ctx, logger, e.id, e.kind, e.state)
+}
+
+type jobFailedEvent struct {
+	id   ids.JobID
+	kind jobfmt.JobKind
+}
+
+func (e jobFailedEvent) emit(ctx context.Context, logger *logging.Logger) {
+	emitJobFailed(ctx, logger, e.id, e.kind)
+}
+
+func emitJobEvents(ctx context.Context, logger *logging.Logger, evs []jobEvent) {
+	if logger == nil {
+		return
+	}
+	for _, ev := range evs {
+		ev.emit(ctx, logger)
+	}
+}
+
+func killedJobEvents(killed []killedJobEntry) []jobEvent {
+	if len(killed) == 0 {
+		return nil
+	}
+	evs := make([]jobEvent, len(killed))
+	for i, k := range killed {
+		evs[i] = jobStateChangedEvent{id: k.id, kind: k.kind, state: jobfmt.JobStateKilled}
+	}
+	return evs
+}
+
+func batchHasDropCascade(parsed []*syntax.Parsed) bool {
+	for _, ps := range parsed {
+		if ps == nil {
+			continue
+		}
+		switch s := ps.Statement.(type) {
+		case *syntax.DropTable:
+			if s.Cascade {
+				return true
+			}
+		case *syntax.DropSchema:
+			if s.Cascade {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func finishKilledJobs(ctx context.Context, p *Processor, killed []killedJobEntry, commitLSN logentry.LSN) error {
+	var errs []error
 	for _, k := range killed {
 		if err := p.router.AwaitJobStopBarrier(ctx, k.id, math.MaxUint64, commitLSN); err != nil {
-			return err
+			errs = append(errs, err)
 		}
-		emitJobStateChanged(ctx, p.logger, k.id, k.kind, jobfmt.JobStateKilled)
 	}
-	return nil
+	return errors.Join(errs...)
 }

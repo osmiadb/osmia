@@ -360,10 +360,10 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 	return res, nil
 }
 
-// ControlJob checks the statement of the request, of the class of job
-// control, for the job of the tenant ID of the request, or of no tenant.
-// This server runs no job, so a statement that passes the checks fails with
-// UNIMPLEMENTED.
+// ControlJob runs the statement of the request, of the class of job control,
+// for the job of the tenant ID of the request or of no tenant, and returns
+// ControlJobResponse with the resulting job State and whether the call Changed
+// the state.
 func (s *databaseService) ControlJob(ctx context.Context, req *osmiav1.ControlJobRequest) (*osmiav1.ControlJobResponse, error) {
 	fence, err := fenceDigest(req.GetFenceToken(), req.GetTenant(), "ControlJobRequest")
 	if err != nil {

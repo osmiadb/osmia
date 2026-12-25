@@ -86,7 +86,7 @@ func (b ddlBinder) bindDropTable(s *syntax.DropTable) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &DropTable{Namespace: ns, Name: s.Name.Name.Name, Full: nsName + "." + s.Name.Name.Name, ID: t.ID}, nil
+	return &DropTable{Namespace: ns, Name: s.Name.Name.Name, Full: nsName + "." + s.Name.Name.Name, ID: t.ID, Cascade: s.Cascade}, nil
 }
 
 // tableDefinition returns the definition of the table that the statement s

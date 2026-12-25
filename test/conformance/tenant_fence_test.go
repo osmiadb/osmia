@@ -207,9 +207,9 @@ func TestTenantFenceGatesTheRequestsOfTheTenant(t *testing.T) {
 			}
 			job, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Tenant: tenantKey("a"), Sql: "START JOB DELETE FROM fenced"})
 			wantFenced(t, "StartJob without a fence_token", outcomeOf(t, "StartJob", job, err), first[0])
-			control, err := cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Tenant: tenantKey("a"), Sql: "RESUME JOB 'j'"})
+			control, err := cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Tenant: tenantKey("a"), Sql: "RESUME JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'"})
 			wantFenced(t, "RESUME JOB without a fence_token", outcomeOf(t, "ControlJob", control, err), first[0])
-			control, err = cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Tenant: tenantKey("a"), Sql: "PAUSE JOB 'j'"})
+			control, err = cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Tenant: tenantKey("a"), Sql: "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'"})
 			if got := outcomeOf(t, "ControlJob", control, err); got.reason == "TENANT_FENCED" {
 				t.Errorf("PAUSE JOB without a fence_token = %v, want no TENANT_FENCED", got)
 			}

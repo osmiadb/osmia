@@ -44,19 +44,16 @@ func TestRPCThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),
-		send:   NoTransactions("creates table t via ExecuteCatalogTx and calls Control, StartJob, and ControlJob"),
+		send:   NoTransactions("creates table t via ExecuteCatalogTx and calls Control and StartJob"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
 			startJob, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB CROSS TENANT DELETE FROM t"})
 			jobStarted := record(t, "StartJob", startJob, err)
-			controlJob, err := cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "PAUSE JOB 'j'"})
-			jobControlled := record(t, "ControlJob", controlJob, err)
 			for _, got := range []outcome{
 				cl.control(t, &osmiav1.ControlRequest{Sql: "ALTER CLUSTER"}),
 				jobStarted,
-				jobControlled,
 			} {
 				if got.code != connect.CodeUnimplemented || got.reason != "" || len(got.metadata) != 0 {
 					t.Errorf("%s = %+v, want UNIMPLEMENTED without google.rpc.ErrorInfo", got.method, got)

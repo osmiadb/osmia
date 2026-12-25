@@ -573,6 +573,12 @@ func (p *parser) statement() Statement {
 		return parseKillQuery(p)
 	case isWord(t, "KILL") && isWord(p.peekAt(1), "WATCH"):
 		return parseKillWatch(p)
+	case isWord(t, "PAUSE") && isWord(p.peekAt(1), "JOB"):
+		return parseJobControl(p, JobControlPause)
+	case isWord(t, "RESUME") && isWord(p.peekAt(1), "JOB"):
+		return parseJobControl(p, JobControlResume)
+	case isWord(t, "KILL") && isWord(p.peekAt(1), "JOB"):
+		return parseJobControl(p, JobControlKill)
 	case isWord(t, "PAUSE") && p.controlObject() != 0:
 		return p.pause(p.controlObject())
 	case isWord(t, "RESUME") && p.controlObject() != 0:

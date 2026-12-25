@@ -81,6 +81,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -345,6 +346,10 @@ type Result struct {
 	// may set a non-nil slice whose entries are all false. Callers should use
 	// IsDeferred to check a column.
 	Deferred []bool
+	// KilledJobs holds the IDs of active PendingDDL jobs returned by a
+	// DROP TABLE CASCADE or DROP SCHEMA CASCADE statement so the caller
+	// marks them KILLED atomically with the catalog commit.
+	KilledJobs []ids.JobID
 }
 
 // IsDeferred reports whether column colIdx of Columns is populated at commit
@@ -1109,7 +1114,8 @@ func execute(tx Txn, r *run, p plan.Plan, env *bind.Env) (Result, error) {
 	case *plan.CreateSchema:
 		return ddlExecutor{tx: tx}.createSchema(p)
 	case *plan.DropSchema:
-		return Result{}, ddl.DropNamespace(tx, acct, p.ID, p.Name, p.Cascade)
+		killed, err := ddl.DropNamespace(tx, acct, p.ID, p.Name, p.Cascade)
+		return Result{KilledJobs: killed}, err
 	case *plan.CreateType:
 		return ddlExecutor{tx: tx}.createType(p)
 	case *plan.DropType:
@@ -1117,7 +1123,8 @@ func execute(tx Txn, r *run, p plan.Plan, env *bind.Env) (Result, error) {
 	case *plan.CreateTable:
 		return ddlExecutor{tx: tx}.createTable(p)
 	case *plan.DropTable:
-		return Result{}, ddl.DropTable(tx, p.Namespace, p.Name, p.Full, p.ID)
+		killed, err := ddl.DropTable(tx, p.Namespace, p.Name, p.Full, p.ID, p.Cascade)
+		return Result{KilledJobs: killed}, err
 	case *plan.AlterTable:
 		return ddlExecutor{tx: tx}.alterTable(p, env)
 	case *plan.CreateStream:

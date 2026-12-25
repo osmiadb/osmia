@@ -49,7 +49,8 @@ func TestZeroValueCapabilitiesFailAtRuntime(t *testing.T) {
 			return err
 		}},
 		{"ControlJob", func() error {
-			return l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, auth.JobCap{})
+			_, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, auth.JobCap{})
+			return err
 		}},
 		{"execute nil stmtAuth", func() error {
 			tx := &txn.Tx{}

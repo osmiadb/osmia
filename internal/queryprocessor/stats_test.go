@@ -142,7 +142,7 @@ func TestStatsRecorderMappingAndExclusions(t *testing.T) {
 	_ = l.Query(WithRequestTag(t.Context(), opt.Some(tagBad)), tenant.Key{}, "SELEC BROKEN", nil, discardStatsRows{})
 	// ControlJob MUST be excluded.
 	tagCJ, _ := ids.ParseTag("controljob.excluded")
-	_ = l.ControlJob(WithRequestTag(t.Context(), opt.Some(tagCJ)), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB 'j1'", nil, internalcap.MintLoopbackJob())
+	_, _ = l.ControlJob(WithRequestTag(t.Context(), opt.Some(tagCJ)), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB 'j1'", nil, internalcap.MintLoopbackJob())
 
 	var (
 		plainPage, subPage                                               StatementSample

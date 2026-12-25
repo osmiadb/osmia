@@ -206,6 +206,10 @@ func (r *nodeRouter) DropOutbox(ctx context.Context, d queryprocessor.OutboxDrop
 	return out, err
 }
 
+func (r *nodeRouter) AwaitJobStopBarrier(ctx context.Context, target queryprocessor.StopBarrierTarget, commitLSN logentry.LSN) error {
+	return r.node.jobs.AwaitStopBarrier(ctx, target, commitLSN)
+}
+
 func (r *nodeRouter) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {
 	n := r.node
 	view, err := n.meta.machine.Views().View()

@@ -154,8 +154,9 @@ func TestDropNamespaceDropsTheConsumersOfItsStreamsAndItsConsumers(t *testing.T)
 			t.Fatal(err)
 		}
 	}
-	wantReason(t, "DropNamespace without cascade", DropNamespace(m, statementAccount(t), 2, "a", false), reasons.DependentsExist)
-	if err := DropNamespace(m, statementAccount(t), 2, "a", true); err != nil {
+	_, err := DropNamespace(m, statementAccount(t), 2, "a", false)
+	wantReason(t, "DropNamespace without cascade", err, reasons.DependentsExist)
+	if _, err := DropNamespace(m, statementAccount(t), 2, "a", true); err != nil {
 		t.Fatal(err)
 	}
 	for _, o := range []struct {

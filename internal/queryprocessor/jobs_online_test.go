@@ -136,8 +136,11 @@ func TestStartJobReplayBeforeBindConflictLimitDryRunAndObservability(t *testing.
 	}, nil)
 	wantReason(t, "different hash/ttl", err, reasons.IdempotencyKeyReused)
 
-	// Drop table; replay-before-bind MUST still succeed with original job_id!
-	batch(t, l, step("DROP TABLE t"))
+	// Drop table without CASCADE fails with JOB_IN_PROGRESS + metadata.jobId.
+	_, _, err = l.ExecuteCatalogTx(t.Context(), []Step{step("DROP TABLE t")}, nil, nil)
+	wantJobInProgress(t, "DROP TABLE without CASCADE", err, firstRes.JobID)
+	// Drop table with CASCADE kills the job and drops t; replay-before-bind MUST still succeed with original job_id!
+	batch(t, l, step("DROP TABLE t CASCADE"))
 	var replayedOut string
 	repRes, _, err := l.StartJob(t.Context(), StartJobRequest{
 		SQL: "START JOB ALTER TABLE t ADD INDEX (k)",
@@ -178,7 +181,7 @@ func TestStartJobReplayBeforeBindConflictLimitDryRunAndObservability(t *testing.
 		t.Fatal(err)
 	}
 	tx := l.newTxWithShared(s, nil, newRequest(t.Context(), tenant.Key{}))
-	for i := 1; i < MaxMetaUnfinishedJobs; i++ {
+	for i := 0; i < MaxMetaUnfinishedJobs; i++ {
 		var raw [ids.JobIDSize]byte
 		raw[15] = byte(i + 10)
 		jid, jerr := ids.JobIDFromBytes(raw[:])

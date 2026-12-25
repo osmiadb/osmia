@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -112,46 +113,61 @@ type droppedTable struct {
 
 // dropTables drops the tables of one statement, as DropTable drops one. It
 // fails with DEPENDENTS_EXIST when a link of a table that the statement does
-// not drop points to one of them. It writes the definition of each other
-// table that a link of the tables points to, without those links. what
-// names the statement in the error, such as "DROP TABLE".
-func dropTables(tx Txn, tables []droppedTable, what dberr.ConstMsg) error {
+// not drop points to one of them, and with JOB_IN_PROGRESS when a table has
+// an active PendingDDL job and cascade is false. When cascade is true, it
+// returns the IDs of those pending DDL jobs so the caller kills them
+// atomically with the drop.
+func dropTables(tx Txn, tables []droppedTable, cascade bool, what dberr.ConstMsg) ([]ids.JobID, error) {
 	dropped := func(id catalog.ObjectID) bool {
 		return slices.ContainsFunc(tables, func(d droppedTable) bool { return d.def.ID == id })
 	}
 	for _, d := range tables {
 		for _, l := range d.def.IncomingTableLinks {
 			if !dropped(l.Table) {
-				return tableLinkedTable(d.full, l, what)
+				return nil, tableLinkedTable(d.full, l, what)
 			}
+		}
+	}
+	var killed []ids.JobID
+	for _, d := range tables {
+		for _, p := range d.def.PendingDDL {
+			if p == nil {
+				continue
+			}
+			jid := p.DDLHeader().JobID
+			if !cascade {
+				return nil, dberr.NewMsg(reasons.JobInProgress, dberr.Sprintf("%s of the table %s conflicts with active DDL job %s; wait for the job to finish, kill it, or add CASCADE", dberr.Const(what), qualifiedIdent(d.full), dberr.IdentOf(jid)),
+					dberr.FieldIdent(reasons.MetadataJobId, dberr.IdentOf(jid)))
+			}
+			killed = append(killed, jid)
 		}
 	}
 	users := make([]columnsUser, len(tables))
 	for i, d := range tables {
 		if err := unlinkTargets(tx, d.def.ID, d.def.Links, dropped); err != nil {
-			return err
+			return nil, err
 		}
 		users[i] = columnsUser{kind: catalog.KindTable, id: d.def.ID, full: d.full, cols: d.def.Columns}
 	}
 	if err := removeTypeUsers(tx, users); err != nil {
-		return err
+		return nil, err
 	}
 	for _, d := range tables {
 		schema, object := catalog.SplitName(d.full)
 		if err := deleteObjectGrants(tx, catalog.KindTable, schema, object); err != nil {
-			return err
+			return nil, err
 		}
 		if err := tx.Delete(catalog.NameKey(d.ns, d.name)); err != nil {
-			return err
+			return nil, err
 		}
 		if err := tx.Delete(catalog.DescriptorKey(d.def.ID)); err != nil {
-			return err
+			return nil, err
 		}
 		if err := deleteSpans(tx, catalog.TableSpans(d.def.ID)); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return killed, nil
 }
 
 // tableLinkedTable returns the DEPENDENTS_EXIST error of the statement what

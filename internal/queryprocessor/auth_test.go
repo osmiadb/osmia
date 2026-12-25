@@ -143,13 +143,14 @@ func TestStage3To6PermissionDeniedPrecedesFenceAndUnimplemented(t *testing.T) {
 	})
 	wantReason(t, "Interactive PERMISSION_DENIED beats TENANT_FENCED", err, reasons.PermissionDenied)
 
-	// StartJob and ControlJob: PERMISSION_DENIED beats TENANT_FENCED and UNIMPLEMENTED.
+	// StartJob: PERMISSION_DENIED beats TENANT_FENCED. ControlJob: app passes
+	// tenant entry scope (ANY TENANT) and hits fence / existence-hiding.
 	_, _, err = f.l.StartJob(t.Context(), StartJobRequest{Tenant: f.tn, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM r", Cap: appJobCap}, nil)
 	wantReason(t, "StartJob PERMISSION_DENIED beats TENANT_FENCED", err, reasons.PermissionDenied)
-	err = f.l.ControlJob(t.Context(), f.tn, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, appJobCap)
-	wantReason(t, "ControlJob PERMISSION_DENIED beats TENANT_FENCED", err, reasons.PermissionDenied)
-	err = f.l.ControlJob(t.Context(), f.tn, ta, "PAUSE JOB 'j'", nil, appJobCap)
-	wantReason(t, "ControlJob PERMISSION_DENIED beats UNIMPLEMENTED", err, reasons.PermissionDenied)
+	_, err = f.l.ControlJob(t.Context(), f.tn, fencetoken.Digest{}, "RESUME JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, appJobCap)
+	wantReason(t, "ControlJob RESUME without token fenced", err, reasons.TenantFenced)
+	_, err = f.l.ControlJob(t.Context(), f.tn, ta, "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, appJobCap)
+	wantReason(t, "ControlJob PAUSE missing UUID hidden", err, reasons.ObjectNotFound)
 
 	// Mode 3 system view requires monitor or admin (read_all rejected).
 	err = queryWithCap(t, f.l, readerQueryCap, "CROSS TENANT SELECT fence_id FROM system.tenant_fences")
@@ -260,14 +261,19 @@ func TestControlJobAllowsJobAndSchemaAlterAndRejectsUnauthorized(t *testing.T) {
 
 	f.ok("fence tenant", ta, step("FENCE TENANT"))
 
-	// Unauthorized caller gets PERMISSION_DENIED before TENANT_FENCED / UNIMPLEMENTED.
-	wantReason(t, "viewer RESUME JOB", f.l.ControlJob(t.Context(), f.tn, fencetoken.Digest{}, "RESUME JOB 'j'", nil, viewerCap), reasons.PermissionDenied)
-	wantReason(t, "viewer PAUSE JOB", f.l.ControlJob(t.Context(), f.tn, ta, "PAUSE JOB 'j'", nil, viewerCap), reasons.PermissionDenied)
+	// Viewer passes tenant entry scope, fails fence on RESUME without token, and gets INVALID_VALUE on malformed ID.
+	_, err = f.l.ControlJob(t.Context(), f.tn, fencetoken.Digest{}, "RESUME JOB 'j'", nil, viewerCap)
+	wantReason(t, "viewer RESUME JOB without token", err, reasons.TenantFenced)
+	_, err = f.l.ControlJob(t.Context(), f.tn, ta, "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, viewerCap)
+	wantReason(t, "viewer PAUSE JOB missing UUID", err, reasons.ObjectNotFound)
 
-	// Non-admin JOB holder and schema ALTER holder pass auth and reach fence / UNIMPLEMENTED.
-	wantReason(t, "job holder RESUME JOB without token", f.l.ControlJob(t.Context(), f.tn, fencetoken.Digest{}, "RESUME JOB 'j'", nil, jobCap), reasons.TenantFenced)
-	wantReason(t, "job holder PAUSE JOB", f.l.ControlJob(t.Context(), f.tn, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, jobCap), reasons.Unimplemented)
-	wantReason(t, "alter holder PAUSE JOB", f.l.ControlJob(t.Context(), f.tn, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, alterCap), reasons.Unimplemented)
+	// Non-admin JOB holder and schema ALTER holder pass auth and reach fence / OBJECT_NOT_FOUND.
+	_, err = f.l.ControlJob(t.Context(), f.tn, fencetoken.Digest{}, "RESUME JOB 'j'", nil, jobCap)
+	wantReason(t, "job holder RESUME JOB without token", err, reasons.TenantFenced)
+	_, err = f.l.ControlJob(t.Context(), f.tn, fencetoken.Digest{}, "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, jobCap)
+	wantReason(t, "job holder PAUSE JOB missing UUID", err, reasons.ObjectNotFound)
+	_, err = f.l.ControlJob(t.Context(), f.tn, fencetoken.Digest{}, "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, alterCap)
+	wantReason(t, "alter holder PAUSE JOB missing UUID", err, reasons.ObjectNotFound)
 }
 
 func TestPermissionDeniedMessageIncludesPrivilegeObjectAndLinkPath(t *testing.T) {

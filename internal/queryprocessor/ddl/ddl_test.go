@@ -76,7 +76,7 @@ func TestDropTypeFailsForATenantTypeThatAColumnUsesInside(t *testing.T) {
 		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.DependentsExist {
 			t.Errorf("%s: DropType in use = %v, want DEPENDENTS_EXIST", c.name, err)
 		}
-		if err := DropTable(tx, catalog.PublicID, "u", "public.u", 30); err != nil {
+		if _, err := DropTable(tx, catalog.PublicID, "u", "public.u", 30, false); err != nil {
 			t.Fatal(err)
 		}
 		if err := DropType(tx, catalog.PublicID, "tk_string", "public.tk_string", typestest.TenantTypeID); err != nil {
@@ -201,7 +201,8 @@ func TestStreamsAndQueuesUseTypesAndTables(t *testing.T) {
 			if got := incoming(t, tx, 20); !slices.Equal(got, wantIn) {
 				t.Errorf("%s: the links to shops = %+v, want %+v", what, got, wantIn)
 			}
-			wantReason(t, what+": DROP TABLE of the target", DropTable(tx, catalog.PublicID, "shops", "public.shops", 20), reasons.DependentsExist)
+			_, dropErr := DropTable(tx, catalog.PublicID, "shops", "public.shops", 20, false)
+			wantReason(t, what+": DROP TABLE of the target", dropErr, reasons.DependentsExist)
 			if kind == catalog.KindStream {
 				err = DropStream(tx, catalog.PublicID, "ev", "public.ev", 30, false)
 			} else {
@@ -216,7 +217,7 @@ func TestStreamsAndQueuesUseTypesAndTables(t *testing.T) {
 			if got := typeUsers(t, tx, typestest.TenantTypeID); !slices.Equal(got, want[:1]) {
 				t.Errorf("%s: the users of the type after the drop = %+v, want %+v", what, got, want[:1])
 			}
-			if err := DropTable(tx, catalog.PublicID, "shops", "public.shops", 20); err != nil {
+			if _, err := DropTable(tx, catalog.PublicID, "shops", "public.shops", 20, false); err != nil {
 				t.Errorf("%s: DROP TABLE after the drop: %v", what, err)
 			}
 			if err := DropType(tx, catalog.PublicID, "tk_string", "public.tk_string", typestest.TenantTypeID); err != nil {
@@ -319,8 +320,9 @@ func TestDropNamespaceDropsQueues(t *testing.T) {
 	if err := CreateQueue(tx, catalog.PublicID, "q", "public.q", q); err != nil {
 		t.Fatal(err)
 	}
-	wantReason(t, "DROP SCHEMA without CASCADE", DropNamespace(tx, statementAccount(t), catalog.PublicID, "public", false), reasons.DependentsExist)
-	if err := DropNamespace(tx, statementAccount(t), catalog.PublicID, "public", true); err != nil {
+	_, dropErr := DropNamespace(tx, statementAccount(t), catalog.PublicID, "public", false)
+	wantReason(t, "DROP SCHEMA without CASCADE", dropErr, reasons.DependentsExist)
+	if _, err := DropNamespace(tx, statementAccount(t), catalog.PublicID, "public", true); err != nil {
 		t.Fatalf("DROP SCHEMA CASCADE: %v", err)
 	}
 	for _, id := range []catalog.ObjectID{20, 30, typestest.TenantTypeID} {

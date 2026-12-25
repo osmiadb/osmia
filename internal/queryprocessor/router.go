@@ -58,7 +58,26 @@ type ShardRouter interface {
 	ShardMapEpoch() ids.ShardMapEpoch
 	Watches() (WatchRegistry, bool)
 	DropOutbox(ctx context.Context, d OutboxDrop) ([]ShardDiscardCount, error)
+	AwaitJobStopBarrier(ctx context.Context, target StopBarrierTarget, commitLSN logentry.LSN) error
 }
+
+// StopBarrierTarget names the chunk executions that a job stop barrier stops.
+// It is StopOneJob or StopAllJobs.
+type StopBarrierTarget interface{ stopBarrierTarget() }
+
+// StopOneJob stops the chunks of JobID that run with a StopSeq below StopSeq.
+// The StopSeq math.MaxUint64 ends the job. JobID must not be zero.
+type StopOneJob struct {
+	JobID   ids.JobID
+	StopSeq uint64
+}
+
+// StopAllJobs stops every chunk of every job and requests the cleanup of the
+// orphan progress keys, for a caller that does not know which jobs ended.
+type StopAllJobs struct{}
+
+func (StopOneJob) stopBarrierTarget()  {}
+func (StopAllJobs) stopBarrierTarget() {}
 
 // OutboxDrop describes what DROP OUTBOX discards and the DISK_FULL policy
 // stamped on its commit requests.
@@ -143,6 +162,10 @@ func (r singleShardRouter) CatchUpCatalogFor(ctx context.Context, minVersion log
 
 func (singleShardRouter) DropOutbox(context.Context, OutboxDrop) ([]ShardDiscardCount, error) {
 	return nil, dberr.New(reasons.Unimplemented, "this server runs DROP OUTBOX only with the shards of a node")
+}
+
+func (singleShardRouter) AwaitJobStopBarrier(context.Context, StopBarrierTarget, logentry.LSN) error {
+	return nil
 }
 
 // mvShardAdapter narrows Shard to multiview.Shard without exposing *Processor

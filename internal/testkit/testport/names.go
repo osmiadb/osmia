@@ -29,6 +29,7 @@ const (
 	DiskSpace          = "disk_space"
 	CommitApplyHold    = "commit_apply_hold"
 	BackfillChunkHold  = "backfill_chunk_hold"
+	JobFinalizeHold    = "job_finalize_hold"
 
 	// The network faults.
 	BackupDestinationUnreachable = "backup_destination_unreachable"

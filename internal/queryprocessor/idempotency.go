@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -101,7 +102,16 @@ func (p *Processor) peekIdempotency(ctx context.Context, tx keyGetter, b batchRu
 	}, nil
 }
 
-func (p *Processor) replayPeeked(b *batchRun, pk peekValid) (wm string, done bool, err error) {
+func (p *Processor) replayPeeked(ctx context.Context, tx *txn.Tx, b *batchRun, pk peekValid) (wm string, done bool, err error) {
+	if b.hasDDL && batchHasDropCascade(b.parsed) {
+		snapCatalog := tx.CatalogVersion()
+		if err := tx.Close(); err != nil {
+			return "", true, err
+		}
+		if err := p.router.AwaitJobStopBarrier(ctx, StopAllJobs{}, snapCatalog); err != nil {
+			return "", true, err
+		}
+	}
 	if !b.hasDDL {
 		wm, err = encodeReplayWatermark(p.router, b.req.Tenant(), pk.record.CommitPos)
 		if err != nil {

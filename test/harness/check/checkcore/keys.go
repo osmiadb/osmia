@@ -142,6 +142,12 @@ func IsCompletedRangeOnly(r logentry.TableDeleteRange) bool {
 	return rangeWithin(r, keys.CompletedEvent)
 }
 
+// IsJobKey reports whether key is a job (0x06) key.
+func IsJobKey(key []byte) bool {
+	k, ok := keys.KindOf(key)
+	return ok && k == keys.Job
+}
+
 // IsJobProgressKey reports whether key is a job_progress (0x27) key.
 func IsJobProgressKey(key []byte) bool {
 	k, ok := keys.KindOf(key)

@@ -138,7 +138,8 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 	batch(t, l, step("CREATE TABLE user_t (id INT64, PRIMARY KEY (id))"))
 	fillSlots(t, l.slots)
 
-	wantReason(t, "ControlJob while saturated", l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, internalcap.MintLoopbackJob()), reasons.Unimplemented)
+	_, cjErr := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, internalcap.MintLoopbackJob())
+	wantReason(t, "ControlJob while saturated", cjErr, reasons.ObjectNotFound)
 	_, _, startJobErr := l.StartJob(t.Context(), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM user_t", Cap: internalcap.MintLoopbackJob()}, nil)
 	wantLimit(t, "StartJob while saturated", startJobErr, reasons.ServerBusy, "transactions_in_progress")
 	bypassBefore := testport.SceneCount(testport.QuerySlotBypassed)
@@ -208,7 +209,8 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 	if queryMetricAfter != queryMetricBefore {
 		t.Fatalf("osmia_queries_active{kind=QUERY} changed from %d to %d during bypass", queryMetricBefore, queryMetricAfter)
 	}
-	wantReason(t, "multi meta-saturated ControlJob", e.query.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, internalcap.MintLoopbackJob()), reasons.Unimplemented)
+	_, multiCJErr := e.query.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", nil, internalcap.MintLoopbackJob())
+	wantReason(t, "multi meta-saturated ControlJob", multiCJErr, reasons.ObjectNotFound)
 	wantLimit(t, "multi meta-saturated mixed union", e.query.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries UNION ALL SELECT * FROM shared_m", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")
 	wantLimit(t, "multi meta-saturated mixed subquery", e.query.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries WHERE EXISTS (SELECT 1 FROM shared_m)", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")
 	wantLimit(t, "multi meta-saturated system.watches exists system.tables", e.query.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.watches WHERE EXISTS (SELECT 1 FROM system.tables)", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")

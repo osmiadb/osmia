@@ -30,12 +30,12 @@ func namespaceWith(t *testing.T) *memTxn {
 // either.
 func TestDropNamespaceDropsItsTablesOnlyWithCascade(t *testing.T) {
 	m := namespaceWith(t)
-	err := DropNamespace(m, statementAccount(t), 2, "billing", false)
+	_, err := DropNamespace(m, statementAccount(t), 2, "billing", false)
 	wantReason(t, "DropNamespace without cascade", err, reasons.DependentsExist)
 	if len(m.keys) != 4 {
 		t.Errorf("the failed DropNamespace left %d keys, want the 4 keys of the namespace and the table", len(m.keys))
 	}
-	if err := DropNamespace(m, statementAccount(t), 2, "billing", true); err != nil {
+	if _, err := DropNamespace(m, statementAccount(t), 2, "billing", true); err != nil {
 		t.Fatalf("DropNamespace with cascade: %v", err)
 	}
 	if len(m.keys) != 0 {
@@ -68,7 +68,7 @@ func TestDropNamespaceReportsADefectOfTheCatalog(t *testing.T) {
 	} {
 		m := namespaceWith(t)
 		c.corrupt(m)
-		err := DropNamespace(m, statementAccount(t), 2, "billing", true)
+		_, err := DropNamespace(m, statementAccount(t), 2, "billing", true)
 		if _, ok := errors.AsType[*dberr.Error](err); err == nil || ok {
 			t.Errorf("%s: DropNamespace = %v, want an error without a reason", c.name, err)
 		}
@@ -83,5 +83,6 @@ func TestDropNamespaceCountsTheNamesThatItHolds(t *testing.T) {
 	if err := acct.Hold(account.MemoryMax); err != nil {
 		t.Fatal(err)
 	}
-	wantReason(t, "DropNamespace in a full statement", DropNamespace(m, acct, 2, "billing", true), reasons.SizeLimitExceeded)
+	_, dropErr := DropNamespace(m, acct, 2, "billing", true)
+	wantReason(t, "DropNamespace in a full statement", dropErr, reasons.SizeLimitExceeded)
 }

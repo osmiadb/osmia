@@ -70,17 +70,17 @@ func TestNominalTypeUsersDropNamespaceAndCheckTableLinkTypes(t *testing.T) {
 	}
 
 	// DROP SCHEMA s1 CASCADE fails because s2.u still uses s1.t_id.
-	err = DropNamespace(tx, acct, 10, "s1", true)
+	_, err = DropNamespace(tx, acct, 10, "s1", true)
 	de, ok = errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.DependentsExist {
 		t.Fatalf("DropNamespace s1 CASCADE with cross-schema user = %v, want DEPENDENTS_EXIST", err)
 	}
 
 	// Drop s2.u, then DROP SCHEMA s1 CASCADE succeeds.
-	if err := DropTable(tx, 11, "u", "s2.u", 30); err != nil {
+	if _, err := DropTable(tx, 11, "u", "s2.u", 30, false); err != nil {
 		t.Fatalf("DropTable s2.u = %v", err)
 	}
-	if err := DropNamespace(tx, acct, 10, "s1", true); err != nil {
+	if _, err := DropNamespace(tx, acct, 10, "s1", true); err != nil {
 		t.Fatalf("DropNamespace s1 CASCADE after dropping cross-schema user = %v", err)
 	}
 }

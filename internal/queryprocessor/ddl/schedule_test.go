@@ -125,12 +125,12 @@ func TestDropNamespaceDropsItsSchedulesOnlyWithCascade(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.commit(t, time.Unix(1, 0))
-	err := DropNamespace(m, statementAccount(t), 2, "jobs", false)
+	_, err := DropNamespace(m, statementAccount(t), 2, "jobs", false)
 	wantReason(t, "DropNamespace without cascade", err, reasons.DependentsExist)
 	if len(m.keys) != 4 {
 		t.Errorf("the failed DropNamespace left %d keys, want the 4 keys of the namespace and the schedule", len(m.keys))
 	}
-	if err := DropNamespace(m, statementAccount(t), 2, "jobs", true); err != nil {
+	if _, err := DropNamespace(m, statementAccount(t), 2, "jobs", true); err != nil {
 		t.Fatalf("DropNamespace with cascade: %v", err)
 	}
 	if len(m.keys) != 0 {

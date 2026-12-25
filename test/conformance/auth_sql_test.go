@@ -139,8 +139,8 @@ func TestAuthSQLPrivilegesAndSysviews(t *testing.T) {
 		t.Fatalf("monitor Mode 3 system.tenant_fences = %v, want nil", err)
 	}
 
-	// ControlJob without admin fails PERMISSION_DENIED before UNIMPLEMENTED.
-	if _, err := writer.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "PAUSE JOB 'j'"}); connect.CodeOf(err) != connect.CodePermissionDenied {
-		t.Fatalf("writer ControlJob = %v, want PermissionDenied", err)
+	// ControlJob without system.jobs SELECT hides job existence with NOT_FOUND.
+	if _, err := writer.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'"}); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("writer ControlJob = %v, want NotFound", err)
 	}
 }

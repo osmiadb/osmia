@@ -253,7 +253,7 @@ type commitResult struct {
 //
 // The entry joins the group of the entries that the Journal makes durable
 // together, so the commits that arrive together share one sync.
-func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, diskFullPolicy commitrequest.DiskFullPolicy, ca *commitAuth) (commitResult, error) {
+func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, diskFullPolicy commitrequest.DiskFullPolicy, ca *commitAuth, jobEvents ...jobEvent) (commitResult, error) {
 	if err := tx.CheckLive(); err != nil {
 		return commitResult{}, abort(tx, err)
 	}
@@ -331,17 +331,26 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			emitted, settled, purged = streamOpStats(req.StreamOps)
 			continue
 		case commitrequest.Unknown:
-			if ca != nil && len(ca.audits) > 0 && !ans.Ticket.IsZero() {
-				auditCtx := context.WithoutCancel(ctx)
+			hasAudits := ca != nil && len(ca.audits) > 0
+			if (hasAudits || len(jobEvents) > 0) && !ans.Ticket.IsZero() {
+				eventCtx := context.WithoutCancel(ctx)
 				roles := slices.Clone(auditRoles)
-				audits := ca.audits
-				principal := ca.principal
+				var audits []interactive.AuditEntry
+				var principal authz.Principal
+				if hasAudits {
+					audits = ca.audits
+					principal = ca.principal
+				}
+				eventsCopy := slices.Clone(jobEvents)
 				logger := p.logger
 				p.pendingAudits.Add(ans.Ticket.LSN(), p.adj.StoppedFor(ans.Ticket.Term()), func(applied bool) {
 					if !applied {
 						return
 					}
-					emitAuditLines(auditCtx, logger, principal, roles, audits)
+					if len(audits) > 0 {
+						emitAuditLines(eventCtx, logger, principal, roles, audits)
+					}
+					emitJobEvents(eventCtx, logger, eventsCopy)
 				})
 			}
 			if hasHandle {
@@ -372,9 +381,11 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send, di
 			appliedWaitCtx = h.ParentCtx()
 		}
 		appliedErr := p.applied(appliedWaitCtx, ans.Ticket)
+		eventCtx := context.WithoutCancel(ctx)
 		if ca != nil && len(ca.audits) > 0 {
-			emitAuditLines(context.WithoutCancel(ctx), p.logger, ca.principal, auditRoles, ca.audits)
+			emitAuditLines(eventCtx, p.logger, ca.principal, auditRoles, ca.audits)
 		}
+		emitJobEvents(eventCtx, p.logger, jobEvents)
 		if appliedErr != nil {
 			return commitResult{}, appliedErr
 		}

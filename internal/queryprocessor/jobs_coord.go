@@ -482,7 +482,7 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 		r := rec
 		r.Status = jobfmt.StatusSucceeded{FinishedAt: at}
 		return r, nil
-	}), commitrequest.DiskFullAllowInternal, nil)
+	}), commitrequest.DiskFullAllowInternal, nil, jobStateChangedEvent{id: jobID, kind: rec.Spec.Kind(), state: jobfmt.JobStateSucceeded})
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
@@ -529,40 +529,8 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 	if rec.State().IsTerminal(rec.Spec.Kind()) {
 		return StageTransitionResult{Done: true}, nil
 	}
-	descKey := catalog.DescriptorKey(tableID)
-	oldDescBytes, tblFound, err := tx.Get(nil, descKey)
-	if err != nil {
+	if err := abortPendingDDLInTx(tx, tableID, jobID); err != nil {
 		return StageTransitionResult{}, err
-	}
-	if tblFound {
-		oldDesc, derr := catalog.DecodeDescriptor(tableID, oldDescBytes)
-		if derr != nil {
-			return StageTransitionResult{}, derr
-		}
-		if oldTbl, isTbl := oldDesc.(*catalog.Table); isTbl {
-			if _, hasPending := findPendingHeader(oldTbl, jobID); hasPending {
-				abortedTbl, _, aerr := catalog.AbortOnlineDDL(oldTbl, jobID, nil)
-				if aerr != nil {
-					return StageTransitionResult{}, aerr
-				}
-				encoded, eerr := catalog.EncodeDescriptor(abortedTbl)
-				if eerr != nil {
-					return StageTransitionResult{}, eerr
-				}
-				if err := tx.Put(descKey, encoded); err != nil {
-					return StageTransitionResult{}, err
-				}
-				spans, serr := catalog.DroppedSpans(oldTbl, abortedTbl)
-				if serr != nil {
-					return StageTransitionResult{}, serr
-				}
-				for _, sp := range spans {
-					if err := tx.DeleteRange(sp.Start, opt.Some(sp.End)); err != nil {
-						return StageTransitionResult{}, err
-					}
-				}
-			}
-		}
 	}
 	var recReason reasons.Error
 	if reason.Reason() != "" {
@@ -592,7 +560,7 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 			Failure:    jobfmt.JobFailure{Reason: recReason, Message: safeMsg},
 		}
 		return r, nil
-	}), commitrequest.DiskFullAllowInternal, nil)
+	}), commitrequest.DiskFullAllowInternal, nil, jobFailedEvent{id: jobID, kind: rec.Spec.Kind()})
 	if err != nil {
 		return StageTransitionResult{}, err
 	}

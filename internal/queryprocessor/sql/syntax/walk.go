@@ -275,6 +275,11 @@ func (w *walker) stmt(s Statement) {
 			return
 		}
 		w.expr(n.ID)
+	case *JobControl:
+		if n == nil || !w.visit(n) {
+			return
+		}
+		w.expr(n.ID)
 	case *Explain:
 		if n == nil || !w.visit(n) {
 			return

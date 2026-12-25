@@ -431,6 +431,9 @@ type DropTable struct {
 	Namespace  catalog.ObjectID
 	Name, Full string
 	ID         catalog.ObjectID
+	// Cascade is true when the statement kills unfinished jobs on the table
+	// before dropping it.
+	Cascade bool
 }
 
 // CreateType is a CREATE TYPE of a nominal type whose name no object has.

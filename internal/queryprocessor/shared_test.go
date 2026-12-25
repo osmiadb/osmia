@@ -148,6 +148,9 @@ func (r *twoShardRouter) CatchUpCatalogFor(ctx context.Context, minVer logentry.
 func (r *twoShardRouter) DropOutbox(context.Context, OutboxDrop) ([]ShardDiscardCount, error) {
 	return nil, dberr.New(reasons.Unimplemented, "the router of two shards runs no DROP OUTBOX")
 }
+func (*twoShardRouter) AwaitJobStopBarrier(context.Context, StopBarrierTarget, logentry.LSN) error {
+	return nil
+}
 func (r *twoShardRouter) Watches() (WatchRegistry, bool) { return nil, false }
 
 func execLocalDDL(t *testing.T, p *Processor, steps ...Step) {

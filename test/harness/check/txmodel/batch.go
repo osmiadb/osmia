@@ -169,6 +169,8 @@ type BatchRun struct {
 	// completed tracks completed_event (0x26) point keys and delete ranges
 	// authorized by statements executed in this batch.
 	completed completedExpect
+	// jobs tracks the job (0x06) mutations of DROP ... CASCADE.
+	jobs jobExpect
 	// wrong holds what the entry lacks for the statements to run.
 	wrong []string
 	// ids gives the values of NOW() and uuidv7() of the batch.
@@ -257,6 +259,7 @@ func NewBatchRun(cfg BatchRunConfig) *BatchRun {
 		createdConsumers: map[string]*syntax.CreateConsumer{},
 		alteredConsumers: nil,
 		completed:        newCompletedExpect(),
+		jobs:             newJobExpect(),
 		wrong:            nil,
 		ids:              ids,
 		fails:            0,
@@ -797,6 +800,9 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 		t, skip, err := b.ddl.DropTable(s)
 		if err != nil || skip {
 			return nil, err
+		}
+		if s.Cascade {
+			b.jobs.expectDropTable(t)
 		}
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, s.Name.Name.Name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(t.ID))] = true

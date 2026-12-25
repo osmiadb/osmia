@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
@@ -155,6 +156,9 @@ func (r *Runner) metaStep(ctx context.Context) (background.Next, error) {
 			if cfg.IsDiskFull() {
 				anyDiskFull = true
 				continue
+			}
+			if testport.Enabled {
+				testport.Stall(testport.Disk, testport.JobFinalizeHold)
 			}
 			res, err := cfg.FinalizeDDLJob(ctx, rec.ID, job.Spec.TableID, totalProcessed)
 			if err != nil {

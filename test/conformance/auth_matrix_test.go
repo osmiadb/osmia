@@ -284,15 +284,44 @@ type stmtControlJobSpec struct {
 
 func (sp stmtControlJobSpec) run(t *testing.T, e *authMatrixEnv, kind statements.Kind) {
 	t.Helper()
-	okRole := fmt.Sprintf("r_ok_%d", e.roleSeq+1)
-	okClient := e.newRoleClient(t, "ok", renderGrants(okRole, sp.grants)...)
-	_, oerr := okClient.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: sp.sql})
-	assertCode(t, kind.Name()+" min-grant", oerr, connect.CodeUnimplemented)
+	if got := e.admin.control(t, &osmiav1.ControlRequest{Sql: "PAUSE BACKGROUND"}); got.code != 0 {
+		t.Fatalf("%s PAUSE BACKGROUND: %+v", kind.Name(), got)
+	}
+	t.Cleanup(func() {
+		_, _ = e.admin.db.Control(t.Context(), &osmiav1.ControlRequest{Sql: "RESUME BACKGROUND"})
+	})
+	tbl := fmt.Sprintf("s1.cj_%d", e.roleSeq+1)
+	if err := execCatalogErr(t, e.admin, fmt.Sprintf("CREATE TABLE %s (id INT64, k INT64, PRIMARY KEY (id))", tbl)); err != nil {
+		t.Fatalf("%s create table: %v", kind.Name(), err)
+	}
+	sj, err := e.admin.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: fmt.Sprintf("START JOB ALTER TABLE %s ADD INDEX (k)", tbl)})
+	if err != nil {
+		t.Fatalf("%s StartJob: %v", kind.Name(), err)
+	}
+	if kind == statements.ResumeJob {
+		if _, err := e.admin.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: fmt.Sprintf("PAUSE JOB '%s'", sj.GetJobId())}); err != nil {
+			t.Fatalf("%s pre-pause: %v", kind.Name(), err)
+		}
+	}
+	sql := fmt.Sprintf(sp.sql, sj.GetJobId())
 	for i := range sp.grants {
 		dropRole := fmt.Sprintf("r_dr_%d", e.roleSeq+1)
 		dropClient := e.newRoleClient(t, "dr", renderGrants(dropRole, dropGrant(sp.grants, i))...)
-		_, derr := dropClient.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: sp.sql})
-		assertPermDenied(t, fmt.Sprintf("%s drop[%d](%s)", kind.Name(), i, sp.grants[i]), derr)
+		_, derr := dropClient.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: sql})
+		assertCode(t, fmt.Sprintf("%s drop[%d](%s) existence-hiding", kind.Name(), i, sp.grants[i]), derr, connect.CodeNotFound)
+	}
+	visRole := fmt.Sprintf("r_vis_%d", e.roleSeq+1)
+	visClient := e.newRoleClient(t, "vis", renderGrants(visRole, []string{"GRANT SELECT ON TABLE system.jobs TO %s"})...)
+	_, verr := visClient.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: sql})
+	assertPermDenied(t, kind.Name()+" system.jobs reader without ALTER", verr)
+	okRole := fmt.Sprintf("r_ok_%d", e.roleSeq+1)
+	okClient := e.newRoleClient(t, "ok", renderGrants(okRole, sp.grants)...)
+	if _, oerr := okClient.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: sql}); oerr != nil {
+		t.Errorf("%s min-grant: %v", kind.Name(), oerr)
+	}
+	_, _ = e.admin.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: fmt.Sprintf("KILL JOB '%s'", sj.GetJobId())})
+	if got := e.admin.control(t, &osmiav1.ControlRequest{Sql: "RESUME BACKGROUND"}); got.code != 0 {
+		t.Fatalf("%s RESUME BACKGROUND: %+v", kind.Name(), got)
 	}
 }
 
@@ -709,16 +738,16 @@ var authStatementTable = statements.NewTable(statements.Cases[authStmtSpec]{
 		},
 	},
 	PauseJob: stmtControlJobSpec{
-		grants: []string{"GRANT JOB ON TABLE s1.pop TO %s"},
-		sql:    "PAUSE JOB 'j1'",
+		grants: []string{"GRANT ALTER ON SCHEMA s1 TO %s"},
+		sql:    "PAUSE JOB '%s'",
 	},
 	ResumeJob: stmtControlJobSpec{
-		grants: []string{"GRANT JOB ON TABLE s1.pop TO %s"},
-		sql:    "RESUME JOB 'j1'",
+		grants: []string{"GRANT ALTER ON SCHEMA s1 TO %s"},
+		sql:    "RESUME JOB '%s'",
 	},
 	KillJob: stmtControlJobSpec{
-		grants: []string{"GRANT JOB ON TABLE s1.pop TO %s"},
-		sql:    "KILL JOB 'j1'",
+		grants: []string{"GRANT ALTER ON SCHEMA s1 TO %s"},
+		sql:    "KILL JOB '%s'",
 	},
 	PauseConsumer: stmtControlSpec{
 		grants: []string{"GRANT PAUSE ON CONSUMER s1.c1 TO %s"},
@@ -985,12 +1014,13 @@ var authMatrixEndpointCases = []authEndpointCase{
 		assertCode(t, "app StartJob", aerr, connect.CodeUnimplemented)
 	}},
 	{"ControlJob", func(t *testing.T, e *authMatrixEnv, _, other, _, unauth, _ authMatrixClient) {
-		_, uerr := unauth.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "PAUSE JOB 'j1'"})
+		const missingID = "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"
+		_, uerr := unauth.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "PAUSE JOB '" + missingID + "'"})
 		assertCode(t, "unauth ControlJob", uerr, connect.CodeUnauthenticated)
-		_, oerr := other.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "PAUSE JOB 'j1'"})
-		assertPermDenied(t, "other ControlJob", oerr)
-		_, aerr := e.admin.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "PAUSE JOB 'j1'"})
-		assertCode(t, "admin ControlJob", aerr, connect.CodeUnimplemented)
+		_, oerr := other.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "PAUSE JOB '" + missingID + "'"})
+		assertCode(t, "other ControlJob", oerr, connect.CodeNotFound)
+		_, aerr := e.admin.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "PAUSE JOB '" + missingID + "'"})
+		assertCode(t, "admin ControlJob", aerr, connect.CodeNotFound)
 	}},
 	{"Clone", func(t *testing.T, e *authMatrixEnv, _, other, _, unauth, _ authMatrixClient) {
 		drain := func(c *client) error {
@@ -1876,8 +1906,8 @@ func TestAuthPrivilegeMatrixCombined9StagePrecedence(t *testing.T) {
 	assertCode(t, "noPriv Extend diskfull", err, connect.CodePermissionDenied)
 	_, err = noPriv.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Tenant: tenantKey("f1"), Sql: "START JOB INSERT INTO t (id) VALUES (1)"})
 	assertCode(t, "noPriv StartJob fenced+diskfull", err, connect.CodePermissionDenied)
-	_, err = noPriv.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "PAUSE JOB 'j'"})
-	assertCode(t, "noPriv ControlJob diskfull", err, connect.CodePermissionDenied)
+	_, err = noPriv.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "PAUSE JOB '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'"})
+	assertCode(t, "noPriv ControlJob diskfull", err, connect.CodeNotFound)
 
 	// Stage 6-7: Authorized caller on fenced tenant under DISK_FULL gets TENANT_FENCED before DISK_FULL.
 	if out := app.executeTx(t, &osmiav1.ExecuteTxRequest{Tenant: tenantKey("f1"), Steps: []*osmiav1.SqlStep{sqlStep("INSERT INTO t (id) VALUES (1)")}}); out.reason != "TENANT_FENCED" {

@@ -707,24 +707,20 @@ func (s AuthSnapshot) HasRolesPrivilege(roles []RoleIdentity, req authz.Required
 	return s.HasPrivilege(s.ExpandRoles(direct), req)
 }
 
-// HasAnyJobControlPrivilege reports whether the pre-expanded roles hold admin,
-// JOB on any table, or ALTER or ALL on any schema.
-func (s AuthSnapshot) HasAnyJobControlPrivilege(roles []authz.RoleName) bool {
-	if slices.Contains(roles, authz.RoleAdmin()) {
+// CanSelectSystemJobs reports whether the pre-expanded roles may SELECT
+// system.jobs (admin, monitor, or explicit GRANT SELECT ON TABLE system.jobs).
+func (s AuthSnapshot) CanSelectSystemJobs(roles []authz.RoleName) bool {
+	if slices.Contains(roles, authz.RoleAdmin()) || slices.Contains(roles, authz.RoleMonitor()) {
 		return true
 	}
-	for k := range s.grants {
-		if !slices.Contains(roles, k.role) {
-			continue
-		}
-		if k.priv == authz.PrivJob && k.target.Kind() == GrantTargetTable {
-			return true
-		}
-		if (k.priv == authz.PrivAlter || k.priv == authz.PrivAll) && k.target.Kind() == GrantTargetSchema {
-			return true
-		}
+	jobsName, err := types.ParseName("view", "jobs")
+	if err != nil {
+		return false
 	}
-	return false
+	return s.HasPrivilege(roles, authz.RequiredPrivilege{
+		Privilege: authz.PrivSelect,
+		Target:    authz.SystemViewTarget(jobsName),
+	})
 }
 
 // HasActiveUnscopedAdmin reports whether s contains at least one unexpired

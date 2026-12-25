@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -15,7 +14,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
-	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -167,68 +165,26 @@ func (p *Processor) checkJob(ctx context.Context, req StartJobRequest, params Pa
 	return StartJobResult{}, TxMeta{}, err
 }
 
+// ControlJobResult carries the outcome of one ControlJob RPC call.
+type ControlJobResult struct {
+	State   string
+	Changed bool
+}
+
 // ControlJob changes the state of a job with the statement sql of the class
-// of job control, such as PAUSE JOB, with the named parameters params and
-// the tenant ID tn, or with none for the zero ID. tn alone decides the shard
-// of the job, with no read of the catalog: the shard of the tenant for a
-// job of one tenant, and the Meta Shard and the Global Shard for any other
-// job. This server runs no job, so a statement whose parameters pass the
-// checks fails with UNIMPLEMENTED.
+// of job control (PAUSE JOB, RESUME JOB, KILL JOB), with the named parameters
+// params and the tenant ID tn, or with none for the zero ID. tn alone decides
+// the target scope without reading the catalog: the shard of the tenant for a
+// single-tenant job, and the Meta Shard and Global Shard for any other job
+// (with no fan-out to Tenant Shards).
+//
+// ControlJob uses slotgate.Bypass so it never consumes a counted query or
+// transaction slot while remaining tracked by graceful shutdown drain.
 //
 // fence is the digest of the fence_token of the request, or the zero Digest
 // when it has none. A statement on a job of a tenant passes the fence of
 // the last entry of the shard of the tenant first, except PAUSE JOB and
-// KILL JOB without a token, which stop a job whatever the fence
-// (fences.go).
-func (p *Processor) ControlJob(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap, cap auth.JobCap) error {
-	if err := cap.CheckTenant(tn); err != nil {
-		return err
-	}
-	parsed, err := parse(sql, statements.RpcControlJob, tn, params, false)
-	if err != nil {
-		return err
-	}
-	if err := checkParamNames(params, parsed.ParamTokens); err != nil {
-		return err
-	}
-	targetShard := shardmap.MetaID
-	var sh Shard
-	if id, ok := tn.Get(); ok {
-		sh, err = p.router.ShardForTenant(tn.TypeID(), id)
-		if err != nil {
-			return err
-		}
-		targetShard = sh.ID()
-	}
-	release, err := p.slots.BeginSlot(slotgate.Bypass)
-	if err != nil {
-		return err
-	}
-	defer release()
-	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
-		return err
-	}
-	if err := p.auth.controlJob(ctx, cap, tn); err != nil {
-		return err
-	}
-	if _, ok := tn.Get(); ok {
-		kind := parsed.Statement.Kind()
-		stops := kind == statements.PauseJob || kind == statements.KillJob
-		if fence.Has() || !stops {
-			owner := p
-			if sh != nil {
-				if sp, ok := sh.Processor(); ok {
-					owner = sp
-				}
-			}
-			cur, fenced, err := owner.adj.TenantFence(sharedrefs.RefTenant(tn))
-			if err != nil {
-				return err
-			}
-			if err := owner.decideFence(tn, cur, fenced, fence, commitrequest.FenceTransition{}); err != nil {
-				return err
-			}
-		}
-	}
-	return dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not run %s", dberr.IdentOf(parsed.Statement.Kind())))
+// KILL JOB without a token, which stop a job whatever the fence.
+func (p *Processor) ControlJob(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap, cap auth.JobCap) (ControlJobResult, error) {
+	return controlJob(p, ctx, tn, fence, sql, params, cap)
 }

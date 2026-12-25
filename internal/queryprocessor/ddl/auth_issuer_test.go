@@ -194,7 +194,8 @@ func TestTokenIssuerLifecycleLimitSymmetryAndExclusivity(t *testing.T) {
 	// Dependency guards: DropRole, DropType, and DropNamespace CASCADE all fail with DEPENDENTS_EXIST.
 	wantMeta(t, "DropRole referenced by issuer", DropRole(m, roleApp, false), reasons.DependentsExist, "TOKEN_ISSUER", "iss_1")
 	wantMeta(t, "DropType referenced by issuer", DropType(m, 2, "ws_id", "billing.ws_id", 10), reasons.DependentsExist, "TOKEN_ISSUER", "iss_1")
-	wantMeta(t, "DropNamespace CASCADE referenced by issuer", DropNamespace(m, acct, 2, "billing", true), reasons.DependentsExist, "TOKEN_ISSUER", "iss_1")
+	_, err = DropNamespace(m, acct, 2, "billing", true)
+	wantMeta(t, "DropNamespace CASCADE referenced by issuer", err, reasons.DependentsExist, "TOKEN_ISSUER", "iss_1")
 
 	// Pinned issuers on same (issuer, audience) coexist iff subjects differ.
 	pinA := mustIssuer(t, "pin_a", "https://m2m.example.com", "https://m2m.example.com/k", "aud_m2m", roleApp)

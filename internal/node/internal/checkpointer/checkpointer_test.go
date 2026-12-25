@@ -797,3 +797,185 @@ func TestTheStartupReplayWaitsForNoCheckpoint(t *testing.T) {
 		}
 	})
 }
+
+// On the first apply after startup or after a checkpoint (when dueAt is zero),
+// pendingBefore < amount and pendingBytes >= amount must not trigger an
+// amount-driven checkpoint because the timer-arm wake from SetDue is not an
+// amount request.
+func TestFirstApplyAfterCheckpointHonorsPendingBeforeSample(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		pending := int64(120)
+		made := 0
+		cp := amountCheckpointer(t, ex, clk, &pending, 0, &made)
+
+		if err := cp.AfterApply(ids.ShardID("global"), 1, 99); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if made != 0 {
+			t.Fatalf("AfterApply with pendingBefore=99 (<100) and dueAt=0 triggered %d checkpoint(s), want 0", made)
+		}
+	})
+}
+
+// When an in-flight Checkpoint lowers pendingBytes from >= limitAmounts*amount
+// into [amount, limitAmounts*amount) while dueAt is already armed, an
+// AfterApply that waited on Acquire must wake the task so the remaining bytes
+// are checkpointed without waiting for the time-driven deadline.
+func TestAfterApplyAtLimitWakesTaskWhenPendingDropsBetweenAmountAndLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		m := openTestMachine(t, clk, ex, "global")
+		var mu sync.Mutex
+		var saved logentry.LSN
+		var pending int64 = 50
+		var made int
+		inSave := make(chan struct{})
+		releaseSave := make(chan struct{})
+		holdFirst := true
+
+		cp := New(Config{
+			Clock:        clk,
+			Executor:     ex,
+			Amount:       100,
+			Interval:     25 * time.Minute,
+			PendingBytes: func() int64 { return pending },
+			SaveUptime: func() error {
+				made++
+				if holdFirst {
+					holdFirst = false
+					close(inSave)
+					<-releaseSave
+					pending -= 60
+				}
+				return nil
+			},
+			FlushRef: func() error { return nil },
+			WakeDisk: func() {},
+			Shards: []Shard{{
+				ID:           ids.ShardID("global"),
+				IsGlobal:     true,
+				Machine:      m,
+				CommittedLSN: func() logentry.LSN { return 2 },
+				Checkpointed: func(logentry.LSN) error { return nil },
+				LockApply: func() ApplyGuard {
+					mu.Lock()
+					return testApplyGuard{mu: &mu, saved: &saved}
+				},
+			}},
+			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
+		})
+		t.Cleanup(func() {
+			if err := cp.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+
+		cpDone := make(chan error, 1)
+		go func() { cpDone <- cp.Checkpoint() }()
+		<-inSave
+
+		// A small apply while pending < amount arms dueAt and leaves the task
+		// sleeping until the time-driven deadline.
+		if err := cp.AfterApply(ids.ShardID("global"), 1, 50); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+
+		// Concurrent commits push pending to 410 (>= limitAmounts*100 = 400).
+		pending = 410
+		applyDone := make(chan error, 1)
+		go func() { applyDone <- cp.AfterApply(ids.ShardID("global"), 2, 410) }()
+		synctest.Wait()
+		if len(applyDone) != 0 {
+			t.Fatal("AfterApply at limit did not wait for in-flight Checkpoint")
+		}
+
+		// In-flight Checkpoint drops pending from 410 to 350 (in [amount, limit)).
+		close(releaseSave)
+		if err := <-cpDone; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-applyDone; err != nil {
+			t.Fatal(err)
+		}
+
+		ex.RunUntilQuiet()
+		if made != 2 {
+			t.Fatalf("after Checkpoint left pending=%d (>= amount=100) and AfterApply returned, made = %d checkpoints, want 2 (task asleep until %v)", pending, made, cp.due())
+		}
+	})
+}
+
+// A Checkpoint called outside the background task must wake the task when it
+// re-arms dueAt from zero so an idle task learns of the new deadline.
+func TestCheckpointOutsideTaskWakesTaskForRearmedDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		m := openTestMachine(t, clk, ex, "global")
+		var mu sync.Mutex
+		var saved logentry.LSN
+		made := 0
+		cp := New(Config{
+			Clock:        clk,
+			Executor:     ex,
+			Amount:       100,
+			Interval:     30 * time.Minute,
+			PendingBytes: func() int64 { return 1 },
+			SaveUptime:   func() error { made++; return nil },
+			FlushRef:     func() error { return nil },
+			WakeDisk:     func() {},
+			Shards: []Shard{{
+				ID:           ids.ShardID("global"),
+				IsGlobal:     true,
+				Machine:      m,
+				CommittedLSN: func() logentry.LSN { return 1 },
+				Checkpointed: func(logentry.LSN) error { return nil },
+				LockApply: func() ApplyGuard {
+					mu.Lock()
+					return testApplyGuard{mu: &mu, saved: &saved}
+				},
+			}},
+			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
+		})
+		t.Cleanup(func() {
+			if err := cp.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+
+		if err := cp.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		if err := cp.AfterApply(ids.ShardID("global"), 1, 1); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if _, err := clk.Advance(31 * time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if made != 2 {
+			t.Fatalf("%d checkpoints are made after the deadline, want 2: the task never learned of the deadline", made)
+		}
+	})
+}

@@ -909,7 +909,10 @@ func checkDroppedTable(t *testing.T, defects ...string) dropCheck {
 		// batch waits for them, so each run gives the same data files, and
 		// no merge of one is left to run after the drop.
 		eventually(t, "the checkpoint of a batch and the merges after it", func() bool {
-			return gauge(t, one.s, "osmia_checkpoint_pending_wal_bytes") < smallCheckpointAmount && gauge(t, one.s, "osmia_storage_merge_pending_bytes") == 0
+			fams := endpointsScrape(t, one.s)
+			return endpointsGauge(t, fams, "osmia_checkpoint_pending_wal_bytes") < smallCheckpointAmount &&
+				endpointsGauge(t, fams, "osmia_storage_merge_pending_bytes") == 0 &&
+				endpointsGauge(t, fams, "osmia_storage_level0_runs") < 2
 		})
 	}
 	one.stopped(t)
@@ -919,7 +922,11 @@ func checkDroppedTable(t *testing.T, defects ...string) dropCheck {
 	two := startStorageServer(t, dir, defects...)
 	// A merge after the drop would leave out the rows of gone, so the merges
 	// that the checkpoint at the stop of one made due end before the drop.
-	eventually(t, "the merges before the drop", func() bool { return gauge(t, two.s, "osmia_storage_merge_pending_bytes") == 0 })
+	eventually(t, "the merges before the drop", func() bool {
+		fams := endpointsScrape(t, two.s)
+		return endpointsGauge(t, fams, "osmia_storage_merge_pending_bytes") == 0 &&
+			endpointsGauge(t, fams, "osmia_storage_level0_runs") < 2
+	})
 	two.cl.batch(t, sqlStep("DROP TABLE gone"))
 	two.stopped(t)
 

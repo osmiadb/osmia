@@ -5,12 +5,19 @@
 //   - turn is a single-slot semaphore channel (not a mutex, so testing/synctest
 //     treats waiting as durable) that serializes Checkpoint calls with snapshot
 //     installs acquired through Acquire and with Close.
-//   - due is protected by dueMu and holds the deadline for the next time-driven
-//     checkpoint, or the zero time while no uncheckpointed entry is waiting.
+//   - dueAt and amountDue are protected by dueMu. dueAt holds the deadline for
+//     the next time-driven checkpoint, or the zero time while no
+//     uncheckpointed entry is waiting. amountDue records whether an apply
+//     requested an amount-driven checkpoint check.
 //   - The background task makes the checkpoints at the deadline and at the
 //     configured amount of pending CommitLog bytes, so the shards apply entries
-//     while a flush syncs. AfterApply arms due, and wakes the task when the
-//     pending bytes both before and after the apply reach the amount.
+//     while a flush syncs. AfterApply arms dueAt via SetDue without setting
+//     amountDue, and sets amountDue and wakes the task when the pending bytes
+//     both before and after the apply reach the amount or when waiting for the
+//     turn at limitAmounts times the amount drops the pending bytes into
+//     [amount, limitAmounts*amount). step consumes amountDue before checking
+//     pending bytes, so a timer-arm wake from SetDue never triggers an
+//     amount-driven checkpoint.
 //   - The apply of an entry makes a checkpoint itself, and so holds its shard,
 //     only when the pending bytes reach limitAmounts times the amount. It
 //     reads them again once it has the turn, so the shards that waited for one
@@ -34,7 +41,9 @@
 //     startup checkpoint from firing ahead of WAL replay and arming a fresh
 //     checkpoint timer on short crash loops.
 //   - If any shard still has CommittedLSN above its saved LSN after updating
-//     journal checkpoints, SetDue arms the next time-driven checkpoint.
+//     journal checkpoints, runCheckpoint arms dueAt via armDue without waking
+//     the task. step returns Next{At: c.due()}, and callers outside step
+//     (Checkpoint and AfterApply) wake the task when armDue reports true.
 package checkpointer
 
 import (
@@ -113,6 +122,7 @@ type Checkpointer struct {
 	turn           chan struct{}
 	dueMu          sync.Mutex
 	dueAt          time.Time
+	amountDue      bool
 	waitingReplay  bool
 	startupTargets []logentry.LSN
 }
@@ -182,10 +192,12 @@ func (c *Checkpointer) Pending() int64 {
 
 // AfterApply arms the time-driven checkpoint deadline and advances startup
 // replay tracking for shard id at applied lsn. When pendingBefore and the
-// current pending CommitLog bytes both reach the amount, it wakes the task,
-// which makes the checkpoint. When both reach limitAmounts times the amount
-// and the startup replay is over, it waits for the turn and makes the
-// checkpoint itself, unless the bytes are under that limit by then.
+// current pending CommitLog bytes both reach the amount, it requests an
+// amount-driven check on the task, which makes the checkpoint. When both reach
+// limitAmounts times the amount and the startup replay is over, it waits for
+// the turn and makes the checkpoint itself, unless the bytes are under that
+// limit by then (in which case it requests an amount-driven check if they
+// remain at least the amount).
 func (c *Checkpointer) AfterApply(id ids.ShardID, lsn logentry.LSN, pendingBefore int64) error {
 	c.SetDue()
 	replaying := c.markStartupApplied(id, lsn)
@@ -194,15 +206,48 @@ func (c *Checkpointer) AfterApply(id ids.ShardID, lsn logentry.LSN, pendingBefor
 		return nil
 	}
 	if replaying || pending < limitAmounts*c.amount {
-		c.task.Wake()
+		c.requestAmount()
 		return nil
 	}
 	release := c.Acquire()
-	defer release()
-	if c.pendingBytes() < limitAmounts*c.amount {
+	p := c.pendingBytes()
+	if p < limitAmounts*c.amount {
+		if p >= c.amount {
+			// Set amountDue before releasing turn so a checkpoint starting
+			// right after clears it instead of leaving a stale request.
+			c.setAmountDue()
+			release()
+			c.task.Wake()
+			return nil
+		}
+		release()
 		return nil
 	}
-	return c.runCheckpoint(false)
+	armed, err := c.runCheckpoint()
+	release()
+	if armed {
+		c.task.Wake()
+	}
+	return err
+}
+
+func (c *Checkpointer) setAmountDue() {
+	c.dueMu.Lock()
+	c.amountDue = true
+	c.dueMu.Unlock()
+}
+
+func (c *Checkpointer) requestAmount() {
+	c.setAmountDue()
+	c.task.Wake()
+}
+
+func (c *Checkpointer) takeStepState() (amountDue bool, due time.Time) {
+	c.dueMu.Lock()
+	defer c.dueMu.Unlock()
+	amountDue = c.amountDue
+	c.amountDue = false
+	return amountDue, c.dueAt
 }
 
 func (c *Checkpointer) due() time.Time {
@@ -306,12 +351,16 @@ func (c *Checkpointer) TriggerNow() {
 }
 
 func (c *Checkpointer) step(context.Context) (background.Next, error) {
-	if c.pendingBytes() < c.amount {
-		if due := c.due(); due.IsZero() || c.clock.Now().Before(due) {
+	amountDue, due := c.takeStepState()
+	if !amountDue || c.pendingBytes() < c.amount {
+		if due.IsZero() || c.clock.Now().Before(due) {
 			return background.Next{At: due}, nil
 		}
 	}
-	if err := c.checkpoint(true); err != nil {
+	release := c.Acquire()
+	_, err := c.runCheckpoint()
+	release()
+	if err != nil {
 		return background.Next{}, err
 	}
 	return background.Next{At: c.due()}, nil
@@ -320,26 +369,29 @@ func (c *Checkpointer) step(context.Context) (background.Next, error) {
 // Checkpoint flushes every shard whose AppliedLSN advanced past its saved LSN
 // or whose State Machine holds an unflushed batch, flushes the SHARED-table
 // projection on the global shard, updates journal checkpoints, and re-arms the
-// deadline if any shard still has committed entries beyond its saved LSN.
+// deadline (waking the task if newly armed) if any shard still has committed
+// entries beyond its saved LSN.
 func (c *Checkpointer) Checkpoint() error {
-	return c.checkpoint(false)
-}
-
-func (c *Checkpointer) checkpoint(fromTask bool) error {
 	release := c.Acquire()
-	defer release()
-	return c.runCheckpoint(fromTask)
+	armed, err := c.runCheckpoint()
+	release()
+	if armed {
+		c.task.Wake()
+	}
+	return err
 }
 
-// runCheckpoint is Checkpoint for a caller that holds the turn. When fromTask
-// is true, re-arming dueAt skips Wake because step returns Next{At: c.due()}.
-func (c *Checkpointer) runCheckpoint(fromTask bool) error {
+// runCheckpoint runs a checkpoint for a caller that holds the turn and reports
+// whether it armed dueAt from zero. It never wakes the task, so callers
+// outside step wake the task when it returns true.
+func (c *Checkpointer) runCheckpoint() (bool, error) {
 	c.dueMu.Lock()
 	c.dueAt = time.Time{}
+	c.amountDue = false
 	c.dueMu.Unlock()
 
 	if err := c.saveUptime(); err != nil {
-		return fmt.Errorf("save uptime before checkpoint: %w", err)
+		return false, fmt.Errorf("save uptime before checkpoint: %w", err)
 	}
 
 	flushed := make([]logentry.LSN, len(c.shards))
@@ -349,7 +401,7 @@ func (c *Checkpointer) runCheckpoint(fromTask bool) error {
 	})
 	for _, err := range errs {
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 
@@ -362,14 +414,14 @@ func (c *Checkpointer) runCheckpoint(fromTask bool) error {
 			cp, err := sh.Machine.CheckpointLSN()
 			if err != nil {
 				g.Unlock()
-				return fmt.Errorf("read the checkpoint on shard %q: %w", sh.ID, err)
+				return false, fmt.Errorf("read the checkpoint on shard %q: %w", sh.ID, err)
 			}
 			callCP = cp
 		}
 		if callCP > g.Saved() || (!c.journalSynced[i] && callCP > 0) {
 			if err := sh.Checkpointed(callCP); err != nil {
 				g.Unlock()
-				return fmt.Errorf("pass the checkpoint on shard %q at LSN %d to the journal: %w", sh.ID, callCP, err)
+				return false, fmt.Errorf("pass the checkpoint on shard %q at LSN %d to the journal: %w", sh.ID, callCP, err)
 			}
 			if callCP > g.Saved() {
 				g.SetSaved(callCP)
@@ -386,13 +438,9 @@ func (c *Checkpointer) runCheckpoint(fromTask bool) error {
 		c.wakeDisk()
 	}
 	if pendingCommit {
-		if fromTask {
-			c.armDue()
-		} else {
-			c.SetDue()
-		}
+		return c.armDue(), nil
 	}
-	return nil
+	return false, nil
 }
 
 func (c *Checkpointer) checkpointShard(sh Shard) (logentry.LSN, error) {

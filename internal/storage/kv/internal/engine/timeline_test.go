@@ -183,18 +183,18 @@ func TestVerifiedStampRulesAndMemtableAgeInvariant(t *testing.T) {
 	e := mustOpen(t, o)
 	origin := base.UptimeOrigin()
 
-	// StepFlush stamps oldestWrite (within 30m checkpoint wait), not later write/flush time.
+	// StepFlush stamps oldestWrite (within 25m checkpoint wait), not later write/flush time.
 	mustWrite(t, e, "", set("a", "1"), set("b", "1"), set("c", "1"))
 	oldest := origin.Add(up)
-	up += 29 * time.Minute
+	up += 24 * time.Minute
 	mustWrite(t, e, "", set("d", "1"))
 	mustFlush(t, e)
 	r0 := runNames(e.current(), 0)[0]
 	if got, ok := fileOf(t, e, r0).Verified.Get(); !ok || !got.Equal(oldest) {
 		t.Fatalf("flush Verified = (%v, %t), want oldestWrite %v", got, ok, oldest)
 	}
-	if delta := e.current().NewestTime().Sub(oldest); delta > 30*time.Minute {
-		t.Fatalf("State.newest - oldestWrite = %s, want <= 30m", delta)
+	if delta := e.current().NewestTime().Sub(oldest); delta > 25*time.Minute {
+		t.Fatalf("State.newest - oldestWrite = %s, want <= 25m", delta)
 	}
 
 	// StepMergeLevel0 stamps min(Verified) across read inputs while moved files keep their own Verified.

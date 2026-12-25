@@ -83,3 +83,71 @@ func TestApplySamplesPendingBytesBeforeWakingViewWaiters(t *testing.T) {
 		}
 	})
 }
+
+// On the first apply after startup or after a checkpoint (when no deadline is
+// armed yet), arming the deadline must not bypass pendingBefore and checkpoint
+// an entry while a later committed entry waits to apply.
+func TestFirstApplyAfterCheckpointSamplesPendingBytesBeforeWakingViewWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, _, codes := testHalter()
+		entries, size := sizedEntries(t, 4)
+		s, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.NewVirtual(clock.Real{}), Stop: h.Stop, CheckpointAmount: 2 * size}))
+		if err != nil {
+			t.Fatalf("open the storage: %v", err)
+		}
+
+		resume1, resume2 := make(chan struct{}), make(chan struct{})
+		after := func(lsn logentry.LSN) {
+			if lsn == 1 {
+				<-resume1
+			}
+		}
+		before := func(sh *shardUnit, lsn logentry.LSN) {
+			if sh == s.global && lsn == 2 {
+				<-resume2
+			}
+		}
+		s.hooks.afterApply.Store(&after)
+		s.hooks.beforeApply.Store(&before)
+		applyEach(t, s, entries[:1])
+		ticket2, err := s.global.log.Append(t.Context(), entries[1])
+		if err != nil {
+			t.Fatalf("append entry 2: %v", err)
+		}
+		if err := s.global.log.WaitCommitted(t.Context(), ticket2); err != nil {
+			t.Fatalf("wait for the commit of LSN %d: %v", ticket2.LSN(), err)
+		}
+		close(resume1)
+		synctest.Wait()
+		saved := func() logentry.LSN {
+			s.global.applyMu.Lock()
+			defer s.global.applyMu.Unlock()
+			return s.global.saved
+		}
+		quiet := testworkers.Start(1, func(int) error {
+			s.o.Executor.RunUntilQuiet()
+			return nil
+		})
+		synctest.Wait()
+		early := saved()
+		close(resume2)
+		if err := quiet.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if early != 0 {
+			t.Errorf("a checkpoint ran at LSN %d while entry 2 waited for its apply, want none", early)
+		}
+		<-s.global.machine.Views().Wait(ticket2.LSN())
+		synctest.Wait()
+		s.o.Executor.RunUntilQuiet()
+		if got := saved(); got != 2 {
+			t.Errorf("the checkpoint after the apply of entry 2 is at LSN %d, want LSN 2", got)
+		}
+		if err := s.Close(t.Context(), true); err != nil {
+			t.Fatalf("close the storage: %v", err)
+		}
+		if len(*codes) != 0 {
+			t.Errorf("the process stopped with the exit codes %v", *codes)
+		}
+	})
+}

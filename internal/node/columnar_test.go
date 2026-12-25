@@ -743,8 +743,7 @@ func TestARewriteLetsGoOfItsOldFileWithNoNewEntry(t *testing.T) {
 
 // TestARewriteOnAFullDiskLetsGoOfItsOldFileAtOnce rewrites a file while the
 // disk is full, and applies no entry: the install makes the checkpoint at
-// once, so the old file leaves the disk with no wait for the checkpoint by
-// time.
+// once, so the old file leaves the disk with no wait for the checkpoint task.
 func TestARewriteOnAFullDiskLetsGoOfItsOldFileAtOnce(t *testing.T) {
 	c := openColNode(t)
 	tns, shards := c.tenants(1, true)

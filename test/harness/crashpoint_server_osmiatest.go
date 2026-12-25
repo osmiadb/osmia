@@ -442,6 +442,11 @@ func recordServerLoad(ctx context.Context, addr string, ctl *control, marksPath 
 	if err == nil && ctl != nil {
 		wState, err = runWatchCrashOpsMarked(ctx, addr, ctl, driver+5, rec)
 	}
+	if err == nil && ctl != nil {
+		var jobMarks []consumeMark
+		jobMarks, err = runJobCrashOpsMarked(ctx, addr, ctl, driver+6, rec)
+		cMarks = append(cMarks, jobMarks...)
+	}
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
 	return plan.Tenants, cMarks, dProbes, wState, errors.Join(err, m.err)

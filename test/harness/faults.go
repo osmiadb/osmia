@@ -177,7 +177,7 @@ func faultVariants(fault string) []faultVariant {
 				faultVariant{"a kill of a server in the middle of a compaction of the Stream Store", []string{SceneKillInStreamCompact}, serverFaultRun(planServerStreamCompactKill)},
 				faultVariant{"a kill of a server right after the firing of a Schedule", check.ScheduleKillScenes, scheduleFaultRun(scheduleKill)},
 				faultVariant{"a kill of a server between the store of an event of EMIT ASYNC INTO and its removal from the outbox", []string{check.SceneOutboxRedeliveredAfterKill}, outboxFaultRun(outboxKillSteps)},
-				faultVariant{"a kill of a server with active online DDL jobs across pause barrier, abort, and BuildAgain", jobKillScenes(), jobKillFaultRun},
+				faultVariant{"a kill of a server with active RUNNING and PAUSED online DDL jobs across pause barrier, abort, and BuildAgain", jobKillScenes(), jobKillFaultRun},
 			)
 		}
 	case FaultWrite:
@@ -272,6 +272,7 @@ func faultVariants(fault string) []faultVariant {
 			{"inter-shard clock skew across SHARED ref_lsn and Outbox with destination stall and PITR restore", pitrScenes, runBackupFaultVariant(backupClockSkewRefLSNPITRFaultRun)},
 			{"PAUSE BACKGROUND and --quiesce with SIGKILL, overdue INFLIGHT settlement, and RESUME BACKGROUND", check.QuiesceSceneNames(), quiesceDestinationFaultRun},
 			{"an aborted online clone followed by a live concurrent clone booted quiesced with a fresh admin credential", []string{SceneCloneOnlineQuiesced}, runBackupFaultVariant(cloneOnlineQuiescedFaultRun)},
+			{"a RUNNING online DDL job with a committed chunk across an unreachable backup destination, recovery, restore, restore --quiesce, and authenticated clone", jobBackupDestinationScenes(), runBackupFaultVariant(jobBackupDestinationFaultRun)},
 		}
 	case FaultJWKS:
 		if !testport.Enabled {

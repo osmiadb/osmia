@@ -167,9 +167,11 @@ func (c JobBackfillChunkCommit) acceptJobCommit(v jobCommitVisitor) { v.backfill
 func (JobBackfillChunkCommit) IsClientOp() bool                     { return false }
 
 // JobProgressCleanupCommit represents an orphan 0x27 job_progress sweep on a
-// Data Shard.
+// Data Shard. PhysicallyTerminal names deleted jobs whose terminal Meta 0x06
+// record physically preceded this cleanup entry in the CommitLog.
 type JobProgressCleanupCommit struct {
-	JobIDs []ids.JobID
+	JobIDs             []ids.JobID
+	PhysicallyTerminal []ids.JobID
 }
 
 func (c JobProgressCleanupCommit) acceptJobCommit(v jobCommitVisitor) { v.progressCleanup(c) }
@@ -733,6 +735,9 @@ func CheckJobCommit(m *Model, shard opt.Val[ids.ShardID], jc JobCommit, ch *Entr
 			}
 			checkExactDescriptors(nil, nil, nil, nil, ch, "job progress cleanup commit", add)
 			for _, jid := range c.JobIDs {
+				if slices.Contains(c.PhysicallyTerminal, jid) {
+					continue
+				}
 				if rec, ok := m.jobRecords[jid]; ok && !rec.State().IsTerminal(rec.Spec.Kind()) {
 					add("TX-2", "job progress cleanup deleted 0x27 for non-terminal job %s in state %s", jid, rec.State())
 				}

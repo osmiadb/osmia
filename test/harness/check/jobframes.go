@@ -80,13 +80,10 @@ func ExtractJobFrames(frames []commitlog.FrameEntry) ([]jobcheck.RawFrame, error
 	return out, nil
 }
 
-// observeMetaJobTerminal records the Meta epoch at which each job physically
-// committed a terminal 0x06 record so BuildEpochCommits orders a subsequent
-// Data Shard ProgressCleanup entry (which reads Meta directly without waiting
-// for catalog sync) after that terminal commit, while leaving any premature
-// cleanup that physically preceded Meta's terminal commit before it so TX-2
-// still catches it.
-func observeMetaJobTerminal(terminalEpoch map[ids.JobID]logentry.LSN, epoch logentry.LSN, e logentry.Entry) {
+// observeMetaJobTerminal records every job ID whose terminal 0x06 record
+// physically committed on Meta so BuildEpochCommits can annotate subsequent
+// Data Shard ProgressCleanup entries without reordering any shard's LSN stream.
+func observeMetaJobTerminal(terminal map[ids.JobID]bool, e logentry.Entry) {
 	var last map[ids.JobID]jobfmt.JobRecord
 	for _, m := range e.Mutations {
 		put, ok := m.(logentry.TablePut)
@@ -108,32 +105,39 @@ func observeMetaJobTerminal(terminalEpoch map[ids.JobID]logentry.LSN, epoch loge
 	}
 	for _, jid := range slices.SortedFunc(maps.Keys(last), func(a, b ids.JobID) int { return a.Compare(b) }) {
 		rec := last[jid]
-		if !rec.State().IsTerminal(rec.Spec.Kind()) {
-			continue
-		}
-		if _, seen := terminalEpoch[jid]; !seen {
-			terminalEpoch[jid] = epoch
+		if rec.State().IsTerminal(rec.Spec.Kind()) {
+			terminal[jid] = true
 		}
 	}
 }
 
-func jobCleanupCausalEpoch(terminalEpoch map[ids.JobID]logentry.LSN, base logentry.LSN, e logentry.Entry) logentry.LSN {
-	if len(terminalEpoch) == 0 || len(e.Mutations) == 0 {
-		return base
+// jobPhysicallyTerminalIDs returns the sorted, deduplicated job IDs deleted by
+// a pure Data Shard 0x27 JobProgressCleanup entry whose terminal Meta 0x06
+// record physically preceded e in the CommitLog.
+func jobPhysicallyTerminalIDs(terminal map[ids.JobID]bool, e logentry.Entry) []ids.JobID {
+	if len(terminal) == 0 || len(e.Mutations) == 0 {
+		return nil
 	}
-	ep := base
+	var seen map[ids.JobID]struct{}
 	for _, m := range e.Mutations {
 		del, ok := m.(logentry.TableDelete)
 		if !ok || !bytes.HasPrefix(del.Key, keys.JobProgress.Tag()) {
-			return base
+			return nil
 		}
 		_, _, jid, err := keyspace.DecodeJobProgressKey(del.Key)
 		if err != nil {
-			return base
+			return nil
 		}
-		if termEp, ok := terminalEpoch[jid]; ok && termEp > ep {
-			ep = termEp
+		if !terminal[jid] {
+			continue
 		}
+		if seen == nil {
+			seen = map[ids.JobID]struct{}{}
+		}
+		seen[jid] = struct{}{}
 	}
-	return ep
+	if len(seen) == 0 {
+		return nil
+	}
+	return slices.SortedFunc(maps.Keys(seen), func(a, b ids.JobID) int { return a.Compare(b) })
 }

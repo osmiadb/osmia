@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -27,6 +28,11 @@ type Commit struct {
 	// commit slice of one shard, such as one that a server run or a crash
 	// point builds, leaves it false, also for a sync entry.
 	CatalogSync bool
+	// TerminalJobs names jobs whose terminal Meta record (0x06) physically
+	// preceded a Data Shard job_progress (0x27) cleanup entry in the
+	// CommitLog, even when that shard has not yet synced Meta's terminal
+	// catalog version. Only check.BuildEpochCommits sets it.
+	TerminalJobs []ids.JobID
 }
 
 // Model is the content of the Table / State layer and of the Stream layer,

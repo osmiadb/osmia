@@ -15,6 +15,7 @@ import (
 
 	"connectrpc.com/connect/v2"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
@@ -42,6 +43,107 @@ func jobDisconnectScenes() []string {
 
 func jobDiskFullScenes() []string {
 	return []string{check.SceneDiskFullRejected, check.SceneDiskFullResumed, testport.JobDDLCompleted}
+}
+
+func jobBackupDestinationScenes() []string {
+	return []string{SceneBackupUnreachableRecovered, testport.JobDDLCompleted}
+}
+
+func (e *jobEnv) jobStateAndProgress(ctx context.Context, jid ids.JobID) (string, uint64, error) {
+	stream, err := e.client.db.Query(ctx, &osmiav1.QueryRequest{
+		Sql: fmt.Sprintf("SELECT state, processed_rows FROM system.jobs WHERE id = '%s'", jid),
+	})
+	if err != nil {
+		return "", 0, err
+	}
+	var rows []*osmiav1.Row
+	for {
+		part, rerr := stream.Receive()
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return "", 0, errors.Join(rerr, stream.Close())
+		}
+		rows = append(rows, part.GetRows()...)
+	}
+	if err := stream.Close(); err != nil {
+		return "", 0, err
+	}
+	if len(rows) != 1 || len(rows[0].GetValues()) != 2 {
+		return "", 0, fmt.Errorf("system.jobs returned %d rows for %s, want 1", len(rows), jid)
+	}
+	vals := rows[0].GetValues()
+	return vals[0].GetStringValue(), vals[1].GetUint64Value(), nil
+}
+
+func (e *jobEnv) waitJobPartialProgress(ctx context.Context, jid ids.JobID, total uint64) (uint64, error) {
+	var (
+		lastSt string
+		lastPr uint64
+	)
+	for range jobPollTries {
+		st, pr, err := e.jobStateAndProgress(ctx, jid)
+		if err != nil {
+			return 0, err
+		}
+		lastSt, lastPr = st, pr
+		if st == "RUNNING" && pr > 0 && pr < total {
+			return pr, nil
+		}
+		<-clock.NewTimer(clock.Real{}, jobPollInterval).C()
+	}
+	return 0, fmt.Errorf("job %s stayed at (state=%q processed=%d), want RUNNING with 0 < processed < %d", jid, lastSt, lastPr, total)
+}
+
+func (e *jobEnv) querySingleInt64(ctx context.Context, sqlText string) (int64, error) {
+	stream, err := e.client.db.Query(ctx, &osmiav1.QueryRequest{Sql: sqlText})
+	if err != nil {
+		return 0, err
+	}
+	var rows []*osmiav1.Row
+	for {
+		part, rerr := stream.Receive()
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return 0, errors.Join(rerr, stream.Close())
+		}
+		rows = append(rows, part.GetRows()...)
+	}
+	if err := stream.Close(); err != nil {
+		return 0, err
+	}
+	if len(rows) != 1 || len(rows[0].GetValues()) != 1 {
+		return 0, fmt.Errorf("query %q returned %d rows, want 1", sqlText, len(rows))
+	}
+	return rows[0].GetValues()[0].GetInt64Value(), nil
+}
+
+func (e *jobEnv) querySingleBool(ctx context.Context, sqlText string) (bool, error) {
+	stream, err := e.client.db.Query(ctx, &osmiav1.QueryRequest{Sql: sqlText})
+	if err != nil {
+		return false, err
+	}
+	var rows []*osmiav1.Row
+	for {
+		part, rerr := stream.Receive()
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return false, errors.Join(rerr, stream.Close())
+		}
+		rows = append(rows, part.GetRows()...)
+	}
+	if err := stream.Close(); err != nil {
+		return false, err
+	}
+	if len(rows) != 1 || len(rows[0].GetValues()) != 1 {
+		return false, fmt.Errorf("query %q returned %d rows, want 1", sqlText, len(rows))
+	}
+	return rows[0].GetValues()[0].GetBoolValue(), nil
 }
 
 func (e *jobEnv) drainQuery(ctx context.Context, sqlText string) error {
@@ -151,7 +253,10 @@ func jobKillFaultRun(ctx context.Context, root string, s Seed, defects []string)
 		layout:  sqlmodel.DefaultTenantLayout(),
 	}
 
-	var pauseJobID ids.JobID
+	var (
+		pauseJobID ids.JobID
+		runJobID   ids.JobID
+	)
 	life0Err := func() error {
 		defer func() {
 			cl0.close()
@@ -161,6 +266,7 @@ func jobKillFaultRun(ctx context.Context, root string, s Seed, defects []string)
 			"CREATE TABLE jb_ok (id INT64, v INT64, PRIMARY KEY (id))",
 			"CREATE TABLE jb_bad (id INT64, v INT64, PRIMARY KEY (id))",
 			"CREATE TABLE jb_p (id INT64, v INT64, PRIMARY KEY (id))",
+			"CREATE TABLE jb_r (id INT64, v INT64, PRIMARY KEY (id))",
 			"CREATE TABLE jb_other (id INT64, v INT64, PRIMARY KEY (id))",
 		); err != nil {
 			return err
@@ -173,6 +279,9 @@ func jobKillFaultRun(ctx context.Context, root string, s Seed, defects []string)
 			return err
 		}
 		if err := env.insertIntRows(ctx, "jb_p", 1030); err != nil {
+			return err
+		}
+		if err := env.insertIntRows(ctx, "jb_r", 1030); err != nil {
 			return err
 		}
 
@@ -372,6 +481,30 @@ func jobKillFaultRun(ctx context.Context, root string, s Seed, defects []string)
 		if _, err := env.controlJob(ctx, history.JobControlPause, pauseJobID); err != nil {
 			return err
 		}
+		// 4. Keep pauseJobID PAUSED, resume background, hold a second job jb_r
+		//    actively RUNNING at BackfillChunkHold after committing a partial
+		//    CursorAfterRow 0x27 chunk, snapshot scenes, and SIGKILL.
+		if err := env.controlBackground(ctx, "RESUME"); err != nil {
+			return err
+		}
+		if err := setFault(env.ctl, testport.Disk, testport.BackfillChunkHold, true); err != nil {
+			return err
+		}
+		rSpec, _ := workload.PlanJobStart(nil, workload.JobOpAddIndex, workload.JobLoadConfig{
+			Table:           "jb_r",
+			IndexColumn:     "v",
+			IdempotencyBase: fmt.Sprintf("m35-run-%s", s),
+		}, history.JobProtocolGRPC, false)
+		runJobID, err = env.startJob(ctx, rSpec)
+		if err != nil {
+			return err
+		}
+		if err := waitFaultStalled(env.ctl, testport.Disk, testport.BackfillChunkHold); err != nil {
+			return err
+		}
+		if _, err := env.waitJobPartialProgress(ctx, runJobID, 1030); err != nil {
+			return fmt.Errorf("active job %s before SIGKILL: %w", runJobID, err)
+		}
 		if snap, ok, snapErr := snapshotControlScenes(env.ctl); snapErr != nil {
 			return snapErr
 		} else if ok {
@@ -390,8 +523,9 @@ func jobKillFaultRun(ctx context.Context, root string, s Seed, defects []string)
 		return keepErr(life0Err)
 	}
 
-	// Life 1: recover paused job across SIGKILL, resume background and job,
-	// verify completion, and shut down cleanly.
+	// Life 1: recover and finish the active RUNNING job from its partial 0x27
+	// cursor, confirm the PAUSED job remained PAUSED, resume it to SUCCEEDED,
+	// verify both indexes, and shut down cleanly.
 	proc1, sock1, cl1, err := env.startJobServerLife(ctx, dir, dataDir, keepWAL, 1, jobClockStart.Add(2*time.Second), defects)
 	if err != nil {
 		return keepErr(err)
@@ -401,28 +535,34 @@ func jobKillFaultRun(ctx context.Context, root string, s Seed, defects []string)
 	env.ctl = proc1.control
 	env.client = cl1
 	life1Err := func() error {
+		if err := env.waitJobState(ctx, runJobID, "SUCCEEDED"); err != nil {
+			return fmt.Errorf("active job %s did not recover and finish after SIGKILL: %w", runJobID, err)
+		}
+		rst, rpr, err := env.jobStateAndProgress(ctx, runJobID)
+		if err != nil {
+			return err
+		}
+		if rst != "SUCCEEDED" || rpr != 1030 {
+			return fmt.Errorf("recovered active job %s = (state=%q processed=%d), want (SUCCEEDED, 1030)", runJobID, rst, rpr)
+		}
+		if id, err := env.querySingleInt64(ctx, "SELECT id FROM jb_r WHERE v = 10300"); err != nil || id != 1030 {
+			return fmt.Errorf("jb_r index lookup after recovery = (%d, %w), want 1030", id, err)
+		}
 		st, err := env.jobState(ctx, pauseJobID)
 		if err != nil {
 			return err
 		}
 		if st != "PAUSED" {
-			return fmt.Errorf("recovered job %s state = %q after SIGKILL, want PAUSED", pauseJobID, st)
-		}
-		if err := env.controlBackground(ctx, "RESUME"); err != nil {
-			return err
-		}
-		st, err = env.jobState(ctx, pauseJobID)
-		if err != nil {
-			return err
-		}
-		if st != "PAUSED" {
-			return fmt.Errorf("job %s became %q after RESUME BACKGROUND before RESUME JOB", pauseJobID, st)
+			return fmt.Errorf("paused job %s became %q after SIGKILL recovery before RESUME JOB", pauseJobID, st)
 		}
 		if _, err := env.controlJob(ctx, history.JobControlResume, pauseJobID); err != nil {
 			return err
 		}
 		if err := env.waitJobState(ctx, pauseJobID, "SUCCEEDED"); err != nil {
 			return err
+		}
+		if id, err := env.querySingleInt64(ctx, "SELECT id FROM jb_p WHERE v = 10300"); err != nil || id != 1030 {
+			return fmt.Errorf("jb_p index lookup after resume = (%d, %w), want 1030", id, err)
 		}
 		if scResp, scErr := env.ctl.do(controlRequest{Op: "scenes", Names: check.JobServerSceneNames()}); scErr != nil {
 			return scErr

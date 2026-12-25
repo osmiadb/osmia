@@ -82,10 +82,12 @@ func TestJobsM33JoinTagQueriesStatsAndKillIsolation(t *testing.T) {
 		"CREATE SCHEMA jm",
 		"CREATE TABLE jm.items (id INT64, k INT64, PRIMARY KEY (id))",
 		"CREATE TABLE jm.iso (id INT64, k INT64, PRIMARY KEY (id))",
+		"CREATE TABLE jm.killjob (id INT64, k INT64, PRIMARY KEY (id))",
 		"CREATE TABLE jm.param (id INT64, k INT64, PRIMARY KEY (id))",
 	))
 	seedIntRows(t, admin, "jm.items", 1100)
 	seedIntRows(t, admin, "jm.iso", 1100)
+	seedIntRows(t, admin, "jm.killjob", 1100)
 
 	// 1. StartJobRequest.tag appears in system.queries while registering.
 	ask(`{"op":"fault","kind":"disk","name":"commit_apply_hold","on":true}`)
@@ -98,13 +100,14 @@ func TestJobsM33JoinTagQueriesStatsAndKillIsolation(t *testing.T) {
 	}
 	t.Cleanup(releaseApply)
 
+	const wantRegSQL = "START JOB ALTER TABLE jm.items ADD INDEX (k)"
 	const regTag = "jm.start.reg"
 	var regID string
 	var regErr error
 	startW := testworkers.Start(1, func(int) error {
 		resp, err := admin.db.StartJob(t.Context(), &osmiav1.StartJobRequest{
 			Tag: regTag,
-			Sql: "START JOB ALTER TABLE jm.items ADD INDEX (k)",
+			Sql: wantRegSQL,
 		})
 		if err != nil {
 			regErr = err
@@ -123,8 +126,8 @@ func TestJobsM33JoinTagQueriesStatsAndKillIsolation(t *testing.T) {
 			if r["kind"].GetStringValue() != "QUERY" || r["state"].GetStringValue() != "RUNNING" {
 				t.Errorf("registering StartJob query row = (kind=%q state=%q), want (QUERY, RUNNING)", r["kind"].GetStringValue(), r["state"].GetStringValue())
 			}
-			if got := r["statement"].GetStringValue(); !strings.Contains(got, "START JOB ALTER TABLE jm.items ADD INDEX (k)") {
-				t.Errorf("registering StartJob statement = %q, want START JOB ALTER TABLE jm.items ADD INDEX (k)", got)
+			if got := r["statement"].GetStringValue(); got != wantRegSQL {
+				t.Errorf("registering StartJob statement = %q, want %q", got, wantRegSQL)
 			}
 		}
 	}
@@ -186,20 +189,51 @@ func TestJobsM33JoinTagQueriesStatsAndKillIsolation(t *testing.T) {
 	txNext, _ := itx.execute(t, sqlStep("SELECT 1"))
 	checkFailure(t, "killed interactive tx", txNext, failure{code: connect.CodeCanceled, reason: "QUERY_KILLED"})
 
-	// Background DDL job must still be RUNNING after both KILL QUERY calls.
+	// Background DDL job must still be RUNNING after both KILL QUERY calls,
+	// and must complete to SUCCEEDED with a working public index once released.
 	if st, _, ok := jobStateOf(t, admin, isoID); !ok || st != "RUNNING" {
 		t.Fatalf("iso job %s state after KILL QUERY = (%q, %t), want RUNNING", isoID, st, ok)
 	}
+	releaseChunk()
+	if processed := waitJobState(t, admin, isoID, "SUCCEEDED"); processed != 1100 {
+		t.Fatalf("iso job %s processed_rows = %d, want 1100", isoID, processed)
+	}
+	waitPublicIndex(t, admin, "iso", "k")
+	_, isoRows := admin.query(t, &osmiav1.QueryRequest{Sql: "SELECT id FROM jm.iso WHERE k = 11000"})
+	if len(isoRows.GetRows()) != 1 || isoRows.GetRows()[0].GetValues()[0].GetInt64Value() != 1100 {
+		t.Fatalf("iso index lookup returned %+v, want id=1100", isoRows.GetRows())
+	}
+
+	// Exercise KILL JOB on a separate held DDL job.
+	ask(`{"op":"fault","kind":"disk","name":"backfill_chunk_hold","on":true}`)
+	releasedKill := false
+	releaseKill := func() {
+		if !releasedKill {
+			releasedKill = true
+			ask(`{"op":"fault","kind":"disk","name":"backfill_chunk_hold","on":false}`)
+		}
+	}
+	t.Cleanup(releaseKill)
+
+	killResp, err := admin.db.StartJob(t.Context(), &osmiav1.StartJobRequest{
+		Tag: "jm.kill.job",
+		Sql: "START JOB ALTER TABLE jm.killjob ADD INDEX (k)",
+	})
+	if err != nil {
+		t.Fatalf("StartJob killjob: %v", err)
+	}
+	killID := killResp.GetJobId()
+	ask(`{"op":"stalled","kind":"disk","name":"backfill_chunk_hold","count":1}`)
 
 	if _, err := admin.db.Control(t.Context(), &osmiav1.ControlRequest{Sql: "PAUSE BACKGROUND"}); err != nil {
 		t.Fatalf("PAUSE BACKGROUND: %v", err)
 	}
-	releaseChunk()
+	releaseKill()
 	kjRes, err := admin.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{
-		Sql: "KILL JOB '" + isoID + "'",
+		Sql: "KILL JOB '" + killID + "'",
 	})
 	if err != nil || kjRes.GetState() != "KILLED" || !kjRes.GetChanged() {
-		t.Fatalf("KILL JOB %s = (%v, %v), want state=KILLED changed=true", isoID, kjRes, err)
+		t.Fatalf("KILL JOB %s = (%v, %v), want state=KILLED changed=true", killID, kjRes, err)
 	}
 	if _, err := admin.db.Control(t.Context(), &osmiav1.ControlRequest{Sql: "RESUME BACKGROUND"}); err != nil {
 		t.Fatalf("RESUME BACKGROUND: %v", err)
@@ -208,10 +242,11 @@ func TestJobsM33JoinTagQueriesStatsAndKillIsolation(t *testing.T) {
 	// 3. system.statement_stats records execution_count, grpc_code, reason,
 	//    and $name-preserving StatementShapeOf for START JOB statements.
 	const paramTag = "jm.unimpl.param"
+	const wantParamSQL = "START JOB DELETE FROM jm.param WHERE id = $id AND k = ?"
 	for i := int64(1); i <= 2; i++ {
 		_, jerr := admin.db.StartJob(t.Context(), &osmiav1.StartJobRequest{
 			Tag:    paramTag,
-			Sql:    "START JOB DELETE FROM jm.param WHERE id = $id",
+			Sql:    "START JOB DELETE FROM jm.param WHERE id = $id AND k = 1",
 			Params: map[string]*osmiav1.Value{"id": int64Value(i)},
 		})
 		if connect.CodeOf(jerr) != connect.CodeUnimplemented {
@@ -221,15 +256,13 @@ func TestJobsM33JoinTagQueriesStatsAndKillIsolation(t *testing.T) {
 	const dupTag = "jm.dup.index"
 	_, dupErr := admin.db.StartJob(t.Context(), &osmiav1.StartJobRequest{
 		Tag: dupTag,
-		Sql: "START JOB ALTER TABLE jm.items ADD INDEX (k)",
+		Sql: wantRegSQL,
 	})
 	dupOut := outcomeOf(t, "duplicate ADD INDEX", nil, dupErr)
-	if dupOut.code != connect.CodeInvalidArgument && dupOut.code != connect.CodeAlreadyExists {
-		t.Fatalf("duplicate ADD INDEX outcome = %+v, want error", dupOut)
-	}
-	if dupOut.reason == "" {
-		t.Fatalf("duplicate ADD INDEX returned empty reason: %+v", dupOut)
-	}
+	checkFailure(t, "duplicate ADD INDEX", dupOut, failure{
+		code:   connect.CodeInvalidArgument,
+		reason: "INVALID_REQUEST",
+	})
 
 	regStats := findStmtStatsByTag(t, monitor, regTag)
 	if regStats == nil {
@@ -237,6 +270,9 @@ func TestJobsM33JoinTagQueriesStatsAndKillIsolation(t *testing.T) {
 	}
 	if regStats["execution_count"].GetUint64Value() != 1 || regStats["grpc_code"].GetStringValue() != "OK" || !isValNull(regStats["reason"]) {
 		t.Fatalf("reg stats = %+v, want execution_count=1 grpc_code=OK reason=NULL", regStats)
+	}
+	if got := regStats["statement"].GetStringValue(); got != wantRegSQL {
+		t.Fatalf("reg stats statement = %q, want %q", got, wantRegSQL)
 	}
 
 	paramStats := findStmtStatsByTag(t, monitor, paramTag)
@@ -246,16 +282,19 @@ func TestJobsM33JoinTagQueriesStatsAndKillIsolation(t *testing.T) {
 	if paramStats["execution_count"].GetUint64Value() != 2 || paramStats["grpc_code"].GetStringValue() != "UNIMPLEMENTED" || !isValNull(paramStats["reason"]) {
 		t.Fatalf("param stats = %+v, want execution_count=2 grpc_code=UNIMPLEMENTED reason=NULL", paramStats)
 	}
-	if got := paramStats["statement"].GetStringValue(); !strings.Contains(got, "$id") {
-		t.Fatalf("param stats statement = %q, want $id preserved", got)
+	if got := paramStats["statement"].GetStringValue(); got != wantParamSQL {
+		t.Fatalf("param stats statement = %q, want %q", got, wantParamSQL)
 	}
 
 	dupStats := findStmtStatsByTag(t, monitor, dupTag)
 	if dupStats == nil {
 		t.Fatalf("missing system.statement_stats row for tag %q", dupTag)
 	}
-	if dupStats["execution_count"].GetUint64Value() != 1 || dupStats["grpc_code"].GetStringValue() != strings.ToUpper(dupOut.code.String()) || dupStats["reason"].GetStringValue() != dupOut.reason {
-		t.Fatalf("dup stats = %+v, want execution_count=1 grpc_code=%s reason=%s", dupStats, strings.ToUpper(dupOut.code.String()), dupOut.reason)
+	if dupStats["execution_count"].GetUint64Value() != 1 || dupStats["grpc_code"].GetStringValue() != "INVALID_ARGUMENT" || dupStats["reason"].GetStringValue() != "INVALID_REQUEST" {
+		t.Fatalf("dup stats = %+v, want execution_count=1 grpc_code=INVALID_ARGUMENT reason=INVALID_REQUEST", dupStats)
+	}
+	if got := dupStats["statement"].GetStringValue(); got != wantRegSQL {
+		t.Fatalf("dup stats statement = %q, want %q", got, wantRegSQL)
 	}
 }
 

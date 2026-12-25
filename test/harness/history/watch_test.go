@@ -78,7 +78,7 @@ func TestWatchHistoryRoundTripAndTruncatedCrashPrefix(t *testing.T) {
 				PageSize:          opt.Some[uint32](10),
 				AfterWatermarkRaw: opt.Some(rawWM1),
 				AfterWatermark:    opt.Some(dec1),
-				SentAt:            t0,
+				SentAt:            opt.Some(t0),
 			},
 		},
 		{
@@ -91,7 +91,7 @@ func TestWatchHistoryRoundTripAndTruncatedCrashPrefix(t *testing.T) {
 				State:        WatchFrameWatching,
 				WatermarkRaw: opt.Some(rawWM1),
 				Watermark:    opt.Some(dec1),
-				ObservedAt:   t0.Add(time.Millisecond),
+				ObservedAt:   opt.Some(t0.Add(time.Millisecond)),
 			},
 		},
 		{
@@ -104,7 +104,7 @@ func TestWatchHistoryRoundTripAndTruncatedCrashPrefix(t *testing.T) {
 				State:        WatchFrameChanged,
 				WatermarkRaw: opt.Some(rawWM2),
 				Watermark:    opt.Some(dec2),
-				ObservedAt:   t0.Add(2 * time.Millisecond),
+				ObservedAt:   opt.Some(t0.Add(2 * time.Millisecond)),
 			},
 		},
 		{
@@ -115,7 +115,7 @@ func TestWatchHistoryRoundTripAndTruncatedCrashPrefix(t *testing.T) {
 				Worker:   0,
 				Outcome:  OK,
 				Metadata: map[string]string{"note": "done"},
-				EndedAt:  t0.Add(3 * time.Millisecond),
+				EndedAt:  opt.Some(t0.Add(3 * time.Millisecond)),
 			},
 		},
 		{
@@ -130,9 +130,11 @@ func TestWatchHistoryRoundTripAndTruncatedCrashPrefix(t *testing.T) {
 				Tenant:          opt.Some(TenantRef{Type: "public.tk_string", ID: "t0"}),
 				SQL:             "SELECT id, qty FROM items WHERE id = $p1",
 				Params:          []Value{Int64Value(1)},
+				PageSize:        opt.Some[uint32](10),
+				PageToken:       opt.Some("0"),
 				MinWatermarkRaw: rawWM2,
 				MinWatermark:    opt.Some(dec2),
-				SentAt:          t0.Add(4 * time.Millisecond),
+				SentAt:          opt.Some(t0.Add(4 * time.Millisecond)),
 			},
 		},
 		{
@@ -144,7 +146,7 @@ func TestWatchHistoryRoundTripAndTruncatedCrashPrefix(t *testing.T) {
 				Outcome: OK,
 				Columns: []string{"id", "qty"},
 				Rows:    [][]Value{{Int64Value(1), Int64Value(99)}},
-				EndedAt: t0.Add(5 * time.Millisecond),
+				EndedAt: opt.Some(t0.Add(5 * time.Millisecond)),
 			},
 		},
 	}

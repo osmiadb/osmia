@@ -221,7 +221,11 @@ func runWatchAttempt(
 	}
 	if gapOutcome != nil {
 		handle.Close()
-		return false, emitWatchChanged(ctx, sp, wreg, targetID, req, p1.surviving, gapOutcome, wReg)
+		pos, perr := advanceGapWatchPos(sp, wReg, p1.record.ReadsShared)
+		if perr != nil {
+			return false, perr
+		}
+		return false, emitWatchChanged(ctx, sp, wreg, targetID, req, p1.surviving, gapOutcome, pos)
 	}
 	if ev, woken := handle.TryWake(); woken {
 		handle.Close()
@@ -797,6 +801,53 @@ func emitWatchChanged(
 	}
 	wreg.RecordEvent(targetID, outcome)
 	return nil
+}
+
+// advanceGapWatchPos raises a gap-detected WatchPos to at least the currently
+// published storage View (and RefKV View when applicable) within the same
+// ShardMapEpoch, closing the window where CommitHistory/RefCommitHistory
+// already contain an applied entry before OnShardApplied/OnRefApplied updated
+// watchreg. Unapplied pending entries do not advance Views.
+func advanceGapWatchPos(sp *Processor, wReg WatchPos, readsShared bool) (WatchPos, error) {
+	pos := wReg
+	epochBefore := sp.router.ShardMapEpoch()
+	v, err := sp.storage.View()
+	if err != nil {
+		return WatchPos{}, snapshots.StateStopped()
+	}
+	vLSN := v.LSN()
+	vCat := ids.CatalogVersion(v.CatalogVersion())
+	if cerr := v.Close(); cerr != nil {
+		return WatchPos{}, cerr
+	}
+	sameEpoch := epochBefore == wReg.ShardMapEpoch && sp.router.ShardMapEpoch() == wReg.ShardMapEpoch
+	if sameEpoch {
+		pos.LSN = max(pos.LSN, vLSN)
+		pos.CatalogVersion = max(pos.CatalogVersion, vCat)
+	}
+	needRef := readsShared || pos.RefLSN.IsSome()
+	if ta, isTenant := sp.sharedRefs.TenantAccess(); isTenant && needRef {
+		rv, err := ta.Ref().View()
+		if err != nil {
+			return WatchPos{}, snapshots.StateStopped()
+		}
+		rLSN := rv.LSN()
+		rCat := ids.CatalogVersion(rv.CatalogVersion())
+		if cerr := rv.Close(); cerr != nil {
+			return WatchPos{}, cerr
+		}
+		if cur, ok := pos.RefLSN.Get(); ok {
+			pos.RefLSN = opt.Some(max(cur, rLSN))
+		} else {
+			pos.RefLSN = opt.Some(rLSN)
+		}
+		pos.CatalogVersion = max(pos.CatalogVersion, rCat)
+	} else if !isTenant && sameEpoch {
+		if cur, ok := pos.RefLSN.Get(); ok {
+			pos.RefLSN = opt.Some(max(cur, vLSN))
+		}
+	}
+	return pos, nil
 }
 
 func encodeWatchPos(r ShardRouter, tn tenant.Key, pos WatchPos) (string, error) {

@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/testkit/testport"
+	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
+	"github.com/osmiadb/osmia/test/harness/check/watchcheck"
 )
 
 func TestWatchRun(t *testing.T) {
@@ -22,9 +24,21 @@ func TestWatchRun(t *testing.T) {
 	if len(res.Violations) != 0 {
 		t.Fatalf("TestWatchRun violations = %+v", res.Violations)
 	}
+	requiredOracle := []string{
+		watchcheck.SceneCausalReadChecked,
+		watchcheck.SceneKillWatchChecked,
+		fencecheck.SceneFenceEvictedWatch,
+	}
+	for _, sc := range requiredOracle {
+		if res.Scenes[sc] == 0 {
+			t.Errorf("expected oracle scene %q > 0, got %+v", sc, res.Scenes)
+		}
+	}
 	if testport.Enabled {
-		if res.Scenes == nil {
-			t.Fatal("expected scenes map to be initialized")
+		for _, sc := range []string{testport.WatchShardApplied, testport.WatchRefApplied} {
+			if res.Scenes[sc] == 0 {
+				t.Errorf("expected child testport scene %q > 0, got %+v", sc, res.Scenes)
+			}
 		}
 	}
 }

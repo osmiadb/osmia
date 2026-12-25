@@ -38,6 +38,7 @@ type WatchQuerySpec struct {
 	Kind           WatchSpecKind
 	Tag            string
 	Protocol       history.WatchProtocol
+	TenantType     string
 	Tenant         opt.Val[string]
 	SQL            string
 	Params         []history.Value
@@ -52,6 +53,7 @@ type WatchQuerySpec struct {
 // deterministic defaults.
 type WatchLoadConfig struct {
 	Seed          uint64
+	TenantType    string
 	Tenants       []string
 	TenantTable   string
 	GlobalTable   string
@@ -59,17 +61,20 @@ type WatchLoadConfig struct {
 	LinkRootTable string
 	Stream        string
 	Consumer      string
-	Schedule      string
 	TargetWatchID string
 }
 
 // NewWatchLoad generates a deterministic suite of watchable query specs
 // covering Tenant & Global tables, multi-hop LINK traversal, SHARED joins,
 // subqueries, LIMIT + page_size/page_token pagination, ORDER BY SWITCH,
-// FROM <stream>, FROM scheduled_events(...), FROM dead_letters(<consumer>),
-// 2-item FROM <base>, unnest(...), KILL WATCH, and auth/fence/schema-change
-// (DROP+recreate and RENAME) scenarios.
+// FROM <stream>, FROM scheduled_events(<stream|queue>), FROM
+// dead_letters(<consumer>), 2-item FROM <base>, unnest(...), KILL WATCH, and
+// auth/fence/schema-change (DROP+recreate and RENAME) scenarios.
 func NewWatchLoad(cfg WatchLoadConfig) []WatchQuerySpec {
+	tenantType := cfg.TenantType
+	if tenantType == "" {
+		tenantType = "tk_string"
+	}
 	tenants := cfg.Tenants
 	if len(tenants) == 0 {
 		tenants = []string{"t0", "t1"}
@@ -98,10 +103,6 @@ func NewWatchLoad(cfg WatchLoadConfig) []WatchQuerySpec {
 	if consumer == "" {
 		consumer = "w_consumer"
 	}
-	schedule := cfg.Schedule
-	if schedule == "" {
-		schedule = "w_sched"
-	}
 	killID := cfg.TargetWatchID
 	if killID == "" {
 		killID = "019512ef-0000-7000-a000-000000000001"
@@ -122,93 +123,105 @@ func NewWatchLoad(cfg WatchLoadConfig) []WatchQuerySpec {
 	if rng.IntN(2) == 1 {
 		switchLabel = "by_qty"
 	}
-	limitN := int64(2 + rng.IntN(4))
 	pageSz := uint32(1 + rng.IntN(3))
 
 	return []WatchQuerySpec{
 		{
-			Kind:     WatchSpecTenantTable,
-			Tag:      "m34.watch.tenant_table",
-			Protocol: pickProto(0),
-			Tenant:   opt.Some(tn0),
-			SQL:      fmt.Sprintf("SELECT id, qty FROM %s WHERE id >= $p1 ORDER BY id", tTbl),
-			Params:   []history.Value{history.Int64Value(1)},
+			Kind:       WatchSpecTenantTable,
+			Tag:        "m34.watch.tenant_table",
+			Protocol:   pickProto(0),
+			TenantType: tenantType,
+			Tenant:     opt.Some(tn0),
+			SQL:        fmt.Sprintf("SELECT id, qty FROM %s WHERE id >= $p1 ORDER BY id", tTbl),
+			Params:     []history.Value{history.Int64Value(1)},
 		},
 		{
-			Kind:     WatchSpecGlobalTable,
-			Tag:      "m34.watch.global_table",
-			Protocol: pickProto(1),
-			SQL:      fmt.Sprintf("SELECT id, val FROM %s ORDER BY id", gTbl),
+			Kind:       WatchSpecGlobalTable,
+			Tag:        "m34.watch.global_table",
+			Protocol:   pickProto(1),
+			TenantType: tenantType,
+			SQL:        fmt.Sprintf("SELECT id, val FROM %s ORDER BY id", gTbl),
 		},
 		{
-			Kind:     WatchSpecMultiHopLink,
-			Tag:      "m34.watch.multihop_link",
-			Protocol: pickProto(2),
-			Tenant:   opt.Some(tn0),
-			SQL:      fmt.Sprintf("SELECT o.id, o.customer.tier.name FROM %s AS o ORDER BY o.id", linkTbl),
+			Kind:       WatchSpecMultiHopLink,
+			Tag:        "m34.watch.multihop_link",
+			Protocol:   pickProto(2),
+			TenantType: tenantType,
+			Tenant:     opt.Some(tn0),
+			SQL:        fmt.Sprintf("SELECT o.id, o.customer.tier.name FROM %s AS o ORDER BY o.id", linkTbl),
 		},
 		{
-			Kind:     WatchSpecSharedJoin,
-			Tag:      "m34.watch.shared_join",
-			Protocol: pickProto(3),
-			Tenant:   opt.Some(tn1),
-			SQL:      fmt.Sprintf("SELECT i.id, i.plan.lim FROM %s AS i WHERE i.plan_id IN (SELECT id FROM %s) ORDER BY i.id", tTbl, sTbl),
+			Kind:       WatchSpecSharedJoin,
+			Tag:        "m34.watch.shared_join",
+			Protocol:   pickProto(3),
+			TenantType: tenantType,
+			Tenant:     opt.Some(tn1),
+			SQL:        fmt.Sprintf("SELECT i.id, i.plan.lim FROM %s AS i WHERE i.plan_id IN (SELECT id FROM %s) ORDER BY i.id", tTbl, sTbl),
 		},
 		{
-			Kind:     WatchSpecSubquery,
-			Tag:      "m34.watch.subquery",
-			Protocol: pickProto(4),
-			Tenant:   opt.Some(tn0),
-			SQL:      fmt.Sprintf("SELECT id, qty FROM %s WHERE id IN (SELECT id FROM %s WHERE qty > $p1) ORDER BY id", tTbl, tTbl),
-			Params:   []history.Value{history.Int64Value(0)},
+			Kind:       WatchSpecSubquery,
+			Tag:        "m34.watch.subquery",
+			Protocol:   pickProto(4),
+			TenantType: tenantType,
+			Tenant:     opt.Some(tn0),
+			SQL:        fmt.Sprintf("SELECT id, qty FROM %s WHERE id IN (SELECT id FROM %s WHERE qty > $p1) ORDER BY id", tTbl, tTbl),
+			Params:     []history.Value{history.Int64Value(0)},
 		},
 		{
-			Kind:     WatchSpecLimitPage,
-			Tag:      "m34.watch.limit_page",
-			Protocol: pickProto(5),
-			Tenant:   opt.Some(tn0),
-			SQL:      fmt.Sprintf("SELECT id, qty FROM %s ORDER BY id LIMIT %d", tTbl, limitN),
-			PageSize: opt.Some(pageSz),
+			Kind:       WatchSpecLimitPage,
+			Tag:        "m34.watch.limit_page",
+			Protocol:   pickProto(5),
+			TenantType: tenantType,
+			Tenant:     opt.Some(tn0),
+			SQL:        fmt.Sprintf("SELECT id, qty FROM %s ORDER BY id", tTbl),
+			PageSize:   opt.Some(pageSz),
 		},
 		{
-			Kind:     WatchSpecOrderBySwitch,
-			Tag:      "m34.watch.order_by_switch",
-			Protocol: pickProto(6),
-			Tenant:   opt.Some(tn1),
-			SQL:      fmt.Sprintf("SELECT id, qty FROM %s ORDER BY SWITCH $p1 DEFAULT 'by_id' WHEN 'by_id' THEN id ASC WHEN 'by_qty' THEN qty DESC, id ASC END", tTbl),
-			Params:   []history.Value{history.StringValue(switchLabel)},
+			Kind:       WatchSpecOrderBySwitch,
+			Tag:        "m34.watch.order_by_switch",
+			Protocol:   pickProto(6),
+			TenantType: tenantType,
+			Tenant:     opt.Some(tn1),
+			SQL:        fmt.Sprintf("SELECT id, qty FROM %s ORDER BY SWITCH $p1 DEFAULT 'by_id' WHEN 'by_id' THEN id ASC WHEN 'by_qty' THEN qty DESC, id ASC END", tTbl),
+			Params:     []history.Value{history.StringValue(switchLabel)},
 		},
 		{
-			Kind:     WatchSpecStream,
-			Tag:      "m34.watch.stream",
-			Protocol: pickProto(7),
-			Tenant:   opt.Some(tn0),
-			SQL:      fmt.Sprintf("SELECT _event_id, _seq, _emitted_at, type, payload FROM %s ORDER BY _seq ASC", stream),
+			Kind:       WatchSpecStream,
+			Tag:        "m34.watch.stream",
+			Protocol:   pickProto(7),
+			TenantType: tenantType,
+			Tenant:     opt.Some(tn0),
+			SQL:        fmt.Sprintf("SELECT _event_id, _seq, _emitted_at, type, payload FROM %s ORDER BY _seq ASC", stream),
 		},
 		{
-			Kind:     WatchSpecScheduledEvents,
-			Tag:      "m34.watch.scheduled_events",
-			Protocol: pickProto(8),
-			SQL:      fmt.Sprintf("SELECT _event_id, _seq, _visible_at FROM scheduled_events(%s) ORDER BY _visible_at ASC, _event_id ASC", schedule),
+			Kind:       WatchSpecScheduledEvents,
+			Tag:        "m34.watch.scheduled_events",
+			Protocol:   pickProto(8),
+			TenantType: tenantType,
+			Tenant:     opt.Some(tn0),
+			SQL:        fmt.Sprintf("SELECT _event_id, _seq, _visible_at FROM scheduled_events(%s) ORDER BY _visible_at ASC, _event_id ASC", stream),
 		},
 		{
-			Kind:     WatchSpecDeadLetters,
-			Tag:      "m34.watch.dead_letters",
-			Protocol: pickProto(9),
-			Tenant:   opt.Some(tn0),
-			SQL:      fmt.Sprintf("SELECT _event_id, _seq, _dead_lettered_at, type FROM dead_letters(%s) ORDER BY _seq ASC", consumer),
+			Kind:       WatchSpecDeadLetters,
+			Tag:        "m34.watch.dead_letters",
+			Protocol:   pickProto(9),
+			TenantType: tenantType,
+			Tenant:     opt.Some(tn0),
+			SQL:        fmt.Sprintf("SELECT _event_id, _seq, _dead_lettered_at, type FROM dead_letters(%s) ORDER BY _seq ASC", consumer),
 		},
 		{
-			Kind:     WatchSpecBaseUnnest,
-			Tag:      "m34.watch.base_unnest",
-			Protocol: pickProto(10),
-			Tenant:   opt.Some(tn0),
-			SQL:      fmt.Sprintf("SELECT i.id, x FROM %s AS i, unnest(i.tags) AS x ORDER BY i.id, x", tTbl),
+			Kind:       WatchSpecBaseUnnest,
+			Tag:        "m34.watch.base_unnest",
+			Protocol:   pickProto(10),
+			TenantType: tenantType,
+			Tenant:     opt.Some(tn0),
+			SQL:        fmt.Sprintf("SELECT i.id, x FROM %s AS i, unnest(i.tags) AS x ORDER BY i.id, x", tTbl),
 		},
 		{
 			Kind:           WatchSpecKillWatch,
 			Tag:            "m34.watch.kill_watch",
 			Protocol:       pickProto(11),
+			TenantType:     tenantType,
 			SQL:            fmt.Sprintf("KILL WATCH '%s'", killID),
 			KillTargetUUID: opt.Some(killID),
 			ExpectReason:   opt.Some("QUERY_KILLED"),
@@ -217,6 +230,7 @@ func NewWatchLoad(cfg WatchLoadConfig) []WatchQuerySpec {
 			Kind:         WatchSpecAuthRevoke,
 			Tag:          "m34.watch.auth_revoke",
 			Protocol:     pickProto(12),
+			TenantType:   tenantType,
 			Tenant:       opt.Some(tn0),
 			SQL:          fmt.Sprintf("SELECT id, qty FROM %s ORDER BY id", tTbl),
 			DDLSteps:     []string{fmt.Sprintf("REVOKE SELECT ON TABLE public.%s FROM watcher_role", tTbl)},
@@ -226,29 +240,32 @@ func NewWatchLoad(cfg WatchLoadConfig) []WatchQuerySpec {
 			Kind:         WatchSpecFenceChange,
 			Tag:          "m34.watch.fence_change",
 			Protocol:     pickProto(13),
+			TenantType:   tenantType,
 			Tenant:       opt.Some(tn0),
 			SQL:          fmt.Sprintf("SELECT id, qty FROM %s ORDER BY id", tTbl),
 			DDLSteps:     []string{"FENCE TENANT"},
 			ExpectReason: opt.Some("TENANT_FENCED"),
 		},
 		{
-			Kind:     WatchSpecDropRecreate,
-			Tag:      "m34.watch.drop_recreate",
-			Protocol: pickProto(14),
-			Tenant:   opt.Some(tn0),
-			SQL:      fmt.Sprintf("SELECT id, qty FROM %s ORDER BY id", tTbl),
+			Kind:       WatchSpecDropRecreate,
+			Tag:        "m34.watch.drop_recreate",
+			Protocol:   pickProto(14),
+			TenantType: tenantType,
+			Tenant:     opt.Some(tn0),
+			SQL:        fmt.Sprintf("SELECT id, qty FROM %s ORDER BY id", tTbl),
 			DDLSteps: []string{
 				fmt.Sprintf("DROP TABLE %s", tTbl),
-				fmt.Sprintf("CREATE TABLE %s (tn tk_string, id INT64, qty INT64, PRIMARY KEY (id)) TENANT KEY (tn)", tTbl),
+				fmt.Sprintf("CREATE TABLE %s (tn %s, id INT64, qty INT64, plan_id INT64, tags Array(STRING), PRIMARY KEY (id), LINK plan (plan_id) TO %s) TENANT KEY (tn)", tTbl, tenantType, sTbl),
 			},
 		},
 		{
-			Kind:     WatchSpecRename,
-			Tag:      "m34.watch.rename",
-			Protocol: pickProto(15),
-			Tenant:   opt.Some(tn0),
-			SQL:      fmt.Sprintf("SELECT id, qty FROM %s ORDER BY id", tTbl),
-			DDLSteps: []string{fmt.Sprintf("ALTER TABLE %s RENAME TO %s_renamed", tTbl, tTbl)},
+			Kind:       WatchSpecRename,
+			Tag:        "m34.watch.rename",
+			Protocol:   pickProto(15),
+			TenantType: tenantType,
+			Tenant:     opt.Some(tn0),
+			SQL:        fmt.Sprintf("SELECT id, qty FROM %s ORDER BY id", tTbl),
+			DDLSteps:   []string{fmt.Sprintf("ALTER TABLE %s RENAME TO %s_renamed", tTbl, tTbl)},
 		},
 	}
 }
@@ -258,7 +275,11 @@ func NewWatchLoad(cfg WatchLoadConfig) []WatchQuerySpec {
 func WatchInvokeOf(watchID, worker int, spec WatchQuerySpec, afterRaw opt.Val[string], afterDec opt.Val[history.DecodedWatermark]) history.WatchInvokeRecord {
 	var tenantRef opt.Val[history.TenantRef]
 	if tn, ok := spec.Tenant.Get(); ok {
-		tenantRef = opt.Some(history.TenantRef{Type: "public.tk_string", ID: tn})
+		tt := spec.TenantType
+		if tt == "" {
+			tt = "tk_string"
+		}
+		tenantRef = opt.Some(history.TenantRef{Type: "public." + tt, ID: tn})
 	}
 	return history.WatchInvokeRecord{
 		WatchID:           watchID,

@@ -136,7 +136,7 @@ type WatchInvokeRecord struct {
 	PageToken         opt.Val[string]           `json:"page_token,omitzero"`
 	AfterWatermarkRaw opt.Val[string]           `json:"after_watermark_raw,omitzero"`
 	AfterWatermark    opt.Val[DecodedWatermark] `json:"after_watermark,omitzero"`
-	SentAt            time.Time                 `json:"sent_at,omitzero"`
+	SentAt            opt.Val[time.Time]        `json:"sent_at,omitzero"`
 }
 
 func (k WatchInvokeRecord) acceptWatch(v watchRecordVisitor) { v.invoke(k) }
@@ -150,21 +150,21 @@ type WatchFrameRecord struct {
 	State        WatchFrameState           `json:"state"`
 	WatermarkRaw opt.Val[string]           `json:"watermark_raw,omitzero"`
 	Watermark    opt.Val[DecodedWatermark] `json:"watermark,omitzero"`
-	ObservedAt   time.Time                 `json:"observed_at,omitzero"`
+	ObservedAt   opt.Val[time.Time]        `json:"observed_at,omitzero"`
 }
 
 func (k WatchFrameRecord) acceptWatch(v watchRecordVisitor) { v.frame(k) }
 
 // WatchEndRecord records the terminal outcome of a Watch stream.
 type WatchEndRecord struct {
-	WatchID  int               `json:"watch_id"`
-	Worker   int               `json:"worker"`
-	Outcome  Outcome           `json:"outcome"`
-	Code     opt.Val[string]   `json:"code,omitzero"`
-	Reason   opt.Val[string]   `json:"reason,omitzero"`
-	Metadata map[string]string `json:"metadata,omitempty"`
-	Error    opt.Val[string]   `json:"error,omitzero"`
-	EndedAt  time.Time         `json:"ended_at,omitzero"`
+	WatchID  int                `json:"watch_id"`
+	Worker   int                `json:"worker"`
+	Outcome  Outcome            `json:"outcome"`
+	Code     opt.Val[string]    `json:"code,omitzero"`
+	Reason   opt.Val[string]    `json:"reason,omitzero"`
+	Metadata map[string]string  `json:"metadata,omitempty"`
+	Error    opt.Val[string]    `json:"error,omitzero"`
+	EndedAt  opt.Val[time.Time] `json:"ended_at,omitzero"`
 }
 
 func (k WatchEndRecord) acceptWatch(v watchRecordVisitor) { v.end(k) }
@@ -183,9 +183,11 @@ type WatermarkReadRecord struct {
 	FenceTokenRef   opt.Val[string]           `json:"fence_token_ref,omitzero"`
 	SQL             string                    `json:"sql"`
 	Params          []Value                   `json:"params,omitempty"`
+	PageSize        opt.Val[uint32]           `json:"page_size,omitzero"`
+	PageToken       opt.Val[string]           `json:"page_token,omitzero"`
 	MinWatermarkRaw string                    `json:"min_watermark_raw"`
 	MinWatermark    opt.Val[DecodedWatermark] `json:"min_watermark,omitzero"`
-	SentAt          time.Time                 `json:"sent_at,omitzero"`
+	SentAt          opt.Val[time.Time]        `json:"sent_at,omitzero"`
 }
 
 func (k WatermarkReadRecord) acceptWatch(v watchRecordVisitor) { v.read(k) }
@@ -193,16 +195,16 @@ func (k WatermarkReadRecord) acceptWatch(v watchRecordVisitor) { v.read(k) }
 // WatermarkReadEndRecord records the wire outcome and rows returned by a causal
 // min_watermark follow-up read.
 type WatermarkReadEndRecord struct {
-	ReadID   int               `json:"read_id"`
-	Worker   int               `json:"worker"`
-	Outcome  Outcome           `json:"outcome"`
-	Columns  []string          `json:"columns,omitempty"`
-	Rows     [][]Value         `json:"rows,omitempty"`
-	Code     opt.Val[string]   `json:"code,omitzero"`
-	Reason   opt.Val[string]   `json:"reason,omitzero"`
-	Metadata map[string]string `json:"metadata,omitempty"`
-	Error    opt.Val[string]   `json:"error,omitzero"`
-	EndedAt  time.Time         `json:"ended_at,omitzero"`
+	ReadID   int                `json:"read_id"`
+	Worker   int                `json:"worker"`
+	Outcome  Outcome            `json:"outcome"`
+	Columns  []string           `json:"columns,omitempty"`
+	Rows     [][]Value          `json:"rows,omitempty"`
+	Code     opt.Val[string]    `json:"code,omitzero"`
+	Reason   opt.Val[string]    `json:"reason,omitzero"`
+	Metadata map[string]string  `json:"metadata,omitempty"`
+	Error    opt.Val[string]    `json:"error,omitzero"`
+	EndedAt  opt.Val[time.Time] `json:"ended_at,omitzero"`
 }
 
 func (k WatermarkReadEndRecord) acceptWatch(v watchRecordVisitor) { v.readEnd(k) }

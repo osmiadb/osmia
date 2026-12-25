@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -19,464 +18,14 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
-	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
-	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
-// TimelinePoint captures one raw committed WAL entry on a shard BEFORE
-// BuildEpochCommits filters catalog-sync entries.
-type TimelinePoint struct {
-	ShardID           ids.ShardID
-	LSN               logentry.LSN
-	CatalogVersion    ids.CatalogVersion
-	ShardMapEpoch     ids.ShardMapEpoch
-	RefLSN            logentry.LSN
-	LeaderTime        time.Time
-	CatalogChanged    bool
-	NonResultOnly     bool
-	HasStreamMutation bool
-	HasDLQMutation    bool
-	CleanupRanges     []logentry.TableDeleteRange
-	Mutations         []logentry.Mutation
-	TouchedObjects    map[ids.ObjectID]bool
-	TouchedNames      map[string]bool
-	TouchedKeys       map[string]bool
-	kvAfter           map[string][]byte
-	namesAfter        map[string]ids.ObjectID
-	descsAfter        map[ids.ObjectID]catalog.Descriptor
-}
-
-// RawTimeline holds per-shard raw committed entries ordered by LSN together
-// with the reconstructed RefKV projection timeline from the Global Shard.
-type RawTimeline struct {
-	ByShard map[ids.ShardID][]TimelinePoint
-	Ref     []TimelinePoint
-}
-
-// BuildRawTimeline decodes raw per-shard committed FrameEntry values directly
-// before BuildEpochCommits filters catalog-sync entries, reconstructing exact
-// local shard and RefKV visibility points.
-func BuildRawTimeline(frames []commitlog.FrameEntry, initialEpoch ids.ShardMapEpoch) (*RawTimeline, error) {
-	grouped := make(map[ids.ShardID][]commitlog.FrameEntry)
-	for _, fe := range frames {
-		grouped[fe.ShardID] = append(grouped[fe.ShardID], fe)
-	}
-	tl := &RawTimeline{
-		ByShard: make(map[ids.ShardID][]TimelinePoint, len(grouped)),
-	}
-	epoch := initialEpoch
-	for _, sid := range slices.Sorted(maps.Keys(grouped)) {
-		sframes := slices.Clone(grouped[sid])
-		slices.SortFunc(sframes, func(a, b commitlog.FrameEntry) int {
-			return cmp.Compare(a.LSN, b.LSN)
-		})
-		kv := map[string][]byte{}
-		names := map[string]ids.ObjectID{}
-		descs := map[ids.ObjectID]catalog.Descriptor{}
-		var prevCatVer ids.CatalogVersion
-		pts := make([]TimelinePoint, 0, len(sframes))
-		for _, fe := range sframes {
-			entry, err := logentry.DecodeEntry(fe.LSN, fe.Data)
-			if err != nil {
-				return nil, fmt.Errorf("decode raw frame on shard %q at LSN %d: %w", fe.ShardID, fe.LSN, err)
-			}
-			catVer := ids.CatalogVersion(entry.CatalogVersion)
-			if fe.ShardID == shardmap.MetaID && slices.ContainsFunc(entry.Mutations, logentry.ChangesCatalog) {
-				catVer = ids.CatalogVersion(fe.LSN)
-			} else if catVer < prevCatVer {
-				catVer = prevCatVer
-			}
-			prevCatVer = catVer
-
-			pt := TimelinePoint{
-				ShardID:        fe.ShardID,
-				LSN:            fe.LSN,
-				CatalogVersion: catVer,
-				ShardMapEpoch:  epoch,
-				LeaderTime:     entry.LeaderTime,
-				NonResultOnly:  len(entry.Mutations) > 0,
-				Mutations:      entry.Mutations,
-				TouchedObjects: map[ids.ObjectID]bool{},
-				TouchedNames:   map[string]bool{},
-				TouchedKeys:    map[string]bool{},
-			}
-			if fe.ShardID == shardmap.GlobalID {
-				pt.RefLSN = fe.LSN
-			}
-			for _, m := range entry.Mutations {
-				switch mut := m.(type) {
-				case logentry.TablePut:
-					if isNonResultKind(mut.Key) {
-						continue
-					}
-					pt.NonResultOnly = false
-					pt.TouchedKeys[string(mut.Key)] = true
-					kv[string(mut.Key)] = bytes.Clone(mut.Value)
-					recordCatalogMutation(&pt, mut.Key, mut.Value, false, names, descs)
-					recordDataMutation(&pt, mut.Key)
-					if sm, ok := tryDecodeShardMap(mut.Key, mut.Value); ok {
-						epoch = sm.Epoch
-						pt.ShardMapEpoch = epoch
-					}
-				case logentry.TableDelete:
-					if isNonResultKind(mut.Key) {
-						continue
-					}
-					pt.NonResultOnly = false
-					pt.TouchedKeys[string(mut.Key)] = true
-					delete(kv, string(mut.Key))
-					recordCatalogMutation(&pt, mut.Key, nil, true, names, descs)
-					recordDataMutation(&pt, mut.Key)
-				case logentry.TableDeleteRange:
-					if isNonResultRange(mut.Lower, mut.Upper) {
-						continue
-					}
-					pt.NonResultOnly = false
-					pt.CleanupRanges = append(pt.CleanupRanges, mut)
-					applyDeleteRange(kv, mut.Lower, mut.Upper, &pt, names, descs)
-					if overlapsKeyKind(mut.Lower, mut.Upper, keys.Descriptor) || overlapsKeyKind(mut.Lower, mut.Upper, keys.Name) {
-						pt.CatalogChanged = true
-					}
-					if overlapsKeyKind(mut.Lower, mut.Upper, keys.StreamEvent) {
-						pt.HasStreamMutation = true
-					}
-					if overlapsKeyKind(mut.Lower, mut.Upper, keys.ConsumerState) {
-						pt.HasDLQMutation = true
-					}
-				case logentry.StreamAppend, logentry.StreamDelete:
-					pt.NonResultOnly = false
-					pt.HasStreamMutation = true
-				}
-			}
-			pt.kvAfter = cloneKV(kv)
-			pt.namesAfter = maps.Clone(names)
-			pt.descsAfter = maps.Clone(descs)
-			pts = append(pts, pt)
-		}
-		tl.ByShard[sid] = pts
-		if sid == shardmap.GlobalID {
-			tl.Ref = pts
-		}
-	}
-	return tl, nil
-}
-
-// PointAt returns the latest TimelinePoint on shardID with LSN <= lsn.
-func (tl *RawTimeline) PointAt(shardID ids.ShardID, lsn logentry.LSN) (TimelinePoint, bool) {
-	pts := tl.ByShard[shardID]
-	var out TimelinePoint
-	found := false
-	for _, pt := range pts {
-		if pt.LSN > lsn {
-			break
-		}
-		out = pt
-		found = true
-	}
-	return out, found
-}
-
-// RefPointAt returns the latest Global Shard TimelinePoint with LSN <= refLSN.
-func (tl *RawTimeline) RefPointAt(refLSN logentry.LSN) (TimelinePoint, bool) {
-	var out TimelinePoint
-	found := false
-	for _, pt := range tl.Ref {
-		if pt.LSN > refLSN {
-			break
-		}
-		out = pt
-		found = true
-	}
-	return out, found
-}
-
-// PointsBetween returns all TimelinePoints on shardID with from < LSN <= to.
-func (tl *RawTimeline) PointsBetween(shardID ids.ShardID, from, to logentry.LSN) []TimelinePoint {
-	var out []TimelinePoint
-	for _, pt := range tl.ByShard[shardID] {
-		if pt.LSN <= from {
-			continue
-		}
-		if pt.LSN > to {
-			break
-		}
-		out = append(out, pt)
-	}
-	return out
-}
-
-// RefPointsBetween returns all Global Shard TimelinePoints with from < LSN <= to.
-func (tl *RawTimeline) RefPointsBetween(from, to logentry.LSN) []TimelinePoint {
-	var out []TimelinePoint
-	for _, pt := range tl.Ref {
-		if pt.LSN <= from {
-			continue
-		}
-		if pt.LSN > to {
-			break
-		}
-		out = append(out, pt)
-	}
-	return out
-}
-
-// keyKindClass classifies every key kind in defs/keys exhaustively via
-// keys.NewTable so adding a new key kind fails to compile until classified.
-type keyKindClass uint8
-
-const (
-	keyKindData keyKindClass = iota
-	keyKindNonResult
-	keyKindDescriptor
-	keyKindName
-	keyKindStream
-	keyKindConsumer
-)
-
-var keyClasses = keys.NewTable(keys.Cases[keyKindClass]{
-	TableRow:          keyKindData,
-	IndexEntry:        keyKindData,
-	UniqueEntry:       keyKindData,
-	AutoIncrement:     keyKindData,
-	IdempotencyKey:    keyKindData,
-	Job:               keyKindData,
-	StatementStats:    keyKindNonResult,
-	Descriptor:        keyKindDescriptor,
-	Name:              keyKindName,
-	IdCounter:         keyKindData,
-	ConsumerState:     keyKindConsumer,
-	Role:              keyKindData,
-	Grant:             keyKindData,
-	Token:             keyKindData,
-	Issuer:            keyKindData,
-	TokenHash:         keyKindData,
-	ClusterState:      keyKindData,
-	StreamEnd:         keyKindData,
-	ColumnarPart:      keyKindData,
-	ColumnarWatermark: keyKindData,
-	ShardMap:          keyKindData,
-	RowIdCounter:      keyKindData,
-	RowIdMap:          keyKindData,
-	ColumnarMark:      keyKindData,
-	StreamEvent:       keyKindStream,
-	StreamMeta:        keyKindData,
-	ScheduleState:     keyKindData,
-	TenantFence:       keyKindData,
-	OutboxMeta:        keyKindData,
-	OutboxPayload:     keyKindData,
-	InboxDedup:        keyKindData,
-	RetiredDedup:      keyKindData,
-	ControlState:      keyKindData,
-	DatabaseId:        keyKindData,
-	TenantStats:       keyKindNonResult,
-	CompletedEvent:    keyKindNonResult,
-	JobProgress:       keyKindNonResult,
-})
-
-var rowObjectIDKinds = keys.NewTable(keys.Cases[uint8]{
-	TableRow:          1,
-	IndexEntry:        2,
-	UniqueEntry:       2,
-	AutoIncrement:     0,
-	IdempotencyKey:    0,
-	Job:               0,
-	StatementStats:    0,
-	Descriptor:        0,
-	Name:              0,
-	IdCounter:         0,
-	ConsumerState:     0,
-	Role:              0,
-	Grant:             0,
-	Token:             0,
-	Issuer:            0,
-	TokenHash:         0,
-	ClusterState:      0,
-	StreamEnd:         0,
-	ColumnarPart:      0,
-	ColumnarWatermark: 0,
-	ShardMap:          0,
-	RowIdCounter:      0,
-	RowIdMap:          2,
-	ColumnarMark:      0,
-	StreamEvent:       0,
-	StreamMeta:        0,
-	ScheduleState:     0,
-	TenantFence:       0,
-	OutboxMeta:        0,
-	OutboxPayload:     0,
-	InboxDedup:        0,
-	RetiredDedup:      0,
-	ControlState:      0,
-	DatabaseId:        0,
-	TenantStats:       0,
-	CompletedEvent:    0,
-	JobProgress:       0,
-})
-
-func isNonResultKind(key []byte) bool {
-	k, ok := keys.KindOf(key)
-	return ok && keyClasses.Get(k) == keyKindNonResult
-}
-
-func isNonResultRange(lower, upper []byte) bool {
-	sawAny := false
-	for _, k := range keys.Kinds() {
-		if !overlapsKeyKind(lower, upper, k) {
-			continue
-		}
-		sawAny = true
-		if keyClasses.Get(k) != keyKindNonResult {
-			return false
-		}
-	}
-	return sawAny
-}
-
-func overlapsKeyKind(lower, upper []byte, k keys.Kind) bool {
-	return bytes.Compare(lower, k.End()) < 0 && (upper == nil || bytes.Compare(k.Tag(), upper) < 0)
-}
-
-func recordCatalogMutation(pt *TimelinePoint, key, val []byte, deleted bool, names map[string]ids.ObjectID, descs map[ids.ObjectID]catalog.Descriptor) {
-	k, ok := keys.KindOf(key)
-	if !ok {
-		return
-	}
-	cls := keyClasses.Get(k)
-	if cls == keyKindDescriptor {
-		pt.CatalogChanged = true
-		id, err := catalog.DecodeDescriptorKey(key)
-		if err != nil {
-			return
-		}
-		pt.TouchedObjects[id] = true
-		if deleted {
-			delete(descs, id)
-			return
-		}
-		if d, err := catalog.DecodeDescriptor(id, val); err == nil {
-			descs[id] = d
-		}
-		return
-	}
-	if cls == keyKindName {
-		pt.CatalogChanged = true
-		ns, name, err := catalog.DecodeNameKey(key)
-		if err != nil {
-			return
-		}
-		full := name
-		if ns != catalog.PublicID && ns != catalog.NoNamespace {
-			full = fmt.Sprintf("ns%d.%s", ns, name)
-		}
-		pt.TouchedNames[name] = true
-		pt.TouchedNames[full] = true
-		if oldID, had := names[full]; had {
-			pt.TouchedObjects[oldID] = true
-		}
-		if deleted {
-			delete(names, full)
-			return
-		}
-		if nt, err := catalog.DecodeNameTarget(val); err == nil {
-			names[full] = nt.ID
-			pt.TouchedObjects[nt.ID] = true
-		}
-	}
-}
-
-func recordDataMutation(pt *TimelinePoint, key []byte) {
-	k, ok := keys.KindOf(key)
-	if !ok {
-		return
-	}
-	if cls := keyClasses.Get(k); cls == keyKindStream {
-		if !streamkey.IsTenantStatsKey(key) {
-			pt.HasStreamMutation = true
-			if sid, _, _, err := streamkey.DecodeStreamEventPrefix(key); err == nil {
-				pt.TouchedObjects[sid] = true
-			}
-		}
-		return
-	} else if cls == keyKindConsumer {
-		if consumerkey.IsDeadLetterIndexKey(key) {
-			pt.HasDLQMutation = true
-			if cid, _, _, err := consumerkey.DecodeConsumerStatePrefix(key); err == nil {
-				pt.TouchedObjects[cid] = true
-			}
-		}
-		return
-	}
-	switch rowObjectIDKinds.Get(k) {
-	case 1:
-		if oid, _, _, err := tablekey.DecodeTableRowPrefix(key, 0); err == nil {
-			pt.TouchedObjects[oid] = true
-		}
-	case 2:
-		if oid, ok := decodeKeyencObjectID(key, k.Tag()); ok {
-			pt.TouchedObjects[oid] = true
-		}
-	}
-}
-
-func decodeKeyencObjectID(key, tag []byte) (ids.ObjectID, bool) {
-	if !bytes.HasPrefix(key, tag) || len(key) <= len(tag) {
-		return 0, false
-	}
-	src := key[len(tag):]
-	const maxOneByte = 0xf7
-	first := src[0]
-	if first <= maxOneByte {
-		return ids.ObjectID(first), first != 0
-	}
-	n := int(first - maxOneByte)
-	if len(src)-1 < n || n > 8 {
-		return 0, false
-	}
-	var id uint64
-	for _, b := range src[1 : 1+n] {
-		id = (id << 8) | uint64(b)
-	}
-	return ids.ObjectID(id), id != 0
-}
-
-func applyDeleteRange(kv map[string][]byte, lower, upper []byte, pt *TimelinePoint, names map[string]ids.ObjectID, descs map[ids.ObjectID]catalog.Descriptor) {
-	for _, k := range slices.Sorted(maps.Keys(kv)) {
-		kb := []byte(k)
-		if bytes.Compare(kb, lower) < 0 {
-			continue
-		}
-		if upper != nil && bytes.Compare(kb, upper) >= 0 {
-			continue
-		}
-		pt.TouchedKeys[k] = true
-		recordCatalogMutation(pt, kb, nil, true, names, descs)
-		recordDataMutation(pt, kb)
-		delete(kv, k)
-	}
-}
-
-func tryDecodeShardMap(key, val []byte) (shardmap.Map, bool) {
-	if !bytes.Equal(key, keyspace.ShardMapKey()) {
-		return shardmap.Map{}, false
-	}
-	sm, err := shardmap.Unmarshal(val)
-	return sm, err == nil
-}
-
-func cloneKV(in map[string][]byte) map[string][]byte {
-	out := make(map[string][]byte, len(in))
-	for _, k := range slices.Sorted(maps.Keys(in)) {
-		out[k] = bytes.Clone(in[k])
-	}
-	return out
-}
-
-// EventRow represents one reconstructed stream or DLQ event visible at a
-// TimelinePoint.
 type EventRow struct {
 	EventID   [16]byte
 	Seq       ids.StreamSeq
@@ -505,6 +54,32 @@ func (pt TimelinePoint) VisibleStreamEvents(streamID ids.ObjectID, tn keyspace.T
 	}
 	slices.SortFunc(out, func(a, b EventRow) int {
 		if c := cmp.Compare(a.Seq, b.Seq); c != 0 {
+			return c
+		}
+		return bytes.Compare(a.EventID[:], b.EventID[:])
+	})
+	return out
+}
+
+// ScheduledStreamEvents returns pending scheduled events for (streamID, tenant)
+// reconstructed from raw-WAL scheduled stream_event keys at pt.
+func (pt TimelinePoint) ScheduledStreamEvents(streamID ids.ObjectID, tn keyspace.Tenant) []EventRow {
+	var out []EventRow
+	for _, k := range slices.Sorted(maps.Keys(pt.kvAfter)) {
+		v := pt.kvAfter[k]
+		kb := []byte(k)
+		sid, kt, visAt, seq, err := streamkey.DecodeStreamSchedByTimeKey(kb)
+		if err != nil || sid != streamID || kt != tn {
+			continue
+		}
+		evID, err := streamkey.DecodeStreamEventIDValue(v)
+		if err != nil {
+			continue
+		}
+		out = append(out, EventRow{EventID: evID, Seq: seq, VisibleAt: visAt, Tenant: kt})
+	}
+	slices.SortFunc(out, func(a, b EventRow) int {
+		if c := cmp.Compare(a.VisibleAt, b.VisibleAt); c != 0 {
 			return c
 		}
 		return bytes.Compare(a.EventID[:], b.EventID[:])
@@ -577,9 +152,9 @@ func UnnestRows(baseRows []map[string]history.Value, baseCol, arrayCol, outElemC
 	return out, nil
 }
 
-// EvalModelQuery evaluates a table, link, SHARED, subquery, ORDER BY SWITCH, or
-// scheduled_events() SELECT query via sqlmodel and explicitly fails on
-// sqlmodel.NotRunForm so unmodeled forms are never credited as semantic passes.
+// EvalModelQuery evaluates a table, link, SHARED, subquery, or ORDER BY SWITCH
+// SELECT query via sqlmodel and explicitly fails on sqlmodel.NotRunForm so
+// unmodeled forms are never credited as semantic passes.
 func EvalModelQuery(cat *sqlmodel.Catalog, state *sqlmodel.State, tenant string, layout sqlmodel.TenantLayout, sqlText string, params []history.Value, pageSize uint32, pageToken string) ([][]history.Value, error) {
 	parsed, perr := syntax.Parse(sqlText)
 	if perr != nil {
@@ -621,100 +196,606 @@ func EvalModelQuery(cat *sqlmodel.Catalog, state *sqlmodel.State, tenant string,
 	return res.Rows, nil
 }
 
-// QueryTargetRefs extracts table/stream/queue/consumer names referenced in a
-// SELECT statement so WT-2 can match raw-WAL mutations against watched objects.
-func QueryTargetRefs(sqlText string) ([]string, error) {
+type evalMode uint8
+
+const (
+	evalModeRows evalMode = iota + 1
+	evalModeEvents
+)
+
+type evalResult struct {
+	mode    evalMode
+	ordered bool
+	rows    [][]history.Value
+	events  []EventRow
+}
+
+var errNonPublicEval = errors.New("watchcheck: non-public namespace table evaluation is unsupported by sqlmodel")
+
+func evalResultsEqual(a, b evalResult) bool {
+	if a.mode != b.mode {
+		return false
+	}
+	if a.mode == evalModeEvents {
+		return slices.Equal(a.events, b.events)
+	}
+	if a.ordered {
+		if len(a.rows) != len(b.rows) {
+			return false
+		}
+		for i := range a.rows {
+			if history.RowText(a.rows[i]) != history.RowText(b.rows[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	return CompareSortedRows(a.rows, b.rows)
+}
+
+func mergedCatalogAt(tl *RawTimeline, sid ids.ShardID, atLSN logentry.LSN, refLSN opt.Val[logentry.LSN]) (pt TimelinePoint, hasPt bool, refPt TimelinePoint, hasRef bool) {
+	pt, hasPt = tl.PointAt(sid, atLSN)
+	if rLSN, ok := refLSN.Get(); ok {
+		refPt, hasRef = tl.PointAt(shardmap.GlobalID, rLSN)
+	} else if sid == shardmap.GlobalID {
+		refPt, hasRef = pt, hasPt
+	}
+	return pt, hasPt, refPt, hasRef
+}
+
+func buildEvalState(pt TimelinePoint, hasPt bool, refPt TimelinePoint, hasRef bool, layout sqlmodel.TenantLayout) (*sqlmodel.Catalog, *sqlmodel.State, error) {
+	cat := sqlmodel.NewCatalog(layout)
+	registerTables := func(p TimelinePoint, sharedOnly bool) error {
+		for _, qn := range slices.SortedFunc(maps.Keys(p.namesAfter), func(a, b QualifiedName) int {
+			if c := cmp.Compare(a.Namespace, b.Namespace); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Name, b.Name)
+		}) {
+			if qn.Namespace != catalog.PublicID {
+				continue
+			}
+			nt := p.namesAfter[qn]
+			if nt.Kind != catalog.KindTable {
+				continue
+			}
+			tbl, ok := p.descsAfter[nt.ID].(*catalog.Table)
+			if !ok {
+				continue
+			}
+			if sharedOnly && !tbl.Shared {
+				continue
+			}
+			if _, exists := cat.Table(qn.Name); exists {
+				continue
+			}
+			if err := cat.PutTable(qn.Name, tbl); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if hasPt {
+		if err := registerTables(pt, false); err != nil {
+			return nil, nil, err
+		}
+	}
+	if hasRef {
+		if err := registerTables(refPt, true); err != nil {
+			return nil, nil, err
+		}
+	}
+	st := sqlmodel.NewState(cat)
+	loadRows := func(p TimelinePoint, sharedOnly bool) error {
+		for _, k := range slices.Sorted(maps.Keys(p.kvAfter)) {
+			kb := []byte(k)
+			kind, ok := keys.KindOf(kb)
+			if !ok || kind != keys.TableRow {
+				continue
+			}
+			oid, _, _, err := tablekey.DecodeTableRowPrefix(kb, 0)
+			if err != nil {
+				continue
+			}
+			tbl, _, exists := cat.TableByID(oid)
+			if !exists {
+				continue
+			}
+			if sharedOnly != tbl.Shared {
+				continue
+			}
+			typed, err := codec.Table{TableRef: catalog.TableRef{Def: tbl}}.DecodeRow(kb, p.kvAfter[k])
+			if err != nil {
+				return fmt.Errorf("decode row of table %d: %w", tbl.ID, err)
+			}
+			vals := make([]history.Value, len(typed))
+			for i, v := range typed {
+				vals[i], err = sqlmodel.ValueOf(v, tbl.Columns[i].Type)
+				if err != nil {
+					return fmt.Errorf("convert column %q of table %d: %w", tbl.Columns[i].Name, tbl.ID, err)
+				}
+			}
+			if err := st.Put(tbl.ID, vals); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if hasPt {
+		if err := loadRows(pt, false); err != nil {
+			return nil, nil, err
+		}
+	}
+	if hasRef {
+		if err := loadRows(refPt, true); err != nil {
+			return nil, nil, err
+		}
+	}
+	return cat, st, nil
+}
+
+// EvalWatchQuery evaluates a Watch SELECT query at (sid, atLSN, refLSN) against
+// RawTimeline using VisibleStreamEvents, ScheduledStreamEvents,
+// DeadLetterEvents, UnnestRows, PageWindow, and sqlmodel.
+func EvalWatchQuery(
+	tl *RawTimeline,
+	sid ids.ShardID,
+	atLSN logentry.LSN,
+	refLSN opt.Val[logentry.LSN],
+	layout sqlmodel.TenantLayout,
+	tenantKey opt.Val[keyspace.Tenant],
+	tenantRef string,
+	sqlText string,
+	params []history.Value,
+	pageSize uint32,
+	pageToken string,
+	nowMicros opt.Val[ids.EpochMicros],
+) (evalResult, error) {
 	parsed, perr := syntax.Parse(sqlText)
 	if perr != nil {
-		return nil, perr
+		return evalResult{}, fmt.Errorf("parse query %q: %w", sqlText, perr)
 	}
 	q, ok := parsed.Statement.(*syntax.Query)
 	if !ok {
-		return nil, errors.New("watch query is not a SELECT statement")
+		return evalResult{}, errors.New("watch query is not a SELECT statement")
 	}
-	seen := map[string]bool{}
-	var walk func(*syntax.Query)
-	walk = func(cur *syntax.Query) {
-		for _, cte := range cur.With {
-			walk(cte.Query)
-		}
-		for _, sel := range cur.Selects {
-			if sel.From != nil {
-				collectFromRef(sel.From.First, seen)
-			}
-			if sel.Where != nil {
-				_ = checkcore.ExprQueries(sel.Where, func(sub *syntax.Query) error {
-					walk(sub)
-					return nil
-				})
-			}
-			for _, it := range sel.Items {
-				if it.Expr != nil {
-					_ = checkcore.ExprQueries(it.Expr, func(sub *syntax.Query) error {
-						walk(sub)
-						return nil
-					})
+	pt, hasPt, refPt, hasRef := mergedCatalogAt(tl, sid, atLSN, refLSN)
+	kt := keyspace.NoTenant()
+	if k, ok := tenantKey.Get(); ok {
+		kt = k
+	}
+	evalNow := ids.EpochMicrosOf(pt.LeaderTime)
+	if n, ok := nowMicros.Get(); ok {
+		evalNow = n
+	}
+	ordered := len(q.OrderBy) > 0 || q.OrderSwitch != nil
+	if len(q.Selects) == 1 && q.Selects[0].From != nil {
+		sel := q.Selects[0]
+		switch src := sel.From.First.(type) {
+		case *syntax.TableFunc:
+			if src.Name != nil && len(src.Args) > 0 {
+				fnName := strings.ToLower(src.Name.Name)
+				if fnName == "scheduled_events" || fnName == "dead_letters" {
+					objRef, ok := objectRefFromArg(src.Args[0])
+					if !ok {
+						return evalResult{}, fmt.Errorf("table function %s has invalid object argument", fnName)
+					}
+					nt, found := lookupNameTarget(pt, hasPt, refPt, hasRef, objRef)
+					if !found {
+						return evalResult{}, fmt.Errorf("object %s.%s not found at LSN %d", objRef.Schema, objRef.Name, atLSN)
+					}
+					var evs []EventRow
+					if fnName == "scheduled_events" {
+						evs = pt.ScheduledStreamEvents(nt.ID, kt)
+					} else {
+						evs = pt.DeadLetterEvents(nt.ID, kt)
+					}
+					win, _, err := PageWindow(evs, pageSize, pageToken)
+					if err != nil {
+						return evalResult{}, err
+					}
+					return evalResult{mode: evalModeEvents, ordered: ordered, events: win}, nil
 				}
 			}
-			if sel.Having != nil {
-				_ = checkcore.ExprQueries(sel.Having, func(sub *syntax.Query) error {
-					walk(sub)
-					return nil
-				})
+		case *syntax.TableName:
+			if hasPt && src.Name != nil && src.Name.Name != nil {
+				objRef := objectRefFromName(src.Name)
+				if objRef.Schema != catalog.PublicName {
+					if nt, found := lookupNameTarget(pt, hasPt, refPt, hasRef, objRef); found && (nt.Kind == catalog.KindStream || nt.Kind == catalog.KindQueue) {
+						evs := pt.VisibleStreamEvents(nt.ID, kt, evalNow)
+						win, _, err := PageWindow(evs, pageSize, pageToken)
+						if err != nil {
+							return evalResult{}, err
+						}
+						return evalResult{mode: evalModeEvents, ordered: ordered, events: win}, nil
+					}
+					return evalResult{}, errNonPublicEval
+				}
+				if nt, found := lookupNameTarget(pt, hasPt, refPt, hasRef, objRef); found && (nt.Kind == catalog.KindStream || nt.Kind == catalog.KindQueue) {
+					evs := pt.VisibleStreamEvents(nt.ID, kt, evalNow)
+					win, _, err := PageWindow(evs, pageSize, pageToken)
+					if err != nil {
+						return evalResult{}, err
+					}
+					return evalResult{mode: evalModeEvents, ordered: ordered, events: win}, nil
+				}
+				if sel.From.Unnest != nil && len(sel.From.Unnest.Args) > 0 {
+					return evalBaseUnnest(pt, hasPt, refPt, hasRef, layout, tenantRef, objRef, sel, ordered, pageSize, pageToken)
+				}
 			}
 		}
 	}
-	walk(q)
-	return slices.Sorted(maps.Keys(seen)), nil
+	cat, st, err := buildEvalState(pt, hasPt, refPt, hasRef, layout)
+	if err != nil {
+		return evalResult{}, err
+	}
+	rows, err := EvalModelQuery(cat, st, tenantRef, layout, sqlText, params, pageSize, pageToken)
+	if err != nil {
+		return evalResult{}, err
+	}
+	return evalResult{mode: evalModeRows, ordered: ordered, rows: rows}, nil
 }
 
-func collectFromRef(src syntax.TableRef, seen map[string]bool) {
-	switch s := src.(type) {
-	case *syntax.TableName:
-		if s.Name != nil && s.Name.Name != nil {
-			seen[s.Name.Name.Name] = true
+func evalBaseUnnest(
+	pt TimelinePoint, hasPt bool,
+	refPt TimelinePoint, hasRef bool,
+	layout sqlmodel.TenantLayout,
+	tenantRef string,
+	baseRef ObjectRef,
+	sel *syntax.Select,
+	ordered bool,
+	pageSize uint32,
+	pageToken string,
+) (evalResult, error) {
+	cat, st, err := buildEvalState(pt, hasPt, refPt, hasRef, layout)
+	if err != nil {
+		return evalResult{}, err
+	}
+	tbl, ok := cat.Table(baseRef.Name)
+	if !ok {
+		return evalResult{}, fmt.Errorf("base table %s not found for unnest evaluation", baseRef.Name)
+	}
+	rawRows, err := st.Rows(tbl.ID, tenantRef)
+	if err != nil {
+		return evalResult{}, err
+	}
+	baseMaps := make([]map[string]history.Value, len(rawRows))
+	for i, r := range rawRows {
+		m := make(map[string]history.Value, len(tbl.Columns))
+		for j, c := range tbl.Columns {
+			m[c.Name] = r.Values[j]
 		}
-	case *syntax.TableFunc:
-		if s.Name == nil {
+		baseMaps[i] = m
+	}
+	arrColRef, ok := sel.From.Unnest.Args[0].(*syntax.ColumnRef)
+	if !ok || len(arrColRef.Parts) == 0 {
+		return evalResult{}, errors.New("unnest argument is not a column reference")
+	}
+	arrCol := arrColRef.Parts[len(arrColRef.Parts)-1].Name
+	baseCol := tbl.Columns[0].Name
+	if len(sel.Items) > 0 {
+		if cr, ok := sel.Items[0].Expr.(*syntax.ColumnRef); ok && len(cr.Parts) > 0 {
+			baseCol = cr.Parts[len(cr.Parts)-1].Name
+		}
+	}
+	outElemCol := "unnest"
+	if sel.From.Unnest.Alias != nil {
+		outElemCol = sel.From.Unnest.Alias.Name
+	}
+	expanded, err := UnnestRows(baseMaps, baseCol, arrCol, outElemCol)
+	if err != nil {
+		return evalResult{}, err
+	}
+	rows := make([][]history.Value, len(expanded))
+	for i, m := range expanded {
+		rows[i] = []history.Value{m[baseCol], m[outElemCol]}
+	}
+	if ordered {
+		slices.SortFunc(rows, func(a, b []history.Value) int {
+			return cmp.Compare(history.RowText(a), history.RowText(b))
+		})
+	}
+	win, _, err := PageWindow(rows, pageSize, pageToken)
+	if err != nil {
+		return evalResult{}, err
+	}
+	return evalResult{mode: evalModeRows, ordered: ordered, rows: win}, nil
+}
+
+func objectRefFromName(on *syntax.ObjectName) ObjectRef {
+	schema := catalog.PublicName
+	if on.Schema != nil && on.Schema.Name != "" {
+		schema = on.Schema.Name
+	}
+	return ObjectRef{Schema: schema, Name: on.Name.Name}
+}
+
+func objectRefFromArg(arg syntax.Expr) (ObjectRef, bool) {
+	col, ok := arg.(*syntax.ColumnRef)
+	if !ok || len(col.Parts) == 0 || len(col.Parts) > 2 {
+		return ObjectRef{}, false
+	}
+	if len(col.Parts) == 2 {
+		return ObjectRef{Schema: col.Parts[0].Name, Name: col.Parts[1].Name}, true
+	}
+	return ObjectRef{Schema: catalog.PublicName, Name: col.Parts[0].Name}, true
+}
+
+func lookupNameTarget(pt TimelinePoint, hasPt bool, refPt TimelinePoint, hasRef bool, ref ObjectRef) (catalog.NameTarget, bool) {
+	lookupIn := func(p TimelinePoint) (catalog.NameTarget, bool) {
+		nsID, ok := p.nsIDs[ref.Schema]
+		if !ok {
+			if ref.Schema == catalog.PublicName {
+				nsID = catalog.PublicID
+			} else {
+				return catalog.NameTarget{}, false
+			}
+		}
+		nt, found := p.namesAfter[QualifiedName{Namespace: nsID, Name: ref.Name}]
+		return nt, found
+	}
+	if hasPt {
+		if nt, ok := lookupIn(pt); ok {
+			return nt, true
+		}
+	}
+	if hasRef {
+		return lookupIn(refPt)
+	}
+	return catalog.NameTarget{}, false
+}
+
+func lookupDescriptor(pt TimelinePoint, hasPt bool, refPt TimelinePoint, hasRef bool, id ids.ObjectID) (catalog.Descriptor, bool) {
+	if hasPt {
+		if d, ok := pt.descsAfter[id]; ok {
+			return d, true
+		}
+	}
+	if hasRef {
+		d, ok := refPt.descsAfter[id]
+		return d, ok
+	}
+	return nil, false
+}
+
+func lookupNSID(pt TimelinePoint, hasPt bool, refPt TimelinePoint, hasRef bool, schema string) (ids.ObjectID, bool) {
+	if schema == "" || schema == catalog.PublicName {
+		return catalog.PublicID, true
+	}
+	if hasPt {
+		if id, ok := pt.nsIDs[schema]; ok {
+			return id, true
+		}
+	}
+	if hasRef {
+		if id, ok := refPt.nsIDs[schema]; ok {
+			return id, true
+		}
+	}
+	return 0, false
+}
+
+// ResolveQueryRefs resolves all objects referenced by sqlText against the
+// catalog state at (sid, atLSN, refLSN), including multi-hop LINK targets,
+// subqueries inside every clause (WITH, SELECT, FROM, WHERE, GROUP BY, HAVING,
+// ORDER BY, ORDER BY SWITCH, LIMIT), streams, scheduled_events, and
+// dead_letters.
+func ResolveQueryRefs(sqlText string, tl *RawTimeline, sid ids.ShardID, atLSN logentry.LSN, refLSN opt.Val[logentry.LSN]) (ResolvedRefs, error) {
+	parsed, perr := syntax.Parse(sqlText)
+	if perr != nil {
+		return ResolvedRefs{}, perr
+	}
+	q, ok := parsed.Statement.(*syntax.Query)
+	if !ok {
+		return ResolvedRefs{}, errors.New("watch query is not a SELECT statement")
+	}
+	pt, hasPt, refPt, hasRef := mergedCatalogAt(tl, sid, atLSN, refLSN)
+	refs := ResolvedRefs{
+		Qualified: map[QualifiedName]bool{},
+		ObjectIDs: map[ids.ObjectID]bool{},
+	}
+	seenRef := map[ObjectRef]bool{}
+	addRef := func(ref ObjectRef) (catalog.NameTarget, bool) {
+		if ref.Schema == "" {
+			ref.Schema = catalog.PublicName
+		}
+		if !seenRef[ref] {
+			seenRef[ref] = true
+			refs.Names = append(refs.Names, ref)
+		}
+		if nsID, ok := lookupNSID(pt, hasPt, refPt, hasRef, ref.Schema); ok {
+			refs.Qualified[QualifiedName{Namespace: nsID, Name: ref.Name}] = true
+		}
+		nt, found := lookupNameTarget(pt, hasPt, refPt, hasRef, ref)
+		if !found {
+			return catalog.NameTarget{}, false
+		}
+		refs.ObjectIDs[nt.ID] = true
+		d, hasD := lookupDescriptor(pt, hasPt, refPt, hasRef, nt.ID)
+		if !hasD {
+			return nt, true
+		}
+		switch desc := d.(type) {
+		case *catalog.Table:
+			if desc.Shared {
+				refs.ReadsShared = true
+			}
+		case *catalog.Consumer:
+			refs.ObjectIDs[desc.Stream] = true
+		}
+		return nt, true
+	}
+
+	followLinkRef := func(col *syntax.ColumnRef, aliases map[string]*catalog.Table, defaultTbl *catalog.Table) {
+		if col == nil || len(col.Parts) < 2 {
 			return
 		}
-		if (s.Name.Name == "scheduled_events" || s.Name.Name == "dead_letters") && len(s.Args) > 0 {
-			if col, ok := s.Args[0].(*syntax.ColumnRef); ok && len(col.Parts) > 0 {
-				seen[col.Parts[len(col.Parts)-1].Name] = true
+		var cur *catalog.Table
+		start := 0
+		if t, ok := aliases[col.Parts[0].Name]; ok {
+			cur = t
+			start = 1
+		} else if defaultTbl != nil {
+			cur = defaultTbl
+			start = 0
+		}
+		for _, part := range col.Parts[start:] {
+			if cur == nil {
+				return
 			}
+			var next *catalog.Table
+			for _, lnk := range cur.Links {
+				if lnk.Name == part.Name {
+					refs.ObjectIDs[lnk.TargetTable] = true
+					schema := lnk.TargetSchema
+					if schema == "" {
+						schema = catalog.PublicName
+					}
+					addRef(ObjectRef{Schema: schema, Name: lnk.TargetName})
+					if d, ok := lookupDescriptor(pt, hasPt, refPt, hasRef, lnk.TargetTable); ok {
+						if tbl, ok := d.(*catalog.Table); ok {
+							next = tbl
+							if tbl.Shared {
+								refs.ReadsShared = true
+							}
+						}
+					}
+					break
+				}
+			}
+			cur = next
 		}
 	}
+
+	var walkQuery func(*syntax.Query, map[string]*catalog.Table)
+	walkExprs := func(root syntax.Node, aliases map[string]*catalog.Table, defaultTbl *catalog.Table) {
+		if root == nil {
+			return
+		}
+		syntax.Walk(root, func(n syntax.Node) syntax.WalkAction {
+			switch x := n.(type) {
+			case *syntax.Query:
+				if x != root {
+					walkQuery(x, aliases)
+					return syntax.WalkSkip
+				}
+			case *syntax.ColumnRef:
+				followLinkRef(x, aliases, defaultTbl)
+			}
+			return syntax.WalkContinue
+		})
+	}
+
+	walkQuery = func(cur *syntax.Query, outerAliases map[string]*catalog.Table) {
+		if cur == nil {
+			return
+		}
+		for _, cte := range cur.With {
+			walkQuery(cte.Query, outerAliases)
+		}
+		combinedAliases := maps.Clone(outerAliases)
+		if combinedAliases == nil {
+			combinedAliases = map[string]*catalog.Table{}
+		}
+		var lastDefault *catalog.Table
+		for _, sel := range cur.Selects {
+			aliases := maps.Clone(outerAliases)
+			if aliases == nil {
+				aliases = map[string]*catalog.Table{}
+			}
+			var defaultTbl *catalog.Table
+			if sel.From != nil {
+				switch s := sel.From.First.(type) {
+				case *syntax.TableName:
+					if s.Name != nil && s.Name.Name != nil {
+						ref := objectRefFromName(s.Name)
+						nt, found := addRef(ref)
+						if found {
+							if d, hasD := lookupDescriptor(pt, hasPt, refPt, hasRef, nt.ID); hasD {
+								if tbl, isTbl := d.(*catalog.Table); isTbl {
+									defaultTbl = tbl
+									lastDefault = tbl
+									aliases[ref.Name] = tbl
+									combinedAliases[ref.Name] = tbl
+									if s.Alias != nil {
+										aliases[s.Alias.Name] = tbl
+										combinedAliases[s.Alias.Name] = tbl
+									}
+								}
+							}
+						}
+					}
+				case *syntax.TableFunc:
+					if s.Name != nil {
+						fn := strings.ToLower(s.Name.Name)
+						if (fn == "scheduled_events" || fn == "dead_letters") && len(s.Args) > 0 {
+							if ref, ok := objectRefFromArg(s.Args[0]); ok {
+								addRef(ref)
+							}
+						} else {
+							for _, arg := range s.Args {
+								walkExprs(arg, aliases, defaultTbl)
+							}
+						}
+					}
+				}
+				if sel.From.Unnest != nil {
+					for _, arg := range sel.From.Unnest.Args {
+						walkExprs(arg, aliases, defaultTbl)
+					}
+				}
+			}
+			for _, it := range sel.Items {
+				walkExprs(it.Expr, aliases, defaultTbl)
+			}
+			walkExprs(sel.Where, aliases, defaultTbl)
+			for _, g := range sel.GroupBy {
+				walkExprs(g, aliases, defaultTbl)
+			}
+			walkExprs(sel.Having, aliases, defaultTbl)
+		}
+		for _, ord := range cur.OrderBy {
+			walkExprs(ord.Expr, combinedAliases, lastDefault)
+		}
+		if cur.OrderSwitch != nil {
+			for _, br := range cur.OrderSwitch.Branches {
+				for _, ord := range br.OrderBy {
+					walkExprs(ord.Expr, combinedAliases, lastDefault)
+				}
+			}
+		}
+		walkExprs(cur.Limit, combinedAliases, lastDefault)
+	}
+
+	walkQuery(q, nil)
+	slices.SortFunc(refs.Names, func(a, b ObjectRef) int {
+		if c := cmp.Compare(a.Schema, b.Schema); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return refs, nil
 }
 
-// TouchMatchesRefs reports whether pt mutated any object name, descriptor, or
-// row belonging to refs (matching by current name map or TouchedNames).
-func (pt TimelinePoint) TouchMatchesRefs(refs []string, knownNameIDs map[string][]ids.ObjectID) bool {
+// TouchMatchesRefs reports whether pt mutated any object ID or exact
+// (namespace ID, name) belonging to refs.
+func (pt TimelinePoint) TouchMatchesRefs(refs ResolvedRefs, knownNameIDs map[QualifiedName][]ids.ObjectID) bool {
 	if pt.NonResultOnly {
 		return false
 	}
-	for _, ref := range refs {
-		short := ref
-		if _, after, ok := strings.Cut(ref, "."); ok {
-			short = after
-		}
-		if pt.TouchedNames[ref] || pt.TouchedNames[short] {
+	for _, id := range slices.Sorted(maps.Keys(refs.ObjectIDs)) {
+		if pt.TouchedObjects[id] {
 			return true
 		}
-		for _, id := range knownNameIDs[ref] {
+	}
+	for _, qn := range slices.SortedFunc(maps.Keys(refs.Qualified), compareQualifiedName) {
+		if pt.TouchedNames[qn] {
+			return true
+		}
+		for _, id := range knownNameIDs[qn] {
 			if pt.TouchedObjects[id] {
 				return true
 			}
-		}
-		for _, id := range knownNameIDs[short] {
-			if pt.TouchedObjects[id] {
-				return true
-			}
-		}
-		if id, ok := pt.namesAfter[ref]; ok && pt.TouchedObjects[id] {
-			return true
-		}
-		if id, ok := pt.namesAfter[short]; ok && pt.TouchedObjects[id] {
-			return true
 		}
 	}
 	return false

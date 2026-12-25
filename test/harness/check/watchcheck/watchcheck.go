@@ -3,12 +3,14 @@ package watchcheck
 import (
 	"bytes"
 	"cmp"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -16,26 +18,18 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 // AuthEvent describes one committed authorization change (REVOKE, token
 // revocation/drop, issuer change/drop, or credential expiry) evaluated at the
 // Watch send boundary for WT-4.
 type AuthEvent struct {
-	WatchID int
-	At      time.Time
-	Reason  string
-}
-
-// FenceEvent describes one committed tenant fence transition evaluated at the
-// Watch send boundary for TN-4.
-type FenceEvent struct {
-	Tenant        history.TenantRef
-	ShardID       ids.ShardID
-	LSN           logentry.LSN
-	FenceTokenRef opt.Val[string]
-	At            time.Time
-	PostFenceAt   opt.Val[time.Time]
+	WatchID      int
+	At           opt.Val[time.Time]
+	CommittedLSN opt.Val[logentry.LSN]
+	PostEventAt  opt.Val[time.Time]
+	Reason       string
 }
 
 // KillEvent describes one KILL WATCH RPC attempt checked directly against
@@ -46,7 +40,8 @@ type KillEvent struct {
 	Outcome              history.Outcome
 	Code                 opt.Val[string]
 	Reason               opt.Val[string]
-	At                   time.Time
+	At                   opt.Val[time.Time]
+	PostEventAt          opt.Val[time.Time]
 }
 
 // HistoryTrimWindow marks a CommitHistory/RefCommitHistory eviction range or
@@ -67,11 +62,11 @@ type SnapshotObservation struct {
 	OLTPCommittedAfterWatching bool
 	ObservedOldestAge          time.Duration
 	MaxAllowedIdleAge          time.Duration
-	ObservedAt                 time.Time
+	ObservedAt                 opt.Val[time.Time]
 }
 
-// CausalReadState records the observed raw-WAL state position or stale-row
-// match for one WatermarkReadRecord when checking WT-1.
+// CausalReadState records the actual server response position (and optional
+// returned rows) for one WatermarkReadRecord when checking WT-1.
 type CausalReadState struct {
 	ReadID         int
 	ObservedLSN    logentry.LSN
@@ -79,6 +74,7 @@ type CausalReadState struct {
 	ObservedCatVer ids.CatalogVersion
 	ObservedEpoch  ids.ShardMapEpoch
 	ShardID        ids.ShardID
+	ObservedRows   opt.Val[[][]history.Value]
 }
 
 // WatchBaseOverride optionally supplies the exact invocation base watermark
@@ -93,12 +89,12 @@ type WatchBaseOverride struct {
 // Input configures one watchcheck.Check run.
 type Input struct {
 	ShardMap         shardmap.Map
+	TenantLayout     sqlmodel.TenantLayout
 	RawFrames        []commitlog.FrameEntry
 	WatchRecords     []history.WatchRecord
 	WatchBases       []WatchBaseOverride
 	CausalStates     []CausalReadState
 	AuthEvents       []AuthEvent
-	FenceEvents      []FenceEvent
 	KillEvents       []KillEvent
 	HistoryTrims     []HistoryTrimWindow
 	SnapshotEvidence []SnapshotObservation
@@ -120,18 +116,23 @@ type readTrace struct {
 	end  opt.Val[history.WatermarkReadEndRecord]
 }
 
-// Check validates WT-1, WT-2, WT-3, WT-4, TN-4, and WT-5 over raw committed
-// WAL frames and crash-safe wire Watch records.
+// Check validates WT-1, WT-2, WT-3, WT-4, and WT-5 over raw committed WAL
+// frames and crash-safe wire Watch records. Active Watch termination under
+// tenant fences (TN-4) is checked exclusively by fencecheck.CheckWatches.
 func Check(in Input) error {
+	if in.Findings == nil {
+		return errors.New("watchcheck: Findings is nil")
+	}
+	if in.ShardMap.Epoch == 0 {
+		return errors.New("watchcheck: ShardMap.Epoch is 0")
+	}
 	f := in.Findings
-	if f == nil {
-		f = checkcore.NewFindings(nil, nil)
-	}
 	sm := in.ShardMap
-	if sm.Epoch == 0 {
-		sm = shardmap.Default()
+	layout := in.TenantLayout
+	if layout.Base() == 0 {
+		layout = sqlmodel.DefaultTenantLayout()
 	}
-	tl, err := BuildRawTimeline(in.RawFrames, sm.Epoch)
+	tl, err := BuildRawTimeline(in.RawFrames)
 	if err != nil {
 		return err
 	}
@@ -183,32 +184,35 @@ func Check(in Input) error {
 		})
 	}
 
-	checkWT1(reads, causalByRead, f)
-	checkWT2AndWT3(watches, baseByWatch, tl, sm, sharedSet, knownIDs, in.HistoryTrims, in.UnappliedPending, f)
+	if err := checkWT1(reads, causalByRead, tl, layout, f); err != nil {
+		return err
+	}
+	if err := checkWT2AndWT3(watches, baseByWatch, tl, sm, layout, sharedSet, knownIDs, in.HistoryTrims, in.UnappliedPending, f); err != nil {
+		return err
+	}
 	checkWT4(watches, in.AuthEvents, in.KillEvents, f)
-	checkTN4(watches, in.FenceEvents, f)
 	checkWT5(in.SnapshotEvidence, f)
 	return nil
 }
 
-func collectKnownNameIDs(tl *RawTimeline) map[string][]ids.ObjectID {
-	out := map[string][]ids.ObjectID{}
-	add := func(name string, id ids.ObjectID) {
-		if !slices.Contains(out[name], id) {
-			out[name] = append(out[name], id)
+func collectKnownNameIDs(tl *RawTimeline) map[QualifiedName][]ids.ObjectID {
+	out := map[QualifiedName][]ids.ObjectID{}
+	add := func(qn QualifiedName, id ids.ObjectID) {
+		if !slices.Contains(out[qn], id) {
+			out[qn] = append(out[qn], id)
 		}
 	}
 	for _, sid := range slices.Sorted(maps.Keys(tl.ByShard)) {
 		for _, pt := range tl.ByShard[sid] {
-			for _, name := range slices.Sorted(maps.Keys(pt.namesAfter)) {
-				add(name, pt.namesAfter[name])
+			for _, qn := range slices.SortedFunc(maps.Keys(pt.namesAfter), compareQualifiedName) {
+				add(qn, pt.namesAfter[qn].ID)
 			}
 		}
 	}
 	return out
 }
 
-func checkWT1(reads map[int]*readTrace, causal map[int]CausalReadState, f *checkcore.Findings) {
+func checkWT1(reads map[int]*readTrace, causal map[int]CausalReadState, tl *RawTimeline, layout sqlmodel.TenantLayout, f *checkcore.Findings) error {
 	for _, rid := range slices.Sorted(maps.Keys(reads)) {
 		rt := reads[rid]
 		end, hasEnd := rt.end.Get()
@@ -222,25 +226,90 @@ func checkWT1(reads map[int]*readTrace, causal map[int]CausalReadState, f *check
 		}
 		cs, hasCS := causal[rid]
 		if !hasCS {
+			f.AddViolation("WT-1", "watermark read %d succeeded without causal observation state", rid)
 			continue
 		}
-		f.RecordScene(SceneCausalReadChecked, 1)
+		violated := false
 		if cs.ObservedEpoch < minWM.ShardMapEpoch {
+			violated = true
 			f.AddViolation("WT-1", "watermark read %d observed ShardMapEpoch %d < min_watermark ShardMapEpoch %d", rid, cs.ObservedEpoch, minWM.ShardMapEpoch)
 		}
 		if cs.ObservedEpoch == minWM.ShardMapEpoch && cs.ObservedLSN < minWM.LSN {
+			violated = true
 			f.AddViolation("WT-1", "watermark read %d observed LSN %d < min_watermark LSN %d on shard %q", rid, cs.ObservedLSN, minWM.LSN, cs.ShardID)
 		}
 		if minRef, wantRef := minWM.RefLSN.Get(); wantRef {
 			obsRef, hasObsRef := cs.ObservedRefLSN.Get()
 			if !hasObsRef || obsRef < minRef {
+				violated = true
 				f.AddViolation("WT-1", "watermark read %d observed RefLSN (%d, present=%t) < min_watermark RefLSN %d", rid, obsRef, hasObsRef, minRef)
 			}
 		}
 		if cs.ObservedCatVer < minWM.CatalogVersion {
+			violated = true
 			f.AddViolation("WT-1", "watermark read %d observed CatalogVersion %d < min_watermark CatalogVersion %d", rid, cs.ObservedCatVer, minWM.CatalogVersion)
 		}
+		if obsRows, hasRows := cs.ObservedRows.Get(); hasRows {
+			tnKey, tnRef, ok := readTenantArgs(rt.read.Tenant, tl, layout)
+			if !ok {
+				return errors.New("watchcheck: cannot resolve tenant type for WT-1 row verification")
+			}
+			var ps uint32
+			if v, ok := rt.read.PageSize.Get(); ok {
+				ps = v
+			}
+			var pt string
+			if v, ok := rt.read.PageToken.Get(); ok {
+				pt = v
+			}
+			want, err := EvalWatchQuery(tl, cs.ShardID, cs.ObservedLSN, cs.ObservedRefLSN, layout, tnKey, tnRef, rt.read.SQL, rt.read.Params, ps, pt, opt.None[ids.EpochMicros]())
+			if err != nil {
+				return err
+			}
+			if want.mode == evalModeRows {
+				gotRes := evalResult{mode: evalModeRows, ordered: want.ordered, rows: obsRows}
+				if !evalResultsEqual(gotRes, want) {
+					violated = true
+					f.AddViolation("WT-1", "watermark read %d returned rows at observed LSN %d (RefLSN=%v) that do not match raw-WAL state", rid, cs.ObservedLSN, cs.ObservedRefLSN)
+				}
+			}
+		}
+		if !violated {
+			f.RecordScene(SceneCausalReadChecked, 1)
+		}
 	}
+	return nil
+}
+
+func readTenantArgs(tnOpt opt.Val[history.TenantRef], tl *RawTimeline, layout sqlmodel.TenantLayout) (opt.Val[keyspace.Tenant], string, bool) {
+	tn, hasTn := tnOpt.Get()
+	if !hasTn {
+		return opt.None[keyspace.Tenant](), "", true
+	}
+	ttID, ok := tl.TenantTypes[tn.Type]
+	if !ok {
+		// Fall back to layout lookup only when the name matches a known layout type.
+		short := strings.TrimPrefix(tn.Type, "public.")
+		if parsed, _, _, err := layout.SplitRef(short + sqlmodel.TenantRefSep + tn.ID); err == nil {
+			ttID = parsed
+		} else {
+			return opt.None[keyspace.Tenant](), "", false
+		}
+	}
+	return opt.Some(keyspace.ForTenant(ttID, tn.ID)), layout.Ref(ttID, tn.ID), true
+}
+
+func resolveWatchTenantType(tn history.TenantRef, aw opt.Val[history.DecodedWatermark], ov opt.Val[WatchBaseOverride], tl *RawTimeline) (ids.TenantTypeID, bool) {
+	if d, ok := aw.Get(); ok && d.TenantTypeID != 0 {
+		return d.TenantTypeID, true
+	}
+	if b, ok := ov.Get(); ok && b.Base.TenantTypeID != 0 {
+		return b.Base.TenantTypeID, true
+	}
+	if id, ok := tl.TenantTypes[tn.Type]; ok && id != 0 {
+		return id, true
+	}
+	return 0, false
 }
 
 func checkWT2AndWT3(
@@ -248,66 +317,130 @@ func checkWT2AndWT3(
 	bases map[int]WatchBaseOverride,
 	tl *RawTimeline,
 	sm shardmap.Map,
+	layout sqlmodel.TenantLayout,
 	sharedSet map[string]bool,
-	knownIDs map[string][]ids.ObjectID,
+	knownIDs map[QualifiedName][]ids.ObjectID,
 	trims []HistoryTrimWindow,
 	unappliedPending bool,
 	f *checkcore.Findings,
-) {
+) error {
 	for _, wid := range slices.Sorted(maps.Keys(watches)) {
 		wt := watches[wid]
-		refs, err := QueryTargetRefs(wt.invoke.SQL)
-		if err != nil {
-			f.AddViolation("WT-2", "watch %d SQL %q could not be parsed for WT-2 inspection: %v", wid, wt.invoke.SQL, err)
+		ovVal, hasOv := bases[wid]
+		var ovOpt opt.Val[WatchBaseOverride]
+		if hasOv {
+			ovOpt = opt.Some(ovVal)
+		}
+		if wt.invoke.AfterWatermarkRaw.IsSome() && !wt.invoke.AfterWatermark.IsSome() {
+			f.AddViolation("WT-2", "watch %d after_watermark could not be decoded", wid)
 			continue
 		}
-		readsShared := false
-		for _, r := range refs {
-			if sharedSet[r] {
-				readsShared = true
-				break
-			}
-		}
 		sid := shardmap.GlobalID
+		var tnKey opt.Val[keyspace.Tenant]
+		var tnRef string
 		if tn, hasTn := wt.invoke.Tenant.Get(); hasTn {
-			if ov, ok := bases[wid]; ok && ov.ShardID != "" {
-				sid = ov.ShardID
-			} else if aw, ok := wt.invoke.AfterWatermark.Get(); ok && aw.TenantTypeID != 0 {
-				sid = sm.ShardForTenant(aw.TenantTypeID, tn.ID)
-			} else {
-				sid = sm.ShardForTenant(1, tn.ID)
+			ttID, ok := resolveWatchTenantType(tn, wt.invoke.AfterWatermark, ovOpt, tl)
+			if !ok {
+				f.AddViolation("WT-2", "watch %d tenant type %q could not be resolved from catalog or watermark", wid, tn.Type)
+				continue
 			}
-		} else if ov, ok := bases[wid]; ok && ov.ShardID != "" {
-			sid = ov.ShardID
-		}
-		if ov, ok := bases[wid]; ok && ov.ReadsShared {
-			readsShared = true
+			tnKey = opt.Some(keyspace.ForTenant(ttID, tn.ID))
+			tnRef = layout.Ref(ttID, tn.ID)
+			if hasOv && ovVal.ShardID != "" {
+				sid = ovVal.ShardID
+			} else {
+				sid = sm.ShardForTenant(ttID, tn.ID)
+			}
+		} else if hasOv && ovVal.ShardID != "" {
+			sid = ovVal.ShardID
 		}
 
 		var base opt.Val[history.DecodedWatermark]
 		if aw, ok := wt.invoke.AfterWatermark.Get(); ok {
 			base = opt.Some(aw)
-		} else if ov, ok := bases[wid]; ok {
-			base = opt.Some(ov.Base)
+		} else if hasOv {
+			base = opt.Some(ovVal.Base)
 		}
 
 		var watching opt.Val[history.DecodedWatermark]
 		var changed opt.Val[history.DecodedWatermark]
+		badFrameWM := false
+		sawWatchingFrame := false
 		for _, fr := range wt.frames {
+			if fr.WatermarkRaw.IsSome() && !fr.Watermark.IsSome() {
+				badFrameWM = true
+				f.AddViolation("WT-2", "watch %d frame %d (%s) watermark could not be decoded", wid, fr.FrameSeq, fr.State)
+				continue
+			}
 			switch fr.State {
 			case history.WatchFrameWatching:
+				sawWatchingFrame = true
+				if !fr.Watermark.IsSome() {
+					badFrameWM = true
+					f.AddViolation("WT-2", "watch %d WATCHING frame %d is missing watermark", wid, fr.FrameSeq)
+					continue
+				}
 				watching = fr.Watermark
 			case history.WatchFrameChanged:
+				if !fr.Watermark.IsSome() {
+					badFrameWM = true
+					f.AddViolation("WT-2", "watch %d CHANGED frame %d is missing watermark", wid, fr.FrameSeq)
+					continue
+				}
 				changed = fr.Watermark
 			case history.WatchFrameHeartbeat:
 			}
 		}
+		if badFrameWM && !sawWatchingFrame {
+			continue
+		}
 
-		// WT-3: Check whether any trimmed/evicted or snapshot-restored interval
-		// overlapped (W_base, W_reg] without retrying or emitting CHANGED.
 		bWM, hasBase := base.Get()
 		wWM, hasWatch := watching.Get()
 		cWM, hasChanged := changed.Get()
+
+		// Choose the catalog snapshot at which to resolve query object IDs and LINKs.
+		var refLSN opt.Val[logentry.LSN]
+		var catLSN logentry.LSN
+		switch {
+		case hasBase:
+			catLSN = bWM.LSN
+			refLSN = bWM.RefLSN
+		case hasWatch:
+			catLSN = wWM.LSN
+			refLSN = wWM.RefLSN
+		case hasChanged:
+			catLSN = cWM.LSN
+			refLSN = cWM.RefLSN
+		default:
+			if pts := tl.ByShard[sid]; len(pts) > 0 {
+				catLSN = pts[len(pts)-1].LSN
+			}
+		}
+		refs, err := ResolveQueryRefs(wt.invoke.SQL, tl, sid, catLSN, refLSN)
+		if err != nil {
+			f.AddViolation("WT-2", "watch %d SQL %q could not be parsed for WT-2 inspection: %v", wid, wt.invoke.SQL, err)
+			continue
+		}
+		readsShared := refs.ReadsShared || (hasOv && ovVal.ReadsShared)
+		if !readsShared {
+			for _, r := range refs.Names {
+				if sharedSet[r.Name] || sharedSet[r.Schema+"."+r.Name] {
+					readsShared = true
+					break
+				}
+			}
+		}
+		var pageSize uint32
+		if ps, ok := wt.invoke.PageSize.Get(); ok {
+			pageSize = ps
+		}
+		var pageToken string
+		if pt, ok := wt.invoke.PageToken.Get(); ok {
+			pageToken = pt
+		}
+
+		// WT-3: Any basePos strictly before ToLSN lacks history covering (basePos, ToLSN].
 		wt3Violated := false
 		for _, tr := range trims {
 			if !tr.IsRef && tr.ShardID != sid {
@@ -323,7 +456,7 @@ func checkWT2AndWT3(
 			if tr.IsRef {
 				basePos, _ = bWM.RefLSN.Get()
 			}
-			if basePos > tr.FromLSN {
+			if basePos >= tr.ToLSN {
 				continue
 			}
 			if hasWatch {
@@ -352,7 +485,11 @@ func checkWT2AndWT3(
 		if !wt3Violated && hasBase && hasWatch {
 			if wWM.ShardMapEpoch == bWM.ShardMapEpoch {
 				gapPts := tl.PointsBetween(sid, bWM.LSN, wWM.LSN)
-				if hit, kind := anyMatchingChange(gapPts, refs, knownIDs); hit {
+				hit, kind, err := findEffectiveChange(tl, sid, bWM.LSN, bWM.RefLSN, gapPts, false, refs, knownIDs, layout, tnKey, tnRef, wt.invoke.SQL, wt.invoke.Params, pageSize, pageToken)
+				if err != nil {
+					return err
+				}
+				if hit {
 					f.AddViolation("WT-2", "watch %d emitted WATCHING at LSN %d across %s change in (%d, %d] on shard %q", wid, wWM.LSN, kind, bWM.LSN, wWM.LSN, sid)
 				}
 			}
@@ -361,26 +498,40 @@ func checkWT2AndWT3(
 				wRef, hasWRef := wWM.RefLSN.Get()
 				if hasBRef && hasWRef {
 					refPts := tl.RefPointsBetween(bRef, wRef)
-					if hit, kind := anyMatchingChange(refPts, refs, knownIDs); hit {
+					hit, kind, err := findEffectiveChange(tl, sid, bWM.LSN, opt.Some(bRef), refPts, true, refs, knownIDs, layout, tnKey, tnRef, wt.invoke.SQL, wt.invoke.Params, pageSize, pageToken)
+					if err != nil {
+						return err
+					}
+					if hit {
 						f.AddViolation("WT-2", "watch %d emitted WATCHING at RefLSN %d across SHARED %s change in (%d, %d]", wid, wRef, kind, bRef, wRef)
 					}
 				}
 			}
-			// Also check changes after W_reg if the watch stayed open without CHANGED
-			// and did not end with an error (auth/fence/kill/cancel).
-			if !hasChanged {
-				end, hasEnd := wt.end.Get()
-				if !hasEnd || end.Outcome == history.OK {
-					afterPts := tl.PointsBetween(sid, wWM.LSN, ^logentry.LSN(0))
-					if hit, kind := anyMatchingChange(afterPts, refs, knownIDs); hit {
-						f.AddViolation("WT-2", "watch %d remained in WATCHING from LSN %d across subsequent %s change without emitting CHANGED", wid, wWM.LSN, kind)
-					}
-					if readsShared {
-						if wRef, hasWRef := wWM.RefLSN.Get(); hasWRef {
-							refPts := tl.RefPointsBetween(wRef, ^logentry.LSN(0))
-							if hit, kind := anyMatchingChange(refPts, refs, knownIDs); hit {
-								f.AddViolation("WT-2", "watch %d remained in WATCHING from RefLSN %d across subsequent SHARED %s change without emitting CHANGED", wid, wRef, kind)
-							}
+		}
+
+		// WT-2: Post-WATCHING missed change check runs regardless of whether
+		// after_watermark was sent (A4). Only assert a missed change when the
+		// Watch has an explicit OK end record (B2: truncated crash prefixes
+		// missing End have unknown post-WATCHING outcome).
+		if hasWatch && !hasChanged {
+			if end, hasEnd := wt.end.Get(); hasEnd && end.Outcome == history.OK {
+				afterPts := tl.PointsBetween(sid, wWM.LSN, ^logentry.LSN(0))
+				hit, kind, err := findEffectiveChange(tl, sid, wWM.LSN, wWM.RefLSN, afterPts, false, refs, knownIDs, layout, tnKey, tnRef, wt.invoke.SQL, wt.invoke.Params, pageSize, pageToken)
+				if err != nil {
+					return err
+				}
+				if hit {
+					f.AddViolation("WT-2", "watch %d remained in WATCHING from LSN %d across subsequent %s change without emitting CHANGED", wid, wWM.LSN, kind)
+				}
+				if readsShared {
+					if wRef, hasWRef := wWM.RefLSN.Get(); hasWRef {
+						refPts := tl.RefPointsBetween(wRef, ^logentry.LSN(0))
+						hit, kind, err := findEffectiveChange(tl, sid, wWM.LSN, opt.Some(wRef), refPts, true, refs, knownIDs, layout, tnKey, tnRef, wt.invoke.SQL, wt.invoke.Params, pageSize, pageToken)
+						if err != nil {
+							return err
+						}
+						if hit {
+							f.AddViolation("WT-2", "watch %d remained in WATCHING from RefLSN %d across subsequent SHARED %s change without emitting CHANGED", wid, wRef, kind)
 						}
 					}
 				}
@@ -388,7 +539,7 @@ func checkWT2AndWT3(
 		}
 
 		// WT-2 / Shape D: Spurious CHANGED emitted at W_base with no touching commit
-		// and no missing-RefLSN SHARED overflow or history trim.
+		// and no missing-RefLSN SHARED overflow.
 		if hasChanged && hasBase && !hasWatch {
 			samePos := cWM.ShardMapEpoch == bWM.ShardMapEpoch &&
 				cWM.LSN == bWM.LSN &&
@@ -420,53 +571,145 @@ func checkWT2AndWT3(
 				}
 			}
 		}
-		if hasChanged && hasBase {
-			// Track transient change-then-revert scenes caught cleanly.
-			if cWM.LSN > bWM.LSN {
-				pts := tl.PointsBetween(sid, bWM.LSN, cWM.LSN)
-				if len(pts) >= 2 && hasTransientRevert(pts, refs, knownIDs) {
-					f.RecordScene(SceneTransientChangeCaught, 1)
-				}
+		if hasChanged && hasBase && cWM.LSN > bWM.LSN {
+			pts := tl.PointsBetween(sid, bWM.LSN, cWM.LSN)
+			if len(pts) >= 2 && hasTransientRevert(tl, sid, bWM.LSN, pts, refs, knownIDs) {
+				f.RecordScene(SceneTransientChangeCaught, 1)
 			}
 		}
 	}
+	return nil
 }
 
-func anyMatchingChange(pts []TimelinePoint, refs []string, knownIDs map[string][]ids.ObjectID) (bool, string) {
+func findEffectiveChange(
+	tl *RawTimeline,
+	sid ids.ShardID,
+	baseLSN logentry.LSN,
+	baseRef opt.Val[logentry.LSN],
+	pts []TimelinePoint,
+	isRef bool,
+	refs ResolvedRefs,
+	knownIDs map[QualifiedName][]ids.ObjectID,
+	layout sqlmodel.TenantLayout,
+	tnKey opt.Val[keyspace.Tenant],
+	tnRef string,
+	sqlText string,
+	params []history.Value,
+	pageSize uint32,
+	pageToken string,
+) (bool, string, error) {
+	var (
+		baseRes   evalResult
+		baseReady bool
+		baseErr   error
+	)
+	getBase := func() (evalResult, error) {
+		if baseReady {
+			return baseRes, baseErr
+		}
+		baseReady = true
+		baseRes, baseErr = EvalWatchQuery(tl, sid, baseLSN, baseRef, layout, tnKey, tnRef, sqlText, params, pageSize, pageToken, opt.None[ids.EpochMicros]())
+		return baseRes, baseErr
+	}
 	for _, pt := range pts {
 		if !pt.TouchMatchesRefs(refs, knownIDs) {
 			continue
 		}
 		if pt.CatalogChanged {
-			return true, "catalog"
+			return true, "catalog", nil
 		}
-		if pt.HasStreamMutation {
-			return true, "stream"
+		if pt.hasDirectStreamOp {
+			return true, "stream", nil
 		}
-		if pt.HasDLQMutation {
-			return true, "dlq"
+		curLSN := pt.LSN
+		curRef := baseRef
+		if isRef {
+			curLSN = baseLSN
+			curRef = opt.Some(pt.LSN)
 		}
-		return true, "data"
+		bRes, bErr := getBase()
+		if errors.Is(bErr, errNonPublicEval) {
+			return true, changeKindOf(pt), nil
+		}
+		if bErr != nil {
+			return false, "", bErr
+		}
+		var evalNow opt.Val[ids.EpochMicros]
+		if !pt.LeaderTime.IsZero() {
+			evalNow = opt.Some(ids.EpochMicrosOf(pt.LeaderTime))
+		}
+		cRes, cErr := EvalWatchQuery(tl, sid, curLSN, curRef, layout, tnKey, tnRef, sqlText, params, pageSize, pageToken, evalNow)
+		if errors.Is(cErr, errNonPublicEval) {
+			return true, changeKindOf(pt), nil
+		}
+		if cErr != nil {
+			return false, "", cErr
+		}
+		if !evalResultsEqual(bRes, cRes) {
+			return true, changeKindOf(pt), nil
+		}
+	}
+	return false, "", nil
+}
+
+func changeKindOf(pt TimelinePoint) string {
+	if pt.CatalogChanged {
+		return "catalog"
+	}
+	if pt.HasStreamMutation {
+		return "stream"
+	}
+	if pt.HasDLQMutation {
+		return "dlq"
+	}
+	return "data"
+}
+
+func anyMatchingChange(pts []TimelinePoint, refs ResolvedRefs, knownIDs map[QualifiedName][]ids.ObjectID) (bool, string) {
+	for _, pt := range pts {
+		if !pt.TouchMatchesRefs(refs, knownIDs) {
+			continue
+		}
+		return true, changeKindOf(pt)
 	}
 	return false, ""
 }
 
-func hasTransientRevert(pts []TimelinePoint, refs []string, knownIDs map[string][]ids.ObjectID) bool {
+// hasTransientRevert reports whether pts mutated at least one matching key away
+// from its base state (at baseLSN) and reverted every mutated key back to that
+// base value by the final point in pts.
+func hasTransientRevert(tl *RawTimeline, sid ids.ShardID, baseLSN logentry.LSN, pts []TimelinePoint, refs ResolvedRefs, knownIDs map[QualifiedName][]ids.ObjectID) bool {
 	if len(pts) < 2 {
 		return false
 	}
-	first := pts[0]
+	basePt, _ := tl.PointAt(sid, baseLSN)
 	last := pts[len(pts)-1]
-	if !first.TouchMatchesRefs(refs, knownIDs) {
-		return false
-	}
-	for _, k := range slices.Sorted(maps.Keys(first.TouchedKeys)) {
-		if bytes.Equal(first.kvAfter[k], last.kvAfter[k]) {
+	touchedKeys := map[string]bool{}
+	sawDivergence := false
+	for _, pt := range pts {
+		if !pt.TouchMatchesRefs(refs, knownIDs) {
 			continue
 		}
-		return true
+		for _, k := range slices.Sorted(maps.Keys(pt.TouchedKeys)) {
+			touchedKeys[k] = true
+			bv, bOk := basePt.kvAfter[k]
+			mv, mOk := pt.kvAfter[k]
+			if bOk != mOk || !bytes.Equal(bv, mv) {
+				sawDivergence = true
+			}
+		}
 	}
-	return false
+	if !sawDivergence || len(touchedKeys) == 0 {
+		return false
+	}
+	for _, k := range slices.Sorted(maps.Keys(touchedKeys)) {
+		bv, bOk := basePt.kvAfter[k]
+		lv, lOk := last.kvAfter[k]
+		if bOk != lOk || !bytes.Equal(bv, lv) {
+			return false
+		}
+	}
+	return true
 }
 
 func checkWT4(watches map[int]*watchTrace, authEvents []AuthEvent, killEvents []KillEvent, f *checkcore.Findings) {
@@ -475,37 +718,59 @@ func checkWT4(watches map[int]*watchTrace, authEvents []AuthEvent, killEvents []
 		if wt == nil {
 			continue
 		}
-		f.RecordScene(SceneAuthEvictionChecked, 1)
-		for _, fr := range wt.frames {
-			if fr.State == history.WatchFrameChanged && !fr.ObservedAt.IsZero() && !ae.At.IsZero() && !fr.ObservedAt.Before(ae.At) {
-				f.AddViolation("WT-4", "watch %d delivered CHANGED frame %d at %s after auth revocation %q at %s", ae.WatchID, fr.FrameSeq, fr.ObservedAt.Format(time.RFC3339Nano), ae.Reason, ae.At.Format(time.RFC3339Nano))
-			}
+		if terminatedBeforeEvent(wt, ae.At, ae.CommittedLSN) {
+			continue
 		}
 		end, hasEnd := wt.end.Get()
 		if !hasEnd {
+			if postAt, hasPost := ae.PostEventAt.Get(); hasPost {
+				f.AddViolation("WT-4", "watch %d remained open past post-event time %s after auth revocation %q", ae.WatchID, postAt.Format(time.RFC3339Nano), ae.Reason)
+			} else {
+				f.AddViolation("WT-4", "watch %d remained open without terminating after auth revocation %q", ae.WatchID, ae.Reason)
+			}
 			continue
+		}
+		f.RecordScene(SceneAuthEvictionChecked, 1)
+		for _, fr := range wt.frames {
+			if fr.State != history.WatchFrameChanged {
+				continue
+			}
+			if cLSN, hasCLSN := ae.CommittedLSN.Get(); hasCLSN {
+				if wm, ok := fr.Watermark.Get(); ok && wm.LSN >= cLSN {
+					f.AddViolation("WT-4", "watch %d delivered CHANGED frame %d at LSN %d at or after auth revocation %q committed at LSN %d", ae.WatchID, fr.FrameSeq, wm.LSN, ae.Reason, cLSN)
+				}
+				continue
+			}
+			obsAt, hasObs := fr.ObservedAt.Get()
+			aeAt, hasAeAt := ae.At.Get()
+			if hasObs && hasAeAt && !obsAt.Before(aeAt) {
+				f.AddViolation("WT-4", "watch %d delivered CHANGED frame %d at %s after auth revocation %q at %s", ae.WatchID, fr.FrameSeq, obsAt.Format(time.RFC3339Nano), ae.Reason, aeAt.Format(time.RFC3339Nano))
+			}
 		}
 		if end.Outcome == history.OK {
 			f.AddViolation("WT-4", "watch %d completed with OK instead of %s after auth revocation", ae.WatchID, ae.Reason)
 			continue
 		}
-		if ae.Reason != "" {
-			if !matchesCodeOrReason(end.Code, end.Reason, ae.Reason) {
-				got := ""
-				if r, ok := end.Reason.Get(); ok {
-					got = r
-				} else if c, ok := end.Code.Get(); ok {
-					got = c
-				}
-				f.AddViolation("WT-4", "watch %d ended with %q, want %q after auth revocation", ae.WatchID, got, ae.Reason)
+		if ae.Reason != "" && !matchesCodeOrReason(end.Code, end.Reason, ae.Reason) {
+			got := ""
+			if r, ok := end.Reason.Get(); ok {
+				got = r
+			} else if c, ok := end.Code.Get(); ok {
+				got = c
+			}
+			f.AddViolation("WT-4", "watch %d ended with %q, want %q after auth revocation", ae.WatchID, got, ae.Reason)
+		}
+		if postAt, hasPost := ae.PostEventAt.Get(); hasPost {
+			if endedAt, hasEndedAt := end.EndedAt.Get(); hasEndedAt && endedAt.After(postAt) {
+				f.AddViolation("WT-4", "watch %d ended at %s after post-event time %s following auth revocation", ae.WatchID, endedAt.Format(time.RFC3339Nano), postAt.Format(time.RFC3339Nano))
 			}
 		}
 	}
 
 	// Verify KILL WATCH authorization directly without crediting stmtPrivUnmodelled.
 	for _, ke := range killEvents {
-		f.RecordScene(SceneKillWatchChecked, 1)
 		if !ke.CallerIsUnboundAdmin {
+			f.RecordScene(SceneKillWatchChecked, 1)
 			if ke.Outcome == history.OK {
 				f.AddViolation("WT-4", "non-admin KILL WATCH targeting watch %d succeeded", ke.TargetWatchID)
 				continue
@@ -522,54 +787,57 @@ func checkWT4(watches map[int]*watchTrace, authEvents []AuthEvent, killEvents []
 		if wt == nil {
 			continue
 		}
+		if terminatedBeforeEvent(wt, ke.At, opt.None[logentry.LSN]()) {
+			continue
+		}
+		end, hasEnd := wt.end.Get()
+		if !hasEnd {
+			if postAt, hasPost := ke.PostEventAt.Get(); hasPost {
+				f.AddViolation("WT-4", "watch %d remained open past post-event time %s after KILL WATCH succeeded", ke.TargetWatchID, postAt.Format(time.RFC3339Nano))
+			} else {
+				f.AddViolation("WT-4", "watch %d remained open without terminating after KILL WATCH succeeded", ke.TargetWatchID)
+			}
+			continue
+		}
+		f.RecordScene(SceneKillWatchChecked, 1)
+		keAt, hasKeAt := ke.At.Get()
 		for _, fr := range wt.frames {
-			if fr.State == history.WatchFrameChanged && !fr.ObservedAt.IsZero() && !ke.At.IsZero() && !fr.ObservedAt.Before(ke.At) {
-				f.AddViolation("WT-4", "watch %d delivered CHANGED frame %d at %s after KILL WATCH at %s", ke.TargetWatchID, fr.FrameSeq, fr.ObservedAt.Format(time.RFC3339Nano), ke.At.Format(time.RFC3339Nano))
+			if fr.State != history.WatchFrameChanged {
+				continue
+			}
+			if obsAt, hasObs := fr.ObservedAt.Get(); hasObs && hasKeAt && !obsAt.Before(keAt) {
+				f.AddViolation("WT-4", "watch %d delivered CHANGED frame %d at %s after KILL WATCH at %s", ke.TargetWatchID, fr.FrameSeq, obsAt.Format(time.RFC3339Nano), keAt.Format(time.RFC3339Nano))
 			}
 		}
-		if end, hasEnd := wt.end.Get(); hasEnd {
-			if r, ok := end.Reason.Get(); !ok || r != reasons.QueryKilled.Reason() {
-				f.AddViolation("WT-4", "killed watch %d ended with reason %q, want QUERY_KILLED", ke.TargetWatchID, r)
+		if r, ok := end.Reason.Get(); !ok || r != reasons.QueryKilled.Reason() {
+			f.AddViolation("WT-4", "killed watch %d ended with reason %q, want QUERY_KILLED", ke.TargetWatchID, r)
+		}
+		if postAt, hasPost := ke.PostEventAt.Get(); hasPost {
+			if endedAt, hasEndedAt := end.EndedAt.Get(); hasEndedAt && endedAt.After(postAt) {
+				f.AddViolation("WT-4", "killed watch %d ended at %s after post-event time %s", ke.TargetWatchID, endedAt.Format(time.RFC3339Nano), postAt.Format(time.RFC3339Nano))
 			}
 		}
 	}
 }
 
-func checkTN4(watches map[int]*watchTrace, fences []FenceEvent, f *checkcore.Findings) {
-	for _, wid := range slices.Sorted(maps.Keys(watches)) {
-		wt := watches[wid]
-		tn, hasTn := wt.invoke.Tenant.Get()
-		if !hasTn {
-			continue
-		}
-		for _, fe := range fences {
-			if fe.Tenant != tn {
-				continue
-			}
-			if fe.FenceTokenRef == wt.invoke.FenceTokenRef {
-				continue
-			}
-			f.RecordScene(SceneFenceEvictionChecked, 1)
-			for _, fr := range wt.frames {
-				if fr.State == history.WatchFrameChanged && !fr.ObservedAt.IsZero() && !fe.At.IsZero() && !fr.ObservedAt.Before(fe.At) {
-					f.AddViolation("TN-4", "watch %d of tenant %q delivered CHANGED at %s after mismatched FENCE TENANT at %s", wid, tn.ID, fr.ObservedAt.Format(time.RFC3339Nano), fe.At.Format(time.RFC3339Nano))
-				}
-			}
-			end, hasEnd := wt.end.Get()
-			if !hasEnd {
-				if fe.PostFenceAt.IsSome() {
-					f.AddViolation("TN-4", "watch %d of tenant %q remained active past post-fence operation after mismatched FENCE TENANT", wid, tn.ID)
-				}
-				continue
-			}
-			if r, ok := end.Reason.Get(); !ok || r != reasons.TenantFenced.Reason() {
-				f.AddViolation("TN-4", "watch %d of tenant %q ended with reason %q, want TENANT_FENCED after mismatched FENCE TENANT", wid, tn.ID, r)
-			}
-			if postAt, hasPost := fe.PostFenceAt.Get(); hasPost && !end.EndedAt.IsZero() && end.EndedAt.After(postAt) {
-				f.AddViolation("TN-4", "watch %d of tenant %q terminated at %s after post-fence operation at %s", wid, tn.ID, end.EndedAt.Format(time.RFC3339Nano), postAt.Format(time.RFC3339Nano))
-			}
-		}
+func terminatedBeforeEvent(wt *watchTrace, eventAt opt.Val[time.Time], committedLSN opt.Val[logentry.LSN]) bool {
+	end, hasEnd := wt.end.Get()
+	if !hasEnd || end.Outcome != history.OK {
+		return false
 	}
+	if cLSN, hasCLSN := committedLSN.Get(); hasCLSN {
+		for _, fr := range wt.frames {
+			if fr.State == history.WatchFrameChanged {
+				if wm, ok := fr.Watermark.Get(); ok && wm.LSN < cLSN {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	evAt, hasEvAt := eventAt.Get()
+	endedAt, hasEndedAt := end.EndedAt.Get()
+	return hasEvAt && hasEndedAt && endedAt.Before(evAt)
 }
 
 func checkWT5(obs []SnapshotObservation, f *checkcore.Findings) {
@@ -582,7 +850,11 @@ func checkWT5(obs []SnapshotObservation, f *checkcore.Findings) {
 			f.AddViolation("WT-5", "watch %d blocked OLTP progress while idle in Phase 2", o.WatchID)
 			continue
 		}
-		if o.MaxAllowedIdleAge > 0 && o.ObservedOldestAge > o.MaxAllowedIdleAge {
+		if o.MaxAllowedIdleAge <= 0 {
+			f.AddViolation("WT-5", "watch %d has non-positive MaxAllowedIdleAge %s", o.WatchID, o.MaxAllowedIdleAge)
+			continue
+		}
+		if o.ObservedOldestAge > o.MaxAllowedIdleAge {
 			f.AddViolation("WT-5", "watch %d retained Phase 1 snapshot into Phase 2: osmia_snapshot_oldest_age_seconds=%s exceeds idle threshold %s", o.WatchID, o.ObservedOldestAge, o.MaxAllowedIdleAge)
 			continue
 		}

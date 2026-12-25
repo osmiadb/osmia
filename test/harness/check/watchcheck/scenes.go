@@ -11,7 +11,6 @@ const (
 	SceneSharedChangeCaught    = "watch_shared_change_caught"
 	SceneHistoryTrimConverged  = "watch_history_trim_converged"
 	SceneAuthEvictionChecked   = "watch_auth_eviction_checked"
-	SceneFenceEvictionChecked  = "watch_fence_eviction_checked"
 	SceneKillWatchChecked      = "watch_kill_watch_checked"
 	SceneSnapshotReleased      = "watch_snapshot_released"
 )
@@ -24,7 +23,6 @@ var allSceneNames = []string{
 	SceneSharedChangeCaught,
 	SceneHistoryTrimConverged,
 	SceneAuthEvictionChecked,
-	SceneFenceEvictionChecked,
 	SceneKillWatchChecked,
 	SceneSnapshotReleased,
 }

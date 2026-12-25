@@ -12,12 +12,13 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/check/watchcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
@@ -74,16 +75,16 @@ func TestRunFaultsWatchSkipsMinWatermarkCatchUp(t *testing.T) {
 			}
 			var (
 				readerDone atomic.Bool
+				followWM   string
 				gotRows    [][]history.Value
 				readID     int
 				readErr    error
 			)
 			reader := testworkers.Start(1, func(int) error {
 				defer readerDone.Store(true)
-				_, gotRows, readID, readErr = e.queryWatermarkAndRows(ctx, history.EntryGRPC, tn, sqlText, "m34.wt1.reader", wm2Raw, opt.None[int]())
+				followWM, gotRows, readID, readErr = e.queryWatermarkAndRows(ctx, history.EntryGRPC, tn, sqlText, "m34.wt1.reader", wm2Raw, opt.None[int]())
 				return readErr
 			})
-			// Wait until reader is active (or already finished on the defective build).
 			_ = waitWatchInFlightTag(ctx, e, "m34.wt1.reader", &readerDone)
 			for range 25 {
 				if readerDone.Load() {
@@ -97,21 +98,30 @@ func TestRunFaultsWatchSkipsMinWatermarkCatchUp(t *testing.T) {
 			if err := errors.Join(writer.Wait(), reader.Wait()); err != nil {
 				return nil, err
 			}
-			obsLSN := wm1Dec.LSN
-			if hasRowID(gotRows, 2) {
-				obsLSN = wm2Dec.LSN
+			if followWM == "" {
+				return nil, errors.New("wt1 reader returned empty watermark")
+			}
+			followDec, err := history.DecodeWatchWatermark(followWM)
+			if err != nil {
+				return nil, fmt.Errorf("decode wt1 reader watermark: %w", err)
+			}
+			obsLSN := followDec.LSN
+			if !hasRowID(gotRows, 2) && obsLSN >= wm2Dec.LSN {
+				obsLSN = wm1Dec.LSN
 			}
 			cs := []watchcheck.CausalReadState{{
 				ReadID:         readID,
-				ShardID:        e.sm.ShardForTenant(1, tn),
+				ShardID:        e.sm.ShardForTenant(followDec.TenantTypeID, tn),
 				ObservedLSN:    obsLSN,
-				ObservedRefLSN: wm2Dec.RefLSN,
-				ObservedCatVer: wm2Dec.CatalogVersion,
-				ObservedEpoch:  wm2Dec.ShardMapEpoch,
+				ObservedRefLSN: followDec.RefLSN,
+				ObservedCatVer: followDec.CatalogVersion,
+				ObservedEpoch:  followDec.ShardMapEpoch,
+				ObservedRows:   opt.Some(gotRows),
 			}}
 			return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {
 				return watchcheck.Check(watchcheck.Input{
 					ShardMap:     e.sm,
+					TenantLayout: e.layout,
 					RawFrames:    rawFrames,
 					WatchRecords: recs,
 					CausalStates: cs,
@@ -144,8 +154,18 @@ func TestRunFaultsWatchDropsGapCheck(t *testing.T) {
 			}
 			defer func() { _ = setFault(e.ctl, testport.Clock, testport.WatchBeforeRegister, false) }()
 
-			_, wCh, dCh, cancel := openWatchAndAwaitWatching(ctx, e, e.grpcClient, history.WatchProtocolGRPC, 0, tn, "", "", sqlText, "m34.wt2gap.w", wm1Raw)
-			defer cancel()
+			ws, err := e.openWatchStream(ctx, watchOpenReq{
+				Client:  e.grpcClient,
+				Proto:   history.WatchProtocolGRPC,
+				Tenant:  tn,
+				SQL:     sqlText,
+				Tag:     "m34.wt2gap.w",
+				AfterWM: wm1Raw,
+			})
+			if err != nil {
+				return nil, err
+			}
+			defer ws.close()
 			if err := waitFaultStalled(e.ctl, testport.Clock, testport.WatchBeforeRegister); err != nil {
 				return nil, err
 			}
@@ -156,32 +176,33 @@ func TestRunFaultsWatchDropsGapCheck(t *testing.T) {
 			if _, err := e.execTx(ctx, tn, "", "INSERT INTO "+watchTenantTable+" (id, qty) VALUES (2, 200)"); err != nil {
 				return nil, err
 			}
-			if err := waitSceneIncrease(e.ctl, testport.WatchShardApplied, beforeApply); err != nil {
-				return nil, err
-			}
-			if _, err := sceneCountOf(e.ctl, testport.WatchRefApplied); err != nil {
+			if err := waitSceneAtLeast(e.ctl, testport.WatchShardApplied, beforeApply+1); err != nil {
 				return nil, err
 			}
 			if err := setFault(e.ctl, testport.Clock, testport.WatchBeforeRegister, false); err != nil {
 				return nil, err
 			}
-			first, ok := <-wCh
+			first, ok := <-ws.watching
 			if !ok {
-				res := <-dCh
+				res := ws.wait()
 				return nil, fmt.Errorf("watch ended without frame: %w", res.err)
 			}
 			if first.State == history.WatchFrameWatching {
-				cancel()
+				ws.cancel()
 			} else if len(defects) == 0 {
-				afterGap, _ := sceneCountOf(e.ctl, testport.WatchGapTriggered)
+				afterGap, gerr := sceneCountOf(e.ctl, testport.WatchGapTriggered)
+				if gerr != nil {
+					return nil, gerr
+				}
 				if afterGap <= beforeGap {
 					return nil, errors.New("expected watch_gap_triggered scene on clean gap check")
 				}
 			}
-			<-dCh
+			ws.wait()
 			return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {
 				return watchcheck.Check(watchcheck.Input{
 					ShardMap:     e.sm,
+					TenantLayout: e.layout,
 					RawFrames:    rawFrames,
 					WatchRecords: recs,
 					Findings:     f,
@@ -205,27 +226,37 @@ func TestRunFaultsWatchIgnoresCatalogNameKey(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			// Drop and recreate w_items with the same name and zero rows.
 			if err := e.execCatalog(ctx,
 				"DROP TABLE "+watchTenantTable,
 				"CREATE TABLE "+watchTenantTable+" (tn "+watchTenantType+", id INT64, qty INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
 			); err != nil {
 				return nil, err
 			}
-			_, wCh, dCh, cancel := openWatchAndAwaitWatching(ctx, e, e.grpcClient, history.WatchProtocolGRPC, 0, tn, "", "", sqlText, "m34.wt2cat.w", wm0Raw)
-			defer cancel()
-			first, ok := <-wCh
+			ws, err := e.openWatchStream(ctx, watchOpenReq{
+				Client:  e.grpcClient,
+				Proto:   history.WatchProtocolGRPC,
+				Tenant:  tn,
+				SQL:     sqlText,
+				Tag:     "m34.wt2cat.w",
+				AfterWM: wm0Raw,
+			})
+			if err != nil {
+				return nil, err
+			}
+			defer ws.close()
+			first, ok := <-ws.watching
 			if !ok {
-				res := <-dCh
+				res := ws.wait()
 				return nil, fmt.Errorf("watch ended without frame: %w", res.err)
 			}
 			if first.State == history.WatchFrameWatching {
-				cancel()
+				ws.cancel()
 			}
-			<-dCh
+			ws.wait()
 			return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {
 				return watchcheck.Check(watchcheck.Input{
 					ShardMap:     e.sm,
+					TenantLayout: e.layout,
 					RawFrames:    rawFrames,
 					WatchRecords: recs,
 					Findings:     f,
@@ -253,8 +284,18 @@ func TestRunFaultsWatchLeaksUnappliedAppend(t *testing.T) {
 			}
 			defer func() { _ = setFault(e.ctl, testport.Clock, testport.WatchBeforeRegister, false) }()
 
-			_, wCh, dCh, cancel := openWatchAndAwaitWatching(ctx, e, e.grpcClient, history.WatchProtocolGRPC, 0, tn, "", "", sqlText, "m34.wt2pend.w", wm1Raw)
-			defer cancel()
+			ws, err := e.openWatchStream(ctx, watchOpenReq{
+				Client:  e.grpcClient,
+				Proto:   history.WatchProtocolGRPC,
+				Tenant:  tn,
+				SQL:     sqlText,
+				Tag:     "m34.wt2pend.w",
+				AfterWM: wm1Raw,
+			})
+			if err != nil {
+				return nil, err
+			}
+			defer ws.close()
 			if err := waitFaultStalled(e.ctl, testport.Clock, testport.WatchBeforeRegister); err != nil {
 				return nil, err
 			}
@@ -278,17 +319,17 @@ func TestRunFaultsWatchLeaksUnappliedAppend(t *testing.T) {
 				_ = writer.Wait()
 				return nil, err
 			}
-			first, ok := <-wCh
+			first, ok := <-ws.watching
 			if !ok {
-				res := <-dCh
+				res := ws.wait()
 				_ = setFault(e.ctl, testport.Clock, testport.WatchApplyHold, false)
 				_ = writer.Wait()
 				return nil, fmt.Errorf("watch ended without frame: %w", res.err)
 			}
 			if first.State == history.WatchFrameWatching {
-				cancel()
+				ws.cancel()
 			}
-			<-dCh
+			ws.wait()
 			if err := setFault(e.ctl, testport.Clock, testport.WatchApplyHold, false); err != nil {
 				return nil, err
 			}
@@ -298,6 +339,7 @@ func TestRunFaultsWatchLeaksUnappliedAppend(t *testing.T) {
 			return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {
 				return watchcheck.Check(watchcheck.Input{
 					ShardMap:         e.sm,
+					TenantLayout:     e.layout,
 					RawFrames:        rawFrames,
 					WatchRecords:     recs,
 					UnappliedPending: true,
@@ -308,7 +350,7 @@ func TestRunFaultsWatchLeaksUnappliedAppend(t *testing.T) {
 	})
 }
 
-// 5. DefectWatchSwallowsHistoryTrimmed -> WT-3 (small 256B history budget, not 128 MiB).
+// 5. DefectWatchSwallowsHistoryTrimmed -> WT-3 (small 256B history budget).
 func TestRunFaultsWatchSwallowsHistoryTrimmed(t *testing.T) {
 	checkDefect(t, testport.DefectWatchSwallowsHistoryTrimmed, ofInvariant("WT-3"), func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
 		return runWatchScenario(ctx, root, s, watchScenarioCfg{defects: defects, historyBudget: 256}, func(ctx context.Context, e *watchEnv) (func([]commitlog.FrameEntry, []history.WatchRecord, *checkcore.Findings) error, error) {
@@ -334,33 +376,56 @@ func TestRunFaultsWatchSwallowsHistoryTrimmed(t *testing.T) {
 			}
 			defer func() { _ = setFault(e.ctl, testport.Clock, testport.WatchBeforeRegister, false) }()
 
-			_, wCh, dCh, cancel := openWatchAndAwaitWatching(ctx, e, e.grpcClient, history.WatchProtocolGRPC, 0, tn, "", "", sqlText, "m34.wt3.w", wm1Raw)
-			defer cancel()
+			ws, err := e.openWatchStream(ctx, watchOpenReq{
+				Client:  e.grpcClient,
+				Proto:   history.WatchProtocolGRPC,
+				Tenant:  tn,
+				SQL:     sqlText,
+				Tag:     "m34.wt3.w",
+				AfterWM: wm1Raw,
+			})
+			if err != nil {
+				return nil, err
+			}
+			defer ws.close()
 			if err := waitFaultStalled(e.ctl, testport.Clock, testport.WatchBeforeRegister); err != nil {
 				return nil, err
 			}
-			// Mutate watched table then write enough filler rows to evict L2 from the 256B history.
+			beforeApply, err := sceneCountOf(e.ctl, testport.WatchShardApplied)
+			if err != nil {
+				return nil, err
+			}
 			if _, err := e.execTx(ctx, tn, "", "INSERT INTO "+watchTenantTable+" (id, qty) VALUES (2, 55)"); err != nil {
 				return nil, err
 			}
 			pad := strings.Repeat("x", 64)
+			var lastWM string
 			for i := range 12 {
-				if _, err := e.execTx(ctx, tn, "", fmt.Sprintf("INSERT INTO %s (id, pad) VALUES (%d, '%s')", watchFillerTable, i+1, pad)); err != nil {
-					return nil, err
+				resp, werr := e.execTx(ctx, tn, "", fmt.Sprintf("INSERT INTO %s (id, pad) VALUES (%d, '%s')", watchFillerTable, i+1, pad))
+				if werr != nil {
+					return nil, werr
 				}
+				lastWM = resp.GetWatermark()
+			}
+			lastDec, err := history.DecodeWatchWatermark(lastWM)
+			if err != nil {
+				return nil, fmt.Errorf("decode last filler watermark: %w", err)
+			}
+			if err := waitSceneAtLeast(e.ctl, testport.WatchShardApplied, beforeApply+13); err != nil {
+				return nil, err
 			}
 			if err := setFault(e.ctl, testport.Clock, testport.WatchBeforeRegister, false); err != nil {
 				return nil, err
 			}
-			first, ok := <-wCh
+			first, ok := <-ws.watching
 			if !ok {
-				res := <-dCh
+				res := ws.wait()
 				return nil, fmt.Errorf("watch ended without frame: %w", res.err)
 			}
 			if first.State == history.WatchFrameWatching {
-				cancel()
+				ws.cancel()
 			}
-			<-dCh
+			ws.wait()
 			afterTrim, err := sceneCountOf(e.ctl, testport.WatchHistoryTrimmed)
 			if err != nil {
 				return nil, err
@@ -372,12 +437,13 @@ func TestRunFaultsWatchSwallowsHistoryTrimmed(t *testing.T) {
 			return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {
 				return watchcheck.Check(watchcheck.Input{
 					ShardMap:     e.sm,
+					TenantLayout: e.layout,
 					RawFrames:    rawFrames,
 					WatchRecords: recs,
 					HistoryTrims: []watchcheck.HistoryTrimWindow{{
 						ShardID: shardID,
 						FromLSN: wm1Dec.LSN,
-						ToLSN:   wm1Dec.LSN + 13,
+						ToLSN:   lastDec.LSN,
 					}},
 					Findings: f,
 				})
@@ -417,29 +483,43 @@ func TestRunFaultsWatchSkipsPreSendAuthRecheck(t *testing.T) {
 			defer watcherClient.close()
 
 			sqlText := "SELECT id, qty FROM " + watchTenantTable + " ORDER BY id"
-			wid, wCh, dCh, cancel := openWatchAndAwaitWatching(ctx, e, watcherClient, history.WatchProtocolGRPC, 0, tn, "", "", sqlText, "m34.wt4.w", "")
-			defer cancel()
-			if fr, ok := <-wCh; !ok || fr.State != history.WatchFrameWatching {
-				res := <-dCh
+			ws, err := e.openWatchStream(ctx, watchOpenReq{
+				Client: watcherClient,
+				Proto:  history.WatchProtocolGRPC,
+				Tenant: tn,
+				SQL:    sqlText,
+				Tag:    "m34.wt4.w",
+			})
+			if err != nil {
+				return nil, err
+			}
+			defer ws.close()
+			if fr, ok := <-ws.watching; !ok || fr.State != history.WatchFrameWatching {
+				res := ws.wait()
 				return nil, fmt.Errorf("expected initial WATCHING frame, got ok=%t fr=%+v err=%w", ok, fr, res.err)
 			}
 			revokeAt := clock.Real{}.Now()
 			if err := e.execCatalog(ctx, "REVOKE SELECT ON TABLE public."+watchTenantTable+" FROM watcher_role"); err != nil {
 				return nil, err
 			}
-			// On the clean server REVOKE terminates the Watch with PERMISSION_DENIED;
-			// on the defective server the row write triggers CHANGED after REVOKE.
 			if _, err := e.execTx(ctx, tn, "", "INSERT INTO "+watchTenantTable+" (id, qty) VALUES (2, 88)"); err != nil {
 				return nil, err
 			}
-			res := <-dCh
+			res, finished := waitWatchResult(ws, watchWaitLimit)
+			if !finished {
+				ws.cancel()
+				_ = ws.wait()
+				return nil, errors.New("watch did not terminate after REVOKE")
+			}
+			postAt := clock.Real{}.Now()
 			_ = res
 			return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {
 				return watchcheck.Check(watchcheck.Input{
 					ShardMap:     e.sm,
+					TenantLayout: e.layout,
 					RawFrames:    rawFrames,
 					WatchRecords: recs,
-					AuthEvents:   []watchcheck.AuthEvent{{WatchID: wid, At: revokeAt, Reason: "permission_denied"}},
+					AuthEvents:   []watchcheck.AuthEvent{{WatchID: ws.id, At: opt.Some(revokeAt), PostEventAt: opt.Some(postAt), Reason: "permission_denied"}},
 					Findings:     f,
 				})
 			}, nil
@@ -447,7 +527,7 @@ func TestRunFaultsWatchSkipsPreSendAuthRecheck(t *testing.T) {
 	})
 }
 
-// 7. DefectWatchIgnoresFenceApply -> TN-4.
+// 7. DefectWatchIgnoresFenceApply -> TN-4 (verified exclusively by fencecheck.CheckWatches).
 func TestRunFaultsWatchIgnoresFenceApply(t *testing.T) {
 	checkDefect(t, testport.DefectWatchIgnoresFenceApply, ofInvariant("TN-4"), func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
 		return runWatchScenario(ctx, root, s, watchScenarioCfg{defects: defects}, func(ctx context.Context, e *watchEnv) (func([]commitlog.FrameEntry, []history.WatchRecord, *checkcore.Findings) error, error) {
@@ -456,40 +536,77 @@ func TestRunFaultsWatchIgnoresFenceApply(t *testing.T) {
 				return nil, err
 			}
 			sqlText := "SELECT id, qty FROM " + watchTenantTable + " ORDER BY id"
-			_, wCh, dCh, cancel := openWatchAndAwaitWatching(ctx, e, e.grpcClient, history.WatchProtocolGRPC, 0, tn, "", "", sqlText, "m34.tn4.w", "")
-			defer cancel()
-			if fr, ok := <-wCh; !ok || fr.State != history.WatchFrameWatching {
-				res := <-dCh
-				return nil, fmt.Errorf("expected initial WATCHING frame, got ok=%t fr=%+v err=%w", ok, fr, res.err)
-			}
-			fenceTok, fenceRef, err := mustFenceToken(tn)
+			ws, err := e.openWatchStream(ctx, watchOpenReq{
+				Client: e.grpcClient,
+				Proto:  history.WatchProtocolGRPC,
+				Tenant: tn,
+				SQL:    sqlText,
+				Tag:    "m34.tn4.w",
+			})
 			if err != nil {
 				return nil, err
 			}
-			fenceAt := clock.Real{}.Now()
-			if _, err := e.execTx(ctx, tn, fenceTok, "FENCE TENANT FORCE"); err != nil {
+			defer ws.close()
+			if fr, ok := <-ws.watching; !ok || fr.State != history.WatchFrameWatching {
+				res := ws.wait()
+				return nil, fmt.Errorf("expected initial WATCHING frame, got ok=%t fr=%+v err=%w", ok, fr, res.err)
+			}
+			fenceTok, _, err := mustFenceToken(tn)
+			if err != nil {
 				return nil, err
 			}
+			beforeApply, err := sceneCountOf(e.ctl, testport.WatchShardApplied)
+			if err != nil {
+				return nil, err
+			}
+			fenceInvoked := e.rec.nextMark()
+			fenceResp, err := e.execTx(ctx, tn, fenceTok, "FENCE TENANT FORCE")
+			if err != nil {
+				return nil, err
+			}
+			fenceEnded := e.rec.nextMark()
+			fenceDec, err := history.DecodeWatchWatermark(fenceResp.GetWatermark())
+			if err != nil {
+				return nil, fmt.Errorf("decode fence watermark: %w", err)
+			}
+			if err := waitSceneAtLeast(e.ctl, testport.WatchShardApplied, beforeApply+1); err != nil {
+				return nil, err
+			}
+			// Drain cleanly on the clean server before the post-fence INSERT so
+			// TENANT_FENCED completes strictly before postFenceMark by happens-before.
+			res, finished := waitWatchResult(ws, 150*time.Millisecond)
 			if _, err := e.execTx(ctx, tn, fenceTok, "INSERT INTO "+watchTenantTable+" (id, qty) VALUES (2, 123)"); err != nil {
 				return nil, err
 			}
-			postAt := clock.Real{}.Now()
-			res := <-dCh
-			_ = res
+			if !finished {
+				res, finished = waitWatchResult(ws, watchWaitLimit)
+				if !finished {
+					ws.cancel()
+					res = ws.wait()
+				}
+			}
+			postFenceMark := e.rec.nextMark()
+			wMark := 0
+			if m, ok := res.watchingMark.Get(); ok {
+				wMark = m
+			}
+			active := []fencecheck.ActiveWatch{{
+				WatchID:       ws.id,
+				Tenant:        tn,
+				WatchingAt:    wMark,
+				FrameMarks:    res.frameMarks,
+				ChangedMarks:  res.changedMarks,
+				ChangedLSN:    res.changedLSN,
+				EndedMark:     opt.Some(res.endedMark),
+				EndedReason:   res.end.Reason,
+				PostFenceMark: opt.Some(postFenceMark),
+			}}
+			parsedFence, perr := syntax.Parse("FENCE TENANT FORCE")
+			if perr != nil {
+				return nil, perr
+			}
 			return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {
-				return watchcheck.Check(watchcheck.Input{
-					ShardMap:     e.sm,
-					RawFrames:    rawFrames,
-					WatchRecords: recs,
-					FenceEvents: []watchcheck.FenceEvent{{
-						Tenant:        history.TenantRef{Type: "public." + watchTenantType, ID: tn},
-						ShardID:       e.sm.ShardForTenant(ids.TenantTypeID(1), tn),
-						FenceTokenRef: opt.Some(fenceRef),
-						At:            fenceAt,
-						PostFenceAt:   opt.Some(postAt),
-					}},
-					Findings: f,
-				})
+				return checkWatchFences(e.layout, rawFrames, fenceDec.LSN, tn, fenceTok, fenceInvoked, fenceEnded, parsedFence.Statement, active, f)
 			}, nil
 		})
 	})
@@ -504,16 +621,24 @@ func TestRunFaultsWatchPinsPhase1Snapshot(t *testing.T) {
 				return nil, err
 			}
 			sqlText := "SELECT id, qty FROM " + watchTenantTable + " ORDER BY id"
-			wid, wCh, dCh, cancel := openWatchAndAwaitWatching(ctx, e, e.grpcClient, history.WatchProtocolGRPC, 0, tn, "", "", sqlText, "m34.wt5.w", "")
-			defer cancel()
-			if fr, ok := <-wCh; !ok || fr.State != history.WatchFrameWatching {
-				res := <-dCh
+			ws, err := e.openWatchStream(ctx, watchOpenReq{
+				Client: e.grpcClient,
+				Proto:  history.WatchProtocolGRPC,
+				Tenant: tn,
+				SQL:    sqlText,
+				Tag:    "m34.wt5.w",
+			})
+			if err != nil {
+				return nil, err
+			}
+			defer ws.close()
+			if fr, ok := <-ws.watching; !ok || fr.State != history.WatchFrameWatching {
+				res := ws.wait()
 				return nil, fmt.Errorf("expected initial WATCHING frame, got ok=%t fr=%+v err=%w", ok, fr, res.err)
 			}
 			if _, err := e.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: (60 * time.Second).String()}); err != nil {
 				return nil, err
 			}
-			// Execute an unrelated OLTP write to advance leader time and prove OLTP progress.
 			if _, err := e.execTx(ctx, tn, "", "INSERT INTO "+watchFillerTable+" (id, pad) VALUES (1, 'ok')"); err != nil {
 				return nil, err
 			}
@@ -521,15 +646,16 @@ func TestRunFaultsWatchPinsPhase1Snapshot(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			cancel()
-			<-dCh
+			ws.cancel()
+			ws.wait()
 			return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {
 				return watchcheck.Check(watchcheck.Input{
 					ShardMap:     e.sm,
+					TenantLayout: e.layout,
 					RawFrames:    rawFrames,
 					WatchRecords: recs,
 					SnapshotEvidence: []watchcheck.SnapshotObservation{{
-						WatchID:                    wid,
+						WatchID:                    ws.id,
 						OLTPCommittedAfterWatching: true,
 						ObservedOldestAge:          oldestAge,
 						MaxAllowedIdleAge:          5 * time.Second,

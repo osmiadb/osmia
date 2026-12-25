@@ -291,3 +291,117 @@ func TestCheckWatchesTN4TerminationAndInFlightFrames(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckWatchesTN4RulesAndNegativeControls(t *testing.T) {
+	digest := sha256.Sum256([]byte("fence-secret-1"))
+	fenceKey, err := keyspace.TenantFenceKey(sqlmodel.DefaultTenantLayout().Keyspace("t0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tf := keyspace.TenantFence{FenceID: [16]byte{9}, TokenDigest: digest}
+	parsed, perr := syntax.Parse("FENCE TENANT FORCE")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	setup := func(oc history.Outcome) (*Checker, *checkcore.HistoryIndex) {
+		h := &checkcore.HistoryIndex{
+			Ops: []history.Op{{
+				ID:      0,
+				Outcome: oc,
+				Invoked: 2,
+				Ended:   4,
+				Request: &history.Request{
+					Tenant:     opt.Some("t0"),
+					FenceToken: opt.Some("fence-secret-1"),
+					Body:       history.ExecuteTxRequest{Steps: []history.Step{{SQL: "FENCE TENANT FORCE"}}},
+				},
+			}},
+			Statements: [][]syntax.Statement{{parsed.Statement}},
+			CommitOp:   map[logentry.LSN]int{10: 0},
+		}
+		c := NewChecker(sqlmodel.DefaultTenantLayout())
+		var f0 checkcore.Findings
+		c.Apply(h, &checkcore.IdempotencyIndex{Marker: []int64{0}}, &f0, 10, 0, []checkcore.FenceWrite{{Key: string(fenceKey), Value: keyspace.EncodeTenantFence(tf)}}, nil)
+		if len(f0.Violations()) != 0 {
+			t.Fatalf("Apply setup violations = %+v", f0.Violations())
+		}
+		return &c, h
+	}
+
+	cases := []struct {
+		name       string
+		outcome    history.Outcome
+		watch      ActiveWatch
+		wantCount  int
+		wantSubstr string
+		wantScene  uint64
+	}{
+		{
+			name:      "clean_eviction_credits_watch_scene_not_query_scene",
+			outcome:   history.OK,
+			watch:     ActiveWatch{WatchID: 1, Tenant: "t0", WatchingAt: 1, EndedMark: opt.Some(4), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(6)},
+			wantCount: 0,
+			wantScene: 1,
+		},
+		{
+			name:       "entry_refusal_tokenless_watching_after_fence",
+			outcome:    history.OK,
+			watch:      ActiveWatch{WatchID: 2, Tenant: "t0", WatchingAt: 5, FrameMarks: []int{5, 8}, ChangedMarks: []int{8}, PostFenceMark: opt.Some(6)},
+			wantCount:  1,
+			wantSubstr: "entered WATCHING",
+		},
+		{
+			name:      "pre_fence_changed_and_end_during_inflight_fence_excluded",
+			outcome:   history.OK,
+			watch:     ActiveWatch{WatchID: 3, Tenant: "t0", WatchingAt: 1, FrameMarks: []int{3}, ChangedMarks: []int{3}, EndedMark: opt.Some(3), PostFenceMark: opt.Some(6)},
+			wantCount: 0,
+		},
+		{
+			name:       "unknown_fence_outcome_with_committed_wal_still_checked",
+			outcome:    history.Unknown,
+			watch:      ActiveWatch{WatchID: 4, Tenant: "t0", WatchingAt: 1, ChangedMarks: []int{8}, PostFenceMark: opt.Some(6)},
+			wantCount:  2,
+			wantSubstr: "CHANGED",
+		},
+		{
+			name:       "open_watch_without_post_fence_mark_violates",
+			outcome:    history.OK,
+			watch:      ActiveWatch{WatchID: 5, Tenant: "t0", WatchingAt: 1},
+			wantCount:  1,
+			wantSubstr: "without terminating",
+		},
+		{
+			name:       "ended_after_post_fence_mark_violates",
+			outcome:    history.OK,
+			watch:      ActiveWatch{WatchID: 6, Tenant: "t0", WatchingAt: 1, EndedMark: opt.Some(8), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(6)},
+			wantCount:  1,
+			wantSubstr: "after post-fence mark",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, h := setup(tc.outcome)
+			var f checkcore.Findings
+			c.CheckWatches(h, &f, []ActiveWatch{tc.watch})
+			vs := f.Violations()
+			if len(vs) != tc.wantCount {
+				t.Fatalf("violations = %+v (len %d), want %d", vs, len(vs), tc.wantCount)
+			}
+			for _, v := range vs {
+				if v.Invariant != "TN-4" {
+					t.Fatalf("unexpected invariant %q: %s", v.Invariant, v.Message)
+				}
+			}
+			if tc.wantSubstr != "" && !strings.Contains(vs[0].Message, tc.wantSubstr) {
+				t.Fatalf("violation message = %q, want substring %q", vs[0].Message, tc.wantSubstr)
+			}
+			if got := f.Scenes()[SceneFenceEvictedWatch]; got != tc.wantScene {
+				t.Fatalf("SceneFenceEvictedWatch = %d, want %d", got, tc.wantScene)
+			}
+			if got := f.Scenes()[SceneFenceRefusedQuery]; got != 0 {
+				t.Fatalf("SceneFenceRefusedQuery = %d, want 0 (Watch must not credit Query scene)", got)
+			}
+		})
+	}
+}

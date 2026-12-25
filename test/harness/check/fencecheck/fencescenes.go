@@ -66,6 +66,9 @@ const (
 	// SceneFenceCutWhileFenced is a request of a tenant with a fence in its
 	// window without the fence_token, whose client cut its connection.
 	SceneFenceCutWhileFenced = "fence_cut_while_fenced"
+	// SceneFenceEvictedWatch is an active Watch evicted with TENANT_FENCED
+	// by a mismatched fence transition (checked by CheckWatches for TN-4).
+	SceneFenceEvictedWatch = "fence_evicted_watch"
 )
 
 // FenceSceneNames are the scenes of the checks of the fences that each run

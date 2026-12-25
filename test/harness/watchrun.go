@@ -2,9 +2,11 @@ package harness
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -12,8 +14,11 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connectproto"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
@@ -22,19 +27,25 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
-	"github.com/osmiadb/osmia/test/harness/check/watchcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
-	"github.com/osmiadb/osmia/test/harness/workload"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 const (
-	watchTenantType   = "h_tenant"
-	watchTenantTable  = "w_items"
-	watchGlobalTable  = "w_global"
-	watchSharedTable  = "w_plans"
-	watchFillerTable  = "w_filler"
-	watchPollInterval = 10 * time.Millisecond
-	watchPollTries    = 500
+	watchTenantType    = "h_tenant"
+	watchTenantTable   = "w_items"
+	watchGlobalTable   = "w_global"
+	watchSharedTable   = "w_plans"
+	watchFillerTable   = "w_filler"
+	watchTierTable     = "w_tiers"
+	watchCustomerTable = "w_customers"
+	watchOrderTable    = "w_orders"
+	watchDropTable     = "w_drop_tbl"
+	watchStreamName    = "w_events"
+	watchConsumerName  = "w_consumer"
+	watchPollInterval  = 10 * time.Millisecond
+	watchPollTries     = 500
+	watchWaitLimit     = 2 * time.Second
 )
 
 var watchClockStart = time.Date(2100, 1, 1, 12, 0, 0, 0, time.UTC)
@@ -43,7 +54,9 @@ type watchRecorder struct {
 	mu      sync.Mutex
 	nextID  int
 	nextSeq int
-	mark    int
+	curMark int
+	sink    io.Writer
+	sinkErr error
 	recs    []history.WatchRecord
 }
 
@@ -54,18 +67,36 @@ func (r *watchRecorder) allocID() int {
 	return r.nextID
 }
 
-func (r *watchRecorder) append(kind history.WatchRecordKind) int {
+func (r *watchRecorder) nextMark() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	seq := r.nextSeq
+	r.curMark++
+	return r.curMark
+}
+
+func (r *watchRecorder) append(kind history.WatchRecordKind) (seq, mark int, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	seq = r.nextSeq
 	r.nextSeq++
-	r.mark++
-	r.recs = append(r.recs, history.WatchRecord{
+	r.curMark++
+	mark = r.curMark
+	rec := history.WatchRecord{
 		Seq:        seq,
-		PrefixMark: r.mark,
+		PrefixMark: mark,
 		Kind:       kind,
-	})
-	return seq
+	}
+	r.recs = append(r.recs, rec)
+	if r.sink != nil && r.sinkErr == nil {
+		b, merr := json.Marshal(rec, json.Deterministic(true))
+		if merr == nil {
+			_, merr = r.sink.Write(append(b, '\n'))
+		}
+		if merr != nil {
+			r.sinkErr = fmt.Errorf("write watch record %d: %w", seq, merr)
+		}
+	}
+	return seq, mark, r.sinkErr
 }
 
 func (r *watchRecorder) snapshot() []history.WatchRecord {
@@ -91,6 +122,7 @@ type watchEnv struct {
 	httpClient *serverClient
 	auth       authIdentity
 	sm         shardmap.Map
+	layout     sqlmodel.TenantLayout
 }
 
 func (e *watchEnv) clientFor(proto history.WatchProtocol) *serverClient {
@@ -121,51 +153,155 @@ func (e *watchEnv) execTx(ctx context.Context, tenant, fenceToken string, sqls .
 	})
 }
 
+func watchErrorMeta(err error) map[string]string {
+	ce, ok := errors.AsType[*connect.Error](err)
+	if !ok {
+		return nil
+	}
+	for _, d := range ce.Details() {
+		m, derr := connectproto.UnmarshalErrorDetail(d)
+		if derr != nil {
+			continue
+		}
+		if info, ok := m.(*errdetails.ErrorInfo); ok {
+			if md := info.GetMetadata(); len(md) > 0 {
+				return maps.Clone(md)
+			}
+		}
+	}
+	return nil
+}
+
+func encodeWatchProtoParams(params []history.Value) (map[string]*osmiav1.Value, error) {
+	if len(params) == 0 {
+		return nil, nil
+	}
+	return sqlmodel.ProtoParams(params)
+}
+
+type watchReadOpts struct {
+	Client        *serverClient
+	Proto         history.WatchProtocol
+	Worker        int
+	Tenant        string
+	FenceToken    string
+	FenceRef      string
+	SQL           string
+	Params        []history.Value
+	PageSize      opt.Val[uint32]
+	PageToken     opt.Val[string]
+	Tag           string
+	MinWM         string
+	SourceWatchID opt.Val[int]
+}
+
 func (e *watchEnv) queryWatermarkAndRows(ctx context.Context, proto history.WatchProtocol, tenant, sqlText, tag, minWM string, sourceWatchID opt.Val[int]) (wm string, rows [][]history.Value, readID int, err error) {
+	return e.queryWatermarkAndRowsOpts(ctx, watchReadOpts{
+		Client:        e.clientFor(proto),
+		Proto:         proto,
+		Tenant:        tenant,
+		SQL:           sqlText,
+		Tag:           tag,
+		MinWM:         minWM,
+		SourceWatchID: sourceWatchID,
+	})
+}
+
+func (e *watchEnv) queryWatermarkAndRowsOpts(ctx context.Context, opts watchReadOpts) (wm string, rows [][]history.Value, readID int, err error) {
 	readID = e.rec.allocID()
+	cl := opts.Client
+	if cl == nil {
+		cl = e.clientFor(opts.Proto)
+	}
 	var tnRef opt.Val[history.TenantRef]
-	if tenant != "" {
-		tnRef = opt.Some(history.TenantRef{Type: "public." + watchTenantType, ID: tenant})
+	if opts.Tenant != "" {
+		tnRef = opt.Some(history.TenantRef{Type: "public." + watchTenantType, ID: opts.Tenant})
 	}
 	var decMin opt.Val[history.DecodedWatermark]
-	if minWM != "" {
-		if d, derr := history.DecodeWatchWatermark(minWM); derr == nil {
-			decMin = opt.Some(d)
+	if opts.MinWM != "" {
+		d, derr := history.DecodeWatchWatermark(opts.MinWM)
+		if derr != nil {
+			return "", nil, readID, fmt.Errorf("decode min_watermark %q: %w", opts.MinWM, derr)
+		}
+		decMin = opt.Some(d)
+	}
+	protoParams, perr := encodeWatchProtoParams(opts.Params)
+	if perr != nil {
+		return "", nil, readID, perr
+	}
+	var pageSize uint32
+	if ps, ok := opts.PageSize.Get(); ok {
+		pageSize = ps
+	}
+	var pageToken string
+	if pt, ok := opts.PageToken.Get(); ok {
+		pageToken = pt
+	}
+	recordEnd := func(endErr error, cols []string, gotRows [][]history.Value) error {
+		if opts.MinWM == "" {
+			return nil
+		}
+		if endErr == nil {
+			_, _, aerr := e.rec.append(history.WatermarkReadEndRecord{
+				ReadID:  readID,
+				Worker:  opts.Worker,
+				Outcome: history.OK,
+				Columns: cols,
+				Rows:    gotRows,
+				EndedAt: opt.Some(clock.Real{}.Now()),
+			})
+			return aerr
+		}
+		o, code, reason, _ := outcomeOf(endErr)
+		if o == "" {
+			o = history.Unknown
+		}
+		_, _, aerr := e.rec.append(history.WatermarkReadEndRecord{
+			ReadID:   readID,
+			Worker:   opts.Worker,
+			Outcome:  o,
+			Code:     optString(code),
+			Reason:   optString(reason),
+			Metadata: watchErrorMeta(endErr),
+			Error:    opt.Some(endErr.Error()),
+			EndedAt:  opt.Some(clock.Real{}.Now()),
+		})
+		return aerr
+	}
+	if opts.MinWM != "" {
+		if _, _, aerr := e.rec.append(history.WatermarkReadRecord{
+			ReadID:          readID,
+			Worker:          opts.Worker,
+			Method:          history.MethodQuery,
+			Protocol:        opts.Proto,
+			SourceWatchID:   opts.SourceWatchID,
+			Tenant:          tnRef,
+			TokenName:       cl.auth.tokenName,
+			JWT:             cl.auth.jwt,
+			FenceTokenRef:   optString(opts.FenceRef),
+			SQL:             opts.SQL,
+			Params:          opts.Params,
+			PageSize:        opts.PageSize,
+			PageToken:       opts.PageToken,
+			MinWatermarkRaw: opts.MinWM,
+			MinWatermark:    decMin,
+			SentAt:          opt.Some(clock.Real{}.Now()),
+		}); aerr != nil {
+			return "", nil, readID, aerr
 		}
 	}
-	if minWM != "" {
-		e.rec.append(history.WatermarkReadRecord{
-			ReadID:          readID,
-			Method:          history.MethodQuery,
-			Protocol:        proto,
-			SourceWatchID:   sourceWatchID,
-			Tenant:          tnRef,
-			SQL:             sqlText,
-			MinWatermarkRaw: minWM,
-			MinWatermark:    decMin,
-			SentAt:          clock.Real{}.Now(),
-		})
-	}
-	cl := e.clientFor(proto)
 	stream, err := cl.db.Query(ctx, &osmiav1.QueryRequest{
-		Tenant:       check.RequestTenant(tenant),
-		Sql:          sqlText,
-		Tag:          tag,
-		MinWatermark: minWM,
+		Tenant:       check.RequestTenant(opts.Tenant),
+		FenceToken:   opts.FenceToken,
+		Sql:          opts.SQL,
+		Params:       protoParams,
+		PageSize:     pageSize,
+		PageToken:    pageToken,
+		Tag:          opts.Tag,
+		MinWatermark: opts.MinWM,
 	})
 	if err != nil {
-		if minWM != "" {
-			o, code, reason, _ := outcomeOf(err)
-			e.rec.append(history.WatermarkReadEndRecord{
-				ReadID:  readID,
-				Outcome: o,
-				Code:    optString(code),
-				Reason:  optString(reason),
-				Error:   opt.Some(err.Error()),
-				EndedAt: clock.Real{}.Now(),
-			})
-		}
-		return "", nil, readID, err
+		return "", nil, readID, errors.Join(err, recordEnd(err, nil, nil))
 	}
 	var cols []*osmiav1.Column
 	var protoRows []*osmiav1.Row
@@ -176,18 +312,7 @@ func (e *watchEnv) queryWatermarkAndRows(ctx context.Context, proto history.Watc
 		}
 		if rerr != nil {
 			err = errors.Join(rerr, stream.Close())
-			if minWM != "" {
-				o, code, reason, _ := outcomeOf(err)
-				e.rec.append(history.WatermarkReadEndRecord{
-					ReadID:  readID,
-					Outcome: o,
-					Code:    optString(code),
-					Reason:  optString(reason),
-					Error:   opt.Some(err.Error()),
-					EndedAt: clock.Real{}.Now(),
-				})
-			}
-			return "", nil, readID, err
+			return "", nil, readID, errors.Join(err, recordEnd(err, nil, nil))
 		}
 		if first {
 			cols = part.GetColumns()
@@ -198,126 +323,287 @@ func (e *watchEnv) queryWatermarkAndRows(ctx context.Context, proto history.Watc
 		protoRows = append(protoRows, part.GetRows()...)
 	}
 	if cerr := stream.Close(); cerr != nil {
-		return "", nil, readID, cerr
+		return "", nil, readID, errors.Join(cerr, recordEnd(cerr, nil, nil))
 	}
 	sr, serr := resultOf(uint64(len(protoRows)), 0, cols, protoRows)
 	if serr != nil {
-		return "", nil, readID, serr
+		return "", nil, readID, errors.Join(serr, recordEnd(serr, nil, nil))
 	}
 	colNames := make([]string, len(sr.Columns))
 	for i, c := range sr.Columns {
 		colNames[i] = c.Name
 	}
 	rows = sr.Rows
-	if minWM != "" {
-		e.rec.append(history.WatermarkReadEndRecord{
-			ReadID:  readID,
-			Outcome: history.OK,
-			Columns: colNames,
-			Rows:    rows,
-			EndedAt: clock.Real{}.Now(),
-		})
+	if aerr := recordEnd(nil, colNames, rows); aerr != nil {
+		return "", nil, readID, aerr
 	}
 	return wm, rows, readID, nil
 }
 
-func (e *watchEnv) openWatch(
-	ctx context.Context,
-	client *serverClient,
-	proto history.WatchProtocol,
-	worker int,
-	tenant, fenceToken, fenceRef, sqlText, tag, afterWM string,
-) (watchID int, frames []history.WatchFrameRecord, endRec history.WatchEndRecord, streamErr error) {
-	watchID = e.rec.allocID()
-	var tnRef opt.Val[history.TenantRef]
-	if tenant != "" {
-		tnRef = opt.Some(history.TenantRef{Type: "public." + watchTenantType, ID: tenant})
-	}
-	var afterDec opt.Val[history.DecodedWatermark]
-	if afterWM != "" {
-		if d, derr := history.DecodeWatchWatermark(afterWM); derr == nil {
-			afterDec = opt.Some(d)
-		}
-	}
-	e.rec.append(history.WatchInvokeRecord{
-		WatchID:           watchID,
-		Worker:            worker,
-		Protocol:          proto,
-		Tenant:            tnRef,
-		TokenName:         client.auth.tokenName,
-		JWT:               client.auth.jwt,
-		FenceTokenRef:     optString(fenceRef),
-		SQL:               sqlText,
-		Tag:               optString(tag),
-		AfterWatermarkRaw: optString(afterWM),
-		AfterWatermark:    afterDec,
-		SentAt:            clock.Real{}.Now(),
-	})
-	stream, err := client.db.Watch(ctx, &osmiav1.WatchRequest{
-		Tenant:         check.RequestTenant(tenant),
-		FenceToken:     fenceToken,
-		Sql:            sqlText,
-		Tag:            tag,
-		AfterWatermark: afterWM,
-	})
-	if err != nil {
-		endRec = watchEndOf(watchID, worker, err)
-		e.rec.append(endRec)
-		return watchID, nil, endRec, err
-	}
-	defer func() { _ = stream.Close() }()
-	frameSeq := 0
-	for {
-		msg, rerr := stream.Receive()
-		if errors.Is(rerr, io.EOF) {
-			break
-		}
-		if rerr != nil {
-			streamErr = rerr
-			break
-		}
-		st := watchFrameStateOf(msg.GetState())
-		var wmOpt opt.Val[string]
-		var wmDec opt.Val[history.DecodedWatermark]
-		if raw := msg.GetWatermark(); raw != "" {
-			wmOpt = opt.Some(raw)
-			if d, derr := history.DecodeWatchWatermark(raw); derr == nil {
-				wmDec = opt.Some(d)
-			}
-		}
-		fr := history.WatchFrameRecord{
-			WatchID:      watchID,
-			Worker:       worker,
-			FrameSeq:     frameSeq,
-			State:        st,
-			WatermarkRaw: wmOpt,
-			Watermark:    wmDec,
-			ObservedAt:   clock.Real{}.Now(),
-		}
-		frameSeq++
-		frames = append(frames, fr)
-		e.rec.append(fr)
-		if st == history.WatchFrameChanged {
-			break
-		}
-	}
-	endRec = watchEndOf(watchID, worker, streamErr)
-	e.rec.append(endRec)
-	return watchID, frames, endRec, streamErr
+type watchOpenReq struct {
+	Client     *serverClient
+	Proto      history.WatchProtocol
+	Worker     int
+	Tenant     string
+	FenceToken string
+	FenceRef   string
+	SQL        string
+	Params     []history.Value
+	Tag        string
+	PageSize   opt.Val[uint32]
+	PageToken  opt.Val[string]
+	AfterWM    string
 }
 
-func watchFrameStateOf(st osmiav1.WatchState) history.WatchFrameState {
+type watchCallResult struct {
+	watchID      int
+	frames       []history.WatchFrameRecord
+	watchingMark opt.Val[int]
+	frameMarks   []int
+	changedMarks []int
+	changedLSN   opt.Val[logentry.LSN]
+	end          history.WatchEndRecord
+	endedMark    int
+	err          error
+}
+
+type watchStream struct {
+	id       int
+	watching <-chan history.WatchFrameRecord
+	cancel   context.CancelFunc
+	grp      *testworkers.Calls
+	once     sync.Once
+	mu       sync.Mutex
+	hasRes   bool
+	res      watchCallResult
+}
+
+func (ws *watchStream) finish(res watchCallResult) {
+	ws.mu.Lock()
+	ws.res = res
+	ws.hasRes = true
+	ws.mu.Unlock()
+}
+
+func (ws *watchStream) isDone() bool {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	return ws.hasRes
+}
+
+func (ws *watchStream) wait() watchCallResult {
+	ws.once.Do(func() {
+		_ = ws.grp.Wait()
+	})
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	return ws.res
+}
+
+func (ws *watchStream) close() {
+	ws.cancel()
+	ws.wait()
+}
+
+func waitWatchResult(ws *watchStream, limit time.Duration) (watchCallResult, bool) {
+	if ws.isDone() {
+		return ws.wait(), true
+	}
+	deadline := clock.Real{}.Now().Add(limit)
+	for {
+		t := clock.NewTimer(clock.Real{}, 2*time.Millisecond)
+		<-t.C()
+		t.Stop()
+		if ws.isDone() {
+			return ws.wait(), true
+		}
+		now := (clock.Real{}).Now()
+		if !now.Before(deadline) {
+			return watchCallResult{}, false
+		}
+	}
+}
+
+func (e *watchEnv) openWatchStream(ctx context.Context, req watchOpenReq) (*watchStream, error) {
+	cl := req.Client
+	if cl == nil {
+		cl = e.clientFor(req.Proto)
+	}
+	var afterDec opt.Val[history.DecodedWatermark]
+	if req.AfterWM != "" {
+		d, derr := history.DecodeWatchWatermark(req.AfterWM)
+		if derr != nil {
+			return nil, fmt.Errorf("decode after_watermark %q: %w", req.AfterWM, derr)
+		}
+		afterDec = opt.Some(d)
+	}
+	protoParams, perr := encodeWatchProtoParams(req.Params)
+	if perr != nil {
+		return nil, perr
+	}
+	var pageSize uint32
+	if ps, ok := req.PageSize.Get(); ok {
+		pageSize = ps
+	}
+	var pageToken string
+	if pt, ok := req.PageToken.Get(); ok {
+		pageToken = pt
+	}
+	id := e.rec.allocID()
+	var tnRef opt.Val[history.TenantRef]
+	if req.Tenant != "" {
+		tnRef = opt.Some(history.TenantRef{Type: "public." + watchTenantType, ID: req.Tenant})
+	}
+	if _, _, aerr := e.rec.append(history.WatchInvokeRecord{
+		WatchID:           id,
+		Worker:            req.Worker,
+		Protocol:          req.Proto,
+		Tenant:            tnRef,
+		TokenName:         cl.auth.tokenName,
+		JWT:               cl.auth.jwt,
+		FenceTokenRef:     optString(req.FenceRef),
+		SQL:               req.SQL,
+		Params:            req.Params,
+		Tag:               optString(req.Tag),
+		PageSize:          req.PageSize,
+		PageToken:         req.PageToken,
+		AfterWatermarkRaw: optString(req.AfterWM),
+		AfterWatermark:    afterDec,
+		SentAt:            opt.Some(clock.Real{}.Now()),
+	}); aerr != nil {
+		return nil, aerr
+	}
+
+	wCtx, cancelFn := context.WithCancel(ctx)
+	wCh := make(chan history.WatchFrameRecord, 1)
+	ws := &watchStream{
+		id:       id,
+		watching: wCh,
+		cancel:   cancelFn,
+	}
+	ws.grp = testworkers.Start(1, func(int) error {
+		stream, err := cl.db.Watch(wCtx, &osmiav1.WatchRequest{
+			Tenant:         check.RequestTenant(req.Tenant),
+			FenceToken:     req.FenceToken,
+			Sql:            req.SQL,
+			Params:         protoParams,
+			PageSize:       pageSize,
+			PageToken:      pageToken,
+			Tag:            req.Tag,
+			AfterWatermark: req.AfterWM,
+		})
+		if err != nil {
+			endRec := watchEndOf(id, req.Worker, err)
+			_, endMark, aerr := e.rec.append(endRec)
+			close(wCh)
+			ws.finish(watchCallResult{watchID: id, end: endRec, endedMark: endMark, err: errors.Join(err, aerr)})
+			return nil
+		}
+		var (
+			frames       []history.WatchFrameRecord
+			frameMarks   []int
+			changedMarks []int
+			watchingMark opt.Val[int]
+			changedLSN   opt.Val[logentry.LSN]
+			sentFirst    bool
+			streamErr    error
+			seq          int
+		)
+		for {
+			msg, rerr := stream.Receive()
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			if rerr != nil {
+				streamErr = rerr
+				break
+			}
+			st, serr := watchFrameStateOf(msg.GetState())
+			if serr != nil {
+				streamErr = serr
+				break
+			}
+			var wmOpt opt.Val[string]
+			var wmDec opt.Val[history.DecodedWatermark]
+			if raw := msg.GetWatermark(); raw != "" {
+				wmOpt = opt.Some(raw)
+				d, derr := history.DecodeWatchWatermark(raw)
+				if derr != nil {
+					streamErr = fmt.Errorf("decode %s frame watermark %q: %w", st, raw, derr)
+					break
+				}
+				wmDec = opt.Some(d)
+			}
+			fr := history.WatchFrameRecord{
+				WatchID:      id,
+				Worker:       req.Worker,
+				FrameSeq:     seq,
+				State:        st,
+				WatermarkRaw: wmOpt,
+				Watermark:    wmDec,
+				ObservedAt:   opt.Some(clock.Real{}.Now()),
+			}
+			seq++
+			_, mark, aerr := e.rec.append(fr)
+			if aerr != nil {
+				streamErr = aerr
+				break
+			}
+			frames = append(frames, fr)
+			frameMarks = append(frameMarks, mark)
+			if st == history.WatchFrameWatching && !watchingMark.IsSome() {
+				watchingMark = opt.Some(mark)
+			}
+			if st == history.WatchFrameChanged {
+				changedMarks = append(changedMarks, mark)
+				if d, ok := wmDec.Get(); ok {
+					changedLSN = opt.Some(d.LSN)
+				}
+			}
+			if !sentFirst {
+				sentFirst = true
+				wCh <- fr
+			}
+			if st == history.WatchFrameChanged {
+				break
+			}
+		}
+		if cerr := stream.Close(); cerr != nil {
+			streamErr = errors.Join(streamErr, cerr)
+		}
+		if !sentFirst {
+			close(wCh)
+		}
+		endRec := watchEndOf(id, req.Worker, streamErr)
+		_, endMark, aerr := e.rec.append(endRec)
+		ws.finish(watchCallResult{
+			watchID:      id,
+			frames:       frames,
+			watchingMark: watchingMark,
+			frameMarks:   frameMarks,
+			changedMarks: changedMarks,
+			changedLSN:   changedLSN,
+			end:          endRec,
+			endedMark:    endMark,
+			err:          errors.Join(streamErr, aerr),
+		})
+		return nil
+	})
+	return ws, nil
+}
+
+func watchFrameStateOf(st osmiav1.WatchState) (history.WatchFrameState, error) {
 	switch st {
 	case osmiav1.WatchState_WATCH_STATE_WATCHING:
-		return history.WatchFrameWatching
+		return history.WatchFrameWatching, nil
 	case osmiav1.WatchState_WATCH_STATE_HEARTBEAT:
-		return history.WatchFrameHeartbeat
+		return history.WatchFrameHeartbeat, nil
 	case osmiav1.WatchState_WATCH_STATE_CHANGED:
-		return history.WatchFrameChanged
+		return history.WatchFrameChanged, nil
 	case osmiav1.WatchState_WATCH_STATE_UNSPECIFIED:
-		return history.WatchFrameWatching
+		return "", errors.New("watch stream returned WATCH_STATE_UNSPECIFIED")
 	default:
-		return history.WatchFrameWatching
+		return "", fmt.Errorf("watch stream returned unknown state %v", st)
 	}
 }
 
@@ -327,7 +613,7 @@ func watchEndOf(watchID, worker int, err error) history.WatchEndRecord {
 			WatchID: watchID,
 			Worker:  worker,
 			Outcome: history.OK,
-			EndedAt: clock.Real{}.Now(),
+			EndedAt: opt.Some(clock.Real{}.Now()),
 		}
 	}
 	o, code, reason, _ := outcomeOf(err)
@@ -345,13 +631,14 @@ func watchEndOf(watchID, worker int, err error) history.WatchEndRecord {
 		}
 	}
 	return history.WatchEndRecord{
-		WatchID: watchID,
-		Worker:  worker,
-		Outcome: o,
-		Code:    optString(code),
-		Reason:  optString(reason),
-		Error:   opt.Some(err.Error()),
-		EndedAt: clock.Real{}.Now(),
+		WatchID:  watchID,
+		Worker:   worker,
+		Outcome:  o,
+		Code:     optString(code),
+		Reason:   optString(reason),
+		Metadata: watchErrorMeta(err),
+		Error:    opt.Some(err.Error()),
+		EndedAt:  opt.Some(clock.Real{}.Now()),
 	}
 }
 
@@ -370,7 +657,23 @@ func runWatchScenario(
 		return nil, 0, err
 	}
 	res := &Result{Seed: s, LogLayer: ServerLogLayer, Scenes: check.Scenes{}}
+	rec := &watchRecorder{}
+	sinkFile, serr := os.Create(filepath.Join(dir, fileWatchHistory))
+	if serr != nil {
+		return nil, 0, serr
+	}
+	rec.sink = sinkFile
+	closeSink := func() error {
+		if sinkFile == nil {
+			return nil
+		}
+		err := sinkFile.Close()
+		sinkFile = nil
+		return err
+	}
 	keepErr := func(err error) (*Result, int, error) {
+		err = errors.Join(err, closeSink())
+		res.WatchHistory = rec.snapshot()
 		res.Kept = dir
 		if kerr := res.Keep(dir); kerr != nil {
 			err = errors.Join(err, kerr)
@@ -382,14 +685,14 @@ func runWatchScenario(
 	if err := os.MkdirAll(keepWAL, 0o755); err != nil {
 		return keepErr(fmt.Errorf("make removed WAL dir: %w", err))
 	}
-	sock, err := listenControl()
-	if err != nil {
-		return keepErr(err)
-	}
-	defer func() { _ = sock.close() }()
-
+	var sock *controlSocket
 	var initReqs []controlRequest
 	if testport.Enabled {
+		sock, err = listenControl()
+		if err != nil {
+			return keepErr(err)
+		}
+		defer func() { _ = sock.close() }()
 		initReqs = append(initReqs, controlRequest{Op: "clock", Name: testport.OsClock, Set: watchClockStart.UTC().Format(time.RFC3339Nano)})
 	}
 	spec := serverSpec{
@@ -409,6 +712,7 @@ func runWatchScenario(
 		return keepErr(fmt.Errorf("watch server exited before server_started: err=%w stderr=%s", werr, proc.stderr()))
 	}
 	var authID authIdentity
+	layout := sqlmodel.DefaultTenantLayout()
 	if seed, hasAuth := cfg.authSeed.Get(); hasAuth {
 		tok, _, derr := deriveBootstrapAdminToken(seed)
 		if derr != nil {
@@ -417,6 +721,7 @@ func runWatchScenario(
 			return keepErr(derr)
 		}
 		authID = authIdentity{token: opt.Some(tok), tokenName: opt.Some("bootstrap_admin"), roleNames: []string{"admin"}}
+		layout = sqlmodel.AuthTenantLayout()
 	}
 	gc, err := newServerClient(proc.addr, history.EntryGRPC, authID)
 	if err != nil {
@@ -438,19 +743,32 @@ func runWatchScenario(
 		dataDir:    dataDir,
 		proc:       proc,
 		ctl:        proc.control,
-		rec:        &watchRecorder{},
+		rec:        rec,
 		grpcClient: gc,
 		httpClient: hc,
 		auth:       authID,
 		sm:         shardmap.Default(),
+		layout:     layout,
 	}
 	checkFn, driveErr := drive(ctx, env)
+	if testport.Enabled && env.ctl != nil {
+		if scResp, scErr := env.ctl.do(controlRequest{Op: "scenes", Names: []string{
+			testport.WatchShardApplied,
+			testport.WatchRefApplied,
+			testport.WatchGapTriggered,
+			testport.WatchHistoryTrimmed,
+		}}); scErr != nil {
+			driveErr = errors.Join(driveErr, scErr)
+		} else {
+			res.Scenes.Add(check.Scenes(scResp.Scenes))
+		}
+	}
 	sigErr := proc.signal(syscall.SIGTERM)
 	code, killed, waitErr := proc.wait()
 	if killed || code != 0 {
 		waitErr = errors.Join(waitErr, fmt.Errorf("watch server exited code=%d killed=%t stderr=%s", code, killed, proc.stderr()))
 	}
-	if err := errors.Join(driveErr, sigErr, waitErr); err != nil {
+	if err := errors.Join(driveErr, sigErr, waitErr, closeSink()); err != nil {
 		return keepErr(err)
 	}
 
@@ -466,6 +784,7 @@ func runWatchScenario(
 	}
 	res.Violations = f.Violations()
 	res.Scenes.Add(f.Scenes())
+	res.WatchHistory = env.rec.snapshot()
 	if len(res.Violations) == 0 {
 		if err := os.RemoveAll(dir); err != nil {
 			return nil, 0, err
@@ -477,107 +796,4 @@ func runWatchScenario(
 		return nil, 0, err
 	}
 	return res, 1, nil
-}
-
-func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, int, error) {
-	return runWatchScenario(ctx, root, s, watchScenarioCfg{}, func(ctx context.Context, e *watchEnv) (func([]commitlog.FrameEntry, []history.WatchRecord, *checkcore.Findings) error, error) {
-		if err := e.execCatalog(ctx,
-			"CREATE TENANT TYPE "+watchTenantType+" AS STRING",
-			"CREATE TABLE "+watchSharedTable+" (id INT64, lim INT64, PRIMARY KEY (id)) SHARED",
-			"CREATE TABLE "+watchGlobalTable+" (id INT64, val INT64, PRIMARY KEY (id))",
-			"CREATE TABLE "+watchTenantTable+" (tn "+watchTenantType+", id INT64, qty INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
-		); err != nil {
-			return nil, err
-		}
-		const tn = "watch-loop-t0"
-		if _, err := e.execTx(ctx, "", "", "INSERT INTO "+watchSharedTable+" (id, lim) VALUES (1, 10)", "INSERT INTO "+watchGlobalTable+" (id, val) VALUES (1, 5)"); err != nil {
-			return nil, err
-		}
-		if _, err := e.execTx(ctx, tn, "", "INSERT INTO "+watchTenantTable+" (id, qty) VALUES (1, 1)"); err != nil {
-			return nil, err
-		}
-
-		// Verify workload.NewWatchLoad generates deterministic SQL specs alongside
-		// the live concurrent gRPC + HTTP/JSON Query <-> Watch(after_watermark) loops.
-		_ = workload.NewWatchLoad(workload.WatchLoadConfig{Seed: uint64(s), Tenants: []string{tn}, TenantTable: watchTenantTable, GlobalTable: watchGlobalTable, SharedTable: watchSharedTable})
-
-		var (
-			mu           sync.Mutex
-			causalStates []watchcheck.CausalReadState
-		)
-		protos := []history.WatchProtocol{history.WatchProtocolGRPC, history.WatchProtocolHTTPJSON}
-		workers := testworkers.Start(len(protos), func(idx int) error {
-			proto := protos[idx]
-			cl := e.clientFor(proto)
-			sqlText := "SELECT id, qty FROM " + watchTenantTable + " ORDER BY id"
-			wm0, _, _, err := e.queryWatermarkAndRows(ctx, proto, tn, sqlText, fmt.Sprintf("m34.loop.init.%d", idx), "", opt.None[int]())
-			if err != nil {
-				return err
-			}
-			// Issue a concurrent mutation from another RPC while Watch runs.
-			wCtx, cancel := context.WithCancel(ctx)
-			defer cancel()
-			type watchOut struct {
-				id     int
-				frames []history.WatchFrameRecord
-				err    error
-			}
-			ch := make(chan watchOut, 1)
-			inner := testworkers.Start(1, func(int) error {
-				id, frames, _, werr := e.openWatch(wCtx, cl, proto, idx, tn, "", "", sqlText, fmt.Sprintf("m34.loop.watch.%d", idx), wm0)
-				ch <- watchOut{id: id, frames: frames, err: werr}
-				return nil
-			})
-			// Mutate tenant table so Watch wakes with CHANGED.
-			if _, err := e.execTx(ctx, tn, "", fmt.Sprintf("INSERT INTO %s (id, qty) VALUES (%d, %d)", watchTenantTable, 10+idx, 100+idx)); err != nil {
-				cancel()
-				_ = inner.Wait()
-				return err
-			}
-			if err := inner.Wait(); err != nil {
-				return err
-			}
-			wo := <-ch
-			if wo.err != nil {
-				return wo.err
-			}
-			if len(wo.frames) == 0 {
-				return fmt.Errorf("proto %s watch returned no frames", proto)
-			}
-			last := wo.frames[len(wo.frames)-1]
-			if last.State != history.WatchFrameChanged {
-				return fmt.Errorf("proto %s watch last frame = %s, want CHANGED", proto, last.State)
-			}
-			rawWM, _ := last.WatermarkRaw.Get()
-			decWM, _ := last.Watermark.Get()
-			_, _, rid, qerr := e.queryWatermarkAndRows(ctx, proto, tn, sqlText, fmt.Sprintf("m34.loop.followup.%d", idx), rawWM, opt.Some(wo.id))
-			if qerr != nil {
-				return qerr
-			}
-			mu.Lock()
-			causalStates = append(causalStates, watchcheck.CausalReadState{
-				ReadID:         rid,
-				ShardID:        e.sm.ShardForTenant(1, tn),
-				ObservedLSN:    decWM.LSN,
-				ObservedRefLSN: decWM.RefLSN,
-				ObservedCatVer: decWM.CatalogVersion,
-				ObservedEpoch:  decWM.ShardMapEpoch,
-			})
-			mu.Unlock()
-			return nil
-		})
-		if err := workers.Wait(); err != nil {
-			return nil, err
-		}
-		return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {
-			return watchcheck.Check(watchcheck.Input{
-				ShardMap:         e.sm,
-				RawFrames:        rawFrames,
-				WatchRecords:     recs,
-				CausalStates:     causalStates,
-				SharedTableNames: []string{watchSharedTable},
-				Findings:         f,
-			})
-		}, nil
-	})
 }

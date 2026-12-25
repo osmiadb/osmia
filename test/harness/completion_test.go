@@ -214,6 +214,8 @@ func completionOutcomeProblems(size harness.Size, rep *harness.FaultReport) []st
 		{check.QuiesceSceneNames(), "background quiesce and resume"},
 		{authcheck.JWTSceneNames, "the external JWT and JWKS faults"},
 		{check.M33SceneNames(), "the M33 queries, completed events, and statistics"},
+		{check.WatchServerSceneNames(), "the M34 Watch server hooks"},
+		{check.WatchCompletionSceneNames(), "the M34 Watch oracle checks"},
 	}
 	for _, c := range checks {
 		if missing := scenes.Missing(c.names); len(missing) > 0 {

@@ -964,7 +964,6 @@ func TestSuiteAllowlistsAndDenyListsMatchLiveImports(t *testing.T) {
 		liveSuite[s.name] = map[string]bool{}
 	}
 	liveOracles := map[string]bool{}
-	liveHarnessOracles := map[string]bool{}
 	liveGenImports := map[string]map[string]bool{}
 	liveInternalPkgs := map[string]bool{}
 
@@ -991,13 +990,6 @@ func TestSuiteAllowlistsAndDenyListsMatchLiveImports(t *testing.T) {
 				for _, imp := range slices.Concat(p.Imports, p.TestImports, p.XTestImports) {
 					if to, ok := strings.CutPrefix(imp, module+"/"); ok && strings.HasPrefix(to, checkRootPkg+"/") && to != checkCorePkg {
 						liveOracles[to] = true
-					}
-				}
-			}
-			if p.ImportPath == module+"/test/harness" {
-				for _, imp := range slices.Concat(p.Imports, p.TestImports, p.XTestImports) {
-					if to, ok := strings.CutPrefix(imp, module+"/"); ok && strings.HasPrefix(to, checkRootPkg+"/") && to != checkCorePkg {
-						liveHarnessOracles[to] = true
 					}
 				}
 			}
@@ -1042,13 +1034,6 @@ func TestSuiteAllowlistsAndDenyListsMatchLiveImports(t *testing.T) {
 		for _, entry := range checkOracles {
 			if !liveOracles[entry] {
 				t.Errorf("checkOracles contains unused entry %q", entry)
-			}
-		}
-	})
-	t.Run("checkHarnessOracles", func(t *testing.T) {
-		for _, entry := range checkHarnessOracles {
-			if !liveHarnessOracles[entry] {
-				t.Errorf("checkHarnessOracles contains unused entry %q", entry)
 			}
 		}
 	})

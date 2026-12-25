@@ -218,6 +218,9 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 			}
 			changed := wreg.Kill(wid)
 			if changed {
+				if testport.Enabled && diskfull.IsFull(meta.diskFull) {
+					testport.Scene(testport.KillWatchDiskFullAdmitted)
+				}
 				auditCtx := context.WithoutCancel(ctx)
 				shape := dberr.Sprintf("%s", dberr.IdentOf(syntax.StatementShape(parsed)))
 				emitAuditLines(auditCtx, meta.logger, principal, auditRoles, []interactive.AuditEntry{{

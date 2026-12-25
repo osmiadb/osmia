@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -22,21 +23,6 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/watchcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
-
-func setupBasicWatchSchema(ctx context.Context, e *watchEnv, tn string) error {
-	if err := e.execCatalog(ctx,
-		"CREATE TENANT TYPE "+watchTenantType+" AS STRING",
-		"CREATE TABLE "+watchSharedTable+" (id INT64, lim INT64, PRIMARY KEY (id)) SHARED",
-		"CREATE TABLE "+watchTenantTable+" (tn "+watchTenantType+", id INT64, qty INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
-		"CREATE TABLE "+watchFillerTable+" (tn "+watchTenantType+", id INT64, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)",
-	); err != nil {
-		return err
-	}
-	if _, err := e.execTx(ctx, tn, "", "INSERT INTO "+watchTenantTable+" (id, qty) VALUES (1, 10)"); err != nil {
-		return err
-	}
-	return nil
-}
 
 // 1. DefectWatchSkipsMinWatermarkCatchUp -> WT-1.
 func TestRunFaultsWatchSkipsMinWatermarkCatchUp(t *testing.T) {
@@ -603,7 +589,12 @@ func TestRunFaultsWatchIgnoresFenceApply(t *testing.T) {
 				return nil, perr
 			}
 			return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {
-				return checkWatchFences(e.layout, rawFrames, fenceDec.LSN, tn, fenceTok, e.auth.tokenName, fenceInvoked, fenceEnded, "FENCE TENANT FORCE", parsedFence.Statement, active, f)
+				fc, h, berr := buildWatchFenceCheck(e.layout, rawFrames, fenceDec.LSN, tn, fenceTok, e.auth.tokenName, fenceInvoked, fenceEnded, "FENCE TENANT FORCE", parsedFence.Statement, f)
+				if berr != nil {
+					return berr
+				}
+				fc.CheckWatches(h, f, active)
+				return nil
 			}, nil
 		})
 	})
@@ -662,4 +653,46 @@ func TestRunFaultsWatchPinsPhase1Snapshot(t *testing.T) {
 			}, nil
 		})
 	})
+}
+
+func TestRunFaultsWatchKillIgnoresFenceApply(t *testing.T) {
+	checkDefect(t, testport.DefectWatchIgnoresFenceApply, ofInvariant("TN-4"), watchKillFaultRun)
+}
+
+func TestWatchCrashPointsCatchCommitWithoutFsync(t *testing.T) {
+	NeedProcesses(t)
+	run := commitWithoutFsyncServerCrashRun
+	sc, stopped, err := recordServerScenarioWith(Context(t), t.TempDir(), run.seed, run.smallThresholds, run.defects)
+	if err != nil || len(stopped) > 0 {
+		t.Fatalf("record the scenario: stopped=%v err=%v", stopped, err)
+	}
+	if sc.watch == nil || len(sc.watch.anchors) == 0 {
+		t.Fatalf("expected watch crash anchors in server scenario, got %+v", sc.watch)
+	}
+	var anchorMark int
+	for _, a := range sc.watch.anchors {
+		if a.mark > anchorMark {
+			anchorMark = a.mark
+		}
+	}
+	lose := crashFate{name: "lose what is not durable", crash: func() vfs.Crash { return vfs.LoseUnsynced }}
+	crasher := sc.disk.NewCrasher()
+	sawWT1 := false
+	for b := anchorMark; b <= len(sc.disk.Ops()); b++ {
+		vs, _, cerr := checkServerCrash(Context(t), sc, crasher, b, lose)
+		if cerr != nil {
+			t.Fatalf("check crash at boundary %d: %v", b, cerr)
+		}
+		for _, v := range vs {
+			if v.Invariant == "WT-1" {
+				sawWT1 = true
+			}
+		}
+		if sawWT1 {
+			break
+		}
+	}
+	if !sawWT1 {
+		t.Fatalf("commit_without_fsync did not trigger WT-1 on Watch crash anchors (anchorMark=%d, totalOps=%d)", anchorMark, len(sc.disk.Ops()))
+	}
 }

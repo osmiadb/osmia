@@ -158,6 +158,7 @@ type serverScenario struct {
 	rec          *recorder
 	consumeMarks []consumeMark
 	drainProbes  []drainedProbeRef
+	watch        *watchCrashState
 	// tenants are the primary tenant IDs created by the crash scenario load.
 	tenants []string
 	// recordingSHA256 digests recording.json and the sorted removed WAL entries.
@@ -277,10 +278,12 @@ func recordServerScenarioWith(ctx context.Context, dir string, s Seed, smallThre
 		var tenants []string
 		var cMarks []consumeMark
 		var dProbes []drainedProbeRef
-		tenants, cMarks, dProbes, loadErr = recordServerLoad(ctx, p.addr, spec.Marks, s, smallThresholds, len(defects) == 0, sc.rec, afterSetup, beforeTail)
+		var wState *watchCrashState
+		tenants, cMarks, dProbes, wState, loadErr = recordServerLoad(ctx, p.addr, p.control, spec.Marks, s, smallThresholds, len(defects) == 0, sc.rec, afterSetup, beforeTail)
 		sc.tenants = tenants
 		sc.consumeMarks = cMarks
 		sc.drainProbes = dProbes
+		sc.watch = wState
 	}
 	stop, _, err := endServer(p, dir, 0, syscall.SIGTERM)
 	if err = errors.Join(loadErr, err); err != nil {
@@ -370,10 +373,10 @@ func precomputeMaxLeaderTimes(commits []history.Commit) []time.Time {
 // server at addr, and records the history in rec with the marks from the
 // socket at the path marksPath. When non-nil, afterSetup runs after setup
 // succeeds and beforeTail runs immediately before tailOps.
-func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, smallThresholds, runM33 bool, rec *recorder, afterSetup, beforeTail func() error) (_ []string, _ []consumeMark, _ []drainedProbeRef, err error) {
+func recordServerLoad(ctx context.Context, addr string, ctl *control, marksPath string, s Seed, smallThresholds, runM33 bool, rec *recorder, afterSetup, beforeTail func() error) (_ []string, _ []consumeMark, _ []drainedProbeRef, _ *watchCrashState, err error) {
 	conn, err := net.Dial("unix", marksPath)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("connect to the socket of the marks: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("connect to the socket of the marks: %w", err)
 	}
 	defer func() { err = errors.Join(err, conn.Close()) }()
 	m := &marks{conn: conn}
@@ -381,7 +384,7 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 	plan, tailOps := newCrashTxLoadWithTail(s, sqlmodel.DefaultTenantLayout())
 	driver := len(plan.Workers)
 	if err := sendAll(ctx, addr, history.EntryGRPC, authIdentity{}, 0, driver, plan.Setup, rec); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	for _, ev := range rec.history() {
 		if ev.Type() != history.TypeInvoke && ev.Type() != history.TypeStep && ev.Type() != string(history.OK) {
@@ -392,16 +395,17 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 				EndEntry:      func(k history.EndEntryEvent) string { return valOrZero(k.Error) },
 				EndRequest:    func(k history.EndRequestEvent) string { return valOrZero(k.Error) },
 			})
-			return nil, nil, nil, fmt.Errorf("the setup of the crash scenario did not succeed: %s", errMsg)
+			return nil, nil, nil, nil, fmt.Errorf("the setup of the crash scenario did not succeed: %s", errMsg)
 		}
 	}
 	if afterSetup != nil {
 		if err := afterSetup(); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 	}
 	var cMarks []consumeMark
 	var dProbes []drainedProbeRef
+	var wState *watchCrashState
 	err = runTxWorkers(ctx, addr, authIdentity{}, 0, plan.Workers, rec)
 	if err == nil && smallThresholds {
 		// The crash points are at the operations of the disk that the load
@@ -435,9 +439,12 @@ func recordServerLoad(ctx context.Context, addr, marksPath string, s Seed, small
 			}
 		}
 	}
+	if err == nil && ctl != nil {
+		wState, err = runWatchCrashOpsMarked(ctx, addr, ctl, driver+5, rec)
+	}
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	return plan.Tenants, cMarks, dProbes, errors.Join(err, m.err)
+	return plan.Tenants, cMarks, dProbes, wState, errors.Join(err, m.err)
 }
 
 // readAllCommits reads every committed entry of the WAL of the crash
@@ -617,6 +624,9 @@ func checkServerCrashes(ctx context.Context, dir string, run serverCrashRun, res
 		res.Violations = append(res.Violations, stopped...)
 		return 0, nil
 	}
+	if err := checkWatchCrashScenario(sc, res); err != nil {
+		return 0, err
+	}
 	tasks := buildCrashTasks(run.seed, sc.disk.Ops())
 	if err := checkServerCrashTasks(ctx, dir, sc, run.parallel, tasks, res); err != nil {
 		return 0, err
@@ -716,6 +726,9 @@ func checkServerCrash(ctx context.Context, sc *serverScenario, crasher *vfs.Cras
 	}
 
 	vs := slices.Clone(u.diskVs)
+	if sc.watch != nil {
+		vs = append(vs, checkWatchCrashAnchors(b, sc.watch.anchors, sc.shardIDs, u.lsns, u.watchRowsOK)...)
+	}
 	histVs, histScenes, err := sc.evalHist(b, u.lsns)
 	if err != nil {
 		return nil, nil, err
@@ -935,6 +948,12 @@ func (sc *serverScenario) evalUniqueDiskCrash(
 		}
 	}
 
+	if sc.watch != nil && len(sc.watch.anchors) > 0 {
+		out.watchRowsOK = make([]bool, len(sc.watch.anchors))
+		for i, a := range sc.watch.anchors {
+			out.watchRowsOK[i] = watchCrashAnchorRowMatches(liveLayers, a)
+		}
+	}
 	out.lsns = lsns
 	out.diskVs = vs
 }

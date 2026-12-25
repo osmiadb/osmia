@@ -48,13 +48,14 @@ type probeMemoEntry struct {
 type nodeDiskDigest [32]byte
 
 type uniqueCrashState struct {
-	once      sync.Once
-	stoppedVs []history.Violation
-	diskVs    []history.Violation
-	lsns      crashLSNs
-	tornTails int
-	stats     probeStats
-	err       error
+	once        sync.Once
+	stoppedVs   []history.Violation
+	diskVs      []history.Violation
+	lsns        crashLSNs
+	watchRowsOK []bool
+	tornTails   int
+	stats       probeStats
+	err         error
 }
 
 type shardCrashKey struct {

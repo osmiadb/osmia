@@ -259,6 +259,8 @@ var registry = []Entry{
 	{Name: WatchRefApplied, GoIdent: "WatchRefApplied", Kind: PortScene, Description: "watchreg processed OnRefApplied for a SHARED RefKV commit"},
 	{Name: WatchGapTriggered, GoIdent: "WatchGapTriggered", Kind: PortScene, Description: "evaluateWatchGap detected a change, catalog change, or history overflow in (W_base, W_reg]"},
 	{Name: WatchHistoryTrimmed, GoIdent: "WatchHistoryTrimmed", Kind: PortScene, Description: "evaluateWatchGap observed WatchHistoryTrimmed from CommitHistory or RefCommitHistory"},
+	{Name: WatchFenceEvicted, GoIdent: "WatchFenceEvicted", Kind: PortScene, Description: "watchreg evicted an active Watch after a post-apply tenant fence mutation invalidated its fence precondition"},
+	{Name: KillWatchDiskFullAdmitted, GoIdent: "KillWatchDiskFullAdmitted", Kind: PortScene, Description: "KILL WATCH terminated an active Watch while free disk space was below disk_write_stop_bytes"},
 }
 
 // retired holds the names that entries of the registry had before, and that

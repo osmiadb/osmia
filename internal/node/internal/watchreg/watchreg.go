@@ -965,6 +965,7 @@ func (r *Registry) dispatchFenceEvictions(evicts []fenceTarget) {
 		case t.entry.wakeCh <- t.ev:
 		default:
 		}
+		sceneFenceEvicted()
 	}
 }
 

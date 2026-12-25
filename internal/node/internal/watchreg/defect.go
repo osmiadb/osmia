@@ -17,3 +17,9 @@ func sceneRefApplied() {
 		testport.Scene(testport.WatchRefApplied)
 	}
 }
+
+func sceneFenceEvicted() {
+	if testport.Enabled {
+		testport.Scene(testport.WatchFenceEvicted)
+	}
+}

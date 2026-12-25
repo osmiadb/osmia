@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/check/watchcheck"
@@ -607,7 +608,11 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 			return nil, perr
 		}
 		return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {
-			if err := watchcheck.Check(watchcheck.Input{
+			fc, h, err := buildWatchFenceCheck(e.layout, rawFrames, fenceDec.LSN, tnFence, fenceTok, e.auth.tokenName, fenceInvoked, fenceEnded, fenceSQL, parsedFence.Statement, f)
+			if err != nil {
+				return err
+			}
+			_, _, err = check.CheckWatch(watchcheck.Input{
 				ShardMap:         e.sm,
 				TenantLayout:     e.layout,
 				RawFrames:        rawFrames,
@@ -618,10 +623,8 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 				KillEvents:       killEvents,
 				SharedTableNames: []string{watchSharedTable},
 				Findings:         f,
-			}); err != nil {
-				return err
-			}
-			return checkWatchFences(e.layout, rawFrames, fenceDec.LSN, tnFence, fenceTok, e.auth.tokenName, fenceInvoked, fenceEnded, fenceSQL, parsedFence.Statement, activeFences, f)
+			}, opt.Some(fencecheck.WatchInput{Checker: &fc, History: h, Watches: activeFences}))
+			return err
 		}, nil
 	})
 }
@@ -679,7 +682,7 @@ func activeWatchFromCallResult(watchID int, tenant string, res watchCallResult, 
 	}
 }
 
-func checkWatchFences(
+func buildWatchFenceCheck(
 	layout sqlmodel.TenantLayout,
 	rawFrames []commitlog.FrameEntry,
 	fenceLSN logentry.LSN,
@@ -688,9 +691,8 @@ func checkWatchFences(
 	invoked, ended int,
 	fenceSQL string,
 	fenceStmt syntax.Statement,
-	watches []fencecheck.ActiveWatch,
 	f *checkcore.Findings,
-) error {
+) (fencecheck.Checker, *checkcore.HistoryIndex, error) {
 	var writes []checkcore.FenceWrite
 	for _, fe := range rawFrames {
 		if fe.LSN != fenceLSN || fe.ShardID == shardmap.MetaID {
@@ -719,7 +721,7 @@ func checkWatchFences(
 		}
 	}
 	if len(writes) == 0 {
-		return fmt.Errorf("committed tenant_fence write for %q at LSN %d not found in raw WAL", tn, fenceLSN)
+		return fencecheck.Checker{}, nil, fmt.Errorf("committed tenant_fence write for %q at LSN %d not found in raw WAL", tn, fenceLSN)
 	}
 	h := &checkcore.HistoryIndex{
 		Ops: []history.Op{{
@@ -743,6 +745,5 @@ func checkWatchFences(
 	for _, v := range setupF.Violations() {
 		f.AddRawViolation(v)
 	}
-	fc.CheckWatches(h, f, watches)
-	return nil
+	return fc, h, nil
 }

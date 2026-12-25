@@ -813,6 +813,14 @@ type ActiveWatch struct {
 	PostFenceMark opt.Val[int]
 }
 
+// WatchInput bundles the state required to evaluate TN-4 Watch fence
+// invariants alongside watchcheck.
+type WatchInput struct {
+	Checker *Checker
+	History *checkcore.HistoryIndex
+	Watches []ActiveWatch
+}
+
 // CheckWatches checks TN-4 for active Watch streams: once a mismatched FENCE
 // TENANT or UNFENCE TENANT commits at entry lsn (with operation end mark),
 // a mismatched Watch opened afterward must be refused at entry, and an

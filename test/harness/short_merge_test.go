@@ -424,6 +424,8 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 			check.M33SceneNames(),
 			check.WatchServerSceneNames(),
 			check.WatchCompletionSceneNames(),
+			check.JobServerSceneNames(),
+			check.JobCompletionSceneNames(),
 		)
 		return rep
 	}
@@ -512,6 +514,20 @@ func TestCompletionOutcomeRejectsZeroDiskFullOrScenes(t *testing.T) {
 			r.Scenes[sc] = 0
 			if probs := completionOutcomeProblems(harness.CompletionSize, r); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
 				t.Errorf("completion outcome zero Watch completion scene %s: probs=%v", sc, probs)
+			}
+		}
+		for _, sc := range check.JobServerSceneNames() {
+			r := baseReport()
+			r.Scenes[sc] = 0
+			if probs := completionOutcomeProblems(harness.CompletionSize, r); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
+				t.Errorf("completion outcome zero Job server scene %s: probs=%v", sc, probs)
+			}
+		}
+		for _, sc := range check.JobCompletionSceneNames() {
+			r := baseReport()
+			r.Scenes[sc] = 0
+			if probs := completionOutcomeProblems(harness.CompletionSize, r); len(probs) == 0 || !strings.Contains(strings.Join(probs, "\n"), sc) {
+				t.Errorf("completion outcome zero Job completion scene %s: probs=%v", sc, probs)
 			}
 		}
 	}

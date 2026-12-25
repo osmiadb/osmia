@@ -1086,6 +1086,7 @@ func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit,
 		sync  bool
 	}
 	shardCatalog := make(map[ids.ShardID]logentry.LSN)
+	jobTerminalEpoch := make(map[ids.JobID]logentry.LSN)
 	var metaItems, dataItems []tagged
 	for idx, fe := range frames {
 		e, derr := logentry.DecodeEntry(fe.LSN, fe.Data)
@@ -1095,8 +1096,10 @@ func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit,
 		if fe.ShardID == shardmap.MetaID {
 			if slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
 				shardCatalog[shardmap.MetaID] = fe.LSN
+				observeMetaJobTerminal(jobTerminalEpoch, shardCatalog[shardmap.MetaID], e)
 				metaItems = append(metaItems, tagged{epoch: shardCatalog[shardmap.MetaID], order: idx, fe: fe})
 			} else {
+				observeMetaJobTerminal(jobTerminalEpoch, shardCatalog[shardmap.MetaID], e)
 				dataItems = append(dataItems, tagged{epoch: shardCatalog[shardmap.MetaID], order: idx, fe: fe})
 			}
 			continue
@@ -1114,7 +1117,7 @@ func BuildEpochCommits(frames []commitlog.FrameEntry) (commits []history.Commit,
 			}
 			continue
 		}
-		dataItems = append(dataItems, tagged{epoch: shardCatalog[fe.ShardID], order: idx, fe: fe})
+		dataItems = append(dataItems, tagged{epoch: jobCleanupCausalEpoch(jobTerminalEpoch, shardCatalog[fe.ShardID], e), order: idx, fe: fe})
 	}
 
 	epochSet := make(map[logentry.LSN]bool)

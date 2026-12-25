@@ -93,6 +93,7 @@ type jobEnv struct {
 	dir        string
 	dataDir    string
 	keepWAL    string
+	life       int
 	proc       *serverProcess
 	ctl        *control
 	client     *serverClient
@@ -116,15 +117,6 @@ func (e *jobEnv) nextMarker() int64 {
 	return e.marker
 }
 
-func jobServerSceneNames() []string {
-	return []string{
-		testport.JobDDLCompleted,
-		testport.JobDDLAborted,
-		testport.JobStopBarrierAcked,
-		testport.JobChunkBuiltAgain,
-	}
-}
-
 func (e *jobEnv) execCatalog(ctx context.Context, sqls ...string) error {
 	steps := make([]history.Step, 0, len(sqls)+1)
 	if !e.markerInit {
@@ -138,7 +130,7 @@ func (e *jobEnv) execCatalog(ctx context.Context, sqls ...string) error {
 		Key:   opt.Some(workload.DDLMarkerKey(e.nextMarker())),
 		Steps: steps,
 	}
-	return sendM33TxRequest(ctx, e.client, 0, history.Request{
+	return sendM33TxRequest(ctx, e.client, e.life, history.Request{
 		EntryPoint: history.EntryGRPC,
 		Tag:        opt.Some("m35.job.ddl"),
 		Body:       txReq,
@@ -152,7 +144,7 @@ func (e *jobEnv) execTxSQL(ctx context.Context, sqls ...string) error {
 		steps = append(steps, history.Step{SQL: s})
 	}
 	txReq := history.ExecuteTxRequest{Steps: steps}
-	return sendM33TxRequest(ctx, e.client, 0, history.Request{
+	return sendM33TxRequest(ctx, e.client, e.life, history.Request{
 		EntryPoint: history.EntryGRPC,
 		Tag:        opt.Some("m35.job.dml"),
 		Body:       txReq,
@@ -164,7 +156,7 @@ func (e *jobEnv) startJob(ctx context.Context, spec workload.JobStepSpec) (ids.J
 	inv := history.JobStartInvokeRecord{
 		CallID:                callID,
 		Worker:                0,
-		Life:                  0,
+		Life:                  e.life,
 		Protocol:              history.JobProtocolGRPC,
 		SQL:                   spec.SQL,
 		Params:                spec.Params,
@@ -237,7 +229,7 @@ func (e *jobEnv) controlJob(ctx context.Context, action history.JobControlAction
 	inv := history.JobControlInvokeRecord{
 		CallID:      callID,
 		Worker:      0,
-		Life:        0,
+		Life:        e.life,
 		Protocol:    history.JobProtocolGRPC,
 		Action:      action,
 		TargetJobID: target.String(),
@@ -526,7 +518,7 @@ func runJobScenario(
 	}
 	driveErr := drive(ctx, env)
 	if testport.Enabled && env.ctl != nil {
-		if scResp, scErr := env.ctl.do(controlRequest{Op: "scenes", Names: jobServerSceneNames()}); scErr != nil {
+		if scResp, scErr := env.ctl.do(controlRequest{Op: "scenes", Names: check.JobServerSceneNames()}); scErr != nil {
 			driveErr = errors.Join(driveErr, scErr)
 		} else {
 			res.Scenes.Add(check.Scenes(scResp.Scenes))
@@ -540,7 +532,23 @@ func runJobScenario(
 	if err := errors.Join(driveErr, sigErr, waitErr, closeSink()); err != nil {
 		return keepErr(err)
 	}
+	return verifyJobScenarioRun(ctx, dir, dataDir, keepWAL, res, env, jobRec)
+}
 
+func verifyJobScenarioRun(
+	ctx context.Context,
+	dir, dataDir, keepWAL string,
+	res *Result,
+	env *jobEnv,
+	jobRec *jobRecorder,
+) (*Result, int, error) {
+	keepErr := func(err error) (*Result, int, error) {
+		res.Kept = dir
+		if kerr := res.Keep(dir); kerr != nil {
+			err = errors.Join(err, kerr)
+		}
+		return nil, 0, err
+	}
 	mr, err := readMultiCommits(ctx, filepath.Join(dataDir, serverWALDir), keepWAL, filepath.Join(dir, "readback"))
 	if err != nil {
 		return keepErr(err)
@@ -570,7 +578,7 @@ func runJobScenario(
 	if err != nil {
 		return keepErr(err)
 	}
-	txc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, env.consumes, nil, env.layout)
+	txc, err := check.CheckRunTransactions(ops, globalCommits, shardOf, env.consumes, env.opRec.diskSpaceWindows(), env.layout)
 	if err != nil {
 		return keepErr(err)
 	}

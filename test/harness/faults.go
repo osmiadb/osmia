@@ -177,6 +177,7 @@ func faultVariants(fault string) []faultVariant {
 				faultVariant{"a kill of a server in the middle of a compaction of the Stream Store", []string{SceneKillInStreamCompact}, serverFaultRun(planServerStreamCompactKill)},
 				faultVariant{"a kill of a server right after the firing of a Schedule", check.ScheduleKillScenes, scheduleFaultRun(scheduleKill)},
 				faultVariant{"a kill of a server between the store of an event of EMIT ASYNC INTO and its removal from the outbox", []string{check.SceneOutboxRedeliveredAfterKill}, outboxFaultRun(outboxKillSteps)},
+				faultVariant{"a kill of a server with active online DDL jobs across pause barrier, abort, and BuildAgain", jobKillScenes(), jobKillFaultRun},
 			)
 		}
 	case FaultWrite:
@@ -233,6 +234,7 @@ func faultVariants(fault string) []faultVariant {
 				faultVariant{"a jump back of the clock of the operating system under the firing of the Schedules", check.ScheduleClockScenes, scheduleFaultRun(scheduleClock)},
 				faultVariant{"a jump back of the clock of the operating system under the delivery and the sweeps of the outboxes", outboxClockScenes, outboxFaultRun(outboxClockSteps)},
 				faultVariant{"a clock jump under idle Watch snapshot release and trimmed history convergence", watchClockScenes(), watchClockFaultRun},
+				faultVariant{"a clock jump under an online DDL job backfill", jobClockScenes(), jobClockFaultRun},
 			)
 		}
 	case FaultDisconnect:
@@ -245,6 +247,9 @@ func faultVariants(fault string) []faultVariant {
 			{"cuts of the connections of clients of a server in the middle of the requests of fenced tenants", []string{check.SceneCutInRequest}, fenceFaultRun(fenceCut)},
 			{"cuts of Watch streams with gap, transient, SHARED, and refused Watch checks", watchDisconnectScenes(), watchDisconnectFaultRun},
 		}
+		if testport.Enabled {
+			vs = append(vs, faultVariant{"a cut of a StartJob registration with idempotency-key replay", jobDisconnectScenes(), jobDisconnectFaultRun})
+		}
 	case FaultDiskFull:
 		if !diskFaultsBuilt {
 			return nil
@@ -253,6 +258,7 @@ func faultVariants(fault string) []faultVariant {
 			{"a simulated disk-full window across mixed writes, reclaim, recovery, and SIGKILL on a server", []string{check.SceneDiskFullRejected, check.SceneDiskFullReclaimAdmitted, check.SceneDiskFullResumed}, diskFullFaultRun(diskFullMidLoadVariant)},
 			{"a simulated disk-full window blocking a Schedule until free space recovers on a server", []string{check.SceneDiskFullResumed, check.SceneScheduleBlockedDiskFull}, diskFullFaultRun(diskFullScheduleVariant)},
 			{"a simulated disk-full window verifying KILL WATCH admission and causal recovery", watchDiskFullScenes(), watchDiskFullFaultRun},
+			{"a simulated disk-full window rejecting StartJob until free space recovers", jobDiskFullScenes(), jobDiskFullFaultRun},
 		}
 	case FaultBackupDestination:
 		if !testport.Enabled {

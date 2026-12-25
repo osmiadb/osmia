@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // durableNames changes the names of the objects of a file:// destination, and
@@ -46,7 +47,7 @@ func (n *durableNames) publish(oldname, newname string) error {
 	dir := path.Dir(newname)
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.changeLocked(dir, nil, func() error { return n.root.Rename(oldname, newname) })
+	return n.changeLocked(dir, func() error { return n.root.Rename(oldname, newname) })
 }
 
 // link gives the synced file at oldname the new name newname and syncs the
@@ -57,7 +58,7 @@ func (n *durableNames) link(oldname, newname string) error {
 	dir := path.Dir(newname)
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.changeLocked(dir, fs.ErrExist, func() error { return n.root.Link(oldname, newname) })
+	return n.changeOrSettleLocked(dir, fs.ErrExist, func() error { return n.root.Link(oldname, newname) })
 }
 
 // remove deletes name and syncs its directory. If name does not exist, it
@@ -67,28 +68,58 @@ func (n *durableNames) remove(name string) error {
 	dir := path.Dir(name)
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	err := n.changeLocked(dir, fs.ErrNotExist, func() error { return n.root.Remove(name) })
+	err := n.changeOrSettleLocked(dir, fs.ErrNotExist, func() error { return n.root.Remove(name) })
 	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
 	return err
 }
 
+// takeSettledLocked removes the tracked entry for cleaned from settled before
+// a name change in cleaned. It returns that entry when it was settled before.
+func (n *durableNames) takeSettledLocked(cleaned string) opt.Val[trackedEntry] {
+	entry, ok := lookupTrackedDir(cleaned)
+	if !ok {
+		return opt.None[trackedEntry]()
+	}
+	if _, was := n.settled[entry.dir]; !was {
+		return opt.None[trackedEntry]()
+	}
+	delete(n.settled, entry.dir)
+	return opt.Some(entry)
+}
+
+func (n *durableNames) syncAfterChangeLocked(cleaned string, prev opt.Val[trackedEntry]) error {
+	if err := n.root.SyncDir(cleaned); err != nil {
+		return mapSyncErr(err)
+	}
+	if entry, ok := prev.Get(); ok {
+		n.settled[entry.dir] = struct{}{}
+	}
+	return nil
+}
+
 // changeLocked runs fn, which changes one name in dir, and syncs dir.
-// When fn fails with an error matching settleOn, fn is treated as having
+// Sync errors are returned via mapSyncErr.
+func (n *durableNames) changeLocked(dir string, fn func() error) error {
+	cleaned := path.Clean(dir)
+	prev := n.takeSettledLocked(cleaned)
+	if err := fn(); err != nil {
+		return mapFileErr(err)
+	}
+	return n.syncAfterChangeLocked(cleaned, prev)
+}
+
+// changeOrSettleLocked runs fn, which changes one name in dir, and syncs dir.
+// When fn fails with an error matching noOpErr, fn is treated as having
 // changed nothing, so dir stays settled if it was settled before or is settled
 // now before mu is released. Sync and settle errors are returned via mapSyncErr.
-func (n *durableNames) changeLocked(dir string, settleOn error, fn func() error) error {
+func (n *durableNames) changeOrSettleLocked(dir string, noOpErr error, fn func() error) error {
 	cleaned := path.Clean(dir)
-	entry := lookupTrackedDir(cleaned)
-	var was bool
-	if entry.dir != "" {
-		_, was = n.settled[entry.dir]
-		delete(n.settled, entry.dir)
-	}
+	prev := n.takeSettledLocked(cleaned)
 	if err := fn(); err != nil {
-		if settleOn != nil && errors.Is(err, settleOn) {
-			if was {
+		if errors.Is(err, noOpErr) {
+			if entry, ok := prev.Get(); ok {
 				n.settled[entry.dir] = struct{}{}
 			} else if serr := n.settleLocked(cleaned); serr != nil {
 				return mapSyncErr(serr)
@@ -96,13 +127,7 @@ func (n *durableNames) changeLocked(dir string, settleOn error, fn func() error)
 		}
 		return mapFileErr(err)
 	}
-	if err := n.root.SyncDir(cleaned); err != nil {
-		return mapSyncErr(err)
-	}
-	if was {
-		n.settled[entry.dir] = struct{}{}
-	}
-	return nil
+	return n.syncAfterChangeLocked(cleaned, prev)
 }
 
 // settle makes every name in dir durable, and each removal of a name from it.
@@ -120,8 +145,8 @@ func (n *durableNames) settle(dir string) error {
 
 func (n *durableNames) settleLocked(dir string) error {
 	cleaned := path.Clean(dir)
-	entry := lookupTrackedDir(cleaned)
-	if entry.dir == "" {
+	entry, ok := lookupTrackedDir(cleaned)
+	if !ok {
 		return n.syncIfExists(cleaned)
 	}
 	if _, ok := n.settled[entry.dir]; ok {
@@ -168,7 +193,7 @@ func (n *durableNames) ensureDir(dir string) error {
 		info, err := n.root.Stat(next)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
-			if err := n.changeLocked(cur, nil, func() error { return n.root.MkdirAll(next) }); err != nil {
+			if err := n.changeLocked(cur, func() error { return n.root.MkdirAll(next) }); err != nil {
 				return err
 			}
 		case err != nil:
@@ -190,22 +215,22 @@ type trackedEntry struct {
 	syncChildren bool
 }
 
-// lookupTrackedDir returns the entry of settled that stands for dir. Its dir
-// field is empty when settled tracks no entry for dir, as for the directories
-// of unfinished uploads.
-func lookupTrackedDir(dir string) trackedEntry {
+// lookupTrackedDir returns the entry of settled that stands for dir, and
+// reports whether settled tracks an entry for dir. Directories of unfinished
+// uploads are not tracked.
+func lookupTrackedDir(dir string) (trackedEntry, bool) {
 	cleaned := path.Clean(dir)
 	switch cleaned {
 	case ".", watermarksDirName, shardsDirName:
-		return trackedEntry{dir: cleaned}
+		return trackedEntry{dir: cleaned}, true
 	}
 	shard, ok := strings.CutPrefix(cleaned, shardsDirName+"/")
 	if !ok {
-		return trackedEntry{}
+		return trackedEntry{}, false
 	}
 	id, sub, ok := strings.Cut(shard, "/")
 	if !ok {
-		return trackedEntry{dir: cleaned}
+		return trackedEntry{dir: cleaned}, true
 	}
 	kind, _, below := strings.Cut(sub, "/")
 	switch {
@@ -213,9 +238,9 @@ func lookupTrackedDir(dir string) trackedEntry {
 		return trackedEntry{
 			dir:          path.Join(shardsDirName, id, basesDirName),
 			syncChildren: true,
-		}
+		}, true
 	case !below && (kind == objectsDirName || kind == walDirName):
-		return trackedEntry{dir: cleaned}
+		return trackedEntry{dir: cleaned}, true
 	}
-	return trackedEntry{}
+	return trackedEntry{}, false
 }

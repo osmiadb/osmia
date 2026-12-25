@@ -91,8 +91,8 @@ func TestFileStoreSettledDirsAreBounded(t *testing.T) {
 	if got := settled(); !slices.Equal(got, want) {
 		t.Fatalf("settled directories with 50 bases = %q, want %q", got, want)
 	}
-	if entry := lookupTrackedDir("shards/bases"); entry.syncChildren {
-		t.Fatalf("lookupTrackedDir(shards/bases) marked syncChildren=true, want false")
+	if entry, ok := lookupTrackedDir("shards/bases"); !ok || entry.dir != "shards/bases" || entry.syncChildren {
+		t.Fatalf("lookupTrackedDir(shards/bases) = %+v, %t; want shards/bases with syncChildren=false", entry, ok)
 	}
 	for _, dir := range []string{"", ".", "./shards/meta/objects/", "shards//meta/objects"} {
 		if err := fs.names.ensureDir(dir); err != nil {

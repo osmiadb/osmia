@@ -3,6 +3,7 @@
 package objstore_test
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"maps"
@@ -497,5 +498,279 @@ func TestOpenReaderWritesNothingAndSyncsNothing(t *testing.T) {
 	}
 	if _, err := r.GetRange(t.Context(), testWalKey(t, "meta", 1, 1), 0, 0); !errors.Is(err, objstore.ErrNotFound) {
 		t.Fatalf("GetRange of a missing object = %v, want ErrNotFound", err)
+	}
+}
+
+// A directory sync that fails with fs.ErrNotExist or fs.ErrExist must return
+// an I/O error, never ErrNotFound, ErrAlreadyExists, or nil.
+func TestFileStoreSyncErrorIsNeverAnAnswer(t *testing.T) {
+	const dir = "/backup/shards/meta/objects"
+	blob, other := testBlobKey(t, "meta", "blob"), testBlobKey(t, "meta", "other")
+	missing := testBlobKey(t, "meta", "missing")
+	seedUpload := func(t *testing.T, rec *vfs.Recording) objstore.MultipartUpload {
+		t.Helper()
+		up, err := openFileStore(t, rec).StartMultipart(t.Context(), other, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return up
+	}
+	cases := map[string]struct {
+		syncDir func(rec *vfs.Recording) (syncPath string, fn func(objstore.Store) error)
+		err     error
+	}{
+		"change: Delete, ENOENT": {
+			syncDir: func(*vfs.Recording) (string, func(objstore.Store) error) {
+				return dir, func(s objstore.Store) error { return s.Delete(t.Context(), blob) }
+			},
+			err: fs.ErrNotExist,
+		},
+		"change: Delete, EEXIST": {
+			syncDir: func(*vfs.Recording) (string, func(objstore.Store) error) {
+				return dir, func(s objstore.Store) error { return s.Delete(t.Context(), blob) }
+			},
+			err: fs.ErrExist,
+		},
+		"change: Put, ENOENT": {
+			syncDir: func(*vfs.Recording) (string, func(objstore.Store) error) {
+				return dir, func(s objstore.Store) error { return s.Put(t.Context(), blob, []byte("new")) }
+			},
+			err: fs.ErrNotExist,
+		},
+		"change: Put, EEXIST": {
+			syncDir: func(*vfs.Recording) (string, func(objstore.Store) error) {
+				return dir, func(s objstore.Store) error { return s.Put(t.Context(), blob, []byte("new")) }
+			},
+			err: fs.ErrExist,
+		},
+		"change: PutExclusive, ENOENT": {
+			syncDir: func(*vfs.Recording) (string, func(objstore.Store) error) {
+				return dir, func(s objstore.Store) error { return s.PutExclusive(t.Context(), other, []byte("new")) }
+			},
+			err: fs.ErrNotExist,
+		},
+		"change: PutExclusive, EEXIST": {
+			syncDir: func(*vfs.Recording) (string, func(objstore.Store) error) {
+				return dir, func(s objstore.Store) error { return s.PutExclusive(t.Context(), other, []byte("new")) }
+			},
+			err: fs.ErrExist,
+		},
+		"conflict: PutExclusive, EEXIST": {
+			syncDir: func(*vfs.Recording) (string, func(objstore.Store) error) {
+				return dir, func(s objstore.Store) error { return s.PutExclusive(t.Context(), blob, []byte("new")) }
+			},
+			err: fs.ErrExist,
+		},
+		"absent: Delete, EEXIST": {
+			syncDir: func(*vfs.Recording) (string, func(objstore.Store) error) {
+				return dir, func(s objstore.Store) error { return s.Delete(t.Context(), missing) }
+			},
+			err: fs.ErrExist,
+		},
+		"settle: Get, EEXIST": {
+			syncDir: func(*vfs.Recording) (string, func(objstore.Store) error) {
+				return dir, func(s objstore.Store) error { _, err := s.Get(t.Context(), blob); return err }
+			},
+			err: fs.ErrExist,
+		},
+		"ensureDir: PutExclusive, EEXIST": {
+			syncDir: func(*vfs.Recording) (string, func(objstore.Store) error) {
+				return "/backup/shards", func(s objstore.Store) error { return s.PutExclusive(t.Context(), other, []byte("new")) }
+			},
+			err: fs.ErrExist,
+		},
+		"tmp: Put, ENOENT": {
+			syncDir: func(*vfs.Recording) (string, func(objstore.Store) error) {
+				return "/backup/.tmp", func(s objstore.Store) error { return s.Put(t.Context(), blob, []byte("new")) }
+			},
+			err: fs.ErrNotExist,
+		},
+		"tmp: Put, EEXIST": {
+			syncDir: func(*vfs.Recording) (string, func(objstore.Store) error) {
+				return "/backup/.tmp", func(s objstore.Store) error { return s.Put(t.Context(), blob, []byte("new")) }
+			},
+			err: fs.ErrExist,
+		},
+		"tmp: PutExclusive, ENOENT": {
+			syncDir: func(*vfs.Recording) (string, func(objstore.Store) error) {
+				return "/backup/.tmp", func(s objstore.Store) error { return s.PutExclusive(t.Context(), other, []byte("new")) }
+			},
+			err: fs.ErrNotExist,
+		},
+		"tmp: PutExclusive, EEXIST": {
+			syncDir: func(*vfs.Recording) (string, func(objstore.Store) error) {
+				return "/backup/.tmp", func(s objstore.Store) error { return s.PutExclusive(t.Context(), other, []byte("new")) }
+			},
+			err: fs.ErrExist,
+		},
+		"tmp: CompleteMultipart, ENOENT": {
+			syncDir: func(rec *vfs.Recording) (string, func(objstore.Store) error) {
+				up := seedUpload(t, rec)
+				part, err := openFileStore(t, rec).UploadPart(t.Context(), up, 1, []byte("new"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return "/backup/.tmp", func(s objstore.Store) error {
+					return s.CompleteMultipart(t.Context(), up, []objstore.CompletedPart{part})
+				}
+			},
+			err: fs.ErrNotExist,
+		},
+		"tmp: CompleteMultipart, EEXIST": {
+			syncDir: func(rec *vfs.Recording) (string, func(objstore.Store) error) {
+				up := seedUpload(t, rec)
+				part, err := openFileStore(t, rec).UploadPart(t.Context(), up, 1, []byte("new"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return "/backup/.tmp", func(s objstore.Store) error {
+					return s.CompleteMultipart(t.Context(), up, []objstore.CompletedPart{part})
+				}
+			},
+			err: fs.ErrExist,
+		},
+		"upload part: UploadPart, ENOENT": {
+			syncDir: func(rec *vfs.Recording) (string, func(objstore.Store) error) {
+				up := seedUpload(t, rec)
+				return path.Join("/backup/.tmp", string(up.UploadID)), func(s objstore.Store) error {
+					_, err := s.UploadPart(t.Context(), up, 1, []byte("new"))
+					return err
+				}
+			},
+			err: fs.ErrNotExist,
+		},
+		"upload part: UploadPart, EEXIST": {
+			syncDir: func(rec *vfs.Recording) (string, func(objstore.Store) error) {
+				up := seedUpload(t, rec)
+				return path.Join("/backup/.tmp", string(up.UploadID)), func(s objstore.Store) error {
+					_, err := s.UploadPart(t.Context(), up, 1, []byte("new"))
+					return err
+				}
+			},
+			err: fs.ErrExist,
+		},
+		"tmp: AbortIncomplete, ENOENT": {
+			syncDir: func(rec *vfs.Recording) (string, func(objstore.Store) error) {
+				up := seedUpload(t, rec)
+				return "/backup/.tmp", func(s objstore.Store) error {
+					return s.AbortIncomplete(t.Context(), objstore.IncompleteUpload{Key: up.Key, UploadID: up.UploadID})
+				}
+			},
+			err: fs.ErrNotExist,
+		},
+		"tmp: AbortIncomplete, EEXIST": {
+			syncDir: func(rec *vfs.Recording) (string, func(objstore.Store) error) {
+				up := seedUpload(t, rec)
+				return "/backup/.tmp", func(s objstore.Store) error {
+					return s.AbortIncomplete(t.Context(), objstore.IncompleteUpload{Key: up.Key, UploadID: up.UploadID})
+				}
+			},
+			err: fs.ErrExist,
+		},
+	}
+	for _, name := range slices.Sorted(maps.Keys(cases)) {
+		c := cases[name]
+		t.Run(name, func(t *testing.T) {
+			rec := newBackupDisk(t)
+			if err := openFileStore(t, rec).Put(t.Context(), blob, []byte("data")); err != nil {
+				t.Fatal(err)
+			}
+			syncPath, fn := c.syncDir(rec)
+			hit := false
+			st := openFileStore(t, vfs.NewFault(rec, func(class vfs.Class, p string) error {
+				if class == vfs.ClassSync && p == syncPath {
+					hit = true
+					return c.err
+				}
+				return nil
+			}))
+			err := fn(st)
+			if !hit {
+				t.Fatalf("the sync fault on %s did not fire", syncPath)
+			}
+			if _, ok := errors.AsType[*objstore.StoreError](err); !ok ||
+				errors.Is(err, objstore.ErrNotFound) ||
+				errors.Is(err, objstore.ErrAlreadyExists) ||
+				errors.Is(err, context.Canceled) ||
+				errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("got %v, want a *StoreError for I/O failure", err)
+			}
+		})
+	}
+}
+
+// listFailFS intercepts Root.List calls with failList.
+type listFailFS struct {
+	vfs.FS
+	failList func(name string) error
+}
+
+func (f listFailFS) OpenRoot(dir string) (vfs.Root, error) {
+	r, err := f.FS.OpenRoot(dir)
+	return listFailRoot{Root: r, failList: f.failList}, err
+}
+
+type listFailRoot struct {
+	vfs.Root
+	failList func(name string) error
+}
+
+func (r listFailRoot) List(name string) ([]string, error) {
+	if err := r.failList(name); err != nil {
+		return nil, err
+	}
+	return r.Root.List(name)
+}
+
+// The listing of the bases fails while the store settles them. The store must
+// return an error and leave shards/<id>/bases unsettled.
+func TestFileStoreFailedListOfBasesSettlesNothing(t *testing.T) {
+	key, err := backupfmt.BaseManifestKey("meta", 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const baseDir = "/backup/shards/meta/bases/00000000000000000001-0000000000"
+	rec := newBackupDisk(t)
+	first := openFileStore(t, vfs.NewFault(rec, func(class vfs.Class, p string) error {
+		if class == vfs.ClassSync && p == baseDir {
+			return syscall.EIO
+		}
+		return nil
+	}))
+	if err := first.Put(t.Context(), key, []byte("data")); err == nil {
+		t.Fatal("the sync did not fail")
+	}
+	failList := true
+	hit := false
+	st := openFileStore(t, listFailFS{
+		FS: rec,
+		failList: func(name string) error {
+			if failList && name == "shards/meta/bases" {
+				hit = true
+				return syscall.EIO
+			}
+			return nil
+		},
+	})
+	_, err = st.Get(t.Context(), key)
+	if !hit {
+		t.Fatal("the list fault did not fire")
+	}
+	if _, ok := errors.AsType[*objstore.StoreError](err); !ok ||
+		errors.Is(err, objstore.ErrNotFound) ||
+		errors.Is(err, objstore.ErrAlreadyExists) {
+		t.Fatalf("Get while listing bases failed = %v, want a *StoreError for I/O failure", err)
+	}
+	failList = false
+	from := len(rec.Ops())
+	got, err := st.Get(t.Context(), key)
+	if err != nil || string(got) != "data" {
+		t.Fatalf("second Get = %q, %v; want data", got, err)
+	}
+	if syncs := dirSyncs(rec.Ops()[from:]); syncs[baseDir] != 1 {
+		t.Fatalf("second Get synced %v, want %s synced once", syncs, baseDir)
+	}
+	if _, exists := afterPowerLoss(t, rec, key); !exists {
+		t.Fatal("a loss of power removed a manifest that Get showed")
 	}
 }

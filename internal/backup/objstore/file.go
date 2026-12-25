@@ -431,7 +431,7 @@ func (f *fileStore) UploadPart(ctx context.Context, upload MultipartUpload, part
 		return CompletedPart{}, f.cleanupTmp(storeErr(OpUploadPart, opt.Some(upload.Key), opt.None[int](), mapFileErr(err)), partTmp)
 	}
 	if err := f.root.SyncDir(dirRel); err != nil {
-		return CompletedPart{}, storeErr(OpUploadPart, opt.Some(upload.Key), opt.None[int](), mapFileErr(err))
+		return CompletedPart{}, storeErr(OpUploadPart, opt.Some(upload.Key), opt.None[int](), mapSyncErr(err))
 	}
 	return CompletedPart{PartNumber: partNumber, ETag: PartETag(hex.EncodeToString(sum[:]))}, nil
 }
@@ -629,8 +629,8 @@ func (f *fileStore) AbortIncomplete(ctx context.Context, upload IncompleteUpload
 	if err != nil {
 		return storeErr(OpAbortIncomplete, opt.Some(upload.Key), opt.None[int](), mapFileErr(err))
 	}
-	if serr := f.root.SyncDir(tmpDirName); serr != nil && !errors.Is(serr, fs.ErrNotExist) {
-		return storeErr(OpAbortIncomplete, opt.Some(upload.Key), opt.None[int](), mapFileErr(serr))
+	if serr := f.root.SyncDir(tmpDirName); serr != nil {
+		return storeErr(OpAbortIncomplete, opt.Some(upload.Key), opt.None[int](), mapSyncErr(serr))
 	}
 	return nil
 }

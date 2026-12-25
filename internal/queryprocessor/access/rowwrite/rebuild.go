@@ -45,7 +45,10 @@ import (
 // physically present non-PUBLIC (DELETE_ONLY or WRITE_ONLY) column field from
 // before(ch.Origin) at L1 is merged into the rebuilt row while preserving
 // user-written PUBLIC column values. A row that the transaction inserted has
-// the DEFAULT of such a column instead.
+// the DEFAULT of such a column instead. When a column that the definition of
+// the commit does not let a row lack is not in a row, Rows fails with
+// txn.ErrNewRule: the commit finalized the column, and only a run of the
+// transaction with the new definition writes the row.
 type Builder struct {
 	Default    func(def *catalog.Table, c catalog.Column) (types.Value, error)
 	Generated  func(def *catalog.Table, name string, nameIdent dberr.Ident, c catalog.Column, row []types.Value) (types.Value, error)
@@ -225,6 +228,16 @@ func withStepIndex(err error, step opt.Val[int]) error {
 // update or move of a pre-existing row, any backfilled row ID and any
 // physically present non-PUBLIC column field from prevRaw at L1 is merged in.
 func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev *codec.Row, prevRaw []byte, hasHidden bool) (*codec.Row, error) {
+	var chPresent []catalog.ColumnID
+	if hasHidden {
+		var err error
+		if chPresent, err = codec.RowFieldIDs(t.Def.ID, ch.Value); err != nil {
+			return nil, err
+		}
+		if lacksFinalizedColumn(t.Def, old, chPresent) {
+			return nil, txn.ErrNewRule
+		}
+	}
 	values, rowID, err := t.DecodeRowWithID(ch.Key, ch.Value)
 	if err != nil {
 		return nil, err
@@ -234,10 +247,6 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev 
 	}
 	var omit []catalog.ColumnID
 	if hasHidden {
-		chPresent, err := codec.RowFieldIDs(t.Def.ID, ch.Value)
-		if err != nil {
-			return nil, err
-		}
 		var prevPresent []catalog.ColumnID
 		if ch.Origin != nil && prev != nil && len(prevRaw) > 0 {
 			prevPresent, err = codec.RowFieldIDs(t.Def.ID, prevRaw)
@@ -343,6 +352,18 @@ func (b Builder) row(t *codec.Table, old *catalog.Table, ch txn.RowChange, prev 
 		next = next.WithRowID(rowID)
 	}
 	return &next, nil
+}
+
+// lacksFinalizedColumn reports whether a row value with the fields present,
+// which the definition old encoded, has no field of a column that def reads
+// from every value: a column that old does not show, and that is PUBLIC in def
+// without a value for the rows that lack its field. The value does not decode
+// with def.
+func lacksFinalizedColumn(def, old *catalog.Table, present []catalog.ColumnID) bool {
+	return slices.ContainsFunc(def.Columns, func(c catalog.Column) bool {
+		return c.Stage == catalog.StagePublic && !c.HasOriginDefault &&
+			wasHiddenInOld(old, c.ID) && !slices.Contains(present, c.ID)
+	})
 }
 
 func activeStage(s catalog.SchemaStage) bool {

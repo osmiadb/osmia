@@ -1,6 +1,7 @@
 package queryprocessor
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -1232,4 +1233,70 @@ func TestOnlineAddLinkEnforcedTenantCompositeAndRevokeAbort(t *testing.T) {
 	if got := len(mustTable(t, l, "tc").Links); got != 2 {
 		t.Fatalf("sc.tc Links after revoke abort = %d, want 2", got)
 	}
+}
+
+// The chunk that backfills the row of an UPDATE makes its commit answer
+// BuildAgain, and the job finalizes the column before buildAgain takes its view.
+func TestOnlineAddColumnFinalizedBeforeBuildAgainConflicts(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l, step("CREATE TABLE fin_ai (id INT64, x INT64, PRIMARY KEY (id))"))
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO fin_ai (id, x) VALUES (1, 10), (2, 20)"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	coord := NewJobCoordinator(l)
+	res, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE fin_ai ADD COLUMN n INT64 AUTO_INCREMENT",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jid, _ := ids.ParseJobID(res.JobID)
+	job := mustSingleDDLJob(t, coord, jid)
+	if _, err := coord.PromoteDDLJob(t.Context(), jid, job.Spec.TableID, catalog.StageDeleteOnly); err != nil {
+		t.Fatal(err)
+	}
+
+	origAdj := l.adj
+	defer func() { l.adj = origAdj }()
+	var rows uint64
+	finalized := false
+	l.adj = &jobHookAdj{
+		Adjudicator: origAdj,
+		commitFn: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			ans, err := origAdj.Commit(ctx, req)
+			if err == nil && ans.Kind == commitrequest.BuildAgain && !finalized {
+				finalized = true
+				if _, ferr := coord.FinalizeDDLJob(t.Context(), jid, job.Spec.TableID, rows); ferr != nil {
+					return commitrequest.Answer{}, ferr
+				}
+			}
+			return ans, err
+		},
+	}
+	err = l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
+		if _, err := it.Execute(step("UPDATE fin_ai SET x = 11 WHERE id = 1")); err != nil {
+			return Rollback, err
+		}
+		tasks, err := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
+		if err != nil {
+			return Rollback, err
+		}
+		out, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasks[0], job.Record.Owner, 1024, false)
+		if err != nil {
+			return Rollback, err
+		}
+		adv, ok := out.(ChunkAdvanced)
+		if !ok || !adv.Done {
+			t.Fatalf("chunk outcome = %#v, want Done ChunkAdvanced", out)
+		}
+		rows = adv.ProcessedRows
+		return Commit, nil
+	})
+	if !finalized {
+		t.Fatal("the commit did not answer BuildAgain")
+	}
+	wantReason(t, "commit after the finalize of the column", err, reasons.TxConflict)
 }

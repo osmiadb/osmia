@@ -276,6 +276,44 @@ func TestBuildAgainStageWriteOnlyAddLinkEnforced(t *testing.T) {
 	}
 }
 
+func TestBuildAgainFinalizedColumnMissingFromRowIsNewRule(t *testing.T) {
+	old := catalog.NewTable(92)
+	if _, err := old.AddColumn("id", int64Type); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.AddColumn("x", int64Type); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.AddColumn("n", int64Type); err != nil {
+		t.Fatal(err)
+	}
+	old.Columns[2].Stage = catalog.StageWriteOnly
+	old.Columns[2].AutoIncrement = true
+	old.Columns[2].HasOriginDefault = true
+	def := old.Clone()
+	def.Columns[2].Stage = catalog.StagePublic
+	def.Columns[2].HasOriginDefault = false
+
+	oldTbl := codec.Prepare(catalog.TableRef{Def: old, Name: "public.t", NameIdent: identOf("public", "t")})
+	values := []types.Value{types.Int64Value(1), types.Int64Value(2), types.Null()}
+	stored := encoded(t, oldTbl, []types.Value{values[0], values[1], types.Int64Value(7)})
+	written, err := codec.EncodeOmit(oldTbl, values, []catalog.ColumnID{3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = Builder{}.Rows(&rows{t: &oldTbl}, def, []txn.RowChange{
+		{Key: stored.Key(), Value: codec.PrependRowID(written.Value(), ids.RowID(1)), Origin: stored.Key(), Step: opt.Some(0)},
+	}, func([]byte) ([]byte, bool, error) {
+		return codec.PrependRowID(stored.Value(), ids.RowID(1)), true, nil
+	}, newRecordingSink())
+	if !errors.Is(err, txn.ErrNewRule) {
+		t.Fatalf("Builder.Rows = %v, want txn.ErrNewRule", err)
+	}
+}
+
 type colLinkCatalog map[catalog.ObjectID]catalog.Descriptor
 
 func (c colLinkCatalog) Name(catalog.ObjectID, string) (catalog.NameTarget, bool, error) {

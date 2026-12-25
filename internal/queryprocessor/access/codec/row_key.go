@@ -343,10 +343,14 @@ func inKey(t *catalog.Table, id catalog.ColumnID) bool {
 }
 
 // SealedSizes reports whether the size that the files store for each row of
-// the table def is the size of the row in the state of def: def has each
-// column of CREATE TABLE, and no column added after, and no Struct column.
-// The values of a row of a file are then the values that the row in the KV
-// Store has for def.
+// the table def is the size of the row in the state of def, for each row of a
+// file that is not marked: def has a column for each column ID up to its
+// highest one, no column that a row may lack, and no Struct column. The values
+// of such a row are then the values that the row in the KV Store has for def.
+//
+// A column that an online ADD COLUMN added and finalized passes, because a row
+// may no longer lack it. Its backfill wrote and marked each row that did not
+// have it, so a file that holds such a row without it is not read for it.
 func SealedSizes(def *catalog.Table) bool {
 	if int(def.MaxColumnID) != len(def.Columns) {
 		return false

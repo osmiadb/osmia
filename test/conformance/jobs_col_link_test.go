@@ -351,7 +351,7 @@ func TestJobsColLinkColumnarSealAndRewriteDuringWriteOnly(t *testing.T) {
 		rewriteBefore := columnarStepBytes(t, s, "rewrite")
 		jid := startValidateJob(t, cl, "START JOB ALTER TABLE rw_t ADD COLUMN g INT64 AS (x * 10) STORED")
 		ask(`{"op":"stalled","kind":"disk","name":"backfill_chunk_hold","count":1}`)
-		// Update row 1 so the sealed .cpart holds a dirty mark, let colbuild observe it,
+		// The backfill marks rows of the sealed .cpart. Let colbuild observe the marks,
 		// then jump os_clock past colMarkAge to trigger a rewrite while g is still StageWriteOnly.
 		for range 10 {
 			advanceClock(control, time.Second)

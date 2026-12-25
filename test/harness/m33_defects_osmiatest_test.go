@@ -310,11 +310,11 @@ func m33SetupConsumer(ctx context.Context, e *m33Env) error {
 	)
 }
 
-func m33Emit(ctx context.Context, e *m33Env, tenant string, payload string) (string, error) {
+func m33EmitTo(ctx context.Context, e *m33Env, target, tenant, payload string) (string, error) {
 	resp, err := e.client.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
 		Tenant: check.RequestTenant(tenant),
 		Steps: []*osmiav1.SqlStep{{
-			Sql: "EMIT INTO " + m33Stream + " (type, payload) VALUES ($t, $p) RETURNING _event_id",
+			Sql: "EMIT INTO " + target + " (type, payload) VALUES ($t, $p) RETURNING _event_id",
 			Params: map[string]*osmiav1.Value{
 				"t": {Kind: &osmiav1.Value_StringValue{StringValue: "m33"}},
 				"p": {Kind: &osmiav1.Value_BytesValue{BytesValue: []byte(payload)}},
@@ -328,6 +328,10 @@ func m33Emit(ctx context.Context, e *m33Env, tenant string, payload string) (str
 		return "", fmt.Errorf("unexpected emit response: %+v", resp)
 	}
 	return resp.GetResults()[0].GetRows().GetRows()[0].GetValues()[0].GetUuidValue(), nil
+}
+
+func m33Emit(ctx context.Context, e *m33Env, tenant string, payload string) (string, error) {
+	return m33EmitTo(ctx, e, m33Stream, tenant, payload)
 }
 
 func m33ParseUUID16(s string) ([16]byte, error) {
@@ -366,6 +370,58 @@ func TestRunFaultsCompletedSkipsUnderDiskFull(t *testing.T) {
 			}
 			ackSQL := fmt.Sprintf("ACK ON %s '%s'", m33Consumer, msgs[0].GetReceipt())
 			if _, _, err := e.execSQL(ctx, 0, tenant, "m33.df.ack", nil, ackSQL); err != nil {
+				return nil, err
+			}
+			if err := ds.clearToHigh(e.ctl, e.rec, winIdx, stop); err != nil {
+				return nil, err
+			}
+			return func(ops []history.Op, layers map[ids.ShardID]history.Model, commits map[ids.ShardID][]history.Commit, f *checkcore.Findings) error {
+				return completedcheck.Check(completedcheck.Input{
+					ShardMap:       e.sm,
+					LayersByShard:  layers,
+					CommitsByShard: commits,
+					Ops:            ops,
+					Findings:       f,
+				})
+			}, nil
+		})
+	})
+}
+
+func m33SetupQueue(ctx context.Context, e *m33Env) error {
+	return e.execCatalog(ctx,
+		"CREATE TENANT TYPE "+m33TenantType+" AS STRING",
+		"CREATE QUEUE "+m33Consumer+" (g "+m33TenantType+", type STRING, payload BYTES) TENANT KEY (g) WITH (max_size = '4 MiB', max_inflight_per_tenant = 8, ack_wait = '30 seconds', max_deliver = 3, retry_delay_min = '1 second', retry_delay_max = '2 seconds', completed_max_age = '60 seconds', completed_max_size = '1 MiB')",
+	)
+}
+
+func TestRunFaultsCompletedSkipsUnderDiskFullQueue(t *testing.T) {
+	checkDefect(t, testport.CompletedSkipsUnderDiskFull, ofViolation("EV-12", "without writing a 0x02"), func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
+		return runM33Scenario(ctx, root, s, defects, func(ctx context.Context, e *m33Env) (func([]history.Op, map[ids.ShardID]history.Model, map[ids.ShardID][]history.Commit, *checkcore.Findings) error, error) {
+			if err := m33SetupQueue(ctx, e); err != nil {
+				return nil, err
+			}
+			const tenant = "m33-df-q0"
+			if _, err := m33EmitTo(ctx, e, m33Consumer, tenant, "ev-df-q"); err != nil {
+				return nil, err
+			}
+			msgs, cw, err := e.openConsumerAndTake(ctx, tenant, 1)
+			if err != nil {
+				return nil, err
+			}
+			defer func() { _ = cw.closeConn() }()
+
+			stop, err := readDiskWriteStopBytes(ctx, e.proc.addr, authIdentity{})
+			if err != nil {
+				return nil, err
+			}
+			var ds diskSpaceController
+			winIdx, err := ds.setFull(e.ctl, e.rec, 0, stop/2, stop)
+			if err != nil {
+				return nil, err
+			}
+			ackSQL := fmt.Sprintf("ACK ON %s '%s'", m33Consumer, msgs[0].GetReceipt())
+			if _, _, err := e.execSQL(ctx, 0, tenant, "m33.df.q.ack", nil, ackSQL); err != nil {
 				return nil, err
 			}
 			if err := ds.clearToHigh(e.ctl, e.rec, winIdx, stop); err != nil {

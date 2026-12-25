@@ -159,7 +159,8 @@ func TestKillQueryLinearizabilityAndProbes(t *testing.T) {
 		t.Errorf("committed Unknown + Changed=true missed: %+v", f.Violations())
 	}
 
-	// S1: ControlRequest.KillTargetUUID in Ops only (no KillAttempts) fails TX-2 when Changed=true.
+	// S1: unmatched ControlRequest.KillTargetUUID is counted as unmatched and
+	// does not falsely fail TX-2.
 	s1Ops, err := history.Ops(append([]history.Event{
 		{Index: 0, Op: 0, Worker: 0, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Tag: opt.Some("t0"), Body: history.ExecuteTxRequest{}}}},
 		{Index: 1, Op: 0, Worker: 0, Kind: history.EndRequestEvent{Outcome: history.OK}},
@@ -168,8 +169,17 @@ func TestKillQueryLinearizabilityAndProbes(t *testing.T) {
 		t.Fatal(err)
 	}
 	s1 := runCheck(t, Input{Ops: s1Ops, CommitOps: map[checkcore.CommitRef]int{{Shard: sA, LSN: 5}: 0}})
-	if !hasViolation(s1.Violations(), "TX-2", "unmatched target UUID") {
-		t.Fatalf("S1 missed Ops-only KillTargetUUID: %+v", s1.Violations())
+	if len(s1.Violations()) != 0 || s1.Scenes()[SceneKillTargetUnmatched] != 1 {
+		t.Fatalf("S1 unmatched kill = violations:%+v unmatched:%d, want none and 1", s1.Violations(), s1.Scenes()[SceneKillTargetUnmatched])
+	}
+
+	// Uncommitted OK + Changed=true still fails TX-2.
+	okUncommitted := runCheck(t, Input{
+		Ops:          s1Ops,
+		KillAttempts: []KillAttempt{{TargetOp: 0, TargetUUID: "u1", KillOp: 1, Changed: opt.Some(true)}},
+	})
+	if !hasViolation(okUncommitted.Violations(), "TX-2", "committed operation 0") {
+		t.Fatalf("uncommitted OK + Changed=true missed TX-2: %+v", okUncommitted.Violations())
 	}
 
 	// Direct Ops correlation via system.queries id->tag->op also catches TX-2.
@@ -277,6 +287,19 @@ func TestDrainedQueriesAndCatalogVersionStability(t *testing.T) {
 	if !hasViolation(f.Violations(), "C-H7", "mixed catalog change with stats/completed_event put") {
 		t.Errorf("S8 missed mixed catalog+stats put: %+v", f.Violations())
 	}
+
+	// CatalogSync flag marks a commit as a catalog change even with no descriptor mutation in Mutations.
+	syncMix := mustEncodeEntry(t, 2, 2, logentry.TablePut{Key: sk, Value: sv})
+	syncMix.CatalogSync = true
+	csF := runCheck(t, Input{
+		ShardMap: sm,
+		CommitsByShard: map[ids.ShardID][]history.Commit{
+			sA: {mustEncodeEntry(t, 1, 1), syncMix},
+		},
+	})
+	if !hasViolation(csF.Violations(), "C-H7", "mixed catalog change with stats/completed_event put") {
+		t.Fatalf("CatalogSync mixed stats put missed C-H7: %+v", csF.Violations())
+	}
 }
 
 func TestStatsStructureAllLayersAndShardRules(t *testing.T) {
@@ -370,7 +393,7 @@ func TestTN2PurgeProbesSE8AndAllReadChecks(t *testing.T) {
 		},
 		LayersByShard:       map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(rk): string(rv)}}},
 		PurgedTenants:       []PurgedTenant{{Tenant: tn, TenantID: tid, ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](5)}},
-		RewrittenAfterPurge: map[keyspace.Tenant]logentry.LSN{tn: 7},
+		RewrittenAfterPurge: map[keyspace.Tenant][]logentry.LSN{tn: {7}},
 	})
 	if !hasViolation(s5.Violations(), "TN-2", "wrote pre-purge period") || !hasViolation(s5.Violations(), "TN-2", "still has pre-purge period") {
 		t.Fatalf("S5 missed pre-purge period revival after rewrite: %+v", s5.Violations())
@@ -474,4 +497,169 @@ func TestTN2PurgeProbesSE8AndAllReadChecks(t *testing.T) {
 	if hasViolation(unm.Violations(), "AU-1", "") || unm.Scenes()[SceneStatsReadOK] != 0 {
 		t.Fatalf("unmodelled denial misbehaved: %+v scenes=%v", unm.Violations(), unm.Scenes())
 	}
+}
+
+func TestR2StatsProbesAndMutationKills(t *testing.T) {
+	sm := shardmap.Default()
+	tn := keyspace.ForTenant(testTenantType, "t1")
+	sp, _ := keyspace.TenantStatsSpan(tn.Scope())
+	sid := sm.ShardForTenant(testTenantType, "t1")
+	del := logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End}
+	at := func(t *testing.T, lsn logentry.LSN, h int, muts ...logentry.Mutation) history.Commit {
+		t.Helper()
+		b, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: time.Unix(1_700_000_000+int64(h)*3600, 0).UTC(), CatalogVersion: 1, Mutations: muts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return history.Commit{LSN: lsn, Data: b}
+	}
+	row := func(h int) logentry.TablePut {
+		k, _ := keyspace.EncodeTenantStatsRowKey(keyspace.TenantStatsTenantRow{Tenant: tn, PeriodStart: ids.StatsPeriodStartOf(ids.EpochMicros((1_700_000_000 + int64(h)*3600) * 1_000_000))})
+		return logentry.TablePut{Key: k, Value: keyspace.EncodeTenantStatsValue(keyspace.TenantStatsValue{QueryCount: 1})}
+	}
+	rd := func(inv, end int) StatsReadCheck {
+		return StatsReadCheck{View: StatsViewTenantStats, CrossTenant: true, Op: history.Op{ID: 1, Invoked: inv, Ended: end, Outcome: history.OK,
+			Response: &history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "tenant"}}, Rows: [][]history.Value{{history.StringValue("t1")}}}}}}}
+	}
+
+	t.Run("R1 multi purge and reuse per interval", func(t *testing.T) {
+		last := row(3)
+		f := runCheck(t, Input{
+			ShardMap:            sm,
+			CommitsByShard:      map[ids.ShardID][]history.Commit{sid: {at(t, 5, 0, del), at(t, 8, 1, row(1)), at(t, 20, 2, del), at(t, 25, 3, last)}},
+			LayersByShard:       map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(last.Key): string(last.Value)}}},
+			PurgedTenants:       []PurgedTenant{{Tenant: tn, TenantID: "t1", ShardID: sid}},
+			RewrittenAfterPurge: map[keyspace.Tenant][]logentry.LSN{tn: {7, 22}},
+		})
+		if len(f.Violations()) != 0 {
+			t.Fatalf("R1 multi-purge reuse false positive: %+v", f.Violations())
+		}
+	})
+
+	t.Run("R2 shared tag and R3 untagged kill target are unmatched not TX-2", func(t *testing.T) {
+		ex := func(i, op int, tag string, end history.EventKind) []history.Event {
+			tg := opt.None[string]()
+			if tag != "" {
+				tg = opt.Some(tag)
+			}
+			return []history.Event{
+				{Index: i, Op: op, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Tag: tg, Body: history.ExecuteTxRequest{}}}},
+				{Index: i + 1, Op: op, Kind: end},
+			}
+		}
+		q := func(i, op int, id string, tag history.Value) []history.Event {
+			return []history.Event{
+				{Index: i, Op: op, Kind: history.InvokeRequestEvent{Request: history.Request{EntryPoint: history.EntryGRPC, Body: history.QueryRequest{Step: history.Step{SQL: "SELECT id, tag FROM system.queries"}}}}},
+				{Index: i + 1, Op: op, Kind: history.EndRequestEvent{Outcome: history.OK, Response: opt.Some(history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "id"}, {Name: "tag"}}, Rows: [][]history.Value{{history.UUIDValue(id), tag}}}}})}},
+			}
+		}
+		evR2 := ex(0, 0, "checkout.create_order", history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some("QUERY_KILLED")})
+		evR2 = append(evR2, q(2, 1, "q0", history.StringValue("checkout.create_order"))...)
+		evR2 = append(evR2, killEvent(4, 2, 0, "q0", true)...)
+		evR2 = append(evR2, ex(6, 3, "checkout.create_order", history.EndRequestEvent{Outcome: history.OK})...)
+		opsR2, err := history.Ops(evR2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r2 := runCheck(t, Input{Ops: opsR2, CommitOps: map[checkcore.CommitRef]int{{Shard: "s1", LSN: 5}: 3}})
+		if len(r2.Violations()) != 0 || r2.Scenes()[SceneKillTargetUnmatched] != 1 {
+			t.Fatalf("R2 shared tag = violations:%+v unmatched:%d, want none and 1", r2.Violations(), r2.Scenes()[SceneKillTargetUnmatched])
+		}
+
+		evR3 := ex(0, 0, "", history.EndRequestEvent{Outcome: history.Fail, Reason: opt.Some("QUERY_KILLED")})
+		evR3 = append(evR3, q(2, 1, "q0", history.NullValue())...)
+		evR3 = append(evR3, killEvent(4, 2, 0, "q0", true)...)
+		opsR3, err := history.Ops(evR3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r3 := runCheck(t, Input{Ops: opsR3})
+		if len(r3.Violations()) != 0 || r3.Scenes()[SceneKillTargetUnmatched] != 1 {
+			t.Fatalf("R3 untagged kill = violations:%+v unmatched:%d, want none and 1", r3.Violations(), r3.Scenes()[SceneKillTargetUnmatched])
+		}
+	})
+
+	t.Run("R4 R5 R6 reuse reads compacted markers overlapping purge and stale rewrite", func(t *testing.T) {
+		last := row(3)
+		r4 := runCheck(t, Input{
+			ShardMap:            sm,
+			CommitsByShard:      map[ids.ShardID][]history.Commit{sid: {at(t, 20, 2, del), at(t, 25, 3, last)}},
+			LayersByShard:       map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(last.Key): string(last.Value)}}},
+			Ops:                 []history.Op{{ID: 0, Invoked: 1, Ended: 2, Outcome: history.OK}},
+			PurgedTenants:       []PurgedTenant{{Tenant: tn, TenantID: "t1", ShardID: sid, PurgeOp: opt.Some(0)}},
+			RewrittenAfterPurge: map[keyspace.Tenant][]logentry.LSN{tn: {22}},
+			CompactedRawBytes:   map[ids.ShardID][]byte{sid: last.Key},
+			Reads:               []StatsReadCheck{rd(30, 31)},
+		})
+		if len(r4.Violations()) != 0 {
+			t.Fatalf("R4 false positive: %+v", r4.Violations())
+		}
+
+		// Sentinel marker still fails SE-8 after legitimate reuse.
+		sentinel := []byte("pre-purge-stats-marker")
+		r4Marker := runCheck(t, Input{
+			ShardMap:            sm,
+			CommitsByShard:      map[ids.ShardID][]history.Commit{sid: {at(t, 20, 2, del), at(t, 25, 3, last)}},
+			LayersByShard:       map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(last.Key): string(last.Value)}}},
+			PurgedTenants:       []PurgedTenant{{Tenant: tn, TenantID: "t1", ShardID: sid, PrePurgeMarkers: [][]byte{sentinel}}},
+			RewrittenAfterPurge: map[keyspace.Tenant][]logentry.LSN{tn: {22}},
+			CompactedRawBytes:   map[ids.ShardID][]byte{sid: append([]byte(nil), sentinel...)},
+		})
+		if !hasViolation(r4Marker.Violations(), "SE-8", "pre-purge marker") {
+			t.Fatalf("pre-purge marker missed after stats reuse: %+v", r4Marker.Violations())
+		}
+
+		r5 := runCheck(t, Input{
+			ShardMap:       sm,
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {at(t, 20, 2, del)}},
+			Ops:            []history.Op{{ID: 0, Invoked: 10, Ended: 12, Outcome: history.OK}},
+			PurgedTenants:  []PurgedTenant{{Tenant: tn, TenantID: "t1", ShardID: sid, PurgeOp: opt.Some(0)}},
+			Reads:          []StatsReadCheck{rd(9, 11)},
+		})
+		if len(r5.Violations()) != 0 {
+			t.Fatalf("R5 overlapping read false positive: %+v", r5.Violations())
+		}
+
+		r := row(2)
+		r6 := runCheck(t, Input{
+			ShardMap:            sm,
+			CommitsByShard:      map[ids.ShardID][]history.Commit{sid: {at(t, 5, 0, del), at(t, 20, 2, del), at(t, 25, 2, r), at(t, 30, 2, logentry.TableDelete{Key: r.Key})}},
+			PurgedTenants:       []PurgedTenant{{Tenant: tn, TenantID: "t1", ShardID: sid}},
+			RewrittenAfterPurge: map[keyspace.Tenant][]logentry.LSN{tn: {7}},
+		})
+		if !hasViolation(r6.Violations(), "TN-2", "revived at LSN 25") {
+			t.Fatalf("R6 stale rewrite excused second-purge revival: %+v", r6.Violations())
+		}
+
+		// CommitOps resolves purge window when PurgeOp is absent.
+		viaCommitOps := runCheck(t, Input{
+			ShardMap:      sm,
+			Ops:           []history.Op{{ID: 0, Invoked: 10, Ended: 12, Outcome: history.OK}},
+			CommitOps:     map[checkcore.CommitRef]int{{Shard: sid, LSN: 20}: 0},
+			PurgedTenants: []PurgedTenant{{Tenant: tn, TenantID: "t1", ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](20)}},
+			Reads:         []StatsReadCheck{rd(1, 2)},
+		})
+		if len(viaCommitOps.Violations()) != 0 {
+			t.Fatalf("CommitOps purge window resolution failed in statscheck: %+v", viaCommitOps.Violations())
+		}
+
+		// Distinct tenant types sharing the same string ID never collide.
+		otherTypeRead := StatsReadCheck{
+			View: StatsViewTenantStats, CrossTenant: true,
+			Op: history.Op{ID: 2, Invoked: 30, Ended: 31, Outcome: history.OK, Response: &history.Response{Results: []history.StepResult{{
+				Columns: []history.Column{{Name: "tenant_type"}, {Name: "tenant"}},
+				Rows:    [][]history.Value{{history.StringValue("type_two"), history.StringValue("t1")}},
+			}}}},
+		}
+		noCollide := runCheck(t, Input{
+			ShardMap:      sm,
+			TenantTypes:   map[string]ids.TenantTypeID{"type_one": testTenantType, "type_two": testTenantType + 1},
+			Ops:           []history.Op{{ID: 0, Invoked: 1, Ended: 2, Outcome: history.OK}},
+			PurgedTenants: []PurgedTenant{{Tenant: tn, TenantID: "t1", ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](20), PurgeOp: opt.Some(0)}},
+			Reads:         []StatsReadCheck{otherTypeRead},
+		})
+		if len(noCollide.Violations()) != 0 {
+			t.Fatalf("distinct tenant types with same ID collided: %+v", noCollide.Violations())
+		}
+	})
 }

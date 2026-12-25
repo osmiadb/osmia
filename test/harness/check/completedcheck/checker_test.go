@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/outboxkey"
+	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -180,6 +181,53 @@ func descMut(t *testing.T, objID ids.ObjectID, streamID ids.ObjectID, age ids.Du
 	return logentry.TablePut{Key: catalog.DescriptorKey(catalog.ObjectID(objID)), Value: b}
 }
 
+func pendingKey(t *testing.T, objID ids.ObjectID, tn keyspace.Tenant, band consumerkey.ConsumerBand, evID [16]byte) []byte {
+	t.Helper()
+	k, err := consumerkey.ConsumerPendingKey(objID, tn, band, consumerkey.ConsumerQueuePos{QueuedAt: 1, EnqueueSeq: 1}, evID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func streamRetentionMuts(t *testing.T, streamID, objID ids.ObjectID, tn keyspace.Tenant, dropped uint64) []logentry.Mutation {
+	t.Helper()
+	visK, err := streamkey.StreamByVisibleAtKey(streamID, tn, 1_000_000, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seqK, err := streamkey.StreamBySeqKey(streamID, tn, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emK, err := streamkey.StreamByEmittedAtKey(streamID, tn, 1_000_000, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []logentry.Mutation{
+		logentry.StreamDelete{Stream: logentry.StreamID(streamID), Ranges: []logentry.StreamPosRange{{Start: 1, End: 2}}},
+		logentry.TableDelete{Key: visK},
+		logentry.TableDelete{Key: seqK},
+		logentry.TableDelete{Key: emK},
+		logentry.TablePut{Key: consumerkey.ConsumerShardMetaKey(objID), Value: consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{DroppedUnconsumedCount: dropped})},
+	}
+}
+
+func outboxCommit(t *testing.T, tn keyspace.Tenant, sid ids.ShardID, lsn logentry.LSN, id [16]byte, caused [][16]byte) history.Commit {
+	t.Helper()
+	pk, err := outboxkey.OutboxPayloadKey(1, outboxkey.OutboxGroup{Src: tn, Dst: tn, Target: 1}, outboxkey.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pv, err := outboxkey.EncodeOutboxPayload(outboxkey.OutboxPayload{
+		EventID: id, EmittedAtMicros: 100, CatalogVersion: 1, OriginShardID: sid, Columns: []byte{1}, CausedBy: caused,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mustEncodeEntry(t, lsn, logentry.TablePut{Key: pk, Value: pv})
+}
+
 func streamCommit(t *testing.T, lsn logentry.LSN, evID [16]byte, caused [][16]byte) history.Commit {
 	t.Helper()
 	raw, err := logentry.EncodeStreamEvent(logentry.StreamEvent{
@@ -284,19 +332,40 @@ func TestEV12MissingUnderDiskFullAndEvictionOrder(t *testing.T) {
 	})
 
 	t.Run("stream retention delete does not trigger false EV-12", func(t *testing.T) {
+		muts := append([]logentry.Mutation{logentry.TableDelete{Key: activeKey(t, objID, tn, evID)}}, streamRetentionMuts(t, 9, objID, tn, 1)...)
 		f := runCheck(t, Input{
-			ShardMap:      sm,
-			LayersByShard: map[ids.ShardID]history.Model{sid: {}},
-			CommitsByShard: map[ids.ShardID][]history.Commit{
-				sid: {mustEncodeEntry(t, 1,
-					logentry.TableDelete{Key: activeKey(t, objID, tn, evID)},
-					logentry.StreamDelete{Stream: 9, Ranges: []logentry.StreamPosRange{{Start: 1, End: 2}}},
-				)},
-			},
-			Objects: []ObjectConfig{{ID: objID, StreamID: 9, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: 1 << 20}},
+			ShardMap:       sm,
+			LayersByShard:  map[ids.ShardID]history.Model{sid: {}},
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {mustEncodeEntry(t, 1, muts...)}},
+			Objects:        []ObjectConfig{{ID: objID, Kind: ObjectKindConsumer, StreamID: 9, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: 1 << 20}},
 		})
 		if len(f.Violations()) != 0 {
 			t.Fatalf("unexpected violations for StreamDelete retention: %+v", f.Violations())
+		}
+	})
+
+	t.Run("valid DISK_FULL settlement credits disk full scene", func(t *testing.T) {
+		tbl := map[string]string{}
+		rk, rv, tk, sz := putCompletedRecord(t, tbl, objID, tn, evID, 1_700_000_000_000_000, consumerkey.CompletedOutcomeAck)
+		writeValidCounts(t, tbl, objID, tn, 1, sz, 1_700_000_000_000_000)
+		op := history.Op{ID: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Life: 0, Body: history.ExecuteTxRequest{}}}
+		f := runCheck(t, Input{
+			ShardMap:      sm,
+			LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: tbl}},
+			CommitsByShard: map[ids.ShardID][]history.Commit{
+				sid: {mustEncodeEntry(t, 1, logentry.TableDelete{Key: activeKey(t, objID, tn, evID)}, logentry.TablePut{Key: rk, Value: rv}, logentry.TablePut{Key: tk})},
+			},
+			Ops:       []history.Op{op},
+			CommitOps: map[checkcore.CommitRef]int{{Shard: sid, LSN: 1}: 0},
+			Objects:   []ObjectConfig{{ID: objID, Kind: ObjectKindConsumer, StreamID: 9, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: 1 << 20}},
+			SpaceWindows: []history.DiskSpaceWindow{{
+				Life:    0,
+				SetMark: opt.Some(history.DiskSpaceMark{At: 0, SpaceGen: 1, StopBytes: 100, AvailBytes: 50}),
+				AckMark: opt.Some(history.DiskSpaceMark{At: 0, SpaceGen: 2, StopBytes: 100, AvailBytes: 50}),
+			}},
+		})
+		if len(f.Violations()) != 0 || f.Scenes()[SceneCompletedEventRecordedDiskFull] != 1 {
+			t.Fatalf("got violations=%+v disk_full_scene=%d, want 0 violations and scene=1", f.Violations(), f.Scenes()[SceneCompletedEventRecordedDiskFull])
 		}
 	})
 
@@ -331,10 +400,11 @@ func TestEV12MissingUnderDiskFullAndEvictionOrder(t *testing.T) {
 			t.Fatalf("P1a missed EV-12: %+v", p1a.Violations())
 		}
 
-		// P1b: Meta-only descriptors without shard descriptor do not FP.
+		// P1b: Meta-only descriptors do not override shard initial config.
 		p1b := runCheck(t, Input{
 			ShardMap:      sm,
 			LayersByShard: map[ids.ShardID]history.Model{sid: {}},
+			Objects:       []ObjectConfig{{ID: objID, Kind: ObjectKindConsumer, StreamID: 9, TenantType: testTenantType, CompletedMaxAgeMicros: 0, CompletedMaxSizeBytes: 1 << 20}},
 			CommitsByShard: map[ids.ShardID][]history.Commit{
 				shardmap.MetaID: {mustEncodeEntry(t, 1, descMut(t, objID, 9, 0, 1<<20)), mustEncodeEntry(t, 2, descMut(t, objID, 9, 60_000_000, 1<<20))},
 				sid:             {mustEncodeEntry(t, 1, logentry.TableDelete{Key: activeKey(t, objID, tn, evID)})},
@@ -543,6 +613,7 @@ func TestEV9AllStructuralAndMaxSizeRules(t *testing.T) {
 		{"wrong 0x01 bytes", sA, func(m map[string]string) { m[string(ckA)] = string(badVal) }, "EV-9", "0x01 counts mismatch"},
 		{"missing 0x01", sA, func(m map[string]string) { delete(m, string(ckA)) }, "EV-9", "missing 0x01 counts"},
 		{"stale 0x01", sA, func(m map[string]string) { m[string(stale01)] = string(badVal) }, "EV-9", "stale 0x01 counts"},
+		{"0x03 non-empty value", sA, func(m map[string]string) { m[string(tkA)] = "x" }, "EV-9", "0x03 key has 1 value bytes"},
 		{"missing 0x03", sA, func(m map[string]string) { delete(m, string(tkA)) }, "EV-9", "without matching 0x03"},
 		{"0x03 time mismatch", sA, func(m map[string]string) { delete(m, string(tkA)); m[string(otherTK)] = "" }, "EV-9", "0x03 completed_at"},
 		{"duplicate 0x03", sA, func(m map[string]string) { m[string(otherTK)] = "" }, "EV-9", "stale duplicate 0x03"},
@@ -704,7 +775,7 @@ func TestEV11CausedByAllPathsAndProbes(t *testing.T) {
 		t.Fatalf("P4 missed spurious _caused_by: %+v", p4.Violations())
 	}
 
-	// P6: Outbox source [ev1], destination StreamAppend [] on another shard fails EV-11.
+	// P6: OutboxPayload source [ev1], destination StreamAppend [] on another shard fails EV-11.
 	p6Op := history.Op{ID: 0, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{
 		CausalSettlements: []history.CausalSettlement{{EventID: s1, Action: history.SettleAck}},
 		CausalEmits:       []history.CausalEmit{{Kind: history.CausalEmitOutbox, Target: "s"}},
@@ -714,7 +785,7 @@ func TestEV11CausedByAllPathsAndProbes(t *testing.T) {
 		Ops:       []history.Op{p6Op},
 		CommitOps: map[checkcore.CommitRef]int{{Shard: sA, LSN: 5}: 0},
 		CommitsByShard: map[ids.ShardID][]history.Commit{
-			sA: {makeStreamCommit(5, [][16]byte{ev1})},
+			sA: {outboxCommit(t, tA, sA, 5, outID, [][16]byte{ev1})},
 			sB: {makeStreamCommit(8, nil)},
 		},
 	})
@@ -930,4 +1001,536 @@ func TestSE8PurgeReuseSubstringPrePurgeAndAllReadChecks(t *testing.T) {
 	if hasViolation(unm.Violations(), "AU-1", "") || unm.Scenes()[SceneCompletedEventsReadOK] != 0 {
 		t.Fatalf("unmodelled denial misbehaved: %+v scenes=%v", unm.Violations(), unm.Scenes())
 	}
+}
+
+func TestR2CompletedProbesAndMutationKills(t *testing.T) {
+	sm := shardmap.Default()
+	tn := keyspace.ForTenant(testTenantType, "tp")
+	sid := sm.ShardForTenant(testTenantType, "tp")
+	const po ids.ObjectID = 10
+	const T = 1_700_000_000_000_000
+	ob := func(kind ObjectKind, stream ids.ObjectID, max uint64) []ObjectConfig {
+		return []ObjectConfig{{ID: po, Kind: kind, StreamID: stream, TenantType: testTenantType, CompletedMaxAgeMicros: 60_000_000, CompletedMaxSizeBytes: max}}
+	}
+	sdel := func(s ids.ObjectID) logentry.Mutation {
+		return logentry.StreamDelete{Stream: logentry.StreamID(s), Ranges: []logentry.StreamPosRange{{Start: 1, End: 2}}}
+	}
+	good := func(t *testing.T, tn keyspace.Tenant, lsn logentry.LSN) (map[string]string, history.Commit, string) {
+		t.Helper()
+		ev, s := makeUUID(1)
+		tbl := map[string]string{}
+		rk, rv, tk, sz := putCompletedRecord(t, tbl, po, tn, ev, T, consumerkey.CompletedOutcomeAck)
+		writeValidCounts(t, tbl, po, tn, 1, sz, T)
+		return tbl, mustEncodeEntry(t, lsn, logentry.TableDelete{Key: activeKey(t, po, tn, ev)}, logentry.TablePut{Key: rk, Value: rv}, logentry.TablePut{Key: tk}), s
+	}
+	rd := func(tn keyspace.Tenant, id, inv, end int, ev, out string) CompletedReadCheck {
+		return CompletedReadCheck{ObjectID: po, Tenant: tn, Op: history.Op{ID: id, Invoked: inv, Ended: end, Outcome: history.OK,
+			Response: &history.Response{Results: []history.StepResult{{Columns: []history.Column{{Name: "_event_id"}, {Name: "_outcome"}}, Rows: [][]history.Value{{history.UUIDValue(ev), history.StringValue(out)}}}}}}}
+	}
+
+	t.Run("Q1 Queue ACK StreamDelete does not mask missing 0x02", func(t *testing.T) {
+		ev, _ := makeUUID(1)
+		f := runCheck(t, Input{
+			ShardMap:       sm,
+			LayersByShard:  map[ids.ShardID]history.Model{sid: {}},
+			Objects:        ob(ObjectKindQueue, po, 1<<20),
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {mustEncodeEntry(t, 1, logentry.TableDelete{Key: activeKey(t, po, tn, ev)}, sdel(po))}},
+		})
+		if !hasViolation(f.Violations(), "EV-12", "without writing a 0x02") {
+			t.Fatalf("Q1 missed Queue ACK missing 0x02: %+v", f.Violations())
+		}
+	})
+
+	t.Run("Q1b Schedule unrelated StreamDelete does not mask missing 0x02", func(t *testing.T) {
+		ev, _ := makeUUID(1)
+		f := runCheck(t, Input{
+			ShardMap:       sm,
+			LayersByShard:  map[ids.ShardID]history.Model{shardmap.GlobalID: {}},
+			Objects:        ob(ObjectKindSchedule, 0, 1<<20),
+			CommitsByShard: map[ids.ShardID][]history.Commit{shardmap.GlobalID: {mustEncodeEntry(t, 1, logentry.TableDelete{Key: activeKey(t, po, keyspace.NoTenant(), ev)}, sdel(999))}},
+		})
+		if !hasViolation(f.Violations(), "EV-12", "without writing a 0x02") {
+			t.Fatalf("Q1b missed Schedule missing 0x02: %+v", f.Violations())
+		}
+	})
+
+	t.Run("Q1c explicit ACK in same commit as retention drop is not excused", func(t *testing.T) {
+		ev, s := makeUUID(1)
+		muts := append([]logentry.Mutation{logentry.TableDelete{Key: activeKey(t, po, tn, ev)}}, streamRetentionMuts(t, 9, po, tn, 1)...)
+		op := history.Op{ID: 0, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{CausalSettlements: []history.CausalSettlement{{EventID: s, Action: history.SettleAck}}}}}
+		f := runCheck(t, Input{
+			ShardMap:       sm,
+			LayersByShard:  map[ids.ShardID]history.Model{sid: {}},
+			Objects:        ob(ObjectKindConsumer, 9, 1<<20),
+			Ops:            []history.Op{op},
+			CommitOps:      map[checkcore.CommitRef]int{{Shard: sid, LSN: 1}: 0},
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {mustEncodeEntry(t, 1, muts...)}},
+		})
+		if !hasViolation(f.Violations(), "EV-12", "without writing a 0x02") {
+			t.Fatalf("Q1c excused explicit ACK during retention commit: %+v", f.Violations())
+		}
+	})
+
+	t.Run("Q2 range delete requires matching object and tenant cause", func(t *testing.T) {
+		ev, _ := makeUUID(1)
+		tbl := map[string]string{}
+		rk, rv, tk, _ := putCompletedRecord(t, tbl, po, tn, ev, T, consumerkey.CompletedOutcomeAck)
+		sp := consumerkey.CompletedEventGroupSpan(po)
+		f := runCheck(t, Input{
+			ShardMap:      sm,
+			LayersByShard: map[ids.ShardID]history.Model{sid: {}},
+			Objects:       ob(ObjectKindConsumer, 9, 1<<20),
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {
+				mustEncodeEntry(t, 1, logentry.TableDelete{Key: activeKey(t, po, tn, ev)}, logentry.TablePut{Key: rk, Value: rv}, logentry.TablePut{Key: tk}),
+				mustEncodeEntry(t, 2, sdel(999), logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End}),
+			}},
+		})
+		if !hasViolation(f.Violations(), "EV-12", "without DROP, TRUNCATE, or PURGE") {
+			t.Fatalf("Q2 missed unjustified range delete: %+v", f.Violations())
+		}
+
+		// DROP of object 99 must not justify deleting object 10's group span.
+		dropWrong := runCheck(t, Input{
+			ShardMap: sm,
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {
+				mustEncodeEntry(t, 1, logentry.TableDelete{Key: catalog.DescriptorKey(99)}, logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End}),
+			}},
+		})
+		if !hasViolation(dropWrong.Violations(), "EV-12", "without DROP, TRUNCATE, or PURGE") {
+			t.Fatalf("DROP of unrelated object 99 justified range delete of object 10: %+v", dropWrong.Violations())
+		}
+
+		// Matching ConsumerStateSpan of another tenant must not justify tn's CompletedEventSpan.
+		otherTn := keyspace.ForTenant(testTenantType, "other")
+		cOther, _ := consumerkey.ConsumerStateSpan(po, otherTn.Scope())
+		eTn, _ := consumerkey.CompletedEventSpan(po, tn.Scope())
+		wrongTn := runCheck(t, Input{
+			ShardMap: sm,
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {
+				mustEncodeEntry(t, 1,
+					logentry.TableDeleteRange{Lower: cOther.Start, Upper: cOther.End},
+					logentry.TableDeleteRange{Lower: eTn.Start, Upper: eTn.End},
+				),
+			}},
+		})
+		if !hasViolation(wrongTn.Violations(), "EV-12", "without DROP, TRUNCATE, or PURGE") {
+			t.Fatalf("unrelated tenant ConsumerState range justified CompletedEventSpan delete: %+v", wrongTn.Violations())
+		}
+	})
+
+	t.Run("Q3 read before REDRIVE allows historical WAL outcome", func(t *testing.T) {
+		ev, s := makeUUID(1)
+		t1 := map[string]string{}
+		rk, rv1, tk1, _ := putCompletedRecord(t, t1, po, tn, ev, T-2, consumerkey.CompletedOutcomeMaxDeliver)
+		t2 := map[string]string{}
+		_, rv2, tk2, sz := putCompletedRecord(t, t2, po, tn, ev, T, consumerkey.CompletedOutcomeAck)
+		writeValidCounts(t, t2, po, tn, 1, sz, T)
+		dk, dv := dlqKeyVal(t, po, tn, 1, ev, consumerkey.DeadLetterMaxDeliver)
+		a := activeKey(t, po, tn, ev)
+		f := runCheck(t, Input{
+			ShardMap:      sm,
+			LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: t2}},
+			Objects:       ob(ObjectKindConsumer, 9, 1<<20),
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {
+				mustEncodeEntry(t, 1, logentry.TableDelete{Key: a}, logentry.TablePut{Key: dk, Value: dv}, logentry.TablePut{Key: rk, Value: rv1}, logentry.TablePut{Key: tk1}),
+				mustEncodeEntry(t, 2, logentry.TableDelete{Key: dk}, logentry.TablePut{Key: a}),
+				mustEncodeEntry(t, 3, logentry.TableDelete{Key: a}, logentry.TablePut{Key: rk, Value: rv2}, logentry.TableDelete{Key: tk1}, logentry.TablePut{Key: tk2}),
+			}},
+			Reads: []CompletedReadCheck{rd(tn, 1, 1, 2, s, "MAX_DELIVER")},
+		})
+		if len(f.Violations()) != 0 {
+			t.Fatalf("Q3 false positive: %+v", f.Violations())
+		}
+	})
+
+	t.Run("Q4 CROSS TENANT read without and with tenant key column", func(t *testing.T) {
+		tbl, cm, s := good(t, tn, 1)
+		r := rd(keyspace.NoTenant(), 1, 5, 6, s, "ACK")
+		r.CrossTenant = true
+		f := runCheck(t, Input{ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: tbl}}, Objects: ob(ObjectKindConsumer, 9, 1<<20), CommitsByShard: map[ids.ShardID][]history.Commit{sid: {cm}}, Reads: []CompletedReadCheck{r}})
+		if len(f.Violations()) != 0 {
+			t.Fatalf("Q4 false positive: %+v", f.Violations())
+		}
+
+		// With 9th tenant-key column matching the right tenant -> OK; wrong tenant -> EV-12.
+		cols9 := []history.Column{
+			{Name: "_event_id"}, {Name: "_seq"}, {Name: "_completed_at"}, {Name: "_outcome"},
+			{Name: "_deliver_count"}, {Name: "_defer_count"}, {Name: "_redrive_count"}, {Name: "_last_error"},
+			{Name: "g"},
+		}
+		make9 := func(tnVal string) CompletedReadCheck {
+			return CompletedReadCheck{
+				ObjectID: po, CrossTenant: true,
+				Op: history.Op{ID: 2, Invoked: 5, Ended: 6, Outcome: history.OK, Response: &history.Response{Results: []history.StepResult{{
+					Columns: cols9,
+					Rows:    [][]history.Value{{history.UUIDValue(s), history.Uint64Value(1), history.Int64Value(T), history.StringValue("ACK"), history.Uint64Value(1), history.Uint64Value(0), history.Uint64Value(0), history.NullValue(), history.StringValue(tnVal)}},
+				}}}},
+			}
+		}
+		ok9 := runCheck(t, Input{ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: tbl}}, Objects: ob(ObjectKindConsumer, 9, 1<<20), CommitsByShard: map[ids.ShardID][]history.Commit{sid: {cm}}, Reads: []CompletedReadCheck{make9("tp")}})
+		if len(ok9.Violations()) != 0 {
+			t.Fatalf("9-column CROSS TENANT valid row failed: %+v", ok9.Violations())
+		}
+		bad9 := runCheck(t, Input{ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: tbl}}, Objects: ob(ObjectKindConsumer, 9, 1<<20), CommitsByShard: map[ids.ShardID][]history.Commit{sid: {cm}}, Reads: []CompletedReadCheck{make9("other")}})
+		if !hasViolation(bad9.Violations(), "EV-12", "unknown or fabricated _event_id") {
+			t.Fatalf("9-column CROSS TENANT wrong tenant passed: %+v", bad9.Violations())
+		}
+	})
+
+	t.Run("Q5 Q6 Q7 purge reuse and overlapping reads", func(t *testing.T) {
+		tbl, cm7, s := good(t, tn, 7)
+		q5 := runCheck(t, Input{
+			ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: tbl}}, Objects: ob(ObjectKindConsumer, 9, 1<<20), CommitsByShard: map[ids.ShardID][]history.Commit{sid: {cm7}},
+			Ops:           []history.Op{{ID: 0, Invoked: 1, Ended: 2, Outcome: history.OK}},
+			PurgedTenants: []PurgedTenantSpec{{Tenant: tn, TenantID: "tp", ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](3), PurgeOp: opt.Some(0)}},
+			Reads:         []CompletedReadCheck{rd(tn, 1, 20, 21, s, "ACK")},
+		})
+		if len(q5.Violations()) != 0 {
+			t.Fatalf("Q5 false positive: %+v", q5.Violations())
+		}
+
+		_, cm1, s1 := good(t, tn, 1)
+		cs, _ := consumerkey.ConsumerStateSpan(po, tn.Scope())
+		es, _ := consumerkey.CompletedEventSpan(po, tn.Scope())
+		q6 := runCheck(t, Input{
+			ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sid: {}}, Objects: ob(ObjectKindConsumer, 9, 1<<20),
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {cm1, mustEncodeEntry(t, 3, logentry.TableDeleteRange{Lower: cs.Start, Upper: cs.End}, logentry.TableDeleteRange{Lower: es.Start, Upper: es.End})}},
+			Ops:            []history.Op{{ID: 0, Invoked: 10, Ended: 12, Outcome: history.OK}},
+			PurgedTenants:  []PurgedTenantSpec{{Tenant: tn, TenantID: "tp", ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](3), PurgeOp: opt.Some(0)}},
+			Reads:          []CompletedReadCheck{rd(tn, 1, 9, 11, s1, "ACK")},
+		})
+		if len(q6.Violations()) != 0 {
+			t.Fatalf("Q6 false positive: %+v", q6.Violations())
+		}
+
+		rk, _ := consumerkey.CompletedRecordKey(po, tn, [16]byte{1})
+		q7 := runCheck(t, Input{
+			ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: tbl}}, Objects: ob(ObjectKindConsumer, 9, 1<<20), CommitsByShard: map[ids.ShardID][]history.Commit{sid: {cm7}},
+			PurgedTenants:     []PurgedTenantSpec{{Tenant: tn, TenantID: "tp", ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](3)}},
+			CompactedRawBytes: map[ids.ShardID][]byte{sid: rk},
+		})
+		if len(q7.Violations()) != 0 {
+			t.Fatalf("Q7 false positive: %+v", q7.Violations())
+		}
+
+		// PrePurgeMarkers still catch leaked pre-purge sentinel bytes after legitimate reuse.
+		sentinel := []byte("pre-purge-marker-xyz")
+		q7Marker := runCheck(t, Input{
+			ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: tbl}}, Objects: ob(ObjectKindConsumer, 9, 1<<20), CommitsByShard: map[ids.ShardID][]history.Commit{sid: {cm7}},
+			PurgedTenants:     []PurgedTenantSpec{{Tenant: tn, TenantID: "tp", ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](3), PrePurgeMarkers: [][]byte{sentinel}}},
+			CompactedRawBytes: map[ids.ShardID][]byte{sid: append(bytes.Clone(rk), sentinel...)},
+		})
+		if !hasViolation(q7Marker.Violations(), "SE-8", "pre-purge marker") {
+			t.Fatalf("pre-purge marker missed after reuse: %+v", q7Marker.Violations())
+		}
+
+		// WAL-derived purge LSN (no explicit PurgeLSN) allows post-purge reuse and rejects pre-purge surviving row.
+		walPurgeReuse := runCheck(t, Input{
+			ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: tbl}}, Objects: ob(ObjectKindConsumer, 9, 1<<20),
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {
+				mustEncodeEntry(t, 3, logentry.TableDeleteRange{Lower: cs.Start, Upper: cs.End}, logentry.TableDeleteRange{Lower: es.Start, Upper: es.End}),
+				cm7,
+			}},
+			PurgedTenants: []PurgedTenantSpec{{Tenant: tn, TenantID: "tp", ShardID: sid}},
+		})
+		if len(walPurgeReuse.Violations()) != 0 {
+			t.Fatalf("WAL-derived purge LSN failed to allow post-purge reuse: %+v", walPurgeReuse.Violations())
+		}
+
+		// CommitOps resolves purge window when PurgeOp is absent.
+		viaCommitOps := runCheck(t, Input{
+			ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sid: {}}, Objects: ob(ObjectKindConsumer, 9, 1<<20),
+			Ops:           []history.Op{{ID: 0, Invoked: 10, Ended: 12, Outcome: history.OK}},
+			CommitOps:     map[checkcore.CommitRef]int{{Shard: sid, LSN: 3}: 0},
+			PurgedTenants: []PurgedTenantSpec{{Tenant: tn, TenantID: "tp", ShardID: sid, PurgeLSN: opt.Some[logentry.LSN](3)}},
+			Reads:         []CompletedReadCheck{rd(tn, 1, 1, 2, s1, "ACK")},
+		})
+		if len(viaCommitOps.Violations()) != 0 {
+			t.Fatalf("CommitOps purge window resolution failed: %+v", viaCommitOps.Violations())
+		}
+	})
+
+	t.Run("Q8 Q9 unmapped OutboxPayload source and missing declared CausalEmit", func(t *testing.T) {
+		tA, _, sA, sB := twoShardTenants(sm)
+		ev1, s1 := makeUUID(1)
+		id, _ := makeUUID(9)
+		op := history.Op{ID: 0, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{}}}
+		q8 := runCheck(t, Input{
+			ShardMap:       sm,
+			Ops:            []history.Op{op},
+			CommitOps:      map[checkcore.CommitRef]int{{Shard: sA, LSN: 99}: 0},
+			CommitsByShard: map[ids.ShardID][]history.Commit{sA: {outboxCommit(t, tA, sA, 5, id, [][16]byte{ev1})}, sB: {streamCommit(t, 8, id, nil)}},
+		})
+		if !hasViolation(q8.Violations(), "EV-11", "destination stream") || q8.Scenes()[SceneCausedByUnmappedEmitCommit] != 2 {
+			t.Fatalf("Q8 missed unmapped OutboxPayload or count: violations=%+v scenes=%v", q8.Violations(), q8.Scenes())
+		}
+
+		q8CtrlOp := history.Op{ID: 0, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{CausalSettlements: []history.CausalSettlement{{EventID: s1, Action: history.SettleAck}}}}}
+		q8Ctrl := runCheck(t, Input{
+			ShardMap:       sm,
+			Ops:            []history.Op{q8CtrlOp},
+			CommitOps:      map[checkcore.CommitRef]int{{Shard: sA, LSN: 5}: 0},
+			CommitsByShard: map[ids.ShardID][]history.Commit{sA: {outboxCommit(t, tA, sA, 5, id, [][16]byte{ev1})}, sB: {streamCommit(t, 8, id, nil)}},
+		})
+		if !hasViolation(q8Ctrl.Violations(), "EV-11", "destination stream") {
+			t.Fatalf("Q8Control missed mapped OutboxPayload destination mismatch: %+v", q8Ctrl.Violations())
+		}
+
+		q9Op := history.Op{ID: 0, Outcome: history.OK, Request: &history.Request{Body: history.ExecuteTxRequest{CausalEmits: []history.CausalEmit{{Kind: history.CausalEmitOutbox, Target: "s"}}}}}
+		q9 := runCheck(t, Input{
+			ShardMap:       sm,
+			Ops:            []history.Op{q9Op},
+			CommitOps:      map[checkcore.CommitRef]int{{Shard: sid, LSN: 5}: 0},
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {mustEncodeEntry(t, 5)}},
+		})
+		if !hasViolation(q9.Violations(), "EV-11", "declared causal emit") {
+			t.Fatalf("Q9 missed missing declared CausalEmit: %+v", q9.Violations())
+		}
+	})
+
+	t.Run("Q10 unknown object config fails EV-12 without crediting age scene", func(t *testing.T) {
+		_, cm, _ := good(t, tn, 1)
+		ev1, _ := makeUUID(1)
+		rk, _ := consumerkey.CompletedRecordKey(po, tn, ev1)
+		ev2, _ := makeUUID(2)
+		f := runCheck(t, Input{
+			ShardMap:      sm,
+			LayersByShard: map[ids.ShardID]history.Model{sid: {}},
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {
+				cm,
+				mustEncodeEntry(t, 2, logentry.TableDelete{Key: rk}),
+				mustEncodeEntry(t, 3, logentry.TableDelete{Key: activeKey(t, po, tn, ev2)}),
+			}},
+		})
+		if !hasViolation(f.Violations(), "EV-12", "evicted object 10") ||
+			!hasViolation(f.Violations(), "EV-12", "settled object 10") ||
+			!hasViolation(f.Violations(), "EV-12", "without known object config") {
+			t.Fatalf("Q10 missed unknown-config violations: %+v", f.Violations())
+		}
+		if f.Scenes()[SceneCompletedEventEvictedAge] != 0 {
+			t.Fatalf("Q10 credited age scene=%d, want 0", f.Scenes()[SceneCompletedEventEvictedAge])
+		}
+	})
+
+	t.Run("Q11 downward ALTER exemption ends at next settlement", func(t *testing.T) {
+		tbl := map[string]string{}
+		var cs []history.Commit
+		var total uint64
+		lsn := logentry.LSN(0)
+		for i := range 10 {
+			lsn++
+			if i == 5 {
+				cs = append(cs, mustEncodeEntry(t, lsn, descMut(t, po, 9, 60_000_000, 1<<20)))
+				lsn++
+			}
+			ev, _ := makeUUID(byte(i + 1))
+			rk, _ := consumerkey.CompletedRecordKey(po, tn, ev)
+			rv, err := consumerkey.EncodeCompletedRecord(consumerkey.CompletedRecord{Seq: 1, CompletedAt: T, Outcome: consumerkey.CompletedOutcomeAck, DeliverCount: 1, LastError: opt.Some(strings.Repeat("x", 300<<10))})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tk, _ := consumerkey.CompletedByTimeKey(po, tn, T, ev)
+			sz, _ := consumerkey.CompletedRecordBytes(rk, rv)
+			total += sz
+			tbl[string(rk)], tbl[string(tk)] = string(rv), ""
+			cs = append(cs, mustEncodeEntry(t, lsn, logentry.TableDelete{Key: activeKey(t, po, tn, ev)}, logentry.TablePut{Key: rk, Value: rv}, logentry.TablePut{Key: tk}))
+		}
+		writeValidCounts(t, tbl, po, tn, 10, total, T)
+		f := runCheck(t, Input{ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: tbl}}, Objects: ob(ObjectKindConsumer, 9, 2<<20), CommitsByShard: map[ids.ShardID][]history.Commit{sid: cs}})
+		if !hasViolation(f.Violations(), "EV-9", "after evicting only 0 records") {
+			t.Fatalf("Q11 missed post-ALTER over-size settlements: %+v", f.Violations())
+		}
+	})
+
+	t.Run("capacity eviction, threshold, and per-settle cap exemption", func(t *testing.T) {
+		ev1, _ := makeUUID(1)
+		ev2, _ := makeUUID(2)
+		tmp := map[string]string{}
+		rk1, rv1, tk1, sz := putCompletedRecord(t, tmp, po, tn, ev1, T-100, consumerkey.CompletedOutcomeAck)
+		rk2, rv2, tk2, _ := putCompletedRecord(t, tmp, po, tn, ev2, T, consumerkey.CompletedOutcomeAck)
+
+		// Valid size eviction: remObjBytes = 2*sz > maxSize = 2*sz-1.
+		okCap := runCheck(t, Input{
+			ShardMap: sm,
+			Objects:  ob(ObjectKindConsumer, 9, 2*sz-1),
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {
+				mustEncodeEntry(t, 1, logentry.TablePut{Key: rk1, Value: rv1}, logentry.TablePut{Key: tk1}),
+				mustEncodeEntry(t, 2, logentry.TableDelete{Key: rk1}, logentry.TableDelete{Key: tk1}, logentry.TablePut{Key: rk2, Value: rv2}, logentry.TablePut{Key: tk2}),
+			}},
+		})
+		if len(okCap.Violations()) != 0 || okCap.Scenes()[SceneCompletedEventEvictedSize] != 1 {
+			t.Fatalf("valid size eviction = violations:%+v size_scene:%d, want none and 1", okCap.Violations(), okCap.Scenes()[SceneCompletedEventEvictedSize])
+		}
+
+		// Invalid eviction between maxSize/2 and maxSize: remObjBytes = 2*sz <= maxSize = 3*sz.
+		halfBad := runCheck(t, Input{
+			ShardMap: sm,
+			Objects:  ob(ObjectKindConsumer, 9, 3*sz),
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {
+				mustEncodeEntry(t, 1, logentry.TablePut{Key: rk1, Value: rv1}, logentry.TablePut{Key: tk1}),
+				mustEncodeEntry(t, 2, logentry.TableDelete{Key: rk1}, logentry.TableDelete{Key: tk1}, logentry.TablePut{Key: rk2, Value: rv2}, logentry.TablePut{Key: tk2}),
+			}},
+		})
+		if !hasViolation(halfBad.Violations(), "EV-12", "without completed_max_age") {
+			t.Fatalf("eviction below maxSize (above maxSize/2) passed: %+v", halfBad.Violations())
+		}
+
+		// Valid per-settle cap exemption: 10 pre-existing records (~4 MiB <= 5 MiB),
+		// downward ALTER to 1 MiB, then 11th settlement evicts 8 oldest leaving 3 (~1.2 MiB > 1 MiB).
+		tbl := map[string]string{}
+		var setupMuts []logentry.Mutation
+		var rks, tks [][]byte
+		bigErr := opt.Some(strings.Repeat("e", 400<<10))
+		putBig := func(ev [16]byte, at ids.EpochMicros) (rk, rv, tk []byte, recSz uint64) {
+			rk, err := consumerkey.CompletedRecordKey(po, tn, ev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rv, err = consumerkey.EncodeCompletedRecord(consumerkey.CompletedRecord{Seq: 1, CompletedAt: at, Outcome: consumerkey.CompletedOutcomeAck, DeliverCount: 1, LastError: bigErr})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tk, err = consumerkey.CompletedByTimeKey(po, tn, at, ev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recSz, err = consumerkey.CompletedRecordBytes(rk, rv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tbl[string(rk)] = string(rv)
+			tbl[string(tk)] = ""
+			return rk, rv, tk, recSz
+		}
+		var bigSz uint64
+		for i := range 10 {
+			ev, _ := makeUUID(byte(i + 1))
+			rk, rv, tk, rs := putBig(ev, T-ids.EpochMicros(100-i))
+			bigSz = rs
+			rks, tks = append(rks, rk), append(tks, tk)
+			setupMuts = append(setupMuts, logentry.TablePut{Key: rk, Value: rv}, logentry.TablePut{Key: tk})
+		}
+		ev11, _ := makeUUID(11)
+		rk11, rv11, tk11, _ := putBig(ev11, T)
+		settleMuts := []logentry.Mutation{logentry.TableDelete{Key: activeKey(t, po, tn, ev11)}, logentry.TablePut{Key: rk11, Value: rv11}, logentry.TablePut{Key: tk11}}
+		for i := range maxCompletedEvictPerSettle {
+			delete(tbl, string(rks[i]))
+			delete(tbl, string(tks[i]))
+			settleMuts = append(settleMuts, logentry.TableDelete{Key: rks[i]}, logentry.TableDelete{Key: tks[i]})
+		}
+		writeValidCounts(t, tbl, po, tn, 3, 3*bigSz, T-ids.EpochMicros(100-maxCompletedEvictPerSettle))
+		capOK := runCheck(t, Input{
+			ShardMap:       sm,
+			LayersByShard:  map[ids.ShardID]history.Model{sid: {Tables: tbl}},
+			Objects:        ob(ObjectKindConsumer, 9, 5<<20),
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {mustEncodeEntry(t, 1, setupMuts...), mustEncodeEntry(t, 2, descMut(t, po, 9, 60_000_000, 1<<20)), mustEncodeEntry(t, 3, settleMuts...)}},
+		})
+		if len(capOK.Violations()) != 0 || capOK.Scenes()[SceneCompletedEventEvictedSize] != maxCompletedEvictPerSettle {
+			t.Fatalf("per-settle cap=8 exemption failed: violations=%+v size_scene=%d", capOK.Violations(), capOK.Scenes()[SceneCompletedEventEvictedSize])
+		}
+
+		// Negative: settlement over maxSize without 8 evictions fails EV-9 (never blanket-exempts objects with commits).
+		overNoCap := runCheck(t, Input{
+			ShardMap:       sm,
+			LayersByShard:  map[ids.ShardID]history.Model{sid: {Tables: tbl}},
+			Objects:        ob(ObjectKindConsumer, 9, 1<<20),
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {mustEncodeEntry(t, 1, setupMuts...)}},
+		})
+		if !hasViolation(overNoCap.Violations(), "EV-9", "after evicting only 0 records") {
+			t.Fatalf("settlement over maxSize without cap evictions passed: %+v", overNoCap.Violations())
+		}
+	})
+
+	t.Run("settlement variants TERM MAX_DEFER NAK pending cstate range REDRIVE evicted read", func(t *testing.T) {
+		ev1, s1 := makeUUID(1)
+		tbl := map[string]string{}
+		rk, rvAck, tk, sz := putCompletedRecord(t, tbl, po, tn, ev1, T, consumerkey.CompletedOutcomeAck)
+		writeValidCounts(t, tbl, po, tn, 1, sz, T)
+
+		// TERM DLQ move writing ACK fails EV-12 want TERM.
+		dkTerm, dvTerm := dlqKeyVal(t, po, tn, 1, ev1, consumerkey.DeadLetterTerm)
+		badTerm := runCheck(t, Input{
+			ShardMap:       sm,
+			LayersByShard:  map[ids.ShardID]history.Model{sid: {Tables: tbl}},
+			Objects:        ob(ObjectKindConsumer, 9, 1<<20),
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {mustEncodeEntry(t, 1, logentry.TableDelete{Key: activeKey(t, po, tn, ev1)}, logentry.TablePut{Key: dkTerm, Value: dvTerm}, logentry.TablePut{Key: rk, Value: rvAck}, logentry.TablePut{Key: tk})}},
+		})
+		if !hasViolation(badTerm.Violations(), "EV-12", "want TERM") {
+			t.Fatalf("TERM mismatch missed: %+v", badTerm.Violations())
+		}
+
+		// MAX_DEFER DLQ move writing ACK fails EV-12 want MAX_DEFER.
+		dkDef, dvDef := dlqKeyVal(t, po, tn, 1, ev1, consumerkey.DeadLetterMaxDefer)
+		badDef := runCheck(t, Input{
+			ShardMap:       sm,
+			LayersByShard:  map[ids.ShardID]history.Model{sid: {Tables: tbl}},
+			Objects:        ob(ObjectKindConsumer, 9, 1<<20),
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {mustEncodeEntry(t, 1, logentry.TableDelete{Key: activeKey(t, po, tn, ev1)}, logentry.TablePut{Key: dkDef, Value: dvDef}, logentry.TablePut{Key: rk, Value: rvAck}, logentry.TablePut{Key: tk})}},
+		})
+		if !hasViolation(badDef.Violations(), "EV-12", "want MAX_DEFER") {
+			t.Fatalf("MAX_DEFER mismatch missed: %+v", badDef.Violations())
+		}
+
+		// NAK/DEFER moving active back to pending is valid without 0x02.
+		nakOK := runCheck(t, Input{
+			ShardMap:       sm,
+			LayersByShard:  map[ids.ShardID]history.Model{sid: {}},
+			Objects:        ob(ObjectKindConsumer, 9, 1<<20),
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {mustEncodeEntry(t, 1, logentry.TableDelete{Key: activeKey(t, po, tn, ev1)}, logentry.TablePut{Key: pendingKey(t, po, tn, consumerkey.BandInStream, ev1)})}},
+		})
+		if len(nakOK.Violations()) != 0 {
+			t.Fatalf("NAK/DEFER back to pending false positive: %+v", nakOK.Violations())
+		}
+
+		// ConsumerState range delete covering active key is valid without 0x02.
+		cSp, _ := consumerkey.ConsumerStateSpan(po, tn.Scope())
+		cRangeOK := runCheck(t, Input{
+			ShardMap:       sm,
+			LayersByShard:  map[ids.ShardID]history.Model{sid: {}},
+			Objects:        ob(ObjectKindConsumer, 9, 1<<20),
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {mustEncodeEntry(t, 1, logentry.TableDelete{Key: activeKey(t, po, tn, ev1)}, logentry.TableDeleteRange{Lower: cSp.Start, Upper: cSp.End})}},
+		})
+		if len(cRangeOK.Violations()) != 0 {
+			t.Fatalf("consumer_state range delete false positive: %+v", cRangeOK.Violations())
+		}
+
+		// REDRIVE putting prior ExpectedOutcome back into pending supersedes it.
+		redrivePend := runCheck(t, Input{
+			ShardMap:         sm,
+			LayersByShard:    map[ids.ShardID]history.Model{sid: {}},
+			Objects:          ob(ObjectKindConsumer, 9, 1<<20),
+			ExpectedOutcomes: []ExpectedOutcome{{ObjectID: po, Tenant: tn, EventID: ev1, Outcome: consumerkey.CompletedOutcomeTerm, CommitLSN: 1, ShardID: sid}},
+			CommitsByShard:   map[ids.ShardID][]history.Commit{sid: {mustEncodeEntry(t, 2, logentry.TablePut{Key: pendingKey(t, po, tn, consumerkey.BandInStream, ev1)})}},
+		})
+		if len(redrivePend.Violations()) != 0 {
+			t.Fatalf("REDRIVE to pending did not supersede expected outcome: %+v", redrivePend.Violations())
+		}
+
+		// Evicted record read: ACK allowed, TERM rejected.
+		rkOld, rvOld, tkOld, _ := putCompletedRecord(t, map[string]string{}, po, tn, ev1, 1_000_000, consumerkey.CompletedOutcomeAck)
+		evictedCommits := []history.Commit{
+			mustEncodeEntry(t, 1, logentry.TableDelete{Key: activeKey(t, po, tn, ev1)}, logentry.TablePut{Key: rkOld, Value: rvOld}, logentry.TablePut{Key: tkOld}),
+			mustEncodeEntry(t, 2, logentry.TableDelete{Key: rkOld}, logentry.TableDelete{Key: tkOld}),
+		}
+		evictedBad := runCheck(t, Input{
+			ShardMap:       sm,
+			LayersByShard:  map[ids.ShardID]history.Model{sid: {}},
+			Objects:        ob(ObjectKindConsumer, 9, 1<<20),
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: evictedCommits},
+			Reads:          []CompletedReadCheck{rd(tn, 1, 5, 6, s1, "TERM")},
+		})
+		if !hasViolation(evictedBad.Violations(), "EV-12", "never recorded with that outcome") {
+			t.Fatalf("evicted record wrong _outcome passed: %+v", evictedBad.Violations())
+		}
+		evictedOK := runCheck(t, Input{
+			ShardMap:       sm,
+			LayersByShard:  map[ids.ShardID]history.Model{sid: {}},
+			Objects:        ob(ObjectKindConsumer, 9, 1<<20),
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: evictedCommits},
+			Reads:          []CompletedReadCheck{rd(tn, 1, 5, 6, s1, "ACK")},
+		})
+		if len(evictedOK.Violations()) != 0 {
+			t.Fatalf("evicted record valid ACK outcome unexpected violations: %+v", evictedOK.Violations())
+		}
+	})
 }

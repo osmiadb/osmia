@@ -88,18 +88,36 @@ func TestM33CompletedAndStatsLoadsDeterminismAndStructure(t *testing.T) {
 		{EventID: "019512ef-0000-7000-8000-aaaaaaaaaaa1", Receipt: "real-r1", Target: CwFanName, Tenant: "t0"},
 		{EventID: "019512ef-0000-7000-8000-aaaaaaaaaaa2", Receipt: "real-r2", Target: CwFanName, Tenant: "t0"},
 	}
-	withReal := NewCompletedLoad(CompletedLoadConfig{Seed: 1, Steps: 2, Tenants: []string{"t0"}, Deliveries: real})
-	var gotIDs []string
-	for _, cs := range withReal[1].CausalSettlements {
-		if cs.Target == CwFanName {
-			gotIDs = append(gotIDs, cs.EventID)
+	withReal := NewCompletedLoad(CompletedLoadConfig{Seed: 1, Steps: 30, Tenants: []string{"t0"}, Deliveries: real})
+	var (
+		foundFan bool
+		gotIDs   []string
+	)
+	for _, step := range withReal {
+		if step.Kind != CompletedOpSettleAndEmit {
+			continue
+		}
+		var stepIDs []string
+		for _, cs := range step.CausalSettlements {
+			if cs.Target == CwFanName {
+				stepIDs = append(stepIDs, cs.EventID)
+			}
+		}
+		if len(stepIDs) > 0 {
+			foundFan = true
+			gotIDs = stepIDs
+			break
 		}
 	}
-	if len(gotIDs) == 2 {
-		slices.Sort(gotIDs)
-		if gotIDs[0] != real[0].EventID || gotIDs[1] != real[1].EventID {
-			t.Fatalf("real deliveries not used verbatim: got %v", gotIDs)
-		}
+	if !foundFan {
+		t.Fatalf("NewCompletedLoad generated no settle step targeting %q", CwFanName)
+	}
+	if len(gotIDs) != 2 {
+		t.Fatalf("real deliveries count = %d, want 2: got %v", len(gotIDs), gotIDs)
+	}
+	slices.Sort(gotIDs)
+	if gotIDs[0] != real[0].EventID || gotIDs[1] != real[1].EventID {
+		t.Fatalf("real deliveries not used verbatim: got %v, want %v", gotIDs, []string{real[0].EventID, real[1].EventID})
 	}
 
 	s1 := NewStatsLoad(StatsLoadConfig{Seed: 99, Steps: 20})

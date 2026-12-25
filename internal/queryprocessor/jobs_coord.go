@@ -115,8 +115,10 @@ type MetaDDLJob struct {
 	Spec               jobfmt.DDLJobSpec
 	MetaCatalogVersion logentry.LSN
 	TenantTypeID       ids.TenantTypeID
-	HasTenant          bool
-	Header             opt.Val[catalog.PendingDDLHeader]
+	// HasTenant is absent when the snapshot has no descriptor of the table,
+	// so the owning shards of the table are unknown.
+	HasTenant opt.Val[bool]
+	Header    opt.Val[catalog.PendingDDLHeader]
 }
 
 // ListMetaDDLJobs returns all persisted DDL job records (0x06) on the Meta
@@ -149,7 +151,7 @@ func (c *JobCoordinator) ListMetaDDLJobs(_ context.Context) (out []MetaDDLJob, r
 		if d, found, derr := cat.Descriptor(spec.TableID); derr == nil && found {
 			if tbl, isTbl := d.(*catalog.Table); isTbl {
 				entry.TenantTypeID = tbl.TenantTypeID()
-				entry.HasTenant = tbl.HasTenant()
+				entry.HasTenant = opt.Some(tbl.HasTenant())
 				if hdr, ok := findPendingHeader(tbl, rec.ID); ok {
 					entry.Header = opt.Some(hdr)
 				}

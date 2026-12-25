@@ -2,6 +2,7 @@ package jobrunner
 
 import (
 	"context"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/format/ids"
@@ -199,8 +200,14 @@ func (r *Runner) requestOrphanSweep(job queryprocessor.MetaDDLJob) {
 	}
 }
 
+// owningShards returns the shards that can hold the data of the table of job.
+// When the tenancy of the table is unknown, every data shard can hold it.
 func (r *Runner) owningShards(job queryprocessor.MetaDDLJob) []ids.ShardID {
-	if !job.HasTenant {
+	hasTenant, known := job.HasTenant.Get()
+	if !known {
+		return slices.Clone(r.dataShardIDs)
+	}
+	if !hasTenant {
 		return []ids.ShardID{shardmap.GlobalID}
 	}
 	var out []ids.ShardID

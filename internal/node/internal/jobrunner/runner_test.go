@@ -247,7 +247,7 @@ func makeMetaJob(jid ids.JobID, hasTenant bool, stage catalog.SchemaStage, pause
 		},
 		Spec:               jobfmt.DDLJobSpec{NamespaceID: 1, TableID: 2, CatalogVersion: ids.CatalogVersion(metaVer)},
 		MetaCatalogVersion: metaVer,
-		HasTenant:          hasTenant,
+		HasTenant:          opt.Some(hasTenant),
 		Header:             opt.Some(catalog.PendingDDLHeader{JobID: jid, Stage: stage, StopSeq: 1, Paused: paused}),
 	}
 }
@@ -631,13 +631,16 @@ func TestEveryEndOfAJobRequestsTheSweepOfEveryOwningShardBeforeTheSync(t *testin
 	const endLSN = logentry.LSN(33)
 	jid := testJobID(1)
 	owners := []ids.ShardID{"shard_1", "shard_2"}
+	everyShard := []ids.ShardID{shardmap.GlobalID, "shard_1", "shard_2"}
 	cases := []struct {
 		name  string
+		want  []ids.ShardID
 		setup func(f *fakeHarness)
 		step  func(t *testing.T, r *Runner) background.Next
 	}{
 		{
 			name: "chunk failed",
+			want: owners,
 			setup: func(f *fakeHarness) {
 				f.tasks["shard_1"] = []queryprocessor.PendingAddIndexTask{pendingTask(2, jid)}
 				f.chunkFn = func(ids.ShardID, queryprocessor.PendingAddIndexTask, int, bool) queryprocessor.ChunkOutcome {
@@ -653,12 +656,17 @@ func TestEveryEndOfAJobRequestsTheSweepOfEveryOwningShardBeforeTheSync(t *testin
 			},
 		},
 		{
-			name:  "target table gone",
-			setup: func(f *fakeHarness) { f.jobs[0].Header = opt.None[catalog.PendingDDLHeader]() },
-			step:  stepMeta,
+			name: "target table gone",
+			want: everyShard,
+			setup: func(f *fakeHarness) {
+				f.jobs[0].Header = opt.None[catalog.PendingDDLHeader]()
+				f.jobs[0].HasTenant = opt.None[bool]()
+			},
+			step: stepMeta,
 		},
 		{
 			name: "finalized",
+			want: owners,
 			setup: func(f *fakeHarness) {
 				done := jobfmt.JobProgress{JobID: jid, StopSeq: 1, ProcessedRows: 1, Cursor: jobfmt.CursorBucketDone{ThroughBucket: keyspace.BucketCount - 1}}
 				for _, sid := range owners {
@@ -692,11 +700,11 @@ func TestEveryEndOfAJobRequestsTheSweepOfEveryOwningShardBeforeTheSync(t *testin
 			}
 			bind(r, cfg)
 			next := tc.step(t, r)
-			if !slices.Equal(atSync, owners) {
-				t.Fatalf("sweeps requested when the sync ran = %v, want %v", atSync, owners)
+			if !slices.Equal(atSync, tc.want) {
+				t.Fatalf("sweeps requested when the sync ran = %v, want %v", atSync, tc.want)
 			}
-			if got := sweepRequests(r); !slices.Equal(got, owners) {
-				t.Fatalf("sweeps requested after the failed sync = %v, want %v", got, owners)
+			if got := sweepRequests(r); !slices.Equal(got, tc.want) {
+				t.Fatalf("sweeps requested after the failed sync = %v, want %v", got, tc.want)
 			}
 			if next != (background.Next{After: retryInterval}) {
 				t.Fatalf("next = %+v, want the retry interval", next)

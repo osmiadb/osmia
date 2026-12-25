@@ -1216,3 +1216,27 @@ func TestBuildAgainAfterTheJobEndedReportsTheChangedFence(t *testing.T) {
 		t.Fatalf("chunk = (%T, %v), want ChunkFenceChanged", out, err)
 	}
 }
+
+func TestListMetaDDLJobsLeavesTheTenancyOfADroppedTableUnknown(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l, step("CREATE TABLE sh (id INT64, k INT64, PRIMARY KEY (id)) SHARED"))
+	coord := NewJobCoordinator(l)
+	res, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE sh ADD INDEX (k)",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jid, err := ids.ParseJobID(res.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mustSingleDDLJob(t, coord, jid).HasTenant; got != opt.Some(false) {
+		t.Fatalf("HasTenant of a SHARED table = %v, want Some(false)", got)
+	}
+	batch(t, l, step("DROP TABLE sh"))
+	if got := mustSingleDDLJob(t, coord, jid).HasTenant; got != opt.None[bool]() {
+		t.Fatalf("HasTenant of a dropped table = %v, want None", got)
+	}
+}

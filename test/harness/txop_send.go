@@ -402,6 +402,7 @@ func probeAdmitsRemoteFailure(req *history.Request, info errorInfo) bool {
 			})
 		},
 		Transaction: func(history.TransactionRequest) bool { return false },
+		Control:     func(history.ControlRequest) bool { return false },
 	})
 }
 
@@ -463,5 +464,6 @@ func probeEndAfterOutcome(req *history.Request, sendErr error, o history.Outcome
 			})
 		},
 		Transaction: func(history.TransactionRequest) checkFn { return noop },
+		Control:     func(history.ControlRequest) checkFn { return noop },
 	})()
 }

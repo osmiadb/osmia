@@ -475,6 +475,9 @@ func (c *serverClient) send(ctx context.Context, req *history.Request) (*history
 			sr.PrevPageToken = prevTok
 			return sendResult{res: &history.Response{Results: []history.StepResult{sr}}}
 		},
+		Control: func(b history.ControlRequest) sendResult {
+			return sendResult{err: fmt.Errorf("txload does not dispatch Control request %q", b.SQL)}
+		},
 	})
 	return got.res, got.err
 }

@@ -221,6 +221,7 @@ func checkOutputLeaks(ops []history.Op, parsed [][]syntax.Statement, consumes []
 					}
 					return struct{}{}
 				},
+				Control: func(history.ControlRequest) struct{} { return struct{}{} },
 			})
 			for j, st := range op.Request.Steps() {
 				keep(st.PageToken, "a page_token")

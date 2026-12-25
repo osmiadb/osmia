@@ -14,12 +14,13 @@ import (
 )
 
 // The methods of the requests that the load of a server sends: a batch, a
-// Query, and an interactive transaction, which sends its statements one at a
-// time on one stream.
+// Query, an interactive transaction (which sends its statements one at a time
+// on one stream), and a Control statement (such as KILL QUERY).
 const (
 	MethodExecuteTx   = "ExecuteTx"
 	MethodQuery       = "Query"
 	MethodTransaction = "Transaction"
+	MethodControl     = "Control"
 )
 
 // The entry points of a server. gRPC uses HTTP/2 without TLS. HTTP/JSON
@@ -33,7 +34,7 @@ const (
 type TokenGeneration uint64
 
 // Request is a request that an operation sent to a server. Its Body is one
-// of ExecuteTxRequest, QueryRequest, or TransactionRequest.
+// of ExecuteTxRequest, QueryRequest, TransactionRequest, or ControlRequest.
 type Request struct {
 	EntryPoint string
 	// Life is the life of the server that got the request, from 0.
@@ -54,10 +55,6 @@ type Request struct {
 	JWTCredential
 	// Tag is the optional request tag sent with the RPC, or None.
 	Tag opt.Val[string]
-	// KillTargetUUID is the target query/transaction UUID sent by a KILL QUERY
-	// request, recorded pre-send so crash-truncated histories preserve intent,
-	// or None.
-	KillTargetUUID opt.Val[string]
 	// MinCatalogVersion is the value sent in the x-osmia-min-catalog-version
 	// header, or None when the request omits it.
 	MinCatalogVersion opt.Val[string]
@@ -72,7 +69,7 @@ type Request struct {
 }
 
 // RequestBody is the sealed set of per-method payloads of a Request:
-// ExecuteTxRequest, QueryRequest, or TransactionRequest.
+// ExecuteTxRequest, QueryRequest, TransactionRequest, or ControlRequest.
 type RequestBody interface {
 	accept(requestBodyVisitor)
 }
@@ -86,12 +83,14 @@ type RequestBodyCases[R any] struct {
 	ExecuteTx   func(ExecuteTxRequest) R
 	Query       func(QueryRequest) R
 	Transaction func(TransactionRequest) R
+	Control     func(ControlRequest) R
 }
 
 type requestBodyVisitor interface {
 	executeTx(ExecuteTxRequest)
 	query(QueryRequest)
 	transaction(TransactionRequest)
+	control(ControlRequest)
 }
 
 type requestBodyMatcher[R any] struct {
@@ -102,6 +101,7 @@ type requestBodyMatcher[R any] struct {
 func (m *requestBodyMatcher[R]) executeTx(b ExecuteTxRequest)     { m.out = m.cases.ExecuteTx(b) }
 func (m *requestBodyMatcher[R]) query(b QueryRequest)             { m.out = m.cases.Query(b) }
 func (m *requestBodyMatcher[R]) transaction(b TransactionRequest) { m.out = m.cases.Transaction(b) }
+func (m *requestBodyMatcher[R]) control(b ControlRequest)         { m.out = m.cases.Control(b) }
 
 // Match runs the case of c for the variant held in r.Body.
 func (r Request) Match[R any](c RequestBodyCases[R]) R {
@@ -189,9 +189,26 @@ type TransactionRequest struct {
 	// so the start event in the history has no statements, and Ops puts
 	// them in from their own StepEvent events.
 	Steps []Step
+	// CausalSettlements and CausalEmits accumulate the pre-send causal inputs
+	// carried on StepEvent events of the Transaction.
+	CausalSettlements []CausalSettlement
+	CausalEmits       []CausalEmit
 }
 
 func (b TransactionRequest) accept(v requestBodyVisitor) { v.transaction(b) }
+
+// ControlRequest is the method-specific payload of a Control RPC (such as
+// KILL QUERY).
+type ControlRequest struct {
+	// SQL is the control statement sent over the Control RPC.
+	SQL string
+	// KillTargetUUID is the target query/transaction UUID sent by a KILL QUERY
+	// request, recorded pre-send so crash-truncated histories preserve intent,
+	// or None.
+	KillTargetUUID opt.Val[string]
+}
+
+func (b ControlRequest) accept(v requestBodyVisitor) { v.control(b) }
 
 // DefaultTTL is the TTL of the record of an idempotency key whose request
 // leaves out idempotency_ttl.
@@ -203,21 +220,23 @@ func (r Request) Method() string {
 		ExecuteTx:   func(ExecuteTxRequest) string { return MethodExecuteTx },
 		Query:       func(QueryRequest) string { return MethodQuery },
 		Transaction: func(TransactionRequest) string { return MethodTransaction },
+		Control:     func(ControlRequest) string { return MethodControl },
 	})
 }
 
 // Steps returns the statements carried by r. A Query returns a single-element
-// slice holding its Step.
+// slice holding its Step. A Control request returns nil.
 func (r Request) Steps() []Step {
 	return r.Match(RequestBodyCases[[]Step]{
 		ExecuteTx:   func(b ExecuteTxRequest) []Step { return b.Steps },
 		Query:       func(b QueryRequest) []Step { return []Step{b.Step} },
 		Transaction: func(b TransactionRequest) []Step { return b.Steps },
+		Control:     func(ControlRequest) []Step { return nil },
 	})
 }
 
 // WithSteps returns a copy of r with its statements replaced by steps. For a
-// Query, steps must have length 1.
+// Query, steps must have length 1. A Control request rejects step replacement.
 func (r Request) WithSteps(steps []Step) (Request, error) {
 	var err error
 	r.Body = r.Match(RequestBodyCases[RequestBody]{
@@ -235,6 +254,10 @@ func (r Request) WithSteps(steps []Step) (Request, error) {
 		},
 		Transaction: func(b TransactionRequest) RequestBody {
 			b.Steps = slices.Clone(steps)
+			return b
+		},
+		Control: func(b ControlRequest) RequestBody {
+			err = errors.New("a Control request has no Step list")
 			return b
 		},
 	})
@@ -260,6 +283,7 @@ func (r Request) TTL() time.Duration {
 			}
 			return DefaultTTL
 		},
+		Control: func(ControlRequest) time.Duration { return DefaultTTL },
 	})
 }
 
@@ -273,16 +297,18 @@ func (r *Request) IsKeyReuseProbe() bool {
 		ExecuteTx:   func(b ExecuteTxRequest) bool { return b.Probe == opt.Some(KeyReuseExecuteTxProbe()) },
 		Query:       func(QueryRequest) bool { return false },
 		Transaction: func(b TransactionRequest) bool { return b.Probe == opt.Some(KeyReuseTransactionProbe()) },
+		Control:     func(ControlRequest) bool { return false },
 	})
 }
 
-// Key returns the idempotency key of r, or None for a Query or a request
-// without a key.
+// Key returns the idempotency key of r, or None for a Query, a Control
+// request, or a request without a key.
 func (r Request) Key() opt.Val[string] {
 	return r.Match(RequestBodyCases[opt.Val[string]]{
 		ExecuteTx:   func(b ExecuteTxRequest) opt.Val[string] { return b.Key },
 		Query:       func(QueryRequest) opt.Val[string] { return opt.None[string]() },
 		Transaction: func(b TransactionRequest) opt.Val[string] { return b.Key },
+		Control:     func(ControlRequest) opt.Val[string] { return opt.None[string]() },
 	})
 }
 
@@ -292,6 +318,7 @@ func (r Request) ReadOnly() bool {
 		ExecuteTx:   func(b ExecuteTxRequest) bool { return b.ReadOnly },
 		Query:       func(QueryRequest) bool { return false },
 		Transaction: func(b TransactionRequest) bool { return b.ReadOnly },
+		Control:     func(ControlRequest) bool { return false },
 	})
 }
 
@@ -305,6 +332,7 @@ func (r Request) ExecuteTx() (ExecuteTxRequest, bool) {
 		ExecuteTx:   func(b ExecuteTxRequest) res { return res{b: b, ok: true} },
 		Query:       func(QueryRequest) res { return res{} },
 		Transaction: func(TransactionRequest) res { return res{} },
+		Control:     func(ControlRequest) res { return res{} },
 	})
 	return got.b, got.ok
 }
@@ -319,6 +347,7 @@ func (r Request) Query() (QueryRequest, bool) {
 		ExecuteTx:   func(ExecuteTxRequest) res { return res{} },
 		Query:       func(b QueryRequest) res { return res{b: b, ok: true} },
 		Transaction: func(TransactionRequest) res { return res{} },
+		Control:     func(ControlRequest) res { return res{} },
 	})
 	return got.b, got.ok
 }
@@ -334,6 +363,23 @@ func (r Request) Transaction() (TransactionRequest, bool) {
 		ExecuteTx:   func(ExecuteTxRequest) res { return res{} },
 		Query:       func(QueryRequest) res { return res{} },
 		Transaction: func(b TransactionRequest) res { return res{b: b, ok: true} },
+		Control:     func(ControlRequest) res { return res{} },
+	})
+	return got.b, got.ok
+}
+
+// Control returns the Control payload of r and true when r is a Control
+// request.
+func (r Request) Control() (ControlRequest, bool) {
+	type res struct {
+		b  ControlRequest
+		ok bool
+	}
+	got := r.Match(RequestBodyCases[res]{
+		ExecuteTx:   func(ExecuteTxRequest) res { return res{} },
+		Query:       func(QueryRequest) res { return res{} },
+		Transaction: func(TransactionRequest) res { return res{} },
+		Control:     func(b ControlRequest) res { return res{b: b, ok: true} },
 	})
 	return got.b, got.ok
 }
@@ -349,7 +395,6 @@ type requestCommonWire struct {
 	RoleNames  []string                 `json:"role_names,omitempty"`
 	JWTCredential
 	Tag               opt.Val[string] `json:"tag,omitzero"`
-	KillTargetUUID    opt.Val[string] `json:"kill_target_uuid,omitzero"`
 	MinCatalogVersion opt.Val[string] `json:"min_catalog_version,omitzero"`
 	Planned           bool            `json:"planned,omitzero"`
 	FailsWith         opt.Val[string] `json:"fails_with,omitzero"`
@@ -378,15 +423,23 @@ type queryRequestWire struct {
 
 type transactionRequestWire struct {
 	requestCommonWire
-	Key         opt.Val[string]           `json:"key,omitzero"`
-	TTLSeconds  opt.Val[int64]            `json:"ttl_seconds,omitzero"`
-	Fingerprint opt.Val[string]           `json:"fingerprint,omitzero"`
-	Probe       opt.Val[TransactionProbe] `json:"probe,omitzero"`
-	ReadOnly    bool                      `json:"read_only,omitzero"`
-	FenceRace   opt.Val[string]           `json:"fence_race,omitzero"`
-	Forced      opt.Val[string]           `json:"forced,omitzero"`
-	Straddle    opt.Val[string]           `json:"straddle,omitzero"`
-	Steps       []Step                    `json:"steps,omitempty"`
+	Key               opt.Val[string]           `json:"key,omitzero"`
+	TTLSeconds        opt.Val[int64]            `json:"ttl_seconds,omitzero"`
+	Fingerprint       opt.Val[string]           `json:"fingerprint,omitzero"`
+	Probe             opt.Val[TransactionProbe] `json:"probe,omitzero"`
+	ReadOnly          bool                      `json:"read_only,omitzero"`
+	FenceRace         opt.Val[string]           `json:"fence_race,omitzero"`
+	Forced            opt.Val[string]           `json:"forced,omitzero"`
+	Straddle          opt.Val[string]           `json:"straddle,omitzero"`
+	Steps             []Step                    `json:"steps,omitempty"`
+	CausalSettlements []CausalSettlement        `json:"causal_settlements,omitempty"`
+	CausalEmits       []CausalEmit              `json:"causal_emits,omitempty"`
+}
+
+type controlRequestWire struct {
+	requestCommonWire
+	SQL            string          `json:"sql"`
+	KillTargetUUID opt.Val[string] `json:"kill_target_uuid,omitzero"`
 }
 
 func (r Request) commonWire(method string) requestCommonWire {
@@ -401,7 +454,6 @@ func (r Request) commonWire(method string) requestCommonWire {
 		RoleNames:         r.RoleNames,
 		JWTCredential:     r.JWTCredential,
 		Tag:               r.Tag,
-		KillTargetUUID:    r.KillTargetUUID,
 		MinCatalogVersion: r.MinCatalogVersion,
 		Planned:           r.Planned,
 		FailsWith:         r.FailsWith,
@@ -419,7 +471,6 @@ func (w requestCommonWire) toRequest(body RequestBody) Request {
 		RoleNames:         w.RoleNames,
 		JWTCredential:     w.JWTCredential,
 		Tag:               w.Tag,
-		KillTargetUUID:    w.KillTargetUUID,
 		MinCatalogVersion: w.MinCatalogVersion,
 		Planned:           w.Planned,
 		FailsWith:         w.FailsWith,
@@ -473,6 +524,17 @@ func (r Request) MarshalJSON() ([]byte, error) {
 					Forced:            b.Forced,
 					Straddle:          b.Straddle,
 					Steps:             b.Steps,
+					CausalSettlements: b.CausalSettlements,
+					CausalEmits:       b.CausalEmits,
+				}, json.Deterministic(true))
+			}
+		},
+		Control: func(b ControlRequest) func() ([]byte, error) {
+			return func() ([]byte, error) {
+				return json.Marshal(controlRequestWire{
+					requestCommonWire: r.commonWire(MethodControl),
+					SQL:               b.SQL,
+					KillTargetUUID:    b.KillTargetUUID,
 				}, json.Deterministic(true))
 			}
 		},
@@ -524,19 +586,31 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		*r = w.toRequest(TransactionRequest{
-			Key:         w.Key,
-			TTLSeconds:  w.TTLSeconds,
-			Fingerprint: w.Fingerprint,
-			Probe:       w.Probe,
-			ReadOnly:    w.ReadOnly,
-			FenceRace:   w.FenceRace,
-			Forced:      w.Forced,
-			Straddle:    w.Straddle,
-			Steps:       w.Steps,
+			Key:               w.Key,
+			TTLSeconds:        w.TTLSeconds,
+			Fingerprint:       w.Fingerprint,
+			Probe:             w.Probe,
+			ReadOnly:          w.ReadOnly,
+			FenceRace:         w.FenceRace,
+			Forced:            w.Forced,
+			Straddle:          w.Straddle,
+			Steps:             w.Steps,
+			CausalSettlements: w.CausalSettlements,
+			CausalEmits:       w.CausalEmits,
+		})
+		return nil
+	case MethodControl:
+		var w controlRequestWire
+		if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
+			return err
+		}
+		*r = w.toRequest(ControlRequest{
+			SQL:            w.SQL,
+			KillTargetUUID: w.KillTargetUUID,
 		})
 		return nil
 	default:
-		return fmt.Errorf("request has unknown method %q; the methods are ExecuteTx, Query, and Transaction", head.Method)
+		return fmt.Errorf("request has unknown method %q; the methods are ExecuteTx, Query, Transaction, and Control", head.Method)
 	}
 }
 
@@ -596,22 +670,56 @@ type CausalSettlement struct {
 	Tenant  string `json:"tenant,omitempty"`
 }
 
-// CausalEmit kind discriminators for CausalEmit.Kind.
+// CausalEmitKind identifies the destination kind of a pre-send CausalEmit.
+type CausalEmitKind string
+
+// Valid CausalEmitKind values.
 const (
-	CausalEmitStream = "stream"
-	CausalEmitQueue  = "queue"
-	CausalEmitOutbox = "outbox"
-	CausalEmitDLQ    = "dlq"
+	CausalEmitStream CausalEmitKind = "stream"
+	CausalEmitQueue  CausalEmitKind = "queue"
+	CausalEmitOutbox CausalEmitKind = "outbox"
+	CausalEmitDLQ    CausalEmitKind = "dlq"
 )
+
+// Valid reports whether k is one of the four CausalEmitKind values.
+func (k CausalEmitKind) Valid() bool {
+	switch k {
+	case CausalEmitStream, CausalEmitQueue, CausalEmitOutbox, CausalEmitDLQ:
+		return true
+	}
+	return false
+}
+
+// MarshalJSON validates k and encodes it as its string discriminator.
+func (k CausalEmitKind) MarshalJSON() ([]byte, error) {
+	if !k.Valid() {
+		return nil, fmt.Errorf("causal_emit has invalid kind %q; the kinds are stream, queue, outbox, and dlq", k)
+	}
+	return json.Marshal(string(k), json.Deterministic(true))
+}
+
+// UnmarshalJSON decodes and validates a CausalEmitKind string.
+func (k *CausalEmitKind) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	got := CausalEmitKind(s)
+	if !got.Valid() {
+		return fmt.Errorf("causal_emit has invalid kind %q; the kinds are stream, queue, outbox, and dlq", s)
+	}
+	*k = got
+	return nil
+}
 
 // CausalEmit records one pre-send emit target (Stream, Queue, Outbox, or DLQ)
 // in a batch so crash-truncated histories lacking EndRequestEvent preserve
 // expected _caused_by attribution targets.
 type CausalEmit struct {
-	Kind    string `json:"kind"`
-	Target  string `json:"target"`
-	Tenant  string `json:"tenant,omitempty"`
-	Payload string `json:"payload,omitempty"`
+	Kind    CausalEmitKind `json:"kind"`
+	Target  string         `json:"target"`
+	Tenant  string         `json:"tenant,omitempty"`
+	Payload string         `json:"payload,omitempty"`
 }
 
 // EmitResult is what the server answered for an event that a request
@@ -835,310 +943,6 @@ func (r *StepRef) UnmarshalJSON(data []byte) error {
 		*r = RowSetColumnsRef(*step, cols...)
 		return nil
 	}
-}
-
-// BoundTarget is the sealed set of target shapes for a CountBound:
-// CountTarget, ParamTarget, or ParamLenTarget.
-type BoundTarget interface {
-	accept(boundTargetVisitor)
-}
-
-// BoundTargetCases holds one function for each BoundTarget variant.
-//
-//exhaustruct:enforce
-type BoundTargetCases[R any] struct {
-	Count    func(CountTarget) R
-	Param    func(ParamTarget) R
-	ParamLen func(ParamLenTarget) R
-}
-
-type boundTargetVisitor interface {
-	count(CountTarget)
-	param(ParamTarget)
-	paramLen(ParamLenTarget)
-}
-
-type boundTargetMatcher[R any] struct {
-	cases BoundTargetCases[R]
-	out   R
-}
-
-func (m *boundTargetMatcher[R]) count(t CountTarget)       { m.out = m.cases.Count(t) }
-func (m *boundTargetMatcher[R]) param(t ParamTarget)       { m.out = m.cases.Param(t) }
-func (m *boundTargetMatcher[R]) paramLen(t ParamLenTarget) { m.out = m.cases.ParamLen(t) }
-
-// CountTarget is a fixed non-negative count target.
-type CountTarget struct {
-	N uint64
-}
-
-func (t CountTarget) accept(v boundTargetVisitor) { v.count(t) }
-
-// ParamTarget resolves its target from a non-negative INT64 or UINT64 parameter.
-type ParamTarget struct {
-	Name string
-}
-
-func (t ParamTarget) accept(v boundTargetVisitor) { v.param(t) }
-
-// ParamLenTarget resolves its target from the length of an Array or Map parameter.
-type ParamLenTarget struct {
-	Name string
-}
-
-func (t ParamLenTarget) accept(v boundTargetVisitor) { v.paramLen(t) }
-
-// CountBound is a condition on one count axis of a statement comparing the
-// actual count against Target with Op.
-type CountBound struct {
-	Op     string
-	Target BoundTarget
-}
-
-// Match runs the handler in c matching b.Target.
-func (b CountBound) Match[R any](c BoundTargetCases[R]) R {
-	m := &boundTargetMatcher[R]{cases: c}
-	b.Target.accept(m)
-	return m.out
-}
-
-// Assert is the assert of a statement on matched_count and/or changed_count.
-// At least one of Matched and Changed must be set.
-type Assert struct {
-	Matched opt.Val[CountBound] `json:"matched,omitzero"`
-	Changed opt.Val[CountBound] `json:"changed,omitzero"`
-}
-
-// The operators of a CountBound.
-const (
-	AssertEq  = "eq"
-	AssertMin = "min"
-	AssertMax = "max"
-)
-
-func validBoundOp(op string) bool {
-	return op == AssertEq || op == AssertMin || op == AssertMax
-}
-
-// BoundHolds reports whether actual satisfies target under op.
-func BoundHolds(op string, actual, target uint64) bool {
-	switch op {
-	case AssertEq:
-		return actual == target
-	case AssertMin:
-		return actual >= target
-	case AssertMax:
-		return actual <= target
-	}
-	return false
-}
-
-// MarshalJSON validates b and encodes it with its single target field (n,
-// param, or param_len).
-func (b CountBound) MarshalJSON() ([]byte, error) {
-	if !validBoundOp(b.Op) {
-		return nil, fmt.Errorf("count_bound has invalid op %q", b.Op)
-	}
-	if b.Target == nil {
-		return nil, errors.New("count_bound has no target")
-	}
-	return b.Match(BoundTargetCases[func() ([]byte, error)]{
-		Count: func(t CountTarget) func() ([]byte, error) {
-			return func() ([]byte, error) {
-				return json.Marshal(struct {
-					Op string `json:"op"`
-					N  uint64 `json:"n"`
-				}{Op: b.Op, N: t.N}, json.Deterministic(true))
-			}
-		},
-		Param: func(t ParamTarget) func() ([]byte, error) {
-			return func() ([]byte, error) {
-				if t.Name == "" {
-					return nil, errors.New("count_bound param must not be empty")
-				}
-				return json.Marshal(struct {
-					Op    string `json:"op"`
-					Param string `json:"param"`
-				}{Op: b.Op, Param: t.Name}, json.Deterministic(true))
-			}
-		},
-		ParamLen: func(t ParamLenTarget) func() ([]byte, error) {
-			return func() ([]byte, error) {
-				if t.Name == "" {
-					return nil, errors.New("count_bound param_len must not be empty")
-				}
-				return json.Marshal(struct {
-					Op       string `json:"op"`
-					ParamLen string `json:"param_len"`
-				}{Op: b.Op, ParamLen: t.Name}, json.Deterministic(true))
-			}
-		},
-	})()
-}
-
-// UnmarshalJSON decodes a CountBound object, rejecting unknown fields, missing
-// or invalid op, null target values, empty parameter names, and missing or
-// multiple targets.
-func (b *CountBound) UnmarshalJSON(data []byte) error {
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-		return errors.New("count_bound cannot be null")
-	}
-	var raw map[string]jsontext.Value
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	var (
-		op          string
-		hasOp       bool
-		targetCount int
-		target      BoundTarget
-	)
-	for _, k := range slices.Sorted(maps.Keys(raw)) {
-		v := raw[k]
-		isNull := bytes.Equal(bytes.TrimSpace(v), []byte("null"))
-		switch k {
-		case "op":
-			if isNull {
-				return errors.New("count_bound op cannot be null")
-			}
-			hasOp = true
-			if err := json.Unmarshal(v, &op); err != nil {
-				return err
-			}
-		case "n":
-			if isNull {
-				return errors.New("count_bound n cannot be null")
-			}
-			var n uint64
-			if err := json.Unmarshal(v, &n); err != nil {
-				return err
-			}
-			targetCount++
-			target = CountTarget{N: n}
-		case "param":
-			if isNull {
-				return errors.New("count_bound param cannot be null")
-			}
-			var name string
-			if err := json.Unmarshal(v, &name); err != nil {
-				return err
-			}
-			if name == "" {
-				return errors.New("count_bound param must not be empty")
-			}
-			targetCount++
-			target = ParamTarget{Name: name}
-		case "param_len":
-			if isNull {
-				return errors.New("count_bound param_len cannot be null")
-			}
-			var name string
-			if err := json.Unmarshal(v, &name); err != nil {
-				return err
-			}
-			if name == "" {
-				return errors.New("count_bound param_len must not be empty")
-			}
-			targetCount++
-			target = ParamLenTarget{Name: name}
-		default:
-			return fmt.Errorf("count_bound has unknown field %q", k)
-		}
-	}
-	if !hasOp || !validBoundOp(op) {
-		return fmt.Errorf("count_bound has invalid op %q", op)
-	}
-	if targetCount != 1 {
-		return fmt.Errorf("count_bound must have exactly 1 of n, param, and param_len, got %d", targetCount)
-	}
-	*b = CountBound{Op: op, Target: target}
-	return nil
-}
-
-// MarshalJSON validates a and encodes its axes.
-func (a Assert) MarshalJSON() ([]byte, error) {
-	if !a.Matched.IsSome() && !a.Changed.IsSome() {
-		return nil, errors.New("assert has neither matched nor changed")
-	}
-	type assertWire struct {
-		Matched opt.Val[CountBound] `json:"matched,omitzero"`
-		Changed opt.Val[CountBound] `json:"changed,omitzero"`
-	}
-	return json.Marshal(assertWire(a), json.Deterministic(true))
-}
-
-// UnmarshalJSON decodes an Assert object, rejecting unknown fields, missing
-// axes, null bounds, and invalid CountBound values.
-func (a *Assert) UnmarshalJSON(data []byte) error {
-	var raw map[string]jsontext.Value
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	if len(raw) == 0 {
-		return errors.New("assert has neither matched nor changed")
-	}
-	decode := func(axis string, val jsontext.Value) (CountBound, error) {
-		if bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
-			return CountBound{}, fmt.Errorf("assert %s cannot be null", axis)
-		}
-		var b CountBound
-		if err := json.Unmarshal(val, &b); err != nil {
-			return CountBound{}, fmt.Errorf("assert %s: %w", axis, err)
-		}
-		return b, nil
-	}
-	var out Assert
-	for _, k := range slices.Sorted(maps.Keys(raw)) {
-		v := raw[k]
-		switch k {
-		case "matched":
-			b, err := decode("matched", v)
-			if err != nil {
-				return err
-			}
-			out.Matched = opt.Some(b)
-		case "changed":
-			b, err := decode("changed", v)
-			if err != nil {
-				return err
-			}
-			out.Changed = opt.Some(b)
-		default:
-			return fmt.Errorf("assert has unknown field %q", k)
-		}
-	}
-	*a = out
-	return nil
-}
-
-// MatchedBound returns an Assert constraining only matched_count to constant n.
-func MatchedBound(op string, n uint64) opt.Val[Assert] {
-	return opt.Some(Assert{Matched: opt.Some(CountBound{Op: op, Target: CountTarget{N: n}})})
-}
-
-// ChangedBound returns an Assert constraining only changed_count to constant n.
-func ChangedBound(op string, n uint64) opt.Val[Assert] {
-	return opt.Some(Assert{Changed: opt.Some(CountBound{Op: op, Target: CountTarget{N: n}})})
-}
-
-// MatchedParamBound returns an Assert constraining matched_count to $<name>.
-func MatchedParamBound(op, name string) opt.Val[Assert] {
-	return opt.Some(Assert{Matched: opt.Some(CountBound{Op: op, Target: ParamTarget{Name: name}})})
-}
-
-// ChangedParamBound returns an Assert constraining changed_count to $<name>.
-func ChangedParamBound(op, name string) opt.Val[Assert] {
-	return opt.Some(Assert{Changed: opt.Some(CountBound{Op: op, Target: ParamTarget{Name: name}})})
-}
-
-// MatchedParamLenBound returns an Assert constraining matched_count to len($<name>).
-func MatchedParamLenBound(op, name string) opt.Val[Assert] {
-	return opt.Some(Assert{Matched: opt.Some(CountBound{Op: op, Target: ParamLenTarget{Name: name}})})
-}
-
-// ChangedParamLenBound returns an Assert constraining changed_count to len($<name>).
-func ChangedParamLenBound(op, name string) opt.Val[Assert] {
-	return opt.Some(Assert{Changed: opt.Some(CountBound{Op: op, Target: ParamLenTarget{Name: name}})})
 }
 
 // Response is the answer of a server to a request that succeeded, or the

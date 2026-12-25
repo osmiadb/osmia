@@ -176,6 +176,9 @@ func classifyOp(op history.Op) (exempt, hasWrite, parseOK bool) {
 				hasSteps: len(b.Steps) > 0,
 			}
 		},
+		Control: func(history.ControlRequest) reqMeta {
+			return reqMeta{isQuery: true, readOnly: true}
+		},
 	})
 	if meta.isQuery {
 		return true, false, true

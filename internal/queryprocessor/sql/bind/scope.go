@@ -31,9 +31,12 @@ type relation struct {
 	// the table, and the name with the namespace.
 	qualifiers []qualifier
 	// columns are the columns of the relation, in their order. colIDs holds
-	// each column's dberr.Ident parallel to columns.
+	// each column's dberr.Ident parallel to columns. hidden marks non-public
+	// columns that keep their slot index to match catalog column positions but
+	// are invisible to SQL resolution and star expansion.
 	columns []Column
 	colIDs  []dberr.Ident
+	hidden  []bool
 	// reads holds the columns of the table or of the events of the
 	// relation that the statement reads, or is nil for another relation.
 	reads *ColumnSet
@@ -101,6 +104,10 @@ func (r *relation) colIdent(pos int) dberr.Ident {
 		return r.colIDs[pos]
 	}
 	return dberr.Ident{}
+}
+
+func (r *relation) isHidden(pos int) bool {
+	return pos < len(r.hidden) && r.hidden[pos]
 }
 
 func (c columnRef) expr(level int, item opt.Val[OptionalID]) (*Expr, error) {
@@ -264,6 +271,9 @@ func (s *scope) put(r *relation) {
 	}
 	r.positions = make(map[string]int, len(r.columns))
 	for pos, c := range r.columns {
+		if r.isHidden(pos) {
+			continue
+		}
 		r.positions[c.Name] = pos
 		if len(s.members[c.Name]) < 2 {
 			s.members[c.Name] = append(s.members[c.Name], memberRef{rel: r, pos: pos})
@@ -541,9 +551,12 @@ func (r *relation) linkList() []*catalog.Link {
 	case r.events != nil:
 		list = r.events.Links
 	}
-	out := make([]*catalog.Link, len(list))
+	out := make([]*catalog.Link, 0, len(list))
 	for i := range list {
-		out[i] = &list[i]
+		if list[i].Stage != catalog.StagePublic {
+			continue
+		}
+		out = append(out, &list[i])
 	}
 	return out
 }

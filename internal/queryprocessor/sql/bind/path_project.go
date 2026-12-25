@@ -258,7 +258,7 @@ func (b pathBinder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectIt
 	typ types.Type, fn linkItemEval, needsRow bool, readAt int, queries bool, tenantExpr *Expr, pfs []itemPrefetch, err error,
 ) {
 	first := item.Parts[0]
-	if pos, ok := h.targetDef.ColumnIndexByName(first.Name); ok {
+	if pos, ok := h.targetDef.ColumnIndexByName(first.Name); ok && h.targetDef.Columns[pos].Stage == catalog.StagePublic {
 		col := h.targetDef.Columns[pos]
 		colType := col.Type
 		var baseEval linkItemEval
@@ -276,7 +276,7 @@ func (b pathBinder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectIt
 		return typ, fn, needsRow, readAt, false, nil, nil, err
 	}
 	nextLnk, ok := h.targetDef.LinkByName(first.Name)
-	if !ok {
+	if !ok || nextLnk.Stage != catalog.StagePublic {
 		return types.Type{}, nil, false, 0, false, nil, nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(h.targetSchema+"."+h.targetObject), dberr.IdentOf(first)))
 	}
 	return b.compileNestedLinkProjectItem(h, &nextLnk, item, depth, sc)
@@ -334,11 +334,11 @@ func (b pathBinder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog
 	restParts := item.Parts[1:]
 	orNull := false
 	for len(restParts) > 0 {
-		if _, isCol := child.targetDef.ColumnIndexByName(restParts[0].Name); isCol {
+		if pos, isCol := child.targetDef.ColumnIndexByName(restParts[0].Name); isCol && child.targetDef.Columns[pos].Stage == catalog.StagePublic {
 			break
 		}
 		lnk, ok := child.targetDef.LinkByName(restParts[0].Name)
-		if !ok || slices.ContainsFunc(lnk.Columns, func(c catalog.ColumnID) bool { return !child.shortcut(c).IsSome() }) {
+		if !ok || lnk.Stage != catalog.StagePublic || slices.ContainsFunc(lnk.Columns, func(c catalog.ColumnID) bool { return !child.shortcut(c).IsSome() }) {
 			break
 		}
 		next := make([]int, len(lnk.Columns))

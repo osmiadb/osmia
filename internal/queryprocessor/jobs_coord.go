@@ -66,11 +66,25 @@ type ValidateColumnTenantTypeTarget struct {
 	TenantTypeID ids.TenantTypeID
 }
 
+// BackfillColumnTarget backfills a StageWriteOnly ADD COLUMN (volatile DEFAULT,
+// generated expression, or AUTO_INCREMENT) on rows omitting ColumnID.
+type BackfillColumnTarget struct {
+	ColumnID catalog.ColumnID
+}
+
+// ValidateLinkTarget validates a StageWriteOnly ENFORCED LINK across live rows
+// where all constituent columns are non-NULL without rewriting row bytes.
+type ValidateLinkTarget struct {
+	LinkID ids.LinkID
+}
+
 func (BackfillIndexTarget) pendingDDLTarget()            {}
 func (BackfillUniqueTarget) pendingDDLTarget()           {}
 func (ValidateCheckTarget) pendingDDLTarget()            {}
 func (ValidateNotNullTarget) pendingDDLTarget()          {}
 func (ValidateColumnTenantTypeTarget) pendingDDLTarget() {}
+func (BackfillColumnTarget) pendingDDLTarget()           {}
+func (ValidateLinkTarget) pendingDDLTarget()             {}
 
 // PendingDDLTask describes one runnable StageWriteOnly DDL backfill job owned
 // by a specific Data Shard.
@@ -302,14 +316,18 @@ func (c *JobCoordinator) ListShardPendingDDL(_ context.Context, shardID ids.Shar
 				AddCheck: func(op catalog.PendingAddCheck) matchedTarget {
 					return matchedTarget{target: ValidateCheckTarget{ConstraintID: op.ConstraintID}, ok: true}
 				},
-				AddLink: func(catalog.PendingAddLink) matchedTarget { return matchedTarget{} },
+				AddLink: func(op catalog.PendingAddLink) matchedTarget {
+					return matchedTarget{target: ValidateLinkTarget{LinkID: op.LinkID}, ok: true}
+				},
 				SetNotNull: func(op catalog.PendingSetNotNull) matchedTarget {
 					return matchedTarget{target: ValidateNotNullTarget{ColumnID: op.ColumnID}, ok: true}
 				},
 				SetColumnTenantType: func(op catalog.PendingSetColumnTenantType) matchedTarget {
 					return matchedTarget{target: ValidateColumnTenantTypeTarget{ColumnID: op.ColumnID, TenantTypeID: op.TenantTypeID}, ok: true}
 				},
-				BackfillColumn: func(catalog.PendingBackfillColumn) matchedTarget { return matchedTarget{} },
+				BackfillColumn: func(op catalog.PendingBackfillColumn) matchedTarget {
+					return matchedTarget{target: BackfillColumnTarget{ColumnID: op.ColumnID}, ok: true}
+				},
 			})
 			if !mt.ok {
 				continue
@@ -376,9 +394,9 @@ func (c *JobCoordinator) ReadShardProgress(_ context.Context, shardID ids.ShardI
 }
 
 // CheckDDLJobPrivilege verifies that owner still holds ALTER on spec's schema
-// against the live Meta AuthSnapshot, checking RoleRecord.RoleID for every
-// user-defined role.
-func (c *JobCoordinator) CheckDDLJobPrivilege(ctx context.Context, spec jobfmt.DDLJobSpec, owner jobfmt.JobOwner) (allowed bool, retErr error) {
+// (and, for PendingAddLink, on the target table's schema) against the live
+// Meta AuthSnapshot, checking RoleRecord.RoleID for every user-defined role.
+func (c *JobCoordinator) CheckDDLJobPrivilege(ctx context.Context, jobID ids.JobID, spec jobfmt.DDLJobSpec, owner jobfmt.JobOwner) (allowed bool, retErr error) {
 	s, err := c.meta.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, 0)
 	if err != nil {
 		return false, err
@@ -405,7 +423,43 @@ func (c *JobCoordinator) CheckDDLJobPrivilege(ctx context.Context, spec jobfmt.D
 		Privilege: authz.PrivAlter,
 		Target:    authz.SchemaTarget(schemaName),
 	}
-	return authSnap.HasRolesPrivilege(roles, req), nil
+	if !authSnap.HasRolesPrivilege(roles, req) {
+		return false, nil
+	}
+	if !jobID.IsZero() {
+		d, dfound, derr := s.Catalog().Reader(s.Get).Descriptor(spec.TableID)
+		if derr != nil {
+			return false, derr
+		}
+		if dfound {
+			if tbl, isTbl := d.(*catalog.Table); isTbl {
+				for _, p := range tbl.PendingDDL {
+					op, ok := p.(catalog.PendingAddLink)
+					if !ok || op.Header.JobID != jobID {
+						continue
+					}
+					l, lfound := tbl.LinkByID(op.LinkID)
+					if !lfound {
+						return false, nil
+					}
+					if l.TargetSchema != schemaName.String() {
+						targetSchema, serr := l.TargetSchemaValidName()
+						if serr != nil {
+							return false, serr
+						}
+						tReq := authz.RequiredPrivilege{
+							Privilege: authz.PrivAlter,
+							Target:    authz.SchemaTarget(targetSchema),
+						}
+						if !authSnap.HasRolesPrivilege(roles, tReq) {
+							return false, nil
+						}
+					}
+				}
+			}
+		}
+	}
+	return true, nil
 }
 
 // PromoteDDLJob promotes jobID on tableID from expectedStage (StageDeleteOnly)

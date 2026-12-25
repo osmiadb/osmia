@@ -36,42 +36,42 @@ import (
 // value for the rows that are there, and fails with INVALID_REQUEST on a
 // table that existed before the transaction, also one without rows. A table
 // that the transaction created takes it.
-func (b alterBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) error {
+func (b alterBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) (Statement, error) {
 	c, d, full := s.ColumnDef, a.def, a.full
 	def := d.columns()
 	name := c.Name.Name
 	if err := checkColumnName(name); err != nil {
-		return err
+		return nil, err
 	}
 	fullID := qualifiedIdent(full)
 	colID := dberr.IdentOf(c.Name)
 	if _, dup := def.ColumnIndexByName(name); dup {
-		return dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the table %s already has a column with the name %s", fullID, colID),
+		return nil, dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the table %s already has a column with the name %s", fullID, colID),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
 			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(fullID, colID)))
 	}
 	if def.HasLink(name) {
-		return dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the table %s already has a link with the name %s", fullID, colID),
+		return nil, dberr.NewMsg(reasons.ObjectAlreadyExists, dberr.Sprintf("the table %s already has a link with the name %s", fullID, colID),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
 			dberr.FieldIdent(reasons.MetadataObjectName, dberr.Qualified(fullID, colID)))
 	}
 	if c.TTL != nil {
 		if t, isTable := a.def.table(); isTable {
 			if err := recordAlterTableTTLSelects(b.s.out, b.s.cfg.catalog.Uses, t, schemaNameOf(a.name), a.name.Name.Name, c.TTL, c.TTLSet); err != nil {
-				return err
+				return nil, err
 			}
 		}
-		return notBuilt(dberr.Sprintf("this server does not build the TTL of a standard table and of its columns"))
+		return nil, notBuilt(dberr.Sprintf("this server does not build the TTL of a standard table and of its columns"))
 	}
 	typ, err := ddlBinder(b).bindColumnType(c.Type)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := types.CheckStoredColumnType(typ); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := def.AddColumn(name, typ); err != nil {
-		return err
+		return nil, err
 	}
 	pos := len(def.Columns) - 1
 	def.Columns[pos].HasOriginDefault = true
@@ -81,7 +81,7 @@ func (b alterBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) error 
 		def.Columns[pos].Default = &catalog.Expression{SQL: c.DefaultText}
 		x, err := ddlBinder(b).checkedDefault(d, full, def.Columns[pos], c.Default)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if x.Volatile {
 			class = background
@@ -90,28 +90,34 @@ func (b alterBinder) addColumn(s *syntax.SchemaAlteration, a *alteration) error 
 	case c.Generated != nil:
 		def.Columns[pos].Generated = &catalog.Expression{SQL: c.GeneratedText}
 		if _, err := ddlBinder(b).generatedValue(d, full, def.Columns[pos], c.Generated); err != nil {
-			return err
+			return nil, err
 		}
 		class = background
 	case c.AutoIncrement:
 		if err := autoIncrementColumn(def, pos, full); err != nil {
-			return err
+			return nil, err
 		}
 		class = background
 	case !typ.Nullable():
 		_, existed, err := b.s.cfg.catalog.Snapshot.Descriptor(a.old.objectID())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if existed {
 			held := dberr.Sprintf("rows")
 			if _, isTable := a.def.table(); !isTable {
 				held = dberr.Sprintf("events")
 			}
-			return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("ADD COLUMN %s of the %s %s gives no value to the %s that are there: the column does not allow NULL, and has no DEFAULT; add the column with a DEFAULT, and run DROP DEFAULT after it to keep no DEFAULT", colID, objectKindWord(a.kind), fullID, held))
+			return nil, dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("ADD COLUMN %s of the %s %s gives no value to the %s that are there: the column does not allow NULL, and has no DEFAULT; add the column with a DEFAULT, and run DROP DEFAULT after it to keep no DEFAULT", colID, objectKindWord(a.kind), fullID, held))
 		}
 	}
-	return b.checkAlterClass(s, a, class)
+	if err := b.checkAlterClass(s, a, class); err != nil {
+		return nil, err
+	}
+	if class == background && b.s.ec.job {
+		return bindStartJobAddColumn(b, a, def.Columns[pos])
+	}
+	return nil, nil
 }
 
 // reaches reports whether the table from is the table to, or ENFORCED links
@@ -513,7 +519,12 @@ func dropIndex(s *syntax.SchemaAlteration, a *alteration) error {
 func (b alterBinder) dropLink(s *syntax.SchemaAlteration, a *alteration) error {
 	def := a.def.columns()
 	name := s.LinkName.Name
-	i := slices.IndexFunc(def.Links, func(l catalog.Link) bool { return l.Name == name })
+	if t, isTable := a.def.table(); isTable {
+		if err := checkPendingLinkDrop(t, a.full, name); err != nil {
+			return err
+		}
+	}
+	i := slices.IndexFunc(def.Links, func(l catalog.Link) bool { return l.Stage == catalog.StagePublic && l.Name == name })
 	if i < 0 {
 		return catalog.NotFound(catalog.ObjectLink, dberr.Qualified(qualifiedIdent(a.full), dberr.IdentOf(s.LinkName)))
 	}

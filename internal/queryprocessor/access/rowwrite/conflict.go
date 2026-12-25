@@ -42,11 +42,11 @@ func Conflict(tx TableWriter, acct *account.Statement, t codec.Table, k catalog.
 		return codec.Row{}, false, err
 	}
 	acct.AddScanBytes(uint64(len(key) + len(value)))
-	values, rowID, err := t.DecodeRowWithID(key, value)
+	values, rowID, missing, err := t.DecodeRowWithMissing(key, value)
 	if err != nil {
 		return codec.Row{}, false, err
 	}
-	return codec.NewRow(values, bytes.Clone(key), rowID, false, nil), true, nil
+	return codec.NewRow(values, bytes.Clone(key), rowID, false, nil).WithMissing(missing), true, nil
 }
 
 // uniqueRowKey returns the key of the row of t whose entry of the unique

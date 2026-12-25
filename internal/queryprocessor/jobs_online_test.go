@@ -238,7 +238,7 @@ func TestJobOwnerRoleIDDefenseAgainstSameNameRecreation(t *testing.T) {
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("jobs = (%d, %v), want 1", len(jobs), err)
 	}
-	ok, err := coord.CheckDDLJobPrivilege(t.Context(), jobs[0].Spec, jobs[0].Record.Owner)
+	ok, err := coord.CheckDDLJobPrivilege(t.Context(), jobs[0].Record.ID, jobs[0].Spec, jobs[0].Record.Owner)
 	if err != nil || !ok {
 		t.Fatalf("CheckDDLJobPrivilege before recreate = (%v, %v), want (true, nil)", ok, err)
 	}
@@ -250,7 +250,7 @@ func TestJobOwnerRoleIDDefenseAgainstSameNameRecreation(t *testing.T) {
 		step("CREATE ROLE ephemeral"),
 		step("GRANT ALTER ON SCHEMA public TO ephemeral"),
 	)
-	ok, err = coord.CheckDDLJobPrivilege(t.Context(), jobs[0].Spec, jobs[0].Record.Owner)
+	ok, err = coord.CheckDDLJobPrivilege(t.Context(), jobs[0].Record.ID, jobs[0].Spec, jobs[0].Record.Owner)
 	if err != nil || ok {
 		t.Fatalf("CheckDDLJobPrivilege after same-name recreate for job %s = (%v, %v), want (false, nil)", res.JobID, ok, err)
 	}

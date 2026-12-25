@@ -72,7 +72,6 @@ func TestALinkNamesAUniqueConstraintOfItsTarget(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE fresh (id INT64, s sku_t, PRIMARY KEY (id), INDEX (s))"),
 				sqlStep("ALTER TABLE fresh ADD LINK f (s) TO products (sku) ENFORCED"))
-			cl.startJobFails(t, failure{code: connect.CodeUnimplemented}, "START JOB ALTER TABLE lines ADD LINK again (sku) TO products (sku) ENFORCED")
 
 			linked := wantLinked("public.lines.product")
 			cl.execDDLFails(t, linked, sqlStep("ALTER TABLE products DROP CONSTRAINT sku_key"))

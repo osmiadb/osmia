@@ -167,7 +167,7 @@ func insertColumns(names []*syntax.Ident, w writeRow) ([]int, error) {
 	targets := make([]int, len(names))
 	for i, n := range names {
 		pos := slices.IndexFunc(cols, func(c catalog.Column) bool { return c.Name == n.Name })
-		if pos < 0 {
+		if pos < 0 || cols[pos].Stage != catalog.StagePublic {
 			return nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(qualifiedIdent(w.full()), dberr.IdentOf(n)))
 		}
 		if cols[pos].Generated != nil {
@@ -211,6 +211,9 @@ func (b dmlBinder) bindUpdate(s *syntax.Update) (Statement, error) {
 	}
 	out.AutoIncrement = setAutoColumns(t, out.Targets)
 	if out.Generated, err = b.generatedColumns(t.row()); err != nil {
+		return nil, err
+	}
+	if out.WriteOnlyDefaults, err = b.writeOnlyDefaults(t.row()); err != nil {
 		return nil, err
 	}
 	if s.Where != nil {
@@ -262,7 +265,7 @@ func (b dmlBinder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]
 	targets, values, items := make([]int, len(set)), make([]*Expr, len(set)), make([]opt.Val[OptionalID], len(set))
 	for i, a := range set {
 		pos, ok := t.Def.ColumnIndexByName(a.Column.Name)
-		if !ok {
+		if !ok || t.Def.Columns[pos].Stage != catalog.StagePublic {
 			return nil, nil, nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(t.NameIdent, dberr.IdentOf(a.Column)))
 		}
 		if slices.Contains(targets[:i], int(pos)) {

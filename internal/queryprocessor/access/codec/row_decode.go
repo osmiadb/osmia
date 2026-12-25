@@ -329,18 +329,30 @@ func (tbl Table) DecodeRow(key, value []byte) ([]types.Value, error) {
 // the value of the rows that were there when it was added: the row was
 // written before the column was added. An explicit NULL has a field.
 func (tbl Table) DecodeRowWithID(key, value []byte) ([]types.Value, ids.RowID, error) {
+	values, rowID, _, err := tbl.decodeRow(key, value, false)
+	return values, rowID, err
+}
+
+// DecodeRowWithMissing decodes a table_row key and value like DecodeRowWithID
+// and also returns the sorted column IDs omitted from value (as distinct from
+// explicit NULL fields whose header is 0).
+func (tbl Table) DecodeRowWithMissing(key, value []byte) ([]types.Value, ids.RowID, []catalog.ColumnID, error) {
+	return tbl.decodeRow(key, value, true)
+}
+
+func (tbl Table) decodeRow(key, value []byte, wantMissing bool) ([]types.Value, ids.RowID, []catalog.ColumnID, error) {
 	t := tbl.Def
 	d, err := tbl.rowDecoder()
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	row, err := d.decodeKey(t, key)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	rowID, rest, err := DecodeRowIDPrefix(t.ID, value)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	seen := make([]bool, len(t.Columns))
 	var last uint64
@@ -349,11 +361,11 @@ func (tbl Table) DecodeRowWithID(key, value []byte) ([]types.Value, ids.RowID, e
 		at := len(value) - len(rest)
 		f, after, err := cutField(value, rest, last)
 		if err != nil {
-			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: %w", t.ID, err)
+			return nil, 0, nil, fmt.Errorf("decode the value of a row of the table %d: %w", t.ID, err)
 		}
 		id, header, payload := f.id, f.header, f.payload
 		if id > uint64(t.MaxColumnID) {
-			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the field at the position %d has the column ID %d, which is not from 1 to the highest column ID %d", t.ID, at, id, t.MaxColumnID)
+			return nil, 0, nil, fmt.Errorf("decode the value of a row of the table %d: the field at the position %d has the column ID %d, which is not from 1 to the highest column ID %d", t.ID, at, id, t.MaxColumnID)
 		}
 		last, rest = id, after
 		for next < len(d.byID) && uint64(d.byID[next].id) < id {
@@ -365,25 +377,32 @@ func (tbl Table) DecodeRowWithID(key, value []byte) ([]types.Value, ids.RowID, e
 		pos := d.byID[next].pos
 		c := t.Columns[pos]
 		if d.inKey[pos] {
-			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the value has a field of the column %q, whose value the key holds", t.ID, c.Name)
+			return nil, 0, nil, fmt.Errorf("decode the value of a row of the table %d: the value has a field of the column %q, whose value the key holds", t.ID, c.Name)
 		}
 		v, err := decodeField(c, header == 0, payload)
 		if err != nil {
-			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the column %q: %w", t.ID, c.Name, err)
+			return nil, 0, nil, fmt.Errorf("decode the value of a row of the table %d: the column %q: %w", t.ID, c.Name, err)
 		}
 		row[pos] = v
 		seen[pos] = true
 	}
+	var missing []catalog.ColumnID
 	for pos, c := range t.Columns {
 		switch {
 		case seen[pos] || d.inKey[pos]:
 		case c.HasOriginDefault:
 			row[pos] = d.origins[pos]
+			if wantMissing {
+				missing = append(missing, c.ID)
+			}
 		default:
-			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the value has no field of the column %q", t.ID, c.Name)
+			return nil, 0, nil, fmt.Errorf("decode the value of a row of the table %d: the value has no field of the column %q", t.ID, c.Name)
 		}
 	}
-	return row, rowID, nil
+	if len(missing) > 1 {
+		slices.Sort(missing)
+	}
+	return row, rowID, missing, nil
 }
 
 func originDefault(c catalog.Column) (types.Value, error) {

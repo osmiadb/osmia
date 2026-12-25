@@ -184,7 +184,7 @@ func (b ddlBinder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.Creat
 	allNotNull := true
 	for i, ident := range ld.Columns {
 		pos, ok := cs.ColumnIndexByName(ident.Name)
-		if !ok {
+		if !ok || cs.Columns[pos].Stage != catalog.StagePublic {
 			return notFoundIdent(catalog.ObjectColumn, dberr.Qualified(fullID, dberr.IdentOf(ident)))
 		}
 		col := cs.Columns[pos]
@@ -282,7 +282,7 @@ func linkTargetKey(src schemaDef, targetDef *catalog.Table, ld *syntax.LinkDef, 
 		named := make([]catalog.ColumnID, len(ld.TargetColumns))
 		for i, ident := range ld.TargetColumns {
 			pos, ok := targetDef.ColumnIndexByName(ident.Name)
-			if !ok {
+			if !ok || targetDef.Columns[pos].Stage != catalog.StagePublic {
 				return 0, nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(targetFullID, dberr.IdentOf(ident)))
 			}
 			if slices.Contains(named[:i], targetDef.Columns[pos].ID) {
@@ -316,12 +316,17 @@ func linkTargetKey(src schemaDef, targetDef *catalog.Table, ld *syntax.LinkDef, 
 		if !found {
 			return 0, nil, fmt.Errorf("a key of the table %d has a column that the table does not have", targetDef.ID)
 		}
-		if srcTable, ok := src.table(); ok {
-			if err := checkPendingTenantType(srcTable, full, colIDs[j], dberr.Sprintf("LINK %s on column %s", name, dberr.IdentOf(t.Columns[srcPos]))); err != nil {
+		if targetUnique != 0 {
+			if err := checkPendingUniqueRebuild(targetDef, targetFull, targetUnique, dberr.Sprintf("LINK %s to key column %s", name, dberr.IdentOf(targetDef.Columns[keyPos]))); err != nil {
 				return 0, nil, err
 			}
 		}
-		if err := checkPendingTenantType(targetDef, targetFull, keyCol, dberr.Sprintf("LINK %s to key column %s", name, dberr.IdentOf(targetDef.Columns[keyPos]))); err != nil {
+		if srcTable, ok := src.table(); ok {
+			if err := checkPendingLinkColumnDDL(srcTable, full, colIDs[j], dberr.Sprintf("LINK %s on column %s", name, dberr.IdentOf(t.Columns[srcPos]))); err != nil {
+				return 0, nil, err
+			}
+		}
+		if err := checkPendingLinkColumnDDL(targetDef, targetFull, keyCol, dberr.Sprintf("LINK %s to key column %s", name, dberr.IdentOf(targetDef.Columns[keyPos]))); err != nil {
 			return 0, nil, err
 		}
 		srcType := t.Columns[srcPos].Type.NonNull()
@@ -333,10 +338,41 @@ func linkTargetKey(src schemaDef, targetDef *catalog.Table, ld *syntax.LinkDef, 
 	return targetUnique, out, nil
 }
 
-func checkPendingTenantType(t *catalog.Table, full string, colID catalog.ColumnID, what dberr.Msg) error {
+func checkPendingLinkColumnDDL(t *catalog.Table, full string, colID catalog.ColumnID, what dberr.Msg) error {
 	for _, p := range t.PendingDDL {
-		if op, ok := p.(catalog.PendingSetColumnTenantType); ok && op.ColumnID == colID {
-			return jobInProgressErr(op.Header.JobID, full, what)
+		switch op := p.(type) {
+		case catalog.PendingSetColumnTenantType:
+			if op.ColumnID == colID {
+				return jobInProgressErr(op.Header.JobID, full, what)
+			}
+		case catalog.PendingSetNotNull:
+			if op.ColumnID == colID {
+				return jobInProgressErr(op.Header.JobID, full, what)
+			}
+		}
+	}
+	return nil
+}
+
+func checkPendingUniqueRebuild(t *catalog.Table, full string, targetUnique catalog.ConstraintID, what dberr.Msg) error {
+	pub, ok := t.UniqueByID(targetUnique)
+	if !ok {
+		return nil
+	}
+	for _, p := range t.PendingDDL {
+		rk, ok := p.(catalog.PendingRebuildKey)
+		if !ok {
+			continue
+		}
+		ru, isU := rk.Target.(catalog.RebuildUniqueTarget)
+		if !isU {
+			continue
+		}
+		if si := slices.IndexFunc(t.Uniques, func(u catalog.Unique) bool { return u.ID == ru.ConstraintID }); si >= 0 {
+			shadow := t.Uniques[si]
+			if shadow.Name == pub.Name && sameColumns(shadow.Columns, pub.Columns) {
+				return jobInProgressErr(rk.Header.JobID, full, what)
+			}
 		}
 	}
 	return nil

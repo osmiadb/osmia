@@ -266,6 +266,9 @@ type Update struct {
 	// Generated holds the expression of each generated column, which reads
 	// the row after SET.
 	Generated []bind.ColumnExpr
+	// WriteOnlyDefaults holds the DEFAULT of each StageWriteOnly column so
+	// UPDATE populates only rows that omit the column from their payload.
+	WriteOnlyDefaults []bind.ColumnExpr
 	// AutoIncrement holds the AUTO_INCREMENT columns that SET writes.
 	AutoIncrement []bind.AutoColumn
 	Returning
@@ -428,15 +431,16 @@ func build(s bind.Statement, b *builder) Plan {
 		},
 		Update: func(s *bind.Update) Plan {
 			u := &Update{
-				Subplans:      b.nested(s.Nested),
-				Scan:          buildScan(s.Table, 0, s.Where, s.Order, orderRegular, Place{}),
-				Where:         s.Where.AsOptEval(),
-				Targets:       s.Targets,
-				Values:        bind.AsEvalSlice(s.Values),
-				Optional:      s.Optional,
-				Generated:     s.Generated,
-				AutoIncrement: s.AutoIncrement,
-				Returning:     returningOf(s.Returning),
+				Subplans:          b.nested(s.Nested),
+				Scan:              buildScan(s.Table, 0, s.Where, s.Order, orderRegular, Place{}),
+				Where:             s.Where.AsOptEval(),
+				Targets:           s.Targets,
+				Values:            bind.AsEvalSlice(s.Values),
+				Optional:          s.Optional,
+				Generated:         s.Generated,
+				WriteOnlyDefaults: s.WriteOnlyDefaults,
+				AutoIncrement:     s.AutoIncrement,
+				Returning:         returningOf(s.Returning),
 			}
 			u.Written = written(&u.Scan, s.Rows)
 			return u

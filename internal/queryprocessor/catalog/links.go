@@ -76,9 +76,14 @@ func NewLink(name types.ValidName, columns []ColumnID, targetTable ObjectID, tar
 // An error or a log line names the link with it.
 func (l Link) IdentName() string { return l.Name }
 
+// TargetSchemaValidName returns the validated schema name of the target.
+func (l Link) TargetSchemaValidName() (types.ValidName, error) {
+	return types.ParseName("schema", l.TargetSchema)
+}
+
 // TargetSchemaIdent returns the validated schema identifier of the target.
 func (l Link) TargetSchemaIdent() dberr.Ident {
-	if sv, err := types.ParseName("schema", l.TargetSchema); err == nil {
+	if sv, err := l.TargetSchemaValidName(); err == nil {
 		return dberr.IdentOf(sv)
 	}
 	return dberr.Ident{}

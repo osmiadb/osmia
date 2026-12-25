@@ -197,11 +197,10 @@ func TestCompositeLinksIndexesSystemViewsAndExplain(t *testing.T) {
 				[]*osmiav1.Row{values(stringValue("a")), values(stringValue("b1"))}, false)
 
 			// ADD LINK ... ENFORCED on an existing table requires START JOB
-			// (INVALID_REQUEST without, UNIMPLEMENTED with); a table of the same
-			// DDL transaction takes it at once, with its indexes. A default
-			// ADD LINK checks no row and applies at once on any table.
+			// (INVALID_REQUEST without); a table of the same DDL transaction
+			// takes it at once, with its indexes. A default ADD LINK checks no
+			// row and applies at once on any table.
 			cl.execDDLFails(t, invalid, sqlStep("ALTER TABLE idx_child ADD LINK l1 (a, b1) TO parents ENFORCED"))
-			cl.startJobFails(t, failure{code: connect.CodeUnimplemented}, "START JOB ALTER TABLE idx_child ADD LINK l1 (a, b1) TO parents ENFORCED")
 			cl.execDDL(t, sqlStep("ALTER TABLE idx_child ADD LINK l1 (a, b1) TO parents"))
 			cl.execDDLFails(t, invalid,
 				sqlStep("CREATE TABLE fresh (id INT64, a INT64, b INT64, PRIMARY KEY (id))"),

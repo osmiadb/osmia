@@ -27,10 +27,11 @@ func Prepare(t catalog.TableRef) Table {
 	if d, err := newRowDecoder(t.Def); err == nil {
 		out.decoder = d
 	}
+	hasDeleteOnly := slices.ContainsFunc(t.Def.Columns, func(c catalog.Column) bool { return c.Stage == catalog.StageDeleteOnly })
 	if !hasWriteTypePending(t.Def) {
-		out.prepared = opt.Some(preparedWrite{def: t.Def})
+		out.prepared = opt.Some(preparedWrite{def: t.Def, hasDeleteOnly: hasDeleteOnly})
 	} else if wt, ok := prepareWriteTypes(t.Def); ok {
-		out.prepared = opt.Some(preparedWrite{def: t.Def, types: wt})
+		out.prepared = opt.Some(preparedWrite{def: t.Def, types: wt, hasDeleteOnly: hasDeleteOnly})
 	}
 	return out
 }
@@ -92,13 +93,27 @@ func columnError(err error, t Table, c catalog.Column) error {
 // key of the row is larger than KeyMaxBytes, and SIZE_LIMIT_EXCEEDED when the
 // value of the row is larger than rowMaxBytes.
 func Encode(t Table, values []types.Value) (Row, error) {
+	return EncodeOmit(t, values, nil)
+}
+
+// EncodeOmit checks and encodes a row like Encode, skipping StageDeleteOnly
+// columns and any non-key column IDs listed in omit (which remain absent from
+// the encoded payload and recorded in the returned Row's missing set).
+func EncodeOmit(t Table, values []types.Value, omit []catalog.ColumnID) (Row, error) {
 	def := t.Def
 	if len(values) != len(def.Columns) {
 		return Row{}, fmt.Errorf("encode a row of the table %d: the row has %d values, and the table has %d columns", def.ID, len(values), len(def.Columns))
 	}
 	prepared, ok := t.prepared.Get()
 	cached := ok && prepared.def == def
+	skipDeleteOnly := !cached || prepared.hasDeleteOnly
 	for j, c := range def.Columns {
+		if skipDeleteOnly && c.Stage == catalog.StageDeleteOnly {
+			continue
+		}
+		if len(omit) > 0 && slices.Contains(omit, c.ID) {
+			continue
+		}
 		writeType := c.Type
 		switch {
 		case cached:
@@ -120,7 +135,7 @@ func Encode(t Table, values []types.Value) (Row, error) {
 	if err != nil {
 		return Row{}, err
 	}
-	key, value, err := encodeRow(def, id, values)
+	key, value, err := encodeRow(def, id, values, skipDeleteOnly, omit)
 	if err != nil {
 		return Row{}, err
 	}
@@ -131,7 +146,14 @@ func Encode(t Table, values []types.Value) (Row, error) {
 		return Row{}, dberr.NewMsg(reasons.SizeLimitExceeded, dberr.Sprintf("a row of the table %s has %d bytes, more than the limit of %d bytes of a row", t.NameIdent, len(value), rowMaxBytes),
 			dberr.Field(reasons.MetadataLimit, "row"))
 	}
-	return Row{Values: values, key: key, value: value}, nil
+	var missing []catalog.ColumnID
+	if len(omit) > 0 {
+		missing = slices.Clone(omit)
+		if len(missing) > 1 {
+			slices.Sort(missing)
+		}
+	}
+	return Row{Values: values, key: key, value: value, missing: missing}, nil
 }
 
 // EncodeRow returns the key and the value of the row of t with the values
@@ -150,12 +172,12 @@ func (tbl Table) EncodeRow(row []types.Value) (key, value []byte, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return encodeRow(t, id, row)
+	return encodeRow(t, id, row, true, nil)
 }
 
 // encodeRow returns the key and the value of the row row of t, whose tenant
 // ID is id, from RowTenant.
-func encodeRow(t *catalog.Table, id tenant.Key, row []types.Value) (key, value []byte, err error) {
+func encodeRow(t *catalog.Table, id tenant.Key, row []types.Value, skipDeleteOnly bool, omit []catalog.ColumnID) (key, value []byte, err error) {
 	pk, err := primaryKeyOf(t, row)
 	if err != nil {
 		return nil, nil, err
@@ -170,6 +192,12 @@ func encodeRow(t *catalog.Table, id tenant.Key, row []types.Value) (key, value [
 	}
 	for _, pos := range valueColumns(t) {
 		c := t.Columns[pos]
+		if skipDeleteOnly && c.Stage == catalog.StageDeleteOnly {
+			continue
+		}
+		if len(omit) > 0 && slices.Contains(omit, c.ID) {
+			continue
+		}
 		if err := checkValue(t, c, row[pos]); err != nil {
 			return nil, nil, fmt.Errorf("encode a row: %w", err)
 		}

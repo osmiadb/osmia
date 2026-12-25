@@ -75,6 +75,9 @@ func (b queryBinder) selectItems(list []*syntax.SelectItem, sc *scope) (selectIt
 			}
 			for _, r := range rels {
 				for pos, c := range r.columns {
+					if r.isHidden(pos) {
+						continue
+					}
 					x, err := sc.read(columnRef{rel: r, pos: pos}, 0, item.At, b.s.ec.optional)
 					if err != nil {
 						return selectItemsResult{}, err

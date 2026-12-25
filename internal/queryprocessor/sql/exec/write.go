@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/drain"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -375,6 +376,10 @@ func (d *tableDML) number(t codec.Table, auto []bind.AutoColumn, row []types.Val
 // codec.Encode does. The expression of a generated column reads no
 // generated column, so the order of generated does not matter.
 func encodeRow(t codec.Table, row []types.Value, generated []bind.ColumnExpr, env *bind.Env) (codec.Row, error) {
+	return encodeRowOmit(t, row, generated, nil, env)
+}
+
+func encodeRowOmit(t codec.Table, row []types.Value, generated []bind.ColumnExpr, omit []catalog.ColumnID, env *bind.Env) (codec.Row, error) {
 	for _, g := range generated {
 		v, err := g.Value.Eval(row, env)
 		if err != nil {
@@ -382,7 +387,51 @@ func encodeRow(t codec.Table, row []types.Value, generated []bind.ColumnExpr, en
 		}
 		row[g.Pos] = v
 	}
-	return codec.Encode(t, row)
+	return codec.EncodeOmit(t, row, omit)
+}
+
+func hasWriteOnlyColumn(def *catalog.Table) bool {
+	return slices.ContainsFunc(def.Columns, func(c catalog.Column) bool {
+		return c.Stage == catalog.StageWriteOnly
+	})
+}
+
+func fillWriteOnlyDefaults(row []types.Value, def *catalog.Table, old codec.Row, defaults []bind.ColumnExpr, env *bind.Env) (bool, error) {
+	filled := false
+	for _, x := range defaults {
+		if !old.IsMissing(def.Columns[x.Pos].ID) {
+			continue
+		}
+		v, err := x.Value.Eval(nil, env)
+		if err != nil {
+			return false, err
+		}
+		row[x.Pos] = v
+		filled = true
+	}
+	return filled, nil
+}
+
+func writeOnlyOmitted(def *catalog.Table, old codec.Row) []catalog.ColumnID {
+	if len(def.PendingDDL) == 0 {
+		return nil
+	}
+	var omit []catalog.ColumnID
+	for _, c := range def.Columns {
+		if c.Stage == catalog.StageWriteOnly && c.AutoIncrement && old.IsMissing(c.ID) {
+			omit = append(omit, c.ID)
+		}
+	}
+	return omit
+}
+
+func hasMissingWriteOnlyGen(def *catalog.Table, old codec.Row) bool {
+	if len(def.PendingDDL) == 0 {
+		return false
+	}
+	return slices.ContainsFunc(def.Columns, func(c catalog.Column) bool {
+		return c.Stage == catalog.StageWriteOnly && c.Generated != nil && old.IsMissing(c.ID)
+	})
 }
 
 // update runs the plan p of an UPDATE. It reads the range of the scan
@@ -416,42 +465,49 @@ func (d *tableDML) update(p *plan.Update, env *bind.Env) (Result, error) {
 	var pending pendingRaises
 	var returned []codec.Row
 	var matched uint64
-	err := d.writtenRows(&p.Scan, p.Where, p.Written, env, func(old codec.Row, size int) error {
-		row := slices.Clone(old.Values)
-		if err := assign(row, old.Values, p.Targets, p.Values, set, env); err != nil {
-			return err
-		}
-		next, err := encodeRow(t, row, p.Generated, env)
-		if err != nil {
-			return err
-		}
-		if err := checkRow(p.Scan.Table, next.Values, env); err != nil {
-			return err
-		}
-		matched++
-		if sameStoredRow(old.Values, next.Values, len(t.Def.Columns)) {
-			if p.Items == nil {
-				return nil
-			}
-			if err := d.acct.Hold(account.RowMemorySize(size, old.Values)); err != nil {
+	err := d.scanner.withKVOnly(hasWriteOnlyColumn(t.Def), func() error {
+		return d.writtenRows(&p.Scan, p.Where, p.Written, env, func(old codec.Row, size int) error {
+			row := slices.Clone(old.Values)
+			if err := assign(row, old.Values, p.Targets, p.Values, set, env); err != nil {
 				return err
 			}
-			returned = append(returned, old)
+			filledWO, err := fillWriteOnlyDefaults(row, t.Def, old, p.WriteOnlyDefaults, env)
+			if err != nil {
+				return err
+			}
+			omit := writeOnlyOmitted(t.Def, old)
+			next, err := encodeRowOmit(t, row, p.Generated, omit, env)
+			if err != nil {
+				return err
+			}
+			if err := checkRow(p.Scan.Table, next.Values, env); err != nil {
+				return err
+			}
+			matched++
+			if !filledWO && !hasMissingWriteOnlyGen(t.Def, old) && sameStoredRow(old.Values, next.Values, len(t.Def.Columns)) {
+				if p.Items == nil {
+					return nil
+				}
+				if err := d.acct.Hold(account.RowMemorySize(size, old.Values)); err != nil {
+					return err
+				}
+				returned = append(returned, old)
+				return nil
+			}
+			var rowRaises pendingRaises
+			if err := d.number(t, auto, next.Values, &rowRaises); err != nil {
+				return err
+			}
+			if err := d.acct.Hold(account.RowMemorySize(size, old.Values) + account.RowMemorySize(next.Size(), next.Values)); err != nil {
+				return err
+			}
+			pending.merge(rowRaises)
+			changes = append(changes, rowwrite.Change{Old: &old, New: &next, N: len(changes)})
+			if p.Items != nil {
+				returned = append(returned, next)
+			}
 			return nil
-		}
-		var rowRaises pendingRaises
-		if err := d.number(t, auto, next.Values, &rowRaises); err != nil {
-			return err
-		}
-		if err := d.acct.Hold(account.RowMemorySize(size, old.Values) + account.RowMemorySize(next.Size(), next.Values)); err != nil {
-			return err
-		}
-		pending.merge(rowRaises)
-		changes = append(changes, rowwrite.Change{Old: &old, New: &next, N: len(changes)})
-		if p.Items != nil {
-			returned = append(returned, next)
-		}
-		return nil
+		})
 	})
 	if err != nil {
 		return Result{}, err

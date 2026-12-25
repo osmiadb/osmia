@@ -39,6 +39,10 @@ func onlineDDLStart(pl *plan.DDLJobPlan) (catalog.OnlineDDLStart, error) {
 			Name:         op.Target.Name,
 			NullChange:   op.NullChange,
 		}, nil
+	case bind.BackfillColumnJobOp:
+		return catalog.StartBackfillColumn{Column: op.Column}, nil
+	case bind.AddLinkJobOp:
+		return catalog.StartAddLink{Link: op.Link}, nil
 	case bind.RebuildIndexJobOp:
 		return catalog.StartRebuildKey{Target: catalog.RebuildIndexTarget{IndexID: op.IndexID}, KeyVersion: op.KeyVersion}, nil
 	case bind.RebuildUniqueJobOp:

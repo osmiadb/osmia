@@ -263,7 +263,10 @@ func New(tx source.ScanSource, acct *account.Statement, t codec.Table, src catal
 		}
 	}
 	if opts.Columns == nil {
-		for pos := range def.Columns {
+		for pos, col := range def.Columns {
+			if col.Stage != catalog.StagePublic {
+				continue
+			}
 			need(pos)
 		}
 	} else {
@@ -662,13 +665,13 @@ func (c *Scan) kvSpan(span keyspace.Span, fn func(row codec.Row, size int) (bool
 }
 
 func (c *Scan) kvRow(key, value []byte, fn func(row codec.Row, size int) (bool, error)) (bool, error) {
-	values, rowID, err := c.t.DecodeRowWithID(key, value)
+	values, rowID, missing, err := c.t.DecodeRowWithMissing(key, value)
 	if err != nil {
 		return false, err
 	}
 	size := len(key) + len(value)
 	c.acct.AddScanBytes(uint64(size))
-	return fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil), size)
+	return fn(codec.NewRow(values, bytes.Clone(key), rowID, false, nil).WithMissing(missing), size)
 }
 
 func (c *Scan) mapped(ct *Tenant, r ids.RowID, fn func(row codec.Row, size int) (bool, error)) (bool, error) {
@@ -920,14 +923,14 @@ func (cb *ColBatch) kv(key []byte, i int) (codec.Row, int, error) {
 	if !found {
 		return codec.Row{}, 0, fmt.Errorf("a columnar scan of the table %d: the file holds the row %d of the key %x, which has no row", c.t.Def.ID, cb.RowIDs[i], key)
 	}
-	values, rowID, err := c.t.DecodeRowWithID(key, value)
+	values, rowID, missing, err := c.t.DecodeRowWithMissing(key, value)
 	if err != nil {
 		return codec.Row{}, 0, err
 	}
 	if rowID != cb.RowIDs[i] {
 		return codec.Row{}, 0, fmt.Errorf("a columnar scan of the table %d: the file holds the row %d of the key %x, which has the row ID %d", c.t.Def.ID, cb.RowIDs[i], key, rowID)
 	}
-	return codec.NewRow(values, key, rowID, false, nil), len(key) + len(value), nil
+	return codec.NewRow(values, key, rowID, false, nil).WithMissing(missing), len(key) + len(value), nil
 }
 
 // Value returns the value of the column at pos for the row i of the batch,

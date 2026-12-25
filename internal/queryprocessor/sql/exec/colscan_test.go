@@ -968,6 +968,7 @@ func TestColumnarErrorPropagates(t *testing.T) {
 					semis:     nil,
 					wants:     nil,
 					lacksLate: nil,
+					kvOnly:    false,
 				}
 				if _, err := sc.columnar(&plan.Scan{Table: bind.Table{TableRef: catalog.TableRef{Def: tbl}}}, allowSized, true); !errors.Is(err, want) {
 					t.Errorf("columnar(allowSized=%v, needProjected=true) = %v, want %v", allowSized, err, want)
@@ -1015,6 +1016,7 @@ func TestTenantFoldRowReturnsErrorWithoutCachingFailure(t *testing.T) {
 		semis:     nil,
 		wants:     nil,
 		lacksLate: nil,
+		kvOnly:    false,
 	}
 	fold := sc.tenantFold(&plan.Scan{Table: bind.Table{TableRef: catalog.TableRef{Def: tbl, Name: "public.t"}, Scoped: true}}, &bind.Env{})
 

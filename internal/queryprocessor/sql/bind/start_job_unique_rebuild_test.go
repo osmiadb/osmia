@@ -88,12 +88,18 @@ func TestStartJobBindUniqueAndRebuildOps(t *testing.T) {
 		{"START JOB ALTER TABLE t REBUILD CONSTRAINT _pkey", reasons.InvalidRequest},
 		{"START JOB ALTER TABLE t REBUILD CONSTRAINT ck_b", reasons.InvalidRequest},
 		{"START JOB ALTER TABLE t ALTER COLUMN a SET DATA TYPE Nullable(STRING)", reasons.InvalidRequest},
-		{"START JOB ALTER TABLE t ADD COLUMN c INT64 AS (b + 1) STORED", reasons.Unimplemented},
-		{"START JOB ALTER TABLE t ADD LINK l (b) TO t ENFORCED", reasons.Unimplemented},
+		{"START JOB ALTER TABLE t ADD LINK l (b) TO t ENFORCED", reasons.InvalidRequest},
 	} {
 		if _, err := bindOne(tc.sql); reasonOf(err) != tc.want {
 			t.Errorf("%s = %v, want %v", tc.sql, err, tc.want.Reason())
 		}
+	}
+	st, err = bindOne("START JOB ALTER TABLE t ADD COLUMN c INT64 AS (b + 1) STORED")
+	if err != nil {
+		t.Fatalf("ADD COLUMN generated = %v, want nil", err)
+	}
+	if _, ok := st.(*DDLJobPlan).Op.(BackfillColumnJobOp); !ok {
+		t.Fatalf("ADD COLUMN generated op = %T, want BackfillColumnJobOp", st.(*DDLJobPlan).Op)
 	}
 
 	// Pending ADD CONSTRAINT UNIQUE blocks DROP CONSTRAINT with JOB_IN_PROGRESS.

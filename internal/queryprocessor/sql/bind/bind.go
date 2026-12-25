@@ -371,6 +371,9 @@ type Update struct {
 	// Generated holds the expression of each generated column, which reads
 	// the row after SET.
 	Generated []ColumnExpr
+	// WriteOnlyDefaults holds the DEFAULT of each StageWriteOnly column so
+	// UPDATE populates only rows that omit the column from their payload.
+	WriteOnlyDefaults []ColumnExpr
 	// AutoIncrement holds the AUTO_INCREMENT columns that SET writes.
 	AutoIncrement []AutoColumn
 	// Where is the condition of WHERE, or nil.

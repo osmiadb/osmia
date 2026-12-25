@@ -61,6 +61,11 @@ func (b ChunkBuilder) Truncation(old, def *catalog.Table) error {
 	return b.Builder.Truncation(old, def)
 }
 
+// RowRef returns the txn.Rows association for a backfill rewrite of rowKey in ct.
+func RowRef(ct *codec.Table, rowKey []byte) txn.Rows {
+	return &rows{t: ct, from: rowKey}
+}
+
 // WriteBackfillIndexRow writes the backfill entries of one scanned row for the
 // single-column bitmap index spec into tx. For a SHARED table row with
 // oldRowID == 0, it allocates a monotonic row ID via tx.TakeRowID, rewrites

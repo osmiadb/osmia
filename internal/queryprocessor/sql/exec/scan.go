@@ -35,6 +35,17 @@ type tableScanner struct {
 	semis     *semiPlanner
 	wants     map[*plan.Scan]scanWant
 	lacksLate map[*plan.Scan]bool
+	kvOnly    bool
+}
+
+func (sc *tableScanner) withKVOnly(on bool, fn func() error) error {
+	if !on {
+		return fn()
+	}
+	prev := sc.kvOnly
+	sc.kvOnly = true
+	defer func() { sc.kvOnly = prev }()
+	return fn()
 }
 
 // withWant sets the LIMIT row want for s while fn runs, and restores any

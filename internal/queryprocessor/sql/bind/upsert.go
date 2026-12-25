@@ -38,6 +38,9 @@ type ConflictUpdate struct {
 	Optional []opt.Val[OptionalID]
 	// AutoIncrement holds the AUTO_INCREMENT columns that SET writes.
 	AutoIncrement []AutoColumn
+	// WriteOnlyDefaults holds the DEFAULT of each StageWriteOnly column so
+	// DO UPDATE populates only rows that omit the column from their payload.
+	WriteOnlyDefaults []ColumnExpr
 	// Where is the condition of WHERE, or None.
 	Where opt.Val[EvalExpr]
 }
@@ -81,6 +84,9 @@ func (b dmlBinder) onConflict(c *syntax.OnConflict, t Table) (*OnConflict, error
 	}
 	u.Values = AsEvalSlice(values)
 	u.AutoIncrement = setAutoColumns(t, u.Targets)
+	if u.WriteOnlyDefaults, err = b.writeOnlyDefaults(t.row()); err != nil {
+		return nil, err
+	}
 	if c.Where != nil {
 		w, err := exprBinder(b).condition(c.Where, sc, "WHERE")
 		if err != nil {
@@ -114,7 +120,7 @@ func conflictKeys(names []*syntax.Ident, t Table) ([]catalog.Key, error) {
 	ids := make([]catalog.ColumnID, 0, len(names))
 	for _, n := range names {
 		pos, ok := def.ColumnIndexByName(n.Name)
-		if !ok {
+		if !ok || def.Columns[pos].Stage != catalog.StagePublic {
 			return nil, notFoundIdent(catalog.ObjectColumn, dberr.Qualified(t.NameIdent, dberr.IdentOf(n)))
 		}
 		id := def.Columns[pos].ID

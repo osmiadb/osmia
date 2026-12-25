@@ -119,7 +119,11 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	}
 	switch s.Action {
 	case syntax.AlterAddColumn:
-		err = b.addColumn(act, a)
+		var plan Statement
+		plan, err = b.addColumn(act, a)
+		if err == nil && plan != nil {
+			return plan, nil
+		}
 	case syntax.AlterDropColumn:
 		err = b.dropColumn(act, a)
 	case syntax.AlterRenameTable:
@@ -176,6 +180,9 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 		}
 		err = rebuildConstraint(act, a)
 	case syntax.AlterAddLink:
+		if b.s.ec.job {
+			return bindStartJobAddLink(b, act, a)
+		}
 		err = ddlBinder(b).addTableLink(a.def, act.Link, nil, a.full, map[uint64]int{}, a)
 	}
 	if err != nil {

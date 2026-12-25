@@ -89,6 +89,36 @@ func BuildRowKey(t *catalog.Table, kt keyspace.Tenant, pk []types.Value) ([]byte
 	return tablekey.TableRowKey(t.ID, kt, values)
 }
 
+// BuildUniqueSpan returns the span of entries of the unique constraint
+// constraintID of t for tenant kt whose columns hold vals.
+func BuildUniqueSpan(t *catalog.Table, constraintID catalog.ConstraintID, kt keyspace.Tenant, vals []types.Value) (keyspace.Span, error) {
+	ui := slices.IndexFunc(t.Uniques, func(u catalog.Unique) bool { return u.ID == constraintID })
+	if ui < 0 {
+		return keyspace.Span{}, fmt.Errorf("the table %d has no unique constraint with ID %d", t.ID, constraintID)
+	}
+	cols := t.Uniques[ui].Columns
+	if len(vals) != len(cols) {
+		return keyspace.Span{}, fmt.Errorf("encode a unique span of the constraint %d of the table %d: got %d values, want %d", constraintID, t.ID, len(vals), len(cols))
+	}
+	entryVals := make([]tablekey.EntryValue, len(vals))
+	for i, v := range vals {
+		if v.IsNull() {
+			entryVals[i] = tablekey.EntryNull(false)
+			continue
+		}
+		pos, ok := t.ColumnIndex(cols[i])
+		if !ok {
+			return keyspace.Span{}, fmt.Errorf("the unique constraint %d of the table %d references missing column %d", constraintID, t.ID, cols[i])
+		}
+		kv, err := KeyValue(t.Columns[pos].Type, v)
+		if err != nil {
+			return keyspace.Span{}, err
+		}
+		entryVals[i] = tablekey.EntryOf(kv, false)
+	}
+	return tablekey.UniqueEntryValuesSpan(t.ID, constraintID, kt, entryVals)
+}
+
 // KeyTenant returns the tenant part of the keys of the rows of t of the
 // tenant id: no tenant ID when t has no tenant column, and id otherwise. It
 // is the one place that gives the tenant part of a key, so the part agrees

@@ -199,14 +199,19 @@ func (d *tableDML) upsertRow(p *plan.Insert, t *codec.Table, u *upserted, row co
 	if err := assign(values, both, set.Targets, set.Values, used, env); err != nil {
 		return err
 	}
-	next, err := encodeRow(*t, values, p.Generated, env)
+	filledWO, err := fillWriteOnlyDefaults(values, t.Def, old, set.WriteOnlyDefaults, env)
+	if err != nil {
+		return err
+	}
+	omit := writeOnlyOmitted(t.Def, old)
+	next, err := encodeRowOmit(*t, values, p.Generated, omit, env)
 	if err != nil {
 		return err
 	}
 	if err := checkRow(p.Table, next.Values, env); err != nil {
 		return err
 	}
-	if sameStoredRow(old.Values, next.Values, len(t.Def.Columns)) {
+	if !filledWO && !hasMissingWriteOnlyGen(t.Def, old) && sameStoredRow(old.Values, next.Values, len(t.Def.Columns)) {
 		return u.add(p, old, n, upsertUnchanged)
 	}
 	var updateRaises pendingRaises

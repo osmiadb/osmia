@@ -220,8 +220,9 @@ func TestAddColumnKeepsTheRulesOfAColumn(t *testing.T) {
 
 // ADD COLUMN whose values the DB computes for each row runs in a job on a
 // table that existed: without START JOB it fails with INVALID_REQUEST, and
-// with it with UNIMPLEMENTED. On a table that the transaction created,
-// which has no rows, it applies at once, with the rules of CREATE TABLE.
+// with it binds to a DDLJobPlan with BackfillColumnJobOp. On a table that
+// the transaction created, which has no rows, it applies at once, with the
+// rules of CREATE TABLE.
 func TestAddColumnOfAValueForEachRowAppliesAtOnceOnlyOnANewTable(t *testing.T) {
 	s := newSchema(t, createItems, "CREATE TABLE tags (id INT64, label STRING, PRIMARY KEY (id))")
 	for _, sql := range []string{
@@ -232,8 +233,17 @@ func TestAddColumnOfAValueForEachRowAppliesAtOnceOnlyOnANewTable(t *testing.T) {
 	} {
 		_, err := s.alter(sql)
 		wantError(t, sql, err, reasons.InvalidRequest, nil)
-		_, err = s.alter("START JOB " + sql)
-		wantError(t, "START JOB "+sql, err, reasons.Unimplemented, nil)
+		st, err := bindAlter(t, "START JOB "+sql, s.tabs, s.tabs, s.tabs)
+		if err != nil {
+			t.Fatalf("START JOB %s: %v", sql, err)
+		}
+		jp, ok := st.(*DDLJobPlan)
+		if !ok {
+			t.Fatalf("START JOB %s: got %T, want *DDLJobPlan", sql, st)
+		}
+		if _, ok := jp.Op.(BackfillColumnJobOp); !ok {
+			t.Fatalf("START JOB %s: got op %T, want BackfillColumnJobOp", sql, jp.Op)
+		}
 		new := tables{"tags": s.tabs["tags"]}
 		if _, err := s.alterIn(sql, new); err != nil {
 			t.Errorf("%s on a new table: %v", sql, err)

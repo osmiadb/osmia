@@ -1,0 +1,195 @@
+package queryprocessor
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+)
+
+type backfillColumnMode uint8
+
+const (
+	backfillDefault backfillColumnMode = iota + 1
+	backfillGenerated
+	backfillAutoIncrement
+)
+
+type preparedColumnBackfill struct {
+	colID  catalog.ColumnID
+	colPos catalog.ColPos
+	mode   backfillColumnMode
+	expr   bind.EvalExpr
+}
+
+func prepareColumnBackfill(cat catalog.Reader, tbl *catalog.Table, tableName string, colID catalog.ColumnID) (preparedBackfill, error) {
+	pos, found := tbl.ColumnIndex(colID)
+	if !found {
+		return nil, fmt.Errorf("the table %d has no column with ID %d", tbl.ID, colID)
+	}
+	col := tbl.Columns[pos]
+	p := preparedColumnBackfill{colID: colID, colPos: pos}
+	switch {
+	case col.Default != nil:
+		expr, err := bind.CompileDefault(tbl, tableName, col)
+		if err != nil {
+			return nil, err
+		}
+		p.mode, p.expr = backfillDefault, expr
+	case col.Generated != nil:
+		expr, err := bind.CompileGenerated(cat, tbl, tableName, col)
+		if err != nil {
+			return nil, err
+		}
+		p.mode, p.expr = backfillGenerated, expr
+	case col.AutoIncrement:
+		p.mode = backfillAutoIncrement
+	default:
+		return nil, fmt.Errorf("the column %d of table %d has no DEFAULT, generated expression, or AUTO_INCREMENT", colID, tbl.ID)
+	}
+	return p, nil
+}
+
+func (p preparedColumnBackfill) applyRow(tx *txn.Tx, ct *codec.Table, rowKey, _ []byte, row codec.Row, _ keyspace.Tenant, _ []byte, _ dberr.Msg, env *bind.Env) (bool, int, error) {
+	if !row.IsMissing(p.colID) {
+		return false, 0, nil
+	}
+	values := slices.Clone(row.Values)
+	col := ct.Def.Columns[p.colPos]
+	var (
+		val types.Value
+		err error
+	)
+	switch p.mode {
+	case backfillDefault:
+		val, err = bind.EvalDefault(ct.NameIdent, col, p.expr, env.Now, env.IDs)
+	case backfillGenerated:
+		val, err = bind.EvalGenerated(ct.NameIdent, col, p.expr, values, env.Now, env.IDs)
+	case backfillAutoIncrement:
+		mk, cerr := rowwrite.Counter(*ct, col, values)
+		if cerr != nil {
+			return false, 0, cerr
+		}
+		limit := rowwrite.CounterLimit(col)
+		n, terr := tx.TakeNumber(mk, limit)
+		if terr != nil {
+			return false, 0, terr
+		}
+		if n == 0 {
+			return false, 0, rowwrite.CounterFull(*ct, col)
+		}
+		val = rowwrite.Number(col, n)
+	default:
+		return false, 0, fmt.Errorf("unknown column backfill mode %d", p.mode)
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	values[p.colPos] = val
+	encoded, err := codec.Encode(*ct, values)
+	if err != nil {
+		return false, 0, err
+	}
+	raw := encoded.Value()
+	if catalog.HasRowIDs(ct.Def) {
+		raw = codec.PrependRowID(raw, row.RowID())
+	}
+	if err := tx.PutRow(rowKey, raw, rowwrite.RowRef(ct, rowKey)); err != nil {
+		return false, 0, err
+	}
+	return true, len(rowKey) + len(raw), nil
+}
+
+var errLinkTargetFound = errors.New("link target row found")
+
+type preparedLinkValidation struct {
+	link        catalog.Link
+	cols        []catalog.ColPos
+	targetDef   *catalog.Table
+	targetIdent dberr.Ident
+}
+
+func prepareLinkValidation(cat catalog.Reader, tbl *catalog.Table, linkID ids.LinkID) (preparedBackfill, error) {
+	l, found := tbl.LinkByID(linkID)
+	if !found {
+		return nil, fmt.Errorf("the table %d has no link with ID %d", tbl.ID, linkID)
+	}
+	d, dfound, err := cat.Descriptor(l.TargetTable)
+	if err != nil {
+		return nil, err
+	}
+	targetDef, isTbl := d.(*catalog.Table)
+	if !dfound || !isTbl {
+		return nil, fmt.Errorf("target table %d for link %d on table %d not found", l.TargetTable, linkID, tbl.ID)
+	}
+	cols := make([]catalog.ColPos, len(l.Columns))
+	for i, cid := range l.Columns {
+		pos, ok := tbl.ColumnIndex(cid)
+		if !ok {
+			return nil, fmt.Errorf("link %d on table %d references missing column %d", linkID, tbl.ID, cid)
+		}
+		cols[i] = pos
+	}
+	return preparedLinkValidation{
+		link:        l,
+		cols:        cols,
+		targetDef:   targetDef,
+		targetIdent: dberr.Qualified(l.TargetSchemaIdent(), l.TargetNameIdent()),
+	}, nil
+}
+
+func (p preparedLinkValidation) applyRow(tx *txn.Tx, ct *codec.Table, _, _ []byte, row codec.Row, kt keyspace.Tenant, _ []byte, _ dberr.Msg, _ *bind.Env) (bool, int, error) {
+	vals := make([]types.Value, len(p.cols))
+	for i, pos := range p.cols {
+		v := row.Values[pos]
+		if v.IsNull() {
+			return false, 0, nil
+		}
+		vals[i] = v
+	}
+	targetKT := keyspace.NoTenant()
+	if p.targetDef.HasTenant() {
+		targetKT = kt
+	}
+	var found bool
+	if p.link.TargetUnique == 0 {
+		key, err := codec.BuildRowKey(p.targetDef, targetKT, vals)
+		if err != nil {
+			return false, 0, err
+		}
+		_, found, err = tx.Get(nil, key)
+		if err != nil {
+			return false, 0, err
+		}
+	} else {
+		span, err := codec.BuildUniqueSpan(p.targetDef, p.link.TargetUnique, targetKT, vals)
+		if err != nil {
+			return false, 0, err
+		}
+		err = tx.Scan(nil, span.Start, span.End, func(_, _ []byte) error {
+			found = true
+			return errLinkTargetFound
+		})
+		if err != nil && !errors.Is(err, errLinkTargetFound) {
+			return false, 0, err
+		}
+	}
+	if !found {
+		return false, 0, dberr.NewMsg(reasons.ReferenceViolation,
+			dberr.Sprintf("a row of the table %s has values of the link %s that match no row of the table %s", ct.NameIdent, dberr.IdentOf(p.link), p.targetIdent),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable),
+			dberr.FieldIdent(reasons.MetadataObjectName, ct.NameIdent),
+			dberr.FieldIdent(reasons.MetadataLink, dberr.IdentOf(p.link)))
+	}
+	return false, 0, nil
+}

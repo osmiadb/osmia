@@ -246,11 +246,12 @@ func (s *Stream) armWriteDeadlineLocked(label string, grace time.Duration) error
 	return nil
 }
 
-// Evict records err monotonically if no eviction or stop error is already set,
-// expires the stream read deadline immediately (and schedules a future write
-// deadline of EvictWriteGrace while inside Send) if the HTTP handler has not
-// returned, cancels the stream context outside Conns.mu, and returns any
-// deadline error.
+// Evict records err monotonically if no eviction or stop error is already set.
+// If the HTTP handler has not returned, it expires the stream read deadline
+// immediately (except for HTTP/1.x Watch and Clone server-streaming streams,
+// whose unary request body is already read) and schedules a future write
+// deadline of EvictWriteGrace while inside Send. It then cancels the stream
+// context outside Conns.mu and returns any deadline error.
 func (s *Stream) Evict(err error) error {
 	if err == nil {
 		return nil

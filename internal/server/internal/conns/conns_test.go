@@ -1814,6 +1814,8 @@ func TestEvictServerStreamingPreservesHTTP1KeepAlive(t *testing.T) {
 				var connCount atomic.Int32
 				evictCause := errors.New("evicted")
 				started := make(chan *Stream, 1)
+				release := make(chan struct{})
+				closeRelease := sync.OnceFunc(func() { close(release) })
 				mux := http.NewServeMux()
 				mux.HandleFunc("POST /stream", func(w http.ResponseWriter, r *http.Request) {
 					stCtx, st, _, derr := tc.attach(cs, r.Context(), errors.New("stop"))
@@ -1832,6 +1834,9 @@ func TestEvictServerStreamingPreservesHTTP1KeepAlive(t *testing.T) {
 					}
 					started <- st
 					<-stCtx.Done()
+					// Hold the handler open until the test waits for net/http's
+					// background read to observe any expired read deadline.
+					<-release
 					if !errors.Is(context.Cause(stCtx), evictCause) {
 						t.Errorf("stream cause = %v, want %v", context.Cause(stCtx), evictCause)
 					}
@@ -1863,17 +1868,28 @@ func TestEvictServerStreamingPreservesHTTP1KeepAlive(t *testing.T) {
 					},
 				}
 				ln := pipelistener.New()
-				served := make(chan error, 1)
-				go func() { served <- hs.Serve(ln) }()
-
 				tr := &http.Transport{
 					Protocols:   &h1,
 					DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.Dial(ctx) },
 				}
 				defer tr.CloseIdleConnections()
 
+				var wg sync.WaitGroup
+				defer wg.Wait()
+				served := make(chan error, 1)
+				wg.Go(func() { served <- hs.Serve(ln) })
+				defer func() {
+					if err := hs.Close(); err != nil {
+						t.Errorf("close server: %v", err)
+					}
+					if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+						t.Errorf("Serve = %v, want ErrServerClosed", err)
+					}
+				}()
+				defer closeRelease()
+
 				streamRes := make(chan connsResult, 1)
-				go func() {
+				wg.Go(func() {
 					req, err := http.NewRequest(http.MethodPost, "http://pipe/stream", http.NoBody)
 					if err != nil {
 						streamRes <- connsResult{err: err}
@@ -1890,33 +1906,29 @@ func TestEvictServerStreamingPreservesHTTP1KeepAlive(t *testing.T) {
 						err = errors.New(res.Status)
 					}
 					streamRes <- connsResult{body: string(body), err: err}
-				}()
+				})
 
 				st := <-started
 				synctest.Wait()
 				if err := st.Evict(evictCause); err != nil {
 					t.Fatalf("Evict: %v", err)
 				}
+				synctest.Wait()
+				closeRelease()
+
 				gotStream := <-streamRes
 				if gotStream.err != nil || gotStream.body != "watching\ndone\n" {
 					t.Fatalf("stream result = (%q, %v), want (%q, nil)", gotStream.body, gotStream.err, "watching\ndone\n")
 				}
 
 				checkRes := make(chan connsResult, 1)
-				go connsGet(tr, "/check", checkRes)
+				wg.Go(func() { connsGet(tr, "/check", checkRes) })
 				gotCheck := <-checkRes
 				if gotCheck.err != nil || gotCheck.body != "ok" {
 					t.Fatalf("follow-up HTTP/1.1 keep-alive GET /check = (%q, %v), want (%q, nil)", gotCheck.body, gotCheck.err, "ok")
 				}
 				if got := connCount.Load(); got != 1 {
 					t.Fatalf("accepted connections = %d, want 1 (follow-up request must reuse keep-alive conn)", got)
-				}
-
-				if err := hs.Close(); err != nil {
-					t.Errorf("close server: %v", err)
-				}
-				if err := <-served; !errors.Is(err, http.ErrServerClosed) {
-					t.Errorf("Serve = %v, want ErrServerClosed", err)
 				}
 			})
 		})

@@ -110,10 +110,9 @@ func findWatchRow(t *testing.T, cl *client, pred func(map[string]*osmiav1.Value)
 
 func assertWatchStartedBetween(t *testing.T, label string, row map[string]*osmiav1.Value, before, after time.Time) {
 	t.Helper()
-	const slack = time.Second
 	got := row["started_at"].GetTimestampValue().AsTime()
-	if got.Before(before.Add(-slack)) || got.After(after.Add(slack)) {
-		t.Fatalf("%s started_at = %s, want within [%s, %s]", label, got, before.Add(-slack), after.Add(slack))
+	if got.Before(before) || got.After(after) {
+		t.Fatalf("%s started_at = %s, want within [%s, %s]", label, got, before, after)
 	}
 }
 

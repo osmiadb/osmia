@@ -340,8 +340,13 @@ func (a *shardApplier) Apply(ticket logentry.Ticket, data []byte) error {
 			} else if catalogChanged || slices.ContainsFunc(e.Mutations, touchesJobOrControl) {
 				n.jobs.WakeMeta()
 			}
-		} else if catalogChanged {
-			n.jobs.WakeShard(sh.id, false)
+		} else {
+			if catalogChanged {
+				n.jobs.WakeShard(sh.id, false)
+			}
+			if slices.ContainsFunc(e.Mutations, touchesJobOrControl) {
+				n.jobs.WakeRetention(sh.id)
+			}
 		}
 	}
 	n.hooks.onAfterApply(lsn)

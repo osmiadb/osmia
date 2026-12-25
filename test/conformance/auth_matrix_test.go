@@ -915,7 +915,7 @@ var authMatrixViews = systemviews.NewTable(systemviews.Cases[authMatrixViewSpec]
 	Outbox:           authMatrixViewSpec{built: true, category: "3B", mode3: true},
 	Schedules:        authMatrixViewSpec{built: true, category: "1A", mode2: true},
 	ScheduleStats:    authMatrixViewSpec{built: true, category: "2", mode2: true},
-	Jobs:             authMatrixViewSpec{built: false, category: "4", mode1: true, mode2: true, mode3: true},
+	Jobs:             authMatrixViewSpec{built: true, category: "4", mode1: true, mode2: true, mode3: true},
 	Queries:          authMatrixViewSpec{built: true, category: "2", mode2: true},
 	Watches:          authMatrixViewSpec{built: true, category: "2", mode2: true},
 	StatementStats:   authMatrixViewSpec{built: true, category: "2", mode2: true},
@@ -1557,6 +1557,7 @@ func TestAuthPrivilegeMatrixSystemViewsTN3(t *testing.T) {
 		"GRANT SELECT ON TABLE system.queue_tenants TO %s",
 		"GRANT SELECT ON TABLE system.consumer_tenants TO %s",
 		"GRANT SELECT ON TABLE system.auto_increments TO %s",
+		"GRANT SELECT ON TABLE system.jobs TO %s",
 	)
 	tenRole := e.newRoleClient(t, "ten",
 		"GRANT ANY TENANT ON TENANT TYPE tk_string TO %s",
@@ -1565,6 +1566,7 @@ func TestAuthPrivilegeMatrixSystemViewsTN3(t *testing.T) {
 		"GRANT SELECT ON TABLE system.queue_tenants TO %s",
 		"GRANT SELECT ON TABLE system.consumer_tenants TO %s",
 		"GRANT SELECT ON TABLE system.auto_increments TO %s",
+		"GRANT SELECT ON TABLE system.jobs TO %s",
 	)
 
 	allViews := systemviews.All()
@@ -1612,8 +1614,8 @@ func TestAuthPrivilegeMatrixSystemViewsTN3(t *testing.T) {
 			}
 		})
 	}
-	if builtCount != 33 {
-		t.Errorf("authMatrixViews reports %d built views, want 33", builtCount)
+	if builtCount != 34 {
+		t.Errorf("authMatrixViews reports %d built views, want 34", builtCount)
 	}
 }
 

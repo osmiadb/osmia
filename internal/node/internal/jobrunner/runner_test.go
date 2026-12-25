@@ -224,6 +224,12 @@ func (f *fakeHarness) runner(t *testing.T, v *clock.Virtual) (*Runner, Config) {
 			}
 			return queryprocessor.ChunkAdvanced{ProcessedRows: 1, Done: true}, nil
 		},
+		ReadShardJobSnapshot: func(_ context.Context, sid ids.ShardID) (queryprocessor.JobShardSnapshot, error) {
+			return queryprocessor.JobShardSnapshot{Counts: queryprocessor.JobShardCounts{ShardID: sid}}, nil
+		},
+		DeleteShardJobs: func(context.Context, ids.ShardID, []ids.JobID) (int, bool, error) {
+			return 0, false, nil
+		},
 	}
 	t.Cleanup(func() {
 		if err := r.Close(); err != nil {
@@ -483,7 +489,7 @@ func TestShardWorkerInvertedTableJobRoundRobin(t *testing.T) {
 	}
 
 	r, cfg := f.runner(t, v)
-	r.Start(cfg)
+	bind(r, cfg)
 	// Run a few steps directly without starving either task.
 	var picked []ids.JobID
 	for range 4 {

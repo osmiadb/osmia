@@ -23,6 +23,15 @@
 //     kept.
 //   - A chunk that fails with an unclassified error is reported, and the worker
 //     moves to the next job.
+//   - Finished job records (0x06) are evicted per shard (Meta, Global, and
+//     each Tenant Shard) once leader wall-clock age exceeds 14 days or total
+//     finished record bytes exceed 128 MiB (oldest FinishedAt first). Unfinished
+//     records (RUNNING, PAUSED, non-terminal DML FAILED) are never evicted.
+//     Retention respects ControlState.BackgroundPaused silent quiescence and
+//     shard leadership, and continues deleting under DISK_FULL to reclaim space.
+//   - Retention uses monotonic time (background.Next.After) solely for loop
+//     pacing and uses leader wall clock against FinishedAt for the 14-day age
+//     check.
 //   - AwaitStopBarrier coordinates with chunkTracker in three steps: cancel
 //     and wait for every active chunk that its target names, call SyncAllTo at
 //     commitLSN so every Data Shard observes the committed state, and cancel
@@ -44,6 +53,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/jobfmt"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -84,7 +94,9 @@ type Config struct {
 	ExecuteAddIndexChunk func(ctx context.Context, shardID ids.ShardID, task queryprocessor.PendingAddIndexTask, owner jobfmt.JobOwner, maxRows int, useAlone bool) (queryprocessor.ChunkOutcome, error)
 	// ReportChunkError records an error of ExecuteAddIndexChunk that the
 	// worker retries.
-	ReportChunkError func(ctx context.Context, shardID ids.ShardID, jobID ids.JobID, err error)
+	ReportChunkError     func(ctx context.Context, shardID ids.ShardID, jobID ids.JobID, err error)
+	ReadShardJobSnapshot func(ctx context.Context, shardID ids.ShardID) (queryprocessor.JobShardSnapshot, error)
+	DeleteShardJobs      func(ctx context.Context, shardID ids.ShardID, jobIDs []ids.JobID) (deleted int, backgroundOff bool, err error)
 }
 
 type taskCursor struct {
@@ -95,6 +107,7 @@ type taskCursor struct {
 type shardWorker struct {
 	shardID     ids.ShardID
 	task        atomic.Pointer[background.Task]
+	retention   *retentionWorker
 	sweepNeeded atomic.Bool
 
 	mu                sync.Mutex
@@ -104,21 +117,24 @@ type shardWorker struct {
 	consecutiveYields int
 }
 
-// Runner owns the Meta DDL stage driver and the per-shard single-worker
-// round-robin backfill tasks.
+// Runner owns the Meta DDL stage driver, per-shard single-worker round-robin
+// backfill tasks, and per-shard finished-job retention tasks and metric cache.
 type Runner struct {
 	executor      *background.Executor
 	dataShardIDs  []ids.ShardID
 	stopOnFailure func(error)
 	cfg           atomic.Pointer[Config]
 	metaTask      atomic.Pointer[background.Task]
+	metaRetention *retentionWorker
 	workers       []*shardWorker
 	byID          map[ids.ShardID]*shardWorker
 	chunks        chunkTracker
+	policy        retentionPolicy
 }
 
 // New constructs a Runner shell without registering background tasks.
-// WakeMeta, WakeShard, WakeAll, and Close are safe no-ops before Start.
+// WakeMeta, WakeShard, WakeRetention, WakeAll, and Close are safe no-ops
+// before Start.
 func New(executor *background.Executor, dataShardIDs []ids.ShardID, stopOnFailure func(error)) *Runner {
 	idsCopy := slices.Clone(dataShardIDs)
 	workers := make([]*shardWorker, len(idsCopy))
@@ -126,6 +142,7 @@ func New(executor *background.Executor, dataShardIDs []ids.ShardID, stopOnFailur
 	for i, sid := range idsCopy {
 		w := &shardWorker{
 			shardID:         sid,
+			retention:       newRetentionWorker(sid),
 			chunkSizes:      map[ids.JobID]int{},
 			singleConflicts: map[ids.JobID]int{},
 		}
@@ -137,37 +154,49 @@ func New(executor *background.Executor, dataShardIDs []ids.ShardID, stopOnFailur
 		executor:      executor,
 		dataShardIDs:  idsCopy,
 		stopOnFailure: stopOnFailure,
+		metaRetention: newRetentionWorker(shardmap.MetaID),
 		workers:       workers,
 		byID:          byID,
+		policy:        defaultRetentionPolicy(),
 	}
 }
 
-// Start binds cfg, registers the Meta DDL stage driver and per-shard backfill
-// tasks, and wakes them for initial discovery and orphan cleanup.
+// Start binds cfg, registers the Meta DDL stage driver, per-shard backfill
+// tasks, and per-shard retention tasks, and wakes them for initial discovery
+// and cleanup.
 func (r *Runner) Start(cfg Config) {
 	r.cfg.Store(&cfg)
 	r.metaTask.Store(r.executor.Register("job ddl coordinator", background.Autonomous, r.metaStep, r.stopOnFailure))
+	r.metaRetention.task.Store(r.executor.Register("job retention "+string(r.metaRetention.shardID), background.Maintenance, func(ctx context.Context) (background.Next, error) {
+		return r.retentionStep(ctx, r.metaRetention)
+	}, r.stopOnFailure))
 	for _, w := range r.workers {
 		w.task.Store(r.executor.Register("job worker "+string(w.shardID), background.Autonomous, func(ctx context.Context) (background.Next, error) {
 			return r.shardStep(ctx, w)
+		}, r.stopOnFailure))
+		w.retention.task.Store(r.executor.Register("job retention "+string(w.shardID), background.Maintenance, func(ctx context.Context) (background.Next, error) {
+			return r.retentionStep(ctx, w.retention)
 		}, r.stopOnFailure))
 	}
 	r.WakeAll()
 }
 
-// WakeMeta wakes the Meta DDL stage driver.
+// WakeMeta wakes the Meta DDL stage driver and invalidates/wakes Meta's
+// retention task and job metrics cache.
 func (r *Runner) WakeMeta() {
 	if r == nil {
 		return
 	}
+	r.metaRetention.invalidate()
 	if t := r.metaTask.Load(); t != nil {
 		t.Wake()
 	}
 }
 
-// WakeShard wakes the backfill worker of shardID (or the Meta stage driver if
-// shardID is not a Data Shard). When sweepOrphans is true, the worker sweeps
-// orphan 0x27 progress keys before processing backfill chunks.
+// WakeShard wakes the backfill worker and retention task of shardID (or the
+// Meta stage driver if shardID is not a Data Shard). When sweepOrphans is
+// true, the worker sweeps orphan 0x27 progress keys before processing backfill
+// chunks.
 func (r *Runner) WakeShard(shardID ids.ShardID, sweepOrphans bool) {
 	if r == nil {
 		return
@@ -179,44 +208,59 @@ func (r *Runner) WakeShard(shardID ids.ShardID, sweepOrphans bool) {
 	}
 	if sweepOrphans {
 		w.sweepNeeded.Store(true)
+		w.retention.invalidate()
 	}
 	if t := w.task.Load(); t != nil {
 		t.Wake()
 	}
 }
 
-// WakeAll wakes the Meta stage driver and every Data Shard worker.
+// WakeRetention invalidates shardID's cached job metrics and wakes its
+// finished-job retention task.
+func (r *Runner) WakeRetention(shardID ids.ShardID) {
+	if r == nil {
+		return
+	}
+	if rw := r.retentionFor(shardID); rw != nil {
+		rw.invalidate()
+	}
+}
+
+// WakeAll wakes the Meta stage driver, every Data Shard worker, and every
+// shard retention task.
 func (r *Runner) WakeAll() {
 	if r == nil {
 		return
 	}
 	r.WakeMeta()
 	for _, w := range r.workers {
+		w.retention.invalidate()
 		if t := w.task.Load(); t != nil {
 			t.Wake()
 		}
 	}
 }
 
-// Close stops the Meta stage driver and every Data Shard worker.
+// Close stops the Meta stage driver, every Data Shard worker, and every shard
+// retention task.
 func (r *Runner) Close() error {
 	if r == nil {
 		return nil
 	}
 	var err error
-	if t := r.metaTask.Load(); t != nil {
+	closeTask := func(t *background.Task) {
+		if t == nil {
+			return
+		}
 		if terr := t.Close(); terr != nil && !errors.Is(terr, context.Canceled) {
 			err = errors.Join(err, terr)
 		}
 	}
+	closeTask(r.metaTask.Load())
+	closeTask(r.metaRetention.task.Load())
 	for _, w := range r.workers {
-		t := w.task.Load()
-		if t == nil {
-			continue
-		}
-		if terr := t.Close(); terr != nil && !errors.Is(terr, context.Canceled) {
-			err = errors.Join(err, terr)
-		}
+		closeTask(w.task.Load())
+		closeTask(w.retention.task.Load())
 	}
 	return err
 }

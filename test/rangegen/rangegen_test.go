@@ -707,6 +707,10 @@ func (directExecLeader) SystemShardLookup(context.Context, tenant.Key, catalog.S
 	return nil
 }
 
+func (directExecLeader) SystemJobsLookup(context.Context, tenant.Key, catalog.Scan) sysview.JobsLookupFunc {
+	return nil
+}
+
 // --- Value & Metadata Conversion Helpers ---
 
 type sink struct {

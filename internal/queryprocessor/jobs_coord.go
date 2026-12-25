@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"time"
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -772,4 +773,167 @@ func truncateUTF8(s string, maxBytes int) string {
 		maxBytes--
 	}
 	return s[:maxBytes]
+}
+
+// FinishedJobInfo carries the metadata needed to evaluate finished-job
+// retention for one terminal 0x06 job record.
+type FinishedJobInfo struct {
+	ID         ids.JobID
+	FinishedAt ids.EpochMicros
+	Bytes      int64
+}
+
+// JobShardCounts holds per-state job counts and total encoded 0x06 record
+// bytes (key + value) for one shard.
+type JobShardCounts struct {
+	ShardID     ids.ShardID
+	Running     uint64
+	Paused      uint64
+	Succeeded   uint64
+	Failed      uint64
+	Killed      uint64
+	RecordBytes uint64
+}
+
+// JobShardSnapshot bundles a shard's job counts, terminal records, and the
+// shard leader wall-clock timestamp observed alongside them.
+type JobShardSnapshot struct {
+	Counts    JobShardCounts
+	Finished  []FinishedJobInfo
+	LeaderNow ids.EpochMicros
+}
+
+// ReadShardJobSnapshot reads all persisted 0x06 job records on shardID from
+// locally applied state without opening a foreground snapshot, pairing them
+// with the shard leader's current wall-clock timestamp.
+func (c *JobCoordinator) ReadShardJobSnapshot(_ context.Context, shardID ids.ShardID) (JobShardSnapshot, error) {
+	p, ok := c.processorFor(shardID)
+	if !ok {
+		return JobShardSnapshot{}, dberr.New(reasons.LeaderUnavailable, "the shard leader is unavailable")
+	}
+	v, err := p.storage.View()
+	if err != nil {
+		return JobShardSnapshot{}, snapshots.StateStopped()
+	}
+	snap := JobShardSnapshot{
+		Counts:    JobShardCounts{ShardID: shardID},
+		LeaderNow: ids.EpochMicrosOf(p.adj.LeaderTime().Truncate(time.Microsecond)),
+	}
+	scanErr := v.Scan(keys.Job.Tag(), keys.Job.End(), func(key, value []byte) error {
+		rec, derr := jobfmt.DecodeJobRecord(value)
+		if derr != nil {
+			return derr
+		}
+		sz := int64(len(key) + len(value))
+		snap.Counts.RecordBytes += uint64(sz)
+		switch rec.State() {
+		case jobfmt.JobStateRunning:
+			snap.Counts.Running++
+		case jobfmt.JobStatePaused:
+			snap.Counts.Paused++
+		case jobfmt.JobStateSucceeded:
+			snap.Counts.Succeeded++
+		case jobfmt.JobStateFailed:
+			snap.Counts.Failed++
+		case jobfmt.JobStateKilled:
+			snap.Counts.Killed++
+		}
+		if fin, isFinished := finishedAtOf(rec); isFinished {
+			snap.Finished = append(snap.Finished, FinishedJobInfo{
+				ID:         rec.ID,
+				FinishedAt: fin,
+				Bytes:      sz,
+			})
+		}
+		return nil
+	})
+	if cerr := v.Close(); cerr != nil {
+		return JobShardSnapshot{}, errors.Join(scanErr, cerr)
+	}
+	if scanErr != nil {
+		return JobShardSnapshot{}, scanErr
+	}
+	return snap, nil
+}
+
+func finishedAtOf(rec jobfmt.JobRecord) (ids.EpochMicros, bool) {
+	if rec.Spec == nil || !rec.State().IsTerminal(rec.Spec.Kind()) {
+		return 0, false
+	}
+	switch st := rec.Status.(type) {
+	case jobfmt.StatusSucceeded:
+		return st.FinishedAt, true
+	case jobfmt.StatusKilled:
+		return st.FinishedAt, true
+	case jobfmt.StatusFailed:
+		return st.FinishedAt.Get()
+	case jobfmt.StatusRunning, jobfmt.StatusPaused, nil:
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+// DeleteShardJobs transactionally deletes terminal 0x06 job records named by
+// jobIDs on shardID. It skips records that are missing or no longer terminal,
+// quiesces silently when ControlState.BackgroundPaused is true, and commits
+// with DiskFullAllowInternal because deletions reclaim space.
+func (c *JobCoordinator) DeleteShardJobs(ctx context.Context, shardID ids.ShardID, jobIDs []ids.JobID) (deleted int, backgroundOff bool, err error) {
+	if len(jobIDs) == 0 {
+		return 0, false, nil
+	}
+	p, ok := c.processorFor(shardID)
+	if !ok {
+		return 0, false, dberr.New(reasons.LeaderUnavailable, "the shard leader is unavailable")
+	}
+	var seen logentry.LSN
+	for {
+		paused, perr := c.IsBackgroundPaused(ctx)
+		if perr != nil {
+			return 0, false, perr
+		}
+		if paused {
+			return 0, true, nil
+		}
+		s, serr := p.sharedRefs.TenantSnapshot(ctx, tenant.Key{}, seen)
+		if serr != nil {
+			return 0, false, serr
+		}
+		tx := p.newTxWithShared(s, nil, newRequest(ctx, tenant.Key{}))
+		if shardID == shardmap.MetaID {
+			ctrl, cerr := catalog.Get(func(k []byte) ([]byte, bool, error) { return tx.Get(nil, k) }).ControlState()
+			if cerr != nil {
+				return 0, false, abort(tx, cerr)
+			}
+			if ctrl.BackgroundPaused {
+				return 0, true, tx.Close()
+			}
+		}
+		var n int
+		for _, jid := range jobIDs {
+			rec, found, rerr := readMetaJobInTx(tx, jid)
+			if rerr != nil {
+				return 0, false, abort(tx, rerr)
+			}
+			if !found || rec.Spec == nil || !rec.State().IsTerminal(rec.Spec.Kind()) {
+				continue
+			}
+			if derr := tx.Delete(keyspace.JobKey(jid)); derr != nil {
+				return 0, false, abort(tx, derr)
+			}
+			n++
+		}
+		if n == 0 {
+			return 0, false, tx.Close()
+		}
+		_, cerr := p.commitCatalog(ctx, tx, p.adj.Commit, commitrequest.DiskFullAllowInternal, nil)
+		if cf, isConflict := errors.AsType[conflictError](cerr); isConflict && ctx.Err() == nil {
+			seen = max(seen, cf.last)
+			continue
+		}
+		if cerr != nil {
+			return 0, false, cerr
+		}
+		return n, false, nil
+	}
 }

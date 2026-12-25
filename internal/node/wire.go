@@ -431,6 +431,7 @@ func startNode(cl clusterLog, pool *kv.Pool, memory *memlimit.Budget, colCache *
 		metrics.ObserveWatches(o.Metrics, n.watches.MetricsSnapshot)
 		metrics.ObserveStatementStats(o.Metrics, n.stats.Metrics)
 		metrics.ObserveTenantStats(o.Metrics, n.stats.TenantMetrics)
+		metrics.ObserveJobs(o.Metrics, func() ([]metrics.JobShardStats, error) { return jobMetrics(n) })
 		registerFree := !o.InMemory && n.diskMon.FreeBytes().IsSome()
 		if err := o.Metrics.ObserveDisk(registerFree, func() metrics.Disk {
 			sn := n.diskMon.Snapshot()

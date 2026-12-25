@@ -314,6 +314,10 @@ func (l *pageTestLeader) SystemShardLookup(context.Context, tenant.Key, catalog.
 	return nil
 }
 
+func (l *pageTestLeader) SystemJobsLookup(context.Context, tenant.Key, catalog.Scan) sysview.JobsLookupFunc {
+	return nil
+}
+
 type pageStreamSink struct {
 	rows [][]types.Value
 	next string

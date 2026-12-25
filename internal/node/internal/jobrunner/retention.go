@@ -1,0 +1,275 @@
+package jobrunner
+
+import (
+	"cmp"
+	"context"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+)
+
+const (
+	// DefaultRetentionMaxAge is the maximum wall-clock duration finished job
+	// records (0x06) are kept after FinishedAt.
+	DefaultRetentionMaxAge = 14 * 24 * time.Hour
+	// DefaultRetentionMaxBytes is the maximum encoded key+value bytes of
+	// finished job records (0x06) retained per shard.
+	DefaultRetentionMaxBytes = int64(128 << 20)
+	// DefaultRetentionMaxDelete bounds the number of finished job records
+	// deleted in a single retention transaction.
+	DefaultRetentionMaxDelete = 1024
+
+	retentionMinWait = time.Second
+	retentionMaxWait = time.Hour
+)
+
+type retentionPolicy struct {
+	maxAge    time.Duration
+	maxBytes  int64
+	maxDelete int
+}
+
+func defaultRetentionPolicy() retentionPolicy {
+	return retentionPolicy{
+		maxAge:    DefaultRetentionMaxAge,
+		maxBytes:  DefaultRetentionMaxBytes,
+		maxDelete: DefaultRetentionMaxDelete,
+	}
+}
+
+// RetentionPlan holds the eviction decisions produced by PlanRetention.
+type RetentionPlan struct {
+	Evict           []ids.JobID
+	More            bool
+	OldestRemaining opt.Val[ids.EpochMicros]
+}
+
+// PlanRetention selects finished job records for eviction using leaderNow (wall
+// clock) against each record's FinishedAt: every record strictly older than
+// maxAge is evicted first, then remaining records are evicted in ascending
+// (FinishedAt, ID) order until total finished bytes are at or below maxBytes.
+// At most maxDelete IDs are returned in Evict; More reports whether additional
+// evictions remain.
+func PlanRetention(finished []queryprocessor.FinishedJobInfo, leaderNow ids.EpochMicros, maxAge time.Duration, maxBytes int64, maxDelete int) RetentionPlan {
+	if len(finished) == 0 {
+		return RetentionPlan{}
+	}
+	sorted := slices.Clone(finished)
+	slices.SortFunc(sorted, func(a, b queryprocessor.FinishedJobInfo) int {
+		if c := cmp.Compare(a.FinishedAt, b.FinishedAt); c != 0 {
+			return c
+		}
+		return a.ID.Compare(b.ID)
+	})
+	cutoff := ids.EpochMicrosOf(time.UnixMicro(int64(leaderNow)).Add(-maxAge))
+	var totalBytes int64
+	for _, r := range sorted {
+		totalBytes += r.Bytes
+	}
+	var evict []ids.JobID
+	oldest := opt.None[ids.EpochMicros]()
+	for _, r := range sorted {
+		expired := r.FinishedAt < cutoff
+		overCap := totalBytes > maxBytes
+		if expired || overCap {
+			evict = append(evict, r.ID)
+			totalBytes -= r.Bytes
+			continue
+		}
+		if !oldest.IsSome() {
+			oldest = opt.Some(r.FinishedAt)
+		}
+	}
+	if maxDelete > 0 && len(evict) > maxDelete {
+		return RetentionPlan{
+			Evict:           evict[:maxDelete],
+			More:            true,
+			OldestRemaining: oldest,
+		}
+	}
+	return RetentionPlan{
+		Evict:           evict,
+		More:            false,
+		OldestRemaining: oldest,
+	}
+}
+
+type retentionWorker struct {
+	shardID  ids.ShardID
+	task     atomic.Pointer[background.Task]
+	dirtyGen atomic.Uint64
+
+	mu           sync.Mutex
+	metricsValid bool
+	cachedGen    uint64
+	metrics      queryprocessor.JobShardCounts
+}
+
+func newRetentionWorker(shardID ids.ShardID) *retentionWorker {
+	return &retentionWorker{shardID: shardID}
+}
+
+func (rw *retentionWorker) invalidate() {
+	rw.dirtyGen.Add(1)
+	if t := rw.task.Load(); t != nil {
+		t.Wake()
+	}
+}
+
+func (rw *retentionWorker) clearMetrics() {
+	rw.mu.Lock()
+	rw.metricsValid = false
+	rw.metrics = queryprocessor.JobShardCounts{}
+	rw.mu.Unlock()
+}
+
+func (rw *retentionWorker) storeMetrics(gen uint64, counts queryprocessor.JobShardCounts) {
+	rw.mu.Lock()
+	if rw.dirtyGen.Load() == gen && (!rw.metricsValid || gen >= rw.cachedGen) {
+		rw.metrics = counts
+		rw.metricsValid = true
+		rw.cachedGen = gen
+	}
+	rw.mu.Unlock()
+}
+
+func (rw *retentionWorker) cachedIfFresh() (queryprocessor.JobShardCounts, bool) {
+	gen := rw.dirtyGen.Load()
+	rw.mu.Lock()
+	defer rw.mu.Unlock()
+	if !rw.metricsValid || rw.cachedGen != gen {
+		return queryprocessor.JobShardCounts{}, false
+	}
+	return rw.metrics, true
+}
+
+func (r *Runner) retentionFor(shardID ids.ShardID) *retentionWorker {
+	if shardID == shardmap.MetaID {
+		return r.metaRetention
+	}
+	if w, ok := r.byID[shardID]; ok {
+		return w.retention
+	}
+	return nil
+}
+
+func (r *Runner) isLeading(cfg *Config, shardID ids.ShardID) bool {
+	if shardID == shardmap.MetaID {
+		return cfg.MetaLeading()
+	}
+	return cfg.ShardLeading(shardID)
+}
+
+func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (background.Next, error) {
+	cfg := r.cfg.Load()
+	if cfg == nil || !r.isLeading(cfg, rw.shardID) {
+		rw.clearMetrics()
+		return background.Next{}, nil
+	}
+	paused, err := cfg.IsBackgroundPaused(ctx)
+	if err != nil {
+		if isLeaderLost(err) {
+			rw.clearMetrics()
+			return background.Next{}, nil
+		}
+		return background.Next{After: retryInterval}, nil
+	}
+	if paused {
+		return background.Next{}, nil
+	}
+	gen := rw.dirtyGen.Load()
+	snap, err := cfg.ReadShardJobSnapshot(ctx, rw.shardID)
+	if err != nil {
+		if isLeaderLost(err) {
+			rw.clearMetrics()
+			return background.Next{}, nil
+		}
+		return background.Next{After: retryInterval}, nil
+	}
+	rw.storeMetrics(gen, snap.Counts)
+
+	plan := PlanRetention(snap.Finished, snap.LeaderNow, r.policy.maxAge, r.policy.maxBytes, r.policy.maxDelete)
+	if len(plan.Evict) > 0 {
+		deleted, bgOff, derr := cfg.DeleteShardJobs(ctx, rw.shardID, plan.Evict)
+		if derr != nil {
+			rw.dirtyGen.Add(1)
+			if isLeaderLost(derr) {
+				rw.clearMetrics()
+				return background.Next{}, nil
+			}
+			return background.Next{After: retryInterval}, nil
+		}
+		if bgOff {
+			return background.Next{}, nil
+		}
+		if deleted > 0 {
+			rw.dirtyGen.Add(1)
+			return background.Next{More: true}, nil
+		}
+		if plan.More {
+			return background.Next{More: true}, nil
+		}
+	}
+	return nextRetentionWait(plan, snap.LeaderNow, r.policy.maxAge), nil
+}
+
+func nextRetentionWait(plan RetentionPlan, leaderNow ids.EpochMicros, maxAge time.Duration) background.Next {
+	oldest, ok := plan.OldestRemaining.Get()
+	if !ok {
+		return background.Next{}
+	}
+	expiresAt := time.UnixMicro(int64(oldest)).Add(maxAge).Add(time.Microsecond)
+	wait := expiresAt.Sub(time.UnixMicro(int64(leaderNow)))
+	return background.Next{After: min(max(wait, retentionMinWait), retentionMaxWait)}
+}
+
+// JobMetrics returns osmia_jobs and osmia_job_records_bytes values for every
+// shard currently led by this node. Non-led shards are omitted.
+func (r *Runner) JobMetrics() ([]queryprocessor.JobShardCounts, error) {
+	if r == nil {
+		return nil, nil
+	}
+	cfg := r.cfg.Load()
+	if cfg == nil {
+		return nil, nil
+	}
+	out := make([]queryprocessor.JobShardCounts, 0, 1+len(r.workers))
+	collect := func(rw *retentionWorker) error {
+		if !r.isLeading(cfg, rw.shardID) {
+			rw.clearMetrics()
+			return nil
+		}
+		if counts, ok := rw.cachedIfFresh(); ok {
+			out = append(out, counts)
+			return nil
+		}
+		gen := rw.dirtyGen.Load()
+		snap, err := cfg.ReadShardJobSnapshot(context.Background(), rw.shardID)
+		if err != nil {
+			if isLeaderLost(err) {
+				rw.clearMetrics()
+				return nil
+			}
+			return err
+		}
+		rw.storeMetrics(gen, snap.Counts)
+		out = append(out, snap.Counts)
+		return nil
+	}
+	if err := collect(r.metaRetention); err != nil {
+		return nil, err
+	}
+	for _, w := range r.workers {
+		if err := collect(w.retention); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}

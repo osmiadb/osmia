@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node/internal/jobrunner"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -47,7 +48,32 @@ func jobRunnerConfig(n *Node, metaProc *queryprocessor.Processor) jobrunner.Conf
 		UpdateJobProgress:        coord.UpdateJobProgress,
 		ExecuteAddIndexChunk:     coord.ExecuteAddIndexChunk,
 		ReportChunkError:         reportChunkError(n.o.Logger),
+		ReadShardJobSnapshot:     coord.ReadShardJobSnapshot,
+		DeleteShardJobs:          coord.DeleteShardJobs,
 	}
+}
+
+func jobMetrics(n *Node) ([]metrics.JobShardStats, error) {
+	if n.jobs == nil {
+		return nil, nil
+	}
+	counts, err := n.jobs.JobMetrics()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]metrics.JobShardStats, len(counts))
+	for i, c := range counts {
+		out[i] = metrics.JobShardStats{
+			ShardID:     c.ShardID,
+			Running:     c.Running,
+			Paused:      c.Paused,
+			Succeeded:   c.Succeeded,
+			Failed:      c.Failed,
+			Killed:      c.Killed,
+			RecordBytes: c.RecordBytes,
+		}
+	}
+	return out, nil
 }
 
 // reportChunkError returns the report of a backfill chunk that failed and runs

@@ -42,6 +42,7 @@ var sqlComponents = map[string]Component{
 			"queryprocessor/catalog",
 			"queryprocessor/account",
 			"queryprocessor/types",
+			"format/jobfmt",
 			"format/keyspace",
 			"format/keyspace/consumerkey",
 			"format/keyspace/outboxkey",

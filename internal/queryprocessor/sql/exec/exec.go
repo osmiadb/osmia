@@ -302,8 +302,11 @@ type Leader interface {
 	// whose reads of the local state go through localLook, or nil when the
 	// views read the local state alone. SystemShardLookup returns the read
 	// of the keys of each shard with the ID of the shard, in the same way.
+	// SystemJobsLookup returns the read of job records selected by the
+	// QueryMode of system.jobs.
 	SystemLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc
 	SystemShardLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc
+	SystemJobsLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.JobsLookupFunc
 }
 
 // Result is the result of one statement: its counts, and the rows that it

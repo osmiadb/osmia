@@ -96,6 +96,9 @@ type Registry struct {
 	// tenantStats gives the leader-only values of
 	// osmia_tenant_stats_period_tenants and osmia_tenant_stats_bytes.
 	tenantStats atomic.Pointer[func() []TenantStats]
+	// jobs gives the leader-only values of osmia_jobs and
+	// osmia_job_records_bytes.
+	jobs atomic.Pointer[func() ([]JobShardStats, error)]
 }
 
 // catalogObserver gives the values of the gauges of the catalog: versions
@@ -247,6 +250,9 @@ func NewRegistry(logWriteFailures func() uint64, memoryLimit int64) (*Registry, 
 		return nil, err
 	}
 	if err := registerTenantStats(r); err != nil {
+		return nil, err
+	}
+	if err := registerJobs(r); err != nil {
 		return nil, err
 	}
 	if err := registerProcess(r.reg); err != nil {

@@ -25,6 +25,7 @@ func (r *run) systemView(n *plan.SystemView, _ *bind.Env, _ []types.Value, out e
 		Catalog: r.tx.Catalog(), Look: r.tx.LookupRange, Mode: n.Mode, Tenant: tn, Acct: r.acct, Server: r.lead.Server(), Now: r.tx.Time(),
 		SystemLookup:      r.lead.SystemLookup(ctx, tn, r.tx.LookupRange),
 		SystemShardLookup: r.lead.SystemShardLookup(ctx, tn, r.tx.LookupRange),
+		SystemJobsLookup:  r.lead.SystemJobsLookup(ctx, tn, r.tx.LookupRange),
 	}
 	err := sysview.Read(n.View, c, func(row []types.Value) error {
 		size := account.ValuesMemorySize(row)

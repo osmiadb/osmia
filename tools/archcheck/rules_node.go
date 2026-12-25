@@ -306,6 +306,7 @@ var nodeComponents = map[string]Component{
 		MayUse: []string{
 			"backup/objstore",
 			"format/backupfmt",
+			"format/jobfmt",
 			"format/keyspace",
 			"format/logentry",
 			"format/shardmap",

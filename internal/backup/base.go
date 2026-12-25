@@ -53,10 +53,11 @@ type (
 	baseFileMultipartUpload struct {
 		hashed hashedBaseFile
 		upload objstore.MultipartUpload
-		// envelope gives the bytes of the object after part. It gives them
-		// once, so a part that fails is sent again from part.
+		// envelope gives the bytes of the object after part, when part is
+		// present. It gives them once, so a part that fails is sent again
+		// from part.
 		envelope io.Reader
-		part     []byte
+		part     opt.Val[[]byte]
 		nextPart int32
 		parts    []objstore.CompletedPart
 	}
@@ -312,21 +313,23 @@ func (s *Shipper) stepBaseMultipartUpload(ctx context.Context, b *baseUploadStat
 		return true, nil
 	}
 
-	if mp.part == nil {
-		mp.part = make([]byte, min(mp.upload.PartSize, mp.hashed.totalSize-partOffset))
-		if _, err := io.ReadFull(mp.envelope, mp.part); err != nil {
+	part, ok := mp.part.Get()
+	if !ok {
+		part = make([]byte, min(mp.upload.PartSize, mp.hashed.totalSize-partOffset))
+		if _, err := io.ReadFull(mp.envelope, part); err != nil {
 			aerr := s.abandonBase(ctx, b)
 			return false, errors.Join(fmt.Errorf("read held checkpoint file %s part %d: %w", cf.file.Path, mp.nextPart, err), aerr)
 		}
+		mp.part = opt.Some(part)
 		cf.phase = mp
 	}
-	completed, err := s.store.UploadPart(ctx, mp.upload, mp.nextPart, mp.part)
+	completed, err := s.store.UploadPart(ctx, mp.upload, mp.nextPart, part)
 	if err != nil {
 		return true, err
 	}
 	mp.parts = append(mp.parts, completed)
 	mp.nextPart++
-	mp.part = nil
+	mp.part = opt.None[[]byte]()
 	cf.phase = mp
 	b.lastProgressMono = clock.Monotonic()
 	if testport.Enabled && !b.heldFaultFired {

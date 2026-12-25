@@ -924,10 +924,11 @@ func TestPromotePendingStoppedReturnsErrClosed(t *testing.T) {
 
 func TestHeldSnapshotOpenBoundsAndPathValidation(t *testing.T) {
 	disk := vfs.NewMem()
+	var broken atomic.Int32
 	ex := background.New(background.Options{Clock: clock.Real{}})
 	t.Cleanup(func() { _ = ex.Close() })
 	m, err := Open(disk, "state", Options{
-		Tables:            kv.Options{Clock: clock.Real{}, Executor: ex},
+		Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: func(error) { broken.Add(1) }},
 		StreamSegmentSize: 1024,
 	})
 	if err != nil {
@@ -1010,6 +1011,25 @@ func TestHeldSnapshotOpenBoundsAndPathValidation(t *testing.T) {
 	}
 	if n, err := r1.ReadAt(make([]byte, 1), segFile.Size); n != 0 || !errors.Is(err, io.EOF) {
 		t.Fatalf("ReadAt at held size = (%d, %v), want (0, io.EOF)", n, err)
+	}
+
+	sums, err := held.Check(segFile.Path, func() error { return nil })
+	if err != nil {
+		t.Fatalf("held.Check(%q) after growth = %v", segFile.Path, err)
+	}
+	r2, err := held.Open(segFile.Path, sums)
+	if err != nil {
+		t.Fatalf("held.Open(%q) after growth = %v", segFile.Path, err)
+	}
+	gotChecked, err := io.ReadAll(r2)
+	if err != nil {
+		t.Fatalf("io.ReadAll(held.Open(%q)) after growth = %v", segFile.Path, err)
+	}
+	if !slices.Equal(gotChecked, origBytes) {
+		t.Fatalf("held.Open segment bytes changed after StreamAppend: got %d bytes, want %d", len(gotChecked), len(origBytes))
+	}
+	if n := broken.Load(); n != 0 {
+		t.Fatalf("reading grown held segment called OnBroken %d times", n)
 	}
 
 	// Invalid, escaped, and unknown paths must be rejected with fs.ErrNotExist.

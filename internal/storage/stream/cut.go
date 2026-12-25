@@ -359,10 +359,10 @@ func wholeRecords(f vfs.File, path string, size int64, gen uint32, first, limit 
 	if err != nil {
 		return 0, 0, err
 	}
+	if err := checkSegmentHeaderEnd(h, gen, first); err != nil {
+		return 0, 0, diskerr.Corrupted(err)
+	}
 	if gen > 0 {
-		if h.end <= first {
-			return 0, 0, diskerr.Corrupted(fmt.Errorf("the header names the end %d, which is not after the first position %d", h.end, first))
-		}
 		limit = min(limit, h.end)
 	}
 	rr := newRecordReader(f, path, size)

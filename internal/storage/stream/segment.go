@@ -83,6 +83,15 @@ func decodeSegmentHeader(b []byte, gen uint32) (segmentHeader, error) {
 	return h, nil
 }
 
+// checkSegmentHeaderEnd fails when the header of a compacted segment names an
+// end that is not after first.
+func checkSegmentHeaderEnd(h segmentHeader, gen uint32, first logentry.StreamPos) error {
+	if gen > 0 && h.end <= first {
+		return fmt.Errorf("the header names the end %d, which is not after the first position %d", h.end, first)
+	}
+	return nil
+}
+
 // readSegmentHeader reads the header of the segment file f of the generation
 // gen and of size bytes.
 func readSegmentHeader(f vfs.File, size int64, gen uint32) (segmentHeader, error) {
@@ -210,6 +219,9 @@ func CheckSegment(name string, size int64, r io.Reader) error {
 	}
 	h, err := decodeSegmentHeader(head, gen)
 	if err != nil {
+		return err
+	}
+	if err := checkSegmentHeaderEnd(h, gen, first); err != nil {
 		return err
 	}
 	bufSize := int(min(max(size-segmentHeaderSize, 16), readBufferSize))

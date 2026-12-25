@@ -96,51 +96,107 @@ func TestCheckFileRefusesAFileOfNoKind(t *testing.T) {
 	}
 }
 
+var errReadFault = errors.New("injected read fault")
+
+type readFaultFS struct {
+	vfs.FS
+	fail *atomic.Bool
+}
+
+type readFaultFile struct {
+	vfs.File
+	fail *atomic.Bool
+}
+
+func (f readFaultFS) Open(name string) (vfs.File, error) {
+	h, err := f.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return readFaultFile{File: h, fail: f.fail}, nil
+}
+
+func (f readFaultFile) ReadAt(p []byte, off int64) (int, error) {
+	if f.fail.Load() {
+		return 0, errReadFault
+	}
+	return f.File.ReadAt(p, off)
+}
+
 // TestAHeldFileThatChangesStopsTheMachine reads a held file as a copy does:
 // a check that its caller ends does not stop the Machine. When the file
-// changes after its check, the second read gives neither its last byte nor
-// an end, and the Machine stops.
+// changes, becomes shorter, or fails to read after its check, the second read
+// gives neither its last byte nor an end, closes the snapshot, and stops the
+// Machine.
 func TestAHeldFileThatChangesStopsTheMachine(t *testing.T) {
-	fsys := vfs.NewMem()
-	var broken atomic.Int32
-	m, err := statemachine.Open(fsys, "state", statemachine.Options{
-		Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{}), OnBroken: func(error) { broken.Add(1) }},
-	})
-	if err != nil {
-		t.Fatal(err)
+	openHeld := func(t *testing.T) (*statemachine.Machine, vfs.FS, *atomic.Bool, *atomic.Int32, *statemachine.HeldSnapshot, statemachine.SnapshotFile) {
+		t.Helper()
+		mem := vfs.NewMem()
+		fail := &atomic.Bool{}
+		var broken atomic.Int32
+		m, err := statemachine.Open(readFaultFS{FS: mem, fail: fail}, "state", statemachine.Options{
+			Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{}), OnBroken: func(error) { broken.Add(1) }},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The close fails after the Machine stopped.
+		t.Cleanup(func() {
+			fail.Store(false)
+			_ = m.Close()
+		})
+		applyAll(t, m, sourceHistory()...)
+		attempt, err := m.BeginHold()
+		if err != nil {
+			t.Fatal(err)
+		}
+		held, err := attempt.(*statemachine.PendingHold).Wait(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = held.Close() })
+		var file statemachine.SnapshotFile
+		for _, f := range held.Files() {
+			if strings.HasSuffix(f.Path, ".data") {
+				file = f
+			}
+		}
+		return m, mem, fail, &broken, held, file
 	}
-	// The close fails after the Machine stopped.
-	t.Cleanup(func() { _ = m.Close() })
-	applyAll(t, m, sourceHistory()...)
-	attempt, err := m.BeginHold()
-	if err != nil {
-		t.Fatal(err)
-	}
-	held, err := attempt.(*statemachine.PendingHold).Wait(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = held.Close() })
-	var file statemachine.SnapshotFile
-	for _, f := range held.Files() {
-		if strings.HasSuffix(f.Path, ".data") {
-			file = f
+
+	readAll := func(t *testing.T, held *statemachine.HeldSnapshot, path string, sums statemachine.FileSums) (int, error) {
+		t.Helper()
+		r, err := held.Open(path, sums)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for {
+			k, err := r.Read(make([]byte, 100))
+			n += k
+			if err != nil {
+				return n, err
+			}
 		}
 	}
-	errEnded := errors.New("the copy ended")
-	if _, err := held.Check(file.Path, func() error { return errEnded }); !errors.Is(err, errEnded) {
-		t.Errorf("Check of a copy that ended = %v, want %v", err, errEnded)
-	}
-	if n := broken.Load(); n != 0 {
-		t.Fatalf("Check of a copy that ended stopped the Machine")
-	}
-	applyAll(t, m, entry{at: t0.Add(9 * time.Second), mutations: []logentry.Mutation{put("after", "1")}})
-	sums, err := held.Check(file.Path, func() error { return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	flip := func() {
-		t.Helper()
+
+	t.Run("changed", func(t *testing.T) {
+		m, fsys, _, broken, held, file := openHeld(t)
+		errEnded := errors.New("the copy ended")
+		if _, err := held.Check(file.Path, func() error { return errEnded }); !errors.Is(err, errEnded) {
+			t.Errorf("Check of a copy that ended = %v, want %v", err, errEnded)
+		}
+		if n := broken.Load(); n != 0 {
+			t.Fatalf("Check of a copy that ended stopped the Machine")
+		}
+		applyAll(t, m, entry{at: t0.Add(9 * time.Second), mutations: []logentry.Mutation{put("after", "1")}})
+		sums, err := held.Check(file.Path, func() error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := readAll(t, held, file.Path, sums); int64(n) != file.Size || !errors.Is(err, io.EOF) {
+			t.Fatalf("the second read gave %d bytes and %v, want %d and the end", n, err, file.Size)
+		}
 		w, err := fsys.OpenReadWrite(filepath.Join("state", filepath.FromSlash(file.Path)))
 		if err != nil {
 			t.Fatal(err)
@@ -156,32 +212,60 @@ func TestAHeldFileThatChangesStopsTheMachine(t *testing.T) {
 		if err := w.Close(); err != nil {
 			t.Fatal(err)
 		}
-	}
-	read := func() (int, error) {
-		t.Helper()
-		r, err := held.Open(file.Path, sums)
+		if n, err := readAll(t, held, file.Path, sums); int64(n) >= file.Size || !errors.Is(err, statemachine.ErrDataCorrupted) {
+			t.Errorf("the second read of a changed file gave %d of %d bytes and %v, want fewer and an error of corrupted data", n, file.Size, err)
+		}
+		if broken.Load() == 0 {
+			t.Error("a held file that changed did not stop the Machine")
+		}
+		if _, err := held.Open(file.Path, sums); !errors.Is(err, statemachine.ErrSnapshotClosed) {
+			t.Errorf("Open after a changed file = %v, want ErrSnapshotClosed", err)
+		}
+	})
+
+	t.Run("shorter", func(t *testing.T) {
+		_, fsys, _, broken, held, file := openHeld(t)
+		sums, err := held.Check(file.Path, func() error { return nil })
 		if err != nil {
 			t.Fatal(err)
 		}
-		n := 0
-		for {
-			k, err := r.Read(make([]byte, 100))
-			n += k
-			if err != nil {
-				return n, err
-			}
+		w, err := fsys.OpenReadWrite(filepath.Join("state", filepath.FromSlash(file.Path)))
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if n, err := read(); int64(n) != file.Size || !errors.Is(err, io.EOF) {
-		t.Fatalf("the second read gave %d bytes and %v, want %d and the end", n, err, file.Size)
-	}
-	flip()
-	if n, err := read(); int64(n) >= file.Size || !errors.Is(err, statemachine.ErrDataCorrupted) {
-		t.Errorf("the second read of a changed file gave %d of %d bytes and %v, want fewer and an error of corrupted data", n, file.Size, err)
-	}
-	if broken.Load() == 0 {
-		t.Error("a held file that changed did not stop the Machine")
-	}
+		if err := errors.Join(w.Truncate(file.Size-1), w.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := readAll(t, held, file.Path, sums); int64(n) >= file.Size || !errors.Is(err, statemachine.ErrDataCorrupted) {
+			t.Errorf("the second read of a shorter file gave %d of %d bytes and %v, want fewer and an error of corrupted data", n, file.Size, err)
+		}
+		if broken.Load() == 0 {
+			t.Error("a held file that became shorter did not stop the Machine")
+		}
+		if _, err := held.Open(file.Path, sums); !errors.Is(err, statemachine.ErrSnapshotClosed) {
+			t.Errorf("Open after a shorter file = %v, want ErrSnapshotClosed", err)
+		}
+	})
+
+	t.Run("read_error", func(t *testing.T) {
+		_, _, fail, broken, held, file := openHeld(t)
+		sums, err := held.Check(file.Path, func() error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		fail.Store(true)
+		n, err := readAll(t, held, file.Path, sums)
+		fail.Store(false)
+		if n != 0 || !errors.Is(err, statemachine.ErrDataCorrupted) || !errors.Is(err, errReadFault) {
+			t.Errorf("the second read with a read fault gave %d bytes and %v, want 0 and corrupted data wrapping errReadFault", n, err)
+		}
+		if broken.Load() == 0 {
+			t.Error("a read fault on the second read of a held file did not stop the Machine")
+		}
+		if _, err := held.Open(file.Path, sums); !errors.Is(err, statemachine.ErrSnapshotClosed) {
+			t.Errorf("Open after a read fault = %v, want ErrSnapshotClosed", err)
+		}
+	})
 }
 
 // TestClosingSnapshotDuringCheckAndOpenDoesNotStopTheMachine closes a held

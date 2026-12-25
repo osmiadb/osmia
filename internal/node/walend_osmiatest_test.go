@@ -15,7 +15,7 @@ import (
 )
 
 // stopBackground stops the runs of the Journals of n, and closes the
-// checkpoint by time and the steps of the Columnar Store, as Close does
+// checkpoint task and the steps of the Columnar Store, as Close does
 // before its checkpoint, so that only the test calls the State Machines.
 func stopBackground(t *testing.T, n *Node) {
 	t.Helper()

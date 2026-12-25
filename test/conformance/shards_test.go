@@ -277,9 +277,7 @@ func TestMultiShardCheckpointAndDiskRecovery(t *testing.T) {
 					}
 				}
 			}
-			if n := checkpoints(); n < 1 {
-				t.Fatalf("checkpoints = %v, want >= 1", n)
-			}
+			eventually(t, "a checkpoint at the amount of WAL", func() bool { return checkpoints() >= 1 })
 			if code := s.stop(t); code != 0 {
 				t.Fatalf("stop exited with %d, want 0", code)
 			}

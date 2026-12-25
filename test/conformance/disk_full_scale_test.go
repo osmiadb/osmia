@@ -237,10 +237,9 @@ func assertDiskFullRefusesClient(t *testing.T, r *scaleServer, insertTable, emit
 // without triggering an L0 merge ahead of old-version rewrite. Callers stop
 // the writer process and reopen into an idle server first so no prior data
 // flush or merge runs concurrently with the probe. Each probe inserts a
-// 4150 B row (> small checkpoint amount 4 KiB) followed by a 64 B row (total
-// << small memtable_size 12 KiB) so Checkpointer.AfterApply synchronously
-// freezes both rows as exactly one L0 flush. Because
-// osmia_storage_level0_runs takes the max across all shards and ref_kv,
+// 4150 B row (> small checkpoint amount 4 KiB, << small memtable_size 12 KiB),
+// so the background checkpoint that it starts flushes it as one L0 run.
+// Because osmia_storage_level0_runs takes the max across all shards and ref_kv,
 // completion is detected via step_bytes_total{kind="level0_merge"} advancing
 // with write_buffer_bytes back at the idle baseline.
 func settleKVBaseLevel(t *testing.T, r *scaleServer) {
@@ -510,13 +509,13 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 			sqlStep("INSERT INTO kv_kept (id, body) VALUES ($p1, $p2)", stringValue(kbpk), stringValue(kbbody)),
 		)
 	}
-	// Mixed tenant KV .value files: pair each purged tenant's 1 MiB blob
+	// Mixed tenant KV .value files: pair each purged tenant's 2.5 MiB blob
 	// (> release large_value_threshold 16 KiB) with a kept tenant's 320 B
 	// blob (> small large_value_threshold 256 B) using sorted tenant IDs on
 	// the SAME shard so both flush into the same 64 KiB .value file and stay
-	// pinned across restart until the 12h-20h rewrite, keeping ~24 MiB of
+	// pinned across restart until the 12h-20h rewrite, keeping ~60 MiB of
 	// reclaimable space pinned above any W_KV variation across restart.
-	const mixedPurgeBytes = 1 << 20
+	const mixedPurgeBytes = 2560 << 10
 	mixedPurgeTenants := make([]string, 0, mixedPairs)
 	var mixedPurgePKs, mixedPurgeTags, mixedKeepPKs, mixedKeepTags []string
 	for i := range mixedPairs {
@@ -813,7 +812,7 @@ func TestDiskFullScaleRangeEraseAndClientRecovery24h(t *testing.T) {
 		t.Fatalf("expected >= %d shared mixed kv_tn .value files before deletion, got %d (purge=%d keep=%d)",
 			mixedPairs/2, sharedMixValues, len(mixPurgeFiles), len(mixKeepFiles))
 	}
-	const minSharedMixBytes = uint64(24 << 20)
+	const minSharedMixBytes = uint64(60 << 20)
 	if sharedMixBytes < minSharedMixBytes {
 		t.Fatalf("shared mixed kv_tn .value bytes = %d, want >= %d", sharedMixBytes, minSharedMixBytes)
 	}
@@ -1371,13 +1370,13 @@ func TestDiskFullScaleOutboxPartialHourAndRetiredDedup24h(t *testing.T) {
 		s.cl.emitIn(t, "snd", steps...)
 	}
 
-	// Confirm retired_dedup canaries hit wal/ before the 30m checkpoint
+	// Confirm retired_dedup canaries hit wal/ before the 25m checkpoint
 	// flushes them into L0 run 1 and truncates wal/ strictly < 1h from deletion.
 	if got := scanStorageRoots(t, dir, true, retiredMarkers, ".wal").foundMarkerCount(rootWAL); got == 0 {
 		t.Fatal("pre-checkpoint retired_dedup canaries missing from wal/")
 	}
 	// Pace virtual time in 5m steps so the 1m statement_stats flush completes
-	// before the 30m checkpoint flushes retired_dedup into .data and truncates
+	// before the 25m checkpoint flushes retired_dedup into .data and truncates
 	// wal/ strictly < 1h from deletion.
 	walDeadline := deletedAt.Add(time.Hour)
 	walStepCap := walDeadline.Add(-5 * time.Minute)

@@ -711,7 +711,7 @@ func (c *colNode) rewriteAfterCheckpoint(tn tenant.Key, sh *shardUnit, avail uin
 
 // TestARewriteLetsGoOfItsOldFileWithNoNewEntry rewrites a file after a
 // checkpoint, and then applies no entry. The old file stays on the disk
-// until a flush makes the rewrite durable, and the checkpoint by time
+// until a flush makes the rewrite durable, and the checkpoint task
 // flushes it, though the shard applied no entry since the last checkpoint.
 func TestARewriteLetsGoOfItsOldFileWithNoNewEntry(t *testing.T) {
 	c := openColNode(t)
@@ -734,7 +734,7 @@ func TestARewriteLetsGoOfItsOldFileWithNoNewEntry(t *testing.T) {
 	}
 	c.n.o.Executor.RunUntilQuiet()
 	if exists() || sh.machine.Unflushed() {
-		t.Error("the old file stays after the checkpoint by time, with no entry after the rewrite")
+		t.Error("the old file stays after the checkpoint task, with no entry after the rewrite")
 	}
 	if got := sh.log.CommittedLSN(); got != committed+1 {
 		t.Errorf("the shard committed up to LSN %d, want only the update after LSN %d", got, committed)

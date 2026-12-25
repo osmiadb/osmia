@@ -2295,7 +2295,7 @@ type OsmiaCheckpointPendingWalBytesMetric struct {
 // RegisterOsmiaCheckpointPendingWalBytes registers the gauge osmia_checkpoint_pending_wal_bytes in r.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaCheckpointPendingWalBytes() (*OsmiaCheckpointPendingWalBytesMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_checkpoint_pending_wal_bytes", Help: "The size of the entries that the node applied after its last checkpoint. 0 after each checkpoint"}, nil)
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_checkpoint_pending_wal_bytes", Help: "The size of the entries that the node applied and that are not in a checkpoint yet"}, nil)
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
@@ -2310,7 +2310,7 @@ func (m *OsmiaCheckpointPendingWalBytesMetric) Set(n float64) { m.v.WithLabelVal
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaCheckpointPendingWalBytesFunc(f func() (float64, error)) error {
-	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_checkpoint_pending_wal_bytes", "The size of the entries that the node applied after its last checkpoint. 0 after each checkpoint", nil, nil), typ: prometheus.GaugeValue, f: f})
+	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_checkpoint_pending_wal_bytes", "The size of the entries that the node applied and that are not in a checkpoint yet", nil, nil), typ: prometheus.GaugeValue, f: f})
 }
 
 // OsmiaAuthFailuresTotalMetric is the counter osmia_auth_failures_total in a Registry.

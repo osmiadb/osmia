@@ -7,8 +7,18 @@
 //     installs acquired through Acquire and with Close.
 //   - due is protected by dueMu and holds the deadline for the next time-driven
 //     checkpoint, or the zero time while no uncheckpointed entry is waiting.
-//   - AfterApply arms due and triggers a checkpoint when pending CommitLog
-//     bytes both before and after the apply reach the configured amount.
+//   - The background task makes the checkpoints at the deadline and at the
+//     configured amount of pending CommitLog bytes, so the shards apply entries
+//     while a flush syncs. AfterApply arms due, and wakes the task when the
+//     pending bytes both before and after the apply reach the amount.
+//   - The apply of an entry makes a checkpoint itself, and so holds its shard,
+//     only when the pending bytes reach limitAmounts times the amount. It
+//     reads them again once it has the turn, so the shards that waited for one
+//     checkpoint do not each make another one.
+//   - An apply of the startup replay never makes a checkpoint itself. The
+//     oldest segment holds entries that wait for their replay, so a checkpoint
+//     at each entry would free nothing. No entry comes to the CommitLog then,
+//     so the pending bytes do not grow.
 //   - Checkpoint acquires each shard's apply lock through LockApply, which
 //     returns an ApplyGuard granting access to the shard's saved LSN only
 //     while the lock is held. It freezes the memtable under the lock so entries
@@ -22,7 +32,7 @@
 //     lags its committed log and calls TriggerNow only after every lagging
 //     shard replays up to that LSN (or installs a snapshot), preventing a
 //     startup checkpoint from firing ahead of WAL replay and arming a fresh
-//     30m timer on short crash loops.
+//     checkpoint timer on short crash loops.
 //   - If any shard still has CommittedLSN above its saved LSN after updating
 //     journal checkpoints, SetDue arms the next time-driven checkpoint.
 package checkpointer
@@ -41,7 +51,11 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
-const taskName = "checkpoint by time"
+const taskName = "checkpoint"
+
+// limitAmounts is how many times Config.Amount the pending CommitLog bytes
+// reach before an apply makes the checkpoint itself.
+const limitAmounts = 4
 
 // ApplyGuard represents an acquired shard apply lock and grants access to the
 // shard's last checkpointed LSN while the lock is held.
@@ -103,7 +117,7 @@ type Checkpointer struct {
 	startupTargets []logentry.LSN
 }
 
-// New constructs a Checkpointer and registers its time-driven checkpoint task.
+// New constructs a Checkpointer and registers its checkpoint task.
 func New(cfg Config) *Checkpointer {
 	shards := make([]Shard, len(cfg.Shards))
 	copy(shards, cfg.Shards)
@@ -123,7 +137,7 @@ func New(cfg Config) *Checkpointer {
 	return c
 }
 
-// Close stops the time-driven checkpoint task.
+// Close stops the checkpoint task.
 func (c *Checkpointer) Close() error {
 	if err := c.task.Close(); err != nil && !errors.Is(err, context.Canceled) {
 		return fmt.Errorf("close the background task %s: %w", taskName, err)
@@ -166,17 +180,29 @@ func (c *Checkpointer) Pending() int64 {
 	return c.pendingBytes()
 }
 
-// AfterApply arms the time-driven checkpoint deadline, advances startup
-// replay tracking for shard id at applied lsn, and runs a checkpoint when
-// pendingBefore and the current pending CommitLog bytes both reach the
-// configured amount threshold.
+// AfterApply arms the time-driven checkpoint deadline and advances startup
+// replay tracking for shard id at applied lsn. When pendingBefore and the
+// current pending CommitLog bytes both reach the amount, it wakes the task,
+// which makes the checkpoint. When both reach limitAmounts times the amount
+// and the startup replay is over, it waits for the turn and makes the
+// checkpoint itself, unless the bytes are under that limit by then.
 func (c *Checkpointer) AfterApply(id ids.ShardID, lsn logentry.LSN, pendingBefore int64) error {
 	c.SetDue()
-	c.markStartupApplied(id, lsn)
-	if pendingBefore < c.amount || c.pendingBytes() < c.amount {
+	replaying := c.markStartupApplied(id, lsn)
+	pending := min(pendingBefore, c.pendingBytes())
+	if pending < c.amount {
 		return nil
 	}
-	return c.Checkpoint()
+	if replaying || pending < limitAmounts*c.amount {
+		c.task.Wake()
+		return nil
+	}
+	release := c.Acquire()
+	defer release()
+	if c.pendingBytes() < limitAmounts*c.amount {
+		return nil
+	}
+	return c.runCheckpoint(false)
 }
 
 func (c *Checkpointer) due() time.Time {
@@ -185,17 +211,22 @@ func (c *Checkpointer) due() time.Time {
 	return c.dueAt
 }
 
+func (c *Checkpointer) armDue() bool {
+	c.dueMu.Lock()
+	defer c.dueMu.Unlock()
+	if !c.dueAt.IsZero() {
+		return false
+	}
+	c.dueAt = c.clock.Now().Add(c.interval)
+	return true
+}
+
 // SetDue arms the time-driven checkpoint deadline to interval after now if no
 // deadline is currently armed, and wakes the task.
 func (c *Checkpointer) SetDue() {
-	c.dueMu.Lock()
-	if !c.dueAt.IsZero() {
-		c.dueMu.Unlock()
-		return
+	if c.armDue() {
+		c.task.Wake()
 	}
-	c.dueAt = c.clock.Now().Add(c.interval)
-	c.dueMu.Unlock()
-	c.task.Wake()
 }
 
 // TriggerAfterReplay schedules an immediate checkpoint once every shard has
@@ -222,7 +253,9 @@ func (c *Checkpointer) TriggerAfterReplay() {
 	c.dueMu.Unlock()
 }
 
-func (c *Checkpointer) markStartupApplied(id ids.ShardID, lsn logentry.LSN) {
+// markStartupApplied records that shard id applied lsn, and reports whether
+// the startup replay still runs on a shard.
+func (c *Checkpointer) markStartupApplied(id ids.ShardID, lsn logentry.LSN) bool {
 	var trigger bool
 	c.dueMu.Lock()
 	if c.waitingReplay {
@@ -236,10 +269,12 @@ func (c *Checkpointer) markStartupApplied(id ids.ShardID, lsn logentry.LSN) {
 			}
 		}
 	}
+	replaying := c.waitingReplay
 	c.dueMu.Unlock()
 	if trigger {
 		c.TriggerNow()
 	}
+	return replaying
 }
 
 func (c *Checkpointer) startupReplayDoneLocked() bool {
@@ -271,10 +306,12 @@ func (c *Checkpointer) TriggerNow() {
 }
 
 func (c *Checkpointer) step(context.Context) (background.Next, error) {
-	if due := c.due(); due.IsZero() || c.clock.Now().Before(due) {
-		return background.Next{At: due}, nil
+	if c.pendingBytes() < c.amount {
+		if due := c.due(); due.IsZero() || c.clock.Now().Before(due) {
+			return background.Next{At: due}, nil
+		}
 	}
-	if err := c.Checkpoint(); err != nil {
+	if err := c.checkpoint(true); err != nil {
 		return background.Next{}, err
 	}
 	return background.Next{At: c.due()}, nil
@@ -285,8 +322,18 @@ func (c *Checkpointer) step(context.Context) (background.Next, error) {
 // projection on the global shard, updates journal checkpoints, and re-arms the
 // deadline if any shard still has committed entries beyond its saved LSN.
 func (c *Checkpointer) Checkpoint() error {
+	return c.checkpoint(false)
+}
+
+func (c *Checkpointer) checkpoint(fromTask bool) error {
 	release := c.Acquire()
 	defer release()
+	return c.runCheckpoint(fromTask)
+}
+
+// runCheckpoint is Checkpoint for a caller that holds the turn. When fromTask
+// is true, re-arming dueAt skips Wake because step returns Next{At: c.due()}.
+func (c *Checkpointer) runCheckpoint(fromTask bool) error {
 	c.dueMu.Lock()
 	c.dueAt = time.Time{}
 	c.dueMu.Unlock()
@@ -339,7 +386,11 @@ func (c *Checkpointer) Checkpoint() error {
 		c.wakeDisk()
 	}
 	if pendingCommit {
-		c.SetDue()
+		if fromTask {
+			c.armDue()
+		} else {
+			c.SetDue()
+		}
 	}
 	return nil
 }

@@ -905,12 +905,21 @@ func checkDroppedTable(t *testing.T, defects ...string) dropCheck {
 			steps = append(steps, sqlStep("INSERT INTO kept (id, body) VALUES ($p1, $p2)", id, stringValue(k)), sqlStep("INSERT INTO gone (id, body) VALUES ($p1, $p2)", id, stringValue(g)))
 		}
 		one.cl.batch(t, steps...)
+		// The checkpoint and the merges run in the background. The next
+		// batch waits for them, so each run gives the same data files, and
+		// no merge of one is left to run after the drop.
+		eventually(t, "the checkpoint of a batch and the merges after it", func() bool {
+			return gauge(t, one.s, "osmia_checkpoint_pending_wal_bytes") < smallCheckpointAmount && gauge(t, one.s, "osmia_storage_merge_pending_bytes") == 0
+		})
 	}
 	one.stopped(t)
 	var c dropCheck
 	c.full = space(engineFiles(t, dir))
 
 	two := startStorageServer(t, dir, defects...)
+	// A merge after the drop would leave out the rows of gone, so the merges
+	// that the checkpoint at the stop of one made due end before the drop.
+	eventually(t, "the merges before the drop", func() bool { return gauge(t, two.s, "osmia_storage_merge_pending_bytes") == 0 })
 	two.cl.batch(t, sqlStep("DROP TABLE gone"))
 	two.stopped(t)
 

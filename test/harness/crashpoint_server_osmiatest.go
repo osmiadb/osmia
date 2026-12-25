@@ -372,7 +372,8 @@ func precomputeMaxLeaderTimes(commits []history.Commit) []time.Time {
 // recordServerLoad runs the load of the crash scenario of the seed s on the
 // server at addr, and records the history in rec with the marks from the
 // socket at the path marksPath. When non-nil, afterSetup runs after setup
-// succeeds and beforeTail runs immediately before tailOps.
+// succeeds and beforeTail runs immediately before tailOps, the last requests of
+// the load.
 func recordServerLoad(ctx context.Context, addr string, ctl *control, marksPath string, s Seed, smallThresholds, runM33 bool, rec *recorder, afterSetup, beforeTail func() error) (_ []string, _ []consumeMark, _ []drainedProbeRef, _ *watchCrashState, err error) {
 	conn, err := net.Dial("unix", marksPath)
 	if err != nil {
@@ -418,14 +419,6 @@ func recordServerLoad(ctx context.Context, addr string, ctl *control, marksPath 
 		if err == nil {
 			err = sendAll(ctx, addr, history.EntryGRPC, authIdentity{}, 0, driver+1, []workload.TxOp{streamCompactCheckpointOp(0)}, rec)
 		}
-		if err == nil && len(tailOps) > 0 {
-			if beforeTail != nil {
-				err = beforeTail()
-			}
-			if err == nil {
-				err = sendAll(ctx, addr, history.EntryGRPC, authIdentity{}, 0, driver+2, tailOps, rec)
-			}
-		}
 		if err == nil && runM33 {
 			var lightMarks []consumeMark
 			lightMarks, err = runM33LightOpsMarked(ctx, addr, authIdentity{}, sqlmodel.DefaultTenantLayout(), s, 0, driver+3, rec)
@@ -446,6 +439,20 @@ func recordServerLoad(ctx context.Context, addr string, ctl *control, marksPath 
 		var jobMarks []consumeMark
 		jobMarks, err = runJobCrashOpsMarked(ctx, addr, ctl, driver+6, rec)
 		cMarks = append(cMarks, jobMarks...)
+	}
+	// The tail stays the last load of the server. It holds the sync of dropped
+	// objects from Meta to the Data Shards and drops a Stream, so that a
+	// checkpoint of Meta can get ahead of the checkpoint of that Stream's
+	// Data Shard. A later DDL makes Meta sync every shard past the drop, and
+	// can do so before Meta's background checkpoint is durable, which leaves
+	// no crash point that starts the server with the dropped state.
+	if err == nil && smallThresholds && len(tailOps) > 0 {
+		if beforeTail != nil {
+			err = beforeTail()
+		}
+		if err == nil {
+			err = sendAll(ctx, addr, history.EntryGRPC, authIdentity{}, 0, driver+2, tailOps, rec)
+		}
 	}
 	rec.mu.Lock()
 	defer rec.mu.Unlock()

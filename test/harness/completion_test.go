@@ -213,6 +213,7 @@ func completionOutcomeProblems(size harness.Size, rep *harness.FaultReport) []st
 		{check.BackupCompletionSceneNames(), "the backup and PITR restore checks"},
 		{check.QuiesceSceneNames(), "background quiesce and resume"},
 		{authcheck.JWTSceneNames, "the external JWT and JWKS faults"},
+		{check.M33SceneNames(), "the M33 queries, completed events, and statistics"},
 	}
 	for _, c := range checks {
 		if missing := scenes.Missing(c.names); len(missing) > 0 {

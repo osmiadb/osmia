@@ -269,7 +269,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 	res.Scenes.Add(l.scenes)
 	res.Violations = append(res.Violations, l.cliViolations...)
 	res.Violations = append(res.Violations, l.driveViolations...)
-	if err := checkServerRun(ctx, dir, l.dataDir, res, clean, run.serial, ends, l.logLines, run.authSeed, l.auth, l.layout); err != nil {
+	if err := checkServerRunWithProbes(ctx, dir, l.dataDir, res, clean, run.serial, ends, l.logLines, run.authSeed, l.auth, l.layout, check.SecretWatch{}, l.drainProbes); err != nil {
 		return jumps, err
 	}
 	return jumps, nil

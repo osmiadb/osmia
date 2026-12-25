@@ -794,7 +794,14 @@ func clearOpCutAndWait(p workload.TxOp) workload.TxOp {
 // statements. After a cut of its connections, the client connects again for
 // its next request.
 func (c *serverClient) sendOp(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion string, rec *recorder) (history.Outcome, string, *history.Response, error) {
-	end, ver, err := c.sendOpEnd(ctx, life, w, p, minCatalogVersion, rec)
+	return c.sendOpCausal(ctx, life, w, p, minCatalogVersion, rec, nil)
+}
+
+// sendOpCausal sends p as sendOp does and records causal as pre-send
+// CausalSettlements on the ExecuteTx request or the first recorded step of a
+// Transaction.
+func (c *serverClient) sendOpCausal(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion string, rec *recorder, causal []history.CausalSettlement) (history.Outcome, string, *history.Response, error) {
+	end, ver, err := c.sendOpEndCausal(ctx, life, w, p, minCatalogVersion, rec, causal)
 	var res *history.Response
 	if r, ok := end.Response.Get(); ok {
 		res = &r
@@ -806,9 +813,19 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p workload.TxOp,
 // request that it records, with the reason of its error, and the catalog
 // version header.
 func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion string, rec *recorder) (history.EndRequestEvent, string, error) {
+	return c.sendOpEndCausal(ctx, life, w, p, minCatalogVersion, rec, nil)
+}
+
+func (c *serverClient) sendOpEndCausal(ctx context.Context, life, w int, p workload.TxOp, minCatalogVersion string, rec *recorder, causal []history.CausalSettlement) (history.EndRequestEvent, string, error) {
 	req, err := requestOfTxOp(c.entry, life, p, minCatalogVersion)
 	if err != nil {
 		return history.EndRequestEvent{}, "", fmt.Errorf("worker %d: build request: %w", w, err)
+	}
+	if len(causal) > 0 {
+		if ex, ok := req.ExecuteTx(); ok {
+			ex.CausalSettlements = slices.Clone(causal)
+			req.Body = ex
+		}
 	}
 	c.auth.applyRequest(&req)
 	if err := c.awaitOpPreconditions(ctx, p); err != nil {
@@ -824,6 +841,7 @@ func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p workload.Tx
 		err error
 	}
 	runTx := func(spec txRunSpec, btw opt.Val[workload.TxBetween]) sendOut {
+		spec.stepCausal = causal
 		var ver string
 		between := func() error { return nil }
 		if b, ok := btw.Get(); ok {

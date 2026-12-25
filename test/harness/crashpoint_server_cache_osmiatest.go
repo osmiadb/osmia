@@ -15,6 +15,7 @@ import (
 	"sync"
 
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -163,7 +164,7 @@ func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]history.Violation, 
 				survivingFrames = append(survivingFrames, fe)
 			}
 		}
-		globalCommits, shardOf, _, _, err := check.BuildEpochCommits(survivingFrames)
+		globalCommits, shardOf, localOf, _, err := check.BuildEpochCommits(survivingFrames)
 		if err != nil {
 			entry.err = err
 			return
@@ -182,8 +183,38 @@ func (sc *serverScenario) evalHist(b int, lsns crashLSNs) ([]history.Violation, 
 		vs = append(vs, tc.Violations()...)
 		vs = append(vs, check.CheckCatalogSync(survivingFrames, ops)...)
 		vs = append(vs, check.CheckOnlineChanges(survivingFrames, ops, windows)...)
+		commitsByShard := make(map[ids.ShardID][]history.Commit, len(sc.shardIDs))
+		for i, sid := range sc.shardIDs {
+			commitsByShard[sid] = sc.commitsByShard[sid][:lsns[i]]
+		}
+		commitOpIdx := make(map[checkcore.CommitRef]int, len(globalCommits))
+		commitOpID := make(map[checkcore.CommitRef]int, len(globalCommits))
+		for _, cm := range globalCommits {
+			if opIdx, ok := tc.CommitOp(cm.LSN); ok && opIdx >= 0 && opIdx < len(ops) {
+				ref := checkcore.CommitRef{Shard: shardOf[cm.LSN], LSN: localOf[cm.LSN]}
+				commitOpIdx[ref] = opIdx
+				commitOpID[ref] = ops[opIdx].ID
+			}
+		}
+		opOutcome := make(map[int]history.Outcome, len(ops))
+		for _, op := range ops {
+			opOutcome[op.ID] = op.Outcome
+		}
+		var probes []drainedProbeRef
+		for _, pr := range sc.drainProbes {
+			if out, ok := opOutcome[pr.opID]; ok && out != history.Unknown {
+				probes = append(probes, pr)
+			}
+		}
+		m33Vs, m33Scenes, merr := checkM33ServerRun(ops, nil, commitsByShard, commitOpIdx, commitOpID, windows, probes, sqlmodel.DefaultTenantLayout())
+		if merr != nil {
+			entry.err = fmt.Errorf("check M33 invariants: %w", merr)
+			return
+		}
+		vs = append(vs, m33Vs...)
 		entry.vs = vs
 		entry.scenes = check.CountScenes(h, globalCommits)
+		entry.scenes.Add(m33Scenes)
 	})
 	return entry.vs, entry.scenes, entry.err
 }
@@ -213,6 +244,12 @@ func evalShardState(shardIDs []ids.ShardID, committedByShard map[ids.ShardID][]h
 	merged, mergeVs := check.MergeShardLayers(liveLayers)
 	vs = append(vs, mergeVs...)
 	vs = append(vs, check.CheckState(merged, sqlmodel.DefaultTenantLayout())...)
+	m33Vs, _, merr := checkM33ServerRun(nil, liveLayers, committedByShard, nil, nil, nil, nil, sqlmodel.DefaultTenantLayout())
+	if merr != nil {
+		vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "OP-3", Message: fmt.Sprintf("check M33 crash state: %v", merr)})
+	} else {
+		vs = append(vs, m33Vs...)
+	}
 	return vs
 }
 

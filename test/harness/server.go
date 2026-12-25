@@ -307,7 +307,7 @@ func stopByItself(h *halt.Halter, file string) {
 
 // serverSceneNames lists every testport scene exported from child server
 // processes on clean exit and queried immediately before deliberate SIGKILL.
-var serverSceneNames = slices.Concat(check.BatchScenes, diskfullcheck.SceneNames, authcheck.SceneNames, authcheck.JWTSceneNames)
+var serverSceneNames = slices.Concat(check.BatchScenes, diskfullcheck.SceneNames, authcheck.SceneNames, authcheck.JWTSceneNames, check.M33SceneNames())
 
 // writeScenes writes the counts of serverSceneNames to the file at path, as a
 // JSON object, or does nothing when path is "".

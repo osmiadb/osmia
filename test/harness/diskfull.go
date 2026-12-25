@@ -107,6 +107,7 @@ func snapshotControlScenes(ctl *control) (check.Scenes, bool, error) {
 // fallback kills skip it because the child already failed to exit within
 // stopWait.
 func (l *serverLives) killProcess(life int, p *serverProcess) error {
+	l.lifeKilled.Store(true)
 	if p.control != nil && !p.hasExited() {
 		snap, ok, err := snapshotControlScenes(p.control)
 		if ok {

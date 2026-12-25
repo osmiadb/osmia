@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -318,14 +319,16 @@ type serverLives struct {
 	// scenes holds the scenes counted directly by harness drives and CLI
 	// helpers; lifeScenes holds monotonic per-life child scene snapshots so
 	// counts survive SIGKILL without double-counting on clean exit.
-	scenes     check.Scenes
-	lifeScenes lifeSceneSnapshots
+	scenes      check.Scenes
+	lifeScenes  lifeSceneSnapshots
+	drainProbes []drainedProbeRef
 	// cliViolations holds violations reported by osmia sql pagination runs.
 	cliViolations []history.Violation
 	// logLines holds every log line written by every server life for EL-1 checks.
 	logLines []check.LogLine
 	// killed says that a kill ended the life before.
-	killed bool
+	killed     bool
+	lifeKilled atomic.Bool
 	// liveChanged holds an in-life file bit-flip applied after server_started.
 	liveChanged *engineChange
 	// driveJumps is the number of the jumps of the clock that the drive of
@@ -395,6 +398,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 		loadErr    error
 		terminated bool
 	)
+	l.lifeKilled.Store(false)
 	if !life.clockAt.IsZero() && p.addr != "" {
 		// The server served with its clock stopped at clockAt: a jump of
 		// its clock.
@@ -498,6 +502,10 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 				}
 			}
 		}
+		if loadErr == nil && len(l.run.defects) == 0 && !l.run.authSeed.IsSome() &&
+			life.selfStop == nil && life.engineFlip == nil && life.streamFlip == nil && life.streamReadFlip == nil && life.cpartFlip == nil && !p.hasExited() {
+			loadErr = runM33LightOps(ctx, p.addr, l.auth, l.layout, l.run.seed, i, l.driver()+14, l.rec)
+		}
 	default:
 		// The server served, and the fault of the life has not stopped it.
 		// A start reads no data file of the storage engine when the key that
@@ -509,6 +517,18 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 		err := sendAll(ctx, p.addr, history.EntryHTTPJSON, l.auth, i, l.driver(), l.reads(i), l.rec)
 		if !p.waitExit(stopWait) {
 			loadErr = err
+		}
+	}
+	// Live-server post-drain system.queries leak probe runs only on clean,
+	// non-fault-terminated lives after all workload workers and reads join.
+	if loadErr == nil && life.want == "" && p.addr != "" && !l.lifeKilled.Load() && !p.hasExited() &&
+		life.selfStop == nil && life.engineFlip == nil && life.streamFlip == nil && life.streamReadFlip == nil && life.cpartFlip == nil &&
+		(!life.load || (life.kill == nil && len(life.disk) == 0)) {
+		probe, perr := runPostDrainQueriesProbe(ctx, p.addr, l.auth, i, l.driver()+15, l.rec)
+		if perr != nil {
+			loadErr = perr
+		} else {
+			l.drainProbes = append(l.drainProbes, probe)
 		}
 	}
 	endSig := syscall.SIGTERM

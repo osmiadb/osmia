@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/check/checkcore"
 	"github.com/osmiadb/osmia/test/harness/check/diskfullcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -140,6 +141,10 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 }
 
 func checkServerRunWithSecrets(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, ends workload.LifeEnds, logLines []check.LogLine, authSeed opt.Val[uint64], auth authIdentity, layout sqlmodel.TenantLayout, watch check.SecretWatch) (err error) {
+	return checkServerRunWithProbes(ctx, dir, dataDir, res, clean, serial, ends, logLines, authSeed, auth, layout, watch, nil)
+}
+
+func checkServerRunWithProbes(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, ends workload.LifeEnds, logLines []check.LogLine, authSeed opt.Val[uint64], auth authIdentity, layout sqlmodel.TenantLayout, watch check.SecretWatch, drainProbes []drainedProbeRef) (err error) {
 	var ops []history.Op
 	var tc *check.TxChecker
 	var shardCommits []check.NamedBytes
@@ -186,7 +191,7 @@ func checkServerRunWithSecrets(ctx context.Context, dir, dataDir string, res *Re
 		}
 		return err
 	}
-	globalCommits, shardOf, _, _, err := check.BuildEpochCommits(mr.frames)
+	globalCommits, shardOf, localOf, _, err := check.BuildEpochCommits(mr.frames)
 	if err != nil {
 		return err
 	}
@@ -233,6 +238,7 @@ func checkServerRunWithSecrets(ctx context.Context, dir, dataDir string, res *Re
 		replay.Error = globalRB.refused.Error()
 	}
 	res.Replays = []check.Replay{replay}
+	m33Layers := replayLayers
 	if clean {
 		liveStates, liveLayers, colVs, err := openStopAllChecked(dataDir, mr.byShard, true)
 		res.Violations = append(res.Violations, colVs...)
@@ -243,6 +249,7 @@ func checkServerRunWithSecrets(ctx context.Context, dir, dataDir string, res *Re
 		if err != nil {
 			res.Violations = append(res.Violations, history.Violation{Check: history.CheckNameReplay, Invariant: "TX-1", Message: fmt.Sprintf("the state that the server kept at its stop does not open, or does not apply the committed entries after it: %v", err)})
 		} else {
+			m33Layers = liveLayers
 			for _, sid := range node.AllShardIDs() {
 				sb := mr.byShard[sid]
 				shardReplay := check.Replay{Path: check.PathEmpty, State: sb.state}
@@ -276,6 +283,21 @@ func checkServerRunWithSecrets(ctx context.Context, dir, dataDir string, res *Re
 	} else {
 		res.Violations = append(res.Violations, check.CheckShardPlacement(replayLayers, commitsByShard)...)
 	}
+	commitOpIdx := make(map[checkcore.CommitRef]int, len(globalCommits))
+	commitOpID := make(map[checkcore.CommitRef]int, len(globalCommits))
+	for _, cm := range globalCommits {
+		if opIdx, ok := tc.CommitOp(cm.LSN); ok && opIdx >= 0 && opIdx < len(ops) {
+			ref := checkcore.CommitRef{Shard: shardOf[cm.LSN], LSN: localOf[cm.LSN]}
+			commitOpIdx[ref] = opIdx
+			commitOpID[ref] = ops[opIdx].ID
+		}
+	}
+	m33Vs, m33Scenes, err := checkM33ServerRun(ops, m33Layers, commitsByShard, commitOpIdx, commitOpID, res.SpaceWindows, drainProbes, layout)
+	if err != nil {
+		return fmt.Errorf("check M33 invariants: %w", err)
+	}
+	res.Violations = append(res.Violations, m33Vs...)
+	res.Scenes.Add(m33Scenes)
 	for _, sid := range node.AllShardIDs() {
 		res.Violations = append(res.Violations, check.CheckLeaderTime(mr.byShard[sid].commits)...)
 	}

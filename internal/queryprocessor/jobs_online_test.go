@@ -36,8 +36,9 @@ func (s *spyStats) RecordStatement(sample StatementSample) {
 	s.samples = append(s.samples, sample)
 }
 
-func (s *spyStats) RecordTenantQuery(TenantQuerySample) {}
-func (s *spyStats) RecordTenantTx(TenantTxSample)       {}
+func (s *spyStats) RecordTenantQuery(TenantQuerySample)             {}
+func (s *spyStats) RecordTenantTx(TenantTxSample)                   {}
+func (s *spyStats) RecordWatchPhase1Tenant(WatchPhase1TenantSample) {}
 
 func startJobKey(key string, ttl time.Duration, hashByte byte, out *string) *Idempotency {
 	var h [sha256.Size]byte

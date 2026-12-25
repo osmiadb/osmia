@@ -1081,11 +1081,11 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 			return ans, false, nil
 		}
 	}
-	if req.NoWrite() && !fence.Writes() {
-		return commitrequest.Answer{Kind: commitrequest.Committed, CommitPos: opt.None[commitrequest.CommitPos]()}, false, nil
-	}
 	cc, changesCatalog := req.CatalogChange.Get()
 	target, hasTarget := cc.Target.Get()
+	if req.NoWrite() && !fence.Writes() && (!changesCatalog || !hasTarget) {
+		return commitrequest.Answer{Kind: commitrequest.Committed, CommitPos: opt.None[commitrequest.CommitPos]()}, false, nil
+	}
 	if logentry.LSN(req.BaseCatalogVersion) < a.catalog || (changesCatalog && hasTarget && logentry.LSN(target) <= a.catalog) {
 		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, false, nil
 	}

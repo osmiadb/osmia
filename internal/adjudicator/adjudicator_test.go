@@ -467,6 +467,26 @@ func TestACatalogSyncRequestSetsEntryCatalogVersionAndChecksAgainstIt(t *testing
 	}
 }
 
+func TestACatalogSyncWithNoMutationsAdvancesCatalogVersion(t *testing.T) {
+	j := newJournal(0)
+	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	syncReq := commitrequest.Request{
+		CatalogChange: opt.Some(commitrequest.CatalogChange{Target: opt.Some[ids.CatalogVersion](10)}),
+	}
+	ans := commit(t, a, syncReq)
+	if ans.Kind != Committed || !ans.CommitPos.IsSome() || ans.LSN != 1 {
+		t.Fatalf("empty catalog sync got %+v, want Committed entry at LSN 1", ans)
+	}
+	if got := j.entry(t, 1).CatalogVersion; got != 10 {
+		t.Fatalf("encoded Entry.CatalogVersion = %d, want 10", got)
+	}
+	stale := write(1, "row")
+	stale.BaseCatalogVersion = 9
+	if got := commit(t, a, stale); got.Kind != BuildAgain || got.Catalog != 1 {
+		t.Fatalf("stale catalog request got %+v, want BuildAgain at local LSN 1", got)
+	}
+}
+
 func TestACatalogSyncRequestRejectsNonIncreasingCatalogVersion(t *testing.T) {
 	j := newJournal(0)
 	a := Start(Config{Journal: j, Clock: fixedClock{}})

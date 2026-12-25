@@ -1533,4 +1533,65 @@ func TestR2CompletedProbesAndMutationKills(t *testing.T) {
 			t.Fatalf("evicted record valid ACK outcome unexpected violations: %+v", evictedOK.Violations())
 		}
 	})
+
+	t.Run("same-commit DLQ move and size eviction allows TERM outcome only with dlq delete", func(t *testing.T) {
+		ev1, _ := makeUUID(0x71)
+		rk, rv, tk, _ := putCompletedRecord(t, map[string]string{}, po, tn, ev1, T, consumerkey.CompletedOutcomeTerm)
+		dlqKey, err := consumerkey.ConsumerDLQKey(po, tn, T, ev1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		withDLQDel := runCheck(t, Input{
+			ShardMap:      sm,
+			LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(rk): string(rv), string(tk): ""}}},
+			Objects:       ob(ObjectKindConsumer, 9, 1<<20),
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {
+				mustEncodeEntry(t, 1,
+					logentry.TableDelete{Key: activeKey(t, po, tn, ev1)},
+					logentry.TableDelete{Key: dlqKey},
+					logentry.TablePut{Key: rk, Value: rv},
+					logentry.TablePut{Key: tk},
+				),
+			}},
+		})
+		if hasViolation(withDLQDel.Violations(), "EV-12", "") {
+			t.Fatalf("same-commit DLQ move+evict TERM got unexpected EV-12 violations: %+v", withDLQDel.Violations())
+		}
+
+		withoutDLQDel := runCheck(t, Input{
+			ShardMap:      sm,
+			LayersByShard: map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(rk): string(rv), string(tk): ""}}},
+			Objects:       ob(ObjectKindConsumer, 9, 1<<20),
+			CommitsByShard: map[ids.ShardID][]history.Commit{sid: {
+				mustEncodeEntry(t, 1,
+					logentry.TableDelete{Key: activeKey(t, po, tn, ev1)},
+					logentry.TablePut{Key: rk, Value: rv},
+					logentry.TablePut{Key: tk},
+				),
+			}},
+		})
+		if !hasViolation(withoutDLQDel.Violations(), "EV-12", "want ACK") {
+			t.Fatalf("active delete with TERM and no DLQ put/delete missed EV-12: %+v", withoutDLQDel.Violations())
+		}
+	})
+
+	t.Run("nil LayersByShard skips live presence while empty map enforces it", func(t *testing.T) {
+		ev1, _ := makeUUID(0x72)
+		rk, rv, tk, _ := putCompletedRecord(t, map[string]string{}, po, tn, ev1, T, consumerkey.CompletedOutcomeAck)
+		commits := map[ids.ShardID][]history.Commit{sid: {
+			mustEncodeEntry(t, 1,
+				logentry.TableDelete{Key: activeKey(t, po, tn, ev1)},
+				logentry.TablePut{Key: rk, Value: rv},
+				logentry.TablePut{Key: tk},
+			),
+		}}
+		histOnly := runCheck(t, Input{ShardMap: sm, LayersByShard: nil, Objects: ob(ObjectKindConsumer, 9, 1<<20), CommitsByShard: commits})
+		if hasViolation(histOnly.Violations(), "EV-12", "missing from live") {
+			t.Fatalf("nil LayersByShard wrongly ran live presence check: %+v", histOnly.Violations())
+		}
+		withEmpty := runCheck(t, Input{ShardMap: sm, LayersByShard: map[ids.ShardID]history.Model{}, Objects: ob(ObjectKindConsumer, 9, 1<<20), CommitsByShard: commits})
+		if !hasViolation(withEmpty.Violations(), "EV-12", "missing from live") {
+			t.Fatalf("empty LayersByShard missed live presence violation: %+v", withEmpty.Violations())
+		}
+	})
 }

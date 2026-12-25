@@ -1376,10 +1376,14 @@ func TestDiskFullScaleOutboxPartialHourAndRetiredDedup24h(t *testing.T) {
 	if got := scanStorageRoots(t, dir, true, retiredMarkers, ".wal").foundMarkerCount(rootWAL); got == 0 {
 		t.Fatal("pre-checkpoint retired_dedup canaries missing from wal/")
 	}
+	// Pace virtual time in 5m steps so the 1m statement_stats flush completes
+	// before the 30m checkpoint flushes retired_dedup into .data and truncates
+	// wal/ strictly < 1h from deletion.
 	walDeadline := deletedAt.Add(time.Hour)
+	walStepCap := walDeadline.Add(-5 * time.Minute)
+	walTickCap := walDeadline.Add(-time.Second)
 	allDead := slices.Concat(dataMarkers, valueMarkers, retiredMarkers)
-	s.clk.step(31 * time.Minute)
-	s.clk.paceUntil(t, "retired_dedup in .data and wal/ clear < 1h", time.Second, walDeadline.Add(-time.Second), walDeadline.Add(-time.Second), walDeadline,
+	s.clk.paceUntil(t, "retired_dedup in .data and wal/ clear < 1h", 5*time.Minute, walStepCap, walTickCap, walDeadline,
 		func() bool {
 			retHits := scanStorageRoots(t, dir, true, retiredMarkers, ".data").hitFiles(rootKV)
 			walHits := scanStorageRoots(t, dir, true, allDead, ".wal").hitFiles(rootWAL)

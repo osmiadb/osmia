@@ -500,6 +500,26 @@ func ApplyEventSettings(d EventDef, settings []*syntax.Setting) error {
 			var wait int64
 			wait, err = settingMicros(raw)
 			q.AckWait = ids.DurationMicros(wait)
+		case name == "retry_delay_min" && q != nil:
+			var delay int64
+			delay, err = settingMicros(raw)
+			q.RetryDelayMin = ids.DurationMicros(delay)
+		case name == "retry_delay_max" && q != nil:
+			var delay int64
+			delay, err = settingMicros(raw)
+			q.RetryDelayMax = ids.DurationMicros(delay)
+		case name == "dead_letter_max_size" && q != nil:
+			q.DeadLetterMaxSize, err = size()
+		case name == "completed_max_age" && q != nil && isNull:
+			q.CompletedMaxAge = opt.None[ids.DurationMicros]()
+		case name == "completed_max_age" && q != nil:
+			var age int64
+			age, err = settingMicros(raw)
+			if err == nil {
+				q.CompletedMaxAge = opt.Some(ids.DurationMicros(age))
+			}
+		case name == "completed_max_size" && q != nil:
+			q.CompletedMaxSize, err = size()
 		default:
 			return NotRunForm("the setting %s = %s of a %s", name, raw, d.Kind())
 		}

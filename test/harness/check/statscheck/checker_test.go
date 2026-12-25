@@ -662,4 +662,46 @@ func TestR2StatsProbesAndMutationKills(t *testing.T) {
 			t.Fatalf("distinct tenant types with same ID collided: %+v", noCollide.Violations())
 		}
 	})
+
+	t.Run("PostPurgeActivity allows current period without excusing pre-purge period or SE-8", func(t *testing.T) {
+		postRow := row(2)
+		preRow := row(1)
+		part, err := checkcore.EncodedTenantKeyPart(tn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		okPost := runCheck(t, Input{
+			ShardMap:          sm,
+			LayersByShard:     map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(postRow.Key): string(postRow.Value)}}},
+			CommitsByShard:    map[ids.ShardID][]history.Commit{sid: {at(t, 5, 2, del), at(t, 10, 2, postRow)}},
+			PurgedTenants:     []PurgedTenant{{Tenant: tn, TenantID: "t1", ShardID: sid}},
+			PostPurgeActivity: map[keyspace.Tenant][]logentry.LSN{tn: {5}},
+			CompactedRawBytes: map[ids.ShardID][]byte{sid: append([]byte("pad"), part...)},
+		})
+		if hasViolation(okPost.Violations(), "TN-2", "") {
+			t.Fatalf("PostPurgeActivity failed to allow post-purge period row: %+v", okPost.Violations())
+		}
+		if !hasViolation(okPost.Violations(), "SE-8", "encoded tenant key bytes") {
+			t.Fatalf("PostPurgeActivity wrongly excused SE-8 compaction check: %+v", okPost.Violations())
+		}
+		badPre := runCheck(t, Input{
+			ShardMap:          sm,
+			LayersByShard:     map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(preRow.Key): string(preRow.Value)}}},
+			CommitsByShard:    map[ids.ShardID][]history.Commit{sid: {at(t, 5, 2, del), at(t, 10, 2, preRow)}},
+			PurgedTenants:     []PurgedTenant{{Tenant: tn, TenantID: "t1", ShardID: sid}},
+			PostPurgeActivity: map[keyspace.Tenant][]logentry.LSN{tn: {5}},
+		})
+		if !hasViolation(badPre.Violations(), "TN-2", "pre-purge period") {
+			t.Fatalf("PostPurgeActivity wrongly allowed pre-purge period row: %+v", badPre.Violations())
+		}
+		badWrongLSN := runCheck(t, Input{
+			ShardMap:          sm,
+			CommitsByShard:    map[ids.ShardID][]history.Commit{sid: {at(t, 5, 2, del), at(t, 10, 2, postRow)}},
+			PurgedTenants:     []PurgedTenant{{Tenant: tn, TenantID: "t1", ShardID: sid}},
+			PostPurgeActivity: map[keyspace.Tenant][]logentry.LSN{tn: {4}},
+		})
+		if !hasViolation(badWrongLSN.Violations(), "TN-2", "revived at LSN 10") {
+			t.Fatalf("PostPurgeActivity with wrong purge LSN excused revival: %+v", badWrongLSN.Violations())
+		}
+	})
 }

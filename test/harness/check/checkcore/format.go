@@ -170,7 +170,7 @@ func ConsumerRead(s syntax.Statement) (consumer string, ok bool) {
 		return "", false
 	}
 	if f, isFunc := q.Selects[0].From.First.(*syntax.TableFunc); isFunc {
-		if f.Name.Name == "unsettled_events" && len(f.Args) == 1 {
+		if (f.Name.Name == "unsettled_events" || f.Name.Name == "completed_events") && len(f.Args) == 1 {
 			return "", true
 		}
 		if f.Name.Name != "dead_letters" || len(f.Args) != 1 {

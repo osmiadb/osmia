@@ -133,10 +133,15 @@ type Input struct {
 	DrainedQueries      []DrainedQueriesCheck
 	PurgedTenants       []PurgedTenant
 	RewrittenAfterPurge map[keyspace.Tenant][]logentry.LSN
-	TenantTypes         map[string]ids.TenantTypeID
-	CompactedRawBytes   map[ids.ShardID][]byte
-	Reads               []StatsReadCheck
-	Findings            *checkcore.Findings
+	// PostPurgeActivity maps a tenant to shard purge LSNs after which a
+	// client operation (including read-only queries) targeting that tenant
+	// started strictly after the purge completed. Unlike RewrittenAfterPurge,
+	// it never exempts SE-8 compaction erasure checks.
+	PostPurgeActivity map[keyspace.Tenant][]logentry.LSN
+	TenantTypes       map[string]ids.TenantTypeID
+	CompactedRawBytes map[ids.ShardID][]byte
+	Reads             []StatsReadCheck
+	Findings          *checkcore.Findings
 }
 
 // Check runs all statscheck invariants and appends violations and scene counts
@@ -155,7 +160,7 @@ func Check(in Input) error {
 	checkDrainedQueries(in.DrainedQueries, in.Findings)
 	checkCatalogVersionStability(in.CommitsByShard, in.Findings)
 	checkStatsLayers(sm, in.LayersByShard, in.Findings)
-	purges := checkTenantStatsPurgeAndErasure(in.LayersByShard, in.CommitsByShard, in.PurgedTenants, in.RewrittenAfterPurge, in.CompactedRawBytes, in.Findings)
+	purges := checkTenantStatsPurgeAndErasure(in.LayersByShard, in.CommitsByShard, in.PurgedTenants, in.RewrittenAfterPurge, in.PostPurgeActivity, in.CompactedRawBytes, in.Findings)
 	checkStatsReads(in.Reads, in.Ops, in.CommitOps, in.PurgedTenants, purges, in.RewrittenAfterPurge, in.TenantTypes, in.Findings)
 	return nil
 }
@@ -556,6 +561,7 @@ func checkTenantStatsPurgeAndErasure(
 	commitsByShard map[ids.ShardID][]history.Commit,
 	purged []PurgedTenant,
 	rewritten map[keyspace.Tenant][]logentry.LSN,
+	postPurge map[keyspace.Tenant][]logentry.LSN,
 	compacted map[ids.ShardID][]byte,
 	findings *checkcore.Findings,
 ) map[ids.ShardID]map[keyspace.Tenant][]purgeEntry {
@@ -605,6 +611,12 @@ func checkTenantStatsPurgeAndErasure(
 						}
 						continue
 					}
+					if slices.Contains(postPurge[tr.Tenant], pe.lsn) {
+						if pPeriod, hasP := pe.period.Get(); hasP && tr.PeriodStart < pPeriod {
+							findings.AddViolation("TN-2", "tenant_stats key for purged tenant %q wrote pre-purge period %d at LSN %d on shard %q after post-purge activity (purge period %d)", tid, tr.PeriodStart, cm.LSN, sid, pPeriod)
+						}
+						continue
+					}
 					findings.AddViolation("TN-2", "tenant_stats key for purged tenant %q revived at LSN %d on shard %q after purge LSN %d", tid, cm.LSN, sid, pe.lsn)
 				}
 			}
@@ -638,6 +650,12 @@ func checkTenantStatsPurgeAndErasure(
 			if rwLSN, rw := checkcore.FirstLSNAfter(rewritten[tr.Tenant], last.lsn); rw {
 				if pPeriod, hasP := last.period.Get(); hasP && tr.PeriodStart < pPeriod {
 					findings.AddViolation("TN-2", "purged tenant %q still has pre-purge period %d tenant_stats key %x on shard %q after rewrite LSN %d (purge period %d)", tid, tr.PeriodStart, k, sid, rwLSN, pPeriod)
+				}
+				continue
+			}
+			if slices.Contains(postPurge[tr.Tenant], last.lsn) {
+				if pPeriod, hasP := last.period.Get(); hasP && tr.PeriodStart < pPeriod {
+					findings.AddViolation("TN-2", "purged tenant %q still has pre-purge period %d tenant_stats key %x on shard %q after post-purge activity (purge period %d)", tid, tr.PeriodStart, k, sid, pPeriod)
 				}
 				continue
 			}

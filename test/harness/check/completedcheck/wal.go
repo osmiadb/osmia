@@ -181,6 +181,7 @@ func checkWALAndEV12(
 				activePuts        = map[recordKey]bool{}
 				pendingPuts       = map[recordKey]bool{}
 				dlqPuts           = map[recordKey]consumerkey.DeadLetterReason{}
+				dlqDels           = map[recordKey]bool{}
 			)
 
 			for _, m := range e.Mutations {
@@ -285,6 +286,10 @@ func checkWALAndEV12(
 								if len(rest) == 1+16 {
 									activeDels[recordKey{objID: objID, tenant: tn, eventID: [16]byte(rest[1:])}] = true
 								}
+							case consumerMarkDLQ:
+								if len(rest) == 1+8+16 {
+									dlqDels[recordKey{objID: objID, tenant: tn, eventID: [16]byte(rest[9:])}] = true
+								}
 							}
 						}
 					case bytes.HasPrefix(mut.Key, keys.StreamEvent.Tag()):
@@ -360,6 +365,13 @@ func checkWALAndEV12(
 						in.Findings.AddViolation("EV-12", "shard %q commit LSN %d moved object %d event %x to DLQ with unknown reason %d", sid, cm.LSN, rk.objID, rk.eventID, reason)
 						continue
 					}
+				} else if rec, wrote := puts02[rk]; wrote && dlqDels[rk] &&
+					(rec.Outcome == consumerkey.CompletedOutcomeTerm ||
+						rec.Outcome == consumerkey.CompletedOutcomeMaxDeliver ||
+						rec.Outcome == consumerkey.CompletedOutcomeMaxDefer) {
+					// putDeadLetter and same-commit DLQ size eviction coalesce
+					// to TableDelete(0x0a), leaving no dlqPut in the entry.
+					outcome = rec.Outcome
 				} else if _, wrote := puts02[rk]; wrote {
 					outcome = consumerkey.CompletedOutcomeAck
 				} else if consumeStreamRetentionExcuse(rk, hasCfg, cfg, streamVisDels, retentionUsed, retentionDroppedBudget, explicitAcks) {
@@ -581,22 +593,25 @@ func checkWALAndEV12(
 	}
 
 	// Enforce exact 1-record live presence for every enabled, un-evicted,
-	// un-cleared expected terminal settlement.
-	for _, rk := range slices.SortedFunc(maps.Keys(expected), compareRecordKey) {
-		es := expected[rk]
-		if es.evicted || es.cleared {
-			continue
-		}
-		if cfg, ok := ws.finalCfgs[shardObjKey{sid: es.shard, objID: rk.objID}]; ok && (cfg.Dropped || cfg.CompletedMaxAgeMicros == 0) {
-			continue
-		}
-		rec, present := checkLivePresence(es, rk, in.LayersByShard)
-		if !present {
-			in.Findings.AddViolation("EV-12", "object %d event %x settled (%s at LSN %d on %q) is missing from live 0x26 completed_event records", rk.objID, rk.eventID, es.outcome, es.lsn, es.shard)
-			continue
-		}
-		if rec.Outcome != es.outcome {
-			in.Findings.AddViolation("EV-12", "object %d event %x live completed_event outcome is %s, want %s", rk.objID, rk.eventID, rec.Outcome, es.outcome)
+	// un-cleared expected terminal settlement when the caller supplied live
+	// layers (a nil map denotes a history-only pass).
+	if in.LayersByShard != nil {
+		for _, rk := range slices.SortedFunc(maps.Keys(expected), compareRecordKey) {
+			es := expected[rk]
+			if es.evicted || es.cleared {
+				continue
+			}
+			if cfg, ok := ws.finalCfgs[shardObjKey{sid: es.shard, objID: rk.objID}]; ok && (cfg.Dropped || cfg.CompletedMaxAgeMicros == 0) {
+				continue
+			}
+			rec, present := checkLivePresence(es, rk, in.LayersByShard)
+			if !present {
+				in.Findings.AddViolation("EV-12", "object %d event %x settled (%s at LSN %d on %q) is missing from live 0x26 completed_event records", rk.objID, rk.eventID, es.outcome, es.lsn, es.shard)
+				continue
+			}
+			if rec.Outcome != es.outcome {
+				in.Findings.AddViolation("EV-12", "object %d event %x live completed_event outcome is %s, want %s", rk.objID, rk.eventID, rec.Outcome, es.outcome)
+			}
 		}
 	}
 	return ws

@@ -104,6 +104,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/shardcommit"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 const (
@@ -117,13 +118,18 @@ const (
 	EvictMaxKeys = 4096
 	// MaxPairsPerPeriod bounds distinct (tag, fingerprint) pairs recorded per
 	// shard per 10-minute period before overflowing into the "other" row.
-	MaxPairsPerPeriod = 5000
+	MaxPairsPerPeriod      = 5000
+	smallMaxPairsPerPeriod = 16
 	// RetentionPeriod is the maximum age of persisted statement_stats periods.
 	RetentionPeriod = 14 * 24 * time.Hour
 	// MaxBytesPerShard is the per-shard capacity cap for persisted
 	// statement_stats keys and values.
 	MaxBytesPerShard = 128 << 20
 )
+
+func maxPairsPerPeriod() int {
+	return int(testport.Threshold(MaxPairsPerPeriod, smallMaxPairsPerPeriod))
+}
 
 // View is the State Machine snapshot interface read by statstore.
 type View interface {

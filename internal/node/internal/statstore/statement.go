@@ -336,7 +336,7 @@ func (s *shardState) RecordStatement(sample queryprocessor.StatementSample) {
 			pp := t.periodPairsOf(period)
 			pk := pairKeyOf(sh)
 			if _, known := pp.known[pk]; !known {
-				if len(pp.known) >= MaxPairsPerPeriod {
+				if len(pp.known) >= maxPairsPerPeriod() {
 					bk = otherKeyOf(bk)
 					val.Statement = opt.None[string]()
 					val.StatementTruncated = false
@@ -426,7 +426,7 @@ func (s *shardState) metricsSnapshot() (metrics.StatementStats, bool) {
 	}
 	var pairs uint64
 	if pp := t.pairs[curPeriod]; pp != nil {
-		pairs = min(uint64(len(pp.known)), MaxPairsPerPeriod)
+		pairs = min(uint64(len(pp.known)), uint64(maxPairsPerPeriod()))
 	}
 	total := t.persistedBytes + t.unsavedBytesLocked()
 	return metrics.StatementStats{

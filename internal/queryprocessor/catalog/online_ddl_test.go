@@ -1483,3 +1483,216 @@ func TestAddLinkRejectsAWrongIncomingLinkOfTheParent(t *testing.T) {
 		})
 	}
 }
+
+func TestOnlineDDLPeerIDs(t *testing.T) {
+	jid := mustJobID(t, "01947c00-0000-7000-8000-000000000080")
+
+	t.Run("rebuild_unique_peers_and_self_dedup", func(t *testing.T) {
+		parent := accounts(t, 200)
+		oldUID, err := parent.AddUnique("u_owner", []ColumnID{2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parent.AddUnique("u_balance", []ColumnID{3}); err != nil {
+			t.Fatal(err)
+		}
+		otherUID := parent.Uniques[1].ID
+		// Self-link targeting oldUID must be excluded.
+		parent.AddIncomingTableLink(IncomingTableLink{
+			ChildKind: KindTable, Table: parent.ID, Link: 1,
+			TableName: "public.parent", LinkName: "self_l", Enforced: true, TargetUnique: oldUID,
+		})
+		// Duplicate child Table links targeting oldUID must be deduplicated.
+		parent.AddIncomingTableLink(IncomingTableLink{
+			ChildKind: KindTable, Table: 201, Link: 1,
+			TableName: "public.child_t", LinkName: "t_l1", Enforced: true, TargetUnique: oldUID,
+		})
+		parent.AddIncomingTableLink(IncomingTableLink{
+			ChildKind: KindTable, Table: 201, Link: 2,
+			TableName: "public.child_t", LinkName: "t_l2", Enforced: true, TargetUnique: oldUID,
+		})
+		// Stream and Queue peers targeting oldUID.
+		parent.AddIncomingTableLink(IncomingTableLink{
+			ChildKind: KindStream, Table: 202, Link: 1,
+			TableName: "public.child_s", LinkName: "s_l", Enforced: false, TargetUnique: oldUID,
+		})
+		parent.AddIncomingTableLink(IncomingTableLink{
+			ChildKind: KindQueue, Table: 203, Link: 1,
+			TableName: "public.child_q", LinkName: "q_l", Enforced: false, TargetUnique: oldUID,
+		})
+		// Unrelated peer targeting a different unique must be excluded.
+		parent.AddIncomingTableLink(IncomingTableLink{
+			ChildKind: KindTable, Table: 204, Link: 1,
+			TableName: "public.other", LinkName: "o_l", Enforced: true, TargetUnique: otherUID,
+		})
+		started, err := BeginOnlineDDL(parent, jid, StartRebuildKey{
+			Target:     RebuildUniqueTarget{ConstraintID: oldUID},
+			KeyVersion: KeyVersion1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := OnlineDDLPeerIDs(started, jid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []ObjectID{201, 202, 203}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("OnlineDDLPeerIDs(rebuild unique) = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("add_link_remote_and_self", func(t *testing.T) {
+		parent := accounts(t, 210)
+		child := accounts(t, 211)
+		if _, err := child.AddIndex(2); err != nil {
+			t.Fatal(err)
+		}
+		remote, err := BeginOnlineDDL(child, jid, StartAddLink{Link: Link{
+			Name: "p_l", Columns: []ColumnID{2}, TargetTable: parent.ID,
+			TargetSchema: "public", TargetName: "parent", Enforced: true,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := OnlineDDLPeerIDs(remote, jid)
+		if err != nil || !reflect.DeepEqual(got, []ObjectID{parent.ID}) {
+			t.Fatalf("OnlineDDLPeerIDs(remote add_link) = (%v, %v), want ([%d], nil)", got, err, parent.ID)
+		}
+
+		selfChild := accounts(t, 212)
+		if _, err := selfChild.AddIndex(2); err != nil {
+			t.Fatal(err)
+		}
+		self, err := BeginOnlineDDL(selfChild, jid, StartAddLink{Link: Link{
+			Name: "self_l", Columns: []ColumnID{2}, TargetTable: selfChild.ID,
+			TargetSchema: "public", TargetName: "self", Enforced: true,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err = OnlineDDLPeerIDs(self, jid)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("OnlineDDLPeerIDs(self add_link) = (%v, %v), want (empty, nil)", got, err)
+		}
+	})
+
+	t.Run("add_index_add_unique_and_rebuild_index_return_empty", func(t *testing.T) {
+		base := accounts(t, 220)
+		addIx, err := BeginOnlineDDL(base, jid, StartAddIndex{Column: 2, KeyVersion: KeyVersion1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := OnlineDDLPeerIDs(addIx, jid); err != nil || len(got) != 0 {
+			t.Fatalf("OnlineDDLPeerIDs(add_index) = (%v, %v), want empty", got, err)
+		}
+		addU, err := BeginOnlineDDL(base, jid, StartAddUnique{Name: "u_owner", Columns: []ColumnID{2}, KeyVersion: KeyVersion1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := OnlineDDLPeerIDs(addU, jid); err != nil || len(got) != 0 {
+			t.Fatalf("OnlineDDLPeerIDs(add_unique) = (%v, %v), want empty", got, err)
+		}
+		withIx := base.Clone()
+		ixID, err := withIx.AddIndex(2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rebIx, err := BeginOnlineDDL(withIx, jid, StartRebuildKey{Target: RebuildIndexTarget{IndexID: ixID}, KeyVersion: KeyVersion1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := OnlineDDLPeerIDs(rebIx, jid); err != nil || len(got) != 0 {
+			t.Fatalf("OnlineDDLPeerIDs(rebuild_index) = (%v, %v), want empty", got, err)
+		}
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		base := accounts(t, 230)
+		if _, err := OnlineDDLPeerIDs(nil, jid); err == nil {
+			t.Fatal("OnlineDDLPeerIDs(nil, jid) succeeded, want error")
+		}
+		if _, err := OnlineDDLPeerIDs(base, ids.JobID{}); err == nil {
+			t.Fatal("OnlineDDLPeerIDs(base, zero) succeeded, want error")
+		}
+		if _, err := OnlineDDLPeerIDs(base, jid); err == nil {
+			t.Fatal("OnlineDDLPeerIDs(missing job) succeeded, want error")
+		}
+
+		// Missing link on PendingAddLink.
+		missLink := base.Clone()
+		missLink.PendingDDL = []PendingDDL{PendingAddLink{
+			Header: PendingDDLHeader{JobID: jid, Stage: StageWriteOnly},
+			LinkID: 99,
+		}}
+		assertErrorContains(t, func() error { _, e := OnlineDDLPeerIDs(missLink, jid); return e }(), "link 99 not found")
+
+		// Zero TargetTable on PendingAddLink.
+		zeroTarget := base.Clone()
+		zeroTarget.MaxLinkID = 1
+		zeroTarget.Links = []Link{{ID: 1, Name: "bad", Columns: []ColumnID{2}, TargetTable: 0, Enforced: true, Stage: StageWriteOnly}}
+		zeroTarget.PendingDDL = []PendingDDL{PendingAddLink{
+			Header: PendingDDLHeader{JobID: jid, Stage: StageWriteOnly},
+			LinkID: 1,
+		}}
+		assertErrorContains(t, func() error { _, e := OnlineDDLPeerIDs(zeroTarget, jid); return e }(), "zero target table")
+
+		// Nil target on PendingRebuildKey.
+		nilTarget := base.Clone()
+		nilTarget.PendingDDL = []PendingDDL{PendingRebuildKey{
+			Header: PendingDDLHeader{JobID: jid, Stage: StageDeleteOnly},
+		}}
+		assertErrorContains(t, func() error { _, e := OnlineDDLPeerIDs(nilTarget, jid); return e }(), "nil target")
+
+		// Missing shadow unique counterpart.
+		missShadowU := base.Clone()
+		missShadowU.PendingDDL = []PendingDDL{PendingRebuildKey{
+			Header:     PendingDDLHeader{JobID: jid, Stage: StageDeleteOnly},
+			Target:     RebuildUniqueTarget{ConstraintID: 99},
+			KeyVersion: KeyVersion1,
+		}}
+		assertErrorContains(t, func() error { _, e := OnlineDDLPeerIDs(missShadowU, jid); return e }(), "shadow unique constraint 99 not found")
+
+		// Missing public unique counterpart.
+		missPubU := base.Clone()
+		missPubU.MaxConstraintID = 2
+		missPubU.Uniques = []Unique{{ID: 2, Name: "u_owner", Columns: []ColumnID{2}, KeyVersion: KeyVersion1, Stage: StageDeleteOnly}}
+		missPubU.PendingDDL = []PendingDDL{PendingRebuildKey{
+			Header:     PendingDDLHeader{JobID: jid, Stage: StageDeleteOnly},
+			Target:     RebuildUniqueTarget{ConstraintID: 2},
+			KeyVersion: KeyVersion1,
+		}}
+		assertErrorContains(t, func() error { _, e := OnlineDDLPeerIDs(missPubU, jid); return e }(), "public unique constraint for shadow 2 not found")
+
+		// Missing public index counterpart.
+		missPubIx := base.Clone()
+		missPubIx.MaxIndexID = 1
+		missPubIx.Indexes = []Index{{ID: 1, Column: 2, KeyVersion: KeyVersion1, Stage: StageDeleteOnly}}
+		missPubIx.PendingDDL = []PendingDDL{PendingRebuildKey{
+			Header:     PendingDDLHeader{JobID: jid, Stage: StageDeleteOnly},
+			Target:     RebuildIndexTarget{IndexID: 1},
+			KeyVersion: KeyVersion1,
+		}}
+		assertErrorContains(t, func() error { _, e := OnlineDDLPeerIDs(missPubIx, jid); return e }(), "public index for shadow index 1 not found")
+
+		// Zero table ID in incoming link targeting rebuilt old unique.
+		zeroIn := base.Clone()
+		oldUID, err := zeroIn.AddUnique("u_owner", []ColumnID{2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		zeroIn.AddIncomingTableLink(IncomingTableLink{
+			ChildKind: KindTable, Table: 0, Link: 1,
+			TableName: "public.bad", LinkName: "bad_l", Enforced: true, TargetUnique: oldUID,
+		})
+		zeroIn.MaxConstraintID++
+		shadowUID := zeroIn.MaxConstraintID
+		zeroIn.Uniques = append(zeroIn.Uniques, Unique{ID: shadowUID, Name: "u_owner", Columns: []ColumnID{2}, KeyVersion: KeyVersion1, Stage: StageDeleteOnly})
+		zeroIn.PendingDDL = []PendingDDL{PendingRebuildKey{
+			Header:     PendingDDLHeader{JobID: jid, Stage: StageDeleteOnly},
+			Target:     RebuildUniqueTarget{ConstraintID: shadowUID},
+			KeyVersion: KeyVersion1,
+		}}
+		assertErrorContains(t, func() error { _, e := OnlineDDLPeerIDs(zeroIn, jid); return e }(), "zero table ID")
+	})
+}

@@ -859,3 +859,42 @@ func TestMetaDriverRetriesAFailedProgressUpdate(t *testing.T) {
 		t.Fatalf("next = %+v, want the retry interval", next)
 	}
 }
+
+func TestChunkFailedSkipsSyncAndSweepWhenBackgroundOffOrPaused(t *testing.T) {
+	jid := testJobID(1)
+	cases := []struct {
+		name string
+		res  queryprocessor.StageTransitionResult
+	}{
+		{name: "background_off", res: queryprocessor.StageTransitionResult{BackgroundOff: true, CatalogVersion: 55}},
+		{name: "paused", res: queryprocessor.StageTransitionResult{Paused: true, CatalogVersion: 56}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHarness()
+			f.jobs = []queryprocessor.MetaDDLJob{makeMetaJob(jid, true, catalog.StageWriteOnly, false, 10)}
+			f.tasks["shard_1"] = []queryprocessor.PendingDDLTask{pendingTask(2, jid)}
+			f.chunkFn = func(ids.ShardID, queryprocessor.PendingDDLTask, int, bool) queryprocessor.ChunkOutcome {
+				return queryprocessor.ChunkFailed{Reason: reasons.InvalidValue, Message: "late failure"}
+			}
+			r, cfg := f.runner(t, clock.NewVirtual(clock.Real{}))
+			cfg.FailDDLJob = func(context.Context, ids.JobID, ids.ObjectID, reasons.Error, string) (queryprocessor.StageTransitionResult, error) {
+				return tc.res, nil
+			}
+			bind(r, cfg)
+			next, err := r.shardStep(t.Context(), r.byID["shard_1"])
+			if err != nil {
+				t.Fatalf("shardStep error = %v", err)
+			}
+			if next != (background.Next{}) {
+				t.Fatalf("next = %+v, want zero Next{}", next)
+			}
+			if got := sweepRequests(r); len(got) != 0 {
+				t.Fatalf("sweepRequests = %v, want empty", got)
+			}
+			if len(f.syncCalls) != 0 {
+				t.Fatalf("syncCalls = %v, want empty", f.syncCalls)
+			}
+		})
+	}
+}

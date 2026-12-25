@@ -696,10 +696,7 @@ func validatePendingDDL(t *Table) (pendingOwnership, error) {
 						if shadow.KeyVersion != op.KeyVersion {
 							return fmt.Errorf("the table %d pending rebuild_key index %d key version %d disagrees with %d", t.ID, rt.IndexID, shadow.KeyVersion, op.KeyVersion)
 						}
-						hasPublic := slices.ContainsFunc(t.Indexes, func(ix Index) bool {
-							return ix.ID != shadow.ID && ix.Stage == StagePublic && ix.Column == shadow.Column
-						})
-						if !hasPublic {
+						if _, _, err := rebuildIndexCounterparts(t, rt.IndexID); err != nil {
 							return fmt.Errorf("the table %d pending rebuild_key index %d has no public counterpart on column %d", t.ID, rt.IndexID, shadow.Column)
 						}
 						ownedIndexes[rt.IndexID] = h.Stage
@@ -723,10 +720,7 @@ func validatePendingDDL(t *Table) (pendingOwnership, error) {
 						if shadow.KeyVersion != op.KeyVersion {
 							return fmt.Errorf("the table %d pending rebuild_key unique %d key version %d disagrees with %d", t.ID, rt.ConstraintID, shadow.KeyVersion, op.KeyVersion)
 						}
-						hasPublic := slices.ContainsFunc(t.Uniques, func(u Unique) bool {
-							return u.ID != shadow.ID && u.Stage == StagePublic && u.Name == shadow.Name && slices.Equal(u.Columns, shadow.Columns)
-						})
-						if !hasPublic {
+						if _, _, err := rebuildUniqueCounterparts(t, rt.ConstraintID); err != nil {
 							return fmt.Errorf("the table %d pending rebuild_key unique %d has no public counterpart", t.ID, rt.ConstraintID)
 						}
 						ownedUniques[rt.ConstraintID] = h.Stage

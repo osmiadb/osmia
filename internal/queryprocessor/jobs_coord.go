@@ -595,7 +595,9 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 }
 
 // FailDDLJob aborts jobID on tableID, emits TableDeleteRange mutations for
-// catalog.DroppedSpans, and marks the Meta job record FAILED atomically.
+// catalog.DroppedSpans, and marks the Meta job record FAILED atomically. It
+// refuses to fail when BackgroundPaused is set or when the job or its
+// PendingDDL header is paused.
 func (c *JobCoordinator) FailDDLJob(ctx context.Context, jobID ids.JobID, tableID ids.ObjectID, reason reasons.Error, message string) (StageTransitionResult, error) {
 	var seen logentry.LSN
 	for {
@@ -633,6 +635,18 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 	}
 	if rec.State().IsTerminal(rec.Spec.Kind()) {
 		return StageTransitionResult{Done: true}, nil
+	}
+	if rec.State() == jobfmt.JobStatePaused {
+		return StageTransitionResult{Paused: true}, nil
+	}
+	oldTbl, foundTbl, err := readTableInTx(tx, tableID)
+	if err != nil {
+		return StageTransitionResult{}, err
+	}
+	if foundTbl {
+		if hdr, hasPending := findPendingHeader(oldTbl, jobID); hasPending && hdr.Paused {
+			return StageTransitionResult{Paused: true}, nil
+		}
 	}
 	if err := abortPendingDDLInTx(tx, tableID, jobID); err != nil {
 		return StageTransitionResult{}, err
@@ -864,61 +878,10 @@ func findPendingHeader(t *catalog.Table, jobID ids.JobID) (catalog.PendingDDLHea
 func loadOnlineDDLPeersInTx(tx interface {
 	Get(catalog.ReadSource, []byte) ([]byte, bool, error)
 }, t *catalog.Table, jobID ids.JobID) ([]catalog.Descriptor, error) {
-	var pending catalog.PendingDDL
-	for _, p := range t.PendingDDL {
-		if p != nil && p.DDLHeader().JobID == jobID {
-			pending = p
-			break
-		}
+	peerIDs, err := catalog.OnlineDDLPeerIDs(t, jobID)
+	if err != nil {
+		return nil, dberr.Internal(err)
 	}
-	if pending == nil {
-		return nil, nil
-	}
-	var peerIDs []catalog.ObjectID
-	addPeer := func(id catalog.ObjectID) {
-		if id == 0 || id == t.ID || slices.Contains(peerIDs, id) {
-			return
-		}
-		peerIDs = append(peerIDs, id)
-	}
-	catalog.MatchPendingDDL(pending, catalog.PendingDDLCases[struct{}]{
-		AddIndex:            func(catalog.PendingAddIndex) struct{} { return struct{}{} },
-		AddUnique:           func(catalog.PendingAddUnique) struct{} { return struct{}{} },
-		AddCheck:            func(catalog.PendingAddCheck) struct{} { return struct{}{} },
-		SetNotNull:          func(catalog.PendingSetNotNull) struct{} { return struct{}{} },
-		SetColumnTenantType: func(catalog.PendingSetColumnTenantType) struct{} { return struct{}{} },
-		BackfillColumn:      func(catalog.PendingBackfillColumn) struct{} { return struct{}{} },
-		AddLink: func(op catalog.PendingAddLink) struct{} {
-			for _, l := range t.Links {
-				if l.ID == op.LinkID {
-					addPeer(l.TargetTable)
-					break
-				}
-			}
-			return struct{}{}
-		},
-		RebuildKey: func(op catalog.PendingRebuildKey) struct{} {
-			if op.Target == nil {
-				return struct{}{}
-			}
-			catalog.MatchRebuildKeyTarget(op.Target, catalog.RebuildKeyTargetCases[struct{}]{
-				Index: func(catalog.RebuildIndexTarget) struct{} { return struct{}{} },
-				Unique: func(rt catalog.RebuildUniqueTarget) struct{} {
-					oldID, ok := rebuildOldUniqueID(t, rt.ConstraintID)
-					if !ok {
-						return struct{}{}
-					}
-					for _, in := range t.IncomingTableLinks {
-						if in.TargetUnique == oldID {
-							addPeer(in.Table)
-						}
-					}
-					return struct{}{}
-				},
-			})
-			return struct{}{}
-		},
-	})
 	if len(peerIDs) == 0 {
 		return nil, nil
 	}
@@ -953,21 +916,6 @@ func putUpdatedPeersInTx(tx interface {
 		}
 	}
 	return nil
-}
-
-func rebuildOldUniqueID(t *catalog.Table, shadowID catalog.ConstraintID) (catalog.ConstraintID, bool) {
-	si := slices.IndexFunc(t.Uniques, func(u catalog.Unique) bool { return u.ID == shadowID })
-	if si < 0 {
-		return 0, false
-	}
-	shadow := t.Uniques[si]
-	oi := slices.IndexFunc(t.Uniques, func(u catalog.Unique) bool {
-		return u.ID != shadow.ID && u.Stage == catalog.StagePublic && u.Name == shadow.Name && slices.Equal(u.Columns, shadow.Columns)
-	})
-	if oi < 0 {
-		return 0, false
-	}
-	return t.Uniques[oi].ID, true
 }
 
 func resolveTableIdent(scan catalog.Scan, schemaID, tableID ids.ObjectID) (dberr.Ident, bool) {

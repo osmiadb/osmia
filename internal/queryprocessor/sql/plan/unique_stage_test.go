@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 )
 
 func TestNonPublicUniquesHiddenFromPlannerKeysAndOrder(t *testing.T) {
@@ -62,7 +63,7 @@ func TestNonPublicUniquesHiddenFromPlannerKeysAndOrder(t *testing.T) {
 		t.Fatalf("Reads(u1=5) during REBUILD CONSTRAINT = %q, want public zz_u1", got)
 	}
 
-	// Verify uniqueOrder ignores StageWriteOnly unique constraints.
+	// Verify uniqueOrder ignores non-public unique constraints and honors PUBLIC ones.
 	tblOnlyU := catalog.NewTable(99)
 	if _, err := tblOnlyU.AddColumn("id", tbl.Columns[0].Type); err != nil {
 		t.Fatal(err)
@@ -77,14 +78,24 @@ func TestNonPublicUniquesHiddenFromPlannerKeysAndOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tblOnlyU.Uniques[0].Stage = catalog.StageWriteOnly
-	tblOnlyU.PendingDDL = []catalog.PendingDDL{catalog.PendingAddUnique{
-		Header:       catalog.PendingDDLHeader{JobID: jid1, Stage: catalog.StageWriteOnly},
-		ConstraintID: uid,
-	}}
+	sortKeys := []bind.SortKey{{Value: bind.ColumnAt(1, 0, "v", tblOnlyU.Columns[1].Type)}}
+	for _, stage := range []catalog.SchemaStage{catalog.StageDeleteOnly, catalog.StageWriteOnly} {
+		tblOnlyU.Uniques[0].Stage = stage
+		tblOnlyU.PendingDDL = []catalog.PendingDDL{catalog.PendingAddUnique{
+			Header:       catalog.PendingDDLHeader{JobID: jid1, Stage: stage},
+			ConstraintID: uid,
+		}}
+		p := planOf(t, tblOnlyU, "SELECT DISTINCT v FROM t", nil)
+		s := Scans(p)[0]
+		if uniqueOrder(s, sortKeys) {
+			t.Fatalf("uniqueOrder returned true for %s unique constraint", stage)
+		}
+	}
+	tblOnlyU.Uniques[0].Stage = catalog.StagePublic
+	tblOnlyU.PendingDDL = nil
 	p := planOf(t, tblOnlyU, "SELECT DISTINCT v FROM t", nil)
 	s := Scans(p)[0]
-	if uniqueOrder(s, nil) {
-		t.Fatal("uniqueOrder returned true with empty sort keys")
+	if !uniqueOrder(s, sortKeys) {
+		t.Fatal("uniqueOrder returned false for PUBLIC unique constraint")
 	}
 }

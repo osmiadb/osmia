@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -368,7 +369,9 @@ func TestOnlineRebuildIndexSharedAndRebuildConstraintPeerRepoint(t *testing.T) {
 	}
 
 	// 2. REBUILD CONSTRAINT re-points self-link, child *Table, *Stream, and *Queue atomically
-	// and drops old unique span without aborting an interactive parent UPDATE across the swap.
+	// and drops old unique span: non-reading old-version transactions succeed across the swap,
+	// while writing transactions reading the dropped old unique span conflict (TX_CONFLICT;
+	// batch ExecuteTx retries automatically and succeeds).
 	pBefore := mustTable(t, l, "parent")
 	oldUID := pBefore.Uniques[0].ID
 	resU, _, err := l.StartJob(t.Context(), StartJobRequest{
@@ -396,9 +399,9 @@ func TestOnlineRebuildIndexSharedAndRebuildConstraintPeerRepoint(t *testing.T) {
 		t.Fatalf("REBUILD CONSTRAINT chunk = (%T, %v), want ChunkAdvanced", outU, err)
 	}
 
-	// Interactive parent non-key UPDATE started before the descriptor swap (matching
-	// catsync, where DescriptorKey TablePut is omitted from req.Writes while DroppedSpans
-	// TableDeleteRange IS in req.Writes) must commit cleanly across the swap via BuildAgain.
+	// Build the swap mutations (matching catsync, where DescriptorKey TablePut is
+	// omitted from req.Writes while DroppedSpans TableDeleteRange IS in req.Writes)
+	// and snapshot the old unique entries so we can restore them between sub-checks.
 	pPreSwap := mustTable(t, l, "parent")
 	sSwap, err := l.confirmedSnapshot(t.Context(), 0)
 	if err != nil {
@@ -418,6 +421,22 @@ func TestOnlineRebuildIndexSharedAndRebuildConstraintPeerRepoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	type savedKV struct{ key, val []byte }
+	var savedOldEntries []savedKV
+	sOld, err := l.confirmedSnapshot(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sp := range swapSpans {
+		if err := sOld.Scan(sp.Start, sp.End, func(k, v []byte) error {
+			savedOldEntries = append(savedOldEntries, savedKV{key: append([]byte(nil), k...), val: append([]byte(nil), v...)})
+			return nil
+		}); err != nil {
+			_ = sOld.Close()
+			t.Fatal(err)
+		}
+	}
+	_ = sOld.Close()
 	swapMuts := []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(pBefore.ID), Value: qpMustEncodeDesc(t, pSwapped)}}
 	var swapWrites []commitrequest.Range
 	for _, peer := range updatedSwapPeers {
@@ -431,6 +450,26 @@ func TestOnlineRebuildIndexSharedAndRebuildConstraintPeerRepoint(t *testing.T) {
 		swapWrites = append(swapWrites, commitrequest.Range{Lower: sp.Start, Upper: sp.End})
 		swapMuts = append(swapMuts, logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End})
 	}
+	restorePreSwap := func() {
+		restoreMuts := []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(pBefore.ID), Value: qpMustEncodeDesc(t, pPreSwap)}}
+		for _, peer := range swapPeers {
+			enc, perr := catalog.EncodeDescriptor(peer)
+			if perr != nil {
+				t.Fatal(perr)
+			}
+			restoreMuts = append(restoreMuts, logentry.TablePut{Key: catalog.DescriptorKey(peer.Object().ID), Value: enc})
+		}
+		for _, kv := range savedOldEntries {
+			restoreMuts = append(restoreMuts, logentry.TablePut{Key: kv.key, Value: kv.val})
+		}
+		qpCommitRaw(t, l, commitrequest.Request{
+			Snapshot:      currentCommittedLSN(t, l),
+			Mutations:     restoreMuts,
+			CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+		})
+	}
+
+	// (a) Non-reading interactive PK UPDATE succeeds across the swap via BuildAgain.
 	if err := l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
 		if _, err := it.Execute(step("UPDATE parent SET note = 'across-swap' WHERE id = 2")); err != nil {
 			return Rollback, err
@@ -443,22 +482,73 @@ func TestOnlineRebuildIndexSharedAndRebuildConstraintPeerRepoint(t *testing.T) {
 		})
 		return Commit, nil
 	}); err != nil {
-		t.Fatalf("interactive parent UPDATE across REBUILD CONSTRAINT swap failed: %v", err)
+		t.Fatalf("interactive parent PK UPDATE across REBUILD CONSTRAINT swap failed: %v", err)
 	}
-	// Restore pPreSwap so FinalizeDDLJob itself also runs end-to-end below.
-	restoreMuts := []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(pBefore.ID), Value: qpMustEncodeDesc(t, pPreSwap)}}
-	for _, peer := range swapPeers {
-		enc, perr := catalog.EncodeDescriptor(peer)
-		if perr != nil {
-			t.Fatal(perr)
+
+	// (b) Interactive UPDATE reading the dropped old unique span returns TX_CONFLICT.
+	restorePreSwap()
+	readConflictErr := l.Transaction(t.Context(), Begin{Cap: internalcap.MintLoopbackDataTx()}, func(it *Interactive) (End, error) {
+		if _, err := it.Execute(step("UPDATE parent SET note = 'read-old-unique' WHERE code = 'c2'")); err != nil {
+			return Rollback, err
 		}
-		restoreMuts = append(restoreMuts, logentry.TablePut{Key: catalog.DescriptorKey(peer.Object().ID), Value: enc})
-	}
-	qpCommitRaw(t, l, commitrequest.Request{
-		Snapshot:      currentCommittedLSN(t, l),
-		Mutations:     restoreMuts,
-		CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+		qpCommitRaw(t, l, commitrequest.Request{
+			Snapshot:      currentCommittedLSN(t, l),
+			Writes:        swapWrites,
+			Mutations:     swapMuts,
+			CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+		})
+		return Commit, nil
 	})
+	wantReason(t, "interactive UPDATE reading old unique span across swap", readConflictErr, reasons.TxConflict)
+
+	// (c) Batch ExecuteTx reading the dropped old unique span retries automatically across the swap and succeeds.
+	restorePreSwap()
+	swapSnap := currentCommittedLSN(t, l)
+	swapView, err := l.storage.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	swapBaseCat := ids.CatalogVersion(swapView.CatalogVersion())
+	_ = swapView.Close()
+	var injectedSwap atomic.Bool
+	origAdj := l.adj
+	l.adj = &jobHookAdj{
+		Adjudicator: origAdj,
+		commitFn: func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			if injectedSwap.CompareAndSwap(false, true) {
+				ans, serr := origAdj.Commit(ctx, commitrequest.Request{
+					Snapshot:           swapSnap,
+					BaseCatalogVersion: swapBaseCat,
+					Writes:             swapWrites,
+					Mutations:          swapMuts,
+					CatalogChange:      opt.Some(commitrequest.CatalogChange{}),
+				})
+				if serr != nil || ans.Kind != commitrequest.Committed {
+					return commitrequest.Answer{}, fmt.Errorf("inject swap commit = (%+v, %w), want Committed", ans, serr)
+				}
+				if werr := l.waitApplied(ctx, ans.LSN); werr != nil {
+					return commitrequest.Answer{}, werr
+				}
+			}
+			return origAdj.Commit(ctx, req)
+		},
+	}
+	batchRes, batchErr := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("UPDATE parent SET note = 'batch-across-swap' WHERE code = 'c2' RETURNING note"),
+	}, nil, nil)
+	l.adj = origAdj
+	if batchErr != nil {
+		t.Fatalf("ExecuteTx across REBUILD CONSTRAINT swap failed: %v", batchErr)
+	}
+	if !injectedSwap.Load() {
+		t.Fatal("ExecuteTx test did not inject the swap commit")
+	}
+	if len(batchRes) != 1 || len(batchRes[0].Rows) != 1 || batchRes[0].Rows[0][0].AsString() != "batch-across-swap" {
+		t.Fatalf("ExecuteTx result = %+v, want row ['batch-across-swap']", batchRes)
+	}
+
+	// Restore pPreSwap so FinalizeDDLJob itself also runs end-to-end below.
+	restorePreSwap()
 	if _, err := coord.FinalizeDDLJob(t.Context(), jidU, jobU.Spec.TableID, outU.(ChunkAdvanced).ProcessedRows); err != nil {
 		t.Fatal(err)
 	}
@@ -575,4 +665,203 @@ func TestOnlineRebuildIndexSharedAndRebuildConstraintPeerRepoint(t *testing.T) {
 	wantReason(t, "FinalizeDDLJob with missing peer", err, reasons.Internal)
 	_, err = coord.FailDDLJob(t.Context(), jidMiss, jobMiss.Spec.TableID, reasons.InvalidValue, "abort")
 	wantReason(t, "FailDDLJob with missing peer", err, reasons.Internal)
+}
+
+func TestOversizeKeyDeletesAndUpdatesAcrossOnlineStages(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l,
+		step("CREATE TABLE ov_u (id INT64, big STRING, note STRING, PRIMARY KEY (id))"),
+		// INDEX (note) ensures rows carry rowID != 0 so bitmap forward-key clears run on UPDATE/DELETE.
+		step("CREATE TABLE ov_idx (id INT64, big STRING, note STRING, PRIMARY KEY (id), INDEX (note))"),
+	)
+	big1 := strings.Repeat("a", 5000)
+	big2 := strings.Repeat("b", 5000)
+	big3 := strings.Repeat("c", 5000)
+	big4 := strings.Repeat("d", 5000)
+	big5 := strings.Repeat("e", 5000)
+	big6 := strings.Repeat("f", 5000)
+	execSQL := func(sql string) {
+		t.Helper()
+		if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{step(sql)}, nil, nil); err != nil {
+			t.Fatalf("%s failed: %v", sql, err)
+		}
+	}
+	execSQL(fmt.Sprintf("INSERT INTO ov_u (id, big, note) VALUES (1, '%s', 'n1'), (2, '%s', 'n2'), (3, '%s', 'n3'), (4, '%s', 'n4'), (5, '%s', 'n5'), (6, '%s', 'n6')", big1, big2, big3, big4, big5, big6))
+	execSQL(fmt.Sprintf("INSERT INTO ov_idx (id, big, note) VALUES (1, '%s', 'n1'), (2, '%s', 'n2'), (3, '%s', 'n3'), (4, '%s', 'n4'), (5, '%s', 'n5'), (6, '%s', 'n6')", big1, big2, big3, big4, big5, big6))
+
+	coord := NewJobCoordinator(l)
+	for _, tc := range []struct {
+		name  string
+		table string
+		sql   string
+	}{
+		{name: "unique", table: "ov_u", sql: "START JOB ALTER TABLE ov_u ADD CONSTRAINT u_big UNIQUE (big)"},
+		{name: "index", table: "ov_idx", sql: "START JOB ALTER TABLE ov_idx ADD INDEX (big)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, _, err := l.StartJob(t.Context(), StartJobRequest{SQL: tc.sql, Cap: internalcap.MintLoopbackJob()}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			jid, _ := ids.ParseJobID(res.JobID)
+			job := mustSingleDDLJob(t, coord, jid)
+
+			// StageDeleteOnly: unrelated UPDATE, indexed/unique column UPDATE, and DELETE.
+			execSQL(fmt.Sprintf("UPDATE %s SET note = 'do-note' WHERE id = 1", tc.table))
+			execSQL(fmt.Sprintf("UPDATE %s SET big = 'small-do' WHERE id = 2", tc.table))
+			execSQL(fmt.Sprintf("DELETE FROM %s WHERE id = 3", tc.table))
+
+			if _, err := coord.PromoteDDLJob(t.Context(), jid, job.Spec.TableID, catalog.StageDeleteOnly); err != nil {
+				t.Fatal(err)
+			}
+
+			// StageWriteOnly: unrelated UPDATE, indexed/unique column UPDATE, and DELETE.
+			execSQL(fmt.Sprintf("UPDATE %s SET note = 'wo-note' WHERE id = 4", tc.table))
+			execSQL(fmt.Sprintf("UPDATE %s SET big = 'small-wo' WHERE id = 5", tc.table))
+			execSQL(fmt.Sprintf("DELETE FROM %s WHERE id = 6", tc.table))
+		})
+	}
+}
+
+func TestFailDDLJobRespectsPausedState(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l,
+		step("CREATE TABLE p_job (id INT64, k INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE p_hdr (id INT64, k INT64, PRIMARY KEY (id))"),
+	)
+	coord := NewJobCoordinator(l)
+
+	// 1. Job paused via PAUSE JOB (both Meta record and PendingDDL header paused).
+	res1, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE p_job ADD INDEX (k)",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jid1, _ := ids.ParseJobID(res1.JobID)
+	job1 := mustSingleDDLJob(t, coord, jid1)
+	if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, fmt.Sprintf("PAUSE JOB '%s'", res1.JobID), nil, internalcap.MintLoopbackJob()); err != nil {
+		t.Fatal(err)
+	}
+	got1, err := coord.FailDDLJob(t.Context(), jid1, job1.Spec.TableID, reasons.InvalidValue, "late failure")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got1.Paused || got1.Done {
+		t.Fatalf("FailDDLJob on PAUSED job = %+v, want Paused=true Done=false", got1)
+	}
+	if st := mustSingleDDLJob(t, coord, jid1).Record.State(); st != jobfmt.JobStatePaused {
+		t.Fatalf("job state after FailDDLJob on PAUSED job = %s, want PAUSED", st)
+	}
+	if len(mustTable(t, l, "p_job").PendingDDL) != 1 {
+		t.Fatal("FailDDLJob cleared PendingDDL on PAUSED job")
+	}
+
+	// 2. Meta record still RUNNING while PendingDDL header has Paused=true.
+	res2, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE p_hdr ADD INDEX (k)",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jid2, _ := ids.ParseJobID(res2.JobID)
+	job2 := mustSingleDDLJob(t, coord, jid2)
+	pausedHdrTbl, err := catalog.SetPendingDDLPaused(mustTable(t, l, "p_hdr"), jid2, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qpCommitRaw(t, l, commitrequest.Request{
+		Snapshot:      currentCommittedLSN(t, l),
+		Writes:        []commitrequest.Range{commitrequest.Point(catalog.DescriptorKey(job2.Spec.TableID))},
+		Mutations:     []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(job2.Spec.TableID), Value: qpMustEncodeDesc(t, pausedHdrTbl)}},
+		CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+	})
+	got2, err := coord.FailDDLJob(t.Context(), jid2, job2.Spec.TableID, reasons.InvalidValue, "late failure")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got2.Paused || got2.Done {
+		t.Fatalf("FailDDLJob with paused header = %+v, want Paused=true Done=false", got2)
+	}
+	if st := mustSingleDDLJob(t, coord, jid2).Record.State(); st != jobfmt.JobStateRunning {
+		t.Fatalf("job state after FailDDLJob with paused header = %s, want RUNNING", st)
+	}
+	if len(mustTable(t, l, "p_hdr").PendingDDL) != 1 {
+		t.Fatal("FailDDLJob cleared PendingDDL when header was paused")
+	}
+}
+
+func TestFailDDLJobAddLinkRemovesParentIncomingLink(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l,
+		step("CREATE TABLE lnk_parent (id INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE lnk_child (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid))"),
+	)
+	parent := mustTable(t, l, "lnk_parent")
+	child := mustTable(t, l, "lnk_child")
+	jid, err := ids.ParseJobID("01947c00-0000-7000-8000-000000000901")
+	if err != nil {
+		t.Fatal(err)
+	}
+	childStaged, err := catalog.BeginOnlineDDL(child, jid, catalog.StartAddLink{
+		Link: catalog.Link{
+			Name:         "p_link",
+			Columns:      []catalog.ColumnID{2},
+			TargetTable:  parent.ID,
+			TargetSchema: "public",
+			TargetName:   "lnk_parent",
+			Enforced:     true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkID := childStaged.Links[0].ID
+	parentStaged := parent.Clone()
+	parentStaged.AddIncomingTableLink(catalog.IncomingTableLink{
+		ChildKind:    catalog.KindTable,
+		Table:        child.ID,
+		Link:         linkID,
+		TableName:    "public.lnk_child",
+		LinkName:     "p_link",
+		Enforced:     true,
+		TargetUnique: 0,
+		Stage:        catalog.StageWriteOnly,
+	})
+	qpCommitRaw(t, l, commitrequest.Request{
+		Snapshot: currentCommittedLSN(t, l),
+		Writes: []commitrequest.Range{
+			commitrequest.Point(catalog.DescriptorKey(child.ID)),
+			commitrequest.Point(catalog.DescriptorKey(parent.ID)),
+		},
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: catalog.DescriptorKey(child.ID), Value: qpMustEncodeDesc(t, childStaged)},
+			logentry.TablePut{Key: catalog.DescriptorKey(parent.ID), Value: qpMustEncodeDesc(t, parentStaged)},
+		},
+		CatalogChange: opt.Some(commitrequest.CatalogChange{}),
+	})
+	putDirectJob(t, l, jobfmt.JobRecord{
+		ID:            jid,
+		Statement:     "START JOB ALTER TABLE lnk_child ADD LINK p_link (pid) TO lnk_parent ENFORCED",
+		Status:        jobfmt.StatusRunning{},
+		ProcessedRows: 0,
+		StartedAt:     0,
+		StopSeq:       0,
+		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
+		Spec:          jobfmt.DDLJobSpec{NamespaceID: 1, TableID: child.ID, CatalogVersion: 1},
+	})
+
+	coord := NewJobCoordinator(l)
+	if _, err := coord.FailDDLJob(t.Context(), jid, child.ID, reasons.ReferenceViolation, "missing parent"); err != nil {
+		t.Fatalf("FailDDLJob(ADD LINK) = %v", err)
+	}
+	if got := mustTable(t, l, "lnk_parent").IncomingTableLinks; len(got) != 0 {
+		t.Fatalf("parent IncomingTableLinks after abort = %+v, want empty", got)
+	}
+	childAfter := mustTable(t, l, "lnk_child")
+	if len(childAfter.Links) != 0 || len(childAfter.PendingDDL) != 0 {
+		t.Fatalf("child after abort = links %+v pending %+v, want empty", childAfter.Links, childAfter.PendingDDL)
+	}
 }

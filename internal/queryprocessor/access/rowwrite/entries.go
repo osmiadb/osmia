@@ -202,6 +202,12 @@ func (cw *changeWriter) removeEntries(c Change) error {
 	}
 	for _, ch := range changes {
 		for _, e := range ch.gone {
+			// Skip keys exceeding KeyMaxBytes because no committed unique
+			// entry can exceed that limit (for example, a row written before
+			// the constraint existed or while StageDeleteOnly was active).
+			if len(e.key) > codec.KeyMaxBytes {
+				continue
+			}
 			if err := cw.w.Delete(e.key); err != nil {
 				return err
 			}

@@ -205,10 +205,7 @@ func bindStartJobRebuildConstraint(b alterBinder, s *syntax.SchemaAlteration, a 
 		return nil, notFoundIdent(catalog.ObjectConstraint, dberr.Qualified(qualifiedIdent(a.full), dberr.IdentOf(s.ConstraintName)))
 	}
 	oldU := oldTbl.Uniques[i]
-	hasIncomingWO := slices.ContainsFunc(oldTbl.IncomingTableLinks, func(in catalog.IncomingTableLink) bool {
-		return in.Stage == catalog.StageWriteOnly && in.TargetUnique == oldU.ID
-	})
-	if !hasIncomingWO && len(oldTbl.PendingDDL) > 0 {
+	if len(oldTbl.PendingDDL) > 0 {
 		return nil, jobInProgressErr(oldTbl.PendingDDL[0].DDLHeader().JobID, a.full, dberr.Sprintf("REBUILD CONSTRAINT"))
 	}
 	return &DDLJobPlan{

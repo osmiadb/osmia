@@ -407,6 +407,11 @@ func (cw *changeWriter) editBits(spec codec.BitmapIndexSpec, kt keyspace.Tenant,
 		if err != nil {
 			return err
 		}
+		// Skip clearing keys exceeding KeyMaxBytes because no committed
+		// forward chunk key can exceed that limit.
+		if !set && len(fwdKey) > codec.KeyMaxBytes {
+			continue
+		}
 		if set {
 			err = cw.w.SetBitmapBit(fwdKey, offset)
 		} else {

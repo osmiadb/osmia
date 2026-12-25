@@ -609,33 +609,20 @@ func FinalizeOnlineDDL(t *Table, jobID ids.JobID, peers []Descriptor, tenantTarg
 		RebuildKey: func(op PendingRebuildKey) error {
 			return MatchRebuildKeyTarget(op.Target, RebuildKeyTargetCases[error]{
 				Index: func(rt RebuildIndexTarget) error {
-					si := slices.IndexFunc(out.Indexes, func(ix Index) bool { return ix.ID == rt.IndexID })
-					if si < 0 {
-						return fmt.Errorf("shadow index %d not found on table %d", rt.IndexID, out.ID)
-					}
-					shadow := out.Indexes[si]
-					oi := slices.IndexFunc(out.Indexes, func(ix Index) bool {
-						return ix.ID != shadow.ID && ix.Stage == StagePublic && ix.Column == shadow.Column
-					})
-					if oi < 0 {
-						return fmt.Errorf("public index for shadow index %d not found on table %d", rt.IndexID, out.ID)
+					si, oi, err := rebuildIndexCounterparts(out, rt.IndexID)
+					if err != nil {
+						return err
 					}
 					out.Indexes[si].Stage = StagePublic
 					out.Indexes = slices.Delete(out.Indexes, oi, oi+1)
 					return nil
 				},
 				Unique: func(rt RebuildUniqueTarget) error {
-					si := slices.IndexFunc(out.Uniques, func(u Unique) bool { return u.ID == rt.ConstraintID })
-					if si < 0 {
-						return fmt.Errorf("shadow unique constraint %d not found on table %d", rt.ConstraintID, out.ID)
+					si, oi, err := rebuildUniqueCounterparts(out, rt.ConstraintID)
+					if err != nil {
+						return err
 					}
 					shadow := out.Uniques[si]
-					oi := slices.IndexFunc(out.Uniques, func(u Unique) bool {
-						return u.ID != shadow.ID && u.Stage == StagePublic && u.Name == shadow.Name && slices.Equal(u.Columns, shadow.Columns)
-					})
-					if oi < 0 {
-						return fmt.Errorf("public unique constraint for shadow %d not found on table %d", rt.ConstraintID, out.ID)
-					}
 					oldID := out.Uniques[oi].ID
 					out.Uniques[si].Stage = StagePublic
 					out.Uniques = slices.Delete(out.Uniques, oi, oi+1)
@@ -870,6 +857,106 @@ func WriteColumnType(t *Table, colID ColumnID, tenantTarget opt.Val[types.Nomina
 		}
 	}
 	return typ, nil
+}
+
+// OnlineDDLPeerIDs returns the deduplicated IDs of peer descriptors (other
+// than t.ID) that finalizing or aborting jobID on t touches. It returns an
+// error if jobID is missing from t.PendingDDL or if a referenced link,
+// rebuild target, or public counterpart is missing or inconsistent.
+func OnlineDDLPeerIDs(t *Table, jobID ids.JobID) ([]ObjectID, error) {
+	_, p, err := findPendingDDL(t, jobID)
+	if err != nil {
+		return nil, err
+	}
+	var peerIDs []ObjectID
+	addPeer := func(id ObjectID) {
+		if id == t.ID || slices.Contains(peerIDs, id) {
+			return
+		}
+		peerIDs = append(peerIDs, id)
+	}
+	err = MatchPendingDDL(p, PendingDDLCases[error]{
+		AddIndex:            func(PendingAddIndex) error { return nil },
+		AddUnique:           func(PendingAddUnique) error { return nil },
+		AddCheck:            func(PendingAddCheck) error { return nil },
+		SetNotNull:          func(PendingSetNotNull) error { return nil },
+		SetColumnTenantType: func(PendingSetColumnTenantType) error { return nil },
+		BackfillColumn:      func(PendingBackfillColumn) error { return nil },
+		AddLink: func(op PendingAddLink) error {
+			i := slices.IndexFunc(t.Links, func(l Link) bool { return l.ID == op.LinkID })
+			if i < 0 {
+				return fmt.Errorf("link %d not found on table %d", op.LinkID, t.ID)
+			}
+			target := t.Links[i].TargetTable
+			if target == 0 {
+				return fmt.Errorf("link %d on table %d has zero target table", op.LinkID, t.ID)
+			}
+			addPeer(target)
+			return nil
+		},
+		RebuildKey: func(op PendingRebuildKey) error {
+			if op.Target == nil {
+				return fmt.Errorf("pending rebuild_key has nil target on table %d", t.ID)
+			}
+			return MatchRebuildKeyTarget(op.Target, RebuildKeyTargetCases[error]{
+				Index: func(rt RebuildIndexTarget) error {
+					_, _, err := rebuildIndexCounterparts(t, rt.IndexID)
+					return err
+				},
+				Unique: func(rt RebuildUniqueTarget) error {
+					_, oi, err := rebuildUniqueCounterparts(t, rt.ConstraintID)
+					if err != nil {
+						return err
+					}
+					oldID := t.Uniques[oi].ID
+					for _, in := range t.IncomingTableLinks {
+						if in.TargetUnique != oldID {
+							continue
+						}
+						if in.Table == 0 {
+							return fmt.Errorf("incoming link %d targeting unique %d on table %d has zero table ID", in.Link, oldID, t.ID)
+						}
+						addPeer(in.Table)
+					}
+					return nil
+				},
+			})
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("online DDL peer IDs for job %s: %w", jobID, err)
+	}
+	return peerIDs, nil
+}
+
+func rebuildIndexCounterparts(t *Table, shadowID IndexID) (shadowIdx, publicIdx int, err error) {
+	si := slices.IndexFunc(t.Indexes, func(ix Index) bool { return ix.ID == shadowID })
+	if si < 0 {
+		return -1, -1, fmt.Errorf("shadow index %d not found on table %d", shadowID, t.ID)
+	}
+	shadow := t.Indexes[si]
+	oi := slices.IndexFunc(t.Indexes, func(ix Index) bool {
+		return ix.ID != shadow.ID && ix.Stage == StagePublic && ix.Column == shadow.Column
+	})
+	if oi < 0 {
+		return -1, -1, fmt.Errorf("public index for shadow index %d not found on table %d", shadowID, t.ID)
+	}
+	return si, oi, nil
+}
+
+func rebuildUniqueCounterparts(t *Table, shadowID ConstraintID) (shadowIdx, publicIdx int, err error) {
+	si := slices.IndexFunc(t.Uniques, func(u Unique) bool { return u.ID == shadowID })
+	if si < 0 {
+		return -1, -1, fmt.Errorf("shadow unique constraint %d not found on table %d", shadowID, t.ID)
+	}
+	shadow := t.Uniques[si]
+	oi := slices.IndexFunc(t.Uniques, func(u Unique) bool {
+		return u.ID != shadow.ID && u.Stage == StagePublic && u.Name == shadow.Name && slices.Equal(u.Columns, shadow.Columns)
+	})
+	if oi < 0 {
+		return -1, -1, fmt.Errorf("public unique constraint for shadow %d not found on table %d", shadowID, t.ID)
+	}
+	return si, oi, nil
 }
 
 func setIndexStage(t *Table, id IndexID, stage SchemaStage) error {

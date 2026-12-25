@@ -24,6 +24,8 @@ type UnfenceTenant struct {
 
 func (*FenceTenant) bound()                                                            {}
 func (*UnfenceTenant) bound()                                                          {}
+func (s *FenceTenant) accept(v statementVisitors)                                      { v.dml.fenceTenant(s) }
+func (s *UnfenceTenant) accept(v statementVisitors)                                    { v.dml.unfenceTenant(s) }
 func (*UnfenceTenant) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
 
 // bindFenceTenant binds FENCE TENANT [REPLACE <expr> | FORCE]. The

@@ -242,7 +242,7 @@ func buildPlannedLinkHop(origin bind.Table, hop bind.LinkHop) (PlannedLinkHop, b
 		}
 		return out, true
 	}
-	if !catalog.HasBitmapIndexes(origin.Def) {
+	if !catalog.HasPublicBitmapIndexes(origin.Def) {
 		return PlannedLinkHop{}, false
 	}
 	solePK := catalog.ColumnID(0)
@@ -455,7 +455,7 @@ func extractLinkPred(lc bind.LinkColumn, t *bind.Table, bmCols map[catalog.ColPo
 			if rc.multiShortcutNullHop.IsSome() && mode == linkMatchExact {
 				return nil
 			}
-			if catalog.HasBitmapIndexes(rc.target.Def) {
+			if catalog.HasPublicBitmapIndexes(rc.target.Def) {
 				tw := spec.leaf(rc.targetPos, bitmapColumns(rc.target.Def), true, pkAndUniqueKeyDefs(rc.target.Def)[0], mode)
 				if tw == nil {
 					return nil
@@ -532,7 +532,7 @@ func extractLinkIsNull(lc bind.LinkColumn, t *bind.Table, bmCols map[catalog.Col
 		},
 		Remote: func(rc remoteLinkChain) BitmapPredicate {
 			nullHop, isMultiNullable := rc.multiShortcutNullHop.Get()
-			if catalog.HasBitmapIndexes(rc.target.Def) {
+			if catalog.HasPublicBitmapIndexes(rc.target.Def) {
 				tBMCols := bitmapColumns(rc.target.Def)
 				tPKKey := pkAndUniqueKeyDefs(rc.target.Def)[0]
 				var tw BitmapPredicate
@@ -567,7 +567,7 @@ func extractLinkHas(op hasOp, lc bind.LinkColumn, val *bind.Expr, t *bind.Table,
 	return matchResolvedLinkChain(chain, resolvedLinkChainCases[BitmapPredicate]{
 		Local: func(localShortcutChain) BitmapPredicate { return nil },
 		Remote: func(rc remoteLinkChain) BitmapPredicate {
-			if !catalog.HasBitmapIndexes(rc.target.Def) {
+			if !catalog.HasPublicBitmapIndexes(rc.target.Def) {
 				return nil
 			}
 			tw := extractHasLeaf(op, rc.targetPos, val, bitmapColumns(rc.target.Def))

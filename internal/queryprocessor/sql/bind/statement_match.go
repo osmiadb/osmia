@@ -22,6 +22,7 @@ type StatementCases[R any] struct {
 	CreateTable       func(*CreateTable) R
 	DropTable         func(*DropTable) R
 	AlterTable        func(*AlterTable) R
+	DDLJobPlan        func(*DDLJobPlan) R
 	CreateStream      func(*CreateStream) R
 	AlterStream       func(*AlterStream) R
 	DropStream        func(*DropStream) R
@@ -57,14 +58,14 @@ type StatementCases[R any] struct {
 	Nothing           func(*Nothing) R
 }
 
-// MatchStatement runs the handler in c matching s.
-func MatchStatement[R any](s Statement, c StatementCases[R]) R {
-	m := &statementMatcher[R]{cases: c}
-	s.accept(m)
-	return m.out
+type statementVisitors struct {
+	dml    queryDMLVisitor
+	schema schemaDDLVisitor
+	stream streamQueueVisitor
+	auth   authControlVisitor
 }
 
-type statementVisitor interface {
+type queryDMLVisitor interface {
 	selectStmt(*Select)
 	explain(*Explain)
 	insert(*Insert)
@@ -75,6 +76,9 @@ type statementVisitor interface {
 	purgeTenant(*PurgeTenant)
 	fenceTenant(*FenceTenant)
 	unfenceTenant(*UnfenceTenant)
+}
+
+type schemaDDLVisitor interface {
 	createSchema(*CreateSchema)
 	dropSchema(*DropSchema)
 	createType(*CreateType)
@@ -82,6 +86,10 @@ type statementVisitor interface {
 	createTable(*CreateTable)
 	dropTable(*DropTable)
 	alterTable(*AlterTable)
+	ddlJobPlan(*DDLJobPlan)
+}
+
+type streamQueueVisitor interface {
 	createStream(*CreateStream)
 	alterStream(*AlterStream)
 	dropStream(*DropStream)
@@ -102,6 +110,9 @@ type statementVisitor interface {
 	createSchedule(*CreateSchedule)
 	alterSchedule(*AlterSchedule)
 	dropSchedule(*DropSchedule)
+}
+
+type authControlVisitor interface {
 	createRole(*CreateRole)
 	dropRole(*DropRole)
 	grantRole(*GrantRole)
@@ -117,123 +128,107 @@ type statementVisitor interface {
 	nothing(*Nothing)
 }
 
-type statementMatcher[R any] struct {
-	cases StatementCases[R]
-	out   R
+type queryDMLMatcher[R any] struct {
+	cases *StatementCases[R]
+	out   *R
 }
 
-func (m *statementMatcher[R]) selectStmt(s *Select)           { m.out = m.cases.Select(s) }
-func (m *statementMatcher[R]) explain(s *Explain)             { m.out = m.cases.Explain(s) }
-func (m *statementMatcher[R]) insert(s *Insert)               { m.out = m.cases.Insert(s) }
-func (m *statementMatcher[R]) update(s *Update)               { m.out = m.cases.Update(s) }
-func (m *statementMatcher[R]) deleteStmt(s *Delete)           { m.out = m.cases.Delete(s) }
-func (m *statementMatcher[R]) truncateTable(s *TruncateTable) { m.out = m.cases.TruncateTable(s) }
-func (m *statementMatcher[R]) setAutoIncrement(s *SetAutoIncrement) {
-	m.out = m.cases.SetAutoIncrement(s)
+func (m queryDMLMatcher[R]) selectStmt(s *Select)           { *m.out = m.cases.Select(s) }
+func (m queryDMLMatcher[R]) explain(s *Explain)             { *m.out = m.cases.Explain(s) }
+func (m queryDMLMatcher[R]) insert(s *Insert)               { *m.out = m.cases.Insert(s) }
+func (m queryDMLMatcher[R]) update(s *Update)               { *m.out = m.cases.Update(s) }
+func (m queryDMLMatcher[R]) deleteStmt(s *Delete)           { *m.out = m.cases.Delete(s) }
+func (m queryDMLMatcher[R]) truncateTable(s *TruncateTable) { *m.out = m.cases.TruncateTable(s) }
+func (m queryDMLMatcher[R]) setAutoIncrement(s *SetAutoIncrement) {
+	*m.out = m.cases.SetAutoIncrement(s)
 }
-func (m *statementMatcher[R]) purgeTenant(s *PurgeTenant)         { m.out = m.cases.PurgeTenant(s) }
-func (m *statementMatcher[R]) fenceTenant(s *FenceTenant)         { m.out = m.cases.FenceTenant(s) }
-func (m *statementMatcher[R]) unfenceTenant(s *UnfenceTenant)     { m.out = m.cases.UnfenceTenant(s) }
-func (m *statementMatcher[R]) createSchema(s *CreateSchema)       { m.out = m.cases.CreateSchema(s) }
-func (m *statementMatcher[R]) dropSchema(s *DropSchema)           { m.out = m.cases.DropSchema(s) }
-func (m *statementMatcher[R]) createType(s *CreateType)           { m.out = m.cases.CreateType(s) }
-func (m *statementMatcher[R]) dropType(s *DropType)               { m.out = m.cases.DropType(s) }
-func (m *statementMatcher[R]) createTable(s *CreateTable)         { m.out = m.cases.CreateTable(s) }
-func (m *statementMatcher[R]) dropTable(s *DropTable)             { m.out = m.cases.DropTable(s) }
-func (m *statementMatcher[R]) alterTable(s *AlterTable)           { m.out = m.cases.AlterTable(s) }
-func (m *statementMatcher[R]) createStream(s *CreateStream)       { m.out = m.cases.CreateStream(s) }
-func (m *statementMatcher[R]) alterStream(s *AlterStream)         { m.out = m.cases.AlterStream(s) }
-func (m *statementMatcher[R]) dropStream(s *DropStream)           { m.out = m.cases.DropStream(s) }
-func (m *statementMatcher[R]) truncateStream(s *TruncateStream)   { m.out = m.cases.TruncateStream(s) }
-func (m *statementMatcher[R]) createQueue(s *CreateQueue)         { m.out = m.cases.CreateQueue(s) }
-func (m *statementMatcher[R]) truncateQueue(s *TruncateQueue)     { m.out = m.cases.TruncateQueue(s) }
-func (m *statementMatcher[R]) emit(s *Emit)                       { m.out = m.cases.Emit(s) }
-func (m *statementMatcher[R]) cancel(s *Cancel)                   { m.out = m.cases.Cancel(s) }
-func (m *statementMatcher[R]) triggerSchedule(s *TriggerSchedule) { m.out = m.cases.TriggerSchedule(s) }
-func (m *statementMatcher[R]) settle(s *Settle)                   { m.out = m.cases.Settle(s) }
-func (m *statementMatcher[R]) insertDeadLetters(s *InsertDeadLetters) {
-	m.out = m.cases.InsertDeadLetters(s)
-}
-func (m *statementMatcher[R]) redrive(s *Redrive) { m.out = m.cases.Redrive(s) }
-func (m *statementMatcher[R]) deleteDeadLetters(s *DeleteDeadLetters) {
-	m.out = m.cases.DeleteDeadLetters(s)
-}
-func (m *statementMatcher[R]) seekConsumer(s *SeekConsumer)       { m.out = m.cases.SeekConsumer(s) }
-func (m *statementMatcher[R]) createConsumer(s *CreateConsumer)   { m.out = m.cases.CreateConsumer(s) }
-func (m *statementMatcher[R]) alterConsumer(s *AlterConsumer)     { m.out = m.cases.AlterConsumer(s) }
-func (m *statementMatcher[R]) dropConsumer(s *DropConsumer)       { m.out = m.cases.DropConsumer(s) }
-func (m *statementMatcher[R]) createSchedule(s *CreateSchedule)   { m.out = m.cases.CreateSchedule(s) }
-func (m *statementMatcher[R]) alterSchedule(s *AlterSchedule)     { m.out = m.cases.AlterSchedule(s) }
-func (m *statementMatcher[R]) dropSchedule(s *DropSchedule)       { m.out = m.cases.DropSchedule(s) }
-func (m *statementMatcher[R]) createRole(s *CreateRole)           { m.out = m.cases.CreateRole(s) }
-func (m *statementMatcher[R]) dropRole(s *DropRole)               { m.out = m.cases.DropRole(s) }
-func (m *statementMatcher[R]) grantRole(s *GrantRole)             { m.out = m.cases.GrantRole(s) }
-func (m *statementMatcher[R]) revokeRole(s *RevokeRole)           { m.out = m.cases.RevokeRole(s) }
-func (m *statementMatcher[R]) grantPrivileges(s *GrantPrivileges) { m.out = m.cases.GrantPrivileges(s) }
-func (m *statementMatcher[R]) revokePrivileges(s *RevokePrivileges) {
-	m.out = m.cases.RevokePrivileges(s)
-}
-func (m *statementMatcher[R]) createToken(s *CreateToken) { m.out = m.cases.CreateToken(s) }
-func (m *statementMatcher[R]) alterToken(s *AlterToken)   { m.out = m.cases.AlterToken(s) }
-func (m *statementMatcher[R]) dropToken(s *DropToken)     { m.out = m.cases.DropToken(s) }
-func (m *statementMatcher[R]) createTokenIssuer(s *CreateTokenIssuer) {
-	m.out = m.cases.CreateTokenIssuer(s)
-}
-func (m *statementMatcher[R]) alterTokenIssuer(s *AlterTokenIssuer) {
-	m.out = m.cases.AlterTokenIssuer(s)
-}
-func (m *statementMatcher[R]) dropTokenIssuer(s *DropTokenIssuer) {
-	m.out = m.cases.DropTokenIssuer(s)
-}
-func (m *statementMatcher[R]) nothing(s *Nothing) { m.out = m.cases.Nothing(s) }
+func (m queryDMLMatcher[R]) purgeTenant(s *PurgeTenant)     { *m.out = m.cases.PurgeTenant(s) }
+func (m queryDMLMatcher[R]) fenceTenant(s *FenceTenant)     { *m.out = m.cases.FenceTenant(s) }
+func (m queryDMLMatcher[R]) unfenceTenant(s *UnfenceTenant) { *m.out = m.cases.UnfenceTenant(s) }
 
-func (s *Select) accept(v statementVisitor)            { v.selectStmt(s) }
-func (s *Explain) accept(v statementVisitor)           { v.explain(s) }
-func (s *Insert) accept(v statementVisitor)            { v.insert(s) }
-func (s *Update) accept(v statementVisitor)            { v.update(s) }
-func (s *Delete) accept(v statementVisitor)            { v.deleteStmt(s) }
-func (s *TruncateTable) accept(v statementVisitor)     { v.truncateTable(s) }
-func (s *SetAutoIncrement) accept(v statementVisitor)  { v.setAutoIncrement(s) }
-func (s *PurgeTenant) accept(v statementVisitor)       { v.purgeTenant(s) }
-func (s *FenceTenant) accept(v statementVisitor)       { v.fenceTenant(s) }
-func (s *UnfenceTenant) accept(v statementVisitor)     { v.unfenceTenant(s) }
-func (s *CreateSchema) accept(v statementVisitor)      { v.createSchema(s) }
-func (s *DropSchema) accept(v statementVisitor)        { v.dropSchema(s) }
-func (s *CreateType) accept(v statementVisitor)        { v.createType(s) }
-func (s *DropType) accept(v statementVisitor)          { v.dropType(s) }
-func (s *CreateTable) accept(v statementVisitor)       { v.createTable(s) }
-func (s *DropTable) accept(v statementVisitor)         { v.dropTable(s) }
-func (s *AlterTable) accept(v statementVisitor)        { v.alterTable(s) }
-func (s *CreateStream) accept(v statementVisitor)      { v.createStream(s) }
-func (s *AlterStream) accept(v statementVisitor)       { v.alterStream(s) }
-func (s *DropStream) accept(v statementVisitor)        { v.dropStream(s) }
-func (s *TruncateStream) accept(v statementVisitor)    { v.truncateStream(s) }
-func (s *CreateQueue) accept(v statementVisitor)       { v.createQueue(s) }
-func (s *TruncateQueue) accept(v statementVisitor)     { v.truncateQueue(s) }
-func (s *Emit) accept(v statementVisitor)              { v.emit(s) }
-func (s *Cancel) accept(v statementVisitor)            { v.cancel(s) }
-func (s *TriggerSchedule) accept(v statementVisitor)   { v.triggerSchedule(s) }
-func (s *Settle) accept(v statementVisitor)            { v.settle(s) }
-func (s *InsertDeadLetters) accept(v statementVisitor) { v.insertDeadLetters(s) }
-func (s *Redrive) accept(v statementVisitor)           { v.redrive(s) }
-func (s *DeleteDeadLetters) accept(v statementVisitor) { v.deleteDeadLetters(s) }
-func (s *SeekConsumer) accept(v statementVisitor)      { v.seekConsumer(s) }
-func (s *CreateConsumer) accept(v statementVisitor)    { v.createConsumer(s) }
-func (s *AlterConsumer) accept(v statementVisitor)     { v.alterConsumer(s) }
-func (s *DropConsumer) accept(v statementVisitor)      { v.dropConsumer(s) }
-func (s *CreateSchedule) accept(v statementVisitor)    { v.createSchedule(s) }
-func (s *AlterSchedule) accept(v statementVisitor)     { v.alterSchedule(s) }
-func (s *DropSchedule) accept(v statementVisitor)      { v.dropSchedule(s) }
-func (s *CreateRole) accept(v statementVisitor)        { v.createRole(s) }
-func (s *DropRole) accept(v statementVisitor)          { v.dropRole(s) }
-func (s *GrantRole) accept(v statementVisitor)         { v.grantRole(s) }
-func (s *RevokeRole) accept(v statementVisitor)        { v.revokeRole(s) }
-func (s *GrantPrivileges) accept(v statementVisitor)   { v.grantPrivileges(s) }
-func (s *RevokePrivileges) accept(v statementVisitor)  { v.revokePrivileges(s) }
-func (s *CreateToken) accept(v statementVisitor)       { v.createToken(s) }
-func (s *AlterToken) accept(v statementVisitor)        { v.alterToken(s) }
-func (s *DropToken) accept(v statementVisitor)         { v.dropToken(s) }
-func (s *CreateTokenIssuer) accept(v statementVisitor) { v.createTokenIssuer(s) }
-func (s *AlterTokenIssuer) accept(v statementVisitor)  { v.alterTokenIssuer(s) }
-func (s *DropTokenIssuer) accept(v statementVisitor)   { v.dropTokenIssuer(s) }
-func (s *Nothing) accept(v statementVisitor)           { v.nothing(s) }
+type schemaDDLMatcher[R any] struct {
+	cases *StatementCases[R]
+	out   *R
+}
+
+func (m schemaDDLMatcher[R]) createSchema(s *CreateSchema) { *m.out = m.cases.CreateSchema(s) }
+func (m schemaDDLMatcher[R]) dropSchema(s *DropSchema)     { *m.out = m.cases.DropSchema(s) }
+func (m schemaDDLMatcher[R]) createType(s *CreateType)     { *m.out = m.cases.CreateType(s) }
+func (m schemaDDLMatcher[R]) dropType(s *DropType)         { *m.out = m.cases.DropType(s) }
+func (m schemaDDLMatcher[R]) createTable(s *CreateTable)   { *m.out = m.cases.CreateTable(s) }
+func (m schemaDDLMatcher[R]) dropTable(s *DropTable)       { *m.out = m.cases.DropTable(s) }
+func (m schemaDDLMatcher[R]) alterTable(s *AlterTable)     { *m.out = m.cases.AlterTable(s) }
+func (m schemaDDLMatcher[R]) ddlJobPlan(s *DDLJobPlan)     { *m.out = m.cases.DDLJobPlan(s) }
+
+type streamQueueMatcher[R any] struct {
+	cases *StatementCases[R]
+	out   *R
+}
+
+func (m streamQueueMatcher[R]) createStream(s *CreateStream)     { *m.out = m.cases.CreateStream(s) }
+func (m streamQueueMatcher[R]) alterStream(s *AlterStream)       { *m.out = m.cases.AlterStream(s) }
+func (m streamQueueMatcher[R]) dropStream(s *DropStream)         { *m.out = m.cases.DropStream(s) }
+func (m streamQueueMatcher[R]) truncateStream(s *TruncateStream) { *m.out = m.cases.TruncateStream(s) }
+func (m streamQueueMatcher[R]) createQueue(s *CreateQueue)       { *m.out = m.cases.CreateQueue(s) }
+func (m streamQueueMatcher[R]) truncateQueue(s *TruncateQueue)   { *m.out = m.cases.TruncateQueue(s) }
+func (m streamQueueMatcher[R]) emit(s *Emit)                     { *m.out = m.cases.Emit(s) }
+func (m streamQueueMatcher[R]) cancel(s *Cancel)                 { *m.out = m.cases.Cancel(s) }
+func (m streamQueueMatcher[R]) triggerSchedule(s *TriggerSchedule) {
+	*m.out = m.cases.TriggerSchedule(s)
+}
+func (m streamQueueMatcher[R]) settle(s *Settle) { *m.out = m.cases.Settle(s) }
+func (m streamQueueMatcher[R]) insertDeadLetters(s *InsertDeadLetters) {
+	*m.out = m.cases.InsertDeadLetters(s)
+}
+func (m streamQueueMatcher[R]) redrive(s *Redrive) { *m.out = m.cases.Redrive(s) }
+func (m streamQueueMatcher[R]) deleteDeadLetters(s *DeleteDeadLetters) {
+	*m.out = m.cases.DeleteDeadLetters(s)
+}
+func (m streamQueueMatcher[R]) seekConsumer(s *SeekConsumer)     { *m.out = m.cases.SeekConsumer(s) }
+func (m streamQueueMatcher[R]) createConsumer(s *CreateConsumer) { *m.out = m.cases.CreateConsumer(s) }
+func (m streamQueueMatcher[R]) alterConsumer(s *AlterConsumer)   { *m.out = m.cases.AlterConsumer(s) }
+func (m streamQueueMatcher[R]) dropConsumer(s *DropConsumer)     { *m.out = m.cases.DropConsumer(s) }
+func (m streamQueueMatcher[R]) createSchedule(s *CreateSchedule) { *m.out = m.cases.CreateSchedule(s) }
+func (m streamQueueMatcher[R]) alterSchedule(s *AlterSchedule)   { *m.out = m.cases.AlterSchedule(s) }
+func (m streamQueueMatcher[R]) dropSchedule(s *DropSchedule)     { *m.out = m.cases.DropSchedule(s) }
+
+type authControlMatcher[R any] struct {
+	cases *StatementCases[R]
+	out   *R
+}
+
+func (m authControlMatcher[R]) createRole(s *CreateRole) { *m.out = m.cases.CreateRole(s) }
+func (m authControlMatcher[R]) dropRole(s *DropRole)     { *m.out = m.cases.DropRole(s) }
+func (m authControlMatcher[R]) grantRole(s *GrantRole)   { *m.out = m.cases.GrantRole(s) }
+func (m authControlMatcher[R]) revokeRole(s *RevokeRole) { *m.out = m.cases.RevokeRole(s) }
+func (m authControlMatcher[R]) grantPrivileges(s *GrantPrivileges) {
+	*m.out = m.cases.GrantPrivileges(s)
+}
+func (m authControlMatcher[R]) revokePrivileges(s *RevokePrivileges) {
+	*m.out = m.cases.RevokePrivileges(s)
+}
+func (m authControlMatcher[R]) createToken(s *CreateToken) { *m.out = m.cases.CreateToken(s) }
+func (m authControlMatcher[R]) alterToken(s *AlterToken)   { *m.out = m.cases.AlterToken(s) }
+func (m authControlMatcher[R]) dropToken(s *DropToken)     { *m.out = m.cases.DropToken(s) }
+func (m authControlMatcher[R]) createTokenIssuer(s *CreateTokenIssuer) {
+	*m.out = m.cases.CreateTokenIssuer(s)
+}
+func (m authControlMatcher[R]) alterTokenIssuer(s *AlterTokenIssuer) {
+	*m.out = m.cases.AlterTokenIssuer(s)
+}
+func (m authControlMatcher[R]) dropTokenIssuer(s *DropTokenIssuer) {
+	*m.out = m.cases.DropTokenIssuer(s)
+}
+func (m authControlMatcher[R]) nothing(s *Nothing) { *m.out = m.cases.Nothing(s) }
+
+// MatchStatement runs the handler in c matching s.
+func MatchStatement[R any](s Statement, c StatementCases[R]) R {
+	var out R
+	s.accept(statementVisitors{
+		dml:    queryDMLMatcher[R]{cases: &c, out: &out},
+		schema: schemaDDLMatcher[R]{cases: &c, out: &out},
+		stream: streamQueueMatcher[R]{cases: &c, out: &out},
+		auth:   authControlMatcher[R]{cases: &c, out: &out},
+	})
+	return out
+}

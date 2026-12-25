@@ -54,6 +54,10 @@ func (*CreateConsumer) bound() {}
 func (*AlterConsumer) bound()  {}
 func (*DropConsumer) bound()   {}
 
+func (s *CreateConsumer) accept(v statementVisitors) { v.stream.createConsumer(s) }
+func (s *AlterConsumer) accept(v statementVisitors)  { v.stream.alterConsumer(s) }
+func (s *DropConsumer) accept(v statementVisitors)   { v.stream.dropConsumer(s) }
+
 func (*CreateConsumer) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
 func (*AlterConsumer) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))  {}
 func (*DropConsumer) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))   {}

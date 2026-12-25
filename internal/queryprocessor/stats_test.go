@@ -120,7 +120,7 @@ func TestStatsRecorderMappingAndExclusions(t *testing.T) {
 	}
 	// StartJob binds then fails with UNIMPLEMENTED and MUST record.
 	tagJob, _ := ids.ParseTag("job.start")
-	jobErr := l.StartJob(WithRequestTag(t.Context(), opt.Some(tagJob)), tenant.Key{}, fencetoken.Digest{}, "START JOB DELETE FROM stats_t", nil, internalcap.MintLoopbackJob())
+	_, _, jobErr := l.StartJob(WithRequestTag(t.Context(), opt.Some(tagJob)), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM stats_t", Cap: internalcap.MintLoopbackJob()}, nil)
 	if jobErr == nil {
 		t.Fatal("expected StartJob to return UNIMPLEMENTED")
 	}

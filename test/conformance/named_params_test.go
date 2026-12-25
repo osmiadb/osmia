@@ -117,6 +117,10 @@ func TestEachPlaneSendsItsStatements(t *testing.T) {
 				res, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Tenant: tenantKey(tenant), Sql: sql})
 				return record(t, "StartJob", res, err)
 			}
+			startJobDryRun := func(tenant, sql string) outcome {
+				res, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Tenant: tenantKey(tenant), Sql: sql, DryRun: true})
+				return record(t, "StartJob", res, err)
+			}
 			controlJob := func(tenant, sql string) outcome {
 				res, err := cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Tenant: tenantKey(tenant), Sql: sql})
 				return record(t, "ControlJob", res, err)
@@ -161,7 +165,10 @@ func TestEachPlaneSendsItsStatements(t *testing.T) {
 			invalid("Control of PAUSE JOB", control("PAUSE JOB 'j'"))
 			invalid("Control of CREATE TABLE", control("CREATE TABLE u (id INT64, PRIMARY KEY (id))"))
 			unbuilt("StartJob of START JOB DELETE with a tenant ID", startJob("a", "START JOB DELETE FROM t WHERE id > 0"))
-			unbuilt("StartJob of START JOB ALTER TABLE", startJob("", "START JOB ALTER TABLE t ADD INDEX (tn)"))
+			if got := startJobDryRun("", "START JOB ALTER TABLE t ADD INDEX (tn)"); got.code != 0 {
+				t.Errorf("StartJob dry_run of START JOB ALTER TABLE ADD INDEX = %v, want a response", got)
+			}
+			unbuilt("StartJob of START JOB ALTER TABLE ADD CHECK", startJob("", "START JOB ALTER TABLE t ADD CHECK (id > 0)"))
 			unbuilt("StartJob of START JOB CROSS TENANT", startJob("", "START JOB CROSS TENANT DELETE FROM t"))
 			unbuilt("Query of EXPLAIN START JOB DELETE", queryIn("a", "EXPLAIN START JOB DELETE FROM t"))
 			unbuilt("ControlJob of PAUSE JOB with a tenant ID", controlJob("a", "PAUSE JOB 'j'"))

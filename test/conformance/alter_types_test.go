@@ -273,7 +273,17 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 					sqlStep("CREATE TABLE y (id INT64, x_id INT64, PRIMARY KEY (id), LINK x_link (x_id) TO x ENFORCED, INDEX (x_id))"), sqlStep(sql))
 			}
 			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER TABLE a ADD INDEX (k)"))
-			cl.startJobFails(t, unimplemented, "START JOB ALTER TABLE a ADD INDEX (k)")
+			jobRes, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB ALTER TABLE a ADD INDEX (k)"})
+			if err != nil {
+				t.Fatalf("StartJob ADD INDEX (k) failed: %v", err)
+			}
+			if jobRes.GetJobId() == "" || jobRes.GetReplayed() {
+				t.Fatalf("StartJob ADD INDEX (k) = %+v, want non-empty job_id and replayed=false", jobRes)
+			}
+			eventually(t, "online index k on table a becomes public", func() bool {
+				out, resp := queryUnrecorded(t, cl, &osmiav1.QueryRequest{Sql: "SELECT object_name, column_name, key_encoding_version FROM system.indexes WHERE object_name = 'a' AND column_name = 'k'"})
+				return out.code == 0 && len(resp.GetRows()) == 1
+			})
 			if c.configuration == configSingleNode {
 				s = s.restart(t)
 				cl = newClient(t, s, c.entryPoint)
@@ -283,6 +293,7 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 				[]*osmiav1.Column{{Name: "object_name", Type: "STRING"}, {Name: "column_name", Type: "STRING"}, {Name: "key_encoding_version", Type: "UINT64"}},
 				[]*osmiav1.Row{
 					values(stringValue("a"), stringValue("b_id"), uint64Value(1)),
+					values(stringValue("a"), stringValue("k"), uint64Value(1)),
 					values(stringValue("a"), stringValue("n"), uint64Value(1)),
 					values(stringValue("b"), stringValue("a_id"), uint64Value(1)),
 				}, true)

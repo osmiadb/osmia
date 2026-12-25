@@ -159,6 +159,38 @@ func Catalog(req *osmiav1.ExecuteCatalogTxRequest, res **osmiav1.ExecuteCatalogT
 	}, nil
 }
 
+// StartJob returns the idempotency configuration of the StartJob request req,
+// whose fence_token has the digest fence, with the hash of req (excluding tag,
+// fence_token, and min_watermark, and including idempotency_ttl) and callbacks
+// that record and replay its response res. It returns nil when req has no key.
+func StartJob(req *osmiav1.StartJobRequest, fence fencetoken.Digest, res **osmiav1.StartJobResponse) (*queryprocessor.Idempotency, error) {
+	parsed, err := ParseKey(req.GetIdempotencyKey(), req.GetIdempotencyTtl(), "StartJobRequest")
+	if err != nil {
+		return nil, err
+	}
+	spec, ok := parsed.Get()
+	if !ok {
+		return nil, nil
+	}
+	return &queryprocessor.Idempotency{
+		Key:  spec.Key,
+		TTL:  spec.TTL,
+		Hash: requestHash(req.ProtoReflect(), fence),
+		Response: func() ([]byte, error) {
+			return recordBytes(*res)
+		},
+		Replay: func(response []byte) error {
+			r := &osmiav1.StartJobResponse{}
+			if err := proto.Unmarshal(response, r); err != nil {
+				return fmt.Errorf("decode the first response of the record of an idempotency key: %w", err)
+			}
+			r.Replayed = true
+			*res = r
+			return nil
+		},
+	}, nil
+}
+
 // Interactive returns the idempotency configuration of the interactive
 // transaction that b begins, with the hash of b without its tag, callbacks
 // that record an empty CommitTxResult and replay the first response into

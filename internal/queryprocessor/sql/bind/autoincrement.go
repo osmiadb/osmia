@@ -94,7 +94,8 @@ type SetAutoIncrement struct {
 	Value *Expr
 }
 
-func (*SetAutoIncrement) bound() {}
+func (*SetAutoIncrement) bound()                       {}
+func (s *SetAutoIncrement) accept(v statementVisitors) { v.dml.setAutoIncrement(s) }
 
 // bindSetAutoIncrement binds SET AUTO_INCREMENT ON <table> (<column>) =
 // <expr>. The request reaches the table as a statement that writes it does:

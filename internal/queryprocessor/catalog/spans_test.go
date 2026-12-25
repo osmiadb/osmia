@@ -38,8 +38,8 @@ func TestATableHasRowIDsUnlessItIsSharedWithoutAnIndex(t *testing.T) {
 		if got := HasRowIDs(tbl); got != c.rowIDs {
 			t.Errorf("%s: HasRowIDs = %v, want %v", c.name, got, c.rowIDs)
 		}
-		if got := HasBitmapIndexes(tbl); got != c.bitmaps {
-			t.Errorf("%s: HasBitmapIndexes = %v, want %v", c.name, got, c.bitmaps)
+		if got := HasMaintenanceBitmapIndexes(tbl); got != c.bitmaps {
+			t.Errorf("%s: HasMaintenanceBitmapIndexes = %v, want %v", c.name, got, c.bitmaps)
 		}
 	}
 }

@@ -72,6 +72,7 @@ type AuditEntry struct {
 	Count      opt.Val[uint64]
 	QueryID    opt.Val[ids.QueryID]
 	WatchID    opt.Val[ids.WatchID]
+	JobID      opt.Val[ids.JobID]
 }
 
 // ReplayAuthOutcome is the sealed outcome of verifying a caller against a

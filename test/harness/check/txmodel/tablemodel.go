@@ -181,7 +181,7 @@ func (b *BatchRun) writeEntries(t *catalog.Table, changes []RowChange) error {
 		oldRowID             uint64
 		sameTen              bool
 	}
-	typed := catalog.HasBitmapIndexes(t) || len(t.Uniques) > 0
+	typed := catalog.HasMaintenanceBitmapIndexes(t) || len(t.Uniques) > 0
 	encode := func(row []history.Value) ([]types.Value, []byte, error) {
 		if !typed {
 			// A table with row IDs and no other entry needs only the key of a row,
@@ -491,7 +491,7 @@ func uniqueKeySet(t *catalog.Table, typed []types.Value) (map[string]bool, error
 // bitmap indexes when the table has them, and otherwise its row ID map
 // entry alone, which the key gives.
 func rowIDEntries(tbl codec.Table, typed []types.Value, rawKey []byte, rowID uint64) (codec.BitmapRowEntries, error) {
-	if catalog.HasBitmapIndexes(tbl.Def) {
+	if catalog.HasMaintenanceBitmapIndexes(tbl.Def) {
 		return tbl.BitmapRowEntries(typed, ids.RowID(rowID))
 	}
 	_, kt, pk, err := tablekey.DecodeTableRowPrefix(rawKey, tbl.Def.TenantTypeID())

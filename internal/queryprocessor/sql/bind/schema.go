@@ -33,6 +33,9 @@ type DropSchema struct {
 func (*CreateSchema) bound() {}
 func (*DropSchema) bound()   {}
 
+func (s *CreateSchema) accept(v statementVisitors) { v.schema.createSchema(s) }
+func (s *DropSchema) accept(v statementVisitors)   { v.schema.dropSchema(s) }
+
 func (*CreateSchema) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
 func (*DropSchema) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))   {}
 

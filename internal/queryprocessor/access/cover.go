@@ -77,7 +77,7 @@ func newBitmapCover(t codec.Table, kt keyspace.Tenant, cols []int, where BitmapP
 	if cols == nil {
 		return nil, nil
 	}
-	specs, err := codec.BitmapIndexSpecs(t.Def)
+	specs, err := codec.PublicBitmapIndexSpecs(t.Def)
 	if err != nil {
 		return nil, err
 	}

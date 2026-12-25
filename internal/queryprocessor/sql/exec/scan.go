@@ -439,7 +439,7 @@ func (sc *tableScanner) scanBitmap(scanAcct *account.Statement, s *plan.Scan, c 
 	}
 	bp := s.Bitmap
 	rowSource := bitmapRowSource(bp)
-	baseHasBM := catalog.HasBitmapIndexes(s.Table.Def)
+	baseHasBM := catalog.HasPublicBitmapIndexes(s.Table.Def)
 	where := usedWhere(bp.Where, env)
 
 	if clo := bp.CrossLinkOrder; clo != nil {

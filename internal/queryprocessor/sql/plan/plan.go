@@ -345,6 +345,9 @@ type DropTable struct{ bind.DropTable }
 // AlterTable is the plan of an ALTER TABLE. It reads no key and no range.
 type AlterTable struct{ bind.AlterTable }
 
+// DDLJobPlan is the plan of a bound START JOB ALTER TABLE statement.
+type DDLJobPlan struct{ bind.DDLJobPlan }
+
 // Nothing is the plan of a statement that changes nothing and returns
 // nothing.
 type Nothing struct{}
@@ -358,6 +361,7 @@ func (*DropType) subplans() Subplans      { return Subplans{} }
 func (*CreateTable) subplans() Subplans   { return Subplans{} }
 func (*DropTable) subplans() Subplans     { return Subplans{} }
 func (*AlterTable) subplans() Subplans    { return Subplans{} }
+func (*DDLJobPlan) subplans() Subplans    { return Subplans{} }
 func (*Nothing) subplans() Subplans       { return Subplans{} }
 
 func (*Select) planned()        {}
@@ -373,6 +377,7 @@ func (*DropType) planned()      {}
 func (*CreateTable) planned()   {}
 func (*DropTable) planned()     {}
 func (*AlterTable) planned()    {}
+func (*DDLJobPlan) planned()    {}
 func (*Nothing) planned()       {}
 
 // Build returns the plan of the bound statement s.
@@ -462,6 +467,7 @@ func build(s bind.Statement, b *builder) Plan {
 		CreateTable:    func(s *bind.CreateTable) Plan { return &CreateTable{*s} },
 		DropTable:      func(s *bind.DropTable) Plan { return &DropTable{*s} },
 		AlterTable:     func(s *bind.AlterTable) Plan { return &AlterTable{*s} },
+		DDLJobPlan:     func(s *bind.DDLJobPlan) Plan { return &DDLJobPlan{*s} },
 		CreateStream:   func(s *bind.CreateStream) Plan { return &CreateStream{*s} },
 		AlterStream:    func(s *bind.AlterStream) Plan { return &AlterStream{*s} },
 		DropStream:     func(s *bind.DropStream) Plan { return &DropStream{*s} },

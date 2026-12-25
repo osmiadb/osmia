@@ -347,7 +347,7 @@ func ScanPage(tx source.ScanSource, acct *account.Statement, t codec.Table, r Ra
 	if opts.Where != nil || len(opts.LazyLinks) > 0 {
 		adaptScope := acct.Scope()
 		defer adaptScope.Release()
-		if !catalog.HasBitmapIndexes(t.Def) {
+		if !catalog.HasPublicBitmapIndexes(t.Def) {
 			probes, empty, err := prepareNoBitmapLazyProbes(tx, acct, adaptScope, opts.LazyLinks, &res.ScannedBytes)
 			if err != nil {
 				return res, err

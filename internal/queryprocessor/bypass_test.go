@@ -139,7 +139,8 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 	fillSlots(t, l.slots)
 
 	wantReason(t, "ControlJob while saturated", l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, internalcap.MintLoopbackJob()), reasons.Unimplemented)
-	wantLimit(t, "StartJob while saturated", l.StartJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "START JOB DELETE FROM user_t", nil, internalcap.MintLoopbackJob()), reasons.ServerBusy, "transactions_in_progress")
+	_, _, startJobErr := l.StartJob(t.Context(), StartJobRequest{Tenant: tenant.Key{}, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM user_t", Cap: internalcap.MintLoopbackJob()}, nil)
+	wantLimit(t, "StartJob while saturated", startJobErr, reasons.ServerBusy, "transactions_in_progress")
 	bypassBefore := testport.SceneCount(testport.QuerySlotBypassed)
 	if _, err := l.QueryPage(t.Context(), tenant.Key{}, "SELECT * FROM system.queries", nil, 0, "", discardRows{}); err != nil {
 		t.Fatalf("system.queries while saturated = %v, want nil", err)

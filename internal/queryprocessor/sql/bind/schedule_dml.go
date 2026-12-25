@@ -41,7 +41,8 @@ type TriggerSchedule struct {
 	Deferred []bool
 }
 
-func (*TriggerSchedule) bound() {}
+func (*TriggerSchedule) bound()                       {}
+func (s *TriggerSchedule) accept(v statementVisitors) { v.stream.triggerSchedule(s) }
 
 // bindTriggerSchedule binds TRIGGER SCHEDULE <schedule> [AT <time>]
 // [RETURNING <item>, ...]. The request has no tenant, as for every

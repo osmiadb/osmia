@@ -201,7 +201,7 @@ func TestAnUnindexedTableGivesEachRowARowID(t *testing.T) {
 		}},
 	} {
 		tbl := c.tbl
-		if catalog.HasBitmapIndexes(tbl.Def) || !catalog.HasRowIDs(tbl.Def) {
+		if catalog.HasMaintenanceBitmapIndexes(tbl.Def) || !catalog.HasRowIDs(tbl.Def) {
 			t.Fatalf("%s: the table has bitmap indexes or no row IDs", c.name)
 		}
 		m := newBitmapMemTxn()
@@ -524,5 +524,94 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		if _, ok := m.keys[string(staleKey)]; !ok {
 			t.Fatal("entry_kept_on_update defect did not preserve stale 0x00 bitmap chunk")
 		}
+	}
+}
+
+func TestDeleteOnlyIndexUpdateAndDeleteMaintenance(t *testing.T) {
+	tbl := bitmapItemsTable(t, 23, false)
+	tbl.Def = tbl.Def.Clone()
+	tbl.Def.Indexes[0].Stage = catalog.StageDeleteOnly // status column
+	kt := keyspace.NoTenant()
+
+	// Seed row 1 and row 2 directly with both status (DELETE_ONLY) and score (PUBLIC) entries.
+	m := newBitmapMemTxn()
+	seed := func(id int64, status string, score int64) *codec.Row {
+		r := encoded(t, tbl, makeItemValues(false, "", id, types.StringValue(status), types.Int64Value(score), strArray(), types.Null(), types.Null())).WithRowID(ids.RowID(id))
+		rid := r.RowID()
+		m.keys[string(r.Key())] = codec.PrependRowID(r.Value(), rid)
+		mapKey, err := tablekey.RowIdMapKey(tbl.Def.ID, kt, rid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, pkBytes, err := codec.RowKeyTenantAndPK(tbl.Def, &r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.keys[string(mapKey)] = pkBytes
+		for _, ix := range tbl.Def.Indexes[:2] {
+			spec, err := codec.BitmapIndexByID(tbl.Def, ix.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			enc, err := spec.Encode(r.Values)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, fv := range enc.FwdVals {
+				fk, err := tablekey.BitmapForwardKeyEncoded(tbl.Def.ID, ix.ID, kt, fv, tablekey.BitmapChunkID(rid))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := m.SetBitmapBit(fk, tablekey.BitmapChunkOffset(rid)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rk, err := tablekey.BitmapReverseKey(tbl.Def.ID, ix.ID, kt, rid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.keys[string(rk)] = enc.RevVal
+		}
+		return &r
+	}
+
+	old1 := seed(1, "old1", 10)
+	old2 := seed(2, "old2", 20)
+
+	// UPDATE row 1: set status to an oversized (>4 KiB) value (must NOT fail sized
+	// because DELETE_ONLY skips setBits and key-size checks), change score to 11.
+	oversized := strings.Repeat("x", codec.KeyMaxBytes+100)
+	new1 := encoded(t, tbl, makeItemValues(false, "", 1, types.StringValue(oversized), types.Int64Value(11), strArray(), types.Null(), types.Null()))
+	if err := Apply(m, statement(t), &tbl, "UPDATE", Change{Old: old1, New: new1}); err != nil {
+		t.Fatalf("UPDATE with DELETE_ONLY index failed: %v", err)
+	}
+	old1Fwd, _ := tablekey.BitmapForwardKey(tbl.Def.ID, 1, kt, tablekey.BitmapOf(tablekey.String("old1")), tablekey.BitmapChunkID(1))
+	new1Fwd, _ := tablekey.BitmapForwardKey(tbl.Def.ID, 1, kt, tablekey.BitmapOf(tablekey.String(oversized)), tablekey.BitmapChunkID(1))
+	rev1, _ := tablekey.BitmapReverseKey(tbl.Def.ID, 1, kt, 1)
+	if _, ok := m.keys[string(old1Fwd)]; ok {
+		t.Fatalf("UPDATE did not clear DELETE_ONLY old forward bitmap %x", old1Fwd)
+	}
+	if _, ok := m.keys[string(new1Fwd)]; ok {
+		t.Fatalf("UPDATE wrote DELETE_ONLY new forward bitmap %x", new1Fwd)
+	}
+	if _, ok := m.keys[string(rev1)]; ok {
+		t.Fatalf("UPDATE left DELETE_ONLY reverse entry %x behind", rev1)
+	}
+	score11Fwd, _ := tablekey.BitmapForwardKey(tbl.Def.ID, 2, kt, tablekey.BitmapOf(tablekey.Int64(11)), tablekey.BitmapChunkID(1))
+	if _, ok := m.keys[string(score11Fwd)]; !ok {
+		t.Fatalf("UPDATE did not maintain PUBLIC index forward bitmap")
+	}
+
+	// DELETE row 2: DELETE_ONLY old bit cleared and reverse entry removed.
+	if err := Apply(m, statement(t), &tbl, "DELETE", Change{Old: old2}); err != nil {
+		t.Fatalf("DELETE with DELETE_ONLY index failed: %v", err)
+	}
+	old2Fwd, _ := tablekey.BitmapForwardKey(tbl.Def.ID, 1, kt, tablekey.BitmapOf(tablekey.String("old2")), tablekey.BitmapChunkID(2))
+	rev2, _ := tablekey.BitmapReverseKey(tbl.Def.ID, 1, kt, 2)
+	if _, ok := m.keys[string(old2Fwd)]; ok {
+		t.Fatalf("DELETE did not clear DELETE_ONLY old forward bitmap %x", old2Fwd)
+	}
+	if _, ok := m.keys[string(rev2)]; ok {
+		t.Fatalf("DELETE left DELETE_ONLY reverse entry %x behind", rev2)
 	}
 }

@@ -144,7 +144,7 @@ func TestStage3To6PermissionDeniedPrecedesFenceAndUnimplemented(t *testing.T) {
 	wantReason(t, "Interactive PERMISSION_DENIED beats TENANT_FENCED", err, reasons.PermissionDenied)
 
 	// StartJob and ControlJob: PERMISSION_DENIED beats TENANT_FENCED and UNIMPLEMENTED.
-	err = f.l.StartJob(t.Context(), f.tn, fencetoken.Digest{}, "START JOB DELETE FROM r", nil, appJobCap)
+	_, _, err = f.l.StartJob(t.Context(), StartJobRequest{Tenant: f.tn, Fence: fencetoken.Digest{}, SQL: "START JOB DELETE FROM r", Cap: appJobCap}, nil)
 	wantReason(t, "StartJob PERMISSION_DENIED beats TENANT_FENCED", err, reasons.PermissionDenied)
 	err = f.l.ControlJob(t.Context(), f.tn, fencetoken.Digest{}, "PAUSE JOB 'j'", nil, appJobCap)
 	wantReason(t, "ControlJob PERMISSION_DENIED beats TENANT_FENCED", err, reasons.PermissionDenied)

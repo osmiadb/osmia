@@ -180,8 +180,13 @@ func (e *Error) Unwrap() error { return e.err }
 // did not return in time, and bug_detected for any other error, which is a
 // defect in the DB. The line has the detail of err in the field error.
 func Record(err error) events.Record {
+	return record(err, DetailMsg(err))
+}
+
+// DetailMsg returns Detail of err as the text of a log line.
+func DetailMsg(err error) dberr.Msg {
 	//msgcheck:allow Detail returns only the text of a typed error whose construction msgcheck checks, or the types of the errors of the chain
-	return record(err, dberr.Sprintf("%s", Detail(err)))
+	return dberr.Sprintf("%s", Detail(err))
 }
 
 // record returns the line of the case of err with the detail d.

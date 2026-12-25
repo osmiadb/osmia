@@ -37,7 +37,7 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 	}{
 		{"an UPDATE of one tenant", tn, "START JOB UPDATE t SET s = 'x' WHERE id = $p1", id, reasons.Unimplemented},
 		{"a DELETE across the tenants", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM t WHERE id = $p1", id, reasons.Unimplemented},
-		{"an ALTER TABLE", tenant.Key{}, "START JOB ALTER TABLE t ADD INDEX (s)", nil, reasons.Unimplemented},
+		{"an ALTER TABLE", tenant.Key{}, "START JOB ALTER TABLE t ADD INDEX (s)", nil, reasons.Error{}},
 		{"an ALTER TABLE with a tenant ID", tn, "START JOB ALTER TABLE t ADD INDEX (s)", nil, reasons.InvalidRequest},
 		{"CROSS TENANT with a tenant ID", tn, "START JOB CROSS TENANT DELETE FROM t", nil, reasons.InvalidRequest},
 		{"an ALTER TABLE that runs in no job", tenant.Key{}, "START JOB ALTER TABLE t DROP COLUMN s", nil, reasons.InvalidRequest},
@@ -49,7 +49,14 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 		{"a syntax error", tn, "START JOB DELETE FROM t WHERE", nil, reasons.SqlSyntax},
 		{"IN BACKGROUND", tn, "DELETE FROM t IN BACKGROUND", nil, reasons.SqlSyntax},
 	} {
-		wantReason(t, "StartJob of "+c.name, l.StartJob(t.Context(), c.tn, fencetoken.Digest{}, c.sql, c.params, internalcap.MintLoopbackJob()), c.want)
+		_, _, err := l.StartJob(t.Context(), StartJobRequest{Tenant: c.tn, Fence: fencetoken.Digest{}, SQL: c.sql, Cap: internalcap.MintLoopbackJob()}, c.params)
+		if c.want == (reasons.Error{}) {
+			if err != nil {
+				t.Errorf("StartJob of %s = %v, want nil", c.name, err)
+			}
+			continue
+		}
+		wantReason(t, "StartJob of "+c.name, err, c.want)
 	}
 	for _, c := range []struct {
 		name   string
@@ -152,14 +159,22 @@ func TestStartJobGoesToOneShardByItsFirstKeywordsAndTenant(t *testing.T) {
 		tn     tenant.Key
 		sql    string
 		shards []ids.ShardID
+		want   reasons.Error
 	}{
-		{"ALTER TABLE", tenant.Key{}, "START JOB ALTER TABLE jt ADD INDEX (tn)", nil},
-		{"CROSS TENANT", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM jt", nil},
-		{"one tenant", tn, "START JOB DELETE FROM jt", []ids.ShardID{"shard_2"}},
-		{"no tenant", tenant.Key{}, "START JOB DELETE FROM g", []ids.ShardID{shardmap.GlobalID}},
+		{"ALTER TABLE", tenant.Key{}, "START JOB ALTER TABLE jt ADD INDEX (tn)", nil, reasons.Error{}},
+		{"CROSS TENANT", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM jt", nil, reasons.Unimplemented},
+		{"one tenant", tn, "START JOB DELETE FROM jt", []ids.ShardID{"shard_2"}, reasons.Unimplemented},
+		{"no tenant", tenant.Key{}, "START JOB DELETE FROM g", []ids.ShardID{shardmap.GlobalID}, reasons.Unimplemented},
 	} {
 		e.router.catchUpCalls = nil
-		wantReason(t, "StartJob of "+c.name, e.query.StartJob(t.Context(), c.tn, fencetoken.Digest{}, c.sql, nil, internalcap.MintLoopbackJob()), reasons.Unimplemented)
+		_, _, err := e.query.StartJob(t.Context(), StartJobRequest{Tenant: c.tn, Fence: fencetoken.Digest{}, SQL: c.sql, Cap: internalcap.MintLoopbackJob()}, nil)
+		if c.want == (reasons.Error{}) {
+			if err != nil {
+				t.Errorf("StartJob of %s = %v, want nil", c.name, err)
+			}
+		} else {
+			wantReason(t, "StartJob of "+c.name, err, c.want)
+		}
 		var got []ids.ShardID
 		for _, call := range e.router.catchUpCalls {
 			got = append(got, call.shardIDs...)

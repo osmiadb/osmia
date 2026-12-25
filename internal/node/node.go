@@ -199,6 +199,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/consumerupkeep"
 	"github.com/osmiadb/osmia/internal/node/internal/dbid"
 	"github.com/osmiadb/osmia/internal/node/internal/diskmon"
+	"github.com/osmiadb/osmia/internal/node/internal/jobrunner"
 	"github.com/osmiadb/osmia/internal/node/internal/jwks"
 	"github.com/osmiadb/osmia/internal/node/internal/nodemetrics"
 	"github.com/osmiadb/osmia/internal/node/internal/refkv"
@@ -411,6 +412,7 @@ type Node struct {
 	checkpointer   *checkpointer.Checkpointer
 	streamUpkeep   *streamupkeep.Runner
 	consumerUpkeep *consumerupkeep.Runner
+	jobs           *jobrunner.Runner
 	termClock      *termclock.Clock
 	dbID           *dbid.Store
 	// initialWALShards holds the shard IDs recovered from the CommitLog before
@@ -962,6 +964,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	n.removal = n.o.Executor.Register("idempotency removal", background.Maintenance, r.Step, n.stopOnFailure)
 	n.removal.Wake()
 	n.streamUpkeep.Start()
+	n.jobs.Start(jobRunnerConfig(n, metaProc))
 	n.outbox.Register()
 	n.watchLeaderships()
 	if n.shipper != nil {
@@ -1033,7 +1036,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 		}
 	}
 	if n.leader != nil {
-		err = errors.Join(err, closeTask("idempotency removal", n.removal), n.streamUpkeep.Close(), n.outbox.Close(), n.consumers.Stop())
+		err = errors.Join(err, closeTask("idempotency removal", n.removal), n.streamUpkeep.Close(), n.outbox.Close(), n.consumers.Stop(), closeJobs(n.jobs))
 		if derr := n.leader.Drain(ctx); derr != nil {
 			err = errors.Join(err, fmt.Errorf("wait for the transactions and the queries of the leader: %w", derr))
 		}

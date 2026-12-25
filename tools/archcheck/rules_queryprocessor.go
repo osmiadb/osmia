@@ -32,6 +32,7 @@ var queryprocessorComponents = map[string]Component{
 			"queryprocessor/authz",
 			"queryprocessor/types",
 			"commitrequest",
+			"format/jobfmt",
 			"format/keyspace",
 			"format/logentry",
 			"format/shardmap",

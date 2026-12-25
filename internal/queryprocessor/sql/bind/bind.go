@@ -192,7 +192,7 @@ type Request struct {
 // *CreateConsumer, *AlterConsumer, *DropConsumer, or *Nothing.
 type Statement interface {
 	bound()
-	accept(v statementVisitor)
+	accept(statementVisitors)
 	nest(prepare func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))
 }
 
@@ -474,6 +474,18 @@ func (*DropTable) bound()     {}
 func (*CreateType) bound()    {}
 func (*DropType) bound()      {}
 func (*Nothing) bound()       {}
+
+func (s *Select) accept(v statementVisitors)        { v.dml.selectStmt(s) }
+func (s *Insert) accept(v statementVisitors)        { v.dml.insert(s) }
+func (s *Update) accept(v statementVisitors)        { v.dml.update(s) }
+func (s *Delete) accept(v statementVisitors)        { v.dml.deleteStmt(s) }
+func (s *TruncateTable) accept(v statementVisitors) { v.dml.truncateTable(s) }
+func (s *PurgeTenant) accept(v statementVisitors)   { v.dml.purgeTenant(s) }
+func (s *CreateTable) accept(v statementVisitors)   { v.schema.createTable(s) }
+func (s *DropTable) accept(v statementVisitors)     { v.schema.dropTable(s) }
+func (s *CreateType) accept(v statementVisitors)    { v.schema.createType(s) }
+func (s *DropType) accept(v statementVisitors)      { v.schema.dropType(s) }
+func (s *Nothing) accept(v statementVisitors)       { v.auth.nothing(s) }
 
 // bindState holds the immutable configuration, statement-wide outputs, local
 // bind-pass gating maps, and lexical expression context shared across the

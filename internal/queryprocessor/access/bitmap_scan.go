@@ -100,7 +100,7 @@ func ScanBitmap(tx source.ScanSource, acct *account.Statement, t codec.Table, op
 	// Source table without bitmap indexes (e.g., PK-prefix LINK cross-link WHERE):
 	// handle OrderByKey via ScanPage (with 0-bitmap lazy probes) or pull back small
 	// targets into PK-prefix spans / stream table_row lazily.
-	if !catalog.HasBitmapIndexes(t.Def) {
+	if !catalog.HasPublicBitmapIndexes(t.Def) {
 		if opts.OrderByKey {
 			src := opts.KeySource
 			if src == nil {
@@ -454,7 +454,7 @@ func streamLazyLinkOrigin(
 }
 
 // scanNoBitmapCrossLink executes a cross-link scan on a source table t that
-// has no bitmap indexes (!HasBitmapIndexes(t.Def)), where the first hop is a
+// has no public bitmap indexes (!HasPublicBitmapIndexes(t.Def)), where the first hop is a
 // primary-key prefix of t. Small targets pull back into sorted table_row prefix
 // spans; large targets stream table_row with memoized PeekRowID probes and stop
 // immediately on LIMIT.

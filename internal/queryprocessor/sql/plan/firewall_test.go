@@ -168,6 +168,7 @@ func TestExportedPlanStructsCarryNoBoundASTOrNested(t *testing.T) {
 		reflect.TypeFor[CreateTable](),
 		reflect.TypeFor[DropTable](),
 		reflect.TypeFor[AlterTable](),
+		reflect.TypeFor[DDLJobPlan](),
 		reflect.TypeFor[Nothing](),
 		reflect.TypeFor[Read](),
 		// query.go

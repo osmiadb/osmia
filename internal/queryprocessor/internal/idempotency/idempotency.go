@@ -56,6 +56,7 @@ const (
 	RecordOfExecuteTx        RecordKind = 1
 	RecordOfTransaction      RecordKind = 2
 	RecordOfExecuteCatalogTx RecordKind = 3
+	RecordOfStartJob         RecordKind = 4
 
 	recordFencedBit    byte = 0x80
 	recordCommitPosBit byte = 0x20
@@ -164,7 +165,7 @@ func DecodeRecord(value []byte) (Record, error) {
 	if len(value) < header {
 		return Record{}, fmt.Errorf("decode the record of an idempotency key: the value has %d bytes, fewer than the %d bytes before the response", len(value), header)
 	}
-	if r.Kind != RecordOfExecuteTx && r.Kind != RecordOfTransaction && r.Kind != RecordOfExecuteCatalogTx {
+	if r.Kind != RecordOfExecuteTx && r.Kind != RecordOfTransaction && r.Kind != RecordOfExecuteCatalogTx && r.Kind != RecordOfStartJob {
 		return Record{}, fmt.Errorf("decode the record of an idempotency key: the record has the kind %d, which no transaction writes", r.Kind)
 	}
 	at := 1
@@ -287,6 +288,8 @@ func recordRPCMsg(kind RecordKind) dberr.Msg {
 		return dberr.Sprintf("Transaction")
 	case RecordOfExecuteCatalogTx:
 		return dberr.Sprintf("ExecuteCatalogTx")
+	case RecordOfStartJob:
+		return dberr.Sprintf("StartJob")
 	default:
 		return dberr.Sprintf("ExecuteTx")
 	}

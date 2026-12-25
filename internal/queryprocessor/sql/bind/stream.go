@@ -189,6 +189,13 @@ func (*TruncateStream) bound() {}
 func (*Emit) bound()           {}
 func (*Cancel) bound()         {}
 
+func (s *CreateStream) accept(v statementVisitors)   { v.stream.createStream(s) }
+func (s *AlterStream) accept(v statementVisitors)    { v.stream.alterStream(s) }
+func (s *DropStream) accept(v statementVisitors)     { v.stream.dropStream(s) }
+func (s *TruncateStream) accept(v statementVisitors) { v.stream.truncateStream(s) }
+func (s *Emit) accept(v statementVisitors)           { v.stream.emit(s) }
+func (s *Cancel) accept(v statementVisitors)         { v.stream.cancel(s) }
+
 func (*CreateStream) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))   {}
 func (*AlterStream) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))    {}
 func (*DropStream) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink))     {}

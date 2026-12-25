@@ -96,7 +96,7 @@ func selectAccessPath(req selectScanRequest) accessPath {
 	}
 
 	bmCols := bitmapColumns(req.table.Def)
-	hasBM := catalog.HasBitmapIndexes(req.table.Def)
+	hasBM := catalog.HasPublicBitmapIndexes(req.table.Def)
 	var bmWhere BitmapPredicate
 	rest := slices.DeleteFunc(slices.Clone(req.conds), func(x *bind.Expr) bool { return slices.Contains(req.settled, x.AsEval()) })
 	plain, semis := splitSemis(rest, req.table, req.at, bmCols, hasBM, pkKey)

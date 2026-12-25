@@ -302,7 +302,7 @@ func RuleViolations(m history.Model) []history.Violation {
 			}
 		}
 		// Verify row_id_counter entries.
-		hasRowIDs, hasBitmap := catalog.HasRowIDs(t), catalog.HasBitmapIndexes(t)
+		hasRowIDs, hasBitmap := catalog.HasRowIDs(t), catalog.HasMaintenanceBitmapIndexes(t)
 		counters := map[string]uint64{}
 		for _, key := range within(tablekey.RowIdCounterGroupSpan(id)) {
 			if !hasRowIDs && (!t.Shared || t.MaxIndexID == 0) {

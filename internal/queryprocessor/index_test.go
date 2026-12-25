@@ -436,7 +436,7 @@ func TestATableWithoutAnIndexGivesEachRowARowID(t *testing.T) {
 		tn    tenant.Key
 	}{{"notes", t1}, {"plain", tenant.Key{}}} {
 		def := definitionIn(t, lastState(t, e), c.table)
-		if catalog.HasBitmapIndexes(def) || !catalog.HasRowIDs(def) {
+		if catalog.HasMaintenanceBitmapIndexes(def) || !catalog.HasRowIDs(def) {
 			t.Fatalf("%s has bitmap indexes or no row IDs", c.table)
 		}
 		run(c.tn, c.table, fmt.Sprintf("INSERT INTO %s (id, body) VALUES (1, 'a'), (2, 'b')", c.table), map[int64]uint64{1: 1, 2: 2})
@@ -527,7 +527,7 @@ func TestDropIndexKeepsTheRowIDsOfATableThatIsNotShared(t *testing.T) {
 	before := rowIDsOf(t, lastState(t, e), "docs")
 	batch(t, l, step("ALTER TABLE docs DROP INDEX (s)"), step("ALTER TABLE docs DROP INDEX (tags)"))
 	state := lastState(t, e)
-	if def := definitionIn(t, state, "docs"); catalog.HasBitmapIndexes(def) {
+	if def := definitionIn(t, state, "docs"); catalog.HasMaintenanceBitmapIndexes(def) {
 		t.Fatalf("docs has the indexes %+v after DROP INDEX", def.Indexes)
 	}
 	if got := rowIDsOf(t, state, "docs"); !maps.Equal(got, before) {

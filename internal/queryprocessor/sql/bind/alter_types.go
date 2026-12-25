@@ -128,6 +128,11 @@ func (b alterBinder) setDataType(s *syntax.SchemaAlteration, a *alteration) erro
 	if col.ID == def.TenantColumn {
 		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the column %s of the table %s is the column of its TENANT KEY, whose type cannot change", dberr.IdentOf(col), qualifiedIdent(a.full)))
 	}
+	if t, isTable := a.old.table(); isTable {
+		if err := checkPendingColumnAlter(t, a.full, col.ID, dberr.Sprintf("SET DATA TYPE on column %s", dberr.IdentOf(col))); err != nil {
+			return err
+		}
+	}
 	to, err := ddlBinder(b).bindColumnType(s.Type)
 	if err != nil {
 		return err

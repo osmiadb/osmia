@@ -226,6 +226,11 @@ func emitAuditLines(ctx context.Context, logger *logging.Logger, principal authz
 			m := dberr.Sprintf("%s", dberr.IdentOf(wid))
 			watchIDPtr = &m
 		}
+		var jobIDPtr *dberr.Msg
+		if jid, ok := e.JobID.Get(); ok {
+			m := dberr.Sprintf("%s", dberr.IdentOf(jid))
+			jobIDPtr = &m
+		}
 		logger.Log(auditCtx, events.Audit(
 			e.Statement,
 			roleMsgs,
@@ -239,7 +244,7 @@ func emitAuditLines(ctx context.Context, logger *logging.Logger, principal authz
 			countPtr,
 			queryIDPtr,
 			watchIDPtr,
-			nil,
+			jobIDPtr,
 		))
 	}
 }

@@ -176,7 +176,7 @@ func (ev *bitmapEvaluator) evalLink(le *BitmapLinkExpr, needTrue, needFalse bool
 	// Pull back hop by hop from len(Hops)-1 down to 0.
 	for i := len(le.Hops) - 1; i >= 0; i-- {
 		hop := le.Hops[i]
-		if i > 0 && !catalog.HasBitmapIndexes(hop.Origin.Def) {
+		if i > 0 && !catalog.HasPublicBitmapIndexes(hop.Origin.Def) {
 			var nextTrue, nextFalse [][]types.Value
 			if needTrue {
 				nextTrue, err = pullBackHopToPKs(ev.tx, ev.acct, ev.scope, hop, truePKs, &ev.scannedBytes)
@@ -658,7 +658,7 @@ func linkKeySpan(hop scanplan.LinkHop[codec.Table, catalog.ReadSource], tenantVa
 }
 
 // pullBackHop maps a slice of non-NULL target PK tuples back across hop into a
-// row_id bitmap on hop.Origin (which must have HasBitmapIndexes(hop.Origin.Def)).
+// row_id bitmap on hop.Origin (which must have HasPublicBitmapIndexes(hop.Origin.Def)).
 // It compares the constituent columns with the tuples of the key of the
 // target that the link names (hopKeys).
 // When hop is a non-PK-prefix composite link and len(targetPKs) > 1, exact
@@ -1651,7 +1651,7 @@ func evalHopChainTarget(
 }
 
 // prepareAdaptiveLinks evaluates whereExpr (when non-nil) and lazyLinks on
-// table t (which has HasBitmapIndexes(t.Def) == true), comparing exact
+// table t (which has HasPublicBitmapIndexes(t.Def) == true), comparing exact
 // RoaringBitmap cardinalities |B_local| vs |B_target| to decide per predicate
 // between pull-back and lazy memoized probing. Scanned bytes are added to
 // *scannedBytes as reads complete so callers retain them even on error.
@@ -1782,7 +1782,7 @@ func pullBackChainFromTarget(tx source.ScanSource, acct, scope *account.Statemen
 	}
 	for i := len(hops) - 1; i >= 0; i-- {
 		hop := hops[i]
-		if i > 0 && !catalog.HasBitmapIndexes(hop.Origin.Def) {
+		if i > 0 && !catalog.HasPublicBitmapIndexes(hop.Origin.Def) {
 			pks, err = pullBackHopToPKs(tx, acct, scope, hop, pks, scannedBytes)
 			if err != nil {
 				return nil, err

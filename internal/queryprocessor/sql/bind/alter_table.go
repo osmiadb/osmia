@@ -83,6 +83,7 @@ type Rename struct {
 }
 
 func (*AlterTable) bound()                                                          {}
+func (s *AlterTable) accept(v statementVisitors)                                    { v.schema.alterTable(s) }
 func (*AlterTable) nest(func() ([]*BoundSubquery, []*Path, []UsedType, []UsedLink)) {}
 
 // bindAlterTable binds ALTER TABLE <table> <action> [IN BACKGROUND]. It
@@ -148,6 +149,9 @@ func (b alterBinder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	case syntax.AlterDropField:
 		err = b.dropField(act, a)
 	case syntax.AlterAddIndex:
+		if b.s.ec.job {
+			return bindStartJobAddIndex(b, act, a)
+		}
 		err = b.addIndex(act, a)
 	case syntax.AlterRebuildIndex:
 		err = rebuildIndex(act, a)

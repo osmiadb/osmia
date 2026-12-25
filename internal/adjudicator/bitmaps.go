@@ -69,9 +69,11 @@ type bitmapCache struct {
 	cuts     intervalTree
 	cutOrder []bitmapCut
 	// mem holds bytes in the pool of the caches of the node, which
-	// evictLocked keeps too, or is nil.
-	mem  *memlimit.Account
-	pool *memlimit.Class
+	// evictLocked keeps too, or is nil. applied reports whether the State
+	// Machine applied the entry at an LSN. It is set when pool is.
+	mem     *memlimit.Account
+	pool    *memlimit.Class
+	applied func(logentry.LSN) bool
 }
 
 type bitmapCacheEntry struct {
@@ -158,8 +160,7 @@ func (c *bitmapCache) removeLocked(e *bitmapCacheEntry) {
 
 // evictLocked drops the cuts that no entry was put before, and evicts the
 // least recently used entries while the bytes are over maxBytes, or while
-// the pool of the caches of the node is over its limit, down to the most
-// recently used entry.
+// yieldsLocked says that the pool of the caches of the node needs them.
 func (c *bitmapCache) evictLocked() {
 	for {
 		for len(c.cutOrder) > 0 && (c.tail == nil || c.tail.put > c.cutOrder[0].put) {
@@ -170,13 +171,24 @@ func (c *bitmapCache) evictLocked() {
 			c.bytes -= cut.size
 		}
 		c.mem.Set(c.bytes)
-		if c.tail == nil || (c.bytes <= c.maxBytes && (c.tail == c.head || !c.pool.Over())) {
+		if c.tail == nil || (c.bytes <= c.maxBytes && !c.yieldsLocked()) {
 			return
 		}
 		victim := c.tail
 		c.removeLocked(victim)
 		c.floor = max(c.floor, victim.lsn)
 	}
+}
+
+// yieldsLocked reports whether the cache evicts its least recently used
+// entry for the pool of the caches of the node: the bytes are over the part
+// of the cache in the pool, another entry is more recently used, and the
+// State Machine applied the entry at the LSN of the entry. An eviction
+// raises the floor to that LSN. Above the last applied LSN, the floor would
+// make each commit that reads a chunk wait for the sync of the commits
+// before it, so the commits would no longer share a sync.
+func (c *bitmapCache) yieldsLocked() bool {
+	return c.tail != c.head && c.pool.OverPart(c.bytes) && c.applied(c.tail.lsn)
 }
 
 // liveLocked returns the entry of key, or nil when the cache holds no entry

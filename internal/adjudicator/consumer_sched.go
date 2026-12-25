@@ -481,10 +481,10 @@ func (cs *consumers) setSkip(s *consumerSched, st *schedTenant, skip []byte) {
 	cs.setBytes(s, &st.skip, skip)
 }
 
-// fit enforces the hard memory bound cs.bytes <= cs.maxBytes, and the limit
-// of the pool of the caches of the node, by dropping cached members (first on
-// active, then on other Consumers in ID order) and, if needed, idle walk
-// cursors on other Consumers.
+// fit enforces the hard memory bound cs.bytes <= cs.maxBytes, and the part of
+// the schedulers in the pool of the caches of the node while the pool is over
+// its limit, by dropping cached members (first on active, then on other
+// Consumers in ID order) and, if needed, idle walk cursors on other Consumers.
 func (cs *consumers) fit(active *consumerSched) {
 	if cs.fits() {
 		return
@@ -517,10 +517,14 @@ func (cs *consumers) fit(active *consumerSched) {
 	}
 }
 
-// fits reports whether the schedulers are within their bound and the pool of
-// the caches of the node within its limit.
+// fits reports whether the schedulers are within their bound, and either
+// within their part of the pool of the caches of the node or the pool is
+// within its limit. Schedulers within their part keep their members.
+// Schedulers over their part while the pool is over its limit drop the
+// members of whole Consumers for the rest of the term, which can take their
+// bytes to zero.
 func (cs *consumers) fits() bool {
-	return cs.bytes <= cs.maxBytes && !cs.pool.Over()
+	return cs.bytes <= cs.maxBytes && !cs.pool.OverPart(cs.bytes)
 }
 
 // resetSkip clears the pending-scan cursor of the tenant part of s when an

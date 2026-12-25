@@ -21,7 +21,7 @@ func TestNoBudgetHasNoLimit(t *testing.T) {
 		a.Set(2)
 		a.Close()
 		b.Reservation().Add(1)
-		if b.Reserved() != 0 || b.Caches().Used() != 0 || b.Caches().Over() {
+		if b.Reserved() != 0 || b.Caches().Used() != 0 || b.Caches().OverPart(1) {
 			t.Fatal("no budget counts bytes")
 		}
 	}
@@ -71,16 +71,98 @@ func TestAReservationTakesFromEachPoolInProportion(t *testing.T) {
 	c := b.Caches()
 	a1, a2 := c.Account(), c.Account()
 	a1.Set(c.Limit())
-	if c.Over() {
-		t.Fatal("a pool at its limit is over it")
+	if c.OverPart(c.Limit()) || c.Used() != c.Limit() {
+		t.Fatalf("a pool at its limit %d holds %d bytes or asks an owner to give back", c.Limit(), c.Used())
 	}
 	a2.Add(1)
-	if !c.Over() || c.Used() != c.Limit()+1 {
-		t.Fatalf("a pool with %d bytes over a limit of %d is not over it", c.Used(), c.Limit())
+	if !c.OverPart(c.Limit()) || c.Used() != c.Limit()+1 {
+		t.Fatalf("a pool with %d bytes over a limit of %d does not ask an owner over its part to give back", c.Used(), c.Limit())
 	}
 	a2.Close()
 	a2.Add(5)
-	if c.Over() || c.Used() != c.Limit() {
+	if c.OverPart(c.Limit()) || c.Used() != c.Limit() {
 		t.Fatalf("the pool holds %d bytes after the close of an Account, want %d", c.Used(), c.Limit())
+	}
+}
+
+// TestOverPartWithNoOpenAccountAndBytesOverLimit checks that OverPart does
+// not divide by zero when Account.Close decrements open before subtracting
+// bytes, so open is 0 while Used is still over Limit.
+func TestOverPartWithNoOpenAccountAndBytesOverLimit(t *testing.T) {
+	c := NewBudget(64 << 20).Caches()
+	limit := c.Limit()
+	c.used.bytes.Store(limit + 1)
+	if c.used.open.Load() != 0 {
+		t.Fatalf("open = %d, want 0", c.used.open.Load())
+	}
+	if c.OverPart(limit) || !c.OverPart(limit+1) {
+		t.Fatalf("with open 0 and Used %d over Limit %d, OverPart(limit) = %t and OverPart(limit+1) = %t, want false and true",
+			c.Used(), limit, c.OverPart(limit), c.OverPart(limit+1))
+	}
+}
+
+// TestAnOwnerWithinItsPartGivesNothingBack checks that an owner has to give
+// bytes back only while the pool is over its limit and the owner holds more
+// than the limit divided by the number of the open Accounts.
+func TestAnOwnerWithinItsPartGivesNothingBack(t *testing.T) {
+	var none *Class
+	if none.OverPart(math.MaxInt64) {
+		t.Fatal("an owner of no pool has to give bytes back")
+	}
+	c := NewBudget(64 << 20).Caches()
+	idle, busy, third := c.Account(), c.Account(), c.Account()
+	part := c.Limit() / 3
+	idle.Set(c.Limit())
+	if c.OverPart(c.Limit()) {
+		t.Fatal("an owner has to give bytes back to a pool at its limit")
+	}
+	busy.Set(part)
+	if c.OverPart(part) || !c.OverPart(part+1) || !c.OverPart(c.Limit()) {
+		t.Fatalf("over the limit of %d with 3 owners, %d, %d, and %d bytes over their part: %t, %t, and %t, want false, true, and true",
+			c.Limit(), part, part+1, c.Limit(), c.OverPart(part), c.OverPart(part+1), c.OverPart(c.Limit()))
+	}
+	third.Close()
+	third.Close()
+	if c.OverPart(c.Limit()/2) || !c.OverPart(c.Limit()/2+1) {
+		t.Fatal("the part of an owner is not half of the limit after one of 3 Accounts closed")
+	}
+	idle.Close()
+	busy.Close()
+	if c.OverPart(1) {
+		t.Fatal("an owner has to give bytes back to a pool with no open Account")
+	}
+}
+
+// TestThePartsOfThePoolPassItsLimitByOneLimitAtMost fills the pool with one
+// owner that then adds nothing, and lets every other owner add bytes and give
+// back what is over its part. Each keeps nearly its part, and the pool holds
+// less than two times its limit, for every number of owners.
+func TestThePartsOfThePoolPassItsLimitByOneLimitAtMost(t *testing.T) {
+	const step = 1 << 10
+	for _, owners := range []int64{2, 3, 30, 198} {
+		c := NewBudget(64 << 20).Caches()
+		idle := c.Account()
+		idle.Set(c.Limit())
+		rest := make([]*Account, owners-1)
+		for i := range rest {
+			rest[i] = c.Account()
+		}
+		for _, a := range rest {
+			held := int64(0)
+			for range 2 * c.Limit() / owners / step {
+				held += step
+				a.Set(held)
+				for c.OverPart(held) {
+					held -= step
+					a.Set(held)
+				}
+			}
+			if part := c.Limit() / owners; held > part || held <= part-step {
+				t.Fatalf("one of %d owners keeps %d bytes, want its part %d, less a step at most", owners, held, part)
+			}
+		}
+		if c.Used() >= 2*c.Limit() {
+			t.Fatalf("%d owners hold %d bytes in a pool with the limit %d, want less than two times the limit", owners, c.Used(), c.Limit())
+		}
 	}
 }

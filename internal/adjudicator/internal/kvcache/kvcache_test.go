@@ -638,15 +638,18 @@ func TestDropLoose(t *testing.T) {
 	}
 }
 
-// TestAPutKeepsThePoolOfTheNode fills a Cache within its own bound and
-// within its pool of the budget of the node. When other owners fill the
-// pool, the next put lets go of the least recently used items down to the
-// item that it puts, and raises the floor. The Account of the Cache holds
-// its bytes.
-func TestAPutKeepsThePoolOfTheNode(t *testing.T) {
+// everyLSN reports every entry as applied.
+func everyLSN(logentry.LSN) bool { return true }
+
+// TestAPutKeepsThePartOfTheCacheInThePoolOfTheNode fills a Cache within its
+// own bound and within its pool of the budget of the node. When another
+// owner fills the pool, the next put lets go of the least recently used
+// items down to the part of the Cache, which is half of the limit for two
+// owners, and raises the floor. The Account of the Cache holds its bytes.
+func TestAPutKeepsThePartOfTheCacheInThePoolOfTheNode(t *testing.T) {
 	pool := memlimit.NewBudget(64 << 20).Caches()
 	c := New(0, 1<<30)
-	c.Share(pool, pool.Account())
+	c.Share(pool, pool.Account(), everyLSN)
 	value := bytes.Repeat([]byte{1}, 64<<10)
 	for i := range 64 {
 		c.PutPoint(fmt.Appendf(nil, "k%03d", i), value, logentry.LSN(i+1))
@@ -654,12 +657,88 @@ func TestAPutKeepsThePoolOfTheNode(t *testing.T) {
 	if len(c.items) != 64 || pool.Used() != c.Bytes() {
 		t.Fatalf("the cache holds %d items, and the pool %d of its %d bytes, want 64 and all", len(c.items), pool.Used(), c.Bytes())
 	}
-	others := pool.Account()
-	others.Add(pool.Limit())
+	pool.Account().Add(pool.Limit())
 	c.PutPoint([]byte("k064"), value, 65)
-	if len(c.items) != 1 || c.Get(PointID([]byte("k064"))) == nil || c.Floor(false) != 64 || pool.Used() != pool.Limit()+c.Bytes() {
-		t.Fatalf("under the pressure of the pool the cache holds %d items, floor %d, and the pool %d bytes, want the new item alone, floor 64, and %d",
-			len(c.items), c.Floor(false), pool.Used(), pool.Limit()+c.Bytes())
+	size := c.head.size
+	want := int(pool.Limit() / 2 / size)
+	if want >= 64 || len(c.items) != want || c.Get(PointID([]byte("k064"))) == nil || c.Floor(false) != logentry.LSN(65-want) || pool.Used() != pool.Limit()+c.Bytes() {
+		t.Fatalf("under the pressure of the pool the cache holds %d items of %d bytes, floor %d, and the pool %d bytes, want the last %d items, floor %d, and %d",
+			len(c.items), size, c.Floor(false), pool.Used(), want, 65-want, pool.Limit()+c.Bytes())
+	}
+}
+
+// TestThePoolKeepsTheNewestItemOverThePart opens enough Accounts that a
+// single item is larger than the part of the cache, fills the pool with
+// another owner, and checks that the cache keeps its newest item even when
+// every entry counts as applied.
+func TestThePoolKeepsTheNewestItemOverThePart(t *testing.T) {
+	const extra = 197
+	pool := memlimit.NewBudget(64 << 20).Caches()
+	c := New(0, 1<<30)
+	c.Share(pool, pool.Account(), everyLSN)
+	for range extra {
+		pool.Account()
+	}
+	pool.Account().Add(pool.Limit())
+	part := pool.Limit() / (extra + 2)
+	value := bytes.Repeat([]byte{1}, 64<<10)
+	c.PutPoint([]byte("k1"), value, 1)
+	c.PutPoint([]byte("k2"), value, 2)
+	if len(c.items) != 1 || c.head == nil || c.head.size <= part || c.head.lsn != 2 || c.Floor(false) != 1 {
+		t.Fatalf("the cache holds %d items (head present=%t, floor %d, part %d), want only the newest item (lsn 2, larger than part) and floor 1",
+			len(c.items), c.head != nil, c.Floor(false), part)
+	}
+}
+
+// TestCacheKeepsMaxBytesForUnappliedItems fills the pool with another owner
+// and puts items whose entries are not applied past maxBytes. The cache
+// still drops the least recently used items to stay within maxBytes, while
+// keeping the unapplied items that fit within maxBytes.
+func TestCacheKeepsMaxBytesForUnappliedItems(t *testing.T) {
+	const extra = 197
+	pool := memlimit.NewBudget(64 << 20).Caches()
+	value := bytes.Repeat([]byte{1}, 64<<10)
+	key := []byte("k001")
+	sz := (&Item{id: PointID(key), key: key, value: opt.Some(value)}).sizeOf()
+	maxBytes := 3 * sz
+	c := New(0, maxBytes)
+	c.Share(pool, pool.Account(), func(logentry.LSN) bool { return false })
+	for range extra {
+		pool.Account()
+	}
+	pool.Account().Add(pool.Limit())
+	for i := range 5 {
+		c.PutPoint(fmt.Appendf(nil, "k%03d", i+1), value, logentry.LSN(i+1))
+	}
+	if c.Bytes() > maxBytes || len(c.items) != 3 || c.Floor(false) != 2 {
+		t.Fatalf("with unapplied items, the cache holds %d items and %d bytes (floor %d), want 3 items, at most %d bytes, and floor 2",
+			len(c.items), c.Bytes(), c.Floor(false), maxBytes)
+	}
+}
+
+// TestThePoolTakesNoItemThatTheShardHasNotApplied fills the pool with
+// another owner, and puts items over the part of a Cache while the State
+// Machine applied only the first entries. The Cache lets go of the items of
+// those entries alone, so its floor stays at the last applied LSN or below
+// it, and of the other items over its part once their entries are applied.
+func TestThePoolTakesNoItemThatTheShardHasNotApplied(t *testing.T) {
+	pool := memlimit.NewBudget(64 << 20).Caches()
+	applied := logentry.LSN(10)
+	c := New(0, 1<<30)
+	c.Share(pool, pool.Account(), func(lsn logentry.LSN) bool { return lsn <= applied })
+	pool.Account().Add(pool.Limit())
+	value := bytes.Repeat([]byte{1}, 64<<10)
+	put := func(i int) { c.PutPoint(fmt.Appendf(nil, "k%03d", i), value, logentry.LSN(i)) }
+	for i := range 100 {
+		put(i + 1)
+	}
+	if len(c.items) != 90 || c.Floor(false) != 10 {
+		t.Fatalf("with the entries up to LSN 10 applied, the cache holds %d of 100 items, and its floor is %d, want 90 and 10", len(c.items), c.Floor(false))
+	}
+	applied = 100
+	put(101)
+	if want := int(pool.Limit() / 2 / c.head.size); len(c.items) != want {
+		t.Fatalf("after the apply of the entries the cache holds %d items, want the %d of its part", len(c.items), want)
 	}
 }
 

@@ -43,13 +43,15 @@ const (
 // each pool in proportion to its part, so that the pools and the
 // reservations together stay within the sum of the parts. A reservation
 // never makes its owner drop anything: only the pools give memory back. The
-// limit of a pool never goes below its floor.
+// limit of a pool never goes below its floor. The pool of the caches can
+// pass its limit, because an owner that is within its own part gives nothing
+// back; see Class.OverPart.
 //
 // The methods of a nil Budget, of its nil Classes, and of their nil Accounts
 // are safe: a nil Class has no limit, and a nil Account counts nothing.
 type Budget struct {
 	pooled   int64
-	reserved atomic.Int64
+	reserved tally
 	// memtables, chunks, and caches are the pools.
 	memtables, chunks, caches *Class
 }
@@ -59,7 +61,17 @@ type Class struct {
 	b     *Budget
 	share int64
 	floor int64
-	used  atomic.Int64
+	used  tally
+}
+
+// tally is the sum of the bytes that the Accounts of one Class, or of the
+// reservations of a Budget, hold, and the number of those that are open.
+type tally struct{ bytes, open atomic.Int64 }
+
+// account returns a new open Account of t.
+func (t *tally) account() *Account {
+	t.open.Add(1)
+	return &Account{total: t}
 }
 
 // NewBudget returns the Budget of the working memory budget memoryBudget, in
@@ -114,7 +126,7 @@ func (b *Budget) Reservation() *Account {
 	if b == nil {
 		return nil
 	}
-	return &Account{total: &b.reserved}
+	return b.reserved.account()
 }
 
 // Reserved returns the bytes that the Accounts of the reservations of b
@@ -123,7 +135,7 @@ func (b *Budget) Reserved() int64 {
 	if b == nil {
 		return 0
 	}
-	return b.reserved.Load()
+	return b.reserved.bytes.Load()
 }
 
 // Limit returns the limit of c now: its part of the budget, less its part of
@@ -133,7 +145,7 @@ func (c *Class) Limit() int64 {
 	if c == nil {
 		return math.MaxInt64
 	}
-	r := max(c.b.reserved.Load(), 0)
+	r := max(c.b.reserved.bytes.Load(), 0)
 	if r >= c.b.pooled {
 		return c.floor
 	}
@@ -147,7 +159,7 @@ func (c *Class) Account() *Account {
 	if c == nil {
 		return nil
 	}
-	return &Account{total: &c.used}
+	return c.used.account()
 }
 
 // Used returns the bytes that the Accounts of c hold.
@@ -155,12 +167,29 @@ func (c *Class) Used() int64 {
 	if c == nil {
 		return 0
 	}
-	return c.used.Load()
+	return c.used.bytes.Load()
 }
 
-// Over reports whether the Accounts of c hold more than its limit.
-func (c *Class) Over() bool {
-	return c != nil && c.used.Load() > c.Limit()
+// OverPart reports whether an owner that holds held bytes of c has to give
+// some of them back: c is over its limit, and held is more than the part of
+// the owner, which is the limit divided by the number of the open Accounts
+// of c. An owner within its part gives nothing back, so the owners that do
+// nothing take from no other owner. The parts together are the limit. So
+// while the limit and the number of open Accounts stay the same, owners that
+// give back what they hold over their parts when they add bytes pass the
+// limit by at most that limit once more, however many they are. What an
+// owner cannot give back comes on top: entries not yet applied, and the
+// newest entry per cache. When the limit falls, or when another Account opens,
+// an owner that adds no bytes keeps what it held. If Accounts open one after
+// another while owners fill them, the earlier ones keep more (up to 4.0 times
+// the limit in a model with 30 owners), so the Accounts of a node must open
+// before it serves.
+func (c *Class) OverPart(held int64) bool {
+	if c == nil {
+		return false
+	}
+	limit := c.Limit()
+	return c.Used() > limit && held > limit/max(c.used.open.Load(), 1)
 }
 
 // Account holds a part of the bytes of a Class or of the reservations of a
@@ -168,7 +197,7 @@ func (c *Class) Over() bool {
 // that ends gives back what it held, also when a call that ran before its
 // end adds bytes after it. Its methods are safe for concurrent use.
 type Account struct {
-	total *atomic.Int64
+	total *tally
 
 	mu     sync.Mutex
 	held   int64
@@ -183,7 +212,7 @@ func (a *Account) Add(delta int64) {
 	a.mu.Lock()
 	if !a.closed {
 		a.held += delta
-		a.total.Add(delta)
+		a.total.bytes.Add(delta)
 	}
 	a.mu.Unlock()
 }
@@ -195,7 +224,7 @@ func (a *Account) Set(n int64) {
 	}
 	a.mu.Lock()
 	if !a.closed {
-		a.total.Add(n - a.held)
+		a.total.bytes.Add(n - a.held)
 		a.held = n
 	}
 	a.mu.Unlock()
@@ -209,7 +238,8 @@ func (a *Account) Close() {
 	a.mu.Lock()
 	if !a.closed {
 		a.closed = true
-		a.total.Add(-a.held)
+		a.total.open.Add(-1)
+		a.total.bytes.Add(-a.held)
 		a.held = 0
 	}
 	a.mu.Unlock()

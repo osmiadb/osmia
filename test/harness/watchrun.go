@@ -767,12 +767,7 @@ func runWatchScenario(
 	}
 	checkFn, driveErr := drive(ctx, env)
 	if testport.Enabled && env.ctl != nil {
-		if scResp, scErr := env.ctl.do(controlRequest{Op: "scenes", Names: []string{
-			testport.WatchShardApplied,
-			testport.WatchRefApplied,
-			testport.WatchGapTriggered,
-			testport.WatchHistoryTrimmed,
-		}}); scErr != nil {
+		if scResp, scErr := env.ctl.do(controlRequest{Op: "scenes", Names: check.WatchServerSceneNames()}); scErr != nil {
 			driveErr = errors.Join(driveErr, scErr)
 		} else {
 			res.Scenes.Add(check.Scenes(scResp.Scenes))

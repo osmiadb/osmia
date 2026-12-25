@@ -102,7 +102,7 @@ func TestRunFaultsRunsEachCrashKindInTheParts(t *testing.T) {
 	if !diskFaultsBuilt {
 		t.Skip("the crash points need the test-only build")
 	}
-	points := []int{20, 15720}
+	points := []int{20, 15720, 200}
 	stubs := slices.Clone(crashKinds)
 	if len(stubs) != len(points) {
 		t.Fatalf("the harness has %d kinds of the crash points, want %d", len(stubs), len(points))

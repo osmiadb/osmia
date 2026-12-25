@@ -162,6 +162,7 @@ func faultVariants(fault string) []faultVariant {
 			{"a kill of a server at the sync of a WAL frame, in the middle of a commit", []string{check.SceneKillInGroupCommit}, serverFaultRun(serverKill(serverKillAtFrameSync))},
 			{"a kill of a server at an event of the history", nil, serverFaultRun(serverKill(serverKillAtEvent))},
 			{"a kill of a server right after a FENCE TENANT or an UNFENCE TENANT", nil, fenceFaultRun(fenceKill)},
+			{"a kill of a server with active Watch and post-apply FENCE TENANT eviction", watchKillScenes(), watchKillFaultRun},
 		}
 		// The server makes checkpoints while the load runs only with the
 		// small thresholds of the test-only build.
@@ -210,6 +211,7 @@ func faultVariants(fault string) []faultVariant {
 			{"a changed bit of a committed WAL frame before the last frame, of a server", []string{check.SceneStopOnChecksum}, serverFaultRun(serverFlip(false))},
 			{"a changed bit of the last committed WAL frame, of a server", []string{check.SceneStopOnChecksum}, serverFaultRun(serverFlip(true))},
 			{"a changed bit of a committed WAL frame of a server after the fences of tenants", []string{check.SceneStopOnChecksum}, fenceFaultRun(fenceFlip)},
+			{"a changed bit of a committed WAL frame after Watch auth revocation and catalog DDL", watchCorruptionScenes(), watchCorruptionFaultRun},
 		}
 		if diskFaultsBuilt {
 			vs = append(vs,
@@ -230,6 +232,7 @@ func faultVariants(fault string) []faultVariant {
 				faultVariant{"jumps of the clock of the operating system, as a server reads it", []string{check.SceneClockBack}, serverFaultRun(planServerClock)},
 				faultVariant{"a jump back of the clock of the operating system under the firing of the Schedules", check.ScheduleClockScenes, scheduleFaultRun(scheduleClock)},
 				faultVariant{"a jump back of the clock of the operating system under the delivery and the sweeps of the outboxes", outboxClockScenes, outboxFaultRun(outboxClockSteps)},
+				faultVariant{"a clock jump under idle Watch snapshot release and trimmed history convergence", watchClockScenes(), watchClockFaultRun},
 			)
 		}
 	case FaultDisconnect:
@@ -240,6 +243,7 @@ func faultVariants(fault string) []faultVariant {
 			{"cuts of the connections of clients of a server in the middle of their requests", []string{check.SceneCutInRequest}, serverFaultRun(cut(workload.CutInRequest))},
 			{"cuts of the connections of clients of a server after they sent CommitTx", []string{check.SceneCutAfterCommit}, serverFaultRun(cut(workload.CutAfterCommit))},
 			{"cuts of the connections of clients of a server in the middle of the requests of fenced tenants", []string{check.SceneCutInRequest}, fenceFaultRun(fenceCut)},
+			{"cuts of Watch streams with gap, transient, SHARED, and refused Watch checks", watchDisconnectScenes(), watchDisconnectFaultRun},
 		}
 	case FaultDiskFull:
 		if !diskFaultsBuilt {
@@ -248,6 +252,7 @@ func faultVariants(fault string) []faultVariant {
 		vs = []faultVariant{
 			{"a simulated disk-full window across mixed writes, reclaim, recovery, and SIGKILL on a server", []string{check.SceneDiskFullRejected, check.SceneDiskFullReclaimAdmitted, check.SceneDiskFullResumed}, diskFullFaultRun(diskFullMidLoadVariant)},
 			{"a simulated disk-full window blocking a Schedule until free space recovers on a server", []string{check.SceneDiskFullResumed, check.SceneScheduleBlockedDiskFull}, diskFullFaultRun(diskFullScheduleVariant)},
+			{"a simulated disk-full window verifying KILL WATCH admission and causal recovery", watchDiskFullScenes(), watchDiskFullFaultRun},
 		}
 	case FaultBackupDestination:
 		if !testport.Enabled {
@@ -287,6 +292,7 @@ var crashKinds = []struct {
 		return runCrashPoints(ctx, root, s, parallel)
 	}},
 	{"a scenario of batches on a server", runServerCrashPoints},
+	{"a scenario of Watch on a server", runWatchCrashPoints},
 }
 
 // CrashKinds returns the names of the kinds of the scenarios of the crash

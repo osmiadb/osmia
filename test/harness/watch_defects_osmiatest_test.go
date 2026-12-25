@@ -23,21 +23,6 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
-func setupBasicWatchSchema(ctx context.Context, e *watchEnv, tn string) error {
-	if err := e.execCatalog(ctx,
-		"CREATE TENANT TYPE "+watchTenantType+" AS STRING",
-		"CREATE TABLE "+watchSharedTable+" (id INT64, lim INT64, PRIMARY KEY (id)) SHARED",
-		"CREATE TABLE "+watchTenantTable+" (tn "+watchTenantType+", id INT64, qty INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
-		"CREATE TABLE "+watchFillerTable+" (tn "+watchTenantType+", id INT64, pad STRING, PRIMARY KEY (id)) TENANT KEY (tn)",
-	); err != nil {
-		return err
-	}
-	if _, err := e.execTx(ctx, tn, "", "INSERT INTO "+watchTenantTable+" (id, qty) VALUES (1, 10)"); err != nil {
-		return err
-	}
-	return nil
-}
-
 // 1. DefectWatchSkipsMinWatermarkCatchUp -> WT-1.
 func TestRunFaultsWatchSkipsMinWatermarkCatchUp(t *testing.T) {
 	checkDefect(t, testport.DefectWatchSkipsMinWatermarkCatchUp, ofInvariant("WT-1"), func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
@@ -603,7 +588,12 @@ func TestRunFaultsWatchIgnoresFenceApply(t *testing.T) {
 				return nil, perr
 			}
 			return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {
-				return checkWatchFences(e.layout, rawFrames, fenceDec.LSN, tn, fenceTok, e.auth.tokenName, fenceInvoked, fenceEnded, "FENCE TENANT FORCE", parsedFence.Statement, active, f)
+				fc, h, berr := buildWatchFenceCheck(e.layout, rawFrames, fenceDec.LSN, tn, fenceTok, e.auth.tokenName, fenceInvoked, fenceEnded, "FENCE TENANT FORCE", parsedFence.Statement, f)
+				if berr != nil {
+					return berr
+				}
+				fc.CheckWatches(h, f, active)
+				return nil
 			}, nil
 		})
 	})

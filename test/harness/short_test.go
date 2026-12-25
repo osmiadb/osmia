@@ -16,7 +16,9 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/authcheck"
 	"github.com/osmiadb/osmia/test/harness/check/completedcheck"
+	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/check/statscheck"
+	"github.com/osmiadb/osmia/test/harness/check/watchcheck"
 )
 
 var (
@@ -377,6 +379,23 @@ func TestShortRun(t *testing.T) {
 	}
 	if all[completedcheck.SceneCompletedEventsReadOK] == 0 {
 		t.Errorf("completed_events_read_ok scene count is 0; completedcheck read verification did not run")
+	}
+	if all[watchcheck.SceneCausalReadChecked] == 0 {
+		t.Errorf("watch_causal_read_checked scene count is 0; watchcheck WT-1 verification did not run")
+	}
+	if all[watchcheck.SceneGapCommitCaught] == 0 {
+		t.Errorf("watch_gap_commit_caught scene count is 0; watchcheck WT-2 gap verification did not run")
+	}
+	if all[fencecheck.SceneFenceEvictedWatch] == 0 {
+		t.Errorf("fence_evicted_watch scene count is 0; fencecheck TN-4 Watch verification did not run")
+	}
+	if testport.Enabled {
+		if missing := all.Missing(check.WatchCompletionSceneNames()); len(missing) > 0 {
+			t.Errorf("Watch completion scenes %v did not happen in the short run", missing)
+		}
+		if missing := all.Missing(check.WatchServerSceneNames()); len(missing) > 0 {
+			t.Errorf("Watch server scenes %v did not happen in the short run", missing)
+		}
 	}
 	if testport.Enabled && *seedFlag == "" {
 		checkShortRunScenes(t, servers, all)

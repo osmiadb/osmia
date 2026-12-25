@@ -214,4 +214,6 @@ const (
 	WatchRefApplied                = "watch_ref_applied"
 	WatchGapTriggered              = "watch_gap_triggered"
 	WatchHistoryTrimmed            = "watch_history_trimmed"
+	WatchFenceEvicted              = "watch_fence_evicted"
+	KillWatchDiskFullAdmitted      = "kill_watch_disk_full_admitted"
 )

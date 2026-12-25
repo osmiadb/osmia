@@ -3,6 +3,8 @@ package workload
 import (
 	"fmt"
 	"math/rand/v2"
+	"slices"
+	"strings"
 
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -17,34 +19,47 @@ const (
 	CompletedOpRead
 )
 
+// CompletedDelivery describes one delivered event whose receipt and event ID
+// are settled in a CompletedOpSettleAndEmit batch.
+type CompletedDelivery struct {
+	EventID string
+	Receipt string
+	Target  string
+	Tenant  string
+}
+
 // CompletedLoadStep holds one deterministic operation emitted by
-// NewCompletedLoad together with its pre-send causal history metadata.
+// NewCompletedLoad together with its SQL steps and pre-send causal history
+// metadata.
 type CompletedLoadStep struct {
 	Kind              CompletedOpKind
 	Tag               string
 	Tenant            string
-	SQL               string
+	Steps             []history.Step
 	CausalSettlements []history.CausalSettlement
 	CausalEmits       []history.CausalEmit
 }
 
 // CompletedLoadConfig configures NewCompletedLoad with small thresholds.
+// When Deliveries is non-empty, CompletedOpSettleAndEmit draws real receipts
+// and event IDs from it; otherwise deterministic placeholder receipts and
+// event IDs are generated for structural, syntax, and bind validation.
 type CompletedLoadConfig struct {
-	Seed     uint64
-	Consumer string
-	Queue    string
-	Schedule string
-	Stream   string
-	Tenants  []string
-	Steps    int
+	Seed       uint64
+	Consumer   string
+	Queue      string
+	Schedule   string
+	Stream     string
+	Tenants    []string
+	Deliveries []CompletedDelivery
+	Steps      int
 }
 
 // NewCompletedLoad generates a deterministic sequence of ALTER
-// completed_max_age/completed_max_size statements, reordered
+// completed_max_age/completed_max_size statements, multi-step reordered
 // ACK/NAK/DEFER/TERM settlements paired with EMIT / EMIT ASYNC INTO
-// statements (carrying pre-send CausalSettlements and CausalEmits), and
-// completed_events() reads. It adds no methods to Planner and touches neither
-// load.go nor txload.go.
+// statements (carrying matching pre-send CausalSettlements and CausalEmits),
+// and completed_events() reads.
 func NewCompletedLoad(cfg CompletedLoadConfig) []CompletedLoadStep {
 	consumer := cfg.Consumer
 	if consumer == "" {
@@ -76,6 +91,23 @@ func NewCompletedLoad(cfg CompletedLoadConfig) []CompletedLoadStep {
 	sizeChoices := []string{"1 MiB", "2 MiB"}
 	targets := []string{consumer, queue, schedule}
 
+	pool := slices.Clone(cfg.Deliveries)
+	pickDelivery := func(target, tenant string, nextUUID func() string, seq uint64) CompletedDelivery {
+		for i, d := range pool {
+			if d.Target == target && d.Tenant == tenant {
+				pool = slices.Delete(pool, i, i+1)
+				return d
+			}
+		}
+		evID := nextUUID()
+		return CompletedDelivery{
+			EventID: evID,
+			Receipt: fmt.Sprintf("rcpt-%s-%d", target, seq),
+			Target:  target,
+			Tenant:  tenant,
+		}
+	}
+
 	out := make([]CompletedLoadStep, 0, n)
 	var seq uint64
 	nextUUID := func() string {
@@ -97,36 +129,65 @@ func NewCompletedLoad(cfg CompletedLoadConfig) []CompletedLoadStep {
 				stmtKind = "SCHEDULE"
 			}
 			out = append(out, CompletedLoadStep{
-				Kind: CompletedOpAlter,
-				Tag:  fmt.Sprintf("m33.completed.alter.%d", i),
-				SQL:  fmt.Sprintf("ALTER %s %s SET (completed_max_age = '%s', completed_max_size = '%s')", stmtKind, target, age, sz),
+				Kind:  CompletedOpAlter,
+				Tag:   fmt.Sprintf("m33.completed.alter.%d", i),
+				Steps: []history.Step{{SQL: fmt.Sprintf("ALTER %s %s SET (completed_max_age = '%s', completed_max_size = '%s')", stmtKind, target, age, sz)}},
 			})
 		case 1:
-			first := nextUUID()
-			second := nextUUID()
+			// Schedules are global and carry no tenant.
+			stepTenant := tn
+			if target == schedule {
+				stepTenant = ""
+			}
+			d1 := pickDelivery(target, stepTenant, nextUUID, seq)
+			d2 := pickDelivery(target, stepTenant, nextUUID, seq)
 			a1 := settleActions[rng.IntN(len(settleActions))]
 			a2 := settleActions[rng.IntN(len(settleActions))]
-			// Include a duplicate first settlement to exercise deduplication
-			// and first-settlement order in _caused_by checks.
-			causal := []history.CausalSettlement{
-				{EventID: first, Action: a1, Target: target, Tenant: tn},
-				{EventID: second, Action: a2, Target: target, Tenant: tn},
-				{EventID: first, Action: history.SettleExtend, Target: target, Tenant: tn},
+			pairs := []struct {
+				d      CompletedDelivery
+				action string
+			}{
+				{d: d1, action: a1},
+				{d: d2, action: a2},
 			}
-			emitKind := history.CausalEmitStream
-			emitSQL := fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('m33', x'01')", stream)
 			if rng.IntN(2) == 1 {
-				emitKind = history.CausalEmitOutbox
-				dst := tenants[(rng.IntN(len(tenants)))]
-				emitSQL = fmt.Sprintf("EMIT ASYNC INTO %s (g, type, payload) VALUES ('%s', 'm33', x'02')", stream, dst)
+				pairs[0], pairs[1] = pairs[1], pairs[0]
 			}
+			steps := make([]history.Step, 0, len(pairs)+1)
+			causal := make([]history.CausalSettlement, 0, len(pairs))
+			for _, p := range pairs {
+				sql := fmt.Sprintf("%s ON %s '%s'", strings.ToUpper(p.action), target, p.d.Receipt)
+				if p.action == history.SettleDefer {
+					sql += " DELAY INTERVAL '1 second'"
+				}
+				steps = append(steps, history.Step{SQL: sql})
+				causal = append(causal, history.CausalSettlement{
+					EventID: p.d.EventID,
+					Action:  p.action,
+					Target:  target,
+					Tenant:  stepTenant,
+				})
+			}
+			var emit history.CausalEmit
+			var emitSQL string
+			// Use EMIT ASYNC when targeting a global schedule so tenant-keyed
+			// streams receive an explicit destination tenant.
+			if stepTenant == "" || rng.IntN(2) == 1 {
+				dst := tenants[rng.IntN(len(tenants))]
+				emit = history.CausalEmit{Kind: history.CausalEmitOutbox, Target: stream, Tenant: dst}
+				emitSQL = fmt.Sprintf("EMIT ASYNC INTO %s (g, type, payload) VALUES ('%s', 'm33', x'02')", stream, dst)
+			} else {
+				emit = history.CausalEmit{Kind: history.CausalEmitStream, Target: stream, Tenant: stepTenant}
+				emitSQL = fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('m33', x'01')", stream)
+			}
+			steps = append(steps, history.Step{SQL: emitSQL})
 			out = append(out, CompletedLoadStep{
 				Kind:              CompletedOpSettleAndEmit,
 				Tag:               fmt.Sprintf("m33.completed.settle_emit.%d", i),
-				Tenant:            tn,
-				SQL:               emitSQL,
+				Tenant:            stepTenant,
+				Steps:             steps,
 				CausalSettlements: causal,
-				CausalEmits:       []history.CausalEmit{{Kind: emitKind, Target: stream, Tenant: tn}},
+				CausalEmits:       []history.CausalEmit{emit},
 			})
 		case 2:
 			readTenant := tn
@@ -141,7 +202,7 @@ func NewCompletedLoad(cfg CompletedLoadConfig) []CompletedLoadStep {
 				Kind:   CompletedOpRead,
 				Tag:    fmt.Sprintf("m33.completed.read.%d", i),
 				Tenant: readTenant,
-				SQL:    fmt.Sprintf("%sSELECT _event_id, _seq, _completed_at, _outcome FROM completed_events(%s) ORDER BY _completed_at ASC, _event_id ASC", prefix, target),
+				Steps:  []history.Step{{SQL: fmt.Sprintf("%sSELECT _event_id, _seq, _completed_at, _outcome FROM completed_events(%s) ORDER BY _completed_at ASC, _event_id ASC", prefix, target)}},
 			})
 		}
 	}
@@ -156,12 +217,16 @@ func CompletedStepRequest(entry string, life int, step CompletedLoadStep) histor
 		tenant = opt.Some(step.Tenant)
 	}
 	if step.Kind == CompletedOpRead {
+		var s history.Step
+		if len(step.Steps) > 0 {
+			s = step.Steps[0]
+		}
 		return history.Request{
 			EntryPoint: entry,
 			Life:       life,
 			Tenant:     tenant,
 			Tag:        opt.Some(step.Tag),
-			Body:       history.QueryRequest{Step: history.Step{SQL: step.SQL}},
+			Body:       history.QueryRequest{Step: s},
 		}
 	}
 	return history.Request{
@@ -170,9 +235,9 @@ func CompletedStepRequest(entry string, life int, step CompletedLoadStep) histor
 		Tenant:     tenant,
 		Tag:        opt.Some(step.Tag),
 		Body: history.ExecuteTxRequest{
-			Steps:             []history.Step{{SQL: step.SQL}},
-			CausalSettlements: step.CausalSettlements,
-			CausalEmits:       step.CausalEmits,
+			Steps:             slices.Clone(step.Steps),
+			CausalSettlements: slices.Clone(step.CausalSettlements),
+			CausalEmits:       slices.Clone(step.CausalEmits),
 		},
 	}
 }

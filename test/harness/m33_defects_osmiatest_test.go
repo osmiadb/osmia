@@ -3,6 +3,7 @@
 package harness
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -21,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -450,8 +452,8 @@ func TestRunFaultsCausedByDropsFirstSettlement(t *testing.T) {
 				return nil, err
 			}
 			return func(ops []history.Op, layers map[ids.ShardID]history.Model, commits map[ids.ShardID][]history.Commit, f *checkcore.Findings) error {
-				commitOps := map[logentry.LSN]int{}
-				for _, cs := range commits {
+				commitOps := map[checkcore.CommitRef]int{}
+				for sid, cs := range commits {
 					for _, cm := range cs {
 						entry, derr := logentry.DecodeEntry(cm.LSN, cm.Data)
 						if derr != nil {
@@ -465,7 +467,7 @@ func TestRunFaultsCausedByDropsFirstSettlement(t *testing.T) {
 							for _, raw := range sa.Events {
 								ev, eerr := logentry.DecodeStreamEvent(raw)
 								if eerr == nil && ev.EventID == emittedID {
-									commitOps[cm.LSN] = opID
+									commitOps[checkcore.CommitRef{Shard: sid, LSN: cm.LSN}] = opID
 								}
 							}
 						}
@@ -527,10 +529,12 @@ func TestRunFaultsKillQueryReportsChangedAfterCommit(t *testing.T) {
 				return nil, fmt.Errorf("system.queries missing held transaction tag %q: %+v", targetTag, rows)
 			}
 			killOpID, err := e.rec.request(1, history.Request{
-				EntryPoint:     history.EntryGRPC,
-				Tag:            opt.Some("m33.kill.ctrl"),
-				KillTargetUUID: opt.Some(qid),
-				Body:           history.QueryRequest{Step: history.Step{SQL: "KILL QUERY '" + qid + "'"}},
+				EntryPoint: history.EntryGRPC,
+				Tag:        opt.Some("m33.kill.ctrl"),
+				Body: history.ControlRequest{
+					SQL:            "KILL QUERY '" + qid + "'",
+					KillTargetUUID: opt.Some(qid),
+				},
 			})
 			if err != nil {
 				_, _ = e.ctl.do(controlRequest{Op: "fault", Kind: string(testport.Disk), Name: testport.CommitApplyHold, On: false})
@@ -560,9 +564,11 @@ func TestRunFaultsKillQueryReportsChangedAfterCommit(t *testing.T) {
 				return nil, err
 			}
 			e.rec.answer(killOpID, 1, history.EndRequestEvent{
-				Outcome:        history.OK,
-				ControlChanged: opt.Some(killResp.GetChanged()),
-				ControlCount:   opt.Some(killResp.GetCount()),
+				Outcome: history.OK,
+				Control: opt.Some(history.ControlResult{
+					Changed: opt.Some(killResp.GetChanged()),
+					Count:   opt.Some(killResp.GetCount()),
+				}),
 			})
 			return func(ops []history.Op, layers map[ids.ShardID]history.Model, commits map[ids.ShardID][]history.Commit, f *checkcore.Findings) error {
 				return statscheck.Check(statscheck.Input{
@@ -646,15 +652,53 @@ func TestRunFaultsTenantStatsRevivesAfterPurge(t *testing.T) {
 				return nil, errors.New("tenant_stats_flushed scene did not fire after clock advance")
 			}
 			return func(ops []history.Op, layers map[ids.ShardID]history.Model, commits map[ids.ShardID][]history.Commit, f *checkcore.Findings) error {
+				tag := keys.TenantStats.Tag()
+				var (
+					found    bool
+					purgeTN  keyspace.Tenant
+					purgeSID ids.ShardID
+					purgeLSN logentry.LSN
+				)
+				for sid, cs := range commits {
+					for _, cm := range cs {
+						entry, derr := logentry.DecodeEntry(cm.LSN, cm.Data)
+						if derr != nil {
+							continue
+						}
+						for _, m := range entry.Mutations {
+							dr, ok := m.(logentry.TableDeleteRange)
+							if !ok || len(dr.Lower) < len(tag) || !bytes.Equal(dr.Lower[:len(tag)], tag) {
+								continue
+							}
+							tn, rest, perr := keyspace.DecodeTenantStatsPrefix(dr.Lower)
+							if perr != nil || len(rest) != 0 {
+								continue
+							}
+							tid, has := tn.ID()
+							if !has || tid != purgeTenant {
+								continue
+							}
+							wantSpan, serr := keyspace.TenantStatsSpan(tn.Scope())
+							if serr != nil || !bytes.Equal(dr.Lower, wantSpan.Start) || !bytes.Equal(dr.Upper, wantSpan.End) {
+								continue
+							}
+							found, purgeTN, purgeSID, purgeLSN = true, tn, sid, cm.LSN
+						}
+					}
+				}
+				if !found {
+					return fmt.Errorf("could not locate tenant_stats purge range delete for %q across %d shards", purgeTenant, len(commits))
+				}
 				return statscheck.Check(statscheck.Input{
 					ShardMap:       e.sm,
 					LayersByShard:  layers,
 					CommitsByShard: commits,
 					Ops:            ops,
 					PurgedTenants: []statscheck.PurgedTenant{{
-						Tenant:   keyspace.ForTenant(m33TenantTypeID, purgeTenant),
+						Tenant:   purgeTN,
 						TenantID: purgeTenant,
-						ShardID:  purgeShard,
+						ShardID:  purgeSID,
+						PurgeLSN: opt.Some(purgeLSN),
 					}},
 					Findings: f,
 				})

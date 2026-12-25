@@ -109,6 +109,7 @@ func sendSerial(ctx context.Context, addr string, auth authIdentity, request fun
 				b.Key, b.TTLSeconds = opt.None[string](), opt.None[int64]()
 				return b
 			},
+			Control: func(b history.ControlRequest) history.RequestBody { return b },
 		})
 		c, ok := clients[req.EntryPoint]
 		if !ok {

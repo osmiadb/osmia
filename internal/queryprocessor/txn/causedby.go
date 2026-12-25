@@ -139,6 +139,9 @@ func collectCausedBy(ops []eventOp, capacity int) [][16]byte {
 	for _, op := range ops {
 		matchEventOp(op, cases)
 	}
+	if defectOn(defectCausedByDropsFirstSettlement) && len(out) > 0 {
+		return out[1:]
+	}
 	return out
 }
 

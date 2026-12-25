@@ -300,6 +300,9 @@ func (t *tenantLeaderTerm) isPurgedCommitLocked(tn keyspace.Tenant, origin query
 }
 
 func (t *tenantLeaderTerm) recordPurgeLocked(tn keyspace.Tenant, purgeLSN logentry.LSN, now time.Time) {
+	if testport.Enabled && testport.Defect(testport.TenantStatsRevivesAfterPurge) {
+		return
+	}
 	prev := t.purgedAt[tn]
 	if purgeLSN >= prev.lsn {
 		t.purgedAt[tn] = purgeRecord{lsn: purgeLSN, at: now}

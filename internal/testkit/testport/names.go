@@ -153,6 +153,11 @@ const (
 	BackgroundPausedIgnored                   = "background_paused_ignored"
 	BackupSkipsWALFrame                       = "backup_skips_wal_frame"
 	RestoreSkipsRefLSN                        = "restore_skips_ref_lsn"
+	CompletedSkipsUnderDiskFull               = "completed_skips_under_disk_full"
+	CompletedWrongSizeBytes                   = "completed_wrong_size_bytes"
+	CausedByDropsFirstSettlement              = "caused_by_drops_first_settlement"
+	KillQueryReportsChangedAfterCommit        = "kill_query_reports_changed_after_commit"
+	TenantStatsRevivesAfterPurge              = "tenant_stats_revives_after_purge"
 
 	// The scenes.
 	CpartSealed                    = "cpart_sealed"

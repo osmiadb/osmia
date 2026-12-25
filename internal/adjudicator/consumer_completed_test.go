@@ -1382,7 +1382,7 @@ func TestCompletedEvictionsStressLayouts(t *testing.T) {
 }
 
 func testCompletedHelper(st *kvstage.Stage) *consumerCompleted {
-	return &consumerCompleted{core: &consumerDecider{
+	return &consumerCompleted{diskFull: nil, core: &consumerDecider{
 		kv:   st,
 		cons: nil,
 		now:  0,

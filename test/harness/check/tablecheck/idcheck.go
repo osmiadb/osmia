@@ -241,6 +241,7 @@ func SerialRequest(in SerialInputs, opIdx int, commit logentry.LSN) history.Requ
 			b.Steps = slices.DeleteFunc(slices.Clone(steps), func(st history.Step) bool { return in.LeftOut(st.SQL) })
 			return b
 		},
+		Control: func(b history.ControlRequest) history.RequestBody { return b },
 	})
 	return req
 }

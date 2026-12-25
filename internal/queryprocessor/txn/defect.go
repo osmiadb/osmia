@@ -22,6 +22,9 @@ const (
 	// indexes that it read, so that a transaction commits on rows that a
 	// later commit changed. The reads of the catalog still conflict.
 	defectNoConflictCheck = "commit_without_conflict_check"
+	// defectCausedByDropsFirstSettlement drops the first causal settlement
+	// event ID from transaction-scoped caused_by slices.
+	defectCausedByDropsFirstSettlement = testport.CausedByDropsFirstSettlement
 )
 
 // defectOn reports whether the defect switch name is on. It is false in the

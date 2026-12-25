@@ -132,9 +132,20 @@ func (k InvokeRequestEvent) accept(v eventKindVisitor) { v.invokeRequest(k) }
 // StepEvent records a statement that a Transaction sends before sending it.
 type StepEvent struct {
 	Step Step
+	// CausalSettlements and CausalEmits record pre-send causal inputs for
+	// interactive Transaction statements before RPC dispatch.
+	CausalSettlements []CausalSettlement
+	CausalEmits       []CausalEmit
 }
 
 func (k StepEvent) accept(v eventKindVisitor) { v.step(k) }
+
+// ControlResult records the structured response fields of a Control RPC (such
+// as KILL QUERY or DROP OUTBOX).
+type ControlResult struct {
+	Changed opt.Val[bool]   `json:"changed,omitzero"`
+	Count   opt.Val[uint64] `json:"count,omitzero"`
+}
 
 // EndEntryEvent ends a Journal entry operation.
 type EndEntryEvent struct {
@@ -169,6 +180,9 @@ type EndRequestEvent struct {
 	ErrorMatchedCount opt.Val[uint64]
 	ErrorChangedCount opt.Val[uint64]
 	ErrorStepIndex    opt.Val[uint32]
+	// Control holds the structured response fields of a Control RPC (such as
+	// KILL QUERY or DROP OUTBOX). Ops rejects it on non-Control requests.
+	Control opt.Val[ControlResult]
 	// Error is the error that ended the operation, or why its outcome is
 	// unknown.
 	Error opt.Val[string]
@@ -215,7 +229,9 @@ type invokeRequestEventWire struct {
 
 type stepEventWire struct {
 	eventHeaderWire
-	Step Step `json:"step"`
+	Step              Step               `json:"step"`
+	CausalSettlements []CausalSettlement `json:"causal_settlements,omitempty"`
+	CausalEmits       []CausalEmit       `json:"causal_emits,omitempty"`
 }
 
 type endEntryEventWire struct {
@@ -227,17 +243,18 @@ type endEntryEventWire struct {
 
 type endRequestEventWire struct {
 	eventHeaderWire
-	End               string            `json:"end"`
-	Response          opt.Val[Response] `json:"response,omitzero"`
-	Finish            opt.Val[string]   `json:"finish,omitzero"`
-	Cut               bool              `json:"cut,omitzero"`
-	Code              opt.Val[string]   `json:"code,omitzero"`
-	Reason            opt.Val[string]   `json:"reason,omitzero"`
-	ErrorLimit        opt.Val[string]   `json:"error_limit,omitzero"`
-	ErrorMatchedCount opt.Val[uint64]   `json:"error_matched_count,omitzero"`
-	ErrorChangedCount opt.Val[uint64]   `json:"error_changed_count,omitzero"`
-	ErrorStepIndex    opt.Val[uint32]   `json:"error_step_index,omitzero"`
-	Error             opt.Val[string]   `json:"error,omitzero"`
+	End               string                 `json:"end"`
+	Response          opt.Val[Response]      `json:"response,omitzero"`
+	Finish            opt.Val[string]        `json:"finish,omitzero"`
+	Cut               bool                   `json:"cut,omitzero"`
+	Code              opt.Val[string]        `json:"code,omitzero"`
+	Reason            opt.Val[string]        `json:"reason,omitzero"`
+	ErrorLimit        opt.Val[string]        `json:"error_limit,omitzero"`
+	ErrorMatchedCount opt.Val[uint64]        `json:"error_matched_count,omitzero"`
+	ErrorChangedCount opt.Val[uint64]        `json:"error_changed_count,omitzero"`
+	ErrorStepIndex    opt.Val[uint32]        `json:"error_step_index,omitzero"`
+	Control           opt.Val[ControlResult] `json:"control,omitzero"`
+	Error             opt.Val[string]        `json:"error,omitzero"`
 }
 
 func (ev Event) headerWire(typ string) eventHeaderWire {
@@ -274,8 +291,10 @@ func (ev Event) MarshalJSON() ([]byte, error) {
 		Step: func(k StepEvent) func() ([]byte, error) {
 			return func() ([]byte, error) {
 				return json.Marshal(stepEventWire{
-					eventHeaderWire: ev.headerWire(TypeStep),
-					Step:            k.Step,
+					eventHeaderWire:   ev.headerWire(TypeStep),
+					Step:              k.Step,
+					CausalSettlements: k.CausalSettlements,
+					CausalEmits:       k.CausalEmits,
 				}, json.Deterministic(true))
 			}
 		},
@@ -309,6 +328,7 @@ func (ev Event) MarshalJSON() ([]byte, error) {
 					ErrorMatchedCount: k.ErrorMatchedCount,
 					ErrorChangedCount: k.ErrorChangedCount,
 					ErrorStepIndex:    k.ErrorStepIndex,
+					Control:           k.Control,
 					Error:             k.Error,
 				}, json.Deterministic(true))
 			}
@@ -368,7 +388,11 @@ func (ev *Event) UnmarshalJSON(data []byte) error {
 		if err := json.Unmarshal(data, &w, json.RejectUnknownMembers(true)); err != nil {
 			return err
 		}
-		*ev = w.toEvent(StepEvent{Step: w.Step})
+		*ev = w.toEvent(StepEvent{
+			Step:              w.Step,
+			CausalSettlements: w.CausalSettlements,
+			CausalEmits:       w.CausalEmits,
+		})
 		return nil
 	case string(OK), string(Fail), string(Unknown):
 		outcome := Outcome(head.Type)
@@ -396,6 +420,7 @@ func (ev *Event) UnmarshalJSON(data []byte) error {
 				ErrorMatchedCount: w.ErrorMatchedCount,
 				ErrorChangedCount: w.ErrorChangedCount,
 				ErrorStepIndex:    w.ErrorStepIndex,
+				Control:           w.Control,
 				Error:             w.Error,
 			})
 			return nil
@@ -528,6 +553,9 @@ type Op struct {
 	ErrorMatchedCount opt.Val[uint64]
 	ErrorChangedCount opt.Val[uint64]
 	ErrorStepIndex    opt.Val[uint32]
+	// Control carries the structured answer of a Control RPC (such as KILL
+	// QUERY or DROP OUTBOX) when present.
+	Control opt.Val[ControlResult]
 	// Finish and Cut are the Finish and the Cut of the end.
 	Finish string
 	Cut    bool
@@ -582,6 +610,8 @@ func Ops(h []Event) ([]Op, error) {
 				req := k.Request
 				if tx, ok := req.Transaction(); ok {
 					tx.Steps = nil
+					tx.CausalSettlements = nil
+					tx.CausalEmits = nil
 					req.Body = tx
 				}
 				ops = append(ops, Op{ID: ev.Op, Worker: ev.Worker, Request: &req, Outcome: Unknown, Error: ErrNoEnd, Invoked: i, Ended: -1})
@@ -603,6 +633,8 @@ func Ops(h []Event) ([]Op, error) {
 					return fmt.Errorf("event %d is a statement of operation %d of worker %d, and operation %d is of worker %d", i, ev.Op, ev.Worker, ev.Op, op.Worker)
 				}
 				tx.Steps = append(tx.Steps, k.Step)
+				tx.CausalSettlements = append(tx.CausalSettlements, k.CausalSettlements...)
+				tx.CausalEmits = append(tx.CausalEmits, k.CausalEmits...)
 				op.Request.Body = tx
 				return nil
 			},
@@ -672,7 +704,13 @@ func Ops(h []Event) ([]Op, error) {
 				}
 				op.ErrorMatchedCount = k.ErrorMatchedCount
 				op.ErrorChangedCount = k.ErrorChangedCount
+				if k.Control.IsSome() {
+					if _, isCtrl := op.Request.Control(); !isCtrl {
+						return fmt.Errorf("event %d ends operation %d with control response fields, and operation %d is a %s request", i, ev.Op, ev.Op, op.Request.Method())
+					}
+				}
 				op.ErrorStepIndex = k.ErrorStepIndex
+				op.Control = k.Control
 				if msg, ok := k.Error.Get(); ok {
 					op.Error = msg
 				} else {

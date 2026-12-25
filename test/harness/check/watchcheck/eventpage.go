@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +29,8 @@ import (
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
+// EventRow represents one reconstructed stream or DLQ event visible at a
+// TimelinePoint.
 type EventRow struct {
 	EventID      [16]byte
 	Seq          ids.StreamSeq
@@ -350,7 +351,7 @@ func buildEvalState(pt TimelinePoint, hasPt bool, refPt TimelinePoint, hasRef bo
 			}
 			oid, _, _, err := tablekey.DecodeTableRowPrefix(kb, 0)
 			if err != nil {
-				continue
+				return fmt.Errorf("decode table row key: %w", err)
 			}
 			tbl, _, exists := cat.TableByID(oid)
 			if !exists {
@@ -461,7 +462,7 @@ func EvalWatchQuery(
 					return evalEventQuery(pt, hasPt, refPt, hasRef, nt, kt, q, sel, eventQueryVisible, evalNow, pageSize, pageToken)
 				}
 				if sel.From.Unnest != nil && len(sel.From.Unnest.Args) > 0 {
-					return evalBaseUnnest(pt, hasPt, refPt, hasRef, layout, tenantRef, objRef, q, sel, params, ordered, pageSize, pageToken)
+					return evalBaseUnnest(pt, hasPt, refPt, hasRef, layout, tenantRef, objRef, q, sel, ordered, pageSize, pageToken)
 				}
 			}
 		}
@@ -783,12 +784,11 @@ func evalBaseUnnest(
 	baseRef ObjectRef,
 	q *syntax.Query,
 	sel *syntax.Select,
-	params []history.Value,
 	ordered bool,
 	pageSize uint32,
 	pageToken string,
 ) (evalResult, error) {
-	if len(q.With) > 0 || len(q.Selects) != 1 || sel.Distinct || len(sel.GroupBy) > 0 || sel.Fill != nil || sel.Having != nil || q.OrderSwitch != nil || q.Limit != nil {
+	if len(q.With) > 0 || len(q.Selects) != 1 || sel.Distinct || sel.Where != nil || len(sel.GroupBy) > 0 || sel.Fill != nil || sel.Having != nil || q.OrderSwitch != nil || q.Limit != nil {
 		return evalResult{}, errors.New("watchcheck: unsupported clause in base unnest evaluation")
 	}
 	if sel.From.Unnest.Name == nil || !strings.EqualFold(sel.From.Unnest.Name.Name, "unnest") || len(sel.From.Unnest.Args) != 1 {
@@ -855,22 +855,9 @@ func evalBaseUnnest(
 		}
 		baseMaps[i] = baseMap
 	}
-	allExpanded, err := UnnestRows(baseMaps, tbl.Columns[0].Name, arrCol, outElemCol)
+	expanded, err := UnnestRows(baseMaps, tbl.Columns[0].Name, arrCol, outElemCol)
 	if err != nil {
 		return evalResult{}, err
-	}
-	var expanded []map[string]history.Value
-	for _, row := range allExpanded {
-		if sel.Where != nil {
-			match, werr := evalSimpleWhere(sel.Where, row, validCols, params)
-			if werr != nil {
-				return evalResult{}, werr
-			}
-			if !match {
-				continue
-			}
-		}
-		expanded = append(expanded, row)
 	}
 	if len(orderSpecs) > 0 {
 		if err := sortRowMaps(expanded, orderSpecs); err != nil {
@@ -890,150 +877,4 @@ func evalBaseUnnest(
 		return evalResult{}, err
 	}
 	return evalResult{mode: evalModeRows, ordered: ordered, rows: win}, nil
-}
-
-func evalSimpleWhere(expr syntax.Expr, row map[string]history.Value, validCols map[string]bool, params []history.Value) (bool, error) {
-	switch e := expr.(type) {
-	case *syntax.Chain:
-		switch e.Op {
-		case syntax.OpAnd:
-			for _, t := range e.Terms {
-				ok, err := evalSimpleWhere(t, row, validCols, params)
-				if err != nil {
-					return false, err
-				}
-				if !ok {
-					return false, nil
-				}
-			}
-			return true, nil
-		case syntax.OpOr:
-			for _, t := range e.Terms {
-				ok, err := evalSimpleWhere(t, row, validCols, params)
-				if err != nil {
-					return false, err
-				}
-				if ok {
-					return true, nil
-				}
-			}
-			return false, nil
-		case syntax.OpConcat:
-			return false, fmt.Errorf("watchcheck: unsupported WHERE chain operator %d", e.Op)
-		default:
-			return false, fmt.Errorf("watchcheck: unsupported WHERE chain operator %d", e.Op)
-		}
-	case *syntax.Unary:
-		if e.Op != syntax.OpNot {
-			return false, fmt.Errorf("watchcheck: unsupported WHERE unary operator %d", e.Op)
-		}
-		ok, err := evalSimpleWhere(e.X, row, validCols, params)
-		if err != nil {
-			return false, err
-		}
-		return !ok, nil
-	case *syntax.IsNull:
-		val, err := evalSimpleOperand(e.X, row, validCols, params)
-		if err != nil {
-			return false, err
-		}
-		if e.Not {
-			return !val.Null, nil
-		}
-		return val.Null, nil
-	case *syntax.Binary:
-		lv, err := evalSimpleOperand(e.L, row, validCols, params)
-		if err != nil {
-			return false, err
-		}
-		rv, err := evalSimpleOperand(e.R, row, validCols, params)
-		if err != nil {
-			return false, err
-		}
-		if lv.Null || rv.Null {
-			return false, nil
-		}
-		c, err := sqlmodel.CompareValues(lv, rv)
-		if err != nil {
-			return false, fmt.Errorf("watchcheck: WHERE comparison: %w", err)
-		}
-		switch e.Op {
-		case syntax.OpEq:
-			return c == 0, nil
-		case syntax.OpNe:
-			return c != 0, nil
-		case syntax.OpLt:
-			return c < 0, nil
-		case syntax.OpLe:
-			return c <= 0, nil
-		case syntax.OpGt:
-			return c > 0, nil
-		case syntax.OpGe:
-			return c >= 0, nil
-		case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
-			syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText,
-			syntax.OpIndex, syntax.OpField, syntax.OpProject:
-			return false, fmt.Errorf("watchcheck: unsupported WHERE binary operator %d", e.Op)
-		default:
-			return false, fmt.Errorf("watchcheck: unsupported WHERE binary operator %d", e.Op)
-		}
-	default:
-		return false, fmt.Errorf("watchcheck: unsupported WHERE expression %T in base unnest evaluation", expr)
-	}
-}
-
-func evalSimpleOperand(expr syntax.Expr, row map[string]history.Value, validCols map[string]bool, params []history.Value) (history.Value, error) {
-	switch e := expr.(type) {
-	case *syntax.ColumnRef:
-		if len(e.Parts) == 0 {
-			return history.Value{}, errors.New("watchcheck: empty column reference in WHERE")
-		}
-		col := e.Parts[len(e.Parts)-1].Name
-		if !validCols[col] {
-			return history.Value{}, fmt.Errorf("watchcheck: unknown WHERE column %q", col)
-		}
-		return row[col], nil
-	case *syntax.Param:
-		idx := e.Index
-		if e.Name != "" && strings.HasPrefix(e.Name, "p") {
-			if n, err := strconv.Atoi(strings.TrimPrefix(e.Name, "p")); err == nil && n >= 1 {
-				idx = n - 1
-			}
-		}
-		if idx < 0 || idx >= len(params) {
-			return history.Value{}, fmt.Errorf("watchcheck: missing parameter $%s in WHERE", e.Name)
-		}
-		return params[idx], nil
-	case *syntax.Literal:
-		raw := e.Text.Raw()
-		switch e.Kind {
-		case syntax.LiteralInt:
-			n, err := strconv.ParseInt(raw, 10, 64)
-			if err != nil {
-				return history.Value{}, fmt.Errorf("watchcheck: invalid integer literal in WHERE: %w", err)
-			}
-			return history.Int64Value(n), nil
-		case syntax.LiteralFloat, syntax.LiteralDecimal:
-			f, err := strconv.ParseFloat(raw, 64)
-			if err != nil {
-				return history.Value{}, fmt.Errorf("watchcheck: invalid numeric literal in WHERE: %w", err)
-			}
-			if math.IsNaN(f) || math.IsInf(f, 0) {
-				return history.Value{}, errors.New("watchcheck: non-finite numeric literal in WHERE")
-			}
-			return history.Float64Value(f), nil
-		case syntax.LiteralString:
-			return history.StringValue(raw), nil
-		case syntax.LiteralBool:
-			return history.BoolValue(strings.EqualFold(raw, "TRUE")), nil
-		case syntax.LiteralNull:
-			return history.NullValue(), nil
-		case syntax.LiteralBytes:
-			return history.Value{}, fmt.Errorf("watchcheck: unsupported literal kind %d in WHERE", e.Kind)
-		default:
-			return history.Value{}, fmt.Errorf("watchcheck: unsupported literal kind %d in WHERE", e.Kind)
-		}
-	default:
-		return history.Value{}, fmt.Errorf("watchcheck: unsupported WHERE operand %T in base unnest evaluation", expr)
-	}
 }

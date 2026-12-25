@@ -43,7 +43,6 @@ type streamEventPos struct {
 // BuildEpochCommits filters catalog-sync entries. No ShardMap epoch is shared
 // across shards.
 type TimelinePoint struct {
-	ShardID           ids.ShardID
 	LSN               logentry.LSN
 	CatalogVersion    ids.CatalogVersion
 	LeaderTime        time.Time
@@ -52,7 +51,6 @@ type TimelinePoint struct {
 	HasStreamMutation bool
 	HasDLQMutation    bool
 	hasDirectStreamOp bool
-	Mutations         []logentry.Mutation
 	TouchedObjects    map[ids.ObjectID]bool
 	TouchedNames      map[QualifiedName]bool
 	TouchedKeys       map[string]bool
@@ -122,12 +120,10 @@ func BuildRawTimeline(frames []commitlog.FrameEntry) (*RawTimeline, error) {
 			prevCatVer = catVer
 
 			pt := TimelinePoint{
-				ShardID:        fe.ShardID,
 				LSN:            fe.LSN,
 				CatalogVersion: catVer,
 				LeaderTime:     entry.LeaderTime,
 				NonResultOnly:  len(entry.Mutations) > 0,
-				Mutations:      entry.Mutations,
 				TouchedObjects: map[ids.ObjectID]bool{},
 				TouchedNames:   map[QualifiedName]bool{},
 				TouchedKeys:    map[string]bool{},
@@ -144,7 +140,9 @@ func BuildRawTimeline(frames []commitlog.FrameEntry) (*RawTimeline, error) {
 					if err := recordCatalogMutation(&pt, mut.Key, mut.Value, false, names, nsIDs, nsNames, descs); err != nil {
 						return nil, fmt.Errorf("decode catalog mutation on shard %q at LSN %d: %w", fe.ShardID, fe.LSN, err)
 					}
-					recordDataMutation(&pt, mut.Key)
+					if err := recordDataMutation(&pt, mut.Key); err != nil {
+						return nil, fmt.Errorf("decode data mutation on shard %q at LSN %d: %w", fe.ShardID, fe.LSN, err)
+					}
 				case logentry.TableDelete:
 					if isNonResultKind(mut.Key) {
 						continue
@@ -155,7 +153,9 @@ func BuildRawTimeline(frames []commitlog.FrameEntry) (*RawTimeline, error) {
 					if err := recordCatalogMutation(&pt, mut.Key, nil, true, names, nsIDs, nsNames, descs); err != nil {
 						return nil, fmt.Errorf("decode catalog delete on shard %q at LSN %d: %w", fe.ShardID, fe.LSN, err)
 					}
-					recordDataMutation(&pt, mut.Key)
+					if err := recordDataMutation(&pt, mut.Key); err != nil {
+						return nil, fmt.Errorf("decode data delete on shard %q at LSN %d: %w", fe.ShardID, fe.LSN, err)
+					}
 				case logentry.TableDeleteRange:
 					if isNonResultRange(mut.Lower, mut.Upper) {
 						continue
@@ -480,38 +480,45 @@ func recordCatalogMutation(
 	return nil
 }
 
-func recordDataMutation(pt *TimelinePoint, key []byte) {
+func recordDataMutation(pt *TimelinePoint, key []byte) error {
 	k, ok := keys.KindOf(key)
 	if !ok {
-		return
+		return nil
 	}
 	if cls := keyClasses.Get(k); cls == keyKindStream {
 		if !streamkey.IsTenantStatsKey(key) {
 			pt.HasStreamMutation = true
-			if sid, _, _, err := streamkey.DecodeStreamEventPrefix(key); err == nil {
-				pt.TouchedObjects[sid] = true
+			sid, _, _, err := streamkey.DecodeStreamEventPrefix(key)
+			if err != nil {
+				return fmt.Errorf("decode stream event prefix: %w", err)
 			}
+			pt.TouchedObjects[sid] = true
 		}
-		return
+		return nil
 	} else if cls == keyKindConsumer {
+		cid, _, _, err := consumerkey.DecodeConsumerStatePrefix(key)
+		if err != nil {
+			return fmt.Errorf("decode consumer state prefix: %w", err)
+		}
 		if consumerkey.IsDeadLetterIndexKey(key) {
 			pt.HasDLQMutation = true
-			if cid, _, _, err := consumerkey.DecodeConsumerStatePrefix(key); err == nil {
-				pt.TouchedObjects[cid] = true
-			}
+			pt.TouchedObjects[cid] = true
 		}
-		return
+		return nil
 	}
 	switch rowObjectIDKinds.Get(k) {
 	case 1:
-		if oid, _, _, err := tablekey.DecodeTableRowPrefix(key, 0); err == nil {
-			pt.TouchedObjects[oid] = true
+		oid, _, _, err := tablekey.DecodeTableRowPrefix(key, 0)
+		if err != nil {
+			return fmt.Errorf("decode table row prefix: %w", err)
 		}
+		pt.TouchedObjects[oid] = true
 	case 2:
 		if oid, ok := decodeKeyencObjectID(key, k.Tag()); ok {
 			pt.TouchedObjects[oid] = true
 		}
 	}
+	return nil
 }
 
 func decodeKeyencObjectID(key, tag []byte) (ids.ObjectID, bool) {
@@ -556,7 +563,9 @@ func applyDeleteRange(
 		if err := recordCatalogMutation(pt, kb, nil, true, names, nsIDs, nsNames, descs); err != nil {
 			return err
 		}
-		recordDataMutation(pt, kb)
+		if err := recordDataMutation(pt, kb); err != nil {
+			return err
+		}
 		delete(kv, k)
 	}
 	return nil
@@ -569,6 +578,3 @@ func cloneKV(in map[string][]byte) map[string][]byte {
 	}
 	return out
 }
-
-// EventRow represents one reconstructed stream or DLQ event visible at a
-// TimelinePoint.

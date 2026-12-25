@@ -507,7 +507,7 @@ func (e *watchEnv) openWatchStream(ctx context.Context, req watchOpenReq) (*watc
 			AfterWatermark: req.AfterWM,
 		})
 		if err != nil {
-			endRec := watchEndOf(id, req.Worker, err)
+			endRec := watchEndOf(id, req.Worker, err, wCtx.Err() != nil)
 			_, endMark, aerr := e.rec.append(endRec)
 			close(wCh)
 			ws.finish(watchCallResult{watchID: id, end: endRec, endedMark: endMark, err: errors.Join(err, aerr)})
@@ -588,7 +588,7 @@ func (e *watchEnv) openWatchStream(ctx context.Context, req watchOpenReq) (*watc
 		if !sentFirst {
 			close(wCh)
 		}
-		endRec := watchEndOf(id, req.Worker, streamErr)
+		endRec := watchEndOf(id, req.Worker, streamErr, wCtx.Err() != nil)
 		_, endMark, aerr := e.rec.append(endRec)
 		ws.finish(watchCallResult{
 			watchID:      id,
@@ -621,7 +621,7 @@ func watchFrameStateOf(st osmiav1.WatchState) (history.WatchFrameState, error) {
 	}
 }
 
-func watchEndOf(watchID, worker int, err error) history.WatchEndRecord {
+func watchEndOf(watchID, worker int, err error, clientCancelled bool) history.WatchEndRecord {
 	if err == nil {
 		return history.WatchEndRecord{
 			WatchID: watchID,
@@ -645,14 +645,15 @@ func watchEndOf(watchID, worker int, err error) history.WatchEndRecord {
 		}
 	}
 	return history.WatchEndRecord{
-		WatchID:  watchID,
-		Worker:   worker,
-		Outcome:  o,
-		Code:     optString(code),
-		Reason:   optString(reason),
-		Metadata: watchErrorMeta(err),
-		Error:    opt.Some(err.Error()),
-		EndedAt:  opt.Some(clock.Real{}.Now()),
+		WatchID:         watchID,
+		Worker:          worker,
+		Outcome:         o,
+		Code:            optString(code),
+		Reason:          optString(reason),
+		Metadata:        watchErrorMeta(err),
+		Error:           opt.Some(err.Error()),
+		ClientCancelled: clientCancelled && reason == "",
+		EndedAt:         opt.Some(clock.Real{}.Now()),
 	}
 }
 

@@ -992,6 +992,116 @@ func TestCheckWT4IndividualRulesAndNegativeControls(t *testing.T) {
 		}, "WT-4", 1, "delivered CHANGED")
 	})
 
+	t.Run("probe_n1_revoke_catver_5_before_reply_ok_end", func(t *testing.T) {
+		wmCat5 := testWM(t, 2, opt.Some[logentry.LSN](2), 5, 1)
+		f := mustCheckExact(t, Input{
+			RawFrames: frames,
+			AuthEvents: []AuthEvent{{
+				WatchID:                 1,
+				At:                      opt.Some(t0.Add(10 * time.Second)),
+				CompletedAt:             opt.Some(t0.Add(20 * time.Second)),
+				CommittedCatalogVersion: opt.Some[ids.CatalogVersion](5),
+				PostEventAt:             opt.Some(t0.Add(25 * time.Second)),
+				Reason:                  "PERMISSION_DENIED",
+			}},
+			WatchRecords: []history.WatchRecord{
+				{Seq: 0, PrefixMark: 1, Kind: history.WatchInvokeRecord{WatchID: 1, Protocol: history.WatchProtocolGRPC, SQL: "SELECT id FROM items", AfterWatermark: opt.Some(wm1)}},
+				{Seq: 1, PrefixMark: 2, Kind: history.WatchFrameRecord{WatchID: 1, State: history.WatchFrameChanged, Watermark: opt.Some(wmCat5), ObservedAt: opt.Some(t0.Add(15 * time.Second))}},
+				{Seq: 2, PrefixMark: 3, Kind: history.WatchEndRecord{WatchID: 1, Outcome: history.OK, EndedAt: opt.Some(t0.Add(15 * time.Second))}},
+			},
+		}, "WT-4", 1, "CatalogVersion 5")
+		if f.Scenes()[SceneAuthEvictionChecked] != 0 {
+			t.Fatalf("SceneAuthEvictionChecked = %d, want 0", f.Scenes()[SceneAuthEvictionChecked])
+		}
+	})
+
+	t.Run("probe_n2_revoke_changed_before_reply_end_after_reply", func(t *testing.T) {
+		wmCat4 := testWM(t, 2, opt.Some[logentry.LSN](2), 4, 1)
+		mustCheckExact(t, Input{
+			RawFrames: frames,
+			AuthEvents: []AuthEvent{{
+				WatchID:                 1,
+				At:                      opt.Some(t0.Add(10 * time.Second)),
+				CompletedAt:             opt.Some(t0.Add(20 * time.Second)),
+				CommittedCatalogVersion: opt.Some[ids.CatalogVersion](5),
+				PostEventAt:             opt.Some(t0.Add(25 * time.Second)),
+				Reason:                  "PERMISSION_DENIED",
+			}},
+			WatchRecords: []history.WatchRecord{
+				{Seq: 0, PrefixMark: 1, Kind: history.WatchInvokeRecord{WatchID: 1, Protocol: history.WatchProtocolGRPC, SQL: "SELECT id FROM items", AfterWatermark: opt.Some(wm1)}},
+				{Seq: 1, PrefixMark: 2, Kind: history.WatchFrameRecord{WatchID: 1, State: history.WatchFrameChanged, Watermark: opt.Some(wmCat4), ObservedAt: opt.Some(t0.Add(19 * time.Second))}},
+				{Seq: 2, PrefixMark: 3, Kind: history.WatchEndRecord{WatchID: 1, Outcome: history.OK, EndedAt: opt.Some(t0.Add(21 * time.Second))}},
+			},
+		}, "", 0, "")
+	})
+
+	t.Run("probe_n2_revoke_changed_at_reply_time_violates", func(t *testing.T) {
+		wmCat4 := testWM(t, 2, opt.Some[logentry.LSN](2), 4, 1)
+		mustCheckExact(t, Input{
+			RawFrames: frames,
+			AuthEvents: []AuthEvent{{
+				WatchID:                 1,
+				At:                      opt.Some(t0.Add(10 * time.Second)),
+				CompletedAt:             opt.Some(t0.Add(20 * time.Second)),
+				CommittedCatalogVersion: opt.Some[ids.CatalogVersion](5),
+				PostEventAt:             opt.Some(t0.Add(25 * time.Second)),
+				Reason:                  "PERMISSION_DENIED",
+			}},
+			WatchRecords: []history.WatchRecord{
+				{Seq: 0, PrefixMark: 1, Kind: history.WatchInvokeRecord{WatchID: 1, Protocol: history.WatchProtocolGRPC, SQL: "SELECT id FROM items", AfterWatermark: opt.Some(wm1)}},
+				{Seq: 1, PrefixMark: 2, Kind: history.WatchFrameRecord{WatchID: 1, State: history.WatchFrameChanged, Watermark: opt.Some(wmCat4), ObservedAt: opt.Some(t0.Add(20 * time.Second))}},
+				{Seq: 2, PrefixMark: 3, Kind: history.WatchEndRecord{WatchID: 1, Outcome: history.OK, EndedAt: opt.Some(t0.Add(21 * time.Second))}},
+			},
+		}, "WT-4", 2, "delivered CHANGED")
+	})
+
+	t.Run("probe_n2_kill_changed_before_reply_end_after_reply", func(t *testing.T) {
+		mustCheckExact(t, Input{
+			RawFrames: frames,
+			KillEvents: []KillEvent{{
+				TargetWatchID:        1,
+				CallerIsUnboundAdmin: true,
+				Outcome:              history.OK,
+				At:                   opt.Some(t0.Add(10 * time.Second)),
+				CompletedAt:          opt.Some(t0.Add(20 * time.Second)),
+				PostEventAt:          opt.Some(t0.Add(25 * time.Second)),
+			}},
+			WatchRecords: []history.WatchRecord{
+				{Seq: 0, PrefixMark: 1, Kind: history.WatchInvokeRecord{WatchID: 1, Protocol: history.WatchProtocolGRPC, SQL: "SELECT id FROM items", AfterWatermark: opt.Some(wm1)}},
+				{Seq: 1, PrefixMark: 2, Kind: history.WatchFrameRecord{WatchID: 1, State: history.WatchFrameChanged, Watermark: opt.Some(wm2), ObservedAt: opt.Some(t0.Add(19 * time.Second))}},
+				{Seq: 2, PrefixMark: 3, Kind: history.WatchEndRecord{WatchID: 1, Outcome: history.OK, EndedAt: opt.Some(t0.Add(21 * time.Second))}},
+			},
+		}, "", 0, "")
+	})
+
+	t.Run("auth_client_cancelled_after_timeout_reports_wt4", func(t *testing.T) {
+		f := mustCheckExact(t, Input{
+			RawFrames:  frames,
+			AuthEvents: []AuthEvent{{WatchID: 1, At: opt.Some(t0.Add(time.Second)), CompletedAt: opt.Some(t0.Add(2 * time.Second)), PostEventAt: opt.Some(t0.Add(4 * time.Second)), Reason: "PERMISSION_DENIED"}},
+			WatchRecords: []history.WatchRecord{
+				{Seq: 0, PrefixMark: 1, Kind: history.WatchInvokeRecord{WatchID: 1, Protocol: history.WatchProtocolGRPC, SQL: "SELECT id FROM items", AfterWatermark: opt.Some(wm1)}},
+				{Seq: 1, PrefixMark: 2, Kind: history.WatchEndRecord{WatchID: 1, Outcome: history.Unknown, Code: opt.Some("canceled"), ClientCancelled: true, EndedAt: opt.Some(t0.Add(5 * time.Second))}},
+			},
+		}, "WT-4", 1, "remained open")
+		if f.Scenes()[SceneAuthEvictionChecked] != 0 {
+			t.Fatalf("SceneAuthEvictionChecked = %d, want 0", f.Scenes()[SceneAuthEvictionChecked])
+		}
+	})
+
+	t.Run("kill_client_cancelled_after_timeout_reports_wt4", func(t *testing.T) {
+		f := mustCheckExact(t, Input{
+			RawFrames:  frames,
+			KillEvents: []KillEvent{{TargetWatchID: 1, CallerIsUnboundAdmin: true, Outcome: history.OK, At: opt.Some(t0.Add(time.Second)), CompletedAt: opt.Some(t0.Add(2 * time.Second)), PostEventAt: opt.Some(t0.Add(4 * time.Second))}},
+			WatchRecords: []history.WatchRecord{
+				{Seq: 0, PrefixMark: 1, Kind: history.WatchInvokeRecord{WatchID: 1, Protocol: history.WatchProtocolGRPC, SQL: "SELECT id FROM items", AfterWatermark: opt.Some(wm1)}},
+				{Seq: 1, PrefixMark: 2, Kind: history.WatchEndRecord{WatchID: 1, Outcome: history.Unknown, Code: opt.Some("canceled"), ClientCancelled: true, EndedAt: opt.Some(t0.Add(5 * time.Second))}},
+			},
+		}, "WT-4", 1, "remained open")
+		if f.Scenes()[SceneKillWatchChecked] != 0 {
+			t.Fatalf("SceneKillWatchChecked = %d, want 0", f.Scenes()[SceneKillWatchChecked])
+		}
+	})
+
 	t.Run("auth_wrong_reason", func(t *testing.T) {
 		mustCheckExact(t, Input{
 			RawFrames:  frames,
@@ -1250,6 +1360,62 @@ func TestCheckWT1EventsModeAndProbeP1(t *testing.T) {
 	checkEvent("visible_stream_eval", "SELECT _event_id, type FROM s_events ORDER BY _seq ASC", [][]history.Value{{history.UUIDValue(uuid.UUID(evVisID).String()), history.StringValue("vis")}})
 	checkEvent("scheduled_stream_eval", "SELECT _event_id, type FROM scheduled_events(s_events) ORDER BY _visible_at ASC", [][]history.Value{{history.UUIDValue(uuid.UUID(evSchedID).String()), history.StringValue("sched")}})
 	checkEvent("dlq_eval", "SELECT _event_id, type FROM dead_letters(c_events) ORDER BY _seq ASC", [][]history.Value{{history.UUIDValue(uuid.UUID(evDLQID).String()), history.StringValue("dlq")}})
+
+	t.Run("event_query_rejects_unsupported_clauses", func(t *testing.T) {
+		tl, err := BuildRawTimeline(frames)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, sql := range []string{
+			"SELECT _event_id FROM s_events WHERE _seq = 1",
+			"SELECT _event_id FROM s_events LIMIT 1",
+			"SELECT DISTINCT _event_id FROM s_events",
+		} {
+			if _, err := EvalWatchQuery(tl, shardmap.GlobalID, 2, opt.Some[logentry.LSN](2), sqlmodel.DefaultTenantLayout(), opt.None[keyspace.Tenant](), "", sql, nil, 0, "", opt.None[ids.EpochMicros]()); err == nil {
+				t.Fatalf("expected explicit error for unsupported event query %q", sql)
+			}
+		}
+	})
+
+	t.Run("event_query_order_by_desc", func(t *testing.T) {
+		evVis2ID := [16]byte{0x07, 0x08}
+		visKey2, err := streamkey.StreamByVisibleAtKey(st.ID, tn, visMicros+1, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		visVal2 := streamkey.EncodeStreamByVisibleAtValue(streamkey.StreamByVisibleAtValue{
+			StreamEventRef: streamkey.StreamEventRef{Pos: 3, Size: 64},
+			EmittedAt:      visMicros + 1,
+			EventID:        evVis2ID,
+		})
+		descFrames := append(slices.Clone(frames),
+			mustEncodeEntry(t, shardmap.GlobalID, 3, 1, t0.Add(time.Second),
+				logentry.StreamAppend{Stream: logentry.StreamID(st.ID), Position: 3, Events: [][]byte{encodeEv(evVis2ID, 4, visMicros+1, "vis2")}},
+				logentry.TablePut{Key: visKey2, Value: visVal2},
+			),
+		)
+		wm3 := testWM(t, 3, opt.Some[logentry.LSN](3), 1, 1)
+		recs := []history.WatchRecord{
+			{Seq: 0, PrefixMark: 1, Kind: history.WatermarkReadRecord{ReadID: 1, Method: history.MethodQuery, Protocol: history.WatchProtocolGRPC, SQL: "SELECT _seq, type FROM s_events ORDER BY _seq DESC", MinWatermark: opt.Some(wm3)}},
+			{Seq: 1, PrefixMark: 2, Kind: history.WatermarkReadEndRecord{ReadID: 1, Outcome: history.OK}},
+		}
+		mustCheckExact(t, Input{
+			RawFrames:    descFrames,
+			WatchRecords: recs,
+			CausalStates: []CausalReadState{{ReadID: 1, ShardID: shardmap.GlobalID, ObservedLSN: 3, ObservedRefLSN: opt.Some[logentry.LSN](3), ObservedCatVer: 1, ObservedEpoch: 1, ObservedRows: [][]history.Value{
+				{history.Uint64Value(4), history.StringValue("vis2")},
+				{history.Uint64Value(1), history.StringValue("vis")},
+			}}},
+		}, "", 0, "")
+		mustCheckExact(t, Input{
+			RawFrames:    descFrames,
+			WatchRecords: recs,
+			CausalStates: []CausalReadState{{ReadID: 1, ShardID: shardmap.GlobalID, ObservedLSN: 3, ObservedRefLSN: opt.Some[logentry.LSN](3), ObservedCatVer: 1, ObservedEpoch: 1, ObservedRows: [][]history.Value{
+				{history.Uint64Value(1), history.StringValue("vis")},
+				{history.Uint64Value(4), history.StringValue("vis2")},
+			}}},
+		}, "WT-1", 1, "rows")
+	})
 }
 
 func TestEvalBaseUnnestTypedSortAndWhere(t *testing.T) {
@@ -1299,27 +1465,31 @@ func TestEvalBaseUnnestTypedSortAndWhere(t *testing.T) {
 		}, "WT-1", 1, "rows")
 	})
 
-	t.Run("probe_p4_where_id_eq_2", func(t *testing.T) {
-		mustCheckExact(t, Input{
+	t.Run("base_unnest_rejects_where_clause", func(t *testing.T) {
+		tl, err := BuildRawTimeline(frames)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, sql := range []string{
+			"SELECT i.id, x FROM items AS i, unnest(i.tags) AS x WHERE i.id = 2",
+			"SELECT i.id, x FROM items AS i, unnest(i.tags) AS x WHERE NOT (i.id = 2)",
+		} {
+			if _, err := EvalWatchQuery(tl, shardmap.GlobalID, 2, opt.Some[logentry.LSN](2), sqlmodel.DefaultTenantLayout(), opt.None[keyspace.Tenant](), "", sql, nil, 0, "", opt.None[ids.EpochMicros]()); err == nil {
+				t.Fatalf("expected explicit error for WHERE in base unnest query %q", sql)
+			}
+		}
+		err = Check(Input{
+			ShardMap:  shardmap.Default(),
 			RawFrames: frames,
-			WatchRecords: []history.WatchRecord{
-				{Seq: 0, PrefixMark: 1, Kind: history.WatermarkReadRecord{ReadID: 1, Method: history.MethodQuery, Protocol: history.WatchProtocolGRPC, SQL: "SELECT i.id, x FROM items AS i, unnest(i.tags) AS x WHERE i.id = 2", MinWatermark: opt.Some(wm2)}},
-				{Seq: 1, PrefixMark: 2, Kind: history.WatermarkReadEndRecord{ReadID: 1, Outcome: history.OK}},
-			},
-			CausalStates: []CausalReadState{{ReadID: 1, ShardID: shardmap.GlobalID, ObservedLSN: 2, ObservedRefLSN: opt.Some[logentry.LSN](2), ObservedCatVer: 1, ObservedEpoch: 1, ObservedRows: [][]history.Value{
-				{history.Int64Value(2), history.StringValue("a")},
-			}}},
-		}, "", 0, "")
-	})
-
-	t.Run("probe_p5_non_matching_where_mutation_no_wt2", func(t *testing.T) {
-		mustCheckExact(t, Input{
-			RawFrames: frames,
+			Findings:  checkcore.NewFindings(nil, nil),
 			WatchRecords: []history.WatchRecord{
 				{Seq: 0, PrefixMark: 1, Kind: history.WatchInvokeRecord{WatchID: 1, Protocol: history.WatchProtocolGRPC, SQL: "SELECT i.id, x FROM items AS i, unnest(i.tags) AS x WHERE i.id = 2", AfterWatermark: opt.Some(wm2)}},
 				{Seq: 1, PrefixMark: 2, Kind: history.WatchFrameRecord{WatchID: 1, State: history.WatchFrameWatching, Watermark: opt.Some(wm3)}},
 			},
-		}, "", 0, "")
+		})
+		if err == nil {
+			t.Fatal("expected Check error when base unnest Watch query uses WHERE")
+		}
 	})
 
 	t.Run("unsupported_limit_rejected_explicitly", func(t *testing.T) {
@@ -1493,13 +1663,57 @@ func TestCheckWT2SurvivingMutationsAndProbeP8(t *testing.T) {
 			ShardMap:       sm,
 			RawFrames:      frames,
 			WatchRecords:   recs,
-			ObservedBounds: []WatchObservedBound{{WatchID: 1, ShardID: shardmap.GlobalID, UpperLSN: 3}},
+			ObservedBounds: []WatchObservedBound{{WatchID: 1, Local: opt.Some(LocalShardBound{ShardID: shardmap.GlobalID, UpperLSN: 3})}},
 		}, "WT-2", 1, "subsequent")
 		mustCheckExact(t, Input{
 			ShardMap:       sm,
 			RawFrames:      frames,
 			WatchRecords:   recs,
-			ObservedBounds: []WatchObservedBound{{WatchID: 1, ShardID: shardmap.GlobalID, UpperLSN: 2}},
+			ObservedBounds: []WatchObservedBound{{WatchID: 1, Local: opt.Some(LocalShardBound{ShardID: shardmap.GlobalID, UpperLSN: 2})}},
+		}, "", 0, "")
+	})
+
+	t.Run("probe_n4_mismatched_bound_shard_returns_error", func(t *testing.T) {
+		frames := append(slices.Clone(baseFrames),
+			mustEncodeEntry(t, shardmap.GlobalID, 2, 1, t0, encodeRowPut(t, items, 1, types.Int64Value(1), types.Int64Value(10))),
+		)
+		recs := []history.WatchRecord{
+			{Seq: 0, PrefixMark: 1, Kind: history.WatchInvokeRecord{WatchID: 1, Protocol: history.WatchProtocolGRPC, SQL: "SELECT id, qty FROM items", AfterWatermark: opt.Some(wm2)}},
+			{Seq: 1, PrefixMark: 2, Kind: history.WatchFrameRecord{WatchID: 1, State: history.WatchFrameWatching, Watermark: opt.Some(wm2)}},
+			{Seq: 2, PrefixMark: 3, Kind: history.WatchEndRecord{WatchID: 1, Outcome: history.Unknown, EndedAt: opt.Some(t0.Add(time.Hour))}},
+		}
+		err := Check(Input{
+			ShardMap:       sm,
+			RawFrames:      frames,
+			WatchRecords:   recs,
+			ObservedBounds: []WatchObservedBound{{WatchID: 1, Local: opt.Some(LocalShardBound{ShardID: "zzz", UpperLSN: 3})}},
+			Findings:       checkcore.NewFindings(nil, nil),
+		})
+		if err == nil || !strings.Contains(err.Error(), "zzz") {
+			t.Fatalf("expected mismatched bound shard error containing %q, got %v", "zzz", err)
+		}
+	})
+
+	t.Run("post_watching_shared_write_bounded_by_upper_ref_lsn", func(t *testing.T) {
+		frames := append(slices.Clone(baseFrames),
+			mustEncodeEntry(t, shardmap.GlobalID, 2, 1, t0.Add(time.Second), encodeRowPut(t, shared, 1, types.Int64Value(1), types.Int64Value(10))),
+		)
+		recs := []history.WatchRecord{
+			{Seq: 0, PrefixMark: 1, Kind: history.WatchInvokeRecord{WatchID: 1, Protocol: history.WatchProtocolGRPC, SQL: "SELECT id, lim FROM plans", AfterWatermark: opt.Some(wm1)}},
+			{Seq: 1, PrefixMark: 2, Kind: history.WatchFrameRecord{WatchID: 1, State: history.WatchFrameWatching, Watermark: opt.Some(wm1)}},
+			{Seq: 2, PrefixMark: 3, Kind: history.WatchEndRecord{WatchID: 1, Outcome: history.Unknown, EndedAt: opt.Some(t0.Add(time.Hour))}},
+		}
+		mustCheckExact(t, Input{
+			ShardMap:       sm,
+			RawFrames:      frames,
+			WatchRecords:   recs,
+			ObservedBounds: []WatchObservedBound{{WatchID: 1, UpperRefLSN: opt.Some[logentry.LSN](2)}},
+		}, "WT-2", 1, "subsequent SHARED")
+		mustCheckExact(t, Input{
+			ShardMap:       sm,
+			RawFrames:      frames,
+			WatchRecords:   recs,
+			ObservedBounds: []WatchObservedBound{{WatchID: 1, UpperRefLSN: opt.Some[logentry.LSN](1)}},
 		}, "", 0, "")
 	})
 
@@ -1509,6 +1723,36 @@ func TestCheckWT2SurvivingMutationsAndProbeP8(t *testing.T) {
 		}
 		if _, err := BuildRawTimeline(bad); err == nil {
 			t.Fatal("expected BuildRawTimeline error on corrupt catalog descriptor")
+		}
+	})
+
+	t.Run("corrupt_data_keys_return_errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			key  []byte
+		}{
+			{"stream_event", append(bytes.Clone(keys.StreamEvent.Tag()), 0xff)},
+			{"consumer_state", append(bytes.Clone(keys.ConsumerState.Tag()), 0xff)},
+			{"table_row", append(bytes.Clone(keys.TableRow.Tag()), 0xff)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bad := []commitlog.FrameEntry{
+					mustEncodeEntry(t, shardmap.GlobalID, 1, 1, t0, logentry.TablePut{Key: tc.key, Value: []byte{1}}),
+				}
+				if _, err := BuildRawTimeline(bad); err == nil {
+					t.Fatalf("expected BuildRawTimeline error on corrupt %s key", tc.name)
+				}
+			})
+		}
+		pt := TimelinePoint{
+			LSN:        1,
+			namesAfter: map[QualifiedName]catalog.NameTarget{{Namespace: catalog.PublicID, Name: "items"}: {Kind: catalog.KindTable, ID: items.ID}},
+			nsIDs:      map[string]ids.ObjectID{catalog.PublicName: catalog.PublicID},
+			descsAfter: map[ids.ObjectID]catalog.Descriptor{items.ID: items},
+			kvAfter:    map[string][]byte{string(append(bytes.Clone(keys.TableRow.Tag()), 0xff)): {1}},
+		}
+		if _, _, err := buildEvalState(pt, true, TimelinePoint{}, false, sqlmodel.DefaultTenantLayout()); err == nil {
+			t.Fatal("expected buildEvalState error on corrupt table row key")
 		}
 	})
 }

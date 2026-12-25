@@ -157,14 +157,15 @@ func (k WatchFrameRecord) acceptWatch(v watchRecordVisitor) { v.frame(k) }
 
 // WatchEndRecord records the terminal outcome of a Watch stream.
 type WatchEndRecord struct {
-	WatchID  int                `json:"watch_id"`
-	Worker   int                `json:"worker"`
-	Outcome  Outcome            `json:"outcome"`
-	Code     opt.Val[string]    `json:"code,omitzero"`
-	Reason   opt.Val[string]    `json:"reason,omitzero"`
-	Metadata map[string]string  `json:"metadata,omitempty"`
-	Error    opt.Val[string]    `json:"error,omitzero"`
-	EndedAt  opt.Val[time.Time] `json:"ended_at,omitzero"`
+	WatchID         int                `json:"watch_id"`
+	Worker          int                `json:"worker"`
+	Outcome         Outcome            `json:"outcome"`
+	Code            opt.Val[string]    `json:"code,omitzero"`
+	Reason          opt.Val[string]    `json:"reason,omitzero"`
+	Metadata        map[string]string  `json:"metadata,omitempty"`
+	Error           opt.Val[string]    `json:"error,omitzero"`
+	ClientCancelled bool               `json:"client_cancelled,omitzero"`
+	EndedAt         opt.Val[time.Time] `json:"ended_at,omitzero"`
 }
 
 func (k WatchEndRecord) acceptWatch(v watchRecordVisitor) { v.end(k) }

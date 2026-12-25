@@ -2,7 +2,6 @@ package harness
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 
@@ -98,7 +97,11 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 
 		recordBound := func(watchID int, reqTenant string, rawWM string) error {
 			if rawWM == "" {
-				wm, _, _, err := e.queryWatermarkAndRows(ctx, history.WatchProtocolGRPC, reqTenant, "SELECT id FROM "+watchTenantTable+" ORDER BY id LIMIT 1", "", "", opt.None[int]())
+				tbl := watchTenantTable
+				if reqTenant == "" {
+					tbl = watchGlobalTable
+				}
+				wm, _, _, err := e.queryWatermarkAndRows(ctx, history.WatchProtocolGRPC, reqTenant, "SELECT id FROM "+tbl+" ORDER BY id LIMIT 1", "", "", opt.None[int]())
 				if err != nil {
 					return err
 				}
@@ -108,13 +111,12 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 			if err != nil {
 				return fmt.Errorf("decode observed bound watermark: %w", err)
 			}
+			bound, err := watchObservedBoundOf(watchID, reqTenant, dec, e.sm)
+			if err != nil {
+				return err
+			}
 			mu.Lock()
-			observedBounds = append(observedBounds, watchcheck.WatchObservedBound{
-				WatchID:     watchID,
-				ShardID:     shardOf(reqTenant, dec),
-				UpperLSN:    dec.LSN,
-				UpperRefLSN: dec.RefLSN,
-			})
+			observedBounds = append(observedBounds, bound)
 			mu.Unlock()
 			return nil
 		}
@@ -301,7 +303,8 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 			return runFollowUp(cl, sp.Protocol, 0, reqTenant, sp, ws.id, rawWM, sp.Tag+".followup")
 		}
 
-		// Non-matching write gap check: exercises findEffectiveChange live.
+		// Non-matching same-table write gap check: exercises findEffectiveChange
+		// evaluation body live when id = 0 falls outside WHERE id >= $p1 ($p1 = 1).
 		{
 			wmNonMatch, _, _, err := e.queryWatermarkAndRowsOpts(ctx, watchReadOpts{
 				Client: e.grpcClient,
@@ -314,7 +317,7 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 			if err != nil {
 				return nil, err
 			}
-			if _, err := e.execTx(ctx, tn, "", "INSERT INTO "+watchFillerTable+" (id, pad) VALUES (1, 'noop')"); err != nil {
+			if _, err := e.execTx(ctx, tn, "", "INSERT INTO "+watchTenantTable+" (id, qty, plan_id, tags) VALUES (0, 5, 1, ARRAY['n'])"); err != nil {
 				return nil, err
 			}
 			nmWS, err := e.openWatchStream(ctx, watchOpenReq{
@@ -462,12 +465,11 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 				return nil, err
 			}
 			_, finished := waitWatchResult(authWS, watchWaitLimit)
+			postRevokeAt := clock.Real{}.Now()
 			if !finished {
 				authWS.cancel()
 				_ = authWS.wait()
-				return nil, errors.New("auth revoked watch did not terminate within timeout")
 			}
-			postRevokeAt := clock.Real{}.Now()
 			wantAuthReason, _ := authSpec.ExpectReason.Get()
 			authEvents = append(authEvents, watchcheck.AuthEvent{
 				WatchID:                 authWS.id,
@@ -512,12 +514,11 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 		}
 		killCompletedAt := clock.Real{}.Now()
 		_, finished := waitWatchResult(killWS, watchWaitLimit)
+		postKillAt := clock.Real{}.Now()
 		if !finished {
 			killWS.cancel()
 			_ = killWS.wait()
-			return nil, errors.New("KILL WATCH target did not terminate within timeout")
 		}
-		postKillAt := clock.Real{}.Now()
 		killEvents = append(killEvents, watchcheck.KillEvent{
 			TargetWatchID:        killWS.id,
 			CallerIsUnboundAdmin: true,
@@ -560,12 +561,15 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 			return nil, err
 		}
 		fenceRes, finished := waitWatchResult(fenceWS, watchWaitLimit)
+		postFenceMark := e.rec.nextMark()
 		if !finished {
 			fenceWS.cancel()
-			_ = fenceWS.wait()
-			return nil, errors.New("fenced watch did not terminate within timeout")
+			fenceRes = fenceWS.wait()
 		}
-		postFenceMark := e.rec.nextMark()
+		var fenceEndedMark opt.Val[int]
+		if !fenceRes.end.ClientCancelled {
+			fenceEndedMark = opt.Some(fenceRes.endedMark)
+		}
 		activeFences = append(activeFences, fencecheck.ActiveWatch{
 			WatchID:       fenceWS.id,
 			Tenant:        tnFence,
@@ -573,7 +577,7 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 			FrameMarks:    fenceRes.frameMarks,
 			ChangedMarks:  fenceRes.changedMarks,
 			ChangedLSN:    fenceRes.changedLSN,
-			EndedMark:     opt.Some(fenceRes.endedMark),
+			EndedMark:     fenceEndedMark,
 			EndedReason:   fenceRes.end.Reason,
 			PostFenceMark: opt.Some(postFenceMark),
 		})
@@ -634,6 +638,38 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 			return checkWatchFences(e.layout, rawFrames, fenceDec.LSN, tnFence, fenceTok, e.auth.tokenName, fenceInvoked, fenceEnded, fenceSQL, parsedFence.Statement, activeFences, f)
 		}, nil
 	})
+}
+
+func watchObservedBoundOf(watchID int, reqTenant string, dec history.DecodedWatermark, sm shardmap.Map) (watchcheck.WatchObservedBound, error) {
+	b := watchcheck.WatchObservedBound{WatchID: watchID}
+	if reqTenant == "" {
+		b.Local = opt.Some(watchcheck.LocalShardBound{
+			ShardID:  shardmap.GlobalID,
+			UpperLSN: dec.LSN,
+		})
+		if dec.RefLSN.IsSome() {
+			b.UpperRefLSN = dec.RefLSN
+		} else {
+			b.UpperRefLSN = opt.Some(dec.LSN)
+		}
+		return b, nil
+	}
+	if !dec.PartitionHasTenant {
+		// Global Shard commit (e.g., SHARED write) recorded for a tenant Watch:
+		// place its LSN on UpperRefLSN rather than conflating it with the tenant
+		// shard's local LSN.
+		b.UpperRefLSN = opt.Some(dec.LSN)
+		return b, nil
+	}
+	if dec.TenantTypeID == 0 {
+		return watchcheck.WatchObservedBound{}, fmt.Errorf("tenant watch %d bound watermark for %q has zero tenant type ID", watchID, reqTenant)
+	}
+	b.Local = opt.Some(watchcheck.LocalShardBound{
+		ShardID:  sm.ShardForTenant(dec.TenantTypeID, reqTenant),
+		UpperLSN: dec.LSN,
+	})
+	b.UpperRefLSN = dec.RefLSN
+	return b, nil
 }
 
 func checkWatchFences(

@@ -111,11 +111,12 @@ func TestWatchHistoryRoundTripAndTruncatedCrashPrefix(t *testing.T) {
 			Seq:        3,
 			PrefixMark: 4,
 			Kind: WatchEndRecord{
-				WatchID:  10,
-				Worker:   0,
-				Outcome:  OK,
-				Metadata: map[string]string{"note": "done"},
-				EndedAt:  opt.Some(t0.Add(3 * time.Millisecond)),
+				WatchID:         10,
+				Worker:          0,
+				Outcome:         OK,
+				Metadata:        map[string]string{"note": "done"},
+				ClientCancelled: true,
+				EndedAt:         opt.Some(t0.Add(3 * time.Millisecond)),
 			},
 		},
 		{
@@ -174,6 +175,9 @@ func TestWatchHistoryRoundTripAndTruncatedCrashPrefix(t *testing.T) {
 	}
 	if gotRead, ok := got[4].Kind.(WatermarkReadRecord); !ok || gotRead.Method != MethodQuery || gotRead.Protocol != WatchProtocolHTTPJSON {
 		t.Fatalf("got[4].Kind mismatch: %+v", got[4].Kind)
+	}
+	if gotEnd, ok := got[3].Kind.(WatchEndRecord); !ok || !gotEnd.ClientCancelled {
+		t.Fatalf("got[3].Kind = %+v, want WatchEndRecord with ClientCancelled=true", got[3].Kind)
 	}
 
 	// Simulate crash mid-flight right after CHANGED frame (mark 3): pre-send

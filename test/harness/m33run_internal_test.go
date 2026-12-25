@@ -354,6 +354,18 @@ func TestCheckM33ServerRunWiresReadsAndPurgedTenants(t *testing.T) {
 	}) {
 		t.Fatalf("purged event returned by completed_events missed SE-8: %+v", badVs)
 	}
+
+	// The purge of commits leaves the completed event record in the layer.
+	liveLayers := map[ids.ShardID]history.Model{sid: {Tables: map[string]string{string(recKey): string(recVal)}}}
+	liveVs, _, err := checkM33ServerRun(mkOps(nil, nil), liveLayers, commits, map[checkcore.CommitRef]int{purgeRef: 0}, map[checkcore.CommitRef]int{purgeRef: 0}, nil, nil, layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(liveVs, func(v history.Violation) bool {
+		return v.Invariant == "SE-8" && strings.Contains(v.Message, "still has live completed_event key")
+	}) {
+		t.Fatalf("live completed event of a purged tenant missed SE-8: %+v", liveVs)
+	}
 }
 
 func TestCheckServerRunWithProbesPropagatesM33Violations(t *testing.T) {

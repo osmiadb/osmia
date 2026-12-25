@@ -3,6 +3,7 @@
 package harness
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/node"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/test/harness/history"
 )
 
@@ -226,12 +228,11 @@ func TestCrashPointsMergeReports(t *testing.T) {
 	})
 }
 
-func TestCrashScenarioSaveLoadReplayMergeEndToEnd(t *testing.T) {
-	ctx := Context(t)
-	scenarioDir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(scenarioDir, removedWALDir), 0o755); err != nil {
-		t.Fatal(err)
-	}
+// writeOneEntryRecording writes to dir the recording of a disk whose WAL has
+// one committed entry, and returns the disk, the entry, and the bytes of the
+// recording file.
+func writeOneEntryRecording(t *testing.T, dir string) (*vfs.Recording, []byte, []byte) {
+	t.Helper()
 	disk := vfs.NewRecording(vfs.NewMem())
 	walDir := filepath.Join(crashDataDir, serverWALDir)
 	if err := vfs.MkdirAll(disk, walDir); err != nil {
@@ -249,27 +250,114 @@ func TestCrashScenarioSaveLoadReplayMergeEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ticket, err := sl.Append(ctx, data)
+	ticket, err := sl.Append(t.Context(), data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := sl.WaitCommitted(ctx, ticket); err != nil {
-		t.Fatal(err)
-	}
-	if err := sl.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := cl.Close(); err != nil {
+	if err := errors.Join(sl.WaitCommitted(t.Context(), ticket), sl.Close(), cl.Close()); err != nil {
 		t.Fatal(err)
 	}
 	recBytes, err := disk.MarshalJSON()
 	if err != nil {
 		t.Fatal(err)
 	}
-	recPath := filepath.Join(scenarioDir, crashRecordingFile)
-	if err := os.WriteFile(recPath, recBytes, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, crashRecordingFile), recBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return disk, data, recBytes
+}
+
+// A replay reads the scenario from its files, so the check of a post-drain
+// probe must give the same violations after the save and the load.
+func TestCrashScenarioSaveLoadKeepsAnsweredProbe(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, removedWALDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	disk, data, recBytes := writeOneEntryRecording(t, dir)
+	req := history.Request{EntryPoint: history.EntryGRPC, Tag: opt.Some(postDrainProbeTag), Body: history.QueryRequest{Step: history.Step{SQL: "SELECT id, tag, statement FROM system.queries"}}}
+	sc := &serverScenario{
+		disk: disk,
+		rec: &recorder{
+			events: []history.Event{
+				{Index: 0, Op: 0, Kind: history.InvokeRequestEvent{Request: req}},
+				{Index: 1, Op: 0, Kind: history.EndRequestEvent{Outcome: history.Unknown, Error: opt.Some("connection reset")}},
+			},
+			marks: []int{0, 0},
+		},
+		shardIDs:    node.AllShardIDs(),
+		commits:     []history.Commit{{LSN: 1, Data: data}},
+		histCache:   map[histMemoKey]*histMemoEntry{},
+		drainProbes: []drainedProbeRef{{opID: 0, selfTag: postDrainProbeTag}},
+	}
+	probeViolations := func(sc *serverScenario) []history.Violation {
+		t.Helper()
+		vs, _, err := sc.evalHist(2, crashLSNs{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.DeleteFunc(slices.Clone(vs), func(v history.Violation) bool { return v.Invariant != "OP-3" })
+	}
+	recorded := probeViolations(sc)
+	if len(recorded) != 1 {
+		t.Fatalf("recorded scenario: got OP-3 violations %+v, want 1", recorded)
+	}
+	if err := saveServerScenario(dir, Seed(4), sc, digestScenarioFiles(recBytes, nil)); err != nil {
+		t.Fatal(err)
+	}
+	loaded, _, _, err := loadServerScenario(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := probeViolations(loaded); len(got) != 1 {
+		t.Fatalf("loaded scenario: got OP-3 violations %+v, want %+v", got, recorded)
+	}
+}
+
+// The load of a crash scenario runs the light operations of completed events
+// and then the post-drain probe, and the saved scenario keeps the probe.
+func TestCrashScenarioSaveKeepsRecordedLightOpsAndProbe(t *testing.T) {
+	NeedProcesses(t)
+	dir := t.TempDir()
+	sc, stopped, _, err := recordCrashScenarioToDir(Context(t), dir, Seed(4))
+	if err != nil || len(stopped) > 0 {
+		t.Fatalf("record the scenario: %v, %v", stopped, err)
+	}
+	if len(sc.drainProbes) == 0 {
+		t.Fatal("the recorded scenario has no post-drain system.queries probe")
+	}
+	ops, err := history.Ops(sc.rec.history())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pfx := range []string{"m33.completed.alter.", "m33.completed.settle_emit.", "m33.completed.read."} {
+		if !slices.ContainsFunc(ops, func(op history.Op) bool {
+			if op.Request == nil {
+				return false
+			}
+			tg, ok := op.Request.Tag.Get()
+			return ok && strings.HasPrefix(tg, pfx) && op.Outcome == history.OK
+		}) {
+			t.Errorf("the recorded scenario has no OK op with tag prefix %q", pfx)
+		}
+	}
+	loaded, _, _, err := loadServerScenario(Context(t), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(loaded.drainProbes, sc.drainProbes) {
+		t.Fatalf("loaded probes %+v, want %+v", loaded.drainProbes, sc.drainProbes)
+	}
+}
+
+func TestCrashScenarioSaveLoadReplayMergeEndToEnd(t *testing.T) {
+	ctx := Context(t)
+	scenarioDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(scenarioDir, removedWALDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	disk, data, recBytes := writeOneEntryRecording(t, scenarioDir)
+	recPath := filepath.Join(scenarioDir, crashRecordingFile)
 	sha := digestScenarioFiles(recBytes, nil)
 
 	rec := &recorder{

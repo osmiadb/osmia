@@ -487,6 +487,18 @@ func TestACatalogSyncWithNoMutationsAdvancesCatalogVersion(t *testing.T) {
 	}
 }
 
+func TestACatalogChangeWithNoMutationsAndNoTargetMakesNoEntry(t *testing.T) {
+	j := newJournal(0)
+	a := Start(Config{Journal: j, Clock: fixedClock{}})
+	ans := commit(t, a, commitrequest.Request{CatalogChange: opt.Some(commitrequest.CatalogChange{})})
+	if ans.Kind != Committed || ans.CommitPos.IsSome() {
+		t.Fatalf("empty catalog change got %+v, want Committed with no entry", ans)
+	}
+	if got := len(j.entries); got != 0 {
+		t.Fatalf("journal has %d entries, want 0", got)
+	}
+}
+
 func TestACatalogSyncRequestRejectsNonIncreasingCatalogVersion(t *testing.T) {
 	j := newJournal(0)
 	a := Start(Config{Journal: j, Clock: fixedClock{}})

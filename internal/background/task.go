@@ -56,8 +56,17 @@ const (
 	closed
 )
 
-// Task is a task of an executor, as Register returns it.
-type Task struct {
+// taskOwner owns the lifecycle state that differs between a task of
+// Executor.Register and a task of a Group. Every task has a non-nil owner.
+type taskOwner interface {
+	addLocked(t *task)
+	endClosingLocked(t *task, err error) (report bool)
+	beginReportLocked()
+	endReportLocked()
+}
+
+// task is the executor entry shared by Task and Member.
+type task struct {
 	e      *Executor
 	name   string
 	class  Class
@@ -68,13 +77,12 @@ type Task struct {
 	// awake is true when a wake came that no step took yet. A step takes
 	// the wakes before it starts.
 	awake atomic.Bool
+	owner taskOwner
 
 	// The fields below are guarded by the lock of the executor.
 	state taskState
-	// closing is true while Close waits for the step in flight.
+	// closing is true once Close or Member.Retire began: no more steps start.
 	closing bool
-	// closeErr is the error of a step that ended while Close waited.
-	closeErr error
 	// at is the deadline of the task while it is waiting, or the reading
 	// of clock.Monotonic at which its duration passed while it is
 	// elapsing. clockAt is the deadline on the clock of an elapsing task,
@@ -85,6 +93,25 @@ type Task struct {
 	slot int
 }
 
+// Task is a task of an executor, as Register returns it.
+type Task struct {
+	t *task
+	// err is the error of a step that ended while Close waited. The lock of
+	// the executor guards it.
+	err error
+}
+
+func (*Task) addLocked(*task) {}
+
+func (t *Task) endClosingLocked(_ *task, err error) bool {
+	t.err = err
+	return false
+}
+
+func (*Task) beginReportLocked() {}
+
+func (*Task) endReportLocked() {}
+
 // Register registers a task with the name, the class, and the step. The task
 // has no work until something wakes or schedules it. When a step returns an
 // error, the executor runs no more steps of the task, and calls failed with
@@ -92,6 +119,13 @@ type Task struct {
 // executor held. Register panics on a closed executor, and when the class is
 // not a class of this package or step or failed is nil.
 func (e *Executor) Register(name string, class Class, step Step, failed func(error)) *Task {
+	h := &Task{}
+	h.t = e.register(h, name, class, step, failed)
+	return h
+}
+
+// register creates and registers a task owned by owner.
+func (e *Executor) register(owner taskOwner, name string, class Class, step Step, failed func(error)) *task {
 	if int(class) >= classCount {
 		// Precondition: callers pass a defined Class constant (< classCount).
 		panic(fmt.Sprintf("register the background task %q: %s is not a class of the executor", name, class))
@@ -101,7 +135,7 @@ func (e *Executor) Register(name string, class Class, step Step, failed func(err
 		panic(fmt.Sprintf("register the background task %q: the step and the failure function must not be nil", name))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	t := &Task{e: e, name: name, class: class, step: step, failed: failed, ctx: ctx, cancel: cancel, index: -1}
+	t := &task{e: e, name: name, class: class, step: step, failed: failed, ctx: ctx, cancel: cancel, owner: owner, index: -1}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
@@ -109,6 +143,7 @@ func (e *Executor) Register(name string, class Class, step Step, failed func(err
 		// Precondition: callers register tasks only before closing the executor.
 		panic(fmt.Sprintf("register the background task %q: the executor is closed", name))
 	}
+	owner.addLocked(t)
 	t.slot = len(e.tasks)
 	e.tasks = append(e.tasks, t)
 	return t
@@ -117,7 +152,9 @@ func (e *Executor) Register(name string, class Class, step Step, failed func(err
 // Wake tells the task that it has work. It does not wait. Wakes before a
 // step make one step, and a wake while a step runs makes one more step
 // after it.
-func (t *Task) Wake() {
+func (t *Task) Wake() { t.t.wake() }
+
+func (t *task) wake() {
 	if t.awake.Swap(true) {
 		return
 	}
@@ -147,7 +184,9 @@ func (t *Task) Wake() {
 // earlier to at. If at is at or before the current clock time, the task
 // becomes able to run now. Unlike Wake, Schedule does nothing when the task
 // is ready, running, waiting at or before at, elapsing, failed, or closed.
-func (t *Task) Schedule(at time.Time) {
+func (t *Task) Schedule(at time.Time) { t.t.schedule(at) }
+
+func (t *task) schedule(at time.Time) {
 	e := t.e
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -182,32 +221,43 @@ func (t *Task) Schedule(at time.Time) {
 
 // Close starts no more steps of the task, cancels the context of its steps,
 // waits for the step in flight, and removes the task from the executor. It
-// returns the error of a step that ended while it waited. A step of the
-// task must not call it, because Close would wait for that step. Close of a
-// closed task returns nil.
+// does not wait for a failure function that is already running; Executor.Close
+// waits for it. It returns the error of a step that ended while it waited. A
+// step of the task must not call it, because Close would wait for that step.
+// Close of a closed task returns nil.
 func (t *Task) Close() error {
-	e := t.e
+	e := t.t.e
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	// closing comes before the cancel, so that a step that fails on the
 	// cancel ends as a step of a closing task, and not as a failure.
-	t.closing = true
-	t.cancel()
-	for t.state == running {
+	t.t.closing = true
+	t.t.cancel()
+	for t.t.state == running {
 		e.cond.Wait()
 	}
-	switch t.state {
-	case closed:
+	if t.t.state == closed {
 		return nil
+	}
+	e.removeLocked(t.t)
+	err := t.err
+	t.err = nil
+	return err
+}
+
+// removeLocked removes t, of which no step runs, from the executor. The
+// caller holds the lock of e.
+func (e *Executor) removeLocked(t *task) {
+	switch t.state {
 	case ready:
-		e.ready = slices.DeleteFunc(e.ready, func(r *Task) bool { return r == t })
+		e.ready = slices.DeleteFunc(e.ready, func(r *task) bool { return r == t })
 	case waiting:
 		e.waiting[t.class].Remove(t.index)
 		e.disarmLocked()
 	case elapsing:
 		e.elapsing[t.class].Remove(t.index)
 		e.disarmLocked()
-	case idle, failed, running:
+	case idle, failed, running, closed:
 	}
 	t.state = closed
 	last := e.tasks[len(e.tasks)-1]
@@ -215,14 +265,11 @@ func (t *Task) Close() error {
 	e.tasks[len(e.tasks)-1] = nil
 	e.tasks = e.tasks[:len(e.tasks)-1]
 	e.cond.Broadcast()
-	err := t.closeErr
-	t.closeErr = nil
-	return err
 }
 
 // waitLocked makes t wait for the work that next says, and reports true, or
 // reports false when t has work now. The caller holds the lock of e.
-func (e *Executor) waitLocked(t *Task, next Next) bool {
+func (e *Executor) waitLocked(t *task, next Next) bool {
 	switch {
 	case !next.At.IsZero():
 		if !next.At.After(e.clock.Now()) {
@@ -242,7 +289,7 @@ func (e *Executor) waitLocked(t *Task, next Next) bool {
 
 // holdLocked puts t into the heap h in the state st, until at. The caller
 // holds the lock of e.
-func (e *Executor) holdLocked(t *Task, st taskState, h *deadlines, at time.Time) {
+func (e *Executor) holdLocked(t *task, st taskState, h *deadlines, at time.Time) {
 	t.state, t.at = st, at
 	h.Push(t)
 	e.armLocked()
@@ -250,7 +297,7 @@ func (e *Executor) holdLocked(t *Task, st taskState, h *deadlines, at time.Time)
 
 // readyLocked makes t able to run: in the free mode, its step starts at
 // once, unless its class is paused. The caller holds the lock of e.
-func (e *Executor) readyLocked(t *Task) {
+func (e *Executor) readyLocked(t *task) {
 	if !e.stepped && !e.paused[t.class] {
 		e.startLocked(t)
 		return
@@ -261,7 +308,7 @@ func (e *Executor) readyLocked(t *Task) {
 
 // startLocked starts the steps of t on a goroutine, in the free mode. The
 // caller holds the lock of e.
-func (e *Executor) startLocked(t *Task) {
+func (e *Executor) startLocked(t *task) {
 	t.state = running
 	e.running[t.class]++
 	e.gen++
@@ -270,7 +317,7 @@ func (e *Executor) startLocked(t *Task) {
 }
 
 // run runs the steps of t in the free mode, until t has no work now.
-func (e *Executor) run(t *Task) {
+func (e *Executor) run(t *task) {
 	for {
 		t.awake.Swap(false)
 		next, err := t.step(t.ctx)
@@ -286,12 +333,22 @@ func (e *Executor) run(t *Task) {
 	}
 }
 
+// beginReportLocked records that the failure function of t will run. The
+// caller holds the lock of e.
+func (e *Executor) beginReportLocked(t *task) {
+	e.reporting++
+	t.owner.beginReportLocked()
+}
+
 // report calls the failure function of t with err, after a step of t
-// failed. The executor is not quiet until the call returned.
-func (e *Executor) report(t *Task, err error) {
+// failed. The executor is not quiet until the call returns. Executor.Close
+// waits for it, and Group.Close waits for it when t belongs to a group.
+// Task.Close does not wait for it.
+func (e *Executor) report(t *task, err error) {
 	t.failed(err)
 	e.mu.Lock()
 	e.reporting--
+	t.owner.endReportLocked()
 	e.cond.Broadcast()
 	e.mu.Unlock()
 }
@@ -300,18 +357,21 @@ func (e *Executor) report(t *Task, err error) {
 // It reports whether the next step of t runs at once on the same goroutine,
 // in the free mode, and whether the caller reports err to the failure
 // function of t. The caller holds the lock of e.
-func (e *Executor) endStepLocked(t *Task, next Next, err error) (again, report bool) {
+func (e *Executor) endStepLocked(t *task, next Next, err error) (again, report bool) {
 	e.running[t.class]--
 	e.steps[t.name]++
 	e.cond.Broadcast()
 	switch {
 	case t.closing:
 		t.state = idle
-		t.closeErr = err
-		return false, false
+		report = t.owner.endClosingLocked(t, err)
+		if report {
+			e.beginReportLocked(t)
+		}
+		return false, report
 	case err != nil:
 		t.state = failed
-		e.reporting++
+		e.beginReportLocked(t)
 		return false, true
 	case !next.More && !t.awake.Load() && e.waitLocked(t, next):
 		return false, false

@@ -369,19 +369,16 @@ func (g shardApplyGuard) SetSaved(lsn logentry.LSN) { g.sh.saved = lsn }
 func (g shardApplyGuard) Unlock()                   { g.sh.applyMu.Unlock() }
 
 // detachInvalidSubscriptions detaches active subscriptions whose name binding
-// no longer resolves to (kind, id) in Meta's committed catalog, closing the
-// Meta view before closing their dispatchers so no KV view is pinned across
-// dispatcher shutdown.
+// no longer resolves to (kind, id) in Meta's committed catalog.
 func (n *Node) detachInvalidSubscriptions(sh *shardUnit) error {
 	v, err := sh.machine.Views().View()
 	if err != nil {
 		return fmt.Errorf("open the catalog view of shard %q to detach invalid subscriptions: %w", sh.id, err)
 	}
-	gone, derr := n.consumers.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
+	derr := n.consumers.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
 		return delivery.SubscriptionValid(v.Get, id, kind, schema, object)
 	})
-	cerr := v.Close()
-	return errors.Join(derr, cerr, delivery.CloseDispatchers(gone))
+	return errors.Join(derr, v.Close())
 }
 
 func (n *Node) applyCommitted() error {

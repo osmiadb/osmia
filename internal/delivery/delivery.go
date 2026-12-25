@@ -120,8 +120,10 @@ type Config struct {
 // Service holds the subscriptions of the Consumers, Queues, and Schedules of
 // a node and serves Subscribe and Extend.
 type Service struct {
-	shards        ShardAccess
-	executor      *background.Executor
+	shards ShardAccess
+	// dispatchers holds the dispatchers of the subscriptions, and those that
+	// remove retired until their last step ended.
+	dispatchers   *background.Group
 	stopOnFailure func(error)
 	diskFull      func() bool
 	onDelivered   func(shardID ids.ShardID, origin logentry.LSN, commitTime time.Time, deliveries []commitrequest.Delivery)
@@ -130,11 +132,9 @@ type Service struct {
 	// subs holds the subscriptions of each Consumer, Queue, or Schedule with
 	// workers, keyed by its qualified name and the tenant of its workers (the
 	// zero Key for workers of every tenant). An object with no subscription
-	// has no entry.
+	// has no entry. remove takes a subscription out, and retires its
+	// dispatcher.
 	subs map[ids.ObjectID]map[subKey]*subscription
-	// live holds the subscriptions whose dispatcher is registered: those of
-	// subs, and those that left subs while their dispatcher closes.
-	live map[*subscription]bool
 	// ctx ends when Stop stops the service.
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -149,87 +149,55 @@ func New(cfg Config) *Service {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
 		shards:        cfg.Shards,
-		executor:      cfg.Executor,
+		dispatchers:   cfg.Executor.NewGroup(),
 		stopOnFailure: cfg.StopOnFailure,
 		diskFull:      diskFull,
 		onDelivered:   cfg.OnDelivered,
 		subs:          map[ids.ObjectID]map[subKey]*subscription{},
-		live:          map[*subscription]bool{},
 		ctx:           ctx,
 		cancel:        cancel,
 	}
 }
 
-// WakeAll wakes every live subscription dispatcher so held deliveries resume
-// after leaving DISK_FULL.
+// WakeAll wakes the dispatcher of every subscription so held deliveries
+// resume after leaving DISK_FULL.
 func (s *Service) WakeAll() {
 	s.mu.Lock()
-	for sub := range s.live {
-		sub.wake()
+	defer s.mu.Unlock()
+	for _, sub := range s.all() {
+		sub.task.Wake()
 	}
-	s.mu.Unlock()
 }
 
-// Subscription is a detached subscription whose dispatcher must be closed by
-// CloseDispatchers after the caller releases any lock a dispatcher step may
-// wait on.
-type Subscription struct {
-	sub *subscription
-}
-
-// CloseDispatchers closes the dispatchers of subs, which already left the
-// service.
-func CloseDispatchers(subs []*Subscription) error {
-	var err error
-	for _, s := range subs {
-		err = errors.Join(err, s.sub.closeDispatcher())
-	}
-	return err
-}
-
-// Stop detaches each worker, and closes the dispatchers, also the ones that
-// another goroutine closes, so that it returns after each dispatcher
-// closed. A subscription that attaches after Stop has no dispatcher, and
-// its workers are detached.
+// Stop detaches each worker, and returns after the last step of each
+// dispatcher ended, also of the ones that were retired before. It is the only
+// method of Service that waits for a step of a dispatcher. After Stop, a
+// worker that attaches is closed at once, and gets no dispatcher.
 func (s *Service) Stop() error {
 	s.mu.Lock()
 	s.cancel()
-	subs := make([]*subscription, 0, len(s.live))
-	for sub := range s.live {
-		subs = append(subs, sub)
+	for _, sub := range s.all() {
+		sub.detachLocked(nil, nil)
 	}
 	s.mu.Unlock()
-	var err error
-	for _, sub := range subs {
-		err = errors.Join(err, sub.end(nil))
-	}
-	return err
+	return s.dispatchers.Close()
 }
 
 // DetachShard detaches with closeErr each worker that reads shardID, and
-// closes the dispatchers of their subscriptions: every worker for Meta,
+// retires the dispatchers of their subscriptions: every worker for Meta,
 // whose catalog each Consumer reads, and the workers of the subscriptions
 // whose events are on shardID for a Data Shard. A worker that attaches
 // later gets a new subscription.
-func (s *Service) DetachShard(shardID ids.ShardID, closeErr error) error {
+func (s *Service) DetachShard(shardID ids.ShardID, closeErr error) {
 	metaID := s.shards.MetaShard()
 	s.mu.Lock()
-	var candidates []*subscription
-	for _, id := range slices.Sorted(maps.Keys(s.subs)) {
-		candidates = append(candidates, s.subsOf(id)...)
-	}
+	candidates := s.all()
 	s.mu.Unlock()
-	var subs []*subscription
 	for _, sub := range candidates {
 		if shardID == metaID || sub.reads(shardID) {
-			subs = append(subs, sub)
+			sub.detach(closeErr)
 		}
 	}
-	var err error
-	for _, sub := range subs {
-		err = errors.Join(err, sub.end(closeErr))
-	}
-	return err
 }
 
 type subKey struct {
@@ -276,10 +244,9 @@ func compareSubBinding(a, b subBinding) int {
 // DetachInvalid detaches with OBJECT_NOT_FOUND the workers of every
 // subscription whose (id, kind, schema, object) binding valid reports as no
 // longer valid, and removes only those matching subscriptions. It evaluates
-// valid outside s.mu, does not wait to close dispatchers, and returns the
-// detached subscriptions (including any already detached when valid returns
-// an error) for CloseDispatchers.
-func (s *Service) DetachInvalid(valid func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error)) ([]*Subscription, error) {
+// valid outside s.mu, and stops at the first error of valid. The apply of an
+// entry calls it, so it does not wait for a step of a dispatcher.
+func (s *Service) DetachInvalid(valid func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error)) error {
 	s.mu.Lock()
 	seen := map[subBinding]struct{}{}
 	for _, byKey := range s.subs {
@@ -289,13 +256,12 @@ func (s *Service) DetachInvalid(valid func(id ids.ObjectID, kind catalog.ObjectK
 	}
 	bindings := slices.SortedFunc(maps.Keys(seen), compareSubBinding)
 	s.mu.Unlock()
-	var gone []*Subscription
 	var evicts []evictCall
 	for _, b := range bindings {
 		ok, err := valid(b.id, b.kind, b.schema, b.object)
 		if err != nil {
 			runEvicts(evicts)
-			return gone, err
+			return err
 		}
 		if ok {
 			continue
@@ -312,12 +278,11 @@ func (s *Service) DetachInvalid(valid func(id ids.ObjectID, kind catalog.ObjectK
 		for _, k := range keys {
 			sub := byKey[k]
 			evicts = sub.detachLocked(catalog.NotFoundKind(sub.kind, sub.nameIdent), evicts)
-			gone = append(gone, &Subscription{sub: sub})
 		}
 		s.mu.Unlock()
 	}
 	runEvicts(evicts)
-	return gone, nil
+	return nil
 }
 
 // Ready records that the Consumers consumers can have events to deliver on
@@ -329,7 +294,7 @@ func (s *Service) Ready(shardID ids.ShardID, consumers []ids.ObjectID) {
 		for _, sub := range s.subs[id] {
 			sub.ready[shardID] = true
 			sub.signals[shardID]++
-			sub.wake()
+			sub.task.Wake()
 		}
 	}
 }
@@ -396,6 +361,16 @@ func descriptorMaxDeliver(d catalog.Descriptor, kind catalog.ObjectKind) (uint64
 	}
 }
 
+// all returns the subscriptions of the service in the order of subsOf. The
+// caller holds s.mu.
+func (s *Service) all() []*subscription {
+	var out []*subscription
+	for _, id := range slices.Sorted(maps.Keys(s.subs)) {
+		out = append(out, s.subsOf(id)...)
+	}
+	return out
+}
+
 // subsOf returns the subscriptions of id in deterministic order of qualified
 // name and tenant. The caller holds s.mu.
 func (s *Service) subsOf(id ids.ObjectID) []*subscription {
@@ -408,19 +383,24 @@ func (s *Service) subsOf(id ids.ObjectID) []*subscription {
 	return out
 }
 
-// remove takes sub from the subscriptions of the service, when it is there.
-// The caller holds s.mu.
-func (s *Service) remove(sub *subscription) bool {
+// remove takes sub from the subscriptions of the service, when it is there,
+// and retires its dispatcher. It does not wait for the step of the dispatcher
+// in flight: that step can wait for the token of an Adjudicator, and a run
+// alone that holds the token can wait until Meta applied its last entry, so a
+// wait here would stop Meta when the apply of an entry removes sub. The step
+// finds no worker of sub, so what it still delivers stays in progress until
+// its ack_wait passes. The caller holds s.mu.
+func (s *Service) remove(sub *subscription) {
 	byKey := s.subs[sub.id]
 	k := sub.key()
 	if byKey[k] != sub {
-		return false
+		return
 	}
 	delete(byKey, k)
 	if len(byKey) == 0 {
 		delete(s.subs, sub.id)
 	}
-	return true
+	sub.task.Retire()
 }
 
 func (s *Service) newWorker(onEvict func(error)) *Worker {
@@ -446,6 +426,10 @@ func (s *Service) attach(w *Worker, id ids.ObjectID, stream logentry.StreamID, k
 	}
 	sub, ok := s.subs[id][k]
 	if !ok {
+		if s.ctx.Err() != nil {
+			w.info, w.closed = info, true
+			return nil
+		}
 		sub = &subscription{
 			s:         s,
 			id:        id,
@@ -459,16 +443,11 @@ func (s *Service) attach(w *Worker, id ids.ObjectID, stream logentry.StreamID, k
 			ready:     map[ids.ShardID]bool{},
 			signals:   map[ids.ShardID]uint64{},
 		}
-		if s.ctx.Err() != nil {
-			w.sub, w.info, w.closed = sub, info, true
-			return nil
-		}
-		sub.task = s.executor.Register("dispatcher of the consumer "+name, background.Autonomous, sub.step, sub.failed)
+		sub.task = s.dispatchers.Register("dispatcher of the consumer "+name, background.Autonomous, sub.step, sub.failed)
 		if s.subs[id] == nil {
 			s.subs[id] = map[subKey]*subscription{}
 		}
 		s.subs[id][k] = sub
-		s.live[sub] = true
 	}
 	w.sub, w.info = sub, info
 	sub.workers = append(sub.workers, w)
@@ -476,7 +455,7 @@ func (s *Service) attach(w *Worker, id ids.ObjectID, stream logentry.StreamID, k
 		sub.ready[shID] = true
 		sub.signals[shID]++
 	}
-	sub.wake()
+	sub.task.Wake()
 	return nil
 }
 
@@ -495,9 +474,8 @@ type subscription struct {
 	// tenant is the tenant of the workers, or the zero Key for the workers
 	// of every tenant.
 	tenant tenant.Key
-	// task is the dispatcher, or nil for a subscription that attached after
-	// the service stopped.
-	task *background.Task
+	// task is the dispatcher.
+	task background.Member
 	// The fields below are under s.mu. ready holds the shards that can have
 	// events to deliver, signals counts the signals of each shard, and next
 	// is the index of the shard to ask first.
@@ -510,17 +488,6 @@ type subscription struct {
 
 func (sub *subscription) key() subKey {
 	return subKey{schema: sub.schema, object: sub.object, tenant: sub.tenant}
-}
-
-func (sub *subscription) wake() {
-	if sub.task != nil {
-		sub.task.Wake()
-	}
-}
-
-func (sub *subscription) end(closeErr error) error {
-	sub.detach(closeErr)
-	return sub.closeDispatcher()
 }
 
 type evictCall struct {
@@ -551,23 +518,6 @@ func (sub *subscription) detachLocked(closeErr error, evicts []evictCall) []evic
 	sub.workers = nil
 	sub.s.remove(sub)
 	return evicts
-}
-
-func (sub *subscription) closeDispatcher() error {
-	if sub.task == nil {
-		return nil
-	}
-	err := sub.task.Close()
-	if err != nil && !errors.Is(err, context.Canceled) {
-		err = fmt.Errorf("close the background task dispatcher of the consumer %s: %w", sub.name, err)
-	} else {
-		err = nil
-	}
-	s := sub.s
-	s.mu.Lock()
-	delete(s.live, sub)
-	s.mu.Unlock()
-	return err
 }
 
 // SubscribeInfo holds the canonical qualified target name and max_deliver

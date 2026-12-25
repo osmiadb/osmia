@@ -16,9 +16,10 @@
 //     even if the clock steps backward before it runs. Changing jwks_url bumps
 //     urlEpoch, clears cached state, closes any prior inFlight channel, and
 //     wakes the task. Dropping an issuer removes it, closes any inFlight
-//     channel, tracks the pending close under m.mu, unlocks m.mu, and closes
-//     its task. Manager.Close waits for every task close already started by
-//     OnCatalogApplied and joins any non-canceled close error.
+//     channel, and retires its task. The apply of an entry on Meta runs
+//     OnCatalogApplied, so it does not wait for a fetch in flight.
+//     Manager.Close waits for the last step of every task, also of the
+//     retired ones.
 //   - m.clk.Now() is read under m.mu whenever compared against
 //     mutex-protected timestamps.
 //   - A step records (id, urlEpoch) before fetching and drops its result if
@@ -101,14 +102,8 @@ type fetchCall struct {
 	done chan struct{}
 }
 
-type closingBatch struct {
-	done chan struct{}
-	err  error
-}
-
 type testHooks struct {
 	beforeApplyLock   func(ver ids.CatalogVersion)
-	beforeDropClose   func()
 	beforeFetchCommit func(id ids.ObjectID, urlEpoch uint64)
 }
 
@@ -118,7 +113,7 @@ type issuerState struct {
 	name     authz.IssuerName
 	url      authz.JWKSURL
 	urlEpoch uint64
-	task     *background.Task
+	task     background.Member
 
 	keys          opt.Val[jose.KeySet]
 	fetchedAt     opt.Val[time.Time]
@@ -130,7 +125,7 @@ type issuerState struct {
 
 // Manager owns per-issuer JWKS caches and background.Maintenance fetch tasks.
 type Manager struct {
-	ex            *background.Executor
+	tasks         *background.Group
 	clk           clock.Clock
 	logger        *logging.Logger
 	stopOnFailure func(error)
@@ -142,7 +137,6 @@ type Manager struct {
 	closed     bool
 	appliedVer ids.CatalogVersion
 	byID       map[ids.ObjectID]*issuerState
-	closing    map[*closingBatch]struct{}
 }
 
 var (
@@ -161,13 +155,12 @@ func newManager(cfg Config, rootCAs *x509.CertPool, resolver *net.Resolver) *Man
 		panic("jwks.New requires non-nil Executor, Clock, and StopOnFailure")
 	}
 	return &Manager{
-		ex:            cfg.Executor,
+		tasks:         cfg.Executor.NewGroup(),
 		clk:           cfg.Clock,
 		logger:        cfg.Logger,
 		stopOnFailure: cfg.StopOnFailure,
 		client:        newHTTPClient(rootCAs, resolver),
 		byID:          map[ids.ObjectID]*issuerState{},
-		closing:       map[*closingBatch]struct{}{},
 	}
 }
 
@@ -186,13 +179,9 @@ func (m *Manager) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, 
 		live[entry.ID] = entry
 	}
 
-	var (
-		toWake  []*background.Task
-		toClose []*background.Task
-	)
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.closed || ver <= m.appliedVer {
-		m.mu.Unlock()
 		return
 	}
 	m.appliedVer = ver
@@ -204,10 +193,7 @@ func (m *Manager) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, 
 		s := m.byID[id]
 		delete(m.byID, id)
 		closeInFlightLocked(s)
-		if s.task != nil {
-			toClose = append(toClose, s.task)
-			s.task = nil
-		}
+		s.task.Retire()
 	}
 
 	for _, id := range slices.Sorted(maps.Keys(live)) {
@@ -222,15 +208,14 @@ func (m *Manager) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, 
 				urlEpoch:      1,
 				nextRefreshAt: opt.None[time.Time](),
 			}
-			task := m.ex.Register(
+			s.task = m.tasks.Register(
 				fmt.Sprintf("jwks-issuer-%d", uint64(id)),
 				background.Maintenance,
 				s.step,
 				m.stopOnFailure,
 			)
-			s.task = task
 			m.byID[id] = s
-			toWake = append(toWake, task)
+			s.task.Wake()
 			continue
 		}
 		s.name = entry.Name
@@ -245,39 +230,7 @@ func (m *Manager) OnCatalogApplied(snap authz.Snapshot, ver ids.CatalogVersion, 
 		s.lastAttemptAt = opt.None[time.Time]()
 		s.nextRefreshAt = opt.None[time.Time]()
 		closeInFlightLocked(s)
-		if s.task != nil {
-			toWake = append(toWake, s.task)
-		}
-	}
-	var batch *closingBatch
-	if len(toClose) > 0 {
-		batch = &closingBatch{done: make(chan struct{})}
-		m.closing[batch] = struct{}{}
-	}
-	m.mu.Unlock()
-
-	for _, t := range toWake {
-		t.Wake()
-	}
-	if len(toClose) > 0 {
-		if m.hooks.beforeDropClose != nil {
-			m.hooks.beforeDropClose()
-		}
-		var closeErr error
-		for _, t := range toClose {
-			if cerr := t.Close(); cerr != nil && !errors.Is(cerr, context.Canceled) {
-				closeErr = errors.Join(closeErr, fmt.Errorf("close jwks task: %w", cerr))
-			}
-		}
-		m.mu.Lock()
-		batch.err = closeErr
-		delete(m.closing, batch)
-		notifyStop := !m.closed && closeErr != nil
-		close(batch.done)
-		m.mu.Unlock()
-		if notifyStop {
-			m.stopOnFailure(closeErr)
-		}
+		s.task.Wake()
 	}
 }
 
@@ -397,30 +350,13 @@ func (m *Manager) Close() error {
 		return nil
 	}
 	m.closed = true
-	idsSorted := slices.Sorted(maps.Keys(m.byID))
-	toClose := make([]*background.Task, 0, len(idsSorted))
-	for _, id := range idsSorted {
-		s := m.byID[id]
-		delete(m.byID, id)
-		closeInFlightLocked(s)
-		if s.task != nil {
-			toClose = append(toClose, s.task)
-			s.task = nil
-		}
+	for _, id := range slices.Sorted(maps.Keys(m.byID)) {
+		closeInFlightLocked(m.byID[id])
 	}
-	pending := slices.Collect(maps.Keys(m.closing))
+	clear(m.byID)
 	m.mu.Unlock()
 
-	var err error
-	for _, t := range toClose {
-		if cerr := t.Close(); cerr != nil && !errors.Is(cerr, context.Canceled) {
-			err = errors.Join(err, fmt.Errorf("close jwks task: %w", cerr))
-		}
-	}
-	for _, b := range pending {
-		<-b.done
-		err = errors.Join(err, b.err)
-	}
+	err := m.tasks.Close()
 	m.client.CloseIdleConnections()
 	return err
 }

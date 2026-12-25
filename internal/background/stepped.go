@@ -33,7 +33,7 @@ func (e *Executor) Step() (string, bool) {
 
 // take picks a task that can run now, and marks it running. It returns nil
 // when no task can run.
-func (e *Executor) take() *Task {
+func (e *Executor) take() *task {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.takeLocked(e.clock.Now())
@@ -41,7 +41,7 @@ func (e *Executor) take() *Task {
 
 // takeLocked picks a task that can run at now, and marks it running. It
 // returns nil when no task can run. The caller holds mu.
-func (e *Executor) takeLocked(now time.Time) *Task {
+func (e *Executor) takeLocked(now time.Time) *task {
 	e.fireDueLocked(now)
 	var can []int
 	for i, t := range e.ready {

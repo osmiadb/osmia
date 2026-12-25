@@ -48,8 +48,7 @@ func TestAnInstallOnMetaDetachesRenamedQueueWithQueueObjectType(t *testing.T) {
 		}
 		defer wKept.Close()
 
-		gone, err := n.installed(n.meta, oldMeta)
-		if err = errors.Join(err, delivery.CloseDispatchers(gone)); err != nil {
+		if err := n.installed(n.meta, oldMeta); err != nil {
 			t.Fatal(err)
 		}
 		_, err = wRenamed.Next(t.Context())

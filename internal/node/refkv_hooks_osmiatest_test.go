@@ -88,7 +88,7 @@ func TestAnInstallOnTheGlobalShardSetsTheFloorBeforeItPublishes(t *testing.T) {
 		n.global.applyMu.Unlock()
 		t.Fatal(err)
 	}
-	_, err = n.installed(n.global, v)
+	err = n.installed(n.global, v)
 	n.global.applyMu.Unlock()
 	if err = errors.Join(err, v.Close()); err != nil {
 		t.Fatal(err)

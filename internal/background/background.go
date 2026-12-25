@@ -45,9 +45,17 @@
 // is not quiet until that function returned. A step that can try again
 // handles its error itself, and returns when to try. Task.Close
 // starts no more steps, cancels the context of the steps, waits for the step
-// in flight, and removes the task. It returns the error of a step that ended
-// while it waited, because the cancel can make the step fail. The owner
-// closes its tasks in the order that it needs; the executor knows no order.
+// in flight, and removes the task. It does not wait for a failure function
+// that is already running; Executor.Close waits for it. It returns the error
+// of a step that ended while it waited, because the cancel can make the step
+// fail. The owner closes its tasks in the order that it needs; the executor
+// knows no order.
+//
+// An owner whose tasks come and go while it runs, such as one for each object
+// of the catalog, registers them with Group.Register. Member.Retire ends one
+// of them, and does not wait: a request or a stage that a step can wait for can
+// call it. Group.Close waits for the last steps and the running failure
+// functions of the whole group.
 //
 // # Deadlines and durations
 //
@@ -183,14 +191,14 @@ type Executor struct {
 	pick    func(ready []string) int
 
 	mu sync.Mutex
-	// cond is broadcast when a step ends, a task closes, a class resumes, or
-	// the timer stops: when a wait for quiet, for a pause, or for a close
-	// can end.
+	// cond is broadcast when a step ends, a failure function ends, a task
+	// closes, a class resumes, or the timer stops: when a wait for quiet, for
+	// a pause, or for a close can end.
 	cond   sync.Cond
 	closed bool
 	// tasks and stages are the registered tasks and stages. Each knows its
 	// place in them.
-	tasks  []*Task
+	tasks  []*task
 	stages []*Stage
 	paused [classCount]bool
 	// running is the number of the steps in flight of each class, and
@@ -201,7 +209,7 @@ type Executor struct {
 	// ready holds the tasks that can run now and wait for a step, in the
 	// order in which they became able to run. In the free mode, it holds
 	// only tasks of a paused class.
-	ready []*Task
+	ready []*task
 	// waiting holds the tasks with a deadline of each class, with the
 	// earliest deadline first, and elapsing the tasks that wait for a
 	// duration in the free mode, with the earliest end first.
@@ -318,7 +326,10 @@ func (e *Executor) Quiet() (bool, time.Time) {
 }
 
 // Close closes the executor. It fails, and changes nothing, when a task or a
-// stage is still registered: the owner closes them first.
+// stage is still registered: the owner closes them first. It returns after the
+// timer and the running failure functions ended. A failure function of a task
+// must not call Close of the executor, because Close would wait for that
+// function.
 func (e *Executor) Close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -337,7 +348,7 @@ func (e *Executor) Close() error {
 	if e.timerOn {
 		e.signalTimer()
 	}
-	for e.timerOn {
+	for e.timerOn || e.reporting > 0 {
 		e.cond.Wait()
 	}
 	return nil
@@ -441,12 +452,12 @@ func (e *Executor) fireLocked(hs *[classCount]deadlines, now time.Time) {
 // deadlines is a heap of tasks with the earliest time first: the deadlines
 // on the clock, or the ends of the durations on the monotonic clock. The
 // index of each task is its place in the heap.
-type deadlines struct{ heapx.Heap[*Task] }
+type deadlines struct{ heapx.Heap[*task] }
 
 func newDeadlines() deadlines {
 	return deadlines{heapx.NewIndexed(
-		func(a, b *Task) bool { return a.at.Before(b.at) },
-		func(t *Task, i int) { t.index = i },
+		func(a, b *task) bool { return a.at.Before(b.at) },
+		func(t *task, i int) { t.index = i },
 	)}
 }
 

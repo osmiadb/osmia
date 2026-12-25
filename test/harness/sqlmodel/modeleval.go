@@ -79,6 +79,14 @@ type TxOptions struct {
 	// no row has the number, so the next row takes the next number that the
 	// caller knows.
 	Unused func(t *catalog.Table, pos int, row []Value)
+	// MissingColumn, when it is not nil, reports whether the stored row at
+	// key (RowKey text) of table id physically lacks column colID (for
+	// StageWriteOnly ADD COLUMN maintenance on UPDATE / DO UPDATE).
+	MissingColumn func(id catalog.ObjectID, key string, colID catalog.ColumnID) bool
+	// DefaultVolatile, when it is not nil, supplies the committed value of a
+	// volatile DEFAULT expression (such as uuidv7() or NOW()) for column pos
+	// of t on row.
+	DefaultVolatile func(t *catalog.Table, pos int, row []Value, kind types.Kind) (Value, bool)
 }
 
 // rowRef names a row: its table, and the text of its key (RowKey).
@@ -571,137 +579,6 @@ func (tx *Tx) delete(qr *queryRun, s *syntax.Delete) (*Result, error) {
 	return res, nil
 }
 
-// update runs the UPDATE s. A column of SET that the table does not have
-// fails the binding of the UPDATE, also when no row passes WHERE, as on the
-// server.
-func (tx *Tx) update(qr *queryRun, s *syntax.Update) (*Result, error) {
-	w := qr.b.write
-	t := w.def
-	all, err := tx.view(t, tx.tenant)
-	if err != nil {
-		return nil, err
-	}
-	ev := qr.ev
-	rows, fails, failed, err := tx.written(qr, t, s.Where, all)
-	if err != nil {
-		return nil, err
-	}
-	what := "the UPDATE of the table " + w.name
-	if len(s.Set) == 0 {
-		// Every item of SET was OPTIONAL, and the request left each out:
-		// the UPDATE reads its rows, and writes nothing.
-		if failed {
-			return nil, &FailError{Fails: fails, What: what}
-		}
-		tx.fails |= fails
-		matched := make([][]Value, len(rows))
-		for k, r := range rows {
-			matched[k] = r.Values
-		}
-		res, err := tx.returning(qr, matched)
-		if err != nil {
-			return nil, err
-		}
-		res.MatchedCount = opt.Some(uint64(len(rows)))
-		res.ChangedCount = opt.Some[uint64](0)
-		return res, nil
-	}
-	var next [][]Value
-	for _, r := range rows {
-		row := slices.Clone(r.Values)
-		ev.frame = (*frame)(nil).one(t, r.Values)
-		rowFailed := false
-		for k, a := range s.Set {
-			i := w.set[k]
-			o, err := ev.eval(a.Value, t.Columns[i].Type)
-			if err != nil {
-				return nil, err
-			}
-			fails |= o.fails
-			if !o.ok {
-				rowFailed = true
-				continue
-			}
-			v, err := StoreValue(o.v, t.Columns[i].Type)
-			if se, ok := errors.AsType[*storeError](err); ok {
-				fails, rowFailed = fails|se.fail, true
-				continue
-			}
-			if err != nil {
-				return nil, fmt.Errorf("the column %s: %w", t.Columns[i].Name, err)
-			}
-			row[i] = v
-		}
-		if !rowFailed {
-			f, ruleFailed, err := w.rules.complete(qr.b, row)
-			if err != nil {
-				return nil, err
-			}
-			fails, rowFailed = fails|f, ruleFailed
-		}
-		failed = failed || rowFailed
-		next = append(next, row)
-	}
-	if failed {
-		return nil, &FailError{Fails: fails, What: what}
-	}
-	tx.fails |= fails
-	newKeys := make([]string, len(next))
-	for k, row := range next {
-		if newKeys[k], err = RowKey(t, row); err != nil {
-			return nil, err
-		}
-	}
-	// Remove the old keys that move first, so that rows can swap or shift
-	// their primary keys.
-	for k, key := range newKeys {
-		if key != rows[k].Key {
-			tx.put(rowRef{table: t.ID, key: rows[k].Key}, write{def: t, row: rows[k].Values, deleted: true})
-		}
-	}
-	var changes []rowChange
-	stmtFloors := map[Counter]uint64{}
-	for k, row := range next {
-		key := newKeys[k]
-		if key == rows[k].Key && SameStoredValues(rows[k].Values, row) {
-			continue
-		}
-		if key != rows[k].Key {
-			taken, err := tx.exists(t, key)
-			if err != nil {
-				return nil, err
-			}
-			if taken {
-				return nil, &FailError{Fails: FailUnique | tx.fails, What: what}
-			}
-		}
-		tx.put(rowRef{table: t.ID, key: key}, write{def: t, row: row})
-		changes = append(changes, rowChange{old: rows[k].Values, new: row})
-		for _, pos := range w.rules.auto {
-			if slices.Contains(w.set, pos) {
-				raiseFloor(tx.layout, stmtFloors, t, pos, row)
-			}
-		}
-	}
-	if len(changes) > 0 {
-		f, err := tx.applyRules(qr.b, w.rules, changes)
-		if err != nil {
-			return nil, err
-		}
-		if f != 0 {
-			return nil, &FailError{Fails: f | tx.fails, What: what}
-		}
-		mergeFloors(tx.floors, stmtFloors)
-	}
-	res, err := tx.returning(qr, next)
-	if err != nil {
-		return nil, err
-	}
-	res.MatchedCount = opt.Some(uint64(len(rows)))
-	res.ChangedCount = opt.Some(uint64(len(changes)))
-	return res, nil
-}
-
 // insertRow is a row that an INSERT writes: the text of its key, its
 // values, the error that ends its write, or nil, the reasons of the errors
 // that its evaluation can end with, the column of a NOT_NULL_VIOLATION that
@@ -883,7 +760,7 @@ func (tx *Tx) rowOfTuple(b *Bound, w *writeBind, tuple []tupleValue, stmtFloors 
 		}
 		// A column that the insert leaves out takes its DEFAULT, which the
 		// statement evaluates as its own expressions.
-		ev := evaluator{b: b, ids: tx.opts.Volatile}
+		ev := evaluator{b: b, ids: colVolatile{t: t, pos: pos, row: r.row, fn: tx.opts.DefaultVolatile, fallback: tx.opts.Volatile}}
 		var o outcome
 		if o, err = ev.eval(rules.defaults[pos], t.Columns[pos].Type); err != nil {
 			break
@@ -904,7 +781,7 @@ func (tx *Tx) rowOfTuple(b *Bound, w *writeBind, tuple []tupleValue, stmtFloors 
 		}
 	}
 	for i, c := range t.Columns {
-		if _, generated := rules.generated[i]; err != nil || failed != 0 || generated {
+		if _, generated := rules.generated[i]; err != nil || failed != 0 || generated || c.Stage == catalog.StageDeleteOnly {
 			continue
 		}
 		var serr error
@@ -1103,21 +980,21 @@ func (tx *Tx) conflictRow(w *writeBind, row []Value, key string) (string, []Valu
 // hold. fails holds the reasons of the errors of the row when failed: of an
 // expression of SET or of WHERE, of the value of a column, whose NOT NULL
 // column names, or of a CHECK constraint.
-func (tx *Tx) doUpdate(qr *queryRun, w *writeBind, oc *syntax.OnConflict, old, excluded []Value) (next []Value, keep bool, fails Failures, failed bool, column string, err error) {
+func (tx *Tx) doUpdate(qr *queryRun, w *writeBind, oc *syntax.OnConflict, oldKey string, old, excluded []Value) (next []Value, keep, filledWO bool, fails Failures, failed bool, column string, err error) {
 	t := w.def
 	ev := qr.ev
 	ev.frame = &frame{items: []rowScope{{t: t, row: old}, {t: t, row: excluded}}}
 	if oc.Where != nil {
 		o, err := ev.eval(oc.Where, boolType)
 		if err != nil {
-			return nil, false, 0, false, "", err
+			return nil, false, false, 0, false, "", err
 		}
 		if !o.ok {
-			return nil, false, o.fails, true, "", nil
+			return nil, false, false, o.fails, true, "", nil
 		}
 		fails |= o.fails
 		if !o.isTrue() {
-			return nil, false, fails, false, "", nil
+			return nil, false, false, fails, false, "", nil
 		}
 	}
 	next = slices.Clone(old)
@@ -1125,31 +1002,40 @@ func (tx *Tx) doUpdate(qr *queryRun, w *writeBind, oc *syntax.OnConflict, old, e
 		pos := w.conflict.set[k]
 		o, err := ev.eval(a.Value, t.Columns[pos].Type)
 		if err != nil {
-			return nil, false, 0, false, "", err
+			return nil, false, false, 0, false, "", err
 		}
 		if fails |= o.fails; !o.ok {
-			return nil, false, fails, true, "", nil
+			return nil, false, false, fails, true, "", nil
 		}
 		v, err := StoreValue(o.v, t.Columns[pos].Type)
 		if se, ok := errors.AsType[*storeError](err); ok {
 			if se.fail == FailNotNull {
 				column = t.Columns[pos].Name
 			}
-			return nil, false, fails | se.fail, true, column, nil
+			return nil, false, false, fails | se.fail, true, column, nil
 		}
 		if err != nil {
-			return nil, false, 0, false, "", err
+			return nil, false, false, 0, false, "", err
 		}
 		next[pos] = v
 	}
+	var df Failures
+	var dfailed bool
+	filledWO, df, dfailed, err = tx.fillWriteOnlyDefaults(qr.b, w, oldKey, next)
+	if err != nil {
+		return nil, false, false, 0, false, "", err
+	}
+	if fails |= df; dfailed {
+		return nil, false, false, fails, true, "", nil
+	}
 	f, ruleFailed, err := w.rules.complete(qr.b, next)
 	if err != nil {
-		return nil, false, 0, false, "", err
+		return nil, false, false, 0, false, "", err
 	}
 	if fails |= f; ruleFailed {
-		return nil, false, fails | FailCheck, true, "", nil
+		return nil, false, false, fails | FailCheck, true, "", nil
 	}
-	return next, true, fails, false, "", nil
+	return next, true, filledWO, fails, false, "", nil
 }
 
 // rowFails returns the reasons of the errors with which the change ch of a
@@ -1328,6 +1214,8 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 		}
 		ch := rowChange{new: r.row}
 		key := r.key
+		filledWO := false
+		missingGen := false
 		if s.OnConflict != nil {
 			ref, old, found, err := tx.conflictRow(w, r.row, r.key)
 			if err != nil {
@@ -1346,7 +1234,12 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 					stmtFails |= FailRequest
 					break
 				}
-				next, keep, f, failed, column, err := tx.doUpdate(qr, w, s.OnConflict, old, r.row)
+				var next []Value
+				var keep bool
+				var f Failures
+				var failed bool
+				var column string
+				next, keep, filledWO, f, failed, column, err = tx.doUpdate(qr, w, s.OnConflict, ref, old, r.row)
 				if err != nil {
 					return nil, err
 				}
@@ -1370,10 +1263,12 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 				if nextKey != ref {
 					return nil, fmt.Errorf("DO UPDATE moved the primary key of table %s from %s to %s", w.name, ref, nextKey)
 				}
+				missingGen = tx.hasMissingWriteOnlyGen(t, ref)
 				ch, key = rowChange{old: old, new: next}, ref
 			}
 		}
-		rowChanged := ch.old == nil || !SameStoredValues(ch.old, ch.new)
+		publicChanged := ch.old == nil || !samePublicStoredValues(ch.old, ch.new, t.Columns)
+		rowChanged := publicChanged || filledWO || missingGen || !SameStoredValues(ch.old, ch.new)
 		if rowChanged {
 			if s.OnRowErrorSkip {
 				f, link, err := tx.rowFails(qr.b, w, ch, key)
@@ -1409,7 +1304,9 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 			} else {
 				changes = append(changes, ch)
 			}
-			changed++
+			if publicChanged {
+				changed++
+			}
 		}
 		if ch.old == nil {
 			numbers(ch.new, r.numbered, true)
@@ -1419,7 +1316,7 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 				}
 			}
 		} else {
-			if rowChanged && s.OnConflict != nil && !s.OnConflict.DoNothing {
+			if publicChanged && s.OnConflict != nil && !s.OnConflict.DoNothing {
 				for _, pos := range w.rules.auto {
 					if slices.Contains(w.conflict.set, pos) {
 						raiseFloor(tx.layout, stmtFloors, t, pos, ch.new)
@@ -1429,7 +1326,11 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 			matched++
 		}
 		touched[key] = true
-		written = append(written, ch.new)
+		if ch.old != nil && !publicChanged {
+			written = append(written, ch.old)
+		} else {
+			written = append(written, ch.new)
+		}
 		out.Wrote(i)
 	}
 	if stmtFails != 0 {

@@ -425,7 +425,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		isJobChunk bool
 	)
 	if len(markers) == 0 {
-		if jc, ok := txmodel.ClassifyJobCommit(c.model, c.shardOf[cm.LSN], cm.LSN, e.CatalogVersion, ch); ok {
+		if jc, ok := txmodel.ClassifyJobCommit(c.model, c.shardOf[cm.LSN], e.LeaderTime, ch); ok {
 			jobCommit = jc
 			isJobEntry = true
 			_, isJobChunk = jc.(txmodel.JobBackfillChunkCommit)
@@ -439,7 +439,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		}
 	})
 	c.tables.RecordGenRows(cm.LSN, gen)
-	for _, v := range txmodel.EntryRowViolations(cm.LSN, ch) {
+	for _, v := range txmodel.EntryRowViolationsWithModel(c.model, cm.LSN, ch) {
 		c.findings.AddRawViolation(v)
 	}
 	for _, key := range ch.Orphans {
@@ -450,29 +450,34 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		c.findings.AddRawViolation(txmodel.StateViolation("the committed entry at LSN %d writes the row %x of the table %d, which has no descriptor", cm.LSN, key, id))
 	}
 	var numbers map[string][]history.Value
-	if len(markers) == 1 {
+	switch {
+	case len(markers) == 1:
 		var err error
 		if numbers, err = txmodel.RecordNumbers(c.model, ch); err != nil {
 			return fmt.Errorf("the committed entry at LSN %d: %w", cm.LSN, err)
 		}
 		c.tables.RecordNumbers(cm.LSN, numbers)
+	case isJobChunk:
+		var err error
+		if numbers, err = txmodel.RecordChunkNumbers(c.model, ch); err != nil {
+			return fmt.Errorf("the committed entry at LSN %d: %w", cm.LSN, err)
+		}
+		c.tables.RecordNumbers(cm.LSN, numbers)
 	}
-	if !isJobChunk {
-		c.tables.CheckNumbers(&c.findings, cm.LSN, numbers, ch.Ranges, ch.Counters)
-		c.tables.CheckRowIDs(c.modelView(), &c.findings, cm.LSN, tablecheck.RowIDChanges{
-			Ranges:        ch.Ranges,
-			Tables:        ch.Tables,
-			RowIDCounters: ch.RowIDCounters,
-			StoredRowIDs: func(yield func(string, tablecheck.RowIDEntry) bool) {
-				for _, k := range slices.Sorted(maps.Keys(ch.Stored)) {
-					if !yield(k, tablecheck.RowIDEntry{Table: ch.RowTables[k], RowID: ch.Stored[k].RowID}) {
-						return
-					}
+	c.tables.CheckNumbers(&c.findings, cm.LSN, numbers, ch.Ranges, ch.Counters)
+	c.tables.CheckRowIDs(c.modelView(), &c.findings, cm.LSN, tablecheck.RowIDChanges{
+		Ranges:        ch.Ranges,
+		Tables:        ch.Tables,
+		RowIDCounters: ch.RowIDCounters,
+		StoredRowIDs: func(yield func(string, tablecheck.RowIDEntry) bool) {
+			for _, k := range slices.Sorted(maps.Keys(ch.Stored)) {
+				if !yield(k, tablecheck.RowIDEntry{Table: ch.RowTables[k], RowID: ch.Stored[k].RowID}) {
+					return
 				}
-			},
-			Entries: ch.Entries,
-		})
-	}
+			}
+		},
+		Entries: ch.Entries,
+	})
 	// batch is the operation of the batch of the entry, or -1.
 	batch := -1
 	switch {
@@ -537,8 +542,8 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 		if names := ch.TableEffects(); len(names) > 0 {
 			c.findings.AddViolation("TX-2", "the committed entry at LSN %d has no marker, and changes the tables %v, which only a batch changes", cm.LSN, names)
 		}
-		if len(ch.Jobs) > 0 || len(ch.JobProgress) > 0 {
-			c.findings.AddViolation("TX-2", "the committed entry at LSN %d has no marker, and has unclassified job (%d) or job_progress (%d) mutations", cm.LSN, len(ch.Jobs), len(ch.JobProgress))
+		if len(ch.Jobs) > 0 || len(ch.JobProgress) > 0 || len(ch.Tables) > 0 {
+			c.findings.AddViolation("TX-2", "the committed entry at LSN %d has no marker, and has unclassified job (%d), job_progress (%d), or table descriptor (%d) mutations", cm.LSN, len(ch.Jobs), len(ch.JobProgress), len(ch.Tables))
 		}
 		if len(ch.Auth) > 0 {
 			if c.layout == sqlmodel.AuthTenantLayout() && !c.authBootstrapped && isBootstrapAdminAuth(ch.Auth) {
@@ -620,7 +625,7 @@ func (c *TxChecker) apply(d txmodel.DecodedCommit) error {
 	if err != nil {
 		return err
 	}
-	if err := c.model.Apply(cm.LSN, ch, eventRenames); err != nil {
+	if err := c.model.ApplyOnShard(c.shardOf[cm.LSN], cm.LSN, ch, eventRenames); err != nil {
 		return err
 	}
 	if len(numbers) > 0 && txmodel.EqualNumbers(c.model, numbers) {

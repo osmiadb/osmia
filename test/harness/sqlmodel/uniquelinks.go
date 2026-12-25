@@ -158,7 +158,7 @@ func (tx *Tx) dependents(b *Bound, t *catalog.Table, old, new []Value, pending b
 			continue
 		}
 		for _, lnk := range child.Links {
-			if lnk.TargetTable != t.ID || !lnk.Enforced {
+			if lnk.TargetTable != t.ID || !lnk.Enforced || lnk.Stage == catalog.StageDeleteOnly {
 				continue
 			}
 			key, ok, err := tx.layout.OwnedKey(t, lnk.TargetUnique, old)

@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -78,10 +79,64 @@ func visitNominalTypes(tp types.Type, fn func(catalog.ObjectID, types.Type)) {
 // writes, and a key holds no NULL. So no two keys of rows hold one primary
 // key, and no primary key holds NULL.
 func CheckState(m history.Model, layout sqlmodel.TenantLayout) []history.Violation {
-	_, vs := decodeState(m, layout)
+	return CheckStateWithProgress(m, layout, nil)
+}
+
+// CheckStateWithProgress checks TX-5 on m under layout using per-shard 0x27
+// job_progress cursors (or any 0x27 records inside m.Tables when
+// progressByShard is nil).
+func CheckStateWithProgress(m history.Model, layout sqlmodel.TenantLayout, progressByShard map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress) []history.Violation {
+	_, vs := decodeStateWithProgress(m, layout, progressByShard)
 	_, avs := decodeAuthState(m, stateViolation)
 	vs = append(vs, avs...)
-	return append(vs, RuleViolations(m)...)
+	return append(vs, RuleViolationsWithProgress(m, layout, progressByShard)...)
+}
+
+func extractJobProgressFromState(m history.Model) map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress {
+	var out map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress
+	for _, key := range slices.Sorted(maps.Keys(m.Tables)) {
+		kb := []byte(key)
+		if !bytes.HasPrefix(kb, keys.JobProgress.Tag()) {
+			continue
+		}
+		_, _, keyJID, err := keyspace.DecodeJobProgressKey(kb)
+		if err != nil {
+			continue
+		}
+		prog, err := jobfmt.DecodeJobProgress([]byte(m.Tables[key]))
+		if err != nil {
+			continue
+		}
+		jid := prog.JobID
+		if jid.IsZero() {
+			jid = keyJID
+		}
+		if out == nil {
+			out = map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress{shardmap.GlobalID: {}}
+		}
+		out[shardmap.GlobalID][jid] = prog
+	}
+	return out
+}
+
+func shardOfTableRow(layout sqlmodel.TenantLayout, t *catalog.Table, rawKey []byte) ids.ShardID {
+	if !t.HasTenant() || t.Shared {
+		return shardmap.GlobalID
+	}
+	_, kt, _, err := tablekey.DecodeTableRowPrefix(rawKey, t.TenantTypeID())
+	if err != nil {
+		return shardmap.GlobalID
+	}
+	tid, has := kt.ID()
+	if !has {
+		return shardmap.GlobalID
+	}
+	ref := layout.Ref(t.TenantTypeID(), tid)
+	sh := layout.ShardOfTenant(shardmap.Default(), ref)
+	if sh == "" {
+		return shardmap.GlobalID
+	}
+	return ids.ShardID(sh)
 }
 
 func decodeRowIDCounterTableID(key []byte) (catalog.ObjectID, error) {
@@ -94,6 +149,16 @@ func decodeRowIDCounterTableID(key []byte) (catalog.ObjectID, error) {
 // row_id_counter). A row or a definition that does not decode is a violation
 // that decodeState reports.
 func RuleViolations(m history.Model) []history.Violation {
+	return RuleViolationsWithProgress(m, sqlmodel.DefaultTenantLayout(), nil)
+}
+
+// RuleViolationsWithProgress returns TX-5 rule violations on m under layout,
+// deciding per-row PendingDDL waivers from progressByShard (or 0x27 records in
+// m.Tables when progressByShard is nil).
+func RuleViolationsWithProgress(m history.Model, layout sqlmodel.TenantLayout, progressByShard map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress) []history.Violation {
+	if progressByShard == nil {
+		progressByShard = extractJobProgressFromState(m)
+	}
 	tables := map[catalog.ObjectID]*catalog.Table{}
 	streams := map[catalog.ObjectID]*catalog.Stream{}
 	nomTypes := map[catalog.ObjectID]*catalog.NominalType{}
@@ -285,19 +350,20 @@ func RuleViolations(m history.Model) []history.Violation {
 			vs = append(vs, stateViolation("the rules of the table %d do not parse: %v", id, err))
 			continue
 		}
-		pend, pvs := jobcheck.PendingExceptionsOf(t, jobRecs, hasShardMap || len(jobRecs) > 0)
+		pend, pvs := jobcheck.PendingExceptionsWithProgress(t, jobRecs, progressByShard, hasShardMap || len(jobRecs) > 0)
 		vs = append(vs, pvs...)
 		uniqueTupleOf := map[string]string{}
 		state := tableState{
 			t:          t,
 			tables:     tables,
+			layout:     layout,
 			m:          m,
 			pending:    pend,
-			entries:    map[string]string{},
+			entries:    map[string]entryExpect{},
 			rowIDMaps:  map[string][]byte{},
 			maxRowIDs:  map[string]uint64{},
-			fwdChunks:  map[string][]uint16{},
-			revEntries: map[string][]byte{},
+			fwdChunks:  map[string][]fwdChunkOff{},
+			revEntries: map[string]revExpect{},
 			uniques:    make([]map[string]string, len(rules.uniques)),
 			within:     within,
 		}
@@ -326,10 +392,10 @@ func RuleViolations(m history.Model) []history.Violation {
 		}
 		for _, key := range slices.Sorted(maps.Keys(state.entries)) {
 			if _, ok := m.Tables[key]; !ok {
-				if _, uid, _, _, derr := tablekey.DecodeUniqueEntryPrefix([]byte(key), t.TenantTypeID()); derr == nil && pend.HasUnique(uid) {
+				if !state.entries[key].required {
 					continue
 				}
-				vs = append(vs, stateViolation("the table %d has no entry %x of the row %x", id, key, state.entries[key]))
+				vs = append(vs, stateViolation("the table %d has no entry %x of the row %x", id, key, state.entries[key].rowKey))
 			}
 		}
 		// Verify row_id_counter entries.
@@ -396,9 +462,11 @@ func RuleViolations(m history.Model) []history.Violation {
 		for _, key := range slices.Sorted(maps.Keys(state.fwdChunks)) {
 			_, ixID, _, _, derr := tablekey.DecodeIndexEntryPrefix([]byte(key), t.TenantTypeID())
 			isPendIx := derr == nil && pend.HasIndex(ixID)
+			entries := state.fwdChunks[key]
+			anyReq := slices.ContainsFunc(entries, func(e fwdChunkOff) bool { return e.required })
 			val, ok := m.Tables[key]
 			if !ok {
-				if isPendIx {
+				if !anyReq {
 					continue
 				}
 				vs = append(vs, stateViolation("the table %d has no entry %x of the row", id, key))
@@ -417,7 +485,10 @@ func RuleViolations(m history.Model) []history.Violation {
 				vs = append(vs, stateViolation("the table %d forward bitmap entry %x is not canonically encoded", id, key))
 				continue
 			}
-			wantOffs := state.fwdChunks[key]
+			wantOffs := make([]uint16, len(entries))
+			for i, e := range entries {
+				wantOffs[i] = e.off
+			}
 			slices.Sort(wantOffs)
 			var gotOffs []uint16
 			ch.ForEach(func(o uint16) bool {
@@ -430,6 +501,11 @@ func RuleViolations(m history.Model) []history.Violation {
 						vs = append(vs, stateViolation("the table %d pending forward bitmap entry %x contains unexpected offset %d", id, key, o))
 					}
 				}
+				for _, e := range entries {
+					if e.required && !slices.Contains(gotOffs, e.off) {
+						vs = append(vs, stateViolation("the table %d pending forward bitmap entry %x is missing required offset %d", id, key, e.off))
+					}
+				}
 				continue
 			}
 			if !slices.Equal(gotOffs, wantOffs) {
@@ -437,18 +513,16 @@ func RuleViolations(m history.Model) []history.Violation {
 			}
 		}
 		for _, key := range slices.Sorted(maps.Keys(state.revEntries)) {
-			_, ixID, _, _, derr := tablekey.DecodeIndexEntryPrefix([]byte(key), t.TenantTypeID())
-			isPendIx := derr == nil && pend.HasIndex(ixID)
 			val, ok := m.Tables[key]
 			if !ok {
-				if isPendIx {
+				if !state.revEntries[key].required {
 					continue
 				}
 				vs = append(vs, stateViolation("the table %d has no entry %x of the row", id, key))
 				continue
 			}
-			if !bytes.Equal([]byte(val), state.revEntries[key]) {
-				vs = append(vs, stateViolation("the table %d reverse bitmap entry %x holds %x, want %x", id, key, val, state.revEntries[key]))
+			if !bytes.Equal([]byte(val), state.revEntries[key].value) {
+				vs = append(vs, stateViolation("the table %d reverse bitmap entry %x holds %x, want %x", id, key, val, state.revEntries[key].value))
 			}
 		}
 	}
@@ -507,16 +581,32 @@ func RuleViolations(m history.Model) []history.Violation {
 // state m, whose tables are tables: the entries that the rows give, with the
 // key of the row of each, and the key of the row of each text of the values
 // of each unique constraint of a tenant.
+type fwdChunkOff struct {
+	off      uint16
+	required bool
+}
+
+type entryExpect struct {
+	rowKey   string
+	required bool
+}
+
+type revExpect struct {
+	value    []byte
+	required bool
+}
+
 type tableState struct {
 	t          *catalog.Table
 	tables     map[catalog.ObjectID]*catalog.Table
+	layout     sqlmodel.TenantLayout
 	m          history.Model
 	pending    jobcheck.PendingExceptions
-	entries    map[string]string
+	entries    map[string]entryExpect
 	rowIDMaps  map[string][]byte
 	maxRowIDs  map[string]uint64
-	fwdChunks  map[string][]uint16
-	revEntries map[string][]byte
+	fwdChunks  map[string][]fwdChunkOff
+	revEntries map[string]revExpect
 	uniques    []map[string]string
 	// within returns the keys of m in a span, in their order.
 	within func(keyspace.Span) []string
@@ -575,6 +665,7 @@ func (s *tableState) row(r *stateRules, key string, uniqueTupleOf map[string]str
 		}
 	}
 	var vs []history.Violation
+	shard := shardOfTableRow(s.layout, t, []byte(key))
 	ten := tenant.Key{}
 	if pos, ok := t.ColumnIndex(t.TenantColumn); ok && t.HasTenant() {
 		if ten, err = tenant.Of(t.TenantTypeID(), typed[pos], "the tenant column"); err != nil {
@@ -583,7 +674,7 @@ func (s *tableState) row(r *stateRules, key string, uniqueTupleOf map[string]str
 	}
 	tn, _ := ten.Get()
 	for k, pos := range r.uniques {
-		if s.pending.HasUnique(t.Uniques[k].ID) {
+		if s.pending.MayLackUnique(t.Uniques[k].ID, shard, []byte(key)) {
 			continue
 		}
 		values := []history.Value{history.StringValue(tn)}
@@ -603,7 +694,7 @@ func (s *tableState) row(r *stateRules, key string, uniqueTupleOf map[string]str
 		s.uniques[k][text] = key
 	}
 	for i, ck := range r.checks {
-		if s.pending.HasCheck(t.Checks[i].ID) {
+		if s.pending.MayLackCheck(t.Checks[i].ID, shard, []byte(key)) {
 			continue
 		}
 		v, _, ok, err := sqlmodel.Eval(t, row, ck.cond, types.Of(types.Bool))
@@ -614,10 +705,12 @@ func (s *tableState) row(r *stateRules, key string, uniqueTupleOf map[string]str
 			vs = append(vs, stateViolation("the row %x of the table %d breaks the CHECK constraint %s", key, t.ID, ck.name))
 		}
 	}
-	vs = append(vs, s.links(key, row, typed, ten)...)
-	if ks, err := (codec.Table{Def: t}).UniqueKeys(typed); err == nil {
+	vs = append(vs, s.links(key, shard, row, typed, ten)...)
+	if ks, err := (codec.Table{Def: Nullable(t)}).UniqueKeys(typed); err == nil {
 		for k, entryKey := range ks {
-			s.entries[string(entryKey)] = key
+			ek := string(entryKey)
+			req := s.entries[ek].required || (k < len(t.Uniques) && !s.pending.MayLackUnique(t.Uniques[k].ID, shard, []byte(key)))
+			s.entries[ek] = entryExpect{rowKey: key, required: req}
 			if k >= len(r.uniques) {
 				continue
 			}
@@ -628,17 +721,17 @@ func (s *tableState) row(r *stateRules, key string, uniqueTupleOf map[string]str
 				values = append(values, row[i])
 			}
 			if !hasNull {
-				uniqueTupleOf[string(entryKey)] = fmt.Sprintf("%s:%s", t.Uniques[k].Name, history.RowText(values))
+				uniqueTupleOf[ek] = fmt.Sprintf("%s:%s", t.Uniques[k].Name, history.RowText(values))
 			}
 		}
 	}
 	if catalog.HasRowIDs(t) {
 		if rowID == 0 {
-			if !s.pending.AllowZeroRowIDs() {
+			if !s.pending.MayLackZeroRowID(shard, []byte(key)) {
 				vs = append(vs, stateViolation("the row %x of the table %d has no internal row ID", key, t.ID))
 			}
 		} else {
-			be, err := (codec.Table{Def: t}).BitmapRowEntries(typed, rowID)
+			be, err := (codec.Table{Def: Nullable(t)}).BitmapRowEntries(typed, rowID)
 			if err != nil {
 				vs = append(vs, stateViolation("the bitmap entries of row %x of the table %d do not encode: %v", key, t.ID, err))
 			} else {
@@ -659,10 +752,19 @@ func (s *tableState) row(r *stateRules, key string, uniqueTupleOf map[string]str
 				}
 				off := tablekey.BitmapChunkOffset(rowID)
 				for _, fk := range be.ForwardKeys {
-					s.fwdChunks[string(fk)] = append(s.fwdChunks[string(fk)], off)
+					req := true
+					if _, ixID, _, _, derr := tablekey.DecodeIndexEntryPrefix(fk, t.TenantTypeID()); derr == nil {
+						req = !s.pending.MayLackIndex(ixID, shard, []byte(key), uint64(rowID))
+					}
+					s.fwdChunks[string(fk)] = append(s.fwdChunks[string(fk)], fwdChunkOff{off: off, required: req})
 				}
 				for _, rv := range be.Reverse {
-					s.revEntries[string(rv.Key)] = rv.Value
+					rk := string(rv.Key)
+					req := true
+					if _, ixID, _, _, derr := tablekey.DecodeIndexEntryPrefix(rv.Key, t.TenantTypeID()); derr == nil {
+						req = !s.pending.MayLackIndex(ixID, shard, []byte(key), uint64(rowID))
+					}
+					s.revEntries[rk] = revExpect{value: rv.Value, required: req}
 				}
 			}
 		}
@@ -688,11 +790,11 @@ func (s *tableState) row(r *stateRules, key string, uniqueTupleOf map[string]str
 // link that names no row of its target, by its primary key or by the entry
 // of a unique constraint. A link without ENFORCED can name a
 // row that does not exist.
-func (s *tableState) links(key string, row []history.Value, typed []types.Value, ten tenant.Key) []history.Violation {
+func (s *tableState) links(key string, shard ids.ShardID, row []history.Value, typed []types.Value, ten tenant.Key) []history.Violation {
 	var vs []history.Violation
 	t := s.t
 	for _, lnk := range t.Links {
-		if !lnk.Enforced || s.pending.HasLink(lnk.ID) {
+		if !lnk.Enforced || s.pending.MayLackLink(lnk.ID, shard, []byte(key)) {
 			continue
 		}
 		keyVals := make([]types.Value, len(lnk.Columns))
@@ -790,6 +892,13 @@ type decodedTable struct {
 // decodeState decodes the content of the Table / State and Stream layers of
 // m under layout. It returns the violations of TX-5 that it finds on the way.
 func decodeState(m history.Model, layout sqlmodel.TenantLayout) (decodedState, []history.Violation) {
+	return decodeStateWithProgress(m, layout, nil)
+}
+
+func decodeStateWithProgress(m history.Model, layout sqlmodel.TenantLayout, progressByShard map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress) (decodedState, []history.Violation) {
+	if progressByShard == nil {
+		progressByShard = extractJobProgressFromState(m)
+	}
 	s := decodedState{
 		tables:       map[string]decodedTable{},
 		types:        map[string]string{},
@@ -799,6 +908,8 @@ func decodeState(m history.Model, layout sqlmodel.TenantLayout) (decodedState, [
 	}
 	var vs []history.Violation
 	tables := map[catalog.ObjectID]*catalog.Table{}
+	jobRecs := map[ids.JobID]jobfmt.JobRecord{}
+	_, hasShardMap := m.Tables[string(keyspace.ShardMapKey())]
 	names := map[catalog.ObjectID]string{}
 	nomTypes := map[catalog.ObjectID]string{}
 	typeNames := map[catalog.ObjectID]string{}
@@ -871,10 +982,13 @@ func decodeState(m history.Model, layout sqlmodel.TenantLayout) (decodedState, [
 			// runs.
 			continue
 		case checkcore.IsJobKey(k):
-			if _, err := keyspace.DecodeJobKey(k); err != nil {
-				vs = append(vs, stateViolation("the job key %x does not decode: %v", k, err))
-			} else if _, err := jobfmt.DecodeJobRecord([]byte(value)); err != nil {
-				vs = append(vs, stateViolation("the job record %x does not decode: %v", k, err))
+			jid, kerr := keyspace.DecodeJobKey(k)
+			if kerr != nil {
+				vs = append(vs, stateViolation("the job key %x does not decode: %v", k, kerr))
+			} else if rec, rerr := jobfmt.DecodeJobRecord([]byte(value)); rerr != nil {
+				vs = append(vs, stateViolation("the job record %x does not decode: %v", k, rerr))
+			} else {
+				jobRecs[jid] = rec
 			}
 			continue
 		case isColumnarKey(k):
@@ -956,9 +1070,13 @@ func decodeState(m history.Model, layout sqlmodel.TenantLayout) (decodedState, [
 		if !named {
 			name = fmt.Sprintf("%d", id)
 		}
+		pend, _ := jobcheck.PendingExceptionsWithProgress(t, jobRecs, progressByShard, hasShardMap || len(jobRecs) > 0)
 		var rows [][]history.Value
 		for _, key := range ks {
-			r, problem := checkRow(t, []byte(key), []byte(m.Tables[key]))
+			shard := shardOfTableRow(layout, t, []byte(key))
+			r, problem := checkStateRow(t, []byte(key), []byte(m.Tables[key]), func(colID catalog.ColumnID) bool {
+				return pend.HasColumn(colID) && pend.MayLackColumn(colID, shard, []byte(key))
+			})
 			if problem != "" {
 				vs = append(vs, stateViolation("the row %x of the table %s %s", key, name, problem))
 			}
@@ -976,14 +1094,37 @@ func decodeState(m history.Model, layout sqlmodel.TenantLayout) (decodedState, [
 	return s, vs
 }
 
-// checkRow decodes the row of t with the key and the value, and says which
-// rule of CheckState the row breaks, as the end of a sentence about the row.
-// It returns "" for a row that breaks no rule, and a row without values for
-// a row that does not decode.
+// storedRow holds a decoded table row.
 type storedRow = txmodel.StoredRow
 
-func checkRow(t *catalog.Table, key, value []byte) (storedRow, string) {
-	return txmodel.CheckRow(t, key, value)
+func checkStateRow(t *catalog.Table, key, value []byte, mayLack func(catalog.ColumnID) bool) (storedRow, string) {
+	r, err := txmodel.DecodeRow(t, key, value)
+	if err != nil {
+		return storedRow{}, fmt.Sprintf("does not decode: %v", err)
+	}
+	var fids []catalog.ColumnID
+	fidsDecoded := false
+	var cols []string
+	for i, c := range t.Columns {
+		if !r.Values[i].IsNull() || c.Type.Nullable() {
+			continue
+		}
+		if c.Stage != catalog.StagePublic && mayLack != nil && mayLack(c.ID) {
+			if !fidsDecoded {
+				var ferr error
+				fids, ferr = codec.RowFieldIDs(t.ID, value)
+				fidsDecoded = ferr == nil
+			}
+			if fidsDecoded && !slices.Contains(fids, c.ID) {
+				continue
+			}
+		}
+		cols = append(cols, c.Name)
+	}
+	if len(cols) > 0 {
+		return r, fmt.Sprintf("has NULL in the columns %s, which do not allow NULL", strings.Join(cols, ", "))
+	}
+	return r, ""
 }
 
 // Nullable returns a copy of t in which each column that can allow NULL

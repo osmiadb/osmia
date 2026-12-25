@@ -53,7 +53,6 @@ type jobRecorder struct {
 	nextSeq int
 	curMark int
 	sink    io.Writer
-	sinkErr error
 	recs    []history.JobRecord
 }
 
@@ -72,16 +71,16 @@ func (r *jobRecorder) append(kind history.JobRecordKind) error {
 	r.curMark++
 	rec := history.JobRecord{Seq: seq, PrefixMark: r.curMark, Kind: kind}
 	r.recs = append(r.recs, rec)
-	if r.sink != nil && r.sinkErr == nil {
+	if r.sink != nil {
 		b, merr := json.Marshal(rec, json.Deterministic(true))
-		if merr == nil {
-			_, merr = r.sink.Write(append(b, '\n'))
-		}
 		if merr != nil {
-			r.sinkErr = fmt.Errorf("write job record %d: %w", seq, merr)
+			return fmt.Errorf("marshal job record %d: %w", seq, merr)
+		}
+		if _, werr := r.sink.Write(append(b, '\n')); werr != nil {
+			return fmt.Errorf("write job record %d: %w", seq, werr)
 		}
 	}
-	return r.sinkErr
+	return nil
 }
 
 func (r *jobRecorder) snapshot() []history.JobRecord {
@@ -198,7 +197,7 @@ func (e *jobEnv) startJob(ctx context.Context, spec workload.JobStepSpec) (ids.J
 		if oerr != nil {
 			return ids.JobID{}, errors.Join(err, oerr)
 		}
-		_ = e.jobRec.append(history.JobStartEndRecord{
+		recErr := e.jobRec.append(history.JobStartEndRecord{
 			CallID:  callID,
 			Worker:  0,
 			Outcome: o,
@@ -207,7 +206,7 @@ func (e *jobEnv) startJob(ctx context.Context, spec workload.JobStepSpec) (ids.J
 			Error:   opt.Some(err.Error()),
 			EndedAt: opt.Some(clock.Real{}.Now().UTC()),
 		})
-		return ids.JobID{}, err
+		return ids.JobID{}, errors.Join(err, recErr)
 	}
 	var jobIDOpt opt.Val[string]
 	var jid ids.JobID
@@ -255,7 +254,7 @@ func (e *jobEnv) controlJob(ctx context.Context, action history.JobControlAction
 		if oerr != nil {
 			return nil, errors.Join(err, oerr)
 		}
-		_ = e.jobRec.append(history.JobControlEndRecord{
+		recErr := e.jobRec.append(history.JobControlEndRecord{
 			CallID:  callID,
 			Worker:  0,
 			Outcome: o,
@@ -264,7 +263,7 @@ func (e *jobEnv) controlJob(ctx context.Context, action history.JobControlAction
 			Error:   opt.Some(err.Error()),
 			EndedAt: opt.Some(clock.Real{}.Now().UTC()),
 		})
-		return nil, err
+		return nil, errors.Join(err, recErr)
 	}
 	if err := e.jobRec.append(history.JobControlEndRecord{
 		CallID:  callID,
@@ -581,12 +580,35 @@ func runJobScenario(
 	res.Violations = append(res.Violations, check.CheckCatalogSync(mr.frames, nil)...)
 
 	layers := make(map[ids.ShardID]history.Model, len(mr.byShard))
+	progressByShard := make(map[ids.ShardID]map[ids.JobID]jobfmt.JobProgress, len(mr.byShard))
 	for sid, sb := range mr.byShard {
 		layers[sid] = sb.layers
+		for k, v := range sb.layers.Tables {
+			kb := []byte(k)
+			if !bytes.HasPrefix(kb, keys.JobProgress.Tag()) {
+				continue
+			}
+			_, _, keyJID, kerr := keyspace.DecodeJobProgressKey(kb)
+			if kerr != nil {
+				return keepErr(fmt.Errorf("decode job_progress key on %q: %w", sid, kerr))
+			}
+			prog, derr := jobfmt.DecodeJobProgress([]byte(v))
+			if derr != nil {
+				return keepErr(fmt.Errorf("decode job_progress value on %q: %w", sid, derr))
+			}
+			jid := prog.JobID
+			if jid.IsZero() {
+				jid = keyJID
+			}
+			if progressByShard[sid] == nil {
+				progressByShard[sid] = map[ids.JobID]jobfmt.JobProgress{}
+			}
+			progressByShard[sid][jid] = prog
+		}
 	}
 	merged, mergeVs := check.MergeShardLayers(layers)
 	res.Violations = append(res.Violations, mergeVs...)
-	res.Violations = append(res.Violations, check.CheckState(merged, env.layout)...)
+	res.Violations = append(res.Violations, check.CheckStateWithProgress(merged, env.layout, progressByShard)...)
 
 	// Verify job_history.jsonl round-trips cleanly and recovers against Meta WAL.
 	jf, err := os.Open(filepath.Join(dir, fileJobHistory))

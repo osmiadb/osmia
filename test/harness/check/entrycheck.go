@@ -179,6 +179,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *txmodel.EntryChang
 		EmitResult:   nil,
 		DLQFails:     nil,
 	}, leaderTime, lsn))
+	b.SetLeaderTime(leaderTime)
 	if ex, ok := op.Request.ExecuteTx(); ok {
 		txmodel.RecordSettlements(b, ex.Settlements)
 	}

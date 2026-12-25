@@ -79,6 +79,9 @@ func (bd *binder) rulesOf(t *catalog.Table) (*tableRules, error) {
 	r := &tableRules{t: t, generated: map[int]syntax.Expr{}, defaults: map[int]syntax.Expr{}}
 	row := &scope{items: []scopeItem{{def: t}}}
 	for i, c := range t.Columns {
+		if c.Stage == catalog.StageDeleteOnly {
+			continue
+		}
 		if c.Generated != nil {
 			e, err := syntax.ParseExpression(c.Generated.SQL)
 			if err != nil {
@@ -104,7 +107,7 @@ func (bd *binder) rulesOf(t *catalog.Table) (*tableRules, error) {
 		}
 	}
 	for _, lnk := range t.Links {
-		if !lnk.Enforced {
+		if !lnk.Enforced || lnk.Stage == catalog.StageDeleteOnly {
 			continue
 		}
 		pos, err := positions(t, lnk.Columns, "the link "+lnk.Name)
@@ -117,6 +120,9 @@ func (bd *binder) rulesOf(t *catalog.Table) (*tableRules, error) {
 		}
 	}
 	for _, ck := range t.Checks {
+		if ck.Stage == catalog.StageDeleteOnly {
+			continue
+		}
 		e, err := syntax.ParseExpression(ck.Condition.SQL)
 		if err != nil {
 			return nil, fmt.Errorf("the condition of the CHECK constraint %s of the table %d: %w", ck.Name, t.ID, err)
@@ -127,6 +133,9 @@ func (bd *binder) rulesOf(t *catalog.Table) (*tableRules, error) {
 		r.checks = append(r.checks, checkRule{name: ck.Name, cond: e})
 	}
 	for _, u := range t.Uniques {
+		if u.Stage == catalog.StageDeleteOnly {
+			continue
+		}
 		pos, err := positions(t, u.Columns, "the unique constraint "+u.Name)
 		if err != nil {
 			return nil, err

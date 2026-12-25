@@ -45,20 +45,22 @@ func ExtractJobFrames(frames []commitlog.FrameEntry) ([]jobcheck.RawFrame, error
 				}
 				oid, derr := catalog.DecodeDescriptorKey(mm.Key)
 				if derr != nil {
-					continue
+					return nil, fmt.Errorf("decode descriptor key on %q at LSN %d: %w", fe.ShardID, fe.LSN, derr)
 				}
 				desc, derr := catalog.DecodeDescriptor(oid, mm.Value)
 				if derr != nil {
-					continue
+					return nil, fmt.Errorf("decode descriptor %d on %q at LSN %d: %w", oid, fe.ShardID, fe.LSN, derr)
 				}
 				tbl, isTbl := desc.(*catalog.Table)
 				if !isTbl {
 					continue
 				}
 				if old := shardTables[fe.ShardID][oid]; old != nil {
-					if spans, serr := catalog.DroppedSpans(old, tbl); serr == nil {
-						dropped = append(dropped, spans...)
+					spans, serr := catalog.DroppedSpans(old, tbl)
+					if serr != nil {
+						return nil, fmt.Errorf("compute dropped spans for table %d on %q at LSN %d: %w", oid, fe.ShardID, fe.LSN, serr)
 					}
+					dropped = append(dropped, spans...)
 				}
 				shardTables[fe.ShardID][oid] = tbl
 			}

@@ -570,14 +570,71 @@ func keyText(t *catalog.Table, key []byte) (string, error) {
 // EntryRowViolations returns the violations of TX-5 of the rows that the entry
 // at lsn with the changes ch writes.
 func EntryRowViolations(lsn logentry.LSN, ch *EntryChanges) []history.Violation {
+	return EntryRowViolationsWithModel(nil, lsn, ch)
+}
+
+// EntryRowViolationsWithModel returns the violations of TX-5 of the rows that
+// the entry at lsn with the changes ch writes, waiving physically absent
+// fields of pending BackfillColumn columns that the server legitimately omits
+// (StageDeleteOnly columns, and StageWriteOnly AUTO_INCREMENT columns on
+// updates of existing rows that already lacked the field).
+func EntryRowViolationsWithModel(m *Model, lsn logentry.LSN, ch *EntryChanges) []history.Violation {
 	var vs []history.Violation
 	for _, key := range slices.Sorted(maps.Keys(ch.Puts)) {
 		t := ch.RowTables[key]
-		if _, problem := CheckRow(t, []byte(key), ch.Puts[key]); problem != "" {
-			vs = append(vs, StateViolation("the committed entry at LSN %d writes the row %x of the table %d, which %s", lsn, key, t.ID, problem))
+		value := ch.Puts[key]
+		r, err := DecodeRow(t, []byte(key), value)
+		if err != nil {
+			vs = append(vs, StateViolation("the committed entry at LSN %d writes the row %x of the table %d, which does not decode: %v", lsn, key, t.ID, err))
+			continue
+		}
+		var cols []string
+		for i, c := range t.Columns {
+			if !r.Values[i].IsNull() || c.Type.Nullable() {
+				continue
+			}
+			if mayOmitPendingColumn(m, t, key, value, c) {
+				continue
+			}
+			cols = append(cols, c.Name)
+		}
+		if len(cols) > 0 {
+			vs = append(vs, StateViolation("the committed entry at LSN %d writes the row %x of the table %d, which has NULL in the columns %s, which do not allow NULL", lsn, key, t.ID, strings.Join(cols, ", ")))
 		}
 	}
 	return vs
+}
+
+func mayOmitPendingColumn(m *Model, t *catalog.Table, rawKey string, newVal []byte, c catalog.Column) bool {
+	if c.Stage == catalog.StagePublic {
+		return false
+	}
+	isPending := slices.ContainsFunc(t.PendingDDL, func(p catalog.PendingDDL) bool {
+		op, ok := p.(catalog.PendingBackfillColumn)
+		return ok && op.ColumnID == c.ID
+	})
+	if !isPending {
+		return false
+	}
+	newFields, err := codec.RowFieldIDs(t.ID, newVal)
+	if err != nil || slices.Contains(newFields, c.ID) {
+		return false
+	}
+	if c.Stage == catalog.StageDeleteOnly {
+		return true
+	}
+	if c.Stage == catalog.StageWriteOnly && c.AutoIncrement {
+		if m == nil {
+			return true
+		}
+		prevRaw, existed := m.rawRows[t.ID][rawKey]
+		if !existed {
+			return false
+		}
+		prevFields, perr := codec.RowFieldIDs(t.ID, prevRaw)
+		return perr == nil && !slices.Contains(prevFields, c.ID)
+	}
+	return false
 }
 
 // View returns a read-only checkcore.ModelView backed by m. matchPageResult is

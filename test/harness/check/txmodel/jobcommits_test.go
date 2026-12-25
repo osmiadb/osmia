@@ -26,7 +26,7 @@ import (
 
 func makeSharedTestTable(t *testing.T, id ids.ObjectID) *catalog.Table {
 	t.Helper()
-	tbl := &catalog.Table{
+	return &catalog.Table{
 		ID:              id,
 		Shared:          true,
 		KeyVersion:      catalog.KeyVersion1,
@@ -39,7 +39,6 @@ func makeSharedTestTable(t *testing.T, id ids.ObjectID) *catalog.Table {
 		},
 		PrimaryKey: catalog.PrimaryKey{ID: 1, Name: "pk", Columns: []catalog.ColumnID{1}},
 	}
-	return tbl
 }
 
 func makeJobRec(jid ids.JobID, tableID ids.ObjectID, status jobfmt.JobStatus, stopSeq, processed uint64) jobfmt.JobRecord {
@@ -55,15 +54,42 @@ func makeJobRec(jid ids.JobID, tableID ids.ObjectID, status jobfmt.JobStatus, st
 	}
 }
 
+func mustEncodeDesc(t *testing.T, d catalog.Descriptor) []byte {
+	t.Helper()
+	b, err := catalog.EncodeDescriptor(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func mustEncodeJob(t *testing.T, rec jobfmt.JobRecord) []byte {
+	t.Helper()
+	b, err := jobfmt.EncodeJobRecord(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func mustEncodeProg(t *testing.T, p jobfmt.JobProgress) []byte {
+	t.Helper()
+	b, err := jobfmt.EncodeJobProgress(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
 func runJobCheck(t *testing.T, m *Model, shard ids.ShardID, lsn logentry.LSN, e logentry.Entry) (JobCommit, []string) {
 	t.Helper()
 	ch, err := m.Decode(e)
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
 	}
-	jc, ok := ClassifyJobCommit(m, shard, lsn, e.CatalogVersion, ch)
+	jc, ok := ClassifyJobCommit(m, shard, e.LeaderTime, ch)
 	if !ok {
-		t.Fatalf("ClassifyJobCommit returned ok=false for entry %+v", e)
+		t.Fatalf("ClassifyJobCommit returned ok=false on shard %q for entry %+v", shard, e)
 	}
 	var got []string
 	CheckJobCommit(m, shard, jc, ch, func(inv, format string, args ...any) {
@@ -72,57 +98,69 @@ func runJobCheck(t *testing.T, m *Model, shard ids.ShardID, lsn logentry.LSN, e 
 	return jc, got
 }
 
-func TestJobCommitsAllSixShapesAndNegativeExtraRowRejection(t *testing.T) {
+func mustEncodeName(t *testing.T, kind catalog.ObjectKind, id catalog.ObjectID) []byte {
+	t.Helper()
+	b, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: kind, ID: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func seedBaseModel(t *testing.T, tbl *catalog.Table, rows ...[]types.Value) (*Model, [][]byte, [][]byte) {
+	t.Helper()
 	m := NewModel(sqlmodel.DefaultTenantLayout())
-	const tableID ids.ObjectID = 10
-	tbl := makeSharedTestTable(t, tableID)
-	tblRaw, err := catalog.EncodeDescriptor(tbl)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ct := codec.Table{Def: tbl}
-	row1Key, row1Val, err := ct.EncodeRow([]types.Value{types.Int64Value(1), types.Int64Value(11)})
+	muts := []logentry.Mutation{
+		logentry.TablePut{Key: catalog.DescriptorKey(tbl.ID), Value: mustEncodeDesc(t, tbl)},
+		logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "t"), Value: mustEncodeName(t, catalog.KindTable, tbl.ID)},
+	}
+	var rks, rvs [][]byte
+	for _, r := range rows {
+		rk, rv, err := ct.EncodeRow(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rks = append(rks, rk)
+		rvs = append(rvs, rv)
+		muts = append(muts, logentry.TablePut{Key: rk, Value: rv})
+	}
+	e := logentry.Entry{LSN: 1, CatalogVersion: 1, LeaderTime: time.Unix(1, 0).UTC(), Mutations: muts}
+	ch, err := m.Decode(e)
 	if err != nil {
 		t.Fatal(err)
 	}
-	row2Key, row2Val, err := ct.EncodeRow([]types.Value{types.Int64Value(2), types.Int64Value(22)})
-	if err != nil {
+	if err := m.ApplyOnShard(shardmap.GlobalID, 1, ch, nil); err != nil {
 		t.Fatal(err)
 	}
-	baseEntry := logentry.Entry{
-		LSN:            1,
-		CatalogVersion: 1,
-		LeaderTime:     time.Unix(1, 0).UTC(),
-		Mutations: []logentry.Mutation{
-			logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: tblRaw},
-			logentry.TablePut{Key: row1Key, Value: row1Val},
-			logentry.TablePut{Key: row2Key, Value: row2Val},
-		},
+	return m, rks, rvs
+}
+
+func requireTX2(t *testing.T, what string, vs []string) {
+	t.Helper()
+	if len(vs) == 0 || !strings.HasPrefix(vs[0], "TX-2:") {
+		t.Fatalf("%s violations = %v, want TX-2 violation", what, vs)
 	}
-	baseCh, err := m.Decode(baseEntry)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Apply(1, baseCh, nil); err != nil {
-		t.Fatal(err)
-	}
+}
+
+func TestJobCommitsAllShapesAndNegativeMutations(t *testing.T) {
+	const tableID ids.ObjectID = 10
+	const unrelatedID ids.ObjectID = 99
+	tbl := makeSharedTestTable(t, tableID)
+	unrelated := makeSharedTestTable(t, unrelatedID)
+	m, rks, rvs := seedBaseModel(t, tbl,
+		[]types.Value{types.Int64Value(1), types.Int64Value(11)},
+		[]types.Value{types.Int64Value(2), types.Int64Value(22)},
+	)
+	row1Key, row1Val := rks[0], rvs[0]
+	row2Key, row2Val := rks[1], rvs[1]
 
 	jid, _ := ids.ParseJobID("019512ef-0000-7000-8000-000000000201")
 	delOnlyTbl, err := catalog.BeginOnlineDDL(tbl, jid, catalog.StartAddIndex{Column: 2, KeyVersion: catalog.NewEntryKeyVersion})
 	if err != nil {
 		t.Fatal(err)
 	}
-	delOnlyRaw, err := catalog.EncodeDescriptor(delOnlyTbl)
-	if err != nil {
-		t.Fatal(err)
-	}
 	recRun := makeJobRec(jid, tableID, jobfmt.StatusRunning{}, 0, 0)
-	recRunRaw, err := jobfmt.EncodeJobRecord(recRun)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. JobRegisterCommit (with two puts simulating stampJobSend + 1 idempotency key).
 	idemPrefix, err := keyspace.IdempotencyKeyPrefix(keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
@@ -131,39 +169,89 @@ func TestJobCommitsAllSixShapesAndNegativeExtraRowRejection(t *testing.T) {
 		LSN:            2,
 		CatalogVersion: 2,
 		Mutations: []logentry.Mutation{
-			logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: delOnlyRaw},
-			logentry.TablePut{Key: keyspace.JobKey(jid), Value: recRunRaw},
-			logentry.TablePut{Key: keyspace.JobKey(jid), Value: recRunRaw},
+			logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, delOnlyTbl)},
+			logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recRun)},
+			logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recRun)},
 			logentry.TablePut{Key: append(bytes.Clone(idemPrefix), "k-reg"...), Value: []byte{1}},
 		},
 	}
+	// F5: Register on Data Shard must be rejected by ClassifyJobCommit AND CheckJobCommit.
+	regCh, err := m.Decode(regEntry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ClassifyJobCommit(m, shardmap.GlobalID, time.Time{}, regCh); ok {
+		t.Fatal("ClassifyJobCommit accepted Register on Data Shard")
+	}
+	var wrongShardVs []string
+	CheckJobCommit(m, shardmap.GlobalID, JobRegisterCommit{Meta: JobCommitMeta{JobID: jid}, Record: recRun, TableID: tableID}, regCh, func(inv, format string, args ...any) {
+		wrongShardVs = append(wrongShardVs, inv+": "+format)
+	})
+	requireTX2(t, "Register on Data Shard", wrongShardVs)
+
+	// F1: Register renaming an existing column must fail TX-2.
+	renamedDel := delOnlyTbl.Clone()
+	renamedDel.Columns[1].Name = "k_renamed"
+	_, vs := runJobCheck(t, m, shardmap.MetaID, 2, logentry.Entry{
+		LSN: 2, CatalogVersion: 2,
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, renamedDel)},
+			logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recRun)},
+		},
+	})
+	requireTX2(t, "Register column rename", vs)
+
+	// F1: Register rewriting an unrelated table must fail TX-2.
+	_, vs = runJobCheck(t, m, shardmap.MetaID, 2, logentry.Entry{
+		LSN: 2, CatalogVersion: 2,
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, delOnlyTbl)},
+			logentry.TablePut{Key: catalog.DescriptorKey(unrelatedID), Value: mustEncodeDesc(t, unrelated)},
+			logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recRun)},
+		},
+	})
+	requireTX2(t, "Register unrelated table", vs)
+
+	// Valid Register.
 	jc, vs := runJobCheck(t, m, shardmap.MetaID, 2, regEntry)
 	if _, ok := jc.(JobRegisterCommit); !ok || len(vs) != 0 {
-		t.Fatalf("JobRegisterCommit = (%T, %v), want clean JobRegisterCommit", jc, vs)
+		t.Fatalf("JobRegisterCommit = (%T, %v), want clean", jc, vs)
 	}
-	regCh, _ := m.Decode(regEntry)
-	_ = m.Apply(2, regCh, nil)
+	if err := m.ApplyOnShard(shardmap.MetaID, 2, regCh, nil); err != nil {
+		t.Fatal(err)
+	}
 
-	// 2. JobStageCommit (Promote: DeleteOnly -> WriteOnly, no 0x06 put).
+	// 2. JobPromoteCommit (DeleteOnly -> WriteOnly, no 0x06 put).
 	woTbl, err := catalog.PromoteToWriteOnly(delOnlyTbl, jid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	woRaw, err := catalog.EncodeDescriptor(woTbl)
+	promEntry := logentry.Entry{
+		LSN: 3, CatalogVersion: 3,
+		Mutations: []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, woTbl)}},
+	}
+	promCh, err := m.Decode(promEntry)
 	if err != nil {
 		t.Fatal(err)
 	}
-	promEntry := logentry.Entry{
-		LSN:            3,
-		CatalogVersion: 3,
-		Mutations:      []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: woRaw}},
+	if _, ok := ClassifyJobCommit(m, shardmap.GlobalID, time.Time{}, promCh); ok {
+		t.Fatal("ClassifyJobCommit accepted Promote on Data Shard")
 	}
+	renamedWO := woTbl.Clone()
+	renamedWO.Columns[1].Name = "k_bad"
+	_, vs = runJobCheck(t, m, shardmap.MetaID, 3, logentry.Entry{
+		LSN: 3, CatalogVersion: 3,
+		Mutations: []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, renamedWO)}},
+	})
+	requireTX2(t, "Promote column rename", vs)
+
 	jc, vs = runJobCheck(t, m, shardmap.MetaID, 3, promEntry)
-	if sc, ok := jc.(JobStageCommit); !ok || sc.Action != JobStagePromote || len(vs) != 0 {
-		t.Fatalf("JobStagePromote = (%T %+v, %v), want clean promote", jc, sc, vs)
+	if _, ok := jc.(JobPromoteCommit); !ok || len(vs) != 0 {
+		t.Fatalf("JobPromoteCommit = (%T, %v), want clean", jc, vs)
 	}
-	promCh, _ := m.Decode(promEntry)
-	_ = m.Apply(3, promCh, nil)
+	if err := m.ApplyOnShard(shardmap.MetaID, 3, promCh, nil); err != nil {
+		t.Fatal(err)
+	}
 
 	// 3. JobBackfillChunkCommit (valid SHARED ADD INDEX chunk on row 1).
 	ix := woTbl.Indexes[0]
@@ -171,12 +259,8 @@ func TestJobCommitsAllSixShapesAndNegativeExtraRowRejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	enc1, err := spec.Encode([]types.Value{types.Int64Value(1), types.Int64Value(11)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	enc1, _ := spec.Encode([]types.Value{types.Int64Value(1), types.Int64Value(11)})
 	const rid1 ids.RowID = 1
-	row1WithID := codec.PrependRowID(row1Val, rid1)
 	_, kt1, pk1, _ := tablekey.DecodeTableRowPrefix(row1Key, 0)
 	mapKey1, _ := tablekey.RowIdMapKey(tableID, kt1, rid1)
 	fwdKey1, _ := tablekey.BitmapForwardKeyEncoded(tableID, ix.ID, kt1, enc1.FwdVals[0], tablekey.BitmapChunkID(rid1))
@@ -184,68 +268,103 @@ func TestJobCommitsAllSixShapesAndNegativeExtraRowRejection(t *testing.T) {
 	var bm1 bitmap.Chunk
 	bm1.Set(tablekey.BitmapChunkOffset(rid1))
 	ctrKey, _ := tablekey.RowIdCounterKey(tableID, keyspace.NoTenant())
-	prog1, _ := jobfmt.EncodeJobProgress(jobfmt.JobProgress{
-		JobID:         jid,
-		StopSeq:       0,
-		ProcessedRows: 1,
-		Cursor:        jobfmt.CursorAfterRow{TenantID: opt.None[string](), PrimaryKey: pk1},
+	ctrVal, _ := proto.Marshal(&internalv1.RowIdCounter{HighestRowId: 1})
+	progKey := keyspace.JobProgressKey(0, 0, jid)
+	prog1 := mustEncodeProg(t, jobfmt.JobProgress{
+		JobID: jid, StopSeq: 0, ProcessedRows: 1,
+		Cursor: jobfmt.CursorAfterRow{TenantID: opt.None[string](), PrimaryKey: pk1},
 	})
-	ctrVal, err := proto.Marshal(&internalv1.RowIdCounter{HighestRowId: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
 	chunkEntry := logentry.Entry{
-		LSN:            4,
-		CatalogVersion: 3,
+		LSN: 4, CatalogVersion: 3,
 		Mutations: []logentry.Mutation{
 			logentry.TablePut{Key: ctrKey, Value: ctrVal},
-			logentry.TablePut{Key: row1Key, Value: row1WithID},
+			logentry.TablePut{Key: row1Key, Value: codec.PrependRowID(row1Val, rid1)},
 			logentry.TablePut{Key: mapKey1, Value: pk1},
 			logentry.TablePut{Key: fwdKey1, Value: bm1.Encode()},
 			logentry.TablePut{Key: revKey1, Value: enc1.RevVal},
-			logentry.TablePut{Key: keyspace.JobProgressKey(0, 0, jid), Value: prog1},
+			logentry.TablePut{Key: progKey, Value: prog1},
 		},
 	}
+	chunkCh, err := m.Decode(chunkEntry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// F5: chunk on Meta Shard must be rejected by ClassifyJobCommit AND checkBackfillChunk.
+	if _, ok := ClassifyJobCommit(m, shardmap.MetaID, time.Time{}, chunkCh); ok {
+		t.Fatal("ClassifyJobCommit accepted BackfillChunk on Meta Shard")
+	}
+	var chunkMetaVs []string
+	checkBackfillChunk(m, shardmap.MetaID, JobBackfillChunkCommit{
+		Meta: JobCommitMeta{JobID: jid}, TableID: opt.Some(tableID), ProgressKey: string(progKey),
+		Progress: jobfmt.JobProgress{JobID: jid, StopSeq: 0, ProcessedRows: 0, Cursor: jobfmt.CursorAfterRow{TenantID: opt.None[string](), PrimaryKey: pk1}},
+	}, chunkCh, func(inv, format string, args ...any) {
+		chunkMetaVs = append(chunkMetaVs, inv+": "+format)
+	})
+	requireTX2(t, "BackfillChunk on Meta Shard", chunkMetaVs)
+
+	// F2: CursorBucketDone skipping eligible rows must fail TX-2!
+	progDoneSkip := mustEncodeProg(t, jobfmt.JobProgress{
+		JobID: jid, StopSeq: 0, ProcessedRows: 0,
+		Cursor: jobfmt.CursorBucketDone{ThroughBucket: keyspace.BucketCount - 1},
+	})
+	_, vs = runJobCheck(t, m, shardmap.GlobalID, 4, logentry.Entry{
+		LSN: 4, CatalogVersion: 3,
+		Mutations: []logentry.Mutation{logentry.TablePut{Key: progKey, Value: progDoneSkip}},
+	})
+	requireTX2(t, "Index CursorBucketDone skipping eligible rows", vs)
+
+	// F2: Missing row_id_map entry on rewritten SHARED row must fail TX-2!
+	_, vs = runJobCheck(t, m, shardmap.GlobalID, 4, logentry.Entry{
+		LSN: 4, CatalogVersion: 3,
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: ctrKey, Value: ctrVal},
+			logentry.TablePut{Key: row1Key, Value: codec.PrependRowID(row1Val, rid1)},
+			logentry.TablePut{Key: fwdKey1, Value: bm1.Encode()},
+			logentry.TablePut{Key: revKey1, Value: enc1.RevVal},
+			logentry.TablePut{Key: progKey, Value: prog1},
+		},
+	})
+	requireTX2(t, "Index chunk missing row_id_map", vs)
+
+	// Negative test: modifying row 2's column value in chunk 1 MUST fail TX-2.
+	ct := codec.Table{Def: tbl}
+	row2BadKey, row2BadVal, _ := ct.EncodeRow([]types.Value{types.Int64Value(2), types.Int64Value(999)})
+	_, vs = runJobCheck(t, m, shardmap.GlobalID, 4, logentry.Entry{
+		LSN: 4, CatalogVersion: 3,
+		Mutations: append(append([]logentry.Mutation(nil), chunkEntry.Mutations...),
+			logentry.TablePut{Key: row2BadKey, Value: codec.PrependRowID(row2BadVal, 2)},
+		),
+	})
+	requireTX2(t, "Index chunk altered row 2", vs)
+	_ = row2Key
+	_ = row2Val
+
+	// Valid chunk 1.
 	jc, vs = runJobCheck(t, m, shardmap.GlobalID, 4, chunkEntry)
 	if _, ok := jc.(JobBackfillChunkCommit); !ok || len(vs) != 0 {
 		t.Fatalf("valid JobBackfillChunkCommit = (%T, %v), want clean", jc, vs)
 	}
-
-	// Negative test: modifying an unrelated row's column value in a valid backfill chunk MUST fail TX-2!
-	row2BadKey, row2BadVal, err := ct.EncodeRow([]types.Value{types.Int64Value(2), types.Int64Value(999)})
-	if err != nil {
+	if err := m.ApplyOnShard(shardmap.GlobalID, 4, chunkCh, nil); err != nil {
 		t.Fatal(err)
 	}
-	badChunkEntry := logentry.Entry{
-		LSN:            4,
-		CatalogVersion: 3,
-		Mutations: append(chunkEntry.Mutations,
-			logentry.TablePut{Key: row2BadKey, Value: codec.PrependRowID(row2BadVal, 2)},
-		),
-	}
-	_, badVs := runJobCheck(t, m, shardmap.GlobalID, 4, badChunkEntry)
-	if len(badVs) == 0 || !strings.HasPrefix(badVs[0], "TX-2:") {
-		t.Fatalf("extra-row chunk violations = %v, want TX-2 violation", badVs)
-	}
 
-	// Apply valid chunk 1.
-	chunkCh, _ := m.Decode(chunkEntry)
-	_ = m.Apply(4, chunkCh, nil)
+	// 4. JobControlCommit (PAUSE): missing descriptor write MUST fail TX-2!
+	recPaused := makeJobRec(jid, tableID, jobfmt.StatusPaused{}, 1, 1)
+	_, vs = runJobCheck(t, m, shardmap.MetaID, 5, logentry.Entry{
+		LSN: 5, CatalogVersion: 5,
+		Mutations: []logentry.Mutation{logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recPaused)}},
+	})
+	requireTX2(t, "PAUSE missing descriptor write", vs)
 
-	// 4. JobControlCommit (PAUSE -> stop_seq 1, then RESUME -> stop_seq 2).
 	pausedTbl, err := catalog.SetPendingDDLPaused(woTbl, jid, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pausedTblRaw, _ := catalog.EncodeDescriptor(pausedTbl)
-	recPaused := makeJobRec(jid, tableID, jobfmt.StatusPaused{}, 1, 1)
-	recPausedRaw, _ := jobfmt.EncodeJobRecord(recPaused)
 	pauseEntry := logentry.Entry{
-		LSN:            5,
-		CatalogVersion: 5,
+		LSN: 5, CatalogVersion: 5,
 		Mutations: []logentry.Mutation{
-			logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: pausedTblRaw},
-			logentry.TablePut{Key: keyspace.JobKey(jid), Value: recPausedRaw},
+			logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, pausedTbl)},
+			logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recPaused)},
 		},
 	}
 	jc, vs = runJobCheck(t, m, shardmap.MetaID, 5, pauseEntry)
@@ -253,21 +372,18 @@ func TestJobCommitsAllSixShapesAndNegativeExtraRowRejection(t *testing.T) {
 		t.Fatalf("JobControlCommit PAUSE = (%T, %v), want clean", jc, vs)
 	}
 	pauseCh, _ := m.Decode(pauseEntry)
-	_ = m.Apply(5, pauseCh, nil)
-
-	resumedTbl, err := catalog.SetPendingDDLPaused(pausedTbl, jid, false)
-	if err != nil {
+	if err := m.ApplyOnShard(shardmap.MetaID, 5, pauseCh, nil); err != nil {
 		t.Fatal(err)
 	}
-	resumedTblRaw, _ := catalog.EncodeDescriptor(resumedTbl)
+
+	// RESUME.
+	resumedTbl, _ := catalog.SetPendingDDLPaused(pausedTbl, jid, false)
 	recResumed := makeJobRec(jid, tableID, jobfmt.StatusRunning{}, 2, 1)
-	recResumedRaw, _ := jobfmt.EncodeJobRecord(recResumed)
 	resumeEntry := logentry.Entry{
-		LSN:            6,
-		CatalogVersion: 6,
+		LSN: 6, CatalogVersion: 6,
 		Mutations: []logentry.Mutation{
-			logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: resumedTblRaw},
-			logentry.TablePut{Key: keyspace.JobKey(jid), Value: recResumedRaw},
+			logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, resumedTbl)},
+			logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recResumed)},
 		},
 	}
 	jc, vs = runJobCheck(t, m, shardmap.MetaID, 6, resumeEntry)
@@ -275,72 +391,329 @@ func TestJobCommitsAllSixShapesAndNegativeExtraRowRejection(t *testing.T) {
 		t.Fatalf("JobControlCommit RESUME = (%T, %v), want clean", jc, vs)
 	}
 	resumeCh, _ := m.Decode(resumeEntry)
-	_ = m.Apply(6, resumeCh, nil)
+	if err := m.ApplyOnShard(shardmap.MetaID, 6, resumeCh, nil); err != nil {
+		t.Fatal(err)
+	}
 
-	// JobStageCommit (ProgressUpdate).
+	// JobProgressCommit (valid + decreasing processed_rows rejected).
 	recProg := makeJobRec(jid, tableID, jobfmt.StatusRunning{}, 2, 2)
-	recProgRaw, _ := jobfmt.EncodeJobRecord(recProg)
 	progEntry := logentry.Entry{
-		LSN:            7,
-		CatalogVersion: 6,
-		Mutations:      []logentry.Mutation{logentry.TablePut{Key: keyspace.JobKey(jid), Value: recProgRaw}},
+		LSN: 7, CatalogVersion: 6,
+		Mutations: []logentry.Mutation{logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recProg)}},
 	}
 	jc, vs = runJobCheck(t, m, shardmap.MetaID, 7, progEntry)
-	if sc, ok := jc.(JobStageCommit); !ok || sc.Action != JobStageProgress || len(vs) != 0 {
-		t.Fatalf("JobStageProgress = (%T %+v, %v), want clean", jc, sc, vs)
+	if _, ok := jc.(JobProgressCommit); !ok || len(vs) != 0 {
+		t.Fatalf("JobProgressCommit = (%T, %v), want clean", jc, vs)
 	}
+	recProgBack := makeJobRec(jid, tableID, jobfmt.StatusRunning{}, 2, 0)
+	_, vs = runJobCheck(t, m, shardmap.MetaID, 7, logentry.Entry{
+		LSN: 7, CatalogVersion: 6,
+		Mutations: []logentry.Mutation{logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recProgBack)}},
+	})
+	requireTX2(t, "JobProgressCommit decreasing processed_rows", vs)
 	progCh, _ := m.Decode(progEntry)
-	_ = m.Apply(7, progCh, nil)
+	if err := m.ApplyOnShard(shardmap.MetaID, 7, progCh, nil); err != nil {
+		t.Fatal(err)
+	}
 
-	// JobStageCommit (Fail -> aborts PendingDDL and drops index span).
-	abortedTbl, _, err := catalog.AbortOnlineDDL(resumedTbl, jid, nil)
-	if err != nil {
-		t.Fatal(err)
+	// F1: Finalize writing an ABORT descriptor must fail TX-2!
+	abortedTbl, _, _ := catalog.AbortOnlineDDL(resumedTbl, jid, nil)
+	dropped, _ := catalog.DroppedSpans(resumedTbl, abortedTbl)
+	recSucc := makeJobRec(jid, tableID, jobfmt.StatusSucceeded{FinishedAt: 999}, 2, 2)
+	badFinMuts := []logentry.Mutation{
+		logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, abortedTbl)},
+		logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recSucc)},
 	}
-	abortedRaw, _ := catalog.EncodeDescriptor(abortedTbl)
-	dropped, err := catalog.DroppedSpans(resumedTbl, abortedTbl)
-	if err != nil {
-		t.Fatal(err)
+	for _, sp := range dropped {
+		badFinMuts = append(badFinMuts, logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End})
 	}
+	jc, vs = runJobCheck(t, m, shardmap.MetaID, 8, logentry.Entry{LSN: 8, CatalogVersion: 8, Mutations: badFinMuts})
+	if _, ok := jc.(JobFinalizeCommit); !ok {
+		t.Fatalf("expected JobFinalizeCommit, got %T", jc)
+	}
+	requireTX2(t, "Finalize writing ABORT descriptor", vs)
+
+	// JobFailCommit (valid + wrong FINALIZE descriptor rejected).
 	recFail := makeJobRec(jid, tableID, jobfmt.StatusFailed{
 		FinishedAt: opt.Some(ids.EpochMicros(999)),
 		Failure:    jobfmt.JobFailure{Reason: reasons.UniqueViolation, Message: "dup"},
 	}, 2, 2)
-	recFailRaw, _ := jobfmt.EncodeJobRecord(recFail)
+	finalizedTbl, _, _ := catalog.FinalizeOnlineDDL(resumedTbl, jid, nil)
+	_, vs = runJobCheck(t, m, shardmap.MetaID, 8, logentry.Entry{
+		LSN: 8, CatalogVersion: 8,
+		Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, finalizedTbl)},
+			logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recFail)},
+		},
+	})
+	requireTX2(t, "Fail writing Finalize descriptor", vs)
+
 	failMuts := []logentry.Mutation{
-		logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: abortedRaw},
-		logentry.TablePut{Key: keyspace.JobKey(jid), Value: recFailRaw},
+		logentry.TablePut{Key: catalog.DescriptorKey(tableID), Value: mustEncodeDesc(t, abortedTbl)},
+		logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recFail)},
 	}
 	for _, sp := range dropped {
 		failMuts = append(failMuts, logentry.TableDeleteRange{Lower: sp.Start, Upper: sp.End})
 	}
 	failEntry := logentry.Entry{LSN: 8, CatalogVersion: 8, Mutations: failMuts}
 	jc, vs = runJobCheck(t, m, shardmap.MetaID, 8, failEntry)
-	if sc, ok := jc.(JobStageCommit); !ok || sc.Action != JobStageFail || len(vs) != 0 {
-		t.Fatalf("JobStageFail = (%T %+v, %v), want clean", jc, sc, vs)
+	if _, ok := jc.(JobFailCommit); !ok || len(vs) != 0 {
+		t.Fatalf("JobFailCommit = (%T, %v), want clean", jc, vs)
 	}
 	failCh, _ := m.Decode(failEntry)
-	_ = m.Apply(8, failCh, nil)
+	if err := m.ApplyOnShard(shardmap.MetaID, 8, failCh, nil); err != nil {
+		t.Fatal(err)
+	}
 
-	// 5. JobProgressCleanupCommit (delete orphan 0x27 for terminal job).
+	// 5. JobProgressCleanupCommit (valid + Meta shard rejected).
 	cleanEntry := logentry.Entry{
-		LSN:            9,
-		CatalogVersion: 8,
-		Mutations:      []logentry.Mutation{logentry.TableDelete{Key: keyspace.JobProgressKey(0, 0, jid)}},
+		LSN: 9, CatalogVersion: 8,
+		Mutations: []logentry.Mutation{logentry.TableDelete{Key: keyspace.JobProgressKey(0, 0, jid)}},
+	}
+	cleanCh, _ := m.Decode(cleanEntry)
+	if _, ok := ClassifyJobCommit(m, shardmap.MetaID, time.Time{}, cleanCh); ok {
+		t.Fatal("ClassifyJobCommit accepted ProgressCleanup on Meta Shard")
 	}
 	jc, vs = runJobCheck(t, m, shardmap.GlobalID, 9, cleanEntry)
 	if _, ok := jc.(JobProgressCleanupCommit); !ok || len(vs) != 0 {
 		t.Fatalf("JobProgressCleanupCommit = (%T, %v), want clean", jc, vs)
 	}
 
-	// 6. JobRetentionGCCommit (delete terminal 0x06 job record).
+	// 6. JobRetentionGCCommit (valid + Data Shard rejected + unknown job rejected).
 	gcEntry := logentry.Entry{
-		LSN:            10,
-		CatalogVersion: 8,
-		Mutations:      []logentry.Mutation{logentry.TableDelete{Key: keyspace.JobKey(jid)}},
+		LSN: 10, CatalogVersion: 8,
+		Mutations: []logentry.Mutation{logentry.TableDelete{Key: keyspace.JobKey(jid)}},
+	}
+	gcCh, _ := m.Decode(gcEntry)
+	if _, ok := ClassifyJobCommit(m, shardmap.GlobalID, time.Time{}, gcCh); ok {
+		t.Fatal("ClassifyJobCommit accepted RetentionGC on Data Shard")
 	}
 	jc, vs = runJobCheck(t, m, shardmap.MetaID, 10, gcEntry)
 	if _, ok := jc.(JobRetentionGCCommit); !ok || len(vs) != 0 {
 		t.Fatalf("JobRetentionGCCommit = (%T, %v), want clean", jc, vs)
 	}
+	unknownJID, _ := ids.ParseJobID("019512ef-0000-7000-8000-000000000299")
+	_, vs = runJobCheck(t, m, shardmap.MetaID, 10, logentry.Entry{
+		LSN: 10, CatalogVersion: 8,
+		Mutations: []logentry.Mutation{logentry.TableDelete{Key: keyspace.JobKey(unknownJID)}},
+	})
+	requireTX2(t, "RetentionGC unknown job", vs)
+
+	// F6: applyJobMutations decode error propagates from Model.Apply.
+	badApplyCh := NewEntryChanges()
+	badApplyCh.Jobs = []logentry.Mutation{logentry.TablePut{Key: keyspace.JobKey(jid), Value: []byte("corrupt")}}
+	if err := m.Apply(11, badApplyCh, nil); err == nil {
+		t.Fatal("Model.Apply swallowed corrupt job mutation error")
+	}
+}
+
+func TestJobCommitsChunkKindsAndControlKillAbort(t *testing.T) {
+	// Unique, validation (CHECK/LINK), AddColumn (DEFAULT, uuidv7, GENERATED, AUTO_INCREMENT),
+	// and Register/Abort with nominal type users.
+	jid, _ := ids.ParseJobID("019512ef-0000-7000-8000-000000000250")
+	const tblID ids.ObjectID = 20
+	base := &catalog.Table{
+		ID: tblID, KeyVersion: catalog.KeyVersion1, MaxColumnID: 2, MaxConstraintID: 1,
+		Columns: []catalog.Column{
+			{ID: 1, Name: "id", Type: types.Of(types.Int64)},
+			{ID: 2, Name: "v", Type: types.Of(types.Int64)},
+		},
+		PrimaryKey: catalog.PrimaryKey{ID: 1, Name: "pk", Columns: []catalog.ColumnID{1}},
+	}
+	ct := codec.Table{Def: base}
+	rk1, rv1, err := ct.EncodeRow([]types.Value{types.Int64Value(1), types.Int64Value(5)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	progKey := keyspace.JobProgressKey(0, 0, jid)
+	doneProg := mustEncodeProg(t, jobfmt.JobProgress{
+		JobID: jid, StopSeq: 0, ProcessedRows: 1,
+		Cursor: jobfmt.CursorBucketDone{ThroughBucket: keyspace.BucketCount - 1},
+	})
+
+	// 1. Unique chunk: skip -> TX-2, valid -> clean.
+	t.Run("unique", func(t *testing.T) {
+		m, _, _ := seedBaseModel(t, base, []types.Value{types.Int64Value(1), types.Int64Value(5)})
+		del, _ := catalog.BeginOnlineDDL(base, jid, catalog.StartAddUnique{Name: "uq_v", Columns: []catalog.ColumnID{2}, KeyVersion: catalog.NewEntryKeyVersion})
+		wo, _ := catalog.PromoteToWriteOnly(del, jid)
+		ch, _ := m.Decode(logentry.Entry{LSN: 2, CatalogVersion: 2, Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: catalog.DescriptorKey(tblID), Value: mustEncodeDesc(t, wo)},
+			logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, makeJobRec(jid, tblID, jobfmt.StatusRunning{}, 0, 0))},
+		}})
+		_ = m.ApplyOnShard(shardmap.MetaID, 2, ch, nil)
+
+		_, vs := runJobCheck(t, m, shardmap.GlobalID, 3, logentry.Entry{
+			LSN: 3, CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: progKey, Value: doneProg}},
+		})
+		requireTX2(t, "unique chunk skipping row", vs)
+
+		uks, _ := codec.Table{Def: wo}.UniqueKeys([]types.Value{types.Int64Value(1), types.Int64Value(5)})
+		_, vs = runJobCheck(t, m, shardmap.GlobalID, 3, logentry.Entry{
+			LSN: 3, CatalogVersion: 2, Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: uks[0], Value: nil},
+				logentry.TablePut{Key: progKey, Value: doneProg},
+			},
+		})
+		if len(vs) != 0 {
+			t.Fatalf("valid unique chunk violations = %v", vs)
+		}
+	})
+
+	// 2. Validation (ADD CHECK): violating row -> TX-2; clean row -> 0 violations.
+	t.Run("validation_check", func(t *testing.T) {
+		mBad, _, _ := seedBaseModel(t, base, []types.Value{types.Int64Value(1), types.Int64Value(-1)})
+		wo, _ := catalog.BeginOnlineDDL(base, jid, catalog.StartAddCheck{Name: "ck_pos", Condition: catalog.Expression{SQL: "v >= 0"}})
+		ch, _ := mBad.Decode(logentry.Entry{LSN: 2, CatalogVersion: 2, Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: catalog.DescriptorKey(tblID), Value: mustEncodeDesc(t, wo)},
+			logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, makeJobRec(jid, tblID, jobfmt.StatusRunning{}, 0, 0))},
+		}})
+		_ = mBad.ApplyOnShard(shardmap.MetaID, 2, ch, nil)
+		_, vs := runJobCheck(t, mBad, shardmap.GlobalID, 3, logentry.Entry{
+			LSN: 3, CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: progKey, Value: doneProg}},
+		})
+		requireTX2(t, "validation CHECK skipped violating row", vs)
+
+		mOK, _, _ := seedBaseModel(t, base, []types.Value{types.Int64Value(1), types.Int64Value(5)})
+		chOK, _ := mOK.Decode(logentry.Entry{LSN: 2, CatalogVersion: 2, Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: catalog.DescriptorKey(tblID), Value: mustEncodeDesc(t, wo)},
+			logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, makeJobRec(jid, tblID, jobfmt.StatusRunning{}, 0, 0))},
+		}})
+		_ = mOK.ApplyOnShard(shardmap.MetaID, 2, chOK, nil)
+		_, vs = runJobCheck(t, mOK, shardmap.GlobalID, 3, logentry.Entry{
+			LSN: 3, CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: progKey, Value: doneProg}},
+		})
+		if len(vs) != 0 {
+			t.Fatalf("valid CHECK chunk violations = %v", vs)
+		}
+	})
+
+	// 3. AddColumn DEFAULT constant & uuidv7() & AUTO_INCREMENT.
+	t.Run("add_column_default_and_auto", func(t *testing.T) {
+		m, _, _ := seedBaseModel(t, base, []types.Value{types.Int64Value(1), types.Int64Value(5)})
+		del, err := catalog.BeginOnlineDDL(base, jid, catalog.StartBackfillColumn{Column: catalog.Column{
+			Name:    "dcol",
+			Type:    types.Of(types.Int64),
+			Default: &catalog.Expression{SQL: "42"},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wo, err := catalog.PromoteToWriteOnly(del, jid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, _ := m.Decode(logentry.Entry{LSN: 2, CatalogVersion: 2, Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: catalog.DescriptorKey(tblID), Value: mustEncodeDesc(t, wo)},
+			logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, makeJobRec(jid, tblID, jobfmt.StatusRunning{}, 0, 0))},
+		}})
+		_ = m.ApplyOnShard(shardmap.MetaID, 2, ch, nil)
+
+		// Wrong default value (99 != 42) must fail TX-2.
+		ctWO := codec.Table{Def: wo}
+		_, badVal, err := ctWO.EncodeRow([]types.Value{types.Int64Value(1), types.Int64Value(5), types.Int64Value(99)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, vs := runJobCheck(t, m, shardmap.GlobalID, 3, logentry.Entry{
+			LSN: 3, CatalogVersion: 2, Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: rk1, Value: badVal},
+				logentry.TablePut{Key: progKey, Value: doneProg},
+			},
+		})
+		requireTX2(t, "AddColumn wrong DEFAULT value", vs)
+
+		// Skipped row must fail TX-2.
+		_, vs = runJobCheck(t, m, shardmap.GlobalID, 3, logentry.Entry{
+			LSN: 3, CatalogVersion: 2, Mutations: []logentry.Mutation{logentry.TablePut{Key: progKey, Value: doneProg}},
+		})
+		requireTX2(t, "AddColumn skipped missing row", vs)
+
+		// Valid default value passes.
+		_, goodVal, err := ctWO.EncodeRow([]types.Value{types.Int64Value(1), types.Int64Value(5), types.Int64Value(42)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, vs = runJobCheck(t, m, shardmap.GlobalID, 3, logentry.Entry{
+			LSN: 3, CatalogVersion: 2, Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: rk1, Value: goodVal},
+				logentry.TablePut{Key: progKey, Value: doneProg},
+			},
+		})
+		if len(vs) != 0 {
+			t.Fatalf("valid AddColumn DEFAULT chunk violations = %v", vs)
+		}
+		_ = rv1
+
+		// Register + Abort with PendingSetColumnTenantType checks ch.Types!
+		const typeID ids.ObjectID = 77
+		nt := &catalog.NominalType{ID: typeID, Base: types.Of(types.String), IsTenant: true}
+		mTT, _, _ := seedBaseModel(t, &catalog.Table{
+			ID: tblID, KeyVersion: catalog.KeyVersion1, MaxColumnID: 2, MaxConstraintID: 1,
+			Columns: []catalog.Column{
+				{ID: 1, Name: "id", Type: types.Of(types.Int64)},
+				{ID: 2, Name: "tn", Type: types.Of(types.String)},
+			},
+			PrimaryKey: catalog.PrimaryKey{ID: 1, Name: "pk", Columns: []catalog.ColumnID{1}},
+		})
+		ntCh, _ := mTT.Decode(logentry.Entry{LSN: 2, CatalogVersion: 2, Mutations: []logentry.Mutation{
+			logentry.TablePut{Key: catalog.DescriptorKey(typeID), Value: mustEncodeDesc(t, nt)},
+			logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, "tt"), Value: mustEncodeName(t, catalog.KindType, typeID)},
+		}})
+		_ = mTT.ApplyOnShard(shardmap.MetaID, 2, ntCh, nil)
+		baseTT := mTT.tables[tblID]
+		woTT, err := catalog.BeginOnlineDDL(baseTT, jid, catalog.StartSetColumnTenantType{
+			Column: 2, TenantTypeID: ids.TenantTypeID(typeID), Schema: "public", Name: "tt",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Register missing ch.Types update must fail TX-2!
+		_, vs = runJobCheck(t, mTT, shardmap.MetaID, 3, logentry.Entry{
+			LSN: 3, CatalogVersion: 3, Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: catalog.DescriptorKey(tblID), Value: mustEncodeDesc(t, woTT)},
+				logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, makeJobRec(jid, tblID, jobfmt.StatusRunning{}, 0, 0))},
+			},
+		})
+		requireTX2(t, "Register SetColumnTenantType missing ch.Types", vs)
+
+		// Register with exact ch.Types update passes!
+		ntWithUser := nt.Clone()
+		ntWithUser.AddUser(catalog.TypeUser{UserKind: catalog.KindTable, Table: tblID, Column: 2, TableName: "public.t"})
+		regTT := logentry.Entry{
+			LSN: 3, CatalogVersion: 3, Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: catalog.DescriptorKey(tblID), Value: mustEncodeDesc(t, woTT)},
+				logentry.TablePut{Key: catalog.DescriptorKey(typeID), Value: mustEncodeDesc(t, ntWithUser)},
+				logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, makeJobRec(jid, tblID, jobfmt.StatusRunning{}, 0, 0))},
+			},
+		}
+		_, vs = runJobCheck(t, mTT, shardmap.MetaID, 3, regTT)
+		if len(vs) != 0 {
+			t.Fatalf("valid Register SetColumnTenantType violations = %v", vs)
+		}
+		regTTCh, _ := mTT.Decode(regTT)
+		_ = mTT.ApplyOnShard(shardmap.MetaID, 3, regTTCh, nil)
+
+		// KILL missing ch.Types removal must fail TX-2!
+		abortedTT, _, _ := catalog.AbortOnlineDDL(woTT, jid, nil)
+		recKill := makeJobRec(jid, tblID, jobfmt.StatusKilled{FinishedAt: 500}, 1, 0)
+		_, vs = runJobCheck(t, mTT, shardmap.MetaID, 4, logentry.Entry{
+			LSN: 4, CatalogVersion: 4, Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: catalog.DescriptorKey(tblID), Value: mustEncodeDesc(t, abortedTT)},
+				logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recKill)},
+			},
+		})
+		requireTX2(t, "KILL SetColumnTenantType missing ch.Types", vs)
+
+		// KILL with exact ch.Types removal passes!
+		_, vs = runJobCheck(t, mTT, shardmap.MetaID, 4, logentry.Entry{
+			LSN: 4, CatalogVersion: 4, Mutations: []logentry.Mutation{
+				logentry.TablePut{Key: catalog.DescriptorKey(tblID), Value: mustEncodeDesc(t, abortedTT)},
+				logentry.TablePut{Key: catalog.DescriptorKey(typeID), Value: mustEncodeDesc(t, nt)},
+				logentry.TablePut{Key: keyspace.JobKey(jid), Value: mustEncodeJob(t, recKill)},
+			},
+		})
+		if len(vs) != 0 {
+			t.Fatalf("valid KILL SetColumnTenantType violations = %v", vs)
+		}
+	})
 }

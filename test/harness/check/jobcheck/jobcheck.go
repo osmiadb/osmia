@@ -100,7 +100,6 @@ type chunkWrite struct {
 	shard   ids.ShardID
 	lsn     logentry.LSN
 	catVer  logentry.LSN
-	refLSN  opt.Val[logentry.LSN]
 	jobID   ids.JobID
 	stopSeq uint64
 }
@@ -131,6 +130,7 @@ func Check(in Input) error {
 	metaJobs := map[ids.JobID]jobfmt.JobRecord{}
 	metaTables := map[ids.ObjectID]*catalog.Table{}
 	shardPending := map[ids.ShardID]map[ids.ObjectID]map[ids.JobID]catalog.PendingDDLHeader{}
+	droppedByShard := map[ids.ShardID][]keyspace.Span{}
 	intervals := map[shardJobKey][]stopInterval{}
 	resumes := map[shardJobKey][]resumeEvent{}
 	doneByShardJob := map[shardJobKey]uint64{}
@@ -173,33 +173,41 @@ func Check(in Input) error {
 				updatedJobs := map[ids.JobID]jobfmt.JobRecord{}
 				updatedTables := map[ids.ObjectID]*catalog.Table{}
 				for _, m := range fr.Entry.Mutations {
-					put, ok := m.(logentry.TablePut)
-					if !ok {
-						continue
-					}
-					switch {
-					case bytes.HasPrefix(put.Key, keys.Job.Tag()):
-						jid, err := keyspace.DecodeJobKey(put.Key)
-						if err != nil {
-							return fmt.Errorf("jobcheck: meta LSN %d invalid job key: %w", fr.LSN, err)
+					switch mm := m.(type) {
+					case logentry.TablePut:
+						switch {
+						case bytes.HasPrefix(mm.Key, keys.Job.Tag()):
+							jid, err := keyspace.DecodeJobKey(mm.Key)
+							if err != nil {
+								return fmt.Errorf("jobcheck: meta LSN %d invalid job key: %w", fr.LSN, err)
+							}
+							rec, err := jobfmt.DecodeJobRecord(mm.Value)
+							if err != nil {
+								return fmt.Errorf("jobcheck: meta LSN %d invalid job record %s: %w", fr.LSN, jid, err)
+							}
+							updatedJobs[jid] = rec
+						case bytes.HasPrefix(mm.Key, keys.Descriptor.Tag()):
+							oid, err := catalog.DecodeDescriptorKey(mm.Key)
+							if err != nil {
+								return fmt.Errorf("jobcheck: meta LSN %d invalid descriptor key: %w", fr.LSN, err)
+							}
+							d, err := catalog.DecodeDescriptor(oid, mm.Value)
+							if err != nil {
+								return fmt.Errorf("jobcheck: meta LSN %d invalid descriptor %d: %w", fr.LSN, oid, err)
+							}
+							if tbl, ok := d.(*catalog.Table); ok {
+								updatedTables[oid] = tbl
+							}
 						}
-						rec, err := jobfmt.DecodeJobRecord(put.Value)
-						if err != nil {
-							return fmt.Errorf("jobcheck: meta LSN %d invalid job record %s: %w", fr.LSN, jid, err)
-						}
-						updatedJobs[jid] = rec
-					case bytes.HasPrefix(put.Key, keys.Descriptor.Tag()):
-						oid, err := catalog.DecodeDescriptorKey(put.Key)
-						if err != nil {
+					case logentry.TableDelete:
+						if !bytes.HasPrefix(mm.Key, keys.Descriptor.Tag()) {
 							continue
 						}
-						d, err := catalog.DecodeDescriptor(oid, put.Value)
+						oid, err := catalog.DecodeDescriptorKey(mm.Key)
 						if err != nil {
-							continue
+							return fmt.Errorf("jobcheck: meta LSN %d invalid deleted descriptor key: %w", fr.LSN, err)
 						}
-						if tbl, ok := d.(*catalog.Table); ok {
-							updatedTables[oid] = tbl
-						}
+						delete(metaTables, oid)
 					}
 				}
 				for _, oid := range slices.Sorted(maps.Keys(updatedTables)) {
@@ -243,75 +251,99 @@ func Check(in Input) error {
 			if fr.IsSync {
 				f.RecordScene(SceneCatsyncObserved, 1)
 				for _, m := range fr.Entry.Mutations {
-					put, ok := m.(logentry.TablePut)
-					if !ok || !bytes.HasPrefix(put.Key, keys.Descriptor.Tag()) {
-						continue
-					}
-					oid, err := catalog.DecodeDescriptorKey(put.Key)
-					if err != nil {
-						continue
-					}
-					d, err := catalog.DecodeDescriptor(oid, put.Value)
-					if err != nil {
-						continue
-					}
-					tbl, isTbl := d.(*catalog.Table)
-					if !isTbl {
-						continue
-					}
-					prev := shardPending[sid][oid]
-					next := make(map[ids.JobID]catalog.PendingDDLHeader, len(tbl.PendingDDL))
-					for _, p := range tbl.PendingDDL {
-						h := p.DDLHeader()
-						next[h.JobID] = h
-					}
-					// Detect newly paused or resumed jobs on this shard.
-					for _, jid := range slices.SortedFunc(maps.Keys(next), func(a, b ids.JobID) int { return a.Compare(b) }) {
-						nh := next[jid]
-						ph, existed := prev[jid]
-						sjk := shardJobKey{shard: sid, jobID: jid}
-						switch {
-						case nh.Paused && (!existed || !ph.Paused || nh.StopSeq > ph.StopSeq):
-							intervals[sjk] = append(intervals[sjk], stopInterval{
-								startLSN:   fr.LSN,
-								stopSeq:    nh.StopSeq,
-								catalogVer: fr.Entry.CatalogVersion,
-								terminal:   false,
-							})
-						case existed && ph.Paused && !nh.Paused:
-							list := intervals[sjk]
-							for i := len(list) - 1; i >= 0; i-- {
-								if !list[i].terminal && !list[i].nextResumeLSN.IsSome() {
-									list[i].nextResumeLSN = opt.Some(fr.LSN)
-									list[i].nextStopSeq = nh.StopSeq
-									break
-								}
-							}
-							intervals[sjk] = list
-							resumes[sjk] = append(resumes[sjk], resumeEvent{lsn: fr.LSN, stopSeq: nh.StopSeq})
-							f.RecordScene(SceneResumeGenerationChecked, 1)
-						}
-					}
-					// Detect removed PendingDDL (KILL, DROP CASCADE, FAIL, or SUCCEEDED) as permanently terminal.
-					for _, jid := range slices.SortedFunc(maps.Keys(prev), func(a, b ids.JobID) int { return a.Compare(b) }) {
-						if _, still := next[jid]; still {
+					switch mm := m.(type) {
+					case logentry.TableDelete:
+						if !bytes.HasPrefix(mm.Key, keys.Descriptor.Tag()) {
 							continue
 						}
-						ph := prev[jid]
-						sjk := shardJobKey{shard: sid, jobID: jid}
-						intervals[sjk] = append(intervals[sjk], stopInterval{
-							startLSN:   fr.LSN,
-							stopSeq:    ph.StopSeq,
-							catalogVer: fr.Entry.CatalogVersion,
-							terminal:   true,
-						})
+						oid, err := catalog.DecodeDescriptorKey(mm.Key)
+						if err != nil {
+							return fmt.Errorf("jobcheck: shard %s LSN %d invalid deleted descriptor key: %w", sid, fr.LSN, err)
+						}
+						prev := shardPending[sid][oid]
+						for _, jid := range slices.SortedFunc(maps.Keys(prev), func(a, b ids.JobID) int { return a.Compare(b) }) {
+							ph := prev[jid]
+							sjk := shardJobKey{shard: sid, jobID: jid}
+							intervals[sjk] = append(intervals[sjk], stopInterval{
+								startLSN:   fr.LSN,
+								stopSeq:    ph.StopSeq,
+								catalogVer: fr.Entry.CatalogVersion,
+								terminal:   true,
+							})
+						}
+						delete(shardPending[sid], oid)
+					case logentry.TablePut:
+						if !bytes.HasPrefix(mm.Key, keys.Descriptor.Tag()) {
+							continue
+						}
+						oid, err := catalog.DecodeDescriptorKey(mm.Key)
+						if err != nil {
+							return fmt.Errorf("jobcheck: shard %s LSN %d invalid descriptor key: %w", sid, fr.LSN, err)
+						}
+						d, err := catalog.DecodeDescriptor(oid, mm.Value)
+						if err != nil {
+							return fmt.Errorf("jobcheck: shard %s LSN %d invalid descriptor %d: %w", sid, fr.LSN, oid, err)
+						}
+						tbl, isTbl := d.(*catalog.Table)
+						if !isTbl {
+							continue
+						}
+						prev := shardPending[sid][oid]
+						next := make(map[ids.JobID]catalog.PendingDDLHeader, len(tbl.PendingDDL))
+						for _, p := range tbl.PendingDDL {
+							h := p.DDLHeader()
+							next[h.JobID] = h
+						}
+						// Detect newly paused or resumed jobs on this shard.
+						for _, jid := range slices.SortedFunc(maps.Keys(next), func(a, b ids.JobID) int { return a.Compare(b) }) {
+							nh := next[jid]
+							ph, existed := prev[jid]
+							sjk := shardJobKey{shard: sid, jobID: jid}
+							switch {
+							case nh.Paused && (!existed || !ph.Paused || nh.StopSeq > ph.StopSeq):
+								intervals[sjk] = append(intervals[sjk], stopInterval{
+									startLSN:   fr.LSN,
+									stopSeq:    nh.StopSeq,
+									catalogVer: fr.Entry.CatalogVersion,
+									terminal:   false,
+								})
+							case existed && ph.Paused && !nh.Paused:
+								list := intervals[sjk]
+								for i := len(list) - 1; i >= 0; i-- {
+									if !list[i].terminal && !list[i].nextResumeLSN.IsSome() {
+										list[i].nextResumeLSN = opt.Some(fr.LSN)
+										list[i].nextStopSeq = nh.StopSeq
+									}
+								}
+								intervals[sjk] = list
+								resumes[sjk] = append(resumes[sjk], resumeEvent{lsn: fr.LSN, stopSeq: nh.StopSeq})
+								f.RecordScene(SceneResumeGenerationChecked, 1)
+							}
+						}
+						// Detect removed PendingDDL (KILL, DROP CASCADE, FAIL, or SUCCEEDED) as permanently terminal.
+						for _, jid := range slices.SortedFunc(maps.Keys(prev), func(a, b ids.JobID) int { return a.Compare(b) }) {
+							if _, still := next[jid]; still {
+								continue
+							}
+							ph := prev[jid]
+							sjk := shardJobKey{shard: sid, jobID: jid}
+							intervals[sjk] = append(intervals[sjk], stopInterval{
+								startLSN:   fr.LSN,
+								stopSeq:    ph.StopSeq,
+								catalogVer: fr.Entry.CatalogVersion,
+								terminal:   true,
+							})
+						}
+						shardPending[sid][oid] = next
 					}
-					shardPending[sid][oid] = next
 				}
+				droppedByShard[sid] = append(droppedByShard[sid], fr.DroppedSpans...)
 				continue
 			}
 
-			// Non-sync Data Shard entry: inspect 0x27 job_progress puts (chunks).
+			// Non-sync Data Shard entry: inspect 0x27 job_progress puts (chunks)
+			// and reject writes into previously dropped spans on this shard.
+			var frameChunkJob opt.Val[ids.JobID]
 			for _, m := range fr.Entry.Mutations {
 				put, ok := m.(logentry.TablePut)
 				if !ok || !bytes.HasPrefix(put.Key, keys.JobProgress.Tag()) {
@@ -329,11 +361,11 @@ func Check(in Input) error {
 				if jid.IsZero() {
 					jid = keyJID
 				}
+				frameChunkJob = opt.Some(jid)
 				chunks = append(chunks, chunkWrite{
 					shard:   sid,
 					lsn:     fr.LSN,
 					catVer:  fr.Entry.CatalogVersion,
-					refLSN:  fr.RefLSN,
 					jobID:   jid,
 					stopSeq: prog.StopSeq,
 				})
@@ -342,6 +374,21 @@ func Check(in Input) error {
 					doneByShardJob[sjk] = max(doneByShardJob[sjk], prog.StopSeq)
 				}
 			}
+			if jid, isChunk := frameChunkJob.Get(); isChunk && len(droppedByShard[sid]) > 0 {
+				for _, m := range fr.Entry.Mutations {
+					put, ok := m.(logentry.TablePut)
+					if !ok || bytes.HasPrefix(put.Key, keys.JobProgress.Tag()) {
+						continue
+					}
+					for _, sp := range droppedByShard[sid] {
+						if sp.Contains(put.Key) {
+							f.AddViolationIn(history.CheckNameHistory, "JB-3", "shard %s LSN %d backfill chunk for job %s wrote key %x inside dropped span [%x, %x)", sid, fr.LSN, jid, put.Key, sp.Start, sp.End)
+							break
+						}
+					}
+				}
+			}
+			droppedByShard[sid] = append(droppedByShard[sid], fr.DroppedSpans...)
 		}
 	}
 
@@ -371,6 +418,9 @@ func Check(in Input) error {
 				}
 				if cw.lsn >= nextRes && cw.stopSeq < iv.nextStopSeq {
 					f.AddViolationIn(history.CheckNameHistory, "JB-3", "shard %s LSN %d committed backfill chunk for job %s after resume at LSN %d with stale stop_seq %d < %d", cw.shard, cw.lsn, cw.jobID, nextRes, cw.stopSeq, iv.nextStopSeq)
+				}
+				if cw.lsn >= nextRes && cw.catVer < iv.catalogVer {
+					f.AddViolationIn(history.CheckNameHistory, "JB-3", "shard %s LSN %d committed backfill chunk for job %s after resume at LSN %d with stale catalog version %d < %d", cw.shard, cw.lsn, cw.jobID, nextRes, cw.catVer, iv.catalogVer)
 				}
 			}
 		}

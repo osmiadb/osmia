@@ -342,3 +342,226 @@ func TestRunFaultsJobRunsWhileBackgroundPaused(t *testing.T) {
 		})
 	})
 }
+
+// 5. Concurrent ordinary client DML during held backfill chunks across all 7
+// online ALTER TABLE forms must produce 0 false positives (F3).
+func TestJobConcurrentDMLDuringHeldBackfill(t *testing.T) {
+	if !testport.Enabled {
+		t.Skip("requires -tags osmiatest")
+	}
+	cases := []struct {
+		name      string
+		setupSQL  []string
+		seed      func(ctx context.Context, e *jobEnv) error
+		jobSQL    string
+		heldDML   []string
+		postDML   []string
+		pauseHalf bool
+	}{
+		{
+			name:     "shared_add_index",
+			setupSQL: []string{"CREATE TABLE jb_c_sh (id INT64, v INT64, PRIMARY KEY (id)) SHARED"},
+			seed:     func(ctx context.Context, e *jobEnv) error { return e.insertIntRows(ctx, "jb_c_sh", 1100) },
+			jobSQL:   "START JOB ALTER TABLE jb_c_sh ADD INDEX (v)",
+			heldDML: []string{
+				"INSERT INTO jb_c_sh (id, v) VALUES (5000, 500)",
+				"UPDATE jb_c_sh SET v = 999 WHERE id = 1099",
+				"INSERT INTO jb_c_sh (id, v) VALUES (1098, 777) ON CONFLICT (id) DO UPDATE SET v = 777",
+				"DELETE FROM jb_c_sh WHERE id = 1097",
+			},
+			postDML: []string{"INSERT INTO jb_c_sh (id, v) VALUES (5001, 501)"},
+		},
+		{
+			name:     "add_column_auto_increment",
+			setupSQL: []string{"CREATE TABLE jb_c_ai (id INT64, v INT64, PRIMARY KEY (id))"},
+			seed:     func(ctx context.Context, e *jobEnv) error { return e.insertIntRows(ctx, "jb_c_ai", 1100) },
+			jobSQL:   "START JOB ALTER TABLE jb_c_ai ADD COLUMN n INT64 AUTO_INCREMENT",
+			heldDML: []string{
+				"INSERT INTO jb_c_ai (id, v) VALUES (5000, 500)",
+				"UPDATE jb_c_ai SET v = 999 WHERE id = 1099",
+				"INSERT INTO jb_c_ai (id, v) VALUES (1098, 777) ON CONFLICT (id) DO UPDATE SET v = 777",
+				"DELETE FROM jb_c_ai WHERE id = 1097",
+			},
+			postDML:   []string{"INSERT INTO jb_c_ai (id, v) VALUES (5001, 501)"},
+			pauseHalf: true,
+		},
+		{
+			name:     "add_column_default_uuidv7",
+			setupSQL: []string{"CREATE TABLE jb_c_uuid (id INT64, v INT64, PRIMARY KEY (id))"},
+			seed:     func(ctx context.Context, e *jobEnv) error { return e.insertIntRows(ctx, "jb_c_uuid", 1100) },
+			jobSQL:   "START JOB ALTER TABLE jb_c_uuid ADD COLUMN u UUID DEFAULT uuidv7()",
+			heldDML: []string{
+				"INSERT INTO jb_c_uuid (id, v) VALUES (5000, 500)",
+				"UPDATE jb_c_uuid SET v = 999 WHERE id = 1099",
+				"INSERT INTO jb_c_uuid (id, v) VALUES (1098, 777) ON CONFLICT (id) DO UPDATE SET v = 777",
+				"DELETE FROM jb_c_uuid WHERE id = 1097",
+			},
+			postDML: []string{"INSERT INTO jb_c_uuid (id, v) VALUES (5001, 501)"},
+		},
+		{
+			name:     "add_column_generated",
+			setupSQL: []string{"CREATE TABLE jb_c_gen (id INT64, v INT64, PRIMARY KEY (id))"},
+			seed:     func(ctx context.Context, e *jobEnv) error { return e.insertIntRows(ctx, "jb_c_gen", 1100) },
+			jobSQL:   "START JOB ALTER TABLE jb_c_gen ADD COLUMN g INT64 AS (v * 2) STORED",
+			heldDML: []string{
+				"INSERT INTO jb_c_gen (id, v) VALUES (5000, 500)",
+				"UPDATE jb_c_gen SET v = 999 WHERE id = 1099",
+				"INSERT INTO jb_c_gen (id, v) VALUES (1098, 777) ON CONFLICT (id) DO UPDATE SET v = 777",
+				"DELETE FROM jb_c_gen WHERE id = 1097",
+			},
+			postDML: []string{"INSERT INTO jb_c_gen (id, v) VALUES (5001, 501)"},
+		},
+		{
+			name: "add_link_enforced",
+			setupSQL: []string{
+				"CREATE TABLE jb_c_parent (id INT64, PRIMARY KEY (id))",
+				"CREATE TABLE jb_c_child (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid))",
+			},
+			seed: func(ctx context.Context, e *jobEnv) error {
+				if err := e.execTxSQL(ctx, "INSERT INTO jb_c_parent (id) VALUES (1), (2)"); err != nil {
+					return err
+				}
+				const batch = 250
+				for start := 1; start <= 1100; start += batch {
+					end := min(1100, start+batch-1)
+					sqls := "INSERT INTO jb_c_child (id, pid) VALUES "
+					for i := start; i <= end; i++ {
+						if i > start {
+							sqls += ", "
+						}
+						sqls += fmt.Sprintf("(%d, 1)", i)
+					}
+					if err := e.execTxSQL(ctx, sqls); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+			jobSQL: "START JOB ALTER TABLE jb_c_child ADD LINK pref (pid) TO jb_c_parent ENFORCED",
+			heldDML: []string{
+				"INSERT INTO jb_c_child (id, pid) VALUES (5000, 2)",
+				"UPDATE jb_c_child SET pid = 2 WHERE id = 1099",
+				"INSERT INTO jb_c_child (id, pid) VALUES (1098, 2) ON CONFLICT (id) DO UPDATE SET pid = 2",
+				"DELETE FROM jb_c_child WHERE id = 1097",
+			},
+			postDML: []string{"INSERT INTO jb_c_child (id, pid) VALUES (5001, 1)"},
+		},
+		{
+			name: "set_data_type_tenant_type",
+			setupSQL: []string{
+				"CREATE TENANT TYPE jb_c_tn AS STRING",
+				"CREATE TABLE jb_c_tt (id INT64, tn STRING, v INT64, PRIMARY KEY (id))",
+			},
+			seed: func(ctx context.Context, e *jobEnv) error {
+				const batch = 250
+				for start := 1; start <= 1100; start += batch {
+					end := min(1100, start+batch-1)
+					sqls := "INSERT INTO jb_c_tt (id, tn, v) VALUES "
+					for i := start; i <= end; i++ {
+						if i > start {
+							sqls += ", "
+						}
+						sqls += fmt.Sprintf("(%d, 't1', %d)", i, i)
+					}
+					if err := e.execTxSQL(ctx, sqls); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+			jobSQL: "START JOB ALTER TABLE jb_c_tt ALTER COLUMN tn SET DATA TYPE jb_c_tn",
+			heldDML: []string{
+				"INSERT INTO jb_c_tt (id, tn, v) VALUES (5000, 't2', 500)",
+				"UPDATE jb_c_tt SET v = 999 WHERE id = 1099",
+				"INSERT INTO jb_c_tt (id, tn, v) VALUES (1098, 't1', 777) ON CONFLICT (id) DO UPDATE SET v = 777",
+				"DELETE FROM jb_c_tt WHERE id = 1097",
+			},
+			postDML: []string{"INSERT INTO jb_c_tt (id, tn, v) VALUES (5001, 't1', 501)"},
+		},
+		{
+			name:     "rebuild_constraint",
+			setupSQL: []string{"CREATE TABLE jb_c_rb (id INT64, v INT64, PRIMARY KEY (id), CONSTRAINT uq_rb UNIQUE (v))"},
+			seed:     func(ctx context.Context, e *jobEnv) error { return e.insertIntRows(ctx, "jb_c_rb", 1100) },
+			jobSQL:   "START JOB ALTER TABLE jb_c_rb REBUILD CONSTRAINT uq_rb",
+			heldDML: []string{
+				"INSERT INTO jb_c_rb (id, v) VALUES (5000, 50000)",
+				"UPDATE jb_c_rb SET v = 99999 WHERE id = 1099",
+				"INSERT INTO jb_c_rb (id, v) VALUES (1098, 77777) ON CONFLICT (id) DO UPDATE SET v = 77777",
+				"DELETE FROM jb_c_rb WHERE id = 1097",
+			},
+			postDML: []string{"INSERT INTO jb_c_rb (id, v) VALUES (5001, 50001)"},
+		},
+	}
+
+	root := t.TempDir()
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, _, err := runJobScenario(t.Context(), root, Seed(100+i), nil, func(ctx context.Context, e *jobEnv) error {
+				if err := e.execCatalog(ctx, tc.setupSQL...); err != nil {
+					return err
+				}
+				if err := tc.seed(ctx, e); err != nil {
+					return err
+				}
+				if err := setFault(e.ctl, testport.Disk, testport.BackfillChunkHold, true); err != nil {
+					return err
+				}
+				defer func() { _ = setFault(e.ctl, testport.Disk, testport.BackfillChunkHold, false) }()
+
+				jid, err := e.startJob(ctx, workload.JobStepSpec{
+					Kind:           workload.JobOpAddIndex,
+					Protocol:       history.JobProtocolGRPC,
+					Tag:            "m35.f3." + tc.name,
+					SQL:            tc.jobSQL,
+					IdempotencyKey: opt.Some("m35-f3-" + tc.name),
+					IdempotencyTTL: opt.Some(int64(300)),
+				})
+				if err != nil {
+					return err
+				}
+				if err := waitFaultStalled(e.ctl, testport.Disk, testport.BackfillChunkHold); err != nil {
+					return err
+				}
+				for _, sqlText := range tc.heldDML {
+					if err := e.execTxSQL(ctx, sqlText); err != nil {
+						return fmt.Errorf("held DML %q: %w", sqlText, err)
+					}
+				}
+				if tc.pauseHalf {
+					// F4: verify paused halfway ADD COLUMN passes CheckStateWithProgress cleanly.
+					if err := e.controlBackground(ctx, "PAUSE"); err != nil {
+						return err
+					}
+					if err := setFault(e.ctl, testport.Disk, testport.BackfillChunkHold, false); err != nil {
+						return err
+					}
+					if _, err := e.controlJob(ctx, history.JobControlPause, jid); err != nil {
+						return err
+					}
+					if err := e.controlBackground(ctx, "RESUME"); err != nil {
+						return err
+					}
+					return nil
+				}
+				if err := setFault(e.ctl, testport.Disk, testport.BackfillChunkHold, false); err != nil {
+					return err
+				}
+				if err := e.waitJobState(ctx, jid, "SUCCEEDED"); err != nil {
+					return err
+				}
+				for _, sqlText := range tc.postDML {
+					if err := e.execTxSQL(ctx, sqlText); err != nil {
+						return fmt.Errorf("post DML %q: %w", sqlText, err)
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("%s runJobScenario: %v", tc.name, err)
+			}
+			if len(res.Violations) != 0 {
+				t.Fatalf("%s produced false positive violations (kept=%s): %+v", tc.name, res.Kept, res.Violations)
+			}
+		})
+	}
+}

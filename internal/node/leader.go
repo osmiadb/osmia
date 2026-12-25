@@ -293,9 +293,7 @@ func (n *Node) endTerm(sh *shardUnit) {
 	}
 	sh.pendingAudits.Discard()
 	n.outbox.Reset(sh.id)
-	if derr := n.consumers.DetachShard(sh.id, err); derr != nil {
-		n.stopOnFailure(derr)
-	}
+	n.consumers.DetachShard(sh.id, err)
 }
 
 // watchLeadership is the loop of the stage that watches the leadership of

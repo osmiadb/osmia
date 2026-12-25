@@ -417,13 +417,13 @@ func TestWorkerDetachBetweenCommitAndGive(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		detached, last := false, false
+		detached := false
 		fs.commitFn = func(_ context.Context, shardID ids.ShardID, _ commitrequest.StreamOp, _ keyspace.Tenant, _ commitrequest.DiskFullPolicy) (commitrequest.Answer, error) {
 			if shardID != fakeGlobalShard || detached {
 				return commitrequest.Answer{Kind: commitrequest.Committed}, nil
 			}
 			detached = true
-			last = w.detach()
+			w.Close()
 			return commitrequest.Answer{
 				Kind:       commitrequest.Committed,
 				LSN:        1,
@@ -434,11 +434,8 @@ func TestWorkerDetachBetweenCommitAndGive(t *testing.T) {
 			t.Fatal(err)
 		}
 		ex.RunUntilQuiet()
-		if !detached || !last {
-			t.Fatalf("detached=%v last=%v, want true, true", detached, last)
-		}
-		if err := w.sub.closeDispatcher(); err != nil {
-			t.Fatal(err)
+		if !detached {
+			t.Fatal("the dispatcher committed no deliveries")
 		}
 		if got := w.Queued(); got != 0 || !w.Closed() {
 			t.Fatalf("queued=%d closed=%v, want 0, true", got, w.Closed())
@@ -536,11 +533,7 @@ func TestDetachDropStopAndCreditOverflow(t *testing.T) {
 		if err := w.AddCredits(1); reasonOf(err) != reasons.InvalidRequest {
 			t.Fatalf("credit overflow: got %v, want INVALID_REQUEST", err)
 		}
-		gone, err := svc.DetachInvalid(func(ids.ObjectID, catalog.ObjectKind, string, string) (bool, error) { return false, nil })
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := CloseDispatchers(gone); err != nil {
+		if err := svc.DetachInvalid(func(ids.ObjectID, catalog.ObjectKind, string, string) (bool, error) { return false, nil }); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := w.Next(t.Context()); reasonOf(err) != reasons.ObjectNotFound {
@@ -714,9 +707,10 @@ func TestDetachInvalidIsolatesNamesAndPreservesObjectType(t *testing.T) {
 		fs.putName(t, fakeNSID, "q2", qID, catalog.KindQueue)
 		fs.metaVer++
 
+		before := svc.SubscriptionCount()
 		var wq2 *Worker
 		var subErr error
-		gone, err := svc.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
+		err = svc.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
 			if id == qID && object == "q" {
 				wq2, subErr = svc.Subscribe(t.Context(), "public.q2", tenant.Key{}, 0, internalcap.MintLoopbackConsume(), LoopbackBinding(func(error) {}))
 			}
@@ -734,11 +728,8 @@ func TestDetachInvalidIsolatesNamesAndPreservesObjectType(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := CloseDispatchers(gone); err != nil {
-			t.Fatal(err)
-		}
-		if len(gone) != 1 {
-			t.Fatalf("detached %d subscriptions, want only public.q", len(gone))
+		if got := svc.SubscriptionCount(); got != before {
+			t.Fatalf("SubscriptionCount = %d, want %d: public.q2 in the place of public.q", got, before)
 		}
 		_, err = wq.Next(t.Context())
 		de, ok := errors.AsType[*dberr.Error](err)
@@ -774,7 +765,7 @@ func TestDetachInvalidIsolatesNamesAndPreservesObjectType(t *testing.T) {
 		// Drop Consumer and Schedule and verify exact objectType metadata.
 		delete(fs.metaKV, string(catalog.NameKey(fakeNSID, "c")))
 		delete(fs.metaKV, string(catalog.NameKey(fakeNSID, "sc")))
-		gone, err = svc.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
+		err = svc.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
 			v, verr := fs.OpenMetaView()
 			if verr != nil {
 				return false, verr
@@ -783,9 +774,6 @@ func TestDetachInvalidIsolatesNamesAndPreservesObjectType(t *testing.T) {
 			return SubscriptionValid(v.Get, id, kind, schema, object)
 		})
 		if err != nil {
-			t.Fatal(err)
-		}
-		if err := CloseDispatchers(gone); err != nil {
 			t.Fatal(err)
 		}
 		for _, tc := range []struct {
@@ -898,12 +886,9 @@ func TestSubscribeRevalidatesOnMetaVersionAdvance(t *testing.T) {
 				return
 			}
 			detaching = true
-			gone, derr := svc2.DetachInvalid(func(ids.ObjectID, catalog.ObjectKind, string, string) (bool, error) { return false, nil })
+			derr := svc2.DetachInvalid(func(ids.ObjectID, catalog.ObjectKind, string, string) (bool, error) { return false, nil })
 			if derr != nil {
 				t.Errorf("DetachInvalid: %v", derr)
-			}
-			if cerr := CloseDispatchers(gone); cerr != nil {
-				t.Errorf("CloseDispatchers: %v", cerr)
 			}
 			fs.mu.Lock()
 			fs.metaVer++

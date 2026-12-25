@@ -69,9 +69,13 @@ type Task struct {
 	// the wakes before it starts.
 	awake atomic.Bool
 
+	// group is the group that registered the task, or nil for a task of
+	// Executor.Register.
+	group *Group
+
 	// The fields below are guarded by the lock of the executor.
 	state taskState
-	// closing is true while Close waits for the step in flight.
+	// closing is true once Close or Member.Retire began: no more steps start.
 	closing bool
 	// closeErr is the error of a step that ended while Close waited.
 	closeErr error
@@ -92,6 +96,12 @@ type Task struct {
 // executor held. Register panics on a closed executor, and when the class is
 // not a class of this package or step or failed is nil.
 func (e *Executor) Register(name string, class Class, step Step, failed func(error)) *Task {
+	return e.register(nil, name, class, step, failed)
+}
+
+// register is Register for a task of the group g, or of no group when g is
+// nil.
+func (e *Executor) register(g *Group, name string, class Class, step Step, failed func(error)) *Task {
 	if int(class) >= classCount {
 		// Precondition: callers pass a defined Class constant (< classCount).
 		panic(fmt.Sprintf("register the background task %q: %s is not a class of the executor", name, class))
@@ -101,13 +111,16 @@ func (e *Executor) Register(name string, class Class, step Step, failed func(err
 		panic(fmt.Sprintf("register the background task %q: the step and the failure function must not be nil", name))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	t := &Task{e: e, name: name, class: class, step: step, failed: failed, ctx: ctx, cancel: cancel, index: -1}
+	t := &Task{e: e, name: name, class: class, step: step, failed: failed, ctx: ctx, cancel: cancel, group: g, index: -1}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
 		cancel()
 		// Precondition: callers register tasks only before closing the executor.
 		panic(fmt.Sprintf("register the background task %q: the executor is closed", name))
+	}
+	if g != nil {
+		g.addLocked(t)
 	}
 	t.slot = len(e.tasks)
 	e.tasks = append(e.tasks, t)
@@ -196,9 +209,19 @@ func (t *Task) Close() error {
 	for t.state == running {
 		e.cond.Wait()
 	}
-	switch t.state {
-	case closed:
+	if t.state == closed {
 		return nil
+	}
+	e.removeLocked(t)
+	err := t.closeErr
+	t.closeErr = nil
+	return err
+}
+
+// removeLocked removes t, of which no step runs, from the executor. The
+// caller holds the lock of e.
+func (e *Executor) removeLocked(t *Task) {
+	switch t.state {
 	case ready:
 		e.ready = slices.DeleteFunc(e.ready, func(r *Task) bool { return r == t })
 	case waiting:
@@ -207,7 +230,7 @@ func (t *Task) Close() error {
 	case elapsing:
 		e.elapsing[t.class].Remove(t.index)
 		e.disarmLocked()
-	case idle, failed, running:
+	case idle, failed, running, closed:
 	}
 	t.state = closed
 	last := e.tasks[len(e.tasks)-1]
@@ -215,9 +238,6 @@ func (t *Task) Close() error {
 	e.tasks[len(e.tasks)-1] = nil
 	e.tasks = e.tasks[:len(e.tasks)-1]
 	e.cond.Broadcast()
-	err := t.closeErr
-	t.closeErr = nil
-	return err
 }
 
 // waitLocked makes t wait for the work that next says, and reports true, or
@@ -305,6 +325,9 @@ func (e *Executor) endStepLocked(t *Task, next Next, err error) (again, report b
 	e.steps[t.name]++
 	e.cond.Broadcast()
 	switch {
+	case t.closing && t.group != nil:
+		t.state = idle
+		return false, t.group.endLocked(t, err)
 	case t.closing:
 		t.state = idle
 		t.closeErr = err

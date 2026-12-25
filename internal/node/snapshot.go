@@ -45,8 +45,8 @@ import (
 //     becomes the catalog version of the snapshot, so that a Data Shard
 //     behind it catches up by the difference of the catalogs, and the
 //     workers of each subscription whose name binding the catalog of the
-//     snapshot invalidates, whose dispatchers close after the install,
-//     because a step of a dispatcher can wait for it;
+//     snapshot invalidates, without a wait for the steps of their
+//     dispatchers, which can wait for the install;
 //   - the time of the next transition of the shard, the Consumers and the
 //     Streams of its catalog, the ends of its streams for the counters of
 //     the emitted events, and the count of the records of its idempotency
@@ -192,7 +192,6 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 	sh := a.sh
 	lsn := snap.LSN()
 	var (
-		gone     []*delivery.Subscription
 		metaVer  ids.CatalogVersion
 		metaSnap authz.Snapshot
 		fences   map[keyspace.Tenant]keyspace.TenantFence
@@ -207,8 +206,7 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 	err := sh.machine.InstallSnapshotWith(journalSnapshot{snap}, func(v *statemachine.View) error {
 		sh.saved = lsn
 		a.n.checkpointer.MarkSnapshotInstalled(sh.id)
-		var err error
-		gone, err = a.n.installed(sh, v)
+		err := a.n.installed(sh, v)
 		if err == nil && sh.id != shardmap.MetaID {
 			fences, err = adjudicator.LoadFences(v.Scan)
 		}
@@ -236,30 +234,25 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 	sh.applyMu.Unlock()
 	releaseCP()
 	releaseCol()
-	if err == nil {
-		var refPos opt.Val[watchreg.ShardPos]
-		if sh.id == shardmap.GlobalID {
-			refRoot := a.n.ref.Root()
-			refPos = opt.Some(watchreg.ShardPos{
-				LSN:            refRoot.Published,
-				CatalogVersion: ids.CatalogVersion(refRoot.Catalog),
-			})
-		}
-		if sh.id != shardmap.MetaID {
-			a.n.watches.OnShardFencesReplaced(sh.id, watchFenceMap(fences))
-		}
-		a.n.watches.OnSnapshotRestored(sh.id, watchreg.ShardPos{LSN: lsn, CatalogVersion: catVer}, refPos)
-		if pendingCol {
-			a.n.columnar.Wake()
-		}
-		a.n.diskMon.Wake()
-	}
-	// A step of a dispatcher can wait for the install, so the dispatchers
-	// of the subscriptions invalidated by the snapshot close after it.
-	err = errors.Join(err, delivery.CloseDispatchers(gone))
 	if err != nil {
 		return fmt.Errorf("install a snapshot of shard %q: %w", sh.id, err)
 	}
+	var refPos opt.Val[watchreg.ShardPos]
+	if sh.id == shardmap.GlobalID {
+		refRoot := a.n.ref.Root()
+		refPos = opt.Some(watchreg.ShardPos{
+			LSN:            refRoot.Published,
+			CatalogVersion: ids.CatalogVersion(refRoot.Catalog),
+		})
+	}
+	if sh.id != shardmap.MetaID {
+		a.n.watches.OnShardFencesReplaced(sh.id, watchFenceMap(fences))
+	}
+	a.n.watches.OnSnapshotRestored(sh.id, watchreg.ShardPos{LSN: lsn, CatalogVersion: catVer}, refPos)
+	if pendingCol {
+		a.n.columnar.Wake()
+	}
+	a.n.diskMon.Wake()
 	if sh.id == shardmap.MetaID && metaVer > 0 {
 		a.n.notifyAuthObservers(metaSnap, metaVer, a.n.o.Clock.Now())
 	}
@@ -268,28 +261,25 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 
 // installed sets again what the node keeps from the entries of sh after sh
 // installed a snapshot whose state v reads. The installed state is not
-// published yet, so it reads that state from v. On Meta, it returns the
-// subscriptions invalidated by the snapshot, whose workers it detached, and
-// whose dispatchers the caller closes.
-func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*delivery.Subscription, error) {
+// published yet, so it reads that state from v. On Meta, it detaches the
+// workers of the subscriptions that the snapshot invalidates.
+func (n *Node) installed(sh *shardUnit, v *statemachine.View) error {
 	lsn := v.LSN()
-	var gone []*delivery.Subscription
 	stale := defectOn(defectNodeKeepsStaleState)
 	switch sh.id {
 	case shardmap.GlobalID:
 		if err := n.ref.Rebuild(v, !stale); err != nil {
-			return nil, err
+			return err
 		}
 	case shardmap.MetaID:
 		if !stale {
 			n.syncer.Reset(v.CatalogVersion())
 			n.streamUpkeep.WakeRetirement()
-			var err error
-			gone, err = n.consumers.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
+			err := n.consumers.DetachInvalid(func(id ids.ObjectID, kind catalog.ObjectKind, schema, object string) (bool, error) {
 				return delivery.SubscriptionValid(v.Get, id, kind, schema, object)
 			})
 			if err != nil {
-				return gone, fmt.Errorf("detach the workers of the subscriptions invalidated by the snapshot of shard %q at LSN %d: %w", sh.id, lsn, err)
+				return fmt.Errorf("detach the workers of the subscriptions invalidated by the snapshot of shard %q at LSN %d: %w", sh.id, lsn, err)
 			}
 		}
 	}
@@ -314,5 +304,5 @@ func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*delivery.Subsc
 	if sh.proc != nil {
 		sh.proc.RecountIdempotencyRecords()
 	}
-	return gone, nil
+	return nil
 }

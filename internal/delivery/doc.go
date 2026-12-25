@@ -41,8 +41,26 @@
 // per-shard signal generation captured before the commit so a concurrent
 // Ready signal is never lost. While diskFull reports true, dispatcher steps
 // hold without committing ConsumerDeliver or clearing sub.ready[shID] (also
-// on mid-flight DISK_FULL rejections), and WakeAll wakes every live
-// dispatcher when disk space recovers.
+// on mid-flight DISK_FULL rejections), and WakeAll wakes the dispatcher of
+// every subscription when disk space recovers.
+//
+// # End of a dispatcher
+//
+// A subscription is in subs exactly while its dispatcher is not retired. What
+// takes it out (the last Worker.Close or Worker.Fail, DetachInvalid,
+// DetachShard, or Stop) retires the dispatcher, and only Stop waits for the
+// last steps. The apply of an entry on Meta calls DetachInvalid, and
+// Worker.Fail through the check of the credentials, so neither can wait for a
+// step: the step commits, its commit can wait for the token of an Adjudicator,
+// and a run alone that holds the token can wait until Meta applied its last
+// entry. The background.Member of a dispatcher has no method that waits.
+//
+// The last step of a retired dispatcher can overlap a new dispatcher, also one
+// of the same object. Its context ended. It asks for deliveries by object ID,
+// so it takes nothing from an object that was created again under the same
+// name, and a shard whose catalog no longer has the object gives it none. It
+// finds no worker, so no worker receives what it took: those events stay in
+// progress until their ack_wait passes, as after Worker.Close.
 //
 // # Locking, eviction, and shutdown invariants
 //
@@ -50,34 +68,32 @@
 // strict order session.Registry.mu -> delivery.Service.mu -> conns.Conns.mu.
 // Locks are never inverted and never held across stream.Send or Receive.
 //
-// Service.mu guards subs, live, per-subscription worker/turn/ready/signals
+// Service.mu guards subs, per-subscription worker/turn/ready/signals
 // state, and per-Worker credits/queue/closed/closeErr state. ShardAccess
-// calls, WaitApplied, eviction callbacks, and task Close calls always run
-// without holding Service.mu so deadline syscalls and dispatcher shutdown
-// never nest under Service.mu.
+// calls, WaitApplied, eviction callbacks, and the wait of Stop always run
+// without holding Service.mu so deadline syscalls and the last steps of
+// dispatchers never nest under Service.mu.
 //
 // Worker.Fail records the first non-nil terminal error monotonically, marks
 // the worker closed, discards buffered deliveries, detaches the worker from
 // its subscription (removing an empty subscription from subs), and runs the
-// eviction callback and any empty-subscription dispatcher shutdown after
-// releasing Service.mu. Worker.Next checks closed ahead of queued deliveries
-// and returns the first terminal error (or LEADER_UNAVAILABLE when closed
-// without one). Subscribe rejects attaching an already-closed worker and, if
-// a post-attach check (Leading or catalog revalidation) fails after the worker
-// was concurrently terminated, preserves the worker's first terminal error.
+// eviction callback after releasing Service.mu. Worker.Next checks closed ahead
+// of queued deliveries and returns the first terminal error (or
+// LEADER_UNAVAILABLE when closed without one). Subscribe rejects attaching an
+// already-closed worker and, if a post-attach check (Leading or catalog
+// revalidation) fails after the worker was concurrently terminated, preserves
+// the worker's first terminal error.
 //
 // Worker.Close detaches the worker under Service.mu and, if it was the last
-// worker of its subscription, removes the subscription from subs and closes
-// the dispatcher outside the lock. Each subscription binds (id, kind, schema,
-// object, tenant) so concurrent Subscribe calls under a new name of the same
-// object ID stay isolated from stale name bindings. DetachInvalid snapshots
-// distinct (id, kind, schema, object) bindings under Service.mu, validates
-// them outside the lock (via SubscriptionValid against a committed Meta
-// view), and detaches only matching invalid subscriptions with
-// OBJECT_NOT_FOUND carrying the exact objectType, returning detached handles
-// for CloseDispatchers after the caller releases any view or snapshot install
-// lock. Stop cancels Service.ctx and closes every live dispatcher, including
-// subscriptions that already left subs while closing.
+// worker of its subscription, removes the subscription from subs. Each
+// subscription binds (id, kind, schema, object, tenant) so concurrent
+// Subscribe calls under a new name of the same object ID stay isolated from
+// stale name bindings. DetachInvalid snapshots distinct (id, kind, schema,
+// object) bindings under Service.mu, validates them outside the lock (via
+// SubscriptionValid against a committed Meta view), and detaches only matching
+// invalid subscriptions with OBJECT_NOT_FOUND carrying the exact objectType.
+// Stop cancels Service.ctx, detaches every worker, and waits for the last step
+// of every dispatcher.
 //
 // # Lease extension
 //

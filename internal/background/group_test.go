@@ -1,0 +1,232 @@
+package background_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+)
+
+// call runs f on another goroutine. The channel closes after f returned.
+func call(f func()) chan struct{} {
+	done := make(chan struct{})
+	testworkers.Start(1, func(int) error {
+		defer close(done)
+		f()
+		return nil
+	})
+	return done
+}
+
+// inFlight wakes m, whose step b is, and returns after the step began. The
+// step runs on another goroutine in both modes.
+func inFlight(ex *background.Executor, m background.Member, b *blocker) {
+	m.Wake()
+	call(func() { ex.RunUntilQuiet() })
+	<-b.began
+}
+
+// Retire returns while the step runs, and ends the context of the step. The
+// task runs no more steps, and Close of the group returns after the step.
+func TestRetireDoesNotWaitForTheStepAndCloseOfTheGroupDoes(t *testing.T) {
+	inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
+		g := ex.NewGroup()
+		b := newBlocker()
+		steps := 0
+		var stepCtx context.Context
+		m := g.Register("blocker", background.Maintenance, func(ctx context.Context) (background.Next, error) {
+			steps++
+			stepCtx = ctx
+			_, err := b.step(ctx)
+			return background.Next{More: true}, err
+		}, noFailure(t))
+		inFlight(ex, m, b)
+		if stepCtx.Err() != nil {
+			t.Fatal("the context of the step ended before Retire")
+		}
+		retired := call(m.Retire)
+		synctest.Wait()
+		waited := !closed(retired)
+		if stepCtx.Err() == nil {
+			t.Error("Retire did not end the context of the step in flight")
+		}
+		var err error
+		done := call(func() { err = g.Close() })
+		synctest.Wait()
+		if closed(done) {
+			t.Error("Close of the group returned while the step of a retired task ran")
+		}
+		if cerr := ex.Close(); cerr == nil || !strings.Contains(cerr.Error(), "task blocker") {
+			t.Errorf("Close of the executor while the last step runs = %v, want an error that names the task", cerr)
+		}
+		m.Wake()
+		close(b.release)
+		<-retired
+		<-done
+		if waited {
+			t.Error("Retire waited for the step in flight")
+		}
+		if err != nil {
+			t.Errorf("close the group: %v", err)
+		}
+		m.Wake()
+		ex.RunUntilQuiet()
+		if steps != 1 {
+			t.Errorf("the task ran %d steps, want no step after Retire", steps)
+		}
+	})
+}
+
+// Retire removes at once a task of which no step runs, whatever it waits for,
+// so the executor closes without a Close of the group.
+func TestRetireRemovesATaskWithNoStepInFlight(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		next   background.Next
+		err    error
+		paused bool
+		steps  int64
+	}{
+		{name: "idle", steps: 1},
+		{name: "ready", paused: true},
+		{name: "waiting", next: background.Next{At: time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)}, steps: 1},
+		{name: "elapsing", next: background.Next{After: time.Hour}, steps: 1},
+		{name: "failed", err: errors.New("broken"), steps: 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
+				p := &probe{next: func(int64) (background.Next, error) { return c.next, c.err }}
+				failures := 0
+				m := ex.NewGroup().Register("probe", background.Maintenance, p.step, func(error) { failures++ })
+				if c.paused {
+					ex.Pause(background.Maintenance)
+				}
+				m.Wake()
+				ex.RunUntilQuiet()
+				m.Retire()
+				m.Retire()
+				if c.paused {
+					ex.Resume(background.Maintenance)
+				}
+				if quiet, next := ex.Quiet(); !quiet || !next.IsZero() {
+					t.Errorf("Quiet() after Retire = %t, %s, want true and no deadline", quiet, next)
+				}
+				m.Wake()
+				ex.RunUntilQuiet()
+				if got := p.runs.Load(); got != c.steps {
+					t.Errorf("the task ran %d steps, want %d", got, c.steps)
+				}
+				if want := map[bool]int{true: 1}[c.err != nil]; failures != want {
+					t.Errorf("the failure function ran %d times, want %d", failures, want)
+				}
+			})
+		})
+	}
+}
+
+// A step can retire its own task, and it is the last one.
+func TestAStepRetiresItsOwnTask(t *testing.T) {
+	inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
+		g := ex.NewGroup()
+		var m background.Member
+		steps := 0
+		m = g.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
+			steps++
+			m.Retire()
+			return background.Next{More: true}, nil
+		}, noFailure(t))
+		m.Wake()
+		ex.RunUntilQuiet()
+		if steps != 1 {
+			t.Errorf("the task ran %d steps, want 1", steps)
+		}
+	})
+}
+
+// The error of the last step of a retired task goes to the failure function,
+// or to Close of the group when Close waits for the step. The end of its
+// context is no failure.
+func TestTheErrorOfTheLastStepOfARetiredTask(t *testing.T) {
+	broken := errors.New("broken")
+	for _, c := range []struct {
+		name             string
+		err              error
+		close            bool
+		reported, closes bool
+	}{
+		{name: "a failure before the close of the group", err: broken, reported: true},
+		{name: "a failure during the close of the group", err: broken, close: true, closes: true},
+		{name: "a cancel before the close of the group", err: fmt.Errorf("commit: %w", context.Canceled)},
+		{name: "a cancel during the close of the group", err: fmt.Errorf("commit: %w", context.Canceled), close: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
+				g := ex.NewGroup()
+				b := newBlocker()
+				b.err = c.err
+				var reports []error
+				m := g.Register("blocker", background.Maintenance, b.step, func(err error) { reports = append(reports, err) })
+				inFlight(ex, m, b)
+				m.Retire()
+				var err error
+				closeGroup := func() { err = g.Close() }
+				if c.close {
+					done := call(closeGroup)
+					synctest.Wait()
+					close(b.release)
+					<-done
+				} else {
+					close(b.release)
+					synctest.Wait()
+					closeGroup()
+				}
+				if reported := len(reports) == 1 && errors.Is(reports[0], broken); reported != c.reported || !reported && len(reports) != 0 {
+					t.Errorf("the failure function got %v, want the failure: %t", reports, c.reported)
+				}
+				if closes := errors.Is(err, broken) && strings.Contains(err.Error(), "blocker"); closes != c.closes || !closes && err != nil {
+					t.Errorf("Close of the group = %v, want the failure with the name of the task: %t", err, c.closes)
+				}
+			})
+		})
+	}
+}
+
+// Close of a group ends only the tasks of the group, and a closed group takes
+// no more tasks.
+func TestCloseOfAGroupEndsOnlyItsTasks(t *testing.T) {
+	inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
+		g, others := ex.NewGroup(), ex.NewGroup()
+		one, two, other, single := &probe{}, &probe{}, &probe{}, &probe{}
+		m1 := g.Register("one", background.Maintenance, one.step, noFailure(t))
+		mo := others.Register("other", background.Maintenance, other.step, noFailure(t))
+		m2 := g.Register("two", background.Maintenance, two.step, noFailure(t))
+		task := ex.Register("single", background.Maintenance, single.step, noFailure(t))
+		if err := g.Close(); err != nil {
+			t.Fatal(err)
+		}
+		m1.Wake()
+		m2.Wake()
+		mo.Wake()
+		task.Wake()
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"other": 1, "single": 1})
+		func() {
+			defer func() {
+				if r, ok := recover().(string); !ok || !strings.Contains(r, "its group is closed") {
+					t.Errorf("Register on a closed group panicked with %q", r)
+				}
+			}()
+			g.Register("late", background.Maintenance, one.step, noFailure(t))
+		}()
+		closeTask(t, task)
+		if err := others.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

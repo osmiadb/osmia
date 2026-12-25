@@ -115,11 +115,11 @@ func TestAFailedStepOfTheTasksOfTheStreamsStopsTheProcess(t *testing.T) {
 }
 
 // Close of the node waits for the dispatcher that the Close of its last
-// worker closes, while a step of the dispatcher runs: the hook holds the
-// step, which runs on a goroutine of the test, and the Close of the worker,
-// which took the Consumer from the engine, waits for it. Close of the node
-// returns after the step, and the executor closes with no task left.
-func TestCloseWaitsForADispatcherThatTheCloseOfAWorkerCloses(t *testing.T) {
+// worker retired, while a step of the dispatcher runs: the hook holds the
+// step, which runs on a goroutine of the test. The Close of the worker does
+// not wait for it. Close of the node returns after the step, and the executor
+// closes with no task left.
+func TestCloseWaitsForADispatcherThatTheCloseOfAWorkerRetires(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, _, codes := testHalter()
 		n, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop}))
@@ -157,12 +157,7 @@ func TestCloseWaitsForADispatcherThatTheCloseOfAWorkerCloses(t *testing.T) {
 			close(quiet)
 		}()
 		<-entered
-		detached := make(chan struct{})
-		go func() {
-			w.Close()
-			close(detached)
-		}()
-		synctest.Wait()
+		w.Close()
 		closed := make(chan error, 1)
 		go func() { closed <- n.Close(context.Background(), false) }()
 		synctest.Wait()
@@ -170,7 +165,6 @@ func TestCloseWaitsForADispatcherThatTheCloseOfAWorkerCloses(t *testing.T) {
 			t.Fatalf("Close of the node returned %v while a step of the dispatcher runs", <-closed)
 		}
 		close(release)
-		<-detached
 		if err := <-closed; err != nil {
 			t.Errorf("close the node: %v", err)
 		}

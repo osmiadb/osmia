@@ -272,11 +272,7 @@ func TestWorkerFailDiscardsQueuedDeliveriesAndPreservesFirstCause(t *testing.T) 
 		svc.mu.Lock()
 		w2.queue = append(w2.queue, Delivered{Receipt: "queued-2"})
 		svc.mu.Unlock()
-		gone, err := svc.DetachInvalid(func(ids.ObjectID, catalog.ObjectKind, string, string) (bool, error) { return false, nil })
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := CloseDispatchers(gone); err != nil {
+		if err := svc.DetachInvalid(func(ids.ObjectID, catalog.ObjectKind, string, string) (bool, error) { return false, nil }); err != nil {
 			t.Fatal(err)
 		}
 		w2.Fail(dberr.New(reasons.Unauthenticated, "authentication failed"))

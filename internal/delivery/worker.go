@@ -45,8 +45,9 @@ func (w *Worker) failLocked(err error, evicts []evictCall) []evictCall {
 
 // Fail terminates w monotonically with err: the first non-nil terminal error
 // wins permanently, buffered deliveries are discarded, w is detached from its
-// subscription, and the eviction callback and any empty-subscription dispatcher
-// shutdown run after releasing s.mu.
+// subscription, and the eviction callback runs after releasing s.mu. The apply
+// of an entry that revokes the credential of w calls it, so it does not wait
+// for a step of the dispatcher.
 func (w *Worker) Fail(err error) {
 	if err == nil {
 		return
@@ -54,20 +55,9 @@ func (w *Worker) Fail(err error) {
 	s := w.s
 	s.mu.Lock()
 	evicts := w.failLocked(err, nil)
-	var closeSub *subscription
-	if sub := w.sub; sub != nil {
-		sub.workers = slices.DeleteFunc(sub.workers, func(x *Worker) bool { return x == w })
-		if len(sub.workers) == 0 && s.remove(sub) {
-			closeSub = sub
-		}
-	}
+	w.leaveLocked()
 	s.mu.Unlock()
 	runEvicts(evicts)
-	if closeSub != nil {
-		if cerr := closeSub.closeDispatcher(); cerr != nil {
-			s.stopOnFailure(cerr)
-		}
-	}
 }
 
 // Err returns the first terminal error recorded on w, or nil.
@@ -112,7 +102,7 @@ func (w *Worker) AddCredits(n uint64) error {
 	}
 	w.credits = sum
 	if w.sub != nil {
-		w.sub.wake()
+		w.sub.task.Wake()
 	}
 	return nil
 }
@@ -174,36 +164,27 @@ func (w *Worker) Next(ctx context.Context) (Delivered, error) {
 }
 
 // Close detaches w. Its deliveries that it did not receive stay in
-// progress until their ack_wait passes. The detach of the last worker of a
-// Consumer closes its dispatcher, and waits for a step of the dispatcher in
-// flight, which ends its waits with the end of its context. So a step of
-// the dispatcher must not call it.
+// progress until their ack_wait passes. It does not wait for a step of the
+// dispatcher in flight.
 func (w *Worker) Close() {
-	if !w.detach() {
-		return
-	}
-	if err := w.sub.closeDispatcher(); err != nil {
-		w.s.stopOnFailure(err)
-	}
-}
-
-// detach takes w from the workers of its Consumer. When the Consumer has no
-// worker left, it takes the Consumer from the service, so that the next
-// attach registers a new dispatcher, and reports true: the caller closes the
-// dispatcher.
-func (w *Worker) detach() bool {
 	s := w.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	w.closed = true
 	w.queue = nil
+	w.leaveLocked()
+}
+
+// leaveLocked takes w from the workers of its subscription. When the
+// subscription has no worker left, it takes it from the service, so that the
+// next attach registers a new dispatcher. The caller holds w.s.mu.
+func (w *Worker) leaveLocked() {
 	sub := w.sub
 	if sub == nil {
-		return false
+		return
 	}
 	sub.workers = slices.DeleteFunc(sub.workers, func(x *Worker) bool { return x == w })
-	if len(sub.workers) > 0 {
-		return false
+	if len(sub.workers) == 0 {
+		w.s.remove(sub)
 	}
-	return s.remove(sub)
 }

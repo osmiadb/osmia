@@ -49,6 +49,11 @@
 // while it waited, because the cancel can make the step fail. The owner
 // closes its tasks in the order that it needs; the executor knows no order.
 //
+// An owner whose tasks come and go while it runs, such as one for each object
+// of the catalog, registers them with Group.Register. Member.Retire ends one
+// of them, and does not wait: a request or a stage that a step can wait for can
+// call it. Group.Close waits for the last steps of the whole group.
+//
 // # Deadlines and durations
 //
 // A task waits for one of two kinds of time. Next.At is a time on the clock

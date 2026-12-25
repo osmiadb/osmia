@@ -506,7 +506,7 @@ func TestAnInstallForgetsTheStateOfTheGroups(t *testing.T) {
 		// mode of the executor, it would try the group again and keep its
 		// reason before the check below. The wait gives it the time to.
 		n.o.Executor.Pause(background.Autonomous)
-		_, err = n.installed(sh, v)
+		err = n.installed(sh, v)
 		err = errors.Join(err, v.Close())
 		if err != nil {
 			t.Fatal(err)

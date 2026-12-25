@@ -407,14 +407,14 @@ func TestDataShardHistoryWiringEndTermAndApplyOrder(t *testing.T) {
 		sh.applyMu.Unlock()
 		t.Fatal(err)
 	}
-	gone, err := n.installed(sh, v)
+	err = n.installed(sh, v)
 	sh.applyMu.Unlock()
 	vLSN := v.LSN()
 	if cerr := v.Close(); cerr != nil {
 		t.Fatal(cerr)
 	}
-	if err != nil || len(gone) != 0 {
-		t.Fatalf("installed Data Shard at LSN %d: err=%v gone=%d", vLSN, err, len(gone))
+	if err != nil {
+		t.Fatalf("installed Data Shard at LSN %d: %v", vLSN, err)
 	}
 	if got := sh.history.WatchFloor(); got != vLSN {
 		t.Fatalf("WatchFloor after snapshot install = %d, want %d", got, vLSN)

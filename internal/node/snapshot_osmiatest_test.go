@@ -3,7 +3,6 @@
 package node
 
 import (
-	"errors"
 	"testing"
 	"testing/synctest"
 
@@ -50,8 +49,7 @@ func TestAnInstallOnMetaResetsTheCatalogSyncAndTheConsumers(t *testing.T) {
 		}
 		defer w.Close()
 
-		gone, err := n.installed(n.meta, oldMeta)
-		if err = errors.Join(err, delivery.CloseDispatchers(gone)); err != nil {
+		if err := n.installed(n.meta, oldMeta); err != nil {
 			t.Fatal(err)
 		}
 		if n.syncer.HasDeltasFor(before, after) {

@@ -20,8 +20,8 @@ func Fault(FaultKind, string) bool { return false }
 // Stall does nothing in the release build.
 func Stall(FaultKind, string) {}
 
-// StallContext does nothing in the release build and returns nil.
-func StallContext(context.Context, FaultKind, string) error { return nil }
+// StallContext does nothing in the release build.
+func StallContext(context.Context, FaultKind, string) {}
 
 // Hold reports false in the release build.
 func Hold(FaultKind, string, func()) bool { return false }

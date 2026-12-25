@@ -334,6 +334,79 @@ func TestRunWatchStatsHandoffRetryAndReopen(t *testing.T) {
 		if len(stmts) != 1 || stmts[0].DurationUs == 0 || stmts[0].DurationUs >= uint64((10*time.Second).Microseconds()) {
 			t.Fatalf("DurationUs = %+v, want > 0 and < 10s", stmts)
 		}
+		tw := spy.allWatchPhase1Tenants()
+		if len(tw) != 1 || tw[0].ExecutionTimeUs == 0 || tw[0].ExecutionTimeUs >= uint64((10*time.Second).Microseconds()) {
+			t.Fatalf("WatchPhase1TenantSample = %+v, want 1 sample with 0 < ExecutionTimeUs < 10s", tw)
+		}
+	})
+
+	t.Run("stage1_catalog_changed_accounting", func(t *testing.T) {
+		e := newEnv(t, true)
+		spy := &spyStatsRecorder{}
+		p := e.startWithStats(t, &fixedClock{t0}, spy)
+		batch(t, p, step("CREATE TABLE gone (id INT64, PRIMARY KEY (id))"))
+		afterWM := queryWatermarkOf(t, p, tenant.Key{}, "SELECT id FROM gone")
+		batch(t, p, step("DROP TABLE gone"))
+
+		wreg := newFakeWatchRegistry(p)
+		p.router = newWatchRouterWrapper(p.router, wreg)
+
+		// (a) Valid watchable query on dropped table records 1 OK StatementSample,
+		// 1 WatchPhase1TenantSample with ScanBytes == 0, and leaks no inFlight entry.
+		spy.reset()
+		var frames []WatchFrame
+		err := RunWatch(t.Context(), p, nil, WatchRequest{
+			SQL:            "SELECT id FROM gone",
+			AfterWatermark: afterWM,
+			Cap:            internalcap.MintLoopbackQuery(),
+			CheckLiveAuth:  noopLiveAuth,
+			Send:           func(fr WatchFrame) error { frames = append(frames, fr); return nil },
+		})
+		if err != nil {
+			t.Fatalf("Stage-1 watchable dropped table RunWatch: %v", err)
+		}
+		if len(frames) != 1 || frames[0].State != WatchStateChanged {
+			t.Fatalf("frames = %+v, want single WATCH_STATE_CHANGED", frames)
+		}
+		stmts := spy.all()
+		if len(stmts) != 1 || stmts[0].GRPCCode != 0 || stmts[0].Reason.IsSome() {
+			t.Fatalf("Stage-1 OK statement_stats = %+v, want 1 OK sample", stmts)
+		}
+		tw := spy.allWatchPhase1Tenants()
+		if len(tw) != 1 || tw[0].Tenant != keyspace.NoTenant() || tw[0].ScanBytes != 0 {
+			t.Fatalf("Stage-1 OK WatchPhase1TenantSample = %+v, want 1 Global sample with ScanBytes == 0", tw)
+		}
+		if len(spy.allTenantQueries()) != 0 {
+			t.Fatalf("Stage-1 OK called RecordTenantQuery: %+v", spy.allTenantQueries())
+		}
+		if p.inFlight.Len() != 0 {
+			t.Fatalf("inFlight leaked %d entries after Stage-1 OK", p.inFlight.Len())
+		}
+
+		// (b) Raw non-watchable query on dropped table records 1 INVALID_REQUEST
+		// StatementSample and 0 WatchPhase1TenantSamples.
+		spy.reset()
+		err = RunWatch(t.Context(), p, nil, WatchRequest{
+			SQL:            "SELECT NOW() FROM gone",
+			AfterWatermark: afterWM,
+			Cap:            internalcap.MintLoopbackQuery(),
+			CheckLiveAuth:  noopLiveAuth,
+			Send:           func(WatchFrame) error { return nil },
+		})
+		wantReason(t, "Stage-1 raw non-watchable NOW()", err, reasons.InvalidRequest)
+		stmts = spy.all()
+		if len(stmts) != 1 || stmts[0].GRPCCode != uint32(connect.CodeInvalidArgument) || stmts[0].Reason != opt.Some(reasons.InvalidRequest.Reason()) {
+			t.Fatalf("Stage-1 non-watchable statement_stats = %+v, want 1 INVALID_REQUEST", stmts)
+		}
+		if len(spy.allWatchPhase1Tenants()) != 0 {
+			t.Fatalf("Stage-1 non-watchable emitted WatchPhase1TenantSample: %+v", spy.allWatchPhase1Tenants())
+		}
+		if len(spy.allTenantQueries()) != 0 {
+			t.Fatalf("Stage-1 non-watchable called RecordTenantQuery: %+v", spy.allTenantQueries())
+		}
+		if p.inFlight.Len() != 0 {
+			t.Fatalf("inFlight leaked %d entries after Stage-1 non-watchable", p.inFlight.Len())
+		}
 	})
 
 	t.Run("watch_errors_check_no_leak", func(t *testing.T) {

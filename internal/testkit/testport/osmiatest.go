@@ -552,18 +552,14 @@ func Stall(kind FaultKind, name string) {
 }
 
 // StallContext behaves like Stall but also unblocks promptly when ctx is
-// canceled, returning ctx.Err().
-func StallContext(ctx context.Context, kind FaultKind, name string) error {
+// canceled.
+func StallContext(ctx context.Context, kind FaultKind, name string) {
 	mustName(faultPorts[kind], "the "+string(kind)+" fault", name)
 	p := faultPoint{kind, name}
 	mu.Lock()
-	if !faults[p] || released {
+	if !faults[p] || released || ctx.Err() != nil {
 		mu.Unlock()
-		return ctx.Err()
-	}
-	if err := ctx.Err(); err != nil {
-		mu.Unlock()
-		return err
+		return
 	}
 	stop := context.AfterFunc(ctx, func() {
 		mu.Lock()
@@ -579,10 +575,8 @@ func StallContext(ctx context.Context, kind FaultKind, name string) error {
 	if passes[p] == pass {
 		stalled[p]--
 	}
-	err := ctx.Err()
 	mu.Unlock()
 	stop()
-	return err
 }
 
 // Hold is Stall for a waiter that must not wait, such as a step of a task of

@@ -565,10 +565,11 @@ func finishWatchPhase1On(ctx context.Context, p1c watchPhase1Ctx, params ParamMa
 					if snap.cp.Crossed {
 						runTx = exec.RecordedReadOnly(crossedRead{SingleView: q, tn: snap.cp.Filler}, rec)
 					}
+					if testport.Enabled {
+						testport.StallContext(ctx, testport.Clock, testport.WatchPhase1Hold)
+					}
 					if _, runErr = exec.StreamPage(runTx, st, snap.cp.Bound.Plan, values, sp.lead, p1c.page, watchDiscardRows{}); runErr == nil {
-						if surviving, runErr = resolveWatchTargets(q.Catalog(), snap.cp.Bound.Privileges); runErr == nil && testport.Enabled {
-							runErr = testport.StallContext(ctx, testport.Clock, testport.WatchPhase1Hold)
-						}
+						surviving, runErr = resolveWatchTargets(q.Catalog(), snap.cp.Bound.Privileges)
 					}
 				}
 			}

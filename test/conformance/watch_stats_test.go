@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -309,13 +310,18 @@ func TestWatchStatsTagInFlightKillQueryAndCompletedEvents(t *testing.T) {
 
 			// 4. Phase 1 KILL QUERY aborts stalled Watch promptly with QUERY_KILLED (changed=true).
 			ask(`{"op":"fault","kind":"clock","name":"` + faultWatchPhase1Hold + `","on":true}`)
+			killP1Ctx, cancelKillP1 := context.WithCancel(t.Context())
 			var killP1Out outcome
 			killP1Worker := testworkers.Start(1, func(int) error {
-				killP1Out = watchOutcome(t, admin, &osmiav1.WatchRequest{
+				killP1Out = watchOutcomeCtx(t, killP1Ctx, admin, &osmiav1.WatchRequest{
 					Tag: "ws.kill_p1",
 					Sql: "SELECT id FROM ws.g_items ORDER BY id",
 				})
 				return nil
+			})
+			t.Cleanup(func() {
+				cancelKillP1()
+				_ = killP1Worker.Wait()
 			})
 			ask(`{"op":"stalled","kind":"clock","name":"` + faultWatchPhase1Hold + `","count":1}`)
 			kp1Row := findQueryRow(t, monitor, func(r map[string]*osmiav1.Value) bool {

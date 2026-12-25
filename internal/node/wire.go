@@ -497,6 +497,7 @@ func (n *Node) server() sysview.Server {
 		TokenLastUsed:         n.tokenUsage.LastUsed,
 		StatementStatsStreams: n.stats.OpenStreams,
 		TenantStatsStreams:    func() ([]sysview.TenantStatsStream, error) { return openTenantStatsStreams(n) },
+		Watches:               activeWatches(n.watches, nodeID),
 		TokenIssuerStats: func() []sysview.TokenIssuerStat {
 			stats := n.jwks.Stats(nodeID)
 			out := make([]sysview.TokenIssuerStat, len(stats))

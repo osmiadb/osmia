@@ -33,13 +33,17 @@
 //     never dereferences a cleared writer state and HTTP/1.1 never touches a
 //     reused connection.
 //   - Stream.Evict records the first non-nil eviction error monotonically
-//     under mu, expires the stream read deadline immediately, arms a bounded
-//     future write deadline of EvictWriteGrace via armWriteDeadlineLocked
-//     when !request.done, cancels the stream context after releasing mu, and
-//     returns any joined deadline error. Stream.armWriteDeadlineLocked
-//     tightens writeDeadline if an earlier deadline is requested (for example
-//     Evict tightening a longer send timeout down to EvictWriteGrace) and
-//     never loosens an already-armed deadline or passes a past deadline.
+//     under mu, expires the stream read deadline immediately (skipping
+//     SetReadDeadline(past) on HTTP/1.1 for server-streaming *cloneState and
+//     *watchState streams so net/http's background read does not cancel the
+//     connection-level context and poison keep-alive connections), arms a
+//     bounded future write deadline of EvictWriteGrace via
+//     armWriteDeadlineLocked when !request.done, cancels the stream context
+//     after releasing mu, and returns any joined deadline error.
+//     Stream.armWriteDeadlineLocked tightens writeDeadline if an earlier
+//     deadline is requested (for example Evict tightening a longer send
+//     timeout down to EvictWriteGrace) and never loosens an already-armed
+//     deadline or passes a past deadline.
 //   - Handler wraps each request's ResponseWriter in flushErrWriter so errors
 //     returned by FlushError (such as HTTP/2 write timeouts) are preserved
 //     even when callers invoke http.Flusher.Flush or
@@ -129,6 +133,7 @@ func (refusedState) isRequestState() {}
 type streamKind interface {
 	isStreamKind()
 	stopErr(consumesDone, clonesDone, watchesDone bool) error
+	readsBodyAfterAttach() bool
 }
 
 type txState struct {
@@ -138,6 +143,7 @@ type txState struct {
 func (*txState) isRequestState()                {}
 func (*txState) isStreamKind()                  {}
 func (*txState) stopErr(bool, bool, bool) error { return nil }
+func (*txState) readsBodyAfterAttach() bool     { return true }
 
 type stopGroupState struct {
 	stream    *Stream
@@ -163,6 +169,7 @@ func (s *consumeState) stopErr(consumesDone, _, _ bool) error {
 	}
 	return nil
 }
+func (*consumeState) readsBodyAfterAttach() bool { return true }
 
 type cloneState struct {
 	stopGroupState
@@ -177,6 +184,7 @@ func (s *cloneState) stopErr(_, clonesDone, _ bool) error {
 	}
 	return nil
 }
+func (*cloneState) readsBodyAfterAttach() bool { return false }
 
 type watchState struct {
 	stopGroupState
@@ -191,6 +199,7 @@ func (s *watchState) stopErr(_, _, watchesDone bool) error {
 	}
 	return nil
 }
+func (*watchState) readsBodyAfterAttach() bool { return false }
 
 // Stream tracks one Transaction, Consume, Clone, or Watch stream for
 // deadline-backed eviction and monotonic error reporting. All fields are
@@ -237,11 +246,12 @@ func (s *Stream) armWriteDeadlineLocked(label string, grace time.Duration) error
 	return nil
 }
 
-// Evict records err monotonically if no eviction or stop error is already set,
-// expires the stream read deadline immediately (and schedules a future write
-// deadline of EvictWriteGrace while inside Send) if the HTTP handler has not
-// returned, cancels the stream context outside Conns.mu, and returns any
-// deadline error.
+// Evict records err monotonically if no eviction or stop error is already set.
+// If the HTTP handler has not returned, it expires the stream read deadline
+// immediately (except for HTTP/1.x Watch and Clone server-streaming streams,
+// whose unary request body is already read) and schedules a future write
+// deadline of EvictWriteGrace while inside Send. It then cancels the stream
+// context outside Conns.mu and returns any deadline error.
 func (s *Stream) Evict(err error) error {
 	if err == nil {
 		return nil
@@ -254,8 +264,10 @@ func (s *Stream) Evict(err error) error {
 	}
 	s.evictErr = err
 	if s.req != nil && !s.req.done {
-		if rerr := s.req.rc.SetReadDeadline(past); rerr != nil {
-			derr = errors.Join(derr, fmt.Errorf("evict the reads of a stream: %w", rerr))
+		if s.req.protoMajor >= 2 || s.kind.readsBodyAfterAttach() {
+			if rerr := s.req.rc.SetReadDeadline(past); rerr != nil {
+				derr = errors.Join(derr, fmt.Errorf("evict the reads of a stream: %w", rerr))
+			}
 		}
 		if werr := s.armWriteDeadlineLocked("evict the writes of a stream", EvictWriteGrace); werr != nil {
 			derr = errors.Join(derr, werr)
@@ -366,11 +378,12 @@ func isTimeoutError(err error) bool {
 // request is a request in progress.
 type request struct {
 	// cancel ends the context of the request.
-	cancel   context.CancelFunc
-	rc       *http.ResponseController
-	state    requestState
-	flushErr error
-	done     bool
+	cancel     context.CancelFunc
+	rc         *http.ResponseController
+	protoMajor int
+	state      requestState
+	flushErr   error
+	done       bool
 }
 
 type flushErrWriter struct {
@@ -450,7 +463,7 @@ func (cs *Conns) Handler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
-		req := &request{cancel: cancel, rc: http.NewResponseController(w)}
+		req := &request{cancel: cancel, rc: http.NewResponseController(w), protoMajor: r.ProtoMajor}
 		c, _ := ctx.Value(connKey{}).(net.Conn)
 		cs.add(c, req)
 		defer cs.remove(c, req)

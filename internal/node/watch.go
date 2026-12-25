@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node/internal/watchreg"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
 )
 
 type nodeWatchRegistry struct {
@@ -92,6 +93,63 @@ func (r nodeWatchRegistry) RecordEvent(shardID ids.ShardID, outcome queryprocess
 		r.n.watches.RecordEvent(shardID, watchreg.OutcomeHistoryOverflow{})
 	case queryprocessor.WatchOutcomeSnapshotRestored:
 		r.n.watches.RecordEvent(shardID, watchreg.OutcomeSnapshotRestored{})
+	}
+}
+
+func (r nodeWatchRegistry) Kill(id ids.WatchID) bool {
+	return r.n.watches.Kill(id)
+}
+
+func activeWatches(reg *watchreg.Registry, nodeID string) func() []sysview.WatchStat {
+	if reg == nil {
+		return nil
+	}
+	return func() []sysview.WatchStat {
+		snaps := reg.Snapshot(nodeID)
+		out := make([]sysview.WatchStat, len(snaps))
+		for i, sn := range snaps {
+			roleNames := make([]string, len(sn.RoleNames))
+			for j, r := range sn.RoleNames {
+				roleNames[j] = r.String()
+			}
+			var tokenName, issuerName, subject opt.Val[string]
+			if tn, ok := sn.TokenName.Get(); ok {
+				tokenName = opt.Some(tn.String())
+			}
+			if iss, ok := sn.TokenIssuerName.Get(); ok {
+				issuerName = opt.Some(iss.String())
+			}
+			if sub, ok := sn.Subject.Get(); ok {
+				subject = opt.Some(sub.CatalogText())
+			}
+			var qt opt.Val[sysview.QueryTenant]
+			if tk, ok := sn.Tenant.Get(); ok {
+				if tt, hasTT := sn.TenantType.Get(); hasTT {
+					qt = opt.Some(sysview.QueryTenant{
+						Key:      tk,
+						TypeName: tt.String(),
+					})
+				}
+			}
+			out[i] = sysview.WatchStat{
+				ID:                 sn.ID.UUID(),
+				NodeID:             sn.NodeID,
+				ShardID:            sn.ShardID,
+				Tenant:             qt,
+				Tag:                sn.Tag,
+				RoleNames:          roleNames,
+				TokenName:          tokenName,
+				TokenIssuerName:    issuerName,
+				Subject:            subject,
+				StartedAt:          sn.StartedAt,
+				Fingerprint:        sn.Fingerprint,
+				Statement:          sn.Statement,
+				StatementTruncated: sn.StatementTruncated,
+				ReadRecordBytes:    uint64(sn.ReadRecordBytes),
+				ReadsShared:        sn.ReadsShared,
+			}
+		}
+		return out
 	}
 }
 

@@ -167,6 +167,7 @@ func TestParsedInFull(t *testing.T) {
 		statements.ResumeBackground:       true,
 		statements.DropOutbox:             true,
 		statements.KillQuery:              true,
+		statements.KillWatch:              true,
 		statements.CreateRole:             true,
 		statements.DropRole:               true,
 		statements.Grant:                  true,

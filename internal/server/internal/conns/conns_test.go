@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1793,6 +1794,196 @@ func TestTakeFlushErrArmedWriteDeadlineAttribution(t *testing.T) {
 			}
 			if tc.wantExact && got.Error() != tc.flushErr.Error() {
 				t.Fatalf("TakeFlushErr() = %q, want single %q", got.Error(), tc.flushErr.Error())
+			}
+		})
+	}
+}
+
+func TestEvictServerStreamingPreservesHTTP1KeepAlive(t *testing.T) {
+	cases := []struct {
+		name   string
+		attach func(cs *Conns, ctx context.Context, stop error) (context.Context, *Stream, <-chan struct{}, error)
+	}{
+		{"watch", (*Conns).AttachWatch},
+		{"clone", (*Conns).AttachClone},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cs := New(testNow)
+				var connCount atomic.Int32
+				evictCause := errors.New("evicted")
+				started := make(chan *Stream, 1)
+				release := make(chan struct{})
+				closeRelease := sync.OnceFunc(func() { close(release) })
+				mux := http.NewServeMux()
+				mux.HandleFunc("POST /stream", func(w http.ResponseWriter, r *http.Request) {
+					stCtx, st, _, derr := tc.attach(cs, r.Context(), errors.New("stop"))
+					if derr != nil {
+						t.Errorf("attach: %v", derr)
+						return
+					}
+					defer st.Cancel(nil)
+					if _, err := io.WriteString(w, "watching\n"); err != nil {
+						t.Errorf("write initial frame: %v", err)
+						return
+					}
+					if err := http.NewResponseController(w).Flush(); err != nil {
+						t.Errorf("flush initial frame: %v", err)
+						return
+					}
+					started <- st
+					<-stCtx.Done()
+					// Hold the handler open until the test waits for net/http's
+					// background read to observe any expired read deadline.
+					<-release
+					if !errors.Is(context.Cause(stCtx), evictCause) {
+						t.Errorf("stream cause = %v, want %v", context.Cause(stCtx), evictCause)
+					}
+					if _, err := io.WriteString(w, "done\n"); err != nil {
+						t.Errorf("write final frame: %v", err)
+					}
+				})
+				mux.HandleFunc("GET /check", func(w http.ResponseWriter, r *http.Request) {
+					if err := r.Context().Err(); err != nil {
+						http.Error(w, err.Error(), http.StatusInternalServerError)
+						return
+					}
+					if _, err := io.WriteString(w, "ok"); err != nil {
+						t.Errorf("write check response: %v", err)
+					}
+				})
+
+				var h1 http.Protocols
+				h1.SetHTTP1(true)
+				hs := &http.Server{
+					Handler:     cs.Handler(mux),
+					Protocols:   &h1,
+					ConnContext: cs.ConnContext,
+					ConnState: func(c net.Conn, s http.ConnState) {
+						cs.ConnState(c, s)
+						if s == http.StateNew {
+							connCount.Add(1)
+						}
+					},
+				}
+				ln := pipelistener.New()
+				tr := &http.Transport{
+					Protocols:   &h1,
+					DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.Dial(ctx) },
+				}
+				defer tr.CloseIdleConnections()
+
+				var wg sync.WaitGroup
+				defer wg.Wait()
+				served := make(chan error, 1)
+				wg.Go(func() { served <- hs.Serve(ln) })
+				defer func() {
+					if err := hs.Close(); err != nil {
+						t.Errorf("close server: %v", err)
+					}
+					if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+						t.Errorf("Serve = %v, want ErrServerClosed", err)
+					}
+				}()
+				defer closeRelease()
+
+				streamRes := make(chan connsResult, 1)
+				wg.Go(func() {
+					req, err := http.NewRequest(http.MethodPost, "http://pipe/stream", http.NoBody)
+					if err != nil {
+						streamRes <- connsResult{err: err}
+						return
+					}
+					res, err := tr.RoundTrip(req)
+					if err != nil {
+						streamRes <- connsResult{err: err}
+						return
+					}
+					defer func() { _ = res.Body.Close() }()
+					body, err := io.ReadAll(res.Body)
+					if err == nil && res.StatusCode != http.StatusOK {
+						err = errors.New(res.Status)
+					}
+					streamRes <- connsResult{body: string(body), err: err}
+				})
+
+				st := <-started
+				synctest.Wait()
+				if err := st.Evict(evictCause); err != nil {
+					t.Fatalf("Evict: %v", err)
+				}
+				synctest.Wait()
+				closeRelease()
+
+				gotStream := <-streamRes
+				if gotStream.err != nil || gotStream.body != "watching\ndone\n" {
+					t.Fatalf("stream result = (%q, %v), want (%q, nil)", gotStream.body, gotStream.err, "watching\ndone\n")
+				}
+
+				checkRes := make(chan connsResult, 1)
+				wg.Go(func() { connsGet(tr, "/check", checkRes) })
+				gotCheck := <-checkRes
+				if gotCheck.err != nil || gotCheck.body != "ok" {
+					t.Fatalf("follow-up HTTP/1.1 keep-alive GET /check = (%q, %v), want (%q, nil)", gotCheck.body, gotCheck.err, "ok")
+				}
+				if got := connCount.Load(); got != 1 {
+					t.Fatalf("accepted connections = %d, want 1 (follow-up request must reuse keep-alive conn)", got)
+				}
+			})
+		})
+	}
+}
+
+func TestEvictReadDeadlineByKindAndProtoMajor(t *testing.T) {
+	cases := []struct {
+		name       string
+		protoMajor int
+		attach     func(cs *Conns, ctx context.Context) *Stream
+		wantReads  int
+	}{
+		{"tx_http1", 1, func(cs *Conns, ctx context.Context) *Stream { _, st := cs.AttachTx(ctx); return st }, 1},
+		{"tx_http2", 2, func(cs *Conns, ctx context.Context) *Stream { _, st := cs.AttachTx(ctx); return st }, 1},
+		{"consume_http1", 1, func(cs *Conns, ctx context.Context) *Stream {
+			_, st, _, _ := cs.AttachConsume(ctx, errors.New("stop"))
+			return st
+		}, 1},
+		{"consume_http2", 2, func(cs *Conns, ctx context.Context) *Stream {
+			_, st, _, _ := cs.AttachConsume(ctx, errors.New("stop"))
+			return st
+		}, 1},
+		{"clone_http1", 1, func(cs *Conns, ctx context.Context) *Stream {
+			_, st, _, _ := cs.AttachClone(ctx, errors.New("stop"))
+			return st
+		}, 0},
+		{"clone_http2", 2, func(cs *Conns, ctx context.Context) *Stream {
+			_, st, _, _ := cs.AttachClone(ctx, errors.New("stop"))
+			return st
+		}, 1},
+		{"watch_http1", 1, func(cs *Conns, ctx context.Context) *Stream {
+			_, st, _, _ := cs.AttachWatch(ctx, errors.New("stop"))
+			return st
+		}, 0},
+		{"watch_http2", 2, func(cs *Conns, ctx context.Context) *Stream {
+			_, st, _, _ := cs.AttachWatch(ctx, errors.New("stop"))
+			return st
+		}, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := New(testNow)
+			fw := &failingDeadlineWriter{header: http.Header{}}
+			req := httptestRequest(t)
+			req.ProtoMajor = tc.protoMajor
+			cs.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				st := tc.attach(cs, r.Context())
+				defer st.Cancel(nil)
+				if err := st.Evict(errors.New("evicted")); err != nil {
+					t.Errorf("Evict: %v", err)
+				}
+			})).ServeHTTP(fw, req)
+			if fw.reads != tc.wantReads {
+				t.Fatalf("SetReadDeadline calls = %d, want %d", fw.reads, tc.wantReads)
 			}
 		})
 	}

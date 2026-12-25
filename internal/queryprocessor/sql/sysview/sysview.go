@@ -206,6 +206,10 @@ type Server struct {
 	// system.queries, already ordered by (started_at, id). It is nil when no
 	// registry is attached.
 	Queries func() []QueryStat
+	// Watches returns the node-local waiting Watch streams for system.watches,
+	// already ordered by (started_at, id). It is nil when no registry is
+	// attached.
+	Watches func() []WatchStat
 	// StatementStatsStreams opens ordered per-shard streams of visible
 	// statement_stats (0x07) entries merged with unsaved leader deltas. It is
 	// nil when statement statistics collection is disabled.
@@ -239,6 +243,25 @@ type QueryStat struct {
 	State              string
 	Statement          opt.Val[string]
 	StatementTruncated bool
+}
+
+// WatchStat is one node-local waiting Watch row for system.watches.
+type WatchStat struct {
+	ID                 uuid.UUID
+	NodeID             string
+	ShardID            ids.ShardID
+	Tenant             opt.Val[QueryTenant]
+	Tag                opt.Val[ids.Tag]
+	RoleNames          []string
+	TokenName          opt.Val[string]
+	TokenIssuerName    opt.Val[string]
+	Subject            opt.Val[string]
+	StartedAt          time.Time
+	Fingerprint        string
+	Statement          string
+	StatementTruncated bool
+	ReadRecordBytes    uint64
+	ReadsShared        bool
 }
 
 // TokenIssuerStat is one node-local JWKS fetch status row for
@@ -390,7 +413,7 @@ func (handlers) Queries(systemviews.View) systemviews.Reader[*Context, systemvie
 }
 
 func (handlers) Watches(systemviews.View) systemviews.Reader[*Context, systemviews.WatchesRow[types.Value]] {
-	return nil
+	return readWatches
 }
 
 func (handlers) StatementStats(systemviews.View) systemviews.Reader[*Context, systemviews.StatementStatsRow[types.Value]] {

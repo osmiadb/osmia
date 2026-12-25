@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"time"
+	"uuid"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -82,6 +83,13 @@ type ControlResult struct {
 // events that it discarded, and Changed true when it discarded any. It
 // checks no fence of the tenant, and runs while the outbox is paused.
 //
+// KILL QUERY and KILL WATCH check that the caller holds the unbound admin
+// role before evaluating the ID expression. When nothing was stopped, they
+// return Changed false and emit no audit line. When they stop a query or
+// watch, they return Changed true, Count 0, and emit one audit line naming
+// the stopped ID. KILL WATCH fails with UNIMPLEMENTED when the router has no
+// watch registry.
+//
 // Each other statement of the class fails with UNIMPLEMENTED.
 func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, cap auth.ControlCap) (ControlResult, error) {
 	if err := cap.Check(); err != nil {
@@ -123,6 +131,8 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 		action = controlDropOutbox{}
 	case *syntax.KillQuery:
 		action = controlKillQuery{id: s.ID}
+	case *syntax.KillWatch:
+		action = controlKillWatch{id: s.ID}
 	case *syntax.PauseTarget:
 		if s.Object != syntax.ControlConsumer && s.Object != syntax.ControlQueue && s.Object != syntax.ControlSchedule {
 			return ControlResult{}, dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not run %s", dberr.IdentOf(parsed.Statement.Kind())))
@@ -168,23 +178,7 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 			return controlOutcome{res: res, err: err}
 		},
 		KillQuery: func(k controlKillQuery) controlOutcome {
-			roles, err := meta.auth.controlAdmin(func() (catalog.AuthSnapshot, error) {
-				return meta.auth.liveSnapshot(ctx)
-			}, cap, "KILL QUERY requires the admin role")
-			if err != nil {
-				return controlOutcome{err: err}
-			}
-			bound, paramTable, err := bind.BindKillUUID(parsed, k.id, "KILL QUERY")
-			if err != nil {
-				return controlOutcome{err: err}
-			}
-			values, err := namedParams(params, paramTable)
-			if err != nil {
-				return controlOutcome{err: err}
-			}
-			req := newRequest(ctx, tenant.Key{})
-			env := &bind.Env{Params: values, Now: meta.now().Truncate(time.Microsecond), IDs: meta.lead, Work: req.Transaction(nil).Statement()}
-			u, err := bind.KillUUIDValue(bound, env, "KILL QUERY")
+			u, principal, auditRoles, err := controlKillUUID(meta, ctx, parsed, params, cap, k.id, "KILL QUERY", "KILL QUERY requires the admin role")
 			if err != nil {
 				return controlOutcome{err: err}
 			}
@@ -193,8 +187,6 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 				return controlOutcome{}
 			}
 			auditCtx := context.WithoutCancel(ctx)
-			principal := cap.Principal()
-			auditRoles := slices.Clone(roles)
 			shape := dberr.Sprintf("%s", dberr.IdentOf(syntax.StatementShape(parsed)))
 			onWin := func() {
 				if testport.Enabled {
@@ -208,6 +200,30 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, ca
 			changed, err := meta.inFlight.Kill(ctx, qid, onWin)
 			if err != nil {
 				return controlOutcome{err: err}
+			}
+			return controlOutcome{res: ControlResult{Changed: changed}}
+		},
+		KillWatch: func(k controlKillWatch) controlOutcome {
+			u, principal, auditRoles, err := controlKillUUID(meta, ctx, parsed, params, cap, k.id, "KILL WATCH", "KILL WATCH requires the admin role")
+			if err != nil {
+				return controlOutcome{err: err}
+			}
+			wid, err := ids.WatchIDFromBytes(u[:])
+			if err != nil {
+				return controlOutcome{}
+			}
+			wreg, ok := meta.router.Watches()
+			if !ok {
+				return controlOutcome{err: dberr.New(reasons.Unimplemented, "this server runs KILL WATCH only with the shards of a node")}
+			}
+			changed := wreg.Kill(wid)
+			if changed {
+				auditCtx := context.WithoutCancel(ctx)
+				shape := dberr.Sprintf("%s", dberr.IdentOf(syntax.StatementShape(parsed)))
+				emitAuditLines(auditCtx, meta.logger, principal, auditRoles, []interactive.AuditEntry{{
+					Statement: shape,
+					WatchID:   opt.Some(wid),
+				}})
 			}
 			return controlOutcome{res: ControlResult{Changed: changed}}
 		},
@@ -235,6 +251,9 @@ type controlDropOutbox struct{}
 type controlKillQuery struct {
 	id syntax.Expr
 }
+type controlKillWatch struct {
+	id syntax.Expr
+}
 type controlPauseTarget struct {
 	object syntax.ControlObject
 	name   *syntax.ObjectName
@@ -250,6 +269,7 @@ func (controlPauseBackground) controlAction()  {}
 func (controlResumeBackground) controlAction() {}
 func (controlDropOutbox) controlAction()       {}
 func (controlKillQuery) controlAction()        {}
+func (controlKillWatch) controlAction()        {}
 func (controlPauseTarget) controlAction()      {}
 func (controlResumeTarget) controlAction()     {}
 
@@ -263,6 +283,7 @@ type ControlActionCases[R any] struct {
 	ResumeBackground func(controlResumeBackground) R
 	DropOutbox       func(controlDropOutbox) R
 	KillQuery        func(controlKillQuery) R
+	KillWatch        func(controlKillWatch) R
 	PauseTarget      func(controlPauseTarget) R
 	ResumeTarget     func(controlResumeTarget) R
 }
@@ -282,6 +303,8 @@ func MatchControl[R any](a ControlAction, c ControlActionCases[R]) R {
 		return c.DropOutbox(v)
 	case controlKillQuery:
 		return c.KillQuery(v)
+	case controlKillWatch:
+		return c.KillWatch(v)
 	case controlPauseTarget:
 		return c.PauseTarget(v)
 	case controlResumeTarget:
@@ -299,9 +322,34 @@ func controlDiskFullClass(a ControlAction) bind.DiskFullClass {
 		ResumeBackground: func(controlResumeBackground) bind.DiskFullClass { return bind.DiskFullRejectClient },
 		DropOutbox:       func(controlDropOutbox) bind.DiskFullClass { return bind.DiskFullAdmitClient },
 		KillQuery:        func(controlKillQuery) bind.DiskFullClass { return bind.DiskFullAdmitClient },
+		KillWatch:        func(controlKillWatch) bind.DiskFullClass { return bind.DiskFullAdmitClient },
 		PauseTarget:      func(controlPauseTarget) bind.DiskFullClass { return bind.DiskFullAdmitClient },
 		ResumeTarget:     func(controlResumeTarget) bind.DiskFullClass { return bind.DiskFullRejectClient },
 	})
+}
+
+func controlKillUUID(meta *Processor, ctx context.Context, parsed *syntax.Parsed, params ParamMap, cap auth.ControlCap, idExpr syntax.Expr, what, adminMsg dberr.ConstMsg) (uuid.UUID, authz.Principal, []authz.RoleName, error) {
+	roles, err := meta.auth.controlAdmin(func() (catalog.AuthSnapshot, error) {
+		return meta.auth.liveSnapshot(ctx)
+	}, cap, adminMsg)
+	if err != nil {
+		return uuid.UUID{}, authz.Principal{}, nil, err
+	}
+	bound, paramTable, err := bind.BindKillUUID(parsed, idExpr, what)
+	if err != nil {
+		return uuid.UUID{}, authz.Principal{}, nil, err
+	}
+	values, err := namedParams(params, paramTable)
+	if err != nil {
+		return uuid.UUID{}, authz.Principal{}, nil, err
+	}
+	req := newRequest(ctx, tenant.Key{})
+	env := &bind.Env{Params: values, Now: meta.now().Truncate(time.Microsecond), IDs: meta.lead, Work: req.Transaction(nil).Statement()}
+	u, err := bind.KillUUIDValue(bound, env, what)
+	if err != nil {
+		return uuid.UUID{}, authz.Principal{}, nil, err
+	}
+	return u, cap.Principal(), slices.Clone(roles), nil
 }
 
 func controlDiskFullPolicy(class bind.DiskFullClass) commitrequest.DiskFullPolicy {

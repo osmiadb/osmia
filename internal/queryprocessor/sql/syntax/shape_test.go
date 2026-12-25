@@ -221,6 +221,12 @@ func TestStatementShapeRedactsLiteralsAndTruncatesUTF8(t *testing.T) {
 			want:      "EXTEND ON billing.worker DELIVERY ?",
 			forbidden: []string{"receipt-secret-value"},
 		},
+		{
+			name:      "kill_watch_normalizes_and_redacts_literal",
+			sql:       "kill watch '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091';",
+			want:      "KILL WATCH ?",
+			forbidden: []string{"0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := Parse(tc.sql)

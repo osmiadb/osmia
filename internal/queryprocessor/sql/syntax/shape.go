@@ -81,7 +81,7 @@ var contextualKeywords = map[string]bool{
 	"TENANT": true, "TERM": true, "TIME": true, "TIMESTAMP": true,
 	"TOKEN": true, "TRIGGER": true, "TRUNCATE": true, "TTL": true,
 	"TYPE": true, "UNFENCE": true, "UPDATE": true, "VALUES": true,
-	"ZONE": true,
+	"WATCH": true, "ZONE": true,
 }
 
 type shapeInfo struct {

@@ -144,6 +144,7 @@ type WatchRegistry interface {
 	CheckLocalHistory(shardID ids.ShardID, baseLSN logentry.LSN, reads []commitrequest.Range) WatchHistoryResult
 	CheckRefHistory(baseRefLSN logentry.LSN, reads []commitrequest.Range) WatchHistoryResult
 	RecordEvent(shardID ids.ShardID, outcome WatchOutcome)
+	Kill(id ids.WatchID) bool
 }
 
 // WatchSurvivingTargets holds the object IDs (and any non-schema-scoped

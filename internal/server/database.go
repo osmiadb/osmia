@@ -658,6 +658,12 @@ func fitResponse(res proto.Message) error {
 	return nil
 }
 
+// unbuilt returns the UNIMPLEMENTED error of the field field of the message
+// message of osmia.v1, whose feature the server does not build.
+func unbuilt(field, message dberr.ConstMsg) error {
+	return dberr.NewMsg(reasons.Unimplemented, dberr.Sprintf("this server does not build the field %s of %s", dberr.Const(field), dberr.Const(message)))
+}
+
 // requestTenant returns the tenant in the field tenant of a request of the
 // message message, such as ExecuteTxRequest: the zero Key when the request
 // omits it, or sets neither its type nor its id. l finds the tenant type in

@@ -2,6 +2,7 @@ package txmodel
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -246,6 +247,71 @@ func TestChunkWritesStayInTheCursorRange(t *testing.T) {
 		// The next chunk keeps the bits of the previous one.
 		s.apply(shardmap.GlobalID, first...)
 		requireClean(t, s.check(shardmap.GlobalID, append(entries([]int{2}, 0, 1, 2), s.done(3))...))
+	})
+}
+
+func TestSharedIndexChunkRowRewrites(t *testing.T) {
+	base := chunkBase()
+	base.Shared = true
+	s := newChunkScene(t, base, catalog.StartAddIndex{Column: 2, KeyVersion: catalog.NewEntryKeyVersion}, intRows(5, 5, 5)...)
+	ix := s.def.Indexes[0].ID
+	spec, err := codec.BitmapIndexByID(s.def, ix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := spec.Encode([]types.Value{types.Int64Value(1), types.Int64Value(5)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// rewrite returns the write that gives the row id the row ID id.
+	rewrite := func(id int64) logentry.TablePut {
+		put := s.row(types.Int64Value(id), types.Int64Value(5))
+		put.Value = codec.PrependRowID(put.Value, ids.RowID(id))
+		return put
+	}
+
+	// The chunk backfills the rows 1 and 2.
+	var chunk []logentry.Mutation
+	var bm bitmap.Chunk
+	for i := range 2 {
+		id := ids.RowID(i + 1)
+		bm.Set(tablekey.BitmapChunkOffset(id))
+		_, _, pk, err := tablekey.DecodeTableRowPrefix(s.rks[i], 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mk, err := tablekey.RowIdMapKey(chunkTableID, keyspace.NoTenant(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rev, err := tablekey.BitmapReverseKey(chunkTableID, ix, keyspace.NoTenant(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunk = append(chunk, rewrite(int64(i+1)),
+			logentry.TablePut{Key: mk, Value: pk},
+			logentry.TablePut{Key: rev, Value: enc.RevVal})
+	}
+	fwd, err := tablekey.BitmapForwardKeyEncoded(chunkTableID, ix, keyspace.NoTenant(), enc.FwdVals[0], tablekey.BitmapChunkID(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk = append(chunk, logentry.TablePut{Key: fwd, Value: bm.Encode()}, s.after(1, 2))
+	requireClean(t, s.check(shardmap.GlobalID, chunk...))
+
+	requireViolation := func(t *testing.T, extra logentry.TablePut, format string) {
+		t.Helper()
+		got := s.check(shardmap.GlobalID, append(slices.Clone(chunk), extra)...)
+		want := []string{fmt.Sprintf(format, chunkTableID, extra.Key)}
+		if !slices.Equal(got, want) {
+			t.Fatalf("violations = %q, want %q", got, want)
+		}
+	}
+	t.Run("existing row outside the cursor range", func(t *testing.T) {
+		requireViolation(t, rewrite(3), "TX-2: index backfill chunk on table %d rewrites row %x outside its cursor range")
+	})
+	t.Run("non-existent row", func(t *testing.T) {
+		requireViolation(t, rewrite(4), "TX-2: index backfill chunk on SHARED table %d inserts non-existent row %x")
 	})
 }
 

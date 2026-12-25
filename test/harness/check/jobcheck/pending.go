@@ -67,10 +67,6 @@ func (p PendingExceptions) HasColumn(id catalog.ColumnID) bool {
 	return ok
 }
 
-// AllowZeroRowIDs reports whether un-backfilled SHARED rows may still carry
-// row ID 0 because every index on the table is pending backfill.
-func (p PendingExceptions) AllowZeroRowIDs() bool { return p.allowZeroRowIDs }
-
 // MayLackIndex reports whether row rawKey on shard may legally omit entries of
 // pending index id. Only the 0x27 cursor tells whether the backfill reached the
 // row: a SHARED row can have a row ID from another index of the table.

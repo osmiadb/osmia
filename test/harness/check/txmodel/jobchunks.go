@@ -458,13 +458,13 @@ func checkIndexBackfillChunk(m *Model, tbl *catalog.Table, indexID ids.IndexID, 
 			add("TX-2", "index backfill chunk on non-SHARED table %d rewrites row %x", tbl.ID, []byte(rk))
 			continue
 		}
-		if _, inRange := slices.BinarySearch(eligible, rk); !inRange {
-			add("TX-2", "index backfill chunk on table %d rewrites row %x outside its cursor range", tbl.ID, []byte(rk))
-			continue
-		}
 		oldRow, existed := m.rows[tbl.ID][rk]
 		if !existed {
 			add("TX-2", "index backfill chunk on SHARED table %d inserts non-existent row %x", tbl.ID, []byte(rk))
+			continue
+		}
+		if _, inRange := slices.BinarySearch(eligible, rk); !inRange {
+			add("TX-2", "index backfill chunk on table %d rewrites row %x outside its cursor range", tbl.ID, []byte(rk))
 			continue
 		}
 		if oldRow.RowID != 0 {

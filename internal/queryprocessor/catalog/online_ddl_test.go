@@ -113,7 +113,7 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 			t.Fatal("SetPendingDDLPaused allowed StopSeq overflow past MaxUint64")
 		}
 
-		if _, _, err := FinalizeOnlineDDL(started, jid, nil, opt.None[types.NominalTarget]()); err == nil {
+		if _, _, err := FinalizeOnlineDDL(started, jid, nil); err == nil {
 			t.Fatal("FinalizeOnlineDDL allowed finalizing directly from DELETE_ONLY")
 		}
 		writeOnly, err := PromoteToWriteOnly(started, jid)
@@ -133,7 +133,7 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 			t.Fatalf("AbortOnlineDDL = (pending=%d, indexes=%d, max=%d), want (0, 0, %d)", len(aborted.PendingDDL), len(aborted.Indexes), aborted.MaxIndexID, writeOnly.MaxIndexID)
 		}
 
-		finalized, _, err := FinalizeOnlineDDL(writeOnly, jid, nil, opt.None[types.NominalTarget]())
+		finalized, _, err := FinalizeOnlineDDL(writeOnly, jid, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -189,7 +189,7 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 			t.Fatalf("AbortOnlineDDL lowered MaxConstraintID or kept unique: %+v", aborted)
 		}
 
-		finalized, _, err := FinalizeOnlineDDL(writeOnly, jid, nil, opt.None[types.NominalTarget]())
+		finalized, _, err := FinalizeOnlineDDL(writeOnly, jid, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -229,7 +229,7 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 			t.Fatalf("AbortOnlineDDL lowered MaxConstraintID or kept check: %+v", aborted)
 		}
 
-		finalized, _, err := FinalizeOnlineDDL(started, jid, nil, opt.None[types.NominalTarget]())
+		finalized, _, err := FinalizeOnlineDDL(started, jid, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -272,7 +272,7 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 			t.Fatal("AbortOnlineDDL mutated peer input")
 		}
 
-		finalized, peersAfterFin, err := FinalizeOnlineDDL(started, jid, []Descriptor{parentWithIn}, opt.None[types.NominalTarget]())
+		finalized, peersAfterFin, err := FinalizeOnlineDDL(started, jid, []Descriptor{parentWithIn})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -292,7 +292,7 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 		}
 		roundTripTable(t, started)
 
-		eff, err := WriteColumnType(started, 5, opt.None[types.NominalTarget]())
+		eff, err := WriteColumnType(started, 5)
 		if err != nil || eff.Nullable() {
 			t.Fatalf("WriteColumnType = (%s, %v), want non-null", eff, err)
 		}
@@ -306,7 +306,7 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 		if !aborted.Columns[4].Type.Nullable() {
 			t.Fatal("AbortOnlineDDL changed column nullability")
 		}
-		finalized, _, err := FinalizeOnlineDDL(started, jid, nil, opt.None[types.NominalTarget]())
+		finalized, _, err := FinalizeOnlineDDL(started, jid, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -323,20 +323,7 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 		}
 		roundTripTable(t, started)
 
-		if _, err := WriteColumnType(started, 5, opt.None[types.NominalTarget]()); err != nil {
-			t.Fatalf("WriteColumnType with self-contained target = %v, want nil", err)
-		}
-		wrong := tt
-		wrong.ID = 999
-		if _, err := WriteColumnType(started, 5, opt.Some(wrong)); err == nil {
-			t.Fatal("WriteColumnType must fail with mismatched NominalTarget")
-		}
-		wrongName := tt
-		wrongName.Name = "other"
-		if _, err := WriteColumnType(started, 5, opt.Some(wrongName)); err == nil {
-			t.Fatal("WriteColumnType must fail with mismatched NominalTarget name")
-		}
-		eff, err := WriteColumnType(started, 5, opt.Some(tt))
+		eff, err := WriteColumnType(started, 5)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -352,10 +339,7 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 			t.Fatalf("AbortOnlineDDL changed type to %s", aborted.Columns[4].Type)
 		}
 
-		if _, _, err := FinalizeOnlineDDL(started, jid, nil, opt.None[types.NominalTarget]()); err != nil {
-			t.Fatalf("FinalizeOnlineDDL with self-contained target = %v, want nil", err)
-		}
-		finalized, _, err := FinalizeOnlineDDL(started, jid, nil, opt.Some(tt))
+		finalized, _, err := FinalizeOnlineDDL(started, jid, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -374,11 +358,11 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		roundTripTable(t, forbid)
-		wt, err := WriteColumnType(forbid, 5, opt.None[types.NominalTarget]())
+		wt, err := WriteColumnType(forbid, 5)
 		if err != nil || wt.Nullable() || wt.Kind() != types.Nominal || wt.NominalTarget() != tt {
 			t.Fatalf("forbid WriteColumnType = (%s, %v), want non-null public.ws_id", wt, err)
 		}
-		finForbid, _, err := FinalizeOnlineDDL(forbid, jid, nil, opt.None[types.NominalTarget]())
+		finForbid, _, err := FinalizeOnlineDDL(forbid, jid, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -393,11 +377,11 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		roundTripTable(t, allow)
-		wtAllow, err := WriteColumnType(allow, 2, opt.None[types.NominalTarget]())
+		wtAllow, err := WriteColumnType(allow, 2)
 		if err != nil || wtAllow.Nullable() || wtAllow.Kind() != types.Nominal || wtAllow.NominalTarget() != tt {
 			t.Fatalf("allow WriteColumnType = (%s, %v), want non-null public.ws_id during WRITE_ONLY", wtAllow, err)
 		}
-		finAllow, _, err := FinalizeOnlineDDL(allow, jid, nil, opt.None[types.NominalTarget]())
+		finAllow, _, err := FinalizeOnlineDDL(allow, jid, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -440,7 +424,7 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 			t.Fatalf("AbortOnlineDDL lowered MaxColumnID or kept column: %+v", aborted)
 		}
 
-		finalized, _, err := FinalizeOnlineDDL(writeOnly, jid, nil, opt.None[types.NominalTarget]())
+		finalized, _, err := FinalizeOnlineDDL(writeOnly, jid, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -494,7 +478,7 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 			t.Fatalf("AbortOnlineDDL = %+v, want old index %d kept and MaxIndexID %d", aborted.Indexes, oldID, writeOnly.MaxIndexID)
 		}
 
-		finalized, _, err := FinalizeOnlineDDL(writeOnly, jid, nil, opt.None[types.NominalTarget]())
+		finalized, _, err := FinalizeOnlineDDL(writeOnly, jid, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -559,7 +543,7 @@ func TestPendingDDLAllVariantsRoundTripAndLifecycle(t *testing.T) {
 			t.Fatalf("AbortOnlineDDL = %+v, want old unique %d and MaxConstraintID %d", aborted.Uniques, oldUID, writeOnly.MaxConstraintID)
 		}
 
-		finalized, updatedPeers, err := FinalizeOnlineDDL(writeOnly, jid, []Descriptor{child, untouched}, opt.None[types.NominalTarget]())
+		finalized, updatedPeers, err := FinalizeOnlineDDL(writeOnly, jid, []Descriptor{child, untouched})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1028,7 +1012,7 @@ func TestPendingDDLDecodeRejectsInvalidWireShapes(t *testing.T) {
 		Target:     RebuildUniqueTarget{ConstraintID: swappedShadowID},
 		KeyVersion: KeyVersion1,
 	}}
-	if _, _, err := FinalizeOnlineDDL(swapped, jid, nil, opt.None[types.NominalTarget]()); err == nil {
+	if _, _, err := FinalizeOnlineDDL(swapped, jid, nil); err == nil {
 		t.Fatal("FinalizeOnlineDDL accepted shadow unique with swapped composite columns")
 	}
 }
@@ -1066,7 +1050,7 @@ func TestOnlineDDLPeerCompletenessAndEventPeers(t *testing.T) {
 			{"nil peer element", []Descriptor{nil}},
 		}
 		for _, tc := range badCases {
-			if _, _, err := FinalizeOnlineDDL(started, jid, tc.peers, opt.None[types.NominalTarget]()); err == nil {
+			if _, _, err := FinalizeOnlineDDL(started, jid, tc.peers); err == nil {
 				t.Errorf("FinalizeOnlineDDL(%s) succeeded, want error", tc.name)
 			}
 			if _, _, err := AbortOnlineDDL(started, jid, tc.peers); err == nil {
@@ -1095,7 +1079,7 @@ func TestOnlineDDLPeerCompletenessAndEventPeers(t *testing.T) {
 		if len(aborted.Links) != 0 || len(aborted.IncomingTableLinks) != 0 || len(peersAfterAbort) != 0 {
 			t.Fatalf("AbortOnlineDDL self-link = (links=%d, incoming=%d, peers=%d), want all 0", len(aborted.Links), len(aborted.IncomingTableLinks), len(peersAfterAbort))
 		}
-		finalized, peersAfterFin, err := FinalizeOnlineDDL(started, jid, nil, opt.None[types.NominalTarget]())
+		finalized, peersAfterFin, err := FinalizeOnlineDDL(started, jid, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1201,12 +1185,12 @@ func TestOnlineDDLPeerCompletenessAndEventPeers(t *testing.T) {
 			{"kind mismatch", []Descriptor{wrongKindStream, childStream, childQueue}},
 			{"child missing link", []Descriptor{childTbl, childStream, childQueueNoLink}},
 		} {
-			if _, _, err := FinalizeOnlineDDL(writeOnly, jid, tc.peers, opt.None[types.NominalTarget]()); err == nil {
+			if _, _, err := FinalizeOnlineDDL(writeOnly, jid, tc.peers); err == nil {
 				t.Errorf("FinalizeOnlineDDL(%s) succeeded, want error", tc.name)
 			}
 		}
 
-		finalized, updated, err := FinalizeOnlineDDL(writeOnly, jid, []Descriptor{childTbl, childStream, childQueue}, opt.None[types.NominalTarget]())
+		finalized, updated, err := FinalizeOnlineDDL(writeOnly, jid, []Descriptor{childTbl, childStream, childQueue})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1266,11 +1250,11 @@ func TestSetColumnTenantTypeRejectsNominalAndTenantColumns(t *testing.T) {
 			t.Fatalf("col %d BeginOnlineDDL failed: %v", colID, err)
 		}
 		roundTripTable(t, started)
-		eff, err := WriteColumnType(started, colID, opt.Some(dstTT))
+		eff, err := WriteColumnType(started, colID)
 		if err != nil || eff.Kind() != types.Nominal || eff.NominalTarget() != dstTT {
 			t.Fatalf("col %d WriteColumnType = (%s, %v), want %s", colID, eff, err, dstTT.Name)
 		}
-		fin, _, err := FinalizeOnlineDDL(started, jid, nil, opt.Some(dstTT))
+		fin, _, err := FinalizeOnlineDDL(started, jid, nil)
 		if err != nil {
 			t.Fatalf("col %d FinalizeOnlineDDL failed: %v", colID, err)
 		}
@@ -1318,10 +1302,10 @@ func TestSetColumnTenantTypeRejectsNominalAndTenantColumns(t *testing.T) {
 			if _, err := DecodeDescriptor(tbl.ID, raw); err == nil {
 				t.Fatal("DecodeDescriptor accepted non-plain-STRING column")
 			}
-			if _, err := WriteColumnType(staged, 2, opt.Some(dstTT)); err == nil {
+			if _, err := WriteColumnType(staged, 2); err == nil {
 				t.Fatal("WriteColumnType accepted non-plain-STRING column")
 			}
-			if _, _, err := FinalizeOnlineDDL(staged, jid, nil, opt.Some(dstTT)); err == nil {
+			if _, _, err := FinalizeOnlineDDL(staged, jid, nil); err == nil {
 				t.Fatal("FinalizeOnlineDDL accepted non-plain-STRING column")
 			}
 		})
@@ -1501,19 +1485,35 @@ func TestFinalizeSetColumnTenantTypeRejectsAWrongTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, mutate := range map[string]func(*types.NominalTarget){
-		"not a tenant type": func(nt *types.NominalTarget) { nt.IsTenant = false },
-		"another type":      func(nt *types.NominalTarget) { nt.ID++ },
-		"no schema":         func(nt *types.NominalTarget) { nt.Schema = "" },
-		"no name":           func(nt *types.NominalTarget) { nt.Name = "" },
+	for name, mutate := range map[string]func(*PendingSetColumnTenantType){
+		"zero type ID":   func(op *PendingSetColumnTenantType) { op.TenantTypeID = 0 },
+		"no schema":      func(op *PendingSetColumnTenantType) { op.Schema = "" },
+		"no name":        func(op *PendingSetColumnTenantType) { op.Name = "" },
+		"invalid schema": func(op *PendingSetColumnTenantType) { op.Schema = "Bad" },
+		"invalid name":   func(op *PendingSetColumnTenantType) { op.Name = "Bad" },
 	} {
 		t.Run(name, func(t *testing.T) {
-			wrong := good
-			mutate(&wrong)
-			_, _, err := FinalizeOnlineDDL(started, jid, nil, opt.Some(wrong))
-			assertErrorContains(t, err, "invalid tenant nominal target")
+			bad := started.Clone()
+			op := bad.PendingDDL[0].(PendingSetColumnTenantType)
+			mutate(&op)
+			bad.PendingDDL[0] = op
+			if _, err := WriteColumnType(bad, 5); err == nil {
+				t.Fatalf("WriteColumnType(%s) succeeded, want error", name)
+			}
+			_, _, err := FinalizeOnlineDDL(bad, jid, nil)
+			if err == nil {
+				t.Fatalf("FinalizeOnlineDDL(%s) succeeded, want error", name)
+			}
 		})
 	}
+	t.Run("invalid null change rejected by validate", func(t *testing.T) {
+		bad := started.Clone()
+		op := bad.PendingDDL[0].(PendingSetColumnTenantType)
+		op.NullChange = TenantNullChange(99)
+		bad.PendingDDL[0] = op
+		_, err := EncodeDescriptor(bad)
+		assertErrorContains(t, err, "invalid null change")
+	})
 }
 
 // FinalizeOnlineDDL and AbortOnlineDDL of ADD LINK reject a parent whose
@@ -1549,7 +1549,7 @@ func TestAddLinkRejectsAWrongIncomingLinkOfTheParent(t *testing.T) {
 			tc.mutate(&in)
 			withIn := parent.Clone()
 			withIn.AddIncomingTableLink(in)
-			_, _, err := FinalizeOnlineDDL(started, jid, []Descriptor{withIn}, opt.None[types.NominalTarget]())
+			_, _, err := FinalizeOnlineDDL(started, jid, []Descriptor{withIn})
 			assertErrorContains(t, err, tc.want)
 			_, _, err = AbortOnlineDDL(started, jid, []Descriptor{withIn})
 			assertErrorContains(t, err, tc.want)

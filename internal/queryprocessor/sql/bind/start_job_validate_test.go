@@ -210,4 +210,91 @@ func TestStartJobBindZeroRewriteValidationOps(t *testing.T) {
 	if _, err := bindAlter(t, "START JOB ALTER TABLE parent ALTER COLUMN code SET DATA TYPE org_id", catWO, catWO, catWO); reasonOf(err) != reasons.JobInProgress {
 		t.Errorf("SET DATA TYPE on key with WRITE_ONLY incoming link = %v, want JOB_IN_PROGRESS", err)
 	}
+
+	// SET DEFAULT is rejected with JOB_IN_PROGRESS when the column has a pending
+	// tenant-type conversion or NOT NULL change.
+	jid, err := ids.ParseJobID("01947c00-0000-7000-8000-000000000088")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tPendingTT, err := catalog.BeginOnlineDDL(tbl, jid, catalog.StartSetColumnTenantType{
+		Column: 3, TenantTypeID: ids.TenantTypeID(orgTT.ID), Schema: "public", Name: "org_id",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catPendingTT := validateCatalog{tables: tables{"parent": parent, "t": tPendingTT}, types: cat.types}
+	if _, err := bindAlter(t, "ALTER TABLE t ALTER COLUMN s SET DEFAULT 'bad value'", catPendingTT, catPendingTT, catPendingTT); reasonOf(err) != reasons.JobInProgress {
+		t.Errorf("SET DEFAULT during pending tenant type = %v, want JOB_IN_PROGRESS", err)
+	}
+	if _, err := bindAlter(t, "ALTER TABLE t ALTER COLUMN ns SET DEFAULT 'ok'", catPendingTT, catPendingTT, catPendingTT); err != nil {
+		t.Errorf("SET DEFAULT on unrelated column during pending tenant type = %v, want nil", err)
+	}
+
+	tPendingNN, err := catalog.BeginOnlineDDL(tbl, jid, catalog.StartSetNotNull{Column: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catPendingNN := validateCatalog{tables: tables{"parent": parent, "t": tPendingNN}, types: cat.types}
+	if _, err := bindAlter(t, "ALTER TABLE t ALTER COLUMN ns SET DEFAULT NULL", catPendingNN, catPendingNN, catPendingNN); reasonOf(err) != reasons.JobInProgress {
+		t.Errorf("SET DEFAULT NULL during pending SET NOT NULL = %v, want JOB_IN_PROGRESS", err)
+	}
+
+	// LINK creation and ADD LINK reject pending SetColumnTenantType on either
+	// the link column or the target key column (PK or UNIQUE), including
+	// CREATE TABLE ... LINK and Stream/Queue links.
+	parentPK := catalog.NewTable(110)
+	_, _ = parentPK.AddColumn("code", types.Of(types.String))
+	_ = parentPK.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
+	parentPKPending, err := catalog.BeginOnlineDDL(parentPK, jid, catalog.StartSetColumnTenantType{
+		Column: 1, TenantTypeID: ids.TenantTypeID(orgTT.ID), Schema: "public", Name: "org_id",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentUniquePending, err := catalog.BeginOnlineDDL(parent, jid, catalog.StartSetColumnTenantType{
+		Column: 2, TenantTypeID: ids.TenantTypeID(orgTT.ID), Schema: "public", Name: "org_id",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := catalog.NewTable(111)
+	_, _ = child.AddColumn("id", types.Of(types.Int64))
+	_, _ = child.AddColumn("c", types.Of(types.String))
+	_ = child.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
+	childPending, err := catalog.BeginOnlineDDL(child, jid, catalog.StartSetColumnTenantType{
+		Column: 2, TenantTypeID: ids.TenantTypeID(orgTT.ID), Schema: "public", Name: "org_id",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	catIncoming := validateCatalog{tables: tables{"parent": parentUniquePending, "parent_pk": parentPKPending, "child": child}, types: cat.types}
+	for _, sql := range []string{
+		"ALTER TABLE child ADD LINK l_in_u (c) TO parent (code)",
+		"ALTER TABLE child ADD LINK l_in_pk (c) TO parent_pk",
+	} {
+		if _, err := bindAlter(t, sql, catIncoming, catIncoming, catIncoming); reasonOf(err) != reasons.JobInProgress {
+			t.Errorf("incoming %s = %v, want JOB_IN_PROGRESS", sql, err)
+		}
+	}
+	for _, sql := range []string{
+		"CREATE TABLE c_new_u (id INT64, c STRING, PRIMARY KEY (id), LINK l_u (c) TO parent (code))",
+		"CREATE TABLE c_new_pk (id INT64, c STRING, PRIMARY KEY (id), LINK l_pk (c) TO parent_pk)",
+		"CREATE STREAM s_new (c STRING, LINK l_s (c) TO parent_pk)",
+	} {
+		if _, err := bindIn(t, sql, catIncoming, catIncoming); reasonOf(err) != reasons.JobInProgress {
+			t.Errorf("%s = %v, want JOB_IN_PROGRESS", sql, err)
+		}
+	}
+
+	catOutgoing := validateCatalog{tables: tables{"parent": parent, "parent_pk": parentPK, "child": childPending}, types: cat.types}
+	for _, sql := range []string{
+		"ALTER TABLE child ADD LINK l_out_u (c) TO parent (code)",
+		"ALTER TABLE child ADD LINK l_out_pk (c) TO parent_pk",
+	} {
+		if _, err := bindAlter(t, sql, catOutgoing, catOutgoing, catOutgoing); reasonOf(err) != reasons.JobInProgress {
+			t.Errorf("outgoing %s = %v, want JOB_IN_PROGRESS", sql, err)
+		}
+	}
 }

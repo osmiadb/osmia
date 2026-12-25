@@ -3,6 +3,7 @@ package codec
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -334,5 +335,95 @@ func TestPrepareAndDecodeReturnInvalidSchemaErrorDirectly(t *testing.T) {
 	tbl2 := Prepare(catalog.TableRef{Def: def2})
 	if _, _, err := tbl2.DecodeRowWithID(nil, nil); err == nil {
 		t.Fatal("DecodeRowWithID with missing tenant column succeeded, want error")
+	}
+}
+
+func TestEncodeWideTableUsesPrecomputedWriteTypes(t *testing.T) {
+	def := catalog.NewTable(77)
+	vals := make([]types.Value, catalog.ColumnsMax)
+	for i := range catalog.ColumnsMax {
+		name := fmt.Sprintf("c%d", i)
+		colType := typestest.Nullable(types.Of(types.String))
+		if i == 0 {
+			colType = types.Of(types.String)
+		}
+		if _, err := def.AddColumn(name, colType); err != nil {
+			t.Fatal(err)
+		}
+		vals[i] = types.StringValue("ok")
+	}
+	if err := def.SetPrimaryKey("_pk", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	ref := catalog.TableRef{Def: def, Name: "public.wide"}
+	plain := Prepare(ref)
+	if len(plain.writeTypes) != 0 {
+		t.Fatalf("plain Prepare populated writeTypes len=%d, want 0", len(plain.writeTypes))
+	}
+	allocsPlain := testing.AllocsPerRun(50, func() {
+		if _, err := Encode(plain, vals); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	jid, err := ids.ParseJobID("01947c00-0000-7000-8000-000000000077")
+	if err != nil {
+		t.Fatal(err)
+	}
+	withNotNull, err := catalog.BeginOnlineDDL(def, jid, catalog.StartSetNotNull{Column: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preparedNN := Prepare(catalog.TableRef{Def: withNotNull, Name: "public.wide"})
+	if len(preparedNN.writeTypes) != len(withNotNull.Columns) {
+		t.Fatalf("pending NOT NULL Prepare writeTypes len=%d, want %d", len(preparedNN.writeTypes), len(withNotNull.Columns))
+	}
+	allocsNN := testing.AllocsPerRun(50, func() {
+		if _, err := Encode(preparedNN, vals); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocsNN != allocsPlain {
+		t.Fatalf("allocs/Encode plain=%v pendingNotNull=%v, want equal (zero per-column scan allocs)", allocsPlain, allocsNN)
+	}
+
+	withPending, err := catalog.BeginOnlineDDL(def, jid, catalog.StartSetColumnTenantType{
+		Column: 2, TenantTypeID: 90, Schema: "public", Name: "org_id", NullChange: catalog.TenantNullForbid,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared := Prepare(catalog.TableRef{Def: withPending, Name: "public.wide"})
+	if len(prepared.writeTypes) != len(withPending.Columns) {
+		t.Fatalf("pending Prepare writeTypes len=%d, want %d", len(prepared.writeTypes), len(withPending.Columns))
+	}
+	allocsPending := testing.AllocsPerRun(50, func() {
+		if _, err := Encode(prepared, vals); err != nil {
+			t.Fatal(err)
+		}
+	})
+	// CheckTenantValue allocates a constant 3 objects for the single altered
+	// column's error context; per-column scans across the 1000 columns add 0.
+	if allocsPending > allocsPlain+3 {
+		t.Fatalf("allocs/Encode plain=%v pending=%v, want <= %v (zero per-column scan allocs)", allocsPlain, allocsPending, allocsPlain+3)
+	}
+
+	// Verify both prepared and unprepared tables enforce NOT_NULL and tenant type rules identically.
+	unprepared := Table{TableRef: catalog.TableRef{Def: withPending, Name: "public.wide"}}
+	badNull := slices.Clone(vals)
+	badNull[1] = types.Null()
+	if _, err := Encode(prepared, badNull); err == nil {
+		t.Fatal("prepared Encode accepted NULL under TenantNullForbid")
+	}
+	if _, err := Encode(unprepared, badNull); err == nil {
+		t.Fatal("unprepared Encode accepted NULL under TenantNullForbid")
+	}
+	badTenant := slices.Clone(vals)
+	badTenant[1] = types.StringValue("bad space")
+	if _, err := Encode(prepared, badTenant); err == nil {
+		t.Fatal("prepared Encode accepted invalid tenant string")
+	}
+	if _, err := Encode(unprepared, badTenant); err == nil {
+		t.Fatal("unprepared Encode accepted invalid tenant string")
 	}
 }

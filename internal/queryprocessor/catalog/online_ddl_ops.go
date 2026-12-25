@@ -8,7 +8,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -501,7 +500,7 @@ func SetPendingDDLPaused(t *Table, jobID ids.JobID, paused bool) (*Table, error)
 // peers for REBUILD CONSTRAINT). Duplicate peer IDs, nil peers, peers with
 // t.ID, missing or kind-mismatched peers, and missing matching links return an
 // error.
-func FinalizeOnlineDDL(t *Table, jobID ids.JobID, peers []Descriptor, tenantTarget opt.Val[types.NominalTarget]) (*Table, []Descriptor, error) {
+func FinalizeOnlineDDL(t *Table, jobID ids.JobID, peers []Descriptor) (*Table, []Descriptor, error) {
 	idx, p, err := findPendingDDL(t, jobID)
 	if err != nil {
 		return nil, nil, err
@@ -573,7 +572,7 @@ func FinalizeOnlineDDL(t *Table, jobID ids.JobID, peers []Descriptor, tenantTarg
 			return nil
 		},
 		SetColumnTenantType: func(op PendingSetColumnTenantType) error {
-			nt, err := resolvePendingTenantTarget(op, tenantTarget, "finalize set_column_tenant_type")
+			nt, err := resolvePendingTenantTarget(op, "finalize set_column_tenant_type")
 			if err != nil {
 				return err
 			}
@@ -798,7 +797,7 @@ func AbortOnlineDDL(t *Table, jobID ids.JobID, peers []Descriptor) (*Table, []De
 // WriteColumnType returns the effective column type enforced on new writes to
 // colID in t, applying any StageWriteOnly PendingSetNotNull or
 // PendingSetColumnTenantType targeting colID.
-func WriteColumnType(t *Table, colID ColumnID, tenantTarget opt.Val[types.NominalTarget]) (types.Type, error) {
+func WriteColumnType(t *Table, colID ColumnID) (types.Type, error) {
 	if t == nil {
 		return types.Type{}, fmt.Errorf("write column type: table is nil")
 	}
@@ -827,7 +826,7 @@ func WriteColumnType(t *Table, colID ColumnID, tenantTarget opt.Val[types.Nomina
 				if op.ColumnID != colID {
 					return typ
 				}
-				nt, e := resolvePendingTenantTarget(op, tenantTarget, "write column type")
+				nt, e := resolvePendingTenantTarget(op, "write column type")
 				if e != nil {
 					err = e
 					return typ
@@ -852,15 +851,9 @@ func WriteColumnType(t *Table, colID ColumnID, tenantTarget opt.Val[types.Nomina
 	return typ, nil
 }
 
-func resolvePendingTenantTarget(op PendingSetColumnTenantType, tenantTarget opt.Val[types.NominalTarget], what string) (types.NominalTarget, error) {
-	nt, ok := tenantTarget.Get()
-	if !ok {
-		nt = op.Target()
-	}
-	if !nt.IsTenant || nt.ID != ids.ObjectID(op.TenantTypeID) || nt.Schema == "" || nt.Name == "" {
-		return types.NominalTarget{}, fmt.Errorf("%s %d: invalid tenant nominal target %+v", what, op.TenantTypeID, nt)
-	}
-	if ok && (op.Schema != "" && nt.Schema != op.Schema || op.Name != "" && nt.Name != op.Name) {
+func resolvePendingTenantTarget(op PendingSetColumnTenantType, what string) (types.NominalTarget, error) {
+	nt := op.Target()
+	if !nt.IsTenant || nt.ID == 0 || nt.Schema == "" || nt.Name == "" {
 		return types.NominalTarget{}, fmt.Errorf("%s %d: invalid tenant nominal target %+v", what, op.TenantTypeID, nt)
 	}
 	if err := types.CheckName("schema", nt.Schema); err != nil {

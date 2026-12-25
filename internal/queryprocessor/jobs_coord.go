@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/diskfull"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -243,10 +244,10 @@ func (c *JobCoordinator) activeDDLJobSpec(jobID ids.JobID) (spec opt.Val[jobfmt.
 	return opt.Some(ddlSpec), nil
 }
 
-// ListShardPendingDDL returns runnable StageWriteOnly index and UNIQUE
-// backfill tasks whose table data lives on shardID, sorted by
-// (TableID, JobID), reading locally applied state without opening a foreground
-// snapshot.
+// ListShardPendingDDL returns runnable StageWriteOnly backfill (index,
+// UNIQUE, and key rebuild) and online validation (CHECK, NOT NULL, and tenant
+// type) tasks whose table data lives on shardID, sorted by (TableID, JobID),
+// reading locally applied state without opening a foreground snapshot.
 func (c *JobCoordinator) ListShardPendingDDL(_ context.Context, shardID ids.ShardID) (out []PendingDDLTask, retErr error) {
 	p, ok := c.processorFor(shardID)
 	if !ok {
@@ -577,11 +578,10 @@ func (c *JobCoordinator) finalizeDDLJobOnce(ctx context.Context, jobID ids.JobID
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
-	tenantTarget, err := loadPendingTenantTargetInTx(tx, oldTbl, jobID)
-	if err != nil {
+	if err := checkPendingTenantTypeInTx(tx, oldTbl, jobID); err != nil {
 		return StageTransitionResult{}, err
 	}
-	newTbl, updatedPeers, err := catalog.FinalizeOnlineDDL(oldTbl, jobID, peers, tenantTarget)
+	newTbl, updatedPeers, err := catalog.FinalizeOnlineDDL(oldTbl, jobID, peers)
 	if err != nil {
 		return StageTransitionResult{}, err
 	}
@@ -680,7 +680,7 @@ func (c *JobCoordinator) failDDLJobOnce(ctx context.Context, jobID ids.JobID, ta
 			return StageTransitionResult{Paused: true}, nil
 		}
 	}
-	if err := abortPendingDDLInTx(tx, tableID, jobID); err != nil {
+	if err := exec.AbortOnlineDDL(tx, tableID, jobID); err != nil {
 		return StageTransitionResult{}, err
 	}
 	var recReason reasons.Error

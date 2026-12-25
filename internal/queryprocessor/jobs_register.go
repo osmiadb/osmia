@@ -25,10 +25,10 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/interactive"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -225,61 +225,6 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
 	}
-	var startSpec catalog.OnlineDDLStart
-	var pendingTenantUser opt.Val[bind.SetColumnTenantTypeJobOp]
-	switch op := pl.Op.(type) {
-	case bind.AddIndexJobOp:
-		startSpec = catalog.StartAddIndex{Column: op.Column, KeyVersion: op.KeyVersion}
-	case bind.AddUniqueJobOp:
-		startSpec = catalog.StartAddUnique{Name: op.Name, Columns: op.Columns, KeyVersion: op.KeyVersion}
-	case bind.AddCheckJobOp:
-		startSpec = catalog.StartAddCheck{Name: op.Name, Condition: op.Condition}
-	case bind.SetNotNullJobOp:
-		startSpec = catalog.StartSetNotNull{Column: op.Column}
-	case bind.SetColumnTenantTypeJobOp:
-		startSpec = catalog.StartSetColumnTenantType{
-			Column:       op.Column,
-			TenantTypeID: ids.TenantTypeID(op.Target.ID),
-			Schema:       op.Target.Schema,
-			Name:         op.Target.Name,
-			NullChange:   op.NullChange,
-		}
-		pendingTenantUser = opt.Some(op)
-	case bind.RebuildIndexJobOp:
-		startSpec = catalog.StartRebuildKey{
-			Target:     catalog.RebuildIndexTarget{IndexID: op.IndexID},
-			KeyVersion: op.KeyVersion,
-		}
-	case bind.RebuildUniqueJobOp:
-		startSpec = catalog.StartRebuildKey{
-			Target:     catalog.RebuildUniqueTarget{ConstraintID: op.ConstraintID},
-			KeyVersion: op.KeyVersion,
-		}
-	default:
-		err := dberr.Internal(fmt.Errorf("START JOB ALTER TABLE bound unsupported op %T", pl.Op))
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
-	}
-
-	descKey := catalog.DescriptorKey(pl.TableID)
-	oldDescBytes, found, err := tx.Get(nil, descKey)
-	if err != nil {
-		return StartJobResult{}, TxMeta{}, err
-	}
-	if !found {
-		err := dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the table %s does not exist", pl.FullIdent))
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
-	}
-	oldDesc, err := catalog.DecodeDescriptor(pl.TableID, oldDescBytes)
-	if err != nil {
-		return StartJobResult{}, TxMeta{}, err
-	}
-	oldTbl, ok := oldDesc.(*catalog.Table)
-	if !ok {
-		return StartJobResult{}, TxMeta{}, dberr.Internal(fmt.Errorf("descriptor %d is %T, want *catalog.Table", pl.TableID, oldDesc))
-	}
-
 	if err := checkMetaUnfinishedJobLimit(tx); err != nil {
 		recordOutcome(err, nil)
 		return StartJobResult{}, TxMeta{}, err
@@ -290,65 +235,8 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 	if err != nil {
 		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
 	}
-	newTbl, err := catalog.BeginOnlineDDL(oldTbl, jobID, startSpec)
-	if err != nil {
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
-	}
-	newDescBytes, err := catalog.EncodeDescriptor(newTbl)
-	if err != nil {
-		return StartJobResult{}, TxMeta{}, err
-	}
-	if err := catalog.CheckDefinition(newTbl, pl.FullIdent, newDescBytes); err != nil {
-		recordOutcome(err, nil)
-		return StartJobResult{}, TxMeta{}, err
-	}
-	beforeBytes, err := tx.CatalogBytes()
-	if err != nil {
-		return StartJobResult{}, TxMeta{}, err
-	}
-	afterBytes := beforeBytes + int64(len(newDescBytes)-len(oldDescBytes))
-	var tenantTypeKey []byte
-	var tenantTypeBytes []byte
-	if tOp, hasTenant := pendingTenantUser.Get(); hasTenant {
-		ntKey := catalog.DescriptorKey(tOp.Target.ID)
-		oldNTBytes, ntFound, nerr := tx.Get(nil, ntKey)
-		if nerr != nil {
-			return StartJobResult{}, TxMeta{}, nerr
-		}
-		typeIdent := types.NominalOf(tOp.Target, types.Of(types.String)).NominalIdent()
-		if !ntFound {
-			err := dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the type %s does not exist", typeIdent),
-				dberr.Field(reasons.MetadataObjectType, catalog.ObjectNominalType),
-				dberr.FieldIdent(reasons.MetadataObjectName, typeIdent))
-			recordOutcome(err, nil)
-			return StartJobResult{}, TxMeta{}, err
-		}
-		ntDesc, derr := catalog.DecodeDescriptor(tOp.Target.ID, oldNTBytes)
-		if derr != nil {
-			return StartJobResult{}, TxMeta{}, derr
-		}
-		nt, isNT := ntDesc.(*catalog.NominalType)
-		if !isNT || !nt.IsTenant || nt.Base.Kind() != types.String {
-			err := dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the type %s is not a tenant type over STRING", typeIdent))
-			recordOutcome(err, nil)
-			return StartJobResult{}, TxMeta{}, err
-		}
-		nt = nt.Clone()
-		nt.AddUser(catalog.TypeUser{UserKind: catalog.KindTable, Table: pl.TableID, Column: tOp.Column, TableName: pl.Full})
-		newNTBytes, eerr := catalog.EncodeDescriptor(nt)
-		if eerr != nil {
-			return StartJobResult{}, TxMeta{}, eerr
-		}
-		if cerr := catalog.CheckDefinition(nt, typeIdent, newNTBytes); cerr != nil {
-			recordOutcome(cerr, nil)
-			return StartJobResult{}, TxMeta{}, cerr
-		}
-		afterBytes += int64(len(newNTBytes) - len(oldNTBytes))
-		tenantTypeKey, tenantTypeBytes = ntKey, newNTBytes
-	}
-	if err := catalog.CheckGrowth(beforeBytes, afterBytes); err != nil {
-		recordOutcome(err, nil)
+	if err := exec.StageOnlineDDL(tx, pl, jobID); err != nil {
+		recordOutcome(err, tx.Account())
 		return StartJobResult{}, TxMeta{}, err
 	}
 	if req.DryRun {
@@ -383,16 +271,6 @@ func startDDLJobOnce(p *Processor, ctx context.Context, req StartJobRequest, par
 	placeholder, err := jobfmt.EncodeJobRecord(rec)
 	if err != nil {
 		return StartJobResult{}, TxMeta{}, dberr.Internal(err)
-	}
-	if err := tx.Put(descKey, newDescBytes); err != nil {
-		recordOutcome(err, tx.Account())
-		return StartJobResult{}, TxMeta{}, err
-	}
-	if len(tenantTypeKey) > 0 {
-		if err := tx.Put(tenantTypeKey, tenantTypeBytes); err != nil {
-			recordOutcome(err, tx.Account())
-			return StartJobResult{}, TxMeta{}, err
-		}
 	}
 	if err := tx.Put(jobKey, placeholder); err != nil {
 		recordOutcome(err, tx.Account())

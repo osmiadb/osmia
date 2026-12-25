@@ -22,7 +22,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/auth/internalcap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -413,7 +412,7 @@ func TestOnlineRebuildIndexSharedAndRebuildConstraintPeerRepoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pSwapped, updatedSwapPeers, err := catalog.FinalizeOnlineDDL(pPreSwap, jidU, swapPeers, opt.None[types.NominalTarget]())
+	pSwapped, updatedSwapPeers, err := catalog.FinalizeOnlineDDL(pPreSwap, jidU, swapPeers)
 	if err != nil {
 		t.Fatal(err)
 	}

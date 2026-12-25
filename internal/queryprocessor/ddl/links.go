@@ -415,6 +415,69 @@ func RenameTableTypeUsers(tx Txn, def *catalog.Table, newFull string) error {
 	return addTypeUsers(tx, columnsUser{kind: catalog.KindTable, id: def.ID, full: newFull, cols: def.Columns, pending: def.PendingDDL})
 }
 
+// AddPendingTypeUser records tableID.colID as a user of the STRING-backed
+// tenant nominal type target while an online conversion job is pending,
+// enforcing descriptor and catalog size limits through putDefinition.
+func AddPendingTypeUser(tx Txn, target types.NominalTarget, tableID catalog.ObjectID, colID catalog.ColumnID, tableFull string) error {
+	typeIdent := types.NominalOf(target, types.Of(types.String)).NominalIdent()
+	raw, found, err := tx.Get(nil, catalog.DescriptorKey(target.ID))
+	if err != nil {
+		return err
+	}
+	if !found {
+		return dberr.NewMsg(reasons.ObjectNotFound, dberr.Sprintf("the type %s does not exist", typeIdent),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectNominalType),
+			dberr.FieldIdent(reasons.MetadataObjectName, typeIdent))
+	}
+	desc, err := catalog.DecodeDescriptor(target.ID, raw)
+	if err != nil {
+		return err
+	}
+	nt, isNT := desc.(*catalog.NominalType)
+	if !isNT || !nt.IsTenant || nt.Base.Kind() != types.String {
+		return dberr.NewMsg(reasons.InvalidRequest, dberr.Sprintf("the type %s is not a tenant type over STRING", typeIdent))
+	}
+	nt = nt.Clone()
+	nt.AddUser(catalog.TypeUser{UserKind: catalog.KindTable, Table: tableID, Column: colID, TableName: tableFull})
+	return putDefinition(tx, nt, target.FullName())
+}
+
+// RemovePendingTypeUsers removes tbl.ID's pending tenant-type user entries for
+// jobID from each referenced nominal type descriptor.
+func RemovePendingTypeUsers(tx Txn, tbl *catalog.Table, jobID ids.JobID) error {
+	for _, p := range tbl.PendingDDL {
+		if p == nil || p.DDLHeader().JobID != jobID {
+			continue
+		}
+		op, ok := p.(catalog.PendingSetColumnTenantType)
+		if !ok {
+			continue
+		}
+		id := catalog.ObjectID(op.TenantTypeID)
+		raw, found, err := tx.Get(nil, catalog.DescriptorKey(id))
+		if err != nil {
+			return err
+		}
+		if !found {
+			return dberr.Internal(fmt.Errorf("nominal type %d referenced by pending DDL job %s on table %d not found", op.TenantTypeID, jobID, tbl.ID))
+		}
+		desc, err := catalog.DecodeDescriptor(id, raw)
+		if err != nil {
+			return err
+		}
+		nt, isNT := desc.(*catalog.NominalType)
+		if !isNT {
+			return dberr.Internal(fmt.Errorf("descriptor %d is %T, want *catalog.NominalType", op.TenantTypeID, desc))
+		}
+		nt = nt.Clone()
+		nt.RemoveUser(tbl.ID, op.ColumnID)
+		if err := putDefinition(tx, nt, op.Target().FullName()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // CheckTableLinkTypes verifies at the end of a DDL transaction that every
 // outgoing table-level LINK of tableID, a table, a Stream, or a Queue, and
 // every incoming LINK of a table, a Stream, or a Queue to a table, agrees on exact non-Nullable column types with

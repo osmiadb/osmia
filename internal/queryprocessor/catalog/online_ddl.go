@@ -721,9 +721,6 @@ func validatePendingDDL(t *Table) (pendingOwnership, error) {
 				if op.TenantTypeID == 0 {
 					return fmt.Errorf("the table %d pending set_column_tenant_type has tenant type ID 0", t.ID)
 				}
-				if op.Schema == "" || op.Name == "" {
-					return fmt.Errorf("the table %d pending set_column_tenant_type %d is missing schema or type name", t.ID, op.TenantTypeID)
-				}
 				if err := types.CheckName("schema", op.Schema); err != nil {
 					return fmt.Errorf("the table %d pending set_column_tenant_type %d: %w", t.ID, op.TenantTypeID, err)
 				}

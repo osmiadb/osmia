@@ -1415,12 +1415,30 @@ func (x *PendingSetNotNull) GetColumnId() uint32 {
 // PendingSetColumnTenantType identifies the STRING column being validated for
 // conversion to a STRING-backed tenant type.
 type PendingSetColumnTenantType struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ColumnId      uint32                 `protobuf:"varint,1,opt,name=column_id,json=columnId,proto3" json:"column_id,omitempty"`
-	TenantTypeId  uint64                 `protobuf:"varint,2,opt,name=tenant_type_id,json=tenantTypeId,proto3" json:"tenant_type_id,omitempty"`
-	SchemaName    string                 `protobuf:"bytes,3,opt,name=schema_name,json=schemaName,proto3" json:"schema_name,omitempty"`
-	TypeName      string                 `protobuf:"bytes,4,opt,name=type_name,json=typeName,proto3" json:"type_name,omitempty"`
-	NullChange    PendingNullChange      `protobuf:"varint,5,opt,name=null_change,json=nullChange,proto3,enum=internal.v1.PendingNullChange" json:"null_change,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	ColumnId     uint32                 `protobuf:"varint,1,opt,name=column_id,json=columnId,proto3" json:"column_id,omitempty"`
+	TenantTypeId uint64                 `protobuf:"varint,2,opt,name=tenant_type_id,json=tenantTypeId,proto3" json:"tenant_type_id,omitempty"`
+	// Namespace name of the target tenant type.
+	//
+	// Skip: the State Machine never reads a descriptor, so it applies each
+	// entry identically; an old binary skips this field and loses the cached
+	// namespace name, so it cannot self-contain the target tenant type without
+	// reading the descriptor separately.
+	SchemaName string `protobuf:"bytes,3,opt,name=schema_name,json=schemaName,proto3" json:"schema_name,omitempty"`
+	// Type name of the target tenant type.
+	//
+	// Skip: as schema_name; an old binary loses the cached type name and must
+	// resolve the target tenant type from tenant_type_id separately.
+	TypeName string `protobuf:"bytes,4,opt,name=type_name,json=typeName,proto3" json:"type_name,omitempty"`
+	// Whether finalizing changes the column's nullability relative to its
+	// current type.
+	//
+	// Skip: the State Machine never reads a descriptor, so it applies each
+	// entry identically; an old binary skips this field and treats the pending
+	// conversion as preserving the column's current nullability, losing any
+	// NOT_NULL or ALLOW_NULL transition on finalize and NOT_NULL gating during
+	// WRITE_ONLY.
+	NullChange    PendingNullChange `protobuf:"varint,5,opt,name=null_change,json=nullChange,proto3,enum=internal.v1.PendingNullChange" json:"null_change,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

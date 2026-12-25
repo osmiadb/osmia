@@ -34,6 +34,14 @@ type Table struct {
 	// decoder is the decoder of the rows of the table that Prepare made,
 	// or nil.
 	decoder *rowDecoder
+	// writeTypes holds the per-column effective write types precomputed by
+	// Prepare when Def has a StageWriteOnly PendingSetNotNull or
+	// PendingSetColumnTenantType, or nil otherwise.
+	writeTypes []types.Type
+	// preparedWriteTypes reports whether Prepare successfully checked Def's
+	// pending write types (so a nil writeTypes means Def has no pending
+	// write-type change rather than an unprepared Table).
+	preparedWriteTypes bool
 }
 
 // EveryTenant reports whether the statement reads the rows of every tenant

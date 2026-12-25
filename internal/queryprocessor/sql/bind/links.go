@@ -199,7 +199,7 @@ func (b ddlBinder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.Creat
 		}
 		colIDs[i] = col.ID
 	}
-	targetUnique, colIDs, err := linkTargetKey(cs, targetDef, ld, colIDs, linkID, full, targetFull)
+	targetUnique, colIDs, err := linkTargetKey(d, targetDef, ld, colIDs, linkID, full, targetFull)
 	if err != nil {
 		return err
 	}
@@ -255,18 +255,21 @@ func (b ddlBinder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.Creat
 	return nil
 }
 
-// linkTargetKey returns the key of targetDef that the link ld of t, the
-// columns of a table or of the events of a Stream or a Queue, names, as the TargetUnique of the link, and the constituent columns
-// colIDs of ld in the order of the columns of that key. A link without a list
-// of target columns names the primary key. A list names the primary key when
-// it has its columns, and otherwise the UNIQUE constraint with its columns,
-// in any order. A column that the target does not have fails with
-// OBJECT_NOT_FOUND; a column twice, a list of another length, or columns of
-// no key fail with INVALID_REQUEST. Each constituent column has the type of
-// its column of the key, without NULL, or the link fails with TYPE_MISMATCH.
-// name is the name of the link, and full and targetFull are the names of t
-// and of the target with their namespaces.
-func linkTargetKey(t *catalog.ColumnSchema, targetDef *catalog.Table, ld *syntax.LinkDef, colIDs []catalog.ColumnID, name dberr.Ident, full, targetFull string) (catalog.ConstraintID, []catalog.ColumnID, error) {
+// linkTargetKey returns the key of targetDef that the link ld of src, a table
+// or the events of a Stream or a Queue, names, as the TargetUnique of the link,
+// and the constituent columns colIDs of ld in the order of the columns of that
+// key. A link without a list of target columns names the primary key. A list
+// names the primary key when it has its columns, and otherwise the UNIQUE
+// constraint with its columns, in any order. A column that the target does not
+// have fails with OBJECT_NOT_FOUND; a column twice, a list of another length,
+// or columns of no key fail with INVALID_REQUEST. A link column on a table or
+// a target key column with a pending SetColumnTenantType fails with
+// JOB_IN_PROGRESS. Each constituent column has the type of its column of the
+// key, without NULL, or the link fails with TYPE_MISMATCH. name is the name of
+// the link, and full and targetFull are the names of src and of the target
+// with their namespaces.
+func linkTargetKey(src schemaDef, targetDef *catalog.Table, ld *syntax.LinkDef, colIDs []catalog.ColumnID, name dberr.Ident, full, targetFull string) (catalog.ConstraintID, []catalog.ColumnID, error) {
+	t := src.columns()
 	fullID := qualifiedIdent(full)
 	targetFullID := qualifiedIdent(targetFull)
 	keyCols := targetDef.PrimaryKey.Columns
@@ -313,6 +316,14 @@ func linkTargetKey(t *catalog.ColumnSchema, targetDef *catalog.Table, ld *syntax
 		if !found {
 			return 0, nil, fmt.Errorf("a key of the table %d has a column that the table does not have", targetDef.ID)
 		}
+		if srcTable, ok := src.table(); ok {
+			if err := checkPendingTenantType(srcTable, full, colIDs[j], dberr.Sprintf("LINK %s on column %s", name, dberr.IdentOf(t.Columns[srcPos]))); err != nil {
+				return 0, nil, err
+			}
+		}
+		if err := checkPendingTenantType(targetDef, targetFull, keyCol, dberr.Sprintf("LINK %s to key column %s", name, dberr.IdentOf(targetDef.Columns[keyPos]))); err != nil {
+			return 0, nil, err
+		}
 		srcType := t.Columns[srcPos].Type.NonNull()
 		keyType := targetDef.Columns[keyPos].Type.NonNull()
 		if !srcType.Equal(keyType) {
@@ -320,6 +331,15 @@ func linkTargetKey(t *catalog.ColumnSchema, targetDef *catalog.Table, ld *syntax
 		}
 	}
 	return targetUnique, out, nil
+}
+
+func checkPendingTenantType(t *catalog.Table, full string, colID catalog.ColumnID, what dberr.Msg) error {
+	for _, p := range t.PendingDDL {
+		if op, ok := p.(catalog.PendingSetColumnTenantType); ok && op.ColumnID == colID {
+			return jobInProgressErr(op.Header.JobID, full, what)
+		}
+	}
+	return nil
 }
 
 // sameColumns reports whether a and b, which have no column twice, hold the

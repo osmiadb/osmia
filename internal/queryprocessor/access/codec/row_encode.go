@@ -11,21 +11,64 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // Prepare returns the Table of t with the cached decoder of its rows when
-// t.Def is valid. If building the decoder fails, Prepare leaves the cache
-// empty so each decode call computes and returns the error directly.
+// t.Def is valid, and precomputed per-column write types when t.Def has any
+// StageWriteOnly PendingSetNotNull or PendingSetColumnTenantType. If building
+// either fails, Prepare leaves that cache empty so each encode or decode call
+// computes and returns the error directly.
 func Prepare(t catalog.TableRef) Table {
-	d, err := newRowDecoder(t.Def)
-	if err != nil {
-		return Table{TableRef: t}
+	out := Table{TableRef: t}
+	if d, err := newRowDecoder(t.Def); err == nil {
+		out.decoder = d
 	}
-	return Table{TableRef: t, decoder: d}
+	if !hasWriteTypePending(t.Def) {
+		out.preparedWriteTypes = true
+	} else if wt, ok := prepareWriteTypes(t.Def); ok {
+		out.writeTypes = wt
+		out.preparedWriteTypes = true
+	}
+	return out
+}
+
+func hasWriteTypePending(def *catalog.Table) bool {
+	if def == nil || len(def.PendingDDL) == 0 {
+		return false
+	}
+	for _, p := range def.PendingDDL {
+		if p == nil || p.DDLHeader().Stage != catalog.StageWriteOnly {
+			continue
+		}
+		if catalog.MatchPendingDDL(p, catalog.PendingDDLCases[bool]{
+			AddIndex:            func(catalog.PendingAddIndex) bool { return false },
+			AddUnique:           func(catalog.PendingAddUnique) bool { return false },
+			AddCheck:            func(catalog.PendingAddCheck) bool { return false },
+			AddLink:             func(catalog.PendingAddLink) bool { return false },
+			SetNotNull:          func(catalog.PendingSetNotNull) bool { return true },
+			SetColumnTenantType: func(catalog.PendingSetColumnTenantType) bool { return true },
+			BackfillColumn:      func(catalog.PendingBackfillColumn) bool { return false },
+			RebuildKey:          func(catalog.PendingRebuildKey) bool { return false },
+		}) {
+			return true
+		}
+	}
+	return false
+}
+
+func prepareWriteTypes(def *catalog.Table) ([]types.Type, bool) {
+	out := make([]types.Type, len(def.Columns))
+	for j, c := range def.Columns {
+		wt, err := catalog.WriteColumnType(def, c.ID)
+		if err != nil {
+			return nil, false
+		}
+		out[j] = wt
+	}
+	return out, true
 }
 
 // columnError returns err, the failure of the check of the value of the
@@ -53,10 +96,20 @@ func Encode(t Table, values []types.Value) (Row, error) {
 	if len(values) != len(def.Columns) {
 		return Row{}, fmt.Errorf("encode a row of the table %d: the row has %d values, and the table has %d columns", def.ID, len(values), len(def.Columns))
 	}
+	hasPending := len(def.PendingDDL) > 0
+	useCached := t.preparedWriteTypes && len(t.writeTypes) == len(def.Columns)
 	for j, c := range def.Columns {
-		writeType, err := catalog.WriteColumnType(def, c.ID, opt.None[types.NominalTarget]())
-		if err != nil {
-			return Row{}, err
+		writeType := c.Type
+		if hasPending {
+			if useCached {
+				writeType = t.writeTypes[j]
+			} else if !t.preparedWriteTypes {
+				var err error
+				writeType, err = catalog.WriteColumnType(def, c.ID)
+				if err != nil {
+					return Row{}, err
+				}
+			}
 		}
 		if err := CheckWriteValue(t, c, writeType, values[j]); err != nil {
 			return Row{}, err

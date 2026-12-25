@@ -2,15 +2,19 @@ package queryprocessor
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/rowwrite"
@@ -19,6 +23,71 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
+
+type recordingAdjudicator struct {
+	Adjudicator
+	reqs *[]commitrequest.Request
+}
+
+func (r recordingAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	*r.reqs = append(*r.reqs, req)
+	return r.Adjudicator.Commit(ctx, req)
+}
+
+func (r recordingAdjudicator) Alone(ctx context.Context) (Alone, error) {
+	inner, err := r.Adjudicator.Alone(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return recordingAlone{Alone: inner, reqs: r.reqs}, nil
+}
+
+type recordingAlone struct {
+	Alone
+	reqs *[]commitrequest.Request
+}
+
+func (r recordingAlone) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	*r.reqs = append(*r.reqs, req)
+	return r.Alone.Commit(ctx, req)
+}
+
+func captureValidationChunkCommits(t *testing.T, l *Processor, fn func()) []commitrequest.Request {
+	t.Helper()
+	var reqs []commitrequest.Request
+	orig := l.adj
+	l.adj = recordingAdjudicator{Adjudicator: orig, reqs: &reqs}
+	defer func() { l.adj = orig }()
+	fn()
+	return reqs
+}
+
+func assertOnlyJobProgressCommit(t *testing.T, what string, reqs []commitrequest.Request) {
+	t.Helper()
+	if len(reqs) != 1 {
+		t.Fatalf("%s: captured %d commits, want 1", what, len(reqs))
+	}
+	req := reqs[0]
+	if len(req.BackfillWrites) != 0 {
+		t.Fatalf("%s: BackfillWrites = %v, want empty", what, req.BackfillWrites)
+	}
+	if len(req.BitmapEdits) != 0 {
+		t.Fatalf("%s: BitmapEdits = %v, want empty", what, req.BitmapEdits)
+	}
+	if req.SharedDataDelta != 0 {
+		t.Fatalf("%s: SharedDataDelta = %d, want 0", what, req.SharedDataDelta)
+	}
+	if len(req.Mutations) != 1 {
+		t.Fatalf("%s: Mutations len = %d (%+v), want 1 (only keys.JobProgress)", what, len(req.Mutations), req.Mutations)
+	}
+	put, ok := req.Mutations[0].(logentry.TablePut)
+	if !ok {
+		t.Fatalf("%s: Mutation[0] = %T, want logentry.TablePut", what, req.Mutations[0])
+	}
+	if !bytes.HasPrefix(put.Key, keys.JobProgress.Tag()) {
+		t.Fatalf("%s: Mutation[0] key = %x, want prefix %x (keys.JobProgress)", what, put.Key, keys.JobProgress.Tag())
+	}
+}
 
 func TestOnlineValidationWriteOnlyGatingBuildAgainAndRollback(t *testing.T) {
 	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
@@ -67,10 +136,15 @@ func TestOnlineValidationWriteOnlyGatingBuildAgainAndRollback(t *testing.T) {
 	}
 	rowSpan := catalog.RowSpan(jobCk.Spec.TableID)
 	beforeRows := countKeysInSpan(t, l, rowSpan)
-	outCk, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasksCk[0], jobCk.Record.Owner, 1024, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var outCk ChunkOutcome
+	reqsCk := captureValidationChunkCommits(t, l, func() {
+		var cerr error
+		outCk, cerr = coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasksCk[0], jobCk.Record.Owner, 1024, false)
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+	})
+	assertOnlyJobProgressCommit(t, "ADD CHECK", reqsCk)
 	advCk, ok := outCk.(ChunkAdvanced)
 	if !ok || !advCk.Done || advCk.ProcessedRows != 2 {
 		t.Fatalf("ADD CHECK chunk = %T (%+v), want Done ProcessedRows=2", outCk, outCk)
@@ -122,6 +196,37 @@ func TestOnlineValidationWriteOnlyGatingBuildAgainAndRollback(t *testing.T) {
 	}
 	if pos, _ := mustTable(t, l, "items").ColumnIndexByName("n"); !mustTable(t, l, "items").Columns[pos].Type.Nullable() {
 		t.Fatal("column n lost Nullable after rolled-back SET NOT NULL")
+	}
+
+	// Succeeding SET NOT NULL validation chunk on sh_val commits only keys.JobProgress.
+	resNNOK, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE sh_val ALTER COLUMN n SET DATA TYPE INT64",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jidNNOK, _ := ids.ParseJobID(resNNOK.JobID)
+	jobNNOK := mustSingleDDLJob(t, coord, jidNNOK)
+	tasksNNOK, err := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
+	if err != nil || len(tasksNNOK) != 1 {
+		t.Fatalf("tasksNNOK = (%+v, %v), want 1", tasksNNOK, err)
+	}
+	var outNNOK ChunkOutcome
+	reqsNNOK := captureValidationChunkCommits(t, l, func() {
+		var cerr error
+		outNNOK, cerr = coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasksNNOK[0], jobNNOK.Record.Owner, 1024, false)
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+	})
+	assertOnlyJobProgressCommit(t, "SET NOT NULL", reqsNNOK)
+	advNNOK, ok := outNNOK.(ChunkAdvanced)
+	if !ok || !advNNOK.Done || advNNOK.ProcessedRows != 1 {
+		t.Fatalf("SET NOT NULL chunk = %T (%+v), want Done ProcessedRows=1", outNNOK, outNNOK)
+	}
+	if _, err := coord.FinalizeDDLJob(t.Context(), jidNNOK, jobNNOK.Spec.TableID, advNNOK.ProcessedRows); err != nil {
+		t.Fatal(err)
 	}
 
 	// 3. SET DATA TYPE <as_string_tenant_type> blocks DROP TYPE while pending,
@@ -347,10 +452,15 @@ func TestOnlineValidationBuildAgainPendingSetNotNullAndRenameKeepsTypeUser(t *te
 		return nil
 	})
 	_ = sBefore.Close()
-	out, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasks[0], jobTT.Record.Owner, 1024, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var out ChunkOutcome
+	reqsTT := captureValidationChunkCommits(t, l, func() {
+		var cerr error
+		out, cerr = coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasks[0], jobTT.Record.Owner, 1024, true)
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+	})
+	assertOnlyJobProgressCommit(t, "SET DATA TYPE tenant type", reqsTT)
 	adv, ok := out.(ChunkAdvanced)
 	if !ok || !adv.Done || adv.ProcessedRows != 1 {
 		t.Fatalf("chunk = %T (%+v), want Done ProcessedRows=1", out, out)
@@ -375,5 +485,77 @@ func TestOnlineValidationBuildAgainPendingSetNotNullAndRenameKeepsTypeUser(t *te
 		if !bytes.Equal(rawBefore[i], rawAfter[i]) {
 			t.Fatalf("row KV bytes changed at %d during zero-rewrite validation", i)
 		}
+	}
+}
+
+func TestOnlineValidationCheckFailuresRollbackAndDivisionByZero(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+	batch(t, l,
+		step("CREATE TABLE ck_fail (id INT64, n INT64, PRIMARY KEY (id))"),
+	)
+	if _, err := l.ExecuteTx(t.Context(), tenant.Key{}, []Step{
+		step("INSERT INTO ck_fail (id, n) VALUES (1, 0)"),
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	coord := NewJobCoordinator(l)
+
+	// CHECK_VIOLATION fails the chunk and FailDDLJob removes the StageWriteOnly check.
+	resV, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE ck_fail ADD CONSTRAINT ck_pos CHECK (n > 0)",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jidV, _ := ids.ParseJobID(resV.JobID)
+	jobV := mustSingleDDLJob(t, coord, jidV)
+	tasksV, err := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
+	if err != nil || len(tasksV) != 1 {
+		t.Fatalf("tasksV = (%+v, %v), want 1", tasksV, err)
+	}
+	if _, ok := tasksV[0].Target.(ValidateCheckTarget); !ok {
+		t.Fatalf("target = %T, want ValidateCheckTarget", tasksV[0].Target)
+	}
+	outV, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasksV[0], jobV.Record.Owner, 1024, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failV, ok := outV.(ChunkFailed)
+	if !ok || failV.Reason != reasons.CheckViolation {
+		t.Fatalf("CHECK violation chunk = %T (%+v), want ChunkFailed CHECK_VIOLATION", outV, outV)
+	}
+	if _, err := coord.FailDDLJob(t.Context(), jidV, jobV.Spec.TableID, failV.Reason, failV.Message); err != nil {
+		t.Fatal(err)
+	}
+	tblAfter := mustTable(t, l, "ck_fail")
+	if len(tblAfter.PendingDDL) != 0 || len(tblAfter.Checks) != 0 {
+		t.Fatalf("ck_fail after rollback = (pending=%d, checks=%d), want (0, 0)", len(tblAfter.PendingDDL), len(tblAfter.Checks))
+	}
+
+	// DIVISION_BY_ZERO fails the chunk with ChunkFailed{Reason: reasons.DivisionByZero}.
+	resD, _, err := l.StartJob(t.Context(), StartJobRequest{
+		SQL: "START JOB ALTER TABLE ck_fail ADD CONSTRAINT ck_div CHECK (10 / n > 0)",
+		Cap: internalcap.MintLoopbackJob(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jidD, _ := ids.ParseJobID(resD.JobID)
+	jobD := mustSingleDDLJob(t, coord, jidD)
+	tasksD, err := coord.ListShardPendingDDL(t.Context(), shardmap.GlobalID)
+	if err != nil || len(tasksD) != 1 {
+		t.Fatalf("tasksD = (%+v, %v), want 1", tasksD, err)
+	}
+	outD, err := coord.ExecuteDDLChunk(t.Context(), shardmap.GlobalID, tasksD[0], jobD.Record.Owner, 1024, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failD, ok := outD.(ChunkFailed)
+	if !ok || failD.Reason != reasons.DivisionByZero {
+		t.Fatalf("CHECK div-by-zero chunk = %T (%+v), want ChunkFailed DIVISION_BY_ZERO", outD, outD)
+	}
+	if _, err := coord.FailDDLJob(t.Context(), jidD, jobD.Spec.TableID, failD.Reason, failD.Message); err != nil {
+		t.Fatal(err)
 	}
 }

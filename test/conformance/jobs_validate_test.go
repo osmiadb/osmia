@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 func startValidateJob(t *testing.T, cl *client, sql string) string {
@@ -64,29 +66,44 @@ func TestJobsValidateZeroRewriteAcrossScopesWithSealedCparts(t *testing.T) {
 		sqlStep("CREATE TABLE s_val (id INT64, s STRING, ns Nullable(STRING), n Nullable(INT64), PRIMARY KEY (id)) SHARED"),
 	)
 
-	maxID := strings.Repeat("a", 128)
 	var gSteps, sSteps, t1Steps, t2Steps []*osmiav1.SqlStep
 	for i := int64(1); i <= 80; i++ {
-		val := fmt.Sprintf("Org_%02d.x:y-z", i)
+		gVal := fmt.Sprintf("g_Org_%02d.x:y-z", i)
+		sVal := fmt.Sprintf("s_Org_%02d.x:y-z", i)
+		t1Val := fmt.Sprintf("t1_Org_%02d.x:y-z", i)
+		t2Val := fmt.Sprintf("t2_Org_%02d.x:y-z", i)
 		if i == 1 {
-			val = maxID
+			gVal = "g_" + strings.Repeat("a", 126)
+			sVal = "s_" + strings.Repeat("a", 126)
+			t1Val = "t1_" + strings.Repeat("a", 125)
+			t2Val = "t2_" + strings.Repeat("a", 125)
 		}
-		gSteps = append(gSteps, sqlStep("INSERT INTO g_val (id, s, ns, n) VALUES ($p1, $p2, $p3, $p4)", int64Value(i), stringValue(val), stringValue(val), int64Value(i)))
-		sSteps = append(sSteps, sqlStep("INSERT INTO s_val (id, s, ns, n) VALUES ($p1, $p2, $p3, $p4)", int64Value(i), stringValue(val), stringValue(val), int64Value(i)))
-		t1Steps = append(t1Steps, sqlStep("INSERT INTO t_val (id, s, ns, n) VALUES ($p1, $p2, $p3, $p4)", int64Value(i), stringValue(val), stringValue(val), int64Value(i)))
-		t2Steps = append(t2Steps, sqlStep("INSERT INTO t_val (id, s, ns, n) VALUES ($p1, $p2, $p3, $p4)", int64Value(i), stringValue(val), stringValue(val), int64Value(i)))
+		gSteps = append(gSteps, sqlStep("INSERT INTO g_val (id, s, ns, n) VALUES ($p1, $p2, $p3, $p4)", int64Value(i), stringValue(gVal), stringValue(gVal), int64Value(i)))
+		sSteps = append(sSteps, sqlStep("INSERT INTO s_val (id, s, ns, n) VALUES ($p1, $p2, $p3, $p4)", int64Value(i), stringValue(sVal), stringValue(sVal), int64Value(i)))
+		t1Steps = append(t1Steps, sqlStep("INSERT INTO t_val (id, s, ns, n) VALUES ($p1, $p2, $p3, $p4)", int64Value(i), stringValue(t1Val), stringValue(t1Val), int64Value(i)))
+		t2Steps = append(t2Steps, sqlStep("INSERT INTO t_val (id, s, ns, n) VALUES ($p1, $p2, $p3, $p4)", int64Value(i), stringValue(t2Val), stringValue(t2Val), int64Value(i)))
 	}
 	cl.batch(t, gSteps...)
 	cl.batch(t, sSteps...)
 	cl.batchIn(t, "alpha", t1Steps...)
 	cl.batchIn(t, "beta", t2Steps...)
 
-	awaitPartsClocked(t, s, control, 1)
-	rewriteBefore := columnarStepBytes(t, s, "rewrite")
-	cpartsBefore := columnarFiles(t, dir)
-	if len(cpartsBefore) == 0 {
-		t.Fatal("expected sealed .cpart files before online validation")
+	var cpartsBefore map[string][]byte
+	if !procrunner.Until(processLimit, func() bool {
+		advanceClock(control, 200*time.Millisecond)
+		cpartsBefore = columnarFiles(t, dir)
+		for path := range cpartsBefore {
+			if strings.HasSuffix(path, ".tmp") {
+				return false
+			}
+		}
+		return len(findMarkers(t, cpartsBefore, true, []string{"g_Org_"})) > 0 &&
+			len(findMarkers(t, cpartsBefore, true, []string{"t1_Org_"})) > 0 &&
+			len(findMarkers(t, cpartsBefore, true, []string{"t2_Org_"})) > 0
+	}) {
+		t.Fatalf("expected sealed .cpart files containing g_val, alpha t_val, and beta t_val markers before online validation (got %d files)", len(cpartsBefore))
 	}
+	rewriteBefore := columnarStepBytes(t, s, "rewrite")
 
 	jobs := []string{
 		"START JOB ALTER TABLE g_val ADD CONSTRAINT ck_g CHECK (n > 0)",
@@ -107,8 +124,14 @@ func TestJobsValidateZeroRewriteAcrossScopesWithSealedCparts(t *testing.T) {
 		}
 	}
 
-	if got := columnarStepBytes(t, s, "rewrite"); got != rewriteBefore {
-		t.Fatalf("osmia_columnar_step_bytes_total{kind=\"rewrite\"} changed %v -> %v, want 0 delta", rewriteBefore, got)
+	// Advance os_clock past colMarkAge so colbuild executes a maintenance pass
+	// and rewrites any sealed .cpart whose rows were dirtied during validation.
+	advanceClock(control, colMarkAge+time.Minute)
+	if procrunner.Until(2*time.Second, func() bool {
+		advanceClock(control, 200*time.Millisecond)
+		return columnarStepBytes(t, s, "rewrite") > rewriteBefore
+	}) {
+		t.Fatalf("osmia_columnar_step_bytes_total{kind=\"rewrite\"} changed %v -> %v, want 0 delta", rewriteBefore, columnarStepBytes(t, s, "rewrite"))
 	}
 	cpartsAfter := columnarFiles(t, dir)
 	for path, raw := range cpartsBefore {

@@ -31,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/slotgate"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/snapshots"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -531,7 +532,7 @@ func controlJobOnce(
 			return ControlJobResult{}, true, invalidJobStateErr(jc.Op, jobID, state)
 		}
 		if ddlSpec, isDDL := rec.Spec.(jobfmt.DDLJobSpec); isDDL {
-			if err := abortPendingDDLInTx(tx, ddlSpec.TableID, jobID); err != nil {
+			if err := exec.AbortOnlineDDL(tx, ddlSpec.TableID, jobID); err != nil {
 				return ControlJobResult{}, true, err
 			}
 		}
@@ -672,80 +673,6 @@ func putTableDescriptorInTx(tx interface {
 		return err
 	}
 	return tx.Put(descKey, encoded)
-}
-
-func abortPendingDDLInTx(tx interface {
-	Get(catalog.ReadSource, []byte) ([]byte, bool, error)
-	Put([]byte, []byte) error
-	DeleteRange([]byte, opt.Val[[]byte]) error
-}, tableID ids.ObjectID, jobID ids.JobID) error {
-	oldTbl, found, err := readTableInTx(tx, tableID)
-	if err != nil || !found {
-		return err
-	}
-	if _, hasPending := findPendingHeader(oldTbl, jobID); !hasPending {
-		return nil
-	}
-	peers, err := loadOnlineDDLPeersInTx(tx, oldTbl, jobID)
-	if err != nil {
-		return err
-	}
-	abortedTbl, updatedPeers, err := catalog.AbortOnlineDDL(oldTbl, jobID, peers)
-	if err != nil {
-		return err
-	}
-	encoded, err := catalog.EncodeDescriptor(abortedTbl)
-	if err != nil {
-		return err
-	}
-	if err := tx.Put(catalog.DescriptorKey(tableID), encoded); err != nil {
-		return err
-	}
-	for _, p := range oldTbl.PendingDDL {
-		if p == nil || p.DDLHeader().JobID != jobID {
-			continue
-		}
-		if op, ok := p.(catalog.PendingSetColumnTenantType); ok {
-			ntKey := catalog.DescriptorKey(catalog.ObjectID(op.TenantTypeID))
-			rawNT, ntFound, gerr := tx.Get(nil, ntKey)
-			if gerr != nil {
-				return gerr
-			}
-			if !ntFound {
-				return dberr.Internal(fmt.Errorf("nominal type %d referenced by pending DDL job %s on table %d not found", op.TenantTypeID, jobID, tableID))
-			}
-			desc, derr := catalog.DecodeDescriptor(catalog.ObjectID(op.TenantTypeID), rawNT)
-			if derr != nil {
-				return derr
-			}
-			nt, isNT := desc.(*catalog.NominalType)
-			if !isNT {
-				return dberr.Internal(fmt.Errorf("descriptor %d is %T, want *catalog.NominalType", op.TenantTypeID, desc))
-			}
-			nt = nt.Clone()
-			nt.RemoveUser(tableID, op.ColumnID)
-			newNT, eerr := catalog.EncodeDescriptor(nt)
-			if eerr != nil {
-				return eerr
-			}
-			if perr := tx.Put(ntKey, newNT); perr != nil {
-				return perr
-			}
-		}
-	}
-	if err := putUpdatedPeersInTx(tx, updatedPeers); err != nil {
-		return err
-	}
-	spans, err := catalog.DroppedSpans(oldTbl, abortedTbl)
-	if err != nil {
-		return err
-	}
-	for _, sp := range spans {
-		if err := tx.DeleteRange(sp.Start, opt.Some(sp.End)); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func jobControlAudits(p *Processor, parsed *syntax.Parsed, tn tenant.Key, jobID ids.JobID) ([]interactive.AuditEntry, error) {

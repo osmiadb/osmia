@@ -7,7 +7,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -50,41 +49,41 @@ func prepareColumnValidation(tbl *catalog.Table, colID catalog.ColumnID) (prepar
 	if !found {
 		return nil, fmt.Errorf("the table %d has no column with ID %d", tbl.ID, colID)
 	}
-	writeType, err := catalog.WriteColumnType(tbl, colID, opt.None[types.NominalTarget]())
+	writeType, err := catalog.WriteColumnType(tbl, colID)
 	if err != nil {
 		return nil, err
 	}
 	return preparedColumnValidation{colPos: pos, writeType: writeType}, nil
 }
 
-func loadPendingTenantTargetInTx(tx interface {
+func checkPendingTenantTypeInTx(tx interface {
 	Get(catalog.ReadSource, []byte) ([]byte, bool, error)
-}, t *catalog.Table, jobID ids.JobID) (opt.Val[types.NominalTarget], error) {
+}, t *catalog.Table, jobID ids.JobID) error {
 	for _, p := range t.PendingDDL {
 		if p == nil || p.DDLHeader().JobID != jobID {
 			continue
 		}
 		op, ok := p.(catalog.PendingSetColumnTenantType)
 		if !ok {
-			return opt.None[types.NominalTarget](), nil
+			return nil
 		}
 		id := catalog.ObjectID(op.TenantTypeID)
 		raw, found, err := tx.Get(nil, catalog.DescriptorKey(id))
 		if err != nil {
-			return opt.None[types.NominalTarget](), err
+			return err
 		}
 		if !found {
-			return opt.None[types.NominalTarget](), dberr.Internal(fmt.Errorf("nominal type %d for pending DDL job %s on table %d not found", id, jobID, t.ID))
+			return dberr.Internal(fmt.Errorf("nominal type %d for pending DDL job %s on table %d not found", id, jobID, t.ID))
 		}
 		desc, err := catalog.DecodeDescriptor(id, raw)
 		if err != nil {
-			return opt.None[types.NominalTarget](), err
+			return err
 		}
 		nt, isNT := desc.(*catalog.NominalType)
 		if !isNT || !nt.IsTenant || nt.Base.Kind() != types.String {
-			return opt.None[types.NominalTarget](), dberr.Internal(fmt.Errorf("descriptor %d for pending DDL job %s is not a STRING tenant type", id, jobID))
+			return dberr.Internal(fmt.Errorf("descriptor %d for pending DDL job %s is not a STRING tenant type", id, jobID))
 		}
-		return opt.Some(op.Target()), nil
+		return nil
 	}
-	return opt.None[types.NominalTarget](), nil
+	return nil
 }

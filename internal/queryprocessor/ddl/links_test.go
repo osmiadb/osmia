@@ -2,6 +2,8 @@ package ddl
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2/connectproto"
@@ -201,4 +203,107 @@ func TestCheckTableLinkTypesNamesTheLinkOfEventsByTheirNameAtTheEnd(t *testing.T
 			t.Errorf("the link of the renamed %s: metadata = %v, want public.renamed.invoice", c.kind, meta)
 		}
 	}
+}
+
+func TestAddPendingTypeUserEnforcesDefinitionAndCatalogLimits(t *testing.T) {
+	target := types.NominalTarget{ID: 20, Schema: "public", Name: "org_id", IsTenant: true}
+
+	t.Run("definition_limit", func(t *testing.T) {
+		tx := &memTxn{keys: map[string][]byte{}}
+		nt := &catalog.NominalType{ID: target.ID, Base: stringType, IsTenant: true}
+		longName := "public." + strings.Repeat("t", 120)
+		// Compute the exact encoded size of one TypeUser entry and pack just
+		// below DefinitionMaxBytes so adding one more crosses the limit.
+		seed := catalog.TypeUser{UserKind: catalog.KindTable, Table: 100, Column: 1, TableName: longName}
+		baseRaw, err := catalog.EncodeDescriptor(nt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nt.Users = []catalog.TypeUser{seed}
+		oneRaw, err := catalog.EncodeDescriptor(nt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		perUser := len(oneRaw) - len(baseRaw)
+		count := (catalog.DefinitionMaxBytes - len(baseRaw)) / perUser
+		nt.Users = make([]catalog.TypeUser, count)
+		for i := range count {
+			nt.Users[i] = catalog.TypeUser{
+				UserKind: catalog.KindTable, Table: catalog.ObjectID(100 + i), Column: 1, TableName: longName,
+			}
+		}
+		raw, err := catalog.EncodeDescriptor(nt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for len(raw) > catalog.DefinitionMaxBytes {
+			nt.Users = nt.Users[:len(nt.Users)-1]
+			raw, err = catalog.EncodeDescriptor(nt)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		for {
+			nt.Users = append(nt.Users, catalog.TypeUser{
+				UserKind: catalog.KindTable, Table: catalog.ObjectID(100 + len(nt.Users)), Column: 1, TableName: longName,
+			})
+			nextRaw, eerr := catalog.EncodeDescriptor(nt)
+			if eerr != nil {
+				t.Fatal(eerr)
+			}
+			if len(nextRaw) > catalog.DefinitionMaxBytes {
+				nt.Users = nt.Users[:len(nt.Users)-1]
+				break
+			}
+			raw = nextRaw
+		}
+		if len(raw) > catalog.DefinitionMaxBytes {
+			t.Fatalf("seed descriptor already exceeds limit: %d > %d", len(raw), catalog.DefinitionMaxBytes)
+		}
+		if err := tx.Put(catalog.DescriptorKey(target.ID), raw); err != nil {
+			t.Fatal(err)
+		}
+		err = AddPendingTypeUser(tx, target, 99999, 1, longName)
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.SizeLimitExceeded {
+			t.Fatalf("AddPendingTypeUser over DefinitionMaxBytes = %v, want SIZE_LIMIT_EXCEEDED", err)
+		}
+		if meta := errMetadata(t, de); meta[reasons.MetadataLimit.Name()] != "definition" {
+			t.Fatalf("metadata = %v, want limit=definition", meta)
+		}
+	})
+
+	t.Run("catalog_growth_limit", func(t *testing.T) {
+		tx := &memTxn{keys: map[string][]byte{}}
+		nt := &catalog.NominalType{ID: target.ID, Base: stringType, IsTenant: true}
+		rawNT, err := catalog.EncodeDescriptor(nt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Put(catalog.DescriptorKey(target.ID), rawNT); err != nil {
+			t.Fatal(err)
+		}
+		// Seed raw descriptor values totaling exactly catalog.MaxBytes so the
+		// single added TypeUser pushes the catalog past MaxBytes.
+		remaining := catalog.MaxBytes - len(rawNT)
+		chunk := make([]byte, catalog.DefinitionMaxBytes)
+		for id := catalog.ObjectID(1000); remaining > 0; id++ {
+			n := min(remaining, len(chunk))
+			if err := tx.Put(catalog.DescriptorKey(id), chunk[:n]); err != nil {
+				t.Fatal(err)
+			}
+			remaining -= n
+		}
+		if got, err := tx.CatalogBytes(); err != nil || got != catalog.MaxBytes {
+			t.Fatalf("seeded CatalogBytes = (%d, %v), want %d", got, err, catalog.MaxBytes)
+		}
+		err = AddPendingTypeUser(tx, target, 2000, 1, fmt.Sprintf("public.%s", strings.Repeat("u", 40)))
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.SizeLimitExceeded {
+			t.Fatalf("AddPendingTypeUser over catalog.MaxBytes = %v, want SIZE_LIMIT_EXCEEDED", err)
+		}
+		if meta := errMetadata(t, de); meta[reasons.MetadataLimit.Name()] != "catalog" {
+			t.Fatalf("metadata = %v, want limit=catalog", meta)
+		}
+	})
 }

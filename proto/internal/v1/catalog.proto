@@ -208,8 +208,26 @@ enum PendingNullChange {
 message PendingSetColumnTenantType {
   uint32 column_id = 1;
   uint64 tenant_type_id = 2;
+  // Namespace name of the target tenant type.
+  //
+  // Skip: the State Machine never reads a descriptor, so it applies each
+  // entry identically; an old binary skips this field and loses the cached
+  // namespace name, so it cannot self-contain the target tenant type without
+  // reading the descriptor separately.
   string schema_name = 3;
+  // Type name of the target tenant type.
+  //
+  // Skip: as schema_name; an old binary loses the cached type name and must
+  // resolve the target tenant type from tenant_type_id separately.
   string type_name = 4;
+  // Whether finalizing changes the column's nullability relative to its
+  // current type.
+  //
+  // Skip: the State Machine never reads a descriptor, so it applies each
+  // entry identically; an old binary skips this field and treats the pending
+  // conversion as preserving the column's current nullability, losing any
+  // NOT_NULL or ALLOW_NULL transition on finalize and NOT_NULL gating during
+  // WRITE_ONLY.
   PendingNullChange null_change = 5;
 }
 

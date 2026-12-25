@@ -78,6 +78,15 @@
 //     first base trigger check or pending base attempt finishes, so already
 //     uploaded objects are reused.
 //
+// # Decisions from the names on the destination
+//
+// The package drops local WAL, reuses objects in a base, and deletes objects
+// and manifests because of the names that the destination shows, or does not
+// show. An objstore.Store gives only answers that a loss of power does not
+// change, so no caller here syncs a directory or checks an object again. A
+// restore decides nothing about the destination, and takes the weaker
+// objstore.Reader, which the Shipper cannot take.
+//
 // # Failure reporting and DISK_FULL
 //
 // Destination failure state is tracked per subsystem (marker, recovery, WAL,

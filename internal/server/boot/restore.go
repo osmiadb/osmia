@@ -37,7 +37,7 @@ type RestoreResult struct {
 // Configuration errors (such as an invalid URL or AWS_S3_USE_PATH_STYLE) are
 // wrapped in *server.StartupError so callers exit with code 3.
 func Restore(ctx context.Context, opts RestoreOptions) (res RestoreResult, retErr error) {
-	store, err := objstore.Open(ctx, opts.From, objstore.Options{
+	store, err := objstore.OpenReader(ctx, opts.From, objstore.Options{
 		FS:         vfs.OS{},
 		LookupEnv:  opts.LookupEnv,
 		IsolateEnv: opts.IsolateEnv,

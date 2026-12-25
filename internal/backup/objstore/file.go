@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"maps"
 	"path"
 	"slices"
 	"strconv"
@@ -25,36 +24,63 @@ import (
 )
 
 const (
-	tmpDirName      = ".tmp"
-	singleTmpPrefix = "p."
-	multiTmpPrefix  = "m."
-	partFilePrefix  = "part-"
-	partHeaderSize  = sha256.Size
-	copyBufSize     = 32 << 10
+	tmpDirName        = ".tmp"
+	watermarksDirName = "watermarks"
+	shardsDirName     = "shards"
+	basesDirName      = "bases"
+	objectsDirName    = "objects"
+	walDirName        = "wal"
+	singleTmpPrefix   = "p."
+	multiTmpPrefix    = "m."
+	partFilePrefix    = "part-"
+	partHeaderSize    = sha256.Size
+	copyBufSize       = 32 << 10
 )
 
-type fileStore struct {
+// fileReader reads the objects of a file:// destination.
+type fileReader struct {
 	root vfs.Root
-
-	// dirMu serializes top-down directory creation and parent SyncDir calls so
-	// concurrent writers never observe a newly created ancestor before its
-	// parent directory entry is durable. syncedDirs caches only bounded
-	// structural directories whose parent entry SyncDir has succeeded;
-	// ensureDir always calls Stat before consulting syncedDirs and evicts a
-	// missing entry together with its descendants.
-	dirMu      sync.Mutex
-	syncedDirs map[string]struct{}
+	// settle runs after a read saw the names in the directory dir and before
+	// it answers. It returns nil, context.Canceled, context.DeadlineExceeded,
+	// or errIOFailure, never ErrNotFound or ErrAlreadyExists. In a Store it
+	// makes the names durable. In a Reader it does nothing, which also lets a
+	// restore read from a file system that cannot sync a directory.
+	settle func(dir string) error
 
 	mu     sync.Mutex
 	closed bool
 }
 
-func openFile(fsys vfs.FS, dir string) (*fileStore, error) {
+// fileStore is the Store of a file:// destination. Only names gives an object
+// its name or takes it away.
+type fileStore struct {
+	fileReader
+	names *durableNames
+}
+
+func openRoot(fsys vfs.FS, dir string) (vfs.Root, error) {
 	root, err := vfs.OpenRoot(fsys, dir)
 	if err != nil {
 		return nil, storeErr(OpOpen, opt.None[backupfmt.ObjectKey](), opt.None[int](), mapFileErr(err))
 	}
-	return &fileStore{root: root, syncedDirs: make(map[string]struct{})}, nil
+	return root, nil
+}
+
+func openFile(fsys vfs.FS, dir string) (*fileStore, error) {
+	root, err := openRoot(fsys, dir)
+	if err != nil {
+		return nil, err
+	}
+	names := newDurableNames(root)
+	return &fileStore{root: root, settle: names.settle, names: names}, nil
+}
+
+func openFileReader(fsys vfs.FS, dir string) (*fileReader, error) {
+	root, err := openRoot(fsys, dir)
+	if err != nil {
+		return nil, err
+	}
+	return &fileReader{root: root, settle: func(string) error { return nil }}, nil
 }
 
 func (f *fileStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, data []byte) (err error) {
@@ -81,17 +107,14 @@ func (f *fileStore) PutExclusive(ctx context.Context, key backupfmt.ObjectKey, d
 	if err := f.ensureParent(OpPutExclusive, key); err != nil {
 		return f.cleanupTmp(err, tmpRel)
 	}
-	if lerr := f.root.Link(tmpRel, key.String()); lerr != nil {
-		return f.cleanupTmp(storeErr(OpPutExclusive, opt.Some(key), opt.None[int](), mapFileErr(lerr)), tmpRel)
+	if lerr := f.names.link(tmpRel, key.String()); lerr != nil {
+		return f.cleanupTmp(storeErr(OpPutExclusive, opt.Some(key), opt.None[int](), lerr), tmpRel)
 	}
 	if rerr := f.root.Remove(tmpRel); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 		return storeErr(OpPutExclusive, opt.Some(key), opt.None[int](), mapFileErr(rerr))
 	}
-	if serr := f.syncParent(key.String()); serr != nil {
-		return storeErr(OpPutExclusive, opt.Some(key), opt.None[int](), mapFileErr(serr))
-	}
 	if serr := f.root.SyncDir(tmpDirName); serr != nil {
-		return storeErr(OpPutExclusive, opt.Some(key), opt.None[int](), mapFileErr(serr))
+		return storeErr(OpPutExclusive, opt.Some(key), opt.None[int](), mapSyncErr(serr))
 	}
 	return nil
 }
@@ -120,19 +143,37 @@ func (f *fileStore) Put(ctx context.Context, key backupfmt.ObjectKey, data []byt
 	if err := f.ensureParent(OpPut, key); err != nil {
 		return f.cleanupTmp(err, tmpRel)
 	}
-	if rerr := f.root.Rename(tmpRel, key.String()); rerr != nil {
-		return f.cleanupTmp(storeErr(OpPut, opt.Some(key), opt.None[int](), mapFileErr(rerr)), tmpRel)
-	}
-	if serr := f.syncParent(key.String()); serr != nil {
-		return storeErr(OpPut, opt.Some(key), opt.None[int](), mapFileErr(serr))
+	if rerr := f.names.publish(tmpRel, key.String()); rerr != nil {
+		return f.cleanupTmp(storeErr(OpPut, opt.Some(key), opt.None[int](), rerr), tmpRel)
 	}
 	if serr := f.root.SyncDir(tmpDirName); serr != nil {
-		return storeErr(OpPut, opt.Some(key), opt.None[int](), mapFileErr(serr))
+		return storeErr(OpPut, opt.Some(key), opt.None[int](), mapSyncErr(serr))
 	}
 	return nil
 }
 
-func (f *fileStore) Get(ctx context.Context, key backupfmt.ObjectKey) (data []byte, err error) {
+// open opens the object at key, or returns ErrNotFound. It settles both
+// answers.
+func (r *fileReader) open(op Op, key backupfmt.ObjectKey) (vfs.File, error) {
+	file, err := r.root.Open(key.String())
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, storeErr(op, opt.Some(key), opt.None[int](), mapFileErr(err))
+	}
+	if serr := r.settle(path.Dir(key.String())); serr != nil {
+		if err == nil {
+			if cerr := file.Close(); cerr != nil {
+				serr = errors.Join(serr, mapSyncErr(cerr))
+			}
+		}
+		return nil, storeErr(op, opt.Some(key), opt.None[int](), serr)
+	}
+	if err != nil {
+		return nil, storeErr(op, opt.Some(key), opt.None[int](), ErrNotFound)
+	}
+	return file, nil
+}
+
+func (r *fileReader) Get(ctx context.Context, key backupfmt.ObjectKey) (data []byte, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, storeErr(OpGet, opt.Some(key), opt.None[int](), err)
 	}
@@ -142,9 +183,9 @@ func (f *fileStore) Get(ctx context.Context, key backupfmt.ObjectKey) (data []by
 	if err := checkNetworkFault(OpGet, opt.Some(key)); err != nil {
 		return nil, err
 	}
-	file, err := f.root.Open(key.String())
+	file, err := r.open(OpGet, key)
 	if err != nil {
-		return nil, storeErr(OpGet, opt.Some(key), opt.None[int](), mapFileErr(err))
+		return nil, err
 	}
 	defer func() {
 		if cerr := file.Close(); cerr != nil {
@@ -158,7 +199,7 @@ func (f *fileStore) Get(ctx context.Context, key backupfmt.ObjectKey) (data []by
 	return data, nil
 }
 
-func (f *fileStore) GetRange(ctx context.Context, key backupfmt.ObjectKey, offset, n int64) (data []byte, err error) {
+func (r *fileReader) GetRange(ctx context.Context, key backupfmt.ObjectKey, offset, n int64) (data []byte, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, storeErr(OpGetRange, opt.Some(key), opt.None[int](), err)
 	}
@@ -171,9 +212,9 @@ func (f *fileStore) GetRange(ctx context.Context, key backupfmt.ObjectKey, offse
 	if err := checkNetworkFault(OpGetRange, opt.Some(key)); err != nil {
 		return nil, err
 	}
-	file, err := f.root.Open(key.String())
+	file, err := r.open(OpGetRange, key)
 	if err != nil {
-		return nil, storeErr(OpGetRange, opt.Some(key), opt.None[int](), mapFileErr(err))
+		return nil, err
 	}
 	defer func() {
 		if cerr := file.Close(); cerr != nil {
@@ -210,7 +251,7 @@ func (f *fileStore) List(ctx context.Context, prefix string) ([]ObjectInfo, erro
 	return f.listSorted(ctx, prefix)
 }
 
-func (f *fileStore) ListPage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListPageResult, error) {
+func (r *fileReader) ListPage(ctx context.Context, prefix string, cursor opt.Val[PageCursor], maxKeys int) (ListPageResult, error) {
 	if err := ctx.Err(); err != nil {
 		return ListPageResult{}, storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), err)
 	}
@@ -228,7 +269,7 @@ func (f *fileStore) ListPage(ctx context.Context, prefix string, cursor opt.Val[
 	if err := checkNetworkFault(OpList, opt.None[backupfmt.ObjectKey]()); err != nil {
 		return ListPageResult{}, err
 	}
-	all, err := f.listSorted(ctx, prefix)
+	all, err := r.listSorted(ctx, prefix)
 	if err != nil {
 		return ListPageResult{}, err
 	}
@@ -247,9 +288,9 @@ func (f *fileStore) ListPage(ctx context.Context, prefix string, cursor opt.Val[
 	return ListPageResult{Objects: out, NextCursor: nextCursor}, nil
 }
 
-func (f *fileStore) listSorted(ctx context.Context, prefix string) ([]ObjectInfo, error) {
+func (r *fileReader) listSorted(ctx context.Context, prefix string) ([]ObjectInfo, error) {
 	var out []ObjectInfo
-	if err := f.walkDir(ctx, ".", prefix, &out); err != nil {
+	if err := r.walkDir(ctx, ".", prefix, &out); err != nil {
 		return nil, err
 	}
 	slices.SortFunc(out, func(a, b ObjectInfo) int {
@@ -258,11 +299,11 @@ func (f *fileStore) listSorted(ctx context.Context, prefix string) ([]ObjectInfo
 	return out, nil
 }
 
-func (f *fileStore) walkDir(ctx context.Context, dir, prefix string, out *[]ObjectInfo) error {
+func (r *fileReader) walkDir(ctx context.Context, dir, prefix string, out *[]ObjectInfo) error {
 	if err := ctx.Err(); err != nil {
 		return storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), err)
 	}
-	names, err := f.root.List(dir)
+	names, err := r.root.List(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -279,7 +320,7 @@ func (f *fileStore) walkDir(ctx context.Context, dir, prefix string, out *[]Obje
 		} else {
 			rel = dir + "/" + name
 		}
-		info, serr := f.root.Stat(rel)
+		info, serr := r.root.Stat(rel)
 		if errors.Is(serr, fs.ErrNotExist) {
 			continue
 		}
@@ -290,7 +331,7 @@ func (f *fileStore) walkDir(ctx context.Context, dir, prefix string, out *[]Obje
 			if prefix != "" && !strings.HasPrefix(rel+"/", prefix) && !strings.HasPrefix(prefix, rel+"/") {
 				continue
 			}
-			if err := f.walkDir(ctx, rel, prefix, out); err != nil {
+			if err := r.walkDir(ctx, rel, prefix, out); err != nil {
 				return err
 			}
 			continue
@@ -303,6 +344,11 @@ func (f *fileStore) walkDir(ctx context.Context, dir, prefix string, out *[]Obje
 			return storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), errInvalidObjectKey)
 		}
 		*out = append(*out, ObjectInfo{Key: k, Size: info.Size()})
+	}
+	// Settle after the last Stat, because a name that is gone at its Stat also
+	// becomes a part of the answer.
+	if err := r.settle(dir); err != nil {
+		return storeErr(OpList, opt.None[backupfmt.ObjectKey](), opt.None[int](), err)
 	}
 	return nil
 }
@@ -317,15 +363,8 @@ func (f *fileStore) Delete(ctx context.Context, key backupfmt.ObjectKey) error {
 	if err := checkNetworkFault(OpDelete, opt.Some(key)); err != nil {
 		return err
 	}
-	err := f.root.Remove(key.String())
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return storeErr(OpDelete, opt.Some(key), opt.None[int](), mapFileErr(err))
-	}
-	if serr := f.syncParent(key.String()); serr != nil && !errors.Is(serr, fs.ErrNotExist) {
-		return storeErr(OpDelete, opt.Some(key), opt.None[int](), mapFileErr(serr))
+	if err := f.names.remove(key.String()); err != nil {
+		return storeErr(OpDelete, opt.Some(key), opt.None[int](), err)
 	}
 	return nil
 }
@@ -348,7 +387,7 @@ func (f *fileStore) StartMultipart(ctx context.Context, key backupfmt.ObjectKey,
 	if err != nil {
 		return MultipartUpload{}, storeErr(OpStartMultipart, opt.Some(key), opt.None[int](), err)
 	}
-	if err := f.ensureDir(OpStartMultipart, opt.Some(key), path.Join(tmpDirName, string(uploadID))); err != nil {
+	if err := f.ensureDir(OpStartMultipart, key, path.Join(tmpDirName, string(uploadID))); err != nil {
 		return MultipartUpload{}, err
 	}
 	return MultipartUpload{Key: key, UploadID: uploadID, PartSize: partSize}, nil
@@ -465,17 +504,14 @@ func (f *fileStore) CompleteMultipart(ctx context.Context, upload MultipartUploa
 	if err := f.ensureParent(OpCompleteUpload, upload.Key); err != nil {
 		return f.cleanupTmp(err, stagingRel)
 	}
-	if err := f.root.Rename(stagingRel, upload.Key.String()); err != nil {
-		return f.cleanupTmp(storeErr(OpCompleteUpload, opt.Some(upload.Key), opt.None[int](), mapFileErr(err)), stagingRel)
-	}
-	if err := f.syncParent(upload.Key.String()); err != nil {
-		return storeErr(OpCompleteUpload, opt.Some(upload.Key), opt.None[int](), mapFileErr(err))
+	if err := f.names.publish(stagingRel, upload.Key.String()); err != nil {
+		return f.cleanupTmp(storeErr(OpCompleteUpload, opt.Some(upload.Key), opt.None[int](), err), stagingRel)
 	}
 	if err := f.removeUploadDir(dirRel); err != nil {
 		return storeErr(OpCompleteUpload, opt.Some(upload.Key), opt.None[int](), mapFileErr(err))
 	}
 	if err := f.root.SyncDir(tmpDirName); err != nil {
-		return storeErr(OpCompleteUpload, opt.Some(upload.Key), opt.None[int](), mapFileErr(err))
+		return storeErr(OpCompleteUpload, opt.Some(upload.Key), opt.None[int](), mapSyncErr(err))
 	}
 	return nil
 }
@@ -599,22 +635,22 @@ func (f *fileStore) AbortIncomplete(ctx context.Context, upload IncompleteUpload
 	return nil
 }
 
-func (f *fileStore) Close() error {
-	f.mu.Lock()
-	if f.closed {
-		f.mu.Unlock()
+func (r *fileReader) Close() error {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
 		return nil
 	}
-	f.closed = true
-	f.mu.Unlock()
-	if err := f.root.Close(); err != nil {
+	r.closed = true
+	r.mu.Unlock()
+	if err := r.root.Close(); err != nil {
 		return storeErr(OpClose, opt.None[backupfmt.ObjectKey](), opt.None[int](), mapFileErr(err))
 	}
 	return nil
 }
 
 func (f *fileStore) writeSyncedFile(op Op, key backupfmt.ObjectKey, rel string, data []byte) (err error) {
-	if err := f.ensureDir(op, opt.Some(key), tmpDirName); err != nil {
+	if err := f.ensureDir(op, key, tmpDirName); err != nil {
 		return err
 	}
 	file, err := f.root.Create(rel)
@@ -755,89 +791,14 @@ func (f *fileStore) copyVerifiedPart(key backupfmt.ObjectKey, partRel string, wa
 }
 
 func (f *fileStore) ensureParent(op Op, key backupfmt.ObjectKey) error {
-	return f.ensureDir(op, opt.Some(key), path.Dir(key.String()))
+	return f.ensureDir(op, key, path.Dir(key.String()))
 }
 
-// ensureDir creates each missing directory segment in dirRel one level at a
-// time and syncs its parent directory before descending. It always Stats each
-// segment so externally removed directories are recreated and re-synced;
-// syncedDirs only skips redundant parent SyncDir calls for existing bounded
-// structural directories.
-func (f *fileStore) ensureDir(op Op, key opt.Val[backupfmt.ObjectKey], dirRel string) error {
-	cleaned := path.Clean(dirRel)
-	if cleaned == "." || cleaned == "" {
-		return nil
-	}
-	f.dirMu.Lock()
-	defer f.dirMu.Unlock()
-	cur := "."
-	for seg := range strings.SplitSeq(cleaned, "/") {
-		next := seg
-		if cur != "." {
-			next = cur + "/" + seg
-		}
-		info, err := f.root.Stat(next)
-		if err != nil {
-			if !errors.Is(err, fs.ErrNotExist) {
-				return storeErr(op, key, opt.None[int](), mapFileErr(err))
-			}
-			f.forgetSyncedDirLocked(next)
-			if merr := f.root.MkdirAll(next); merr != nil {
-				return storeErr(op, key, opt.None[int](), mapFileErr(merr))
-			}
-		} else if !info.IsDir() {
-			f.forgetSyncedDirLocked(next)
-			return storeErr(op, key, opt.None[int](), errIOFailure)
-		} else if _, ok := f.syncedDirs[next]; ok {
-			cur = next
-			continue
-		}
-		if serr := f.root.SyncDir(cur); serr != nil {
-			return storeErr(op, key, opt.None[int](), mapFileErr(serr))
-		}
-		if isCacheableDir(next) {
-			f.syncedDirs[next] = struct{}{}
-		}
-		cur = next
+func (f *fileStore) ensureDir(op Op, key backupfmt.ObjectKey, dirRel string) error {
+	if err := f.names.ensureDir(dirRel); err != nil {
+		return storeErr(op, opt.Some(key), opt.None[int](), err)
 	}
 	return nil
-}
-
-// isCacheableDir reports whether dirRel is a bounded structural directory
-// whose parent entry durability may be cached in syncedDirs. Per-upload
-// directories under ".tmp/" and per-base directories under
-// "shards/<id>/bases/" are excluded so syncedDirs stays O(shards).
-func isCacheableDir(dirRel string) bool {
-	switch dirRel {
-	case tmpDirName, "watermarks", "shards":
-		return true
-	}
-	rest, ok := strings.CutPrefix(dirRel, "shards/")
-	if !ok {
-		return false
-	}
-	shard, sub, hasSub := strings.Cut(rest, "/")
-	if !hasSub {
-		return shard != ""
-	}
-	switch sub {
-	case "objects", "bases", "wal":
-		return true
-	default:
-		return false
-	}
-}
-
-func (f *fileStore) forgetSyncedDirLocked(dirRel string) {
-	cleaned := path.Clean(dirRel)
-	prefix := cleaned + "/"
-	maps.DeleteFunc(f.syncedDirs, func(k string, _ struct{}) bool {
-		return k == cleaned || strings.HasPrefix(k, prefix)
-	})
-}
-
-func (f *fileStore) syncParent(rel string) error {
-	return f.root.SyncDir(path.Dir(rel))
 }
 
 func (f *fileStore) cleanupTmp(baseErr error, rel string) error {
@@ -861,6 +822,17 @@ func (f *fileStore) removeUploadDir(dirRel string) error {
 		return err
 	}
 	return nil
+}
+
+func mapSyncErr(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	default:
+		return errIOFailure
+	}
 }
 
 func mapFileErr(err error) error {

@@ -3,11 +3,9 @@ package queryprocessor
 import (
 	"context"
 	"crypto/sha256"
-	"math"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/fencetoken"
-	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/idempotency"
@@ -110,7 +108,7 @@ func (p *Processor) replayPeeked(ctx context.Context, tx *txn.Tx, b *batchRun, p
 		if err := tx.Close(); err != nil {
 			return "", true, err
 		}
-		if err := p.router.AwaitJobStopBarrier(ctx, ids.JobID{}, math.MaxUint64, snapCatalog); err != nil {
+		if err := p.router.AwaitJobStopBarrier(ctx, StopAllJobs{}, snapCatalog); err != nil {
 			return "", true, err
 		}
 	}

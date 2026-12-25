@@ -2,11 +2,15 @@ package jobrunner
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"math"
 	"sync"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
 
 type activeChunk struct {
@@ -61,27 +65,37 @@ func (t *chunkTracker) begin(parent context.Context, jobID ids.JobID, stopSeq ui
 	}
 }
 
-func (t *chunkTracker) cancelAndWait(ctx context.Context, jobID ids.JobID, stopSeq uint64) error {
+// cancelJob cancels the chunks of jobID whose StopSeq is below stopSeq, and
+// returns a channel for each that closes when the chunk ends.
+func (t *chunkTracker) cancelJob(jobID ids.JobID, stopSeq uint64) []<-chan struct{} {
 	t.mu.Lock()
-	var waits []chan struct{}
-	if jobID.IsZero() {
-		for _, list := range t.byJob {
-			for _, c := range list {
-				if c.stopSeq < stopSeq {
-					c.cancel()
-					waits = append(waits, c.done)
-				}
-			}
-		}
-	} else {
-		for _, c := range t.byJob[jobID] {
-			if c.stopSeq < stopSeq {
-				c.cancel()
-				waits = append(waits, c.done)
-			}
+	defer t.mu.Unlock()
+	var waits []<-chan struct{}
+	for _, c := range t.byJob[jobID] {
+		if c.stopSeq < stopSeq {
+			c.cancel()
+			waits = append(waits, c.done)
 		}
 	}
-	t.mu.Unlock()
+	return waits
+}
+
+// cancelAll cancels the chunks of every job, and returns a channel for each
+// that closes when the chunk ends.
+func (t *chunkTracker) cancelAll() []<-chan struct{} {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var waits []<-chan struct{}
+	for _, list := range t.byJob {
+		for _, c := range list {
+			c.cancel()
+			waits = append(waits, c.done)
+		}
+	}
+	return waits
+}
+
+func awaitChunks(ctx context.Context, waits []<-chan struct{}) error {
 	for _, done := range waits {
 		select {
 		case <-done:
@@ -92,17 +106,34 @@ func (t *chunkTracker) cancelAndWait(ctx context.Context, jobID ids.JobID, stopS
 	return nil
 }
 
-// AwaitStopBarrier cancels all local in-flight chunk executions for jobID
-// whose StopSeq is strictly less than stopSeq (or across all jobs when jobID
-// is zero, as on DROP CASCADE replay), awaits SyncAllTo at commitLSN, cancels
-// and awaits any straggler chunk that began against pre-commitLSN state, and
-// requests orphan 0x27 cleanup on every Data Shard when stopSeq is
-// math.MaxUint64 (terminal KILL JOB or DROP CASCADE).
-func (r *Runner) AwaitStopBarrier(ctx context.Context, jobID ids.JobID, stopSeq uint64, commitLSN logentry.LSN) error {
+// AwaitStopBarrier cancels the local in-flight chunk executions that target
+// names, awaits SyncAllTo at commitLSN, cancels and awaits any straggler chunk
+// that began against pre-commitLSN state, and requests orphan 0x27 cleanup on
+// every Data Shard when the target ends its jobs (StopAllJobs, or StopOneJob
+// with the StopSeq math.MaxUint64). A StopOneJob with a zero JobID is an
+// error, and cancels nothing.
+func (r *Runner) AwaitStopBarrier(ctx context.Context, target queryprocessor.StopBarrierTarget, commitLSN logentry.LSN) error {
 	if r == nil {
 		return nil
 	}
-	if err := r.chunks.cancelAndWait(ctx, jobID, stopSeq); err != nil {
+	var (
+		cancel func() []<-chan struct{}
+		ends   bool
+	)
+	switch t := target.(type) {
+	case queryprocessor.StopOneJob:
+		if t.JobID.IsZero() {
+			return dberr.Internal(errors.New("the stop barrier of one job has no job ID"))
+		}
+		cancel = func() []<-chan struct{} { return r.chunks.cancelJob(t.JobID, t.StopSeq) }
+		ends = t.StopSeq == math.MaxUint64
+	case queryprocessor.StopAllJobs:
+		cancel = r.chunks.cancelAll
+		ends = true
+	default:
+		return dberr.Internal(fmt.Errorf("unknown stop barrier target %T", target))
+	}
+	if err := awaitChunks(ctx, cancel()); err != nil {
 		return err
 	}
 	if cfg := r.cfg.Load(); cfg != nil && commitLSN > 0 {
@@ -110,10 +141,10 @@ func (r *Runner) AwaitStopBarrier(ctx context.Context, jobID ids.JobID, stopSeq 
 			return err
 		}
 	}
-	if err := r.chunks.cancelAndWait(ctx, jobID, stopSeq); err != nil {
+	if err := awaitChunks(ctx, cancel()); err != nil {
 		return err
 	}
-	if stopSeq == math.MaxUint64 {
+	if ends {
 		for _, sid := range r.dataShardIDs {
 			r.WakeShard(sid, true)
 		}

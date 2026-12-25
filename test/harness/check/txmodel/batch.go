@@ -169,7 +169,7 @@ type BatchRun struct {
 	// completed tracks completed_event (0x26) point keys and delete ranges
 	// authorized by statements executed in this batch.
 	completed completedExpect
-	// jobs tracks job (0x06) mutations authorized by DROP ... CASCADE.
+	// jobs tracks the job (0x06) mutations of DROP ... CASCADE.
 	jobs jobExpect
 	// wrong holds what the entry lacks for the statements to run.
 	wrong []string
@@ -802,7 +802,7 @@ func (b *BatchRun) Run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			return nil, err
 		}
 		if s.Cascade {
-			b.jobs.allowDropTable(t)
+			b.jobs.expectDropTable(t)
 		}
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, s.Name.Name.Name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(t.ID))] = true

@@ -153,19 +153,23 @@ func TestCheckRowWritesJobKeyDropTableCascade(t *testing.T) {
 		t.Fatalf("DROP TABLE CASCADE with killed pending job got violations: %v", viols)
 	}
 
+	if viols := runCheck("DROP TABLE t CASCADE", baseMuts()); len(viols) != 1 || !strings.HasPrefix(viols[0], "TX-2: does not write the job key") {
+		t.Fatalf("DROP TABLE CASCADE without the job put = %v, want 1 TX-2 violation", viols)
+	}
+
 	running1 := logentry.TablePut{Key: keyspace.JobKey(jid1), Value: encodeTestJobRecord(t, jid1, jobfmt.StatusRunning{})}
-	if viols := runCheck("DROP TABLE t CASCADE", baseMuts(running1)); len(viols) != 1 || !strings.Contains(viols[0], "TX-2") {
-		t.Fatalf("DROP TABLE CASCADE with RUNNING job put = %v, want 1 TX-2 violation", viols)
+	if viols := runCheck("DROP TABLE t CASCADE", baseMuts(running1)); len(viols) != 2 || !strings.Contains(viols[0], "TX-2") || !strings.Contains(viols[1], "does not write") {
+		t.Fatalf("DROP TABLE CASCADE with RUNNING job put = %v, want 2 TX-2 violation", viols)
 	}
 
 	otherKilled := logentry.TablePut{Key: keyspace.JobKey(jid2), Value: encodeTestJobRecord(t, jid2, jobfmt.StatusKilled{FinishedAt: 123})}
-	if viols := runCheck("DROP TABLE t CASCADE", baseMuts(otherKilled)); len(viols) != 1 || !strings.Contains(viols[0], "TX-2") {
-		t.Fatalf("DROP TABLE CASCADE with unexplained job put = %v, want 1 TX-2 violation", viols)
+	if viols := runCheck("DROP TABLE t CASCADE", baseMuts(otherKilled)); len(viols) != 2 || !strings.Contains(viols[0], "TX-2") || !strings.Contains(viols[1], "does not write") {
+		t.Fatalf("DROP TABLE CASCADE with unexplained job put = %v, want 2 TX-2 violation", viols)
 	}
 
 	del1 := logentry.TableDelete{Key: keyspace.JobKey(jid1)}
-	if viols := runCheck("DROP TABLE t CASCADE", baseMuts(del1)); len(viols) != 1 || !strings.Contains(viols[0], "TX-2") {
-		t.Fatalf("DROP TABLE CASCADE with job delete = %v, want 1 TX-2 violation", viols)
+	if viols := runCheck("DROP TABLE t CASCADE", baseMuts(del1)); len(viols) != 2 || !strings.Contains(viols[0], "TX-2") || !strings.Contains(viols[1], "does not write") {
+		t.Fatalf("DROP TABLE CASCADE with job delete = %v, want 2 TX-2 violation", viols)
 	}
 
 	if viols := runCheck("DROP TABLE t", baseMuts(killed1)); len(viols) != 1 || !strings.Contains(viols[0], "TX-2") {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -32,8 +33,7 @@ import (
 )
 
 type barrierCall struct {
-	jobID     ids.JobID
-	stopSeq   uint64
+	target    StopBarrierTarget
 	commitLSN logentry.LSN
 }
 
@@ -43,8 +43,8 @@ type barrierRecordingRouter struct {
 	err   error
 }
 
-func (r *barrierRecordingRouter) AwaitJobStopBarrier(_ context.Context, jobID ids.JobID, stopSeq uint64, commitLSN logentry.LSN) error {
-	r.calls = append(r.calls, barrierCall{jobID: jobID, stopSeq: stopSeq, commitLSN: commitLSN})
+func (r *barrierRecordingRouter) AwaitJobStopBarrier(_ context.Context, target StopBarrierTarget, commitLSN logentry.LSN) error {
+	r.calls = append(r.calls, barrierCall{target: target, commitLSN: commitLSN})
 	return r.err
 }
 
@@ -120,7 +120,7 @@ func TestControlJobLifecycleConvergenceEventsAuditAndBarrier(t *testing.T) {
 	if err != nil || res.State != "PAUSED" || !res.Changed {
 		t.Fatalf("PAUSE JOB = (%+v, %v), want {PAUSED true}", res, err)
 	}
-	if len(recRouter.calls) != 1 || recRouter.calls[0].jobID != jid || recRouter.calls[0].stopSeq != 1 || recRouter.calls[0].commitLSN == 0 {
+	if len(recRouter.calls) != 1 || recRouter.calls[0].target != (StopOneJob{JobID: jid, StopSeq: 1}) || recRouter.calls[0].commitLSN == 0 {
 		t.Fatalf("PAUSE barrier calls = %+v, want 1 call with stopSeq=1", recRouter.calls)
 	}
 	if countEventLines(logBuf.String(), "job_state_changed") != 1 || countEventLines(logBuf.String(), "audit") != 1 {
@@ -137,7 +137,7 @@ func TestControlJobLifecycleConvergenceEventsAuditAndBarrier(t *testing.T) {
 	if err != nil || res.State != "PAUSED" || res.Changed {
 		t.Fatalf("convergent PAUSE JOB = (%+v, %v), want {PAUSED false}", res, err)
 	}
-	if len(recRouter.calls) != 1 || recRouter.calls[0].jobID != jid || recRouter.calls[0].stopSeq != 1 {
+	if len(recRouter.calls) != 1 || recRouter.calls[0].target != (StopOneJob{JobID: jid, StopSeq: 1}) {
 		t.Fatalf("convergent PAUSE barrier calls = %+v, want 1 call with stopSeq=1", recRouter.calls)
 	}
 	if countEventLines(logBuf.String(), "job_state_changed") != 0 || countEventLines(logBuf.String(), "audit") != 0 {
@@ -175,7 +175,7 @@ func TestControlJobLifecycleConvergenceEventsAuditAndBarrier(t *testing.T) {
 	if err != nil || res.State != "KILLED" || !res.Changed {
 		t.Fatalf("KILL JOB = (%+v, %v), want {KILLED true}", res, err)
 	}
-	if len(recRouter.calls) != 1 || recRouter.calls[0].jobID != jid || recRouter.calls[0].stopSeq != math.MaxUint64 {
+	if len(recRouter.calls) != 1 || recRouter.calls[0].target != (StopOneJob{JobID: jid, StopSeq: math.MaxUint64}) {
 		t.Fatalf("KILL barrier calls = %+v, want 1 call with MaxUint64", recRouter.calls)
 	}
 	if countEventLines(logBuf.String(), "job_state_changed") != 1 || countEventLines(logBuf.String(), "audit") != 1 {
@@ -203,7 +203,7 @@ func TestControlJobLifecycleConvergenceEventsAuditAndBarrier(t *testing.T) {
 	if err != nil || res.State != "KILLED" || res.Changed {
 		t.Fatalf("convergent KILL JOB = (%+v, %v), want {KILLED false}", res, err)
 	}
-	if len(recRouter.calls) != 1 || recRouter.calls[0].stopSeq != math.MaxUint64 {
+	if len(recRouter.calls) != 1 || recRouter.calls[0].target != (StopOneJob{JobID: jid, StopSeq: math.MaxUint64}) {
 		t.Fatalf("convergent KILL barrier calls = %+v, want 1 call with MaxUint64", recRouter.calls)
 	}
 	if countEventLines(logBuf.String(), "job_state_changed") != 0 || countEventLines(logBuf.String(), "audit") != 0 {
@@ -467,7 +467,7 @@ func TestControlJobAuthVisibilityAndMigrationFallback(t *testing.T) {
 	recRouter := &barrierRecordingRouter{ShardRouter: l.router}
 	l.router = recRouter
 	batch(t, l, step("DROP SCHEMA s1 CASCADE"))
-	if len(recRouter.calls) != 1 || recRouter.calls[0].jobID != userJob || recRouter.calls[0].stopSeq != math.MaxUint64 {
+	if len(recRouter.calls) != 1 || recRouter.calls[0].target != (StopOneJob{JobID: userJob, StopSeq: math.MaxUint64}) {
 		t.Fatalf("DROP SCHEMA CASCADE barrier calls = %+v, want 1 call with MaxUint64", recRouter.calls)
 	}
 	if countEventLines(logBuf.String(), "job_state_changed") != 1 || !strings.Contains(logBuf.String(), `"state":"KILLED"`) {
@@ -709,7 +709,7 @@ func TestDropTableCascadeIdempotencyReplayEnforcesBarrier(t *testing.T) {
 	if !errors.Is(err, errBarrier) {
 		t.Fatalf("attempt 1 err = %v, want %v", err, errBarrier)
 	}
-	if len(recRouter.calls) != 1 || recRouter.calls[0].jobID != jid || recRouter.calls[0].stopSeq != math.MaxUint64 {
+	if len(recRouter.calls) != 1 || recRouter.calls[0].target != (StopOneJob{JobID: jid, StopSeq: math.MaxUint64}) {
 		t.Fatalf("attempt 1 barrier calls = %+v, want 1 call for %s", recRouter.calls, jid)
 	}
 
@@ -722,7 +722,7 @@ func TestDropTableCascadeIdempotencyReplayEnforcesBarrier(t *testing.T) {
 	if replayed {
 		t.Fatal("attempt 2 returned replayed success while stop barrier failed")
 	}
-	if len(recRouter.calls) != 1 || recRouter.calls[0].stopSeq != math.MaxUint64 || recRouter.calls[0].commitLSN == 0 {
+	if len(recRouter.calls) != 1 || recRouter.calls[0].target != (StopAllJobs{}) || recRouter.calls[0].commitLSN == 0 {
 		t.Fatalf("attempt 2 barrier calls = %+v, want 1 call with MaxUint64 and non-zero commitLSN", recRouter.calls)
 	}
 
@@ -736,8 +736,59 @@ func TestDropTableCascadeIdempotencyReplayEnforcesBarrier(t *testing.T) {
 	if !replayed {
 		t.Fatal("attempt 3 did not replay response")
 	}
-	if len(recRouter.calls) != 1 || recRouter.calls[0].stopSeq != math.MaxUint64 || recRouter.calls[0].commitLSN == 0 {
+	if len(recRouter.calls) != 1 || recRouter.calls[0].target != (StopAllJobs{}) || recRouter.calls[0].commitLSN == 0 {
 		t.Fatalf("attempt 3 barrier calls = %+v, want 1 call with MaxUint64 and non-zero commitLSN", recRouter.calls)
+	}
+}
+
+// replayKey returns the idempotency key of one attempt, and reports whether the
+// attempt replayed the stored response.
+func replayKey(key string) (*Idempotency, *bool) {
+	replayed := new(false)
+	return &Idempotency{
+		Key:      key,
+		TTL:      time.Hour,
+		Hash:     [32]byte{0x51},
+		Response: func() ([]byte, error) { return []byte(key), nil },
+		Replay: func([]byte) error {
+			*replayed = true
+			return nil
+		},
+	}, replayed
+}
+
+func TestDropIdempotencyReplayBarrierOnlyAfterCascade(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want []StopBarrierTarget
+	}{
+		{"DROP TABLE without CASCADE", "DROP TABLE rs.t", nil},
+		{"DROP SCHEMA CASCADE", "DROP SCHEMA rs CASCADE", []StopBarrierTarget{StopAllJobs{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+			batch(t, l, step("CREATE SCHEMA rs"), step("CREATE TABLE rs.t (id INT64, PRIMARY KEY (id))"))
+			recRouter := &barrierRecordingRouter{ShardRouter: l.router}
+			l.router = recRouter
+
+			key, _ := replayKey("drop-replay-key")
+			if _, _, err := l.ExecuteCatalogTx(t.Context(), []Step{step(tc.sql)}, nil, key); err != nil {
+				t.Fatal(err)
+			}
+			recRouter.calls = nil
+			key, replayed := replayKey("drop-replay-key")
+			if _, _, err := l.ExecuteCatalogTx(t.Context(), []Step{step(tc.sql)}, nil, key); err != nil || !*replayed {
+				t.Fatalf("replay = (replayed=%t, err=%v), want (true, nil)", *replayed, err)
+			}
+			var got []StopBarrierTarget
+			for _, c := range recRouter.calls {
+				got = append(got, c.target)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("replay barrier targets = %#v, want %#v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -878,52 +929,63 @@ func TestControlJobRevokeBeforeCommitHidesExistence(t *testing.T) {
 		{"hidden without system.jobs SELECT", "r_rev_hide", "tok_rev_hide", 93, false, reasons.ObjectNotFound},
 		{"visible with system.jobs SELECT", "r_rev_vis", "tok_rev_vis", 94, true, reasons.PermissionDenied},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
-			steps := []Step{
-				step("CREATE SCHEMA rs1"),
-				step("CREATE SCHEMA rs2"),
-				step("CREATE TABLE rs1.t (id INT64, k INT64, PRIMARY KEY (id))"),
-				step("CREATE ROLE " + tc.role),
-				step("GRANT ALTER ON SCHEMA rs1 TO " + tc.role),
-				step("GRANT ALTER ON SCHEMA rs2 TO " + tc.role),
-			}
-			if tc.grantSel {
-				steps = append(steps, step("GRANT SELECT ON TABLE system.jobs TO "+tc.role))
-			}
-			batch(t, l, steps...)
-			_, lp := mintNamedToken(t, l, tc.role, tc.token, tc.seed)
-			jc, err := auth.AuthorizeJob(lp, tenant.Key{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			jid := startAddIndexForTest(t, l, "rs1.t", "k")
-
-			origRouter := l.router
-			origAuthRouter := l.auth.router
-			revoked := false
-			hook := &metaVersionHookRouter{
-				ShardRouter: origRouter,
-				onMetaVersion: func(call int) {
-					if call == 2 && !revoked {
-						revoked = true
-						batch(t, l, step("REVOKE ALTER ON SCHEMA rs1 FROM "+tc.role))
+		for _, verb := range []string{"PAUSE JOB", "RESUME JOB", "KILL JOB"} {
+			t.Run(verb+" "+tc.name, func(t *testing.T) {
+				l := newEnv(t, true).start(t, clock.NewVirtual(clock.Real{}))
+				steps := []Step{
+					step("CREATE SCHEMA rs1"),
+					step("CREATE SCHEMA rs2"),
+					step("CREATE TABLE rs1.t (id INT64, k INT64, PRIMARY KEY (id))"),
+					step("CREATE ROLE " + tc.role),
+					step("GRANT ALTER ON SCHEMA rs1 TO " + tc.role),
+					step("GRANT ALTER ON SCHEMA rs2 TO " + tc.role),
+				}
+				if tc.grantSel {
+					steps = append(steps, step("GRANT SELECT ON TABLE system.jobs TO "+tc.role))
+				}
+				batch(t, l, steps...)
+				_, lp := mintNamedToken(t, l, tc.role, tc.token, tc.seed)
+				jc, err := auth.AuthorizeJob(lp, tenant.Key{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				jid := startAddIndexForTest(t, l, "rs1.t", "k")
+				if verb == "RESUME JOB" {
+					if _, err := l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB '"+jid.String()+"'", nil, internalcap.MintLoopbackJob()); err != nil {
+						t.Fatal(err)
 					}
-				},
-			}
-			l.router = hook
-			l.auth.router = hook
-			defer func() {
-				l.router = origRouter
-				l.auth.router = origAuthRouter
-			}()
+				}
+				before := readJobRecordDirect(t, l, jid)
 
-			_, err = l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, "PAUSE JOB '"+jid.String()+"'", nil, jc)
-			if !revoked {
-				t.Fatal("test hook did not revoke privilege before commit")
-			}
-			wantReason(t, tc.name, err, tc.wantErr)
-		})
+				origRouter := l.router
+				origAuthRouter := l.auth.router
+				revoked := false
+				hook := &metaVersionHookRouter{
+					ShardRouter: origRouter,
+					onMetaVersion: func(call int) {
+						if call == 2 && !revoked {
+							revoked = true
+							batch(t, l, step("REVOKE ALTER ON SCHEMA rs1 FROM "+tc.role))
+						}
+					},
+				}
+				l.router = hook
+				l.auth.router = hook
+				defer func() {
+					l.router = origRouter
+					l.auth.router = origAuthRouter
+				}()
+
+				_, err = l.ControlJob(t.Context(), tenant.Key{}, fencetoken.Digest{}, verb+" '"+jid.String()+"'", nil, jc)
+				if !revoked {
+					t.Fatal("test hook did not revoke privilege before commit")
+				}
+				wantReason(t, tc.name, err, tc.wantErr)
+				if after := readJobRecordDirect(t, l, jid); after.State() != before.State() {
+					t.Fatalf("job state after the revoked %s = %s, want %s", verb, after.State(), before.State())
+				}
+			})
+		}
 	}
 }
 
@@ -949,7 +1011,7 @@ func TestDropTableCascadeRunAloneBatch(t *testing.T) {
 	if wrapped.aloneCalls.Load() < 1 {
 		t.Fatalf("aloneCalls = %d, want >= 1", wrapped.aloneCalls.Load())
 	}
-	if len(recRouter.calls) != 1 || recRouter.calls[0].jobID != jid || recRouter.calls[0].stopSeq != math.MaxUint64 {
+	if len(recRouter.calls) != 1 || recRouter.calls[0].target != (StopOneJob{JobID: jid, StopSeq: math.MaxUint64}) {
 		t.Fatalf("runAloneBatch barrier calls = %+v, want 1 call for %s with MaxUint64", recRouter.calls, jid)
 	}
 	if countEventLines(logBuf.String(), "job_state_changed") != 1 || !strings.Contains(logBuf.String(), `"state":"KILLED"`) {

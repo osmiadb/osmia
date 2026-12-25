@@ -24,13 +24,12 @@
 //   - A chunk that fails with an unclassified error is reported, and the worker
 //     moves to the next job.
 //   - AwaitStopBarrier coordinates with chunkTracker in three steps: cancel
-//     and wait for every active chunk whose StopSeq is strictly less than the
-//     target stopSeq (across all jobs when jobID is zero, as on DROP CASCADE
-//     replay), call SyncAllTo at commitLSN so every Data Shard observes the
-//     committed state, and cancel and wait once more for any straggler chunk
-//     that started against pre-commitLSN state. When stopSeq is
-//     math.MaxUint64, AwaitStopBarrier also wakes every Data Shard with
-//     sweepNeeded set to clean up orphan 0x27 progress keys.
+//     and wait for every active chunk that its target names, call SyncAllTo at
+//     commitLSN so every Data Shard observes the committed state, and cancel
+//     and wait once more for any straggler chunk that started against
+//     pre-commitLSN state. When the target ends its jobs, AwaitStopBarrier
+//     also wakes every Data Shard with sweepNeeded set to clean up orphan 0x27
+//     progress keys.
 package jobrunner
 
 import (

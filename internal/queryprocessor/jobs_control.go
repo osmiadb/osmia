@@ -113,9 +113,6 @@ func controlJob(p *Processor, ctx context.Context, tn tenant.Key, fence fencetok
 	}
 	metaProc, hasMeta := metaProcessorOf(p)
 	if !p.sharedRefs.IsMultiShard() {
-		if !hasMeta {
-			return ControlJobResult{}, dberr.New(reasons.LeaderUnavailable, "the meta shard leader is unavailable")
-		}
 		found, err := hasJobOnShard(ctx, nil, metaProc, jobID)
 		if err != nil {
 			return ControlJobResult{}, err
@@ -195,12 +192,10 @@ func evalJobControlID(p *Processor, ctx context.Context, parsed *syntax.Parsed, 
 	if err != nil {
 		return ids.JobID{}, err
 	}
-	if u == ([ids.JobIDSize]byte{}) {
-		return ids.JobID{}, jobNotFoundErr(ids.JobID{})
-	}
 	jid, err := ids.JobIDFromBytes(u[:])
 	if err != nil {
-		return ids.JobID{}, dberr.NewMsg(reasons.InvalidValue, dberr.Sprintf("the ID of %s is not a valid job ID", dberr.Const(what)))
+		// The value has the size of a job ID, so it is the zero UUID.
+		return ids.JobID{}, jobNotFoundErr(ids.JobID{})
 	}
 	return jid, nil
 }
@@ -380,7 +375,7 @@ func controlJobOnce(
 			if err := closeTx(); err != nil {
 				return ControlJobResult{}, true, err
 			}
-			if err := owner.router.AwaitJobStopBarrier(ctx, jobID, stopSeq, snapCatalog); err != nil {
+			if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: stopSeq}, snapCatalog); err != nil {
 				return ControlJobResult{}, true, err
 			}
 			return ControlJobResult{State: jobfmt.JobStatePaused.String(), Changed: false}, true, nil
@@ -436,7 +431,7 @@ func controlJobOnce(
 			if cr.committed {
 				commitLSN = cr.catalogVersion
 			}
-			if err := owner.router.AwaitJobStopBarrier(ctx, jobID, newStopSeq, commitLSN); err != nil {
+			if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: newStopSeq}, commitLSN); err != nil {
 				return ControlJobResult{}, true, err
 			}
 			return ControlJobResult{State: jobfmt.JobStatePaused.String(), Changed: true}, true, nil
@@ -521,7 +516,7 @@ func controlJobOnce(
 			if err := closeTx(); err != nil {
 				return ControlJobResult{}, true, err
 			}
-			if err := owner.router.AwaitJobStopBarrier(ctx, jobID, math.MaxUint64, snapCatalog); err != nil {
+			if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: math.MaxUint64}, snapCatalog); err != nil {
 				return ControlJobResult{}, true, err
 			}
 			return ControlJobResult{State: jobfmt.JobStateKilled.String(), Changed: false}, true, nil
@@ -576,7 +571,7 @@ func controlJobOnce(
 		if cr.committed {
 			commitLSN = cr.catalogVersion
 		}
-		if err := owner.router.AwaitJobStopBarrier(ctx, jobID, math.MaxUint64, commitLSN); err != nil {
+		if err := owner.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: jobID, StopSeq: math.MaxUint64}, commitLSN); err != nil {
 			return ControlJobResult{}, true, err
 		}
 		return ControlJobResult{State: jobfmt.JobStateKilled.String(), Changed: true}, true, nil
@@ -939,7 +934,7 @@ func batchHasDropCascade(parsed []*syntax.Parsed) bool {
 func finishKilledJobs(ctx context.Context, p *Processor, killed []killedJobEntry, commitLSN logentry.LSN) error {
 	var errs []error
 	for _, k := range killed {
-		if err := p.router.AwaitJobStopBarrier(ctx, k.id, math.MaxUint64, commitLSN); err != nil {
+		if err := p.router.AwaitJobStopBarrier(ctx, StopOneJob{JobID: k.id, StopSeq: math.MaxUint64}, commitLSN); err != nil {
 			errs = append(errs, err)
 		}
 	}

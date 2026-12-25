@@ -266,7 +266,7 @@ func (r *multiRouter) CatchUpCatalogFor(ctx context.Context, minVersion logentry
 	return nil
 }
 
-func (*multiRouter) AwaitJobStopBarrier(context.Context, ids.JobID, uint64, logentry.LSN) error {
+func (*multiRouter) AwaitJobStopBarrier(context.Context, StopBarrierTarget, logentry.LSN) error {
 	return nil
 }
 

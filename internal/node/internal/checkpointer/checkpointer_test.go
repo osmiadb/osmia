@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -976,6 +977,157 @@ func TestCheckpointOutsideTaskWakesTaskForRearmedDeadline(t *testing.T) {
 		ex.RunUntilQuiet()
 		if made != 2 {
 			t.Fatalf("%d checkpoints are made after the deadline, want 2: the task never learned of the deadline", made)
+		}
+	})
+}
+
+// Checkpoint must clear amountDue so a stale amount request does not survive
+// and bypass pendingBefore on the next apply.
+func TestCheckpointClearsStaleAmountDue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		pending := int64(100)
+		made := 0
+		cp := amountCheckpointer(t, ex, clk, &pending, 0, &made)
+
+		if err := cp.AfterApply(ids.ShardID("global"), 1, 100); err != nil {
+			t.Fatal(err)
+		}
+		if err := cp.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		pending = 120
+		if err := cp.AfterApply(ids.ShardID("global"), 2, 99); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if made != 1 {
+			t.Fatalf("after Checkpoint cleared pending and next apply had pendingBefore=99 (<100), made = %d checkpoints, want 1", made)
+		}
+	})
+}
+
+// When an inline checkpoint in AfterApply re-arms dueAt after the task went
+// idle on a zero deadline, AfterApply must wake the task so the new deadline
+// is not lost.
+func TestAfterApplyInlineCheckpointWakesTaskForRearmedDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: clk, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		m := openTestMachine(t, clk, ex, "global")
+		var mu sync.Mutex
+		var saved logentry.LSN
+		var committedMu sync.Mutex
+		var committed logentry.LSN
+		var pending atomic.Int64
+		made := 0
+		inFirstSave := make(chan struct{})
+		releaseFirstSave := make(chan struct{})
+
+		cp := New(Config{
+			Clock:        clk,
+			Executor:     ex,
+			Amount:       100,
+			Interval:     30 * time.Minute,
+			PendingBytes: pending.Load,
+			SaveUptime: func() error {
+				made++
+				switch made {
+				case 1:
+					close(inFirstSave)
+					<-releaseFirstSave
+				case 2:
+					committedMu.Lock()
+					committed = 1
+					committedMu.Unlock()
+					pending.Store(0)
+				}
+				return nil
+			},
+			FlushRef: func() error { return nil },
+			WakeDisk: func() {},
+			Shards: []Shard{{
+				ID:       ids.ShardID("global"),
+				IsGlobal: true,
+				Machine:  m,
+				CommittedLSN: func() logentry.LSN {
+					committedMu.Lock()
+					defer committedMu.Unlock()
+					return committed
+				},
+				Checkpointed: func(logentry.LSN) error { return nil },
+				LockApply: func() ApplyGuard {
+					mu.Lock()
+					return testApplyGuard{mu: &mu, saved: &saved}
+				},
+			}},
+			StopOnFailure: func(err error) { t.Errorf("unexpected stop: %v", err) },
+		})
+		t.Cleanup(func() {
+			if err := cp.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+
+		release := cp.Acquire()
+		cpDone := make(chan error, 1)
+		go func() { cpDone <- cp.Checkpoint() }()
+		synctest.Wait()
+		if len(cpDone) != 0 {
+			t.Fatal("Checkpoint did not wait for Acquire")
+		}
+
+		pending.Store(limitAmounts * 100)
+		applyDone := make(chan error, 1)
+		go func() { applyDone <- cp.AfterApply(ids.ShardID("global"), 1, limitAmounts*100) }()
+		synctest.Wait()
+		if len(applyDone) != 0 {
+			t.Fatal("AfterApply at limit did not wait for Acquire")
+		}
+		if cp.due().IsZero() {
+			t.Fatal("AfterApply did not arm dueAt before waiting for Acquire")
+		}
+
+		// Releasing turn lets the queued Checkpoint run first; it clears dueAt
+		// and pauses in SaveUptime while the task steps and goes idle.
+		release()
+		<-inFirstSave
+		if steps := ex.RunUntilQuiet()[taskName]; steps == 0 {
+			t.Fatal("checkpoint task did not step while first checkpoint held SaveUptime")
+		}
+
+		close(releaseFirstSave)
+		if err := <-cpDone; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-applyDone; err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if made != 2 {
+			t.Fatalf("after queued Checkpoint and inline AfterApply checkpoint, made = %d, want 2", made)
+		}
+		if cp.due().IsZero() {
+			t.Fatal("inline AfterApply checkpoint did not re-arm dueAt when CommittedLSN rose")
+		}
+
+		if _, err := clk.Advance(31 * time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		ex.RunUntilQuiet()
+		if made != 3 {
+			t.Fatalf("%d checkpoints are made after the deadline, want 3: inline AfterApply checkpoint did not wake the task", made)
 		}
 	})
 }

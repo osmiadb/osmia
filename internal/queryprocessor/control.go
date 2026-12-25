@@ -83,6 +83,13 @@ type ControlResult struct {
 // events that it discarded, and Changed true when it discarded any. It
 // checks no fence of the tenant, and runs while the outbox is paused.
 //
+// KILL QUERY and KILL WATCH check that the caller holds the unbound admin
+// role before evaluating the ID expression. When nothing was stopped, they
+// return Changed false and emit no audit line. When they stop a query or
+// watch, they return Changed true, Count 0, and emit one audit line naming
+// the stopped ID. KILL WATCH fails with UNIMPLEMENTED when the router has no
+// watch registry.
+//
 // Each other statement of the class fails with UNIMPLEMENTED.
 func (p *Processor) Control(ctx context.Context, sql string, params ParamMap, cap auth.ControlCap) (ControlResult, error) {
 	if err := cap.Check(); err != nil {

@@ -83,6 +83,10 @@ func built(cmd clidefs.Command) (builtCommand, bool) {
 	switch cmd.Name() {
 	case clidefs.CommandSql.Name():
 		return builtCommand{run: runSQL, help: writeSQLHelp}, true
+	case clidefs.CommandJobs.Name():
+		return builtCommand{run: runJobs, help: writeJobsHelp}, true
+	case clidefs.CommandJobsWait.Name():
+		return builtCommand{run: runJobsWait, help: writeJobsWaitHelp}, true
 	case clidefs.CommandDlqRedrive.Name():
 		return dlqCommand(dlqRedrive), true
 	case clidefs.CommandDlqDelete.Name():

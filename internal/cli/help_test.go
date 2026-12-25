@@ -182,7 +182,7 @@ func TestHelpRefusesWhatIsNotACommand(t *testing.T) {
 		{"help", "--no-such-flag"},
 		{"unknown", "--help"},
 		{"dlq", "unknown", "--help"},
-		{"jobs"},
+		{"finalize"},
 	} {
 		r := runArgs(t, args...)
 		if r.code != clidefs.ExitCode3 || r.stdout != "" || r.stderr == "" {

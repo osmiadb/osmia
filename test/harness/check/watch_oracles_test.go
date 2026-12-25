@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/check/watchcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 func TestWatchSceneNamesAreUniqueDisjointAndCopied(t *testing.T) {
@@ -77,7 +78,7 @@ func TestCheckWatchComposesWatchAndFenceChecks(t *testing.T) {
 			MaxAllowedIdleAge:          5 * time.Second,
 		}},
 		Findings: f,
-	}, nil, nil, nil)
+	}, opt.None[fencecheck.WatchInput]())
 	if err != nil {
 		t.Fatalf("CheckWatch: %v", err)
 	}
@@ -103,11 +104,21 @@ func TestCheckWatchComposesWatchAndFenceChecks(t *testing.T) {
 			Seq:  0,
 			Kind: history.WatchEndRecord{WatchID: 2, Outcome: history.OK, EndedAt: opt.Some(time.Unix(1, 0))},
 		}},
-	}, nil, nil, nil)
+	}, opt.None[fencecheck.WatchInput]())
 	if err != nil {
 		t.Fatalf("CheckWatch nil Findings: %v", err)
 	}
 	if len(vsNil) != 1 || vsNil[0].Invariant != "WT-5" {
 		t.Fatalf("CheckWatch nil Findings violations = %+v, want single WT-5 violation", vsNil)
+	}
+	if _, _, err := check.CheckWatch(watchcheck.Input{ShardMap: sm}, opt.Some(fencecheck.WatchInput{})); err == nil {
+		t.Fatal("CheckWatch accepted WatchInput with nil Checker and History, want error")
+	}
+	fc := fencecheck.NewChecker(sqlmodel.DefaultTenantLayout())
+	if _, _, err := check.CheckWatch(watchcheck.Input{ShardMap: sm}, opt.Some(fencecheck.WatchInput{Checker: &fc})); err == nil {
+		t.Fatal("CheckWatch accepted WatchInput with nil History, want error")
+	}
+	if _, _, err := check.CheckWatch(watchcheck.Input{ShardMap: sm}, opt.Some(fencecheck.WatchInput{History: &checkcore.HistoryIndex{}})); err == nil {
+		t.Fatal("CheckWatch accepted WatchInput with nil Checker, want error")
 	}
 }

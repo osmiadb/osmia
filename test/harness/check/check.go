@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // CheckHistory checks TX-1 and TX-2 at the unit of an entry. ops is the
@@ -220,7 +221,7 @@ func CheckLeaderTime(commits []history.Commit) []history.Violation {
 // CheckWatch composes watchcheck (WT-1 through WT-5) with optional
 // fencecheck.CheckWatches (TN-4) over a single Findings collector and returns
 // the resulting violations and recorded oracle scenes.
-func CheckWatch(in watchcheck.Input, fc *fencecheck.Checker, h *checkcore.HistoryIndex, watches []fencecheck.ActiveWatch) ([]history.Violation, Scenes, error) {
+func CheckWatch(in watchcheck.Input, fence opt.Val[fencecheck.WatchInput]) ([]history.Violation, Scenes, error) {
 	f := in.Findings
 	if f == nil {
 		f = checkcore.NewFindings(nil, nil)
@@ -229,8 +230,11 @@ func CheckWatch(in watchcheck.Input, fc *fencecheck.Checker, h *checkcore.Histor
 	if err := watchcheck.Check(in); err != nil {
 		return nil, nil, err
 	}
-	if fc != nil {
-		fc.CheckWatches(h, f, watches)
+	if wf, ok := fence.Get(); ok {
+		if wf.Checker == nil || wf.History == nil {
+			return nil, nil, errors.New("check.CheckWatch: fencecheck.WatchInput requires non-nil Checker and History")
+		}
+		wf.Checker.CheckWatches(wf.History, f, wf.Watches)
 	}
 	return f.Violations(), f.Scenes(), nil
 }

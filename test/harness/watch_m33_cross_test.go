@@ -27,6 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/check/watchcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
@@ -103,6 +104,16 @@ func watchM33StartServer(
 		}
 		t.Fatalf("newServerClient: %v", err)
 	}
+	t.Cleanup(func() {
+		cl.close()
+		if !proc.hasExited() {
+			_ = proc.signal(syscall.SIGKILL)
+			_ = proc.waitOnly()
+		}
+		if sock != nil {
+			_ = sock.close()
+		}
+	})
 	return proc, sock, authID, cl
 }
 
@@ -325,12 +336,12 @@ func TestWatchM33KillQueryVsKillWatchUnderDiskFullAndSaturation(t *testing.T) {
 		t.Fatalf("wsP2 end reason = (%q, %t), want %s", r, has, reasons.QueryKilled.Reason())
 	}
 
+	if !procrunner.Until(5*time.Second, func() bool { return oltpCount.Load() > 0 }) {
+		t.Fatal("expected concurrent OLTP commits to advance during Watch checks")
+	}
 	stopOLTP.Store(true)
 	if err := oltp.Wait(); err != nil {
 		t.Fatalf("concurrent OLTP writer failed: %v", err)
-	}
-	if oltpCount.Load() == 0 {
-		t.Fatal("expected concurrent OLTP commits to advance during Watch checks")
 	}
 
 	if testport.Enabled {
@@ -426,11 +437,48 @@ func TestWatchM33KillQueryVsKillWatchUnderDiskFullAndSaturation(t *testing.T) {
 			wsDF.close()
 			t.Fatalf("KILL WATCH under DISK_FULL = (%v, %v), want Changed=true", kwDF, err)
 		}
-		if _, ok := waitWatchResult(wsDF, watchWaitLimit); !ok {
+		dfRes, ok := waitWatchResult(wsDF, watchWaitLimit)
+		if !ok {
 			wsDF.close()
 			t.Fatal("wsDF did not terminate after KILL WATCH under DISK_FULL")
 		}
+		if r, has := dfRes.end.Reason.Get(); !has || r != reasons.QueryKilled.Reason() {
+			t.Fatalf("wsDF end reason = (%q, %t), want %s", r, has, reasons.QueryKilled.Reason())
+		}
 		if err := m33WaitScenePast(e.ctl, testport.KillWatchDiskFullAdmitted, kwBefore, nil); err != nil {
+			t.Fatal(err)
+		}
+		// Hold a Phase 1 Watch under DISK_FULL and verify KILL QUERY terminates it with QUERY_KILLED.
+		if _, err := e.ctl.do(controlRequest{Op: "fault", Kind: string(testport.Clock), Name: testport.WatchPhase1Hold, On: true}); err != nil {
+			t.Fatal(err)
+		}
+		wsP1DF, err := e.openWatchStream(ctx, watchOpenReq{Client: cl, Proto: history.WatchProtocolGRPC, Tenant: tn, SQL: sqlText, Tag: "wm33.df.p1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.ctl.do(controlRequest{Op: "stalled", Kind: string(testport.Clock), Name: testport.WatchPhase1Hold, Count: 1}); err != nil {
+			wsP1DF.close()
+			t.Fatal(err)
+		}
+		p1DFID, err := watchM33AwaitQueryRow(ctx, cl, "wm33.probe.q.p1df", "wm33.df.p1", "WATCH")
+		if err != nil {
+			wsP1DF.close()
+			t.Fatal(err)
+		}
+		kqP1DF, err := cl.db.Control(ctx, &osmiav1.ControlRequest{Sql: fmt.Sprintf("KILL QUERY '%s'", p1DFID)})
+		if err != nil || !kqP1DF.GetChanged() {
+			wsP1DF.close()
+			t.Fatalf("KILL QUERY on Phase 1 watch %s under DISK_FULL = (%v, %v), want Changed=true", p1DFID, kqP1DF, err)
+		}
+		p1DFRes, ok := waitWatchResult(wsP1DF, watchWaitLimit)
+		if !ok {
+			wsP1DF.close()
+			t.Fatal("wsP1DF did not exit after KILL QUERY under DISK_FULL")
+		}
+		if r, has := p1DFRes.end.Reason.Get(); !has || r != reasons.QueryKilled.Reason() {
+			t.Fatalf("wsP1DF end reason = (%q, %t), want %s", r, has, reasons.QueryKilled.Reason())
+		}
+		if _, err := e.ctl.do(controlRequest{Op: "fault", Kind: string(testport.Clock), Name: testport.WatchPhase1Hold, On: false}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := e.ctl.do(controlRequest{Op: "space", Name: testport.DiskSpace, Mode: "avail", AvailBytes: new(uint64(harnessDefaultAvailBytes))}); err != nil {
@@ -498,9 +546,13 @@ func TestWatchM33KillQueryVsKillWatchUnderDiskFullAndSaturation(t *testing.T) {
 				t.Fatalf("held batch %d failed: %v", i, he)
 			}
 		}
-		if _, ok := waitWatchResult(wsSat, watchWaitLimit); !ok {
+		satRes, ok := waitWatchResult(wsSat, watchWaitLimit)
+		if !ok {
 			wsSat.close()
 			t.Fatal("wsSat did not terminate after KILL WATCH under saturation")
+		}
+		if r, has := satRes.end.Reason.Get(); !has || r != reasons.QueryKilled.Reason() {
+			t.Fatalf("wsSat end reason = (%q, %t), want %s", r, has, reasons.QueryKilled.Reason())
 		}
 		if err := m33WaitScenePast(e.ctl, testport.QuerySlotBypassed, bypassBefore, nil); err != nil {
 			t.Fatal(err)
@@ -680,12 +732,20 @@ func TestWatchM33Phase1StatsAcrossCrashRestoreCloneAndPurge(t *testing.T) {
 	}
 
 	// Open & immediately close Watch Phase 1 for keepTn (with distinctive tag) and purgeTn.
+	// Under testport, pause keepTn inside WatchPhase1Hold and advance OsClock so
+	// execution_time_us is deterministically > 0 while OsClock is frozen.
 	for _, tc := range []struct {
-		tn, tag string
+		tn, tag     string
+		advanceExec bool
 	}{
-		{keepTn, "wm33.stats.keep"},
-		{purgeTn, "wm33.stats.purge"},
+		{keepTn, "wm33.stats.keep", testport.Enabled},
+		{purgeTn, "wm33.stats.purge", false},
 	} {
+		if tc.advanceExec {
+			if _, err := e0.ctl.do(controlRequest{Op: "fault", Kind: string(testport.Clock), Name: testport.WatchPhase1Hold, On: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
 		ws, err := e0.openWatchStream(ctx, watchOpenReq{
 			Client:   cl0,
 			Proto:    history.WatchProtocolGRPC,
@@ -695,19 +755,31 @@ func TestWatchM33Phase1StatsAcrossCrashRestoreCloneAndPurge(t *testing.T) {
 			PageSize: opt.Some(uint32(1)),
 		})
 		if err != nil {
-			hc0.close()
-			watchM33StopClean(t, p0, cl0, sock0)
+			if tc.advanceExec {
+				_, _ = e0.ctl.do(controlRequest{Op: "fault", Kind: string(testport.Clock), Name: testport.WatchPhase1Hold, On: false})
+			}
 			t.Fatal(err)
+		}
+		if tc.advanceExec {
+			_, stallErr := e0.ctl.do(controlRequest{Op: "stalled", Kind: string(testport.Clock), Name: testport.WatchPhase1Hold, Count: 1})
+			var advErr error
+			if stallErr == nil {
+				_, advErr = e0.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: (17 * time.Millisecond).String()})
+			}
+			_, relErr := e0.ctl.do(controlRequest{Op: "fault", Kind: string(testport.Clock), Name: testport.WatchPhase1Hold, On: false})
+			if err := errors.Join(stallErr, advErr, relErr); err != nil {
+				ws.close()
+				t.Fatal(err)
+			}
 		}
 		if fr, ok := <-ws.watching; !ok || fr.State != history.WatchFrameWatching {
 			wo := ws.wait()
-			hc0.close()
-			watchM33StopClean(t, p0, cl0, sock0)
 			t.Fatalf("watch %s expected WATCHING, got ok=%t fr=%+v err=%v", tc.tag, ok, fr, wo.err)
 		}
 		ws.close()
 	}
 
+	var baseScan, baseExecUs uint64
 	verifyStats := func(label string, cl *serverClient, wantPurgeAbsent bool) {
 		t.Helper()
 		ssRows, err := watchM33QueryRowsMap(ctx, cl, "", "wm33.verify.ss", "SELECT tag, execution_count, max_scan_bytes FROM system.statement_stats")
@@ -727,7 +799,7 @@ func TestWatchM33Phase1StatsAcrossCrashRestoreCloneAndPurge(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s system.tenant_stats: %v", label, err)
 		}
-		var keepQC, keepScan uint64
+		var keepQC, keepScan, keepExecUs uint64
 		var sawKeep, sawPurge bool
 		for _, r := range tsRows {
 			if r["is_other"].GetBoolValue() {
@@ -738,6 +810,7 @@ func TestWatchM33Phase1StatsAcrossCrashRestoreCloneAndPurge(t *testing.T) {
 				sawKeep = true
 				keepQC += r["query_count"].GetUint64Value()
 				keepScan += r["scan_bytes"].GetUint64Value()
+				keepExecUs += r["execution_time_us"].GetUint64Value()
 			case purgeTn:
 				sawPurge = true
 			}
@@ -745,11 +818,22 @@ func TestWatchM33Phase1StatsAcrossCrashRestoreCloneAndPurge(t *testing.T) {
 		if !sawKeep || keepScan == 0 {
 			t.Fatalf("%s missing keepTn tenant_stats scan_bytes (sawKeep=%t keepScan=%d)", label, sawKeep, keepScan)
 		}
+		if keepExecUs == 0 {
+			t.Fatalf("%s missing keepTn tenant_stats execution_time_us (got 0)", label)
+		}
+		if baseScan == 0 {
+			baseScan, baseExecUs = keepScan, keepExecUs
+		} else if keepScan < baseScan || keepExecUs < baseExecUs {
+			t.Fatalf("%s keepTn tenant_stats regressed: scan=%d exec_us=%d, want >= (%d, %d)", label, keepScan, keepExecUs, baseScan, baseExecUs)
+		}
 		if keepQC != 0 {
 			t.Fatalf("%s Watch Phase 1 incremented keepTn query_count=%d, want 0", label, keepQC)
 		}
 		if wantPurgeAbsent && sawPurge {
 			t.Fatalf("%s purged tenant %s revived in system.tenant_stats", label, purgeTn)
+		}
+		if !wantPurgeAbsent && !sawPurge {
+			t.Fatalf("%s missing pre-purge tenant %s in system.tenant_stats", label, purgeTn)
 		}
 	}
 
@@ -774,6 +858,27 @@ func TestWatchM33Phase1StatsAcrossCrashRestoreCloneAndPurge(t *testing.T) {
 	if testport.Enabled {
 		verifyStats("post_sigkill", cl1, false)
 	}
+	// Run a Watch Phase 1 on purgeTn immediately before PURGE TENANT FORCE
+	// without flushing stats so pending in-memory deltas exist at purge time.
+	e1 := newWatchFaultEnv(root, srcDir, p1, cl1, cl1, rec, authID, sqlmodel.AuthTenantLayout())
+	wsPurgePending, err := e1.openWatchStream(ctx, watchOpenReq{
+		Client:   cl1,
+		Proto:    history.WatchProtocolGRPC,
+		Tenant:   purgeTn,
+		SQL:      "SELECT id, qty FROM " + watchTenantTable + " ORDER BY id",
+		Tag:      "wm33.stats.purge.pending",
+		PageSize: opt.Some(uint32(1)),
+	})
+	if err != nil {
+		watchM33StopClean(t, p1, cl1, sock1)
+		t.Fatal(err)
+	}
+	if fr, ok := <-wsPurgePending.watching; !ok || fr.State != history.WatchFrameWatching {
+		wo := wsPurgePending.wait()
+		watchM33StopClean(t, p1, cl1, sock1)
+		t.Fatalf("pending purge Watch expected WATCHING, got ok=%t fr=%+v err=%v", ok, fr, wo.err)
+	}
+	wsPurgePending.close()
 	if _, err := cl1.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
 		Tenant: check.RequestTenant(purgeTn),
 		Steps:  []*osmiav1.SqlStep{{Sql: "PURGE TENANT FORCE"}},
@@ -908,6 +1013,13 @@ func TestWatchM33Phase1StatsAcrossCrashRestoreCloneAndPurge(t *testing.T) {
 		_ = pc.waitOnly()
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		clc.close()
+		if !pc.hasExited() {
+			_ = pc.signal(syscall.SIGKILL)
+			_ = pc.waitOnly()
+		}
+	})
 	verifyNewDB("clone", clc)
 	watchM33StopClean(t, pc, clc, nil)
 }
@@ -1012,8 +1124,31 @@ func TestWatchM33JWTIssuerRotationAndStreamInvalidation(t *testing.T) {
 		watchM33StopClean(t, proc, cl, sock)
 		t.Fatalf("wsJWT expected WATCHING, got ok=%t fr=%+v err=%v", ok, fr, wo.err)
 	}
-	// Inject JWKS 503; cached keys must keep verifying without false eviction.
+	// Inject JWKS 503; under testport advance past the refresh interval so a
+	// failing refresh actually runs and verify cached keys keep verifying.
 	srv.SetFault(jwkstest.Status(503))
+	var beforeJWKSFaultScene uint64
+	if testport.Enabled {
+		beforeFaults := srv.WitnessedFaults()
+		var serr error
+		beforeJWKSFaultScene, serr = m33SceneCount(e.ctl, testport.JWTVerifiedUnderJWKSFailure)
+		if serr != nil {
+			wsJWT.close()
+			t.Fatal(serr)
+		}
+		if _, err := e.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: jwksFaultRefreshGap.String()}); err != nil {
+			wsJWT.close()
+			t.Fatal(err)
+		}
+		if err := waitServerCounter(ctx, "wm33 jwks 503 witnessed", srv.WitnessedFaults, beforeFaults); err != nil {
+			wsJWT.close()
+			t.Fatal(err)
+		}
+		if err := awaitIssuerFetchStat(ctx, cl, issName, true, true); err != nil {
+			wsJWT.close()
+			t.Fatal(err)
+		}
+	}
 	wsJWT2, err := e.openWatchStream(ctx, watchOpenReq{
 		Client: jwtClient,
 		Proto:  history.WatchProtocolGRPC,
@@ -1023,14 +1158,19 @@ func TestWatchM33JWTIssuerRotationAndStreamInvalidation(t *testing.T) {
 	})
 	if err != nil {
 		wsJWT.close()
-		watchM33StopClean(t, proc, cl, sock)
 		t.Fatal(err)
 	}
 	if fr, ok := <-wsJWT2.watching; !ok || fr.State != history.WatchFrameWatching {
 		wo := wsJWT2.wait()
 		wsJWT.close()
-		watchM33StopClean(t, proc, cl, sock)
 		t.Fatalf("wsJWT2 under cached JWKS 503 expected WATCHING, got ok=%t fr=%+v err=%v", ok, fr, wo.err)
+	}
+	if testport.Enabled {
+		if err := m33WaitScenePast(e.ctl, testport.JWTVerifiedUnderJWKSFailure, beforeJWKSFaultScene, nil); err != nil {
+			wsJWT2.close()
+			wsJWT.close()
+			t.Fatal(err)
+		}
 	}
 	wsJWT2.close()
 
@@ -1245,7 +1385,7 @@ func TestWatchM33JWTIssuerRotationAndStreamInvalidation(t *testing.T) {
 			ObservedEpoch:  followDec.ShardMapEpoch,
 			ObservedRows:   followRows,
 		}},
-	}, nil, nil, nil)
+	}, opt.None[fencecheck.WatchInput]())
 	if err != nil {
 		t.Fatalf("check.CheckWatch: %v", err)
 	}

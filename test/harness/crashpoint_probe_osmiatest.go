@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/test/harness/workload"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/delivery"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -30,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -409,8 +411,21 @@ func probeMultiShardRecovery(
 	if _, hasTN0 := metaNames["tn0"]; !hasTN0 || len(sc.tenants) == 0 {
 		return nil
 	}
+	var fenceRows probeRows
+	if err := lead.Query(ctx, tenant.Key{}, "CROSS TENANT SELECT tenant FROM system.tenant_fences", nil, &fenceRows); err != nil {
+		vs = append(vs, check.ShardViolation("SH-3", "cross-shard Query on system.tenant_fences failed after restart: %v", err))
+	}
 	var cross probeRows
-	if err := lead.Query(ctx, tenant.Key{}, "CROSS TENANT SELECT count(*) FROM tn0", nil, &cross); err != nil {
+	if len(fenceRows.rows) > 0 {
+		if err := lead.Query(ctx, tenant.Key{}, "CROSS TENANT SELECT count(*) FROM tn0", nil, &cross); err == nil {
+			vs = append(vs, check.ShardViolation("TN-4", "cross-shard Query on tn0 succeeded while %d tenant(s) remained fenced after restart", len(fenceRows.rows)))
+		} else if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.TenantFenced {
+			vs = append(vs, check.ShardViolation("SH-3", "cross-shard Query on tn0 failed with unexpected error while fenced after restart: %v", err))
+		}
+		if err := lead.Query(ctx, tenant.Key{}, "CROSS TENANT EXCLUDING FENCED SELECT count(*) FROM tn0", nil, &cross); err != nil {
+			vs = append(vs, check.ShardViolation("SH-3", "cross-shard EXCLUDING FENCED Query on tn0 failed after restart: %v", err))
+		}
+	} else if err := lead.Query(ctx, tenant.Key{}, "CROSS TENANT SELECT count(*) FROM tn0", nil, &cross); err != nil {
 		vs = append(vs, check.ShardViolation("SH-3", "cross-shard Query on tn0 failed after restart: %v", err))
 	}
 	if _, err := executeTx(lead, ctx, tenant.Key{}, []queryprocessor.Step{

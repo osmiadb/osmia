@@ -292,7 +292,6 @@ var crashKinds = []struct {
 		return runCrashPoints(ctx, root, s, parallel)
 	}},
 	{"a scenario of batches on a server", runServerCrashPoints},
-	{"a scenario of Watch on a server", runWatchCrashPoints},
 }
 
 // CrashKinds returns the names of the kinds of the scenarios of the crash

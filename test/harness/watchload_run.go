@@ -623,7 +623,7 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 				KillEvents:       killEvents,
 				SharedTableNames: []string{watchSharedTable},
 				Findings:         f,
-			}, &fc, h, activeFences)
+			}, opt.Some(fencecheck.WatchInput{Checker: &fc, History: h, Watches: activeFences}))
 			return err
 		}, nil
 	})

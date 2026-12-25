@@ -6,24 +6,30 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/ids"
+	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
-	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 	"github.com/osmiadb/osmia/test/harness/check"
 	"github.com/osmiadb/osmia/test/harness/check/checkcore"
+	"github.com/osmiadb/osmia/test/harness/check/fencecheck"
 	"github.com/osmiadb/osmia/test/harness/check/watchcheck"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+	"github.com/osmiadb/osmia/test/harness/workload"
 )
 
 func watchDiskFullScenes() []string {
@@ -179,7 +185,7 @@ func watchDiskFullFaultRun(ctx context.Context, root string, s Seed, defects []s
 					PostEventAt:          opt.Some(postKill),
 				}},
 				Findings: f,
-			}, nil, nil, nil)
+			}, opt.None[fencecheck.WatchInput]())
 			return err
 		}, nil
 	})
@@ -193,7 +199,8 @@ func watchClockFaultRun(ctx context.Context, root string, s Seed, defects []stri
 		}
 		sqlText := "SELECT id, qty FROM " + watchTenantTable + " ORDER BY id"
 
-		// Part A (WT-5): advance clock +60s and jump back -2h while Watch is idle in Phase 2.
+		// Part A (WT-5): advance clock +60s and jump back -2h while Watch is idle in Phase 2,
+		// then commit a matching change after the backward jump and verify CHANGED arrives.
 		wsSnap, err := e.openWatchStream(ctx, watchOpenReq{
 			Client: e.grpcClient,
 			Proto:  history.WatchProtocolGRPC,
@@ -208,9 +215,15 @@ func watchClockFaultRun(ctx context.Context, root string, s Seed, defects []stri
 			wo := wsSnap.wait()
 			return nil, fmt.Errorf("watchClock snap expected WATCHING, got ok=%t fr=%+v err=%w", ok, fr, wo.err)
 		}
-		if _, err := e.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: (60 * time.Second).String()}); err != nil {
+		fwdResp, err := e.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: (60 * time.Second).String()})
+		if err != nil {
 			wsSnap.close()
 			return nil, err
+		}
+		fwdTime, err := time.Parse(time.RFC3339Nano, fwdResp.Now)
+		if err != nil {
+			wsSnap.close()
+			return nil, fmt.Errorf("parse clock time after +60s advance: %w", err)
 		}
 		if _, err := e.execTx(ctx, tn, "", "INSERT INTO "+watchFillerTable+" (id, pad) VALUES (100, 'clk')"); err != nil {
 			wsSnap.close()
@@ -221,17 +234,42 @@ func watchClockFaultRun(ctx context.Context, root string, s Seed, defects []stri
 			wsSnap.close()
 			return nil, err
 		}
-		// Jump backward via Set (OsClock supports forward and backward Set).
+		// Jump backward via Set (OsClock supports forward and backward Set) and confirm it moved backward.
 		backTo := watchClockStart.Add(-2 * time.Hour)
-		if _, err := e.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: backTo.UTC().Format(time.RFC3339Nano)}); err != nil {
+		backResp, err := e.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: backTo.UTC().Format(time.RFC3339Nano)})
+		if err != nil {
 			wsSnap.close()
 			return nil, err
 		}
-		if _, err := e.execTx(ctx, tn, "", "INSERT INTO "+watchFillerTable+" (id, pad) VALUES (101, 'back')"); err != nil {
+		backTime, err := time.Parse(time.RFC3339Nano, backResp.Now)
+		if err != nil {
+			wsSnap.close()
+			return nil, fmt.Errorf("parse clock time after -2h jump: %w", err)
+		}
+		if !backTime.Before(fwdTime) {
+			wsSnap.close()
+			return nil, fmt.Errorf("watchClock backward jump did not move clock back: before=%s after=%s", fwdTime.Format(time.RFC3339Nano), backTime.Format(time.RFC3339Nano))
+		}
+		afterBackResp, err := e.execTx(ctx, tn, "", "INSERT INTO "+watchTenantTable+" (id, qty) VALUES (99, 99)")
+		if err != nil {
 			wsSnap.close()
 			return nil, err
 		}
-		wsSnap.close()
+		var snapBounds []watchcheck.WatchObservedBound
+		snapRes, snapDone := waitWatchResult(wsSnap, watchWaitLimit)
+		if !snapDone {
+			wsSnap.cancel()
+			snapRes = wsSnap.wait()
+		}
+		if !snapDone || snapRes.err != nil || len(snapRes.frames) == 0 || snapRes.frames[len(snapRes.frames)-1].State != history.WatchFrameChanged {
+			// Leave missing CHANGED to watchcheck so defects report WT-2
+			// violations instead of aborting before the oracle runs.
+			if b, hasB, berr := watchObservedBoundFromWM(wsSnap.id, tn, afterBackResp.GetWatermark(), e.sm); berr != nil {
+				return nil, berr
+			} else if hasB {
+				snapBounds = append(snapBounds, b)
+			}
+		}
 
 		// Part B (WT-3): force CommitHistory trimming under 256B budget and verify convergence.
 		wm1Raw, _, _, err := e.queryWatermarkAndRows(ctx, history.WatchProtocolGRPC, tn, sqlText, "m34.clk.trim.base", "", opt.None[int]())
@@ -311,10 +349,11 @@ func watchClockFaultRun(ctx context.Context, root string, s Seed, defects []stri
 		shardID := e.sm.ShardForTenant(wm1Dec.TenantTypeID, tn)
 		return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {
 			_, _, err := check.CheckWatch(watchcheck.Input{
-				ShardMap:     e.sm,
-				TenantLayout: e.layout,
-				RawFrames:    rawFrames,
-				WatchRecords: recs,
+				ShardMap:       e.sm,
+				TenantLayout:   e.layout,
+				RawFrames:      rawFrames,
+				WatchRecords:   recs,
+				ObservedBounds: snapBounds,
 				HistoryTrims: []watchcheck.HistoryTrimWindow{{
 					ShardID:               shardID,
 					FromLSN:               wm1Dec.LSN,
@@ -327,120 +366,252 @@ func watchClockFaultRun(ctx context.Context, root string, s Seed, defects []stri
 					MaxAllowedIdleAge:          5 * time.Second,
 				}},
 				Findings: f,
-			}, nil, nil, nil)
+			}, opt.None[fencecheck.WatchInput]())
 			return err
 		}, nil
 	})
 }
 
-func runWatchCrashPoints(ctx context.Context, root string, s Seed, parallel int, defects []string) (*Result, int, error) {
-	if err := os.MkdirAll(root, 0o755); err != nil {
-		return nil, 0, err
-	}
-	dir, err := os.MkdirTemp(root, fmt.Sprintf("watch-crash-seed-%s-", s))
-	if err != nil {
-		return nil, 0, err
-	}
-	sockets, err := socketDir()
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() { err = errors.Join(err, os.RemoveAll(sockets)) }()
-	keep := filepath.Join(dir, removedWALDir)
-	if err := os.Mkdir(keep, 0o755); err != nil {
-		return nil, 0, err
-	}
-	recording := filepath.Join(dir, crashRecordingFile)
-	spec := serverSpec{
-		Args:    serverArgs(crashDataDir),
-		KeepWAL: keep,
-		Defects: defects,
-		Record:  recording,
-		Marks:   filepath.Join(sockets, "marks.sock"),
-	}
-	ctl, err := listenControl()
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() { _ = ctl.close() }()
+const (
+	watchCrashTable  = "w_crash_items"
+	watchCrashTenant = "wcrash-t0"
+)
 
-	res := &Result{Seed: s, LogLayer: crashServerLogLayer, Scenes: check.Scenes{}}
-	keepErr := func(err error) (*Result, int, error) {
-		res.Kept = dir
-		if kerr := res.Keep(dir); kerr != nil {
-			err = errors.Join(err, kerr)
+var watchCrashMarkers = consumerMarkers + int64(len(consumerWorkerOf)+30)*consumerMarkerSpan
+
+type watchCrashAnchor struct {
+	label      string
+	mark       int
+	shardID    ids.ShardID
+	wantLSN    logentry.LSN
+	wantRefLSN opt.Val[logentry.LSN]
+	table      string
+	wantID     int64
+	wantQty    opt.Val[int64]
+}
+
+type watchCrashFenceInfo struct {
+	fenceLSN logentry.LSN
+	tenant   string
+	fenceTok string
+	invoked  int
+	ended    int
+	sql      string
+}
+
+type watchCrashState struct {
+	rec          *watchRecorder
+	anchors      []watchCrashAnchor
+	causal       []watchcheck.CausalReadState
+	bounds       []watchcheck.WatchObservedBound
+	fences       []fencecheck.ActiveWatch
+	fenceInfo    opt.Val[watchCrashFenceInfo]
+	serverScenes check.Scenes
+	layout       sqlmodel.TenantLayout
+	sm           shardmap.Map
+}
+
+func watchShardIndex(shardIDs []ids.ShardID, sid ids.ShardID) (int, bool) {
+	for i, s := range shardIDs {
+		if s == sid {
+			return i, true
 		}
-		return nil, 0, err
 	}
-	p, err := startServer(ctx, dir, "watch-crash.spec.json", spec, ctl, controlRequest{Op: "clock", Name: testport.OsClock, Set: watchClockStart.UTC().Format(time.RFC3339Nano)})
+	return -1, false
+}
+
+func sendWatchCrashTx(ctx context.Context, cl *serverClient, worker int, req history.Request, txReq history.ExecuteTxRequest, rec *recorder) (string, error) {
+	opID, err := rec.request(worker, req)
 	if err != nil {
-		return keepErr(err)
+		return "", err
 	}
-	if p.addr == "" {
-		_, _, werr := p.wait()
-		return keepErr(fmt.Errorf("watch crash server exited before server_started: err=%w stderr=%s", werr, p.stderr()))
+	protoSteps := make([]*osmiav1.SqlStep, len(txReq.Steps))
+	for i, s := range txReq.Steps {
+		ps, perr := protoStep(s)
+		if perr != nil {
+			rec.answer(opID, worker, endOfM33Err(perr))
+			return "", perr
+		}
+		protoSteps[i] = ps
 	}
-	gc, err := newServerClient(p.addr, history.EntryGRPC, authIdentity{})
-	if err != nil {
-		_ = p.signal(syscall.SIGKILL)
-		_ = p.waitOnly()
-		return keepErr(err)
-	}
-	hc, err := newServerClient(p.addr, history.EntryHTTPJSON, authIdentity{})
-	if err != nil {
-		gc.close()
-		_ = p.signal(syscall.SIGKILL)
-		_ = p.waitOnly()
-		return keepErr(err)
-	}
-	rec := &watchRecorder{}
-	e := newWatchFaultEnv(dir, crashDataDir, p, gc, hc, rec, authIdentity{}, sqlmodel.DefaultTenantLayout())
-	var causal []watchcheck.CausalReadState
-	const tn = "wcrash-t0"
-	driveErr := func() error {
-		if err := e.execCatalog(ctx,
-			"CREATE TENANT TYPE "+watchTenantType+" AS STRING",
-			"CREATE TABLE "+watchSharedTable+" (id INT64, lim INT64, PRIMARY KEY (id)) SHARED",
-			"CREATE TABLE "+watchTenantTable+" (tn "+watchTenantType+", id INT64, qty INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
-		); err != nil {
-			return err
-		}
-		if _, err := e.execTx(ctx, "", "", "INSERT INTO "+watchSharedTable+" (id, lim) VALUES (1, 10)"); err != nil {
-			return err
-		}
-		if _, err := e.execTx(ctx, tn, "", "INSERT INTO "+watchTenantTable+" (id, qty) VALUES (1, 10)"); err != nil {
-			return err
-		}
-		sqlText := "SELECT id, qty FROM " + watchTenantTable + " ORDER BY id"
-		wm0, _, _, err := e.queryWatermarkAndRows(ctx, history.WatchProtocolGRPC, tn, sqlText, "m34.crash.base", "", opt.None[int]())
-		if err != nil {
-			return err
-		}
-		ws, err := e.openWatchStream(ctx, watchOpenReq{
-			Client:  gc,
-			Proto:   history.WatchProtocolGRPC,
-			Tenant:  tn,
-			SQL:     sqlText,
-			Tag:     "m34.crash.w",
-			AfterWM: wm0,
+	tag := valOrZero(req.Tag)
+	if parsed, perr := syntax.Parse(txReq.Steps[0].SQL); perr == nil && parsed.Statement.Kind().Class().Sends(statements.RpcExecuteCatalogTx) {
+		resp, cerr := cl.db.ExecuteCatalogTx(ctx, &osmiav1.ExecuteCatalogTxRequest{
+			IdempotencyKey: valOrZero(txReq.Key),
+			Tag:            tag,
+			Statements:     protoSteps,
 		})
-		if err != nil {
-			return err
+		if cerr != nil {
+			rec.answer(opID, worker, endOfM33Err(cerr))
+			return "", cerr
 		}
-		defer ws.close()
-		if fr, ok := <-ws.watching; !ok || fr.State != history.WatchFrameWatching {
-			wo := ws.wait()
-			return fmt.Errorf("watch crash expected WATCHING, got ok=%t fr=%+v err=%w", ok, fr, wo.err)
+		res, serr := buildM33TxResponse(resp.GetReplayed(), resp.GetResults())
+		if serr != nil {
+			rec.answer(opID, worker, endOfM33Err(serr))
+			return "", serr
 		}
-		if _, err := e.execTx(ctx, tn, "", "UPDATE "+watchTenantTable+" SET qty = 20 WHERE id = 1"); err != nil {
-			return err
+		rec.answer(opID, worker, history.EndRequestEvent{Outcome: history.OK, Response: opt.Some(*res)})
+		return "", nil
+	}
+	tenant := valOrZero(req.Tenant)
+	resp, terr := cl.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
+		Tenant:     check.RequestTenant(tenant),
+		FenceToken: valOrZero(req.FenceToken),
+		Tag:        tag,
+		Steps:      protoSteps,
+	})
+	if terr != nil {
+		rec.answer(opID, worker, endOfM33Err(terr))
+		return "", terr
+	}
+	res, serr := buildM33TxResponse(resp.GetReplayed(), resp.GetResults())
+	if serr != nil {
+		rec.answer(opID, worker, endOfM33Err(serr))
+		return "", serr
+	}
+	rec.answer(opID, worker, history.EndRequestEvent{Outcome: history.OK, Response: opt.Some(*res)})
+	return resp.GetWatermark(), nil
+}
+
+func currentRecorderMark(rec *recorder) int {
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.mark == nil {
+		return 0
+	}
+	return rec.mark()
+}
+
+func runWatchCrashOpsMarked(ctx context.Context, addr string, ctl *control, worker int, rec *recorder) (*watchCrashState, error) {
+	gc, err := newServerClient(addr, history.EntryGRPC, authIdentity{})
+	if err != nil {
+		return nil, err
+	}
+	defer gc.close()
+	hc, err := newServerClient(addr, history.EntryHTTPJSON, authIdentity{})
+	if err != nil {
+		return nil, err
+	}
+	defer hc.close()
+
+	wrec := &watchRecorder{}
+	layout := sqlmodel.DefaultTenantLayout()
+	sm := shardmap.Default()
+	e := &watchEnv{
+		dataDir:    crashDataDir,
+		ctl:        ctl,
+		rec:        wrec,
+		grpcClient: gc,
+		httpClient: hc,
+		sm:         sm,
+		layout:     layout,
+	}
+	state := &watchCrashState{
+		rec:          wrec,
+		serverScenes: check.Scenes{},
+		layout:       layout,
+		sm:           sm,
+	}
+	tn := watchCrashTenant
+	sqlText := "SELECT id, qty FROM " + watchCrashTable + " ORDER BY id"
+	marker := watchCrashMarkers
+
+	marker++
+	createReq := history.ExecuteTxRequest{
+		Key:   opt.Some(workload.DDLMarkerKey(marker)),
+		Steps: []history.Step{{SQL: "CREATE TABLE " + watchCrashTable + " (tn " + watchTenantType + ", id INT64, qty INT64, PRIMARY KEY (id)) TENANT KEY (tn)"}},
+	}
+	if _, err := sendWatchCrashTx(ctx, gc, worker, history.Request{
+		EntryPoint: history.EntryGRPC,
+		Tag:        opt.Some("m34.crash.ddl"),
+		Body:       createReq,
+	}, createReq, rec); err != nil {
+		return nil, fmt.Errorf("watch crash CREATE TABLE: %w", err)
+	}
+
+	marker++
+	insReq := history.ExecuteTxRequest{
+		Steps: []history.Step{
+			{SQL: "INSERT INTO " + watchCrashTable + " (id, qty) VALUES (1, 10)"},
+			m33MarkerStep(tn, marker),
+		},
+	}
+	if _, err := sendWatchCrashTx(ctx, gc, worker, history.Request{
+		EntryPoint: history.EntryGRPC,
+		Tenant:     opt.Some(tn),
+		Tag:        opt.Some("m34.crash.seed"),
+		Body:       insReq,
+	}, insReq, rec); err != nil {
+		return nil, fmt.Errorf("watch crash seed INSERT: %w", err)
+	}
+
+	wm0, _, _, err := e.queryWatermarkAndRows(ctx, history.WatchProtocolGRPC, tn, sqlText, "m34.crash.base", "", opt.None[int]())
+	if err != nil {
+		return nil, err
+	}
+	ws, err := e.openWatchStream(ctx, watchOpenReq{
+		Client:  gc,
+		Proto:   history.WatchProtocolGRPC,
+		Tenant:  tn,
+		SQL:     sqlText,
+		Tag:     "m34.crash.w",
+		AfterWM: wm0,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer ws.close()
+	if fr, ok := <-ws.watching; !ok || fr.State != history.WatchFrameWatching {
+		wo := ws.wait()
+		return nil, fmt.Errorf("watch crash expected WATCHING, got ok=%t fr=%+v err=%w", ok, fr, wo.err)
+	}
+
+	marker++
+	updReq := history.ExecuteTxRequest{
+		Steps: []history.Step{
+			{SQL: "UPDATE " + watchCrashTable + " SET qty = 20 WHERE id = 1"},
+			m33MarkerStep(tn, marker),
+		},
+	}
+	updWM, err := sendWatchCrashTx(ctx, gc, worker, history.Request{
+		EntryPoint: history.EntryGRPC,
+		Tenant:     opt.Some(tn),
+		Tag:        opt.Some("m34.crash.update"),
+		Body:       updReq,
+	}, updReq, rec)
+	if err != nil {
+		return nil, fmt.Errorf("watch crash UPDATE: %w", err)
+	}
+
+	wo, ok := waitWatchResult(ws, watchWaitLimit)
+	if !ok {
+		ws.cancel()
+		wo = ws.wait()
+	}
+	if !ok || wo.err != nil || len(wo.frames) == 0 || wo.frames[len(wo.frames)-1].State != history.WatchFrameChanged {
+		if b, hasB, berr := watchObservedBoundFromWM(ws.id, tn, updWM, sm); berr != nil {
+			return nil, berr
+		} else if hasB {
+			state.bounds = append(state.bounds, b)
 		}
-		wo, ok := waitWatchResult(ws, watchWaitLimit)
-		if !ok || wo.err != nil || len(wo.frames) == 0 || wo.frames[len(wo.frames)-1].State != history.WatchFrameChanged {
-			return fmt.Errorf("watch crash expected CHANGED, ok=%t frames=%+v err=%w", ok, wo.frames, wo.err)
-		}
+	} else {
 		cwm, _ := wo.frames[len(wo.frames)-1].WatermarkRaw.Get()
-		fwm, frows, rid, err := e.queryWatermarkAndRowsOpts(ctx, watchReadOpts{
+		cdec, derr := history.DecodeWatchWatermark(cwm)
+		if derr != nil {
+			return nil, derr
+		}
+		csid := sm.ShardForTenant(cdec.TenantTypeID, tn)
+		state.anchors = append(state.anchors, watchCrashAnchor{
+			label:      "changed",
+			mark:       currentRecorderMark(rec),
+			shardID:    csid,
+			wantLSN:    cdec.LSN,
+			wantRefLSN: cdec.RefLSN,
+			table:      watchCrashTable,
+			wantID:     1,
+			wantQty:    opt.Some(int64(20)),
+		})
+		fwm, frows, rid, qerr := e.queryWatermarkAndRowsOpts(ctx, watchReadOpts{
 			Client:        gc,
 			Proto:         history.WatchProtocolGRPC,
 			Tenant:        tn,
@@ -449,122 +620,298 @@ func runWatchCrashPoints(ctx context.Context, root string, s Seed, parallel int,
 			MinWM:         cwm,
 			SourceWatchID: opt.Some(wo.watchID),
 		})
-		if err != nil {
-			return err
+		if qerr != nil {
+			return nil, qerr
 		}
-		fdec, err := history.DecodeWatchWatermark(fwm)
-		if err != nil {
-			return err
+		fdec, derr := history.DecodeWatchWatermark(fwm)
+		if derr != nil {
+			return nil, derr
 		}
+		fsid := sm.ShardForTenant(fdec.TenantTypeID, tn)
+		state.anchors = append(state.anchors, watchCrashAnchor{
+			label:      "follow_read",
+			mark:       currentRecorderMark(rec),
+			shardID:    fsid,
+			wantLSN:    fdec.LSN,
+			wantRefLSN: fdec.RefLSN,
+			table:      watchCrashTable,
+			wantID:     1,
+			wantQty:    opt.Some(int64(20)),
+		})
 		if frows == nil {
 			frows = [][]history.Value{}
 		}
-		causal = append(causal, watchcheck.CausalReadState{
+		state.causal = append(state.causal, watchcheck.CausalReadState{
 			ReadID:         rid,
-			ShardID:        e.sm.ShardForTenant(fdec.TenantTypeID, tn),
+			ShardID:        fsid,
 			ObservedLSN:    fdec.LSN,
 			ObservedRefLSN: fdec.RefLSN,
 			ObservedCatVer: fdec.CatalogVersion,
 			ObservedEpoch:  fdec.ShardMapEpoch,
 			ObservedRows:   frows,
 		})
-		if scResp, scErr := e.ctl.do(controlRequest{Op: "scenes", Names: check.WatchServerSceneNames()}); scErr == nil {
-			res.Scenes.Add(check.Scenes(scResp.Scenes))
-		}
-		return nil
-	}()
-	hc.close()
-	gc.close()
-	stop, _, endErr := endServer(p, dir, 0, syscall.SIGTERM)
-	if err := errors.Join(driveErr, endErr); err != nil {
-		return keepErr(err)
 	}
-	if vs := check.CheckStop(stop, nil); len(vs) > 0 {
-		res.Violations = append(res.Violations, vs...)
-		return res, 0, nil
-	}
-	sc := &serverScenario{rec: &recorder{}, skipProbes: true}
-	if _, err := populateServerScenario(ctx, sc, dir, ""); err != nil {
-		return keepErr(err)
-	}
-	res.Commits = sc.commits
-	res.WatchHistory = rec.snapshot()
 
-	// Verify WT-1 / WT-2 on the recorded Watch scenario.
-	vs, oracleScenes, err := check.CheckWatch(watchcheck.Input{
-		ShardMap:         e.sm,
-		TenantLayout:     e.layout,
-		RawFrames:        sc.frames,
-		WatchRecords:     rec.snapshot(),
-		CausalStates:     causal,
-		SharedTableNames: []string{watchSharedTable},
-	}, nil, nil, nil)
+	// Evict an active Watch with FENCE TENANT FORCE and verify a refused
+	// fence-token-less Watch is rejected with TENANT_FENCED.
+	wsFence, err := e.openWatchStream(ctx, watchOpenReq{
+		Client: gc,
+		Proto:  history.WatchProtocolGRPC,
+		Tenant: tn,
+		SQL:    sqlText,
+		Tag:    "m34.crash.fence",
+	})
 	if err != nil {
-		return keepErr(err)
+		return nil, err
+	}
+	defer wsFence.close()
+	if fr, ok := <-wsFence.watching; !ok || fr.State != history.WatchFrameWatching {
+		fwo := wsFence.wait()
+		return nil, fmt.Errorf("watch crash fence watch expected WATCHING, got ok=%t fr=%+v err=%w", ok, fr, fwo.err)
+	}
+	fenceTok, err := generateWatchFenceToken()
+	if err != nil {
+		return nil, err
+	}
+	const fenceSQL = "FENCE TENANT FORCE"
+	fenceInvoked := wrec.nextMark()
+	fenceReq := history.ExecuteTxRequest{
+		Steps: []history.Step{{SQL: fenceSQL}},
+	}
+	fenceWM, err := sendWatchCrashTx(ctx, gc, worker, history.Request{
+		EntryPoint: history.EntryGRPC,
+		Tenant:     opt.Some(tn),
+		FenceToken: opt.Some(fenceTok),
+		Tag:        opt.Some("m34.crash.fence.tx"),
+		Body:       fenceReq,
+	}, fenceReq, rec)
+	if err != nil {
+		return nil, fmt.Errorf("watch crash FENCE TENANT FORCE: %w", err)
+	}
+	fenceEnded := wrec.nextMark()
+	fenceDec, err := history.DecodeWatchWatermark(fenceWM)
+	if err != nil {
+		return nil, err
+	}
+	state.anchors = append(state.anchors, watchCrashAnchor{
+		label:      "fence",
+		mark:       currentRecorderMark(rec),
+		shardID:    sm.ShardForTenant(fenceDec.TenantTypeID, tn),
+		wantLSN:    fenceDec.LSN,
+		wantRefLSN: fenceDec.RefLSN,
+	})
+	state.fenceInfo = opt.Some(watchCrashFenceInfo{
+		fenceLSN: fenceDec.LSN,
+		tenant:   tn,
+		fenceTok: fenceTok,
+		invoked:  fenceInvoked,
+		ended:    fenceEnded,
+		sql:      fenceSQL,
+	})
+	fenceRes, fenceDone := waitWatchResult(wsFence, watchWaitLimit)
+	postFenceMark := wrec.nextMark()
+	if !fenceDone {
+		wsFence.cancel()
+		fenceRes = wsFence.wait()
+	}
+	state.fences = append(state.fences, activeWatchFromCallResult(wsFence.id, tn, fenceRes, fenceDone, postFenceMark))
+
+	wsRefused, err := e.openWatchStream(ctx, watchOpenReq{
+		Client: gc,
+		Proto:  history.WatchProtocolGRPC,
+		Tenant: tn,
+		SQL:    sqlText,
+		Tag:    "m34.crash.refused",
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer wsRefused.close()
+	refRes, refDone := waitWatchResult(wsRefused, watchWaitLimit)
+	refPostMark := wrec.nextMark()
+	if !refDone {
+		wsRefused.cancel()
+		refRes = wsRefused.wait()
+	}
+	state.fences = append(state.fences, activeWatchFromCallResult(wsRefused.id, tn, refRes, refDone, refPostMark))
+
+	// Unfence wcrash-t0 so post-crash CROSS TENANT resumption probes can read
+	// shard state without hitting TENANT_FENCED.
+	unfenceReq := history.ExecuteTxRequest{
+		Steps: []history.Step{{SQL: "UNFENCE TENANT"}},
+	}
+	if _, err := sendWatchCrashTx(ctx, gc, worker, history.Request{
+		EntryPoint: history.EntryGRPC,
+		Tenant:     opt.Some(tn),
+		FenceToken: opt.Some(fenceTok),
+		Tag:        opt.Some("m34.crash.unfence.tx"),
+		Body:       unfenceReq,
+	}, unfenceReq, rec); err != nil {
+		return nil, fmt.Errorf("watch crash UNFENCE TENANT: %w", err)
+	}
+
+	if ctl != nil {
+		scResp, scErr := ctl.do(controlRequest{Op: "scenes", Names: check.WatchServerSceneNames()})
+		if scErr != nil {
+			return nil, fmt.Errorf("read Watch server scenes for crash scenario: %w", scErr)
+		}
+		state.serverScenes.Add(check.Scenes(scResp.Scenes))
+	}
+	return state, nil
+}
+
+func watchCrashAnchorRowMatches(liveLayers map[ids.ShardID]history.Model, a watchCrashAnchor) bool {
+	wantQty, hasQty := a.wantQty.Get()
+	if !hasQty {
+		return true
+	}
+	model := liveLayers[a.shardID]
+	var targetID ids.ObjectID
+	for k, v := range model.Tables {
+		kb := []byte(k)
+		kind, ok := keys.KindOf(kb)
+		if !ok || kind != keys.Name {
+			continue
+		}
+		_, name, err := catalog.DecodeNameKey(kb)
+		if err != nil || name != a.table {
+			continue
+		}
+		ne, err := catalog.DecodeNameTarget([]byte(v))
+		if err != nil || ne.Kind != catalog.KindTable {
+			continue
+		}
+		targetID = ne.ID
+		break
+	}
+	if targetID == 0 {
+		return false
+	}
+	var tbl *catalog.Table
+	if raw, ok := model.Tables[string(catalog.DescriptorKey(targetID))]; ok {
+		d, err := catalog.DecodeDescriptor(targetID, []byte(raw))
+		if err != nil {
+			return false
+		}
+		t, ok := d.(*catalog.Table)
+		if !ok {
+			return false
+		}
+		tbl = t
+	}
+	if tbl == nil {
+		return false
+	}
+	idCol, qtyCol := -1, -1
+	for i, c := range tbl.Columns {
+		switch c.Name {
+		case "id":
+			idCol = i
+		case "qty":
+			qtyCol = i
+		}
+	}
+	if idCol < 0 || qtyCol < 0 {
+		return false
+	}
+	for k, v := range model.Tables {
+		kb := []byte(k)
+		kind, ok := keys.KindOf(kb)
+		if !ok || kind != keys.TableRow {
+			continue
+		}
+		oid, _, _, err := tablekey.DecodeTableRowPrefix(kb, 0)
+		if err != nil || oid != targetID {
+			continue
+		}
+		_, vals, _, err := checkcore.DecodeRowValues(tbl, kb, []byte(v))
+		if err != nil || idCol >= len(vals) || qtyCol >= len(vals) {
+			continue
+		}
+		if vals[idCol].Int64 != nil && vals[qtyCol].Int64 != nil && *vals[idCol].Int64 == a.wantID && *vals[qtyCol].Int64 == wantQty {
+			return true
+		}
+	}
+	return false
+}
+
+func checkWatchCrashAnchors(b int, anchors []watchCrashAnchor, shardIDs []ids.ShardID, lsns crashLSNs, rowsOK []bool) []history.Violation {
+	if len(anchors) == 0 {
+		return nil
+	}
+	globalIdx, hasGlobal := watchShardIndex(shardIDs, shardmap.GlobalID)
+	var vs []history.Violation
+	for i, a := range anchors {
+		if b < a.mark {
+			continue
+		}
+		idx, ok := watchShardIndex(shardIDs, a.shardID)
+		if !ok {
+			vs = append(vs, history.Violation{
+				Check:     history.CheckNameHistory,
+				Invariant: "WT-1",
+				Message:   fmt.Sprintf("watch crash anchor %s references unknown shard %q", a.label, a.shardID),
+			})
+			continue
+		}
+		if lsns[idx] < a.wantLSN {
+			vs = append(vs, history.Violation{
+				Check:     history.CheckNameHistory,
+				Invariant: "WT-1",
+				Message:   fmt.Sprintf("watch crash anchor %s acknowledged LSN %d on shard %q lost after crash (recovered LSN %d)", a.label, a.wantLSN, a.shardID, lsns[idx]),
+			})
+		}
+		if wantRef, hasRef := a.wantRefLSN.Get(); hasRef && hasGlobal && lsns[globalIdx] < wantRef {
+			vs = append(vs, history.Violation{
+				Check:     history.CheckNameHistory,
+				Invariant: "WT-1",
+				Message:   fmt.Sprintf("watch crash anchor %s acknowledged RefLSN %d lost after crash (recovered RefLSN %d)", a.label, wantRef, lsns[globalIdx]),
+			})
+		}
+		if wantQty, hasQty := a.wantQty.Get(); hasQty && i < len(rowsOK) && !rowsOK[i] {
+			vs = append(vs, history.Violation{
+				Check:     history.CheckNameHistory,
+				Invariant: "WT-1",
+				Message:   fmt.Sprintf("watch crash anchor %s acknowledged row (id=%d, qty=%d) in %s missing after crash at shard %q LSN %d", a.label, a.wantID, wantQty, a.table, a.shardID, lsns[idx]),
+			})
+		}
+	}
+	return vs
+}
+
+func checkWatchCrashScenario(sc *serverScenario, res *Result) error {
+	w := sc.watch
+	if w == nil {
+		return nil
+	}
+	res.WatchHistory = w.rec.snapshot()
+	res.Scenes.Add(w.serverScenes)
+	f := checkcore.NewFindings(nil, nil)
+	var fenceIn opt.Val[fencecheck.WatchInput]
+	if fi, hasFI := w.fenceInfo.Get(); hasFI {
+		parsedFence, perr := syntax.Parse(fi.sql)
+		if perr != nil {
+			return perr
+		}
+		fc, h, err := buildWatchFenceCheck(w.layout, sc.frames, fi.fenceLSN, fi.tenant, fi.fenceTok, opt.None[string](), fi.invoked, fi.ended, fi.sql, parsedFence.Statement, f)
+		if err != nil {
+			return err
+		}
+		fenceIn = opt.Some(fencecheck.WatchInput{Checker: &fc, History: h, Watches: w.fences})
+	}
+	vs, oracleScenes, err := check.CheckWatch(watchcheck.Input{
+		ShardMap:       w.sm,
+		TenantLayout:   w.layout,
+		RawFrames:      sc.frames,
+		WatchRecords:   res.WatchHistory,
+		ObservedBounds: w.bounds,
+		CausalStates:   w.causal,
+		Findings:       f,
+	}, fenceIn)
+	if err != nil {
+		return err
 	}
 	res.Violations = append(res.Violations, vs...)
 	res.Scenes.Add(oracleScenes)
-
-	// Replay every unique physical disk crash image across all 10 shards.
-	tasks := buildCrashTasks(s, sc.disk.Ops())
-	crasher := sc.disk.NewCrasher()
-	type outcome struct {
-		vs     []history.Violation
-		scenes check.Scenes
-	}
-	outs := make([]outcome, len(tasks))
-	if err := testworkers.EachOn(parallel, len(tasks), func(i int) error {
-		task := tasks[i]
-		crashed, cerr := crasher.Crash(task.b, task.fate.crash())
-		if cerr != nil {
-			return cerr
-		}
-		var u *uniqueCrashState
-		digest, ex, sh, ok := hashNodeDisk(crashed, sc.shardIDs)
-		if ok {
-			sc.uniqueMu.Lock()
-			entry, exists := sc.uniqueCache[digest]
-			if !exists {
-				entry = &uniqueCrashState{}
-				sc.uniqueCache[digest] = entry
-			}
-			sc.uniqueMu.Unlock()
-			entry.once.Do(func() {
-				sc.evalUniqueDiskCrash(ctx, crashed, ex, sh, ok, entry)
-			})
-			u = entry
-		} else {
-			u = &uniqueCrashState{}
-			sc.evalUniqueDiskCrash(ctx, crashed, ex, sh, ok, u)
-		}
-		if u.err != nil {
-			return u.err
-		}
-		scs := check.Scenes{}
-		if u.tornTails > 0 {
-			scs[check.SceneTornTailCut] = uint64(u.tornTails)
-		}
-		var cvs []history.Violation
-		cvs = append(cvs, u.stoppedVs...)
-		cvs = append(cvs, u.diskVs...)
-		outs[i] = outcome{vs: cvs, scenes: scs}
-		return nil
-	}); err != nil {
-		return keepErr(err)
-	}
-	for _, o := range outs {
-		res.Violations = append(res.Violations, o.vs...)
-		res.Scenes.Add(o.scenes)
-	}
-	if len(res.Violations) == 0 {
-		if err := os.RemoveAll(dir); err != nil {
-			return nil, 0, err
-		}
-		return res, len(tasks), nil
-	}
-	res.Kept = dir
-	if err := res.Keep(dir); err != nil {
-		return nil, 0, err
-	}
-	return res, len(tasks), nil
+	return nil
 }

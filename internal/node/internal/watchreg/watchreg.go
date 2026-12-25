@@ -957,7 +957,6 @@ func (r *Registry) evalFenceLocked(entry *watchEntry, ts TenantSpec, cur FenceSt
 
 func (r *Registry) dispatchFenceEvictions(evicts []fenceTarget) {
 	for _, t := range evicts {
-		sceneFenceEvicted()
 		fenceErr := formatFenceErr(t.ts, t.fenceID)
 		if t.entry.evict != nil {
 			t.entry.evict(fenceErr)
@@ -966,6 +965,7 @@ func (r *Registry) dispatchFenceEvictions(evicts []fenceTarget) {
 		case t.entry.wakeCh <- t.ev:
 		default:
 		}
+		sceneFenceEvicted()
 	}
 }
 

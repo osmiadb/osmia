@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -652,4 +653,46 @@ func TestRunFaultsWatchPinsPhase1Snapshot(t *testing.T) {
 			}, nil
 		})
 	})
+}
+
+func TestRunFaultsWatchKillIgnoresFenceApply(t *testing.T) {
+	checkDefect(t, testport.DefectWatchIgnoresFenceApply, ofInvariant("TN-4"), watchKillFaultRun)
+}
+
+func TestWatchCrashPointsCatchCommitWithoutFsync(t *testing.T) {
+	NeedProcesses(t)
+	run := commitWithoutFsyncServerCrashRun
+	sc, stopped, err := recordServerScenarioWith(Context(t), t.TempDir(), run.seed, run.smallThresholds, run.defects)
+	if err != nil || len(stopped) > 0 {
+		t.Fatalf("record the scenario: stopped=%v err=%v", stopped, err)
+	}
+	if sc.watch == nil || len(sc.watch.anchors) == 0 {
+		t.Fatalf("expected watch crash anchors in server scenario, got %+v", sc.watch)
+	}
+	var anchorMark int
+	for _, a := range sc.watch.anchors {
+		if a.mark > anchorMark {
+			anchorMark = a.mark
+		}
+	}
+	lose := crashFate{name: "lose what is not durable", crash: func() vfs.Crash { return vfs.LoseUnsynced }}
+	crasher := sc.disk.NewCrasher()
+	sawWT1 := false
+	for b := anchorMark; b <= len(sc.disk.Ops()); b++ {
+		vs, _, cerr := checkServerCrash(Context(t), sc, crasher, b, lose)
+		if cerr != nil {
+			t.Fatalf("check crash at boundary %d: %v", b, cerr)
+		}
+		for _, v := range vs {
+			if v.Invariant == "WT-1" {
+				sawWT1 = true
+			}
+		}
+		if sawWT1 {
+			break
+		}
+	}
+	if !sawWT1 {
+		t.Fatalf("commit_without_fsync did not trigger WT-1 on Watch crash anchors (anchorMark=%d, totalOps=%d)", anchorMark, len(sc.disk.Ops()))
+	}
 }

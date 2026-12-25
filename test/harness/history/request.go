@@ -52,6 +52,12 @@ type Request struct {
 	RoleNames []string
 	// JWTCredential carries non-secret pre-send JWT metadata (never raw JWT strings).
 	JWTCredential
+	// Tag is the optional request tag sent with the RPC, or None.
+	Tag opt.Val[string]
+	// KillTargetUUID is the target query/transaction UUID sent by a KILL QUERY
+	// request, recorded pre-send so crash-truncated histories preserve intent,
+	// or None.
+	KillTargetUUID opt.Val[string]
 	// MinCatalogVersion is the value sent in the x-osmia-min-catalog-version
 	// header, or None when the request omits it.
 	MinCatalogVersion opt.Val[string]
@@ -127,6 +133,14 @@ type ExecuteTxRequest struct {
 	// Settlements settle deliveries of the Consumers with the writes of the
 	// batch, after the EMIT statements of Emits.
 	Settlements []Settlement
+	// CausalSettlements records ordered pre-send settlement event IDs for
+	// _caused_by verification across Stream, Queue, Schedule, Outbox, and DLQ
+	// even when a crash truncates the history before EndRequestEvent.
+	CausalSettlements []CausalSettlement
+	// CausalEmits records pre-send emit targets (Stream, Queue, Outbox, or DLQ)
+	// in the batch so crash-truncated histories retain causal attribution
+	// targets before EndRequestEvent.
+	CausalEmits []CausalEmit
 }
 
 func (b ExecuteTxRequest) accept(v requestBodyVisitor) { v.executeTx(b) }
@@ -334,6 +348,8 @@ type requestCommonWire struct {
 	TokenGen   opt.Val[TokenGeneration] `json:"token_gen,omitzero"`
 	RoleNames  []string                 `json:"role_names,omitempty"`
 	JWTCredential
+	Tag               opt.Val[string] `json:"tag,omitzero"`
+	KillTargetUUID    opt.Val[string] `json:"kill_target_uuid,omitzero"`
 	MinCatalogVersion opt.Val[string] `json:"min_catalog_version,omitzero"`
 	Planned           bool            `json:"planned,omitzero"`
 	FailsWith         opt.Val[string] `json:"fails_with,omitzero"`
@@ -341,14 +357,16 @@ type requestCommonWire struct {
 
 type executeTxRequestWire struct {
 	requestCommonWire
-	Key         opt.Val[string]         `json:"key,omitzero"`
-	TTLSeconds  opt.Val[int64]          `json:"ttl_seconds,omitzero"`
-	Probe       opt.Val[ExecuteTxProbe] `json:"probe,omitzero"`
-	ReadOnly    bool                    `json:"read_only,omitzero"`
-	DryRun      bool                    `json:"dry_run,omitzero"`
-	Steps       []Step                  `json:"steps,omitempty"`
-	Emits       []Emit                  `json:"emits,omitempty"`
-	Settlements []Settlement            `json:"settlements,omitempty"`
+	Key               opt.Val[string]         `json:"key,omitzero"`
+	TTLSeconds        opt.Val[int64]          `json:"ttl_seconds,omitzero"`
+	Probe             opt.Val[ExecuteTxProbe] `json:"probe,omitzero"`
+	ReadOnly          bool                    `json:"read_only,omitzero"`
+	DryRun            bool                    `json:"dry_run,omitzero"`
+	Steps             []Step                  `json:"steps,omitempty"`
+	Emits             []Emit                  `json:"emits,omitempty"`
+	Settlements       []Settlement            `json:"settlements,omitempty"`
+	CausalSettlements []CausalSettlement      `json:"causal_settlements,omitempty"`
+	CausalEmits       []CausalEmit            `json:"causal_emits,omitempty"`
 }
 
 type queryRequestWire struct {
@@ -382,6 +400,8 @@ func (r Request) commonWire(method string) requestCommonWire {
 		TokenGen:          r.TokenGen,
 		RoleNames:         r.RoleNames,
 		JWTCredential:     r.JWTCredential,
+		Tag:               r.Tag,
+		KillTargetUUID:    r.KillTargetUUID,
 		MinCatalogVersion: r.MinCatalogVersion,
 		Planned:           r.Planned,
 		FailsWith:         r.FailsWith,
@@ -398,6 +418,8 @@ func (w requestCommonWire) toRequest(body RequestBody) Request {
 		TokenGen:          w.TokenGen,
 		RoleNames:         w.RoleNames,
 		JWTCredential:     w.JWTCredential,
+		Tag:               w.Tag,
+		KillTargetUUID:    w.KillTargetUUID,
 		MinCatalogVersion: w.MinCatalogVersion,
 		Planned:           w.Planned,
 		FailsWith:         w.FailsWith,
@@ -423,6 +445,8 @@ func (r Request) MarshalJSON() ([]byte, error) {
 					Steps:             b.Steps,
 					Emits:             b.Emits,
 					Settlements:       b.Settlements,
+					CausalSettlements: b.CausalSettlements,
+					CausalEmits:       b.CausalEmits,
 				}, json.Deterministic(true))
 			}
 		},
@@ -471,14 +495,16 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		*r = w.toRequest(ExecuteTxRequest{
-			Key:         w.Key,
-			TTLSeconds:  w.TTLSeconds,
-			Probe:       w.Probe,
-			ReadOnly:    w.ReadOnly,
-			DryRun:      w.DryRun,
-			Steps:       w.Steps,
-			Emits:       w.Emits,
-			Settlements: w.Settlements,
+			Key:               w.Key,
+			TTLSeconds:        w.TTLSeconds,
+			Probe:             w.Probe,
+			ReadOnly:          w.ReadOnly,
+			DryRun:            w.DryRun,
+			Steps:             w.Steps,
+			Emits:             w.Emits,
+			Settlements:       w.Settlements,
+			CausalSettlements: w.CausalSettlements,
+			CausalEmits:       w.CausalEmits,
 		})
 		return nil
 	case MethodQuery:
@@ -558,6 +584,34 @@ type Settlement struct {
 	Target      string `json:"target"`
 	DelayMicros *int64 `json:"delay_micros,omitempty"`
 	Tenant      string `json:"tenant,omitempty"`
+}
+
+// CausalSettlement records one pre-send settlement event ID in execution order
+// so crash-truncated histories lacking EndRequestEvent retain expected
+// _caused_by ordering and deduplication evidence.
+type CausalSettlement struct {
+	EventID string `json:"event_id"`
+	Action  string `json:"action"`
+	Target  string `json:"target"`
+	Tenant  string `json:"tenant,omitempty"`
+}
+
+// CausalEmit kind discriminators for CausalEmit.Kind.
+const (
+	CausalEmitStream = "stream"
+	CausalEmitQueue  = "queue"
+	CausalEmitOutbox = "outbox"
+	CausalEmitDLQ    = "dlq"
+)
+
+// CausalEmit records one pre-send emit target (Stream, Queue, Outbox, or DLQ)
+// in a batch so crash-truncated histories lacking EndRequestEvent preserve
+// expected _caused_by attribution targets.
+type CausalEmit struct {
+	Kind    string `json:"kind"`
+	Target  string `json:"target"`
+	Tenant  string `json:"tenant,omitempty"`
+	Payload string `json:"payload,omitempty"`
 }
 
 // EmitResult is what the server answered for an event that a request

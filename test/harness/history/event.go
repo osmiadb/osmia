@@ -169,6 +169,10 @@ type EndRequestEvent struct {
 	ErrorMatchedCount opt.Val[uint64]
 	ErrorChangedCount opt.Val[uint64]
 	ErrorStepIndex    opt.Val[uint32]
+	// ControlChanged and ControlCount record the structured response fields of
+	// an operational control call (such as KILL QUERY) when present.
+	ControlChanged opt.Val[bool]
+	ControlCount   opt.Val[uint64]
 	// Error is the error that ended the operation, or why its outcome is
 	// unknown.
 	Error opt.Val[string]
@@ -237,6 +241,8 @@ type endRequestEventWire struct {
 	ErrorMatchedCount opt.Val[uint64]   `json:"error_matched_count,omitzero"`
 	ErrorChangedCount opt.Val[uint64]   `json:"error_changed_count,omitzero"`
 	ErrorStepIndex    opt.Val[uint32]   `json:"error_step_index,omitzero"`
+	ControlChanged    opt.Val[bool]     `json:"control_changed,omitzero"`
+	ControlCount      opt.Val[uint64]   `json:"control_count,omitzero"`
 	Error             opt.Val[string]   `json:"error,omitzero"`
 }
 
@@ -309,6 +315,8 @@ func (ev Event) MarshalJSON() ([]byte, error) {
 					ErrorMatchedCount: k.ErrorMatchedCount,
 					ErrorChangedCount: k.ErrorChangedCount,
 					ErrorStepIndex:    k.ErrorStepIndex,
+					ControlChanged:    k.ControlChanged,
+					ControlCount:      k.ControlCount,
 					Error:             k.Error,
 				}, json.Deterministic(true))
 			}
@@ -396,6 +404,8 @@ func (ev *Event) UnmarshalJSON(data []byte) error {
 				ErrorMatchedCount: w.ErrorMatchedCount,
 				ErrorChangedCount: w.ErrorChangedCount,
 				ErrorStepIndex:    w.ErrorStepIndex,
+				ControlChanged:    w.ControlChanged,
+				ControlCount:      w.ControlCount,
 				Error:             w.Error,
 			})
 			return nil
@@ -528,6 +538,10 @@ type Op struct {
 	ErrorMatchedCount opt.Val[uint64]
 	ErrorChangedCount opt.Val[uint64]
 	ErrorStepIndex    opt.Val[uint32]
+	// ControlChanged and ControlCount carry the structured answer of an
+	// operational control call (such as KILL QUERY) when present.
+	ControlChanged opt.Val[bool]
+	ControlCount   opt.Val[uint64]
 	// Finish and Cut are the Finish and the Cut of the end.
 	Finish string
 	Cut    bool
@@ -673,6 +687,8 @@ func Ops(h []Event) ([]Op, error) {
 				op.ErrorMatchedCount = k.ErrorMatchedCount
 				op.ErrorChangedCount = k.ErrorChangedCount
 				op.ErrorStepIndex = k.ErrorStepIndex
+				op.ControlChanged = k.ControlChanged
+				op.ControlCount = k.ControlCount
 				if msg, ok := k.Error.Get(); ok {
 					op.Error = msg
 				} else {

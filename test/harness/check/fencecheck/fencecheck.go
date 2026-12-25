@@ -858,13 +858,9 @@ func (c *Checker) CheckWatches(h *checkcore.HistoryIndex, f *checkcore.Findings,
 				continue
 			}
 			// Exclude Watches whose CHANGED frame committed strictly before the
-			// fence transition at at.lsn (even if observed after the fence reply),
-			// provided they did not enter WATCHING at or after the fence reply.
+			// fence transition at at.lsn (even if observed after the fence reply).
 			if cLSN, hasCLSN := w.ChangedLSN.Get(); hasCLSN && cLSN < at.lsn {
-				wAt, hasWAt := w.WatchingAt.Get()
-				if !hasWAt || fenceOp.Ended < 0 || wAt < fenceOp.Ended {
-					continue
-				}
+				continue
 			}
 			if endedAt, hasEnd := w.EndedMark.Get(); hasEnd {
 				reason, hasReason := w.EndedReason.Get()

@@ -566,21 +566,7 @@ func runWatchConcurrentLoop(ctx context.Context, root string, s Seed) (*Result, 
 			fenceWS.cancel()
 			fenceRes = fenceWS.wait()
 		}
-		var fenceEndedMark opt.Val[int]
-		if !fenceRes.end.ClientCancelled {
-			fenceEndedMark = opt.Some(fenceRes.endedMark)
-		}
-		activeFences = append(activeFences, fencecheck.ActiveWatch{
-			WatchID:       fenceWS.id,
-			Tenant:        tnFence,
-			WatchingAt:    fenceRes.watchingMark,
-			FrameMarks:    fenceRes.frameMarks,
-			ChangedMarks:  fenceRes.changedMarks,
-			ChangedLSN:    fenceRes.changedLSN,
-			EndedMark:     fenceEndedMark,
-			EndedReason:   fenceRes.end.Reason,
-			PostFenceMark: opt.Some(postFenceMark),
-		})
+		activeFences = append(activeFences, activeWatchFromCallResult(fenceWS.id, tnFence, fenceRes, finished, postFenceMark))
 
 		// 6. DROP+recreate and RENAME on dedicated table w_drop_tbl in gap:
 		// exercises catalog change detection and credits catalog scene.
@@ -670,6 +656,27 @@ func watchObservedBoundOf(watchID int, reqTenant string, dec history.DecodedWate
 	})
 	b.UpperRefLSN = dec.RefLSN
 	return b, nil
+}
+
+// activeWatchFromCallResult converts one Watch call outcome into a
+// fencecheck.ActiveWatch record, leaving EndedMark unset when the call did not
+// finish before the caller moved on or ended by client cancellation.
+func activeWatchFromCallResult(watchID int, tenant string, res watchCallResult, finished bool, postFenceMark int) fencecheck.ActiveWatch {
+	var endedMark opt.Val[int]
+	if finished && !res.end.ClientCancelled {
+		endedMark = opt.Some(res.endedMark)
+	}
+	return fencecheck.ActiveWatch{
+		WatchID:       watchID,
+		Tenant:        tenant,
+		WatchingAt:    res.watchingMark,
+		FrameMarks:    res.frameMarks,
+		ChangedMarks:  res.changedMarks,
+		ChangedLSN:    res.changedLSN,
+		EndedMark:     endedMark,
+		EndedReason:   res.end.Reason,
+		PostFenceMark: opt.Some(postFenceMark),
+	}
 }
 
 func checkWatchFences(

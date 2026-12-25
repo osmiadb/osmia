@@ -514,9 +514,11 @@ func recordDataMutation(pt *TimelinePoint, key []byte) error {
 		}
 		pt.TouchedObjects[oid] = true
 	case 2:
-		if oid, ok := decodeKeyencObjectID(key, k.Tag()); ok {
-			pt.TouchedObjects[oid] = true
+		oid, ok := decodeKeyencObjectID(key, k.Tag())
+		if !ok {
+			return fmt.Errorf("decode %s object ID: invalid key", k.Name())
 		}
+		pt.TouchedObjects[oid] = true
 	}
 	return nil
 }

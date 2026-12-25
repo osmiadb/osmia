@@ -1734,6 +1734,9 @@ func TestCheckWT2SurvivingMutationsAndProbeP8(t *testing.T) {
 			{"stream_event", append(bytes.Clone(keys.StreamEvent.Tag()), 0xff)},
 			{"consumer_state", append(bytes.Clone(keys.ConsumerState.Tag()), 0xff)},
 			{"table_row", append(bytes.Clone(keys.TableRow.Tag()), 0xff)},
+			{"index_entry", append(bytes.Clone(keys.IndexEntry.Tag()), 0xff)},
+			{"unique_entry", append(bytes.Clone(keys.UniqueEntry.Tag()), 0xff)},
+			{"row_id_map", append(bytes.Clone(keys.RowIdMap.Tag()), 0xff)},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				bad := []commitlog.FrameEntry{

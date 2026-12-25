@@ -597,17 +597,7 @@ func TestRunFaultsWatchIgnoresFenceApply(t *testing.T) {
 				}
 			}
 			postFenceMark := e.rec.nextMark()
-			active := []fencecheck.ActiveWatch{{
-				WatchID:       ws.id,
-				Tenant:        tn,
-				WatchingAt:    res.watchingMark,
-				FrameMarks:    res.frameMarks,
-				ChangedMarks:  res.changedMarks,
-				ChangedLSN:    res.changedLSN,
-				EndedMark:     opt.Some(res.endedMark),
-				EndedReason:   res.end.Reason,
-				PostFenceMark: opt.Some(postFenceMark),
-			}}
+			active := []fencecheck.ActiveWatch{activeWatchFromCallResult(ws.id, tn, res, finished, postFenceMark)}
 			parsedFence, perr := syntax.Parse("FENCE TENANT FORCE")
 			if perr != nil {
 				return nil, perr

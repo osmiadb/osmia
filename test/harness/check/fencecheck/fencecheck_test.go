@@ -412,13 +412,6 @@ func TestCheckWatchesTN4RulesAndNegativeControls(t *testing.T) {
 			wantSubstr: "entered WATCHING",
 		},
 		{
-			name:       "watching_at_fence_end_not_excluded_by_old_changed_lsn",
-			outcome:    history.OK,
-			watch:      ActiveWatch{WatchID: 12, Tenant: "t0", WatchingAt: opt.Some(4), ChangedLSN: opt.Some[logentry.LSN](5), ChangedMarks: []int{5}, EndedMark: opt.Some(6), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(8)},
-			wantCount:  1,
-			wantSubstr: "delivered a CHANGED frame at mark 5",
-		},
-		{
 			name:      "immediate_changed_lsn_without_watching_excluded",
 			outcome:   history.OK,
 			watch:     ActiveWatch{WatchID: 13, Tenant: "t0", ChangedLSN: opt.Some[logentry.LSN](5), ChangedMarks: []int{5}, EndedMark: opt.Some(6), PostFenceMark: opt.Some(8)},

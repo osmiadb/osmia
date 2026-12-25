@@ -1543,12 +1543,14 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 		tblSharedID    = ids.ObjectID(10)
 		tblPausedID    = ids.ObjectID(11)
 		tblNoPendingID = ids.ObjectID(12)
+		tblSecondID    = ids.ObjectID(13)
 		tblMissingID   = ids.ObjectID(999)
 	)
 	runA, rawRunA := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000101", tblSharedID, jobfmt.StatusRunning{}, 1111, 0)
 	runB, rawRunB := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000102", tblSharedID, jobfmt.StatusRunning{}, 2222, 2)
 	runMiss, rawRunMiss := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000103", tblMissingID, jobfmt.StatusRunning{}, 3333, 1)
 	runNoPend, rawRunNoPend := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000104", tblNoPendingID, jobfmt.StatusRunning{}, 4444, 0)
+	runSecond, rawRunSecond := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000109", tblSecondID, jobfmt.StatusRunning{}, 9999, 8)
 	alreadyPaused, rawPaused := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000105", tblPausedID, jobfmt.StatusPaused{}, 5555, 4)
 	succeeded, rawSucceeded := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000106", tblNoPendingID, jobfmt.StatusSucceeded{FinishedAt: 6666}, 6000, 3)
 	killed, rawKilled := makeTestDDLJobRecord(t, "019512ef-0000-7000-8000-000000000107", tblNoPendingID, jobfmt.StatusKilled{FinishedAt: 7777}, 7000, 5)
@@ -1560,6 +1562,9 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 	descShared := encodeTestPendingTableDesc(t, tblSharedID, []pendingIdxSpec{
 		{jobID: runA.ID, indexID: 1, colID: 2, stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY, stopSeq: 0, paused: false},
 		{jobID: runB.ID, indexID: 2, colID: 3, stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY, stopSeq: 2, paused: false},
+	})
+	descSecond := encodeTestPendingTableDesc(t, tblSecondID, []pendingIdxSpec{
+		{jobID: runSecond.ID, indexID: 1, colID: 2, stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY, stopSeq: 8, paused: false},
 	})
 	descPaused := encodeTestPendingTableDesc(t, tblPausedID, []pendingIdxSpec{
 		{jobID: alreadyPaused.ID, indexID: 1, colID: 2, stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY, stopSeq: 4, paused: true},
@@ -1619,6 +1624,8 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 		logentry.TablePut{Key: keyspace.DescriptorKey(tblSharedID), Value: descShared},
 		logentry.TablePut{Key: keyspace.DescriptorKey(tblPausedID), Value: descPaused},
 		logentry.TablePut{Key: keyspace.DescriptorKey(tblNoPendingID), Value: descNoPending},
+		logentry.TablePut{Key: keyspace.DescriptorKey(tblSecondID), Value: descSecond},
+		logentry.TablePut{Key: keyspace.JobKey(runSecond.ID), Value: rawRunSecond},
 		logentry.TablePut{Key: keyspace.JobKey(runA.ID), Value: rawRunA},
 		logentry.TablePut{Key: keyspace.JobKey(runB.ID), Value: rawRunB},
 		logentry.TablePut{Key: keyspace.JobKey(runMiss.ID), Value: rawRunMiss},
@@ -1702,52 +1709,42 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 				}
 			}()
 
-			// Verify every RUNNING job paused with StopSeq+1 and StartedAt preserved.
-			for _, want := range []struct {
-				rec         jobfmt.JobRecord
-				wantStopSeq uint64
+			// Every RUNNING record changes only in Status and StopSeq.
+			for _, rec := range []jobfmt.JobRecord{runA, runB, runMiss, runNoPend, runSecond} {
+				rec.Status = jobfmt.StatusPaused{}
+				rec.StopSeq++
+				want, eerr := jobfmt.EncodeJobRecord(rec)
+				if eerr != nil {
+					t.Fatal(eerr)
+				}
+				got, found, gerr := v.Get(keyspace.JobKey(rec.ID))
+				if gerr != nil || !found || !bytes.Equal(got, want) {
+					t.Fatalf("job %s = %x (found=%v err=%v), want %x", rec.ID, got, found, gerr, want)
+				}
+			}
+			// Verify the PendingDDL entries of both tables are paused with synced StopSeq.
+			for _, table := range []struct {
+				id       ids.ObjectID
+				wantStop map[ids.JobID]uint64
 			}{
-				{runA, 1},
-				{runB, 3},
-				{runMiss, 2},
-				{runNoPend, 1},
+				{tblSharedID, map[ids.JobID]uint64{runA.ID: 1, runB.ID: 3}},
+				{tblSecondID, map[ids.JobID]uint64{runSecond.ID: 9}},
 			} {
-				raw, found, gerr := v.Get(keyspace.JobKey(want.rec.ID))
-				if gerr != nil || !found {
-					t.Fatalf("job %s missing: found=%v err=%v", want.rec.ID, found, gerr)
+				desc, found, derr := catalog.Get(v.Get).Descriptor(table.id)
+				if derr != nil || !found {
+					t.Fatalf("table %d descriptor missing: found=%v err=%v", table.id, found, derr)
 				}
-				got, derr := jobfmt.DecodeJobRecord(raw)
-				if derr != nil {
-					t.Fatal(derr)
+				for _, p := range desc.(*catalog.Table).PendingDDL {
+					h := p.DDLHeader()
+					stopSeq, ok := table.wantStop[h.JobID]
+					if !ok || !h.Paused || h.StopSeq != stopSeq {
+						t.Fatalf("table %d pending DDL %+v, want paused stop_seq %d", table.id, h, stopSeq)
+					}
+					delete(table.wantStop, h.JobID)
 				}
-				if got.State() != jobfmt.JobStatePaused || got.StopSeq != want.wantStopSeq || got.StartedAt != want.rec.StartedAt {
-					t.Fatalf("job %s = (state=%s stopSeq=%d startedAt=%d), want (PAUSED %d %d)",
-						want.rec.ID, got.State(), got.StopSeq, got.StartedAt, want.wantStopSeq, want.rec.StartedAt)
+				if len(table.wantStop) != 0 {
+					t.Fatalf("table %d missing pending DDL headers: %v", table.id, table.wantStop)
 				}
-			}
-			// Verify both PendingDDL entries on tblSharedID are paused with synced StopSeq.
-			dShared, found, derr := catalog.Get(v.Get).Descriptor(tblSharedID)
-			if derr != nil || !found {
-				t.Fatalf("shared table descriptor missing: found=%v err=%v", found, derr)
-			}
-			tblShared := dShared.(*catalog.Table)
-			wantHdrs := map[ids.JobID]struct {
-				paused  bool
-				stopSeq uint64
-			}{
-				runA.ID: {paused: true, stopSeq: 1},
-				runB.ID: {paused: true, stopSeq: 3},
-			}
-			for _, p := range tblShared.PendingDDL {
-				h := p.DDLHeader()
-				w, ok := wantHdrs[h.JobID]
-				if !ok || h.Paused != w.paused || h.StopSeq != w.stopSeq {
-					t.Fatalf("shared table pending DDL %+v, want %+v", h, w)
-				}
-				delete(wantHdrs, h.JobID)
-			}
-			if len(wantHdrs) != 0 {
-				t.Fatalf("missing pending DDL headers: %+v", wantHdrs)
 			}
 			// Verify PAUSED, SUCCEEDED, KILLED, DDL FAILED records and tblPausedID descriptor are byte-identical.
 			for _, unchanged := range []struct {
@@ -1806,6 +1803,19 @@ func TestApplyPreStartFixupPausesRunningJobs(t *testing.T) {
 		})
 		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, newID, FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "want *catalog.Table") {
 			t.Fatalf("err = %v, want non-table descriptor error", err)
+		}
+	})
+
+	t.Run("error_corrupt_job_record", func(t *testing.T) {
+		jid, err := ids.ParseJobID("019512ef-0000-7000-8000-000000000205")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mem, allShards := stageDB(t, []logentry.Mutation{
+			logentry.TablePut{Key: keyspace.JobKey(jid), Value: []byte{0xff}},
+		})
+		if _, err := ApplyPreStartFixup(mem, "/stage", allShards, newID, FixupRestore{}, farFuture); err == nil || !strings.Contains(err.Error(), "decode job "+jid.String()) {
+			t.Fatalf("err = %v, want job decode error", err)
 		}
 	})
 

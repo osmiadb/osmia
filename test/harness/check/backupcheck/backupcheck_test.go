@@ -1,13 +1,16 @@
 package backupcheck_test
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1616,11 +1619,13 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 	const (
 		tblSharedID  = ids.ObjectID(20)
 		tblPausedID  = ids.ObjectID(21)
+		tblSecondID  = ids.ObjectID(22)
 		tblMissingID = ids.ObjectID(888)
 	)
 	runA, rawRunA := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000301", tblSharedID, jobfmt.StatusRunning{}, 101, 0)
 	runB, rawRunB := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000302", tblSharedID, jobfmt.StatusRunning{}, 202, 2)
 	runMiss, rawRunMiss := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000303", tblMissingID, jobfmt.StatusRunning{}, 303, 1)
+	runSecond, rawRunSecond := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000308", tblSecondID, jobfmt.StatusRunning{}, 808, 8)
 	alreadyPaused, rawPaused := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000304", tblPausedID, jobfmt.StatusPaused{}, 404, 4)
 	succeeded, rawSucceeded := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000305", tblPausedID, jobfmt.StatusSucceeded{FinishedAt: 505}, 500, 3)
 	killed, rawKilled := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000306", tblPausedID, jobfmt.StatusKilled{FinishedAt: 606}, 600, 5)
@@ -1637,6 +1642,12 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 		{jobID: runA.ID, indexID: 1, colID: 2, stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY, stopSeq: 1, paused: true},
 		{jobID: runB.ID, indexID: 2, colID: 3, stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY, stopSeq: 3, paused: true},
 	})
+	descSecondBefore := encodeModelPendingTable(t, tblSecondID, []modelPendingIdx{
+		{jobID: runSecond.ID, indexID: 1, colID: 2, stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY, stopSeq: 8, paused: false},
+	})
+	descSecondAfter := encodeModelPendingTable(t, tblSecondID, []modelPendingIdx{
+		{jobID: runSecond.ID, indexID: 1, colID: 2, stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY, stopSeq: 9, paused: true},
+	})
 	descPaused := encodeModelPendingTable(t, tblPausedID, []modelPendingIdx{
 		{jobID: alreadyPaused.ID, indexID: 1, colID: 2, stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY, stopSeq: 4, paused: true},
 	})
@@ -1645,6 +1656,8 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 		shardmap.MetaID: {
 			logentry.TablePut{Key: keyspace.DescriptorKey(tblSharedID), Value: descSharedBefore},
 			logentry.TablePut{Key: keyspace.DescriptorKey(tblPausedID), Value: descPaused},
+			logentry.TablePut{Key: keyspace.DescriptorKey(tblSecondID), Value: descSecondBefore},
+			logentry.TablePut{Key: keyspace.JobKey(runSecond.ID), Value: rawRunSecond},
 			logentry.TablePut{Key: keyspace.JobKey(runA.ID), Value: rawRunA},
 			logentry.TablePut{Key: keyspace.JobKey(runB.ID), Value: rawRunB},
 			logentry.TablePut{Key: keyspace.JobKey(runMiss.ID), Value: rawRunMiss},
@@ -1802,8 +1815,27 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 			logentry.TablePut{Key: keyspace.JobKey(runA.ID), Value: pausedJob(runA, 1, runA.StartedAt)},
 			logentry.TablePut{Key: keyspace.JobKey(runB.ID), Value: pausedJob(runB, 3, runB.StartedAt)},
 			logentry.TablePut{Key: keyspace.JobKey(runMiss.ID), Value: pausedJob(runMiss, 2, runMiss.StartedAt)},
+			logentry.TablePut{Key: keyspace.JobKey(runSecond.ID), Value: pausedJob(runSecond, 9, runSecond.StartedAt)},
 			logentry.TablePut{Key: keyspace.DescriptorKey(tblSharedID), Value: descSharedAfter},
+			logentry.TablePut{Key: keyspace.DescriptorKey(tblSecondID), Value: descSecondAfter},
 		}
+	}
+	// without returns validJobMuts except the puts of the keys.
+	without := func(removed ...[]byte) []logentry.Mutation {
+		return slices.DeleteFunc(validJobMuts(), func(m logentry.Mutation) bool {
+			put, ok := m.(logentry.TablePut)
+			return ok && slices.ContainsFunc(removed, func(k []byte) bool { return bytes.Equal(k, put.Key) })
+		})
+	}
+	// with returns validJobMuts followed by the put of value at key.
+	with := func(key, value []byte) []logentry.Mutation {
+		return append(validJobMuts(), logentry.TablePut{Key: key, Value: value})
+	}
+	mismatch := func(key []byte) string {
+		return fmt.Sprintf("shard %q KV key %x value mismatch", shardmap.MetaID, key)
+	}
+	extraKey := func(sid ids.ShardID, key []byte) string {
+		return fmt.Sprintf("shard %q has unexpected extra KV key %x", sid, key)
 	}
 
 	for _, tc := range []struct {
@@ -1834,61 +1866,100 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 	})
 	strayJob, rawStray := makeModelDDLJob(t, "019512ef-0000-7000-8000-000000000399", tblMissingID, jobfmt.StatusPaused{}, 900, 1)
 
+	descSharedStaleStop := encodeModelPendingTable(t, tblSharedID, []modelPendingIdx{
+		{jobID: runA.ID, indexID: 1, colID: 2, stage: internalv1.SchemaStage_SCHEMA_STAGE_WRITE_ONLY, stopSeq: 0, paused: true},
+		{jobID: runB.ID, indexID: 2, colID: 3, stage: internalv1.SchemaStage_SCHEMA_STAGE_DELETE_ONLY, stopSeq: 3, paused: true},
+	})
+
 	badCases := []struct {
 		name      string
 		extraMeta func() []logentry.Mutation
 		extraData func(ids.ShardID) []logentry.Mutation
 		splitMeta bool
+		want      []string
 	}{
 		{
-			name: "missing_0x06_pause",
-			extraMeta: func() []logentry.Mutation {
-				return []logentry.Mutation{
-					logentry.TablePut{Key: keyspace.JobKey(runB.ID), Value: pausedJob(runB, 3, runB.StartedAt)},
-					logentry.TablePut{Key: keyspace.JobKey(runMiss.ID), Value: pausedJob(runMiss, 2, runMiss.StartedAt)},
-					logentry.TablePut{Key: keyspace.DescriptorKey(tblSharedID), Value: descSharedAfter},
-				}
-			},
+			name:      "missing_0x06_pause",
+			extraMeta: func() []logentry.Mutation { return without(keyspace.JobKey(runA.ID)) },
+			want:      []string{mismatch(keyspace.JobKey(runA.ID))},
 		},
 		{
 			name: "missing_0x08_second_pending_sync",
 			extraMeta: func() []logentry.Mutation {
-				return []logentry.Mutation{
-					logentry.TablePut{Key: keyspace.JobKey(runA.ID), Value: pausedJob(runA, 1, runA.StartedAt)},
-					logentry.TablePut{Key: keyspace.JobKey(runB.ID), Value: pausedJob(runB, 3, runB.StartedAt)},
-					logentry.TablePut{Key: keyspace.JobKey(runMiss.ID), Value: pausedJob(runMiss, 2, runMiss.StartedAt)},
-					logentry.TablePut{Key: keyspace.DescriptorKey(tblSharedID), Value: descSharedOnlyA},
-				}
+				return with(keyspace.DescriptorKey(tblSharedID), descSharedOnlyA)
 			},
+			want: []string{mismatch(keyspace.DescriptorKey(tblSharedID))},
+		},
+		{
+			name: "omitted_0x08_descriptor_update",
+			extraMeta: func() []logentry.Mutation {
+				return without(keyspace.DescriptorKey(tblSharedID), keyspace.DescriptorKey(tblSecondID))
+			},
+			want: []string{
+				mismatch(keyspace.DescriptorKey(tblSharedID)),
+				mismatch(keyspace.DescriptorKey(tblSecondID)),
+			},
+		},
+		{
+			name:      "omitted_second_table_0x08_update",
+			extraMeta: func() []logentry.Mutation { return without(keyspace.DescriptorKey(tblSecondID)) },
+			want:      []string{mismatch(keyspace.DescriptorKey(tblSecondID))},
+		},
+		{
+			name: "wrong_0x08_stop_seq_while_paused",
+			extraMeta: func() []logentry.Mutation {
+				return with(keyspace.DescriptorKey(tblSharedID), descSharedStaleStop)
+			},
+			want: []string{mismatch(keyspace.DescriptorKey(tblSharedID))},
+		},
+		{
+			name: "wrong_0x06_stop_seq_while_paused",
+			extraMeta: func() []logentry.Mutation {
+				return with(keyspace.JobKey(runA.ID), pausedJob(runA, 0, runA.StartedAt))
+			},
+			want: []string{mismatch(keyspace.JobKey(runA.ID))},
 		},
 		{
 			name: "mutated_already_paused_job",
 			extraMeta: func() []logentry.Mutation {
-				return append(validJobMuts(), logentry.TablePut{Key: keyspace.JobKey(alreadyPaused.ID), Value: pausedJob(alreadyPaused, 5, alreadyPaused.StartedAt)})
+				return with(keyspace.JobKey(alreadyPaused.ID), pausedJob(alreadyPaused, 5, alreadyPaused.StartedAt))
 			},
+			want: []string{mismatch(keyspace.JobKey(alreadyPaused.ID))},
 		},
 		{
 			name: "mutated_succeeded_job",
 			extraMeta: func() []logentry.Mutation {
-				return append(validJobMuts(), logentry.TablePut{Key: keyspace.JobKey(succeeded.ID), Value: pausedJob(succeeded, 4, succeeded.StartedAt)})
+				return with(keyspace.JobKey(succeeded.ID), pausedJob(succeeded, 4, succeeded.StartedAt))
 			},
+			want: []string{mismatch(keyspace.JobKey(succeeded.ID))},
+		},
+		{
+			name: "mutated_killed_job",
+			extraMeta: func() []logentry.Mutation {
+				return with(keyspace.JobKey(killed.ID), pausedJob(killed, 6, killed.StartedAt))
+			},
+			want: []string{mismatch(keyspace.JobKey(killed.ID))},
+		},
+		{
+			name: "mutated_failed_job",
+			extraMeta: func() []logentry.Mutation {
+				return with(keyspace.JobKey(failed.ID), pausedJob(failed, 7, failed.StartedAt))
+			},
+			want: []string{mismatch(keyspace.JobKey(failed.ID))},
 		},
 		{
 			name: "mutated_started_at",
 			extraMeta: func() []logentry.Mutation {
-				return []logentry.Mutation{
-					logentry.TablePut{Key: keyspace.JobKey(runA.ID), Value: pausedJob(runA, 1, runA.StartedAt+999)},
-					logentry.TablePut{Key: keyspace.JobKey(runB.ID), Value: pausedJob(runB, 3, runB.StartedAt)},
-					logentry.TablePut{Key: keyspace.JobKey(runMiss.ID), Value: pausedJob(runMiss, 2, runMiss.StartedAt)},
-					logentry.TablePut{Key: keyspace.DescriptorKey(tblSharedID), Value: descSharedAfter},
-				}
+				return with(keyspace.JobKey(runA.ID), pausedJob(runA, 1, runA.StartedAt+999))
 			},
+			want: []string{mismatch(keyspace.JobKey(runA.ID))},
 		},
 		{
 			name: "stray_0x06_on_meta",
 			extraMeta: func() []logentry.Mutation {
-				return append(validJobMuts(), logentry.TablePut{Key: keyspace.JobKey(strayJob.ID), Value: rawStray})
+				return with(keyspace.JobKey(strayJob.ID), rawStray)
 			},
+			want: []string{extraKey(shardmap.MetaID, keyspace.JobKey(strayJob.ID))},
 		},
 		{
 			name:      "stray_0x06_on_data_shard",
@@ -1899,6 +1970,7 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 				}
 				return []logentry.Mutation{logentry.TablePut{Key: keyspace.JobKey(strayJob.ID), Value: rawStray}}
 			},
+			want: []string{extraKey(shardmap.DataShardID(1), keyspace.JobKey(strayJob.ID))},
 		},
 		{
 			name:      "stray_0x08_on_global_shard",
@@ -1909,11 +1981,16 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 				}
 				return []logentry.Mutation{logentry.TablePut{Key: keyspace.DescriptorKey(tblSharedID), Value: descSharedAfter}}
 			},
+			want: []string{extraKey(shardmap.GlobalID, keyspace.DescriptorKey(tblSharedID))},
 		},
 		{
 			name:      "split_meta_entry_wrong_applied_lsn",
 			extraMeta: validJobMuts,
 			splitMeta: true,
+			want: []string{
+				fmt.Sprintf("shard %q AppliedLSN=3, want 2", shardmap.MetaID),
+				fmt.Sprintf("shard %q CatalogVersion=3, want 2", shardmap.MetaID),
+			},
 		},
 	}
 	for _, tc := range badCases {
@@ -1925,8 +2002,11 @@ func TestCheckRestoreJobsAndFalsifiability(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if len(f.Violations()) == 0 {
-				t.Fatalf("expected OP-2 violation for %s, got none", tc.name)
+			got := joinedViolations(f)
+			for _, want := range tc.want {
+				if !strings.Contains(got, want) {
+					t.Errorf("violations = %q, want %q", got, want)
+				}
 			}
 		})
 	}

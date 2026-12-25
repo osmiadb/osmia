@@ -260,7 +260,7 @@ func TestStatementsAllClassificationCoverage(t *testing.T) {
 		ResumeBackground:       stmtCase{mode: modeControl, action: controlResumeBackground{}, want: bind.DiskFullRejectClient},
 		DropOutbox:             stmtCase{mode: modeControl, action: controlDropOutbox{}, want: bind.DiskFullAdmitClient},
 		KillQuery:              stmtCase{mode: modeControl, action: controlKillQuery{}, want: bind.DiskFullAdmitClient},
-		KillWatch:              stmtCase{mode: modeUnimplemented},
+		KillWatch:              stmtCase{mode: modeControl, action: controlKillWatch{}, want: bind.DiskFullAdmitClient},
 		AlterCluster:           stmtCase{mode: modeUnimplemented},
 		Begin:                  stmtCase{mode: modeRejectRPC, sql: "BEGIN"},
 		Commit:                 stmtCase{mode: modeRejectRPC, sql: "COMMIT"},

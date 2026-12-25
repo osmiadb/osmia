@@ -671,6 +671,8 @@ func dumpTo(b *strings.Builder, n any) {
 		list("drop-outbox", items...)
 	case *KillQuery:
 		list("kill-query", n.ID)
+	case *KillWatch:
+		list("kill-watch", n.ID)
 	case *CreateRole:
 		items := []any{}
 		if n.IfNotExists {

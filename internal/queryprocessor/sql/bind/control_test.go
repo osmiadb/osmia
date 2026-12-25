@@ -72,4 +72,22 @@ func TestBindKillUUIDAndControlOnly(t *testing.T) {
 	if _, err := KillUUIDValue(e, &Env{}, "KILL QUERY"); reasonOf(err) != reasons.InvalidValue {
 		t.Fatalf("KillUUIDValue(CAST(NULL AS UUID)) = %v, want INVALID_VALUE", err)
 	}
+
+	kw, perr := syntax.Parse("KILL WATCH $id")
+	if perr != nil {
+		t.Fatalf("Parse KILL WATCH: %v", perr)
+	}
+	if _, err := Bind(kw, Catalog{}, Request{}); reasonOf(err) != reasons.InvalidRequest {
+		t.Fatalf("Bind(KILL WATCH) = %v, want INVALID_REQUEST", err)
+	}
+	wexpr, wparams, err := BindKillUUID(kw, kw.Statement.(*syntax.KillWatch).ID, "KILL WATCH")
+	if err != nil {
+		t.Fatalf("BindKillUUID(KILL WATCH $id): %v", err)
+	}
+	if len(wparams) != 1 || wparams[0].Type.ValueType().Kind() != types.UUID {
+		t.Fatalf("KILL WATCH params = %+v, want single UUID param", wparams)
+	}
+	if gotID, err := KillUUIDValue(wexpr, &Env{Params: []types.Value{types.UUIDValue(wantID)}}, "KILL WATCH"); err != nil || gotID != wantID {
+		t.Fatalf("KillUUIDValue(KILL WATCH) = (%v, %v), want (%v, nil)", gotID, err, wantID)
+	}
 }

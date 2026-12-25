@@ -212,7 +212,7 @@ func beginQuerySlot(slots *slotgate.Gate, mode slotgate.Admission) (func(), erro
 // isInFlightBypassViewName reports whether name is an in-flight diagnostic
 // system view whose standalone queries bypass slotgate.MaxInProgress.
 func isInFlightBypassViewName(name string) bool {
-	return name == systemviews.Queries.Name()
+	return name == systemviews.Queries.Name() || name == systemviews.Watches.Name()
 }
 
 // isSystemBypassOnlyQuery reports whether s is a non-CROSS-TENANT SELECT or

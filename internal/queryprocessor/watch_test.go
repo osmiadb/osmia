@@ -98,6 +98,8 @@ type fakeWatchRegistry struct {
 	localCalls      int
 	refCalls        int
 	events          []recordedWatchEvent
+	killedIDs       []ids.WatchID
+	killFn          func(ids.WatchID) bool
 	lastSpec        WatchSpec
 	lastHandle      *fakeWatchHandle
 	registerCalls   int
@@ -189,6 +191,17 @@ func (r *fakeWatchRegistry) RecordEvent(shardID ids.ShardID, outcome WatchOutcom
 	r.mu.Lock()
 	r.events = append(r.events, recordedWatchEvent{shardID: shardID, outcome: outcome})
 	r.mu.Unlock()
+}
+
+func (r *fakeWatchRegistry) Kill(id ids.WatchID) bool {
+	r.mu.Lock()
+	r.killedIDs = append(r.killedIDs, id)
+	fn := r.killFn
+	r.mu.Unlock()
+	if fn != nil {
+		return fn(id)
+	}
+	return false
 }
 
 type watchRouterWrapper struct {

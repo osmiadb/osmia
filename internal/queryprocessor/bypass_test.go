@@ -31,6 +31,13 @@ func TestIsSystemBypassOnlyQuery(t *testing.T) {
 		want bool
 	}{
 		{"select system.queries", "SELECT * FROM system.queries", true},
+		{"select system.watches", "SELECT * FROM system.watches", true},
+		{"explain select system.watches", "EXPLAIN SELECT * FROM system.watches", true},
+		{"union system.queries and system.watches", "SELECT id FROM system.queries UNION ALL SELECT id FROM system.watches", true},
+		{"cte joining system.queries and system.watches", "WITH w AS (SELECT id FROM system.watches) SELECT id FROM system.queries WHERE id IN (SELECT id FROM w)", true},
+		{"exists system.watches", "SELECT 1 WHERE EXISTS (SELECT 1 FROM system.watches)", true},
+		{"union system.watches and user table", "SELECT id FROM system.watches UNION ALL SELECT id FROM user_t", false},
+		{"cross tenant system.watches", "CROSS TENANT SELECT * FROM system.watches", false},
 		{"explain select system.queries", "EXPLAIN SELECT * FROM system.queries", true},
 		{"union system.queries", "SELECT id FROM system.queries UNION ALL SELECT id FROM system.queries", true},
 		{"cte from system.queries", "WITH q AS (SELECT * FROM system.queries) SELECT * FROM q", true},
@@ -137,6 +144,20 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 	if testport.Enabled && testport.SceneCount(testport.QuerySlotBypassed) <= bypassBefore {
 		t.Fatal("system.queries at MaxInProgress did not emit QuerySlotBypassed scene")
 	}
+	bypassBefore = testport.SceneCount(testport.QuerySlotBypassed)
+	if _, err := l.QueryPage(t.Context(), tenant.Key{}, "SELECT * FROM system.watches", nil, 0, "", discardRows{}); err != nil {
+		t.Fatalf("system.watches while saturated = %v, want nil", err)
+	}
+	if testport.Enabled && testport.SceneCount(testport.QuerySlotBypassed) <= bypassBefore {
+		t.Fatal("system.watches at MaxInProgress did not emit QuerySlotBypassed scene")
+	}
+	bypassBefore = testport.SceneCount(testport.QuerySlotBypassed)
+	if _, err := l.QueryPage(t.Context(), tenant.Key{}, "SELECT id FROM system.queries UNION ALL SELECT id FROM system.watches", nil, 0, "", discardRows{}); err != nil {
+		t.Fatalf("system.queries UNION ALL system.watches while saturated = %v, want nil", err)
+	}
+	if testport.Enabled && testport.SceneCount(testport.QuerySlotBypassed) <= bypassBefore {
+		t.Fatal("system.queries UNION ALL system.watches at MaxInProgress did not emit QuerySlotBypassed scene")
+	}
 	wantLimit(t, "mixed subquery while saturated", l.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries WHERE EXISTS (SELECT 1 FROM user_t)", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")
 	wantLimit(t, "table function while saturated", l.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.queries, unnest(ARRAY[1]) AS u", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")
 	wantLimit(t, "SELECT 1 while saturated", l.Query(t.Context(), tenant.Key{}, "SELECT 1", nil, discardRows{}), reasons.ServerBusy, "transactions_in_progress")
@@ -163,6 +184,12 @@ func TestMetaAndGlobalSaturatedBypassAndControlJob(t *testing.T) {
 	}
 	if err := e.query.Query(t.Context(), tenant.Key{}, "EXPLAIN SELECT * FROM system.queries", nil, discardRows{}); err != nil {
 		t.Fatalf("multi meta-saturated EXPLAIN system.queries = %v, want nil", err)
+	}
+	if err := e.query.Query(t.Context(), tenant.Key{}, "SELECT * FROM system.watches", nil, discardRows{}); err != nil {
+		t.Fatalf("multi meta-saturated system.watches = %v, want nil", err)
+	}
+	if err := e.query.Query(t.Context(), tenant.Key{}, "WITH w AS (SELECT id FROM system.watches) SELECT id FROM system.queries WHERE id IN (SELECT id FROM w)", nil, discardRows{}); err != nil {
+		t.Fatalf("multi meta-saturated combined queries+watches = %v, want nil", err)
 	}
 	if e.router.meta.bypassCalls.Load() <= metaBypassBefore {
 		t.Fatal("system.queries did not call Meta BeginInFlight(SlotBypass)")

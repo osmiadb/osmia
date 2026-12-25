@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 )
 
 // Group is a set of tasks that come and go while their owner runs, such as
@@ -19,9 +18,12 @@ type Group struct {
 
 	// The fields below are guarded by the lock of the executor.
 	//
-	// members is the number of the tasks of the group in the executor: the
-	// registered ones, and the retired ones whose last step runs.
-	members int
+	// members holds the tasks of the group in the executor: the registered
+	// ones, and the retired ones whose last step runs.
+	members map[*task]struct{}
+	// reporting is the number of the failed steps of the group whose failure
+	// function runs.
+	reporting int
 	// closing is true once Close began, and err holds the errors of the last
 	// steps that ended after that.
 	closing bool
@@ -30,20 +32,25 @@ type Group struct {
 
 // Member is a task of a Group. It has no method that waits for a step of the
 // task: only Close of the group waits.
-type Member struct{ t *Task }
+type Member struct {
+	g *Group
+	t *task
+}
 
 // NewGroup returns a group with no task.
-func (e *Executor) NewGroup() *Group { return &Group{e: e} }
+func (e *Executor) NewGroup() *Group {
+	return &Group{e: e, members: map[*task]struct{}{}}
+}
 
 // Register registers a task of the group, as Executor.Register does. It
 // panics also when Close of the group began.
 func (g *Group) Register(name string, class Class, step Step, failed func(error)) Member {
-	return Member{t: g.e.register(g, name, class, step, failed)}
+	return Member{g: g, t: g.e.register(g, name, class, step, failed)}
 }
 
 // Wake tells the task that it has work, as Task.Wake does. A wake of a
 // retired task does nothing.
-func (m Member) Wake() { m.t.Wake() }
+func (m Member) Wake() { m.t.wake() }
 
 // Retire starts no more steps of the task, cancels the context of its steps,
 // and does not wait for the step in flight. The executor removes the task
@@ -52,28 +59,27 @@ func (m Member) Wake() { m.t.Wake() }
 // function of the task. A step of the task can call Retire, and Retire of a
 // retired task does nothing.
 func (m Member) Retire() {
-	e := m.t.e
+	e := m.g.e
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.retireLocked(m.t)
+	m.g.retireLocked(m.t)
 }
 
-// Close retires each task of the group, and returns after the last step of
-// each task of the group ended, also of those that Retire ended before. It
-// returns the errors of the steps that ended while it waited, but not the
-// end of their contexts. A step of a task of the group must not call it,
-// because Close would wait for that step.
+// Close retires each task of the group, and returns after the last step and
+// any running failure function of each task of the group ended, also of those
+// that Retire ended before. It returns the errors of the steps that ended
+// while it waited, but not the end of their contexts. Neither a step nor a
+// failure function of a task of the group may call Close of the group,
+// because Close would wait for it.
 func (g *Group) Close() error {
 	e := g.e
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	g.closing = true
-	for _, t := range slices.Clone(e.tasks) {
-		if t.group == g {
-			e.retireLocked(t)
-		}
+	for t := range g.members {
+		g.retireLocked(t)
 	}
-	for g.members > 0 {
+	for len(g.members) > 0 || g.reporting > 0 {
 		e.cond.Wait()
 	}
 	err := g.err
@@ -81,35 +87,35 @@ func (g *Group) Close() error {
 	return err
 }
 
-// addLocked counts t as a task of the group. The caller holds the lock of
+// addLocked records t as a task of the group. The caller holds the lock of
 // the executor.
-func (g *Group) addLocked(t *Task) {
+func (g *Group) addLocked(t *task) {
 	if g.closing {
 		t.cancel()
 		// Precondition: callers register tasks only before closing the group.
 		panic(fmt.Sprintf("register the background task %q: its group is closed", t.name))
 	}
-	g.members++
+	g.members[t] = struct{}{}
 }
 
-// retireLocked is Retire of the task t of a group. The caller holds the lock
-// of e.
-func (e *Executor) retireLocked(t *Task) {
+// retireLocked is Retire of the task t of g. The caller holds the lock of
+// the executor.
+func (g *Group) retireLocked(t *task) {
 	if t.closing {
 		return
 	}
 	t.closing = true
 	t.cancel()
 	if t.state != running {
-		t.group.removeLocked(t)
+		g.removeLocked(t)
 	}
 }
 
-// endLocked removes the retired task t after its last step, which returned
-// err. It reports whether the caller reports err to the failure function of
-// t: Close of the group returns the errors of the steps for which it waits.
-// The caller holds the lock of the executor.
-func (g *Group) endLocked(t *Task, err error) (report bool) {
+// endClosingLocked removes the retired task t after its last step, which
+// returned err. It reports whether the caller reports err to the failure
+// function of t: Close of the group returns the errors of the steps for which
+// it waits. The caller holds the lock of the executor.
+func (g *Group) endClosingLocked(t *task, err error) (report bool) {
 	g.removeLocked(t)
 	switch {
 	case err == nil, errors.Is(err, context.Canceled):
@@ -118,13 +124,16 @@ func (g *Group) endLocked(t *Task, err error) (report bool) {
 		g.err = errors.Join(g.err, fmt.Errorf("end the background task %s: %w", t.name, err))
 		return false
 	}
-	g.e.reporting++
 	return true
 }
 
-// removeLocked removes t from the executor and from the group. The caller
+func (g *Group) beginReportLocked() { g.reporting++ }
+
+func (g *Group) endReportLocked() { g.reporting-- }
+
+// removeLocked removes t from the group and from the executor. The caller
 // holds the lock of the executor.
-func (g *Group) removeLocked(t *Task) {
-	g.members--
+func (g *Group) removeLocked(t *task) {
+	delete(g.members, t)
 	g.e.removeLocked(t)
 }

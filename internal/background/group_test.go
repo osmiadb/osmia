@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -227,6 +228,120 @@ func TestCloseOfAGroupEndsOnlyItsTasks(t *testing.T) {
 		closeTask(t, task)
 		if err := others.Close(); err != nil {
 			t.Fatal(err)
+		}
+	})
+}
+
+// Close of a group and Close of the executor both wait until the failure
+// function of a group task returns, whether the task retired before failing or
+// failed before Close began.
+func TestCloseWaitsForTheFailureFunctionOfAGroupTask(t *testing.T) {
+	broken := errors.New("broken")
+	for _, tc := range []struct {
+		name   string
+		retire bool
+	}{
+		{name: "retired before failure", retire: true},
+		{name: "failed before close", retire: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
+				g := ex.NewGroup()
+				b := newBlocker()
+				b.err = broken
+				inFailed, releaseFailed := make(chan struct{}), make(chan struct{})
+				release := sync.OnceFunc(func() { close(releaseFailed) })
+				defer release()
+				var reports []error
+				m := g.Register("blocker", background.Maintenance, b.step, func(err error) {
+					close(inFailed)
+					<-releaseFailed
+					reports = append(reports, err)
+				})
+				inFlight(ex, m, b)
+				if tc.retire {
+					m.Retire()
+				}
+				close(b.release)
+				<-inFailed
+
+				var groupErr error
+				groupClosed := call(func() { groupErr = g.Close() })
+				synctest.Wait()
+				if closed(groupClosed) {
+					t.Error("Close of the group returned while the failure function ran")
+				}
+
+				var exErr error
+				exClosed := call(func() { exErr = ex.Close() })
+				synctest.Wait()
+				if closed(exClosed) {
+					t.Error("Close of the executor returned while the failure function ran")
+				}
+
+				release()
+				synctest.Wait()
+				if !closed(groupClosed) || !closed(exClosed) {
+					t.Fatalf("after the failure function returned, Group.Close returned: %t, Executor.Close returned: %t", closed(groupClosed), closed(exClosed))
+				}
+				<-groupClosed
+				<-exClosed
+				if groupErr != nil {
+					t.Errorf("close the group: %v", groupErr)
+				}
+				if exErr != nil {
+					t.Errorf("close the executor: %v", exErr)
+				}
+				if len(reports) != 1 || !errors.Is(reports[0], broken) {
+					t.Errorf("the failure function got %v, want one %v", reports, broken)
+				}
+			})
+		})
+	}
+}
+
+// Close of the executor waits until the failure function of a single task
+// returns, even after the failure function closed the task itself.
+func TestExecutorCloseWaitsForTheFailureFunctionOfASingleTask(t *testing.T) {
+	broken := errors.New("broken")
+	inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
+		inFailed, releaseFailed := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(releaseFailed) })
+		defer release()
+		var task *background.Task
+		var reports []error
+		task = ex.Register("probe", background.Maintenance, func(context.Context) (background.Next, error) {
+			return background.Next{}, broken
+		}, func(err error) {
+			if cerr := task.Close(); cerr != nil {
+				t.Errorf("close the task from its failure function: %v", cerr)
+			}
+			close(inFailed)
+			<-releaseFailed
+			reports = append(reports, err)
+		})
+		task.Wake()
+		call(func() { ex.RunUntilQuiet() })
+		<-inFailed
+
+		var exErr error
+		exClosed := call(func() { exErr = ex.Close() })
+		synctest.Wait()
+		if closed(exClosed) {
+			t.Error("Close of the executor returned while the failure function ran")
+		}
+
+		release()
+		synctest.Wait()
+		if !closed(exClosed) {
+			t.Fatal("Close of the executor did not return after the failure function returned")
+		}
+		<-exClosed
+		if exErr != nil {
+			t.Errorf("close the executor: %v", exErr)
+		}
+		if len(reports) != 1 || !errors.Is(reports[0], broken) {
+			t.Errorf("the failure function got %v, want one %v", reports, broken)
 		}
 	})
 }

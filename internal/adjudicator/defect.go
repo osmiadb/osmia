@@ -150,6 +150,16 @@ const (
 	defectBackgroundPausedIgnored = testport.BackgroundPausedIgnored
 )
 
+// The defects of completed_event recording and accounting:
+const (
+	// defectCompletedSkipsUnderDiskFull skips writing 0x26 completed_event
+	// records while free disk space is below disk_write_stop_bytes.
+	defectCompletedSkipsUnderDiskFull = testport.CompletedSkipsUnderDiskFull
+	// defectCompletedWrongSizeBytes overcounts each 0x02 record byte size in
+	// 0x00 and 0x01 completed_event metadata by 1 byte.
+	defectCompletedWrongSizeBytes = testport.CompletedWrongSizeBytes
+)
+
 // defectOn reports whether the defect switch name is on. It is false in the
 // release build.
 func defectOn(name string) bool { return testport.Enabled && testport.Defect(name) }

@@ -357,7 +357,7 @@ func (c *streamCache) newRun(loads *streamLoads, now time.Time, nextLSN logentry
 		scanned:  0,
 	}
 	holds := &consumerHolds{core: con}
-	comp := &consumerCompleted{core: con}
+	comp := &consumerCompleted{core: con, diskFull: c.diskFull}
 	dlq := &consumerDLQ{core: con, holds: holds, comp: comp}
 	fence := &consumerFencer{core: con, state: fenceState}
 	seek := &consumerSeeker{core: con, holds: holds}

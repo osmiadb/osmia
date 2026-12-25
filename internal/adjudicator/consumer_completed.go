@@ -70,7 +70,8 @@ type evictSingleTenant struct {
 //
 //exhaustruct:enforce
 type consumerCompleted struct {
-	core *consumerDecider
+	core     *consumerDecider
+	diskFull func() bool
 }
 
 // completedOutcomeOf maps a DLQ move reason to its CompletedOutcome.
@@ -380,6 +381,9 @@ func (cc *consumerCompleted) record(c *runConsumer, t *runCTenant, eventID [16]b
 	if c.def.TenantType != t.tenant.TypeID() {
 		return kvstage.Fault[struct{}](fmt.Errorf("consumer %d (tenant type %d) records completed_event for tenant type %d", c.id, c.def.TenantType, t.tenant.TypeID()))
 	}
+	if defectOn(defectCompletedSkipsUnderDiskFull) && cc.diskFull != nil && cc.diskFull() {
+		return kvstage.Ready(struct{}{})
+	}
 	recKey, err := consumerkey.CompletedRecordKey(c.id, t.tenant, eventID)
 	if err != nil {
 		return kvstage.Fault[struct{}](err)
@@ -518,6 +522,9 @@ func (cc *consumerCompleted) record(c *runConsumer, t *runCTenant, eventID [16]b
 	recBytes, err := consumerkey.CompletedRecordBytes(recKey, recVal)
 	if err != nil {
 		return kvstage.Fault[struct{}](err)
+	}
+	if defectOn(defectCompletedWrongSizeBytes) {
+		recBytes++
 	}
 	newByTimeKey, err := consumerkey.CompletedByTimeKey(c.id, t.tenant, now, eventID)
 	if err != nil {

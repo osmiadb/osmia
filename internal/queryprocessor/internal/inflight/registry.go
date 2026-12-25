@@ -60,6 +60,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/authz"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // Kind identifies the category of an in-flight execution.
@@ -466,8 +467,14 @@ func (h *Handle) LeaveCommit(outcome Outcome) error {
 			h.state = stateRunning
 		}
 	case OutcomeCommitted, OutcomeUnknown:
+		wasKilling := h.state == stateCommitKilling
 		h.state = stateClosed
-		h.killWon = false
+		if outcome == OutcomeCommitted && wasKilling && testport.Enabled && testport.Defect(testport.KillQueryReportsChangedAfterCommit) {
+			h.killWon = true
+			onWin = h.onWin
+		} else {
+			h.killWon = false
+		}
 		h.onWin = nil
 		closeDone = true
 	default:
@@ -570,9 +577,10 @@ func (h *Handle) MapErr(err error) error {
 func (h *Handle) kill(ctx context.Context, onWin func()) (bool, error) {
 	h.mu.Lock()
 	var (
-		waitCh   chan struct{}
-		primary  bool
-		doCancel bool
+		waitCh            chan struct{}
+		primary           bool
+		doCancel          bool
+		enteredCommitKill bool
 	)
 	switch h.state {
 	case stateClosed:
@@ -590,6 +598,7 @@ func (h *Handle) kill(ctx context.Context, onWin func()) (bool, error) {
 		waitCh = h.attemptDone
 		primary = true
 		doCancel = true
+		enteredCommitKill = true
 	case stateKilling:
 		waitCh = h.done
 	case stateCommitKilling:
@@ -599,6 +608,9 @@ func (h *Handle) kill(ctx context.Context, onWin func()) (bool, error) {
 
 	if doCancel {
 		h.cancel(KillError())
+	}
+	if enteredCommitKill && testport.Enabled {
+		testport.Hold(testport.Disk, testport.CommitApplyHold, func() {})
 	}
 	select {
 	case <-waitCh:

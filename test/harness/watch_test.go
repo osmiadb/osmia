@@ -26,6 +26,11 @@ func TestWatchRun(t *testing.T) {
 	}
 	requiredOracle := []string{
 		watchcheck.SceneCausalReadChecked,
+		watchcheck.SceneGapCommitCaught,
+		watchcheck.SceneSharedChangeCaught,
+		watchcheck.SceneCatalogChangeCaught,
+		watchcheck.SceneTransientChangeCaught,
+		watchcheck.SceneAuthEvictionChecked,
 		watchcheck.SceneKillWatchChecked,
 		fencecheck.SceneFenceEvictedWatch,
 	}

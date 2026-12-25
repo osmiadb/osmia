@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
@@ -123,6 +125,18 @@ type watchEnv struct {
 	auth       authIdentity
 	sm         shardmap.Map
 	layout     sqlmodel.TenantLayout
+}
+
+func generateWatchFenceToken() (string, error) {
+	return fencetoken.GenerateFenceToken(rand.Reader)
+}
+
+func newWatchStaticToken() (fencetoken.BearerSecret, string, error) {
+	tok, shaHex, err := fencetoken.GenerateStaticToken(rand.Reader)
+	if err != nil {
+		return fencetoken.BearerSecret{}, "", err
+	}
+	return fencetoken.NewBearerSecret(tok), shaHex, nil
 }
 
 func (e *watchEnv) clientFor(proto history.WatchProtocol) *serverClient {
@@ -720,7 +734,7 @@ func runWatchScenario(
 			_ = proc.waitOnly()
 			return keepErr(derr)
 		}
-		authID = authIdentity{token: opt.Some(tok), tokenName: opt.Some("bootstrap_admin"), roleNames: []string{"admin"}}
+		authID = authIdentity{token: opt.Some(tok), tokenName: opt.Some("admin"), roleNames: []string{"admin"}}
 		layout = sqlmodel.AuthTenantLayout()
 	}
 	gc, err := newServerClient(proc.addr, history.EntryGRPC, authID)

@@ -804,12 +804,11 @@ type ActiveWatch struct {
 	WatchID       int
 	Tenant        string
 	FenceDigest   opt.Val[[32]byte]
-	WatchingAt    int
+	WatchingAt    opt.Val[int]
 	FrameMarks    []int
 	ChangedMarks  []int
 	ChangedLSN    opt.Val[logentry.LSN]
 	EndedMark     opt.Val[int]
-	EndedLSN      opt.Val[logentry.LSN]
 	EndedReason   opt.Val[string]
 	PostFenceMark opt.Val[int]
 }
@@ -852,11 +851,12 @@ func (c *Checker) CheckWatches(h *checkcore.HistoryIndex, f *checkcore.Findings,
 			if fenceEnd < 0 {
 				fenceEnd = fenceOp.Invoked
 			}
-			// Exclude Watches whose committed termination preceded the fence.
-			if endLSN, hasEndLSN := w.EndedLSN.Get(); hasEndLSN && endLSN < at.lsn {
+			// Exclude Watches whose CHANGED frame committed strictly before the
+			// fence transition at at.lsn (even if observed after the fence reply).
+			if cLSN, hasCLSN := w.ChangedLSN.Get(); hasCLSN && cLSN < at.lsn {
 				continue
 			}
-			if endedAt, hasEnd := w.EndedMark.Get(); hasEnd && !w.EndedLSN.IsSome() {
+			if endedAt, hasEnd := w.EndedMark.Get(); hasEnd {
 				reason, hasReason := w.EndedReason.Get()
 				isFencedEnd := hasReason && reason == reasons.TenantFenced.Reason()
 				if endedAt < fenceOp.Invoked || (!isFencedEnd && fenceOp.Ended >= 0 && endedAt < fenceOp.Ended && !hasChangedAtOrAfter(w, fenceOp.Ended)) {
@@ -865,21 +865,25 @@ func (c *Checker) CheckWatches(h *checkcore.HistoryIndex, f *checkcore.Findings,
 			}
 			// A mismatched Watch entering WATCHING after a committed fence
 			// violates entry refusal (TN-4).
-			if fenceOp.Ended >= 0 && w.WatchingAt > fenceOp.Ended {
-				f.AddViolation("TN-4", "watch %d of tenant %q entered WATCHING at mark %d after mismatched fence transition of operation %d (LSN %d) ended at mark %d", w.WatchID, w.Tenant, w.WatchingAt, fenceOp.ID, at.lsn, fenceOp.Ended)
+			if wAt, hasWAt := w.WatchingAt.Get(); hasWAt && fenceOp.Ended >= 0 && wAt > fenceOp.Ended {
+				f.AddViolation("TN-4", "watch %d of tenant %q entered WATCHING at mark %d after mismatched fence transition of operation %d (LSN %d) ended at mark %d", w.WatchID, w.Tenant, wAt, fenceOp.ID, at.lsn, fenceOp.Ended)
 				continue
 			}
+			violated := false
 			if cLSN, hasCLSN := w.ChangedLSN.Get(); hasCLSN && cLSN >= at.lsn {
+				violated = true
 				f.AddViolation("TN-4", "watch %d of tenant %q delivered a CHANGED frame at LSN %d at or after mismatched fence transition of operation %d (LSN %d)", w.WatchID, w.Tenant, cLSN, fenceOp.ID, at.lsn)
 			} else {
 				for _, fm := range w.ChangedMarks {
 					if fm >= fenceEnd {
+						violated = true
 						f.AddViolation("TN-4", "watch %d of tenant %q delivered a CHANGED frame at mark %d after mismatched fence transition of operation %d ended at mark %d", w.WatchID, w.Tenant, fm, fenceOp.ID, fenceEnd)
 					}
 				}
 			}
 			for _, fm := range w.FrameMarks {
 				if fm > fenceEnd {
+					violated = true
 					f.AddViolation("TN-4", "watch %d of tenant %q delivered a frame at mark %d after mismatched fence transition of operation %d ended at mark %d", w.WatchID, w.Tenant, fm, fenceOp.ID, fenceEnd)
 				}
 			}
@@ -902,7 +906,9 @@ func (c *Checker) CheckWatches(h *checkcore.HistoryIndex, f *checkcore.Findings,
 				f.AddViolation("TN-4", "watch %d of tenant %q terminated with TENANT_FENCED at mark %d after post-fence mark %d following operation %d (LSN %d)", w.WatchID, w.Tenant, endedAt, postMark, fenceOp.ID, at.lsn)
 				continue
 			}
-			f.RecordScene(SceneFenceEvictedWatch, 1)
+			if !violated && w.WatchingAt.IsSome() {
+				f.RecordScene(SceneFenceEvictedWatch, 1)
+			}
 		}
 	}
 }

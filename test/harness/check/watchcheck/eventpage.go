@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
+	"uuid"
 
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -22,22 +24,31 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/codec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 )
 
 type EventRow struct {
-	EventID   [16]byte
-	Seq       ids.StreamSeq
-	VisibleAt ids.EpochMicros
-	DLQAt     ids.EpochMicros
-	Tenant    keyspace.Tenant
+	EventID      [16]byte
+	Seq          ids.StreamSeq
+	EmittedAt    ids.EpochMicros
+	VisibleAt    ids.EpochMicros
+	DLQAt        ids.EpochMicros
+	Pos          ids.StreamPos
+	Tenant       keyspace.Tenant
+	DLQReason    consumerkey.DeadLetterReason
+	DeliverCount uint64
+	DeferCount   uint64
+	RedriveCount uint64
+	LastError    opt.Val[string]
 }
 
 // VisibleStreamEvents returns visible stream events for (streamID, tenant)
 // reconstructed from raw-WAL stream_event keys at pt, accounting for
 // visible_at promotion and max_age expiry deletions.
-func (pt TimelinePoint) VisibleStreamEvents(streamID ids.ObjectID, tn keyspace.Tenant, nowMicros ids.EpochMicros) []EventRow {
+func (pt TimelinePoint) VisibleStreamEvents(streamID ids.ObjectID, tn keyspace.Tenant, nowMicros ids.EpochMicros) ([]EventRow, error) {
 	var out []EventRow
 	for _, k := range slices.Sorted(maps.Keys(pt.kvAfter)) {
 		v := pt.kvAfter[k]
@@ -46,11 +57,18 @@ func (pt TimelinePoint) VisibleStreamEvents(streamID ids.ObjectID, tn keyspace.T
 		if err != nil || sid != streamID || kt != tn || visAt > nowMicros {
 			continue
 		}
-		evID, err := streamkey.DecodeStreamEventIDValue(v)
+		bv, err := streamkey.DecodeStreamByVisibleAtValue(v)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("decode visible stream event (stream=%d seq=%d): %w", sid, seq, err)
 		}
-		out = append(out, EventRow{EventID: evID, Seq: seq, VisibleAt: visAt, Tenant: kt})
+		out = append(out, EventRow{
+			EventID:   bv.EventID,
+			Seq:       seq,
+			EmittedAt: bv.EmittedAt,
+			VisibleAt: visAt,
+			Pos:       bv.Pos,
+			Tenant:    kt,
+		})
 	}
 	slices.SortFunc(out, func(a, b EventRow) int {
 		if c := cmp.Compare(a.Seq, b.Seq); c != 0 {
@@ -58,25 +76,44 @@ func (pt TimelinePoint) VisibleStreamEvents(streamID ids.ObjectID, tn keyspace.T
 		}
 		return bytes.Compare(a.EventID[:], b.EventID[:])
 	})
-	return out
+	return out, nil
 }
 
 // ScheduledStreamEvents returns pending scheduled events for (streamID, tenant)
 // reconstructed from raw-WAL scheduled stream_event keys at pt.
-func (pt TimelinePoint) ScheduledStreamEvents(streamID ids.ObjectID, tn keyspace.Tenant) []EventRow {
+func (pt TimelinePoint) ScheduledStreamEvents(streamID ids.ObjectID, tn keyspace.Tenant) ([]EventRow, error) {
 	var out []EventRow
 	for _, k := range slices.Sorted(maps.Keys(pt.kvAfter)) {
 		v := pt.kvAfter[k]
 		kb := []byte(k)
-		sid, kt, visAt, seq, err := streamkey.DecodeStreamSchedByTimeKey(kb)
+		sid, kt, _, seq, err := streamkey.DecodeStreamSchedByTimeKey(kb)
 		if err != nil || sid != streamID || kt != tn {
 			continue
 		}
 		evID, err := streamkey.DecodeStreamEventIDValue(v)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("decode scheduled stream event id (stream=%d seq=%d): %w", sid, seq, err)
 		}
-		out = append(out, EventRow{EventID: evID, Seq: seq, VisibleAt: visAt, Tenant: kt})
+		byIDKey, err := streamkey.StreamSchedByIDKey(sid, kt, evID)
+		if err != nil {
+			return nil, err
+		}
+		byIDVal, ok := pt.kvAfter[string(byIDKey)]
+		if !ok {
+			return nil, fmt.Errorf("scheduled stream event %x (stream=%d seq=%d) missing by-id entry", evID, sid, seq)
+		}
+		sched, err := streamkey.DecodeStreamScheduled(byIDVal)
+		if err != nil {
+			return nil, fmt.Errorf("decode scheduled stream event %x (stream=%d seq=%d): %w", evID, sid, seq, err)
+		}
+		out = append(out, EventRow{
+			EventID:   evID,
+			Seq:       sched.Seq,
+			EmittedAt: sched.EmittedAt,
+			VisibleAt: sched.VisibleAt,
+			Pos:       sched.Pos,
+			Tenant:    kt,
+		})
 	}
 	slices.SortFunc(out, func(a, b EventRow) int {
 		if c := cmp.Compare(a.VisibleAt, b.VisibleAt); c != 0 {
@@ -84,13 +121,13 @@ func (pt TimelinePoint) ScheduledStreamEvents(streamID ids.ObjectID, tn keyspace
 		}
 		return bytes.Compare(a.EventID[:], b.EventID[:])
 	})
-	return out
+	return out, nil
 }
 
 // DeadLetterEvents returns live DLQ events for (consumerID, tenant)
 // reconstructed from raw-WAL consumer_state DLQ keys at pt (reflecting DLQ
 // dead_letter_max_age expiry deletions).
-func (pt TimelinePoint) DeadLetterEvents(consumerID ids.ObjectID, tn keyspace.Tenant) []EventRow {
+func (pt TimelinePoint) DeadLetterEvents(consumerID ids.ObjectID, tn keyspace.Tenant) ([]EventRow, error) {
 	var out []EventRow
 	for _, k := range slices.Sorted(maps.Keys(pt.kvAfter)) {
 		kb := []byte(k)
@@ -98,7 +135,24 @@ func (pt TimelinePoint) DeadLetterEvents(consumerID ids.ObjectID, tn keyspace.Te
 		if err != nil || cid != consumerID || kt != tn {
 			continue
 		}
-		out = append(out, EventRow{EventID: evID, DLQAt: dlqAt, Tenant: kt})
+		dl, err := consumerkey.DecodeConsumerDeadLetter(pt.kvAfter[k])
+		if err != nil {
+			return nil, fmt.Errorf("decode dead-letter event %x (consumer=%d): %w", evID, cid, err)
+		}
+		out = append(out, EventRow{
+			EventID:      evID,
+			Seq:          dl.Event.Seq,
+			EmittedAt:    dl.Event.EmittedAt,
+			VisibleAt:    dl.Event.VisibleAt,
+			DLQAt:        dlqAt,
+			Pos:          dl.Event.Pos,
+			Tenant:       kt,
+			DLQReason:    dl.Reason,
+			DeliverCount: dl.DeliverCount,
+			DeferCount:   dl.DeferCount,
+			RedriveCount: dl.RedriveCount,
+			LastError:    dl.LastError,
+		})
 	}
 	slices.SortFunc(out, func(a, b EventRow) int {
 		if c := cmp.Compare(a.DLQAt, b.DLQAt); c != 0 {
@@ -106,7 +160,7 @@ func (pt TimelinePoint) DeadLetterEvents(consumerID ids.ObjectID, tn keyspace.Te
 		}
 		return bytes.Compare(a.EventID[:], b.EventID[:])
 	})
-	return out
+	return out, nil
 }
 
 // PageWindow evaluates one deterministic page window over ordered rows using
@@ -130,8 +184,8 @@ func PageWindow[T any](rows []T, pageSize uint32, pageToken string) (window []T,
 	return slices.Clone(rows[offset:end]), nextToken, nil
 }
 
-// UnnestRows evaluates a 2-item FROM <base>, unnest(<arrayCol>) projection over
-// baseRows, returning one expanded row per array element (preserving baseCol).
+// UnnestRows evaluates a 2-item FROM <base>, unnest(<arrayCol>) expansion over
+// baseRows, cloning each base row map and attaching outElemCol per element.
 func UnnestRows(baseRows []map[string]history.Value, baseCol, arrayCol, outElemCol string) ([]map[string]history.Value, error) {
 	var out []map[string]history.Value
 	for i, row := range baseRows {
@@ -143,10 +197,15 @@ func UnnestRows(baseRows []map[string]history.Value, baseCol, arrayCol, outElemC
 			return nil, fmt.Errorf("row %d column %q is not an array", i, arrayCol)
 		}
 		for _, elem := range *arrVal.Array {
-			out = append(out, map[string]history.Value{
-				baseCol:    row[baseCol],
-				outElemCol: elem,
-			})
+			expanded := maps.Clone(row)
+			if expanded == nil {
+				expanded = map[string]history.Value{}
+			}
+			if baseCol != "" {
+				expanded[baseCol] = row[baseCol]
+			}
+			expanded[outElemCol] = elem
+			out = append(out, expanded)
 		}
 	}
 	return out, nil
@@ -207,7 +266,6 @@ type evalResult struct {
 	mode    evalMode
 	ordered bool
 	rows    [][]history.Value
-	events  []EventRow
 }
 
 var errNonPublicEval = errors.New("watchcheck: non-public namespace table evaluation is unsupported by sqlmodel")
@@ -215,9 +273,6 @@ var errNonPublicEval = errors.New("watchcheck: non-public namespace table evalua
 func evalResultsEqual(a, b evalResult) bool {
 	if a.mode != b.mode {
 		return false
-	}
-	if a.mode == evalModeEvents {
-		return slices.Equal(a.events, b.events)
 	}
 	if a.ordered {
 		if len(a.rows) != len(b.rows) {
@@ -384,17 +439,13 @@ func EvalWatchQuery(
 					if !found {
 						return evalResult{}, fmt.Errorf("object %s.%s not found at LSN %d", objRef.Schema, objRef.Name, atLSN)
 					}
-					var evs []EventRow
+					var kind eventQueryKind
 					if fnName == "scheduled_events" {
-						evs = pt.ScheduledStreamEvents(nt.ID, kt)
+						kind = eventQueryScheduled
 					} else {
-						evs = pt.DeadLetterEvents(nt.ID, kt)
+						kind = eventQueryDeadLetters
 					}
-					win, _, err := PageWindow(evs, pageSize, pageToken)
-					if err != nil {
-						return evalResult{}, err
-					}
-					return evalResult{mode: evalModeEvents, ordered: ordered, events: win}, nil
+					return evalEventQuery(pt, hasPt, refPt, hasRef, nt, kt, q, sel, kind, evalNow, pageSize, pageToken)
 				}
 			}
 		case *syntax.TableName:
@@ -402,25 +453,15 @@ func EvalWatchQuery(
 				objRef := objectRefFromName(src.Name)
 				if objRef.Schema != catalog.PublicName {
 					if nt, found := lookupNameTarget(pt, hasPt, refPt, hasRef, objRef); found && (nt.Kind == catalog.KindStream || nt.Kind == catalog.KindQueue) {
-						evs := pt.VisibleStreamEvents(nt.ID, kt, evalNow)
-						win, _, err := PageWindow(evs, pageSize, pageToken)
-						if err != nil {
-							return evalResult{}, err
-						}
-						return evalResult{mode: evalModeEvents, ordered: ordered, events: win}, nil
+						return evalEventQuery(pt, hasPt, refPt, hasRef, nt, kt, q, sel, eventQueryVisible, evalNow, pageSize, pageToken)
 					}
 					return evalResult{}, errNonPublicEval
 				}
 				if nt, found := lookupNameTarget(pt, hasPt, refPt, hasRef, objRef); found && (nt.Kind == catalog.KindStream || nt.Kind == catalog.KindQueue) {
-					evs := pt.VisibleStreamEvents(nt.ID, kt, evalNow)
-					win, _, err := PageWindow(evs, pageSize, pageToken)
-					if err != nil {
-						return evalResult{}, err
-					}
-					return evalResult{mode: evalModeEvents, ordered: ordered, events: win}, nil
+					return evalEventQuery(pt, hasPt, refPt, hasRef, nt, kt, q, sel, eventQueryVisible, evalNow, pageSize, pageToken)
 				}
 				if sel.From.Unnest != nil && len(sel.From.Unnest.Args) > 0 {
-					return evalBaseUnnest(pt, hasPt, refPt, hasRef, layout, tenantRef, objRef, sel, ordered, pageSize, pageToken)
+					return evalBaseUnnest(pt, hasPt, refPt, hasRef, layout, tenantRef, objRef, q, sel, params, ordered, pageSize, pageToken)
 				}
 			}
 		}
@@ -436,17 +477,326 @@ func EvalWatchQuery(
 	return evalResult{mode: evalModeRows, ordered: ordered, rows: rows}, nil
 }
 
+type eventQueryKind uint8
+
+const (
+	eventQueryVisible eventQueryKind = iota + 1
+	eventQueryScheduled
+	eventQueryDeadLetters
+)
+
+var eventDLQReasonNames = map[consumerkey.DeadLetterReason]string{
+	consumerkey.DeadLetterMaxDeliver: "MAX_DELIVER",
+	consumerkey.DeadLetterTerm:       "TERM",
+	consumerkey.DeadLetterMaxDefer:   "MAX_DEFER",
+}
+
+func evalEventQuery(
+	pt TimelinePoint, hasPt bool,
+	refPt TimelinePoint, hasRef bool,
+	nt catalog.NameTarget,
+	kt keyspace.Tenant,
+	q *syntax.Query,
+	sel *syntax.Select,
+	kind eventQueryKind,
+	evalNow ids.EpochMicros,
+	pageSize uint32,
+	pageToken string,
+) (evalResult, error) {
+	if len(q.With) > 0 || len(q.Selects) != 1 || sel.Distinct || sel.Where != nil || len(sel.GroupBy) > 0 || sel.Fill != nil || sel.Having != nil || sel.From.Unnest != nil || q.OrderSwitch != nil || q.Limit != nil {
+		return evalResult{}, errors.New("watchcheck: unsupported clause in event query evaluation")
+	}
+	if len(sel.Items) == 0 {
+		return evalResult{}, errors.New("watchcheck: event query has no SELECT items")
+	}
+	var (
+		sourceStreamID ids.ObjectID
+		eventCols      []catalog.Column
+		sysCols        []catalog.StreamColumn
+		evs            []EventRow
+		err            error
+	)
+	desc, hasDesc := lookupDescriptor(pt, hasPt, refPt, hasRef, nt.ID)
+	if !hasDesc {
+		return evalResult{}, fmt.Errorf("watchcheck: descriptor for event object %d not found", nt.ID)
+	}
+	switch kind {
+	case eventQueryVisible, eventQueryScheduled:
+		sysCols = catalog.EventSystemColumns()
+		if kind == eventQueryScheduled {
+			sysCols = catalog.ScheduledSystemColumns()
+		}
+		switch d := desc.(type) {
+		case *catalog.Stream:
+			sourceStreamID = d.ID
+			eventCols = d.Schema.Columns
+		case *catalog.Queue:
+			sourceStreamID = d.ID
+			eventCols = d.Schema.Columns
+		default:
+			return evalResult{}, fmt.Errorf("watchcheck: unsupported stream descriptor %T for object %d", desc, nt.ID)
+		}
+		if kind == eventQueryVisible {
+			evs, err = pt.VisibleStreamEvents(nt.ID, kt, evalNow)
+		} else {
+			evs, err = pt.ScheduledStreamEvents(nt.ID, kt)
+		}
+	case eventQueryDeadLetters:
+		sysCols = catalog.DeadLetterSystemColumns()
+		switch d := desc.(type) {
+		case *catalog.Consumer:
+			sourceStreamID = d.Stream
+			sd, ok := lookupDescriptor(pt, hasPt, refPt, hasRef, d.Stream)
+			if !ok {
+				return evalResult{}, fmt.Errorf("watchcheck: source stream descriptor %d for consumer %d not found", d.Stream, nt.ID)
+			}
+			stDesc, ok := sd.(*catalog.Stream)
+			if !ok {
+				return evalResult{}, fmt.Errorf("watchcheck: source descriptor %d for consumer %d is %T, want *catalog.Stream", d.Stream, nt.ID, sd)
+			}
+			eventCols = stDesc.Schema.Columns
+		case *catalog.Queue:
+			sourceStreamID = d.ID
+			eventCols = d.Schema.Columns
+		default:
+			return evalResult{}, fmt.Errorf("watchcheck: unsupported dead_letters descriptor %T for object %d", desc, nt.ID)
+		}
+		evs, err = pt.DeadLetterEvents(nt.ID, kt)
+	}
+	if err != nil {
+		return evalResult{}, err
+	}
+	validCols := make(map[string]bool, len(sysCols)+len(eventCols))
+	for _, sc := range sysCols {
+		validCols[sc.Name] = true
+	}
+	for _, ec := range eventCols {
+		validCols[ec.Name] = true
+	}
+	selectCols := make([]string, len(sel.Items))
+	for i, it := range sel.Items {
+		if it.Star {
+			return evalResult{}, errors.New("watchcheck: SELECT * is unsupported in event query evaluation")
+		}
+		cr, ok := it.Expr.(*syntax.ColumnRef)
+		if !ok || len(cr.Parts) == 0 {
+			return evalResult{}, fmt.Errorf("watchcheck: SELECT item %d in event query is not a column reference", i)
+		}
+		name := cr.Parts[len(cr.Parts)-1].Name
+		if !validCols[name] {
+			return evalResult{}, fmt.Errorf("watchcheck: unknown column %q in event query", name)
+		}
+		if name == "_receipt" {
+			return evalResult{}, errors.New("watchcheck: _receipt projection is unsupported in event query evaluation")
+		}
+		selectCols[i] = name
+	}
+	orderSpecs, err := parseColumnOrderSpecs(q.OrderBy, validCols)
+	if err != nil {
+		return evalResult{}, fmt.Errorf("watchcheck: event query ORDER BY: %w", err)
+	}
+	for _, o := range orderSpecs {
+		if o.col == "_receipt" {
+			return evalResult{}, errors.New("watchcheck: _receipt ordering is unsupported in event query evaluation")
+		}
+	}
+
+	rowMaps := make([]map[string]history.Value, 0, len(evs))
+	for _, ev := range evs {
+		raw, ok := pt.streamEvents[streamEventPos{stream: sourceStreamID, pos: ev.Pos}]
+		if !ok {
+			return evalResult{}, fmt.Errorf("watchcheck: raw stream event bytes missing for stream %d pos %d (event %x)", sourceStreamID, ev.Pos, ev.EventID)
+		}
+		se, derr := logentry.DecodeStreamEvent(raw)
+		if derr != nil {
+			return evalResult{}, fmt.Errorf("watchcheck: decode raw stream event for stream %d pos %d: %w", sourceStreamID, ev.Pos, derr)
+		}
+		se.Seq, se.EmittedAt, se.VisibleAt = ev.Seq, ev.EmittedAt, ev.VisibleAt
+		m, merr := eventRowMap(se, ev, kind, eventCols)
+		if merr != nil {
+			return evalResult{}, merr
+		}
+		rowMaps = append(rowMaps, m)
+	}
+	if len(orderSpecs) > 0 {
+		if err := sortRowMaps(rowMaps, orderSpecs); err != nil {
+			return evalResult{}, err
+		}
+	}
+	rows := make([][]history.Value, len(rowMaps))
+	for i, m := range rowMaps {
+		row := make([]history.Value, len(selectCols))
+		for j, col := range selectCols {
+			row[j] = m[col]
+		}
+		rows[i] = row
+	}
+	win, _, err := PageWindow(rows, pageSize, pageToken)
+	if err != nil {
+		return evalResult{}, err
+	}
+	return evalResult{mode: evalModeEvents, ordered: len(orderSpecs) > 0, rows: win}, nil
+}
+
+func eventRowMap(se logentry.StreamEvent, ev EventRow, kind eventQueryKind, eventCols []catalog.Column) (map[string]history.Value, error) {
+	m := make(map[string]history.Value, len(catalog.DeadLetterSystemColumns())+len(eventCols))
+	m["_event_id"] = history.UUIDValue(uuid.UUID(se.EventID).String())
+	m["_seq"] = history.Uint64Value(uint64(se.Seq))
+	emitted, ok := timeval.TimestampFromMicros(int64(se.EmittedAt))
+	if !ok {
+		return nil, fmt.Errorf("watchcheck: event %d emitted_at %d out of range", se.Seq, se.EmittedAt)
+	}
+	m["_emitted_at"] = history.TimestampValue(emitted.Micros()/1e6, int32((emitted.Micros()%1e6)*1000))
+	visible, ok := timeval.TimestampFromMicros(int64(se.VisibleAt))
+	if !ok {
+		return nil, fmt.Errorf("watchcheck: event %d visible_at %d out of range", se.Seq, se.VisibleAt)
+	}
+	m["_visible_at"] = history.TimestampValue(visible.Micros()/1e6, int32((visible.Micros()%1e6)*1000))
+	if se.HasOrderingKey {
+		m["_ordering_key"] = history.StringValue(se.OrderingKey.Raw())
+	} else {
+		m["_ordering_key"] = history.NullValue()
+	}
+	if se.HasName {
+		m["_name"] = history.StringValue(se.Name.Raw())
+	} else {
+		m["_name"] = history.NullValue()
+	}
+	hdrs := make([]history.MapEntry, len(se.Headers))
+	for i, h := range se.Headers {
+		hdrs[i] = history.MapEntry{Key: history.StringValue(h.Name), Value: history.StringValue(h.Value.Raw())}
+	}
+	m["_headers"] = history.MapValue(hdrs...)
+	causedBy := make([]history.Value, len(se.CausedBy))
+	for i, cid := range se.CausedBy {
+		causedBy[i] = history.UUIDValue(uuid.UUID(cid).String())
+	}
+	m["_caused_by"] = history.ArrayValue(causedBy...)
+	if kind == eventQueryDeadLetters {
+		dlqAt, ok := timeval.TimestampFromMicros(int64(ev.DLQAt))
+		if !ok {
+			return nil, fmt.Errorf("watchcheck: dead-letter event %d dead_lettered_at %d out of range", se.Seq, ev.DLQAt)
+		}
+		m["_dead_lettered_at"] = history.TimestampValue(dlqAt.Micros()/1e6, int32((dlqAt.Micros()%1e6)*1000))
+		reason, ok := eventDLQReasonNames[ev.DLQReason]
+		if !ok {
+			return nil, fmt.Errorf("watchcheck: dead-letter event %d unknown reason %d", se.Seq, ev.DLQReason)
+		}
+		m["_dead_letter_reason"] = history.StringValue(reason)
+		m["_deliver_count"] = history.Uint64Value(ev.DeliverCount)
+		m["_defer_count"] = history.Uint64Value(ev.DeferCount)
+		m["_redrive_count"] = history.Uint64Value(ev.RedriveCount)
+		if le, has := ev.LastError.Get(); has {
+			m["_last_error"] = history.StringValue(le)
+		} else {
+			m["_last_error"] = history.NullValue()
+		}
+	}
+	if len(eventCols) > 0 {
+		typed := make([]types.Value, len(eventCols))
+		if err := codec.DecodeEventColumnsInto(eventCols, nil, se.Payload.Bytes(), typed); err != nil {
+			return nil, fmt.Errorf("watchcheck: decode event %d payload: %w", se.Seq, err)
+		}
+		for i, c := range eventCols {
+			hv, err := sqlmodel.ValueOf(typed[i], c.Type)
+			if err != nil {
+				return nil, fmt.Errorf("watchcheck: convert event %d column %q: %w", se.Seq, c.Name, err)
+			}
+			m[c.Name] = hv
+		}
+	}
+	return m, nil
+}
+
+type colOrderSpec struct {
+	col        string
+	desc       bool
+	nullsFirst bool
+}
+
+func parseColumnOrderSpecs(items []*syntax.OrderItem, validCols map[string]bool) ([]colOrderSpec, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	specs := make([]colOrderSpec, len(items))
+	for i, it := range items {
+		cr, ok := it.Expr.(*syntax.ColumnRef)
+		if !ok || len(cr.Parts) == 0 {
+			return nil, fmt.Errorf("ORDER BY item %d is not a column reference", i)
+		}
+		col := cr.Parts[len(cr.Parts)-1].Name
+		if validCols != nil && !validCols[col] {
+			return nil, fmt.Errorf("unknown ORDER BY column %q", col)
+		}
+		nf := it.Desc
+		switch it.Nulls {
+		case syntax.NullsFirst:
+			nf = true
+		case syntax.NullsLast:
+			nf = false
+		}
+		specs[i] = colOrderSpec{col: col, desc: it.Desc, nullsFirst: nf}
+	}
+	return specs, nil
+}
+
+func sortRowMaps(rows []map[string]history.Value, specs []colOrderSpec) error {
+	var sortErr error
+	slices.SortFunc(rows, func(a, b map[string]history.Value) int {
+		if sortErr != nil {
+			return 0
+		}
+		for _, sp := range specs {
+			av := a[sp.col]
+			bv := b[sp.col]
+			if av.Null || bv.Null {
+				if av.Null && bv.Null {
+					continue
+				}
+				if av.Null == sp.nullsFirst {
+					return -1
+				}
+				return 1
+			}
+			c, err := sqlmodel.CompareValues(av, bv)
+			if err != nil {
+				sortErr = fmt.Errorf("watchcheck: compare ORDER BY column %q: %w", sp.col, err)
+				return 0
+			}
+			if sp.desc {
+				c = -c
+			}
+			if c != 0 {
+				return c
+			}
+		}
+		return 0
+	})
+	return sortErr
+}
+
 func evalBaseUnnest(
 	pt TimelinePoint, hasPt bool,
 	refPt TimelinePoint, hasRef bool,
 	layout sqlmodel.TenantLayout,
 	tenantRef string,
 	baseRef ObjectRef,
+	q *syntax.Query,
 	sel *syntax.Select,
+	params []history.Value,
 	ordered bool,
 	pageSize uint32,
 	pageToken string,
 ) (evalResult, error) {
+	if len(q.With) > 0 || len(q.Selects) != 1 || sel.Distinct || len(sel.GroupBy) > 0 || sel.Fill != nil || sel.Having != nil || q.OrderSwitch != nil || q.Limit != nil {
+		return evalResult{}, errors.New("watchcheck: unsupported clause in base unnest evaluation")
+	}
+	if sel.From.Unnest.Name == nil || !strings.EqualFold(sel.From.Unnest.Name.Name, "unnest") || len(sel.From.Unnest.Args) != 1 {
+		return evalResult{}, errors.New("watchcheck: unsupported table function in base unnest evaluation")
+	}
+	if len(sel.Items) == 0 {
+		return evalResult{}, errors.New("watchcheck: base unnest query has no SELECT items")
+	}
 	cat, st, err := buildEvalState(pt, hasPt, refPt, hasRef, layout)
 	if err != nil {
 		return evalResult{}, err
@@ -455,45 +805,85 @@ func evalBaseUnnest(
 	if !ok {
 		return evalResult{}, fmt.Errorf("base table %s not found for unnest evaluation", baseRef.Name)
 	}
-	rawRows, err := st.Rows(tbl.ID, tenantRef)
-	if err != nil {
-		return evalResult{}, err
-	}
-	baseMaps := make([]map[string]history.Value, len(rawRows))
-	for i, r := range rawRows {
-		m := make(map[string]history.Value, len(tbl.Columns))
-		for j, c := range tbl.Columns {
-			m[c.Name] = r.Values[j]
-		}
-		baseMaps[i] = m
+	validCols := make(map[string]bool, len(tbl.Columns)+1)
+	for _, c := range tbl.Columns {
+		validCols[c.Name] = true
 	}
 	arrColRef, ok := sel.From.Unnest.Args[0].(*syntax.ColumnRef)
 	if !ok || len(arrColRef.Parts) == 0 {
 		return evalResult{}, errors.New("unnest argument is not a column reference")
 	}
 	arrCol := arrColRef.Parts[len(arrColRef.Parts)-1].Name
-	baseCol := tbl.Columns[0].Name
-	if len(sel.Items) > 0 {
-		if cr, ok := sel.Items[0].Expr.(*syntax.ColumnRef); ok && len(cr.Parts) > 0 {
-			baseCol = cr.Parts[len(cr.Parts)-1].Name
-		}
+	if !validCols[arrCol] {
+		return evalResult{}, fmt.Errorf("watchcheck: unknown unnest column %q in table %s", arrCol, baseRef.Name)
 	}
 	outElemCol := "unnest"
 	if sel.From.Unnest.Alias != nil {
 		outElemCol = sel.From.Unnest.Alias.Name
 	}
-	expanded, err := UnnestRows(baseMaps, baseCol, arrCol, outElemCol)
+	validCols[outElemCol] = true
+
+	selectCols := make([]string, len(sel.Items))
+	for i, it := range sel.Items {
+		if it.Star {
+			return evalResult{}, errors.New("watchcheck: SELECT * is unsupported in base unnest evaluation")
+		}
+		cr, ok := it.Expr.(*syntax.ColumnRef)
+		if !ok || len(cr.Parts) == 0 {
+			return evalResult{}, fmt.Errorf("watchcheck: SELECT item %d in base unnest query is not a column reference", i)
+		}
+		col := cr.Parts[len(cr.Parts)-1].Name
+		if !validCols[col] {
+			return evalResult{}, fmt.Errorf("watchcheck: unknown SELECT column %q in base unnest query", col)
+		}
+		selectCols[i] = col
+	}
+	orderSpecs, err := parseColumnOrderSpecs(q.OrderBy, validCols)
+	if err != nil {
+		return evalResult{}, fmt.Errorf("watchcheck: base unnest ORDER BY: %w", err)
+	}
+
+	rawRows, err := st.Rows(tbl.ID, tenantRef)
 	if err != nil {
 		return evalResult{}, err
 	}
+	baseMaps := make([]map[string]history.Value, len(rawRows))
+	for i, r := range rawRows {
+		baseMap := make(map[string]history.Value, len(tbl.Columns))
+		for j, c := range tbl.Columns {
+			baseMap[c.Name] = r.Values[j]
+		}
+		baseMaps[i] = baseMap
+	}
+	allExpanded, err := UnnestRows(baseMaps, tbl.Columns[0].Name, arrCol, outElemCol)
+	if err != nil {
+		return evalResult{}, err
+	}
+	var expanded []map[string]history.Value
+	for _, row := range allExpanded {
+		if sel.Where != nil {
+			match, werr := evalSimpleWhere(sel.Where, row, validCols, params)
+			if werr != nil {
+				return evalResult{}, werr
+			}
+			if !match {
+				continue
+			}
+		}
+		expanded = append(expanded, row)
+	}
+	if len(orderSpecs) > 0 {
+		if err := sortRowMaps(expanded, orderSpecs); err != nil {
+			return evalResult{}, err
+		}
+	}
 	rows := make([][]history.Value, len(expanded))
 	for i, m := range expanded {
-		rows[i] = []history.Value{m[baseCol], m[outElemCol]}
-	}
-	if ordered {
-		slices.SortFunc(rows, func(a, b []history.Value) int {
-			return cmp.Compare(history.RowText(a), history.RowText(b))
-		})
+		row := make([]history.Value, len(selectCols))
+		for j, col := range selectCols {
+			row[j] = m[col]
+		}
+		rows[i] = row
 	}
 	win, _, err := PageWindow(rows, pageSize, pageToken)
 	if err != nil {
@@ -502,301 +892,148 @@ func evalBaseUnnest(
 	return evalResult{mode: evalModeRows, ordered: ordered, rows: win}, nil
 }
 
-func objectRefFromName(on *syntax.ObjectName) ObjectRef {
-	schema := catalog.PublicName
-	if on.Schema != nil && on.Schema.Name != "" {
-		schema = on.Schema.Name
-	}
-	return ObjectRef{Schema: schema, Name: on.Name.Name}
-}
-
-func objectRefFromArg(arg syntax.Expr) (ObjectRef, bool) {
-	col, ok := arg.(*syntax.ColumnRef)
-	if !ok || len(col.Parts) == 0 || len(col.Parts) > 2 {
-		return ObjectRef{}, false
-	}
-	if len(col.Parts) == 2 {
-		return ObjectRef{Schema: col.Parts[0].Name, Name: col.Parts[1].Name}, true
-	}
-	return ObjectRef{Schema: catalog.PublicName, Name: col.Parts[0].Name}, true
-}
-
-func lookupNameTarget(pt TimelinePoint, hasPt bool, refPt TimelinePoint, hasRef bool, ref ObjectRef) (catalog.NameTarget, bool) {
-	lookupIn := func(p TimelinePoint) (catalog.NameTarget, bool) {
-		nsID, ok := p.nsIDs[ref.Schema]
-		if !ok {
-			if ref.Schema == catalog.PublicName {
-				nsID = catalog.PublicID
-			} else {
-				return catalog.NameTarget{}, false
-			}
-		}
-		nt, found := p.namesAfter[QualifiedName{Namespace: nsID, Name: ref.Name}]
-		return nt, found
-	}
-	if hasPt {
-		if nt, ok := lookupIn(pt); ok {
-			return nt, true
-		}
-	}
-	if hasRef {
-		return lookupIn(refPt)
-	}
-	return catalog.NameTarget{}, false
-}
-
-func lookupDescriptor(pt TimelinePoint, hasPt bool, refPt TimelinePoint, hasRef bool, id ids.ObjectID) (catalog.Descriptor, bool) {
-	if hasPt {
-		if d, ok := pt.descsAfter[id]; ok {
-			return d, true
-		}
-	}
-	if hasRef {
-		d, ok := refPt.descsAfter[id]
-		return d, ok
-	}
-	return nil, false
-}
-
-func lookupNSID(pt TimelinePoint, hasPt bool, refPt TimelinePoint, hasRef bool, schema string) (ids.ObjectID, bool) {
-	if schema == "" || schema == catalog.PublicName {
-		return catalog.PublicID, true
-	}
-	if hasPt {
-		if id, ok := pt.nsIDs[schema]; ok {
-			return id, true
-		}
-	}
-	if hasRef {
-		if id, ok := refPt.nsIDs[schema]; ok {
-			return id, true
-		}
-	}
-	return 0, false
-}
-
-// ResolveQueryRefs resolves all objects referenced by sqlText against the
-// catalog state at (sid, atLSN, refLSN), including multi-hop LINK targets,
-// subqueries inside every clause (WITH, SELECT, FROM, WHERE, GROUP BY, HAVING,
-// ORDER BY, ORDER BY SWITCH, LIMIT), streams, scheduled_events, and
-// dead_letters.
-func ResolveQueryRefs(sqlText string, tl *RawTimeline, sid ids.ShardID, atLSN logentry.LSN, refLSN opt.Val[logentry.LSN]) (ResolvedRefs, error) {
-	parsed, perr := syntax.Parse(sqlText)
-	if perr != nil {
-		return ResolvedRefs{}, perr
-	}
-	q, ok := parsed.Statement.(*syntax.Query)
-	if !ok {
-		return ResolvedRefs{}, errors.New("watch query is not a SELECT statement")
-	}
-	pt, hasPt, refPt, hasRef := mergedCatalogAt(tl, sid, atLSN, refLSN)
-	refs := ResolvedRefs{
-		Qualified: map[QualifiedName]bool{},
-		ObjectIDs: map[ids.ObjectID]bool{},
-	}
-	seenRef := map[ObjectRef]bool{}
-	addRef := func(ref ObjectRef) (catalog.NameTarget, bool) {
-		if ref.Schema == "" {
-			ref.Schema = catalog.PublicName
-		}
-		if !seenRef[ref] {
-			seenRef[ref] = true
-			refs.Names = append(refs.Names, ref)
-		}
-		if nsID, ok := lookupNSID(pt, hasPt, refPt, hasRef, ref.Schema); ok {
-			refs.Qualified[QualifiedName{Namespace: nsID, Name: ref.Name}] = true
-		}
-		nt, found := lookupNameTarget(pt, hasPt, refPt, hasRef, ref)
-		if !found {
-			return catalog.NameTarget{}, false
-		}
-		refs.ObjectIDs[nt.ID] = true
-		d, hasD := lookupDescriptor(pt, hasPt, refPt, hasRef, nt.ID)
-		if !hasD {
-			return nt, true
-		}
-		switch desc := d.(type) {
-		case *catalog.Table:
-			if desc.Shared {
-				refs.ReadsShared = true
-			}
-		case *catalog.Consumer:
-			refs.ObjectIDs[desc.Stream] = true
-		}
-		return nt, true
-	}
-
-	followLinkRef := func(col *syntax.ColumnRef, aliases map[string]*catalog.Table, defaultTbl *catalog.Table) {
-		if col == nil || len(col.Parts) < 2 {
-			return
-		}
-		var cur *catalog.Table
-		start := 0
-		if t, ok := aliases[col.Parts[0].Name]; ok {
-			cur = t
-			start = 1
-		} else if defaultTbl != nil {
-			cur = defaultTbl
-			start = 0
-		}
-		for _, part := range col.Parts[start:] {
-			if cur == nil {
-				return
-			}
-			var next *catalog.Table
-			for _, lnk := range cur.Links {
-				if lnk.Name == part.Name {
-					refs.ObjectIDs[lnk.TargetTable] = true
-					schema := lnk.TargetSchema
-					if schema == "" {
-						schema = catalog.PublicName
-					}
-					addRef(ObjectRef{Schema: schema, Name: lnk.TargetName})
-					if d, ok := lookupDescriptor(pt, hasPt, refPt, hasRef, lnk.TargetTable); ok {
-						if tbl, ok := d.(*catalog.Table); ok {
-							next = tbl
-							if tbl.Shared {
-								refs.ReadsShared = true
-							}
-						}
-					}
-					break
+func evalSimpleWhere(expr syntax.Expr, row map[string]history.Value, validCols map[string]bool, params []history.Value) (bool, error) {
+	switch e := expr.(type) {
+	case *syntax.Chain:
+		switch e.Op {
+		case syntax.OpAnd:
+			for _, t := range e.Terms {
+				ok, err := evalSimpleWhere(t, row, validCols, params)
+				if err != nil {
+					return false, err
+				}
+				if !ok {
+					return false, nil
 				}
 			}
-			cur = next
+			return true, nil
+		case syntax.OpOr:
+			for _, t := range e.Terms {
+				ok, err := evalSimpleWhere(t, row, validCols, params)
+				if err != nil {
+					return false, err
+				}
+				if ok {
+					return true, nil
+				}
+			}
+			return false, nil
+		case syntax.OpConcat:
+			return false, fmt.Errorf("watchcheck: unsupported WHERE chain operator %d", e.Op)
+		default:
+			return false, fmt.Errorf("watchcheck: unsupported WHERE chain operator %d", e.Op)
 		}
+	case *syntax.Unary:
+		if e.Op != syntax.OpNot {
+			return false, fmt.Errorf("watchcheck: unsupported WHERE unary operator %d", e.Op)
+		}
+		ok, err := evalSimpleWhere(e.X, row, validCols, params)
+		if err != nil {
+			return false, err
+		}
+		return !ok, nil
+	case *syntax.IsNull:
+		val, err := evalSimpleOperand(e.X, row, validCols, params)
+		if err != nil {
+			return false, err
+		}
+		if e.Not {
+			return !val.Null, nil
+		}
+		return val.Null, nil
+	case *syntax.Binary:
+		lv, err := evalSimpleOperand(e.L, row, validCols, params)
+		if err != nil {
+			return false, err
+		}
+		rv, err := evalSimpleOperand(e.R, row, validCols, params)
+		if err != nil {
+			return false, err
+		}
+		if lv.Null || rv.Null {
+			return false, nil
+		}
+		c, err := sqlmodel.CompareValues(lv, rv)
+		if err != nil {
+			return false, fmt.Errorf("watchcheck: WHERE comparison: %w", err)
+		}
+		switch e.Op {
+		case syntax.OpEq:
+			return c == 0, nil
+		case syntax.OpNe:
+			return c != 0, nil
+		case syntax.OpLt:
+			return c < 0, nil
+		case syntax.OpLe:
+			return c <= 0, nil
+		case syntax.OpGt:
+			return c > 0, nil
+		case syntax.OpGe:
+			return c >= 0, nil
+		case syntax.OpAdd, syntax.OpSub, syntax.OpMul, syntax.OpDiv, syntax.OpMod,
+			syntax.OpDistinct, syntax.OpNotDistinct, syntax.OpJSON, syntax.OpJSONText,
+			syntax.OpIndex, syntax.OpField, syntax.OpProject:
+			return false, fmt.Errorf("watchcheck: unsupported WHERE binary operator %d", e.Op)
+		default:
+			return false, fmt.Errorf("watchcheck: unsupported WHERE binary operator %d", e.Op)
+		}
+	default:
+		return false, fmt.Errorf("watchcheck: unsupported WHERE expression %T in base unnest evaluation", expr)
 	}
-
-	var walkQuery func(*syntax.Query, map[string]*catalog.Table)
-	walkExprs := func(root syntax.Node, aliases map[string]*catalog.Table, defaultTbl *catalog.Table) {
-		if root == nil {
-			return
-		}
-		syntax.Walk(root, func(n syntax.Node) syntax.WalkAction {
-			switch x := n.(type) {
-			case *syntax.Query:
-				if x != root {
-					walkQuery(x, aliases)
-					return syntax.WalkSkip
-				}
-			case *syntax.ColumnRef:
-				followLinkRef(x, aliases, defaultTbl)
-			}
-			return syntax.WalkContinue
-		})
-	}
-
-	walkQuery = func(cur *syntax.Query, outerAliases map[string]*catalog.Table) {
-		if cur == nil {
-			return
-		}
-		for _, cte := range cur.With {
-			walkQuery(cte.Query, outerAliases)
-		}
-		combinedAliases := maps.Clone(outerAliases)
-		if combinedAliases == nil {
-			combinedAliases = map[string]*catalog.Table{}
-		}
-		var lastDefault *catalog.Table
-		for _, sel := range cur.Selects {
-			aliases := maps.Clone(outerAliases)
-			if aliases == nil {
-				aliases = map[string]*catalog.Table{}
-			}
-			var defaultTbl *catalog.Table
-			if sel.From != nil {
-				switch s := sel.From.First.(type) {
-				case *syntax.TableName:
-					if s.Name != nil && s.Name.Name != nil {
-						ref := objectRefFromName(s.Name)
-						nt, found := addRef(ref)
-						if found {
-							if d, hasD := lookupDescriptor(pt, hasPt, refPt, hasRef, nt.ID); hasD {
-								if tbl, isTbl := d.(*catalog.Table); isTbl {
-									defaultTbl = tbl
-									lastDefault = tbl
-									aliases[ref.Name] = tbl
-									combinedAliases[ref.Name] = tbl
-									if s.Alias != nil {
-										aliases[s.Alias.Name] = tbl
-										combinedAliases[s.Alias.Name] = tbl
-									}
-								}
-							}
-						}
-					}
-				case *syntax.TableFunc:
-					if s.Name != nil {
-						fn := strings.ToLower(s.Name.Name)
-						if (fn == "scheduled_events" || fn == "dead_letters") && len(s.Args) > 0 {
-							if ref, ok := objectRefFromArg(s.Args[0]); ok {
-								addRef(ref)
-							}
-						} else {
-							for _, arg := range s.Args {
-								walkExprs(arg, aliases, defaultTbl)
-							}
-						}
-					}
-				}
-				if sel.From.Unnest != nil {
-					for _, arg := range sel.From.Unnest.Args {
-						walkExprs(arg, aliases, defaultTbl)
-					}
-				}
-			}
-			for _, it := range sel.Items {
-				walkExprs(it.Expr, aliases, defaultTbl)
-			}
-			walkExprs(sel.Where, aliases, defaultTbl)
-			for _, g := range sel.GroupBy {
-				walkExprs(g, aliases, defaultTbl)
-			}
-			walkExprs(sel.Having, aliases, defaultTbl)
-		}
-		for _, ord := range cur.OrderBy {
-			walkExprs(ord.Expr, combinedAliases, lastDefault)
-		}
-		if cur.OrderSwitch != nil {
-			for _, br := range cur.OrderSwitch.Branches {
-				for _, ord := range br.OrderBy {
-					walkExprs(ord.Expr, combinedAliases, lastDefault)
-				}
-			}
-		}
-		walkExprs(cur.Limit, combinedAliases, lastDefault)
-	}
-
-	walkQuery(q, nil)
-	slices.SortFunc(refs.Names, func(a, b ObjectRef) int {
-		if c := cmp.Compare(a.Schema, b.Schema); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Name, b.Name)
-	})
-	return refs, nil
 }
 
-// TouchMatchesRefs reports whether pt mutated any object ID or exact
-// (namespace ID, name) belonging to refs.
-func (pt TimelinePoint) TouchMatchesRefs(refs ResolvedRefs, knownNameIDs map[QualifiedName][]ids.ObjectID) bool {
-	if pt.NonResultOnly {
-		return false
-	}
-	for _, id := range slices.Sorted(maps.Keys(refs.ObjectIDs)) {
-		if pt.TouchedObjects[id] {
-			return true
+func evalSimpleOperand(expr syntax.Expr, row map[string]history.Value, validCols map[string]bool, params []history.Value) (history.Value, error) {
+	switch e := expr.(type) {
+	case *syntax.ColumnRef:
+		if len(e.Parts) == 0 {
+			return history.Value{}, errors.New("watchcheck: empty column reference in WHERE")
 		}
-	}
-	for _, qn := range slices.SortedFunc(maps.Keys(refs.Qualified), compareQualifiedName) {
-		if pt.TouchedNames[qn] {
-			return true
+		col := e.Parts[len(e.Parts)-1].Name
+		if !validCols[col] {
+			return history.Value{}, fmt.Errorf("watchcheck: unknown WHERE column %q", col)
 		}
-		for _, id := range knownNameIDs[qn] {
-			if pt.TouchedObjects[id] {
-				return true
+		return row[col], nil
+	case *syntax.Param:
+		idx := e.Index
+		if e.Name != "" && strings.HasPrefix(e.Name, "p") {
+			if n, err := strconv.Atoi(strings.TrimPrefix(e.Name, "p")); err == nil && n >= 1 {
+				idx = n - 1
 			}
 		}
+		if idx < 0 || idx >= len(params) {
+			return history.Value{}, fmt.Errorf("watchcheck: missing parameter $%s in WHERE", e.Name)
+		}
+		return params[idx], nil
+	case *syntax.Literal:
+		raw := e.Text.Raw()
+		switch e.Kind {
+		case syntax.LiteralInt:
+			n, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				return history.Value{}, fmt.Errorf("watchcheck: invalid integer literal in WHERE: %w", err)
+			}
+			return history.Int64Value(n), nil
+		case syntax.LiteralFloat, syntax.LiteralDecimal:
+			f, err := strconv.ParseFloat(raw, 64)
+			if err != nil {
+				return history.Value{}, fmt.Errorf("watchcheck: invalid numeric literal in WHERE: %w", err)
+			}
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return history.Value{}, errors.New("watchcheck: non-finite numeric literal in WHERE")
+			}
+			return history.Float64Value(f), nil
+		case syntax.LiteralString:
+			return history.StringValue(raw), nil
+		case syntax.LiteralBool:
+			return history.BoolValue(strings.EqualFold(raw, "TRUE")), nil
+		case syntax.LiteralNull:
+			return history.NullValue(), nil
+		case syntax.LiteralBytes:
+			return history.Value{}, fmt.Errorf("watchcheck: unsupported literal kind %d in WHERE", e.Kind)
+		default:
+			return history.Value{}, fmt.Errorf("watchcheck: unsupported literal kind %d in WHERE", e.Kind)
+		}
+	default:
+		return history.Value{}, fmt.Errorf("watchcheck: unsupported WHERE operand %T in base unnest evaluation", expr)
 	}
-	return false
 }

@@ -34,6 +34,11 @@ type ObjectRef struct {
 	Name   string
 }
 
+type streamEventPos struct {
+	stream ids.ObjectID
+	pos    ids.StreamPos
+}
+
 // TimelinePoint captures one raw committed WAL entry on a shard BEFORE
 // BuildEpochCommits filters catalog-sync entries. No ShardMap epoch is shared
 // across shards.
@@ -41,19 +46,18 @@ type TimelinePoint struct {
 	ShardID           ids.ShardID
 	LSN               logentry.LSN
 	CatalogVersion    ids.CatalogVersion
-	RefLSN            logentry.LSN
 	LeaderTime        time.Time
 	CatalogChanged    bool
 	NonResultOnly     bool
 	HasStreamMutation bool
 	HasDLQMutation    bool
 	hasDirectStreamOp bool
-	CleanupRanges     []logentry.TableDeleteRange
 	Mutations         []logentry.Mutation
 	TouchedObjects    map[ids.ObjectID]bool
 	TouchedNames      map[QualifiedName]bool
 	TouchedKeys       map[string]bool
 	kvAfter           map[string][]byte
+	streamEvents      map[streamEventPos][]byte
 	namesAfter        map[QualifiedName]catalog.NameTarget
 	nsIDs             map[string]ids.ObjectID
 	nsNames           map[ids.ObjectID]string
@@ -97,6 +101,7 @@ func BuildRawTimeline(frames []commitlog.FrameEntry) (*RawTimeline, error) {
 			return cmp.Compare(a.LSN, b.LSN)
 		})
 		kv := map[string][]byte{}
+		streamEvents := map[streamEventPos][]byte{}
 		names := map[QualifiedName]catalog.NameTarget{}
 		nsIDs := map[string]ids.ObjectID{catalog.PublicName: catalog.PublicID}
 		nsNames := map[ids.ObjectID]string{catalog.PublicID: catalog.PublicName}
@@ -127,9 +132,6 @@ func BuildRawTimeline(frames []commitlog.FrameEntry) (*RawTimeline, error) {
 				TouchedNames:   map[QualifiedName]bool{},
 				TouchedKeys:    map[string]bool{},
 			}
-			if fe.ShardID == shardmap.GlobalID {
-				pt.RefLSN = fe.LSN
-			}
 			for _, m := range entry.Mutations {
 				switch mut := m.(type) {
 				case logentry.TablePut:
@@ -139,7 +141,9 @@ func BuildRawTimeline(frames []commitlog.FrameEntry) (*RawTimeline, error) {
 					pt.NonResultOnly = false
 					pt.TouchedKeys[string(mut.Key)] = true
 					kv[string(mut.Key)] = bytes.Clone(mut.Value)
-					recordCatalogMutation(&pt, mut.Key, mut.Value, false, names, nsIDs, nsNames, descs)
+					if err := recordCatalogMutation(&pt, mut.Key, mut.Value, false, names, nsIDs, nsNames, descs); err != nil {
+						return nil, fmt.Errorf("decode catalog mutation on shard %q at LSN %d: %w", fe.ShardID, fe.LSN, err)
+					}
 					recordDataMutation(&pt, mut.Key)
 				case logentry.TableDelete:
 					if isNonResultKind(mut.Key) {
@@ -148,15 +152,18 @@ func BuildRawTimeline(frames []commitlog.FrameEntry) (*RawTimeline, error) {
 					pt.NonResultOnly = false
 					pt.TouchedKeys[string(mut.Key)] = true
 					delete(kv, string(mut.Key))
-					recordCatalogMutation(&pt, mut.Key, nil, true, names, nsIDs, nsNames, descs)
+					if err := recordCatalogMutation(&pt, mut.Key, nil, true, names, nsIDs, nsNames, descs); err != nil {
+						return nil, fmt.Errorf("decode catalog delete on shard %q at LSN %d: %w", fe.ShardID, fe.LSN, err)
+					}
 					recordDataMutation(&pt, mut.Key)
 				case logentry.TableDeleteRange:
 					if isNonResultRange(mut.Lower, mut.Upper) {
 						continue
 					}
 					pt.NonResultOnly = false
-					pt.CleanupRanges = append(pt.CleanupRanges, mut)
-					applyDeleteRange(kv, mut.Lower, mut.Upper, &pt, names, nsIDs, nsNames, descs)
+					if err := applyDeleteRange(kv, mut.Lower, mut.Upper, &pt, names, nsIDs, nsNames, descs); err != nil {
+						return nil, fmt.Errorf("decode catalog delete range on shard %q at LSN %d: %w", fe.ShardID, fe.LSN, err)
+					}
 					if overlapsKeyKind(mut.Lower, mut.Upper, keys.Descriptor) || overlapsKeyKind(mut.Lower, mut.Upper, keys.Name) {
 						pt.CatalogChanged = true
 					}
@@ -170,15 +177,22 @@ func BuildRawTimeline(frames []commitlog.FrameEntry) (*RawTimeline, error) {
 					pt.NonResultOnly = false
 					pt.HasStreamMutation = true
 					pt.hasDirectStreamOp = true
-					pt.TouchedObjects[ids.ObjectID(mut.Stream)] = true
+					sid := ids.ObjectID(mut.Stream)
+					pt.TouchedObjects[sid] = true
+					for i, raw := range mut.Events {
+						streamEvents[streamEventPos{stream: sid, pos: mut.Position + ids.StreamPos(i)}] = bytes.Clone(raw)
+					}
 				case logentry.StreamDelete:
 					pt.NonResultOnly = false
 					pt.HasStreamMutation = true
 					pt.hasDirectStreamOp = true
-					pt.TouchedObjects[ids.ObjectID(mut.Stream)] = true
+					sid := ids.ObjectID(mut.Stream)
+					pt.TouchedObjects[sid] = true
+					deleteStreamEvents(streamEvents, sid, mut)
 				}
 			}
 			pt.kvAfter = cloneKV(kv)
+			pt.streamEvents = maps.Clone(streamEvents)
 			pt.namesAfter = maps.Clone(names)
 			pt.nsIDs = maps.Clone(nsIDs)
 			pt.nsNames = maps.Clone(nsNames)
@@ -380,6 +394,27 @@ func overlapsKeyKind(lower, upper []byte, k keys.Kind) bool {
 	return bytes.Compare(lower, k.End()) < 0 && (upper == nil || bytes.Compare(k.Tag(), upper) < 0)
 }
 
+func deleteStreamEvents(events map[streamEventPos][]byte, sid ids.ObjectID, mut logentry.StreamDelete) {
+	keys := slices.SortedFunc(maps.Keys(events), func(a, b streamEventPos) int {
+		return cmp.Or(cmp.Compare(a.stream, b.stream), cmp.Compare(a.pos, b.pos))
+	})
+	for _, k := range keys {
+		if k.stream != sid {
+			continue
+		}
+		if mut.Drop {
+			delete(events, k)
+			continue
+		}
+		for _, r := range mut.Ranges {
+			if k.pos >= ids.StreamPos(r.Start) && k.pos < ids.StreamPos(r.End) {
+				delete(events, k)
+				break
+			}
+		}
+	}
+}
+
 func recordCatalogMutation(
 	pt *TimelinePoint,
 	key, val []byte,
@@ -388,33 +423,35 @@ func recordCatalogMutation(
 	nsIDs map[string]ids.ObjectID,
 	nsNames map[ids.ObjectID]string,
 	descs map[ids.ObjectID]catalog.Descriptor,
-) {
+) error {
 	k, ok := keys.KindOf(key)
 	if !ok {
-		return
+		return nil
 	}
 	cls := keyClasses.Get(k)
 	if cls == keyKindDescriptor {
 		pt.CatalogChanged = true
 		id, err := catalog.DecodeDescriptorKey(key)
 		if err != nil {
-			return
+			return fmt.Errorf("decode descriptor key: %w", err)
 		}
 		pt.TouchedObjects[id] = true
 		if deleted {
 			delete(descs, id)
-			return
+			return nil
 		}
-		if d, err := catalog.DecodeDescriptor(id, val); err == nil {
-			descs[id] = d
+		d, err := catalog.DecodeDescriptor(id, val)
+		if err != nil {
+			return fmt.Errorf("decode descriptor %d: %w", id, err)
 		}
-		return
+		descs[id] = d
+		return nil
 	}
 	if cls == keyKindName {
 		pt.CatalogChanged = true
 		ns, name, err := catalog.DecodeNameKey(key)
 		if err != nil {
-			return
+			return fmt.Errorf("decode name key: %w", err)
 		}
 		qn := QualifiedName{Namespace: ns, Name: name}
 		pt.TouchedNames[qn] = true
@@ -427,17 +464,20 @@ func recordCatalogMutation(
 		}
 		if deleted {
 			delete(names, qn)
-			return
+			return nil
 		}
-		if nt, err := catalog.DecodeNameTarget(val); err == nil {
-			names[qn] = nt
-			pt.TouchedObjects[nt.ID] = true
-			if ns == catalog.NoNamespace && nt.Kind == catalog.KindNamespace {
-				nsIDs[name] = nt.ID
-				nsNames[nt.ID] = name
-			}
+		nt, err := catalog.DecodeNameTarget(val)
+		if err != nil {
+			return fmt.Errorf("decode name target (%d, %q): %w", ns, name, err)
+		}
+		names[qn] = nt
+		pt.TouchedObjects[nt.ID] = true
+		if ns == catalog.NoNamespace && nt.Kind == catalog.KindNamespace {
+			nsIDs[name] = nt.ID
+			nsNames[nt.ID] = name
 		}
 	}
+	return nil
 }
 
 func recordDataMutation(pt *TimelinePoint, key []byte) {
@@ -503,7 +543,7 @@ func applyDeleteRange(
 	nsIDs map[string]ids.ObjectID,
 	nsNames map[ids.ObjectID]string,
 	descs map[ids.ObjectID]catalog.Descriptor,
-) {
+) error {
 	for _, k := range slices.Sorted(maps.Keys(kv)) {
 		kb := []byte(k)
 		if bytes.Compare(kb, lower) < 0 {
@@ -513,10 +553,13 @@ func applyDeleteRange(
 			continue
 		}
 		pt.TouchedKeys[k] = true
-		recordCatalogMutation(pt, kb, nil, true, names, nsIDs, nsNames, descs)
+		if err := recordCatalogMutation(pt, kb, nil, true, names, nsIDs, nsNames, descs); err != nil {
+			return err
+		}
 		recordDataMutation(pt, kb)
 		delete(kv, k)
 	}
+	return nil
 }
 
 func cloneKV(in map[string][]byte) map[string][]byte {

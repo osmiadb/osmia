@@ -4,14 +4,12 @@ package harness
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
-	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/watermark"
 	"github.com/osmiadb/osmia/internal/opt"
@@ -79,31 +77,6 @@ func scrapeOldestSnapshotAge(ctx context.Context, addr string, auth authIdentity
 		}
 	}
 	return 0, errors.New("metric osmia_snapshot_oldest_age_seconds not found in /metrics")
-}
-
-func newTestStaticToken() (fencetoken.BearerSecret, string, error) {
-	tok, shaHex, err := fencetoken.GenerateStaticToken(rand.Reader)
-	if err != nil {
-		return fencetoken.BearerSecret{}, "", err
-	}
-	return fencetoken.NewBearerSecret(tok), shaHex, nil
-}
-
-func hasRowID(rows [][]history.Value, want int64) bool {
-	for _, r := range rows {
-		if len(r) > 0 && r[0].Int64 != nil && *r[0].Int64 == want {
-			return true
-		}
-	}
-	return false
-}
-
-func mustFenceToken(t string) (string, string, error) {
-	tok, err := fencetoken.GenerateFenceToken(rand.Reader)
-	if err != nil {
-		return "", "", err
-	}
-	return tok, "fence-ref:" + t, nil
 }
 
 func waitWatchInFlightTag(ctx context.Context, e *watchEnv, tag string, done *atomic.Bool) error {

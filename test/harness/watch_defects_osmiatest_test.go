@@ -69,7 +69,7 @@ func TestRunFaultsWatchSkipsMinWatermarkCatchUp(t *testing.T) {
 				_ = writer.Wait()
 				return nil, err
 			}
-			wm2Raw, wm2Dec, err := encodeDerivedWatermark(wm1Raw, wm1Dec.LSN+1)
+			wm2Raw, _, err := encodeDerivedWatermark(wm1Raw, wm1Dec.LSN+1)
 			if err != nil {
 				return nil, err
 			}
@@ -105,18 +105,14 @@ func TestRunFaultsWatchSkipsMinWatermarkCatchUp(t *testing.T) {
 			if err != nil {
 				return nil, fmt.Errorf("decode wt1 reader watermark: %w", err)
 			}
-			obsLSN := followDec.LSN
-			if !hasRowID(gotRows, 2) && obsLSN >= wm2Dec.LSN {
-				obsLSN = wm1Dec.LSN
-			}
 			cs := []watchcheck.CausalReadState{{
 				ReadID:         readID,
 				ShardID:        e.sm.ShardForTenant(followDec.TenantTypeID, tn),
-				ObservedLSN:    obsLSN,
+				ObservedLSN:    followDec.LSN,
 				ObservedRefLSN: followDec.RefLSN,
 				ObservedCatVer: followDec.CatalogVersion,
 				ObservedEpoch:  followDec.ShardMapEpoch,
-				ObservedRows:   opt.Some(gotRows),
+				ObservedRows:   gotRows,
 			}}
 			return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {
 				return watchcheck.Check(watchcheck.Input{
@@ -441,9 +437,9 @@ func TestRunFaultsWatchSwallowsHistoryTrimmed(t *testing.T) {
 					RawFrames:    rawFrames,
 					WatchRecords: recs,
 					HistoryTrims: []watchcheck.HistoryTrimWindow{{
-						ShardID: shardID,
-						FromLSN: wm1Dec.LSN,
-						ToLSN:   lastDec.LSN,
+						ShardID:               shardID,
+						FromLSN:               wm1Dec.LSN,
+						EvictionObservedAtLSN: lastDec.LSN,
 					}},
 					Findings: f,
 				})
@@ -460,7 +456,7 @@ func TestRunFaultsWatchSkipsPreSendAuthRecheck(t *testing.T) {
 			if err := setupBasicWatchSchema(ctx, e, tn); err != nil {
 				return nil, err
 			}
-			tok, tokHex, err := newTestStaticToken()
+			tok, tokHex, err := newWatchStaticToken()
 			if err != nil {
 				return nil, err
 			}
@@ -502,25 +498,40 @@ func TestRunFaultsWatchSkipsPreSendAuthRecheck(t *testing.T) {
 			if err := e.execCatalog(ctx, "REVOKE SELECT ON TABLE public."+watchTenantTable+" FROM watcher_role"); err != nil {
 				return nil, err
 			}
+			revokeCompletedAt := clock.Real{}.Now()
+			revokeWM, _, _, err := e.queryWatermarkAndRows(ctx, history.EntryGRPC, tn, "SELECT id FROM "+watchTenantTable+" ORDER BY id LIMIT 1", "", "", opt.None[int]())
+			if err != nil {
+				return nil, err
+			}
+			revokeDec, err := history.DecodeWatchWatermark(revokeWM)
+			if err != nil {
+				return nil, fmt.Errorf("decode post-revoke watermark: %w", err)
+			}
 			if _, err := e.execTx(ctx, tn, "", "INSERT INTO "+watchTenantTable+" (id, qty) VALUES (2, 88)"); err != nil {
 				return nil, err
 			}
-			res, finished := waitWatchResult(ws, watchWaitLimit)
+			_, finished := waitWatchResult(ws, watchWaitLimit)
 			if !finished {
 				ws.cancel()
 				_ = ws.wait()
 				return nil, errors.New("watch did not terminate after REVOKE")
 			}
 			postAt := clock.Real{}.Now()
-			_ = res
 			return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {
 				return watchcheck.Check(watchcheck.Input{
 					ShardMap:     e.sm,
 					TenantLayout: e.layout,
 					RawFrames:    rawFrames,
 					WatchRecords: recs,
-					AuthEvents:   []watchcheck.AuthEvent{{WatchID: ws.id, At: opt.Some(revokeAt), PostEventAt: opt.Some(postAt), Reason: "permission_denied"}},
-					Findings:     f,
+					AuthEvents: []watchcheck.AuthEvent{{
+						WatchID:                 ws.id,
+						At:                      opt.Some(revokeAt),
+						CompletedAt:             opt.Some(revokeCompletedAt),
+						CommittedCatalogVersion: opt.Some(revokeDec.CatalogVersion),
+						PostEventAt:             opt.Some(postAt),
+						Reason:                  "permission_denied",
+					}},
+					Findings: f,
 				})
 			}, nil
 		})
@@ -551,7 +562,7 @@ func TestRunFaultsWatchIgnoresFenceApply(t *testing.T) {
 				res := ws.wait()
 				return nil, fmt.Errorf("expected initial WATCHING frame, got ok=%t fr=%+v err=%w", ok, fr, res.err)
 			}
-			fenceTok, _, err := mustFenceToken(tn)
+			fenceTok, err := generateWatchFenceToken()
 			if err != nil {
 				return nil, err
 			}
@@ -586,14 +597,10 @@ func TestRunFaultsWatchIgnoresFenceApply(t *testing.T) {
 				}
 			}
 			postFenceMark := e.rec.nextMark()
-			wMark := 0
-			if m, ok := res.watchingMark.Get(); ok {
-				wMark = m
-			}
 			active := []fencecheck.ActiveWatch{{
 				WatchID:       ws.id,
 				Tenant:        tn,
-				WatchingAt:    wMark,
+				WatchingAt:    res.watchingMark,
 				FrameMarks:    res.frameMarks,
 				ChangedMarks:  res.changedMarks,
 				ChangedLSN:    res.changedLSN,
@@ -606,7 +613,7 @@ func TestRunFaultsWatchIgnoresFenceApply(t *testing.T) {
 				return nil, perr
 			}
 			return func(rawFrames []commitlog.FrameEntry, recs []history.WatchRecord, f *checkcore.Findings) error {
-				return checkWatchFences(e.layout, rawFrames, fenceDec.LSN, tn, fenceTok, fenceInvoked, fenceEnded, parsedFence.Statement, active, f)
+				return checkWatchFences(e.layout, rawFrames, fenceDec.LSN, tn, fenceTok, e.auth.tokenName, fenceInvoked, fenceEnded, "FENCE TENANT FORCE", parsedFence.Statement, active, f)
 			}, nil
 		})
 	})

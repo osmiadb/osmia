@@ -269,8 +269,8 @@ func TestCheckWatchesTN4TerminationAndInFlightFrames(t *testing.T) {
 	// Clean: terminated with TENANT_FENCED before post-fence mark 6.
 	var fClean checkcore.Findings
 	c.CheckWatches(h, &fClean, []ActiveWatch{
-		{WatchID: 1, Tenant: "t0", WatchingAt: 1, EndedMark: opt.Some(4), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(6)},
-		{WatchID: 2, Tenant: "t0", FenceDigest: opt.Some(digest), WatchingAt: 1, FrameMarks: []int{5}, PostFenceMark: opt.Some(6)},
+		{WatchID: 1, Tenant: "t0", WatchingAt: opt.Some(1), EndedMark: opt.Some(4), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(6)},
+		{WatchID: 2, Tenant: "t0", FenceDigest: opt.Some(digest), WatchingAt: opt.Some(1), FrameMarks: []int{5}, PostFenceMark: opt.Some(6)},
 	})
 	if len(fClean.Violations()) != 0 {
 		t.Fatalf("clean CheckWatches violations = %+v", fClean.Violations())
@@ -279,8 +279,8 @@ func TestCheckWatchesTN4TerminationAndInFlightFrames(t *testing.T) {
 	// Violated: active past post-fence mark, wrong reason, and CHANGED after fence.
 	var fBad checkcore.Findings
 	c.CheckWatches(h, &fBad, []ActiveWatch{
-		{WatchID: 3, Tenant: "t0", WatchingAt: 1, PostFenceMark: opt.Some(6)},
-		{WatchID: 4, Tenant: "t0", FenceDigest: opt.Some(wrongDigest), WatchingAt: 1, ChangedMarks: []int{5}, EndedMark: opt.Some(5), EndedReason: opt.Some("OK"), PostFenceMark: opt.Some(6)},
+		{WatchID: 3, Tenant: "t0", WatchingAt: opt.Some(1), PostFenceMark: opt.Some(6)},
+		{WatchID: 4, Tenant: "t0", FenceDigest: opt.Some(wrongDigest), WatchingAt: opt.Some(1), ChangedMarks: []int{5}, EndedMark: opt.Some(5), EndedReason: opt.Some("OK"), PostFenceMark: opt.Some(6)},
 	})
 	if len(fBad.Violations()) < 3 {
 		t.Fatalf("expected >= 3 TN-4 violations, got %+v", fBad.Violations())
@@ -339,43 +339,70 @@ func TestCheckWatchesTN4RulesAndNegativeControls(t *testing.T) {
 		{
 			name:      "clean_eviction_credits_watch_scene_not_query_scene",
 			outcome:   history.OK,
-			watch:     ActiveWatch{WatchID: 1, Tenant: "t0", WatchingAt: 1, EndedMark: opt.Some(4), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(6)},
+			watch:     ActiveWatch{WatchID: 1, Tenant: "t0", WatchingAt: opt.Some(1), EndedMark: opt.Some(4), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(6)},
 			wantCount: 0,
 			wantScene: 1,
 		},
 		{
 			name:       "entry_refusal_tokenless_watching_after_fence",
 			outcome:    history.OK,
-			watch:      ActiveWatch{WatchID: 2, Tenant: "t0", WatchingAt: 5, FrameMarks: []int{5, 8}, ChangedMarks: []int{8}, PostFenceMark: opt.Some(6)},
+			watch:      ActiveWatch{WatchID: 2, Tenant: "t0", WatchingAt: opt.Some(5), FrameMarks: []int{5, 8}, ChangedMarks: []int{8}, PostFenceMark: opt.Some(6)},
 			wantCount:  1,
 			wantSubstr: "entered WATCHING",
 		},
 		{
 			name:      "pre_fence_changed_and_end_during_inflight_fence_excluded",
 			outcome:   history.OK,
-			watch:     ActiveWatch{WatchID: 3, Tenant: "t0", WatchingAt: 1, FrameMarks: []int{3}, ChangedMarks: []int{3}, EndedMark: opt.Some(3), PostFenceMark: opt.Some(6)},
+			watch:     ActiveWatch{WatchID: 3, Tenant: "t0", WatchingAt: opt.Some(1), FrameMarks: []int{3}, ChangedMarks: []int{3}, EndedMark: opt.Some(3), PostFenceMark: opt.Some(6)},
 			wantCount: 0,
 		},
 		{
 			name:       "unknown_fence_outcome_with_committed_wal_still_checked",
 			outcome:    history.Unknown,
-			watch:      ActiveWatch{WatchID: 4, Tenant: "t0", WatchingAt: 1, ChangedMarks: []int{8}, PostFenceMark: opt.Some(6)},
+			watch:      ActiveWatch{WatchID: 4, Tenant: "t0", WatchingAt: opt.Some(1), ChangedMarks: []int{8}, PostFenceMark: opt.Some(6)},
 			wantCount:  2,
 			wantSubstr: "CHANGED",
 		},
 		{
 			name:       "open_watch_without_post_fence_mark_violates",
 			outcome:    history.OK,
-			watch:      ActiveWatch{WatchID: 5, Tenant: "t0", WatchingAt: 1},
+			watch:      ActiveWatch{WatchID: 5, Tenant: "t0", WatchingAt: opt.Some(1)},
 			wantCount:  1,
 			wantSubstr: "without terminating",
 		},
 		{
 			name:       "ended_after_post_fence_mark_violates",
 			outcome:    history.OK,
-			watch:      ActiveWatch{WatchID: 6, Tenant: "t0", WatchingAt: 1, EndedMark: opt.Some(8), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(6)},
+			watch:      ActiveWatch{WatchID: 6, Tenant: "t0", WatchingAt: opt.Some(1), EndedMark: opt.Some(8), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(6)},
 			wantCount:  1,
 			wantSubstr: "after post-fence mark",
+		},
+		{
+			name:      "pre_fence_changed_lsn_recorded_after_fence_reply_excluded",
+			outcome:   history.OK,
+			watch:     ActiveWatch{WatchID: 7, Tenant: "t0", WatchingAt: opt.Some(1), FrameMarks: []int{1, 5}, ChangedMarks: []int{5}, ChangedLSN: opt.Some[logentry.LSN](5), EndedMark: opt.Some(6), PostFenceMark: opt.Some(8)},
+			wantCount: 0,
+		},
+		{
+			name:      "missing_watching_at_does_not_credit_scene",
+			outcome:   history.OK,
+			watch:     ActiveWatch{WatchID: 8, Tenant: "t0", WatchingAt: opt.None[int](), EndedMark: opt.Some(5), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(8)},
+			wantCount: 0,
+			wantScene: 0,
+		},
+		{
+			name:       "changed_lsn_at_or_after_fence_with_early_mark_violates",
+			outcome:    history.OK,
+			watch:      ActiveWatch{WatchID: 9, Tenant: "t0", WatchingAt: opt.Some(1), ChangedMarks: []int{3}, ChangedLSN: opt.Some[logentry.LSN](10), EndedMark: opt.Some(5), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(8)},
+			wantCount:  1,
+			wantSubstr: "at LSN",
+		},
+		{
+			name:       "non_changed_frame_after_fence_end_violates",
+			outcome:    history.OK,
+			watch:      ActiveWatch{WatchID: 10, Tenant: "t0", WatchingAt: opt.Some(1), FrameMarks: []int{5}, EndedMark: opt.Some(5), EndedReason: opt.Some("TENANT_FENCED"), PostFenceMark: opt.Some(8)},
+			wantCount:  1,
+			wantSubstr: "delivered a frame at mark",
 		},
 	}
 

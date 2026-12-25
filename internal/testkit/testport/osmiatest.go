@@ -4,6 +4,7 @@ package testport
 
 import (
 	"bufio"
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -548,6 +549,34 @@ func Stall(kind FaultKind, name string) {
 	if passes[p] == pass {
 		stalled[p]--
 	}
+}
+
+// StallContext behaves like Stall but also unblocks promptly when ctx is
+// canceled.
+func StallContext(ctx context.Context, kind FaultKind, name string) {
+	mustName(faultPorts[kind], "the "+string(kind)+" fault", name)
+	p := faultPoint{kind, name}
+	mu.Lock()
+	if !faults[p] || released || ctx.Err() != nil {
+		mu.Unlock()
+		return
+	}
+	stop := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		changed.Broadcast()
+		mu.Unlock()
+	})
+	stalled[p]++
+	changed.Broadcast()
+	pass := passes[p]
+	for !released && ctx.Err() == nil && (answering || faults[p] && passes[p] == pass) {
+		changed.Wait()
+	}
+	if passes[p] == pass {
+		stalled[p]--
+	}
+	mu.Unlock()
+	stop()
 }
 
 // Hold is Stall for a waiter that must not wait, such as a step of a task of

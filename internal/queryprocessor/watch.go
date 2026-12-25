@@ -18,6 +18,8 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/opt"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/internal/inflight"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/multiview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/plancache"
 	"github.com/osmiadb/osmia/internal/queryprocessor/internal/sharedrefs"
@@ -109,13 +111,24 @@ func RunWatch(ctx context.Context, p *Processor, params ParamMap, req WatchReque
 	stmtTrunc := shape.Truncated
 	tag := requestTag(ctx)
 	startedAt := sp.now()
+	wid, err := ids.NewWatchID(rand.Reader)
+	if err != nil {
+		return dberr.Internal(err)
+	}
+	meta := watchPhase1Meta{
+		wid:        wid,
+		tenantSpec: tenantSpec,
+		tag:        tag,
+		startedAt:  startedAt,
+		shape:      shape,
+	}
 	var knownAfter opt.Val[watermark.Pos]
 
 	for attempt := 0; attempt <= maxWatchGapRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		p1, nextAfter, err := runWatchPhase1(ctx, sp, targetID, params, req, parsed, page, knownAfter)
+		p1, nextAfter, err := runWatchPhase1(ctx, sp, targetID, meta, params, req, parsed, page, knownAfter)
 		if err != nil {
 			return err
 		}
@@ -124,7 +137,7 @@ func RunWatch(ctx context.Context, p *Processor, params ParamMap, req WatchReque
 		case watchPhase1CatalogChanged:
 			return emitWatchChanged(ctx, sp, wreg, targetID, req, res.surviving, WatchOutcomeCatalogChanged{}, res.wNow)
 		case watchPhase1Evaluated:
-			retry, err := runWatchAttempt(ctx, sp, wreg, targetID, req, res, tenantSpec, tag, startedAt, fpText, stmtText, stmtTrunc, knownAfter, attempt)
+			retry, err := runWatchAttempt(ctx, sp, wreg, targetID, wid, req, res, tenantSpec, tag, startedAt, fpText, stmtText, stmtTrunc, knownAfter, attempt)
 			if retry {
 				continue
 			}
@@ -141,6 +154,7 @@ func runWatchAttempt(
 	sp *Processor,
 	wreg WatchRegistry,
 	targetID ids.ShardID,
+	wid ids.WatchID,
 	req WatchRequest,
 	p1 watchPhase1Evaluated,
 	tenantSpec opt.Val[WatchTenantSpec],
@@ -170,10 +184,6 @@ func runWatchAttempt(
 	regBase := p1.wNow
 	if hasAfter && !regBase.RefLSN.IsSome() && wAfter.RefLSN.IsSome() {
 		regBase.RefLSN = wAfter.RefLSN
-	}
-	wid, err := ids.NewWatchID(rand.Reader)
-	if err != nil {
-		return false, dberr.Internal(err)
 	}
 	handle, wReg, err := wreg.RegisterProvisional(ctx, WatchSpec{
 		ID:                 wid,
@@ -319,8 +329,24 @@ type watchPhase1Ctx struct {
 	page     exec.PageRequest
 }
 
+type watchPhase1Meta struct {
+	wid        ids.WatchID
+	tenantSpec opt.Val[WatchTenantSpec]
+	tag        opt.Val[ids.Tag]
+	startedAt  time.Time
+	shape      syntax.Shape
+}
+
+func watchTenantInfo(tenantSpec opt.Val[WatchTenantSpec]) opt.Val[inflight.TenantInfo] {
+	if ts, ok := tenantSpec.Get(); ok {
+		return opt.Some(inflight.TenantInfo{Key: ts.Key, Type: ts.TypeName})
+	}
+	return opt.None[inflight.TenantInfo]()
+}
+
 type watchPhase1Snap struct {
 	q         *multiview.SingleView
+	acctReq   *account.Request
 	cp        plancache.Cached
 	bindErr   error
 	s         *snapshots.Handle
@@ -339,21 +365,41 @@ func runWatchPhase1(
 	ctx context.Context,
 	sp *Processor,
 	targetID ids.ShardID,
+	meta watchPhase1Meta,
 	params ParamMap,
 	req WatchRequest,
 	parsed *syntax.Parsed,
 	page exec.PageRequest,
 	knownAfter opt.Val[watermark.Pos],
-) (watchPhase1Outcome, opt.Val[watermark.Pos], error) {
+) (res watchPhase1Outcome, after opt.Val[watermark.Pos], retErr error) {
+	qAST, ok := parsed.Statement.(*syntax.Query)
+	if !ok {
+		return nil, knownAfter, dberr.New(reasons.InvalidRequest, "Watch only accepts SELECT statements")
+	}
+	p1Ctx, inFlightHandle, err := sp.inFlight.RegisterWithID(ctx, meta.wid.QueryID(), inflight.Entry{
+		Kind:      inflight.KindWatch,
+		Principal: req.Cap.Principal(),
+		Tenant:    watchTenantInfo(meta.tenantSpec),
+		Tag:       meta.tag,
+		StartedAt: meta.startedAt,
+		Statement: opt.Some(meta.shape),
+	})
+	if err != nil {
+		return nil, knownAfter, err
+	}
+	defer func() {
+		retErr = finalizeInFlight(inFlightHandle, retErr)
+		inFlightHandle.Close()
+	}()
 	release, err := beginQuerySlot(sp.slots, slotgate.Counted)
 	if err != nil {
 		return nil, knownAfter, err
 	}
 	defer release()
-	if err := sp.catchUpCatalog(ctx, targetID); err != nil {
+	if err := sp.catchUpCatalog(p1Ctx, targetID); err != nil {
 		return nil, knownAfter, err
 	}
-	after := knownAfter
+	after = knownAfter
 	var minLSN logentry.LSN
 	if wAfter, hasAfter := after.Get(); hasAfter {
 		if wAfter.ShardMapEpoch == sp.router.ShardMapEpoch() {
@@ -362,10 +408,6 @@ func runWatchPhase1(
 		if refLSN, hasRef := wAfter.RefLSN.Get(); hasRef && !sp.sharedRefs.IsTenantShard() {
 			minLSN = max(minLSN, refLSN)
 		}
-	}
-	qAST, ok := parsed.Statement.(*syntax.Query)
-	if !ok {
-		return nil, after, dberr.New(reasons.InvalidRequest, "Watch only accepts SELECT statements")
 	}
 	p1c := watchPhase1Ctx{
 		sp:       sp,
@@ -376,13 +418,13 @@ func runWatchPhase1(
 		page:     page,
 	}
 	for {
-		s, err := sp.sharedRefs.TenantSnapshot(ctx, req.Tenant, minLSN)
+		s, err := sp.sharedRefs.TenantSnapshot(p1Ctx, req.Tenant, minLSN)
 		if err != nil {
 			return nil, after, err
 		}
 		var shared *snapshots.Handle
 		if sp.sharedRefs.IsTenantShard() {
-			s, shared, err = sp.sharedRefs.Align(ctx, req.Tenant, s, minLSN, func(sn *snapshots.Handle) (bool, error) {
+			s, shared, err = sp.sharedRefs.Align(p1Ctx, req.Tenant, s, minLSN, func(sn *snapshots.Handle) (bool, error) {
 				if wAfter, hasAfter := after.Get(); hasAfter && wAfter.RefLSN.IsSome() {
 					return true, nil
 				}
@@ -393,7 +435,7 @@ func runWatchPhase1(
 			}
 		}
 		sLSN, sCatVer, sharedLSN := s.LSN(), s.CatalogVersion(), sharedHandleLSN(shared)
-		acctReq := newRequest(ctx, req.Tenant)
+		acctReq := newRequest(p1Ctx, req.Tenant)
 		q := multiview.NewSingleView(s, shared, acctReq)
 		sp.snapshots.Watch(s.Entry(), snapshots.HolderQuery, q.Expire)
 		if shared != nil {
@@ -406,8 +448,9 @@ func runWatchPhase1(
 			Paginated: page.Size > 0,
 		}, nil)
 
-		res, nextAfter, runErr := finishWatchPhase1On(ctx, p1c, params, watchPhase1Snap{
+		stepRes, nextAfter, runErr := finishWatchPhase1On(p1Ctx, p1c, params, watchPhase1Snap{
 			q:         q,
+			acctReq:   acctReq,
 			cp:        cp,
 			bindErr:   bindErr,
 			s:         s,
@@ -423,8 +466,11 @@ func runWatchPhase1(
 			return nil, nextAfter, runErr
 		}
 		after = nextAfter
-		switch step := res.(type) {
+		switch step := stepRes.(type) {
 		case watchPhase1Reopen:
+			if err := p1Ctx.Err(); err != nil {
+				return nil, after, err
+			}
 			minLSN = step.minLSN
 			continue
 		case watchPhase1CatalogChanged:
@@ -463,6 +509,7 @@ func finishWatchPhase1On(ctx context.Context, p1c watchPhase1Ctx, params ParamMa
 		CatalogVersion: ids.CatalogVersion(snap.sCatVer),
 		ShardMapEpoch:  sp.router.ShardMapEpoch(),
 	}
+	ss := stmtStatsOf(sp)
 	if wAfter, hasAfter := after.Get(); hasAfter && snap.sCatVer > logentry.LSN(wAfter.CatalogVersion) && isWatchObjectNotFound(snap.bindErr) {
 		survivingReqs, serr := watchscan.SurvivingSelectPrivileges(p1c.qAST, q.Catalog(), req.Tenant)
 		if serr != nil {
@@ -471,13 +518,21 @@ func finishWatchPhase1On(ctx context.Context, p1c watchPhase1Ctx, params ParamMa
 		if err := authorizeWatchPrivileges(sp, q.AuthSnapshot, req.Cap, req.Tenant, survivingReqs); err != nil {
 			return nil, after, err
 		}
-		if err := bind.CheckRawWatchability(p1c.qAST); err != nil {
-			return nil, after, err
-		}
 		if _, rerr := requireDatabaseID(sp.router); rerr != nil {
 			return nil, after, rerr
 		}
+		start := ss.startTime()
+		if err := bind.CheckRawWatchability(p1c.qAST); err != nil {
+			elapsed := ss.elapsedSince(start)
+			ss.record(snap.acctReq, p1c.parsed, err, elapsed, 0, 0, 0, nil, p1c.page.Size > 0, true, nil)
+			return nil, after, err
+		}
 		surviving, rerr := resolveWatchTargets(q.Catalog(), survivingReqs)
+		elapsed := ss.elapsedSince(start)
+		ss.record(snap.acctReq, p1c.parsed, rerr, elapsed, 0, 0, 0, nil, p1c.page.Size > 0, true, nil)
+		if rerr == nil || !isQueryValidityRejection(rerr) {
+			ss.recordWatchPhase1Tenant(SnapshotOrigin{LSN: snap.sLSN}, req.Tenant, snap.s.Taken(), elapsed, nil)
+		}
 		if rerr != nil {
 			return nil, after, rerr
 		}
@@ -486,39 +541,47 @@ func finishWatchPhase1On(ctx context.Context, p1c watchPhase1Ctx, params ParamMa
 	if _, rerr := requireDatabaseID(sp.router); rerr != nil {
 		return nil, after, rerr
 	}
+	start := ss.startTime()
+	var (
+		st        *account.Statement
+		rec       *watchscan.Recorder
+		surviving WatchSurvivingTargets
+		runErr    error
+	)
 	if snap.bindErr != nil {
+		runErr = snap.bindErr
 		if isWatchUnimplemented(snap.bindErr) {
 			if werr := bind.CheckRawWatchability(p1c.qAST); werr != nil {
-				return nil, after, werr
+				runErr = werr
 			}
 		}
-		return nil, after, snap.bindErr
+	} else if runErr = snap.cp.Bound.Watchability.Err(); runErr == nil {
+		var values *bind.ParamValues
+		if values, runErr = boundParamValues(params)(snap.cp.Bound.Params, snap.cp.Bound.Optionals); runErr == nil {
+			if st, runErr = sp.statement(q.Account()); runErr == nil {
+				rec = watchscan.NewRecorder(q.Catalog(), sp.sharedRefs.IsTenantShard())
+				if runErr = rec.RecordCatalogRefs(snap.cp.Bound.CatalogRefs); runErr == nil {
+					runTx := exec.RecordedReadOnly(q, rec)
+					if snap.cp.Crossed {
+						runTx = exec.RecordedReadOnly(crossedRead{SingleView: q, tn: snap.cp.Filler}, rec)
+					}
+					if testport.Enabled {
+						testport.StallContext(ctx, testport.Clock, testport.WatchPhase1Hold)
+					}
+					if _, runErr = exec.StreamPage(runTx, st, snap.cp.Bound.Plan, values, sp.lead, p1c.page, watchDiscardRows{}); runErr == nil {
+						surviving, runErr = resolveWatchTargets(q.Catalog(), snap.cp.Bound.Privileges)
+					}
+				}
+			}
+		}
 	}
-	if err := snap.cp.Bound.Watchability.Err(); err != nil {
-		return nil, after, err
+	elapsed := ss.elapsedSince(start)
+	ss.record(snap.acctReq, p1c.parsed, runErr, elapsed, 0, 0, 0, st, p1c.page.Size > 0, true, nil)
+	if st != nil || !isQueryValidityRejection(runErr) {
+		ss.recordWatchPhase1Tenant(SnapshotOrigin{LSN: snap.sLSN}, req.Tenant, snap.s.Taken(), elapsed, st)
 	}
-	values, err := boundParamValues(params)(snap.cp.Bound.Params, snap.cp.Bound.Optionals)
-	if err != nil {
-		return nil, after, err
-	}
-	st, err := sp.statement(q.Account())
-	if err != nil {
-		return nil, after, err
-	}
-	rec := watchscan.NewRecorder(q.Catalog(), sp.sharedRefs.IsTenantShard())
-	if err := rec.RecordCatalogRefs(snap.cp.Bound.CatalogRefs); err != nil {
-		return nil, after, err
-	}
-	runTx := exec.RecordedReadOnly(q, rec)
-	if snap.cp.Crossed {
-		runTx = exec.RecordedReadOnly(crossedRead{SingleView: q, tn: snap.cp.Filler}, rec)
-	}
-	if _, err := exec.StreamPage(runTx, st, snap.cp.Bound.Plan, values, sp.lead, p1c.page, watchDiscardRows{}); err != nil {
-		return nil, after, err
-	}
-	surviving, err := resolveWatchTargets(q.Catalog(), snap.cp.Bound.Privileges)
-	if err != nil {
-		return nil, after, err
+	if runErr != nil {
+		return nil, after, runErr
 	}
 	return watchPhase1Evaluated{
 		wNow:      wNow,

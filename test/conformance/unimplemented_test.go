@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"context"
 	"errors"
 	"io"
 	"testing"
@@ -11,7 +12,12 @@ import (
 
 func watchOutcome(t *testing.T, cl *client, req *osmiav1.WatchRequest) outcome {
 	t.Helper()
-	st, err := cl.db.Watch(t.Context(), req)
+	return watchOutcomeCtx(t, t.Context(), cl, req)
+}
+
+func watchOutcomeCtx(t *testing.T, ctx context.Context, cl *client, req *osmiav1.WatchRequest) outcome {
+	t.Helper()
+	st, err := cl.db.Watch(ctx, req)
 	if err != nil {
 		return record(t, "Watch", (*osmiav1.WatchResponse)(nil), err)
 	}
@@ -80,7 +86,6 @@ func TestAFieldThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 
 		job, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB DELETE FROM t", DryRun: true})
 		check("StartJobRequest (START JOB DELETE)", record(t, "StartJob", job, err))
-		check("WatchRequest.tag", watchOutcome(t, cl, &osmiav1.WatchRequest{Sql: "SELECT id FROM t", Tag: "t1"}))
 
 		wantIDs(t, "after the requests that failed", cl)
 		cl.execDDL(t, sqlStep("CREATE TABLE u (id INT64, PRIMARY KEY (id))"))

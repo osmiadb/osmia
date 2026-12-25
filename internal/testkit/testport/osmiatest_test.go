@@ -4,6 +4,7 @@ package testport
 
 import (
 	"bufio"
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -718,6 +719,82 @@ func TestStallWaitsWhileTheFaultIsOn(t *testing.T) {
 		if !isDone(done) {
 			t.Error("a stall waited after the control connection ended")
 		}
+	})
+}
+
+func TestStallContextUnblocksOnCancel(t *testing.T) {
+	keepState(t)
+	useNames(t, map[string]PortKind{"open": PortDiskFault})
+	mu.Lock()
+	before := released
+	mu.Unlock()
+	setReleased(false)
+	t.Cleanup(func() { setReleased(before) })
+	synctest.Test(t, func(t *testing.T) {
+		isDone := func(done chan struct{}) bool {
+			select {
+			case <-done:
+				return true
+			default:
+				return false
+			}
+		}
+
+		// Fault off returns immediately and does not increment stalled.
+		offDone := make(chan struct{})
+		go func() {
+			StallContext(t.Context(), Disk, "open")
+			close(offDone)
+		}()
+		synctest.Wait()
+		if !isDone(offDone) {
+			t.Fatal("StallContext waited while its fault was off")
+		}
+		if n := Stalled(Disk, "open"); n != 0 {
+			t.Fatalf("Stalled with fault off = %d, want 0", n)
+		}
+
+		SetFault(Disk, "open", true)
+
+		// Fault on waits until ctx is canceled even while the fault stays on,
+		// and Stalled returns to 0 once canceled.
+		ctx, cancel := context.WithCancel(t.Context())
+		onDone := make(chan struct{})
+		go func() {
+			StallContext(ctx, Disk, "open")
+			close(onDone)
+		}()
+		synctest.Wait()
+		if isDone(onDone) {
+			t.Fatal("StallContext returned while its fault was on and ctx was active")
+		}
+		if n := Stalled(Disk, "open"); n != 1 {
+			t.Fatalf("Stalled while waiting in StallContext = %d, want 1", n)
+		}
+		cancel()
+		synctest.Wait()
+		if !isDone(onDone) {
+			t.Fatal("StallContext did not unblock after ctx was canceled")
+		}
+		if n := Stalled(Disk, "open"); n != 0 {
+			t.Fatalf("Stalled after ctx cancel = %d, want 0", n)
+		}
+
+		// Already-canceled ctx with fault on returns immediately without stalling.
+		canceledDone := make(chan struct{})
+		go func() {
+			StallContext(ctx, Disk, "open")
+			close(canceledDone)
+		}()
+		synctest.Wait()
+		if !isDone(canceledDone) {
+			t.Fatal("StallContext waited with an already-canceled ctx")
+		}
+		if n := Stalled(Disk, "open"); n != 0 {
+			t.Fatalf("Stalled with already-canceled ctx = %d, want 0", n)
+		}
+
+		SetFault(Disk, "open", false)
 	})
 }
 

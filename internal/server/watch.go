@@ -30,8 +30,9 @@ var errStopsWatch = dberr.New(reasons.LeaderUnavailable, "the server is stopping
 // path. Watch emits no x-osmia-catalog-version header and runs unimpeded
 // during DISK_FULL.
 func (s *databaseService) Watch(ctx context.Context, req *osmiav1.WatchRequest, stream osmiav1connect.DatabaseServiceWatchServerStream) error {
-	if req.GetTag() != "" {
-		return unbuilt("tag", "WatchRequest")
+	tag, err := parseRequestTag(req.GetTag(), "WatchRequest")
+	if err != nil {
+		return err
 	}
 	fence, err := fenceDigest(req.GetFenceToken(), req.GetTenant(), "WatchRequest")
 	if err != nil {
@@ -49,6 +50,7 @@ func (s *databaseService) Watch(ctx context.Context, req *osmiav1.WatchRequest, 
 	if err != nil {
 		return err
 	}
+	ctx = queryprocessor.WithRequestTag(ctx, tag)
 	tn, lpOpt, err := s.resolveTenantWithScope(ctx, l, req.GetTenant(), "WatchRequest")
 	if err != nil {
 		return err

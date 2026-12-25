@@ -191,12 +191,6 @@ func TestWatchLifecycleAndValidationDualEntryPoints(t *testing.T) {
 			wantError(t, "malformed after_watermark", badWM, connect.CodeInvalidArgument, "INVALID_VALUE", nil)
 			wrongPart := watchOutcome(t, cl, &osmiav1.WatchRequest{Tenant: tenantKey("t1"), Sql: "SELECT id FROM t_items", AfterWatermark: qRes.GetWatermark()})
 			wantError(t, "wrong-partition after_watermark", wrongPart, connect.CodeInvalidArgument, "INVALID_VALUE", nil)
-
-			// 8. Non-empty tag remains UNIMPLEMENTED without reason.
-			tagOut := watchOutcome(t, cl, &osmiav1.WatchRequest{Sql: "SELECT id FROM items", Tag: "w1"})
-			if tagOut.code != connect.CodeUnimplemented || tagOut.reason != "" {
-				t.Fatalf("Watch(tag=w1) = %s, want UNIMPLEMENTED with no reason", tagOut)
-			}
 		},
 	})
 }

@@ -25,10 +25,11 @@ import (
 )
 
 type spyStatsRecorder struct {
-	mu            sync.Mutex
-	samples       []StatementSample
-	tenantQueries []TenantQuerySample
-	tenantTxs     []TenantTxSample
+	mu                sync.Mutex
+	samples           []StatementSample
+	tenantQueries     []TenantQuerySample
+	tenantTxs         []TenantTxSample
+	watchPhase1Tenant []WatchPhase1TenantSample
 }
 
 func (s *spyStatsRecorder) RecordStatement(sample StatementSample) {
@@ -49,6 +50,12 @@ func (s *spyStatsRecorder) RecordTenantTx(sample TenantTxSample) {
 	s.mu.Unlock()
 }
 
+func (s *spyStatsRecorder) RecordWatchPhase1Tenant(sample WatchPhase1TenantSample) {
+	s.mu.Lock()
+	s.watchPhase1Tenant = append(s.watchPhase1Tenant, sample)
+	s.mu.Unlock()
+}
+
 func (s *spyStatsRecorder) all() []StatementSample {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -65,6 +72,12 @@ func (s *spyStatsRecorder) allTenantTxs() []TenantTxSample {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]TenantTxSample(nil), s.tenantTxs...)
+}
+
+func (s *spyStatsRecorder) allWatchPhase1Tenants() []WatchPhase1TenantSample {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]WatchPhase1TenantSample(nil), s.watchPhase1Tenant...)
 }
 
 type discardStatsRows struct{}
@@ -200,6 +213,7 @@ func (s *spyStatsRecorder) reset() {
 	s.samples = nil
 	s.tenantQueries = nil
 	s.tenantTxs = nil
+	s.watchPhase1Tenant = nil
 	s.mu.Unlock()
 }
 

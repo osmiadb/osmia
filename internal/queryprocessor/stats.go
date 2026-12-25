@@ -38,6 +38,7 @@ type StatsRecorder interface {
 	RecordStatement(sample StatementSample)
 	RecordTenantQuery(sample TenantQuerySample)
 	RecordTenantTx(sample TenantTxSample)
+	RecordWatchPhase1Tenant(sample WatchPhase1TenantSample)
 }
 
 // StatementSample holds the metrics of one executed SQL statement recorded for
@@ -66,6 +67,16 @@ type StatementSample struct {
 // TenantQuerySample holds the tenant_stats delta of one completed read-only
 // Query execution.
 type TenantQuerySample struct {
+	Origin          SnapshotOrigin
+	Tenant          keyspace.Tenant
+	PeriodStart     ids.StatsPeriodStart
+	ExecutionTimeUs uint64
+	ScanBytes       uint64
+}
+
+// WatchPhase1TenantSample holds the tenant_stats delta of one completed Watch
+// Phase 1 snapshot evaluation (excluding query_count and Phase 2 wait time).
+type WatchPhase1TenantSample struct {
 	Origin          SnapshotOrigin
 	Tenant          keyspace.Tenant
 	PeriodStart     ids.StatsPeriodStart
@@ -145,6 +156,23 @@ func (s stmtStats) recordTenantQuery(origin SnapshotOrigin, tn tenant.Key, snapT
 		scan = st.ScannedBytes()
 	}
 	s.rec.RecordTenantQuery(TenantQuerySample{
+		Origin:          origin,
+		Tenant:          statsTenantOf(tn),
+		PeriodStart:     statsPeriodOf(snapTaken.Add(elapsed)),
+		ExecutionTimeUs: uint64(max(0, elapsed.Microseconds())),
+		ScanBytes:       scan,
+	})
+}
+
+func (s stmtStats) recordWatchPhase1Tenant(origin SnapshotOrigin, tn tenant.Key, snapTaken time.Time, elapsed time.Duration, st *account.Statement) {
+	if s.rec == nil {
+		return
+	}
+	var scan uint64
+	if st != nil {
+		scan = st.ScannedBytes()
+	}
+	s.rec.RecordWatchPhase1Tenant(WatchPhase1TenantSample{
 		Origin:          origin,
 		Tenant:          statsTenantOf(tn),
 		PeriodStart:     statsPeriodOf(snapTaken.Add(elapsed)),

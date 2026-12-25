@@ -221,9 +221,10 @@ func (t *task) schedule(at time.Time) {
 
 // Close starts no more steps of the task, cancels the context of its steps,
 // waits for the step in flight, and removes the task from the executor. It
-// returns the error of a step that ended while it waited. A step of the
-// task must not call it, because Close would wait for that step. Close of a
-// closed task returns nil.
+// does not wait for a failure function that is already running; Executor.Close
+// waits for it. It returns the error of a step that ended while it waited. A
+// step of the task must not call it, because Close would wait for that step.
+// Close of a closed task returns nil.
 func (t *Task) Close() error {
 	e := t.t.e
 	e.mu.Lock()
@@ -340,8 +341,9 @@ func (e *Executor) beginReportLocked(t *task) {
 }
 
 // report calls the failure function of t with err, after a step of t
-// failed. The executor and the owner of t are not quiet or closed until the
-// call returned.
+// failed. The executor is not quiet until the call returns. Executor.Close
+// waits for it, and Group.Close waits for it when t belongs to a group.
+// Task.Close does not wait for it.
 func (e *Executor) report(t *task, err error) {
 	t.failed(err)
 	e.mu.Lock()

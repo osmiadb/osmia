@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -344,4 +345,69 @@ func TestExecutorCloseWaitsForTheFailureFunctionOfASingleTask(t *testing.T) {
 			t.Errorf("the failure function got %v, want one %v", reports, broken)
 		}
 	})
+}
+
+// Close of a group removes its waiting tasks in a deterministic order so
+// surviving tasks with equal deadlines run in the same order across runs.
+func TestGroupCloseRetiresInDeterministicOrder(t *testing.T) {
+	const pairs = 6
+	wantNames := make([]string, pairs)
+	for i := range pairs {
+		wantNames[i] = fmt.Sprintf("s%d", i)
+	}
+	var want []string
+	for iter := range 200 {
+		v := frozen()
+		ex := background.New(background.Options{Clock: v, Stepped: true})
+		g := ex.NewGroup()
+		at := v.Now().Add(10 * time.Second)
+		armOnce := func() background.Step {
+			p := &probe{next: func(run int64) (background.Next, error) {
+				if run == 1 {
+					return background.Next{At: at}, nil
+				}
+				return background.Next{}, nil
+			}}
+			return p.step
+		}
+		singles := make([]*background.Task, pairs)
+		for i := range pairs {
+			m := g.Register(fmt.Sprintf("g%d", i), background.Maintenance, armOnce(), noFailure(t))
+			s := ex.Register(wantNames[i], background.Maintenance, armOnce(), noFailure(t))
+			singles[i] = s
+			m.Wake()
+			s.Wake()
+		}
+		ex.RunUntilQuiet()
+		if err := g.Close(); err != nil {
+			t.Fatalf("iteration %d: close the group: %v", iter, err)
+		}
+		if _, err := v.Advance(10 * time.Second); err != nil {
+			t.Fatalf("iteration %d: advance the clock: %v", iter, err)
+		}
+		var order []string
+		for {
+			name, ok := ex.Step()
+			if !ok {
+				break
+			}
+			order = append(order, name)
+		}
+		for _, s := range singles {
+			closeTask(t, s)
+		}
+		if err := ex.Close(); err != nil {
+			t.Fatalf("iteration %d: close the executor: %v", iter, err)
+		}
+		if !slices.Equal(slices.Sorted(slices.Values(order)), wantNames) {
+			t.Fatalf("iteration %d: Step ran %v, want tasks %v", iter, order, wantNames)
+		}
+		if iter == 0 {
+			want = order
+			continue
+		}
+		if !slices.Equal(order, want) {
+			t.Fatalf("iteration %d: Step ran %v, want %v from iteration 0", iter, order, want)
+		}
+	}
 }

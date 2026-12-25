@@ -45,9 +45,11 @@
 // is not quiet until that function returned. A step that can try again
 // handles its error itself, and returns when to try. Task.Close
 // starts no more steps, cancels the context of the steps, waits for the step
-// in flight, and removes the task. It returns the error of a step that ended
-// while it waited, because the cancel can make the step fail. The owner
-// closes its tasks in the order that it needs; the executor knows no order.
+// in flight, and removes the task. It does not wait for a failure function
+// that is already running; Executor.Close waits for it. It returns the error
+// of a step that ended while it waited, because the cancel can make the step
+// fail. The owner closes its tasks in the order that it needs; the executor
+// knows no order.
 //
 // An owner whose tasks come and go while it runs, such as one for each object
 // of the catalog, registers them with Group.Register. Member.Retire ends one
@@ -189,9 +191,9 @@ type Executor struct {
 	pick    func(ready []string) int
 
 	mu sync.Mutex
-	// cond is broadcast when a step ends, a task closes, a class resumes, or
-	// the timer stops: when a wait for quiet, for a pause, or for a close
-	// can end.
+	// cond is broadcast when a step ends, a failure function ends, a task
+	// closes, a class resumes, or the timer stops: when a wait for quiet, for
+	// a pause, or for a close can end.
 	cond   sync.Cond
 	closed bool
 	// tasks and stages are the registered tasks and stages. Each knows its

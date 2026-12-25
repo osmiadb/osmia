@@ -1,9 +1,12 @@
 package background
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 )
 
 // Group is a set of tasks that come and go while their owner runs, such as
@@ -11,16 +14,20 @@ import (
 // concurrent use.
 //
 // The owner ends one task with Member.Retire, which does not wait, and every
-// task with Close, which waits for the last steps of all of them. So the end
-// of one task holds no caller that a step of the task can wait for.
+// task with Close, which waits for the last steps and running failure
+// functions of all of them. So the end of one task holds no caller that a step
+// of the task can wait for.
 type Group struct {
 	e *Executor
 
 	// The fields below are guarded by the lock of the executor.
 	//
 	// members holds the tasks of the group in the executor: the registered
-	// ones, and the retired ones whose last step runs.
-	members map[*task]struct{}
+	// ones, and the retired ones whose last step runs, mapped to their
+	// registration sequence number.
+	members map[*task]uint64
+	// nextSeq is the sequence number assigned to the next registered task.
+	nextSeq uint64
 	// reporting is the number of the failed steps of the group whose failure
 	// function runs.
 	reporting int
@@ -39,7 +46,7 @@ type Member struct {
 
 // NewGroup returns a group with no task.
 func (e *Executor) NewGroup() *Group {
-	return &Group{e: e, members: map[*task]struct{}{}}
+	return &Group{e: e, members: map[*task]uint64{}}
 }
 
 // Register registers a task of the group, as Executor.Register does. It
@@ -76,7 +83,13 @@ func (g *Group) Close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	g.closing = true
-	for t := range g.members {
+	// Retire in registration order so removing waiting tasks from the
+	// executor heap leaves surviving tasks with equal deadlines in a
+	// deterministic order.
+	tasks := slices.SortedFunc(maps.Keys(g.members), func(a, b *task) int {
+		return cmp.Compare(g.members[a], g.members[b])
+	})
+	for _, t := range tasks {
 		g.retireLocked(t)
 	}
 	for len(g.members) > 0 || g.reporting > 0 {
@@ -95,7 +108,8 @@ func (g *Group) addLocked(t *task) {
 		// Precondition: callers register tasks only before closing the group.
 		panic(fmt.Sprintf("register the background task %q: its group is closed", t.name))
 	}
-	g.members[t] = struct{}{}
+	g.nextSeq++
+	g.members[t] = g.nextSeq
 }
 
 // retireLocked is Retire of the task t of g. The caller holds the lock of

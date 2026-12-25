@@ -667,6 +667,55 @@ func TestAPutKeepsThePartOfTheCacheInThePoolOfTheNode(t *testing.T) {
 	}
 }
 
+// TestThePoolKeepsTheNewestItemOverThePart opens enough Accounts that a
+// single item is larger than the part of the cache, fills the pool with
+// another owner, and checks that the cache keeps its newest item even when
+// every entry counts as applied.
+func TestThePoolKeepsTheNewestItemOverThePart(t *testing.T) {
+	const extra = 197
+	pool := memlimit.NewBudget(64 << 20).Caches()
+	c := New(0, 1<<30)
+	c.Share(pool, pool.Account(), everyLSN)
+	for range extra {
+		pool.Account()
+	}
+	pool.Account().Add(pool.Limit())
+	part := pool.Limit() / (extra + 2)
+	value := bytes.Repeat([]byte{1}, 64<<10)
+	c.PutPoint([]byte("k1"), value, 1)
+	c.PutPoint([]byte("k2"), value, 2)
+	if len(c.items) != 1 || c.head == nil || c.head.size <= part || c.head.lsn != 2 || c.Floor(false) != 1 {
+		t.Fatalf("the cache holds %d items (head present=%t, floor %d, part %d), want only the newest item (lsn 2, larger than part) and floor 1",
+			len(c.items), c.head != nil, c.Floor(false), part)
+	}
+}
+
+// TestCacheKeepsMaxBytesForUnappliedItems fills the pool with another owner
+// and puts items whose entries are not applied past maxBytes. The cache
+// still drops the least recently used items to stay within maxBytes, while
+// keeping the unapplied items that fit within maxBytes.
+func TestCacheKeepsMaxBytesForUnappliedItems(t *testing.T) {
+	const extra = 197
+	pool := memlimit.NewBudget(64 << 20).Caches()
+	value := bytes.Repeat([]byte{1}, 64<<10)
+	key := []byte("k001")
+	sz := (&Item{id: PointID(key), key: key, value: opt.Some(value)}).sizeOf()
+	maxBytes := 3 * sz
+	c := New(0, maxBytes)
+	c.Share(pool, pool.Account(), func(logentry.LSN) bool { return false })
+	for range extra {
+		pool.Account()
+	}
+	pool.Account().Add(pool.Limit())
+	for i := range 5 {
+		c.PutPoint(fmt.Appendf(nil, "k%03d", i+1), value, logentry.LSN(i+1))
+	}
+	if c.Bytes() > maxBytes || len(c.items) != 3 || c.Floor(false) != 2 {
+		t.Fatalf("with unapplied items, the cache holds %d items and %d bytes (floor %d), want 3 items, at most %d bytes, and floor 2",
+			len(c.items), c.Bytes(), c.Floor(false), maxBytes)
+	}
+}
+
 // TestThePoolTakesNoItemThatTheShardHasNotApplied fills the pool with
 // another owner, and puts items over the part of a Cache while the State
 // Machine applied only the first entries. The Cache lets go of the items of

@@ -21,7 +21,7 @@ func TestNoBudgetHasNoLimit(t *testing.T) {
 		a.Set(2)
 		a.Close()
 		b.Reservation().Add(1)
-		if b.Reserved() != 0 || b.Caches().Used() != 0 || b.Caches().Over() {
+		if b.Reserved() != 0 || b.Caches().Used() != 0 || b.Caches().OverPart(1) {
 			t.Fatal("no budget counts bytes")
 		}
 	}
@@ -71,17 +71,33 @@ func TestAReservationTakesFromEachPoolInProportion(t *testing.T) {
 	c := b.Caches()
 	a1, a2 := c.Account(), c.Account()
 	a1.Set(c.Limit())
-	if c.Over() {
-		t.Fatal("a pool at its limit is over it")
+	if c.OverPart(c.Limit()) || c.Used() != c.Limit() {
+		t.Fatalf("a pool at its limit %d holds %d bytes or asks an owner to give back", c.Limit(), c.Used())
 	}
 	a2.Add(1)
-	if !c.Over() || c.Used() != c.Limit()+1 {
-		t.Fatalf("a pool with %d bytes over a limit of %d is not over it", c.Used(), c.Limit())
+	if !c.OverPart(c.Limit()) || c.Used() != c.Limit()+1 {
+		t.Fatalf("a pool with %d bytes over a limit of %d does not ask an owner over its part to give back", c.Used(), c.Limit())
 	}
 	a2.Close()
 	a2.Add(5)
-	if c.Over() || c.Used() != c.Limit() {
+	if c.OverPart(c.Limit()) || c.Used() != c.Limit() {
 		t.Fatalf("the pool holds %d bytes after the close of an Account, want %d", c.Used(), c.Limit())
+	}
+}
+
+// TestOverPartWithNoOpenAccountAndBytesOverLimit checks that OverPart does
+// not divide by zero when Account.Close decrements open before subtracting
+// bytes, so open is 0 while Used is still over Limit.
+func TestOverPartWithNoOpenAccountAndBytesOverLimit(t *testing.T) {
+	c := NewBudget(64 << 20).Caches()
+	limit := c.Limit()
+	c.used.bytes.Store(limit + 1)
+	if c.used.open.Load() != 0 {
+		t.Fatalf("open = %d, want 0", c.used.open.Load())
+	}
+	if c.OverPart(limit) || !c.OverPart(limit+1) {
+		t.Fatalf("with open 0 and Used %d over Limit %d, OverPart(limit) = %t and OverPart(limit+1) = %t, want false and true",
+			c.Used(), limit, c.OverPart(limit), c.OverPart(limit+1))
 	}
 }
 

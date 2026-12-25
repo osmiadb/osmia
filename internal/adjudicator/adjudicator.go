@@ -44,11 +44,14 @@
 // node never makes it drop an entry. Only its own budget does. The caches
 // of the bitmap chunks, of the state of the Streams, and of the schedulers of
 // the Consumers hold their memory in the pool of the caches of the node. While
-// the pool is over its limit, each lets go of what it holds over an equal part
-// of the pool when it adds an entry. So what the other shards hold, also the
-// idle ones, never empties the caches of a shard. The caches of the bitmap
-// chunks and of the state of the Streams keep the entries that the State
-// Machine has not applied, so the pool never makes a commit wait for a sync.
+// the pool is over its limit, each checks its equal part when it adds an
+// entry. Schedulers within their part keep their members. Over its part, a
+// bitmap or Stream cache drops its least recently used entries down to its
+// part or its newest entry, while the schedulers drop the members of whole
+// Consumers for the rest of the term, possibly to zero bytes. The caches of
+// the bitmap chunks and of the state of the Streams keep the entries that the
+// State Machine has not applied, so the pool never makes a commit wait for a
+// sync.
 //
 // The Adjudicator also maintains a bounded per-shard deterministic LRU cache
 // (32 MiB) of 4,096-bit forward bitmap index chunks so concurrent transactions

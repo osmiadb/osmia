@@ -170,11 +170,6 @@ func (c *Class) Used() int64 {
 	return c.used.bytes.Load()
 }
 
-// Over reports whether the Accounts of c hold more than its limit.
-func (c *Class) Over() bool {
-	return c != nil && c.Used() > c.Limit()
-}
-
 // OverPart reports whether an owner that holds held bytes of c has to give
 // some of them back: c is over its limit, and held is more than the part of
 // the owner, which is the limit divided by the number of the open Accounts
@@ -182,11 +177,13 @@ func (c *Class) Over() bool {
 // nothing take from no other owner. The parts together are the limit. So
 // while the limit and the number of open Accounts stay the same, owners that
 // give back what they hold over their parts when they add bytes pass the
-// limit by at most that limit once more, however many they are. When the
-// limit falls, or when another Account opens, an owner that adds no bytes
-// keeps what it held. If Accounts open one after another while owners fill
-// them, the earlier ones keep more (up to 4.0 times the limit in a model
-// with 30 owners), so the Accounts of a node must open before it serves.
+// limit by at most that limit once more, however many they are. What an
+// owner cannot give back comes on top: entries not yet applied, and the
+// newest entry per cache. When the limit falls, or when another Account opens,
+// an owner that adds no bytes keeps what it held. If Accounts open one after
+// another while owners fill them, the earlier ones keep more (up to 4.0 times
+// the limit in a model with 30 owners), so the Accounts of a node must open
+// before it serves.
 func (c *Class) OverPart(held int64) bool {
 	if c == nil {
 		return false

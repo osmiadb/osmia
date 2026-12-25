@@ -517,10 +517,12 @@ func (cs *consumers) fit(active *consumerSched) {
 	}
 }
 
-// fits reports whether the schedulers are within their bound, and within
-// their part of the pool of the caches of the node or the pool within its
-// limit. A Consumer whose members fit dropped walks the KV Store for the rest
-// of the term, so the bytes of other shards alone never make fit drop them.
+// fits reports whether the schedulers are within their bound, and either
+// within their part of the pool of the caches of the node or the pool is
+// within its limit. Schedulers within their part keep their members.
+// Schedulers over their part while the pool is over its limit drop the
+// members of whole Consumers for the rest of the term, which can take their
+// bytes to zero.
 func (cs *consumers) fits() bool {
 	return cs.bytes <= cs.maxBytes && !cs.pool.OverPart(cs.bytes)
 }

@@ -167,11 +167,8 @@ func New(floor logentry.LSN, maxBytes int64) *Cache {
 // of the node, from now on, and makes each put let go of the least recently
 // used items while the pool is over its limit, down to the part of c in the
 // pool, to the item that it puts, or to an item whose LSN applied does not
-// report as applied. applied must not be nil when pool is not nil.
+// report as applied.
 func (c *Cache) Share(pool *memlimit.Class, mem *memlimit.Account, applied func(logentry.LSN) bool) {
-	if pool != nil && applied == nil {
-		panic("kvcache: applied must not be nil when pool is not nil")
-	}
 	c.shared = opt.Some(sharedPool{pool: pool, mem: mem, applied: applied})
 	mem.Set(c.bytes)
 }

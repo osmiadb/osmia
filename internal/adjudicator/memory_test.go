@@ -60,6 +60,56 @@ func TestTheBitmapCacheKeepsItsPartOfThePoolOfTheCachesOfTheNode(t *testing.T) {
 	}
 }
 
+// TestThePoolKeepsTheNewestChunkOverThePart opens enough Accounts that a
+// single chunk is larger than the part of the cache, fills the pool with
+// another owner, and checks that the cache keeps its newest chunk even when
+// every chunk counts as applied.
+func TestThePoolKeepsTheNewestChunkOverThePart(t *testing.T) {
+	const extra = 197
+	pool := memlimit.NewBudget(64 << 20).Caches()
+	c, put := pooledBitmapCache(pool, func(logentry.LSN) bool { return true })
+	for range extra {
+		pool.Account()
+	}
+	pool.Account().Add(pool.Limit())
+	part := pool.Limit() / (extra + 2)
+	put(1)
+	put(2)
+	if len(c.entries) != 1 || c.head == nil || c.head.size <= part || c.head.lsn != 2 || c.floor != 1 {
+		t.Fatalf("the cache holds %d entries (head present=%t, floor %d, part %d), want only the newest chunk (lsn 2, larger than part) and floor 1",
+			len(c.entries), c.head != nil, c.floor, part)
+	}
+}
+
+// TestBitmapCacheKeepsMaxBytesForUnappliedChunks fills the pool with another
+// owner and puts chunks whose entries are not applied past maxBytes. The
+// cache still evicts the least recently used chunks to stay within maxBytes,
+// while keeping the unapplied chunks that fit within maxBytes.
+func TestBitmapCacheKeepsMaxBytesForUnappliedChunks(t *testing.T) {
+	const extra = 197
+	pool := memlimit.NewBudget(64 << 20).Caches()
+	data := bytes.Repeat([]byte{1}, 64<<10)
+	sz := bitmapEntrySize("chunk-001", data)
+	maxBytes := 3 * sz
+	bc := newBitmapCache(0, maxBytes)
+	c := &bc
+	c.pool, c.mem, c.applied = pool, pool.Account(), func(logentry.LSN) bool { return false }
+	for range extra {
+		pool.Account()
+	}
+	pool.Account().Add(pool.Limit())
+	for i := range 5 {
+		lsn := logentry.LSN(i + 1)
+		c.mu.Lock()
+		c.putLocked(fmt.Sprintf("chunk-%03d", lsn), data, lsn)
+		c.mu.Unlock()
+	}
+	if c.bytes > maxBytes || len(c.entries) != 3 || c.floor != 2 {
+		t.Fatalf("with unapplied chunks, the cache holds %d entries and %d bytes (floor %d), want 3 entries, at most %d bytes, and floor 2",
+			len(c.entries), c.bytes, c.floor, maxBytes)
+	}
+}
+
 // TestThePoolTakesNoChunkThatTheShardHasNotApplied fills the pool with
 // another owner, and puts entries over the part of the bitmap cache while the
 // State Machine applied only the first LSNs. The cache lets go of the
@@ -329,6 +379,47 @@ func TestAnIdleShardMakesNoCommitOfAnotherShardWaitForASync(t *testing.T) {
 					clients*commits, syncs[1], waited[1], syncs[0], waited[0])
 			}
 		})
+	}
+}
+
+// TestNilWaitAppliedCountsEveryEntryAsApplied checks that when
+// Config.WaitApplied is nil, the shared caches treat every entry as applied
+// and shrink to their part when the pool of the caches of the node is full.
+func TestNilWaitAppliedCountsEveryEntryAsApplied(t *testing.T) {
+	b := memlimit.NewBudget(64 << 20)
+	pool := b.Caches()
+	a := Start(Config{
+		Journal:             newJournal(0),
+		Clock:               fixedClock{},
+		Memory:              b,
+		MaxBitmapCacheBytes: 1 << 30,
+		MaxStreamCacheBytes: 1 << 30,
+	})
+	defer a.StopWaiting()
+	other := pool.Account()
+	defer other.Close()
+	other.Add(pool.Limit())
+	// Start opens 3 pool Accounts (bitmap, stream, consumer); other is the 4th.
+	part := pool.Limit() / 4
+	data := bytes.Repeat([]byte{1}, 64<<10)
+	bmSize := bitmapEntrySize("chunk-001", data)
+	for i := range 64 {
+		lsn := logentry.LSN(i + 1)
+		a.bitmaps.mu.Lock()
+		a.bitmaps.putLocked(fmt.Sprintf("chunk-%03d", lsn), data, lsn)
+		a.bitmaps.mu.Unlock()
+	}
+	wantBM := int(part / bmSize)
+	if wantBM >= 64 || len(a.bitmaps.entries) != wantBM || a.bitmaps.floor != logentry.LSN(64-wantBM) {
+		t.Fatalf("with nil WaitApplied, bitmap cache holds %d entries (floor %d), want %d entries and floor %d",
+			len(a.bitmaps.entries), a.bitmaps.floor, wantBM, 64-wantBM)
+	}
+	for i := range 64 {
+		a.streams.cache.PutPoint(fmt.Appendf(nil, "k%03d", i+1), data, logentry.LSN(i+1))
+	}
+	if a.streams.cache.Bytes() > part || a.streams.cache.Floor(false) == 0 {
+		t.Fatalf("with nil WaitApplied, stream cache holds %d bytes (floor %d), want at most %d bytes and floor > 0",
+			a.streams.cache.Bytes(), a.streams.cache.Floor(false), part)
 	}
 }
 

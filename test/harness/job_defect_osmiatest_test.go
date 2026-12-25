@@ -349,6 +349,7 @@ func TestJobConcurrentDMLDuringHeldBackfill(t *testing.T) {
 	if !testport.Enabled {
 		t.Skip("requires -tags osmiatest")
 	}
+	NeedProcesses(t)
 	cases := []struct {
 		name      string
 		setupSQL  []string

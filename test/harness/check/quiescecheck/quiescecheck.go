@@ -35,12 +35,13 @@ const (
 	SceneJobPauseChecked      = "job_pause_quiesce_checked"
 )
 
-// SceneNames lists the OP-4 scenes tracked by quiescecheck.
+// SceneNames lists the OP-4 background pause/resume scenes required by the
+// quiesce fault suite. SceneJobPauseChecked is recorded whenever an active job
+// is checked across PAUSE BACKGROUND.
 var SceneNames = []string{
 	SceneBackgroundPaused,
 	SceneBackgroundResumed,
 	SceneBackgroundQuiesceCLI,
-	SceneJobPauseChecked,
 }
 
 // EntryOrigin classifies who initiated a committed WAL entry for OP-4 checks.

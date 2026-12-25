@@ -633,7 +633,7 @@ func TestQuiesceCheckRecordsEveryScene(t *testing.T) {
 		seen[name] = true
 	}
 
-	for _, name := range SceneNames {
+	for _, name := range append(append([]string(nil), SceneNames...), SceneJobPauseChecked) {
 		if !seen[name] {
 			t.Errorf("SceneNames entry %q was not exercised", name)
 		}

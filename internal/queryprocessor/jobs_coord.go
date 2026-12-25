@@ -125,7 +125,17 @@ type MetaDDLJob struct {
 // ListMetaDDLJobs returns all persisted DDL job records (0x06) on the Meta
 // Shard paired with their target table's current PendingDDL header, reading
 // locally applied state without opening a foreground snapshot.
-func (c *JobCoordinator) ListMetaDDLJobs(_ context.Context) (out []MetaDDLJob, retErr error) {
+func (c *JobCoordinator) ListMetaDDLJobs(_ context.Context) ([]MetaDDLJob, error) {
+	return c.listMetaDDLJobs(true)
+}
+
+// ListActiveMetaDDLJobs returns only non-terminal persisted DDL job records
+// (0x06) on the Meta Shard, skipping full decoding of finished records.
+func (c *JobCoordinator) ListActiveMetaDDLJobs(_ context.Context) ([]MetaDDLJob, error) {
+	return c.listMetaDDLJobs(false)
+}
+
+func (c *JobCoordinator) listMetaDDLJobs(includeTerminal bool) (out []MetaDDLJob, retErr error) {
 	v, err := c.meta.storage.View()
 	if err != nil {
 		return nil, snapshots.StateStopped()
@@ -136,6 +146,15 @@ func (c *JobCoordinator) ListMetaDDLJobs(_ context.Context) (out []MetaDDLJob, r
 	defer c.meta.catalogs.Release(cv)
 	cat := cv.Reader(v.Get)
 	err = v.Scan(keys.Job.Tag(), keys.Job.End(), func(_, value []byte) error {
+		if !includeTerminal {
+			sum, derr := jobfmt.DecodeJobRecordSummary(value)
+			if derr != nil {
+				return derr
+			}
+			if sum.State.IsTerminal(sum.Kind) {
+				return nil
+			}
+		}
 		rec, derr := jobfmt.DecodeJobRecord(value)
 		if derr != nil {
 			return derr
@@ -164,6 +183,27 @@ func (c *JobCoordinator) ListMetaDDLJobs(_ context.Context) (out []MetaDDLJob, r
 		return nil
 	})
 	return out, err
+}
+
+func (c *JobCoordinator) activeDDLJobSpec(jobID ids.JobID) (spec opt.Val[jobfmt.DDLJobSpec], retErr error) {
+	v, err := c.meta.storage.View()
+	if err != nil {
+		return opt.None[jobfmt.DDLJobSpec](), snapshots.StateStopped()
+	}
+	defer func() { retErr = errors.Join(retErr, v.Close()) }()
+	raw, found, err := v.Get(keyspace.JobKey(jobID))
+	if err != nil || !found {
+		return opt.None[jobfmt.DDLJobSpec](), err
+	}
+	rec, err := jobfmt.DecodeJobRecord(raw)
+	if err != nil {
+		return opt.None[jobfmt.DDLJobSpec](), err
+	}
+	ddlSpec, isDDL := rec.Spec.(jobfmt.DDLJobSpec)
+	if !isDDL || rec.State().IsTerminal(rec.Spec.Kind()) || rec.State() == jobfmt.JobStatePaused {
+		return opt.None[jobfmt.DDLJobSpec](), nil
+	}
+	return opt.Some(ddlSpec), nil
 }
 
 // ListShardPendingAddIndex returns runnable StageWriteOnly ADD INDEX tasks
@@ -803,57 +843,115 @@ type JobShardSnapshot struct {
 	LeaderNow ids.EpochMicros
 }
 
+// JobScanChunk is the maximum number of 0x06 job records scanned in one
+// retention step.
+const JobScanChunk = 1000
+
+// JobShardSnapshotChunk holds one bounded chunk of persisted 0x06 job records
+// scanned from a shard. Next is present when additional records remain at or
+// after Next.
+type JobShardSnapshotChunk struct {
+	Counts    JobShardCounts
+	Finished  []FinishedJobInfo
+	LeaderNow ids.EpochMicros
+	Next      opt.Val[ids.JobID]
+}
+
+var errJobChunkFull = errors.New("job snapshot chunk limit reached")
+
 // ReadShardJobSnapshot reads all persisted 0x06 job records on shardID from
 // locally applied state without opening a foreground snapshot, pairing them
 // with the shard leader's current wall-clock timestamp.
 func (c *JobCoordinator) ReadShardJobSnapshot(_ context.Context, shardID ids.ShardID) (JobShardSnapshot, error) {
+	chunk, err := c.readShardJobSnapshot(shardID, opt.None[ids.JobID](), opt.None[int]())
+	if err != nil {
+		return JobShardSnapshot{}, err
+	}
+	return JobShardSnapshot{
+		Counts:    chunk.Counts,
+		Finished:  chunk.Finished,
+		LeaderNow: chunk.LeaderNow,
+	}, nil
+}
+
+// ReadShardJobSnapshotChunk reads at most limit persisted 0x06 job records on
+// shardID starting at startFrom (or the beginning of keys.Job when absent),
+// returning Next when more records remain.
+func (c *JobCoordinator) ReadShardJobSnapshotChunk(_ context.Context, shardID ids.ShardID, startFrom opt.Val[ids.JobID], limit int) (JobShardSnapshotChunk, error) {
+	if limit <= 0 {
+		return JobShardSnapshotChunk{}, fmt.Errorf("job snapshot chunk limit %d must be positive", limit)
+	}
+	return c.readShardJobSnapshot(shardID, startFrom, opt.Some(limit))
+}
+
+func (c *JobCoordinator) readShardJobSnapshot(shardID ids.ShardID, startFrom opt.Val[ids.JobID], limit opt.Val[int]) (JobShardSnapshotChunk, error) {
 	p, ok := c.processorFor(shardID)
 	if !ok {
-		return JobShardSnapshot{}, dberr.New(reasons.LeaderUnavailable, "the shard leader is unavailable")
+		return JobShardSnapshotChunk{}, dberr.New(reasons.LeaderUnavailable, "the shard leader is unavailable")
 	}
 	v, err := p.storage.View()
 	if err != nil {
-		return JobShardSnapshot{}, snapshots.StateStopped()
+		return JobShardSnapshotChunk{}, snapshots.StateStopped()
 	}
-	snap := JobShardSnapshot{
+	lower := keys.Job.Tag()
+	if startID, hasStart := startFrom.Get(); hasStart {
+		lower = keyspace.JobKey(startID)
+	}
+	maxRecords, bounded := limit.Get()
+	chunk := JobShardSnapshotChunk{
 		Counts:    JobShardCounts{ShardID: shardID},
 		LeaderNow: ids.EpochMicrosOf(p.adj.LeaderTime().Truncate(time.Microsecond)),
 	}
-	scanErr := v.Scan(keys.Job.Tag(), keys.Job.End(), func(key, value []byte) error {
-		rec, derr := jobfmt.DecodeJobRecord(value)
+	read := 0
+	scanErr := v.Scan(lower, keys.Job.End(), func(key, value []byte) error {
+		if bounded && read == maxRecords {
+			nextID, derr := keyspace.DecodeJobKey(key)
+			if derr != nil {
+				return derr
+			}
+			chunk.Next = opt.Some(nextID)
+			return errJobChunkFull
+		}
+		read++
+		sum, derr := jobfmt.DecodeJobRecordSummary(value)
 		if derr != nil {
 			return derr
 		}
 		sz := int64(len(key) + len(value))
-		snap.Counts.RecordBytes += uint64(sz)
-		switch rec.State() {
+		chunk.Counts.RecordBytes += uint64(sz)
+		switch sum.State {
 		case jobfmt.JobStateRunning:
-			snap.Counts.Running++
+			chunk.Counts.Running++
 		case jobfmt.JobStatePaused:
-			snap.Counts.Paused++
+			chunk.Counts.Paused++
 		case jobfmt.JobStateSucceeded:
-			snap.Counts.Succeeded++
+			chunk.Counts.Succeeded++
 		case jobfmt.JobStateFailed:
-			snap.Counts.Failed++
+			chunk.Counts.Failed++
 		case jobfmt.JobStateKilled:
-			snap.Counts.Killed++
+			chunk.Counts.Killed++
 		}
-		if fin, isFinished := finishedAtOf(rec); isFinished {
-			snap.Finished = append(snap.Finished, FinishedJobInfo{
-				ID:         rec.ID,
-				FinishedAt: fin,
-				Bytes:      sz,
-			})
+		if sum.State.IsTerminal(sum.Kind) {
+			if fin, hasFin := sum.FinishedAt.Get(); hasFin {
+				chunk.Finished = append(chunk.Finished, FinishedJobInfo{
+					ID:         sum.ID,
+					FinishedAt: fin,
+					Bytes:      sz,
+				})
+			}
 		}
 		return nil
 	})
+	if errors.Is(scanErr, errJobChunkFull) {
+		scanErr = nil
+	}
 	if cerr := v.Close(); cerr != nil {
-		return JobShardSnapshot{}, errors.Join(scanErr, cerr)
+		return JobShardSnapshotChunk{}, errors.Join(scanErr, cerr)
 	}
 	if scanErr != nil {
-		return JobShardSnapshot{}, scanErr
+		return JobShardSnapshotChunk{}, scanErr
 	}
-	return snap, nil
+	return chunk, nil
 }
 
 func finishedAtOf(rec jobfmt.JobRecord) (ids.EpochMicros, bool) {

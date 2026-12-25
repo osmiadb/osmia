@@ -1,6 +1,7 @@
 package sysview
 
 import (
+	"errors"
 	"fmt"
 	"uuid"
 
@@ -14,11 +15,14 @@ import (
 )
 
 // readJobs reads system.jobs: one row per persisted job record (0x06) visible
-// in the Query's mode. Mode 1 reads only the target Tenant Shard and includes
-// only jobs matching c.Tenant. Mode 2 reads Meta and Global shards (zero Tenant
-// Shard fan-out) and includes only non-tenant jobs (tenant IS NULL). Mode 3
-// reads Meta, Global, and all Tenant Shards.
+// in the Query's mode. Mode 1 reads the target Tenant Shard; DDLJobSpec has no
+// tenant so it returns false in Mode 1. Mode 2 reads Meta and Global shards
+// (zero Tenant Shard fan-out) and includes DDLJobSpec rows. Mode 3 reads Meta,
+// Global, and all Tenant Shards.
 func readJobs(c *Context, yield func(row systemviews.JobsRow[types.Value]) error) error {
+	if c.SystemJobsLookup == nil {
+		return errors.New("system.jobs reads the job records of the shards for the query mode, and the read has no reader of them")
+	}
 	visit := func(key, value []byte) error {
 		if err := c.Acct.Pass(len(key) + len(value)); err != nil {
 			return err
@@ -27,7 +31,11 @@ func readJobs(c *Context, yield func(row systemviews.JobsRow[types.Value]) error
 		if err != nil {
 			return err
 		}
-		if !jobMatchesMode(rec.Spec, c.Mode) {
+		match, err := jobMatchesMode(rec.Spec, c.Mode)
+		if err != nil {
+			return fmt.Errorf("job %s: %w", rec.ID, err)
+		}
+		if !match {
 			return nil
 		}
 		row, err := projectJobRow(rec)
@@ -37,20 +45,19 @@ func readJobs(c *Context, yield func(row systemviews.JobsRow[types.Value]) error
 		return yield(row)
 	}
 	lower, upper := keys.Job.Tag(), keys.Job.End()
-	if c.SystemJobsLookup != nil {
-		return c.SystemJobsLookup(c.Mode, lower, upper, func(_ ids.ShardID, key, value []byte) error {
-			return visit(key, value)
-		})
-	}
-	return c.Look(lower, upper, visit)
+	return c.SystemJobsLookup(c.Mode, lower, upper, func(_ ids.ShardID, key, value []byte) error {
+		return visit(key, value)
+	})
 }
 
-func jobMatchesMode(spec jobfmt.JobSpec, mode catalog.QueryMode) bool {
+func jobMatchesMode(spec jobfmt.JobSpec, mode catalog.QueryMode) (bool, error) {
 	switch spec.(type) {
 	case jobfmt.DDLJobSpec:
-		return mode == catalog.ModeNoTenant || mode == catalog.ModeCrossTenant
+		return mode == catalog.ModeNoTenant || mode == catalog.ModeCrossTenant, nil
+	case nil:
+		return false, errors.New("nil job spec")
 	default:
-		return false
+		return false, fmt.Errorf("unsupported job spec %T", spec)
 	}
 }
 

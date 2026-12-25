@@ -26,14 +26,17 @@ const (
 	// deleted in a single retention transaction.
 	DefaultRetentionMaxDelete = 1024
 
-	retentionMinWait = time.Second
-	retentionMaxWait = time.Hour
+	retentionMinWait        = time.Second
+	retentionMaxWait        = time.Hour
+	retentionErrBackoffBase = retryInterval
+	retentionErrBackoffMax  = time.Minute
 )
 
 type retentionPolicy struct {
 	maxAge    time.Duration
 	maxBytes  int64
 	maxDelete int
+	scanChunk int
 }
 
 func defaultRetentionPolicy() retentionPolicy {
@@ -41,6 +44,7 @@ func defaultRetentionPolicy() retentionPolicy {
 		maxAge:    DefaultRetentionMaxAge,
 		maxBytes:  DefaultRetentionMaxBytes,
 		maxDelete: DefaultRetentionMaxDelete,
+		scanChunk: queryprocessor.JobScanChunk,
 	}
 }
 
@@ -101,6 +105,14 @@ func PlanRetention(finished []queryprocessor.FinishedJobInfo, leaderNow ids.Epoc
 	}
 }
 
+type retentionScan struct {
+	gen       uint64
+	cursor    opt.Val[ids.JobID]
+	counts    queryprocessor.JobShardCounts
+	finished  []queryprocessor.FinishedJobInfo
+	leaderNow ids.EpochMicros
+}
+
 type retentionWorker struct {
 	shardID  ids.ShardID
 	task     atomic.Pointer[background.Task]
@@ -110,6 +122,8 @@ type retentionWorker struct {
 	metricsValid bool
 	cachedGen    uint64
 	metrics      queryprocessor.JobShardCounts
+	scan         opt.Val[retentionScan]
+	errStreak    int
 }
 
 func newRetentionWorker(shardID ids.ShardID) *retentionWorker {
@@ -127,6 +141,45 @@ func (rw *retentionWorker) clearMetrics() {
 	rw.mu.Lock()
 	rw.metricsValid = false
 	rw.metrics = queryprocessor.JobShardCounts{}
+	rw.scan = opt.None[retentionScan]()
+	rw.errStreak = 0
+	rw.mu.Unlock()
+}
+
+func (rw *retentionWorker) clearScan() {
+	rw.mu.Lock()
+	rw.scan = opt.None[retentionScan]()
+	rw.mu.Unlock()
+}
+
+func (rw *retentionWorker) takeScan() (retentionScan, bool) {
+	rw.mu.Lock()
+	defer rw.mu.Unlock()
+	cur, ok := rw.scan.Get()
+	rw.scan = opt.None[retentionScan]()
+	return cur, ok
+}
+
+func (rw *retentionWorker) storeScan(s retentionScan) {
+	rw.mu.Lock()
+	rw.scan = opt.Some(s)
+	rw.mu.Unlock()
+}
+
+func (rw *retentionWorker) recordError() time.Duration {
+	rw.mu.Lock()
+	defer rw.mu.Unlock()
+	rw.errStreak++
+	delay := retentionErrBackoffBase
+	for i := 1; i < rw.errStreak && delay < retentionErrBackoffMax; i++ {
+		delay *= 2
+	}
+	return min(delay, retentionErrBackoffMax)
+}
+
+func (rw *retentionWorker) resetErrors() {
+	rw.mu.Lock()
+	rw.errStreak = 0
 	rw.mu.Unlock()
 }
 
@@ -167,6 +220,15 @@ func (r *Runner) isLeading(cfg *Config, shardID ids.ShardID) bool {
 	return cfg.ShardLeading(shardID)
 }
 
+func (r *Runner) retentionError(ctx context.Context, cfg *Config, rw *retentionWorker, err error) background.Next {
+	if isLeaderLost(err) {
+		rw.clearMetrics()
+		return background.Next{}
+	}
+	cfg.ReportRetentionError(ctx, rw.shardID, err)
+	return background.Next{After: rw.recordError()}
+}
+
 func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (background.Next, error) {
 	cfg := r.cfg.Load()
 	if cfg == nil || !r.isLeading(cfg, rw.shardID) {
@@ -175,49 +237,65 @@ func (r *Runner) retentionStep(ctx context.Context, rw *retentionWorker) (backgr
 	}
 	paused, err := cfg.IsBackgroundPaused(ctx)
 	if err != nil {
-		if isLeaderLost(err) {
-			rw.clearMetrics()
-			return background.Next{}, nil
-		}
-		return background.Next{After: retryInterval}, nil
+		rw.clearScan()
+		return r.retentionError(ctx, cfg, rw, err), nil
 	}
 	if paused {
+		rw.clearScan()
+		rw.resetErrors()
 		return background.Next{}, nil
 	}
-	gen := rw.dirtyGen.Load()
-	snap, err := cfg.ReadShardJobSnapshot(ctx, rw.shardID)
-	if err != nil {
-		if isLeaderLost(err) {
-			rw.clearMetrics()
-			return background.Next{}, nil
+	cur, hasScan := rw.takeScan()
+	if !hasScan {
+		cur = retentionScan{
+			gen:    rw.dirtyGen.Load(),
+			counts: queryprocessor.JobShardCounts{ShardID: rw.shardID},
 		}
-		return background.Next{After: retryInterval}, nil
 	}
-	rw.storeMetrics(gen, snap.Counts)
+	chunk, err := cfg.ReadShardJobSnapshotChunk(ctx, rw.shardID, cur.cursor, r.policy.scanChunk)
+	if err != nil {
+		return r.retentionError(ctx, cfg, rw, err), nil
+	}
+	cur.counts.Running += chunk.Counts.Running
+	cur.counts.Paused += chunk.Counts.Paused
+	cur.counts.Succeeded += chunk.Counts.Succeeded
+	cur.counts.Failed += chunk.Counts.Failed
+	cur.counts.Killed += chunk.Counts.Killed
+	cur.counts.RecordBytes += chunk.Counts.RecordBytes
+	cur.finished = append(cur.finished, chunk.Finished...)
+	cur.leaderNow = chunk.LeaderNow
+	if nextID, more := chunk.Next.Get(); more {
+		cur.cursor = opt.Some(nextID)
+		rw.storeScan(cur)
+		return background.Next{More: true}, nil
+	}
+	rw.storeMetrics(cur.gen, cur.counts)
 
-	plan := PlanRetention(snap.Finished, snap.LeaderNow, r.policy.maxAge, r.policy.maxBytes, r.policy.maxDelete)
+	plan := PlanRetention(cur.finished, cur.leaderNow, r.policy.maxAge, r.policy.maxBytes, r.policy.maxDelete)
 	if len(plan.Evict) > 0 {
 		deleted, bgOff, derr := cfg.DeleteShardJobs(ctx, rw.shardID, plan.Evict)
 		if derr != nil {
 			rw.dirtyGen.Add(1)
-			if isLeaderLost(derr) {
-				rw.clearMetrics()
-				return background.Next{}, nil
-			}
-			return background.Next{After: retryInterval}, nil
+			return r.retentionError(ctx, cfg, rw, derr), nil
 		}
 		if bgOff {
+			rw.resetErrors()
 			return background.Next{}, nil
 		}
+		rw.resetErrors()
 		if deleted > 0 {
 			rw.dirtyGen.Add(1)
 			return background.Next{More: true}, nil
 		}
-		if plan.More {
+		if plan.More || rw.dirtyGen.Load() != cur.gen {
 			return background.Next{More: true}, nil
 		}
 	}
-	return nextRetentionWait(plan, snap.LeaderNow, r.policy.maxAge), nil
+	rw.resetErrors()
+	if rw.dirtyGen.Load() != cur.gen {
+		return background.Next{More: true}, nil
+	}
+	return nextRetentionWait(plan, cur.leaderNow, r.policy.maxAge), nil
 }
 
 func nextRetentionWait(plan RetentionPlan, leaderNow ids.EpochMicros, maxAge time.Duration) background.Next {

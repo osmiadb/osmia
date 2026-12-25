@@ -224,8 +224,12 @@ func (f *fakeHarness) runner(t *testing.T, v *clock.Virtual) (*Runner, Config) {
 			}
 			return queryprocessor.ChunkAdvanced{ProcessedRows: 1, Done: true}, nil
 		},
+		ReportRetentionError: func(context.Context, ids.ShardID, error) {},
 		ReadShardJobSnapshot: func(_ context.Context, sid ids.ShardID) (queryprocessor.JobShardSnapshot, error) {
 			return queryprocessor.JobShardSnapshot{Counts: queryprocessor.JobShardCounts{ShardID: sid}}, nil
+		},
+		ReadShardJobSnapshotChunk: func(_ context.Context, sid ids.ShardID, _ opt.Val[ids.JobID], _ int) (queryprocessor.JobShardSnapshotChunk, error) {
+			return queryprocessor.JobShardSnapshotChunk{Counts: queryprocessor.JobShardCounts{ShardID: sid}}, nil
 		},
 		DeleteShardJobs: func(context.Context, ids.ShardID, []ids.JobID) (int, bool, error) {
 			return 0, false, nil

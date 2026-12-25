@@ -166,20 +166,21 @@ func TestSystemJobsViewNeedsAndLookupModes(t *testing.T) {
 		t.Fatalf("ModeCrossTenant needs = %+v, want globalShard and dataShards", m3)
 	}
 
-	makeSnap := func(id ids.ShardID, val string) *shardSnap {
+	makeSnap := func(sh Shard, val string) *shardSnap {
 		return &shardSnap{
-			id:   id,
-			view: &jobScanView{id: id, val: val},
+			shard: sh,
+			id:    sh.ID(),
+			view:  &jobScanView{id: sh.ID(), val: val},
 		}
 	}
 	meta := stubShard{id: "meta"}
 	global := stubShard{id: "global"}
 	sh1 := stubShard{id: "shard_1"}
 	sh2 := stubShard{id: "shard_2"}
-	metaSnap := makeSnap("meta", "m")
-	globalSnap := makeSnap("global", "g")
-	sh1Snap := makeSnap("shard_1", "1")
-	sh2Snap := makeSnap("shard_2", "2")
+	metaSnap := makeSnap(meta, "m")
+	globalSnap := makeSnap(global, "g")
+	sh1Snap := makeSnap(sh1, "1")
+	sh2Snap := makeSnap(sh2, "2")
 	router := stubRouter{meta: meta, global: global, data: []Shard{sh1, sh2}}
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil })
 	mv := &MultiView{
@@ -239,9 +240,18 @@ func TestSystemJobsViewNeedsAndLookupModes(t *testing.T) {
 	}
 
 	// Verify Mode 2 fails closed if Global is missing rather than fanning out.
-	mvNoGlobal := &MultiView{ctx: t.Context(), acct: acct, router: router, meta: metaSnap}
+	mvNoGlobal := &MultiView{ctx: t.Context(), acct: acct, router: router, meta: metaSnap, byID: map[ids.ShardID]*shardSnap{"meta": metaSnap}}
 	if err := mvNoGlobal.SystemJobsLookup(catalog.ModeNoTenant, []byte{0x06}, []byte{0x07}, func(ids.ShardID, []byte, []byte) error { return nil }); err == nil {
 		t.Fatal("ModeNoTenant without open Global snapshot succeeded, want error")
+	}
+
+	// Verify shared systemJobsTargetShards fails closed if Global is nil.
+	routerNilGlobal := stubRouter{meta: meta, global: nil, data: []Shard{sh1}}
+	if _, err := systemJobsTargetShards(routerNilGlobal, catalog.ModeNoTenant, nil); err == nil {
+		t.Fatal("systemJobsTargetShards(ModeNoTenant) with nil Global succeeded, want error")
+	}
+	if _, err := systemJobsTargetShards(router, catalog.ModeTenant, nil); err == nil {
+		t.Fatal("systemJobsTargetShards(ModeTenant) with nil tenant shard succeeded, want error")
 	}
 
 	// Verify Mode 3 deduplicates when Global appears in DataShards.
@@ -265,7 +275,88 @@ func TestSystemJobsViewNeedsAndLookupModes(t *testing.T) {
 	if len(gotDup) != 3 || gotDup[0] != "meta" || gotDup[1] != "global" || gotDup[2] != "shard_1" {
 		t.Fatalf("ModeCrossTenant dedup scanned %v, want [meta global shard_1]", gotDup)
 	}
+
+	// Verify SystemJobsLookupFunc uses the same mode-to-shards routing for Modes 1, 2, and 3.
+	makeFuncShard := func(id ids.ShardID) openTestShard {
+		return openTestShard{
+			id:      id,
+			storage: &jobTempStorage{id: id},
+			journal: openTestJournal{},
+		}
+	}
+	fMeta := makeFuncShard("meta")
+	fGlobal := makeFuncShard("global")
+	fSh1 := makeFuncShard("shard_1")
+	fSh2 := makeFuncShard("shard_2")
+	fRouter := stubRouter{
+		meta:   fMeta,
+		global: fGlobal,
+		data:   []Shard{fGlobal, fSh1, fSh2},
+		route:  map[string]Shard{"acme": fSh1},
+	}
+	var localCalls int
+	localLook := func(_, _ []byte, fn func([]byte, []byte) error) error {
+		localCalls++
+		return fn([]byte{0x06, 1}, []byte("local"))
+	}
+	fnM2 := SystemJobsLookupFunc(fRouter, t.Context(), tenant.Key{}, localLook)
+	var gotFM2 []ids.ShardID
+	if err := fnM2(catalog.ModeNoTenant, []byte{0x06}, []byte{0x07}, func(sid ids.ShardID, _, _ []byte) error {
+		gotFM2 = append(gotFM2, sid)
+		return nil
+	}); err != nil {
+		t.Fatalf("SystemJobsLookupFunc(ModeNoTenant): %v", err)
+	}
+	if len(gotFM2) != 2 || gotFM2[0] != "meta" || gotFM2[1] != "global" || localCalls != 1 {
+		t.Fatalf("SystemJobsLookupFunc(ModeNoTenant) = (%v, local=%d), want ([meta global], 1)", gotFM2, localCalls)
+	}
+	localCalls = 0
+	var gotFM3 []ids.ShardID
+	if err := fnM2(catalog.ModeCrossTenant, []byte{0x06}, []byte{0x07}, func(sid ids.ShardID, _, _ []byte) error {
+		gotFM3 = append(gotFM3, sid)
+		return nil
+	}); err != nil {
+		t.Fatalf("SystemJobsLookupFunc(ModeCrossTenant): %v", err)
+	}
+	if len(gotFM3) != 4 || gotFM3[0] != "meta" || gotFM3[1] != "global" || gotFM3[2] != "shard_1" || gotFM3[3] != "shard_2" || localCalls != 1 {
+		t.Fatalf("SystemJobsLookupFunc(ModeCrossTenant) = (%v, local=%d), want ([meta global shard_1 shard_2], 1)", gotFM3, localCalls)
+	}
+	localCalls = 0
+	tnAcme, err := tenant.Parse(7, "acme", "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fnM1 := SystemJobsLookupFunc(fRouter, t.Context(), tnAcme, localLook)
+	var gotFM1 []ids.ShardID
+	if err := fnM1(catalog.ModeTenant, []byte{0x06}, []byte{0x07}, func(sid ids.ShardID, _, _ []byte) error {
+		gotFM1 = append(gotFM1, sid)
+		return nil
+	}); err != nil {
+		t.Fatalf("SystemJobsLookupFunc(ModeTenant): %v", err)
+	}
+	if len(gotFM1) != 1 || gotFM1[0] != "shard_1" || localCalls != 1 {
+		t.Fatalf("SystemJobsLookupFunc(ModeTenant) = (%v, local=%d), want ([shard_1], 1)", gotFM1, localCalls)
+	}
 }
+
+type jobTempStorage struct {
+	snapshots.Storage
+	id ids.ShardID
+}
+
+func (s *jobTempStorage) Wait(logentry.LSN) <-chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+
+func (s *jobTempStorage) Applied() (logentry.LSN, error) { return 1, nil }
+
+func (s *jobTempStorage) View() (snapshots.View, error) {
+	return &jobScanView{id: s.id, val: string(s.id)}, nil
+}
+
+func (v *jobScanView) Close() error { return nil }
 
 type jobScanView struct {
 	snapshots.View

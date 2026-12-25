@@ -35,21 +35,23 @@ func jobRunnerConfig(n *Node, metaProc *queryprocessor.Processor) jobrunner.Conf
 			sh := n.byID[shardID]
 			return sh != nil && sh.currentAdj() != nil
 		},
-		IsBackgroundPaused:       coord.IsBackgroundPaused,
-		IsDiskFull:               n.diskMon.IsDiskFull,
-		ForegroundCount:          coord.ForegroundCount,
-		ListMetaDDLJobs:          coord.ListMetaDDLJobs,
-		ListShardPendingAddIndex: coord.ListShardPendingAddIndex,
-		ReadShardProgress:        coord.ReadShardProgress,
-		SweepOrphanProgress:      coord.SweepOrphanProgress,
-		PromoteDDLJob:            coord.PromoteDDLJob,
-		FinalizeDDLJob:           coord.FinalizeDDLJob,
-		FailDDLJob:               coord.FailDDLJob,
-		UpdateJobProgress:        coord.UpdateJobProgress,
-		ExecuteAddIndexChunk:     coord.ExecuteAddIndexChunk,
-		ReportChunkError:         reportChunkError(n.o.Logger),
-		ReadShardJobSnapshot:     coord.ReadShardJobSnapshot,
-		DeleteShardJobs:          coord.DeleteShardJobs,
+		IsBackgroundPaused:        coord.IsBackgroundPaused,
+		IsDiskFull:                n.diskMon.IsDiskFull,
+		ForegroundCount:           coord.ForegroundCount,
+		ListMetaDDLJobs:           coord.ListActiveMetaDDLJobs,
+		ListShardPendingAddIndex:  coord.ListShardPendingAddIndex,
+		ReadShardProgress:         coord.ReadShardProgress,
+		SweepOrphanProgress:       coord.SweepOrphanProgress,
+		PromoteDDLJob:             coord.PromoteDDLJob,
+		FinalizeDDLJob:            coord.FinalizeDDLJob,
+		FailDDLJob:                coord.FailDDLJob,
+		UpdateJobProgress:         coord.UpdateJobProgress,
+		ExecuteAddIndexChunk:      coord.ExecuteAddIndexChunk,
+		ReportChunkError:          reportChunkError(n.o.Logger),
+		ReportRetentionError:      reportRetentionError(n.o.Logger),
+		ReadShardJobSnapshot:      coord.ReadShardJobSnapshot,
+		ReadShardJobSnapshotChunk: coord.ReadShardJobSnapshotChunk,
+		DeleteShardJobs:           coord.DeleteShardJobs,
 	}
 }
 
@@ -87,6 +89,20 @@ func reportChunkError(logger *logging.Logger) func(context.Context, ids.ShardID,
 		logger.Debug(ctx, "backfill chunk failed",
 			slog.Any("shard_id", shardMsg(shardID)),
 			slog.Any("job_id", dberr.IdentOf(jobID)),
+			slog.Any("error", halt.DetailMsg(err)))
+	}
+}
+
+// reportRetentionError returns the report of a finished-job retention step
+// that failed and runs again with backoff. The operator has nothing to do for
+// it, so the line is at the level debug.
+func reportRetentionError(logger *logging.Logger) func(context.Context, ids.ShardID, error) {
+	return func(ctx context.Context, shardID ids.ShardID, err error) {
+		if logger == nil {
+			return
+		}
+		logger.Debug(ctx, "job retention step failed",
+			slog.Any("shard_id", shardMsg(shardID)),
 			slog.Any("error", halt.DetailMsg(err)))
 	}
 }

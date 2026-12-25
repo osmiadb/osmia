@@ -103,23 +103,12 @@ func (c *JobCoordinator) ExecuteAddIndexChunk(ctx context.Context, shardID ids.S
 	if diskfull.IsFull(p.diskFull) {
 		return ChunkDiskFull{}, nil
 	}
-	metaJobs, err := c.ListMetaDDLJobs(ctx)
+	specOpt, err := c.activeDDLJobSpec(task.JobID)
 	if err != nil {
 		return classifyChunkError(err, maxRows)
 	}
-	var spec jobfmt.DDLJobSpec
-	foundJob := false
-	for _, job := range metaJobs {
-		if job.Record.ID == task.JobID {
-			if job.Record.State().IsTerminal(job.Record.Spec.Kind()) || job.Record.State() == jobfmt.JobStatePaused {
-				return ChunkFenceChanged{}, nil
-			}
-			spec = job.Spec
-			foundJob = true
-			break
-		}
-	}
-	if !foundJob {
+	spec, active := specOpt.Get()
+	if !active {
 		return ChunkFenceChanged{}, nil
 	}
 	allowed, err := c.CheckDDLJobPrivilege(ctx, spec, owner)

@@ -106,3 +106,58 @@ func FuzzDecodeJobProgress(f *testing.F) {
 		}
 	})
 }
+
+func FuzzDecodeJobRecordSummary(f *testing.F) {
+	rec := jobfmt.JobRecord{
+		ID:        mustJobID(f, "019512ef-0000-7000-8000-000000000044"),
+		Statement: "START JOB ALTER TABLE public.t ADD INDEX (c)",
+		Status: jobfmt.StatusFailed{
+			FinishedAt: opt.Some(ids.EpochMicros(200)),
+			Failure:    jobfmt.JobFailure{Reason: reasons.CheckViolation, Message: "check failed"},
+		},
+		ProcessedRows: 12,
+		StartedAt:     ids.EpochMicros(100),
+		StopSeq:       7,
+		Owner: jobfmt.JobOwner{
+			Origin:     jobfmt.OriginMigration{Version: 3},
+			Roles:      []jobfmt.JobRole{{ID: opt.Some(ids.ObjectID(1)), Name: "admin"}},
+			Credential: jobfmt.JWTCredential{IssuerName: "idp", Subject: "sub-1"},
+		},
+		Spec: jobfmt.DDLJobSpec{NamespaceID: 1, TableID: 2, CatalogVersion: 3},
+	}
+	seed, err := jobfmt.EncodeJobRecord(rec)
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(seed)
+	f.Add([]byte{})
+	f.Add([]byte{0x0a, 0x10})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var sum jobfmt.JobRecordSummary
+		var sumErr error
+		fuzzcheck.AllocPerByte(t, len(data), 16, func() {
+			sum, sumErr = jobfmt.DecodeJobRecordSummary(data)
+		})
+		full, fullErr := jobfmt.DecodeJobRecord(data)
+		if fullErr == nil {
+			if sumErr != nil {
+				t.Fatalf("DecodeJobRecordSummary failed (%v) where DecodeJobRecord succeeded", sumErr)
+			}
+			if sum.ID != full.ID || sum.State != full.State() || sum.Kind != full.Spec.Kind() {
+				t.Fatalf("summary %+v mismatches full record id=%s state=%s kind=%s", sum, full.ID, full.State(), full.Spec.Kind())
+			}
+			var wantFin opt.Val[ids.EpochMicros]
+			switch st := full.Status.(type) {
+			case jobfmt.StatusSucceeded:
+				wantFin = opt.Some(st.FinishedAt)
+			case jobfmt.StatusKilled:
+				wantFin = opt.Some(st.FinishedAt)
+			case jobfmt.StatusFailed:
+				wantFin = st.FinishedAt
+			}
+			if sum.FinishedAt != wantFin {
+				t.Fatalf("summary FinishedAt = %v, want %v", sum.FinishedAt, wantFin)
+			}
+		}
+	})
+}

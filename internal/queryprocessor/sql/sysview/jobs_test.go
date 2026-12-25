@@ -153,9 +153,14 @@ func TestSystemJobsProjectsAllColumnsAndModes(t *testing.T) {
 		t.Fatalf("SystemJobsLookup saw modes %v", seenModes)
 	}
 
-	// Fallback to c.Look when SystemJobsLookup is nil.
-	if got := read(t, systemviews.Jobs, s.context(t, "")); !slices.Equal(got, wantAll) {
-		t.Fatalf("fallback mode 2 rows mismatch:\n%s", strings.Join(got, "\n"))
+	// Nil SystemJobsLookup fails closed instead of falling back to c.Look.
+	cNil := s.context(t, "")
+	cNil.Look = func(_, _ []byte, _ func([]byte, []byte) error) error {
+		t.Fatal("readJobs fell back to c.Look when SystemJobsLookup is nil")
+		return nil
+	}
+	if err := Read(systemviews.Jobs, cNil, func([]types.Value) error { return nil }); err == nil {
+		t.Fatal("readJobs with nil SystemJobsLookup succeeded, want error")
 	}
 }
 
@@ -171,10 +176,17 @@ func TestSystemJobsErrorsAndAccountCheck(t *testing.T) {
 		Owner:         jobfmt.JobOwner{Origin: jobfmt.OriginUser{}, Roles: nil, Credential: jobfmt.NoCredential{}},
 		Spec:          jobfmt.DDLJobSpec{NamespaceID: 1, TableID: 2, CatalogVersion: 3},
 	})
+	lookupFor := func(st *state) JobsLookupFunc {
+		return func(_ catalog.QueryMode, lower, upper []byte, fn func(ids.ShardID, []byte, []byte) error) error {
+			return st.scan(lower, upper, func(k, v []byte) error { return fn("meta", k, v) })
+		}
+	}
 
+	cStop := s.context(t, "")
+	cStop.SystemJobsLookup = lookupFor(s)
 	stop := errors.New("stop")
 	n := 0
-	if err := Read(systemviews.Jobs, s.context(t, ""), func([]types.Value) error { n++; return stop }); !errors.Is(err, stop) || n != 1 {
+	if err := Read(systemviews.Jobs, cStop, func([]types.Value) error { n++; return stop }); !errors.Is(err, stop) || n != 1 {
 		t.Fatalf("yield error = (%v, %d), want (stop, 1)", err, n)
 	}
 
@@ -200,6 +212,7 @@ func TestSystemJobsErrorsAndAccountCheck(t *testing.T) {
 		})
 	}
 	cExp := many.context(t, "")
+	cExp.SystemJobsLookup = lookupFor(many)
 	cExp.Acct = statementOf(t, expired)
 	if err := Read(systemviews.Jobs, cExp, func([]types.Value) error { return nil }); !errors.Is(err, expired) {
 		t.Fatalf("expired account = %v, want SNAPSHOT_EXPIRED", err)
@@ -209,7 +222,13 @@ func TestSystemJobsErrorsAndAccountCheck(t *testing.T) {
 	if err := bad.Put(keyspace.JobKey(makeJobID(t, 9)), []byte{0xff, 0xfe}); err != nil {
 		t.Fatal(err)
 	}
-	if err := Read(systemviews.Jobs, bad.context(t, ""), func([]types.Value) error { return nil }); err == nil {
+	cBad := bad.context(t, "")
+	cBad.SystemJobsLookup = lookupFor(bad)
+	if err := Read(systemviews.Jobs, cBad, func([]types.Value) error { return nil }); err == nil {
 		t.Fatal("corrupt job record succeeded, want error")
+	}
+
+	if _, err := jobMatchesMode(nil, catalog.ModeNoTenant); err == nil {
+		t.Fatal("jobMatchesMode(nil) succeeded, want error")
 	}
 }

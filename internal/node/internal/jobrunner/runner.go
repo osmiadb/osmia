@@ -94,9 +94,13 @@ type Config struct {
 	ExecuteAddIndexChunk func(ctx context.Context, shardID ids.ShardID, task queryprocessor.PendingAddIndexTask, owner jobfmt.JobOwner, maxRows int, useAlone bool) (queryprocessor.ChunkOutcome, error)
 	// ReportChunkError records an error of ExecuteAddIndexChunk that the
 	// worker retries.
-	ReportChunkError     func(ctx context.Context, shardID ids.ShardID, jobID ids.JobID, err error)
-	ReadShardJobSnapshot func(ctx context.Context, shardID ids.ShardID) (queryprocessor.JobShardSnapshot, error)
-	DeleteShardJobs      func(ctx context.Context, shardID ids.ShardID, jobIDs []ids.JobID) (deleted int, backgroundOff bool, err error)
+	ReportChunkError func(ctx context.Context, shardID ids.ShardID, jobID ids.JobID, err error)
+	// ReportRetentionError records a non-LEADER_UNAVAILABLE error of a
+	// retention step that retries with backoff.
+	ReportRetentionError      func(ctx context.Context, shardID ids.ShardID, err error)
+	ReadShardJobSnapshot      func(ctx context.Context, shardID ids.ShardID) (queryprocessor.JobShardSnapshot, error)
+	ReadShardJobSnapshotChunk func(ctx context.Context, shardID ids.ShardID, startFrom opt.Val[ids.JobID], limit int) (queryprocessor.JobShardSnapshotChunk, error)
+	DeleteShardJobs           func(ctx context.Context, shardID ids.ShardID, jobIDs []ids.JobID) (deleted int, backgroundOff bool, err error)
 }
 
 type taskCursor struct {
@@ -181,28 +185,30 @@ func (r *Runner) Start(cfg Config) {
 	r.WakeAll()
 }
 
-// WakeMeta wakes the Meta DDL stage driver and invalidates/wakes Meta's
-// retention task and job metrics cache.
+// WakeMeta wakes the Meta DDL stage driver without invalidating or waking
+// Meta's finished-job retention task.
 func (r *Runner) WakeMeta() {
 	if r == nil {
 		return
 	}
-	r.metaRetention.invalidate()
 	if t := r.metaTask.Load(); t != nil {
 		t.Wake()
 	}
 }
 
-// WakeShard wakes the backfill worker and retention task of shardID (or the
-// Meta stage driver if shardID is not a Data Shard). When sweepOrphans is
-// true, the worker sweeps orphan 0x27 progress keys before processing backfill
-// chunks.
+// WakeShard wakes the backfill worker of shardID (or the Meta stage driver if
+// shardID is not a Data Shard). When sweepOrphans is true, the worker sweeps
+// orphan 0x27 progress keys before processing backfill chunks and the shard's
+// retention task is invalidated and woken (covering leadership start).
 func (r *Runner) WakeShard(shardID ids.ShardID, sweepOrphans bool) {
 	if r == nil {
 		return
 	}
 	w, ok := r.byID[shardID]
 	if !ok {
+		if sweepOrphans {
+			r.metaRetention.invalidate()
+		}
 		r.WakeMeta()
 		return
 	}
@@ -232,6 +238,7 @@ func (r *Runner) WakeAll() {
 	if r == nil {
 		return
 	}
+	r.metaRetention.invalidate()
 	r.WakeMeta()
 	for _, w := range r.workers {
 		w.retention.invalidate()

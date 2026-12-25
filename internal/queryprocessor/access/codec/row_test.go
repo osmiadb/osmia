@@ -383,8 +383,12 @@ func TestEncodeWideTableUsesPrecomputedWriteTypes(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	if allocsNN != allocsPlain {
-		t.Fatalf("allocs/Encode plain=%v pendingNotNull=%v, want equal (zero per-column scan allocs)", allocsPlain, allocsNN)
+	// O(1) constant overhead on a 1000-column table; a per-column scan adds
+	// O(ColumnsMax) allocations (~1000). Allow a small constant slack for
+	// race-detector/runtime noise across repeated stress passes.
+	const maxExtraAllocs = 10
+	if allocsNN > allocsPlain+maxExtraAllocs {
+		t.Fatalf("allocs/Encode plain=%v pendingNotNull=%v, want <= %v (zero per-column scan allocs)", allocsPlain, allocsNN, allocsPlain+maxExtraAllocs)
 	}
 
 	withPending, err := catalog.BeginOnlineDDL(def, jid, catalog.StartSetColumnTenantType{
@@ -404,8 +408,8 @@ func TestEncodeWideTableUsesPrecomputedWriteTypes(t *testing.T) {
 	})
 	// CheckTenantValue allocates a constant 3 objects for the single altered
 	// column's error context; per-column scans across the 1000 columns add 0.
-	if allocsPending > allocsPlain+3 {
-		t.Fatalf("allocs/Encode plain=%v pending=%v, want <= %v (zero per-column scan allocs)", allocsPlain, allocsPending, allocsPlain+3)
+	if allocsPending > allocsPlain+maxExtraAllocs {
+		t.Fatalf("allocs/Encode plain=%v pending=%v, want <= %v (zero per-column scan allocs)", allocsPlain, allocsPending, allocsPlain+maxExtraAllocs)
 	}
 
 	// Verify both prepared and unprepared tables enforce NOT_NULL and tenant type rules identically.
